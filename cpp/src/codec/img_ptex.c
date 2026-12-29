@@ -3,8 +3,9 @@
 // faces, EditData face edits, border modes (Clamp/Black/Periodic), full separable cubic B-spline
 // MIP filtering with cross-edge/corner valence handling, lazy reduction levels, dynamic 1D
 // anisotropic reductions, elliptical triangle filtering, and thread-safe lazy face decoding.
-// Triangle filter and packed reduction adapted from Disney Ptex's PtexTriangleFilter,
-// PtexTriangleKernel, PtexUtils and PtexHalf. Copyright 2014 Disney Enterprises, Inc.
+// Adapted from Disney Ptex's PtexReader, PtexFilters, PtexSeparableFilter,
+// PtexSeparableKernel, PtexTriangleFilter, PtexTriangleKernel, PtexUtils and PtexHalf.
+// Copyright 2014 Disney Enterprises, Inc.
 // See LICENSES/Ptex.txt for the license and disclaimer.
 
 #include "codec/codec.h"
@@ -168,13 +169,21 @@ static void ptex_interleave(const u8 *src, i32 uw, i32 vw, u8 *dst, usize dstrid
     }
 }
 
-PBRT_INLINE f32 ptex_load_chan(const u8 *px, i32 dt, i32 ch) {
-    constexpr f32 INV255   = 1.0f / 255.0f;
-    constexpr f32 INV65535 = 1.0f / 65535.0f;
-    if (dt == 0) return (f32)px[ch] * INV255;
-    if (dt == 1) return (f32)ptex_rd16(px + (usize)ch * 2) * INV65535;
+// Keep integer texels in their native range until the accumulated weight is known.
+PBRT_INLINE f32 ptex_raw_chan(const u8 *px, i32 dt, i32 ch) {
+    if (dt == 0) return (f32)px[ch];
+    if (dt == 1) return (f32)ptex_rd16(px + (usize)ch * 2);
     if (dt == 2) return half_to_f32(ptex_rd16(px + (usize)ch * 2));
     return ptex_rdf32(px + (usize)ch * 4);
+}
+
+PBRT_INLINE f32 ptex_one(i32 dt) {
+    return dt == 0 ? 255.0f : (dt == 1 ? 65535.0f : 1.0f);
+}
+
+// Each decoded tiled image has one constant flag per tile after the texels.
+PBRT_INLINE const u8 *ptex_tile_flags(const PtexFaceData *fd, i32 pxsz) {
+    return fd->data + ((usize)pxsz << (fd->ulog2 + fd->vlog2));
 }
 
 static void ptex_convert_pixel(const u8 *px, i32 dt, i32 total_ch, i32 first_ch, i32 n_out, f32 *out) {
@@ -183,8 +192,9 @@ static void ptex_convert_pixel(const u8 *px, i32 dt, i32 total_ch, i32 first_ch,
     if (first_ch < 0 || first_ch >= total_ch)
         return;
     i32 cnt = i32_min(n_out, total_ch - first_ch);
+    f32 scale = 1.0f / ptex_one(dt);
     for (i32 i = 0; i < cnt; ++i)
-        out[i] = ptex_load_chan(px, dt, first_ch + i);
+        out[i] = ptex_raw_chan(px, dt, first_ch + i) * scale;
 }
 
 static bool ptex_decode_block_into(const CPtexTexture *ptx, u64 file_off, u32 fdh,
@@ -277,9 +287,8 @@ static const PtexFaceData *ptex_decode_face_into_slot(const CPtexTexture *ptx,
         i32 th = 1 << tvl;
         usize tfdh_bytes = (usize)ntiles * 4;
         u32 *tfdh = (u32 *)sys_alloc(tfdh_bytes);
-        // Triangle filtering needs the original tile order and constant flags.
-        usize flags = ptx->meshtype == 0 ? (usize)ntiles : 0;
-        u8  *tbuf = (u8 *)sys_alloc_zero(tot_bytes + flags);
+        // Keep the original tile boundaries and constant flags for filtering.
+        u8  *tbuf = (u8 *)sys_alloc_zero(tot_bytes + (usize)ntiles);
         if (!tfdh || !tbuf) {
             sys_free(tfdh);
             sys_free(tbuf);
@@ -294,7 +303,7 @@ static const PtexFaceData *ptex_decode_face_into_slot(const CPtexTexture *ptx,
         u64 toff = hdr_end + ths;
         for (i32 ti = 0; ti < ntiles; ++ti) {
             u32 tfv = tfdh[ti];
-            if (flags) tbuf[tot_bytes + (usize)ti] = ((tfv >> 30) == 0);
+            tbuf[tot_bytes + (usize)ti] = ((tfv >> 30) == 0);
             u64 tbsz = (u64)(tfv & 0x3FFFFFFFu);
             i32 tv_i = ti / ntu;
             i32 tu_i = ti % ntu;
@@ -462,6 +471,19 @@ static PtexMipLevel *ptex_get_level(const CPtexTexture *ptx, i32 levelid) {
     return lv;
 }
 
+// PtexHalf rounds halfway values away from zero (including subnormals).
+static u16 ptex_half(f32 x) {
+    if (x == 0.0f) return 0;
+    u32 bits = f32_to_u32(x);
+    u32 sign = (bits >> 16) & 0x8000u;
+    u32 e = (bits >> 23) & 0xffu;
+    if (e <= 112)
+        return (u16)(sign | (u32)((f64)c_fabsf(x) * 0x1p24 + 0.5));
+    if (e >= 143)
+        return (u16)(sign | 0x7c00u | (e == 255 ? (bits & 0x7fffffu) >> 13 : 0u));
+    return (u16)(sign | (((e - 112u) << 10) + (((bits & 0x7fffffu) + 0x1000u) >> 13)));
+}
+
 static void ptex_reduce_pair_chan(const u8 *p0, const u8 *p1, i32 dt, i32 ch, u8 *dst) {
     if (dt == 0) {
         dst[ch] = (u8)(((u32)p0[ch] + (u32)p1[ch]) >> 1);
@@ -473,7 +495,7 @@ static void ptex_reduce_pair_chan(const u8 *p0, const u8 *p1, i32 dt, i32 ch, u8
     } else if (dt == 2) {
         f32 v0 = half_to_f32(ptex_rd16(p0 + (usize)ch * 2));
         f32 v1 = half_to_f32(ptex_rd16(p1 + (usize)ch * 2));
-        u16 avg = f32_to_half(0.5f * (v0 + v1));
+        u16 avg = ptex_half(0.5f * (v0 + v1));
         __builtin_memcpy(dst + (usize)ch * 2, &avg, 2);
     } else {
         f32 v0 = ptex_rdf32(p0 + (usize)ch * 4);
@@ -515,24 +537,29 @@ static void ptex_reduce_v(const u8 *src, i32 du, i32 dv, i32 dt, i32 nc, i32 pxs
     }
 }
 
-// Keep integer texels in their native range until the accumulated weight is known.
-PBRT_INLINE f32 ptex_triangle_chan(const u8 *p, i32 dt, i32 c) {
-    if (dt == 0) return (f32)p[c];
-    if (dt == 1) return (f32)ptex_rd16(p + (usize)c * 2);
-    return ptex_load_chan(p, dt, c);
-}
-
-// PtexHalf rounds halfway values away from zero (including subnormals).
-static u16 ptex_triangle_half(f32 x) {
-    if (x == 0.0f) return 0;
-    u32 bits = f32_to_u32(x);
-    u32 sign = (bits >> 16) & 0x8000u;
-    u32 e = (bits >> 23) & 0xffu;
-    if (e <= 112)
-        return (u16)(sign | (u32)((f64)c_fabsf(x) * 0x1p24 + 0.5));
-    if (e >= 143)
-        return (u16)(sign | 0x7c00u | (e == 255 ? (bits & 0x7fffffu) >> 13 : 0u));
-    return (u16)(sign | (((e - 112u) << 10) + (((bits & 0x7fffffu) + 0x1000u) >> 13)));
+// A one-axis reduction takes one or two parent tiles. A child tile is
+// constant only if both parents are constant and contain the same pixel.
+static void ptex_reduce_tile_flags(const PtexFaceData *src, i32 pxsz,
+                                    i32 ntu, i32 ntv, u8 *dst) {
+    const u8 *flags = ptex_tile_flags(src, pxsz);
+    i32 su = 1 << (src->ulog2 - src->tile_u);
+    i32 sv = 1 << (src->vlog2 - src->tile_v);
+    i32 nu = su / ntu, nv = sv / ntv;
+    usize xstride = (usize)pxsz << src->tile_u;
+    usize ystride = (usize)pxsz << (src->ulog2 + src->tile_v);
+    i32 step = (nv - 1) * su + (nu - 1);
+    usize delta = (usize)(nv - 1) * ystride + (usize)(nu - 1) * xstride;
+    for (i32 v = 0; v < ntv; ++v) {
+        for (i32 u = 0; u < ntu; ++u) {
+            i32 index = v * nv * su + u * nu;
+            bool constant = flags[index] && flags[index + step];
+            if (constant && step != 0) {
+                const u8 *p = src->data + (usize)(v * nv) * ystride + (usize)(u * nu) * xstride;
+                constant = memcmp(p, p + delta, (usize)pxsz) == 0;
+            }
+            dst[v * ntu + u] = constant;
+        }
+    }
 }
 
 static void ptex_reduce_triangle(const CPtexTexture *ptx, const u8 *src, i32 width, u8 *dst) {
@@ -546,13 +573,13 @@ static void ptex_reduce_triangle(const CPtexTexture *ptx, const u8 *src, i32 wid
             const u8 *a = src + (usize)(2 * y * n + 2 * x) * px;
             const u8 *b = src + (usize)((n - 1 - 2 * x) * n + n - 1 - 2 * y) * px;
             for (i32 c = 0; c < ptx->nchannels; ++c) {
-                f32 sum = ptex_triangle_chan(a, dt, c) + ptex_triangle_chan(a + px, dt, c) +
-                          ptex_triangle_chan(a + (usize)n * px, dt, c) + ptex_triangle_chan(b, dt, c);
+                f32 sum = ptex_raw_chan(a, dt, c) + ptex_raw_chan(a + px, dt, c) +
+                          ptex_raw_chan(a + (usize)n * px, dt, c) + ptex_raw_chan(b, dt, c);
                 f32 avg = 0.25f * sum;
                 if (dt == 0) dst[c] = (u8)avg;
                 else if (dt == 3) __builtin_memcpy(dst + (usize)c * 4, &avg, 4);
                 else {
-                    u16 value = (dt == 1) ? (u16)avg : ptex_triangle_half(avg);
+                    u16 value = (dt == 1) ? (u16)avg : ptex_half(avg);
                     __builtin_memcpy(dst + (usize)c * 2, &value, 2);
                 }
             }
@@ -679,7 +706,13 @@ static const PtexFaceData *ptex_get_data_res(const CPtexTexture *ptx, i32 face_i
     i32 du = 1 << ulog2;
     i32 dv = 1 << vlog2;
     usize dtot = (usize)du * (usize)dv * (usize)ptx->pixelsize;
-    u8 *dbuf = (u8 *)sys_alloc_zero(dtot);
+    // Quad reductions preserve the parent's tile dimensions where possible.
+    bool tiled = !triangle && src_fd->is_tiled;
+    i32 tul = tiled ? i32_min(src_fd->tile_u, ulog2) : ulog2;
+    i32 tvl = tiled ? i32_min(src_fd->tile_v, vlog2) : vlog2;
+    i32 ntu = du >> tul, ntv = dv >> tvl;
+    i32 ntiles = ntu * ntv;
+    u8 *dbuf = (u8 *)sys_alloc_zero(dtot + (ntiles > 1 ? (usize)ntiles : 0));
     PtexRedEntry *node = (PtexRedEntry *)sys_alloc_zero(sizeof(PtexRedEntry));
     if (!dbuf || !node) {
         sys_free(dbuf);
@@ -692,6 +725,13 @@ static const PtexFaceData *ptex_get_data_res(const CPtexTexture *ptx, i32 face_i
         ptex_reduce_u(src_fd->data, du, dv, ptx->datatype, ptx->nchannels, ptx->pixelsize, dbuf);
     else
         ptex_reduce_v(src_fd->data, du, dv, ptx->datatype, ptx->nchannels, ptx->pixelsize, dbuf);
+
+    if (ntiles > 1) {
+        node->fd.is_tiled = 1;
+        node->fd.tile_u = (u8)tul;
+        node->fd.tile_v = (u8)tvl;
+        ptex_reduce_tile_flags(src_fd, ptx->pixelsize, ntu, ntv, dbuf + dtot);
+    }
 
     node->faceid         = face_id;
     node->ulog2          = (u8)ulog2;
@@ -969,17 +1009,18 @@ typedef struct {
 
 PBRT_INLINE f32 ptex_bspline_eval(f32 x) {
     x = c_fabsf(x);
-    if (x < 1.0f) return (0.5f * x - 1.0f) * x * x + (2.0f / 3.0f);
-    if (x < 2.0f) {
-        f32 t = 2.0f - x;
-        return t * t * t * (1.0f / 6.0f);
-    }
+    // Match PtexBicubicFilter at sharpness zero, including the rounded
+    // coefficients and Horner order near the two-texel support boundary.
+    const f32 third = 1.0f / 3.0f;
+    if (x < 1.0f) return (0.5f * x - 1.0f) * x * x + (1.0f - third);
+    if (x < 2.0f) return (((third - 0.5f) * x + 1.0f) * x - 2.0f) * x + (2.0f - 2.0f * third);
     return 0.0f;
 }
 
 PBRT_INLINE f32 ptex_blur_eval(f32 x) {
     x = c_fabsf(x);
-    return x < 1.0f ? (1.0f - x) : 0.0f;
+    // A one- or two-texel axis uses Ptex's cubic Hermite low-pass kernel.
+    return x < 1.0f ? (2.0f * x - 3.0f) * x * x + 1.0f : 0.0f;
 }
 
 PBRT_INLINE i32 ptex_calc_res_from_width(f32 w) {
@@ -1000,7 +1041,7 @@ static void ptex_build_kernel_axis(f32 u, f32 uw_in, i32 f_ulog2,
         if (uw < 0.5f) {
             *out_ulog2 = 2;
             f32 up = u * 4.0f - 0.5f;
-            i32 i1 = (i32)c_floorf(up - 2.0f);
+            i32 i1 = (i32)c_ceilf(up - 2.0f);
             i32 i2 = (i32)c_ceilf(up + 2.0f);
             i1 = i1 & -2;
             i2 = (i2 + 1) & -2;
@@ -1009,18 +1050,24 @@ static void ptex_build_kernel_axis(f32 u, f32 uw_in, i32 f_ulog2,
             *out_u = i1;
             *out_uw = kw;
             f32 x1 = (f32)i1 - up;
-            for (i32 k = 0; k < kw; ++k)
-                ku[k] = ptex_bspline_eval(x1 + (f32)k);
+            for (i32 k = 0; k < kw; k += 2) {
+                f32 xa = x1 + (f32)k;
+                ku[k] = ptex_bspline_eval(xa);
+                ku[k + 1] = ptex_bspline_eval(xa + 1.0f);
+            }
         } else if (uw < 1.0f) {
             *out_ulog2 = 1;
             f32 up = u * 2.0f - 0.5f;
-            i32 ku1 = ((i32)c_floorf(u - 0.5f)) << 1;
+            i32 ku1 = (i32)c_floorf(u - 0.5f) * 2;
             *out_u = ku1;
             *out_uw = 4;
             f32 x1 = (f32)ku1 - up;
             f32 s = 1.0f / (uw * 1.5f + 0.5f);
-            for (i32 k = 0; k < 4; ++k)
-                ku[k] = ptex_blur_eval((x1 + (f32)k) * s);
+            for (i32 k = 0; k < 4; k += 2) {
+                f32 xa = x1 + (f32)k;
+                ku[k] = ptex_blur_eval(xa * s);
+                ku[k + 1] = ptex_blur_eval((xa + 1.0f) * s);
+            }
         } else {
             *out_ulog2 = 0;
             f32 up = u - 0.5f;
@@ -1368,7 +1415,7 @@ static void ptex_k_apply(const PtexFilterCtx *ctx, PtexKernel *k,
     if (fd->is_constant) {
         f32 kw = ptex_k_weight(k);
         for (i32 c = 0; c < ctx->nchan; ++c)
-            ctx->result[c] += ptex_load_chan(fd->data, ctx->dt, ctx->first_chan + c) * kw;
+            ctx->result[c] += ptex_raw_chan(fd->data, ctx->dt, ctx->first_chan + c) * kw;
         return;
     }
 
@@ -1382,23 +1429,41 @@ static void ptex_k_apply(const PtexFilterCtx *ctx, PtexKernel *k,
 
     i32 resu = 1 << k->ulog2;
     i32 resv = 1 << k->vlog2;
-    usize row_b = (usize)resu * (usize)ctx->pxsz;
-    for (i32 dy = 0; dy < k->vw; ++dy) {
-        i32 yv = k->v + dy;
-        if (yv < 0 || yv >= resv) continue;
-        f32 row_acc[64] = {};
-        const u8 *row_ptr = fd->data + (usize)yv * row_b;
-        for (i32 dx = 0; dx < k->uw; ++dx) {
-            i32 xv = k->u + dx;
-            if (xv < 0 || xv >= resu) continue;
-            f32 wu = k->ku[k->kuo + dx];
-            const u8 *px = row_ptr + (usize)xv * (usize)ctx->pxsz;
-            for (i32 c = 0; c < ctx->nchan; ++c)
-                row_acc[c] += ptex_load_chan(px, ctx->dt, ctx->first_chan + c) * wu;
+    i32 tw = fd->is_tiled ? 1 << fd->tile_u : resu;
+    i32 th = fd->is_tiled ? 1 << fd->tile_v : resv;
+    const usize pxsz = (usize)ctx->pxsz;
+    const u8 *flags = fd->is_tiled ? ptex_tile_flags(fd, ctx->pxsz) : nullptr;
+    // Sum one tile at a time, including constant tiles as a single weighted
+    // pixel. Splitting only after the horizontal pass changes the rounding.
+    i32 u1 = i32_max(k->u, 0), u2 = i32_min(k->u + k->uw, resu);
+    i32 v1 = i32_max(k->v, 0), v2 = i32_min(k->v + k->vw, resv);
+    for (i32 v = v1; v < v2; ) {
+        i32 ve = i32_min(v2, (v & -th) + th);
+        for (i32 u = u1; u < u2; ) {
+            i32 ue = i32_min(u2, (u & -tw) + tw);
+            const f32 *ku = k->ku + (k->kuo + u - k->u);
+            const f32 *kv = k->kv + (k->kvo + v - k->v);
+            const u8 *data = fd->data + (usize)(v * resu + u) * pxsz;
+            if (flags && flags[(v >> fd->tile_v) * (resu >> fd->tile_u) + (u >> fd->tile_u)]) {
+                f32 kw = ptex_k_accum(ku, 0, ue - u) * ptex_k_accum(kv, 0, ve - v);
+                for (i32 c = 0; c < ctx->nchan; ++c)
+                    dst[c] += ptex_raw_chan(data, ctx->dt, ctx->first_chan + c) * kw;
+            } else {
+                for (i32 y = 0; y < ve - v; ++y) {
+                    const u8 *row = data + (usize)y * (usize)resu * pxsz;
+                    f32 row_acc[4] = {};
+                    for (i32 x = 0; x < ue - u; ++x) {
+                        const u8 *px = row + (usize)x * pxsz;
+                        for (i32 c = 0; c < ctx->nchan; ++c)
+                            row_acc[c] += ptex_raw_chan(px, ctx->dt, ctx->first_chan + c) * ku[x];
+                    }
+                    for (i32 c = 0; c < ctx->nchan; ++c)
+                        dst[c] += row_acc[c] * kv[y];
+                }
+            }
+            u = ue;
         }
-        f32 wv = k->kv[k->kvo + dy];
-        for (i32 c = 0; c < ctx->nchan; ++c)
-            dst[c] += row_acc[c] * wv;
+        v = ve;
     }
 
     if (tanvec) {
@@ -1714,7 +1779,7 @@ static void ptex_triangle_accumulate(const PtexFilterCtx *ctx, const PtexFaceDat
     bool tiled = !fd->is_constant && fd->is_tiled;
     i32 tw = tiled ? 1 << fd->tile_u : n;
     i32 th = tiled ? 1 << fd->tile_v : n;
-    const u8 *tile_flags = tiled ? fd->data + (usize)n * (usize)n * (usize)ctx->pxsz : nullptr;
+    const u8 *tile_flags = tiled ? ptex_tile_flags(fd, ctx->pxsz) : nullptr;
     for (i32 ty = (lo[1] / th) * th; ty < hi[1]; ty += th) {
         for (i32 tx = (lo[0] / tw) * tw; tx < hi[0]; tx += tw) {
             f32 weight = 0.0f;
@@ -1735,7 +1800,7 @@ static void ptex_triangle_accumulate(const PtexFilterCtx *ctx, const PtexFaceDat
                         if (!constant) {
                             const u8 *p = fd->data + (usize)(y * n + x) * (usize)ctx->pxsz;
                             for (i32 ch = 0; ch < ctx->nchan; ++ch)
-                                ctx->result[ch] += ptex_triangle_chan(p, ctx->dt, ch) * w;
+                                ctx->result[ch] += ptex_raw_chan(p, ctx->dt, ch) * w;
                         }
                     }
                     q += dq;
@@ -1745,7 +1810,7 @@ static void ptex_triangle_accumulate(const PtexFilterCtx *ctx, const PtexFaceDat
             if (constant) {
                 const u8 *p = fd->data + (usize)(ty * n + tx) * (usize)ctx->pxsz;
                 for (i32 ch = 0; ch < ctx->nchan; ++ch)
-                    ctx->result[ch] += ptex_triangle_chan(p, ctx->dt, ch) * weight;
+                    ctx->result[ch] += ptex_raw_chan(p, ctx->dt, ch) * weight;
             }
             *ctx->weight += weight;
         }
@@ -1801,8 +1866,7 @@ static bool ptex_eval_triangle(const CPtexTexture *ptx, i32 face_id, f32 u, f32 
     ptex_triangle_apply(&ctx, k, face_id, 0);
     // Invalid UV pairs outside the triangle can miss every texel.
     if (!(weight > 0.0f)) return false;
-    f32 one = ptx->datatype == 0 ? 255.0f : (ptx->datatype == 1 ? 65535.0f : 1.0f);
-    f32 scale = 1.0f / (weight * one);
+    f32 scale = 1.0f / (weight * ptex_one(ptx->datatype));
     for (i32 i = 0; i < nchan; ++i) out[i] = sum[i] * scale;
     return true;
 }
@@ -1863,8 +1927,8 @@ static bool ptex_eval_bspline(const CPtexTexture *ptx, i32 face_id, f32 u_in, f3
     };
     ptex_k_split_and_apply(&ctx, &k, face_id, fi, 0);
 
-    // ptex_load_chan already normalizes U8/U16 to [0, 1], so divide only by weight.
-    f32 scale = (weight != 0.0f) ? (1.0f / weight) : 0.0f;
+    // Normalize integer channels once, after combining all faces.
+    f32 scale = (weight != 0.0f) ? (1.0f / (weight * ptex_one(ptx->datatype))) : 0.0f;
     for (i32 c = 0; c < n_chans; ++c)
         out[c] = res_buf[c] * scale;
     return true;

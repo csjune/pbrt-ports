@@ -811,10 +811,11 @@ static std::string inTestDir(const std::string &path) {
     return path;
 }
 
-TEST(ImageIO, TrianglePtex) {
+enum class PtexTestFile { Triangle, Quad, TiledHalf };
+
+static std::string MakePtexTestFile(PtexTestFile kind) {
     // Build a Ptex v1 file from its little-endian fields (PtexIO.h).
-    // Two 4x4 uint8 faces share edge 1 of face 0 and edge 2 of face 1.
-    // Omit stored MIPs to exercise packed triangle reduction as well.
+    // Omit stored MIPs to exercise the reader's dynamic reduction.
     auto le = [](uint64_t value, int bytes = 4) {
         std::string s;
         for (int i = 0; i < bytes; ++i)
@@ -829,36 +830,98 @@ TEST(ImageIO, TrianglePtex) {
     };
     // FaceInfo stores log2 dimensions, packed adjacent edges, flags and face IDs.
     const std::string none = le(0xffffffffu);
-    std::string face0 = std::string{2, 2, 2 << 2, 0} + none + le(1) + none + none;
-    std::string face1 = std::string{2, 2, 1 << 4, 1} + none + none + le(0) + none;
-    std::string faces = zip(face0 + face1);
-    std::string pixels;
-    int sum = 0;
-    for (int y = 0; y < 4; ++y)
-        for (int x = 0; x < 4; ++x) {
-            int value = 29 * x + 7 * y + 13 * x * y;
-            sum += value;
-            pixels.push_back(char(value));
-        }
-    std::string constant = le(231, 1);
-    std::string averages = zip(le(sum / 16, 1) + constant);
-    std::string data = zip(pixels);
-    // FaceDataHeader uses the high two bits for the encoding (zipped, constant).
-    std::string blocks = zip(le((1u << 30) | data.size()) + le(1));
-    std::string level = blocks + data + constant;
-    std::string info = le(level.size(), 8) + le(blocks.size()) + le(2);
-    // Version, triangle mesh, uint8, no alpha, then the counts and block sizes.
-    std::string header = "Ptex" + le(1) + le(0) + le(0) + none +
-                         le(1, 2) + le(1, 2) + le(2) + le(0) +
+    bool triangle = kind == PtexTestFile::Triangle;
+    bool tiled = kind == PtexTestFile::TiledHalf;
+    int count = triangle ? 2 : 1;
+    std::string faces;
+    if (triangle) {
+        // Two triangles share edge 1 of face 0 and edge 2 of face 1.
+        std::string face0 = std::string{2, 2, 2 << 2, 0} + none + le(1) + none + none;
+        std::string face1 = std::string{2, 2, 1 << 4, 1} + none + none + le(0) + none;
+        faces = zip(face0 + face1);
+    } else
+        faces = zip(std::string{2, 2, 0, 0} + none + none + none + none);
+
+    // FaceDataHeader uses the high two bits for the encoding.
+    std::string averages, blocks, data;
+    if (tiled) {
+        // Four 2x2 tiles. Two are constant, the others contain pairs that
+        // average to exactly halfway between consecutive binary16 values.
+        std::string constant = le(0x3a00, 2);
+        std::string row = le(0x3800, 2) + le(0x3801, 2);
+        std::string tile = zip(row + row);
+        std::string code = le((1u << 30) | tile.size());
+        std::string tiles = zip(le(2) + le(2) + code + code);
+        data = le(1, 1) + le(1, 1) + le(tiles.size()) + tiles +
+               constant + constant + tile + tile;
+        blocks = zip(le((3u << 30) | data.size()));
+        averages = zip(le(0x3900, 2));
+    } else {
+        std::string pixels;
+        int sum = 0;
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                int value = 29 * x + 7 * y + 13 * x * y;
+                sum += value;
+                pixels.push_back(char(value));
+            }
+        std::string constant = triangle ? le(231, 1) : "";
+        averages = zip(le(sum / 16, 1) + constant);
+        data = zip(pixels);
+        blocks = zip(le((1u << 30) | data.size()) + (triangle ? le(1) : ""));
+        data += constant;
+    }
+    std::string level = blocks + data;
+    std::string info = le(level.size(), 8) + le(blocks.size()) + le(count);
+    // Version, mesh type, data type, no alpha, then the counts and block sizes.
+    std::string header = "Ptex" + le(1) + le(triangle ? 0 : 1) + le(tiled ? 2 : 0) + none +
+                         le(1, 2) + le(1, 2) + le(count) + le(0) +
                          le(faces.size()) + le(averages.size()) + le(info.size()) +
                          le(0) + le(level.size(), 8) + le(0, 8);
+    return header + faces + averages + info + level + le(0, 8);
+}
+
+TEST(ImageIO, QuadPtex) {
+    for (PtexTestFile kind : {PtexTestFile::Quad, PtexTestFile::TiledHalf}) {
+        bool tiled = kind == PtexTestFile::TiledHalf;
+        std::string path = inTestDir(tiled ? "quad-tiled.ptx" : "quad-filter.ptx");
+        if (FileExists(path)) {
+            ADD_FAILURE() << "Test output already exists: " << path;
+            return;
+        }
+        ASSERT_TRUE(WriteFileContents(path, MakePtexTestFile(kind)));
+        FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
+        auto sample = [&](float u, float v, float du, float dv) {
+            TextureEvalContext ctx;
+            ctx.faceIndex = 0;
+            ctx.uv = Point2f(u, v);
+            ctx.dudx = du;
+            ctx.dvdy = dv;
+            ctx.dvdx = ctx.dudy = 0;
+            return texture.Evaluate(ctx);
+        };
+        // Regenerate with the bundled PtexFilter::f_bspline using
+        // filter->eval(&value, 0, 1, 0, u, v, du, 0, 0, dv).
+        if (tiled) {
+            EXPECT_EQ(sample(.25f, .25f, 0, 0), 0x1.7d55fcp-1f);
+            EXPECT_EQ(sample(.75f, .75f, .5f, 0), 0x1.02e954p-1f);
+            EXPECT_EQ(sample(.75f, .625f, 0, .5f), 0x1.243232p-1f);
+        } else {
+            EXPECT_EQ(sample(0, 0, 0, 0), 0x1.84679ep-9f);
+            EXPECT_EQ(sample(.375f, .375f, .5f, .5f), 0x1.a7e0c4p-3f);
+            EXPECT_EQ(sample(.375f, .375f, .7f, .85f), 0x1.e5742ap-3f);
+        }
+        EXPECT_TRUE(RemoveFile(path));
+    }
+}
+
+TEST(ImageIO, TrianglePtex) {
     const std::string path = inTestDir("triangle-filter.ptx");
     if (FileExists(path)) {
         ADD_FAILURE() << "Test output already exists: " << path;
         return;
     }
-    std::string contents = header + faces + averages + info + level + le(0, 8);
-    ASSERT_TRUE(WriteFileContents(path, contents));
+    ASSERT_TRUE(WriteFileContents(path, MakePtexTestFile(PtexTestFile::Triangle)));
     FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
     auto sample = [&](int face, float u, float v, float ux, float vx, float uy, float vy) {
         TextureEvalContext ctx;

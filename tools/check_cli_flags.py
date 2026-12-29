@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 
+from check_sppm import command
+
 
 BASE_SCENE = '''Film "rgb" "bool savefp16" false "integer xresolution" {w} "integer yresolution" {h}
 LookAt 0 0 -4  0 0 0  0 1 0
@@ -385,7 +387,7 @@ def check_include_links(exe, root):
     def render(directive, *, fail=False):
         src.write_text(header + directive + '\n', encoding='utf-8')
         out.unlink(missing_ok=True)
-        result = subprocess.run([str(exe), '--quiet', '--nthreads', '1', '--outfile',
+        result = subprocess.run([*command(exe), '--quiet', '--nthreads', '1', '--outfile',
                                  str(out), str(src.relative_to(root))], cwd=root,
                                 capture_output=True, timeout=30)
         if fail:
@@ -420,11 +422,11 @@ def run_cli_checks(exe, port, *, fp64=False):
         scene.write_text(BASE_SCENE.format(w=64, h=64, spp=4), encoding='ascii')
 
         def run(args, check=True):
-            return subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, check=check)
+            return subprocess.run(command(exe) + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_camera_medium(run, root)
-        check_shadow_medium(run, root, bidirectional=port in ('v4o', 'cpp'))
-        if port == 'cpp' and sys.platform in ('linux', 'darwin'):
+        check_shadow_medium(run, root, bidirectional=port in ('v4o', 'cpp', 'cs'))
+        if port in ('cpp', 'cs') and sys.platform in ('linux', 'darwin'):
             check_include_links(exe, root)
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
@@ -496,7 +498,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         _, _, vm = read_pfm(out_m)
         _, _, vfd = read_pfm(out_fd)
         assert vm != vfd, '--force-diffuse did not change mirror conductor render'
-        if port in ('v4o', 'cpp'):
+        if port in ('v4o', 'cpp', 'cs'):
             out_fd.unlink()
             result = run(['--quiet', '--nthreads', '1', '--wavefront', '--force-diffuse',
                           '--outfile', str(out_fd), str(mir)], check=False)
@@ -519,9 +521,9 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port in ('minst', 'v4o', 'cpp'):
+        if port in ('minst', 'v4o', 'cpp', 'cs'):
             check_render_coord_sys(run, root, fp64)
-        if port in ('v4o', 'cpp'):
+        if port in ('v4o', 'cpp', 'cs'):
             check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):
@@ -548,7 +550,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--port', choices=('c', 'll', 'minst', 'zig', 'cpp', 'v4o'), required=True)
+    ap.add_argument('--port', choices=('c', 'll', 'minst', 'zig', 'cpp', 'v4o', 'cs'), required=True)
     ap.add_argument('--fp64', action='store_true', help='Use the double-precision camera fixture')
     ap.add_argument('renderer', type=Path)
     args = ap.parse_args()

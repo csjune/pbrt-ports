@@ -247,7 +247,7 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth, int sa
             }
 
             if (!material) {
-                Interaction intr(w.pi, w.n);
+                Interaction intr(w.pi, w.n, ray.time);
                 intr.mediumInterface = &w.mediumInterface;
                 Ray newRay = intr.SpawnRay(ray.d);
                 nextRayQueue->PushIndirectRay(

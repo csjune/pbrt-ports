@@ -17,6 +17,9 @@ from check_sppm import render
 from render_cases import cases, mix_scene, write_maps
 
 
+SHUTTER_CASES = ('subsurface/', 'boundary-time/')
+
+
 def difference(expected, actual, width, height):
     """Identify the first unequal sample in file order, including signed zero."""
     if len(expected) != len(actual) or len(actual) != width * height * 12:
@@ -141,7 +144,7 @@ def check_photon_boundary(edge, wide, narrow):
 
 def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
     errors = []
-    subsurface = case.name.startswith('subsurface/')
+    shutter = case.name.startswith(SHUTTER_CASES)
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         source = root / 'scene.pbrt'
@@ -154,7 +157,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                 source.write_text(scene, encoding='utf-8')
                 return render(exe, root, threads, *case.size, seed=cli_seed,
                               flags=('--quiet', *flags), timeout=timeout,
-                              allow_black=subsurface and scene != case.control)
+                              allow_black=shutter and scene != case.control)
 
             def choices(exe, image):
                 palette = [frame(exe, scene=mix_scene(f'NamedMaterial "{name}"'))
@@ -218,12 +221,13 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
                     for exe, image, label in results:
-                        if subsurface:
+                        if shutter:
+                            group = case.name.partition('/')[0]
                             # Require a lit endpoint and a black negative control
                             # even if both renderers lose time in exactly the same way.
-                            stage = f'{label} subsurface shutter control'
+                            stage = f'{label} {group} shutter control'
                             check(stage, frame(exe, scene=case.control), image)
-                            stage = f'{label} subsurface dark control'
+                            stage = f'{label} {group} dark control'
                             check(stage, bytes(len(image)), frame(exe, scene=case.contrast))
                         elif case.name.startswith('photon-grid/') and case.contrast:
                             stage = f'{label} SPPM radius boundary'
@@ -291,7 +295,7 @@ def main():
         elif args.mode == 'ties':
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
-            bank = (c for c in bank if c.contrast and not c.name.startswith(('photon-grid/', 'subsurface/')))
+            bank = (c for c in bank if c.contrast and not c.name.startswith(('photon-grid/', *SHUTTER_CASES)))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')))
         elif args.mode == 'seeds':

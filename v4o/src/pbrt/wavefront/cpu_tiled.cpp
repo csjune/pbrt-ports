@@ -490,7 +490,7 @@ class CPUTiledRunner {
             }
 
             if (!material) {
-                Interaction intr(w.pi, w.n);
+                Interaction intr(w.pi, w.n, ray.time);
                 intr.mediumInterface = &w.mediumInterface;
                 Ray newRay = intr.SpawnRay(ray.d);
                 nextRays.push_back(RayWorkItem{newRay, w.depth, lambda, w.pixelIndex,

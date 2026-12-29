@@ -124,6 +124,12 @@ without changing its center direction. A bilinear patch must keep the center
 pixel dark and both neighboring pixels lit. Each renderer also has to match a
 pair of triangles covering the same square in path and CPU wavefront tracing.
 
+The two `boundary-time/*` inputs follow a camera ray from a homogeneous
+medium through a transparent interface. The animated sphere is already out
+of view while the shutter is open. A reset to time zero brings it back into
+view and blocks the entire environment. Both volume and wavefront tracing
+must match their own lit final-pose control and black initial-pose control.
+
 Six `subsurface/*` inputs check ray time inside and after a scattering object
 in both CPU volume tracing and wavefront mode. A moving sphere reaches the
 same final pose before the shutter opens in two animations. A moving panel

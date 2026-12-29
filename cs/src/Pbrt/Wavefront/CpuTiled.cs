@@ -656,7 +656,7 @@ public sealed partial class WavefrontPathIntegrator
 
             if (material == null)
             {
-                Interaction intr = new(w.pi, w.n) { mediumInterface = w.mediumInterface };
+                Interaction intr = new(w.pi, w.n, ray.time) { mediumInterface = w.mediumInterface };
                 Ray newRay = intr.SpawnRay(ray.d);
                 nextRays.Push(new RayWorkItem
                 {

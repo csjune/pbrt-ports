@@ -480,6 +480,46 @@ ActiveTransform All'''
                     yield Case(f'motion/{label}/{kind}/{mode}/{coord}', text, (23,), WAVE if wave else ())
 
 
+def medium_boundary_motion():
+    # The camera starts in fog. An interface exits into vacuum before
+    # the ray reaches a sphere that has moved completely out of view.
+    text = '''Option "rendercoordsys" "world"
+Film "rgb" "bool savefp16" false "integer xresolution" 12 "integer yresolution" 12
+PixelFilter "box"
+TransformTimes 0 0.25
+LookAt 0 0 -5  0 0 0  0 1 0
+MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0.01 0.01 0.01] "rgb sigma_s" [0 0 0]
+MediumInterface "fog" "fog"
+Camera "perspective" "float fov" 12 "float shutteropen" 0.5 "float shutterclose" 1
+Sampler "sobol" "integer pixelsamples" 4
+Integrator "volpath" "integer maxdepth" 2
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+AttributeBegin
+MediumInterface "fog" ""
+Material "interface"
+Translate 0 0 -3
+Shape "disk" "float radius" 3
+AttributeEnd
+AttributeBegin
+Material "diffuse" "rgb reflectance" [0 0 0]
+ActiveTransform StartTime
+Translate 0 0 0
+ActiveTransform EndTime
+Translate 8 0 0
+ActiveTransform All
+Shape "sphere" "float radius" 1.5
+AttributeEnd
+'''
+    # Clamping the motion interval to either side of the shutter
+    # exercises both endpoints with the same animated shape.
+    final = text.replace('TransformTimes 0 0.25', 'TransformTimes -0.25 0')
+    initial = text.replace('TransformTimes 0 0.25', 'TransformTimes 1 1.25')
+    for mode, flags in (('volpath', ()), ('wavefront', WAVE)):
+        yield Case(f'boundary-time/{mode}', text, (1, 7), flags, (12, 12), replay=True,
+                   control=final, contrast=initial)
+
+
 def subsurface_motion():
     # All camera samples see the final pose. Resetting time to zero anywhere
     # along a subsurface path instead selects the initial pose.
@@ -1638,6 +1678,7 @@ def cases(fp64=False):
     yield from varying_alpha()
     yield from patterns()
     yield from moving()
+    yield from medium_boundary_motion()
     yield from subsurface_motion()
     yield from sampling()
     yield from cameras()

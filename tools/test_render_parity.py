@@ -30,7 +30,7 @@ class CaseTests(unittest.TestCase):
                 'measured': 25, 'light': 42, 'image-light': 48,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
-                'motion': 54, 'subsurface': 6, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
+                'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
                 'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 3,
                 'tie': 125, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
@@ -71,16 +71,20 @@ class CaseTests(unittest.TestCase):
                             self.assertEqual(c.size, (1, 1))
                             self.assertIn('--disable-pixel-jitter', c.flags)
                         self.assertEqual(c.text.split('WorldBegin')[1], c.control.split('WorldBegin')[1])
-                elif c.name.startswith('subsurface/'):
+                elif c.name.startswith(('subsurface/', 'boundary-time/')):
                     self.assertTrue(c.replay and c.control and c.contrast)
                     self.assertEqual(c.seeds, (1, 7))
                     self.assertEqual(c.flags, ('--wavefront',) if c.name.endswith('/wavefront') else ())
                     self.assertIn('TransformTimes 0 0.25', c.text)
                     self.assertIn('"float shutteropen" 0.5 "float shutterclose" 1', c.text)
-                    self.assertIn('Material "subsurface"', c.text)
+                    if c.name.startswith('boundary-time/'):
+                        self.assertIn('Material "interface"', c.text)
+                        self.assertIn('MediumInterface "fog" ""', c.text)
+                    else:
+                        self.assertIn('Material "subsurface"', c.text)
                     self.assertIn('Integrator "volpath"', c.text)
                     self.assertEqual(c.text.count('ActiveTransform StartTime'), 1)
-                    if c.name.startswith('subsurface/probe/'):
+                    if c.name.startswith(('subsurface/probe/', 'boundary-time/')):
                         self.assertEqual(c.control, c.text.replace('TransformTimes 0 0.25', 'TransformTimes -0.25 0'))
                         self.assertEqual(c.contrast, c.text.replace('TransformTimes 0 0.25', 'TransformTimes 1 1.25'))
                     else:
@@ -336,8 +340,15 @@ class OutputTests(unittest.TestCase):
         self.assertIn('candidate replay', failure)
 
     @patch('check_render_parity.render')
-    def test_subsurface_controls_reject_shared_time_loss(self, run):
-        case = Case('subsurface/shadow/wavefront', 'moving', size=(1, 1), control='lit', contrast='blocked')
+    def test_shutter_controls_reject_shared_time_loss(self, run):
+        for name in ('subsurface/shadow/wavefront', 'boundary-time/wavefront'):
+            with self.subTest(name=name):
+                run.reset_mock()
+                self.check_shutter_controls(run, name)
+
+    def check_shutter_controls(self, run, name):
+        group = name.partition('/')[0]
+        case = Case(name, 'moving', size=(1, 1), control='lit', contrast='blocked')
         lit, black = pixel(1), pixel(0)
         run.side_effect = [lit, lit, lit, black, lit, black]
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
@@ -348,10 +359,10 @@ class OutputTests(unittest.TestCase):
             errors = compare(case, Path('v4'), Path('port'), 1)
             self.assertEqual(len(errors), 2)
             for error, label in zip(errors, ('reference', 'candidate')):
-                self.assertIn(f'{label} subsurface shutter control', error)
+                self.assertIn(f'{label} {group} shutter control', error)
         run.side_effect = [lit, lit, lit, black, lit, lit]
         failure, = compare(case, Path('v4'), Path('port'), 1)
-        self.assertIn('candidate subsurface dark control', failure)
+        self.assertIn(f'candidate {group} dark control', failure)
 
     @patch('check_render_parity.render')
     def test_photon_boundary_checks_each_renderer(self, run):

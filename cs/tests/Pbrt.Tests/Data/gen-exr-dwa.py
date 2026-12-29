@@ -51,6 +51,14 @@ OpenEXR.File({'compression': OpenEXR.DWAA_COMPRESSION, 'type': OpenEXR.tiledimag
               for k, layer in enumerate(['diffuse', 'specular'])
               for i, c in enumerate('RGB')}).write(os.path.join(out, 'dwaa-tiled-layers.exr'))
 
+# A single tile with an inverse DCT rounding boundary at (5, 6).
+y, x = np.mgrid[:8, :8]
+td = OpenEXR.TileDescription()
+td.xSize, td.ySize = 8, 8
+OpenEXR.File({'compression': OpenEXR.DWAA_COMPRESSION, 'type': OpenEXR.tiledimage, 'tiles': td},
+             {'Y': ((155 + 10*x + 8*y + 6*x*y) / 512).astype(np.float32)}).write(
+                 os.path.join(out, 'dwaa-idct.exr'))
+
 # Multi-part: a DWAB part (which is read) and a ZIP part
 h, w = 20, 300
 parts = [OpenEXR.Part({'compression': OpenEXR.DWAB_COMPRESSION, 'type': OpenEXR.scanlineimage,

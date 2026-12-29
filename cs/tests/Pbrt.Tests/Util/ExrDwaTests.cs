@@ -4,7 +4,7 @@
 //
 // Tests for reading DWAA/DWAB-compressed, B44 perceptually linear and
 // multi-part OpenEXR files
-// (Util/ExrDwa.cs, Util/Exr.cs), which pbrt has no tests for. The files in
+// (Util/ExrDwa.cs, Util/Exr.cs). The files in
 // Data/ were written with the OpenEXR Python bindings (Data/gen-exr-dwa.py);
 // the expected values are what pbrt-v4's C++ imgtool reads from them (the
 // spot-checked pixels are from "imgtool cat", and the hashes cover all pixel
@@ -34,6 +34,49 @@ public class ExrDwaTests
         Assert.Equal(expected.Length, image.NChannels());
         for (int c = 0; c < expected.Length; ++c)
             Assert.Equal(expected[c], image.GetChannel(p, c));
+    }
+
+    [Fact]
+    public void DwaIdctOrder()
+    {
+        // Both passes of the inverse DCT affect rounding to half at (5, 6)
+        // before conversion back to linear Y. Matches cpp ImageIO.DwaIdctOrder.
+        Image image = Image.Read(DataFile("dwaa-idct.exr")).image;
+        Assert.Equal(PixelFormat.Float, image.Format());
+        Assert.Equal(new Point2i(8, 8), image.Resolution());
+        CheckPixel(image, new Point2i(5, 6), .845703125f);
+    }
+
+    [Theory]
+    [InlineData(PixelFormat.Half)]
+    [InlineData(PixelFormat.Float)]
+    public void RawDwaChunk(PixelFormat format)
+    {
+        string path = ImageTests.InTestDir($"dwa-{Guid.NewGuid():N}.exr");
+        try
+        {
+            // A single sample is too small to compress. Only the header
+            // changes when it is stored as a raw chunk in DWAA or DWAB.
+            Image source = new(format, new Point2i(1, 1), ["Y"]);
+            source.SetChannel(default, 0, .625f);
+            Assert.True(source.Write(path));
+            byte[] data = File.ReadAllBytes(path);
+            ReadOnlySpan<byte> attribute = "compression\0compression\0\u0001\0\0\0"u8;
+            int index = data.AsSpan().IndexOf(attribute);
+            Assert.True(index >= 0);
+            foreach (byte mode in new byte[] { 8, 9 })
+            {
+                data[index + attribute.Length] = mode;
+                File.WriteAllBytes(path, data);
+                Image read = Image.Read(path).image;
+                Assert.Equal(format, read.Format());
+                CheckPixel(read, default, .625f);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

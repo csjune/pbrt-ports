@@ -239,7 +239,7 @@ void WavefrontPathIntegrator::EvaluateMaterialAndBSDF(MaterialEvalQueue *evalQue
                         w.material->HasSubsurfaceScattering()) {
                         bssrdfEvalQueue->Push(w.material, lambda, beta, r_u,
                                               Point3f(w.pi), wo, w.n, ns, dpdus, w.uv,
-                                              w.depth, w.mediumInterface, etaScale,
+                                              w.time, w.depth, w.mediumInterface, etaScale,
                                               w.pixelIndex);
                     } else {
                         Ray ray = SpawnRay(w.pi, w.n, w.time, wi);

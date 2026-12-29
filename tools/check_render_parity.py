@@ -141,6 +141,7 @@ def check_photon_boundary(edge, wide, narrow):
 
 def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
     errors = []
+    subsurface = case.name.startswith('subsurface/')
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         source = root / 'scene.pbrt'
@@ -152,7 +153,8 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
             def frame(exe, threads=1, scene=case.text, cli_seed=seed, flags=case.flags):
                 source.write_text(scene, encoding='utf-8')
                 return render(exe, root, threads, *case.size, seed=cli_seed,
-                              flags=('--quiet', *flags), timeout=timeout)
+                              flags=('--quiet', *flags), timeout=timeout,
+                              allow_black=subsurface and scene != case.control)
 
             def choices(exe, image):
                 palette = [frame(exe, scene=mix_scene(f'NamedMaterial "{name}"'))
@@ -215,7 +217,14 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
                     for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
-                        if case.name.startswith('photon-grid/') and case.contrast:
+                        if subsurface:
+                            # Require a lit endpoint and a black negative control
+                            # even if both renderers lose time in exactly the same way.
+                            stage = f'{label} subsurface shutter control'
+                            check(stage, frame(exe, scene=case.control), image)
+                            stage = f'{label} subsurface dark control'
+                            check(stage, bytes(len(image)), frame(exe, scene=case.contrast))
+                        elif case.name.startswith('photon-grid/') and case.contrast:
                             stage = f'{label} SPPM radius boundary'
                             check_photon_boundary(image, frame(exe, scene=case.control),
                                                   frame(exe, scene=case.contrast))
@@ -278,7 +287,7 @@ def main():
         elif args.mode == 'ties':
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
-            bank = (c for c in bank if c.contrast and not c.name.startswith('photon-grid/'))
+            bank = (c for c in bank if c.contrast and not c.name.startswith(('photon-grid/', 'subsurface/')))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')))
         elif args.mode == 'seeds':

@@ -465,6 +465,65 @@ ActiveTransform All'''
                     yield Case(f'motion/{label}/{kind}/{mode}/{coord}', text, (23,), WAVE if wave else ())
 
 
+def subsurface_motion():
+    # All camera samples see the final pose. Resetting time to zero anywhere
+    # along a subsurface path instead selects the initial pose.
+    for kind in ('probe', 'shadow', 'indirect'):
+        probe, indirect = kind == 'probe', kind == 'indirect'
+        start, end = (8, 0) if probe else (20, 80)
+        motion = f'''ActiveTransform StartTime
+Translate {start} 0 0
+ActiveTransform EndTime
+Translate {end} 0 0
+ActiveTransform All'''
+        light = '30 0 -20' if indirect else '40 0 -40'
+        eta = ' "float eta" 1' if indirect else ''
+        text = f'''Option "rendercoordsys" "world"
+Film "rgb" "bool savefp16" false "integer xresolution" 12 "integer yresolution" 12
+PixelFilter "box"
+TransformTimes 0 0.25
+LookAt 0 0 -5  0 0 0  0 1 0
+Camera "perspective" "float fov" 30 "float shutteropen" 0.5 "float shutterclose" 1
+Sampler "sobol" "integer pixelsamples" 16
+Integrator "volpath" "integer maxdepth" {2 if indirect else 1}
+WorldBegin
+LightSource "point" "point3 from" [{light}] "rgb I" [12000 10500 9000]
+AttributeBegin
+Material "subsurface" "string name" "Apple" "float scale" 3 "float roughness" 0{eta}
+{motion if probe else ''}
+Shape "sphere" "float radius" 1
+AttributeEnd
+'''
+        if probe:
+            # Keep the animated primitive in both controls. A static sphere
+            # follows a different intersection path with different rounding.
+            control = text.replace('TransformTimes 0 0.25', 'TransformTimes -0.25 0')
+            contrast = text.replace('TransformTimes 0 0.25', 'TransformTimes 1 1.25')
+        else:
+            # The panel starts between sphere and light and ends behind both
+            # the light and the optional white bounce wall.
+            text += f'''AttributeBegin
+Material "diffuse" "rgb reflectance" [0 0 0]
+{motion}
+Shape "trianglemesh" "point3 P" [0 -80 -80  0 -80 80  0 80 80  0 80 -80] "integer indices" [0 1 2  0 2 3]
+AttributeEnd
+'''
+            if indirect:
+                # Block direct light at x=29. Only a ray reaching the lit
+                # wall at x=40 can illuminate the sphere at depth two.
+                text += '''Material "diffuse" "rgb reflectance" [0 0 0]
+Shape "trianglemesh" "point3 P" [29 -2 -22  29 -2 -17  29 2 -17  29 2 -22] "integer indices" [0 1 2  0 2 3]
+Material "diffuse" "rgb reflectance" [0.9 0.9 0.9]
+Shape "trianglemesh" "point3 P" [40 -80 -80  40 -80 80  40 80 80  40 80 -80] "integer indices" [0 1 2  0 2 3]
+'''
+            control = text.replace(motion, f'Translate {end} 0 0')
+            contrast = (control.replace('"integer maxdepth" 2', '"integer maxdepth" 1')
+                        if indirect else text.replace(motion, f'Translate {start} 0 0'))
+        for mode, flags in (('volpath', ()), ('wavefront', WAVE)):
+            yield Case(f'subsurface/{kind}/{mode}', text, (1, 7), flags, (12, 12), replay=True,
+                       control=control, contrast=contrast)
+
+
 def measured_table(phi, theta, wavelengths):
     """A small tensor file with positive, nonconstant BRDF and sampling data."""
     fields = []
@@ -1504,6 +1563,7 @@ def cases(fp64=False):
     yield from varying_alpha()
     yield from patterns()
     yield from moving()
+    yield from subsurface_motion()
     yield from sampling()
     yield from cameras()
     yield from surfaces()

@@ -66,7 +66,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,635 cases, 2,106 seed comparisons and 397 four-thread replays
+The suite contains 1,641 cases, 2,118 seed comparisons and 409 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -74,6 +74,15 @@ materials, imported objects, displacement and closest-hit traversal. The
 occlusion, simple path tracing with independent light and BSDF sampling switches,
 and simple volume paths through scattering and emitting media. These 35 inputs
 must produce positive radiance and change when the seed changes.
+
+Six `subsurface/*` inputs check ray time inside and after a scattering object
+in both CPU volume tracing and wavefront mode. A moving sphere reaches the
+same final pose before the shutter opens in two animations. A moving panel
+tests the shadow ray and the continuation toward a lit wall separately.
+Each renderer must match its own lit control and reproduce a black frame
+when the sphere is out of view, the panel blocks the light, or the path
+cannot reach the wall at the requested depth. These controls detect shared
+errors even when the v4 and v4o images match each other.
 
 All 15 `integrator/sppm/*` inputs compare each renderer at one and four threads.
 Twelve fix the camera sampler seed while varying the photon seed. They cover

@@ -36,9 +36,9 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
 
             pstd::optional<BSSRDFProbeSegment> probeSeg = bssrdf.SampleSp(uc, u);
             if (probeSeg)
-                subsurfaceScatterQueue->Push(probeSeg->p0, probeSeg->p1, w.depth,
-                                             material, bssrdf, lambda, w.beta, w.r_u,
-                                             w.mediumInterface, w.etaScale, w.pixelIndex);
+                subsurfaceScatterQueue->Push(
+                    probeSeg->p0, probeSeg->p1, w.time, w.depth, material, bssrdf, lambda,
+                    w.beta, w.r_u, w.mediumInterface, w.etaScale, w.pixelIndex);
         });
 
     aggregate->IntersectOneRandom(maxQueueSize, subsurfaceScatterQueue);
@@ -67,7 +67,6 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
             Vector3f wo = bssrdfSample.wo;
             BSDF &bsdf = bssrdfSample.Sw;
-            Float time = 0;  // TODO: pipe through
 
             // NOTE: the remainder is copied from the Material/BSDF eval method.
             // Will unify into shared fragments in the book...
@@ -112,7 +111,7 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
                     }
 
                     if (beta) {
-                        Ray ray = SpawnRay(intr.pi, intr.n, time, wi);
+                        Ray ray = SpawnRay(intr.pi, intr.n, w.time, wi);
                         if (haveMedia)
                             // TODO: should always just take outside in this case?
                             ray.medium = Dot(ray.d, intr.n) > 0
@@ -191,7 +190,8 @@ void WavefrontPathIntegrator::SampleSubsurface(int wavefrontDepth) {
                          SafeDiv(Ld, r_u)[0], SafeDiv(Ld, r_u)[1],
                          SafeDiv(Ld, r_u)[2], SafeDiv(Ld, r_u)[3]);
 
-                Ray ray = SpawnRayTo(intr.pi, intr.n, time, ls->pLight.pi, ls->pLight.n);
+                Ray ray =
+                    SpawnRayTo(intr.pi, intr.n, w.time, ls->pLight.pi, ls->pLight.n);
                 if (haveMedia)
                     // TODO: as above, always take outside here?
                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside

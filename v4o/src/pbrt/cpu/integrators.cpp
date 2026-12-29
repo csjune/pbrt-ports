@@ -1927,6 +1927,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
                 beta *= bssrdfSample.Sp / pdf;
                 r_u *= bssrdfSample.pdf / bssrdfSample.pdf[0];
                 SurfaceInteraction pi = ssi;
+                pi.time = ray.time;
                 pi.wo = bssrdfSample.wo;
                 prevIntrContext = LightSampleContext(pi);
                 // Possibly regularize subsurface BSDF

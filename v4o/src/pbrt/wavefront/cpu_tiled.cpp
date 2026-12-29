@@ -722,7 +722,7 @@ class CPUTiledRunner {
                         w.material->HasSubsurfaceScattering()) {
                         st.bssrdfEvalQueue.push_back(GetBSSRDFAndProbeRayWorkItem{
                             w.material, lambda, beta, r_u, Point3f(w.pi), wo, w.n, ns,
-                            dpdus, w.uv, w.depth, w.mediumInterface, etaScale,
+                            dpdus, w.uv, w.time, w.depth, w.mediumInterface, etaScale,
                             w.pixelIndex});
                     } else {
                         Ray ray = SpawnRay(w.pi, w.n, w.time, wi);
@@ -919,6 +919,7 @@ class CPUTiledRunner {
                 SubsurfaceScatterWorkItem sw{};
                 sw.p0 = probeSeg->p0;
                 sw.p1 = probeSeg->p1;
+                sw.time = w.time;
                 sw.depth = w.depth;
                 sw.material = material;
                 sw.bssrdf = bssrdf;
@@ -939,7 +940,7 @@ class CPUTiledRunner {
         for (auto &w : st.subsurfaceScatterQueue) {
             uint64_t seed = Hash(w.p0, w.p1);
             WeightedReservoirSampler<SubsurfaceInteraction> wrs(seed);
-            Interaction base(w.p0, 0.f, Medium());
+            Interaction base(w.p0, w.time, Medium());
             while (prim) {
                 Ray r = base.SpawnRayTo(w.p1);
                 if (r.d == Vector3f(0, 0, 0))
@@ -975,7 +976,6 @@ class CPUTiledRunner {
             const RaySamples &raySamples = st.samples[w.pixelIndex];
             Vector3f wo = bssrdfSample.wo;
             BSDF &bsdf = bssrdfSample.Sw;
-            Float time = 0;
 
             // Indirect
             {
@@ -1003,7 +1003,7 @@ class CPUTiledRunner {
                             beta /= 1 - q;
                     }
                     if (beta) {
-                        Ray ray = SpawnRay(intr.pi, intr.n, time, wi);
+                        Ray ray = SpawnRay(intr.pi, intr.n, w.time, wi);
                         if (wf.haveMedia)
                             ray.medium = Dot(ray.d, intr.n) > 0
                                              ? w.mediumInterface.outside
@@ -1047,7 +1047,8 @@ class CPUTiledRunner {
                 SampledSpectrum r_l = r_u * lightPDF;
                 SampledSpectrum r_u_dir = r_u * bsdfPDF;
                 SampledSpectrum Ld = beta * ls->L;
-                Ray ray = SpawnRayTo(intr.pi, intr.n, time, ls->pLight.pi, ls->pLight.n);
+                Ray ray =
+                    SpawnRayTo(intr.pi, intr.n, w.time, ls->pLight.pi, ls->pLight.n);
                 if (wf.haveMedia)
                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside
                                                         : w.mediumInterface.inside;

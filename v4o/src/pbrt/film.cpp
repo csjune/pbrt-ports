@@ -932,7 +932,8 @@ PBRT_CPU_GPU void SpectralFilm::AddSplat(Point2f p, SampledSpectrum L,
         rgb *= maxComponentValue / m;
 
     // Spectral clamping and normalization.
-    Float lm = L.MaxComponentValue();
+    // Match AddSample: inactive wavelengths cannot set the clamp scale.
+    Float lm = lambda.SecondaryTerminated() ? L[0] : L.MaxComponentValue();
     if (lm > maxComponentValue)
         L *= maxComponentValue / lm;
     L = SafeDiv(L, lambda.PDF()) / NSpectrumSamples;

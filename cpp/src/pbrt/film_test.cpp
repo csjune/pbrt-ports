@@ -119,6 +119,38 @@ TEST(SpectralFilm, SplatMatchesSample) {
     }
 }
 
+// In a one-bucket film the surviving wavelength estimates the whole bucket.
+// Inactive values must not affect clamping of that wavelength.
+TEST(SpectralFilm, TerminatedSplatClamping) {
+    BoxFilter filter;
+    Point2i res(3, 1);
+    FilmBaseParameters fp(res, Bounds2i(Point2i(0, 0), res), &filter, 35,
+                          PixelSensor::CreateDefault(), "test.exr");
+    SpectralFilm film(fp, 400, 700, 1, RGBColorSpace::sRGB, 4, false);
+    auto lambda = film.SampleWavelengths(0.125f);
+
+    // Before termination the largest secondary value halves every component.
+    SampledSpectrum full(8);
+    full[0] = 2;
+    film.AddSplat(Point2f(0.5f, 0.5f), full, lambda);
+
+    lambda.TerminateSecondary();
+    for (int i = 0; i < 2; ++i) {
+        SampledSpectrum L(1024);
+        L[0] = i == 0 ? 2 : 8;
+        film.AddSplat(Point2f(i + 1.5f, 0.5f), L, lambda);
+    }
+
+    ImageMetadata metadata;
+    Image image = film.GetImage(&metadata);
+    ASSERT_EQ(image.NChannels(), 4);
+    Float radiance[] = {4 - Float(3) / NSpectrumSamples, 2, 4};
+    for (int i = 0; i < 3; ++i) {
+        Float expected = radiance[i] * CIE_Y_integral;
+        EXPECT_NEAR(image.GetChannel(Point2i(i, 0), 3), expected, 1e-6f * expected);
+    }
+}
+
 // When a path's secondary wavelengths have been terminated (e.g., due to
 // dispersion), only lambda[0] carries a valid radiance estimate. Check that
 // SpectralFilm ignores the radiance values at the terminated wavelengths,

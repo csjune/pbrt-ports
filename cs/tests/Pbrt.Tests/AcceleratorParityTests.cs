@@ -142,6 +142,20 @@ public class AcceleratorParityTests
             }
     }
 
+    [Fact]
+    public void NodeAllocationRetryUsesFullArraySize()
+    {
+        // The FP64 hair scene has a 2,926,666,904-byte final array. Check
+        // the allocation decision without reserving a multi-GiB test heap.
+        const int count = 52_261_909;
+        long bytes = count * (sizeof(Float) == 8 ? 56L : 32L);
+        Assert.True(BVHAggregate.CanRetryNodeAllocation(count, 12L << 30));
+        Assert.False(BVHAggregate.CanRetryNodeAllocation(count, bytes));
+        Assert.True(BVHAggregate.CanRetryNodeAllocation(count, bytes + 1));
+        Assert.False(BVHAggregate.CanRetryNodeAllocation(int.MaxValue, long.MaxValue));
+        Assert.False(BVHAggregate.CanRetryNodeAllocation(-1, long.MaxValue));
+    }
+
     [Theory]
     [InlineData(BVHAggregate.SplitMethod.SAH)]
     [InlineData(BVHAggregate.SplitMethod.Middle)]

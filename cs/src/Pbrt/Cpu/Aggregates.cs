@@ -146,7 +146,7 @@ public sealed class BVHAggregate : Primitive
             StrongBox<int> totalNodes = new(0);
             BVHBuildNode root = BuildHLBVH(bvhPrimitives, totalNodes, orderedPrims);
             primitives = orderedPrims;
-            nodes = new LinearBVHNode[totalNodes.Value];
+            nodes = AllocateNodes(totalNodes.Value);
             FlattenBVH(root, ref offset);
         }
         else
@@ -159,7 +159,7 @@ public sealed class BVHAggregate : Primitive
             primitives = new Primitive[prims.Count];
             for (int i = 0; i < primitives.Length; ++i)
                 primitives[i] = prims[bvhPrimitives[i].primitiveIndex];
-            nodes = new LinearBVHNode[count];
+            nodes = AllocateNodes(count);
             FlattenRecursive(plan, bvhPrimitives, 0, ref offset);
         }
         CHECK_EQ(offset, nodes.Length);
@@ -168,6 +168,26 @@ public sealed class BVHAggregate : Primitive
         LOG_VERBOSE($"BVH created with {nodes.Length} nodes for {primitives.Length} primitives ({nodeBytes / (1024f * 1024f):F2} MB)");
         treeBytes.Add(nodeBytes + 48 + primitives.Length * 8L);
         rootBounds = nodes[0].bounds;
+    }
+
+    internal static bool CanRetryNodeAllocation(int count, long heapLimit) =>
+        (uint)count <= Array.MaxLength && (long)count * Unsafe.SizeOf<LinearBVHNode>() < heapLimit;
+
+    private static LinearBVHNode[] AllocateNodes(int count)
+    {
+        try
+        {
+            return new LinearBVHNode[count];
+        }
+        catch (OutOfMemoryException) when (
+            CanRetryNodeAllocation(count, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes))
+        {
+            // Temporary scene data can leave committed but unused heap
+            // segments under a container limit. Return them to the OS
+            // and retry just this allocation once, keeping the split order.
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            return new LinearBVHNode[count];
+        }
     }
 
 #if !PBRT_FLOAT_AS_DOUBLE

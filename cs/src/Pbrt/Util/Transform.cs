@@ -380,10 +380,16 @@ public sealed partial class Transform : IEquatable<Transform>
     {
         if (isIdentity)
             return new Point3f(p.x + 0, p.y + 0, p.z + 0);
+        return ApplyInversePointCols(in mInvT, p);
+    }
+
+    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static Point3f ApplyInversePointCols(in SquareMatrix4 invCols, Point3f p)
+    {
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> r = (mInvT.Row(0) * p.x + mInvT.Row(1) * p.y) + (mInvT.Row(2) * p.z + mInvT.Row(3));
+        Vector256<double> r = (invCols.Row(0) * p.x + invCols.Row(1) * p.y) + (invCols.Row(2) * p.z + invCols.Row(3));
 #else
-        Vector128<float> r = (mInvT.Row(0) * p.x + mInvT.Row(1) * p.y) + (mInvT.Row(2) * p.z + mInvT.Row(3));
+        Vector128<float> r = (invCols.Row(0) * p.x + invCols.Row(1) * p.y) + (invCols.Row(2) * p.z + invCols.Row(3));
 #endif
         Float wp = r.GetElement(3);
         CHECK_NE(wp, 0);

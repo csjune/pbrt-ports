@@ -180,7 +180,10 @@ public sealed partial class AnimatedTransform
         else if (time >= endTime)
             return endTransform.ApplyInverse(p);
         InterpolateInverseMatrix(time, out SquareMatrix4 mInv);
-        return ApplyMatrixPoint(in mInv, p);
+        // As in Interpolate(time).ApplyInverse(p), pair the z term with
+        // translation before adding x and y. Forward points add it last.
+        SquareMatrix4 mInvT = Transpose(mInv);
+        return Transform.ApplyInversePointCols(in mInvT, p);
     }
 
     public Vector3f ApplyInverse(Vector3f v, Float time)

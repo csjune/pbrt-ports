@@ -244,6 +244,39 @@ public class CameraTransportTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnimatedPerspectiveRasterMatchesInterpolatedInverse(bool lens)
+    {
+        var settings = Settings(size: new Point2i(24, 16));
+        var ct = new CameraTransform(new AnimatedTransform(
+            Inverse(LookAt(new(0, 1.6f, -5), new(0, .95f, .5f), new(0, 1, 0))), 1,
+            Inverse(LookAt(new(-1, 2.1f, -4.3f), new(.1f, .95f, .6f), new(0, 1, 0))), 3));
+        settings.cameraTransform = ct;
+        settings.shutterOpen = 1.2f;
+        settings.shutterClose = 2.75f;
+        Bounds2f window = new(new(-1.5f, -1), new(1.5f, 1));
+        var camera = new PerspectiveCamera(settings, 36, window, lens ? .2f : 0, 5.1f);
+        Transform rasterFromScreen = Scale(8, -8, 1) * Translate(new Vector3f(1.5f, -1, 0));
+        Transform cameraFromRaster = Inverse(Perspective(36, 1e-2f, 1000)) * Inverse(rasterFromScreen);
+        var lambda = SampledWavelengths.SampleVisible(.5f);
+        foreach (Float time in new Float[] { 1.2f, 1.75f, 2.25f, 2.75f })
+        {
+            Interaction target = new(new Point3f(-1, -.75f, 5), time, (Medium?)null);
+            var cs = camera.SampleWi(target, new Point2f(.25f, .625f), ref lambda)!.Value;
+            Ray ray = cs.pLens.SpawnRay(-cs.wi);
+            // v4 first interpolates, then applies the inverse point transform.
+            // A single bit of the raster location can change a BDPT splat.
+            Transform transform = ct.RenderFromCamera().Interpolate(time);
+            Float t = (lens ? 5.1f : 1) / Dot(ray.d, transform.Apply(new Vector3f(0, 0, 1)));
+            Point3f p = transform.ApplyInverse(ray.At(t));
+            Assert.Equal(p, ct.CameraFromRender(ray.At(t), time));
+            Point3f raster = cameraFromRaster.ApplyInverse(p);
+            Assert.Equal(new Point2f(raster.x, raster.y), cs.pRaster);
+        }
+    }
+
     [Fact]
     public void PerspectiveFocusAndDensitiesFollowTheCamera()
     {

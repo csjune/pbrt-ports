@@ -110,6 +110,105 @@ TEST(ZstdRuntime, TestNameFilters) {
     EXPECT_FALSE(testing::_match_filter(name, "*/RenderTest.*/*64?"));
 }
 
+TEST(ZstdRuntime, DecimalRoundingBoundaries) {
+    // Halfway between 0.5 and its successor. The deciding digit can be
+    // well beyond the 19 significant digits that fit in a uint64_t.
+    const char *end = nullptr;
+    EXPECT_EQ(c_strtod("0.500000000000000055511151231257827021181583404541015625", &end),
+              .5);
+    EXPECT_EQ(*end, '\0');
+    EXPECT_EQ(c_strtod("0.50000000000000005552,", &end), 0x1.0000000000001p-1);
+    EXPECT_EQ(*end, ',');
+    EXPECT_EQ(c_strtod("-50000000000000005552e-20", nullptr), -0x1.0000000000001p-1);
+    // A tie with an odd lower neighbor rounds upward.
+    EXPECT_EQ(c_strtod("1.00000000000000033306690738754696212708950042724609375", nullptr),
+              0x1.0000000000002p0);
+    EXPECT_EQ(c_strtod("2.47032822920623272089e-324", nullptr), 0x1p-1074);
+    EXPECT_EQ(c_strtod("2.47032822920623272088e-324", nullptr), 0.);
+
+    const char input[] = "0.50000000000000005552/";
+    double d = 0;
+    auto r = std::from_chars(input, input + sizeof(input) - 1, d);
+    EXPECT_TRUE(r.ec == std::errc{});
+    EXPECT_EQ(*r.ptr, '/');
+    EXPECT_EQ(d, 0x1.0000000000001p-1);
+}
+
+TEST(ZstdRuntime, HexadecimalFloatInput) {
+    const char *end = nullptr;
+    EXPECT_EQ(c_strtod(" -0X.8P-1,", &end), -.25);
+    EXPECT_EQ(*end, ',');
+    EXPECT_EQ(c_strtof("0x1.8p+1", &end), 3.f);
+    EXPECT_EQ(*end, '\0');
+    EXPECT_EQ(c_strtod("0x1p+oops", &end), 1.);
+    EXPECT_EQ(*end, 'p');
+    EXPECT_EQ(c_strtod("0x.", &end), 0.);
+    EXPECT_EQ(*end, 'x');
+    EXPECT_EQ(f64_to_u64(c_strtod("-0x0p0", nullptr)), f64_to_u64(-0.));
+
+    // Round directly to the target precision, including the sticky tail.
+    EXPECT_EQ(c_strtof("0x1.000001p0", nullptr), 1.f);
+    EXPECT_EQ(c_strtof("0x1.000001000000000000001p0", nullptr), 0x1.000002p0f);
+    EXPECT_EQ(c_strtod("0x1.00000000000008p0", nullptr), 1.);
+    EXPECT_EQ(c_strtod("0x1.00000000000008000000001p0", nullptr), 0x1.0000000000001p0);
+    EXPECT_EQ(c_strtod("0x1.0000000000000001p-1075", nullptr), 0x1p-1074);
+    EXPECT_EQ(c_strtod("0x1.fffffffffffffp1023", nullptr), 0x1.fffffffffffffp1023);
+    EXPECT_EQ(c_strtof("0x1.ffffffp127", nullptr), std::numeric_limits<float>::infinity());
+}
+
+TEST(ZstdRuntime, TinyFloatInput) {
+    // The C functions report an inexact underflow even when rounding
+    // produces a representable, nonzero number. Exact inputs are valid.
+    int saved = errno;
+    errno = 0;
+    EXPECT_EQ(c_strtof("1e-40", nullptr), 1e-40f);
+    EXPECT_EQ(errno, ERANGE);
+    errno = 0;
+    EXPECT_EQ(c_strtod("-1e-310", nullptr), -1e-310);
+    EXPECT_EQ(errno, ERANGE);
+    errno = 0;
+    EXPECT_EQ(c_strtof("0x1p-149", nullptr), 0x1p-149f);
+    EXPECT_EQ(c_strtod("-0x1p-1074", nullptr), -0x1p-1074);
+    // 2^-127 is exactly representable in both decimal and binary32.
+    EXPECT_EQ(c_strtof("5.8774717541114375398436826861112283890933277838604376"
+                      "075437585313920862972736358642578125e-39", nullptr), 0x1p-127f);
+    EXPECT_EQ(errno, 0);
+    EXPECT_EQ(c_strtof("1.17549435e-38", nullptr), 0x1p-126f);
+    EXPECT_EQ(c_strtod("2.2250738585072014e-308", nullptr), 0x1p-1022);
+    EXPECT_EQ(errno, 0);
+    EXPECT_EQ(c_strtod("0x1.1p-1074", nullptr), 0x1p-1074);
+    EXPECT_EQ(errno, ERANGE);
+
+    // The decimal scene reader uses from_chars, which permits rounding.
+    const char f[] = "1e-40", d[] = "-1e-310";
+    float fv = 0;
+    double dv = 0;
+    EXPECT_TRUE(bool(std::from_chars(f, f + sizeof(f) - 1, fv)));
+    EXPECT_TRUE(bool(std::from_chars(d, d + sizeof(d) - 1, dv)));
+    EXPECT_EQ(fv, 1e-40f);
+    EXPECT_EQ(dv, -1e-310);
+    EXPECT_EQ(errno, ERANGE);
+    errno = saved;
+}
+
+TEST(ZstdRuntime, LongDecimalExponent) {
+    // An exponent longer than the fast path can represent must be
+    // consumed in full, including when it cancels a long mantissa.
+    std::string large = "5" + std::string(9999, '0') + "e-100000";
+    double d = 42;
+    auto r = std::from_chars(large.data(), large.data() + large.size(), d);
+    EXPECT_EQ(r.ptr, large.data() + large.size());
+    EXPECT_EQ(r.ec, std::errc::result_out_of_range);
+    EXPECT_EQ(d, 42.);
+    std::string balanced = "0." + std::string(1000000, '0') + "5e1000000";
+    EXPECT_EQ(c_strtod(balanced.c_str(), nullptr), .5);
+    EXPECT_EQ(c_strtof(balanced.c_str(), nullptr), .5f);
+    const char hex[] = "0x1p-2";
+    r = std::from_chars(hex, hex + sizeof(hex) - 1, d);
+    EXPECT_EQ(r.ptr, hex + 1);
+    EXPECT_EQ(d, 0.);
+}
+
 TEST(ZstdRuntime, ScaleToSubnormal) {
     // Scaling first by 2^-1022 would round these inputs onto opposite ties.
     EXPECT_EQ(c_ldexp(0x1.0000000000005p-1, -1024), 0x0.2000000000001p-1022);

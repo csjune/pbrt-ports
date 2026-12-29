@@ -411,6 +411,11 @@ PBRT_INLINE i32 sys_open_wo_trunc(const char *path) {
     return sys_openat(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 }
 
+PBRT_INLINE isize sys_readlink(const char *path, char *buf, usize len) {
+    return (isize)sys_call4(SYS_READLINKAT, AT_FDCWD, (i64)(uintptr_t)path,
+                            (i64)(uintptr_t)buf, (i64)len);
+}
+
 PBRT_INLINE i32 sys_faccessat(i32 dirfd, const char *path, i32 mode) {
     return (i32)sys_call3(SYS_FACCESSAT, dirfd, (i64)(uintptr_t)path, mode);
 }
@@ -695,6 +700,9 @@ i32   sys_mkdir(const char *path);
 i32   sys_chdir(const char *path);
 i32   sys_getpid(void);
 isize sys_getcwd(char *buf, usize size);
+#if defined(__APPLE__)
+isize sys_readlink(const char *path, char *buf, usize len);
+#endif
 bool  sys_list_dir(const char *dir_path, SysDirEntryFn cb, void *ctx);
 
 void *sys_mmap(void *addr, usize len, i32 prot, i32 flags, i32 fd, i64 off);

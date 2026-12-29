@@ -1,4 +1,4 @@
-// c/src/sys/io_fmt.c — Zero-libc file I/O, printf/snprintf, strtoll/strtod, timers, Peak RSS.
+// cpp/src/sys/io_fmt.c — Zero-libc file I/O, printf/snprintf, strtoll/strtod, timers, Peak RSS.
 #include "io_fmt.h"
 #include "math.h"
 #include "mem.h"
@@ -277,7 +277,12 @@ static void fmt_round_digits(char *raw, i32 *n_raw, i32 keep, i32 *exp10) {
     }
 }
 
-static void f64_to_exact_decimal(f64 val, char raw[864], i32 *out_n_raw, i32 *out_exp10) {
+// Append zero, one, or two low 1 bits to place the comparison point
+// at the current value, halfway, or three quarters to its successor.
+typedef enum { DEC_EXACT, DEC_MIDPOINT, DEC_THREE_QUARTERS } DecimalOffset;
+
+static void f64_to_exact_decimal(f64 val, DecimalOffset offset, char raw[864],
+                                 i32 *out_n_raw, i32 *out_exp10) {
     static constexpr u32 BASE = 1000000000u;
     static const u64 pow5[14] = {
         1ull, 5ull, 25ull, 125ull, 625ull, 3125ull, 15625ull, 78125ull,
@@ -287,7 +292,7 @@ static void f64_to_exact_decimal(f64 val, char raw[864], i32 *out_n_raw, i32 *ou
     u64 bits = f64_to_u64(val);
     i32 raw_exp = (i32)((bits >> 52) & 0x7FFu);
     u64 mant = bits & 0x000FFFFFFFFFFFFFull;
-    if (raw_exp == 0 && mant == 0) {
+    if (raw_exp == 0 && mant == 0 && offset == DEC_EXACT) {
         raw[0] = '0';
         *out_n_raw = 1;
         *out_exp10 = 0;
@@ -301,6 +306,8 @@ static void f64_to_exact_decimal(f64 val, char raw[864], i32 *out_n_raw, i32 *ou
         mant |= (1ull << 52);
         e2 = raw_exp - 1075;
     }
+    mant = ((mant + 1) << offset) - 1;
+    e2 -= (i32)offset;
     u32 d[96];
     i32 nlimbs = 0;
     d[nlimbs++] = (u32)(mant % BASE);
@@ -391,7 +398,7 @@ static void fmt_float(FmtOut *o, f64 val, char spec, i32 width, i32 prec,
     char raw[864];
     i32 n_raw = 0;
     i32 exp10 = 0;
-    f64_to_exact_decimal(val, raw, &n_raw, &exp10);
+    f64_to_exact_decimal(val, DEC_EXACT, raw, &n_raw, &exp10);
 
     bool use_sci = (spec == 'e' || spec == 'E');
     bool strip_zeros = (spec == 'g' || spec == 'G');
@@ -772,18 +779,140 @@ i64 c_strtoll(const char *s, const char **endptr, int base) {
     return (i64)val;
 }
 
+static int compare_decimal_to_exact_f64(const char *s, f64 mag, DecimalOffset offset);
+
+// Only tiny, inexact results report underflow. The smallest normal is
+// special: with full precision and an unbounded exponent the rounding
+// threshold is a quarter of a subnormal step below that value.
+static bool decimal_underflow(const char *s, f64 mag, bool single) {
+    // The hex reader has already checked its discarded bits.
+    const char *p = s;
+    while (is_space(*p)) ++p;
+    if (*p == '+' || *p == '-') ++p;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) return false;
+    if (single && mag == 0x1p-126)
+        return compare_decimal_to_exact_f64(s, 0x1.ffffffp-127, DEC_EXACT) < 0;
+    if (!single && mag == 0x1p-1022)
+        return compare_decimal_to_exact_f64(s, 0x0.fffffffffffffp-1022, DEC_THREE_QUARTERS) < 0;
+    return compare_decimal_to_exact_f64(s, mag, DEC_EXACT) != 0;
+}
+
+// The 19-digit approximation has less than one ULP of error. For values
+// near a rounding boundary, compare the original digits to the two exact
+// midpoints. At a tie, the low bit of the candidate decides both directions.
+static f64 round_decimal(const char *s, f64 v) {
+    u64 bits = f64_to_u64(v);
+    if (bits > 0) {
+        f64 prev = u64_to_f64(bits - 1);
+        int cmp = compare_decimal_to_exact_f64(s, prev, DEC_MIDPOINT);
+        if (cmp < 0 || (cmp == 0 && (bits & 1))) return prev;
+    }
+    if (!c_isinf(v)) {
+        int cmp = compare_decimal_to_exact_f64(s, v, DEC_MIDPOINT);
+        if (cmp > 0 || (cmp == 0 && (bits & 1))) return u64_to_f64(bits + 1);
+    }
+    return v;
+}
+
 static const f64 g_pow10_pos[] = {
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
     1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
     1e20, 1e21, 1e22
 };
 
-f64 c_strtod(const char *s, const char **endptr) {
+// Start at the exponent marker. Leave it unconsumed if no digits follow.
+// A long mantissa can cancel a large exponent. Keep enough exponent
+// digits to cover the full input on all supported platforms.
+static i64 parse_exponent(const char **cursor) {
+    const char *p = *cursor + 1;
+    bool neg = *p == '-';
+    if (neg || *p == '+') ++p;
+    if (*p < '0' || *p > '9') return 0;
+    i64 e = 0;
+    do {
+        if (e < (1ll << 55)) e = 10 * e + (*p - '0');
+        ++p;
+    } while (*p >= '0' && *p <= '9');
+    *cursor = p;
+    return neg ? -e : e;
+}
+
+// strtod and strtof accept 0x-prefixed hexadecimal literals. Keep at least
+// 61 significant bits, plus a sticky bit for the discarded tail, and round
+// once to the destination format. This also covers subnormal results.
+static f64 parse_hex(const char *p, const char **endptr, bool single) {
+    const char *start = p;
+    p += 2;
+    u64 sig = 0;
+    i64 exponent = 0;
+    bool fraction = false, any = false, sticky = false;
+    for (;; ++p) {
+        unsigned digit;
+        if (*p >= '0' && *p <= '9') digit = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') digit = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') digit = *p - 'A' + 10;
+        else if (*p == '.' && !fraction) {
+            fraction = true;
+            continue;
+        } else break;
+        any = true;
+        if (fraction) exponent -= 4;
+        if (sig < (1ull << 60))
+            sig = (sig << 4) | digit;
+        else {
+            exponent += 4;
+            sticky |= digit != 0;
+        }
+    }
+    if (!any) {
+        // In "0x" alone, the leading decimal zero is the only valid digit.
+        if (endptr) *endptr = start + 1;
+        return 0;
+    }
+    if (*p == 'p' || *p == 'P')
+        exponent += parse_exponent(&p);
+    if (endptr) *endptr = p;
+    if (sig == 0) return 0;
+
+    int leading = 63 - (int)pbrt_clz64(sig);
+    int minBit = single ? -149 : -1074, maxBit = single ? 127 : 1023;
+    if (exponent + leading < minBit - 1 || exponent + leading > maxBit) {
+        *cpp_errno_ptr() = 34; // ERANGE
+        return exponent + leading > maxBit ? PBRT_INF_D : 0;
+    }
+    int fractionBits = single ? 23 : 52;
+    int shift = leading - fractionBits;
+    if (exponent + shift < minBit) shift = minBit - (int)exponent;
+    if (shift > 0) {
+        u64 half = 1ull << (shift - 1);
+        u64 kept = shift == 64 ? 0 : sig >> shift;
+        bool tail = sticky || (sig & (half - 1));
+        if ((sig & half) && (tail || (kept & 1))) ++kept;
+        // An exact subnormal is valid. Report underflow for a tiny,
+        // inexact value unless full-precision rounding makes it normal.
+        if (exponent + leading < minBit + fractionBits && (tail || (sig & half))) {
+            bool normal = kept == (1ull << fractionBits) && (sig & (half >> 1));
+            if (!normal) *cpp_errno_ptr() = 34; // ERANGE
+        }
+        sig = kept;
+        exponent += shift;
+    }
+    f64 result = c_ldexp((f64)sig, (int)exponent);
+    if (result == 0 || c_isinf(result)) *cpp_errno_ptr() = 34; // ERANGE
+    return result;
+}
+
+static f64 parse_float(const char *s, const char **endptr, bool single) {
     const char *p = s;
     while (is_space(*p)) ++p;
     bool neg = false;
     if (*p == '-') { neg = true; ++p; }
     else if (*p == '+') { ++p; }
+
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        f64 value = parse_hex(p, endptr, single);
+        return neg ? -value : value;
+    }
 
     // inf / infinity / nan (case-insensitive)
     if ((p[0] == 'i' || p[0] == 'I') && (p[1] == 'n' || p[1] == 'N') && (p[2] == 'f' || p[2] == 'F')) {
@@ -804,7 +933,7 @@ f64 c_strtod(const char *s, const char **endptr) {
     // Collect up to 19 significant decimal digits in u64 (fits exactly in 64-bit)
     u64 sig = 0;
     i32 sig_digits = 0;
-    i32 exp10 = 0;
+    i64 exp10 = 0;
     bool any_digit = false;
 
     while (*p >= '0' && *p <= '9') {
@@ -844,21 +973,8 @@ f64 c_strtod(const char *s, const char **endptr) {
         if (endptr) *endptr = s;
         return 0.0;
     }
-    if (*p == 'e' || *p == 'E') {
-        const char *ep = p + 1;
-        bool eneg = false;
-        if (*ep == '-') { eneg = true; ++ep; }
-        else if (*ep == '+') { ++ep; }
-        if (*ep >= '0' && *ep <= '9') {
-            i32 ev = 0;
-            while (*ep >= '0' && *ep <= '9') {
-                if (ev < 100000) ev = ev * 10 + (*ep - '0');
-                ++ep;
-            }
-            exp10 += eneg ? -ev : ev;
-            p = ep;
-        }
-    }
+    if (*p == 'e' || *p == 'E')
+        exp10 += parse_exponent(&p);
     if (endptr) *endptr = p;
     if (sig == 0)
         return neg ? -0.0 : 0.0;
@@ -874,7 +990,7 @@ f64 c_strtod(const char *s, const char **endptr) {
     }
 
     // Effective base-10 exponent of the leading digit guarantees overflow/underflow bounds
-    i32 eff_exp = exp10 + sig_digits - 1;
+    i64 eff_exp = exp10 + sig_digits - 1;
     if (eff_exp > 309) {
         *cpp_errno_ptr() = 34; // ERANGE
         return neg ? -PBRT_INF_D : PBRT_INF_D;
@@ -948,15 +1064,25 @@ f64 c_strtod(const char *s, const char **endptr) {
         }
         val = c_ldexp(vh + vl, -256);
     }
-    if (c_isinf(val) || val == 0.0)
+    // A significand longer than 19 digits lost its tail, and subnormal
+    // conversion may round twice. For shorter normal inputs the low part
+    // gives the distance to the rounding boundary in the scaled binade.
+    f64 binade = u64_to_f64(f64_to_u64(vh) & 0x7ff0000000000000ull);
+    f64 half = binade * 0x1p-53;
+    if (vh == binade && vl < 0) half *= .5;
+    if (sig_digits == 19 || val <= 0x1p-1022 || c_isinf(val) ||
+        c_fabs(vl) >= half - binade * 0x1p-80)
+        val = round_decimal(s, val);
+    if (c_isinf(val) || val == 0.0 ||
+        (!single && val <= 0x1p-1022 && decimal_underflow(s, val, false)))
         *cpp_errno_ptr() = 34; // ERANGE
     return neg ? -val : val;
 }
 
-static int compare_decimal_to_exact_f64(const char *s, f64 mag) {
+static int compare_decimal_to_exact_f64(const char *s, f64 mag, DecimalOffset offset) {
     char mid_raw[864];
     i32 mid_len = 0, mid_exp10 = 0;
-    f64_to_exact_decimal(mag, mid_raw, &mid_len, &mid_exp10);
+    f64_to_exact_decimal(mag, offset, mid_raw, &mid_len, &mid_exp10);
     while (mid_len > 1 && mid_raw[mid_len - 1] == '0')
         --mid_len;
 
@@ -965,7 +1091,7 @@ static int compare_decimal_to_exact_f64(const char *s, f64 mag) {
     if (*p == '-' || *p == '+') ++p;
 
     const char *first_nz = nullptr;
-    i32 src_exp10 = 0;
+    i64 src_exp10 = 0;
     while (*p >= '0' && *p <= '9') {
         if (!first_nz) {
             if (*p != '0') first_nz = p;
@@ -986,20 +1112,8 @@ static int compare_decimal_to_exact_f64(const char *s, f64 mag) {
     }
     const char *sig_end = p;
     if (!first_nz) return -1;
-    if (*p == 'e' || *p == 'E') {
-        const char *ep = p + 1;
-        bool eneg = false;
-        if (*ep == '-') { eneg = true; ++ep; }
-        else if (*ep == '+') { ++ep; }
-        if (*ep >= '0' && *ep <= '9') {
-            i32 ev = 0;
-            while (*ep >= '0' && *ep <= '9') {
-                if (ev < 100000) ev = ev * 10 + (*ep - '0');
-                ++ep;
-            }
-            src_exp10 += eneg ? -ev : ev;
-        }
-    }
+    if (*p == 'e' || *p == 'E')
+        src_exp10 += parse_exponent(&p);
     if (src_exp10 != mid_exp10)
         return (src_exp10 > mid_exp10) ? 1 : -1;
 
@@ -1017,8 +1131,12 @@ static int compare_decimal_to_exact_f64(const char *s, f64 mag) {
     }
 }
 
+f64 c_strtod(const char *s, const char **endptr) {
+    return parse_float(s, endptr, false);
+}
+
 f32 c_strtof(const char *s, const char **endptr) {
-    f64 val = c_strtod(s, endptr);
+    f64 val = parse_float(s, endptr, true);
     if (!c_isfinite(val) || val == 0.0)
         return (f32)val;
     bool neg = val < 0.0;
@@ -1037,7 +1155,7 @@ f32 c_strtof(const char *s, const char **endptr) {
         }
     }
     if (is_mid) {
-        int dir = compare_decimal_to_exact_f64(s, mag);
+        int dir = compare_decimal_to_exact_f64(s, mag, DEC_EXACT);
         if (dir != 0) {
             u64 bits = __builtin_bit_cast(u64, mag);
             bits = (dir > 0) ? (bits + 1ULL) : (bits - 1ULL);
@@ -1046,6 +1164,8 @@ f32 c_strtof(const char *s, const char **endptr) {
     }
     f32 res = neg ? -(f32)mag : (f32)mag;
     if (c_isinf((f64)res) || res == 0.0f)
+        *cpp_errno_ptr() = 34; // ERANGE
+    else if (c_fabsf(res) <= 0x1p-126f && decimal_underflow(s, c_fabsf(res), true))
         *cpp_errno_ptr() = 34; // ERANGE
     return res;
 }

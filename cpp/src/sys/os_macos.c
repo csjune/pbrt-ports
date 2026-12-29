@@ -15,6 +15,7 @@ extern int open(const char *path, int flags, ...);
 extern isize read(int fd, void *buf, usize n);
 extern isize write(int fd, const void *buf, usize n);
 extern int close(int fd);
+extern isize readlink(const char *path, char *buf, usize len);
 extern i64 lseek(int fd, i64 off, int whence);
 extern int access(const char *path, int mode);
 extern int stat(const char *path, void *st);
@@ -239,6 +240,11 @@ i32 sys_rmdir(const char *path) {
 i32 sys_mkdir(const char *path) {
     int r = mkdir(path, 0755);
     return r < 0 ? mac_neg_errno() : 0;
+}
+
+isize sys_readlink(const char *path, char *buf, usize len) {
+    isize n = readlink(path, buf, len);
+    return n < 0 ? (isize)mac_neg_errno() : n;
 }
 
 isize sys_getcwd(char *buf, usize size) {

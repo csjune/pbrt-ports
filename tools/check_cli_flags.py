@@ -135,6 +135,57 @@ def check_tev_packets(packets, expect_w, expect_h):
     assert seen == {'R', 'G', 'B'}, seen
 
 
+def check_numeric_crops(run, root, fp64):
+    # Halfway values round to 0.5, while a decimal just above the midpoint
+    # adds one column. Check scene and CLI paths against integer pixel bounds.
+    path = root / 'numeric.pbrt'
+    out = root / 'numeric.pfm'
+    source = BASE_SCENE.format(w=16, h=8, spp=1)
+
+    def render(film='', *flags):
+        path.write_text(source.replace('Film "rgb"', 'Film "rgb" ' + film), encoding='ascii')
+        out.unlink(missing_ok=True)
+        run(['--quiet', '--nthreads', '1', '--outfile', str(out), *flags, str(path)])
+        return read_pfm(out)
+
+    if fp64:
+        tie = '0.500000000000000055511151231257827021181583404541015625'
+        above, scientific = '0.50000000000000005552', '50000000000000005552e-20'
+    else:
+        tie = '0.5000000298023223876953125'
+        above, scientific = '0.50000002980232238770', '50000002980232238770e-20'
+    for value, width in ((tie, 8), (above, 9), (scientific, 9)):
+        expected = render('', '--pixelbounds', f'0,{width},0,8')
+        assert expected[:2] == (width, 8)
+        assert render(f'"float cropwindow" [0 {value} 0 1]') == expected, ('film crop', value)
+        assert render('', '--cropwindow', f'0,{value},0,1') == expected, ('CLI crop', value)
+    expected = render('', '--pixelbounds', '4,12,0,8')
+    for value in ('0x1p-2,0.75,0,1', '0.25,0X1.8P-1,0,1'):
+        assert render('', '--cropwindow', value) == expected, ('hexadecimal crop', value)
+
+    # The CLI uses strtof/strtod, where inexact underflow is an error.
+    # Exact subnormals and a decimal rounding up to the normal range pass.
+    exact, normal, tiny, rounded = (
+        ('0x1p-1074', '2.2250738585072014e-308', '1e-310', '0x1.1p-1074') if fp64
+        else ('0x1p-149', '1.17549435e-38', '1e-40', '0x1.1p-149'))
+    expected = render('', '--pixelbounds', '1,8,0,8')
+    for value in (exact, normal):
+        assert render('', '--cropwindow', f'{value},0.5,0,1') == expected, value
+    for value in (tiny, rounded):
+        out.unlink(missing_ok=True)
+        r = run(['--quiet', '--nthreads', '1', '--outfile', str(out),
+                 '--cropwindow', f'{value},0.5,0,1', str(path)], check=False)
+        assert r.returncode == 1 and '--cropwindow' in r.stderr and not out.exists(), value
+
+    # A truncated exponent used to turn this zero endpoint into 0.5.
+    value = '5' + '0' * 9999 + 'e-100000'
+    film = f'Film "rgb" "float cropwindow" [0 {value} 0 1]'
+    path.write_text(source.replace('Film "rgb"', film), encoding='ascii')
+    out.unlink(missing_ok=True)
+    r = run(['--quiet', '--nthreads', '1', '--outfile', str(out), str(path)], check=False)
+    assert r.returncode == 1 and 'pixel bounds' in r.stderr and not out.exists(), r
+
+
 def check_render_coord_sys(run, root, fp64):
     # Translate the double-precision scene so the three frames remain
     # distinguishable after PFM rounds the result to float.
@@ -307,6 +358,58 @@ def check_bidirectional_medium(brightness, point, empty):
         assert brightness(source, False) > 0, ('missing medium vertices', integrator)
 
 
+def check_include_links(exe, root):
+    import gzip
+    import os
+
+    # A link followed by ".." must visit the target's parent. Place a
+    # different, valid light at the path a lexical simplification would pick.
+    scene = root / 'project'
+    assets = scene / 'assets'
+    (assets / 'sub').mkdir(parents=True)
+    (scene / 'link Ω').symlink_to('assets/sub', target_is_directory=True)
+    (scene / 'alias').symlink_to('assets/sky.pbrt.gz')
+    sky = 'LightSource "infinite" "rgb L" [1 0 0]\n'
+    other = 'LightSource "infinite" "rgb L" [0 1 0]\n'
+    (scene / 'sky.pbrt').write_text(sky, encoding='ascii')
+    (scene / 'light.pbrt').write_text(other, encoding='ascii')
+    (assets / 'light.pbrt').write_text('Include "sky.pbrt"\n', encoding='ascii')
+    (assets / 'sky.pbrt.gz').write_bytes(gzip.compress(sky.encode('ascii')))
+    (root / 'fallback.pbrt').write_text(sky, encoding='ascii')
+    src = scene / 'entry.pbrt'
+    out = scene / 'result.pfm'
+    header = BASE_SCENE.format(w=8, h=8, spp=1).split('LightSource')[0]
+
+    def render(directive, *, fail=False):
+        src.write_text(header + directive + '\n', encoding='utf-8')
+        out.unlink(missing_ok=True)
+        result = subprocess.run([str(exe), '--quiet', '--nthreads', '1', '--outfile',
+                                 str(out), str(src.relative_to(root))], cwd=root,
+                                capture_output=True, timeout=30)
+        if fail:
+            assert result.returncode == 1 and not out.exists(), (directive, result)
+            return
+        assert result.returncode == 0, (directive, result)
+        return read_pfm(out)
+
+    direct = render(sky)
+    assert all(math.isfinite(v) for v in direct[2]) and sum(direct[2][::3]) > 0
+    for directive in ('Include "link Ω/../light.pbrt"', 'Import "link Ω/../light.pbrt"',
+                      'Include "alias"', 'Include "fallback.pbrt"'):
+        assert render(directive) == direct, directive
+    render('Include "missing.pbrt"', fail=True)
+
+    # An existing unreadable file must not fall back to a namesake in cwd.
+    denied = scene / 'fallback.pbrt'
+    denied.write_text(other, encoding='ascii')
+    denied.chmod(0)
+    try:
+        if not os.access(denied, os.R_OK):
+            render('Include "fallback.pbrt"', fail=True)
+    finally:
+        denied.chmod(0o600)
+
+
 def run_cli_checks(exe, port, *, fp64=False):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -318,7 +421,9 @@ def run_cli_checks(exe, port, *, fp64=False):
             return subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_camera_medium(run, root)
-        check_shadow_medium(run, root, bidirectional=port == 'v4o')
+        check_shadow_medium(run, root, bidirectional=port in ('v4o', 'cpp'))
+        if port == 'cpp' and sys.platform in ('linux', 'darwin'):
+            check_include_links(exe, root)
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
         out.unlink(missing_ok=True)
@@ -389,7 +494,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         _, _, vm = read_pfm(out_m)
         _, _, vfd = read_pfm(out_fd)
         assert vm != vfd, '--force-diffuse did not change mirror conductor render'
-        if port == 'v4o':
+        if port in ('v4o', 'cpp'):
             out_fd.unlink()
             result = run(['--quiet', '--nthreads', '1', '--wavefront', '--force-diffuse',
                           '--outfile', str(out_fd), str(mir)], check=False)
@@ -412,17 +517,18 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port in ('minst', 'v4o'):
+        if port in ('minst', 'v4o', 'cpp'):
             check_render_coord_sys(run, root, fp64)
+        if port in ('v4o', 'cpp'):
+            check_numeric_crops(run, root, fp64)
 
-        if port in ('c', 'zig', 'cpp'):
+        if port in ('c', 'zig'):
             # --render-coord-sys valid and invalid
             for rcs in ('camera', 'cameraworld', 'world'):
                 run(['--quiet', '--render-coord-sys', rcs, '--outfile', str(out), str(small)])
             p_bad_rcs = run(['--quiet', '--render-coord-sys', 'bogus', '--outfile', str(out), str(small)], check=False)
             assert p_bad_rcs.returncode != 0, f'invalid --render-coord-sys rc={p_bad_rcs.returncode}'
 
-        if port in ('c', 'zig'):
             # Unsupported compatibility flags emit explicit stderr warnings (0 silent no-ops)
             for args in (
                 ['--log-level', 'verbose'],

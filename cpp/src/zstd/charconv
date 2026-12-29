@@ -88,7 +88,7 @@ from_chars(const char *first, const char *last, T &value, int base = 10) noexcep
 }
 
 // Parse simple decimal float into (neg, mantissa, exp10, sig_digits, end_ptr).
-// Returns false if input uses hex/inf/nan/invalid syntax or exceeds exact Clinger mantissa digits.
+// Fall back for invalid or special values and inputs beyond the exact Clinger range.
 inline bool _cpp_scan_clinger_dec(const char *first, const char *last, int max_sig,
                                   uint64_t max_mant, bool &neg, uint64_t &mant,
                                   int &exp10, const char *&out_end) noexcept {
@@ -100,14 +100,20 @@ inline bool _cpp_scan_clinger_dec(const char *first, const char *last, int max_s
         ++p;
         if (p >= last) return false;
     }
-    if (*p == '0' && p + 1 < last && (p[1] == 'x' || p[1] == 'X')) return false;
+    // The general from_chars grammar stops before a hexadecimal prefix's x.
+    if (*p == '0' && p + 1 < last && (p[1] == 'x' || p[1] == 'X')) {
+        mant = 0;
+        exp10 = 0;
+        out_end = p + 1;
+        return true;
+    }
 
     uint64_t m = 0;
     int sig = 0;
-    int frac_digits = 0;
+    int64_t frac_digits = 0;
     bool saw_digit = false;
     bool saw_nonzero = false;
-    int extra_int_zeros = 0;
+    int64_t extra_int_zeros = 0;
 
     while (p < last && *p >= '0' && *p <= '9') {
         saw_digit = true;
@@ -149,7 +155,7 @@ inline bool _cpp_scan_clinger_dec(const char *first, const char *last, int max_s
     }
     if (!saw_digit || m > max_mant) return false;
 
-    int e = extra_int_zeros - frac_digits;
+    int64_t e = extra_int_zeros - frac_digits;
     if (p < last && (*p == 'e' || *p == 'E')) {
         const char *ep = p + 1;
         bool eneg = false;
@@ -160,15 +166,19 @@ inline bool _cpp_scan_clinger_dec(const char *first, const char *last, int max_s
         if (ep < last && *ep >= '0' && *ep <= '9') {
             int eval = 0;
             while (ep < last && *ep >= '0' && *ep <= '9') {
-                if (eval < 10000) eval = eval * 10 + (*ep - '0');
+                // A large exponent may cancel a long run of zeros. Let the
+                // full parser read it instead of dropping exponent digits.
+                if (eval >= 10000) return false;
+                eval = eval * 10 + (*ep - '0');
                 ++ep;
             }
             e += eneg ? -eval : eval;
             p = ep;
         }
     }
+    if (e < -22 || e > 22) return false;
     mant = m;
-    exp10 = e;
+    exp10 = static_cast<int>(e);
     out_end = p;
     return true;
 }
@@ -216,7 +226,9 @@ inline from_chars_result from_chars(const char *first, const char *last, double 
     ptrdiff_t used = ep - buf;
     if (buf != stack_buf) ::free(buf);
     if (used == 0) return {first, errc::invalid_argument};
-    if (err == ERANGE) return {first + used, errc::result_out_of_range};
+    // Unlike strtod/strtof, from_chars accepts a rounded nonzero subnormal.
+    if (err == ERANGE && (v == 0 || !__builtin_isfinite(v)))
+        return {first + used, errc::result_out_of_range};
     value = v;
     return {first + used, errc{}};
 }
@@ -264,7 +276,9 @@ inline from_chars_result from_chars(const char *first, const char *last, float &
     ptrdiff_t used = ep - buf;
     if (buf != stack_buf) ::free(buf);
     if (used == 0) return {first, errc::invalid_argument};
-    if (err == ERANGE) return {first + used, errc::result_out_of_range};
+    // Unlike strtod/strtof, from_chars accepts a rounded nonzero subnormal.
+    if (err == ERANGE && (v == 0 || !__builtin_isfinite(v)))
+        return {first + used, errc::result_out_of_range};
     value = v;
     return {first + used, errc{}};
 }

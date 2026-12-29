@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,6 +46,42 @@ public:
     bool is_absolute() const { return m_absolute; }
 
     path make_absolute() const {
+#ifndef _WIN32
+        // Resolve links before processing "..". The target of a relative
+        // symlink starts in the link's parent, not the working directory.
+        path result = m_absolute ? path("/") : getcwd();
+        auto pending = m_path;
+        std::reverse(pending.begin(), pending.end());
+        int links = 0;
+        while (!pending.empty()) {
+            std::string name = std::move(pending.back());
+            pending.pop_back();
+            if (name == ".")
+                continue;
+            if (name == "..") {
+                if (!result.m_path.empty())
+                    result.m_path.pop_back();
+                continue;
+            }
+
+            result.m_path.push_back(std::move(name));
+            char buf[PATH_MAX];
+            isize n = sys_readlink(result.str().c_str(), buf, sizeof(buf));
+            if (n == -EINVAL)  // Ordinary file or directory.
+                continue;
+            // Keep the original spelling for the OS on a failed or
+            // truncated read, or if the chain changes during lookup.
+            if (n <= 0 || size_t(n) == sizeof(buf) || ++links > 40)
+                return m_absolute ? *this : getcwd() / *this;
+            path target(std::string(buf, size_t(n)));
+            result.m_path.pop_back();
+            if (target.m_absolute)
+                result.m_path.clear();
+            for (size_t i = target.m_path.size(); i > 0; --i)
+                pending.push_back(std::move(target.m_path[i - 1]));
+        }
+        return result;
+#else
         path res;
         size_t min_keep = 0;
         if (m_absolute) {
@@ -79,10 +118,16 @@ public:
             }
         }
         return res;
+#endif
     }
 
     bool exists() const {
+#ifdef _WIN32
         return sys_file_exists(str().c_str());
+#else
+        // Scene-relative files take precedence even if reading will fail.
+        return access(str().c_str(), F_OK) == 0;
+#endif
     }
 
     size_t file_size() const {
@@ -98,6 +143,10 @@ public:
         std::string s = str();
         if (s.empty())
             return false;
+#ifndef _WIN32
+        // A trailing slash requires a directory but not permission to list it.
+        return access((s + "/").c_str(), F_OK) == 0;
+#else
         bool seen = false;
         struct Probe {
             bool *seen;
@@ -107,6 +156,7 @@ public:
             }
         } pr{&seen};
         return sys_list_dir(s.c_str(), Probe::cb, &pr) || seen;
+#endif
     }
 
     bool is_file() const {

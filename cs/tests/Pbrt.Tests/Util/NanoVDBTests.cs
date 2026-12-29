@@ -2,10 +2,8 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 //
-// Checks of the NanoVDB port (pbrt has no NanoVDB tests; the media were
-// compared with pbrt's using pbrt-v4-scenes' .nvdb files separately). The
-// tests write small .nvdb files with a minimal writer: a grid with one leaf
-// at the origin and tiles at each level of the tree.
+// These tests write small .nvdb files with one leaf at the origin and
+// tiles at each level of the tree.
 
 using System.IO.Compression;
 using System.Text;
@@ -804,31 +802,59 @@ public class NanoVDBTests
     }
 
     [Fact]
+    public void TrilinearPrecisionAtLeafFacesEdgesAndCorners()
+    {
+        NanoVDBFloatGrid grid = new(MakeGrid("density"));
+        NanoVDBFastAccessor acc = grid.CreateFastAccessor();
+        // Use individual voxel lookups so the reference never goes through
+        // either of the two cached interpolation paths under test.
+        static Float Blend(Float a, Float b, Float w) => a + w * (b - a);
+        foreach (int edge in new[] { -1, 7 })
+            for (int mask = 0; mask < 8; ++mask)
+            {
+                int x = (mask & 1) == 0 ? 2 : edge;
+                int y = (mask & 2) == 0 ? 3 : edge;
+                int z = (mask & 4) == 0 ? 4 : edge;
+                Point3f p = new(x + (Float)0.3187, y + (Float)0.4639, z + (Float)0.6191);
+                Float Z(int i, int j) => Blend(grid.GetValue(i, j, z), grid.GetValue(i, j, z + 1), p.z - z);
+                Float Y(int i) => Blend(Z(i, y), Z(i, y + 1), p.y - y);
+                Float expected = Blend(Y(x), Y(x + 1), p.x - x);
+                Assert.Equal(expected, acc.SampleTrilinearFast(p));
+#if PBRT_FLOAT_AS_DOUBLE
+                Assert.Equal(expected, grid.SampleTrilinear(p));
+#else
+                Assert.Equal(expected, grid.SampleTrilinear((p.x, p.y, p.z)));
+#endif
+            }
+    }
+
+    [Fact]
     public void FarOffsetTransformAndTrilinearPrecision()
     {
-        byte[] buf = MakeGrid("far_density");
-        const int map = 296;
-        // Double-precision inverse map: worldToIndex(p) = (p - (offset, 0, 0)) * 2
+        // worldToIndex(p) = (p - (offset, 0, 0)) * 2
         double offset =
 #if PBRT_FLOAT_AS_DOUBLE
-            1e8;
+            100000004.0;
 #else
             1.0;
 #endif
-        double[] invMatD = [2, 0, 0, 0, 2, 0, 0, 0, 2];
-        for (int i = 0; i < 9; ++i)
-            BitConverter.TryWriteBytes(buf.AsSpan(map + 160 + 8 * i), invMatD[i]);
-        BitConverter.TryWriteBytes(buf.AsSpan(map + 232), offset);
-        BitConverter.TryWriteBytes(buf.AsSpan(map + 240), 0.0);
-        BitConverter.TryWriteBytes(buf.AsSpan(map + 248), 0.0);
-        // Keep matching worldBBox in double
-        BitConverter.TryWriteBytes(buf.AsSpan(560), offset);
-        BitConverter.TryWriteBytes(buf.AsSpan(568), 0.0);
-        BitConverter.TryWriteBytes(buf.AsSpan(576), 0.0);
-        BitConverter.TryWriteBytes(buf.AsSpan(584), offset + 4.0);
-        BitConverter.TryWriteBytes(buf.AsSpan(592), 4.0);
-        BitConverter.TryWriteBytes(buf.AsSpan(600), 4.0);
+        byte[] TranslatedGrid(string name, float valueOffset = 0)
+        {
+            byte[] data = MakeGrid(name, valueOffset: valueOffset);
+            const int map = 296;
+            for (int i = 0; i < 3; ++i)
+            {
+                BitConverter.TryWriteBytes(data.AsSpan(map + 88 + 8 * (4 * i)), 0.5);
+                BitConverter.TryWriteBytes(data.AsSpan(map + 160 + 8 * (4 * i)), 2.0);
+            }
+            BitConverter.TryWriteBytes(data.AsSpan(map + 72), (float)offset);
+            BitConverter.TryWriteBytes(data.AsSpan(map + 232), offset);
+            BitConverter.TryWriteBytes(data.AsSpan(560), offset);
+            BitConverter.TryWriteBytes(data.AsSpan(584), offset + 4.0);
+            return data;
+        }
 
+        byte[] buf = TranslatedGrid("far_density");
         NanoVDBFloatGrid grid = new(buf);
         Point3f p0 = new((Float)(offset + 1.125), (Float)1.0, (Float)1.0);
         Point3f p1 = new((Float)(offset + 1.375), (Float)1.0, (Float)1.0);
@@ -847,6 +873,43 @@ public class NanoVDBTests
         Assert.True(s1 > s0);
         Assert.InRange(Math.Abs(s0 - ref0), 0.0, 1e-6);
         Assert.InRange(Math.Abs(s1 - ref1), 0.0, 1e-6);
+
+#if PBRT_FLOAT_AS_DOUBLE
+        // Distinct voxel weights, extinction and blackbody emission at
+        // positions that round to the same single-precision coordinate.
+        Assert.Equal((float)p0.x, (float)p1.x);
+#endif
+        byte[] temp = TranslatedGrid("temperature", 1);
+        NanoVDBMedium emissive = new(new Transform(), new ConstantSpectrum(1), new ConstantSpectrum(1),
+                                     1, 0, new NanoVDBGridHandle(buf), new NanoVDBGridHandle(temp), 1, 0, 1024);
+        var lambda = SampledWavelengths.SampleVisible(.5f);
+        foreach (Point3f p in new[] { p0, p1, new Point3f(Float.BitIncrement(p0.x), 1, 1) })
+        {
+            Float weight = (p.x - (Float)offset) * 2 - 2;
+            Float a = LeafValue(2, 2, 2), b = LeafValue(3, 2, 2);
+            Float expected = a + weight * (b - a);
+            Assert.Equal(expected, acc.SampleTrilinearFast(grid.WorldToIndexF(p)));
+            var sample = emissive.SamplePoint(p, lambda);
+            Assert.Equal(expected, sample.sigma_a[0]);
+            Assert.Equal(expected, sample.sigma_s[0]);
+            Float ta = LeafValue(2, 2, 2) + 1, tb = LeafValue(3, 2, 2) + 1;
+            Assert.Equal(BlackbodySpectrum.Sample(1024 * (ta + weight * (tb - ta)), lambda), sample.Le);
+
+            RNG eventRng = new(1, 2);
+            bool sampled = false;
+            SampleT_maj(new Ray(p, new Vector3f(0, 1, 0), 0, emissive), 1, .001f, ref eventRng, lambda,
+                (Point3f q, in MediumProperties mp, SampledSpectrum maj, SampledSpectrum tm, ref RNG r) =>
+                {
+                    MediumProperties direct = emissive.SamplePoint(q, lambda);
+                    Assert.Equal(direct.sigma_a, mp.sigma_a);
+                    Assert.Equal(direct.sigma_s, mp.sigma_s);
+                    Assert.Equal(direct.Le, mp.Le);
+                    Assert.True(maj[0] >= mp.sigma_a[0] + mp.sigma_s[0]);
+                    sampled = true;
+                    return false;
+                });
+            Assert.True(sampled);
+        }
 
 #if PBRT_FLOAT_AS_DOUBLE
         // Exercise NanoVDBMedium.RatioTrackAchromatic along a ray at world X ~ 1e8.

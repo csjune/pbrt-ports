@@ -115,7 +115,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,685 cases, 2,180 seed comparisons and 431 four-thread replays
+The suite contains 1,687 cases, 2,182 seed comparisons and 433 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -123,6 +123,12 @@ materials, imported objects, displacement and closest-hit traversal. The
 occlusion, simple path tracing with independent light and BSDF sampling switches,
 and simple volume paths through scattering and emitting media. These 35 inputs
 must produce positive radiance and change when the seed changes.
+
+The two `nanovdb/*` cases read a one-leaf density ramp in volume path tracing
+and CPU wavefront mode. A scene translation cancels the file's grid offset,
+which falls between adjacent single-precision values in the FP64 case.
+Each renderer must reproduce its own grid at the origin and give a different
+image when the camera medium is removed.
 
 Two `displacement/*` cases scale a PLY triangle and its edge limit by
 2^±80 in FP32 or 2^±560 in FP64. An inverse instance transform keeps the

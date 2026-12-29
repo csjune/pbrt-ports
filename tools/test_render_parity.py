@@ -1,4 +1,4 @@
-"""Self-tests for the live v4 comparison runner, including negative controls."""
+"""Self-tests for the live comparison runner, including negative controls."""
 
 from collections import Counter
 from pathlib import Path
@@ -323,7 +323,7 @@ class OutputTests(unittest.TestCase):
         replay.side_effect = [(a, b), (a, b)]
         errors = compare(case, Path('v4'), Path('port'), 1)
         self.assertEqual(len(errors), 2)
-        self.assertIn('v4 display preview', errors[0])
+        self.assertIn('reference display preview', errors[0])
         self.assertIn('candidate display preview', errors[1])
         replay.side_effect = [(a, a), (b, b)]
         failure, = compare(case, Path('v4'), Path('port'), 1)
@@ -341,7 +341,7 @@ class OutputTests(unittest.TestCase):
             run.side_effect = [wrong, wrong, lit, black, lit, black]
             errors = compare(case, Path('v4'), Path('port'), 1)
             self.assertEqual(len(errors), 2)
-            for error, label in zip(errors, ('v4', 'candidate')):
+            for error, label in zip(errors, ('reference', 'candidate')):
                 self.assertIn(f'{label} subsurface shutter control', error)
         run.side_effect = [lit, lit, lit, black, lit, lit]
         failure, = compare(case, Path('v4'), Path('port'), 1)
@@ -357,7 +357,7 @@ class OutputTests(unittest.TestCase):
         # or when only one renderer duplicates the wider-radius deposits.
         run.side_effect = [pixel(v) for v in (1, 1, 2, 1, 2, 1)]
         errors = compare(case, Path('v4'), Path('port'), 1)
-        self.assertIn('v4 SPPM radius boundary', errors[0])
+        self.assertIn('reference SPPM radius boundary', errors[0])
         run.side_effect = [pixel(v) for v in (5, 5, 2, 1, 3, 1)]
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('candidate SPPM radius boundary', failure)
@@ -369,7 +369,7 @@ class OutputTests(unittest.TestCase):
         run.side_effect = [a, a, b, b]
         failures = compare(case, Path('v4'), Path('port'), 1)
         self.assertEqual(len(failures), 2)
-        for msg, label in zip(failures, ('v4', 'candidate')):
+        for msg, label in zip(failures, ('reference', 'candidate')):
             self.assertIn(f'{label} SPPM direct light control', msg)
         run.side_effect = [b, b, b, b]
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
@@ -379,7 +379,7 @@ class OutputTests(unittest.TestCase):
         case = Case('integrator/sppm/forced-test', 'test', size=(1, 1),
                     flags=('--force-diffuse', '--disable-pixel-jitter'))
         a, b = pixel(1), pixel(2)
-        for responses, label in (([a, a, a], 'v4'), ([a, a, b, a], 'candidate')):
+        for responses, label in (([a, a, a], 'reference'), ([a, a, b, a], 'candidate')):
             run.side_effect = responses
             failure, = compare(case, Path('v4'), Path('port'), 1)
             self.assertIn(f'{label} photon material control', failure)
@@ -391,7 +391,7 @@ class OutputTests(unittest.TestCase):
     def test_replay_identifies_failing_process(self, run):
         case = Case('probe', 'test', (7,), size=(1, 1), replay=True)
         a, b = pixel(1), pixel(1.5)
-        for frames, name in (([a, b, a, b], 'candidate:'), ([a, a, b, a], 'v4 replay'),
+        for frames, name in (([a, b, a, b], 'candidate:'), ([a, a, b, a], 'reference replay'),
                              ([a, a, a, b], 'candidate replay')):
             run.side_effect = frames
             failure, = compare(case, Path('v4'), Path('port'), 1)

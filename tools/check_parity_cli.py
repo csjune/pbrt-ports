@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the historical CPU audit. Optionally compare decoded pixels to v4.
+"""Replay the historical CPU audit. Optionally compare decoded pixels to v4 or v4o.
 
 Default: all 87 controls and the remaining standalone inputs. --strict adds
 separate tests for exact changed-pixel counts and per-image numerical equality. These
@@ -42,7 +42,7 @@ def make_suite(exe, root, *, reference=None, strict=False):
             self.assertEqual(n > 0, change, f'{a}/{b}: {n} pixels changed')
             if reference:
                 nref = changed(frame(reference, a), frame(reference, b))
-                self.assertEqual(nref > 0, change, f'v4 {a}/{b}: {nref} pixels changed')
+                self.assertEqual(nref > 0, change, f'reference {a}/{b}: {nref} pixels changed')
                 if strict:
                     self.assertEqual(n, nref, f'{a}/{b}: changed-pixel count')
 

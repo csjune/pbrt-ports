@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare tiny CPU and wavefront renders with a matching v4 build."""
+"""Compare tiny CPU and wavefront renders with a matching reference build."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -173,7 +173,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                 if mismatch:
                     errors.append(f'{case.name} seed={seed} {stage}: {mismatch}')
 
-            stage = 'v4'
+            stage = 'reference'
             try:
                 expected = frame(reference)
                 if case.mask:
@@ -187,20 +187,21 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                 elif mode == 'hits':
                     check_mask(actual, hit_mask(expected))
                 if case.name.startswith('tie/'):
-                    stage = 'v4 tie control'
+                    stage = 'reference tie control'
                     original = winner(reference, expected)
                     stage = 'candidate tie control'
                     selected = winner(renderer, actual)
                     if original != selected:
                         raise ValueError(f'Expected {original} surface, got {selected}')
+                results = ((reference, expected, 'reference'), (renderer, actual, 'candidate'))
                 if case.name.startswith(('integrator/', 'measured/')):
-                    for image, label in ((expected, 'v4'), (actual, 'candidate')):
+                    for _, image, label in results:
                         stage = f'{label} integrator response'
                         if previous.get(label) == image:
                             raise ValueError('Identical output for different seeds')
                         previous[label] = image
                 if case.replay:
-                    for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
+                    for exe, image, label in results:
                         stage = f'{label} replay (4 threads)'
                         if case.name.startswith('preview/'):
                             stage = f'{label} display preview'
@@ -211,12 +212,12 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check(stage, image, frame(exe, 4))
                 if case.name.startswith('integrator/sppm/') and '--force-diffuse' in case.flags:
                     other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
-                    for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
+                    for exe, image, label in results:
                         stage = f'{label} photon material control'
                         if image == frame(exe, flags=other_flags):
                             raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
-                    for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
+                    for exe, image, label in results:
                         if subsurface:
                             # Require a lit endpoint and a black negative control
                             # even if both renderers lose time in exactly the same way.
@@ -264,7 +265,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderer', nargs='?', type=Path)
-    parser.add_argument('--reference', type=Path, help='v4 executable with matching Float precision')
+    parser.add_argument('--reference', type=Path, help='v4 or v4o executable with matching Float precision')
     parser.add_argument('--case', action='append', default=[], help='case name or shell glob (repeatable)')
     parser.add_argument('--fp64', action='store_true', help='use double-precision ray limits and extreme scales')
     projection = parser.add_mutually_exclusive_group()
@@ -331,7 +332,7 @@ def main():
     for family, entries in groups.items():
         names, keys, reference, actual = zip(*entries)
         expected = seed_groups(keys)
-        for label, frames in (('v4', reference), ('candidate', actual)):
+        for label, frames in (('reference', reference), ('candidate', actual)):
             groups_found = seed_groups(frames)
             if groups_found != expected:
                 print(f'FAIL seed/{family}: expected groups {expected}, {label} groups '
@@ -342,7 +343,7 @@ def main():
     metric = {'choices': 'material choices', 'hits': 'hit masks', 'seeds': 'seed behavior',
               'ties': 'equal-depth choices', 'texels': 'texel controls',
               'rgb': 'exact RGB'}[args.mode]
-    checks = 'paired checks' if args.mode == 'texels' else 'v4 comparisons'
+    checks = 'paired checks' if args.mode == 'texels' else 'reference comparisons'
     print(f'{len(bank)} cases, {comparisons} {checks} ({metric}), '
           f'{replays} replays per executable, {len(failed)} failed cases')
     return int(bool(failed))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check reverse camera paths against forward transport and a matching v4 build."""
+"""Check reverse camera paths against forward transport and a matching reference build."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor

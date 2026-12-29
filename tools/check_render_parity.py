@@ -239,11 +239,13 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             stage = f'{label} unsubdivided triangle'
                             check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
-                            stage = f'{label} texel control'
+                            subject = 'NanoVDB' if case.name.startswith('nanovdb/') else 'texel'
+                            stage = f'{label} {subject} control'
                             check(stage, frame(exe, scene=case.control), image)
-                            stage = f'{label} texel contrast'
+                            stage = f'{label} {subject} contrast'
                             if frame(exe, scene=case.contrast) == image:
-                                raise ValueError('Texture does not affect the output')
+                                what = 'Density grid' if subject == 'NanoVDB' else 'Texture'
+                                raise ValueError(f'{what} does not affect the output')
                         elif case.name.startswith('photon-grid/'):
                             stage = f'{label} SPPM direct light control'
                             check(stage, frame(exe, scene=case.control), image)
@@ -301,7 +303,7 @@ def main():
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
             bank = (c for c in bank if c.contrast and
-                    not c.name.startswith(('photon-grid/', 'displacement/', *SHUTTER_CASES)))
+                    not c.name.startswith(('photon-grid/', 'displacement/', 'nanovdb/', *SHUTTER_CASES)))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/',
                                                           'shadow/', 'oblique/', 'emitter/')) or

@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
+                'media': 112, 'nanovdb': 2, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
@@ -95,6 +95,22 @@ class CaseTests(unittest.TestCase):
                         else:
                             self.assertIn('"float eta" 1', c.control)
                             self.assertEqual(c.contrast, c.control.replace('"integer maxdepth" 2', '"integer maxdepth" 1'))
+                elif c.name.startswith('nanovdb/'):
+                    self.assertTrue(c.replay)
+                    self.assertEqual('--wavefront' in c.flags, c.name.endswith('/wavefront'))
+                    self.assertIn('--disable-pixel-jitter', c.flags)
+                    offset = 100000004 if fp64 else 4
+                    grids = dict(c.files)
+                    origin, shifted = grids['origin.nvdb'], grids['offset.nvdb']
+                    self.assertEqual(struct.unpack_from('<f', shifted, 200 + 368),
+                                     (100000000 if fp64 else 4,))
+                    self.assertEqual(struct.unpack_from('<d', origin, 200 + 528), (0,))
+                    self.assertEqual(struct.unpack_from('<d', shifted, 200 + 528), (offset,))
+                    self.assertEqual(origin[200 + 672:], shifted[200 + 672:])
+                    local = c.text.replace(f'Translate -{offset}', 'Translate 0')
+                    self.assertEqual(c.control, local.replace('offset.nvdb', 'origin.nvdb'))
+                    self.assertEqual(c.contrast, c.text.replace('MediumInterface "fog" "fog"',
+                                                               'MediumInterface "" ""'))
                 elif c.name.startswith('decode/'):
                     self.assertTrue(c.contrast and c.control)
                     self.assertIn('"float value" 0.375', c.control)
@@ -207,7 +223,8 @@ class CaseTests(unittest.TestCase):
         different = [c.name for c, d in zip(a, b, strict=True) if c.text != d.text]
         self.assertTrue(different)
         self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/',
-                                             'emitter/', 'photon-grid/', 'displacement/')) for name in different))
+                                             'emitter/', 'photon-grid/', 'displacement/', 'nanovdb/'))
+                            for name in different))
         for fp64, exponent in ((False, -130), (True, -1026)):
             case, = select(cases(fp64), ['slab/x/bvh/enter'])
             self.assertIn(str(2.0 ** exponent), case.text)
@@ -473,6 +490,19 @@ class OutputTests(unittest.TestCase):
         run.side_effect = [split, split, split, coarse, split, split]
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('candidate unsubdivided triangle', failure)
+
+    @patch('check_render_parity.render')
+    def test_nanovdb_controls_reject_shared_rounding_and_missing_medium(self, run):
+        case = Case('nanovdb/test', 'offset', size=(1, 1), control='origin', contrast='vacuum')
+        fog, air = pixel(.5), pixel(1)
+        run.side_effect = [fog, fog, fog, air, fog, air]
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1), [])
+        run.side_effect = [air, air, fog, air, fog, air]
+        errors = compare(case, Path('v4'), Path('port'), 1)
+        self.assertTrue(any('reference NanoVDB control' in e for e in errors))
+        run.side_effect = [fog, fog, fog, air, fog, fog]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('candidate NanoVDB contrast', failure)
 
     @patch('check_render_parity.render')
     def test_texel_controls_reject_both_wrong_color_and_no_effect(self, run):

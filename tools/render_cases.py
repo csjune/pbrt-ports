@@ -150,6 +150,79 @@ def media():
                            WAVE if wave else (), size, wave and depth == 3)
 
 
+def density_ramp(offset):
+    """One 8^3 NanoVDB 32.3.3 leaf, voxel size 0.5, density 1 + index x."""
+    magic, version = b'NanoVDB0', (32 << 21) | (3 << 10) | 3
+    tree, root, upper = 672, 736, 832
+    lower = upper + 270400
+    leaf = lower + 33856
+    size = leaf + 2144
+    bounds = (offset, 0, 0, offset + 4, 4, 4)
+    name_hash = 0
+    for c in b'density':
+        name_hash = 67 * name_hash + c
+
+    # File header and metadata for one uncompressed float fog grid.
+    header = bytearray(200)
+    struct.pack_into('<8sIHH4QII6d6i3d5I', header, 0, magic, version, 1, 0,
+                     size, size, name_hash, 512, 1, 2, *bounds, 0, 0, 0, 7, 7, 7,
+                     .5, .5, .5, 8, 1, 1, 1, 1)
+    struct.pack_into('<I8s', header, 188, version, b'density')
+    # GridData flags specify bounding boxes, min/max and breadth-first order.
+    data = bytearray(size)
+    struct.pack_into('<8sq4IQ8s', data, 0, magic, -1, version, 38, 0, 1, size, b'density')
+    for fmt, start in [('f', 296), ('d', 384)]:
+        struct.pack_into('<22' + fmt, data, start, .5, 0, 0, 0, .5, 0, 0, 0, .5,
+                         2, 0, 0, 0, 2, 0, 0, 0, 2, offset, 0, 0, 1)
+    struct.pack_into('<9dII', data, 560, *bounds, .5, .5, .5, 2, 1)
+
+    # Tree node offsets are relative to the tree. Each internal node stores
+    # a relative pointer to its only child at slot zero.
+    struct.pack_into('<4Q3I12xQ', data, tree, leaf - tree, lower - tree, upper - tree,
+                     root - tree, 1, 1, 1, 512)
+    struct.pack_into('<4I3f', data, root + 12, 7, 7, 7, 1, 0, 1, 8)
+    struct.pack_into('<q', data, root + 72, upper - root)
+    for node, child, mask_size in [(upper, lower, 4096), (lower, leaf, 512)]:
+        struct.pack_into('<4I', data, node + 12, 7, 7, 7, 2)
+        data[node + 32 + mask_size] = 1
+        stats = node + 32 + 2 * mask_size
+        struct.pack_into('<2f24xq', data, stats, 1, 8, child - node)
+    struct.pack_into('<4B64s2f', data, leaf + 12, 7, 7, 7, 2, b'\xff' * 64, 1, 8)
+    for x in range(8):
+        struct.pack_into('<64f', data, leaf + 96 + 256 * x, *([1 + x] * 64))
+    return bytes(header + data)
+
+
+def nanovdb(fp64):
+    # The inverse scene translation cancels the grid translation. The pixel
+    # centers on the orthographic rays have exact binary x coordinates.
+    # In FP64 the translation itself lies between adjacent binary32 numbers.
+    offset = 100000004 if fp64 else 4
+    files = (('offset.nvdb', density_ramp(offset)), ('origin.nvdb', density_ramp(0)))
+
+    def scene(x, filename):
+        return f'''Film "rgb" "bool savefp16" false "integer xresolution" 16 "integer yresolution" 8
+PixelFilter "box"
+Translate {-x} 0 0
+MakeNamedMedium "fog" "string type" "nanovdb" "string filename" "{filename}"
+    "rgb sigma_s" [0 0 0] "float scale" 0.075
+Identity
+MediumInterface "fog" "fog"
+Camera "orthographic" "float screenwindow" [0 4 0 4]
+Sampler "independent" "integer pixelsamples" 32
+Integrator "volpath" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+
+    text = scene(offset, 'offset.nvdb')
+    vacuum = text.replace('MediumInterface "fog" "fog"', 'MediumInterface "" ""')
+    for mode, flags in [('volpath', ()), ('wavefront', WAVE)]:
+        yield Case(f'nanovdb/{mode}', text, (7,), (*flags, '--disable-pixel-jitter'),
+                   (16, 8), replay=True, files=files, control=scene(0, 'origin.nvdb'),
+                   contrast=vacuum)
+
+
 # These six tilted emitters produce a different SAH split if cone unions
 # above a bucket are accumulated from right to left. Each tuple gives the
 # translation, angle and axis, RGB radiance, and disk radius.
@@ -1725,6 +1798,7 @@ def cases(fp64=False):
     yield from displacements(fp64)
     yield from mixtures()
     yield from media()
+    yield from nanovdb(fp64)
     yield from integrators()
     yield from photon_grids(fp64)
     yield from photon_previews()

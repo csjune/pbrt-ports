@@ -188,7 +188,6 @@ TEST(BVHLightSampling, Point) {
 }
 
 // Similar to BVHLightSampling.Point, but vary light power
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(BVHLightSampling, PointVaryPower) {
     RNG rng(53251);
     std::vector<Light> lights;
@@ -218,7 +217,8 @@ TEST(BVHLightSampling, PointVaryPower) {
         Point3f p{r(), r(), r()};
 
         std::vector<Float> sumWt(lights.size(), 0.f);
-        const int nSamples = 100000;
+        // Double precision draws different powers; resolve even the least likely bins.
+        const int nSamples = sizeof(Float) == sizeof(double) ? 400000 : 100000;
         for (Float u : Stratified1D(nSamples)) {
             Interaction intr(Point3fi(p), Normal3f(0, 0, 0), Point2f(0, 0));
             pstd::optional<SampledLight> sampledLight = distrib.Sample(intr, u);
@@ -271,7 +271,6 @@ TEST(BVHLightSampling, PointVaryPower) {
         }
     }
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(BVHLightSampling, OneTri) {
     RNG rng(5251);

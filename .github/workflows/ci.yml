@@ -495,9 +495,10 @@ jobs:
         with:
           path: |
             _build-v4/pbrt
+            _build-v4/pbrt_test
             _build-v4/rgb2spec_opt
             _build-v4/rgbspectrum_*.cpp
-          key: v4-cpu-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.float == 'double' && '64' || '32' }}-${{ steps.reference.outputs.sha }}
+          key: v4-cpu-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.float == 'double' && '64' || '32' }}-${{ steps.reference.outputs.sha }}
 
       - name: Build upstream v4 reference (Clang 23, -ffp-contract=off)
         if: steps.cache-v4.outputs.cache-hit != 'true'
@@ -511,7 +512,7 @@ jobs:
             -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
             -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
-          ninja -C _build-v4 pbrt rgb2spec_opt
+          ninja -C _build-v4 pbrt pbrt_test rgb2spec_opt
 
       - name: Verify both RGB fitters and the four generated v4 tables
         env:
@@ -525,7 +526,9 @@ jobs:
       - name: Run unit tests and CLI checks (${{ matrix.float }})
         run: |
           set -euo pipefail
+          (cd _build-v4 && ./pbrt_test)
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+          python3 cpp/tools/check_test_inventory.py v4o/build/pbrt_test --reference _build-v4/pbrt_test --reference-port v4
           FP64_FLAG=""
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 tools/check_mesh_cli.py v4o/build/pbrt
@@ -1329,9 +1332,10 @@ jobs:
         with:
           path: |
             _build-v4/pbrt
+            _build-v4/pbrt_test
             _build-v4/rgb2spec_opt
             _build-v4/rgbspectrum_*.cpp
-          key: v4-cpu-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ steps.reference.outputs.sha }}
+          key: v4-cpu-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ steps.reference.outputs.sha }}
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -1348,7 +1352,7 @@ jobs:
             -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
             -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
-          ninja -C _build-v4 pbrt rgb2spec_opt
+          ninja -C _build-v4 pbrt pbrt_test rgb2spec_opt
       - name: Fetch pinned lml CLI
         uses: actions/checkout@v4
         with:

@@ -472,3 +472,56 @@ TEST(RealisticCamera, MovingConcaveFront) {
         EXPECT_NEAR(crd->pdfDir, expected, tolerance * expected);
     }
 }
+
+TEST(PerspectiveCamera, FocusPlaneAndDensitiesUnderMotion) {
+    CameraTestFilm f(Bounds2i(Point2i(20, 10), Point2i(60, 30)), 1.5f);
+    f.base.cameraTransform = CameraTransform(
+        AnimatedTransform(Translate(Vector3f(-1, 2, 3)) * RotateY(15), 0,
+                          Translate(Vector3f(3, 1, -1)) * RotateY(-35), 1));
+    f.base.shutterOpen = 0.125f;
+    f.base.shutterClose = 0.625f;
+
+    // At 90 degrees the 4 by 3 screen window is the image plane at z=1.
+    // The crop changes support, but must not change the projection or PDF.
+    for (Float radius : {0.f, 0.5f}) {
+        PerspectiveCamera camera(f.base, 90, screen, radius, 4);
+        CameraSample sample{Point2f(40, 20), Point2f(0.75f, 0.5f), 0.25f};
+        Point3f lens(radius / 2, 0, 0), focus(4, -2, 4);
+        Float c = Normalize(focus - lens).z;
+        Float pPos = radius == 0 ? 1 : 1 / (Pi * Sqr(radius));
+        Float pDir = 1 / (12 * Pow<3>(c));
+        f.CheckRoundTrip(&camera, sample, pPos, pDir, pPos * pDir / c, pPos / c);
+
+        // The three rays start at the same lens point and land one raster
+        // step apart on the focus plane. Check in camera space at shutter time.
+        auto rd = camera.GenerateRayDifferential(sample, f.lambda);
+        ASSERT_TRUE(rd.has_value());
+        const auto &ray = rd->ray;
+        ASSERT_TRUE(ray.hasDifferentials);
+        EXPECT_EQ(ray.time, 0.25f);
+        Transform toCamera = f.base.cameraTransform.CameraFromRender(ray.time);
+        auto checkFocus = [&](Point3f origin, Vector3f direction, Point3f target) {
+            Point3f o = toCamera(origin);
+            Vector3f d = toCamera(direction);
+            EXPECT_LT(Distance(o, lens), tolerance);
+            ASSERT_GT(d.z, 0);
+            EXPECT_LT(Distance(o + d * ((4 - o.z) / d.z), target), tolerance * 4);
+        };
+        checkFocus(ray.o, ray.d, focus);
+        checkFocus(ray.rxOrigin, ray.rxDirection,
+                   focus + Vector3f(Float(16) / resolution.x, 0, 0));
+        checkFocus(ray.ryOrigin, ray.ryDirection,
+                   focus - Vector3f(0, Float(12) / resolution.y, 0));
+
+        // A filter with radius 1.5 extends the crop by one raster unit.
+        for (Float offset : {0.5f, 1.5f}) {
+            sample.pFilm = Point2f(20 - offset, 10 - offset);
+            auto cr = camera.GenerateRay(sample, f.lambda);
+            ASSERT_TRUE(cr.has_value());
+            if (offset < 1)
+                EXPECT_GT(camera.We(cr->ray, f.lambda)[0], 0);
+            else
+                f.CheckUnsupported(&camera, cr->ray);
+        }
+    }
+}

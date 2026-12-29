@@ -470,7 +470,6 @@ TEST(Image, ExrNoMetadata) {
     EXPECT_TRUE(RemoveFile(filename.c_str()));
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(Image, ExrMetadata) {
     Point2i res(16, 32);
     pstd::vector<float> rgbPixels = GetFloatPixels(res, 3);
@@ -506,6 +505,12 @@ TEST(Image, ExrMetadata) {
     EXPECT_EQ(1234, *inMetadata.renderTimeSeconds);
 
     EXPECT_TRUE((bool)inMetadata.cameraFromWorld);
+    // OpenEXR stores both transforms as M44f even in a double build.
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            w2c[i][j] = float(w2c[i][j]);
+            w2n[i][j] = float(w2n[i][j]);
+        }
     EXPECT_EQ(*inMetadata.cameraFromWorld, w2c);
 
     EXPECT_TRUE((bool)inMetadata.NDCFromWorld);
@@ -528,7 +533,6 @@ TEST(Image, ExrMetadata) {
 
     EXPECT_TRUE(RemoveFile(filename.c_str()));
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(Image, PngYIO) {
     Point2i res(11, 50);
@@ -638,7 +642,6 @@ TEST(Image, QoiRgbIO) {
     EXPECT_TRUE(RemoveFile("test.qoi"));
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(Image, QoiRgbaIO) {
     Point2i res(11, 50);
     pstd::vector<uint8_t> rgbPixels = GetU8Pixels(res, 4);
@@ -664,7 +667,7 @@ TEST(Image, QoiRgbaIO) {
             ImageChannelValues v = image.GetChannels({x, y}, desc);
             for (int c = 0; c < 4; ++c) {
                 uint8_t raw = rgbPixels[c + 4 * (y * res[0] + x)];
-                Float expected = (c == 0) ? (raw / 255.f) : SRGB8ToLinear(raw);
+                Float expected = (c == 0) ? (raw / Float(255)) : SRGB8ToLinear(raw);
                 EXPECT_EQ(expected, v[c])
                     << " x " << x << ", y " << y << ", c " << c << ", orig " << int(raw);
             }
@@ -672,7 +675,6 @@ TEST(Image, QoiRgbaIO) {
 
     EXPECT_TRUE(RemoveFile("test-rgba.qoi"));
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(Image, SampleSimple) {
     pstd::vector<float> texels = {Float(0), Float(1), Float(0), Float(0)};

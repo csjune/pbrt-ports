@@ -211,6 +211,63 @@ TEST(Triangle, CosineWarpShadowEndpoint) {
 }
 #endif
 
+TEST(TriQuadMesh, SharedSplitPoint) {
+    TriQuadMesh mesh;
+    mesh.p = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}};
+    mesh.uv = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    mesh.triIndices = {0, 1, 2, 0, 2, 3};
+    mesh.triFaceIndices = {11, 29};
+    // Only the shared diagonal is longer than the subdivision threshold.
+    auto result = mesh.Displace(
+        [](Point3f a, Point3f b) { return Distance(a, b); }, Float(1.25),
+        [](Point3f *p, const Normal3f *, const Point2f *uv, int n) {
+            for (int i = 0; i < n; ++i)
+                p[i].z = uv[i].x * uv[i].y;
+        });
+    ASSERT_EQ(5u, result.p.size());
+    ASSERT_EQ(5u, result.uv.size());
+    EXPECT_EQ(Point3f(.5, .5, .25), result.p[4]);
+    EXPECT_EQ(Point2f(.5, .5), result.uv[4]);
+    ASSERT_EQ(12u, result.triIndices.size());
+    ASSERT_EQ(4u, result.triFaceIndices.size());
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(i < 2 ? 11 : 29, result.triFaceIndices[i]);
+        int uses = 0;
+        for (int j = 0; j < 3; ++j)
+            uses += result.triIndices[3 * i + j] == 4;
+        EXPECT_EQ(1, uses);
+    }
+}
+
+TEST(Triangle, SharedEdgeCoverage) {
+    // Rays on the shared diagonal (including its endpoints) must hit both
+    // triangles. One representable value to either side selects just one.
+    for (int k = 0; k < 3; ++k) {
+        auto point = [k](Float x, Float y, Float z = 0) {
+            return Permute(Point3f(x, y, z), {k, (k + 1) % 3, (k + 2) % 3});
+        };
+        Point3f a = point(0, 0), b = point(1, 0), c = point(1, 1), d = point(0, 1);
+        for (int side : {-1, 1}) {
+            for (Float y : {Float(0), NextFloatDown(Float(.5)), Float(.5),
+                            NextFloatUp(Float(.5)), Float(1)}) {
+                Float x = y == 0 || y == 1 ? y : Float(.5);
+                Ray ray(point(x, y, side), Vector3f(point(0, 0, -side)));
+                auto check = [&](Point3f p, Point3f q, Point3f r, bool expected) {
+                    auto hit = IntersectTriangle(ray, 1, p, q, r);
+                    EXPECT_EQ(expected, hit.has_value());
+                    if (hit)
+                        EXPECT_EQ(1, hit->t);
+                    EXPECT_FALSE(IntersectTriangle(ray, NextFloatDown(Float(1)), p, q, r));
+                };
+                check(a, b, c, y <= x);
+                check(c, b, a, y <= x);
+                check(a, c, d, y >= x);
+                check(d, c, a, y >= x);
+            }
+        }
+    }
+}
+
 #if 0
 // This fails on github's ubuntu-latest servers for reasons unknown :-(
 TEST(Triangle, Watertight) {

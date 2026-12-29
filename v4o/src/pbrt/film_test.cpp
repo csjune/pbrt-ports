@@ -269,3 +269,96 @@ TEST(PixelSensor, ToSensorRGBExactBits) {
     EXPECT_EQ(fb(sr.b), 0x42902eb0u);
 }
 #endif
+
+TEST(RGBFilm, WeightedSamplesAndFilteredSplatsAtCropEdge) {
+    Point2i res(8, 6), p(3, 2), q(4, 2);
+    Bounds2i crop(p, Point2i(6, 4));
+    TriangleFilter filter(Vector2f(2, 1));
+    FilmBaseParameters fp(res, crop, &filter, 35, PixelSensor::CreateDefault(),
+                          "test.exr");
+    RGBFilm film(fp, RGBColorSpace::sRGB, Infinity, false);
+    auto lambda = film.SampleWavelengths(0.5f);
+    RGB unit = film.ToOutputRGB(SampledSpectrum(1), lambda);
+
+    film.AddSample(p, SampledSpectrum(1), lambda, nullptr, 1);
+    film.AddSample(p, SampledSpectrum(3), lambda, nullptr, 3);
+    // The splat is outside the crop, but its tent reaches p and q with
+    // weights 15/16 and 3/16. Its integral is 4 even at the crop edge.
+    film.AddSplat(Point2f(2.75f, 2.25f), SampledSpectrum(8), lambda);
+    auto check = [&](Point2i pixel, Float scale, Float radiance) {
+        RGB rgb = film.GetPixelRGB(pixel, scale);
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(rgb[c], radiance * unit[c],
+                        1e-5f * std::max<Float>(1, std::abs(unit[c])));
+    };
+    check(p, 0, 2.5f);
+    check(p, 0.5f, 2.5f + 15.f / 16);
+    check(q, 0.5f, 3.f / 16);
+    check(Point2i(5, 2), 0.5f, 0);
+    check(Point2i(3, 3), 0.5f, 0);
+    film.ResetPixel(p);
+    check(p, 1, 0);
+    check(q, 1, 3.f / 8);
+
+    ImageMetadata metadata;
+    Image image = film.GetImage(&metadata, 0.5f);
+    ASSERT_TRUE(metadata.pixelBounds.has_value());
+    ASSERT_TRUE(metadata.fullResolution.has_value());
+    EXPECT_EQ(*metadata.pixelBounds, crop);
+    EXPECT_EQ(*metadata.fullResolution, res);
+    EXPECT_EQ(image.Resolution(), Point2i(3, 2));
+    for (int c = 0; c < 3; ++c)
+        EXPECT_NEAR(image.GetChannel(Point2i(1, 0), c), 3.f / 16 * unit[c],
+                    1e-5f * std::max<Float>(1, std::abs(unit[c])));
+}
+
+TEST(GBufferFilm, MovingSurfaceAndBackgroundWeights) {
+    BoxFilter filter;
+    Point2i p(0, 0), res(1, 1);
+    FilmBaseParameters fp(res, Bounds2i(p, res), &filter, 35,
+                          PixelSensor::CreateDefault(), "test.exr");
+    Transform rotation = RotateY(90);
+    AnimatedTransform motion(rotation, 0, Translate(Vector3f(4, -4, 8)) * rotation, 1);
+    VisibleSurface a;
+    a.set = true;
+    a.albedo = SampledSpectrum(0.5f);
+    a.time = 0.25f;
+    a.p = Point3f(2, 4, 6);
+    a.n = Normal3f(1, 0, 0);
+    a.ns = Normal3f(0, 1, 0);
+    a.dpdx = Vector3f(1, 2, 3);
+    a.dpdy = Vector3f(-2, 4, 6);
+    a.uv = Point2f(0, 1);
+    VisibleSurface b = a;
+    b.time = 0.75f;
+    b.p = Point3f(6, 8, 10);
+    b.n = Normal3f(0, 0, 1);
+    b.uv = Point2f(1, 0);
+    for (bool inverse : {false, true}) {
+        GBufferFilm film(fp, motion, inverse, RGBColorSpace::sRGB, Infinity, false);
+        auto lambda = film.SampleWavelengths(0.5f);
+        film.AddSample(p, SampledSpectrum(1), lambda, &a, 1);
+        film.AddSample(p, SampledSpectrum(1), lambda, &b, 3);
+        film.AddSample(p, SampledSpectrum(3), lambda, nullptr, 4);
+
+        // The background contributes to radiance but not surface attributes.
+        // The two hits average to (5,7,9) at t=5/8. The transform maps
+        // (x,y,z) to (z+4t, y-4t, -x+8t). Normals receive no translation.
+        ImageMetadata metadata;
+        Image image = film.GetImage(&metadata);
+        auto desc =
+            image.GetChannelDesc({"P.X", "P.Y", "P.Z", "dzdx", "dzdy", "N.X", "N.Y",
+                                  "N.Z", "Ns.X", "Ns.Y", "Ns.Z", "u", "v"});
+        ASSERT_TRUE(bool(desc));
+        auto values = image.GetChannels(p, desc);
+        Point3f pt = inverse ? Point3f(-4, 9.5f, 2.5f) : Point3f(11.5f, 4.5f, 0);
+        Float n = (inverse ? -1 : 1) / std::sqrt(Float(10));
+        Float expected[] = {pt.x, pt.y, pt.z, 1, 2, 3 * n, 0, -n, 0, 1, 0, 0.75f, 0.25f};
+        for (int i = 0; i < 13; ++i)
+            EXPECT_NEAR(values[i], expected[i], 1e-5f) << i;
+        RGB rgb = film.ToOutputRGB(SampledSpectrum(2), lambda);
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(image.GetChannel(p, c), rgb[c],
+                        1e-5f * std::max<Float>(1, std::abs(rgb[c])));
+    }
+}

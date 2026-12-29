@@ -21,6 +21,7 @@
 #include <pbrt/textures.h>
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/spectrum.h>
@@ -741,6 +742,124 @@ Float CenterAvgG(const Image &img, int r = 2) {
 }
 
 }  // namespace
+
+TEST(SPPM, ReflectedSpotFlux) {
+    const std::string path = inTestDir("sppm-reflected-spot.exr");
+    ASSERT_FALSE(FileExists(path));
+    struct RestoreJitter {
+        bool pixel = Options->disablePixelJitter;
+        bool wavelength = Options->disableWavelengthJitter;
+        ~RestoreJitter() {
+            Options->disablePixelJitter = pixel;
+            Options->disableWavelengthJitter = wavelength;
+        }
+    } restore;
+    Options->disablePixelJitter = Options->disableWavelengthJitter = true;
+
+    // Aim straight down for a direct reference, or up at a perfect mirror.
+    // The mirror covers the beam throughout the shutter, but misses it at
+    // time zero if photon emission uses an unmapped shutter sample.
+    auto render = [&](int passes, int photons, int depth, Float radius, int targetZ) {
+        std::string scene = StringPrintf(R"(
+Film "rgb" "string filename" "$OUT$" "bool savefp16" false
+    "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+LookAt 0 0 1  0 0 0  0 1 0
+Camera "perspective" "float fov" 15 "float shutteropen" 0.75 "float shutterclose" 1
+Sampler "halton" "integer pixelsamples" %d
+Integrator "sppm" "integer photonsperiteration" %d "integer maxdepth" %d "float radius" %f
+WorldBegin
+LightSource "spot" "point3 from" [0 0 1] "point3 to" [0 0 %d]
+    "rgb I" [200 150 100] "float coneangle" 5 "float conedeltaangle" 1
+Material "diffuse" "rgb reflectance" [0.5 0.6 0.7]
+Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  0 5 0] "integer indices" [0 1 2]
+AttributeBegin
+    ActiveTransform StartTime
+    Translate 8 0 0
+    ActiveTransform All
+    Material "conductor" "rgb eta" [0 0 0] "rgb k" [3 3 3] "float roughness" 0
+    Shape "trianglemesh" "point3 P" [-6 -6 2  6 -6 2  0 6 2] "integer indices" [0 2 1]
+AttributeEnd
+)", passes, photons, depth, radius, targetZ);
+        return RenderTestScene(scene, path, false);
+    };
+
+    Image direct = render(1, 1, 1, 1, 0);
+    ASSERT_EQ(direct.Resolution(), Point2i(1, 1));
+    ASSERT_EQ(direct.NChannels(), 3);
+    // Unit distance gives direct irradiance I. The smooth falloff averages
+    // 1/2 in cos(theta), so total flux is pi * I * cone. Every photon lands
+    // within 3*tan(5 degrees) of the center, inside even the smallest disk.
+    // A single pixel makes all grid cells collide, yet each hit counts once.
+    Float cone = 2 - std::cos(Radians(4)) - std::cos(Radians(5));
+    auto check = [&](int passes, int photons, int depth, Float radius, Float weight) {
+        Image image = render(passes, photons, depth, radius, 2);
+        ASSERT_EQ(image.Resolution(), Point2i(1, 1));
+        ASSERT_EQ(image.NChannels(), 3);
+        for (int c = 0; c < 3; ++c) {
+            Float reference = direct.GetChannel({0, 0}, c);
+            ASSERT_GT(reference, 0);
+            Float expected = reference * cone * weight / (radius * radius);
+            EXPECT_NEAR(image.GetChannel({0, 0}, c), expected, expected * 5e-5f)
+                << "passes=" << passes << " photons=" << photons << " channel=" << c;
+        }
+    };
+    check(1, 1, 1, 1, 0);
+    check(1, 1, 2, 1, 1);
+    check(1, 257, 2, .5f, 1);
+    // For equal hit counts and gamma = 2/3, the four incoming disks have
+    // inverse areas proportional to 1, 3/2, 15/8 and 35/16. Average them.
+    check(4, 257, 2, .5f, 105.f / 64);
+}
+
+TEST(MLT, ZeroWeightDepthsAndChainRemainders) {
+    const std::string path = inTestDir("mlt-depths.exr");
+    ASSERT_FALSE(FileExists(path));
+    struct RestoreWavelengthJitter {
+        bool disabled = Options->disableWavelengthJitter;
+        ~RestoreWavelengthJitter() { Options->disableWavelengthJitter = disabled; }
+    } restore;
+    Options->disableWavelengthJitter = true;
+
+    // The emitter covers the whole pixel and reflects no light. At fixed
+    // wavelengths all depth-zero paths have the same radiance, and all
+    // deeper bootstrap entries have zero weight.
+    auto render = [&](const std::string &integrator) {
+        std::string scene = StringPrintf(R"(
+Film "rgb" "integer xresolution" 5 "integer yresolution" 3
+    "integer pixelbounds" [3 4 1 2] "string filename" "$OUT$" "bool savefp16" false
+PixelFilter "box"
+Camera "perspective" "float fov" 30
+Sampler "independent" "integer pixelsamples" 1
+Integrator %s
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [3 2 1]
+Material "diffuse" "spectrum reflectance" [360 0 830 0]
+Shape "trianglemesh" "point3 P" [-5 -5 1  5 -5 1  0 5 1] "integer indices" [0 2 1]
+)", integrator);
+        return RenderTestScene(scene, path, false);
+    };
+    Image direct = render(R"("path" "integer maxdepth" 0)");
+    ASSERT_EQ(direct.Resolution(), Point2i(1, 1));
+    ASSERT_EQ(direct.NChannels(), 3);
+    // Five mutations leave a remainder on three chains and idle chains on
+    // eight. Both must deposit the full radiance, regardless of maxdepth.
+    for (int depth : {0, 4})
+        for (int chains : {3, 8}) {
+            Image image = render(StringPrintf(
+                R"("mlt" "integer maxdepth" %d "integer chains" %d )"
+                R"("integer bootstrapsamples" 7 "integer mutationsperpixel" 5)",
+                depth, chains));
+            ASSERT_EQ(image.Resolution(), Point2i(1, 1));
+            ASSERT_EQ(image.NChannels(), 3);
+            for (int c = 0; c < 3; ++c) {
+                Float expected = direct.GetChannel({0, 0}, c);
+                ASSERT_GT(expected, 0);
+                EXPECT_NEAR(image.GetChannel({0, 0}, c), expected, expected * 1e-5f)
+                    << "depth=" << depth << " chains=" << chains << " channel=" << c;
+            }
+        }
+}
 
 TEST(BDPT, VisualizationMatchesFilm) {
     // BDPT writes a fixed filename in the working directory.

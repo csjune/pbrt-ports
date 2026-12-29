@@ -377,7 +377,7 @@ TEST(Math, DifferenceOfProducts) {
             return std::pow(10, logu);
         };
         Float a = r(), b = r(), c = r(), d = r();
-        Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+        Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
         b *= sign;
         c *= sign;
         Float dp = DifferenceOfProducts(a, b, c, d);
@@ -397,7 +397,7 @@ TEST(Math, SumOfProducts) {
         };
         // Make sure mixed signs...
         Float a = r(), b = r(), c = r(), d = -r();
-        Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+        Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
         b *= sign;
         c *= sign;
         Float sp = SumOfProducts(a, b, c, d);
@@ -450,8 +450,8 @@ TEST(Math, GaussianIntegral) {
     for (int i = 0; i < sizeof(muSigma) / sizeof(muSigma[0]); ++i) {
         RNG rng;
         for (int j = 0; j < 5; ++j) {
-            Float x0 = -5 + 10 + rng.Uniform<Float>();
-            Float x1 = -5 + 10 + rng.Uniform<Float>();
+            Float x0 = -5 + 10 * rng.Uniform<Float>();
+            Float x1 = -5 + 10 * rng.Uniform<Float>();
             if (x0 > x1)
                 pstd::swap(x0, x1);
 
@@ -833,7 +833,6 @@ TEST(FloatInterval, Sqrt) {
     }
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(FloatInterval, Add) {
     for (int trial = 0; trial < kFloatIntervalIters; ++trial) {
         RNG rng(trial);
@@ -842,7 +841,7 @@ TEST(FloatInterval, Add) {
         double precise[2] = {getPrecise(ef[0], rng), getPrecise(ef[1], rng)};
 
         Interval efResult = ef[0] + ef[1];
-        float preciseResult = precise[0] + precise[1];
+        double preciseResult = precise[0] + precise[1];
 
         EXPECT_GE(preciseResult, efResult.LowerBound());
         EXPECT_LE(preciseResult, efResult.UpperBound());
@@ -857,7 +856,7 @@ TEST(FloatInterval, Sub) {
         double precise[2] = {getPrecise(ef[0], rng), getPrecise(ef[1], rng)};
 
         Interval efResult = ef[0] - ef[1];
-        float preciseResult = precise[0] - precise[1];
+        double preciseResult = precise[0] - precise[1];
 
         EXPECT_GE(preciseResult, efResult.LowerBound());
         EXPECT_LE(preciseResult, efResult.UpperBound());
@@ -872,7 +871,7 @@ TEST(FloatInterval, Mul) {
         double precise[2] = {getPrecise(ef[0], rng), getPrecise(ef[1], rng)};
 
         Interval efResult = ef[0] * ef[1];
-        float preciseResult = precise[0] * precise[1];
+        double preciseResult = precise[0] * precise[1];
 
         EXPECT_GE(preciseResult, efResult.LowerBound());
         EXPECT_LE(preciseResult, efResult.UpperBound());
@@ -891,7 +890,7 @@ TEST(FloatInterval, Div) {
             continue;
 
         Interval efResult = ef[0] / ef[1];
-        float preciseResult = precise[0] / precise[1];
+        double preciseResult = precise[0] / precise[1];
 
         EXPECT_GE(preciseResult, efResult.LowerBound());
         EXPECT_LE(preciseResult, efResult.UpperBound());
@@ -918,7 +917,7 @@ TEST(FloatInterval, FMA) {
             double pa = getPrecise(a, rng);
             double pb = getPrecise(b, rng);
             double pc = getPrecise(c, rng);
-            float preciseResult = FMA(pa, pb, pc);
+            double preciseResult = FMA(pa, pb, pc);
             EXPECT_GE(preciseResult, v.LowerBound()) << v;
             EXPECT_LE(preciseResult, v.UpperBound()) << v;
 
@@ -926,6 +925,7 @@ TEST(FloatInterval, FMA) {
             EXPECT_GE(v.LowerBound(), vp.LowerBound()) << v << " vs " << vp;
             EXPECT_LE(v.UpperBound(), vp.UpperBound()) << v << " vs " << vp;
 
+            ++ratioCount;
             nBetter +=
                 (v.LowerBound() > vp.LowerBound() || v.UpperBound() < vp.UpperBound());
         }
@@ -933,7 +933,6 @@ TEST(FloatInterval, FMA) {
 
     EXPECT_GT(nBetter, .85 * ratioCount);
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(FloatInterval, Sqr) {
     Interval a = Interval(1.75, 2.25);
@@ -968,7 +967,7 @@ TEST(FloatInterval, DifferenceOfProducts) {
         Interval c = Abs(getFloat(rng));
         Interval d = Abs(getFloat(rng));
 
-        Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+        Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
         b *= sign;
         c *= sign;
 
@@ -995,7 +994,7 @@ TEST(FloatInterval, SumOfProducts) {
         Interval c = Abs(getFloat(rng));
         Interval d = -Abs(getFloat(rng));
 
-        Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+        Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
         b *= sign;
         c *= sign;
 

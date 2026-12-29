@@ -38,7 +38,6 @@ TEST(File, ReadWriteFile) {
     EXPECT_EQ(0, remove(fn.c_str()));
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(File, Success) {
     std::string fn = inTestDir("floatfile_good.txt");
     EXPECT_TRUE(WriteFileContents(fn, R"(1
@@ -55,14 +54,13 @@ TEST(File, Success) {
 
     std::vector<Float> floats = ReadFloatFile(fn);
     EXPECT_EQ(6, floats.size());
-    const Float expected[] = {1.f, -2.5f, 300.f, -.475f, 5.25f, 6.f};
+    const Float expected[] = {1.f, -2.5f, 300.f, Float(-.475), 5.25f, 6.f};
     for (int i = 0; i < PBRT_ARRAYSIZE(expected); ++i)
         EXPECT_EQ(expected[i], floats[i])
             << StringPrintf("%f %f", expected[i], floats[i]);
 
     EXPECT_EQ(0, remove(fn.c_str()));
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(File, Failures) {
     std::vector<Float> floats = ReadFloatFile("NO_SUCH_FILE_64622");

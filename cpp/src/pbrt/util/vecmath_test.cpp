@@ -104,13 +104,14 @@ TEST(Point2, InvertBilinear) {
     }
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(Vector, AngleBetween) {
     EXPECT_EQ(0, AngleBetween(Vector3f(1, 0, 0), Vector3f(1, 0, 0)));
 
-    EXPECT_LT(std::abs(AngleBetween(Vector3f(0, 0, 1), Vector3f(0, 0, -1))) - Pi, 1e-7);
-    EXPECT_LT(std::abs(AngleBetween(Vector3f(1, 0, 0), Vector3f(0, 1, 0))) - Pi / 2,
-              1e-7);
+    EXPECT_EQ(Pi, AngleBetween(Vector3f(0, 0, 1), Vector3f(0, 0, -1)));
+    // The half-chord sqrt(2) / 2 is rounded before evaluating asin.
+    Float angle = AngleBetween(Vector3f(1, 0, 0), Vector3f(0, 1, 0));
+    EXPECT_GE(angle, NextFloatDown(Pi / 2));
+    EXPECT_LE(angle, NextFloatUp(Pi / 2));
 
     Vector3f x = Normalize(Vector3f(1, -3, 10));
     EXPECT_EQ(0, AngleBetween(x, x));
@@ -169,15 +170,13 @@ TEST(Vector, AngleBetween) {
     a = Normalize(a);
     b = Normalize(b);
     Vector3<long double> ad(1, 1, 1), bd(-1, -1.0001, -1);
-    ad = Normalize(ad);
-    bd = Normalize(bd);
-
+    // atan2 avoids the loss of precision in acos near antiparallel inputs.
     Float naive = SafeACos(Dot(a, b));
-    Float precise = std::acos(Clamp(Dot(ad, bd), -1, 1));
+    long double delta = bd.x - bd.y;
+    Float precise = std::atan2(std::sqrt(2.L) * delta, Dot(ad, bd));
     Float abet = AngleBetween(a, b);
     EXPECT_EQ(abet, precise) << StringPrintf("vs naive %f", naive);
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(Vector, CoordinateSystem) {
     // Duff et al 2017 footnote 1
@@ -591,7 +590,6 @@ TEST(SphericalTriangleArea, Basics) {
     }
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(SphericalTriangleArea, RandomSampling) {
     for (int i = 0; i < 100; ++i) {
         RNG rng(i);
@@ -605,7 +603,7 @@ TEST(SphericalTriangleArea, RandomSampling) {
 
         Float area = SphericalTriangleArea(a, b, c);
         bool sampleSphere = area > Pi;
-        int sqrtN = 200;
+        int sqrtN = sizeof(Float) == sizeof(double) ? 512 : 200;
         int count = 0;
         for (Point2f u : Hammersley2D(sqrtN * sqrtN)) {
             Vector3f v;
@@ -629,7 +627,6 @@ TEST(SphericalTriangleArea, RandomSampling) {
                                  << ", va = " << a << ", vb = " << b << ", vc = " << c;
     }
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(PointVector, Interval) {
     // This is really just to make sure that various expected things

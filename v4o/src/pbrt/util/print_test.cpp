@@ -83,7 +83,6 @@ TEST(StringPrintf, FancyPctD) {
     EXPECT_EQ("9223372036854775807", StringPrintf("%d", ibig));
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(StringPrintf, Precision) {
     double_conversion::StringToDoubleConverter floatParser(
         double_conversion::StringToDoubleConverter::ALLOW_HEX,
@@ -94,14 +93,13 @@ TEST(StringPrintf, Precision) {
     int length;
     float val = floatParser.StringToFloat(pi.data(), pi.size(), &length);
     EXPECT_NE(0, length);
-    EXPECT_EQ(val, Pi);
+    EXPECT_EQ(val, float(Pi));
 
     std::string e = StringPrintf("%f", std::exp(1.));
     double dval = floatParser.StringToDouble(e.data(), e.size(), &length);
     EXPECT_NE(0, length);
     EXPECT_EQ(dval, std::exp(1.));
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(OperatorLeftShiftPrint, Basics) {
     {

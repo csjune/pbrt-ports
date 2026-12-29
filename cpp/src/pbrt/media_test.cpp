@@ -179,6 +179,48 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
 }
 #endif
 
+TEST(Majorant, TransparentFirstWavelength) {
+    // The first wavelength cannot trigger a collision, but the others still
+    // attenuate. With both coefficients linear from 0 to 1 over 400-800 nm,
+    // the i-th sampled wavelength has extinction 2*i/NSpectrumSamples.
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0, 400, 800);
+    const Float nm[] = {400, 800}, values[] = {0, 1};
+    PiecewiseLinearSpectrum coefficient(nm, values);
+    ConstantSpectrum black(0);
+    Float density[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    SampledGrid<Float> grid(density, 2, 2, 2, Allocator());
+    SampledGrid<Float> le({1.f}, 1, 1, 1, Allocator());
+    Transform transform = Translate(Vector3f(3, 0, 0)) * Scale(-2, 1, 1);
+    GridMedium medium(Bounds3f(Point3f(0, 0, 0), Point3f(1, 1, 1)), transform,
+                      &coefficient, &coefficient, 1, 0, std::move(grid), {}, 1, 0,
+                      &black, std::move(le), Allocator());
+
+    // The transformed grid occupies x in [1, 3]. Trace from both sides with
+    // non-unit directions, stopping before, inside and beyond the grid.
+    for (int sign : {-1, 1}) {
+        Ray ray(Point3f(2 - 2 * sign, .5f, .5f), Vector3f(4 * sign, 0, 0), 0, &medium);
+        auto check = [&](Float tMax, Float distance) {
+            RNG rng, initial = rng;
+            auto collision = [](Point3f, MediumProperties, SampledSpectrum, SampledSpectrum) {
+                ADD_FAILURE() << "Unexpected collision at a transparent wavelength";
+                return false;
+            };
+            SampledSpectrum tr = SampleT_maj(ray, tMax, .25f, rng, lambda, collision);
+            EXPECT_EQ(rng - initial, 0);
+            EXPECT_EQ(tr[0], 1);
+            for (int i = 1; i < NSpectrumSamples; ++i) {
+                Float expected = std::exp(-distance * (2 * i) / NSpectrumSamples);
+                // Allow the FastExp approximation in each of 16 grid cells.
+                EXPECT_NEAR(tr[i], expected, expected * .005f)
+                    << "direction=" << sign << " tMax=" << tMax << " wavelength=" << i;
+            }
+        };
+        check(.125f, 0);
+        check(.6f, 1.4f);
+        check(1, 2);
+    }
+}
+
 TEST(HenyeyGreenstein, SamplingMatch) {
     RNG rng;
     for (float g = -.75; g <= 0.75; g += 0.25) {

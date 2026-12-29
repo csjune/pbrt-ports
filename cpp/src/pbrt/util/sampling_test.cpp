@@ -411,9 +411,16 @@ TEST(PiecewiseConstant1D, Continuous) {
     EXPECT_FLOAT_EQ(1., dist.Sample(1., &pdf));
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(PiecewiseConstant1D, Range) {
-    auto values = Sample1DFunction([](Float x) { return 1 + x; }, 65536, 4, -1.f, 3.f);
+    // Sample1DFunction returns upper bounds. For a linear density subtract
+    // half a cell's rise to integrate each bin exactly. This removes the
+    // first-order shift of the inverse CDF near x=0 while keeping the PDF comparison.
+    constexpr int steps = 65536;
+    auto values = Sample1DFunction([](Float x) { return 1 + x; }, steps, 4, -1.f, 3.f);
+    for (int i = 0; i < steps; ++i) {
+        ASSERT_EQ(Float(4 * (i + 1)) / steps, values[i]);
+        values[i] -= Float(2) / steps;
+    }
     PiecewiseConstant1D dist(values, -1.f, 3.f);
     // p(x) = (1+x) / 8
     // xi = int_{-1}^x p(x) ->
@@ -429,11 +436,10 @@ TEST(PiecewiseConstant1D, Range) {
         Float xa = (t0 >= -1 && t0 <= 3) ? t0 : t1;
         Float pa = (1 + xa) / 8;
 
-        EXPECT_LT(std::abs(xd - xa) / xa, 2e-3) << xd << " vs " << xa;
+        EXPECT_LT(std::abs(xd - xa) / std::abs(xa), 2e-3) << xd << " vs " << xa;
         EXPECT_LT(std::abs(pd - pa) / pa, 2e-3) << pd << " vs " << pa;
     }
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(PiecewiseConstant1D, InverseUniform) {
     std::vector<Float> values = {Float(1), Float(1), Float(1)};
@@ -975,7 +981,6 @@ TEST(Sampling, CatmullRom) {
     }
 }
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(Sampling, Bilinear) {
     RNG rng;
     Float quads[][4] = {{0, .5, 1.3, 4.7}, {1, 1, 1, 1}, {11, .25, 1, 20}};
@@ -985,9 +990,11 @@ TEST(Sampling, Bilinear) {
                     x * y * v[3]);
         };
 
-        auto values = Sample2DFunction(bilerp, 1024, 1024, 16,
+        // Bound the cell-maximum discretization error for the FP64 sample set.
+        int res = sizeof(Float) == sizeof(double) ? 2048 : 1024;
+        auto values = Sample2DFunction(bilerp, res, res, 16,
                                        Bounds2f(Point2f(0, 0), Point2f(1, 1)));
-        PiecewiseConstant2D distrib(values, 1024, 1024);
+        PiecewiseConstant2D distrib(values, res, res);
         for (Point2f u : Uniform2D(100)) {
             Point2f pb = SampleBilinear(u, {v, 4});
             Float bp = BilinearPDF(pb, {v, 4});
@@ -1012,7 +1019,6 @@ TEST(Sampling, Bilinear) {
         }
     }
 }
-#endif  // !PBRT_FLOAT_AS_DOUBLE
 
 TEST(Sampling, Logistic) {
     Float params[][3] = {{1., -Pi, Pi}, {5, 0, 3}, {.25, -5, -3}};

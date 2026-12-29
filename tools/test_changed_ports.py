@@ -49,6 +49,7 @@ class ChangedPorts(unittest.TestCase):
                 v4o = {'v4o', 'cpp'} if caller == 'ci.yml' else {'v4o'}
                 for old, new, expected in (
                     ('cpp/tools/run_tests.py', 'docs/run_tests.py', {'cpp'}),
+                    ('cpp/tools/check_test_inventory.py', 'docs/moved.py', {'cpp', 'v4o'}),
                     ('docs/example.cpp', 'cpp/tests/example.cpp', {'cpp'}),
                     ('cpp/src/example.h', 'zig/example.h', {'cpp', 'zig'}),
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),

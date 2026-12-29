@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_render_parity import check_mask, compare, difference, material_choices, seed_groups, select
+from check_render_parity import (check_mask, compare, difference, material_choices, preview_pixels,
+                                 seed_groups, select)
 from check_sppm import decode_pfm, render
 from render_cases import Case, cases, write_maps
 
@@ -25,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'integrator': 35, 'photon-grid': 9, 'measured': 25, 'light': 42, 'image-light': 48,
+                'media': 112, 'integrator': 35, 'photon-grid': 9, 'preview': 4, 'measured': 25, 'light': 42, 'image-light': 48,
                 'texture': 145,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 30, 'filter': 15,
@@ -43,6 +44,10 @@ class CaseTests(unittest.TestCase):
                     self.assertTrue(c.seed_key)
                     self.assertNotEqual(c.control_seed, c.seeds[0])
                     self.assertEqual(c.text.split('Film ', 1)[-1], c.control.split('Film ', 1)[-1])
+                elif c.name.startswith('preview/'):
+                    self.assertTrue(c.replay)
+                    self.assertIn('Integrator "sppm"', c.text)
+                    self.assertEqual('"float cropwindow"' in c.text, c.size != (24, 16))
                 elif c.name.startswith('photon-grid/'):
                     self.assertTrue(c.replay)
                     self.assertEqual(c.seeds, (0, 7))
@@ -255,6 +260,36 @@ class OutputTests(unittest.TestCase):
         self.assertIn('Identical output', failure)
         run.side_effect = [a, a, b, b]
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+
+    def test_preview_uses_latest_channels_and_flips_rows(self):
+        create = b'\x04\0out\0' + struct.pack('<3i', 1, 2, 3) + b'R\0G\0B\0'
+
+        def update(channel, top, bottom):
+            return b'\x03\0out\0' + channel + b'\0' + struct.pack('<4i2f', 0, 0, 1, 2, top, bottom)
+
+        packets = [create, update(b'R', 8, 9), update(b'G', 2, 5), update(b'B', 3, 6)]
+        with self.assertRaisesRegex(ValueError, 'Invalid display preview'):
+            preview_pixels(packets[:-1], 1, 2)
+        packets.append(update(b'R', 1, 4))
+        self.assertEqual(preview_pixels(packets, 1, 2), struct.pack('<6f', 4, 5, 6, 1, 2, 3))
+        packets.append(update(b'G', float('nan'), 5))
+        with self.assertRaisesRegex(ValueError, 'non-finite'):
+            preview_pixels(packets, 1, 2)
+
+    @patch('check_render_parity.preview_replay')
+    @patch('check_render_parity.render')
+    def test_shared_preview_mismatch(self, run, replay):
+        case = Case('preview/test', 'room', size=(1, 1), replay=True)
+        a, b = pixel(1), pixel(2)
+        run.return_value = a
+        replay.side_effect = [(a, b), (a, b)]
+        errors = compare(case, Path('v4'), Path('port'), 1)
+        self.assertEqual(len(errors), 2)
+        self.assertIn('v4 display preview', errors[0])
+        self.assertIn('candidate display preview', errors[1])
+        replay.side_effect = [(a, a), (b, b)]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('candidate replay', failure)
 
     @patch('check_render_parity.render')
     def test_photon_grid_checks_shared_loss_of_camera_light(self, run):

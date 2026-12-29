@@ -66,7 +66,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,628 cases, 2,096 seed comparisons and 387 four-thread replays
+The suite contains 1,632 cases, 2,100 seed comparisons and 391 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -91,6 +91,11 @@ These controls catch shared failures such as zeroing camera light when the
 squared radius underflows. Use the matching `--fp64` setting for a double
 build. Run this group with the integrator instrumented for undefined behavior
 to catch out-of-range cell conversions even when the saved pixels agree.
+
+Four `preview/sppm/*` cases receive the display updates over loopback during
+the four-thread replay. For the full frame, two room crops and a sky crop,
+the final RGB values must match the saved PFM pixel for pixel. Each saved
+image must also match the one-thread render with the display disabled.
 
 The 48 `image-light/*` scenes isolate one emitter at a time. Each exercises
 scale and either total power or illuminance. Projectors, goniometric lights

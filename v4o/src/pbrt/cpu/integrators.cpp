@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 
 namespace pbrt {
@@ -3599,27 +3600,25 @@ void SPPMIntegrator::Render() {
     if (RunningThreads() > 1 && batchSize > 1)
         blocks.reset(new (std::nothrow) PhotonBlock[batchSize]);
 
-    std::atomic<int> displayIter{1};
-    for (int iter = 0; iter < nIterations; ++iter) {
-        displayIter.store(iter + 1, std::memory_order_relaxed);
-        // Connect to display server for SPPM if requested
-        if (iter == 0 && !Options->displayServer.empty()) {
-            DisplayDynamic(
-                film.GetFilename(), Point2i(pixelBounds.Diagonal()), {"R", "G", "B"},
-                [&](Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
-                    int index = 0;
-                    int curIter = displayIter.load(std::memory_order_relaxed);
-                    uint64_t np = (uint64_t)curIter * (uint64_t)photonsPerIteration;
-                    for (Point2i pPixel : b) {
-                        const SPPMPixel &pixel = pixels[pPixel];
-                        RGB rgb = pixel.Radiance(curIter, np);
-                        for (int c = 0; c < 3; ++c)
-                            displayValue[c][index] = rgb[c];
-                        ++index;
-                    }
-                });
-        }
+    // The display thread uses image-local coordinates. Only expose completed
+    // passes, never the live pixel array being updated by the workers.
+    bool display = !Options->displayServer.empty();
+    Image preview;
+    std::mutex previewMutex;
+    if (display)
+        DisplayDynamic(
+            film.GetFilename(), Point2i(pixelBounds.Diagonal()), {"R", "G", "B"},
+            [&](Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
+                std::lock_guard<std::mutex> lock(previewMutex);
+                int index = 0;
+                for (Point2i p : b) {
+                    for (int c = 0; c < 3; ++c)
+                        displayValue[c][index] = preview ? preview.GetChannel(p, c) : 0;
+                    ++index;
+                }
+            });
 
+    for (int iter = 0; iter < nIterations; ++iter) {
         // Generate SPPM visible points
         // Sample wavelengths for SPPM pass
         Float uLambda =
@@ -4043,9 +4042,11 @@ void SPPMIntegrator::Render() {
             p.vp.bsdf = BSDF();
         });
 
-        // Periodically write SPPM image to disk
-        if (iter + 1 == nIterations || (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
-            ((iter + 1) % 64 == 0)) {
+        // Refresh the preview every pass, retaining the file write schedule.
+        bool writeImage = iter + 1 == nIterations ||
+                          (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
+                          (iter + 1) % 64 == 0;
+        if (writeImage || display) {
             uint64_t np = (uint64_t)(iter + 1) * (uint64_t)photonsPerIteration;
             Image rgbImage(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"R", "G", "B"});
@@ -4059,17 +4060,23 @@ void SPPMIntegrator::Render() {
                 rgbImage.SetChannels(pImage, {L.r, L.g, L.b});
             });
 
-            ImageMetadata metadata;
-            metadata.renderTimeSeconds = progress.ElapsedSeconds();
-            metadata.samplesPerPixel = iter + 1;
-            metadata.pixelBounds = pixelBounds;
-            metadata.fullResolution = camera.GetFilm().FullResolution();
-            metadata.colorSpace = colorSpace;
-            camera.InitMetadata(&metadata);
-            rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+            if (writeImage) {
+                ImageMetadata metadata;
+                metadata.renderTimeSeconds = progress.ElapsedSeconds();
+                metadata.samplesPerPixel = iter + 1;
+                metadata.pixelBounds = pixelBounds;
+                metadata.fullResolution = camera.GetFilm().FullResolution();
+                metadata.colorSpace = colorSpace;
+                camera.InitMetadata(&metadata);
+                rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+            }
+            if (display) {
+                std::lock_guard<std::mutex> lock(previewMutex);
+                preview = std::move(rgbImage);
+            }
 
             // Write SPPM radius image, if requested
-            if (getenv("SPPM_RADIUS")) {
+            if (writeImage && getenv("SPPM_RADIUS")) {
                 Image rimg(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"Radius"});
                 Float minrad = Infinity, maxrad = 0;

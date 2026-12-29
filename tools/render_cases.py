@@ -578,6 +578,22 @@ def photon_grids(fp64):
                size=(1, 1), replay=True, control=single(direct))
 
 
+def photon_previews():
+    # Require the final display update to match the PFM, including on crops
+    # whose image origin is different from the renderer's film coordinates.
+    room = PHOTON_ROOM.format(photons=413, iterations=3, radius=1)
+    sky = room.split('WorldBegin')[0] + 'WorldBegin\nLightSource "infinite" "rgb L" [0.9 0.8 0.7]\n'
+    for name, text, crop, size in (
+        ('full', room, '', (24, 16)),
+        ('center', room, '0.25 0.75 0.25 0.75', (12, 8)),
+        ('corner', room, '0.5 1 0.25 1', (12, 12)),
+        ('sky', sky, '0.25 0.75 0.25 0.75', (12, 8)),
+    ):
+        if crop:
+            text = text.replace('Film "rgb"', f'Film "rgb" "float cropwindow" [{crop}]')
+        yield Case(f'preview/sppm/{name}', text, size=size, replay=True)
+
+
 def integrators():
     # Exercise each additional image-producing CPU integrator with illumination
     # it supports. Random walks cannot directly sample point lights.
@@ -1450,6 +1466,7 @@ def cases(fp64=False):
     yield from media()
     yield from integrators()
     yield from photon_grids(fp64)
+    yield from photon_previews()
     yield from measured()
     yield from lights()
     yield from image_lights()

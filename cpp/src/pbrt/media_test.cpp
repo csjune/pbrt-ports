@@ -717,31 +717,48 @@ TEST(NanoVDBMedium, AchromaticRatioAndDeltaMatchSampleTMaj) {
     EXPECT_NEAR(sumFast / N, expectedTr, 0.03);
     EXPECT_NEAR(double(scatFast) / N, double(scatRef) / N, 0.03);
 }
+#endif
 
 TEST(NanoVDBMedium, Iss75NoPhantomNullScatterAtMajorant) {
-    // 49.0f * (1.0f / 49.0f) == 0.99999994f < 1.0f in IEEE-754 float32.
-    // Pure scattering (sigma_a == 0) with d == majD == 49.0f and u_ev == FloatOneMinusEpsilon
-    // must scatter rather than falling into null-scatter and zeroing beta.
-    auto handle = MakeDenseTestGrid(8, 1, [](int, int, int) { return 49.f; });
-    ConstantSpectrum sa(0.f), ss(1.f);
-    NanoVDBMedium nvdb(Transform(), &sa, &ss, 1.f, 0.f, std::move(handle), {}, 0.f, 0.f,
-                       1.f, Allocator());
-    ASSERT_TRUE(nvdb.IsAchromatic());
-
-    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
-    Ray ray(Point3f(1.5f, 3.5f, 3.5f), Vector3f(1.f, 0.f, 0.f), 0.f, &nvdb);
-    RNG rng(0, 0xadf2bdec1e6a2b31ULL);
-    SampledSpectrum L(0.f), beta(1.f), ru(1.f), rl(1.f);
-    Point3f sp;
-    PhaseFunction pf;
-    int depth = 0;
-    int64_t inter = 0;
-    int rc = nvdb.DeltaTrackAchromatic(ray, 5.f, 0.5f, rng, lambda, depth, 5, L, beta, ru,
-                                       rl, &sp, &pf, &inter);
-    EXPECT_EQ(rc, 1);
-    EXPECT_TRUE(bool(beta));
+    // For these densities the rounded reciprocal yields one ULP below
+    // unity. Direct division must select a real scatter even at the last u.
+    constexpr Float d = sizeof(Float) == 4 ? 41 : 49;
+    ASSERT_EQ(OneMinusEpsilon, d * (Float(1) / d));
+    auto handle = MakeDenseTestGrid(8, 1, [](int, int, int) { return float(d); });
+    ConstantSpectrum sa(0), ss(1);
+    NanoVDBMedium volume(Transform(), &sa, &ss, 1, 0, std::move(handle), {}, 0, 0, 1,
+                         Allocator());
+    ASSERT_TRUE(volume.IsAchromatic());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    Ray ray(Point3f(1.5f, 3.5f, 3.5f), Vector3f(1, 0, 0), 0, &volume);
+    for (bool wavefront : {false, true}) {
+        RNG rng(0, 0xadf2bdec1e6a2b31ULL), check = rng;
+        ASSERT_EQ(OneMinusEpsilon, check.Uniform<Float>());
+        // Volpath consumes the next distance variate before the event.
+        constexpr int draws = sizeof(Float) / sizeof(uint32_t);
+        if (!wavefront)
+            rng.Advance(-draws);
+        RNG start = rng;
+        SampledSpectrum L(0.f), beta(1.f), ru(1.f), rl(1.f);
+        Point3f p;
+        PhaseFunction phase;
+        int depth = 0;
+        int64_t events = 0;
+        int mode = wavefront ? volume.DeltaTrackAchromatic<true>(
+                                   ray, 5, .5f, rng, lambda, depth, 5, L, beta, ru, rl, &p,
+                                   &phase, &events)
+                             : volume.DeltaTrackAchromatic(ray, 5, .5f, rng, lambda, depth,
+                                                           5, L, beta, ru, rl, &p, &phase,
+                                                           &events);
+        ASSERT_EQ(1, mode);
+        EXPECT_EQ(1, depth);
+        EXPECT_EQ(1, events);
+        EXPECT_EQ(2 * draws, rng - start);
+        EXPECT_EQ(SampledSpectrum(1.f), beta);
+        EXPECT_EQ(SampledSpectrum(1.f), rl);
+        EXPECT_EQ(ray(SampleExponential(.5f, d)), p);
+    }
 }
-#endif
 
 TEST(Majorant, ExtremeDirectionLengths) {
     const Float step = sizeof(Float) == 4 ? Float(0x1p-80) : Float(0x1p-560);

@@ -140,12 +140,13 @@ public sealed class GaussianFilter : Filter
 public sealed class MitchellFilter : Filter
 {
     // MitchellFilter Private Members
+    private const Float DefaultCoefficient = (Float)1 / 3;
     private readonly Vector2f radius;
     private readonly Float b, c;
     private readonly FilterSampler sampler;
 
     // MitchellFilter Public Methods
-    public MitchellFilter(Vector2f radius, Float b = 1f / 3f, Float c = 1f / 3f)
+    public MitchellFilter(Vector2f radius, Float b = DefaultCoefficient, Float c = DefaultCoefficient)
     {
         this.radius = radius;
         this.b = b;
@@ -164,13 +165,13 @@ public sealed class MitchellFilter : Filter
     // MitchellFilter Private Methods
     private Float Mitchell1D(Float x)
     {
+        const Float sixth = (Float)1 / 6;
         x = FMath.Abs(x);
         if (x <= 1)
-            return ((12 - 9 * b - 6 * c) * x * x * x + (-18 + 12 * b + 6 * c) * x * x + (6 - 2 * b)) * (1f / 6f);
+            return ((12 - 9 * b - 6 * c) * x * x * x + (-18 + 12 * b + 6 * c) * x * x + (6 - 2 * b)) * sixth;
         else if (x <= 2)
             return ((-b - 6 * c) * x * x * x + (6 * b + 30 * c) * x * x + (-12 * b - 48 * c) * x +
-                    (8 * b + 24 * c)) *
-                   (1f / 6f);
+                    (8 * b + 24 * c)) * sixth;
         else
             return 0;
     }
@@ -184,8 +185,8 @@ public sealed class MitchellFilter : Filter
         // Find common filter parameters
         Float xw = parameters.GetOneFloat("xradius", 2f);
         Float yw = parameters.GetOneFloat("yradius", 2f);
-        Float B = parameters.GetOneFloat("B", 1f / 3f);
-        Float C = parameters.GetOneFloat("C", 1f / 3f);
+        Float B = parameters.GetOneFloat("B", DefaultCoefficient);
+        Float C = parameters.GetOneFloat("C", DefaultCoefficient);
         return new MitchellFilter(new Vector2f(xw, yw), B, C);
     }
 }

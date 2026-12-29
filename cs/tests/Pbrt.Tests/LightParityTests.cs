@@ -18,6 +18,77 @@ public class LightParityTests
     }
 
     [Fact]
+    public void AreaImagePowerAccumulatesChannelsInOrder()
+    {
+        // The non-square sRGB map and two-sided sphere from the image-light
+        // fixture distinguish a rounded per-pixel sum from a running sum.
+        byte[] pixels = new byte[13 * 7 * 3];
+        for (int y = 0; y < 7; ++y)
+            for (int x = 0; x < 13; ++x)
+                for (int c = 0; c < 3; ++c)
+                    pixels[3 * (13 * y + x) + c] =
+                        (byte)(10 + (13 + 53 * x + 87 * y + 43 * c + 19 * y * x + 17 * y * c + 29 * x * c) % 244);
+        string path = ImageTests.InTestDir($"power-{Guid.NewGuid():N}.png");
+        try
+        {
+            Image map = new(pixels, new Point2i(13, 7), ["R", "G", "B"], ColorEncoding.sRGB);
+            Assert.True(map.Write(path));
+            ParsedParameter filename = new(new FileLoc()) { name = "filename", type = "string" };
+            filename.strings.Add(path);
+            ParsedParameter sided = new(new FileLoc()) { name = "twosided", type = "bool" };
+            sided.bools.Add(true);
+            ParsedParameter power = new(new FileLoc()) { name = "power", type = "float" };
+            power.floats.Add(23);
+            ParameterDictionary parameters = new([filename, sided, power], RGBColorSpace.sRGB);
+            Transform id = new();
+            const Float r = (Float).7;
+            Sphere sphere = new(id, id, false, r, -r, r, 360);
+            var light = DiffuseAreaLight.Create(id, null, parameters, RGBColorSpace.sRGB, null, sphere, null);
+            // Independent reference scale from v4 for 23 lm, including the
+            // photometric conversion and the two-sided emitting area.
+#if PBRT_FLOAT_AS_DOUBLE
+            const Float scale = .018753395283143345;
+#else
+            const Float scale = .018753424286842346f;
+#endif
+            DiffuseAreaLight reference = new(id, default, null, scale, sphere, null, map, RGBColorSpace.sRGB, true);
+            var lambda = SampledWavelengths.SampleVisible(.37f);
+            Point2f uv = new(.2f, .24f);
+            Normal3f n = new(0, 0, 1);
+            Vector3f w = new(0, 0, 1);
+            Assert.Equal(reference.L(default, n, uv, w, lambda), light.L(default, n, uv, w, lambda));
+            Assert.Equal(reference.Phi(lambda), light.Phi(lambda));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+#if !PBRT_FLOAT_AS_DOUBLE
+    [Fact]
+    public void TriangleIncidentDirectionAndAreaFallback()
+    {
+        Transform id = new();
+        TriangleMesh mesh = new(id, false, [0, 1, 2], [new(-2, 2.4f, 4), new(1, 2.4f, 4), new(1, 2.4f, 6)],
+                                null, null, null, null);
+        DiffuseAreaLight light = new(id, default, new ConstantSpectrum(1), 1, Triangle.CreateTriangles(mesh)[0],
+                                      null, new Image(), null, true);
+        var lambda = SampledWavelengths.SampleVisible(.5f);
+        LightSampleContext near = new(new Point3fi(new Point3f(-1.99531925f, .763685286f, 4.49036169f)),
+                                      default, default);
+        Assert.True(light.TrySampleLi(near, new Point2f(.830098391f, .356813461f), lambda, true, out var sample));
+        Assert.Equal(new Vector3f(.806542516f, .578554571f, .121506713f), sample.wi);
+
+        // The triangle's solid angle is small enough to use area sampling.
+        LightSampleContext far = new(new Point3fi(new Point3f(2.11287785f, 2.38192511f, 16.9384594f)),
+                                     default, default);
+        Assert.True(light.TrySampleLi(far, new Point2f(.832102418f, .547049284f), lambda, true, out var area));
+        Assert.Equal(39657.75f, area.pdf);
+    }
+#endif
+
+    [Fact]
     public void PointSourcesScaleIntensityBeforeInverseSquareFalloff()
     {
         ConstantSpectrum intensity = new(1.237f);
@@ -145,14 +216,20 @@ public class LightParityTests
         // MPFR slopes after rounding u * Pi and the subtraction in Float.
         (Float u, Float slope)[] cases =
 #if PBRT_FLOAT_AS_DOUBLE
-            [(.5, 0), (.4806804656982422, -.06076874481848371), (.720001220703125, .8272784055050442),
+            [(.5, 0), (.4806804656982422, -.06076874481848371), (.5116128921508789, .036499171663359704),
+             (.40949153900146484, -.2922598678001966), (.720001220703125, .8272784055050442),
+             (.16610336303710938, -1.739151261179941), (.9722042083740234, 11.422606980130448),
+             (.01731586456298828, -18.36442137922555), (.9826841354370117, 18.36442137922555),
              (1.0 / 4096, -1303.7970381450907), (1 - 1.0 / 4096, 1303.7970381450907)];
 #else
             [(.5f, 0), (.25f, -1), (.75f, .99999994f), (.249965637922287f, -1.000216007232666f),
-             (.7500388026237488f, 1.000244140625f), (1f / 32, -10.153170585632324f),
+             (.7500388026237488f, 1.000244140625f), (.24996116757392883f, -1.000244140625f),
+             (.24996115267276764f, -1.0002442598342896f), (1f / 32, -10.153170585632324f),
              (1 - 1f / 32, 10.153170585632324f)];
 #endif
         foreach (var (u, slope) in cases)
+        {
+            Assert.Equal(slope, FMath.Tan(-Pi / 2 + u * Pi));
             foreach (bool vertical in new[] { false, true })
             {
                 Point2f uv = vertical ? new(.5f, u) : new(u, .5f);
@@ -166,5 +243,21 @@ public class LightParityTests
                 Assert.True(light.TrySampleLi(default, uv, lambda, true, out LightLiSample li));
                 Assert.True(li.pdf > 0 && FMath.Abs(li.pdf - light.PDF_Li(default, li.wi, true)) < 1e-6f);
             }
+        }
+#if PBRT_FLOAT_AS_DOUBLE
+        // At the horizon a single direction cosine can round to one.
+        // Corner directions keep both terms of the Jacobian nonzero.
+        foreach (Float v in new Float[] { 0, 1 })
+        {
+            var le = light.SampleLe(new Point2f(0, v), new Point2f(.5f, .5f), ref lambda, .375f);
+            Assert.True(le.HasValue);
+            const Float slope = 1.633123935319537e16;
+            Assert.Equal(-Normalize(new Vector3f(-slope, v == 1 ? slope : -slope, 1)), le.Value.ray.d);
+            Assert.True(Float.IsFinite(le.Value.pdfDir) && le.Value.pdfDir > 0);
+            light.PDF_Le(le.Value.ray, out Float pos, out Float pdf);
+            Assert.Equal(le.Value.pdfPos, pos);
+            Assert.True(FMath.Abs(pdf / le.Value.pdfDir - 1) < 1e-12);
+        }
+#endif
     }
 }

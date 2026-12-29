@@ -10,6 +10,31 @@ namespace Pbrt.Tests;
 public class FiltersTests
 {
     [Fact]
+    public void MitchellInterpolatingLobe()
+    {
+        // The Catmull-Rom kernel has unit gain and an exact negative lobe.
+        MitchellFilter filter = new(new Vector2f(2, 2), 0, .5f);
+        Assert.Equal((Float)1, filter.Evaluate(default));
+        Assert.Equal((Float)(-.0625f), filter.Evaluate(new Point2f(1.5f, 0)));
+    }
+
+    [Fact]
+    public void MitchellDefaultsUseRendererPrecision()
+    {
+        const Float third = (Float)1 / 3;
+        Vector2f radius = new(2, 2);
+        MitchellFilter reference = new(radius, third, third);
+        MitchellFilter defaults = new(radius);
+        MitchellFilter parsed = MitchellFilter.Create(new ParameterDictionary(), null);
+        foreach (Float x in new Float[] { 0, .5f, 1.5f })
+        {
+            Point2f p = new(x, 0);
+            Assert.Equal(reference.Evaluate(p), defaults.Evaluate(p));
+            Assert.Equal(reference.Evaluate(p), parsed.Evaluate(p));
+        }
+    }
+
+    [Fact]
     public void GaussianRasterSample()
     {
         // CPU v4, contraction disabled: both the grid and the inverse CDF affect this sample.

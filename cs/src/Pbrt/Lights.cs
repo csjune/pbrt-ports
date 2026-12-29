@@ -1053,7 +1053,11 @@ public sealed class DiffuseAreaLight : LightBase
                     for (int x = 0; x < image.Resolution().x; ++x)
                     {
                         RGB rgb = image.GetRGB(new Point2i(x, y));
-                        k_e += rgb.r * lum.r + rgb.g * lum.g + rgb.b * lum.b;
+                        // Accumulate each channel in order. Rounding a per-pixel
+                        // luminance first changes the emitted power scale.
+                        k_e += rgb.r * lum.r;
+                        k_e += rgb.g * lum.g;
+                        k_e += rgb.b * lum.b;
                     }
                 k_e /= image.Resolution().x * image.Resolution().y;
             }

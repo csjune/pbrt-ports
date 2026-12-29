@@ -13,6 +13,8 @@ from decimal import Decimal as D, localcontext
 from fractions import Fraction
 import math
 
+from decimal_poly import derivative, evaluate, solve
+
 
 # Offsets from the closest aligned grid point at each interval midpoint.
 # Measured on Linux x86-64 using the round-to-nearest probes below.
@@ -63,27 +65,6 @@ def atan(x):
     for k in reversed(range(36)):
         p = 1 / D(2 * k + 1) - z * p
     return 32 * x * p
-
-
-def evaluate(p, x):
-    result = D(0)
-    for a in reversed(p):
-        result = result * x + a
-    return result
-
-
-def derivative(p):
-    return [k * p[k] for k in range(1, len(p))]
-
-
-def solve(rows):
-    # The seven interpolation nodes remain distinct and ordered.
-    for j, pivot in enumerate(rows):
-        for i, row in enumerate(rows):
-            if i != j:
-                scale = row[j] / pivot[j]
-                rows[i] = [a - scale * b for a, b in zip(row, pivot)]
-    return [row[-1] / row[i] for i, row in enumerate(rows)]
 
 
 def interval(n):

@@ -249,6 +249,7 @@ PBRT_INLINE i32 reduce_pi2(f64 x, f64 *r_hi_out, f64 *r_lo_out) {
 
 #ifdef PBRT_FLOAT_AS_DOUBLE
 #include "../../../data/math/angles64.h"
+#include "asin_f64.inc"
 #include "../../../data/math/log64.h"
 
 // For a small residual, evaluate sin(a + b) as a + ((sin(a) - a) +
@@ -564,10 +565,10 @@ PBRT_INLINE f64 inverse_chord(f64 x, bool cosine) {
     }
 
 #ifdef PBRT_FLOAT_AS_DOUBLE
-    // Reuse the sampling table without rounding the half-chord angle
-    // before the subtraction from pi/2.
+    // Minimax on the sampling grid. Keep the low part of the half-chord
+    // angle through the final subtraction from pi/2 for acos.
     int n = (int)(a * 256);
-    const f64 *r = chords[n - 32];
+    const f64 *r = chord_fit[n - 32];
     f64 d = a - (n + .5) * 0x1p-8, p = r[11];
     for (int i = 10; i >= 3; --i)
         p = c_fma(p, d, r[i]);

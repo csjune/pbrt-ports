@@ -21,6 +21,8 @@ import argparse
 from decimal import Decimal as D, localcontext
 import math
 
+from decimal_poly import derivative, evaluate, solve
+
 OFFSETS = (
     1017330368, 909434912, 1242285728, -105347932, -939587266, -611143138,
     31262702, -703867774, -1207292946, -955666602, -922335602, 1317700038,
@@ -64,26 +66,6 @@ def tangent_series(count):
     return a
 
 
-def value(poly, x):
-    result = D(0)
-    for coefficient in reversed(poly):
-        result = x * result + coefficient
-    return result
-
-
-def derivative(poly):
-    return [i * c for i, c in enumerate(poly) if i]
-
-
-def solve(rows):
-    for k, row in enumerate(rows):
-        row[:] = [v / row[k] for v in row]
-        for j, other in enumerate(rows):
-            if j != k:
-                other[:] = [u - other[k] * v for u, v in zip(other, row)]
-    return [row[-1] for row in rows]
-
-
 def minimax(n, limit):
     """Remez exchange for (tan(x)-x)/x**3 on 0 <= x*x <= limit."""
     series = tangent_series(32)[1:]
@@ -93,7 +75,7 @@ def minimax(n, limit):
     for _ in range(5):
         # Equal and alternating errors at the n+1 extrema.
         rows = [[D(1)] + [z**j for j in range(1, n)] +
-                [D((-1)**i), value(series, z)] for i, z in enumerate(points)]
+                [D((-1)**i), evaluate(series, z)] for i, z in enumerate(points)]
         poly = solve(rows)[:-1]
         error = series.copy()
         for k, c in enumerate(poly):
@@ -103,7 +85,7 @@ def minimax(n, limit):
         for k in range(1, n):
             z = points[k]
             for _ in range(6):
-                z -= value(first, z) / value(second, z)
+                z -= evaluate(first, z) / evaluate(second, z)
             points[k] = z
     return poly
 
@@ -129,7 +111,7 @@ def centers():
         t, cot = s/c, c/s
         # Cross-check the two Taylor series against the independent
         # differential-equation recurrence used for the minimax kernels.
-        check = q * value(series, q*q)
+        check = q * evaluate(series, q*q)
         if D(float(q)) != q or abs(q - D(k)/256) > D('1e-8'):
             raise ValueError(f"unrepresentable or out-of-bin center at {k}")
         for exact, other in ((t, check), (cot, 1/check)):

@@ -40,6 +40,18 @@ TEST(InverseAngles, Binary64Reduction) {
 }
 
 #ifdef PBRT_FLOAT_AS_DOUBLE
+TEST(InverseAngles, SamplingHalfChords) {
+    // Angles near rounding boundaries on either side of a segment
+    // center. One bit changes the sampled direction for a coated path.
+    EXPECT_EQ(c_asin(0x1.67ed360e2efcdp-1), 0x1.8f254591948a9p-1);
+    EXPECT_EQ(c_asin(0x1.6fc5128552e8dp-2), 0x1.782c7bc43f393p-2);
+    EXPECT_EQ(c_asin(-0x1.801d98621d14bp-2), -0x1.89bf3bdb8459cp-2);
+    EXPECT_EQ(c_asin(-0x1.8076d489fb27fp-2), -0x1.8a1f8158a2f86p-2);
+    EXPECT_EQ(c_asin(-0x1.e1a2daba8b07ap-1), -0x1.39844bb197bf5p+0);
+    EXPECT_EQ(c_acos(0x1.e680ed25580eap-1), 0x1.44847d1ac9ac9p-2);
+    EXPECT_EQ(c_acos(-0x1.edddee0149a0dp-1), 0x1.6ff4c576e72ffp+1);
+}
+
 TEST(InverseAngles, SamplingQuadrants) {
     // The first three pairs changed visibility or sampling in environment-lit
     // paths. Check both orders of the arguments and all quadrant corrections.

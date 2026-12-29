@@ -45,6 +45,29 @@ public class LightSamplersTests
     }
 
     [Fact]
+    public void TiedChildrenAfterPartition()
+    {
+        // The first partition moves the two coincident lights to the left.
+        // Their new order must survive the midpoint split of that subtree.
+        static Light Point(Float x) =>
+            new PointLight(Translate(new Vector3f(x, x, 0)), default, new ConstantSpectrum(1), 1);
+        Light[] lights = [Point(2), Point(2.125f), Point(-2), Point(-2)];
+        BVHLightSampler sampler = new(lights);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 4)), default, default);
+        Float cdf = 0;
+        foreach (int i in new[] { 3, 2, 1, 0 })
+        {
+            Float pmf = sampler.PMF(ctx, lights[i]);
+            Assert.True(pmf > 0);
+            Assert.True(sampler.TrySample(ctx, cdf + pmf / 2, out SampledLight sample));
+            Assert.Same(lights[i], sample.light);
+            Assert.InRange(FMath.Abs(pmf - sample.p), 0, 1e-6f);
+            cdf += pmf;
+        }
+        Assert.InRange(FMath.Abs(cdf - 1), 0, 1e-6f);
+    }
+
+    [Fact]
     public void DeepLightTreePreservesRightTurnsBeyondBit31()
     {
         // Geometric spacing isolates the outermost light at each SAH split.

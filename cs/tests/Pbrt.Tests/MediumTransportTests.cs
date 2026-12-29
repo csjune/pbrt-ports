@@ -298,6 +298,38 @@ public class MediumTransportTests
     }
 
     [Fact]
+    public void NanoVdbNoPhantomNullScatterAtMajorant()
+    {
+        // A rounded reciprocal makes the scatter probability one ULP too
+        // small for these densities. At the majorant it must be exactly one.
+        float density = sizeof(Float) == 4 ? 41 : 49;
+        Assert.Equal(OneMinusEpsilon, density * ((Float)1 / density));
+        NanoVDBMedium volume = new(new Transform(), new ConstantSpectrum(0), new ConstantSpectrum(1),
+            1, 0, new NanoVDBGridHandle(NanoVDBTests.MakeGrid("density", constantLeaf: density)), null, 0, 0, 1);
+        Ray ray = new(new Point3f(2, 2, 2), new Vector3f(1, 0, 0), 0, volume);
+        foreach (bool wavefront in new[] { false, true })
+        {
+            RNG rng = new(0, 0xadf2bdec1e6a2b31UL), check = rng;
+            Assert.Equal(OneMinusEpsilon, check.Uniform<Float>());
+            // Volpath draws the next distance before it chooses the event.
+            int draws = sizeof(Float) / sizeof(uint);
+            if (!wavefront)
+                rng.Advance(-draws);
+            RNG start = rng;
+            NanoVDBFastAccessor acc = default;
+            SampledSpectrum one = new(1), rl = one, L = default;
+            var result = volume.DeltaTrackAchromatic(ray, 1, .5f, ref rng, ref acc, Lambda,
+                wavefront, false, one, one, ref rl, ref L, out Float t, out Point3f p, out long events);
+            Assert.Equal(MediumTrackingResult.Scattered, result);
+            Assert.Equal(1, events);
+            Assert.Equal(2 * draws, rng - start);
+            Assert.Equal(one, rl);
+            Assert.Equal(SampleExponential(.5f, density), t);
+            Assert.Equal(ray.At(t), p);
+        }
+    }
+
+    [Fact]
     public void NanoVdbTrackingMatchesSpectralEventsAndStream()
     {
         Transform transform = Translate(new Vector3f(100.3f, -50.7f, 25.1f)) * RotateY(17);

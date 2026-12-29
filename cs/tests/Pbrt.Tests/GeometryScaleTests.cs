@@ -61,12 +61,12 @@ public class GeometryScaleTests
     {
         Transform mix = new(new SquareMatrix4(1, 1, 0, 0, 1, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1));
         Transform offset = Translate(new Vector3f(3, -2, 4));
-        foreach (Float s in new[] { Large, 1 / Large })
+        foreach (Float s in new[] { (Float)1, Large, 1 / Large })
         {
-            Transform unequal = Scale(s, 1 / s, 1 / s);
-            foreach (Transform t in new[] { Scale(s, s, s), Scale(-s, s, s), unequal, unequal * mix, mix * unequal })
+            foreach (Transform scale in new[] { Scale(s, s, s), Scale(-s, s, s), Scale(s, 1 / s, 1 / s) })
+            foreach (Transform original in new[] { offset * scale, offset * scale * mix, offset * mix * scale })
             {
-                Transform original = offset * t, rebuilt = new(original.GetMatrix());
+                Transform rebuilt = new(original.GetMatrix());
                 for (int i = 0; i < 4; ++i)
                     for (int j = 0; j < 4; ++j)
                         Assert.Equal(original.GetInverseMatrix()[i, j], rebuilt.GetInverseMatrix()[i, j]);

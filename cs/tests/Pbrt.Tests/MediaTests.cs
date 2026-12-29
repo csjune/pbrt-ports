@@ -359,6 +359,38 @@ public class MediaTests
     }
 
     [Fact]
+    public void TransparentFirstWavelength()
+    {
+        // The first wavelength cannot scatter. The others still attenuate
+        // along the physical distance travelled inside the reflected grid.
+        SampledWavelengths wavelengths = SampledWavelengths.SampleUniform(0, 400, 800);
+        PiecewiseLinearSpectrum coefficient = new([400, 800], [0, 1]);
+        Transform transform = Translate(new Vector3f(3, 0, 0)) * Scale(-2, 1, 1);
+        GridMedium grid = new(new Bounds3f(new Point3f(0, 0, 0), new Point3f(1, 1, 1)), transform,
+            coefficient, coefficient, 1, 0, new SampledGrid<Float>([1, 1, 1, 1, 1, 1, 1, 1], 2, 2, 2),
+            null, 1, 0, new ConstantSpectrum(0), new SampledGrid<Float>([1], 1, 1, 1));
+        foreach (int sign in new[] { -1, 1 })
+        {
+            Ray ray = new(new Point3f(2 - 2 * sign, .5f, .5f), new Vector3f(4 * sign, 0, 0), 0, grid);
+            foreach ((Float limit, Float distance) in new (Float, Float)[] { (.125f, 0), (.6f, 1.4f), (1, 2) })
+            {
+                RNG rng = new(42), initial = rng;
+                SampledSpectrum tr = SampleT_maj(ray, limit, .25f, ref rng, wavelengths,
+                    (Point3f p, in MediumProperties mp, SampledSpectrum sigma, SampledSpectrum t, ref RNG r)
+                        => throw new InvalidOperationException("Unexpected collision at a transparent wavelength"));
+                Assert.Equal(0, rng - initial);
+                Assert.Equal(1, tr[0]);
+                for (int i = 1; i < NSpectrumSamples; ++i)
+                {
+                    Float expected = FMath.Exp(-distance * (2 * i) / NSpectrumSamples);
+                    // The reference accumulates FastExp across up to 16 cells.
+                    Assert.InRange(FMath.Abs(tr[i] - expected), 0, expected * .005f);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void InfiniteDistanceZeroLeadingMajorantTransmittance()
     {
         // Wavelengths [400, 500, 600, 700]: sigma_maj[0] == 0 triggers the dt = Float.MaxValue

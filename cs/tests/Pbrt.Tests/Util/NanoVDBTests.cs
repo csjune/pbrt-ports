@@ -22,7 +22,8 @@ public class NanoVDBTests
     // A float grid's buffer: index space is world space scaled by 2 and
     // translated by (1, 0, 0) (so worldToIndex() is (p - (1,0,0)) * 2).
     internal static byte[] MakeGrid(string name, NanoVDBGridClass gridClass = NanoVDBGridClass.FogVolume,
-                                   NanoVDBGridType gridType = NanoVDBGridType.Float, float valueOffset = 0)
+                                   NanoVDBGridType gridType = NanoVDBGridType.Float, float valueOffset = 0,
+                                   float? constantLeaf = null)
     {
         const int grid = 0, tree = 672, root = tree + 64, tiles = root + 64, upper = tiles + 3 * 32;
         const int lower = upper + 270400, leaf = lower + 33856, size = leaf + 2144;
@@ -64,7 +65,7 @@ public class NanoVDBTests
         U32(root + 24, 3);
         F32(root + 28, Background + valueOffset);
         F32(root + 32, valueOffset);
-        F32(root + 36, 10 + valueOffset);
+        F32(root + 36, Math.Max(10 + valueOffset, constantLeaf ?? 0));
         // Tiles: (0,0,0) with the upper node, (4096,0,0) with a value and a
         // second tile with the first key (which is ignored: NanoVDB uses the
         // first match).
@@ -88,7 +89,7 @@ public class NanoVDBTests
         for (int i = 0; i < 8; ++i)
             for (int j = 0; j < 8; ++j)
                 for (int k = 0; k < 8; ++k)
-                    F32(leaf + 96 + 4 * ((i << 6) | (j << 3) | k), LeafValue(i, j, k) + valueOffset);
+                    F32(leaf + 96 + 4 * ((i << 6) | (j << 3) | k), constantLeaf ?? (LeafValue(i, j, k) + valueOffset));
         return b;
     }
 

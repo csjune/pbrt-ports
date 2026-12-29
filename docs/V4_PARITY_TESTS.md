@@ -99,6 +99,14 @@ limits are 5% and 20%. Uniform one-pixel emitters have a relative energy
 limit of `1e-5`. The checks include filter borders, cropped films, visible
 environments, hidden emitters, rejected light samples and invalid MLT budgets.
 
+The `BDPT.VisualizationMatchesFilm` unit test in [v4o](../v4o/src/pbrt/cpu/integrators_test.cpp)
+and the reference fork renders a cropped image at depth zero. The single
+strategy must reproduce the main image in both `visualizeweights` and
+`visualizestrategies` mode. A partially covered emitter checks that misses
+still count toward the filter weight. A point light and diffuse receiver
+exercise the two strategies at depth one. Their weighted images must sum
+to the main image with the same crop, reconstruction filter and RGB space.
+
 For ports still using the previous MLT normalization, `--legacy-mlt` selects
 the old fixed values in [the portal check](../tools/check_portal_bdpt.py).
 Direct comparisons with the v4 fork continue to report any RGB differences.

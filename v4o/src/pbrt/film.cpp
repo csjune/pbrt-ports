@@ -496,6 +496,16 @@ RGBFilm::RGBFilm(FilmBaseParameters p, const RGBColorSpace *colorSpace,
     outputRGBFromSensorRGB = colorSpace->RGBFromXYZ * sensor->XYZFromSensorRGB;
 }
 
+std::unique_ptr<RGBFilm> RGBFilm::CreateMatching(Film film, const std::string &filename) {
+    FilmBaseParameters p(film.FullResolution(), film.PixelBounds(), film.GetFilter(),
+                         film.Diagonal() * 1000, film.GetPixelSensor(), filename);
+    auto create = [&](const auto *source) {
+        return std::make_unique<RGBFilm>(p, source->colorSpace, source->maxComponentValue,
+                                         source->writeFP16);
+    };
+    return film.DispatchCPU(create);
+}
+
 PBRT_CPU_GPU void RGBFilm::AddSplat(Point2f p, SampledSpectrum L, const SampledWavelengths &lambda) {
     CHECK(!L.HasNaNs());
     // Convert sample radiance to _PixelSensor_ RGB

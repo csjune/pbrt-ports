@@ -371,7 +371,7 @@ void ImageTileIntegrator::Render() {
                                     ++nCameraRays;
                                     L = cameraRay->weight *
                                         rayIntegrator->EvaluateCameraSample(
-                                            cameraSample, &*cameraRay, lambda,
+                                            pPixel, cameraSample, &*cameraRay, lambda,
                                             concreteSampler, scratchBuffer,
                                             usesVisibleSurface ? &visibleSurface
                                                                : nullptr);
@@ -401,8 +401,8 @@ void ImageTileIntegrator::Render() {
                                             .c_str());
                                 } else {
                                     rayIntegrator->EvaluateCameraSample(
-                                        cameraSample, nullptr, lambda, concreteSampler,
-                                        scratchBuffer, nullptr);
+                                        pPixel, cameraSample, nullptr, lambda,
+                                        concreteSampler, scratchBuffer, nullptr);
                                     PBRT_DBG("%s\n",
                                              StringPrintf("Camera sample: %s -> no ray "
                                                           "generated",
@@ -530,7 +530,8 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
         // Evaluate radiance along camera ray
         bool initializeVisibleSurface = film.UsesVisibleSurface();
         L = cameraRay->weight *
-            EvaluateCameraSample(cameraSample, &*cameraRay, lambda, sampler, scratchBuffer,
+            EvaluateCameraSample(pPixel, cameraSample, &*cameraRay, lambda, sampler,
+                                 scratchBuffer,
                                  initializeVisibleSurface ? &visibleSurface : nullptr);
 
         // Issue warning if unexpected radiance value is returned
@@ -553,8 +554,8 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
                          (visibleSurface ? visibleSurface.ToString() : "(none)"))
                 .c_str());
     } else {
-        EvaluateCameraSample(cameraSample, nullptr, lambda, sampler, scratchBuffer,
-                             nullptr);
+        EvaluateCameraSample(pPixel, cameraSample, nullptr, lambda, sampler,
+                             scratchBuffer, nullptr);
 	    PBRT_DBG("%s\n",
 	             StringPrintf("Camera sample: %s -> no ray generated", cameraSample)
 			             .c_str());
@@ -2963,13 +2964,8 @@ void BDPTIntegrator::Render() {
                 std::string filename =
                     StringPrintf("bdpt_d%02i_s%02i_t%02i.exr", depth, s, t);
 
-                FilmBaseParameters p(
-                    camera.GetFilm().FullResolution(),
-                    Bounds2i(Point2i(0, 0), camera.GetFilm().FullResolution()),
-                    new BoxFilter,  // FIXME: leaks
-                    camera.GetFilm().Diagonal() * 1000, PixelSensor::CreateDefault(),
-                    filename);
-                weightFilms[BufferIndex(s, t)] = new RGBFilm(p, RGBColorSpace::sRGB);
+                weightFilms[BufferIndex(s, t)] =
+                    RGBFilm::CreateMatching(camera.GetFilm(), filename);
             }
         }
     }
@@ -2979,17 +2975,15 @@ void BDPTIntegrator::Render() {
     // Write buffers for debug visualization
     if (visualizeStrategies || visualizeWeights) {
         const Float invSampleCount = 1.0f / samplerPrototype.SamplesPerPixel();
-        for (size_t i = 0; i < weightFilms.size(); ++i) {
-            ImageMetadata metadata;
-            if (weightFilms[i])
-                weightFilms[i].WriteImage(metadata, invSampleCount);
-        }
+        for (const auto &film : weightFilms)
+            if (film)
+                film->WriteImage(ImageMetadata{}, invSampleCount);
         weightFilms.clear();
     }
 }
 
 SampledSpectrum BDPTIntegrator::EvaluateConnections(
-    const CameraSample *sample, const CameraRayDifferential *cr,
+    Point2i pPixel, const CameraSample *sample, const CameraRayDifferential *cr,
     SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer) const {
     // A rejected film sample cannot contribute to t > 1, but t == 1
     // samples another lens point from the light path at the same time.
@@ -3014,37 +3008,40 @@ SampledSpectrum BDPTIntegrator::EvaluateConnections(
     // The s == 1 strategy independently samples a light at the camera
     // subpath. A rejected emitted ray only invalidates longer light paths.
     int maxLight = std::max(nLight, 1);
-    for (int t = 1; t <= nCamera; ++t) {
-        for (int s = 0; s <= maxLight; ++s) {
+    // Camera strategies need the same filter-weight denominator as the
+    // main film, even when a subpath ended before reaching the connection.
+    bool visualize = sample && !weightFilms.empty();
+    int lastCamera = visualize ? maxDepth + 2 : nCamera;
+    for (int t = 1; t <= lastCamera; ++t) {
+        int lastLight = visualize && t > 1 ? maxDepth + 2 - t : maxLight;
+        for (int s = 0; s <= lastLight; ++s) {
             int depth = t + s - 2;
             if ((s == 1 && t == 1) || depth < 0 || depth > maxDepth)
                 continue;
             // Execute the $(s, t)$ connection strategy and update _L_
             pstd::optional<Point2f> pFilmNew;
             Float misWeight = 0.f;
-            SampledSpectrum Lpath =
-                ConnectBDPT(*this, lambda, lightVertices, cameraVertices, s, t,
-                            lightSampler, camera, sampler, splatScale, &pFilmNew,
-                            &misWeight);
+            SampledSpectrum Lpath(0);
+            if (t <= nCamera && s <= maxLight)
+                Lpath = ConnectBDPT(*this, lambda, lightVertices, cameraVertices, s, t,
+                                    lightSampler, camera, sampler, splatScale, &pFilmNew,
+                                    &misWeight);
             PBRT_DBG("%s\n",
                      StringPrintf("Connect bdpt s: %d, t: %d, Lpath: %s, misWeight: %f\n",
                                   s, t, Lpath, misWeight)
                          .c_str());
-            if (Lpath && (visualizeStrategies || visualizeWeights)) {
-                SampledSpectrum value;
-                if (visualizeStrategies)
-                    value = misWeight == 0 ? SampledSpectrum(0.) : Lpath / misWeight;
-                if (visualizeWeights)
-                    value = Lpath;
-                if (pFilmNew)
-                    weightFilms[BufferIndex(s, t)].AddSplat(*pFilmNew, value, lambda);
-                else {
-                    Point2f raster;
-                    if (sample)
-                        raster = sample->pFilm;
-                    if (sample || camera.We(cr->ray, lambda, &raster))
-                        weightFilms[BufferIndex(s, t)].AddSplat(
-                            raster, value * cr->weight, lambda);
+            if (visualize) {
+                RGBFilm &out = *weightFilms[BufferIndex(s, t)];
+                SampledSpectrum value = Lpath;
+                if (!visualizeWeights && misWeight != 0)
+                    value /= misWeight;
+                if (t == 1) {
+                    if (pFilmNew && value)
+                        out.AddSplat(*pFilmNew, value, lambda);
+                } else {
+                    if (cr)
+                        value *= cr->weight;
+                    out.AddSample(pPixel, value, lambda, nullptr, sample->filterWeight);
                 }
             }
             if (t != 1)

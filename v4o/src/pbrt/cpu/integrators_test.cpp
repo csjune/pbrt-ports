@@ -27,7 +27,9 @@
 #include <pbrt/util/vecmath.h>
 #include <pbrt/wavefront/wavefront.h>
 
+#include <filesystem>
 #include <memory>
+#include <random>
 
 using namespace pbrt;
 
@@ -739,6 +741,95 @@ Float CenterAvgG(const Image &img, int r = 2) {
 }
 
 }  // namespace
+
+TEST(BDPT, VisualizationMatchesFilm) {
+    // BDPT writes a fixed filename in the working directory.
+    namespace fs = std::filesystem;
+    auto dir = fs::temp_directory_path() /
+               ("pbrt-bdpt-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(dir));
+    struct Cleanup {
+        fs::path previous, dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::current_path(previous, ec);
+            EXPECT_FALSE(ec);
+            fs::remove_all(dir, ec);
+            EXPECT_FALSE(ec);
+        }
+    } cleanup{fs::current_path(), dir};
+    fs::current_path(dir);
+
+    // At depth zero only (s=0, t=2) contributes, with unit MIS weight.
+    // The half-covered emitter also tests that misses count in the denominator.
+    for (bool half : {false, true}) {
+        const char *option = half ? "visualizestrategies" : "visualizeweights";
+        SCOPED_TRACE(option);
+        int edge = half ? 0 : 10;
+        std::string source = StringPrintf(R"(
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6
+    "integer pixelbounds" [1 5 2 3] "string filename" "$OUT$"
+PixelFilter "%s" "float xradius" 1.25 "float yradius" 1.25
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 128
+Integrator "bdpt" "integer maxdepth" 0 "bool %s" true
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "trianglemesh" "point3 P" [-10 -10 2  %d -10 2  %d 10 2  -10 10 2]
+    "integer indices" [0 2 1 0 3 2]
+)", half ? "gaussian" : "box", option, edge, edge);
+        Image main = RenderTestScene(source, "main.exr", false);
+        const char *name = "bdpt_d00_s00_t02.exr";
+        ASSERT_TRUE(fs::exists(name));
+        auto viz = Image::Read(name);
+        ASSERT_TRUE(fs::remove(name));
+        ASSERT_EQ(main.Resolution(), Point2i(4, 1));
+        ASSERT_EQ(viz.image.Resolution(), main.Resolution());
+        ASSERT_TRUE((bool)viz.metadata.pixelBounds);
+        EXPECT_EQ(*viz.metadata.pixelBounds, Bounds2i({1, 2}, {5, 3}));
+        EXPECT_GT(main.GetChannel({0, 0}, 1), 0);
+        if (half) {
+            EXPECT_GT(main.GetChannel({2, 0}, 1), 0);
+            EXPECT_LT(main.GetChannel({2, 0}, 1), main.GetChannel({0, 0}, 1));
+            EXPECT_EQ(main.GetChannel({3, 0}, 1), 0);
+        }
+        for (int x = 0; x < 4; ++x)
+            for (int c = 0; c < 3; ++c)
+                EXPECT_EQ(main.GetChannel({x, 0}, c), viz.image.GetChannel({x, 0}, c));
+    }
+
+    // A diffuse receiver lit by a point source has two contributing
+    // strategies. Their weighted camera samples and splats must add up.
+    const std::string scene = R"(
+ColorSpace "rec2020"
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6
+    "integer pixelbounds" [1 5 2 3] "string filename" "$OUT$"
+    "bool savefp16" false "float iso" 240
+PixelFilter "gaussian"
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 256
+Integrator "bdpt" "integer maxdepth" 1 "bool visualizeweights" true
+WorldBegin
+LightSource "point" "point3 from" [0 0 0.5] "rgb I" [1 0.7 0.4]
+Material "diffuse"
+Shape "trianglemesh" "point3 P" [-1 -1 1  1 -1 1  1 1 1  -1 1 1]
+    "integer indices" [0 2 1 0 3 2]
+)";
+    Image main = RenderTestScene(scene, "weighted.exr", false);
+    auto direct = Image::Read("bdpt_d01_s01_t02.exr");
+    auto splats = Image::Read("bdpt_d01_s02_t01.exr");
+    ASSERT_EQ(direct.image.Resolution(), main.Resolution());
+    ASSERT_EQ(splats.image.Resolution(), main.Resolution());
+    EXPECT_GT(direct.image.GetChannel({1, 0}, 1), 0);
+    EXPECT_GT(splats.image.GetChannel({1, 0}, 1), 0);
+    for (int x = 0; x < 4; ++x)
+        for (int c = 0; c < 3; ++c) {
+            Float sum = direct.image.GetChannel({x, 0}, c) +
+                        splats.image.GetChannel({x, 0}, c);
+            Float value = main.GetChannel({x, 0}, c);
+            EXPECT_NEAR(sum, value, 1e-6f * std::max<Float>(1, std::abs(value)));
+        }
+}
 
 TEST(Wavefront, ShadowWithoutSurfaces) {
     // Scattering generates shadow rays even when there is no aggregate.

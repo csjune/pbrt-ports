@@ -112,7 +112,7 @@ class RayIntegrator : public ImageTileIntegrator {
 
     // BDPT also needs the original sample when the primary ray is blocked.
     virtual SampledSpectrum EvaluateCameraSample(
-        const CameraSample &, const CameraRayDifferential *cr,
+        Point2i, const CameraSample &, const CameraRayDifferential *cr,
         SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
         VisibleSurface *visibleSurface) const {
         return cr ? Li(cr->ray, lambda, sampler, scratchBuffer, visibleSurface)
@@ -378,14 +378,14 @@ class BDPTIntegrator : public RayIntegrator {
     SampledSpectrum Li(RayDifferential ray, SampledWavelengths &lambda, Sampler sampler,
                        ScratchBuffer &scratchBuffer, VisibleSurface *) const override {
         CameraRayDifferential cr{ray};
-        return EvaluateConnections(nullptr, &cr, lambda, sampler, scratchBuffer);
+        return EvaluateConnections({}, nullptr, &cr, lambda, sampler, scratchBuffer);
     }
 
     SampledSpectrum EvaluateCameraSample(
-        const CameraSample &sample, const CameraRayDifferential *cr,
+        Point2i pPixel, const CameraSample &sample, const CameraRayDifferential *cr,
         SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
         VisibleSurface *) const override {
-        return EvaluateConnections(&sample, cr, lambda, sampler, scratchBuffer);
+        return EvaluateConnections(pPixel, &sample, cr, lambda, sampler, scratchBuffer);
     }
 
     static std::unique_ptr<BDPTIntegrator> Create(const ParameterDictionary &parameters,
@@ -399,7 +399,7 @@ class BDPTIntegrator : public RayIntegrator {
     void Render() override;
 
   private:
-    SampledSpectrum EvaluateConnections(const CameraSample *sample,
+    SampledSpectrum EvaluateConnections(Point2i pPixel, const CameraSample *sample,
                                        const CameraRayDifferential *cr,
                                        SampledWavelengths &lambda, Sampler sampler,
                                        ScratchBuffer &scratchBuffer) const;
@@ -409,7 +409,7 @@ class BDPTIntegrator : public RayIntegrator {
     bool regularize;
     LightSampler lightSampler;
     bool visualizeStrategies, visualizeWeights;
-    mutable std::vector<Film> weightFilms;
+    std::vector<std::unique_ptr<RGBFilm>> weightFilms;
 };
 
 // MLTIntegrator Definition

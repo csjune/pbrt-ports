@@ -106,6 +106,60 @@ public class MediumTransportTests
     }
 
     [Fact]
+    public void HenyeyGreensteinSamplingMatch()
+    {
+        RNG rng = new();
+        for (Float g = -.75f; g <= .75f; g += .25f)
+        {
+            HGPhaseFunction phase = new(g);
+            for (int i = 0; i < 100; ++i)
+            {
+                Vector3f wo = SampleUniformSphere(new Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+                Point2f u = new(rng.Uniform<Float>(), rng.Uniform<Float>());
+                var ps = phase.Sample_p(wo, u)!.Value;
+                Assert.Equal(ps.p, ps.pdf);
+                Assert.InRange(FMath.Abs(ps.p - phase.p(wo, ps.wi)), 0, 1e-4f);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(.95f)]
+    [InlineData(-.95f)]
+    public void HenyeyGreensteinSamplingOrientation(float g)
+    {
+        HGPhaseFunction phase = new(g);
+        int aligned = 0;
+        foreach (Point2f u in Uniform2D(100))
+            if (phase.Sample_p(new Vector3f(-1, 0, 0), u)!.Value.wi.x * g > 0)
+                ++aligned;
+        Assert.True(aligned >= 10 * (100 - aligned));
+    }
+
+    [Fact]
+    public void HenyeyGreensteinNormalizationAndMeanCosine()
+    {
+        RNG rng = new();
+        const int side = 64, count = side * side;
+        for (Float g = -.75f; g <= .75f; g += .25f)
+        {
+            HGPhaseFunction phase = new(g);
+            Vector3f wo = SampleUniformSphere(new Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+            Float sum = 0, moment = 0;
+            foreach (Point2f u in Stratified2D(side, side))
+            {
+                Vector3f wi = SampleUniformSphere(u);
+                Float p = phase.p(wo, wi);
+                sum += p;
+                // Both directions point away from the scattering event.
+                moment += p * -Dot(wo, wi);
+            }
+            Assert.InRange(FMath.Abs(sum / count - UniformSpherePDF()), 0, 1e-3f);
+            Assert.InRange(FMath.Abs(moment / (count * UniformSpherePDF()) - g), 0, .01f);
+        }
+    }
+
+    [Fact]
     public void MediumRngUsesPathIdentityAndSkipsVacuum()
     {
         Ray ray = new(new Point3f(1, 2, 3), new Vector3f(4, 5, 6), .5f, Fog(1));

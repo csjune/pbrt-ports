@@ -88,6 +88,31 @@ public class FilmParityTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void GBufferPositionUsesTheSelectedTransformOrder(bool inverse)
+    {
+        Point2i pixel = new(0, 0), res = new(1, 1);
+        FilmBaseParameters fp = new(res, new Bounds2i(pixel, res), new BoxFilter(), 35,
+                                    PixelSensor.CreateDefault(), "test.exr");
+        Transform shear = new(new Float[,] {
+            { 1, 0, 0, 0 },
+            { 0, 1, 1, 1 },
+            { 0, 0, 1, 0 },
+            { 0, 0, 0, 1 }
+        });
+        AnimatedTransform transform = new(inverse ? Inverse(shear) : shear);
+        GBufferFilm film = new(fp, transform, inverse, RGBColorSpace.sRGB, writeFP16: false);
+        // Both matrices give y + z + 1. In the inverse path z + 1 rounds to z
+        // before cancellation. The forward path cancels y and z first.
+        Float far = typeof(Float) == typeof(double) ? (Float)(1L << 53) : 1 << 24;
+        VisibleSurface hit = new() { set = true, p = new(0, -far, far) };
+        film.AddSample(pixel, new SampledSpectrum(1), film.SampleWavelengths(.5f), hit, 1);
+        Image image = film.GetImage(new ImageMetadata());
+        Assert.Equal(inverse ? (Float)0 : 1, image.GetChannels(pixel, image.GetChannelDesc(["P.Y"]))[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void MovingSurfaceAndBackgroundWeights(bool inverse)
     {
         Point2i p = new(0, 0), res = new(1, 1);

@@ -741,7 +741,9 @@ public sealed class GBufferFilm : FilmBase
             outputFromRender.InterpolateMatrix(visibleSurface.time, out SquareMatrix4 mat, out SquareMatrix4 matInv);
             if (applyInverse)
             {
-                p.pSum += weight * ApplyMatrixPoint(in matInv, visibleSurface.p);
+                // Match Transform.ApplyInverse's grouping of z and translation.
+                SquareMatrix4 invCols = Transpose(matInv);
+                p.pSum += weight * Transform.ApplyInversePointCols(in invCols, visibleSurface.p);
                 p.nSum += weight * ApplyMatrixNormal(in mat, visibleSurface.n);
                 p.nsSum += weight * ApplyMatrixNormal(in mat, visibleSurface.ns);
                 p.dzdxSum += weight * ApplyMatrixVector(in matInv, visibleSurface.dpdx).z;

@@ -135,13 +135,31 @@ inline std::string &_cpp_saved_filter() {
     return f;
 }
 
+// The build driver replays each expectation in its own process. A direct
+// run reports deferred checks so an unexecuted death test is visible.
+inline int _cpp_death_target = 0;
+inline int _cpp_death_index = 0;
+inline const char *_cpp_test_name = nullptr;
+
+inline bool _cpp_expect_death(const char *pattern) {
+    int index = ++_cpp_death_index;
+    if (_cpp_death_target == 0)
+        printf("[ DEFERRED ] %s\t%d\t%s\n", _cpp_test_name, index, pattern);
+    if (_cpp_death_target != index) return false;
+    fprintf(stderr, "[ DEATH ] %s #%d\n", _cpp_test_name, index);
+    return true;
+}
+
 inline int InitGoogleTest(int *argc, char **argv) {
+    constexpr char deathArg[] = "--gtest_cpp_death_case=";
     if (argc && argv) {
         for (int i = 1; i < *argc; ++i) {
             if (strncmp(argv[i], "--gtest_filter=", 15) == 0)
                 _cpp_saved_filter() = argv[i] + 15;
             else if (strcmp(argv[i], "--gtest_list_tests") == 0)
                 _cpp_list_tests() = true;
+            else if (strncmp(argv[i], deathArg, sizeof(deathArg) - 1) == 0)
+                _cpp_death_target = atoi(argv[i] + sizeof(deathArg) - 1);
         }
     }
     return 0;
@@ -181,10 +199,13 @@ inline int _cpp_run_tests(const char *filter = nullptr) {
         if (reportProgress) fprintf(stderr, "[ RUN      ] %s\n", full.c_str());
         TestResult &res = current_result();
         res = {};
+        _cpp_test_name = full.c_str();
+        _cpp_death_index = 0;
         Test *t = tc.factory();
         // A helper called by the fixture constructor may have failed.
         if (!res.fatal) t->Run();
         delete t;
+        _cpp_test_name = nullptr;
         if (res.failed) {
             ++failed;
             fprintf(stderr, "[  FAILED  ] %s\n", full.c_str());
@@ -343,8 +364,14 @@ inline std::vector<typename std::common_type_t<Ts...>> Values(Ts... vs) {
 #define EXPECT_DOUBLE_EQ(a, b) _CPP_EXPECT_OP(::testing::_double_eq((a), (b)), "EXPECT_DOUBLE_EQ(" #a ", " #b ") failed")
 #define EXPECT_NEAR(a, b, e) _CPP_EXPECT_OP(::testing::_near_val((a), (b), double(e)), "EXPECT_NEAR(" #a ", " #b ", " #e ") failed")
 #define EXPECT_STREQ(a, b) _CPP_EXPECT_OP(strcmp((a), (b)) == 0, "EXPECT_STREQ(" #a ", " #b ") failed")
-#define EXPECT_DEATH(stmt, regex) ((void)0)
-#define EXPECT_DEATH_IF_SUPPORTED(stmt, regex) ((void)0)
+#define EXPECT_DEATH(stmt, regex) \
+    do { \
+        if (::testing::_cpp_expect_death(regex)) { \
+            stmt; \
+            _Exit(1); /* No later failure can satisfy this check. */ \
+        } \
+    } while (false)
+#define EXPECT_DEATH_IF_SUPPORTED(stmt, regex) EXPECT_DEATH(stmt, regex)
 #define ADD_FAILURE() _CPP_FAILURE("ADD_FAILURE()", false)
 #define FAIL() return _CPP_FAILURE("FAIL()", true)
 

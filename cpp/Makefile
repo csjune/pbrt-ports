@@ -49,7 +49,8 @@ ifeq ($(PGO),1)
 	$(MAKE) $(BUILD)/pbrt
 	$(LLVM_BIN)/llvm-readobj --needed-libs $(BUILD)/pbrt | awk '/NeededLibraries[[:space:]]*\[/{if($$0~/\[[[:space:]]*\][[:space:]]*$$/){ok=1;next} in_nl=1;next} in_nl&&/^[[:space:]]*\][[:space:]]*$$/{ok=1;in_nl=0;next} in_nl&&/[^[:space:]]/{bad=1} END{exit !(ok&&!bad)}'
 	@echo "Zero-CRT OK: $(BUILD)/pbrt ($$(wc -c < $(BUILD)/pbrt | tr -d ' ') bytes)"
-	@cd $(BUILD) && ./test_zstd && ./pbrt_test
+	@cd $(BUILD) && ./test_zstd
+	$(PYTHON) tools/run_tests.py $(BUILD)/pbrt_test
 else
 	$(PYTHON) tools/build.py --mode all --test --check-zero-crt $(EXTRA_FLAGS)
 endif

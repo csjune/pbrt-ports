@@ -594,7 +594,10 @@ def main() -> int:
                 continue
             exe = out_dir / f'{name}{cfg["exe_ext"]}'
             print(f'=== Running {name} ===')
-            proc = subprocess.run([str(exe)], cwd=out_dir)
+            cmd = [str(exe)]
+            if name == 'pbrt_test':
+                cmd = [sys.executable, str(ROOT / 'tools/run_tests.py'), *cmd]
+            proc = subprocess.run(cmd, cwd=out_dir)
             if proc.returncode != 0:
                 sys.stderr.write(f'TEST FAILED: {name} (rc={proc.returncode})\n')
                 return proc.returncode

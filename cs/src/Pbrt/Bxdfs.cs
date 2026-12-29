@@ -942,7 +942,9 @@ internal static class LayeredBxDFHelper
                         Vector3f psWi = SampleHenyeyGreensteinFast(-w, g, u, out Float psPdf);
                         if (psPdf == 0 || psWi.z == 0)
                             continue;
-                        beta *= albedo;
+                        // For Henyey-Greenstein, p and pdf are equal. Keep the
+                        // reference rounding of albedo * p before division.
+                        beta *= albedo * psPdf / psPdf;
                         w = psWi;
                         z = zp;
 

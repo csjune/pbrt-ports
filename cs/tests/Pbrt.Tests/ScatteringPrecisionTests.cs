@@ -8,6 +8,34 @@ namespace Pbrt.Tests;
 public class ScatteringPrecisionTests
 {
     [Fact]
+    public void CoatedMediaPreservePhaseWeightRounding()
+    {
+        // The phase value equals its PDF, but multiplying the spectral
+        // albedo before dividing changes the final bit of both walks.
+        Vector3f wo = SampleUniformHemisphere(new((Float)8 / 10, .25f));
+        Vector3f wi = SampleUniformHemisphere(new(.5f, .25f));
+        DielectricBxDF coat = new(1.5f, new TrowbridgeReitzDistribution(.4f, .4f));
+        ConductorBxDF metal = new(new TrowbridgeReitzDistribution(.49f, .49f),
+                                  new SampledSpectrum(.13f), new SampledSpectrum(3));
+        DiffuseBxDF matte = new(new SampledSpectrum(.6f));
+        SampledSpectrum albedo = new(.86f);
+        CoatedConductorBxDF cc = new(coat, metal, .6f, albedo, .23f, 10, 1);
+        CoatedDiffuseBxDF cd = new(coat, matte, .6f, albedo, .23f, 10, 1);
+#if PBRT_FLOAT_AS_DOUBLE
+        Float expectedCC = BitsToFloat(0x3fad4a5d57052ba9UL);
+        Float expectedCD = BitsToFloat(0x3fa37a47cff0a330UL);
+#else
+        Float expectedCC = BitsToFloat(0x3d0d97adu);
+        Float expectedCD = BitsToFloat(0x3d0eaa23u);
+#endif
+        const TransportMode mode = TransportMode.Radiance;
+        Assert.Equal(expectedCC, cc.f(wo, wi, mode)[0]);
+        Assert.Equal(expectedCD, cd.f(wo, wi, mode)[0]);
+        Assert.Equal(expectedCC, cc.f_and_pdf(wo, wi, mode, out _)[0]);
+        Assert.Equal(expectedCD, cd.f_and_pdf(wo, wi, mode, out _)[0]);
+    }
+
+    [Fact]
     public void ReflectionOnlyDoesNotSelectTransmissionAtTheLastVariate()
     {
         // With this albedo pr * (1 / pr) rounds down to OneMinusEpsilon.

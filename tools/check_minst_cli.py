@@ -131,6 +131,8 @@ def main():
             flags = ['--legacy-grid']
         elif name == 'portal_bdpt':
             flags.append('--legacy-mlt')
+        elif name == 'transport_cli':
+            flags.append('--legacy-math')
         subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
     subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
     print(f'All Minst CLI checks passed for {args.build}')

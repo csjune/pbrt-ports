@@ -169,7 +169,7 @@ python3 tools/check_sppm.py "$REF"
 python3 tools/check_sppm.py v4o/build/pbrt
 # Use only for ports that still count duplicate grid entries.
 python3 tools/check_sppm.py --legacy-grid c/build/pbrt
-python3 tools/check_transport_cli.py "$PORT"  # add --legacy-math for c, cs, ll and zig
+python3 tools/check_transport_cli.py "$PORT"  # add --legacy-math for c, cs, ll, zig and minst
 python3 tools/check_surface_cli.py "$PORT"
 python3 tools/check_mesh_cli.py "$PORT"
 python3 tools/check_rgb_tables.py "$REF_TABLE_CPP" "$PORT_TABLE_CPP_OR_BIN"

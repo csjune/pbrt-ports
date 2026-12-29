@@ -57,7 +57,7 @@ before narrowing wavelengths to integer indices.
 
 The FP32 3D checkerboard test places a wall on a cell boundary. The last
 bit of a camera ray can select a different cell. The transport check uses
-the shared CPU result by default. For c, cs, ll and zig, pass
+the shared CPU result by default. For c, cs, ll, zig and minst, pass
 `--legacy-math` to `tools/check_transport_cli.py`. Both modes check the
 same inside-cell colors and require exact camera translation invariance.
 

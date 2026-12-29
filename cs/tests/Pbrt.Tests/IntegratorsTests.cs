@@ -176,12 +176,20 @@ public class IntegratorsTests
     [Fact]
     public void LightPath()
     {
-        // Light paths only reach the camera via the diffuse sphere.
+        // Light tracing estimates the reflected component on the sphere.
         Image image = Render("\"lightpath\"", "Material \"diffuse\" \"spectrum reflectance\" [300 0.5 800 0.5]");
         Image reference = Render("\"path\"", "Material \"diffuse\" \"spectrum reflectance\" [300 0.5 800 0.5]");
         Assert.Equal(1f, CenterAverage(image) / CenterAverage(reference), 0.1f);
-        // Light paths never reach the camera directly from the light.
-        Assert.Equal(0f, image.GetChannel(new Point2i(0, 0), 1));
+        // Rays that miss the sphere see the environment directly. LightPath
+        // samples it with the same camera dimensions as Path.
+        foreach (int x in new[] { 0, 15 })
+            foreach (int y in new[] { 0, 15 })
+            {
+                Point2i p = new(x, y);
+                Assert.True(reference.GetChannel(p, 1) > 0);
+                for (int c = 0; c < 3; ++c)
+                    Assert.Equal(reference.GetChannel(p, c), image.GetChannel(p, c));
+            }
     }
 
     [Fact]

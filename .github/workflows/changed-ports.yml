@@ -1,0 +1,112 @@
+name: Detect changed ports
+
+on:
+  workflow_call:
+    inputs:
+      workflow_file:
+        description: Caller filename under .github/workflows
+        type: string
+        required: true
+    outputs:
+      c:
+        value: ${{ jobs.changes.outputs.c }}
+      cs:
+        value: ${{ jobs.changes.outputs.cs }}
+      ll:
+        value: ${{ jobs.changes.outputs.ll }}
+      v4o:
+        value: ${{ jobs.changes.outputs.v4o }}
+      cpp:
+        value: ${{ jobs.changes.outputs.cpp }}
+      zig:
+        value: ${{ jobs.changes.outputs.zig }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  changes:
+    name: Detect changed ports
+    runs-on: ubuntu-latest
+    outputs:
+      c: ${{ steps.filter.outputs.c }}
+      cs: ${{ steps.filter.outputs.cs }}
+      ll: ${{ steps.filter.outputs.ll }}
+      v4o: ${{ steps.filter.outputs.v4o }}
+      cpp: ${{ steps.filter.outputs.cpp }}
+      zig: ${{ steps.filter.outputs.zig }}
+    steps:
+      - name: Check changed paths
+        id: filter
+        env:
+          WORKFLOW_FILE: ${{ inputs.workflow_file }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Avoid SIGPIPE from a long path list when grep exits on the first match.
+          changed() {
+            grep -qE "$1" <<< "$FILES"
+          }
+
+          run_all() {
+            echo "c=true" >> "$GITHUB_OUTPUT"
+            echo "cs=true" >> "$GITHUB_OUTPUT"
+            echo "ll=true" >> "$GITHUB_OUTPUT"
+            echo "v4o=true" >> "$GITHUB_OUTPUT"
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+            echo "zig=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true cpp=true zig=true (full run)"
+            exit 0
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            run_all
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') || run_all
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              run_all
+            fi
+            JSON=$(gh api "repos/${{ github.repository }}/compare/${BEFORE}...${{ github.sha }}") || run_all
+            COUNT=$(printf '%s' "$JSON" | jq '.files | length')
+            if [ "$COUNT" -ge 300 ]; then
+              run_all
+            fi
+            FILES=$(printf '%s' "$JSON" | jq -r '.files[].filename')
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$FILES"
+
+          # A change to a caller only rebuilds that caller's targets.
+          if grep -Fxq ".github/workflows/$WORKFLOW_FILE" <<< "$FILES" ||
+             changed '^(\.github/workflows/changed-ports\.yml|data/rgbspectrum/.*|tools/(check_cli_flags|check_mesh_cli|check_film_cli|check_portal_bdpt|check_transport_cli|check_surface_cli|check_parity_cli|check_path_parity|check_rgb_tables|bin_to_rgbspectrum_cpp|test_parity|parity_cases|check_sppm|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
+            run_all
+          fi
+
+          c=false; cs=false; ll=false; v4o=false; cpp=false; zig=false
+          if changed '^tools/(memory_cases\.h|check_memory_libcalls\.py|check_strlen\.py)$'; then
+            c=true
+            cpp=true
+          fi
+          changed '^c/' && c=true || true
+          changed '^cs/' && cs=true || true
+          changed '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
+          changed '^(v4$|v4o/|tools/(render_cases|check_render_parity|test_render_parity)\.py$)' && v4o=true || true
+          changed '^cpp/' && cpp=true || true
+          changed '^zig/' && zig=true || true
+          if changed '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/|zig/src/apps/rgb2spec_opt_main\.zig)'; then
+            c=true
+            ll=true
+            zig=true
+          fi
+
+          echo "c=$c" >> "$GITHUB_OUTPUT"
+          echo "cs=$cs" >> "$GITHUB_OUTPUT"
+          echo "ll=$ll" >> "$GITHUB_OUTPUT"
+          echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
+          echo "cpp=$cpp" >> "$GITHUB_OUTPUT"
+          echo "zig=$zig" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o cpp=$cpp zig=$zig"

@@ -2,6 +2,9 @@
 // Exercise the public entry points in both precisions, regardless of Float.
 // Expected values use round-to-nearest, ties-to-even (independent MPFR results).
 
+#include "base.h"
+#include "soft_fma.h"
+
 TEST(CPUMath, ExponentialRounding) {
     // Reference values rounded by MPFR. Computing in double then casting
     // to float loses the direction of rounding at some exact midpoints.
@@ -77,6 +80,10 @@ TEST(CPUMath, WavelengthAndScattering) {
     EXPECT_EQ(tested_math::erfc(0x1p-3f), 0x1.b8287ap-1f);
     EXPECT_EQ(tested_math::sinh(0x1p-3), 0x1.00aaccd00d2f1p-3);
     EXPECT_EQ(tested_math::cosh(0x1p-3), 0x1.0200aac16db6fp+0);
+    EXPECT_EQ(tested_math::cosh(0x1.fffffffffffffp-27), 1.);
+    EXPECT_EQ(tested_math::cosh(0x1p-26), 0x1.0000000000001p+0);
+    EXPECT_EQ(tested_math::cosh(-0x1p-26), 0x1.0000000000001p+0);
+    EXPECT_EQ(tested_math::cosh(0x1.0000000000001p-26), 0x1.0000000000001p+0);
     EXPECT_EQ(tested_math::tanh(0x1p-3), 0x1.fd5992bc4b835p-4);
     EXPECT_EQ(tested_math::atanh(0x1p-3), 0x1.015891c9eaef7p-3);
     EXPECT_EQ(tested_math::erf(0x1p-3), 0x1.1f5e1a35c3b89p-3);
@@ -99,8 +106,28 @@ TEST(CPUMath, ScalingAndRemainders) {
     EXPECT_EQ(tested_math::fmod(-0x1p+1023, 3.), -2.);
     EXPECT_EQ(tested_math::round(-1.5), -2.);
     EXPECT_EQ(tested_math::lround(2.5f), 3L);
+}
+
+TEST(CPUMath, FusedRounding) {
+    // Run the fallback even on machines where the public API uses hardware FMA.
+    const auto check = [](double x, double y, double z, double expected) {
+        EXPECT_EQ(pm_bits(pm_soft_fma(x, y, z)), pm_bits(expected));
+        EXPECT_EQ(pm_bits(tested_math::fma(x, y, z)), pm_bits(expected));
+    };
+    check(0x1.0000000000001p+0, 0x1.ffffffffffffep-1, -1., -0x1p-104);
+    check(0x1.fffffffffffffp+1023, 2., -0x1.fffffffffffffp+1023, 0x1.fffffffffffffp+1023);
+    check(0x1p-1074, 0x1p+1023, -0x1p-52, 0x1p-52);
+    // A product at an exact midpoint needs the sign of even the tiniest addend.
+    check(0x1.0000000000001p+0, 1.5, -0x1p-1074, 0x1.8000000000001p+0);
+    check(0x1.0000000000001p+0, 1.5, 0x1p-1074, 0x1.8000000000002p+0);
+    check(0x1p-1022, 0x1p-53, 0x1p-1074, 0x1p-1073);
+    check(0x1p-1022, 0x1p-53, 0x1p-1073, 0x1p-1073);
+    check(-0x1p-1022, 0x1p-53, -0., -0.);
+    check(-0., 1., -0., -0.);
+    check(-1., 1., 1., 0.);
     EXPECT_EQ(tested_math::fma(0x1.000002p+0f, 0x1.fffffcp-1f, -1.f), -0x1p-46f);
-    EXPECT_EQ(tested_math::fma(0x1.0000000000001p+0, 0x1.ffffffffffffep-1, -1.), -0x1p-104);
+    EXPECT_EQ(tested_math::fma(0x1.000002p+0f, 1.5f, -0x1p-149f), 0x1.800002p+0f);
+    EXPECT_EQ(tested_math::fma(0x1.000002p+0f, 1.5f, 0x1p-149f), 0x1.800004p+0f);
 }
 
 TEST(CPUMath, IntegerRoundingBounds) {

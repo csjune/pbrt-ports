@@ -46,8 +46,13 @@ static inline PbrtDD pm_hyper_local(double x, int which) {
 
 static inline double pm_hyper64(double x, int which) {
     double a = pm_abs(x);
+    // At 2^-26 the term x^2/2 is exactly half an ulp above 1. The
+    // positive x^4/24 breaks the tie but is lost even in a two-term sum.
+    // The preceding binary64 input is already below that midpoint.
+    if (which == 1 && a <= 0x1p-26)
+        return a == 0x1p-26 ? 0x1.0000000000001p+0 : 1;
     if (a < 0x1p-27)
-        return which == 1 ? 1 : x;
+        return x;
     double y;
     if (a <= 3 && which != 2) {
         PbrtDD t = pm_hyper_local(a, which);

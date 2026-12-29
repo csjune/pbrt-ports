@@ -94,9 +94,9 @@ jobs:
             cpp=true
           fi
           changed '^c/' && c=true || true
-          changed '^cs/' && cs=true || true
+          changed '^(cs/|data/math/cpu/)' && cs=true || true
           changed '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
-          changed '^(v4$|v4o/|cpp/tools/check_test_inventory\.py$|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)' && v4o=true || true
+          changed '^(v4$|v4o/|cpp/tools/check_test_inventory\.py$)' && v4o=true || true
           changed '^cpp/' && cpp=true || true
           if changed '^(data/math/cpu/|tools/(cpu_math/|(test|check)_cpu_math\.py$))'; then
             v4o=true
@@ -107,9 +107,14 @@ jobs:
             c=true
             zig=true
           fi
-          # Only the main workflow compares cpp against the portable v4o renderer.
-          if [ "$WORKFLOW_FILE" = ci.yml ] &&
-             changed '^(v4o/(CMakeLists\.txt$|cmake/|src/)|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)'; then
+          # Linux also compares cpp against v4o and C# against cpp.
+          if changed '^tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$'; then
+            v4o=true
+            if [ "$WORKFLOW_FILE" = ci.yml ]; then
+              cpp=true
+              cs=true
+            fi
+          elif [ "$WORKFLOW_FILE" = ci.yml ] && changed '^v4o/(CMakeLists\.txt$|cmake/|src/)'; then
             cpp=true
           fi
           changed '^zig/' && zig=true || true

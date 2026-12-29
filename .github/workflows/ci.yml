@@ -79,6 +79,9 @@ jobs:
       - name: Restore
         run: dotnet restore Pbrt.sln ${{ env.FLOAT_ARGS }}
 
+      - name: Check the shared CPU math coefficients
+        run: python3 tools/gen-cpu-math.py --check
+
       # Embeds the canonical shared data/rgbspectrum/*.bin tables directly.
       - name: Build (Release)
         run: dotnet build Pbrt.sln -c Release --no-restore ${{ env.FLOAT_ARGS }}
@@ -89,16 +92,19 @@ jobs:
       - name: Check mesh compaction CLI and pixel parity
         run: python3 ../tools/check_mesh_cli.py dotnet "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd.dll"
 
-      - name: Check surface transport and CLI parity against v4 (${{ matrix.float }})
+      - name: Check C# input, transport and CLI regressions
         run: |
-          FP64_FLAG=""
-          if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
-          python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_sppm.py --legacy-grid "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_transport_cli.py --legacy-math $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_surface_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_parity_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          set -euo pipefail
+          renderer="src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          flags=()
+          if [[ "$BIN_DIR" = bin-double ]]; then flags+=(--fp64); fi
+          python3 ../tools/check_film_cli.py "$renderer"
+          python3 ../tools/check_portal_bdpt.py "${flags[@]}" "$renderer"
+          python3 ../tools/check_sppm.py "$renderer"
+          python3 ../tools/check_transport_cli.py "${flags[@]}" "$renderer"
+          python3 ../tools/check_surface_cli.py "${flags[@]}" "$renderer"
+          python3 ../tools/check_cli_flags.py --port cs "${flags[@]}" "$renderer"
+          python3 ../tools/check_parity_cli.py "$renderer"
 
       - name: Upload test results
         if: failure()
@@ -575,14 +581,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+      - &cache-cpp-llvm
+        name: Cache slim LLVM ${{ env.LLVM_VER }}
         id: cache-llvm
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
           key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-memory-v2
 
-      - name: Install slim LLVM ${{ env.LLVM_VER }}
+      - &install-cpp-llvm
+        name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
@@ -597,7 +605,8 @@ jobs:
               '*/lib/clang/23/lib/*/libclang_rt.asan*' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
-      - name: Configure LLVM 23 PATH
+      - &configure-cpp-llvm
+        name: Configure LLVM 23 PATH
         run: |
           echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
           "$HOME/.local/llvm-23/bin/clang++" --version
@@ -686,6 +695,59 @@ jobs:
           python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
           python3 tools/check_path_parity.py "$renderer" "$reference" --exact --compare-mix --compare-functions --seeds 2 --spp 32
           python3 tools/check_render_parity.py "$renderer" --reference "$reference" "${flags[@]}" --jobs 2
+
+  compare-cs:
+    name: cs vs cpp (ubuntu-latest, FP${{ matrix.bits }})
+    needs: changes
+    if: needs.changes.outputs.cs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [32, 64]
+    env:
+      BUILD_DIR: ${{ matrix.bits == 64 && 'build-double' || 'build' }}
+      BIN_DIR: ${{ matrix.bits == 64 && 'bin-double' || 'bin' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - *cache-cpp-llvm
+      - *install-cpp-llvm
+      - *configure-cpp-llvm
+
+      - name: Cache the matching standalone cpp renderer
+        id: reference
+        uses: actions/cache@v4
+        with:
+          path: cpp/${{ env.BUILD_DIR }}/pbrt
+          key: cs-cpp-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ hashFiles('cpp/src/**', 'cpp/tools/**', 'data/math/cpu/**', 'data/rgbspectrum/*.bin') }}
+
+      - name: Build the cpp reference
+        if: steps.reference.outputs.cache-hit != 'true'
+        run: |
+          flags=()
+          if [[ "$BUILD_DIR" = build-double ]]; then flags+=(--float-as-double); fi
+          python3 cpp/tools/build.py --mode apps --only pbrt --lto none --check-zero-crt "${flags[@]}"
+
+      - name: Check cameras, CLI behavior, sampling and decoded C# renders
+        run: |
+          set -euo pipefail
+          opts=()
+          flags=()
+          if [[ "$BIN_DIR" = bin-double ]]; then
+            opts+=(-p:PbrtFloatAsDouble=true)
+            flags+=(--fp64)
+          fi
+          dotnet build cs/src/Pbrt.Cmd -c Release "${opts[@]}"
+          renderer="cs/src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          reference="cpp/$BUILD_DIR/pbrt"
+          python3 tools/check_camera_cli.py "$renderer" --reference "$reference"
+          python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
+          python3 tools/check_path_parity.py "$renderer" "$reference" --exact --compare-mix --compare-functions --seeds 2 --spp 32
+          python3 tools/check_render_parity.py "$renderer" --reference "$reference" "${flags[@]}" --jobs 4
 
   build-and-test-zig:
     name: zig (ubuntu-latest, Zig 0.17.1, Zero-CRT)

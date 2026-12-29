@@ -47,14 +47,16 @@ class ChangedPorts(unittest.TestCase):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):
                 v4o = {'v4o', 'cpp'} if caller == 'ci.yml' else {'v4o'}
+                fixtures = v4o | {'cs'} if caller == 'ci.yml' else v4o
                 for old, new, expected in (
                     ('cpp/tools/run_tests.py', 'docs/run_tests.py', {'cpp'}),
                     ('cpp/tools/check_test_inventory.py', 'docs/moved.py', {'cpp', 'v4o'}),
                     ('docs/example.cpp', 'cpp/tests/example.cpp', {'cpp'}),
                     ('cpp/src/example.h', 'zig/example.h', {'cpp', 'zig'}),
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
-                    ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', v4o),
-                    ('data/math/cpu/base.h', 'docs/base.h', {'cpp', 'v4o'}),
+                    ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', fixtures),
+                    ('tools/render_cases.py', 'docs/render_cases.py', fixtures),
+                    ('data/math/cpu/base.h', 'docs/base.h', {'cpp', 'v4o', 'cs'}),
                     ('tools/cpu_math/gen_trig.py', 'docs/gen.py', {'cpp', 'v4o'}),
                     ('docs/sample.py', 'tools/check_cpu_math.py', {'cpp', 'v4o'}),
                     ('data/math/log64.h', 'docs/old.h', {'c'}),
@@ -68,9 +70,10 @@ class ChangedPorts(unittest.TestCase):
     def test_ordinary_paths(self):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):
-                for file in ('data/math/cpu/trig_tables.inc', 'tools/test_cpu_math.py'):
-                    self.assertEqual(self.selected(event, caller, [dict(status='added', filename=file)]),
-                                     {'cpp', 'v4o'})
+                for file, expected in (('data/math/cpu/trig_tables.inc', {'cpp', 'v4o', 'cs'}),
+                                       ('tools/test_cpu_math.py', {'cpp', 'v4o'}),
+                                       ('cs/tools/gen-cpu-math.py', {'cs'})):
+                    self.assertEqual(self.selected(event, caller, [dict(status='added', filename=file)]), expected)
             cases = [dict(status='modified', filename='cpp/Makefile'),
                      dict(status='added', filename='docs/notes.md')]
             self.assertEqual(self.selected(event, 'ci.yml', cases), {'cpp'})

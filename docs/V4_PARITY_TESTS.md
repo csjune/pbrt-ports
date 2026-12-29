@@ -98,9 +98,10 @@ same photons as radius 2 at four times the indirect radiance. Radius 0.9999
 isolates the camera term. Moving the patch by a quarter ULP still gives a
 rounded distance of 1. Moving it by a full ULP must leave only direct light.
 
-The [SPPM check](../tools/check_sppm.py) compares a pixel in the full image
-with a one-pixel crop at the same explicit photon budget. Hash collisions
-must leave its RGB unchanged. A second scene uses two mirrors to check that
+The [SPPM check](../tools/check_sppm.py) requires a scene diagnostic and no
+output image for zero, negative zero and negative radii. It compares a pixel
+in the full image with a one-pixel crop at the same explicit photon budget.
+Hash collisions must leave its RGB unchanged. A second scene uses two mirrors to check that
 two separate bounces of one photon both contribute. Run the default check
 on v4 and v4o. The `--legacy-grid` option preserves the previous single-port
 regression values for C, C#, C++, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).

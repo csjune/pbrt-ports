@@ -45,11 +45,14 @@ Shape "trianglemesh" "point3 P" [0.25 -1 1  1 -1 1  1 1 1  0.25 1 1] "integer in
 '''
 
 
+def command(exe):
+    return ['dotnet', exe] if Path(exe).suffix.lower() == '.dll' else [exe]
+
+
 def render(exe, root, threads, width=24, height=16, *, seed=0, allow_black=False, timeout=60, flags=()):
     src, dst = root / 'scene.pbrt', root / 'out.pfm'
     dst.unlink(missing_ok=True)
-    cmd = ['dotnet', exe] if Path(exe).suffix.lower() == '.dll' else [exe]
-    subprocess.run([*cmd, *flags, '--nthreads', str(threads), '--seed', str(seed), '--outfile', dst, src],
+    subprocess.run([*command(exe), *flags, '--nthreads', str(threads), '--seed', str(seed), '--outfile', dst, src],
                    cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=timeout)
     return decode_pfm(dst.read_bytes(), width, height, allow_black=allow_black)
 
@@ -85,7 +88,23 @@ def check_deposits(exe, root, frame):
         raise ValueError(f'SPPM repeated mirror bounces: {direct}, {once}, {twice}')
 
 
+def check_invalid_radius(exe, root):
+    src, dst = root / 'scene.pbrt', root / 'out.pfm'
+    for radius in ('0', '-0.0', '-1'):
+        src.write_text(SCENE.format(photons=129, iterations=2, radius=radius), encoding='ascii')
+        dst.unlink(missing_ok=True)
+        result = subprocess.run([*command(exe), '--nthreads', '1', '--outfile', dst, src],
+                                cwd=root, capture_output=True, timeout=30)
+        if (result.returncode <= 0 or dst.exists() or b'scene.pbrt:' not in result.stderr or
+                b'SPPM radius must be finite and positive' not in result.stderr):
+            raise ValueError(f'SPPM radius {radius}: expected a scene error without output, '
+                             f'got status {result.returncode} and {result.stderr[:256]!r}')
+
+
 def check(exe, root, *, legacy_grid=False):
+    if not legacy_grid:
+        check_invalid_radius(exe, root)
+
     for photons, iterations, radius in [(8197, 12, 1), (1539, 4, 16)]:
         scene = SCENE.format(photons=photons, iterations=iterations, radius=radius)
         (root / 'scene.pbrt').write_text(scene, encoding='ascii')

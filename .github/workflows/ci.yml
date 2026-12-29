@@ -164,7 +164,7 @@ jobs:
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_portal_bdpt.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_sppm.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_sppm.py --legacy-grid "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_transport_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_surface_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_parity_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
@@ -256,7 +256,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
-          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port ll build/pbrt
@@ -273,7 +273,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port ll build-double/pbrt
@@ -406,7 +406,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
-          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port c build/pbrt
@@ -420,7 +420,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port c build-double/pbrt
@@ -600,6 +600,7 @@ jobs:
           python3 tools/check_mesh_cli.py v4o/build/pbrt
           python3 tools/check_film_cli.py v4o/build/pbrt
           python3 tools/check_portal_bdpt.py $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_sppm.py _build-v4/pbrt
           python3 tools/check_sppm.py v4o/build/pbrt
           python3 tools/check_transport_cli.py $FP64_FLAG v4o/build/pbrt
           python3 tools/check_surface_cli.py $FP64_FLAG v4o/build/pbrt
@@ -668,7 +669,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
-          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port cpp build/pbrt
@@ -690,7 +691,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port cpp build-double/pbrt
@@ -734,7 +735,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
-          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port zig build/pbrt
@@ -756,7 +757,7 @@ jobs:
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port zig build-double/pbrt

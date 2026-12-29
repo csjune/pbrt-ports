@@ -45,7 +45,7 @@ zig build test -Dfloat_as_double=true
 python3 tools/check_mesh_cli.py zig/build/pbrt
 python3 tools/check_film_cli.py zig/build/pbrt
 python3 tools/check_portal_bdpt.py zig/build/pbrt
-python3 tools/check_sppm.py zig/build/pbrt
+python3 tools/check_sppm.py --legacy-grid zig/build/pbrt
 python3 tools/check_transport_cli.py zig/build/pbrt
 python3 tools/check_surface_cli.py zig/build/pbrt
 python3 tools/check_cli_flags.py --port zig zig/build/pbrt

@@ -26,7 +26,8 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'integrator': 35, 'photon-grid': 9, 'preview': 4, 'measured': 25, 'light': 42, 'image-light': 48,
+                'media': 112, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
+                'measured': 25, 'light': 42, 'image-light': 48,
                 'texture': 145,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 30, 'filter': 15,
@@ -53,6 +54,16 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual(c.seeds, (0, 7))
                     if c.name.split('/')[-1] in ('sky', 'glossy'):
                         self.assertFalse(c.control)
+                    elif c.name.startswith('photon-grid/upper-'):
+                        self.assertEqual(c.size, (1, 1))
+                        self.assertIn('--disable-pixel-jitter', c.flags)
+                        self.assertIn('"integer maxdepth" 2 "float radius" 1\n', c.text)
+                        if c.name.endswith('outside'):
+                            self.assertEqual(c.control, c.text.replace('maxdepth" 2', 'maxdepth" 1'))
+                            self.assertFalse(c.contrast)
+                        else:
+                            self.assertEqual(c.control, c.text.replace('radius" 1\n', 'radius" 2\n'))
+                            self.assertEqual(c.contrast, c.text.replace('radius" 1\n', 'radius" 0.9999\n'))
                     else:
                         self.assertIn('"integer maxdepth" 1 "float radius" 1', c.control)
                         self.assertIn('"integer maxdepth" 6', c.text)
@@ -290,6 +301,21 @@ class OutputTests(unittest.TestCase):
         replay.side_effect = [(a, a), (b, b)]
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('candidate replay', failure)
+
+    @patch('check_render_parity.render')
+    def test_photon_boundary_checks_each_renderer(self, run):
+        case = Case('photon-grid/upper-face', 'edge', size=(1, 1), control='wide', contrast='narrow')
+        # A camera term of 1 plus an indirect term of 4 at unit radius.
+        run.side_effect = [pixel(v) for v in (5, 5, 2, 1, 2, 1)]
+        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+        # Matching results should still fail on a shared missed boundary
+        # or when only one renderer duplicates the wider-radius deposits.
+        run.side_effect = [pixel(v) for v in (1, 1, 2, 1, 2, 1)]
+        errors = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('v4 SPPM radius boundary', errors[0])
+        run.side_effect = [pixel(v) for v in (5, 5, 2, 1, 3, 1)]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('candidate SPPM radius boundary', failure)
 
     @patch('check_render_parity.render')
     def test_photon_grid_checks_shared_loss_of_camera_light(self, run):

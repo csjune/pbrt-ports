@@ -577,6 +577,33 @@ def photon_grids(fp64):
     yield Case('photon-grid/outside', single(scene('1e-11')), (0, 7), ('--disable-pixel-jitter',),
                size=(1, 1), replay=True, control=single(direct))
 
+    # The camera sees a point at z=-1. A mirror sphere returns light to a
+    # small patch at z=0, exactly on the upper face of the search grid.
+    def face(z, radius, depth=2):
+        return f'''Option "rendercoordsys" "world"
+Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+LookAt 0 0 -0.5  0 0 -1  0 1 0
+Camera "perspective" "float fov" 36
+Sampler "sobol" "integer pixelsamples" 1
+Integrator "sppm" "integer photonsperiteration" 1024 "integer maxdepth" {depth} "float radius" {radius}
+WorldBegin
+LightSource "point" "point3 from" [0 0 {z}] "rgb I" [3 3.5 3.8]
+Material "conductor" "float roughness" 0 "rgb eta" [0.2 0.2 0.2] "rgb k" [3 3 3]
+Shape "sphere" "float radius" 2
+Material "diffuse" "rgb reflectance" [0.76 0.8 0.84]
+Shape "trianglemesh" "point3 P" [-0.02 -0.02 -1  0.02 -0.02 -1  0 0.02 -1] "integer indices" [0 1 2]
+Shape "trianglemesh" "point3 P" [-0.02 -0.02 {z}  0.02 -0.02 {z}  0 0.02 {z}] "integer indices" [0 1 2]
+'''
+
+    # A quarter-ULP displacement still rounds to distance one. A full ULP
+    # must fail the distance test even if the grid includes the adjacent cell.
+    ulp = 2. ** (-52 if fp64 else -23)
+    for name, z in (('upper-face', 0), ('upper-rounded', ulp / 4)):
+        yield Case(f'photon-grid/{name}', face(z, 1), (0, 7), ('--disable-pixel-jitter',),
+                   size=(1, 1), replay=True, control=face(z, 2), contrast=face(z, 0.9999))
+    yield Case('photon-grid/upper-outside', face(ulp, 1), (0, 7), ('--disable-pixel-jitter',),
+               size=(1, 1), replay=True, control=face(ulp, 1, depth=1))
+
 
 def photon_previews():
     # Require the final display update to match the PFM, including on crops

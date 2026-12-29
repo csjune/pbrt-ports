@@ -14,6 +14,7 @@ from unittest.mock import patch
 from check_parity_cli import changed
 from check_path_parity import asset_scene, controls, flat_receivers, parse_mse, suite
 from check_rgb_tables import compare, load
+from check_sppm import check_deposits
 from parity_cases import audit_cases
 
 
@@ -89,6 +90,24 @@ class ParityTests(unittest.TestCase):
         for a, b in [([], []), ([0], [1]), ([0] * 3, [0] * 6)]:
             with self.assertRaises(ValueError):
                 changed(a, b)
+
+    def test_sppm_deposits(self):
+        def pixel(v):
+            return struct.pack('<3f', v, v, v)
+
+        frame = b''.join(pixel(i) for i in range(24 * 16))
+        center = pixel(7 * 24 + 12)
+        with tempfile.TemporaryDirectory() as tmp, patch('check_sppm.render') as run:
+            root = Path(tmp)
+            run.side_effect = [center, pixel(0), pixel(1), pixel(2)]
+            check_deposits(Path('port'), root, frame)
+            run.side_effect = [pixel(0)]
+            with self.assertRaisesRegex(ValueError, 'cropping'):
+                check_deposits(Path('port'), root, frame)
+            # Deduplicating across an entire path would lose the second bounce.
+            run.side_effect = [center, pixel(0), pixel(1), pixel(1)]
+            with self.assertRaisesRegex(ValueError, 'mirror bounces'):
+                check_deposits(Path('port'), root, frame)
 
     def test_generated_rgb_tables(self):
         with tempfile.TemporaryDirectory() as base:

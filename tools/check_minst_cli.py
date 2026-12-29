@@ -127,6 +127,8 @@ def main():
     for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',
                  'surface_cli', 'parity_cli'):
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []
+        if name == 'sppm':
+            flags = ['--legacy-grid']
         subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
     subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
     print(f'All Minst CLI checks passed for {args.build}')

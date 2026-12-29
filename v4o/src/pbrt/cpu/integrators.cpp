@@ -3492,6 +3492,12 @@ struct SPPMPixel {
         ++m;
     }
 
+    Bounds3f GridBounds() const {
+        // A rounded coordinate difference can equal the radius even if the
+        // exact difference is slightly larger. Only widen the grid lookup.
+        return Expand(Bounds3f(vp.p), NextFloatUp(radius));
+    }
+
     bool InRadius(Point3f p) const {
         Float r2 = Sqr(radius);
         if (std::isnormal(r2))
@@ -3518,28 +3524,26 @@ struct SPPMPixel {
 
 // SPPMPixelListNode Definition
 struct SPPMPixelListNode {
-    SPPMPixel *pixel;
+    Point3i cell;
+    int pixelIndex;
     SPPMPixelListNode *next;
 };
 
 // SPPM Utility Functions
-static bool ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3], Point3i *pi) {
-    bool inBounds = true;
-    Vector3f pg = bounds.Offset(p);
+static Point3i ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3]) {
+    Point3i index(0, 0, 0);
     for (int i = 0; i < 3; ++i) {
-        // Test before converting. Distant photons can be far outside int
-        // range. Preserve truncation toward zero for offsets in (-1, 0).
-        Float cell = gridRes[i] * pg[i];
-        if (!(cell > -1)) {
-            (*pi)[i] = 0;
-            inBounds = false;
-        } else if (double(cell) >= gridRes[i]) {
-            (*pi)[i] = gridRes[i] - 1;
-            inBounds = false;
-        } else
-            (*pi)[i] = int(cell);
+        // An axis with zero or infinite extent has only one cell.
+        if (gridRes[i] == 1)
+            continue;
+        Float offset = (p[i] - bounds.pMin[i]) / (bounds.pMax[i] - bounds.pMin[i]);
+        Float cell = gridRes[i] * offset;
+        // The upper face belongs to the last cell. An interior point can
+        // also round up to gridRes, so clamp before converting to int.
+        if (cell > 0)
+            index[i] = double(cell) >= gridRes[i] ? gridRes[i] - 1 : int(cell);
     }
-    return inBounds;
+    return index;
 }
 
 // SPPM Method Definitions
@@ -3563,6 +3567,9 @@ void SPPMIntegrator::Render() {
     // Initialize _pixels_ array for SPPM
     CHECK(!pixelBounds.IsEmpty());
     Array2D<SPPMPixel> pixels(pixelBounds);
+    // Array2D uses int offsets even for a cropped film. Store the offset
+    // instead of a pointer alongside the cell coordinates in each grid node.
+    SPPMPixel *const pixelData = pixels.begin();
     for (SPPMPixel &p : pixels)
         p.radius = initialSearchRadius;
     pixelMemoryBytes += pixels.size() * sizeof(SPPMPixel);
@@ -3759,8 +3766,7 @@ void SPPMIntegrator::Render() {
         for (const SPPMPixel &pixel : pixels) {
             if (!pixel.vp.beta)
                 continue;
-            Bounds3f vpBound = Expand(Bounds3f(pixel.vp.p), pixel.radius);
-            gridBounds = Union(gridBounds, vpBound);
+            gridBounds = Union(gridBounds, pixel.GridBounds());
             maxRadius = std::max(maxRadius, pixel.radius);
         }
 
@@ -3797,20 +3803,22 @@ void SPPMIntegrator::Render() {
                 if (pixel.vp.beta) {
                     // Add pixel's visible point to applicable grid cells
                     // Find grid cell bounds for pixel's visible point, _pMin_ and _pMax_
-                    Float r = pixel.radius;
-                    Point3i pMin, pMax;
-                    ToGrid(pixel.vp.p - Vector3f(r, r, r), gridBounds, gridRes, &pMin);
-                    ToGrid(pixel.vp.p + Vector3f(r, r, r), gridBounds, gridRes, &pMax);
+                    Bounds3f vpBound = pixel.GridBounds();
+                    Point3i pMin = ToGrid(vpBound.pMin, gridBounds, gridRes);
+                    Point3i pMax = ToGrid(vpBound.pMax, gridBounds, gridRes);
 
+                    int pixelIndex = int(&pixel - pixelData);
                     for (int z = pMin.z; z <= pMax.z; ++z)
                         for (int y = pMin.y; y <= pMax.y; ++y)
                             for (int x = pMin.x; x <= pMax.x; ++x) {
                                 // Add visible point to grid cell $(x, y, z)$
-                                int h = Hash(Point3i(x, y, z)) % hashSize;
+                                Point3i cell(x, y, z);
+                                int h = Hash(cell) % hashSize;
                                 CHECK_GE(h, 0);
                                 SPPMPixelListNode *node =
                                     scratchBuffer.Alloc<SPPMPixelListNode>();
-                                node->pixel = &pixel;
+                                node->cell = cell;
+                                node->pixelIndex = pixelIndex;
 
                                 // Atomically add _node_ to the start of _grid[h]_'s
                                 // linked list
@@ -3902,16 +3910,21 @@ void SPPMIntegrator::Render() {
                     ++totalPhotonSurfaceInteractions;
                     if (depth > 0) {
                         // Add photon contribution to nearby visible points
-                        Point3i photonGridIndex;
-                        if (ToGrid(isect.p(), gridBounds, gridRes, &photonGridIndex)) {
+                        if (Inside(isect.p(), gridBounds)) {
+                            Point3i photonGridIndex =
+                                ToGrid(isect.p(), gridBounds, gridRes);
                             int h = Hash(photonGridIndex) % hashSize;
                             CHECK_GE(h, 0);
                             // Add photon contribution to visible points in _grid[h]_
                             for (SPPMPixelListNode *node =
                                      grid[h].load(std::memory_order_relaxed);
                                  node; node = node->next) {
+                                // Several cells of one visible point can hash to this
+                                // bucket. Visit only the cell of this photon hit.
+                                if (node->cell != photonGridIndex)
+                                    continue;
                                 ++visiblePointsChecked;
-                                SPPMPixel &pixel = *node->pixel;
+                                SPPMPixel &pixel = pixelData[node->pixelIndex];
                                 if (!pixel.InRadius(isect.p()))
                                     continue;
                                 // Update _pixel_ $\Phi$ and $m$ for nearby photon

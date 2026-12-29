@@ -105,7 +105,8 @@ The FP32 notes below describe the targeted algorithms, not per-pixel equality. S
 - **Ordered deposits.** The [v4 fork](../v4/src/pbrt/cpu/integrators.cpp) and [v4o](../v4o/src/pbrt/cpu/integrators.cpp) trace 64 photons per block, up to 128 blocks per batch. Replay adds each contribution in photon order at the configured `Float` precision. If a block exceeds 4,096 deposits, the renderer discards its partial log and retraces the whole block in order. It accumulates directly if the buffer is unavailable. See also the earlier [C#](../cs/src/Pbrt/Cpu/Integrators.Sppm.cs), [C](../c/src/integrators/sppm.c) and [LL](../ll/lib/integrators/sppm.ll) implementations and [repeatability checks](../tools/check_sppm.py).
 - **Material samples.** In v4 and v4o, `--force-diffuse` estimates photon reflectance with a separate stream keyed by the photon seed, photon index and pass. This preserves the samples when workers change or a block is retraced. Earlier builds could use the last camera sample on the worker, so existing forced-diffuse SPPM images can change even at one thread.
 - **Grid arithmetic.** In v4 and v4o, an SPPM pass without a visible point retains its camera contribution and iteration number. Grid indices stay in range even for very distant photons. The grid resolution can saturate without changing the physical search radius. When squaring the radius or scaling the flux would overflow or underflow, the renderer rescales the calculation. The `photon-grid/*` scenes include independent camera-light controls.
-- **Photon paths.** Keep the spatial-hash bucket count and duplicate visits when a visible point collides across cells in a bucket. Share the wavelength (base 3) and time (base 5) per pass. The default photon budget is the cropped pixel count. Each v4 and v4o bounce samples the lobe, then the 2D direction, then roulette. The v4o CLI rejects SPPM with `Film "spectral"` before rendering.
+- **Photon deposits.** In v4 and v4o, a visible point can cover multiple grid cells in the same hash bucket. Each list entry stores its integer cell coordinates. Only the matching cell reaches the distance test, so a photon intersection contributes at most once to each visible point. A later bounce can contribute again. The grid includes its upper face and accounts for rounding in coordinate subtraction. The distance test and radiance calculation use the original search radius. See [#290](https://github.com/csjune/pbrt-ports/issues/290).
+- **Photon paths.** Share the wavelength (base 3) and time (base 5) per pass. The default photon budget is the cropped pixel count. Each v4 and v4o bounce samples the lobe, then the 2D direction, then roulette. The v4o CLI rejects SPPM with `Film "spectral"` before rendering.
 
 <a id="p2-followup"></a>
 <a id="p3-p4-followup"></a>
@@ -159,7 +160,10 @@ python3 tools/check_path_parity.py "$PORT" "$REF"
 python3 tools/check_film_cli.py c/build/pbrt ll/build/pbrt
 python3 ll/tests/check_film.py ll/build/pbrt
 python3 tools/check_portal_bdpt.py c/build/pbrt ll/build/pbrt
-python3 tools/check_sppm.py "$PORT"
+python3 tools/check_sppm.py "$REF"
+python3 tools/check_sppm.py v4o/build/pbrt
+# Use only for ports that still count duplicate grid entries.
+python3 tools/check_sppm.py --legacy-grid c/build/pbrt
 python3 tools/check_transport_cli.py "$PORT"
 python3 tools/check_surface_cli.py "$PORT"
 python3 tools/check_mesh_cli.py "$PORT"

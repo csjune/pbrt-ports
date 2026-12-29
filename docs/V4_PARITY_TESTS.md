@@ -66,7 +66,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,632 cases, 2,100 seed comparisons and 391 four-thread replays
+The suite contains 1,635 cases, 2,106 seed comparisons and 397 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -82,7 +82,7 @@ dielectric and coated diffuse fixtures also compare against a run without
 `--force-diffuse`. The dense 60×40 fixtures exercise retracing when a block
 would exceed its 4,096-deposit capacity.
 
-Nine `photon-grid/*` inputs cover empty sky and glossy passes, small grid
+The first nine `photon-grid/*` inputs cover empty sky and glossy passes, small grid
 cells, far-away photon coordinates and extreme search radii. Seven compare
 each renderer with its own depth-one result. The diffuse room keeps the
 same direct light at depth one. None of the sampled photons reach the tiny
@@ -91,6 +91,21 @@ These controls catch shared failures such as zeroing camera light when the
 squared radius underflows. Use the matching `--fp64` setting for a double
 build. Run this group with the integrator instrumented for undefined behavior
 to catch out-of-range cell conversions even when the saved pixels agree.
+
+Three more `photon-grid/upper-*` inputs place a reflected photon on or just
+beyond the upper grid face. A single pass with radius 1 must collect the
+same photons as radius 2 at four times the indirect radiance. Radius 0.9999
+isolates the camera term. Moving the patch by a quarter ULP still gives a
+rounded distance of 1. Moving it by a full ULP must leave only direct light.
+
+The [SPPM check](../tools/check_sppm.py) compares a pixel in the full image
+with a one-pixel crop at the same explicit photon budget. Hash collisions
+must leave its RGB unchanged. A second scene uses two mirrors to check that
+two separate bounces of one photon both contribute. Run the default check
+on v4 and v4o. The `--legacy-grid` option preserves the previous single-port
+regression values for C, C#, C++, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
+Direct comparisons against the pinned v4 still report the resulting SPPM
+differences, including in the optional six-port workflow.
 
 Four `preview/sppm/*` cases receive the display updates over loopback during
 the four-thread replay. For the full frame, two room crops and a sky crop,
@@ -281,7 +296,7 @@ The FP32 control comparisons with C for LL, Zig and C# remain enabled. The extra
 | B02, B06 | Large EWA footprints, ellipse equations, filter grids 1,056×1,024 and 4,128×64 | [C film](../c/tests/test_tex_film.c), [v4o Image](../v4o/src/pbrt/util/image_test.cpp), `wide32/33`, `core/v4_filter_sampler` |
 | B03–04, C07 | BSSRDF radius, inversion, candidates, exit tangent; sphere interval arithmetic and surface coordinates | [v4o](../v4o/src/pbrt/shapes_test.cpp), [C](../c/tests/test_geo_bvh.c), [LL](../ll/tests/test_parity_fixes.ll), `tabvolpath*` |
 | B05, C12–13 | Hair width, I₀, attenuation; conductor Fresnel and measured BRDF | [C optics](../c/tests/test_core_optics.c), [LL Phase 5](../ll/tests/test_phase5.ll), [v4o BSDF](../v4o/src/pbrt/bsdfs_test.cpp) |
-| B07 | Hash collisions, duplicate photons, normal weighting, photon dimensions, FP32 repeatability | [SPPM](../tools/check_sppm.py), `sppm_*` (8 cases), [SPPM.PhotonBounceDimensions](../v4o/src/pbrt/cpu/integrators_test.cpp) |
+| B07 | One deposit per hit and receiver, repeated bounces, closed grid bounds, normal weighting, photon dimensions and replay | [SPPM](../tools/check_sppm.py), `sppm_*` (8 cases), `photon-grid/*` (12 cases), [SPPM.PhotonBounceDimensions](../v4o/src/pbrt/cpu/integrators_test.cpp) |
 | C03–04, C10 | Sphere/disk/curved-surface emission points, projected PDF, perspective connection, rectangular incident samples | [LL shapes](../ll/tests/test_phase5.ll), [LL `core/patch_incident`](../ll/tests/test_core.ll), `patch`, `patch_depth1/2`, `patch_volume`, `patch_warped`, [portals](../tools/check_portal_bdpt.py) |
 | C05–06 | Long paths, empty bounds, sample budgets | [check_deep_paths](../tools/check_transport_cli.py), [portals & MLT](../tools/check_portal_bdpt.py) |
 | C09 | Homogeneous and grid media, declaration-time transforms, NanoVDB | [check_medium_space](../tools/check_transport_cli.py), `homogeneous`, `grid`, `nanovdb` |

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Compare FP32 photon sums across worker counts, including dense deposits."""
+"""Check SPPM photon deposits, repeatability, crop budgets and seed controls."""
 
+import argparse
 import math
 from pathlib import Path
 import struct
 import subprocess
-import sys
 import tempfile
 
 
@@ -24,6 +24,24 @@ AttributeEnd
 Material "diffuse" "rgb reflectance" [0.6 0.65 0.7]
 Shape "trianglemesh" "point3 P" [-7 0 -4  7 0 -4  7 0 4  -7 0 4  -7 6 4  7 6 4]
     "integer indices" [0 2 1  0 3 2  3 4 5  3 5 2]
+'''
+
+
+# A narrow beam bounces between two perfect mirrors beside a diffuse receiver.
+# The bottom mirror is inside the gather radius, the top one is outside it.
+MIRRORS = '''Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+LookAt 0 0 0.5  0 0 0  0 1 0
+Camera "perspective" "float fov" 1
+Sampler "sobol" "integer pixelsamples" 1
+Integrator "sppm" "integer photonsperiteration" 128 "integer maxdepth" {depth} "float radius" 0.8
+WorldBegin
+LightSource "spot" "point3 from" [0.5 0 0.5] "point3 to" [0.5 0 0]
+    "rgb I" [200 200 200] "float coneangle" 1 "float conedeltaangle" 0.1
+Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
+Shape "trianglemesh" "point3 P" [-0.25 -1 0  0.25 -1 0  0.25 1 0  -0.25 1 0] "integer indices" [0 1 2  0 2 3]
+Material "conductor" "rgb eta" [0 0 0] "rgb k" [3 3 3] "float roughness" 0
+Shape "trianglemesh" "point3 P" [0.25 -1 0  1 -1 0  1 1 0  0.25 1 0] "integer indices" [0 1 2 0 2 3]
+Shape "trianglemesh" "point3 P" [0.25 -1 1  1 -1 1  1 1 1  0.25 1 1] "integer indices" [0 2 1 0 3 2]
 '''
 
 
@@ -48,7 +66,26 @@ def decode_pfm(frame, width, height, *, allow_black=False):
     return data
 
 
-def check(exe, root):
+def check_deposits(exe, root, frame):
+    # An explicit photon budget and unchanged camera samples isolate the grid.
+    # A one-pixel crop maps every covered cell to the same hash bucket.
+    pixel = render(exe, root, 4, 1, 1, flags=('--pixel', '12,8'))
+    offset = ((15 - 8) * 24 + 12) * 12  # PFM starts at the bottom.
+    if pixel != frame[offset:offset + 12]:
+        raise ValueError('SPPM photon deposits changed when cropping to one pixel')
+
+    # Reject per-photon deduplication. The first hit (depth 0) is direct
+    # lighting. Depths 2 and 4 each contribute once to the same visible point.
+    def bounces(depth):
+        (root / 'scene.pbrt').write_text(MIRRORS.format(depth=depth), encoding='ascii')
+        return struct.unpack('<3f', render(exe, root, 4, 1, 1, allow_black=depth == 2))
+
+    direct, once, twice = map(bounces, (2, 3, 5))
+    if any(direct) or not all(math.isclose(2 * a, b, rel_tol=1e-4) for a, b in zip(once, twice)):
+        raise ValueError(f'SPPM repeated mirror bounces: {direct}, {once}, {twice}')
+
+
+def check(exe, root, *, legacy_grid=False):
     for photons, iterations, radius in [(8197, 12, 1), (1539, 4, 16)]:
         scene = SCENE.format(photons=photons, iterations=iterations, radius=radius)
         (root / 'scene.pbrt').write_text(scene, encoding='ascii')
@@ -68,15 +105,16 @@ def check(exe, root):
     count = 3 * 24 * 16
     mean = math.fsum(math.fsum(struct.unpack(f'<{count}f', render(exe, root, 1, seed=i)))
                      for i in range(4)) / (4 * count)
-    if not math.isclose(mean, 0.15981061, rel_tol=0.005):
+    if not math.isclose(mean, 0.15981061 if legacy_grid else 0.15904669, rel_tol=0.005):
         raise ValueError(f'v4 tilted-normal photon weight: {mean}')
 
-    # v4 hashes every covered cell with Hash(Point3i) % NextPrime(nPixels).
-    # There is no cell ID test in a bucket, so repeated entries count again.
-    # Small grids make the previous deduplication and hash-size changes visible.
-    for w, h, photons, radius, expected in [(2, 2, 1024, 1, 0.42607808),
-                                             (8, 6, 2048, 1, 0.35638289),
-                                             (8, 5, 2048, 0.04, 0.33177281)]:
+    # The first means come from testing every visible point once per photon
+    # intersection, without a grid. Keep the old collision counts explicit
+    # for ports that still accept every matching entry in a hash bucket.
+    for w, h, photons, radius, unique, legacy in [(2, 2, 1024, 1, 0.32649621, 0.42607808),
+                                                 (8, 6, 2048, 1, 0.34094847, 0.35638289),
+                                                 (8, 5, 2048, 0.04, 0.31106345, 0.33177281)]:
+        expected = legacy if legacy_grid else unique
         scene = SCENE.format(photons=photons, iterations=16, radius=radius)
         scene = scene.replace('xresolution" 24', f'xresolution" {w}')
         scene = scene.replace('yresolution" 16', f'yresolution" {h}')
@@ -92,15 +130,17 @@ def check(exe, root):
 
     # Explicit left-to-right order draws lobe before direction at photon bounces.
     # The bottom centre (PFM starts at the bottom) is sensitive to the indirect
-    # component. v4 and ports at 8 iterations give mean RGB 0.62877935 there.
+    # component.
     scene = SCENE.format(photons=1536, iterations=8, radius=1)
     src = root / 'scene.pbrt'
     src.write_text(scene, encoding='ascii')
     frame = render(exe, root, 1)
     tile = [v for y in range(4) for v in struct.unpack_from('<24f', frame, 12 * (24 * y + 8))]
     mean = sum(tile) / len(tile)
-    if not math.isclose(mean, 0.62877935, rel_tol=0.01):
+    if not math.isclose(mean, 0.62877935 if legacy_grid else 0.62621086, rel_tol=0.01):
         raise ValueError(f'Photon stream or pass wavelength mismatch: {mean}')
+    if not legacy_grid:
+        check_deposits(exe, root, frame)
 
     # The default budget is the cropped pixel count, not the full frame or
     # a minimum photon count. Verify the count matters on this scene too.
@@ -142,6 +182,12 @@ def check(exe, root):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('renderer', type=Path)
+    parser.add_argument('--legacy-grid', action='store_true',
+                        help='expect duplicate deposits in ports without the cell identity fix')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        check(Path(sys.argv[1]).resolve(), Path(directory))
-    print('PASS: SPPM FP32 repeatability, photon streams, crop budget and independent seeds')
+        check(args.renderer.resolve(strict=True), Path(directory), legacy_grid=args.legacy_grid)
+    mode = 'legacy grid' if args.legacy_grid else 'unique deposits per intersection'
+    print(f'PASS: SPPM {mode}, repeatability, photon streams, crop budget and independent seeds')

@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -128,6 +129,16 @@ def preview_replay(frame, exe, case):
     return saved, preview_pixels(result['packets'], *case.size)
 
 
+def check_photon_boundary(edge, wide, narrow):
+    # In one pass the two larger radii collect the same returned photons.
+    # Doubling the radius divides indirect radiance by four. The smaller
+    # radius excludes the patch and gives the camera contribution alone.
+    for channel, a, b, direct in zip('RGB', *(struct.unpack('<3f', frame)
+                                              for frame in (edge, wide, narrow))):
+        if not (a > direct and math.isclose(a - direct, 4 * (b - direct), rel_tol=2e-5)):
+            raise ValueError(f'{channel} at radius 1, 2 and 0.9999: {a}, {b}, {direct}')
+
+
 def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
     errors = []
     with TemporaryDirectory() as tmp:
@@ -204,7 +215,11 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
                     for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
-                        if case.contrast:
+                        if case.name.startswith('photon-grid/') and case.contrast:
+                            stage = f'{label} SPPM radius boundary'
+                            check_photon_boundary(image, frame(exe, scene=case.control),
+                                                  frame(exe, scene=case.contrast))
+                        elif case.contrast:
                             stage = f'{label} texel control'
                             check(stage, frame(exe, scene=case.control), image)
                             stage = f'{label} texel contrast'
@@ -263,7 +278,7 @@ def main():
         elif args.mode == 'ties':
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
-            bank = (c for c in bank if c.contrast)
+            bank = (c for c in bank if c.contrast and not c.name.startswith('photon-grid/'))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')))
         elif args.mode == 'seeds':

@@ -102,16 +102,9 @@ public class ShapesTests
         Assert.Equal(5.206593f, hit.Value.tHit);
         Assert.Equal(new Point3f(-.378544688f, .69822824f, -.0958190113f), hit.Value.pObj);
         var si = sphere.InteractionFromIntersection(hit.Value, -ray.d, 0);
-        // v4 uses the native acosf(-1) in dpdv. macOS ARM64 rounds it
-        // one ULP below float pi. Select the exact v4 result for that angle.
-        float zMin = -1f;
-        float theta = MathF.Acos(System.Threading.Volatile.Read(ref zMin));
-        bool lower = theta == MathF.BitDecrement(MathF.PI);
-        Assert.True(lower || theta == MathF.PI);
-        Normal3f expected = lower
-            ? new Normal3f(-.47318086f, .87278533f, -.119773775f)
-            : new Normal3f(-.47318089f, .87278527f, -.119773768f);
-        Assert.Equal(expected, si.shading.n);
+        // v4's portable acos(-1) rounds to float pi on every CPU.
+        Assert.Equal(MathF.PI, CpuMath.Acos(-1f));
+        Assert.Equal(new Normal3f(-.47318089f, .87278527f, -.119773768f), si.shading.n);
     }
 #endif
 

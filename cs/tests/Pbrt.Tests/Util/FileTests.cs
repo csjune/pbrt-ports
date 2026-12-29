@@ -104,9 +104,18 @@ public class FileTests
         try
         {
             SetSearchDirectory(scene);
-            // (Compared as full paths: on Windows, the directory separators
-            // in the results are backslashes.)
-            Assert.Equal(Path.GetFullPath(Path.Combine(dir, "tex-a.png")), ResolveFilename("tex-a.png"));
+            // POSIX realpath resolves links in parent directories too, such
+            // as /var in the macOS temporary directory. Windows keeps them.
+            static string SearchPath(DirectoryInfo directory)
+            {
+                if (OperatingSystem.IsWindows() || directory.Parent is not { } parent)
+                    return directory.FullName;
+                if (directory.ResolveLinkTarget(returnFinalTarget: true) is DirectoryInfo target)
+                    return SearchPath(target);
+                return Path.Combine(SearchPath(parent), directory.Name);
+            }
+            string expected = Path.Combine(SearchPath(new DirectoryInfo(dir)), "tex-a.png");
+            Assert.Equal(expected, ResolveFilename("tex-a.png"));
             Assert.Equal("missing.png", ResolveFilename("missing.png"));
             Assert.Equal("", ResolveFilename(""));
             Assert.Equal(scene, ResolveFilename(scene));

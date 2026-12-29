@@ -50,6 +50,23 @@ public class RGBColorSpaceTests
 #endif
 
     [Fact]
+    public void NeutralEndpointsMatchScalarAndSampledSpectra()
+    {
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        foreach (Float gray in (Float[])[0, -0.0f, 1])
+        {
+            var polynomial = RGBColorSpace.sRGB.ToRGBCoeffs(new RGB(gray, gray, gray));
+            Assert.Equal(gray == 0 ? Float.NegativeInfinity : Float.PositiveInfinity, polynomial.C2);
+            var sample = polynomial.Sample(lambda);
+            for (int i = 0; i < 4; ++i)
+            {
+                Assert.Equal(gray, polynomial.Evaluate(lambda[i]));
+                Assert.Equal(gray, sample[i]);
+            }
+        }
+    }
+
+    [Fact]
     public void NeutralSampleMatchesScalarSigmoid()
     {
         var polynomial = RGBColorSpace.sRGB.ToRGBCoeffs(new RGB(.25f, .25f, .25f));

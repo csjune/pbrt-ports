@@ -133,7 +133,7 @@ public abstract partial class Integrator
         // interaction, which is the same as Interaction's.)
         Ray ray = p0.SpawnRayTo(p1);
         SampledSpectrum Tr = new(1f), inv_w = new(1f);
-        if (LengthSquared(ray.d) == 0)
+        if (ray.d == default)
             return Tr;
 
         while (true)
@@ -387,6 +387,15 @@ public abstract class RayIntegrator(Camera camera, Sampler sampler, Primitive? a
                                         ref NanoVDBFastAccessor nvdbAcc) =>
         Li(ray, ref lambda, sampler, initializeVisibleSurface, ref visibleSurface);
 
+    // A rejected lens sample still counts towards the BDPT strategy films.
+    // Ordinary ray integrators only evaluate radiance when a ray exists.
+    internal virtual SampledSpectrum EvaluateCameraSample(
+        Point2i pPixel, in CameraSample sample, bool hasRay, in CameraRayDifferential cr,
+        ref SampledWavelengths lambda, Sampler sampler, bool initializeVisibleSurface,
+        ref VisibleSurface visibleSurface, ref NanoVDBFastAccessor nvdbAcc) =>
+        hasRay ? Li(cr.ray, ref lambda, sampler, initializeVisibleSurface, ref visibleSurface, ref nvdbAcc)
+               : default;
+
     // RayIntegrator Method Definitions
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public sealed override void EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler sampler)
@@ -430,7 +439,8 @@ public abstract class RayIntegrator(Camera camera, Sampler sampler, Primitive? a
 
             nCameraRays.Inc();
             // Evaluate radiance along camera ray
-            L = cr.weight * Li(cr.ray, ref lambda, sampler, initializeVisibleSurface, ref visibleSurface, ref nvdbAcc);
+            L = cr.weight * EvaluateCameraSample(pPixel, in cameraSample, true, in cr, ref lambda,
+                                                 sampler, initializeVisibleSurface, ref visibleSurface, ref nvdbAcc);
 
             // Issue warning if unexpected radiance value is returned
             if (L.HasNaNs())
@@ -446,6 +456,9 @@ public abstract class RayIntegrator(Camera camera, Sampler sampler, Primitive? a
                 L = new SampledSpectrum(0f);
             }
         }
+        else
+            EvaluateCameraSample(pPixel, in cameraSample, false, in cr, ref lambda, sampler,
+                                 false, ref visibleSurface, ref nvdbAcc);
         // Add camera ray's contribution to image
         if (initializeVisibleSurface)
             film.AddSample(pPixel, L, lambda, in visibleSurface, cameraSample.filterWeight);
@@ -666,11 +679,40 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
 
     public override void EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler sampler)
     {
+        // Infinite lights have no area endpoint. Sample the unscattered sky
+        // on the film, then restart the original emission dimensions.
+        Film film = camera.GetFilm();
+        if (infiniteLights.Count != 0)
+        {
+            Float uSky = sampler.Get1D();
+            SampledWavelengths skyLambda = film.SampleWavelengths(Options.disableWavelengthJitter ? 0.5f : uSky);
+            CameraSample sample = GetCameraSample(sampler, pPixel, film.GetFilter());
+            SampledSpectrum sky = default;
+            if (camera.TryGenerateRay(in sample, ref skyLambda, out CameraRay cr))
+            {
+                RayDifferential skyRay = new(cr.ray);
+                while (true)
+                {
+                    if (!TryIntersect(skyRay, Infinity, out ShapeIntersection hit))
+                    {
+                        foreach (Light source in infiniteLights)
+                            sky += cr.weight * source.Le(skyRay, skyLambda);
+                        break;
+                    }
+                    if (hit.intr.material != null)
+                        break;
+                    hit.intr.SkipIntersection(ref skyRay, hit.tHit);
+                }
+            }
+            film.AddSample(pPixel, sky, skyLambda, in VisibleSurface.Empty, sample.filterWeight);
+            sampler.StartPixelSample(pPixel, sampleIndex);
+        }
+
         // Sample wavelengths for the ray
         Float lu = sampler.Get1D();
         if (Options.disableWavelengthJitter)
             lu = 0.5f;
-        SampledWavelengths lambda = camera.GetFilm().SampleWavelengths(lu);
+        SampledWavelengths lambda = film.SampleWavelengths(lu);
 
         // Sample light to start light path
         Float ul = sampler.Get1D();
@@ -687,23 +729,19 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
         if (leso is not LightLeSample les || les.pdfPos == 0 || les.pdfDir == 0 || !les.L)
             return;
 
-        // Add contribution of directly visible light source
-        if (les.intr is Interaction lintr)
+        Float splatScale = Bdpt.CameraSplatScale(film, film.PixelBounds().Area());
+        // SampleLe chose a point on the emitter. Use that area density
+        // even if SampleLi would use a different distribution at the lens.
+        if (les.intr is Interaction lintr && light.Type() == LightType.Area)
         {
             CameraWiSample? cso = camera.SampleWi(lintr, sampler.Get2D(), ref lambda);
             if (cso is CameraWiSample cs && cs.pdf != 0)
             {
-                if (light.PDF_Li(cs.pLens, -cs.wi) is Float pdf && pdf > 0)
+                SampledSpectrum Le = light.L(lintr.p(), lintr.n, lintr.uv, cs.wi, lambda);
+                if (Le.IsNonZero() && Unoccluded(cs.pRef, cs.pLens))
                 {
-                    // Add light's emitted radiance if nonzero and light is visible
-                    SampledSpectrum Le = light.L(lintr.p(), lintr.n, lintr.uv, cs.wi, lambda);
-                    if (Le.IsNonZero() && Unoccluded(cs.pRef, cs.pLens))
-                    {
-                        // Compute visible light's path contribution and add to film
-                        SampledSpectrum L = Le * DistanceSquared(cs.pRef.p(), cs.pLens.p()) * cs.Wi /
-                                            (p_l * pdf * cs.pdf);
-                        camera.GetFilm().AddSplat(cs.pRaster, L, lambda);
-                    }
+                    SampledSpectrum L = Le * AbsDot(lintr.n, cs.wi) * cs.Wi / (p_l * les.pdfPos * cs.pdf);
+                    film.AddSplat(cs.pRaster, L * splatScale, lambda);
                 }
             }
         }
@@ -722,6 +760,11 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
             ref SurfaceInteraction isect = ref s.intr;
 
             // Get BSDF and skip over medium boundaries
+            if (isect.material == null)
+            {
+                isect.SkipIntersection(ref ray, s.tHit);
+                continue;
+            }
             BSDF bsdf = isect.GetBSDF(ray, ref lambda, camera, sampler, forceDifferentials: false,
                                       out bool diffsComputed);
             if (!bsdf)
@@ -744,7 +787,7 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
                                     Bdpt.CorrectShadingNormal(in isect, isect.wo, cs.wi, TransportMode.Importance) *
                                     cs.Wi / cs.pdf;
                 if (L.IsNonZero() && Unoccluded(cs.pRef, cs.pLens))
-                    camera.GetFilm().AddSplat(cs.pRaster, L, lambda);
+                    film.AddSplat(cs.pRaster, L * splatScale, lambda);
             }
 
             // Sample BSDF and update light path state
@@ -766,8 +809,6 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
     public static LightPathIntegrator Create(ParameterDictionary parameters, Camera camera, Sampler sampler,
                                              Primitive? aggregate, List<Light> lights, FileLoc? loc)
     {
-        if (camera is not PerspectiveCamera)
-            ErrorExit("Only the \"perspective\" camera is currently supported with the \"lightpath\" integrator.");
         int maxDepth = parameters.GetOneInt("maxdepth", 5);
         return new LightPathIntegrator(maxDepth, camera, sampler, aggregate, lights);
     }
@@ -1254,12 +1295,12 @@ public sealed class VolPathIntegrator : RayIntegrator
                 // Sample the participating medium (achromatic NanoVDB fast path or generic SampleT_maj)
                 if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
                 {
-                    Float ruAvg = r_u.Average();
-                    Float invRuAvg = (ruAvg > 0 && IsFinite(ruAvg)) ? (1 / ruAvg) : 0;
                     MediumTrackingResult tr = nvdb.DeltaTrackAchromatic(
-                        ray, tMax, uDist, ref rng, ref nvdbAcc, lambda,
-                        depth < maxDepth, beta, invRuAvg, ref L,
-                        out _, out Point3f pScat, out Float rlScale, out HGPhaseFunction scatterPhase);
+                        ray, tMax, uDist, ref rng, ref nvdbAcc, lambda, wavefront: false,
+                        depth < maxDepth, beta, r_u, ref r_l, ref L,
+                        out _, out Point3f pScat, out long interactions);
+                    volumeInteractions.Add(interactions);
+                    HGPhaseFunction scatterPhase = nvdb.Phase;
                     if (tr == MediumTrackingResult.Absorbed || !beta || !r_u)
                         return L;
                     if (tr == MediumTrackingResult.Scattered)
@@ -1282,7 +1323,6 @@ public sealed class VolPathIntegrator : RayIntegrator
                         anyNonSpecularBounces = true;
                         continue;
                     }
-                    r_l *= rlScale;
                 }
                 else
                 {
@@ -1474,8 +1514,7 @@ public sealed class VolPathIntegrator : RayIntegrator
                 Float pdf = interactionSampler.SampleProbability() * bssrdfSample.pdf[0];
                 beta *= bssrdfSample.Sp / pdf;
                 r_u *= bssrdfSample.pdf / bssrdfSample.pdf[0];
-                SurfaceInteraction pi = (SurfaceInteraction)ssi;
-                pi.wo = bssrdfSample.wo;
+                SurfaceInteraction pi = SubsurfaceExit(ssi, bssrdfSample.wo, ray.time);
                 prevIntrContext = new LightSampleContext(pi);
                 // Possibly regularize subsurface BSDF
                 BSDF Sw = bssrdfSample.Sw;
@@ -1944,6 +1983,16 @@ public sealed class VolPathIntegrator : RayIntegrator
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    // The compact probe interaction has no shutter time. Restore it before
+    // spawning either a shadow ray or an indirect ray from the exit point.
+    internal static SurfaceInteraction SubsurfaceExit(in SubsurfaceInteraction ssi, Vector3f wo, Float time)
+    {
+        SurfaceInteraction pi = (SurfaceInteraction)ssi;
+        pi.time = time;
+        pi.wo = wo;
+        return pi;
+    }
+
     private bool HandleSubsurfaceNoMedia(ref SurfaceInteraction isect, ref RayDifferential ray,
                                          ref SampledWavelengths lambda, Sampler sampler,
                                          ref SampledSpectrum L, ref SampledSpectrum beta,
@@ -2001,8 +2050,7 @@ public sealed class VolPathIntegrator : RayIntegrator
         Float pdf = interactionSampler.SampleProbability() * bssrdfSample.pdf[0];
         beta *= bssrdfSample.Sp / pdf;
         r_u *= bssrdfSample.pdf / bssrdfSample.pdf[0];
-        SurfaceInteraction pi = (SurfaceInteraction)ssi;
-        pi.wo = bssrdfSample.wo;
+        SurfaceInteraction pi = SubsurfaceExit(ssi, bssrdfSample.wo, ray.time);
         prevIntrContext = new LightSampleContext(pi);
         BSDF Sw = bssrdfSample.Sw;
         anyNonSpecularBounces = true;

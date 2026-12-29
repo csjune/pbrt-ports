@@ -5,6 +5,8 @@
 // C# port of src/pbrt/util/math_test.cpp
 // TODO: SquareMatrix * vector tests once vecmath is ported.
 
+using BigInteger = System.Numerics.BigInteger;
+
 namespace Pbrt.Tests;
 
 public class MathTests
@@ -317,10 +319,37 @@ public class MathTests
         }
     }
 
-    // The next two expect a higher-precision option to verify with.
-    [Fact(Skip = DoubleMode.NeedsHigherPrecision)]
+    // All generated factors have magnitude in [1e-10, 1e10]. The smallest
+    // is above 2^-34, so scaling by 2^(34+52) converts every input to an
+    // exact integer. Accumulate products exactly and round the sum once.
+    private static Float ExactDotProduct(params ReadOnlySpan<Float> terms)
+    {
+        const int scale = 86;
+        BigInteger sum = 0;
+        for (int i = 0; i < terms.Length; i += 2)
+            sum += (BigInteger)Math.ScaleB(terms[i], scale) * (BigInteger)Math.ScaleB(terms[i + 1], scale);
+
+        const int precision = sizeof(Float) == sizeof(double) ? 53 : 24;
+        BigInteger magnitude = BigInteger.Abs(sum);
+        int shift = Math.Max(0, (int)magnitude.GetBitLength() - precision);
+        BigInteger kept = magnitude >> shift;
+        if (shift > 0)
+        {
+            BigInteger remainder = magnitude - (kept << shift);
+            BigInteger half = BigInteger.One << (shift - 1);
+            if (remainder > half || (remainder == half && !kept.IsEven))
+                ++kept;
+        }
+        return (Float)Math.ScaleB(sum.Sign * (double)kept, shift - 2 * scale);
+    }
+
+    [Fact]
     public void DifferenceOfProducts()
     {
+        // 1 - (1 + u)(1 - u) = u^2, lost if the second product is rounded first.
+        Float u = 2 * MachineEpsilon;
+        Assert.Equal(u * u, Util.DifferenceOfProducts(1, 1, 1 + u, 1 - u));
+
         for (int i = 0; i < 100000; ++i)
         {
             RNG rng = new((ulong)i);
@@ -330,20 +359,24 @@ public class MathTests
                 return FMath.Pow(10, logu);
             }
             Float a = r(), b = r(), c = r(), d = r();
-            Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+            Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
             b *= sign;
             c *= sign;
             Float dp = Util.DifferenceOfProducts(a, b, c, d);
-            Float dp2 = (Float)FMA((double)a, (double)b, -(double)c * (double)d);
+            Float dp2 = ExactDotProduct(a, b, -c, d);
             Float err = FMath.Abs(dp - dp2);
             Float ulp = NextFloatUp(FMath.Abs(dp2)) - FMath.Abs(dp2);
             Assert.True(err < 2 * ulp);
         }
     }
 
-    [Fact(Skip = DoubleMode.NeedsHigherPrecision)]
+    [Fact]
     public void SumOfProducts()
     {
+        // 1 - (1 + u)(1 - u) = u^2, lost if the second product is rounded first.
+        Float u = 2 * MachineEpsilon;
+        Assert.Equal(u * u, Util.SumOfProducts(1, 1, 1 + u, u - 1));
+
         for (int i = 0; i < 100000; ++i)
         {
             RNG rng = new((ulong)i);
@@ -354,11 +387,11 @@ public class MathTests
             }
             // Make sure mixed signs...
             Float a = r(), b = r(), c = r(), d = -r();
-            Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+            Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
             b *= sign;
             c *= sign;
             Float sp = Util.SumOfProducts(a, b, c, d);
-            Float sp2 = (Float)FMA((double)a, (double)b, (double)c * (double)d);
+            Float sp2 = ExactDotProduct(a, b, c, d);
             Float err = FMath.Abs(sp - sp2);
             Float ulp = NextFloatUp(FMath.Abs(sp2)) - FMath.Abs(sp2);
             Assert.True(err < 2 * ulp);
@@ -487,9 +520,13 @@ public class MathTests
         }
     }
 
-    [Fact(Skip = DoubleMode.NeedsHigherPrecision)]
+    [Fact]
     public void InnerProduct()
     {
+        // 1 - (1 + u)(1 - u) = u^2, lost if the second product is rounded first.
+        Float u = 2 * MachineEpsilon;
+        Assert.Equal(u * u, Util.InnerProduct(1, 1, 1 + u, u - 1));
+
         for (int i = 0; i < 100000; ++i)
         {
             RNG rng = new((ulong)i);
@@ -504,8 +541,7 @@ public class MathTests
             Float[] a = [r(), r(), r(), r()];
             Float[] b = [r(), r(), r(), r()];
             Float ab = Util.InnerProduct(a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]);
-            Float dab = (Float)((double)a[0] * b[0] + (double)a[1] * b[1] +
-                                (double)a[2] * b[2] + (double)a[3] * b[3]);
+            Float dab = ExactDotProduct(a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]);
             Assert.Equal(dab, ab);
         }
     }
@@ -770,8 +806,8 @@ public class IntervalTests
 
     private static void ExpectInRange(double v, Interval i, string? msg = null)
     {
-        Assert.True(v >= i.LowerBound, msg ?? $"{v} < {i}");
-        Assert.True(v <= i.UpperBound, msg ?? $"{v} > {i}");
+        if (!(v >= i.LowerBound && v <= i.UpperBound))
+            Assert.Fail($"{msg} {v} outside {i}");
     }
 
     [Fact]
@@ -798,45 +834,53 @@ public class IntervalTests
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Add()
     {
+        Assert.True((new Interval(1) + new Interval(MachineEpsilon / 2)).UpperBound > 1);
+
         for (int trial = 0; trial < kFloatIntervalIters; ++trial)
         {
             RNG rng = new((ulong)trial);
             Interval ef0 = GetFloat(ref rng), ef1 = GetFloat(ref rng);
             double p0 = GetPrecise(ef0, ref rng), p1 = GetPrecise(ef1, ref rng);
-            ExpectInRange((float)(p0 + p1), ef0 + ef1);
+            ExpectInRange(p0 + p1, ef0 + ef1);
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Sub()
     {
+        Assert.True((new Interval(1) - new Interval(MachineEpsilon / 2)).LowerBound < 1);
+
         for (int trial = 0; trial < kFloatIntervalIters; ++trial)
         {
             RNG rng = new((ulong)trial);
             Interval ef0 = GetFloat(ref rng), ef1 = GetFloat(ref rng);
             double p0 = GetPrecise(ef0, ref rng), p1 = GetPrecise(ef1, ref rng);
-            ExpectInRange((float)(p0 - p1), ef0 - ef1);
+            ExpectInRange(p0 - p1, ef0 - ef1);
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Mul()
     {
+        Assert.True((new Interval(1 + 2 * MachineEpsilon) * new Interval(1 - 2 * MachineEpsilon)).LowerBound < 1);
+
         for (int trial = 0; trial < kFloatIntervalIters; ++trial)
         {
             RNG rng = new((ulong)trial);
             Interval ef0 = GetFloat(ref rng), ef1 = GetFloat(ref rng);
             double p0 = GetPrecise(ef0, ref rng), p1 = GetPrecise(ef1, ref rng);
-            ExpectInRange((float)(p0 * p1), ef0 * ef1);
+            ExpectInRange(p0 * p1, ef0 * ef1);
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Div()
     {
+        Assert.True((new Interval(1) / new Interval(10)).LowerBound < (Float)0.1);
+
         for (int trial = 0; trial < kFloatIntervalIters; ++trial)
         {
             RNG rng = new((ulong)trial);
@@ -847,14 +891,17 @@ public class IntervalTests
             if (ef1.LowerBound * ef1.UpperBound < 0)
                 continue;
 
-            ExpectInRange((float)(p0 / p1), ef0 / ef1);
+            ExpectInRange(p0 / p1, ef0 / ef1);
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void FMA()
     {
+        Assert.True(Util.FMA(new Interval(1), new Interval(1), new Interval(MachineEpsilon / 2)).UpperBound > 1);
+
         int nTrials = 10000, nIters = 400;
+        int compared = 0, tighter = 0;
         for (int i = 0; i < nTrials; ++i)
         {
             RNG rng = new((ulong)i);
@@ -873,14 +920,18 @@ public class IntervalTests
                 double pa = GetPrecise(a, ref rng);
                 double pb = GetPrecise(b, ref rng);
                 double pc = GetPrecise(c, ref rng);
-                float preciseResult = (float)Util.FMA(pa, pb, pc);
+                double preciseResult = Math.FusedMultiplyAdd(pa, pb, pc);
                 ExpectInRange(preciseResult, v);
 
                 Interval vp = a * b + c;
-                Assert.True(v.LowerBound >= vp.LowerBound, $"{v} vs {vp}");
-                Assert.True(v.UpperBound <= vp.UpperBound, $"{v} vs {vp}");
+                if (!(v.LowerBound >= vp.LowerBound && v.UpperBound <= vp.UpperBound))
+                    Assert.Fail($"{v} vs {vp}");
+                ++compared;
+                if (v.LowerBound > vp.LowerBound || v.UpperBound < vp.UpperBound)
+                    ++tighter;
             }
         }
+        Assert.True(tighter > 0.85 * compared, $"{tighter} of {compared} FMA bounds were tighter");
     }
 
     [Fact]
@@ -921,7 +972,7 @@ public class IntervalTests
             Interval c = Util.Abs(GetFloat(ref rng));
             Interval d = Util.Abs(GetFloat(ref rng));
 
-            Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+            Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
             b *= sign;
             c *= sign;
 
@@ -950,7 +1001,7 @@ public class IntervalTests
             Interval c = Util.Abs(GetFloat(ref rng));
             Interval d = -Util.Abs(GetFloat(ref rng));
 
-            Float sign = rng.Uniform<Float>() < -0.5 ? -1 : 1;
+            Float sign = rng.Uniform<Float>() < 0.5 ? -1 : 1;
             b *= sign;
             c *= sign;
 

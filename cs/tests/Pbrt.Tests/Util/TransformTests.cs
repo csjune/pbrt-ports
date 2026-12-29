@@ -10,6 +10,24 @@ namespace Pbrt.Tests;
 public class TransformTests
 {
     [Fact]
+    public void IdentityPreservesTheSignOfZeroProducts()
+    {
+        Transform t = new();
+        foreach (Float z in (Float[])[-1, 1])
+        {
+            // With three negative products the sum is -0. Adding +0 instead
+            // gives +0, which changes the sign of a reciprocal ray direction.
+            Vector3f v = new(-0.0f, -0.0f, z);
+            Normal3f n = new(-0.0f, -0.0f, z);
+            foreach (Float x in new[] { t.Apply(v).x, t.ApplyInverse(v).x, t.Apply(n).x, t.ApplyInverse(n).x })
+            {
+                Assert.Equal(0, x);
+                Assert.Equal(z < 0, Float.IsNegative(x));
+            }
+        }
+    }
+
+    [Fact]
     public void PointTransformAddsTranslationAfterTheThreeProducts()
     {
         Transform t = new(new Float[,] {

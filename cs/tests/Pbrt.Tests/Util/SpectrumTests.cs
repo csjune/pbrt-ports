@@ -161,9 +161,80 @@ public class SpectrumTests
     [Fact]
     public void AverageAccumulatesInWavelengthOrder()
     {
-        Float big = Float.ScaleB(1, 24);
+        Float big = Float.ScaleB(1, sizeof(Float) == 4 ? 24 : 53);
         SampledSpectrum s = new([big, 1, 1, 1]);
-        Assert.Equal((((big + 1) + 1) + 1) / 4, s.Average());
+        Assert.Equal(big / 4, s.Average());
+    }
+
+    [Fact]
+    public void DenseWavelengthBounds()
+    {
+        var spectrum = DenselySampledSpectrum.SampleFunction(w => w, 360, 830);
+        void Check(Float wavelength, Float expected)
+        {
+            var packet = SampledWavelengths.SampleUniform(0);
+            packet[0] = wavelength;
+            Assert.Equal(expected, spectrum.Evaluate(wavelength));
+            SampledSpectrum values = spectrum.Sample(packet);
+            Assert.Equal(expected, values[0]);
+            for (int i = 1; i < NSpectrumSamples; ++i)
+                Assert.Equal(spectrum.Evaluate(packet[i]), values[i]);
+        }
+        Check(NextFloatDown((Float)359.5), 0);
+        Check(359.5f, 360);
+        Check(NextFloatDown((Float)830.5), 830);
+        Check(830.5f, 0);
+        Check(Float.ScaleB(1, 32) + 512, 0);
+        Check(Float.ScaleB(1, 63), 0);
+        Check(Float.PositiveInfinity, 0);
+        Check(Float.NaN, 0);
+
+        // A mixed packet uses the same ties-away rounding as scalar lookup.
+        var aroundZero = DenselySampledSpectrum.SampleFunction(w => 3 + w, -2, 2);
+        SampledWavelengths signed = default;
+        signed[0] = -1.5f;
+        signed[1] = -.5f;
+        signed[2] = .5f;
+        signed[3] = 1.5f;
+        Assert.Equal(new SampledSpectrum([1, 2, 4, 5]), aroundZero.Sample(signed));
+        Assert.Equal(0, aroundZero.Evaluate(Float.NaN));
+    }
+
+    [Fact]
+    public void SampledXYZAndSensorUseTheirReferenceProductOrder()
+    {
+        SampledSpectrum s = new([.011f, .337f, 1.4f, .072f]);
+        const Float ratio = 1.125f;
+        PixelSensor sensor = new(RGBColorSpace.sRGB, null, ratio);
+        foreach (Float u in new Float[] { .109f, .35f, .819f })
+        {
+            var lambda = SampledWavelengths.SampleVisible(u);
+            foreach (bool terminate in new[] { false, true })
+            {
+                if (terminate)
+                    lambda.TerminateSecondary();
+                XYZ xyz = s.ToXYZ(lambda);
+                RGB rgb = sensor.ToSensorRGB(s, lambda);
+                Assert.Equal(xyz.Y, s.y(lambda));
+                int c = 0;
+                foreach (var curve in new[] { Spectra.X(), Spectra.Y(), Spectra.Z() })
+                {
+                    Float sum = 0, response = 0;
+                    for (int i = 0; i < NSpectrumSamples; ++i)
+                    {
+                        Float pdf = lambda.PDF()[i];
+                        if (pdf == 0)
+                            continue;
+                        Float weight = curve.Evaluate(lambda[i]);
+                        sum += weight * s[i] / pdf;
+                        response += weight * (s[i] / pdf);
+                    }
+                    Assert.Equal(sum / NSpectrumSamples / CIE_Y_integral, xyz[c]);
+                    Assert.Equal(ratio * (response / NSpectrumSamples), rgb[c]);
+                    ++c;
+                }
+            }
+        }
     }
 
     [Fact]
@@ -357,7 +428,7 @@ public class SpectrumTests
                 float expected = FastExp(xs[lane]);
                 Assert.Equal(BitConverter.SingleToInt32Bits(expected),
                              BitConverter.SingleToInt32Bits(simd.GetElement(lane)));
-                Assert.Equal((Float)expected, spec[lane]);
+                Assert.Equal(CpuMath.Exp((Float)xs[lane]), spec[lane]);
             }
         }
 
@@ -398,8 +469,8 @@ public class SpectrumTests
         SampledSpectrum nanSpec = FastExp(new SampledSpectrum([0, Float.NaN, -1, 1]));
         Assert.Equal((Float)1, nanSpec[0]);
         Assert.True(IsNaN(nanSpec[1]));
-        Assert.Equal((Float)FastExp(-1f), nanSpec[2]);
-        Assert.Equal((Float)FastExp(1f), nanSpec[3]);
+        Assert.Equal(CpuMath.Exp((Float)(-1)), nanSpec[2]);
+        Assert.Equal(CpuMath.Exp((Float)1), nanSpec[3]);
 #endif
 
         // Infinite-distance transmittance case (especially critical in PBRT_FLOAT_AS_DOUBLE where
@@ -418,8 +489,8 @@ public class SpectrumTests
         SampledSpectrum tinyNeg = FastExp(new SampledSpectrum([-double.Epsilon, -1e-300, -1e-45, -1e-40]));
         Assert.Equal(1.0, tinyNeg[0]);
         Assert.Equal(1.0, tinyNeg[1]);
-        Assert.Equal((double)FastExp((float)-1e-45), tinyNeg[2]);
-        Assert.Equal((double)FastExp((float)-1e-40), tinyNeg[3]);
+        Assert.Equal((double)CpuMath.Exp(-1e-45), tinyNeg[2]);
+        Assert.Equal((double)CpuMath.Exp(-1e-40), tinyNeg[3]);
 
         SampledSpectrum hugeNeg = FastExp(new SampledSpectrum(
             [-1e40, -double.MaxValue * 1e-300, -double.MaxValue * 1e-10, double.NegativeInfinity]));

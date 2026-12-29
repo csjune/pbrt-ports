@@ -173,7 +173,7 @@ public class MediaTests
     [Fact]
     public void NanoVDBDiskEqualAreaTransformAndTriangleParity()
     {
-        // 1. Disk.BasicIntersect must match v4 FMA hit point (pHit = FMA(t, di, oi)).
+        // 1. The reference rounds the product before translating the disk hit.
         Transform id = new();
         Disk disk = new(id, id, false, 0f, 1000f, 0f, 360f);
         Ray diskRay = new(new Point3f(0f, 170f, 50f),
@@ -183,19 +183,19 @@ public class MediaTests
         QuadricIntersection? di = disk.BasicIntersect(diskRay, Float.PositiveInfinity);
         Assert.True(di.HasValue);
         Assert.Equal(0x42f69e90u, BitConverter.SingleToUInt32Bits(di.Value.tHit));
-        Assert.Equal(0x4270f1d5u, BitConverter.SingleToUInt32Bits(di.Value.pObj.y));
+        Assert.Equal(0x4270f1d4u, BitConverter.SingleToUInt32Bits(di.Value.pObj.y));
         SurfaceInteraction dsi = disk.InteractionFromIntersection(di.Value, -diskRay.d, 0f);
-        Assert.Equal(0xc3bd3ccdu, BitConverter.SingleToUInt32Bits(dsi.dpdu.x));
+        Assert.Equal(0xc3bd3cccu, BitConverter.SingleToUInt32Bits(dsi.dpdu.x));
 
-        // 2. EqualAreaSquareToSphere must match v4 FMA(-r, r, 1) and FMA(-r, r, 2).
+        // 2. The reference rounds the square before subtracting it from 1 or 2.
         Vector3f ea0 = EqualAreaSquareToSphere(new Point2f(BitConverter.UInt32BitsToSingle(0x3b808000u),
                                                            BitConverter.UInt32BitsToSingle(0x3f101000u)));
         Assert.Equal(0xbf799e9fu, BitConverter.SingleToUInt32Bits(ea0.x));
         Assert.Equal(0x3c5f1292u, BitConverter.SingleToUInt32Bits(ea0.y));
-        Assert.Equal(0xbe62c3d2u, BitConverter.SingleToUInt32Bits(ea0.z));
+        Assert.Equal(0xbe62c3d0u, BitConverter.SingleToUInt32Bits(ea0.z));
         Vector3f ea1 = EqualAreaSquareToSphere(new Point2f(BitConverter.UInt32BitsToSingle(0x3effb535u),
                                                            BitConverter.UInt32BitsToSingle(0x3f0faf57u)));
-        Assert.Equal(0x3f7c1585u, BitConverter.SingleToUInt32Bits(ea1.z));
+        Assert.Equal(0x3f7c1584u, BitConverter.SingleToUInt32Bits(ea1.z));
 
         // 3. Transform.Apply(Vector3f) and ApplyInverse(Vector3f) must match v4 separately rounded products.
         Transform rot = RotateX(10f);
@@ -249,14 +249,14 @@ public class MediaTests
             RemoveFile(fn);
         }
 
-        // 6. Infinite-light SampleLi must fuse FMA(wi, 2 * sceneRadius, ctx.p()).
+        // 6. The reference rounds wi * (2 * sceneRadius) before adding ctx.p().
         UniformInfiniteLight uinf = new(id, new ConstantSpectrum(1f), 1f);
         uinf.Preprocess(new Bounds3f(new Point3f(-1000.5f, 0f, 0f), new Point3f(1000.5f, 0f, 0f)));
         LightLiSample? uls = uinf.SampleLi(
             new LightSampleContext(new Point3fi(new Point3f(3f / 16384f, 0f, 0f)), default, default),
             new Point2f(0.25f, 0.125f), lambda, false);
         Assert.True(uls.HasValue);
-        Assert.Equal(0x44992b6fu, BitConverter.SingleToUInt32Bits(uls.Value.pLight.p().x));
+        Assert.Equal(0x44992b70u, BitConverter.SingleToUInt32Bits(uls.Value.pLight.p().x));
     }
 #endif
 

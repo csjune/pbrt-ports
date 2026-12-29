@@ -80,17 +80,27 @@ internal static class Png
     // lodepng::decode(): decodes to _outType_ (Grey, RGB or RGBA) with
     // _outBits_ (8 or 16) bits per sample.
     public static byte[] Decode(ReadOnlySpan<byte> data, PngColorType outType, int outBits) =>
-        DecodeCore(data, outType, outBits, rentOutput: false, out _);
+        DecodeCore(data, Inspect(data), outType, outBits, texture: false, rentOutput: false, out _);
 
-    internal static byte[] DecodePooled(ReadOnlySpan<byte> data, PngColorType outType, int outBits, out int length) =>
-        DecodeCore(data, outType, outBits, rentOutput: true, out length);
+    // The 16-bit buffer is rented until the samples are converted to half.
+    // Eight-bit storage is transferred directly to the image.
+    internal static byte[] DecodeImage(ReadOnlySpan<byte> data, Info info, bool texture, out int channels)
+    {
+        PngColorType output = info.ColorType switch
+        {
+            PngColorType.Grey or PngColorType.GreyAlpha => PngColorType.Grey,
+            PngColorType.RGBA => PngColorType.RGBA,
+            _ => PngColorType.RGB
+        };
+        return DecodeCore(data, info, output, Math.Max(8, info.BitDepth), texture,
+                          rentOutput: info.BitDepth == 16, out channels);
+    }
 
-    private static unsafe byte[] DecodeCore(ReadOnlySpan<byte> data, PngColorType outType, int outBits,
-                                            bool rentOutput, out int outLength)
+    private static unsafe byte[] DecodeCore(ReadOnlySpan<byte> data, Info info, PngColorType outType,
+                                             int outBits, bool texture, bool rentOutput, out int channels)
     {
         CHECK(outType is PngColorType.Grey or PngColorType.RGB or PngColorType.RGBA);
         CHECK(outBits is 8 or 16);
-        Info info = Inspect(data);
 
         // Scan and validate chunks; avoid copying IDAT bytes when there is a
         // single IDAT chunk, and pre-size exactly when there are multiple.
@@ -139,20 +149,19 @@ internal static class Png
         if (info.ColorType == PngColorType.Palette && palette == null)
             throw new PngException("missing PLTE chunk");
 
+        // Keep transparency for texture lookup. The generic decoder compares
+        // tRNS keys to the original samples before expanding their bit depth.
+        if (texture && (info.ColorType == PngColorType.GreyAlpha || trns != null))
+            outType = outType == PngColorType.Grey ? PngColorType.GreyAlpha : PngColorType.RGBA;
+
         // Validate dimensions and expected uncompressed scanline size before inflating IDAT
         // (avoids unbounded allocation on zlib bombs and huge buffers on truncated streams).
         int w = info.Width, h = info.Height;
-        int nOut = SamplesPerPixel(outType);
+        int nOut = channels = SamplesPerPixel(outType);
         int outBytesPerPixel = nOut * (outBits / 8);
         long nPixels = (long)w * h;
         if (nPixels > Array.MaxLength / Math.Max(4, outBytesPerPixel))
             throw new PngException("image is too large");
-
-        // lodepng only converts to a grey output at 8 bits: a 16-bit grey
-        // output works only when no conversion is needed (16-bit grey without tRNS).
-        if (outType == PngColorType.Grey && outBits == 16 &&
-            !(info.ColorType == PngColorType.Grey && info.BitDepth == 16 && trns == null))
-            throw new PngException("given output image colortype or bitdepth not supported for color conversion");
 
         int bpp = SamplesPerPixel(info.ColorType) * info.BitDepth;  // bits per pixel
         ReadOnlySpan<int> xStart = [0, 4, 0, 2, 0, 1, 0], yStart = [0, 0, 4, 0, 2, 0, 1];
@@ -186,7 +195,6 @@ internal static class Png
         // Max theoretical RFC 1951 deflate expansion is 1032:1.
         bool plausibleSize = requiredRaw <= 1024 * 1024 || requiredRaw <= totalIdatLen * 1032L + 65536;
         int outLen = (int)nPixels * outBytesPerPixel;
-        outLength = outLen;
 
         // Streaming non-interlaced fast paths: inflate row-by-row with a small pooled buffer
         // directly into the output array (eliminates the full-image inflated LOH buffer!).
@@ -291,8 +299,11 @@ internal static class Png
             Span<ushort> v = stackalloc ushort[4];
             for (int i = 0; i < (int)nPixels; ++i)
             {
-                if (outType == PngColorType.Grey)
-                    v[0] = rgba[4 * i];  // (lodepng requires grey input for grey output)
+                if (outType == PngColorType.GreyAlpha)
+                {
+                    v[0] = rgba[4 * i];
+                    v[1] = rgba[4 * i + 3];
+                }
                 else
                     for (int c = 0; c < nOut; ++c)
                         v[c] = rgba[4 * i + c];

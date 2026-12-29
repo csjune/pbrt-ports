@@ -129,63 +129,70 @@ public struct LightBounds
     public readonly Point3f Centroid() => (bounds.pMin + bounds.pMax) / 2;
 
     // LightBounds Method Definitions
-    public readonly Float Importance(Point3f p, Normal3f n)
+    public readonly Float Importance(Point3f p, Normal3f n) =>
+        new ImportanceData(bounds, w, phi, cosTheta_o, cosTheta_e, twoSided).Importance(p, n, n != default);
+
+    // A BVH can cache these terms after decoding each node. Use the same
+    // world-space center, rounded bounding sphere and distance clamp for
+    // compact and uncompressed bounds, including small boxes far from zero.
+    internal readonly struct ImportanceData
     {
-        // Return importance for light bounds at reference point
-        // Compute clamped squared distance to reference point
-        Point3f pc = (bounds.pMin + bounds.pMax) * (Float)0.5;
-        Vector3f diff = p - pc;
-        Float rawD2 = LengthSquared(diff);
-        Vector3f halfDiag = bounds.pMax - pc;
-        Float radius2 = LengthSquared(halfDiag);
-        Float radius = FMath.Sqrt(radius2);
-        Float d2 = FMath.Max(rawD2, radius);
-        if (d2 == 0) d2 = (Float)1e-12;
+        internal readonly Point3f center;
+        internal readonly Float radius2;
+        private readonly Vector3f axis;
+        private readonly Float minDistance, phi, cosO, sinO, cosE;
+        private readonly bool twoSided;
 
-        // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
-        Float invD = rawD2 > 0 ? (Float)1 / FMath.Sqrt(rawD2) : 0;
-        Vector3f wi = diff * invD;
-        Float cosTheta_w = Dot(w, wi);
-        if (twoSided)
-            cosTheta_w = FMath.Abs(cosTheta_w);
-        Float sinTheta_w = SafeSqrt(1 - cosTheta_w * cosTheta_w);
-
-        // Compute $\cos\,\theta_\roman{b}$ and $\sin\,\theta_\roman{b}$ directly without
-        // BoundSubtendedDirections' redundant BoundingSphere + Normalize + sqrt
-        Float cosTheta_b, sinTheta_b;
-        if (rawD2 < radius2)
+        internal ImportanceData(in Bounds3f bounds, Vector3f axis, Float phi, Float cosO, Float cosE, bool twoSided)
         {
-            cosTheta_b = -1;
-            sinTheta_b = 0;
-        }
-        else
-        {
-            Float sin2ThetaMax = FMath.Min((Float)1, radius2 * (invD * invD));
-            cosTheta_b = FMath.Sqrt(FMath.Max((Float)0, 1 - sin2ThetaMax));
-            sinTheta_b = FMath.Min((Float)1, radius * invD);
+            bounds.BoundingSphere(out center, out Float radius);
+            radius2 = Sqr(radius);
+            minDistance = Length(bounds.Diagonal()) / 2;
+            this.axis = axis;
+            this.phi = phi;
+            this.cosO = cosO;
+            sinO = SafeSqrt(1 - Sqr(cosO));
+            this.cosE = cosE;
+            this.twoSided = twoSided;
         }
 
-        // Compute $\cos\,\theta'$ and test against $\cos\,\theta_\roman{e}$
-        Float sinTheta_o = SafeSqrt(1 - cosTheta_o * cosTheta_o);
-        Float cosTheta_x = CosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        Float sinTheta_x = SinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        Float cosThetap = CosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
-        if (cosThetap <= cosTheta_e)
-            return 0;
-
-        // Return final importance at reference point
-        Float importance = FMath.Min(phi * cosThetap / d2, Float.MaxValue);
-        DCHECK_GE(importance, -(Float)1e-3);
-        // Account for $\cos\theta_\roman{i}$ in importance at surfaces
-        if (n != new Normal3f(0, 0, 0))
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Float CosW(Vector3f wi)
         {
-            Float cosTheta_i = AbsDot(wi, n);
-            Float sinTheta_i = SafeSqrt(1 - cosTheta_i * cosTheta_i);
-            Float cosThetap_i = CosSubClamped(sinTheta_i, cosTheta_i, sinTheta_b, cosTheta_b);
-            importance *= cosThetap_i;
+            Float cosW = Dot(axis, wi);
+            return twoSided ? FMath.Abs(cosW) : cosW;
         }
 
-        return FMath.Max(importance, 0);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Float Importance(Point3f p, Normal3f n, bool hasNormal)
+        {
+            Vector3f diff = p - center;
+            Float rawD2 = LengthSquared(diff);
+            Vector3f wi = rawD2 > 0 ? diff / FMath.Sqrt(rawD2) : default;
+            Float cosW = CosW(wi);
+            Float cosB = rawD2 < radius2 ? -1 : rawD2 > 0 ? SafeSqrt(1 - radius2 / rawD2) : 1;
+            Float cosI = hasNormal ? AbsDot(wi, n) : 1;
+            return Evaluate(rawD2, cosW, SafeSqrt(1 - Sqr(cosW)), cosB, SafeSqrt(1 - Sqr(cosB)),
+                            cosI, hasNormal ? SafeSqrt(1 - Sqr(cosI)) : 0);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Float Evaluate(Float rawD2, Float cosW, Float sinW, Float cosB, Float sinB, Float cosI, Float sinI)
+        {
+            Float cosX = CosSubClamped(sinW, cosW, sinO, cosO);
+            Float sinX = SinSubClamped(sinW, cosW, sinO, cosO);
+            Float cosP = CosSubClamped(sinX, cosX, sinB, cosB);
+            if (cosP <= cosE)
+                return 0;
+
+            Float d2 = FMath.Max(rawD2, minDistance);
+            if (d2 == 0)
+                d2 = (Float)1e-12;
+            Float importance = FMath.Min(phi * cosP / d2, Float.MaxValue);
+            // A missing normal uses (cosI, sinI) = (1, 0), giving unit weight.
+            importance *= CosSubClamped(sinI, cosI, sinB, cosB);
+            return FMath.Max(importance, 0);
+        }
     }
 
     // Define cosine and sine clamped subtraction lambdas
@@ -292,21 +299,10 @@ public abstract class LightBase : Light
     protected static DenselySampledSpectrum LookupSpectrum(Spectrum s) =>
         spectrumCache.Lookup(new DenselySampledSpectrum(s), d => d);
 
-    // Combined scale * RGBIlluminantSpectrum.Sample(cs, ClampZero(rgb), lambda)
-    // folding scale and 2*m into a single scalar factor with an early zero check.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     protected static SampledSpectrum SampleScaledRGBIlluminant(RGBColorSpace cs, RGB rgb, Float scale,
-                                                               in SampledWavelengths lambda)
-    {
-        Float r = FMath.Max(rgb.r, 0), g = FMath.Max(rgb.g, 0), b = FMath.Max(rgb.b, 0);
-        Float m = FMath.Max(r, FMath.Max(g, b));
-        if (m == 0)
-            return new SampledSpectrum(0f);
-        Float s = 2 * m;
-        Float invS = (Float)1 / s;
-        RGBSigmoidPolynomial rsp = cs.ToRGBCoeffs(new RGB(r * invS, g * invS, b * invS));
-        return ((scale * s) * rsp.Sample(lambda)) * cs.illuminant.Sample(lambda);
-    }
+                                                               in SampledWavelengths lambda) =>
+        scale * RGBIlluminantSpectrum.Sample(cs, ClampZero(rgb), lambda);
 
     // Inlined equal-area sphere-to-square mapping (bit-identical to Util.EqualAreaSphereToSquare).
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -418,7 +414,7 @@ public sealed class PointLight : LightBase
         Vector3f d = pLight - ctx.p();
         Float d2 = LengthSquared(d);
         Vector3f wi = d / FMath.Sqrt(d2);
-        SampledSpectrum Li = (scale / d2) * I.Sample(lambda);
+        SampledSpectrum Li = scale * I.Sample(lambda) / d2;
         sample = new LightLiSample(Li, wi, 1, new Interaction(pLight, mediumInterface));
         return true;
     }
@@ -520,9 +516,7 @@ public sealed class DistantLight : LightBase
                                      bool allowIncompletePDF, out LightLiSample sample)
     {
         Point3f p = ctx.p();
-        Point3f pOutside = new(FMath.FusedMultiplyAdd(wLight.x, twoSceneRadius, p.x),
-                               FMath.FusedMultiplyAdd(wLight.y, twoSceneRadius, p.y),
-                               FMath.FusedMultiplyAdd(wLight.z, twoSceneRadius, p.z));
+        Point3f pOutside = p + wLight * twoSceneRadius;
         sample = new LightLiSample(scale * Lemit.Sample(lambda), wLight, 1, new Interaction(pOutside, (MediumInterface?)null));
         return true;
     }
@@ -662,7 +656,7 @@ public sealed class ProjectionLight : LightBase
         Float cosTotalWidth = CosTheta(wCorner);
 
         Vector3f w = Normalize(renderFromLight.Apply(new Vector3f(0, 0, 1)));
-        return new LightBounds(new Bounds3f(pLight, pLight), w, phi, MathF.Cos(0f), cosTotalWidth, false);
+        return new LightBounds(new Bounds3f(pLight, pLight), w, phi, CpuMath.Cos(0f), cosTotalWidth, false);
     }
 
     public override LightLeSample? SampleLe(Point2f u1, Point2f u2, ref SampledWavelengths lambda, Float time)
@@ -813,8 +807,7 @@ public sealed class GoniometricLight : LightBase
         Float d2 = LengthSquared(d);
         Vector3f wi = d / FMath.Sqrt(d2);
         Vector3f wl = renderFromLight.ApplyInverse(-wi);
-        Point2f uv = EqualAreaSphereToSquareFast(wl);
-        SampledSpectrum L = (scale * image.LookupNearestChannel(uv, 0) / d2) * Iemit.Sample(lambda);
+        SampledSpectrum L = I(wl, lambda) / d2;
         return new LightLiSample(L, wi, 1, new Interaction(pLight, mediumInterface));
     }
 
@@ -862,7 +855,7 @@ public sealed class GoniometricLight : LightBase
         pdfPos = 0f;
         Vector3f wLight = Normalize(renderFromLight.ApplyInverse(ray.d));
         Point2f uv = EqualAreaSphereToSquareFast(wLight);
-        pdfDir = distrib.PDF(uv) * Inv4Pi;
+        pdfDir = distrib.PDF(uv) / (4 * Pi);
     }
 
     public override string ToString() =>
@@ -871,7 +864,7 @@ public sealed class GoniometricLight : LightBase
     public SampledSpectrum I(Vector3f w, in SampledWavelengths lambda)
     {
         Point2f uv = EqualAreaSphereToSquareFast(w);
-        return (scale * image.LookupNearestChannel(uv, 0)) * Iemit.Sample(lambda);
+        return scale * Iemit.Sample(lambda) * image.LookupNearestChannel(uv, 0);
     }
 
     public static GoniometricLight Create(Transform renderFromLight, Medium? medium, ParameterDictionary parameters,
@@ -1344,9 +1337,7 @@ public sealed class UniformInfiniteLight : LightBase
         Vector3f wi = SampleUniformSphere(u);
         Float pdf = UniformSpherePDF();
         Point3f p = ctx.p();
-        Point3f pLight = new(FMath.FusedMultiplyAdd(wi.x, twoSceneRadius, p.x),
-                             FMath.FusedMultiplyAdd(wi.y, twoSceneRadius, p.y),
-                             FMath.FusedMultiplyAdd(wi.z, twoSceneRadius, p.z));
+        Point3f pLight = p + wi * twoSceneRadius;
         sample = new LightLiSample(scale * Lemit.Sample(lambda), wi, pdf,
                                    new Interaction(pLight, mediumInterface));
         return true;
@@ -1543,9 +1534,7 @@ public sealed class ImageInfiniteLight : LightBase
 
         // Return radiance value for infinite light direction
         Point3f p = ctx.p();
-        Point3f pLight = new(FMath.FusedMultiplyAdd(wi.x, twoSceneRadius, p.x),
-                             FMath.FusedMultiplyAdd(wi.y, twoSceneRadius, p.y),
-                             FMath.FusedMultiplyAdd(wi.z, twoSceneRadius, p.z));
+        Point3f pLight = p + wi * twoSceneRadius;
         sample = new LightLiSample(ImageLe(uv, lambda), wi, pdf,
                                    new Interaction(pLight, mediumInterface));
         return true;
@@ -1715,9 +1704,7 @@ public sealed class PortalImageInfiniteLight : LightBase
         SampledSpectrum L = ImageLookup(uv, lambda);
         Point3f p = ctx.p();
         Float r2 = 2 * sceneRadius;
-        Point3f pl = new(FMath.FusedMultiplyAdd(wi.x, r2, p.x),
-                         FMath.FusedMultiplyAdd(wi.y, r2, p.y),
-                         FMath.FusedMultiplyAdd(wi.z, r2, p.z));
+        Point3f pl = p + wi * r2;
         sample = new LightLiSample(L, wi, pdf, new Interaction(pl, mediumInterface));
         return true;
     }
@@ -1979,7 +1966,7 @@ public sealed class SpotLight : LightBase
             sample = default;
             return false;
         }
-        SampledSpectrum Li = (falloff * scale / d2) * Iemit.Sample(lambda);
+        SampledSpectrum Li = falloff * scale * Iemit.Sample(lambda) / d2;
         if (!Li)
         {
             sample = default;

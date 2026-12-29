@@ -12,8 +12,8 @@
 //     formats, StbImageSharp, the C# port of stb_image (NuGet package)
 
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using StbImageSharp;
 
 namespace Pbrt;
@@ -34,12 +34,43 @@ public sealed class ImageAndMetadata
 public sealed partial class Image
 {
     // ImageIO Function Definitions
-    public static ImageAndMetadata Read(string name, ColorEncoding? encoding = null)
+    public static ImageAndMetadata Read(string name, ColorEncoding? encoding = null) =>
+        ReadImage(name, encoding, texture: false, out _);
+
+    public static ImageAndMetadata ReadTexture(string name, ColorEncoding? encoding = null)
     {
+        ImageAndMetadata result = ReadImage(name, encoding, texture: true, out bool sourceAlpha);
+        Image image = result.image;
+        if (image.NChannels() == 1)
+            return result;
+
+        // Select the scalar channel once for the entire source, even if an
+        // individual footprint is opaque or a 16-bit alpha rounds to one.
+        bool alpha = sourceAlpha || image.HasNonOpaqueAlpha();
+        ImageChannelDesc desc = image.GetChannelDesc(["R", "G", "B"]);
+        if (desc)
+        {
+            if (alpha)
+                desc = image.GetChannelDesc(["R", "G", "B", "A"]);
+        }
+        else if (image.GetChannelDesc(["Y", "A"]))
+            desc = alpha ? image.GetChannelDesc(["Y", "A"]) : image.GetChannelDesc(["Y"]);
+        else
+            ErrorExit($"{name}: image doesn't have RGB or luminance and alpha channels");
+
+        if (!desc.IsIdentity() || desc.Size != image.NChannels())
+            result.image = image.SelectChannels(desc);
+        return result;
+    }
+
+    private static ImageAndMetadata ReadImage(string name, ColorEncoding? encoding, bool texture,
+                                               out bool sourceAlpha)
+    {
+        sourceAlpha = false;
         if (HasExtension(name, "exr"))
             return ReadEXR(name);
         else if (HasExtension(name, "png"))
-            return ReadPNG(name, encoding);
+            return ReadPNG(name, encoding, texture, out sourceAlpha);
         else if (HasExtension(name, "pfm"))
             return ReadPFM(name);
         else if (HasExtension(name, "hdr"))
@@ -72,6 +103,8 @@ public sealed partial class Image
                     case 2:
                     {
                         Image image = new(pixels, new Point2i(x, y), ["Y", "A"], ColorEncoding.sRGB);
+                        if (texture)
+                            return new ImageAndMetadata(image, new ImageMetadata());
                         return new ImageAndMetadata(image.SelectChannels(image.GetChannelDesc(["Y"])),
                                                     new ImageMetadata());
                     }
@@ -83,6 +116,8 @@ public sealed partial class Image
                     {
                         Image image = new(pixels, new Point2i(x, y), ["R", "G", "B", "A"],
                                           ColorEncoding.sRGB);
+                        if (texture)
+                            return new ImageAndMetadata(image, new ImageMetadata());
                         return new ImageAndMetadata(
                             image.SelectChannels(image.GetChannelDesc(["R", "G", "B"])),
                             new ImageMetadata());
@@ -389,51 +424,48 @@ public sealed partial class Image
         return lut;
     });
 
-    private static void ConvertPng16ToHalf(ReadOnlySpan<byte> src, int byteStep, int count, ColorEncoding encoding, Half[] dst)
+    private static bool ConvertPng16ToHalf(ReadOnlySpan<byte> src, Image image, ColorEncoding encoding)
     {
-        DCHECK_EQ(src.Length, count * byteStep);
-        DCHECK_EQ(dst.Length, count);
-        ref byte sRef = ref MemoryMarshal.GetReference(src);
-        ref Half dRef = ref MemoryMarshal.GetArrayDataReference(dst);
-        if (encoding is LinearColorEncoding or sRGBColorEncoding)
+        // Half storage goes through binary32 as in pbrt. Decide whether
+        // alpha is non-opaque before narrowing, and never gamma-correct it.
+        Half[]? lut = encoding switch
         {
-            Half[] lutArr = encoding is LinearColorEncoding ? linear16ToHalfLut.Value : srgb16ToHalfLut.Value;
-            ref Half lut = ref MemoryMarshal.GetArrayDataReference(lutArr);
-            if (byteStep == 2)
+            LinearColorEncoding => linear16ToHalfLut.Value,
+            sRGBColorEncoding => srgb16ToHalfLut.Value,
+            _ => null
+        };
+        bool nonOpaque = false;
+        int nc = image.NChannels();
+        int alpha = image.alphaChannel;
+        for (int i = 0; i < image.p16.Length; ++i)
+        {
+            ushort code = BinaryPrimitives.ReadUInt16BigEndian(src[(2 * i)..]);
+            if (i == alpha)
             {
-                for (int i = 0; i < count; ++i)
-                {
-                    int si = i << 1;
-                    int u = (Unsafe.Add(ref sRef, si) << 8) | Unsafe.Add(ref sRef, si + 1);
-                    Unsafe.Add(ref dRef, i) = Unsafe.Add(ref lut, u);
-                }
+                nonOpaque |= code != ushort.MaxValue;
+                image.p16[i] = linear16ToHalfLut.Value[code];
+                alpha += nc;
             }
+            else if (lut != null)
+                image.p16[i] = lut[code];
             else
             {
-                for (int i = 0, si = 0; i < count; ++i, si += byteStep)
+                Float v = encoding.ToFloatLinear(code / (Float)65535);
+                if (IsNaN(v))
                 {
-                    int u = (Unsafe.Add(ref sRef, si) << 8) | Unsafe.Add(ref sRef, si + 1);
-                    Unsafe.Add(ref dRef, i) = Unsafe.Add(ref lut, u);
+                    LOG_ERROR($"NaN at sample {i}");
+                    v = 0;
                 }
+                image.p16[i] = (Half)(float)v;
             }
-            return;
         }
-
-        for (int i = 0, si = 0; i < count; ++i, si += byteStep)
-        {
-            int u = (Unsafe.Add(ref sRef, si) << 8) | Unsafe.Add(ref sRef, si + 1);
-            Float v = encoding.ToFloatLinear(u / 65535f);
-            if (IsNaN(v))
-            {
-                LOG_ERROR($"NaN at sample {i}");
-                v = 0;
-            }
-            Unsafe.Add(ref dRef, i) = (Half)(float)v;
-        }
+        return nonOpaque;
     }
 
-    private static ImageAndMetadata ReadPNG(string name, ColorEncoding? encoding)
+    private static ImageAndMetadata ReadPNG(string name, ColorEncoding? encoding, bool texture,
+                                             out bool sourceAlpha)
     {
+        sourceAlpha = false;
         byte[]? rentedFile = null;
         int fileLen = 0;
         try
@@ -459,91 +491,33 @@ public sealed partial class Image
             ReadOnlySpan<byte> contents = rentedFile.AsSpan(0, fileLen);
             encoding ??= ColorEncoding.sRGB;
 
-            Png.Info info = default;
             try
             {
-                info = Png.Inspect(contents);
-            }
-            catch (PngException e)
-            {
-                ErrorExit($"{name}: {e.Message}");
-            }
-            int width = info.Width, height = info.Height;
-
-            Image image;
-            try
-            {
-                switch (info.ColorType)
+                Png.Info info = Png.Inspect(contents);
+                Point2i res = new(info.Width, info.Height);
+                byte[] pixels = Png.DecodeImage(contents, info, texture, out int nc);
+                string[] channels = nc switch
                 {
-                    case PngColorType.Grey:
-                    case PngColorType.GreyAlpha:
-                    {
-                        if (info.BitDepth == 16)
-                        {
-                            // (pbrt asks lodepng for 16-bit grey here, which lodepng
-                            // can't convert to, so pbrt fails on 16-bit grey+alpha and
-                            // on 16-bit grey with tRNS. 16-bit RGB conversion works for
-                            // all of them and repeats the grey value, so this decodes
-                            // to RGB and uses R.)
-                            byte[] pooled = Png.DecodePooled(contents, PngColorType.RGB, 16, out int bufLen);
-                            try
-                            {
-                                image = new Image(PixelFormat.Half, new Point2i(width, height), ["Y"]);
-                                ConvertPng16ToHalf(pooled.AsSpan(0, bufLen), 6, width * height, encoding, image.p16);
-                            }
-                            finally
-                            {
-                                ArrayPool<byte>.Shared.Return(pooled);
-                            }
-                        }
-                        else
-                        {
-                            byte[] buf = Png.Decode(contents, PngColorType.Grey, 8);
-                            image = new Image(buf, new Point2i(width, height), ["Y"], encoding);
-                        }
-                        return new ImageAndMetadata(image, new ImageMetadata());
-                    }
-                    default:
-                    {
-                        bool hasAlpha = (info.ColorType == PngColorType.RGBA);
-                        ImageMetadata metadata = new();
-                        metadata.colorSpace = RGBColorSpace.sRGB;
-                        if (info.BitDepth == 16)
-                        {
-                            int nc = hasAlpha ? 4 : 3;
-                            byte[] pooled = Png.DecodePooled(contents, hasAlpha ? PngColorType.RGBA : PngColorType.RGB, 16, out int bufLen);
-                            try
-                            {
-                                Span<byte> buf = pooled.AsSpan(0, bufLen);
-                                image = new Image(PixelFormat.Half, new Point2i(width, height),
-                                                  hasAlpha ? ["R", "G", "B", "A"] : ["R", "G", "B"]);
-                                ConvertPng16ToHalf(buf, 2, width * height * nc, encoding, image.p16);
-                                if (hasAlpha)
-                                {
-                                    Half[] linLut = linear16ToHalfLut.Value;
-                                    int total = width * height * 4;
-                                    for (int i = 3; i < total; i += 4)
-                                    {
-                                        int u = (buf[i << 1] << 8) | buf[(i << 1) + 1];
-                                        image.p16[i] = linLut[u];
-                                    }
-                                }
-                            }
-                            finally
-                            {
-                                ArrayPool<byte>.Shared.Return(pooled);
-                            }
-                        }
-                        else
-                        {
-                            // Force RGB if it's paletted or whatever; transfer decoded byte[] directly into Image.
-                            byte[] buf = Png.Decode(contents, hasAlpha ? PngColorType.RGBA : PngColorType.RGB, 8);
-                            image = hasAlpha
-                                ? new Image(buf, new Point2i(width, height), ["R", "G", "B", "A"], encoding)
-                                : new Image(buf, new Point2i(width, height), ["R", "G", "B"], encoding);
-                        }
-                        return new ImageAndMetadata(image, metadata);
-                    }
+                    1 => ["Y"],
+                    2 => ["Y", "A"],
+                    3 => ["R", "G", "B"],
+                    _ => ["R", "G", "B", "A"]
+                };
+                ImageMetadata metadata = new();
+                if (nc >= 3)
+                    metadata.colorSpace = RGBColorSpace.sRGB;
+                if (info.BitDepth < 16)
+                    return new ImageAndMetadata(new Image(pixels, res, channels, encoding), metadata);
+
+                try
+                {
+                    Image image = new(PixelFormat.Half, res, channels);
+                    sourceAlpha = ConvertPng16ToHalf(pixels, image, encoding);
+                    return new ImageAndMetadata(image, metadata);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(pixels);
                 }
             }
             catch (Exception e) when (e is PngException or InvalidDataException)
@@ -570,7 +544,7 @@ public sealed partial class Image
                     if (v < 0 || v > 1)
                         ++nOutOfGamut;
                     u256[NChannels() * (y * resolution.x + x) + c] = (c == alphaChannel)
-                        ? (byte)Clamp((int)FMath.Round(255f * v + dither), 0, 255)
+                        ? (byte)Clamp((int)FMath.Round(255f * v + dither, MidpointRounding.AwayFromZero), 0, 255)
                         : LinearToSRGB8(v, dither);
                 }
         return u256;

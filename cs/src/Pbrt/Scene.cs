@@ -1218,7 +1218,7 @@ public sealed class BasicScene
             if (n == 0)
                 return;
 
-            List<int> nonDisp = new(n);
+            HashSet<int>? deferred = null;
             int prepared = 0, parentCount = 0;
             for (int i = 0; i < n; ++i)
             {
@@ -1228,40 +1228,41 @@ public sealed class BasicScene
                     parentCount += curves.Count;
                 }
                 if (deferredDisplaced != null && HasDisplacement(shapeList[i]))
+                {
                     deferredDisplaced.Add(CreateDisplacedPlyJob(shapeList[i], i, areaLightMap, targetBatch, deferredDisplaced.Count));
-                else
-                    nonDisp.Add(i);
+                    (deferred ??= []).Add(i);
+                }
             }
 
-            if (nonDisp.Count == 0)
-                return;
+            void Ingest(int index, BVHBatchInput dst)
+            {
+                if (deferred?.Contains(index) == true)
+                    dst.ReserveDisplacedMesh();
+                else
+                    IngestSingleShape(shapeList[index], index, areaLightMap, dst);
+                shapeList[index] = null!;
+            }
+
             if (parentCount != 0)
                 targetBatch.CurveParents.EnsureCapacity(targetBatch.CurveParents.Count + parentCount);
             // Already converted batches need only a bulk copy. Avoid building
             // an extra set of parallel range lists when these dominate.
-            if (nonDisp.Count == 1 || prepared * 2 >= nonDisp.Count || !allowParallel || !canPar)
+            if (n == 1 || prepared * 2 >= n || !allowParallel || !canPar)
             {
-                foreach (int idx in nonDisp)
-                {
-                    IngestSingleShape(shapeList[idx], idx, areaLightMap, targetBatch);
-                    shapeList[idx] = null!;
-                }
+                for (int idx = 0; idx < n; ++idx)
+                    Ingest(idx, targetBatch);
                 return;
             }
 
             List<(long start, BVHBatchInput batch)> rangeBatches = [];
             Lock rangeBatchLock = new();
-            int chunk = Math.Clamp(nonDisp.Count / (8 * RunningThreads()), 1, 64);
-            ParallelFor(0, nonDisp.Count, (long start, long end) =>
+            int chunk = Math.Clamp(n / (8 * RunningThreads()), 1, 64);
+            ParallelFor(0, n, (long start, long end) =>
             {
                 BVHBatchInput local = new();
                 for (long k = start; k < end; ++k)
-                {
-                    int idx = nonDisp[(int)k];
-                    IngestSingleShape(shapeList[idx], idx, areaLightMap, local);
-                    shapeList[idx] = null!;
-                }
-                if (local.TotalPrimitives > 0)
+                    Ingest((int)k, local);
+                if (local.Sources.Count > 0)
                 {
                     lock (rangeBatchLock)
                         rangeBatches.Add((start, local));
@@ -1391,7 +1392,7 @@ public sealed class BasicScene
                 Triangle.RecordBatchStats(mesh.nTriangles);
                 job.TargetBatch.AddTriMesh(
                     mesh, job.Material, job.AreaLights != null ? Shape.CopyLights(job.AreaLights) : null,
-                    in job.MediumInterface, job.HasMediumInterface, job.AlphaTex);
+                    in job.MediumInterface, job.HasMediumInterface, job.AlphaTex, deferred: true);
             }
         }
 

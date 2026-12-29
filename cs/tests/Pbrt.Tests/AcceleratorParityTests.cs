@@ -1,0 +1,340 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+//
+// CPU intersection and tie-order regressions, including the scenes in
+// src/pbrt/cpu/aggregates_test.cpp. No image or integrator is involved.
+
+namespace Pbrt.Tests;
+
+public class AcceleratorParityTests
+{
+    private static Primitive[] Triangles(Point3f[] points, int[]? indices = null, bool masked = false)
+    {
+        indices ??= Enumerable.Range(0, points.Length).ToArray();
+        TriangleMesh mesh = new(new Transform(), false, indices, points, null, null, null,
+                                Enumerable.Range(1, indices.Length / 3).ToArray());
+        return Triangle.CreateTriangles(mesh).Select<Shape, Primitive>(shape => masked
+            ? new GeometricPrimitive(shape, null, null, default, new FloatConstantTexture(1))
+            : new SimplePrimitive(shape, null)).ToArray();
+    }
+
+    private static ShapeIntersection Hit(Primitive tree, Ray ray, Float distance, Float limit = Infinity)
+    {
+        Assert.True(tree.IntersectP(ray, limit));
+        Assert.True(tree.TryIntersect(ray, limit, out var hit));
+        Assert.Equal(distance, hit.tHit);
+        return hit;
+    }
+
+    private static void Miss(Primitive tree, Ray ray, Float limit)
+    {
+        Assert.False(tree.IntersectP(ray, limit));
+        Assert.False(tree.TryIntersect(ray, limit, out _));
+    }
+
+    [Fact]
+    public void InitialTriangleEndpoint()
+    {
+        Primitive[] faces = Triangles([new(-1, -1, 4), new(1, -1, 4), new(0, 1, 4)]);
+        foreach (Primitive tree in new Primitive[] { new BVHAggregate(faces), new KdTreeAggregate(faces) })
+            foreach (Vector3f dir in new Vector3f[] { new(0, 0, 1), new(.25f, .5f, 1) })
+            {
+                Ray ray = new(new Point3f(-4 * dir.x, -4 * dir.y, 0), dir);
+                Miss(tree, ray, NextFloatDown((Float)4));
+                Hit(tree, ray, 4, 4);
+                Hit(tree, ray, 4, NextFloatUp((Float)4));
+            }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CoincidentTriangleOrder(bool tilted, bool masked)
+    {
+        // Both triangles hit at 4. For a plane the second leaf's strict
+        // box excludes the tie. Tilted leaves overlap and the last hit wins.
+        Float slope = tilted ? .5f : 0;
+        Point3f[] points = [new(-3, -1, 4 - 3 * slope), new(1, -1, 4 + slope), new(0, 2, 4),
+                            new(-1, -1, 4 - slope), new(3, -1, 4 + 3 * slope), new(0, 2, 4)];
+        Primitive[] faces = Triangles(points);
+        if (masked)
+            faces[0] = Triangles(points, masked: true)[0];
+        BVHAggregate tree = new(faces);
+        foreach (int sign in new[] { -1, 1 })
+        {
+            Ray ray = new(new Point3f(-sign, 0, 0), new Vector3f(.25f * sign, 0, 1));
+            int first = sign < 0 ? 2 : 1;
+            int expected = tilted ? 3 - first : first;
+            Miss(tree, ray, (Float)3.99);
+            Assert.Equal(expected, Hit(tree, ray, 4).intr.faceIndex);
+            Assert.Equal(expected, Hit(tree, ray, 4, 4).intr.faceIndex);
+        }
+    }
+
+    [Fact]
+    public void DegenerateSiblingContributesToLeafBounds()
+    {
+        Primitive[] faces = Triangles([new(-1, -1, 4), new(1, -1, 4), new(0, 1, 4),
+                                       new(0, 0, 3), new(0, 0, 4), new(0, 0, 5)]);
+        BVHAggregate bvh = new(faces);
+        Ray ray = new(new Point3f(.1f, 0, 0), new Vector3f(0, 0, 1));
+        Assert.Equal(3, bvh.Bounds().pMin.z);
+        Assert.Equal(1, Hit(bvh, ray, 4, 4).intr.faceIndex);
+    }
+
+    [Theory]
+    [InlineData(65535)]
+    [InlineData(65536)]
+    [InlineData(65537)]
+    public void LargeCoincidentLeafKeepsLastFace(int count)
+    {
+        Primitive[] pair = Triangles([new(-1, -1, 4), new(1, -1, 4), new(0, 2, 4)], [0, 1, 2, 0, 1, 2]);
+        Primitive[] faces = Enumerable.Repeat(pair[0], count).ToArray();
+        faces[^1] = pair[1];
+        foreach (var method in new[] { BVHAggregate.SplitMethod.SAH, BVHAggregate.SplitMethod.HLBVH })
+        {
+            BVHAggregate tree = new(faces, 1, method);
+            foreach (Float dx in new Float[] { 0, -.25f })
+            {
+                Ray ray = new(new Point3f(-4 * dx, 0, 0), new Vector3f(dx, 0, 1));
+                Miss(tree, ray, NextFloatDown((Float)4));
+                Assert.Equal(2, Hit(tree, ray, 4, 4).intr.faceIndex);
+            }
+        }
+    }
+
+    [Fact]
+    public void ParallelPartitionKeepsTieOrder()
+    {
+        Primitive[] tris = Triangles([new(-1, -1, 4), new(1, -1, 4), new(0, 2, 4),
+                                      new(9, -1, 4), new(11, -1, 4), new(10, 2, 4)],
+                                     [0, 1, 2, 0, 1, 2, 3, 4, 5]);
+        Primitive[] prims = Enumerable.Repeat(tris[2], 65536).ToArray();
+        prims[1] = tris[0];
+        prims[^1] = tris[1];
+        Ray ray = new(new Point3f(), new Vector3f(0, 0, 1));
+        // The global front/back swap puts face 2 ahead of 1.
+        Assert.Equal(1, Hit(new BVHAggregate(prims), ray, 4).intr.faceIndex);
+    }
+
+    [Fact]
+    public void SharedEdgeSplitOrder()
+    {
+        List<Point3f> points = [new(-1, -1, 4), new(1, -1, 4), new(1, 1, 4), new(-1, 1, 4)];
+        List<int> indices = [0, 1, 2, 0, 2, 3];
+        for (int x = 4; x <= 10; ++x)
+            for (int d = -1; d <= 1; ++d)
+            {
+                indices.Add(points.Count);
+                points.Add(new Point3f(x + d, d == 0 ? 1 : -1, 4));
+            }
+        Primitive[] faces = Triangles([.. points], [.. indices]);
+        Primitive[] trees = [new BVHAggregate(faces[..4], 1, BVHAggregate.SplitMethod.EqualCounts),
+                             new KdTreeAggregate(faces)];
+        foreach (Primitive tree in trees)
+            foreach (Float x in new Float[] { -.25f, 0, .25f })
+            {
+                Ray ray = new(new Point3f(x, 0, 0), new Vector3f(0, 0, 1));
+                Assert.Equal(x < 0 ? 2 : 1, Hit(tree, ray, 4).intr.faceIndex);
+            }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(128)]
+    public void SubnormalRayCrossesSlab(int count)
+    {
+        Float dx = FloatMin / 16;
+        Ray ray = new(new Point3f(-dx, 0, 0), new Vector3f(dx, 1, 0));
+        List<Point3f> points = [];
+        for (int i = 0; i < count; ++i)
+        {
+            Float y = 2 + 4 * i;
+            points.AddRange([new Point3f(0, y, -1), new Point3f(1, y, 0), new Point3f(0, y, 1)]);
+        }
+        BVHAggregate bvh = new(Triangles([.. points]));
+        Miss(bvh, ray, 1);
+        Hit(bvh, ray, 2, 4);
+    }
+
+    [Fact]
+    public void CrossingAndParallelSplitPlane()
+    {
+        foreach (Float sign in new Float[] { -1, 1 })
+        {
+            Primitive[] faces = Triangles([new(-8 * sign, 2, 2), new(0, 2, 2), new(0, 2, 3),
+                                           new(0, 2, -1), new(sign, 2, 0), new(0, 2, 1)]);
+            KdTreeAggregate tree = new(faces);
+            foreach (Float dx in new Float[] { 0, -0f, sign * FloatMin / 16 })
+            {
+                Ray ray = new(new Point3f(-dx, 0, 0), new Vector3f(dx, 1, 0));
+                Miss(tree, ray, 1);
+                Hit(tree, ray, 2, 4);
+            }
+        }
+    }
+
+    [Fact]
+    public void CoplanarRayFindsCloserSibling()
+    {
+        List<Point3f> points = [];
+        foreach (int y in new[] { 2, 3, 5, 7 })
+            points.AddRange([new Point3f(0, y, -1), new Point3f(y == 2 ? 1 : -8, y, 0), new Point3f(0, y, 1)]);
+        KdTreeAggregate tree = new(Triangles([.. points]));
+        foreach (Float dx in new Float[] { 0, -0f })
+            Hit(tree, new Ray(new Point3f(), new Vector3f(dx, 1, 0)), 2, 10);
+    }
+
+    [Fact]
+    public void BilinearPatchTieOrder()
+    {
+        foreach (Float offset in new Float[] { 0, .5f })
+        {
+            BilinearPatchMesh mesh = new(new Transform(), false, [0, 1, 2, 3, 4, 5, 6, 7],
+                [new(-1 - offset, -1, 0), new(1 - offset, -1, 0), new(-1 - offset, 1, 0), new(1 - offset, 1, 0),
+                 new(-1 + offset, -1, 0), new(1 + offset, -1, 0), new(-1 + offset, 1, 0), new(1 + offset, 1, 0)],
+                null, null, [13, 19], null);
+            BVHAggregate bvh = new(BilinearPatch.CreatePatches(mesh).Select(p => new SimplePrimitive(p, null)).ToArray());
+            foreach (Float dx in new Float[] { -.5f, .5f, 0, -0f })
+            {
+                Ray ray = new(new Point3f(-2 * dx, 0, -2), new Vector3f(dx, 0, 1));
+                Assert.Equal(offset > 0 && Float.IsNegative(dx) ? 19 : 13, Hit(bvh, ray, 2).intr.faceIndex);
+            }
+        }
+    }
+
+    [Fact]
+    public void CurveTieOrder()
+    {
+        Transform id = new();
+        Material[] materials = [new DiffuseMaterial(null!, null, null), new DiffuseMaterial(null!, null, null)];
+        foreach (Float offset in new Float[] { 0, .0625f })
+            foreach (Float dx in new Float[] { -.5f, .5f, 0, -0f })
+            {
+                List<Primitive> curves = [];
+                for (int i = 0; i < 2; ++i)
+                {
+                    Float x = i == 0 ? -offset : offset, z = -dx * x;
+                    CurveCommon common = new([new(x, -1.5f, z), new(x, -.5f, z), new(x, .5f, z), new(x, 1.5f, z)],
+                                             .5f, .5f, CurveType.Flat, [], id, id, false);
+                    curves.Add(new SimplePrimitive(new Curve(common, 0, 1), materials[i]));
+                }
+                Ray ray = new(new Point3f(-2 * dx, 0, -2), Normalize(new Vector3f(dx, 0, 1)));
+                Assert.True(new BVHAggregate(curves).TryIntersect(ray, Infinity, out var hit));
+                Assert.Same(materials[offset > 0 && Float.IsNegative(dx) ? 0 : 1], hit.intr.material);
+            }
+    }
+
+    private static readonly Float large = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? 80 : 560);
+
+    [Fact]
+    public void OverflowingSplitCosts()
+    {
+        Float s = large;
+        Primitive[] tris = Triangles([new(-1, -1, 2), new(1, -1, 2), new(0, 1, 2),
+                                      new(s, 0, 2), new(2 * s, 0, 2), new(s, s, 2),
+                                      new(3 * s, 0, 2), new(4 * s, 0, 2), new(3 * s, s, 2),
+                                      new(5 * s, 0, 2), new(6 * s, 0, 2), new(5 * s, s, 2)]);
+        foreach (var method in new[] { BVHAggregate.SplitMethod.SAH, BVHAggregate.SplitMethod.HLBVH })
+        {
+            BVHAggregate tree = new(tris, 1, method);
+            Ray ray = new(new Point3f(), new Vector3f(0, 0, 1));
+            Hit(tree, ray, 2, 3);
+            Miss(tree, ray, 1);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExtremeTriangleCoordinates(bool masked)
+    {
+        foreach (Float s in new Float[] { 1, large, 1 / large })
+            foreach (Float z in new Float[] { 1, s })
+            {
+                BVHAggregate bvh = new(Triangles([new(-s, 2 * s, -z), new(s, 2 * s, -z), new(0, 2 * s, z)], masked: masked));
+                Ray ray = new(new Point3f(), new Vector3f(0, s, 0));
+                Miss(bvh, ray, 1);
+                Miss(bvh, new Ray(new Point3f(2 * s, 0, 0), ray.d), 3);
+                var hit = Hit(bvh, ray, 2, 3);
+                Assert.Equal(new Normal3f(0, -1, 0), hit.intr.n);
+                Assert.Equal(hit.intr.n, hit.intr.shading.n);
+            }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TinyObliqueTarget(bool masked)
+    {
+        int power = sizeof(Float) == 4 ? 22 : 51;
+        foreach (int extra in new[] { 0, 4, 32 })
+        {
+            Float h = (Float)Math.ScaleB(1.0, -power - extra);
+            BVHAggregate bvh = new(Triangles([new(-h, -h, 2), new(h, -h, 2), new(0, h, 2)], masked: masked));
+            Ray ray = new(new Point3f(0, -1, 0), new Vector3f(0, 1, 2));
+            Miss(bvh, ray, NextFloatDown((Float)1));
+            Miss(bvh, new Ray(new Point3f(h, -1, 0), ray.d), 1);
+            Hit(bvh, ray, 1, 1);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SmallAdjacentTriangles(bool masked)
+    {
+        Float h = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? -21 : -51);
+        BVHAggregate bvh = new(Triangles([new(-h, -h, 1), new(h, -h, 1), new(h, h, 1), new(-h, h, 1)],
+                                         [0, 1, 2, 0, 2, 3], masked));
+        foreach (Float x in new Float[] { -h / 2, 0, h / 2 })
+        {
+            Ray ray = new(new Point3f(x, 0, 0), new Vector3f(0, 0, 1));
+            Miss(bvh, ray, .5f);
+            var hit = Hit(bvh, ray, 1, 2);
+            foreach (Float z in new Float[] { -1, 1 })
+            {
+                Vector3f d = new(0, 0, z);
+                Miss(bvh, new Ray(new Point3f(x, 0, 1), d), 2);
+                Miss(bvh, hit.intr.SpawnRay(d), 2);
+            }
+        }
+    }
+
+#if !PBRT_FLOAT_AS_DOUBLE
+    [Fact]
+    public void GrazingShadowAtGenericLeaf()
+    {
+        Transform d = Translate(new Vector3f(0, 2.4f, 5)) * RotateX(-90);
+        Disk disk = new(d, Inverse(d), false, 0, 2, 0, 360);
+        Transform s = Translate(new Vector3f(0, -1.6f, 5));
+        Sphere sphere = new(s, Inverse(s), false, 1.5f, -1.5f, 1.5f, 360);
+        BVHAggregate bvh = new([new SimplePrimitive(disk, null), new SimplePrimitive(sphere, null)]);
+        Ray ray = new(new Point3f(-3.21307278f, 2.39995337f, .159076929f),
+                      new Vector3f(1.85490906f, 4.67300415e-5f, 4.53416443f));
+        Float limit = 1 - ShadowEpsilon;
+        Assert.True(disk.IntersectP(ray, limit));
+        Assert.False(disk.Bounds().IntersectP(ray.o, ray.d, limit));
+        Miss(bvh, ray, limit);
+    }
+
+    [Fact]
+    public void SplitAxisOrderAtMediumBoundary()
+    {
+        Transform d = Translate(new Vector3f(0, -170, -50));
+        Disk disk = new(d, Inverse(d), false, 0, 1000, 0, 360);
+        Transform s = Translate(new Vector3f(0, -120, -50));
+        Sphere sphere = new(s, Inverse(s), false, 45, -45, 45, 360);
+        Ray ray = new(new Point3f(.566702724f, -104.801994f, -37.4023094f),
+                      new Vector3f(-.728201091f, .591733336f, -.34579578f));
+        var plane = disk.Intersect(ray)!.Value;
+        Assert.True(sphere.Intersect(ray)!.Value.tHit < plane.tHit);
+        Assert.False(sphere.IntersectP(ray, plane.tHit));
+        BVHAggregate bvh = new([new SimplePrimitive(sphere, null), new SimplePrimitive(disk, null)]);
+        Assert.Equal(plane.intr.n, Hit(bvh, ray, plane.tHit).intr.n);
+    }
+#endif
+}

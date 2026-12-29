@@ -88,7 +88,7 @@ public class ToolsTests
         ["cyhair2pbrt file"] = "B51BBCF28B249870",
         ["cyhair2pbrt stderr"] = "Converted 15 strands.\n",
         ["cyhair2pbrt stdout"] = "DA25403D17844B97",
-        ["imgtool bloom"] = "FAF275F5D4A0D98A",
+        ["imgtool bloom"] = "1EFD995741430FE8",
         ["imgtool cat"] = "694C1D0C6E3ECDD0",
         ["imgtool cat --list"] = "7B79A8CA592CCA92",
         ["imgtool cat --sort"] = "B9A618A82E4C11CD", // (pbrt-cs's order of ties, see below)
@@ -125,16 +125,16 @@ public class ToolsTests
         ["plytool info"] = "mesh.ply:\n\tTriangles: 24\n\tQuads: 0\n\tVertex positions: 20\n\tVertex normals: 20\n\tVertex uvs: 20\n\tFace indices: 0\n\tBounding box: [ [ 0, 0, 0 ] - [ 2, 1.2, 0.75 ] ]\n",
         ["plytool split"] = "98F62BBFDF28AFF8 EAC2E06D199E67A1 4BCBC94A3D8BA19D",
         ["plytool split stderr"] = "mesh.ply: mesh has 24 faces and will be split into 3 meshes.\n",
-        ["pspec halton.owen exr"] = "B8197918AA477E7F",
+        ["pspec halton.owen exr"] = "540455F48B61CCCF",
         ["pspec halton.owen txt"] = "B6B05465D7C8AE9D",
-        ["pspec lhs exr"] = "436FDC4ABA69575D",
+        ["pspec lhs exr"] = "C35E780F5D2A45CD",
         ["pspec lhs txt"] = "EAB2EC5CDCD9C5C3",
-        ["pspec pmj02bn exr"] = "18E6A1565CB82D79",
+        ["pspec pmj02bn exr"] = "2C4F7D1F8BBBD6AA",
         ["pspec pmj02bn txt"] = "4F1E4FA2A24C9A17",
-        ["pspec sobol.z exr"] = "1BEB5EAF3159E828",
+        ["pspec sobol.z exr"] = "AB453A3F9BC8B643",
         ["pspec sobol.z txt"] = "154A4E3B4E122B99",
         ["pspec stdin.dat txt"] = "337D1C118B1B3DF8",
-        ["pspec stratified exr"] = "798201DC3FEE46DD",
+        ["pspec stratified exr"] = "A87C027D9EE2225B",
         ["pspec stratified txt"] = "1240D98099D1866D",
     };
 
@@ -143,7 +143,7 @@ public class ToolsTests
     // tools built with PBRT_FLOAT_AS_DOUBLE.
     private static readonly Dictionary<string, string> ExpectedDouble = new()
     {
-        ["imgtool bloom"] = "96067899FFD58645",
+        ["imgtool bloom"] = "3FABC180BF968DB6",
         ["imgtool cat"] = "C395190F974C32B1",
         ["imgtool convert --acesfilmic --bw"] = "90AE299D2857D54E",
         ["imgtool convert --colorspace ACES2065-1 --preservecolors"] = "B2232F0FC8C27FE4",

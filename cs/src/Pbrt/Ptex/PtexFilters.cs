@@ -1477,7 +1477,7 @@ internal sealed class PtexBicubicFilter : PtexWidth4Filter
 // Separable gaussian filter
 internal sealed class PtexGaussianFilter(PtexReader tx, FilterOptions opts) : PtexWidth4Filter(tx, opts)
 {
-    protected override float kernel(float x) => MathF.Exp(-2.0f * x * x);
+    protected override float kernel(float x) => CpuMath.Exp(-2.0f * x * x);
 }
 
 // Rectangular box filter.
@@ -1586,7 +1586,7 @@ internal struct PtexTriangleKernelIter
 
     private const float scaleG = -0.5f * (PtexTriangleKernel.Width * PtexTriangleKernel.Width);
 
-    private static float gaussian(float x_squared) => MathF.Exp(scaleG * x_squared);
+    private static float gaussian(float x_squared) => CpuMath.Exp(scaleG * x_squared);
 
     // the ellipse equation, Q, is calculated via finite differences (Heckbert '89 pg 57)
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

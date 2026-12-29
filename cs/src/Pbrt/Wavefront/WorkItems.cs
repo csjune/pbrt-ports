@@ -42,6 +42,33 @@ public struct RaySamples
     public IndirectSamples indirect;
     public bool haveSubsurface;
     public SubsurfaceSamples subsurface;
+
+    // Restart at the scattering depth, even when a transparent interface
+    // has advanced the wavefront iteration without consuming a bounce.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static RaySamples Draw(Sampler sampler, Point2i pixel, int sampleIndex, int depth,
+                                    bool haveSubsurface, bool sameSample = false)
+    {
+        int dimension = 6 + (haveSubsurface ? 10 : 7) * depth;
+        if (sameSample)
+            sampler.SetDimension(dimension);
+        else
+            sampler.StartPixelSample(pixel, sampleIndex, dimension);
+
+        RaySamples rs = default;
+        rs.direct.uc = sampler.Get1D();
+        rs.direct.u = sampler.Get2D();
+        rs.indirect.uc = sampler.Get1D();
+        rs.indirect.u = sampler.Get2D();
+        rs.indirect.rr = sampler.Get1D();
+        rs.haveSubsurface = haveSubsurface;
+        if (haveSubsurface)
+        {
+            rs.subsurface.uc = sampler.Get1D();
+            rs.subsurface.u = sampler.Get2D();
+        }
+        return rs;
+    }
 }
 
 // PixelSampleState Definition
@@ -136,6 +163,7 @@ public struct GetBSSRDFAndProbeRayWorkItem
     public Normal3f n, ns;
     public Vector3f dpdus;
     public Point2f uv;
+    public Float time;
     public int depth;
     public MediumInterface mediumInterface;
     public Float etaScale;
@@ -146,13 +174,13 @@ public struct GetBSSRDFAndProbeRayWorkItem
 public struct SubsurfaceScatterWorkItem
 {
     public Point3f p0, p1;
+    public Float time;
     public int depth;
     public Material material;
     public TabulatedBSSRDF bssrdf;
     public SampledWavelengths lambda;
     public SampledSpectrum beta, r_u;
     public Float reservoirPDF;
-    public Float uLight;
     public SubsurfaceInteraction ssi;
     public MediumInterface mediumInterface;
     public Float etaScale;
@@ -162,6 +190,12 @@ public struct SubsurfaceScatterWorkItem
 // MediumSampleWorkItem Definition
 public struct MediumSampleWorkItem
 {
+    internal readonly Ray SpawnInterfaceRay()
+    {
+        Interaction boundary = new(pi, n, ray.time) { mediumInterface = mediumInterface };
+        return boundary.SpawnRay(ray.d);
+    }
+
     // Both enqueue types (have mtl and no hit)
     public Ray ray;
     public int depth;

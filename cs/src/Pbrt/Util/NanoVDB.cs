@@ -835,7 +835,7 @@ public sealed unsafe class NanoVDBFloatGrid
         }
 
         // Exact NanoVDB SampleFromVoxels<FloatTree, 1, false> trilinear interpolation
-        // (uses FMA(w, b - a, a) in Z -> Y -> X order matching CPU v4).
+        // (separately rounded multiply and add in Z, Y, X order).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal float SampleTrilinearExact(NanoVDBFloatGrid grid, float x, float y, float z)
         {
@@ -856,13 +856,13 @@ public sealed unsafe class NanoVDBFloatGrid
             if (lv != null && ((dx < 7u) & (dy < 7u) & (dz < 7u)))
             {
                 float* v = lv + ((dx << 6) | (dy << 3) | dz);
-                float c00 = MathF.FusedMultiplyAdd(uz, v[1] - v[0], v[0]);
-                float c01 = MathF.FusedMultiplyAdd(uz, v[9] - v[8], v[8]);
-                float c10 = MathF.FusedMultiplyAdd(uz, v[65] - v[64], v[64]);
-                float c11 = MathF.FusedMultiplyAdd(uz, v[73] - v[72], v[72]);
-                float c0 = MathF.FusedMultiplyAdd(uy, c01 - c00, c00);
-                float c1 = MathF.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return MathF.FusedMultiplyAdd(ux, c1 - c0, c0);
+                float c00 = v[0] + uz * (v[1] - v[0]);
+                float c01 = v[8] + uz * (v[9] - v[8]);
+                float c10 = v[64] + uz * (v[65] - v[64]);
+                float c11 = v[72] + uz * (v[73] - v[72]);
+                float c0 = c00 + uy * (c01 - c00);
+                float c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
             return SampleTrilinearExactSlow(grid, ci, cj, ck, ux, uy, uz);
@@ -879,13 +879,13 @@ public sealed unsafe class NanoVDBFloatGrid
                 if (lv == null)
                     return constVal;
                 float* v = lv + ((lx << 6) | (ly << 3) | lz);
-                float c00 = MathF.FusedMultiplyAdd(uz, v[1] - v[0], v[0]);
-                float c01 = MathF.FusedMultiplyAdd(uz, v[9] - v[8], v[8]);
-                float c10 = MathF.FusedMultiplyAdd(uz, v[65] - v[64], v[64]);
-                float c11 = MathF.FusedMultiplyAdd(uz, v[73] - v[72], v[72]);
-                float c0 = MathF.FusedMultiplyAdd(uy, c01 - c00, c00);
-                float c1 = MathF.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return MathF.FusedMultiplyAdd(ux, c1 - c0, c0);
+                float c00 = v[0] + uz * (v[1] - v[0]);
+                float c01 = v[8] + uz * (v[9] - v[8]);
+                float c10 = v[64] + uz * (v[65] - v[64]);
+                float c11 = v[72] + uz * (v[73] - v[72]);
+                float c0 = c00 + uy * (c01 - c00);
+                float c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
             int bx = lx == 7 ? 1 : 0;
@@ -898,7 +898,7 @@ public sealed unsafe class NanoVDBFloatGrid
                 if (lv0 == null && lv1 == null)
                 {
                     float w = bx != 0 ? ux : (by != 0 ? uy : uz);
-                    return MathF.FusedMultiplyAdd(w, c1Val - c0Val, c0Val);
+                    return c0Val + w * (c1Val - c0Val);
                 }
 
                 float v000, v001, v010, v011, v100, v101, v110, v111;
@@ -969,16 +969,16 @@ public sealed unsafe class NanoVDBFloatGrid
                     }
                 }
 
-                float c00 = MathF.FusedMultiplyAdd(uz, v001 - v000, v000);
-                float c01 = MathF.FusedMultiplyAdd(uz, v011 - v010, v010);
-                float c10 = MathF.FusedMultiplyAdd(uz, v101 - v100, v100);
-                float c11 = MathF.FusedMultiplyAdd(uz, v111 - v110, v110);
-                float c0 = MathF.FusedMultiplyAdd(uy, c01 - c00, c00);
-                float c1 = MathF.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return MathF.FusedMultiplyAdd(ux, c1 - c0, c0);
+                float c00 = v000 + uz * (v001 - v000);
+                float c01 = v010 + uz * (v011 - v010);
+                float c10 = v100 + uz * (v101 - v100);
+                float c11 = v110 + uz * (v111 - v110);
+                float c0 = c00 + uy * (c01 - c00);
+                float c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
-            static float lerp(float a, float b, float w) => MathF.FusedMultiplyAdd(w, b - a, a);
+            static float lerp(float a, float b, float w) => a + w * (b - a);
             float vz = GetValue(grid, ci, cj, ck);
             float vz1 = GetValue(grid, ci, cj, ck + 1);
             float vy = lerp(vz, vz1, uz);
@@ -1019,13 +1019,13 @@ public sealed unsafe class NanoVDBFloatGrid
             if (lv != null && ((dx < 7u) & (dy < 7u) & (dz < 7u)))
             {
                 float* v = lv + ((dx << 6) | (dy << 3) | dz);
-                double c00 = Math.FusedMultiplyAdd(uz, (double)v[1] - v[0], v[0]);
-                double c01 = Math.FusedMultiplyAdd(uz, (double)v[9] - v[8], v[8]);
-                double c10 = Math.FusedMultiplyAdd(uz, (double)v[65] - v[64], v[64]);
-                double c11 = Math.FusedMultiplyAdd(uz, (double)v[73] - v[72], v[72]);
-                double c0 = Math.FusedMultiplyAdd(uy, c01 - c00, c00);
-                double c1 = Math.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return Math.FusedMultiplyAdd(ux, c1 - c0, c0);
+                double c00 = v[0] + uz * ((double)v[1] - v[0]);
+                double c01 = v[8] + uz * ((double)v[9] - v[8]);
+                double c10 = v[64] + uz * ((double)v[65] - v[64]);
+                double c11 = v[72] + uz * ((double)v[73] - v[72]);
+                double c0 = c00 + uy * (c01 - c00);
+                double c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
             return SampleTrilinearExactSlow(grid, ci, cj, ck, ux, uy, uz);
@@ -1042,13 +1042,13 @@ public sealed unsafe class NanoVDBFloatGrid
                 if (lv == null)
                     return constVal;
                 float* v = lv + ((lx << 6) | (ly << 3) | lz);
-                double c00 = Math.FusedMultiplyAdd(uz, (double)v[1] - v[0], v[0]);
-                double c01 = Math.FusedMultiplyAdd(uz, (double)v[9] - v[8], v[8]);
-                double c10 = Math.FusedMultiplyAdd(uz, (double)v[65] - v[64], v[64]);
-                double c11 = Math.FusedMultiplyAdd(uz, (double)v[73] - v[72], v[72]);
-                double c0 = Math.FusedMultiplyAdd(uy, c01 - c00, c00);
-                double c1 = Math.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return Math.FusedMultiplyAdd(ux, c1 - c0, c0);
+                double c00 = v[0] + uz * ((double)v[1] - v[0]);
+                double c01 = v[8] + uz * ((double)v[9] - v[8]);
+                double c10 = v[64] + uz * ((double)v[65] - v[64]);
+                double c11 = v[72] + uz * ((double)v[73] - v[72]);
+                double c0 = c00 + uy * (c01 - c00);
+                double c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
             int bx = lx == 7 ? 1 : 0;
@@ -1061,7 +1061,7 @@ public sealed unsafe class NanoVDBFloatGrid
                 if (lv0 == null && lv1 == null)
                 {
                     double w = bx != 0 ? ux : (by != 0 ? uy : uz);
-                    return Math.FusedMultiplyAdd(w, (double)c1Val - c0Val, c0Val);
+                    return c0Val + w * ((double)c1Val - c0Val);
                 }
 
                 double v000, v001, v010, v011, v100, v101, v110, v111;
@@ -1120,16 +1120,16 @@ public sealed unsafe class NanoVDBFloatGrid
                         v001 = v011 = v101 = v111 = c1Val;
                 }
 
-                double c00 = Math.FusedMultiplyAdd(uz, v001 - v000, v000);
-                double c01 = Math.FusedMultiplyAdd(uz, v011 - v010, v010);
-                double c10 = Math.FusedMultiplyAdd(uz, v101 - v100, v100);
-                double c11 = Math.FusedMultiplyAdd(uz, v111 - v110, v110);
-                double c0 = Math.FusedMultiplyAdd(uy, c01 - c00, c00);
-                double c1 = Math.FusedMultiplyAdd(uy, c11 - c10, c10);
-                return Math.FusedMultiplyAdd(ux, c1 - c0, c0);
+                double c00 = v000 + uz * (v001 - v000);
+                double c01 = v010 + uz * (v011 - v010);
+                double c10 = v100 + uz * (v101 - v100);
+                double c11 = v110 + uz * (v111 - v110);
+                double c0 = c00 + uy * (c01 - c00);
+                double c1 = c10 + uy * (c11 - c10);
+                return c0 + ux * (c1 - c0);
             }
 
-            static double lerp(double a, double b, double w) => Math.FusedMultiplyAdd(w, b - a, a);
+            static double lerp(double a, double b, double w) => a + w * (b - a);
             double vz = GetValue(grid, ci, cj, ck);
             double vz1 = GetValue(grid, ci, cj, ck + 1);
             double vy = lerp(vz, vz1, uz);
@@ -1460,7 +1460,7 @@ public unsafe struct NanoVDBFastAccessor
             va = Vector128.Create(v[0], v[8], v[64], v[72]);
             vb = Vector128.Create(v[1], v[9], v[65], v[73]);
         }
-        Vector128<float> c = Vector128.FusedMultiplyAdd(Vector128.Create(uz), vb - va, va);
+        Vector128<float> c = va + Vector128.Create(uz) * (vb - va);
         float c00 = c.GetElement(0), c01 = c.GetElement(1);
         float c10 = c.GetElement(2), c11 = c.GetElement(3);
 #else
@@ -1468,14 +1468,14 @@ public unsafe struct NanoVDBFastAccessor
         float v010 = v[8], v011 = v[9];
         float v100 = v[64], v101 = v[65];
         float v110 = v[72], v111 = v[73];
-        float c00 = MathF.FusedMultiplyAdd(uz, v001 - v000, v000);
-        float c01 = MathF.FusedMultiplyAdd(uz, v011 - v010, v010);
-        float c10 = MathF.FusedMultiplyAdd(uz, v101 - v100, v100);
-        float c11 = MathF.FusedMultiplyAdd(uz, v111 - v110, v110);
+        float c00 = v000 + uz * (v001 - v000);
+        float c01 = v010 + uz * (v011 - v010);
+        float c10 = v100 + uz * (v101 - v100);
+        float c11 = v110 + uz * (v111 - v110);
 #endif
-        float c0 = MathF.FusedMultiplyAdd(uy, c01 - c00, c00);
-        float c1 = MathF.FusedMultiplyAdd(uy, c11 - c10, c10);
-        return MathF.FusedMultiplyAdd(ux, c1 - c0, c0);
+        float c0 = c00 + uy * (c01 - c00);
+        float c1 = c10 + uy * (c11 - c10);
+        return c0 + ux * (c1 - c0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1486,18 +1486,18 @@ public unsafe struct NanoVDBFastAccessor
 #if !PBRT_FLOAT_AS_DOUBLE
         Vector128<float> va = Vector128.Create(v000, v010, v100, v110);
         Vector128<float> vb = Vector128.Create(v001, v011, v101, v111);
-        Vector128<float> c = Vector128.FusedMultiplyAdd(Vector128.Create(uz), vb - va, va);
+        Vector128<float> c = va + Vector128.Create(uz) * (vb - va);
         float c00 = c.GetElement(0), c01 = c.GetElement(1);
         float c10 = c.GetElement(2), c11 = c.GetElement(3);
 #else
-        float c00 = MathF.FusedMultiplyAdd(uz, v001 - v000, v000);
-        float c01 = MathF.FusedMultiplyAdd(uz, v011 - v010, v010);
-        float c10 = MathF.FusedMultiplyAdd(uz, v101 - v100, v100);
-        float c11 = MathF.FusedMultiplyAdd(uz, v111 - v110, v110);
+        float c00 = v000 + uz * (v001 - v000);
+        float c01 = v010 + uz * (v011 - v010);
+        float c10 = v100 + uz * (v101 - v100);
+        float c11 = v110 + uz * (v111 - v110);
 #endif
-        float c0 = MathF.FusedMultiplyAdd(uy, c01 - c00, c00);
-        float c1 = MathF.FusedMultiplyAdd(uy, c11 - c10, c10);
-        return MathF.FusedMultiplyAdd(ux, c1 - c0, c0);
+        float c0 = c00 + uy * (c01 - c00);
+        float c1 = c10 + uy * (c11 - c10);
+        return c0 + ux * (c1 - c0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1607,7 +1607,7 @@ public unsafe struct NanoVDBFastAccessor
             if (lv0 == null && lv1 == null)
             {
                 float w = bx != 0 ? ux : (by != 0 ? uy : uz);
-                return MathF.FusedMultiplyAdd(w, c1Val - c0Val, c0Val);
+                return c0Val + w * (c1Val - c0Val);
             }
 
             float v000, v001, v010, v011, v100, v101, v110, v111;
@@ -1682,40 +1682,40 @@ public unsafe struct NanoVDBFastAccessor
         }
 
         // 2-axis / 3-axis corner fallback (~4.3% of lookups)
-        static float fmaLerp(float a, float b, float w) => MathF.FusedMultiplyAdd(w, b - a, a);
+        static float lerp(float a, float b, float w) => a + w * (b - a);
         float vz = GetValueNoKeepAlive(ci, cj, ck);
         float vz1 = GetValueNoKeepAlive(ci, cj, ck + 1);
-        float vy = fmaLerp(vz, vz1, uz);
+        float vy = lerp(vz, vz1, uz);
 
         vz1 = GetValueNoKeepAlive(ci, cj + 1, ck + 1);
         vz = GetValueNoKeepAlive(ci, cj + 1, ck);
-        float vy1 = fmaLerp(vz, vz1, uz);
+        float vy1 = lerp(vz, vz1, uz);
 
-        float vx = fmaLerp(vy, vy1, uy);
+        float vx = lerp(vy, vy1, uy);
 
         vz = GetValueNoKeepAlive(ci + 1, cj + 1, ck);
         vz1 = GetValueNoKeepAlive(ci + 1, cj + 1, ck + 1);
-        vy1 = fmaLerp(vz, vz1, uz);
+        vy1 = lerp(vz, vz1, uz);
 
         vz1 = GetValueNoKeepAlive(ci + 1, cj, ck + 1);
         vz = GetValueNoKeepAlive(ci + 1, cj, ck);
-        vy = fmaLerp(vz, vz1, uz);
+        vy = lerp(vz, vz1, uz);
 
-        float vx1 = fmaLerp(vy, vy1, uy);
-        return fmaLerp(vx, vx1, ux);
+        float vx1 = lerp(vy, vy1, uy);
+        return lerp(vx, vx1, ux);
     }
 
 #if PBRT_FLOAT_AS_DOUBLE
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double TrilinearLeaf(float* v, double ux, double uy, double uz)
     {
-        double c00 = Math.FusedMultiplyAdd(uz, (double)v[1] - v[0], v[0]);
-        double c01 = Math.FusedMultiplyAdd(uz, (double)v[9] - v[8], v[8]);
-        double c10 = Math.FusedMultiplyAdd(uz, (double)v[65] - v[64], v[64]);
-        double c11 = Math.FusedMultiplyAdd(uz, (double)v[73] - v[72], v[72]);
-        double c0 = Math.FusedMultiplyAdd(uy, c01 - c00, c00);
-        double c1 = Math.FusedMultiplyAdd(uy, c11 - c10, c10);
-        return Math.FusedMultiplyAdd(ux, c1 - c0, c0);
+        double c00 = v[0] + uz * ((double)v[1] - v[0]);
+        double c01 = v[8] + uz * ((double)v[9] - v[8]);
+        double c10 = v[64] + uz * ((double)v[65] - v[64]);
+        double c11 = v[72] + uz * ((double)v[73] - v[72]);
+        double c0 = c00 + uy * (c01 - c00);
+        double c1 = c10 + uy * (c11 - c10);
+        return c0 + ux * (c1 - c0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1723,13 +1723,13 @@ public unsafe struct NanoVDBFastAccessor
                                      double v100, double v101, double v110, double v111,
                                      double ux, double uy, double uz)
     {
-        double c00 = Math.FusedMultiplyAdd(uz, v001 - v000, v000);
-        double c01 = Math.FusedMultiplyAdd(uz, v011 - v010, v010);
-        double c10 = Math.FusedMultiplyAdd(uz, v101 - v100, v100);
-        double c11 = Math.FusedMultiplyAdd(uz, v111 - v110, v110);
-        double c0 = Math.FusedMultiplyAdd(uy, c01 - c00, c00);
-        double c1 = Math.FusedMultiplyAdd(uy, c11 - c10, c10);
-        return Math.FusedMultiplyAdd(ux, c1 - c0, c0);
+        double c00 = v000 + uz * (v001 - v000);
+        double c01 = v010 + uz * (v011 - v010);
+        double c10 = v100 + uz * (v101 - v100);
+        double c11 = v110 + uz * (v111 - v110);
+        double c0 = c00 + uy * (c01 - c00);
+        double c1 = c10 + uy * (c11 - c10);
+        return c0 + ux * (c1 - c0);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1777,7 +1777,7 @@ public unsafe struct NanoVDBFastAccessor
             if (lv0 == null && lv1 == null)
             {
                 double w = bx != 0 ? ux : (by != 0 ? uy : uz);
-                return Math.FusedMultiplyAdd(w, (double)c1Val - c0Val, c0Val);
+                return c0Val + w * ((double)c1Val - c0Val);
             }
 
             double v000, v001, v010, v011, v100, v101, v110, v111;
@@ -1839,27 +1839,27 @@ public unsafe struct NanoVDBFastAccessor
             return Trilinear8(v000, v001, v010, v011, v100, v101, v110, v111, ux, uy, uz);
         }
 
-        static double fmaLerp(double a, double b, double w) => Math.FusedMultiplyAdd(w, b - a, a);
+        static double lerp(double a, double b, double w) => a + w * (b - a);
         double vz = GetValueNoKeepAlive(ci, cj, ck);
         double vz1 = GetValueNoKeepAlive(ci, cj, ck + 1);
-        double vy = fmaLerp(vz, vz1, uz);
+        double vy = lerp(vz, vz1, uz);
 
         vz1 = GetValueNoKeepAlive(ci, cj + 1, ck + 1);
         vz = GetValueNoKeepAlive(ci, cj + 1, ck);
-        double vy1 = fmaLerp(vz, vz1, uz);
+        double vy1 = lerp(vz, vz1, uz);
 
-        double vx = fmaLerp(vy, vy1, uy);
+        double vx = lerp(vy, vy1, uy);
 
         vz = GetValueNoKeepAlive(ci + 1, cj + 1, ck);
         vz1 = GetValueNoKeepAlive(ci + 1, cj + 1, ck + 1);
-        vy1 = fmaLerp(vz, vz1, uz);
+        vy1 = lerp(vz, vz1, uz);
 
         vz1 = GetValueNoKeepAlive(ci + 1, cj, ck + 1);
         vz = GetValueNoKeepAlive(ci + 1, cj, ck);
-        vy = fmaLerp(vz, vz1, uz);
+        vy = lerp(vz, vz1, uz);
 
-        double vx1 = fmaLerp(vy, vy1, uy);
-        return fmaLerp(vx, vx1, ux);
+        double vx1 = lerp(vy, vy1, uy);
+        return lerp(vx, vx1, ux);
     }
 #endif
 }

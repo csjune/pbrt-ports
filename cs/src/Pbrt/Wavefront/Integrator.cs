@@ -630,7 +630,7 @@ public sealed partial class WavefrontPathIntegrator
             // Enqueue camera ray for intersection tests
             if (hasCameraRay)
             {
-                Ray ray = movingFromCamera.IsIdentity() ? cr.ray : movingFromCamera.Apply(cr.ray);
+                Ray ray = movingFromCamera.Apply(cr.ray);
                 rayQueue.PushCameraRay(ray, lambda, pixelIndex);
                 pixelSampleState.cameraRayWeight[pixelIndex] = cr.weight;
             }
@@ -671,35 +671,9 @@ public sealed partial class WavefrontPathIntegrator
         RayQueue rayQueue = CurrentRayQueue(wavefrontDepth);
         ForAllQueued(rayQueue, (in RayWorkItem w) =>
         {
-            // Generate samples for ray segment at current sample index
-            // Find first sample dimension
-            int dimension = 6 + 7 * w.depth;
-            if (haveSubsurface)
-                dimension += 3 * w.depth;
-
-            // Initialize _Sampler_ for pixel, sample index, and dimension
-            Sampler pixelSampler = samplers.Value!;
             Point2i pPixel = pixelSampleState.pPixel[w.pixelIndex];
-            pixelSampler.StartPixelSample(pPixel, sampleIndex, dimension);
-
-            // Initialize _RaySamples_ structure with sample values
-            RaySamples rs = new();
-            rs.direct.uc = pixelSampler.Get1D();
-            rs.direct.u = pixelSampler.Get2D();
-            // Initialize remaining samples in _rs_
-            rs.indirect.uc = pixelSampler.Get1D();
-            rs.indirect.u = pixelSampler.Get2D();
-            rs.indirect.rr = pixelSampler.Get1D();
-            // Possibly initialize subsurface subsurface samples in _rs_
-            rs.haveSubsurface = haveSubsurface;
-            if (haveSubsurface)
-            {
-                rs.subsurface.uc = pixelSampler.Get1D();
-                rs.subsurface.u = pixelSampler.Get2D();
-            }
-
-            // Store _RaySamples_ in pixel sample state
-            pixelSampleState.samples[w.pixelIndex] = rs;
+            pixelSampleState.samples[w.pixelIndex] =
+                RaySamples.Draw(samplers.Value!, pPixel, sampleIndex, w.depth, haveSubsurface);
         });
     }
 

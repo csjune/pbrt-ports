@@ -257,6 +257,10 @@ public struct Vertex
         Float invDist2 = 1 / LengthSquared(w);
         if (next.IsOnSurface())
             pdf *= AbsDot(next.ng(), w * FMath.Sqrt(invDist2));
+        // Parallel rays project the image plane directly onto the first
+        // surface, without the inverse-square solid-angle Jacobian.
+        if (type == VertexType.Camera && ei.camera is OrthographicCamera { HasDeltaDirection: true } ortho)
+            return pdf / ortho.ImageArea;
         return pdf * invDist2;
     }
 
@@ -360,6 +364,17 @@ public struct Vertex
 // BDPT Utility Functions
 public static class Bdpt
 {
+    // Camera importance is defined on the full film. MLT samples continuous
+    // bounds, while light tracing and BDPT draw paths per pixel in the crop.
+    internal static Float CameraSplatScale(Film film, Float sampleArea)
+    {
+        Point2i resolution = film.FullResolution();
+        return (Float)resolution.x * resolution.y / sampleArea;
+    }
+
+    internal static Vertex CameraEndpoint(Camera camera, Float time) =>
+        Vertex.CreateCamera(camera, new Interaction(default, time, (Medium?)null), new SampledSpectrum(1));
+
     public static Float CorrectShadingNormal(in SurfaceInteraction isect, Vector3f wo, Vector3f wi,
                                              TransportMode mode)
     {
@@ -464,15 +479,23 @@ public static class Bdpt
 
     public static int GenerateCameraSubpath(Integrator integrator, in RayDifferential ray,
                                             ref SampledWavelengths lambda, Sampler sampler, int maxDepth,
-                                            Camera camera, Vertex[] path, bool regularize)
+                                            Camera camera, Vertex[] path, bool regularize) =>
+        GenerateCameraSubpath(integrator, new CameraRayDifferential(ray), ref lambda, sampler,
+                              maxDepth, camera, path, regularize);
+
+    internal static int GenerateCameraSubpath(Integrator integrator, in CameraRayDifferential cr,
+                                              ref SampledWavelengths lambda, Sampler sampler, int maxDepth,
+                                              Camera camera, Vertex[] path, bool regularize)
     {
         if (maxDepth == 0)
             return 0;
         SampledSpectrum beta = new(1f);
         // Generate first vertex on camera subpath and start random walk
-        path[0] = Vertex.CreateCamera(camera, ray, beta);
-        camera.PDF_We(ray, out _, out Float pdfDir);
-        return RandomWalk(integrator, ref lambda, ray, sampler, camera, beta, pdfDir, maxDepth - 1,
+        path[0] = Vertex.CreateCamera(camera, cr.ray, beta);
+        Float pdfDir = cr.pdfDir;
+        if (pdfDir == 0)
+            camera.PDF_We(cr.ray, out _, out pdfDir);
+        return RandomWalk(integrator, ref lambda, cr.ray, sampler, camera, beta, pdfDir, maxDepth - 1,
                           TransportMode.Radiance, path, 1, regularize) + 1;
     }
 
@@ -584,6 +607,11 @@ public static class Bdpt
             // Handle surface interaction for path generation
             ref SurfaceInteraction isect = ref s.intr;
             // Get BSDF and skip over medium boundaries
+            if (isect.material == null)
+            {
+                isect.SkipIntersection(ref ray, s.tHit);
+                continue;
+            }
             BSDF bsdf = isect.GetBSDF(ray, ref lambda, camera, sampler, forceDifferentials: ray.hasDifferentials);
             if (!bsdf)
             {
@@ -657,6 +685,15 @@ public static class Bdpt
                                   Vertex[] cameraVertices, in Vertex sampled, int s, int t,
                                   LightSampler lightSampler)
     {
+        Film film = camera.GetFilm();
+        return MISWeight(integrator, CameraSplatScale(film, film.PixelBounds().Area()), lightVertices,
+                         cameraVertices, sampled, null, s, t, lightSampler);
+    }
+
+    private static Float MISWeight(Integrator integrator, Float splatScale, Vertex[] lightVertices,
+                                   Vertex[] cameraVertices, in Vertex sampled, Float? cameraPdfDir,
+                                   int s, int t, LightSampler lightSampler)
+    {
         if (s + t == 2)
             return 1;
         Float sumRi = 0;
@@ -720,16 +757,16 @@ public static class Bdpt
 
         // Update reverse density of vertices $\pq{}_{s-1}$ and $\pq{}_{s-2}$
         if (qs >= 0)
-            lightVertices[qs].pdfRev = cameraVertices[pt].PDF(integrator,
-                                                              in VertexAtOrEmpty(cameraVertices, ptMinus),
-                                                              ptMinus >= 0, in lightVertices[qs]);
+        {
+            // The sampled lens point may move across a stop edge if projected again.
+            lightVertices[qs].pdfRev = t == 1 && cameraPdfDir.HasValue
+                ? cameraVertices[pt].ConvertDensity(cameraPdfDir.Value, in lightVertices[qs])
+                : cameraVertices[pt].PDF(integrator, in VertexAtOrEmpty(cameraVertices, ptMinus),
+                                         ptMinus >= 0, in lightVertices[qs]);
+        }
         if (qsMinus >= 0)
             lightVertices[qsMinus].pdfRev = lightVertices[qs].PDF(integrator, in VertexAtOrEmpty(cameraVertices, pt),
                                                                   pt >= 0, in lightVertices[qsMinus]);
-
-        Film film = camera.GetFilm();
-        Float splatScale = (Float)film.FullResolution().x * (Float)film.FullResolution().y /
-                           (Float)film.PixelBounds().Area();
 
         // Consider hypothetical connection strategies along the camera subpath
         Float ri = 1;
@@ -794,6 +831,18 @@ public static class Bdpt
                                               LightSampler lightSampler, Camera camera, Sampler sampler,
                                               out Point2f? pRaster, out Float misWeightOut)
     {
+        Film film = camera.GetFilm();
+        return ConnectBDPT(integrator, ref lambda, lightVertices, cameraVertices, s, t, lightSampler,
+                           camera, sampler, CameraSplatScale(film, film.PixelBounds().Area()),
+                           out pRaster, out misWeightOut);
+    }
+
+    [SkipLocalsInit]
+    internal static SampledSpectrum ConnectBDPT(Integrator integrator, ref SampledWavelengths lambda,
+                                                Vertex[] lightVertices, Vertex[] cameraVertices, int s, int t,
+                                                LightSampler lightSampler, Camera camera, Sampler sampler,
+                                                Float splatScale, out Point2f? pRaster, out Float misWeightOut)
+    {
         pRaster = null;
         SampledSpectrum L = new(0f);
         // Ignore invalid connections related to infinite area lights
@@ -805,6 +854,7 @@ public static class Bdpt
 
         // Perform connection and write contribution to _L_
         Unsafe.SkipInit(out Vertex sampled);
+        Float cameraPdfDir = 0;
         if (s == 0)
         {
             // Interpret the camera subpath as a complete path
@@ -825,6 +875,7 @@ public static class Bdpt
                     pRaster = cs.pRaster;
                     // Initialize dynamically sampled vertex and _L_ for $t=1$ case
                     sampled = Vertex.CreateCamera(camera, cs.pLens, cs.Wi / cs.pdf);
+                    cameraPdfDir = cs.pdfDir;
                     L = qs.beta * qs.f(sampled, TransportMode.Importance) * sampled.beta;
                     if (qs.IsOnSurface())
                     {
@@ -838,9 +889,7 @@ public static class Bdpt
                         L *= integrator.Tr(cs.pRef, cs.pLens, lambda, sampler);
 
                         // See https://github.com/mmp/pbrt-v4/issues/347
-                        Film film = camera.GetFilm();
-                        L *= (Float)film.FullResolution().x * (Float)film.FullResolution().y /
-                             (Float)film.PixelBounds().Area();
+                        L *= splatScale;
                     }
                 }
             }
@@ -915,8 +964,8 @@ public static class Bdpt
             PathIntegrator.zeroRadiancePaths.Num();
         PathIntegrator.pathLength.Add(s + t - 2);
         // Compute MIS weight for connection strategy
-        Float misWeight = L ? MISWeight(integrator, camera, lightVertices, cameraVertices, sampled, s, t,
-                                        lightSampler)
+        Float misWeight = L ? MISWeight(integrator, splatScale, lightVertices, cameraVertices, sampled,
+                                        cameraPdfDir, s, t, lightSampler)
                             : 0f;
         DCHECK(!IsNaN(misWeight));
         L *= misWeight;
@@ -970,11 +1019,7 @@ public sealed class BDPTIntegrator : RayIntegrator
 
                     string filename = $"bdpt_d{depth:D2}_s{s:D2}_t{t:D2}.exr";
 
-                    FilmBaseParameters p = new(camera.GetFilm().FullResolution(),
-                                               new Bounds2i(new Point2i(0, 0), camera.GetFilm().FullResolution()),
-                                               new BoxFilter(), camera.GetFilm().Diagonal() * 1000,
-                                               PixelSensor.CreateDefault(), filename);
-                    weightFilms[Bdpt.BufferIndex(s, t)] = new RGBFilm(p, RGBColorSpace.sRGB);
+                    weightFilms[Bdpt.BufferIndex(s, t)] = RGBFilm.CreateMatching(camera.GetFilm(), filename);
                 }
             }
         }
@@ -1004,10 +1049,19 @@ public sealed class BDPTIntegrator : RayIntegrator
         }
     }
 
-    private static readonly StatRareCheck rareBdptCameraWi = new(1e-3, "!cs.HasValue");
-
     public override SampledSpectrum Li(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
-                                       bool initializeVisibleSurface, ref VisibleSurface visibleSurface)
+                                       bool initializeVisibleSurface, ref VisibleSurface visibleSurface) =>
+        EvaluateConnections(default, null, true, new CameraRayDifferential(ray), ref lambda, sampler);
+
+    internal override SampledSpectrum EvaluateCameraSample(
+        Point2i pPixel, in CameraSample sample, bool hasRay, in CameraRayDifferential cr,
+        ref SampledWavelengths lambda, Sampler sampler, bool initializeVisibleSurface,
+        ref VisibleSurface visibleSurface, ref NanoVDBFastAccessor nvdbAcc) =>
+        EvaluateConnections(pPixel, sample, hasRay, in cr, ref lambda, sampler);
+
+    private SampledSpectrum EvaluateConnections(Point2i pPixel, CameraSample? sample, bool hasRay,
+                                                in CameraRayDifferential cr, ref SampledWavelengths lambda,
+                                                Sampler sampler)
     {
         // Trace the camera and light subpaths
         Vertex[] cameraVertices, lightVertices;
@@ -1019,50 +1073,57 @@ public sealed class BDPTIntegrator : RayIntegrator
             cameraVertices = new Vertex[maxDepth + 2];
             lightVertices = new Vertex[maxDepth + 1];
         }
-        int nCamera = Bdpt.GenerateCameraSubpath(this, ray, ref lambda, sampler, maxDepth + 2, camera,
-                                                 cameraVertices, regularize);
+        int nCamera = 1;
+        if (hasRay)
+            nCamera = Bdpt.GenerateCameraSubpath(this, in cr, ref lambda, sampler, maxDepth + 2, camera,
+                                                cameraVertices, regularize);
+        else
+            // The t=1 strategy samples its own lens point at this exposure time.
+            cameraVertices[0] = Bdpt.CameraEndpoint(camera, camera.SampleTime(sample!.Value.time));
+
         int nLight = Bdpt.GenerateLightSubpath(this, ref lambda, sampler, camera, maxDepth + 1,
                                                cameraVertices[0].time(), lightSampler, lightVertices, regularize);
 
         SampledSpectrum L = new(0f);
-        // Execute all BDPT connection strategies
-        for (int t = 1; t <= nCamera; ++t)
+        Film film = camera.GetFilm();
+        Float splatScale = Bdpt.CameraSplatScale(film, film.PixelBounds().Area());
+        // Rejection of an emitted ray does not affect independent s=1 sampling.
+        int maxLight = Math.Max(nLight, 1);
+        // Each camera strategy needs the main film's filter-weight denominator,
+        // even for samples where the required subpath ended early.
+        bool visualize = sample.HasValue && weightFilms.Length != 0;
+        int lastCamera = visualize ? maxDepth + 2 : nCamera;
+        for (int t = 1; t <= lastCamera; ++t)
         {
-            for (int s = 0; s <= nLight; ++s)
+            int lastLight = visualize && t > 1 ? maxDepth + 2 - t : maxLight;
+            for (int s = 0; s <= lastLight; ++s)
             {
                 int depth = t + s - 2;
                 if ((s == 1 && t == 1) || depth < 0 || depth > maxDepth)
                     continue;
-                // Execute the $(s, t)$ connection strategy and update _L_
-                SampledSpectrum Lpath = Bdpt.ConnectBDPT(this, ref lambda, lightVertices, cameraVertices, s, t,
-                                                         lightSampler, camera, sampler, out Point2f? pFilmNew,
-                                                         out Float misWeight);
-                if (Lpath.IsNonZero() && (visualizeStrategies || visualizeWeights))
+
+                Point2f? pFilmNew = null;
+                Float misWeight = 0;
+                SampledSpectrum Lpath = new(0f);
+                if (t <= nCamera && s <= maxLight)
+                    Lpath = Bdpt.ConnectBDPT(this, ref lambda, lightVertices, cameraVertices, s, t,
+                                             lightSampler, camera, sampler, splatScale, out pFilmNew, out misWeight);
+                if (visualize)
                 {
-                    SampledSpectrum value = new();
-                    if (visualizeStrategies)
-                        value = misWeight == 0 ? new SampledSpectrum(0f) : Lpath / misWeight;
-                    if (visualizeWeights)
-                        value = Lpath;
-                    if (pFilmNew is Point2f pf)
-                        weightFilms[Bdpt.BufferIndex(s, t)]!.AddSplat(pf, value, lambda);
+                    Film output = weightFilms[Bdpt.BufferIndex(s, t)]!;
+                    SampledSpectrum value = Lpath;
+                    if (!visualizeWeights && misWeight != 0)
+                        value /= misWeight;
+                    if (t == 1)
+                    {
+                        if (pFilmNew is Point2f pf && value.IsNonZero())
+                            output.AddSplat(pf, value, lambda);
+                    }
                     else
                     {
-                        // Unfortunately we no longer have the pixel
-                        // coordinates of the sample easily available, so we
-                        // need to go back to the camera and ask for them; here
-                        // we take a point a little bit along the camera ray
-                        // and ask the camera to reproject that for us.
-                        //
-                        // Double unfortunately, this doesn't quite work for
-                        // scenes where the camera has a finite aperture, since
-                        // we don't have the CameraSample either so just have
-                        // to pass (0.5,0.5) in for the lens sample...
-                        CameraWiSample? cs = camera.SampleWi(new Interaction(ray.At(100f), (MediumInterface?)null),
-                                                             new Point2f(0.5f, 0.5f), ref lambda);
-                        CHECK_RARE(rareBdptCameraWi, !cs.HasValue);
-                        if (cs.HasValue)
-                            weightFilms[Bdpt.BufferIndex(s, t)]!.AddSplat(cs.Value.pRaster, value, lambda);
+                        if (hasRay)
+                            value *= cr.weight;
+                        output.AddSample(pPixel, value, lambda, in VisibleSurface.Empty, sample!.Value.filterWeight);
                     }
                 }
                 if (t != 1)
@@ -1070,7 +1131,7 @@ public sealed class BDPTIntegrator : RayIntegrator
                 else if (Lpath)
                 {
                     CHECK(pFilmNew.HasValue);
-                    camera.GetFilm().AddSplat(pFilmNew!.Value, Lpath, lambda);
+                    film.AddSplat(pFilmNew!.Value, Lpath, lambda);
                 }
             }
         }
@@ -1086,8 +1147,6 @@ public sealed class BDPTIntegrator : RayIntegrator
     public static BDPTIntegrator Create(ParameterDictionary parameters, Camera camera, Sampler sampler,
                                         Primitive? aggregate, List<Light> lights, FileLoc? loc)
     {
-        if (camera is not PerspectiveCamera)
-            ErrorExit("Only the \"perspective\" camera is currently supported with the \"bdpt\" integrator.");
         int maxDepth = parameters.GetOneInt("maxdepth", 5);
         bool visualizeStrategies = parameters.GetOneBool("visualizestrategies", false);
         bool visualizeWeights = parameters.GetOneBool("visualizeweights", false);
@@ -1188,32 +1247,60 @@ public sealed class MLTIntegrator : Integrator
         cameraSample.time = sampler.Get1D();
         cameraSample.pLens = sampler.Get2D();
 
-        // Generate camera ray for MLT camera path
-        if (!camera.TryGenerateRayDifferential(in cameraSample, ref lambda, out CameraRayDifferential crd) ||
-            !crd.weight)
-            return new SampledSpectrum(0f);
-        Float rayDiffScale = sampler.SamplesPerPixel() == mutationsPerPixel
-            ? mltRayDiffScale
-            : FMath.Max((Float).125f, 1 / FMath.Sqrt((Float)sampler.SamplesPerPixel()));
-        crd.ray.ScaleDifferentials(rayDiffScale);
+        SampledSpectrum cameraWeight = new(1);
+        if (t == 1)
+        {
+            // ConnectBDPT samples a new endpoint independently of pLens.
+            cameraVertices[0] = Bdpt.CameraEndpoint(camera, camera.SampleTime(cameraSample.time));
+        }
+        else
+        {
+            if (!camera.TryGenerateRayDifferential(in cameraSample, ref lambda, out CameraRayDifferential crd) ||
+                !crd.weight)
+                return new SampledSpectrum(0f);
+            cameraWeight = crd.weight;
+            Float rayDiffScale = sampler.SamplesPerPixel() == mutationsPerPixel
+                ? mltRayDiffScale
+                : FMath.Max((Float).125f, 1 / FMath.Sqrt((Float)sampler.SamplesPerPixel()));
+            crd.ray.ScaleDifferentials(rayDiffScale);
 
-        if (Bdpt.GenerateCameraSubpath(this, crd.ray, ref lambda, sampler, t, camera, cameraVertices,
-                                       regularize) != t)
-            return new SampledSpectrum(0f);
+            if (Bdpt.GenerateCameraSubpath(this, in crd, ref lambda, sampler, t, camera, cameraVertices,
+                                          regularize) != t)
+                return new SampledSpectrum(0f);
+        }
 
-        // Generate a light subpath with exactly _s_ vertices
+        // The s=1 strategy draws its own direct light in ConnectBDPT.
         sampler.StartStream(lightStreamIndex);
-        if (Bdpt.GenerateLightSubpath(this, ref lambda, sampler, camera, s, cameraVertices[0].time(), lightSampler,
-                                      lightVertices, regularize) != s)
+        int nLight = Bdpt.GenerateLightSubpath(this, ref lambda, sampler, camera, s, cameraVertices[0].time(),
+                                              lightSampler, lightVertices, regularize);
+        if (s > 1 && nLight != s)
             return new SampledSpectrum(0f);
 
-        // Execute connection strategy and return the radiance estimate
         sampler.StartStream(connectionStreamIndex);
+        Float splatScale = Bdpt.CameraSplatScale(camera.GetFilm(), sampleBounds.Area());
         SampledSpectrum L = Bdpt.ConnectBDPT(this, ref lambda, lightVertices, cameraVertices, s, t, lightSampler,
-                                             camera, sampler, out Point2f? pRasterNew, out _) * nStrategies;
+                                             camera, sampler, splatScale, out Point2f? pRasterNew, out _) * nStrategies;
         if (pRasterNew is Point2f pr)
             pRaster = pr;
-        return L;
+        return L * cameraWeight;
+    }
+
+    // Round the complete continuous-area budget once, including for a
+    // subpixel filter, and normalize by the work actually performed.
+    internal static long MutationBudget(Float sampleArea, int mutationsPerPixel, out Float mutationsPerArea)
+    {
+        double budget = Math.Ceiling((double)sampleArea * mutationsPerPixel);
+        if (!(budget > 0 && budget < (double)long.MaxValue))
+            ErrorExit("MLT mutation count is outside the supported range.");
+        mutationsPerArea = (Float)(budget / sampleArea);
+        return (long)budget;
+    }
+
+    internal static long ChainMutations(long total, int chains, int i)
+    {
+        // Split the remainder separately to avoid overflowing i * total.
+        long remainder = total % chains;
+        return total / chains + (i + 1) * remainder / chains - i * remainder / chains;
     }
 
     public override void Render()
@@ -1288,22 +1375,23 @@ public sealed class MLTIntegrator : Integrator
         AliasTable bootstrapTable = new(bootstrapWeights);
         Float b = (Float)((Float)(maxDepth + 1) / (Float)bootstrapWeights.Length * sumWeights);
 
+        Film film = camera.GetFilm();
+        Float sampleArea = film.SampleBounds().Area();
+        long nTotalMutations = MutationBudget(sampleArea, mutationsPerPixel, out Float mutationsPerArea);
+
         // Set up connection to display server, if enabled
-        int finishedChains = 0;
+        long finishedMutations = 0;
         if (Options.displayServer.Length > 0)
         {
-            DisplayDynamic(camera.GetFilm().GetFilename(),
-                           new Point2i(camera.GetFilm().PixelBounds().Diagonal()), ["R", "G", "B"],
+            DisplayDynamic(film.GetFilename(), new Point2i(film.PixelBounds().Diagonal()), ["R", "G", "B"],
                            (Bounds2i bounds, float[][] displayValue) =>
                            {
-                               Film film = camera.GetFilm();
                                Bounds2i pixelBounds = film.PixelBounds();
+                               long done = Volatile.Read(ref finishedMutations);
+                               Float scale = b / FMath.Max(1, (Float)((double)done / sampleArea));
                                int index = 0;
                                foreach (Point2i p in bounds)
                                {
-                                   Float finishedPixelMutations =
-                                       (Float)Volatile.Read(ref finishedChains) / (Float)nChains * mutationsPerPixel;
-                                   Float scale = b / FMath.Max(1, finishedPixelMutations);
                                    RGB rgb = film.GetPixelRGB(pixelBounds.pMin + p, scale);
                                    for (int c = 0; c < 3; ++c)
                                        displayValue[c][index] = (float)rgb[c];
@@ -1313,8 +1401,6 @@ public sealed class MLTIntegrator : Integrator
         }
 
         // Follow _nChains_ Markov chains to render image
-        Film film = camera.GetFilm();
-        long nTotalMutations = (long)film.SampleBounds().Area() * mutationsPerPixel;
         ProgressReporter progressRender = new(nChains, "Rendering", Options.quiet);
         // Run _nChains_ Markov chains in parallel
         ParallelFor(0, nChains, (long ii) =>
@@ -1322,8 +1408,7 @@ public sealed class MLTIntegrator : Integrator
             (Vertex[] cameraVertices, Vertex[] lightVertices) = threadVertices.Value;
             int i = (int)ii;
             // Compute number of mutations to apply in current Markov chain
-            long nChainMutations = Math.Min((i + 1) * nTotalMutations / nChains, nTotalMutations) -
-                                   i * nTotalMutations / nChains;
+            long nChainMutations = ChainMutations(nTotalMutations, nChains, i);
 
             // Select initial state from the set of bootstrap samples
             RNG rng = new((ulong)i);
@@ -1375,7 +1460,7 @@ public sealed class MLTIntegrator : Integrator
                 Stats.StatsReportPixelEnd(new Point2i(pCurrent));
             }
 
-            Interlocked.Increment(ref finishedChains);
+            Interlocked.Add(ref finishedMutations, nChainMutations);
             progressRender.Update(1);
         });
 
@@ -1384,7 +1469,7 @@ public sealed class MLTIntegrator : Integrator
         // Store final image computed with MLT
         ImageMetadata metadata = new() { renderTimeSeconds = (float)timer.ElapsedSeconds() };
         camera.InitMetadata(metadata);
-        camera.GetFilm().WriteImage(metadata, b / mutationsPerPixel);
+        film.WriteImage(metadata, b / mutationsPerArea);
         DisconnectFromDisplayServer();
     }
 
@@ -1397,14 +1482,24 @@ public sealed class MLTIntegrator : Integrator
     public static MLTIntegrator Create(ParameterDictionary parameters, Camera camera, Primitive? aggregate,
                                        List<Light> lights, FileLoc? loc)
     {
-        if (camera is not PerspectiveCamera)
-            ErrorExit("Only the \"perspective\" camera is currently supported with the \"mlt\" integrator.");
         int maxDepth = parameters.GetOneInt("maxdepth", 5);
         int nBootstrap = parameters.GetOneInt("bootstrapsamples", 100000);
-        long nChains = parameters.GetOneInt("chains", 1000);
+        int nChains = parameters.GetOneInt("chains", 1000);
         int mutationsPerPixel = parameters.GetOneInt("mutationsperpixel", 100);
+        if (maxDepth < 0)
+            ErrorExit(loc, $"MLT maxdepth must be nonnegative (got {maxDepth}).");
+        if (nBootstrap <= 0)
+            ErrorExit(loc, $"MLT bootstrapsamples must be positive (got {nBootstrap}).");
+        if (nChains <= 0)
+            ErrorExit(loc, $"MLT chains must be positive (got {nChains}).");
+        if (mutationsPerPixel <= 0)
+            ErrorExit(loc, $"MLT mutationsperpixel must be positive (got {mutationsPerPixel}).");
         if (Options.pixelSamples is int ps)
+        {
             mutationsPerPixel = ps;
+            if (mutationsPerPixel <= 0)
+                ErrorExit(loc, $"MLT --spp must be positive (got {mutationsPerPixel}).");
+        }
         Float largeStepProbability = parameters.GetOneFloat("largestepprobability", 0.3f);
         Float sigma = parameters.GetOneFloat("sigma", .01f);
         if (Options.quickRender)
@@ -1413,7 +1508,7 @@ public sealed class MLTIntegrator : Integrator
             nBootstrap = Math.Max(1, nBootstrap / 16);
         }
         bool regularize = parameters.GetOneBool("regularize", false);
-        return new MLTIntegrator(camera, aggregate, lights, maxDepth, nBootstrap, (int)nChains, mutationsPerPixel,
+        return new MLTIntegrator(camera, aggregate, lights, maxDepth, nBootstrap, nChains, mutationsPerPixel,
                                  sigma, largeStepProbability, regularize);
     }
 }

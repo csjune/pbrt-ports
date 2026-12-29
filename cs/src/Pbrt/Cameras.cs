@@ -80,26 +80,12 @@ public sealed class CameraTransform
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Normal3f RenderFromCamera(Normal3f n, Float time) =>
         renderFromCameraIsIdentity ? n : renderFromCamera.Apply(n, time);
+    // Even an identity transform offsets a ray by its origin error.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public Ray RenderFromCamera(in Ray r) =>
-        renderFromCameraIsIdentity ? r : renderFromCamera.Interpolate(r.time).ApplyCameraRay(r);
+    public Ray RenderFromCamera(in Ray r) => renderFromCamera.Apply(r);
 
-    public RayDifferential RenderFromCamera(in RayDifferential r)
-    {
-        if (renderFromCameraIsIdentity)
-            return r;
-        Transform transform = renderFromCamera.Interpolate(r.time);
-        RayDifferential result = new(transform.ApplyCameraRay((Ray)r));
-        if (r.hasDifferentials)
-        {
-            result.hasDifferentials = true;
-            result.rxOrigin = transform.Apply(r.rxOrigin);
-            result.ryOrigin = transform.Apply(r.ryOrigin);
-            result.rxDirection = transform.ApplyCameraDirection(r.rxDirection);
-            result.ryDirection = transform.ApplyCameraDirection(r.ryDirection);
-        }
-        return result;
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public RayDifferential RenderFromCamera(in RayDifferential r) => renderFromCamera.Apply(r);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector3f CameraFromRender(Vector3f v, Float time) =>
@@ -121,16 +107,19 @@ public struct CameraWiSample
     public SampledSpectrum Wi;
     public Vector3f wi;
     public Float pdf;
+    // Reverse directional density at the sampled lens point, for BDPT.
+    public Float pdfDir;
     public Point2f pRaster;
     public Interaction pRef, pLens;
 
     // CameraWiSample Public Methods
     public CameraWiSample(in SampledSpectrum Wi, Vector3f wi, Float pdf, Point2f pRaster, in Interaction pRef,
-                          in Interaction pLens)
+                          in Interaction pLens, Float pdfDir = 0)
     {
         this.Wi = Wi;
         this.wi = wi;
         this.pdf = pdf;
+        this.pdfDir = pdfDir;
         this.pRaster = pRaster;
         this.pRef = pRef;
         this.pLens = pLens;
@@ -142,13 +131,16 @@ public struct CameraRay
 {
     public Ray ray;
     public SampledSpectrum weight = new(1);
+    // A real lens computes this before transforming the ray to render space.
+    public Float pdfDir;
 
     public CameraRay(in Ray ray) => this.ray = ray;
 
-    public CameraRay(in Ray ray, in SampledSpectrum weight)
+    public CameraRay(in Ray ray, in SampledSpectrum weight, Float pdfDir = 0)
     {
         this.ray = ray;
         this.weight = weight;
+        this.pdfDir = pdfDir;
     }
 }
 
@@ -157,13 +149,16 @@ public struct CameraRayDifferential
 {
     public RayDifferential ray;
     public SampledSpectrum weight = new(1);
+    // A real lens computes this before transforming the ray to render space.
+    public Float pdfDir;
 
     public CameraRayDifferential(in RayDifferential ray) => this.ray = ray;
 
-    public CameraRayDifferential(in RayDifferential ray, in SampledSpectrum weight)
+    public CameraRayDifferential(in RayDifferential ray, in SampledSpectrum weight, Float pdfDir = 0)
     {
         this.ray = ray;
         this.weight = weight;
+        this.pdfDir = pdfDir;
     }
 }
 
@@ -375,6 +370,10 @@ public abstract class CameraBase : Camera
                     "the system may crash as a result of this.");
     }
 
+    // Applying a ray transform can move the origin slightly past the lens.
+    protected static Float CameraOriginTolerance(in Ray ray) =>
+        Gamma(32) * FMath.Max(1, MaxComponentValue(Abs(new Vector3f(ray.o))));
+
     protected static bool TryGenerateRayDifferential(Camera camera, in CameraSample sample,
                                                      ref SampledWavelengths lambda, out CameraRayDifferential result)
     {
@@ -419,7 +418,7 @@ public abstract class CameraBase : Camera
 
         // Return approximate ray differential and weight
         rd.hasDifferentials = hasRx && hasRy;
-        result = new CameraRayDifferential(rd, cr.weight);
+        result = new CameraRayDifferential(rd, cr.weight, cr.pdfDir);
         return true;
     }
 
@@ -536,19 +535,27 @@ public sealed class OrthographicCamera : ProjectiveCamera
     // OrthographicCamera Private Members
     private readonly Vector3f dxCamera, dyCamera;
 
+    internal bool HasDeltaDirection => lensRadius <= 0;
+    internal Float ImageArea { get; }
+
     // OrthographicCamera Public Methods
     public OrthographicCamera(CameraBaseParameters baseParameters, Bounds2f screenWindow, Float lensRadius,
                               Float focalDist)
         : base(baseParameters, Orthographic(0, 1), screenWindow, lensRadius, focalDist)
     {
+        ImageArea = FMath.Abs(screenWindow.Area());
         // Compute differential changes in origin for orthographic camera rays
         dxCamera = cameraFromRaster.Apply(new Vector3f(1, 0, 0));
         dyCamera = cameraFromRaster.Apply(new Vector3f(0, 1, 0));
 
-        // Compute minimum differentials for orthographic camera
-        minDirDifferentialX = minDirDifferentialY = new Vector3f(0, 0, 0);
-        minPosDifferentialX = dxCamera;
-        minPosDifferentialY = dyCamera;
+        if (HasDeltaDirection)
+        {
+            minDirDifferentialX = minDirDifferentialY = default;
+            minPosDifferentialX = dxCamera;
+            minPosDifferentialY = dyCamera;
+        }
+        else
+            FindMinimumDifferentials(this);
     }
 
     // OrthographicCamera Method Definitions
@@ -600,20 +607,12 @@ public sealed class OrthographicCamera : ProjectiveCamera
             Float ft = focalDistance / ray.d.z;
             Point3f pFocus = ray.At(ft);
 
-            // Update ray for effect of lens
-            Point3f lensOrigin = new(pLens.x, pLens.y, 0);
-            ray.o = lensOrigin;
+            // Keep the offset rays on the same lens sample and focus plane.
+            ray.o = new Point3f(pLens.x, pLens.y, 0);
             ray.d = Normalize(pFocus - ray.o);
-
-            // Compute _OrthographicCamera_ ray differentials accounting for lens
-            Float ftDiff = focalDistance / ray.d.z;
-            Point3f pFocusX = pCamera + dxCamera + (ftDiff * new Vector3f(0, 0, 1));
-            ray.rxOrigin = lensOrigin;
-            ray.rxDirection = Normalize(pFocusX - lensOrigin);
-
-            Point3f pFocusY = pCamera + dyCamera + (ftDiff * new Vector3f(0, 0, 1));
-            ray.ryOrigin = lensOrigin;
-            ray.ryDirection = Normalize(pFocusY - lensOrigin);
+            ray.rxOrigin = ray.ryOrigin = ray.o;
+            ray.rxDirection = Normalize(pFocus + dxCamera - ray.o);
+            ray.ryDirection = Normalize(pFocus + dyCamera - ray.o);
         }
         else
         {
@@ -642,23 +641,96 @@ public sealed class OrthographicCamera : ProjectiveCamera
         return new OrthographicCamera(cameraBaseParameters, screen, lensradius, focaldistance);
     }
 
-    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRaster2)
+    private Float EvaluateRay(in Ray ray, out Point2f raster, out Float pdfPos, out Float pdfDir)
     {
-        LOG_FATAL("We() unimplemented for OrthographicCamera");
-        pRaster2 = default;
-        return default;
+        pdfPos = pdfDir = 0;
+        raster = default;
+        Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+        Point3f o = fromRender.Apply(ray.o);
+        Vector3f d = SurfaceInteraction.NormalizeSurfaceVector(fromRender.Apply(ray.d));
+        Float tolerance = CameraOriginTolerance(ray);
+        if (FMath.Abs(o.z) > tolerance || !(ImageArea > 0))
+            return 0;
+
+        Point3f pFilm = o;
+        Float pPos, pDir, cosTheta;
+        if (HasDeltaDirection)
+        {
+            if (!(d.z > 0) || FMath.Abs(d.x) > Gamma(32) || FMath.Abs(d.y) > Gamma(32))
+                return 0;
+            pPos = 1 / ImageArea;
+            pDir = cosTheta = 1;
+        }
+        else
+        {
+            // Project the screen window at the focus plane to solid angle.
+            if (!(d.z * focalDistance > 0) || Sqr(o.x) + Sqr(o.y) > Sqr(lensRadius + tolerance))
+                return 0;
+            Float t = (focalDistance - o.z) / d.z;
+            if (!IsFinite(t))
+                return 0;
+            pFilm = o + t * d;
+            cosTheta = FMath.Abs(d.z);
+            pPos = 1 / (Pi * Sqr(lensRadius));
+            pDir = Sqr(focalDistance / cosTheta) / (ImageArea * cosTheta);
+        }
+
+        Point3f p = cameraFromRaster.ApplyInverse(pFilm);
+        raster = new Point2f(p.x, p.y);
+        Float importance = pPos * pDir / cosTheta;
+        if (!Inside(raster, film.SampleBounds()) || !(importance > 0) || !IsFinite(importance))
+            return 0;
+        pdfPos = pPos;
+        pdfDir = pDir;
+        return importance;
     }
 
-    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir)
-    {
-        LOG_FATAL("PDF_We() unimplemented for OrthographicCamera");
-        pdfPos = pdfDir = 0;
-    }
+    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRasterOut) =>
+        new(EvaluateRay(ray, out pRasterOut, out _, out _));
+
+    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir) =>
+        EvaluateRay(ray, out _, out pdfPos, out pdfDir);
 
     public override CameraWiSample? SampleWi(in Interaction @ref, Point2f u, ref SampledWavelengths lambda)
     {
-        LOG_FATAL("SampleWi() unimplemented for OrthographicCamera");
-        return null;
+        Transform toRender = cameraTransform.RenderFromCamera().Interpolate(@ref.time);
+        Vector3f n = Normalize(toRender.Apply(new Vector3f(0, 0, 1)));
+        Point3f pLens;
+        Vector3f wi;
+        Float pdf = 1;
+        if (HasDeltaDirection)
+        {
+            // Exactly one parallel ray reaches the reference point.
+            Point3f p = toRender.ApplyInverse(@ref.p());
+            if (!(p.z > 0))
+                return null;
+            wi = -n;
+            pLens = toRender.Apply(new Point3f(p.x, p.y, 0));
+        }
+        else
+        {
+            Point2f disk = lensRadius * SampleUniformDiskConcentric(u);
+            pLens = toRender.Apply(new Point3f(disk.x, disk.y, 0));
+            if (focalDistance < 0)
+                n = -n;
+            wi = pLens - @ref.p();
+            Float dist2 = LengthSquared(wi);
+            if (!(dist2 > 0) || !IsFinite(dist2))
+                return null;
+            wi /= FMath.Sqrt(dist2);
+            Float cosTheta = -Dot(n, wi);
+            if (!(cosTheta > 0))
+                return null;
+            pdf = dist2 / (cosTheta * Pi * Sqr(lensRadius));
+            if (!(pdf > 0) || !IsFinite(pdf))
+                return null;
+        }
+
+        Interaction lens = new(pLens, new Normal3f(n), @ref.time, medium);
+        SampledSpectrum Wi = new(EvaluateRay(lens.SpawnRay(-wi), out Point2f raster, out _, out Float pdfDir));
+        if (!Wi)
+            return null;
+        return new CameraWiSample(Wi, wi, pdf, raster, @ref, lens, pdfDir);
     }
 
     public override string ToString() =>
@@ -670,7 +742,6 @@ public sealed class PerspectiveCamera : ProjectiveCamera
 {
     // PerspectiveCamera Private Members
     private readonly Vector3f dxCamera, dyCamera;
-    private readonly Float cosTotalWidth;
     private readonly Float A;
 
     // PerspectiveCamera Public Methods
@@ -681,13 +752,6 @@ public sealed class PerspectiveCamera : ProjectiveCamera
         // Compute differential changes in origin for perspective camera rays
         dxCamera = cameraFromRaster.Apply(new Point3f(1, 0, 0)) - cameraFromRaster.Apply(new Point3f(0, 0, 0));
         dyCamera = cameraFromRaster.Apply(new Point3f(0, 1, 0)) - cameraFromRaster.Apply(new Point3f(0, 0, 0));
-
-        // Compute _cosTotalWidth_ for perspective camera
-        Point2f radius = new(film.GetFilter().Radius());
-        Point3f pCorner = new(-radius.x, -radius.y, 0f);
-        Vector3f wCornerCamera = Normalize(new Vector3f(cameraFromRaster.Apply(pCorner)));
-        cosTotalWidth = wCornerCamera.z;
-        DCHECK_LT(.9999 * cosTotalWidth, (double)FMath.Cos(Radians(fov / 2)));
 
         // Compute image plane area at $z=1$ for _PerspectiveCamera_
         Point2i res = film.FullResolution();
@@ -790,7 +854,7 @@ public sealed class PerspectiveCamera : ProjectiveCamera
 
     public override string ToString() =>
         $"[ PerspectiveCamera {BaseToString()} dxCamera: {dxCamera} dyCamera: {dyCamera} " +
-        $"A: {FloatToString(A)} cosTotalWidth: {FloatToString(cosTotalWidth)} ]";
+        $"A: {FloatToString(A)} ]";
 
     public static PerspectiveCamera Create(ParameterDictionary parameters, CameraTransform cameraTransform,
                                            Film film, Medium? medium, FileLoc? loc)
@@ -804,62 +868,38 @@ public sealed class PerspectiveCamera : ProjectiveCamera
         return new PerspectiveCamera(cameraBaseParameters, fov, screen, lensradius, focaldistance);
     }
 
-    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRasterOut)
+    private Float EvaluateRay(in Ray ray, out Point2f raster, out Float pdfPos, out Float pdfDir)
     {
-        pRasterOut = default;
-        // Check if ray is forward-facing with respect to the camera
+        raster = default;
+        pdfPos = pdfDir = 0;
+        // An off-axis window or finite aperture need not fit the cone through
+        // one corner. Test the actual point on the raster.
         Float cosTheta = Dot(ray.d, RenderFromCamera(new Vector3f(0, 0, 1), ray.time));
-        if (cosTheta <= cosTotalWidth)
-            return new SampledSpectrum(0f);
+        if (!(cosTheta > 0))
+            return 0;
+        Float t = (lensRadius > 0 ? focalDistance : 1) / cosTheta;
+        if (!IsFinite(t))
+            return 0;
+        Point3f p = cameraFromRaster.ApplyInverse(CameraFromRender(ray.At(t), ray.time));
+        raster = new Point2f(p.x, p.y);
+        if (!Inside(raster, film.SampleBounds()))
+            return 0;
 
-        // Map ray $(\p{}, \w{})$ onto the raster grid
-        Point3f pFocus = ray.At((lensRadius > 0 ? focalDistance : 1) / cosTheta);
-        Point3f pCamera = CameraFromRender(pFocus, ray.time);
-        Point3f pRaster = cameraFromRaster.ApplyInverse(pCamera);
-
-        // Return raster position if requested
-        pRasterOut = new Point2f(pRaster.x, pRaster.y);
-
-        // Return zero importance for out of bounds points
-        Bounds2f sampleBounds = film.SampleBounds();
-        if (!Inside(new Point2f(pRaster.x, pRaster.y), sampleBounds))
-            return new SampledSpectrum(0f);
-
-        // Compute lens area of perspective camera
-        Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
-
-        // Return importance for point on image plane
-        return new SampledSpectrum(1 / (A * lensArea * Pow(cosTheta, 4)));
-    }
-
-    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir)
-    {
-        // Return zero PDF values if ray direction is not front-facing
-        Float cosTheta = Dot(ray.d, RenderFromCamera(new Vector3f(0, 0, 1), ray.time));
-        if (cosTheta <= cosTotalWidth)
-        {
-            pdfPos = pdfDir = 0;
-            return;
-        }
-
-        // Map ray $(\p{}, \w{})$ onto the raster grid
-        Point3f pFocus = ray.At((lensRadius > 0 ? focalDistance : 1) / cosTheta);
-        Point3f pCamera = CameraFromRender(pFocus, ray.time);
-        Point3f pRaster = cameraFromRaster.ApplyInverse(pCamera);
-
-        // Return zero probability for out of bounds points
-        Bounds2f sampleBounds = film.SampleBounds();
-        if (!Inside(new Point2f(pRaster.x, pRaster.y), sampleBounds))
-        {
-            pdfPos = pdfDir = 0;
-            return;
-        }
-
-        // Compute lens area  and return perspective camera probabilities
-        Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
+        Float lensArea = lensRadius != 0 ? Pi * Sqr(lensRadius) : 1;
+        Float importance = 1 / (A * lensArea * Pow(cosTheta, 4));
+        Float dir = 1 / (A * Pow(cosTheta, 3));
+        if (!(importance > 0) || !IsFinite(importance) || !(dir > 0) || !IsFinite(dir))
+            return 0;
         pdfPos = 1 / lensArea;
-        pdfDir = 1 / (A * Pow(cosTheta, 3));
+        pdfDir = dir;
+        return importance;
     }
+
+    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRasterOut) =>
+        new(EvaluateRay(ray, out pRasterOut, out _, out _));
+
+    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir) =>
+        EvaluateRay(ray, out _, out pdfPos, out pdfDir);
 
     public override CameraWiSample? SampleWi(in Interaction @ref, Point2f u, ref SampledWavelengths lambda)
     {
@@ -872,17 +912,22 @@ public sealed class PerspectiveCamera : ProjectiveCamera
         // Find incident direction to camera _wi_ at _ref_
         Vector3f wi = lensIntr.p() - @ref.p();
         Float dist = Length(wi);
+        if (!(dist > 0) || !IsFinite(dist))
+            return null;
         wi /= dist;
 
         // Compute PDF for importance arriving at _ref_
         Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
-        Float pdf = Sqr(dist) / (AbsDot(lensIntr.n, wi) * lensArea);
-
-        // Compute importance and return _CameraWiSample_
-        SampledSpectrum Wi = We(lensIntr.SpawnRay(-wi), ref lambda, out Point2f pRaster);
+        Float cosLens = AbsDot(lensIntr.n, wi);
+        if (!(cosLens > 0))
+            return null;
+        Float pdf = Sqr(dist) / (cosLens * lensArea);
+        if (!(pdf > 0) || !IsFinite(pdf))
+            return null;
+        SampledSpectrum Wi = new(EvaluateRay(lensIntr.SpawnRay(-wi), out Point2f raster, out _, out Float pdfDir));
         if (!Wi)
             return null;
-        return new CameraWiSample(Wi, wi, pdf, pRaster, @ref, lensIntr);
+        return new CameraWiSample(Wi, wi, pdf, raster, @ref, lensIntr, pdfDir);
     }
 }
 
@@ -918,6 +963,10 @@ public sealed class SphericalCamera : CameraBase
         else
         {
             // Compute ray direction using equal area mapping
+            // A wide filter on a small film can cross several edges.
+            for (int i = 0; i < 2; ++i)
+                if (uv[i] < -1 || uv[i] > 2)
+                    uv[i] -= 2 * FMath.Floor(uv[i] / 2);
             uv = WrapEqualAreaSquare(uv);
             dir = EqualAreaSquareToSphere(uv);
         }
@@ -962,23 +1011,132 @@ public sealed class SphericalCamera : CameraBase
         return new SphericalCamera(cameraBaseParameters, mapping);
     }
 
-    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRaster2)
+    // Count the preimages of a direction inside the filter support and
+    // select one uniformly. A splat near a seam can lie outside the film.
+    private Float SphericalRaster(Point2f p, Point2i res, Bounds2f bounds, Float u, out Point2f raster)
     {
-        LOG_FATAL("We() unimplemented for SphericalCamera");
-        pRaster2 = default;
-        return default;
+        raster = p;
+        Float w = res.x, h = res.y;
+        Float dx = FMath.Max(-bounds.pMin.x, bounds.pMax.x - w);
+        Float dy = FMath.Max(-bounds.pMin.y, bounds.pMax.y - h);
+        if (Inside(p, bounds) && (dx <= 0 || (p.x > dx && p.x < w - dx)) &&
+            (dy <= 0 || (p.y > dy && p.y < h - dy)))
+            return 1;
+
+        Span<Point2f> origin = stackalloc Point2f[4];
+        origin[0] = p;
+        int n;
+        Float xPeriod, yPeriod = 2 * h;
+        if (mapping == Mapping.EquiRectangular)
+        {
+            // Crossing a pole shifts longitude by a half turn.
+            origin[1] = new Point2f(p.x + w / 2, -p.y);
+            n = 2;
+            xPeriod = w;
+        }
+        else
+        {
+            origin[1] = new Point2f(-p.x, h - p.y);
+            origin[2] = new Point2f(w - p.x, -p.y);
+            origin[3] = new Point2f(p.x + w, p.y + h);
+            n = 4;
+            xPeriod = 2 * w;
+        }
+
+        Span<Float> count = stackalloc Float[4], nx = stackalloc Float[4];
+        Float total = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            ref Point2f q = ref origin[i];
+            q.x += xPeriod * FMath.Ceiling((bounds.pMin.x - q.x) / xPeriod);
+            q.y += yPeriod * FMath.Ceiling((bounds.pMin.y - q.y) / yPeriod);
+            nx[i] = FMath.Floor((bounds.pMax.x - q.x) / xPeriod) + 1;
+            Float ny = FMath.Floor((bounds.pMax.y - q.y) / yPeriod) + 1;
+            count[i] = nx[i] * ny;
+            for (int j = 0; j < i; ++j)
+                if (origin[j] == q)
+                    count[i] = 0;
+            total += count[i];
+        }
+        if (!(total > 0) || !IsFinite(total))
+            return 0;
+
+        Float index = FMath.Min(FMath.Floor(u * total), total - 1);
+        for (int i = 0; i < n; ++i)
+        {
+            if (index < count[i])
+            {
+                Float y = FMath.Floor(index / nx[i]), x = index - y * nx[i];
+                raster = origin[i] + new Vector2f(x * xPeriod, y * yPeriod);
+                return total;
+            }
+            index -= count[i];
+        }
+        return 0;
     }
+
+    private Float EvaluateRay(in Ray ray, out Point2f raster, Float sampleU = 0)
+    {
+        raster = default;
+        Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+        if (MaxComponentValue(Abs(new Vector3f(fromRender.Apply(ray.o)))) > CameraOriginTolerance(ray))
+            return 0;
+        Vector3f d = SurfaceInteraction.NormalizeSurfaceVector(fromRender.Apply(ray.d));
+        if (d == default)
+            return 0;
+        (d.y, d.z) = (d.z, d.y);
+        Float x = FMath.Abs(d.x), y = FMath.Abs(d.y);
+        Float hi = FMath.Max(x, y), lo = FMath.Min(x, y);
+        Float sinTheta = hi == 0 ? 0 : hi * FMath.Sqrt(1 + Sqr(lo / hi));
+        Point2f uv;
+        Float pdf;
+        if (mapping == Mapping.EquiRectangular)
+        {
+            // Longitude has a singular Jacobian at the poles.
+            if (sinTheta == 0)
+                return 0;
+            uv = new Point2f(SphericalPhi(d) / (2 * Pi), FMath.Atan2(sinTheta, d.z) / Pi);
+            pdf = 1 / (2 * Sqr(Pi) * sinTheta);
+        }
+        else
+        {
+            // Avoid subtracting nearly equal numbers close to a pole.
+            Float r = FMath.Min(1, sinTheta / FMath.Sqrt(1 + FMath.Abs(d.z)));
+            Float v = r == 0 ? 0 : r * (2 / Pi) * FMath.Atan2(y, x), u = r - v;
+            if (d.z < 0)
+                (u, v) = (1 - v, 1 - u);
+            uv = new Point2f((1 + FMath.CopySign(u, d.x)) / 2, (1 + FMath.CopySign(v, d.y)) / 2);
+            pdf = Inv4Pi;
+        }
+        Point2i res = film.FullResolution();
+        Point2f p = new(uv.x * res.x, uv.y * res.y);
+        Float count = SphericalRaster(p, res, film.SampleBounds(), sampleU, out raster);
+        return count > 0 && IsFinite(pdf * count) ? pdf * count : 0;
+    }
+
+    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRasterOut) =>
+        new(EvaluateRay(ray, out pRasterOut));
 
     public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir)
     {
-        LOG_FATAL("PDF_We() unimplemented for SphericalCamera");
-        pdfPos = pdfDir = 0;
+        pdfDir = EvaluateRay(ray, out _);
+        pdfPos = pdfDir > 0 ? 1 : 0;
     }
 
     public override CameraWiSample? SampleWi(in Interaction @ref, Point2f u, ref SampledWavelengths lambda)
     {
-        LOG_FATAL("SampleWi() unimplemented for SphericalCamera");
-        return null;
+        Point3f pLens = RenderFromCamera(new Point3f(0, 0, 0), @ref.time);
+        Vector3f wi = pLens - @ref.p();
+        Float dist2 = LengthSquared(wi);
+        if (!(dist2 > 0) || !IsFinite(dist2))
+            return null;
+        wi /= FMath.Sqrt(dist2);
+        // A point sensor has no preferred orientation.
+        Interaction lens = new(pLens, new Normal3f(-wi), @ref.time, medium);
+        Float Wi = EvaluateRay(lens.SpawnRay(-wi), out Point2f raster, u.x);
+        if (!(Wi > 0))
+            return null;
+        return new CameraWiSample(new SampledSpectrum(Wi), wi, dist2, raster, @ref, lens, Wi);
     }
 
     public override string ToString() =>
@@ -1011,7 +1169,49 @@ public sealed class RealisticCamera : CameraBase
             $"apertureRadius: {FloatToString(apertureRadius)} ]";
     }
 
+    // Sample a curved front element by area on its spherical cap. The cap
+    // height formula avoids cancellation for a nearly flat element.
+    private readonly struct FrontElement
+    {
+        public readonly Float z, radius, aperture, height, area;
+
+        public FrontElement(Float z, LensElementInterface element, Float maskRadius)
+        {
+            this.z = z;
+            radius = element.curvatureRadius;
+            if (radius == 0)
+            {
+                aperture = element.apertureRadius * maskRadius;
+                height = 0;
+                area = Pi * Sqr(aperture);
+            }
+            else
+            {
+                Float r = FMath.Abs(radius);
+                aperture = FMath.Min(r, element.apertureRadius);
+                height = Sqr(aperture) / (r + SafeSqrt((r - aperture) * (r + aperture)));
+                area = 2 * Pi * r * height;
+            }
+        }
+
+        public Point3f Sample(Point2f u)
+        {
+            Point2f d = SampleUniformDiskConcentric(u);
+            if (radius == 0)
+                return new Point3f(aperture * d.x, aperture * d.y, z);
+            Float s = height * (Sqr(d.x) + Sqr(d.y));
+            Float scale = SafeSqrt(height * (2 * FMath.Abs(radius) - s));
+            return new Point3f(d.x * scale, d.y * scale, z - FMath.CopySign(s, radius));
+        }
+
+        public Normal3f Normal(Point3f p) => radius == 0
+            ? new Normal3f(0, 0, 1)
+            : Normalize(new Normal3f(p.x / radius, p.y / radius, 1 + (p.z - z) / radius));
+    }
+
     // RealisticCamera Private Members
+    private readonly FrontElement front;
+    private readonly Float maskRadius = 1;
     private readonly Bounds2f physicalExtent;
     private readonly LensElementInterface[] elementInterfaces;
     private readonly Image apertureImage;
@@ -1058,8 +1258,27 @@ public sealed class RealisticCamera : CameraBase
         }
         elementInterfaces = [.. interfaces];
 
+        // Pupil bounds rotate around the optical axis, but the mask does
+        // not. Include the bilinear support of each nonzero texel.
+        if ((bool)apertureImage)
+        {
+            Point2i res = apertureImage.Resolution();
+            Float maxR2 = 0;
+            for (int iy = 0; iy < res.y; ++iy)
+                for (int ix = 0; ix < res.x; ++ix)
+                {
+                    if (apertureImage.GetChannel(new Point2i(ix, iy), 0) == 0)
+                        continue;
+                    Float dx = (Math.Abs(2 * ix + 1 - res.x) + 2) / (Float)res.x;
+                    Float dy = (Math.Abs(2 * iy + 1 - res.y) + 2) / (Float)res.y;
+                    maxR2 = FMath.Max(maxR2, Sqr(dx) + Sqr(dy));
+                }
+            maskRadius = NextFloatUp(FMath.Sqrt(maxR2));
+        }
+
         // Compute lens--film distance for given focus distance
         elementInterfaces[^1].thickness = FocusThickLens(focusDistance);
+        front = new FrontElement(LensFrontZ(), elementInterfaces[0], maskRadius);
 
         // Compute exit pupil bounds at sampled points on the film
         int nSamples = 64;
@@ -1114,9 +1333,18 @@ public sealed class RealisticCamera : CameraBase
         return true;
     }
 
+    private Float StopTransmission(Point3f p, Float radius)
+    {
+        if (!(radius > 0) || Sqr(p.x) + Sqr(p.y) > Sqr(maskRadius * radius))
+            return 0;
+        Point2f uv = new((p.x / radius + 1) / 2, (p.y / radius + 1) / 2);
+        return apertureImage.BilerpChannel(uv, 0, WrapMode.Black);
+    }
+
     private Float TraceLensesFromFilm(in Ray rCamera) => TraceLensesFromFilm(rCamera, out _, false);
 
-    private Float TraceLensesFromFilm(in Ray rCamera, out Ray rOut, bool wantOut = true)
+    private Float TraceLensesFromFilm(in Ray rCamera, out Ray rOut, bool wantOut = true,
+                                      bool boundPupil = false)
     {
         rOut = default;
         Float elementZ = 0, weight = 1;
@@ -1151,18 +1379,18 @@ public sealed class RealisticCamera : CameraBase
 
             // Test intersection point against element aperture
             Point3f pHit = rLens.At(t);
-            if (isStop && (bool)apertureImage)
+            if (isStop && (bool)apertureImage && !boundPupil)
             {
-                // Check intersection point against _apertureImage_
-                Point2f uv = new((pHit.x / element.apertureRadius + 1) / 2, (pHit.y / element.apertureRadius + 1) / 2);
-                weight = apertureImage.BilerpChannel(uv, 0, WrapMode.Black);
+                weight *= StopTransmission(pHit, element.apertureRadius);
                 if (weight == 0)
                     return 0;
             }
             else
             {
-                // Check intersection point against spherical aperture
-                if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(element.apertureRadius))
+                Float radius = element.apertureRadius;
+                if (isStop && boundPupil)
+                    radius *= maskRadius;
+                if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(radius))
                     return 0;
             }
             rLens.o = pHit;
@@ -1237,6 +1465,8 @@ public sealed class RealisticCamera : CameraBase
         const int nSamples = 1024 * 1024;
         // Compute bounding box of projection of rear element on sampling plane
         Float rearRadius = RearElementRadius();
+        if (elementInterfaces[^1].curvatureRadius == 0)
+            rearRadius *= FMath.Max(1, maskRadius);
         Bounds2f projRearBounds = new(new Point2f(-1.5f * rearRadius, -1.5f * rearRadius),
                                       new Point2f(1.5f * rearRadius, 1.5f * rearRadius));
 
@@ -1250,7 +1480,7 @@ public sealed class RealisticCamera : CameraBase
 
             // Expand pupil bounds if ray makes it through the lens system
             if (!Inside(new Point2f(pRear.x, pRear.y), pupilBounds) &&
-                TraceLensesFromFilm(new Ray(pFilm, pRear - pFilm)) != 0)
+                TraceLensesFromFilm(new Ray(pFilm, pRear - pFilm), out _, wantOut: false, boundPupil: true) != 0)
                 pupilBounds = Union(pupilBounds, new Point2f(pRear.x, pRear.y));
         }
 
@@ -1267,13 +1497,32 @@ public sealed class RealisticCamera : CameraBase
         return pupilBounds;
     }
 
+    private Bounds2f ExitPupilBounds(Float rFilm)
+    {
+        int n = exitPupilBounds.Length;
+        Float index = FMath.Min(n, rFilm / (film.Diagonal() / 2) * n);
+        int i = Math.Min(n - 1, (int)index);
+        Bounds2f bounds = exitPupilBounds[i];
+
+        // A reverse trace can fall on either side of a bin boundary. Blend
+        // toward the union near the boundary without shrinking the support.
+        const Float width = 1f / 16;
+        Float f = index - i;
+        if (f >= width && f <= 1 - width)
+            return bounds;
+        int j = f < width ? i - 1 : i + 1;
+        if (j < 0 || j >= n || bounds.IsDegenerate() || exitPupilBounds[j].IsDegenerate())
+            return bounds;
+        Bounds2f both = Union(bounds, exitPupilBounds[j]);
+        Float t = SmoothStep(FMath.Min(f, 1 - f), 0, width);
+        return Union(bounds, new Bounds2f(Lerp(t, both.pMin, bounds.pMin), Lerp(t, both.pMax, bounds.pMax)));
+    }
+
     private ExitPupilSample? SampleExitPupil(Point2f pFilm, Point2f uLens)
     {
         // Find exit pupil bound for sample distance from film center
         Float rFilm = FMath.Sqrt(Sqr(pFilm.x) + Sqr(pFilm.y));
-        int rIndex = (int)(rFilm / (film.Diagonal() / 2) * exitPupilBounds.Length);
-        rIndex = Math.Min(exitPupilBounds.Length - 1, rIndex);
-        Bounds2f pupilBounds = exitPupilBounds[rIndex];
+        Bounds2f pupilBounds = ExitPupilBounds(rFilm);
         if (pupilBounds.IsDegenerate())
             return null;
 
@@ -1311,6 +1560,12 @@ public sealed class RealisticCamera : CameraBase
             return false;
         }
 
+        // Preserve the direction PDF before the render-space transform can
+        // round a valid ray across the edge of a stop.
+        Float cosTheta = Normalize(rFilm.d).z;
+        Float cosScene = Dot(front.Normal(ray.o), Normalize(ray.d));
+        Float pdfDir = DirectionPDF(cosScene, cosTheta, eps.pdf);
+
         // Finish initialization of _RealisticCamera_ ray
         ray.time = SampleTime(sample.time);
         ray.medium = medium;
@@ -1318,10 +1573,9 @@ public sealed class RealisticCamera : CameraBase
         ray.d = Normalize(ray.d);
 
         // Compute weighting for _RealisticCamera_ ray
-        Float cosTheta = Normalize(rFilm.d).z;
         weight *= Pow(cosTheta, 4) / (eps.pdf * Sqr(LensRearZ()));
 
-        result = new CameraRay(ray, new SampledSpectrum(weight));
+        result = new CameraRay(ray, new SampledSpectrum(weight), pdfDir);
         return true;
     }
 
@@ -1335,13 +1589,16 @@ public sealed class RealisticCamera : CameraBase
     public override CameraRayDifferential? GenerateRayDifferential(CameraSample sample, ref SampledWavelengths lambda) =>
         GenerateRayDifferential(this, sample, ref lambda);
 
-    private Float TraceLensesFromScene(in Ray rCamera, out Ray rOut)
+    private Float TraceLensesFromScene(in Ray rCamera, out Ray rOut, Normal3f? frontNormal = null)
     {
         rOut = default;
-        Float elementZ = -LensFrontZ();
-        // Transform _rCamera_ from camera to lens system space
-        Transform LensFromCamera = Scale(1, 1, -1);
-        Ray rLens = LensFromCamera.Apply(rCamera);
+        Float elementZ = -LensFrontZ(), weight = 1;
+        // Focusing starts outside the lens. Reverse sampling starts on the
+        // known surface and must not offset or intersect that element again.
+        Ray rLens = frontNormal.HasValue
+            ? new Ray(new Point3f(rCamera.o.x, rCamera.o.y, -rCamera.o.z),
+                      new Vector3f(rCamera.d.x, rCamera.d.y, -rCamera.d.z), rCamera.time)
+            : LensFromCamera.Apply(rCamera);
         for (int i = 0; i < elementInterfaces.Length; ++i)
         {
             ref readonly LensElementInterface element = ref elementInterfaces[i];
@@ -1349,7 +1606,12 @@ public sealed class RealisticCamera : CameraBase
             Float t;
             Normal3f n = default;
             bool isStop = (element.curvatureRadius == 0);
-            if (isStop)
+            if (i == 0 && frontNormal is Normal3f normal)
+            {
+                t = 0;
+                n = new Normal3f(normal.x, normal.y, -normal.z);
+            }
+            else if (isStop)
             {
                 t = (elementZ - rLens.o.z) / rLens.d.z;
                 if (t < 0)
@@ -1363,11 +1625,14 @@ public sealed class RealisticCamera : CameraBase
                     return 0;
             }
 
-            // Test intersection point against element aperture
-            // Don't worry about the aperture image here.
             Point3f pHit = rLens.At(t);
-            Float r2 = pHit.x * pHit.x + pHit.y * pHit.y;
-            if (r2 > element.apertureRadius * element.apertureRadius)
+            if (isStop && (bool)apertureImage && frontNormal.HasValue)
+            {
+                weight *= StopTransmission(pHit, element.apertureRadius);
+                if (weight == 0)
+                    return 0;
+            }
+            else if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(element.apertureRadius))
                 return 0;
             rLens.o = pHit;
 
@@ -1385,26 +1650,120 @@ public sealed class RealisticCamera : CameraBase
         // Transform _rLens_ from lens system space back to camera space
         rOut = new Ray(new Point3f(rLens.o.x, rLens.o.y, -rLens.o.z),
                        new Vector3f(rLens.d.x, rLens.d.y, -rLens.d.z), rLens.time);
-        return 1;
+        return weight;
     }
 
-    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRaster2)
+    private Float EvaluateRay(in Ray ray, out Point2f raster, out Float pdfPos, out Float pdfDir)
     {
-        LOG_FATAL("We() unimplemented for RealisticCamera");
-        pRaster2 = default;
-        return default;
-    }
-
-    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir)
-    {
-        LOG_FATAL("PDF_We() unimplemented for RealisticCamera");
+        raster = default;
         pdfPos = pdfDir = 0;
+        if (!(front.area > 0))
+            return 0;
+        Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+        Point3f p = fromRender.Apply(ray.o);
+        Vector3f w = SurfaceInteraction.NormalizeSurfaceVector(fromRender.Apply(ray.d));
+        Float tolerance = CameraOriginTolerance(ray);
+        if (Sqr(p.x) + Sqr(p.y) > Sqr(front.aperture + tolerance))
+            return 0;
+        if (front.radius == 0)
+        {
+            if (FMath.Abs(p.z - front.z) > tolerance)
+                return 0;
+            p.z = front.z;
+        }
+        else
+        {
+            Float r = FMath.Abs(front.radius);
+            Vector3f op = new(p.x, p.y, (p.z - front.z) + front.radius);
+            Float length = Length(op);
+            if (!(length > 0) || FMath.Abs(length - r) > tolerance || op.z * front.radius < 0)
+                return 0;
+            p += op * ((r - length) / length);
+        }
+        return EvaluateFrontRay(p, w, ray.time, out raster, out pdfPos, out pdfDir);
     }
+
+    private Float EvaluateFrontRay(Point3f p, Vector3f w, Float time, out Point2f raster,
+                                   out Float pdfPos, out Float pdfDir)
+    {
+        raster = default;
+        pdfPos = pdfDir = 0;
+        Normal3f n = front.Normal(p);
+        Float cosScene = Dot(n, w);
+        if (!(cosScene > 0))
+            return 0;
+        Float transmission = TraceLensesFromScene(new Ray(p, -w, time), out Ray rear, n);
+        if (!(transmission > 0) || !(rear.d.z < 0))
+            return 0;
+        Float tFilm = -rear.o.z / rear.d.z;
+        if (!(tFilm > 0) || !IsFinite(tFilm))
+            return 0;
+        Point3f pf = rear.At(tFilm);
+        Vector2f uv = physicalExtent.Offset(new Point2f(-pf.x, pf.y));
+        Point2i res = film.FullResolution();
+        raster = new Point2f(uv.x * res.x, uv.y * res.y);
+        if (!Inside(raster, film.SampleBounds()))
+            return 0;
+
+        // Undo the rotation used by SampleExitPupil before testing support.
+        Float rFilm = FMath.Sqrt(Sqr(pf.x) + Sqr(pf.y));
+        Bounds2f pupil = ExitPupilBounds(rFilm);
+        if (pupil.IsDegenerate())
+            return 0;
+        Point3f pr = rear.At((LensRearZ() - rear.o.z) / rear.d.z);
+        Float c = rFilm == 0 ? 1 : pf.x / rFilm;
+        Float s = rFilm == 0 ? 0 : pf.y / rFilm;
+        if (!Inside(new Point2f(c * pr.x + s * pr.y, -s * pr.x + c * pr.y), pupil))
+            return 0;
+
+        Float dir = DirectionPDF(cosScene, -Normalize(rear.d).z, 1 / pupil.Area());
+        if (!(dir > 0) || !IsFinite(dir))
+            return 0;
+        pdfPos = 1 / front.area;
+        pdfDir = dir;
+        return transmission / physicalExtent.Area();
+    }
+
+    private Float DirectionPDF(Float cosScene, Float cosFilm, Float pupilPDF)
+    {
+        // Convert the pupil-area density to solid angle and conserve
+        // etendue in air. Factor out the front area density used by SampleWi.
+        Float joint = Sqr(LensRearZ()) * cosScene * pupilPDF / (physicalExtent.Area() * Pow(cosFilm, 4));
+        return joint * front.area;
+    }
+
+    public override SampledSpectrum We(in Ray ray, ref SampledWavelengths lambda, out Point2f pRasterOut) =>
+        new(EvaluateRay(ray, out pRasterOut, out _, out _));
+
+    public override void PDF_We(in Ray ray, out Float pdfPos, out Float pdfDir) =>
+        EvaluateRay(ray, out _, out pdfPos, out pdfDir);
 
     public override CameraWiSample? SampleWi(in Interaction @ref, Point2f u, ref SampledWavelengths lambda)
     {
-        LOG_FATAL("SampleWi() unimplemented for RealisticCamera");
-        return null;
+        if (!(front.area > 0))
+            return null;
+        Point3f p = front.Sample(u);
+        Point3f pRender = RenderFromCamera(p, @ref.time);
+        Normal3f n = Normalize(RenderFromCamera(front.Normal(p), @ref.time));
+        Vector3f wi = pRender - @ref.p();
+        Float dist2 = LengthSquared(wi);
+        if (!(dist2 > 0) || !IsFinite(dist2))
+            return null;
+        wi /= FMath.Sqrt(dist2);
+        Float cosScene = Dot(n, -wi);
+        if (!(cosScene > 0))
+            return null;
+        Float pdf = dist2 / (front.area * cosScene);
+        if (!(pdf > 0) || !IsFinite(pdf))
+            return null;
+
+        Interaction lens = new(pRender, n, @ref.time, medium);
+        // Keep the exact cap sample in camera space at thin mask edges.
+        Vector3f w = SurfaceInteraction.NormalizeSurfaceVector(CameraFromRender(-wi, @ref.time));
+        SampledSpectrum Wi = new(EvaluateFrontRay(p, w, @ref.time, out Point2f raster, out _, out Float pdfDir));
+        if (!Wi)
+            return null;
+        return new CameraWiSample(Wi, wi, pdf, raster, @ref, lens, pdfDir);
     }
 
     // RealisticCamera debugging methods. (printf()'s %f is six decimals.)

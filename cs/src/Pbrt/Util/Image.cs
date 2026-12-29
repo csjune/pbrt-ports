@@ -14,7 +14,6 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 using System.Text;
 
 namespace Pbrt;
@@ -236,6 +235,26 @@ public sealed partial class Image
         }
     }
 
+    private bool HasNonOpaqueAlpha()
+    {
+        if (alphaChannel < 0)
+            return false;
+        int nc = NChannels();
+        int count = resolution.x * resolution.y * nc;
+        for (int i = alphaChannel; i < count; i += nc)
+        {
+            bool opaque = format switch
+            {
+                PixelFormat.U256 => p8[i] == 255,
+                PixelFormat.Half => p16[i] == (Half)1,
+                _ => p32[i] == 1
+            };
+            if (!opaque)
+                return true;
+        }
+        return false;
+    }
+
     internal byte[] P8Array => p8;
     internal Half[] P16Array => p16;
     internal float[] P32Array => p32;
@@ -364,7 +383,7 @@ public sealed partial class Image
             case PixelFormat.U256:
                 byte b = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(p8), offset);
                 if (c == alphaChannel)
-                    return b / 255f;
+                    return b / (Float)255;
                 return u256Lut != null
                     ? Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(u256Lut), b)
                     : encoding!.ToLinear(b);
@@ -428,7 +447,8 @@ public sealed partial class Image
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Float BilerpScalar(Float w00, Float v0, Float w10, Float v1,
                                       Float w01, Float v2, Float w11, Float v3) =>
-        FMA(w11, v3, FMA(w01, v2, FMA(w00, v0, w10 * v1)));
+        // Preserve v4's order for displacement, color and normal map lookups.
+        w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
 
 #if !PBRT_FLOAT_AS_DOUBLE
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -436,20 +456,8 @@ public sealed partial class Image
                                                  float w10, Vector128<float> v1,
                                                  float w01, Vector128<float> v2,
                                                  float w11, Vector128<float> v3)
-    {
-        if (Fma.IsSupported)
-        {
-            Vector128<float> acc = Vector128.Create(w10) * v1;
-            acc = Fma.MultiplyAdd(Vector128.Create(w00), v0, acc);
-            acc = Fma.MultiplyAdd(Vector128.Create(w01), v2, acc);
-            return Fma.MultiplyAdd(Vector128.Create(w11), v3, acc);
-        }
-        return Vector128.Create(
-            BilerpScalar(w00, v0.GetElement(0), w10, v1.GetElement(0), w01, v2.GetElement(0), w11, v3.GetElement(0)),
-            BilerpScalar(w00, v0.GetElement(1), w10, v1.GetElement(1), w01, v2.GetElement(1), w11, v3.GetElement(1)),
-            BilerpScalar(w00, v0.GetElement(2), w10, v1.GetElement(2), w01, v2.GetElement(2), w11, v3.GetElement(2)),
-            BilerpScalar(w00, v0.GetElement(3), w10, v1.GetElement(3), w01, v2.GetElement(3), w11, v3.GetElement(3)));
-    }
+        => Vector128.Create(w00) * v0 + Vector128.Create(w10) * v1 +
+           Vector128.Create(w01) * v2 + Vector128.Create(w11) * v3;
 #endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -661,10 +669,10 @@ public sealed partial class Image
                     ref byte b = ref MemoryMarshal.GetArrayDataReference(p8);
                     if (c == alphaChannel)
                     {
-                        v0 = Unsafe.Add(ref b, o00) / 255f;
-                        v1 = Unsafe.Add(ref b, o10) / 255f;
-                        v2 = Unsafe.Add(ref b, o01) / 255f;
-                        v3 = Unsafe.Add(ref b, o11) / 255f;
+                        v0 = Unsafe.Add(ref b, o00) / (Float)255;
+                        v1 = Unsafe.Add(ref b, o10) / (Float)255;
+                        v2 = Unsafe.Add(ref b, o01) / (Float)255;
+                        v3 = Unsafe.Add(ref b, o11) / (Float)255;
                     }
                     else if (u256Lut != null)
                     {
@@ -767,12 +775,13 @@ public sealed partial class Image
         int rx = resolution[0], ry = resolution[1];
         int nc = channelNames.Length;
         Array2D<Float> dist = new(rx, ry);
-        Float invRx = (Float)1 / rx, invRy = (Float)1 / ry;
         ParallelFor(0, ry, (long y0, long y1) =>
         {
             for (int y = (int)y0; y < y1; ++y)
             {
-                Float py = (y + 0.5f) * invRy;
+                // v4 normalizes pixel centers by direct binary32 division,
+                // including in double builds. The Jacobian depends on these bits.
+                Float py = (y + 0.5f) / ry;
                 int rowOffset = y * rx * nc;
                 for (int x = 0; x < rx; ++x)
                 {
@@ -802,7 +811,7 @@ public sealed partial class Image
                                 ref Float lut = ref MemoryMarshal.GetArrayDataReference(u256Lut);
                                 for (int c = 0; c < nc; ++c)
                                     sum += (c == alphaChannel)
-                                        ? Unsafe.Add(ref pb, c) / 255f
+                                        ? Unsafe.Add(ref pb, c) / (Float)255
                                         : Unsafe.Add(ref lut, Unsafe.Add(ref pb, c));
                             }
                             else
@@ -810,7 +819,7 @@ public sealed partial class Image
                                 ColorEncoding enc = encoding!;
                                 for (int c = 0; c < nc; ++c)
                                     sum += (c == alphaChannel)
-                                        ? Unsafe.Add(ref pb, c) / 255f
+                                        ? Unsafe.Add(ref pb, c) / (Float)255
                                         : enc.ToLinear(Unsafe.Add(ref pb, c));
                             }
                             break;
@@ -822,7 +831,7 @@ public sealed partial class Image
                     Float value = sum / nc;
 
                     // Assume Jacobian term is basically constant over the region.
-                    Point2f p = domain.Lerp(new Point2f((x + 0.5f) * invRx, py));
+                    Point2f p = domain.Lerp(new Point2f((x + 0.5f) / rx, py));
                     dist[x, y] = value * dxdA(p);
                 }
             }
@@ -1146,6 +1155,16 @@ public sealed partial class Image
         return Math.Clamp(pixels * 32, 1024 * 1024, budget);
     }
 
+    private static readonly float[] alphaToFloat = MakeAlphaTable();
+
+    private static float[] MakeAlphaTable()
+    {
+        float[] alpha = new float[256];
+        for (int i = 0; i < alpha.Length; ++i)
+            alpha[i] = i / 255f;
+        return alpha;
+    }
+
     public static List<Image> GeneratePyramid(Image image, WrapMode2D wrapMode) =>
         GeneratePyramid(image, wrapMode, takeOwnership: false);
 
@@ -1182,7 +1201,7 @@ public sealed partial class Image
                 Point2i curRes;
                 int startLevel = 0;
 
-                if (isPow2 && (image.format == PixelFormat.Half || (image.format == PixelFormat.U256 && image.u256Lut != null)))
+                if (isPow2)
                 {
                     pyramid.Add(ownsImage ? image : image.Clone());
                     if (nLevels == 1)
@@ -1210,6 +1229,15 @@ public sealed partial class Image
                     Image src = image;
                     float[] dstArr = curBuf;
                     int nx = curRes[0];
+                    // Match conversion to a float image before downsampling. Round
+                    // each decoded texel to binary32, including normalized alpha.
+                    float[]? color = null;
+                    if (src.format == PixelFormat.U256)
+                    {
+                        color = new float[256];
+                        for (int i = 0; i < color.Length; ++i)
+                            color[i] = (float)src.encoding!.ToLinear((byte)i);
+                    }
                     Action<long> downsampleLevel0 = (long y) =>
                     {
                         int srcOffset = src.PixelOffset(new Point2i(0, 2 * (int)y));
@@ -1218,101 +1246,16 @@ public sealed partial class Image
                         if (src.format == PixelFormat.U256)
                         {
                             ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(src.p8);
-                            ref Float lutRef = ref MemoryMarshal.GetArrayDataReference(src.u256Lut!);
-                            int alphaCh = src.alphaChannel;
-                            if (nChannels == 4 && (alphaCh < 0 || alphaCh == 3))
-                            {
-                                if (alphaCh == 3)
+                            for (int x = 0; x < nx; ++x, srcOffset += nChannels)
+                                for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
                                 {
-                                    const float inv4x255 = 1f / (4f * 255f);
-                                    for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
-                                    {
-                                        Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 3) = (
-                                            Unsafe.Add(ref srcRef, srcOffset + 3) +
-                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d1) +
-                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d2) +
-                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d3)) * inv4x255;
-                                    }
+                                    float[] lut = c == src.alphaChannel ? alphaToFloat : color!;
+                                    Unsafe.Add(ref dstRef, nextOffset) =
+                                        (lut[Unsafe.Add(ref srcRef, srcOffset)] +
+                                         lut[Unsafe.Add(ref srcRef, srcOffset + d1)] +
+                                         lut[Unsafe.Add(ref srcRef, srcOffset + d2)] +
+                                         lut[Unsafe.Add(ref srcRef, srcOffset + d3)]) * 0.25f;
                                 }
-                                else
-                                {
-                                    for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
-                                    {
-                                        Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                                        Unsafe.Add(ref dstRef, nextOffset + 3) = (float)((
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d1)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d2)) +
-                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d3))) * (Float)0.25);
-                                    }
-                                }
-                            }
-                            else if (nChannels == 3 && alphaCh < 0)
-                            {
-                                for (int x = 0; x < nx; ++x, srcOffset += 6, nextOffset += 3)
-                                {
-                                    Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                                }
-                            }
-                            else
-                            {
-                                const float inv4x255 = 1f / (4f * 255f);
-                                for (int x = 0; x < nx; ++x, srcOffset += nChannels)
-                                    for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
-                                        Unsafe.Add(ref dstRef, nextOffset) = (c == alphaCh)
-                                            ? (Unsafe.Add(ref srcRef, srcOffset) +
-                                               Unsafe.Add(ref srcRef, srcOffset + d1) +
-                                               Unsafe.Add(ref srcRef, srcOffset + d2) +
-                                               Unsafe.Add(ref srcRef, srcOffset + d3)) * inv4x255
-                                            : (float)((
-                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                            }
                         }
                         else
                         {
@@ -1609,7 +1552,7 @@ public sealed partial class Image
                 {
                     if (offset[i] == alphaChannel)
                     {
-                        cv[i] = p8[pixelOffset + offset[i]] / 255f;
+                        cv[i] = p8[pixelOffset + offset[i]] / (Float)255;
                     }
                     else
                     {
@@ -1802,7 +1745,7 @@ public sealed partial class Image
                 for (int i = 0; i < nChannels; ++i)
                     cv[i] = v[i];
                 if (alphaChannel >= 0)
-                    cv[alphaChannel] = p8[pixelOffset + alphaChannel] / 255f;
+                    cv[alphaChannel] = p8[pixelOffset + alphaChannel] / (Float)255;
                 break;
             }
             case PixelFormat.Half:
@@ -2004,8 +1947,11 @@ public sealed partial class Image
                 for (int x = 0; x < nx; ++x)
                 {
                     Point2i p = new(extent.pMin[0] + x, y);
-                    // FIXME: this will return false on Black wrap mode
-                    CHECK(RemapPixelCoords(ref p, Resolution(), wrapMode));
+                    if (!RemapPixelCoords(ref p, Resolution(), wrapMode))
+                    {
+                        op.Black(nc);
+                        continue;
+                    }
                     int offset = PixelOffset(p);
                     for (int c = 0; c < nc; ++c)
                         op.Apply(offset++);
@@ -2017,6 +1963,7 @@ public sealed partial class Image
     private interface IOffsetOp
     {
         void Apply(int offset);
+        void Black(int count);
     }
 
     // The ForExtent() lambdas of CopyRectOut()/CopyRectIn(), as structs
@@ -2024,6 +1971,11 @@ public sealed partial class Image
     private unsafe struct ReadU256(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count)
+        {
+            new Span<float>(buf, count).Clear();
+            buf += count;
+        }
         private readonly int nc = image.NChannels();
         private readonly int alphaCh = image.alphaChannel;
         public void Apply(int offset)
@@ -2044,18 +1996,29 @@ public sealed partial class Image
     private unsafe struct ReadHalf(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count)
+        {
+            new Span<float>(buf, count).Clear();
+            buf += count;
+        }
         public void Apply(int offset) => *buf++ = (float)Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(image.p16), offset);
     }
 
     private unsafe struct ReadFloat(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count)
+        {
+            new Span<float>(buf, count).Clear();
+            buf += count;
+        }
         public void Apply(int offset) => *buf++ = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(image.p32), offset);
     }
 
     private unsafe struct WriteU256(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count) => buf += count;
         private readonly int nc = image.NChannels();
         private readonly int alphaCh = image.alphaChannel;
         public void Apply(int offset)
@@ -2071,12 +2034,14 @@ public sealed partial class Image
     private unsafe struct WriteHalf(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count) => buf += count;
         public void Apply(int offset) => Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(image.p16), offset) = (Half)(*buf++);
     }
 
     private unsafe struct WriteFloat(Image image, float* buf) : IOffsetOp
     {
         private float* buf = buf;
+        public void Black(int count) => buf += count;
         public void Apply(int offset) => Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(image.p32), offset) = *buf++;
     }
 
@@ -2221,7 +2186,7 @@ public sealed partial class Image
                                 encoding!.FromLinear(tmp, p8.AsSpan(offset, count));
                                 if (alphaChannel >= 0)
                                     for (int i = alphaChannel; i < count; i += nc)
-                                        p8[offset + i] = (byte)Clamp((int)(Unsafe.Add(ref srcBase, bufIter + i) * 255f + 0.5f), 0, 255);
+                                        p8[offset + i] = (byte)Clamp((int)(Unsafe.Add(ref tmpRef, i) * 255f + 0.5f), 0, 255);
                                 bufIter += count;
                             }
                         }

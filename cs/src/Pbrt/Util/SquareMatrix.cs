@@ -602,8 +602,78 @@ public static partial class Util
         return r;
     }
 
+    // Balance columns and rows in one step. Applying the column scale
+    // first can underflow entries in a row with a much smaller magnitude.
+    internal static bool BalanceLinearPart(ref SquareMatrix3 m, Span<int> row, Span<int> col)
+    {
+        bool extreme = false;
+        for (int i = 0; i < 3; ++i)
+        {
+            Float r = 0, c = 0;
+            for (int j = 0; j < 3; ++j)
+            {
+                r = FMath.Max(r, FMath.Abs(m[i, j]));
+                c = FMath.Max(c, FMath.Abs(m[j, i]));
+            }
+            extreme |= GeometryScale(r) != 1 || GeometryScale(c) != 1;
+        }
+        if (!extreme)
+            return false;
+
+        Span<int> exponents = stackalloc int[9];
+        const int zero = -8192;
+        for (int j = 0; j < 3; ++j)
+        {
+            int max = zero;
+            for (int i = 0; i < 3; ++i)
+            {
+                Float value = m[i, j];
+                if (!Float.IsFinite(value))
+                    return false;
+                if (value == 0)
+                    continue;
+                int exponent = Float.ILogB(value);
+                exponents[i * 3 + j] = exponent;
+                max = Math.Max(max, exponent);
+            }
+            col[j] = max == zero ? 0 : max;
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            int max = zero;
+            for (int j = 0; j < 3; ++j)
+                if (m[i, j] != 0)
+                    max = Math.Max(max, exponents[i * 3 + j] - col[j]);
+            row[i] = max == zero ? 0 : max;
+            for (int j = 0; j < 3; ++j)
+                m[i, j] = CpuMath.ScaleB(m[i, j], -row[i] - col[j]);
+        }
+        return true;
+    }
+
     public static SquareMatrix4? Inverse(in SquareMatrix4 m)
     {
+        if (m[3, 0] == 0 && m[3, 1] == 0 && m[3, 2] == 0 && m[3, 3] == 1)
+        {
+            SquareMatrix3 linear = new(m[0, 0], m[0, 1], m[0, 2], m[1, 0], m[1, 1], m[1, 2],
+                                       m[2, 0], m[2, 1], m[2, 2]);
+            Span<int> row = stackalloc int[3], col = stackalloc int[3];
+            if (BalanceLinearPart(ref linear, row, col))
+            {
+                if (Inverse(linear) is not SquareMatrix3 inverse)
+                    return null;
+                SquareMatrix4 result = new();
+                for (int i = 0; i < 3; ++i)
+                {
+                    for (int j = 0; j < 3; ++j)
+                        result[i, j] = CpuMath.ScaleB(inverse[i, j], -col[i] - row[j]);
+                    result[i, 3] = -InnerProduct(result[i, 0], m[0, 3], result[i, 1], m[1, 3],
+                                                 result[i, 2], m[2, 3]);
+                }
+                return result;
+            }
+        }
+
         // Via: https://github.com/google/ion/blob/master/ion/math/matrixutils.cc,
         // (c) Google, Apache license.
 

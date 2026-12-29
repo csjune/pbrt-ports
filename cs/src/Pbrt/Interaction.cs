@@ -220,12 +220,22 @@ public struct SurfaceInteraction
     // Match the CPU reference's separate rounding before and after the
     // surface transform. A one-ulp difference can reseed layered materials.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static Normal3f NormalizeSurfaceNormal(Normal3f n) =>
-        n / FMath.Sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+    internal static Normal3f NormalizeSurfaceNormal(Normal3f n) => new(NormalizeSurfaceVector(new Vector3f(n)));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static Vector3f NormalizeSurfaceVector(Vector3f v) =>
-        v / FMath.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    internal static Vector3f NormalizeSurfaceVector(Vector3f v)
+    {
+        Float len2 = LengthSquared(v);
+        if (len2 < FloatMin || IsInf(len2))
+        {
+            Float scale = MaxComponentValue(Abs(v));
+            if (scale == 0)
+                return v;
+            v /= scale;
+            len2 = LengthSquared(v);
+        }
+        return v / FMath.Sqrt(len2);
+    }
 
     // SurfaceInteraction Public Methods
     public SurfaceInteraction() { }
@@ -234,7 +244,7 @@ public struct SurfaceInteraction
                               Normal3f dndv, Float time, bool flipNormal)
     {
         this.pi = pi;
-        n = NormalizeSurfaceNormal(new Normal3f(Cross(dpdu, dpdv)));
+        n = NormalizeSurfaceNormal(new Normal3f(CrossForDirection(dpdu, dpdv)));
         this.uv = uv;
         this.wo = NormalizeSurfaceVector(wo);
         this.time = time;
@@ -622,13 +632,9 @@ public sealed partial class Transform
 {
     public Interaction Apply(in Interaction @in)
     {
-        Interaction ret = new() { pi = Apply(@in.pi), n = Apply(@in.n) };
-        if (LengthSquared(ret.n) > 0)
-            ret.n = Normalize(ret.n);
+        Interaction ret = new() { pi = Apply(@in.pi), n = SurfaceInteraction.NormalizeSurfaceNormal(Apply(@in.n)) };
         ret.uv = @in.uv;
-        ret.wo = Apply(@in.wo);
-        if (LengthSquared(ret.wo) > 0)
-            ret.wo = Normalize(ret.wo);
+        ret.wo = SurfaceInteraction.NormalizeSurfaceVector(Apply(@in.wo));
         ret.time = @in.time;
         ret.mediumInterface = @in.mediumInterface;
         return ret;
@@ -636,13 +642,10 @@ public sealed partial class Transform
 
     public Interaction ApplyInverse(in Interaction @in)
     {
-        Interaction ret = new() { pi = ApplyInverseAsForward(@in.pi), n = ApplyInverse(@in.n) };
-        if (LengthSquared(ret.n) > 0)
-            ret.n = Normalize(ret.n);
+        Interaction ret = new() { pi = ApplyInverseAsForward(@in.pi),
+                                  n = SurfaceInteraction.NormalizeSurfaceNormal(ApplyInverse(@in.n)) };
         ret.uv = @in.uv;
-        ret.wo = ApplyInverse(@in.wo);
-        if (LengthSquared(ret.wo) > 0)
-            ret.wo = Normalize(ret.wo);
+        ret.wo = SurfaceInteraction.NormalizeSurfaceVector(ApplyInverse(@in.wo));
         ret.time = @in.time;
         ret.mediumInterface = @in.mediumInterface;
         return ret;

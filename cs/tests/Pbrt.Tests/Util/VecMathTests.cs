@@ -128,13 +128,15 @@ public class VectorTests
         return Math.Acos(Math.Clamp(ax * bx + ay * by + az * bz, -1, 1));
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void AngleBetween()
     {
         Assert.Equal(0, Util.AngleBetween(new Vector3f(1, 0, 0), new Vector3f(1, 0, 0)));
 
-        Assert.True(FMath.Abs(Util.AngleBetween(new Vector3f(0, 0, 1), new Vector3f(0, 0, -1))) - Pi < 1e-7);
-        Assert.True(FMath.Abs(Util.AngleBetween(new Vector3f(1, 0, 0), new Vector3f(0, 1, 0))) - Pi / 2 < 1e-7);
+        Assert.Equal(Pi, Util.AngleBetween(new Vector3f(0, 0, 1), new Vector3f(0, 0, -1)));
+        // MPFR rounds sqrt(2) / 2 to Float before evaluating 2 * asin.
+        Float orthogonal = sizeof(Float) == sizeof(double) ? NextFloatUp(Pi / 2) : NextFloatDown(Pi / 2);
+        Assert.Equal(orthogonal, Util.AngleBetween(new Vector3f(1, 0, 0), new Vector3f(0, 1, 0)));
 
         Vector3f x = Normalize(new Vector3f(1, -3, 10));
         Assert.Equal(0, Util.AngleBetween(x, x));
@@ -176,14 +178,11 @@ public class VectorTests
 
         {
             Vector3f a = Normalize(new Vector3f(1, 1, 1));
-            Vector3f b = Normalize(new Vector3f(-1, -1.0001f, -1));
-            // pbrt computes the reference in long double, which is plain
-            // double with MSVC.
-            double ax = 1, ay = 1, az = 1, bx = -1, by = -1.0001, bz = -1;
-            double la = Math.Sqrt(3), lb = Math.Sqrt(bx * bx + by * by + bz * bz);
-            Float precise = (Float)Math.Acos(Math.Clamp((ax * bx + ay * by + az * bz) / (la * lb), -1, 1));
-            Float abet = Util.AngleBetween(a, b);
-            Assert.Equal(precise, abet);
+            Vector3f b = Normalize(new Vector3f(-1, (Float)(-1.0001), -1));
+            // MPFR-256 atan2(|a x b|, a.b) for the unnormalized inputs,
+            // with |a x b| = sqrt(2) * delta and a.b = -3 - delta.
+            const Float precise = (Float)3.141545514709045;
+            Assert.Equal(precise, Util.AngleBetween(a, b));
         }
     }
 
@@ -516,7 +515,7 @@ public class SphericalTriangleAreaTests
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void RandomSampling()
     {
         for (int i = 0; i < 100; ++i)
@@ -532,7 +531,9 @@ public class SphericalTriangleAreaTests
 
             Float area = SphericalTriangleArea(a, b, c);
             bool sampleSphere = area > Pi;
-            int sqrtN = 200;
+            // The FP64 sequence includes a narrow triangle that needs
+            // more Hammersley samples to resolve its solid angle.
+            const int sqrtN = sizeof(Float) == sizeof(double) ? 512 : 200;
             int count = 0;
             foreach (Point2f u in Hammersley2D(sqrtN * sqrtN))
             {
@@ -629,7 +630,7 @@ public class FrameTests
 
 #if !PBRT_FLOAT_AS_DOUBLE
     [Fact]
-    public void FromLocalFmaParity()
+    public void FromLocalV4Order()
     {
         static float Bf(uint h) => BitConverter.UInt32BitsToSingle(h);
         static uint Fb(float f) => BitConverter.SingleToUInt32Bits(f);
@@ -639,9 +640,9 @@ public class FrameTests
                        new Vector3f(Bf(0x3f3e3ce9u), Bf(0xbeca1018u), Bf(0xbf0a5740u)));
         Vector3f v = new(Bf(0x3f6f9818u), Bf(0xbe9ef25cu), Bf(0xbf248d04u));
         Vector3f w = fr.FromLocal(v);
-        Assert.Equal(0xbe3f5395u, Fb(w.x));
+        Assert.Equal(0xbe3f5398u, Fb(w.x));
         Assert.Equal(0x3f945826u, Fb(w.y));
-        Assert.Equal(0x3db06b56u, Fb(w.z));
+        Assert.Equal(0x3db06b54u, Fb(w.z));
     }
 #endif
 }

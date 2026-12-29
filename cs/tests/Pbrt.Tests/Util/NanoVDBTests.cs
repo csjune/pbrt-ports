@@ -189,8 +189,8 @@ public class NanoVDBTests
         grid.Extrema(out float vmin, out float vmax);
         Assert.Equal((0f, 10f), (vmin, vmax));
 
-        // Trilinear interpolation, as NanoVDB computes it (FMA Z -> Y -> X matching CPU v4)
-        static float lerp(float a, float b, float w) => MathF.FusedMultiplyAdd(w, b - a, a);
+        // Trilinear interpolation, as NanoVDB computes it (separate products in Z, Y, X order)
+        static float lerp(float a, float b, float w) => a + w * (b - a);
         (float, float, float) p = (2.25f, 3.5f, 4.75f);
         float vy = lerp(LeafValue(2, 3, 4), LeafValue(2, 3, 5), 0.75f);
         float vy1 = lerp(LeafValue(2, 4, 4), LeafValue(2, 4, 5), 0.75f);
@@ -467,7 +467,7 @@ public class NanoVDBTests
 
     private static float ReferenceTrilinear(NanoVDBFloatGrid grid, (float x, float y, float z) xyz)
     {
-        static float lerp(float a, float b, float w) => MathF.FusedMultiplyAdd(w, b - a, a);
+        static float lerp(float a, float b, float w) => a + w * (b - a);
         float fx = MathF.Floor(xyz.x), fy = MathF.Floor(xyz.y), fz = MathF.Floor(xyz.z);
         float ux = xyz.x - fx, uy = xyz.y - fy, uz = xyz.z - fz;
         int ci = (int)fx, cj = (int)fy, ck = (int)fz;

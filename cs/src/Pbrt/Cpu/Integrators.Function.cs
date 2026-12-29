@@ -34,7 +34,7 @@ public sealed class FunctionIntegrator(Func<Point2f, double> func, string output
         }
 
         private static readonly double angle = Radians(45);
-        private static readonly double sa = Math.Sin(angle), ca = Math.Cos(angle);
+        private static readonly double sa = CpuMath.Sin(angle), ca = CpuMath.Cos(angle);
 
         public static double RotatedCheckerboard(Point2f p)
         {
@@ -44,7 +44,7 @@ public sealed class FunctionIntegrator(Func<Point2f, double> func, string output
         }
 
         private static double Gaussian(double x, double mu = 0, double sigma = 1) =>
-            1 / Math.Sqrt(2 * Pi * sigma * sigma) * Math.Exp(-Sqr(x - mu) / (2 * sigma * sigma));
+            1 / Math.Sqrt(2 * Pi * sigma * sigma) * CpuMath.Exp(-Sqr(x - mu) / (2 * sigma * sigma));
 
         // pbrt's Sqr(GaussianIntegral(0, 1, mu, sigma)), which uses
         // std::erf(); this is the value it computes.

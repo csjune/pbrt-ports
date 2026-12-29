@@ -149,8 +149,7 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Vector3f Apply(Vector3f v)
     {
-        if (isIdentity)
-            return new Vector3f(v.x + 0, v.y + 0, v.z + 0);
+        // Even for identity the other two products can affect the sign of zero.
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> r = mT.Row(0) * v.x + mT.Row(1) * v.y + mT.Row(2) * v.z;
 #else
@@ -162,8 +161,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Normal3f Apply(Normal3f n)
     {
-        if (isIdentity)
-            return new Normal3f(n.x + 0, n.y + 0, n.z + 0);
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> r = (mInv.Row(0) * n.x + mInv.Row(1) * n.y) + mInv.Row(2) * n.z;
 #else
@@ -265,57 +262,12 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Ray Apply(in Ray r)
     {
-        if (isIdentity)
-            return r;
         Float tMax = 0;
         return Apply(r, ref tMax);
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static Ray ApplyRayCols(in SquareMatrix4 cols, in Ray r, ref Float tMax)
-    {
-        Float ox = r.o.x, oy = r.o.y, oz = r.o.z;
-#if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> c0 = cols.Row(0), c1 = cols.Row(1), c2 = cols.Row(2), c3 = cols.Row(3);
-        Vector256<double> t0 = c0 * ox, t1 = c1 * oy, t2 = c2 * oz;
-        Vector256<double> rp = (t0 + t1) + (t2 + c3);
-        if (rp.GetElement(3) != 1.0)
-            return ApplyRayColsGeneral(in cols, in r, ref tMax);
-        Vector256<double> rd = (c0 * r.d.x + c1 * r.d.y) + c2 * r.d.z;
-        Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
-        Float lengthSquared = LengthSquared(d);
-        if (lengthSquared > 0)
-        {
-            Vector256<double> ve = (((Vector256.Abs(t0) + Vector256.Abs(t1)) + Vector256.Abs(t2)) + Vector256.Abs(c3)) * Gamma(3);
-            Vector256<double> dAbsVe = Vector256.Abs(rd) * ve;
-            Float dt = (dAbsVe.GetElement(0) + dAbsVe.GetElement(1) + dAbsVe.GetElement(2)) / lengthSquared;
-            rp += rd * dt;
-            tMax -= dt;
-        }
-        return new Ray(new Point3f(rp.GetElement(0), rp.GetElement(1), rp.GetElement(2)), d, r.time, r.medium);
-#else
-        Vector128<float> c0 = cols.Row(0), c1 = cols.Row(1), c2 = cols.Row(2), c3 = cols.Row(3);
-        Vector128<float> t0 = c0 * ox, t1 = c1 * oy, t2 = c2 * oz;
-        Vector128<float> rp = (t0 + t1) + (t2 + c3);
-        if (rp.GetElement(3) != 1f)
-            return ApplyRayColsGeneral(in cols, in r, ref tMax);
-        Vector128<float> rd = (c0 * r.d.x + c1 * r.d.y) + c2 * r.d.z;
-        Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
-        Float lengthSquared = LengthSquared(d);
-        if (lengthSquared > 0)
-        {
-            Vector128<float> ve = (((Vector128.Abs(t0) + Vector128.Abs(t1)) + Vector128.Abs(t2)) + Vector128.Abs(c3)) * Gamma(3);
-            Vector128<float> dAbsVe = Vector128.Abs(rd) * ve;
-            Float dt = (dAbsVe.GetElement(0) + dAbsVe.GetElement(1) + dAbsVe.GetElement(2)) / lengthSquared;
-            rp += rd * dt;
-            tMax -= dt;
-        }
-        return new Ray(new Point3f(rp.GetElement(0), rp.GetElement(1), rp.GetElement(2)), d, r.time, r.medium);
-#endif
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static Ray ApplyRayColsGeneral(in SquareMatrix4 cols, in Ray r, ref Float tMax)
     {
         Point3fi o = ApplyPoint3fiCols(in cols, new Point3fi(r.o));
 #if PBRT_FLOAT_AS_DOUBLE
@@ -327,40 +279,26 @@ public sealed partial class Transform : IEquatable<Transform>
         return OffsetRay(o, d, r, ref tMax);
     }
 
-    // Curve::IntersectRay applies the interval origin offset even for an identity transform.
-    internal Ray ApplyCurveRay(in Ray r)
+    // Keep t in the original ray parameterization even when a squared
+    // direction or the projection of the origin error is out of range.
+    internal static Float TransformedRayOffset(Vector3f d, Vector3f error)
     {
-        Float tMax = 0;
-        return ApplyRayColsGeneral(in mT, in r, ref tMax);
-    }
+        Float len2 = LengthSquared(d), projection = Dot(Abs(d), error);
+        if (len2 >= FloatMin && !IsInf(len2) && !IsInf(projection))
+            return projection / len2;
 
-    // Use the camera's rounded direction for both the ray and its origin offset.
-    internal Ray ApplyCameraRay(in Ray r)
-    {
-        Float tMax = 0;
-        return OffsetRay(Apply(new Point3fi(r.o)), ApplyCameraDirection(r.d), r, ref tMax);
-    }
-
-    internal Vector3f ApplyCameraDirection(Vector3f v)
-    {
-        // CPU camera rays round the Y product before the two fused additions.
-#if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> xy = mT.Row(0) * v.x + mT.Row(1) * v.y;
-        Vector256<double> d = xy + mT.Row(2) * v.z;
-#else
-        Vector128<float> xy = mT.Row(0) * v.x + mT.Row(1) * v.y;
-        Vector128<float> d = xy + mT.Row(2) * v.z;
-#endif
-        return new Vector3f(d.GetElement(0), d.GetElement(1), d.GetElement(2));
+        Float scale = MaxComponentValue(Abs(d));
+        if (scale == 0)
+            return 0;
+        Vector3f q = d / scale;
+        return (Dot(Abs(q), error) / LengthSquared(q)) / scale;
     }
 
     private static Ray OffsetRay(Point3fi o, Vector3f d, in Ray r, ref Float tMax)
     {
-        // Offset ray origin to edge of error bounds and compute _tMax_
-        Float lengthSquared = LengthSquared(d);
-        if (lengthSquared > 0)
+        if (d != default)
         {
-            Float dt = Dot(Abs(d), o.Error()) / lengthSquared;
+            Float dt = TransformedRayOffset(d, o.Error());
             o += d * dt;
             tMax -= dt;
         }
@@ -369,13 +307,11 @@ public sealed partial class Transform : IEquatable<Transform>
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public Ray Apply(in Ray r, ref Float tMax) => isIdentity ? r : ApplyRayCols(in mT, in r, ref tMax);
+    public Ray Apply(in Ray r, ref Float tMax) => ApplyRayCols(in mT, in r, ref tMax);
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public RayDifferential Apply(in RayDifferential r)
     {
-        if (isIdentity)
-            return r;
         Float tMax = 0;
         return Apply(r, ref tMax);
     }
@@ -383,8 +319,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public RayDifferential Apply(in RayDifferential r, ref Float tMax)
     {
-        if (isIdentity)
-            return r;
         Ray tr = Apply((Ray)r, ref tMax);
         RayDifferential ret = new(tr.o, tr.d, tr.time, tr.medium);
         if (r.hasDifferentials)
@@ -462,8 +396,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Vector3f ApplyInverse(Vector3f v)
     {
-        if (isIdentity)
-            return new Vector3f(v.x + 0, v.y + 0, v.z + 0);
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> r = mInvT.Row(0) * v.x + mInvT.Row(1) * v.y + mInvT.Row(2) * v.z;
 #else
@@ -475,8 +407,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Normal3f ApplyInverse(Normal3f n)
     {
-        if (isIdentity)
-            return new Normal3f(n.x + 0, n.y + 0, n.z + 0);
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> r = (m.Row(0) * n.x + m.Row(1) * n.y) + m.Row(2) * n.z;
 #else
@@ -536,8 +466,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Ray ApplyInverse(in Ray r)
     {
-        if (isIdentity)
-            return r;
         Float tMax = 0;
         return ApplyInverse(r, ref tMax);
     }
@@ -554,30 +482,15 @@ public sealed partial class Transform : IEquatable<Transform>
         Vector128<float> rd = xy + invCols.Row(2) * r.d.z;
 #endif
         Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
-        // Offset ray origin to edge of error bounds and compute _tMax_
-        Float lengthSquared = LengthSquared(d);
-        if (lengthSquared > 0)
-        {
-            Vector3f oError = new(o.x.Width / 2, o.y.Width / 2, o.z.Width / 2);
-            Float dt = Dot(Abs(d), oError) / lengthSquared;
-            o += d * dt;
-            tMax -= dt;
-        }
-        return new Ray(new Point3f(o), d, r.time, r.medium);
+        return OffsetRay(o, d, r, ref tMax);
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public Ray ApplyInverse(in Ray r, ref Float tMax) => isIdentity ? r : ApplyInverseInstanceRay(in r, ref tMax);
-
-    // TransformedPrimitive applies the Point3fi offset even for an identity instance.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal Ray ApplyInverseInstanceRay(in Ray r, ref Float tMax) => ApplyInverseRayCols(in mInvT, in r, ref tMax);
+    public Ray ApplyInverse(in Ray r, ref Float tMax) => ApplyInverseRayCols(in mInvT, in r, ref tMax);
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public RayDifferential ApplyInverse(in RayDifferential r)
     {
-        if (isIdentity)
-            return r;
         Float tMax = 0;
         return ApplyInverse(r, ref tMax);
     }
@@ -585,8 +498,6 @@ public sealed partial class Transform : IEquatable<Transform>
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public RayDifferential ApplyInverse(in RayDifferential r, ref Float tMax)
     {
-        if (isIdentity)
-            return r;
         Ray tr = ApplyInverse((Ray)r, ref tMax);
         RayDifferential ret = new(tr.o, tr.d, tr.time, tr.medium);
         if (r.hasDifferentials)
@@ -609,6 +520,7 @@ public sealed partial class Transform : IEquatable<Transform>
         SquareMatrix3 s = new(m[0, 0], m[0, 1], m[0, 2],
                               m[1, 0], m[1, 1], m[1, 2],
                               m[2, 0], m[2, 1], m[2, 2]);
+        BalanceLinearPart(ref s, stackalloc int[3], stackalloc int[3]);
         return Determinant(s) < 0;
     }
 

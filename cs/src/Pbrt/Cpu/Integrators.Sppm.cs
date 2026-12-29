@@ -43,15 +43,83 @@ internal struct SPPMPixel
     }
 
     public VisiblePoint vp;
-    public AtomicFloat Phi0, Phi1, Phi2;
-    public int m;
+    public RGB Phi_i;
+    public long m;
     public RGB tau;
     public Float n;
+
+    // The serial path and the ordered replay are the only writers.
+    public void AddPhoton(RGB phi)
+    {
+        Phi_i += phi;
+        ++m;
+    }
+
+    // A rounded coordinate difference can equal the radius even if the
+    // exact difference is slightly larger. Widen only the lookup bounds.
+    public readonly Bounds3f GridBounds() => Expand(new Bounds3f(vp.p), NextFloatUp(radius));
+
+    public readonly bool InRadius(Point3f p)
+    {
+        Float r2 = Sqr(radius);
+        if (Float.IsNormal(r2))
+            return DistanceSquared(vp.p, p) <= r2;
+
+        // A very small or very large radius can square to zero or infinity.
+        Vector3f d = Abs(vp.p - p);
+        Float scale = MaxComponentValue(d);
+        if (scale == 0)
+            return true;
+        if (!Float.IsFinite(scale))
+            return false;
+        Float norm = FMath.Sqrt(Sqr(d.x / scale) + Sqr(d.y / scale) + Sqr(d.z / scale));
+        return scale * norm <= radius;
+    }
+
+    public void FinishPass()
+    {
+        if (m > 0)
+        {
+            Float gamma = (Float)2 / 3;
+            Float nNew = n + gamma * m;
+            Float rNew = radius * FMath.Sqrt(nNew / (n + m));
+            Float newArea = Sqr(rNew), oldArea = Sqr(radius);
+            RGB flux = tau + Phi_i;
+            // Preserve the normal operation order unless an intermediate
+            // area or product would lose the flux.
+            if (Float.IsNormal(newArea) && Float.IsFinite(oldArea))
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    Float scaled = flux[c] * newArea;
+                    tau[c] = Float.IsNormal(scaled) ? scaled / oldArea : flux[c] * Sqr(rNew / radius);
+                }
+            }
+            else
+                tau = flux * Sqr(rNew / radius);
+            n = nNew;
+            radius = rNew;
+            m = 0;
+            Phi_i = default;
+        }
+        vp.beta = default;
+        vp.bsdf = default;
+    }
+
+    public readonly RGB Radiance(int pass, ulong photons)
+    {
+        RGB direct = Ld / pass;
+        Float r2 = Sqr(radius), area = photons * Pi * r2;
+        if (Float.IsNormal(r2) && Float.IsFinite(area))
+            return direct + tau / area;
+        return direct + tau / (photons * Pi * radius) / radius;
+    }
 }
 
 // SPPMPixelListNode Definition
 internal struct SPPMPixelListNode
 {
+    public Point3i cell;
     public int pixelIndex;
     public int next;
 }
@@ -93,20 +161,41 @@ public sealed class SPPMIntegrator : Integrator
     }
 
     // SPPM Utility Functions
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool ToGrid(Point3f p, in Bounds3f bounds, Point3i gridRes, out Point3i pi)
+    internal static Point3i GridResolution(in Bounds3f bounds, Float maxRadius)
     {
-        Vector3f pg = bounds.Offset(p);
-        int ix = (int)(gridRes.x * pg.x);
-        int iy = (int)(gridRes.y * pg.y);
-        int iz = (int)(gridRes.z * pg.z);
-        bool inBounds = ix >= 0 && ix < gridRes.x &&
-                        iy >= 0 && iy < gridRes.y &&
-                        iz >= 0 && iz < gridRes.z;
-        pi = new Point3i(Clamp(ix, 0, gridRes.x - 1),
-                         Clamp(iy, 0, gridRes.y - 1),
-                         Clamp(iz, 0, gridRes.z - 1));
-        return inBounds;
+        Vector3f diag = bounds.Diagonal();
+        Float maxDiag = MaxComponentValue(diag);
+        Point3i res = new(1, 1, 1);
+        if (maxDiag > 0 && Float.IsFinite(maxDiag))
+        {
+            // Limit the lookup resolution, never the physical search radius.
+            static int Resolution(Float cells) =>
+                (double)cells < int.MaxValue ? Math.Max(1, (int)cells) : int.MaxValue;
+            int baseRes = Resolution(maxDiag / maxRadius);
+            for (int i = 0; i < 3; ++i)
+            {
+                Float scaled = baseRes * diag[i];
+                res[i] = Resolution(Float.IsFinite(scaled) ? scaled / maxDiag : baseRes * (diag[i] / maxDiag));
+            }
+        }
+        return res;
+    }
+
+    internal static Point3i ToGrid(Point3f p, in Bounds3f bounds, Point3i gridRes)
+    {
+        Point3i index = default;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (gridRes[i] == 1)
+                continue;
+            Float offset = (p[i] - bounds.pMin[i]) / (bounds.pMax[i] - bounds.pMin[i]);
+            Float cell = gridRes[i] * offset;
+            // The upper face is included. Clamp before converting to int,
+            // since even an interior point can round up to gridRes.
+            if (cell > 0)
+                index[i] = (double)cell >= gridRes[i] ? gridRes[i] - 1 : (int)cell;
+        }
+        return index;
     }
 
     private const long PhotonsPerBlock = 64;
@@ -116,7 +205,7 @@ public sealed class SPPMIntegrator : Integrator
     private struct SppmDeposit
     {
         public int PixelIndex;
-        public Float R, G, B;
+        public RGB Phi;
     }
 
     private sealed class SppmBlockLog
@@ -154,8 +243,7 @@ public sealed class SPPMIntegrator : Integrator
         SPPMPixel[] pixels = new SPPMPixel[nPixels];
         for (int i = 0; i < nPixels; ++i)
             pixels[i].radius = initialSearchRadius;
-        // (sizeof(SPPMPixel) is 144 in pbrt, 264 with Float = double.)
-        pixelMemoryBytes.Add((long)nPixels * (sizeof(Float) == sizeof(float) ? 144 : 264));
+        pixelMemoryBytes.Add((long)nPixels * Unsafe.SizeOf<SPPMPixel>());
 
         // Create light samplers for SPPM rendering
         BVHLightSampler lightSampler = new(lights.ToArray());
@@ -163,44 +251,40 @@ public sealed class SPPMIntegrator : Integrator
 
         // Allocate samplers and reusable hash grid storage for SPPM rendering
         using FastThreadLocal<Sampler> threadSamplers = new(() => samplerPrototype.Clone());
-        DigitPermutation[] digitPermutations = ComputeRadicalInversePermutations((uint)digitPermutationsSeed);
-        int hashSize = NextPrime(nPixels);
-        int[] grid = new int[hashSize];
+        using FastThreadLocal<IndependentSampler> materialSamplers =
+            new(() => new IndependentSampler(nIterations, digitPermutationsSeed));
+        // Light selection and emission use five Halton dimensions. Each
+        // scattering event consumes at most four more, including roulette.
+        int dimensions = (int)Math.Min(PrimeTableSize, 5L + 4L * Math.Max(0, maxDepth));
+        DigitPermutation[] digitPermutations = new DigitPermutation[dimensions];
+        for (int i = 0; i < dimensions; ++i)
+            digitPermutations[i] = new DigitPermutation(Primes[i], (uint)digitPermutationsSeed);
+
+        int[] grid = [];
         SPPMPixelListNode[] gridNodes = [];
         SppmBlockLog[]? depositLogs = null;
-        if (RunningThreads() > 1 && photonsPerIteration > 0)
-        {
-            depositLogs = new SppmBlockLog[BlocksPerBatch];
-            for (int i = 0; i < depositLogs.Length; ++i)
-                depositLogs[i] = new SppmBlockLog();
-        }
+        long batchSize = Math.Min(BlocksPerBatch, (photonsPerIteration + PhotonsPerBlock - 1) / PhotonsPerBlock);
+
+        // Publish immutable, completed passes. Display tiles use image-local
+        // coordinates even if the film has a nonzero crop origin.
+        bool display = Options.displayServer.Length > 0;
+        Image? preview = null;
+        if (display)
+            DisplayDynamic(film.GetFilename(), new Point2i(pixelBounds.Diagonal()), ["R", "G", "B"],
+                           (Bounds2i b, float[][] displayValue) =>
+            {
+                Image? image = Volatile.Read(ref preview);
+                int index = 0;
+                foreach (Point2i p in b)
+                {
+                    for (int c = 0; c < 3; ++c)
+                        displayValue[c][index] = image == null ? 0 : (float)image.GetChannel(p, c);
+                    ++index;
+                }
+            });
 
         for (int iter = 0; iter < nIterations; ++iter)
         {
-            // Connect to display server for SPPM if requested
-            if (iter == 0 && Options.displayServer.Length > 0)
-            {
-                DisplayDynamic(film.GetFilename(), new Point2i(pixelBounds.Diagonal()), ["R", "G", "B"],
-                               (Bounds2i b, float[][] displayValue) =>
-                               {
-                                   int index = 0;
-                                   // (_iter_ is _nIterations_ for the final update.)
-                                   int i = Math.Min(iter, nIterations - 1);
-                                   ulong np = (ulong)(i + 1) * (ulong)photonsPerIteration;
-                                   foreach (Point2i pPixel in b)
-                                   {
-                                       // (pbrt indexes _pixels_ with _pPixel_, which is
-                                       // off with a crop window.)
-                                       ref readonly SPPMPixel pixel = ref pixels[pPixel.x + xRes * pPixel.y];
-                                       RGB rgb = pixel.Ld / (i + 1) +
-                                                 pixel.tau / ((Float)np * Pi * Sqr(pixel.radius));
-                                       for (int c = 0; c < 3; ++c)
-                                           displayValue[c][index] = (float)rgb[c];
-                                       ++index;
-                                   }
-                               });
-            }
-
             // Generate SPPM visible points
             // Sample wavelengths for SPPM pass
             Float uLambda = Options.disableWavelengthJitter ? (Float)0.5 : RadicalInverse(1, (ulong)iter);
@@ -339,9 +423,6 @@ public sealed class SPPMIntegrator : Integrator
                 }
             });
             progress.Update();
-            // Create grid of all SPPM visible points
-            // Reset reusable grid heads for SPPM visible points
-            Array.Fill(grid, -1);
 
             // Compute grid bounds for SPPM visible points
             Bounds3f gridBounds = new();
@@ -351,45 +432,51 @@ public sealed class SPPMIntegrator : Integrator
                 ref readonly SPPMPixel pixel = ref pixels[i];
                 if (!pixel.vp.beta)
                     continue;
-                Bounds3f vpBound = Expand(new Bounds3f(pixel.vp.p), pixel.radius);
-                gridBounds = Union(gridBounds, vpBound);
+                gridBounds = Union(gridBounds, pixel.GridBounds());
                 maxRadius = FMath.Max(maxRadius, pixel.radius);
             }
 
-            // Compute resolution of SPPM grid in each dimension
-            Vector3f diag = gridBounds.Diagonal();
-            Float maxDiag = MaxComponentValue(diag);
-            int baseGridRes = (int)(maxDiag / maxRadius);
-            Point3i gridRes = new(
-                Math.Max((int)(baseGridRes * diag.x / maxDiag), 1),
-                Math.Max((int)(baseGridRes * diag.y / maxDiag), 1),
-                Math.Max((int)(baseGridRes * diag.z / maxDiag), 1));
-
-            // Count exact node capacity needed for this iteration and reuse bump-allocated struct buffer
-            long totalNodes = 0;
-            ParallelFor(0, nPixels, (long start, long end) =>
+            // A pass without a receiver still contributes its camera radiance
+            // and counts toward the total number of passes.
+            bool hasReceivers = maxRadius > 0;
+            Point3i gridRes = default;
+            if (hasReceivers)
             {
-                long localCount = 0;
-                for (long i = start; i < end; ++i)
+                if (grid.Length == 0)
+                    grid = new int[NextPrime(nPixels)];
+                Array.Fill(grid, -1);
+                gridRes = GridResolution(gridBounds, maxRadius);
+
+                long CellRange(in SPPMPixel pixel, out Point3i pMin, out Point3i pMax)
                 {
-                    ref readonly SPPMPixel pixel = ref pixels[i];
-                    if (pixel.vp.beta)
-                    {
-                        Float r = pixel.radius;
-                        ToGrid(pixel.vp.p - new Vector3f(r, r, r), in gridBounds, gridRes, out Point3i pMin);
-                        ToGrid(pixel.vp.p + new Vector3f(r, r, r), in gridBounds, gridRes, out Point3i pMax);
-                        localCount += (long)(1 + pMax.x - pMin.x) * (1 + pMax.y - pMin.y) * (1 + pMax.z - pMin.z);
-                    }
+                    Bounds3f b = pixel.GridBounds();
+                    pMin = ToGrid(b.pMin, gridBounds, gridRes);
+                    pMax = ToGrid(b.pMax, gridBounds, gridRes);
+                    return (long)(1 + pMax.x - pMin.x) * (1 + pMax.y - pMin.y) * (1 + pMax.z - pMin.z);
                 }
-                if (localCount > 0)
-                    Interlocked.Add(ref totalNodes, localCount);
-            });
-            if (totalNodes > gridNodes.Length)
-                gridNodes = new SPPMPixelListNode[(int)totalNodes];
 
-            // Add visible points to SPPM grid
-            if (totalNodes > 0)
-            {
+                // Reuse the node buffer and count its exact capacity. If all
+                // entries cannot be indexed, a single cell still tests the
+                // physical radius of every receiver exactly once.
+                long totalNodes = 0;
+                ParallelFor(0, nPixels, (long start, long end) =>
+                {
+                    long localCount = 0;
+                    for (long i = start; i < end; ++i)
+                        if (pixels[i].vp.beta)
+                            localCount += CellRange(in pixels[i], out _, out _);
+                    if (localCount > 0)
+                        Interlocked.Add(ref totalNodes, localCount);
+                });
+                if (totalNodes > Array.MaxLength)
+                {
+                    gridRes = new Point3i(1, 1, 1);
+                    totalNodes = nPixels;
+                }
+                if (totalNodes > gridNodes.Length)
+                    gridNodes = new SPPMPixelListNode[(int)totalNodes];
+
+                // Add visible points to SPPM grid
                 int nextNode = 0;
                 ParallelFor(0, nPixels, (long start, long end) =>
                 {
@@ -398,13 +485,7 @@ public sealed class SPPMIntegrator : Integrator
                         ref readonly SPPMPixel pixel = ref pixels[i];
                         if (pixel.vp.beta)
                         {
-                            // Add pixel's visible point to applicable grid cells
-                            // Find grid cell bounds for pixel's visible point, _pMin_ and _pMax_
-                            Float r = pixel.radius;
-                            ToGrid(pixel.vp.p - new Vector3f(r, r, r), in gridBounds, gridRes, out Point3i pMin);
-                            ToGrid(pixel.vp.p + new Vector3f(r, r, r), in gridBounds, gridRes, out Point3i pMax);
-
-                            int cellCount = (1 + pMax.x - pMin.x) * (1 + pMax.y - pMin.y) * (1 + pMax.z - pMin.z);
+                            int cellCount = (int)CellRange(in pixel, out Point3i pMin, out Point3i pMax);
                             int nodeIdx = Interlocked.Add(ref nextNode, cellCount) - cellCount;
                             int pixelIdx = (int)i;
 
@@ -413,9 +494,11 @@ public sealed class SPPMIntegrator : Integrator
                                     for (int x = pMin.x; x <= pMax.x; ++x)
                                     {
                                         // Add visible point to grid cell $(x, y, z)$
-                                        int h = (int)(Hash(new Point3i(x, y, z)) % (ulong)hashSize);
+                                        Point3i cell = new(x, y, z);
+                                        int h = (int)(Hash(cell) % (ulong)grid.Length);
                                         CHECK_GE(h, 0);
                                         int idx = nodeIdx++;
+                                        gridNodes[idx].cell = cell;
                                         gridNodes[idx].pixelIndex = pixelIdx;
 
                                         // Atomically add node _idx_ to the start of _grid[h]_'s linked list
@@ -436,11 +519,17 @@ public sealed class SPPMIntegrator : Integrator
             }
 
             // Trace photons and accumulate contributions with deterministic chunked replay
-            void TracePhotonBlock(long start, long end, Sampler sampler, SppmBlockLog? log)
+            void TracePhotonBlock(long start, long end, SppmBlockLog? log)
             {
-                // Follow photon paths for photon index range _start_ - _end_
+                IndependentSampler materialSampler = materialSamplers.Value;
                 for (long photonIndex = start; photonIndex < end; ++photonIndex)
                 {
+                    // GetBSDF samples reflectance for --force-diffuse. Restart
+                    // the stream even when replaying an overflowing block.
+                    // Negative rows keep it separate from camera pixels.
+                    if (Options.forceDiffuse)
+                        materialSampler.StartPixelSample(new Point2i((int)photonIndex, -1 - it), 0);
+
                     // Follow photon path for _photonIndex_
                     // Define sampling lambda functions for photon shooting
                     ulong haltonIndex = (ulong)it * (ulong)photonsPerIteration + (ulong)photonIndex;
@@ -495,17 +584,22 @@ public sealed class SPPMIntegrator : Integrator
                         if (depth > 0)
                         {
                             // Add photon contribution to nearby visible points
-                            if (ToGrid(isect.p(), in gridBounds, gridRes, out Point3i photonGridIndex))
+                            if (Inside(isect.p(), gridBounds))
                             {
-                                int h = (int)(Hash(photonGridIndex) % (ulong)hashSize);
+                                Point3i photonGridIndex = ToGrid(isect.p(), gridBounds, gridRes);
+                                int h = (int)(Hash(photonGridIndex) % (ulong)grid.Length);
                                 CHECK_GE(h, 0);
                                 // Add photon contribution to visible points in _grid[h]_
                                 for (int nodeIdx = grid[h]; nodeIdx >= 0; nodeIdx = gridNodes[nodeIdx].next)
                                 {
+                                    // Different cells of one receiver can hash to
+                                    // the same bucket. Only this hit's cell counts.
+                                    if (gridNodes[nodeIdx].cell != photonGridIndex)
+                                        continue;
                                     visiblePointsChecked.Num();
                                     int pidx = gridNodes[nodeIdx].pixelIndex;
                                     ref SPPMPixel pixel = ref pixels[pidx];
-                                    if (DistanceSquared(pixel.vp.p, isect.p()) > Sqr(pixel.radius))
+                                    if (!pixel.InRadius(isect.p()))
                                         continue;
                                     // Update _pixel_ $\Phi$ and $m$ for nearby photon
                                     Vector3f wi = -photonRay.d;
@@ -516,22 +610,9 @@ public sealed class SPPMIntegrator : Integrator
                                         photonLambda.TerminateSecondary();
                                     RGB Phi_i = film.ToOutputRGB(pixel.vp.beta * Phi, photonLambda);
                                     if (log is null)
-                                    {
-                                        pixel.Phi0.Add(Phi_i.r);
-                                        pixel.Phi1.Add(Phi_i.g);
-                                        pixel.Phi2.Add(Phi_i.b);
-                                        Interlocked.Increment(ref pixel.m);
-                                    }
+                                        pixel.AddPhoton(Phi_i);
                                     else if (log.Count < DepositsPerBlock)
-                                    {
-                                        log.Hits[log.Count++] = new SppmDeposit
-                                        {
-                                            PixelIndex = pidx,
-                                            R = Phi_i.r,
-                                            G = Phi_i.g,
-                                            B = Phi_i.b,
-                                        };
-                                    }
+                                        log.Hits[log.Count++] = new SppmDeposit { PixelIndex = pidx, Phi = Phi_i };
                                     else
                                     {
                                         log.Overflow = true;
@@ -542,7 +623,7 @@ public sealed class SPPMIntegrator : Integrator
                         }
                         // Sample new photon ray direction
                         // Compute BSDF at photon intersection point
-                        BSDF photonBSDF = isect.GetBSDF(photonRay, ref lambda, camera, sampler);
+                        BSDF photonBSDF = isect.GetBSDF(photonRay, ref lambda, camera, materialSampler);
                         if (!photonBSDF)
                         {
                             isect.SkipIntersection(ref photonRay, s.tHit);
@@ -571,21 +652,25 @@ public sealed class SPPMIntegrator : Integrator
                 }
             }
 
-            if (depositLogs is null)
+            if (hasReceivers && (RunningThreads() == 1 || batchSize <= 1))
             {
-                TracePhotonBlock(0, photonsPerIteration, threadSamplers.Value!, null);
+                TracePhotonBlock(0, photonsPerIteration, null);
             }
-            else
+            else if (hasReceivers)
             {
-                long photonsPerBatch = BlocksPerBatch * PhotonsPerBlock;
-                Sampler replaySampler = threadSamplers.Value!;
+                if (depositLogs is null)
+                {
+                    depositLogs = new SppmBlockLog[batchSize];
+                    for (int i = 0; i < depositLogs.Length; ++i)
+                        depositLogs[i] = new SppmBlockLog();
+                }
+                long photonsPerBatch = batchSize * PhotonsPerBlock;
                 for (long first = 0; first < photonsPerIteration; first += photonsPerBatch)
                 {
                     long rem = photonsPerIteration - first;
-                    long nBlocks = Math.Min(BlocksPerBatch, (rem + PhotonsPerBlock - 1) / PhotonsPerBlock);
+                    long nBlocks = Math.Min(batchSize, (rem + PhotonsPerBlock - 1) / PhotonsPerBlock);
                     ParallelFor(0, nBlocks, (long bStart, long bEnd) =>
                     {
-                        Sampler sampler = threadSamplers.Value!;
                         for (long b = bStart; b < bEnd; ++b)
                         {
                             long lo = first + b * PhotonsPerBlock;
@@ -593,7 +678,7 @@ public sealed class SPPMIntegrator : Integrator
                             SppmBlockLog log = depositLogs[b];
                             log.Count = 0;
                             log.Overflow = false;
-                            TracePhotonBlock(lo, hi, sampler, log);
+                            TracePhotonBlock(lo, hi, log);
                         }
                     });
                     for (long b = 0; b < nBlocks; ++b)
@@ -603,7 +688,7 @@ public sealed class SPPMIntegrator : Integrator
                         {
                             long lo = first + b * PhotonsPerBlock;
                             long hi = Math.Min(lo + PhotonsPerBlock, photonsPerIteration);
-                            TracePhotonBlock(lo, hi, replaySampler, null);
+                            TracePhotonBlock(lo, hi, null);
                         }
                         else
                         {
@@ -612,11 +697,7 @@ public sealed class SPPMIntegrator : Integrator
                             for (int j = 0; j < cnt; ++j)
                             {
                                 ref readonly SppmDeposit hit = ref hits[j];
-                                ref SPPMPixel pixel = ref pixels[hit.PixelIndex];
-                                pixel.Phi0.Add(hit.R);
-                                pixel.Phi1.Add(hit.G);
-                                pixel.Phi2.Add(hit.B);
-                                Interlocked.Increment(ref pixel.m);
+                                pixels[hit.PixelIndex].AddPhoton(hit.Phi);
                             }
                         }
                     }
@@ -624,42 +705,20 @@ public sealed class SPPMIntegrator : Integrator
             }
 
             progress.Update();
-            photonPaths.Add(photonsPerIteration);
+            if (hasReceivers)
+                photonPaths.Add(photonsPerIteration);
 
             // Update pixel values from this pass's photons
             ParallelFor(0, nPixels, (long start, long end) =>
             {
                 for (long i = start; i < end; ++i)
-                {
-                    ref SPPMPixel p = ref pixels[i];
-                    int m = Volatile.Read(ref p.m);
-                    if (m > 0)
-                    {
-                        // Compute new photon count and search radius given photons
-                        Float gamma = (Float)2 / (Float)3;
-                        Float nNew = p.n + gamma * m;
-                        Float rNew = p.radius * FMath.Sqrt(nNew / (p.n + m));
-
-                        // Update $\tau$ for pixel
-                        RGB Phi_i = new(p.Phi0, p.Phi1, p.Phi2);
-                        p.tau = (p.tau + Phi_i) * Sqr(rNew) / Sqr(p.radius);
-
-                        // Set remaining pixel values for next photon pass
-                        p.n = nNew;
-                        p.radius = rNew;
-                        p.m = 0;
-                        p.Phi0.Set(0);
-                        p.Phi1.Set(0);
-                        p.Phi2.Set(0);
-                    }
-                    // Reset _VisiblePoint_ in pixel
-                    p.vp.beta = new SampledSpectrum(0f);
-                    p.vp.bsdf = new BSDF();
-                }
+                    pixels[i].FinishPass();
             });
 
-            // Periodically write SPPM image to disk
-            if (iter + 1 == nIterations || (iter + 1 <= 64 && IsPowerOf2(iter + 1)) || ((iter + 1) % 64 == 0))
+            // Refresh the preview each pass, retaining the file write schedule.
+            bool writeImage = iter + 1 == nIterations || (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
+                              (iter + 1) % 64 == 0;
+            if (writeImage || display)
             {
                 ulong np = (ulong)(iter + 1) * (ulong)photonsPerIteration;
                 Image rgbImage = new(PixelFormat.Float, new Point2i(pixelBounds.Diagonal()), ["R", "G", "B"]);
@@ -671,7 +730,7 @@ public sealed class SPPMIntegrator : Integrator
                     {
                         // Compute radiance _L_ for SPPM pixel _pPixel_
                         ref readonly SPPMPixel pixel = ref pixels[(pPixel.x - xMin) + xRes * (pPixel.y - yMin)];
-                        RGB L = pixel.Ld / (it + 1) + pixel.tau / ((Float)np * Pi * Sqr(pixel.radius));
+                        RGB L = pixel.Radiance(it + 1, np);
 
                         Point2i pImage = new(pPixel - pixelBounds.pMin);
                         rgbVals[0] = L.r;
@@ -681,22 +740,27 @@ public sealed class SPPMIntegrator : Integrator
                     }
                 });
 
-                ImageMetadata metadata = new()
+                if (writeImage)
                 {
-                    renderTimeSeconds = (float)progress.ElapsedSeconds(),
-                    samplesPerPixel = iter + 1,
-                    pixelBounds = pixelBounds,
-                    fullResolution = camera.GetFilm().FullResolution(),
-                    colorSpace = colorSpace
-                };
-                camera.InitMetadata(metadata);
-                rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+                    ImageMetadata metadata = new()
+                    {
+                        renderTimeSeconds = (float)progress.ElapsedSeconds(),
+                        samplesPerPixel = iter + 1,
+                        pixelBounds = pixelBounds,
+                        fullResolution = camera.GetFilm().FullResolution(),
+                        colorSpace = colorSpace
+                    };
+                    camera.InitMetadata(metadata);
+                    rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+                }
+                if (display)
+                    Volatile.Write(ref preview, rgbImage);
 
                 // Write SPPM radius image, if requested
-                if (Environment.GetEnvironmentVariable("SPPM_RADIUS") != null)
+                if (writeImage && Environment.GetEnvironmentVariable("SPPM_RADIUS") != null)
                 {
                     Image rimg = new(PixelFormat.Float, new Point2i(pixelBounds.Diagonal()), ["Radius"]);
-                    Float minrad = 1e30f, maxrad = 0;
+                    Float minrad = Infinity, maxrad = 0;
                     for (int i = 0; i < nPixels; ++i)
                     {
                         minrad = FMath.Min(minrad, pixels[i].radius);
@@ -707,7 +771,7 @@ public sealed class SPPMIntegrator : Integrator
                     foreach (Point2i pPixel in pixelBounds)
                     {
                         ref readonly SPPMPixel p = ref pixels[(pPixel.x - xMin) + xRes * (pPixel.y - yMin)];
-                        Float v = 1f - (p.radius - minrad) / (maxrad - minrad);
+                        Float v = minrad == maxrad ? 1 : 1 - (p.radius - minrad) / (maxrad - minrad);
                         Point2i pImage = new(pPixel - pixelBounds.pMin);
                         rimg.SetChannel(pImage, 0, v);
                     }
@@ -790,6 +854,8 @@ public sealed class SPPMIntegrator : Integrator
         int maxDepth = parameters.GetOneInt("maxdepth", 5);
         int photonsPerIter = parameters.GetOneInt("photonsperiteration", -1);
         Float radius = parameters.GetOneFloat("radius", 1f);
+        if (!(radius > 0) || !Float.IsFinite(radius))
+            ErrorExit(loc, $"SPPM radius must be finite and positive (got {FloatToString(radius)}).");
         int seed = parameters.GetOneInt("seed", Options.seed);
         return new SPPMIntegrator(camera, sampler, aggregate, lights, photonsPerIter, maxDepth, radius, seed,
                                   colorSpace);

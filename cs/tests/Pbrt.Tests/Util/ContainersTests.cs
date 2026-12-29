@@ -170,28 +170,27 @@ public class ContainersTests
     [Fact]
     public void BufferCacheBasics()
     {
-        BufferCache<int> intBufferCache = BufferCaches.intBufferCache;
+        // Scene tests may have already interned the same index buffers.
+        BufferCache<int> intBufferCache = new();
 
         int[] v = [1, 2, 3, 4, 5];
-
-        long baseMem = intBufferCache.BytesUsed();
 
         int[] ptr = intBufferCache.LookupOrAdd(v);
         Assert.Equal(v, ptr);
         Assert.NotSame(v, ptr);
 
-        Assert.Equal(5 * sizeof(int), intBufferCache.BytesUsed() - baseMem);
+        Assert.Equal(5 * sizeof(int), intBufferCache.BytesUsed());
 
         Assert.Same(ptr, intBufferCache.LookupOrAdd(v));
 
-        Assert.Equal(5 * sizeof(int), intBufferCache.BytesUsed() - baseMem);
+        Assert.Equal(5 * sizeof(int), intBufferCache.BytesUsed());
 
         int[] v2 = [1, 2, 3, 4];
         int[] ptr2 = intBufferCache.LookupOrAdd(v2);
         Assert.NotSame(ptr, ptr2);
         Assert.Equal(v2, ptr2);
 
-        Assert.Equal(9 * sizeof(int), intBufferCache.BytesUsed() - baseMem);
+        Assert.Equal(9 * sizeof(int), intBufferCache.BytesUsed());
     }
 
     [Fact]

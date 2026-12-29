@@ -51,7 +51,6 @@ public sealed class PixelSensor
     private readonly Vector128<float>[] sensorRGB;
 #endif
     private readonly Float imagingRatio;
-    private readonly Float imagingRatioOverN;
     private const int nSwatchReflectances = 24;
 
 #if PBRT_FLOAT_AS_DOUBLE
@@ -87,7 +86,6 @@ public sealed class PixelSensor
         b_bar = new DenselySampledSpectrum(b);
         sensorRGB = BuildSensorLut(r_bar, g_bar, b_bar);
         this.imagingRatio = imagingRatio;
-        imagingRatioOverN = imagingRatio / NSpectrumSamples;
         // Compute XYZ from camera RGB matrix
         // Compute _rgbCamera_ values for training swatches
         Float[,] rgbCamera = new Float[nSwatchReflectances, 3];
@@ -125,7 +123,6 @@ public sealed class PixelSensor
         b_bar = new DenselySampledSpectrum(Spectra.Z());
         sensorRGB = Spectra.cieXYZ;
         this.imagingRatio = imagingRatio;
-        imagingRatioOverN = imagingRatio / NSpectrumSamples;
         // Compute white balancing matrix for XYZ _PixelSensor_
         if (sensorIllum != null)
         {
@@ -148,10 +145,6 @@ public sealed class PixelSensor
         Vector256<double> c1 = (uint)o1 < n ? Unsafe.Add(ref table, o1) : zero;
         Vector256<double> c2 = (uint)o2 < n ? Unsafe.Add(ref table, o2) : zero;
         Vector256<double> c3 = (uint)o3 < n ? Unsafe.Add(ref table, o3) : zero;
-        Vector256<double> s01 = SimdFma(c1, Vector256.Create(w.v.GetElement(1)), c0 * w.v.GetElement(0));
-        Vector256<double> s23 = SimdFma(c3, Vector256.Create(w.v.GetElement(3)), c2 * w.v.GetElement(2));
-        Vector256<double> sum = (s01 + s23) * imagingRatioOverN;
-        return new RGB(sum.GetElement(0), sum.GetElement(1), sum.GetElement(2));
 #else
         ref Vector128<float> table = ref MemoryMarshal.GetArrayDataReference(sensorRGB);
         Vector128<float> zero = Vector128<float>.Zero;
@@ -159,11 +152,12 @@ public sealed class PixelSensor
         Vector128<float> c1 = (uint)o1 < n ? Unsafe.Add(ref table, o1) : zero;
         Vector128<float> c2 = (uint)o2 < n ? Unsafe.Add(ref table, o2) : zero;
         Vector128<float> c3 = (uint)o3 < n ? Unsafe.Add(ref table, o3) : zero;
-        Vector128<float> s01 = SimdFma(c1, Vector128.Create(w.v.GetElement(1)), c0 * w.v.GetElement(0));
-        Vector128<float> s23 = SimdFma(c3, Vector128.Create(w.v.GetElement(3)), c2 * w.v.GetElement(2));
-        Vector128<float> sum = (s01 + s23) * imagingRatioOverN;
-        return new RGB(sum.GetElement(0), sum.GetElement(1), sum.GetElement(2));
 #endif
+        // Match the sensor's four separately rounded products and the
+        // wavelength order of SampledSpectrum.Average in each channel.
+        var sum = c0 * w[0] + c1 * w[1] + c2 * w[2] + c3 * w[3];
+        var rgb = sum / NSpectrumSamples * imagingRatio;
+        return new RGB(rgb.GetElement(0), rgb.GetElement(1), rgb.GetElement(2));
     }
 
     // PixelSensor Private Methods
@@ -459,10 +453,18 @@ public abstract class FilmBase : Film
     protected Float diagonal;
     protected PixelSensor sensor;
     protected string filename;
+    internal readonly RGBColorSpace colorSpace;
+    internal readonly Float maxComponentValue;
+    internal readonly bool writeFP16;
 
     // FilmBase Public Methods
-    protected FilmBase(FilmBaseParameters p)
+    protected FilmBase(FilmBaseParameters p) : this(p, RGBColorSpace.sRGB, Infinity, true) { }
+
+    protected FilmBase(FilmBaseParameters p, RGBColorSpace colorSpace, Float maxComponentValue, bool writeFP16)
     {
+        this.colorSpace = colorSpace;
+        this.maxComponentValue = maxComponentValue;
+        this.writeFP16 = writeFP16;
         fullResolution = p.fullResolution;
         pixelBounds = p.pixelBounds;
         filter = p.filter;
@@ -525,9 +527,6 @@ public sealed class RGBFilm : FilmBase
     }
 
     // RGBFilm Private Members
-    private readonly RGBColorSpace colorSpace;
-    private readonly Float maxComponentValue;
-    private readonly bool writeFP16;
     private readonly Float filterIntegral;
     private readonly SquareMatrix3 outputRGBFromSensorRGB;
     private readonly Array2D<Pixel> pixels;
@@ -575,14 +574,21 @@ public sealed class RGBFilm : FilmBase
     }
 
     // RGBFilm Method Definitions
+    // BDPT strategy images use the same crop, pixel sensor, response and storage as the output film.
+    internal static RGBFilm CreateMatching(Film film, string filename)
+    {
+        if (film is not FilmBase source)
+            throw new ArgumentException("Expected a built-in film", nameof(film));
+        FilmBaseParameters p = new(film.FullResolution(), film.PixelBounds(), film.GetFilter(),
+                                   film.Diagonal() * 1000, film.GetPixelSensor(), filename);
+        return new RGBFilm(p, source.colorSpace, source.maxComponentValue, source.writeFP16);
+    }
+
     public RGBFilm(FilmBaseParameters p, RGBColorSpace colorSpace, Float maxComponentValue = Infinity,
                    bool writeFP16 = true)
-        : base(p)
+        : base(p, colorSpace, maxComponentValue, writeFP16)
     {
         pixels = new Array2D<Pixel>(p.pixelBounds);
-        this.colorSpace = colorSpace;
-        this.maxComponentValue = maxComponentValue;
-        this.writeFP16 = writeFP16;
         filterIntegral = filter.Integral();
         CHECK(!pixelBounds.IsEmpty());
         CHECK(colorSpace != null);
@@ -710,9 +716,6 @@ public sealed class GBufferFilm : FilmBase
     private readonly AnimatedTransform outputFromRender;
     private readonly bool applyInverse;
     private readonly Array2D<Pixel> pixels;
-    private readonly RGBColorSpace colorSpace;
-    private readonly Float maxComponentValue;
-    private readonly bool writeFP16;
     private readonly Float filterIntegral;
     private readonly SquareMatrix3 outputRGBFromSensorRGB;
 
@@ -769,14 +772,11 @@ public sealed class GBufferFilm : FilmBase
 
     public GBufferFilm(FilmBaseParameters p, AnimatedTransform outputFromRender, bool applyInverse,
                        RGBColorSpace colorSpace, Float maxComponentValue = Infinity, bool writeFP16 = true)
-        : base(p)
+        : base(p, colorSpace, maxComponentValue, writeFP16)
     {
         this.outputFromRender = outputFromRender;
         this.applyInverse = applyInverse;
         pixels = new Array2D<Pixel>(pixelBounds);
-        this.colorSpace = colorSpace;
-        this.maxComponentValue = maxComponentValue;
-        this.writeFP16 = writeFP16;
         filterIntegral = filter.Integral();
         CHECK(!pixelBounds.IsEmpty());
         // (sizeof(Pixel) in pbrt)
@@ -986,11 +986,8 @@ public sealed class SpectralFilm : FilmBase
     }
 
     // SpectralFilm Private Members
-    private readonly RGBColorSpace colorSpace;
     private readonly Float lambdaMin, lambdaMax;
     private readonly int nBuckets;
-    private readonly Float maxComponentValue;
-    private readonly bool writeFP16;
     private readonly Float filterIntegral;
     private readonly Array2D<Pixel> pixels;
     private readonly SquareMatrix3 outputRGBFromSensorRGB;
@@ -1076,14 +1073,11 @@ public sealed class SpectralFilm : FilmBase
     // SpectralFilm Method Definitions
     public SpectralFilm(FilmBaseParameters p, Float lambdaMin, Float lambdaMax, int nBuckets, RGBColorSpace colorSpace,
                         Float maxComponentValue = Infinity, bool writeFP16 = true)
-        : base(p)
+        : base(p, colorSpace, maxComponentValue, writeFP16)
     {
-        this.colorSpace = colorSpace;
         this.lambdaMin = lambdaMin;
         this.lambdaMax = lambdaMax;
         this.nBuckets = nBuckets;
-        this.maxComponentValue = maxComponentValue;
-        this.writeFP16 = writeFP16;
         pixels = new Array2D<Pixel>(p.pixelBounds);
         // Compute _outputRGBFromSensorRGB_ matrix
         outputRGBFromSensorRGB = colorSpace.RGBFromXYZ * sensor.XYZFromSensorRGB;
@@ -1137,7 +1131,7 @@ public sealed class SpectralFilm : FilmBase
             rgb *= maxComponentValue / m;
 
         // Spectral clamping and normalization.
-        Float lm = L.MaxComponentValue();
+        Float lm = lambda.SecondaryTerminated() ? L[0] : L.MaxComponentValue();
         if (lm > maxComponentValue)
             L *= maxComponentValue / lm;
         L = SafeDiv(L, lambda.PDF()) / NSpectrumSamples;

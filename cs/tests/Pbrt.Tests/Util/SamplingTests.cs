@@ -127,63 +127,52 @@ public class SamplingInversionTests
         }
     }
 
-#if !PBRT_FLOAT_AS_DOUBLE
-    // CPU v4, floor bounces before glass. Cover both branches of the disk map.
+    // MPFR reference directions from the C++ tests. Round each arithmetic
+    // step to the working precision, covering both branches of the disk map.
     [Theory]
-    [InlineData(0.902532279f, 0.391116858f, 0.786965072f, -0.169749603f, 0.593187213f)]
+#if PBRT_FLOAT_AS_DOUBLE
+    [InlineData(0.902532279f, 0.391116858f, 0.7869650709611248, -0.16974958385045055, 0.593187201370487)]
+    [InlineData(0.147253558f, 0.375881076f, -0.6787241769771339, -0.19249337871577663, 0.7087170032793744)]
+    [InlineData(0.308812976f, 0.875280976f, -0.2923664925179482, 0.6912778592793788, 0.6608000872600366)]
+    [InlineData(0.623848617f, 0.257207572f, 0.18937838712957655, -0.44713362429024034, 0.8741895380964442)]
+#else
+    [InlineData(0.902532279f, 0.391116858f, 0.786965072f, -0.169749588f, 0.593187213f)]
     [InlineData(0.147253558f, 0.375881076f, -0.67872417f, -0.192493379f, 0.708716989f)]
     [InlineData(0.308812976f, 0.875280976f, -0.292366475f, 0.691277862f, 0.660800099f)]
     [InlineData(0.623848617f, 0.257207572f, 0.189378425f, -0.447133601f, 0.874189556f)]
-    public void CosineFloorDirections(float u, float v, float x, float y, float z)
+#endif
+    public void CosineFloorDirections(float u, float v, Float x, Float y, Float z)
     {
         var w = SampleCosineHemisphere(new Point2f(u, v));
-        if (OperatingSystem.IsLinux())
-        {
-            Assert.Equal((x, y, z), (w.x, w.y, w.z));
-        }
-        else
-        {
-            // Non-Linux CRTs (Windows UCRT, macOS libSystem) can differ by <= 1-2 ULPs in MathF.SinCos.
-            static void AssertCloseUlps(float expected, float actual, string label)
-            {
-                if (expected == actual)
-                    return;
-                long diff = Math.Abs((long)(int)FloatToBits(expected) - (long)(int)FloatToBits(actual));
-                Assert.True(Math.Sign(expected) == Math.Sign(actual) && diff <= 2,
-                    $"{label}: expected {expected}, got {actual} ({diff} ULPs)");
-            }
-            AssertCloseUlps(x, w.x, "x");
-            AssertCloseUlps(y, w.y, "y");
-            AssertCloseUlps(z, w.z, "z");
-            Assert.True(w.z >= 0);
-            Assert.True(MathF.Abs(LengthSquared(w) - 1f) < 1e-5f);
-        }
+        Assert.Equal((x, y, z), (w.x, w.y, w.z));
+        Assert.True(w.z >= 0);
+        Assert.True(FMath.Abs(LengthSquared(w) - 1) < 1e-6);
     }
 
-    // Independent CPU reference: an extra rounding can change the PDF support.
+    // One bit of a trigonometric result at the rim can change PDF support.
     [Theory]
-    [InlineData(7, 964689920)]
-    [InlineData(57, 0)]
-    [InlineData(169, 0)]
-    public void CosineRimSupport(int numerator, int zBits)
-    {
-        var w = SampleCosineHemisphere(new Point2f(numerator / 1024f, 0));
-        if (OperatingSystem.IsLinux())
-        {
-            Assert.Equal(zBits, BitConverter.SingleToInt32Bits(w.z));
-            Assert.Equal(zBits != 0, CosineHemispherePDF(w.z) > 0);
-        }
-        else
-        {
-            // Verify z rounding matches the platform's concentric disk output with no extra rounding.
-            Point2f d = SampleUniformDiskConcentric(new Point2f(numerator / 1024f, 0));
-            float expectedZ = SafeSqrt((1 - d.x * d.x) - d.y * d.y);
-            Assert.Equal(BitConverter.SingleToInt32Bits(expectedZ), BitConverter.SingleToInt32Bits(w.z));
-            Assert.True(w.z >= 0 && float.IsFinite(w.z));
-            Assert.Equal(w.z > 0, CosineHemispherePDF(w.z) > 0);
-        }
-    }
+#if PBRT_FLOAT_AS_DOUBLE
+    [InlineData(7, 1024, 0, 1.0536712127723509e-8)]
+    [InlineData(57, 1024, 0, 1.4901161193847656e-8)]
+    [InlineData(169, 1024, 0, 0.0)]
+    [InlineData(433, 512, 0, 1.0536712127723509e-8)]
+    [InlineData(79, 512, 1, 1.0536712127723509e-8)]
+#else
+    [InlineData(7, 1024, 0, 0.000244140625f)]
+    [InlineData(57, 1024, 0, 0.000244140625f)]
+    [InlineData(169, 1024, 0, 0f)]
+    [InlineData(433, 512, 0, 0.000244140625f)]
+    [InlineData(79, 512, 1, 0.000244140625f)]
 #endif
+    public void CosineRimSupport(int numerator, int denominator, int v, Float z)
+    {
+        Point2f u = new((Float)numerator / denominator, v);
+        Vector3f w = SampleCosineHemisphere(u);
+        Assert.Equal(FloatToBits(z), FloatToBits(w.z));
+        Assert.Equal(z > 0, CosineHemispherePDF(w.z) > 0);
+        Point2f d = SampleUniformDiskConcentric(u);
+        Assert.Equal(SafeSqrt((1 - d.x * d.x) - d.y * d.y), w.z);
+    }
 
     [Fact]
     public void InvertCosineHemisphere()
@@ -445,10 +434,18 @@ public class PiecewiseConstant1DTests
         TestHelpers.ExpectFloatEq(1.0, dist.Sample(1f));
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Range()
     {
-        Float[] values = Sample1DFunction(x => 1 + x, 65536, 4, -1f, 3f);
+        // Sample1DFunction returns each bin's maximum. For this linear
+        // density the exact mean is half a cell's rise below the maximum.
+        const int steps = 65536;
+        Float[] values = Sample1DFunction(x => 1 + x, steps, 4, -1f, 3f);
+        for (int i = 0; i < steps; ++i)
+        {
+            Assert.Equal((Float)(4 * (i + 1)) / steps, values[i]);
+            values[i] -= (Float)2 / steps;
+        }
         PiecewiseConstant1D dist = new(values, -1f, 3f);
         // p(x) = (1+x) / 8
         // xi = int_{-1}^x p(x) ->
@@ -463,7 +460,7 @@ public class PiecewiseConstant1DTests
             Float xa = (t0 >= -1 && t0 <= 3) ? t0 : t1;
             Float pa = (1 + xa) / 8;
 
-            Assert.True(FMath.Abs(xd - xa) / xa < 2e-3, $"{xd} vs {xa}");
+            Assert.True(FMath.Abs(xd - xa) / FMath.Abs(xa) < 2e-3, $"{xd} vs {xa}");
             Assert.True(FMath.Abs(pd - pa) / pa < 2e-3, $"{pd} vs {pa}");
         }
     }
@@ -972,7 +969,7 @@ public class SamplingTests
         }
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void Bilinear()
     {
         Float[][] quads = [[0, .5f, 1.3f, 4.7f], [1, 1, 1, 1], [11, .25f, 1, 20]];
@@ -981,9 +978,11 @@ public class SamplingTests
             Float bilerp(Float x, Float y) =>
                 (1 - x) * (1 - y) * v[0] + x * (1 - y) * v[1] + (1 - x) * y * v[2] + x * y * v[3];
 
-            Array2D<Float> values = Sample2DFunction(bilerp, 1024, 1024, 16,
+            // Resolve the cell-maximum discretization error for the FP64 sample set.
+            const int res = sizeof(Float) == sizeof(double) ? 2048 : 1024;
+            Array2D<Float> values = Sample2DFunction(bilerp, res, res, 16,
                                                      new Bounds2f(new Point2f(0, 0), new Point2f(1, 1)));
-            PiecewiseConstant2D distrib = new(values.AsSpan(), 1024, 1024);
+            PiecewiseConstant2D distrib = new(values.AsSpan(), res, res);
             foreach (Point2f u in Uniform2D(100))
             {
                 Point2f pb = SampleBilinear(u, v);

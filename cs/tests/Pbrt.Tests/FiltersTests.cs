@@ -16,13 +16,13 @@ public class FiltersTests
         var g = new GaussianFilter(new Vector2f(1.5f, 1.5f));
         var s = g.Sample(new Point2f(75.5f / 256, 218.5f / 256));
 #if PBRT_FLOAT_AS_DOUBLE
-        Assert.Equal(-0.26444657688744855, s.p.x);
-        Assert.Equal(0.51370801342818906, s.p.y);
-        Assert.Equal(0.94231244346944065, s.weight);
+        Assert.Equal(-0.26444871402216175, s.p.x);
+        Assert.Equal(0.51370370302134916, s.p.y);
+        Assert.Equal(0.94230969887518512, s.weight);
 #else
-        Assert.Equal(-0.264446795f, s.p.x);
-        Assert.Equal(0.513707876f, s.p.y);
-        Assert.Equal(0.942312479f, s.weight);
+        Assert.Equal(-0.264448643f, s.p.x);
+        Assert.Equal(0.513703585f, s.p.y);
+        Assert.Equal(0.942309797f, s.weight);
 #endif
     }
 

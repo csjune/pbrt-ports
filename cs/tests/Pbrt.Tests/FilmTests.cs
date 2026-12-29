@@ -87,6 +87,40 @@ public class FilmTests
         }
     }
 
+    [Fact]
+    public void SpectralFilm_TerminatedSplatClamping()
+    {
+        Point2i resolution = new(3, 1);
+        FilmBaseParameters fp = new(resolution, new Bounds2i(new Point2i(0, 0), resolution),
+                                    new BoxFilter(new Vector2f(0.5f, 0.5f)), 35,
+                                    PixelSensor.CreateDefault(), "test.exr");
+        SpectralFilm film = new(fp, 400, 700, 1, RGBColorSpace.sRGB, 4, false);
+        SampledWavelengths lambda = film.SampleWavelengths(0.125f);
+        SampledSpectrum full = new(8);
+        full[0] = 2;
+        film.AddSplat(new Point2f(0.5f, 0.5f), full, lambda);
+
+        // The active wavelength is below the limit in one pixel and above
+        // it in the other. The inactive 1024 entries must affect neither.
+        lambda.TerminateSecondary();
+        for (int i = 0; i < 2; i++)
+        {
+            SampledSpectrum L = new(1024);
+            L[0] = i == 0 ? 2 : 8;
+            film.AddSplat(new Point2f(i + 1.5f, 0.5f), L, lambda);
+        }
+
+        Image image = film.GetImage(new ImageMetadata());
+        Assert.Equal(4, image.NChannels());
+        Float[] radiance = [4 - (Float)3 / NSpectrumSamples, 2, 4];
+        for (int i = 0; i < radiance.Length; i++)
+        {
+            Float expected = radiance[i] * CIE_Y_integral;
+            Float value = image.GetChannel(new Point2i(i, 0), 3);
+            Assert.InRange(FMath.Abs(value - expected), 0, 1e-6f * expected);
+        }
+    }
+
     // When a path's secondary wavelengths have been terminated (e.g., due to
     // dispersion), only lambda[0] carries a valid radiance estimate. Check that
     // SpectralFilm ignores the radiance values at the terminated wavelengths,

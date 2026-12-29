@@ -54,45 +54,10 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
             for (long index = start; index < end; ++index)
             {
                 ref readonly ShadowRayWorkItem w = ref shadowRayQueue[(int)index];
-                bool hit = primitive != null && primitive.IntersectP(w.ray, w.tMax);
+                bool hit = w.ray.d != default && primitive != null && primitive.IntersectP(w.ray, w.tMax);
                 RecordShadowRayResult(w, pixelSampleState, hit);
             }
         });
-    }
-
-    private ref struct DirectShadowTrCallback(ref SampledSpectrum T_ray, ref SampledSpectrum r_l,
-                                              ref SampledSpectrum r_u) : IMajorantCallback
-    {
-        private ref SampledSpectrum T_ray = ref T_ray;
-        private ref SampledSpectrum r_l = ref r_l;
-        private ref SampledSpectrum r_u = ref r_u;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool Invoke(Point3f p, in MediumProperties mp, SampledSpectrum sigma_maj, SampledSpectrum T_maj,
-                           ref RNG rng)
-        {
-            SampledSpectrum sigma_n = ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-            Float pr = T_maj[0] * sigma_maj[0];
-            if (pr == 0)
-            {
-                T_ray = new SampledSpectrum(0f);
-                return false;
-            }
-            T_ray *= T_maj * sigma_n / pr;
-            r_l *= T_maj * sigma_maj / pr;
-            r_u *= T_maj * sigma_n / pr;
-
-            SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
-            if (Tr.MaxComponentValue() < 0.05f)
-            {
-                Float q = 0.75f;
-                if (rng.Uniform<Float>() < q)
-                    T_ray = new SampledSpectrum(0f);
-                else
-                    T_ray /= 1 - q;
-            }
-            return T_ray.IsNonZero();
-        }
     }
 
     public override void IntersectShadowTr(ShadowRayQueue shadowRayQueue, PixelSampleState pixelSampleState)
@@ -103,60 +68,9 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
             for (long index = start; index < end; ++index)
             {
                 ref readonly ShadowRayWorkItem sr = ref shadowRayQueue[(int)index];
-                SampledWavelengths lambda = sr.lambda;
-                SampledSpectrum Ld = sr.Ld;
-                Ray ray = sr.ray;
-                Float tMax = sr.tMax;
-                Point3f pLight = ray.At(tMax);
-                RNG rng = WavefrontPathIntegrator.ShadowRng(sr, pixelSampleState.pPixel[sr.pixelIndex],
-                                                           pixelSampleState.sampleIndex);
-
-                SampledSpectrum T_ray = new(1f), r_u = new(1f), r_l = new(1f);
-
-                while (ray.d != new Vector3f(0, 0, 0))
-                {
-                    ShapeIntersection si = default;
-                    bool hit = primitive != null && primitive.TryIntersect(ray, tMax, out si);
-                    if (hit && si.intr.material != null)
-                    {
-                        T_ray = new SampledSpectrum(0f);
-                        break;
-                    }
-
-                    if (ray.medium != null)
-                    {
-                        Float tEnd = !hit ? tMax : (Distance(ray.o, si.intr.p()) / Length(ray.d));
-                        if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
-                        {
-                            nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
-                        }
-                        else
-                        {
-                            Float u = rng.Uniform<Float>();
-                            DirectShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                            SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb, ref nvdbAcc);
-                            if (T_maj[0] == 0)
-                                T_ray = new SampledSpectrum(0f);
-                            else
-                            {
-                                T_ray *= T_maj / T_maj[0];
-                                r_l *= T_maj / T_maj[0];
-                                r_u *= T_maj / T_maj[0];
-                            }
-                        }
-                    }
-
-                    if (!hit || !T_ray)
-                        break;
-
-                    ray = si.intr.SpawnRayTo(pLight);
-                }
-
-                if (T_ray)
-                {
-                    Ld *= T_ray / (sr.r_u * r_u + sr.r_l * r_l).Average();
-                    pixelSampleState.L[sr.pixelIndex] += Ld;
-                }
+                CPUAggregate.CpuTransmittanceTracer tracer = new(primitive);
+                pixelSampleState.L[sr.pixelIndex] += TraceTransmittance(
+                    sr, pixelSampleState.pPixel[sr.pixelIndex], pixelSampleState.sampleIndex, ref tracer, ref nvdbAcc);
             }
         });
     }
@@ -168,28 +82,7 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
             for (long index = start; index < end; ++index)
             {
                 ref SubsurfaceScatterWorkItem w = ref subsurfaceScatterQueue[(int)index];
-                ulong seed = Hash(w.p0, w.p1);
-                WeightedReservoirSampler<SubsurfaceInteraction> wrs = new(seed);
-                Interaction @base = new(w.p0, 0f, (Medium?)null);
-                while (primitive != null)
-                {
-                    Ray r = @base.SpawnRayTo(w.p1);
-                    if (r.d == new Vector3f(0, 0, 0))
-                        break;
-                    if (!primitive.TryIntersect(r, 1, out ShapeIntersection s))
-                        break;
-                    @base = s.intr;
-                    if (s.intr.material == w.material)
-                        wrs.Add(new SubsurfaceInteraction(s.intr), 1f);
-                }
-
-                if (wrs.HasSample())
-                {
-                    w.reservoirPDF = wrs.SampleProbability();
-                    w.ssi = wrs.GetSample();
-                }
-                else
-                    w.reservoirPDF = 0;
+                w.reservoirPDF = SampleSubsurfaceProbe(primitive, w.p0, w.p1, w.time, w.material, out w.ssi);
             }
         });
     }
@@ -199,6 +92,8 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
 
 public sealed partial class WavefrontPathIntegrator
 {
+    // GenerateCameraRays applies an origin error offset even without motion.
+    private static readonly Transform cameraMotion = new();
     private const int TileSize = 8;
     private const int SamplesPerBatch = 4;
     private const int MaxBatchRays = TileSize * TileSize * SamplesPerBatch;
@@ -237,6 +132,7 @@ public sealed partial class WavefrontPathIntegrator
     private struct TileSubsurfaceWorkItem
     {
         public Point3f p0, p1;
+        public Float time;
         public int depth;
         public Material material;
         public TabulatedBSSRDFCore bssrdf;
@@ -367,41 +263,6 @@ public sealed partial class WavefrontPathIntegrator
         }
     }
 
-    private ref struct TileShadowTrCallback(ref SampledSpectrum T_ray, ref SampledSpectrum r_l,
-                                            ref SampledSpectrum r_u) : IMajorantCallback
-    {
-        private ref SampledSpectrum T_ray = ref T_ray;
-        private ref SampledSpectrum r_l = ref r_l;
-        private ref SampledSpectrum r_u = ref r_u;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool Invoke(Point3f p, in MediumProperties mp, SampledSpectrum sigma_maj, SampledSpectrum T_maj,
-                           ref RNG rng)
-        {
-            SampledSpectrum sigma_n = ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-            Float pr = T_maj[0] * sigma_maj[0];
-            if (pr == 0)
-            {
-                T_ray = new SampledSpectrum(0f);
-                return false;
-            }
-            T_ray *= T_maj * sigma_n / pr;
-            r_l *= T_maj * sigma_maj / pr;
-            r_u *= T_maj * sigma_n / pr;
-
-            SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
-            if (Tr.MaxComponentValue() < 0.05f)
-            {
-                Float q = 0.75f;
-                if (rng.Uniform<Float>() < q)
-                    T_ray = new SampledSpectrum(0f);
-                else
-                    T_ray /= 1 - q;
-            }
-            return T_ray.IsNonZero();
-        }
-    }
-
     private bool CanUseCPUTiled() =>
         !forceNonTiled &&
         !Options.interactive &&
@@ -482,31 +343,10 @@ public sealed partial class WavefrontPathIntegrator
     private RaySamples GenerateSamplesFor(TileWavefrontState st, Sampler pixelSampler, Point2i pPixel, int sampleIndex,
                                           int depth)
     {
-        int dimension = 6 + 7 * depth;
-        if (haveSubsurface)
-            dimension += 3 * depth;
-        if (st.lastSamplePixel == pPixel && st.lastSampleIdx == sampleIndex)
-            pixelSampler.SetDimension(dimension);
-        else
-        {
-            pixelSampler.StartPixelSample(pPixel, sampleIndex, dimension);
-            st.lastSamplePixel = pPixel;
-            st.lastSampleIdx = sampleIndex;
-        }
-
-        RaySamples rs = default;
-        rs.direct.uc = pixelSampler.Get1D();
-        rs.direct.u = pixelSampler.Get2D();
-        rs.indirect.uc = pixelSampler.Get1D();
-        rs.indirect.u = pixelSampler.Get2D();
-        rs.indirect.rr = pixelSampler.Get1D();
-        rs.haveSubsurface = haveSubsurface;
-        if (haveSubsurface)
-        {
-            rs.subsurface.uc = pixelSampler.Get1D();
-            rs.subsurface.u = pixelSampler.Get2D();
-        }
-        return rs;
+        bool sameSample = st.lastSamplePixel == pPixel && st.lastSampleIdx == sampleIndex;
+        st.lastSamplePixel = pPixel;
+        st.lastSampleIdx = sampleIndex;
+        return RaySamples.Draw(pixelSampler, pPixel, sampleIndex, depth, haveSubsurface, sameSample);
     }
 
     private void AccumulateEscapedRay(TileWavefrontState st, Point3f rayo, Vector3f rayd, int depth,
@@ -579,12 +419,11 @@ public sealed partial class WavefrontPathIntegrator
             bool scattered = false;
             if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
             {
-                Float ruAvg = r_u.Average();
-                Float invRuAvg = (ruAvg > 0 && IsFinite(ruAvg)) ? (1 / ruAvg) : 0;
                 MediumTrackingResult tr = nvdb.DeltaTrackAchromatic(
-                    ray, tMax, uDist, ref rng, ref nvdbAcc, lambda,
-                    w.depth < maxDepth, beta, invRuAvg, ref L,
-                    out _, out Point3f pScat, out Float rlScale, out HGPhaseFunction scatterPhase);
+                    ray, tMax, uDist, ref rng, ref nvdbAcc, lambda, wavefront: true,
+                    w.depth < maxDepth, beta, r_u, ref r_l, ref L,
+                    out _, out Point3f pScat, out _);
+                HGPhaseFunction scatterPhase = nvdb.Phase;
                 if (tr == MediumTrackingResult.Absorbed)
                 {
                     beta = new SampledSpectrum(0f);
@@ -601,10 +440,6 @@ public sealed partial class WavefrontPathIntegrator
                         });
                     }
                     scattered = true;
-                }
-                else
-                {
-                    r_l *= rlScale;
                 }
             }
             else
@@ -656,8 +491,7 @@ public sealed partial class WavefrontPathIntegrator
 
             if (material == null)
             {
-                Interaction intr = new(w.pi, w.n, ray.time) { mediumInterface = w.mediumInterface };
-                Ray newRay = intr.SpawnRay(ray.d);
+                Ray newRay = w.SpawnInterfaceRay();
                 nextRays.Push(new RayWorkItem
                 {
                     ray = newRay, depth = w.depth, lambda = lambda, pixelIndex = w.pixelIndex,
@@ -892,7 +726,7 @@ public sealed partial class WavefrontPathIntegrator
                         st.bssrdfEvalQueue.Push(new GetBSSRDFAndProbeRayWorkItem
                         {
                             material = w.material, lambda = lambda, beta = beta, r_u = r_u,
-                            p = new Point3f(w.pi), wo = wo, n = w.n, ns = ns, dpdus = dpdus, uv = w.uv,
+                            p = new Point3f(w.pi), wo = wo, n = w.n, ns = ns, dpdus = dpdus, uv = w.uv, time = w.time,
                             depth = w.depth, mediumInterface = w.mediumInterface, etaScale = etaScale,
                             pixelIndex = w.pixelIndex
                         });
@@ -979,7 +813,7 @@ public sealed partial class WavefrontPathIntegrator
             for (int i = 0; i < count; ++i)
             {
                 ref readonly ShadowRayWorkItem w = ref items[i];
-                bool hit = prim != null && prim.IntersectP(w.ray, w.tMax);
+                bool hit = w.ray.d != default && prim != null && prim.IntersectP(w.ray, w.tMax);
                 if (!hit)
                 {
                     SampledSpectrum Ld = w.Ld / (w.r_u + w.r_l).Average();
@@ -992,60 +826,10 @@ public sealed partial class WavefrontPathIntegrator
             for (int i = 0; i < count; ++i)
             {
                 ref readonly ShadowRayWorkItem sr = ref items[i];
-                SampledWavelengths lambda = sr.lambda;
-                SampledSpectrum Ld = sr.Ld;
-                Ray ray = sr.ray;
-                Float tMax = sr.tMax;
-                Point3f pLight = ray.At(tMax);
                 ref readonly TilePixelState pixel = ref st.pixels[sr.pixelIndex];
-                RNG rng = ShadowRng(sr, pixel.pPixel, pixel.sampleIndex);
-
-                SampledSpectrum T_ray = new(1f), r_u = new(1f), r_l = new(1f);
-
-                while (ray.d != new Vector3f(0, 0, 0))
-                {
-                    ShapeIntersection si = default;
-                    bool hit = prim != null && prim.TryIntersect(ray, tMax, out si);
-                    if (hit && si.intr.material != null)
-                    {
-                        T_ray = new SampledSpectrum(0f);
-                        break;
-                    }
-
-                    if (ray.medium != null)
-                    {
-                        Float tEnd = !hit ? tMax : (Distance(ray.o, si.intr.p()) / Length(ray.d));
-                        if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
-                        {
-                            nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
-                        }
-                        else
-                        {
-                            Float u = rng.Uniform<Float>();
-                            TileShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                            SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb, ref nvdbAcc);
-                            if (T_maj[0] == 0)
-                                T_ray = new SampledSpectrum(0f);
-                            else
-                            {
-                                T_ray *= T_maj / T_maj[0];
-                                r_l *= T_maj / T_maj[0];
-                                r_u *= T_maj / T_maj[0];
-                            }
-                        }
-                    }
-
-                    if (!hit || !T_ray)
-                        break;
-
-                    ray = si.intr.SpawnRayTo(pLight);
-                }
-
-                if (T_ray)
-                {
-                    Ld *= T_ray / (sr.r_u * r_u + sr.r_l * r_l).Average();
-                    st.pixels[sr.pixelIndex].L += Ld;
-                }
+                CPUAggregate.CpuTransmittanceTracer tracer = new(prim);
+                st.pixels[sr.pixelIndex].L += TraceTransmittance(
+                    sr, pixel.pPixel, pixel.sampleIndex, ref tracer, ref nvdbAcc);
             }
         }
         st.shadowRayQueue.Clear();
@@ -1075,7 +859,7 @@ public sealed partial class WavefrontPathIntegrator
             {
                 st.subsurfaceScatterQueue.Push(new TileSubsurfaceWorkItem
                 {
-                    p0 = probeSeg.p0, p1 = probeSeg.p1, depth = w.depth, material = material,
+                    p0 = probeSeg.p0, p1 = probeSeg.p1, time = w.time, depth = w.depth, material = material,
                     bssrdf = bssrdf, lambda = lambda, beta = w.beta, r_u = w.r_u,
                     mediumInterface = w.mediumInterface, etaScale = w.etaScale, pixelIndex = w.pixelIndex
                 });
@@ -1091,28 +875,11 @@ public sealed partial class WavefrontPathIntegrator
         for (int i = 0; i < scatCount; ++i)
         {
             ref readonly TileSubsurfaceWorkItem w = ref scatItems[i];
-            ulong seed = Hash(w.p0, w.p1);
-            WeightedReservoirSampler<SubsurfaceInteraction> wrs = new(seed);
-            Interaction @base = new(w.p0, 0f, (Medium?)null);
-            while (prim != null)
-            {
-                Ray r = @base.SpawnRayTo(w.p1);
-                if (r.d == new Vector3f(0, 0, 0))
-                    break;
-                if (!prim.TryIntersect(r, 1, out ShapeIntersection si))
-                    break;
-                @base = si.intr;
-                if (si.intr.material == w.material)
-                    wrs.Add(new SubsurfaceInteraction(si.intr), 1f);
-            }
-            if (!wrs.HasSample())
-                continue;
-
-            Float reservoirPDF = wrs.SampleProbability();
+            Float reservoirPDF = SampleSubsurfaceProbe(prim, w.p0, w.p1, w.time, w.material,
+                                                       out SubsurfaceInteraction intr);
             if (reservoirPDF == 0)
                 continue;
 
-            SubsurfaceInteraction intr = wrs.GetSample();
             BSSRDFSample bssrdfSample = w.bssrdf.ProbeIntersectionToSample(in intr);
             if (!bssrdfSample.Sp || !bssrdfSample.pdf)
                 continue;
@@ -1124,7 +891,6 @@ public sealed partial class WavefrontPathIntegrator
             ref readonly RaySamples raySamples = ref st.samples[w.pixelIndex];
             Vector3f wo = bssrdfSample.wo;
             BSDF bsdf = bssrdfSample.Sw;
-            Float time = 0;
 
             // Indirect
             if (bsdf.TrySample_f(wo, raySamples.indirect.uc, raySamples.indirect.u, out BSDFSample bsdfSample))
@@ -1153,7 +919,7 @@ public sealed partial class WavefrontPathIntegrator
 
                 if (beta)
                 {
-                    Ray ray = SpawnRay(intr.pi, intr.n, time, wi);
+                    Ray ray = SpawnRay(intr.pi, intr.n, w.time, wi);
                     if (haveMedia)
                         ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside : w.mediumInterface.inside;
                     LightSampleContext lctx = new(intr.pi, intr.n, intr.ns);
@@ -1198,7 +964,7 @@ public sealed partial class WavefrontPathIntegrator
                 SampledSpectrum r_u_dir = r_u * bsdfPDF;
                 SampledSpectrum Ld = beta * ls.L;
 
-                Ray ray = SpawnRayTo(intr.pi, intr.n, time, ls.pLight.pi, ls.pLight.n);
+                Ray ray = SpawnRayTo(intr.pi, intr.n, w.time, ls.pLight.pi, ls.pLight.n);
                 if (haveMedia)
                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside : w.mediumInterface.inside;
                 st.shadowRayQueue.Push(new ShadowRayWorkItem
@@ -1257,7 +1023,7 @@ public sealed partial class WavefrontPathIntegrator
                         ps.cameraRayWeight = cr.weight;
                         camRays.Push(new RayWorkItem
                         {
-                            ray = cr.ray, depth = 0, lambda = lambda, pixelIndex = idx,
+                            ray = cameraMotion.Apply(cr.ray), depth = 0, lambda = lambda, pixelIndex = idx,
                             beta = new SampledSpectrum(1f), r_u = new SampledSpectrum(1f),
                             r_l = new SampledSpectrum(1f), prevIntrCtx = new LightSampleContext(),
                             etaScale = 1f, specularBounce = false, anyNonSpecularBounces = false

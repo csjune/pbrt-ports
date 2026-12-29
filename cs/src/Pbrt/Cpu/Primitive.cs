@@ -68,20 +68,9 @@ public sealed class GeometricPrimitive : Primitive
     {
         if (interfaceSphere != null)
         {
-            if (!interfaceSphere.TryIntersectInterface(r, tMax, out Float tHit, out Point3fi piWorld, out Normal3f nWorld))
-            {
-                si = default;
+            if (!interfaceSphere.TryIntersectInterface(r, tMax, out si))
                 return false;
-            }
-            CHECK_LT((double)tHit, 1.001 * tMax);
-            // Populate ONLY the fields used by medium-transition interface hits (pi, n, wo, time, mediumInterface, material=null)
-            si = default;
-            si.tHit = tHit;
-            si.intr.pi = piWorld;
-            si.intr.n = nWorld;
-            si.intr.wo = -r.d;
-            si.intr.time = r.time;
-            si.intr.shading.n = nWorld;
+            CHECK_LT((double)si.tHit, 1.001 * tMax);
             if (isMediumTransition)
                 si.intr.mediumInterface = mediumInterface;
             else
@@ -128,7 +117,7 @@ public sealed class GeometricPrimitive : Primitive
     public override bool IntersectP(in Ray r, Float tMax = Infinity)
     {
         if (interfaceSphere != null)
-            return interfaceSphere.TryIntersectInterface(r, tMax, out _, out _, out _);
+            return interfaceSphere.IntersectP(r, tMax);
         if (alpha != null)
             return TryIntersect(in r, tMax, out _);
         else
@@ -200,7 +189,7 @@ public sealed class TransformedPrimitive : Primitive
     public override bool TryIntersect(in Ray r, Float tMax, out ShapeIntersection si)
     {
         // Transform ray to primitive-space and intersect with primitive
-        Ray ray = renderFromPrimitive.ApplyInverseInstanceRay(in r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax);
         if (!primitive.TryIntersect(in ray, tMax, out si))
             return false;
         CHECK_LT((double)si.tHit, 1.001 * tMax);
@@ -217,7 +206,7 @@ public sealed class TransformedPrimitive : Primitive
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override bool IntersectP(in Ray r, Float tMax = Infinity)
     {
-        Ray ray = renderFromPrimitive.ApplyInverseInstanceRay(in r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax);
         return primitive.IntersectP(ray, tMax);
     }
 }

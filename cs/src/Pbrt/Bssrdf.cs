@@ -66,31 +66,11 @@ public struct SubsurfaceInteraction
 // BSSRDFTable Definition
 public sealed class BSSRDFTable
 {
-    internal const int GuideSize = 256;
-
-    internal struct SplineIntervalData
-    {
-        public Float x0, x1;
-        public Float invWidth;
-        public Float scale0;
-        public Float scale1;
-    }
-
     // BSSRDFTable Public Members
     public readonly Float[] rhoSamples, radiusSamples;
     public readonly Float[] profile;
     public readonly Float[] rhoEff;
     public readonly Float[] profileCDF;
-
-    // Precomputed acceleration tables (populated by ComputeBeamDiffusionBSSRDF)
-    internal bool accelBuilt;
-    internal uint rhoMinKey, radiusMinKey;
-    internal readonly byte[] rhoGuideLo = new byte[GuideSize];
-    internal readonly byte[] rhoGuideHi = new byte[GuideSize];
-    internal readonly byte[] radiusGuideLo = new byte[GuideSize];
-    internal readonly byte[] radiusGuideHi = new byte[GuideSize];
-    internal SplineIntervalData[] rhoSpline = [];
-    internal SplineIntervalData[] radiusSpline = [];
 
     // BSSRDFTable Method Definitions
     public BSSRDFTable(int nRhoSamples, int nRadiusSamples)
@@ -117,278 +97,59 @@ public sealed class BSSRDFTable
         return profile[rhoIndex * radiusSamples.Length + radiusIndex];
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FindIntervalRange(Float[] arr, int lo, int hi, Float x)
-    {
-        int size = hi - lo + 1;
-        int first = lo;
-        while (size > 1)
-        {
-            int half = size >> 1;
-            int mid = first + half;
-            if (arr[mid] <= x)
-            {
-                first = mid;
-                size -= half;
-            }
-            else
-                size = half;
-        }
-        return Clamp(first, 0, arr.Length - 2);
-    }
-
-    internal void BuildAccelTables()
-    {
-        int nRho = rhoSamples.Length;
-        int nRadius = radiusSamples.Length;
-        if (nRho < 2 || nRadius < 2 || nRho > 256 || nRadius > 256)
-        {
-            accelBuilt = false;
-            return;
-        }
-
-        // 1. Precompute spline interval divisors
-        static SplineIntervalData[] BuildSplineData(Float[] nodes)
-        {
-            int n = nodes.Length;
-            SplineIntervalData[] result = new SplineIntervalData[n - 1];
-            for (int idx = 0; idx < n - 1; ++idx)
-            {
-                Float x0 = nodes[idx], x1 = nodes[idx + 1];
-                Float w = x1 - x0;
-                result[idx] = new SplineIntervalData
-                {
-                    x0 = x0,
-                    x1 = x1,
-                    invWidth = (Float)1 / w,
-                    scale0 = (idx > 0) ? (w / (x1 - nodes[idx - 1])) : (Float)1,
-                    scale1 = (idx + 2 < n) ? (w / (nodes[idx + 2] - x0)) : (Float)1,
-                };
-            }
-            return result;
-        }
-        rhoSpline = BuildSplineData(rhoSamples);
-        radiusSpline = BuildSplineData(radiusSamples);
-
-        // 2. Build bit-exact log-bucket guide LUT for radiusSamples (for x >= radiusSamples[1])
-        uint rMinKey = FloatToBits((float)radiusSamples[1]) >> 20;
-        uint rMaxKey = FloatToBits((float)radiusSamples[^1]) >> 20;
-        radiusMinKey = rMinKey;
-        for (int b = 0; b < GuideSize; ++b)
-        {
-            uint key = rMinKey + (uint)b;
-            Float xLo = (b == 0) ? radiusSamples[1] : (Float)NextFloatDown(BitsToFloat(key << 20));
-            Float xHi = (b == GuideSize - 1 || key >= rMaxKey)
-                ? radiusSamples[^1]
-                : (Float)NextFloatUp(BitsToFloat(((key + 1) << 20) - 1));
-            int lo = FindIntervalRange(radiusSamples, 0, nRadius - 2, xLo);
-            int hi = FindIntervalRange(radiusSamples, 0, nRadius - 2, xHi);
-            radiusGuideLo[b] = (byte)lo;
-            radiusGuideHi[b] = (byte)hi;
-        }
-
-        // 3. Build bit-exact log-bucket guide LUT for rhoSamples using y = 1 - rho + 1e-4
-        uint minYKey = FloatToBits(1e-4f) >> 19;
-        rhoMinKey = minYKey;
-        for (int b = 0; b < GuideSize; ++b)
-        {
-            uint key = minYKey + (uint)b;
-            float yLo = BitsToFloat(key << 19);
-            float yHi = BitsToFloat(((key + 1) << 19) - 1);
-            Float xLo = (b == GuideSize - 1) ? rhoSamples[0] : (Float)(1f + 1e-4f - yHi) - (Float)2e-5f;
-            Float xHi = (b == 0) ? rhoSamples[^1] : (Float)(1f + 1e-4f - yLo) + (Float)2e-5f;
-            int lo = FindIntervalRange(rhoSamples, 0, nRho - 2, xLo);
-            int hi = FindIntervalRange(rhoSamples, 0, nRho - 2, xHi);
-            rhoGuideLo[b] = (byte)Math.Max(0, lo - 1);
-            rhoGuideHi[b] = (byte)Math.Min(nRho - 2, hi + 1);
-        }
-
-        accelBuilt = true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int FindRhoInterval(Float x)
-    {
-        if (accelBuilt)
-        {
-            float y = 1f - (float)x + 1e-4f;
-            uint key = FloatToBits(y) >> 19;
-            int b = Clamp((int)key - (int)rhoMinKey, 0, GuideSize - 1);
-            int lo = rhoGuideLo[b], hi = rhoGuideHi[b];
-            if (lo == hi)
-                return lo;
-            return FindIntervalRange(rhoSamples, lo, hi, x);
-        }
-        return FindIntervalRange(rhoSamples, 0, rhoSamples.Length - 2, x);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int FindRadiusInterval(Float x)
-    {
-        if (accelBuilt)
-        {
-            if (x < radiusSamples[1])
-                return 0;
-            uint key = FloatToBits((float)x) >> 20;
-            int b = Clamp((int)key - (int)radiusMinKey, 0, GuideSize - 1);
-            int lo = radiusGuideLo[b], hi = radiusGuideHi[b];
-            if (lo == hi)
-                return lo;
-            if (hi == lo + 1)
-                return (radiusSamples[hi] <= x) ? hi : lo;
-            return FindIntervalRange(radiusSamples, lo, hi, x);
-        }
-        return FindIntervalRange(radiusSamples, 0, radiusSamples.Length - 2, x);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool CatmullRomWeightsFromIdx(Float[] nodes, SplineIntervalData[]? splineData,
-                                                 int idx, Float x, out int offset, Span<Float> weights)
-    {
-        offset = idx - 1;
-        if (splineData != null && splineData.Length > 0)
-        {
-            ref readonly SplineIntervalData sd = ref splineData[idx];
-            Float t = (x - sd.x0) * sd.invWidth;
-            Float t2 = t * t, t3 = t2 * t;
-            weights[1] = 2 * t3 - 3 * t2 + 1;
-            weights[2] = -2 * t3 + 3 * t2;
-            if (idx > 0)
-            {
-                Float w0 = (t3 - 2 * t2 + t) * sd.scale0;
-                weights[0] = -w0;
-                weights[2] += w0;
-            }
-            else
-            {
-                Float w0 = t3 - 2 * t2 + t;
-                weights[0] = 0;
-                weights[1] -= w0;
-                weights[2] += w0;
-            }
-            if (idx + 2 < nodes.Length)
-            {
-                Float w3 = (t3 - t2) * sd.scale1;
-                weights[1] -= w3;
-                weights[3] = w3;
-            }
-            else
-            {
-                Float w3 = t3 - t2;
-                weights[1] -= w3;
-                weights[2] += w3;
-                weights[3] = 0;
-            }
-            return true;
-        }
-
-        Float x0 = nodes[idx], x1 = nodes[idx + 1];
-        Float tf = (x - x0) / (x1 - x0), tf2 = tf * tf, tf3 = tf2 * tf;
-        weights[1] = 2 * tf3 - 3 * tf2 + 1;
-        weights[2] = -2 * tf3 + 3 * tf2;
-        if (idx > 0)
-        {
-            Float w0 = (tf3 - 2 * tf2 + tf) * (x1 - x0) / (x1 - nodes[idx - 1]);
-            weights[0] = -w0;
-            weights[2] += w0;
-        }
-        else
-        {
-            Float w0 = tf3 - 2 * tf2 + tf;
-            weights[0] = 0;
-            weights[1] -= w0;
-            weights[2] += w0;
-        }
-        if (idx + 2 < nodes.Length)
-        {
-            Float w3 = (tf3 - tf2) * (x1 - x0) / (nodes[idx + 2] - x0);
-            weights[1] -= w3;
-            weights[3] = w3;
-        }
-        else
-        {
-            Float w3 = tf3 - tf2;
-            weights[1] -= w3;
-            weights[2] += w3;
-            weights[3] = 0;
-        }
-        return true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool CatmullRomWeightsRho(Float x, out int offset, Span<Float> weights)
-    {
-        if (!(x >= rhoSamples[0] && x <= rhoSamples[^1]))
-        {
-            offset = 0;
-            return false;
-        }
-        int idx = FindRhoInterval(x);
-        return CatmullRomWeightsFromIdx(rhoSamples, accelBuilt ? rhoSpline : null, idx, x, out offset, weights);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool CatmullRomWeightsRadius(Float x, out int offset, Span<Float> weights)
-    {
-        if (!(x >= radiusSamples[0] && x <= radiusSamples[^1]))
-        {
-            offset = 0;
-            return false;
-        }
-        int idx = FindRadiusInterval(x);
-        return CatmullRomWeightsFromIdx(radiusSamples, accelBuilt ? radiusSpline : null, idx, x, out offset, weights);
-    }
-
+    // Sr forms the tensor-product weight first. PDF_Sr instead weights the
+    // profile by albedo and then radius. Sum both stencils in row order.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Float EvalTensorProfile(int rhoOffset, in Array4<Float> rhoWeights,
-                                     int radiusOffset, ReadOnlySpan<Float> radiusWeights)
+                                     int radiusOffset, ReadOnlySpan<Float> radiusWeights, bool isPdf)
     {
+        Float sum = 0;
         int nRadius = radiusSamples.Length;
         if (radiusOffset >= 0 && radiusOffset + 3 < nRadius)
         {
-            ref Float profBase = ref MemoryMarshal.GetArrayDataReference(profile);
+            ref Float start = ref MemoryMarshal.GetArrayDataReference(profile);
 #if PBRT_FLOAT_AS_DOUBLE
-            Vector256<double> acc = Vector256<double>.Zero;
-            for (int j = 0; j < 4; ++j)
-            {
-                double rw = rhoWeights[j];
-                if (rw != 0)
-                {
-                    Vector256<double> row = Vector256.LoadUnsafe(ref Unsafe.Add(ref profBase, (rhoOffset + j) * nRadius + radiusOffset));
-                    acc += Vector256.Create(rw) * row;
-                }
-            }
-            Vector256<double> prod = acc * Vector256.Create(radiusWeights[0], radiusWeights[1], radiusWeights[2], radiusWeights[3]);
-            return Vector256.Sum(prod);
+            var radius = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(radiusWeights));
 #else
-            Vector128<float> acc = Vector128<float>.Zero;
+            var radius = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(radiusWeights));
+#endif
             for (int j = 0; j < 4; ++j)
             {
-                float rw = rhoWeights[j];
-                if (rw != 0)
-                {
-                    Vector128<float> row = Vector128.LoadUnsafe(ref Unsafe.Add(ref profBase, (rhoOffset + j) * nRadius + radiusOffset));
-                    acc += Vector128.Create(rw) * row;
-                }
-            }
-            Vector128<float> prod = acc * Vector128.Create(radiusWeights[0], radiusWeights[1], radiusWeights[2], radiusWeights[3]);
-            return Vector128.Sum(prod);
+                Float rho = rhoWeights[j];
+                if (rho == 0)
+                    continue;
+                int index = (rhoOffset + j) * nRadius + radiusOffset;
+#if PBRT_FLOAT_AS_DOUBLE
+                var row = Vector256.LoadUnsafe(ref start, (nuint)index);
+#else
+                var row = Vector128.LoadUnsafe(ref start, (nuint)index);
 #endif
+                var terms = isPdf ? (row * rho) * radius : (rho * radius) * row;
+                sum += terms[0];
+                sum += terms[1];
+                sum += terms[2];
+                sum += terms[3];
+            }
+            return sum;
         }
 
-        Float sr = 0;
+        // At an edge the stencil can extend past the table. Zero-weight
+        // entries must be skipped before looking up the profile.
         for (int j = 0; j < 4; ++j)
         {
-            Float rw = rhoWeights[j];
-            if (rw != 0)
+            Float rho = rhoWeights[j];
+            if (rho == 0)
+                continue;
+            for (int k = 0; k < 4; ++k)
             {
-                int rowBase = (rhoOffset + j) * nRadius;
-                for (int k = 0; k < 4; ++k)
-                    if (radiusWeights[k] != 0)
-                        sr += profile[rowBase + radiusOffset + k] * rw * radiusWeights[k];
+                Float radius = radiusWeights[k];
+                if (radius == 0)
+                    continue;
+                Float entry = EvalProfile(rhoOffset + j, radiusOffset + k);
+                sum += isPdf ? entry * rho * radius : (rho * radius) * entry;
             }
         }
-        return sr;
+        return sum;
     }
 }
 
@@ -446,7 +207,7 @@ internal readonly struct TabulatedBSSRDFCore
         Span<Float> w = stackalloc Float[4];
         for (int i = 0; i < NSpectrumSamples; ++i)
         {
-            if (tbl.CatmullRomWeightsRho(rho[i], out int off, w))
+            if (CatmullRomWeights(tbl.rhoSamples, rho[i], out int off, w))
             {
                 rc.validMask |= 1 << i;
                 rc.offset[i] = off;
@@ -500,11 +261,11 @@ internal readonly struct TabulatedBSSRDFCore
             if ((rc.validMask & (1 << i)) == 0)
                 continue;
             Float rOptical = r * sigma_t[i];
-            if (!tbl.CatmullRomWeightsRadius(rOptical, out int radiusOffset, radiusWeights))
+            if (!CatmullRomWeights(tbl.radiusSamples, rOptical, out int radiusOffset, radiusWeights))
                 continue;
 
             ref readonly Array4<Float> rw = ref GetRhoWeightsRef(in rc, i);
-            Float sr = tbl.EvalTensorProfile(rc.offset[i], in rw, radiusOffset, radiusWeights);
+            Float sr = tbl.EvalTensorProfile(rc.offset[i], in rw, radiusOffset, radiusWeights, isPdf: false);
             if (rOptical != 0)
                 sr /= 2 * Pi * rOptical;
             srSpec[i] = sr;
@@ -538,11 +299,11 @@ internal readonly struct TabulatedBSSRDFCore
             if ((rc.validMask & (1 << i)) == 0)
                 continue;
             Float rOptical = r * sigma_t[i];
-            if (!tbl.CatmullRomWeightsRadius(rOptical, out int radiusOffset, radiusWeights))
+            if (!CatmullRomWeights(tbl.radiusSamples, rOptical, out int radiusOffset, radiusWeights))
                 continue;
 
             ref readonly Array4<Float> rw = ref GetRhoWeightsRef(in rc, i);
-            Float sr = tbl.EvalTensorProfile(rc.offset[i], in rw, radiusOffset, radiusWeights);
+            Float sr = tbl.EvalTensorProfile(rc.offset[i], in rw, radiusOffset, radiusWeights, isPdf: true);
             if (rOptical != 0)
                 sr /= 2 * Pi * rOptical;
             pdf[i] = sr * Sqr(sigma_t[i]) / rc.rhoEff[i];
@@ -593,9 +354,9 @@ internal readonly struct TabulatedBSSRDFCore
         Float rProj1 = FMath.Sqrt(Sqr(dLocal.z) + Sqr(dLocal.x));
         Float rProj2 = FMath.Sqrt(Sqr(dLocal.x) + Sqr(dLocal.y));
 
-        SampledSpectrum pdf = PDF_Sr(rProj0, in rc) * (FMath.Abs(nLocal.x) * 0.25f) +
-                              PDF_Sr(rProj1, in rc) * (FMath.Abs(nLocal.y) * 0.25f) +
-                              PDF_Sr(rProj2, in rc) * (FMath.Abs(nLocal.z) * 0.5f);
+        SampledSpectrum pdf = PDF_Sr(rProj0, in rc) * FMath.Abs(nLocal.x) * 0.25f +
+                              PDF_Sr(rProj1, in rc) * FMath.Abs(nLocal.y) * 0.25f +
+                              PDF_Sr(rProj2, in rc) * FMath.Abs(nLocal.z) * 0.5f;
         return pdf;
     }
 
@@ -681,16 +442,16 @@ public static partial class Util
             Float dr = FMath.Sqrt(Sqr(r) + Sqr(zr)), dv = FMath.Sqrt(Sqr(r) + Sqr(zv));
             // Compute dipole fluence rate $\dipole(r)$ using Equation
             // $(\ref{eq:diffusion-dipole})$
-            Float phiD = Inv4Pi / D_g * (FastExp((float)(-sigma_tr * dr)) / dr - FastExp((float)(-sigma_tr * dv)) / dv);
+            Float phiD = Inv4Pi / D_g * (FastExp(-sigma_tr * dr) / dr - FastExp(-sigma_tr * dv) / dv);
 
             // Compute dipole vector irradiance $-\N{}\cdot\dipoleE(r)$ using Equation
             // $(\ref{eq:diffusion-dipole-vector-irradiance-normal})$
-            Float EDn = Inv4Pi * (zr * (1 + sigma_tr * dr) * FastExp((float)(-sigma_tr * dr)) / (Pow(dr, 3)) -
-                                  zv * (1 + sigma_tr * dv) * FastExp((float)(-sigma_tr * dv)) / (Pow(dv, 3)));
+            Float EDn = Inv4Pi * (zr * (1 + sigma_tr * dr) * FastExp(-sigma_tr * dr) / (Pow(dr, 3)) -
+                                  zv * (1 + sigma_tr * dv) * FastExp(-sigma_tr * dv) / (Pow(dv, 3)));
 
             // Add contribution from dipole for depth $\depthreal$ to _Ed_
             Float E = phiD * cPhi + EDn * cE;
-            Float kappa = 1 - FastExp((float)(-2 * sigmap_t * (dr + zr)));
+            Float kappa = 1 - FastExp(-2 * sigmap_t * (dr + zr));
             Ed += kappa * rhop * rhop * E;
         }
         return Ed / nSamples;
@@ -713,7 +474,7 @@ public static partial class Util
             Float cosTheta_o = ti / d;
 
             // Add contribution of single scattering at depth $t$
-            Ess += rho * FastExp((float)(-sigma_t * (d + tCrit))) / Sqr(d) * HenyeyGreenstein(cosTheta_o, g) *
+            Ess += rho * FastExp(-sigma_t * (d + tCrit)) / Sqr(d) * HenyeyGreenstein(cosTheta_o, g) *
                    (1 - FrDielectric(-cosTheta_o, eta)) * FMath.Abs(cosTheta_o);
         }
         return Ess / nSamples;
@@ -729,7 +490,7 @@ public static partial class Util
 
         // Choose albedo values of the diffusion profile discretization
         for (int i = 0; i < t.rhoSamples.Length; ++i)
-            t.rhoSamples[i] = (1 - FastExp((float)(-8 * i / (Float)(t.rhoSamples.Length - 1)))) / (1 - FastExp(-8));
+            t.rhoSamples[i] = (1 - FastExp(-8 * i / (Float)(t.rhoSamples.Length - 1))) / (1 - FastExp((Float)(-8)));
 
         ParallelFor(0, t.rhoSamples.Length, (long li) =>
         {
@@ -748,8 +509,6 @@ public static partial class Util
             t.rhoEff[i] = IntegrateCatmullRom(t.radiusSamples, t.profile.AsSpan(i * nSamples, nSamples),
                                               t.profileCDF.AsSpan(i * nSamples, nSamples));
         });
-
-        t.BuildAccelTables();
     }
 
     // BSSRDF Inline Functions

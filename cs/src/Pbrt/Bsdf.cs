@@ -53,8 +53,7 @@ public struct BSDF
     public readonly Vector3f RenderToLocalPDF_Wo(Vector3f v) => RenderToLocal(v);
     public readonly Vector3f RenderToLocalPDF_Wi(Vector3f v) => RenderToLocal(v);
 
-    public readonly Vector3f LocalToRender(Vector3f v) =>
-        v.x * shadingFrame.x + v.y * shadingFrame.y + v.z * shadingFrame.z;
+    public readonly Vector3f LocalToRender(Vector3f v) => shadingFrame.FromLocal(v);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
@@ -121,18 +120,18 @@ public struct BSDF
             pdf = (pr == 0 && pt == 0) ? 0 : ((same ? pr : pt) / (pr + pt) * (FMath.Abs(cosThetaI) * InvPi));
             return (same ? bxdf.DiffuseR : bxdf.DiffuseTransT) * InvPi;
         }
-        if (!bxdf.HasCheapFusedPdf)
-        {
-            Vector3f woF = RenderToLocal(woRender), wiF = RenderToLocalF_Wi(wiRender);
-            Vector3f woP = RenderToLocalPDF_Wo(woRender), wiP = RenderToLocalPDF_Wi(wiRender);
-            pdf = woP.z == 0 ? 0 : bxdf.PDF(woP, wiP, mode, sampleFlags);
-            return woF.z == 0 ? default : bxdf.f(woF, wiF, mode);
-        }
         Vector3f wo = RenderToLocal(woRender), wi = RenderToLocalF_Wi(wiRender);
         if (wo.z == 0)
         {
             pdf = 0;
             return default;
+        }
+        // User-supplied BxDFs can have a nonzero sampling density at a
+        // zero-valued direction. Keep their two explicit evaluations.
+        if (bxdf.kind == BxDFKind.Fallback)
+        {
+            pdf = bxdf.PDF(wo, wi, mode, sampleFlags);
+            return bxdf.f(wo, wi, mode);
         }
         return bxdf.f_and_pdf(wo, wi, mode, out pdf, sampleFlags);
     }

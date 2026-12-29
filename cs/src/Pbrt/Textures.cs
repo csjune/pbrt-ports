@@ -610,11 +610,10 @@ public static class ImageTextureBase
         MIPMap mipmap = MIPMap.CreateFromFile(filename, filterOptions, wrapMode, encoding);
         lock (textureCacheMutex)
         {
-            // This is actually ok, but if it hits, it means we've wastefully
-            // loaded this texture. (Note that in that case, should just return
-            // the one that's already in there and not replace it.)
-            CHECK(!textureCache.ContainsKey(texInfo));
-            textureCache[texInfo] = mipmap;
+            // Another worker may have completed the same load while the
+            // lock was released for I/O. Share the first completed pyramid.
+            if (!textureCache.TryAdd(texInfo, mipmap))
+                return textureCache[texInfo];
         }
         return mipmap;
     }

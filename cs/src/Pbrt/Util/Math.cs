@@ -294,11 +294,7 @@ public static partial class Util
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static (Float Sin, Float Cos) SinCos(Float x)
     {
-#if PBRT_FLOAT_AS_DOUBLE
-        return Math.SinCos(x);
-#else
-        return MathF.SinCos(x);
-#endif
+        return CpuMath.SinCos(x);
     }
 
     // EvaluatePolynomial(t, c0, c1, ...) = c0 + t * (c1 + t * (...))
@@ -367,28 +363,28 @@ public static partial class Util
     public static float SafeASin(float x)
     {
         DCHECK(x >= -1.0001 && x <= 1.0001);
-        return MathF.Asin(Clamp(x, -1, 1));
+        return CpuMath.Asin(Clamp(x, -1, 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float SafeACos(float x)
     {
         DCHECK(x >= -1.0001 && x <= 1.0001);
-        return MathF.Acos(Clamp(x, -1, 1));
+        return CpuMath.Acos(Clamp(x, -1, 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double SafeASin(double x)
     {
         DCHECK(x >= -1.0001 && x <= 1.0001);
-        return Math.Asin(Clamp(x, -1, 1));
+        return CpuMath.Asin(Clamp(x, -1, 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double SafeACos(double x)
     {
         DCHECK(x >= -1.0001 && x <= 1.0001);
-        return Math.Acos(Clamp(x, -1, 1));
+        return CpuMath.Acos(Clamp(x, -1, 1));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -441,39 +437,16 @@ public static partial class Util
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Log4Int(ulong v) => Log2Int(v) / 2;
 
-    // https://stackoverflow.com/a/10792321
-    public static float FastExp(float x)
-    {
-        if (float.IsNaN(x))
-            return x;
-        // Compute $x'$ such that $\roman{e}^x = 2^{x'}$
-        float xp = x * 1.442695041f;
-        if (xp < -127f)
-            return 0;
-        if (xp >= 128f)
-            return float.PositiveInfinity;
-
-        // Find integer and fractional components of $x'$
-        float fxp = MathF.Floor(xp), f = xp - fxp;
-        int i = (int)fxp;
-
-        // Evaluate polynomial approximation of $2^f$
-        float twoToF = EvaluatePolynomial(f, 1f, 0.695556856f, 0.226173572f, 0.0781455737f);
-
-        // Scale $2^f$ by $2^i$ and return final result
-        int exponent = Exponent(twoToF) + i;
-        if (exponent < -126)
-            return 0;
-        if (exponent > 127)
-            return float.PositiveInfinity;
-        uint bits = FloatToBits(twoToF);
-        bits &= 0b10000000011111111111111111111111u;
-        bits |= (uint)(exponent + 127) << 23;
-        return BitsToFloat(bits);
-    }
+    // v4's CPU transport uses the full exponential at the active precision.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float FastExp(float x) => CpuMath.Exp(x);
+#if PBRT_FLOAT_AS_DOUBLE
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static double FastExp(double x) => CpuMath.Exp(x);
+#endif
 
     public static Float Gaussian(Float x, Float mu = 0, Float sigma = 1) =>
-        1 / FMath.Sqrt(2 * Pi * sigma * sigma) * FastExp((float)(-Sqr(x - mu) / (2 * sigma * sigma)));
+        1 / FMath.Sqrt(2 * Pi * sigma * sigma) * FastExp(-Sqr(x - mu) / (2 * sigma * sigma));
 
     public static Float GaussianIntegral(Float x0, Float x1, Float mu = 0, Float sigma = 1)
     {
@@ -496,122 +469,11 @@ public static partial class Util
         return Logistic(x, s) / (LogisticCDF(b, s) - LogisticCDF(a, s));
     }
 
-    // std::log1p(float). .NET's float.LogP1 is computed as Log(x + 1), which
-    // loses precision for small x; evaluating in double is accurate for
-    // floats. The double version is in Libm.cs.
-    public static float Log1p(float x) => (float)Math.Log(1.0 + x);
-
-    // std::erf(float): .NET has no erf, so this is glibc's erff (the
-    // fdlibm-derived sysdeps/ieee754/flt-32/s_erff.c of glibc 2.39, which
-    // the reference pbrt build uses), evaluated in float as there. It calls
-    // MathF.Exp(), which is the C library's expf on Linux.
-    //
-    // ====================================================
-    // Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-    //
-    // Developed at SunPro, a Sun Microsystems, Inc. business.
-    // Permission to use, copy, modify, and distribute this
-    // software is freely granted, provided that this notice
-    // is preserved.
-    // ====================================================
-    public static float Erf(float x)
-    {
-        const float tiny = 1e-30f, one = 1.0f;
-        const float erx = 8.4506291151e-01f;
-        // Coefficients for approximation to  erf on [0,0.84375]
-        const float efx = 1.2837916613e-01f;
-        const float pp0 = 1.2837916613e-01f, pp1 = -3.2504209876e-01f, pp2 = -2.8481749818e-02f,
-                    pp3 = -5.7702702470e-03f, pp4 = -2.3763017452e-05f;
-        const float qq1 = 3.9791721106e-01f, qq2 = 6.5022252500e-02f, qq3 = 5.0813062117e-03f,
-                    qq4 = 1.3249473704e-04f, qq5 = -3.9602282413e-06f;
-        // Coefficients for approximation to  erf  in [0.84375,1.25]
-        const float pa0 = -2.3621185683e-03f, pa1 = 4.1485610604e-01f, pa2 = -3.7220788002e-01f,
-                    pa3 = 3.1834661961e-01f, pa4 = -1.1089469492e-01f, pa5 = 3.5478305072e-02f,
-                    pa6 = -2.1663755178e-03f;
-        const float qa1 = 1.0642088205e-01f, qa2 = 5.4039794207e-01f, qa3 = 7.1828655899e-02f,
-                    qa4 = 1.2617121637e-01f, qa5 = 1.3637083583e-02f, qa6 = 1.1984500103e-02f;
-        // Coefficients for approximation to  erfc in [1.25,1/0.35]
-        const float ra0 = -9.8649440333e-03f, ra1 = -6.9385856390e-01f, ra2 = -1.0558626175e+01f,
-                    ra3 = -6.2375331879e+01f, ra4 = -1.6239666748e+02f, ra5 = -1.8460508728e+02f,
-                    ra6 = -8.1287437439e+01f, ra7 = -9.8143291473e+00f;
-        const float sa1 = 1.9651271820e+01f, sa2 = 1.3765776062e+02f, sa3 = 4.3456588745e+02f,
-                    sa4 = 6.4538726807e+02f, sa5 = 4.2900814819e+02f, sa6 = 1.0863500214e+02f,
-                    sa7 = 6.5702495575e+00f, sa8 = -6.0424413532e-02f;
-        // Coefficients for approximation to  erfc in [1/.35,28]
-        const float rb0 = -9.8649431020e-03f, rb1 = -7.9928326607e-01f, rb2 = -1.7757955551e+01f,
-                    rb3 = -1.6063638306e+02f, rb4 = -6.3756646729e+02f, rb5 = -1.0250950928e+03f,
-                    rb6 = -4.8351919556e+02f;
-        const float sb1 = 3.0338060379e+01f, sb2 = 3.2579251099e+02f, sb3 = 1.5367296143e+03f,
-                    sb4 = 3.1998581543e+03f, sb5 = 2.5530502930e+03f, sb6 = 4.7452853394e+02f,
-                    sb7 = -2.2440952301e+01f;
-
-        int hx = BitConverter.SingleToInt32Bits(x);
-        int ix = hx & 0x7fffffff;
-        if (ix >= 0x7f800000)
-        {
-            // erf(nan)=nan, erf(+-inf)=+-1
-            int i = (int)(((uint)hx >> 31) << 1);
-            return (float)(1 - i) + one / x;
-        }
-
-        float R, S, P, Q, s, y, z, r;
-        if (ix < 0x3f580000)
-        {
-            // |x|<0.84375
-            if (ix < 0x31800000)
-            {
-                // |x|<2**-28
-                if (ix < 0x04000000)
-                    // Avoid spurious underflow.
-                    return 0.0625f * (16.0f * x + (16.0f * efx) * x);
-                return x + efx * x;
-            }
-            z = x * x;
-            r = pp0 + z * (pp1 + z * (pp2 + z * (pp3 + z * pp4)));
-            s = one + z * (qq1 + z * (qq2 + z * (qq3 + z * (qq4 + z * qq5))));
-            y = r / s;
-            return x + x * y;
-        }
-        if (ix < 0x3fa00000)
-        {
-            // 0.84375 <= |x| < 1.25
-            s = MathF.Abs(x) - one;
-            P = pa0 + s * (pa1 + s * (pa2 + s * (pa3 + s * (pa4 + s * (pa5 + s * pa6)))));
-            Q = one + s * (qa1 + s * (qa2 + s * (qa3 + s * (qa4 + s * (qa5 + s * qa6)))));
-            if (hx >= 0)
-                return erx + P / Q;
-            else
-                return -erx - P / Q;
-        }
-        if (ix >= 0x40c00000)
-        {
-            // inf>|x|>=6
-            if (hx >= 0)
-                return one - tiny;
-            else
-                return tiny - one;
-        }
-        x = MathF.Abs(x);
-        s = one / (x * x);
-        if (ix < 0x4036DB6E)
-        {
-            // |x| < 1/0.35
-            R = ra0 + s * (ra1 + s * (ra2 + s * (ra3 + s * (ra4 + s * (ra5 + s * (ra6 + s * ra7))))));
-            S = one + s * (sa1 + s * (sa2 + s * (sa3 + s * (sa4 + s * (sa5 + s * (sa6 + s * (sa7 + s * sa8)))))));
-        }
-        else
-        {
-            // |x| >= 1/0.35
-            R = rb0 + s * (rb1 + s * (rb2 + s * (rb3 + s * (rb4 + s * (rb5 + s * rb6)))));
-            S = one + s * (sb1 + s * (sb2 + s * (sb3 + s * (sb4 + s * (sb5 + s * (sb6 + s * sb7))))));
-        }
-        z = BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits(x) & unchecked((int)0xfffff000));
-        r = MathF.Exp(-z * z - 0.5625f) * MathF.Exp((z - x) * (z + x) + R / S);
-        if (hx >= 0)
-            return one - r / x;
-        else
-            return r / x - one;
-    }
+    public static float Log1p(float x) => CpuMath.Log1p(x);
+    public static double Log1p(double x) => CpuMath.Log1p(x);
+    public static float Erf(float x) => CpuMath.Erf(x);
+    public static double Erf(double x) => CpuMath.Erf(x);
+    public static double Erfc(double x) => CpuMath.Erfc(x);
 
     // Returns the largest index i in [0, sz-2] such that pred(i) is true,
     // assuming pred is true then false over [0, sz).
@@ -985,7 +847,7 @@ public static partial class Util
         double x = Clamp(a, -DoubleOneMinusEpsilon, DoubleOneMinusEpsilon);
         double ax = Math.Abs(x);
         double om = 1.0 - ax;
-        double w = -Math.Log(om * (1.0 + ax));
+        double w = -CpuMath.Log(om * (1.0 + ax));
         double y;
         if (w < 5.0)
         {
@@ -1017,14 +879,14 @@ public static partial class Util
         }
         else
         {
-            double t = -Math.Log(om);
-            y = Math.Sqrt(Math.FusedMultiplyAdd(-0.5, Math.Log(Math.PI * t), t));
+            double t = -CpuMath.Log(om);
+            y = Math.Sqrt(Math.FusedMultiplyAdd(-0.5, CpuMath.Log(Math.PI * t), t));
         }
         const double sqrtPiOver2 = 0.88622692545275801365;
         for (int i = 0; i < 2; ++i)
         {
             double err = (y >= 1.25) ? (Erfc(y) - om) : (ax - Erf(y));
-            double d = err * (sqrtPiOver2 * Math.Exp(y * y));
+            double d = err * (sqrtPiOver2 * CpuMath.Exp(y * y));
             y += d / Math.FusedMultiplyAdd(-y, d, 1.0);
         }
         return Math.CopySign(y, x);

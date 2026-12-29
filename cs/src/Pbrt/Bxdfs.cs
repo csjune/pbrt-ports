@@ -26,11 +26,7 @@ internal static class BxdfMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static (Float Sin, Float Cos) SinCos(Float x)
     {
-#if PBRT_FLOAT_AS_DOUBLE
-        return Math.SinCos(x);
-#else
-        return MathF.SinCos(x);
-#endif
+        return CpuMath.SinCos(x);
     }
 }
 
@@ -225,13 +221,12 @@ internal readonly struct DiffuseTransmissionBxDFCore
         if (pr == 0 && pt == 0)
             return null;
 
-        Float invSum = 1 / (pr + pt);
-        if (uc < pr * invSum)
+        if (uc < pr / (pr + pt))
         {
             Vector3f wi = SampleCosineHemisphere(u);
             if (wo.z < 0)
                 wi.z *= -1;
-            Float pdf = CosineHemispherePDF(AbsCosTheta(wi)) * pr * invSum;
+            Float pdf = CosineHemispherePDF(AbsCosTheta(wi)) * pr / (pr + pt);
             return new BSDFSample(R * InvPi, wi, pdf, BxDFFlags.DiffuseReflection);
         }
         else
@@ -239,7 +234,7 @@ internal readonly struct DiffuseTransmissionBxDFCore
             Vector3f wi = SampleCosineHemisphere(u);
             if (wo.z > 0)
                 wi.z *= -1;
-            Float pdf = CosineHemispherePDF(AbsCosTheta(wi)) * pt * invSum;
+            Float pdf = CosineHemispherePDF(AbsCosTheta(wi)) * pt / (pr + pt);
             return new BSDFSample(T * InvPi, wi, pdf, BxDFFlags.DiffuseTransmission);
         }
     }
@@ -758,7 +753,7 @@ internal static class LayeredBxDFHelper
     {
         if (FMath.Abs(dz) <= FloatMin)
             return 1;
-        return FastExp((float)-FMath.Abs(dz / w.z));
+        return FastExp(-FMath.Abs(dz / w.z));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1383,7 +1378,7 @@ internal sealed class HairPrecomputedParams
         {
             // Cache only subexpressions that preserve v4's rounding order.
             mpConst[p] = v[p] <= .1 ? FMath.Log(1 / (2 * v[p])) : FMath.Sinh(1 / v[p]) * 2 * v[p];
-            expNeg2InvV[p] = FastExp((float)(-2 / v[p]));
+            expNeg2InvV[p] = FastExp(-2 / v[p]);
         }
 
         const Float SqrtPiOver8 = 0.626657069f;
@@ -1483,8 +1478,8 @@ internal sealed class HairPrecomputedParams
     private Float Mp(int p, Float ci, Float co, Float si, Float so)
     {
         Float a = ci * co / v[p], b = si * so / v[p];
-        return v[p] <= .1 ? FastExp((float)(LogI0(a) - b - 1 / v[p] + 0.6931f + mpConst[p]))
-                          : FastExp((float)-b) * I0(a) / mpConst[p];
+        return v[p] <= .1 ? FastExp(LogI0(a) - b - 1 / v[p] + 0.6931f + mpConst[p])
+                          : FastExp(-b) * I0(a) / mpConst[p];
     }
 
     private static Float Phi(int p, Float gamma_o, Float gamma_t) =>
@@ -1972,9 +1967,9 @@ public sealed class MeasuredBxDF : BxDF
 
     // MeasuredBxDF Private Methods
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float theta2u(Float theta) => FMath.Sqrt(theta * (2 * InvPi));
+    private static Float theta2u(Float theta) => FMath.Sqrt(theta * (2 / Pi));
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float phi2u(Float phi) => phi * Inv2Pi + 0.5f;
+    private static Float phi2u(Float phi) => phi * (1 / (2 * Pi)) + 0.5f;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Float u2theta(Float u) => Sqr(u) * PiOver2;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2008,8 +2003,7 @@ public sealed class MeasuredBxDF : BxDF
         PLSample ui = brdf.vndf.InvertWithParams(u_wm, in params2);
         SampledSpectrum fr = brdf.spectra.Evaluate4NonNegative(ui.p, in params2, in lambdaVals);
 
-        Float scale = brdf.ndf.Evaluate0(u_wm) / (4 * brdf.sigma.Evaluate0(u_wo) * CosTheta(wi));
-        return fr * scale;
+        return fr * brdf.ndf.Evaluate0(u_wm) / (4 * brdf.sigma.Evaluate0(u_wo) * CosTheta(wi));
     }
 
     [SkipLocalsInit]
@@ -2058,8 +2052,7 @@ public sealed class MeasuredBxDF : BxDF
         else
             pdf = 0;
 
-        Float scale = brdf.ndf.Evaluate0(u_wm) / (4 * brdf.sigma.Evaluate0(u_wo) * CosTheta(wi));
-        return fr * scale;
+        return fr * brdf.ndf.Evaluate0(u_wm) / (4 * brdf.sigma.Evaluate0(u_wo) * CosTheta(wi));
     }
 
     [SkipLocalsInit]
@@ -2166,24 +2159,24 @@ public sealed class MeasuredBxDF : BxDF
     public override BxDFFlags Flags() => BxDFFlags.Reflection | BxDFFlags.Glossy;
 }
 
-// NormalizedFresnelBxDF Value Core (precomputes invCPi = 1 / ((1 - 2 * FresnelMoment1(1/eta)) * Pi))
+// Cache the Fresnel normalization itself so each evaluation rounds only after division.
 internal readonly struct NormalizedFresnelBxDFCore
 {
-    internal readonly Float eta, invCPi;
+    internal readonly Float eta, normalization;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public NormalizedFresnelBxDFCore(Float eta)
     {
         this.eta = eta;
         Float c = 1 - 2 * FresnelMoment1(1 / eta);
-        this.invCPi = 1 / (c * Pi);
+        this.normalization = c * Pi;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal NormalizedFresnelBxDFCore(Float eta, Float invCPi)
+    internal NormalizedFresnelBxDFCore(Float eta, Float normalization)
     {
         this.eta = eta;
-        this.invCPi = invCPi;
+        this.normalization = normalization;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2194,7 +2187,7 @@ internal readonly struct NormalizedFresnelBxDFCore
     {
         if (!SameHemisphere(wo, wi))
             return new SampledSpectrum(0f);
-        Float val = (1 - FrDielectric(CosTheta(wi), eta)) * invCPi;
+        Float val = (1 - FrDielectric(CosTheta(wi), eta)) / normalization;
         if (mode == TransportMode.Radiance)
             val *= Sqr(eta);
         return new SampledSpectrum(val);
@@ -2210,10 +2203,7 @@ internal readonly struct NormalizedFresnelBxDFCore
             return new SampledSpectrum(0f);
         }
         pdf = (sampleFlags & BxDFReflTransFlags.Reflection) != 0 ? (AbsCosTheta(wi) * InvPi) : 0;
-        Float val = (1 - FrDielectric(CosTheta(wi), eta)) * invCPi;
-        if (mode == TransportMode.Radiance)
-            val *= Sqr(eta);
-        return new SampledSpectrum(val);
+        return f(wo, wi, mode);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2226,10 +2216,7 @@ internal readonly struct NormalizedFresnelBxDFCore
         Vector3f wi = SampleCosineHemisphere(u);
         if (wo.z < 0)
             wi.z *= -1;
-        Float val = (1 - FrDielectric(CosTheta(wi), eta)) * invCPi;
-        if (mode == TransportMode.Radiance)
-            val *= Sqr(eta);
-        return new BSDFSample(new SampledSpectrum(val), wi, AbsCosTheta(wi) * InvPi, BxDFFlags.DiffuseReflection);
+        return new BSDFSample(f(wo, wi, mode), wi, PDF(wo, wi, mode, sampleFlags), BxDFFlags.DiffuseReflection);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2415,7 +2402,7 @@ internal struct InlineBxDF
         {
             kind = BxDFKind.NormalizedFresnel,
             f0 = eta,
-            f1 = 1 / (c * Pi),
+            f1 = c * Pi,
         };
     }
 

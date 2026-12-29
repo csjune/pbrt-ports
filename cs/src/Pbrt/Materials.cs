@@ -5,10 +5,9 @@
 // C# port of src/pbrt/materials.h and materials.cpp
 //
 // MaterialEvalContext can't derive from TextureEvalContext (both are
-// structs), so it holds one and converts to it implicitly. MixMaterial
-// hashes its materials' ids where pbrt hashes their pointers, so which
-// material it picks differs from pbrt's (pbrt's choice depends on where the
-// materials happen to be allocated).
+// structs), so it holds one and converts to it implicitly.
+
+using System.Text;
 
 namespace Pbrt;
 
@@ -100,26 +99,11 @@ public struct NormalBumpEvalContext
 public static partial class Util
 {
     // Normal Mapping Function Definitions
-    // Keep v4's uncontracted bilinear weights and frame transform. Layered
-    // materials hash the resulting local direction, including its low bits.
-    private static RGB SampleNormalMap(Image image, Point2f uv)
-    {
-        Point2i res = image.Resolution();
-        Float x = uv.x * res.x - 0.5f, y = uv.y * res.y - 0.5f;
-        int xi = (int)FMath.Floor(x), yi = (int)FMath.Floor(y);
-        Float dx = x - xi, dy = y - yi;
-        WrapMode2D wrap = new(WrapMode.Repeat);
-        return (1 - dx) * (1 - dy) * image.GetRGB(new Point2i(xi, yi), wrap) +
-               dx * (1 - dy) * image.GetRGB(new Point2i(xi + 1, yi), wrap) +
-               (1 - dx) * dy * image.GetRGB(new Point2i(xi, yi + 1), wrap) +
-               dx * dy * image.GetRGB(new Point2i(xi + 1, yi + 1), wrap);
-    }
-
     public static void NormalMap(Image normalMap, in NormalBumpEvalContext ctx, out Vector3f dpdu,
                                  out Vector3f dpdv)
     {
         // Get normalized normal vector from normal map
-        RGB nRgb = SampleNormalMap(normalMap, new Point2f(ctx.uv[0], 1 - ctx.uv[1]));
+        RGB nRgb = normalMap.BilerpRGB(new Point2f(ctx.uv[0], 1 - ctx.uv[1]), WrapMode.Repeat);
         Vector3f ns = new(2 * nRgb.r - 1, 2 * nRgb.g - 1, 2 * nRgb.b - 1);
         ns = Normalize(ns);
 
@@ -434,12 +418,15 @@ public sealed class MixMaterial : Material
     // MixMaterial Private Members
     private readonly FloatTexture amount;
     private readonly Material[] materials = new Material[2];
+    private readonly ulong key0, key1;
     private readonly bool hasConstAmount;
     private readonly Float constAmount;
 
     // MixMaterial Public Methods
-    public MixMaterial(ReadOnlySpan<Material> m, FloatTexture amount)
+    public MixMaterial(ReadOnlySpan<Material> m, FloatTexture amount, ulong key0 = 0, ulong key1 = 1)
     {
+        this.key0 = key0;
+        this.key1 = key1;
         this.amount = amount;
         materials[0] = m[0];
         materials[1] = m[1];
@@ -455,7 +442,7 @@ public sealed class MixMaterial : Material
             return materials[0];
         if (constAmount >= 1)
             return materials[1];
-        Float u = HashFloat(p, wo, materials[0].id, materials[1].id);
+        Float u = HashFloat(p, wo, key0, key1);
         return (constAmount < u) ? materials[0] : materials[1];
     }
 
@@ -467,7 +454,7 @@ public sealed class MixMaterial : Material
             return materials[0];
         if (amt >= 1)
             return materials[1];
-        Float u = HashFloat(ctx.p, ctx.wo, materials[0].id, materials[1].id);
+        Float u = HashFloat(ctx.p, ctx.wo, key0, key1);
         return (amt < u) ? materials[0] : materials[1];
     }
 
@@ -488,7 +475,7 @@ public sealed class MixMaterial : Material
     }
 
     public static MixMaterial Create(ReadOnlySpan<Material> materials, TextureParameterDictionary parameters,
-                                     FileLoc? loc)
+                                     FileLoc? loc, ulong key0 = 0, ulong key1 = 1)
     {
         FloatTexture amount = parameters.GetFloatTexture("amount", 0.5f);
 
@@ -500,7 +487,7 @@ public sealed class MixMaterial : Material
             ErrorExit(loc, "The wavefront renderer currently only supports basic textures " +
                            "for its \"amount\" parameter.");
 
-        return new MixMaterial(materials, amount);
+        return new MixMaterial(materials, amount, key0, key1);
     }
 
     public override BSSRDF? GetBSSRDF<TextureEvaluator>(TextureEvaluator texEval, in MaterialEvalContext ctx,
@@ -1192,9 +1179,8 @@ public sealed class CoatedConductorMaterial : Material
             ce = new SampledSpectrum(1f);
             ck = 2 * Sqrt(r) / Sqrt(ClampZero(new SampledSpectrum(1) - r));
         }
-        Float invIeta = 1 / ieta;
-        ce *= invIeta;
-        ck *= invIeta;
+        ce /= ieta;
+        ck /= ieta;
 
         TrowbridgeReitzDistribution conductorDistrib;
         if (hasConstConductorRoughness)
@@ -1659,10 +1645,6 @@ public sealed class MeasuredMaterial : Material
 public abstract partial class Material
 {
     private static readonly StatCounter nMaterialsCreated = new("Scene/Materials");
-    private static long nextId = 0;
-
-    // A unique id that MixMaterial hashes in place of pbrt's pointer.
-    internal readonly long id = Interlocked.Increment(ref nextId);
 
     internal virtual bool NeedsDifferentials => true;
     internal virtual bool NeedsTextureEvalContext => true;
@@ -1737,7 +1719,11 @@ public abstract partial class Material
                               "the \"mix\" material.");
                 materials[i] = m!;
             }
-            material = MixMaterial.Create(materials, parameters, loc);
+            // Keep the order and boundaries of the UTF-8 names. Handles and
+            // allocation order vary between parses, even for the same scene.
+            ulong key0 = HashBuffer<byte>(Encoding.UTF8.GetBytes(materialNames[0]));
+            ulong key1 = HashBuffer<byte>(Encoding.UTF8.GetBytes(materialNames[1]));
+            material = MixMaterial.Create(materials, parameters, loc, key0, key1);
         }
         else
             ErrorExit(loc, $"{name}: material type unknown.");

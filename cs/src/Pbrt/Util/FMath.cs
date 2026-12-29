@@ -1,10 +1,8 @@
 // pbrt-cs: math functions on Float.
 //
-// pbrt calls std::sqrt, std::sin, ... on Float and C++ overloading picks the
-// float or double version. C# has separate classes (MathF for float, Math for
-// double), so code on Float calls FMath, which forwards to the one matching
-// Float. Code that works on float whatever Float is (image, Ptex and file
-// format code) keeps calling MathF. Max() and Min() are std::max() and
+// Float follows the configured sensor and transport precision. Transcendental
+// functions use the same coefficients as v4 on every CPU. Basic operations
+// use the corresponding hardware intrinsics. Max and Min follow std::max and
 // std::min(), not Math.Max()/Min(): given a NaN they return the first
 // argument, and Max(-0, +0) is -0.
 
@@ -23,35 +21,35 @@ public static class FMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Sqrt(double x) => Math.Sqrt(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Cos(double x) => Math.Cos(x);
+    public static double Cos(double x) => CpuMath.Cos(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Sin(double x) => Math.Sin(x);
+    public static double Sin(double x) => CpuMath.Sin(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Floor(double x) => Math.Floor(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Ceiling(double x) => Math.Ceiling(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Exp(double x) => Math.Exp(x);
+    public static double Exp(double x) => CpuMath.Exp(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Atan(double x) => Math.Atan(x);
+    public static double Atan(double x) => CpuMath.Atan(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Acos(double x) => Math.Acos(x);
+    public static double Acos(double x) => CpuMath.Acos(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Asin(double x) => Math.Asin(x);
+    public static double Asin(double x) => CpuMath.Asin(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Tan(double x) => Math.Tan(x);
+    public static double Tan(double x) => CpuMath.Tan(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Log(double x) => Math.Log(x);
+    public static double Log(double x) => CpuMath.Log(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Log2(double x) => Math.Log2(x);
+    public static double Log2(double x) => CpuMath.Log2(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Round(double x) => Math.Round(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Sinh(double x) => Math.Sinh(x);
+    public static double Sinh(double x) => CpuMath.Sinh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Cosh(double x) => Math.Cosh(x);
+    public static double Cosh(double x) => CpuMath.Cosh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Atanh(double x) => Math.Atanh(x);
+    public static double Atanh(double x) => CpuMath.Atanh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double BitIncrement(double x) => Math.BitIncrement(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -59,17 +57,17 @@ public static class FMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Truncate(double x) => Math.Truncate(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Cbrt(double x) => Math.Cbrt(x);
+    public static double Cbrt(double x) => CpuMath.Cbrt(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Tanh(double x) => Math.Tanh(x);
+    public static double Tanh(double x) => CpuMath.Tanh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Max(double x, double y) => (x < y) ? y : x;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Min(double x, double y) => (y < x) ? y : x;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Atan2(double x, double y) => Math.Atan2(x, y);
+    public static double Atan2(double x, double y) => CpuMath.Atan2(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Pow(double x, double y) => Math.Pow(x, y);
+    public static double Pow(double x, double y) => CpuMath.Pow(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double CopySign(double x, double y) => Math.CopySign(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -145,35 +143,35 @@ public static class FMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Sqrt(float x) => MathF.Sqrt(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Cos(float x) => MathF.Cos(x);
+    public static float Cos(float x) => CpuMath.Cos(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Sin(float x) => MathF.Sin(x);
+    public static float Sin(float x) => CpuMath.Sin(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Floor(float x) => MathF.Floor(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Ceiling(float x) => MathF.Ceiling(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Exp(float x) => MathF.Exp(x);
+    public static float Exp(float x) => CpuMath.Exp(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Atan(float x) => MathF.Atan(x);
+    public static float Atan(float x) => CpuMath.Atan(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Acos(float x) => MathF.Acos(x);
+    public static float Acos(float x) => CpuMath.Acos(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Asin(float x) => MathF.Asin(x);
+    public static float Asin(float x) => CpuMath.Asin(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Tan(float x) => MathF.Tan(x);
+    public static float Tan(float x) => CpuMath.Tan(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Log(float x) => MathF.Log(x);
+    public static float Log(float x) => CpuMath.Log(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Log2(float x) => MathF.Log2(x);
+    public static float Log2(float x) => CpuMath.Log2(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Round(float x) => MathF.Round(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Sinh(float x) => MathF.Sinh(x);
+    public static float Sinh(float x) => CpuMath.Sinh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Cosh(float x) => MathF.Cosh(x);
+    public static float Cosh(float x) => CpuMath.Cosh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Atanh(float x) => MathF.Atanh(x);
+    public static float Atanh(float x) => CpuMath.Atanh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float BitIncrement(float x) => MathF.BitIncrement(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -181,17 +179,17 @@ public static class FMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Truncate(float x) => MathF.Truncate(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Cbrt(float x) => MathF.Cbrt(x);
+    public static float Cbrt(float x) => CpuMath.Cbrt(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Tanh(float x) => MathF.Tanh(x);
+    public static float Tanh(float x) => CpuMath.Tanh(x);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Max(float x, float y) => (x < y) ? y : x;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Min(float x, float y) => (y < x) ? y : x;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Atan2(float x, float y) => MathF.Atan2(x, y);
+    public static float Atan2(float x, float y) => CpuMath.Atan2(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float Pow(float x, float y) => MathF.Pow(x, y);
+    public static float Pow(float x, float y) => CpuMath.Pow(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float CopySign(float x, float y) => MathF.CopySign(x, y);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

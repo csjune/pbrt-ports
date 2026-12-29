@@ -11,6 +11,40 @@ namespace Pbrt.Tests;
 public class LightSamplersTests
 {
     [Fact]
+    public void SpotConeUnionPreservesSamplingOrder()
+    {
+        // Joining upper buckets in reverse order changes which side of
+        // the root is sampled first, even when the per-light PMFs agree.
+        static Light Spot(Float x, Float y, Float z, int rx, int ry) =>
+            new SpotLight(Translate(new Vector3f(x, y, z)) * RotateX(rx) * RotateY(ry),
+                          default, new ConstantSpectrum(1), 1, 80, 65);
+        Light[] lights = [Spot(0, 0, -.25f, 16, 31), Spot(.5f, 0, -1.5f, 39, 44),
+                          Spot(1, 0, -1, -28, -43), Spot(1.5f, 0, -.5f, -5, -30),
+                          Spot(0, .25f, 0, 18, -17)];
+        BVHLightSampler sampler = new(lights);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(.75f, .5f, 2)), default, default);
+        // v4, in ascending order of the sample coordinate.
+        int[] order = [0, 4, 1, 3, 2];
+        Float[] pmf =
+#if PBRT_FLOAT_AS_DOUBLE
+            [.23931015945278447, .30398858786575184, .11095002076218148, .1966295185000283, .1491217134192539];
+#else
+            [.23931015f, .30398858f, .11095001f, .1966295f, .1491217f];
+#endif
+        Float cdf = 0;
+        for (int i = 0; i < order.Length; ++i)
+        {
+            Light light = lights[order[i]];
+            Assert.True(sampler.TrySample(ctx, cdf + pmf[i] / 2, out SampledLight sample));
+            Assert.Same(light, sample.light);
+            Assert.Equal(pmf[i], sample.p);
+            Assert.Equal(pmf[i], sampler.PMF(ctx, light));
+            cdf += pmf[i];
+        }
+        Assert.True(FMath.Abs(1 - cdf) < 1e-6f);
+    }
+
+    [Fact]
     public void DeepLightTreePreservesRightTurnsBeyondBit31()
     {
         // Geometric spacing isolates the outermost light at each SAH split.
@@ -43,7 +77,8 @@ public class LightSamplersTests
         CompactLightBounds b = new(lb, lb.bounds);
         Assert.True(Float.IsFinite(lb.Importance(default, default)));
         Assert.True(Float.IsFinite(b.Importance(default, default, lb.bounds)));
-        CompactLightBounds.Importance2(b, b, default, default, default, false, out Float a, out Float c);
+        var decoded = b.Decode(lb.bounds);
+        CompactLightBounds.Importance2(decoded, decoded, default, default, false, out Float a, out Float c);
         Assert.True(Float.IsFinite(a) && a > 0 && a == c);
         BVHLightSampler sampler = new(lights);
         LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 0)), default, default);
@@ -170,7 +205,7 @@ public class LightSamplersTests
     }
 
     // Similar to BVHLightSampling.Point, but vary light power
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void BVHLightSampling_PointVaryPower()
     {
         RNG rng = new(53251);
@@ -199,10 +234,12 @@ public class LightSamplersTests
             Point3f p = new(r(), r(), r());
 
             Float[] sumWt = new Float[lights.Count];
-            const int nSamples = 100000;
+            // Double precision draws a different set of powers. Resolve
+            // even the least likely lights without widening the bounds.
+            const int nSamples = sizeof(Float) == sizeof(double) ? 400000 : 100000;
+            Interaction intr = new(new Point3fi(p), new Normal3f(0, 0, 0), new Point2f(0, 0));
             foreach (Float u in Stratified1D(nSamples))
             {
-                Interaction intr = new(new Point3fi(p), new Normal3f(0, 0, 0), new Point2f(0, 0));
                 SampledLight? sampledLight = distrib.Sample(intr, u);
                 // Again because it's all point lights...
                 Assert.True(sampledLight.HasValue);
@@ -212,7 +249,7 @@ public class LightSamplersTests
                 Assert.True(pdf > 0);
                 sumWt[lightToIndex[light]] += 1 / (pdf * nSamples);
 
-                Assert.True(FMath.Abs(distrib.PMF(intr, light) - pdf) / pdf < 1e-4f);
+                Assert.Equal(pdf, distrib.PMF(intr, light));
             }
 
             for (int j = 0; j < lights.Count; ++j)
@@ -242,7 +279,7 @@ public class LightSamplersTests
                 Assert.True(pdf > 0);
                 ++counts[lightToIndex[light]];
 
-                AssertFloatEq(pdf, distrib.PMF(intr, light));
+                Assert.Equal(pdf, distrib.PMF(intr, light));
             }
 
             for (int j = 0; j < lights.Count; ++j)

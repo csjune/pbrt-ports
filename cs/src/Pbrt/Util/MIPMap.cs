@@ -8,8 +8,6 @@
 // is generic over a struct that provides the per-type texel lookups (so the
 // JIT specializes it like the C++ templates), and Filter<T>() picks it.
 
-using System.Runtime.InteropServices;
-
 namespace Pbrt;
 
 // FilterFunction Definition
@@ -68,89 +66,8 @@ public sealed class MIPMap
     public static MIPMap CreateFromFile(string filename, MIPMapFilterOptions options, WrapMode wrapMode,
                                         ColorEncoding? encoding)
     {
-        ImageAndMetadata imageAndMetadata = Image.Read(filename, encoding);
-
+        ImageAndMetadata imageAndMetadata = Image.ReadTexture(filename, encoding);
         Image image = imageAndMetadata.image;
-        if (image.NChannels() != 1)
-        {
-            // Get the channels in a canonical order..
-            ImageChannelDesc rgbaDesc = image.GetChannelDesc(["R", "G", "B", "A"]);
-            ImageChannelDesc rgbDesc = image.GetChannelDesc(["R", "G", "B"]);
-            if (rgbaDesc)
-            {
-                // Is alpha all ones? Fast Span-based check with early exit.
-                bool allOne = true;
-                int alphaCh = rgbaDesc.offset[3];
-                int nc = image.NChannels();
-                int nPixels = image.Resolution().x * image.Resolution().y;
-                switch (image.Format())
-                {
-                    case PixelFormat.U256:
-                    {
-                        ref byte p8Ref = ref MemoryMarshal.GetArrayDataReference(image.P8Array);
-                        for (int p = 0, idx = alphaCh; p < nPixels; ++p, idx += nc)
-                        {
-                            if (Unsafe.Add(ref p8Ref, idx) != 255)
-                            {
-                                allOne = false;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    case PixelFormat.Half:
-                    {
-                        ref Half p16Ref = ref MemoryMarshal.GetArrayDataReference(image.P16Array);
-                        for (int p = 0, idx = alphaCh; p < nPixels; ++p, idx += nc)
-                        {
-                            if ((float)Unsafe.Add(ref p16Ref, idx) != 1f)
-                            {
-                                allOne = false;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    case PixelFormat.Float:
-                    {
-                        ref float p32Ref = ref MemoryMarshal.GetArrayDataReference(image.P32Array);
-                        for (int p = 0, idx = alphaCh; p < nPixels; ++p, idx += nc)
-                        {
-                            if (Unsafe.Add(ref p32Ref, idx) != 1f)
-                            {
-                                allOne = false;
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    default:
-                        for (int y = 0; y < image.Resolution().y && allOne; ++y)
-                            for (int x = 0; x < image.Resolution().x; ++x)
-                                if (image.GetChannel(new Point2i(x, y), alphaCh) != 1)
-                                {
-                                    allOne = false;
-                                    break;
-                                }
-                        break;
-                }
-                if (allOne)
-                    image = image.SelectChannels(rgbDesc);
-                else if (!rgbaDesc.IsIdentity() || nc != 4)
-                    image = image.SelectChannels(rgbaDesc);
-            }
-            else
-            {
-                if (rgbDesc)
-                {
-                    if (!rgbDesc.IsIdentity() || image.NChannels() != 3)
-                        image = image.SelectChannels(rgbDesc);
-                }
-                else
-                    ErrorExit($"{filename}: image doesn't have R, G, and B channels");
-            }
-        }
-
         RGBColorSpace colorSpace = imageAndMetadata.metadata.GetColorSpace();
         return new MIPMap(image, colorSpace, wrapMode, options, takeOwnership: true);
     }
@@ -205,7 +122,11 @@ public sealed class MIPMap
         public static Float Texel(MIPMap m, int level, Point2i st)
         {
             DCHECK(level >= 0 && level < m.pyramid.Length);
-            return m.pyramid[level].GetChannel(st, 0, m.wrapMode);
+            // Use the same scalar channel for point samples, EWA taps and
+            // the coarsest level. A retained alpha is always the last channel.
+            Image image = m.pyramid[level];
+            return image.NChannels() == 3 ? image.GetRGB(st, m.wrapMode).Average()
+                                          : image.GetChannel(st, image.NChannels() - 1, m.wrapMode);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -213,29 +134,10 @@ public sealed class MIPMap
         {
             CHECK(level >= 0 && level < m.pyramid.Length);
             Image image = m.pyramid[level];
-            // FloatImageTexture uses the same channel order for roughness,
-            // opacity and height. Interpolate each channel before averaging.
-            Point2i res = image.Resolution();
-            Float x = st.x * res.x - 0.5f, y = st.y * res.y - 0.5f;
-            int ix = (int)FMath.Floor(x), iy = (int)FMath.Floor(y);
-            Float u = x - ix, v = y - iy;
-            Float Channel(int c) =>
-                (1 - u) * (1 - v) * image.GetChannel(new Point2i(ix, iy), c, m.wrapMode) +
-                u * (1 - v) * image.GetChannel(new Point2i(ix + 1, iy), c, m.wrapMode) +
-                (1 - u) * v * image.GetChannel(new Point2i(ix, iy + 1), c, m.wrapMode) +
-                u * v * image.GetChannel(new Point2i(ix + 1, iy + 1), c, m.wrapMode);
-            switch (image.NChannels())
-            {
-                case 1:
-                    return Channel(0);
-                case 3:
-                    return (Channel(0) + Channel(1) + Channel(2)) / 3;
-                case 4:
-                    return Channel(3);
-                default:
-                    LOG_FATAL($"Unexpected number of image channels: {image.NChannels()}");
-                    return 0;
-            }
+            // Interpolate each color channel before averaging.
+            if (image.NChannels() == 3)
+                return image.BilerpRGB(st, m.wrapMode).Average();
+            return image.BilerpChannel(st, image.NChannels() - 1, m.wrapMode);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -259,7 +161,7 @@ public sealed class MIPMap
                 return image.GetRGB(st, m.wrapMode);
             else
             {
-                CHECK_EQ(1, image.NChannels());
+                CHECK(image.NChannels() is 1 or 2);
                 Float v = image.GetChannel(st, 0, m.wrapMode);
                 return new RGB(v, v, v);
             }
@@ -274,7 +176,7 @@ public sealed class MIPMap
                 return image.BilerpRGB(st, m.wrapMode);
             else
             {
-                DCHECK_EQ(1, image.NChannels());
+                DCHECK(image.NChannels() is 1 or 2);
                 Float v = image.BilerpChannel(st, 0, m.wrapMode);
                 return new RGB(v, v, v);
             }
@@ -412,41 +314,21 @@ public sealed class MIPMap
         return O.Divide(sum, sumWts);
     }
 
-    /*
-            for (int i = 0; i < WeightLUTSize; ++i) {
-                Float alpha = 2;
-                Float r2 = Float(i) / Float(WeightLUTSize - 1);
-                weightLut[i] = std::exp(-alpha * r2) - std::exp(-alpha);
-            }
-    */
-    // MIPMap EWA Lookup Table Definition
+    // Tabulate in the renderer precision, including the small weights at the ellipse edge.
     private const int MIPFilterLUTSize = 128;
-    private static readonly Float[] MIPFilterLUT =
-    [
-        // MIPMap EWA Lookup Table Values
-        0.864664733f, 0.849040031f, 0.83365953f, 0.818519294f, 0.80361563f, 0.788944781f,
-        0.774503231f, 0.760287285f, 0.746293485f, 0.732518315f, 0.718958378f, 0.705610275f,
-        0.692470789f, 0.679536581f, 0.666804492f, 0.654271305f, 0.641933978f, 0.629789352f,
-        0.617834508f, 0.606066525f, 0.594482362f, 0.583079159f, 0.571854174f, 0.560804546f,
-        0.549927592f, 0.539220572f, 0.528680861f, 0.518305838f, 0.50809288f, 0.498039544f,
-        0.488143265f, 0.478401601f, 0.468812168f, 0.45937258f, 0.450080454f, 0.440933526f,
-        0.431929469f, 0.423066139f, 0.414341331f, 0.405752778f, 0.397298455f, 0.388976216f,
-        0.380784035f, 0.372719884f, 0.364781618f, 0.356967449f, 0.34927541f, 0.341703475f,
-        0.334249914f, 0.32691282f, 0.319690347f, 0.312580705f, 0.305582166f, 0.298692942f,
-        0.291911423f, 0.285235822f, 0.278664529f, 0.272195935f, 0.265828371f, 0.259560347f,
-        0.253390193f, 0.247316495f, 0.241337672f, 0.235452279f, 0.229658857f, 0.223955944f,
-        0.21834214f, 0.212816045f, 0.207376286f, 0.202021524f, 0.196750447f, 0.191561714f,
-        0.186454013f, 0.181426153f, 0.176476851f, 0.171604887f, 0.166809067f, 0.162088141f,
-        0.157441005f, 0.152866468f, 0.148363426f, 0.143930718f, 0.139567271f, 0.135272011f,
-        0.131043866f, 0.126881793f, 0.122784719f, 0.11875169f, 0.114781633f, 0.11087364f,
-        0.107026696f, 0.103239879f, 0.0995122194f, 0.0958427936f, 0.0922307223f, 0.0886750817f,
-        0.0851749927f, 0.0817295909f, 0.0783380121f, 0.0749994367f, 0.0717130303f, 0.0684779733f,
-        0.0652934611f, 0.0621587038f, 0.0590728968f, 0.0560353249f, 0.0530452281f, 0.0501018465f,
-        0.0472044498f, 0.0443523228f, 0.0415447652f, 0.0387810767f, 0.0360605568f, 0.0333825648f,
-        0.0307464004f, 0.0281514227f, 0.0255970061f, 0.0230824798f, 0.0206072628f, 0.0181707144f,
-        0.0157722086f, 0.013411209f, 0.0110870898f, 0.0087992847f, 0.0065472275f, 0.00433036685f,
-        0.0021481365f, 0f,
-    ];
+    private static readonly Float[] MIPFilterLUT = MakeFilterLUT();
+
+    private static Float[] MakeFilterLUT()
+    {
+        Float[] weights = new Float[MIPFilterLUTSize];
+        Float edge = FMath.Exp((Float)(-2));
+        for (int i = 0; i < weights.Length; ++i)
+        {
+            Float r2 = (Float)i / (weights.Length - 1);
+            weights[i] = FMath.Exp(-2 * r2) - edge;
+        }
+        return weights;
+    }
 }
 
 public static partial class Util

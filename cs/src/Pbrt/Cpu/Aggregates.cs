@@ -7,14 +7,8 @@
 // The build nodes are GC-allocated objects instead of coming from pbrt's
 // per-thread allocators, and pointers into the node and primitive arrays
 // become indices. std::partition, std::nth_element and std::sort are
-// Util.StdPartition/StdNthElement/StdSort. The partitions (SAH and Middle
-// splits) give libstdc++'s order; where std::nth_element and std::sort see
-// ties (equal centroids in EqualCounts splits, which Middle falls back to,
-// and equal edge positions in the kd-tree), the order, and so the tree, can
-// differ from pbrt's built with a given C++ standard library. As in pbrt,
-// the order of the primitives in the BVH leaves depends on thread timing when
-// subtrees are built in parallel (HLBVH, or SAH/Middle/EqualCounts with
-// more than 128k primitives); it is deterministic with one thread.
+// Util.StdPartition/StdNthElement/StdSort. Parallel subtrees may occupy
+// different output ranges, but preserve binary traversal and leaf order.
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -98,8 +92,9 @@ internal struct LinearBVHNode
     public Bounds3f bounds;
     // primitivesOffset (leaf) or secondChildOffset (interior)
     public int offset;
-    public ushort nPrimitives;  // 0 -> interior node
-    public byte axis;           // interior node: xyz
+    // Coincident centroids can form an unsplit leaf larger than 65535.
+    // Preserve the 32-byte binary32 layout by storing -axis for interiors.
+    public int countOrNegAxis;
 }
 
 // BVHAggregate Definition
@@ -375,6 +370,10 @@ public sealed class BVHAggregate : Primitive
                                            new SAHPredicate(nBuckets, centroidBounds, dim, minCostSplitBucket));
                     else
                         return MakeLeaf(bvhPrimitives, orderedPrimsOffset, orderedPrims, node, bounds);
+                    // All split costs can overflow for finite geometry.
+                    // Never recurse with the original span and an empty child.
+                    if (mid == 0 || mid == bvhPrimitives.Length)
+                        mid = bvhPrimitives.Length / 2;
                 }
                 break;
             }
@@ -577,15 +576,13 @@ public sealed class BVHAggregate : Primitive
         if (node.nPrimitives > 0)
         {
             CHECK(node.child0 == null && node.child1 == null);
-            CHECK_LT(node.nPrimitives, 65536);
             linearNode.offset = node.firstPrimOffset;
-            linearNode.nPrimitives = (ushort)node.nPrimitives;
+            linearNode.countOrNegAxis = node.nPrimitives;
         }
         else
         {
             // Create interior flattened BVH node
-            linearNode.axis = (byte)node.splitAxis;
-            linearNode.nPrimitives = 0;
+            linearNode.countOrNegAxis = -node.splitAxis;
             FlattenBVH(node.child0!, ref offset);
             linearNode.offset = FlattenBVH(node.child1!, ref offset);
         }
@@ -621,7 +618,11 @@ public sealed class BVHAggregate : Primitive
 #endif
         // Follow ray through BVH nodes to find primitive intersections
         int toVisitOffset = 0, currentNodeIndex = 0;
-        int* nodesToVisit = stackalloc int[64];
+        // Widen only the initial box limit. Individual shapes own their
+        // endpoint rule and an earlier hit restores strict box comparison.
+        Float boundsLimit = NextFloatUp(tMax);
+        bool finiteInv = Float.IsFinite(invX) && Float.IsFinite(invY) && Float.IsFinite(invZ);
+        Span<int> nodesToVisit = stackalloc int[64];
         ref LinearBVHNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
         ref Primitive primsBase = ref MemoryMarshal.GetArrayDataReference(primitives);
         int nodesVisited = 0;
@@ -630,20 +631,21 @@ public sealed class BVHAggregate : Primitive
             ++nodesVisited;
             ref readonly LinearBVHNode node = ref Unsafe.Add(ref nodesBase, currentNodeIndex);
             // Check ray against BVH node
-            if (node.bounds.IntersectPSimd(rayO, invDirV, dirIsNegMask, vGamma3, tMax))
+            if (finiteInv ? node.bounds.IntersectPSimd(rayO, invDirV, dirIsNegMask, vGamma3, boundsLimit)
+                          : IntersectSlabs(node.bounds, ray, boundsLimit))
             {
-                if (node.nPrimitives > 0)
+                if (node.countOrNegAxis > 0)
                 {
                     // Intersect ray with primitives in leaf BVH node
                     int primOff = node.offset;
-                    int nPrims = node.nPrimitives;
+                    int nPrims = node.countOrNegAxis;
                     for (int i = 0; i < nPrims; ++i)
                     {
                         // Check for intersection with primitive in BVH node
                         if (Unsafe.Add(ref primsBase, primOff + i).TryIntersect(in ray, tMax, out ShapeIntersection primSi))
                         {
                             si = primSi;
-                            tMax = primSi.tHit;
+                            tMax = boundsLimit = primSi.tHit;
                             hit = true;
                         }
                     }
@@ -654,7 +656,9 @@ public sealed class BVHAggregate : Primitive
                 else
                 {
                     // Put far BVH node on _nodesToVisit_ stack, advance to near node
-                    if ((dirIsNegBits & (1 << node.axis)) != 0)
+                    if (toVisitOffset == nodesToVisit.Length)
+                        nodesToVisit = TraversalStack.Grow(nodesToVisit);
+                    if ((dirIsNegBits & (1 << -node.countOrNegAxis)) != 0)
                     {
                         nodesToVisit[toVisitOffset++] = currentNodeIndex + 1;
                         currentNodeIndex = node.offset;
@@ -704,7 +708,11 @@ public sealed class BVHAggregate : Primitive
         Vector128<float> dirIsNegMask = Vector128.LessThan(invDirV, Vector128<float>.Zero);
         Vector128<float> vGamma3 = Vector128.Create(1f + 2f * Gamma(3));
 #endif
-        int* nodesToVisit = stackalloc int[64];
+        // Widen only the initial box limit. Individual shapes own their
+        // endpoint rule and an earlier hit restores strict box comparison.
+        Float boundsLimit = NextFloatUp(tMax);
+        bool finiteInv = Float.IsFinite(invX) && Float.IsFinite(invY) && Float.IsFinite(invZ);
+        Span<int> nodesToVisit = stackalloc int[64];
         ref LinearBVHNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
         ref Primitive primsBase = ref MemoryMarshal.GetArrayDataReference(primitives);
         int toVisitOffset = 0, currentNodeIndex = 0;
@@ -714,13 +722,14 @@ public sealed class BVHAggregate : Primitive
         {
             ++nodesVisited;
             ref readonly LinearBVHNode node = ref Unsafe.Add(ref nodesBase, currentNodeIndex);
-            if (node.bounds.IntersectPSimd(rayO, invDirV, dirIsNegMask, vGamma3, tMax))
+            if (finiteInv ? node.bounds.IntersectPSimd(rayO, invDirV, dirIsNegMask, vGamma3, boundsLimit)
+                          : IntersectSlabs(node.bounds, ray, boundsLimit))
             {
                 // Process BVH node _node_ for traversal
-                if (node.nPrimitives > 0)
+                if (node.countOrNegAxis > 0)
                 {
                     int primOff = node.offset;
-                    int nPrims = node.nPrimitives;
+                    int nPrims = node.countOrNegAxis;
                     for (int i = 0; i < nPrims; ++i)
                     {
                         if (Unsafe.Add(ref primsBase, primOff + i).IntersectP(ray, tMax))
@@ -735,7 +744,9 @@ public sealed class BVHAggregate : Primitive
                 }
                 else
                 {
-                    if ((dirIsNegBits & (1 << node.axis)) != 0)
+                    if (toVisitOffset == nodesToVisit.Length)
+                        nodesToVisit = TraversalStack.Grow(nodesToVisit);
+                    if ((dirIsNegBits & (1 << -node.countOrNegAxis)) != 0)
                     {
                         /// second child first
                         nodesToVisit[toVisitOffset++] = currentNodeIndex + 1;
@@ -758,6 +769,12 @@ public sealed class BVHAggregate : Primitive
         bvhNodesVisited.Add(nodesVisited);
         return false;
     }
+
+    // Parallel directions can produce 0 * infinity. A nonzero subnormal
+    // can overflow its reciprocal even when both slab distances are finite.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IntersectSlabs(in Bounds3f bounds, in Ray ray, Float limit) =>
+        bounds.IntersectP(ray.o, ray.d, limit, out Float near, out Float far) && near < limit && far > 0;
 
     private struct UpperSAHPredicate(int nBuckets, Bounds3f centroidBounds, int dim, int minCostSplitBucket)
         : IStdPredicate<BVHBuildNode>
@@ -797,9 +814,13 @@ public sealed class BVHAggregate : Primitive
             centroidBounds = Union(centroidBounds, centroid);
         }
         int dim = centroidBounds.MaxDimension();
-        // FIXME: if this hits, what do we need to do?
-        // Make sure the SAH split below does something... ?
-        CHECK_NE(centroidBounds.pMax[dim], centroidBounds.pMin[dim]);
+        if (centroidBounds.pMax[dim] == centroidBounds.pMin[dim])
+        {
+            int middle = start + nNodes / 2;
+            node.InitInterior(dim, BuildUpperSAH(treeletRoots, start, middle, totalNodes),
+                              BuildUpperSAH(treeletRoots, middle, end, totalNodes));
+            return node;
+        }
 
         // Allocate _BVHSplitBucket_ for SAH partition buckets
         const int nBuckets = 12;
@@ -855,8 +876,8 @@ public sealed class BVHAggregate : Primitive
         // Split nodes and create interior HLBVH SAH node
         int mid = start + StdPartition(treeletRoots.AsSpan(start, end - start),
                                        new UpperSAHPredicate(nBuckets, centroidBounds, dim, minCostSplitBucket));
-        CHECK_GT(mid, start);
-        CHECK_LT(mid, end);
+        if (mid == start || mid == end)
+            mid = start + (end - start) / 2;
         node.InitInterior(dim, BuildUpperSAH(treeletRoots, start, mid, totalNodes),
                           BuildUpperSAH(treeletRoots, mid, end, totalNodes));
         return node;
@@ -891,8 +912,19 @@ public sealed class BVHAggregate : Primitive
 #endif
         nodes?.Length ?? 0;
     internal (Bounds3f bounds, int offset, int nPrimitives, int axis) GetNode(int i) =>
-        (nodes![i].bounds, nodes[i].offset, nodes[i].nPrimitives, nodes[i].axis);
+        (nodes![i].bounds, nodes[i].offset, Math.Max(0, nodes[i].countOrNegAxis), Math.Max(0, -nodes[i].countOrNegAxis));
     internal Primitive GetPrimitive(int i) => primitives[i];
+}
+
+internal static class TraversalStack
+{
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static Span<T> Grow<T>(Span<T> stack) where T : unmanaged
+    {
+        T[] larger = GC.AllocateUninitializedArray<T>(checked(stack.Length * 2));
+        stack.CopyTo(larger);
+        return larger;
+    }
 }
 
 // KdNodeToVisit Definition
@@ -1141,6 +1173,37 @@ public sealed class KdTreeAggregate : Primitive
 
     public override Bounds3f Bounds() => bounds;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Descend(in KdTreeNode node, in Ray ray, Vector3f invDir, ref int index,
+                                ref Float tMin, ref Float tMax, Span<KdNodeToVisit> stack, ref int count)
+    {
+        int axis = node.SplitAxis();
+        Float origin = ray.o[axis], direction = ray.d[axis], split = node.SplitPos();
+        bool belowFirst = origin < split || (origin == split && direction <= 0);
+        int first = belowFirst ? index + 1 : node.AboveChild();
+        int second = belowFirst ? node.AboveChild() : index + 1;
+        index = first;
+        if (direction == 0)
+        {
+            // Both children cover the entire interval on the splitting plane.
+            // A nearer hit may remain pending even after a farther subtree.
+            if (origin == split)
+                stack[count++] = new KdNodeToVisit { node = second, tMin = tMin, tMax = tMax };
+            return;
+        }
+        Float offset = split - origin;
+        Float tSplit = Float.IsInfinity(invDir[axis]) ? offset / direction : offset * invDir[axis];
+        if (tSplit > tMax || tSplit <= 0)
+            return;
+        if (tSplit < tMin)
+            index = second;
+        else
+        {
+            stack[count++] = new KdNodeToVisit { node = second, tMin = tSplit, tMax = tMax };
+            tMax = tSplit;
+        }
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override unsafe bool TryIntersect(in Ray ray, Float rayTMax, out ShapeIntersection si)
@@ -1152,8 +1215,7 @@ public sealed class KdTreeAggregate : Primitive
 
         // Prepare to traverse kd-tree for ray
         Vector3f invDir = new(1 / ray.d.x, 1 / ray.d.y, 1 / ray.d.z);
-        const int maxToVisit = 64;
-        KdNodeToVisit* toVisit = stackalloc KdNodeToVisit[maxToVisit];
+        Span<KdNodeToVisit> toVisit = stackalloc KdNodeToVisit[64];
         ref KdTreeNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
         int toVisitIndex = 0;
         int nodesVisited = 0;
@@ -1163,50 +1225,13 @@ public sealed class KdTreeAggregate : Primitive
         int nodeIndex = 0;
         while (true)
         {
-            // Bail out if we found a hit closer than the current node
-            if (rayTMax < tMin)
-                break;
-
             ++nodesVisited;
             ref readonly KdTreeNode node = ref Unsafe.Add(ref nodesBase, nodeIndex);
             if (!node.IsLeaf())
             {
-                // Visit kd-tree interior node
-                // Compute parametric distance along ray to split plane
-                int axis = node.SplitAxis();
-                Float tSplit = (node.SplitPos() - ray.o[axis]) * invDir[axis];
-
-                // Get node child pointers for ray
-                int firstChild, secondChild;
-                bool belowFirst = (ray.o[axis] < node.SplitPos()) ||
-                                  (ray.o[axis] == node.SplitPos() && ray.d[axis] <= 0);
-                if (belowFirst)
-                {
-                    firstChild = nodeIndex + 1;
-                    secondChild = node.AboveChild();
-                }
-                else
-                {
-                    firstChild = node.AboveChild();
-                    secondChild = nodeIndex + 1;
-                }
-
-                // Advance to next child node, possibly enqueue other child
-                if (tSplit > tMax || tSplit <= 0)
-                    nodeIndex = firstChild;
-                else if (tSplit < tMin)
-                    nodeIndex = secondChild;
-                else
-                {
-                    // Enqueue _secondChild_ in todo list
-                    toVisit[toVisitIndex].node = secondChild;
-                    toVisit[toVisitIndex].tMin = tSplit;
-                    toVisit[toVisitIndex].tMax = tMax;
-                    ++toVisitIndex;
-
-                    nodeIndex = firstChild;
-                    tMax = tSplit;
-                }
+                if (toVisitIndex == toVisit.Length)
+                    toVisit = TraversalStack.Grow(toVisit);
+                Descend(node, ray, invDir, ref nodeIndex, ref tMin, ref tMax, toVisit, ref toVisitIndex);
             }
             else
             {
@@ -1268,8 +1293,7 @@ public sealed class KdTreeAggregate : Primitive
 
         // Prepare to traverse kd-tree for ray
         Vector3f invDir = new(1 / ray.d.x, 1 / ray.d.y, 1 / ray.d.z);
-        const int maxTodo = 64;
-        KdNodeToVisit* toVisit = stackalloc KdNodeToVisit[maxTodo];
+        Span<KdNodeToVisit> toVisit = stackalloc KdNodeToVisit[64];
         ref KdTreeNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
         int toVisitIndex = 0;
         int nodesVisited = 0;
@@ -1318,42 +1342,9 @@ public sealed class KdTreeAggregate : Primitive
             }
             else
             {
-                // Process kd-tree interior node
-
-                // Compute parametric distance along ray to split plane
-                int axis = node.SplitAxis();
-                Float tSplit = (node.SplitPos() - ray.o[axis]) * invDir[axis];
-
-                // Get node children pointers for ray
-                int firstChild, secondChild;
-                bool belowFirst = (ray.o[axis] < node.SplitPos()) ||
-                                  (ray.o[axis] == node.SplitPos() && ray.d[axis] <= 0);
-                if (belowFirst)
-                {
-                    firstChild = nodeIndex + 1;
-                    secondChild = node.AboveChild();
-                }
-                else
-                {
-                    firstChild = node.AboveChild();
-                    secondChild = nodeIndex + 1;
-                }
-
-                // Advance to next child node, possibly enqueue other child
-                if (tSplit > tMax || tSplit <= 0)
-                    nodeIndex = firstChild;
-                else if (tSplit < tMin)
-                    nodeIndex = secondChild;
-                else
-                {
-                    // Enqueue _secondChild_ in todo list
-                    toVisit[toVisitIndex].node = secondChild;
-                    toVisit[toVisitIndex].tMin = tSplit;
-                    toVisit[toVisitIndex].tMax = tMax;
-                    ++toVisitIndex;
-                    nodeIndex = firstChild;
-                    tMax = tSplit;
-                }
+                if (toVisitIndex == toVisit.Length)
+                    toVisit = TraversalStack.Grow(toVisit);
+                Descend(node, ray, invDir, ref nodeIndex, ref tMin, ref tMax, toVisit, ref toVisitIndex);
             }
         }
         kdNodesVisited.Add(nodesVisited);

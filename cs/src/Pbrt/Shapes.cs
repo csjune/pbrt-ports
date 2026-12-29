@@ -625,22 +625,35 @@ public sealed class Sphere : Shape
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal bool TryIntersectInterface(in Ray ray, Float tMax, out Float tHit, out Point3fi piWorld, out Normal3f nWorld)
+    internal bool TryIntersectInterface(in Ray ray, Float tMax, out ShapeIntersection si)
     {
-        if (!TryBasicIntersectInterval(in ray, tMax, out tHit, out Point3f pObj, out _, computePhi: false))
-        {
-            piWorld = default;
-            nWorld = default;
+        si = default;
+        if (!TryBasicIntersectInterval(in ray, tMax, out Float t, out Point3f p, out _, computePhi: false))
             return false;
-        }
 
-        // Apply the interval transform even for the identity matrix: its
-        // rounding bound also enters the subsequent ray-origin offset.
-        Vector3f pError = Gamma(5) * Abs(new Vector3f(pObj));
-        piWorld = renderFromObject.Apply(new Point3fi(pObj, pError));
-        Normal3f n = Normalize(renderFromObject.Apply(new Normal3f(pObj.x, pObj.y, pObj.z)));
-        nWorld = flipNormal ? -n : n;
+        // Match the full surface frame before offsetting the next ray.
+        // The normalized radius gives a different offset at grazing angles.
+        var (dpdu, dpdv, _, _) = GetTangents(p, p.z / radius);
+        Normal3f n = new(SurfaceInteraction.NormalizeSurfaceVector(CrossForDirection(dpdu, dpdv)));
+        Vector3f wo = SurfaceInteraction.NormalizeSurfaceVector(objectFromRender.Apply(-ray.d));
+        si.tHit = t;
+        si.intr.pi = renderFromObject.Apply(new Point3fi(p, Gamma(5) * Abs(new Vector3f(p))));
+        si.intr.n = si.intr.shading.n =
+            SurfaceInteraction.NormalizeSurfaceNormal(renderFromObject.Apply(flipNormal ? -n : n));
+        si.intr.wo = SurfaceInteraction.NormalizeSurfaceVector(renderFromObject.Apply(wo));
+        si.intr.time = ray.time;
         return true;
+    }
+
+    private (Vector3f dpdu, Vector3f dpdv, Float cosPhi, Float sinPhi) GetTangents(Point3f p, Float cosTheta)
+    {
+        // Squaring even the azimuthal offset at a pole may underflow.
+        Vector3f radial = SurfaceInteraction.NormalizeSurfaceVector(new Vector3f(p.x, p.y, 0));
+        Vector3f dpdu = new(-phiMax * p.y, phiMax * p.x, 0);
+        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
+        Vector3f dpdv = (thetaZMax - thetaZMin) *
+                         new Vector3f(p.z * radial.x, p.z * radial.y, -radius * sinTheta);
+        return (dpdu, dpdv, radial.x, radial.y);
     }
 
     public override ShapeIntersection? Intersect(in Ray ray, Float tMax = Infinity) =>
@@ -795,26 +808,30 @@ public sealed class Sphere : Shape
         Float theta = SafeACos(cosTheta);
         Float v = (theta - thetaZMin) / (thetaZMax - thetaZMin);
         // Compute sphere $\dpdu$ and $\dpdv$
-        Float zRadius = FMath.Sqrt(Sqr(pHit.x) + Sqr(pHit.y));
-        Float cosPhi = pHit.x / zRadius, sinPhi = pHit.y / zRadius;
-        Vector3f dpdu = new(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
-        Vector3f dpdv = (thetaZMax - thetaZMin) * new Vector3f(pHit.z * cosPhi, pHit.z * sinPhi, -radius * sinTheta);
+        var (dpdu, dpdv, cosPhi, sinPhi) = GetTangents(pHit, cosTheta);
 
-        // Compute sphere $\dndu$ and $\dndv$
-        Vector3f d2Pduu = -phiMax * phiMax * new Vector3f(pHit.x, pHit.y, 0);
-        Vector3f d2Pduv = (thetaZMax - thetaZMin) * pHit.z * phiMax * new Vector3f(-sinPhi, cosPhi, 0);
-        Vector3f d2Pdvv = -Sqr(thetaZMax - thetaZMin) * new Vector3f(pHit.x, pHit.y, pHit.z);
-        // Compute coefficients for fundamental forms
         Float E = Dot(dpdu, dpdu), F = Dot(dpdu, dpdv), G = Dot(dpdv, dpdv);
-        Vector3f n = new(SurfaceInteraction.NormalizeSurfaceNormal(new Normal3f(Cross(dpdu, dpdv))));
-        Float e = Dot(n, d2Pduu), f = Dot(n, d2Pduv), g = Dot(n, d2Pdvv);
-
-        // Compute $\dndu$ and $\dndv$ from fundamental form coefficients
         Float EGF2 = DifferenceOfProducts(E, G, F, F);
-        Float invEGF2 = (EGF2 == 0) ? 0 : 1 / EGF2;
-        Normal3f dndu = new((f * F - e * G) * invEGF2 * dpdu + (e * F - f * E) * invEGF2 * dpdv);
-        Normal3f dndv = new((g * F - f * G) * invEGF2 * dpdu + (f * F - g * E) * invEGF2 * dpdv);
+        Normal3f dndu, dndv;
+        // The determinant scales as radius^4. Preserve the usual rounding
+        // when both the determinant and its reciprocal are normal.
+        if (EGF2 >= FloatMin && EGF2 <= 1 / FloatMin)
+        {
+            Vector3f d2Pduu = -phiMax * phiMax * new Vector3f(pHit.x, pHit.y, 0);
+            Vector3f d2Pduv = (thetaZMax - thetaZMin) * pHit.z * phiMax * new Vector3f(-sinPhi, cosPhi, 0);
+            Vector3f d2Pdvv = -Sqr(thetaZMax - thetaZMin) * new Vector3f(pHit);
+            Vector3f n = SurfaceInteraction.NormalizeSurfaceVector(Cross(dpdu, dpdv));
+            Float e = Dot(n, d2Pduu), f = Dot(n, d2Pduv), g = Dot(n, d2Pdvv);
+            Float invEGF2 = 1 / EGF2;
+            dndu = new((f * F - e * G) * invEGF2 * dpdu + (e * F - f * E) * invEGF2 * dpdv);
+            dndv = new((g * F - f * G) * invEGF2 * dpdu + (f * F - g * E) * invEGF2 * dpdv);
+        }
+        else
+        {
+            // In object space the outward unit normal equals p / radius.
+            dndu = new(dpdu / radius);
+            dndv = new(dpdv / radius);
+        }
 
         // Compute error bounds for sphere intersection
         Vector3f pError = Gamma(5) * Abs(new Vector3f(pHit));
@@ -1033,9 +1050,7 @@ public sealed class Disk : Shape
             return null;
 
         // See if hit point is inside disk radii and $\phimax$
-        Point3f pHit = new(FMA(tShapeHit, (Float)di.x, (Float)oi.x),
-                           FMA(tShapeHit, (Float)di.y, (Float)oi.y),
-                           FMA(tShapeHit, (Float)di.z, (Float)oi.z));
+        Point3f pHit = new Point3f(oi) + tShapeHit * new Vector3f(di);
         Float dist2 = Sqr(pHit.x) + Sqr(pHit.y);
         if (!(dist2 <= Sqr(radius) && dist2 >= Sqr(innerRadius)))
             return null;
@@ -1417,7 +1432,9 @@ public sealed partial class Triangle : Shape
     public override Float Area()
     {
         GetVertices(out Point3f p0, out Point3f p1, out Point3f p2);
-        return 0.5f * Length(Cross(p1 - p0, p2 - p0));
+        Vector3f n = ScaledCross(p1 - p0, p2 - p0, out int exponent);
+        Float area = 0.5f * Length(n);
+        return exponent == 0 ? area : CpuMath.ScaleB(area, exponent);
     }
 
     public Float SolidAngle(Point3f p)
@@ -1437,7 +1454,7 @@ public sealed partial class Triangle : Shape
         GetVertices(out Point3f p0, out Point3f p1, out Point3f p2);
         int v = 3 * triIndex;
 
-        Normal3f n = Normalize(new Normal3f(Cross(p1 - p0, p2 - p0)));
+        Normal3f n = Normalize(new Normal3f(CrossForDirection(p1 - p0, p2 - p0)));
         // Ensure correct orientation of geometric normal for normal bounds
         if (mesh.n != null)
         {
@@ -1496,7 +1513,7 @@ public sealed partial class Triangle : Shape
     public static TriangleIntersection? IntersectTriangle(in Ray ray, Float tMax, Point3f p0, Point3f p1, Point3f p2)
     {
         // Return no intersection if triangle is degenerate
-        if (LengthSquared(Cross(p2 - p0, p1 - p0)) == 0)
+        if (LengthSquared(CrossForDirection(p2 - p0, p1 - p0)) == 0)
             return null;
 
         // Transform triangle vertices to ray coordinate space
@@ -1538,6 +1555,39 @@ public sealed partial class Triangle : Shape
         p2t.x += Sx * p2t.z;
         p2t.y += Sy * p2t.z;
 
+        // The product of both transverse scales multiplies every edge
+        // function equally. Depth and the ray parameter remain unchanged.
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            Float m = Max(FMath.Abs(p0t[axis]), Max(FMath.Abs(p1t[axis]), FMath.Abs(p2t[axis])));
+            if (m == 0 && d[axis] != 0 && Float.IsFinite(d.z) && d.z != 0)
+            {
+                // Translation can erase all vertex differences before shear
+                // cancels the common offset. Recover the lost low parts.
+                int k = (kz + 1 + axis) % 3;
+                Float dz = CpuMath.Frexp(d.z, out int exponent);
+                Float dx = CpuMath.ScaleB(d[axis], -exponent);
+                Point3f origin = ray.o;
+                Float Project(Point3f p)
+                {
+                    CompensatedFloat x = TwoSum(p[k], -origin[k]), z = TwoSum(p[kz], -origin[kz]);
+                    return (DifferenceOfProducts(x.v, dz, z.v, dx) +
+                            DifferenceOfProducts(x.err, dz, z.err, dx)) / dz;
+                }
+                p0t[axis] = Project(p0);
+                p1t[axis] = Project(p1);
+                p2t[axis] = Project(p2);
+                m = Max(FMath.Abs(p0t[axis]), Max(FMath.Abs(p1t[axis]), FMath.Abs(p2t[axis])));
+            }
+            Float scale = GeometryScale(m);
+            if (scale != 1)
+            {
+                p0t[axis] /= scale;
+                p1t[axis] /= scale;
+                p2t[axis] /= scale;
+            }
+        }
+
         // Compute edge function coefficients _e0_, _e1_, and _e2_
         Float e0 = DifferenceOfProducts(p1t.x, p2t.y, p1t.y, p2t.x);
         Float e1 = DifferenceOfProducts(p2t.x, p0t.y, p2t.y, p0t.x);
@@ -1568,7 +1618,7 @@ public sealed partial class Triangle : Shape
         p0t.z *= Sz;
         p1t.z *= Sz;
         p2t.z *= Sz;
-        Float tScaled = FMA(e2, p2t.z, FMA(e1, p1t.z, e0 * p0t.z));
+        Float tScaled = e0 * p0t.z + e1 * p1t.z + e2 * p2t.z;
         if (det < 0 && (tScaled >= 0 || tScaled < tMax * det))
             return null;
         else if (det > 0 && (tScaled <= 0 || tScaled > tMax * det))
@@ -1597,8 +1647,14 @@ public sealed partial class Triangle : Shape
         // Compute $\delta_t$ term for triangle $t$ error bounds and check _t_
         Float maxE = MaxComponentValue(Abs(new Vector3f(e0, e1, e2)));
         Float deltaT = 3 * (Gamma(3) * maxE * maxZt + deltaE * maxZt + deltaZ * maxE) * FMath.Abs(invDet);
-        if (t <= deltaT)
-            return null;
+        if (!(t > deltaT))
+        {
+            // Even when transverse error dominates this bound, all three
+            // vertices may be provably in front of the ray origin.
+            Float minZt = Min(p0t.z, Min(p1t.z, p2t.z));
+            if (!(t > 0 && minZt > deltaZ))
+                return null;
+        }
 
         // Return _TriangleIntersection_ for intersection
         return new TriangleIntersection(b0, b1, b2, t);
@@ -1660,9 +1716,9 @@ public sealed partial class Triangle : Shape
             dpdv = DifferenceOfProducts(duv02[0], dp12, duv12[0], dp02) * invdet;
         }
         // Handle degenerate triangle $(u,v)$ parameterization or partial derivatives
-        if (degenerateUV || LengthSquared(Cross(dpdu, dpdv)) == 0)
+        if (degenerateUV || LengthSquared(CrossForDirection(dpdu, dpdv)) == 0)
         {
-            Vector3f ng = Cross(p2 - p0, p1 - p0);
+            Vector3f ng = CrossForDirection(p2 - p0, p1 - p0);
             if (LengthSquared(ng) == 0)
             {
                 ng = CrossDouble(p2 - p0, p1 - p0);
@@ -1681,7 +1737,7 @@ public sealed partial class Triangle : Shape
         Point3f pAbsSum = Abs(ti.b0 * p0) + Abs(ti.b1 * p1) + Abs(ti.b2 * p2);
         Vector3f pError = Gamma(7) * new Vector3f(pAbsSum);
 
-        Normal3f gn = SurfaceInteraction.NormalizeSurfaceNormal(new Normal3f(Cross(dp02, dp12)));
+        Normal3f gn = SurfaceInteraction.NormalizeSurfaceNormal(new Normal3f(CrossForDirection(dp02, dp12)));
         if (flipNormal)
             gn = -gn;
 
@@ -1797,7 +1853,7 @@ public sealed partial class Triangle : Shape
         Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
 
         // Compute surface normal for sampled point on triangle
-        Normal3f n = Normalize(new Normal3f(Cross(p1 - p0, p2 - p0)));
+        Normal3f n = Normalize(new Normal3f(CrossForDirection(p1 - p0, p2 - p0)));
         if (mesh.n != null)
         {
             Normal3f ns = b[0] * mesh.n[v0] + b[1] * mesh.n[v1] + (1 - b[0] - b[1]) * mesh.n[v2];
@@ -1858,7 +1914,7 @@ public sealed partial class Triangle : Shape
         // Return _ShapeSample_ for solid angle sampled point on triangle
         Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
         // Compute surface normal for sampled point on triangle
-        Normal3f n = Normalize(new Normal3f(Cross(p1 - p0, p2 - p0)));
+        Normal3f n = Normalize(new Normal3f(CrossForDirection(p1 - p0, p2 - p0)));
         if (mesh.n != null)
         {
             Normal3f ns = b[0] * mesh.n[v0] + b[1] * mesh.n[v1] + (1 - b[0] - b[1]) * mesh.n[v2];
@@ -2077,16 +2133,36 @@ public sealed class Curve : Shape
     {
         nCurveHits.Denom();
         // Transform _Ray_ to curve's object space
-        Ray ray = common.objectFromRender.ApplyCurveRay(r);
+        Ray ray = common.objectFromRender.Apply(r);
+
+        // Reparameterize only when the transformed direction length is
+        // outside the normal range. Restore the caller's t below.
+        Float scale = 1, len2 = LengthSquared(ray.d);
+        if (len2 < FloatMin || IsInf(len2))
+        {
+            scale = MaxComponentValue(Abs(ray.d));
+            if (scale == 0)
+                return false;
+            ray.d /= scale;
+            tMax *= scale;
+        }
 
         // Get object-space control points for curve segment, _cpObj_
         Array4<Point3f> cpObj = CubicBezierControlPoints(common.cpObj, uMin, uMax);
 
         // Project curve control points to plane perpendicular to ray
-        Vector3f dx = Cross(ray.d, cpObj[3] - cpObj[0]);
+        Vector3f dx = CrossForDirection(ray.d, cpObj[3] - cpObj[0]);
         if (LengthSquared(dx) == 0)
-            CoordinateSystem(ray.d, out dx, out _);
-        LookAtMatrices(ray.o, ray.o + ray.d, dx, out SquareMatrix4 rayFromObjectM, out SquareMatrix4 objectFromRayM);
+            CoordinateSystem(SurfaceInteraction.NormalizeSurfaceVector(ray.d), out dx, out _);
+        Point3f origin = ray.o;
+        if (scale != 1 || origin + ray.d == origin)
+        {
+            // At a distant origin a unit step may round back to the origin.
+            for (int i = 0; i < 4; ++i)
+                cpObj[i] = new Point3f(cpObj[i] - origin);
+            origin = default;
+        }
+        LookAtMatrices(origin, origin + ray.d, dx, out SquareMatrix4 rayFromObjectM, out SquareMatrix4 objectFromRayM);
         Span<Point3f> cp = [ApplyMatrixPoint(in rayFromObjectM, cpObj[0]),
                             ApplyMatrixPoint(in rayFromObjectM, cpObj[1]),
                             ApplyMatrixPoint(in rayFromObjectM, cpObj[2]),
@@ -2117,7 +2193,11 @@ public sealed class Curve : Shape
         }
 
         // Recursively test for ray--curve intersection
-        return RecursiveIntersect(in common, ray, tMax, cp, in objectFromRayM, in rayFromObjectM, uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
+        bool hit = RecursiveIntersect(in common, ray, tMax, cp, in objectFromRayM, in rayFromObjectM,
+                                      uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
+        if (hit && wantSi && scale != 1)
+            si.tHit /= scale;
+        return hit;
     }
 
     [SkipLocalsInit]
@@ -2154,24 +2234,38 @@ public sealed class Curve : Shape
         }
         else
         {
-            // Intersect ray with curve segment
+            // Scale the transverse plane and the width together. Keep z
+            // in object units so the ray interval does not change.
+            Float extent = Max(common.width0, common.width1);
+            for (int i = 0; i < 4; ++i)
+                extent = Max(extent, Max(FMath.Abs(cp[i].x), FMath.Abs(cp[i].y)));
+            Float planeScale = GeometryScale(extent);
+            Span<Point3f> scaled = stackalloc Point3f[4];
+            scoped ReadOnlySpan<Point3f> projected = cp;
+            if (planeScale != 1)
+            {
+                for (int i = 0; i < 4; ++i)
+                    scaled[i] = new Point3f(cp[i].x / planeScale, cp[i].y / planeScale, cp[i].z);
+                projected = scaled;
+            }
+
             // Test ray against segment endpoint boundaries
             // Test sample point against tangent perpendicular at curve start
-            Float edge = (cp[1].y - cp[0].y) * -cp[0].y + cp[0].x * (cp[0].x - cp[1].x);
+            Float edge = (projected[1].y - projected[0].y) * -projected[0].y + projected[0].x * (projected[0].x - projected[1].x);
             if (edge < 0)
                 return false;
 
             // Test sample point against tangent perpendicular at curve end
-            edge = (cp[2].y - cp[3].y) * -cp[3].y + cp[3].x * (cp[3].x - cp[2].x);
+            edge = (projected[2].y - projected[3].y) * -projected[3].y + projected[3].x * (projected[3].x - projected[2].x);
             if (edge < 0)
                 return false;
 
             // Find line $w$ that gives minimum distance to sample point
-            Vector2f segmentDir = new Point2f(cp[3].x, cp[3].y) - new Point2f(cp[0].x, cp[0].y);
+            Vector2f segmentDir = new Point2f(projected[3].x, projected[3].y) - new Point2f(projected[0].x, projected[0].y);
             Float denom = LengthSquared(segmentDir);
             if (denom == 0)
                 return false;
-            Float w = Dot(-new Vector2f(cp[0].x, cp[0].y), segmentDir) / denom;
+            Float w = Dot(-new Vector2f(projected[0].x, projected[0].y), segmentDir) / denom;
 
             // Compute $u$ coordinate of curve intersection point and _hitWidth_
             Float u = Clamp(Lerp(w, u0, u1), u0, u1);
@@ -2193,10 +2287,11 @@ public sealed class Curve : Shape
             }
 
             // Test intersection point against curve width
-            Point3f pc = EvaluateCubicBezier(cp, Clamp(w, 0, 1), out Vector3f dpcdw);
+            Point3f pc = EvaluateCubicBezier(projected, Clamp(w, 0, 1), out Vector3f dpcdw);
             Float ptCurveDist2 = Sqr(pc.x) + Sqr(pc.y);
 
-            if (ptCurveDist2 > Sqr(hitWidth) * 0.25f)
+            Float planeWidth = hitWidth / planeScale;
+            if (ptCurveDist2 > Sqr(planeWidth) * 0.25f)
                 return false;
             if (pc.z < 0 || pc.z > rayLength * tMax)
                 return false;
@@ -2214,19 +2309,21 @@ public sealed class Curve : Shape
                 // Compute $v$ coordinate of curve intersection point
                 Float ptCurveDist = FMath.Sqrt(ptCurveDist2);
                 Float edgeFunc = dpcdw.x * -pc.y + pc.x * dpcdw.y;
-                Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / hitWidth : 0.5f - ptCurveDist / hitWidth;
+                Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / planeWidth : 0.5f - ptCurveDist / planeWidth;
 
                 // Compute $\dpdu$ and $\dpdv$ for curve intersection
                 Vector3f dpdv;
                 EvaluateCubicBezier(common.cpObj, u, out Vector3f dpdu);
                 CHECK(new Vector3f(0, 0, 0) != dpdu);
+                Vector3f tangent = ScaleForProducts(dpdu);
                 if (common.type == CurveType.Ribbon)
-                    dpdv = Normalize(Cross(nHit, dpdu)) * hitWidth;
+                    dpdv = SurfaceInteraction.NormalizeSurfaceVector(Cross(nHit, tangent)) * hitWidth;
                 else
                 {
                     // Compute curve $\dpdv$ for flat and cylinder curves
-                    Vector3f dpduPlane = ApplyMatrixVector(in rayFromObjectM, dpdu);
-                    Vector3f dpdvPlane = Normalize(new Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * hitWidth;
+                    Vector3f dpduPlane = ApplyMatrixVector(in rayFromObjectM, tangent);
+                    Vector3f dpdvPlane = SurfaceInteraction.NormalizeSurfaceVector(
+                        new Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * hitWidth;
                     if (common.type == CurveType.Cylinder)
                     {
                         // Rotate _dpdvPlane_ to give cylindrical appearance
@@ -2897,15 +2994,45 @@ public sealed class BilinearPatch : Shape
     }
 #endif
 
-    // Specialize the shared solver so opaque visibility rays need neither UVs
-    // nor the second root after the first valid hit.
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool IntersectPatch<TMode>(in Ray r, Float tMax, Point3f p00, Point3f p10,
                                                Point3f p01, Point3f p11, out BilinearIntersection isect)
         where TMode : struct
     {
-        Unsafe.SkipInit(out isect);
+        // The discriminant squares a triple product. Scale positions and
+        // directions independently, then restore t before testing the endpoint.
+#if PBRT_FLOAT_AS_DOUBLE
+        const Float limit = 1.4272476927059599e45; // 2^150
+#else
+        const Float limit = 1 << 18;
+#endif
+        Float maxDir = MaxComponentValue(Abs(r.d));
+        Float maxPos = MaxComponentValue(Max(Abs(r.o), Max(Max(Abs(p00), Abs(p10)), Max(Abs(p01), Abs(p11)))));
+        if (Max(maxDir, maxPos) > limit || Min(maxDir, maxPos) < 1 / limit)
+        {
+            isect = default;
+            if (!(maxDir > 0 && maxDir < Infinity && maxPos > 0 && maxPos < Infinity))
+                return false;
+            int pe = Float.ILogB(maxPos), de = Float.ILogB(maxDir);
+            Float ps = CpuMath.ScaleB((Float)1, pe), ds = CpuMath.ScaleB((Float)1, de);
+            Ray scaled = new(r.o / ps, r.d / ds);
+            if (!IntersectPatchCore<ClosestHit>(scaled, Infinity, p00 / ps, p10 / ps, p01 / ps, p11 / ps,
+                                                out BilinearIntersection hit))
+                return false;
+            hit.t = CpuMath.ScaleB(hit.t, pe - de);
+            if (!(hit.t > 0 && hit.t < tMax))
+                return false;
+            isect = hit;
+            return true;
+        }
+        return IntersectPatchCore<TMode>(r, tMax, p00, p10, p01, p11, out isect);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool IntersectPatchCore<TMode>(in Ray r, Float tMax, Point3f p00, Point3f p10,
+                                                   Point3f p01, Point3f p11, out BilinearIntersection isect)
+        where TMode : struct
+    {
+        isect = default;
         // Find quadratic coefficients for distance from ray to $u$ iso-lines
         Vector3f e01 = p01 - p00;
         Vector3f e11 = p11 - p10;
@@ -2941,133 +3068,60 @@ public sealed class BilinearPatch : Shape
             b = Dot(Cross(p10 - r.o, r.d), e11) - (a + c);
         }
 
-        // Solve quadratic for bilinear patch $u$ intersection (inlined)
-        Float u1, u2;
-        if (a == 0)
-        {
-            if (b == 0)
-            {
-                isect = default;
-                return false;
-            }
-            u1 = u2 = -c / b;
-        }
-        else
-        {
-            Float discrim = DifferenceOfProducts(b, b, 4 * a, c);
-            if (discrim < 0)
-            {
-                isect = default;
-                return false;
-            }
-            Float rootDiscrim = FMath.Sqrt(discrim);
-            Float q = -(Float)0.5 * (b + FMath.CopySign(rootDiscrim, b));
-            u1 = q / a;
-            u2 = c / q;
-            if (u1 > u2)
-                (u1, u2) = (u2, u1);
-        }
-
-        bool u1Ok = 0 <= u1 && u1 <= 1;
-        bool u2Ok = 0 <= u2 && u2 <= 1 && u2 != u1;
-        if (!u1Ok && !u2Ok)
-        {
-            isect = default;
+        if (!Quadratic(a, b, c, out Float u1, out Float u2))
             return false;
-        }
 
-        // Lazily compute ray/patch error bound only when a candidate root survives v bounds.
-        Float eps = 0;
-        bool haveEps = false;
-
-        // Compute $v$ and $t$ for the first $u$ intersection
+        // Rejecting a self-hit on a curved patch must not hide its other root.
         Float t = tMax, u = 0, v = 0;
-        if (u1Ok)
+        for (int root = 0; root < (u1 == u2 ? 1 : 2); ++root)
         {
-            Float om1 = 1 - u1;
-            Point3f uo = om1 * p00 + u1 * p10;
-            Vector3f ud = om1 * e01 + u1 * e11;
-            Vector3f deltao = uo - r.o;
-            Vector3f perp = Cross(r.d, ud);
+            Float uc = root == 0 ? u1 : u2;
+            if (!(uc >= 0 && uc <= 1))
+                continue;
+            Point3f uo = Lerp(uc, p00, p10);
+            Vector3f ud = Lerp(uc, p01, p11) - uo;
+            Vector3f delta = uo - r.o, perp = Cross(r.d, ud);
             Float p2 = LengthSquared(perp);
-            if (p2 > 0)
-            {
-                // det(deltao, r.d, perp) = r.d · (perp × deltao), det(deltao, ud, perp) = ud · (perp × deltao)
-                Vector3f dp = Cross(perp, deltao);
-                Float v1 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
-                if (0 <= v1 && v1 <= p2)
-                {
-                    Float t1 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
-                    if (!haveEps)
-                    {
-                        eps = Gamma(30) * (MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(r.d)) +
-                                           MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
-                                           MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
-                        haveEps = true;
-                    }
-                    if (t1 > p2 * eps)
-                    {
-                        Float invP2 = 1 / p2;
-                        Float t1Val = t1 * invP2;
-                        if (t1Val < t)
-                        {
-                            if (typeof(TMode) == typeof(AnyHit))
-                                return true;
-                            u = u1;
-                            v = v1 * invP2;
-                            t = t1Val;
-                        }
-                    }
-                }
-            }
-        }
+            if (!(p2 > 0))
+                continue;
 
-        // Compute $v$ and $t$ for the second $u$ intersection
-        if (u2Ok)
-        {
-            Float om2 = 1 - u2;
-            Point3f uo = om2 * p00 + u2 * p10;
-            Vector3f ud = om2 * e01 + u2 * e11;
-            Vector3f deltao = uo - r.o;
-            Vector3f perp = Cross(r.d, ud);
-            Float p2 = LengthSquared(perp);
-            if (p2 > 0)
-            {
-                Vector3f dp = Cross(perp, deltao);
-                Float v2 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
-                if (0 <= v2 && v2 <= p2)
-                {
-                    Float t2 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
-                    if (!haveEps)
-                    {
-                        eps = Gamma(30) * (MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(r.d)) +
-                                           MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
-                                           MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
-                        haveEps = true;
-                    }
-                    if (t2 > p2 * eps)
-                    {
-                        Float invP2 = 1 / p2;
-                        Float t2Val = t2 * invP2;
-                        if (t2Val < t)
-                        {
-                            if (typeof(TMode) == typeof(AnyHit))
-                                return true;
-                            t = t2Val;
-                            u = u2;
-                            v = v2 * invP2;
-                        }
-                    }
-                }
-            }
-        }
+            // Preserve the compensated determinant order for both roots.
+            Float vNum = Determinant(new SquareMatrix3(delta.x, r.d.x, perp.x, delta.y, r.d.y, perp.y,
+                                                        delta.z, r.d.z, perp.z));
+            if (!(vNum >= 0 && vNum <= p2))
+                continue;
+            Float tNum = Determinant(new SquareMatrix3(delta.x, ud.x, perp.x, delta.y, ud.y, perp.y,
+                                                        delta.z, ud.z, perp.z));
+            Float tc = tNum / p2;
+            if (!(tc > 0 && tc < t))
+                continue;
 
-        // Check intersection $t$ against _tMax_ and possibly return intersection
-        if (t >= tMax)
-        {
-            isect = default;
+            // Compare distance and origin error in scene units.
+            Float extent = MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(p00)) +
+                           MaxComponentValue(Abs(p10)) + MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11));
+            Float error = Gamma(30) * extent, distance = tc * MaxComponentValue(Abs(r.d));
+            if (!(distance > error))
+                continue;
+
+            // Close to the origin, reject spurious roots behind the tangent
+            // plane unless the normal test is unreliable at grazing incidence.
+            Float vc = vNum / p2;
+            if (distance * distance <= error * extent)
+            {
+                Vector3f du = Lerp(vc, p10 - p00, p11 - p01);
+                Vector3f n = Cross(du, ud);
+                Float nd = Dot(n, r.d);
+                if (nd * Dot(n, delta + vc * ud) < 0 && Sqr(nd) > Gamma(30) * LengthSquared(n) * LengthSquared(r.d))
+                    continue;
+            }
+            if (typeof(TMode) == typeof(AnyHit))
+                return true;
+            t = tc;
+            u = uc;
+            v = vc;
+        }
+        if (!(t < tMax))
             return false;
-        }
         isect = new BilinearIntersection(new Point2f(u, v), t);
         return true;
     }

@@ -96,7 +96,6 @@ public sealed class PiecewiseLinear2D
     private readonly float[][] m_param_values;
 
     /// Precomputed flat parameter metadata for dims 0..2 (avoids jagged indirections & bounds checks)
-    private readonly int m_paramSize0, m_paramSize1, m_paramSize2;
     private readonly int m_paramStride0, m_paramStride1, m_paramStride2;
     private readonly int m_stride0Marg, m_stride1Marg;
     private readonly int m_stride0Slice, m_stride1Slice, m_stride2Slice;
@@ -171,43 +170,37 @@ public sealed class PiecewiseLinear2D
         // Cache flattened metadata for common dimensions 0..3
         if (Dimension >= 1)
         {
-            m_paramSize0 = m_param_size[0];
             m_paramStride0 = m_param_strides[0];
-            m_dim0Unit = m_paramSize0 == 1;
+            m_dim0Unit = m_param_size[0] == 1;
             m_paramVals0 = m_param_values[0];
             m_stride0Marg = m_paramStride0 * m_sizeY;
             m_stride0Slice = m_paramStride0 * m_sliceSize;
         }
         else
         {
-            m_paramSize0 = 1;
             m_dim0Unit = true;
         }
         if (Dimension >= 2)
         {
-            m_paramSize1 = m_param_size[1];
             m_paramStride1 = m_param_strides[1];
-            m_dim1Unit = m_paramSize1 == 1;
+            m_dim1Unit = m_param_size[1] == 1;
             m_paramVals1 = m_param_values[1];
             m_stride1Marg = m_paramStride1 * m_sizeY;
             m_stride1Slice = m_paramStride1 * m_sliceSize;
         }
         else
         {
-            m_paramSize1 = 1;
             m_dim1Unit = true;
         }
         if (Dimension >= 3)
         {
-            m_paramSize2 = m_param_size[2];
             m_paramStride2 = m_param_strides[2];
-            m_dim2Unit = m_paramSize2 == 1;
+            m_dim2Unit = m_param_size[2] == 1;
             m_paramVals2 = m_param_values[2];
             m_stride2Slice = m_paramStride2 * m_sliceSize;
         }
         else
         {
-            m_paramSize2 = 1;
             m_dim2Unit = true;
         }
 
@@ -304,19 +297,30 @@ public sealed class PiecewiseLinear2D
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FindIntervalFloat(float[] arr, int sz, Float x)
+    private static int LookupParameter(float[] values, Float x, out float w0, out float w1)
     {
-        ref float baseRef = ref MemoryMarshal.GetArrayDataReference(arr);
-        int size = sz - 2, first = 1;
+        if (values.Length == 1)
+        {
+            w0 = 1;
+            w1 = 0;
+            return 0;
+        }
+        int size = values.Length - 2, first = 1;
         while (size > 0)
         {
             int half = size >> 1;
             int middle = first + half;
-            bool pred = Unsafe.Add(ref baseRef, middle) <= x;
+            bool pred = values[middle] <= x;
             first = pred ? middle + 1 : first;
             size = pred ? size - (half + 1) : half;
         }
-        return sz < 2 ? 0 : Clamp(first - 1, 0, sz - 2);
+        // Form the interval width in render precision before rounding the
+        // weight to the precision of the file samples.
+        int index = first - 1;
+        Float lo = values[index], hi = values[index + 1];
+        w1 = (float)Clamp((x - lo) / (hi - lo), (Float)0, (Float)1);
+        w0 = 1f - w1;
+        return index;
     }
 
 #if !PBRT_FLOAT_AS_DOUBLE
@@ -405,44 +409,8 @@ public sealed class PiecewiseLinear2D
     internal PiecewiseLinear2DParam2 LookupParams2(Float p0, Float p1)
     {
         DCHECK_GE(Dimension, 2);
-        int idx0;
-        float w00, w01;
-        if (m_dim0Unit)
-        {
-            idx0 = 0;
-            w00 = 1f;
-            w01 = 0f;
-        }
-        else
-        {
-            float[] vals0 = m_paramVals0!;
-            idx0 = FindIntervalFloat(vals0, m_paramSize0, p0);
-            ref float r0 = ref MemoryMarshal.GetArrayDataReference(vals0);
-            float v0 = Unsafe.Add(ref r0, idx0);
-            float v1 = Unsafe.Add(ref r0, idx0 + 1);
-            w01 = (float)Clamp((p0 - v0) / (v1 - v0), (Float)0, (Float)1);
-            w00 = 1f - w01;
-        }
-
-        int idx1;
-        float w10, w11;
-        if (m_dim1Unit)
-        {
-            idx1 = 0;
-            w10 = 1f;
-            w11 = 0f;
-        }
-        else
-        {
-            float[] vals1 = m_paramVals1!;
-            idx1 = FindIntervalFloat(vals1, m_paramSize1, p1);
-            ref float r1 = ref MemoryMarshal.GetArrayDataReference(vals1);
-            float v0 = Unsafe.Add(ref r1, idx1);
-            float v1 = Unsafe.Add(ref r1, idx1 + 1);
-            w11 = (float)Clamp((p1 - v0) / (v1 - v0), (Float)0, (Float)1);
-            w10 = 1f - w11;
-        }
-
+        int idx0 = LookupParameter(m_paramVals0!, p0, out float w00, out float w01);
+        int idx1 = LookupParameter(m_paramVals1!, p1, out float w10, out float w11);
         return new PiecewiseLinear2DParam2(idx0, idx1, w00, w01, w10, w11);
     }
 
@@ -557,24 +525,7 @@ public sealed class PiecewiseLinear2D
         Float sx = Clamp(sample.x, 1 - OneMinusEpsilon, OneMinusEpsilon);
         Float sy = Clamp(sample.y, 1 - OneMinusEpsilon, OneMinusEpsilon);
 
-        int idx0;
-        float w00, w01;
-        if (m_dim0Unit)
-        {
-            idx0 = 0;
-            w00 = 1f;
-            w01 = 0f;
-        }
-        else
-        {
-            float[] vals0 = m_paramVals0!;
-            idx0 = FindIntervalFloat(vals0, m_paramSize0, param0);
-            ref float r0Ref = ref MemoryMarshal.GetArrayDataReference(vals0);
-            float p0 = Unsafe.Add(ref r0Ref, idx0);
-            float p1 = Unsafe.Add(ref r0Ref, idx0 + 1);
-            w01 = (float)Clamp((param0 - p0) / (p1 - p0), (Float)0, (Float)1);
-            w00 = 1f - w01;
-        }
+        int idx0 = LookupParameter(m_paramVals0!, param0, out float w00, out float w01);
 
         int sliceOffset = m_paramStride0 * idx0;
         int sizeY = m_sizeY, sizeX = m_sizeX;
@@ -890,24 +841,7 @@ public sealed class PiecewiseLinear2D
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private PLSample InvertDim1(Point2f sample, Float param0)
     {
-        int idx0;
-        float w00, w01;
-        if (m_dim0Unit)
-        {
-            idx0 = 0;
-            w00 = 1f;
-            w01 = 0f;
-        }
-        else
-        {
-            float[] vals0 = m_paramVals0!;
-            idx0 = FindIntervalFloat(vals0, m_paramSize0, param0);
-            ref float r0Ref = ref MemoryMarshal.GetArrayDataReference(vals0);
-            float p0 = Unsafe.Add(ref r0Ref, idx0);
-            float p1 = Unsafe.Add(ref r0Ref, idx0 + 1);
-            w01 = (float)Clamp((param0 - p0) / (p1 - p0), (Float)0, (Float)1);
-            w00 = 1f - w01;
-        }
+        int idx0 = LookupParameter(m_paramVals0!, param0, out float w00, out float w01);
 
         int sliceOffset = m_paramStride0 * idx0;
         sample.x *= m_invPatchSizeX;
@@ -1065,7 +999,7 @@ public sealed class PiecewiseLinear2D
             return EvaluateWithParams(pos, in p2);
         }
         if (Dimension == 3)
-            return Evaluate3(pos, param[0], param[1], param[2]);
+            return (float)EvaluateSpectrum(pos, param[0], param[1], param[2]);
         if (Dimension == 1)
             return Evaluate1(pos, param[0]);
         return EvaluateGeneric(pos, param);
@@ -1095,24 +1029,7 @@ public sealed class PiecewiseLinear2D
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private float Evaluate1(Point2f pos, Float param0)
     {
-        int idx0;
-        float w00, w01;
-        if (m_dim0Unit)
-        {
-            idx0 = 0;
-            w00 = 1f;
-            w01 = 0f;
-        }
-        else
-        {
-            float[] vals0 = m_paramVals0!;
-            idx0 = FindIntervalFloat(vals0, m_paramSize0, param0);
-            ref float r0 = ref MemoryMarshal.GetArrayDataReference(vals0);
-            float p0 = Unsafe.Add(ref r0, idx0);
-            float p1 = Unsafe.Add(ref r0, idx0 + 1);
-            w01 = (float)Clamp((param0 - p0) / (p1 - p0), (Float)0, (Float)1);
-            w00 = 1f - w01;
-        }
+        int idx0 = LookupParameter(m_paramVals0!, param0, out float w00, out float w01);
 
         Float px = pos.x * m_invPatchSizeX;
         Float py = pos.y * m_invPatchSizeY;
@@ -1164,241 +1081,62 @@ public sealed class PiecewiseLinear2D
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private float Evaluate3(Point2f pos, Float param0, Float param1, Float param2)
+    internal Float EvaluateSpectrum(Point2f pos, Float phi, Float theta, Float wavelength)
     {
-        PiecewiseLinear2DParam2 p2 = LookupParams2(param0, param1);
-        int idx2;
-        float w20, w21;
-        if (m_dim2Unit)
-        {
-            idx2 = 0;
-            w20 = 1f;
-            w21 = 0f;
-        }
-        else
-        {
-            float[] vals2 = m_paramVals2!;
-            idx2 = FindIntervalFloat(vals2, m_paramSize2, param2);
-            ref float r2 = ref MemoryMarshal.GetArrayDataReference(vals2);
-            float v0 = Unsafe.Add(ref r2, idx2);
-            float v1 = Unsafe.Add(ref r2, idx2 + 1);
-            w21 = (float)Clamp((param2 - v0) / (v1 - v0), (Float)0, (Float)1);
-            w20 = 1f - w21;
-        }
-
-        Float px = pos.x * m_invPatchSizeX;
-        Float py = pos.y * m_invPatchSizeY;
-        int ox = Min((int)px, m_maxPosX);
-        int oy = Min((int)py, m_maxPosY);
-        Float w1x = px - ox, w1y = py - oy;
-        Float w0x = 1 - w1x, w0y = 1 - w1y;
-
-        int sliceOffset = m_paramStride0 * p2.Idx0 + m_paramStride1 * p2.Idx1 + m_paramStride2 * idx2;
-        int index = ox + oy * m_sizeX + sliceOffset * m_sliceSize;
-        ref float dataRef = ref MemoryMarshal.GetArrayDataReference(m_data);
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> patch = Lookup4Dim2(ref dataRef, index, p2.W00, p2.W01, p2.W10, p2.W11);
-        if (!m_dim2Unit)
-        {
-            Vector128<float> patch1 = Lookup4Dim2(ref dataRef, index + m_stride2Slice, p2.W00, p2.W01, p2.W10, p2.W11);
-            patch = SimdFma(patch, Vector128.Create(w20), patch1 * Vector128.Create(w21));
-        }
-        return FMA(w0y, FMA(w0x, patch.GetElement(0), w1x * patch.GetElement(1)),
-                   w1y * FMA(w0x, patch.GetElement(2), w1x * patch.GetElement(3))) * m_invPatchArea;
-#else
-        Float v00 = LookupDim3Scalar(ref dataRef, index, p2.W00, p2.W01, p2.W10, p2.W11, w20, w21);
-        Float v10 = LookupDim3Scalar(ref dataRef, index + 1, p2.W00, p2.W01, p2.W10, p2.W11, w20, w21);
-        Float v01 = LookupDim3Scalar(ref dataRef, index + m_sizeX, p2.W00, p2.W01, p2.W10, p2.W11, w20, w21);
-        Float v11 = LookupDim3Scalar(ref dataRef, index + m_sizeX + 1, p2.W00, p2.W01, p2.W10, p2.W11, w20, w21);
-        return (float)(FMA(w0y, FMA(w0x, v00, w1x * v10), w1y * FMA(w0x, v01, w1x * v11)) * m_invPatchArea);
-#endif
+        PiecewiseLinear2DParam2 angles = LookupParams2(phi, theta);
+        int index = SpectralPatch(pos, angles, out Float x, out Float y);
+        return EvaluateWavelength(index, x, y, angles, wavelength);
     }
 
-    // Batched 4-wavelength spectral evaluation sharing (pos, phi, theta) lookup and 4-wide corner interpolation.
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal SampledSpectrum Evaluate4NonNegative(Point2f pos, in PiecewiseLinear2DParam2 p2,
-                                                  in SampledSpectrum lambdaVals)
+    // Densities and CDFs use the precision of the file. Keep the interpolated
+    // spectrum in Float through both the scalar and the four-wavelength path.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int SpectralPatch(Point2f pos, in PiecewiseLinear2DParam2 angles, out Float x, out Float y)
     {
         DCHECK_EQ(Dimension, 3);
-        Float px = pos.x * m_invPatchSizeX;
-        Float py = pos.y * m_invPatchSizeY;
-        int ox = Min((int)px, m_maxPosX);
-        int oy = Min((int)py, m_maxPosY);
-        Float w1x = px - ox, w1y = py - oy;
-        Float w0x = 1 - w1x, w0y = 1 - w1y;
+        Float px = pos.x * m_invPatchSizeX, py = pos.y * m_invPatchSizeY;
+        int ox = Min((int)px, m_maxPosX), oy = Min((int)py, m_maxPosY);
+        x = px - ox;
+        y = py - oy;
+        return ox + oy * m_sizeX + angles.Idx0 * m_stride0Slice + angles.Idx1 * m_stride1Slice;
+    }
 
-        int slice2 = m_paramStride0 * p2.Idx0 + m_paramStride1 * p2.Idx1;
-        int baseIndex = ox + oy * m_sizeX + slice2 * m_sliceSize;
-        Float scale = m_invPatchArea;
-
-        float w00 = p2.W00, w01 = p2.W01, w10 = p2.W10, w11 = p2.W11;
-        ref float dataRef = ref MemoryMarshal.GetArrayDataReference(m_data);
-        ref float lamRef = ref MemoryMarshal.GetArrayDataReference(m_paramVals2!);
-        int lamSize = m_paramSize2;
-        int lamStride = m_stride2Slice;
-        bool lamUnit = m_dim2Unit;
-
-        Float lam0 = lambdaVals.v.GetElement(0);
-        Float lam1 = lambdaVals.v.GetElement(1);
-        Float lam2 = lambdaVals.v.GetElement(2);
-        Float lam3 = lambdaVals.v.GetElement(3);
-
-        Float r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Float EvaluateWavelength(int index, Float x, Float y, in PiecewiseLinear2DParam2 p, Float wavelength)
+    {
+        int i = LookupParameter(m_paramVals2!, wavelength, out float w20, out float w21);
+        index += i * m_stride2Slice;
+        ref float data = ref MemoryMarshal.GetArrayDataReference(m_data);
 #if !PBRT_FLOAT_AS_DOUBLE
-        int sx = m_sizeX;
-        if (m_dim0Unit && !m_dim1Unit && !lamUnit)
+        Vector128<float> patch = Lookup4Dim2(ref data, index, p.W00, p.W01, p.W10, p.W11);
+        if (!m_dim2Unit)
         {
-            Vector128<float> vw10 = Vector128.Create(w10);
-            Vector128<float> vw11 = Vector128.Create(w11);
-            int s1 = m_stride1Slice;
-            for (int i = 0; i < 4; ++i)
-            {
-                Float lam = i switch { 0 => lam0, 1 => lam1, 2 => lam2, _ => lam3 };
-                int sz = lamSize - 2, first = 1;
-                while (sz > 0)
-                {
-                    int half = sz >> 1;
-                    int mid = first + half;
-                    bool pred = Unsafe.Add(ref lamRef, mid) <= lam;
-                    first = pred ? mid + 1 : first;
-                    sz = pred ? sz - (half + 1) : half;
-                }
-                int lamIdx = lamSize < 2 ? 0 : Clamp(first - 1, 0, lamSize - 2);
-                float lp0 = Unsafe.Add(ref lamRef, lamIdx);
-                float lp1 = Unsafe.Add(ref lamRef, lamIdx + 1);
-                float w21 = Clamp((lam - lp0) / (lp1 - lp0), 0f, 1f);
-                float w20 = 1f - w21;
-
-                int idx = baseIndex + lamIdx * lamStride;
-                int idxL = idx + lamStride;
-                Vector128<float> v0 = SimdFma(LoadPatch4(ref dataRef, idx, sx), vw10,
-                                              LoadPatch4(ref dataRef, idx + s1, sx) * vw11);
-                Vector128<float> v1 = SimdFma(LoadPatch4(ref dataRef, idxL, sx), vw10,
-                                              LoadPatch4(ref dataRef, idxL + s1, sx) * vw11);
-                v0 = SimdFma(v0, Vector128.Create(w20), v1 * Vector128.Create(w21));
-                float val = FMA(w0y, FMA(w0x, v0.GetElement(0), w1x * v0.GetElement(1)),
-                                w1y * FMA(w0x, v0.GetElement(2), w1x * v0.GetElement(3))) * scale;
-                float res = val > 0f ? val : 0f;
-                switch (i)
-                {
-                    case 0: r0 = res; break;
-                    case 1: r1 = res; break;
-                    case 2: r2 = res; break;
-                    default: r3 = res; break;
-                }
-            }
-            return new SampledSpectrum(Vector128.Create(r0, r1, r2, r3));
+            Vector128<float> next = Lookup4Dim2(ref data, index + m_stride2Slice, p.W00, p.W01, p.W10, p.W11);
+            patch = SimdFma(patch, Vector128.Create(w20), next * Vector128.Create(w21));
         }
-
-        Vector128<float> vw00G = Vector128.Create(w00);
-        Vector128<float> vw01G = Vector128.Create(w01);
-        Vector128<float> vw10G = Vector128.Create(w10);
-        Vector128<float> vw11G = Vector128.Create(w11);
-        bool dim0Unit = m_dim0Unit;
-        bool dim1Unit = m_dim1Unit;
-        int s0 = m_stride0Slice, s1G = m_stride1Slice;
+        Float v00 = patch[0], v10 = patch[1], v01 = patch[2], v11 = patch[3];
+#else
+        Float v00 = LookupDim3Scalar(ref data, index, p.W00, p.W01, p.W10, p.W11, w20, w21);
+        Float v10 = LookupDim3Scalar(ref data, index + 1, p.W00, p.W01, p.W10, p.W11, w20, w21);
+        Float v01 = LookupDim3Scalar(ref data, index + m_sizeX, p.W00, p.W01, p.W10, p.W11, w20, w21);
+        Float v11 = LookupDim3Scalar(ref data, index + m_sizeX + 1, p.W00, p.W01, p.W10, p.W11, w20, w21);
 #endif
+        return FMA(1 - y, FMA(1 - x, v00, x * v10), y * FMA(1 - x, v01, x * v11)) * m_invPatchArea;
+    }
 
-        for (int i = 0; i < 4; ++i)
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal SampledSpectrum Evaluate4NonNegative(Point2f pos, in PiecewiseLinear2DParam2 angles,
+                                                  in SampledSpectrum lambdaVals)
+    {
+        int index = SpectralPatch(pos, angles, out Float x, out Float y);
+        SampledSpectrum result = default;
+        for (int i = 0; i < NSpectrumSamples; ++i)
         {
-            int lamIdx;
-            float w20, w21;
-            if (lamUnit)
-            {
-                lamIdx = 0;
-                w20 = 1f;
-                w21 = 0f;
-            }
-            else
-            {
-                Float lam = i switch { 0 => lam0, 1 => lam1, 2 => lam2, _ => lam3 };
-                int sz = lamSize - 2, first = 1;
-                while (sz > 0)
-                {
-                    int half = sz >> 1;
-                    int mid = first + half;
-                    bool pred = Unsafe.Add(ref lamRef, mid) <= lam;
-                    first = pred ? mid + 1 : first;
-                    sz = pred ? sz - (half + 1) : half;
-                }
-                lamIdx = lamSize < 2 ? 0 : Clamp(first - 1, 0, lamSize - 2);
-                float lp0 = Unsafe.Add(ref lamRef, lamIdx);
-                float lp1 = Unsafe.Add(ref lamRef, lamIdx + 1);
-                w21 = (float)Clamp((lam - lp0) / (lp1 - lp0), (Float)0, (Float)1);
-                w20 = 1f - w21;
-            }
-
-            int idx = baseIndex + lamIdx * lamStride;
-            Float val;
-#if !PBRT_FLOAT_AS_DOUBLE
-            Vector128<float> v0;
-            if (dim0Unit)
-            {
-                v0 = LoadPatch4(ref dataRef, idx, sx);
-                if (!dim1Unit)
-                    v0 = SimdFma(v0, vw10G, LoadPatch4(ref dataRef, idx + s1G, sx) * vw11G);
-            }
-            else
-            {
-                v0 = SimdFma(LoadPatch4(ref dataRef, idx, sx), vw00G,
-                             LoadPatch4(ref dataRef, idx + s0, sx) * vw01G);
-                if (!dim1Unit)
-                {
-                    int idx1 = idx + s1G;
-                    Vector128<float> t1 = SimdFma(LoadPatch4(ref dataRef, idx1, sx), vw00G,
-                                                  LoadPatch4(ref dataRef, idx1 + s0, sx) * vw01G);
-                    v0 = SimdFma(v0, vw10G, t1 * vw11G);
-                }
-            }
-            if (!lamUnit)
-            {
-                int idxL = idx + lamStride;
-                Vector128<float> v1;
-                if (dim0Unit)
-                {
-                    v1 = LoadPatch4(ref dataRef, idxL, sx);
-                    if (!dim1Unit)
-                        v1 = SimdFma(v1, vw10G, LoadPatch4(ref dataRef, idxL + s1G, sx) * vw11G);
-                }
-                else
-                {
-                    v1 = SimdFma(LoadPatch4(ref dataRef, idxL, sx), vw00G,
-                                 LoadPatch4(ref dataRef, idxL + s0, sx) * vw01G);
-                    if (!dim1Unit)
-                    {
-                        int idx1 = idxL + s1G;
-                        Vector128<float> t1 = SimdFma(LoadPatch4(ref dataRef, idx1, sx), vw00G,
-                                                      LoadPatch4(ref dataRef, idx1 + s0, sx) * vw01G);
-                        v1 = SimdFma(v1, vw10G, t1 * vw11G);
-                    }
-                }
-                v0 = SimdFma(v0, Vector128.Create(w20), v1 * Vector128.Create(w21));
-            }
-            val = FMA(w0y, FMA(w0x, v0.GetElement(0), w1x * v0.GetElement(1)),
-                      w1y * FMA(w0x, v0.GetElement(2), w1x * v0.GetElement(3))) * scale;
-#else
-            Float c00 = LookupDim3Scalar(ref dataRef, idx, w00, w01, w10, w11, w20, w21);
-            Float c10 = LookupDim3Scalar(ref dataRef, idx + 1, w00, w01, w10, w11, w20, w21);
-            Float c01 = LookupDim3Scalar(ref dataRef, idx + m_sizeX, w00, w01, w10, w11, w20, w21);
-            Float c11 = LookupDim3Scalar(ref dataRef, idx + m_sizeX + 1, w00, w01, w10, w11, w20, w21);
-            val = (Float)(float)(FMA(w0y, FMA(w0x, c00, w1x * c10), w1y * FMA(w0x, c01, w1x * c11)) * scale);
-#endif
-            Float res = val > 0 ? val : 0;
-            switch (i)
-            {
-                case 0: r0 = res; break;
-                case 1: r1 = res; break;
-                case 2: r2 = res; break;
-                default: r3 = res; break;
-            }
+            Float value = EvaluateWavelength(index, x, y, angles, lambdaVals[i]);
+            result[i] = value > 0 ? value : 0;
         }
-#if !PBRT_FLOAT_AS_DOUBLE
-        return new SampledSpectrum(Vector128.Create(r0, r1, r2, r3));
-#else
-        return new SampledSpectrum(Vector256.Create(r0, r1, r2, r3));
-#endif
+        return result;
     }
 
     // ---- Generic fallbacks for Dimension >= 3 (Sample/Invert) or Dimension >= 4 (Evaluate) ----
@@ -1409,18 +1147,8 @@ public sealed class PiecewiseLinear2D
         int slice_offset = 0;
         for (int dim = 0; dim < Dimension; ++dim)
         {
-            if (m_param_size[dim] == 1)
-            {
-                param_weight[2 * dim] = 1f;
-                param_weight[2 * dim + 1] = 0f;
-                continue;
-            }
-
-            int param_index = FindIntervalFloat(m_param_values[dim], m_param_size[dim], param[dim]);
-            float p0 = m_param_values[dim][param_index], p1 = m_param_values[dim][param_index + 1];
-
-            param_weight[2 * dim + 1] = (float)Clamp((param[dim] - p0) / (p1 - p0), (Float)0, (Float)1);
-            param_weight[2 * dim] = 1f - param_weight[2 * dim + 1];
+            int param_index = LookupParameter(m_param_values[dim], param[dim],
+                                              out param_weight[2 * dim], out param_weight[2 * dim + 1]);
             slice_offset += m_param_strides[dim] * param_index;
         }
         return slice_offset;

@@ -4,13 +4,9 @@
 //
 // The C++ standard library algorithms that pbrt calls on data whose order
 // matters (std::partition, std::nth_element and std::sort), with predicate
-// and comparison structs so that calls don't allocate. StdPartition leaves
-// elements in the same order as libstdc++'s std::partition. For
-// std::nth_element and std::sort the standard leaves the order of
-// equivalent elements unspecified, and so do these: where there are ties
-// (primitives with equal centroids, for example), the resulting order, and
-// so a BVH or kd-tree built from it, can differ from that of a particular
-// C++ standard library, while being just as valid.
+// and comparison structs so that calls do not allocate. Equal centroids
+// and coincident split edges affect the selected surface. Match the pivot,
+// partition and heap tie rules used by the reference CPU build.
 
 namespace Pbrt;
 
@@ -60,80 +56,133 @@ public static partial class Util
         }
     }
 
-    // std::nth_element: s[nth] becomes the element that would be there if s
-    // were sorted, with no larger elements before it and no smaller ones
-    // after it. Implemented with Introselect (O(N) average, O(N log N) worst case).
     public static void StdNthElement<T, C>(Span<T> s, int nth, C comp) where C : IStdLess<T>
     {
         DCHECK(nth >= 0 && nth <= s.Length);
-        if (nth == s.Length || s.Length <= 1)
+        if (nth == s.Length)
             return;
-
-        int lo = 0, hi = s.Length;
-        int depthLimit = 2 * System.Numerics.BitOperations.Log2((uint)s.Length);
-
-        while (hi - lo > 16)
+        int depth = 2 * System.Numerics.BitOperations.Log2((uint)s.Length);
+        while (s.Length > 3)
         {
-            if (depthLimit == 0)
+            if (depth-- == 0)
             {
-                StdSort(s.Slice(lo, hi - lo), comp);
+                SelectHeap(s, nth + 1, comp);
+                (s[0], s[nth]) = (s[nth], s[0]);
                 return;
             }
-            --depthLimit;
-
-            // Median-of-3 pivot selection
-            int mid = lo + ((hi - lo) >> 1);
-            int last = hi - 1;
-            if (comp.Less(s[mid], s[lo]))
-                (s[lo], s[mid]) = (s[mid], s[lo]);
-            if (comp.Less(s[last], s[mid]))
-            {
-                (s[mid], s[last]) = (s[last], s[mid]);
-                if (comp.Less(s[mid], s[lo]))
-                    (s[lo], s[mid]) = (s[mid], s[lo]);
-            }
-
-            T pivot = s[mid];
-            int i = lo, j = last;
-            while (true)
-            {
-                while (comp.Less(s[i], pivot))
-                    ++i;
-                while (comp.Less(pivot, s[j]))
-                    --j;
-                if (i >= j)
-                    break;
-                (s[i], s[j]) = (s[j], s[i]);
-                ++i;
-                --j;
-            }
-
-            if (nth <= j)
-                hi = j + 1;
+            int split = SplitAtMedian(s, comp);
+            if (nth < split)
+                s = s[..split];
             else
-                lo = j + 1;
-        }
-
-        // Insertion sort for small final partition
-        for (int i = lo + 1; i < hi; ++i)
-        {
-            T key = s[i];
-            int j = i - 1;
-            while (j >= lo && comp.Less(key, s[j]))
             {
-                s[j + 1] = s[j];
-                --j;
+                s = s[split..];
+                nth -= split;
             }
-            s[j + 1] = key;
+        }
+        InsertionSort(s, comp);
+    }
+
+    public static void StdSort<T, C>(Span<T> s, C comp) where C : IStdLess<T> =>
+        IntroSort(s, 2 * System.Numerics.BitOperations.Log2((uint)s.Length), comp);
+
+    private static void IntroSort<T, C>(Span<T> s, int depth, C comp) where C : IStdLess<T>
+    {
+        while (s.Length > 16)
+        {
+            if (depth-- == 0)
+            {
+                SelectHeap(s, s.Length, comp);
+                for (int i = s.Length - 1; i > 0; --i)
+                {
+                    (s[0], s[i]) = (s[i], s[0]);
+                    SiftDown(s[..i], 0, comp);
+                }
+                return;
+            }
+            int split = SplitAtMedian(s, comp);
+            // Recurse only on the smaller range to bound stack depth.
+            if (split <= s.Length / 2)
+            {
+                IntroSort(s[..split], depth, comp);
+                s = s[split..];
+            }
+            else
+            {
+                IntroSort(s[split..], depth, comp);
+                s = s[..split];
+            }
+        }
+        InsertionSort(s, comp);
+    }
+
+    private static int SplitAtMedian<T, C>(Span<T> s, C comp) where C : IStdLess<T>
+    {
+        // Keep the median at position zero. The two remaining samples
+        // provide sentinels for the opposing scans.
+        int a = 1, b = s.Length / 2, c = s.Length - 1;
+        if (comp.Less(s[a], s[b]))
+            (a, b) = (b, a);
+        int median = comp.Less(s[a], s[c]) ? a : comp.Less(s[b], s[c]) ? c : b;
+        (s[0], s[median]) = (s[median], s[0]);
+        int left = 1, right = s.Length;
+        while (true)
+        {
+            while (comp.Less(s[left], s[0]))
+                ++left;
+            do { --right; } while (comp.Less(s[0], s[right]));
+            if (left >= right)
+                return left;
+            (s[left], s[right]) = (s[right], s[left]);
+            ++left;
         }
     }
 
-    // std::sort
-    public static void StdSort<T, C>(Span<T> s, C comp) where C : IStdLess<T> =>
-        s.Sort(new LessComparer<T, C>(comp));
-
-    private readonly struct LessComparer<T, C>(C less) : IComparer<T> where C : IStdLess<T>
+    private static void InsertionSort<T, C>(Span<T> s, C comp) where C : IStdLess<T>
     {
-        public int Compare(T? a, T? b) => less.Less(a!, b!) ? -1 : less.Less(b!, a!) ? 1 : 0;
+        for (int i = 1; i < s.Length; ++i)
+        {
+            T value = s[i];
+            int j = i;
+            while (j > 0 && comp.Less(value, s[j - 1]))
+            {
+                s[j] = s[j - 1];
+                --j;
+            }
+            s[j] = value;
+        }
+    }
+
+    private static void SelectHeap<T, C>(Span<T> s, int count, C comp) where C : IStdLess<T>
+    {
+        Span<T> heap = s[..count];
+        for (int i = count / 2 - 1; i >= 0; --i)
+            SiftDown(heap, i, comp);
+        for (int i = count; i < s.Length; ++i)
+            if (comp.Less(s[i], heap[0]))
+            {
+                (s[i], heap[0]) = (heap[0], s[i]);
+                SiftDown(heap, 0, comp);
+            }
+    }
+
+    private static void SiftDown<T, C>(Span<T> heap, int root, C comp) where C : IStdLess<T>
+    {
+        T value = heap[root];
+        int i = root;
+        while (i < heap.Length / 2)
+        {
+            int child = 2 * i + 1;
+            // Equal siblings promote the right child.
+            if (child + 1 < heap.Length && !comp.Less(heap[child + 1], heap[child]))
+                ++child;
+            heap[i] = heap[child];
+            i = child;
+        }
+        while (i > root && comp.Less(heap[(i - 1) / 2], value))
+        {
+            heap[i] = heap[(i - 1) / 2];
+            i = (i - 1) / 2;
+        }
+        heap[i] = value;
     }
 }

@@ -249,7 +249,7 @@ public class ImageTests
                     for (int c = 0; c < nc; ++c)
                     {
                         Assert.True(bufIter < buf.Length);
-                        Assert.Equal(buf[bufIter], image.GetChannel(p, c));
+                        Assert.Equal((float)image.GetChannel(p, c), buf[bufIter]);
                         ++bufIter;
                     }
                 }
@@ -424,7 +424,7 @@ public class ImageTests
         Assert.True(RemoveFile(filename));
     }
 
-    [Fact(Skip = DoubleMode.PbrtFails)]
+    [Fact]
     public void ExrMetadata()
     {
         Point2i res = new(16, 32);
@@ -461,6 +461,13 @@ public class ImageTests
         Assert.Equal(1234, inMetadata.renderTimeSeconds!.Value);
 
         Assert.True(inMetadata.cameraFromWorld.HasValue);
+        // The OpenEXR M44f attributes store binary32 even when Float is double.
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+            {
+                w2c[i, j] = (float)w2c[i, j];
+                w2n[i, j] = (float)w2n[i, j];
+            }
         Assert.Equal(w2c, inMetadata.cameraFromWorld!.Value);
 
         Assert.True(inMetadata.NDCFromWorld.HasValue);
@@ -594,7 +601,7 @@ public class ImageTests
                 for (int c = 0; c < 4; ++c)
                 {
                     byte raw = rgbPixels[c + 4 * (y * res[0] + x)];
-                    Float expected = (c == 0) ? (raw / 255f) : SRGB8ToLinear(raw);
+                    Float expected = (c == 0) ? (raw / (Float)255) : SRGB8ToLinear(raw);
                     Assert.Equal(expected, v[c]);
                 }
             }
@@ -609,7 +616,7 @@ public class ImageTests
                 for (int c = 0; c < 4; ++c)
                 {
                     byte raw = rgbPixels[c + 4 * (y * res[0] + x)];
-                    Float expected = (c == 0) ? (raw / 255f) : SRGB8ToLinear(raw);
+                    Float expected = (c == 0) ? (raw / (Float)255) : SRGB8ToLinear(raw);
                     Assert.Equal(expected, v[c]);
                 }
             }
@@ -977,10 +984,7 @@ public class ImageIOTests
         Assert.True(RemoveFile(fn));
     }
 
-    // pbrt asks lodepng for 16-bit grey for 16-bit grey and grey+alpha
-    // PNGs, which lodepng can only give without a conversion, so pbrt fails
-    // on 16-bit grey+alpha and on 16-bit grey with tRNS; these read them
-    // (alpha is dropped, as pbrt does for 8-bit grey+alpha).
+    // Ordinary reads keep the grey channel. Texture reads can retain alpha.
     [Theory]
     [InlineData(0, 8, false)]
     [InlineData(0, 16, false)]
@@ -1101,7 +1105,7 @@ public class ImageIOTests
             }
     }
 
-    private static byte[] MakePngChunk(string type, byte[] data, int? overrideLength = null)
+    internal static byte[] MakePngChunk(string type, byte[] data, int? overrideLength = null)
     {
         static uint Crc32(ReadOnlySpan<byte> buf)
         {
@@ -1123,7 +1127,7 @@ public class ImageIOTests
         return c;
     }
 
-    private static byte[] MakeZlib(byte[] payload)
+    internal static byte[] MakeZlib(byte[] payload)
     {
         using MemoryStream ms = new();
         using (System.IO.Compression.ZLibStream z = new(ms, System.IO.Compression.CompressionLevel.Optimal, true))
@@ -1585,7 +1589,7 @@ public class ImageIOTests
 
 #if !PBRT_FLOAT_AS_DOUBLE
     [Fact]
-    public void BilerpFmaParity()
+    public void BilerpV4Order()
     {
         static float Bf(uint h) => BitConverter.UInt32BitsToSingle(h);
         static uint Fb(float f) => BitConverter.SingleToUInt32Bits(f);
@@ -1593,7 +1597,7 @@ public class ImageIOTests
         Point2f uv = new(Bf(0x3f1c84a8u), Bf(0x3ef70e00u));
         float[] px = [Bf(0x3f7b74c6u), Bf(0x3f7b74c6u), Bf(0x3f3ce7b5u), Bf(0x3f391a26u)];
         Image im = new(px, new Point2i(2, 2), ["Y"]);
-        Assert.Equal(0x3f5d1687u, Fb(im.BilerpChannel(uv, 0, WrapMode.Clamp)));
+        Assert.Equal(0x3f5d1686u, Fb(im.BilerpChannel(uv, 0, WrapMode.Clamp)));
 
         float[] px3 =
         [
@@ -1604,9 +1608,11 @@ public class ImageIOTests
         ];
         Image im3 = new(px3, new Point2i(2, 2), ["R", "G", "B"]);
         RGB rgb = im3.BilerpRGB(uv, WrapMode.Clamp);
-        Assert.Equal(0x3f5d1687u, Fb(rgb.r));
+        Assert.Equal(0x3f5d1686u, Fb(rgb.r));
         Assert.Equal(0x3f437f98u, Fb(rgb.g));
         Assert.Equal(0x3f69100eu, Fb(rgb.b));
+        for (int c = 0; c < 3; ++c)
+            Assert.Equal(rgb[c], im3.BilerpChannel(uv, c, WrapMode.Clamp));
     }
 #endif
 

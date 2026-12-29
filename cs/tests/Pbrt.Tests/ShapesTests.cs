@@ -58,19 +58,17 @@ public class ShapesTests
         void CheckBoundaryParity(Sphere sp, Ray ray, Float tMax)
         {
             bool fullHit = sp.TryIntersect(in ray, tMax, out ShapeIntersection si);
-            bool ifaceHit = sp.TryIntersectInterface(in ray, tMax, out Float tHit, out Point3fi piWorld, out Normal3f nWorld);
+            bool ifaceHit = sp.TryIntersectInterface(in ray, tMax, out ShapeIntersection boundary);
             Assert.Equal(fullHit, ifaceHit);
             if (!fullHit)
                 return;
-            Assert.Equal(si.tHit, tHit);
-            Assert.Equal(si.intr.pi.x.LowerBound, piWorld.x.LowerBound);
-            Assert.Equal(si.intr.pi.x.UpperBound, piWorld.x.UpperBound);
-            Assert.Equal(si.intr.pi.y.LowerBound, piWorld.y.LowerBound);
-            Assert.Equal(si.intr.pi.y.UpperBound, piWorld.y.UpperBound);
-            Assert.Equal(si.intr.pi.z.LowerBound, piWorld.z.LowerBound);
-            Assert.Equal(si.intr.pi.z.UpperBound, piWorld.z.UpperBound);
-            Assert.True(Length(new Vector3f(si.intr.n - nWorld)) < (Float)2e-5 &&
-                        Dot(si.intr.n, nWorld) > (Float)0.999999);
+            Assert.Equal(si.tHit, boundary.tHit);
+            Assert.Equal(si.intr.pi, boundary.intr.pi);
+            Assert.Equal(si.intr.n, boundary.intr.n);
+            Assert.Equal(si.intr.shading.n, boundary.intr.shading.n);
+            Assert.Equal(si.intr.wo, boundary.intr.wo);
+            Assert.Equal(si.intr.time, boundary.intr.time);
+            Assert.Equal(si.intr.SpawnRay(ray.d).o, boundary.intr.SpawnRay(ray.d).o);
             Assert.True(sp.IntersectP(in ray, tMax));
         }
 

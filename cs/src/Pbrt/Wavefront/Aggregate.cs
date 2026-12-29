@@ -73,28 +73,26 @@ public sealed class CPUAggregate : WavefrontAggregate
         ParallelFor(0, shadowRayQueue.Size(), (long index) =>
         {
             ref readonly ShadowRayWorkItem w = ref shadowRayQueue[(int)index];
-            bool hit = aggregate != null && aggregate.IntersectP(w.ray, w.tMax);
+            bool hit = w.ray.d != default && aggregate != null && aggregate.IntersectP(w.ray, w.tMax);
             RecordShadowRayResult(w, pixelSampleState, hit);
         });
     }
 
-    private struct CpuTransmittanceTracer(Primitive? aggregate) : ITransmittanceTracer
+    internal struct CpuTransmittanceTracer(Primitive? aggregate) : ITransmittanceTracer
     {
         private readonly Primitive? aggregate = aggregate;
-        private ShapeIntersection? si;
+        private ShapeIntersection si;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public TransmittanceTraceResult Trace(in Ray ray, Float tMax)
         {
-            si = aggregate?.Intersect(ray, tMax);
-            if (si is not ShapeIntersection s)
-                return new TransmittanceTraceResult(false, new Point3f(), null);
-            else
-                return new TransmittanceTraceResult(true, s.intr.p(), s.intr.material);
+            if (aggregate == null || !aggregate.TryIntersect(ray, tMax, out si))
+                return default;
+            return new TransmittanceTraceResult(true, si.intr.p(), si.intr.material);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Ray SpawnTo(Point3f p) => si!.Value.intr.SpawnRayTo(p);
+        public Ray SpawnTo(Point3f p) => si.intr.SpawnRayTo(p);
     }
 
     public override void IntersectShadowTr(ShadowRayQueue shadowRayQueue, PixelSampleState pixelSampleState)
@@ -111,30 +109,7 @@ public sealed class CPUAggregate : WavefrontAggregate
         ParallelFor(0, subsurfaceScatterQueue.Size(), (long index) =>
         {
             ref SubsurfaceScatterWorkItem w = ref subsurfaceScatterQueue[(int)index];
-            ulong seed = Hash(w.p0, w.p1);
-
-            WeightedReservoirSampler<SubsurfaceInteraction> wrs = new(seed);
-            Interaction @base = new(w.p0, 0f /* FIXME time */, (Medium?)null);
-            while (true)
-            {
-                Ray r = @base.SpawnRayTo(w.p1);
-                if (r.d == new Vector3f(0, 0, 0))
-                    break;
-                ShapeIntersection? si = aggregate?.Intersect(r, 1);
-                if (si is not ShapeIntersection s)
-                    break;
-                @base = s.intr;
-                if (s.intr.material == w.material)
-                    wrs.Add(new SubsurfaceInteraction(s.intr), 1f);
-            }
-
-            if (wrs.HasSample())
-            {
-                w.reservoirPDF = wrs.SampleProbability();
-                w.ssi = wrs.GetSample();
-            }
-            else
-                w.reservoirPDF = 0;
+            w.reservoirPDF = SampleSubsurfaceProbe(aggregate, w.p0, w.p1, w.time, w.material, out w.ssi);
         });
     }
 
@@ -153,6 +128,39 @@ public interface ITransmittanceTracer
 
 public static partial class Util
 {
+    // Both queue layouts trace the same finite segment at the path's shutter time.
+    internal static Float SampleSubsurfaceProbe(Primitive? primitive, Point3f p0, Point3f p1,
+                                                Float time, Material material, out SubsurfaceInteraction ssi)
+    {
+        WeightedReservoirSampler<SubsurfaceInteraction> wrs = new(Hash(p0, p1));
+        Interaction origin = new(p0, time, (Medium?)null);
+        while (primitive != null)
+        {
+            Ray ray = origin.SpawnRayTo(p1);
+            if (ray.d == default || !primitive.TryIntersect(ray, 1, out ShapeIntersection hit))
+                break;
+            origin = hit.intr;
+            if (hit.intr.material == material)
+                wrs.Add(new SubsurfaceInteraction(hit.intr), 1);
+        }
+        ssi = wrs.HasSample() ? wrs.GetSample() : default;
+        return wrs.HasSample() ? wrs.SampleProbability() : 0;
+    }
+
+    // Compute a boundary's parameter on a shadow ray even if squaring
+    // the segment length would underflow or overflow.
+    internal static Float ShadowBoundaryParameter(in Ray ray, Point3f hit)
+    {
+        Vector3f delta = ray.o - hit;
+        Float p2 = LengthSquared(delta), d2 = LengthSquared(ray.d);
+        if (p2 >= FloatMin && d2 >= FloatMin && !IsInf(p2) && !IsInf(d2))
+            return FMath.Sqrt(p2) / FMath.Sqrt(d2);
+        Float ps = MaxComponentValue(Abs(delta)), ds = MaxComponentValue(Abs(ray.d));
+        if (ps == 0 || ds == 0)
+            return 0;
+        return (ps / ds) * (Length(delta / ps) / Length(ray.d / ds));
+    }
+
     // Wavefront Ray Intersection Enqueuing Functions
     public static void EnqueueWorkAfterMiss(in RayWorkItem r, MediumSampleQueue? mediumSampleQueue,
                                             EscapedRayQueue? escapedRayQueue)
@@ -308,16 +316,20 @@ public static partial class Util
                                                    ref TTracer tracer)
         where TTracer : ITransmittanceTracer, allows ref struct
     {
-        SampledWavelengths lambda = sr.lambda;
+        NanoVDBFastAccessor nvdbAcc = default;
+        pixelSampleState.L[sr.pixelIndex] += TraceTransmittance(
+            sr, pixelSampleState.pPixel[sr.pixelIndex], pixelSampleState.sampleIndex, ref tracer, ref nvdbAcc);
+    }
 
-        SampledSpectrum Ld = sr.Ld;
-
+    internal static SampledSpectrum TraceTransmittance<TTracer>(in ShadowRayWorkItem sr, Point2i pixel,
+                                                               int sampleIndex, ref TTracer tracer,
+                                                               ref NanoVDBFastAccessor nvdbAcc)
+        where TTracer : ITransmittanceTracer, allows ref struct
+    {
         Ray ray = sr.ray;
         Float tMax = sr.tMax;
         Point3f pLight = ray.At(tMax);
-        RNG rng = WavefrontPathIntegrator.ShadowRng(sr, pixelSampleState.pPixel[sr.pixelIndex],
-                                                   pixelSampleState.sampleIndex);
-
+        RNG rng = WavefrontPathIntegrator.ShadowRng(sr, pixel, sampleIndex);
         SampledSpectrum T_ray = new(1f);
         SampledSpectrum r_u = new(1f), r_l = new(1f);
 
@@ -334,17 +346,16 @@ public static partial class Util
 
             if (ray.medium != null)
             {
-                Float tEnd = !result.hit ? tMax : (Distance(ray.o, result.pHit) / Length(ray.d));
+                Float tEnd = result.hit ? ShadowBoundaryParameter(ray, result.pHit) : tMax;
                 if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
                 {
-                    NanoVDBFastAccessor nvdbAcc = default;
                     nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
                 }
                 else
                 {
                     Float u = rng.Uniform<Float>();
                     TraceTransmittanceCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                    SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb);
+                    SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, sr.lambda, ref cb, ref nvdbAcc);
                     if (T_maj[0] == 0)
                         T_ray = new SampledSpectrum(0f);
                     else
@@ -363,14 +374,8 @@ public static partial class Util
             ray = tracer.SpawnTo(pLight);
         }
 
-        if (T_ray)
-        {
-            // FIXME/reconcile: this takes r_l as input while
-            // e.g. VolPathIntegrator::SampleLd() does not...
-            Ld *= T_ray / (sr.r_u * r_u + sr.r_l * r_l).Average();
-
-            SampledSpectrum Lpixel = pixelSampleState.L[sr.pixelIndex];
-            pixelSampleState.L[sr.pixelIndex] = Lpixel + Ld;
-        }
+        if (!T_ray)
+            return default;
+        return sr.Ld * (T_ray / (sr.r_u * r_u + sr.r_l * r_l).Average());
     }
 }

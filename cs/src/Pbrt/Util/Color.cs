@@ -319,8 +319,12 @@ public sealed class RGBToSpectrumTable
 
         // Handle uniform _rgb_ values
         if (rgb.r == rgb.g && rgb.g == rgb.b)
+        {
+            if (rgb.r == 0 || rgb.r == 1)
+                return new RGBSigmoidPolynomial(0, 0, rgb.r == 0 ? -Infinity : Infinity);
             return new RGBSigmoidPolynomial(0, 0,
                                             (rgb.r - .5f) / FMath.Sqrt(rgb.r * (1 - rgb.r)));
+        }
 
         // Find maximum component and compute remapped component values without modulo
         int maxc;
@@ -480,7 +484,7 @@ public abstract class ColorEncoding
     public static readonly ColorEncoding Linear = new LinearColorEncoding();
     public static readonly ColorEncoding sRGB = new sRGBColorEncoding();
 
-    private static readonly Dictionary<float, ColorEncoding> cache = [];
+    private static readonly Dictionary<ulong, ColorEncoding> cache = [];
     private static readonly Lock mutex = new();
 
     public static ColorEncoding Get(string name)
@@ -500,11 +504,12 @@ public abstract class ColorEncoding
 
             lock (mutex)
             {
-                if (cache.TryGetValue((float)gamma, out ColorEncoding? enc))
+                ulong key = FloatToBits(gamma);
+                if (cache.TryGetValue(key, out ColorEncoding? enc))
                     return enc;
 
                 enc = new GammaColorEncoding(gamma);
-                cache[(float)gamma] = enc;
+                cache[key] = enc;
                 LOG_VERBOSE($"Added ColorEncoding {name} for gamma {gamma} -> {enc}");
                 return enc;
             }
@@ -700,7 +705,7 @@ public static partial class Util
     {
         Float[] lut = new Float[256];
         for (int i = 0; i < 256; ++i)
-            lut[i] = (Float)(i / 255f);
+            lut[i] = (Float)i / 255;
         return lut;
     }
 

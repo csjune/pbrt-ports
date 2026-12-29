@@ -4,7 +4,7 @@
 //
 // Quantized 128-byte 8-wide AVX2 MBVH8 with inline SoA leaf blocks (Tri8Verts,
 // Tri8Alpha, HotCurve, HotQuad, direct BLAS/TLAS HotInstance, GenericLeaf fallback)
-// in NativeMemory, built via flat unmanaged O(1)-scratch in-place parallel Hoare
+// in NativeMemory, built via flat unmanaged in-place parallel Hoare
 // SAH + LPT task scheduling and 3-pass lock-free parallel collapse.
 
 #if !PBRT_FLOAT_AS_DOUBLE
@@ -14,6 +14,7 @@ using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using static Pbrt.MBVH8Tree;
 
 namespace Pbrt;
 
@@ -178,20 +179,42 @@ internal sealed class BVHBatchInput
     public readonly List<Primitive> GenericPrimitives = [];
     private Dictionary<CurveStyleKey, int>? curveStyleMap;
 
+    // Keep one index per source in declaration order, including batches
+    // that expand to multiple primitives. A type-sorted build changes
+    // equal-distance hits before the first partition even runs.
+    internal readonly List<uint> Sources = [];
+    private int nextDeferred;
     public long TotalPrimitives { get; private set; }
+
+    private static uint Source(byte kind, int index)
+    {
+        CHECK_LE((uint)index, SOURCE_MASK);
+        return ((uint)kind << 29) | (uint)index;
+    }
+
+    // Displacement jobs finish in their original order, after ordinary
+    // geometry. Leave a slot in the sequence while the mesh is generated.
+    public void ReserveDisplacedMesh() => Sources.Add(uint.MaxValue);
 
     public void AddTriMesh(TriangleMesh mesh, Material? material, Light?[]? areaLights,
                            in MediumInterface mediumInterface, bool hasMediumInterface,
-                           FloatTexture? alpha, int[]? triSubset = null)
+                           FloatTexture? alpha, int[]? triSubset = null, bool deferred = false)
     {
         TriMeshBatch b = new(mesh, material, areaLights, in mediumInterface, hasMediumInterface, alpha, triSubset);
         int count = b.Count;
         if (count <= 0)
             return;
-        if (alpha == null)
-            OpaqueTriBatches.Add(b);
+        List<TriMeshBatch> dest = alpha == null ? OpaqueTriBatches : AlphaTriBatches;
+        uint source = Source(alpha == null ? KIND_TRI : KIND_TRI_ALPHA, dest.Count);
+        if (deferred)
+        {
+            while (Sources[nextDeferred] != uint.MaxValue)
+                ++nextDeferred;
+            Sources[nextDeferred++] = source;
+        }
         else
-            AlphaTriBatches.Add(b);
+            Sources.Add(source);
+        dest.Add(b);
         TotalPrimitives += count;
     }
 
@@ -203,6 +226,7 @@ internal sealed class BVHBatchInput
         int count = b.Count;
         if (count <= 0)
             return;
+        Sources.Add(Source(KIND_QUAD, QuadBatches.Count));
         QuadBatches.Add(b);
         TotalPrimitives += count;
     }
@@ -224,8 +248,10 @@ internal sealed class BVHBatchInput
 
     public void AddCurveParents(ReadOnlySpan<CurveParentSegment> parents, int depth)
     {
+        for (int i = 0; i < parents.Length; ++i)
+            Sources.Add(Source(KIND_CURVE, CurveParents.Count + i));
         CurveParents.AddRange(parents);
-        TotalPrimitives += parents.Length * (1 << depth);
+        TotalPrimitives += (long)parents.Length * (1 << depth);
     }
 
     public void AddCurveParent(Point3f cp0, Point3f cp1, Point3f cp2, Point3f cp3,
@@ -239,26 +265,49 @@ internal sealed class BVHBatchInput
             SplitDepth = splitDepth, StyleIdx = styleIdx,
             ExplicitUMin = explicitUMin, ExplicitUMax = explicitUMax
         };
+        Sources.Add(Source(KIND_CURVE, CurveParents.Count));
         CurveParents.Add(seg);
         TotalPrimitives += seg.SubCount();
     }
 
     public void AddInstance(MBVH8Tree childTree, StaticInstanceTransform renderFromPrimitive, Bounds3f worldBounds)
     {
+        Sources.Add(Source(KIND_INSTANCE, Instances.Count));
         Instances.Add(new HotInstanceEntry(childTree, renderFromPrimitive, worldBounds));
         TotalPrimitives += 1;
     }
 
     public void AddGeneric(Primitive prim)
     {
+        Sources.Add(Source(KIND_GENERIC, GenericPrimitives.Count));
         GenericPrimitives.Add(prim);
         TotalPrimitives += 1;
     }
 
     public void MergeFrom(BVHBatchInput other)
     {
-        if (other.TotalPrimitives == 0)
+        if (other.Sources.Count == 0)
             return;
+        Sources.EnsureCapacity(Sources.Count + other.Sources.Count);
+        foreach (uint source in other.Sources)
+        {
+            if (source == uint.MaxValue)
+            {
+                ReserveDisplacedMesh();
+                continue;
+            }
+            byte kind = (byte)(source >> 29);
+            int offset = kind switch
+            {
+                KIND_TRI => OpaqueTriBatches.Count,
+                KIND_TRI_ALPHA => AlphaTriBatches.Count,
+                KIND_QUAD => QuadBatches.Count,
+                KIND_CURVE => CurveParents.Count,
+                KIND_INSTANCE => Instances.Count,
+                _ => GenericPrimitives.Count
+            };
+            Sources.Add(Source(kind, offset + (int)(source & SOURCE_MASK)));
+        }
         OpaqueTriBatches.AddRange(other.OpaqueTriBatches);
         AlphaTriBatches.AddRange(other.AlphaTriBatches);
         QuadBatches.AddRange(other.QuadBatches);
@@ -303,6 +352,9 @@ internal sealed class BVHBatchInput
 
     public void Clear()
     {
+        Sources.Clear();
+        Sources.TrimExcess();
+        nextDeferred = 0;
         OpaqueTriBatches.Clear();
         OpaqueTriBatches.TrimExcess();
         AlphaTriBatches.Clear();
@@ -319,43 +371,6 @@ internal sealed class BVHBatchInput
         GenericPrimitives.TrimExcess();
         curveStyleMap = null;
         TotalPrimitives = 0;
-    }
-
-    private readonly struct TriGroupKey(TriangleMesh mesh, Material? mat, MediumInterface mi,
-                                        bool hasMi, FloatTexture? alpha) : IEquatable<TriGroupKey>
-    {
-        public readonly TriangleMesh Mesh = mesh;
-        public readonly Material? Mat = mat;
-        public readonly MediumInterface Mi = mi;
-        public readonly bool HasMi = hasMi;
-        public readonly FloatTexture? Alpha = alpha;
-
-        public bool Equals(TriGroupKey o) =>
-            ReferenceEquals(Mesh, o.Mesh) && ReferenceEquals(Mat, o.Mat) &&
-            HasMi == o.HasMi && ReferenceEquals(Mi.inside, o.Mi.inside) && ReferenceEquals(Mi.outside, o.Mi.outside) &&
-            ReferenceEquals(Alpha, o.Alpha);
-
-        public override bool Equals(object? obj) => obj is TriGroupKey o && Equals(o);
-        public override int GetHashCode() =>
-            HashCode.Combine(RuntimeHelpers.GetHashCode(Mesh), RuntimeHelpers.GetHashCode(Mat),
-                             HasMi, RuntimeHelpers.GetHashCode(Alpha));
-    }
-
-    private readonly struct QuadGroupKey(BilinearPatchMesh mesh, Material? mat, MediumInterface mi,
-                                         bool hasMi) : IEquatable<QuadGroupKey>
-    {
-        public readonly BilinearPatchMesh Mesh = mesh;
-        public readonly Material? Mat = mat;
-        public readonly MediumInterface Mi = mi;
-        public readonly bool HasMi = hasMi;
-
-        public bool Equals(QuadGroupKey o) =>
-            ReferenceEquals(Mesh, o.Mesh) && ReferenceEquals(Mat, o.Mat) &&
-            HasMi == o.HasMi && ReferenceEquals(Mi.inside, o.Mi.inside) && ReferenceEquals(Mi.outside, o.Mi.outside);
-
-        public override bool Equals(object? obj) => obj is QuadGroupKey o && Equals(o);
-        public override int GetHashCode() =>
-            HashCode.Combine(RuntimeHelpers.GetHashCode(Mesh), RuntimeHelpers.GetHashCode(Mat), HasMi);
     }
 
     private readonly struct CurveStyleKey(CurveType type, bool rev, Transform xf, Material? mat,
@@ -377,148 +392,96 @@ internal sealed class BVHBatchInput
             HashCode.Combine((int)Type, Rev, RuntimeHelpers.GetHashCode(Xf), RuntimeHelpers.GetHashCode(Mat), HasMi);
     }
 
-    private sealed class TriGroupAcc
-    {
-        public readonly List<int> Indices = [];
-        public List<Light?>? Lights;
-    }
-
-    private sealed class QuadGroupAcc
-    {
-        public readonly List<int> Indices = [];
-        public List<Light?>? Lights;
-    }
-
-    // Converts a flat IReadOnlyList<Primitive> (e.g. from unit tests or non-batch callers)
-    // into compact batches so new BVHAggregate(prims) also runs on the full AVX2 MBVH8 fast path.
+    // Coalesce adjacent primitives only. Interning the same material/mesh
+    // across intervening primitives would reorder mixed and masked leaves.
     public static BVHBatchInput FromPrimitives(IReadOnlyList<Primitive> prims)
     {
         BVHBatchInput batch = new();
-        int n = prims.Count;
-        if (n == 0)
-            return batch;
-
-        Dictionary<TriGroupKey, TriGroupAcc>? triGroups = null;
-        Dictionary<QuadGroupKey, QuadGroupAcc>? quadGroups = null;
-        Dictionary<CurveStyleKey, int>? curveStyleMap = null;
-
-        for (int i = 0; i < n; ++i)
+        List<int> indices = [];
+        List<Light?>? lights = null;
+        for (int i = 0; i < prims.Count; )
         {
-            Primitive p = prims[i];
-            if (p is SimplePrimitive sp)
+            Primitive p = prims[i++];
+            Shape? shape = GetShape(p, out Material? mat, out MediumInterface mi,
+                                    out FloatTexture? alpha, out Light? area);
+            bool hasMi = mi.IsMediumTransition();
+            if (shape is Triangle || (shape is BilinearPatch && alpha == null))
             {
-                Shape sh = sp.Shape;
-                if (sh is Triangle tri)
+                indices.Clear();
+                lights = null;
+                Shape current = shape;
+                while (true)
                 {
-                    triGroups ??= new();
-                    TriGroupKey key = new(tri.Mesh, sp.Material, default, false, null);
-                    if (!triGroups.TryGetValue(key, out TriGroupAcc? acc))
+                    if (area != null && lights == null)
                     {
-                        acc = new TriGroupAcc();
-                        triGroups[key] = acc;
+                        lights = new List<Light?>(indices.Count + 1);
+                        for (int k = 0; k < indices.Count; ++k)
+                            lights.Add(null);
                     }
-                    acc.Indices.Add(tri.TriIndex);
-                    if (acc.Lights != null)
-                        acc.Lights.Add(null);
-                    continue;
+                    indices.Add(current is Triangle tri ? tri.TriIndex : ((BilinearPatch)current).BlpIndex);
+                    lights?.Add(area);
+                    if (i == prims.Count)
+                        break;
+                    Shape? next = GetShape(prims[i], out Material? nextMat, out MediumInterface nextMi,
+                                           out FloatTexture? nextAlpha, out area);
+                    if (!ReferenceEquals(nextMat, mat) || !ReferenceEquals(nextAlpha, alpha) ||
+                        !ReferenceEquals(nextMi.inside, mi.inside) || !ReferenceEquals(nextMi.outside, mi.outside))
+                        break;
+                    if (shape is Triangle t)
+                    {
+                        if (next is not Triangle t2 || !ReferenceEquals(t.Mesh, t2.Mesh))
+                            break;
+                    }
+                    else if (next is not BilinearPatch q || !ReferenceEquals(((BilinearPatch)shape).Mesh, q.Mesh))
+                        break;
+                    ++i;
+                    current = next;
                 }
-                if (sh is BilinearPatch blp)
+                if (shape is Triangle t0)
+                    batch.AddTriMesh(t0.Mesh, mat, lights?.ToArray(), mi, hasMi, alpha,
+                        IsFullIdentityRange(indices, t0.Mesh.nTriangles) ? null : indices.ToArray());
+                else
                 {
-                    quadGroups ??= new();
-                    QuadGroupKey key = new(blp.Mesh, sp.Material, default, false);
-                    if (!quadGroups.TryGetValue(key, out QuadGroupAcc? acc))
-                    {
-                        acc = new QuadGroupAcc();
-                        quadGroups[key] = acc;
-                    }
-                    acc.Indices.Add(blp.BlpIndex);
-                    if (acc.Lights != null)
-                        acc.Lights.Add(null);
-                    continue;
+                    BilinearPatchMesh mesh = ((BilinearPatch)shape).Mesh;
+                    batch.AddQuadMesh(mesh, mat, lights?.ToArray(), mi, hasMi,
+                        IsFullIdentityRange(indices, mesh.nPatches) ? null : indices.ToArray());
                 }
-                if (sh is Curve curve && TryAddHotCurve(batch, curve, sp.Material, default, false, ref curveStyleMap))
-                    continue;
             }
-            else if (p is GeometricPrimitive gp)
+            else if (shape is Curve curve && curve.Common.type != CurveType.Ribbon && alpha == null && area == null)
             {
-                Shape sh = gp.Shape;
-                MediumInterface mi = gp.MediumInterface;
-                bool hasMi = mi.IsMediumTransition();
-                if (sh is Triangle tri)
-                {
-                    triGroups ??= new();
-                    TriGroupKey key = new(tri.Mesh, gp.Material, mi, hasMi, gp.Alpha);
-                    if (!triGroups.TryGetValue(key, out TriGroupAcc? acc))
-                    {
-                        acc = new TriGroupAcc();
-                        triGroups[key] = acc;
-                    }
-                    if (gp.AreaLight != null && acc.Lights == null)
-                    {
-                        acc.Lights = new List<Light?>(acc.Indices.Count + 1);
-                        for (int k = 0; k < acc.Indices.Count; ++k)
-                            acc.Lights.Add(null);
-                    }
-                    acc.Indices.Add(tri.TriIndex);
-                    if (acc.Lights != null)
-                        acc.Lights.Add(gp.AreaLight);
-                    continue;
-                }
-                if (sh is BilinearPatch blp && gp.Alpha == null)
-                {
-                    quadGroups ??= new();
-                    QuadGroupKey key = new(blp.Mesh, gp.Material, mi, hasMi);
-                    if (!quadGroups.TryGetValue(key, out QuadGroupAcc? acc))
-                    {
-                        acc = new QuadGroupAcc();
-                        quadGroups[key] = acc;
-                    }
-                    if (gp.AreaLight != null && acc.Lights == null)
-                    {
-                        acc.Lights = new List<Light?>(acc.Indices.Count + 1);
-                        for (int k = 0; k < acc.Indices.Count; ++k)
-                            acc.Lights.Add(null);
-                    }
-                    acc.Indices.Add(blp.BlpIndex);
-                    if (acc.Lights != null)
-                        acc.Lights.Add(gp.AreaLight);
-                    continue;
-                }
-                if (sh is Curve curve && gp.Alpha == null && gp.AreaLight == null &&
-                    TryAddHotCurve(batch, curve, gp.Material, mi, hasMi, ref curveStyleMap))
-                    continue;
+                CurveCommon common = curve.Common;
+                int style = batch.AddCurveStyle(common.type, common.reverseOrientation, common.renderFromObject,
+                                                 mat, mi, hasMi);
+                batch.AddCurveParent(common.cpObj[0], common.cpObj[1], common.cpObj[2], common.cpObj[3],
+                                     common.width[0], common.width[1], -1, style, curve.UMin, curve.UMax);
             }
             else if (p is TransformedPrimitive tp &&
                      tp.InnerPrimitive is BVHAggregate childBvh &&
                      childBvh.MBVH is { IsEmpty: false } childTree)
-            {
                 batch.AddInstance(childTree, new StaticInstanceTransform(tp.RenderFromPrimitive), tp.Bounds());
-                continue;
-            }
-
-            batch.AddGeneric(p);
+            else
+                batch.AddGeneric(p);
         }
-
-        if (triGroups != null)
-        {
-            foreach (var (key, acc) in triGroups)
-            {
-                int[]? subset = IsFullIdentityRange(acc.Indices, key.Mesh.nTriangles) ? null : acc.Indices.ToArray();
-                Light?[]? lights = acc.Lights != null ? acc.Lights.ToArray() : null;
-                batch.AddTriMesh(key.Mesh, key.Mat, lights, in key.Mi, key.HasMi, key.Alpha, subset);
-            }
-        }
-        if (quadGroups != null)
-        {
-            foreach (var (key, acc) in quadGroups)
-            {
-                int[]? subset = IsFullIdentityRange(acc.Indices, key.Mesh.nPatches) ? null : acc.Indices.ToArray();
-                Light?[]? lights = acc.Lights != null ? acc.Lights.ToArray() : null;
-                batch.AddQuadMesh(key.Mesh, key.Mat, lights, in key.Mi, key.HasMi, subset);
-            }
-        }
-
         return batch;
+    }
+
+    private static Shape? GetShape(Primitive p, out Material? material, out MediumInterface mi,
+                                   out FloatTexture? alpha, out Light? light)
+    {
+        if (p is GeometricPrimitive gp)
+        {
+            material = gp.Material;
+            mi = gp.MediumInterface;
+            alpha = gp.Alpha;
+            light = gp.AreaLight;
+            return gp.Shape;
+        }
+        SimplePrimitive? sp = p as SimplePrimitive;
+        material = sp?.Material;
+        mi = default;
+        alpha = null;
+        light = null;
+        return sp?.Shape;
     }
 
     private static bool IsFullIdentityRange(List<int> indices, int fullCount)
@@ -531,39 +494,19 @@ internal sealed class BVHBatchInput
                 return false;
         return true;
     }
-
-    private static bool TryAddHotCurve(BVHBatchInput batch, Curve curve, Material? mat,
-                                       in MediumInterface mi, bool hasMi,
-                                       ref Dictionary<CurveStyleKey, int>? styleMap)
-    {
-        CurveCommon common = curve.Common;
-        if (common.type == CurveType.Ribbon) return false;
-        styleMap ??= new();
-        CurveStyleKey key = new(common.type, common.reverseOrientation, common.renderFromObject, mat, mi, hasMi);
-        if (!styleMap.TryGetValue(key, out int styleIdx))
-        {
-            styleIdx = batch.AddCurveStyle(common.type, common.reverseOrientation, common.renderFromObject,
-                                           mat, in mi, hasMi);
-            styleMap[key] = styleIdx;
-        }
-
-        batch.AddCurveParent(common.cpObj[0], common.cpObj[1], common.cpObj[2], common.cpObj[3],
-                             common.width[0], common.width[1], -1, styleIdx, curve.UMin, curve.UMax);
-        return true;
-    }
 }
 
-internal sealed unsafe class MBVH8Tree : IDisposable
+internal sealed unsafe partial class MBVH8Tree : IDisposable
 {
     // Primitive kinds encoded in top 3 bits of BVHBuildPrim.SourceId / PrimRef.SourceId
-    private const byte KIND_GENERIC = 0;
-    private const byte KIND_TRI = 1;
-    private const byte KIND_TRI_ALPHA = 2;
-    private const byte KIND_CURVE = 3;
-    private const byte KIND_QUAD = 4;
-    private const byte KIND_INSTANCE = 5;
+    internal const byte KIND_GENERIC = 0;
+    internal const byte KIND_TRI = 1;
+    internal const byte KIND_TRI_ALPHA = 2;
+    internal const byte KIND_CURVE = 3;
+    internal const byte KIND_QUAD = 4;
+    internal const byte KIND_INSTANCE = 5;
 
-    private const uint SOURCE_MASK = 0x1FFFFFFFu;
+    internal const uint SOURCE_MASK = 0x1FFFFFFFu;
 
     // MBVH8Node ChildType tags (low 4 bits); high 4 bits encode inline primitive count when applicable
     private const byte TAG_EMPTY = 0;
@@ -607,7 +550,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public static float CentroidAxis(BVHBuildPrim* bp, nint dim)
         {
             float* f = (float*)bp;
-            return 0.5f * (f[dim] + f[dim + 4]);
+            return 0.5f * f[dim] + 0.5f * f[dim + 4];
         }
     }
 
@@ -648,7 +591,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public fixed int Child[8];
         public fixed byte ChildType[8];
         public byte ValidMask;
-        private fixed byte _pad[15];
+        public fixed byte Ranks[12]; // four 24-bit permutations (other octants reverse them)
     }
 
     // 288-byte (9 × 32B AVX2 vectors, 64B-aligned array) SoA 8-triangle vertex block
@@ -673,9 +616,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int ElemIndex;
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 12)]
     private struct Tri8MultiLeaf
     {
+        public Bounds3f Bounds;
         public int FirstBlock;
         public int NumBlocks;
         public int LastBlockCount;
@@ -709,9 +652,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         private int _pad;
     }
 
-    [StructLayout(LayoutKind.Sequential, Size = 8)]
     private struct HotRangeLeaf
     {
+        public Bounds3f Bounds;
         public int First;
         public int Count;
     }
@@ -784,7 +727,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int Left;  // >= 0: left TopNode idx; < 0: -(taskIdx + 1) pointing to taskTrees[taskIdx]
         public int Right; // right TopNode idx when Left >= 0
         public int SubtreePrims;
-        public byte NodeKind;
+        public byte NodeKind, Axis;
         public bool IsCollapseLeaf;
     }
 
@@ -848,6 +791,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     private struct TopSpec
     {
+        public ChildOrder Order;
         public int MyNodeIdx;
         public int NChildren;
         public NodeRef C0, C1, C2, C3, C4, C5, C6, C7;
@@ -900,8 +844,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int Kx, Ky, Kz;
     }
 
-    // Reserve a full fan-out once per branching node. The closest-hit sort
-    // temporarily pushes all eight, including the next child to visit.
+    // Reserve a full fan-out once per branching node.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Span<T> ReserveChildren<T>(Span<T> stack, int count) where T : unmanaged =>
         count <= stack.Length - 8 ? stack : Grow(stack, count);
@@ -958,6 +901,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     private Tri8Verts* tri8Verts;
     private uint* tri8BlockMetaBase;
+    private uint* tri8Trees;
+    private uint* tri8AlphaTrees;
     private uint* tri8TriIndices;     // used when triMetaMode == 0 (single batch, full 32-bit elemIdx) or 1 (<=16 batches, 4+28 bit)
     private TriHitMeta* tri8HitMeta;  // used when triMetaMode == 2 (>16 batches)
     private Tri8MultiLeaf* tri8MultiLeaves;
@@ -1023,6 +968,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         FreeAligned(ref mbvhNodes);
         FreeAligned(ref tri8Verts);
         FreeAligned(ref tri8BlockMetaBase);
+        FreeAligned(ref tri8Trees);
+        FreeAligned(ref tri8AlphaTrees);
         FreeAligned(ref tri8TriIndices);
         FreeAligned(ref tri8HitMeta);
         FreeAligned(ref tri8MultiLeaves);
@@ -1111,58 +1058,27 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             triMetaMode = 2;
         }
 
-        // Build source-span prefix table for parallel lock-free primitive bounds initialization
-        List<SourceSpan> spanList = new(
-            opaqueTriBatches.Length + alphaTriBatches.Length + quadBatches.Length +
-            batch.CurveParents.Count + (instances.Length > 0 ? 1 : 0) + (genericPrimitives.Length > 0 ? 1 : 0));
-
+        // The prefix table indexes the original primitive sequence, not
+        // the order of the separate compact storage arrays.
+        CurveParentSegment[] curveParentSegs = batch.CurveParents.ToArray();
+        SourceSpan[] spans = new SourceSpan[batch.Sources.Count];
         long totalPrimsLong = 0;
-        for (int i = 0; i < opaqueTriBatches.Length; ++i)
+        for (int i = 0; i < spans.Length; ++i)
         {
-            int c = opaqueTriBatches[i].Count;
-            if (c > 0)
+            uint source = batch.Sources[i];
+            byte kind = (byte)(source >> 29);
+            int index = (int)(source & SOURCE_MASK);
+            int count = kind switch
             {
-                spanList.Add(new SourceSpan { Kind = KIND_TRI, SrcIdx = i, BaseOffset = (int)totalPrimsLong, Count = c });
-                totalPrimsLong += c;
-            }
-        }
-        for (int i = 0; i < alphaTriBatches.Length; ++i)
-        {
-            int c = alphaTriBatches[i].Count;
-            if (c > 0)
-            {
-                spanList.Add(new SourceSpan { Kind = KIND_TRI_ALPHA, SrcIdx = i, BaseOffset = (int)totalPrimsLong, Count = c });
-                totalPrimsLong += c;
-            }
-        }
-        for (int i = 0; i < quadBatches.Length; ++i)
-        {
-            int c = quadBatches[i].Count;
-            if (c > 0)
-            {
-                spanList.Add(new SourceSpan { Kind = KIND_QUAD, SrcIdx = i, BaseOffset = (int)totalPrimsLong, Count = c });
-                totalPrimsLong += c;
-            }
-        }
-        CurveParentSegment[] curveParentSegs = batch.CurveParents.Count > 0 ? batch.CurveParents.ToArray() : [];
-        for (int i = 0; i < curveParentSegs.Length; ++i)
-        {
-            int c = curveParentSegs[i].SubCount();
-            if (c > 0)
-            {
-                spanList.Add(new SourceSpan { Kind = KIND_CURVE, SrcIdx = i, BaseOffset = (int)totalPrimsLong, Count = c });
-                totalPrimsLong += c;
-            }
-        }
-        if (instances.Length > 0)
-        {
-            spanList.Add(new SourceSpan { Kind = KIND_INSTANCE, SrcIdx = 0, BaseOffset = (int)totalPrimsLong, Count = instances.Length });
-            totalPrimsLong += instances.Length;
-        }
-        if (genericPrimitives.Length > 0)
-        {
-            spanList.Add(new SourceSpan { Kind = KIND_GENERIC, SrcIdx = 0, BaseOffset = (int)totalPrimsLong, Count = genericPrimitives.Length });
-            totalPrimsLong += genericPrimitives.Length;
+                KIND_TRI => opaqueTriBatches[index].Count,
+                KIND_TRI_ALPHA => alphaTriBatches[index].Count,
+                KIND_QUAD => quadBatches[index].Count,
+                KIND_CURVE => curveParentSegs[index].SubCount(),
+                KIND_INSTANCE or KIND_GENERIC => 1,
+                _ => throw new InvalidOperationException("Unresolved BVH source")
+            };
+            spans[i] = new SourceSpan { Kind = kind, SrcIdx = index, BaseOffset = checked((int)totalPrimsLong), Count = count };
+            totalPrimsLong += count;
         }
 
         // Release batch lists immediately before allocating large NativeMemory BVH buffers
@@ -1190,7 +1106,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                               curveParentSegs.Length == 0 && instances.Length == 0 && genericPrimitives.Length == 0;
         // SAH determines the order of equal-distance hits before Tri8 packing.
         int sahLeafMax = Math.Max(1, maxPrimsInNode);
-        int leafStopThreshold = splitMethod == BVHAggregate.SplitMethod.SAH ? 1 : sahLeafMax;
+        int leafStopThreshold = splitMethod == BVHAggregate.SplitMethod.HLBVH ? sahLeafMax : 1;
 
         BVHBuildPrim* bprims = null;
         PrimRef* ordered = null;
@@ -1200,15 +1116,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         {
             // ---- Step 1: Parallel Bounds Initialization into Flat Unmanaged BVHBuildPrim[] ----
             bprims = AllocAligned<BVHBuildPrim>(totalPrims);
-            SourceSpan[]? spans = spanList.ToArray();
-            spanList.Clear();
-            spanList.TrimExcess();
             SimdBounds rootSimdBounds, rootCentBounds;
             InitBuildPrims(bprims, totalPrims, spans, curveParentSegs, nThreads, out rootSimdBounds, out rootCentBounds);
-            spans = null;
+            spans = [];
             RootBounds = rootSimdBounds.ToBounds3f();
 
-            // ---- Step 2: Binary BVH Construction (O(1)-Scratch In-Place Parallel Hoare SAH / HLBVH / Middle / EqualCounts) ----
+            // ---- Step 2: Binary BVH Construction (In-Place Parallel Hoare SAH / HLBVH / Middle / EqualCounts) ----
             ordered = AllocAligned<PrimRef>(totalPrims);
             TopNode[] topNodes = [];
             NodeRef rootRef;
@@ -1221,7 +1134,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             }
             else if (splitMethod == BVHAggregate.SplitMethod.SAH && totalPrims >= 8192 && nThreads > 1)
             {
-                // O(1)-scratch in-place parallel Hoare top-split (zero full-size scratch buffer or copy-back)
+                // Parallel Hoare top split using one bit per primitive
                 List<TopNode> topNodeList = new(256);
                 List<TaskSpec> taskList = new(128);
                 int maxTopDepth = nThreads >= 24 ? 8 : 6;
@@ -1394,6 +1307,11 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             int elemStart = pos - sp.BaseOffset;
             int elemEnd = segEnd - sp.BaseOffset;
             uint sourceId = ((uint)sp.Kind << 29) | (uint)sp.SrcIdx;
+            if (sp.Kind is KIND_INSTANCE or KIND_GENERIC)
+            {
+                elemStart += sp.SrcIdx;
+                elemEnd += sp.SrcIdx;
+            }
 
             switch (sp.Kind)
             {
@@ -1426,7 +1344,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                             Vector128<float> vMin = Vector128.Create(minX, minY, minZ, 0f);
                             Vector128<float> vMax = Vector128.Create(maxX, maxY, maxZ, 0f);
                             lb.UnionBox(vMin, vMax);
-                            lcb.UnionPoint((vMin + vMax) * vHalf);
+                            lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                         }
                     }
                     break;
@@ -1460,7 +1378,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                             Vector128<float> vMin = Vector128.Create(minX, minY, minZ, 0f);
                             Vector128<float> vMax = Vector128.Create(maxX, maxY, maxZ, 0f);
                             lb.UnionBox(vMin, vMax);
-                            lcb.UnionPoint((vMin + vMax) * vHalf);
+                            lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                         }
                     }
                     break;
@@ -1488,7 +1406,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         Vector128<float> vMin = Vector128.Create(b.pMin.x, b.pMin.y, b.pMin.z, 0f);
                         Vector128<float> vMax = Vector128.Create(b.pMax.x, b.pMax.y, b.pMax.z, 0f);
                         lb.UnionBox(vMin, vMax);
-                        lcb.UnionPoint((vMin + vMax) * vHalf);
+                        lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                     }
                     break;
                 }
@@ -1503,7 +1421,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         Vector128<float> vMin = Vector128.Create(b.pMin.x, b.pMin.y, b.pMin.z, 0f);
                         Vector128<float> vMax = Vector128.Create(b.pMax.x, b.pMax.y, b.pMax.z, 0f);
                         lb.UnionBox(vMin, vMax);
-                        lcb.UnionPoint((vMin + vMax) * vHalf);
+                        lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                     }
                     break;
                 }
@@ -1518,7 +1436,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         Vector128<float> vMin = Vector128.Create(b.pMin.x, b.pMin.y, b.pMin.z, 0f);
                         Vector128<float> vMax = Vector128.Create(b.pMax.x, b.pMax.y, b.pMax.z, 0f);
                         lb.UnionBox(vMin, vMax);
-                        lcb.UnionPoint((vMin + vMax) * vHalf);
+                        lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                     }
                     break;
                 }
@@ -1559,26 +1477,22 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
     }
 
-    // ---- Step 2a: O(1)-Scratch In-Place Parallel Hoare Top-Split ----
+    // ---- Step 2a: In-Place Parallel Hoare Top-Split ----
 
     private const int NBuckets = 12;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ComputeBucket(float cx, float cMin, float scale)
+    private static int ComputeBucket(float cx, float cMin, float extent)
     {
-        int b = (int)((cx - cMin) * scale);
-        if (b < 0) b = 0;
-        else if (b >= NBuckets) b = NBuckets - 1;
-        return b;
+        // Keep the reference division before multiplying by the bucket
+        // count. Precomputing the reciprocal can move a boundary centroid.
+        int b = (int)(NBuckets * ((cx - cMin) / extent));
+        return Math.Clamp(b, 0, NBuckets - 1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsLeftBucket(BVHBuildPrim* bp, nint axis, float cMin, float scale, float splitLimit)
-    {
-        float* f = (float*)bp;
-        float cx = 0.5f * (f[axis] + f[axis + 4]);
-        return (cx - cMin) * scale < splitLimit;
-    }
+    private static bool IsLeftBucket(BVHBuildPrim* bp, nint axis, float cMin, float extent, int splitLimit) =>
+        ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, extent) < splitLimit;
 
     private struct TopWorkItem
     {
@@ -1607,33 +1521,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public SimdBounds RightCentBounds;
     }
 
-    private struct SwapRange
-    {
-        public int Start;
-        public int Len;
-    }
-
-    private struct SwapJob
-    {
-        public int A;
-        public int B;
-        public int Len;
-    }
-
     private sealed class ParallelSplitScratch
     {
         public const int MaxBinChunks = 64;
-        public const int MaxHoareChunks = 128;
-        public const int MaxSwapJobs = 384;
-
         public readonly int[][] BinCounts;
         public readonly SimdBounds[][] BinBounds;
-        public readonly int[] ChunkStarts = new int[MaxHoareChunks + 1];
-        public readonly int[] ChunkLeftCounts = new int[MaxHoareChunks];
-        public readonly ChunkPartOut[] ChunkPartBounds = new ChunkPartOut[MaxHoareChunks];
-        public readonly SwapRange[] MisR = new SwapRange[MaxHoareChunks];
-        public readonly SwapRange[] MisL = new SwapRange[MaxHoareChunks];
-        public readonly SwapJob[] SwapJobs = new SwapJob[MaxSwapJobs];
+        public readonly int[] PrefixLeft = new int[MaxBinChunks + 1];
+        public readonly ChunkPartOut[] ChunkPartBounds = new ChunkPartOut[MaxBinChunks];
+        public ulong[] LeftMask = [];
 
         public ParallelSplitScratch()
         {
@@ -1708,7 +1603,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 float cMin = item.CentroidBounds.Min.GetElement(dim);
                 float cMax = item.CentroidBounds.Max.GetElement(dim);
                 float extent = cMax - cMin;
-                if (!(extent > 0f))
+                if (!(extent > 0f) || item.Bounds.SurfaceArea() == 0)
                     continue;
 
                 if (item.Count >= largeThreshold && nThreads > 1)
@@ -1787,6 +1682,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 TopNode parent = topNodes[item.TopNodeIdx];
                 parent.Left = leftIdx;
                 parent.Right = rightIdx;
+                parent.Axis = (byte)item.CentroidBounds.MaximumExtent();
                 topNodes[item.TopNodeIdx] = parent;
 
                 nextLevel.Add(new TopWorkItem
@@ -1842,7 +1738,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         float cMin = item.CentroidBounds.Min.GetElement(dim);
         float cMax = item.CentroidBounds.Max.GetElement(dim);
         float extent = cMax - cMin;
-        if (extent > 0f &&
+        if (extent > 0f && item.Bounds.SurfaceArea() != 0 &&
             TrySerialInPlaceSAHSplit(bprims, item.Start, item.Count, dim, cMin, extent,
                                      out int leftCount,
                                      out SimdBounds leftB, out SimdBounds leftCB,
@@ -1907,7 +1803,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int HoarePartitionRangeWithBounds(
         BVHBuildPrim* bprims, int rangeStart, int rangeEnd,
-        nint axis, float cMin, float scale, float splitLimit,
+        nint axis, float cMin, float extent, int splitLimit,
         out SimdBounds outLB, out SimdBounds outLCB,
         out SimdBounds outRB, out SimdBounds outRCB)
     {
@@ -1922,24 +1818,24 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             while (i < j)
             {
                 BVHBuildPrim* bp = bprims + i;
-                if (!IsLeftBucket(bp, axis, cMin, scale, splitLimit))
+                if (!IsLeftBucket(bp, axis, cMin, extent, splitLimit))
                     break;
                 Vector128<float> vMin = Vector128.Load(&bp->MinX);
                 Vector128<float> vMax = Vector128.Load(&bp->MaxX);
                 lb.UnionBox(vMin, vMax);
-                lcb.UnionPoint((vMin + vMax) * vHalf);
+                lcb.UnionPoint(vMin * vHalf + vMax * vHalf);
                 ++i;
             }
             while (i < j)
             {
                 BVHBuildPrim* bp = bprims + (j - 1);
-                if (IsLeftBucket(bp, axis, cMin, scale, splitLimit))
+                if (IsLeftBucket(bp, axis, cMin, extent, splitLimit))
                     break;
                 --j;
                 Vector128<float> vMin = Vector128.Load(&bp->MinX);
                 Vector128<float> vMax = Vector128.Load(&bp->MaxX);
                 rb.UnionBox(vMin, vMax);
-                rcb.UnionPoint((vMin + vMax) * vHalf);
+                rcb.UnionPoint(vMin * vHalf + vMax * vHalf);
             }
             if (i >= j)
                 break;
@@ -1955,9 +1851,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Vector128.Store(iMin, &pj->MinX);
             Vector128.Store(iMax, &pj->MaxX);
             lb.UnionBox(jMin, jMax);
-            lcb.UnionPoint((jMin + jMax) * vHalf);
+            lcb.UnionPoint(jMin * vHalf + jMax * vHalf);
             rb.UnionBox(iMin, iMax);
-            rcb.UnionPoint((iMin + iMax) * vHalf);
+            rcb.UnionPoint(iMin * vHalf + iMax * vHalf);
             ++i;
         }
 
@@ -1983,12 +1879,11 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         for (int b = 0; b < NBuckets; ++b)
             bBounds[b] = SimdBounds.Empty;
 
-        float scale = NBuckets / extent;
         nint axis = dim;
         for (nint i = start, e = (nint)start + count; i < e; ++i)
         {
             BVHBuildPrim* bp = bprims + i;
-            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
+            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, extent);
             bCounts[b]++;
             bBounds[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
         }
@@ -2001,9 +1896,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             return false;
         }
 
-        float splitLimit = bestBucket + 1;
+        int splitLimit = bestBucket + 1;
         leftCount = HoarePartitionRangeWithBounds(
-            bprims, start, start + count, axis, cMin, scale, splitLimit,
+            bprims, start, start + count, axis, cMin, extent, splitLimit,
             out leftBounds, out leftCentBounds, out rightBounds, out rightCentBounds);
 
         if (leftCount == 0 || leftCount == count)
@@ -2017,7 +1912,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void BinInPlaceChunk(BVHBuildPrim* bprims, int start, int count, int nChunks, int c,
-                                        int dim, float cMin, float scale, ParallelSplitScratch scratch)
+                                        int dim, float cMin, float extent, ParallelSplitScratch scratch)
     {
         int cStart = start + (int)((long)c * count / nChunks);
         int cEnd = start + (int)((long)(c + 1) * count / nChunks);
@@ -2031,7 +1926,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         for (nint i = cStart; i < cEnd; ++i)
         {
             BVHBuildPrim* bp = bprims + i;
-            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
+            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, extent);
             cnt[b]++;
             bnd[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
         }
@@ -2039,48 +1934,96 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void HoarePartitionChunk(BVHBuildPrim* bprims, int c, nint axis,
-                                            float cMin, float scale, float splitLimit,
-                                            ParallelSplitScratch scratch)
+    private static void MarkPartition(BVHBuildPrim* data, int count, int dim, float min,
+                                      float extent, int splitLimit, ParallelSplitScratch scratch,
+                                      int firstWord, int endWord, int chunk)
     {
-        int cStart = scratch.ChunkStarts[c];
-        int cEnd = scratch.ChunkStarts[c + 1];
-        scratch.ChunkLeftCounts[c] = HoarePartitionRangeWithBounds(
-            bprims, cStart, cEnd, axis, cMin, scale, splitLimit,
-            out SimdBounds lb, out SimdBounds lcb, out SimdBounds rb, out SimdBounds rcb);
-        scratch.ChunkPartBounds[c] = new ChunkPartOut
+        SimdBounds lb = SimdBounds.Empty, lc = SimdBounds.Empty;
+        SimdBounds rb = SimdBounds.Empty, rc = SimdBounds.Empty;
+        Vector128<float> half = Vector128.Create(.5f);
+        int nLeft = 0;
+        for (int w = firstWord; w < endWord; ++w)
         {
-            LeftBounds = lb,
-            LeftCentBounds = lcb,
-            RightBounds = rb,
-            RightCentBounds = rcb
+            ulong word = 0;
+            int first = w * 64, length = Math.Min(64, count - first);
+            for (int i = 0; i < length; ++i)
+            {
+                BVHBuildPrim* bp = data + (first + i);
+                Vector128<float> lo = Vector128.Load(&bp->MinX), hi = Vector128.Load(&bp->MaxX);
+                if (IsLeftBucket(bp, dim, min, extent, splitLimit))
+                {
+                    word |= 1UL << i;
+                    lb.UnionBox(lo, hi);
+                    lc.UnionPoint(lo * half + hi * half);
+                }
+                else
+                {
+                    rb.UnionBox(lo, hi);
+                    rc.UnionPoint(lo * half + hi * half);
+                }
+            }
+            scratch.LeftMask[w] = word;
+            nLeft += BitOperations.PopCount(word);
+        }
+        scratch.PrefixLeft[chunk + 1] = nLeft;
+        scratch.ChunkPartBounds[chunk] = new ChunkPartOut
+        {
+            LeftBounds = lb, LeftCentBounds = lc, RightBounds = rb, RightCentBounds = rc
         };
     }
 
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void SwapBuildPrimRange(BVHBuildPrim* bprims, SwapJob job)
+    private static int ChunkWord(int chunk, int words, int chunks) => (int)((long)words * chunk / chunks);
+
+    // The serial two-ended scan pairs the first misplaced item on the
+    // left with the last one on the right. Locate the matching suffix by
+    // rank, then scan the immutable masks. Each swap owns both positions.
+    private static void SwapPartition(BVHBuildPrim* data, int middle, int words, int chunks,
+                                      int chunk, ParallelSplitScratch scratch)
     {
-        BVHBuildPrim* pa = bprims + (nint)job.A;
-        BVHBuildPrim* pb = bprims + (nint)job.B;
-        nint len = job.Len;
-        if (Avx.IsSupported)
+        int start = ChunkWord(chunk, words, chunks);
+        int end = ChunkWord(chunk + 1, words, chunks);
+        if (start * 64 >= middle)
+            return;
+        int[] prefix = scratch.PrefixLeft;
+        int rank = start * 64 - prefix[chunk];
+        if (rank >= middle)
+            return;
+        int rightChunk = chunks;
+        while (prefix[rightChunk - 1] >= middle - rank)
+            --rightChunk;
+        int skip = prefix[rightChunk] - (middle - rank);
+        int rw = ChunkWord(rightChunk, words, chunks);
+        ulong[] mask = scratch.LeftMask;
+        ulong right = 0;
+        while (skip > 0)
         {
-            float* fa = (float*)pa;
-            float* fb = (float*)pb;
-            nint nFloats = len * 8;
-            for (nint k = 0; k < nFloats; k += 8)
+            right = mask[--rw];
+            int n = BitOperations.PopCount(right);
+            if (skip >= n)
             {
-                Vector256<float> va = Avx.LoadVector256(fa + k);
-                Vector256<float> vb = Avx.LoadVector256(fb + k);
-                Avx.Store(fa + k, vb);
-                Avx.Store(fb + k, va);
+                skip -= n;
+                right = 0;
+            }
+            else
+            {
+                while (skip-- > 0)
+                    right ^= 1UL << BitOperations.Log2(right);
             }
         }
-        else
+        for (int w = start; w < end; ++w)
         {
-            for (nint k = 0; k < len; ++k)
-                (pa[k], pb[k]) = (pb[k], pa[k]);
+            for (ulong left = ~mask[w]; left != 0; left &= left - 1)
+            {
+                int i = w * 64 + BitOperations.TrailingZeroCount(left);
+                if (i >= middle)
+                    return;
+                while (right == 0)
+                    right = mask[--rw];
+                int bit = BitOperations.Log2(right);
+                int j = rw * 64 + bit;
+                right ^= 1UL << bit;
+                (data[i], data[j]) = (data[j], data[i]);
+            }
         }
     }
 
@@ -2109,7 +2052,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                             out leftCount, out leftBounds, out leftCentBounds,
                                             out rightBounds, out rightCentBounds);
 
-        float scale = NBuckets / extent;
         nint bprimsAddr = (nint)bprims;
 
         // Step A: Parallel 12-bucket SAH binning (O(1) scratch)
@@ -2118,7 +2060,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         {
             BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
             for (long c = s; c < e; ++c)
-                BinInPlaceChunk(bp, start, count, nBinChunks, (int)c, dim, cMin, scale, scratch);
+                BinInPlaceChunk(bp, start, count, nBinChunks, (int)c, dim, cMin, extent, scratch);
         }, chunkSize: 1);
 
         Span<int> totalCounts = stackalloc int[NBuckets];
@@ -2146,126 +2088,30 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             return false;
         }
 
-        // Pass 1: Parallel chunk-local in-place Hoare partition + simultaneous child bounds
-        int nChunks = Math.Clamp(count / 16384, 16, ParallelSplitScratch.MaxHoareChunks);
-        int[] chunkStarts = scratch.ChunkStarts;
-        for (int c = 0; c <= nChunks; ++c)
-            chunkStarts[c] = start + (int)((long)c * count / nChunks);
+        // Chunk-local partitions change the order of equal-distance
+        // faces. Reproduce one global scan, using one bit per primitive.
+        int words = (count - 1) / 64 + 1;
+        if (scratch.LeftMask.Length < words)
+            scratch.LeftMask = GC.AllocateUninitializedArray<ulong>(words);
+        ParallelFor(0, nBinChunks, (long c) =>
+            MarkPartition((BVHBuildPrim*)bprimsAddr + start, count, dim, cMin, extent, bestBucket + 1,
+                          scratch, ChunkWord((int)c, words, nBinChunks),
+                          ChunkWord((int)c + 1, words, nBinChunks), (int)c));
 
-        nint axis = dim;
-        float splitLimit = bestBucket + 1;
-        ParallelFor(0, nChunks, (long s, long e) =>
+        leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
+        for (int c = 0; c < nBinChunks; ++c)
         {
-            BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
-            for (long c = s; c < e; ++c)
-                HoarePartitionChunk(bp, (int)c, axis, cMin, scale, splitLimit, scratch);
-        }, chunkSize: 1);
-
-        // Reduce global left count and child bounds across chunks
-        int[] chunkLeftCounts = scratch.ChunkLeftCounts;
-        ChunkPartOut[] chunkPartBounds = scratch.ChunkPartBounds;
-        int totalLeft = 0;
-        leftBounds = SimdBounds.Empty;
-        leftCentBounds = SimdBounds.Empty;
-        rightBounds = SimdBounds.Empty;
-        rightCentBounds = SimdBounds.Empty;
-        for (int c = 0; c < nChunks; ++c)
-        {
-            totalLeft += chunkLeftCounts[c];
-            ref readonly ChunkPartOut po = ref chunkPartBounds[c];
-            leftBounds.UnionWith(in po.LeftBounds);
-            leftCentBounds.UnionWith(in po.LeftCentBounds);
-            rightBounds.UnionWith(in po.RightBounds);
-            rightCentBounds.UnionWith(in po.RightCentBounds);
+            scratch.PrefixLeft[c + 1] += scratch.PrefixLeft[c];
+            ref readonly ChunkPartOut part = ref scratch.ChunkPartBounds[c];
+            leftBounds.UnionWith(part.LeftBounds);
+            leftCentBounds.UnionWith(part.LeftCentBounds);
+            rightBounds.UnionWith(part.RightBounds);
+            rightCentBounds.UnionWith(part.RightCentBounds);
         }
-
-        leftCount = totalLeft;
-        if (totalLeft == 0 || totalLeft == count)
-        {
-            leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
-            return false;
-        }
-
-        // Collect contiguous misplaced ranges:
-        //   misR: right-classified elements in [start, mid) -> [chunkSplit, min(chunkEnd, mid))
-        //   misL: left-classified elements in [mid, end)    -> [max(chunkStart, mid), chunkSplit)
-        int mid = start + totalLeft;
-        SwapRange[] misR = scratch.MisR;
-        SwapRange[] misL = scratch.MisL;
-        int nMisR = 0, nMisL = 0;
-        int totMis = 0;
-        for (int c = 0; c < nChunks; ++c)
-        {
-            int s = chunkStarts[c];
-            int e = chunkStarts[c + 1];
-            int m = s + chunkLeftCounts[c];
-            if (m < mid)
-            {
-                int rEnd = Math.Min(e, mid);
-                if (rEnd > m)
-                {
-                    int len = rEnd - m;
-                    misR[nMisR++] = new SwapRange { Start = m, Len = len };
-                    totMis += len;
-                }
-            }
-            if (m > mid)
-            {
-                int lStart = Math.Max(s, mid);
-                if (m > lStart)
-                    misL[nMisL++] = new SwapRange { Start = lStart, Len = m - lStart };
-            }
-        }
-
-        if (totMis == 0)
-            return true;
-
-        // Match misplaced ranges into disjoint bounded-size swap jobs (nJobs <= 128 + 128 = 256 < 384)
-        SwapJob[] swapJobs = scratch.SwapJobs;
-        int nJobs = 0;
-        int kMaxJob = Math.Max(4096, (int)(((long)totMis + 127) / 128));
-        int ir = 0, il = 0, rOff = 0, lOff = 0;
-        while (ir < nMisR && il < nMisL)
-        {
-            int rRem = misR[ir].Len - rOff;
-            int lRem = misL[il].Len - lOff;
-            int take = Math.Min(Math.Min(rRem, lRem), kMaxJob);
-            swapJobs[nJobs++] = new SwapJob
-            {
-                A = misR[ir].Start + rOff,
-                B = misL[il].Start + lOff,
-                Len = take
-            };
-            rOff += take;
-            lOff += take;
-            if (rOff == misR[ir].Len)
-            {
-                ++ir;
-                rOff = 0;
-            }
-            if (lOff == misL[il].Len)
-            {
-                ++il;
-                lOff = 0;
-            }
-        }
-        CHECK(ir == nMisR && il == nMisL);
-
-        // Pass 2: Parallel in-place AVX2 32B disjoint range swaps (zero full-size scratch!)
-        if (nJobs == 1)
-        {
-            SwapBuildPrimRange(bprims, swapJobs[0]);
-        }
-        else if (nJobs > 1)
-        {
-            ParallelFor(0, nJobs, (long s, long e) =>
-            {
-                BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
-                for (long j = s; j < e; ++j)
-                    SwapBuildPrimRange(bp, swapJobs[(int)j]);
-            }, chunkSize: 1);
-        }
-
+        leftCount = scratch.PrefixLeft[nBinChunks];
+        CHECK_EQ(leftCount, expectedLeft);
+        ParallelFor(0, nBinChunks, (long c) =>
+            SwapPartition((BVHBuildPrim*)bprimsAddr + start, expectedLeft, words, nBinChunks, (int)c, scratch));
         return true;
     }
 
@@ -2328,6 +2174,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         node->MaxY = bounds.Max.GetElement(1);
         node->MaxZ = bounds.Max.GetElement(2);
         node->RightOrFirst = start;
+        CHECK_LE(count, 0x0FFFFFFF);
         node->Meta = FLAT_LEAF_BIT | (uint)count;
 
         for (nint i = start, e = (nint)start + count; i < e; ++i)
@@ -2345,7 +2192,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                        int leafStopThreshold, int sahLeafMax,
                                        int* bCounts, SimdBounds* bBounds, float* costs, ref TaskTree tree)
     {
-        if (count <= leafStopThreshold)
+        if (count <= leafStopThreshold || bounds.SurfaceArea() == 0)
             return MakeFlatLeaf(bprims, ordered, start, count, in bounds, ref tree);
 
         int dim = centBounds.MaximumExtent();
@@ -2369,14 +2216,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
                 Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
                 leftB.UnionBox(vMin, vMax);
-                leftCB.UnionPoint((vMin + vMax) * vHalf);
+                leftCB.UnionPoint(vMin * vHalf + vMax * vHalf);
             }
             for (nint i = (nint)start + mid, e = (nint)start + count; i < e; ++i)
             {
                 Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
                 Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
                 rightB.UnionBox(vMin, vMax);
-                rightCB.UnionPoint((vMin + vMax) * vHalf);
+                rightCB.UnionPoint(vMin * vHalf + vMax * vHalf);
             }
         }
         else
@@ -2387,12 +2234,11 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 bBounds[b] = SimdBounds.Empty;
             }
 
-            float scale = NBuckets / extent;
             nint axis = dim;
             for (nint i = start, e = (nint)start + count; i < e; ++i)
             {
                 BVHBuildPrim* bp = bprims + i;
-                int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
+                int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, extent);
                 bCounts[b]++;
                 bBounds[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
             }
@@ -2439,20 +2285,20 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             nint hi = (nint)start + count - 1;
             while (true)
             {
-                while (lo <= hi && ComputeBucket(BVHBuildPrim.CentroidAxis(bprims + lo, axis), cMin, scale) <= bestBucket)
+                while (lo <= hi && ComputeBucket(BVHBuildPrim.CentroidAxis(bprims + lo, axis), cMin, extent) <= bestBucket)
                 {
                     Vector128<float> vMin = Vector128.Load(&bprims[lo].MinX);
                     Vector128<float> vMax = Vector128.Load(&bprims[lo].MaxX);
                     leftB.UnionBox(vMin, vMax);
-                    leftCB.UnionPoint((vMin + vMax) * vHalf);
+                    leftCB.UnionPoint(vMin * vHalf + vMax * vHalf);
                     ++lo;
                 }
-                while (lo <= hi && ComputeBucket(BVHBuildPrim.CentroidAxis(bprims + hi, axis), cMin, scale) > bestBucket)
+                while (lo <= hi && ComputeBucket(BVHBuildPrim.CentroidAxis(bprims + hi, axis), cMin, extent) > bestBucket)
                 {
                     Vector128<float> vMin = Vector128.Load(&bprims[hi].MinX);
                     Vector128<float> vMax = Vector128.Load(&bprims[hi].MaxX);
                     rightB.UnionBox(vMin, vMax);
-                    rightCB.UnionPoint((vMin + vMax) * vHalf);
+                    rightCB.UnionPoint(vMin * vHalf + vMax * vHalf);
                     --hi;
                 }
                 if (lo >= hi)
@@ -2463,11 +2309,11 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 Vector128<float> vMinL = Vector128.Load(&bprims[lo].MinX);
                 Vector128<float> vMaxL = Vector128.Load(&bprims[lo].MaxX);
                 leftB.UnionBox(vMinL, vMaxL);
-                leftCB.UnionPoint((vMinL + vMaxL) * vHalf);
+                leftCB.UnionPoint(vMinL * vHalf + vMaxL * vHalf);
                 Vector128<float> vMinR = Vector128.Load(&bprims[hi].MinX);
                 Vector128<float> vMaxR = Vector128.Load(&bprims[hi].MaxX);
                 rightB.UnionBox(vMinR, vMaxR);
-                rightCB.UnionPoint((vMinR + vMaxR) * vHalf);
+                rightCB.UnionPoint(vMinR * vHalf + vMaxR * vHalf);
                 ++lo;
                 --hi;
             }
@@ -2475,23 +2321,22 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             mid = (int)(lo - start);
             if (mid == 0 || mid == count)
             {
-                // Degenerate bucket split fallback -> equal split
+                // As in the scalar BVH, split in place if all costs overflow.
                 mid = count >> 1;
-                QuickSelectPrim(bprims + (nint)start, count, mid, dim);
                 leftB = leftCB = rightB = rightCB = SimdBounds.Empty;
                 for (nint i = start, e = (nint)start + mid; i < e; ++i)
                 {
                     Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
                     Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
                     leftB.UnionBox(vMin, vMax);
-                    leftCB.UnionPoint((vMin + vMax) * vHalf);
+                    leftCB.UnionPoint(vMin * vHalf + vMax * vHalf);
                 }
                 for (nint i = (nint)start + mid, e = (nint)start + count; i < e; ++i)
                 {
                     Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
                     Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
                     rightB.UnionBox(vMin, vMax);
-                    rightCB.UnionPoint((vMin + vMax) * vHalf);
+                    rightCB.UnionPoint(vMin * vHalf + vMax * vHalf);
                 }
             }
         }
@@ -2520,7 +2365,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                           int start, int count, SimdBounds bounds, SimdBounds centBounds,
                                           int leafStopThreshold, BVHAggregate.SplitMethod method, ref TaskTree tree)
     {
-        if (count <= leafStopThreshold)
+        if (count <= leafStopThreshold || bounds.SurfaceArea() == 0)
             return MakeFlatLeaf(bprims, ordered, start, count, in bounds, ref tree);
 
         int dim = centBounds.MaximumExtent();
@@ -2565,14 +2410,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
             Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
             leftB.UnionBox(vMin, vMax);
-            leftCB.UnionPoint((vMin + vMax) * vHalf);
+            leftCB.UnionPoint(vMin * vHalf + vMax * vHalf);
         }
         for (nint i = (nint)start + mid, e = (nint)start + count; i < e; ++i)
         {
             Vector128<float> vMin = Vector128.Load(&bprims[i].MinX);
             Vector128<float> vMax = Vector128.Load(&bprims[i].MaxX);
             rightB.UnionBox(vMin, vMax);
-            rightCB.UnionPoint((vMin + vMax) * vHalf);
+            rightCB.UnionPoint(vMin * vHalf + vMax * vHalf);
         }
 
         int nodeIdx = AllocFlatNode(ref tree);
@@ -2593,44 +2438,15 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void QuickSelectPrim(BVHBuildPrim* data, int n, int k, int dim)
+    private static void QuickSelectPrim(BVHBuildPrim* data, int n, int k, int dim) =>
+        StdNthElement(new Span<BVHBuildPrim>(data, n), k, new CentroidLess(dim));
+
+    private readonly struct CentroidLess(int axis) : IStdLess<BVHBuildPrim>
     {
-        int lo = 0, hi = n - 1;
-        nint axis = dim;
-        while (lo < hi)
+        public bool Less(in BVHBuildPrim a, in BVHBuildPrim b)
         {
-            int mid = lo + ((hi - lo) >> 1);
-            float a = BVHBuildPrim.CentroidAxis(data + lo, axis),
-                  b = BVHBuildPrim.CentroidAxis(data + mid, axis),
-                  c = BVHBuildPrim.CentroidAxis(data + hi, axis);
-            int pIdx = a < b ? (b < c ? mid : (a < c ? hi : lo)) : (a < c ? lo : (b < c ? hi : mid));
-            float pivot = BVHBuildPrim.CentroidAxis(data + pIdx, axis);
-
-            // 3-way Dutch National Flag partition: O(n) even when many centroids are equal
-            int lt = lo, i = lo, gt = hi;
-            while (i <= gt)
-            {
-                float v = BVHBuildPrim.CentroidAxis(data + i, axis);
-                if (v < pivot)
-                {
-                    (data[lt], data[i]) = (data[i], data[lt]);
-                    ++lt;
-                    ++i;
-                }
-                else if (v > pivot)
-                {
-                    (data[i], data[gt]) = (data[gt], data[i]);
-                    --gt;
-                }
-                else
-                {
-                    ++i;
-                }
-            }
-
-            if (k < lt) hi = lt - 1;
-            else if (k > gt) lo = gt + 1;
-            else return;
+            fixed (BVHBuildPrim* pa = &a, pb = &b)
+                return BVHBuildPrim.CentroidAxis(pa, axis) < BVHBuildPrim.CentroidAxis(pb, axis);
         }
     }
 
@@ -2662,13 +2478,13 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ComputeMortonChunk(BVHBuildPrim* bp, MortonPrim* mp, long s, long e,
                                            float minX, float minY, float minZ,
-                                           float invX, float invY, float invZ)
+                                           float extentX, float extentY, float extentZ)
     {
         for (nint i = (nint)s; i < (nint)e; ++i)
         {
-            float ox = Math.Clamp((0.5f * (bp[i].MinX + bp[i].MaxX) - minX) * invX, 0f, 1024f);
-            float oy = Math.Clamp((0.5f * (bp[i].MinY + bp[i].MaxY) - minY) * invY, 0f, 1024f);
-            float oz = Math.Clamp((0.5f * (bp[i].MinZ + bp[i].MaxZ) - minZ) * invZ, 0f, 1024f);
+            float ox = ((.5f * bp[i].MinX + .5f * bp[i].MaxX - minX) / extentX) * 1024f;
+            float oy = ((.5f * bp[i].MinY + .5f * bp[i].MaxY - minY) / extentY) * 1024f;
+            float oz = ((.5f * bp[i].MinZ + .5f * bp[i].MaxZ - minZ) / extentZ) * 1024f;
             mp[i] = new MortonPrim { Code = EncodeMorton3(ox, oy, oz), PrimIdx = (int)i };
         }
     }
@@ -2706,19 +2522,19 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             mortonTmp = AllocAligned<MortonPrim>(totalPrims);
             Bounds3f cb = centBounds.ToBounds3f();
             Vector3f diag = cb.pMax - cb.pMin;
-            float invX = diag.x > 0f ? 1024f / diag.x : 0f;
-            float invY = diag.y > 0f ? 1024f / diag.y : 0f;
-            float invZ = diag.z > 0f ? 1024f / diag.z : 0f;
+            float extentX = diag.x > 0f ? diag.x : 1f;
+            float extentY = diag.y > 0f ? diag.y : 1f;
+            float extentZ = diag.z > 0f ? diag.z : 1f;
 
             nint bprimsAddr = (nint)bprims;
             nint mortonAddr = (nint)morton;
             if (totalPrims >= 4096 && nThreads > 1)
                 ParallelFor(0, totalPrims, (long s, long e) =>
                     ComputeMortonChunk((BVHBuildPrim*)bprimsAddr, (MortonPrim*)mortonAddr, s, e,
-                                       cb.pMin.x, cb.pMin.y, cb.pMin.z, invX, invY, invZ));
+                                       cb.pMin.x, cb.pMin.y, cb.pMin.z, extentX, extentY, extentZ));
             else
                 ComputeMortonChunk(bprims, morton, 0, totalPrims,
-                                   cb.pMin.x, cb.pMin.y, cb.pMin.z, invX, invY, invZ);
+                                   cb.pMin.x, cb.pMin.y, cb.pMin.z, extentX, extentY, extentZ);
 
             // 5-pass 6-bit LSD radix sort (30 Morton bits)
             const int BitsPerPass = 6;
@@ -2804,7 +2620,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                     PrimRef* ordered, ref int ordCursor, int bitIndex,
                                     int maxPrimsInNode, ref TaskTree tree)
     {
-        if (bitIndex < 0 || count <= maxPrimsInNode)
+        if (bitIndex < 0 || count < maxPrimsInNode)
         {
             int nodeIdx = AllocFlatNode(ref tree);
             int first = ordCursor;
@@ -2820,6 +2636,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             node->MinX = b.Min.GetElement(0); node->MinY = b.Min.GetElement(1); node->MinZ = b.Min.GetElement(2);
             node->MaxX = b.Max.GetElement(0); node->MaxY = b.Max.GetElement(1); node->MaxZ = b.Max.GetElement(2);
             node->RightOrFirst = first;
+            CHECK_LE(count, 0x0FFFFFFF);
             node->Meta = FLAT_LEAF_BIT | (uint)count;
             return nodeIdx;
         }
@@ -2886,7 +2703,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Vector128<float> vMin = Vector128.Load(&r->MinX);
             Vector128<float> vMax = Vector128.Load(&r->MaxX);
             bounds.UnionBox(vMin, vMax);
-            centBounds.UnionPoint((vMin + vMax) * vHalf);
+            centBounds.UnionPoint(vMin * vHalf + vMax * vHalf);
         }
 
         int dim = centBounds.MaximumExtent();
@@ -2898,12 +2715,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             int* bCounts = stackalloc int[NBuckets];
             SimdBounds* bBounds = stackalloc SimdBounds[NBuckets];
             for (int b = 0; b < NBuckets; ++b) { bCounts[b] = 0; bBounds[b] = SimdBounds.Empty; }
-            float scale = NBuckets / (cMax - cMin);
+            float extent = cMax - cMin;
             for (int i = start; i < end; ++i)
             {
                 FlatBVHNode* r = taskTrees[indices[i]].Nodes;
                 float c = dim == 0 ? 0.5f * (r->MinX + r->MaxX) : (dim == 1 ? 0.5f * (r->MinY + r->MaxY) : 0.5f * (r->MinZ + r->MaxZ));
-                int b = ComputeBucket(c, cMin, scale);
+                int b = ComputeBucket(c, cMin, extent);
                 bCounts[b]++;
                 bBounds[b].UnionBox(Vector128.Load(&r->MinX), Vector128.Load(&r->MaxX));
             }
@@ -2932,14 +2749,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 {
                     FlatBVHNode* r = taskTrees[indices[lo]].Nodes;
                     float c = dim == 0 ? 0.5f * (r->MinX + r->MaxX) : (dim == 1 ? 0.5f * (r->MinY + r->MaxY) : 0.5f * (r->MinZ + r->MaxZ));
-                    if (ComputeBucket(c, cMin, scale) > bestBucket) break;
+                    if (ComputeBucket(c, cMin, extent) > bestBucket) break;
                     ++lo;
                 }
                 while (lo <= hi)
                 {
                     FlatBVHNode* r = taskTrees[indices[hi]].Nodes;
                     float c = dim == 0 ? 0.5f * (r->MinX + r->MaxX) : (dim == 1 ? 0.5f * (r->MinY + r->MaxY) : 0.5f * (r->MinZ + r->MaxZ));
-                    if (ComputeBucket(c, cMin, scale) <= bestBucket) break;
+                    if (ComputeBucket(c, cMin, extent) <= bestBucket) break;
                     --hi;
                 }
                 if (lo >= hi) break;
@@ -2958,7 +2775,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         {
             MinX = bounds.Min.GetElement(0), MinY = bounds.Min.GetElement(1), MinZ = bounds.Min.GetElement(2),
             MaxX = bounds.Max.GetElement(0), MaxY = bounds.Max.GetElement(1), MaxZ = bounds.Max.GetElement(2),
-            Left = leftIdx, Right = rightIdx
+            Left = leftIdx, Right = rightIdx, Axis = (byte)dim
         };
         return myIdx;
     }
@@ -2996,8 +2813,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             return tp <= 6 || saP == 0f || saC >= 0.45f * saP;
         if (kind == KIND_TRI_ALPHA && tp <= 8)
             return tp <= 4 || saP == 0f || saC >= 0.55f * saP;
-        if ((kind == KIND_CURVE || kind == KIND_QUAD) && tp <= 4)
-            return saP == 0f || saC >= 0.85f * saP;
         return false;
     }
 
@@ -3008,7 +2823,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         FlatBVHNode* n = nodes + idx;
         if ((n->Meta & FLAT_LEAF_BIT) != 0)
         {
-            int count = (int)(n->Meta & 0x00FFFFFFu);
+            int count = (int)(n->Meta & 0x0FFFFFFFu);
             byte leafKind;
             if (isAllOpaqueTri)
             {
@@ -3025,7 +2840,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         break;
                 }
             }
-            n->Meta = FLAT_LEAF_BIT | ((uint)leafKind << 24) | (uint)count;
+            n->Meta = FLAT_LEAF_BIT | ((uint)leafKind << 28) | (uint)count;
             return;
         }
 
@@ -3036,14 +2851,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
         FlatBVHNode* c0 = nodes + leftIdx;
         FlatBVHNode* c1 = nodes + rightIdx;
-        int p0 = (c0->Meta & FLAT_LEAF_BIT) != 0 ? (int)(c0->Meta & 0x00FFFFFFu) : (int)(c0->Meta & 0xFFFFu);
-        int p1 = (c1->Meta & FLAT_LEAF_BIT) != 0 ? (int)(c1->Meta & 0x00FFFFFFu) : (int)(c1->Meta & 0xFFFFu);
+        int p0 = (c0->Meta & FLAT_LEAF_BIT) != 0 ? (int)(c0->Meta & 0x0FFFFFFFu) : (int)(c0->Meta & 0xFFFFu);
+        int p1 = (c1->Meta & FLAT_LEAF_BIT) != 0 ? (int)(c1->Meta & 0x0FFFFFFFu) : (int)(c1->Meta & 0xFFFFu);
         int tp = Math.Min(65535, p0 + p1);
-        byte k0 = (c0->Meta & FLAT_LEAF_BIT) != 0 ? (byte)((c0->Meta >> 24) & 7u) : (byte)((c0->Meta >> 16) & 7u);
-        byte k1 = (c1->Meta & FLAT_LEAF_BIT) != 0 ? (byte)((c1->Meta >> 24) & 7u) : (byte)((c1->Meta >> 16) & 7u);
+        byte k0 = (c0->Meta & FLAT_LEAF_BIT) != 0 ? (byte)((c0->Meta >> 28) & 7u) : (byte)((c0->Meta >> 16) & 7u);
+        byte k1 = (c1->Meta & FLAT_LEAF_BIT) != 0 ? (byte)((c1->Meta >> 28) & 7u) : (byte)((c1->Meta >> 16) & 7u);
         byte kind = CombineKinds(k0, k1);
         bool collapse = ShouldCollapse(kind, tp, FlatSurfaceArea(n), FlatSurfaceArea(c0) + FlatSurfaceArea(c1));
-        n->Meta = (uint)tp | ((uint)kind << 16) | (collapse ? FLAT_COLLAPSE_BIT : 0u);
+        n->Meta = (n->Meta << 20) | (uint)tp | ((uint)kind << 16) | (collapse ? FLAT_COLLAPSE_BIT : 0u);
     }
 
     [SkipLocalsInit]
@@ -3056,8 +2871,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             int tIdx = -tn.Left - 1;
             FlatBVHNode* root = taskTrees[tIdx].Nodes;
             bool isLeaf = (root->Meta & FLAT_LEAF_BIT) != 0;
-            tn.SubtreePrims = isLeaf ? (int)(root->Meta & 0x00FFFFFFu) : (int)(root->Meta & 0xFFFFu);
-            tn.NodeKind = isLeaf ? (byte)((root->Meta >> 24) & 7u) : (byte)((root->Meta >> 16) & 7u);
+            tn.SubtreePrims = isLeaf ? (int)(root->Meta & 0x0FFFFFFFu) : (int)(root->Meta & 0xFFFFu);
+            tn.NodeKind = isLeaf ? (byte)((root->Meta >> 28) & 7u) : (byte)((root->Meta >> 16) & 7u);
             tn.IsCollapseLeaf = isLeaf || (root->Meta & FLAT_COLLAPSE_BIT) != 0;
             return;
         }
@@ -3088,7 +2903,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (r.TaskIdx < 0)
             return topNodes[r.NodeIdx].NodeKind;
         uint m = taskTrees[r.TaskIdx].Nodes[r.NodeIdx].Meta;
-        return (m & FLAT_LEAF_BIT) != 0 ? (byte)((m >> 24) & 7u) : (byte)((m >> 16) & 7u);
+        return (m & FLAT_LEAF_BIT) != 0 ? (byte)((m >> 28) & 7u) : (byte)((m >> 16) & 7u);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3097,7 +2912,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (r.TaskIdx < 0)
             return topNodes[r.NodeIdx].SubtreePrims;
         uint m = taskTrees[r.TaskIdx].Nodes[r.NodeIdx].Meta;
-        return (m & FLAT_LEAF_BIT) != 0 ? (int)(m & 0x00FFFFFFu) : (int)(m & 0xFFFFu);
+        return (m & FLAT_LEAF_BIT) != 0 ? (int)(m & 0x0FFFFFFFu) : (int)(m & 0xFFFFu);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -3151,13 +2966,15 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static int ExpandMBVHChildren(TopNode[] topNodes, TaskTree[] taskTrees, NodeRef root,
-                                          Span<NodeRef> outChildren)
+                                          Span<NodeRef> outChildren, ChildOrder* order = null)
     {
         if (IsMBVHLeaf(topNodes, taskTrees, root))
         {
             outChildren[0] = root;
             return 1;
         }
+        if (order != null)
+            order->Split(0, 1, SplitAxis(topNodes, taskTrees, root));
         GetBinaryChildren(topNodes, taskTrees, root, out outChildren[0], out outChildren[1]);
         int nChildren = 2;
         while (nChildren < 8)
@@ -3169,7 +2986,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 if (!IsMBVHLeaf(topNodes, taskTrees, outChildren[i]))
                 {
                     float sa = GetNodeSurfaceArea(topNodes, taskTrees, outChildren[i]);
-                    if (sa > bestSA)
+                    if (bestSlot < 0 || sa > bestSA)
                     {
                         bestSA = sa;
                         bestSlot = i;
@@ -3178,6 +2995,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             }
             if (bestSlot < 0)
                 break;
+            if (order != null)
+                order->Split(bestSlot, nChildren, SplitAxis(topNodes, taskTrees, outChildren[bestSlot]));
             GetBinaryChildren(topNodes, taskTrees, outChildren[bestSlot], out NodeRef c0, out NodeRef c1);
             outChildren[bestSlot] = c0;
             outChildren[nChildren++] = c1;
@@ -3280,7 +3099,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         FlatBVHNode* fn = nodes + idx;
         if ((fn->Meta & FLAT_LEAF_BIT) != 0)
         {
-            int count = (int)(fn->Meta & 0x00FFFFFFu);
+            int count = (int)(fn->Meta & 0x0FFFFFFFu);
             int first = fn->RightOrFirst;
             for (int i = 0; i < count; ++i)
                 buf[n++] = first + i;
@@ -3319,7 +3138,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         FlatBVHNode* fn = nodes + idx;
         if ((fn->Meta & FLAT_LEAF_BIT) != 0)
         {
-            int count = (int)(fn->Meta & 0x00FFFFFFu);
+            int count = (int)(fn->Meta & 0x0FFFFFFFu);
             int first = fn->RightOrFirst;
             for (int i = 0; i < count; ++i)
                 list.Add(first + i);
@@ -3416,6 +3235,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
         tri8Verts = AllocAligned<Tri8Verts>(t.NTri8Blocks);
         tri8BlockMetaBase = AllocAligned<uint>(t.NTri8Blocks);
+        tri8Trees = AllocAlignedZeroed<uint>(t.NTri8Blocks);
+        tri8AlphaTrees = AllocAlignedZeroed<uint>(t.NAlphaBlocks);
         if (triMetaMode == 0 || triMetaMode == 1)
             tri8TriIndices = AllocAligned<uint>(t.NTri8Meta);
         else
@@ -3441,10 +3262,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
         long totalBytes =
             t.NNodes * sizeof(MBVH8Node) +
-            t.NTri8Blocks * (sizeof(Tri8Verts) + sizeof(uint)) +
+            t.NTri8Blocks * (sizeof(Tri8Verts) + 2L * sizeof(uint)) +
             t.NTri8Meta * (triMetaMode == 2 ? sizeof(TriHitMeta) : sizeof(uint)) +
             t.NTri8Multi * sizeof(Tri8MultiLeaf) +
-            t.NAlphaBlocks * (sizeof(Tri8Verts) + 8L * sizeof(Tri8AlphaLane)) +
+            t.NAlphaBlocks * (sizeof(Tri8Verts) + 8L * sizeof(Tri8AlphaLane) + sizeof(uint)) +
             t.NAlphaMulti * sizeof(Tri8MultiLeaf) +
             t.NHotCurves * sizeof(HotCurve) +
             t.NHotCurveMulti * sizeof(HotRangeLeaf) +
@@ -3485,6 +3306,29 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             fixed (int* pHeap = CollectionsMarshal.AsSpan(heapOffsets))
                 EmitLeafFromOffsets(ordered, curveParentSegs, kind, pHeap, nPrims, ref cur, out outChild, out outType);
         }
+
+        // A multi-block triangle leaf is a single binary leaf. Smaller
+        // packets can contain several leaves with different split axes.
+        byte tag = (byte)(outType & 15);
+        if (tag is TAG_TRI8_SINGLE or TAG_TRI8_ALPHA_SINGLE)
+        {
+            uint* orders = tag == TAG_TRI8_SINGLE ? tri8Trees : tri8AlphaTrees;
+            orders[outChild] |= EncodePacket(topNodes, taskTrees, leaf);
+        }
+        else if (tag is TAG_GENERIC_LEAF or TAG_TRI8_MULTI or TAG_TRI8_ALPHA_MULTI or
+                 TAG_QUAD_MULTI or TAG_CURVE_MULTI or TAG_INSTANCE_MULTI)
+        {
+            Bounds3f bounds = GetNodeBounds(topNodes, taskTrees, leaf);
+            switch (tag)
+            {
+                case TAG_GENERIC_LEAF: genericLeaves[outChild].Bounds = bounds; break;
+                case TAG_TRI8_MULTI: tri8MultiLeaves[outChild].Bounds = bounds; break;
+                case TAG_TRI8_ALPHA_MULTI: tri8AlphaMultiLeaves[outChild].Bounds = bounds; break;
+                case TAG_QUAD_MULTI: hotQuadMultiLeaves[outChild].Bounds = bounds; break;
+                case TAG_CURVE_MULTI: hotCurveMultiLeaves[outChild].Bounds = bounds; break;
+                case TAG_INSTANCE_MULTI: hotInstMultiLeaves[outChild].Bounds = bounds; break;
+            }
+        }
     }
 
     [SkipLocalsInit]
@@ -3500,7 +3344,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 long firstBlock = cur.NTri8Blocks;
                 long curBlk = firstBlock;
                 int lane = 0;
-                int totalValid = 0;
                 uint blkMetaStart = 0;
 
                 for (int i = 0; i < nPrims; ++i)
@@ -3516,9 +3359,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     Point3f p0 = pts[indices[vi]];
                     Point3f p1 = pts[indices[vi + 1]];
                     Point3f p2 = pts[indices[vi + 2]];
-                    // Filter out zero-area degenerate triangles
-                    if (LengthSquared(Cross(p2 - p0, p1 - p0)) == 0f)
-                        continue;
+                    if (nPrims > 8)
+                        tri8Trees[(nint)curBlk] |= MultiBlock;
+                    // A degenerate sibling can still expand the original
+                    // leaf bounds. Keep its lane and force an exact test.
+                    if (LengthSquared(CrossForDirection(p2 - p0, p1 - p0)) == 0f)
+                        tri8Trees[(nint)curBlk] |= HasDegenerate;
 
                     if (lane == 0)
                         blkMetaStart = (uint)cur.NTri8Meta;
@@ -3536,7 +3382,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     else
                         tri8HitMeta[mIdx] = new TriHitMeta { BatchIdx = batchIdx, ElemIndex = elemIdx };
 
-                    ++totalValid;
                     ++lane;
                     if (lane == 8)
                     {
@@ -3544,13 +3389,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         ++curBlk;
                         lane = 0;
                     }
-                }
-
-                if (totalValid == 0)
-                {
-                    outChild = 0;
-                    outType = TAG_EMPTY;
-                    return;
                 }
 
                 int lastCount = lane == 0 ? 8 : lane;
@@ -3594,7 +3432,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 long firstBlock = cur.NAlphaBlocks;
                 long curBlk = firstBlock;
                 int lane = 0;
-                int totalValid = 0;
 
                 for (int i = 0; i < nPrims; ++i)
                 {
@@ -3609,8 +3446,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     Point3f[] pts = b.Mesh.p;
                     int v0 = indices[vi], v1 = indices[vi + 1], v2 = indices[vi + 2];
                     Point3f p0 = pts[v0], p1 = pts[v1], p2 = pts[v2];
-                    if (LengthSquared(Cross(p2 - p0, p1 - p0)) == 0f)
-                        continue;
+                    if (nPrims > 8)
+                        tri8AlphaTrees[(nint)curBlk] |= MultiBlock;
+                    // A degenerate sibling can still expand the original
+                    // leaf bounds. Keep its lane and force an exact test.
+                    if (LengthSquared(CrossForDirection(p2 - p0, p1 - p0)) == 0f)
+                        tri8AlphaTrees[(nint)curBlk] |= HasDegenerate;
 
                     Tri8Verts* blk = tri8AlphaVerts + (nint)curBlk;
                     blk->P0X[lane] = p0.x; blk->P0Y[lane] = p0.y; blk->P0Z[lane] = p0.z;
@@ -3640,20 +3481,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         ElemIndex = elemIdx
                     };
 
-                    ++totalValid;
                     ++lane;
                     if (lane == 8)
                     {
                         ++curBlk;
                         lane = 0;
                     }
-                }
-
-                if (totalValid == 0)
-                {
-                    outChild = 0;
-                    outType = TAG_EMPTY;
-                    return;
                 }
 
                 int lastCount = lane == 0 ? 8 : lane;
@@ -3795,7 +3628,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     {
         int myIdx = (int)cur.NNodes++;
         Span<NodeRef> children = stackalloc NodeRef[8];
-        int nCh = ExpandMBVHChildren(topNodes, taskTrees, node, children);
+        ChildOrder order = default;
+        int nCh = ExpandMBVHChildren(topNodes, taskTrees, node, children, &order);
 
         Span<Bounds3f> cBounds = stackalloc Bounds3f[8];
         Span<int> cIdx = stackalloc int[8];
@@ -3825,6 +3659,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
 
         PackQuantizedNode(mbvhNodes + (nint)myIdx, outSlot, cBounds, cIdx, cType);
+        order.Pack(mbvhNodes + (nint)myIdx, outSlot);
         return myIdx;
     }
 
@@ -3879,7 +3714,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             topSpecs.Add(spec);
 
             Span<NodeRef> ch = stackalloc NodeRef[8];
-            int nCh = ExpandMBVHChildren(topNodes, taskTrees, node, ch);
+            int nCh = ExpandMBVHChildren(topNodes, taskTrees, node, ch, &spec.Order);
             spec.NChildren = nCh;
             for (int i = 0; i < nCh; ++i)
             {
@@ -3984,6 +3819,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
             }
             PackQuantizedNode(mbvhNodes + (nint)spec.MyNodeIdx, outSlot, cBounds, cIdx, cType);
+            spec.Order.Pack(mbvhNodes + (nint)spec.MyNodeIdx, outSlot);
         }
     }
 
@@ -4029,14 +3865,59 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         };
     }
 
+    // Only nonzero subnormal directions with overflowing reciprocals
+    // require the scalar path. Reconstruct the same conservative bounds
+    // as AVX2, then divide by the original direction where needed.
+    private static uint TestOverflowSlabs(MBVH8Node* node, in Ray ray, float limit, out Vector256<float> mins)
+    {
+        uint mask = 0;
+        mins = Vector256<float>.Zero;
+        for (uint bits = node->ValidMask; bits != 0; bits &= bits - 1)
+        {
+            int i = BitOperations.TrailingZeroCount(bits);
+            Point3f lo = new(MathF.FusedMultiplyAdd(node->QMinX[i], node->Scale[0], node->Origin[0]),
+                             MathF.FusedMultiplyAdd(node->QMinY[i], node->Scale[1], node->Origin[1]),
+                             MathF.FusedMultiplyAdd(node->QMinZ[i], node->Scale[2], node->Origin[2]));
+            Point3f hi = new(MathF.FusedMultiplyAdd(node->QMaxX[i], node->Scale[0], node->Origin[0]),
+                             MathF.FusedMultiplyAdd(node->QMaxY[i], node->Scale[1], node->Origin[1]),
+                             MathF.FusedMultiplyAdd(node->QMaxZ[i], node->Scale[2], node->Origin[2]));
+            if (new Bounds3f(lo, hi).IntersectP(ray.o, ray.d, limit, out float near, out float far) &&
+                near < limit && far > 0)
+            {
+                mask |= 1u << i;
+                mins = mins.WithElement(i, near);
+            }
+        }
+        return mask;
+    }
+
+    // Conservative quantization may admit the endpoint or a grazing
+    // shadow ray. Recheck the exact binary leaf before visiting its range.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IntersectLeafBounds(byte tag, int idx, in Ray ray, float limit) => tag switch
+    {
+        TAG_GENERIC_LEAF => BVHAggregate.IntersectSlabs(genericLeaves[idx].Bounds, ray, limit),
+        TAG_TRI8_MULTI => BVHAggregate.IntersectSlabs(tri8MultiLeaves[idx].Bounds, ray, limit),
+        TAG_TRI8_ALPHA_MULTI => BVHAggregate.IntersectSlabs(tri8AlphaMultiLeaves[idx].Bounds, ray, limit),
+        TAG_QUAD_MULTI => BVHAggregate.IntersectSlabs(hotQuadMultiLeaves[idx].Bounds, ray, limit),
+        TAG_CURVE_MULTI => BVHAggregate.IntersectSlabs(hotCurveMultiLeaves[idx].Bounds, ray, limit),
+        TAG_INSTANCE_MULTI => BVHAggregate.IntersectSlabs(hotInstMultiLeaves[idx].Bounds, ray, limit),
+        _ => true
+    };
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static uint TestNodeSlowSlab(MBVH8Node* node, byte* qBase,
+    private static uint TestNodeSlowSlab(MBVH8Node* node, in Ray ray, byte* qBase,
                                          nint qxNear, nint qxFar, nint qyNear, nint qyFar, nint qzNear, nint qzFar,
                                          float rayOx, float rayOy, float rayOz, float invX, float invY, float invZ,
                                          Vector256<float> vZero, Vector256<float> vInf, Vector256<float> vPad,
                                          Vector256<float> vSlabTMax, out Vector256<float> tMinV)
     {
+        if ((ray.d.x != 0 && float.IsInfinity(invX)) ||
+            (ray.d.y != 0 && float.IsInfinity(invY)) ||
+            (ray.d.z != 0 && float.IsInfinity(invZ)))
+            return TestOverflowSlabs(node, ray, vSlabTMax.GetElement(0), out tMinV);
+
         Vector256<float> vOrgX = Vector256.Create(rayOx);
         Vector256<float> vOrgY = Vector256.Create(rayOy);
         Vector256<float> vOrgZ = Vector256.Create(rayOz);
@@ -4101,660 +3982,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Sse.Prefetch1(p + 64);
             Sse.Prefetch1(p + 128);
         }
-    }
-
-    // ---- Bit-Exact Watertight AVX2 8-Triangle Intersection ----
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8ClosestFallback(Tri8Verts* blk, uint fbMask, in Ray ray,
-                                                     ref float tMax, ref TriangleIntersection bestTi, ref int bestLane)
-    {
-        bool hitAny = false;
-        while (fbMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(fbMask);
-            fbMask &= fbMask - 1;
-            Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
-            Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
-            Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
-            TriangleIntersection? ti = Triangle.IntersectTriangle(in ray, tMax, p0, p1, p2);
-            if (ti.HasValue)
-            {
-                tMax = ti.Value.t;
-                bestTi = ti.Value;
-                bestLane = lane;
-                hitAny = true;
-            }
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8AnyFallback(Tri8Verts* blk, uint fbMask, in Ray ray, float tMax)
-    {
-        while (fbMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(fbMask);
-            fbMask &= fbMask - 1;
-            Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
-            Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
-            Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
-            if (Triangle.IntersectTriangle(in ray, tMax, p0, p1, p2).HasValue)
-                return true;
-        }
-        return false;
-    }
-
-    // Closest, shadow and alpha traversal must round the shear as in
-    // Triangle.IntersectTriangle. Keep the compensated edge test separate.
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8Closest(Tri8Verts* blk, int count, in Ray ray, in RayTriPrecomp rp, float* buf,
-                                             ref float tMax, ref TriangleIntersection bestTi, ref int bestLane)
-    {
-        uint validMask = (1u << count) - 1u;
-        int offX = rp.Kx << 3, offY = rp.Ky << 3, offZ = rp.Kz << 3;
-        float* p0Base = blk->P0X, p1Base = blk->P1X, p2Base = blk->P2X;
-
-        Vector256<float> p0tx = Avx.Subtract(Avx.LoadVector256(p0Base + offX), rp.VOx);
-        Vector256<float> p0ty = Avx.Subtract(Avx.LoadVector256(p0Base + offY), rp.VOy);
-        Vector256<float> p0tz = Avx.Subtract(Avx.LoadVector256(p0Base + offZ), rp.VOz);
-
-        Vector256<float> p1tx = Avx.Subtract(Avx.LoadVector256(p1Base + offX), rp.VOx);
-        Vector256<float> p1ty = Avx.Subtract(Avx.LoadVector256(p1Base + offY), rp.VOy);
-        Vector256<float> p1tz = Avx.Subtract(Avx.LoadVector256(p1Base + offZ), rp.VOz);
-
-        Vector256<float> p2tx = Avx.Subtract(Avx.LoadVector256(p2Base + offX), rp.VOx);
-        Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
-        Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
-
-        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
-        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
-        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
-        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
-        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
-        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
-
-        Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
-        Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
-        Vector256<float> e2 = DiffOfProd8(p0tx, p1ty, p0ty, p1tx);
-
-        bool hitAny = false;
-
-        Vector256<float> zeroEdge = Avx.Or(
-            Avx.Compare(e0, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-            Avx.Or(Avx.Compare(e1, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-                   Avx.Compare(e2, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling)));
-        uint fbMask = (uint)Avx.MoveMask(zeroEdge) & validMask;
-        if (fbMask != 0)
-        {
-            validMask &= ~fbMask;
-            hitAny = IntersectTri8ClosestFallback(blk, fbMask, in ray, ref tMax, ref bestTi, ref bestLane);
-            if (validMask == 0)
-                return hitAny;
-        }
-
-        Vector256<float> diffSign = Avx.AndNot(zeroEdge, Avx.Or(Avx.Xor(e0, e1), Avx.Xor(e1, e2)));
-        uint candMask = (~(uint)Avx.MoveMask(diffSign)) & validMask;
-        if (candMask == 0)
-            return hitAny;
-
-        Vector256<float> det = Avx.Add(Avx.Add(e0, e1), e2);
-
-        p0tz = Avx.Multiply(p0tz, rp.VSz);
-        p1tz = Avx.Multiply(p1tz, rp.VSz);
-        p2tz = Avx.Multiply(p2tz, rp.VSz);
-        Vector256<float> tScaled = Fma.MultiplyAdd(e2, p2tz, Fma.MultiplyAdd(e1, p1tz, Avx.Multiply(e0, p0tz)));
-
-        Vector256<float> signBit = Vector256.Create(-0.0f);
-        Vector256<float> detSign = Avx.And(det, signBit);
-        Vector256<float> tScaledS = Avx.Xor(tScaled, detSign);
-        Vector256<float> tMaxDetS = Avx.Xor(Avx.Multiply(Vector256.Create(tMax), det), detSign);
-        Vector256<float> okT = Avx.And(
-            Avx.Compare(tScaledS, rp.VZero, FloatComparisonMode.OrderedGreaterThanNonSignaling),
-            Avx.Compare(tScaledS, tMaxDetS, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling));
-        candMask &= (uint)Avx.MoveMask(okT);
-        if (candMask == 0)
-            return hitAny;
-
-        Vector256<float> vg2 = Vector256.Create(Gamma(2));
-        Vector256<float> vg3 = Vector256.Create(Gamma(3));
-        Vector256<float> vg5 = Vector256.Create(Gamma(5));
-        Vector256<float> maxZt = Avx.Max(Avx.AndNot(signBit, p0tz),
-                                 Avx.Max(Avx.AndNot(signBit, p1tz), Avx.AndNot(signBit, p2tz)));
-        Vector256<float> deltaZ = Avx.Multiply(vg3, maxZt);
-        Vector256<float> maxXt = Avx.Max(Avx.AndNot(signBit, p0tx),
-                                 Avx.Max(Avx.AndNot(signBit, p1tx), Avx.AndNot(signBit, p2tx)));
-        Vector256<float> maxYt = Avx.Max(Avx.AndNot(signBit, p0ty),
-                                 Avx.Max(Avx.AndNot(signBit, p1ty), Avx.AndNot(signBit, p2ty)));
-        Vector256<float> deltaX = Avx.Multiply(vg5, Avx.Add(maxXt, maxZt));
-        Vector256<float> deltaY = Avx.Multiply(vg5, Avx.Add(maxYt, maxZt));
-        Vector256<float> deltaE = Avx.Multiply(Vector256.Create(2f),
-            Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg2, maxXt), maxYt),
-                            Avx.Multiply(deltaY, maxXt)),
-                    Avx.Multiply(deltaX, maxYt)));
-        Vector256<float> maxE = Avx.Max(Avx.AndNot(signBit, e0),
-                                Avx.Max(Avx.AndNot(signBit, e1), Avx.AndNot(signBit, e2)));
-        Vector256<float> invDetV = Avx.Divide(Vector256.Create(1f), det);
-        Vector256<float> tV = Avx.Multiply(tScaled, invDetV);
-        Vector256<float> deltaT = Avx.Multiply(
-            Avx.Multiply(Vector256.Create(3f),
-                Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg3, maxE), maxZt),
-                                Avx.Multiply(deltaE, maxZt)),
-                        Avx.Multiply(deltaZ, maxE))),
-            Avx.AndNot(signBit, invDetV));
-        candMask &= (uint)Avx.MoveMask(Avx.Compare(tV, deltaT, FloatComparisonMode.OrderedGreaterThanNonSignaling));
-        if (candMask == 0)
-            return hitAny;
-
-        Avx.Store(buf, e0);
-        Avx.Store(buf + 8, e1);
-        Avx.Store(buf + 16, e2);
-        Avx.Store(buf + 24, det);
-        Avx.Store(buf + 32, tScaled);
-
-        while (candMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(candMask);
-            candMask &= candMask - 1;
-            float dL = buf[24 + lane];
-            float tsL = buf[32 + lane];
-            if (dL < 0f)
-            {
-                if (tsL >= 0f || tsL < tMax * dL)
-                    continue;
-            }
-            else
-            {
-                if (tsL <= 0f || tsL > tMax * dL)
-                    continue;
-            }
-
-            float invDet = 1f / dL;
-            float t = tsL * invDet;
-            tMax = t;
-            bestTi = new TriangleIntersection(buf[lane] * invDet, buf[8 + lane] * invDet, buf[16 + lane] * invDet, t);
-            bestLane = lane;
-            hitAny = true;
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8MultiClosest(Tri8Verts* verts, Tri8MultiLeaf ml, in Ray ray, in RayTriPrecomp rp,
-                                                  float* buf, ref float tMax, ref TriangleIntersection bestTi,
-                                                  ref int bestBlockIdx, ref int bestLane)
-    {
-        bool hitAny = false;
-        for (int b = 0; b < ml.NumBlocks; ++b)
-        {
-            int blkIdx = ml.FirstBlock + b;
-            int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
-            int lane = -1;
-            if (IntersectTri8Closest(verts + (nint)blkIdx, cnt, in ray, in rp, buf, ref tMax, ref bestTi, ref lane))
-            {
-                bestBlockIdx = blkIdx;
-                bestLane = lane;
-                hitAny = true;
-            }
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8Any(Tri8Verts* blk, int count, in Ray ray, in RayTriPrecomp rp, float tMax)
-    {
-        uint validMask = (1u << count) - 1u;
-        int offX = rp.Kx << 3, offY = rp.Ky << 3, offZ = rp.Kz << 3;
-        float* p0Base = blk->P0X, p1Base = blk->P1X, p2Base = blk->P2X;
-
-        Vector256<float> p0tx = Avx.Subtract(Avx.LoadVector256(p0Base + offX), rp.VOx);
-        Vector256<float> p0ty = Avx.Subtract(Avx.LoadVector256(p0Base + offY), rp.VOy);
-        Vector256<float> p0tz = Avx.Subtract(Avx.LoadVector256(p0Base + offZ), rp.VOz);
-
-        Vector256<float> p1tx = Avx.Subtract(Avx.LoadVector256(p1Base + offX), rp.VOx);
-        Vector256<float> p1ty = Avx.Subtract(Avx.LoadVector256(p1Base + offY), rp.VOy);
-        Vector256<float> p1tz = Avx.Subtract(Avx.LoadVector256(p1Base + offZ), rp.VOz);
-
-        Vector256<float> p2tx = Avx.Subtract(Avx.LoadVector256(p2Base + offX), rp.VOx);
-        Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
-        Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
-
-        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
-        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
-        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
-        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
-        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
-        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
-
-        Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
-        Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
-        Vector256<float> e2 = DiffOfProd8(p0tx, p1ty, p0ty, p1tx);
-
-        Vector256<float> zeroEdge = Avx.Or(
-            Avx.Compare(e0, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-            Avx.Or(Avx.Compare(e1, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-                   Avx.Compare(e2, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling)));
-        uint fbMask = (uint)Avx.MoveMask(zeroEdge) & validMask;
-        if (fbMask != 0)
-        {
-            validMask &= ~fbMask;
-            if (IntersectTri8AnyFallback(blk, fbMask, in ray, tMax))
-                return true;
-            if (validMask == 0)
-                return false;
-        }
-
-        Vector256<float> diffSign = Avx.AndNot(zeroEdge, Avx.Or(Avx.Xor(e0, e1), Avx.Xor(e1, e2)));
-        uint candMask = (~(uint)Avx.MoveMask(diffSign)) & validMask;
-        if (candMask == 0)
-            return false;
-
-        Vector256<float> det = Avx.Add(Avx.Add(e0, e1), e2);
-
-        p0tz = Avx.Multiply(p0tz, rp.VSz);
-        p1tz = Avx.Multiply(p1tz, rp.VSz);
-        p2tz = Avx.Multiply(p2tz, rp.VSz);
-        Vector256<float> tScaled = Fma.MultiplyAdd(e2, p2tz, Fma.MultiplyAdd(e1, p1tz, Avx.Multiply(e0, p0tz)));
-
-        Vector256<float> signBit = Vector256.Create(-0.0f);
-        Vector256<float> detSign = Avx.And(det, signBit);
-        Vector256<float> tScaledS = Avx.Xor(tScaled, detSign);
-        Vector256<float> tMaxDetS = Avx.Xor(Avx.Multiply(Vector256.Create(tMax), det), detSign);
-        Vector256<float> okT = Avx.And(
-            Avx.Compare(tScaledS, rp.VZero, FloatComparisonMode.OrderedGreaterThanNonSignaling),
-            Avx.Compare(tScaledS, tMaxDetS, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling));
-        candMask &= (uint)Avx.MoveMask(okT);
-        if (candMask == 0)
-            return false;
-
-        Vector256<float> vg2 = Vector256.Create(Gamma(2));
-        Vector256<float> vg3 = Vector256.Create(Gamma(3));
-        Vector256<float> vg5 = Vector256.Create(Gamma(5));
-        Vector256<float> maxZt = Avx.Max(Avx.AndNot(signBit, p0tz),
-                                 Avx.Max(Avx.AndNot(signBit, p1tz), Avx.AndNot(signBit, p2tz)));
-        Vector256<float> deltaZ = Avx.Multiply(vg3, maxZt);
-        Vector256<float> maxXt = Avx.Max(Avx.AndNot(signBit, p0tx),
-                                 Avx.Max(Avx.AndNot(signBit, p1tx), Avx.AndNot(signBit, p2tx)));
-        Vector256<float> maxYt = Avx.Max(Avx.AndNot(signBit, p0ty),
-                                 Avx.Max(Avx.AndNot(signBit, p1ty), Avx.AndNot(signBit, p2ty)));
-        Vector256<float> deltaX = Avx.Multiply(vg5, Avx.Add(maxXt, maxZt));
-        Vector256<float> deltaY = Avx.Multiply(vg5, Avx.Add(maxYt, maxZt));
-        Vector256<float> deltaE = Avx.Multiply(Vector256.Create(2f),
-            Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg2, maxXt), maxYt),
-                            Avx.Multiply(deltaY, maxXt)),
-                    Avx.Multiply(deltaX, maxYt)));
-        Vector256<float> maxE = Avx.Max(Avx.AndNot(signBit, e0),
-                                Avx.Max(Avx.AndNot(signBit, e1), Avx.AndNot(signBit, e2)));
-        Vector256<float> invDetV = Avx.Divide(Vector256.Create(1f), det);
-        Vector256<float> tV = Avx.Multiply(tScaled, invDetV);
-        Vector256<float> deltaT = Avx.Multiply(
-            Avx.Multiply(Vector256.Create(3f),
-                Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg3, maxE), maxZt),
-                                Avx.Multiply(deltaE, maxZt)),
-                        Avx.Multiply(deltaZ, maxE))),
-            Avx.AndNot(signBit, invDetV));
-        candMask &= (uint)Avx.MoveMask(Avx.Compare(tV, deltaT, FloatComparisonMode.OrderedGreaterThanNonSignaling));
-        return candMask != 0;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectTri8MultiAny(Tri8Verts* verts, Tri8MultiLeaf ml, in Ray ray, in RayTriPrecomp rp,
-                                              float tMax)
-    {
-        for (int b = 0; b < ml.NumBlocks; ++b)
-        {
-            int blkIdx = ml.FirstBlock + b;
-            int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
-            if (IntersectTri8Any(verts + (nint)blkIdx, cnt, in ray, in rp, tMax))
-                return true;
-        }
-        return false;
-    }
-
-    // ---- Alpha-Tested AVX2 8-Triangle Intersection (Zero SurfaceInteraction on Reject) ----
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private bool PassTriAlpha(Tri8Verts* blk, Tri8AlphaLane* laneMeta, int lane,
-                              float b0, float b1, float b2, float t, in Ray ray)
-    {
-        int batchIdx = laneMeta->BatchIdx;
-        if (batchIdx < 0)
-            return true; // opaque triangle packed in mixed Tri8Alpha block
-        TriMeshBatch batch = alphaTriBatches[batchIdx];
-        FloatTexture? alphaTex = batch.Alpha;
-        if (alphaTex == null)
-            return true;
-
-        Point2f uvHit = new(
-            b0 * laneMeta->U0 + b1 * laneMeta->U1 + b2 * laneMeta->U2,
-            b0 * laneMeta->V0 + b1 * laneMeta->V1 + b2 * laneMeta->V2);
-        Point3f pHit = new(
-            b0 * blk->P0X[lane] + b1 * blk->P1X[lane] + b2 * blk->P2X[lane],
-            b0 * blk->P0Y[lane] + b1 * blk->P1Y[lane] + b2 * blk->P2Y[lane],
-            b0 * blk->P0Z[lane] + b1 * blk->P1Z[lane] + b2 * blk->P2Z[lane]);
-        TextureEvalContext ctx = new() { p = pHit, uv = uvHit };
-        if (batch.Mesh.faceIndices != null)
-            ctx.faceIndex = batch.Mesh.faceIndices[batch.GetTriIndex(laneMeta->ElemIndex)];
-
-        float a;
-        if (alphaTex is FloatImageTexture fit)
-            a = fit.Evaluate(in ctx);
-        else if (alphaTex is FloatConstantTexture fct)
-            a = fct.Evaluate(in ctx);
-        else
-        {
-            Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
-            Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
-            Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
-            Normal3f gn = new(Normalize(Cross(p0 - p2, p1 - p2)));
-            if (batch.Mesh.reverseOrientation ^ batch.Mesh.transformSwapsHandedness)
-                gn = -gn;
-            ctx.n = gn;
-            a = alphaTex.Evaluate(in ctx);
-        }
-
-        if (a < 1f)
-        {
-            Float u = (a <= 0f) ? (Float)1 : HashFloat(ray.o, ray.d, t);
-            if (u > a)
-                return false;
-        }
-        return true;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private bool IntersectTri8AlphaClosestFallback(Tri8Verts* blk, Tri8AlphaLane* lanes, uint fbMask, in Ray ray,
-                                                   ref float tMax, ref TriangleIntersection bestTi, ref int bestLane)
-    {
-        bool hitAny = false;
-        while (fbMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(fbMask);
-            fbMask &= fbMask - 1;
-            Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
-            Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
-            Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
-            TriangleIntersection? ti = Triangle.IntersectTriangle(in ray, tMax, p0, p1, p2);
-            if (ti.HasValue && PassTriAlpha(blk, lanes + lane, lane, ti.Value.b0, ti.Value.b1, ti.Value.b2, ti.Value.t, in ray))
-            {
-                tMax = ti.Value.t;
-                bestTi = ti.Value;
-                bestLane = lane;
-                hitAny = true;
-            }
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private bool IntersectTri8AlphaAnyFallback(Tri8Verts* blk, Tri8AlphaLane* lanes, uint fbMask, in Ray ray, float tMax)
-    {
-        while (fbMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(fbMask);
-            fbMask &= fbMask - 1;
-            Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
-            Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
-            Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
-            TriangleIntersection? ti = Triangle.IntersectTriangle(in ray, tMax, p0, p1, p2);
-            if (ti.HasValue && PassTriAlpha(blk, lanes + lane, lane, ti.Value.b0, ti.Value.b1, ti.Value.b2, ti.Value.t, in ray))
-                return true;
-        }
-        return false;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private bool IntersectTri8AlphaClosest(Tri8Verts* blk, Tri8AlphaLane* lanes, int count, in Ray ray, in RayTriPrecomp rp,
-                                           float* buf, ref float tMax, ref TriangleIntersection bestTi, ref int bestLane)
-    {
-        uint validMask = (1u << count) - 1u;
-        int offX = rp.Kx << 3, offY = rp.Ky << 3, offZ = rp.Kz << 3;
-        float* p0Base = blk->P0X, p1Base = blk->P1X, p2Base = blk->P2X;
-
-        Vector256<float> p0tx = Avx.Subtract(Avx.LoadVector256(p0Base + offX), rp.VOx);
-        Vector256<float> p0ty = Avx.Subtract(Avx.LoadVector256(p0Base + offY), rp.VOy);
-        Vector256<float> p0tz = Avx.Subtract(Avx.LoadVector256(p0Base + offZ), rp.VOz);
-        Vector256<float> p1tx = Avx.Subtract(Avx.LoadVector256(p1Base + offX), rp.VOx);
-        Vector256<float> p1ty = Avx.Subtract(Avx.LoadVector256(p1Base + offY), rp.VOy);
-        Vector256<float> p1tz = Avx.Subtract(Avx.LoadVector256(p1Base + offZ), rp.VOz);
-        Vector256<float> p2tx = Avx.Subtract(Avx.LoadVector256(p2Base + offX), rp.VOx);
-        Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
-        Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
-
-        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
-        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
-        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
-        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
-        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
-        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
-
-        Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
-        Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
-        Vector256<float> e2 = DiffOfProd8(p0tx, p1ty, p0ty, p1tx);
-
-        bool hitAny = false;
-        Vector256<float> zeroEdge = Avx.Or(
-            Avx.Compare(e0, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-            Avx.Or(Avx.Compare(e1, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-                   Avx.Compare(e2, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling)));
-        uint fbMask = (uint)Avx.MoveMask(zeroEdge) & validMask;
-        if (fbMask != 0)
-        {
-            validMask &= ~fbMask;
-            hitAny = IntersectTri8AlphaClosestFallback(blk, lanes, fbMask, in ray, ref tMax, ref bestTi, ref bestLane);
-            if (validMask == 0)
-                return hitAny;
-        }
-
-        Vector256<float> diffSign = Avx.AndNot(zeroEdge, Avx.Or(Avx.Xor(e0, e1), Avx.Xor(e1, e2)));
-        uint candMask = (~(uint)Avx.MoveMask(diffSign)) & validMask;
-        if (candMask == 0)
-            return hitAny;
-
-        Vector256<float> det = Avx.Add(Avx.Add(e0, e1), e2);
-
-        p0tz = Avx.Multiply(p0tz, rp.VSz);
-        p1tz = Avx.Multiply(p1tz, rp.VSz);
-        p2tz = Avx.Multiply(p2tz, rp.VSz);
-        Vector256<float> tScaled = Fma.MultiplyAdd(e2, p2tz, Fma.MultiplyAdd(e1, p1tz, Avx.Multiply(e0, p0tz)));
-
-        Vector256<float> signBit = Vector256.Create(-0.0f);
-        Vector256<float> detSign = Avx.And(det, signBit);
-        Vector256<float> tScaledS = Avx.Xor(tScaled, detSign);
-        Vector256<float> tMaxDetS = Avx.Xor(Avx.Multiply(Vector256.Create(tMax), det), detSign);
-        Vector256<float> okT = Avx.And(
-            Avx.Compare(tScaledS, rp.VZero, FloatComparisonMode.OrderedGreaterThanNonSignaling),
-            Avx.Compare(tScaledS, tMaxDetS, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling));
-        candMask &= (uint)Avx.MoveMask(okT);
-        if (candMask == 0)
-            return hitAny;
-
-        Vector256<float> vg2 = Vector256.Create(Gamma(2));
-        Vector256<float> vg3 = Vector256.Create(Gamma(3));
-        Vector256<float> vg5 = Vector256.Create(Gamma(5));
-        Vector256<float> maxZt = Avx.Max(Avx.AndNot(signBit, p0tz),
-                                 Avx.Max(Avx.AndNot(signBit, p1tz), Avx.AndNot(signBit, p2tz)));
-        Vector256<float> deltaZ = Avx.Multiply(vg3, maxZt);
-        Vector256<float> maxXt = Avx.Max(Avx.AndNot(signBit, p0tx),
-                                 Avx.Max(Avx.AndNot(signBit, p1tx), Avx.AndNot(signBit, p2tx)));
-        Vector256<float> maxYt = Avx.Max(Avx.AndNot(signBit, p0ty),
-                                 Avx.Max(Avx.AndNot(signBit, p1ty), Avx.AndNot(signBit, p2ty)));
-        Vector256<float> deltaX = Avx.Multiply(vg5, Avx.Add(maxXt, maxZt));
-        Vector256<float> deltaY = Avx.Multiply(vg5, Avx.Add(maxYt, maxZt));
-        Vector256<float> deltaE = Avx.Multiply(Vector256.Create(2f),
-            Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg2, maxXt), maxYt),
-                            Avx.Multiply(deltaY, maxXt)),
-                    Avx.Multiply(deltaX, maxYt)));
-        Vector256<float> maxE = Avx.Max(Avx.AndNot(signBit, e0),
-                                Avx.Max(Avx.AndNot(signBit, e1), Avx.AndNot(signBit, e2)));
-        Vector256<float> invDetV = Avx.Divide(Vector256.Create(1f), det);
-        Vector256<float> tV = Avx.Multiply(tScaled, invDetV);
-        Vector256<float> deltaT = Avx.Multiply(
-            Avx.Multiply(Vector256.Create(3f),
-                Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg3, maxE), maxZt),
-                                Avx.Multiply(deltaE, maxZt)),
-                        Avx.Multiply(deltaZ, maxE))),
-            Avx.AndNot(signBit, invDetV));
-        candMask &= (uint)Avx.MoveMask(Avx.Compare(tV, deltaT, FloatComparisonMode.OrderedGreaterThanNonSignaling));
-        if (candMask == 0)
-            return hitAny;
-
-        Avx.Store(buf, e0);
-        Avx.Store(buf + 8, e1);
-        Avx.Store(buf + 16, e2);
-        Avx.Store(buf + 24, det);
-        Avx.Store(buf + 32, tScaled);
-
-        while (candMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(candMask);
-            candMask &= candMask - 1;
-            float dL = buf[24 + lane];
-            float tsL = buf[32 + lane];
-            if (dL < 0f)
-            {
-                if (tsL >= 0f || tsL < tMax * dL) continue;
-            }
-            else
-            {
-                if (tsL <= 0f || tsL > tMax * dL) continue;
-            }
-
-            float invDet = 1f / dL;
-            float t = tsL * invDet;
-            float b0 = buf[lane] * invDet, b1 = buf[8 + lane] * invDet, b2 = buf[16 + lane] * invDet;
-            if (!PassTriAlpha(blk, lanes + lane, lane, b0, b1, b2, t, in ray))
-                continue;
-
-            tMax = t;
-            bestTi = new TriangleIntersection(b0, b1, b2, t);
-            bestLane = lane;
-            hitAny = true;
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private bool IntersectTri8AlphaAny(Tri8Verts* blk, Tri8AlphaLane* lanes, int count, in Ray ray, in RayTriPrecomp rp,
-                                       float tMax)
-    {
-        uint validMask = (1u << count) - 1u;
-        int offX = rp.Kx << 3, offY = rp.Ky << 3, offZ = rp.Kz << 3;
-        float* p0Base = blk->P0X, p1Base = blk->P1X, p2Base = blk->P2X;
-
-        Vector256<float> p0tx = Avx.Subtract(Avx.LoadVector256(p0Base + offX), rp.VOx);
-        Vector256<float> p0ty = Avx.Subtract(Avx.LoadVector256(p0Base + offY), rp.VOy);
-        Vector256<float> p0tz = Avx.Subtract(Avx.LoadVector256(p0Base + offZ), rp.VOz);
-        Vector256<float> p1tx = Avx.Subtract(Avx.LoadVector256(p1Base + offX), rp.VOx);
-        Vector256<float> p1ty = Avx.Subtract(Avx.LoadVector256(p1Base + offY), rp.VOy);
-        Vector256<float> p1tz = Avx.Subtract(Avx.LoadVector256(p1Base + offZ), rp.VOz);
-        Vector256<float> p2tx = Avx.Subtract(Avx.LoadVector256(p2Base + offX), rp.VOx);
-        Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
-        Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
-
-        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
-        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
-        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
-        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
-        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
-        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
-
-        Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
-        Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
-        Vector256<float> e2 = DiffOfProd8(p0tx, p1ty, p0ty, p1tx);
-
-        Vector256<float> zeroEdge = Avx.Or(
-            Avx.Compare(e0, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-            Avx.Or(Avx.Compare(e1, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling),
-                   Avx.Compare(e2, rp.VZero, FloatComparisonMode.OrderedEqualNonSignaling)));
-        uint fbMask = (uint)Avx.MoveMask(zeroEdge) & validMask;
-        if (fbMask != 0)
-        {
-            validMask &= ~fbMask;
-            if (IntersectTri8AlphaAnyFallback(blk, lanes, fbMask, in ray, tMax))
-                return true;
-            if (validMask == 0)
-                return false;
-        }
-
-        Vector256<float> diffSign = Avx.AndNot(zeroEdge, Avx.Or(Avx.Xor(e0, e1), Avx.Xor(e1, e2)));
-        uint candMask = (~(uint)Avx.MoveMask(diffSign)) & validMask;
-        if (candMask == 0)
-            return false;
-
-        Vector256<float> det = Avx.Add(Avx.Add(e0, e1), e2);
-
-        p0tz = Avx.Multiply(p0tz, rp.VSz);
-        p1tz = Avx.Multiply(p1tz, rp.VSz);
-        p2tz = Avx.Multiply(p2tz, rp.VSz);
-        Vector256<float> tScaled = Fma.MultiplyAdd(e2, p2tz, Fma.MultiplyAdd(e1, p1tz, Avx.Multiply(e0, p0tz)));
-
-        Vector256<float> signBit = Vector256.Create(-0.0f);
-        Vector256<float> detSign = Avx.And(det, signBit);
-        Vector256<float> tScaledS = Avx.Xor(tScaled, detSign);
-        Vector256<float> tMaxDetS = Avx.Xor(Avx.Multiply(Vector256.Create(tMax), det), detSign);
-        Vector256<float> okT = Avx.And(
-            Avx.Compare(tScaledS, rp.VZero, FloatComparisonMode.OrderedGreaterThanNonSignaling),
-            Avx.Compare(tScaledS, tMaxDetS, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling));
-        candMask &= (uint)Avx.MoveMask(okT);
-        if (candMask == 0)
-            return false;
-
-        Vector256<float> vg2 = Vector256.Create(Gamma(2));
-        Vector256<float> vg3 = Vector256.Create(Gamma(3));
-        Vector256<float> vg5 = Vector256.Create(Gamma(5));
-        Vector256<float> maxZt = Avx.Max(Avx.AndNot(signBit, p0tz),
-                                 Avx.Max(Avx.AndNot(signBit, p1tz), Avx.AndNot(signBit, p2tz)));
-        Vector256<float> deltaZ = Avx.Multiply(vg3, maxZt);
-        Vector256<float> maxXt = Avx.Max(Avx.AndNot(signBit, p0tx),
-                                 Avx.Max(Avx.AndNot(signBit, p1tx), Avx.AndNot(signBit, p2tx)));
-        Vector256<float> maxYt = Avx.Max(Avx.AndNot(signBit, p0ty),
-                                 Avx.Max(Avx.AndNot(signBit, p1ty), Avx.AndNot(signBit, p2ty)));
-        Vector256<float> deltaX = Avx.Multiply(vg5, Avx.Add(maxXt, maxZt));
-        Vector256<float> deltaY = Avx.Multiply(vg5, Avx.Add(maxYt, maxZt));
-        Vector256<float> deltaE = Avx.Multiply(Vector256.Create(2f),
-            Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg2, maxXt), maxYt),
-                            Avx.Multiply(deltaY, maxXt)),
-                    Avx.Multiply(deltaX, maxYt)));
-        Vector256<float> maxE = Avx.Max(Avx.AndNot(signBit, e0),
-                                Avx.Max(Avx.AndNot(signBit, e1), Avx.AndNot(signBit, e2)));
-        Vector256<float> invDetV = Avx.Divide(Vector256.Create(1f), det);
-        Vector256<float> tV = Avx.Multiply(tScaled, invDetV);
-        Vector256<float> deltaT = Avx.Multiply(
-            Avx.Multiply(Vector256.Create(3f),
-                Avx.Add(Avx.Add(Avx.Multiply(Avx.Multiply(vg3, maxE), maxZt),
-                                Avx.Multiply(deltaE, maxZt)),
-                        Avx.Multiply(deltaZ, maxE))),
-            Avx.AndNot(signBit, invDetV));
-        candMask &= (uint)Avx.MoveMask(Avx.Compare(tV, deltaT, FloatComparisonMode.OrderedGreaterThanNonSignaling));
-        if (candMask == 0)
-            return false;
-
-        float* buf = stackalloc float[4 * 8];
-        Avx.Store(buf, Avx.Multiply(e0, invDetV));
-        Avx.Store(buf + 8, Avx.Multiply(e1, invDetV));
-        Avx.Store(buf + 16, Avx.Multiply(e2, invDetV));
-        Avx.Store(buf + 24, tV);
-
-        while (candMask != 0)
-        {
-            int lane = BitOperations.TrailingZeroCount(candMask);
-            candMask &= candMask - 1;
-            if (PassTriAlpha(blk, lanes + lane, lane, buf[lane], buf[8 + lane], buf[16 + lane], buf[24 + lane], in ray))
-                return true;
-        }
-        return false;
     }
 
     // Pure and mixed leaves use the same object-space kernel as Curve.Intersect.
@@ -4992,7 +4219,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     }
 
     // Stackless closest-hit traversal when the 8-wide root has only leaf children
-    // (eliminates the 224-entry traversal stack and interior loop while preserving exact closest-first order & ties).
+    // (eliminates the 224-entry traversal stack and interior loop while preserving binary traversal order).
     [SkipLocalsInit]
     private bool IntersectRootLeafOnly<TSlab>(in Ray ray, float tMax, float invX, float invY, float invZ,
                                               ref RawHit outHit, ref ShapeIntersection outGenericSi)
@@ -5048,7 +4275,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
         else
         {
-            hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+            hitMask = TestNodeSlowSlab(node, ray, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
                                        rayOx, rayOy, rayOz, invX, invY, invZ,
                                        vZero, vInf, vPad, vSlabTMax, out tMinV);
         }
@@ -5074,92 +4301,21 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Unsafe.SkipInit(out PrimRef bestMixedRef);
         bool hasInstHit = false;
 
-        int i0 = BitOperations.TrailingZeroCount(hitMask);
-        hitMask &= hitMask - 1;
-        if (hitMask == 0)
+        uint order = (hitMask & (hitMask - 1)) == 0
+            ? (uint)(8 | BitOperations.TrailingZeroCount(hitMask))
+            : OrderedChildren(node, hitMask, Octant(ray));
+        while (order != 0)
         {
-            IntersectSingleLeafClosest(node->Child[i0], node->ChildType[i0], in ray, in triPrecomp,
-                                       triScratch,
+            int shift = BitOperations.TrailingZeroCount(order) & ~3;
+            int i = (int)(order >> shift) & 7;
+            order &= ~(15u << shift);
+            if (tMinV.GetElement(i) >= slabTMax)
+                continue;
+            IntersectSingleLeafClosest(node->Child[i], node->ChildType[i], ray, triPrecomp, triScratch,
                                        ref curTMax, ref slabTMax, ref bestHitKind,
                                        ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
                                        ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
                                        ref outHit, ref outGenericSi, ref hasInstHit);
-        }
-        else
-        {
-            float* tMins = stackalloc float[8];
-            Avx.Store(tMins, tMinV);
-            int i1 = BitOperations.TrailingZeroCount(hitMask);
-            hitMask &= hitMask - 1;
-            if (hitMask == 0)
-            {
-                float tm0 = tMins[i0], tm1 = tMins[i1];
-                int firstChild, secondChild;
-                float secondTMin;
-                if (tm0 <= tm1)
-                {
-                    firstChild = i0;
-                    secondChild = i1;
-                    secondTMin = tm1;
-                }
-                else
-                {
-                    firstChild = i1;
-                    secondChild = i0;
-                    secondTMin = tm0;
-                }
-                IntersectSingleLeafClosest(node->Child[firstChild], node->ChildType[firstChild], in ray, in triPrecomp,
-                                           triScratch,
-                                           ref curTMax, ref slabTMax, ref bestHitKind,
-                                           ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                           ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
-                                           ref outHit, ref outGenericSi, ref hasInstHit);
-                if (secondTMin < slabTMax)
-                {
-                    IntersectSingleLeafClosest(node->Child[secondChild], node->ChildType[secondChild], in ray, in triPrecomp,
-                                               triScratch,
-                                               ref curTMax, ref slabTMax, ref bestHitKind,
-                                               ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                               ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
-                                               ref outHit, ref outGenericSi, ref hasInstHit);
-                }
-            }
-            else
-            {
-                StackItem* smallStack = stackalloc StackItem[8];
-                int sp = 0;
-                smallStack[sp++] = new StackItem { Index = node->Child[i0], Type = node->ChildType[i0], TMin = tMins[i0] };
-                smallStack[sp++] = new StackItem { Index = node->Child[i1], Type = node->ChildType[i1], TMin = tMins[i1] };
-                while (hitMask != 0)
-                {
-                    int ii = BitOperations.TrailingZeroCount(hitMask);
-                    hitMask &= hitMask - 1;
-                    smallStack[sp++] = new StackItem { Index = node->Child[ii], Type = node->ChildType[ii], TMin = tMins[ii] };
-                }
-                for (int a = 1; a < sp; ++a)
-                {
-                    StackItem key = smallStack[a];
-                    int b = a - 1;
-                    while (b >= 0 && smallStack[b].TMin < key.TMin)
-                    {
-                        smallStack[b + 1] = smallStack[b];
-                        --b;
-                    }
-                    smallStack[b + 1] = key;
-                }
-                while (sp > 0)
-                {
-                    StackItem next = smallStack[--sp];
-                    if (next.TMin >= slabTMax)
-                        break;
-                    IntersectSingleLeafClosest(next.Index, next.Type, in ray, in triPrecomp,
-                                               triScratch,
-                                               ref curTMax, ref slabTMax, ref bestHitKind,
-                                               ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                               ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
-                                               ref outHit, ref outGenericSi, ref hasInstHit);
-                }
-            }
         }
 
         GC.KeepAlive(this);
@@ -5184,13 +4340,15 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                             ref RawHit outHit, ref ShapeIntersection outGenericSi, ref bool hasInstHit)
     {
         byte curTag = (byte)(curType & 0x0F);
+        if (!IntersectLeafBounds(curTag, curIdx, ray, slabTMax))
+            return;
         if (curTag == TAG_TRI8_SINGLE)
         {
-            int lane = -1;
+            int lane = bestHitKind == HIT_NONE ? -1 : -2;
             if (IntersectTri8Closest(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, triScratch,
                                      ref curTMax, ref bestTriTi, ref lane))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
                 bestTriBlockIdx = curIdx;
                 bestTriLane = lane;
                 bestHitKind = HIT_TRI;
@@ -5202,7 +4360,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             if (IntersectTri8MultiClosest(tri8Verts, tri8MultiLeaves[curIdx], in ray, in triPrecomp, triScratch,
                                           ref curTMax, ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
                 bestHitKind = HIT_TRI;
                 hasInstHit = false;
             }
@@ -5217,18 +4375,18 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                                               ref bestTriTi, ref bestBlpIsect, ref bestMixedRef,
                                               ref outHit, ref outGenericSi, ref hasInstHit))
                 {
-                    slabTMax = NextFloatUp(curTMax);
+                    slabTMax = curTMax;
                 }
             }
         }
         else if (curTag == TAG_TRI8_ALPHA_SINGLE)
         {
-            int lane = -1;
+            int lane = bestHitKind == HIT_NONE ? -1 : -2;
             if (IntersectTri8AlphaClosest(tri8AlphaVerts + (nint)curIdx, tri8AlphaLanes + ((nint)curIdx << 3),
                                           curType >> 4, in ray, in triPrecomp, triScratch,
                                           ref curTMax, ref bestTriTi, ref lane))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
                 bestAlphaLaneIdx = ((long)curIdx << 3) + lane;
                 bestHitKind = HIT_TRI_ALPHA;
                 hasInstHit = false;
@@ -5239,7 +4397,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             if (IntersectTri8AlphaMultiClosest(curIdx, in ray, in triPrecomp, triScratch,
                                                ref curTMax, ref bestTriTi, ref bestAlphaLaneIdx))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
                 bestHitKind = HIT_TRI_ALPHA;
                 hasInstHit = false;
             }
@@ -5262,7 +4420,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 if (IntersectCurve(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, curTMax, ref outGenericSi, true))
                 {
                     curTMax = outGenericSi.tHit;
-                    slabTMax = NextFloatUp(curTMax);
+                    slabTMax = curTMax;
                     bestHitKind = HIT_GENERIC;
                     hasInstHit = false;
                 }
@@ -5272,7 +4430,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         {
             if (IntersectQuadLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestBlpIsect, ref bestQuadIdx))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
                 bestHitKind = HIT_QUAD;
                 hasInstHit = false;
             }
@@ -5282,7 +4440,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             if (IntersectInstanceLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestHitKind,
                                              ref outHit, ref outGenericSi, ref hasInstHit))
             {
-                slabTMax = NextFloatUp(curTMax);
+                slabTMax = curTMax;
             }
         }
     }
@@ -5352,7 +4510,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
 
         Span<StackItem> stack = stackalloc StackItem[224];
-        float* tMins = stackalloc float[8];
         float* triScratch = stackalloc float[5 * 8];
         int sp = 0;
 
@@ -5411,7 +4568,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else
                 {
-                    hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+                    hitMask = TestNodeSlowSlab(node, ray, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
                                                rayOx, rayOy, rayOz, invX, invY, invZ,
                                                vZero, vInf, vPad, vSlabTMax, out tMinV);
                 }
@@ -5429,171 +4586,39 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     }
 
                     stack = ReserveChildren(stack, sp);
-                    Avx.Store(tMins, tMinV);
-                    int i1 = BitOperations.TrailingZeroCount(hitMask);
-                    hitMask &= hitMask - 1;
-                    if (hitMask == 0)
+                    uint order = OrderedChildren(node, hitMask | (1u << i0), Octant(ray));
+                    // Push in reverse binary order, leaving the first
+                    // child in the current slot. Near distance only prunes.
+                    while (true)
                     {
-                        float tm0 = tMins[i0], tm1 = tMins[i1];
-                        if (tm0 <= tm1)
+                        int shift = BitOperations.Log2(order) & ~3;
+                        int i = (int)(order >> shift) & 7;
+                        order &= ~(15u << shift);
+                        if (order == 0)
                         {
-                            stack[sp++] = new StackItem { Index = node->Child[i1], Type = node->ChildType[i1], TMin = tm1 };
-                            curIdx = node->Child[i0];
-                            curType = node->ChildType[i0];
+                            curIdx = node->Child[i];
+                            curType = node->ChildType[i];
+                            break;
                         }
-                        else
+                        stack[sp++] = new StackItem
                         {
-                            stack[sp++] = new StackItem { Index = node->Child[i0], Type = node->ChildType[i0], TMin = tm0 };
-                            curIdx = node->Child[i1];
-                            curType = node->ChildType[i1];
-                        }
-                        PrefetchChild(curIdx, curType);
-                        continue;
+                            Index = node->Child[i], Type = node->ChildType[i], TMin = tMinV.GetElement(i)
+                        };
                     }
-
-                    // 3..8 hits: insertion sort descending so nearest pops last (directly into curIdx)
-                    int startSp = sp;
-                    stack[sp++] = new StackItem { Index = node->Child[i0], Type = node->ChildType[i0], TMin = tMins[i0] };
-                    stack[sp++] = new StackItem { Index = node->Child[i1], Type = node->ChildType[i1], TMin = tMins[i1] };
-                    while (hitMask != 0)
-                    {
-                        int ii = BitOperations.TrailingZeroCount(hitMask);
-                        hitMask &= hitMask - 1;
-                        stack[sp++] = new StackItem { Index = node->Child[ii], Type = node->ChildType[ii], TMin = tMins[ii] };
-                    }
-                    for (int a = startSp + 1; a < sp; ++a)
-                    {
-                        StackItem key = stack[a];
-                        int b = a - 1;
-                        while (b >= startSp && stack[b].TMin < key.TMin)
-                        {
-                            stack[b + 1] = stack[b];
-                            --b;
-                        }
-                        stack[b + 1] = key;
-                    }
-                    StackItem near = stack[--sp];
-                    curIdx = near.Index;
-                    curType = near.Type;
                     PrefetchChild(curIdx, curType);
                     continue;
                 }
             }
             else
             {
-                // Prefetch next unpruned stack entry while intersecting this leaf
                 if (sp > 0 && stack[sp - 1].TMin < slabTMax)
                     PrefetchChild(stack[sp - 1].Index, stack[sp - 1].Type);
-
-                if (curTag == TAG_TRI8_SINGLE)
-                {
-                    int lane = -1;
-                    if (IntersectTri8Closest(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, triScratch,
-                                             ref curTMax, ref bestTriTi, ref lane))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                        bestTriBlockIdx = curIdx;
-                        bestTriLane = lane;
-                        bestHitKind = HIT_TRI;
-                        hasInstHit = false;
-                    }
-                }
-                else if (curTag == TAG_TRI8_MULTI)
-                {
-                    if (IntersectTri8MultiClosest(tri8Verts, tri8MultiLeaves[curIdx], in ray, in triPrecomp, triScratch,
-                                                  ref curTMax, ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                        bestHitKind = HIT_TRI;
-                        hasInstHit = false;
-                    }
-                }
-                else if (curTag == TAG_TRI8_ALPHA_SINGLE)
-                {
-                    int lane = -1;
-                    if (IntersectTri8AlphaClosest(tri8AlphaVerts + (nint)curIdx, tri8AlphaLanes + ((nint)curIdx << 3),
-                                                  curType >> 4, in ray, in triPrecomp, triScratch,
-                                                  ref curTMax, ref bestTriTi, ref lane))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                        bestAlphaLaneIdx = ((long)curIdx << 3) + lane;
-                        bestHitKind = HIT_TRI_ALPHA;
-                        hasInstHit = false;
-                    }
-                }
-                else if (curTag == TAG_TRI8_ALPHA_MULTI)
-                {
-                    if (IntersectTri8AlphaMultiClosest(curIdx, in ray, in triPrecomp, triScratch,
-                                                       ref curTMax, ref bestTriTi, ref bestAlphaLaneIdx))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                        bestHitKind = HIT_TRI_ALPHA;
-                        hasInstHit = false;
-                    }
-                }
-                else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
-                {
-                    int first = curIdx;
-                    int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
-                    if (cnt == 0)
-                    {
-                        HotRangeLeaf rl = hotCurveMultiLeaves[curIdx];
-                        first = rl.First;
-                        cnt = rl.Count;
-                    }
-                    HotCurve* hcPtr = hotCurves + (nint)first;
-                    for (int i = 0; i < cnt; ++i)
-                    {
-                        if (i + 1 < cnt)
-                            Sse.Prefetch0(hcPtr + i + 1);
-                        if (IntersectCurve(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, curTMax, ref outGenericSi, true))
-                        {
-                            curTMax = outGenericSi.tHit;
-                            slabTMax = NextFloatUp(curTMax);
-                            vSlabTMax = Vector256.Create(slabTMax);
-                            bestHitKind = HIT_GENERIC;
-                            hasInstHit = false;
-                        }
-                    }
-                }
-                else if (curTag == TAG_QUAD_SINGLE || curTag == TAG_QUAD_MULTI)
-                {
-                    if (IntersectQuadLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestBlpIsect, ref bestQuadIdx))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                        bestHitKind = HIT_QUAD;
-                        hasInstHit = false;
-                    }
-                }
-                else if (curTag == TAG_INSTANCE_SINGLE || curTag == TAG_INSTANCE_MULTI)
-                {
-                    if (IntersectInstanceLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestHitKind,
-                                                     ref outHit, ref outGenericSi, ref hasInstHit))
-                    {
-                        slabTMax = NextFloatUp(curTMax);
-                        vSlabTMax = Vector256.Create(slabTMax);
-                    }
-                }
-                else if (curTag == TAG_GENERIC_LEAF)
-                {
-                    HotRangeLeaf gl = genericLeaves[curIdx];
-                    for (int i = 0; i < gl.Count; ++i)
-                    {
-                        PrimRef pr = genericPrimRefs[(nint)(gl.First + i)];
-                        if (IntersectMixedPrimClosest(pr, in ray, ref curTMax, ref bestHitKind,
-                                                      ref bestTriTi, ref bestBlpIsect, ref bestMixedRef,
-                                                      ref outHit, ref outGenericSi, ref hasInstHit))
-                        {
-                            slabTMax = NextFloatUp(curTMax);
-                            vSlabTMax = Vector256.Create(slabTMax);
-                        }
-                    }
-                }
+                IntersectSingleLeafClosest(curIdx, curType, ray, triPrecomp, triScratch,
+                                           ref curTMax, ref slabTMax, ref bestHitKind,
+                                           ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
+                                           ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                           ref outHit, ref outGenericSi, ref hasInstHit);
+                vSlabTMax = Vector256.Create(slabTMax);
             }
 
             // Pop next unpruned node from stack
@@ -6001,7 +5026,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
         else
         {
-            hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+            hitMask = TestNodeSlowSlab(node, ray, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
                                        rayOx, rayOy, rayOz, invX, invY, invZ,
                                        vZero, vInf, vPad, vSlabTMax, out _);
         }
@@ -6025,6 +5050,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             byte curType = node->ChildType[ii];
             byte curTag = (byte)(curType & 0x0F);
 
+            if (!IntersectLeafBounds(curTag, curIdx, ray, slabTMax))
+                continue;
             if (curTag == TAG_TRI8_SINGLE)
             {
                 if (IntersectTri8Any(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, tMax))
@@ -6225,7 +5252,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else
                 {
-                    hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+                    hitMask = TestNodeSlowSlab(node, ray, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
                                                rayOx, rayOy, rayOz, invX, invY, invZ,
                                                vZero, vInf, vPad, vSlabTMax, out _);
                 }
@@ -6280,6 +5307,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 if (sp > 0)
                     PrefetchChild(stackIdx[sp - 1], stackType[sp - 1]);
 
+                if (!IntersectLeafBounds(curTag, curIdx, ray, slabTMax))
+                    goto NextChild;
                 if (curTag == TAG_TRI8_SINGLE)
                 {
                     if (IntersectTri8Any(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, tMax))
@@ -6376,6 +5405,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
             }
 
+        NextChild:
             if (sp == 0)
             {
                 GC.KeepAlive(this);

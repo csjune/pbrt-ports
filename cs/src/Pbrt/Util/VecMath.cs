@@ -220,9 +220,17 @@ public partial struct Bounds3f
         for (int i = 0; i < 3; ++i)
         {
             // Update interval for _i_th bounding box slab
+            if (d[i] == 0)
+            {
+                // A ray parallel to a face stays in the closed slab.
+                if (o[i] < pMin[i] || o[i] > pMax[i])
+                    return false;
+                continue;
+            }
             Float invRayDir = 1 / d[i];
-            Float tNear = (pMin[i] - o[i]) * invRayDir;
-            Float tFar = (pMax[i] - o[i]) * invRayDir;
+            // Nonzero subnormal components can overflow the reciprocal.
+            Float tNear = IsInf(invRayDir) ? (pMin[i] - o[i]) / d[i] : (pMin[i] - o[i]) * invRayDir;
+            Float tFar = IsInf(invRayDir) ? (pMax[i] - o[i]) / d[i] : (pMax[i] - o[i]) * invRayDir;
             // Update parametric interval from slab intersection $t$ values
             if (tNear > tFar)
                 (tNear, tFar) = (tFar, tNear);
@@ -242,6 +250,10 @@ public partial struct Bounds3f
     public readonly bool IntersectP(Point3f o, Vector3f d, Float raytMax, Vector3f invDir,
                                     ReadOnlySpan<int> dirIsNeg)
     {
+        // Keep the BVH's open ray interval on the scalar fallback too.
+        if (IsInf(invDir.x) || IsInf(invDir.y) || IsInf(invDir.z))
+            return IntersectP(o, d, raytMax, out Float t0, out Float t1) && t0 < raytMax && t1 > 0;
+
         // Check for ray intersection against $x$ and $y$ slabs
         Float tMin = (this[dirIsNeg[0]].x - o.x) * invDir.x;
         Float tMax = (this[1 - dirIsNeg[0]].x - o.x) * invDir.x;
@@ -513,16 +525,10 @@ public struct Frame
     public readonly Normal3f ToLocal(Normal3f n) => new(Dot(n, x), Dot(n, y), Dot(n, z));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f FromLocal(Vector3f v) =>
-        new(FMA(v.z, z.x, FMA(v.y, y.x, v.x * x.x)),
-            FMA(v.z, z.y, FMA(v.y, y.y, v.x * x.y)),
-            FMA(v.z, z.z, FMA(v.y, y.z, v.x * x.z)));
+    public readonly Vector3f FromLocal(Vector3f v) => v.x * x + v.y * y + v.z * z;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Normal3f FromLocal(Normal3f n) =>
-        new(FMA(n.z, z.x, FMA(n.y, y.x, n.x * x.x)),
-            FMA(n.z, z.y, FMA(n.y, y.y, n.x * x.y)),
-            FMA(n.z, z.z, FMA(n.y, y.z, n.x * x.z)));
+    public readonly Normal3f FromLocal(Normal3f n) => new(n.x * x + n.y * y + n.z * z);
 
     public override readonly string ToString() => $"[ Frame x: {x} y: {y} z: {z} ]";
 }
@@ -666,6 +672,74 @@ public static partial class Util
                    DifferenceOfProducts(v.z, w.x, v.x, w.z),
                    DifferenceOfProducts(v.x, w.y, v.y, w.x));
     }
+
+#if PBRT_FLOAT_AS_DOUBLE
+    internal const Float GeometryScaleLimit = 316912650057057350374175801344.0; // 2^98
+#else
+    internal const Float GeometryScaleLimit = 1 << 30;
+#endif
+
+    // Return an exact power of two. Keep the original evaluation order at
+    // ordinary scales and leave room for products and squared lengths.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Float GeometryScale(Float magnitude)
+    {
+#if PBRT_FLOAT_AS_DOUBLE
+        const int fractionBits = 52;
+#else
+        const int fractionBits = 23;
+#endif
+        if (magnitude == 0 || (magnitude >= 1 / GeometryScaleLimit && magnitude <= GeometryScaleLimit))
+            return 1;
+        var bits = FloatToBits(magnitude);
+        return FMath.Max(BitsToFloat((bits >> fractionBits) << fractionBits), FloatMin);
+    }
+
+    internal static Vector3f ScaleForProducts(Vector3f v)
+    {
+        Float scale = GeometryScale(MaxComponentValue(Abs(v)));
+        return scale == 1 ? v : v / scale;
+    }
+
+    // Each component needs its own product scale. Scaling the edges as a
+    // whole can erase the small term left after cancellation.
+    private static Float ScaledDeterminant(Float a, Float b, Float c, Float d, out int exponent)
+    {
+        const int zero = -8192;
+        Float ma = CpuMath.Frexp(a, out int ea), mb = CpuMath.Frexp(b, out int eb);
+        Float mc = CpuMath.Frexp(c, out int ec), md = CpuMath.Frexp(d, out int ed);
+        int left = ma != 0 && mb != 0 ? ea + eb : zero;
+        int right = mc != 0 && md != 0 ? ec + ed : zero;
+        int common = Math.Max(left, right);
+        Float diff = DifferenceOfProducts(CpuMath.ScaleB(ma, left - common), mb,
+                                          CpuMath.ScaleB(mc, right - common), md);
+        Float m = CpuMath.Frexp(diff, out int e);
+        exponent = m == 0 ? zero : common + e;
+        return m;
+    }
+
+    internal static Vector3f ScaledCross(Vector3f a, Vector3f b, out int exponent)
+    {
+        exponent = 0;
+        Vector3f extent = Max(Abs(a), Abs(b));
+        if (GeometryScale(extent.x) == 1 && GeometryScale(extent.y) == 1 && GeometryScale(extent.z) == 1)
+        {
+            Vector3f n = Cross(a, b);
+            if (LengthSquared(n) >= FloatMin)
+                return n;
+        }
+        if (!Float.IsFinite(a.x) || !Float.IsFinite(a.y) || !Float.IsFinite(a.z) ||
+            !Float.IsFinite(b.x) || !Float.IsFinite(b.y) || !Float.IsFinite(b.z))
+            return Cross(a, b);
+        Float x = ScaledDeterminant(a.y, b.z, a.z, b.y, out int ex);
+        Float y = ScaledDeterminant(a.z, b.x, a.x, b.z, out int ey);
+        Float z = ScaledDeterminant(a.x, b.y, a.y, b.x, out int ez);
+        exponent = Math.Max(ex, Math.Max(ey, ez));
+        return new(CpuMath.ScaleB(x, ex - exponent), CpuMath.ScaleB(y, ey - exponent),
+                   CpuMath.ScaleB(z, ez - exponent));
+    }
+
+    internal static Vector3f CrossForDirection(Vector3f a, Vector3f b) => ScaledCross(a, b, out _);
 
     public static void CoordinateSystem(Vector3f v1, out Vector3f v2, out Vector3f v3)
     {
@@ -954,12 +1028,12 @@ public static partial class Util
         Float phi = (r == 0 ? 1 : (vp - up) / r + 1) * Pi / 4;
 
         // Find $z$ coordinate for spherical direction
-        Float z = FMath.CopySign(FMA(-r, r, (Float)1), signedDistance);
+        Float z = FMath.CopySign(1 - Sqr(r), signedDistance);
 
         // Compute $\cos\phi$ and $\sin\phi$ for original quadrant and return vector
         Float cosPhi = FMath.CopySign(FMath.Cos(phi), u);
         Float sinPhi = FMath.CopySign(FMath.Sin(phi), v);
-        Float rad = SafeSqrt(FMA(-r, r, (Float)2));
+        Float rad = SafeSqrt(2 - Sqr(r));
         return new Vector3f((cosPhi * r) * rad, (sinPhi * r) * rad, z);
     }
 

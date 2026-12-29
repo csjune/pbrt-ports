@@ -40,7 +40,7 @@ public static partial class Util
         const Float kb = 1.3806488e-23f;
         // Return emitted radiance for blackbody at wavelength _lambda_
         Float l = lambda * 1e-9f;
-        Float Le = (2 * h * c * c) / (Pow(l, 5) * (FastExp((float)((h * c) / (l * kb * T))) - 1));
+        Float Le = (2 * h * c * c) / (Pow(l, 5) * (FastExp((h * c) / (l * kb * T)) - 1));
         CHECK(!IsNaN(Le));
         return Le;
     }
@@ -92,105 +92,15 @@ public static partial class Util
 #endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static Vector128<float> SimdExp4(Vector128<float> x)
-    {
-        // Full-precision (< 1 ULP) float32 exp(x) using Cody-Waite range reduction and degree-6 polynomial.
-        Vector128<float> xClamped = SimdMax(Vector128.Create(-103.972077f), SimdMin(Vector128.Create(88.722839f), x));
-        Vector128<float> n = Vector128.Round(xClamped * Vector128.Create(1.4426950408889634f));
-        Vector128<float> r = SimdFma(n, Vector128.Create(-0.693145751953125f), xClamped);
-        r = SimdFma(n, Vector128.Create(-1.428606765330187e-6f), r);
-
-        Vector128<float> p = Vector128.Create(1.3888889e-3f);
-        p = SimdFma(r, p, Vector128.Create(8.3333333e-3f));
-        p = SimdFma(r, p, Vector128.Create(4.1666667e-2f));
-        p = SimdFma(r, p, Vector128.Create(1.6666667e-1f));
-        p = SimdFma(r, p, Vector128.Create(0.5f));
-        p = SimdFma(r, p, Vector128.Create(1.0f));
-        p = SimdFma(r, p, Vector128.Create(1.0f));
-
-        // Split 2^n into 2^n1 * 2^n2 so subnormals (n down to -150) and high exponents (n = 128) stay exact.
-        Vector128<int> nInt = Vector128.ConvertToInt32(n);
-        Vector128<int> n1 = Vector128.ShiftRightArithmetic(nInt, 1);
-        Vector128<int> n2 = nInt - n1;
-        Vector128<int> bias = Vector128.Create(127);
-        Vector128<float> s1 = Vector128.ShiftLeft(n1 + bias, 23).AsSingle();
-        Vector128<float> s2 = Vector128.ShiftLeft(n2 + bias, 23).AsSingle();
-        Vector128<float> res = (p * s1) * s2;
-
-        res = Vector128.ConditionalSelect(Vector128.LessThan(x, Vector128.Create(-103.972077f)),
-                                          Vector128<float>.Zero, res);
-        res = Vector128.ConditionalSelect(Vector128.GreaterThan(x, Vector128.Create(88.722839f)),
-                                          Vector128.Create(float.PositiveInfinity), res);
-        // Preserve NaN inputs
-        res = Vector128.ConditionalSelect(Vector128.Equals(x, x), res, x);
-        return res;
-    }
+    internal static Vector128<float> SimdExp4(Vector128<float> x) =>
+        Vector128.Create(CpuMath.Exp(x[0]), CpuMath.Exp(x[1]), CpuMath.Exp(x[2]), CpuMath.Exp(x[3]));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static Vector128<float> SimdLog4(Vector128<float> x)
-    {
-        // Fast < 1 ULP natural log for float32 values (subnormal- and IEEE-754 special-value safe).
-        Vector128<float> isSub = Vector128.GreaterThan(x, Vector128<float>.Zero) &
-                                 Vector128.LessThan(x, Vector128.Create(BitConverter.Int32BitsToSingle(0x00800000)));
-        Vector128<float> xn = Vector128.ConditionalSelect(isSub, x * Vector128.Create(16777216f), x);
-        Vector128<int> bits = xn.AsInt32();
-        Vector128<int> diff = bits - Vector128.Create(0x3f3504f3);
-        Vector128<int> eInt = Vector128.ShiftRightArithmetic(diff, 23) - (isSub.AsInt32() & Vector128.Create(24));
-        Vector128<float> m = ((diff & Vector128.Create(0x007fffff)) + Vector128.Create(0x3f3504f3)).AsSingle();
-        Vector128<float> e = Vector128.ConvertToSingle(eInt);
-
-        Vector128<float> one = Vector128.Create(1f);
-        Vector128<float> u = (m - one) / (m + one);
-        Vector128<float> u2 = u * u;
-        Vector128<float> p = Vector128.Create(0.22222222f);
-        p = SimdFma(u2, p, Vector128.Create(0.28571429f));
-        p = SimdFma(u2, p, Vector128.Create(0.40000000f));
-        p = SimdFma(u2, p, Vector128.Create(0.66666667f));
-        p = SimdFma(u2, p, Vector128.Create(2.0f));
-        Vector128<float> res = SimdFma(e, Vector128.Create(0.693145751953125f),
-                                       SimdFma(e, Vector128.Create(1.428606765330187e-6f), u * p));
-
-        Vector128<float> isZero = Vector128.Equals(x, Vector128<float>.Zero);
-        Vector128<float> isInf = Vector128.Equals(x, Vector128.Create(float.PositiveInfinity));
-        Vector128<float> isBad = Vector128.LessThan(x, Vector128<float>.Zero) | ~Vector128.Equals(x, x);
-        res = Vector128.ConditionalSelect(isZero, Vector128.Create(float.NegativeInfinity), res);
-        res = Vector128.ConditionalSelect(isInf, Vector128.Create(float.PositiveInfinity), res);
-        res = Vector128.ConditionalSelect(isBad, Vector128.Create(float.NaN), res);
-        return res;
-    }
+    internal static Vector128<float> SimdLog4(Vector128<float> x) =>
+        Vector128.Create(CpuMath.Log(x[0]), CpuMath.Log(x[1]), CpuMath.Log(x[2]), CpuMath.Log(x[3]));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static Vector128<float> SimdFastExp4(Vector128<float> x)
-    {
-        Vector128<float> xp = x * Vector128.Create(1.442695041f);
-        // Clamp xp before Floor/subtraction so extreme inputs (where xp overflows to ±Inf)
-        // never form Inf - Inf = NaN and ConvertToInt32 stays in a safe exponent range.
-        Vector128<float> xpClamped = SimdMax(Vector128.Create(-200f), SimdMin(Vector128.Create(200f), xp));
-        Vector128<float> fxp = Vector128.Floor(xpClamped);
-        Vector128<float> f = xpClamped - fxp;
-        Vector128<int> i = Vector128.ConvertToInt32(fxp);
-
-        Vector128<float> twoToF = Vector128.Create(0.0781455737f);
-        twoToF = Vector128.FusedMultiplyAdd(f, twoToF, Vector128.Create(0.226173572f));
-        twoToF = Vector128.FusedMultiplyAdd(f, twoToF, Vector128.Create(0.695556856f));
-        twoToF = Vector128.FusedMultiplyAdd(f, twoToF, Vector128.Create(1f));
-
-        Vector128<int> bits = twoToF.AsInt32();
-        Vector128<int> expField = Vector128.ShiftRightLogical(bits, 23) & Vector128.Create(0xff);
-        Vector128<int> exponent = (expField - Vector128.Create(127)) + i;
-
-        Vector128<int> newExp = Vector128.ShiftLeft(exponent + Vector128.Create(127), 23);
-        Vector128<int> scaledBits = (bits & Vector128.Create(unchecked((int)0x807fffffu))) | newExp;
-        Vector128<float> result = scaledBits.AsSingle();
-
-        Vector128<float> underflow = Vector128.LessThan(exponent, Vector128.Create(-126)).AsSingle();
-        Vector128<float> overflow = Vector128.GreaterThan(exponent, Vector128.Create(127)).AsSingle();
-        result = Vector128.ConditionalSelect(underflow, Vector128<float>.Zero, result);
-        result = Vector128.ConditionalSelect(overflow, Vector128.Create(float.PositiveInfinity), result);
-        // Preserve NaN inputs (SimdMin/SimdMax collapse NaN to the clamp bound above).
-        result = Vector128.ConditionalSelect(Vector128.Equals(xp, xp), result, xp);
-        return result;
-    }
+    internal static Vector128<float> SimdFastExp4(Vector128<float> x) => SimdExp4(x);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SampledSpectrum SafeDiv(SampledSpectrum a, SampledSpectrum b)
@@ -285,22 +195,7 @@ public static partial class Util
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static SampledSpectrum FastExp(SampledSpectrum s)
-    {
-#if PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> xf = Vector128.Create(
-            (float)s.v.GetElement(0), (float)s.v.GetElement(1),
-            (float)s.v.GetElement(2), (float)s.v.GetElement(3));
-        Vector128<float> rf = SimdFastExp4(xf);
-        SampledSpectrum ret = new(Vector256.Create(
-            (double)rf.GetElement(0), (double)rf.GetElement(1),
-            (double)rf.GetElement(2), (double)rf.GetElement(3)));
-#else
-        SampledSpectrum ret = new(SimdFastExp4(s.v));
-#endif
-        DCHECK(!ret.HasNaNs());
-        return ret;
-    }
+    public static SampledSpectrum FastExp(SampledSpectrum s) => Exp(s);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static SampledSpectrum Bilerp(Array2<Float> p, ReadOnlySpan<SampledSpectrum> v) =>
@@ -493,36 +388,15 @@ public struct SampledSpectrum : IEquatable<SampledSpectrum>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly XYZ ToXYZ(in SampledWavelengths lambda)
     {
-        // Compute weights once, wavelength offsets once, and accumulate interleaved CIE XYZ
-        // in exact pairwise sum order ((a + b) + (c + d)).
-        SampledSpectrum w = SafeDiv(this, lambda.PDF());
+        // Weight the spectrum first, including when a PDF lane is zero.
+        // The Y component must agree exactly with the MLT luminance path.
+        SampledSpectrum pdf = lambda.PDF();
         DenselySampledSpectrum.ComputeOffsets(lambda, (int)Lambda_min, out int o0, out int o1, out int o2, out int o3);
-        const uint n = (uint)((int)Lambda_max - (int)Lambda_min + 1);
-#if PBRT_FLOAT_AS_DOUBLE
-        ref Vector256<double> table = ref MemoryMarshal.GetArrayDataReference(Spectra.cieXYZ);
-        Vector256<double> zero = Vector256<double>.Zero;
-        Vector256<double> xyz0 = (uint)o0 < n ? Unsafe.Add(ref table, o0) : zero;
-        Vector256<double> xyz1 = (uint)o1 < n ? Unsafe.Add(ref table, o1) : zero;
-        Vector256<double> xyz2 = (uint)o2 < n ? Unsafe.Add(ref table, o2) : zero;
-        Vector256<double> xyz3 = (uint)o3 < n ? Unsafe.Add(ref table, o3) : zero;
-        Vector256<double> s01 = SimdFma(xyz1, Vector256.Create(w.v.GetElement(1)), xyz0 * w.v.GetElement(0));
-        Vector256<double> s23 = SimdFma(xyz3, Vector256.Create(w.v.GetElement(3)), xyz2 * w.v.GetElement(2));
-        Vector256<double> sum = (s01 + s23) * (1.0 / NSpectrumSamples);
-        sum /= Vector256.Create(CIE_Y_integral);
-        return new XYZ(sum.GetElement(0), sum.GetElement(1), sum.GetElement(2));
-#else
-        ref Vector128<float> table = ref MemoryMarshal.GetArrayDataReference(Spectra.cieXYZ);
-        Vector128<float> zero = Vector128<float>.Zero;
-        Vector128<float> xyz0 = (uint)o0 < n ? Unsafe.Add(ref table, o0) : zero;
-        Vector128<float> xyz1 = (uint)o1 < n ? Unsafe.Add(ref table, o1) : zero;
-        Vector128<float> xyz2 = (uint)o2 < n ? Unsafe.Add(ref table, o2) : zero;
-        Vector128<float> xyz3 = (uint)o3 < n ? Unsafe.Add(ref table, o3) : zero;
-        Vector128<float> s01 = SimdFma(xyz1, Vector128.Create(w.v.GetElement(1)), xyz0 * w.v.GetElement(0));
-        Vector128<float> s23 = SimdFma(xyz3, Vector128.Create(w.v.GetElement(3)), xyz2 * w.v.GetElement(2));
-        Vector128<float> sum = (s01 + s23) * (1f / NSpectrumSamples);
-        sum /= Vector128.Create(CIE_Y_integral);
-        return new XYZ(sum.GetElement(0), sum.GetElement(1), sum.GetElement(2));
-#endif
+        SampledSpectrum x = Spectra.X().GatherAtOffsets(o0, o1, o2, o3);
+        SampledSpectrum y = Spectra.Y().GatherAtOffsets(o0, o1, o2, o3);
+        SampledSpectrum z = Spectra.Z().GatherAtOffsets(o0, o1, o2, o3);
+        return new XYZ(SafeDiv(x * this, pdf).Average(), SafeDiv(y * this, pdf).Average(),
+                       SafeDiv(z * this, pdf).Average()) / CIE_Y_integral;
     }
 
     public readonly RGB ToRGB(in SampledWavelengths lambda, RGBColorSpace cs)
@@ -801,11 +675,34 @@ public sealed class DenselySampledSpectrum : Spectrum, IEquatable<DenselySampled
         values = (Float[])s.values.Clone();
     }
 
+    // Never convert an unbounded wavelength directly to an integer.
+    // Subtract in double so even a table near an int endpoint is safe.
+    private static int WavelengthOffset(Float wavelength, int minimum)
+    {
+        double offset = (double)CpuMath.Round(wavelength) - minimum;
+        return offset >= 0 && offset < 2147483648.0 ? (int)offset : -1;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void ComputeOffsets(in SampledWavelengths lambda, int lambdaMin,
                                         out int o0, out int o1, out int o2, out int o3)
     {
-        // Exact ties-away-from-zero rounding matching std::lround for positive wavelengths
+        // Retain the vector path for the usual nonnegative packet.
+#if PBRT_FLOAT_AS_DOUBLE
+        bool valid = Vector256.GreaterThanOrEqualAll(lambda.lambda, Vector256<double>.Zero) &&
+                     Vector256.LessThanAll(lambda.lambda, Vector256.Create(2147483647.5));
+#else
+        bool valid = Vector128.GreaterThanOrEqualAll(lambda.lambda, Vector128<float>.Zero) &&
+                     Vector128.LessThanAll(lambda.lambda, Vector128.Create(2147483648f));
+#endif
+        if (!valid)
+        {
+            o0 = WavelengthOffset(lambda[0], lambdaMin);
+            o1 = WavelengthOffset(lambda[1], lambdaMin);
+            o2 = WavelengthOffset(lambda[2], lambdaMin);
+            o3 = WavelengthOffset(lambda[3], lambdaMin);
+            return;
+        }
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> lv = lambda.lambda;
         Vector256<double> fl = Vector256.Floor(lv);
@@ -901,9 +798,7 @@ public sealed class DenselySampledSpectrum : Spectrum, IEquatable<DenselySampled
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public override Float Evaluate(Float lambda)
     {
-        DCHECK_GT(lambda, 0);
-        Float fl = FMath.Floor(lambda);
-        int offset = (int)fl + ((lambda - fl) >= 0.5f ? 1 : 0) - lambda_min;
+        int offset = WavelengthOffset(lambda, lambda_min);
         if ((uint)offset >= (uint)values.Length)
             return 0;
         return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(values), offset);
@@ -1126,68 +1021,41 @@ public sealed class BlackbodySpectrum : Spectrum
     public BlackbodySpectrum(Float T)
     {
         this.T = T;
-        // Compute blackbody normalization constant for given temperature
-        Float lambdaMax = 2.8977721e-3f / T;
-        normalizationFactor = 1 / Blackbody(lambdaMax * 1e9f, T);
+        normalizationFactor = Normalization(T);
     }
+
+    private static Float Normalization(Float T) =>
+        T > 0 ? 1 / Blackbody(2.8977721e-3f / T * (Float)1e9, T) : 0;
 
     public override Float Evaluate(Float lambda) => Blackbody(lambda, T) * normalizationFactor;
 
-    public override SampledSpectrum Sample(in SampledWavelengths lambda)
-    {
-#if PBRT_FLOAT_AS_DOUBLE
-        return SampleWithNorm(T, normalizationFactor, lambda);
-#else
-        return SampleFastFp32(T, lambda);
-#endif
-    }
+    public override SampledSpectrum Sample(in SampledWavelengths lambda) =>
+        SampleWithNorm(T, normalizationFactor, lambda);
 
-    public static SampledSpectrum Sample(Float T, in SampledWavelengths lambda)
-    {
-#if PBRT_FLOAT_AS_DOUBLE
-        if (T <= 0)
-            return new SampledSpectrum(0f);
-        Float lambdaMax = 2.8977721e-3 / T;
-        Float norm = 1.0 / Blackbody(lambdaMax * 1e9, T);
-        return SampleWithNorm(T, norm, lambda);
-#else
-        return SampleFastFp32(T, lambda);
-#endif
-    }
+    public static SampledSpectrum Sample(Float T, in SampledWavelengths lambda) =>
+        SampleWithNorm(T, Normalization(T), lambda);
 
-#if PBRT_FLOAT_AS_DOUBLE
     private static SampledSpectrum SampleWithNorm(Float T, Float normalizationFactor, in SampledWavelengths lambda)
     {
         if (T <= 0)
-            return new SampledSpectrum(0f);
+            return default;
+        // Keep the scalar rounding in meters, including the final normalization.
+#if PBRT_FLOAT_AS_DOUBLE
         return new SampledSpectrum(Vector256.Create(
             Blackbody(lambda[0], T) * normalizationFactor,
             Blackbody(lambda[1], T) * normalizationFactor,
             Blackbody(lambda[2], T) * normalizationFactor,
             Blackbody(lambda[3], T) * normalizationFactor));
-    }
 #else
-    private static SampledSpectrum SampleFastFp32(Float T, in SampledWavelengths lambda)
-    {
-        if (T <= 0)
-            return new SampledSpectrum(0f);
-        // Normalized Planck formula in nanometers:
-        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
-        float lamMaxNm = 2.8977721e6f / T;
-        float hcOverKbTNm = 1.43877695998e7f / T;
-        Vector128<float> lv = lambda.lambda;
-        Vector128<float> ratio = Vector128.Create(lamMaxNm) / lv;
-        Vector128<float> r2 = ratio * ratio;
-        Vector128<float> r5 = (r2 * r2) * ratio;
-        Vector128<float> expArg = Vector128.Create(hcOverKbTNm) / lv;
-        Vector128<float> denom = SimdFastExp4(expArg) - Vector128.Create(1f);
-        // SimdFastExp4(1.43877695998e7f / 2.8977721e6f) - 1f so peak matches Blackbody(lamMax, T) == 1f
-        Vector128<float> le = (r5 * Vector128.Create(142.33909606933594f)) / denom;
-        Vector128<float> infDenom = Vector128.Equals(denom, Vector128.Create(float.PositiveInfinity));
-        le = Vector128.ConditionalSelect(infDenom, Vector128<float>.Zero, le);
-        return new SampledSpectrum(le);
-    }
+        const float c = 299792458f, h = 6.62606957e-34f, kb = 1.3806488e-23f;
+        Vector128<float> l = lambda.lambda * 1e-9f;
+        Vector128<float> l2 = l * l;
+        Vector128<float> l5 = l2 * l2 * l;
+        Vector128<float> expArg = Vector128.Create(h * c) / (l * kb * T);
+        Vector128<float> denom = l5 * (SimdFastExp4(expArg) - Vector128.Create(1f));
+        return new SampledSpectrum(Vector128.Create(2 * h * c * c) / denom * normalizationFactor);
 #endif
+    }
 
     public override Float MaxValue() => 1f;
 

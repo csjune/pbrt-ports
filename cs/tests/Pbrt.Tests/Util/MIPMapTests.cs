@@ -145,7 +145,8 @@ public class MIPMapTests
         Assert.Equal(0.016479373f, rgb.r, 2e-7f);
         Assert.Equal(0.0082396865f, rgb.g, 1e-7f);
         Assert.Equal(0f, rgb.b);
-        Assert.Equal(0.016479373f, mip.Filter<Float>(st, dx, dy), 2e-7f);
+        // Each nonzero RGB texel has mean (1 + 0.5 + 0) / 3 = 0.5.
+        Assert.Equal(0.0082396865f, mip.Filter<Float>(st, dx, dy), 1e-7f);
     }
 #endif
 
@@ -169,13 +170,9 @@ public class MIPMapTests
                 RGB rgb = mip.Filter<RGB>(st, d0, d1);
                 Assert.True(FMath.Abs(rgb.r - .2f) < 1e-4 && FMath.Abs(rgb.g - .4f) < 1e-4 &&
                             FMath.Abs(rgb.b - .6f) < 1e-4, $"{f} {st} {d0} {d1}: {rgb}");
-                // Float lookups of RGB images return the average when they
-                // bilerp, but pbrt's Float Texel() (used by point sampling,
-                // EWA and very wide footprints) returns the first channel.
+                // Every filter uses the RGB average for scalar lookups.
                 Float v = mip.Filter<Float>(st, d0, d1);
-                Assert.True(FMath.Abs(v - .4f) < 1e-4 || FMath.Abs(v - .2f) < 1e-4, $"{f}: {v}");
-                if (f == FilterFunction.Point || f == FilterFunction.EWA)
-                    Assert.True(FMath.Abs(v - .2f) < 1e-4, $"{f}: {v}");
+                Assert.True(FMath.Abs(v - .4f) < 1e-4, $"{f}: {v}");
             }
         }
     }
@@ -322,7 +319,7 @@ public class MIPMapTests
         Assert.Equal(["R", "G", "B", "A"], mip.GetLevel(0).ChannelNames());
         Assert.True(RemoveFile(fn));
 
-        // Images need R, G and B.
+        // X and Y are neither RGB nor luminance plus alpha.
         Image xy = new(PixelFormat.Float, new Point2i(2, 2), ["X", "Y"]);
         fn = Path.Combine(dir, "mip-xy.exr");
         Assert.True(xy.Write(fn));

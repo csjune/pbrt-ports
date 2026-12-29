@@ -206,56 +206,17 @@ public static partial class Util
         return a * FMath.Exp(-a * x);
     }
 
-#if !PBRT_FLOAT_AS_DOUBLE
-    // Arm optimized-routines 16-bin logf range reduction and coefficients (MIT).
-    // Preserves FP32 rounding of logf(1-u) before dividing by rate.
-    private static readonly double[] ExpLogInvC =
-    [
-        1.398907162146528,  1.3403141896637998, 1.286432210124115,  1.2367150214269895,
-        1.1906977166711752, 1.1479821020556429, 1.1082251448272158, 1.0711297413057381,
-        1.036437278977283,  1.0,                0.9492859795739057, 0.8951049428609004,
-        0.8476821620351103, 0.8050314851692001, 0.7664671008843108, 0.731428603316328,
-    ];
-    private static readonly double[] ExpLogC =
-    [
-        -0.33569133332882284, -0.2929040563774074,  -0.2518726580937369,  -0.21245868807117255,
-        -0.17453945183745634, -0.1380057072319758,  -0.10275976698545139, -0.06871392447020525,
-        -0.0357891387398228,   0.0,                  0.05204517742929496,  0.11081431298787942,
-         0.1652495223695143,   0.21687389031699977,  0.2659635028121397,   0.3127556664073557,
-    ];
-#endif
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Float SampleExponential(Float u, Float a)
     {
         DCHECK_GT(a, 0);
-#if !PBRT_FLOAT_AS_DOUBLE
-        float x = 1.0f - u;
-        if (!(x > 0.0f && x <= 1.0f))
-            return -FMath.Log(x) / a;
-        uint bits = BitConverter.SingleToUInt32Bits(x);
-        uint offset = bits - 0x3f330000u;
-        int index = (int)((offset >> 19) & 15u);
-        int k = (int)offset >> 23;
-        double z = BitConverter.UInt32BitsToSingle(bits - (offset & 0xff800000u));
-        double invC = Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ExpLogInvC), index);
-        double logC = Unsafe.Add(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ExpLogC), index);
-        double r = Math.FusedMultiplyAdd(z, invC, -1.0);
-        double baseVal = Math.FusedMultiplyAdd(k, 0.6931471805599453, logC);
-        double rr = r * r;
-        double p = Math.FusedMultiplyAdd(0.333456765744066, r, -0.4999997485802103);
-        p = Math.FusedMultiplyAdd(-0.25089342214237154, rr, p);
-        float logX = (float)Math.FusedMultiplyAdd(p, rr, baseVal + r);
-        return -logX / a;
-#else
-        return -FMath.Log(1 - u) / a;
-#endif
+        return -CpuMath.Log1p(-u) / a;
     }
 
     public static Float InvertExponentialSample(Float x, Float a)
     {
         DCHECK_GT(a, 0);
-        return 1 - FMath.Exp(-a * x);
+        return -CpuMath.Expm1(-a * x);
     }
 
     public static Float NormalPDF(Float x, Float mu = 0, Float sigma = 1) => Gaussian(x, mu, sigma);
@@ -493,19 +454,19 @@ public static partial class Util
 
     // Sample from e^(-c x), x from 0 to xMax
     public static Float SampleTrimmedExponential(Float u, Float c, Float xMax) =>
-        FMath.Log(1 - u * (1 - FMath.Exp(-c * xMax))) / -c;
+        -CpuMath.Log1p(u * CpuMath.Expm1(-c * xMax)) / c;
 
     public static Float TrimmedExponentialPDF(Float x, Float c, Float xMax)
     {
         if (x < 0 || x > xMax)
             return 0;
-        return c / (1 - FMath.Exp(-c * xMax)) * FMath.Exp(-c * x);
+        return c / -CpuMath.Expm1(-c * xMax) * FMath.Exp(-c * x);
     }
 
     public static Float InvertTrimmedExponentialSample(Float x, Float c, Float xMax)
     {
         DCHECK(x >= 0 && x <= xMax);
-        return (1 - FMath.Exp(-c * x)) / (1 - FMath.Exp(-c * xMax));
+        return CpuMath.Expm1(-c * x) / CpuMath.Expm1(-c * xMax);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -957,13 +918,7 @@ public static partial class Util
         Float sinTheta = SafeSqrt(1 - cosTheta * cosTheta);
         Vector3f v = SphericalDirection(sinTheta, cosTheta, 2 * Pi * u.y);
 
-        // CPU Frame.FromZ(wo).FromLocal(v) rounds the axial term separately.
-        Float sign = FMath.CopySign(1, wo.z);
-        Float a = -1 / (sign + wo.z), b = wo.x * wo.y * a;
-        Float xx = 1 + sign * Sqr(wo.x) * a, yy = sign + Sqr(wo.y) * a;
-        return new Vector3f(v.x * xx + v.y * b + v.z * wo.x,
-                            v.x * (sign * b) + v.y * yy + v.z * wo.y,
-                            v.x * (-sign * wo.x) + v.y * (-wo.y) + v.z * wo.z);
+        return Frame.FromZ(wo).FromLocal(v);
     }
 
     public static Point2f RejectionSampleDisk(ref RNG rng)

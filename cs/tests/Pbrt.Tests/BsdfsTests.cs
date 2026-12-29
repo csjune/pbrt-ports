@@ -63,8 +63,8 @@ public class BsdfsTests
     // The reference RNG hashes FP32 direction bytes. Check both the
     // independent MIS estimate and the density of a successful walk.
     [Theory]
-    [InlineData(1, .069969110f)]
-    [InlineData(10, .080240548f)]
+    [InlineData(1, .0699736401f)]
+    [InlineData(10, .0802446231f)]
     public void CoatedConductorWalk(int depth, float expected)
     {
         var coat = new CoatedConductorBxDF(
@@ -780,10 +780,10 @@ public class BsdfsTests
     // v4 hashes the bytes of wo and wi. The same input coordinates produce
     // different random walks for float and double builds of the reference.
     [Theory]
-    [InlineData(0, 0, 1, .047938753f, .05930493223960536)]
-    [InlineData(0, .65f, 1, .065589227f, .12327395519107892)]
-    [InlineData(0, .65f, 3, .077354036f, .10744772892072856)]
-    [InlineData(.27f, .65f, 3, .090833150f, .1062962311969924)]
+    [InlineData(0, 0, 1, 0.0479467884f, 0.059314681376953539)]
+    [InlineData(0, .65f, 1, 0.0655945987f, 0.12328394590133167)]
+    [InlineData(0, .65f, 3, 0.0773590878f, 0.10745575757335642)]
+    [InlineData(.27f, .65f, 3, 0.0908382013f, 0.10630103035122478)]
     public void LayeredCombinedEvaluationUsesReferenceStreams(float alpha, float albedo, int samples,
                                                               float reference32, double reference64)
     {
@@ -914,10 +914,10 @@ public class BsdfsTests
                                    new DiffuseBxDF(new SampledSpectrum(0.5f)),
                                    0.6f, new SampledSpectrum(0.8f), 0f, 10, 1);
         BSDF bsdf = new(new Normal3f(ns), dpdu, cd);
-        Assert.Equal(0x3d4bc852u, Fb(bsdf.f(wo, wi)[0]));
+        Assert.Equal(0x3d4bcaa7u, Fb(bsdf.f(wo, wi)[0]));
         Assert.Equal(0x3edfb099u, Fb(bsdf.PDF(wo, wi)));
         SampledSpectrum fp = bsdf.f_and_pdf(wo, wi, out float fpPdf);
-        Assert.Equal(0x3d4bc852u, Fb(fp[0]));
+        Assert.Equal(0x3d4bcaa7u, Fb(fp[0]));
         Assert.Equal(0x3edfb099u, Fb(fpPdf));
 
         // 2. Rough DielectricBxDF.Sample_f CPU dotWoWm (transmission & reflection)

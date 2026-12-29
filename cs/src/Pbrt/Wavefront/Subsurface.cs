@@ -31,7 +31,7 @@ public sealed partial class WavefrontPathIntegrator
             if (probeSegO is BSSRDFProbeSegment probeSeg)
                 subsurfaceScatterQueue!.Push(new SubsurfaceScatterWorkItem
                 {
-                    p0 = probeSeg.p0, p1 = probeSeg.p1, depth = w.depth, material = material, bssrdf = bssrdf,
+                    p0 = probeSeg.p0, p1 = probeSeg.p1, time = w.time, depth = w.depth, material = material, bssrdf = bssrdf,
                     lambda = lambda, beta = w.beta, r_u = w.r_u, mediumInterface = w.mediumInterface,
                     etaScale = w.etaScale, pixelIndex = w.pixelIndex
                 });
@@ -59,7 +59,6 @@ public sealed partial class WavefrontPathIntegrator
             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
             Vector3f wo = bssrdfSample.wo;
             BSDF bsdf = bssrdfSample.Sw;
-            Float time = 0;  // TODO: pipe through
 
             // NOTE: the remainder is copied from the Material/BSDF eval method.
             // Will unify into shared fragments in the book...
@@ -99,7 +98,7 @@ public sealed partial class WavefrontPathIntegrator
 
                     if (beta)
                     {
-                        Ray ray = SpawnRay(intr.pi, intr.n, time, wi);
+                        Ray ray = SpawnRay(intr.pi, intr.n, w.time, wi);
                         if (haveMedia)
                             // TODO: should always just take outside in this case?
                             ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside
@@ -145,7 +144,7 @@ public sealed partial class WavefrontPathIntegrator
 
                 SampledSpectrum Ld = beta * ls.L;
 
-                Ray ray = SpawnRayTo(intr.pi, intr.n, time, ls.pLight.pi, ls.pLight.n);
+                Ray ray = SpawnRayTo(intr.pi, intr.n, w.time, ls.pLight.pi, ls.pLight.n);
                 if (haveMedia)
                     // TODO: as above, always take outside here?
                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside : w.mediumInterface.inside;

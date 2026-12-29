@@ -1,0 +1,192 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+
+namespace Pbrt.Tests;
+
+[Collection("Options")]
+public class ScatteringPrecisionTests
+{
+    [Fact]
+    public void ReflectionOnlyDoesNotSelectTransmissionAtTheLastVariate()
+    {
+        // With this albedo pr * (1 / pr) rounds down to OneMinusEpsilon.
+        DiffuseTransmissionBxDF bxdf = new(new SampledSpectrum(.0845f), new SampledSpectrum(.25f));
+        BSDF bsdf = new(new Normal3f(0, 0, 1), new Vector3f(1, 0, 0), bxdf);
+        Vector3f wo = new(0, 0, 1);
+        var sample = bsdf.Sample_f(wo, OneMinusEpsilon, new Point2f(.5f, .5f),
+                                   TransportMode.Radiance, BxDFReflTransFlags.Reflection);
+        Assert.True(sample.HasValue);
+        Assert.True(sample.Value.IsReflection());
+        Float pr = .0845f;
+        Assert.Equal(CosineHemispherePDF(1) * pr / pr, sample.Value.pdf);
+    }
+
+    [Fact]
+    public void SubsurfaceExitDividesByTheFresnelNormalization()
+    {
+        Float eta = 1.33f;
+        Vector3f wo = new(0, 0, 1);
+        NormalizedFresnelBxDF bxdf = new(eta);
+        BSDF inline = new(new Normal3f(0, 0, 1), new Vector3f(1, 0, 0), InlineBxDF.CreateNormalizedFresnel(eta));
+        Float normalization = (1 - 2 * FresnelMoment1(1 / eta)) * Pi;
+        foreach (TransportMode mode in new[] { TransportMode.Importance, TransportMode.Radiance })
+        for (int i = 1; i < 32; ++i)
+        {
+            var sample = bxdf.Sample_f(wo, .5f, new Point2f((Float)i / 32, .37f), mode)!.Value;
+            Float expected = (1 - FrDielectric(sample.wi.z, eta)) / normalization;
+            if (mode == TransportMode.Radiance)
+                expected *= Sqr(eta);
+            Assert.Equal(expected, sample.f[0]);
+            Assert.Equal(sample.f, bxdf.f(wo, sample.wi, mode));
+            Assert.Equal(sample.f, inline.f_and_pdf(wo, sample.wi, out Float pdf, mode));
+            Assert.Equal(sample.pdf, pdf);
+        }
+    }
+
+    [Fact]
+    public void CoatedConductorUsesTheRelativeComplexIndex()
+    {
+        static SpectrumTexture Spectrum(Float x) => new SpectrumConstantTexture(new ConstantSpectrum(x));
+        FloatConstantTexture zero = new(0);
+        Vector3f wo = new(0, 0, 1);
+        SampledWavelengths lambda = SampledWavelengths.SampleUniform(.5f);
+        foreach (Float coating in new Float[] { 1.33f, 1.5f, 1.7f })
+        {
+            CoatedConductorMaterial m = new(zero, zero, new FloatConstantTexture(.02f), new ConstantSpectrum(coating),
+                zero, Spectrum(0), zero, zero, Spectrum(.42f), Spectrum(2.7f), null, null, null, false, 8, 1);
+            var actual = m.GetBxDF(new UniversalTextureEvaluator(), default, ref lambda);
+            var top = new DielectricBxDF(coating, new TrowbridgeReitzDistribution(0, 0));
+            var bottom = new ConductorBxDF(new TrowbridgeReitzDistribution(0, 0),
+                new SampledSpectrum(.42f / coating), new SampledSpectrum(2.7f / coating));
+            CoatedConductorBxDF reference = new(top, bottom, .02f, default, 0, 8, 1);
+            bool contributed = false;
+            for (int i = 1; i < 8; ++i)
+            {
+                Point2f u = new((Float)i / 8, .25f);
+                var expected = reference.Sample_f(wo, .95f, u);
+                contributed |= expected is { } sample && sample.f.IsNonZero();
+                Assert.Equal(expected, actual.Sample_f(wo, .95f, u));
+            }
+            Assert.True(contributed);
+        }
+    }
+
+    [Fact]
+    public void MeasuredSpectraRetainMidpointsAndClampEndpoints()
+    {
+        // Adjacent file samples have a midpoint representable only in double.
+        const float lo = .5f;
+        float hi = MathF.BitIncrement(lo);
+        PiecewiseLinear2D table = new([lo, lo, lo, lo, hi, hi, hi, hi], 2, 2,
+            [1, 1, 2], [[0], [0], [400, 600]], normalize: false, buildCdf: false);
+        SampledSpectrum wavelengths = new([380, 500, 600, 830]);
+        Point2f p = new(.25f, .75f);
+        SampledSpectrum expected = new([lo, ((Float)lo + hi) / 2, hi, hi]);
+        var angles = table.LookupParams2(0, 0);
+        Assert.Equal(expected, table.Evaluate4NonNegative(p, angles, wavelengths));
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            Assert.Equal(expected[i], table.EvaluateSpectrum(p, 0, 0, wavelengths[i]));
+    }
+
+    [Fact]
+    public void ParameterWidthsUseRenderPrecisionBeforeWeightRounding()
+    {
+        // Forming the width in float would give the preceding weight in a double build.
+        float[] data = [0, 0, 0, 0, 1, 1, 1, 1];
+        float[] knots = [.2f, .8f];
+        Point2f p = new(.25f, .75f);
+        PiecewiseLinear2D spectra = new(data, 2, 2, [1, 2, 1], [[0], knots, [500]], false, false);
+        var angles = spectra.LookupParams2(0, .5f);
+        Assert.Equal(.5f, angles.W11);
+        Assert.Equal((Float).5f, spectra.EvaluateSpectrum(p, 0, .5f, 500));
+        Assert.Equal(new SampledSpectrum(.5f), spectra.Evaluate4NonNegative(p, angles, new([360, 500, 640, 830])));
+        PiecewiseLinear2D one = new(data, 2, 2, [2], [knots], false, false);
+        PiecewiseLinear2D many = new(data, 2, 2, [1, 1, 2, 1], [[0], [0], knots, [0]], false, false);
+        Assert.Equal(.5f, one.Evaluate(p, .5f));
+        Assert.Equal(.5f, many.Evaluate(p, 0, 0, .5f, 0));
+    }
+
+    [Fact]
+    public void MeasuredPatchUsesBothAnglesAndClampsAfterInterpolation()
+    {
+        float[] values = new float[32];
+        // A linear field with a distinct slope per axis, crossing zero between wavelengths.
+        int offset = 0;
+        for (int phi = 0; phi < 2; ++phi)
+        for (int theta = 0; theta < 2; ++theta)
+        for (int wavelength = 0; wavelength < 2; ++wavelength)
+        for (int corner = 0; corner < 4; ++corner)
+            values[offset++] = 1000 * phi + 100 * theta + 10 * wavelength + corner - 305;
+        PiecewiseLinear2D table = new(values, 2, 2, [2, 2, 2], [[0, 1], [.2f, .8f], [400, 600]], false, false);
+        Point2f p = new(.25f, .75f);
+        SampledSpectrum lambda = new([380, 450, 500, 620]);
+        var angles = table.LookupParams2(.25f, .5f);
+        var batch = table.Evaluate4NonNegative(p, angles, lambda);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+        {
+            Float expected = 250 + 50 + 10 * Clamp((lambda[i] - 400) / 200, 0, 1) + 1.75f - 305;
+            Assert.Equal(expected, table.EvaluateSpectrum(p, .25f, .5f, lambda[i]));
+            Assert.Equal(FMath.Max(0, expected), batch[i]);
+        }
+    }
+
+    [Fact]
+    public void MeasuredReflectanceAppliesTheNdfBeforeDivision()
+    {
+        static float[] Constant(float x) => [x, x, x, x];
+        MeasuredBxDFData data = new()
+        {
+            isotropic = true,
+            ndf = new(Constant(1.53f), 2, 2, normalize: false, buildCdf: false),
+            sigma = new(Constant(.7f), 2, 2, normalize: false, buildCdf: false),
+            vndf = new(Constant(1), 2, 2, [1, 1], [[0], [0]]),
+            luminance = new(Constant(1), 2, 2, [1, 1], [[0], [0]]),
+            spectra = new(Constant(.013f), 2, 2, [1, 1, 1], [[0], [0], [500]], false, false)
+        };
+        MeasuredBxDF bxdf = new(data, SampledWavelengths.SampleUniform(.5f));
+        Vector3f w = new(0, 0, 1);
+        SampledSpectrum expected = new((Float).013f * 1.53f / (4 * .7f));
+        Assert.Equal(expected, bxdf.f(w, w, TransportMode.Radiance));
+        Assert.Equal(expected, bxdf.f_and_pdf(w, w, TransportMode.Radiance, out Float pdf));
+        Assert.Equal(bxdf.PDF(w, w, TransportMode.Radiance), pdf);
+    }
+
+    [Fact]
+    public void TabulatedProfileAndPdfUseTheirOwnStencilOrder()
+    {
+        BSSRDFTable table = new(16, 12);
+        ComputeBeamDiffusionBSSRDF(0, 1.33f, table);
+        SampledSpectrum rho = new([.115f, .627f, .89f, .999f]);
+        TabulatedBSSRDF b = new(default, new Normal3f(0, 0, 1), new Vector3f(0, 0, 1), 1.33f,
+                                new SampledSpectrum(1) - rho, rho, table);
+        Span<Float> a = stackalloc Float[4], d = stackalloc Float[4];
+        foreach (Float r in new[] { (Float).001f, .00437f, .009713f, table.radiusSamples[^1] })
+        {
+            Assert.True(CatmullRomWeights(table.radiusSamples, r, out int x, d));
+            var sr = b.Sr(r);
+            var pdf = b.PDF_Sr(r);
+            for (int lane = 0; lane < NSpectrumSamples; ++lane)
+            {
+                Assert.True(CatmullRomWeights(table.rhoSamples, rho[lane], out int y, a));
+                Float f = 0, p = 0, eff = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    if (a[i] == 0)
+                        continue;
+                    eff += table.rhoEff[y + i] * a[i];
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        if (d[j] == 0)
+                            continue;
+                        Float entry = table.EvalProfile(y + i, x + j);
+                        f += (a[i] * d[j]) * entry;
+                        p += entry * a[i] * d[j];
+                    }
+                }
+                Assert.Equal(FMath.Max(0, f / (2 * Pi * r)), sr[lane]);
+                Assert.Equal(FMath.Max(0, p / (2 * Pi * r) / eff), pdf[lane]);
+            }
+        }
+    }
+}

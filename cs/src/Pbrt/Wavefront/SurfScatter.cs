@@ -169,7 +169,7 @@ public sealed partial class WavefrontPathIntegrator
                         bssrdfEvalQueue!.Push(new GetBSSRDFAndProbeRayWorkItem
                         {
                             material = w.material, lambda = lambda, beta = beta, r_u = r_u, p = new Point3f(w.pi),
-                            wo = wo, n = w.n, ns = ns, dpdus = dpdus, uv = w.uv, depth = w.depth,
+                            wo = wo, n = w.n, ns = ns, dpdus = dpdus, uv = w.uv, time = w.time, depth = w.depth,
                             mediumInterface = w.mediumInterface, etaScale = etaScale, pixelIndex = w.pixelIndex
                         });
                     }

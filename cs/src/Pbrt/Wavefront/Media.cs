@@ -103,7 +103,7 @@ public sealed partial class WavefrontPathIntegrator
     private static ulong MediumRngOffset(in Ray ray, Point2i pixel, int sampleIndex, int depth) =>
         HashVector3f(ray.d) ^ Hash(pixel, sampleIndex, depth, Options.seed);
 
-    private static RNG MediumRng(in Ray ray, Float tMax, Point2i pixel, int sampleIndex, int depth) =>
+    internal static RNG MediumRng(in Ray ray, Float tMax, Point2i pixel, int sampleIndex, int depth) =>
         new(HashPoint3fFloat(ray.o, tMax), MediumRngOffset(ray, pixel, sampleIndex, depth));
 
     internal static RNG ShadowRng(in ShadowRayWorkItem sr, Point2i pixel, int sampleIndex) =>
@@ -138,12 +138,11 @@ public sealed partial class WavefrontPathIntegrator
                 bool scattered = false;
                 if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
                 {
-                    Float ruAvg = r_u.Average();
-                    Float invRuAvg = (ruAvg > 0 && IsFinite(ruAvg)) ? (1 / ruAvg) : 0;
                     MediumTrackingResult tr = nvdb.DeltaTrackAchromatic(
-                        ray, tMax, uDist, ref rng, ref nvdbAcc, lambda,
-                        w.depth < maxDepth, beta, invRuAvg, ref L,
-                        out _, out Point3f pScat, out Float rlScale, out HGPhaseFunction scatterPhase);
+                        ray, tMax, uDist, ref rng, ref nvdbAcc, lambda, wavefront: true,
+                        w.depth < maxDepth, beta, r_u, ref r_l, ref L,
+                        out _, out Point3f pScat, out _);
+                    HGPhaseFunction scatterPhase = nvdb.Phase;
                     if (tr == MediumTrackingResult.Absorbed)
                     {
                         beta = new SampledSpectrum(0f);
@@ -158,10 +157,6 @@ public sealed partial class WavefrontPathIntegrator
                                 medium = ray.medium, pixelIndex = w.pixelIndex
                             });
                         scattered = true;
-                    }
-                    else
-                    {
-                        r_l *= rlScale;
                     }
                 }
                 else
@@ -229,8 +224,7 @@ public sealed partial class WavefrontPathIntegrator
 
                 if (material == null)
                 {
-                    Interaction intr = new(w.pi, w.n, ray.time) { mediumInterface = w.mediumInterface };
-                    Ray newRay = intr.SpawnRay(ray.d);
+                    Ray newRay = w.SpawnInterfaceRay();
                     nextRayQueue.PushIndirectRay(newRay, w.depth, w.prevIntrCtx, beta, r_u, r_l, lambda, w.etaScale,
                                                  w.specularBounce, w.anyNonSpecularBounces, w.pixelIndex);
                     continue;

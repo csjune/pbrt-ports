@@ -1,0 +1,69 @@
+"""Check port selection with local push and pull request payloads."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+
+FILTER = Path(__file__).resolve().parents[1] / '.github/workflows/changed-ports.yml'
+PORTS = {'c', 'cs', 'll', 'v4o', 'cpp', 'zig'}
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('bash') and shutil.which('jq'),
+                     'The workflow uses Bash and jq')
+class ChangedPorts(unittest.TestCase):
+    def selected(self, event, caller, files):
+        context = {
+            'github.event_name': event, 'github.repository': 'local/fixture',
+            'github.event.pull_request.number': '1', 'github.event.before': '1' * 40,
+            'github.sha': '2' * 40,
+        }
+        # Run the actual filter, with gh reading local JSON instead of the network.
+        step = FILTER.read_text(encoding='utf-8').split('run: |\n', 1)[1]
+        script = re.sub(r'\$\{\{\s*([\w.]+)\s*}}', lambda m: context[m[1]], textwrap.dedent(step))
+        stub = """gh() {
+            if [[ "${4:-}" == --jq ]]; then jq -r "$5"; else cat; fi
+        }
+        """
+        payload = files if event == 'pull_request' else {'files': files}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'output'
+            env = dict(PATH=os.environ['PATH'], GITHUB_OUTPUT=str(output), WORKFLOW_FILE=caller)
+            subprocess.run(['bash', '--noprofile', '--norc', '-c', stub + script],
+                           cwd=tmp, env=env, text=True, input=json.dumps(payload), check=True,
+                           stdout=subprocess.DEVNULL, timeout=10)
+            flags = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(flags.keys(), PORTS)
+        self.assertLessEqual(set(flags.values()), {'true', 'false'})
+        return {port for port in PORTS if flags[port] == 'true'}
+
+    def test_moves(self):
+        for event in ('push', 'pull_request'):
+            for caller in ('ci.yml', 'macos.yml'):
+                v4o = {'v4o', 'cpp'} if caller == 'ci.yml' else {'v4o'}
+                for old, new, expected in (
+                    ('cpp/tools/run_tests.py', 'docs/run_tests.py', {'cpp'}),
+                    ('docs/example.cpp', 'cpp/tests/example.cpp', {'cpp'}),
+                    ('cpp/src/example.h', 'zig/example.h', {'cpp', 'zig'}),
+                    ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
+                    ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', v4o),
+                    ('docs/example.md', 'docs/moved.md', set()),
+                ):
+                    with self.subTest(event=event, caller=caller, old=old, new=new):
+                        moved = dict(status='renamed', filename=new, previous_filename=old)
+                        self.assertEqual(self.selected(event, caller, [moved]), expected)
+
+    def test_ordinary_paths(self):
+        for event in ('push', 'pull_request'):
+            cases = [dict(status='modified', filename='cpp/Makefile'),
+                     dict(status='added', filename='docs/notes.md')]
+            self.assertEqual(self.selected(event, 'ci.yml', cases), {'cpp'})
+            workflow = [dict(status='modified', filename='.github/workflows/macos.yml')]
+            self.assertEqual(self.selected(event, 'macos.yml', workflow), PORTS)
+            self.assertEqual(self.selected(event, 'ci.yml', workflow), set())

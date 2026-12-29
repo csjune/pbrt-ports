@@ -60,10 +60,12 @@ jobs:
             exit 0
           }
 
+          # A rename can remove an input from one port and add it to another.
+          paths='.[] | .filename, (.previous_filename // empty)'
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             run_all
           elif [ "${{ github.event_name }}" = "pull_request" ]; then
-            FILES=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') || run_all
+            FILES=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq "$paths") || run_all
           else
             BEFORE="${{ github.event.before }}"
             if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
@@ -74,7 +76,7 @@ jobs:
             if [ "$COUNT" -ge 300 ]; then
               run_all
             fi
-            FILES=$(printf '%s' "$JSON" | jq -r '.files[].filename')
+            FILES=$(printf '%s' "$JSON" | jq -r ".files | $paths")
           fi
 
           echo "Changed files:"

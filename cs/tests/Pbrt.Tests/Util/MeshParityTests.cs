@@ -59,11 +59,13 @@ public class MeshParityTests
         {
             p = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
             uv = [new(0, 0), new(1, 0), new(0, 1)],
-            triIndices = [0, 1, 2]
+            triIndices = [0, 1, 2], triFaceIndices = [17]
         };
         var unit = triangle.RefineToArrays(new Transform(), 1);
         Assert.Equal(6, unit.p.Length);
         Assert.Equal(12, unit.triIndices.Length);
+        Assert.NotNull(unit.faceIndices);
+        Assert.Equal([17, 17, 17, 17], unit.faceIndices);
         int power = sizeof(Float) == 4 ? 80 : 560;
         foreach (int exponent in new[] { -power, power })
         {
@@ -71,6 +73,8 @@ public class MeshParityTests
             Transform t = Scale(scale, scale, scale);
             var d = triangle.RefineToArrays(t, scale);
             Assert.Equal(unit.triIndices, d.triIndices);
+            Assert.NotNull(d.faceIndices);
+            Assert.Equal(unit.faceIndices, d.faceIndices);
             Assert.Equal(unit.p, d.p);
             Assert.Equal(unit.uv, d.uv);
             Assert.Equal(unit.n, d.n);
@@ -81,6 +85,14 @@ public class MeshParityTests
             }
             Assert.Equal(3, triangle.RefineToArrays(t, 2 * scale).triIndices.Length);
         }
+
+        // Rounded endpoints can coincide, and a diagonal can exceed the
+        // largest finite length even when both coordinates are finite.
+        Float large = Float.MaxValue;
+        Transform collapsed = Translate(new Vector3f(large, large, 0));
+        Transform overflow = Scale(large, large, 1);
+        Assert.Equal([0, 1, 2], triangle.RefineToArrays(collapsed, 1).triIndices);
+        Assert.Equal([0, 1, 2], triangle.RefineToArrays(overflow, large).triIndices);
     }
 
     [Fact]

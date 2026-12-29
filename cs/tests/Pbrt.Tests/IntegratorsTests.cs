@@ -2,11 +2,9 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 //
-// Checks of the integrators and RenderCPU() (pbrt has no integrator tests;
-// rendered images were compared with pbrt's separately). The furnace tests
-// render a diffuse sphere lit by a uniform infinite light: since the sphere
-// is convex, the expected radiance from it is its reflectance times the
-// light's.
+// Checks of the integrators and RenderCPU(). The furnace tests render a
+// diffuse sphere lit by a uniform infinite light. Since the sphere is convex,
+// the expected radiance is its reflectance times the incident radiance.
 
 namespace Pbrt.Tests;
 
@@ -212,6 +210,57 @@ public class IntegratorsTests
             for (int x = 0; x < image.Resolution().x; ++x)
                 sum += image.GetChannel(new Point2i(x, y), 1);
         return (Float)(sum / (image.Resolution().x * image.Resolution().y));
+    }
+
+    [Fact]
+    public void MltZeroWeightDepthsAndChainRemainders()
+    {
+        // A non-reflecting emitter covers the cropped pixel. At fixed wavelengths
+        // only depth zero has nonzero weight and all its paths have equal radiance.
+        static Image Emitter(string integrator) => RenderScene($$"""
+            Film "rgb" "integer xresolution" 5 "integer yresolution" 3
+                "integer pixelbounds" [3 4 1 2] "string filename" "$OUT$" "bool savefp16" false
+            PixelFilter "box"
+            Camera "perspective" "float fov" 30
+            Sampler "independent" "integer pixelsamples" 1
+            Integrator {{integrator}}
+            WorldBegin
+            AreaLightSource "diffuse" "rgb L" [3 2 1]
+            Material "diffuse" "spectrum reflectance" [360 0 830 0]
+            Shape "trianglemesh" "point3 P" [-5 -5 1  5 -5 1  0 5 1] "integer indices" [0 2 1]
+            """, wavefront: false);
+
+        bool saved = Options.disableWavelengthJitter;
+        try
+        {
+            Options.disableWavelengthJitter = true;
+            Image direct = Emitter("\"path\" \"integer maxdepth\" 0");
+            Assert.Equal(new Point2i(1, 1), direct.Resolution());
+            Assert.Equal(3, direct.NChannels());
+            // Five mutations leave a remainder on three chains and idle chains on eight.
+            foreach (int depth in new[] { 0, 4 })
+                foreach (int chains in new[] { 3, 8 })
+                {
+                    Image mlt = Emitter($$"""
+                        "mlt" "integer maxdepth" {{depth}} "integer chains" {{chains}}
+                            "integer bootstrapsamples" 7 "integer mutationsperpixel" 5
+                        """);
+                    Assert.Equal(direct.Resolution(), mlt.Resolution());
+                    Assert.Equal(3, mlt.NChannels());
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        Float expected = direct.GetChannel(new Point2i(0, 0), c);
+                        Float actual = mlt.GetChannel(new Point2i(0, 0), c);
+                        Assert.True(expected > 0);
+                        Assert.True(FMath.Abs(actual - expected) <= expected * 1e-5f,
+                            $"depth={depth}, chains={chains}, channel={c}, expected={expected}, actual={actual}");
+                    }
+                }
+        }
+        finally
+        {
+            Options.disableWavelengthJitter = saved;
+        }
     }
 
     [Fact]

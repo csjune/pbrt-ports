@@ -50,6 +50,31 @@ public class RGBColorSpaceTests
 #endif
 
     [Fact]
+    public void FloorReflectance()
+    {
+        // The first three wavelengths come from glass paths near a roulette
+        // threshold. Check scalar and packet evaluation against the CPU reference.
+        SampledWavelengths w = SampledWavelengths.SampleUniform(.5f);
+        w[0] = 443.08682f;
+        w[1] = 469.13367f;
+        w[2] = 464.40857f;
+        w[3] = 500;
+        RGBAlbedoSpectrum floor = new(RGBColorSpace.sRGB, new RGB(.6f, .65f, .7f));
+        SampledSpectrum sampled = floor.Sample(w);
+#if PBRT_FLOAT_AS_DOUBLE
+        ReadOnlySpan<Float> expected = [.69918741312832333, .68665986093230635,
+                                        .68894783098491796, .67156484750006573];
+#else
+        ReadOnlySpan<Float> expected = [.69918745756f, .68665987253f, .68894785643f, .67156487703f];
+#endif
+        for (int i = 0; i < NSpectrumSamples; ++i)
+        {
+            Assert.Equal(expected[i], floor.Evaluate(w[i]));
+            Assert.Equal(expected[i], sampled[i]);
+        }
+    }
+
+    [Fact]
     public void NeutralEndpointsMatchScalarAndSampledSpectra()
     {
         var lambda = SampledWavelengths.SampleUniform(.25f);

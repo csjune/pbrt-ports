@@ -86,6 +86,67 @@ public class SceneAssemblyTests
         Assert.Equal(["main", "layer", "nested"], scene.instanceDefinitions["group"].shapes.Select(s => s.name));
     }
 
+    [Fact]
+    public void MixedDisplacedInstancesRetainTheirGeometryAndMaterials()
+    {
+        string file = ImageTests.InTestDir("instanced-displacement.ply");
+        Point3f[] p = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)];
+        Point2f[] uv = [new(0, 0), new(1, 0), new(0, 1)];
+        Assert.True(WritePLY(file, [0, 1, 2], [], p, [], uv, []));
+        try
+        {
+            BasicScene scene = new();
+            ParseString(new BasicSceneBuilder(scene), $$"""
+                WorldBegin
+                Texture "lift" "float" "constant" "float value" 0.25
+                Texture "lower" "float" "constant" "float value" -0.5
+                MakeNamedMaterial "a" "string type" "diffuse"
+                MakeNamedMaterial "b" "string type" "diffuse"
+                ObjectBegin "first"
+                    NamedMaterial "a"
+                    Shape "plymesh" "string filename" "{{file}}" "texture displacement" "lift"
+                          "float edgelength" 0.3
+                ObjectEnd
+                ObjectBegin "flat"
+                    NamedMaterial "b"
+                    Shape "plymesh" "string filename" "{{file}}"
+                ObjectEnd
+                ObjectBegin "last"
+                    NamedMaterial "b"
+                    Shape "plymesh" "string filename" "{{file}}" "texture displacement" "lower"
+                          "float edgelength" 0.3
+                ObjectEnd
+                ObjectInstance "first"
+                Translate 2 0 0
+                ObjectInstance "flat"
+                Translate 2 0 0
+                ObjectInstance "last"
+                Translate 2 0 0
+                ObjectInstance "first"
+                """);
+            NamedTextures textures = scene.CreateTextures();
+            Dictionary<string, Material?> named = [];
+            List<Material?> materials = [];
+            scene.CreateMaterials(textures, named, materials);
+            Primitive tree = scene.CreateAggregate(textures, [], [], named, materials)!;
+            void Check(Float x, Float z, string material)
+            {
+                Ray ray = new(new Point3f(x + .2f, .3f, -1), new Vector3f(0, 0, 1));
+                Assert.True(tree.TryIntersect(ray, Infinity, out var hit));
+                Assert.Equal(z + 1, hit.tHit, 5);
+                Assert.Same(named[material], hit.intr.material);
+            }
+            Check(0, .25f, "a");
+            Check(2, 0, "b");
+            Check(4, -.5f, "b");
+            Check(6, .25f, "a");
+        }
+        finally
+        {
+            RemoveFile(file);
+        }
+    }
+
     // The centers coincide, so both shapes belong to the same BVH leaf.
     // Whichever is visited last must win even when curves and triangle
     // meshes are batched in separate arrays or ingested on different threads.

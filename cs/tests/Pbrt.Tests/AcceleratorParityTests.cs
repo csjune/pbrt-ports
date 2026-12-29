@@ -143,6 +143,29 @@ public class AcceleratorParityTests
     }
 
     [Theory]
+    [InlineData(BVHAggregate.SplitMethod.SAH)]
+    [InlineData(BVHAggregate.SplitMethod.Middle)]
+    [InlineData(BVHAggregate.SplitMethod.EqualCounts)]
+    public void ParallelBuildKeepsBothChildrenAfterLargeLeaves(BVHAggregate.SplitMethod method)
+    {
+        // Force a parallel split with unsplit coincident leaves. A packed
+        // traversal must skip unused build slots before the next subtree.
+        Primitive[] faces = Triangles([new(-1, -1, 4), new(1, -1, 4), new(0, 1, 4),
+                                       new(7, -1, 4), new(9, -1, 4), new(8, 1, 4),
+                                       new(15, -1, 4), new(17, -1, 4), new(16, 1, 4)]);
+        Primitive[] prims = Enumerable.Repeat(faces[0], 128 * 1024 + 3).ToArray();
+        prims[1] = faces[2];
+        prims[^2] = faces[1];
+        BVHAggregate tree = new(prims, 1, method);
+        for (int i = 0; i < faces.Length; ++i)
+        {
+            Ray ray = new(new Point3f(8 * i, 0, 0), new Vector3f(0, 0, 1));
+            Assert.Equal(i + 1, Hit(tree, ray, 4, 4).intr.faceIndex);
+        }
+        Miss(tree, new Ray(new Point3f(4, 0, 0), new Vector3f(0, 0, 1)), Infinity);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(128)]
     public void SubnormalRayCrossesSlab(int count)

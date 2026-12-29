@@ -4,11 +4,9 @@
 //
 // C# port of src/pbrt/cpu/aggregates.h and aggregates.cpp
 //
-// The build nodes are GC-allocated objects instead of coming from pbrt's
-// per-thread allocators, and pointers into the node and primitive arrays
-// become indices. std::partition, std::nth_element and std::sort are
-// Util.StdPartition/StdNthElement/StdSort. Parallel subtrees may occupy
-// different output ranges, but preserve binary traversal and leaf order.
+// The recursive builder records split axes and partition sizes in preorder.
+// Only HLBVH needs linked treelets. std::partition, std::nth_element and
+// std::sort are Util.StdPartition/StdNthElement/StdSort.
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -114,6 +112,7 @@ public sealed class BVHAggregate : Primitive
     private readonly SplitMethod splitMethod;
     private readonly LinearBVHNode[]? nodes;
     private readonly Bounds3f rootBounds;
+    private readonly record struct Split(int Mid, int Axis);
 #if !PBRT_FLOAT_AS_DOUBLE
     private readonly MBVH8Tree? mbvh;
     internal MBVH8Tree? MBVH => mbvh;
@@ -135,38 +134,39 @@ public sealed class BVHAggregate : Primitive
             return;
         }
 #endif
-        primitives = [.. prims];
-        // Build BVH from _primitives_
-        // Initialize _bvhPrimitives_ array for primitives
-        BVHPrimitive[] bvhPrimitives = new BVHPrimitive[primitives.Length];
-        for (int i = 0; i < primitives.Length; ++i)
-            bvhPrimitives[i] = new BVHPrimitive(i, primitives[i].Bounds());
+        BVHPrimitive[] bvhPrimitives = new BVHPrimitive[prims.Count];
+        for (int i = 0; i < bvhPrimitives.Length; ++i)
+            bvhPrimitives[i] = new BVHPrimitive(i, prims[i].Bounds());
 
-        // Build BVH for primitives using _bvhPrimitives_
-        Primitive[] orderedPrims = new Primitive[primitives.Length];
-        BVHBuildNode root;
-        // Build BVH according to selected _splitMethod_
-        StrongBox<int> totalNodes = new(0);
+        int offset = 0;
         if (splitMethod == SplitMethod.HLBVH)
-            root = BuildHLBVH(bvhPrimitives, totalNodes, orderedPrims);
+        {
+            primitives = [.. prims];
+            Primitive[] orderedPrims = new Primitive[primitives.Length];
+            StrongBox<int> totalNodes = new(0);
+            BVHBuildNode root = BuildHLBVH(bvhPrimitives, totalNodes, orderedPrims);
+            primitives = orderedPrims;
+            nodes = new LinearBVHNode[totalNodes.Value];
+            FlattenBVH(root, ref offset);
+        }
         else
         {
-            StrongBox<int> orderedPrimsOffset = new(0);
-            root = BuildRecursive(bvhPrimitives, totalNodes, orderedPrimsOffset, orderedPrims);
-            CHECK_EQ(orderedPrimsOffset.Value, orderedPrims.Length);
+            // A binary subtree over n primitives has at most n-1 splits.
+            // Reserve disjoint ranges for parallel writes. A zero midpoint
+            // or an empty range denotes a leaf.
+            Split[] plan = new Split[prims.Count - 1];
+            int count = BuildRecursive(bvhPrimitives, plan);
+            primitives = new Primitive[prims.Count];
+            for (int i = 0; i < primitives.Length; ++i)
+                primitives[i] = prims[bvhPrimitives[i].primitiveIndex];
+            nodes = new LinearBVHNode[count];
+            FlattenRecursive(plan, bvhPrimitives, 0, ref offset);
         }
-        primitives = orderedPrims;
-
-        // Convert BVH into compact representation in _nodes_ array
-        // (sizeof(LinearBVHNode), sizeof(BVHAggregate) and sizeof(Primitive)
-        // in pbrt)
-        const int linearBVHNodeSize = sizeof(Float) == sizeof(float) ? 32 : 64;
-        LOG_VERBOSE($"BVH created with {totalNodes.Value} nodes for {primitives.Length} primitives ({(float)(totalNodes.Value * linearBVHNodeSize) / (1024f * 1024f):F2} MB)");
-        treeBytes.Add(totalNodes.Value * (long)linearBVHNodeSize + 48 + primitives.Length * 8L);
-        nodes = new LinearBVHNode[totalNodes.Value];
-        int offset = 0;
-        FlattenBVH(root, ref offset);
-        CHECK_EQ(totalNodes.Value, offset);
+        CHECK_EQ(offset, nodes.Length);
+        // Match pbrt's aligned node size, including for trees larger than 2 GiB.
+        long nodeBytes = nodes.LongLength * (sizeof(Float) == sizeof(float) ? 32 : 64);
+        LOG_VERBOSE($"BVH created with {nodes.Length} nodes for {primitives.Length} primitives ({nodeBytes / (1024f * 1024f):F2} MB)");
+        treeBytes.Add(nodeBytes + 48 + primitives.Length * 8L);
         rootBounds = nodes[0].bounds;
     }
 
@@ -229,36 +229,28 @@ public sealed class BVHAggregate : Primitive
         }
     }
 
-    private BVHBuildNode MakeLeaf(Span<BVHPrimitive> bvhPrimitives, StrongBox<int> orderedPrimsOffset,
-                                  Primitive[] orderedPrims, BVHBuildNode node, in Bounds3f bounds)
+    private static int MakeLeaf(Span<BVHPrimitive> prims, in Bounds3f bounds)
     {
-        // Create leaf _BVHBuildNode_
-        int firstPrimOffset = Interlocked.Add(ref orderedPrimsOffset.Value, bvhPrimitives.Length) -
-                              bvhPrimitives.Length;
-        for (int i = 0; i < bvhPrimitives.Length; ++i)
-        {
-            int index = bvhPrimitives[i].primitiveIndex;
-            orderedPrims[firstPrimOffset + i] = primitives[index];
-        }
-        node.InitLeaf(firstPrimOffset, bvhPrimitives.Length, bounds);
-        return node;
+        // No further partitions touch this range. Keep its union in the first
+        // entry so flattening never needs to query a primitive a second time.
+        prims[0].bounds = bounds;
+        leafNodes.Inc();
+        totalLeafNodes.Denom();
+        totalLeafNodes.Num(prims.Length);
+        return 1;
     }
 
-    private BVHBuildNode BuildRecursive(Memory<BVHPrimitive> bvhPrimitivesMemory, StrongBox<int> totalNodes,
-                                        StrongBox<int> orderedPrimsOffset, Primitive[] orderedPrims)
+    private int BuildRecursive(Memory<BVHPrimitive> range, Memory<Split> plan)
     {
-        Span<BVHPrimitive> bvhPrimitives = bvhPrimitivesMemory.Span;
+        Span<BVHPrimitive> bvhPrimitives = range.Span;
         DCHECK_NE(bvhPrimitives.Length, 0);
-        BVHBuildNode node = new();
-        // Initialize _BVHBuildNode_ for primitive range
-        Interlocked.Increment(ref totalNodes.Value);
         // Compute bounds of all primitives in BVH node
         Bounds3f bounds = new();
         foreach (ref readonly BVHPrimitive prim in bvhPrimitives)
             bounds = Union(bounds, prim.bounds);
 
         if (bounds.SurfaceArea() == 0 || bvhPrimitives.Length == 1)
-            return MakeLeaf(bvhPrimitives, orderedPrimsOffset, orderedPrims, node, bounds);
+            return MakeLeaf(bvhPrimitives, bounds);
 
         // Compute bound of primitive centroids and choose split dimension _dim_
         Bounds3f centroidBounds = new();
@@ -268,7 +260,7 @@ public sealed class BVHAggregate : Primitive
 
         // Partition primitives into two sets and build children
         if (centroidBounds.pMax[dim] == centroidBounds.pMin[dim])
-            return MakeLeaf(bvhPrimitives, orderedPrimsOffset, orderedPrims, node, bounds);
+            return MakeLeaf(bvhPrimitives, bounds);
 
         int mid = bvhPrimitives.Length / 2;
         // Partition primitives based on _splitMethod_
@@ -369,7 +361,7 @@ public sealed class BVHAggregate : Primitive
                         mid = StdPartition(bvhPrimitives,
                                            new SAHPredicate(nBuckets, centroidBounds, dim, minCostSplitBucket));
                     else
-                        return MakeLeaf(bvhPrimitives, orderedPrimsOffset, orderedPrims, node, bounds);
+                        return MakeLeaf(bvhPrimitives, bounds);
                     // All split costs can overflow for finite geometry.
                     // Never recurse with the original span and an empty child.
                     if (mid == 0 || mid == bvhPrimitives.Length)
@@ -379,33 +371,49 @@ public sealed class BVHAggregate : Primitive
             }
         }
 
-        BVHBuildNode child0, child1;
-        // Recursively build BVHs for _children_
-        if (bvhPrimitives.Length > 128 * 1024)
+        plan.Span[0] = new Split(mid, dim);
+        interiorNodes.Inc();
+        if (range.Length > 128 * 1024)
+            return BuildChildrenInParallel(range, plan, mid);
+        return 1 + BuildRecursive(range[..mid], plan[1..mid]) +
+                   BuildRecursive(range[mid..], plan[mid..]);
+    }
+
+    // Keep the closure out of the much more common serial recursion.
+    private int BuildChildrenInParallel(Memory<BVHPrimitive> range, Memory<Split> plan, int mid)
+    {
+        int left = 0, right = 0;
+        ParallelFor(0, 2, (long i) =>
         {
-            // Recursively build child BVHs in parallel
-            BVHBuildNode? c0 = null, c1 = null;
-            ParallelFor(0, 2, (long i) =>
-            {
-                if (i == 0)
-                    c0 = BuildRecursive(bvhPrimitivesMemory[..mid], totalNodes, orderedPrimsOffset,
-                                        orderedPrims);
-                else
-                    c1 = BuildRecursive(bvhPrimitivesMemory[mid..], totalNodes, orderedPrimsOffset,
-                                        orderedPrims);
-            });
-            child0 = c0!;
-            child1 = c1!;
+            if (i == 0)
+                left = BuildRecursive(range[..mid], plan[1..mid]);
+            else
+                right = BuildRecursive(range[mid..], plan[mid..]);
+        });
+        return 1 + left + right;
+    }
+
+    private int FlattenRecursive(ReadOnlySpan<Split> plan, ReadOnlySpan<BVHPrimitive> prims,
+                                 int first, ref int offset)
+    {
+        int index = offset++;
+        ref LinearBVHNode node = ref nodes![index];
+        int mid = plan.IsEmpty ? 0 : plan[0].Mid;
+        if (mid == 0)
+        {
+            node.offset = first;
+            node.countOrNegAxis = prims.Length;
+            node.bounds = prims[0].bounds;
         }
         else
         {
-            // Recursively build child BVHs sequentially
-            child0 = BuildRecursive(bvhPrimitivesMemory[..mid], totalNodes, orderedPrimsOffset, orderedPrims);
-            child1 = BuildRecursive(bvhPrimitivesMemory[mid..], totalNodes, orderedPrimsOffset, orderedPrims);
+            node.countOrNegAxis = -plan[0].Axis;
+            int left = FlattenRecursive(plan[1..mid], prims[..mid], first, ref offset);
+            int right = FlattenRecursive(plan[mid..], prims[mid..], first + mid, ref offset);
+            node.offset = right;
+            node.bounds = Union(nodes[left].bounds, nodes[right].bounds);
         }
-
-        node.InitInterior(dim, child0, child1);
-        return node;
+        return index;
     }
 
     // BVHAggregate Utility Functions

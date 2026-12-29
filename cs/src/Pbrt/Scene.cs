@@ -825,6 +825,9 @@ public sealed class BasicScene
 
     internal bool LastAggregateHasNullMaterial { get; private set; }
 
+    private static bool HasDisplacement(SceneEntity sh) =>
+        sh.name == "plymesh" && sh.parameters.GetTexture("displacement").Length > 0;
+
     public Primitive? CreateAggregate(NamedTextures textures, Dictionary<int, List<Light>> shapeIndexToAreaLights,
                                       Dictionary<string, Medium> media, Dictionary<string, Material?> namedMaterials,
                                       List<Material?> materials)
@@ -1000,12 +1003,8 @@ public sealed class BasicScene
         LOG_VERBOSE($"Starting instances");
         Dictionary<string, Primitive?> instanceDefinitionPrims = [];
         Lock instanceDefinitionsMutex = new();
-        List<KeyValuePair<string, InstanceDefinitionSceneEntity>> instanceDefinitionList =
-            [.. instanceDefinitions.OrderBy(kv => kv.Key, StringComparer.Ordinal)];
-        ParallelFor(0, instanceDefinitionList.Count, (long i) =>
+        void BuildInstance(KeyValuePair<string, InstanceDefinitionSceneEntity> inst)
         {
-            KeyValuePair<string, InstanceDefinitionSceneEntity> inst = instanceDefinitionList[(int)i];
-
             List<Primitive> instancePrimitives = CreatePrimitivesForShapes(inst.Value.shapes);
             List<Primitive> movingInstancePrimitives = CreatePrimitivesForAnimatedShapes(inst.Value.animatedShapes);
             instancePrimitives.AddRange(movingInstancePrimitives);
@@ -1023,7 +1022,23 @@ public sealed class BasicScene
                 else
                     instanceDefinitionPrims[inst.Key] = instancePrimitives[0];
             }
-        });
+        }
+
+        // Refinement can turn a small PLY into millions of triangles. Avoid
+        // keeping several such BVH builds live at once. Each definition still
+        // uses parallel refinement, texture evaluation and BVH construction.
+        List<KeyValuePair<string, InstanceDefinitionSceneEntity>> regular = [], displaced = [];
+        foreach (var entry in instanceDefinitions.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            var def = entry.Value;
+            if (def.shapes.Exists(HasDisplacement) || def.animatedShapes.Exists(HasDisplacement))
+                displaced.Add(entry);
+            else
+                regular.Add(entry);
+        }
+        ParallelFor(0, regular.Count, (long i) => BuildInstance(regular[(int)i]));
+        foreach (var entry in displaced)
+            BuildInstance(entry);
 
         instanceDefinitions.Clear();
 
@@ -1141,9 +1156,6 @@ public sealed class BasicScene
                 Volatile.Write(ref hasNullMaterial, true);
             return m;
         }
-
-        static bool HasDisplacement(ShapeSceneEntity sh) =>
-            sh.name == "plymesh" && sh.parameters.GetTexture("displacement").Length > 0;
 
         bool canPar = ParallelJob.threadPool != null && RunningThreads() > 1;
 

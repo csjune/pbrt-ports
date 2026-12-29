@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <pbrt/pbrt.h>
+#include <pbrt/textures.h>
 
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
@@ -808,6 +809,140 @@ TEST(Image, Select) {
 
 static std::string inTestDir(const std::string &path) {
     return path;
+}
+
+TEST(ImageIO, TrianglePtex) {
+    // Build a Ptex v1 file from its little-endian fields (PtexIO.h).
+    // Two 4x4 uint8 faces share edge 1 of face 0 and edge 2 of face 1.
+    // Omit stored MIPs to exercise packed triangle reduction as well.
+    auto le = [](uint64_t value, int bytes = 4) {
+        std::string s;
+        for (int i = 0; i < bytes; ++i)
+            s.push_back(char((value >> (8 * i)) & 255));
+        return s;
+    };
+    auto zip = [](const std::string &raw) {
+        std::vector<unsigned char> compressed;
+        auto bytes = reinterpret_cast<const unsigned char *>(raw.data());
+        EXPECT_EQ(0, lodepng::compress(compressed, bytes, raw.size()));
+        return std::string(compressed.begin(), compressed.end());
+    };
+    // FaceInfo stores log2 dimensions, packed adjacent edges, flags and face IDs.
+    const std::string none = le(0xffffffffu);
+    std::string face0 = std::string{2, 2, 2 << 2, 0} + none + le(1) + none + none;
+    std::string face1 = std::string{2, 2, 1 << 4, 1} + none + none + le(0) + none;
+    std::string faces = zip(face0 + face1);
+    std::string pixels;
+    int sum = 0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            int value = 29 * x + 7 * y + 13 * x * y;
+            sum += value;
+            pixels.push_back(char(value));
+        }
+    std::string constant = le(231, 1);
+    std::string averages = zip(le(sum / 16, 1) + constant);
+    std::string data = zip(pixels);
+    // FaceDataHeader uses the high two bits for the encoding (zipped, constant).
+    std::string blocks = zip(le((1u << 30) | data.size()) + le(1));
+    std::string level = blocks + data + constant;
+    std::string info = le(level.size(), 8) + le(blocks.size()) + le(2);
+    // Version, triangle mesh, uint8, no alpha, then the counts and block sizes.
+    std::string header = "Ptex" + le(1) + le(0) + le(0) + none +
+                         le(1, 2) + le(1, 2) + le(2) + le(0) +
+                         le(faces.size()) + le(averages.size()) + le(info.size()) +
+                         le(0) + le(level.size(), 8) + le(0, 8);
+    const std::string path = inTestDir("triangle-filter.ptx");
+    if (FileExists(path)) {
+        ADD_FAILURE() << "Test output already exists: " << path;
+        return;
+    }
+    std::string contents = header + faces + averages + info + level + le(0, 8);
+    ASSERT_TRUE(WriteFileContents(path, contents));
+    FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
+    auto sample = [&](int face, float u, float v, float ux, float vx, float uy, float vy) {
+        TextureEvalContext ctx;
+        ctx.faceIndex = face;
+        ctx.uv = Point2f(u, v);
+        ctx.dudx = ux;
+        ctx.dvdx = vx;
+        ctx.dudy = uy;
+        ctx.dvdy = vy;
+        return texture.Evaluate(ctx);
+    };
+    // Regenerate the values with the bundled PtexFilter::f_bspline by calling
+    // filter->eval(&value, 0, 1, face, u, v, ux, vx, uy, vy) on this file.
+    EXPECT_NEAR(sample(0, .375f, .375f, 0, 0, 0, 0), .3948425651f, 2e-7f);
+    EXPECT_NEAR(sample(0, .375f, .375f, 1, 0, 0, 1), .5765912533f, 2e-7f);
+    EXPECT_NEAR(sample(0, .625f, .25f, .7f, .2f, -.25f, .15f), .5567013025f, 2e-7f);
+    EXPECT_NEAR(sample(0, .625f, .25f, .7f, -.2f, .25f, .15f), .5260953307f, 2e-7f);
+    EXPECT_NEAR(sample(1, .125f, .25f, 0, 0, 0, 0), .8173469901f, 2e-7f);
+    EXPECT_NEAR(sample(1, .75f, .125f, 0, 0, 0, 0), 231.f / 255.f, 2e-7f);
+    EXPECT_TRUE(RemoveFile(path));
+}
+
+TEST(ImageIO, RawDwaChunk) {
+    const std::string path = inTestDir("raw-dwa.exr");
+    if (FileExists(path)) {
+        ADD_FAILURE() << "Test output already exists: " << path;
+        return;
+    }
+    for (auto format : {PixelFormat::Half, PixelFormat::Float}) {
+        Image image(format, {1, 1}, {"Y"});
+        image.SetChannel({0, 0}, 0, .625f);
+        ASSERT_TRUE(image.Write(path));
+        std::string data = ReadFileContents(path);
+        // A single texel cannot shrink, so the one scanline chunk is raw.
+        // Change only the header attribute (name, type, 32-bit length, value).
+        size_t attr = data.find("compression");
+        if (attr == std::string::npos) {
+            EXPECT_NE(std::string::npos, attr);
+            EXPECT_TRUE(RemoveFile(path));
+            return;
+        }
+        size_t value = attr + 2 * sizeof("compression") + sizeof(uint32_t);
+        if (value >= data.size()) {
+            EXPECT_LT(value, data.size());
+            EXPECT_TRUE(RemoveFile(path));
+            return;
+        }
+        for (int mode : {8, 9}) {  // DWAA, DWAB
+            data[value] = char(mode);
+            ASSERT_TRUE(WriteFileContents(path, data));
+            auto read = Image::Read(path);
+            EXPECT_EQ(.625f, read.image.GetChannel({0, 0}, 0));
+        }
+        EXPECT_TRUE(RemoveFile(path));
+    }
+}
+
+TEST(ImageIO, DwaIdctOrder) {
+    // OpenEXR 3.1.5, DWAA, a single 8x8 tile, FLOAT Y channel (nonlinear).
+    // Y(x, y) = (155 + 10*x + 8*y + 6*x*y) / 512. Both inverse DCT
+    // passes affect rounding to half at (5, 6) before conversion to linear.
+    static constexpr char bytes[] =
+        "v/1\001\002\002\0\0channels\0chlist\0\023\0\0\0Y\0\002\0\0\0\0\0\0\0\001\0\0\0"
+        "\001\0\0\0\0compression\0compression\0\001\0\0\0\010dataWindow\0box2i\0\020\0"
+        "\0\0\0\0\0\0\0\0\0\0\007\0\0\0\007\0\0\0displayWindow\0box2i\0\020\0\0\0\0\0\0"
+        "\0\0\0\0\0\007\0\0\0\007\0\0\0lineOrder\0lineOrder\0\001\0\0\0\0pixelAspectRat"
+        "io\0float\0\004\0\0\0\0\0\200?screenWindowCenter\0v2f\0\010\0\0\0\0\0\0\0\0\0"
+        "\0\0screenWindowWidth\0float\0\004\0\0\0\0\0\200?tiles\0tiledesc\0\011\0\0\0"
+        "\010\0\0\0\010\0\0\0\0\09\001\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\250"
+        "\0\0\0\002\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0@\0\0\0\0\0\0\0\012\0"
+        "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\037\0\0\0\0\0\0\0"
+        "\001\0\0\0\0\0\0\0\001\0\0\0\0\0\0\0\006\0Y\0\004\002x\332\213\330\371cG\303"
+        "\212\004c\207\225\007\3264\250:\250&\254aX\300\240\316\300\0\304\013\031\2261"
+        "\3101H\0\241,\303R\206\031\014\012@Q\011 V\0\262\027\260\375\007\252\373\017\0"
+        "t\316\020\371x^\223^\015\0\0\343\0\307";
+    const std::string path = inTestDir("dwa-idct.exr");
+    if (FileExists(path)) {
+        ADD_FAILURE() << "Test output already exists: " << path;
+        return;
+    }
+    ASSERT_TRUE(WriteFileContents(path, std::string(bytes, sizeof(bytes) - 1)));
+    auto read = Image::Read(path);
+    EXPECT_TRUE(RemoveFile(path));
+    EXPECT_EQ(0x1.b1p-1f, read.image.GetChannel({5, 6}, 0));
 }
 
 static void TestRoundTrip(const char *fn) {

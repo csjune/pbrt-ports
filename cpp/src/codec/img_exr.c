@@ -1028,27 +1028,41 @@ static const u8 g_dwa_zigzag[64] = {
 };
 
 // Exact OpenEXR DWA DCT constants
-constexpr f32 DWA_A = 0x1.6a09f4p-2f; // 0.35355339
-constexpr f32 DWA_B = 0x1.f62982p-2f; // 0.49039264
-constexpr f32 DWA_C = 0x1.d906cp-2f;  // 0.46193977
-constexpr f32 DWA_D = 0x1.a9b668p-2f; // 0.41573481
-constexpr f32 DWA_E = 0x1.1c73cep-2f; // 0.27778512
-constexpr f32 DWA_F = 0x1.87de6cp-3f; // 0.19134172
-constexpr f32 DWA_G = 0x1.8f8c1cp-4f; // 0.09754516
+constexpr f32 DWA_A = 0x1.6a09f4p-2f;
+constexpr f32 DWA_B = 0x1.f62982p-2f;
+constexpr f32 DWA_C = 0x1.d906cp-2f;
+constexpr f32 DWA_D = 0x1.a9b668p-2f;
+constexpr f32 DWA_E = 0x1.1c73cep-2f;
+constexpr f32 DWA_F = 0x1.87de6cp-3f;
+constexpr f32 DWA_G = 0x1.8f8c1cp-4f;
 
-static void dwa_idct_1d(f32 r[8]) {
+static inline void dwa_idct_1d(f32 r[8], bool column) {
     f32 x0 = r[0], x1 = r[1], x2 = r[2], x3 = r[3];
     f32 x4 = r[4], x5 = r[5], x6 = r[6], x7 = r[7];
 
-    f32 e0 = x0 * DWA_A + x2 * DWA_C + x4 * DWA_A + x6 * DWA_F;
-    f32 e1 = x0 * DWA_A + x2 * DWA_F - x4 * DWA_A - x6 * DWA_C;
-    f32 e2 = x0 * DWA_A - x2 * DWA_F - x4 * DWA_A + x6 * DWA_C;
-    f32 e3 = x0 * DWA_A - x2 * DWA_C + x4 * DWA_A - x6 * DWA_F;
-
-    f32 o0 = x1 * DWA_B + x3 * DWA_D + x5 * DWA_E + x7 * DWA_G;
-    f32 o1 = x1 * DWA_D - x3 * DWA_G - x5 * DWA_B - x7 * DWA_E;
-    f32 o2 = x1 * DWA_E - x3 * DWA_B + x5 * DWA_G + x7 * DWA_D;
-    f32 o3 = x1 * DWA_G - x3 * DWA_E + x5 * DWA_D - x7 * DWA_B;
+    // Match the OpenEXR AVX inverse DCT on both passes. The two addition
+    // trees round differently before conversion to half and the nonlinear lookup.
+    f32 e0, e1, e2, e3, o1, o2, o3;
+    f32 o0 = (x1 * DWA_B + x3 * DWA_D) + (x5 * DWA_E + x7 * DWA_G);
+    if (column) {
+        f32 sum = x0 * DWA_A + x4 * DWA_A, diff = x0 * DWA_A - x4 * DWA_A;
+        f32 p = x2 * DWA_C + x6 * DWA_F, q = x2 * DWA_F - x6 * DWA_C;
+        e0 = sum + p;
+        e1 = diff + q;
+        e2 = diff - q;
+        e3 = sum - p;
+        o1 = x1 * DWA_D - (x3 * DWA_G + x5 * DWA_B) - x7 * DWA_E;
+        o2 = x1 * DWA_E - x3 * DWA_B + x5 * DWA_G + x7 * DWA_D;
+        o3 = (x1 * DWA_G + x5 * DWA_D) - (x3 * DWA_E + x7 * DWA_B);
+    } else {
+        e0 = (x0 * DWA_A + x2 * DWA_C) + (x4 * DWA_A + x6 * DWA_F);
+        e1 = (x0 * DWA_A + x2 * DWA_F) - (x4 * DWA_A + x6 * DWA_C);
+        e2 = (x0 * DWA_A - x2 * DWA_F) - (x4 * DWA_A - x6 * DWA_C);
+        e3 = (x0 * DWA_A - x2 * DWA_C) + (x4 * DWA_A - x6 * DWA_F);
+        o1 = (x1 * DWA_D - x3 * DWA_G) - (x5 * DWA_B + x7 * DWA_E);
+        o2 = (x1 * DWA_E - x3 * DWA_B) + (x5 * DWA_G + x7 * DWA_D);
+        o3 = (x1 * DWA_G - x3 * DWA_E) + (x5 * DWA_D - x7 * DWA_B);
+    }
 
     r[0] = e0 + o0; r[7] = e0 - o0;
     r[1] = e1 + o1; r[6] = e1 - o1;
@@ -1058,7 +1072,7 @@ static void dwa_idct_1d(f32 r[8]) {
 
 static void dwa_idct8x8(f32 data[64], i32 zeroed_rows) {
     if (zeroed_rows == 7) {
-        dwa_idct_1d(data);
+        dwa_idct_1d(data, false);
         for (i32 x = 0; x < 8; ++x) {
             f32 v = data[x] * DWA_A;
             for (i32 y = 0; y < 8; ++y)
@@ -1068,12 +1082,12 @@ static void dwa_idct8x8(f32 data[64], i32 zeroed_rows) {
     }
     i32 nz = 8 - zeroed_rows;
     for (i32 y = 0; y < nz; ++y)
-        dwa_idct_1d(data + y * 8);
+        dwa_idct_1d(data + y * 8, false);
     for (i32 x = 0; x < 8; ++x) {
         f32 col[8];
         for (i32 y = 0; y < 8; ++y)
             col[y] = (y < nz) ? data[y * 8 + x] : 0.0f;
-        dwa_idct_1d(col);
+        dwa_idct_1d(col, true);
         for (i32 y = 0; y < 8; ++y)
             data[y * 8 + x] = col[y];
     }
@@ -1564,9 +1578,8 @@ static bool exr_decompress_block(i32 comp, const u8 *src, usize src_len,
     if (dst_len == 0)
         return true;
 
-    // OpenEXR stores raw uncompressed bytes whenever compression did not shrink the chunk
-    // (applies to all non-DWA codecs; DWA always writes its 88-byte header).
-    if (comp == EXR_COMP_NONE || (comp != EXR_COMP_DWAA && comp != EXR_COMP_DWAB && src_len == dst_len)) {
+    // OpenEXR stores raw bytes if compression did not shrink the chunk, even for DWA.
+    if (comp == EXR_COMP_NONE || src_len == dst_len) {
         if (src_len != dst_len)
             return false;
         memcpy(dst, src, dst_len);

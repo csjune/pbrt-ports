@@ -11,6 +11,7 @@ from math import prod
 import struct
 import zlib
 
+from check_sppm import SCENE as PHOTON_ROOM
 from parity_cases import THREE, room
 
 
@@ -518,6 +519,30 @@ def measured():
                        replay=mode in ('path', 'volpath', 'wavefront'), files=files)
 
 
+def photon_paths():
+    # Keep camera samples fixed so changing the CLI seed must affect photons.
+    def scene(photons, radius):
+        text = PHOTON_ROOM.format(photons=photons, iterations=8, radius=radius)
+        return text.replace('Sampler "sobol"', 'Sampler "sobol" "integer seed" 11')
+
+    # Both sides of the block and batch boundaries.
+    for count in (63, 64, 65, 8191, 8192, 8197):
+        yield Case(f'integrator/sppm/photons-{count}', scene(count, 1), (7, 19), replay=True)
+
+    # Use enough nearby visible points to exceed 4,096 deposits per block
+    # in the dense cases. The final three photons still form a partial block.
+    for material in ('conductor', 'dielectric', 'coateddiffuse'):
+        for name, photons, radius, size in (('partial', 2051, 1, (24, 16)),
+                                             ('dense', 259, 16, (60, 40))):
+            text = scene(photons, radius).replace(
+                'Material "diffuse" "rgb reflectance" [0.6 0.65 0.7]',
+                f'Material "{material}" "float roughness" 0.43')
+            text = text.replace('xresolution" 24', f'xresolution" {size[0]}')
+            text = text.replace('yresolution" 16', f'yresolution" {size[1]}')
+            yield Case(f'integrator/sppm/forced-{material}-{name}', text, (7, 19),
+                       ('--force-diffuse',), size, replay=True)
+
+
 def integrators():
     # Exercise each additional image-producing CPU integrator with illumination
     # it supports. Random walks cannot directly sample point lights.
@@ -530,7 +555,9 @@ def integrators():
         for mode in ('randomwalk', 'lightpath', 'sppm'):
             settings = '"integer photonsperiteration" 1024 "float radius" 0.35' if mode == 'sppm' else ''
             scene = room(material, integrator=mode, options=settings)
-            yield Case(f'integrator/{mode}/{name}', scene, (4, 37), replay=mode == 'randomwalk')
+            yield Case(f'integrator/{mode}/{name}', scene, (4, 37),
+                       replay=mode in ('randomwalk', 'sppm'))
+    yield from photon_paths()
     for cosine in ('true', 'false'):
         for distance in ('0.25', '8'):
             options = f'"bool cossample" {cosine} "float maxdistance" {distance}'

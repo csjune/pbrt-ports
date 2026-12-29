@@ -44,6 +44,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <new>
 
 namespace pbrt {
 
@@ -3482,8 +3484,13 @@ struct SPPMPixel {
         bool secondaryLambdaTerminated;
 
     } vp;
-    AtomicFloat Phi_i[3];
-    std::atomic<int> m{0};
+    // Only the ordered replay (or the serial path) writes these sums.
+    void AddPhoton(RGB phi) {
+        Phi_i += phi;
+        ++m;
+    }
+    RGB Phi_i;
+    int64_t m = 0;
     RGB tau;
     Float n = 0;
 };
@@ -3545,23 +3552,24 @@ void SPPMIntegrator::Render() {
     pstd::vector<DigitPermutation> *digitPermutations(
         ComputeRadicalInversePermutations(digitPermutationsSeed));
 
-    // Deterministic chunked deposit replay so FP32 photon sums do not depend on worker arrival order.
-    struct SPPMDeposit {
-        SPPMPixel *pixel;
-        RGB phi;
+    // Trace blocks in parallel, then deposit in photon order. A bounded buffer
+    // keeps memory independent of scene density and the total photon budget.
+    struct PhotonBlock {
+        struct Deposit {
+            SPPMPixel *pixel;
+            RGB phi;
+        };
+        pstd::array<Deposit, 4096> hits;
+        size_t count;
+        bool overflow;
     };
-    constexpr int64_t kPhotonsPerBlock = 64;
-    constexpr int64_t kBlocksPerBatch = 128;
-    constexpr uint32_t kDepositsPerBlock = 4096;
-    struct SPPMBlockLog {
-        std::vector<SPPMDeposit> hits;
-        uint32_t count = 0;
-        bool overflow = false;
-        SPPMBlockLog() : hits(kDepositsPerBlock) {}
-    };
-    std::vector<SPPMBlockLog> depositLogs;
-    if (RunningThreads() > 1 && photonsPerIteration > 0)
-        depositLogs.resize(kBlocksPerBatch);
+    constexpr int64_t photonsPerBlock = 64;
+    int64_t nBlocks = (int64_t(photonsPerIteration) + photonsPerBlock - 1) /
+                      photonsPerBlock;
+    int64_t batchSize = std::min<int64_t>(nBlocks, 128);
+    std::unique_ptr<PhotonBlock[]> blocks;
+    if (RunningThreads() > 1 && batchSize > 1)
+        blocks.reset(new (std::nothrow) PhotonBlock[batchSize]);
 
     std::atomic<int> displayIter{1};
     for (int iter = 0; iter < nIterations; ++iter) {
@@ -3779,15 +3787,22 @@ void SPPMIntegrator::Render() {
         });
 
         // Trace photons and accumulate contributions
-        // Create per-thread scratch buffers for photon shooting
         ThreadLocal<ScratchBuffer> photonShootScratchBuffers(
             []() { return ScratchBuffer(); });
-
-        auto traceBlock = [&](int64_t start, int64_t end, ScratchBuffer &scratchBuffer,
-                              Sampler &sampler, SPPMBlockLog *log) {
-            // Follow photon paths for photon index range _start_ - _end_
+        auto tracePhotons = [&](int64_t start, int64_t end, PhotonBlock *block) {
+            ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
+            IndependentSampler materialSampler(nIterations, digitPermutationsSeed);
+            if (block) {
+                block->count = 0;
+                block->overflow = false;
+            }
             for (int64_t photonIndex = start; photonIndex < end; ++photonIndex) {
-                // Follow photon path for _photonIndex_
+                // GetBSDF samples reflectance for --force-diffuse. Key that
+                // stream by photon and pass, never by the worker's last camera
+                // pixel. Negative rows keep it separate from camera samples.
+                if (GetOptions().forceDiffuse)
+                    materialSampler.StartPixelSample({int(photonIndex), -1 - iter}, 0, 0);
+
                 // Define sampling lambda functions for photon shooting
                 uint64_t haltonIndex =
                     (uint64_t)iter * (uint64_t)photonsPerIteration + photonIndex;
@@ -3869,14 +3884,12 @@ void SPPMIntegrator::Render() {
                                     photonLambda.TerminateSecondary();
                                 RGB Phi_i =
                                     film.ToOutputRGB(pixel.vp.beta * Phi, photonLambda);
-                                if (!log) {
-                                    for (int i = 0; i < 3; ++i)
-                                        pixel.Phi_i[i].Add(Phi_i[i]);
-                                    ++pixel.m;
-                                } else if (log->count < kDepositsPerBlock) {
-                                    log->hits[log->count++] = SPPMDeposit{&pixel, Phi_i};
-                                } else {
-                                    log->overflow = true;
+                                if (!block)
+                                    pixel.AddPhoton(Phi_i);
+                                else if (block->count < block->hits.size())
+                                    block->hits[block->count++] = {&pixel, Phi_i};
+                                else {
+                                    block->overflow = true;
                                     scratchBuffer.Reset();
                                     return;
                                 }
@@ -3885,8 +3898,8 @@ void SPPMIntegrator::Render() {
                     }
                     // Sample new photon ray direction
                     // Compute BSDF at photon intersection point
-                    BSDF photonBSDF =
-                        isect.GetBSDF(photonRay, lambda, camera, scratchBuffer, sampler);
+                    BSDF photonBSDF = isect.GetBSDF(photonRay, lambda, camera,
+                                                   scratchBuffer, &materialSampler);
                     if (!photonBSDF) {
                         isect.SkipIntersection(&photonRay, si->tHit);
                         --depth;
@@ -3920,45 +3933,29 @@ void SPPMIntegrator::Render() {
             }
         };
 
-        if (depositLogs.empty()) {
-            ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
-            Sampler sampler = threadSamplers.Get();
-            traceBlock(0, photonsPerIteration, scratchBuffer, sampler, nullptr);
+        if (!blocks) {
+            tracePhotons(0, photonsPerIteration, nullptr);
         } else {
-            constexpr int64_t kPhotonsPerBatch = kBlocksPerBatch * kPhotonsPerBlock;
-            for (int64_t first = 0; first < photonsPerIteration;
-                 first += kPhotonsPerBatch) {
-                int64_t rem = photonsPerIteration - first;
-                int64_t nBlocks = std::min(
-                    kBlocksPerBatch, (rem + kPhotonsPerBlock - 1) / kPhotonsPerBlock);
-                ParallelFor(0, nBlocks, [&](int64_t bStart, int64_t bEnd) {
-                    ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
-                    Sampler sampler = threadSamplers.Get();
-                    for (int64_t b = bStart; b < bEnd; ++b) {
-                        int64_t lo = first + b * kPhotonsPerBlock;
-                        int64_t hi = std::min(lo + kPhotonsPerBlock,
-                                              int64_t(photonsPerIteration));
-                        depositLogs[b].count = 0;
-                        depositLogs[b].overflow = false;
-                        traceBlock(lo, hi, scratchBuffer, sampler, &depositLogs[b]);
-                    }
+            auto traceBlock = [&](int64_t b, PhotonBlock *block) {
+                int64_t first = b * photonsPerBlock;
+                tracePhotons(first, std::min(first + photonsPerBlock,
+                                             int64_t(photonsPerIteration)), block);
+            };
+            for (int64_t first = 0; first < nBlocks; first += batchSize) {
+                int64_t count = std::min(batchSize, nBlocks - first);
+                ParallelFor(0, count, [&](int64_t i) {
+                    traceBlock(first + i, &blocks[i]);
                 });
-                ScratchBuffer &replayScratch = photonShootScratchBuffers.Get();
-                Sampler replaySampler = threadSamplers.Get();
-                for (int64_t b = 0; b < nBlocks; ++b) {
-                    if (depositLogs[b].overflow) {
-                        int64_t lo = first + b * kPhotonsPerBlock;
-                        int64_t hi = std::min(lo + kPhotonsPerBlock,
-                                              int64_t(photonsPerIteration));
-                        traceBlock(lo, hi, replayScratch, replaySampler, nullptr);
+                for (int64_t i = 0; i < count; ++i) {
+                    const PhotonBlock &block = blocks[i];
+                    if (block.overflow) {
+                        // Discard the partial log and trace the entire block
+                        // directly, with exactly the same photon streams.
+                        traceBlock(first + i, nullptr);
                     } else {
-                        const auto &hits = depositLogs[b].hits;
-                        uint32_t cnt = depositLogs[b].count;
-                        for (uint32_t j = 0; j < cnt; ++j) {
-                            SPPMPixel &pixel = *hits[j].pixel;
-                            for (int c = 0; c < 3; ++c)
-                                pixel.Phi_i[c].Add(hits[j].phi[c]);
-                            ++pixel.m;
+                        for (size_t j = 0; j < block.count; ++j) {
+                            const auto &hit = block.hits[j];
+                            hit.pixel->AddPhoton(hit.phi);
                         }
                     }
                 }
@@ -3973,22 +3970,20 @@ void SPPMIntegrator::Render() {
         // Update pixel values from this pass's photons
         ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
             SPPMPixel &p = pixels[pPixel];
-            if (int m = p.m.load(std::memory_order_relaxed); m > 0) {
+            if (int64_t m = p.m; m > 0) {
                 // Compute new photon count and search radius given photons
                 Float gamma = (Float)2 / (Float)3;
                 Float nNew = p.n + gamma * m;
                 Float rNew = p.radius * std::sqrt(nNew / (p.n + m));
 
                 // Update $\tau$ for pixel
-                RGB Phi_i(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]);
-                p.tau = (p.tau + Phi_i) * Sqr(rNew) / Sqr(p.radius);
+                p.tau = (p.tau + p.Phi_i) * Sqr(rNew) / Sqr(p.radius);
 
                 // Set remaining pixel values for next photon pass
                 p.n = nNew;
                 p.radius = rNew;
                 p.m = 0;
-                for (int i = 0; i < 3; ++i)
-                    p.Phi_i[i] = (Float)0;
+                p.Phi_i = RGB();
             }
             // Reset _VisiblePoint_ in pixel
             p.vp.beta = SampledSpectrum(0.);

@@ -25,7 +25,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'integrator': 23, 'measured': 25, 'light': 42, 'image-light': 48,
+                'media': 112, 'integrator': 35, 'measured': 25, 'light': 42, 'image-light': 48,
                 'texture': 145,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 30, 'filter': 15,
@@ -97,6 +97,23 @@ class CaseTests(unittest.TestCase):
                 if c.probabilities:
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
+
+    def test_photon_boundaries_and_materials(self):
+        bank = [c for c in cases() if c.name.startswith('integrator/sppm/')]
+        self.assertEqual(len(bank), 15)
+        self.assertTrue(all(c.replay for c in bank))
+        fixed = [c for c in bank if 'Sampler "sobol" "integer seed" 11' in c.text]
+        self.assertEqual(len(fixed), 12)
+        self.assertTrue(all(c.seeds == (7, 19) for c in fixed))
+        for count in (63, 64, 65, 8191, 8192, 8197):
+            self.assertTrue(any(f'"integer photonsperiteration" {count} ' in c.text for c in fixed))
+        for name in ('conductor', 'dielectric', 'coateddiffuse'):
+            forced = [c for c in fixed if f'Material "{name}"' in c.text]
+            self.assertEqual(len(forced), 2)
+            self.assertTrue(all('--force-diffuse' in c.flags for c in forced))
+            dense, = (c for c in forced if '"float radius" 16' in c.text)
+            self.assertEqual(dense.size, (60, 40))
+            self.assertIn('"integer photonsperiteration" 259 ', dense.text)
 
     def test_measured_material_fixtures(self):
         bank = select(list(cases()), ['measured/*'])
@@ -226,6 +243,19 @@ class OutputTests(unittest.TestCase):
         self.assertIn('Identical output', failure)
         run.side_effect = [a, a, b, b]
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+
+    @patch('check_render_parity.render')
+    def test_photon_control_detects_ignored_flag(self, run):
+        case = Case('integrator/sppm/forced-test', 'test', size=(1, 1),
+                    flags=('--force-diffuse', '--disable-pixel-jitter'))
+        a, b = pixel(1), pixel(2)
+        for responses, label in (([a, a, a], 'v4'), ([a, a, b, a], 'candidate')):
+            run.side_effect = responses
+            failure, = compare(case, Path('v4'), Path('port'), 1)
+            self.assertIn(f'{label} photon material control', failure)
+        run.side_effect = [a, a, b, b]
+        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+        self.assertEqual(run.call_args.kwargs['flags'], ('--quiet', '--disable-pixel-jitter'))
 
     @patch('check_render_parity.render')
     def test_replay_identifies_failing_process(self, run):

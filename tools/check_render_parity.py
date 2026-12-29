@@ -106,10 +106,10 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
             (root / filename).write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
         previous = {}
         for seed in case.seeds:
-            def frame(exe, threads=1, scene=case.text, cli_seed=seed):
+            def frame(exe, threads=1, scene=case.text, cli_seed=seed, flags=case.flags):
                 source.write_text(scene, encoding='utf-8')
                 return render(exe, root, threads, *case.size, seed=cli_seed,
-                              flags=('--quiet', *case.flags), timeout=timeout)
+                              flags=('--quiet', *flags), timeout=timeout)
 
             def choices(exe, image):
                 palette = [frame(exe, scene=mix_scene(f'NamedMaterial "{name}"'))
@@ -158,6 +158,12 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                     for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
                         stage = f'{label} replay (4 threads)'
                         check(stage, image, frame(exe, 4))
+                if case.name.startswith('integrator/sppm/') and '--force-diffuse' in case.flags:
+                    other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
+                    for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
+                        stage = f'{label} photon material control'
+                        if image == frame(exe, flags=other_flags):
+                            raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
                     for exe, image, label in ((reference, expected, 'v4'), (renderer, actual, 'candidate')):
                         if case.contrast:

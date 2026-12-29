@@ -66,14 +66,21 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,607 cases, 2,054 seed comparisons and 339 four-thread replays
+The suite contains 1,619 cases, 2,078 seed comparisons and 369 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
 `integrator/*` group adds random walks, light tracing, photon mapping, ambient
 occlusion, simple path tracing with independent light and BSDF sampling switches,
-and simple volume paths through scattering and emitting media. These 23 inputs
+and simple volume paths through scattering and emitting media. These 35 inputs
 must produce positive radiance and change when the seed changes.
+
+All 15 `integrator/sppm/*` inputs compare each renderer at one and four threads.
+Twelve fix the camera sampler seed while varying the photon seed. They cover
+the 64-photon block and 8,192-photon batch boundaries. The rough conductor,
+dielectric and coated diffuse fixtures also compare against a run without
+`--force-diffuse`. The dense 60×40 fixtures exercise retracing when a block
+would exceed its 4,096-deposit capacity.
 
 The 48 `image-light/*` scenes isolate one emitter at a time. Each exercises
 scale and either total power or illuminance. Projectors, goniometric lights

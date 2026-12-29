@@ -201,10 +201,13 @@ the four-thread replay. For the full frame, two room crops and a sky crop,
 the final RGB values must match the saved PFM pixel for pixel. Each saved
 image must also match the one-thread render with the display disabled.
 
-The 48 `image-light/*` scenes isolate one emitter at a time. Each exercises
+The 64 `image-light/*` scenes isolate one emitter at a time. Each exercises
 scale and either total power or illuminance. Projectors, goniometric lights
 with RGB or grayscale maps, textured area lights, skies and portals run
-through path tracing, CPU wavefront, BDPT and light tracing.
+through path tracing, CPU wavefront, BDPT and light tracing. The sky inputs
+cover floating-point PFM, sRGB PNG and linear QOI maps. Decoding either
+8-bit format can produce values that need more than 24 significant bits
+when sampling radiance and integrating power in FP64.
 
 The 25 `measured/*` scenes use five generated tensor files. They cover
 singleton axes, widely spaced and nearly uniform angular knots, different

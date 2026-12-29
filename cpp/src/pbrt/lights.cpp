@@ -1059,7 +1059,9 @@ ImageInfiniteLight::ImageInfiniteLight(Transform renderFromLight, Image im,
 
     // The sampling CDF uses Float even when radiance came from a Half image.
     // Cache the same density and order of divisions as PDF_Li, never a Half PDF.
-    if (nTexels > 0) {
+    // An encoded byte can decode to a value between adjacent floats.
+    // Keep those texels in the source image and decode them at lookup time.
+    if (nTexels > 0 && (sizeof(Float) == sizeof(float) || image.Format() != PixelFormat::U256)) {
         packedF32.resize(nTexels);
         ParallelFor(0, resY, [&](int64_t y) {
             PackedTexelF32 *row = packedF32.data() + size_t(y) * resX;

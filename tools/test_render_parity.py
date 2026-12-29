@@ -27,7 +27,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 112, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
-                'measured': 25, 'light': 42, 'image-light': 48,
+                'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
@@ -229,6 +229,9 @@ class CaseTests(unittest.TestCase):
             first = {p.name: p.read_bytes() for p in root.iterdir()}
             self.assertEqual(struct.unpack_from('>II', first['odd.png'], 16), (13, 7))
             self.assertEqual(struct.unpack_from('>II', first['alpha-tiles.png'], 16), (32, 128))
+            self.assertEqual(struct.unpack_from('>4sIIBB', first['linear.qoi']), (b'qoif', 8, 8, 3, 1))
+            self.assertEqual(first['linear.qoi'][14:18], bytes((0xfe, 17, 98, 143)))
+            self.assertEqual(first['linear.qoi'][-8:], b'\0' * 7 + b'\1')
             decode_pfm(first['map.pfm'], 16, 16)
             write_maps(root)
             self.assertEqual(first, {p.name: p.read_bytes() for p in root.iterdir()})

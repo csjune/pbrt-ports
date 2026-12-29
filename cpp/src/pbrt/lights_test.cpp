@@ -134,6 +134,37 @@ TEST(PortalImageInfiniteLight, ProjectedSlopesAndDensity) {
 #endif
 }
 
+TEST(ImageInfiniteLight, ByteRadiancePreservesDecodedPrecision) {
+    for (auto encoding : {ColorEncoding::Linear, ColorEncoding::sRGB}) {
+        Image image(PixelFormat::U256, {1, 1}, {"R", "G", "B"}, encoding);
+        auto bytes = static_cast<uint8_t *>(image.RawPointer({0, 0}));
+        bytes[0] = 17;
+        bytes[1] = 98;
+        bytes[2] = 143;
+        RGB rgb(image.GetChannel({0, 0}, 0), image.GetChannel({0, 0}, 1),
+                image.GetChannel({0, 0}, 2));
+        auto lambda = SampledWavelengths::SampleUniform(.25f);
+        auto cs = RGBColorSpace::sRGB;
+        SampledSpectrum expected = RGBIlluminantSpectrum(*cs, rgb).Sample(lambda);
+
+        ImageInfiniteLight light(Transform(), std::move(image), cs, 1, "unit", {});
+        light.Preprocess(Bounds3f({-1, 0, 0}, {1, 0, 0}));
+        LightSampleContext ctx(Point3fi(Point3f(0, 0, 0)), {}, {});
+        auto li = light.SampleLi(ctx, {.23f, .35f}, lambda, false);
+        auto le = light.SampleLe({.23f, .35f}, {.5f, .5f}, lambda, .375f);
+        ASSERT_TRUE(bool(li));
+        ASSERT_TRUE(bool(le));
+        auto env = light.Le(Ray({0, 0, 0}, {0, 0, 1}), lambda);
+        auto power = light.Phi(lambda);
+        for (int i = 0; i < NSpectrumSamples; ++i) {
+            EXPECT_EQ(expected[i], li->L[i]);
+            EXPECT_EQ(expected[i], le->L[i]);
+            EXPECT_EQ(expected[i], env[i]);
+            EXPECT_EQ(4 * Pi * Pi * expected[i], power[i]);
+        }
+    }
+}
+
 TEST(ImageInfiniteLight, HalfRadianceKeepsFullCompensatedDensity) {
     Image image(PixelFormat::Half, {8, 8}, {"R", "G", "B"});
     for (int y = 0; y < 8; ++y)

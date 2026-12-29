@@ -178,11 +178,13 @@ LightSource "goniometric" "string filename" "gray.png"''',
 AreaLightSource "diffuse" "string filename" "odd.png" "bool twosided" true
 Shape "sphere" "float radius" .7''',
         'sky': 'LightSource "infinite" "string filename" "map.pfm"',
+        'sky-srgb': 'LightSource "infinite" "string filename" "rgb.png"',
+        'sky-linear': 'LightSource "infinite" "string filename" "linear.qoi"',
         'portal': ('LightSource "infinite" "string filename" "map.pfm" '
                    '"point3 portal" [-2 0 -3  2 0 -3  2 4 -3  -2 4 -3]'),
     }
     for name, light in lights.items():
-        parameter = 'illuminance' if name in ('sky', 'portal') else 'power'
+        parameter = 'illuminance' if name.startswith('sky') or name == 'portal' else 'power'
         for setting in ('scale', parameter):
             emitter, suffix, shape = light.partition('\nShape ')
             source = f'AttributeBegin\n{emitter} "float {setting}" 23{suffix}{shape}\nAttributeEnd'
@@ -254,6 +256,13 @@ def map_bytes():
     values = [0.01 + ((5 + 53*x + 87*y + 49*k + 67*x*y + 13*x*k + 7*y*k) % 481) / 512
               for y in range(16) for x in range(16) for k in range(3)]
     maps.append(('map.pfm', b'PF\n16 16\n-1\n' + struct.pack('<768f', *values)))
+
+    # QOI_OP_RGB gives exact byte codes without an encoder dependency.
+    # The linear colorspace flag exercises division by 255 in Float.
+    linear = bytearray(struct.pack('>4sIIBB', b'qoif', 8, 8, 3, 1))
+    for i in range(64):
+        linear.extend((0xfe, (17 + 7 * i) % 256, (98 + 3 * i) % 256, (143 + 11 * i) % 256))
+    maps.append(('linear.qoi', bytes(linear) + b'\0' * 7 + b'\1'))
 
     # Repeated 4 by 4 blocks lie on a quantization boundary at mip level 2.
     alpha = (115, 232, 120, 37, 126, 178, 49, 133, 57, 115, 7, 201, 91, 236, 175, 72)

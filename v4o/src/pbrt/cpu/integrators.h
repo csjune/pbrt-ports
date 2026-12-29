@@ -110,6 +110,15 @@ class RayIntegrator : public ImageTileIntegrator {
     void EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler sampler,
                              ScratchBuffer &scratchBuffer) final;
 
+    // BDPT also needs the original sample when the primary ray is blocked.
+    virtual SampledSpectrum EvaluateCameraSample(
+        const CameraSample &, const CameraRayDifferential *cr,
+        SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
+        VisibleSurface *visibleSurface) const {
+        return cr ? Li(cr->ray, lambda, sampler, scratchBuffer, visibleSurface)
+                  : SampledSpectrum(0);
+    }
+
     virtual SampledSpectrum Li(RayDifferential ray, SampledWavelengths &lambda,
                                Sampler sampler, ScratchBuffer &scratchBuffer,
                                VisibleSurface *visibleSurface) const = 0;
@@ -367,8 +376,17 @@ class BDPTIntegrator : public RayIntegrator {
           visualizeWeights(visualizeWeights) {}
 
     SampledSpectrum Li(RayDifferential ray, SampledWavelengths &lambda, Sampler sampler,
-                       ScratchBuffer &scratchBuffer,
-                       VisibleSurface *visibleSurface) const;
+                       ScratchBuffer &scratchBuffer, VisibleSurface *) const override {
+        CameraRayDifferential cr{ray};
+        return EvaluateConnections(nullptr, &cr, lambda, sampler, scratchBuffer);
+    }
+
+    SampledSpectrum EvaluateCameraSample(
+        const CameraSample &sample, const CameraRayDifferential *cr,
+        SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
+        VisibleSurface *) const override {
+        return EvaluateConnections(&sample, cr, lambda, sampler, scratchBuffer);
+    }
 
     static std::unique_ptr<BDPTIntegrator> Create(const ParameterDictionary &parameters,
                                                   Camera camera, Sampler sampler,
@@ -376,11 +394,16 @@ class BDPTIntegrator : public RayIntegrator {
                                                   std::vector<Light> lights,
                                                   const FileLoc *loc);
 
-    std::string ToString() const;
+    std::string ToString() const override;
 
-    void Render();
+    void Render() override;
 
   private:
+    SampledSpectrum EvaluateConnections(const CameraSample *sample,
+                                       const CameraRayDifferential *cr,
+                                       SampledWavelengths &lambda, Sampler sampler,
+                                       ScratchBuffer &scratchBuffer) const;
+
     // BDPTIntegrator Private Members
     int maxDepth;
     bool regularize;

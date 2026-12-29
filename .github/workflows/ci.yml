@@ -94,7 +94,7 @@ jobs:
           FP64_FLAG=""
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_portal_bdpt.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_sppm.py --legacy-grid "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_transport_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_surface_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
@@ -186,7 +186,7 @@ jobs:
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
@@ -203,7 +203,7 @@ jobs:
           python3 tests/check_measured.py build-double/project
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
@@ -336,7 +336,7 @@ jobs:
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
@@ -350,7 +350,7 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
@@ -530,7 +530,8 @@ jobs:
           if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 tools/check_mesh_cli.py v4o/build/pbrt
           python3 tools/check_film_cli.py v4o/build/pbrt
-          python3 tools/check_portal_bdpt.py $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_portal_bdpt.py $FP64_FLAG _build-v4/pbrt v4o/build/pbrt
+          python3 tools/check_camera_cli.py v4o/build/pbrt --reference _build-v4/pbrt
           python3 tools/check_sppm.py _build-v4/pbrt
           python3 tools/check_sppm.py v4o/build/pbrt
           python3 tools/check_transport_cli.py $FP64_FLAG v4o/build/pbrt
@@ -599,7 +600,7 @@ jobs:
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
@@ -621,7 +622,7 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 all
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
@@ -665,7 +666,7 @@ jobs:
           git diff --exit-code -- src/data/primes_data.zig src/data/spectrum_data.zig
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
@@ -687,7 +688,7 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt

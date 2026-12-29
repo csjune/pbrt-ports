@@ -792,9 +792,6 @@ ActiveTransform All'''
         for mode in ('path', 'wavefront', 'bdpt'):
             wave = mode == 'wavefront'
             text = room(integrator='volpath' if wave else mode)
-            # Only perspective cameras support the reverse importance queries in BDPT.
-            if mode == 'bdpt' and name not in ('perspective', 'lens'):
-                continue
             text = text.replace(start, move).replace(controls['perspective'], model +
                                 ' "float shutteropen" 1.2 "float shutterclose" 2.75')
             for flag, args in (('full', ()), ('center', ('--disable-pixel-jitter',)),

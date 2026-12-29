@@ -1,0 +1,101 @@
+"""Independent negative controls for the camera transport checks."""
+
+import struct
+import unittest
+from unittest.mock import patch
+
+from check_camera_cli import CAMERAS, cases, check_projection, compare, run, scene, signal
+
+
+def spot(x, y, value=1., *, crop=False):
+    frame = bytearray(12 * (64 if crop else 256))
+    i = (7 - y) * 8 + (x - 8) if crop else (15 - y) * 16 + x
+    struct.pack_into('<3f', frame, 12 * i, value, value, value)
+    return bytes(frame)
+
+
+class CameraRegressionTest(unittest.TestCase):
+    def test_inventory(self):
+        frames = list(cases())
+        self.assertEqual(len(frames), 53)
+        self.assertEqual(len(set(frames)), len(frames))
+        self.assertEqual(len({scene(*case) for case in frames}), len(frames))
+        for model in CAMERAS:
+            modes = ('lightpath',) if model == 'perspective' else ('lightpath', 'bdpt', 'mlt')
+            for mode in modes:
+                self.assertIn((model, 'patch', mode, False), frames)
+        for model in ('orthographic', 'perspective'):
+            for target in ('triangle', 'patch'):
+                self.assertIn((model, target, 'lightpath', True), frames)
+        for target, size in (('gaussian', 10), ('fractional', 1), ('subpixel', 1)):
+            for mode in ('path', 'mlt'):
+                key = 'orthographic', target, mode, True
+                self.assertIn(key, frames)
+                self.assertEqual(scene(*key)[0], size)
+
+    def test_environment_and_light_connections(self):
+        frames = list(cases())
+        for target in ('sky', 'mixed', 'shift', 'aperture', 'hidden', 'reflected', 'rejected'):
+            modes = ('path', 'bdpt', 'mlt') if target == 'rejected' else ('path', 'lightpath')
+            for mode in modes:
+                key = 'endpoint', target, mode, False
+                self.assertIn(key, frames)
+                self.assertEqual(scene(*key)[0], 4)
+        compare([0, 1, 1, 2] * 4, [0, 1, 1, 2] * 4, 'lightpath')
+        for row in ([0, 0, 0, 2], [0, 1, 1, 3], [1, 0, 1, 2]):
+            with self.assertRaises(ValueError):
+                compare([0, 1, 1, 2] * 4, row * 4, 'lightpath')
+
+    def test_identical_endpoint_errors(self):
+        for target, row in [('sky', [1, 1, 1, 1]), ('mixed', [0, 0, 1, 2]),
+                            ('shift', [1, 1, 1, 0]), ('hidden', [0, 0, 0, 1])]:
+            frame = b''.join(struct.pack('<3f', x, x, x) for x in row * 4)
+            case = ('endpoint', target, 'path', False)
+            with self.subTest(target=target), patch('check_camera_cli.cases', return_value=[case]), \
+                    patch('check_camera_cli.render', return_value=frame):
+                with self.assertRaisesRegex(ValueError, f'endpoint/{target}/path'):
+                    run('renderer')
+
+    def test_upper_right_crop_rows(self):
+        image = signal('finite', spot(10, 3), False)
+        self.assertEqual(image, signal('finite', spot(10, 3, crop=True), True))
+        for x, y in ((10, 10), (7, 3), (0, 15)):
+            with self.assertRaises(ValueError):
+                signal('finite', spot(x, y), False)
+
+    def test_sensor_columns(self):
+        for model, x in (('equalarea', 10), ('equirectangular', 14)):
+            signal(model, spot(x, 5), False)
+            with self.assertRaises(ValueError):
+                signal(model, spot(24 - x, 5), False)
+
+    def test_lost_energy_or_shifted_splats(self):
+        forward = signal('orthographic', spot(10, 3), False)
+        for mode in ('bdpt', 'mlt', 'lightpath'):
+            compare(forward, forward, mode)
+            for bad in (spot(10, 3, 0.25), spot(10, 3, 0), spot(11, 3)):
+                with self.assertRaises(ValueError):
+                    compare(forward, signal('orthographic', bad, False), mode)
+
+    def test_wrong_mutation_count(self):
+        for bad in ([0.], [1 / 1.875], [1.001], [0.5, 0.5]):
+            with self.assertRaises(ValueError):
+                compare([1.], bad, 'mlt')
+
+    def test_same_wrong_projection_in_both_renderers(self):
+        controls = {('perspective', 'patch'): [1.], ('orthographic', 'patch'): [1.],
+                    ('finite', 'patch'): [2.25], ('equalarea', 'patch'): [.37290168],
+                    ('equirectangular', 'patch'): [.54838283], ('realistic', 'patch'): [.2861]}
+        check_projection(controls)
+        for model in ('equalarea', 'equirectangular', 'finite', 'realistic'):
+            with self.assertRaises(ValueError):
+                check_projection(controls | {(model, 'patch'): [1.]})
+
+    @patch('check_camera_cli.render', side_effect=ValueError('black'))
+    def test_first_failure(self, _):
+        with self.assertRaisesRegex(ValueError, 'perspective/patch/path: black'):
+            run('renderer')
+
+
+if __name__ == '__main__':
+    unittest.main()

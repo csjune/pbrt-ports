@@ -48,7 +48,7 @@ def render(exe, root, scene, seed=0):
     return rgb
 
 
-def check_mlt(exe, root, fp64=False):
+def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
     # Both integrators use the BDPT subpath generators. Compare the first
     # four PFM rows, not just the total: an extra selector changes the light
     # stream even when the mean of the whole framebuffer barely moves.
@@ -57,11 +57,17 @@ def check_mlt(exe, root, fp64=False):
     scene = scene.replace('"pixelsamples" 512', '"pixelsamples" 128')
     # v4 CPU, the same seeds, 128 mutations per pixel. Repeated current
     # states must be clamped individually, not combined into one splat.
-    cases = ([('', 0.0738090607, 0.0340558106),
-              ('"float maxcomponentvalue" 0.2', 0.0001566150, 0.0000787067)]
-             if fp64 else
-             [('', 0.0788041747, 0.0417509327),
-              ('"float maxcomponentvalue" 0.2', 0.00016634386, 0.00009418474)])
+    if legacy_mlt:
+        # Older ports still scale t=1 connections by the pixel window.
+        values = ((0.0738090607, 0.0340558106, 0.0001566150, 0.0000787067)
+                  if fp64 else
+                  (0.0788041747, 0.0417509327, 0.00016634386, 0.00009418474))
+    else:
+        # v4 and v4o sample the Gaussian filter border in this scene.
+        values = ((0.0708463699, 0.0333870915, 0.00015024465, 0.00007665896)
+                  if fp64 else
+                  (0.0707723639, 0.0383053423, 0.00014965962, 0.00008626204))
+    cases = [('', *values[:2]), ('"float maxcomponentvalue" 0.2', *values[2:])]
     for setting, total, band in cases:
         test = scene.replace('Film "rgb"', f'Film "rgb" {setting}')
         samples = [render(exe, root, test, seed) for seed in range(4)]
@@ -73,7 +79,7 @@ def check_mlt(exe, root, fp64=False):
     print(f'PASS: portal MLT ({mode}) streams and clamped per-state splats: {exe}')
 
 
-def check(exe, root, fp64=False):
+def check(exe, root, fp64=False, *, legacy_mlt=False):
     (root / 'white.pfm').write_bytes(b'PF\n32 32\n-1.0\n' + struct.pack('<f', 1) * (32 * 32 * 3))
     # For this small window the original clipping bug loses over 10% of
     # mean RGB. Compare four seeds, not noisy individual light-path splats.
@@ -91,14 +97,16 @@ def check(exe, root, fp64=False):
         raise AssertionError('The far portal should be visible')
     mode = 'FP64' if fp64 else 'FP32'
     print(f'PASS: portal BDPT ({mode}) mean RGB {mean:.8f} and escaped endpoints: {exe}')
-    check_mlt(exe, root, fp64=fp64)
+    check_mlt(exe, root, fp64=fp64, legacy_mlt=legacy_mlt)
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
+    ap.add_argument('--legacy-mlt', action='store_true',
+                    help='Use the previous portal baseline for ports without the sample-area correction')
     ap.add_argument('renderers', nargs='+', metavar='RENDERER')
     args = ap.parse_args()
     for name in args.renderers:
         with tempfile.TemporaryDirectory() as tmp:
-            check(Path(name).resolve(), Path(tmp), fp64=args.fp64)
+            check(Path(name).resolve(), Path(tmp), fp64=args.fp64, legacy_mlt=args.legacy_mlt)

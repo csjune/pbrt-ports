@@ -94,7 +94,7 @@ jobs:
           changed '^c/' && c=true || true
           changed '^cs/' && cs=true || true
           changed '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
-          changed '^(v4$|v4o/|tools/(render_cases|check_render_parity|test_render_parity)\.py$)' && v4o=true || true
+          changed '^(v4$|v4o/|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)' && v4o=true || true
           changed '^cpp/' && cpp=true || true
           changed '^zig/' && zig=true || true
           if changed '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/|zig/src/apps/rgb2spec_opt_main\.zig)'; then

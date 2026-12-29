@@ -49,6 +49,9 @@ PBRT_V4O_RGB2SPEC_OPT=v4o/build/rgb2spec_opt \
 PBRT_V4_TABLE_DIR=v4/build \
 python3 -m unittest discover -s tools -p test_parity.py -k test_cpu_fitter_rounding -k test_tables_against_cpu_reference
 
+python3 -m unittest discover -s tools -p test_camera_cli.py
+python3 tools/check_camera_cli.py v4o/build/pbrt --reference v4/build/pbrt
+python3 tools/check_camera_cli.py v4o/build-double/pbrt --reference v4/build-double/pbrt
 python3 tools/check_render_parity.py v4o/build/pbrt --reference v4/build/pbrt --jobs 2
 python3 tools/check_render_parity.py v4o/build-double/pbrt --reference v4/build-double/pbrt --fp64 --jobs 2
 python3 tools/check_path_parity.py v4o/build/pbrt v4/build/pbrt --exact --compare-mix --compare-functions --seeds 2
@@ -66,7 +69,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,641 cases, 2,118 seed comparisons and 409 four-thread replays
+The suite contains 1,647 cases, 2,124 seed comparisons and 409 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -83,6 +86,22 @@ Each renderer must match its own lit control and reproduce a black frame
 when the sphere is out of view, the panel blocks the light, or the path
 cannot reach the wall at the requested depth. These controls detect shared
 errors even when the v4 and v4o images match each other.
+
+The `camera/*` group includes moving orthographic and spherical cameras with
+BDPT. A separate [camera check](../tools/check_camera_cli.py) compares 53
+frames bit for bit in each precision. It exercises `lightpath`, `bdpt` and
+`mlt` with parallel and finite-aperture orthographic cameras, both spherical
+mappings and a refractive lens. Each renderer must also match projected
+energy ratios within 1% of geometric or independently integrated values.
+For the fixed samples, differences from forward path tracing must stay
+within 2% for total energy and 8% for normalized image L1 error. The MLT
+limits are 5% and 20%. Uniform one-pixel emitters have a relative energy
+limit of `1e-5`. The checks include filter borders, cropped films, visible
+environments, hidden emitters, rejected light samples and invalid MLT budgets.
+
+For ports still using the previous MLT normalization, `--legacy-mlt` selects
+the old fixed values in [the portal check](../tools/check_portal_bdpt.py).
+Direct comparisons with the v4 fork continue to report any RGB differences.
 
 All 15 `integrator/sppm/*` inputs compare each renderer at one and four threads.
 Twelve fix the camera sampler seed while varying the photon seed. They cover

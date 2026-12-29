@@ -371,6 +371,31 @@ double sqr(double x) {
     return x * x;
 }
 
+// The Lab transform only calls this for x > (6/29)^3. Host cbrt rounding
+// varies even between builds of the same math library. A single ulp can
+// change the fit, so reproduce the CPU tables' uncontracted operations.
+static double lab_cbrt(double x) {
+    if (!std::isfinite(x))
+        return x;
+    int e;
+    double m = std::frexp(x, &e);
+
+    // Degree-six estimate on [1/2, 1), then one Halley step.
+    double y = -0.14526389938548637 * m + 0.7849323449766392;
+    y = y * m - 1.8346927748361308;
+    y = y * m + 2.4469312256353444;
+    y = y * m - 2.114994941673713;
+    y = y * m + 1.508191937815849;
+    y = y * m + 0.35489576504391984;
+    double cube = (y * y) * y;
+    double root = (y * (2 * m + cube)) / (m + 2 * cube);
+
+    // e % 3 is signed. Restore the fractional and integral powers of two.
+    static constexpr double scale[] = {0.6299605249474365, 0.7937005259840997, 1.0,
+                                       1.2599210498948732, 1.5874010519681996};
+    return std::ldexp(root * scale[2 + e % 3], e / 3);
+}
+
 void cie_lab(double *p) {
     double X = 0.0, Y = 0.0, Z = 0.0, Xw = xyz_whitepoint[0], Yw = xyz_whitepoint[1],
            Zw = xyz_whitepoint[2];
@@ -384,7 +409,7 @@ void cie_lab(double *p) {
     auto f = [](double t) -> double {
         double delta = 6.0 / 29.0;
         if (t > delta * delta * delta)
-            return cbrt(t);
+            return lab_cbrt(t);
         else
             return t / (delta * delta * 3.0) + (4.0 / 29.0);
     };

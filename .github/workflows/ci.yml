@@ -547,12 +547,10 @@ jobs:
         run: |
           set -euo pipefail
           ccache -z
+          ninja -C v4o/build pbrt imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
           if [ "${{ matrix.float }}" = "float" ]; then
-            ninja -C v4o/build pbrt imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
             obj=v4o/build/CMakeFiles/pbrt_exe.dir/src/pbrt/cmd/pbrt.cpp.o
             clang -S -emit-llvm -x ir "$obj" -o - | grep -F '!"ThinLTO", i32 0'
-          else
-            ninja -C v4o/build pbrt imgtool plytool pspec nanovdb2pbrt cyhair2pbrt pbrt_test
           fi
           ccache -s
 
@@ -584,6 +582,15 @@ jobs:
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
           ninja -C _build-v4 pbrt rgb2spec_opt
 
+      - name: Verify both RGB fitters and the four generated v4 tables
+        env:
+          PBRT_V4_TABLE_DIR: _build-v4
+          PBRT_V4_RGB2SPEC_OPT: _build-v4/rgb2spec_opt
+          PBRT_V4O_RGB2SPEC_OPT: v4o/build/rgb2spec_opt
+        run: |
+          python3 -m unittest discover -s tools -p test_parity.py -v \
+            -k test_cpu_fitter_rounding -k test_tables_against_cpu_reference
+
       - name: Run unit tests and CLI checks (${{ matrix.float }})
         run: |
           set -euo pipefail
@@ -607,9 +614,6 @@ jobs:
             v4o/build/pspec --help >/dev/null
             v4o/build/nanovdb2pbrt --help >/dev/null
             (v4o/build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
-            v4o/build/rgb2spec_opt 16 /tmp/v4o_ci_r2s.cpp sRGB
-            test -s /tmp/v4o_ci_r2s.cpp
-            rm -f /tmp/v4o_ci_r2s.cpp
           fi
 
   build-and-test-cpp:
@@ -1126,6 +1130,8 @@ jobs:
           ninja -C v4o/build pbrt_exe imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py "v4o/build/pbrt$EXE"
+          PBRT_V4O_RGB2SPEC_OPT="v4o/build/rgb2spec_opt$EXE" \
+            python -m unittest discover -s tools -p test_parity.py -k test_cpu_fitter_rounding
 
   cross-platform-cpp:
     name: cpp (${{ matrix.os }}, Clang 23, Zero-CRT C++20)
@@ -1450,6 +1456,8 @@ jobs:
           ninja -C v4o/build pbrt_exe imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py v4o/build/pbrt
+          PBRT_V4O_RGB2SPEC_OPT=v4o/build/rgb2spec_opt \
+            python -m unittest discover -s tools -p test_parity.py -k test_cpu_fitter_rounding
 
       # Port 5: cpp (Zero-CRT C++20, uses Homebrew LLVM 23+)
       - name: "cpp: Build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"

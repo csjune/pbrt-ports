@@ -17,6 +17,16 @@ from check_rgb_tables import compare, load
 from parity_cases import audit_cases
 
 
+def fitted_table_digest(path, resolution):
+    """Hash the decoded table in the shared little-endian binary format."""
+    n, values = load(path)
+    if n != resolution:
+        raise ValueError(f'{path}: expected resolution {resolution}, got {n}')
+    if sys.byteorder != 'little':
+        values.byteswap()
+    return hashlib.sha256(struct.pack('<I', n) + values.tobytes()).hexdigest()
+
+
 class ParityTests(unittest.TestCase):
     def test_inputs(self):
         scenes, pairs = audit_cases()
@@ -293,6 +303,27 @@ class ParityTests(unittest.TestCase):
                 with self.subTest(reference=a, candidate=b):
                     self.assertEqual(compare(outs[a], outs[b]), (0, [0] * 16))
 
+    def test_cpu_fitter_rounding(self):
+        # Two fitters calling the same host cbrt can agree on the wrong table.
+        # Pin the 16³ sRGB fit independently of both programs and C++ formatting.
+        expected = '9f399d45e13f19e9b81c4ac3efc1f13ad8eee3f433590e0d17c99d8caa61c0a1'
+        root = Path(__file__).resolve().parent.parent
+        binary = 'rgb2spec_opt.exe' if os.name == 'nt' else 'rgb2spec_opt'
+        found = False
+        for port in ('v4', 'v4o'):
+            key = f'PBRT_{port.upper()}_RGB2SPEC_OPT'
+            exe = Path(os.environ.get(key, root / port / 'build' / binary))
+            if key not in os.environ and not exe.is_file():
+                continue
+            found = True
+            with self.subTest(port=port), tempfile.TemporaryDirectory() as base:
+                self.assertTrue(exe.is_file(), f'missing {exe}')
+                out = Path(base) / 'srgb.cpp'
+                subprocess.run([str(exe), '16', str(out), 'sRGB'], check=True, timeout=120)
+                self.assertEqual(fitted_table_digest(out, 16), expected)
+        if not found:
+            self.skipTest('no local v4 or v4o rgb2spec_opt')
+
     def test_tables_against_cpu_reference(self):
         # SHA256SUMS alone only checks that payload and manifest were updated
         # together. Check the pinned reference build itself when available.
@@ -304,12 +335,8 @@ class ParityTests(unittest.TestCase):
             with self.subTest(space=name):
                 target = 'aces2065_1' if name == 'aces' else name
                 path = root / 'data/rgbspectrum' / f'rgbspectrum_{target}.bin'
-                n, values = load(ref / f'rgbspectrum_{name}.cpp')
-                self.assertEqual(n, 64)
-                if sys.byteorder != 'little':
-                    values.byteswap()
-                self.assertEqual(hashlib.sha256(struct.pack('<I', n) + values.tobytes()).digest(),
-                                 hashlib.sha256(path.read_bytes()).digest())
+                self.assertEqual(fitted_table_digest(ref / f'rgbspectrum_{name}.cpp', 64),
+                                 hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_committed_rgbspectrum_tables(self):
         root = Path(__file__).resolve().parent.parent

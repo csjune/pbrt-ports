@@ -12,6 +12,7 @@
 #include <pbrt/options.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/float.h>
@@ -48,7 +49,7 @@ PBRT_CPU_GPU pstd::optional<ShapeSample> Sphere::Sample(Point2f u) const {
         n *= -1;
     // Compute $(u, v)$ coordinates for sphere sample
     Float theta = SafeACos(pObj.z / radius);
-    Float phi = std::atan2(pObj.y, pObj.x);
+    Float phi = math::atan2(pObj.y, pObj.x);
     if (phi < 0)
         phi += 2 * Pi;
     Point2f uv(phi / phiMax, (theta - thetaZMin) / (thetaZMax - thetaZMin));
@@ -217,8 +218,8 @@ PBRT_CPU_GPU pstd::optional<TriangleIntersection> IntersectTriangle(const Ray &r
             // for a collapsed projection. A common binary scale on the ray
             // keeps the determinant products in range.
             int k = axis == 0 ? kx : ky, exponent;
-            Float dz = std::frexp(d.z, &exponent);
-            Float dx = std::ldexp(d[axis], -exponent);
+            Float dz = math::frexp(d.z, &exponent);
+            Float dx = math::ldexp(d[axis], -exponent);
             auto project = [&](Point3f p) {
                 CompensatedFloat x = TwoSum(p[k], -ray.o[k]);
                 CompensatedFloat z = TwoSum(p[kz], -ray.o[kz]);
@@ -532,7 +533,7 @@ CurveCommon::CurveCommon(pstd::span<const Point3f> c, Float width0, Float width1
         n[0] = Normalize(norm[0]);
         n[1] = Normalize(norm[1]);
         normalAngle = AngleBetween(n[0], n[1]);
-        invSinNormalAngle = 1 / std::sin(normalAngle);
+        invSinNormalAngle = 1 / math::sin(normalAngle);
     }
     ++nCurves;
 }
@@ -761,9 +762,9 @@ bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Poin
                 nHit = common->n[0];
             else {
                 Float sin0 =
-                    std::sin((1 - u) * common->normalAngle) * common->invSinNormalAngle;
+                    math::sin((1 - u) * common->normalAngle) * common->invSinNormalAngle;
                 Float sin1 =
-                    std::sin(u * common->normalAngle) * common->invSinNormalAngle;
+                    math::sin(u * common->normalAngle) * common->invSinNormalAngle;
                 nHit = sin0 * common->n[0] + sin1 * common->n[1];
             }
             hitWidth *= AbsDot(nHit, ray.d) / rayLength;

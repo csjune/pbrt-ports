@@ -397,7 +397,18 @@ def main() -> int:
     if args.conservative_fp:
         defs.append('-DPBRT_CONSERVATIVE_FP')
 
+    # Even a freestanding declaration of exp et al. is a Clang builtin by
+    # default. Constant folding can then use the build host's libm instead
+    # of the target kernels. Keep the exact hardware sqrt and FMA builtins.
+    portable_math = (
+        'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2',
+        'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh',
+        'exp', 'exp2', 'expm1', 'log', 'log2', 'log10', 'log1p',
+        'pow', 'cbrt', 'erf', 'erfc', 'hypot', 'fmod', 'frexp', 'ldexp',
+        'round', 'lround', 'llround',
+    )
     common_flags = [
+        *(f'-fno-builtin-{name}{suffix}' for name in portable_math for suffix in ('', 'f')),
         '-O3', '-target', cfg['triple'], *arch_flags, *defs,
         '-nostdlibinc', '-nostdlib', '-nodefaultlibs',
         '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=off',

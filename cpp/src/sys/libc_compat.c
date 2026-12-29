@@ -1144,10 +1144,20 @@ f64 fmax(f64 x, f64 y)    { return __builtin_fmax(x, y); }
 f32 fmaxf(f32 x, f32 y)   { return __builtin_fmaxf(x, y); }
 f64 round(f64 x)          { return __builtin_round(x); }
 f32 roundf(f32 x)         { return __builtin_roundf(x); }
-long lround(f64 x)        { return (long)__builtin_round(x); }
-long lroundf(f32 x)       { return (long)__builtin_roundf(x); }
-long long llround(f64 x)  { return (long long)__builtin_round(x); }
-long long llroundf(f32 x) { return (long long)__builtin_roundf(x); }
+
+// Test against the exact power-of-two bounds before converting. On NaN,
+// infinity or overflow, return the minimum of the destination type.
+long lround(f64 x) {
+    f64 y = __builtin_round(x);
+    return y >= (f64)LONG_MIN && y < -(f64)LONG_MIN ? (long)y : LONG_MIN;
+}
+long lroundf(f32 x) { return lround((f64)x); }
+
+long long llround(f64 x) {
+    f64 y = __builtin_round(x);
+    return y >= (f64)LLONG_MIN && y < -(f64)LLONG_MIN ? (long long)y : LLONG_MIN;
+}
+long long llroundf(f32 x) { return llround((f64)x); }
 
 f64 sin(f64 x)            { return c_sin(x); }
 f32 sinf(f32 x)           { return c_sinf(x); }

@@ -17,6 +17,7 @@
 #include <pbrt/util/check.h>
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
@@ -368,7 +369,7 @@ int makesky(std::vector<std::string> args) {
 
     // Vector pointing at the sun. Note that elevation is measured from the
     // horizon--not the zenith, as it is elsewhere in pbrt.
-    Vector3f sunDir(0., std::cos(elevation), std::sin(elevation));
+    Vector3f sunDir(0., pbrt::math::cos(elevation), pbrt::math::sin(elevation));
 
     Image img(PixelFormat::Float, {resolution, resolution}, {"R", "G", "B"});
 
@@ -1943,7 +1944,7 @@ int convert(std::vector<std::string> args) {
                 for (int c = 0; c < nc; ++c)
                     image.SetChannel(
                         {x, y}, c,
-                        std::pow(std::max<Float>(0, image.GetChannel({x, y}, c)), gamma));
+                        pbrt::math::pow(std::max<Float>(0, image.GetChannel({x, y}, c)), gamma));
     }
 
     if (tonemap) {

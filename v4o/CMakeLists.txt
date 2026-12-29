@@ -161,7 +161,7 @@ endif ()
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
     (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION GREATER_EQUAL 14))
   message (STATUS "Disabling -ffp-contract (explicit FMA only)")
-  list (APPEND PBRT_CXX_FLAGS "-ffp-contract=off")
+  list (APPEND PBRT_CXX_FLAGS "-ffp-contract=off" "-fno-math-errno")
 endif ()
 
 add_library (pbrt_warnings INTERFACE)
@@ -744,6 +744,7 @@ SET (PBRT_UTIL_SOURCE
   src/pbrt/util/log.cpp
   src/pbrt/util/loopsubdiv.cpp
   src/pbrt/util/lowdiscrepancy.cpp
+  src/pbrt/util/cpumath.cpp
   src/pbrt/util/math.cpp
   src/pbrt/util/memory.cpp
   src/pbrt/util/mesh.cpp
@@ -795,6 +796,7 @@ SET (PBRT_UTIL_SOURCE_HEADERS
   src/pbrt/util/log.h
   src/pbrt/util/loopsubdiv.h
   src/pbrt/util/lowdiscrepancy.h
+  src/pbrt/util/cpumath.h
   src/pbrt/util/math.h
   src/pbrt/util/memory.h
   src/pbrt/util/mesh.h
@@ -1155,10 +1157,12 @@ set_property (TARGET pbrt_exe PROPERTY FOLDER "cmd")
 add_executable (imgtool src/pbrt/cmd/imgtool.cpp)
 add_executable (pbrt::imgtool ALIAS imgtool)
 
-add_library (sky_lib STATIC src/ext/skymodel/ArHosekSkyModel.c)
-target_link_libraries (sky_lib PRIVATE pbrt_opt)
-target_compile_options (flip_lib PRIVATE ${PBRT_CXX_FLAGS})
-target_link_libraries (flip_lib PRIVATE pbrt_opt)
+add_library (sky_lib STATIC src/ext/skymodel/pbrt_sky.cpp)
+foreach (target sky_lib flip_lib)
+  target_compile_options (${target} PRIVATE ${PBRT_CXX_FLAGS})
+  target_include_directories (${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries (${target} PRIVATE pbrt_opt pbrt_lib)
+endforeach ()
 set_property (TARGET sky_lib PROPERTY FOLDER "ext")
 
 target_compile_definitions (imgtool PRIVATE ${PBRT_DEFINITIONS})

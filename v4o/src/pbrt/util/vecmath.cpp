@@ -2,6 +2,7 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/print.h>
 #include <pbrt/util/stats.h>
@@ -79,7 +80,7 @@ PBRT_CPU_GPU DirectionCone Union(const DirectionCone &a, const DirectionCone &b)
     if (LengthSquared(wr) == 0)
         return DirectionCone::EntireSphere();
     Vector3f w = Rotate(Degrees(theta_r), wr)(a.w);
-    return DirectionCone(w, std::cos(theta_o));
+    return DirectionCone(w, math::cos(theta_o));
 }
 
 std::string DirectionCone::ToString() const {

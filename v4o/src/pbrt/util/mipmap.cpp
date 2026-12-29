@@ -2,6 +2,7 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/mipmap.h>
 
 #include <pbrt/options.h>
@@ -16,6 +17,7 @@
 #include <pbrt/util/stats.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace pbrt {
@@ -48,15 +50,9 @@ std::string MIPMapFilterOptions::ToString() const {
 
 ///////////////////////////////////////////////////////////////////////////
 
-/*
-        for (int i = 0; i < WeightLUTSize; ++i) {
-            Float alpha = 2;
-            Float r2 = Float(i) / Float(WeightLUTSize - 1);
-            weightLut[i] = std::exp(-alpha * r2) - std::exp(-alpha);
-        }
-*/
 // MIPMap EWA Lookup Table Definition
 static constexpr int MIPFilterLUTSize = 128;
+#ifdef PBRT_IS_GPU_CODE
 static PBRT_CONST Float MIPFilterLUT[MIPFilterLUTSize] = {
     // MIPMap EWA Lookup Table Values
     0.864664733f,
@@ -189,6 +185,19 @@ static PBRT_CONST Float MIPFilterLUT[MIPFilterLUTSize] = {
     0.f
 
 };
+#else
+// Tabulate once in the renderer precision. Promoting the binary32 table
+// to double loses precision near the outer edge of the ellipse.
+static const auto MIPFilterLUT = [] {
+    std::array<Float, MIPFilterLUTSize> weights;
+    const Float edge = math::exp(Float(-2));
+    for (int i = 0; i < MIPFilterLUTSize; ++i) {
+        Float r2 = Float(i) / (MIPFilterLUTSize - 1);
+        weights[i] = math::exp(-2 * r2) - edge;
+    }
+    return weights;
+}();
+#endif
 
 // MIPMap Method Definitions
 MIPMap::MIPMap(Image image, const RGBColorSpace *colorSpace, WrapMode wrapMode,

@@ -124,14 +124,14 @@ TEST(Quaternion, RoundTripBug) {
 #endif
 
 TEST(Transform, PerspectiveScreenEdge) {
-    // Pin the CPU reference projection. A one-ulp change in the half-angle
-    // tangent can move a ray across the camera or projection light boundary.
+    // MPFR references round Radians(fov) / 2, its tangent, and the
+    // reciprocal separately in Float. Adjacent slopes straddle the edge.
 #ifdef PBRT_FLOAT_AS_DOUBLE
-    constexpr Float fov = 144, slope = 0x1.89f188bdcd7aep+1,
-                    invSlope = 0x1.4cb7bfb4961afp-2;
+    constexpr Float fov = 144, slope = 0x1.89f188bdcd7adp+1,
+                    invSlope = 0x1.4cb7bfb4961b0p-2, inside = 0x1.fffffffffffffp-1;
 #else
-    constexpr Float fov = 90.012f, slope = 0x1.000dbap+0f,
-                    invSlope = 0x1.ffe48ep-1f;
+    constexpr Float fov = 90.012f, slope = 0x1.000dbcp+0f,
+                    invSlope = 0x1.ffe48ap-1f, inside = 0x1.fffffcp-1f;
 #endif
     // These clip distances make the depth block and its inverse exact.
     Transform screenFromCamera = Perspective(fov, 1, 2);
@@ -140,6 +140,10 @@ TEST(Transform, PerspectiveScreenEdge) {
     Point3f edge = screenFromCamera(Point3f(-slope, slope, 1));
     EXPECT_EQ(edge.x, -1);
     EXPECT_EQ(edge.y, 1);
+    Point3f adjacent =
+        screenFromCamera(Point3f(NextFloatDown(slope), NextFloatUp(slope), 1));
+    EXPECT_EQ(adjacent.x, inside);
+    EXPECT_EQ(adjacent.y, NextFloatUp(Float(1)));
 }
 
 TEST(Transform, ApplyInverseExactPointTranslationError) {

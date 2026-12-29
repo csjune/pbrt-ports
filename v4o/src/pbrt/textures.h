@@ -11,6 +11,7 @@
 #include <pbrt/interaction.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/mipmap.h>
 #include <pbrt/util/noise.h>
@@ -162,7 +163,7 @@ class CylindricalMapping {
         Float dsdx = Dot(dsdp, dpdx), dsdy = Dot(dsdp, dpdy);
         Float dtdx = Dot(dtdp, dpdx), dtdy = Dot(dtdp, dpdy);
 
-        Point2f st((Pi + std::atan2(pt.y, pt.x)) * Inv2Pi, pt.z);
+        Point2f st((Pi + math::atan2(pt.y, pt.x)) * Inv2Pi, pt.z);
         return TexCoord2D{st, dsdx, dsdy, dtdx, dtdy};
     }
 

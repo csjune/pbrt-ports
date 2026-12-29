@@ -6,6 +6,7 @@
 #define PBRT_UTIL_PSTD_H
 
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 
 #include <float.h>
 #include <limits.h>
@@ -1189,7 +1190,7 @@ PBRT_CPU_GPU inline float round(float arg) {
 #ifdef PBRT_IS_GPU_CODE
     return ::roundf(arg);
 #else
-    return std::round(arg);
+    return pbrt::math::round(arg);
 #endif
 }
 
@@ -1197,7 +1198,7 @@ PBRT_CPU_GPU inline double round(double arg) {
 #ifdef PBRT_IS_GPU_CODE
     return ::round(arg);
 #else
-    return std::round(arg);
+    return pbrt::math::round(arg);
 #endif
 }
 
@@ -1205,7 +1206,7 @@ PBRT_CPU_GPU inline float fmod(float x, float y) {
 #ifdef PBRT_IS_GPU_CODE
     return ::fmodf(x, y);
 #else
-    return std::fmod(x, y);
+    return pbrt::math::fmod(x, y);
 #endif
 }
 
@@ -1213,7 +1214,7 @@ PBRT_CPU_GPU inline double fmod(double x, double y) {
 #ifdef PBRT_IS_GPU_CODE
     return ::fmod(x, y);
 #else
-    return std::fmod(x, y);
+    return pbrt::math::fmod(x, y);
 #endif
 }
 

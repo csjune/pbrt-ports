@@ -2,6 +2,7 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/loopsubdiv.h>
 
 #include <pbrt/util/containers.h>
@@ -337,8 +338,8 @@ TriangleMesh *LoopSubdivide(const Transform *renderFromObject, bool reverseOrien
         if (!vertex->boundary) {
             // Compute tangents of interior face
             for (int j = 0; j < valence; ++j) {
-                S += std::cos(2 * Pi * j / valence) * Vector3f(pRing[j]);
-                T += std::sin(2 * Pi * j / valence) * Vector3f(pRing[j]);
+                S += math::cos(2 * Pi * j / valence) * Vector3f(pRing[j]);
+                T += math::sin(2 * Pi * j / valence) * Vector3f(pRing[j]);
             }
         } else {
             // Compute tangents of boundary face
@@ -352,9 +353,9 @@ TriangleMesh *LoopSubdivide(const Transform *renderFromObject, bool reverseOrien
                              -2 * vertex->p);
             else {
                 Float theta = Pi / Float(valence - 1);
-                T = Vector3f(std::sin(theta) * (pRing[0] + pRing[valence - 1]));
+                T = Vector3f(math::sin(theta) * (pRing[0] + pRing[valence - 1]));
                 for (int k = 1; k < valence - 1; ++k) {
-                    Float wt = (2 * std::cos(theta) - 2) * std::sin((k)*theta);
+                    Float wt = (2 * math::cos(theta) - 2) * math::sin((k)*theta);
                     T += Vector3f(wt * pRing[k]);
                 }
                 T = -T;

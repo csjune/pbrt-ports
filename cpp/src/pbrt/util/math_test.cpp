@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include <pbrt/pbrt.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/rng.h>
 #include <pbrt/util/spectrum.h>
+#include <pbrt/util/sampling.h>
 #include <pbrt/util/vecmath.h>
 
 #include <vector>
@@ -318,14 +320,14 @@ TEST(Math, ErrorFunctionRounding) {
         return std::erfc(x);
     };
     EXPECT_EQ(erf(0.171875), 0x1.895010fdbdbfdp-3);
-    EXPECT_EQ(erf(0.171875f), 0x1.895012p-3f);
+    EXPECT_EQ(erf(0.171875f), 0x1.89501p-3f);
     EXPECT_EQ(erf(-1.125), -0x1.c6dad2829ec62p-1);
-    EXPECT_EQ(erfc(0.84375), 0x1.dcb8cae2d747ep-3);
-    EXPECT_EQ(erfc(0.84375f), 0x1.dcb8ccp-3f);
+    EXPECT_EQ(erfc(0.84375), 0x1.dcb8cae2d747fp-3);
+    EXPECT_EQ(erfc(0.84375f), 0x1.dcb8cap-3f);
     EXPECT_EQ(erfc(1.25), 0x1.3bcd133aa0ffcp-4);
-    EXPECT_EQ(erfc(1.5f), 0x1.15aaaap-5f);
-    EXPECT_EQ(erfc(3.0), 0x1.729df65034229p-16);
-    EXPECT_EQ(erfc(3.f), 0x1.729df8p-16f);
+    EXPECT_EQ(erfc(1.5f), 0x1.15aaa8p-5f);
+    EXPECT_EQ(erfc(3.0), 0x1.729df6503422ap-16);
+    EXPECT_EQ(erfc(3.f), 0x1.729df6p-16f);
     EXPECT_EQ(FloatToBits(erf(-0.0)), FloatToBits(-0.0));
     EXPECT_EQ(FloatToBits(erf(-0.f)), FloatToBits(-0.f));
     EXPECT_EQ(erfc(-std::numeric_limits<double>::infinity()), 2.0);
@@ -409,41 +411,8 @@ TEST(Math, SumOfProducts) {
 }
 #endif  // !PBRT_FLOAT_AS_DOUBLE
 
-TEST(FastExp, Accuracy) {
-    EXPECT_EQ(1, FastExp(0));
-
-    Float maxErr = 0;
-    RNG rng(6502);
-    for (int i = 0; i < 100; ++i) {
-        Float v = Lerp(rng.Uniform<Float>(), -20.f, 20.f);
-        Float f = FastExp(v);
-        Float e = std::exp(v);
-        Float err = std::abs((f - e) / e);
-        maxErr = std::max(err, maxErr);
-        EXPECT_LE(err, 0.0003f) << "At " << v << ", fast = " << f << ", accurate = " << e
-                                << " -> relative error = " << err;
-    }
-#if 0
-    fprintf(stderr, "max error %f\n", maxErr);
-
-    // performance
-    Float sum = 0;
-    std::chrono::steady_clock::time_point start =
-            std::chrono::steady_clock::now();
-    for (int i = 0; i < 10000000; ++i) {
-        Float v = Lerp(rng.Uniform<Float>(), -20.f, 20.f);
-        sum += std::exp(v);
-    }
-    std::chrono::steady_clock::time_point now =
-            std::chrono::steady_clock::now();
-    Float elapsedMS =
-        std::chrono::duration_cast<std::chrono::microseconds>(now - start)
-        .count() / 1000.;
-    fprintf(stderr, "%.3f ms\n", (Float)elapsedMS);
-
-    EXPECT_NE(sum, 0); // use it
-#endif
-}
+namespace tested_math = std;
+#include "../../../../data/math/cpu/cpu_math_tests.inc"
 
 TEST(Math, GaussianIntegral) {
     Float muSigma[][2] = {{0, 1}, {0, 2}, {0, .1}, {1, 2}, {-2, 1}};
@@ -731,7 +700,8 @@ TEST(FindInterval, SortedFloatLEAndSampleExponential) {
                              : rng.Uniform<Float>();
         Float rate = Float(0.1) + Float(10) * rng.Uniform<Float>();
         Float got = SampleExponential(u, rate);
-        Float ref = -std::log(Float(1) - u) / rate;
+        // Form 1-u in binary64 so the reference retains small FP32 inputs.
+        Float ref = Float(-std::log(1.0 - double(u)) / double(rate));
         EXPECT_TRUE(IsFinite(got));
         if (ref == 0)
             EXPECT_EQ(got, Float(0));

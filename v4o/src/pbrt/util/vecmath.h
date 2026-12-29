@@ -8,6 +8,7 @@
 #include <pbrt/pbrt.h>
 
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/print.h>
@@ -1049,15 +1050,15 @@ PBRT_CPU_GPU inline Vector3f ScaleForProducts(Vector3f v) {
 PBRT_CPU_GPU inline Float ScaledDeterminant(Float a, Float b, Float c, Float d, int *exp) {
     constexpr int zero = -8192;
     int ea, eb, ec, ed;
-    Float ma = std::frexp(a, &ea), mb = std::frexp(b, &eb);
-    Float mc = std::frexp(c, &ec), md = std::frexp(d, &ed);
+    Float ma = math::frexp(a, &ea), mb = math::frexp(b, &eb);
+    Float mc = math::frexp(c, &ec), md = math::frexp(d, &ed);
     int left = ma && mb ? ea + eb : zero;
     int right = mc && md ? ec + ed : zero;
     int common = std::max(left, right);
-    Float diff = DifferenceOfProducts(std::ldexp(ma, left - common), mb,
-                                      std::ldexp(mc, right - common), md);
+    Float diff = DifferenceOfProducts(math::ldexp(ma, left - common), mb,
+                                      math::ldexp(mc, right - common), md);
     int e;
-    Float m = std::frexp(diff, &e);
+    Float m = math::frexp(diff, &e);
     *exp = m == 0 ? zero : common + e;
     return m;
 }
@@ -1083,8 +1084,8 @@ PBRT_CPU_GPU inline Vector3f ScaledCross(Vector3f a, Vector3f b, int *exponent) 
     Float z = ScaledDeterminant(a.x, b.y, a.y, b.x, &ez);
     int common = std::max(ex, std::max(ey, ez));
     *exponent = common;
-    return Vector3f(std::ldexp(x, ex - common), std::ldexp(y, ey - common),
-                    std::ldexp(z, ez - common));
+    return Vector3f(math::ldexp(x, ex - common), math::ldexp(y, ey - common),
+                    math::ldexp(z, ez - common));
 }
 
 PBRT_CPU_GPU inline Vector3f CrossForDirection(Vector3f a, Vector3f b) {
@@ -1719,7 +1720,7 @@ PBRT_CPU_GPU inline Bounds2<T> Union(const Bounds2<T> &b, Point2<T> p) {
 // Spherical Geometry Inline Functions
 PBRT_CPU_GPU inline Float SphericalTriangleArea(Vector3f a, Vector3f b, Vector3f c) {
     return std::abs(
-        2 * std::atan2(Dot(a, Cross(b, c)), 1 + Dot(a, b) + Dot(a, c) + Dot(b, c)));
+        2 * math::atan2(Dot(a, Cross(b, c)), 1 + Dot(a, b) + Dot(a, c) + Dot(b, c)));
 }
 
 PBRT_CPU_GPU inline Float SphericalQuadArea(Vector3f a, Vector3f b, Vector3f c,
@@ -1749,8 +1750,8 @@ PBRT_CPU_GPU inline Vector3f SphericalDirection(Float sinTheta, Float cosTheta,
                                                 Float phi) {
     DCHECK(sinTheta >= -1.0001 && sinTheta <= 1.0001);
     DCHECK(cosTheta >= -1.0001 && cosTheta <= 1.0001);
-    return Vector3f(Clamp(sinTheta, -1, 1) * std::cos(phi),
-                    Clamp(sinTheta, -1, 1) * std::sin(phi), Clamp(cosTheta, -1, 1));
+    return Vector3f(Clamp(sinTheta, -1, 1) * math::cos(phi),
+                    Clamp(sinTheta, -1, 1) * math::sin(phi), Clamp(cosTheta, -1, 1));
 }
 
 PBRT_CPU_GPU inline Float SphericalTheta(Vector3f v) {
@@ -1758,7 +1759,7 @@ PBRT_CPU_GPU inline Float SphericalTheta(Vector3f v) {
 }
 
 PBRT_CPU_GPU inline Float SphericalPhi(Vector3f v) {
-    Float p = std::atan2(v.y, v.x);
+    Float p = math::atan2(v.y, v.x);
     return (p < 0) ? (p + 2 * Pi) : p;
 }
 

@@ -96,7 +96,7 @@ jobs:
           python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_portal_bdpt.py --legacy-mlt $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_sppm.py --legacy-grid "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_transport_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_transport_cli.py --legacy-math $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_surface_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_parity_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
 
@@ -188,7 +188,7 @@ jobs:
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port ll build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -205,7 +205,7 @@ jobs:
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port ll build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
@@ -338,7 +338,7 @@ jobs:
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port c build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -352,7 +352,7 @@ jobs:
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port c build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
@@ -514,6 +514,13 @@ jobs:
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
           ninja -C _build-v4 pbrt pbrt_test rgb2spec_opt
 
+      - name: Check CPU math sources, tables and linked renderers
+        run: |
+          set -euo pipefail
+          # A cached reference contains the executables but no sources.
+          git submodule update --init --depth 1 v4
+          python3 tools/check_cpu_math.py --binary _build-v4/pbrt --binary v4o/build/pbrt
+
       - name: Verify both RGB fitters and the four generated v4 tables
         env:
           PBRT_V4_TABLE_DIR: _build-v4
@@ -603,15 +610,6 @@ jobs:
           python3 tools/check_memory_libcalls.py cpp
           python3 tools/check_strlen.py cpp
 
-      - name: Check generated double-precision angle tables
-        if: matrix.bits == 64
-        working-directory: cpp
-        run: |
-          set -euo pipefail
-          python3 tools/gen_asin_f64.py | cmp - src/sys/asin_f64.inc
-          python3 tools/gen_atan2_f64.py | cmp - src/sys/atan2_f64.inc
-          python3 tools/gen_projection_tan_f64.py | cmp - src/pbrt/util/projection_tan_f64.inc
-
       - name: Build all 7 CLIs and tests and verify Zero-CRT
         working-directory: cpp
         run: make BUILD_NATIVE=0 FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" all
@@ -652,7 +650,7 @@ jobs:
           path: |
             v4o/${{ env.BUILD_DIR }}/pbrt
             v4o/${{ env.BUILD_DIR }}/pbrt_test
-          key: cpp-v4o-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ hashFiles('v4o/CMakeLists.txt', 'v4o/cmake/**', 'v4o/src/**', 'data/rgbspectrum/*.bin', 'tools/bin_to_rgbspectrum_cpp.py') }}
+          key: cpp-v4o-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ hashFiles('v4o/CMakeLists.txt', 'v4o/cmake/**', 'v4o/src/**', 'data/math/cpu/**', 'data/rgbspectrum/*.bin', 'tools/bin_to_rgbspectrum_cpp.py') }}
 
       # Cached renderers also need the OpenEXR and OpenGL shared libraries.
       - name: Install v4o dependencies
@@ -728,7 +726,7 @@ jobs:
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port zig build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
@@ -750,7 +748,7 @@ jobs:
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_transport_cli.py --legacy-math --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port zig build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt

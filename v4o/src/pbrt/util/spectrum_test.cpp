@@ -18,6 +18,22 @@
 
 using namespace pbrt;
 
+TEST(Spectrum, DenseWavelengthBounds) {
+    auto spectrum = DenselySampledSpectrum::SampleFunction(
+        [](Float lambda) { return lambda; }, 360, 830);
+    auto check = [&](Float lambda, Float expected) {
+        EXPECT_EQ(spectrum(lambda), expected);
+        auto wavelengths = SampledWavelengths::SampleUniform(0, lambda, 2 * lambda);
+        EXPECT_EQ(spectrum.Sample(wavelengths)[0], expected);
+    };
+    check(NextFloatDown(Float(359.5)), 0);
+    check(359.5, 360);
+    check(NextFloatDown(Float(830.5)), 830);
+    check(830.5, 0);
+    check(0x1.000002p+32, 0);  // 2^32 + 512
+    check(0x1p+63, 0);
+}
+
 TEST(Spectrum, Blackbody) {
     // Relative error.
     auto err = [](Float val, Float ref) { return std::abs(val - ref) / ref; };

@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include <pbrt/pbrt.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/rng.h>
 #include <pbrt/util/spectrum.h>
+#include <pbrt/util/sampling.h>
 #include <pbrt/util/vecmath.h>
 
 #include <vector>
@@ -363,41 +365,8 @@ TEST(Math, SumOfProducts) {
 }
 #endif  // !PBRT_FLOAT_AS_DOUBLE
 
-TEST(FastExp, Accuracy) {
-    EXPECT_EQ(1, FastExp(0));
-
-    Float maxErr = 0;
-    RNG rng(6502);
-    for (int i = 0; i < 100; ++i) {
-        Float v = Lerp(rng.Uniform<Float>(), -20.f, 20.f);
-        Float f = FastExp(v);
-        Float e = std::exp(v);
-        Float err = std::abs((f - e) / e);
-        maxErr = std::max(err, maxErr);
-        EXPECT_LE(err, 0.0003f) << "At " << v << ", fast = " << f << ", accurate = " << e
-                                << " -> relative error = " << err;
-    }
-#if 0
-    fprintf(stderr, "max error %f\n", maxErr);
-
-    // performance
-    Float sum = 0;
-    std::chrono::steady_clock::time_point start =
-            std::chrono::steady_clock::now();
-    for (int i = 0; i < 10000000; ++i) {
-        Float v = Lerp(rng.Uniform<Float>(), -20.f, 20.f);
-        sum += std::exp(v);
-    }
-    std::chrono::steady_clock::time_point now =
-            std::chrono::steady_clock::now();
-    Float elapsedMS =
-        std::chrono::duration_cast<std::chrono::microseconds>(now - start)
-        .count() / 1000.;
-    fprintf(stderr, "%.3f ms\n", (Float)elapsedMS);
-
-    EXPECT_NE(sum, 0); // use it
-#endif
-}
+namespace tested_math = pbrt::math;
+#include "../../../../data/math/cpu/cpu_math_tests.inc"
 
 TEST(Math, GaussianIntegral) {
     Float muSigma[][2] = {{0, 1}, {0, 2}, {0, .1}, {1, 2}, {-2, 1}};

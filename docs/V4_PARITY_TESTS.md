@@ -29,6 +29,44 @@ python3 tools/check_path_parity.py "$PORT" "$REF" --scenes "$SCENES" --case nigh
 
 The spectral table comparison command takes upstream `rgb2spec_opt` C++ output and a port's C++ or little-endian binary output for the **same colorspace**. Differences in table generation are separate from lookup formulas; any single mismatch exits with code 1.
 
+## CPU math
+
+The [v4 implementation](../v4/src/pbrt/util/portable) also ships as a
+[standalone mirror](../data/math/cpu) for v4o and cpp. Their builds work
+without the v4 checkout. The [mirror check](../tools/check_cpu_math.py)
+compares every source and shared test fixture, then regenerates the five
+coefficient tables using Python's standard library. With Linux executables
+it also checks for imports of system math functions. GLFW's display gamma
+and window geometry use `powf` and `round`, which are excluded from this check.
+
+```sh
+git submodule update --init v4
+python3 tools/check_cpu_math.py
+python3 tools/check_cpu_math.py --binary v4/build/pbrt --binary v4o/build/pbrt
+for port in v4 v4o cpp; do
+    "$port/build/pbrt_test" --test-filter 'CPUMath.*:FastExp.*:Sampling.CosineRimSupport'
+done
+```
+
+Repeat with `build-double` for FP64. The [shared fixtures](../data/math/cpu/cpu_math_tests.inc)
+use MPFR-rounded values and exact checks for ties, subnormals, signed zeros,
+large angles and integer bounds. The accumulated transmittance test allows
+roundoff from 16 successive products. EWA and Mitchell filter tests exercise
+the selected precision. Dense spectra check both scalar and packet lookups
+before narrowing wavelengths to integer indices.
+
+The FP32 3D checkerboard test places a wall on a cell boundary. The last
+bit of a camera ray can select a different cell. The transport check uses
+the shared CPU result by default. For c, cs, ll and zig, pass
+`--legacy-math` to `tools/check_transport_cli.py`. Both modes check the
+same inside-cell colors and require exact camera translation invariance.
+
+For a cross-runtime comparison on Linux, run the **same** executable through
+each runtime's loader with a matching library path. Use the resulting wrapper
+as `--reference` to `check_camera_cli.py` and `check_render_parity.py`. The
+comparisons use decoded RGB values, excluding container metadata. GPU
+device functions follow CUDA's math implementation.
+
 ## Live comparisons with the v4 fork
 
 [The scene generator](../tools/render_cases.py) writes complete, small inputs and local

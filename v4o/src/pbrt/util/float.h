@@ -7,6 +7,7 @@
 
 #include <pbrt/pbrt.h>
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/pstd.h>
 
 #include <cmath>
@@ -100,12 +101,20 @@ inline PBRT_CPU_GPU typename std::enable_if_t<std::is_integral_v<T>, bool> IsFin
 }
 
 PBRT_CPU_GPU inline float FMA(float a, float b, float c) {
+#if defined(PBRT_IS_GPU_CODE) || defined(__FMA__) || defined(__aarch64__) || defined(__ARM_FEATURE_FMA)
     return std::fma(a, b, c);
+#else
+    return math::fma(a, b, c);
+#endif
 }
 
 PBRT_CPU_GPU
 inline double FMA(double a, double b, double c) {
+#if defined(PBRT_IS_GPU_CODE) || defined(__FMA__) || defined(__aarch64__) || defined(__ARM_FEATURE_FMA)
     return std::fma(a, b, c);
+#else
+    return math::fma(a, b, c);
+#endif
 }
 inline long double FMA(long double a, long double b, long double c) {
     return std::fma(a, b, c);

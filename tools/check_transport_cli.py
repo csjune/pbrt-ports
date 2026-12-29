@@ -31,7 +31,7 @@ Shape "sphere" "float radius" 0.8
 '''
 
 
-def check_texture_coordinates(exe, root, fp64=False):
+def check_texture_coordinates(exe, root, fp64=False, legacy_math=False):
     # Independent of the camera translation: moving the 3D texture by one
     # cell swaps its colors. The transform belongs to Texture, not Shape.
     def image(x, z=.5, integrator="path", offset=0):
@@ -74,13 +74,22 @@ Shape "trianglemesh" "point3 P" [-5 -5 6 5 -5 6 5 5 6 -5 5 6] "integer indices" 
         # interpolation. The wall is exactly on a checker boundary in Z.
         assert image(.375, offset=65536) == a, 'CameraWorld checker translation'
         delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-        assert abs(delta - .06601285) < 1e-4, ('3D checker shift', delta)
-        # FP32 values from v4 at 00e1cdb0, seed 0 and 8 Sobol samples.
-        # A mean shift alone can hide different cells or RGB-before-spectrum
-        # mixing. Check decoded v4 FP32 colors at the Z seam and in a cell.
+        # At the integer Z seam, one ulp of ray direction can change
+        # floor(p.z). Check each baseline independently and keep the
+        # interior-cell probes common to both sets of math functions.
+        if legacy_math:
+            # FP32 v4 at 00e1cdb0, seed 0 and 8 Sobol samples.
+            shift = .06601285
+            first = (.26581520, .05516629, .33551031)
+            second = (.13778186, .08896887, .52945185)
+        else:
+            shift = .06432469
+            first = (.23121287, .06240569, .46245888)
+            second = (.17238423, .08172949, .40250301)
+        assert abs(delta - shift) < 1e-4, ('3D checker shift', delta, shift)
         checks = [
-            (a, 32, (.26581520, .05516629, .33551031)),
-            (b, 32, (.13778186, .08896887, .52945185)),
+            (a, 32, first),
+            (b, 32, second),
             (image(.375, .375), 334, (.16438323, .09446042, .52578425)),
             (image(.375, .375, 'bdpt'), 278, (.53509903, .14775755, .47564664)),
         ]
@@ -255,11 +264,11 @@ Shape "trianglemesh" "point3 P" [-2 -2 2  -2 2 2  2 2 2  2 -2 2] "integer indice
             assert abs(value - ref) < 5e-4 * abs(ref), (integrator, light, means, expected)
 
 
-def check(exe, root, fp64=False):
+def check(exe, root, fp64=False, legacy_math=False):
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)
     check_subpath_filtering(exe, root)
-    check_texture_coordinates(exe, root, fp64=fp64)
+    check_texture_coordinates(exe, root, fp64=fp64, legacy_math=legacy_math)
     check_medium_space(exe, root)
     check_deep_paths(exe, root, fp64=fp64)
 
@@ -379,10 +388,13 @@ def check(exe, root, fp64=False):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
+    ap.add_argument('--legacy-math', action='store_true',
+                    help='Use the pre-portable-math FP32 checker seam in the other ports')
     ap.add_argument('renderers', nargs='+', metavar='RENDERER')
     args = ap.parse_args()
     mode = 'FP64' if args.fp64 else 'FP32'
     for renderer in args.renderers:
         with tempfile.TemporaryDirectory() as directory:
-            check(Path(renderer).resolve(), Path(directory), fp64=args.fp64)
+            check(Path(renderer).resolve(), Path(directory), fp64=args.fp64,
+                  legacy_math=args.legacy_math)
         print(f'{renderer}: transport contrasts ({mode}) OK')

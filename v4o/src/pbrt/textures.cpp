@@ -11,6 +11,7 @@
 #include <pbrt/paramdict.h>
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/float.h>
@@ -516,7 +517,7 @@ SampledSpectrum MarbleTexture::Evaluate(TextureEvalContext ctx,
     c.p *= scale;
     Float marble =
         c.p.y + variation * FBm(c.p, scale * c.dpdx, scale * c.dpdy, omega, octaves);
-    Float t = .5f + .5f * std::sin(marble);
+    Float t = .5f + .5f * math::sin(marble);
     // Evaluate marble spline at $t$ to compute color _rgb_
     const RGB colors[] = {
         {.58f, .58f, .6f}, {.58f, .58f, .6f}, {.58f, .58f, .6f},

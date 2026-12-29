@@ -9,6 +9,7 @@
 
 #include <pbrt/util/check.h>
 #include <pbrt/util/containers.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/lowdiscrepancy.h>  // yuck: for Hammersley generator...
 #include <pbrt/util/math.h>
 #include <pbrt/util/memory.h>
@@ -224,13 +225,13 @@ PBRT_CPU_GPU inline Point2f InvertBilinearSample(Point2f p, pstd::span<const Flo
 PBRT_CPU_GPU inline Float VisibleWavelengthsPDF(Float lambda) {
     if (lambda < 360 || lambda > 830)
         return 0;
-    return 0.0039398042f / Sqr(std::cosh(0.0072f * (lambda - 538)));
+    return 0.0039398042f / Sqr(math::cosh(0.0072f * (lambda - 538)));
 }
 
 PBRT_CPU_GPU inline Float SampleVisibleWavelengths(Float u) {
     // Separate both products as in the CPU reference. At u == 1 the
     // FP32 result is exactly 830 nm and has nonzero density.
-    return 538 - 138.888889f * std::atanh(0.85691062f - 1.82750197f * u);
+    return 538 - 138.888889f * math::atanh(0.85691062f - 1.82750197f * u);
 }
 
 PBRT_CPU_GPU inline pstd::array<Float, 3> SampleUniformTriangle(Point2f u) {
@@ -279,57 +280,17 @@ inline Float InvertTentSample(Float x, Float r) {
 
 PBRT_CPU_GPU inline Float ExponentialPDF(Float x, Float a) {
     DCHECK_GT(a, 0);
-    return a * std::exp(-a * x);
+    return a * math::exp(-a * x);
 }
 
 PBRT_CPU_GPU inline Float SampleExponential(Float u, Float a) {
     DCHECK_GT(a, 0);
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    // Arm optimized-routines 16-bin logf range reduction and coefficients (MIT).
-    // Preserves FP32 rounding of logf(1-u) before dividing by rate.
-    static constexpr struct {
-        double inv_c, log_c;
-    } bins[16] = {
-        {0x1.661ec79f8f3bep+0, -0x1.57bf7808caadep-2},
-        {0x1.571ed4aaf883dp+0, -0x1.2bef0a7c06ddbp-2},
-        {0x1.49539f0f010bp+0, -0x1.01eae7f513a67p-2},
-        {0x1.3c995b0b80385p+0, -0x1.b31d8a68224e9p-3},
-        {0x1.30d190c8864a5p+0, -0x1.6574f0ac07758p-3},
-        {0x1.25e227b0b8eap+0, -0x1.1aa2bc79c81p-3},
-        {0x1.1bb4a4a1a343fp+0, -0x1.a4e76ce8c0e5ep-4},
-        {0x1.12358f08ae5bap+0, -0x1.1973c5a611cccp-4},
-        {0x1.0953f419900a7p+0, -0x1.252f438e10c1ep-5},
-        {0x1p+0, 0x0p+0},
-        {0x1.e608cfd9a47acp-1, 0x1.aa5aa5df25984p-5},
-        {0x1.ca4b31f026aap-1, 0x1.c5e53aa362eb4p-4},
-        {0x1.b2036576afce6p-1, 0x1.526e57720db08p-3},
-        {0x1.9c2d163a1aa2dp-1, 0x1.bc2860d22477p-3},
-        {0x1.886e6037841edp-1, 0x1.1058bc8a07ee1p-2},
-        {0x1.767dcf5534862p-1, 0x1.4043057b6ee09p-2},
-    };
-    float x = 1.0f - u;
-    if (!(x > 0.f && x <= 1.f))
-        return -std::log(x) / a;
-    uint32_t bits = FloatToBits(x);
-    uint32_t offset = bits - 0x3f330000u;
-    uint32_t index = (offset >> 19) & 15u;
-    int32_t k = int32_t(offset) >> 23;
-    double z = double(BitsToFloat(bits - (offset & 0xff800000u)));
-    double r = std::fma(z, bins[index].inv_c, -1.0);
-    double base = std::fma(double(k), 0x1.62e42fefa39efp-1, bins[index].log_c);
-    double rr = r * r;
-    double p = std::fma(0x1.5575b0be00b6ap-2, r, -0x1.ffffef20a4123p-2);
-    p = std::fma(-0x1.00ea348b88334p-2, rr, p);
-    float log_x = float(std::fma(p, rr, base + r));
-    return -log_x / a;
-#else
-    return -std::log(1 - u) / a;
-#endif
+    return -math::log1p(-u) / a;
 }
 
 PBRT_CPU_GPU inline Float InvertExponentialSample(Float x, Float a) {
     DCHECK_GT(a, 0);
-    return 1 - std::exp(-a * x);
+    return -math::expm1(-a * x);
 }
 
 PBRT_CPU_GPU inline Float NormalPDF(Float x, Float mu = 0, Float sigma = 1) {
@@ -342,26 +303,26 @@ PBRT_CPU_GPU inline Float SampleNormal(Float u, Float mu = 0, Float sigma = 1) {
 
 PBRT_CPU_GPU
 inline Float InvertNormalSample(Float x, Float mu = 0, Float sigma = 1) {
-    return 0.5f * (1 + std::erf((x - mu) / (sigma * Sqrt2)));
+    return 0.5f * (1 + math::erf((x - mu) / (sigma * Sqrt2)));
 }
 
 PBRT_CPU_GPU inline Point2f SampleTwoNormal(Point2f u, Float mu = 0, Float sigma = 1) {
-    Float r2 = -2 * std::log1p(-u[0]); // log(1-u[0]), robustly.
-    return {mu + sigma * std::sqrt(r2) * std::cos(2 * Pi * u[1]),
-            mu + sigma * std::sqrt(r2) * std::sin(2 * Pi * u[1])};
+    Float r2 = -2 * math::log1p(-u[0]); // log(1-u[0]), robustly.
+    return {mu + sigma * std::sqrt(r2) * math::cos(2 * Pi * u[1]),
+            mu + sigma * std::sqrt(r2) * math::sin(2 * Pi * u[1])};
 }
 
 PBRT_CPU_GPU inline Float LogisticPDF(Float x, Float s) {
     x = std::abs(x);
-    return std::exp(-x / s) / (s * Sqr(1 + std::exp(-x / s)));
+    return math::exp(-x / s) / (s * Sqr(1 + math::exp(-x / s)));
 }
 
 PBRT_CPU_GPU inline Float SampleLogistic(Float u, Float s) {
-    return -s * std::log(1 / u - 1);
+    return -s * math::log(1 / u - 1);
 }
 
 PBRT_CPU_GPU inline Float InvertLogisticSample(Float x, Float s) {
-    return 1 / (1 + std::exp(-x / s));
+    return 1 / (1 + math::exp(-x / s));
 }
 
 PBRT_CPU_GPU inline Float TrimmedLogisticPDF(Float x, Float s, Float a, Float b) {
@@ -414,12 +375,12 @@ PBRT_CPU_GPU inline Float InvertSmoothStepSample(Float x, Float a, Float b) {
 PBRT_CPU_GPU inline Point2f SampleUniformDiskPolar(Point2f u) {
     Float r = std::sqrt(u[0]);
     Float theta = 2 * Pi * u[1];
-    return {r * std::cos(theta), r * std::sin(theta)};
+    return {r * math::cos(theta), r * math::sin(theta)};
 }
 
 PBRT_CPU_GPU
 inline Point2f InvertUniformDiskPolarSample(Point2f p) {
-    Float phi = std::atan2(p.y, p.x);
+    Float phi = math::atan2(p.y, p.x);
     if (phi < 0)
         phi += 2 * Pi;
     return Point2f(Sqr(p.x) + Sqr(p.y), phi / (2 * Pi));
@@ -440,12 +401,12 @@ PBRT_CPU_GPU inline Point2f SampleUniformDiskConcentric(Point2f u) {
         r = uOffset.y;
         theta = PiOver2 - PiOver4 * (uOffset.x / uOffset.y);
     }
-    return r * Point2f(std::cos(theta), std::sin(theta));
+    return r * Point2f(math::cos(theta), math::sin(theta));
 }
 
 PBRT_CPU_GPU
 inline Point2f InvertUniformDiskConcentricSample(Point2f p) {
-    Float theta = std::atan2(p.y, p.x);  // -pi -> pi
+    Float theta = math::atan2(p.y, p.x);  // -pi -> pi
     Float r = std::sqrt(Sqr(p.x) + Sqr(p.y));
 
     Point2f uo;
@@ -477,7 +438,7 @@ PBRT_CPU_GPU inline Vector3f SampleUniformHemisphere(Point2f u) {
     Float z = u[0];
     Float r = SafeSqrt(1 - Sqr(z));
     Float phi = 2 * Pi * u[1];
-    return {r * std::cos(phi), r * std::sin(phi), z};
+    return {r * math::cos(phi), r * math::sin(phi), z};
 }
 
 PBRT_CPU_GPU inline Float UniformHemispherePDF() {
@@ -485,7 +446,7 @@ PBRT_CPU_GPU inline Float UniformHemispherePDF() {
 }
 
 PBRT_CPU_GPU inline Point2f InvertUniformHemisphereSample(Vector3f w) {
-    Float phi = std::atan2(w.y, w.x);
+    Float phi = math::atan2(w.y, w.x);
     if (phi < 0)
         phi += 2 * Pi;
     return Point2f(w.z, phi / (2 * Pi));
@@ -495,7 +456,7 @@ PBRT_CPU_GPU inline Vector3f SampleUniformSphere(Point2f u) {
     Float z = 1 - 2 * u[0];
     Float r = SafeSqrt(1 - Sqr(z));
     Float phi = 2 * Pi * u[1];
-    return {r * std::cos(phi), r * std::sin(phi), z};
+    return {r * math::cos(phi), r * math::sin(phi), z};
 }
 
 PBRT_CPU_GPU inline Float UniformSpherePDF() {
@@ -503,7 +464,7 @@ PBRT_CPU_GPU inline Float UniformSpherePDF() {
 }
 
 PBRT_CPU_GPU inline Point2f InvertUniformSphereSample(Vector3f w) {
-    Float phi = std::atan2(w.y, w.x);
+    Float phi = math::atan2(w.y, w.x);
     if (phi < 0)
         phi += 2 * Pi;
     return Point2f((1 - w.z) / 2, phi / (2 * Pi));
@@ -544,20 +505,20 @@ PBRT_CPU_GPU inline Point2f InvertUniformConeSample(Vector3f w, Float cosThetaMa
 // Sample from e^(-c x), x from 0 to xMax
 PBRT_CPU_GPU
 inline Float SampleTrimmedExponential(Float u, Float c, Float xMax) {
-    return std::log(1 - u * (1 - std::exp(-c * xMax))) / -c;
+    return -math::log1p(u * math::expm1(-c * xMax)) / c;
 }
 
 PBRT_CPU_GPU
 inline Float TrimmedExponentialPDF(Float x, Float c, Float xMax) {
     if (x < 0 || x > xMax)
         return 0;
-    return c / (1 - std::exp(-c * xMax)) * std::exp(-c * x);
+    return c / -math::expm1(-c * xMax) * math::exp(-c * x);
 }
 
 PBRT_CPU_GPU
 inline Float InvertTrimmedExponentialSample(Float x, Float c, Float xMax) {
     DCHECK(x >= 0 && x <= xMax);
-    return (1 - std::exp(-c * x)) / (1 - std::exp(-c * xMax));
+    return math::expm1(-c * x) / math::expm1(-c * xMax);
 }
 
 PBRT_CPU_GPU
@@ -579,8 +540,8 @@ inline Vector3f SampleUniformHemisphereConcentric(Point2f u) {
         theta = PiOver2 - PiOver4 * (uOffset.x / uOffset.y);
     }
 
-    return Vector3f(std::cos(theta) * r * std::sqrt(2 - r * r),
-                    std::sin(theta) * r * std::sqrt(2 - r * r), 1 - r * r);
+    return Vector3f(math::cos(theta) * r * std::sqrt(2 - r * r),
+                    math::sin(theta) * r * std::sqrt(2 - r * r), 1 - r * r);
 }
 
 // VarianceEstimator Definition

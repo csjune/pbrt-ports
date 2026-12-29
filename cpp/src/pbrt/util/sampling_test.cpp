@@ -30,19 +30,17 @@ using namespace pbrt;
 TEST(Sampling, Binary64Kernels) {
     // Direct, reflected and multiply reduced phases. The pi/2 reduction
     // keeps the derivative term that shifts a shadow sample across a cell.
-    EXPECT_EQ(c_sin(0x1.1bb09f82ea109p-2), 0x1.18132bdc44796p-2);
+    EXPECT_EQ(c_sin(0x1.1bb09f82ea109p-2), 0x1.18132bdc44795p-2);
     EXPECT_EQ(c_cos(0x1.0947875c56bfdp+0), 0x1.04d6fbb67101fp-1);
-    EXPECT_EQ(c_sin(0x1.7de9402361bbap+2), -0x1.3e0dd5fffb2cap-2);
-    EXPECT_EQ(c_sin(-0x1.53b982c4c4b9fp-4), -0x1.5355d51fa9bb2p-4);
-    EXPECT_EQ(c_log(0x1.d9d97cd4af501p-1), -0x1.3d2c348b9dba7p-4);
-    EXPECT_EQ(c_log(0x1.a394034e8c57ep-2), -0x1.c8d150854c2dep-1);
-    EXPECT_TRUE(c_sin(0x1.1b22994847fe3p+1) == 0x1.9a4e85446047bp-1);
-    EXPECT_TRUE(c_cos(0x1.29654fa672456p+1) == -0x1.5df9903f65303p-1);
-    EXPECT_TRUE(c_asin(0x1.f8dfec576e73cp-3) == 0x1.fe22323e08c9fp-3);
-    EXPECT_TRUE(c_asin(0x1.a43d5bbb253cfp-1) == 0x1.ecf101328de24p-1);
-    EXPECT_TRUE(c_log(0x1.43372d4a350ccp-3) == -0x1.d8a7171b3629dp+0);
-    EXPECT_TRUE(SampleCosineHemisphere(Point2f(433.0 / 512, 0)).z == 0);
-    EXPECT_TRUE(SampleCosineHemisphere(Point2f(79.0 / 512, 1)).z == 0);
+    EXPECT_EQ(c_sin(0x1.7de9402361bbap+2), -0x1.3e0dd5fffb2cbp-2);
+    EXPECT_EQ(c_sin(-0x1.53b982c4c4b9fp-4), -0x1.5355d51fa9bb1p-4);
+    EXPECT_EQ(c_log(0x1.d9d97cd4af501p-1), -0x1.3d2c348b9dba6p-4);
+    EXPECT_EQ(c_log(0x1.a394034e8c57ep-2), -0x1.c8d150854c2ddp-1);
+    EXPECT_EQ(c_sin(0x1.1b22994847fe3p+1), 0x1.9a4e85446047bp-1);
+    EXPECT_EQ(c_cos(0x1.29654fa672456p+1), -0x1.5df9903f65303p-1);
+    EXPECT_EQ(c_asin(0x1.f8dfec576e73cp-3), 0x1.fe22323e08c9fp-3);
+    EXPECT_EQ(c_asin(0x1.a43d5bbb253cfp-1), 0x1.ecf101328de24p-1);
+    EXPECT_EQ(c_log(0x1.43372d4a350ccp-3), -0x1.d8a7171b3629cp+0);
 }
 #endif
 
@@ -134,79 +132,49 @@ TEST(Sampling, InvertUniformHemisphere) {
 }
 
 TEST(Sampling, CosineFloorDirections) {
-    if (sizeof(Float) != sizeof(float)) return;
-    // CPU v4, floor bounces before glass. Cover both branches of the disk map.
-    const struct { Point2f u; Vector3f w; } cases[] = {
-        {{0x1.ce18b6p-1f, 0x1.9080fp-2f},
-         {0x1.92ed16p-1f, -0x1.5ba5aep-3f, 0x1.2fb63cp-1f}},
-        {{0x1.2d9346p-3f, 0x1.80e6f8p-2f},
-         {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf4p-1f}},
-        {{0x1.3c3978p-2f, 0x1.c024d4p-1f},
-         {-0x1.2b621ep-2f, 0x1.61ef2cp-1f, 0x1.525464p-1f}},
-        {{0x1.3f6916p-1f, 0x1.07616cp-2f},
-         {0x1.83d8d6p-3f, -0x1.c9dd64p-2f, 0x1.bf95c6p-1f}},
-    };
-    for (const auto &c : cases) {
-        volatile Float x = c.u.x;
-        Vector3f w = SampleCosineHemisphere({x, c.u.y});
-#ifdef PBRT_IS_LINUX
-        EXPECT_EQ(c.w, w);
+    // Evaluate sin and cos with MPFR, rounding each arithmetic step to the
+    // working precision. Exercise both branches of the concentric disk map.
+    const Point2f inputs[] = {
+        {0x1.ce18b6p-1f, 0x1.9080fp-2f}, {0x1.2d9346p-3f, 0x1.80e6f8p-2f},
+        {0x1.3c3978p-2f, 0x1.c024d4p-1f}, {0x1.3f6916p-1f, 0x1.07616cp-2f}};
+    const Vector3f expected[] = {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        {0x1.92ed15f5bea4bp-1, -0x1.5ba5ab792da8fp-3, 0x1.2fb63b9c95821p-1},
+        {-0x1.5b81bc3e3e1bep-1, -0x1.8a39f7f23f15bp-3, 0x1.6adcf47e6877ap-1},
+        {-0x1.2b621f2f3e46ap-2, 0x1.61ef2bec1b8e9p-1, 0x1.52546397f39c8p-1},
+        {0x1.83d8d0da53794p-3, -0x1.c9dd659512fa7p-2, 0x1.bf95c56942578p-1}
 #else
-        auto expectCloseUlps = [](float expected, float actual) {
-            if (expected == actual)
-                return;
-            uint32_t eb = FloatToBits(expected), ab = FloatToBits(actual);
-            EXPECT_EQ(eb >> 31, ab >> 31);
-            EXPECT_LE(std::abs(int64_t(eb) - int64_t(ab)), 2)
-                << "expected " << expected << ", actual " << actual;
-        };
-        expectCloseUlps(c.w.x, w.x);
-        expectCloseUlps(c.w.y, w.y);
-        expectCloseUlps(c.w.z, w.z);
-        EXPECT_GE(w.z, 0);
-        EXPECT_NEAR(LengthSquared(w), 1.f, 1e-5f);
+        {0x1.92ed16p-1f, -0x1.5ba5acp-3f, 0x1.2fb63cp-1f},
+        {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf4p-1f},
+        {-0x1.2b621ep-2f, 0x1.61ef2cp-1f, 0x1.525464p-1f},
+        {0x1.83d8d6p-3f, -0x1.c9dd64p-2f, 0x1.bf95c6p-1f}
 #endif
+    };
+    for (int i = 0; i < 4; ++i) {
+        Vector3f w = SampleCosineHemisphere(inputs[i]);
+        EXPECT_EQ(expected[i], w);
+        EXPECT_GE(w.z, 0);
+        EXPECT_NEAR(LengthSquared(w), 1, 1e-6);
     }
 }
 
 TEST(Sampling, CosineRimSupport) {
-    if (sizeof(Float) == sizeof(double)) {
-        for (int num : {7, 57, 169}) {
-            volatile Float edge = 0;
-            Point2f u{num / Float(1024), edge};
-            Point2f d = SampleUniformDiskConcentric(u);
-            Float z = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
-            EXPECT_EQ(z, SampleCosineHemisphere(u).z);
-        }
-        return;
-    }
-    // Keep the glibc reference samples at run time, not compiler-folded sin/cos.
-    volatile Float edge = 0;
-    Vector3f a = SampleCosineHemisphere({7.f / 1024, edge});
-    Vector3f b = SampleCosineHemisphere({57.f / 1024, edge});
-    Vector3f c = SampleCosineHemisphere({169.f / 1024, edge});
-#ifdef PBRT_IS_LINUX
-    EXPECT_EQ(a.z, 0x1p-12f);
-    EXPECT_GT(CosineHemispherePDF(a.z), 0);
-    EXPECT_EQ(CosineHemispherePDF(b.z), 0);
-    EXPECT_EQ(c.z, 0.f);
+    // At the rim, one last bit of a trigonometric result can change PDF > 0.
+    const Point2f inputs[] = {{7.f / 1024, 0}, {57.f / 1024, 0}, {169.f / 1024, 0},
+                              {433.f / 512, 0}, {79.f / 512, 1}};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float expected[] = {0x1.6a09e667f3bcdp-27, 0x1p-26, 0,
+                              0x1.6a09e667f3bcdp-27, 0x1.6a09e667f3bcdp-27};
 #else
-    // Non-Linux CRTs (Windows UCRT, macOS libSystem) can round cos/sin at the rim
-    // differently by 1 ULP; verify no extra rounding beyond SampleUniformDiskConcentric and two separately rounded squares.
-    for (int num : {7, 57, 169}) {
-        Point2f u{num / 1024.f, edge};
-        Vector3f w = SampleCosineHemisphere(u);
-        Point2f d = SampleUniformDiskConcentric(u);
-        Float expectedZ = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
-        EXPECT_EQ(FloatToBits(expectedZ), FloatToBits(w.z));
-        EXPECT_GE(w.z, 0);
-        EXPECT_TRUE(IsFinite(w.z));
-        EXPECT_EQ(w.z > 0, CosineHemispherePDF(w.z) > 0);
-    }
-    (void)a;
-    (void)b;
-    (void)c;
+    const Float expected[] = {0x1p-12f, 0x1p-12f, 0, 0x1p-12f, 0x1p-12f};
 #endif
+    for (int i = 0; i < 5; ++i) {
+        Vector3f w = SampleCosineHemisphere(inputs[i]);
+        EXPECT_EQ(expected[i], w.z);
+        EXPECT_EQ(expected[i] > 0, CosineHemispherePDF(w.z) > 0);
+        Point2f d = SampleUniformDiskConcentric(inputs[i]);
+        EXPECT_EQ(w.z, SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y));
+    }
 }
 
 TEST(Sampling, InvertCosineHemisphere) {
@@ -634,20 +602,23 @@ TEST(Sampling, TriangleMediumVertex) {
     EXPECT_EQ(10.0406332f, pdf);
 }
 
-// Two measured FP32 half-chords. The first changes only the PDF; the
-// second also changes the position used to seed medium transmittance.
+// MPFR references round each operation to binary32, including asin of
+// each half-chord. The obtuse angle is at vertex 1, then at vertex 2.
 TEST(Sampling, TriangleHalfChordRounding) {
     pstd::array<Point3f, 3> v = {{-2, 2.4f, 4}, {1, 2.4f, 4}, {1, 2.4f, 6}};
     Float pdf;
-    SampleSphericalTriangle(v, {-.996663392f, -.305417091f, 6.63747692f},
-                            {.512646735f, .173174515f}, &pdf);
-    EXPECT_EQ(5.55468512f, pdf);
-    auto b = SampleSphericalTriangle(v, {-.782828867f, -.317724258f, 2.02891541f},
-                                     {.791018128f, .267517418f}, &pdf);
-    EXPECT_EQ(.142928898f, b[0]);
-    EXPECT_EQ(.522920251f, b[1]);
-    EXPECT_EQ(.334150851f, b[2]);
-    EXPECT_EQ(7.11401796f, pdf);
+    auto b = SampleSphericalTriangle(v, {-.996663392f, -.305417091f, 6.63747692f},
+                                     {.512646735f, .173174515f}, &pdf);
+    EXPECT_EQ(0x1.d0788cp-3f, b[0]);
+    EXPECT_EQ(0x1.063a2ap-1f, b[1]);
+    EXPECT_EQ(0x1.0b4f66p-2f, b[2]);
+    EXPECT_EQ(0x1.638016p+2f, pdf);
+    b = SampleSphericalTriangle(v, {-.782828867f, -.317724258f, 2.02891541f},
+                                {.791018128f, .267517418f}, &pdf);
+    EXPECT_EQ(0x1.24b898p-3f, b[0]);
+    EXPECT_EQ(0x1.0bbc30p-1f, b[1]);
+    EXPECT_EQ(0x1.562b54p-2f, b[2]);
+    EXPECT_EQ(0x1.c74c44p+2f, pdf);
 }
 #endif
 
@@ -1596,8 +1567,8 @@ TEST(Sampling, HGExtremes) {
 TEST(Sampling, VisibleWavelengthRouletteBoundary) {
     // The third wavelength on the glass path changes the floor throughput
     // and whether the post-refraction roulette test consumes a draw.
-    EXPECT_EQ(SampleVisibleWavelengths(0x1.64da4p-4f), 0x1.a22adcp+8f);
-    EXPECT_EQ(SampleVisibleWavelengths(0x1.2p-20f), 0x1.680044p+8f);
+    EXPECT_EQ(SampleVisibleWavelengths(0x1.64da4p-4f), 0x1.a22adep+8f);
+    EXPECT_EQ(SampleVisibleWavelengths(0x1.2p-20f), 0x1.680042p+8f);
 }
 #endif
 
@@ -1611,8 +1582,8 @@ TEST(Sampling, VisibleWavelengthDensity) {
     EXPECT_EQ(VisibleWavelengthsPDF(center - 152), 0x1.765188f566cddp-10);
     EXPECT_EQ(VisibleWavelengthsPDF(center + 138), 0x1.b5fd4344d743fp-10);
 #else
-    EXPECT_EQ(VisibleWavelengthsPDF(center - 175), 0x1.1cbb4p-10f);
-    EXPECT_EQ(VisibleWavelengthsPDF(center + 166), 0x1.3d8d6ep-10f);
+    EXPECT_EQ(VisibleWavelengthsPDF(center - 175), 0x1.1cbb3cp-10f);
+    EXPECT_EQ(VisibleWavelengthsPDF(center + 166), 0x1.3d8d72p-10f);
 #endif
     EXPECT_EQ(VisibleWavelengthsPDF(538), 0.0039398042f);
     for (int offset : {1, 25, 80, 152, 175})

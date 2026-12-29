@@ -126,7 +126,7 @@ SquareMatrix<4> persp(1, 0,           0,              0,
     // clang-format on
 
     // Scale canonical perspective view to specified field of view
-    Float invTanAng = 1 / ProjectionTangent(Radians(fov) / 2);
+    Float invTanAng = 1 / std::tan(Radians(fov) / 2);
     return Scale(invTanAng, invTanAng, 1) * Transform(persp);
 }
 

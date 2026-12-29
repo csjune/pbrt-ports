@@ -54,6 +54,11 @@ class ChangedPorts(unittest.TestCase):
                     ('cpp/src/example.h', 'zig/example.h', {'cpp', 'zig'}),
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
                     ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', v4o),
+                    ('data/math/cpu/base.h', 'docs/base.h', {'cpp', 'v4o'}),
+                    ('tools/cpu_math/gen_trig.py', 'docs/gen.py', {'cpp', 'v4o'}),
+                    ('docs/sample.py', 'tools/check_cpu_math.py', {'cpp', 'v4o'}),
+                    ('data/math/log64.h', 'docs/old.h', {'c'}),
+                    ('tools/gen_sampling_f64.py', 'docs/old.py', {'c', 'zig'}),
                     ('docs/example.md', 'docs/moved.md', set()),
                 ):
                     with self.subTest(event=event, caller=caller, old=old, new=new):
@@ -62,6 +67,10 @@ class ChangedPorts(unittest.TestCase):
 
     def test_ordinary_paths(self):
         for event in ('push', 'pull_request'):
+            for caller in ('ci.yml', 'macos.yml'):
+                for file in ('data/math/cpu/trig_tables.inc', 'tools/test_cpu_math.py'):
+                    self.assertEqual(self.selected(event, caller, [dict(status='added', filename=file)]),
+                                     {'cpp', 'v4o'})
             cases = [dict(status='modified', filename='cpp/Makefile'),
                      dict(status='added', filename='docs/notes.md')]
             self.assertEqual(self.selected(event, 'ci.yml', cases), {'cpp'})

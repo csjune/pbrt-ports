@@ -1350,6 +1350,27 @@ TEST(ImageIO, TextureAlphaAndExplicitChannels) {
             }
 }
 
+TEST(MIPMap, EWALookupPrecision) {
+    pstd::vector<uint8_t> pixels = {0, 255, 0, 0};
+    Image image(pixels, {2, 2}, {"Y"}, ColorEncoding::Linear);
+    MIPMap mip(std::move(image), RGBColorSpace::sRGB, WrapMode::Repeat, Allocator(),
+               MIPMapFilterOptions{});
+    auto sample = [&](Float s) {
+        return mip.Filter<Float>({s, .25f}, {1.f / 128, 0}, {0, 1.f / 256});
+    };
+
+    // Only two taps contribute, with indices (0, 124) and (21, 43).
+    // MPFR rounded each step of w[i] = exp(-2 * (i / 127)) - exp(-2)
+    // and w[right] / (w[left] + w[right]) at the renderer precision.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(sample(33.f / 128), 0.0075150877293976076);
+    EXPECT_EQ(sample(117.f / 256), 0.38995629063229104);
+#else
+    EXPECT_EQ(sample(33.f / 128), 0.00751507981f);
+    EXPECT_EQ(sample(117.f / 256), 0.389956325f);
+#endif
+}
+
 TEST(MIPMap, ScalarChannelsAcrossFilters) {
     for (const auto &names : {std::vector<std::string>{"Y"},
                               std::vector<std::string>{"Y", "A"},

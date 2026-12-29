@@ -8,6 +8,7 @@
 #include <pbrt/pbrt.h>
 
 #include <pbrt/ray.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/hash.h>
 #include <pbrt/util/math.h>
@@ -241,8 +242,8 @@ PBRT_CPU_GPU inline Transform Rotate(Float sinTheta, Float cosTheta, Vector3f ax
 }
 
 PBRT_CPU_GPU inline Transform Rotate(Float theta, Vector3f axis) {
-    Float sinTheta = std::sin(Radians(theta));
-    Float cosTheta = std::cos(Radians(theta));
+    Float sinTheta = math::sin(Radians(theta));
+    Float cosTheta = math::cos(Radians(theta));
     return Rotate(sinTheta, cosTheta, axis);
 }
 

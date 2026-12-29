@@ -8,6 +8,7 @@
 #include <pbrt/pbrt.h>
 
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/pstd.h>
 
@@ -259,7 +260,7 @@ PBRT_CPU_GPU inline T Mod(T a, T b) {
 
 template <>
 PBRT_CPU_GPU inline Float Mod(Float a, Float b) {
-    return std::fmod(a, b);
+    return math::fmod(a, b);
 }
 
 PBRT_CPU_GPU inline Float Radians(Float deg) {
@@ -344,33 +345,33 @@ PBRT_CPU_GPU inline constexpr Float EvaluatePolynomial(Float t, C c, Args... cRe
 PBRT_CPU_GPU inline Float SinXOverX(Float x) {
     if (1 - x * x == 1)
         return 1;
-    return std::sin(x) / x;
+    return math::sin(x) / x;
 }
 
 PBRT_CPU_GPU inline float SafeASin(float x) {
     DCHECK(x >= -1.0001 && x <= 1.0001);
-    return std::asin(Clamp(x, -1, 1));
+    return math::asin(Clamp(x, -1, 1));
 }
 PBRT_CPU_GPU inline float SafeACos(float x) {
     DCHECK(x >= -1.0001 && x <= 1.0001);
-    return std::acos(Clamp(x, -1, 1));
+    return math::acos(Clamp(x, -1, 1));
 }
 
 PBRT_CPU_GPU
 inline double SafeASin(double x) {
     DCHECK(x >= -1.0001 && x <= 1.0001);
-    return std::asin(Clamp(x, -1, 1));
+    return math::asin(Clamp(x, -1, 1));
 }
 
 PBRT_CPU_GPU
 inline double SafeACos(double x) {
     DCHECK(x >= -1.0001 && x <= 1.0001);
-    return std::acos(Clamp(x, -1, 1));
+    return math::acos(Clamp(x, -1, 1));
 }
 
 PBRT_CPU_GPU inline Float Log2(Float x) {
     const Float invLog2 = 1.442695040888963387004650940071;
-    return std::log(x) * invLog2;
+    return math::log(x) * invLog2;
 }
 
 PBRT_CPU_GPU inline int Log2Int(float v) {
@@ -450,37 +451,13 @@ PBRT_CPU_GPU inline int Log4Int(T v) {
     return Log2Int(v) / 2;
 }
 
-// https://stackoverflow.com/a/10792321
-PBRT_CPU_GPU inline float FastExp(float x) {
+// Keep the renderer precision through extinction and repeated scattering.
+// A binary32 polynomial here previously accumulated error in every cell.
+PBRT_CPU_GPU inline Float FastExp(Float x) {
 #ifdef PBRT_IS_GPU_CODE
     return __expf(x);
 #else
-    if (IsNaN(x))
-        return x;
-    // Compute $x'$ such that $\roman{e}^x = 2^{x'}$
-    float xp = x * 1.442695041f;
-    if (xp < -127.f)
-        return 0;
-    if (xp >= 128.f)
-        return Infinity;
-
-    // Find integer and fractional components of $x'$
-    float fxp = pstd::floor(xp), f = xp - fxp;
-    int i = (int)fxp;
-
-    // Evaluate polynomial approximation of $2^f$
-    float twoToF = EvaluatePolynomial(f, 1.f, 0.695556856f, 0.226173572f, 0.0781455737f);
-
-    // Scale $2^f$ by $2^i$ and return final result
-    int exponent = Exponent(twoToF) + i;
-    if (exponent < -126)
-        return 0;
-    if (exponent > 127)
-        return Infinity;
-    uint32_t bits = FloatToBits(twoToF);
-    bits &= 0b10000000011111111111111111111111u;
-    bits |= (exponent + 127) << 23;
-    return BitsToFloat(bits);
+    return math::exp(x);
 #endif
 }
 
@@ -511,117 +488,25 @@ inline __m128 Round4(__m128 x) {
 #endif
 }
 
-// FastExp uses fused polynomial evaluation even when implicit contraction is off.
-inline __m128 FastExp4(__m128 x) {
-#if !defined(__FMA__)
-    alignas(16) float lanes[4];
-    _mm_store_ps(lanes, x);
-    for (float &v : lanes)
-        v = FastExp(v);
-    return _mm_load_ps(lanes);
-#else
-    __m128 xp = _mm_mul_ps(x, _mm_set1_ps(1.442695041f));
-    // Clamp xp to [-127, 128] (putting xp second preserves NaN in SSE min/max)
-    __m128 xpClamped =
-        _mm_min_ps(_mm_set1_ps(128.f), _mm_max_ps(_mm_set1_ps(-127.f), xp));
-    __m128 fxp = Floor4(xpClamped);
-    __m128 f = _mm_sub_ps(xpClamped, fxp);
-    __m128i i = _mm_cvttps_epi32(fxp);
-
-    // Evaluate polynomial approximation of 2^f
-    __m128 twoToF = _mm_set1_ps(0.0781455737f);
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.226173572f));
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.695556856f));
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(1.f));
-
-    // Scale 2^f by 2^i and handle underflow/overflow
-    __m128i bits = _mm_castps_si128(twoToF);
-    __m128i biasedExp = _mm_add_epi32(_mm_srli_epi32(bits, 23), i);
-    __m128i scaledBits = _mm_add_epi32(bits, _mm_slli_epi32(i, 23));
-    __m128 res = _mm_castsi128_ps(scaledBits);
-
-    __m128 underMask = _mm_castsi128_ps(_mm_cmplt_epi32(biasedExp, _mm_set1_epi32(1)));
-    __m128 overMask = _mm_castsi128_ps(_mm_cmpgt_epi32(biasedExp, _mm_set1_epi32(254)));
-    res = _mm_andnot_ps(underMask, res);
-    res = Select4(overMask, _mm_set1_ps(Infinity), res);
-    res = Select4(_mm_cmpunord_ps(x, x), x, res);
-    return res;
-#endif
-}
-
-// High-precision (< 1 ULP, subnormal-safe) branchless SSE2/SSE4.1 4-wide expf
+// Preserve scalar rounding for every lane, including subnormals and NaNs.
 inline __m128 Exp4(__m128 x) {
-    __m128 xc = _mm_min_ps(_mm_set1_ps(88.722839f), _mm_max_ps(_mm_set1_ps(-104.f), x));
-    __m128 kf = Round4(_mm_mul_ps(xc, _mm_set1_ps(1.44269504088896341f)));
-    // Cody-Waite range reduction: r = (xc - k * ln2_hi) - k * ln2_lo
-    __m128 r = _mm_sub_ps(xc, _mm_mul_ps(kf, _mm_set1_ps(0.693145751953125f)));
-    r = _mm_sub_ps(r, _mm_mul_ps(kf, _mm_set1_ps(1.428606765330187045e-6f)));
-
-    // Degree-7 minimax/Taylor polynomial for exp(r) on [-ln2/2, ln2/2]
-    __m128 p = _mm_set1_ps(1.9841269841e-4f);
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.3888888889e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(8.3333333333e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(4.1666666667e-2f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.6666666667e-1f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(5.0000000000e-1f));
-    __m128 r2 = _mm_mul_ps(r, r);
-    __m128 expR = _mm_add_ps(_mm_add_ps(_mm_mul_ps(p, r2), r), _mm_set1_ps(1.f));
-
-    // Split exponent k = k1 + k2 so subnormals down to x = -103.97 work cleanly
-    __m128i ki = _mm_cvttps_epi32(kf);
-    __m128i k1 = _mm_srai_epi32(ki, 1);
-    __m128i k2 = _mm_sub_epi32(ki, k1);
-    __m128i bias = _mm_set1_epi32(127);
-    __m128 s1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k1, bias), 23));
-    __m128 s2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k2, bias), 23));
-    __m128 res = _mm_mul_ps(_mm_mul_ps(expR, s1), s2);
-
-    __m128 overMask = _mm_cmpgt_ps(x, _mm_set1_ps(88.722839f));
-    __m128 underMask = _mm_cmplt_ps(x, _mm_set1_ps(-103.97208f));
-    res = _mm_andnot_ps(underMask, res);
-    res = Select4(overMask, _mm_set1_ps(Infinity), res);
-    res = Select4(_mm_cmpunord_ps(x, x), x, res);
-    return res;
+    alignas(16) float values[4];
+    _mm_store_ps(values, x);
+    for (float &v : values)
+        v = math::exp(v);
+    return _mm_load_ps(values);
 }
 
-// High-precision (< 1 ULP for x > 0) branchless SSE2 4-wide logf (subnormal- and NaN-safe)
+inline __m128 FastExp4(__m128 x) {
+    return Exp4(x);
+}
+
 inline __m128 Log4(__m128 x) {
-    __m128 isSub = _mm_and_ps(_mm_cmpgt_ps(x, _mm_setzero_ps()),
-                              _mm_cmplt_ps(x, _mm_set1_ps(0x1p-126f)));
-    __m128 xn = Select4(isSub, _mm_mul_ps(x, _mm_set1_ps(0x1p24f)), x);
-    __m128i xi = _mm_castps_si128(xn);
-    // Reduce x = m * 2^e with m in [sqrt(0.5), sqrt(2)]
-    __m128i offset = _mm_set1_epi32(0x3f3504f3);
-    __m128i adj = _mm_sub_epi32(xi, offset);
-    __m128i ei = _mm_sub_epi32(
-        _mm_srai_epi32(adj, 23),
-        _mm_and_si128(_mm_castps_si128(isSub), _mm_set1_epi32(24)));
-    __m128 ef = _mm_cvtepi32_ps(ei);
-    __m128 m = _mm_castsi128_ps(
-        _mm_add_epi32(_mm_and_si128(adj, _mm_set1_epi32(0x007fffff)), offset));
-
-    // ln(m) = 2 * y * (1 + y^2/3 + y^4/5 + y^6/7 + y^8/9), y = (m-1)/(m+1), |y| <= 0.1716
-    __m128 one = _mm_set1_ps(1.f);
-    __m128 y = _mm_div_ps(_mm_sub_ps(m, one), _mm_add_ps(m, one));
-    __m128 y2 = _mm_mul_ps(y, y);
-    __m128 p = _mm_set1_ps(1.f / 9.f);
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 7.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 5.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 3.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), one);
-    __m128 lnM = _mm_mul_ps(_mm_add_ps(y, y), p);
-
-    // Cody-Waite reconstruction: ef * ln2_hi + (lnM + ef * ln2_lo)
-    __m128 res = _mm_add_ps(
-        _mm_mul_ps(ef, _mm_set1_ps(0.693145751953125f)),
-        _mm_add_ps(lnM, _mm_mul_ps(ef, _mm_set1_ps(1.428606765330187045e-6f))));
-    __m128 isZero = _mm_cmpeq_ps(x, _mm_setzero_ps());
-    __m128 isInf = _mm_cmpeq_ps(x, _mm_set1_ps(Infinity));
-    __m128 isBad = _mm_or_ps(_mm_cmplt_ps(x, _mm_setzero_ps()), _mm_cmpunord_ps(x, x));
-    res = Select4(isZero, _mm_set1_ps(-Infinity), res);
-    res = Select4(isInf, _mm_set1_ps(Infinity), res);
-    res = Select4(isBad, _mm_set1_ps(std::numeric_limits<float>::quiet_NaN()), res);
-    return res;
+    alignas(16) float values[4];
+    _mm_store_ps(values, x);
+    for (float &v : values)
+        v = math::log(v);
+    return _mm_load_ps(values);
 }
 
 // Branchless SSE2 4-wide modified Bessel function I0(x) (10-term Horner polynomial in x^2)
@@ -665,17 +550,17 @@ PBRT_CPU_GPU inline Float GaussianIntegral(Float x0, Float x1, Float mu = 0,
                                            Float sigma = 1) {
     DCHECK_GT(sigma, 0);
     Float sigmaRoot2 = sigma * Float(1.414213562373095);
-    return 0.5f * (std::erf((mu - x0) / sigmaRoot2) - std::erf((mu - x1) / sigmaRoot2));
+    return 0.5f * (math::erf((mu - x0) / sigmaRoot2) - math::erf((mu - x1) / sigmaRoot2));
 }
 
 PBRT_CPU_GPU inline Float Logistic(Float x, Float s) {
     x = std::abs(x);
-    Float e = std::exp(-x / s);
+    Float e = math::exp(-x / s);
     return e / (s * Sqr(1 + e));
 }
 
 PBRT_CPU_GPU inline Float LogisticCDF(Float x, Float s) {
-    return 1 / (1 + std::exp(-x / s));
+    return 1 / (1 + math::exp(-x / s));
 }
 
 PBRT_CPU_GPU inline Float TrimmedLogistic(Float x, Float s, Float a, Float b) {
@@ -962,7 +847,7 @@ inline Float ErfInv(Float a) {
     double x = Clamp(a, -DoubleOneMinusEpsilon, DoubleOneMinusEpsilon);
     double ax = std::abs(x);
     double om = 1.0 - ax;
-    double w = -std::log(om * (1.0 + ax));
+    double w = -math::log(om * (1.0 + ax));
     double y;
     if (w < 5.0) {
         w -= 2.5;
@@ -989,20 +874,20 @@ inline Float ErfInv(Float a) {
         p = FMA(p, w, 2.83297682);
         y = p * ax;
     } else {
-        double t = -std::log(om);
-        y = std::sqrt(FMA(-0.5, std::log(Pi * t), t));
+        double t = -math::log(om);
+        y = std::sqrt(FMA(-0.5, math::log(Pi * t), t));
     }
     constexpr double sqrtPiOver2 = 0.88622692545275801365;
     for (int i = 0; i < 2; ++i) {
-        double err = (y >= 1.25) ? (std::erfc(y) - om) : (ax - std::erf(y));
-        double d = err * (sqrtPiOver2 * std::exp(y * y));
+        double err = (y >= 1.25) ? (math::erfc(y) - om) : (ax - math::erf(y));
+        double d = err * (sqrtPiOver2 * math::exp(y * y));
         y += d / FMA(-y, d, 1.0);
     }
     return std::copysign(y, x);
 #else
     // https://stackoverflow.com/a/49743348
     float p;
-    float t = std::log(std::max(FMA(a, -a, 1), std::numeric_limits<Float>::min()));
+    float t = math::log(std::max(FMA(a, -a, 1), std::numeric_limits<Float>::min()));
     CHECK(!IsNaN(t) && !IsInf(t));
     if (std::abs(t) > 6.125f) {          // maximum ulp error = 2.35793
         p = 3.03697567e-10f;             //  0x1.4deb44p-32
@@ -1050,9 +935,9 @@ inline Float I0(Float x) {
 PBRT_CPU_GPU
 inline Float LogI0(Float x) {
     if (x > 12)
-        return x + 0.5f * (-std::log(2 * Pi) + std::log(1 / x) + 1 / (8 * x));
+        return x + 0.5f * (-math::log(2 * Pi) + math::log(1 / x) + 1 / (8 * x));
     else
-        return std::log(I0(x));
+        return math::log(I0(x));
 }
 
 // Interval Definition
@@ -1422,8 +1307,8 @@ PBRT_CPU_GPU inline Interval abs(Interval i) {
 }
 
 PBRT_CPU_GPU inline Interval ACos(Interval i) {
-    Float low = std::acos(std::min<Float>(1, i.UpperBound()));
-    Float high = std::acos(std::max<Float>(-1, i.LowerBound()));
+    Float low = math::acos(std::min<Float>(1, i.UpperBound()));
+    Float high = math::acos(std::max<Float>(-1, i.LowerBound()));
 
     return Interval(std::max<Float>(0, NextFloatDown(low)), NextFloatUp(high));
 }
@@ -1431,8 +1316,8 @@ PBRT_CPU_GPU inline Interval ACos(Interval i) {
 PBRT_CPU_GPU inline Interval Sin(Interval i) {
     CHECK_GE(i.LowerBound(), -1e-16);
     CHECK_LE(i.UpperBound(), 2.0001 * Pi);
-    Float low = std::sin(std::max<Float>(0, i.LowerBound()));
-    Float high = std::sin(i.UpperBound());
+    Float low = math::sin(std::max<Float>(0, i.LowerBound()));
+    Float high = math::sin(i.UpperBound());
     if (low > high)
         pstd::swap(low, high);
     low = std::max<Float>(-1, NextFloatDown(low));
@@ -1448,8 +1333,8 @@ PBRT_CPU_GPU inline Interval Sin(Interval i) {
 PBRT_CPU_GPU inline Interval Cos(Interval i) {
     CHECK_GE(i.LowerBound(), -1e-16);
     CHECK_LE(i.UpperBound(), 2.0001 * Pi);
-    Float low = std::cos(std::max<Float>(0, i.LowerBound()));
-    Float high = std::cos(i.UpperBound());
+    Float low = math::cos(std::max<Float>(0, i.LowerBound()));
+    Float high = math::cos(i.UpperBound());
     if (low > high)
         pstd::swap(low, high);
     low = std::max<Float>(-1, NextFloatDown(low));
@@ -1884,7 +1769,7 @@ PBRT_CPU_GPU inline bool BalanceLinearPart(SquareMatrix<3> *m, int row[3], int c
             if (value == 0)
                 continue;
             int e;
-            std::frexp(value, &e);
+            math::frexp(value, &e);
             exponent[i][j] = e - 1;
             col[j] = std::max(col[j], e - 1);
         }
@@ -1899,7 +1784,7 @@ PBRT_CPU_GPU inline bool BalanceLinearPart(SquareMatrix<3> *m, int row[3], int c
         if (row[i] == zero)
             row[i] = 0;
         for (int j = 0; j < 3; ++j)
-            (*m)[i][j] = std::ldexp((*m)[i][j], -row[i] - col[j]);
+            (*m)[i][j] = math::ldexp((*m)[i][j], -row[i] - col[j]);
     }
     return true;
 }
@@ -1917,7 +1802,7 @@ PBRT_CPU_GPU inline pstd::optional<SquareMatrix<4>> Inverse(const SquareMatrix<4
             SquareMatrix<4> result;
             for (int i = 0; i < 3; ++i) {
                 for (int j = 0; j < 3; ++j)
-                    result[i][j] = std::ldexp((*inverse)[i][j], -col[i] - row[j]);
+                    result[i][j] = math::ldexp((*inverse)[i][j], -col[i] - row[j]);
                 result[i][3] = -InnerProduct(result[i][0], m[0][3], result[i][1], m[1][3],
                                              result[i][2], m[2][3]);
             }

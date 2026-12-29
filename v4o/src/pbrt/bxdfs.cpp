@@ -11,6 +11,7 @@
 #include <pbrt/util/check.h>
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/float.h>
@@ -295,8 +296,8 @@ PBRT_CPU_GPU void HairBxDFPrecomputed::Init(Float etaIn, Float betaM, Float beta
     v[3] = v[2];
     for (int p = 0; p <= 3; ++p) {
         // Cache only subexpressions that preserve v4's rounding order.
-        mpConst[p] = v[p] <= .1 ? std::log(1 / (2 * v[p]))
-                               : std::sinh(1 / v[p]) * 2 * v[p];
+        mpConst[p] = v[p] <= .1 ? math::log(1 / (2 * v[p]))
+                               : math::sinh(1 / v[p]) * 2 * v[p];
         expNeg2InvV[p] = FastExp(-2 / v[p]);
     }
 
@@ -306,7 +307,7 @@ PBRT_CPU_GPU void HairBxDFPrecomputed::Init(Float etaIn, Float betaM, Float beta
     cdfNegPi = LogisticCDF(-Pi, s);
     cdfPosPi = LogisticCDF(Pi, s);
 
-    sin2kAlpha[0] = std::sin(Radians(alpha));
+    sin2kAlpha[0] = math::sin(Radians(alpha));
     cos2kAlpha[0] = SafeSqrt(1 - Sqr(sin2kAlpha[0]));
     for (int i = 1; i < 3; ++i) {
         sin2kAlpha[i] = 2 * cos2kAlpha[i - 1] * sin2kAlpha[i - 1];
@@ -351,7 +352,7 @@ PBRT_CPU_GPU HairBxDF::Lobes HairBxDF::Prepare(Vector3f wo, bool needPDF) const 
     auto attenuation = [&](Float distance) {
         SampledSpectrum T;
         for (int i = 0; i < NSpectrumSamples; ++i)
-            T[i] = std::exp(-sigma_a[i] * distance);
+            T[i] = math::exp(-sigma_a[i] * distance);
         return Ap(co, pre.eta, h, T);
     };
 
@@ -402,13 +403,13 @@ PBRT_CPU_GPU SampledSpectrum HairBxDF::Evaluate(const Lobes &l, Vector3f wi, Flo
 }
 
 PBRT_CPU_GPU SampledSpectrum HairBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
-    Float phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    Float phi = math::atan2(wi.z, wi.y) - math::atan2(wo.z, wo.y);
     return Evaluate(Prepare(wo, false), wi, phi, nullptr, true);
 }
 
 PBRT_CPU_GPU SampledSpectrum HairBxDF::f_and_PDF(Vector3f wo, Vector3f wi, Float *pdf,
                                                 TransportMode mode) const {
-    Float phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    Float phi = math::atan2(wi.z, wi.y) - math::atan2(wo.z, wo.y);
     return Evaluate(Prepare(wo, true), wi, phi, pdf, true);
 }
 
@@ -416,11 +417,11 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> HairBxDF::Sample_f(
     Vector3f wo, Float uc, Point2f u, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
     Lobes l = Prepare(wo, true);
     int p = SampleDiscrete(l.weights, uc, nullptr, &uc);
-    Float cosTheta = 1 + pre.v[p] * std::log(std::max<Float>(u[0], 1e-5) +
+    Float cosTheta = 1 + pre.v[p] * math::log(std::max<Float>(u[0], 1e-5) +
                                              (1 - u[0]) * pre.expNeg2InvV[p]);
     Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
     Float sinTheta_i = -cosTheta * l.sinTheta[p] +
-                       sinTheta * std::cos(2 * Pi * u[1]) * l.cosTheta[p];
+                       sinTheta * math::cos(2 * Pi * u[1]) * l.cosTheta[p];
     Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
     Float dphi;
     if (p < pMax) {
@@ -428,19 +429,19 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> HairBxDF::Sample_f(
         dphi = Phi(p, gamma_o, l.gamma_t) + Clamp(x, -Pi, Pi);
     } else
         dphi = 2 * Pi * uc;
-    Float phi_o = std::atan2(wo.z, wo.y), phi_i = phi_o + dphi;
-    Vector3f wi(sinTheta_i, cosTheta_i * std::cos(phi_i), cosTheta_i * std::sin(phi_i));
+    Float phi_o = math::atan2(wo.z, wo.y), phi_i = phi_o + dphi;
+    Vector3f wi(sinTheta_i, cosTheta_i * math::cos(phi_i), cosTheta_i * math::sin(phi_i));
 
     // The PDF uses the sampled angle. Evaluate f at the actual direction,
     // which can differ after wrapping and rounding the sine and cosine.
-    Float pdf, phi = std::atan2(wi.z, wi.y) - phi_o;
+    Float pdf, phi = math::atan2(wi.z, wi.y) - phi_o;
     SampledSpectrum value = Evaluate(l, wi, phi, &pdf, true, &dphi);
     return BSDFSample(value, wi, pdf, Flags());
 }
 
 PBRT_CPU_GPU Float HairBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode,
                                 BxDFReflTransFlags sampleFlags) const {
-    Float pdf, phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    Float pdf, phi = math::atan2(wi.z, wi.y) - math::atan2(wo.z, wo.y);
     Evaluate(Prepare(wo, true), wi, phi, &pdf, false);
     return pdf;
 }
@@ -908,8 +909,8 @@ PBRT_CPU_GPU SampledSpectrum MeasuredBxDF::f(Vector3f wo, Vector3f wi,
     wm = Normalize(wm);
 
     // Map $\wo$ and $\wm$ to the unit square $[0,\,1]^2$
-    Float theta_o = SphericalTheta(wo), phi_o = std::atan2(wo.y, wo.x);
-    Float theta_m = SphericalTheta(wm), phi_m = std::atan2(wm.y, wm.x);
+    Float theta_o = SphericalTheta(wo), phi_o = math::atan2(wo.y, wo.x);
+    Float theta_m = SphericalTheta(wm), phi_m = math::atan2(wm.y, wm.x);
     Point2f u_wo(theta2u(theta_o), phi2u(phi_o));
     Point2f u_wm(theta2u(theta_m), phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m));
     u_wm[1] = u_wm[1] - pstd::floor(u_wm[1]);
@@ -948,7 +949,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> MeasuredBxDF::Sample_f(Vector3f wo, Floa
     }
 
     // Initialize parameters of conditional distribution (shared across luminance, vndf, spectra)
-    Float theta_o = SphericalTheta(wo), phi_o = std::atan2(wo.y, wo.x);
+    Float theta_o = SphericalTheta(wo), phi_o = math::atan2(wo.y, wo.x);
     PiecewiseLinear2DParam2 params2 = brdf->luminance.LookupParams2(phi_o, theta_o);
 
     // Warp sample using luminance distribution
@@ -965,7 +966,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> MeasuredBxDF::Sample_f(Vector3f wo, Floa
     Float phi_m = u2phi(u_wm.y), theta_m = u2theta(u_wm.x);
     if (brdf->isotropic)
         phi_m += phi_o;
-    Float sinTheta_m = std::sin(theta_m), cosTheta_m = std::cos(theta_m);
+    Float sinTheta_m = math::sin(theta_m), cosTheta_m = math::cos(theta_m);
     Vector3f wm = SphericalDirection(sinTheta_m, cosTheta_m, phi_m);
     Vector3f wi = Reflect(wo, wm);
     if (wi.z <= 0)
@@ -1010,8 +1011,8 @@ PBRT_CPU_GPU Float MeasuredBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mod
     wm = Normalize(wm);
 
     /* Cartesian -> spherical coordinates */
-    Float theta_o = SphericalTheta(wo), phi_o = std::atan2(wo.y, wo.x);
-    Float theta_m = SphericalTheta(wm), phi_m = std::atan2(wm.y, wm.x);
+    Float theta_o = SphericalTheta(wo), phi_o = math::atan2(wo.y, wo.x);
+    Float theta_m = SphericalTheta(wm), phi_m = math::atan2(wm.y, wm.x);
 
     /* Spherical coordinates -> unit coordinate system */
     Point2f u_wm(theta2u(theta_m), phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m));

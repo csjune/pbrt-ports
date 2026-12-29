@@ -1076,13 +1076,13 @@ TEST(Hair, SamplingConsistency) {
 
 #ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(LayeredBxDF, ReferenceRandomWalk) {
-    // v4 CPU reference (seed 0, explicit left-to-right RNG draw order).
+    // v4 CPU reference with MPFR-rounded transmittance, seed 0 and left-to-right RNG draws.
     CoatedDiffuseBxDF coat(DielectricBxDF(1.5f, TrowbridgeReitzDistribution(.27f, .54f)),
                            DiffuseBxDF(SampledSpectrum(.7f)), .3f,
                            SampledSpectrum(.65f), .25f, 10, 3);
     Vector3f wo(.36f, .48f, .8f), wi(-.48f, .36f, .8f);
     auto mode = TransportMode::Radiance;
-    EXPECT_NEAR(coat.f(wo, wi, mode)[0], .09083315f, 2e-6f);
+    EXPECT_NEAR(coat.f(wo, wi, mode)[0], .0908382013f, 2e-6f);
     EXPECT_NEAR(coat.PDF(wo, wi, mode), .47917953f, 2e-6f);
     Point2f u(.0625f, .875f);
     auto bs = coat.Sample_f(wo, .825f, u, mode);
@@ -1104,7 +1104,7 @@ TEST(LayeredBxDF, CoatedConductorWalk) {
             ConductorBxDF(TrowbridgeReitzDistribution(.32f, .48f),
                           SampledSpectrum(.2f), SampledSpectrum(3.f)),
             .3f, SampledSpectrum(.65f), .25f, depth, 3);
-        EXPECT_NEAR(coat.f(wo, wi, mode)[0], depth == 1 ? .069969110f : .080240548f, 2e-6f);
+        EXPECT_NEAR(coat.f(wo, wi, mode)[0], depth == 1 ? .0699736401f : .0802446231f, 2e-6f);
         EXPECT_NEAR(coat.PDF(wo, wi, mode), .314245194f, 2e-6f);
         auto bs = coat.Sample_f(wo, .825f, Point2f(.25f, .5f), mode);
         ASSERT_EQ(depth == 10, bool(bs));
@@ -1230,11 +1230,11 @@ TEST(BSDFParity, CoatingDielectricConductorExactBits) {
     CoatedDiffuseBxDF cd(DielectricBxDF(1.5f, cdTr), DiffuseBxDF(SampledSpectrum(0.5f)),
                          0.6f, SampledSpectrum(0.8f), 0.f, 10, 1);
     BSDF bsdf(Normal3f(ns), dpdu, &cd);
-    EXPECT_EQ(fb(bsdf.f(wo, wi)[0]), 0x3d4bc852u);
+    EXPECT_EQ(fb(bsdf.f(wo, wi)[0]), 0x3d4bcaa7u);
     EXPECT_EQ(fb(bsdf.PDF(wo, wi)), 0x3edfb099u);
     Float fpPdf = 0.f;
     SampledSpectrum fp = bsdf.f_and_PDF(wo, wi, &fpPdf);
-    EXPECT_EQ(fb(fp[0]), 0x3d4bc852u);
+    EXPECT_EQ(fb(fp[0]), 0x3d4bcaa7u);
     EXPECT_EQ(fb(fpPdf), 0x3edfb099u);
 
     // 2. Rough DielectricBxDF::Sample_f CPU dotWoWm (transmission & reflection)

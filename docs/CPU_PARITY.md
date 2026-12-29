@@ -228,8 +228,11 @@ other libm versions, CPUs, full-size assets or every floating-point input.
 
 ### Sampling arithmetic
 
+The following results describe the listed revisions. For the current v4, v4o
+and cpp kernels, see [CPU math checks](V4_PARITY_TESTS.md#cpu-math).
+
 - `6848441` → `8477bbd`, `ce6ee03`; lml-ext `0443af3` → `00ce79c`.
-  [C and cpp](../data/math/kernels64.h) share sampling-range double phase,
+  At those revisions, [C and cpp](../data/math/kernels64.h) shared sampling-range double phase,
   half-chord and log kernels. [Zig](../zig/src/sys/math.zig) implements them
   locally. [Regenerate the tables](../tools/gen_sampling_f64.py) with
   `python3 tools/gen_sampling_f64.py`. The logarithm data and implementation

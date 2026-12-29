@@ -22,6 +22,7 @@
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
 #include <pbrt/util/containers.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/display.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
@@ -3567,8 +3568,15 @@ struct SPPMPixel {
         Float r2 = Sqr(radius);
         if (std::isnormal(r2))
             return DistanceSquared(vp.p, p) <= r2;
-        Vector3f d = vp.p - p;
-        return std::hypot(d.x, d.y, d.z) <= radius;
+        // Use the same scaled norm and addition order on all CPU targets.
+        Vector3f d = Abs(vp.p - p);
+        Float scale = MaxComponentValue(d);
+        if (scale == 0)
+            return true;
+        if (!IsFinite(scale))
+            return false;
+        Float norm = std::sqrt(Sqr(d.x / scale) + Sqr(d.y / scale) + Sqr(d.z / scale));
+        return scale * norm <= radius;
     }
 
     RGB Radiance(int pass, uint64_t photons) const {
@@ -4295,7 +4303,7 @@ static double checkerboard(Point2f p) {
 static double rotatedCheckerboard(Point2f p) {
     double angle = Radians(45);
     double nrm = 1.00006866455078125;
-    static double sa = std::sin(angle), ca = std::cos(angle);
+    static double sa = math::sin(angle), ca = math::cos(angle);
     return (double)checkerboard(
                {Float(10 + p.x * ca - p.y * sa), Float(10 + p.x * sa + p.y * ca)}) /
            nrm;
@@ -4303,12 +4311,12 @@ static double rotatedCheckerboard(Point2f p) {
 static double gaussian(Point2f p) {
     auto Gaussian = [](double x, double mu = 0, double sigma = 1) {
         return 1 / std::sqrt(2 * Pi * sigma * sigma) *
-               std::exp(-Sqr(x - mu) / (2 * sigma * sigma));
+               math::exp(-Sqr(x - mu) / (2 * sigma * sigma));
     };
     auto GaussianIntegral = [](double x0, double x1, double mu = 0, double sigma = 1) {
         double sigmaRoot2 = sigma * double(1.414213562373095);
         return 0.5f *
-               (std::erf((mu - x0) / sigmaRoot2) - std::erf((mu - x1) / sigmaRoot2));
+               (math::erf((mu - x0) / sigmaRoot2) - math::erf((mu - x1) / sigmaRoot2));
     };
 
     double mu = 0.5, sigma = 0.25;

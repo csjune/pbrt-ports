@@ -59,41 +59,6 @@ inline __m128 SpectrumBlendVPS(__m128 a, __m128 b, __m128 mask) {
 #endif
 }
 
-inline __m128 SpectrumExp4(__m128 x) {
-#ifdef __SSE4_1__
-    return Exp4(x);
-#else
-    __m128 xc = _mm_min_ps(_mm_set1_ps(88.722839f), _mm_max_ps(_mm_set1_ps(-104.f), x));
-    __m128i ki = _mm_cvtps_epi32(_mm_mul_ps(xc, _mm_set1_ps(1.44269504088896341f)));
-    __m128 kf = _mm_cvtepi32_ps(ki);
-    __m128 r = _mm_sub_ps(xc, _mm_mul_ps(kf, _mm_set1_ps(0.693145751953125f)));
-    r = _mm_sub_ps(r, _mm_mul_ps(kf, _mm_set1_ps(1.428606765330187045e-6f)));
-
-    __m128 p = _mm_set1_ps(1.9841269841e-4f);
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.3888888889e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(8.3333333333e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(4.1666666667e-2f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.6666666667e-1f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(5.0000000000e-1f));
-    __m128 r2 = _mm_mul_ps(r, r);
-    __m128 expR = _mm_add_ps(_mm_add_ps(_mm_mul_ps(p, r2), r), _mm_set1_ps(1.f));
-
-    __m128i k1 = _mm_srai_epi32(ki, 1);
-    __m128i k2 = _mm_sub_epi32(ki, k1);
-    __m128i bias = _mm_set1_epi32(127);
-    __m128 s1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k1, bias), 23));
-    __m128 s2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k2, bias), 23));
-    __m128 res = _mm_mul_ps(_mm_mul_ps(expR, s1), s2);
-
-    __m128 overMask = _mm_cmpgt_ps(x, _mm_set1_ps(88.722839f));
-    __m128 underMask = _mm_cmplt_ps(x, _mm_set1_ps(-103.97208f));
-    res = _mm_andnot_ps(underMask, res);
-    res = SpectrumBlendVPS(res, _mm_set1_ps(Infinity), overMask);
-    res = SpectrumBlendVPS(res, x, _mm_cmpunord_ps(x, x));
-    return res;
-#endif
-}
-
 }  // namespace detail
 #endif
 
@@ -633,30 +598,30 @@ class DenselySampledSpectrum {
     SampledSpectrum Sample(const SampledWavelengths &lambda) const {
         SampledSpectrum s;
 #ifdef PBRT_SPECTRUM_SIMD
-        // Exact ties-away-from-zero rounding matching std::lround for positive wavelengths
+        // Only convert lanes for which rounding yields a nonnegative int.
+        // Use the scalar bounds checks for all other packets.
         __m128 lv = _mm_load_ps(lambda.LambdaData());
-        __m128 fl = detail::SpectrumFloorPS(lv);
-        __m128 inc = _mm_and_ps(_mm_cmpge_ps(_mm_sub_ps(lv, fl), _mm_set1_ps(0.5f)),
-                                _mm_set1_ps(1.0f));
-        alignas(16) int offsets[4];
-        _mm_store_si128(
-            (__m128i *)offsets,
-            _mm_sub_epi32(_mm_cvttps_epi32(_mm_add_ps(fl, inc)), _mm_set1_epi32(lambda_min)));
-        const int n = int(values.size());
-        const Float *data = values.data();
-        for (int i = 0; i < NSpectrumSamples; ++i) {
-            int offset = offsets[i];
-            s[i] = (unsigned(offset) < unsigned(n)) ? data[offset] : 0.f;
-        }
-#else
-        for (int i = 0; i < NSpectrumSamples; ++i) {
-            int offset = std::lround(lambda[i]) - lambda_min;
-            if (offset < 0 || offset >= values.size())
-                s[i] = 0;
-            else
-                s[i] = values[offset];
+        __m128 valid = _mm_and_ps(_mm_cmpge_ps(lv, _mm_setzero_ps()),
+                                  _mm_cmplt_ps(lv, _mm_set1_ps(0x1p31f)));
+        if (_mm_movemask_ps(valid) == 15) {
+            __m128 fl = detail::SpectrumFloorPS(lv);
+            __m128 inc = _mm_and_ps(_mm_cmpge_ps(_mm_sub_ps(lv, fl), _mm_set1_ps(0.5f)),
+                                    _mm_set1_ps(1.0f));
+            alignas(16) int offsets[4];
+            _mm_store_si128(
+                (__m128i *)offsets,
+                _mm_sub_epi32(_mm_cvttps_epi32(_mm_add_ps(fl, inc)), _mm_set1_epi32(lambda_min)));
+            const int n = int(values.size());
+            const Float *data = values.data();
+            for (int i = 0; i < NSpectrumSamples; ++i) {
+                int offset = offsets[i];
+                s[i] = (unsigned(offset) < unsigned(n)) ? data[offset] : 0.f;
+            }
+            return s;
         }
 #endif
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            s[i] = Lookup(lambda[i]);
         return s;
     }
 
@@ -702,10 +667,7 @@ class DenselySampledSpectrum {
     PBRT_CPU_GPU
     Float operator()(Float lambda) const {
         DCHECK_GT(lambda, 0);
-        int offset = std::lround(lambda) - lambda_min;
-        if (offset < 0 || offset >= values.size())
-            return 0;
-        return values[offset];
+        return Lookup(lambda);
     }
 
     PBRT_CPU_GPU
@@ -721,6 +683,14 @@ class DenselySampledSpectrum {
 
   private:
     friend struct std::hash<pbrt::DenselySampledSpectrum>;
+    // Check the rounded wavelength before narrowing it. Otherwise a value
+    // such as 2^32 + 512 can wrap to an in-range integer index.
+    PBRT_CPU_GPU
+    Float Lookup(Float lambda) const {
+        double offset = double(std::round(lambda)) - lambda_min;
+        return (offset >= 0 && offset < values.size()) ? values[size_t(offset)] : 0;
+    }
+
     // DenselySampledSpectrum Private Members
     int lambda_min, lambda_max;
     pstd::vector<Float> values;
@@ -1055,7 +1025,7 @@ PBRT_CPU_GPU
 inline SampledSpectrum Exp(const SampledSpectrum &s) {
     SampledSpectrum ret;
 #if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-    _mm_store_ps(ret.values.data(), detail::SpectrumExp4(_mm_load_ps(s.values.data())));
+    _mm_store_ps(ret.values.data(), Exp4(_mm_load_ps(s.values.data())));
 #else
     for (int i = 0; i < NSpectrumSamples; ++i)
         ret[i] = std::exp(s[i]);

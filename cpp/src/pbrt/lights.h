@@ -756,7 +756,7 @@ class PortalImageInfiniteLight : public LightBase {
     PBRT_CPU_GPU
     Vector3f RenderFromImage(Point2f uv, Float *duv_dw = nullptr) const {
         Float alpha = -Pi / 2 + uv[0] * Pi, beta = -Pi / 2 + uv[1] * Pi;
-        Float x = ProjectionTangent(alpha), y = ProjectionTangent(beta);
+        Float x = std::tan(alpha), y = std::tan(beta);
         DCHECK(!IsInf(x) && !IsInf(y));
         Vector3f w = Normalize(Vector3f(x, y, 1));
         // Compute Jacobian determinant of mapping $\roman{d}(u,v)/\roman{d}\omega$ if

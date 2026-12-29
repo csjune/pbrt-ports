@@ -11,6 +11,7 @@
 #include <pbrt/interaction.h>
 #include <pbrt/media.h>
 #include <pbrt/options.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/memory.h>
 #include <pbrt/util/pstd.h>
@@ -1089,7 +1090,7 @@ struct HairBxDFPrecomputed {
     static SampledSpectrum Absorption(const SampledSpectrum &c, Float denominator) {
         SampledSpectrum sigma_a;
         for (int i = 0; i < NSpectrumSamples; ++i)
-            sigma_a[i] = Sqr(std::log(c[i]) / denominator);
+            sigma_a[i] = Sqr(math::log(c[i]) / denominator);
         return sigma_a;
     }
 

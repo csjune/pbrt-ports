@@ -122,7 +122,7 @@ class GaussianFilter {
 class MitchellFilter {
   public:
     // MitchellFilter Public Methods
-    MitchellFilter(Vector2f radius, Float b = 1.f / 3.f, Float c = 1.f / 3.f,
+    MitchellFilter(Vector2f radius, Float b = Float(1) / 3, Float c = Float(1) / 3,
                    Allocator alloc = {})
         : radius(radius), b(b), c(c), sampler(this, alloc) {}
 
@@ -150,14 +150,15 @@ class MitchellFilter {
     PBRT_CPU_GPU
     Float Mitchell1D(Float x) const {
         x = std::abs(x);
+        constexpr Float sixth = Float(1) / 6;
         if (x <= 1)
             return ((12 - 9 * b - 6 * c) * x * x * x + (-18 + 12 * b + 6 * c) * x * x +
                     (6 - 2 * b)) *
-                   (1.f / 6.f);
+                   sixth;
         else if (x <= 2)
             return ((-b - 6 * c) * x * x * x + (6 * b + 30 * c) * x * x +
                     (-12 * b - 48 * c) * x + (8 * b + 24 * c)) *
-                   (1.f / 6.f);
+                   sixth;
         else
             return 0;
     }

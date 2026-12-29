@@ -70,6 +70,14 @@ endif ()
 
 add_subdirectory (ptex)
 
+target_compile_features (Ptex_static PRIVATE cxx_std_17)
+if (MSVC)
+    target_compile_options (Ptex_static PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/ptex_math.h" /fp:strict)
+else ()
+    target_compile_options (Ptex_static PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/ptex_math.h"
+                            -ffp-contract=off -fno-math-errno)
+endif ()
+
 set_property (TARGET Ptex_static ptxinfo halftest ftest rtest wtest PROPERTY FOLDER "ext/ptex")
 
 set (PTEX_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/ptex/src/ptex PARENT_SCOPE)

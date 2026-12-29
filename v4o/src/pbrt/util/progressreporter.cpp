@@ -2,6 +2,7 @@
 // The pbrt source code is licensed under the Apache License, Version 2.0.
 // SPDX: Apache-2.0
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/progressreporter.h>
 
 #ifdef PBRT_BUILD_GPU_RENDERER
@@ -130,7 +131,7 @@ void ProgressReporter::printBar() {
 #endif
 
         Float percentDone = Float(workDone) / Float(totalWork);
-        int plussesNeeded = std::round(totalPlusses * percentDone);
+        int plussesNeeded = math::round(totalPlusses * percentDone);
         while (plussesPrinted < plussesNeeded) {
             *curSpace++ = '+';
             ++plussesPrinted;

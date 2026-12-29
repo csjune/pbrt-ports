@@ -262,8 +262,6 @@ PBRT_CPU_GPU inline Float Mod(Float a, Float b) {
     return std::fmod(a, b);
 }
 
-PBRT_CPU_GPU Float ProjectionTangent(Float angle);
-
 PBRT_CPU_GPU inline Float Radians(Float deg) {
     return (Pi / 180) * deg;
 }
@@ -452,37 +450,13 @@ PBRT_CPU_GPU inline int Log4Int(T v) {
     return Log2Int(v) / 2;
 }
 
-// https://stackoverflow.com/a/10792321
-PBRT_CPU_GPU inline float FastExp(float x) {
+// Keep the renderer precision through extinction and repeated scattering.
+// A binary32 polynomial here previously accumulated error in every cell.
+PBRT_CPU_GPU inline Float FastExp(Float x) {
 #ifdef PBRT_IS_GPU_CODE
     return __expf(x);
 #else
-    if (IsNaN(x))
-        return x;
-    // Compute $x'$ such that $\roman{e}^x = 2^{x'}$
-    float xp = x * 1.442695041f;
-    if (xp < -127.f)
-        return 0;
-    if (xp >= 128.f)
-        return Infinity;
-
-    // Find integer and fractional components of $x'$
-    float fxp = pstd::floor(xp), f = xp - fxp;
-    int i = (int)fxp;
-
-    // Evaluate polynomial approximation of $2^f$
-    float twoToF = EvaluatePolynomial(f, 1.f, 0.695556856f, 0.226173572f, 0.0781455737f);
-
-    // Scale $2^f$ by $2^i$ and return final result
-    int exponent = Exponent(twoToF) + i;
-    if (exponent < -126)
-        return 0;
-    if (exponent > 127)
-        return Infinity;
-    uint32_t bits = FloatToBits(twoToF);
-    bits &= 0b10000000011111111111111111111111u;
-    bits |= (exponent + 127) << 23;
-    return BitsToFloat(bits);
+    return std::exp(x);
 #endif
 }
 
@@ -513,117 +487,25 @@ inline __m128 Round4(__m128 x) {
 #endif
 }
 
-// FastExp uses fused polynomial evaluation even when implicit contraction is off.
-inline __m128 FastExp4(__m128 x) {
-#if !defined(__FMA__)
-    alignas(16) float lanes[4];
-    _mm_store_ps(lanes, x);
-    for (float &v : lanes)
-        v = FastExp(v);
-    return _mm_load_ps(lanes);
-#else
-    __m128 xp = _mm_mul_ps(x, _mm_set1_ps(1.442695041f));
-    // Clamp xp to [-127, 128] (putting xp second preserves NaN in SSE min/max)
-    __m128 xpClamped =
-        _mm_min_ps(_mm_set1_ps(128.f), _mm_max_ps(_mm_set1_ps(-127.f), xp));
-    __m128 fxp = Floor4(xpClamped);
-    __m128 f = _mm_sub_ps(xpClamped, fxp);
-    __m128i i = _mm_cvttps_epi32(fxp);
-
-    // Evaluate polynomial approximation of 2^f
-    __m128 twoToF = _mm_set1_ps(0.0781455737f);
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.226173572f));
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.695556856f));
-    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(1.f));
-
-    // Scale 2^f by 2^i and handle underflow/overflow
-    __m128i bits = _mm_castps_si128(twoToF);
-    __m128i biasedExp = _mm_add_epi32(_mm_srli_epi32(bits, 23), i);
-    __m128i scaledBits = _mm_add_epi32(bits, _mm_slli_epi32(i, 23));
-    __m128 res = _mm_castsi128_ps(scaledBits);
-
-    __m128 underMask = _mm_castsi128_ps(_mm_cmplt_epi32(biasedExp, _mm_set1_epi32(1)));
-    __m128 overMask = _mm_castsi128_ps(_mm_cmpgt_epi32(biasedExp, _mm_set1_epi32(254)));
-    res = _mm_andnot_ps(underMask, res);
-    res = Select4(overMask, _mm_set1_ps(Infinity), res);
-    res = Select4(_mm_cmpunord_ps(x, x), x, res);
-    return res;
-#endif
-}
-
-// High-precision (< 1 ULP, subnormal-safe) branchless SSE2/SSE4.1 4-wide expf
+// Preserve scalar rounding for every lane, including subnormals and NaNs.
 inline __m128 Exp4(__m128 x) {
-    __m128 xc = _mm_min_ps(_mm_set1_ps(88.722839f), _mm_max_ps(_mm_set1_ps(-104.f), x));
-    __m128 kf = Round4(_mm_mul_ps(xc, _mm_set1_ps(1.44269504088896341f)));
-    // Cody-Waite range reduction: r = (xc - k * ln2_hi) - k * ln2_lo
-    __m128 r = _mm_sub_ps(xc, _mm_mul_ps(kf, _mm_set1_ps(0.693145751953125f)));
-    r = _mm_sub_ps(r, _mm_mul_ps(kf, _mm_set1_ps(1.428606765330187045e-6f)));
-
-    // Degree-7 minimax/Taylor polynomial for exp(r) on [-ln2/2, ln2/2]
-    __m128 p = _mm_set1_ps(1.9841269841e-4f);
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.3888888889e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(8.3333333333e-3f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(4.1666666667e-2f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(1.6666666667e-1f));
-    p = _mm_add_ps(_mm_mul_ps(p, r), _mm_set1_ps(5.0000000000e-1f));
-    __m128 r2 = _mm_mul_ps(r, r);
-    __m128 expR = _mm_add_ps(_mm_add_ps(_mm_mul_ps(p, r2), r), _mm_set1_ps(1.f));
-
-    // Split exponent k = k1 + k2 so subnormals down to x = -103.97 work cleanly
-    __m128i ki = _mm_cvttps_epi32(kf);
-    __m128i k1 = _mm_srai_epi32(ki, 1);
-    __m128i k2 = _mm_sub_epi32(ki, k1);
-    __m128i bias = _mm_set1_epi32(127);
-    __m128 s1 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k1, bias), 23));
-    __m128 s2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(k2, bias), 23));
-    __m128 res = _mm_mul_ps(_mm_mul_ps(expR, s1), s2);
-
-    __m128 overMask = _mm_cmpgt_ps(x, _mm_set1_ps(88.722839f));
-    __m128 underMask = _mm_cmplt_ps(x, _mm_set1_ps(-103.97208f));
-    res = _mm_andnot_ps(underMask, res);
-    res = Select4(overMask, _mm_set1_ps(Infinity), res);
-    res = Select4(_mm_cmpunord_ps(x, x), x, res);
-    return res;
+    alignas(16) float values[4];
+    _mm_store_ps(values, x);
+    for (float &v : values)
+        v = std::exp(v);
+    return _mm_load_ps(values);
 }
 
-// High-precision (< 1 ULP for x > 0) branchless SSE2 4-wide logf (subnormal- and NaN-safe)
+inline __m128 FastExp4(__m128 x) {
+    return Exp4(x);
+}
+
 inline __m128 Log4(__m128 x) {
-    __m128 isSub = _mm_and_ps(_mm_cmpgt_ps(x, _mm_setzero_ps()),
-                              _mm_cmplt_ps(x, _mm_set1_ps(0x1p-126f)));
-    __m128 xn = Select4(isSub, _mm_mul_ps(x, _mm_set1_ps(0x1p24f)), x);
-    __m128i xi = _mm_castps_si128(xn);
-    // Reduce x = m * 2^e with m in [sqrt(0.5), sqrt(2)]
-    __m128i offset = _mm_set1_epi32(0x3f3504f3);
-    __m128i adj = _mm_sub_epi32(xi, offset);
-    __m128i ei = _mm_sub_epi32(
-        _mm_srai_epi32(adj, 23),
-        _mm_and_si128(_mm_castps_si128(isSub), _mm_set1_epi32(24)));
-    __m128 ef = _mm_cvtepi32_ps(ei);
-    __m128 m = _mm_castsi128_ps(
-        _mm_add_epi32(_mm_and_si128(adj, _mm_set1_epi32(0x007fffff)), offset));
-
-    // ln(m) = 2 * y * (1 + y^2/3 + y^4/5 + y^6/7 + y^8/9), y = (m-1)/(m+1), |y| <= 0.1716
-    __m128 one = _mm_set1_ps(1.f);
-    __m128 y = _mm_div_ps(_mm_sub_ps(m, one), _mm_add_ps(m, one));
-    __m128 y2 = _mm_mul_ps(y, y);
-    __m128 p = _mm_set1_ps(1.f / 9.f);
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 7.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 5.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), _mm_set1_ps(1.f / 3.f));
-    p = _mm_add_ps(_mm_mul_ps(p, y2), one);
-    __m128 lnM = _mm_mul_ps(_mm_add_ps(y, y), p);
-
-    // Cody-Waite reconstruction: ef * ln2_hi + (lnM + ef * ln2_lo)
-    __m128 res = _mm_add_ps(
-        _mm_mul_ps(ef, _mm_set1_ps(0.693145751953125f)),
-        _mm_add_ps(lnM, _mm_mul_ps(ef, _mm_set1_ps(1.428606765330187045e-6f))));
-    __m128 isZero = _mm_cmpeq_ps(x, _mm_setzero_ps());
-    __m128 isInf = _mm_cmpeq_ps(x, _mm_set1_ps(Infinity));
-    __m128 isBad = _mm_or_ps(_mm_cmplt_ps(x, _mm_setzero_ps()), _mm_cmpunord_ps(x, x));
-    res = Select4(isZero, _mm_set1_ps(-Infinity), res);
-    res = Select4(isInf, _mm_set1_ps(Infinity), res);
-    res = Select4(isBad, _mm_set1_ps(std::numeric_limits<float>::quiet_NaN()), res);
-    return res;
+    alignas(16) float values[4];
+    _mm_store_ps(values, x);
+    for (float &v : values)
+        v = std::log(v);
+    return _mm_load_ps(values);
 }
 
 // Branchless SSE2 4-wide modified Bessel function I0(x) (10-term Horner polynomial in x^2)

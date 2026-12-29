@@ -9,6 +9,7 @@
 #include <pbrt/paramdict.h>
 #include <pbrt/shapes.h>
 #include <pbrt/textures.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/hash.h>
 #include <pbrt/util/log.h>
@@ -711,10 +712,10 @@ static inline bool ExtractEligibleCurve(const Primitive &prim, const Curve **out
     Float span = curve->UMax() - curve->UMin();
     if (!(span > 0.f))
         return false;
-    int nSub = int(std::round(Float(1) / span));
+    int nSub = int(math::round(Float(1) / span));
     if (nSub < 1 || nSub > 128 || (nSub & (nSub - 1)) != 0)
         return false;
-    int segIdx = int(std::round(curve->UMin() * Float(nSub)));
+    int segIdx = int(math::round(curve->UMin() * Float(nSub)));
     if (segIdx < 0 || segIdx >= nSub)
         return false;
     Float invNSub = Float(1) / Float(nSub);
@@ -2412,7 +2413,7 @@ static inline void PackQuantizedNode(MBVH8Node &dst, int outSlot,
             if (!(s > 0.f))
                 s = std::numeric_limits<float>::min();
             while (std::isfinite(s) &&
-                   (orig + 255.f * s < hi || std::fma(255.f, s, orig) < hi))
+                   (orig + 255.f * s < hi || FMA(255.f, s, orig) < hi))
                 s = NextFloatUp(s);
             dst.scale[a] = s;
             double invS = 1.0 / double(s);
@@ -2423,13 +2424,13 @@ static inline void PackQuantizedNode(MBVH8Node &dst, int outSlot,
                     Clamp(int(std::floor((double(cMin) - double(orig)) * invS)), 0, 255);
                 while (qiMin > 0 &&
                        (orig + float(qiMin) * s > cMin ||
-                        std::fma(float(qiMin), s, orig) > cMin))
+                        FMA(float(qiMin), s, orig) > cMin))
                     --qiMin;
                 int qiMax =
                     Clamp(int(std::ceil((double(cMax) - double(orig)) * invS)), 0, 255);
                 while (qiMax < 255 &&
                        (orig + float(qiMax) * s < cMax ||
-                        std::fma(float(qiMax), s, orig) < cMax))
+                        FMA(float(qiMax), s, orig) < cMax))
                     ++qiMax;
                 dst.qMin[a][i] = uint8_t(qiMin);
                 dst.qMax[a][i] = uint8_t(qiMax);
@@ -4810,7 +4811,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static uint32_t IntersectOverflowSlabs(
         for (int a = 0; a < 3; ++a) {
             auto unpack = [&](float q) {
 #ifndef PBRT_CONSERVATIVE_FP
-                return std::fma(q, node.scale[a], node.origin[a]);
+                return FMA(q, node.scale[a], node.origin[a]);
 #else
                 return node.origin[a] + q * node.scale[a];
 #endif
@@ -6121,7 +6122,7 @@ KdTreeAggregate::KdTreeAggregate(std::vector<Primitive> p, int isectCost,
     // Build kd-tree aggregate
     nextFreeNode = nAllocedNodes = 0;
     if (maxDepth <= 0)
-        maxDepth = std::round(8 + 1.3f * Log2Int(int64_t(primitives.size())));
+        maxDepth = math::round(8 + 1.3f * Log2Int(int64_t(primitives.size())));
     // Compute bounds for kd-tree construction
     std::vector<Bounds3f> primBounds;
     primBounds.reserve(primitives.size());

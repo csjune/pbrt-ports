@@ -57,8 +57,8 @@ MitchellFilter *MitchellFilter::Create(const ParameterDictionary &parameters,
     // Find common filter parameters
     Float xw = parameters.GetOneFloat("xradius", 2.f);
     Float yw = parameters.GetOneFloat("yradius", 2.f);
-    Float B = parameters.GetOneFloat("B", 1.f / 3.f);
-    Float C = parameters.GetOneFloat("C", 1.f / 3.f);
+    Float B = parameters.GetOneFloat("B", Float(1) / 3);
+    Float C = parameters.GetOneFloat("C", Float(1) / 3);
     return alloc.new_object<MitchellFilter>(Vector2f(xw, yw), B, C, alloc);
 }
 

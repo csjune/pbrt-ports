@@ -12,7 +12,7 @@ Standalone Zero-CRT C++20 port of `pbrt-v4` based on [`v4o/`](../v4o/), compiled
 All optimizations preserve rendering semantics, PDFs, MIS weights, and `-ffp-contract=off` (`cpp` PGO builds match `cpp` non-PGO baselines bit for bit across all tested scenes):
 
 - **Parallel OpenEXR codecs (`src/codec/img_exr.c`, `src/sys/thread.c`, `src/pbrt/util/parallel.cpp`)**: Hooks `sys_parallel_for` / `sys_parallel_nthreads` into `pbrt::ThreadPool` so all EXR ZIP read and write paths execute concurrently while assembling output chunks in deterministic order.
-- **Freestanding math and sampling.** [Local math kernels](src/sys/math.c) use table-based logarithms and exponentials, range reduction for trigonometric functions and explicit FMA where required. [`SampleExponential`](src/pbrt/util/sampling.h) rounds the logarithm in the selected precision before dividing by the rate.
+- **Freestanding math and sampling.** [Shared CPU kernels](../data/math/cpu/scalar.h) use table-based logarithms and exponentials, range reduction for trigonometric functions and explicit FMA where required. [`SampleExponential`](src/pbrt/util/sampling.h) uses `log1p` in the selected precision to retain small samples.
 - **Zero-CRT allocator, string primitives & STL (`src/sys/mem.c`, `src/sys/tls.c`, `src/zstd/`, `src/pbrt/util/pstd.h`)**: Slab-backed `sys_alloc_aligned` (power-of-2 alignments `<= 4096`), Linux per-thread slab cache (`tcache`), word-wide SWAR `memcmp`/`strlen`/`memchr`, `-DNDEBUG` in Release, zero-copy exact Clinger decimal fast-path `std::from_chars` (single rounding, 0 ULP), `memcpy`/`memmove`/skip-dtor fast paths for trivially copyable `std::vector` and `pstd::vector`, single-lookup `std::unordered_map::operator[]`, Hoare-partition `std::sort`/`nth_element` (introselect), and merge-sort `std::stable_sort`.
 - **Linux memory/IO fast paths (`src/pbrt/cpu/aggregates.cpp`, `src/pbrt/parser.cpp`)**: `MADV_HUGEPAGE` via `sys_madvise` on `>= 2 MiB` MBVH8 arrays and zero-copy `sys_mmap` for `>= 16 MiB` `.pbrt` files.
 - **Cross-port optimizations ported from `c/`**:
@@ -116,7 +116,7 @@ that port with the pinned v4 fork.
 
 | Check | Coverage per precision |
 |---|---|
-| [Registered tests](tools/check_test_inventory.py) | Every test listed by the matching v4o executable, including parameterized cases, plus checks for combined filters |
+| [Registered tests](tools/check_test_inventory.py) | Every test listed by the matching v4o executable, including parameterized cases, plus checks for combined filters and shared CPU math fixtures |
 | Standalone CLI and transport | Film and mesh I/O, render coordinate systems, medium connections, flag rejection, portal BDPT and MLT, surface transport and SPPM |
 | [Camera comparison](../tools/check_camera_cli.py) | 53 frames, including lens projection, filter borders, crops and MLT budgets |
 | [Strict CLI comparison](../tools/check_parity_cli.py) | 104 controls and standalone checks plus 157 exact RGB comparisons |
@@ -169,22 +169,19 @@ reconstruction depends on the order of the two inverse DCT passes.
 
 ### Freestanding math
 
-The [math runtime](src/sys/math.c) implements both precisions without a host
-math library. Inverse angles preserve intermediate rounding in FP32. In FP64
-they retain quotient and square-root residuals when reconstructing the angle.
-[Angle tests](src/pbrt/util/angles_test.cpp) cover signed zeros, domain limits
-and rounding boundaries that affect sampled paths. A one-ULP difference in a
-math function can still change a sampling decision, so CI checks decoded RGB
-for the selected scenes in both precisions.
+The [math runtime](src/sys/math.c) uses the same [CPU functions](../data/math/cpu)
+as v4 and v4o in FP32 and FP64. The build disables compiler substitution
+for the math functions whose rounding can depend on the build machine.
+The kernels use explicit fused multiply-add operations, compensated arithmetic
+near rounding boundaries and a large-angle reduction for trigonometry.
+They assume IEEE round-to-nearest with gradual underflow.
 
-The [half-chord](tools/gen_asin_f64.py), [azimuth](tools/gen_atan2_f64.py)
-and [projection](tools/gen_projection_tan_f64.py) generators reproduce the
-binary64 tables using Python's standard library. CI checks the generated
-bytes. The half-chord fit minimizes absolute angular error on each segment
-of the shared sampling grid. The azimuth and projection generators also
-accept `--verify-centers` for a separate check against the host math library
-on Linux x86-64. Perspective cameras, projection lights and portal lights
-use the same projection angles.
+The [shared tests](../data/math/cpu/cpu_math_tests.inc) include values
+rounded with MPFR, signed zeros, subnormal results and accumulated medium
+transmittance. CI regenerates the five coefficient tables with Python's
+standard library and checks the mirror against the pinned v4 source.
+Run `python3 tools/check_cpu_math.py` from the repository root with the v4
+submodule initialized. Building cpp itself does not require that submodule.
 
 ### 3-Trial Alternating A/B Benchmarks (16 threads, seed 0)
 

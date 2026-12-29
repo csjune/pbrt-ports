@@ -10,6 +10,7 @@
 #include <pbrt/filters.h>
 #include <pbrt/options.h>
 #include <pbrt/paramdict.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
@@ -706,7 +707,7 @@ PBRT_CPU_GPU pstd::optional<CameraRay> SphericalCamera::GenerateRay(CameraSample
     if (mapping == EquiRectangular) {
         // Compute ray direction using equirectangular mapping
         Float theta = Pi * uv[1], phi = 2 * Pi * uv[0];
-        dir = SphericalDirection(std::sin(theta), std::cos(theta), phi);
+        dir = SphericalDirection(math::sin(theta), math::cos(theta), phi);
 
     } else {
         // Compute ray direction using equal area mapping
@@ -802,13 +803,13 @@ PBRT_CPU_GPU Float SphericalCamera::EvaluateRay(const Ray &ray, Point2f *pRaster
         // At a pole the azimuth is undefined and the Jacobian is singular.
         if (sinTheta == 0)
             return 0;
-        uv = Point2f(SphericalPhi(d) / (2 * Pi), std::atan2(sinTheta, d.z) / Pi);
+        uv = Point2f(SphericalPhi(d) / (2 * Pi), math::atan2(sinTheta, d.z) / Pi);
         pdf = 1 / (2 * Sqr(Pi) * sinTheta);
     } else {
         // Invert EqualAreaSquareToSphere without the polynomial angle
         // approximation or cancellation in sqrt(1 - abs(d.z)) near a pole.
         Float r = std::min<Float>(1, sinTheta / std::sqrt(1 + std::abs(d.z)));
-        Float v = r == 0 ? 0 : r * (2 / Pi) * std::atan2(y, x), u = r - v;
+        Float v = r == 0 ? 0 : r * (2 / Pi) * math::atan2(y, x), u = r - v;
         if (d.z < 0) {
             pstd::swap(u, v);
             u = 1 - u;
@@ -1484,10 +1485,10 @@ void RealisticCamera::DrawLensSystem() const {
                 Float zp0, zp1;
                 if (r > 0) {
                     zp0 = z + element.curvatureRadius -
-                          element.apertureRadius / std::tan(theta);
+                          element.apertureRadius / math::tan(theta);
                 } else {
                     zp0 = z + element.curvatureRadius +
-                          element.apertureRadius / std::tan(theta);
+                          element.apertureRadius / math::tan(theta);
                 }
 
                 Float nextCurvatureRadius = elementInterfaces[i + 1].curvatureRadius;
@@ -1495,10 +1496,10 @@ void RealisticCamera::DrawLensSystem() const {
                     std::abs(SafeASin(nextApertureRadius / nextCurvatureRadius));
                 if (nextCurvatureRadius > 0) {
                     zp1 = z + element.thickness + nextCurvatureRadius -
-                          nextApertureRadius / std::tan(nextTheta);
+                          nextApertureRadius / math::tan(nextTheta);
                 } else {
                     zp1 = z + element.thickness + nextCurvatureRadius +
-                          nextApertureRadius / std::tan(nextTheta);
+                          nextApertureRadius / math::tan(nextTheta);
                 }
 
                 // Connect tops
@@ -1805,7 +1806,7 @@ RealisticCamera *RealisticCamera::Create(const ParameterDictionary &parameters,
                     Float r2 = Sqr(uv.x) + Sqr(uv.y);
                     Float sigma2 = 1;
                     Float v = std::max<Float>(
-                        0, std::exp(-r2 / sigma2) - std::exp(-1 / sigma2));
+                        0, math::exp(-r2 / sigma2) - math::exp(-1 / sigma2));
                     apertureImage.SetChannel({x, y}, 0, v);
                 }
         } else if (apertureName == "square") {
@@ -1832,8 +1833,8 @@ RealisticCamera *RealisticCamera::Create(const ParameterDictionary &parameters,
             for (int i = 0; i < 10; ++i) {
                 // inner radius: https://math.stackexchange.com/a/2136996
                 Float r =
-                    (i & 1) ? 1.f : (std::cos(Radians(72.f)) / std::cos(Radians(36.f)));
-                vert[i] = Point2f(r * std::cos(Pi * i / 5.f), r * std::sin(Pi * i / 5.f));
+                    (i & 1) ? 1.f : (math::cos(Radians(72.f)) / math::cos(Radians(36.f)));
+                vert[i] = Point2f(r * math::cos(Pi * i / 5.f), r * math::sin(Pi * i / 5.f));
             }
             std::reverse(vert.begin(), vert.end());
             apertureImage = rasterize(vert);

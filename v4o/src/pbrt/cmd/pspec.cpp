@@ -14,6 +14,7 @@
 #include <pbrt/samplers.h>
 #include <pbrt/util/args.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
 #include <pbrt/util/parallel.h>
@@ -371,8 +372,8 @@ int main(int argc, char *argv[]) {
                 Float wx = x - res / 2, wy = y - res / 2;
                 for (Point2f u : *points) {
                     Float exp = -2 * Pi * (wx * u[0] + wy * u[1]);
-                    uv[0] += std::cos(exp);
-                    uv[1] += std::sin(exp);
+                    uv[0] += pbrt::math::cos(exp);
+                    uv[1] += pbrt::math::sin(exp);
                 }
 
                 // Update power spectrum

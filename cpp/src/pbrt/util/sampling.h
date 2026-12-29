@@ -284,13 +284,12 @@ PBRT_CPU_GPU inline Float ExponentialPDF(Float x, Float a) {
 
 PBRT_CPU_GPU inline Float SampleExponential(Float u, Float a) {
     DCHECK_GT(a, 0);
-    // The freestanding log overload rounds in Float before division.
-    return -std::log(1 - u) / a;
+    return -std::log1p(-u) / a;
 }
 
 PBRT_CPU_GPU inline Float InvertExponentialSample(Float x, Float a) {
     DCHECK_GT(a, 0);
-    return 1 - std::exp(-a * x);
+    return -std::expm1(-a * x);
 }
 
 PBRT_CPU_GPU inline Float NormalPDF(Float x, Float mu = 0, Float sigma = 1) {
@@ -505,20 +504,20 @@ PBRT_CPU_GPU inline Point2f InvertUniformConeSample(Vector3f w, Float cosThetaMa
 // Sample from e^(-c x), x from 0 to xMax
 PBRT_CPU_GPU
 inline Float SampleTrimmedExponential(Float u, Float c, Float xMax) {
-    return std::log(1 - u * (1 - std::exp(-c * xMax))) / -c;
+    return -std::log1p(u * std::expm1(-c * xMax)) / c;
 }
 
 PBRT_CPU_GPU
 inline Float TrimmedExponentialPDF(Float x, Float c, Float xMax) {
     if (x < 0 || x > xMax)
         return 0;
-    return c / (1 - std::exp(-c * xMax)) * std::exp(-c * x);
+    return c / -std::expm1(-c * xMax) * std::exp(-c * x);
 }
 
 PBRT_CPU_GPU
 inline Float InvertTrimmedExponentialSample(Float x, Float c, Float xMax) {
     DCHECK(x >= 0 && x <= xMax);
-    return (1 - std::exp(-c * x)) / (1 - std::exp(-c * xMax));
+    return std::expm1(-c * x) / std::expm1(-c * xMax);
 }
 
 PBRT_CPU_GPU

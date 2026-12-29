@@ -12,6 +12,7 @@
 #include <pbrt/paramdict.h>
 #include <pbrt/textures.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/memory.h>
 #include <pbrt/util/parallel.h>
@@ -21,6 +22,14 @@
 #include <pbrt/util/spectrum.h>
 #include <pbrt/util/transform.h>
 
+// NanoVDB calls unqualified fma/fmaf in its index transformations.
+// Keep the software fallback identical on targets without an FMA.
+#if !defined(__CUDACC__) && !defined(__FMA__) && !defined(__aarch64__) && !defined(__ARM_FEATURE_FMA)
+namespace nanovdb {
+using pbrt::math::fma;
+inline float fmaf(float a, float b, float c) { return pbrt::math::fma(a, b, c); }
+}  // namespace nanovdb
+#endif
 #include <nanovdb/NanoVDB.h>
 #include <nanovdb/util/GridHandle.h>
 #include <nanovdb/util/SampleFromVoxels.h>

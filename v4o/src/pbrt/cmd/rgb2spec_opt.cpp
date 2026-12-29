@@ -11,6 +11,8 @@
 
 #include <assert.h>
 
+#include "../../../../data/math/cpu/scaling.h"
+
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -378,7 +380,7 @@ static double lab_cbrt(double x) {
     if (!std::isfinite(x))
         return x;
     int e;
-    double m = std::frexp(x, &e);
+    double m = pm_frexp(x, &e);
 
     // Degree-six estimate on [1/2, 1), then one Halley step.
     double y = -0.14526389938548637 * m + 0.7849323449766392;
@@ -393,7 +395,7 @@ static double lab_cbrt(double x) {
     // e % 3 is signed. Restore the fractional and integral powers of two.
     static constexpr double scale[] = {0.6299605249474365, 0.7937005259840997, 1.0,
                                        1.2599210498948732, 1.5874010519681996};
-    return std::ldexp(root * scale[2 + e % 3], e / 3);
+    return pm_ldexp(root * scale[2 + e % 3], e / 3);
 }
 
 void cie_lab(double *p) {

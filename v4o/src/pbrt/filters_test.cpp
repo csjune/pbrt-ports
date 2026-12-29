@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <pbrt/filters.h>
+#include <pbrt/paramdict.h>
 #include <pbrt/pbrt.h>
 #include <pbrt/util/math.h>
 #include <pbrt/util/sampling.h>
@@ -15,17 +16,18 @@
 using namespace pbrt;
 
 TEST(Filter, GaussianRasterSample) {
-    // CPU v4, contraction disabled: both the grid and the inverse CDF affect this sample.
+    // v4 CPU with MPFR-rounded exponentials and contraction disabled.
+    // Both the 48 x 48 grid and the inverse CDF affect this sample.
     GaussianFilter g(Vector2f(1.5f, 1.5f));
     auto s = g.Sample(Point2f(75.5f / 256, 218.5f / 256));
 #ifdef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_EQ(s.p.x, -0.26444657688744855);
-    EXPECT_EQ(s.p.y, 0.51370801342818906);
-    EXPECT_EQ(s.weight, 0.94231244346944065);
+    EXPECT_EQ(s.p.x, -0.26444871402216175);
+    EXPECT_EQ(s.p.y, 0.51370370302134916);
+    EXPECT_EQ(s.weight, 0.94230969887518512);
 #else
-    EXPECT_EQ(s.p.x, -0.264446795f);
-    EXPECT_EQ(s.p.y, 0.513707876f);
-    EXPECT_EQ(s.weight, 0.942312479f);
+    EXPECT_EQ(s.p.x, -0.264448643f);
+    EXPECT_EQ(s.p.y, 0.513703585f);
+    EXPECT_EQ(s.weight, 0.942309797f);
 #endif
 }
 
@@ -47,6 +49,25 @@ TEST(Sinc, ZeroHandling) {
         x = NextFloatDown(x);
         prev = cur;
     }
+}
+
+TEST(Filter, MitchellPrecision) {
+    // Catmull-Rom has unit gain at the origin and an exact negative lobe at 1.5.
+    MitchellFilter interpolating({2, 2}, 0, .5f);
+    EXPECT_EQ(interpolating.Evaluate({0, 0}), 1);
+    EXPECT_EQ(interpolating.Evaluate({1.5f, 0}), -.0625f);
+
+    // Both construction paths should use B = C = 1/3 at the renderer precision.
+    constexpr Float third = Float(1) / 3;
+    MitchellFilter reference({2, 2}, third, third);
+    MitchellFilter defaults({2, 2});
+    Allocator alloc;
+    auto parsed = MitchellFilter::Create(ParameterDictionary(), nullptr, alloc);
+    for (Point2f p : {Point2f(0, 0), Point2f(.5f, 0), Point2f(1.5f, 0)}) {
+        EXPECT_EQ(defaults.Evaluate(p), reference.Evaluate(p));
+        EXPECT_EQ(parsed->Evaluate(p), reference.Evaluate(p));
+    }
+    alloc.delete_object(parsed);
 }
 
 TEST(Filter, ZeroPastRadius) {

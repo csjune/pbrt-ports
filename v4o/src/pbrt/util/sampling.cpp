@@ -6,6 +6,7 @@
 // #define that for __CUDA_ARCH__ builds.
 #include <gtest/gtest.h>
 
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/sampling.h>
 
 #include <pbrt/util/check.h>
@@ -97,8 +98,8 @@ PBRT_CPU_GPU pstd::array<Float, 3> SampleSphericalTriangle(const pstd::array<Poi
     }
 
     // Find $\cos\beta'$ for point along _b_ for sampled area
-    Float cosAlpha = std::cos(alpha), sinAlpha = std::sin(alpha);
-    Float sinApPi = std::sin(Ap_pi), cosApPi = std::cos(Ap_pi);
+    Float cosAlpha = math::cos(alpha), sinAlpha = math::sin(alpha);
+    Float sinApPi = math::sin(Ap_pi), cosApPi = math::cos(Ap_pi);
     Float sinPhi = sinApPi * cosAlpha - cosApPi * sinAlpha;
     Float cosPhi = cosApPi * cosAlpha + sinApPi * sinAlpha;
     Float k1 = cosPhi + cosAlpha;
@@ -238,7 +239,7 @@ PBRT_CPU_GPU Point3f SampleSphericalRectangle(Point3f pRef, Point3f s, Vector3f 
     // Sample _cu_ for spherical rectangle sample
     Float b0 = n0.z, b1 = n2.z;
     Float au = u[0] * (g0 + g1 - 2 * Pi) + (u[0] - 1) * (g2 + g3);
-    Float fu = (std::cos(au) * b0 - b1) / std::sin(au);
+    Float fu = (math::cos(au) * b0 - b1) / math::sin(au);
     Float cu = pstd::copysign(1 / std::sqrt(Sqr(fu) + Sqr(b0)), fu);
     cu = Clamp(cu, -OneMinusEpsilon, OneMinusEpsilon);  // avoid NaNs
 
@@ -347,7 +348,7 @@ PBRT_CPU_GPU Point2f InvertSphericalRectangleSample(Point3f pRef, Point3f s, Vec
 
     Float sqrt = SafeSqrt(DifferenceOfProducts(b0, b0, b1, b1) + fusq);
     // No benefit to difference of products here...
-    Float au = std::atan2(-(b1 * fu) - pstd::copysign(b0 * sqrt, fu * b0),
+    Float au = math::atan2(-(b1 * fu) - pstd::copysign(b0 * sqrt, fu * b0),
                           b0 * b1 - sqrt * std::abs(fu));
     if (au > 0)
         au -= 2 * Pi;

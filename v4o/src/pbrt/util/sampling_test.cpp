@@ -112,79 +112,49 @@ TEST(Sampling, InvertUniformHemisphere) {
 }
 
 TEST(Sampling, CosineFloorDirections) {
-    if (sizeof(Float) != sizeof(float)) return;
-    // CPU v4, floor bounces before glass. Cover both branches of the disk map.
-    const struct { Point2f u; Vector3f w; } cases[] = {
-        {{0x1.ce18b6p-1f, 0x1.9080fp-2f},
-         {0x1.92ed16p-1f, -0x1.5ba5aep-3f, 0x1.2fb63cp-1f}},
-        {{0x1.2d9346p-3f, 0x1.80e6f8p-2f},
-         {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf4p-1f}},
-        {{0x1.3c3978p-2f, 0x1.c024d4p-1f},
-         {-0x1.2b621ep-2f, 0x1.61ef2cp-1f, 0x1.525464p-1f}},
-        {{0x1.3f6916p-1f, 0x1.07616cp-2f},
-         {0x1.83d8d6p-3f, -0x1.c9dd64p-2f, 0x1.bf95c6p-1f}},
-    };
-    for (const auto &c : cases) {
-        volatile Float x = c.u.x;
-        Vector3f w = SampleCosineHemisphere({x, c.u.y});
-#ifdef PBRT_IS_LINUX
-        EXPECT_EQ(c.w, w);
+    // Evaluate sin and cos with MPFR, rounding each arithmetic step to the
+    // working precision. Exercise both branches of the concentric disk map.
+    const Point2f inputs[] = {
+        {0x1.ce18b6p-1f, 0x1.9080fp-2f}, {0x1.2d9346p-3f, 0x1.80e6f8p-2f},
+        {0x1.3c3978p-2f, 0x1.c024d4p-1f}, {0x1.3f6916p-1f, 0x1.07616cp-2f}};
+    const Vector3f expected[] = {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        {0x1.92ed15f5bea4bp-1, -0x1.5ba5ab792da8fp-3, 0x1.2fb63b9c95821p-1},
+        {-0x1.5b81bc3e3e1bep-1, -0x1.8a39f7f23f15bp-3, 0x1.6adcf47e6877ap-1},
+        {-0x1.2b621f2f3e46ap-2, 0x1.61ef2bec1b8e9p-1, 0x1.52546397f39c8p-1},
+        {0x1.83d8d0da53794p-3, -0x1.c9dd659512fa7p-2, 0x1.bf95c56942578p-1}
 #else
-        auto expectCloseUlps = [](float expected, float actual) {
-            if (expected == actual)
-                return;
-            uint32_t eb = FloatToBits(expected), ab = FloatToBits(actual);
-            EXPECT_EQ(eb >> 31, ab >> 31);
-            EXPECT_LE(std::abs(int64_t(eb) - int64_t(ab)), 2)
-                << "expected " << expected << ", actual " << actual;
-        };
-        expectCloseUlps(c.w.x, w.x);
-        expectCloseUlps(c.w.y, w.y);
-        expectCloseUlps(c.w.z, w.z);
-        EXPECT_GE(w.z, 0);
-        EXPECT_NEAR(LengthSquared(w), 1.f, 1e-5f);
+        {0x1.92ed16p-1f, -0x1.5ba5acp-3f, 0x1.2fb63cp-1f},
+        {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf4p-1f},
+        {-0x1.2b621ep-2f, 0x1.61ef2cp-1f, 0x1.525464p-1f},
+        {0x1.83d8d6p-3f, -0x1.c9dd64p-2f, 0x1.bf95c6p-1f}
 #endif
+    };
+    for (int i = 0; i < 4; ++i) {
+        Vector3f w = SampleCosineHemisphere(inputs[i]);
+        EXPECT_EQ(expected[i], w);
+        EXPECT_GE(w.z, 0);
+        EXPECT_NEAR(LengthSquared(w), 1, 1e-6);
     }
 }
 
 TEST(Sampling, CosineRimSupport) {
-    if (sizeof(Float) == sizeof(double)) {
-        for (int num : {7, 57, 169}) {
-            volatile Float edge = 0;
-            Point2f u{num / Float(1024), edge};
-            Point2f d = SampleUniformDiskConcentric(u);
-            Float z = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
-            EXPECT_EQ(z, SampleCosineHemisphere(u).z);
-        }
-        return;
-    }
-    // Keep the glibc reference samples at run time, not compiler-folded sin/cos.
-    volatile Float edge = 0;
-    Vector3f a = SampleCosineHemisphere({7.f / 1024, edge});
-    Vector3f b = SampleCosineHemisphere({57.f / 1024, edge});
-    Vector3f c = SampleCosineHemisphere({169.f / 1024, edge});
-#ifdef PBRT_IS_LINUX
-    EXPECT_EQ(a.z, 0x1p-12f);
-    EXPECT_GT(CosineHemispherePDF(a.z), 0);
-    EXPECT_EQ(CosineHemispherePDF(b.z), 0);
-    EXPECT_EQ(c.z, 0.f);
+    // At the rim, one last bit of a trigonometric result can change PDF > 0.
+    const Point2f inputs[] = {{7.f / 1024, 0}, {57.f / 1024, 0}, {169.f / 1024, 0},
+                              {433.f / 512, 0}, {79.f / 512, 1}};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float expected[] = {0x1.6a09e667f3bcdp-27, 0x1p-26, 0,
+                              0x1.6a09e667f3bcdp-27, 0x1.6a09e667f3bcdp-27};
 #else
-    // Non-Linux CRTs (Windows UCRT, macOS libSystem) can round cos/sin at the rim
-    // differently by 1 ULP; verify no extra rounding beyond SampleUniformDiskConcentric and two separately rounded squares.
-    for (int num : {7, 57, 169}) {
-        Point2f u{num / 1024.f, edge};
-        Vector3f w = SampleCosineHemisphere(u);
-        Point2f d = SampleUniformDiskConcentric(u);
-        Float expectedZ = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
-        EXPECT_EQ(FloatToBits(expectedZ), FloatToBits(w.z));
-        EXPECT_GE(w.z, 0);
-        EXPECT_TRUE(IsFinite(w.z));
-        EXPECT_EQ(w.z > 0, CosineHemispherePDF(w.z) > 0);
-    }
-    (void)a;
-    (void)b;
-    (void)c;
+    const Float expected[] = {0x1p-12f, 0x1p-12f, 0, 0x1p-12f, 0x1p-12f};
 #endif
+    for (int i = 0; i < 5; ++i) {
+        Vector3f w = SampleCosineHemisphere(inputs[i]);
+        EXPECT_EQ(expected[i], w.z);
+        EXPECT_EQ(expected[i] > 0, CosineHemispherePDF(w.z) > 0);
+        Point2f d = SampleUniformDiskConcentric(inputs[i]);
+        EXPECT_EQ(w.z, SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y));
+    }
 }
 
 TEST(Sampling, InvertCosineHemisphere) {

@@ -11,6 +11,7 @@
 #include <pbrt/bsdf.h>
 #include <pbrt/interaction.h>
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/pstd.h>
 #include <pbrt/util/scattering.h>
 #include <pbrt/util/spectrum.h>
@@ -172,7 +173,7 @@ class TabulatedBSSRDF {
 
         // Return BSSRDF sampling ray segment
         Point3f pStart =
-            po + *r * (f.x * std::cos(phi) + f.y * std::sin(phi)) - l * f.z / 2;
+            po + *r * (f.x * math::cos(phi) + f.y * math::sin(phi)) - l * f.z / 2;
         Point3f pTarget = pStart + l * f.z;
         return BSSRDFProbeSegment{pStart, pTarget};
     }

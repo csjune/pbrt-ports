@@ -302,7 +302,7 @@ ProjectionLight::ProjectionLight(Transform renderFromLight,
     lightFromScreen = Inverse(screenFromLight);
 
     // Compute projection image area _A_
-    Float opposite = ProjectionTangent(Radians(fov) / 2);
+    Float opposite = std::tan(Radians(fov) / 2);
     A = 4 * Sqr(opposite) * (aspect > 1 ? aspect : (1 / aspect));
 
     // Compute sampling distribution for _ProjectionLight_
@@ -490,7 +490,7 @@ ProjectionLight *ProjectionLight::Create(const Transform &renderFromLight, Mediu
         lightFromScreen = Inverse(screenFromLight);
 
         // Compute projection image area _A_
-        Float opposite = ProjectionTangent(Radians(fov) / 2);
+        Float opposite = std::tan(Radians(fov) / 2);
         A = 4 * Sqr(opposite) * (aspect > 1 ? aspect : (1 / aspect));
 
         Float sum = 0;

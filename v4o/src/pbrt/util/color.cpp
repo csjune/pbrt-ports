@@ -6,6 +6,7 @@
 
 #include <pbrt/options.h>
 #include <pbrt/util/check.h>
+#include <pbrt/util/cpumath.h>
 #include <pbrt/util/error.h>
 #include <pbrt/util/print.h>
 #include <pbrt/util/spectrum.h>
@@ -302,11 +303,11 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
 PBRT_CPU_GPU GammaColorEncoding::GammaColorEncoding(Float gamma) : gamma(gamma) {
     for (int i = 0; i < 256; ++i) {
         Float v = Float(i) / 255.f;
-        applyLUT[i] = std::pow(v, gamma);
+        applyLUT[i] = math::pow(v, gamma);
     }
     for (int i = 0; i < int(inverseLUT.size()); ++i) {
         Float v = Float(i) / Float(inverseLUT.size() - 1);
-        inverseLUT[i] = Clamp(255.f * std::pow(v, 1.f / gamma) + .5f, 0, 255);
+        inverseLUT[i] = Clamp(255.f * math::pow(v, 1.f / gamma) + .5f, 0, 255);
     }
 }
 
@@ -318,7 +319,7 @@ PBRT_CPU_GPU void GammaColorEncoding::ToLinear(pstd::span<const uint8_t> vin,
 }
 
 PBRT_CPU_GPU Float GammaColorEncoding::ToFloatLinear(Float v) const {
-    return std::pow(v, gamma);
+    return math::pow(v, gamma);
 }
 
 PBRT_CPU_GPU void GammaColorEncoding::FromLinear(pstd::span<const Float> vin,

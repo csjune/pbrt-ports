@@ -852,6 +852,22 @@ public sealed class TriQuadMesh
         public Float Evaluate(Point3f a, Point3f b) => distance(a, b);
     }
 
+    private static bool NeedsSplit(Float d01, Float d12, Float d20, Float limit) =>
+        limit > 0 && Float.IsFinite(limit) &&
+        Float.IsFinite(d01) && Float.IsFinite(d12) && Float.IsFinite(d20) &&
+        (d01 >= limit || d12 >= limit || d20 >= limit);
+
+    // Use the same stopping rule as refinement. A non-finite edge leaves
+    // one triangle and must not cause a maximum-sized initial allocation.
+    internal static double EstimateRefinedTriangles(Float d01, Float d12, Float d20, Float limit)
+    {
+        if (!NeedsSplit(d01, d12, d20, limit))
+            return 1;
+        double longest = FMath.Max(d01, FMath.Max(d12, d20));
+        double ratio = longest / limit;
+        return ratio * ratio;
+    }
+
     // This estimate only schedules jobs. Refinement below uses actual lengths.
     internal double EstimateDisplacedTris(Transform renderFromObject, Float maxDist)
     {
@@ -1135,9 +1151,8 @@ public sealed class TriQuadMesh
             double estTris = 0.0;
             if (nOldTris > 0)
             {
-                if (maxDist > 0)
+                if (maxDist > 0 && Float.IsFinite(maxDist))
                 {
-                    double invMax = 1.0 / (double)maxDist;
                     ReadOnlySpan<Point3f> pSpan = CollectionsMarshal.AsSpan(p);
                     for (nint i = 0; i < nOldTris; ++i)
                     {
@@ -1148,16 +1163,7 @@ public sealed class TriQuadMesh
                         Float d01 = dist.Evaluate(p0, p1);
                         Float d12 = dist.Evaluate(p1, p2);
                         Float d20 = dist.Evaluate(p2, p0);
-                        Float dMax = d01 > d12 ? (d01 > d20 ? d01 : d20) : (d12 > d20 ? d12 : d20);
-                        if (dMax >= maxDist)
-                        {
-                            double ratio = (double)dMax * invMax;
-                            estTris += ratio * ratio;
-                        }
-                        else
-                        {
-                            estTris += 1.0;
-                        }
+                        estTris += EstimateRefinedTriangles(d01, d12, d20, maxDist);
                     }
                 }
                 else
@@ -1252,10 +1258,7 @@ public sealed class TriQuadMesh
                         Point3f p0 = pBuf[(nint)v0], p1 = pBuf[(nint)v1], p2 = pBuf[(nint)v2];
                         Float d01 = dist.Evaluate(p0, p1), d12 = dist.Evaluate(p1, p2), d20 = dist.Evaluate(p2, p0);
 
-                        bool doneTri = depth >= MaxSubdivDepth || !(maxDist > 0) || IsInf(maxDist) ||
-                                       IsNaN(d01) || IsInf(d01) || IsNaN(d12) || IsInf(d12) ||
-                                       IsNaN(d20) || IsInf(d20) ||
-                                       (d01 < maxDist && d12 < maxDist && d20 < maxDist);
+                        bool doneTri = depth >= MaxSubdivDepth || !NeedsSplit(d01, d12, d20, maxDist);
                         int e0 = 0, e1 = 0, e2 = 0;
                         Point3f pMid = default;
                         if (!doneTri)

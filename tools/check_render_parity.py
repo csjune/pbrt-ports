@@ -172,6 +172,9 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             stage = f'{label} texel contrast'
                             if frame(exe, scene=case.contrast) == image:
                                 raise ValueError('Texture does not affect the output')
+                        elif case.name.startswith('photon-grid/'):
+                            stage = f'{label} SPPM direct light control'
+                            check(stage, frame(exe, scene=case.control), image)
                         elif case.control_seed is None:
                             control = 'assembly control' if case.name.startswith('assembly/') else 'independent BVH control'
                             stage = f'{label} {control}'

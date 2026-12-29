@@ -25,7 +25,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'integrator': 35, 'measured': 25, 'light': 42, 'image-light': 48,
+                'media': 112, 'integrator': 35, 'photon-grid': 9, 'measured': 25, 'light': 42, 'image-light': 48,
                 'texture': 145,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 30, 'filter': 15,
@@ -43,6 +43,18 @@ class CaseTests(unittest.TestCase):
                     self.assertTrue(c.seed_key)
                     self.assertNotEqual(c.control_seed, c.seeds[0])
                     self.assertEqual(c.text.split('Film ', 1)[-1], c.control.split('Film ', 1)[-1])
+                elif c.name.startswith('photon-grid/'):
+                    self.assertTrue(c.replay)
+                    self.assertEqual(c.seeds, (0, 7))
+                    if c.name.split('/')[-1] in ('sky', 'glossy'):
+                        self.assertFalse(c.control)
+                    else:
+                        self.assertIn('"integer maxdepth" 1 "float radius" 1', c.control)
+                        self.assertIn('"integer maxdepth" 6', c.text)
+                        if c.name.endswith('/outside'):
+                            self.assertEqual(c.size, (1, 1))
+                            self.assertIn('--disable-pixel-jitter', c.flags)
+                        self.assertEqual(c.text.split('WorldBegin')[1], c.control.split('WorldBegin')[1])
                 elif c.name.startswith('decode/'):
                     self.assertTrue(c.contrast and c.control)
                     self.assertIn('"float value" 0.375', c.control)
@@ -132,7 +144,7 @@ class CaseTests(unittest.TestCase):
         a, b = list(cases()), list(cases(True))
         different = [c.name for c, d in zip(a, b, strict=True) if c.text != d.text]
         self.assertTrue(different)
-        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')) for name in different))
+        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/', 'photon-grid/')) for name in different))
         for fp64, exponent in ((False, -130), (True, -1026)):
             case, = select(cases(fp64), ['slab/x/bvh/enter'])
             self.assertIn(str(2.0 ** exponent), case.text)
@@ -242,6 +254,18 @@ class OutputTests(unittest.TestCase):
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('Identical output', failure)
         run.side_effect = [a, a, b, b]
+        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+
+    @patch('check_render_parity.render')
+    def test_photon_grid_checks_shared_loss_of_camera_light(self, run):
+        case = Case('photon-grid/test', 'room', size=(1, 1), control='direct')
+        a, b = pixel(1), pixel(2)
+        run.side_effect = [a, a, b, b]
+        failures = compare(case, Path('v4'), Path('port'), 1)
+        self.assertEqual(len(failures), 2)
+        for msg, label in zip(failures, ('v4', 'candidate')):
+            self.assertIn(f'{label} SPPM direct light control', msg)
+        run.side_effect = [b, b, b, b]
         self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
 
     @patch('check_render_parity.render')

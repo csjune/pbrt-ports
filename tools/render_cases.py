@@ -543,6 +543,41 @@ def photon_paths():
                        ('--force-diffuse',), size, replay=True)
 
 
+def photon_grids(fp64):
+    def scene(radius, depth=6):
+        text = PHOTON_ROOM.format(photons=129, iterations=2, radius=radius)
+        return text.replace('"integer maxdepth" 6', f'"integer maxdepth" {depth}')
+
+    # A pass with no diffuse receiver must still write its camera contribution.
+    sky = scene(1).split('WorldBegin')[0] + 'WorldBegin\nLightSource "infinite" "rgb L" [0.9 0.8 0.7]\n'
+    glossy = scene(1).replace('Material "diffuse" "rgb reflectance" [0.6 0.65 0.7]',
+                              'Material "dielectric" "float roughness" 0.43')
+    yield Case('photon-grid/sky', sky, (0, 7), replay=True)
+    yield Case('photon-grid/glossy', glossy, (0, 7), replay=True)
+
+    # Depth one keeps the same camera samples and disables indirect deposits.
+    # No photon is close enough in the small cases. At large radii the flux
+    # divided by area is too small to affect any output channel.
+    direct = scene(1, depth=1)
+    for name, radius in (
+        ('resolution', '1e-10'),
+        ('square-underflow', '1e-180' if fp64 else '1e-26'),
+        ('flux-product', '1e153' if fp64 else '1e18'),
+        ('photon-area', '1e154' if fp64 else '1e19'),
+        ('square-overflow', '1e190' if fp64 else '1e20'),
+        ('diameter', '1.1e308' if fp64 else '2e38'),
+    ):
+        yield Case(f'photon-grid/{name}', scene(radius), (0, 7), replay=True, control=direct)
+
+    # A single receiver keeps grid resolution small. A distant photon can
+    # still have an unrepresentable cell index relative to this narrow box.
+    def single(text):
+        return text.replace('xresolution" 24', 'xresolution" 1').replace('yresolution" 16', 'yresolution" 1')
+
+    yield Case('photon-grid/outside', single(scene('1e-11')), (0, 7), ('--disable-pixel-jitter',),
+               size=(1, 1), replay=True, control=single(direct))
+
+
 def integrators():
     # Exercise each additional image-producing CPU integrator with illumination
     # it supports. Random walks cannot directly sample point lights.
@@ -1414,6 +1449,7 @@ def cases(fp64=False):
     yield from mixtures()
     yield from media()
     yield from integrators()
+    yield from photon_grids(fp64)
     yield from measured()
     yield from lights()
     yield from image_lights()

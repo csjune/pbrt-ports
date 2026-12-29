@@ -66,7 +66,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,619 cases, 2,078 seed comparisons and 369 four-thread replays
+The suite contains 1,628 cases, 2,096 seed comparisons and 387 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -81,6 +81,16 @@ the 64-photon block and 8,192-photon batch boundaries. The rough conductor,
 dielectric and coated diffuse fixtures also compare against a run without
 `--force-diffuse`. The dense 60×40 fixtures exercise retracing when a block
 would exceed its 4,096-deposit capacity.
+
+Nine `photon-grid/*` inputs cover empty sky and glossy passes, small grid
+cells, far-away photon coordinates and extreme search radii. Seven compare
+each renderer with its own depth-one result. The diffuse room keeps the
+same direct light at depth one. None of the sampled photons reach the tiny
+search radii, and the largest radii dilute their flux below output precision.
+These controls catch shared failures such as zeroing camera light when the
+squared radius underflows. Use the matching `--fp64` setting for a double
+build. Run this group with the integrator instrumented for undefined behavior
+to catch out-of-range cell conversions even when the saved pixels agree.
 
 The 48 `image-light/*` scenes isolate one emitter at a time. Each exercises
 scale and either total power or illuminance. Projectors, goniometric lights

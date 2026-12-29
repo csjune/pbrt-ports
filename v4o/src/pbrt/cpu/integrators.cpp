@@ -41,6 +41,7 @@
 #include <pbrt/util/string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -3489,6 +3490,25 @@ struct SPPMPixel {
         Phi_i += phi;
         ++m;
     }
+
+    bool InRadius(Point3f p) const {
+        Float r2 = Sqr(radius);
+        if (std::isnormal(r2))
+            return DistanceSquared(vp.p, p) <= r2;
+        Vector3f d = vp.p - p;
+        return std::hypot(d.x, d.y, d.z) <= radius;
+    }
+
+    RGB Radiance(int pass, uint64_t photons) const {
+        RGB direct = Ld / pass;
+        Float r2 = Sqr(radius), area = photons * Pi * r2;
+        if (std::isnormal(r2) && std::isfinite(area))
+            return direct + tau / area;
+        // A valid radius can square to zero or infinity. In particular, an
+        // empty photon sum must never turn the camera contribution into NaN.
+        return direct + tau / (photons * Pi * radius) / radius;
+    }
+
     RGB Phi_i;
     int64_t m = 0;
     RGB tau;
@@ -3506,9 +3526,17 @@ static bool ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3], Poin
     bool inBounds = true;
     Vector3f pg = bounds.Offset(p);
     for (int i = 0; i < 3; ++i) {
-        (*pi)[i] = (int)(gridRes[i] * pg[i]);
-        inBounds &= (*pi)[i] >= 0 && (*pi)[i] < gridRes[i];
-        (*pi)[i] = Clamp((*pi)[i], 0, gridRes[i] - 1);
+        // Test before converting. Distant photons can be far outside int
+        // range. Preserve truncation toward zero for offsets in (-1, 0).
+        Float cell = gridRes[i] * pg[i];
+        if (!(cell > -1)) {
+            (*pi)[i] = 0;
+            inBounds = false;
+        } else if (double(cell) >= gridRes[i]) {
+            (*pi)[i] = gridRes[i] - 1;
+            inBounds = false;
+        } else
+            (*pi)[i] = int(cell);
     }
     return inBounds;
 }
@@ -3584,8 +3612,7 @@ void SPPMIntegrator::Render() {
                     uint64_t np = (uint64_t)curIter * (uint64_t)photonsPerIteration;
                     for (Point2i pPixel : b) {
                         const SPPMPixel &pixel = pixels[pPixel];
-                        RGB rgb = pixel.Ld / curIter +
-                                  pixel.tau / (np * Pi * Sqr(pixel.radius));
+                        RGB rgb = pixel.Radiance(curIter, np);
                         for (int c = 0; c < 3; ++c)
                             displayValue[c][index] = rgb[c];
                         ++index;
@@ -3726,10 +3753,6 @@ void SPPMIntegrator::Render() {
             }
         });
         progress.Update();
-        // Create grid of all SPPM visible points
-        // Allocate grid for SPPM visible points
-        int hashSize = NextPrime(nPixels);
-        std::vector<std::atomic<SPPMPixelListNode *>> grid(hashSize);
 
         // Compute grid bounds for SPPM visible points
         Bounds3f gridBounds;
@@ -3742,16 +3765,33 @@ void SPPMIntegrator::Render() {
             maxRadius = std::max(maxRadius, pixel.radius);
         }
 
-        // Compute resolution of SPPM grid in each dimension
-        int gridRes[3];
-        Vector3f diag = gridBounds.Diagonal();
-        Float maxDiag = MaxComponentValue(diag);
-        int baseGridRes = int(maxDiag / maxRadius);
-        for (int i = 0; i < 3; ++i)
-            gridRes[i] = std::max<int>(baseGridRes * diag[i] / maxDiag, 1);
+        // A camera pass can see only emission or specular surfaces. Keep its
+        // radiance and pass number, but there is nowhere to deposit photons.
+        int hashSize = maxRadius > 0 ? NextPrime(nPixels) : 0;
+        std::vector<std::atomic<SPPMPixelListNode *>> grid(hashSize);
+        int gridRes[3] = {1, 1, 1};
+        if (hashSize) {
+            Vector3f diag = gridBounds.Diagonal();
+            Float maxDiag = MaxComponentValue(diag);
+            if (maxDiag > 0 && std::isfinite(maxDiag)) {
+                // Grid resolution affects lookup only. Even if a small radius
+                // needs more cells than int can index, keep the exact radius.
+                auto resolution = [](Float cells) {
+                    constexpr int limit = std::numeric_limits<int>::max();
+                    return double(cells) < limit ? std::max(1, int(cells)) : limit;
+                };
+                int baseGridRes = resolution(maxDiag / maxRadius);
+                for (int i = 0; i < 3; ++i) {
+                    Float scaled = baseGridRes * diag[i];
+                    gridRes[i] = resolution(std::isfinite(scaled)
+                                                ? scaled / maxDiag
+                                                : baseGridRes * (diag[i] / maxDiag));
+                }
+            }
+        }
 
         // Add visible points to SPPM grid
-        ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
+        auto insertVisiblePoints = [&](Bounds2i tileBounds) {
             ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
             for (Point2i pPixel : tileBounds) {
                 SPPMPixel &pixel = pixels[pPixel];
@@ -3784,7 +3824,9 @@ void SPPMIntegrator::Render() {
                                                     (1 + pMax.z - pMin.z);
                 }
             }
-        });
+        };
+        if (hashSize)
+            ParallelFor2D(pixelBounds, insertVisiblePoints);
 
         // Trace photons and accumulate contributions
         ThreadLocal<ScratchBuffer> photonShootScratchBuffers(
@@ -3871,8 +3913,7 @@ void SPPMIntegrator::Render() {
                                  node; node = node->next) {
                                 ++visiblePointsChecked;
                                 SPPMPixel &pixel = *node->pixel;
-                                if (DistanceSquared(pixel.vp.p, isect.p()) >
-                                    Sqr(pixel.radius))
+                                if (!pixel.InRadius(isect.p()))
                                     continue;
                                 // Update _pixel_ $\Phi$ and $m$ for nearby photon
                                 Vector3f wi = -photonRay.d;
@@ -3933,9 +3974,9 @@ void SPPMIntegrator::Render() {
             }
         };
 
-        if (!blocks) {
+        if (hashSize && !blocks) {
             tracePhotons(0, photonsPerIteration, nullptr);
-        } else {
+        } else if (hashSize) {
             auto traceBlock = [&](int64_t b, PhotonBlock *block) {
                 int64_t first = b * photonsPerBlock;
                 tracePhotons(first, std::min(first + photonsPerBlock,
@@ -3965,7 +4006,8 @@ void SPPMIntegrator::Render() {
         threadScratchBuffers.ForAll([](ScratchBuffer &buffer) { buffer.Reset(); });
 
         progress.Update();
-        photonPaths += photonsPerIteration;
+        if (hashSize)
+            photonPaths += photonsPerIteration;
 
         // Update pixel values from this pass's photons
         ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
@@ -3977,7 +4019,18 @@ void SPPMIntegrator::Render() {
                 Float rNew = p.radius * std::sqrt(nNew / (p.n + m));
 
                 // Update $\tau$ for pixel
-                p.tau = (p.tau + p.Phi_i) * Sqr(rNew) / Sqr(p.radius);
+                Float newArea = Sqr(rNew), oldArea = Sqr(p.radius);
+                RGB flux = p.tau + p.Phi_i;
+                // Preserve the usual operation order unless the area or the
+                // intermediate product would lose the flux.
+                if (std::isnormal(newArea) && std::isfinite(oldArea)) {
+                    for (int c = 0; c < 3; ++c) {
+                        Float scaled = flux[c] * newArea;
+                        p.tau[c] = std::isnormal(scaled) ? scaled / oldArea
+                                                         : flux[c] * Sqr(rNew / p.radius);
+                    }
+                } else
+                    p.tau = flux * Sqr(rNew / p.radius);
 
                 // Set remaining pixel values for next photon pass
                 p.n = nNew;
@@ -4000,7 +4053,7 @@ void SPPMIntegrator::Render() {
             ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
                 // Compute radiance _L_ for SPPM pixel _pPixel_
                 const SPPMPixel &pixel = pixels[pPixel];
-                RGB L = pixel.Ld / (iter + 1) + pixel.tau / (np * Pi * Sqr(pixel.radius));
+                RGB L = pixel.Radiance(iter + 1, np);
 
                 Point2i pImage = Point2i(pPixel - pixelBounds.pMin);
                 rgbImage.SetChannels(pImage, {L.r, L.g, L.b});
@@ -4019,7 +4072,7 @@ void SPPMIntegrator::Render() {
             if (getenv("SPPM_RADIUS")) {
                 Image rimg(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"Radius"});
-                Float minrad = 1e30f, maxrad = 0;
+                Float minrad = Infinity, maxrad = 0;
                 for (const SPPMPixel &p : pixels) {
                     minrad = std::min(minrad, p.radius);
                     maxrad = std::max(maxrad, p.radius);
@@ -4028,7 +4081,9 @@ void SPPMIntegrator::Render() {
                         iter + 1, progress.ElapsedSeconds(), minrad, maxrad);
                 for (Point2i pPixel : pixelBounds) {
                     const SPPMPixel &p = pixels[pPixel];
-                    Float v = 1.f - (p.radius - minrad) / (maxrad - minrad);
+                    Float v = minrad == maxrad
+                                  ? 1
+                                  : 1 - (p.radius - minrad) / (maxrad - minrad);
                     Point2i pImage = Point2i(pPixel - pixelBounds.pMin);
                     rimg.SetChannel(pImage, 0, v);
                 }

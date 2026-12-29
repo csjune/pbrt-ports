@@ -217,8 +217,10 @@ struct TriQuadMesh {
                                     while (true) {
                                         uint64_t cur =
                                             ns[idx].key.load(std::memory_order_relaxed);
+                                        // A lookup stops at the first empty slot. A spurious
+                                        // failure here would leave a hole before the key.
                                         if (cur == kEmpty &&
-                                            ns[idx].key.compare_exchange_weak(
+                                            ns[idx].key.compare_exchange_strong(
                                                 cur, k, std::memory_order_relaxed,
                                                 std::memory_order_relaxed)) {
                                             ns[idx].val = v;

@@ -125,11 +125,28 @@ TEST(TriQuadMesh, ParallelDisplacementKeepsFaceOrder) {
     };
     constexpr int count = 2304;
     TriQuadMesh patch = displace(1), many = displace(count);
+    // Growing the parallel edge map must preserve the old split points.
+    // Vertex numbers may differ, but adjacent faces must reuse the same index.
+    ASSERT_EQ(14u, patch.p.size());
+    ASSERT_EQ(17u * 3, patch.triIndices.size());
+    ASSERT_EQ(17u, patch.triFaceIndices.size());
+    ASSERT_EQ(patch.p.size(), patch.n.size());
+    ASSERT_EQ(patch.p.size(), patch.uv.size());
+    ASSERT_EQ(patch.p.size() * count, many.p.size());
     ASSERT_EQ(patch.triIndices.size() * count, many.triIndices.size());
     ASSERT_EQ(many.triIndices.size(), 3 * many.triFaceIndices.size());
+    ASSERT_EQ(many.p.size(), many.n.size());
+    ASSERT_EQ(many.p.size(), many.uv.size());
+    std::vector<int> remap(many.p.size(), -1);
     for (size_t i = 0; i < many.triIndices.size(); ++i) {
         size_t copy = i / patch.triIndices.size(), k = i % patch.triIndices.size();
         int a = patch.triIndices[k], b = many.triIndices[i];
+        ASSERT_LT(size_t(a), patch.p.size());
+        ASSERT_LT(size_t(b), many.p.size());
+        int &index = remap[copy * patch.p.size() + a];
+        if (index == -1)
+            index = b;
+        ASSERT_EQ(index, b);
         ASSERT_EQ(many.triFaceIndices[i / 3], int(2 * copy) + patch.triFaceIndices[k / 3]);
         ASSERT_EQ(many.p[b], patch.p[a]);
         ASSERT_EQ(many.n[b], patch.n[a]);

@@ -1,50 +1,80 @@
-# pbrt-cs (C# / .NET 11 Port)
+# pbrt-cs
 
-An aggressively optimized C# (.NET 11 / C# 15) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and companion CLI tools, optimized for .NET 11 SIMD/JIT.
+The C# port targets .NET 11 and C# 15. It implements the conventional CPU
+renderer, the tiled CPU wavefront renderer and the companion command-line
+tools. The pinned [pbrt-v4 fork](../v4) defines the reference behavior.
 
-## Key Optimizations
+## Rendering and precision
 
-- **8-Wide MBVH8 & SoA `Tri8Block` / `HotCurve` (`Pbrt/Accelerators/`)**:
-  - Collapses the SAH BVH into 8-wide **MBVH8** nodes with AVX2 `Vector256<float>` 8-wide slab tests, front-to-back `tMin`-pruned traversal, and `HotInstance` TLAS→BLAS dispatch.
-  - Packs triangle leaves into SoA **`Tri8Block`** batches (AVX2 watertight Woop-Benthin-Wald intersection with deferred `SurfaceInteraction` and any-hit `IntersectP`), plus compact SoA **`HotCurve`** Bezier leaves and native parallel displacement (`Displace`).
-- **SIMD Spectral Math, Shading & Sampling (`Pbrt/Util/`, `Pbrt/BxDFs/`, `Pbrt/Media/`)**:
-  - `Vector128<float>` `SampledSpectrum` / `SampledWavelengths` / `RGBSigmoidPolynomial` / `PixelSensor` interleaved LUTs, hardware `Half` conversion, zero-allocation `InlineBxDF` struct dispatch, precomputed `HairBxDF` constants, and `TrowbridgeReitz` algebraic simplification.
-  - Zero-allocation `NanoVDB` `ReadAccessor` + achromatic register-DDA ratio tracking, lock-free thread-local scratch & `Ptex` LRU cache, and fast `MIPMap::EWA` / `ImageInfiniteLight` packed texels.
-- **L2-Resident CPU Tiled `--wavefront` & AVX2 `FLIP` (`Pbrt/Wavefront/`, `Pbrt.ImgTool/`)**:
-  - Runs offline CPU `--wavefront` in 8×8 L2-resident tiles with zero global queue barriers and fixes participating-media boundary depth accounting.
-  - Separable 1D+1D AVX2 FMA `FLIP` in `Pbrt.ImgTool`, plus zero-allocation `Span<byte>` lexer / binary PLY / `utf8` array parsing in scene loading.
+- The FP32 AVX2 accelerator packs triangle, curve, quad and instance leaves
+  into an eight-wide BVH. Its child ordering follows the binary tree, including
+  when two surfaces have the same hit distance. Scalar and FP64 traversal
+  use the same hit and shadow-ray rules.
+- The renderer evaluates CPU transcendental functions in
+  [managed code](src/Pbrt/Util/CpuMath) using the shared
+  [coefficient tables](../data/math/cpu). Square root and fused multiply-add
+  use .NET intrinsics. Run `python3 cs/tools/gen-cpu-math.py --check`
+  from the repository root to check the generated tables.
+- Spectral samples use four lanes. The sensor divides each sample by its
+  wavelength density and sums in wavelength order. A terminated wavelength
+  contributes zero and does not limit other wavelengths in a spectral film.
+- `--wavefront` runs the CPU integrator in 8×8 tiles. Rays crossing a medium
+  interface retain the incident shutter time.
 
-## Build & Test
+## Build and test
 
-Tested across Linux (`x64`, `arm64`), Windows (`x64`, `arm64`), and macOS (`arm64`). All x86 SIMD paths (`Avx2`/`Fma`/`Sse`/`Sse2`/`Ssse3`/`Sse41`) and Linux `/proc` probes are runtime-guarded, falling back cleanly on ARM64, Windows, and macOS.
+Run these commands in `cs/`. The configurations use separate output directories.
 
 ```sh
-# Float = float (default): 605 passed, 0 failed, 0 skipped
-dotnet build Pbrt.sln -c Release
 dotnet test Pbrt.sln -c Release
-
-# Float = double (PBRT_FLOAT_AS_DOUBLE): 535 passed, 0 failed, 15 skipped
-dotnet build Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 ```
 
-Default builds embed the canonical shared 64³ RGB-to-spectrum tables from [`data/rgbspectrum/`](../data/rgbspectrum/README.md) (bit-exact with upstream `v4` `5345b61`). Pass `-p:PbrtRegenerateRgbTables=true` to regenerate them via `Pbrt.Rgb2SpecOpt`.
+Both configurations run the 165 analytic scene combinations in
+[AnalyticTestScenes.cs](tests/Pbrt.Tests/AnalyticTestScenes.cs).
+The FP64 suite uses precision-specific references for the former double-mode
+skips. Some cases exercise a single format or the FP32 accelerator.
 
-### FP64 Skipped Tests (15)
+Default builds embed the four 64³ RGB-to-spectrum tables from
+[data/rgbspectrum](../data/rgbspectrum/README.md).
+Set `-p:PbrtRegenerateRgbTables=true` to regenerate them with the standalone
+fitter. Its tests compare the complete 16³ tables for all four color spaces.
 
-All 15 skips under `PbrtFloatAsDouble=true` reflect upstream `pbrt-v4` double-mode test assumptions (0 `cs` port bugs):
+## Compare CPU renderers
 
-| Category | Count | Tests | Reason |
-|---|---:|---|---|
-| `DoubleMode.NeedsHigherPrecision` | 3 | `MathTests.DifferenceOfProducts`, `SumOfProducts`, `InnerProduct` | Tests compare `Float` against `double`; no higher precision is available when `Float == double`. |
-| `DoubleMode.PbrtFails` (Interval casts) | 5 | `IntervalTests.{Add,Sub,Mul,Div,FMA}` | Upstream reference expressions cast results to `(float)`. |
-| `DoubleMode.PbrtFails` (FP32 tolerances) | 2 | `PiecewiseConstant1DTests.Range`, `SamplingTests.Bilinear` | Upstream FP32 literals and tolerances in test expectations. |
-| `DoubleMode.PbrtFails` (Upstream seeds/ref) | 3 | `VectorTests.AngleBetween`, `SphericalTriangleAreaTests.RandomSampling`, `LightSamplersTests.BVHLightSampling_PointVaryPower` | `double` reference precision / fixed upstream seed (`53251`). |
-| `DoubleMode.PbrtFails` (Storage/roundtrip) | 2 | `ImageTests.ExrMetadata`, `FloatingPointTests.AtomicFloat` | 32-bit EXR `M44f` header precision and `float`↔`double` roundtrip exact equality. |
+Linux CI compares the C# renderer with a standalone `cpp` renderer of the
+same precision. Other jobs compare `cpp` with `v4o` and `v4o` with `v4`.
+To check against the pinned fork directly, run the following from the repository
+root after building both implementations.
 
-## SPPM Determinism & Spectral Film
+```sh
+renderer=cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd
+reference=v4/build/pbrt
+python3 tools/check_cli_flags.py --port cs "$renderer"
+python3 tools/check_camera_cli.py "$renderer" --reference "$reference"
+python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
+python3 tools/check_path_parity.py "$renderer" "$reference" --exact --compare-mix --compare-functions --spp 32 --seeds 2
+python3 tools/check_render_parity.py "$renderer" --reference "$reference" --jobs 4
+```
 
-`SPPMIntegrator.Render()` uses deterministic chunked deposit replay (64 photons/block, 128 blocks/batch, 4,096 deposits/block, overflow re-trace) so multi-threaded FP32 photon accumulation matches single-threaded output (`tools/check_sppm.py`). Combining SPPM with `Film "spectral"` is rejected before rendering with exit code 1 (`tools/check_film_cli.py`). `MLTIntegrator.Render()` guards bootstrap table size against 32-bit overflow (`tools/check_transport_cli.py`).
+For FP64, use `bin-double` and `v4/build-double` and pass `--fp64` to
+`check_cli_flags.py` and `check_render_parity.py`.
+See the [shared regression guide](../docs/V4_PARITY_TESTS.md).
+
+## Camera and integrator behavior
+
+Perspective, orthographic, spherical and realistic cameras support reverse
+sampling for bidirectional path tracing, light tracing and Metropolis light
+transport. MLT requires positive `chains`, `bootstrapsamples` and
+`mutationsperpixel`, and nonnegative `maxdepth`. The loader reports invalid
+values with the scene location.
+
+SPPM requires a positive `radius` and rejects spectral film. Its spatial hash
+checks the full cell coordinates so a collision cannot deposit one photon
+bounce multiple times at the same visible point. Separate bounces still
+contribute. The renderer replays deposits in photon order in batches of 128
+blocks of 64 photons. When a block exceeds 4,096 deposits, it retraces that
+block in order.
 
 ## Render-time mesh compaction
 
@@ -56,8 +86,8 @@ In the FP32 AVX2/FMA scene builder,
 the CPU MBVH8 keeps a position-free view of each eligible triangle batch and
 reads the exact three vertices from the winning opaque or alpha-tested lane.
 Area-light and mixed-leaf batches keep their positions. The original mesh is
-never mutated: the GC can reclaim its position array only after the build cache
-and all other owners let go. Double-precision and scalar builds are unchanged.
+kept intact. The GC can reclaim its positions after the build cache and all
+other owners release them.
 
 ## License
 

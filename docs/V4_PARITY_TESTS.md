@@ -48,6 +48,10 @@ for port in v4 v4o cpp; do
 done
 ```
 
+The [C# implementation](../cs/src/Pbrt/Util/CpuMath) uses the same coefficient tables.
+Run `python3 cs/tools/gen-cpu-math.py --check` to detect stale C# constants.
+[MPFR digests](../cs/tests/Pbrt.Tests/Util/LibmTests.cs) check reproducible scalar results.
+
 Repeat with `build-double` for FP64. The [shared fixtures](../data/math/cpu/cpu_math_tests.inc)
 use MPFR-rounded values and exact checks for ties, subnormals, signed zeros,
 large angles and integer bounds. The accumulated transmittance test allows
@@ -57,7 +61,7 @@ before narrowing wavelengths to integer indices.
 
 The FP32 3D checkerboard test places a wall on a cell boundary. The last
 bit of a camera ray can select a different cell. The transport check uses
-the shared CPU result by default. For c, cs, ll, zig and minst, pass
+the shared CPU result by default. For c, ll, zig and minst, pass
 `--legacy-math` to `tools/check_transport_cli.py`. Both modes check the
 same inside-cell colors and require exact camera translation invariance.
 
@@ -105,12 +109,13 @@ compare each executable's single-thread output against its four-thread output.
 The v4o CI job runs the complete comparison against the pinned v4 fork in
 both precisions. The [Linux cpp job](../cpp/README.md#linux-x64-ci-checks)
 uses the matching v4o renderer for the same scenes, camera checks, strict
-CLI controls and exact two-seed path comparisons. Even for
+CLI controls and exact two-seed path comparisons. The [C# job](../cs/README.md#compare-cpu-renderers)
+uses the standalone cpp renderer in the matching precision. Even for
 identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,663 cases, 2,140 seed comparisons and 417 four-thread replays
+The suite contains 1,683 cases, 2,178 seed comparisons and 431 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -159,6 +164,7 @@ still count toward the filter weight. A point light and diffuse receiver
 exercise the two strategies at depth one. Their weighted images must sum
 to the main image with the same crop, reconstruction filter and RGB space.
 
+C# uses the same default portal, MLT and reverse-camera checks as the pinned fork.
 For ports still using the previous MLT normalization, `--legacy-mlt` selects
 the old fixed values in [the portal check](../tools/check_portal_bdpt.py).
 Direct comparisons with the v4 fork continue to report any RGB differences.
@@ -191,8 +197,8 @@ output image for zero, negative zero and negative radii. It compares a pixel
 in the full image with a one-pixel crop at the same explicit photon budget.
 Hash collisions must leave its RGB unchanged. A second scene uses two mirrors to check that
 two separate bounces of one photon both contribute. Run the default check
-on v4, v4o and cpp. The `--legacy-grid` option preserves the previous single-port
-regression values for C, C#, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
+on v4, v4o, cpp and C#. The `--legacy-grid` option preserves the previous single-port
+regression values for C, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
 Direct comparisons against the pinned v4 still report the resulting SPPM
 differences, including in the optional six-port workflow.
 
@@ -207,7 +213,9 @@ with RGB or grayscale maps, textured area lights, skies and portals run
 through path tracing, CPU wavefront, BDPT and light tracing. The sky inputs
 cover floating-point PFM, sRGB PNG and linear QOI maps. Decoding either
 8-bit format can produce values that need more than 24 significant bits
-when sampling radiance and integrating power in FP64.
+when sampling radiance and integrating power in FP64. Area-light power
+normalization accumulates each channel in order. A per-texel sum can
+round differently even with identical decoded pixels.
 
 The 25 `measured/*` scenes use five generated tensor files. They cover
 singleton axes, widely spaced and nearly uniform angular knots, different

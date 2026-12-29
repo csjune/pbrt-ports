@@ -121,7 +121,7 @@ that port with the pinned v4 fork.
 | [Camera comparison](../tools/check_camera_cli.py) | 53 frames, including lens projection, filter borders, crops and MLT budgets |
 | [Strict CLI comparison](../tools/check_parity_cli.py) | 104 controls and standalone checks plus 157 exact RGB comparisons |
 | [Path comparison](../tools/check_path_parity.py) | Exact RGB for each seed, mixed materials, repeatability and function-integrator error curves |
-| [Render comparison](../tools/check_render_parity.py) | 1,663 generated cases, including motion, textures, media and photon grids |
+| [Render comparison](../tools/check_render_parity.py) | 1,683 generated cases, including motion, textures, media and photon grids |
 
 To repeat the comparisons from the repository root, build both renderers
 with matching precision and CPU targets. This Bash loop uses the standard

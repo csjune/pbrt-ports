@@ -1593,7 +1593,9 @@ struct PiecewiseLinear2DParam2 {
     float weight[4];
 };
 
-template <size_t Dimension = 0>
+// Stored samples and CDFs are floats. A spectral table can retain the
+// interpolated Float value without changing the rounding of density lookups.
+template <size_t Dimension = 0, typename Evaluation = float>
 class PiecewiseLinear2D {
   private:
     using FloatStorage = pstd::vector<float>;
@@ -1738,25 +1740,8 @@ class PiecewiseLinear2D {
     template <size_t D = Dimension, std::enable_if_t<(D >= 2), int> = 0>
     PBRT_CPU_GPU PiecewiseLinear2DParam2 LookupParams2(Float p0, Float p1) const {
         PiecewiseLinear2DParam2 res;
-        Float pvals[2] = {p0, p1};
-        for (size_t dim = 0; dim < 2; ++dim) {
-            if (m_param_size[dim] == 1) {
-                res.idx[dim] = 0;
-                res.weight[2 * dim] = 1.f;
-                res.weight[2 * dim + 1] = 0.f;
-                continue;
-            }
-            uint32_t param_index = (uint32_t)FindIntervalBranchless(
-                m_param_size[dim], [&](size_t idx) {
-                    return m_param_values[dim].data()[idx] <= pvals[dim];
-                });
-            float v0 = m_param_values[dim][param_index],
-                  v1 = m_param_values[dim][param_index + 1];
-            float w1 = Clamp((pvals[dim] - v0) / (v1 - v0), 0.f, 1.f);
-            res.idx[dim] = param_index;
-            res.weight[2 * dim + 1] = w1;
-            res.weight[2 * dim] = 1.f - w1;
-        }
+        res.idx[0] = LookupParameter(0, p0, res.weight);
+        res.idx[1] = LookupParameter(1, p1, res.weight + 2);
         return res;
     }
 
@@ -1776,26 +1761,7 @@ class PiecewiseLinear2D {
 
         /* Look up parameter-related indices and weights (if Dimension != 0) */
         float param_weight[2 * ArraySize];
-        uint32_t slice_offset = 0u;
-        for (size_t dim = 0; dim < Dimension; ++dim) {
-            if (m_param_size[dim] == 1) {
-                param_weight[2 * dim] = 1.f;
-                param_weight[2 * dim + 1] = 0.f;
-                continue;
-            }
-
-            uint32_t param_index = (uint32_t)FindIntervalBranchless(
-                m_param_size[dim], [&](size_t idx) {
-                    return m_param_values[dim].data()[idx] <= param[dim];
-                });
-
-            Float p0 = m_param_values[dim][param_index],
-                  p1 = m_param_values[dim][param_index + 1];
-
-            param_weight[2 * dim + 1] = Clamp((param[dim] - p0) / (p1 - p0), 0, 1);
-            param_weight[2 * dim] = 1.f - param_weight[2 * dim + 1];
-            slice_offset += m_param_strides[dim] * param_index;
-        }
+        uint32_t slice_offset = LookupParameters(param, param_weight);
 
         return SampleImpl(sample, slice_offset, param_weight);
     }
@@ -1819,25 +1785,7 @@ class PiecewiseLinear2D {
 
         /* Look up parameter-related indices and weights (if Dimension != 0) */
         float param_weight[2 * ArraySize];
-        uint32_t slice_offset = 0u;
-        for (size_t dim = 0; dim < Dimension; ++dim) {
-            if (m_param_size[dim] == 1) {
-                param_weight[2 * dim] = 1.f;
-                param_weight[2 * dim + 1] = 0.f;
-                continue;
-            }
-
-            uint32_t param_index = (uint32_t)FindIntervalBranchless(
-                m_param_size[dim],
-                [&](size_t idx) { return m_param_values[dim][idx] <= param[dim]; });
-
-            float p0 = m_param_values[dim][param_index],
-                  p1 = m_param_values[dim][param_index + 1];
-
-            param_weight[2 * dim + 1] = Clamp((param[dim] - p0) / (p1 - p0), 0.f, 1.f);
-            param_weight[2 * dim] = 1.f - param_weight[2 * dim + 1];
-            slice_offset += m_param_strides[dim] * param_index;
-        }
+        uint32_t slice_offset = LookupParameters(param, param_weight);
 
         return InvertImpl(sample, slice_offset, param_weight);
     }
@@ -1855,7 +1803,7 @@ class PiecewiseLinear2D {
      * parameterized by \c param if applicable.
      */
     template <typename... Ts>
-    PBRT_CPU_GPU float Evaluate(Point2f pos, Ts... params) const {
+    PBRT_CPU_GPU Evaluation Evaluate(Point2f pos, Ts... params) const {
         static_assert((std::is_arithmetic_v<Ts> && ...),
                       "Additional parameters must be numeric values");
         static_assert(sizeof...(Ts) == Dimension,
@@ -1864,35 +1812,14 @@ class PiecewiseLinear2D {
 
         /* Look up parameter-related indices and weights (if Dimension != 0) */
         float param_weight[2 * ArraySize];
-        uint32_t slice_offset = 0u;
-
-        if constexpr (Dimension > 0) {
-            for (size_t dim = 0; dim < Dimension; ++dim) {
-                if (m_param_size[dim] == 1) {
-                    param_weight[2 * dim] = 1.f;
-                    param_weight[2 * dim + 1] = 0.f;
-                    continue;
-                }
-
-                uint32_t param_index = (uint32_t)FindIntervalBranchless(
-                    m_param_size[dim],
-                    [&](size_t idx) { return m_param_values[dim][idx] <= param[dim]; });
-
-                float p0 = m_param_values[dim][param_index],
-                      p1 = m_param_values[dim][param_index + 1];
-
-                param_weight[2 * dim + 1] = Clamp((param[dim] - p0) / (p1 - p0), 0.f, 1.f);
-                param_weight[2 * dim] = 1.f - param_weight[2 * dim + 1];
-                slice_offset += m_param_strides[dim] * param_index;
-            }
-        }
+        uint32_t slice_offset = LookupParameters(param, param_weight);
 
         return EvaluateImpl(pos, slice_offset, param_weight);
     }
 
     template <size_t D = Dimension, std::enable_if_t<D == 2, int> = 0>
-    PBRT_CPU_GPU float EvaluateWithParams(Point2f pos,
-                                          const PiecewiseLinear2DParam2 &p) const {
+    PBRT_CPU_GPU Evaluation EvaluateWithParams(
+        Point2f pos, const PiecewiseLinear2DParam2 &p) const {
         uint32_t slice_offset =
             m_param_strides[0] * p.idx[0] + m_param_strides[1] * p.idx[1];
         return EvaluateImpl(pos, slice_offset, p.weight);
@@ -1933,9 +1860,8 @@ class PiecewiseLinear2D {
                 lam_index = (uint32_t)FindIntervalSortedFloatLE(
                     lamVals, size_t(lamSize), lam, 0,
                     lamSize > 1 ? size_t(lamSize - 2) : 0);
-                float p0 = lamVals[lam_index], p1 = lamVals[lam_index + 1];
-                param_weight[5] = Clamp((lam - p0) / (p1 - p0), 0.f, 1.f);
-                param_weight[4] = 1.f - param_weight[5];
+                ParameterWeights(lam, lamVals[lam_index], lamVals[lam_index + 1],
+                                 param_weight + 4);
             }
             uint32_t index = baseIndex + lam_index * lamStride;
 #if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__FMA__)
@@ -1975,6 +1901,37 @@ class PiecewiseLinear2D {
     }
 
   private:
+    // Use the same weights for sampling, inversion and evaluation. Subtract
+    // the knots in Float before rounding the weight to the table precision.
+    PBRT_CPU_GPU static void ParameterWeights(Float x, Float lo, Float hi, float *w) {
+        w[1] = Clamp((x - lo) / (hi - lo), 0.f, 1.f);
+        w[0] = 1.f - w[1];
+    }
+
+    PBRT_CPU_GPU uint32_t LookupParameter(size_t dim, Float x, float *w) const {
+        if (m_param_size[dim] == 1) {
+            w[0] = 1.f;
+            w[1] = 0.f;
+            return 0;
+        }
+        const float *values = m_param_values[dim].data();
+        auto before = [&](size_t j) { return values[j] <= x; };
+        uint32_t i = FindIntervalBranchless(m_param_size[dim], before);
+        ParameterWeights(x, values[i], values[i + 1], w);
+        return i;
+    }
+
+    PBRT_CPU_GPU uint32_t LookupParameters(const pstd::array<Float, Dimension> &param,
+                                           float *weights) const {
+        uint32_t slice = 0;
+        if constexpr (Dimension > 0) {
+            for (size_t dim = 0; dim < Dimension; ++dim)
+                slice += m_param_strides[dim] *
+                         LookupParameter(dim, param[dim], weights + 2 * dim);
+        }
+        return slice;
+    }
+
     PBRT_CPU_GPU PLSample SampleImpl(Point2f sample, uint32_t slice_offset,
                                      const float *param_weight) const {
         /* Avoid degeneracies at the extrema */
@@ -2111,8 +2068,8 @@ class PiecewiseLinear2D {
         return {sample, pdf * HProd(m_inv_patch_size)};
     }
 
-    PBRT_CPU_GPU float EvaluateImpl(Point2f pos, uint32_t slice_offset,
-                                    const float *param_weight) const {
+    PBRT_CPU_GPU Evaluation EvaluateImpl(Point2f pos, uint32_t slice_offset,
+                                         const float *param_weight) const {
         /* Compute linear interpolation weights */
         pos.x *= m_inv_patch_size.x;
         pos.y *= m_inv_patch_size.y;

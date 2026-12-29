@@ -24,6 +24,42 @@
 
 using namespace pbrt;
 
+TEST(PiecewiseLinear2D, MeasuredSpectrumPrecision) {
+    // The midpoint between adjacent floats is representable in a double.
+    // Exercise single-entry angular axes and clamped wavelength endpoints.
+    const float phi[] = {0}, theta[] = {0}, lambda[] = {400, 600};
+    constexpr float lo = 0.5f, hi = 0x1.000002p-1f;
+    const float data[] = {lo, lo, lo, lo, hi, hi, hi, hi};
+    PiecewiseLinear2D<3, Float> table({}, data, 2, 2, {{1, 1, 2}},
+                                      {{phi, theta, lambda}}, false, false);
+    const Float mid = (Float(lo) + Float(hi)) * Float(0.5);
+    const pstd::array<Float, 4> wavelengths = {380, 500, 600, 830};
+    const Float expected[] = {lo, mid, hi, hi};
+    Point2f p(0.25, 0.75);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(expected[i], table.Evaluate(p, Float(0), Float(0), wavelengths[i]));
+    auto batch = table.Evaluate4(p, Float(0), Float(0), wavelengths);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(expected[i], batch[i]);
+}
+
+TEST(PiecewiseLinear2D, MeasuredAngularWeights) {
+    // Rounding the width to float before division changes this midpoint
+    // from 0.5 to the preceding float in a double build.
+    const float phi[] = {0}, theta[] = {0.2f, 0.8f}, lambda[] = {500};
+    const float data[] = {0, 0, 0, 0, 1, 1, 1, 1};
+    PiecewiseLinear2D<3, Float> table({}, data, 2, 2, {{1, 2, 1}},
+                                      {{phi, theta, lambda}}, false, false);
+    Point2f p(0.25, 0.75);
+    EXPECT_EQ(0.5, table.Evaluate(p, Float(0), Float(0.5), Float(500)));
+    const pstd::array<Float, 4> wavelengths = {360, 500, 640, 830};
+    auto params = table.LookupParams2(0, 0.5);
+    EXPECT_EQ(0.5, params.weight[3]);
+    auto batch = table.Evaluate4(p, params, wavelengths);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(0.5, batch[i]);
+}
+
 TEST(SampleDiscrete, Basics) {
     Float pdf;
 

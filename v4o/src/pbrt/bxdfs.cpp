@@ -756,7 +756,7 @@ std::string Tensor::ToString() const {
 struct MeasuredBxDFData {
     // MeasuredBxDFData Public Members
     pstd::vector<float> wavelengths;
-    PiecewiseLinear2D<3> spectra;
+    PiecewiseLinear2D<3, Float> spectra;
     PiecewiseLinear2D<0> ndf;
     PiecewiseLinear2D<2> vndf;
     PiecewiseLinear2D<0> sigma;
@@ -867,7 +867,7 @@ MeasuredBxDFData *MeasuredBxDFData::Create(const std::string &filename, Allocato
         brdf->wavelengths[i] = ((const float *)wavelengths.data.get())[i];
 
     /* Construct spectral interpolant */
-    brdf->spectra = PiecewiseLinear2D<3>(
+    brdf->spectra = PiecewiseLinear2D<3, Float>(
         alloc, (float *)spectra.data.get(), spectra.shape[4], spectra.shape[3],
         {{(int)phi_i.shape[0], (int)theta_i.shape[0], (int)wavelengths.shape[0]}},
         {{(const float *)phi_i.data.get(), (const float *)theta_i.data.get(),

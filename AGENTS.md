@@ -14,6 +14,7 @@ Keep every PBRT implementation module in `minst/` in Minst source (`.ms`). Only 
 
 ## Scope of accuracy renders
 
+- Run validation renders in a cloud session whenever possible. Use local rendering only for cases the cloud session cannot run, and record the reason. Keep private inputs and credentials on the local machine. A benchmark explicitly comparing local and cloud hardware needs a run on each.
 - Reserve temperature and system load checks for performance benchmarks. Do not pause or throttle accuracy renders, builds or functional tests based on temperature or background CPU load.
 - For each implementation, review all changes since its last verified baseline, including shared code, build flags and dependencies. Render only changed implementations and, for each one, only scenes that can exercise the affected paths. Include all scenes that could be affected if a change is broad. Skip rendering for documentation-only changes.
 - Reuse verified results for unchanged pairs, including `v4/` references, when the relevant code, scene assets, precision, seed, SPP and other render settings still match. Generate missing or invalid references only for the selected comparisons. Keep applicable repeat and seed checks.

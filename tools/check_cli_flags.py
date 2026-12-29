@@ -389,6 +389,13 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         _, _, vm = read_pfm(out_m)
         _, _, vfd = read_pfm(out_fd)
         assert vm != vfd, '--force-diffuse did not change mirror conductor render'
+        if port == 'v4o':
+            out_fd.unlink()
+            result = run(['--quiet', '--nthreads', '1', '--wavefront', '--force-diffuse',
+                          '--outfile', str(out_fd), str(mir)], check=False)
+            assert result.returncode == 1, result
+            assert 'wavefront' in result.stderr and '--force-diffuse' in result.stderr
+            assert not out_fd.exists(), 'Rejected wavefront flags produced an image'
 
         # Unknown flag must fail
         p_unk = run(['--nonexistent-flag-xyz', str(small)], check=False)
@@ -405,10 +412,10 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port == 'minst':
+        if port in ('minst', 'v4o'):
             check_render_coord_sys(run, root, fp64)
 
-        if port in ('c', 'zig', 'cpp', 'v4o'):
+        if port in ('c', 'zig', 'cpp'):
             # --render-coord-sys valid and invalid
             for rcs in ('camera', 'cameraworld', 'world'):
                 run(['--quiet', '--render-coord-sys', rcs, '--outfile', str(out), str(small)])

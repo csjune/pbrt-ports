@@ -129,6 +129,8 @@ def main():
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []
         if name == 'sppm':
             flags = ['--legacy-grid']
+        elif name == 'portal_bdpt':
+            flags.append('--legacy-mlt')
         subprocess.run([sys.executable, TOOLS / f'check_{name}.py', *flags, renderer], check=True)
     subprocess.run([sys.executable, TOOLS.parent / 'll/tests/check_film.py', renderer], check=True)
     print(f'All Minst CLI checks passed for {args.build}')

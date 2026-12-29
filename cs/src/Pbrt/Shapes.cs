@@ -209,12 +209,7 @@ public abstract class Shape
 
                 int origTriCount = plyMesh.triIndices.Count / 3;
                 var (dispP, dispN, dispUV, dispTris, dispFaceIndices) = plyMesh.DisplaceToArrays(
-                    (v0, v1) =>
-                    {
-                        v0 = renderFromObject.Apply(v0);
-                        v1 = renderFromObject.Apply(v1);
-                        return Distance(v0, v1);
-                    },
+                    (v0, v1) => TriQuadMesh.RenderSpaceEdgeLength(renderFromObject, v0, v1),
                     edgeLength,
                     (p, n, uv, nVertices) =>
                     {
@@ -360,12 +355,7 @@ public abstract class Shape
 
                 int origTriCount = plyMesh.triIndices.Count / 3;
                 var (dispP, dispN, dispUV, dispTris, dispFaceIndices) = plyMesh.DisplaceToArrays(
-                    (v0, v1) =>
-                    {
-                        v0 = renderFromObject.Apply(v0);
-                        v1 = renderFromObject.Apply(v1);
-                        return Distance(v0, v1);
-                    },
+                    (v0, v1) => TriQuadMesh.RenderSpaceEdgeLength(renderFromObject, v0, v1),
                     edgeLength,
                     (p, n, uv, nVertices) =>
                     {

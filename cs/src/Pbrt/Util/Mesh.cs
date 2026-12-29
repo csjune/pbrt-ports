@@ -838,12 +838,26 @@ public sealed class TriQuadMesh
         Float Evaluate(Point3f a, Point3f b);
     }
 
+    // Transform both endpoints before subtraction to preserve rounding
+    // at the split threshold. Scale only extreme lengths as in v4o.
+    internal static Float RenderSpaceEdgeLength(Transform renderFromObject, Point3f a, Point3f b)
+    {
+        Vector3f d = renderFromObject.Apply(b) - renderFromObject.Apply(a);
+        Float m = MaxComponentValue(Abs(d));
+        if (m == 0 || !Float.IsFinite(m))
+            return m;
+#if PBRT_FLOAT_AS_DOUBLE
+        const Float lo = 1e-150, hi = 1e150;
+#else
+        const Float lo = 1e-18f, hi = 1e18f;
+#endif
+        return (m >= lo && m <= hi) ? Length(d) : m * Length(d / m);
+    }
+
     private readonly struct RenderSpaceDistance(Transform transform) : IEdgeDistance
     {
-        // Use rounded endpoints and the same length test as v4. Transforming
-        // a difference or comparing squared lengths can change the split.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Float Evaluate(Point3f a, Point3f b) => Distance(transform.Apply(a), transform.Apply(b));
+        public Float Evaluate(Point3f a, Point3f b) => RenderSpaceEdgeLength(transform, a, b);
     }
 
     private readonly struct CustomDistance(Func<Point3f, Point3f, Float> distance) : IEdgeDistance

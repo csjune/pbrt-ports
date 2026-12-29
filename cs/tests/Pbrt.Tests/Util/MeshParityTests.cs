@@ -51,6 +51,80 @@ public class MeshParityTests
     }
 
     [Fact]
+    public void DisplaceExtremeEdgeLengthGuards()
+    {
+        // Scale the edge limit with the geometry. The triangle must split
+        // exactly as it does at unit scale even when a squared edge is 0 or ∞.
+        TriQuadMesh triangle = new()
+        {
+            p = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+            uv = [new(0, 0), new(1, 0), new(0, 1)],
+            triIndices = [0, 1, 2]
+        };
+        var unit = triangle.RefineToArrays(new Transform(), 1);
+        Assert.Equal(6, unit.p.Length);
+        Assert.Equal(12, unit.triIndices.Length);
+        int power = sizeof(Float) == 4 ? 80 : 560;
+        foreach (int exponent in new[] { -power, power })
+        {
+            Float scale = (Float)Math.ScaleB(1, exponent);
+            Transform t = Scale(scale, scale, scale);
+            var d = triangle.RefineToArrays(t, scale);
+            Assert.Equal(unit.triIndices, d.triIndices);
+            Assert.Equal(unit.p, d.p);
+            Assert.Equal(unit.uv, d.uv);
+            Assert.Equal(unit.n, d.n);
+            for (int i = 0; i < d.p.Length; ++i)
+            {
+                Assert.Equal(d.p[i] * scale, t.Apply(d.p[i]));
+                Assert.Equal(new Normal3f(0, 0, 1 / scale), t.Apply(d.n[i]));
+            }
+            Assert.Equal(3, triangle.RefineToArrays(t, 2 * scale).triIndices.Length);
+        }
+    }
+
+    [Fact]
+    public void PlyDisplacementKeepsTheSameSplitsAtExtremeScales()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + ".ply");
+        try
+        {
+            Assert.True(WritePLY(path, [0, 1, 2], [], [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0)],
+                                 [], [new(0, 0), new(1, 0), new(0, 1)], []));
+            Dictionary<string, FloatTexture> textures = new() { ["height"] = new FloatConstantTexture(0) };
+            int power = sizeof(Float) == 4 ? 80 : 560;
+            foreach (int exponent in new[] { -power, 0, power })
+            {
+                Float scale = (Float)Math.ScaleB(1, exponent);
+                Transform t = Scale(scale, scale, scale);
+                ParameterDictionary Parameters() => new(
+                    [new ParsedParameter(new()) { type = "string", name = "filename", strings = { path } },
+                     new ParsedParameter(new()) { type = "texture", name = "displacement", strings = { "height" } },
+                     new ParsedParameter(new()) { type = "float", name = "edgelength", floats = { scale } }],
+                    RGBColorSpace.sRGB);
+                List<Shape> shapes = Shape.Create("plymesh", t, Inverse(t), false, Parameters(), textures, null);
+                Assert.Equal(4, shapes.Count);
+                TriangleMesh direct = Assert.IsType<Triangle>(shapes[0]).Mesh;
+                Assert.Equal(6, direct.nVertices);
+#if !PBRT_FLOAT_AS_DOUBLE
+                BVHBatchInput batch = new();
+                Shape.CreateBatch("plymesh", t, Inverse(t), false, Parameters(), textures, null,
+                                  null, null, default, false, null, batch);
+                TriangleMesh packed = Assert.Single(batch.OpaqueTriBatches).Mesh;
+                Assert.Equal(direct.vertexIndices, packed.vertexIndices);
+                Assert.Equal(direct.p, packed.p);
+                Assert.Equal(direct.n, packed.n);
+                Assert.Equal(direct.uv, packed.uv);
+#endif
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void OrderedNormalsAtSharedVertex()
     {
         TriQuadMesh mesh = new() { p = [new(0, 0, 0), new(1, 0, 0)] };

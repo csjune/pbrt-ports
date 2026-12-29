@@ -1193,15 +1193,9 @@ TEST(Sphere, RefinesObliqueHitAtReferencePrecision) {
     EXPECT_EQ(hit->tHit, 5.206593f);
     EXPECT_EQ(hit->pObj, Point3f(-.378544688f, .69822824f, -.0958190113f));
     auto si = sphere.InteractionFromIntersection(*hit, -ray.d, 0);
-    // v4 uses the native acosf(-1) in dpdv. macOS ARM64 rounds it
-    // one ULP below float pi. Select the exact v4 result for that angle.
-    volatile Float zMin = -1.f;
-    Float theta = std::acos(zMin);
-    bool lower = theta == NextFloatDown(Pi);
-    ASSERT_TRUE(lower || theta == Pi);
-    Normal3f expected = lower ? Normal3f(-.47318086f, .87278533f, -.119773775f)
-                              : Normal3f(-.47318089f, .87278527f, -.119773768f);
-    EXPECT_EQ(si.shading.n, expected);
+    // The shared CPU acos rounds the lower pole angle to binary32 pi.
+    EXPECT_EQ(math::acos(-1.f), Pi);
+    EXPECT_EQ(si.shading.n, Normal3f(-.47318089f, .87278527f, -.119773768f));
 }
 #endif
 

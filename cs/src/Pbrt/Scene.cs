@@ -2481,14 +2481,10 @@ public sealed class BasicSceneBuilder : ParserTarget
             importBuilder.activeInstanceDefinition = new ActiveInstanceDefinition(
                 activeInstanceDefinition.entity.name, activeInstanceDefinition.entity.loc);
 
-            // In case of nested imports, go up to the true root parent since
-            // that's where we need to merge our shapes and that's where the
-            // refcount is.
-            ActiveInstanceDefinition parent = activeInstanceDefinition;
-            while (parent.parent != null)
-                parent = parent.parent;
-            importBuilder.activeInstanceDefinition.parent = parent;
-            Interlocked.Increment(ref parent.activeImports);
+            // Each parser joins its own imports before returning. Appending
+            // to the root here would race the parser building that object.
+            importBuilder.activeInstanceDefinition.parent = activeInstanceDefinition;
+            Interlocked.Increment(ref activeInstanceDefinition.activeImports);
         }
         return importBuilder;
     }

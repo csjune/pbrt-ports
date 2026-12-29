@@ -63,4 +63,63 @@ public class SceneAssemblyTests
         Assert.Equal(expectedMask, mask);
         Assert.Equal(expectedCount, count);
     }
+
+    [Fact]
+    public void NestedImportJoinsOnlyItsParent()
+    {
+        // Reproduce the interleaving where an import finishes its children
+        // while the main parser is still adding shapes to the object.
+        FileLoc loc = new("main.pbrt");
+        BasicScene scene = new();
+        BasicSceneBuilder root = new(scene);
+        root.WorldBegin(loc);
+        root.ObjectBegin("group", loc);
+        var layer = root.CopyForImport();
+        layer.Shape("layer", [], loc);
+        var nested = layer.CopyForImport();
+        nested.Shape("nested", [], loc);
+        layer.MergeImported(nested);
+        root.Shape("main", [], loc);
+        root.ObjectEnd(loc);
+        root.MergeImported(layer);
+        root.EndOfFiles();
+        Assert.Equal(["main", "layer", "nested"], scene.instanceDefinitions["group"].shapes.Select(s => s.name));
+    }
+
+    // The centers coincide, so both shapes belong to the same BVH leaf.
+    // Whichever is visited last must win even when curves and triangle
+    // meshes are batched in separate arrays or ingested on different threads.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CoincidentCurveAndTriangleFollowSceneOrder(bool curveFirst)
+    {
+        const string curve = """
+            NamedMaterial "fiber"
+            Shape "curve" "string type" "flat" "integer splitdepth" 0 "float width" .5
+                  "point3 P" [0 -1.5 2 0 -.5 2 0 .5 2 0 1.5 2]
+            """;
+        const string mesh = """
+            NamedMaterial "face"
+            Shape "trianglemesh" "point3 P" [-1 -1 2 1 -1 2 0 1 2] "integer indices" [0 1 2]
+            """;
+        BasicScene scene = new();
+        ParseString(new BasicSceneBuilder(scene), $$"""
+            Accelerator "bvh"
+            WorldBegin
+            MakeNamedMaterial "fiber" "string type" "diffuse"
+            MakeNamedMaterial "face" "string type" "diffuse"
+            {{(curveFirst ? curve : mesh)}}
+            {{(curveFirst ? mesh : curve)}}
+            """);
+        NamedTextures textures = scene.CreateTextures();
+        Dictionary<string, Material?> named = [];
+        List<Material?> materials = [];
+        scene.CreateMaterials(textures, named, materials);
+        Primitive tree = scene.CreateAggregate(textures, [], [], named, materials)!;
+        Ray ray = new(new Point3f(), new Vector3f(0, 0, 1));
+        Assert.True(tree.TryIntersect(ray, Infinity, out var hit));
+        Assert.Equal(2, hit.tHit);
+        Assert.Same(named[curveFirst ? "face" : "fiber"], hit.intr.material);
+    }
 }

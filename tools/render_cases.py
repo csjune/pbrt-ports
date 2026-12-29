@@ -1372,6 +1372,38 @@ Texture "opaque" "float" "constant" "float value" 1
                            flags=opts, size=(1, 1), replay=True)
 
 
+def shared_edge_ties():
+    """Equal keys in the partition and edge sort can change the visible face."""
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    base = '''Camera "perspective" "float fov" 10
+Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 1
+PixelFilter "box"
+Integrator "path" "integer maxdepth" 0
+'''
+
+    def emitter(color, vertices, x=0):
+        return (f'AttributeBegin\nTranslate {x} 0 0\n'
+                f'AreaLightSource "diffuse" "rgb L" [{color}] "bool twosided" true\n'
+                f'Shape "trianglemesh" "point3 P" [{vertices}]\nAttributeEnd\n')
+
+    # The primary ray intersects only the diagonal shared by these two faces.
+    # Off-axis faces force a median selection (4 primitives) or a partition
+    # of 18 kd-tree edges without touching the ray.
+    a = emitter('1 0 0', '-1 -1 4 1 -1 4 1 1 4')
+    b = emitter('0 1 0', '-1 -1 4 1 1 4 -1 1 4')
+    for label, accelerator, count in (
+            ('equal', '"bvh" "string splitmethod" "equal" "integer maxnodeprims" 1', 4),
+            ('kdtree', '"kdtree" "integer maxprims" 1', 9)):
+        header = base + f'Accelerator {accelerator}\nWorldBegin\n'
+        off_axis = ''.join(emitter('1 0 0', '-1 -1 4 1 -1 4 0 1 4', i + 2)
+                           for i in range(2, count))
+        for order, pair in (('ab', a + b), ('ba', b + a)):
+            for path, opts in (('cpu', flags), ('wavefront', flags + WAVE)):
+                yield Case(f'tie/edge/{label}/{path}/{order}', header + pair + off_axis,
+                           flags=opts, size=(1, 1), replay=True)
+
+
 def imported_instances():
     # Import inside an object uses the active instance's geometry list.
     # The nested import and its two siblings cover different pixels.
@@ -1498,6 +1530,35 @@ Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [-3 -3 4 3 -3 4 
                                    flags=args, size=(3, 1), mask='101', control=control)
 
 
+def quad_shadows(fp64):
+    # The center shadow ray always crosses (1, 0, 3). Increase the length of
+    # its direction while preserving the incident radiance. The outer pixels
+    # remain lit and two triangles independently verify the occlusion.
+    near, far = (1 << 23, 1 << 26) if fp64 else (512, 1024)
+    points = '"point3 P" [.5 -.5 3 1.5 -.5 3 .5 .5 3 1.5 .5 3]'
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    for mode in ('path', 'wavefront'):
+        args = flags + WAVE if mode == 'wavefront' else flags
+        for accel in ('bvh', 'kdtree'):
+            for label, d in (('near', near), ('far', far)):
+                intensity = 2 * d * d
+                scene = f'''Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-3 3 -1 1]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+Accelerator "{accel}"
+WorldBegin
+LightSource "point" "point3 from" [{d} 0 {4-d}] "rgb I" [{intensity} {intensity} {intensity}]
+Material "diffuse" "rgb reflectance" [.5 .5 .5]
+Shape "trianglemesh" "point3 P" [-6 -3 4 0 3 4 6 -3 4]
+'''
+                quad = scene + f'Shape "bilinearmesh" {points}\n'
+                triangles = scene + f'Shape "trianglemesh" {points} "integer indices" [0 1 2 1 3 2]\n'
+                yield Case(f'shadow/quad/{mode}/{accel}/{label}', quad, flags=args,
+                           size=(3, 1), mask='101', control=triangles)
+
+
 def shadow_limits(fp64):
     # The reference promotes 0.0001f before subtraction in a double build.
     # Place the blocker on the center shadow ray, including t == tMax. The
@@ -1538,9 +1599,11 @@ def cases(fp64=False):
     yield from emitter_scales(fp64)
     yield from oblique_shadows(fp64)
     yield from shadow_limits(fp64)
+    yield from quad_shadows(fp64)
     yield from imported_instances()
     yield from closest_hits()
     yield from packet_ties()
+    yield from shared_edge_ties()
     yield from scaled_instances(fp64)
     yield from slab_rays(fp64)
     yield from edges()

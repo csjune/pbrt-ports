@@ -586,6 +586,56 @@ static Transform randomTransform(RNG &rng) {
     return t;
 }
 
+TEST(FullSphere, ExtremeRadiusNormals) {
+    // The hit is representable even when the fourth power of the radius
+    // or the cross product of the tangents is out of range.
+    constexpr int large = sizeof(Float) == 4 ? 62 : 510;
+    constexpr int quarter = sizeof(Float) == 4 ? 32 : 256;
+    for (int exponent : {-large, -quarter - 3, quarter, large}) {
+        Float r = std::ldexp(Float(1), exponent);
+        for (Transform toRender : {Transform(), Scale(-2, .5f, 4)}) {
+            Transform toObject = Inverse(toRender);
+            for (bool reverse : {false, true}) {
+                Sphere sphere(&toRender, &toObject, reverse, r, -r, r, 360);
+                for (Vector3f d : {Vector3f(1, 0, 0), Vector3f(.6, .8, 0)}) {
+                    Vector3f outward = toRender(d);
+                    Ray ray(Point3f(0, 0, 0), outward);
+                    auto hit = sphere.Intersect(ray);
+                    ASSERT_TRUE(hit.has_value());
+                    const SurfaceInteraction &si = hit->intr;
+                    Normal3f n = Normalize(toRender(Normal3f(d)));
+                    if (reverse ^ toRender.SwapsHandedness())
+                        n = -n;
+                    EXPECT_LT(Length(si.n - n), gamma(32));
+                    Normal3f du = toRender(2 * Pi * Normal3f(-d.y, d.x, 0));
+                    Normal3f dv = toRender(Normal3f(0, 0, Pi));
+                    EXPECT_LT(Length(si.dndu - du), gamma(32) * Length(du));
+                    EXPECT_LT(Length(si.dndv - dv), gamma(32) * Length(dv));
+                    EXPECT_FALSE(sphere.IntersectP(si.SpawnRay(outward)));
+                    auto far = sphere.Intersect(si.SpawnRay(-outward));
+                    ASSERT_TRUE(far.has_value());
+                    EXPECT_GT(far->tHit, r);
+
+                    auto boundary = sphere.IntersectBoundary(ray);
+                    ASSERT_TRUE(boundary.has_value());
+                    EXPECT_EQ(hit->tHit, boundary->tHit);
+                    EXPECT_EQ(si.n, boundary->intr.n);
+                    EXPECT_EQ(si.SpawnRay(ray.d).o, boundary->intr.SpawnRay(ray.d).o);
+                }
+            }
+        }
+    }
+
+    // At the pole even the squared azimuthal offset can underflow.
+    Transform id;
+    Float r = std::ldexp(Float(1), -large);
+    Sphere sphere(&id, &id, false, r, -r, r, 360);
+    auto pole = sphere.Intersect(Ray(Point3f(0, 0, 0), Vector3f(0, 0, 1)));
+    ASSERT_TRUE(pole.has_value());
+    EXPECT_EQ(pole->intr.n, Normal3f(0, 0, 1));
+    EXPECT_NEAR(Length(pole->intr.dndv), Pi, gamma(16));
+}
+
 const int nReintersect = 1000;
 
 TEST(FullSphere, Reintersect) {
@@ -698,6 +748,99 @@ TEST(Triangle, BadCases) {
             Vector3f(-32.1072998, -183.355865, -144.607635), 0.9999);
 
     EXPECT_FALSE(tris[0].Intersect(ray).has_value());
+}
+
+TEST(BilinearPatch, ShadowRayScale) {
+    // A quad one unit from the receiver occludes an oblique point light.
+    // Scaling the scene or parameterizing the ray by the light distance
+    // must not change the hit or turn the open tMax endpoint into a hit.
+    auto check = [](Float size, Float speed) {
+        Point3f p00(.5f, -.5f, 3), p10(1.5f, -.5f, 3);
+        Point3f p01(.5f, .5f, 3), p11(1.5f, .5f, 3);
+        Ray ray(Point3f(0, 0, 4 * size), Vector3f(speed, 0, -speed));
+        auto hit = [&](Float tMax) {
+            return IntersectBilinearPatch(ray, tMax, size * p00, size * p10, size * p01,
+                                          size * p11);
+        };
+        Float t = size / speed;
+        EXPECT_FALSE(hit(t).has_value());
+        auto h = hit(NextFloatUp(t));
+        ASSERT_TRUE(h.has_value());
+        EXPECT_EQ(t, h->t);
+        EXPECT_EQ(.5f, h->uv.x);
+        EXPECT_EQ(.5f, h->uv.y);
+    };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float step = 0x1p-560;
+#else
+    const Float step = 0x1p-80f;
+#endif
+    for (Float d : {step, Float(1), Float(1024), 1 / step}) {
+        check(1, d);
+        check(d, 1);
+        check(d, d);
+
+        Point3f p00(0, 0, 1), p10(1, 0, 1), p01(0, 1, 1), p11(1, 1, 1);
+        Ray ray(Point3f(.5f, .5f, 2), Vector3f(0, 0, -d));
+        auto h = IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11);
+        ASSERT_TRUE(h.has_value());
+        EXPECT_EQ(1 / d, h->t);
+
+        // Starting one ulp above the surface is within its error bound,
+        // even if a very short direction makes the ray parameter large.
+        ray.o.z = NextFloatUp(Float(1));
+        EXPECT_FALSE(IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11).has_value());
+    }
+}
+
+TEST(BilinearPatch, TwoRootShadowRay) {
+    // The line x = y, z = x - 3/16 meets z = xy at x = 1/4 and 3/4.
+    // Reverse the ray to make each root the nearer one in turn.
+    Point3f p00(0, 0, 0), p10(1, 0, 0), p01(0, 1, 0), p11(1, 1, 1);
+    for (Float speed : {Float(1), Float(0x1p26f), Float(0x1p-26f)})
+        for (Float sign : {Float(-1), Float(1)}) {
+            Float x = sign > 0 ? 0 : 1, d = speed * sign;
+            Ray ray(Point3f(x, x, x - 3.f / 16), Vector3f(d, d, d));
+            auto hit = IntersectBilinearPatch(ray, 1 / speed, p00, p10, p01, p11);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(.25f, hit->t * speed);
+            EXPECT_EQ(x + sign * .25f, hit->uv.x);
+            // Ignore the starting point but keep the other intersection.
+            ray.o = ray(hit->t);
+            hit = IntersectBilinearPatch(ray, 1 / speed, p00, p10, p01, p11);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(.5f, hit->t * speed);
+            EXPECT_EQ(x + sign * .75f, hit->uv.x);
+        }
+}
+
+TEST(BilinearPatch, RayLeavingPlane) {
+    // The origin is already below this almost folded patch and travels
+    // downward. Roundoff in the root used to produce a small positive t.
+    Float x0 = -378.592316f, x1 = -93.4702454f, y = -22.5966492f;
+    Point3f p00(x0, y, -157.57663f), p10(x1, y, -157.57663f);
+    Point3f p01(x0, y, x1), p11(x1, y, -229.491196f);
+    Ray ray(Point3f(-244.832916f, -22.5966835f, -157.500732f),
+            Vector3f(-248.19342f, -42.0647964f, -138.130966f));
+    EXPECT_FALSE(IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11).has_value());
+}
+
+TEST(BilinearPatch, NearOriginRoots) {
+    // The line x = y, z = x - a(1-a) meets z = xy at a and 1-a.
+    // Keep the nearer hit from either direction, including a tangent at 1/2.
+    Float step = sizeof(Float) == 4 ? 0x1p-10f : 0x1p-26f;
+    Float tiny = sizeof(Float) == 4 ? 0x1p-80f : 0x1p-560;
+    for (Float scale : {Float(1), tiny})
+        for (Float sign : {Float(-1), Float(1)})
+            for (Float a : {Float(.25f), Float(.5f)}) {
+                Float x = (sign > 0 ? a : 1 - a) - sign * step, d = scale * sign;
+                Ray ray(scale * Point3f(x, x, x - a * (1 - a)), Vector3f(d, d, d));
+                Point3f p00(0, 0, 0), p10(scale, 0, 0), p01(0, scale, 0);
+                Point3f p11(scale, scale, scale);
+                auto h = IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11);
+                ASSERT_TRUE(h.has_value());
+                EXPECT_EQ(step, h->t);
+            }
 }
 
 TEST(BilinearPatch, Offset) {

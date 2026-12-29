@@ -64,12 +64,15 @@ with a double-precision renderer. It rejects missing, stale, malformed,
 non-finite and unexpectedly black frames. A difference includes the scene,
 seed, pixel coordinates, channel, values and bit patterns. Replayed scenes also
 compare each executable's single-thread output against its four-thread output.
-The v4o CI job runs the complete comparison in both precisions. Even for
+The v4o CI job runs the complete comparison against the pinned v4 fork in
+both precisions. The [Linux cpp job](../cpp/README.md#linux-x64-ci-checks)
+uses the matching v4o renderer for the same scenes, camera checks, strict
+CLI controls and exact two-seed path comparisons. Even for
 identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,647 cases, 2,124 seed comparisons and 409 four-thread replays
+The suite contains 1,663 cases, 2,140 seed comparisons and 417 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -77,6 +80,11 @@ materials, imported objects, displacement and closest-hit traversal. The
 occlusion, simple path tracing with independent light and BSDF sampling switches,
 and simple volume paths through scattering and emitting media. These 35 inputs
 must produce positive radiance and change when the seed changes.
+
+Eight `shadow/quad/*` inputs vary the length of a point-light shadow ray
+without changing its center direction. A bilinear patch must keep the center
+pixel dark and both neighboring pixels lit. Each renderer also has to match a
+pair of triangles covering the same square in path and CPU wavefront tracing.
 
 Six `subsurface/*` inputs check ray time inside and after a scattering object
 in both CPU volume tracing and wavefront mode. A moving sphere reaches the
@@ -139,8 +147,8 @@ output image for zero, negative zero and negative radii. It compares a pixel
 in the full image with a one-pixel crop at the same explicit photon budget.
 Hash collisions must leave its RGB unchanged. A second scene uses two mirrors to check that
 two separate bounces of one photon both contribute. Run the default check
-on v4 and v4o. The `--legacy-grid` option preserves the previous single-port
-regression values for C, C#, C++, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
+on v4, v4o and cpp. The `--legacy-grid` option preserves the previous single-port
+regression values for C, C#, LLVM IR, Minst and Zig during [their migration](https://github.com/csjune/pbrt-ports/issues/217).
 Direct comparisons against the pinned v4 still report the resulting SPPM
 differences, including in the optional six-port workflow.
 
@@ -188,9 +196,9 @@ python3 tools/check_render_parity.py "$PORT" --reference "$REF" --seed-behavior
 | Check | Cases | Independent evidence |
 |---|---:|---|
 | `--material-choices` | 24 | Each of 6,144 pixels must match one of the renderer's pure-material controls. The chosen child must agree with v4 at every pixel. Counts are checked against the expected proportions, including nested mixtures and endpoints. |
-| `--tie-choices` | 117 | Repaint the overlapping surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
+| `--tie-choices` | 125 | Repaint both surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
 | `--texel-controls` | 363 | Check expected colors, scalar channels and material choices within each renderer. Require an alternate constant to change the output. |
-| `--hit-masks` | 402 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves and instanced blockers. |
+| `--hit-masks` | 410 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves and instanced blockers. |
 | `--seed-behavior` | 36 | Compare scene and command-line seed controls within each renderer. Across renderers, compare which images change together when the sampler or global seed changes. |
 
 Use `--case` repeatedly to restrict a run to supported paths. Quote patterns so
@@ -207,6 +215,9 @@ selection explicitly when sharing results.
   `tie/parallel/*` inspects both children after a parallel partition of 65,536
   triangles. `tie/leaf/*` targets a single unsplit leaf with 65,535, 65,536
   or 65,537 coincident faces. Only the final triangle is green.
+  `tie/edge/*` aims at the shared diagonal of two adjacent triangles with
+  distinct emitters. Off-axis geometry forces equal-count BVH selection or
+  kd-tree edge sorting. Both declaration orders run on CPU and wavefront.
 - Small projected triangles can have a positive lower bound on depth even when
   a conservative bound based on the projected edges is inconclusive. Tests also
   check rejected self hits, misses and the representable distance just below a hit.

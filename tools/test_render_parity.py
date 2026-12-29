@@ -33,7 +33,7 @@ class CaseTests(unittest.TestCase):
                 'motion': 54, 'subsurface': 6, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
                 'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 3,
-                'tie': 117, 'assembly': 6, 'shadow': 48, 'oblique': 114, 'emitter': 12})
+                'tie': 125, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
                 self.assertTrue(c.seeds and all(c.size), c.name)
                 self.assertEqual(c.text.count('WorldBegin'), 1, c.name)
@@ -122,6 +122,13 @@ class CaseTests(unittest.TestCase):
                                         ('contrast.png', (1, 1))):
                         self.assertEqual(struct.unpack_from('>II', images[fname], 16), dims)
                     self.assertNotEqual(images['expected.png'], images['contrast.png'])
+                elif c.name.startswith('shadow/quad/'):
+                    self.assertEqual(c.mask, '101')
+                    self.assertIn('Shape "bilinearmesh"', c.text)
+                    self.assertNotIn('Shape "bilinearmesh"', c.control)
+                    self.assertIn('"integer indices" [0 1 2 1 3 2]', c.control)
+                    self.assertEqual(c.text.rsplit('Shape ', 1)[0], c.control.rsplit('Shape ', 1)[0])
+                    self.assertEqual('--wavefront' in c.flags, '/wavefront/' in c.name)
                 elif c.control and c.name.startswith('assembly/'):
                     self.assertTrue(c.replay)
                     self.assertNotIn('Import "', c.control)

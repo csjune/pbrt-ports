@@ -86,29 +86,11 @@ struct NormalBumpEvalContext {
 // Normal Mapping Function Definitions
 // Keep v4's uncontracted bilinear weights and frame transform. Layered
 // materials hash the resulting local direction, including its low bits.
-inline PBRT_CPU_GPU RGB SampleNormalMap(const Image &image, Point2f uv) {
-    Point2i res = image.Resolution();
-    Float x = uv.x * res.x - 0.5f, y = uv.y * res.y - 0.5f;
-    int xi = pstd::floor(x), yi = pstd::floor(y);
-    Float dx = x - xi, dy = y - yi;
-    auto texel = [&](int i, int j) {
-        RGB c = image.GetRGB({i, j}, WrapMode::Repeat);
-#ifdef PBRT_FLOAT_AS_DOUBLE
-        // LinearColorEncoding decodes bytes with / 255.f even in FP64.
-        if (image.Format() == PixelFormat::U256)
-            return RGB(float(c.r), float(c.g), float(c.b));
-#endif
-        return c;
-    };
-    return (1 - dx) * (1 - dy) * texel(xi, yi) + dx * (1 - dy) * texel(xi + 1, yi) +
-           (1 - dx) * dy * texel(xi, yi + 1) + dx * dy * texel(xi + 1, yi + 1);
-}
-
 inline PBRT_CPU_GPU void NormalMap(const Image &normalMap,
                                    const NormalBumpEvalContext &ctx, Vector3f *dpdu,
                                    Vector3f *dpdv) {
     // Get normalized normal vector from normal map
-    RGB n = SampleNormalMap(normalMap, Point2f(ctx.uv[0], 1 - ctx.uv[1]));
+    RGB n = normalMap.BilerpRGB(Point2f(ctx.uv[0], 1 - ctx.uv[1]), WrapMode::Repeat);
     Vector3f ns(2 * n.r - 1, 2 * n.g - 1, 2 * n.b - 1);
     ns = Normalize(ns);
 

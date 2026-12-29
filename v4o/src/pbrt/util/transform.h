@@ -355,17 +355,30 @@ PBRT_CPU_GPU inline Normal3<T> Transform::operator()(Normal3<T> n) const {
                       mInv[0][2] * x + mInv[1][2] * y + mInv[2][2] * z);
 }
 
+// Project the origin error onto the ray without losing its parameterization.
+// Squaring a finite, transformed direction can overflow or underflow.
+PBRT_CPU_GPU inline Float TransformedRayOffset(Vector3f d, Vector3f error) {
+    Float len2 = LengthSquared(d), projection = Dot(Abs(d), error);
+    if (len2 >= std::numeric_limits<Float>::min() && !IsInf(len2) && !IsInf(projection))
+        return projection / len2;
+
+    Float scale = MaxComponentValue(Abs(d));
+    if (scale == 0)
+        return 0;
+    Vector3f q(d.x / scale, d.y / scale, d.z / scale);
+    return (Dot(Abs(q), error) / LengthSquared(q)) / scale;
+}
+
 PBRT_CPU_GPU inline Ray Transform::operator()(const Ray &r, Float *tMax) const {
     Point3fi o = (*this)(Point3fi(r.o));
     Vector3f d = (*this)(r.d);
     // Offset ray origin to edge of error bounds and compute _tMax_
-    if (Float lengthSquared = LengthSquared(d); lengthSquared > 0) {
-        Float dt = Dot(Abs(d), o.Error()) / lengthSquared;
+    if (d != Vector3f(0, 0, 0)) {
+        Float dt = TransformedRayOffset(d, o.Error());
         o += d * dt;
         if (tMax)
             *tMax -= dt;
     }
-
     return Ray(Point3f(o), d, r.time, r.medium);
 }
 
@@ -439,10 +452,8 @@ PBRT_CPU_GPU inline Ray Transform::ApplyInverse(const Ray &r, Float *tMax) const
     Point3fi o = ApplyInverse(Point3fi(r.o));
     Vector3f d = ApplyInverse(r.d);
     // Offset ray origin to edge of error bounds and compute _tMax_
-    Float lengthSquared = LengthSquared(d);
-    if (lengthSquared > 0) {
-        Vector3f oError(o.x.Width() / 2, o.y.Width() / 2, o.z.Width() / 2);
-        Float dt = Dot(Abs(d), oError) / lengthSquared;
+    if (d != Vector3f(0, 0, 0)) {
+        Float dt = TransformedRayOffset(d, o.Error());
         o += d * dt;
         if (tMax)
             *tMax -= dt;

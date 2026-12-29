@@ -1070,9 +1070,7 @@ TEST(Math, SimdSpecialValues) {
     EXPECT_TRUE(std::isinf(out[0]) && out[0] > 0.f);
     EXPECT_EQ(out[1], 1.f);
 
-    _mm_store_ps(out, detail::SpectrumFastExp4(vNan));
-    EXPECT_TRUE(std::isnan(out[3]));
-    EXPECT_TRUE(std::isinf(out[0]) && out[0] > 0.f);
+    EXPECT_EQ(out[2], FastExp(-1.f));
 
     _mm_store_ps(out, Exp4(vNan));
     EXPECT_TRUE(std::isnan(out[3]));

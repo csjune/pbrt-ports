@@ -371,7 +371,7 @@ class CPUTiledRunner {
                 int64_t interactions = 0;
                 Point3f scatterP;
                 PhaseFunction scatterPhase;
-                int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda,
+                int rc = nvdb->DeltaTrackAchromatic<true>(ray, tMax, uDist, rng, lambda,
                                                     depthCopy, wf.maxDepth, L, beta, r_u,
                                                     r_l, &scatterP, &scatterPhase,
                                                     &interactions);
@@ -811,7 +811,10 @@ class CPUTiledRunner {
                     bool hit = (sr.ray.d != Vector3f(0, 0, 0)) &&
                                IntersectPPrim(sr.ray, sr.tMax);
                     if (!hit) {
-                        SampledSpectrum Ld = sr.Ld / (sr.r_u + sr.r_l).Average();
+                        // Match TraceTransmittance's normalization of a vacuum
+                        // segment in a scene with media, including its rounding.
+                        SampledSpectrum Ld =
+                            sr.Ld * (SampledSpectrum(1) / (sr.r_u + sr.r_l).Average());
                         st.pixels[sr.pixelIndex].L += Ld;
                     }
                     continue;
@@ -838,8 +841,7 @@ class CPUTiledRunner {
 
                     if (ray.medium) {
                         Float tEnd =
-                            !si ? tMax
-                                : (Distance(ray.o, si->intr.p()) / Length(ray.d));
+                            si ? ShadowBoundaryParameter(ray, si->intr.p()) : tMax;
 #ifndef PBRT_IS_GPU_CODE
                         if (const NanoVDBMedium *nvdb =
                                 ray.medium.CastOrNullptr<NanoVDBMedium>();
@@ -1097,6 +1099,9 @@ class CPUTiledRunner {
         camRays.clear();
 
         // 1. Generate camera rays for (x0..x1) x (y0..y1) x (s0..s1)
+        // Match GenerateCameraRays even without interactive motion. An
+        // identity ray transform still advances the origin by its error bound.
+        const Transform movingFromCamera;
         int batchCount = 0;
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
@@ -1128,7 +1133,8 @@ class CPUTiledRunner {
 
                     if (cameraRay) {
                         ps.cameraRayWeight = cameraRay->weight;
-                        camRays.push_back(RayWorkItem{cameraRay->ray, 0, lambda, idx,
+                        camRays.push_back(RayWorkItem{movingFromCamera(cameraRay->ray), 0,
+                                                      lambda, idx,
                                                       SampledSpectrum(1.f),
                                                       SampledSpectrum(1.f),
                                                       SampledSpectrum(1.f),

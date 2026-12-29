@@ -19,6 +19,8 @@
 #include <pbrt/util/soa.h>
 #include <pbrt/wavefront/workqueue.h>
 
+#include <limits>
+
 namespace pbrt {
 
 // RaySamples Definition
@@ -180,6 +182,21 @@ PBRT_CPU_GPU inline RNG WavefrontShadowRNG(const Ray &ray, Point2i pixel,
                                          int sampleIndex, int depth, int seed) {
     uint64_t path = Hash(pixel, sampleIndex, depth, seed);
     return RNG(Hash(ray.o), Hash(ray.d) ^ path);
+}
+
+// Report the parameter of a transparent boundary along a shadow ray.
+// Scale each vector separately when squaring it would lose the length.
+PBRT_CPU_GPU inline Float ShadowBoundaryParameter(const Ray &ray, Point3f pHit) {
+    Vector3f delta = ray.o - pHit;
+    Float p2 = LengthSquared(delta), d2 = LengthSquared(ray.d);
+    if (p2 < std::numeric_limits<Float>::min() || d2 < std::numeric_limits<Float>::min() ||
+        IsInf(p2) || IsInf(d2)) {
+        Float ps = MaxComponentValue(Abs(delta)), ds = MaxComponentValue(Abs(ray.d));
+        if (ps == 0 || ds == 0)
+            return 0;
+        return (ps / ds) * (Length(delta / ps) / Length(ray.d / ds));
+    }
+    return std::sqrt(p2) / std::sqrt(d2);
 }
 
 // GetBSSRDFAndProbeRayWorkItem Definition

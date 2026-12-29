@@ -198,9 +198,7 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
         if (ray.medium) {
             PBRT_DBG("Ray medium %p. Will sample tmaj...\n", ray.medium.ptr());
 
-            Float tEnd = !result.hit
-                             ? tMax
-                             : (Distance(ray.o, Point3f(result.pHit)) / Length(ray.d));
+            Float tEnd = result.hit ? ShadowBoundaryParameter(ray, result.pHit) : tMax;
 #ifndef PBRT_IS_GPU_CODE
             if (const NanoVDBMedium *nvdb = ray.medium.CastOrNullptr<NanoVDBMedium>();
                 nvdb && nvdb->IsAchromatic()) {

@@ -109,8 +109,9 @@ const RGBColorSpace *ImageMetadata::GetColorSpace() const {
     return RGBColorSpace::sRGB;
 }
 
-template <typename F>
-void ForExtent(const Bounds2i &extent, WrapMode2D wrapMode, const Image &image, F op) {
+template <typename Black, typename F>
+void ForExtent(const Bounds2i &extent, WrapMode2D wrapMode, const Image &image,
+               Black black, F op) {
     CHECK_LT(extent.pMin.x, extent.pMax.x);
     CHECK_LT(extent.pMin.y, extent.pMax.y);
 
@@ -128,8 +129,11 @@ void ForExtent(const Bounds2i &extent, WrapMode2D wrapMode, const Image &image, 
         for (int y = extent.pMin[1]; y < extent.pMax[1]; ++y) {
             for (int x = 0; x < nx; ++x) {
                 Point2i p(extent.pMin[0] + x, y);
-                // FIXME: this will return false on Black wrap mode
-                CHECK(RemapPixelCoords(&p, image.Resolution(), wrapMode));
+                if (!RemapPixelCoords(&p, image.Resolution(), wrapMode)) {
+                    // A resampling footprint can extend beyond a black border.
+                    black(nc);
+                    continue;
+                }
                 int offset = image.PixelOffset(p);
                 for (int c = 0; c < nc; ++c)
                     op(offset++);
@@ -330,43 +334,11 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
 
     bool isPow2 =
         IsPowerOf2(image.resolution[0]) && IsPowerOf2(image.resolution[1]);
-#ifdef PBRT_CONSERVATIVE_FP
-    // Under PBRT_CONSERVATIVE_FP, keep exact U256->Float->U256 round-trip for custom
-    // GammaColorEncoding whose inverseLUT might differ by +/-1. sRGB, Linear, Half, and
-    // Float round-trip bit-exactly.
-    bool canSkipLevel0RoundTrip =
-        isPow2 && (origFormat != PixelFormat::U256 ||
-                   origEncoding.Is<sRGBColorEncoding>() ||
-                   origEncoding.Is<LinearColorEncoding>());
-#else
-    bool canSkipLevel0RoundTrip = isPow2;
-#endif
 
     int startLevel = 0;
-    if (canSkipLevel0RoundTrip) {
-        if (nLevels == 1) {
-            if ((origFormat == PixelFormat::U256 && image.p8.get_allocator() == alloc) ||
-                (origFormat == PixelFormat::Half && image.p16.get_allocator() == alloc) ||
-                (origFormat == PixelFormat::Float &&
-                 image.p32.get_allocator() == alloc)) {
-                pyramid.push_back(std::move(image));
-            } else {
-                Image dst(origFormat, image.resolution, image.channelNames, origEncoding,
-                          alloc);
-                if (origFormat == PixelFormat::U256)
-                    std::memcpy(dst.p8.data(), image.p8.data(), image.p8.size());
-                else if (origFormat == PixelFormat::Half)
-                    std::memcpy(dst.p16.data(), image.p16.data(),
-                                image.p16.size() * sizeof(Half));
-                else
-                    std::memcpy(dst.p32.data(), image.p32.data(),
-                                image.p32.size() * sizeof(float));
-                pyramid.push_back(std::move(dst));
-            }
-            return pyramid;
-        }
-
-        // Move/copy level 0 directly into pyramid[0] without U256->Float->U256 round-trip
+    if (isPow2) {
+        // Keep the original level in all modes, including custom gamma
+        // encodings whose inverse lookup table loses dark color codes.
         if ((origFormat == PixelFormat::U256 && image.p8.get_allocator() == alloc) ||
             (origFormat == PixelFormat::Half && image.p16.get_allocator() == alloc) ||
             (origFormat == PixelFormat::Float && image.p32.get_allocator() == alloc)) {
@@ -384,6 +356,9 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
                             image.p32.size() * sizeof(float));
             pyramid.push_back(std::move(dst));
         }
+
+        if (nLevels == 1)
+            return pyramid;
 
         // Directly downsample level 0 (U256/Half/Float) into level 1 Float in parallel
         const Image &lvl0 = pyramid[0];
@@ -413,18 +388,18 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
         };
 
         if (origFormat == PixelFormat::U256) {
-            Float lut[256];
-            if (origEncoding.Is<sRGBColorEncoding>()) {
-                for (int v = 0; v < 256; ++v)
-                    lut[v] = SRGB8ToLinear(uint8_t(v));
-            } else if (origEncoding.Is<LinearColorEncoding>()) {
-                for (int v = 0; v < 256; ++v)
-                    lut[v] = v / 255.f;
-            } else {
-                uint8_t idx[256];
-                for (int v = 0; v < 256; ++v)
-                    idx[v] = uint8_t(v);
-                origEncoding.ToLinear({idx, 256}, {lut, 256});
+            // The unfused path first decodes *each* channel into a float image.
+            // Adding alpha bytes before normalization or summing in double can
+            // change the rounded texel, even several levels further down.
+            uint8_t index[256];
+            Float decoded[256];
+            float color[256], alpha[256];
+            for (int i = 0; i < 256; ++i)
+                index[i] = uint8_t(i);
+            origEncoding.ToLinear({index, 256}, {decoded, 256});
+            for (int i = 0; i < 256; ++i) {
+                color[i] = float(decoded[i]);
+                alpha[i] = i / 255.f;
             }
             const uint8_t *src = lvl0.p8.data();
             float *dst = nextImage.p32.data();
@@ -433,17 +408,13 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
                 size_t srcOffset = lvl0.PixelOffset(Point2i(0, 2 * int(y)));
                 size_t nextOffset = nextImage.PixelOffset(Point2i(0, int(y)));
                 for (int x = 0; x < nextResolution[0]; ++x, srcOffset += nChannels)
-                    for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
-                        if (c == alphaCh)
-                            dst[nextOffset] =
-                                (src[srcOffset] + src[srcOffset + d1] +
-                                 src[srcOffset + d2] + src[srcOffset + d3]) *
-                                (1.f / (4.f * 255.f));
-                        else
-                            dst[nextOffset] = (lut[src[srcOffset]] + lut[src[srcOffset + d1]] +
-                                               lut[src[srcOffset + d2]] +
-                                               lut[src[srcOffset + d3]]) /
-                                              4;
+                    for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset) {
+                        const float *lut = c == alphaCh ? alpha : color;
+                        dst[nextOffset] =
+                            (lut[src[srcOffset]] + lut[src[srcOffset + d1]] +
+                             lut[src[srcOffset + d2]] + lut[src[srcOffset + d3]]) /
+                            4;
+                    }
             });
         } else if (origFormat == PixelFormat::Half) {
             const Half *src = lvl0.p16.data();
@@ -454,8 +425,8 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
                 for (int x = 0; x < nextResolution[0]; ++x, srcOffset += nChannels)
                     for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
                         dst[nextOffset] =
-                            (Float(src[srcOffset]) + Float(src[srcOffset + d1]) +
-                             Float(src[srcOffset + d2]) + Float(src[srcOffset + d3])) /
+                            (float(src[srcOffset]) + float(src[srcOffset + d1]) +
+                             float(src[srcOffset + d2]) + float(src[srcOffset + d3])) /
                             4;
             });
         } else {
@@ -477,13 +448,9 @@ pstd::vector<Image> Image::GeneratePyramid(Image image, WrapMode2D wrapMode,
         startLevel = 1;
     } else {
         // Prepare _image_ for building pyramid
-        if (!isPow2)
-            image = image.FloatResizeUp(
-                Point2i(RoundUpPow2(image.resolution[0]),
-                        RoundUpPow2(image.resolution[1])),
-                wrapMode);
-        else if (!Is32Bit(image.format))
-            image = image.ConvertToFormat(PixelFormat::Float);
+        image = image.FloatResizeUp(
+            Point2i(RoundUpPow2(image.resolution[0]), RoundUpPow2(image.resolution[1])),
+            wrapMode);
     }
     CHECK(Is32Bit(image.format));
 
@@ -568,6 +535,25 @@ Image::Image(PixelFormat format, Point2i resolution,
     else
         LOG_FATAL("Unhandled format in Image::Image()");
     initAlphaChannel();
+}
+
+bool Image::HasNonOpaqueAlpha() const {
+    if (alphaChannel < 0)
+        return false;
+    int nc = NChannels();
+    // Decide once for the source, before resampling or reducing the pyramid.
+    size_t count = size_t(resolution.x) * resolution.y * nc;
+    auto hasTransparency = [&](const auto &pixels, Float opaque) {
+        for (size_t i = alphaChannel; i < count; i += nc)
+            if (Float(pixels[i]) != opaque)
+                return true;
+        return false;
+    };
+    if (format == PixelFormat::U256)
+        return hasTransparency(p8, 255);
+    if (format == PixelFormat::Half)
+        return hasTransparency(p16, 1);
+    return hasTransparency(p32, 1);
 }
 
 ImageChannelDesc Image::GetChannelDesc(
@@ -1023,6 +1009,10 @@ void Image::CopyRectOut(const Bounds2i &extent, pstd::span<float> buf,
     CHECK_GE(buf.size(), extent.Area() * NChannels());
 
     auto bufIter = buf.begin();
+    auto black = [&bufIter](int nc) {
+        for (int c = 0; c < nc; ++c)
+            *bufIter++ = 0.f;
+    };
     switch (format) {
     case PixelFormat::U256:
         if (Intersect(extent, Bounds2i({0, 0}, resolution)) == extent) {
@@ -1052,7 +1042,7 @@ void Image::CopyRectOut(const Bounds2i &extent, pstd::span<float> buf,
             }
         } else {
             int nc = NChannels();
-            ForExtent(extent, wrapMode, *this, [&bufIter, nc, this](int offset) {
+            ForExtent(extent, wrapMode, *this, black, [&bufIter, nc, this](int offset) {
                 if (alphaChannel >= 0 && (offset % nc) == alphaChannel) {
                     *bufIter = float(p8[offset] / Float(255));
                 } else {
@@ -1070,12 +1060,12 @@ void Image::CopyRectOut(const Bounds2i &extent, pstd::span<float> buf,
         break;
 
     case PixelFormat::Half:
-        ForExtent(extent, wrapMode, *this,
+        ForExtent(extent, wrapMode, *this, black,
                   [&bufIter, this](int offset) { *bufIter++ = Float(p16[offset]); });
         break;
 
     case PixelFormat::Float:
-        ForExtent(extent, wrapMode, *this,
+        ForExtent(extent, wrapMode, *this, black,
                   [&bufIter, this](int offset) { *bufIter++ = Float(p32[offset]); });
         break;
 
@@ -1088,6 +1078,7 @@ void Image::CopyRectIn(const Bounds2i &extent, pstd::span<const float> buf) {
     CHECK_GE(buf.size(), extent.Area() * NChannels());
 
     auto bufIter = buf.begin();
+    auto black = [](int) { LOG_FATAL("Clamped writes must map to an image pixel"); };
     switch (format) {
     case PixelFormat::U256:
         if (Intersect(extent, Bounds2i({0, 0}, resolution)) == extent) {
@@ -1115,7 +1106,7 @@ void Image::CopyRectIn(const Bounds2i &extent, pstd::span<const float> buf) {
             }
         } else {
             int nc = NChannels();
-            ForExtent(extent, WrapMode::Clamp, *this, [&bufIter, nc, this](int offset) {
+            ForExtent(extent, WrapMode::Clamp, *this, black, [&bufIter, nc, this](int offset) {
                 Float v = *bufIter++;
                 if (alphaChannel >= 0 && (offset % nc) == alphaChannel)
                     p8[offset] = uint8_t(Clamp(v * 255.f + 0.5f, 0, 255));
@@ -1126,12 +1117,12 @@ void Image::CopyRectIn(const Bounds2i &extent, pstd::span<const float> buf) {
         break;
 
     case PixelFormat::Half:
-        ForExtent(extent, WrapMode::Clamp, *this,
+        ForExtent(extent, WrapMode::Clamp, *this, black,
                   [&bufIter, this](int offset) { p16[offset] = Half(*bufIter++); });
         break;
 
     case PixelFormat::Float:
-        ForExtent(extent, WrapMode::Clamp, *this,
+        ForExtent(extent, WrapMode::Clamp, *this, black,
                   [&bufIter, this](int offset) { p32[offset] = *bufIter++; });
         break;
 
@@ -1255,17 +1246,18 @@ Image Image::JointBilateralFilter(const ImageChannelDesc &toFilterDesc, int half
 // ImageIO Local Declarations
 static ImageAndMetadata ReadEXR(const std::string &name, Allocator alloc);
 static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
-                                ColorEncoding encoding);
+                                ColorEncoding encoding, bool *sourceAlpha);
 static ImageAndMetadata ReadPFM(const std::string &filename, Allocator alloc);
 static ImageAndMetadata ReadHDR(const std::string &filename, Allocator alloc);
 static ImageAndMetadata ReadQOI(const std::string &filename, Allocator alloc);
 
 // ImageIO Function Definitions
-ImageAndMetadata Image::Read(std::string name, Allocator alloc, ColorEncoding encoding) {
+static ImageAndMetadata ReadImage(const std::string &name, Allocator alloc,
+                                  ColorEncoding encoding, bool *sourceAlpha) {
     if (HasExtension(name, "exr"))
         return ReadEXR(name, alloc);
     else if (HasExtension(name, "png"))
-        return ReadPNG(name, alloc, encoding);
+        return ReadPNG(name, alloc, encoding, sourceAlpha);
     else if (HasExtension(name, "pfm"))
         return ReadPFM(name, alloc);
     else if (HasExtension(name, "hdr"))
@@ -1285,6 +1277,8 @@ ImageAndMetadata Image::Read(std::string name, Allocator alloc, ColorEncoding en
                     ImageMetadata()};
             case 2: {
                 Image image(std::move(pixels), {x, y}, {"Y", "A"}, ColorEncoding::sRGB);
+                if (sourceAlpha)
+                    return ImageAndMetadata{std::move(image), ImageMetadata()};
                 return ImageAndMetadata{
                     image.SelectChannels(image.GetChannelDesc({"Y"}), alloc),
                     ImageMetadata()};
@@ -1296,6 +1290,8 @@ ImageAndMetadata Image::Read(std::string name, Allocator alloc, ColorEncoding en
             case 4: {
                 Image image(std::move(pixels), {x, y}, {"R", "G", "B", "A"},
                             ColorEncoding::sRGB);
+                if (sourceAlpha)
+                    return ImageAndMetadata{std::move(image), ImageMetadata()};
                 return ImageAndMetadata{
                     image.SelectChannels(image.GetChannelDesc({"R", "G", "B"}), alloc),
                     ImageMetadata()};
@@ -1306,6 +1302,34 @@ ImageAndMetadata Image::Read(std::string name, Allocator alloc, ColorEncoding en
         } else
             ErrorExit("%s: no support for reading images with this extension", name);
     }
+}
+
+ImageAndMetadata Image::Read(std::string name, Allocator alloc, ColorEncoding encoding) {
+    return ReadImage(name, alloc, encoding, nullptr);
+}
+
+ImageAndMetadata Image::ReadTexture(const std::string &filename, Allocator alloc,
+                                    ColorEncoding encoding) {
+    bool sourceAlpha = false;
+    ImageAndMetadata result = ReadImage(filename, alloc, encoding, &sourceAlpha);
+    Image &image = result.image;
+    if (image.NChannels() == 1)
+        return result;
+
+    // Choose once for the entire source. Neither the footprint nor rounding
+    // a nearly opaque PNG sample to half precision should change the channel.
+    bool alpha = sourceAlpha || image.HasNonOpaqueAlpha();
+    ImageChannelDesc desc = image.GetChannelDesc({"R", "G", "B"});
+    if (desc) {
+        if (alpha)
+            desc = image.GetChannelDesc({"R", "G", "B", "A"});
+    } else if (image.GetChannelDesc({"Y", "A"})) {
+        desc = alpha ? image.GetChannelDesc({"Y", "A"}) : image.GetChannelDesc({"Y"});
+    } else
+        ErrorExit("%s: image doesn't have RGB or luminance and alpha channels", filename);
+    if (!desc.IsIdentity() || int(desc.size()) != image.NChannels())
+        image = image.SelectChannels(desc, alloc);
+    return result;
 }
 
 bool Image::Write(std::string name, const ImageMetadata &metadata) const {
@@ -1735,8 +1759,16 @@ unsigned LibdeflateCustomZlib(unsigned char **out, size_t *outsize,
 }  // namespace
 #endif
 
+// Test raw big-endian alpha before conversion to the internal half format.
+static bool PNG16HasTransparency(const unsigned char *data, size_t count, int nc) {
+    for (size_t i = nc - 1; i < count * nc; i += nc)
+        if (data[2 * i] != 255 || data[2 * i + 1] != 255)
+            return true;
+    return false;
+}
+
 static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
-                                ColorEncoding encoding) {
+                                ColorEncoding encoding, bool *sourceAlpha) {
     std::string contents = ReadFileContents(name);
 
     if (!encoding)
@@ -1772,11 +1804,17 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
     state.decoder.zlibsettings.custom_context = &expectedIdatSize;
 #endif
 
+    const auto type = state.info_png.color.colortype;
+    const auto *data = reinterpret_cast<const unsigned char *>(contents.data());
+    // Inspecting IHDR alone cannot tell whether a palette or color key has alpha.
+    bool key = type != LCT_RGBA && type != LCT_GREY_ALPHA &&
+               lodepng_chunk_find_const(data + 8, data + contents.size(), "tRNS");
+    bool transparency = sourceAlpha && key;
+    bool grayAlpha = sourceAlpha && (type == LCT_GREY_ALPHA || (type == LCT_GREY && key));
     Image image(alloc);
     // Unfilter native byte formats into allocator-owned storage. Grey+alpha,
     // palettes, sub-byte grey and 16-bit channels still need conversion.
-    const auto type = state.info_png.color.colortype;
-    if (state.info_png.color.bitdepth == 8 &&
+    if (!transparency && state.info_png.color.bitdepth == 8 &&
         (type == LCT_GREY || type == LCT_RGB || type == LCT_RGBA)) {
         ImageMetadata metadata;
         Point2i res(width, height);
@@ -1797,11 +1835,21 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
             ErrorExit("%s: %s", name, lodepng_error_text(error));
         return ImageAndMetadata{std::move(image), metadata};
     }
-    switch (state.info_png.color.colortype) {
+    switch (type) {
     case LCT_GREY:
     case LCT_GREY_ALPHA: {
+        int nc = grayAlpha ? 2 : 1;
+        std::vector<std::string> names{"Y"};
+        if (grayAlpha)
+            names.push_back("A");
         int bpp = state.info_png.color.bitdepth == 16 ? 16 : 8;
-        state.info_raw.colortype = LCT_GREY;
+        // LodePNG requires RGB(A) output for 16-bit color conversion. With
+        // a transparency key it must expand the key in the source precision.
+        int rawChannels = bpp == 16 && key ? 4 :
+                          bpp == 16 && type == LCT_GREY_ALPHA ? 2 : nc;
+        auto rawType = rawChannels == 4 ? LCT_RGBA :
+                       rawChannels == 2 ? LCT_GREY_ALPHA : LCT_GREY;
+        state.info_raw.colortype = rawType;
         state.info_raw.bitdepth = bpp;
         unsigned char *decoded = nullptr;
         error = lodepng_decode(&decoded, &width, &height, &state,
@@ -1812,16 +1860,23 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
             ErrorExit("%s: %s", name, lodepng_error_text(error));
         }
 
-        if (state.info_png.color.bitdepth == 16) {
-            image = Image(PixelFormat::Half, Point2i(width, height), {"Y"}, nullptr,
+        if (bpp == 16) {
+            if (grayAlpha)
+                *sourceAlpha = PNG16HasTransparency(decoded, size_t(width) * height,
+                                                    rawChannels);
+            image = Image(PixelFormat::Half, Point2i(width, height), names, nullptr,
                           alloc);
             Half *dst = static_cast<Half *>(image.RawPointer({0, 0}));
             auto convRow = [&](int64_t y) {
-                const unsigned char *src = decoded + size_t(y) * size_t(width) * 2;
-                Half *out = dst + size_t(y) * size_t(width);
-                for (unsigned int x = 0; x < width; ++x, src += 2) {
+                const unsigned char *src = decoded + size_t(y) * width * rawChannels * 2;
+                Half *out = dst + size_t(y) * width * nc;
+                for (unsigned int x = 0; x < width; ++x, src += 2 * rawChannels, out += nc) {
                     Float v = (((int)src[0] << 8) + (int)src[1]) / Float(65535);
-                    out[x] = Half(encoding.ToFloatLinear(v));
+                    out[0] = Half(encoding.ToFloatLinear(v));
+                    if (grayAlpha) {
+                        const auto *a = src + 2 * (rawChannels - 1);
+                        out[1] = Half(((int(a[0]) << 8) + a[1]) / Float(65535));
+                    }
                 }
             };
             if (size_t(width) * size_t(height) >= 65536 && height >= 4)
@@ -1830,17 +1885,17 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
                 for (unsigned int y = 0; y < height; ++y)
                     convRow(y);
         } else {
-            image = Image(PixelFormat::U256, Point2i(width, height), {"Y"}, encoding,
+            image = Image(PixelFormat::U256, Point2i(width, height), names, encoding,
                           alloc);
             std::memcpy(image.RawPointer({0, 0}), decoded,
-                        size_t(width) * size_t(height));
+                        size_t(width) * height * nc);
         }
         free(decoded);
         return ImageAndMetadata{std::move(image), ImageMetadata()};
     }
     default: {
         int bpp = state.info_png.color.bitdepth == 16 ? 16 : 8;
-        bool hasAlpha = (state.info_png.color.colortype == LCT_RGBA);
+        bool hasAlpha = type == LCT_RGBA || transparency;
         // Force RGB if it's paletted or whatever.
         state.info_raw.colortype = hasAlpha ? LCT_RGBA : LCT_RGB;
         state.info_raw.bitdepth = bpp;
@@ -1857,6 +1912,8 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
         metadata.colorSpace = RGBColorSpace::sRGB;
         if (state.info_png.color.bitdepth == 16) {
             if (hasAlpha) {
+                if (sourceAlpha)
+                    *sourceAlpha = PNG16HasTransparency(decoded, size_t(width) * height, 4);
                 image = Image(PixelFormat::Half, Point2i(width, height),
                               {"R", "G", "B", "A"}, nullptr, alloc);
                 Half *dst = static_cast<Half *>(image.RawPointer({0, 0}));

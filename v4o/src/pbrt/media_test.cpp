@@ -116,7 +116,7 @@ TEST(Majorant, GridBoundaryAndRayInverse) {
 }
 
 TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
-    // 1. Disk::BasicIntersect must match v4 FMA hit point (pHit = FMA(t, di, oi)).
+    // 1. v4 rounds the product before adding the disk ray origin.
     Transform id;
     Disk disk(&id, &id, false, 0.f, 1000.f, 0.f, 360.f);
     Ray diskRay(Point3f(0.f, 170.f, 50.f),
@@ -125,19 +125,19 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
     auto di = disk.BasicIntersect(diskRay, Infinity);
     ASSERT_TRUE(di.has_value());
     EXPECT_EQ(FloatToBits(di->tHit), 0x42f69e90u);
-    EXPECT_EQ(FloatToBits(di->pObj.y), 0x4270f1d5u);
+    EXPECT_EQ(FloatToBits(di->pObj.y), 0x4270f1d4u);
     SurfaceInteraction dsi = disk.InteractionFromIntersection(*di, -diskRay.d, 0.f);
-    EXPECT_EQ(FloatToBits(dsi.dpdu.x), 0xc3bd3ccdu);
+    EXPECT_EQ(FloatToBits(dsi.dpdu.x), 0xc3bd3cccu);
 
-    // 2. EqualAreaSquareToSphere must match v4 FMA(-r, r, 1) and FMA(-r, r, 2).
+    // 2. v4 rounds the square before subtracting it from 1 or 2.
     Vector3f ea0 = EqualAreaSquareToSphere(
         Point2f(BitsToFloat(0x3b808000u), BitsToFloat(0x3f101000u)));
     EXPECT_EQ(FloatToBits(ea0.x), 0xbf799e9fu);
     EXPECT_EQ(FloatToBits(ea0.y), 0x3c5f1292u);
-    EXPECT_EQ(FloatToBits(ea0.z), 0xbe62c3d2u);
+    EXPECT_EQ(FloatToBits(ea0.z), 0xbe62c3d0u);
     Vector3f ea1 = EqualAreaSquareToSphere(
         Point2f(BitsToFloat(0x3effb535u), BitsToFloat(0x3f0faf57u)));
-    EXPECT_EQ(FloatToBits(ea1.z), 0x3f7c1585u);
+    EXPECT_EQ(FloatToBits(ea1.z), 0x3f7c1584u);
 
     // 3. NanoVDBMedium::SampleT_maj must compute exact FastExp T_maj rather
     //    than passing T_maj == 1 from an achromatic shortcut.
@@ -167,7 +167,7 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
     ASSERT_TRUE(hit);
     EXPECT_LT(seenTmaj, 0.99f);
 
-    // 4. Infinite-light SampleLi must fuse FMA(wi, 2 * sceneRadius, ctx.p()).
+    // 4. Match the rounded endpoint used for transmittance in v4.
     ConstantSpectrum white(1.f);
     UniformInfiniteLight uinf(Transform(), &white, 1.f);
     uinf.Preprocess(Bounds3f(Point3f(-1000.5f, 0.f, 0.f), Point3f(1000.5f, 0.f, 0.f)));
@@ -175,7 +175,7 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
                                                 Normal3f(), Normal3f()),
                              Point2f(0.25f, 0.125f), lambda, false);
     ASSERT_TRUE(uls.has_value());
-    EXPECT_EQ(FloatToBits(uls->pLight.p().x), 0x44992b6fu);
+    EXPECT_EQ(FloatToBits(uls->pLight.p().x), 0x44992b70u);
 }
 #endif
 
@@ -410,4 +410,136 @@ TEST(Majorant, NanoVDBRotatedAndNegativeScale) {
                          rotVec);
     CheckNanoVDBMajorant("fallback-rotated-neg-z", MakeFallbackTestGridWithActiveTile(),
                          rotMat, rotInv, rotVec);
+}
+
+namespace {
+
+template <typename F>
+nanovdb::GridHandle<NanoVDBBuffer> MakeDenseTestGrid(int n, double spacing, F density) {
+    nanovdb::GridBuilder<float> builder(0.f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto edit = builder.getAccessor();
+    for (int z = 0; z < n; ++z)
+        for (int y = 0; y < n; ++y)
+            for (int x = 0; x < n; ++x)
+                edit.setValue(nanovdb::Coord(x, y, z), density(x, y, z));
+    return builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        spacing, nanovdb::Vec3d(0, 0, 0), "density");
+}
+
+}  // namespace
+
+TEST(Majorant, NanoVDBLeafInterpolation) {
+    auto handle = MakeDenseTestGrid(16, 1, [](int x, int y, int z) {
+        return ((13 * x + 7 * y + z) % 37 + 1) / 37.f;
+    });
+    const auto &tree = handle.grid<float>()->tree();
+    NanoVDBMedium::FastNanoVDBAccessor cache(tree);
+    nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false> sample(tree);
+    // Interior, each face, edge and corner, then a leaf next to background.
+    for (int mask = 0; mask < 8; ++mask) {
+        for (int i = 0; i < 8; ++i) {
+            nanovdb::Vec3<float> p((mask & 1 ? 7 : i) + .3187f,
+                                   (mask & 2 ? 7 : i + 1) + .4639f,
+                                   (mask & 4 ? 7 : 15 - i) + .6191f);
+            EXPECT_EQ(sample(p), NanoVDBMedium::SampleNanoVDBTrilinear(cache, p));
+        }
+    }
+}
+
+TEST(Majorant, NanoVDBOptimizedTracking) {
+    auto handle = MakeDenseTestGrid(8, .7, [](int, int, int) { return 1.f; });
+    ConstantSpectrum sa(0.f), ss(2.f);
+    NanoVDBMedium volume(Transform(), &sa, &ss, 1, 0, std::move(handle), {}, 0, 0, 1,
+                         Allocator());
+    ASSERT_TRUE(volume.IsAchromatic());
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(.3f);
+    Ray ray(Point3f(.75f, 1.1f, 2.3f), Vector3f(.73f, .47f, -.27f), 0, &volume);
+    // Compare every crossing, including zero-length segments at a corner.
+    for (Ray r : {ray, Ray(Point3f(-1, -1, -1), Vector3f(1, 1, 1))}) {
+        NanoVDBMedium::AchromDDA dda;
+        Float tMax = 4;
+        Ray fast = r;
+        ASSERT_TRUE(volume.InitAchromaticDDA(fast, tMax, dda));
+        Float limit = 4;
+        NormalizeMajorantRay(r, limit);
+        auto iter = volume.SampleRay(r, limit, lambda);
+        bool done = false;
+        while (auto segment = iter.Next()) {
+            ASSERT_FALSE(done);
+            Float exit;
+            done = volume.AdvanceAchromaticDDA(dda, &exit);
+            ASSERT_EQ(segment->tMax, exit);
+        }
+        EXPECT_TRUE(done);
+    }
+
+    for (bool wavefront : {false, true}) {
+        RNG rng(11, 19), expected = rng;
+        Float u = .95f;
+        // The first event is real scattering in this constant medium. Only
+        // wavefront fetches its mode sample before traversing the grid.
+        if (wavefront)
+            expected.Uniform<Float>();
+        Point3f point;
+        bool hit = false;
+        SampleT_maj(ray, 4, u, expected, lambda,
+                    [&](Point3f p, MediumProperties, SampledSpectrum, SampledSpectrum) {
+                        point = p;
+                        hit = true;
+                        return false;
+                    });
+        ASSERT_TRUE(hit);
+        if (!wavefront)
+            expected.Uniform<Float>();
+
+        SampledSpectrum L(0.f), beta(1.f), ru(1.f), rl(1.f);
+        Point3f scatter;
+        PhaseFunction phase;
+        int depth = 0;
+        int64_t events = 0;
+        int mode = wavefront ? volume.DeltaTrackAchromatic<true>(
+                                   ray, 4, u, rng, lambda, depth, 5, L, beta, ru, rl,
+                                   &scatter, &phase, &events)
+                             : volume.DeltaTrackAchromatic(ray, 4, u, rng, lambda, depth,
+                                                           5, L, beta, ru, rl, &scatter,
+                                                           &phase, &events);
+        ASSERT_EQ(1, mode);
+        EXPECT_EQ(1, events);
+        EXPECT_EQ(point, scatter);
+        EXPECT_EQ(0, rng - expected);
+    }
+
+    // A segment that misses the grid must still consume its initial distance.
+    RNG rng(42, 7), expected = rng;
+    expected.Uniform<Float>();
+    SampledSpectrum tr(1.f), ru(1.f), rl(1.f);
+    Ray miss(Point3f(-2, -2, -2), Vector3f(-1, 0, 0), 0, &volume);
+    volume.RatioTrackAchromatic(miss, 1, rng, tr, rl, ru);
+    EXPECT_EQ(SampledSpectrum(1.f), tr);
+    EXPECT_EQ(0, rng - expected);
+}
+
+TEST(Majorant, ExtremeDirectionLengths) {
+    const Float step = sizeof(Float) == 4 ? Float(0x1p-80) : Float(0x1p-560);
+    ConstantSpectrum zero(0), one(1);
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    // Fix the optical depth at one while the squared length underflows or
+    // overflows. The ray length, extinction and collision point stay finite.
+    for (Float distance : {step, 1 / step}) {
+        HomogeneousMedium medium(&one, &zero, 1 / distance, &zero, 0, 0, Allocator());
+        Ray ray(Point3f(0, 0, 0), Vector3f(0, distance, 0), 0, &medium);
+        RNG rng(1);
+        int samples = 0;
+        auto visit = [&](Point3f p, MediumProperties, SampledSpectrum, SampledSpectrum) {
+            ++samples;
+            EXPECT_EQ(SampleExponential(.5f, Float(1)), p.y / distance);
+            return false;
+        };
+        SampledSpectrum tr = SampleT_maj(ray, 1, .875f, rng, lambda, visit);
+        EXPECT_EQ(0, samples);
+        EXPECT_EQ(FastExp(Float(-1)), tr[0]);
+        SampleT_maj(ray, 1, .5f, rng, lambda, visit);
+        EXPECT_EQ(1, samples);
+    }
 }

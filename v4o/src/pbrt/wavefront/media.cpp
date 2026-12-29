@@ -66,7 +66,7 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth, int sa
                 int64_t interactions = 0;
                 Point3f scatterP;
                 PhaseFunction scatterPhase;
-                int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda,
+                int rc = nvdb->DeltaTrackAchromatic<true>(ray, tMax, uDist, rng, lambda,
                                                     depthCopy, maxDepth, L, beta, r_u,
                                                     r_l, &scatterP, &scatterPhase,
                                                     &interactions);

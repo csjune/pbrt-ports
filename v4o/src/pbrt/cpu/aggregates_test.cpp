@@ -4,7 +4,10 @@
 
 #include <pbrt/cpu/aggregates.h>
 #include <pbrt/cpu/bvh_internal.h>
+#include <pbrt/materials.h>
 #include <pbrt/paramdict.h>
+#include <pbrt/samplers.h>
+#include <pbrt/scene.h>
 #include <pbrt/shapes.h>
 #include <pbrt/textures.h>
 #include <pbrt/util/buffercache.h>
@@ -244,4 +247,440 @@ TEST(BVHAggregate, MBVH8SlabCancellationWatertight) {
     EXPECT_TRUE(bvh.IntersectP(axial, Infinity));
     EXPECT_TRUE(bool(bvh.Intersect(axial, Infinity)));
 }
+
+TEST(BVHAggregate, GrazingShadowAtGenericLeaf) {
+    // Quantizing this disk's zero-width Y slab admits the endpoint. The
+    // uncompressed leaf rejects it even though the transformed ray hits.
+    Transform diskToRender = Translate(Vector3f(0, 2.4f, 5)) * RotateX(-90);
+    Transform renderToDisk = Inverse(diskToRender);
+    Disk disk(&diskToRender, &renderToDisk, false, 0, 2, 0, 360);
+    Transform center = Translate(Vector3f(0, -1.6f, 5));
+    Transform toSphere = Inverse(center);
+    Sphere sphere(&center, &toSphere, false, 1.5f, -1.5f, 1.5f, 360);
+    SimplePrimitive receiver(&disk, nullptr), other(&sphere, nullptr);
+    BVHAggregate bvh({&receiver, &other}, 1);
+
+    Ray ray(Point3f(-3.21307278f, 2.39995337f, 0.159076929f),
+            Vector3f(1.85490906f, 4.67300415e-5f, 4.53416443f));
+    Float tMax = 1 - ShadowEpsilon;
+    ASSERT_TRUE(disk.IntersectP(ray, tMax));
+    ASSERT_FALSE(disk.Bounds().IntersectP(ray.o, ray.d, tMax));
+    EXPECT_FALSE(bvh.IntersectP(ray, tMax));
+    EXPECT_FALSE(bvh.Intersect(ray, tMax).has_value());
+}
+
+TEST(BVHAggregate, SplitAxisOrderAtMediumBoundary) {
+    // The positive Y direction visits the disk first. Its distance bounds
+    // the conservative sphere interval before the second leaf is tested.
+    Transform diskToRender = Translate(Vector3f(0, -170, -50));
+    Transform renderToDisk = Inverse(diskToRender);
+    Disk disk(&diskToRender, &renderToDisk, false, 0, 1000, 0, 360);
+    Transform sphereToRender = Translate(Vector3f(0, -120, -50));
+    Transform renderToSphere = Inverse(sphereToRender);
+    Sphere sphere(&sphereToRender, &renderToSphere, false, 45, -45, 45, 360);
+    Ray ray(Point3f(.566702724f, -104.801994f, -37.4023094f),
+            Vector3f(-.728201091f, .591733336f, -.34579578f));
+    auto plane = disk.Intersect(ray);
+    auto unbounded = sphere.Intersect(ray);
+    ASSERT_TRUE(plane.has_value() && unbounded.has_value());
+    ASSERT_LT(unbounded->tHit, plane->tHit);
+    ASSERT_FALSE(sphere.IntersectP(ray, plane->tHit));
+
+    SimplePrimitive surface(&disk, nullptr), boundary(&sphere, nullptr);
+    BVHAggregate bvh({&boundary, &surface}, 1);
+    auto hit = bvh.Intersect(ray, Infinity);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(plane->tHit, hit->tHit);
+    EXPECT_EQ(plane->intr.n, hit->intr.n);
+}
 #endif
+
+TEST(BVHAggregate, InitialTriangleEndpoint) {
+    TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                      {{-1, -1, 4}, {1, -1, 4}, {0, 1, 4}}, {}, {}, {}, {}, Allocator());
+    auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive face(triangles[0], nullptr);
+    BVHAggregate bvh({&face}, 1);
+    KdTreeAggregate tree({&face});
+    for (Vector3f d : {Vector3f(0, 0, 1), Vector3f(.25f, .5f, 1)}) {
+        Ray ray(Point3f(-4 * d.x, -4 * d.y, 0), d);
+        for (Float limit : {NextFloatDown(Float(4)), Float(4), NextFloatUp(Float(4))}) {
+            bool expected = limit >= 4;
+            ASSERT_EQ(expected, face.IntersectP(ray, limit));
+            EXPECT_EQ(expected, tree.IntersectP(ray, limit));
+            EXPECT_EQ(expected, tree.Intersect(ray, limit).has_value());
+            EXPECT_EQ(expected, bvh.IntersectP(ray, limit));
+            EXPECT_EQ(expected, bvh.Intersect(ray, limit).has_value());
+        }
+    }
+}
+
+TEST(BVHAggregate, CoincidentTriangleOrder) {
+    // Both triangles overlap the ray at t=4. For sloping faces both child
+    // boxes survive and the last hit wins. For planar faces the second
+    // child's near distance equals tMax, so its box rejects the ray.
+    for (Float slope : {Float(.5), Float(0)}) {
+        std::vector<Point3f> p = {
+            {-3, -1, 4 - 3 * slope}, {1, -1, 4 + slope},     {0, 2, 4},
+            {-1, -1, 4 - slope},     {3, -1, 4 + 3 * slope}, {0, 2, 4}};
+        TriangleMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5}, p, {}, {}, {}, {1, 2},
+                          Allocator());
+        auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+        SimplePrimitive left(triangles[0], nullptr), right(triangles[1], nullptr);
+        FloatConstantTexture alpha(1);
+        GeometricPrimitive masked(triangles[0], nullptr, nullptr, {}, &alpha);
+        for (Primitive firstPrimitive : {Primitive(&left), Primitive(&masked)}) {
+            BVHAggregate bvh({firstPrimitive, &right}, 1);
+            for (int sign : {-1, 1}) {
+                Ray ray(Point3f(-sign, 0, 0), Vector3f(sign * .25f, 0, 1));
+                auto hit = bvh.Intersect(ray, Infinity);
+                ASSERT_TRUE(hit.has_value());
+                // The initial bound must admit either primitive at the
+                // endpoint. Ties after a hit still use the binary leaf order.
+                EXPECT_TRUE(bvh.IntersectP(ray, 4));
+                auto endpoint = bvh.Intersect(ray, 4);
+                ASSERT_TRUE(endpoint.has_value());
+                EXPECT_EQ(hit->intr.faceIndex, endpoint->intr.faceIndex);
+                EXPECT_FALSE(bvh.IntersectP(ray, Float(3.99)));
+                EXPECT_EQ(4, hit->tHit);
+                int first = sign < 0 ? 2 : 1;
+                EXPECT_EQ(slope ? 3 - first : first, hit->intr.faceIndex)
+                    << "slope=" << slope << " sign=" << sign;
+            }
+        }
+    }
+}
+
+TEST(BVHAggregate, LargeCoincidentLeaf) {
+    // Neither identical centroids nor identical Morton codes can be split.
+    // A count truncated to 16 bits loses the last face or creates an interior node.
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 0, 1, 2},
+                      {{-1, -1, 4}, {1, -1, 4}, {0, 2, 4}}, {}, {}, {}, {1, 2},
+                      Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(tris[0], nullptr), b(tris[1], nullptr);
+    for (int count : {65535, 65536, 65537}) {
+        std::vector<Primitive> prims(count, &a);
+        prims.back() = &b;
+        BVHAggregate bvh(std::move(prims), 1);
+        for (Float slope : {Float(0), Float(-.25)}) {
+            Ray ray(Point3f(-4 * slope, 0, 0), Vector3f(slope, 0, 1));
+            EXPECT_TRUE(bvh.IntersectP(ray, 4));
+            EXPECT_FALSE(bvh.IntersectP(ray, NextFloatDown(Float(4))));
+            auto hit = bvh.Intersect(ray, 4);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(2, hit->intr.faceIndex) << "count=" << count;
+        }
+    }
+}
+
+TEST(BVHAggregate, ParallelPartitionKeepsTieOrder) {
+    // Two coincident faces are the only ones in the left child. A single
+    // front/back swap moves the last face to index zero, ahead of face 1.
+    TriangleMesh mesh(
+        Transform(), false, {0, 1, 2, 0, 1, 2, 3, 4, 5},
+        {{-1, -1, 4}, {1, -1, 4}, {0, 2, 4}, {9, -1, 4}, {11, -1, 4}, {10, 2, 4}}, {}, {},
+        {}, {1, 2, 3}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(tris[0], nullptr), b(tris[1], nullptr), other(tris[2], nullptr);
+    std::vector<Primitive> prims(65536, &other);
+    prims[1] = &a;
+    prims.back() = &b;
+    BVHAggregate bvh(std::move(prims), 1);
+    auto hit = bvh.Intersect(Ray(Point3f(0, 0, 0), Vector3f(0, 0, 1)), Infinity);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(1, hit->intr.faceIndex);
+}
+
+TEST(BVHAggregate, DegenerateSiblingContributesToLeafBounds) {
+    // The line's centroid matches the triangle's. They share a leaf whose
+    // near distance is 3 even though the non-degenerate face begins at 4.
+    TriangleMesh mesh(
+        Transform(), false, {0, 1, 2, 3, 4, 5},
+        {{-1, -1, 4}, {1, -1, 4}, {0, 1, 4}, {0, 0, 3}, {0, 0, 4}, {0, 0, 5}}, {}, {}, {},
+        {1, 2}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive face(tris[0], nullptr), line(tris[1], nullptr);
+    BVHAggregate bvh({&face, &line}, 1);
+    Ray ray(Point3f(.1f, 0, 0), Vector3f(0, 0, 1));
+    EXPECT_TRUE(bvh.IntersectP(ray, 4));
+    auto hit = bvh.Intersect(ray, 4);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(1, hit->intr.faceIndex);
+}
+
+TEST(BVHAggregate, SubnormalRayCrossesSlab) {
+    // The ray reaches x=0 at t=1 and the first face at t=2. Its inverse
+    // x direction overflows even though both distances are finite.
+    Float dx = std::numeric_limits<Float>::min() / 16;
+    Ray ray(Point3f(-dx, 0, 0), Vector3f(dx, 1, 0));
+    // Exercise both the leaf-only root and a tree with interior nodes.
+    for (int count : {1, 128}) {
+        std::vector<Point3f> p;
+        std::vector<int> indices;
+        for (int i = 0; i < count; ++i) {
+            Float y = 2 + 4 * i;
+            p.push_back({0, y, -1});
+            p.push_back({1, y, 0});
+            p.push_back({0, y, 1});
+            for (int j = 0; j < 3; ++j)
+                indices.push_back(3 * i + j);
+        }
+        TriangleMesh mesh(Transform(), false, indices, p, {}, {}, {}, {}, Allocator());
+        auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+        std::vector<SimplePrimitive> storage;
+        std::vector<Primitive> prims;
+        storage.reserve(count);
+        for (Shape shape : tris) {
+            storage.emplace_back(shape, nullptr);
+            prims.push_back(&storage.back());
+        }
+        BVHAggregate bvh(std::move(prims), 1);
+        EXPECT_TRUE(storage[0].IntersectP(ray, 4));
+        EXPECT_FALSE(bvh.IntersectP(ray, 1));
+        EXPECT_TRUE(bvh.IntersectP(ray, 4));
+        auto hit = bvh.Intersect(ray, 4);
+        EXPECT_TRUE(hit.has_value());
+        if (hit)
+            EXPECT_EQ(2, hit->tHit);
+    }
+}
+
+TEST(KdTreeAggregate, CrossingAndParallelSplitPlane) {
+    // The wide triangle forces the root split at x=0. Only the narrow
+    // triangle can intersect at y=2. Mirror the scene to test both children.
+    for (Float s : {Float(-1), Float(1)}) {
+        TriangleMesh mesh(
+            Transform(), false, {0, 1, 2, 3, 4, 5},
+            {{-8 * s, 2, 2}, {0, 2, 2}, {0, 2, 3}, {0, 2, -1}, {s, 2, 0}, {0, 2, 1}}, {},
+            {}, {}, {}, Allocator());
+        auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+        SimplePrimitive wide(tris[0], nullptr), narrow(tris[1], nullptr);
+        KdTreeAggregate tree({&wide, &narrow});
+        for (Float dx :
+             {Float(0), -Float(0), s * std::numeric_limits<Float>::min() / 16}) {
+            // With nonzero dx the ray crosses x=0 at t=1 despite 1/dx
+            // overflowing. With either signed zero it stays on the split.
+            Ray ray(Point3f(-dx, 0, 0), Vector3f(dx, 1, 0));
+            EXPECT_TRUE(narrow.IntersectP(ray, 4));
+            EXPECT_FALSE(tree.IntersectP(ray, 1));
+            EXPECT_TRUE(tree.IntersectP(ray, 4));
+            auto hit = tree.Intersect(ray, 4);
+            EXPECT_TRUE(hit.has_value());
+            if (hit)
+                EXPECT_EQ(2, hit->tHit);
+        }
+    }
+}
+
+TEST(KdTreeAggregate, CoplanarRayFindsCloserSibling) {
+    // Below x=0 a hit at 3 precedes another split at 5. The other
+    // root child shares the ray interval and contains a hit at 2.
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+                      {{0, 2, -1},
+                       {1, 2, 0},
+                       {0, 2, 1},
+                       {0, 3, -1},
+                       {-8, 3, 0},
+                       {0, 3, 1},
+                       {0, 5, -1},
+                       {-8, 5, 0},
+                       {0, 5, 1},
+                       {0, 7, -1},
+                       {-8, 7, 0},
+                       {0, 7, 1}},
+                      {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(tris[0], nullptr), b(tris[1], nullptr), c(tris[2], nullptr),
+        d(tris[3], nullptr);
+    KdTreeAggregate tree({&a, &b, &c, &d});
+    for (Float dx : {Float(0), -Float(0)}) {
+        Ray ray(Point3f(0, 0, 0), Vector3f(dx, 1, 0));
+        auto hit = tree.Intersect(ray, 10);
+        EXPECT_TRUE(hit.has_value());
+        if (hit)
+            EXPECT_EQ(2, hit->tHit);
+    }
+}
+
+TEST(BVHAggregate, BilinearPatchTieOrder) {
+    // A patch rejects an equal t, so the first of two overlapping patches wins.
+    // Different centroids split on x. Identical centroids keep the input order.
+    for (Float offset : {0.f, .5f}) {
+        BilinearPatchMesh mesh(Transform(), false, {0, 1, 2, 3, 4, 5, 6, 7},
+                               {{-1 - offset, -1, 0}, {1 - offset, -1, 0},
+                                {-1 - offset, 1, 0}, {1 - offset, 1, 0},
+                                {-1 + offset, -1, 0}, {1 + offset, -1, 0},
+                                {-1 + offset, 1, 0}, {1 + offset, 1, 0}},
+                               {}, {}, {13, 19}, nullptr, Allocator());
+        auto patches = BilinearPatch::CreatePatches(&mesh, Allocator());
+        SimplePrimitive left(patches[0], nullptr), right(patches[1], nullptr);
+        BVHAggregate bvh({&left, &right});
+        for (Float dx : {-.5f, .5f, 0.f, -0.f}) {
+            Ray ray({-2 * dx, 0, -2}, {dx, 0, 1});
+            auto hit = bvh.Intersect(ray, Infinity);
+            ASSERT_TRUE(bool(hit));
+            EXPECT_EQ(2, hit->tHit);
+            EXPECT_EQ(offset > 0 && std::signbit(dx) ? 19 : 13, hit->intr.faceIndex);
+        }
+    }
+}
+
+TEST(BVHAggregate, CurveTieOrder) {
+    // A curve accepts an equal t. Keep the two centerlines in the same
+    // ray-normal plane so the second visited curve wins every time.
+    Transform id;
+    DiffuseMaterial left(nullptr, nullptr, nullptr), right(nullptr, nullptr, nullptr);
+    for (Float offset : {0.f, .0625f}) {
+        for (Float dx : {-.5f, .5f, 0.f, -0.f}) {
+            DirectCurveBatch curves;
+            DirectCurveState state;
+            state.renderFromObject = state.objectFromRender = &id;
+            for (int i = 0; i < 2; ++i) {
+                Float x = i ? offset : -offset, z = -dx * x;
+                Point3f cp[] = {{x, -1.5f, z}, {x, -.5f, z}, {x, .5f, z}, {x, 1.5f, z}};
+                state.materialIndex = i;
+                curves.PushParent(cp, .5f, .5f, curves.InternState(state), 0, 0);
+            }
+            BVHAggregate bvh({}, 1, BVHAggregate::SplitMethod::SAH, std::move(curves),
+                             {&left, &right});
+            Ray ray({-2 * dx, 0, -2}, Normalize(Vector3f(dx, 0, 1)));
+            auto hit = bvh.Intersect(ray, Infinity);
+            ASSERT_TRUE(bool(hit));
+            Material expected = offset > 0 && std::signbit(dx) ? &left : &right;
+            EXPECT_TRUE(hit->intr.material == expected);
+        }
+    }
+}
+
+TEST(BVHAggregate, MixedCurveTieOrder) {
+    // Each mesh expands to two primitives. Their bounds and the flat curve
+    // share a centroid, so the last declared shape wins the equal-t hit.
+    const std::string header = R"(
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+WorldBegin
+MakeNamedMaterial "surface" "string type" "diffuse"
+MakeNamedMaterial "strand" "string type" "diffuse"
+)";
+    const std::string mesh = R"(
+NamedMaterial "surface"
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 1]
+    "point3 P" [-1 -1 2  1 -1 2  0 1 2]
+)";
+    const std::string curve = R"(
+NamedMaterial "strand"
+Shape "curve" "string type" "flat" "float width" .5 "integer splitdepth" 0
+    "point3 P" [0 -1.5 2  0 -.5 2  0 .5 2  0 1.5 2]
+)";
+    for (bool curveLast : {false, true}) {
+        BasicScene scene;
+        BasicSceneBuilder builder(&scene);
+        ParseString(&builder, header + (curveLast ? mesh + curve : curve + mesh));
+        scene.GetCamera();
+        scene.GetSampler();
+        NamedTextures textures = scene.CreateTextures();
+        std::map<std::string, Material> named;
+        std::vector<Material> materials;
+        scene.CreateMaterials(textures, &named, &materials);
+        Primitive aggregate = scene.CreateAggregate(textures, {}, {}, named, materials);
+        auto hit = aggregate.Intersect(Ray({0, 0, 0}, {0, 0, 1}), Infinity);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(2, hit->tHit);
+        EXPECT_TRUE(hit->intr.material == named.at(curveLast ? "strand" : "surface"));
+    }
+}
+
+TEST(BVHAggregate, CurveStateAcrossObjectDefinitions) {
+    // Successive definitions can occupy the same builder allocation, but
+    // each owns its own interned material and transform indices.
+    BasicScene scene;
+    BasicSceneBuilder builder(&scene);
+    const std::string curve = R"(
+Shape "curve" "integer splitdepth" 0 "point3 P" [0 -1.5 2  0 -.5 2  0 .5 2  0 1.5 2]
+)";
+    ParseString(&builder, R"(
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+WorldBegin
+ObjectBegin "first"
+)" + curve + R"(
+ObjectEnd
+ObjectBegin "second"
+)" + curve + "ObjectEnd\n");
+    scene.GetCamera();
+    scene.GetSampler();
+    ASSERT_EQ(2u, scene.instanceDefinitions.size());
+    for (const auto &entry : scene.instanceDefinitions) {
+        const auto &definition = *entry.second;
+        const auto &batch = definition.directCurves;
+        ASSERT_EQ(1u, definition.shapes.size() + batch.Size());
+        if (!batch.Empty())
+            EXPECT_LT(batch[0].stateIdx, batch.states.size());
+    }
+}
+
+TEST(KdTreeAggregate, MaterializedImportedCurveOrder) {
+    // Three imported batches, each with a two-segment curve, an ordinary
+    // shape, then a single-segment curve. Adjacent batches share a boundary.
+    Transform id;
+    Point3f cp[] = {{-1, 0, 0}, {-.5f, 0, 0}, {.5f, 0, 0}, {1, 0, 0}};
+    DirectCurveBatch all;
+    for (int i = 0; i < 3; ++i) {
+        DirectCurveBatch imported;
+        DirectCurveState state;
+        state.renderFromObject = state.objectFromRender = &id;
+        state.materialIndex = i % 2;
+        uint32_t index = imported.InternState(state);
+        imported.PushParent(cp, .1f, .1f, index, 1, 0);
+        imported.BeginRun(1);
+        imported.PushParent(cp, .1f, .1f, index, 0, 0);
+        all.AppendMove(std::move(imported), i);
+    }
+
+    Sphere sphere(&id, &id, false, 1, -1, 1, 360);
+    SimplePrimitive ordinary(&sphere, nullptr);
+    DiffuseMaterial a(nullptr, nullptr, nullptr), b(nullptr, nullptr, nullptr);
+    std::unique_ptr<KdTreeAggregate> tree(KdTreeAggregate::Create(
+        {&ordinary, &ordinary, &ordinary}, ParameterDictionary(), std::move(all), {&a, &b}));
+    const auto &prims = tree->Primitives();
+    ASSERT_EQ(12u, prims.size());
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(prims[4 * i + 2] == Primitive(&ordinary));
+        for (int slot : {0, 1, 3}) {
+            auto *p = prims[4 * i + slot].Cast<SimplePrimitive>();
+            EXPECT_TRUE(p->GetShape().Is<Curve>());
+            EXPECT_TRUE(p->GetMaterial() == Material(i % 2 ? &b : &a));
+        }
+    }
+}
+
+TEST(BVHAggregate, SmallAdjacentTriangles) {
+    // At unit distance the coarse axial error can exceed the projected
+    // width, even though an axial ray has exactly zero transverse shear.
+    const Float h = sizeof(Float) == 4 ? Float(0x1p-21) : Float(0x1p-51);
+    TriangleMesh mesh(Transform(), false, {0, 1, 2, 0, 2, 3},
+                      {{-h, -h, 1}, {h, -h, 1}, {h, h, 1}, {-h, h, 1}},
+                      {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive a(tris[0], nullptr), b(tris[1], nullptr);
+    FloatConstantTexture mask(1);
+    GeometricPrimitive ma(tris[0], nullptr, nullptr, {}, &mask);
+    GeometricPrimitive mb(tris[1], nullptr, nullptr, {}, &mask);
+    BVHAggregate plain({&a, &b}), alpha({&ma, &mb});
+    for (Float x : {-h / 2, Float(0), h / 2}) {
+        Ray ray({x, 0, 0}, {0, 0, 1});
+        EXPECT_EQ(x >= 0, a.IntersectP(ray, 2));
+        EXPECT_EQ(x <= 0, b.IntersectP(ray, 2));
+        for (const BVHAggregate *bvh : {&plain, &alpha}) {
+            EXPECT_TRUE(bvh->IntersectP(ray, 2));
+            EXPECT_FALSE(bvh->IntersectP(ray, .5f));
+            auto hit = bvh->Intersect(ray, 2);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(1, hit->tHit);
+            for (Float z : {Float(-1), Float(1)}) {
+                Vector3f d(0, 0, z);
+                EXPECT_FALSE(bvh->IntersectP(Ray({x, 0, 1}, d), 2));
+                EXPECT_FALSE(bvh->IntersectP(hit->intr.SpawnRay(d), 2));
+            }
+        }
+    }
+}

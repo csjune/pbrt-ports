@@ -105,25 +105,6 @@ std::string PowerLightSampler::ToString() const {
 STAT_MEMORY_COUNTER("Memory/Light BVH", lightBVHBytes);
 STAT_INT_DISTRIBUTION("Integrator/Lights sampled per lookup", nLightsSampled);
 
-CompactLightBounds::Decoded CompactLightBounds::Decode(Vector3f scale) const {
-    Decoded d;
-    Vector3f half;
-    for (int i = 0; i < 3; ++i) {
-        d.center[i] = Float(int(qb[0][i]) + int(qb[1][i]));
-        half[i] = Float(int(qb[1][i]) - int(qb[0][i])) * scale[i];
-    }
-    d.radius2 = LengthSquared(half);
-    d.radius = std::sqrt(d.radius2);
-    d.axis = Vector3f(w);
-    constexpr Float kCosScale = Float(2) / Float(32767);
-    d.cosO = Float(qCosTheta_o) * kCosScale - 1;
-    d.cosE = Float(qCosTheta_e) * kCosScale - 1;
-    d.sinO = SafeSqrt(1 - Sqr(d.cosO));
-    d.phi = phi;
-    d.twoSided = twoSided;
-    return d;
-}
-
 // BVHLightSampler Method Definitions
 BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc)
     : lights(lights.begin(), lights.end(), alloc),
@@ -148,9 +129,8 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
         buildBVH(bvhLights, 0, bvhLights.size(), 0, 0);
     Float denom = Float(infiniteLights.size() + (nodes.empty() ? 0 : 1));
     pInfinite = (denom > 0) ? (Float(infiniteLights.size()) / denom) : Float(0);
-    infiniteLightPMF = (denom > 0) ? (Float(1) / denom) : Float(0);
-    halfDiagScale =
-        (allLightBounds.pMax - allLightBounds.pMin) * (Float(0.5) / Float(65535));
+    // The separate PMF query uses a float reciprocal even in v4 FP64.
+    infiniteLightPMF = denom > 0 ? 1.f / float(denom) : 0.f;
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
     !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
     siblings.reserve(nodes.size() / 2);
@@ -158,8 +138,8 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
         auto &node = nodes[i];
         if (!node.isLeaf) {
             node.siblingIndex = siblings.size();
-            siblings.push_back({{nodes[i + 1].lightBounds.Decode(halfDiagScale),
-                                 nodes[node.childOrLightIndex].lightBounds.Decode(halfDiagScale)}});
+            siblings.push_back({{nodes[i + 1].lightBounds.Decode(allLightBounds),
+                                 nodes[node.childOrLightIndex].lightBounds.Decode(allLightBounds)}});
         }
     }
 #endif
@@ -212,20 +192,15 @@ std::pair<int, LightBounds> BVHLightSampler::buildBVH(
             bucketLightBounds[b] = Union(bucketLightBounds[b], bvhLights[i].second);
         }
 
-        // Compute prefix (below) and suffix (above) LightBounds in O(nBuckets)
-        LightBounds below[nBuckets - 1], above[nBuckets - 1];
-        below[0] = bucketLightBounds[0];
-        for (int i = 1; i < nBuckets - 1; ++i)
-            below[i] = Union(below[i - 1], bucketLightBounds[i]);
-
-        above[nBuckets - 2] = bucketLightBounds[nBuckets - 1];
-        for (int i = nBuckets - 3; i >= 0; --i)
-            above[i] = Union(bucketLightBounds[i + 1], above[i + 1]);
-
-        // Find light split that minimizes SAH metric (preserve exact upstream i = 1..nBuckets-2)
+        // Cone union is not associative. Accumulate both sides in ascending
+        // bucket order as in v4, or the cost can select a different split.
+        LightBounds below = bucketLightBounds[0];
         for (int i = 1; i < nBuckets - 1; ++i) {
-            Float cost = EvaluateCost(below[i], bounds, dim) +
-                         EvaluateCost(above[i], bounds, dim);
+            below = Union(below, bucketLightBounds[i]);
+            LightBounds above;
+            for (int j = i + 1; j < nBuckets; ++j)
+                above = Union(above, bucketLightBounds[j]);
+            Float cost = EvaluateCost(below, bounds, dim) + EvaluateCost(above, bounds, dim);
             if (cost > 0 && cost < minCost) {
                 minCost = cost;
                 minCostSplitBucket = i;

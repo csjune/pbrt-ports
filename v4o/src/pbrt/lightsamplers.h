@@ -147,148 +147,72 @@ class CompactLightBounds {
 
     PBRT_CPU_GPU
     Float Importance(Point3f p, Normal3f n, const Bounds3f &allb) const {
-#ifndef PBRT_CONSERVATIVE_FP
-        Vector3f pRel = p - allb.pMin;
-        Vector3f halfDiagScale = (allb.pMax - allb.pMin) * (Float(0.5) / Float(65535));
-        Vector3f diff(pRel.x - Float(int(qb[0][0]) + int(qb[1][0])) * halfDiagScale.x,
-                      pRel.y - Float(int(qb[0][1]) + int(qb[1][1])) * halfDiagScale.y,
-                      pRel.z - Float(int(qb[0][2]) + int(qb[1][2])) * halfDiagScale.z);
-        Vector3f halfDiag(Float(int(qb[1][0]) - int(qb[0][0])) * halfDiagScale.x,
-                          Float(int(qb[1][1]) - int(qb[0][1])) * halfDiagScale.y,
-                          Float(int(qb[1][2]) - int(qb[0][2])) * halfDiagScale.z);
-        Float rawD2 = LengthSquared(diff);
-        Float radius2 = LengthSquared(halfDiag);
-        Float radius = std::sqrt(radius2);
-        Float d2 = ImportanceDenominator(rawD2, radius);
-
-        Float cosTheta_o = Float(qCosTheta_o) * (Float(2) / Float(32767)) - Float(1);
-        Float cosTheta_e = Float(qCosTheta_e) * (Float(2) / Float(32767)) - Float(1);
-
-        Float invD = (rawD2 > 0) ? Float(1) / std::sqrt(rawD2) : Float(0);
-        Vector3f wi = diff * invD;
-        Float cosTheta_w = Dot(Vector3f(w), wi);
-        if (twoSided)
-            cosTheta_w = std::abs(cosTheta_w);
-        Float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
-
-        bool inside = rawD2 < radius2;
-        Float sin2ThetaMax = inside ? Float(0) : std::min<Float>(1, radius2 * Sqr(invD));
-        Float cosTheta_b = inside ? Float(-1) : std::sqrt(std::max<Float>(0, 1 - sin2ThetaMax));
-        Float sinTheta_b = inside ? Float(0) : std::min<Float>(1, radius * invD);
-
-        Float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
-        Float cosTheta_x = (cosTheta_w > cosTheta_o)
-                               ? Float(1)
-                               : (cosTheta_w * cosTheta_o + sinTheta_w * sinTheta_o);
-        Float sinTheta_x = (cosTheta_w > cosTheta_o)
-                               ? Float(0)
-                               : (sinTheta_w * cosTheta_o - cosTheta_w * sinTheta_o);
-        Float cosThetap = (cosTheta_x > cosTheta_b)
-                              ? Float(1)
-                              : (cosTheta_x * cosTheta_b + sinTheta_x * sinTheta_b);
-        if (cosThetap <= cosTheta_e)
-            return 0;
-
-        Float importance = std::min(phi * cosThetap / d2, std::numeric_limits<Float>::max());
-        DCHECK_GE(importance, -1e-3);
-        if (n != Normal3f(0, 0, 0)) {
-            Float cosTheta_i = AbsDot(wi, n);
-            Float sinTheta_i = SafeSqrt(1 - Sqr(cosTheta_i));
-            Float cosThetap_i = (cosTheta_i > cosTheta_b)
-                                    ? Float(1)
-                                    : (cosTheta_i * cosTheta_b + sinTheta_i * sinTheta_b);
-            importance *= cosThetap_i;
-        }
-        return std::max<Float>(importance, 0);
-#else
-        Bounds3f bounds = Bounds(allb);
-        Float cosTheta_o = CosTheta_o(), cosTheta_e = CosTheta_e();
-        // Return importance for light bounds at reference point
-        Point3f pc = (bounds.pMin + bounds.pMax) * Float(0.5);
-        Vector3f diff = p - pc;
-        Float rawD2 = LengthSquared(diff);
-        Vector3f halfDiag = bounds.pMax - pc;
-        Float radius2 = LengthSquared(halfDiag);
-        Float radius = std::sqrt(radius2);
-        Float d2 = ImportanceDenominator(rawD2, radius);
-
-        // Define cosine and sine clamped subtraction lambdas
-        auto cosSubClamped = [](Float sinTheta_a, Float cosTheta_a, Float sinTheta_b,
-                                Float cosTheta_b) -> Float {
-            if (cosTheta_a > cosTheta_b)
-                return 1;
-            return cosTheta_a * cosTheta_b + sinTheta_a * sinTheta_b;
-        };
-
-        auto sinSubClamped = [](Float sinTheta_a, Float cosTheta_a, Float sinTheta_b,
-                                Float cosTheta_b) -> Float {
-            if (cosTheta_a > cosTheta_b)
-                return 0;
-            return sinTheta_a * cosTheta_b - cosTheta_a * sinTheta_b;
-        };
-
-        // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
-        Vector3f wi = (rawD2 > 0) ? (diff / std::sqrt(rawD2)) : Vector3f(0, 0, 0);
-        Float cosTheta_w = Dot(Vector3f(w), wi);
-        if (twoSided)
-            cosTheta_w = std::abs(cosTheta_w);
-        Float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
-
-        // Compute $\cos\,\theta_\roman{b}$ and $\sin\,\theta_\roman{b}$ directly without
-        // BoundSubtendedDirections' redundant BoundingSphere + Normalize + sqrt
-        Float cosTheta_b, sinTheta_b;
-        if (rawD2 < radius2) {
-            cosTheta_b = -1;
-            sinTheta_b = 0;
-        } else {
-            Float sin2ThetaMax = rawD2 > 0 ? radius2 / rawD2 : 0;
-            cosTheta_b = SafeSqrt(1 - sin2ThetaMax);
-            sinTheta_b = SafeSqrt(sin2ThetaMax);
-        }
-
-        // Compute $\cos\,\theta'$ and test against $\cos\,\theta_\roman{e}$
-        Float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
-        Float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        Float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        Float cosThetap = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
-        if (cosThetap <= cosTheta_e)
-            return 0;
-
-        // Return final importance at reference point
-        Float importance = std::min(phi * cosThetap / d2, std::numeric_limits<Float>::max());
-        DCHECK_GE(importance, -1e-3);
-        // Account for $\cos\theta_\roman{i}$ in importance at surfaces
-        if (n != Normal3f(0, 0, 0)) {
-            Float cosTheta_i = AbsDot(wi, n);
-            Float sinTheta_i = SafeSqrt(1 - Sqr(cosTheta_i));
-            Float cosThetap_i =
-                cosSubClamped(sinTheta_i, cosTheta_i, sinTheta_b, cosTheta_b);
-            importance *= cosThetap_i;
-        }
-
-        importance = std::max<Float>(importance, 0);
-        return importance;
-#endif
+        return Decode(allb).Importance(p, n);
     }
 
-    // Decode both children together. Centers are in half-quantization units:
-    // the final scale must stay in the fused subtraction from pRel. Rounding
-    // a render-space center to float here would change the sampling PMF.
+    // Cache the rounded values used by v4. The bounding sphere radius used for
+    // the cone and half of the diagonal used for distance clamping can differ.
     struct Decoded {
-        Vector3f center, axis;
-        Float radius2, radius, cosO, sinO, cosE, phi;
+        Point3f center;
+        Vector3f axis;
+        Float radius2, minDistance, cosO, sinO, cosE, phi;
         bool twoSided;
+
+        PBRT_CPU_GPU
+        Float Importance(Point3f p, Normal3f n) const {
+            Vector3f diff = p - center;
+            Float rawD2 = LengthSquared(diff);
+            Vector3f wi = (rawD2 > 0) ? diff / std::sqrt(rawD2) : Vector3f(0, 0, 0);
+            Float cosW = Dot(axis, wi);
+            if (twoSided)
+                cosW = std::abs(cosW);
+            Float sinW = SafeSqrt(1 - Sqr(cosW));
+
+            // BoundSubtendedDirections returns the full sphere for an interior
+            // point and a zero-width cone for a coincident point light.
+            Float cosB = rawD2 < radius2 ? -1 :
+                         rawD2 > 0 ? SafeSqrt(1 - radius2 / rawD2) : 1;
+            Float sinB = SafeSqrt(1 - Sqr(cosB));
+            Float cosX = cosW > cosO ? 1 : cosW * cosO + sinW * sinO;
+            Float sinX = cosW > cosO ? 0 : sinW * cosO - cosW * sinO;
+            Float cosP = cosX > cosB ? 1 : cosX * cosB + sinX * sinB;
+            if (cosP <= cosE)
+                return 0;
+
+            Float d2 = ImportanceDenominator(rawD2, minDistance);
+            Float importance = std::min(phi * cosP / d2, std::numeric_limits<Float>::max());
+            if (n != Normal3f(0, 0, 0)) {
+                Float cosI = AbsDot(wi, n);
+                Float sinI = SafeSqrt(1 - Sqr(cosI));
+                importance *= cosI > cosB ? 1 : cosI * cosB + sinI * sinB;
+            }
+            return std::max<Float>(importance, 0);
+        }
     };
     struct Siblings {
         Decoded child[2];
     };
-    Decoded Decode(Vector3f scale) const;
+    PBRT_CPU_GPU
+    Decoded Decode(const Bounds3f &allb) const {
+        Bounds3f b = Bounds(allb);
+        Float radius;
+        Decoded d;
+        b.BoundingSphere(&d.center, &radius);
+        d.radius2 = Sqr(radius);
+        d.minDistance = Length(b.Diagonal()) / 2;
+        d.axis = Vector3f(w);
+        d.cosO = CosTheta_o();
+        d.cosE = CosTheta_e();
+        d.sinO = SafeSqrt(1 - Sqr(d.cosO));
+        d.phi = phi;
+        d.twoSided = twoSided;
+        return d;
+    }
 
     // Sample and PMF must evaluate the same weights. Inlining this kernel
     // separately can change FMA contraction between the two paths under PGO.
     PBRT_NOINLINE
-    static void Importance2(const Siblings &siblings, Vector3f pRel,
-                            Vector3f halfDiagScale, Normal3f n, bool hasNormal,
+    static void Importance2(const Siblings &siblings, Point3f p, Normal3f n, bool hasNormal,
                             Float *imp0, Float *imp1) {
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
     !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
@@ -303,15 +227,9 @@ class CompactLightBounds {
             return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3)));
         };
 
-        auto offset = [&](Vector3f center) {
-            return Vector3f(pRel.x - center.x * halfDiagScale.x,
-                            pRel.y - center.y * halfDiagScale.y,
-                            pRel.z - center.z * halfDiagScale.z);
-        };
-        Vector3f diff0 = offset(b0.center), diff1 = offset(b1.center);
+        Vector3f diff0 = p - b0.center, diff1 = p - b1.center;
         float rawD2_0 = LengthSquared(diff0), rawD2_1 = LengthSquared(diff1);
         float rad2_0 = b0.radius2, rad2_1 = b1.radius2;
-        float rad0 = b0.radius, rad1 = b1.radius;
         float cosO0 = b0.cosO, cosO1 = b1.cosO;
         float sinO0 = b0.sinO, sinO1 = b1.sinO;
         float cosE0 = b0.cosE, cosE1 = b1.cosE;
@@ -320,11 +238,9 @@ class CompactLightBounds {
         __m128 positive = _mm_cmpgt_ps(vRawD2, _mm_setzero_ps());
         __m128 safe = _mm_or_ps(_mm_and_ps(positive, vRawD2),
                                 _mm_andnot_ps(positive, _mm_set1_ps(1.f)));
-        __m128 r = _mm_and_ps(positive, _mm_div_ps(_mm_set1_ps(1.f), _mm_sqrt_ps(safe)));
-        float invD0 = _mm_cvtss_f32(r), invD1 = lane1(r);
-
-        Vector3f wi0 = diff0 * invD0;
-        Vector3f wi1 = diff1 * invD1;
+        __m128 distances = _mm_sqrt_ps(safe);
+        Vector3f wi0 = rawD2_0 > 0 ? diff0 / _mm_cvtss_f32(distances) : Vector3f(0, 0, 0);
+        Vector3f wi1 = rawD2_1 > 0 ? diff1 / lane1(distances) : Vector3f(0, 0, 0);
 
         float cosW0 = Dot(b0.axis, wi0);
         if (b0.twoSided)
@@ -335,8 +251,8 @@ class CompactLightBounds {
 
         bool in0 = rawD2_0 < rad2_0;
         bool in1 = rawD2_1 < rad2_1;
-        float sin2Max0 = in0 ? 0.f : std::min(1.f, rad2_0 * invD0 * invD0);
-        float sin2Max1 = in1 ? 0.f : std::min(1.f, rad2_1 * invD1 * invD1);
+        float sin2Max0 = in0 || rawD2_0 == 0 ? 0.f : rad2_0 / rawD2_0;
+        float sin2Max1 = in1 || rawD2_1 == 0 ? 0.f : rad2_1 / rawD2_1;
 
         // 4-wide sqrt #2: [sinTheta_w0, sinTheta_w1, cosTheta_b0, cosTheta_b1]
         __m128 sq2 = _mm_max_ps(
@@ -347,8 +263,8 @@ class CompactLightBounds {
         float sinW0 = _mm_cvtss_f32(rt2), sinW1 = lane1(rt2);
         float cosB0 = in0 ? -1.f : lane2(rt2);
         float cosB1 = in1 ? -1.f : lane3(rt2);
-        float sinB0 = in0 ? 0.f : std::min(1.f, rad0 * invD0);
-        float sinB1 = in1 ? 0.f : std::min(1.f, rad1 * invD1);
+        float sinB0 = SafeSqrt(1 - Sqr(cosB0));
+        float sinB1 = SafeSqrt(1 - Sqr(cosB1));
 
         float cosX0 = (cosW0 > cosO0) ? 1.f : (cosW0 * cosO0 + sinW0 * sinO0);
         float sinX0 = (cosW0 > cosO0) ? 0.f : (sinW0 * cosO0 - cosW0 * sinO0);
@@ -371,17 +287,17 @@ class CompactLightBounds {
             cosPi1 = (cosI1 > cosB1) ? 1.f : (cosI1 * cosB1 + lane1(rt3) * sinB1);
         }
 
-        float num0 = (cosP0 > cosE0 && cosP0 > 0.f) ? (b0.phi * cosP0 * cosPi0) : 0.f;
-        float num1 = (cosP1 > cosE1 && cosP1 > 0.f) ? (b1.phi * cosP1 * cosPi1) : 0.f;
-        float d2_0 = ImportanceDenominator(rawD2_0, rad0);
-        float d2_1 = ImportanceDenominator(rawD2_1, rad1);
+        float num0 = (cosP0 > cosE0 && cosP0 > 0.f) ? (b0.phi * cosP0) : 0.f;
+        float num1 = (cosP1 > cosE1 && cosP1 > 0.f) ? (b1.phi * cosP1) : 0.f;
+        float d2_0 = ImportanceDenominator(rawD2_0, b0.minDistance);
+        float d2_1 = ImportanceDenominator(rawD2_1, b1.minDistance);
         __m128 vImp = _mm_div_ps(_mm_setr_ps(num0, num1, 0.f, 0.f),
                                  _mm_setr_ps(num0 > 0.f ? d2_0 : 1.f,
                                              num1 > 0.f ? d2_1 : 1.f, 1.f, 1.f));
         vImp = _mm_max_ps(vImp, _mm_setzero_ps());
         vImp = _mm_min_ps(vImp, _mm_set1_ps(std::numeric_limits<float>::max()));
-        *imp0 = _mm_cvtss_f32(vImp);
-        *imp1 = lane1(vImp);
+        *imp0 = _mm_cvtss_f32(vImp) * cosPi0;
+        *imp1 = lane1(vImp) * cosPi1;
 #endif
     }
 
@@ -471,7 +387,10 @@ class BVHLightSampler {
             u /= pInfinite;
             int index =
                 std::min<int>(u * infiniteLights.size(), infiniteLights.size() - 1);
-            return SampledLight{infiniteLights[index], infiniteLightPMF};
+            // v4 normalizes the infinite-light branch in two steps. A
+            // single reciprocal rounds differently for five distant lights.
+            Float pmf = pInfinite / infiniteLights.size();
+            return SampledLight{infiniteLights[index], pmf};
 
         } else {
             // Traverse light BVH to sample light
@@ -480,7 +399,6 @@ class BVHLightSampler {
             // Declare common variables for light BVH traversal
             Point3f p = ctx.p();
             Normal3f n = ctx.ns;
-            Vector3f pRel = p - allLightBounds.pMin;
             bool hasNormal = (n != Normal3f(0, 0, 0));
             u = std::min<Float>((u - pInfinite) / (1 - pInfinite), OneMinusEpsilon);
             int nodeIndex = 0;
@@ -492,7 +410,7 @@ class BVHLightSampler {
                 if (!node.isLeaf) {
                     // Compute light BVH child node importances in 2-wide pair
                     Float c0, c1;
-                    ChildImportances(nodeIndex, p, pRel, n, hasNormal, &c0, &c1);
+                    ChildImportances(nodeIndex, p, n, hasNormal, &c0, &c1);
                     Float sum = ImportanceSum(c0, c1);
                     if (!(sum > 0))
                         return {};
@@ -539,7 +457,6 @@ class BVHLightSampler {
         uint64_t bitTrail = *bitTrailPtr;
         Point3f p = ctx.p();
         Normal3f n = ctx.ns;
-        Vector3f pRel = p - allLightBounds.pMin;
         bool hasNormal = (n != Normal3f(0, 0, 0));
 
         Float pmf = 1 - pInfinite;
@@ -554,7 +471,7 @@ class BVHLightSampler {
             }
             // Compute child importances and update PMF for current node
             Float ci[2];
-            ChildImportances(nodeIndex, p, pRel, n, hasNormal, &ci[0], &ci[1]);
+            ChildImportances(nodeIndex, p, n, hasNormal, &ci[0], &ci[1]);
             Float sum = ImportanceSum(ci[0], ci[1]);
             if (!(sum > 0) || !(ci[bitTrail & 1] > 0))
                 return 0;
@@ -599,13 +516,13 @@ class BVHLightSampler {
     }
 
     PBRT_CPU_GPU
-    void ChildImportances(int index, Point3f p, Vector3f pRel, Normal3f n,
+    void ChildImportances(int index, Point3f p, Normal3f n,
                           bool hasNormal, Float *c0, Float *c1) const {
         const auto &node = nodes[index];
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
     !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
-        CompactLightBounds::Importance2(siblings[node.siblingIndex], pRel,
-                                        halfDiagScale, n, hasNormal, c0, c1);
+        CompactLightBounds::Importance2(siblings[node.siblingIndex], p, n, hasNormal,
+                                        c0, c1);
 #else
         *c0 = nodes[index + 1].lightBounds.Importance(p, n, allLightBounds);
         *c1 = nodes[node.childOrLightIndex].lightBounds.Importance(p, n, allLightBounds);
@@ -635,7 +552,6 @@ class BVHLightSampler {
     pstd::vector<Light> lights;
     pstd::vector<Light> infiniteLights;
     Bounds3f allLightBounds;
-    Vector3f halfDiagScale;
     Float pInfinite = 0;
     Float infiniteLightPMF = 0;
     pstd::vector<LightBVHNode> nodes;

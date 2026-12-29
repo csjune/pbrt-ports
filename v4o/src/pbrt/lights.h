@@ -232,9 +232,10 @@ class PointLight : public LightBase {
                                            SampledWavelengths lambda,
                                            bool allowIncompletePDF) const {
         Vector3f wi = Normalize(pLight - ctx.p());
-        Float invDist2 = Float(1) / DistanceSquared(pLight, ctx.p());
-        SampledSpectrum Li = isConstSpectrum ? SampledSpectrum(constVal * invDist2)
-                                             : (scale * invDist2 * I->Sample(lambda));
+        // Match v4's multiplication followed by division in each wavelength.
+        SampledSpectrum intensity = isConstSpectrum ? SampledSpectrum(constVal)
+                                                    : scale * I->Sample(lambda);
+        SampledSpectrum Li = intensity / DistanceSquared(pLight, ctx.p());
         return LightLiSample(Li, wi, 1, Interaction(pLight, &mediumInterface));
     }
 
@@ -302,10 +303,7 @@ class DistantLight : public LightBase {
     pstd::optional<LightLiSample> SampleLi(LightSampleContext ctx, Point2f u,
                                            SampledWavelengths lambda,
                                            bool allowIncompletePDF) const {
-        Point3f p = ctx.p();
-        Float r2 = 2 * sceneRadius;
-        Point3f pOutside(FMA(wLight.x, r2, p.x), FMA(wLight.y, r2, p.y),
-                         FMA(wLight.z, r2, p.z));
+        Point3f pOutside = ctx.p() + wLight * (2 * sceneRadius);
         SampledSpectrum Le = isConstSpectrum ? SampledSpectrum(constVal)
                                              : (scale * Lemit->Sample(lambda));
         return LightLiSample(Le, wLight, 1, Interaction(pOutside, nullptr));
@@ -648,9 +646,7 @@ class ImageInfiniteLight : public LightBase {
         Float pdf = mapPDF / (4 * Pi);
 
         // Return radiance value for infinite light direction
-        Point3f p = ctx.p();
-        Float r2 = 2 * sceneRadius;
-        Point3f pLight(FMA(wi.x, r2, p.x), FMA(wi.y, r2, p.y), FMA(wi.z, r2, p.z));
+        Point3f pLight = ctx.p() + wi * (2 * sceneRadius);
         return LightLiSample(
             ImageLe(uv, lambda), wi, pdf,
             Interaction(pLight, &mediumInterface));

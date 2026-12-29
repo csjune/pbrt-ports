@@ -202,49 +202,7 @@ std::string SampledWavelengths::ToString() const {
     return r;
 }
 
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-namespace {
-constexpr int nCIESamplesInit = 471;
-alignas(16) float CIE_XYZ[nCIESamplesInit][4];
-}  // namespace
-#endif
-
 PBRT_CPU_GPU XYZ SampledSpectrum::ToXYZ(const SampledWavelengths &lambda) const {
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-    __m128 lv = _mm_load_ps(lambda.LambdaData());
-    __m128 fl = detail::SpectrumFloorPS(lv);
-    __m128 inc = _mm_and_ps(_mm_cmpge_ps(_mm_sub_ps(lv, fl), _mm_set1_ps(0.5f)),
-                            _mm_set1_ps(1.0f));
-    alignas(16) int offsets[4];
-    _mm_store_si128((__m128i *)offsets,
-                    _mm_sub_epi32(_mm_cvttps_epi32(_mm_add_ps(fl, inc)),
-                                  _mm_set1_epi32(int(Lambda_min))));
-
-    __m128 pdf = _mm_load_ps(lambda.PDFData());
-    __m128 nzMask = _mm_cmpneq_ps(pdf, _mm_setzero_ps());
-    __m128 wv = _mm_and_ps(nzMask, _mm_div_ps(_mm_load_ps(values.data()), pdf));
-
-    __m128 sum = _mm_setzero_ps();
-    if (unsigned(offsets[0]) < unsigned(nCIESamplesInit))
-        sum = _mm_mul_ps(_mm_shuffle_ps(wv, wv, _MM_SHUFFLE(0, 0, 0, 0)),
-                         _mm_load_ps(CIE_XYZ[offsets[0]]));
-    if (unsigned(offsets[1]) < unsigned(nCIESamplesInit))
-        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_shuffle_ps(wv, wv, _MM_SHUFFLE(1, 1, 1, 1)),
-                                         _mm_load_ps(CIE_XYZ[offsets[1]])));
-    if (unsigned(offsets[2]) < unsigned(nCIESamplesInit))
-        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_shuffle_ps(wv, wv, _MM_SHUFFLE(2, 2, 2, 2)),
-                                         _mm_load_ps(CIE_XYZ[offsets[2]])));
-    if (unsigned(offsets[3]) < unsigned(nCIESamplesInit))
-        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_shuffle_ps(wv, wv, _MM_SHUFFLE(3, 3, 3, 3)),
-                                         _mm_load_ps(CIE_XYZ[offsets[3]])));
-
-    constexpr float invScale = 1.f / (float(NSpectrumSamples) * float(CIE_Y_integral));
-    sum = _mm_mul_ps(sum, _mm_set1_ps(invScale));
-    float xOut = _mm_cvtss_f32(sum);
-    float yOut = _mm_cvtss_f32(_mm_shuffle_ps(sum, sum, _MM_SHUFFLE(1, 1, 1, 1)));
-    float zOut = _mm_cvtss_f32(_mm_movehl_ps(sum, sum));
-    return XYZ(xOut, yOut, zOut);
-#else
     // Sample the $X$, $Y$, and $Z$ matching curves at _lambda_
     SampledSpectrum X = Spectra::X().Sample(lambda);
     SampledSpectrum Y = Spectra::Y().Sample(lambda);
@@ -255,37 +213,14 @@ PBRT_CPU_GPU XYZ SampledSpectrum::ToXYZ(const SampledWavelengths &lambda) const 
     return XYZ(SafeDiv(X * *this, pdf).Average(), SafeDiv(Y * *this, pdf).Average(),
                SafeDiv(Z * *this, pdf).Average()) /
            CIE_Y_integral;
-#endif
 }
 
 PBRT_CPU_GPU Float SampledSpectrum::y(const SampledWavelengths &lambda) const {
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-    __m128 lv = _mm_load_ps(lambda.LambdaData());
-    __m128 fl = detail::SpectrumFloorPS(lv);
-    __m128 inc = _mm_and_ps(_mm_cmpge_ps(_mm_sub_ps(lv, fl), _mm_set1_ps(0.5f)),
-                            _mm_set1_ps(1.0f));
-    alignas(16) int offsets[4];
-    _mm_store_si128((__m128i *)offsets,
-                    _mm_sub_epi32(_mm_cvttps_epi32(_mm_add_ps(fl, inc)),
-                                  _mm_set1_epi32(int(Lambda_min))));
-
-    __m128 pdf = _mm_load_ps(lambda.PDFData());
-    __m128 nzMask = _mm_cmpneq_ps(pdf, _mm_setzero_ps());
-    __m128 wv = _mm_and_ps(nzMask, _mm_div_ps(_mm_load_ps(values.data()), pdf));
-    alignas(16) float w[4];
-    _mm_store_ps(w, wv);
-
-    float ySum = 0.f;
-    for (int i = 0; i < NSpectrumSamples; ++i)
-        if (unsigned(offsets[i]) < unsigned(nCIESamplesInit))
-            ySum += w[i] * CIE_XYZ[offsets[i]][1];
-    constexpr float invScale = 1.f / (float(NSpectrumSamples) * float(CIE_Y_integral));
-    return ySum * invScale;
-#else
+    // MLT uses this value to accept mutations. Weight the spectrum before
+    // dividing by the wavelength PDF, just as in ToXYZ.
     SampledSpectrum Ys = Spectra::Y().Sample(lambda);
     SampledSpectrum pdf = lambda.PDF();
     return SafeDiv(Ys * *this, pdf).Average() / CIE_Y_integral;
-#endif
 }
 
 PBRT_CPU_GPU RGB SampledSpectrum::ToRGB(const SampledWavelengths &lambda,
@@ -656,20 +591,6 @@ const Float CIE_lambda[nCIESamples] = {
     785, 786, 787, 788, 789, 790, 791, 792, 793, 794, 795, 796, 797, 798, 799, 800, 801,
     802, 803, 804, 805, 806, 807, 808, 809, 810, 811, 812, 813, 814, 815, 816, 817, 818,
     819, 820, 821, 822, 823, 824, 825, 826, 827, 828, 829, 830};
-
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-static_assert(nCIESamples == nCIESamplesInit, "CIE sample count mismatch");
-struct CIE_XYZTableInitializer {
-    CIE_XYZTableInitializer() {
-        for (int i = 0; i < nCIESamples; ++i) {
-            CIE_XYZ[i][0] = float(CIE_X[i]);
-            CIE_XYZ[i][1] = float(CIE_Y[i]);
-            CIE_XYZ[i][2] = float(CIE_Z[i]);
-            CIE_XYZ[i][3] = 0.f;
-        }
-    }
-} cieXYZTableInitializer;
-#endif
 
 const Float CIE_Illum_A[] = {
     300.000000, 0.930483,   305.000000, 1.128210,   310.000000, 1.357690,   315.000000,

@@ -1038,6 +1038,60 @@ PBRT_CPU_GPU inline auto DistanceSquared(Point3<T> p1, Point3<T> p2) {
     return LengthSquared(p1 - p2);
 }
 
+PBRT_CPU_GPU inline Vector3f ScaleForProducts(Vector3f v) {
+    Float scale = GeometryScale(MaxComponentValue(Abs(v)));
+    return scale == 1 ? v : v / scale;
+}
+
+// Compute one cross component at a common product exponent. Scaling
+// entire edges can lose a small coordinate that survives cancellation
+// in the other components. The normalized result carries its own exponent.
+PBRT_CPU_GPU inline Float ScaledDeterminant(Float a, Float b, Float c, Float d, int *exp) {
+    constexpr int zero = -8192;
+    int ea, eb, ec, ed;
+    Float ma = std::frexp(a, &ea), mb = std::frexp(b, &eb);
+    Float mc = std::frexp(c, &ec), md = std::frexp(d, &ed);
+    int left = ma && mb ? ea + eb : zero;
+    int right = mc && md ? ec + ed : zero;
+    int common = std::max(left, right);
+    Float diff = DifferenceOfProducts(std::ldexp(ma, left - common), mb,
+                                      std::ldexp(mc, right - common), md);
+    int e;
+    Float m = std::frexp(diff, &e);
+    *exp = m == 0 ? zero : common + e;
+    return m;
+}
+
+// Store the common power of two separately. This lets area sampling
+// recover the true cross-product length without squaring extreme values.
+PBRT_CPU_GPU inline Vector3f ScaledCross(Vector3f a, Vector3f b, int *exponent) {
+    *exponent = 0;
+    Vector3f extent = Max(Abs(a), Abs(b));
+    if (GeometryScale(extent.x) == 1 && GeometryScale(extent.y) == 1 &&
+        GeometryScale(extent.z) == 1) {
+        Vector3f n = Cross(a, b);
+        if (LengthSquared(n) >= std::numeric_limits<Float>::min())
+            return n;
+    }
+    // frexp leaves the exponent unspecified for non-finite input.
+    if (!IsFinite(a.x) || !IsFinite(a.y) || !IsFinite(a.z) ||
+        !IsFinite(b.x) || !IsFinite(b.y) || !IsFinite(b.z))
+        return Cross(a, b);
+    int ex, ey, ez;
+    Float x = ScaledDeterminant(a.y, b.z, a.z, b.y, &ex);
+    Float y = ScaledDeterminant(a.z, b.x, a.x, b.z, &ey);
+    Float z = ScaledDeterminant(a.x, b.y, a.y, b.x, &ez);
+    int common = std::max(ex, std::max(ey, ez));
+    *exponent = common;
+    return Vector3f(std::ldexp(x, ex - common), std::ldexp(y, ey - common),
+                    std::ldexp(z, ez - common));
+}
+
+PBRT_CPU_GPU inline Vector3f CrossForDirection(Vector3f a, Vector3f b) {
+    int exponent;
+    return ScaledCross(a, b, &exponent);
+}
+
 // Normal3 Inline Functions
 template <typename T>
 PBRT_CPU_GPU inline auto LengthSquared(Normal3<T> n) -> typename TupleLength<T>::type {
@@ -1336,7 +1390,18 @@ class Bounds3 {
     PBRT_CPU_GPU
     void BoundingSphere(Point3<T> *center, Float *radius) const {
         *center = (pMin + pMax) / 2;
-        *radius = Inside(*center, *this) ? Distance(*center, pMax) : 0;
+        if (!Inside(*center, *this)) {
+            *radius = 0;
+            return;
+        }
+        *radius = Distance(*center, pMax);
+        if (IsInf(*radius) || *radius < std::sqrt(std::numeric_limits<Float>::min())) {
+            // A finite light endpoint still exists when the square of
+            // the distance to a corner overflows or underflows.
+            Vector3f diagonal(pMax - *center);
+            Float scale = GeometryScale(MaxComponentValue(Abs(diagonal)));
+            *radius = Length(diagonal / scale) * scale;
+        }
     }
 
     PBRT_CPU_GPU
@@ -1551,9 +1616,18 @@ PBRT_CPU_GPU inline bool Bounds3<T>::IntersectP(Point3f o, Vector3f d, Float tMa
     Float t0 = 0, t1 = tMax;
     for (int i = 0; i < 3; ++i) {
         // Update interval for _i_th bounding box slab
+        if (d[i] == 0) {
+            // A parallel ray on either face stays in this closed slab.
+            if (o[i] < pMin[i] || o[i] > pMax[i])
+                return false;
+            continue;
+        }
         Float invRayDir = 1 / d[i];
-        Float tNear = (pMin[i] - o[i]) * invRayDir;
-        Float tFar = (pMax[i] - o[i]) * invRayDir;
+        // A nonzero subnormal direction can overflow the reciprocal.
+        Float tNear = IsInf(invRayDir) ? (pMin[i] - o[i]) / d[i]
+                                      : (pMin[i] - o[i]) * invRayDir;
+        Float tFar = IsInf(invRayDir) ? (pMax[i] - o[i]) / d[i]
+                                     : (pMax[i] - o[i]) * invRayDir;
         // Update parametric interval from slab intersection $t$ values
         if (tNear > tFar)
             pstd::swap(tNear, tFar);
@@ -1576,6 +1650,12 @@ template <typename T>
 PBRT_CPU_GPU inline bool Bounds3<T>::IntersectP(Point3f o, Vector3f d, Float raytMax,
                                                 Vector3f invDir,
                                                 const int dirIsNeg[3]) const {
+    // Avoid 0 * infinity when the origin is exactly on a parallel face.
+    // Keep the fast path's open ray interval, excluding a hit at raytMax.
+    if (IsInf(invDir.x) || IsInf(invDir.y) || IsInf(invDir.z)) {
+        Float t0, t1;
+        return IntersectP(o, d, raytMax, &t0, &t1) && t0 < raytMax && t1 > 0;
+    }
     const Bounds3f &bounds = *this;
     // Check for ray intersection against $x$ and $y$ slabs
     Float tMin = (bounds[dirIsNeg[0]].x - o.x) * invDir.x;
@@ -1917,18 +1997,10 @@ class Frame {
     }
 
     PBRT_CPU_GPU
-    Vector3f FromLocal(Vector3f v) const {
-        return Vector3f(FMA(v.z, z.x, FMA(v.y, y.x, v.x * x.x)),
-                        FMA(v.z, z.y, FMA(v.y, y.y, v.x * x.y)),
-                        FMA(v.z, z.z, FMA(v.y, y.z, v.x * x.z)));
-    }
+    Vector3f FromLocal(Vector3f v) const { return v.x * x + v.y * y + v.z * z; }
 
     PBRT_CPU_GPU
-    Normal3f FromLocal(Normal3f n) const {
-        return Normal3f(FMA(n.z, z.x, FMA(n.y, y.x, n.x * x.x)),
-                        FMA(n.z, z.y, FMA(n.y, y.y, n.x * x.y)),
-                        FMA(n.z, z.z, FMA(n.y, y.z, n.x * x.z)));
-    }
+    Normal3f FromLocal(Normal3f n) const { return Normal3f(n.x * x + n.y * y + n.z * z); }
 
     std::string ToString() const {
         return StringPrintf("[ Frame x: %s y: %s z: %s ]", x, y, z);

@@ -135,6 +135,31 @@ TEST(BSDF, NormalMapRepeat) {
 #endif
 }
 
+TEST(BSDF, LinearByteNormalMap) {
+    // A coated material seeds its random walk with the resulting local direction.
+    // Reconstruct the tangent frame from the individual linear codes in Float.
+    pstd::vector<uint8_t> bytes = {99, 121, 241, 143, 81, 216,
+                                   107, 94, 182, 111, 176, 252};
+    Image image(bytes, {2, 2}, {"R", "G", "B"}, ColorEncoding::Linear);
+    NormalBumpEvalContext ctx;
+    ctx.shading.n = Normal3f(0, 0, 1);
+    ctx.shading.dpdu = Vector3f(1, 0, 0);
+    ctx.shading.dpdv = Vector3f(0, 1, 0);
+    for (Point2f uv : {Point2f(.25f, .75f), Point2f(-.127f, 1.107f)}) {
+        ctx.uv = uv;
+        Point2f p(uv.x, 1 - uv.y);
+        auto sample = [&](int c) {
+            return 2 * image.BilerpChannel(p, c, WrapMode::Repeat) - 1;
+        };
+        Vector3f n = Normalize(Vector3f(sample(0), sample(1), sample(2)));
+        Vector3f expected = Normalize(GramSchmidt(ctx.shading.dpdu, n));
+        Vector3f u, v;
+        NormalMap(image, ctx, &u, &v);
+        EXPECT_EQ(expected, u);
+        EXPECT_EQ(Normalize(Cross(n, expected)), v);
+    }
+}
+
 TEST(GGX, VisibleNormalsAndTransmission) {
     // Back-facing anisotropic interface. Check the actual mapping of u,
     // not just the histogram of the sampled visible normals.

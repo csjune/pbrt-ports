@@ -59,36 +59,6 @@ inline __m128 SpectrumBlendVPS(__m128 a, __m128 b, __m128 mask) {
 #endif
 }
 
-inline __m128 SpectrumFastExp4(__m128 x) {
-#ifdef __SSE4_1__
-    return FastExp4(x);
-#else
-    __m128 xp = _mm_mul_ps(x, _mm_set1_ps(1.442695041f));
-    __m128 xpClamped =
-        _mm_min_ps(_mm_set1_ps(128.f), _mm_max_ps(_mm_set1_ps(-127.f), xp));
-    __m128 fxp = SpectrumFloorPS(xpClamped);
-    __m128 f = _mm_sub_ps(xpClamped, fxp);
-    __m128i i = _mm_cvttps_epi32(fxp);
-
-    __m128 twoToF = _mm_set1_ps(0.0781455737f);
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(0.226173572f));
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(0.695556856f));
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(1.f));
-
-    __m128i bits = _mm_castps_si128(twoToF);
-    __m128i biasedExp = _mm_add_epi32(_mm_srli_epi32(bits, 23), i);
-    __m128i scaledBits = _mm_add_epi32(bits, _mm_slli_epi32(i, 23));
-    __m128 res = _mm_castsi128_ps(scaledBits);
-
-    __m128 underMask = _mm_castsi128_ps(_mm_cmplt_epi32(biasedExp, _mm_set1_epi32(1)));
-    __m128 overMask = _mm_castsi128_ps(_mm_cmpgt_epi32(biasedExp, _mm_set1_epi32(254)));
-    res = _mm_andnot_ps(underMask, res);
-    res = SpectrumBlendVPS(res, _mm_set1_ps(Infinity), overMask);
-    res = SpectrumBlendVPS(res, x, _mm_cmpunord_ps(x, x));
-    return res;
-#endif
-}
-
 inline __m128 SpectrumExp4(__m128 x) {
 #ifdef __SSE4_1__
     return Exp4(x);
@@ -838,7 +808,7 @@ class BlackbodySpectrum {
         if (T <= 0) {
             normalizationFactor = 0;
         } else {
-            Float lambdaMax = Float(2.8977721e-3) / T;
+            Float lambdaMax = 2.8977721e-3f / T;
             normalizationFactor = 1 / Blackbody(lambdaMax * Float(1e9), T);
         }
     }
@@ -850,42 +820,31 @@ class BlackbodySpectrum {
 
     PBRT_CPU_GPU
     static SampledSpectrum Sample(Float T, const SampledWavelengths &lambda) {
-        if (T <= 0)
-            return SampledSpectrum(0.f);
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-        // Normalized Planck formula in nanometers:
-        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
-        const float lamMaxNm = 2.8977721e6f / T;
-        const float hcOverKbTNm = 1.43877695998e7f / T;
-        __m128 lv = _mm_load_ps(lambda.LambdaData());
-        __m128 ratio = _mm_div_ps(_mm_set1_ps(lamMaxNm), lv);
-        __m128 r2 = _mm_mul_ps(ratio, ratio);
-        __m128 r5 = _mm_mul_ps(_mm_mul_ps(r2, r2), ratio);
-        __m128 expArg = _mm_div_ps(_mm_set1_ps(hcOverKbTNm), lv);
-        __m128 denom = _mm_sub_ps(detail::SpectrumFastExp4(expArg), _mm_set1_ps(1.f));
-        // FastExp(1.43877695998e7f / 2.8977721e6f) - 1.f so peak matches Blackbody(lamMax, T) == 1.0f
-        constexpr float peakFactor = 142.33909606933594f;
-        __m128 le = _mm_div_ps(_mm_mul_ps(r5, _mm_set1_ps(peakFactor)), denom);
-        __m128 infDenom = _mm_cmpeq_ps(denom, _mm_set1_ps(Infinity));
-        le = _mm_andnot_ps(infDenom, le);
-        SampledSpectrum s;
-        _mm_store_ps(s.values.data(), le);
-        return s;
-#else
         return BlackbodySpectrum(T).Sample(lambda);
-#endif
     }
 
     PBRT_CPU_GPU
     SampledSpectrum Sample(const SampledWavelengths &lambda) const {
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-        return Sample(T, lambda);
-#else
+        if (T <= 0)
+            return SampledSpectrum(0.f);
         SampledSpectrum s;
+#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
+        // Evaluate Blackbody in meters, with the same intermediate rounding as
+        // the scalar function. Apply the normalization only after division.
+        constexpr float c = 299792458.f, h = 6.62606957e-34f, kb = 1.3806488e-23f;
+        __m128 l = _mm_mul_ps(_mm_load_ps(lambda.LambdaData()), _mm_set1_ps(1e-9f));
+        __m128 l2 = _mm_mul_ps(l, l);
+        __m128 l5 = _mm_mul_ps(_mm_mul_ps(l2, l2), l);
+        __m128 lkbT = _mm_mul_ps(_mm_mul_ps(l, _mm_set1_ps(kb)), _mm_set1_ps(T));
+        __m128 expArg = _mm_div_ps(_mm_set1_ps(h * c), lkbT);
+        __m128 denom = _mm_mul_ps(l5, _mm_sub_ps(FastExp4(expArg), _mm_set1_ps(1.f)));
+        __m128 le = _mm_div_ps(_mm_set1_ps(2 * h * c * c), denom);
+        _mm_store_ps(s.values.data(), _mm_mul_ps(le, _mm_set1_ps(normalizationFactor)));
+#else
         for (int i = 0; i < NSpectrumSamples; ++i)
             s[i] = Blackbody(lambda[i], T) * normalizationFactor;
-        return s;
 #endif
+        return s;
     }
 
     PBRT_CPU_GPU
@@ -1109,7 +1068,7 @@ PBRT_CPU_GPU
 inline SampledSpectrum FastExp(const SampledSpectrum &s) {
     SampledSpectrum ret;
 #if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
-    _mm_store_ps(ret.values.data(), detail::SpectrumFastExp4(_mm_load_ps(s.values.data())));
+    _mm_store_ps(ret.values.data(), FastExp4(_mm_load_ps(s.values.data())));
 #else
     for (int i = 0; i < NSpectrumSamples; ++i)
         ret[i] = FastExp(s[i]);

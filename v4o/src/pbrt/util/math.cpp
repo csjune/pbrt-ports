@@ -322,12 +322,12 @@ PBRT_CPU_GPU Vector3f EqualAreaSquareToSphere(Point2f p) {
     Float phi = (r == 0 ? 1 : (vp - up) / r + 1) * Pi / 4;
 
     // Find $z$ coordinate for spherical direction
-    Float z = pstd::copysign(FMA(-r, r, Float(1)), signedDistance);
+    Float z = pstd::copysign(1 - Sqr(r), signedDistance);
 
     // Compute $\cos\phi$ and $\sin\phi$ for original quadrant and return vector
     Float cosPhi = pstd::copysign(std::cos(phi), u);
     Float sinPhi = pstd::copysign(std::sin(phi), v);
-    Float rad = SafeSqrt(FMA(-r, r, Float(2)));
+    Float rad = SafeSqrt(2 - Sqr(r));
     return Vector3f((cosPhi * r) * rad, (sinPhi * r) * rad, z);
 }
 

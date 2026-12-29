@@ -1155,3 +1155,30 @@ TEST(VolPath, TransparentAreaLightMIS) {
             << " meanTrans=" << meanTrans;
     }
 }
+
+TEST(Integrator, ShortOpaqueSegment) {
+    // A representable direction whose squared length rounds to zero.
+    const Float step = sizeof(Float) == 4 ? Float(0x1p-80) : Float(0x1p-560);
+    TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                      {{-1, 2 * step, -1}, {1, 2 * step, -1}, {0, 2 * step, 1}}, {}, {},
+                      {}, {}, Allocator());
+    auto shapes = Triangle::CreateTriangles(&mesh, Allocator());
+    DiffuseMaterial opaque(nullptr, nullptr, nullptr);
+    SimplePrimitive face(shapes[0], &opaque);
+    BVHAggregate bvh({&face}, 1);
+    RandomWalkIntegrator integrator(1, Camera(), Sampler(), &bvh, {});
+    Ray ray(Point3f(0, 0, 0), Vector3f(0, step, 0));
+    EXPECT_TRUE(face.IntersectP(ray, 4));
+    auto hit = integrator.Intersect(ray, 4);
+    EXPECT_TRUE(hit.has_value());
+    if (hit) {
+        EXPECT_EQ(2, hit->tHit);
+        EXPECT_EQ(2 * step, hit->intr.p().y);
+    }
+    Interaction a(ray.o, Point2f()), b(ray(4), Point2f());
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    EXPECT_FALSE(integrator.Unoccluded(a, b));
+    EXPECT_EQ(0, integrator.Tr(a, b, lambda, Sampler())[0]);
+    EXPECT_EQ(1, integrator.Tr(a, a, lambda, Sampler())[0]);
+    EXPECT_EQ(1, integrator.Tr(a, Interaction(ray(1), Point2f()), lambda, Sampler())[0]);
+}

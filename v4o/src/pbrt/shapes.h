@@ -157,14 +157,19 @@ class Sphere {
         Point3f pHit = isect->pObj;
         Vector3f pError = gamma(5) * Abs((Vector3f)pHit);
         Point3fi pi = (*renderFromObject)(Point3fi(pHit, pError));
-        Normal3f n = Normalize((*renderFromObject)(Normal3f(pHit.x, pHit.y, pHit.z)));
+        // Match the full interaction's normal before offsetting the next
+        // ray. A normalized radius gives a different offset at grazing angles.
+        auto tangents = GetTangents(pHit, pHit.z / radius);
+        Normal3f n = NormalizeInteractionDirection(Normal3f(Cross(tangents.dpdu, tangents.dpdv)));
         if (reverseOrientation ^ transformSwapsHandedness)
             n = -n;
+        n = NormalizeInteractionDirection((*renderFromObject)(n));
         SurfaceInteraction intr;
         intr.pi = pi;
         intr.n = n;
         intr.shading.n = n;
-        intr.wo = Normalize(-ray.d);
+        Vector3f woObject = NormalizeInteractionDirection((*objectFromRender)(-ray.d));
+        intr.wo = NormalizeInteractionDirection((*renderFromObject)(woObject));
         intr.time = ray.time;
         return ShapeIntersection{intr, isect->tHit};
     }
@@ -303,12 +308,7 @@ class Sphere {
         Float theta = SafeACos(cosTheta);
         Float v = (theta - thetaZMin) / (thetaZMax - thetaZMin);
         // Compute sphere $\dpdu$ and $\dpdv$
-        Float zRadius = std::sqrt(Sqr(pHit.x) + Sqr(pHit.y));
-        Float cosPhi = pHit.x / zRadius, sinPhi = pHit.y / zRadius;
-        Vector3f dpdu(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
-        Vector3f dpdv = (thetaZMax - thetaZMin) *
-                        Vector3f(pHit.z * cosPhi, pHit.z * sinPhi, -radius * sinTheta);
+        auto [dpdu, dpdv, cosPhi, sinPhi] = GetTangents(pHit, cosTheta);
 
         // Compute sphere $\dndu$ and $\dndv$
         Vector3f d2Pduu = -phiMax * phiMax * Vector3f(pHit.x, pHit.y, 0);
@@ -317,7 +317,7 @@ class Sphere {
         Vector3f d2Pdvv = -Sqr(thetaZMax - thetaZMin) * Vector3f(pHit.x, pHit.y, pHit.z);
         // Compute coefficients for fundamental forms
         Float E = Dot(dpdu, dpdu), F = Dot(dpdu, dpdv), G = Dot(dpdv, dpdv);
-        Vector3f n(NormalizeSurfaceNormal(Normal3f(Cross(dpdu, dpdv))));
+        Vector3f n(NormalizeInteractionDirection(Normal3f(Cross(dpdu, dpdv))));
         Float e = Dot(n, d2Pduu), f = Dot(n, d2Pduv), g = Dot(n, d2Pdvv);
 
         // Compute $\dndu$ and $\dndv$ from fundamental form coefficients
@@ -451,6 +451,22 @@ class Sphere {
     }
 
   private:
+    struct Tangents {
+        Vector3f dpdu, dpdv;
+        Float cosPhi, sinPhi;
+    };
+
+    PBRT_CPU_GPU
+    Tangents GetTangents(Point3f pHit, Float cosTheta) const {
+        Float zRadius = std::sqrt(Sqr(pHit.x) + Sqr(pHit.y));
+        Float cosPhi = pHit.x / zRadius, sinPhi = pHit.y / zRadius;
+        Vector3f dpdu(-phiMax * pHit.y, phiMax * pHit.x, 0);
+        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
+        Vector3f dpdv = (thetaZMax - thetaZMin) *
+                        Vector3f(pHit.z * cosPhi, pHit.z * sinPhi, -radius * sinTheta);
+        return {dpdu, dpdv, cosPhi, sinPhi};
+    }
+
     // Match the reference CPU separate rounding for both roots. Even one
     // ulp in the projected point can change a layered BSDF's RNG seed.
     PBRT_CPU_GPU
@@ -527,9 +543,7 @@ class Disk {
             return {};
 
         // See if hit point is inside disk radii and $\phimax$
-        Point3f pHit(FMA(tShapeHit, Float(di.x), Float(oi.x)),
-                     FMA(tShapeHit, Float(di.y), Float(oi.y)),
-                     FMA(tShapeHit, Float(di.z), Float(oi.z)));
+        Point3f pHit = Point3f(oi) + tShapeHit * Vector3f(di);
         Float dist2 = Sqr(pHit.x) + Sqr(pHit.y);
         if (!(dist2 <= Sqr(radius) && dist2 >= Sqr(innerRadius)))
             return {};
@@ -935,7 +949,10 @@ class Triangle {
         const int *v = &mesh->vertexIndices[3 * triIndex];
         Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
 
-        return 0.5f * Length(Cross(p1 - p0, p2 - p0));
+        int exponent;
+        Vector3f n = ScaledCross(p1 - p0, p2 - p0, &exponent);
+        Float area = 0.5f * Length(n);
+        return exponent == 0 ? area : std::ldexp(area, exponent);
     }
 
     PBRT_CPU_GPU
@@ -997,8 +1014,8 @@ class Triangle {
             dpdv = DifferenceOfProducts(duv02[0], dp12, duv12[0], dp02) * invdet;
         }
         // Handle degenerate triangle $(u,v)$ parameterization or partial derivatives
-        if (degenerateUV || LengthSquared(Cross(dpdu, dpdv)) == 0) {
-            Vector3f ng = Cross(p2 - p0, p1 - p0);
+        if (degenerateUV || LengthSquared(CrossForDirection(dpdu, dpdv)) == 0) {
+            Vector3f ng = CrossForDirection(p2 - p0, p1 - p0);
             if (LengthSquared(ng) == 0) {
                 ng = Vector3f(Cross(Vector3<double>(p2 - p0), Vector3<double>(p1 - p0)));
                 CHECK_NE(LengthSquared(ng), 0);
@@ -1021,7 +1038,8 @@ class Triangle {
         isect.faceIndex = mesh->faceIndices ? mesh->faceIndices[triIndex] : 0;
         // Set final surface normal and shading geometry for triangle
         // Override surface normal in _isect_ for triangle
-        isect.n = isect.shading.n = Normal3f(Normalize(Cross(dp02, dp12)));
+        isect.n = isect.shading.n =
+            Normal3f(NormalizeInteractionDirection(CrossForDirection(dp02, dp12)));
         if (mesh->reverseOrientation ^ mesh->transformSwapsHandedness)
             isect.n = isect.shading.n = -isect.n;
 
@@ -1109,7 +1127,7 @@ class Triangle {
         Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
 
         // Compute surface normal for sampled point on triangle
-        Normal3f n = Normalize(Normal3f(Cross(p1 - p0, p2 - p0)));
+        Normal3f n = Normalize(Normal3f(CrossForDirection(p1 - p0, p2 - p0)));
         if (mesh->n) {
             Normal3f ns(b[0] * mesh->n[v[0]] + b[1] * mesh->n[v[1]] +
                         (1 - b[0] - b[1]) * mesh->n[v[2]]);
@@ -1187,7 +1205,7 @@ class Triangle {
         // Return _ShapeSample_ for solid angle sampled point on triangle
         Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
         // Compute surface normal for sampled point on triangle
-        Normal3f n = Normalize(Normal3f(Cross(p1 - p0, p2 - p0)));
+        Normal3f n = Normalize(Normal3f(CrossForDirection(p1 - p0, p2 - p0)));
         if (mesh->n) {
             Normal3f ns(b[0] * mesh->n[v[0]] + b[1] * mesh->n[v[1]] +
                         (1 - b[0] - b[1]) * mesh->n[v[2]]);
@@ -1442,22 +1460,16 @@ PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
         Vector3f perp = Cross(ray.d, ud);
         Float p2 = LengthSquared(perp);
         if (p2 > 0) {
-            // Compute matrix determinants for $v$ numerator first; defer t and eps.
-#ifndef PBRT_CONSERVATIVE_FP
-            Float v1 = Dot(Cross(deltao, ray.d), perp);
-#else
+            // Use v4's compensated determinant order for both roots. A rounded
+            // cross product followed by a dot product can change the hit.
+            // Defer the t numerator and epsilon until v is in range.
             Float v1 =
                 Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
                                             perp.y, deltao.z, ray.d.z, perp.z));
-#endif
             if (0 <= v1 && v1 <= p2) {
-#ifndef PBRT_CONSERVATIVE_FP
-                Float t1 = Dot(Cross(deltao, ud), perp);
-#else
                 Float t1 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y,
                                                        ud.y, perp.y, deltao.z, ud.z,
                                                        perp.z));
-#endif
                 if (t1 > p2 * getEps()) {
                     u = u1;
                     v = v1 / p2;
@@ -1475,21 +1487,13 @@ PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
         Vector3f perp = Cross(ray.d, ud);
         Float p2 = LengthSquared(perp);
         if (p2 > 0) {
-#ifndef PBRT_CONSERVATIVE_FP
-            Float v2 = Dot(Cross(deltao, ray.d), perp);
-#else
             Float v2 =
                 Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
                                             perp.y, deltao.z, ray.d.z, perp.z));
-#endif
             if (0 <= v2 && v2 <= p2) {
-#ifndef PBRT_CONSERVATIVE_FP
-                Float t2 = Dot(Cross(deltao, ud), perp);
-#else
                 Float t2 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y,
                                                        ud.y, perp.y, deltao.z, ud.z,
                                                        perp.z));
-#endif
                 t2 /= p2;
                 if (t > t2 && t2 > getEps()) {
                     t = t2;

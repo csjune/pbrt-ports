@@ -583,7 +583,7 @@ SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
     Ray ray =
         p0.IsSurfaceInteraction() ? p0.AsSurface().SpawnRayTo(p1) : p0.SpawnRayTo(p1);
     SampledSpectrum Tr(1.f), inv_w(1.f);
-    if (LengthSquared(ray.d) == 0)
+    if (ray.d == Vector3f(0, 0, 0))
         return Tr;
 
     if (!ray.medium && !hasNullMaterial)

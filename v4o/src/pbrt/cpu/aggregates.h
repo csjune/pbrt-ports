@@ -12,6 +12,7 @@
 #include <pbrt/util/parallel.h>
 #include <pbrt/util/transform.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -109,6 +110,12 @@ struct DirectCurveBatch {
     static constexpr size_t kChunkSize = size_t(1) << kChunkShift;
     static constexpr size_t kChunkMask = kChunkSize - 1;
 
+    // One record per contiguous group of curves. The parser counts earlier
+    // static shapes. Scene construction converts this to a primitive offset.
+    struct Run {
+        size_t firstSegment, regularOffset;
+    };
+    std::vector<Run> runs;
     std::vector<DirectCurveState> states;
     std::vector<std::unique_ptr<DirectCurveParent[]>> chunks;
     size_t count = 0;
@@ -119,7 +126,8 @@ struct DirectCurveBatch {
     DirectCurveBatch(const DirectCurveBatch &) = delete;
     DirectCurveBatch &operator=(const DirectCurveBatch &) = delete;
     DirectCurveBatch(DirectCurveBatch &&other) noexcept
-        : states(std::move(other.states)),
+        : runs(std::move(other.runs)),
+          states(std::move(other.states)),
           chunks(std::move(other.chunks)),
           count(other.count),
           totalSegments(other.totalSegments),
@@ -130,6 +138,7 @@ struct DirectCurveBatch {
     }
     DirectCurveBatch &operator=(DirectCurveBatch &&other) noexcept {
         if (this != &other) {
+            runs = std::move(other.runs);
             states = std::move(other.states);
             chunks = std::move(other.chunks);
             count = other.count;
@@ -146,8 +155,30 @@ struct DirectCurveBatch {
     size_t Size() const { return count; }
     size_t TotalSegments() const { return totalSegments; }
 
+    void BeginRun(size_t regularOffset) {
+        if (runs.empty() || runs.back().regularOffset != regularOffset)
+            runs.push_back({totalSegments, regularOffset});
+    }
+
+    // Keep compact curve IDs independent of the order in which the
+    // primitives enter the accelerator.
+    size_t RegularPosition(size_t i) const {
+        auto next = std::upper_bound(runs.begin(), runs.end(), i,
+                                     [](size_t i, Run r) { return i < r.regularOffset; });
+        return i + (next == runs.end() ? totalSegments : next->firstSegment);
+    }
+
+    size_t SegmentPosition(size_t i) const {
+        auto next = std::upper_bound(runs.begin(), runs.end(), i,
+                                     [](size_t i, Run r) { return i < r.firstSegment; });
+        DCHECK(next != runs.begin());
+        return i + (next - 1)->regularOffset;
+    }
+
     inline void PushParent(const Point3f cp[4], float w0, float w1, uint32_t stateIdx,
                            uint8_t splitDepth, uint8_t isCylinder) {
+        if (runs.empty())
+            BeginRun(0);
         size_t idx = count++;
         size_t ci = idx >> kChunkShift;
         if (ci >= chunks.size())
@@ -189,13 +220,18 @@ struct DirectCurveBatch {
         return idx;
     }
 
-    void AppendMove(DirectCurveBatch &&other) {
+    void AppendMove(DirectCurveBatch &&other, size_t regularOffset) {
         if (other.Empty())
             return;
+        for (Run &r : other.runs) {
+            r.firstSegment += totalSegments;
+            r.regularOffset += regularOffset;
+        }
         if (Empty()) {
             *this = std::move(other);
             return;
         }
+        runs.insert(runs.end(), other.runs.begin(), other.runs.end());
         std::vector<uint32_t> remap(other.states.size());
         for (size_t i = 0; i < other.states.size(); ++i)
             remap[i] = InternState(other.states[i]);
@@ -215,6 +251,8 @@ struct DirectCurveBatch {
     }
 
     void ClearAndFree() {
+        runs.clear();
+        runs.shrink_to_fit();
         chunks.clear();
         chunks.shrink_to_fit();
         states.clear();
@@ -241,6 +279,7 @@ struct MBVH8Node;
 struct MBVH8RawHit;
 struct Tri8Verts;
 struct Tri8Group;
+struct Tri8BlockMeta;
 struct Tri8HitMeta;
 struct Tri8MultiLeaf;
 struct Tri8AlphaMeta;
@@ -359,7 +398,7 @@ class BVHAggregate {
     LinearBVHNode *nodes = nullptr;
     std::vector<MBVH8Node, DefaultInitAllocator<MBVH8Node>> mbvhNodes;
     std::vector<Tri8Verts, DefaultInitAllocator<Tri8Verts>> tri8Verts;
-    std::vector<uint32_t, DefaultInitAllocator<uint32_t>> tri8BlockMetaBase;
+    std::vector<Tri8BlockMeta, DefaultInitAllocator<Tri8BlockMeta>> tri8BlockMeta;
     std::vector<Tri8Group> tri8Groups;
     std::vector<uint32_t, DefaultInitAllocator<uint32_t>> tri8TriIndices;
     std::vector<Tri8HitMeta> tri8HitMeta;

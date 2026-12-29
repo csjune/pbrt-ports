@@ -141,6 +141,8 @@ PBRT_CPU_GPU bool Transform::SwapsHandedness() const {
                       m[1][0], m[1][1], m[1][2],
                       m[2][0], m[2][1], m[2][2]);
     // clang-format on
+    int row[3], col[3];
+    BalanceLinearPart(&s, row, col);
     return Determinant(s) < 0;
 }
 
@@ -224,8 +226,8 @@ PBRT_CPU_GPU SurfaceInteraction Transform::operator()(const SurfaceInteraction &
     const Transform &t = *this;
     ret.pi = t(si.pi);
     // Transform remaining members of _SurfaceInteraction_
-    ret.n = NormalizeSurfaceNormal(t(si.n));
-    ret.wo = NormalizeSurfaceVector(t(si.wo));
+    ret.n = NormalizeInteractionDirection(t(si.n));
+    ret.wo = NormalizeInteractionDirection(t(si.wo));
     ret.time = si.time;
     ret.mediumInterface = si.mediumInterface;
     ret.uv = si.uv;
@@ -233,7 +235,7 @@ PBRT_CPU_GPU SurfaceInteraction Transform::operator()(const SurfaceInteraction &
     ret.dpdv = t(si.dpdv);
     ret.dndu = t(si.dndu);
     ret.dndv = t(si.dndv);
-    ret.shading.n = NormalizeSurfaceNormal(t(si.shading.n));
+    ret.shading.n = NormalizeInteractionDirection(t(si.shading.n));
     ret.shading.dpdu = t(si.shading.dpdu);
     ret.shading.dpdv = t(si.shading.dpdv);
     ret.shading.dndu = t(si.shading.dndu);
@@ -301,13 +303,9 @@ PBRT_CPU_GPU Point3fi Transform::ApplyInverse(const Point3fi &p) const {
 PBRT_CPU_GPU Interaction Transform::operator()(const Interaction &in) const {
     Interaction ret;
     ret.pi = (*this)(in.pi);
-    ret.n = (*this)(in.n);
-    if (LengthSquared(ret.n) > 0)
-        ret.n = Normalize(ret.n);
+    ret.n = NormalizeInteractionDirection((*this)(in.n));
     ret.uv = in.uv;
-    ret.wo = (*this)(in.wo);
-    if (LengthSquared(ret.wo) > 0)
-        ret.wo = Normalize(ret.wo);
+    ret.wo = NormalizeInteractionDirection((*this)(in.wo));
     ret.time = in.time;
     ret.mediumInterface = in.mediumInterface;
     return ret;
@@ -317,13 +315,9 @@ PBRT_CPU_GPU Interaction Transform::ApplyInverse(const Interaction &in) const {
     Interaction ret;
     Transform t = Inverse(*this);
     ret.pi = t(in.pi);
-    ret.n = t(in.n);
-    if (LengthSquared(ret.n) > 0)
-        ret.n = Normalize(ret.n);
+    ret.n = NormalizeInteractionDirection(t(in.n));
     ret.uv = in.uv;
-    ret.wo = t(in.wo);
-    if (LengthSquared(ret.wo) > 0)
-        ret.wo = Normalize(ret.wo);
+    ret.wo = NormalizeInteractionDirection(t(in.wo));
     ret.time = in.time;
     ret.mediumInterface = in.mediumInterface;
     return ret;
@@ -335,8 +329,8 @@ PBRT_CPU_GPU SurfaceInteraction Transform::ApplyInverse(const SurfaceInteraction
 
     // Transform remaining members of _SurfaceInteraction_
     Transform t = Inverse(*this);
-    ret.n = NormalizeSurfaceNormal(t(si.n));
-    ret.wo = NormalizeSurfaceVector(t(si.wo));
+    ret.n = NormalizeInteractionDirection(t(si.n));
+    ret.wo = NormalizeInteractionDirection(t(si.wo));
     ret.time = si.time;
     ret.mediumInterface = si.mediumInterface;
     ret.uv = si.uv;
@@ -344,7 +338,7 @@ PBRT_CPU_GPU SurfaceInteraction Transform::ApplyInverse(const SurfaceInteraction
     ret.dpdv = t(si.dpdv);
     ret.dndu = t(si.dndu);
     ret.dndv = t(si.dndv);
-    ret.shading.n = NormalizeSurfaceNormal(t(si.shading.n));
+    ret.shading.n = NormalizeInteractionDirection(t(si.shading.n));
     ret.shading.dpdu = t(si.shading.dpdu);
     ret.shading.dpdv = t(si.shading.dpdv);
     ret.shading.dndu = t(si.shading.dndu);

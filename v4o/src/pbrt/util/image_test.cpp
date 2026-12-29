@@ -47,7 +47,8 @@ TEST(Image, EWAObliqueFootprint) {
     EXPECT_NEAR(rgb.r, 0.016479373f, 2e-7f);
     EXPECT_NEAR(rgb.g, 0.0082396865f, 1e-7f);
     EXPECT_EQ(rgb.b, 0.f);
-    EXPECT_NEAR(mip.Filter<Float>(st, dx, dy), 0.016479373f, 2e-7f);
+    // Each nonzero RGB texel has mean (1 + 0.5 + 0) / 3 = 0.5.
+    EXPECT_NEAR(mip.Filter<Float>(st, dx, dy), 0.0082396865f, 1e-7f);
 }
 #endif
 
@@ -250,6 +251,33 @@ TEST(Image, GetSetBGR) {
                     }
                 }
             }
+    }
+}
+
+TEST(Image, CopyRectOutBlackBorders) {
+    Point2i res(3, 2);
+    Bounds2i extent({-2, -1}, {5, 4});
+    for (auto format : {PixelFormat::U256, PixelFormat::Half, PixelFormat::Float}) {
+        Image image(format, res, {"R", "G", "B", "A"}, ColorEncoding::sRGB);
+        for (int y = 0; y < res.y; ++y)
+            for (int x = 0; x < res.x; ++x)
+                for (int c = 0; c < 4; ++c)
+                    image.SetChannel({x, y}, c, Float(1 + 12 * y + 4 * x + c) / 32);
+
+        for (WrapMode2D wrap : {WrapMode2D(WrapMode::Black),
+                                WrapMode2D(WrapMode::Black, WrapMode::Repeat),
+                                WrapMode2D(WrapMode::Clamp, WrapMode::Black)}) {
+            // Include a guard beyond the requested rectangle. Check the next
+            // scanline as well as leading, trailing and fully black pixels.
+            std::vector<float> pixels(extent.Area() * 4 + 1, -1.f);
+            image.CopyRectOut(extent, pstd::MakeSpan(pixels), wrap);
+            int i = 0;
+            for (int y = extent.pMin.y; y < extent.pMax.y; ++y)
+                for (int x = extent.pMin.x; x < extent.pMax.x; ++x)
+                    for (int c = 0; c < 4; ++c)
+                        EXPECT_EQ(pixels[i++], float(image.GetChannel({x, y}, c, wrap)));
+            EXPECT_EQ(pixels[i], -1.f);
+        }
     }
 }
 
@@ -840,6 +868,30 @@ static void TestRoundTrip(const char *fn) {
     EXPECT_TRUE(RemoveFile(filename.c_str()));
 }
 
+TEST(ImageIO, MipBasePreservesByteCodes) {
+    for (const char *name : {"linear", "sRGB", "gamma 1.8", "gamma 2.2"}) {
+        ColorEncoding enc = ColorEncoding::Get(name, Allocator());
+        for (Point2i res : {Point2i(1, 1), Point2i(16, 16), Point2i(1, 256)}) {
+            pstd::vector<uint8_t> pixels(res.x * res.y);
+            for (int i = 0; i < int(pixels.size()); ++i)
+                pixels[i] = uint8_t(i + 1);
+            Image img(pixels, res, {"Y"}, enc);
+            pstd::pmr::monotonic_buffer_resource storage;
+            Allocator alloc = res.x == 1 ? Allocator(&storage) : Allocator();
+            auto levels = Image::GeneratePyramid(std::move(img), WrapMode::Repeat, alloc);
+            ASSERT_FALSE(levels.empty());
+            ASSERT_EQ(res, levels[0].Resolution());
+            for (int i = 0; i < int(pixels.size()); ++i) {
+                Point2i p(i % res.x, i / res.x);
+                EXPECT_EQ(pixels[i], *static_cast<const uint8_t *>(levels[0].RawPointer(p)))
+                    << name << " byte " << i;
+                if (enc.Is<LinearColorEncoding>())
+                    EXPECT_EQ(Float(pixels[i]) / Float(255), levels[0].GetChannel(p, 0));
+            }
+        }
+    }
+}
+
 TEST(ImageIO, RoundTripEXR) {
     TestRoundTrip("out.exr");
 }
@@ -854,6 +906,33 @@ TEST(ImageIO, RoundTripPNG) {
 
 TEST(ImageIO, RoundTripQOI) {
     TestRoundTrip("out.qoi");
+}
+
+TEST(ImageIO, MipAlphaNormalizationOrder) {
+    // The mean is halfway between two alpha codes. Normalizing after
+    // summing four bytes at level one changes the level-two code to 122.
+    constexpr uint8_t alpha[] = {115, 232, 120, 37, 126, 178, 49, 133,
+                                57, 115, 7, 201, 91, 236, 175, 72};
+    pstd::vector<uint8_t> pixels(4 * 4 * 4, uint8_t(0));
+    for (int i = 0; i < 16; ++i)
+        pixels[4 * i + 3] = alpha[i];
+    Image img(std::move(pixels), {4, 4}, {"R", "G", "B", "A"}, ColorEncoding::sRGB);
+    auto mip = Image::GeneratePyramid(std::move(img), WrapMode::Repeat);
+    ASSERT_EQ(3, mip.size());
+    EXPECT_EQ(Float(121) / 255, mip[2].GetChannel({0, 0}, 3));
+}
+
+TEST(ImageIO, MipHalfFloatAccumulation) {
+    // Two consecutive ties in the float image round down. A single
+    // rounding after summation in double would increase the final half.
+    Image img(PixelFormat::Half, {2, 2}, {"Y"});
+    img.SetChannel({0, 0}, 0, 1);
+    img.SetChannel({1, 0}, 0, 0x1p-11f);
+    img.SetChannel({0, 1}, 0, 0x1p-24f);
+    img.SetChannel({1, 1}, 0, 0x1p-24f);
+    auto mip = Image::GeneratePyramid(std::move(img), WrapMode::Repeat);
+    ASSERT_EQ(2, mip.size());
+    EXPECT_EQ(.25f, mip[1].GetChannel({0, 0}, 0));
 }
 
 TEST(ImageIO, RGBAAlphaLinear) {
@@ -919,7 +998,7 @@ TEST(ImageIO, RGBAAlphaLinear) {
 }
 
 #ifndef PBRT_FLOAT_AS_DOUBLE
-TEST(Image, BilerpFmaParity) {
+TEST(Image, BilerpV4Order) {
     auto bf = [](uint32_t h) {
         float f;
         std::memcpy(&f, &h, sizeof(f));
@@ -934,7 +1013,7 @@ TEST(Image, BilerpFmaParity) {
     pstd::vector<float> px = {bf(0x3f7b74c6u), bf(0x3f7b74c6u), bf(0x3f3ce7b5u),
                               bf(0x3f391a26u)};
     Image im(px, {2, 2}, {"Y"});
-    EXPECT_EQ(fb(im.BilerpChannel(uv, 0, WrapMode::Clamp)), 0x3f5d1687u);
+    EXPECT_EQ(fb(im.BilerpChannel(uv, 0, WrapMode::Clamp)), 0x3f5d1686u);
 
     pstd::vector<float> px3 = {
         bf(0x3f7b74c6u), bf(0x3f3ce7b5u), bf(0x3f391a26u),
@@ -944,11 +1023,11 @@ TEST(Image, BilerpFmaParity) {
     };
     Image im3(px3, {2, 2}, {"R", "G", "B"});
     ImageChannelValues rgb = im3.Bilerp(uv, WrapMode::Clamp);
-    EXPECT_EQ(fb(rgb[0]), 0x3f5d1687u);
+    EXPECT_EQ(fb(rgb[0]), 0x3f5d1686u);
     EXPECT_EQ(fb(rgb[1]), 0x3f437f98u);
     EXPECT_EQ(fb(rgb[2]), 0x3f69100eu);
     RGB rgbFast = im3.BilerpRGB(uv, WrapMode::Clamp);
-    EXPECT_EQ(fb(rgbFast.r), 0x3f5d1687u);
+    EXPECT_EQ(fb(rgbFast.r), 0x3f5d1686u);
     EXPECT_EQ(fb(rgbFast.g), 0x3f437f98u);
     EXPECT_EQ(fb(rgbFast.b), 0x3f69100eu);
 }
@@ -1000,6 +1079,95 @@ TEST(MIPMap, ScalarTextureBilinearOrder) {
                    (1 - u) * v * im.GetChannel({0, 1}, c) +
                    u * v * im.GetChannel({1, 1}, c);
         EXPECT_EQ(mip.Filter<Float>(st, {0.3125f, 0}, {0, 0.1f}), sum / 3);
+    }
+}
+
+TEST(ImageIO, TextureAlphaAndExplicitChannels) {
+    const std::string path = inTestDir("texture-channels.exr");
+    for (PixelFormat format : {PixelFormat::Half, PixelFormat::Float})
+        for (bool rgb : {false, true})
+            for (bool opaque : {false, true}) {
+                // Alpha leads the source channels. Only the final texel
+                // distinguishes the two images.
+                std::vector<std::string> names = rgb
+                    ? std::vector<std::string>{"A", "B", "G", "R"}
+                    : std::vector<std::string>{"A", "Y"};
+                Image source(format, {2, 1}, names);
+                for (int x = 0; x < 2; ++x) {
+                    source.SetChannel({x, 0}, 0, x == 0 || opaque ? 1 : 0.75f);
+                    source.SetChannel({x, 0}, 1, rgb ? 0.625f : 0.125f);
+                    if (rgb) {
+                        source.SetChannel({x, 0}, 2, 0.375f);
+                        source.SetChannel({x, 0}, 3, 0.125f);
+                    }
+                }
+                ASSERT_TRUE(source.Write(path));
+                Image original = Image::Read(path).image;
+                Image image = Image::ReadTexture(path, Allocator(), nullptr).image;
+                EXPECT_TRUE(RemoveFile(path));
+
+                // Ordinary reads must keep explicitly requested channels,
+                // even if the texture loader can discard a constant alpha.
+                ASSERT_EQ(original.NChannels(), int(names.size()));
+                ImageChannelDesc alpha = original.GetChannelDesc({"A"});
+                ASSERT_TRUE(bool(alpha));
+                EXPECT_EQ(original.GetChannels({1, 0}, alpha)[0], opaque ? 1 : 0.75f);
+                ASSERT_EQ(image.NChannels(), int(names.size()) - int(opaque));
+                EXPECT_EQ(image.GetChannel({0, 0}, 0), 0.125f);
+                if (!opaque)
+                    EXPECT_EQ(image.GetChannel({0, 0}, image.NChannels() - 1), 1);
+
+                MIPMapFilterOptions opts;
+                opts.filter = FilterFunction::Point;
+                MIPMap mip(std::move(image), RGBColorSpace::sRGB, WrapMode::Clamp,
+                           Allocator(), opts);
+                Float base = rgb ? 0.375f : 0.125f;
+                EXPECT_EQ(mip.Filter<Float>({0.25f, 0.5f}, {}, {}), opaque ? base : 1);
+                EXPECT_EQ(mip.Filter<Float>({0.75f, 0.5f}, {}, {}), opaque ? base : 0.75f);
+                EXPECT_EQ(mip.Filter<Float>({0.5f, 0.5f}, {2, 0}, {0, 2}),
+                          opaque ? base : 0.875f);
+            }
+}
+
+TEST(MIPMap, ScalarChannelsAcrossFilters) {
+    for (const auto &names : {std::vector<std::string>{"Y"},
+                              std::vector<std::string>{"Y", "A"},
+                              std::vector<std::string>{"R", "G", "B"},
+                              std::vector<std::string>{"R", "G", "B", "A"}}) {
+        bool rgb = names.size() >= 3, alpha = names.back() == "A";
+        Image image(PixelFormat::Float, {8, 8}, names);
+        Image scalar(PixelFormat::Float, {8, 8}, {"Y"});
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) {
+                Point2i p(x, y);
+                Float a = (x + 2 * y) % 3 == 0 ? 1 : 0.75f;
+                Float r = (x + 3 * y) % 5 * 0.0625f;
+                image.SetChannel(p, 0, r);
+                if (rgb) {
+                    image.SetChannel(p, 1, r + 0.25f);
+                    image.SetChannel(p, 2, r + 0.5f);
+                }
+                if (alpha)
+                    image.SetChannel(p, int(names.size()) - 1, a);
+                scalar.SetChannel(p, 0, alpha ? a : (rgb ? r + 0.25f : r));
+            }
+        EXPECT_EQ(image.HasNonOpaqueAlpha(), alpha);
+        for (FilterFunction filter : {FilterFunction::Point, FilterFunction::Bilinear,
+                                      FilterFunction::Trilinear, FilterFunction::EWA}) {
+            MIPMapFilterOptions opts;
+            opts.filter = filter;
+            MIPMap mip(image, RGBColorSpace::sRGB, WrapMode::Repeat, Allocator(), opts);
+            MIPMap mono(scalar, RGBColorSpace::sRGB, WrapMode::Repeat, Allocator(), opts);
+            for (Float d : {0.f, 0.0625f, 0.1875f, 0.75f, 2.f}) {
+                Vector2f dx(d, 0), dy(0, d * 0.5f);
+                Point2f st(0.3125f, 0.6875f);
+                EXPECT_NEAR(mip.Filter<Float>(st, dx, dy), mono.Filter<Float>(st, dx, dy),
+                            2e-6);
+                RGB c = mip.Filter<RGB>(st, dx, dy);
+                EXPECT_NEAR(c.g - c.r, rgb ? 0.25f : 0.f, 2e-6);
+                EXPECT_NEAR(c.b - c.r, rgb ? 0.5f : 0.f, 2e-6);
+            }
+        }
     }
 }
 

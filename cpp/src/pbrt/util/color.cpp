@@ -7,6 +7,7 @@
 #include <pbrt/options.h>
 #include <pbrt/util/check.h>
 #include <pbrt/util/error.h>
+#include <pbrt/util/float.h>
 #include <pbrt/util/print.h>
 #include <pbrt/util/spectrum.h>
 #include <pbrt/util/string.h>
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -187,7 +189,7 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
     else if (name == "sRGB")
         return sRGB;
     else {
-        static std::map<float, ColorEncoding> cache;
+        static std::map<FloatBits, ColorEncoding> cache;
         static std::mutex mutex;
 
         std::vector<std::string> params = SplitStringsFromWhitespace(name);
@@ -197,13 +199,15 @@ const ColorEncoding ColorEncoding::Get(const std::string &name, Allocator alloc)
         if (gamma == 0)
             ErrorExit("%s: unable to parse gamma value", params[1]);
 
+        // Keep all exponent bits so the lookup order cannot change the transfer table.
+        const FloatBits key = FloatToBits(gamma);
         std::lock_guard<std::mutex> lock(mutex);
-        auto iter = cache.find(gamma);
+        auto iter = cache.find(key);
         if (iter != cache.end())
             return iter->second;
 
         ColorEncoding enc = alloc.new_object<GammaColorEncoding>(gamma);
-        cache[gamma] = enc;
+        cache[key] = enc;
         LOG_VERBOSE("Added ColorEncoding %s for gamma %f -> %s", name, gamma, enc);
         return enc;
     }

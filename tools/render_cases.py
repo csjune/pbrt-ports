@@ -287,7 +287,7 @@ def write_maps(root):
         (root / name).write_bytes(data)
 
 
-def textures():
+def textures(fp64=False):
     for image in ('rgb.png', 'gray.png', 'rgba.png', 'odd.png', 'map.pfm'):
         scalar = image == 'gray.png'
         kind = 'float' if scalar else 'spectrum'
@@ -302,18 +302,33 @@ def textures():
                 if not scalar:
                     text = text.replace('"rgb reflectance" [0.6 0.65 0.7]', '"texture reflectance" "map"')
                 yield Case(f'texture/{image}/{filt}/{wrap}', text, (3,))
+
+    def encoded(image, filt, encoding):
+        kind = 'float' if image == 'gray.png' else 'spectrum'
+        lookup = f'''Texture "map" "{kind}" "imagemap" "string filename" "{image}"
+    "string filter" "{filt}" "string encoding" "{encoding}"
+    "float uscale" 0.85 "float vscale" 0.83 "float udelta" -0.09 "float vdelta" 0.064'''
+        material = ('Material "diffuse" "texture displacement" "map"' if kind == 'float'
+                    else 'Material "diffuse" "texture reflectance" "map"')
+        return room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
+
     for encoding in ('linear', 'gamma 1.8', 'gamma 2.2'):
         for image in ('rgb.png', 'odd.png', 'gray.png'):
             for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
-                kind = 'float' if image == 'gray.png' else 'spectrum'
-                lookup = f'''Texture "map" "{kind}" "imagemap" "string filename" "{image}"
-    "string filter" "{filt}" "string encoding" "{encoding}"
-    "float uscale" 0.85 "float vscale" 0.83 "float udelta" -0.09 "float vdelta" 0.064'''
-                material = ('Material "diffuse" "texture displacement" "map"' if kind == 'float'
-                            else 'Material "diffuse" "texture reflectance" "map"')
-                text = room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
                 label = encoding.replace(' ', '-')
-                yield Case(f'texture/encoding/{label}/{image}/{filt}', text, (3,))
+                yield Case(f'texture/encoding/{label}/{image}/{filt}', encoded(image, filt, encoding), (3,))
+
+    # An unused texture must not change the transfer curve for a later lookup.
+    # In FP32 each pair denotes one exponent, so use gamma 1 for the contrast.
+    for order, first, target in (('lower-first', '2', '2.0000001'), ('upper-first', '3.0000001', '3')):
+        control = encoded('rgb.png', 'point', 'gamma ' + target)
+        other = ('Texture "other" "spectrum" "imagemap" "string filename" "rgb.png" '
+                 f'"string filter" "point" "string encoding" "gamma {first}"')
+        text = control.replace('WorldBegin', 'WorldBegin\n' + other)
+        contrast = encoded('rgb.png', 'point', 'gamma ' + (first if fp64 else '1'))
+        yield Case(f'texture/gamma-cache/{order}', text, (3,), replay=True,
+                   control=control, contrast=contrast)
+
     # A single rounded byte normal can reseed the layered material's random walk.
     for image in ('normal.png', 'normal-odd.png', 'normal-rgba.png'):
         for material in ('diffuse', 'coateddiffuse', 'dielectric'):
@@ -1616,7 +1631,7 @@ def cases(fp64=False):
     yield from measured()
     yield from lights()
     yield from image_lights()
-    yield from textures()
+    yield from textures(fp64)
     yield from texels()
     yield from decoding()
     yield from scalar_textures(fp64)

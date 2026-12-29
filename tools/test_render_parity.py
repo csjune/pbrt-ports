@@ -28,7 +28,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 112, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 48,
-                'texture': 145,
+                'texture': 147,
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'subsurface': 6, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
@@ -114,6 +114,12 @@ class CaseTests(unittest.TestCase):
                         self.assertIn('source.png', images)
                     for raw in images.values():
                         self.assertEqual(struct.unpack_from('>II', raw, 16), (8, 8))
+                elif c.name.startswith('texture/gamma-cache/'):
+                    self.assertTrue(c.replay)
+                    self.assertIn('Texture "other"', c.text)
+                    self.assertNotIn('Texture "other"', c.control)
+                    self.assertEqual(c.text.split('Texture "map"')[1], c.control.split('Texture "map"')[1])
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
                 elif c.contrast:
                     self.assertTrue(c.name.startswith('texel/'))
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)

@@ -328,6 +328,28 @@ TEST(RGBIlluminantSpectrum, RoundTripACES) {
     }
 }
 
+TEST(ColorEncoding, GammaCachePrecision) {
+    // Each pair rounds to one binary32 value. Request the pairs in opposite
+    // orders so neither the smaller nor the larger exponent can win by default.
+    auto check = [](const char *name, Float gamma) {
+        ColorEncoding cached = ColorEncoding::Get(name, Allocator());
+        GammaColorEncoding direct(gamma);
+        EXPECT_EQ(direct.ToFloatLinear(.5f), cached.ToFloatLinear(.5f));
+        const uint8_t code[] = {128};
+        Float expected[1], actual[1];
+        direct.ToLinear(code, expected);
+        cached.ToLinear(code, actual);
+        EXPECT_EQ(expected[0], actual[0]);
+        return cached;
+    };
+    ColorEncoding a = check("gamma 2", 2);
+    ColorEncoding b = check("gamma 2.0000001", Float(2.0000001));
+    EXPECT_EQ(sizeof(Float) == sizeof(float), a == b);
+    EXPECT_TRUE(a == ColorEncoding::Get("gamma 2.0", Allocator()));
+    check("gamma 3.0000001", Float(3.0000001));
+    check("gamma 3", 3);
+}
+
 TEST(sRGB, Conversion) {
     // Check the basic 8 bit values
     for (int i = 0; i < 256; ++i) {

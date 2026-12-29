@@ -28,6 +28,14 @@ using namespace pbrt;
 #ifdef PBRT_FLOAT_AS_DOUBLE
 // CPU reference: azimuth, spherical chord, exponential distance and mirrored disk rims.
 TEST(Sampling, Binary64Kernels) {
+    // Direct, reflected and multiply reduced phases. The pi/2 reduction
+    // keeps the derivative term that shifts a shadow sample across a cell.
+    EXPECT_EQ(c_sin(0x1.1bb09f82ea109p-2), 0x1.18132bdc44796p-2);
+    EXPECT_EQ(c_cos(0x1.0947875c56bfdp+0), 0x1.04d6fbb67101fp-1);
+    EXPECT_EQ(c_sin(0x1.7de9402361bbap+2), -0x1.3e0dd5fffb2cap-2);
+    EXPECT_EQ(c_sin(-0x1.53b982c4c4b9fp-4), -0x1.5355d51fa9bb2p-4);
+    EXPECT_EQ(c_log(0x1.d9d97cd4af501p-1), -0x1.3d2c348b9dba7p-4);
+    EXPECT_EQ(c_log(0x1.a394034e8c57ep-2), -0x1.c8d150854c2dep-1);
     EXPECT_TRUE(c_sin(0x1.1b22994847fe3p+1) == 0x1.9a4e85446047bp-1);
     EXPECT_TRUE(c_cos(0x1.29654fa672456p+1) == -0x1.5df9903f65303p-1);
     EXPECT_TRUE(c_asin(0x1.f8dfec576e73cp-3) == 0x1.fe22323e08c9fp-3);
@@ -37,6 +45,42 @@ TEST(Sampling, Binary64Kernels) {
     EXPECT_TRUE(SampleCosineHemisphere(Point2f(79.0 / 512, 1)).z == 0);
 }
 #endif
+
+TEST(PiecewiseLinear2D, MeasuredSpectrumPrecision) {
+    // The midpoint between adjacent floats is representable in a double.
+    // Exercise single-entry angular axes and clamped wavelength endpoints.
+    const float phi[] = {0}, theta[] = {0}, lambda[] = {400, 600};
+    constexpr float lo = 0.5f, hi = 0x1.000002p-1f;
+    const float data[] = {lo, lo, lo, lo, hi, hi, hi, hi};
+    PiecewiseLinear2D<3, Float> table({}, data, 2, 2, {{1, 1, 2}},
+                                      {{phi, theta, lambda}}, false, false);
+    const Float mid = (Float(lo) + Float(hi)) * Float(0.5);
+    const pstd::array<Float, 4> wavelengths = {380, 500, 600, 830};
+    const Float expected[] = {lo, mid, hi, hi};
+    Point2f p(0.25, 0.75);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(expected[i], table.Evaluate(p, Float(0), Float(0), wavelengths[i]));
+    auto batch = table.Evaluate4(p, Float(0), Float(0), wavelengths);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(expected[i], batch[i]);
+}
+
+TEST(PiecewiseLinear2D, MeasuredAngularWeights) {
+    // Rounding the width to float before division changes this midpoint
+    // from 0.5 to the preceding float in a double build.
+    const float phi[] = {0}, theta[] = {0.2f, 0.8f}, lambda[] = {500};
+    const float data[] = {0, 0, 0, 0, 1, 1, 1, 1};
+    PiecewiseLinear2D<3, Float> table({}, data, 2, 2, {{1, 2, 1}},
+                                      {{phi, theta, lambda}}, false, false);
+    Point2f p(0.25, 0.75);
+    EXPECT_EQ(0.5, table.Evaluate(p, Float(0), Float(0.5), Float(500)));
+    const pstd::array<Float, 4> wavelengths = {360, 500, 640, 830};
+    auto params = table.LookupParams2(0, 0.5);
+    EXPECT_EQ(0.5, params.weight[3]);
+    auto batch = table.Evaluate4(p, params, wavelengths);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(0.5, batch[i]);
+}
 
 TEST(SampleDiscrete, Basics) {
     Float pdf;
@@ -1550,6 +1594,24 @@ TEST(Sampling, VisibleWavelengthRouletteBoundary) {
     EXPECT_EQ(SampleVisibleWavelengths(0x1.2p-20f), 0x1.680044p+8f);
 }
 #endif
+
+TEST(Sampling, VisibleWavelengthDensity) {
+    // The density is used to weight every camera path. Exercise both
+    // signs of the cosh argument, including a mirrored pair around 538 nm.
+    // Keep the compiler from replacing a runtime call with its own cosh.
+    volatile Float center = 538;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(SampleVisibleWavelengths(0x1.4p-4), 0x1.9d9d49e1937afp+8);
+    EXPECT_EQ(VisibleWavelengthsPDF(center - 152), 0x1.765188f566cddp-10);
+    EXPECT_EQ(VisibleWavelengthsPDF(center + 138), 0x1.b5fd4344d743fp-10);
+#else
+    EXPECT_EQ(VisibleWavelengthsPDF(center - 175), 0x1.1cbb4p-10f);
+    EXPECT_EQ(VisibleWavelengthsPDF(center + 166), 0x1.3d8d6ep-10f);
+#endif
+    EXPECT_EQ(VisibleWavelengthsPDF(538), 0.0039398042f);
+    for (int offset : {1, 25, 80, 152, 175})
+        EXPECT_EQ(VisibleWavelengthsPDF(center - offset), VisibleWavelengthsPDF(center + offset));
+}
 
 TEST(Sampling, SampleVisibleWavelengthsUpperBound) {
     // PowerLightSampler samples u + 2/4 == 1. The CPU inverse retains

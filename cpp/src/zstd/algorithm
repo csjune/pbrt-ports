@@ -240,18 +240,37 @@ bool binary_search(FwdIt first, FwdIt last, const T &v) { return binary_search(f
 // Introsort (heapsort fallback + insertion sort)
 template <class RAIt, class Cmp>
 void _cpp_sift_down(RAIt first, ptrdiff_t n, ptrdiff_t i, Cmp &cmp) {
-    for (;;) {
-        ptrdiff_t largest = i, l = 2 * i + 1, r = 2 * i + 2;
-        if (l < n && cmp(*(first + largest), *(first + l))) largest = l;
-        if (r < n && cmp(*(first + largest), *(first + r))) largest = r;
-        if (largest == i) break;
-        swap(*(first + i), *(first + largest));
-        i = largest;
+    // Move the larger child up to each hole (right on a tie), then
+    // insert the original value on the way back up.
+    ptrdiff_t root = i;
+    auto value = std::move(*(first + i));
+    while (i < n / 2) {
+        ptrdiff_t child = 2 * i + 1;
+        if (child + 1 < n && !cmp(*(first + child + 1), *(first + child))) ++child;
+        *(first + i) = std::move(*(first + child));
+        i = child;
+    }
+    while (i > root) {
+        ptrdiff_t parent = (i - 1) / 2;
+        if (!cmp(*(first + parent), value)) break;
+        *(first + i) = std::move(*(first + parent));
+        i = parent;
+    }
+    *(first + i) = std::move(value);
+}
+template <class RAIt, class Cmp>
+void _cpp_heap_select(RAIt first, ptrdiff_t count, ptrdiff_t n, Cmp &cmp) {
+    for (ptrdiff_t i = count / 2; i > 0; --i) _cpp_sift_down(first, count, i - 1, cmp);
+    for (ptrdiff_t i = count; i < n; ++i) {
+        if (cmp(*(first + i), *first)) {
+            swap(*first, *(first + i));
+            _cpp_sift_down(first, count, 0, cmp);
+        }
     }
 }
 template <class RAIt, class Cmp>
 void _cpp_heapsort(RAIt first, ptrdiff_t n, Cmp &cmp) {
-    for (ptrdiff_t i = n / 2 - 1; i >= 0; --i) _cpp_sift_down(first, n, i, cmp);
+    _cpp_heap_select(first, n, n, cmp);
     for (ptrdiff_t i = n - 1; i > 0; --i) {
         swap(*first, *(first + i));
         _cpp_sift_down(first, i, 0, cmp);
@@ -259,21 +278,22 @@ void _cpp_heapsort(RAIt first, ptrdiff_t n, Cmp &cmp) {
 }
 template <class RAIt, class Cmp>
 RAIt _cpp_hoare_partition(RAIt first, RAIt last, Cmp &cmp) {
-    RAIt mid = first + (last - first) / 2;
-    RAIt hi = last - 1;
-    if (cmp(*mid, *first)) swap(*mid, *first);
-    if (cmp(*hi, *first)) swap(*hi, *first);
-    if (cmp(*hi, *mid)) swap(*hi, *mid);
-    auto pivot = *mid;
-    RAIt i = first;
-    RAIt j = hi;
+    // Match the libstdc++ median and swap order so equal-depth geometry
+    // keeps the same material in the BVH and kd-tree. Leave the pivot at
+    // first during the scan to support move-only elements.
+    RAIt a = first + 1, b = first + (last - first) / 2, c = last - 1;
+    if (cmp(*a, *b)) swap(a, b);
+    RAIt pivot = cmp(*a, *c) ? a : (cmp(*b, *c) ? c : b);
+    swap(*first, *pivot);
+
+    // The two remaining samples bound both scans in ranges of at least four.
+    RAIt i = first + 1, j = last;
     for (;;) {
-        while (cmp(*i, pivot)) ++i;
-        while (cmp(pivot, *j)) --j;
-        if (i >= j) return j;
+        while (cmp(*i, *first)) ++i;
+        do { --j; } while (cmp(*first, *j));
+        if (!(i < j)) return i;
         swap(*i, *j);
         ++i;
-        --j;
     }
 }
 template <class RAIt, class Cmp>
@@ -281,7 +301,7 @@ void _cpp_insertion_sort(RAIt first, RAIt last, Cmp &cmp) {
     for (RAIt i = first + 1; i < last; ++i) {
         auto val = std::move(*i);
         RAIt j = i;
-        while (j > first && cmp(val, *(j - 1))) {
+        while (first < j && cmp(val, *(j - 1))) {
             *j = std::move(*(j - 1));
             --j;
         }
@@ -293,8 +313,7 @@ void _cpp_introsort(RAIt first, RAIt last, int depth, Cmp &cmp) {
     while (last - first > 16) {
         if (depth == 0) { _cpp_heapsort(first, last - first, cmp); return; }
         --depth;
-        RAIt p = _cpp_hoare_partition(first, last, cmp);
-        RAIt split = p + 1;
+        RAIt split = _cpp_hoare_partition(first, last, cmp);
         if (split - first < last - split) {
             _cpp_introsort(first, split, depth, cmp);
             first = split;
@@ -363,29 +382,45 @@ void stable_sort(RAIt first, RAIt last, Cmp cmp) {
 template <class RAIt>
 void stable_sort(RAIt first, RAIt last) { stable_sort(first, last, less<>{}); }
 
-template <class RAIt, class Cmp>
-RAIt partition(RAIt first, RAIt last, Cmp pred) {
-    while (first != last && pred(*first)) ++first;
-    if (first == last) return first;
-    for (RAIt i = first + 1; i != last; ++i) {
-        if (pred(*i)) { swap(*i, *first); ++first; }
+template <class It, class Pred>
+It partition(It first, It last, Pred pred) {
+    if constexpr (is_base_of_v<random_access_iterator_tag,
+                               typename iterator_traits<It>::iterator_category>) {
+        // HLBVH treelet order depends on exchanging from opposite ends.
+        for (;;) {
+            while (first != last && pred(*first)) ++first;
+            if (first == last) return first;
+            do {
+                --last;
+                if (first == last) return first;
+            } while (!pred(*last));
+            swap(*first, *last);
+            ++first;
+        }
+    } else {
+        while (first != last && pred(*first)) ++first;
+        if (first == last) return first;
+        for (It i = first; ++i != last;) {
+            if (pred(*i)) { swap(*i, *first); ++first; }
+        }
+        return first;
     }
-    return first;
 }
 
 template <class RAIt, class Cmp>
 void nth_element(RAIt first, RAIt nth, RAIt last, Cmp cmp) {
+    if (nth == last) return;
     ptrdiff_t n = last - first;
-    if (n <= 1 || nth == last) return;
+    if (n <= 1) return;
     int depth = 2 * (63 - __builtin_clzll(static_cast<unsigned long long>(n)));
-    while (last - first > 16) {
+    while (last - first > 3) {
         if (depth == 0) {
-            _cpp_heapsort(first, last - first, cmp);
+            _cpp_heap_select(first, nth - first + 1, last - first, cmp);
+            if (first != nth) swap(*first, *nth);
             return;
         }
         --depth;
-        RAIt p = _cpp_hoare_partition(first, last, cmp);
-        RAIt split = p + 1;
+        RAIt split = _cpp_hoare_partition(first, last, cmp);
         if (nth < split) last = split;
         else first = split;
     }

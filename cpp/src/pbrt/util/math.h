@@ -262,6 +262,8 @@ PBRT_CPU_GPU inline Float Mod(Float a, Float b) {
     return std::fmod(a, b);
 }
 
+PBRT_CPU_GPU Float ProjectionTangent(Float angle);
+
 PBRT_CPU_GPU inline Float Radians(Float deg) {
     return (Pi / 180) * deg;
 }
@@ -511,8 +513,15 @@ inline __m128 Round4(__m128 x) {
 #endif
 }
 
-// Branchless SSE2/SSE4.1 4-wide FastExp matching pbrt::FastExp(float) polynomial & clamping
+// FastExp uses fused polynomial evaluation even when implicit contraction is off.
 inline __m128 FastExp4(__m128 x) {
+#if !defined(__FMA__)
+    alignas(16) float lanes[4];
+    _mm_store_ps(lanes, x);
+    for (float &v : lanes)
+        v = FastExp(v);
+    return _mm_load_ps(lanes);
+#else
     __m128 xp = _mm_mul_ps(x, _mm_set1_ps(1.442695041f));
     // Clamp xp to [-127, 128] (putting xp second preserves NaN in SSE min/max)
     __m128 xpClamped =
@@ -523,9 +532,9 @@ inline __m128 FastExp4(__m128 x) {
 
     // Evaluate polynomial approximation of 2^f
     __m128 twoToF = _mm_set1_ps(0.0781455737f);
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(0.226173572f));
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(0.695556856f));
-    twoToF = _mm_add_ps(_mm_mul_ps(f, twoToF), _mm_set1_ps(1.f));
+    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.226173572f));
+    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(0.695556856f));
+    twoToF = _mm_fmadd_ps(f, twoToF, _mm_set1_ps(1.f));
 
     // Scale 2^f by 2^i and handle underflow/overflow
     __m128i bits = _mm_castps_si128(twoToF);
@@ -539,6 +548,7 @@ inline __m128 FastExp4(__m128 x) {
     res = Select4(overMask, _mm_set1_ps(Infinity), res);
     res = Select4(_mm_cmpunord_ps(x, x), x, res);
     return res;
+#endif
 }
 
 // High-precision (< 1 ULP, subnormal-safe) branchless SSE2/SSE4.1 4-wide expf
@@ -1829,8 +1839,94 @@ PBRT_CPU_GPU inline Float Determinant(const SquareMatrix<N> &m) {
     return det;
 }
 
+// Rescale only quantities used in products, never stored geometry. A binary
+// factor preserves the significand. Leave room for squared cross products
+// and for the roundoff bound on nearly axis-aligned projected triangles.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+inline constexpr Float GeometryScaleLimit = 0x1p98;
+#else
+inline constexpr Float GeometryScaleLimit = 0x1p30f;
+#endif
+
+PBRT_CPU_GPU inline Float GeometryScale(Float magnitude) {
+    if (magnitude == 0 ||
+        (magnitude >= 1 / GeometryScaleLimit && magnitude <= GeometryScaleLimit))
+        return 1;
+    constexpr int fractionBits = std::numeric_limits<Float>::digits - 1;
+    auto bits = FloatToBits(magnitude);
+    bits = (bits >> fractionBits) << fractionBits;
+    return std::max(BitsToFloat(bits), std::numeric_limits<Float>::min());
+}
+
+// Use the original arithmetic for ordinary transforms. For extreme
+// affine transforms, separate translation and balance the linear part.
+// Compute both exponents before adjusting any entry: doing the column
+// division first can erase a coefficient in a much smaller row.
+PBRT_CPU_GPU inline bool BalanceLinearPart(SquareMatrix<3> *m, int row[3], int col[3]) {
+    bool extreme = false;
+    for (int i = 0; i < 3; ++i) {
+        Float r = 0, c = 0;
+        for (int j = 0; j < 3; ++j) {
+            r = std::max(r, std::abs((*m)[i][j]));
+            c = std::max(c, std::abs((*m)[j][i]));
+        }
+        extreme |= GeometryScale(r) != 1 || GeometryScale(c) != 1;
+    }
+    if (!extreme)
+        return false;
+
+    int exponent[3][3];
+    constexpr int zero = -8192;
+    for (int j = 0; j < 3; ++j) {
+        col[j] = zero;
+        for (int i = 0; i < 3; ++i) {
+            Float value = (*m)[i][j];
+            if (!IsFinite(value))
+                return false;
+            if (value == 0)
+                continue;
+            int e;
+            std::frexp(value, &e);
+            exponent[i][j] = e - 1;
+            col[j] = std::max(col[j], e - 1);
+        }
+        if (col[j] == zero)
+            col[j] = 0;
+    }
+    for (int i = 0; i < 3; ++i) {
+        row[i] = zero;
+        for (int j = 0; j < 3; ++j)
+            if ((*m)[i][j] != 0)
+                row[i] = std::max(row[i], exponent[i][j] - col[j]);
+        if (row[i] == zero)
+            row[i] = 0;
+        for (int j = 0; j < 3; ++j)
+            (*m)[i][j] = std::ldexp((*m)[i][j], -row[i] - col[j]);
+    }
+    return true;
+}
+
 template <>
 PBRT_CPU_GPU inline pstd::optional<SquareMatrix<4>> Inverse(const SquareMatrix<4> &m) {
+    if (m[3][0] == 0 && m[3][1] == 0 && m[3][2] == 0 && m[3][3] == 1) {
+        SquareMatrix<3> linear(m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2],
+                               m[2][0], m[2][1], m[2][2]);
+        int row[3], col[3];
+        if (BalanceLinearPart(&linear, row, col)) {
+            auto inverse = Inverse(linear);
+            if (!inverse)
+                return {};
+            SquareMatrix<4> result;
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j)
+                    result[i][j] = std::ldexp((*inverse)[i][j], -col[i] - row[j]);
+                result[i][3] = -InnerProduct(result[i][0], m[0][3], result[i][1], m[1][3],
+                                             result[i][2], m[2][3]);
+            }
+            return result;
+        }
+    }
+
     // Via: https://github.com/google/ion/blob/master/ion/math/matrixutils.cc,
     // (c) Google, Apache license.
 

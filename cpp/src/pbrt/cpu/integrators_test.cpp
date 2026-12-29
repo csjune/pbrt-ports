@@ -21,6 +21,7 @@
 #include <pbrt/textures.h>
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
+#include <pbrt/util/file.h>
 #include <pbrt/util/image.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/spectrum.h>
@@ -28,6 +29,8 @@
 #include <pbrt/wavefront/wavefront.h>
 
 #include <memory>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 using namespace pbrt;
 
@@ -740,6 +743,99 @@ Float CenterAvgG(const Image &img, int r = 2) {
 
 }  // namespace
 
+TEST(BDPT, VisualizationMatchesFilm) {
+    // BDPT writes a fixed filename in the working directory.
+    std::string dir = StringPrintf("pbrt-bdpt-%d", getpid());
+    if (sys_mkdir(dir.c_str()) != 0)
+        FAIL();
+    if (chdir(dir.c_str()) != 0) {
+        rmdir(dir.c_str());
+        FAIL();
+    }
+    struct Cleanup {
+        std::string dir;
+        ~Cleanup() {
+            for (const char *name : {"bdpt_d00_s00_t02.exr", "bdpt_d01_s00_t03.exr",
+                                     "bdpt_d01_s01_t02.exr", "bdpt_d01_s02_t01.exr"})
+                if (FileExists(name))
+                    EXPECT_TRUE(RemoveFile(name));
+            EXPECT_EQ(0, chdir(".."));
+            EXPECT_EQ(0, rmdir(dir.c_str()));
+        }
+    } cleanup{dir};
+
+    // At depth zero only (s=0, t=2) contributes, with unit MIS weight.
+    // The half-covered emitter also tests that misses count in the denominator.
+    for (bool half : {false, true}) {
+        const char *option = half ? "visualizestrategies" : "visualizeweights";
+        int edge = half ? 0 : 10;
+        std::string source = StringPrintf(R"(
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6
+    "integer pixelbounds" [1 5 2 3] "string filename" "$OUT$"
+PixelFilter "%s" "float xradius" 1.25 "float yradius" 1.25
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 128
+Integrator "bdpt" "integer maxdepth" 0 "bool %s" true
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "trianglemesh" "point3 P" [-10 -10 2  %d -10 2  %d 10 2  -10 10 2]
+    "integer indices" [0 2 1 0 3 2]
+)", half ? "gaussian" : "box", option, edge, edge);
+        Image main = RenderTestScene(source, "main.exr", false);
+        const char *name = "bdpt_d00_s00_t02.exr";
+        if (!FileExists(name))
+            FAIL();
+        auto viz = Image::Read(name);
+        EXPECT_TRUE(RemoveFile(name));
+        ASSERT_EQ(main.Resolution(), Point2i(4, 1));
+        ASSERT_EQ(viz.image.Resolution(), main.Resolution());
+        if (!viz.metadata.pixelBounds)
+            FAIL();
+        EXPECT_EQ(*viz.metadata.pixelBounds, Bounds2i({1, 2}, {5, 3}));
+        EXPECT_GT(main.GetChannel({0, 0}, 1), 0);
+        if (half) {
+            EXPECT_GT(main.GetChannel({2, 0}, 1), 0);
+            EXPECT_LT(main.GetChannel({2, 0}, 1), main.GetChannel({0, 0}, 1));
+            EXPECT_EQ(main.GetChannel({3, 0}, 1), 0);
+        }
+        for (int x = 0; x < 4; ++x)
+            for (int c = 0; c < 3; ++c)
+                EXPECT_EQ(main.GetChannel({x, 0}, c), viz.image.GetChannel({x, 0}, c));
+    }
+
+    // A diffuse receiver lit by a point source has two contributing
+    // strategies. Their weighted camera samples and splats must add up.
+    const std::string scene = R"(
+ColorSpace "rec2020"
+Film "rgb" "integer xresolution" 6 "integer yresolution" 6
+    "integer pixelbounds" [1 5 2 3] "string filename" "$OUT$"
+    "bool savefp16" false "float iso" 240
+PixelFilter "gaussian"
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 256
+Integrator "bdpt" "integer maxdepth" 1 "bool visualizeweights" true
+WorldBegin
+LightSource "point" "point3 from" [0 0 0.5] "rgb I" [1 0.7 0.4]
+Material "diffuse"
+Shape "trianglemesh" "point3 P" [-1 -1 1  1 -1 1  1 1 1  -1 1 1]
+    "integer indices" [0 2 1 0 3 2]
+)";
+    Image main = RenderTestScene(scene, "weighted.exr", false);
+    auto direct = Image::Read("bdpt_d01_s01_t02.exr");
+    auto splats = Image::Read("bdpt_d01_s02_t01.exr");
+    ASSERT_EQ(direct.image.Resolution(), main.Resolution());
+    ASSERT_EQ(splats.image.Resolution(), main.Resolution());
+    EXPECT_GT(direct.image.GetChannel({1, 0}, 1), 0);
+    EXPECT_GT(splats.image.GetChannel({1, 0}, 1), 0);
+    for (int x = 0; x < 4; ++x)
+        for (int c = 0; c < 3; ++c) {
+            Float sum = direct.image.GetChannel({x, 0}, c) +
+                        splats.image.GetChannel({x, 0}, c);
+            Float value = main.GetChannel({x, 0}, c);
+            EXPECT_NEAR(sum, value, 1e-6f * std::max<Float>(1, std::abs(value)));
+        }
+}
+
 TEST(Wavefront, ShadowWithoutSurfaces) {
     // Scattering generates shadow rays even when there is no aggregate.
     const std::string source = R"(
@@ -1154,4 +1250,31 @@ TEST(VolPath, TransparentAreaLightMIS) {
             << "withMedium=" << withMedium << " meanRef=" << meanRef
             << " meanTrans=" << meanTrans;
     }
+}
+
+TEST(Integrator, ShortOpaqueSegment) {
+    // A representable direction whose squared length rounds to zero.
+    const Float step = sizeof(Float) == 4 ? Float(0x1p-80) : Float(0x1p-560);
+    TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                      {{-1, 2 * step, -1}, {1, 2 * step, -1}, {0, 2 * step, 1}}, {}, {},
+                      {}, {}, Allocator());
+    auto shapes = Triangle::CreateTriangles(&mesh, Allocator());
+    DiffuseMaterial opaque(nullptr, nullptr, nullptr);
+    SimplePrimitive face(shapes[0], &opaque);
+    BVHAggregate bvh({&face}, 1);
+    RandomWalkIntegrator integrator(1, Camera(), Sampler(), &bvh, {});
+    Ray ray(Point3f(0, 0, 0), Vector3f(0, step, 0));
+    EXPECT_TRUE(face.IntersectP(ray, 4));
+    auto hit = integrator.Intersect(ray, 4);
+    EXPECT_TRUE(hit.has_value());
+    if (hit) {
+        EXPECT_EQ(2, hit->tHit);
+        EXPECT_EQ(2 * step, hit->intr.p().y);
+    }
+    Interaction a(ray.o, Point2f()), b(ray(4), Point2f());
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    EXPECT_FALSE(integrator.Unoccluded(a, b));
+    EXPECT_EQ(0, integrator.Tr(a, b, lambda, Sampler())[0]);
+    EXPECT_EQ(1, integrator.Tr(a, a, lambda, Sampler())[0]);
+    EXPECT_EQ(1, integrator.Tr(a, Interaction(ray(1), Point2f()), lambda, Sampler())[0]);
 }

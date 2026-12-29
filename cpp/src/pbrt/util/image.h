@@ -325,6 +325,7 @@ class Image {
 
     PBRT_CPU_GPU
     RGB BilerpRGB(Point2f p, WrapMode2D wrapMode = WrapMode::Clamp) const {
+        // Keep all four paths in the same non-fused order as v4's BilerpChannel.
         DCHECK_GE(NChannels(), 3);
         Float x = p[0] * resolution.x - 0.5f, y = p[1] * resolution.y - 0.5f;
         int xi = pstd::floor(x), yi = pstd::floor(y);
@@ -389,17 +390,13 @@ class Image {
                 LOG_FATAL("Unhandled PixelFormat");
                 return RGB(0, 0, 0);
             }
-            return RGB(FMA(w11, c11.r, FMA(w01, c01.r, FMA(w00, c00.r, w10 * c10.r))),
-                       FMA(w11, c11.g, FMA(w01, c01.g, FMA(w00, c00.g, w10 * c10.g))),
-                       FMA(w11, c11.b, FMA(w01, c01.b, FMA(w00, c00.b, w10 * c10.b))));
+            return w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11;
         }
         RGB c00 = GetRGB({xi, yi}, wrapMode);
         RGB c10 = GetRGB({xi + 1, yi}, wrapMode);
         RGB c01 = GetRGB({xi, yi + 1}, wrapMode);
         RGB c11 = GetRGB({xi + 1, yi + 1}, wrapMode);
-        return RGB(FMA(w11, c11.r, FMA(w01, c01.r, FMA(w00, c00.r, w10 * c10.r))),
-                   FMA(w11, c11.g, FMA(w01, c01.g, FMA(w00, c00.g, w10 * c10.g))),
-                   FMA(w11, c11.b, FMA(w01, c01.b, FMA(w00, c00.b, w10 * c10.b))));
+        return w00 * c00 + w10 * c10 + w01 * c01 + w11 * c11;
     }
 
     PBRT_CPU_GPU
@@ -470,7 +467,7 @@ class Image {
             }
             Float omx = 1 - dx, omy = 1 - dy;
             Float w00 = omx * omy, w10 = dx * omy, w01 = omx * dy, w11 = dx * dy;
-            return FMA(w11, v3, FMA(w01, v2, FMA(w00, v0, w10 * v1)));
+            return w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
         }
 
         // Load pixel channel values and return bilinearly interpolated value
@@ -480,7 +477,7 @@ class Image {
                                    GetChannel({xi + 1, yi + 1}, c, wrapMode)};
         Float omx = 1 - dx, omy = 1 - dy;
         Float w00 = omx * omy, w10 = dx * omy, w01 = omx * dy, w11 = dx * dy;
-        return FMA(w11, v[3], FMA(w01, v[2], FMA(w00, v[0], w10 * v[1])));
+        return w00 * v[0] + w10 * v[1] + w01 * v[2] + w11 * v[3];
     }
 
     PBRT_CPU_GPU
@@ -531,8 +528,13 @@ class Image {
         return GetSamplingDistribution([](Point2f) { return Float(1); });
     }
 
+    bool HasNonOpaqueAlpha() const;
+
     static ImageAndMetadata Read(std::string filename, Allocator alloc = {},
                                  ColorEncoding encoding = nullptr);
+    // Canonical Y, YA, RGB or RGBA. Keep A only for non-opaque sources.
+    static ImageAndMetadata ReadTexture(const std::string &filename, Allocator alloc,
+                                        ColorEncoding encoding);
 
     bool Write(std::string name, const ImageMetadata &metadata = {}) const;
 

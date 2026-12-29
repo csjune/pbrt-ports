@@ -305,6 +305,52 @@ TEST(NextPrime, Basics) {
     }
 }
 
+TEST(Math, ErrorFunctionRounding) {
+    // A one-ulp difference can change an inverse-CDF mutation and the
+    // subsequent MLT path. Check the reference results in each interval.
+    // Force a runtime call even when the compiler can fold a constant.
+    auto erf = [](auto value) {
+        volatile auto x = value;
+        return std::erf(x);
+    };
+    auto erfc = [](auto value) {
+        volatile auto x = value;
+        return std::erfc(x);
+    };
+    EXPECT_EQ(erf(0.171875), 0x1.895010fdbdbfdp-3);
+    EXPECT_EQ(erf(0.171875f), 0x1.895012p-3f);
+    EXPECT_EQ(erf(-1.125), -0x1.c6dad2829ec62p-1);
+    EXPECT_EQ(erfc(0.84375), 0x1.dcb8cae2d747ep-3);
+    EXPECT_EQ(erfc(0.84375f), 0x1.dcb8ccp-3f);
+    EXPECT_EQ(erfc(1.25), 0x1.3bcd133aa0ffcp-4);
+    EXPECT_EQ(erfc(1.5f), 0x1.15aaaap-5f);
+    EXPECT_EQ(erfc(3.0), 0x1.729df65034229p-16);
+    EXPECT_EQ(erfc(3.f), 0x1.729df8p-16f);
+    EXPECT_EQ(FloatToBits(erf(-0.0)), FloatToBits(-0.0));
+    EXPECT_EQ(FloatToBits(erf(-0.f)), FloatToBits(-0.f));
+    EXPECT_EQ(erfc(-std::numeric_limits<double>::infinity()), 2.0);
+    EXPECT_EQ(erfc(std::numeric_limits<float>::infinity()), 0.f);
+    EXPECT_TRUE(IsNaN(erf(std::numeric_limits<float>::quiet_NaN())));
+    EXPECT_TRUE(IsNaN(erfc(std::numeric_limits<double>::quiet_NaN())));
+}
+
+TEST(Math, DoubleExponentialRounding) {
+    // Include a subnormal result and the transition to overflow. Use
+    // runtime inputs to exercise the freestanding math implementation.
+    auto exp = [](double value) {
+        volatile double x = value;
+        return std::exp(x);
+    };
+    EXPECT_EQ(exp(-746.), 0.);
+    EXPECT_EQ(FloatToBits(exp(-710.)), FloatToBits(0x0.33802fd28b3c3p-1022));
+    EXPECT_EQ(exp(-708.), 0x1.7c8ab2288c9abp-1022);
+    EXPECT_EQ(exp(-10.), 0x1.7cd79b5647c9bp-15);
+    EXPECT_EQ(exp(0.), 1.);
+    EXPECT_EQ(exp(709.), 0x1.d422d2be5dc9bp+1022);
+    EXPECT_TRUE(IsInf(exp(710.)));
+    EXPECT_TRUE(IsNaN(exp(std::numeric_limits<double>::quiet_NaN())));
+}
+
 TEST(Math, ErfInv) {
     float xvl[] = {0., 0.1125, 0.25, .753, 1.521, 2.5115};
     for (float x : xvl) {
@@ -1116,9 +1162,7 @@ TEST(Math, SimdSpecialValues) {
     EXPECT_TRUE(std::isinf(out[0]) && out[0] > 0.f);
     EXPECT_EQ(out[1], 1.f);
 
-    _mm_store_ps(out, detail::SpectrumFastExp4(vNan));
-    EXPECT_TRUE(std::isnan(out[3]));
-    EXPECT_TRUE(std::isinf(out[0]) && out[0] > 0.f);
+    EXPECT_EQ(out[2], FastExp(-1.f));
 
     _mm_store_ps(out, Exp4(vNan));
     EXPECT_TRUE(std::isnan(out[3]));

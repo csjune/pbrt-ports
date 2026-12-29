@@ -108,31 +108,9 @@ f32  c_ldexpf(f32 x, i32 exp);
 PBRT_INLINE f32 c_safe_acosf(f32 x) { return c_acosf(f32_clamp(x, -1.0f, 1.0f)); }
 PBRT_INLINE f32 c_safe_asinf(f32 x) { return c_asinf(f32_clamp(x, -1.0f, 1.0f)); }
 
-// Same reduction, binary64 FMA chain and final rounding as c_expf. Do not
-// convert NaNs or out-of-range exponents to integers, even in unused lanes.
+// Keep the same table reduction and exceptional cases as scalar expf.
 PBRT_INLINE f32x4 c_exp4f(f32x4 x) {
-    i32x4 in_range = (x >= -103.972077f) & (x <= 88.72283905f);
-    if (PBRT_UNLIKELY(!__builtin_reduce_and(in_range)))
-        return (f32x4){ c_expf(x[0]), c_expf(x[1]), c_expf(x[2]), c_expf(x[3]) };
-
-    f64x4 xd = __builtin_convertvector(x, f64x4);
-    f64x4 k = __builtin_elementwise_rint(xd * 1.44269504088896340736);
-    f64x4 r = __builtin_elementwise_fma(-k, (f64x4)0.693147180559945309417232121458176568, xd);
-    f64x4 p = (f64x4)(1.0 / 3628800.0);
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 362880.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 40320.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 5040.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 720.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 120.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 24.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 6.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)0.5);
-    p = __builtin_elementwise_fma(p, r, (f64x4)1.0);
-    p = __builtin_elementwise_fma(p, r, (f64x4)1.0);
-    typedef u64 u64x4 __attribute__((ext_vector_type(4)));
-    i32x4 biased = __builtin_convertvector(k, i32x4) + 1023;
-    u64x4 scale_bits = __builtin_convertvector(biased, u64x4) << 52;
-    return __builtin_convertvector(p * __builtin_bit_cast(f64x4, scale_bits), f32x4);
+    return (f32x4){ c_expf(x[0]), c_expf(x[1]), c_expf(x[2]), c_expf(x[3]) };
 }
 
 // True 4-wide branchless SIMD logf (subnormal-safe and IEEE-754 special-value compliant)
@@ -200,8 +178,9 @@ PBRT_INLINE f32 c_fast_log2f(f32 x) {
     return c_fast_logf(x) * 1.44269504088896341f;
 }
 
-// Correctly-rounded (~0.5 ULP) inline sincos. For |x| <= 2*pi, use the
-// Arm optimized-routines (MIT) polynomial matching glibc sincosf bit-for-bit.
+// Use the Arm optimized-routines (MIT) reduction throughout its small
+// argument range. Spherical triangle sampling can exceed two full quadrants
+// and even one full turn. Keep the packed and individual calls consistent.
 PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
     if (PBRT_UNLIKELY(x == 0.0f)) {
         *s = x;
@@ -213,7 +192,7 @@ PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
         c_sincosf(x, s, c);
         return;
     }
-    if (PBRT_LIKELY(ax <= 0x1.921fb6p+2f)) {
+    if (PBRT_LIKELY(ax < 120.f)) {
         f64 a  = (f64)x;
         f64 q  = c_rint(a * 0x1.45f306dc9c883p-1);
         f64 t  = c_fma(q, -0x1.921fb54442d18p+0, a);

@@ -12,7 +12,7 @@ Standalone Zero-CRT C++20 port of `pbrt-v4` based on [`v4o/`](../v4o/), compiled
 All optimizations preserve rendering semantics, PDFs, MIS weights, and `-ffp-contract=off` (`cpp` PGO builds match `cpp` non-PGO baselines bit for bit across all tested scenes):
 
 - **Parallel OpenEXR codecs (`src/codec/img_exr.c`, `src/sys/thread.c`, `src/pbrt/util/parallel.cpp`)**: Hooks `sys_parallel_for` / `sys_parallel_nthreads` into `pbrt::ThreadPool` so all EXR ZIP read and write paths execute concurrently while assembling output chunks in deterministic order.
-- **Inlined table-driven `f32` libm & `SampleExponential` (`src/sys/math.c`, `src/zstd/cmath`, `src/pbrt/util/sampling.h`)**: 128-entry division-free `f64`-kernel `logf`/`log2f`/`log10f`, 64-entry `expf`/`exp2f`/fast-path `powf`, split `|x| <= 2π` `sinf`/`cosf`, Estrin `atanf`, compiler-builtin elementary ops, plus inline 16-bin Arm `logf` in `SampleExponential`.
+- **Freestanding math and sampling.** [Local math kernels](src/sys/math.c) use table-based logarithms and exponentials, range reduction for trigonometric functions and explicit FMA where required. [`SampleExponential`](src/pbrt/util/sampling.h) rounds the logarithm in the selected precision before dividing by the rate.
 - **Zero-CRT allocator, string primitives & STL (`src/sys/mem.c`, `src/sys/tls.c`, `src/zstd/`, `src/pbrt/util/pstd.h`)**: Slab-backed `sys_alloc_aligned` (power-of-2 alignments `<= 4096`), Linux per-thread slab cache (`tcache`), word-wide SWAR `memcmp`/`strlen`/`memchr`, `-DNDEBUG` in Release, zero-copy exact Clinger decimal fast-path `std::from_chars` (single rounding, 0 ULP), `memcpy`/`memmove`/skip-dtor fast paths for trivially copyable `std::vector` and `pstd::vector`, single-lookup `std::unordered_map::operator[]`, Hoare-partition `std::sort`/`nth_element` (introselect), and merge-sort `std::stable_sort`.
 - **Linux memory/IO fast paths (`src/pbrt/cpu/aggregates.cpp`, `src/pbrt/parser.cpp`)**: `MADV_HUGEPAGE` via `sys_madvise` on `>= 2 MiB` MBVH8 arrays and zero-copy `sys_mmap` for `>= 16 MiB` `.pbrt` files.
 - **Cross-port optimizations ported from `c/`**:
@@ -95,25 +95,73 @@ Most of every `pbrt` binary (~42.3∼42.9 MB `.rodata`) consists of embedded dat
 
 ## Verification Summary
 
-### Unit Tests & Parity Suites (Full LTO + Native + IR PGO)
+### Linux x64 CI checks
 
-| Suite | FP32 | FP64 | Notes |
-|---|---|---|---|
-| `test_zstd` | 8/8 PASS | 8/8 PASS | Includes aligned alloc/`tcache`, SWAR string ops, Clinger `from_chars`, containers, sort/select |
-| `pbrt_test` | 534/534 PASS | 492/492 PASS | Includes `ZSobolSampler`, `FindIntervalSortedFloatLE`/`SampleExponential`, `BilinearPatch`, `NanoVDBMedium` achromatic tracking |
-| `tools/check_release_pgo.py` | PASS | — | Verifies profile data and PGO binary vs `pbrt-base` |
-| `check_sppm.py` | PASS | PASS | Deterministic |
-| `check_parity_cli.py` | 104/104 PASS | 104/104 PASS | Synthetic CLI parity |
-| `check_film_cli.py`, `check_mesh_cli.py` | PASS | PASS | Film & mesh CLI parity |
-| `check_portal_bdpt.py`, `check_transport_cli.py`, `check_surface_cli.py` | PASS | — | Verified FP32 |
-| `rgb2spec_opt 64` vs `v4o/build-base` | `scales` 64/64 exact | — | Optimizer convergence variance on `data`; runtime `pbrt` uses `#embed` LUTs |
+The [cpp job](../.github/workflows/ci.yml) runs separately for FP32 and FP64.
+Each run builds all seven CLIs, verifies Zero-CRT and runs `test_zstd` and
+`pbrt_test`. The FP32 job also checks the release profile against `pbrt-base`
+and runs the companion tools. For each precision, CI compares `cpp` with a
+portable `v4o` renderer from the same checkout. The reference build disables
+LTO and PGO. The [v4o checks](../docs/V4_PARITY_TESTS.md) separately compare
+that port with the pinned v4 fork.
 
-### Freestanding `libm` (`src/sys/math.c`) vs glibc
+| Check | Coverage per precision |
+|---|---|
+| [Registered tests](tools/check_test_inventory.py) | Every test listed by the matching v4o executable, including parameterized cases, plus checks for combined filters |
+| Standalone CLI and transport | Film and mesh I/O, render coordinate systems, medium connections, flag rejection, portal BDPT and MLT, surface transport and SPPM |
+| [Camera comparison](../tools/check_camera_cli.py) | 53 frames, including lens projection, filter borders, crops and MLT budgets |
+| [Strict CLI comparison](../tools/check_parity_cli.py) | 104 controls and standalone checks plus 157 exact RGB comparisons |
+| [Path comparison](../tools/check_path_parity.py) | Exact RGB for each seed, mixed materials, repeatability and function-integrator error curves |
+| [Render comparison](../tools/check_render_parity.py) | 1,663 generated cases, including motion, textures, media and photon grids |
 
-`cpp` intentionally keeps its own double-precision-backed `f32` math implementations (`c_logf`, `c_expf`, `c_exp2f`, `c_atanf`, `c_tanf`, `c_expm1`, `c_log1p`, `c_erfc`, `c_cbrt`) rather than matching glibc's 1-ULP `f32` rounding quirks (consistent with [`docs/PRECISION.md`](../docs/PRECISION.md)).
+To repeat the comparisons from the repository root, build both renderers
+with matching precision and CPU targets. This Bash loop uses the standard
+build directories.
 
-- Example: for `x = 0.9867724180221558f` (`0x3f7c9d1e`), glibc `logf(x)` returns `0xbc5a2ab5`, whereas glibc `(float)log(x)`, Python `math.log(x)`, and `cpp` `c_logf(x)` all return `0xbc5a2ab4`.
-- All hot `f32` transcendentals (`c_logf`, `c_expf`, `c_sinf`, `c_cosf`, `c_atanf`, `c_atan2f`) compile to 0 external calls (100% inlined) under Full LTO + PGO.
+```bash
+set -euo pipefail
+for dir in build build-double; do
+    renderer="cpp/$dir/pbrt"
+    reference="v4o/$dir/pbrt"
+    flags=()
+    if [[ $dir == build-double ]]; then flags+=(--fp64); fi
+    python3 cpp/tools/check_test_inventory.py "cpp/$dir/pbrt_test" --reference "v4o/$dir/pbrt_test"
+    python3 tools/check_mesh_cli.py "$renderer"
+    python3 tools/check_film_cli.py "$renderer"
+    python3 tools/check_portal_bdpt.py "${flags[@]}" "$renderer"
+    python3 tools/check_sppm.py "$renderer"
+    python3 tools/check_transport_cli.py "${flags[@]}" "$renderer"
+    python3 tools/check_surface_cli.py "${flags[@]}" "$renderer"
+    python3 tools/check_cli_flags.py --port cpp "${flags[@]}" "$renderer"
+    python3 tools/check_camera_cli.py "$renderer" --reference "$reference"
+    python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
+    python3 tools/check_path_parity.py "$renderer" "$reference" \
+        --exact --compare-mix --compare-functions --seeds 2 --spp 32
+    python3 tools/check_render_parity.py "$renderer" --reference "$reference" "${flags[@]}" --jobs 2
+done
+```
+
+SPPM checks one deposit per photon intersection and receiver, including
+separate bounces of one photon. Portal MLT uses the filter-expanded sample
+area. The CLI checks cover bidirectional scattering in media and ensure
+`--wavefront --force-diffuse` fails before writing an image.
+
+### Freestanding math
+
+The [math runtime](src/sys/math.c) implements both precisions without a host
+math library. Inverse angles preserve intermediate rounding in FP32. In FP64
+they retain quotient and square-root residuals when reconstructing the angle.
+[Angle tests](src/pbrt/util/angles_test.cpp) cover signed zeros, domain limits
+and rounding boundaries that affect sampled paths. A one-ULP difference in a
+math function can still change a sampling decision, so CI checks decoded RGB
+for the selected scenes in both precisions.
+
+The [azimuth](tools/gen_atan2_f64.py) and [projection](tools/gen_projection_tan_f64.py)
+generators reproduce the binary64 tables using Python's standard library. CI
+checks the generated bytes. Each generator accepts `--verify-centers` for
+a separate check against the scalar math library on Linux x86-64. This
+optional check depends on the host library. Perspective cameras, projection
+lights and portal lights use the same projection angles.
 
 ### 3-Trial Alternating A/B Benchmarks (16 threads, seed 0)
 

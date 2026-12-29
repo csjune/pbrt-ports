@@ -102,6 +102,41 @@ TEST(TriQuadMesh, DisplaceExtremeEdgeLengthGuards) {
     }
 }
 
+TEST(TriQuadMesh, ParallelDisplacementKeepsFaceOrder) {
+    // Identical independent patches force both refinement paths. Adjacent
+    // faces finish at different depths, so level order changes the normals.
+    auto displace = [](int count) {
+        TriQuadMesh m;
+        for (int i = 0; i < count; ++i) {
+            int base = int(m.p.size());
+            m.p.insert(m.p.end(), {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, .2f, .1f}});
+            m.uv.insert(m.uv.end(), {{0, 0}, {1, 0}, {1, 1}, {0, 1}});
+            for (int k : {0, 1, 2, 0, 2, 3})
+                m.triIndices.push_back(base + k);
+            m.triFaceIndices.push_back(2 * i);
+            m.triFaceIndices.push_back(2 * i + 1);
+        }
+        return m.DisplaceInRenderSpace(
+            Transform(), .55f,
+            [](Point3f *p, const Normal3f *, const Point2f *uv, int n) {
+                for (int i = 0; i < n; ++i)
+                    p[i].z += uv[i].x * uv[i].y + uv[i].x * uv[i].x;
+            });
+    };
+    constexpr int count = 2304;
+    TriQuadMesh patch = displace(1), many = displace(count);
+    ASSERT_EQ(patch.triIndices.size() * count, many.triIndices.size());
+    ASSERT_EQ(many.triIndices.size(), 3 * many.triFaceIndices.size());
+    for (size_t i = 0; i < many.triIndices.size(); ++i) {
+        size_t copy = i / patch.triIndices.size(), k = i % patch.triIndices.size();
+        int a = patch.triIndices[k], b = many.triIndices[i];
+        ASSERT_EQ(many.triFaceIndices[i / 3], int(2 * copy) + patch.triFaceIndices[k / 3]);
+        ASSERT_EQ(many.p[b], patch.p[a]);
+        ASSERT_EQ(many.n[b], patch.n[a]);
+        ASSERT_EQ(many.uv[b], patch.uv[a]);
+    }
+}
+
 TEST(TriQuadMesh, RenderSpaceDisplacement) {
     TriQuadMesh mesh;
     Float limit = Float(1) / 10;
@@ -282,6 +317,92 @@ Triangle *GetRandomTriangle(std::function<Float()> value) {
     pstd::vector<Shape> triVec = Triangle::CreateTriangles(mesh, Allocator());
     EXPECT_EQ(1, triVec.size());
     return triVec[0].CastOrNullptr<Triangle>();
+}
+
+TEST(Triangle, ScaledLightAreaAndPDF) {
+    // The cross product and its length are representable, but squaring
+    // the cross product can underflow or overflow.
+    int power = sizeof(Float) == 4 ? 40 : 280;
+    for (int e : {-power, power}) {
+        Float s = std::ldexp(Float(1), e);
+        Float area = 2 * s * s;
+        TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                          {{-s, -s, 2}, {s, -s, 2}, {0, s, 2}},
+                          {}, {}, {}, {}, Allocator());
+        auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+        const Triangle *tri = triangles[0].Cast<Triangle>();
+        ASSERT_EQ(area, tri->Area()) << e;
+        EXPECT_EQ(1, tri->NormalBounds().w.z);
+        auto sample = tri->Sample(Point2f(.3f, .4f));
+        ASSERT_TRUE(sample.has_value());
+        EXPECT_EQ(1 / area, sample->pdf);
+        EXPECT_EQ(1 / area, tri->PDF(sample->intr));
+        EXPECT_EQ(1, sample->intr.n.z);
+        Ray ray(Point3f(0, 0, 0), Vector3f(0, 0, 1));
+        auto hit = tri->Intersect(ray, 3);
+        ASSERT_TRUE(hit.has_value());
+        EXPECT_EQ(2, hit->tHit);
+        EXPECT_EQ(1, hit->intr.n.z);
+        if (e < 0) {
+            ShapeSampleContext ctx(ray.o, Normal3f(), Normal3f(), 0);
+            EXPECT_EQ(4 / area, tri->PDF(ctx, ray.d));
+            auto direct = tri->Sample(ctx, Point2f(.3f, .4f));
+            ASSERT_TRUE(direct.has_value());
+            EXPECT_EQ(4 / area, direct->pdf);
+        }
+    }
+}
+
+TEST(Triangle, TinyObliqueTarget) {
+    // All inputs are exact. With the smaller widths the y coordinates
+    // round to the same number when the ray origin is subtracted.
+    int power = sizeof(Float) == 4 ? 22 : 51;
+    for (int extra : {0, 4, 32}) {
+        Float h = std::ldexp(Float(1), -power - extra);
+        Point3f a(-h, -h, 2), b(h, -h, 2), c(0, h, 2);
+        Ray ray(Point3f(0, -1, 0), Vector3f(0, 1, 2));
+        auto hit = IntersectTriangle(ray, 1, a, b, c);
+        ASSERT_TRUE(hit.has_value()) << extra;
+        EXPECT_EQ(1, hit->t);
+        EXPECT_EQ(.5f, hit->b2);
+        EXPECT_FALSE(IntersectTriangle(ray, NextFloatDown(Float(1)), a, b, c));
+        EXPECT_FALSE(IntersectTriangle(Ray(Point3f(h, -1, 0), ray.d), 1, a, b, c));
+        EXPECT_FALSE(IntersectTriangle(ray, 2, Point3f(-h, h, 2), Point3f(h, h, 2),
+                                      Point3f(0, 2 * h, 2)));
+    }
+}
+
+TEST(Triangle, TransverseShearBound) {
+    // Exercise both ordinary and exponent-scaled projections. An axial
+    // ray has no transverse shear even when the hit is many widths away.
+    int limit = sizeof(Float) == 4 ? 120 : 950;
+    int near = sizeof(Float) == 4 ? 20 : 48;
+    for (int power : {-limit, -near - 3, -near, 0, near, limit}) {
+        Float h = std::ldexp(Float(1), power);
+        for (int axis = 0; axis < 3; ++axis) {
+            int x = (axis + 1) % 3, y = (axis + 2) % 3;
+            auto point = [=](Float u, Float v, Float w) {
+                Point3f p;
+                p[x] = u;
+                p[y] = v;
+                p[axis] = w;
+                return p;
+            };
+            Point3f a = point(-h, -h, 2), b = point(h, -h, 2), c = point(0, h, 2);
+            Vector3f d(point(0, 0, 1));
+            Ray ray(Point3f(0, 0, 0), d);
+            auto hit = IntersectTriangle(ray, 2, a, b, c);
+            ASSERT_TRUE(hit.has_value()) << power << " axis " << axis;
+            EXPECT_EQ(2, hit->t);
+            EXPECT_EQ(.25f, hit->b0);
+            EXPECT_EQ(.25f, hit->b1);
+            EXPECT_EQ(.5f, hit->b2);
+            EXPECT_FALSE(IntersectTriangle(ray, NextFloatDown(Float(2)), a, b, c));
+            EXPECT_FALSE(IntersectTriangle(Ray(point(h, 0, 0), d), 3, a, b, c));
+            for (Vector3f out : {d, -d})
+                EXPECT_FALSE(IntersectTriangle(Ray(point(0, 0, 2), out), 3, a, b, c));
+        }
+    }
 }
 
 TEST(Triangle, Reintersect) {
@@ -465,6 +586,56 @@ static Transform randomTransform(RNG &rng) {
     return t;
 }
 
+TEST(FullSphere, ExtremeRadiusNormals) {
+    // The hit is representable even when the fourth power of the radius
+    // or the cross product of the tangents is out of range.
+    constexpr int large = sizeof(Float) == 4 ? 62 : 510;
+    constexpr int quarter = sizeof(Float) == 4 ? 32 : 256;
+    for (int exponent : {-large, -quarter - 3, quarter, large}) {
+        Float r = std::ldexp(Float(1), exponent);
+        for (Transform toRender : {Transform(), Scale(-2, .5f, 4)}) {
+            Transform toObject = Inverse(toRender);
+            for (bool reverse : {false, true}) {
+                Sphere sphere(&toRender, &toObject, reverse, r, -r, r, 360);
+                for (Vector3f d : {Vector3f(1, 0, 0), Vector3f(.6, .8, 0)}) {
+                    Vector3f outward = toRender(d);
+                    Ray ray(Point3f(0, 0, 0), outward);
+                    auto hit = sphere.Intersect(ray);
+                    ASSERT_TRUE(hit.has_value());
+                    const SurfaceInteraction &si = hit->intr;
+                    Normal3f n = Normalize(toRender(Normal3f(d)));
+                    if (reverse ^ toRender.SwapsHandedness())
+                        n = -n;
+                    EXPECT_LT(Length(si.n - n), gamma(32));
+                    Normal3f du = toRender(2 * Pi * Normal3f(-d.y, d.x, 0));
+                    Normal3f dv = toRender(Normal3f(0, 0, Pi));
+                    EXPECT_LT(Length(si.dndu - du), gamma(32) * Length(du));
+                    EXPECT_LT(Length(si.dndv - dv), gamma(32) * Length(dv));
+                    EXPECT_FALSE(sphere.IntersectP(si.SpawnRay(outward)));
+                    auto far = sphere.Intersect(si.SpawnRay(-outward));
+                    ASSERT_TRUE(far.has_value());
+                    EXPECT_GT(far->tHit, r);
+
+                    auto boundary = sphere.IntersectBoundary(ray);
+                    ASSERT_TRUE(boundary.has_value());
+                    EXPECT_EQ(hit->tHit, boundary->tHit);
+                    EXPECT_EQ(si.n, boundary->intr.n);
+                    EXPECT_EQ(si.SpawnRay(ray.d).o, boundary->intr.SpawnRay(ray.d).o);
+                }
+            }
+        }
+    }
+
+    // At the pole even the squared azimuthal offset can underflow.
+    Transform id;
+    Float r = std::ldexp(Float(1), -large);
+    Sphere sphere(&id, &id, false, r, -r, r, 360);
+    auto pole = sphere.Intersect(Ray(Point3f(0, 0, 0), Vector3f(0, 0, 1)));
+    ASSERT_TRUE(pole.has_value());
+    EXPECT_EQ(pole->intr.n, Normal3f(0, 0, 1));
+    EXPECT_NEAR(Length(pole->intr.dndv), Pi, gamma(16));
+}
+
 const int nReintersect = 1000;
 
 TEST(FullSphere, Reintersect) {
@@ -579,6 +750,99 @@ TEST(Triangle, BadCases) {
     EXPECT_FALSE(tris[0].Intersect(ray).has_value());
 }
 
+TEST(BilinearPatch, ShadowRayScale) {
+    // A quad one unit from the receiver occludes an oblique point light.
+    // Scaling the scene or parameterizing the ray by the light distance
+    // must not change the hit or turn the open tMax endpoint into a hit.
+    auto check = [](Float size, Float speed) {
+        Point3f p00(.5f, -.5f, 3), p10(1.5f, -.5f, 3);
+        Point3f p01(.5f, .5f, 3), p11(1.5f, .5f, 3);
+        Ray ray(Point3f(0, 0, 4 * size), Vector3f(speed, 0, -speed));
+        auto hit = [&](Float tMax) {
+            return IntersectBilinearPatch(ray, tMax, size * p00, size * p10, size * p01,
+                                          size * p11);
+        };
+        Float t = size / speed;
+        EXPECT_FALSE(hit(t).has_value());
+        auto h = hit(NextFloatUp(t));
+        ASSERT_TRUE(h.has_value());
+        EXPECT_EQ(t, h->t);
+        EXPECT_EQ(.5f, h->uv.x);
+        EXPECT_EQ(.5f, h->uv.y);
+    };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float step = 0x1p-560;
+#else
+    const Float step = 0x1p-80f;
+#endif
+    for (Float d : {step, Float(1), Float(1024), 1 / step}) {
+        check(1, d);
+        check(d, 1);
+        check(d, d);
+
+        Point3f p00(0, 0, 1), p10(1, 0, 1), p01(0, 1, 1), p11(1, 1, 1);
+        Ray ray(Point3f(.5f, .5f, 2), Vector3f(0, 0, -d));
+        auto h = IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11);
+        ASSERT_TRUE(h.has_value());
+        EXPECT_EQ(1 / d, h->t);
+
+        // Starting one ulp above the surface is within its error bound,
+        // even if a very short direction makes the ray parameter large.
+        ray.o.z = NextFloatUp(Float(1));
+        EXPECT_FALSE(IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11).has_value());
+    }
+}
+
+TEST(BilinearPatch, TwoRootShadowRay) {
+    // The line x = y, z = x - 3/16 meets z = xy at x = 1/4 and 3/4.
+    // Reverse the ray to make each root the nearer one in turn.
+    Point3f p00(0, 0, 0), p10(1, 0, 0), p01(0, 1, 0), p11(1, 1, 1);
+    for (Float speed : {Float(1), Float(0x1p26f), Float(0x1p-26f)})
+        for (Float sign : {Float(-1), Float(1)}) {
+            Float x = sign > 0 ? 0 : 1, d = speed * sign;
+            Ray ray(Point3f(x, x, x - 3.f / 16), Vector3f(d, d, d));
+            auto hit = IntersectBilinearPatch(ray, 1 / speed, p00, p10, p01, p11);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(.25f, hit->t * speed);
+            EXPECT_EQ(x + sign * .25f, hit->uv.x);
+            // Ignore the starting point but keep the other intersection.
+            ray.o = ray(hit->t);
+            hit = IntersectBilinearPatch(ray, 1 / speed, p00, p10, p01, p11);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(.5f, hit->t * speed);
+            EXPECT_EQ(x + sign * .75f, hit->uv.x);
+        }
+}
+
+TEST(BilinearPatch, RayLeavingPlane) {
+    // The origin is already below this almost folded patch and travels
+    // downward. Roundoff in the root used to produce a small positive t.
+    Float x0 = -378.592316f, x1 = -93.4702454f, y = -22.5966492f;
+    Point3f p00(x0, y, -157.57663f), p10(x1, y, -157.57663f);
+    Point3f p01(x0, y, x1), p11(x1, y, -229.491196f);
+    Ray ray(Point3f(-244.832916f, -22.5966835f, -157.500732f),
+            Vector3f(-248.19342f, -42.0647964f, -138.130966f));
+    EXPECT_FALSE(IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11).has_value());
+}
+
+TEST(BilinearPatch, NearOriginRoots) {
+    // The line x = y, z = x - a(1-a) meets z = xy at a and 1-a.
+    // Keep the nearer hit from either direction, including a tangent at 1/2.
+    Float step = sizeof(Float) == 4 ? 0x1p-10f : 0x1p-26f;
+    Float tiny = sizeof(Float) == 4 ? 0x1p-80f : 0x1p-560;
+    for (Float scale : {Float(1), tiny})
+        for (Float sign : {Float(-1), Float(1)})
+            for (Float a : {Float(.25f), Float(.5f)}) {
+                Float x = (sign > 0 ? a : 1 - a) - sign * step, d = scale * sign;
+                Ray ray(scale * Point3f(x, x, x - a * (1 - a)), Vector3f(d, d, d));
+                Point3f p00(0, 0, 0), p10(scale, 0, 0), p01(0, scale, 0);
+                Point3f p11(scale, scale, scale);
+                auto h = IntersectBilinearPatch(ray, Infinity, p00, p10, p01, p11);
+                ASSERT_TRUE(h.has_value());
+                EXPECT_EQ(step, h->t);
+            }
+}
+
 TEST(BilinearPatch, Offset) {
     RNG rng;
     for (int i = 0; i < 100; ++i) {
@@ -620,6 +884,42 @@ TEST(BilinearPatch, Offset) {
             EXPECT_FALSE(spawnedIsect.has_value());
         }
     }
+}
+
+TEST(Curve, ExtremeRayDirections) {
+    Transform identity;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float step = 0x1p-560;
+#else
+    const Float step = 0x1p-80f;
+#endif
+    for (Float d : {step, Float(1), 1 / step}) {
+        Point3f cp[4] = {Point3f(-3, 2 * d, 0), Point3f(-1, 2 * d, 0),
+                         Point3f(1, 2 * d, 0), Point3f(3, 2 * d, 0)};
+        Ray ray(Point3f(0, 0, 0), Vector3f(0, d, 0));
+        for (CurveType type : {CurveType::Flat, CurveType::Cylinder}) {
+            CurveCommon common({cp, 4}, .25f, .25f, type, {}, &identity, &identity, false);
+            Curve curve(&common, 0.f, 1.f);
+            EXPECT_FALSE(curve.IntersectP(ray, 1));
+            EXPECT_TRUE(curve.IntersectP(ray, 3));
+            auto hit = curve.Intersect(ray, 3);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(2, hit->tHit);
+            EXPECT_TRUE(InRange(2 * d, hit->intr.pi.y));
+            EXPECT_TRUE(hit->intr.wo == Vector3f(0, -1, 0));
+        }
+    }
+
+    // At a distant origin, adding the direction rounds back to the origin.
+    Point3f cp[4] = {Point3f(-3, 0, 0), Point3f(-1, 0, 0),
+                     Point3f(1, 0, 0), Point3f(3, 0, 0)};
+    CurveCommon common({cp, 4}, .25f, .25f, CurveType::Flat, {}, &identity, &identity, false);
+    Curve curve(&common, 0.f, 1.f);
+    Ray ray(Point3f(0, 1 / step, 0), Vector3f(0, -1, 0));
+    EXPECT_FALSE(curve.IntersectP(ray, .5f / step));
+    auto hit = curve.Intersect(ray, 2 / step);
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_NEAR(1, hit->tHit * step, 1e-5f);
 }
 
 TEST(Curve, CylinderNormalOrientation) {
@@ -906,4 +1206,71 @@ TEST(BilinearPatch, ParallelCoefficientsAndDeferredEps) {
                        (1 - h2->uv.x) * h2->uv.y * q01 + h2->uv.x * h2->uv.y * q11;
         EXPECT_NEAR(Distance(pHit, twoRootRay(h2->t)), 0.f, 1e-4f);
     }
+}
+
+TEST(Sphere, BoundaryMatchesFullInteraction) {
+    for (Float sx : {Float(1.5), Float(-1.5)}) {
+        Transform toRender =
+            Translate(Vector3f(3, -2, 7)) * RotateX(17) * Scale(sx, 2, .7f);
+        Transform toObject = Inverse(toRender);
+        for (bool reverse : {false, true}) {
+            Sphere sphere(&toRender, &toObject, reverse, 1, -1, 1, 360);
+            Ray ray(toRender(Point3f(.27f, -.31f, -3)),
+                    toRender(Vector3f(.13f, .29f, 2)));
+            auto full = sphere.Intersect(ray);
+            auto boundary = sphere.IntersectBoundary(ray);
+            ASSERT_TRUE(full.has_value() && boundary.has_value());
+            EXPECT_EQ(full->tHit, boundary->tHit);
+            EXPECT_EQ(full->intr.wo, boundary->intr.wo);
+            EXPECT_EQ(full->intr.n, boundary->intr.n);
+            EXPECT_EQ(full->intr.shading.n, boundary->intr.shading.n);
+            // The next medium RNG hashes all components of this origin.
+            EXPECT_EQ(full->intr.SpawnRay(ray.d).o, boundary->intr.SpawnRay(ray.d).o);
+        }
+    }
+}
+
+TEST(Curve, ExtremeControlPoints) {
+    Transform identity;
+    Float large = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), large, 1 / large}) {
+        Point3f cp[] = {{-3 * s, 2 * s, 0}, {-s, 2 * s, 0},
+                        {s, 2 * s, 0}, {3 * s, 2 * s, 0}};
+        Normal3f normals[] = {{0, -1, 0}, {0, -1, 0}};
+        Ray ray({0, 0, 0}, {0, s, 0});
+        for (CurveType type : {CurveType::Flat, CurveType::Cylinder, CurveType::Ribbon}) {
+            CurveCommon common({cp, 4}, s / 4, s / 4, type, {normals, 2}, &identity,
+                               &identity, false);
+            Curve curve(&common, 0, 1);
+            EXPECT_FALSE(curve.IntersectP(ray, 1));
+            EXPECT_FALSE(curve.IntersectP(Ray({0, 0, s / 4}, ray.d), 3));
+            EXPECT_TRUE(curve.IntersectP(ray, 3));
+            auto hit = curve.Intersect(ray, 3);
+            ASSERT_TRUE(hit.has_value());
+            EXPECT_EQ(2, hit->tHit);
+            EXPECT_EQ(Point2f(.5f, .5f), hit->intr.uv);
+            EXPECT_NEAR(1, LengthSquared(hit->intr.n), 1e-5f);
+            EXPECT_NEAR(1, LengthSquared(hit->intr.dpdv / (s / 4)), 1e-5f);
+        }
+    }
+}
+
+TEST(SurfaceInteraction, ExtremeTangentAspectRatio) {
+    // A shared scale for either entire vector or each coordinate alone
+    // would erase a component needed to compute the unit normal.
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    Float b = sizeof(Float) == 4 ? Float(0x1p40) : Float(0x1p280);
+    auto check = [](Vector3f x, Vector3f y, Vector3f expected) {
+        SurfaceInteraction si(Point3fi(Point3f(0, 0, 0)), {}, {0, 1, 0}, x, y, {}, {}, 0, false);
+        EXPECT_NEAR(0, Length(Vector3f(si.n) - Normalize(expected)), 1e-5f);
+        EXPECT_EQ(si.n, si.shading.n);
+    };
+    check({a, a, 1 / a}, {a, a, 2 / a}, {1, -1, 0});
+    Float q = (1 / a) / b;
+    check({b, b, 0}, {q, 0, q}, {1, -1, -1});
+    // The ordinary cross rounds to zero even with moderate per-axis maxima.
+    Float m = 0x1p-20f;
+    check({m, m, m}, {0, std::numeric_limits<Float>::denorm_min(), 0}, {-1, 0, 1});
+    EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({a, a, q}, {2 * a, 2 * a, 2 * q}));
+    EXPECT_EQ(Vector3f(0, 0, 0), CrossForDirection({0, 0, 0}, {a, q, 0}));
 }

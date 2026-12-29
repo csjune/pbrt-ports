@@ -364,6 +364,10 @@ void BasicSceneBuilder::ObjectEnd(FileLoc loc) {
         CHECK_EQ(pushStack.back().first, 'o');
     pushStack.pop_back();
 
+    // A later definition may reuse this address with an empty state table.
+    cachedCurveTarget = nullptr;
+    cachedCurveStateIdx = UINT32_MAX;
+
     // Otherwise it will be taken care of in MergeImported()
     if (--activeInstanceDefinition->activeImports == 0) {
         scene->AddInstanceDefinition(std::move(activeInstanceDefinition->entity));
@@ -418,10 +422,8 @@ void BasicSceneBuilder::EndOfFiles() {
     if (errorExit)
         ErrorExit("Fatal errors during scene construction");
 
-    if (!shapes.empty())
-        scene->AddShapes(std::move(shapes));
-    if (!directCurves.Empty())
-        scene->AddDirectCurves(std::move(directCurves));
+    if (!shapes.empty() || !directCurves.Empty())
+        scene->AddShapes(std::move(shapes), std::move(directCurves));
     if (!instanceUses.empty())
         scene->AddInstanceUses(std::move(instanceUses));
 
@@ -456,14 +458,11 @@ BasicSceneBuilder *BasicSceneBuilder::CopyForImport() {
         importBuilder->activeInstanceDefinition = new ActiveInstanceDefinition(
             activeInstanceDefinition->entity.name, activeInstanceDefinition->entity.loc);
 
-        // In case of nested imports, go up to the true root parent since
-        // that's where we need to merge our shapes and that's where the
-        // refcount is.
-        ActiveInstanceDefinition *parent = activeInstanceDefinition;
-        while (parent->parent)
-            parent = parent->parent;
-        importBuilder->activeInstanceDefinition->parent = parent;
-        ++parent->activeImports;
+        // The importing parser joins its own children before returning.
+        // Merge into that level so a worker never appends to a root
+        // definition while the root parser is still adding shapes.
+        importBuilder->activeInstanceDefinition->parent = activeInstanceDefinition;
+        ++activeInstanceDefinition->activeImports;
     }
     return importBuilder;
 }
@@ -476,10 +475,8 @@ void BasicSceneBuilder::MergeImported(BasicSceneBuilder *imported) {
 
     errorExit |= imported->errorExit;
 
-    if (!imported->shapes.empty())
-        scene->AddShapes(std::move(imported->shapes));
-    if (!imported->directCurves.Empty())
-        scene->AddDirectCurves(std::move(imported->directCurves));
+    if (!imported->shapes.empty() || !imported->directCurves.Empty())
+        scene->AddShapes(std::move(imported->shapes), std::move(imported->directCurves));
     if (!imported->instanceUses.empty())
         scene->AddInstanceUses(std::move(imported->instanceUses));
 
@@ -498,17 +495,21 @@ void BasicSceneBuilder::MergeImported(BasicSceneBuilder *imported) {
         ActiveInstanceDefinition *parent = current->parent;
         CHECK(parent != nullptr);
 
-        std::lock_guard<std::mutex> lock(parent->mutex);
-        mergeVector(parent->entity.shapes, current->entity.shapes);
-        mergeVector(parent->entity.animatedShapes, current->entity.animatedShapes);
-        parent->entity.directCurves.AppendMove(std::move(current->entity.directCurves));
-
+        {
+            std::lock_guard<std::mutex> lock(parent->mutex);
+            parent->entity.directCurves.AppendMove(std::move(current->entity.directCurves),
+                                                   parent->entity.shapes.size());
+            mergeVector(parent->entity.shapes, current->entity.shapes);
+            mergeVector(parent->entity.animatedShapes, current->entity.animatedShapes);
+        }
+        imported->activeInstanceDefinition = nullptr;
         delete current;
 
-        if (--parent->activeImports == 0)
+        // Drop the last reference only after the guard has released the mutex.
+        if (--parent->activeImports == 0) {
             scene->AddInstanceDefinition(std::move(parent->entity));
-
-        parent->mutex.unlock();
+            delete parent;
+        }
     }
 
     auto mergeSet = [this](auto &base, auto &imported, const char *name) {
@@ -1087,8 +1088,9 @@ void BasicScene::AddShapes(pstd::span<ShapeSceneEntity> s) {
     std::move(std::begin(s), std::end(s), std::back_inserter(shapes));
 }
 
-void BasicScene::AddShapes(std::vector<ShapeSceneEntity> &&s) {
+void BasicScene::AddShapes(std::vector<ShapeSceneEntity> &&s, DirectCurveBatch &&curves) {
     std::lock_guard<std::mutex> lock(shapeMutex);
+    directCurves.AppendMove(std::move(curves), shapes.size());
     if (shapes.empty()) {
         shapes = std::move(s);
     } else {
@@ -1168,6 +1170,9 @@ void BasicSceneBuilder::AddDirectCurve(pstd::span<const Float> P, Float w0, Floa
                                  : &this->directCurves;
     if (cachedCurveStateIdx == UINT32_MAX)
         cachedCurveStateIdx = targetBatch->InternState(cachedCurveState);
+    targetBatch->BeginRun(activeInstanceDefinition
+                              ? activeInstanceDefinition->entity.shapes.size()
+                              : shapes.size());
 
     const size_t nPts = P.size() / 3;
     const int nSegments =
@@ -1214,11 +1219,6 @@ void BasicSceneBuilder::AddDirectCurve(pstd::span<const Float> P, Float w0, Floa
         targetBatch->PushParent(bez.data(), float(segW0), float(segW1),
                                 cachedCurveStateIdx, sd, cyl);
     }
-}
-
-void BasicScene::AddDirectCurves(DirectCurveBatch &&curves) {
-    std::lock_guard<std::mutex> lock(shapeMutex);
-    directCurves.AppendMove(std::move(curves));
 }
 
 void BasicScene::AddAnimatedShape(AnimatedShapeSceneEntity shape) {
@@ -1698,8 +1698,8 @@ Primitive BasicScene::CreateAggregate(
     // Non-animated shapes (processed in bounded chunks when huge so ParsedParameters are
     // freed serially on the main arena without 32-thread lock contention or Peak RSS spikes!)
     auto CreatePrimitivesForShapes =
-        [&](std::vector<ShapeSceneEntity> &shapes, bool isTopLevel,
-            TempShapeSlabs *outSlabs) -> std::vector<Primitive> {
+        [&](std::vector<ShapeSceneEntity> &shapes, DirectCurveBatch &curves,
+            bool isTopLevel, TempShapeSlabs *outSlabs) -> std::vector<Primitive> {
         enum class SlabKind : uint8_t {
             SimpleTri,
             SimpleCurve,
@@ -1721,6 +1721,12 @@ Primitive BasicScene::CreateAggregate(
         std::vector<Primitive> primitives;
         constexpr size_t kChunkSize = 65536;
         const size_t totalEntities = shapes.size();
+        size_t nextRun = 0;
+        auto placeCurves = [&](size_t shapeIndex, size_t primitiveOffset) {
+            while (nextRun < curves.runs.size() &&
+                   curves.runs[nextRun].regularOffset == shapeIndex)
+                curves.runs[nextRun++].regularOffset = primitiveOffset;
+        };
         size_t chunkIndex = 0;
 
         for (size_t chunkStart = 0; chunkStart < totalEntities;
@@ -1769,6 +1775,7 @@ Primitive BasicScene::CreateAggregate(
 
             for (size_t k = 0; k < chunkLen; ++k) {
                 const size_t globalIdx = chunkStart + k;
+                placeCurves(globalIdx, basePrimOffset + chunkPrims);
                 auto &sh = shapes[globalIdx];
                 pstd::vector<pbrt::Shape> &shVec = shapeVectors[k];
                 if (shVec.empty()) {
@@ -1998,6 +2005,8 @@ Primitive BasicScene::CreateAggregate(
 #endif
         }
 
+        placeCurves(totalEntities, primitives.size());
+        DCHECK_EQ(nextRun, curves.runs.size());
         if (totalEntities > kChunkSize)
             primitives.shrink_to_fit();
         return primitives;
@@ -2006,7 +2015,8 @@ Primitive BasicScene::CreateAggregate(
     LOG_VERBOSE("Starting shapes");
     size_t origTopShapeCount = shapes.size();
     TempShapeSlabs topSlabs;
-    std::vector<Primitive> primitives = CreatePrimitivesForShapes(shapes, true, &topSlabs);
+    std::vector<Primitive> primitives =
+        CreatePrimitivesForShapes(shapes, directCurves, true, &topSlabs);
 
     shapes.clear();
     shapes.shrink_to_fit();
@@ -2130,7 +2140,8 @@ Primitive BasicScene::CreateAggregate(
 
         TempShapeSlabs instSlabs;
         std::vector<Primitive> instancePrimitives =
-            CreatePrimitivesForShapes(inst.second->shapes, false, &instSlabs);
+            CreatePrimitivesForShapes(inst.second->shapes, inst.second->directCurves,
+                                      false, &instSlabs);
         std::vector<Primitive> movingInstancePrimitives =
             CreatePrimitivesForAnimatedShapes(inst.second->animatedShapes);
         instancePrimitives.insert(instancePrimitives.end(),

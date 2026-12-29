@@ -116,6 +116,15 @@ class RayIntegrator : public ImageTileIntegrator {
                              ScratchBuffer &scratchBuffer) final;
     RayIntegrator *AsRayIntegrator() override { return this; }
 
+    // BDPT also needs the original sample when the primary ray is blocked.
+    virtual SampledSpectrum EvaluateCameraSample(
+        Point2i, const CameraSample &, const CameraRayDifferential *cr,
+        SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
+        VisibleSurface *visibleSurface) const {
+        return cr ? Li(cr->ray, lambda, sampler, scratchBuffer, visibleSurface)
+                  : SampledSpectrum(0);
+    }
+
     virtual SampledSpectrum Li(RayDifferential ray, SampledWavelengths &lambda,
                                Sampler sampler, ScratchBuffer &scratchBuffer,
                                VisibleSurface *visibleSurface) const = 0;
@@ -374,8 +383,17 @@ class BDPTIntegrator : public RayIntegrator {
           visualizeWeights(visualizeWeights) {}
 
     SampledSpectrum Li(RayDifferential ray, SampledWavelengths &lambda, Sampler sampler,
-                       ScratchBuffer &scratchBuffer,
-                       VisibleSurface *visibleSurface) const;
+                       ScratchBuffer &scratchBuffer, VisibleSurface *) const override {
+        CameraRayDifferential cr{ray};
+        return EvaluateConnections({}, nullptr, &cr, lambda, sampler, scratchBuffer);
+    }
+
+    SampledSpectrum EvaluateCameraSample(
+        Point2i pPixel, const CameraSample &sample, const CameraRayDifferential *cr,
+        SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer,
+        VisibleSurface *) const override {
+        return EvaluateConnections(pPixel, &sample, cr, lambda, sampler, scratchBuffer);
+    }
 
     static std::unique_ptr<BDPTIntegrator> Create(const ParameterDictionary &parameters,
                                                   Camera camera, Sampler sampler,
@@ -383,17 +401,22 @@ class BDPTIntegrator : public RayIntegrator {
                                                   std::vector<Light> lights,
                                                   const FileLoc *loc);
 
-    std::string ToString() const;
+    std::string ToString() const override;
 
-    void Render();
+    void Render() override;
 
   private:
+    SampledSpectrum EvaluateConnections(Point2i pPixel, const CameraSample *sample,
+                                       const CameraRayDifferential *cr,
+                                       SampledWavelengths &lambda, Sampler sampler,
+                                       ScratchBuffer &scratchBuffer) const;
+
     // BDPTIntegrator Private Members
     int maxDepth;
     bool regularize;
     LightSampler lightSampler;
     bool visualizeStrategies, visualizeWeights;
-    mutable std::vector<Film> weightFilms;
+    std::vector<std::unique_ptr<RGBFilm>> weightFilms;
 };
 
 // MLTIntegrator Definition

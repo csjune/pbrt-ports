@@ -302,7 +302,7 @@ ProjectionLight::ProjectionLight(Transform renderFromLight,
     lightFromScreen = Inverse(screenFromLight);
 
     // Compute projection image area _A_
-    Float opposite = std::tan(Radians(fov) / 2);
+    Float opposite = ProjectionTangent(Radians(fov) / 2);
     A = 4 * Sqr(opposite) * (aspect > 1 ? aspect : (1 / aspect));
 
     // Compute sampling distribution for _ProjectionLight_
@@ -490,7 +490,7 @@ ProjectionLight *ProjectionLight::Create(const Transform &renderFromLight, Mediu
         lightFromScreen = Inverse(screenFromLight);
 
         // Compute projection image area _A_
-        Float opposite = std::tan(Radians(fov) / 2);
+        Float opposite = ProjectionTangent(Radians(fov) / 2);
         A = 4 * Sqr(opposite) * (aspect > 1 ? aspect : (1 / aspect));
 
         Float sum = 0;
@@ -972,9 +972,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> UniformInfiniteLight::SampleLi(
     Float pdf = UniformSpherePDF();
     SampledSpectrum Le =
         isConstSpectrum ? SampledSpectrum(constVal) : (scale * Lemit->Sample(lambda));
-    Point3f p = ctx.p();
-    Float r2 = 2 * sceneRadius;
-    Point3f pLight(FMA(wi.x, r2, p.x), FMA(wi.y, r2, p.y), FMA(wi.z, r2, p.z));
+    Point3f pLight = ctx.p() + wi * (2 * sceneRadius);
     return LightLiSample(Le, wi, pdf, Interaction(pLight, &mediumInterface));
 }
 
@@ -1299,9 +1297,7 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> PortalImageInfiniteLight::SampleLi(
 
     // Compute radiance for portal light sample and return _LightLiSample_
     SampledSpectrum L = ImageLookup(*uv, lambda);
-    Point3f p = ctx.p();
-    Float r2 = 2 * sceneRadius;
-    Point3f pl(FMA(wi.x, r2, p.x), FMA(wi.y, r2, p.y), FMA(wi.z, r2, p.z));
+    Point3f pl = ctx.p() + wi * (2 * sceneRadius);
     return LightLiSample(L, wi, pdf, Interaction(pl, &mediumInterface));
 }
 

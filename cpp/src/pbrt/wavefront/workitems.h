@@ -19,6 +19,8 @@
 #include <pbrt/util/soa.h>
 #include <pbrt/wavefront/workqueue.h>
 
+#include <limits>
+
 namespace pbrt {
 
 // RaySamples Definition
@@ -182,6 +184,21 @@ PBRT_CPU_GPU inline RNG WavefrontShadowRNG(const Ray &ray, Point2i pixel,
     return RNG(Hash(ray.o), Hash(ray.d) ^ path);
 }
 
+// Report the parameter of a transparent boundary along a shadow ray.
+// Scale each vector separately when squaring it would lose the length.
+PBRT_CPU_GPU inline Float ShadowBoundaryParameter(const Ray &ray, Point3f pHit) {
+    Vector3f delta = ray.o - pHit;
+    Float p2 = LengthSquared(delta), d2 = LengthSquared(ray.d);
+    if (p2 < std::numeric_limits<Float>::min() || d2 < std::numeric_limits<Float>::min() ||
+        IsInf(p2) || IsInf(d2)) {
+        Float ps = MaxComponentValue(Abs(delta)), ds = MaxComponentValue(Abs(ray.d));
+        if (ps == 0 || ds == 0)
+            return 0;
+        return (ps / ds) * (Length(delta / ps) / Length(ray.d / ds));
+    }
+    return std::sqrt(p2) / std::sqrt(d2);
+}
+
 // GetBSSRDFAndProbeRayWorkItem Definition
 struct GetBSSRDFAndProbeRayWorkItem {
     PBRT_CPU_GPU
@@ -204,6 +221,7 @@ struct GetBSSRDFAndProbeRayWorkItem {
     Normal3f n, ns;
     Vector3f dpdus;
     Point2f uv;
+    Float time;
     int depth;
     MediumInterface mediumInterface;
     Float etaScale;
@@ -213,13 +231,13 @@ struct GetBSSRDFAndProbeRayWorkItem {
 // SubsurfaceScatterWorkItem Definition
 struct SubsurfaceScatterWorkItem {
     Point3f p0, p1;
+    Float time;
     int depth;
     Material material;
     TabulatedBSSRDF bssrdf;
     SampledWavelengths lambda;
     SampledSpectrum beta, r_u;
     Float reservoirPDF;
-    Float uLight;
     SubsurfaceInteraction ssi;
     MediumInterface mediumInterface;
     Float etaScale;
@@ -422,8 +440,8 @@ class GetBSSRDFAndProbeRayQueue : public WorkQueue<GetBSSRDFAndProbeRayWorkItem>
     PBRT_CPU_GPU
     int Push(Material material, SampledWavelengths lambda, SampledSpectrum beta,
              SampledSpectrum r_u, Point3f p, Vector3f wo, Normal3f n, Normal3f ns,
-             Vector3f dpdus, Point2f uv, int depth, MediumInterface mediumInterface,
-             Float etaScale, int pixelIndex) {
+             Vector3f dpdus, Point2f uv, Float time, int depth,
+             MediumInterface mediumInterface, Float etaScale, int pixelIndex) {
         int index = AllocateEntry();
         this->material[index] = material;
         this->lambda[index] = lambda;
@@ -435,6 +453,7 @@ class GetBSSRDFAndProbeRayQueue : public WorkQueue<GetBSSRDFAndProbeRayWorkItem>
         this->ns[index] = ns;
         this->dpdus[index] = dpdus;
         this->uv[index] = uv;
+        this->time[index] = time;
         this->depth[index] = depth;
         this->mediumInterface[index] = mediumInterface;
         this->etaScale[index] = etaScale;
@@ -449,12 +468,14 @@ class SubsurfaceScatterQueue : public WorkQueue<SubsurfaceScatterWorkItem> {
     using WorkQueue::WorkQueue;
 
     PBRT_CPU_GPU
-    int Push(Point3f p0, Point3f p1, int depth, Material material, TabulatedBSSRDF bssrdf,
-             SampledWavelengths lambda, SampledSpectrum beta, SampledSpectrum r_u,
-             MediumInterface mediumInterface, Float etaScale, int pixelIndex) {
+    int Push(Point3f p0, Point3f p1, Float time, int depth, Material material,
+             TabulatedBSSRDF bssrdf, SampledWavelengths lambda, SampledSpectrum beta,
+             SampledSpectrum r_u, MediumInterface mediumInterface, Float etaScale,
+             int pixelIndex) {
         int index = AllocateEntry();
         this->p0[index] = p0;
         this->p1[index] = p1;
+        this->time[index] = time;
         this->depth[index] = depth;
         this->material[index] = material;
         this->bssrdf[index] = bssrdf;

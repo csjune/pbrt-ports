@@ -371,7 +371,7 @@ class CPUTiledRunner {
                 int64_t interactions = 0;
                 Point3f scatterP;
                 PhaseFunction scatterPhase;
-                int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda,
+                int rc = nvdb->DeltaTrackAchromatic<true>(ray, tMax, uDist, rng, lambda,
                                                     depthCopy, wf.maxDepth, L, beta, r_u,
                                                     r_l, &scatterP, &scatterPhase,
                                                     &interactions);
@@ -722,7 +722,7 @@ class CPUTiledRunner {
                         w.material->HasSubsurfaceScattering()) {
                         st.bssrdfEvalQueue.push_back(GetBSSRDFAndProbeRayWorkItem{
                             w.material, lambda, beta, r_u, Point3f(w.pi), wo, w.n, ns,
-                            dpdus, w.uv, w.depth, w.mediumInterface, etaScale,
+                            dpdus, w.uv, w.time, w.depth, w.mediumInterface, etaScale,
                             w.pixelIndex});
                     } else {
                         Ray ray = SpawnRay(w.pi, w.n, w.time, wi);
@@ -811,7 +811,10 @@ class CPUTiledRunner {
                     bool hit = (sr.ray.d != Vector3f(0, 0, 0)) &&
                                IntersectPPrim(sr.ray, sr.tMax);
                     if (!hit) {
-                        SampledSpectrum Ld = sr.Ld / (sr.r_u + sr.r_l).Average();
+                        // Match TraceTransmittance's normalization of a vacuum
+                        // segment in a scene with media, including its rounding.
+                        SampledSpectrum Ld =
+                            sr.Ld * (SampledSpectrum(1) / (sr.r_u + sr.r_l).Average());
                         st.pixels[sr.pixelIndex].L += Ld;
                     }
                     continue;
@@ -838,8 +841,7 @@ class CPUTiledRunner {
 
                     if (ray.medium) {
                         Float tEnd =
-                            !si ? tMax
-                                : (Distance(ray.o, si->intr.p()) / Length(ray.d));
+                            si ? ShadowBoundaryParameter(ray, si->intr.p()) : tMax;
 #ifndef PBRT_IS_GPU_CODE
                         if (const NanoVDBMedium *nvdb =
                                 ray.medium.CastOrNullptr<NanoVDBMedium>();
@@ -917,6 +919,7 @@ class CPUTiledRunner {
                 SubsurfaceScatterWorkItem sw{};
                 sw.p0 = probeSeg->p0;
                 sw.p1 = probeSeg->p1;
+                sw.time = w.time;
                 sw.depth = w.depth;
                 sw.material = material;
                 sw.bssrdf = bssrdf;
@@ -937,7 +940,7 @@ class CPUTiledRunner {
         for (auto &w : st.subsurfaceScatterQueue) {
             uint64_t seed = Hash(w.p0, w.p1);
             WeightedReservoirSampler<SubsurfaceInteraction> wrs(seed);
-            Interaction base(w.p0, 0.f, Medium());
+            Interaction base(w.p0, w.time, Medium());
             while (prim) {
                 Ray r = base.SpawnRayTo(w.p1);
                 if (r.d == Vector3f(0, 0, 0))
@@ -973,7 +976,6 @@ class CPUTiledRunner {
             const RaySamples &raySamples = st.samples[w.pixelIndex];
             Vector3f wo = bssrdfSample.wo;
             BSDF &bsdf = bssrdfSample.Sw;
-            Float time = 0;
 
             // Indirect
             {
@@ -1001,7 +1003,7 @@ class CPUTiledRunner {
                             beta /= 1 - q;
                     }
                     if (beta) {
-                        Ray ray = SpawnRay(intr.pi, intr.n, time, wi);
+                        Ray ray = SpawnRay(intr.pi, intr.n, w.time, wi);
                         if (wf.haveMedia)
                             ray.medium = Dot(ray.d, intr.n) > 0
                                              ? w.mediumInterface.outside
@@ -1045,7 +1047,8 @@ class CPUTiledRunner {
                 SampledSpectrum r_l = r_u * lightPDF;
                 SampledSpectrum r_u_dir = r_u * bsdfPDF;
                 SampledSpectrum Ld = beta * ls->L;
-                Ray ray = SpawnRayTo(intr.pi, intr.n, time, ls->pLight.pi, ls->pLight.n);
+                Ray ray =
+                    SpawnRayTo(intr.pi, intr.n, w.time, ls->pLight.pi, ls->pLight.n);
                 if (wf.haveMedia)
                     ray.medium = Dot(ray.d, intr.n) > 0 ? w.mediumInterface.outside
                                                         : w.mediumInterface.inside;
@@ -1097,6 +1100,9 @@ class CPUTiledRunner {
         camRays.clear();
 
         // 1. Generate camera rays for (x0..x1) x (y0..y1) x (s0..s1)
+        // Match GenerateCameraRays even without interactive motion. An
+        // identity ray transform still advances the origin by its error bound.
+        const Transform movingFromCamera;
         int batchCount = 0;
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
@@ -1128,7 +1134,8 @@ class CPUTiledRunner {
 
                     if (cameraRay) {
                         ps.cameraRayWeight = cameraRay->weight;
-                        camRays.push_back(RayWorkItem{cameraRay->ray, 0, lambda, idx,
+                        camRays.push_back(RayWorkItem{movingFromCamera(cameraRay->ray), 0,
+                                                      lambda, idx,
                                                       SampledSpectrum(1.f),
                                                       SampledSpectrum(1.f),
                                                       SampledSpectrum(1.f),

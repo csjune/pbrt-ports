@@ -23,7 +23,7 @@ void usage(const std::string &msg = "") {
   --log-level <level>         Log messages at or above this level, where <level>
                               is "verbose", "error", or "fatal". Default: "error".
   --nthreads <num>            Use specified number of threads for rendering.
-  --test-filter <regexp>      Regular expression of test names to run.
+  --test-filter <filter>      GoogleTest name patterns to list or run.
   --vlog-level <n>            Set VLOG verbosity. (Default: 0, disabled.)
 )");
 

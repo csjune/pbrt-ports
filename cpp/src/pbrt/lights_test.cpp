@@ -51,6 +51,85 @@ TEST(DiffuseAreaLight, TriangleIncidentDirectionAndAreaFallback) {
 }
 #endif
 
+TEST(PortalImageInfiniteLight, ProjectedSlopesAndDensity) {
+    // A single texel makes SampleLe pass its random coordinates through
+    // unchanged. The portal's local frame agrees with the world axes.
+    Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    for (int c = 0; c < 3; ++c)
+        image.SetChannel({0, 0}, c, 1);
+    PortalImageInfiniteLight light(Transform(), std::move(image), RGBColorSpace::sRGB,
+                                   1, "unit",
+                                   {{-2, -2, 1}, {-2, 2, 1}, {2, 2, 1}, {2, -2, 1}}, {});
+    light.Preprocess(Bounds3f({-2, -2, -2}, {2, 2, 2}));
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    LightSampleContext ctx(Point3f(0, 0, 0), {}, {});
+
+    // Exercise the CPU projection on both signs and both axes.
+    struct Case {
+        Float u, slope;
+    };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // Dyadic samples across the center, the two reductions, and both edges.
+    // Each pair gives a sample coordinate and its CPU slope before normalization.
+    const Case cases[] = {{.5, 0},
+                          {0x1.ec378p-2, -0x1.f1d14b73a8cffp-5},
+                          {0x1.05f22p-1, 0x1.2b004f9401cdp-5},
+                          {0x1.a351cp-2, -0x1.2b462bb88a5fp-2},
+                          {0x1.70a4p-1, 0x1.a7910900a991fp-1},
+                          {0x1.542ep-3, -0x1.bd39045d90a3fp+0},
+                          {0x1.f1c4cp-1, 0x1.6d85ff12d7176p+3},
+                          {0x1.1bb4p-6, -0x1.25d4ab831bcaap+4},
+                          {0x1.f7226p-1, 0x1.25d4ab831bcaap+4},
+                          {0x1p-12, -0x1.45f302ac47b51p+10},
+                          {1 - 0x1p-12, 0x1.45f302ac47b51p+10}};
+#else
+    // Test both boundaries of the small reflected interval around pi/4.
+    const Case cases[] = {{.75f, 0x1.fffffep-1f},
+                          {.25f, -1.f},
+                          {0x1.ffedfcp-3f, -0x1.000e26p+0f},
+                          {0x1.800516p-1f, 0x1.000ffep+0f},
+                          {0x1.ffeba4p-3f, -0x1.000ffep+0f},
+                          {0x1.ffeba2p-3f, -0x1.001002p+0f}};
+#endif
+    for (auto [u, slope] : cases) {
+        for (bool vertical : {false, true}) {
+            Point2f uv = vertical ? Point2f(.5f, u) : Point2f(u, .5f);
+            auto le = light.SampleLe(uv, {.5f, .5f}, lambda, .375f);
+            if (!le)
+                FAIL();
+            Vector3f dir = vertical ? Vector3f(0, slope, 1) : Vector3f(slope, 0, 1);
+            EXPECT_EQ(le->ray.d, -Normalize(dir));
+            Float pos, pdf;
+            light.PDF_Le(le->ray, &pos, &pdf);
+            EXPECT_EQ(pos, le->pdfPos);
+            EXPECT_NEAR(pdf, le->pdfDir, 1e-6f);
+            EXPECT_GT(pdf, 0);
+
+            auto li = light.SampleLi(ctx, uv, lambda, true);
+            if (!li)
+                FAIL();
+            EXPECT_GT(li->pdf, 0);
+            EXPECT_NEAR(li->pdf, light.PDF_Li(ctx, li->wi, true), 1e-6f);
+        }
+    }
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // A single horizon axis rounds its squared direction cosine to one.
+    // Use a corner so the Jacobian stays nonzero at the exact endpoints.
+    for (Float v : {0., 1.}) {
+        auto le = light.SampleLe({0, v}, {.5f, .5f}, lambda, .375f);
+        ASSERT_TRUE(bool(le));
+        Float slope = std::tan(PiOver2);
+        EXPECT_EQ(le->ray.d, -Normalize(Vector3f(-slope, v ? slope : -slope, 1)));
+        EXPECT_TRUE(IsFinite(le->pdfDir));
+        EXPECT_GT(le->pdfDir, 0);
+        Float pos, pdf;
+        light.PDF_Le(le->ray, &pos, &pdf);
+        EXPECT_EQ(pos, le->pdfPos);
+        EXPECT_NEAR(pdf / le->pdfDir, 1., 1e-12);
+    }
+#endif
+}
+
 TEST(ImageInfiniteLight, HalfRadianceKeepsFullCompensatedDensity) {
     Image image(PixelFormat::Half, {8, 8}, {"R", "G", "B"});
     for (int y = 0; y < 8; ++y)
@@ -190,6 +269,31 @@ TEST(GoniometricLight, Sampling) {
     GoniometricLight light(id, MediumInterface(), &I, 1.f, std::move(image), Allocator());
     SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
     testPhiVsSampled(Light(&light), lambda);
+}
+
+TEST(ProjectionLight, ProjectedAreaAndDensity) {
+    // For one white texel sampled on axis, the directional PDF is 1 / A.
+    // Pin A = 4 tan^2(fov / 2) independently of the projection matrix.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // Here two adjacent slopes round to the same reciprocal.
+    constexpr Float fov = 87.05493421739538, area = 0x1.cdf59f24fffc4p+1;
+#else
+    constexpr Float fov = 90.012f, area = 0x1.001b74p+2f;
+#endif
+    Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    for (int c = 0; c < 3; ++c)
+        image.SetChannel({0, 0}, c, 1);
+    ProjectionLight light(Transform(), {}, std::move(image), RGBColorSpace::sRGB,
+                          1, fov, {});
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    auto le = light.SampleLe({.5f, .5f}, {.5f, .5f}, lambda, 0);
+    ASSERT_TRUE(le.has_value());
+    EXPECT_EQ(le->ray.d, Vector3f(0, 0, 1));
+    EXPECT_EQ(le->pdfDir, 1 / area);
+    Float pos, dir;
+    light.PDF_Le(le->ray, &pos, &dir);
+    EXPECT_EQ(dir, 1 / area);
+    EXPECT_EQ(light.Phi(lambda)[0], area * le->L[0]);
 }
 
 TEST(ProjectionLight, Power) {

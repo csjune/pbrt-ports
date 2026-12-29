@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <pbrt/pbrt.h>
+#include <pbrt/interaction.h>
 #include <pbrt/util/rng.h>
 #include <pbrt/util/sampling.h>
 #include <pbrt/util/transform.h>
@@ -122,6 +123,25 @@ TEST(Quaternion, RoundTripBug) {
 }
 #endif
 
+TEST(Transform, PerspectiveScreenEdge) {
+    // Pin the CPU reference projection. A one-ulp change in the half-angle
+    // tangent can move a ray across the camera or projection light boundary.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float fov = 144, slope = 0x1.89f188bdcd7aep+1,
+                    invSlope = 0x1.4cb7bfb4961afp-2;
+#else
+    constexpr Float fov = 90.012f, slope = 0x1.000dbap+0f,
+                    invSlope = 0x1.ffe48ep-1f;
+#endif
+    // These clip distances make the depth block and its inverse exact.
+    Transform screenFromCamera = Perspective(fov, 1, 2);
+    EXPECT_EQ(screenFromCamera.GetMatrix()[0][0], invSlope);
+    EXPECT_EQ(screenFromCamera.GetInverseMatrix()[1][1], slope);
+    Point3f edge = screenFromCamera(Point3f(-slope, slope, 1));
+    EXPECT_EQ(edge.x, -1);
+    EXPECT_EQ(edge.y, 1);
+}
+
 TEST(Transform, ApplyInverseExactPointTranslationError) {
     Transform t = Translate(Vector3f(Float(1e6), Float(-2e6), Float(3e6)));
     Point3fi p(Point3f(Float(1), Float(2), Float(3)));
@@ -135,4 +155,133 @@ TEST(Transform, ApplyInverseExactPointTranslationError) {
     EXPECT_GE(inv.x.UpperBound(), expected + err);
     EXPECT_GE(inv.x.Width(), Float(2) * err);
     EXPECT_LE(inv.x.Width(), Float(4) * err);
+}
+
+TEST(Transform, InteractionDirectionsAtExtremeScales) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float large = 0x1p538;
+#else
+    const Float large = 0x1p75f;
+#endif
+    // Anisotropic scaling transforms wo and the normal in opposite directions.
+    // Both squared lengths can leave the normal range in the same transform.
+    SurfaceInteraction si{};
+    si.n = si.shading.n = Normal3f(0, 1, 0);
+    si.wo = Vector3f(0, -1, 0);
+    Transform t = Scale(1, large, 1);
+    for (auto hit : {t(si), t.ApplyInverse(si)}) {
+        EXPECT_TRUE(hit.n == si.n);
+        EXPECT_TRUE(hit.shading.n == si.n);
+        EXPECT_TRUE(hit.wo == si.wo);
+    }
+
+    Interaction in{};
+    in.wo = si.wo;
+    EXPECT_TRUE(t(in).n == Normal3f(0, 0, 0));
+    EXPECT_TRUE(t.ApplyInverse(in).wo == si.wo);
+    // A subnormal squared length can round to the wrong nonzero value.
+    Float small = Float(1.5) / (large / 2);
+    Interaction angled(Point3fi(), si.n, Point2f(), Vector3f(small, -small, 0), 0);
+    EXPECT_TRUE(angled.wo == Normalize(Vector3f(1, -1, 0)));
+}
+
+TEST(Transform, ExtremeRayOriginOffset) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float large = 0x1p560;
+#else
+    const Float large = 0x1p80f;
+#endif
+    for (int a = 0; a < 3; ++a) {
+        Point3f o(0, 0, 0);
+        Vector3f d(0, 0, 0), scale(1, 1, 1);
+        o[a] = 4;
+        d[a] = -4;
+        scale[a] = large;
+        Transform tr = Scale(scale.x, scale.y, scale.z);
+        for (bool inverse : {false, true}) {
+            Float limit = 1;
+            Ray r(o, d);
+            Ray shifted = inverse ? tr.ApplyInverse(r, &limit) : tr(r, &limit);
+            EXPECT_GT(limit, 0);
+            EXPECT_LT(limit, 1);
+            EXPECT_GT(shifted.o[a], 0);
+            EXPECT_LT(shifted.o[a], -shifted.d[a]);
+            EXPECT_NEAR(shifted.o[a] / -shifted.d[a], limit, 4 * MachineEpsilon);
+        }
+    }
+    // Only the numerator overflows here.
+    Vector3f d(std::sqrt(large), 0, 0);
+    EXPECT_EQ(TransformedRayOffset(d, Vector3f(large * std::sqrt(large), 0, 0)), large);
+}
+
+TEST(Transform, ReconstructExtremeAffine) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float large = 0x1p560;
+#else
+    const Float large = 0x1p80f;
+#endif
+    Transform mix(SquareMatrix<4>(1, 1, 0, 0, 1, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1));
+    Transform offset = Translate(Vector3f(3, -2, 4));
+    for (Float s : {large, 1 / large}) {
+        Transform unequal = Scale(s, 1 / s, 1 / s);
+        for (const Transform &t :
+             {Scale(s, s, s), Scale(-s, s, s), unequal, unequal * mix, mix * unequal}) {
+            Transform original = offset * t;
+            Transform rebuilt(original.GetMatrix());
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    EXPECT_EQ(original.GetInverseMatrix()[i][j], rebuilt.GetInverseMatrix()[i][j])
+                        << "row " << i << " column " << j;
+        }
+        EXPECT_TRUE(Scale(-s, s, s).SwapsHandedness());
+        EXPECT_FALSE(Scale(s, s, s).SwapsHandedness());
+        SquareMatrix<4> singular = Scale(s, s, s).GetMatrix();
+        singular[1][1] = 0;
+        EXPECT_FALSE(Inverse(singular).has_value());
+    }
+}
+
+TEST(Transform, DirectionCrossAtExtremeScales) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float large = 0x1p560;
+#else
+    const Float large = 0x1p80f;
+#endif
+    Float q = 1 / large, r = std::sqrt(large);
+    auto check = [](Vector3f a, Vector3f b, Vector3f expected) {
+        EXPECT_TRUE(NormalizeInteractionDirection(CrossForDirection(a, b)) ==
+                    NormalizeInteractionDirection(expected));
+    };
+    check({large, large, q}, {large, large, 2 * q}, {1, -1, 0});
+    check({r, r, 0}, {q / r, 0, q / r}, {1, -1, -1});
+    check({large, large, q}, {large, large, q}, {0, 0, 0});
+    check({0, 0, 0}, {large, q, 0}, {0, 0, 0});
+    check({0x1p-20f, 0x1p-20f, 0x1p-20f},
+          {0, std::numeric_limits<Float>::denorm_min(), 0}, {-1, 0, 1});
+}
+
+TEST(Transform, ReconstructExtremeInverse) {
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    Transform t = Translate({3, -2, 4});
+    Transform r(SquareMatrix<4>(1, 1, 0, 0, 1, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1));
+    for (Float s : {Float(1), a, 1 / a}) {
+        for (Transform d : {Scale(s, s, s), Scale(-s, s, s), Scale(s, 1 / s, 1 / s)}) {
+            for (Transform composed : {t * d, t * d * r, t * r * d}) {
+                // Scene parsing reconstructs a transform from its forward matrix.
+                Transform reconstructed(composed.GetMatrix());
+                EXPECT_EQ(composed.GetInverseMatrix(), reconstructed.GetInverseMatrix());
+            }
+        }
+    }
+}
+
+TEST(Transform, ReflectedExtremeScale) {
+    Float a = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), a, 1 / a}) {
+        EXPECT_FALSE(Scale(s, s, s).SwapsHandedness());
+        EXPECT_TRUE(Scale(-s, s, s).SwapsHandedness());
+        SquareMatrix<4> singular = Scale(s, s, s).GetMatrix();
+        singular[1][1] = 0;
+        EXPECT_FALSE(Inverse(singular).has_value());
+    }
 }

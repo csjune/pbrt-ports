@@ -41,6 +41,79 @@
 TEST(ZstdRuntime, MemoryBoundaries) { test_memory_boundaries(); }
 TEST(ZstdRuntime, ArenaSizeOverflow) { test_arena_size_overflow(); }
 
+// Boundary values exercise the same rounded elementary operations used
+// for free-flight distances, spectral importance and the hair phase function.
+TEST(ZstdRuntime, SamplingLogAndExp) {
+    EXPECT_EQ(c_logf(0x1.039c0ap-5f), -0x1.b9d27p+1f);
+    EXPECT_EQ(c_logf(0x1p-149f), -0x1.9d1dap+6f);
+    EXPECT_EQ(c_log1pf(0x1.6p-5f), 0x1.58a5bcp-5f);
+    EXPECT_EQ(c_expf(-0x1.58a08ap+2f), 0x1.2c885cp-8f);
+    EXPECT_EQ(c_atanhf(0x1.14bc34p-1f), 0x1.35b02p-1f);
+    EXPECT_EQ(c_log1p(0x1.47289d4958596p+2), 0x1.cf6b3e375e97ep+0);
+    EXPECT_EQ(c_atanh(-0x1.819bbd1dca22cp-2), -0x1.9590205e306f2p-2);
+    EXPECT_EQ(c_expm1(0x1.28p-3), 0x1.3e75a1ec22482p-3);
+    EXPECT_EQ(c_sinh(-0x1.28p-3), -0x1.290817e8a3befp-3);
+    EXPECT_EQ(c_cosh(0x1.1a0251345ada5p-2), 0x1.09c5084563327p+0);
+
+    EXPECT_EQ(f32_to_u32(c_atanhf(-0.f)), f32_to_u32(-0.f));
+    EXPECT_EQ(f64_to_u64(c_expm1(-0.)), f64_to_u64(-0.));
+    EXPECT_EQ(f64_to_u64(c_log1p(-0.)), f64_to_u64(-0.));
+    EXPECT_EQ(c_atanhf(1.f), std::numeric_limits<float>::infinity());
+    EXPECT_EQ(c_log1p(-1.), -std::numeric_limits<double>::infinity());
+    EXPECT_TRUE(c_isnanf(c_log1pf(-1.01f)));
+    EXPECT_TRUE(c_isnan(c_atanh(-1.01)));
+    EXPECT_EQ(c_expm1(-std::numeric_limits<double>::infinity()), -1.);
+    EXPECT_TRUE(c_isfinite(c_sinh(710.)));
+    EXPECT_EQ(c_cosh(711.), std::numeric_limits<double>::infinity());
+}
+
+TEST(ZstdRuntime, TestNameFilters) {
+    const char *name = "AnalyticTestScenes/RenderTest.RadianceMatches/164";
+    EXPECT_TRUE(testing::_match_filter(name, "A*:B*"));
+    EXPECT_TRUE(testing::_match_filter(name, "Missing.*:*/RenderTest.*/*6?-*/160:*/163"));
+    EXPECT_FALSE(testing::_match_filter(name, "*-*/164"));
+    EXPECT_FALSE(testing::_match_filter(name, "-Missing.*:*/16?"));
+    EXPECT_TRUE(testing::_match_filter(name, "-*/160"));
+    EXPECT_FALSE(testing::_match_filter(name, "*/RenderTest.*/*64?"));
+}
+
+TEST(ZstdRuntime, ScaleToSubnormal) {
+    // Scaling first by 2^-1022 would round these inputs onto opposite ties.
+    EXPECT_EQ(c_ldexp(0x1.0000000000005p-1, -1024), 0x0.2000000000001p-1022);
+    EXPECT_EQ(c_ldexp(-0x1.000000000000bp-1, -1024), -0x0.2000000000001p-1022);
+    EXPECT_EQ(c_ldexp(0x1p+1023, -2097), 0x1p-1074);
+    EXPECT_EQ(c_ldexp(0x1p-1074, 2097), 0x1p+1023);
+    EXPECT_EQ(f64_to_u64(c_ldexp(-1., -1075)), f64_to_u64(-0.));
+}
+
+TEST(ZstdRuntime, ExponentialLanes) {
+    f32x4 x = {-0x1.58a08ap+2f, 0x1.ecc37p+5f, 0x1.25088p+4f, -0x1.c777f2p+5f};
+    f32x4 y = c_exp4f(x);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(y[i], c_expf(x[i]));
+
+    float inf = std::numeric_limits<float>::infinity();
+    y = c_exp4f(f32x4{-inf, inf, std::numeric_limits<float>::quiet_NaN(), -0.f});
+    EXPECT_EQ(y[0], 0.f);
+    EXPECT_EQ(y[1], inf);
+    EXPECT_TRUE(c_isnanf(y[2]));
+    EXPECT_EQ(y[3], 1.f);
+}
+
+TEST(ZstdRuntime, SphericalTrianglePhase) {
+    // Partial spherical areas can carry the phase past a full turn.
+    float s, c;
+    for (float a : {0x1.2a1708p+3f, -0x1.04e8ap+3f, 120.f, -120.f}) {
+        c_sincosf(a, &s, &c);
+        EXPECT_EQ(c_sinf(a), s);
+        EXPECT_EQ(c_cosf(a), c);
+        EXPECT_EQ(c_sinf(-a), -s);
+        EXPECT_EQ(c_cosf(-a), c);
+    }
+    EXPECT_EQ(c_sinf(0x1.2a1708p+3f), 0x1.bf7aep-4f);
+    EXPECT_EQ(c_cosf(-0x1.04e8ap+3f), -0x1.2e0a54p-2f);
+}
+
 TEST(ZstdRuntime, AllocationABI) {
     // Exercise the wrappers themselves, including project-specific zero-size
     // behavior, not the compiler's model of a hosted C library.
@@ -846,6 +919,120 @@ TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
 
     // 8. numeric_limits<char>::digits matches CHAR_MIN signedness
     EXPECT_EQ(std::numeric_limits<char>::digits, (CHAR_MIN < 0 ? 7 : 8));
+}
+
+TEST(ZstdRuntime, PortalTangent) {
+    // The portal projection visits these 16-wide texel centers in both axes.
+    // Keep the CPU float kernel's rounding even where a double cast differs.
+    constexpr double pi = 0x1.921fb54442d18p+1;
+    constexpr float pif = float(pi);
+    EXPECT_EQ(c_tanf(10.5f / 16 * pif - pif / 2), 0x1.11ab74p-1f);
+    EXPECT_EQ(c_tan(9.5 / 16 * pi - pi / 2), 0x1.36a08355c63d9p-2);
+    EXPECT_EQ(c_tan(12.5 / 16 * pi - pi / 2), 0x1.37efd8d87607fp+0);
+    EXPECT_EQ(c_tanf(-0x1.7f2fa4p-1f), -0x1.db7598p-1f);
+    EXPECT_EQ(c_tanf(0x1.a81784p-1f), 0x1.16f7bp+0f);
+
+    // MPFR references close to a pole and after large-angle reduction.
+    EXPECT_EQ(c_tanf(pif / 2), -0x1.5d1494p+24f);
+    EXPECT_EQ(c_tan(pi / 2), 0x1.d02967c31cdb5p+53);
+    EXPECT_EQ(c_tanf(-0x1p+100f), 0x1.c86fcp+0f);
+    EXPECT_EQ(c_tan(-0x1p+950), -0x1.26720e2c5f6bep+0);
+    EXPECT_EQ(f32_to_u32(c_tanf(-0.f)), f32_to_u32(-0.f));
+    EXPECT_EQ(f64_to_u64(c_tan(-0.)), f64_to_u64(-0.));
+    EXPECT_TRUE(c_isnanf(c_tanf(std::numeric_limits<float>::infinity())));
+    EXPECT_TRUE(c_isnan(c_tan(-std::numeric_limits<double>::infinity())));
+}
+
+TEST(ZstdRuntime, HairHyperbolicFunctions) {
+    // The hair model with beta_m = 0.5 caches sinh(1 / v) at these two
+    // arguments. Rounding a double sinh to float changes both constants.
+    EXPECT_EQ(c_sinhf(0x1.8f8cfp+1f), 0x1.6a2d26p+3f);
+    EXPECT_EQ(c_sinhf(0x1.8f8cfp-1f), 0x1.b95b44p-1f);
+    EXPECT_EQ(c_sinhf(-0.0625f), -0x1.002aaep-4f);
+    EXPECT_EQ(c_coshf(0.1875f), 0x1.04836p+0f);
+    EXPECT_EQ(c_expm1f(-0.375f), -0x1.40373cp-2f);
+    EXPECT_EQ(c_expm1f(1.f), 0x1.b7e15p+0f);
+
+    // exp(89) overflows binary32 while exp(89) / 2 still fits.
+    EXPECT_EQ(c_sinhf(-89.f), -0x1.51c2ccp+127f);
+    EXPECT_EQ(c_coshf(89.f), 0x1.51c2ccp+127f);
+    EXPECT_TRUE(c_isinff(c_expm1f(89.f)));
+    EXPECT_EQ(c_expm1f(-std::numeric_limits<float>::infinity()), -1.f);
+    EXPECT_TRUE(c_isnanf(c_sinhf(std::numeric_limits<float>::quiet_NaN())));
+    EXPECT_EQ(f32_to_u32(c_sinhf(-0.f)), f32_to_u32(-0.f));
+    EXPECT_EQ(f32_to_u32(c_expm1f(-0.f)), f32_to_u32(-0.f));
+}
+
+TEST(ZstdRuntime, TangentNearPiOverFour) {
+    // MPFR, rounded to binary32. The portal's projection has a separate
+    // rounding rule in this interval. Keep the general tangent accurate.
+    EXPECT_EQ(c_tanf(-0x1.922ddcp-1f), -0x1.000e28p+0f);
+    EXPECT_EQ(c_tanf(0x1.922fb4p-1f), 0x1.001p+0f);
+}
+
+TEST(ZstdRuntime, GeometryTieOrder) {
+    // The CPU reference's permutation matters when two faces share a ray hit.
+    auto tied = [](int, int) { return false; };
+    int ids[17];
+    for (int i = 0; i < 17; ++i) ids[i] = i;
+    std::sort(ids, ids + 16, tied);
+    for (int i = 0; i < 16; ++i) EXPECT_EQ(ids[i], i);
+    std::sort(ids, ids + 17, tied);
+    const int order[] = {8, 16, 15, 14, 13, 12, 11, 10, 9, 0, 7, 6, 5, 4, 3, 2, 1};
+    for (int i = 0; i < 17; ++i) EXPECT_EQ(ids[i], order[i]);
+
+    int faces[] = {0, 1, 2, 3};
+    auto centroid = [](int x) { return x < 2 ? 0 : x + 2; };
+    auto less = [&](int a, int b) { return centroid(a) < centroid(b); };
+    std::nth_element(faces, faces + 1, faces + 3, less);
+    EXPECT_EQ(faces[0], 0);
+    std::nth_element(faces, faces + 2, faces + 4, less);
+    EXPECT_EQ(faces[0], 1);
+    EXPECT_EQ(faces[1], 0);
+
+    auto even = [](int x) { return x % 2 == 0; };
+    int roots[] = {1, 2, 3, 4, 5, 6};
+    EXPECT_EQ(std::partition(roots, roots + 6, even), roots + 3);
+    const int split[] = {6, 2, 4, 3, 5, 1};
+    for (int i = 0; i < 6; ++i) EXPECT_EQ(roots[i], split[i]);
+    std::list<int> chain;
+    for (int i = 1; i <= 6; ++i) chain.push_back(i);
+    auto cut = std::partition(chain.begin(), chain.end(), even);
+    EXPECT_EQ(std::distance(chain.begin(), cut), 3);
+    for (auto it = chain.begin(); it != cut; ++it) EXPECT_TRUE(even(*it));
+    for (auto it = cut; it != chain.end(); ++it) EXPECT_FALSE(even(*it));
+}
+
+TEST(ZstdRuntime, SelectionBoundaries) {
+    // Mirrored keys force the depth-limited heap paths in both algorithms.
+    int ids[121];
+    for (int i = 0; i < 121; ++i) ids[i] = i;
+    auto mirror = [](int n) {
+        return [=](int a, int b) { return std::min(a, n - 1 - a) < std::min(b, n - 1 - b); };
+    };
+    std::nth_element(ids, ids + 43, ids + 57, mirror(57));
+    EXPECT_EQ(ids[42], 35);
+    EXPECT_EQ(ids[43], 21);
+    for (int i = 0; i < 57; ++i) ids[i] = i;
+    std::sort(ids, ids + 121, mirror(121));
+    for (int i = 1; i < 121; ++i) EXPECT_FALSE(mirror(121)(ids[i], ids[i - 1]));
+    EXPECT_EQ(ids[92], 74);
+    EXPECT_EQ(ids[93], 46);
+
+    auto less = [](const auto &a, const auto &b) { return *a < *b; };
+    for (int n : {0, 1, 2, 3, 4, 13, 16, 17, 67}) {
+        std::deque<std::unique_ptr<int>> values;
+        for (int i = n; i > 0; --i) values.push_back(std::make_unique<int>(i - 1));
+        auto begin = values.begin(), end = values.end();
+        std::nth_element(begin, end, end, less);
+        if (n) EXPECT_EQ(*values[0], n - 1);
+        auto mid = std::partition(begin, end, [=](const auto &p) { return *p < n / 2; });
+        EXPECT_EQ(mid - begin, n / 2);
+        std::nth_element(begin, mid, end, less);
+        if (n) EXPECT_EQ(**mid, n / 2);
+        std::sort(begin, end, less);
+        for (int i = 0; i < n; ++i) EXPECT_EQ(*values[i], i);
+    }
 }
 
 int main(int argc, char **argv) {

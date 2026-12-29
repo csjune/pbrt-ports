@@ -7,6 +7,7 @@
 #include <cmath>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <functional>
 #include <memory>
 #include <ostream>
@@ -73,18 +74,50 @@ public:
 template <typename C>
 inline auto ValuesIn(const C &c) { return c; }
 
-inline bool _match_filter(const char *full, const char *filter) {
-    if (!filter || !filter[0] || strcmp(filter, "*") == 0) return true;
-    // Simple substring / wildcard '*' matching
-    const char *f = filter, *s = full, *star = nullptr, *ss = nullptr;
+inline bool _match_pattern(const char *full, std::string_view pattern) {
+    const char *s = full, *retry = nullptr;
+    size_t pos = 0, star = 0;
     while (*s) {
-        if (*f == '*') { star = f++; ss = s; }
-        else if (*f == *s || *f == '?') { ++f; ++s; }
-        else if (star) { f = star + 1; s = ++ss; }
-        else return false;
+        if (pos < pattern.size() && pattern[pos] == '*') {
+            star = ++pos;
+            retry = s;
+        } else if (pos < pattern.size() && (pattern[pos] == *s || pattern[pos] == '?')) {
+            ++pos;
+            ++s;
+        } else if (retry) {
+            pos = star;
+            s = ++retry;
+        } else {
+            return false;
+        }
     }
-    while (*f == '*') ++f;
-    return *f == '\0';
+    while (pos < pattern.size() && pattern[pos] == '*') ++pos;
+    return pos == pattern.size();
+}
+
+inline bool _match_any(const char *full, std::string_view patterns) {
+    while (!patterns.empty()) {
+        size_t end = patterns.find(':');
+        if (_match_pattern(full, patterns.substr(0, end))) return true;
+        if (end == std::string_view::npos) break;
+        patterns.remove_prefix(end + 1);
+    }
+    return false;
+}
+
+inline bool _match_filter(const char *full, const char *filter) {
+    if (!filter || !filter[0]) return true;
+    // GoogleTest accepts a colon-separated include list and optional exclusions.
+    std::string_view patterns(filter);
+    size_t minus = patterns.find('-');
+    if (minus == std::string_view::npos) return _match_any(full, patterns);
+    return (minus == 0 || _match_any(full, patterns.substr(0, minus))) &&
+           !_match_any(full, patterns.substr(minus + 1));
+}
+
+inline bool &_cpp_list_tests() {
+    static bool list = false;
+    return list;
 }
 
 inline std::string &_cpp_saved_filter() {
@@ -97,6 +130,8 @@ inline int InitGoogleTest(int *argc, char **argv) {
         for (int i = 1; i < *argc; ++i) {
             if (strncmp(argv[i], "--gtest_filter=", 15) == 0)
                 _cpp_saved_filter() = argv[i] + 15;
+            else if (strcmp(argv[i], "--gtest_list_tests") == 0)
+                _cpp_list_tests() = true;
         }
     }
     return 0;
@@ -120,12 +155,20 @@ inline int _cpp_run_tests(const char *filter = nullptr) {
     // Preserve the last test name in CI logs even if the runner times out.
     const bool reportProgress = getenv("CI") != nullptr;
     int run = 0, passed = 0, failed = 0;
+    const std::string *lastSuite = nullptr;
     for (const auto &tc : registry()) {
-        char full[256];
-        snprintf(full, sizeof(full), "%s.%s", tc.suite.c_str(), tc.name.c_str());
-        if (!_match_filter(full, filter)) continue;
+        std::string full = tc.suite + "." + tc.name;
+        if (!_match_filter(full.c_str(), filter)) continue;
+        if (_cpp_list_tests()) {
+            if (!lastSuite || *lastSuite != tc.suite) {
+                printf("%s.\n", tc.suite.c_str());
+                lastSuite = &tc.suite;
+            }
+            printf("  %s\n", tc.name.c_str());
+            continue;
+        }
         ++run;
-        if (reportProgress) fprintf(stderr, "[ RUN      ] %s\n", full);
+        if (reportProgress) fprintf(stderr, "[ RUN      ] %s\n", full.c_str());
         TestResult &res = current_result();
         res.failed = false;
         Test *t = tc.factory();
@@ -135,11 +178,12 @@ inline int _cpp_run_tests(const char *filter = nullptr) {
         delete t;
         if (res.failed) {
             ++failed;
-            fprintf(stderr, "[  FAILED  ] %s\n", full);
+            fprintf(stderr, "[  FAILED  ] %s\n", full.c_str());
         } else {
             ++passed;
         }
     }
+    if (_cpp_list_tests()) return 0;
     printf("[==========] %d tests ran: %d passed, %d failed\n", run, passed, failed);
     return failed == 0 ? 0 : 1;
 }

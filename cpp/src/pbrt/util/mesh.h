@@ -371,6 +371,15 @@ struct TriQuadMesh {
         if (!outputMesh.uv.empty())
             outputMesh.uv.reserve(reserveVerts);
 
+        // Within a breadth-first level the triangles are already in the same
+        // relative order as in recursive refinement. Keep the split flags so
+        // we can interleave levels before accumulating the vertex normals.
+        struct RefinementLevel {
+            std::vector<uint8_t> split;
+            size_t nextNode, nextFace;
+        };
+        std::vector<RefinementLevel> levels;
+
         // Refine: level-synchronous parallel refinement for large meshes, serial DFS for small
         {
             EdgeSplitMap edgeSplit(estEdges);
@@ -403,6 +412,9 @@ struct TriQuadMesh {
                 while (!curTris.empty()) {
                     const bool forceStop = (level >= kMaxSubdivDepth);
                     size_t nCur = curTris.size() / 3;
+                    levels.push_back({std::vector<uint8_t>(nCur), 0,
+                                      outputMesh.triIndices.size() / 3});
+                    auto &split = levels.back().split;
                     if (nCur < 4096) {
                         // Advance one breadth-first level serially so small initial meshes
                         // (e.g. a 2-triangle plane) ramp up into parallel levels quickly.
@@ -473,6 +485,7 @@ struct TriQuadMesh {
                                     outputMesh.uv.push_back(
                                         (outputMesh.uv[e0] + outputMesh.uv[e1]) * 0.5f);
                             }
+                            split[i] = 1;
                             nextTris.push_back(e0);
                             nextTris.push_back(vmid);
                             nextTris.push_back(e2);
@@ -703,6 +716,7 @@ struct TriQuadMesh {
                             const SplitTri &st = splits[i];
                             if (st.e0 < 0)
                                 continue;
+                            split[i] = 1;
                             int vmid = mapSlots[splitSlots[i]].val;
                             dst[0] = st.e0;
                             dst[1] = vmid;
@@ -728,6 +742,33 @@ struct TriQuadMesh {
         }
         oldTriIndices.clear();
         oldTriIndices.shrink_to_fit();
+
+        // If all leaves are at the same depth, both orders already agree.
+        // Release the edge map and the frontier before allocating the result.
+        if (!levels.empty() && levels.back().nextFace != 0) {
+            std::vector<int> leaves, faces;
+            leaves.swap(outputMesh.triIndices);
+            faces.swap(outputMesh.triFaceIndices);
+            outputMesh.triIndices.reserve(leaves.size());
+            outputMesh.triFaceIndices.reserve(faces.size());
+            auto emit = [&](auto &self, size_t depth) -> void {
+                RefinementLevel &level = levels[depth];
+                if (level.split[level.nextNode++]) {
+                    self(self, depth + 1);
+                    self(self, depth + 1);
+                } else {
+                    size_t face = level.nextFace++;
+                    for (int k = 0; k < 3; ++k)
+                        outputMesh.triIndices.push_back(leaves[3 * face + k]);
+                    if (hasFaceIndices)
+                        outputMesh.triFaceIndices.push_back(faces[face]);
+                }
+            };
+            for (size_t i = 0; i < nOldTris; ++i)
+                emit(emit, 0);
+            DCHECK_EQ(outputMesh.triIndices.size(), leaves.size());
+        }
+        levels.clear();
 
         // Displace
         displace(outputMesh.p.data(), outputMesh.n.data(), outputMesh.uv.data(),

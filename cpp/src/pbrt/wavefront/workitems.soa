@@ -92,6 +92,7 @@ soa GetBSSRDFAndProbeRayWorkItem {
     Normal3f n, ns;
     Vector3f dpdus;
     Point2f uv;
+    Float time;
     int depth;
     MediumInterface mediumInterface;
     Float etaScale;
@@ -101,6 +102,7 @@ soa GetBSSRDFAndProbeRayWorkItem {
 soa SubsurfaceScatterWorkItem {
     // Via eval/sample SSS kernel
     Point3f p0, p1;
+    Float time;
     int depth;
     Material material;
     TabulatedBSSRDF bssrdf;
@@ -112,7 +114,6 @@ soa SubsurfaceScatterWorkItem {
 
     // OptiX code initializes these.
     Float reservoirPDF;
-    Float uLight;
     SubsurfaceInteraction ssi;
 };
 

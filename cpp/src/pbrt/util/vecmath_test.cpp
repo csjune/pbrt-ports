@@ -254,6 +254,52 @@ TEST(Bounds2, IteratorDegenerate) {
     }
 }
 
+TEST(Bounds3, OverflowingReciprocal) {
+    Float delta = std::numeric_limits<Float>::min() / 16;
+    ASSERT_TRUE(IsInf(1 / delta));
+    for (Float s : {Float(-1), Float(1)}) {
+        Bounds3f box({0, 2, -1}, {s, 3, 1});
+        Vector3f d(s * delta, 1, 0), inv(1 / d.x, 1, Infinity);
+        Point3f o(-d.x, 0, 0);
+        int neg[3] = {s < 0, 0, 0};
+        Float t0, t1;
+        ASSERT_TRUE(box.IntersectP(o, d, 4, &t0, &t1));
+        EXPECT_EQ(t0, 2);
+        EXPECT_GE(t1, 3);
+        EXPECT_TRUE(box.IntersectP(o, d, 4, inv, neg));
+        EXPECT_FALSE(box.IntersectP(o, d, 2, inv, neg));
+    }
+}
+
+TEST(Bounds3, ParallelFaces) {
+    Bounds3f box(Point3f(0, 0, 0), Point3f(1, 1, 1));
+    for (int axis = 0; axis < 3; ++axis) {
+        int travel = (axis + 1) % 3;
+        for (Float zero : {Float(0), -Float(0)}) {
+            Vector3f d(zero, zero, zero);
+            d[travel] = 1;
+            Vector3f inv(1 / d.x, 1 / d.y, 1 / d.z);
+            int neg[3] = {inv.x < 0, inv.y < 0, inv.z < 0};
+            for (Float q : {Float(-1), Float(0), Float(1), Float(2)}) {
+                Point3f o(.5f, .5f, .5f);
+                o[axis] = q;
+                o[travel] = -1;
+                bool hit = q >= 0 && q <= 1;
+                Float t0, t1;
+                EXPECT_EQ(hit, box.IntersectP(o, d, 4, &t0, &t1));
+                EXPECT_EQ(hit, box.IntersectP(o, d, 4, inv, neg));
+                EXPECT_FALSE(box.IntersectP(o, d, 1, inv, neg));
+                if (hit) {
+                    EXPECT_EQ(t0, 1);
+                    EXPECT_GE(t1, 2);
+                }
+                o[travel] = 2;
+                EXPECT_FALSE(box.IntersectP(o, d, 4, inv, neg));
+            }
+        }
+    }
+}
+
 TEST(Bounds3, PointDistance) {
     {
         Bounds3f b(Point3f(0, 0, 0), Point3f(1, 1, 1));
@@ -627,7 +673,7 @@ TEST(OctahedralVector, EncodeDecode) {
 }
 
 #ifndef PBRT_FLOAT_AS_DOUBLE
-TEST(Frame, FromLocalFmaParity) {
+TEST(Frame, FromLocalV4Order) {
     auto bf = [](uint32_t h) {
         float f;
         std::memcpy(&f, &h, sizeof(f));
@@ -643,8 +689,20 @@ TEST(Frame, FromLocalFmaParity) {
              Vector3f(bf(0x3f3e3ce9u), bf(0xbeca1018u), bf(0xbf0a5740u)));
     Vector3f v(bf(0x3f6f9818u), bf(0xbe9ef25cu), bf(0xbf248d04u));
     Vector3f w = fr.FromLocal(v);
-    EXPECT_EQ(fb(w.x), 0xbe3f5395u);
+    EXPECT_EQ(fb(w.x), 0xbe3f5398u);
     EXPECT_EQ(fb(w.y), 0x3f945826u);
-    EXPECT_EQ(fb(w.z), 0x3db06b56u);
+    EXPECT_EQ(fb(w.z), 0x3db06b54u);
 }
 #endif
+
+TEST(Bounds3, ExtremeBoundingSphere) {
+    Float large = sizeof(Float) == 4 ? Float(0x1p80) : Float(0x1p560);
+    for (Float s : {Float(1), large, 1 / large}) {
+        Bounds3f bounds({-3 * s, -4 * s, 0}, {3 * s, 4 * s, 0});
+        Point3f center;
+        Float radius;
+        bounds.BoundingSphere(&center, &radius);
+        EXPECT_EQ(Point3f(0, 0, 0), center);
+        EXPECT_EQ(5, radius / s);
+    }
+}

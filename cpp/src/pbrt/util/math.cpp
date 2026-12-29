@@ -14,6 +14,59 @@
 
 namespace pbrt {
 
+#ifdef PBRT_FLOAT_AS_DOUBLE
+#include <pbrt/util/projection_tan_f64.inc>
+#endif
+
+// Match the CPU slope used in perspective matrices, projected image areas
+// and portal directions. A one-ULP change can reseed a layered BSDF walk.
+PBRT_CPU_GPU Float ProjectionTangent(Float angle) {
+    Float x = std::abs(angle);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    // Linearize tan(pi/4 + delta) for small reflected angles. The maximum
+    // error over all 2048 positive binary32 inputs is 0.617 ulp (MPFR).
+    Float delta = x - PiOver4;
+    if (delta >= 0 && delta < 0x1p-13f)
+        return std::copysign(1 + 2 * delta, angle);
+    return std::tan(angle);
+#else
+    if (!(x <= PiOver2))
+        return std::tan(angle);
+
+    // Near the edges use cot(pi/2 - x). Preserve the low part of pi/2
+    // even when an image coordinate is exactly zero or one. The CPU uses
+    // the high 20 fraction bits of the 0.787 and 0.0608 cutoffs.
+    bool cot = x >= 0x1.92f1ap-1;
+    double hi = cot ? PiOver2 - x : x;
+    double lo = cot ? 0x1.1a62633145c07p-54 : 0;
+    double u = hi + lo, tail = (hi - u) + lo;
+    double slope;
+    if (u < 0x1.f212dp-5) {
+        // Approximate (tan(u) - u) / u^3 on u^2 <= 0.0037.
+        double z = u * u;
+        double p = EvaluatePolynomial(z, tanSmall[0], tanSmall[1],
+                                      tanSmall[2], tanSmall[3], tanSmall[4]);
+        if (!cot)
+            slope = FMA(u * z, p, u);
+        else {
+            double w = FMA(u * z, p, tail), t = u + w, e = (u - t) + w;
+            double inv = 1 / t;
+            slope = FMA(inv, FMA(-inv, e, FMA(-inv, t, 1.)), inv);
+        }
+    } else {
+        // For u = q + r, |r| < 0.002. Use the tangent addition identity
+        // tan(u) = tan(q) + tan(r) (tan(q) + cot(q)) / (cot(q) - tan(r)).
+        // Both tabulated slopes round within 0.001 ulp of their exact values.
+        const auto &[q, tq, cq] = tanGrid[int(256 * u + .5) - 16];
+        double r = (u - q) + tail, z = r * r;
+        double t = FMA(r * z, FMA(z, tanResidual[1], tanResidual[0]), r);
+        double numerator = (tq + cq) * t;
+        slope = cot ? cq - numerator / (tq + t) : tq + numerator / (cq - t);
+    }
+    return std::copysign(slope, angle);
+#endif
+}
+
 std::string CompensatedFloat::ToString() const {
     return StringPrintf("[ CompensatedFloat v: %f err: %f ]", v, err);
 }
@@ -349,12 +402,12 @@ PBRT_CPU_GPU Vector3f EqualAreaSquareToSphere(Point2f p) {
     Float phi = (r == 0 ? 1 : (vp - up) / r + 1) * Pi / 4;
 
     // Find $z$ coordinate for spherical direction
-    Float z = pstd::copysign(FMA(-r, r, Float(1)), signedDistance);
+    Float z = pstd::copysign(1 - Sqr(r), signedDistance);
 
     // Compute $\cos\phi$ and $\sin\phi$ for original quadrant and return vector
     Float cosPhi = pstd::copysign(std::cos(phi), u);
     Float sinPhi = pstd::copysign(std::sin(phi), v);
-    Float rad = SafeSqrt(FMA(-r, r, Float(2)));
+    Float rad = SafeSqrt(2 - Sqr(r));
     return Vector3f((cosPhi * r) * rad, (sinPhi * r) * rad, z);
 }
 

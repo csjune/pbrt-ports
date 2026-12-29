@@ -278,8 +278,7 @@ class BasicScene {
     void AddLight(LightSceneEntity light);
     int AddAreaLight(SceneEntity light);
     void AddShapes(pstd::span<ShapeSceneEntity> shape);
-    void AddShapes(std::vector<ShapeSceneEntity> &&shapes);
-    void AddDirectCurves(DirectCurveBatch &&curves);
+    void AddShapes(std::vector<ShapeSceneEntity> &&shapes, DirectCurveBatch &&curves);
     void AddAnimatedShape(AnimatedShapeSceneEntity shape);
     void AddInstanceDefinition(InstanceDefinitionSceneEntity instance);
     void AddInstanceUses(pstd::span<InstanceSceneEntity> in);

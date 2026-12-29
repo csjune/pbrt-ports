@@ -103,12 +103,15 @@ struct CameraWiSample {
     CameraWiSample() = default;
     PBRT_CPU_GPU
     CameraWiSample(const SampledSpectrum &Wi, const Vector3f &wi, Float pdf,
-                   Point2f pRaster, const Interaction &pRef, const Interaction &pLens)
-        : Wi(Wi), wi(wi), pdf(pdf), pRaster(pRaster), pRef(pRef), pLens(pLens) {}
+                   Point2f pRaster, const Interaction &pRef, const Interaction &pLens,
+                   Float pdfDir)
+        : Wi(Wi), wi(wi), pdf(pdf), pdfDir(pdfDir), pRaster(pRaster), pRef(pRef),
+          pLens(pLens) {}
 
     SampledSpectrum Wi;
     Vector3f wi;
-    Float pdf;
+    Float pdf;     // Density of wi at pRef.
+    Float pdfDir;  // Density of the reverse direction at the sampled lens point.
     Point2f pRaster;
     Interaction pRef, pLens;
 };
@@ -117,12 +120,18 @@ struct CameraWiSample {
 struct CameraRay {
     Ray ray;
     SampledSpectrum weight = SampledSpectrum(1);
+    // Real lenses know this density before the ray leaves camera space.
+    // Other cameras can evaluate it directly from the render-space ray.
+    Float pdfDir = 0;
 };
 
 // CameraRayDifferential Definition
 struct CameraRayDifferential {
     RayDifferential ray;
     SampledSpectrum weight = SampledSpectrum(1);
+    // Real lenses know this density before the ray leaves camera space.
+    // Other cameras can evaluate it directly from the render-space ray.
+    Float pdfDir = 0;
 };
 
 // CameraBaseParameters Definition
@@ -304,15 +313,19 @@ class OrthographicCamera : public ProjectiveCamera {
     OrthographicCamera(CameraBaseParameters baseParameters, Bounds2f screenWindow,
                        Float lensRadius, Float focalDist)
         : ProjectiveCamera(baseParameters, Orthographic(0, 1), screenWindow, lensRadius,
-                           focalDist) {
+                           focalDist),
+          imageArea(std::abs(screenWindow.Area())) {
         // Compute differential changes in origin for orthographic camera rays
         dxCamera = cameraFromRaster(Vector3f(1, 0, 0));
         dyCamera = cameraFromRaster(Vector3f(0, 1, 0));
 
-        // Compute minimum differentials for orthographic camera
-        minDirDifferentialX = minDirDifferentialY = Vector3f(0, 0, 0);
-        minPosDifferentialX = dxCamera;
-        minPosDifferentialY = dyCamera;
+        // A finite lens produces angular differentials from a common origin.
+        if (HasDeltaDirection()) {
+            minDirDifferentialX = minDirDifferentialY = Vector3f(0, 0, 0);
+            minPosDifferentialX = dxCamera;
+            minPosDifferentialY = dyCamera;
+        } else
+            FindMinimumDifferentials(this);
     }
 
     PBRT_CPU_GPU
@@ -330,28 +343,28 @@ class OrthographicCamera : public ProjectiveCamera {
 
     PBRT_CPU_GPU
     SampledSpectrum We(const Ray &ray, SampledWavelengths &lambda,
-                       Point2f *pRaster2 = nullptr) const {
-        LOG_FATAL("We() unimplemented for OrthographicCamera");
-        return {};
-    }
-
+                       Point2f *pRasterOut = nullptr) const;
     PBRT_CPU_GPU
-    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
-        LOG_FATAL("PDF_We() unimplemented for OrthographicCamera");
-    }
-
+    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const;
     PBRT_CPU_GPU
     pstd::optional<CameraWiSample> SampleWi(const Interaction &ref, Point2f u,
-                                            SampledWavelengths &lambda) const {
-        LOG_FATAL("SampleWi() unimplemented for OrthographicCamera");
-        return {};
-    }
+                                            SampledWavelengths &lambda) const;
+
+    PBRT_CPU_GPU
+    bool HasDeltaDirection() const { return lensRadius <= 0; }
+    PBRT_CPU_GPU
+    Float ImageArea() const { return imageArea; }
 
     std::string ToString() const;
 
   private:
+    PBRT_CPU_GPU
+    Float EvaluateRay(const Ray &ray, Point2f *pRaster, Float *pdfPos,
+                      Float *pdfDir) const;
+
     // OrthographicCamera Private Members
     Vector3f dxCamera, dyCamera;
+    Float imageArea;
 };
 
 // PerspectiveCamera Definition
@@ -367,13 +380,6 @@ class PerspectiveCamera : public ProjectiveCamera {
             cameraFromRaster(Point3f(1, 0, 0)) - cameraFromRaster(Point3f(0, 0, 0));
         dyCamera =
             cameraFromRaster(Point3f(0, 1, 0)) - cameraFromRaster(Point3f(0, 0, 0));
-
-        // Compute _cosTotalWidth_ for perspective camera
-        Point2f radius = Point2f(film.GetFilter().Radius());
-        Point3f pCorner(-radius.x, -radius.y, 0.f);
-        Vector3f wCornerCamera = Normalize(Vector3f(cameraFromRaster(pCorner)));
-        cosTotalWidth = wCornerCamera.z;
-        DCHECK_LT(.9999 * cosTotalWidth, std::cos(Radians(fov / 2)));
 
         // Compute image plane area at $z=1$ for _PerspectiveCamera_
         Point2i res = film.FullResolution();
@@ -414,9 +420,12 @@ class PerspectiveCamera : public ProjectiveCamera {
     std::string ToString() const;
 
   private:
+    PBRT_CPU_GPU
+    Float EvaluateRay(const Ray &ray, Point2f *pRaster, Float *pdfPos,
+                      Float *pdfDir) const;
+
     // PerspectiveCamera Private Members
     Vector3f dxCamera, dyCamera;
-    Float cosTotalWidth;
     Float A;
 };
 
@@ -450,26 +459,19 @@ class SphericalCamera : public CameraBase {
 
     PBRT_CPU_GPU
     SampledSpectrum We(const Ray &ray, SampledWavelengths &lambda,
-                       Point2f *pRaster2 = nullptr) const {
-        LOG_FATAL("We() unimplemented for SphericalCamera");
-        return {};
-    }
-
+                       Point2f *pRasterOut = nullptr) const;
     PBRT_CPU_GPU
-    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
-        LOG_FATAL("PDF_We() unimplemented for SphericalCamera");
-    }
-
+    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const;
     PBRT_CPU_GPU
     pstd::optional<CameraWiSample> SampleWi(const Interaction &ref, Point2f u,
-                                            SampledWavelengths &lambda) const {
-        LOG_FATAL("SampleWi() unimplemented for SphericalCamera");
-        return {};
-    }
+                                            SampledWavelengths &lambda) const;
 
     std::string ToString() const;
 
   private:
+    PBRT_CPU_GPU
+    Float EvaluateRay(const Ray &ray, Point2f *pRaster, Float sampleU = 0) const;
+
     // SphericalCamera Private Members
     Mapping mapping;
 };
@@ -505,22 +507,14 @@ class RealisticCamera : public CameraBase {
 
     PBRT_CPU_GPU
     SampledSpectrum We(const Ray &ray, SampledWavelengths &lambda,
-                       Point2f *pRaster2 = nullptr) const {
-        LOG_FATAL("We() unimplemented for RealisticCamera");
-        return {};
-    }
+                       Point2f *pRasterOut = nullptr) const;
 
     PBRT_CPU_GPU
-    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
-        LOG_FATAL("PDF_We() unimplemented for RealisticCamera");
-    }
+    void PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const;
 
     PBRT_CPU_GPU
     pstd::optional<CameraWiSample> SampleWi(const Interaction &ref, Point2f u,
-                                            SampledWavelengths &lambda) const {
-        LOG_FATAL("SampleWi() unimplemented for RealisticCamera");
-        return {};
-    }
+                                            SampledWavelengths &lambda) const;
 
     std::string ToString() const;
 
@@ -534,7 +528,30 @@ class RealisticCamera : public CameraBase {
         std::string ToString() const;
     };
 
+    struct FrontElement {
+        Float z, radius, aperture, height, area;
+        PBRT_CPU_GPU Point3f Sample(Point2f u) const;
+        PBRT_CPU_GPU Normal3f Normal(Point3f p) const;
+    };
+
     // RealisticCamera Private Methods
+    PBRT_CPU_GPU
+    Float EvaluateRay(const Ray &ray, Point2f *pRaster, Float *pdfPos,
+                      Float *pdfDir) const;
+
+    PBRT_CPU_GPU
+    Float EvaluateFrontRay(Point3f p, Vector3f w, Float time, Point2f *pRaster,
+                           Float *pdfPos, Float *pdfDir) const;
+
+    PBRT_CPU_GPU
+    Float DirectionPDF(Float cosScene, Float cosFilm, Float pupilPDF) const;
+
+    PBRT_CPU_GPU
+    Bounds2f ExitPupilBounds(Float rFilm) const;
+
+    PBRT_CPU_GPU
+    Float StopTransmission(Point3f p, Float radius) const;
+
     PBRT_CPU_GPU
     Float LensRearZ() const { return elementInterfaces.back().thickness; }
 
@@ -550,7 +567,8 @@ class RealisticCamera : public CameraBase {
     Float RearElementRadius() const { return elementInterfaces.back().apertureRadius; }
 
     PBRT_CPU_GPU
-    Float TraceLensesFromFilm(const Ray &rCamera, Ray *rOut) const;
+    Float TraceLensesFromFilm(const Ray &rCamera, Ray *rOut,
+                              bool boundPupil = false) const;
 
     PBRT_CPU_GPU
     static bool IntersectSphericalElement(Float radius, Float zCenter, const Ray &ray,
@@ -578,7 +596,8 @@ class RealisticCamera : public CameraBase {
     }
 
     PBRT_CPU_GPU
-    Float TraceLensesFromScene(const Ray &rCamera, Ray *rOut) const;
+    Float TraceLensesFromScene(const Ray &rCamera, Ray *rOut,
+                               const Normal3f *frontNormal = nullptr) const;
 
     void DrawLensSystem() const;
     void DrawRayPathFromFilm(const Ray &r, bool arrow, bool toOpticalIntercept) const;
@@ -596,6 +615,8 @@ class RealisticCamera : public CameraBase {
     void TestExitPupilBounds() const;
 
     // RealisticCamera Private Members
+    FrontElement front;
+    Float maskRadius = 1;
     Bounds2f physicalExtent;
     pstd::vector<LensElementInterface> elementInterfaces;
     Image apertureImage;

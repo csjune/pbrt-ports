@@ -133,6 +133,7 @@ PBRT_LIB_SRCS = [
 PBRT_TEST_SRCS = [
     'src/pbrt/cmd/pbrt_test.cpp',
     'src/pbrt/bsdfs_test.cpp',
+    'src/pbrt/cameras_test.cpp',
     'src/pbrt/film_test.cpp',
     'src/pbrt/filters_test.cpp',
     'src/pbrt/lights_test.cpp',
@@ -144,6 +145,7 @@ PBRT_TEST_SRCS = [
     'src/pbrt/cpu/aggregates_test.cpp',
     'src/pbrt/cpu/integrators_test.cpp',
     'src/pbrt/wavefront/workitems_test.cpp',
+    'src/pbrt/util/angles_test.cpp',
     'src/pbrt/util/args_test.cpp',
     'src/pbrt/util/buffercache_test.cpp',
     'src/pbrt/util/color_test.cpp',

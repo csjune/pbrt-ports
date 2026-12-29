@@ -206,21 +206,26 @@ MIPMap::MIPMap(Image image, const RGBColorSpace *colorSpace, WrapMode wrapMode,
 }
 
 template <>
-Float MIPMap::Texel(int level, Point2i st) const {
-    DCHECK(level >= 0 && level < pyramid.size());
-    return pyramid[level].GetChannel(st, 0, wrapMode);
-}
-
-template <>
 RGB MIPMap::Texel(int level, Point2i st) const {
     DCHECK(level >= 0 && level < pyramid.size());
     if (int nc = pyramid[level].NChannels(); nc == 3 || nc == 4)
         return pyramid[level].GetRGB(st, wrapMode);
     else {
-        CHECK_EQ(1, pyramid[level].NChannels());
+        CHECK(nc == 1 || nc == 2);
         Float v = pyramid[level].GetChannel(st, 0, wrapMode);
         return RGB(v, v, v);
     }
+}
+
+template <>
+Float MIPMap::Texel(int level, Point2i st) const {
+    DCHECK(level >= 0 && level < pyramid.size());
+    // Point samples, EWA taps and the coarsest level use the same scalar
+    // channel as bilinear interpolation. A retained alpha is always last.
+    const Image &image = pyramid[level];
+    if (image.NChannels() == 3)
+        return Texel<RGB>(level, st).Average();
+    return image.GetChannel(st, image.NChannels() - 1, wrapMode);
 }
 
 template <typename T>
@@ -287,7 +292,7 @@ RGB MIPMap::Bilerp(int level, Point2f st) const {
     if (int nc = pyramid[level].NChannels(); nc == 3 || nc == 4)
         return pyramid[level].BilerpRGB(st, wrapMode);
     else {
-        DCHECK_EQ(1, pyramid[level].NChannels());
+        DCHECK(nc == 1 || nc == 2);
         Float v = pyramid[level].BilerpChannel(st, 0, wrapMode);
         return RGB(v, v, v);
     }
@@ -350,77 +355,9 @@ MIPMap *MIPMap::CreateFromFile(const std::string &filename,
     // Read into default heap allocator so temporary RGBA / non-pow2 source buffers are
     // freed immediately rather than retained inside monotonic_buffer_resource arenas.
     Allocator tmpAlloc;
-    ImageAndMetadata imageAndMetadata = Image::Read(filename, tmpAlloc, encoding);
-
+    ImageAndMetadata imageAndMetadata =
+        Image::ReadTexture(filename, tmpAlloc, encoding);
     Image &image = imageAndMetadata.image;
-    if (image.NChannels() != 1) {
-        // Get the channels in a canonical order..
-        ImageChannelDesc rgbaDesc = image.GetChannelDesc({"R", "G", "B", "A"});
-        ImageChannelDesc rgbDesc = image.GetChannelDesc({"R", "G", "B"});
-        if (rgbaDesc) {
-            // Is alpha all ones? Scan raw alpha channel with early exit.
-            bool allOne = true;
-            Point2i res = image.Resolution();
-            size_t nPixels = size_t(res.x) * size_t(res.y);
-            int nc = image.NChannels();
-            int aOff = rgbaDesc.offset[3];
-            if (image.Format() == PixelFormat::U256) {
-                const uint8_t *p =
-                    static_cast<const uint8_t *>(image.RawPointer({0, 0})) + aOff;
-                if (nc == 4) {
-                    for (size_t i = 0; i < nPixels; ++i, p += 4) {
-                        if (*p != 255) {
-                            allOne = false;
-                            break;
-                        }
-                    }
-                } else {
-                    for (size_t i = 0; i < nPixels; ++i, p += nc) {
-                        if (*p != 255) {
-                            allOne = false;
-                            break;
-                        }
-                    }
-                }
-            } else if (image.Format() == PixelFormat::Float) {
-                const float *p =
-                    static_cast<const float *>(image.RawPointer({0, 0})) + aOff;
-                for (size_t i = 0; i < nPixels; ++i, p += nc) {
-                    if (*p != 1.f) {
-                        allOne = false;
-                        break;
-                    }
-                }
-            } else if (image.Format() == PixelFormat::Half) {
-                const Half *p =
-                    static_cast<const Half *>(image.RawPointer({0, 0})) + aOff;
-                for (size_t i = 0; i < nPixels; ++i, p += nc) {
-                    if (Float(*p) != 1.f) {
-                        allOne = false;
-                        break;
-                    }
-                }
-            } else {
-                for (int y = 0; y < res.y && allOne; ++y)
-                    for (int x = 0; x < res.x; ++x)
-                        if (image.GetChannel({x, y}, aOff) != 1) {
-                            allOne = false;
-                            break;
-                        }
-            }
-            if (allOne)
-                image = image.SelectChannels(rgbDesc, tmpAlloc);
-            else if (!(rgbaDesc.IsIdentity() && image.NChannels() == 4))
-                image = image.SelectChannels(rgbaDesc, tmpAlloc);
-        } else {
-            if (rgbDesc) {
-                if (!(rgbDesc.IsIdentity() && image.NChannels() == 3))
-                    image = image.SelectChannels(rgbDesc, tmpAlloc);
-            } else
-                ErrorExit("%s: image doesn't have R, G, and B channels", filename);
-        }
-    }
-
     const RGBColorSpace *colorSpace = imageAndMetadata.metadata.GetColorSpace();
     return alloc.new_object<MIPMap>(std::move(image), colorSpace, wrapMode, alloc,
                                     options);
@@ -454,7 +391,8 @@ Float MIPMap::Bilerp(int level, Point2f st) const {
     };
     switch (image.NChannels()) {
     case 1:
-        return channel(0);
+    case 2:
+        return channel(image.NChannels() - 1);
     case 3:
         return (channel(0) + channel(1) + channel(2)) / 3;
     case 4:

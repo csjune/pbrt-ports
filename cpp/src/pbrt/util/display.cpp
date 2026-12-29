@@ -32,7 +32,7 @@ class IPCChannel {
     IPCChannel(const IPCChannel &) = delete;
     IPCChannel &operator=(const IPCChannel &) = delete;
 
-    bool Send(pstd::span<const uint8_t> message);
+    bool Send(pstd::span<uint8_t> message);
 
     bool Connected() const { return socketFd != -1; }
 
@@ -82,15 +82,15 @@ void IPCChannel::Disconnect() {
     socketFd = -1;
 }
 
-bool IPCChannel::Send(pstd::span<const uint8_t> message) {
+bool IPCChannel::Send(pstd::span<uint8_t> message) {
     if (!Connected()) {
         Connect();
         if (!Connected())
             return false;
     }
 
-    int *startPtr = (int *)message.data();
-    *startPtr = int(message.size());
+    int length = int(message.size());
+    memcpy(message.data(), &length, sizeof(length));
 
     if (sys_tcp_send_all(socketFd, message.data(), message.size()))
         return true;
@@ -153,6 +153,7 @@ class DisplayItem {
         bool SendIfChanged(IPCChannel &channel, int tileIndex);
 
         std::vector<uint8_t> buffer;
+        std::vector<float> values;
         int tileBoundsOffset = 0, channelValuesOffset = 0;
         std::vector<uint64_t> tileHashes;
 
@@ -182,9 +183,8 @@ DisplayItem::DisplayItem(
 DisplayItem::ImageChannelBuffer::ImageChannelBuffer(const std::string &channelName,
                                                     int nTiles,
                                                     const std::string &title) {
-    int bufferAlloc = tileSize * tileSize * sizeof(float) + title.size() + 32;
-
-    buffer.resize(bufferAlloc);
+    values.resize(tileSize * tileSize);
+    buffer.resize(values.size() * sizeof(float) + title.size() + channelName.size() + 32);
 
     uint8_t *ptr = buffer.data();
     Serialize(&ptr, int(0));  // reserve space for message length
@@ -195,17 +195,10 @@ DisplayItem::ImageChannelBuffer::ImageChannelBuffer(const std::string &channelNa
     Serialize(&ptr, channelName);
 
     tileBoundsOffset = ptr - buffer.data();
-    // Note: may not be float-aligned, but that's not a problem on x86...
-    // TODO: fix this. The problem is that it breaks the whole idea of
-    // passing a span<float> to the callback function...
     channelValuesOffset = tileBoundsOffset + 4 * sizeof(int);
 
-    // Zero-initialize the buffer color contents before computing the hash
-    // for a fully-zero tile (which corresponds to the initial state on the
-    // viewer side.)
-    memset(buffer.data() + channelValuesOffset, 0, tileSize * tileSize * sizeof(float));
-    uint64_t zeroHash = HashBuffer(buffer.data() + channelValuesOffset,
-                                   tileSize * tileSize * sizeof(float));
+    // The viewer starts with a black image.
+    uint64_t zeroHash = HashBuffer(values.data(), values.size());
     tileHashes.assign(nTiles, zeroHash);
 }
 
@@ -222,16 +215,14 @@ void DisplayItem::ImageChannelBuffer::SetTileBounds(int x, int y, int width, int
 
 bool DisplayItem::ImageChannelBuffer::SendIfChanged(IPCChannel &ipcChannel,
                                                     int tileIndex) {
-    int excess = setCount - tileSize * tileSize;
-    if (excess > 0)
-        memset(buffer.data() + channelValuesOffset + setCount * sizeof(float), 0,
-               excess * sizeof(float));
-
-    uint64_t hash = HashBuffer(buffer.data() + channelValuesOffset,
-                               tileSize * tileSize * sizeof(float));
+    // Edge tiles use only the first setCount samples.
+    uint64_t hash = HashBuffer(values.data(), setCount);
     if (hash == tileHashes[tileIndex])
         return true;
 
+    // The packed header has variable-length strings. Keep the callback's
+    // floats aligned and copy their bytes only when sending a changed tile.
+    memcpy(buffer.data() + channelValuesOffset, values.data(), setCount * sizeof(float));
     if (!ipcChannel.Send(pstd::MakeSpan(buffer.data(),
                                         channelValuesOffset + setCount * sizeof(float))))
         return false;
@@ -249,11 +240,8 @@ bool DisplayItem::Display(IPCChannel &ipcChannel) {
     }
 
     std::vector<pstd::span<float>> displayValues(channelBuffers.size());
-    for (int c = 0; c < channelBuffers.size(); ++c) {
-        float *ptr = (float *)(channelBuffers[c].buffer.data() +
-                               channelBuffers[c].channelValuesOffset);
-        displayValues[c] = pstd::MakeSpan(ptr, tileSize * tileSize);
-    }
+    for (int c = 0; c < channelBuffers.size(); ++c)
+        displayValues[c] = pstd::MakeSpan(channelBuffers[c].values);
 
     int tileIndex = 0;
     for (int y = 0; y < resolution.y; y += tileSize)

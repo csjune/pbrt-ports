@@ -41,9 +41,13 @@
 #include <pbrt/util/string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
 
 namespace pbrt {
 
@@ -366,9 +370,9 @@ void ImageTileIntegrator::Render() {
 
                                     ++nCameraRays;
                                     L = cameraRay->weight *
-                                        rayIntegrator->Li(
-                                            cameraRay->ray, lambda, concreteSampler,
-                                            scratchBuffer,
+                                        rayIntegrator->EvaluateCameraSample(
+                                            pPixel, cameraSample, &*cameraRay, lambda,
+                                            concreteSampler, scratchBuffer,
                                             usesVisibleSurface ? &visibleSurface
                                                                : nullptr);
 
@@ -396,6 +400,9 @@ void ImageTileIntegrator::Render() {
                                                             : "(none)"))
                                             .c_str());
                                 } else {
+                                    rayIntegrator->EvaluateCameraSample(
+                                        pPixel, cameraSample, nullptr, lambda,
+                                        concreteSampler, scratchBuffer, nullptr);
                                     PBRT_DBG("%s\n",
                                              StringPrintf("Camera sample: %s -> no ray "
                                                           "generated",
@@ -522,8 +529,10 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
         ++nCameraRays;
         // Evaluate radiance along camera ray
         bool initializeVisibleSurface = film.UsesVisibleSurface();
-        L = cameraRay->weight * Li(cameraRay->ray, lambda, sampler, scratchBuffer,
-                                   initializeVisibleSurface ? &visibleSurface : nullptr);
+        L = cameraRay->weight *
+            EvaluateCameraSample(pPixel, cameraSample, &*cameraRay, lambda, sampler,
+                                 scratchBuffer,
+                                 initializeVisibleSurface ? &visibleSurface : nullptr);
 
         // Issue warning if unexpected radiance value is returned
         if (L.HasNaNs()) {
@@ -545,6 +554,8 @@ void RayIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex, Sampler
                          (visibleSurface ? visibleSurface.ToString() : "(none)"))
                 .c_str());
     } else {
+        EvaluateCameraSample(pPixel, cameraSample, nullptr, lambda, sampler,
+                             scratchBuffer, nullptr);
 	    PBRT_DBG("%s\n",
 	             StringPrintf("Camera sample: %s -> no ray generated", cameraSample)
 			             .c_str());
@@ -583,7 +594,7 @@ SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
     Ray ray =
         p0.IsSurfaceInteraction() ? p0.AsSurface().SpawnRayTo(p1) : p0.SpawnRayTo(p1);
     SampledSpectrum Tr(1.f), inv_w(1.f);
-    if (LengthSquared(ray.d) == 0)
+    if (ray.d == Vector3f(0, 0, 0))
         return Tr;
 
     if (!ray.medium && !hasNullMaterial)
@@ -809,9 +820,43 @@ LightPathIntegrator::LightPathIntegrator(int maxDepth, Camera camera, Sampler sa
       maxDepth(maxDepth),
       lightSampler(lights, Allocator()) {}
 
+// Camera importance uses the full film. Light tracing and BDPT generate
+// paths per pixel in the crop, while MLT samples the continuous film bounds.
+static Float CameraSplatScale(Film film, Float sampleArea) {
+    Point2i resolution = film.FullResolution();
+    return Float(resolution.x) * Float(resolution.y) / sampleArea;
+}
+
 void LightPathIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex,
                                               Sampler sampler,
                                               ScratchBuffer &scratchBuffer) {
+    // A directly visible environment has no area endpoint in SampleLe.
+    // Evaluate its unscattered contribution with an ordinary film sample.
+    Film film = camera.GetFilm();
+    if (!infiniteLights.empty()) {
+        Float u = sampler.Get1D();
+        auto lambda = film.SampleWavelengths(Options->disableWavelengthJitter ? 0.5f : u);
+        CameraSample sample = GetCameraSample(sampler, pPixel, film.GetFilter());
+        SampledSpectrum sky(0);
+        if (auto cr = camera.GenerateRay(sample, lambda)) {
+            RayDifferential ray(cr->ray);
+            while (true) {
+                auto hit = Intersect(ray);
+                if (!hit) {
+                    for (Light light : infiniteLights)
+                        sky += cr->weight * light.Le(ray, lambda);
+                    break;
+                }
+                if (hit->intr.material)
+                    break;
+                hit->intr.SkipIntersection(&ray, hit->tHit);
+            }
+        }
+        film.AddSample(pPixel, sky, lambda, nullptr, sample.filterWeight);
+        // Keep the emission and scattering samples on their original dimensions.
+        sampler.StartPixelSample(pPixel, sampleIndex);
+    }
+
     // Sample wavelengths for the ray
     Float lu = sampler.Get1D();
     if (Options->disableWavelengthJitter)
@@ -834,22 +879,20 @@ void LightPathIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex,
     if (!les || les->pdfPos == 0 || les->pdfDir == 0 || !les->L)
         return;
 
-    // Add contribution of directly visible light source
-    if (les->intr) {
+    Float splatScale = CameraSplatScale(film, film.PixelBounds().Area());
+
+    // SampleLe chose an area on the emitter. A direction sampled from
+    // the lens with SampleLi may have a different distribution.
+    if (les->intr && light.Type() == LightType::Area) {
         pstd::optional<CameraWiSample> cs =
             camera.SampleWi(*les->intr, sampler.Get2D(), lambda);
         if (cs && cs->pdf != 0) {
-            if (Float pdf = light.PDF_Li(cs->pLens, -cs->wi); pdf > 0) {
-                // Add light's emitted radiance if nonzero and light is visible
-                SampledSpectrum Le =
-                    light.L(les->intr->p(), les->intr->n, les->intr->uv, cs->wi, lambda);
-                if (Le && Unoccluded(cs->pRef, cs->pLens)) {
-                    // Compute visible light's path contribution and add to film
-                    SampledSpectrum L = Le *
-                                        DistanceSquared(cs->pRef.p(), cs->pLens.p()) *
-                                        cs->Wi / (p_l * pdf * cs->pdf);
-                    camera.GetFilm().AddSplat(cs->pRaster, L, lambda);
-                }
+            SampledSpectrum Le =
+                light.L(les->intr->p(), les->intr->n, les->intr->uv, cs->wi, lambda);
+            if (Le && Unoccluded(cs->pRef, cs->pLens)) {
+                SampledSpectrum L = Le * AbsDot(les->intr->n, cs->wi) * cs->Wi /
+                                    (p_l * les->pdfPos * cs->pdf);
+                film.AddSplat(cs->pRaster, L * splatScale, lambda);
             }
         }
     }
@@ -894,7 +937,7 @@ void LightPathIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex,
                                                      TransportMode::Importance) *
                                 cs->Wi / cs->pdf;
             if (L && Unoccluded(cs->pRef, cs->pLens))
-                camera.GetFilm().AddSplat(cs->pRaster, L, lambda);
+                film.AddSplat(cs->pRaster, L * splatScale, lambda);
         }
 
         // Sample BSDF and update light path state
@@ -917,9 +960,6 @@ std::string LightPathIntegrator::ToString() const {
 std::unique_ptr<LightPathIntegrator> LightPathIntegrator::Create(
     const ParameterDictionary &parameters, Camera camera, Sampler sampler,
     Primitive aggregate, std::vector<Light> lights, const FileLoc *loc) {
-    if (!camera.Is<PerspectiveCamera>())
-        ErrorExit("Only the \"perspective\" camera is currently supported with the "
-                  "\"lightpath\" integrator.");
     int maxDepth = parameters.GetOneInt("maxdepth", 5);
     return std::make_unique<LightPathIntegrator>(maxDepth, camera, sampler, aggregate,
                                                  lights);
@@ -1923,6 +1963,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
                 beta *= bssrdfSample.Sp / pdf;
                 r_u *= bssrdfSample.pdf / bssrdfSample.pdf[0];
                 SurfaceInteraction pi = ssi;
+                pi.time = ray.time;
                 pi.wo = bssrdfSample.wo;
                 prevIntrContext = LightSampleContext(pi);
                 // Possibly regularize subsurface BSDF
@@ -2155,7 +2196,7 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
 SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &lambda,
                             Vertex *lightVertices, Vertex *cameraVertices, int s, int t,
                             LightSampler lightSampler, Camera camera, Sampler sampler,
-                            pstd::optional<Point2f> *pRaster,
+                            Float splatScale, pstd::optional<Point2f> *pRaster,
                             Float *misWeightPtr = nullptr);
 
 Float InfiniteLightDensity(const std::vector<Light> &infiniteLights,
@@ -2409,6 +2450,13 @@ struct Vertex {
         Float invDist2 = 1 / LengthSquared(w);
         if (next.IsOnSurface())
             pdf *= AbsDot(next.ng(), w * std::sqrt(invDist2));
+        // A parallel camera projects its image plane directly onto
+        // the first surface. No solid-angle Jacobian is involved.
+        if (type == VertexType::Camera) {
+            auto ortho = ei.camera.CastOrNullptr<OrthographicCamera>();
+            if (ortho && ortho->HasDeltaDirection())
+                return pdf / ortho->ImageArea();
+        }
         return pdf * invDist2;
     }
 
@@ -2560,7 +2608,7 @@ inline int BufferIndex(int s, int t) {
     return s + above * (5 + above) / 2;
 }
 
-int GenerateCameraSubpath(const Integrator &integrator, const RayDifferential &ray,
+int GenerateCameraSubpath(const Integrator &integrator, const CameraRayDifferential &cr,
                           SampledWavelengths &lambda, Sampler sampler,
                           ScratchBuffer &scratchBuffer, int maxDepth, Camera camera,
                           Vertex *path, bool regularize) {
@@ -2568,10 +2616,11 @@ int GenerateCameraSubpath(const Integrator &integrator, const RayDifferential &r
         return 0;
     SampledSpectrum beta(1.f);
     // Generate first vertex on camera subpath and start random walk
-    Float pdfPos, pdfDir;
-    path[0] = Vertex::CreateCamera(camera, ray, beta);
-    camera.PDF_We(ray, &pdfPos, &pdfDir);
-    return RandomWalk(integrator, lambda, ray, sampler, camera, scratchBuffer, beta,
+    Float pdfPos, pdfDir = cr.pdfDir;
+    path[0] = Vertex::CreateCamera(camera, cr.ray, beta);
+    if (pdfDir == 0)
+        camera.PDF_We(cr.ray, &pdfPos, &pdfDir);
+    return RandomWalk(integrator, lambda, cr.ray, sampler, camera, scratchBuffer, beta,
                       pdfDir, maxDepth - 1, TransportMode::Radiance, path + 1,
                       regularize) +
            1;
@@ -2811,8 +2860,8 @@ SampledSpectrum G(const Integrator &integrator, Sampler sampler, const Vertex &v
     return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda, sampler);
 }
 
-Float MISWeight(const Integrator &integrator, Camera camera, Vertex *lightVertices,
-                Vertex *cameraVertices, Vertex &sampled, int s, int t,
+Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVertices,
+                Vertex *cameraVertices, Vertex &sampled, Float cameraPdfDir, int s, int t,
                 LightSampler lightSampler) {
     if (s + t == 2)
         return 1;
@@ -2856,15 +2905,16 @@ Float MISWeight(const Integrator &integrator, Camera camera, Vertex *lightVertic
 
     // Update reverse density of vertices $\pq{}_{s-1}$ and $\pq{}_{s-2}$
     ScopedAssignment<Float> a6;
-    if (qs)
-        a6 = {&qs->pdfRev, pt->PDF(integrator, ptMinus, *qs)};
+    if (qs) {
+        // Reuse the density from SampleWi. Reprojecting a rounded lens
+        // position can change the result at an aperture edge.
+        Float pdf = t == 1 ? pt->ConvertDensity(cameraPdfDir, *qs)
+                           : pt->PDF(integrator, ptMinus, *qs);
+        a6 = {&qs->pdfRev, pdf};
+    }
     ScopedAssignment<Float> a7;
     if (qsMinus)
         a7 = {&qsMinus->pdfRev, qs->PDF(integrator, pt, *qsMinus)};
-
-    Film film = camera.GetFilm();
-    Float splatScale = Float(film.FullResolution().x) * Float(film.FullResolution().y) /
-        Float(film.PixelBounds().Area());
 
     // Consider hypothetical connection strategies along the camera subpath
     Float ri = 1;
@@ -2914,13 +2964,8 @@ void BDPTIntegrator::Render() {
                 std::string filename =
                     StringPrintf("bdpt_d%02i_s%02i_t%02i.exr", depth, s, t);
 
-                FilmBaseParameters p(
-                    camera.GetFilm().FullResolution(),
-                    Bounds2i(Point2i(0, 0), camera.GetFilm().FullResolution()),
-                    new BoxFilter,  // FIXME: leaks
-                    camera.GetFilm().Diagonal() * 1000, PixelSensor::CreateDefault(),
-                    filename);
-                weightFilms[BufferIndex(s, t)] = new RGBFilm(p, RGBColorSpace::sRGB);
+                weightFilms[BufferIndex(s, t)] =
+                    RGBFilm::CreateMatching(camera.GetFilm(), filename);
             }
         }
     }
@@ -2930,75 +2975,80 @@ void BDPTIntegrator::Render() {
     // Write buffers for debug visualization
     if (visualizeStrategies || visualizeWeights) {
         const Float invSampleCount = 1.0f / samplerPrototype.SamplesPerPixel();
-        for (size_t i = 0; i < weightFilms.size(); ++i) {
-            ImageMetadata metadata;
-            if (weightFilms[i])
-                weightFilms[i].WriteImage(metadata, invSampleCount);
-        }
+        for (const auto &film : weightFilms)
+            if (film)
+                film->WriteImage(ImageMetadata{}, invSampleCount);
         weightFilms.clear();
     }
 }
 
-SampledSpectrum BDPTIntegrator::Li(RayDifferential ray, SampledWavelengths &lambda,
-                                   Sampler sampler, ScratchBuffer &scratchBuffer,
-                                   VisibleSurface *) const {
-    // Trace the camera and light subpaths
+SampledSpectrum BDPTIntegrator::EvaluateConnections(
+    Point2i pPixel, const CameraSample *sample, const CameraRayDifferential *cr,
+    SampledWavelengths &lambda, Sampler sampler, ScratchBuffer &scratchBuffer) const {
+    // A rejected film sample cannot contribute to t > 1, but t == 1
+    // samples another lens point from the light path at the same time.
     Vertex *cameraVertices = scratchBuffer.Alloc<Vertex[]>(maxDepth + 2);
-    int nCamera = GenerateCameraSubpath(*this, ray, lambda, sampler, scratchBuffer,
+    int nCamera = 1;
+    if (cr)
+        nCamera = GenerateCameraSubpath(*this, *cr, lambda, sampler, scratchBuffer,
                                         maxDepth + 2, camera, cameraVertices, regularize);
+    else {
+        Float time = camera.SampleTime(sample->time);
+        cameraVertices[0] = Vertex::CreateCamera(
+            camera, Interaction(Point3f(), time, Medium()), SampledSpectrum(1));
+    }
     Vertex *lightVertices = scratchBuffer.Alloc<Vertex[]>(maxDepth + 1);
     int nLight = GenerateLightSubpath(*this, lambda, sampler, camera, scratchBuffer,
                                       maxDepth + 1, cameraVertices[0].time(),
                                       lightSampler, lightVertices, regularize);
 
     SampledSpectrum L(0.f);
-    // Execute all BDPT connection strategies
-    for (int t = 1; t <= nCamera; ++t) {
-        for (int s = 0; s <= nLight; ++s) {
+    Film film = camera.GetFilm();
+    Float splatScale = CameraSplatScale(film, film.PixelBounds().Area());
+    // The s == 1 strategy independently samples a light at the camera
+    // subpath. A rejected emitted ray only invalidates longer light paths.
+    int maxLight = std::max(nLight, 1);
+    // Camera strategies need the same filter-weight denominator as the
+    // main film, even when a subpath ended before reaching the connection.
+    bool visualize = sample && !weightFilms.empty();
+    int lastCamera = visualize ? maxDepth + 2 : nCamera;
+    for (int t = 1; t <= lastCamera; ++t) {
+        int lastLight = visualize && t > 1 ? maxDepth + 2 - t : maxLight;
+        for (int s = 0; s <= lastLight; ++s) {
             int depth = t + s - 2;
             if ((s == 1 && t == 1) || depth < 0 || depth > maxDepth)
                 continue;
             // Execute the $(s, t)$ connection strategy and update _L_
             pstd::optional<Point2f> pFilmNew;
             Float misWeight = 0.f;
-            SampledSpectrum Lpath =
-                ConnectBDPT(*this, lambda, lightVertices, cameraVertices, s, t,
-                            lightSampler, camera, sampler, &pFilmNew, &misWeight);
+            SampledSpectrum Lpath(0);
+            if (t <= nCamera && s <= maxLight)
+                Lpath = ConnectBDPT(*this, lambda, lightVertices, cameraVertices, s, t,
+                                    lightSampler, camera, sampler, splatScale, &pFilmNew,
+                                    &misWeight);
             PBRT_DBG("%s\n",
                      StringPrintf("Connect bdpt s: %d, t: %d, Lpath: %s, misWeight: %f\n",
                                   s, t, Lpath, misWeight)
                          .c_str());
-            if (Lpath && (visualizeStrategies || visualizeWeights)) {
-                SampledSpectrum value;
-                if (visualizeStrategies)
-                    value = misWeight == 0 ? SampledSpectrum(0.) : Lpath / misWeight;
-                if (visualizeWeights)
-                    value = Lpath;
-                if (pFilmNew)
-                    weightFilms[BufferIndex(s, t)].AddSplat(*pFilmNew, value, lambda);
-                else {
-                    // Unfortunately we no longer have the pixel
-                    // coordinates of the sample easily available, so we
-                    // need to go back to the camera and ask for them; here
-                    // we take a point a little bit along the camera ray
-                    // and ask the camera to reproject that for us.
-                    //
-                    // Double unfortunately, this doesn't quite work for
-                    // scenes where the camera has a finite aperture, since
-                    // we don't have the CameraSample either so just have
-                    // to pass (0.5,0.5) in for the lens sample...
-                    pstd::optional<CameraWiSample> cs =
-                        camera.SampleWi(Interaction(ray(100.f), nullptr), Point2f(0.5f, 0.5f), lambda);
-                    CHECK_RARE(1e-3, !cs);
-                    if (cs)
-                        weightFilms[BufferIndex(s, t)].AddSplat(cs->pRaster, value, lambda);
+            if (visualize) {
+                RGBFilm &out = *weightFilms[BufferIndex(s, t)];
+                SampledSpectrum value = Lpath;
+                if (!visualizeWeights && misWeight != 0)
+                    value /= misWeight;
+                if (t == 1) {
+                    if (pFilmNew && value)
+                        out.AddSplat(*pFilmNew, value, lambda);
+                } else {
+                    if (cr)
+                        value *= cr->weight;
+                    out.AddSample(pPixel, value, lambda, nullptr, sample->filterWeight);
                 }
             }
             if (t != 1)
                 L += Lpath;
             else if (Lpath) {
                 CHECK(pFilmNew.has_value());
-                camera.GetFilm().AddSplat(*pFilmNew, Lpath, lambda);
+                film.AddSplat(*pFilmNew, Lpath, lambda);
             }
         }
     }
@@ -3009,7 +3059,7 @@ SampledSpectrum BDPTIntegrator::Li(RayDifferential ray, SampledWavelengths &lamb
 SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &lambda,
                             Vertex *lightVertices, Vertex *cameraVertices, int s, int t,
                             LightSampler lightSampler, Camera camera, Sampler sampler,
-                            pstd::optional<Point2f> *pRaster, Float *misWeightPtr) {
+                            Float splatScale, pstd::optional<Point2f> *pRaster, Float *misWeightPtr) {
     SampledSpectrum L(0.f);
     // Ignore invalid connections related to infinite area lights
     if (t > 1 && s != 0 && cameraVertices[t - 1].type == VertexType::Light)
@@ -3017,6 +3067,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
 
     // Perform connection and write contribution to _L_
     Vertex sampled;
+    Float cameraPdfDir = 0;
     if (s == 0) {
         // Interpret the camera subpath as a complete path
         const Vertex &pt = cameraVertices[t - 1];
@@ -3034,6 +3085,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                 *pRaster = cs->pRaster;
                 // Initialize dynamically sampled vertex and _L_ for $t=1$ case
                 sampled = Vertex::CreateCamera(camera, cs->pLens, cs->Wi / cs->pdf);
+                cameraPdfDir = cs->pdfDir;
                 L = qs.beta * qs.f(sampled, TransportMode::Importance) * sampled.beta;
                 if (qs.IsOnSurface()) {
                     L *= AbsDot(cs->wi, qs.ns());
@@ -3046,9 +3098,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                     L *= integrator.Tr(cs->pRef, cs->pLens, lambda, sampler);
 
                     // See https://github.com/mmp/pbrt-v4/issues/347
-                    Film film = camera.GetFilm();
-                    L *= Float(film.FullResolution().x) * Float(film.FullResolution().y) /
-                        Float(film.PixelBounds().Area());
+                    L *= splatScale;
                 }
             }
         }
@@ -3128,8 +3178,8 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
         ++zeroRadiancePaths;
     pathLength << s + t - 2;
     // Compute MIS weight for connection strategy
-    Float misWeight = L ? MISWeight(integrator, camera, lightVertices, cameraVertices, sampled, s,
-                                    t, lightSampler)
+    Float misWeight = L ? MISWeight(integrator, splatScale, lightVertices, cameraVertices,
+                                    sampled, cameraPdfDir, s, t, lightSampler)
                         : 0.f;
     PBRT_DBG("MIS weight for (s,t) = (%d, %d) connection: %f\n", s, t, misWeight);
     DCHECK(!IsNaN(misWeight));
@@ -3150,9 +3200,6 @@ std::string BDPTIntegrator::ToString() const {
 std::unique_ptr<BDPTIntegrator> BDPTIntegrator::Create(
     const ParameterDictionary &parameters, Camera camera, Sampler sampler,
     Primitive aggregate, std::vector<Light> lights, const FileLoc *loc) {
-    if (!camera.Is<PerspectiveCamera>())
-        ErrorExit("Only the \"perspective\" camera is currently supported with the "
-                  "\"bdpt\" integrator.");
     int maxDepth = parameters.GetOneInt("maxdepth", 5);
     bool visualizeStrategies = parameters.GetOneBool("visualizestrategies", false);
     bool visualizeWeights = parameters.GetOneBool("visualizeweights", false);
@@ -3206,36 +3253,46 @@ SampledSpectrum MLTIntegrator::L(ScratchBuffer &scratchBuffer, MLTSampler &sampl
     cameraSample.time = sampler.Get1D();
     cameraSample.pLens = sampler.Get2D();
 
-    // Generate camera ray for MLT camera path
-    pstd::optional<CameraRayDifferential> crd =
-        camera.GenerateRayDifferential(cameraSample, *lambda);
-    if (!crd || !crd->weight)
-        return SampledSpectrum(0.f);
-    Float rayDiffScale =
-        std::max<Float>(.125, 1 / std::sqrt((Float)sampler.SamplesPerPixel()));
-    crd->ray.ScaleDifferentials(rayDiffScale);
+    SampledSpectrum cameraWeight(1);
+    if (t == 1) {
+        // The endpoint is sampled by ConnectBDPT, independently of pLens.
+        Float time = camera.SampleTime(cameraSample.time);
+        cameraVertices[0] = Vertex::CreateCamera(
+            camera, Interaction(Point3f(), time, Medium()), SampledSpectrum(1));
+    } else {
+        auto crd = camera.GenerateRayDifferential(cameraSample, *lambda);
+        if (!crd || !crd->weight)
+            return SampledSpectrum(0.f);
+        cameraWeight = crd->weight;
+        Float rayDiffScale =
+            std::max<Float>(.125, 1 / std::sqrt((Float)sampler.SamplesPerPixel()));
+        crd->ray.ScaleDifferentials(rayDiffScale);
 
-    if (GenerateCameraSubpath(*this, crd->ray, *lambda, &sampler, scratchBuffer, t,
-                              camera, cameraVertices, regularize) != t)
-        return SampledSpectrum(0.f);
+        if (GenerateCameraSubpath(*this, *crd, *lambda, &sampler, scratchBuffer, t,
+                                  camera, cameraVertices, regularize) != t)
+            return SampledSpectrum(0.f);
+    }
 
     // Generate a light subpath with exactly _s_ vertices
     sampler.StartStream(lightStreamIndex);
     Vertex *lightVertices = scratchBuffer.Alloc<Vertex[]>(s);
-    if (GenerateLightSubpath(*this, *lambda, &sampler, camera, scratchBuffer, s,
-                             cameraVertices[0].time(), lightSampler, lightVertices,
-                             regularize) != s)
+    int nLight = GenerateLightSubpath(*this, *lambda, &sampler, camera, scratchBuffer, s,
+                                      cameraVertices[0].time(), lightSampler, lightVertices,
+                                      regularize);
+    // ConnectBDPT draws its own direct light for s == 1.
+    if (s > 1 && nLight != s)
         return SampledSpectrum(0.f);
 
     // Execute connection strategy and return the radiance estimate
     sampler.StartStream(connectionStreamIndex);
     pstd::optional<Point2f> pRasterNew;
+    Float splatScale = CameraSplatScale(camera.GetFilm(), sampleBounds.Area());
     SampledSpectrum L = ConnectBDPT(*this, *lambda, lightVertices, cameraVertices, s, t,
-                                    lightSampler, camera, &sampler, &pRasterNew) *
-                        nStrategies;
+                                    lightSampler, camera, &sampler, splatScale,
+                                    &pRasterNew) * nStrategies;
     if (pRasterNew)
         *pRaster = *pRasterNew;
-    return L;
+    return L * cameraWeight;
 }
 
 void MLTIntegrator::Render() {
@@ -3314,21 +3371,28 @@ void MLTIntegrator::Render() {
     Float b = Float(maxDepth + 1) / bootstrapWeights.size() *
               std::accumulate(bootstrapWeights.begin(), bootstrapWeights.end(), 0.);
 
+    // A filter can give a single pixel a fractional sample area. Round
+    // the total budget up once and normalize by the work actually done.
+    Film film = camera.GetFilm();
+    Float sampleArea = film.SampleBounds().Area();
+    double budget = std::ceil(double(sampleArea) * mutationsPerPixel);
+    if (!(budget > 0 && budget < double(std::numeric_limits<int64_t>::max())))
+        ErrorExit("MLT mutation count is outside the supported range.");
+    int64_t nTotalMutations = int64_t(budget);
+    Float mutationsPerArea = Float(budget / sampleArea);
+
     // Set up connection to display server, if enabled
-    std::atomic<int> finishedChains(0);
+    std::atomic<int64_t> finishedMutations(0);
     if (!Options->displayServer.empty()) {
         DisplayDynamic(
             camera.GetFilm().GetFilename(),
             Point2i(camera.GetFilm().PixelBounds().Diagonal()), {"R", "G", "B"},
             [&](Bounds2i bounds, pstd::span<pstd::span<float>> displayValue) {
-                Film film = camera.GetFilm();
                 Bounds2i pixelBounds = film.PixelBounds();
+                int64_t done = finishedMutations.load(std::memory_order_relaxed);
+                Float scale = b / std::max<Float>(1, Float(double(done) / sampleArea));
                 int index = 0;
                 for (Point2i p : bounds) {
-                    Float finishedPixelMutations =
-                        Float(finishedChains.load(std::memory_order_relaxed)) /
-                        Float(nChains) * mutationsPerPixel;
-                    Float scale = b / std::max<Float>(1, finishedPixelMutations);
                     RGB rgb = film.GetPixelRGB(pixelBounds.pMin + p, scale);
                     for (int c = 0; c < 3; ++c)
                         displayValue[c][index] = rgb[c];
@@ -3338,17 +3402,14 @@ void MLTIntegrator::Render() {
     }
 
     // Follow _nChains_ Markov chains to render image
-    Film film = camera.GetFilm();
-    int64_t nTotalMutations =
-        (int64_t)film.SampleBounds().Area() * (int64_t)mutationsPerPixel;
     ProgressReporter progressRender(nChains, "Rendering", Options->quiet);
     // Run _nChains_ Markov chains in parallel
     ParallelFor(0, nChains, [&](int i) {
         ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
-        // Compute number of mutations to apply in current Markov chain
-        int64_t nChainMutations =
-            std::min((i + 1) * nTotalMutations / nChains, nTotalMutations) -
-            i * nTotalMutations / nChains;
+        // Distribute the remainder as before without overflowing i * total.
+        int64_t remainder = nTotalMutations % nChains;
+        int64_t nChainMutations = nTotalMutations / nChains +
+                                  (i + 1) * remainder / nChains - i * remainder / nChains;
 
         // Select initial state from the set of bootstrap samples
         RNG rng(i);
@@ -3402,7 +3463,7 @@ void MLTIntegrator::Render() {
             StatsReportPixelEnd(Point2i(pCurrent));
         }
 
-        ++finishedChains;
+        finishedMutations.fetch_add(nChainMutations, std::memory_order_relaxed);
         progressRender.Update(1);
     });
 
@@ -3412,7 +3473,7 @@ void MLTIntegrator::Render() {
     ImageMetadata metadata;
     metadata.renderTimeSeconds = timer.ElapsedSeconds();
     camera.InitMetadata(&metadata);
-    camera.GetFilm().WriteImage(metadata, b / mutationsPerPixel);
+    film.WriteImage(metadata, b / mutationsPerArea);
     DisconnectFromDisplayServer();
 }
 
@@ -3427,15 +3488,23 @@ std::string MLTIntegrator::ToString() const {
 std::unique_ptr<MLTIntegrator> MLTIntegrator::Create(
     const ParameterDictionary &parameters, Camera camera, Primitive aggregate,
     std::vector<Light> lights, const FileLoc *loc) {
-    if (!camera.Is<PerspectiveCamera>())
-        ErrorExit("Only the \"perspective\" camera is currently supported with the "
-                  "\"mlt\" integrator.");
     int maxDepth = parameters.GetOneInt("maxdepth", 5);
     int nBootstrap = parameters.GetOneInt("bootstrapsamples", 100000);
-    int64_t nChains = parameters.GetOneInt("chains", 1000);
+    int nChains = parameters.GetOneInt("chains", 1000);
     int mutationsPerPixel = parameters.GetOneInt("mutationsperpixel", 100);
-    if (Options->pixelSamples)
+    if (maxDepth < 0)
+        ErrorExit(loc, "MLT maxdepth must be nonnegative (got %d).", maxDepth);
+    if (nBootstrap <= 0)
+        ErrorExit(loc, "MLT bootstrapsamples must be positive (got %d).", nBootstrap);
+    if (nChains <= 0)
+        ErrorExit(loc, "MLT chains must be positive (got %d).", nChains);
+    if (mutationsPerPixel <= 0)
+        ErrorExit(loc, "MLT mutationsperpixel must be positive (got %d).", mutationsPerPixel);
+    if (Options->pixelSamples) {
         mutationsPerPixel = *Options->pixelSamples;
+        if (mutationsPerPixel <= 0)
+            ErrorExit(loc, "MLT --spp must be positive (got %d).", mutationsPerPixel);
+    }
     Float largeStepProbability = parameters.GetOneFloat("largestepprobability", 0.3f);
     Float sigma = parameters.GetOneFloat("sigma", .01f);
     if (Options->quickRender) {
@@ -3482,28 +3551,72 @@ struct SPPMPixel {
         bool secondaryLambdaTerminated;
 
     } vp;
-    AtomicFloat Phi_i[3];
-    std::atomic<int> m{0};
+    // Only the ordered replay (or the serial path) writes these sums.
+    void AddPhoton(RGB phi) {
+        Phi_i += phi;
+        ++m;
+    }
+
+    Bounds3f GridBounds() const {
+        // A rounded coordinate difference can equal the radius even if the
+        // exact difference is slightly larger. Only widen the grid lookup.
+        return Expand(Bounds3f(vp.p), NextFloatUp(radius));
+    }
+
+    bool InRadius(Point3f p) const {
+        Float r2 = Sqr(radius);
+        if (__builtin_isnormal(r2))
+            return DistanceSquared(vp.p, p) <= r2;
+        // Scale the norm as in the three-argument hypot, which is not
+        // available in the Zero-CRT library. Retain the coordinate order.
+        Vector3f d = Abs(vp.p - p);
+        Float scale = MaxComponentValue(d);
+        if (scale == 0)
+            return true;
+        if (!IsFinite(scale))
+            return false;
+        Float norm = std::sqrt(Sqr(d.x / scale) + Sqr(d.y / scale) + Sqr(d.z / scale));
+        return scale * norm <= radius;
+    }
+
+    RGB Radiance(int pass, uint64_t photons) const {
+        RGB direct = Ld / pass;
+        Float r2 = Sqr(radius), area = photons * Pi * r2;
+        if (__builtin_isnormal(r2) && std::isfinite(area))
+            return direct + tau / area;
+        // A valid radius can square to zero or infinity. In particular, an
+        // empty photon sum must never turn the camera contribution into NaN.
+        return direct + tau / (photons * Pi * radius) / radius;
+    }
+
+    RGB Phi_i;
+    int64_t m = 0;
     RGB tau;
     Float n = 0;
 };
 
 // SPPMPixelListNode Definition
 struct SPPMPixelListNode {
-    SPPMPixel *pixel;
+    Point3i cell;
+    int pixelIndex;
     SPPMPixelListNode *next;
 };
 
 // SPPM Utility Functions
-static bool ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3], Point3i *pi) {
-    bool inBounds = true;
-    Vector3f pg = bounds.Offset(p);
+static Point3i ToGrid(Point3f p, const Bounds3f &bounds, const int gridRes[3]) {
+    Point3i index(0, 0, 0);
     for (int i = 0; i < 3; ++i) {
-        (*pi)[i] = (int)(gridRes[i] * pg[i]);
-        inBounds &= (*pi)[i] >= 0 && (*pi)[i] < gridRes[i];
-        (*pi)[i] = Clamp((*pi)[i], 0, gridRes[i] - 1);
+        // An axis with zero or infinite extent has only one cell.
+        if (gridRes[i] == 1)
+            continue;
+        Float offset = (p[i] - bounds.pMin[i]) / (bounds.pMax[i] - bounds.pMin[i]);
+        Float cell = gridRes[i] * offset;
+        // The upper face belongs to the last cell. An interior point can
+        // also round up to gridRes, so clamp before converting to int.
+        if (cell > 0)
+            index[i] = double(cell) >= gridRes[i] ? gridRes[i] - 1 : int(cell);
     }
-    return inBounds;
+    return index;
 }
 
 // SPPM Method Definitions
@@ -3527,6 +3640,9 @@ void SPPMIntegrator::Render() {
     // Initialize _pixels_ array for SPPM
     CHECK(!pixelBounds.IsEmpty());
     Array2D<SPPMPixel> pixels(pixelBounds);
+    // Array2D uses int offsets even for a cropped film. Store the offset
+    // instead of a pointer alongside the cell coordinates in each grid node.
+    SPPMPixel *const pixelData = pixels.begin();
     for (SPPMPixel &p : pixels)
         p.radius = initialSearchRadius;
     pixelMemoryBytes += pixels.size() * sizeof(SPPMPixel);
@@ -3545,46 +3661,44 @@ void SPPMIntegrator::Render() {
     pstd::vector<DigitPermutation> *digitPermutations(
         ComputeRadicalInversePermutations(digitPermutationsSeed));
 
-    // Deterministic chunked deposit replay so FP32 photon sums do not depend on worker arrival order.
-    struct SPPMDeposit {
-        SPPMPixel *pixel;
-        RGB phi;
+    // Trace blocks in parallel, then deposit in photon order. A bounded buffer
+    // keeps memory independent of scene density and the total photon budget.
+    struct PhotonBlock {
+        struct Deposit {
+            SPPMPixel *pixel;
+            RGB phi;
+        };
+        pstd::array<Deposit, 4096> hits;
+        size_t count;
+        bool overflow;
     };
-    constexpr int64_t kPhotonsPerBlock = 64;
-    constexpr int64_t kBlocksPerBatch = 128;
-    constexpr uint32_t kDepositsPerBlock = 4096;
-    struct SPPMBlockLog {
-        std::vector<SPPMDeposit> hits;
-        uint32_t count = 0;
-        bool overflow = false;
-        SPPMBlockLog() : hits(kDepositsPerBlock) {}
-    };
-    std::vector<SPPMBlockLog> depositLogs;
-    if (RunningThreads() > 1 && photonsPerIteration > 0)
-        depositLogs.resize(kBlocksPerBatch);
+    constexpr int64_t photonsPerBlock = 64;
+    int64_t nBlocks = (int64_t(photonsPerIteration) + photonsPerBlock - 1) /
+                      photonsPerBlock;
+    int64_t batchSize = std::min<int64_t>(nBlocks, 128);
+    std::unique_ptr<PhotonBlock[]> blocks;
+    if (RunningThreads() > 1 && batchSize > 1)
+        blocks.reset(new (std::nothrow) PhotonBlock[batchSize]);
 
-    std::atomic<int> displayIter{1};
+    // The display thread uses image-local coordinates. Only expose completed
+    // passes, never the live pixel array being updated by the workers.
+    bool display = !Options->displayServer.empty();
+    Image preview;
+    std::mutex previewMutex;
+    if (display)
+        DisplayDynamic(
+            film.GetFilename(), Point2i(pixelBounds.Diagonal()), {"R", "G", "B"},
+            [&](Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
+                std::lock_guard<std::mutex> lock(previewMutex);
+                int index = 0;
+                for (Point2i p : b) {
+                    for (int c = 0; c < 3; ++c)
+                        displayValue[c][index] = preview ? preview.GetChannel(p, c) : 0;
+                    ++index;
+                }
+            });
+
     for (int iter = 0; iter < nIterations; ++iter) {
-        displayIter.store(iter + 1, std::memory_order_relaxed);
-        // Connect to display server for SPPM if requested
-        if (iter == 0 && !Options->displayServer.empty()) {
-            DisplayDynamic(
-                film.GetFilename(), Point2i(pixelBounds.Diagonal()), {"R", "G", "B"},
-                [&](Bounds2i b, pstd::span<pstd::span<float>> displayValue) {
-                    int index = 0;
-                    int curIter = displayIter.load(std::memory_order_relaxed);
-                    uint64_t np = (uint64_t)curIter * (uint64_t)photonsPerIteration;
-                    for (Point2i pPixel : b) {
-                        const SPPMPixel &pixel = pixels[pPixel];
-                        RGB rgb = pixel.Ld / curIter +
-                                  pixel.tau / (np * Pi * Sqr(pixel.radius));
-                        for (int c = 0; c < 3; ++c)
-                            displayValue[c][index] = rgb[c];
-                        ++index;
-                    }
-                });
-        }
-
         // Generate SPPM visible points
         // Sample wavelengths for SPPM pass
         Float uLambda =
@@ -3718,10 +3832,6 @@ void SPPMIntegrator::Render() {
             }
         });
         progress.Update();
-        // Create grid of all SPPM visible points
-        // Allocate grid for SPPM visible points
-        int hashSize = NextPrime(nPixels);
-        std::vector<std::atomic<SPPMPixelListNode *>> grid(hashSize);
 
         // Compute grid bounds for SPPM visible points
         Bounds3f gridBounds;
@@ -3729,41 +3839,59 @@ void SPPMIntegrator::Render() {
         for (const SPPMPixel &pixel : pixels) {
             if (!pixel.vp.beta)
                 continue;
-            Bounds3f vpBound = Expand(Bounds3f(pixel.vp.p), pixel.radius);
-            gridBounds = Union(gridBounds, vpBound);
+            gridBounds = Union(gridBounds, pixel.GridBounds());
             maxRadius = std::max(maxRadius, pixel.radius);
         }
 
-        // Compute resolution of SPPM grid in each dimension
-        int gridRes[3];
-        Vector3f diag = gridBounds.Diagonal();
-        Float maxDiag = MaxComponentValue(diag);
-        int baseGridRes = int(maxDiag / maxRadius);
-        for (int i = 0; i < 3; ++i)
-            gridRes[i] = std::max<int>(baseGridRes * diag[i] / maxDiag, 1);
+        // A camera pass can see only emission or specular surfaces. Keep its
+        // radiance and pass number, but there is nowhere to deposit photons.
+        int hashSize = maxRadius > 0 ? NextPrime(nPixels) : 0;
+        std::vector<std::atomic<SPPMPixelListNode *>> grid(hashSize);
+        int gridRes[3] = {1, 1, 1};
+        if (hashSize) {
+            Vector3f diag = gridBounds.Diagonal();
+            Float maxDiag = MaxComponentValue(diag);
+            if (maxDiag > 0 && std::isfinite(maxDiag)) {
+                // Grid resolution affects lookup only. Even if a small radius
+                // needs more cells than int can index, keep the exact radius.
+                auto resolution = [](Float cells) {
+                    constexpr int limit = std::numeric_limits<int>::max();
+                    return double(cells) < limit ? std::max(1, int(cells)) : limit;
+                };
+                int baseGridRes = resolution(maxDiag / maxRadius);
+                for (int i = 0; i < 3; ++i) {
+                    Float scaled = baseGridRes * diag[i];
+                    gridRes[i] = resolution(std::isfinite(scaled)
+                                                ? scaled / maxDiag
+                                                : baseGridRes * (diag[i] / maxDiag));
+                }
+            }
+        }
 
         // Add visible points to SPPM grid
-        ParallelFor2D(pixelBounds, [&](Bounds2i tileBounds) {
+        auto insertVisiblePoints = [&](Bounds2i tileBounds) {
             ScratchBuffer &scratchBuffer = threadScratchBuffers.Get();
             for (Point2i pPixel : tileBounds) {
                 SPPMPixel &pixel = pixels[pPixel];
                 if (pixel.vp.beta) {
                     // Add pixel's visible point to applicable grid cells
                     // Find grid cell bounds for pixel's visible point, _pMin_ and _pMax_
-                    Float r = pixel.radius;
-                    Point3i pMin, pMax;
-                    ToGrid(pixel.vp.p - Vector3f(r, r, r), gridBounds, gridRes, &pMin);
-                    ToGrid(pixel.vp.p + Vector3f(r, r, r), gridBounds, gridRes, &pMax);
+                    Bounds3f vpBound = pixel.GridBounds();
+                    Point3i pMin = ToGrid(vpBound.pMin, gridBounds, gridRes);
+                    Point3i pMax = ToGrid(vpBound.pMax, gridBounds, gridRes);
 
+                    int pixelIndex = int(&pixel - pixelData);
                     for (int z = pMin.z; z <= pMax.z; ++z)
                         for (int y = pMin.y; y <= pMax.y; ++y)
                             for (int x = pMin.x; x <= pMax.x; ++x) {
                                 // Add visible point to grid cell $(x, y, z)$
-                                int h = Hash(Point3i(x, y, z)) % hashSize;
+                                Point3i cell(x, y, z);
+                                int h = Hash(cell) % hashSize;
                                 CHECK_GE(h, 0);
                                 SPPMPixelListNode *node =
                                     scratchBuffer.Alloc<SPPMPixelListNode>();
-                                node->pixel = &pixel;
+                                node->cell = cell;
+                                node->pixelIndex = pixelIndex;
 
                                 // Atomically add _node_ to the start of _grid[h]_'s
                                 // linked list
@@ -3776,18 +3904,27 @@ void SPPMIntegrator::Render() {
                                                     (1 + pMax.z - pMin.z);
                 }
             }
-        });
+        };
+        if (hashSize)
+            ParallelFor2D(pixelBounds, insertVisiblePoints);
 
         // Trace photons and accumulate contributions
-        // Create per-thread scratch buffers for photon shooting
         ThreadLocal<ScratchBuffer> photonShootScratchBuffers(
             []() { return ScratchBuffer(); });
-
-        auto traceBlock = [&](int64_t start, int64_t end, ScratchBuffer &scratchBuffer,
-                              Sampler &sampler, SPPMBlockLog *log) {
-            // Follow photon paths for photon index range _start_ - _end_
+        auto tracePhotons = [&](int64_t start, int64_t end, PhotonBlock *block) {
+            ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
+            IndependentSampler materialSampler(nIterations, digitPermutationsSeed);
+            if (block) {
+                block->count = 0;
+                block->overflow = false;
+            }
             for (int64_t photonIndex = start; photonIndex < end; ++photonIndex) {
-                // Follow photon path for _photonIndex_
+                // GetBSDF samples reflectance for --force-diffuse. Key that
+                // stream by photon and pass, never by the worker's last camera
+                // pixel. Negative rows keep it separate from camera samples.
+                if (GetOptions().forceDiffuse)
+                    materialSampler.StartPixelSample({int(photonIndex), -1 - iter}, 0, 0);
+
                 // Define sampling lambda functions for photon shooting
                 uint64_t haltonIndex =
                     (uint64_t)iter * (uint64_t)photonsPerIteration + photonIndex;
@@ -3846,18 +3983,22 @@ void SPPMIntegrator::Render() {
                     ++totalPhotonSurfaceInteractions;
                     if (depth > 0) {
                         // Add photon contribution to nearby visible points
-                        Point3i photonGridIndex;
-                        if (ToGrid(isect.p(), gridBounds, gridRes, &photonGridIndex)) {
+                        if (Inside(isect.p(), gridBounds)) {
+                            Point3i photonGridIndex =
+                                ToGrid(isect.p(), gridBounds, gridRes);
                             int h = Hash(photonGridIndex) % hashSize;
                             CHECK_GE(h, 0);
                             // Add photon contribution to visible points in _grid[h]_
                             for (SPPMPixelListNode *node =
                                      grid[h].load(std::memory_order_relaxed);
                                  node; node = node->next) {
+                                // Several cells of one visible point can hash to this
+                                // bucket. Visit only the cell of this photon hit.
+                                if (node->cell != photonGridIndex)
+                                    continue;
                                 ++visiblePointsChecked;
-                                SPPMPixel &pixel = *node->pixel;
-                                if (DistanceSquared(pixel.vp.p, isect.p()) >
-                                    Sqr(pixel.radius))
+                                SPPMPixel &pixel = pixelData[node->pixelIndex];
+                                if (!pixel.InRadius(isect.p()))
                                     continue;
                                 // Update _pixel_ $\Phi$ and $m$ for nearby photon
                                 Vector3f wi = -photonRay.d;
@@ -3869,14 +4010,12 @@ void SPPMIntegrator::Render() {
                                     photonLambda.TerminateSecondary();
                                 RGB Phi_i =
                                     film.ToOutputRGB(pixel.vp.beta * Phi, photonLambda);
-                                if (!log) {
-                                    for (int i = 0; i < 3; ++i)
-                                        pixel.Phi_i[i].Add(Phi_i[i]);
-                                    ++pixel.m;
-                                } else if (log->count < kDepositsPerBlock) {
-                                    log->hits[log->count++] = SPPMDeposit{&pixel, Phi_i};
-                                } else {
-                                    log->overflow = true;
+                                if (!block)
+                                    pixel.AddPhoton(Phi_i);
+                                else if (block->count < block->hits.size())
+                                    block->hits[block->count++] = {&pixel, Phi_i};
+                                else {
+                                    block->overflow = true;
                                     scratchBuffer.Reset();
                                     return;
                                 }
@@ -3885,8 +4024,8 @@ void SPPMIntegrator::Render() {
                     }
                     // Sample new photon ray direction
                     // Compute BSDF at photon intersection point
-                    BSDF photonBSDF =
-                        isect.GetBSDF(photonRay, lambda, camera, scratchBuffer, sampler);
+                    BSDF photonBSDF = isect.GetBSDF(photonRay, lambda, camera,
+                                                   scratchBuffer, &materialSampler);
                     if (!photonBSDF) {
                         isect.SkipIntersection(&photonRay, si->tHit);
                         --depth;
@@ -3920,45 +4059,29 @@ void SPPMIntegrator::Render() {
             }
         };
 
-        if (depositLogs.empty()) {
-            ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
-            Sampler sampler = threadSamplers.Get();
-            traceBlock(0, photonsPerIteration, scratchBuffer, sampler, nullptr);
-        } else {
-            constexpr int64_t kPhotonsPerBatch = kBlocksPerBatch * kPhotonsPerBlock;
-            for (int64_t first = 0; first < photonsPerIteration;
-                 first += kPhotonsPerBatch) {
-                int64_t rem = photonsPerIteration - first;
-                int64_t nBlocks = std::min(
-                    kBlocksPerBatch, (rem + kPhotonsPerBlock - 1) / kPhotonsPerBlock);
-                ParallelFor(0, nBlocks, [&](int64_t bStart, int64_t bEnd) {
-                    ScratchBuffer &scratchBuffer = photonShootScratchBuffers.Get();
-                    Sampler sampler = threadSamplers.Get();
-                    for (int64_t b = bStart; b < bEnd; ++b) {
-                        int64_t lo = first + b * kPhotonsPerBlock;
-                        int64_t hi = std::min(lo + kPhotonsPerBlock,
-                                              int64_t(photonsPerIteration));
-                        depositLogs[b].count = 0;
-                        depositLogs[b].overflow = false;
-                        traceBlock(lo, hi, scratchBuffer, sampler, &depositLogs[b]);
-                    }
+        if (hashSize && !blocks) {
+            tracePhotons(0, photonsPerIteration, nullptr);
+        } else if (hashSize) {
+            auto traceBlock = [&](int64_t b, PhotonBlock *block) {
+                int64_t first = b * photonsPerBlock;
+                tracePhotons(first, std::min(first + photonsPerBlock,
+                                             int64_t(photonsPerIteration)), block);
+            };
+            for (int64_t first = 0; first < nBlocks; first += batchSize) {
+                int64_t count = std::min(batchSize, nBlocks - first);
+                ParallelFor(0, count, [&](int64_t i) {
+                    traceBlock(first + i, &blocks[i]);
                 });
-                ScratchBuffer &replayScratch = photonShootScratchBuffers.Get();
-                Sampler replaySampler = threadSamplers.Get();
-                for (int64_t b = 0; b < nBlocks; ++b) {
-                    if (depositLogs[b].overflow) {
-                        int64_t lo = first + b * kPhotonsPerBlock;
-                        int64_t hi = std::min(lo + kPhotonsPerBlock,
-                                              int64_t(photonsPerIteration));
-                        traceBlock(lo, hi, replayScratch, replaySampler, nullptr);
+                for (int64_t i = 0; i < count; ++i) {
+                    const PhotonBlock &block = blocks[i];
+                    if (block.overflow) {
+                        // Discard the partial log and trace the entire block
+                        // directly, with exactly the same photon streams.
+                        traceBlock(first + i, nullptr);
                     } else {
-                        const auto &hits = depositLogs[b].hits;
-                        uint32_t cnt = depositLogs[b].count;
-                        for (uint32_t j = 0; j < cnt; ++j) {
-                            SPPMPixel &pixel = *hits[j].pixel;
-                            for (int c = 0; c < 3; ++c)
-                                pixel.Phi_i[c].Add(hits[j].phi[c]);
-                            ++pixel.m;
+                        for (size_t j = 0; j < block.count; ++j) {
+                            const auto &hit = block.hits[j];
+                            hit.pixel->AddPhoton(hit.phi);
                         }
                     }
                 }
@@ -3968,36 +4091,48 @@ void SPPMIntegrator::Render() {
         threadScratchBuffers.ForAll([](ScratchBuffer &buffer) { buffer.Reset(); });
 
         progress.Update();
-        photonPaths += photonsPerIteration;
+        if (hashSize)
+            photonPaths += photonsPerIteration;
 
         // Update pixel values from this pass's photons
         ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
             SPPMPixel &p = pixels[pPixel];
-            if (int m = p.m.load(std::memory_order_relaxed); m > 0) {
+            if (int64_t m = p.m; m > 0) {
                 // Compute new photon count and search radius given photons
                 Float gamma = (Float)2 / (Float)3;
                 Float nNew = p.n + gamma * m;
                 Float rNew = p.radius * std::sqrt(nNew / (p.n + m));
 
                 // Update $\tau$ for pixel
-                RGB Phi_i(p.Phi_i[0], p.Phi_i[1], p.Phi_i[2]);
-                p.tau = (p.tau + Phi_i) * Sqr(rNew) / Sqr(p.radius);
+                Float newArea = Sqr(rNew), oldArea = Sqr(p.radius);
+                RGB flux = p.tau + p.Phi_i;
+                // Preserve the usual operation order unless the area or the
+                // intermediate product would lose the flux.
+                if (__builtin_isnormal(newArea) && std::isfinite(oldArea)) {
+                    for (int c = 0; c < 3; ++c) {
+                        Float scaled = flux[c] * newArea;
+                        p.tau[c] = __builtin_isnormal(scaled) ? scaled / oldArea
+                                                         : flux[c] * Sqr(rNew / p.radius);
+                    }
+                } else
+                    p.tau = flux * Sqr(rNew / p.radius);
 
                 // Set remaining pixel values for next photon pass
                 p.n = nNew;
                 p.radius = rNew;
                 p.m = 0;
-                for (int i = 0; i < 3; ++i)
-                    p.Phi_i[i] = (Float)0;
+                p.Phi_i = RGB();
             }
             // Reset _VisiblePoint_ in pixel
             p.vp.beta = SampledSpectrum(0.);
             p.vp.bsdf = BSDF();
         });
 
-        // Periodically write SPPM image to disk
-        if (iter + 1 == nIterations || (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
-            ((iter + 1) % 64 == 0)) {
+        // Refresh the preview every pass, retaining the file write schedule.
+        bool writeImage = iter + 1 == nIterations ||
+                          (iter + 1 <= 64 && IsPowerOf2(iter + 1)) ||
+                          (iter + 1) % 64 == 0;
+        if (writeImage || display) {
             uint64_t np = (uint64_t)(iter + 1) * (uint64_t)photonsPerIteration;
             Image rgbImage(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"R", "G", "B"});
@@ -4005,26 +4140,32 @@ void SPPMIntegrator::Render() {
             ParallelFor2D(pixelBounds, [&](Point2i pPixel) {
                 // Compute radiance _L_ for SPPM pixel _pPixel_
                 const SPPMPixel &pixel = pixels[pPixel];
-                RGB L = pixel.Ld / (iter + 1) + pixel.tau / (np * Pi * Sqr(pixel.radius));
+                RGB L = pixel.Radiance(iter + 1, np);
 
                 Point2i pImage = Point2i(pPixel - pixelBounds.pMin);
                 rgbImage.SetChannels(pImage, {L.r, L.g, L.b});
             });
 
-            ImageMetadata metadata;
-            metadata.renderTimeSeconds = progress.ElapsedSeconds();
-            metadata.samplesPerPixel = iter + 1;
-            metadata.pixelBounds = pixelBounds;
-            metadata.fullResolution = camera.GetFilm().FullResolution();
-            metadata.colorSpace = colorSpace;
-            camera.InitMetadata(&metadata);
-            rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+            if (writeImage) {
+                ImageMetadata metadata;
+                metadata.renderTimeSeconds = progress.ElapsedSeconds();
+                metadata.samplesPerPixel = iter + 1;
+                metadata.pixelBounds = pixelBounds;
+                metadata.fullResolution = camera.GetFilm().FullResolution();
+                metadata.colorSpace = colorSpace;
+                camera.InitMetadata(&metadata);
+                rgbImage.Write(camera.GetFilm().GetFilename(), metadata);
+            }
+            if (display) {
+                std::lock_guard<std::mutex> lock(previewMutex);
+                preview = std::move(rgbImage);
+            }
 
             // Write SPPM radius image, if requested
-            if (getenv("SPPM_RADIUS")) {
+            if (writeImage && getenv("SPPM_RADIUS")) {
                 Image rimg(PixelFormat::Float, Point2i(pixelBounds.Diagonal()),
                            {"Radius"});
-                Float minrad = 1e30f, maxrad = 0;
+                Float minrad = Infinity, maxrad = 0;
                 for (const SPPMPixel &p : pixels) {
                     minrad = std::min(minrad, p.radius);
                     maxrad = std::max(maxrad, p.radius);
@@ -4033,7 +4174,9 @@ void SPPMIntegrator::Render() {
                         iter + 1, progress.ElapsedSeconds(), minrad, maxrad);
                 for (Point2i pPixel : pixelBounds) {
                     const SPPMPixel &p = pixels[pPixel];
-                    Float v = 1.f - (p.radius - minrad) / (maxrad - minrad);
+                    Float v = minrad == maxrad
+                                  ? 1
+                                  : 1 - (p.radius - minrad) / (maxrad - minrad);
                     Point2i pImage = Point2i(pPixel - pixelBounds.pMin);
                     rimg.SetChannel(pImage, 0, v);
                 }
@@ -4120,6 +4263,8 @@ std::unique_ptr<SPPMIntegrator> SPPMIntegrator::Create(
     int maxDepth = parameters.GetOneInt("maxdepth", 5);
     int photonsPerIter = parameters.GetOneInt("photonsperiteration", -1);
     Float radius = parameters.GetOneFloat("radius", 1.f);
+    if (!(radius > 0) || !std::isfinite(radius))
+        ErrorExit(loc, "SPPM radius must be finite and positive (got %f).", radius);
     int seed = parameters.GetOneInt("seed", Options->seed);
     return std::make_unique<SPPMIntegrator>(camera, sampler, aggregate, lights,
                                             photonsPerIter, maxDepth, radius, seed,

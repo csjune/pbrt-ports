@@ -148,7 +148,7 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> CameraBase::GenerateRayDiffer
 
     // Return approximate ray differential and weight
     rd.hasDifferentials = rx && ry;
-    return CameraRayDifferential{rd, cr->weight};
+    return CameraRayDifferential{rd, cr->weight, cr->pdfDir};
 }
 
 void CameraBase::FindMinimumDifferentials(Camera camera) {
@@ -325,23 +325,11 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> OrthographicCamera::GenerateR
         // Update ray for effect of lens
         ray.o = Point3f(pLens.x, pLens.y, 0);
         ray.d = Normalize(pFocus - ray.o);
-    }
 
-    // Compute ray differentials for _OrthographicCamera_
-    if (lensRadius > 0) {
-        // Compute _OrthographicCamera_ ray differentials accounting for lens
-        // Sample point on lens
-        Point2f pLens = lensRadius * SampleUniformDiskConcentric(sample.pLens);
-
-        Float ft = focalDistance / ray.d.z;
-        Point3f pFocus = pCamera + dxCamera + (ft * Vector3f(0, 0, 1));
-        ray.rxOrigin = Point3f(pLens.x, pLens.y, 0);
-        ray.rxDirection = Normalize(pFocus - ray.rxOrigin);
-
-        pFocus = pCamera + dyCamera + (ft * Vector3f(0, 0, 1));
-        ray.ryOrigin = Point3f(pLens.x, pLens.y, 0);
-        ray.ryDirection = Normalize(pFocus - ray.ryOrigin);
-
+        // Keep all three rays on the same lens sample and focus plane.
+        ray.rxOrigin = ray.ryOrigin = ray.o;
+        ray.rxDirection = Normalize(pFocus + dxCamera - ray.o);
+        ray.ryDirection = Normalize(pFocus + dyCamera - ray.o);
     } else {
         ray.rxOrigin = ray.o + dxCamera;
         ray.ryOrigin = ray.o + dyCamera;
@@ -350,6 +338,112 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> OrthographicCamera::GenerateR
 
     ray.hasDifferentials = true;
     return CameraRayDifferential{RenderFromCamera(ray)};
+}
+
+// A transformed ray can start slightly beyond the camera plane because
+// Transform::operator()(Ray) offsets its origin by the transformation error.
+static PBRT_CPU_GPU Float CameraOriginTolerance(const Ray &ray) {
+    return gamma(32) * std::max<Float>(1, MaxComponentValue(Abs(Vector3f(ray.o))));
+}
+
+PBRT_CPU_GPU Float OrthographicCamera::EvaluateRay(const Ray &ray, Point2f *pRaster,
+                                                  Float *pdfPos, Float *pdfDir) const {
+    *pdfPos = *pdfDir = 0;
+    Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+    Point3f o = fromRender(ray.o);
+    Vector3f d = NormalizeInteractionDirection(fromRender(ray.d));
+    Float tolerance = CameraOriginTolerance(ray);
+    if (std::abs(o.z) > tolerance || !(imageArea > 0))
+        return 0;
+
+    Point3f pFilm = o;
+    Float pPos, pDir, cosTheta;
+    if (HasDeltaDirection()) {
+        // Raster position determines the origin, with unit mass along +z.
+        if (!(d.z > 0) || std::abs(d.x) > gamma(32) || std::abs(d.y) > gamma(32))
+            return 0;
+        pPos = 1 / imageArea;
+        pDir = cosTheta = 1;
+    } else {
+        // GenerateRay samples a fixed disk and aims at the screen window
+        // translated to focalDistance. Convert its area PDF to solid angle.
+        if (!(d.z * focalDistance > 0) ||
+            Sqr(o.x) + Sqr(o.y) > Sqr(lensRadius + tolerance))
+            return 0;
+        Float t = (focalDistance - o.z) / d.z;
+        if (!IsFinite(t))
+            return 0;
+        pFilm = o + t * d;
+        cosTheta = std::abs(d.z);
+        pPos = 1 / (Pi * Sqr(lensRadius));
+        pDir = Sqr(focalDistance / cosTheta) / (imageArea * cosTheta);
+    }
+
+    Point3f p = cameraFromRaster.ApplyInverse(pFilm);
+    Point2f raster(p.x, p.y);
+    if (pRaster)
+        *pRaster = raster;
+    Float importance = pPos * pDir / cosTheta;
+    if (!Inside(raster, film.SampleBounds()) || !(importance > 0) ||
+        !IsFinite(importance))
+        return 0;
+    *pdfPos = pPos;
+    *pdfDir = pDir;
+    return importance;
+}
+
+PBRT_CPU_GPU SampledSpectrum OrthographicCamera::We(const Ray &ray,
+                                                   SampledWavelengths &lambda,
+                                                   Point2f *pRasterOut) const {
+    Float pdfPos, pdfDir;
+    return SampledSpectrum(EvaluateRay(ray, pRasterOut, &pdfPos, &pdfDir));
+}
+
+PBRT_CPU_GPU void OrthographicCamera::PDF_We(const Ray &ray, Float *pdfPos,
+                                            Float *pdfDir) const {
+    EvaluateRay(ray, nullptr, pdfPos, pdfDir);
+}
+
+PBRT_CPU_GPU pstd::optional<CameraWiSample> OrthographicCamera::SampleWi(
+    const Interaction &ref, Point2f u, SampledWavelengths &lambda) const {
+    Transform toRender = cameraTransform.RenderFromCamera().Interpolate(ref.time);
+    Vector3f n = Normalize(toRender(Vector3f(0, 0, 1)));
+    Point3f pLens;
+    Vector3f wi;
+    Float pdf = 1;
+    if (HasDeltaDirection()) {
+        // Exactly one parallel ray passes through ref. Its conditional
+        // distribution is a point mass, independent of distance.
+        Point3f p = toRender.ApplyInverse(ref.p());
+        if (!(p.z > 0))
+            return {};
+        wi = -n;
+        pLens = toRender(Point3f(p.x, p.y, 0));
+    } else {
+        Point2f disk = lensRadius * SampleUniformDiskConcentric(u);
+        pLens = toRender(Point3f(disk.x, disk.y, 0));
+        if (focalDistance < 0)
+            n = -n;
+        wi = pLens - ref.p();
+        Float dist2 = LengthSquared(wi);
+        if (!(dist2 > 0) || !IsFinite(dist2))
+            return {};
+        wi /= std::sqrt(dist2);
+        Float cosTheta = -Dot(n, wi);
+        if (!(cosTheta > 0))
+            return {};
+        pdf = dist2 / (cosTheta * Pi * Sqr(lensRadius));
+        if (!(pdf > 0) || !IsFinite(pdf))
+            return {};
+    }
+
+    Interaction lens(pLens, Normal3f(n), ref.time, medium);
+    Point2f raster;
+    Float pdfPos, pdfDir;
+    SampledSpectrum Wi(EvaluateRay(lens.SpawnRay(-wi), &raster, &pdfPos, &pdfDir));
+    if (!Wi)
+        return {};
+    return CameraWiSample(Wi, wi, pdf, raster, ref, lens, pdfDir);
 }
 
 std::string OrthographicCamera::ToString() const {
@@ -479,8 +573,8 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> PerspectiveCamera::GenerateRa
 
 std::string PerspectiveCamera::ToString() const {
     return StringPrintf("[ PerspectiveCamera %s dxCamera: %s dyCamera: %s A: "
-                        "%f cosTotalWidth: %f ]",
-                        BaseToString(), dxCamera, dyCamera, A, cosTotalWidth);
+                        "%f ]",
+                        BaseToString(), dxCamera, dyCamera, A);
 }
 
 PerspectiveCamera *PerspectiveCamera::Create(const ParameterDictionary &parameters,
@@ -527,58 +621,46 @@ PerspectiveCamera *PerspectiveCamera::Create(const ParameterDictionary &paramete
                                                lensradius, focaldistance);
 }
 
-PBRT_CPU_GPU SampledSpectrum PerspectiveCamera::We(const Ray &ray, SampledWavelengths &lambda,
-                                      Point2f *pRasterOut) const {
-    // Check if ray is forward-facing with respect to the camera
+PBRT_CPU_GPU Float PerspectiveCamera::EvaluateRay(const Ray &ray, Point2f *pRaster,
+                                                 Float *pdfPos, Float *pdfDir) const {
+    *pdfPos = *pdfDir = 0;
+    // Only the actual raster test bounds an off-axis window or a finite
+    // lens. A cone through a single film corner can omit valid rays.
     Float cosTheta = Dot(ray.d, RenderFromCamera(Vector3f(0, 0, 1), ray.time));
-    if (cosTheta <= cosTotalWidth)
-        return SampledSpectrum(0.);
+    if (!(cosTheta > 0))
+        return 0;
+    Float t = (lensRadius > 0 ? focalDistance : 1) / cosTheta;
+    if (!IsFinite(t))
+        return 0;
 
-    // Map ray $(\p{}, \w{})$ onto the raster grid
-    Point3f pFocus = ray((lensRadius > 0 ? focalDistance : 1) / cosTheta);
-    Point3f pCamera = CameraFromRender(pFocus, ray.time);
-    Point3f pRaster = cameraFromRaster.ApplyInverse(pCamera);
+    Point3f pCamera = CameraFromRender(ray(t), ray.time);
+    Point3f p = cameraFromRaster.ApplyInverse(pCamera);
+    Point2f raster(p.x, p.y);
+    if (pRaster)
+        *pRaster = raster;
+    if (!Inside(raster, film.SampleBounds()))
+        return 0;
 
-    // Return raster position if requested
-    if (pRasterOut)
-        *pRasterOut = Point2f(pRaster.x, pRaster.y);
-
-    // Return zero importance for out of bounds points
-    Bounds2f sampleBounds = film.SampleBounds();
-    if (!Inside(Point2f(pRaster.x, pRaster.y), sampleBounds))
-        return SampledSpectrum(0.);
-
-    // Compute lens area of perspective camera
     Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
-
-    // Return importance for point on image plane
-    return SampledSpectrum(1 / (A * lensArea * Pow<4>(cosTheta)));
+    Float importance = 1 / (A * lensArea * Pow<4>(cosTheta));
+    Float dir = 1 / (A * Pow<3>(cosTheta));
+    if (!(importance > 0) || !IsFinite(importance) || !(dir > 0) || !IsFinite(dir))
+        return 0;
+    *pdfPos = 1 / lensArea;
+    *pdfDir = dir;
+    return importance;
 }
 
-PBRT_CPU_GPU void PerspectiveCamera::PDF_We(const Ray &ray, Float *pdfPos, Float *pdfDir) const {
-    // Return zero PDF values if ray direction is not front-facing
-    Float cosTheta = Dot(ray.d, RenderFromCamera(Vector3f(0, 0, 1), ray.time));
-    if (cosTheta <= cosTotalWidth) {
-        *pdfPos = *pdfDir = 0;
-        return;
-    }
+PBRT_CPU_GPU SampledSpectrum PerspectiveCamera::We(const Ray &ray,
+                                                  SampledWavelengths &lambda,
+                                                  Point2f *pRasterOut) const {
+    Float pdfPos, pdfDir;
+    return SampledSpectrum(EvaluateRay(ray, pRasterOut, &pdfPos, &pdfDir));
+}
 
-    // Map ray $(\p{}, \w{})$ onto the raster grid
-    Point3f pFocus = ray((lensRadius > 0 ? focalDistance : 1) / cosTheta);
-    Point3f pCamera = CameraFromRender(pFocus, ray.time);
-    Point3f pRaster = cameraFromRaster.ApplyInverse(pCamera);
-
-    // Return zero probability for out of bounds points
-    Bounds2f sampleBounds = film.SampleBounds();
-    if (!Inside(Point2f(pRaster.x, pRaster.y), sampleBounds)) {
-        *pdfPos = *pdfDir = 0;
-        return;
-    }
-
-    // Compute lens area  and return perspective camera probabilities
-    Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
-    *pdfPos = 1 / lensArea;
-    *pdfDir = 1 / (A * Pow<3>(cosTheta));
+PBRT_CPU_GPU void PerspectiveCamera::PDF_We(const Ray &ray, Float *pdfPos,
+                                           Float *pdfDir) const {
+    EvaluateRay(ray, nullptr, pdfPos, pdfDir);
 }
 
 PBRT_CPU_GPU pstd::optional<CameraWiSample> PerspectiveCamera::SampleWi(
@@ -592,18 +674,26 @@ PBRT_CPU_GPU pstd::optional<CameraWiSample> PerspectiveCamera::SampleWi(
     // Find incident direction to camera _wi_ at _ref_
     Vector3f wi = lensIntr.p() - ref.p();
     Float dist = Length(wi);
+    if (!(dist > 0) || !IsFinite(dist))
+        return {};
     wi /= dist;
 
     // Compute PDF for importance arriving at _ref_
     Float lensArea = lensRadius != 0 ? (Pi * Sqr(lensRadius)) : 1;
-    Float pdf = Sqr(dist) / (AbsDot(lensIntr.n, wi) * lensArea);
+    Float cosLens = AbsDot(lensIntr.n, wi);
+    if (!(cosLens > 0))
+        return {};
+    Float pdf = Sqr(dist) / (cosLens * lensArea);
+    if (!(pdf > 0) || !IsFinite(pdf))
+        return {};
 
     // Compute importance and return _CameraWiSample_
     Point2f pRaster;
-    SampledSpectrum Wi = We(lensIntr.SpawnRay(-wi), lambda, &pRaster);
+    Float pdfPos, pdfDir;
+    SampledSpectrum Wi(EvaluateRay(lensIntr.SpawnRay(-wi), &pRaster, &pdfPos, &pdfDir));
     if (!Wi)
         return {};
-    return CameraWiSample(Wi, wi, pdf, pRaster, ref, lensIntr);
+    return CameraWiSample(Wi, wi, pdf, pRaster, ref, lensIntr, pdfDir);
 }
 
 // SphericalCamera Method Definitions
@@ -620,6 +710,10 @@ PBRT_CPU_GPU pstd::optional<CameraRay> SphericalCamera::GenerateRay(CameraSample
 
     } else {
         // Compute ray direction using equal area mapping
+        // A wide filter on a tiny film may cross more than one edge.
+        for (int i = 0; i < 2; ++i)
+            if (uv[i] < -1 || uv[i] > 2)
+                uv[i] -= 2 * pstd::floor(uv[i] / 2);
         uv = WrapEqualAreaSquare(uv);
         dir = EqualAreaSquareToSphere(uv);
     }
@@ -627,6 +721,140 @@ PBRT_CPU_GPU pstd::optional<CameraRay> SphericalCamera::GenerateRay(CameraSample
 
     Ray ray(Point3f(0, 0, 0), dir, SampleTime(sample.time), medium);
     return CameraRay{RenderFromCamera(ray)};
+}
+
+// Filters can sample across a seam, giving one direction several valid raster
+// positions. Select one uniformly for a splat, including positions outside
+// the film that fold back into it in GenerateRay.
+static PBRT_CPU_GPU Float SphericalRaster(SphericalCamera::Mapping mapping,
+                                         Point2f p, Point2i res, Bounds2f bounds,
+                                         Float u, Point2f *raster) {
+    Float w = res.x, h = res.y;
+    Float dx = std::max(-bounds.pMin.x, bounds.pMax.x - w);
+    Float dy = std::max(-bounds.pMin.y, bounds.pMax.y - h);
+    if (Inside(p, bounds) && (dx <= 0 || (p.x > dx && p.x < w - dx)) &&
+        (dy <= 0 || (p.y > dy && p.y < h - dy))) {
+        *raster = p;
+        return 1;
+    }
+
+    // The longitude repeats every turn and shifts by half a turn on
+    // reflection across a pole. Equal-area edges reflect both coordinates.
+    Point2f origin[4];
+    origin[0] = p;
+    int n;
+    Float xPeriod, yPeriod = 2 * h;
+    if (mapping == SphericalCamera::EquiRectangular) {
+        origin[1] = Point2f(p.x + w / 2, -p.y);
+        n = 2;
+        xPeriod = w;
+    } else {
+        origin[1] = Point2f(-p.x, h - p.y);
+        origin[2] = Point2f(w - p.x, -p.y);
+        origin[3] = Point2f(p.x + w, p.y + h);
+        n = 4;
+        xPeriod = 2 * w;
+    }
+
+    Float count[4], nx[4], total = 0;
+    for (int i = 0; i < n; ++i) {
+        Point2f &q = origin[i];
+        q.x += xPeriod * pstd::ceil((bounds.pMin.x - q.x) / xPeriod);
+        q.y += yPeriod * pstd::ceil((bounds.pMin.y - q.y) / yPeriod);
+        nx[i] = pstd::floor((bounds.pMax.x - q.x) / xPeriod) + 1;
+        Float ny = pstd::floor((bounds.pMax.y - q.y) / yPeriod) + 1;
+        count[i] = nx[i] * ny;
+        for (int j = 0; j < i; ++j)
+            if (origin[j] == q)
+                count[i] = 0;
+        total += count[i];
+    }
+    if (!(total > 0) || !IsFinite(total))
+        return 0;
+
+    Float index = std::min(pstd::floor(u * total), total - 1);
+    for (int i = 0; i < n; ++i) {
+        if (index < count[i]) {
+            Float y = pstd::floor(index / nx[i]), x = index - y * nx[i];
+            *raster = origin[i] + Vector2f(x * xPeriod, y * yPeriod);
+            return total;
+        }
+        index -= count[i];
+    }
+    return 0;
+}
+
+PBRT_CPU_GPU Float SphericalCamera::EvaluateRay(const Ray &ray, Point2f *pRaster,
+                                               Float sampleU) const {
+    Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+    if (MaxComponentValue(Abs(Vector3f(fromRender(ray.o)))) > CameraOriginTolerance(ray))
+        return 0;
+    Vector3f d = NormalizeInteractionDirection(fromRender(ray.d));
+    if (d == Vector3f(0, 0, 0))
+        return 0;
+    pstd::swap(d.y, d.z);
+    Float x = std::abs(d.x), y = std::abs(d.y);
+    Float hi = std::max(x, y), lo = std::min(x, y);
+    Float sinTheta = hi == 0 ? 0 : hi * std::sqrt(1 + Sqr(lo / hi));
+    Point2f uv;
+    Float pdf;
+    if (mapping == EquiRectangular) {
+        // At a pole the azimuth is undefined and the Jacobian is singular.
+        if (sinTheta == 0)
+            return 0;
+        uv = Point2f(SphericalPhi(d) / (2 * Pi), std::atan2(sinTheta, d.z) / Pi);
+        pdf = 1 / (2 * Sqr(Pi) * sinTheta);
+    } else {
+        // Invert EqualAreaSquareToSphere without the polynomial angle
+        // approximation or cancellation in sqrt(1 - abs(d.z)) near a pole.
+        Float r = std::min<Float>(1, sinTheta / std::sqrt(1 + std::abs(d.z)));
+        Float v = r == 0 ? 0 : r * (2 / Pi) * std::atan2(y, x), u = r - v;
+        if (d.z < 0) {
+            pstd::swap(u, v);
+            u = 1 - u;
+            v = 1 - v;
+        }
+        uv = Point2f((1 + pstd::copysign(u, d.x)) / 2,
+                     (1 + pstd::copysign(v, d.y)) / 2);
+        pdf = Inv4Pi;
+    }
+    // Sum the directional densities of all preimages for MIS. Their
+    // Jacobians coincide, so the raster conditional on direction is uniform.
+    Point2i res = film.FullResolution();
+    Point2f p(uv.x * res.x, uv.y * res.y);
+    Float count = SphericalRaster(mapping, p, res, film.SampleBounds(), sampleU, &p);
+    if (pRaster)
+        *pRaster = p;
+    return count > 0 && IsFinite(pdf * count) ? pdf * count : 0;
+}
+
+PBRT_CPU_GPU SampledSpectrum SphericalCamera::We(const Ray &ray,
+                                                SampledWavelengths &lambda,
+                                                Point2f *pRasterOut) const {
+    return SampledSpectrum(EvaluateRay(ray, pRasterOut));
+}
+
+PBRT_CPU_GPU void SphericalCamera::PDF_We(const Ray &ray, Float *pdfPos,
+                                         Float *pdfDir) const {
+    *pdfDir = EvaluateRay(ray, nullptr);
+    *pdfPos = *pdfDir > 0 ? 1 : 0;
+}
+
+PBRT_CPU_GPU pstd::optional<CameraWiSample> SphericalCamera::SampleWi(
+    const Interaction &ref, Point2f u, SampledWavelengths &lambda) const {
+    Point3f pLens = RenderFromCamera(Point3f(0, 0, 0), ref.time);
+    Vector3f wi = pLens - ref.p();
+    Float dist2 = LengthSquared(wi);
+    if (!(dist2 > 0) || !IsFinite(dist2))
+        return {};
+    wi /= std::sqrt(dist2);
+    // A point sensor has no preferred direction or obliquity factor.
+    Interaction lens(pLens, Normal3f(-wi), ref.time, medium);
+    Point2f raster;
+    Float Wi = EvaluateRay(lens.SpawnRay(-wi), &raster, u.x);
+    if (!(Wi > 0))
+        return {};
+    return CameraWiSample(SampledSpectrum(Wi), wi, dist2, raster, ref, lens, Wi);
 }
 
 SphericalCamera *SphericalCamera::Create(const ParameterDictionary &parameters,
@@ -730,8 +958,38 @@ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
             {curvatureRadius, thickness, eta, apertureDiameter / 2});
     }
 
+    // Exit-pupil bounds rotate with film position but a mask stays fixed.
+    // Bound the full bilinear support of every nonzero texel under rotation.
+    if (this->apertureImage) {
+        Point2i res = this->apertureImage.Resolution();
+        Float maxR2 = 0;
+        for (int y = 0; y < res.y; ++y)
+            for (int x = 0; x < res.x; ++x) {
+                if (this->apertureImage.GetChannel({x, y}, 0) == 0)
+                    continue;
+                Float dx = (std::abs(2 * x + 1 - res.x) + 2) / Float(res.x);
+                Float dy = (std::abs(2 * y + 1 - res.y) + 2) / Float(res.y);
+                maxR2 = std::max(maxR2, Sqr(dx) + Sqr(dy));
+            }
+        maskRadius = NextFloatUp(std::sqrt(maxR2));
+    }
+
     // Compute lens--film distance for given focus distance
     elementInterfaces.back().thickness = FocusThickLens(focusDistance);
+
+    front.z = LensFrontZ();
+    front.radius = elementInterfaces.front().curvatureRadius;
+    front.aperture = elementInterfaces.front().apertureRadius;
+    if (front.radius == 0) {
+        front.aperture *= maskRadius;
+        front.height = 0;
+        front.area = Pi * Sqr(front.aperture);
+    } else {
+        Float r = std::abs(front.radius);
+        Float a = front.aperture = std::min(r, front.aperture);
+        front.height = Sqr(a) / (r + SafeSqrt((r - a) * (r + a)));
+        front.area = 2 * Pi * r * front.height;
+    }
 
     // Compute exit pupil bounds at sampled points on the film
     int nSamples = 64;
@@ -746,7 +1004,15 @@ RealisticCamera::RealisticCamera(CameraBaseParameters baseParameters,
     FindMinimumDifferentials(this);
 }
 
-PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray *rOut) const {
+PBRT_CPU_GPU Float RealisticCamera::StopTransmission(Point3f p, Float radius) const {
+    if (!(radius > 0) || Sqr(p.x) + Sqr(p.y) > Sqr(maskRadius * radius))
+        return 0;
+    Point2f uv((p.x / radius + 1) / 2, (p.y / radius + 1) / 2);
+    return apertureImage.BilerpChannel(uv, 0, WrapMode::Black);
+}
+
+PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray *rOut,
+                                                        bool boundPupil) const {
     Float elementZ = 0, weight = 1;
     // Transform _rCamera_ from camera to lens system space
     Ray rLens(Point3f(rCamera.o.x, rCamera.o.y, -rCamera.o.z),
@@ -777,17 +1043,15 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromFilm(const Ray &rCamera, Ray 
 
         // Test intersection point against element aperture
         Point3f pHit = rLens(t);
-        if (isStop && apertureImage) {
-            // Check intersection point against _apertureImage_
-            Point2f uv((pHit.x / element.apertureRadius + 1) / 2,
-                       (pHit.y / element.apertureRadius + 1) / 2);
-            weight = apertureImage.BilerpChannel(uv, 0, WrapMode::Black);
+        if (isStop && apertureImage && !boundPupil) {
+            weight *= StopTransmission(pHit, element.apertureRadius);
             if (weight == 0)
                 return 0;
-
         } else {
-            // Check intersection point against spherical aperture
-            if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(element.apertureRadius))
+            Float radius = element.apertureRadius;
+            if (isStop && boundPupil)
+                radius *= maskRadius;
+            if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(radius))
                 return 0;
         }
         rLens.o = pHit;
@@ -864,6 +1128,8 @@ Bounds2f RealisticCamera::BoundExitPupil(Float filmX0, Float filmX1) const {
     const int nSamples = 1024 * 1024;
     // Compute bounding box of projection of rear element on sampling plane
     Float rearRadius = RearElementRadius();
+    if (elementInterfaces.back().curvatureRadius == 0)
+        rearRadius *= std::max<Float>(1, maskRadius);
     Bounds2f projRearBounds(Point2f(-1.5f * rearRadius, -1.5f * rearRadius),
                             Point2f(1.5f * rearRadius, 1.5f * rearRadius));
 
@@ -877,7 +1143,7 @@ Bounds2f RealisticCamera::BoundExitPupil(Float filmX0, Float filmX1) const {
 
         // Expand pupil bounds if ray makes it through the lens system
         if (!Inside(Point2f(pRear.x, pRear.y), pupilBounds) &&
-            TraceLensesFromFilm(Ray(pFilm, pRear - pFilm), nullptr))
+            TraceLensesFromFilm(Ray(pFilm, pRear - pFilm), nullptr, true))
             pupilBounds = Union(pupilBounds, Point2f(pRear.x, pRear.y));
     }
 
@@ -894,13 +1160,33 @@ Bounds2f RealisticCamera::BoundExitPupil(Float filmX0, Float filmX1) const {
     return pupilBounds;
 }
 
+PBRT_CPU_GPU Bounds2f RealisticCamera::ExitPupilBounds(Float rFilm) const {
+    int n = exitPupilBounds.size();
+    Float index = std::min<Float>(n, rFilm / (film.Diagonal() / 2) * n);
+    int i = std::min(n - 1, int(index));
+    Bounds2f bounds = exitPupilBounds[i];
+
+    // A reverse trace can land on either side of a radial bin boundary,
+    // including at pixel centers. Blend just the outer 1/16 of each bin
+    // toward the union at the boundary. Never shrink the sampled support.
+    constexpr Float width = Float(1) / 16;
+    Float f = index - i;
+    if (f >= width && f <= 1 - width)
+        return bounds;
+    int j = f < width ? i - 1 : i + 1;
+    if (j < 0 || j >= n || bounds.IsDegenerate() || exitPupilBounds[j].IsDegenerate())
+        return bounds;
+    Bounds2f both = Union(bounds, exitPupilBounds[j]);
+    Float t = SmoothStep(std::min(f, 1 - f), 0, width);
+    return Union(bounds, Bounds2f(Lerp(t, both.pMin, bounds.pMin),
+                                  Lerp(t, both.pMax, bounds.pMax)));
+}
+
 PBRT_CPU_GPU pstd::optional<ExitPupilSample> RealisticCamera::SampleExitPupil(Point2f pFilm,
                                                                  Point2f uLens) const {
     // Find exit pupil bound for sample distance from film center
     Float rFilm = std::sqrt(Sqr(pFilm.x) + Sqr(pFilm.y));
-    int rIndex = rFilm / (film.Diagonal() / 2) * exitPupilBounds.size();
-    rIndex = std::min<int>(exitPupilBounds.size() - 1, rIndex);
-    Bounds2f pupilBounds = exitPupilBounds[rIndex];
+    Bounds2f pupilBounds = ExitPupilBounds(rFilm);
     if (pupilBounds.IsDegenerate())
         return {};
 
@@ -935,6 +1221,12 @@ PBRT_CPU_GPU pstd::optional<CameraRay> RealisticCamera::GenerateRay(CameraSample
     if (weight == 0)
         return {};
 
+    // Preserve the density of an accepted ray before transforming it.
+    // The round trip through render space can clip a ray at a stop edge.
+    Float cosTheta = Normalize(rFilm.d).z;
+    Float cosScene = Dot(front.Normal(ray.o), Normalize(ray.d));
+    Float pdfDir = DirectionPDF(cosScene, cosTheta, eps->pdf);
+
     // Finish initialization of _RealisticCamera_ ray
     ray.time = SampleTime(sample.time);
     ray.medium = medium;
@@ -942,10 +1234,8 @@ PBRT_CPU_GPU pstd::optional<CameraRay> RealisticCamera::GenerateRay(CameraSample
     ray.d = Normalize(ray.d);
 
     // Compute weighting for _RealisticCamera_ ray
-    Float cosTheta = Normalize(rFilm.d).z;
     weight *= Pow<4>(cosTheta) / (eps->pdf * Sqr(LensRearZ()));
-
-    return CameraRay{ray, SampledSpectrum(weight)};
+    return CameraRay{ray, SampledSpectrum(weight), pdfDir};
 }
 
 STAT_PERCENT("Camera/Rays vignetted by lens system", vignettedRays, totalRays);
@@ -956,18 +1246,170 @@ std::string RealisticCamera::LensElementInterface::ToString() const {
                         curvatureRadius, thickness, eta, apertureRadius);
 }
 
-PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray *rOut) const {
-    Float elementZ = -LensFrontZ();
-    // Transform _rCamera_ from camera to lens system space
-    const Transform LensFromCamera = Scale(1, 1, -1);
-    Ray rLens = LensFromCamera(rCamera);
+// Sample the actual front surface. A flat disk in the tangent plane does
+// not have the same projected area as a curved element at oblique angles.
+PBRT_CPU_GPU Point3f RealisticCamera::FrontElement::Sample(Point2f u) const {
+    Point2f d = SampleUniformDiskConcentric(u);
+    if (radius == 0)
+        return Point3f(aperture * d.x, aperture * d.y, z);
+
+    // Area on a spherical cap is uniform in height.
+    Float s = height * (Sqr(d.x) + Sqr(d.y));
+    Float scale = SafeSqrt(height * (2 * std::abs(radius) - s));
+    return Point3f(d.x * scale, d.y * scale, z - pstd::copysign(s, radius));
+}
+
+PBRT_CPU_GPU Normal3f RealisticCamera::FrontElement::Normal(Point3f p) const {
+    if (radius == 0)
+        return Normal3f(0, 0, 1);
+    return Normalize(Normal3f(p.x / radius, p.y / radius, 1 + (p.z - z) / radius));
+}
+
+PBRT_CPU_GPU Float RealisticCamera::EvaluateRay(const Ray &ray, Point2f *pRaster,
+                                                Float *pdfPos, Float *pdfDir) const {
+    *pdfPos = *pdfDir = 0;
+    if (!(front.area > 0))
+        return 0;
+    Transform fromRender = cameraTransform.CameraFromRender(ray.time);
+    Point3f p = fromRender(ray.o);
+    Vector3f w = NormalizeInteractionDirection(fromRender(ray.d));
+
+    // A generated ray starts on the first element, up to the offset applied
+    // by the camera transform. Do not intersect that element a second time.
+    Float tolerance = CameraOriginTolerance(ray);
+    if (Sqr(p.x) + Sqr(p.y) > Sqr(front.aperture + tolerance))
+        return 0;
+    if (front.radius == 0) {
+        if (std::abs(p.z - front.z) > tolerance)
+            return 0;
+        p.z = front.z;
+    } else {
+        Float r = std::abs(front.radius);
+        Vector3f op(p.x, p.y, (p.z - front.z) + front.radius);
+        Float length = Length(op);
+        if (!(length > 0) || std::abs(length - r) > tolerance ||
+            op.z * front.radius < 0)
+            return 0;
+        p += op * ((r - length) / length);
+    }
+    return EvaluateFrontRay(p, w, ray.time, pRaster, pdfPos, pdfDir);
+}
+
+PBRT_CPU_GPU Float RealisticCamera::EvaluateFrontRay(
+    Point3f p, Vector3f w, Float time, Point2f *pRaster, Float *pdfPos, Float *pdfDir) const {
+    Normal3f n = front.Normal(p);
+    Float cosScene = Dot(n, w);
+    if (!(cosScene > 0))
+        return 0;
+
+    Ray rear;
+    Float transmission = TraceLensesFromScene(Ray(p, -w, time), &rear, &n);
+    if (!(transmission > 0) || !(rear.d.z < 0))
+        return 0;
+    Float tFilm = -rear.o.z / rear.d.z;
+    if (!(tFilm > 0) || !IsFinite(tFilm))
+        return 0;
+    Point3f pf = rear(tFilm);
+    Vector2f uv = physicalExtent.Offset(Point2f(-pf.x, pf.y));
+    Point2i res = film.FullResolution();
+    Point2f raster(uv.x * res.x, uv.y * res.y);
+    if (pRaster)
+        *pRaster = raster;
+    if (!Inside(raster, film.SampleBounds()))
+        return 0;
+
+    // Invert the rotation used by SampleExitPupil before testing support.
+    Float rFilm = std::sqrt(Sqr(pf.x) + Sqr(pf.y));
+    Bounds2f pupil = ExitPupilBounds(rFilm);
+    if (pupil.IsDegenerate())
+        return 0;
+    Point3f pr = rear((LensRearZ() - rear.o.z) / rear.d.z);
+    Float c = (rFilm == 0) ? 1 : pf.x / rFilm;
+    Float s = (rFilm == 0) ? 0 : pf.y / rFilm;
+    if (!Inside(Point2f(c * pr.x + s * pr.y, -s * pr.x + c * pr.y), pupil))
+        return 0;
+
+    Float dir = DirectionPDF(cosScene, -Normalize(rear.d).z, 1 / pupil.Area());
+    if (!(dir > 0) || !IsFinite(dir))
+        return 0;
+    *pdfPos = 1 / front.area;
+    *pdfDir = dir;
+    return transmission / physicalExtent.Area();
+}
+
+PBRT_CPU_GPU Float RealisticCamera::DirectionPDF(Float cosScene, Float cosFilm,
+                                                 Float pupilPDF) const {
+    // The film-to-pupil area measure converts to solid angle with
+    // cos^3(thetaFilm) / LensRearZ^2. Conservation of etendue in air adds
+    // cosScene / cosFilm. Factor the joint PDF using the area density
+    // chosen by SampleWi so that BDPT compares the same path measures.
+    Float joint = Sqr(LensRearZ()) * cosScene * pupilPDF /
+                  (physicalExtent.Area() * Pow<4>(cosFilm));
+    return joint * front.area;
+}
+
+PBRT_CPU_GPU SampledSpectrum RealisticCamera::We(const Ray &ray,
+                                                SampledWavelengths &lambda,
+                                                Point2f *pRasterOut) const {
+    Float pdfPos, pdfDir;
+    return SampledSpectrum(EvaluateRay(ray, pRasterOut, &pdfPos, &pdfDir));
+}
+
+PBRT_CPU_GPU void RealisticCamera::PDF_We(const Ray &ray, Float *pdfPos,
+                                         Float *pdfDir) const {
+    EvaluateRay(ray, nullptr, pdfPos, pdfDir);
+}
+
+PBRT_CPU_GPU pstd::optional<CameraWiSample> RealisticCamera::SampleWi(
+    const Interaction &ref, Point2f u, SampledWavelengths &lambda) const {
+    if (!(front.area > 0))
+        return {};
+    Point3f p = front.Sample(u);
+    Point3f pRender = RenderFromCamera(p, ref.time);
+    Normal3f n = Normalize(RenderFromCamera(front.Normal(p), ref.time));
+    Vector3f wi = pRender - ref.p();
+    Float dist2 = LengthSquared(wi);
+    if (!(dist2 > 0) || !IsFinite(dist2))
+        return {};
+    wi /= std::sqrt(dist2);
+    Float cosScene = Dot(n, -wi);
+    if (!(cosScene > 0))
+        return {};
+    Float pdf = dist2 / (front.area * cosScene);
+    if (!(pdf > 0) || !IsFinite(pdf))
+        return {};
+
+    Interaction lens(pRender, n, ref.time, medium);
+    Point2f raster;
+    // Keep the original cap sample in camera space. Transforming it back
+    // from render space can move a valid point outside a thin mask edge.
+    Vector3f w = NormalizeInteractionDirection(CameraFromRender(-wi, ref.time));
+    Float pdfPos, pdfDir;
+    SampledSpectrum Wi(EvaluateFrontRay(p, w, ref.time, &raster, &pdfPos, &pdfDir));
+    if (!Wi)
+        return {};
+    return CameraWiSample(Wi, wi, pdf, raster, ref, lens, pdfDir);
+}
+
+PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(
+    const Ray &rCamera, Ray *rOut, const Normal3f *frontNormal) const {
+    Float elementZ = -LensFrontZ(), weight = 1;
+    // Focusing starts outside the lens. Reverse sampling starts on the
+    // exact front surface and uses its known normal, even at grazing angles.
+    Ray rLens = frontNormal
+                    ? Ray(Point3f(rCamera.o.x, rCamera.o.y, -rCamera.o.z),
+                          Vector3f(rCamera.d.x, rCamera.d.y, -rCamera.d.z), rCamera.time)
+                    : Scale(1, 1, -1)(rCamera);
     for (size_t i = 0; i < elementInterfaces.size(); ++i) {
         const LensElementInterface &element = elementInterfaces[i];
         // Compute intersection of ray with lens element
         Float t;
         Normal3f n;
         bool isStop = (element.curvatureRadius == 0);
-        if (isStop) {
+        if (i == 0 && frontNormal) {
+            t = 0;
+            n = Normal3f(frontNormal->x, frontNormal->y, -frontNormal->z);
+        } else if (isStop) {
             t = (elementZ - rLens.o.z) / rLens.d.z;
             if (t < 0)
                 return 0;
@@ -978,11 +1420,12 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray
                 return 0;
         }
 
-        // Test intersection point against element aperture
-        // Don't worry about the aperture image here.
         Point3f pHit = rLens(t);
-        Float r2 = pHit.x * pHit.x + pHit.y * pHit.y;
-        if (r2 > element.apertureRadius * element.apertureRadius)
+        if (isStop && apertureImage && frontNormal) {
+            weight *= StopTransmission(pHit, element.apertureRadius);
+            if (weight == 0)
+                return 0;
+        } else if (Sqr(pHit.x) + Sqr(pHit.y) > Sqr(element.apertureRadius))
             return 0;
         rLens.o = pHit;
 
@@ -1003,7 +1446,7 @@ PBRT_CPU_GPU Float RealisticCamera::TraceLensesFromScene(const Ray &rCamera, Ray
     if (rOut)
         *rOut = Ray(Point3f(rLens.o.x, rLens.o.y, -rLens.o.z),
                     Vector3f(rLens.d.x, rLens.d.y, -rLens.d.z), rLens.time);
-    return 1;
+    return weight;
 }
 
 void RealisticCamera::DrawLensSystem() const {

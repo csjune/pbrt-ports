@@ -501,6 +501,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
         this->ns = SOA<Normal3f>(n, alloc);
         this->dpdus = SOA<Vector3f>(n, alloc);
         this->uv = SOA<Point2f>(n, alloc);
+        this->time = alloc.allocate_object<Float>(n);
         this->depth = alloc.allocate_object<int>(n);
         this->mediumInterface = SOA<MediumInterface>(n, alloc);
         this->etaScale = alloc.allocate_object<Float>(n);
@@ -518,6 +519,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
         this->ns = s.ns;
         this->dpdus = s.dpdus;
         this->uv = s.uv;
+        this->time = s.time;
         this->depth = s.depth;
         this->mediumInterface = s.mediumInterface;
         this->etaScale = s.etaScale;
@@ -538,6 +540,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
             r.ns = soa->ns[i];
             r.dpdus = soa->dpdus[i];
             r.uv = soa->uv[i];
+            r.time = soa->time[i];
             r.depth = soa->depth[i];
             r.mediumInterface = soa->mediumInterface[i];
             r.etaScale = soa->etaScale[i];
@@ -556,6 +559,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
             soa->ns[i] = a.ns;
             soa->dpdus[i] = a.dpdus;
             soa->uv[i] = a.uv;
+            soa->time[i] = a.time;
             soa->depth[i] = a.depth;
             soa->mediumInterface[i] = a.mediumInterface;
             soa->etaScale[i] = a.etaScale;
@@ -585,6 +589,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
         r.ns = this->ns[i];
         r.dpdus = this->dpdus[i];
         r.uv = this->uv[i];
+        r.time = this->time[i];
         r.depth = this->depth[i];
         r.mediumInterface = this->mediumInterface[i];
         r.etaScale = this->etaScale[i];
@@ -603,6 +608,7 @@ template <> struct SOA<GetBSSRDFAndProbeRayWorkItem> {
     SOA<Normal3f> ns;
     SOA<Vector3f> dpdus;
     SOA<Point2f> uv;
+    Float * PBRT_RESTRICT time;
     int * PBRT_RESTRICT depth;
     SOA<MediumInterface> mediumInterface;
     Float * PBRT_RESTRICT etaScale;
@@ -614,6 +620,7 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
     SOA(int n, Allocator alloc) : nAlloc(n) {
         this->p0 = SOA<Point3f>(n, alloc);
         this->p1 = SOA<Point3f>(n, alloc);
+        this->time = alloc.allocate_object<Float>(n);
         this->depth = alloc.allocate_object<int>(n);
         this->material = alloc.allocate_object<Material>(n);
         this->bssrdf = SOA<TabulatedBSSRDF>(n, alloc);
@@ -624,13 +631,13 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
         this->etaScale = alloc.allocate_object<Float>(n);
         this->pixelIndex = alloc.allocate_object<int>(n);
         this->reservoirPDF = alloc.allocate_object<Float>(n);
-        this->uLight = alloc.allocate_object<Float>(n);
         this->ssi = SOA<SubsurfaceInteraction>(n, alloc);
     }
     SOA &operator=(const SOA& s) {
         nAlloc = s.nAlloc;
         this->p0 = s.p0;
         this->p1 = s.p1;
+        this->time = s.time;
         this->depth = s.depth;
         this->material = s.material;
         this->bssrdf = s.bssrdf;
@@ -641,7 +648,6 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
         this->etaScale = s.etaScale;
         this->pixelIndex = s.pixelIndex;
         this->reservoirPDF = s.reservoirPDF;
-        this->uLight = s.uLight;
         this->ssi = s.ssi;
         return *this;
     }
@@ -651,6 +657,7 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
             SubsurfaceScatterWorkItem r;
             r.p0 = soa->p0[i];
             r.p1 = soa->p1[i];
+            r.time = soa->time[i];
             r.depth = soa->depth[i];
             r.material = soa->material[i];
             r.bssrdf = soa->bssrdf[i];
@@ -661,7 +668,6 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
             r.etaScale = soa->etaScale[i];
             r.pixelIndex = soa->pixelIndex[i];
             r.reservoirPDF = soa->reservoirPDF[i];
-            r.uLight = soa->uLight[i];
             r.ssi = soa->ssi[i];
             return r;
         }
@@ -669,6 +675,7 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
         void operator=(const SubsurfaceScatterWorkItem &a) {
             soa->p0[i] = a.p0;
             soa->p1[i] = a.p1;
+            soa->time[i] = a.time;
             soa->depth[i] = a.depth;
             soa->material[i] = a.material;
             soa->bssrdf[i] = a.bssrdf;
@@ -679,7 +686,6 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
             soa->etaScale[i] = a.etaScale;
             soa->pixelIndex[i] = a.pixelIndex;
             soa->reservoirPDF[i] = a.reservoirPDF;
-            soa->uLight[i] = a.uLight;
             soa->ssi[i] = a.ssi;
         }
 
@@ -698,6 +704,7 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
         SubsurfaceScatterWorkItem r;
         r.p0 = this->p0[i];
         r.p1 = this->p1[i];
+        r.time = this->time[i];
         r.depth = this->depth[i];
         r.material = this->material[i];
         r.bssrdf = this->bssrdf[i];
@@ -708,7 +715,6 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
         r.etaScale = this->etaScale[i];
         r.pixelIndex = this->pixelIndex[i];
         r.reservoirPDF = this->reservoirPDF[i];
-        r.uLight = this->uLight[i];
         r.ssi = this->ssi[i];
         return r;
     }
@@ -716,6 +722,7 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
     int nAlloc;
     SOA<Point3f> p0;
     SOA<Point3f> p1;
+    Float * PBRT_RESTRICT time;
     int * PBRT_RESTRICT depth;
     Material * PBRT_RESTRICT material;
     SOA<TabulatedBSSRDF> bssrdf;
@@ -726,7 +733,6 @@ template <> struct SOA<SubsurfaceScatterWorkItem> {
     Float * PBRT_RESTRICT etaScale;
     int * PBRT_RESTRICT pixelIndex;
     Float * PBRT_RESTRICT reservoirPDF;
-    Float * PBRT_RESTRICT uLight;
     SOA<SubsurfaceInteraction> ssi;
 };
 

@@ -114,6 +114,40 @@ TEST(BSDF, HairResidualLobe) {
     EXPECT_EQ(combinedPDF, hair.PDF(wo, sample->wi, mode, flags));
 }
 
+TEST(BSDF, LinearByteNormalMap) {
+    // A coated material seeds its random walk with the resulting local direction.
+    // Reconstruct the tangent frame from the individual linear codes in Float.
+    pstd::vector<uint8_t> bytes = {99, 121, 241, 143, 81, 216,
+                                   107, 94, 182, 111, 176, 252};
+    Image image(bytes, {2, 2}, {"R", "G", "B"}, ColorEncoding::Linear);
+    NormalBumpEvalContext ctx;
+    ctx.shading.n = Normal3f(0, 0, 1);
+    ctx.shading.dpdu = Vector3f(1, 0, 0);
+    ctx.shading.dpdv = Vector3f(0, 1, 0);
+    for (Point2f uv : {Point2f(.25f, .75f), Point2f(-.127f, 1.107f)}) {
+        ctx.uv = uv;
+        Point2f p(uv.x, 1 - uv.y);
+        Float x = 2 * p.x - .5f, y = 2 * p.y - .5f;
+        int xi = pstd::floor(x), yi = pstd::floor(y);
+        Float dx = x - xi, dy = y - yi;
+        auto sample = [&](int c) {
+            auto value = [&](int i, int j) {
+                return Float(bytes[3 * ((i & 1) + 2 * (j & 1)) + c]) / 255;
+            };
+            Float v = (1 - dx) * (1 - dy) * value(xi, yi) +
+                      dx * (1 - dy) * value(xi + 1, yi) +
+                      (1 - dx) * dy * value(xi, yi + 1) + dx * dy * value(xi + 1, yi + 1);
+            return 2 * v - 1;
+        };
+        Vector3f n = Normalize(Vector3f(sample(0), sample(1), sample(2)));
+        Vector3f expected = Normalize(GramSchmidt(ctx.shading.dpdu, n));
+        Vector3f u, v;
+        NormalMap(image, ctx, &u, &v);
+        EXPECT_EQ(expected, u);
+        EXPECT_EQ(Normalize(Cross(n, expected)), v);
+    }
+}
+
 TEST(BSDF, NormalMapRepeat) {
     // Reference CPU NormalMap. A single ULP can change a coated material's seed.
     pstd::vector<float> rgb = {.31f, .41f, .97f, .57f, .29f, .81f,

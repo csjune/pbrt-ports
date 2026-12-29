@@ -86,6 +86,31 @@ TEST(Spectrum, XYZ) {
     }
 }
 
+TEST(Spectrum, SampledXYZAndLuminance) {
+    // The luminance used for MLT acceptance must follow the same arithmetic
+    // as the film, including a zero PDF after secondary wavelengths terminate.
+    const SampledSpectrum s({.011f, .337f, 1.4f, .072f});
+    for (Float u : {.109f, .35f, .819f}) {
+        SampledWavelengths lambda = SampledWavelengths::SampleVisible(u);
+        for (bool terminate : {false, true}) {
+            if (terminate)
+                lambda.TerminateSecondary();
+            auto channel = [&](const DenselySampledSpectrum &curve) {
+                Float sum = 0;
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                    if (Float pdf = lambda.PDF()[i])
+                        sum += curve(lambda[i]) * s[i] / pdf;
+                return sum / NSpectrumSamples / CIE_Y_integral;
+            };
+            XYZ xyz = s.ToXYZ(lambda);
+            EXPECT_EQ(channel(Spectra::X()), xyz.X);
+            EXPECT_EQ(channel(Spectra::Y()), xyz.Y);
+            EXPECT_EQ(channel(Spectra::Z()), xyz.Z);
+            EXPECT_EQ(xyz.Y, s.y(lambda));
+        }
+    }
+}
+
 TEST(Spectrum, MaxValue) {
     EXPECT_EQ(2.5, ConstantSpectrum(2.5).MaxValue());
 
@@ -102,28 +127,20 @@ TEST(Spectrum, MaxValue) {
     EXPECT_GT(DenselySampledSpectrum(&bb).MaxValue(), .9999);
     EXPECT_LT(DenselySampledSpectrum(&bb).MaxValue(), 1.0001);
 
-    // Peak normalization at lambdaMax must equal 1.0 (both scalar and SIMD Sample())
-    const Float lamMaxNm = Float(2.8977721e6) / Float(5000);
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_NEAR(bb(lamMaxNm), 1.0, 1e-12);
-    EXPECT_NEAR(bb.Sample(SampledWavelengths::SampleUniform(Float(0.5)))[0],
-                bb(SampledWavelengths::SampleUniform(Float(0.5))[0]), 1e-12);
-#else
-    EXPECT_NEAR(bb(lamMaxNm), 1.f, 1e-6f);
-    SampledWavelengths peakWl = SampledWavelengths::SampleUniform(0.5f);
-    EXPECT_NEAR(bb.Sample(peakWl)[0], bb(peakWl[0]), 2e-6f);
-    // Construct a SampledWavelengths with lambda[0] == lamMaxNm
+    // v4 specifies Wien's constant as a float in meters even in FP64.
+    // Converting to nanometers before the division gives a different peak.
+    const Float lamMaxNm = (2.8977721e-3f / Float(5000)) * 1e9f;
+    EXPECT_EQ(bb(lamMaxNm), Float(1));
     for (int j = 0; j < 20; ++j) {
         SampledWavelengths wl = SampledWavelengths::SampleUniform((j + 0.5f) / 20.f);
         SampledSpectrum s = bb.Sample(wl);
         SampledSpectrum sStatic = BlackbodySpectrum::Sample(Float(5000), wl);
         for (int k = 0; k < NSpectrumSamples; ++k) {
-            EXPECT_NEAR(s[k], bb(wl[k]), 2e-6f);
+            EXPECT_EQ(s[k], bb(wl[k]));
             EXPECT_EQ(sStatic[k], s[k]);
         }
     }
-    EXPECT_EQ(BlackbodySpectrum::Sample(Float(0), peakWl)[0], 0.f);
-#endif
+    EXPECT_EQ(BlackbodySpectrum::Sample(0, SampledWavelengths::SampleUniform(0.5f))[0], 0);
 
     RNG rng;
     for (int i = 0; i < 20; ++i) {

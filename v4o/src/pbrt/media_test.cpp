@@ -179,6 +179,147 @@ TEST(Majorant, DiskEqualAreaAndNanoVDBParity) {
 }
 #endif
 
+TEST(NanoVDBMedium, TranslatedDensityAndTemperature) {
+    // In FP64 even the map translation is between consecutive floats.
+    const Float offset = sizeof(Float) == 8 ? Float(100000004.) : Float(4);
+    auto grid = [&](const char *name, float scale) {
+        nanovdb::GridBuilder<float> builder(0.f);
+        builder.setGridClass(nanovdb::GridClass::FogVolume);
+        auto edit = builder.getAccessor();
+        for (int z = 0; z < 6; ++z)
+            for (int y = 0; y < 6; ++y)
+                for (int x = 0; x < 10; ++x)
+                    edit.setValue(nanovdb::Coord(x, y, z), scale * (1 + x));
+        return builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+            .5, nanovdb::Vec3d(offset, 0, 0), name);
+    };
+    ConstantSpectrum one(1);
+    NanoVDBMedium volume(Transform(), &one, &one, 1, 0, grid("density", 1),
+                         grid("temperature", 2), 1, 0, 512, Allocator());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    auto check = [&](Point3f p, const MediumProperties &mp) {
+        Float d = 1 + 2 * (p.x - offset);
+        EXPECT_EQ(mp.sigma_a, SampledSpectrum(d));
+        EXPECT_EQ(mp.sigma_s, SampledSpectrum(d));
+        EXPECT_EQ(mp.Le, BlackbodySpectrum(1024 * d).Sample(lambda));
+    };
+    // Interior, sub-float interpolation weights, then a cell spanning two leaves.
+    Float x0 = offset + 1.125f;
+    for (Float x : {x0, NextFloatUp(x0), offset + 1.375f, offset + 3.625f}) {
+        Point3f p(x, 1, 1);
+        check(p, volume.SamplePoint(p, lambda));
+        Ray ray(p, Vector3f(0, 1, 0), 0, &volume);
+        RNG rng(1, 2);
+        bool sampled = false;
+        SampleT_maj(ray, 1, .001f, rng, lambda,
+                    [&](Point3f q, MediumProperties mp, SampledSpectrum maj,
+                        SampledSpectrum) {
+                        check(q, mp);
+                        EXPECT_GE(maj[0], mp.sigma_a[0] + mp.sigma_s[0]);
+                        sampled = true;
+                        return false;
+                    });
+        EXPECT_TRUE(sampled);
+    }
+}
+
+TEST(NanoVDBMedium, TrilinearPrecisionAtLeafBoundaries) {
+    // Differences across adjacent z samples require promotion before
+    // subtracting the two float voxels in a double-precision build.
+    auto value = [](int x, int y, int z) -> Float {
+        if (x < 0 || y < 0 || z < 0)
+            return 0;
+        return z & 1 ? (1 + x * .25f + y * .125f) : 0x1p-26f;
+    };
+    nanovdb::GridBuilder<float> builder(0.f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto edit = builder.getAccessor();
+    for (int z = 0; z < 10; ++z)
+        for (int y = 0; y < 10; ++y)
+            for (int x = 0; x < 10; ++x)
+                edit.setValue(nanovdb::Coord(x, y, z), float(value(x, y, z)));
+    auto grid = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        1, nanovdb::Vec3d(0, 0, 0), "density");
+    ConstantSpectrum one(1);
+    NanoVDBMedium volume(Transform(), &one, &one, 1, 0, std::move(grid), {}, 0, 0, 1,
+                         Allocator());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    // Interior, every face, every edge and the corner, including background.
+    for (int edge : {-1, 7})
+        for (int mask = 0; mask < 8; ++mask) {
+            int x = (mask & 1) ? edge : 2;
+            int y = (mask & 2) ? edge : 3;
+            int z = (mask & 4) ? edge : 4;
+            Point3f p(x + Float(.3187), y + Float(.4639), z + Float(.6191));
+            auto blend = [](Float a, Float b, Float w) { return a + w * (b - a); };
+            auto Z = [&](int i, int j) {
+                return blend(value(i, j, z), value(i, j, z + 1), p.z - z);
+            };
+            auto Y = [&](int i) { return blend(Z(i, y), Z(i, y + 1), p.y - y); };
+            Float expected = blend(Y(x), Y(x + 1), p.x - x);
+            EXPECT_EQ(expected, volume.SamplePoint(p, lambda).sigma_a[0]);
+        }
+}
+
+TEST(NanoVDBMedium, SignedVoxelLimits) {
+    constexpr int lo = std::numeric_limits<int32_t>::min();
+    constexpr int hi = std::numeric_limits<int32_t>::max();
+    for (int axis = 0; axis < 3; ++axis) {
+        nanovdb::Vec3<Float> p(0, 0, 0);
+        p[axis] = Float(lo);
+        EXPECT_TRUE(detail::ValidNanoVDBStencil(p));
+        p[axis] = NextFloatDown(Float(lo));
+        EXPECT_FALSE(detail::ValidNanoVDBStencil(p));
+        p[axis] = Float(hi);
+        EXPECT_FALSE(detail::ValidNanoVDBStencil(p));
+        p[axis] = NextFloatDown(Float(hi));
+        EXPECT_TRUE(detail::ValidNanoVDBStencil(p));
+        p[axis] = std::numeric_limits<Float>::quiet_NaN();
+        EXPECT_FALSE(detail::ValidNanoVDBStencil(p));
+    }
+
+    for (int first : {lo, hi - 7}) {
+        nanovdb::GridBuilder<float> builder(.125f);
+        builder.setGridClass(nanovdb::GridClass::FogVolume);
+        auto edit = builder.getAccessor();
+        edit.setValue(nanovdb::Coord(first, 0, 0), 3.f);
+        auto handle = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+            1, nanovdb::Vec3d(-double(first), 0, 0), "density");
+
+        // Add the last voxel after building. GridBuilder tries to form
+        // the exclusive end as a signed Coord, which cannot hold INT_MAX + 1.
+        auto *grid = handle.grid<float>();
+        auto *leaf = grid->tree().getFirstNode<0>();
+        leaf->setValue(nanovdb::Coord(first + 7, 0, 0), 3.f);
+        leaf->updateBBox();
+        grid->tree().root().data()->mBBox.max()[0] = first + 7;
+        grid->data()->mWorldBBox.max()[0] = 8;
+
+        ConstantSpectrum one(1);
+        NanoVDBMedium volume(Transform(), &one, &one, 1, 0, std::move(handle), {}, 0,
+                             0, 1, Allocator());
+        auto lambda = SampledWavelengths::SampleVisible(.5f);
+        auto density = [&](Float x) {
+            return volume.SamplePoint(Point3f(x, 0, 0), lambda).sigma_a[0];
+        };
+        if (first == lo || sizeof(Float) == 8)
+            EXPECT_EQ(density(0), 3);
+        EXPECT_EQ(density(0x1p40f), .125f);
+        EXPECT_EQ(density(-0x1p40f), .125f);
+        if (sizeof(Float) == 8) {
+            EXPECT_EQ(density(6.5f), 1.5625f);
+            if (first != lo)
+                EXPECT_EQ(density(7), .125f);
+        }
+
+        Ray ray(Point3f(6.5f, .25f, .25f), Vector3f(1, 0, 0), 0, &volume);
+        auto iter = volume.SampleRay(ray, 1, lambda);
+        auto segment = iter.Next();
+        ASSERT_TRUE(bool(segment));
+        EXPECT_EQ(segment->sigma_maj[0], 6);
+    }
+}
+
 TEST(Majorant, TransparentFirstWavelength) {
     // The first wavelength cannot trigger a collision, but the others still
     // attenuate. With both coefficients linear from 0 to 1 over 400-800 nm,
@@ -477,14 +618,14 @@ TEST(Majorant, NanoVDBLeafInterpolation) {
     });
     const auto &tree = handle.grid<float>()->tree();
     NanoVDBMedium::FastNanoVDBAccessor cache(tree);
-    nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false> sample(tree);
     // Interior, each face, edge and corner, then a leaf next to background.
     for (int mask = 0; mask < 8; ++mask) {
         for (int i = 0; i < 8; ++i) {
-            nanovdb::Vec3<float> p((mask & 1 ? 7 : i) + .3187f,
+            nanovdb::Vec3<Float> p((mask & 1 ? 7 : i) + .3187f,
                                    (mask & 2 ? 7 : i + 1) + .4639f,
                                    (mask & 4 ? 7 : 15 - i) + .6191f);
-            EXPECT_EQ(sample(p), NanoVDBMedium::SampleNanoVDBTrilinear(cache, p));
+            EXPECT_EQ(detail::SampleNanoVDB(tree, p),
+                      NanoVDBMedium::SampleNanoVDBTrilinear(cache, p));
         }
     }
 }

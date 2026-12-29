@@ -62,8 +62,8 @@ void ComputeCellIndexBounds(const nanovdb::FloatGrid *grid, const Bounds3f &wb,
                       -std::numeric_limits<double>::infinity(),
                       -std::numeric_limits<double>::infinity()};
     for (int corner = 0; corner < 8; ++corner) {
-        nanovdb::Vec3R idx = grid->worldToIndexF(nanovdb::Vec3R(
-            wx[corner & 1], wy[(corner >> 1) & 1], wz[(corner >> 2) & 1]));
+        auto idx = detail::NanoVDBWorldToIndex(
+            grid, wx[corner & 1], wy[(corner >> 1) & 1], wz[(corner >> 2) & 1]);
         for (int k = 0; k < 3; ++k) {
             iMin[k] = std::min(iMin[k], idx[k]);
             iMax[k] = std::max(iMax[k], idx[k]);
@@ -679,10 +679,10 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
 
                 // Map leaf's active index bbox expanded by +-2 (conservatively covers
                 // filter slop delta=1 plus floor/ceil rounding) to world space.
-                const double exMin[3] = {double(lbMinX - 2), double(lbMinY - 2),
-                                         double(lbMinZ - 2)};
-                const double exMax[3] = {double(lbMaxX + 2), double(lbMaxY + 2),
-                                         double(lbMaxZ + 2)};
+                const double exMin[3] = {double(lbMinX) - 2, double(lbMinY) - 2,
+                                         double(lbMinZ) - 2};
+                const double exMax[3] = {double(lbMaxX) + 2, double(lbMaxY) + 2,
+                                         double(lbMaxZ) + 2};
                 Bounds3f leafWorldBounds;
                 for (int corner = 0; corner < 8; ++corner) {
                     nanovdb::Vec3R idxP((corner & 1) ? exMax[0] : exMin[0],
@@ -749,11 +749,11 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
                                 cellMax = leafMax;
                             } else {
                                 cellMax = cur;
-                                for (int nx = ix0; nx <= ix1; ++nx) {
+                                for (int64_t nx = ix0; nx <= ix1; ++nx) {
                                     uint32_t ox = (uint32_t(nx) & 7u) << 6;
-                                    for (int ny = iy0; ny <= iy1; ++ny) {
+                                    for (int64_t ny = iy0; ny <= iy1; ++ny) {
                                         uint32_t oxy = ox | ((uint32_t(ny) & 7u) << 3);
-                                        for (int nz = iz0; nz <= iz1; ++nz) {
+                                        for (int64_t nz = iz0; nz <= iz1; ++nz) {
                                             float v =
                                                 leafValues[oxy | (uint32_t(nz) & 7u)];
                                             if (v > cellMax)
@@ -800,10 +800,12 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
 
             float maxValue = 0;
             auto accessor = densityFloatGrid->getAccessor();
-            for (int nz = nz0; nz <= nz1; ++nz)
-                for (int ny = ny0; ny <= ny1; ++ny)
-                    for (int nx = nx0; nx <= nx1; ++nx)
-                        maxValue = std::max(maxValue, accessor.getValue({nx, ny, nz}));
+            // The inclusive upper bound can be INT_MAX.
+            for (int64_t nz = nz0; nz <= nz1; ++nz)
+                for (int64_t ny = ny0; ny <= ny1; ++ny)
+                    for (int64_t nx = nx0; nx <= nx1; ++nx)
+                        maxValue = std::max(
+                            maxValue, accessor.getValue({int(nx), int(ny), int(nz)}));
 
             majorantGrid.Set(x, y, z, maxValue);
         });

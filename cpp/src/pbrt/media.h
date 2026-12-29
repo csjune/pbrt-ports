@@ -767,6 +767,51 @@ class NanoVDBBuffer {
     uint8_t *ptr = nullptr;
 };
 
+namespace detail {
+
+// Keep the majorant's double corner coordinates even when using the float
+// map. For double builds the translation and inverse matrix are double too.
+template <typename T>
+PBRT_CPU_GPU inline nanovdb::Vec3<T> NanoVDBWorldToIndex(
+    const nanovdb::FloatGrid *grid, T x, T y, T z) {
+    nanovdb::Vec3<T> p(x, y, z);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    return grid->worldToIndex(p);
+#else
+    return grid->worldToIndexF(p);
+#endif
+}
+
+// The NanoVDB sampler uses the value type of its accessor for all lerps,
+// even if the coordinates are doubles. Promote on read, keeping float storage.
+template <typename Source>
+struct NanoVDBValues {
+    using ValueType = Float;
+    using CoordType = nanovdb::Coord;
+    const Source &src;
+
+    PBRT_CPU_GPU Float getValue(const CoordType &ijk) const { return src.getValue(ijk); }
+};
+
+PBRT_CPU_GPU inline bool ValidNanoVDBStencil(nanovdb::Vec3<Float> p) {
+    // Floor and the positive neighbor must both fit in a Coord.
+    for (int i = 0; i < 3; ++i)
+        if (!(p[i] >= Float(std::numeric_limits<int32_t>::min()) &&
+              p[i] < Float(std::numeric_limits<int32_t>::max())))
+            return false;
+    return true;
+}
+
+template <typename Source>
+PBRT_CPU_GPU inline Float SampleNanoVDB(const Source &src, nanovdb::Vec3<Float> p) {
+    if (!ValidNanoVDBStencil(p))
+        return src.root().background();
+    NanoVDBValues<Source> values{src};
+    return nanovdb::SampleFromVoxels<decltype(values), 1, false>(values)(p);
+}
+
+}  // namespace detail
+
 class NanoVDBMedium {
   public:
     using MajorantIterator = DDAMajorantIterator;
@@ -806,10 +851,9 @@ class NanoVDBMedium {
             : acc(tree.root()) {}
     };
 
-    PBRT_NVDB_COLD static float SampleNanoVDBTrilinearSlow(
-        const FastNanoVDBAccessor &facc, nanovdb::Vec3<float> pIndex) {
-        return nanovdb::SampleFromVoxels<nanovdb::DefaultReadAccessor<float>, 1, false>(
-            facc.acc)(pIndex);
+    PBRT_NVDB_COLD static Float SampleNanoVDBTrilinearSlow(
+        const FastNanoVDBAccessor &facc, nanovdb::Vec3<Float> pIndex) {
+        return detail::SampleNanoVDB(facc.acc, pIndex);
     }
 
     PBRT_NVDB_COLD static const float *ProbeNanoVDBLeafSlow(
@@ -831,8 +875,8 @@ class NanoVDBMedium {
     // A single face crossing touches four samples in each leaf. Keep the
     // stencil in NanoVDB's z/y/x interpolation order, including inactive
     // voxels. A missing leaf is a tile (possibly background), never a zero.
-    PBRT_NVDB_COLD static float SampleNanoVDBFace(
-        FastNanoVDBAccessor &facc, nanovdb::Vec3<float> p, int ix, int iy, int iz) {
+    PBRT_NVDB_COLD static Float SampleNanoVDBFace(
+        FastNanoVDBAccessor &facc, nanovdb::Vec3<Float> p, int ix, int iy, int iz) {
         int x = ix & 7, y = iy & 7, z = iz & 7;
         bool dx = x == 7, dy = y == 7, dz = z == 7;
         if (dx + dy + dz != 1)
@@ -846,23 +890,25 @@ class NanoVDBMedium {
         int offset = 64 * x + 8 * y + z;
         const float *lo = a->data()->mValues + offset;
         const float *hi = b->data()->mValues + (offset - 7 * (64 * dx + 8 * dy + dz));
-        float wx = p[0] - ix, wy = p[1] - iy, wz = p[2] - iz;
-        auto lerpZ = [wz](const float *v) { return v[0] + wz * (v[1] - v[0]); };
-        auto crossZ = [=](int i) { return lo[i] + wz * (hi[i] - lo[i]); };
-        float c00 = dz ? crossZ(0) : lerpZ(lo);
-        float c01 = dz ? crossZ(8) : lerpZ(dy ? hi : lo + 8);
-        float c10 = dz ? crossZ(64) : lerpZ(dx ? hi : lo + 64);
-        float c11 = dz ? crossZ(72) : lerpZ(hi + (dx ? 8 : 64));
-        float c0 = c00 + wy * (c01 - c00);
-        float c1 = c10 + wy * (c11 - c10);
+        Float wx = p[0] - ix, wy = p[1] - iy, wz = p[2] - iz;
+        auto lerpZ = [wz](const float *v) { return v[0] + wz * (Float(v[1]) - v[0]); };
+        auto crossZ = [=](int i) { return lo[i] + wz * (Float(hi[i]) - lo[i]); };
+        Float c00 = dz ? crossZ(0) : lerpZ(lo);
+        Float c01 = dz ? crossZ(8) : lerpZ(dy ? hi : lo + 8);
+        Float c10 = dz ? crossZ(64) : lerpZ(dx ? hi : lo + 64);
+        Float c11 = dz ? crossZ(72) : lerpZ(hi + (dx ? 8 : 64));
+        Float c0 = c00 + wy * (c01 - c00);
+        Float c1 = c10 + wy * (c11 - c10);
         return c0 + wx * (c1 - c0);
     }
 
-    static inline float SampleNanoVDBTrilinear(
-        FastNanoVDBAccessor &facc, nanovdb::Vec3<float> pIndex) {
-        float fx = std::floor(pIndex[0]);
-        float fy = std::floor(pIndex[1]);
-        float fz = std::floor(pIndex[2]);
+    static inline Float SampleNanoVDBTrilinear(
+        FastNanoVDBAccessor &facc, nanovdb::Vec3<Float> pIndex) {
+        if (!detail::ValidNanoVDBStencil(pIndex))
+            return facc.acc.root().background();
+        Float fx = std::floor(pIndex[0]);
+        Float fy = std::floor(pIndex[1]);
+        Float fz = std::floor(pIndex[2]);
         int32_t ix = int32_t(fx);
         int32_t iy = int32_t(fy);
         int32_t iz = int32_t(fz);
@@ -880,15 +926,15 @@ class NanoVDBMedium {
             uint32_t off = ((uint32_t(ix) & 7u) << 6) | ((uint32_t(iy) & 7u) << 3) |
                            (uint32_t(iz) & 7u);
             const float *v = vals + off;
-            float wx = pIndex[0] - fx;
-            float wy = pIndex[1] - fy;
-            float wz = pIndex[2] - fz;
-            float c00 = v[0] + wz * (v[1] - v[0]);
-            float c01 = v[8] + wz * (v[9] - v[8]);
-            float c10 = v[64] + wz * (v[65] - v[64]);
-            float c11 = v[72] + wz * (v[73] - v[72]);
-            float c0 = c00 + wy * (c01 - c00);
-            float c1 = c10 + wy * (c11 - c10);
+            Float wx = pIndex[0] - fx;
+            Float wy = pIndex[1] - fy;
+            Float wz = pIndex[2] - fz;
+            Float c00 = v[0] + wz * (Float(v[1]) - v[0]);
+            Float c01 = v[8] + wz * (Float(v[9]) - v[8]);
+            Float c10 = v[64] + wz * (Float(v[65]) - v[64]);
+            Float c11 = v[72] + wz * (Float(v[73]) - v[72]);
+            Float c0 = c00 + wy * (c01 - c00);
+            Float c1 = c10 + wy * (c11 - c10);
             return c0 + wx * (c1 - c0);
         }
         return SampleNanoVDBFace(facc, pIndex, ix, iy, iz);
@@ -930,11 +976,9 @@ class NanoVDBMedium {
         // Scale scattering coefficients by medium density at _p_
         p = renderFromMedium.ApplyInverse(p);
 
-        nanovdb::Vec3<float> pIndex =
-            densityFloatGrid->worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
+        auto pIndex = detail::NanoVDBWorldToIndex(densityFloatGrid, p.x, p.y, p.z);
 #ifdef PBRT_IS_GPU_CODE
-        using Sampler = nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false>;
-        Float d = Sampler(densityFloatGrid->tree())(pIndex);
+        Float d = detail::SampleNanoVDB(densityFloatGrid->tree(), pIndex);
 #else
         Float d = SampleNanoVDBTrilinear(GetDensityAccessor(densityFloatGrid), pIndex);
 #endif
@@ -1001,13 +1045,11 @@ class NanoVDBMedium {
 
                     Point3f pWorld = ray(t);
                     Point3f pMed = renderFromMedium.ApplyInverse(pWorld);
-                    nanovdb::Vec3<float> pDensIdx = densityFloatGrid->worldToIndexF(
-                        nanovdb::Vec3<float>(pMed.x, pMed.y, pMed.z));
+                    auto pDensIdx = detail::NanoVDBWorldToIndex(
+                        densityFloatGrid, pMed.x, pMed.y, pMed.z);
 
 #ifdef PBRT_IS_GPU_CODE
-                    using Sampler =
-                        nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false>;
-                    Float d = Sampler(densityFloatGrid->tree())(pDensIdx);
+                    Float d = detail::SampleNanoVDB(densityFloatGrid->tree(), pDensIdx);
 #else
                     Float d = SampleNanoVDBTrilinear(densityAcc, pDensIdx);
 #endif
@@ -1015,11 +1057,11 @@ class NanoVDBMedium {
                     SampledSpectrum le(0.f);
                     if constexpr (EvalEmission) {
                         if (hasEmission) {
-                            nanovdb::Vec3<float> pTempIdx =
-                                temperatureFloatGrid->worldToIndexF(
-                                    nanovdb::Vec3<float>(pMed.x, pMed.y, pMed.z));
+                            auto pTempIdx = detail::NanoVDBWorldToIndex(
+                                temperatureFloatGrid, pMed.x, pMed.y, pMed.z);
 #ifdef PBRT_IS_GPU_CODE
-                            Float temp = Sampler(temperatureFloatGrid->tree())(pTempIdx);
+                            Float temp = detail::SampleNanoVDB(
+                                temperatureFloatGrid->tree(), pTempIdx);
 #else
                             Float temp = SampleNanoVDBTrilinear(*tempAcc, pTempIdx);
 #endif
@@ -1074,11 +1116,9 @@ class NanoVDBMedium {
     SampledSpectrum Le(Point3f p, const SampledWavelengths &lambda) const {
         if (!temperatureFloatGrid || LeScale == 0)
             return SampledSpectrum(0.f);
-        nanovdb::Vec3<float> pIndex =
-            temperatureFloatGrid->worldToIndexF(nanovdb::Vec3<float>(p.x, p.y, p.z));
+        auto pIndex = detail::NanoVDBWorldToIndex(temperatureFloatGrid, p.x, p.y, p.z);
 #ifdef PBRT_IS_GPU_CODE
-        using Sampler = nanovdb::SampleFromVoxels<nanovdb::FloatGrid::TreeType, 1, false>;
-        Float temp = Sampler(temperatureFloatGrid->tree())(pIndex);
+        Float temp = detail::SampleNanoVDB(temperatureFloatGrid->tree(), pIndex);
 #else
         Float temp = SampleNanoVDBTrilinear(GetTempAccessor(temperatureFloatGrid), pIndex);
 #endif
@@ -1184,8 +1224,8 @@ class NanoVDBMedium {
                     // transformed ray, which shifts the trilinear stencil.
                     Point3f p = ray(t);
                     Point3f pm = renderFromMedium.ApplyInverse(p);
-                    nanovdb::Vec3<float> coord = densityFloatGrid->worldToIndexF(
-                        nanovdb::Vec3<float>(pm.x, pm.y, pm.z));
+                    auto coord = detail::NanoVDBWorldToIndex(
+                        densityFloatGrid, pm.x, pm.y, pm.z);
                     Float density = SampleNanoVDBTrilinear(acc, coord);
                     if (!event(p, pm, achromSigmaA * density, achromSigmaS * density,
                                maj, tr))

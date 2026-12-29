@@ -230,6 +230,44 @@ public class AcceleratorParityTests
 
     private static readonly Float large = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? 80 : 560);
 
+    [Theory]
+    [InlineData(CurveType.Flat)]
+    [InlineData(CurveType.Cylinder)]
+    [InlineData(CurveType.Ribbon)]
+    public void DistantLightShadowThroughScaledInstance(CurveType type)
+    {
+        // The curve lies at (0, 1, 2) in world space. Its local width
+        // enlarges the instance bounds along z until the squared radius
+        // overflows, but both the endpoint and the shadow ray stay finite.
+        Float z = 2 / large;
+        Transform id = new();
+        CurveCommon common = new([new(-.3f, 1, z), new(-.1f, 1, z), new(.1f, 1, z), new(.3f, 1, z)],
+            .15f, .15f, type, type == CurveType.Ribbon ? [new(0, 0, -1), new(0, 0, -1)] : [], id, id, false);
+        Primitive curve = new SimplePrimitive(new Curve(common, 0, 1), null);
+        Primitive blocker = new TransformedPrimitive(curve, Scale(1, 1, large));
+        Primitive[] receiver = Triangles([new(-3, -3, 4), new(3, -3, 4), new(3, 3, 4), new(-3, 3, 4)],
+                                          [0, 1, 2, 0, 2, 3]);
+        Primitive[] shapes = [.. receiver, blocker];
+        Transform frame = Inverse(LookAt(new Point3f(), new Point3f(0, 1, -2), new Vector3f(1, 0, 0)));
+        DistantLight light = new(frame, new ConstantSpectrum(1), 1);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.5f);
+        foreach (Primitive tree in new Primitive[] { new BVHAggregate(shapes), new KdTreeAggregate(shapes) })
+        {
+            light.Preprocess(tree.Bounds());
+            foreach (int x in new[] { -2, 0, 2 })
+            {
+                Ray primary = new(new Point3f(x, 0, 0), new Vector3f(0, 0, 1));
+                SurfaceInteraction si = Hit(tree, primary, 4).intr;
+                LightSampleContext ctx = new(si) { pi = new Point3fi(si.OffsetRayOrigin(si.wo)) };
+                Assert.True(light.TrySampleLi(ctx, new Point2f(.5f, .5f), lambda, true, out var sample));
+                Ray shadow = si.SpawnRayTo(sample.pLight);
+                Assert.True(Float.IsFinite(shadow.d.x) && Float.IsFinite(shadow.d.y) && Float.IsFinite(shadow.d.z));
+                Assert.Equal(x == 0, tree.IntersectP(shadow, 1 - ShadowEpsilon));
+                Assert.Equal(x == 0, tree.TryIntersect(shadow, 1 - ShadowEpsilon, out _));
+            }
+        }
+    }
+
     [Fact]
     public void OverflowingSplitCosts()
     {

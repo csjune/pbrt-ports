@@ -207,7 +207,20 @@ public partial struct Bounds3f
     public readonly void BoundingSphere(out Point3f center, out Float radius)
     {
         center = (pMin + pMax) / 2;
-        radius = Inside(center, this) ? Distance(center, pMax) : 0;
+        if (!Inside(center, this))
+        {
+            radius = 0;
+            return;
+        }
+        radius = Distance(center, pMax);
+        if (IsInf(radius) || radius < FMath.Sqrt(FloatMin))
+        {
+            // Squaring the diagonal can overflow or underflow even when
+            // the radius and the distant-light endpoint are representable.
+            Vector3f diagonal = pMax - center;
+            Float scale = GeometryScale(MaxComponentValue(Abs(diagonal)));
+            radius = Length(diagonal / scale) * scale;
+        }
     }
 
     public readonly bool IntersectP(Point3f o, Vector3f d, Float tMax = Infinity) =>

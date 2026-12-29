@@ -231,6 +231,23 @@ public class VectorTests
 public class BoundsTests
 {
     [Fact]
+    public void BoundingSphereKeepsRepresentableRadii()
+    {
+        int e = sizeof(Float) == 4 ? 80 : 560;
+        foreach (Float s in new[] { Float.Epsilon, Float.ScaleB(1, -e), (Float)1, Float.ScaleB(1, e) })
+        {
+            Bounds3f bounds = new(new(-3 * s, 0, -4 * s), new(3 * s, 0, 4 * s));
+            bounds.BoundingSphere(out Point3f center, out Float radius);
+            Assert.Equal(new Point3f(0, 0, 0), center);
+            Assert.Equal(5 * s, radius);
+        }
+        new Bounds3f().BoundingSphere(out _, out Float emptyRadius);
+        Assert.Equal(0, emptyRadius);
+        new Bounds3f(new Point3f(1, 2, 3)).BoundingSphere(out _, out Float pointRadius);
+        Assert.Equal(0, pointRadius);
+    }
+
+    [Fact]
     public void Bounds2IteratorBasic()
     {
         Bounds2i b = new(new Point2i(0, 1), new Point2i(2, 3));

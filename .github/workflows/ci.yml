@@ -87,7 +87,7 @@ jobs:
           printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
           printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
           printf '%s\n' "$FILES" | grep -qE '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
-          printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
+          printf '%s\n' "$FILES" | grep -qE '^(v4$|v4o/|tools/(render_cases|check_render_parity|test_render_parity)\.py$)' && v4o=true || true
           printf '%s\n' "$FILES" | grep -qE '^cpp/' && cpp=true || true
           printf '%s\n' "$FILES" | grep -qE '^zig/' && zig=true || true
           if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/|zig/src/apps/rgb2spec_opt_main\.zig)'; then
@@ -473,7 +473,7 @@ jobs:
       matrix:
         float: [float, double]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -556,6 +556,34 @@ jobs:
           fi
           ccache -s
 
+      - name: Identify the pinned v4 reference
+        id: reference
+        run: echo "sha=$(git rev-parse HEAD:v4)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache upstream v4 build
+        id: cache-v4
+        uses: actions/cache@v4
+        with:
+          path: |
+            _build-v4/pbrt
+            _build-v4/rgb2spec_opt
+            _build-v4/rgbspectrum_*.cpp
+          key: v4-cpu-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.float == 'double' && '64' || '32' }}-${{ steps.reference.outputs.sha }}
+
+      - name: Build upstream v4 reference (Clang 23, -ffp-contract=off)
+        if: steps.cache-v4.outputs.cache-hit != 'true'
+        env:
+          FLOAT_AS_DOUBLE: ${{ matrix.float == 'double' && '1' || '0' }}
+        run: |
+          git submodule update --init --recursive --depth 1 v4
+          cmake -S v4 -B _build-v4 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
+          ninja -C _build-v4 pbrt rgb2spec_opt
+
       - name: Run unit tests and CLI checks (${{ matrix.float }})
         run: |
           set -euo pipefail
@@ -568,8 +596,10 @@ jobs:
           python3 tools/check_sppm.py v4o/build/pbrt
           python3 tools/check_transport_cli.py $FP64_FLAG v4o/build/pbrt
           python3 tools/check_surface_cli.py $FP64_FLAG v4o/build/pbrt
-          python3 tools/check_cli_flags.py --port v4o v4o/build/pbrt
-          python3 tools/check_parity_cli.py v4o/build/pbrt
+          python3 tools/check_cli_flags.py --port v4o $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_parity_cli.py v4o/build/pbrt --strict --reference _build-v4/pbrt
+          python3 tools/check_path_parity.py v4o/build/pbrt _build-v4/pbrt --exact --compare-mix --compare-functions --seeds 2 --spp 32
+          python3 tools/check_render_parity.py v4o/build/pbrt --reference _build-v4/pbrt $FP64_FLAG --jobs 2
           if [ "${{ matrix.float }}" = "float" ]; then
             python3 tools/check_release_pgo.py v4o/build v4o/build/pbrt_train
             v4o/build/imgtool help >/dev/null

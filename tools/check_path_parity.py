@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -145,12 +146,64 @@ def asset_scene(root, source, w, h, spp):
     return text.replace('Sampler "halton"', f'Sampler "halton" "integer pixelsamples" {spp}')
 
 
+# The diagnostic "function" integrator emits an error curve instead of an
+# image. The sample counts reported with skipbad=true depend on the sampler.
+FUNCTIONS = {
+    'step': ('"stratified" "integer xsamples" 4 "integer ysamples" 4', (1, 4, 9, 16)),
+    'diagonal': ('"halton" "integer pixelsamples" 36 "string randomization" "owen"', (1, 6, 36)),
+    'disk': ('"paddedsobol" "integer pixelsamples" 32 "string randomization" "permutedigits"',
+             (1, 2, 4, 8, 16, 32)),
+    'checkerboard': ('"paddedsobol" "integer pixelsamples" 32 "string randomization" "fastowen"',
+                     (1, 2, 4, 8, 16, 32)),
+    'rotatedcheckerboard': ('"pmj02bn" "integer pixelsamples" 16', tuple(range(1, 17))),
+    'gaussian': ('"independent" "integer pixelsamples" 16', tuple(range(1, 17))),
+}
+
+
+def parse_mse(name, text):
+    rows = [(int(i), float(e)) for i, e in map(str.split, text.splitlines())]
+    if tuple(i for i, _ in rows) != FUNCTIONS[name][1]:
+        raise ValueError(f'{name}: wrong sample counts')
+    values = tuple(e for _, e in rows)
+    if not all(math.isfinite(v) and v >= 0 for v in values) or not any(values):
+        raise ValueError(f'{name}: invalid mean squared error')
+    # The step is 2 on half the domain, 0 elsewhere. A single sample is
+    # always one unit off. Even square grids have equal counts on each side.
+    if name == 'step' and (values[0], values[1], values[3]) != (1, 0, 0):
+        raise ValueError('step: incorrect stratified estimate')
+    return values
+
+
+def function_errors(exe, name, seed, threads):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        scene = root / 'scene.pbrt'
+        scene.write_text(f'''Film "rgb" "integer xresolution" 19 "integer yresolution" 11
+Sampler {FUNCTIONS[name][0]}
+Integrator "function" "string function" "{name}"
+WorldBegin
+''', encoding='ascii')
+        cmd = ['dotnet', exe] if exe.suffix.lower() == '.dll' else [exe]
+        subprocess.run([*cmd, '--quiet', '--nthreads', str(threads), '--seed', str(seed),
+                        '--outfile', 'mse.txt', scene], cwd=root, check=True,
+                       stdout=subprocess.DEVNULL, timeout=60)
+        return parse_mse(name, (root / 'mse.txt').read_text(encoding='ascii'))
+
+
 def suite(args):
     tests = unittest.TestSuite()
     inputs = controls()
     inputs.update(flat_receivers(inputs))
 
     class Paths(unittest.TestCase):
+        def compare_function(self, name):
+            for seed in range(args.seeds):
+                with self.subTest(function=name, seed=seed):
+                    expected = function_errors(args.reference, name, seed, 1)
+                    self.assertEqual(expected, function_errors(args.renderer, name, seed, 1))
+                    for exe in (args.reference, args.renderer):
+                        self.assertEqual(expected, function_errors(exe, name, seed, 4), str(exe))
+
         def compare(self, name, text, w, h, source=None, repeat=False):
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -179,8 +232,7 @@ def suite(args):
                             self.fail(f'{name}: seed {seed}: {changed}/{w*h} pixels differ in RGB bits')
                     return
                 if repeat:
-                    # Compare only the port to itself: the v4 mix key contains
-                    # a process address and is not a stable reference stream.
+                    # Replay is independent of the comparison with v4.
                     a = frame(args.renderer, 0)
                     b = frame(args.renderer, 0)
                     self.assertEqual(sum(x != y for x, y in zip(a, b)), 0, name)
@@ -210,6 +262,14 @@ def suite(args):
     for grid in GRIDS:
         w, h = grid[:2]
         add(f'sppm_{w}x{h}', grid_room(*grid), w, h)
+    if getattr(args, 'compare_mix', False) or 'mix' in args.case:
+        add('mix', MIX)
+    for name in FUNCTIONS:
+        case = f'function_{name}'
+        if case in args.case or (not args.case and getattr(args, 'compare_functions', False)):
+            method = 'test_' + case
+            setattr(Paths, method, lambda self, name=name: self.compare_function(name))
+            tests.addTest(Paths(method))
     add('mix_repeat', MIX, repeat=True)
     add('bdpt_repeat', inputs['bdpt'], repeat=True)
     if args.scenes:
@@ -231,6 +291,10 @@ if __name__ == '__main__':
     parser.add_argument('--spp', type=int, default=32, help='small surfaces only; not SPPM, MLT or external scenes')
     parser.add_argument('--seeds', type=int, default=1)
     parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--compare-mix', action='store_true',
+                        help='Compare mixed materials directly for references with stable name keys')
+    parser.add_argument('--compare-functions', action='store_true',
+                        help='Check all six function integrator error curves at one and four threads')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--exact', action='store_true',
                       help='Require identical FP32 PFM RGB bits for each seed, without averaging')

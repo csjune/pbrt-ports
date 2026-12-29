@@ -27,14 +27,21 @@ Shape "trianglemesh" "point3 P" [-7 0 -4  7 0 -4  7 0 4  -7 0 4  -7 6 4  7 6 4]
 '''
 
 
-def render(exe, root, threads, width=24, height=16, *, seed=0, allow_black=False, timeout=60):
+def render(exe, root, threads, width=24, height=16, *, seed=0, allow_black=False, timeout=60, flags=()):
     src, dst = root / 'scene.pbrt', root / 'out.pfm'
     dst.unlink(missing_ok=True)
-    subprocess.run([exe, '--nthreads', str(threads), '--seed', str(seed), '--outfile', dst, src],
+    cmd = ['dotnet', exe] if Path(exe).suffix.lower() == '.dll' else [exe]
+    subprocess.run([*cmd, *flags, '--nthreads', str(threads), '--seed', str(seed), '--outfile', dst, src],
                    cwd=root, check=True, stdout=subprocess.DEVNULL, timeout=timeout)
-    magic, size, scale, data = dst.read_bytes().split(b'\n', 3)
+    return decode_pfm(dst.read_bytes(), width, height, allow_black=allow_black)
+
+
+def decode_pfm(frame, width, height, *, allow_black=False):
+    magic, size, scale, data = frame.split(b'\n', 3)
     if magic != b'PF' or size != f'{width} {height}'.encode('ascii') or float(scale) != -1:
         raise ValueError(f'Expected a {width}x{height} little-endian RGB PFM')
+    if len(data) != width * height * 12:
+        raise ValueError(f'Expected {width * height * 12} bytes of RGB, got {len(data)}')
     values = struct.unpack(f'<{3 * width * height}f', data)
     if not all(map(math.isfinite, values)) or (not allow_black and max(values) <= 0):
         raise ValueError('Invalid PFM image')

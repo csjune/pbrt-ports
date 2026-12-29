@@ -225,7 +225,7 @@ Shape "disk" "float height" 4 "float radius" 6
         assert abs(total / clear - math.exp(-1)) < .04, (total, clear)
 
 
-def check_shadow_medium(run, root):
+def check_shadow_medium(run, root, *, bidirectional=False):
     """Reusing a geometry-only stream gives exactly zero or one transmission."""
     src = root / 'shadow.pbrt'
     dst = root / 'shadow.pfm'
@@ -282,6 +282,29 @@ WorldBegin
 LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
 '''
     assert brightness(empty, True) > 0, 'no single scattering without geometry'
+    if bidirectional:
+        check_bidirectional_medium(brightness, point, empty)
+
+
+def check_bidirectional_medium(brightness, point, empty):
+    # BDPT and MLT use a separate connection estimator and their own
+    # primary sample streams. Reusing an endpoint-only key gives 0 or 1.
+    for integrator in (
+        '"bdpt" "integer maxdepth" 1',
+        '"mlt" "integer maxdepth" 1 "integer bootstrapsamples" 8192 '
+        '"integer chains" 128 "integer mutationsperpixel" 8192',
+    ):
+        case = point.replace('"volpath" "integer maxdepth" 2', integrator)
+        clear = brightness(case.format(boundary=''), False)
+        total = brightness(case.format(boundary='MediumInterface "" "fog"'), False)
+        assert clear > 0 and abs(total / clear - math.exp(-1)) < .04, (
+            integrator, total, clear)
+
+    # No surface can contribute here. Both strategies need medium vertices.
+    for integrator in ('"bdpt"', '"mlt" "integer bootstrapsamples" 1024 '
+                       '"integer chains" 8 "integer mutationsperpixel" 256'):
+        source = empty.replace('"volpath"', integrator)
+        assert brightness(source, False) > 0, ('missing medium vertices', integrator)
 
 
 def run_cli_checks(exe, port, *, fp64=False):
@@ -295,7 +318,7 @@ def run_cli_checks(exe, port, *, fp64=False):
             return subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_camera_medium(run, root)
-        check_shadow_medium(run, root)
+        check_shadow_medium(run, root, bidirectional=port == 'v4o')
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
         out.unlink(missing_ok=True)

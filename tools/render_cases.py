@@ -1,0 +1,1402 @@
+"""Portable, synthetic pbrt inputs for exact image comparisons.
+
+Each case is a complete scene and a set of CLI arguments. Keep the generator
+independent of the implementation being measured. Seeds select particular
+light, intersection and medium paths, including rare grazing shadow rays.
+"""
+
+from dataclasses import dataclass
+from functools import cache
+from math import prod
+import struct
+import zlib
+
+from parity_cases import THREE, room
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    text: str
+    seeds: tuple = (0,)
+    flags: tuple = ()
+    size: tuple = (24, 16)
+    replay: bool = False
+    probabilities: tuple = ()
+    mask: str = ''
+    control: str = ''
+    control_seed: int | None = None
+    files: tuple = ()
+    contrast: str = ''
+    seed_key: tuple = ()
+
+
+WAVE = ('--wavefront',)
+FOG = ('MakeNamedMedium "fog" "string type" "homogeneous" '
+       '"rgb sigma_s" [0.15 0.15 0.15] "rgb sigma_a" [0.10 0.10 0.10]')
+GRID = ('"uniformgrid" "integer nx" 2 "integer ny" 2 "integer nz" 2 '
+        '"float density" [1 0.2 0.5 0.3 0.2 0.7 1 0.9] '
+        '"point3 p0" [-6 -1 -6] "point3 p1" [5 5 4]')
+POINT = 'LightSource "point" "point3 from" [-0.5 4 0] "rgb I" [22 21 20]'
+DISTANT = 'LightSource "distant" "point3 from" [-0.5 4 -1] "rgb L" [1 1.1 1.2]'
+AREA = 'AreaLightSource "diffuse" "rgb L" [12 10 8] "bool twosided" true'
+TRIANGLE = 'Shape "trianglemesh" "point3 P" [-2 4 -1  1 4 -1  1 4 1] "integer indices" [0 1 2]'
+DISK = '''Translate 0 4 0
+Rotate -90 1 0 0
+Shape "disk" "float radius" 2'''
+FLOOR = '''
+AttributeBegin
+    Material "diffuse" "rgb reflectance" [0.4 0.25 0.7]
+    Shape "trianglemesh" "point3 P" [-9 0 -9  9 0 -9  9 0 9 -9 0 9]
+        "integer indices" [0 2 1 0 3 2]
+AttributeEnd
+AttributeBegin
+    Translate 0 1 0
+    Material "diffuse" "rgb reflectance" [0.72 0.59 0.32]
+    Shape "sphere" "float radius" 1
+AttributeEnd
+'''
+
+
+def medium_scene(medium, light, *, boundary='"fog" "fog"', objects=FLOOR):
+    return f'''Film "rgb" "bool savefp16" false "integer xresolution" 24 "integer yresolution" 16
+LookAt 0 1.6 -5  0 0.95 0.5  0 1 0
+{medium}
+MediumInterface "fog" "fog"
+Camera "perspective" "float fov" 36
+Sampler "sobol" "integer pixelsamples" 32
+{{integrator}}
+WorldBegin
+MediumInterface {boundary}
+{light}
+{objects}'''
+
+
+def slabs(kind):
+    # The camera and light can lie in different media, even on a path
+    # that has no scattering surface between them and the receiver.
+    boundaries = {
+        'vacuum': '',
+        'fixed': '',
+        'interface': '''AttributeBegin
+Material "interface"
+Shape "disk" "float height" 0.5 "float radius" 8
+AttributeEnd''',
+        'layers': '''AttributeBegin
+Material "interface"
+MediumInterface "" "fog"
+Shape "disk" "float height" 1.5 "float radius" 8
+MediumInterface "fog" ""
+Shape "disk" "float height" 2.5 "float radius" 8
+AttributeEnd''',
+    }
+    medium = {'vacuum': '"" ""', 'layers': '"" ""'}.get(kind, '"fog" ""')
+    near_light = kind in ('fixed', 'vacuum')
+    return f'''Film "rgb" "bool savefp16" false "integer xresolution" 19 "integer yresolution" 13
+PixelFilter "box"
+LookAt 0 0 0  0 0 1  0 1 0
+MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_s" [0 0 0] "rgb sigma_a" [0.25 0.25 0.25]
+Camera "perspective" "float fov" 24
+Sampler "independent" "integer pixelsamples" 32
+{{integrator}}
+WorldBegin
+{boundaries[kind]}
+LightSource "point" "point3 from" [0 0 {0 if near_light else 1}] "rgb I" [30 30 30]
+MediumInterface {medium}
+Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
+Shape "disk" "float height" {2 if near_light else 3} "float radius" 8
+'''
+
+
+def media():
+    aniso = FOG + ' "float g" 0.68'
+    grid = aniso.replace('"homogeneous"', GRID)
+    spectral = ('MakeNamedMedium "fog" "string type" "homogeneous" "float g" 0.68 '
+                '"rgb sigma_s" [0.35 0.15 0.3] "rgb sigma_a" [0.13 0.6 0.01]')
+    finite = aniso.replace('"homogeneous"', '"uniformgrid" "integer nx" 1 "integer ny" 1 '
+                           '"integer nz" 1 "float density" [1] '
+                           '"point3 p0" [-6 -1 -6] "point3 p1" [5 5 4]')
+    colored = ('MakeNamedMedium "fog" "string type" "homogeneous" '
+               '"rgb sigma_s" [0.10 0.15 0.2] "rgb sigma_a" [0.15 0.10 0.05]')
+    area = f'AttributeBegin\n{AREA}\n{TRIANGLE}\nAttributeEnd'
+    scenes = {
+        'scatter': medium_scene(FOG, POINT, objects=''),
+        'anisotropic': medium_scene(aniso, POINT),
+        'grid': medium_scene(grid, POINT),
+        'spectral': medium_scene(spectral, POINT),
+        'distant': medium_scene(aniso, DISTANT),
+        'finite-distant': medium_scene(finite, DISTANT),
+        'area-in': medium_scene(colored, area, boundary='"fog" ""'),
+        'area-out': medium_scene(colored, area, boundary='"" "fog"'),
+        'area-disk': medium_scene(colored, area.replace(TRIANGLE, DISK), boundary='"fog" ""'),
+        'camera-only': medium_scene(FOG, POINT, boundary='"" ""', objects='').replace(
+            '{integrator}', 'MediumInterface "" ""\n{integrator}'),
+    }
+    slab_names = ('fixed', 'vacuum', 'interface', 'layers')
+    for name in slab_names:
+        scenes[name] = slabs(name)
+    for name, template in scenes.items():
+        size = (19, 13) if name in slab_names else (24, 16)
+        for mode in ('volpath', 'wavefront', 'bdpt', 'mlt'):
+            wave = mode == 'wavefront'
+            settings = '"volpath"' if wave else f'"{mode}"'
+            if mode == 'mlt':
+                settings += ' "integer bootstrapsamples" 1024 "integer chains" 16 "integer mutationsperpixel" 32'
+            for depth in (1, 3):
+                directive = f'Integrator {settings} "integer maxdepth" {depth}'
+                text = template.format(integrator=directive)
+                yield Case(f'media/{name}/{mode}/d{depth}', text, (11, 12, 13, 14),
+                           WAVE if wave else (), size, wave and depth == 3)
+
+
+# These six tilted emitters produce a different SAH split if cone unions
+# above a bucket are accumulated from right to left. Each tuple gives the
+# translation, angle and axis, RGB radiance, and disk radius.
+EMITTERS = (
+    ('-0.54878 2.25110 2.37222', '63.58197 -0.54968 -0.94181 -0.76670', '5.09842 16.48745 31.66482', 0.03291),
+    ('1.16106 1.66234 -0.36971', '248.80234 -0.34776 -0.85289 0.68305', '3.67311 2.33513 3.11862', 0.23368),
+    ('2.75354 0.68778 0.95190', '348.94734 -0.92999 -0.22824 -0.04544', '6.11612 8.34127 8.01007', 0.33257),
+    ('-2.70477 2.72538 2.10023', '157.04778 -0.92433 0.42716 0.47409', '10.58403 26.59237 20.21481', 0.24564),
+    ('0.53984 2.24591 -1.40043', '163.96054 0.58812 0.36751 -0.30819', '26.87738 1.49158 5.11689', 0.30047),
+    ('-1.66112 0.35252 1.72073', '232.77986 0.08640 0.98933 -0.28664', '3.65746 10.95016 26.83400', 0.09569),
+)
+
+
+def image_lights():
+    # Each fixture has one emitter. Without it the room must be black.
+    lights = {
+        'projector': '''Translate 0 1.9 -2
+Rotate 21 1 0 0
+LightSource "projection" "string filename" "odd.png" "float fov" 73''',
+        'goniometric': '''Translate 0 3 -1
+Rotate 37 0 1 0
+LightSource "goniometric" "string filename" "map.pfm" "rgb I" [0.9 0.8 0.7]''',
+        'goniometric-gray': '''Translate 0 3 -1
+LightSource "goniometric" "string filename" "gray.png"''',
+        'area': '''Translate 0 3 -1
+AreaLightSource "diffuse" "string filename" "odd.png" "bool twosided" true
+Shape "sphere" "float radius" .7''',
+        'sky': 'LightSource "infinite" "string filename" "map.pfm"',
+        'portal': ('LightSource "infinite" "string filename" "map.pfm" '
+                   '"point3 portal" [-2 0 -3  2 0 -3  2 4 -3  -2 4 -3]'),
+    }
+    for name, light in lights.items():
+        parameter = 'illuminance' if name in ('sky', 'portal') else 'power'
+        for setting in ('scale', parameter):
+            emitter, suffix, shape = light.partition('\nShape ')
+            source = f'AttributeBegin\n{emitter} "float {setting}" 23{suffix}{shape}\nAttributeEnd'
+            for mode in ('path', 'wavefront', 'bdpt', 'lightpath'):
+                wave = mode == 'wavefront'
+                scene = room(integrator='volpath' if wave else mode)
+                text = scene.partition('WorldBegin')[0] + 'WorldBegin\n' + source + FLOOR
+                yield Case(f'image-light/{name}/{setting}/{mode}', text, (8, 19),
+                           WAVE if wave else (), replay=wave)
+
+
+def lights():
+    disks = '\n'.join(f'''AttributeBegin
+    Translate {position}
+    Rotate {rotation}
+    AreaLightSource "diffuse" "rgb L" [{color}]
+    Shape "disk" "float radius" {radius}
+AttributeEnd''' for position, rotation, color, radius in EMITTERS)
+    spots = '\n'.join(f'LightSource "spot" "point3 from" [{p}] "point3 to" [0 0 0] '
+                      f'"rgb I" [{color}] "float coneangle" {20 + i * 7}'
+                      for i, (p, _, color, _) in enumerate(EMITTERS))
+    for name, sources in (('disk', disks), ('spot', spots), ('combined', disks + '\n' + THREE + '\n' + spots)):
+        for sampler in ('bvh', 'power', 'exhaustive', 'uniform'):
+            text = room(lights=sources, options=f'"string lightsampler" "{sampler}"')
+            yield Case(f'light/{name}/{sampler}', text, (71, 83), replay=sampler == 'bvh')
+
+    # With one bounded branch, the two normalizations of a distant light
+    # begin to differ in FP32 at five lights. Image lights also exercise the
+    # reverse PMF during MIS, including the FP64 path.
+    for count in (1, 2, 5, 9, 13):
+        distant = '\n'.join(f'LightSource "distant" "point3 from" [{i-3} 4 {i%3-1}] '
+                            f'"rgb L" [0.27 0.46 {i+1}]' for i in range(count))
+        env = '\n'.join(f'''AttributeBegin
+    Rotate {i*23} 0 1 0
+    LightSource "infinite" "string filename" "map.pfm" "float scale" {1+i*0.1:.6f}
+AttributeEnd''' for i in range(count))
+        yield Case(f'light/distant/{count}', room(lights=distant), (83,))
+        for method in ('path', 'volpath', 'wavefront'):
+            wave = method == 'wavefront'
+            text = room(lights=env, integrator='volpath' if wave else method)
+            yield Case(f'light/maps/{count}/{method}', text, (41,), WAVE if wave else ())
+    for temp in (1800, 2300, 5000, 6000, 11400):
+        emission = f'"blackbody L" [{temp}]'
+        yield Case(f'light/blackbody/{temp}/area', room().replace('"rgb L" [12 10 8]', emission), (3,))
+        yield Case(f'light/blackbody/{temp}/sky', room(lights='LightSource "infinite" ' + emission), (3,))
+
+
+def png(w, h, channels, rows, *, bits=8, palette=None, transparency=None):
+    """Encode PNG scanlines, including the filter byte at each row start."""
+    def chunk(kind, data):
+        crc = zlib.crc32(kind + data)
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', crc)
+
+    color_type = 3 if palette else {1: 0, 2: 4, 3: 2, 4: 6}[channels]
+    header = struct.pack('>IIBBBBB', w, h, bits, color_type, 0, 0, 0)
+    data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+    if palette:
+        data += chunk(b'PLTE', palette)
+    if transparency is not None:
+        data += chunk(b'tRNS', transparency)
+    data += chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b'')
+    return data
+
+
+@cache
+def map_bytes():
+    """Build immutable scene assets once per process, without image libraries."""
+    maps = [('offset.ply', PLY.encode('ascii'))]
+    values = [0.01 + ((5 + 53*x + 87*y + 49*k + 67*x*y + 13*x*k + 7*y*k) % 481) / 512
+              for y in range(16) for x in range(16) for k in range(3)]
+    maps.append(('map.pfm', b'PF\n16 16\n-1\n' + struct.pack('<768f', *values)))
+
+    # Repeated 4 by 4 blocks lie on a quantization boundary at mip level 2.
+    alpha = (115, 232, 120, 37, 126, 178, 49, 133, 57, 115, 7, 201, 91, 236, 175, 72)
+    for name, w, h, channels in (('rgb', 8, 8, 3), ('odd', 13, 7, 3),
+                                 ('gray', 16, 16, 1), ('rgba', 16, 16, 4),
+                                 ('alpha', 4, 4, 4), ('alpha-tiles', 32, 128, 4),
+                                 ('alpha-half', 2, 2, 4), ('normal', 8, 8, 3),
+                                 ('normal-odd', 13, 7, 3), ('normal-rgba', 8, 8, 4)):
+        rows = bytearray()
+        for y in range(h):
+            rows.append(0)  # PNG filter type None
+            for x in range(w):
+                for k in range(channels):
+                    if name == 'alpha-half' and k == 3:
+                        # The final pack multiplies in Float. This gives 131 in FP64
+                        # and 132 in FP32 after the required float mip accumulation.
+                        rows.append(131 + y)
+                    elif name.startswith('normal') and k < 3:
+                        base = 186 if k == 2 else 93
+                        rows.append(base + (37*x + 13*y + 59*k + 17*x*y) % 69)
+                    elif k == 3 and name.startswith('alpha') and (x // 4 + y // 4) % 2 == 0:
+                        rows.append(alpha[(y % 4) * 4 + x % 4])
+                    else:
+                        rows.append(10 + (13 + 53*x + 87*y + 43*k + 19*y*x + 17*y*k + 29*x*k) % 244)
+        maps.append((f'{name}.png', png(w, h, channels, rows)))
+    return tuple(maps)
+
+
+def write_maps(root):
+    for name, data in map_bytes():
+        (root / name).write_bytes(data)
+
+
+def textures():
+    for image in ('rgb.png', 'gray.png', 'rgba.png', 'odd.png', 'map.pfm'):
+        scalar = image == 'gray.png'
+        kind = 'float' if scalar else 'spectrum'
+        material = ('Material "dielectric" "texture roughness" "map"' if scalar else
+                    'Material "diffuse" "texture reflectance" "map"')
+        for wrap in ('repeat', 'clamp', 'black'):
+            for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
+                lookup = f'''Texture "map" "{kind}" "imagemap" "string filename" "{image}"
+    "string filter" "{filt}" "string wrap" "{wrap}" "float uscale" 1.8 "float vscale" 1.15
+    "float udelta" -0.13 "float vdelta" 0.27'''
+                text = room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
+                if not scalar:
+                    text = text.replace('"rgb reflectance" [0.6 0.65 0.7]', '"texture reflectance" "map"')
+                yield Case(f'texture/{image}/{filt}/{wrap}', text, (3,))
+    for encoding in ('linear', 'gamma 1.8', 'gamma 2.2'):
+        for image in ('rgb.png', 'odd.png', 'gray.png'):
+            for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
+                kind = 'float' if image == 'gray.png' else 'spectrum'
+                lookup = f'''Texture "map" "{kind}" "imagemap" "string filename" "{image}"
+    "string filter" "{filt}" "string encoding" "{encoding}"
+    "float uscale" 0.85 "float vscale" 0.83 "float udelta" -0.09 "float vdelta" 0.064'''
+                material = ('Material "diffuse" "texture displacement" "map"' if kind == 'float'
+                            else 'Material "diffuse" "texture reflectance" "map"')
+                text = room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
+                label = encoding.replace(' ', '-')
+                yield Case(f'texture/encoding/{label}/{image}/{filt}', text, (3,))
+    # A single rounded byte normal can reseed the layered material's random walk.
+    for image in ('normal.png', 'normal-odd.png', 'normal-rgba.png'):
+        for material in ('diffuse', 'coateddiffuse', 'dielectric'):
+            surface = f'Material "{material}" "string normalmap" "{image}"'
+            if material != 'diffuse':
+                surface += ' "float roughness" 0.13'
+            for mode in ('path', 'volpath', 'wavefront'):
+                wave = mode == 'wavefront'
+                text = room(surface, integrator='volpath' if wave else mode)
+                yield Case(f'texture/normal/{image}/{material}/{mode}', text, (3,), WAVE if wave else ())
+    for image, scale in (('alpha.png', 14), ('alpha-tiles.png', 1), ('alpha-half.png', 44)):
+        for filt in ('bilinear', 'trilinear', 'ewa'):
+            lookup = f'''Texture "map" "float" "imagemap" "string filename" "{image}"
+    "string filter" "{filt}" "float uscale" {scale} "float vscale" {scale}'''
+            for usage in ('roughness', 'displacement'):
+                material = ('Material "dielectric" "texture roughness" "map"' if usage == 'roughness'
+                            else 'Material "diffuse" "texture displacement" "map"')
+                text = room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
+                yield Case(f'texture/{image}/{filt}/{usage}', text, (3,))
+    for image in ('rgb.png', 'map.pfm'):
+        file = f'"string filename" "{image}"'
+        area = room().replace('"rgb L" [12 10 8]', file + ' "float scale" 9')
+        yield Case(f'texture/{image}/area', area, (3,))
+        projector = f'''AttributeBegin
+LookAt 1 3 -1 0 0 0 0 1 0
+LightSource "projection" {file} "float fov" 80
+AttributeEnd'''
+        yield Case(f'texture/{image}/projector', room(lights=projector), (3,))
+
+
+def texels():
+    """Isolate NPOT edge taps from unrelated differences in shading math."""
+    # A constant 13 x 7 source resizes to 16 x 8. With black wrap the normalized
+    # four-tap Lanczos weights inside the first and last columns sum to
+    # 0.93165505, and to 0.95630655 in the first and last rows. Apply the
+    # product before rounding once. Clamp and repeat preserve the source color.
+    colors = {'inside': (255, 197, 113), 'x': (238, 184, 105), 'y': (244, 188, 108),
+              'corner': (227, 176, 101), 'outside': (0, 0, 0)}
+    source = png(13, 7, 3, (b'\0' + bytes(colors['inside']) * 13) * 7)
+    samples = {
+        'center': (8, 4, 'inside'), 'left': (0, 4, 'x'), 'right': (15, 4, 'x'),
+        'top': (8, 0, 'y'), 'bottom': (8, 7, 'y'), 'tl': (0, 0, 'corner'),
+        'tr': (15, 0, 'corner'), 'bl': (0, 7, 'corner'), 'br': (15, 7, 'corner'),
+        'outside-x': (-1, 4, 'outside'), 'outside-y': (8, 8, 'outside'),
+    }
+
+    def scene(file, u=.5, v=.5, wrap='repeat', filt='point'):
+        lookup = f'''Texture "tile" "spectrum" "imagemap" "string filename" "{file}.png"
+    "string encoding" "linear" "string filter" "{filt}" "string wrap" "{wrap}"
+    "float uscale" 0 "float vscale" 0 "float udelta" {u} "float vdelta" {1-v}'''
+        text = room('Material "diffuse" "texture reflectance" "tile"')
+        return text.replace('WorldBegin', 'WorldBegin\n' + lookup)
+
+    def solid(label):
+        return png(1, 1, 3, b'\0' + bytes(colors[label]))
+
+    for wrap in ('black', 'clamp', 'repeat'):
+        for name, (x, y, expected) in samples.items():
+            if wrap != 'black':
+                if name not in ('tl', 'outside-x'):
+                    continue
+                expected = 'inside'
+            contrast = 'inside' if expected == 'outside' else 'outside'
+            assets = (('source.png', source), ('expected.png', solid(expected)),
+                      ('contrast.png', solid(contrast)))
+            for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
+                text = scene('source', (x + .5) / 16, (y + .5) / 8, wrap, filt)
+                yield Case(f'texel/{wrap}/{name}/{filt}', text, (3,), files=assets,
+                           control=scene('expected'), contrast=scene('contrast'))
+
+
+def patterns():
+    # Exercise transformed mappings and both classes of the texture evaluator.
+    # Move the mapping origin off the floor to avoid its coordinate singularity.
+    rgb = '"rgb tex1" [0.13 0.43 0.77] "rgb tex2" [0.61 0.32 0.15]'
+    scalar = '"float tex1" 0.07 "float tex2" 0.81'
+    kinds = {
+        'wrinkled': ('float', '"wrinkled" "integer octaves" 5 "float roughness" 0.65'),
+        'windy': ('float', '"windy"'),
+        'fbm': ('float', '"fbm" "integer octaves" 4 "float roughness" 0.42'),
+        'marble': ('spectrum', '"marble" "float scale" 5 "float variation" 0.36'),
+        'stack': ('spectrum', f'"mix" {rgb} "texture amount" "weight"'),
+    }
+    for category, pair in (('float', scalar), ('spectrum', rgb)):
+        kinds['direction/' + category] = (category, f'"directionmix" {pair} "vector3 dir" [0.24 0.95 0.19]')
+        kinds['checker3/' + category] = (category, f'"checkerboard" "integer dimension" 3 {pair}')
+        for coords in ('uv', 'planar', 'spherical', 'cylindrical'):
+            mapping = f'"string mapping" "{coords}"'
+            if coords == 'uv':
+                mapping += ' "float uscale" -4.5 "float vscale" 8.25 "float vdelta" -0.6'
+            elif coords == 'planar':
+                mapping += ' "vector3 v1" [0.94 0.77 -0.29] "vector3 v2" [0.1 0.28 0.85]'
+            for kind, fields in (
+                ('checkerboard', pair),
+                ('dots', pair.replace('tex1', 'inside').replace('tex2', 'outside')),
+                ('bilerp', pair.replace('tex1', 'v00').replace('tex2', 'v10')),
+                ('imagemap', '"string filename" "odd.png" "string filter" "ewa" "float maxanisotropy" 1.5'),
+            ):
+                kinds[f'{kind}/{coords}/{category}'] = (category, f'"{kind}" {fields} {mapping}')
+    for name, (category, spec) in kinds.items():
+        weight = ('Texture "weight" "float" "bilerp" "float v01" 0.75 "float v11" 0.55'
+                  if name == 'stack' else '')
+        lookup = f'''AttributeBegin
+Translate 0.26 0.13 0.42
+Rotate 37 1 2 3
+Scale 0.85 0.42 1.3
+{weight}
+Texture "map" "{category}" {spec}
+AttributeEnd'''
+        material = ('Material "diffuse" "texture displacement" "map"' if category == 'float'
+                    else 'Material "diffuse" "texture reflectance" "map"')
+        if category == 'float' and name.split('/')[0] in ('direction', 'dots', 'checkerboard', 'checker3'):
+            # A direction or a checker interval can be constant over a bump stencil.
+            material = 'Material "conductor" "texture roughness" "map"'
+        for mode in ('path', 'wavefront'):
+            wave = mode == 'wavefront'
+            text = room(material, integrator='volpath' if wave else mode)
+            text = text.replace('WorldBegin', 'WorldBegin\n' + lookup)
+            yield Case(f'pattern/{name}/{mode}', text, (59,), WAVE if wave else ())
+
+
+def moving():
+    # Exercise animated primitives directly and through a separately transformed instance.
+    mesh = ('Shape "trianglemesh" "point3 P" [-1 -1 0  1 -1 0  1 1 0  -1 1 0] '
+            '"integer indices" [0 1 2 0 2 3]')
+    motion = '''ActiveTransform StartTime
+Translate -0.3 0 0
+Rotate 19 0 1 0
+ActiveTransform EndTime
+Translate 0.42 0.11 0.29
+Rotate -27 0 1 0
+Scale 1.1 0.83 0.93
+ActiveTransform All'''
+    for label, shape in (('mesh', mesh), ('sphere', 'Shape "sphere" "float radius" 0.8')):
+        for kind in ('primitive', 'instance', 'both'):
+            definition = ''
+            geometry = motion + '\n' + shape
+            if kind != 'primitive':
+                body = geometry if kind == 'both' else shape
+                definition = f'ObjectBegin "object"\nMaterial "diffuse" "rgb reflectance" [0.42 0.42 0.42]\n{body}\nObjectEnd\n'
+                geometry = motion + '\nObjectInstance "object"'
+            for mode in ('path', 'wavefront', 'bdpt'):
+                wave = mode == 'wavefront'
+                scene = room(integrator='volpath' if wave else mode)
+                scene = scene.replace('Shape "sphere" "float radius" 0.8', geometry)
+                scene = scene.replace('WorldBegin\n', 'WorldBegin\n' + definition)
+                for coord in ('world', 'cameraworld', 'camera'):
+                    text = f'Option "rendercoordsys" "{coord}"\n' + scene
+                    yield Case(f'motion/{label}/{kind}/{mode}/{coord}', text, (23,), WAVE if wave else ())
+
+
+def measured_table(phi, theta, wavelengths):
+    """A small tensor file with positive, nonconstant BRDF and sampling data."""
+    fields = []
+
+    def add(name, shape, values, dtype=10):
+        assert len(values) == prod(shape)
+        data = bytes(values) if dtype == 1 else struct.pack(f'<{len(values)}f', *values)
+        fields.append((name.encode('ascii'), shape, dtype, data))
+
+    def grid(name, shape, base):
+        add(name, shape, [base + (i * 37 % 53) / 100 for i in range(prod(shape))])
+
+    add('description', (4,), b'test', 1)
+    add('jacobian', (1,), [1], 1)
+    for name, axis in (('phi_i', phi), ('theta_i', theta), ('wavelengths', wavelengths)):
+        add(name, (len(axis),), axis)
+    grid('ndf', (3, 4), .32)
+    grid('sigma', (3, 5), .63)
+    angles = (len(phi), len(theta))
+    grid('vndf', (*angles, 3, 5), .17)
+    grid('luminance', (*angles, 4, 4), .21)
+    grid('spectra', (*angles, len(wavelengths), 4, 4), .08)
+
+    # Offsets are absolute. Field shapes are ordered from outermost to
+    # innermost, with the horizontal coordinate varying fastest.
+    header = b'tensor_file\0\1\0' + struct.pack('<I', len(fields))
+    offset = len(header) + sum(13 + len(key) + 8 * len(shape) for key, shape, _, _ in fields)
+    for key, shape, dtype, data in fields:
+        header += struct.pack('<H', len(key)) + key + struct.pack('<HBQ', len(shape), dtype, offset)
+        header += struct.pack(f'<{len(shape)}Q', *shape)
+        offset += len(data)
+    return header + b''.join(data for _, _, _, data in fields)
+
+
+def measured():
+    for name, phi, theta, wavelengths in (
+        ('single', (0,), (0,), (500,)),
+        ('isotropic', (0,), (0, .2, .8, 1.57), (405, 525, 645, 765)),
+        # Widely separated knots expose an intermediate float subtraction.
+        ('wide', (0,), (0, .2, .8, 1.57), (362.7, 828.125)),
+        # At least 17 wavelengths take the optimized interval search on AVX.
+        ('dense', (0,), (0, .4, .8, 1.2, 1.57), tuple(range(360, 831, 10))),
+        ('anisotropic', (-3.1415927, -1.38, 0, 1.38, 3.1415927),
+         (0, .31, .62, .930001, 1.24, 1.55), (360, 395, 540, 690, 830)),
+    ):
+        files = (('sample.bsdf', measured_table(phi, theta, wavelengths)),)
+        material = 'Material "measured" "string filename" "sample.bsdf"'
+        for mode in ('path', 'volpath', 'wavefront', 'bdpt', 'lightpath'):
+            wave = mode == 'wavefront'
+            scene = room(material, integrator='volpath' if wave else mode)
+            yield Case(f'measured/{name}/{mode}', scene, (0, 11), WAVE if wave else (),
+                       replay=mode in ('path', 'volpath', 'wavefront'), files=files)
+
+
+def integrators():
+    # Exercise each additional image-producing CPU integrator with illumination
+    # it supports. Random walks cannot directly sample point lights.
+    materials = {
+        'diffuse': 'Material "diffuse" "rgb reflectance" [0.62 0.32 0.17]',
+        'glass': 'Material "dielectric" "float eta" 1.5',
+        'metal': 'Material "conductor" "float roughness" 0.16',
+    }
+    for name, material in materials.items():
+        for mode in ('randomwalk', 'lightpath', 'sppm'):
+            settings = '"integer photonsperiteration" 1024 "float radius" 0.35' if mode == 'sppm' else ''
+            scene = room(material, integrator=mode, options=settings)
+            yield Case(f'integrator/{mode}/{name}', scene, (4, 37), replay=mode == 'randomwalk')
+    for cosine in ('true', 'false'):
+        for distance in ('0.25', '8'):
+            options = f'"bool cossample" {cosine} "float maxdistance" {distance}'
+            scene = room(integrator='ambientocclusion').replace('"integer maxdepth" 6', options)
+            yield Case(f'integrator/ao/{cosine}/{distance}', scene, (4, 37), replay=True)
+    for light in ('true', 'false'):
+        for bsdf in ('true', 'false'):
+            settings = f'"bool samplelights" {light} "bool samplebsdf" {bsdf}'
+            scene = room(materials['metal'], integrator='simplepath', options=settings)
+            yield Case(f'integrator/simplepath/{light}/{bsdf}', scene, (4, 37), replay=True)
+
+    # SimpleVolPath supports area and infinite lights and no surface scattering.
+    sky = 'LightSource "infinite" "rgb L" [0.22 0.34 0.71]'
+    for name, medium in (
+        ('grid', FOG.replace('"homogeneous"', GRID)),
+        ('anisotropic', FOG.replace('"homogeneous"', GRID) + ' "float g" 0.75'),
+        ('emission', FOG + ' "rgb Le" [0.8 0.4 0.2]'),
+    ):
+        for depth in ((1, 4) if name == 'anisotropic' else (0, 4)):
+            scene = medium_scene(medium, sky, objects='').format(
+                integrator=f'Integrator "simplevolpath" "integer maxdepth" {depth}')
+            yield Case(f'integrator/simplevolpath/{name}/d{depth}', scene, (4, 37), replay=True)
+
+
+def sampling():
+    variants = {
+        'independent': '"integer pixelsamples" 16',
+        'stratified': '"integer xsamples" 3 "integer ysamples" 5',
+        'pmj02bn': '"integer pixelsamples" 16',
+    }
+    for sampler in ('sobol', 'paddedsobol', 'zsobol', 'halton'):
+        for scramble in ('none', 'permutedigits', 'owen', 'fastowen'):
+            if sampler == 'halton' and scramble == 'fastowen':
+                continue
+            variants[f'{sampler}/{scramble}'] = (
+                f'"integer pixelsamples" 16 "string randomization" "{scramble}"')
+    for label, args in variants.items():
+        sampler = label.split('/')[0]
+        spec = f'"{sampler}" {args}'
+        for mode in ('path', 'wavefront'):
+            wave = mode == 'wavefront'
+            text = room(sampler=spec, integrator='volpath' if wave else mode, lights=THREE)
+            yield Case(f'sampler/{label}/{mode}', text, (7,), WAVE if wave else (), replay=True)
+    # Honor an explicit zero, sampler-specific seed, or both, in the presence
+    # of a nonzero --seed. The medium also uses the scene-wide seed.
+    for option in (None, 0, 311):
+        for local in (None, 0, 719):
+            for mode in ('volpath', 'wavefront', 'bdpt', 'mlt'):
+                wave = mode == 'wavefront'
+                directive = 'Integrator "volpath"' if wave else f'Integrator "{mode}"'
+                if mode == 'mlt':
+                    directive += ' "integer bootstrapsamples" 512 "integer chains" 16 "integer mutationsperpixel" 16'
+                text = medium_scene(FOG, POINT).format(integrator=directive + ' "integer maxdepth" 3')
+                if option is not None:
+                    text = f'Option "seed" {option}\n' + text
+                if local is not None:
+                    text = text.replace('"sobol"', f'"independent" "integer seed" {local}')
+                else:
+                    text = text.replace('"sobol"', '"independent"')
+                # Move the global seed between CLI and scene while retaining
+                # any sampler-specific seed. Include an explicit zero.
+                if option is None:
+                    control, seed = 'Option "seed" 91\n' + text, 0
+                else:
+                    control, seed = text.split('\n', 1)[1], option
+                # For this fog fixture the CPU path and BDPT use the sampler
+                # stream. MLT has its own primary samples. Wavefront also
+                # takes the scene seed into account in its medium queues.
+                global_seed = 91 if option is None else option
+                sampler_seed = global_seed if local is None else local
+                key = (sampler_seed,)
+                if mode == 'mlt':
+                    key = (global_seed,)
+                elif wave:
+                    key = (global_seed, sampler_seed)
+                yield Case(f'seed/{mode}/scene-{option}/sampler-{local}', text, (91,), WAVE if wave else (),
+                           control=control, control_seed=seed, seed_key=key)
+
+
+def cameras():
+    start = 'LookAt 0 1.6 -5  0 0.95 0.5  0 1 0'
+    move = f'''TransformTimes 1 3
+ActiveTransform StartTime
+{start}
+ActiveTransform EndTime
+LookAt -1 2.1 -4.3  0.1 0.95 0.6  0 1 0
+ActiveTransform All'''
+    controls = {
+        'perspective': '"perspective" "float fov" 36',
+        'lens': '"perspective" "float fov" 36 "float lensradius" 0.2 "float focaldistance" 5.1',
+        'orthographic': '"orthographic"',
+        'spherical': '"spherical"',
+    }
+    for name, model in controls.items():
+        for mode in ('path', 'wavefront', 'bdpt'):
+            wave = mode == 'wavefront'
+            text = room(integrator='volpath' if wave else mode)
+            # Only perspective cameras support the reverse importance queries in BDPT.
+            if mode == 'bdpt' and name not in ('perspective', 'lens'):
+                continue
+            text = text.replace(start, move).replace(controls['perspective'], model +
+                                ' "float shutteropen" 1.2 "float shutterclose" 2.75')
+            for flag, args in (('full', ()), ('center', ('--disable-pixel-jitter',)),
+                               ('fixed', ('--disable-wavelength-jitter',))):
+                yield Case(f'camera/{name}/{mode}/{flag}', text, (19,), (WAVE if wave else ()) + args)
+    for name in ('box', 'triangle', 'gaussian', 'mitchell', 'sinc'):
+        for mode in ('path', 'wavefront', 'bdpt'):
+            wave = mode == 'wavefront'
+            spec = f'PixelFilter "{name}" "float xradius" 1.3 "float yradius" 2.7'
+            text = room(integrator='volpath' if wave else mode).replace(start, spec + '\n' + start)
+            yield Case(f'filter/{name}/{mode}', text, (13,), WAVE if wave else ())
+
+
+def surfaces():
+    materials = {
+        'conductor': '"conductor" "float uroughness" 0.05 "float vroughness" 0.3',
+        'glass': '"dielectric" "float eta" 1.47 "float roughness" 0.07',
+        'thin': '"thindielectric" "float eta" 1.35',
+        'transmission': '"diffusetransmission" "rgb transmittance" [0.09 0.21 0.67]',
+        'diffuse': '"diffuse" "rgb reflectance" [0.5 0.6 0.7]',
+        'coated': '"coateddiffuse" "rgb reflectance" [0.39 0.63 0.11] "float roughness" 0.15',
+        'subsurface': '"subsurface" "string name" "Apple" "float scale" 0.3',
+        'hair': '"hair" "float eumelanin" 0.78 "float beta_m" 0.13',
+    }
+    for name, model in materials.items():
+        for mode in ('volpath', 'wavefront', 'diffuse'):
+            text = room('Material ' + model, integrator='volpath')
+            flags = {'wavefront': WAVE, 'diffuse': ('--force-diffuse',), 'volpath': ()}
+            yield Case(f'surface/{name}/{mode}', text, (5,), flags[mode])
+    for geometry in (
+            'Shape "disk" "float radius" 1.05 "float innerradius" 0.125 "float phimax" 291',
+            'Shape "cylinder" "float radius" 0.42 "float zmin" -1 "float zmax" 1',
+            'Shape "sphere" "float radius" 0.8 "float zmin" -0.45 "float phimax" 269',
+            'Shape "bilinearmesh" "point3 P" [-1 -1 0  1 -1 0.7  -1 1 0.15  1 1 -0.5] "integer indices" [0 1 2 3]',
+            'Shape "curve" "point3 P" [-1 -1 0 1 0 0 -1 0.5 0 1 1 0] "float width" 0.2',
+    ):
+        name = geometry.split('"')[1]
+        for mode in ('path', 'wavefront'):
+            wave = mode == 'wavefront'
+            text = room(integrator='volpath' if wave else mode)
+            for transformed in (False, True):
+                shape = ('Rotate 21 0 1 0\nScale -1.1 0.96 0.93\n' if transformed else '') + geometry
+                source = text.replace('Shape "sphere" "float radius" 0.8', shape)
+                kind = 'reversed' if transformed else 'plain'
+                yield Case(f'geometry/{name}/{kind}/{mode}', source, (5,), WAVE if wave else ())
+
+
+def mix_scene(choice, names=('ab', 'c', 'third'), *, reorder=False):
+    a, b, c = names
+    definitions = [f'MakeNamedMaterial "{name}" "string type" "diffuse" '
+                   f'"rgb reflectance" [{v} {v} {v}]' for name, v in zip(names, (0.1, 0.5, 0.9))]
+    if reorder:
+        definitions.reverse()
+    materials = '\n'.join(definitions)
+    return f'''Film "rgb" "bool savefp16" false "integer xresolution" 96 "integer yresolution" 64
+PixelFilter "box"
+LookAt 0 0 -2  0 0 0  0 1 0
+Camera "perspective" "float fov" 36
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "distant" "point3 from" [0 0 -1] "point3 to" [0 0 0] "rgb L" [1 1 1]
+{materials}
+MakeNamedMaterial "pair" "string type" "mix" "string materials" ["{a}" "{b}"] "float amount" 0.5
+{choice}
+Shape "disk" "float radius" 7
+'''
+
+
+def mixtures():
+    # Two levels sharing (p, wo) must draw from distinct name pairs. With a
+    # reused draw one of the two children would never be selected.
+    for mode in ('path', 'wavefront'):
+        flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+        if mode == 'wavefront':
+            flags += WAVE
+        for label, names in (('base', ('ab', 'c', 'third')), ('boundary', ('a', 'bc', 'third')),
+                             ('utf8', ('café', 'silver', 'third'))):
+            a, b, c = names
+            variants = {
+                'pair': ('NamedMaterial "pair"', (0.5, 0.5, 0)),
+                'nested': (f'Material "mix" "string materials" ["pair" "{c}"] "float amount" 0.5',
+                           (0.25, 0.25, 0.5)),
+                'reversed': (f'Material "mix" "string materials" ["{b}" "{a}"] "float amount" 0.375',
+                             (0.375, 0.625, 0)),
+            }
+            for name, (choice, probabilities) in variants.items():
+                text = mix_scene(choice, names, reorder=name == 'reversed')
+                yield Case(f'mix/{label}/{mode}/{name}', text, (0,), flags, (96, 64), True, probabilities)
+        # Also exercise an amount texture and the fully opaque endpoints.
+        for label, amount in (('zero', 0), ('half', 0.5), ('one', 1)):
+            choice = f'''Texture "density" "float" "constant" "float value" {amount}
+Material "mix" "string materials" ["ab" "c"] "texture amount" "density"'''
+            yield Case(f'mix/amount/{mode}/{label}', mix_scene(choice), (0,), flags, (96, 64),
+                       True, (1 - amount, amount, 0))
+
+
+def scalar_textures(fp64):
+    """Check the channel with single-channel controls rendered by each program."""
+    def tile(*values, bits=8, **options):
+        sample = struct.pack('>' + ('H' if bits == 16 else 'B') * len(values), *values)
+        return png(8, 8, len(values), (b'\0' + sample * 8) * 8, bits=bits, **options)
+
+    def scene(name, filt, scale, encoding='linear', spectrum=False):
+        kind = 'spectrum' if spectrum else 'float'
+        lookup = f'''Texture "t" "{kind}" "imagemap" "string filename" "{name}.png"
+    "string encoding" "{encoding}" "string filter" "{filt}"
+    "float uscale" {scale} "float vscale" {scale} "float udelta" 0.4375 "float vdelta" 0.4375'''
+        material = ('Material "diffuse" "texture reflectance" "t"' if spectrum else
+                    'Material "conductor" "texture roughness" "t"')
+        return room(material).replace('WorldBegin', 'WorldBegin\n' + lookup)
+
+    # The mean of these RGB channels is code 85 in either precision. In the
+    # interior of a filter, average after bilinear interpolation can round
+    # differently from interpolating a precomputed mean. Use texel centers
+    # and the last mip for that check. Nonzero EWA footprints exercise taps.
+    rgb = (0, 85, 170)
+    gray, mean, alpha = tile(26), tile(85), tile(204)
+    keyed = struct.pack('>HHH', *rgb)
+    one_bit = png(8, 8, 1, b'\0\xff' * 8, bits=1, transparency=b'\0\1')
+    for label, image, expected, wrong, encoding in (
+        ('rgb', tile(*rgb), mean, tile(0), 'linear'),
+        ('opaque', tile(*rgb, 255), mean, tile(255), 'linear'),
+        ('rgba', tile(*rgb, 204), alpha, mean, 'linear'),
+        ('rgba-srgb', tile(*rgb, 204), alpha, tile(154), 'sRGB'),
+        ('ya', tile(26, 204), alpha, gray, 'sRGB'),
+        ('ya-opaque', tile(26, 255), gray, tile(255), 'linear'),
+        ('ya16', tile(6425, 50153, bits=16), tile(50153, bits=16), gray, 'linear'),
+        ('ya16-near', tile(6425, 65534, bits=16), tile(65534, bits=16), gray, 'linear'),
+        ('rgba16-near', tile(0, 21845, 43690, 65534, bits=16), tile(65534, bits=16), mean, 'linear'),
+        ('key-gray16', tile(63599, bits=16, transparency=struct.pack('>H', 63599)), tile(0), gray, 'linear'),
+        ('palette', tile(0, palette=bytes(rgb), transparency=b'\xcc'), alpha, mean, 'linear'),
+        ('palette-opaque', tile(0, palette=bytes(rgb), transparency=b'\xff'), mean, tile(255), 'linear'),
+        ('key-rgb', tile(*rgb, transparency=keyed), tile(0), mean, 'linear'),
+        ('unused-key', tile(*rgb, transparency=bytes(6)), mean, tile(255), 'linear'),
+        ('key-gray', tile(26, transparency=b'\0\x1a'), tile(0), gray, 'linear'),
+        ('key-1bit', one_bit, tile(0), tile(255), 'linear'),
+    ):
+        files = (('source.png', image), ('expected.png', expected), ('contrast.png', wrong))
+        for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
+            for footprint, scale in (('center', 0), ('last', 10000), ('weighted', 0.6)):
+                if footprint == 'weighted' and filt != 'ewa':
+                    continue
+                yield Case(f'scalar/{label}/{filt}/{footprint}', scene('source', filt, scale, encoding),
+                           (3,), files=files, control=scene('expected', filt, scale),
+                           contrast=scene('contrast', filt, scale))
+
+    # A single barely transparent texel can round to opaque in the lowest
+    # mip. The original image still has meaningful alpha everywhere.
+    for label, base in (('sparse-rgba', rgb), ('sparse-ya', (26,))):
+        texels = [bytes((*base, 254 if i == 63 else 255)) for i in range(64)]
+        data = b''.join(b'\0' + b''.join(texels[i:i+8]) for i in range(0, 64, 8))
+        image = png(8, 8, len(base) + 1, data)
+        wrong = mean if len(base) == 3 else gray
+        files = (('source.png', image), ('expected.png', tile(255)), ('contrast.png', wrong))
+        for filt, scale in (('point', 0), ('bilinear', 0), ('trilinear', 10000), ('ewa', 10000)):
+            yield Case(f'scalar/{label}/{filt}', scene('source', filt, scale),
+                       (3,), files=files, control=scene('expected', filt, scale),
+                       contrast=scene('contrast', filt, scale))
+
+    # Spectrum reads ignore alpha.
+    for label, image, color, wrong in (
+        ('rgba', tile(*rgb, 204), tile(*rgb), alpha),
+        ('ya', tile(26, 204), gray, alpha),
+        ('key-gray', one_bit, tile(255), tile(0)),
+        ('palette', tile(0, palette=bytes(rgb), transparency=b'\xcc'), tile(*rgb), alpha),
+    ):
+        files = (('source.png', image), ('expected.png', color), ('contrast.png', wrong))
+        for filt, scale in (('point', 0), ('ewa', 0.6), ('trilinear', 10000)):
+            yield Case(f'color/{label}/{filt}', scene('source', filt, scale, spectrum=True),
+                       (3,), files=files, control=scene('expected', filt, scale, spectrum=True),
+                       contrast=scene('contrast', filt, scale, spectrum=True))
+
+    for source, code in (('alpha', 121), ('alpha-half', 131 if fp64 else 132)):
+        files = (('expected.png', tile(code)), ('contrast.png', tile(code + 1)))
+        yield Case(f'scalar/{source}/quantization', scene(source, 'trilinear', 10000),
+                   (3,), files=files, control=scene('expected', 'trilinear', 10000),
+                   contrast=scene('contrast', 'trilinear', 10000))
+
+
+def varying_alpha():
+    """Use the same irregular alpha field as a linear single-channel texture."""
+    w, h = 13, 7
+    pixels = [(17 + (43 * x + y) % 207, (29 * x + 11 * y) % 256, 201,
+               12 + (31 * x + 7 * y + 9 * x * y) % 156)
+              for y in range(h) for x in range(w)]
+
+    def rows(channels):
+        return b''.join(b'\0' + bytes(v for p in pixels[i:i+w] for v in channels(p))
+                        for i in range(0, len(pixels), w))
+
+    expected = png(w, h, 1, rows(lambda p: p[-1:]))
+    contrast = png(w, h, 1, rows(lambda p: (231,)))
+    rgba = png(w, h, 4, rows(lambda p: p))
+    ya = png(w, h, 2, rows(lambda p: p[::3]))
+    # TGA has a top-left image origin here. QOI uses literal RGBA opcodes.
+    def tga(gray):
+        hdr = struct.pack('<BBB9xHHBB', 0, 0, 3 if gray else 2, w, h, 16 if gray else 32, 0x28)
+        return hdr + b''.join(bytes((r, a) if gray else (b, g, r, a)) for r, g, b, a in pixels)
+
+    qoi = (struct.pack('>4sIIBB', b'qoif', w, h, 4, 0) +
+           b''.join(bytes((255, *p)) for p in pixels) + b'\0' * 7 + b'\1')
+
+    def scene(filename, filt, wrap, role):
+        encoding = 'sRGB' if filename.startswith('input.') else 'linear'
+        spec = f'''Texture "t" "float" "imagemap" "string filename" "{filename}"
+    "string filter" "{filt}" "string wrap" "{wrap}" "string encoding" "{encoding}"
+    "float uscale" 1.125 "float vscale" 0.75 "float udelta" -0.125'''
+        if role == 'bump':
+            text = room('Material "diffuse" "texture displacement" "t"')
+        elif role == 'mask':
+            text = room().replace('"float radius" 0.8', '"float radius" 0.8 "texture alpha" "t"')
+        else:
+            text = room('Material "conductor" "texture roughness" "t"')
+        return text.replace('WorldBegin', 'WorldBegin\n' + spec)
+
+    for label, filename, data in (('rgba', 'input.png', rgba), ('ya', 'input.png', ya),
+                                  ('tga-rgba', 'input.tga', tga(False)),
+                                  ('tga-ya', 'input.tga', tga(True)),
+                                  ('qoi', 'input.qoi', qoi)):
+        files = ((filename, data), ('expected.png', expected), ('contrast.png', contrast))
+        for filt in ('point', 'bilinear', 'trilinear', 'ewa'):
+            for wrap in ('black', 'clamp', 'repeat'):
+                if filename != 'input.png' and wrap != 'repeat':
+                    continue
+                for role in ('roughness', 'bump', 'mask', 'disabled'):
+                    if role == 'disabled' and (filt != 'ewa' or wrap != 'repeat'):
+                        continue
+                    flags = ('--disable-image-textures',) if role == 'disabled' else ()
+                    name = f'alpha/{label}/{filt}/{wrap}/{role}'
+                    yield Case(name, scene(filename, filt, wrap, role), (3,), flags, files=files,
+                               control=scene('expected.png', filt, wrap, role),
+                               contrast=scene('contrast.png', filt, wrap, role))
+
+
+def decoding():
+    """Convert a known byte into a visible decision on each camera sample."""
+    # A scale makes a change of even one dark byte visible. The controls use
+    # constant amounts so an accidental sRGB conversion cannot cancel out.
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+
+    def scene(spec):
+        return mix_scene(f'''Texture "amount" "float" {spec}
+Material "mix" "string materials" ["ab" "c"] "texture amount" "amount"''')
+
+    def solid(value):
+        return scene(f'"constant" "float value" {value}')
+
+    for encoding, exponent in (('linear', 1), ('gamma 1.8', 1.8), ('gamma 2.2', 2.2)):
+        for code in (1, 5, 11, 137):
+            gain = 0.375 / (code / 255) ** exponent
+            for size, nc in ((1, 1), (8, 3)):
+                data = png(size, size, nc, (b'\0' + bytes([code]) * (size * nc)) * size)
+                spec = f'''"imagemap" "string filename" "dark.png" "string filter" "point"
+    "string encoding" "{encoding}" "float uscale" 0 "float vscale" 0 "float scale" {gain}'''
+                name = f'decode/{encoding.replace(" ", "-")}/{code}/{nc}'
+                yield Case(name, scene(spec), flags=flags, size=(96, 64),
+                           files=(('dark.png', data),), control=solid(.375), contrast=solid(.25))
+
+
+def edges():
+    # The center column is exactly on the closed face of a triangle bound.
+    for side, left, right, row in (('min', 0, 2, '011'), ('max', -2, 0, '110'), ('both', -2, 2, '111')):
+        text = f'''Film "rgb" "integer xresolution" 3 "integer yresolution" 3 "bool savefp16" false
+PixelFilter "box"
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
+    "point3 P" [{left} -2 2  {right} -2 2  {right} 2 2  {left} 2 2]
+'''
+        for accel in ('bvh', 'kdtree'):
+            scene = text.replace('WorldBegin', f'Accelerator "{accel}"\nWorldBegin')
+            for mode in ('path', 'wavefront'):
+                flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+                if mode == 'wavefront':
+                    flags += WAVE
+                yield Case(f'edge/{side}/{accel}/{mode}', scene, (0,), flags, (3, 3), mask=row * 3)
+
+
+# Unequal edge lengths make siblings finish subdivision at different depths.
+# The displacement changes the directions of adjacent face normals.
+PLY = '''ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+property float u
+property float v
+element face 2
+property list uchar int vertex_indices
+end_header
+-3 -2 0 0 0
+2.6 -2 0.3 1 0
+1.5 1.7 0.12 1 1
+-2.3 2 0 0 1
+3 0 1 2
+3 0 2 3
+'''
+
+
+def displacements():
+    for length in ('0.11', '0.075', '0.05'):
+        text = f'''Film "rgb" "integer xresolution" 24 "integer yresolution" 16 "bool savefp16" false
+LookAt 0 0 -4 0 0 0 0 1 0
+Camera "perspective" "float fov" 38
+Sampler "sobol" "integer pixelsamples" 4
+Integrator "volpath" "integer maxdepth" 3
+WorldBegin
+LightSource "point" "point3 from" [-0.5 1.8 -3] "rgb I" [18 12 29]
+Texture "height" "float" "imagemap" "string filename" "gray.png" "string filter" "bilinear"
+Material "diffuse" "rgb reflectance" [0.2 0.4 0.8]
+Shape "plymesh" "string filename" "offset.ply" "texture displacement" "height" "float edgelength" {length}
+'''
+        yield Case(f'displacement/{length}', text, (0, 7), replay=True)
+
+
+def slab_rays(fp64):
+    # A nonzero direction can have an infinite reciprocal. The center ray
+    # still crosses the plane at t = 1, then reaches the emitter at t = 2.
+    delta = 2.0 ** (-1026 if fp64 else -130)
+    controls = {
+        'parallel': (0, 0, True),
+        'outside': (-1, 0, False),
+        'enter': (-1, 1, True),
+        'exit': (1, -1, False),
+        'within': (3, -1, True),
+        'front': (0, 1, True),
+        'back': (0, -1, False),
+    }
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    for axis, label in enumerate('xyz'):
+        def xyz(x, y, z):
+            v = (x, y, z)
+            return ' '.join(str(k) for k in v[-axis:] + v[:-axis])
+
+        def emitter(width, y, level):
+            points = [xyz(0, y, -1), xyz(width, y, 0), xyz(0, y, 1)]
+            return f'''AttributeBegin
+    AreaLightSource "diffuse" "bool twosided" true "rgb L" [{level} {level} {level}]
+    Shape "trianglemesh" "point3 P" [{' '.join(points)}] "integer indices" [0 1 2]
+AttributeEnd
+'''
+
+        def camera(x, dx, accelerator):
+            return f'''Option "rendercoordsys" "world"
+Film "rgb" "integer xresolution" 3 "integer yresolution" 3 "bool savefp16" false
+PixelFilter "box"
+LookAt {xyz(x, 0, 0)} {xyz(x + dx, 1, 0)} {xyz(0, 0, 1)}
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+Accelerator "{accelerator}"
+WorldBegin
+'''
+
+        for accelerator, wave in (('bvh', False), ('bvh', True), ('kdtree', False)):
+            mode = 'wavefront' if wave else accelerator
+            for name, (offset, direction, hits) in controls.items():
+                text = camera(offset * delta, direction * delta, accelerator) + emitter(1, 2, 1)
+                args = flags + (WAVE if wave else ())
+                mask = '010110010' if hits else '000100000'
+                yield Case(f'slab/{label}/{mode}/{name}', text, (0,), args, (3, 3), mask=mask)
+        # Moving through the first subtree can leave a more distant node
+        # ahead of a closer coplanar sibling on the traversal stack.
+        triangles = ''.join(emitter(w, y, power) for w, y, power in
+                            ((1, 2, 1), (-8, 3, 0.25), (-8, 5, 0.125), (-8, 7, 0.0625)))
+        for x in (0, -0.125, 0.125):
+            text = camera(x, 0, 'kdtree') + triangles
+            control = camera(x, 0, 'bvh') + triangles
+            yield Case(f'slab/siblings/{label}/{x}', text, (0,), flags, (3, 3), control=control)
+
+
+def scaled_instances(fp64):
+    # The target stays two units in front of the camera. Only object-space
+    # coordinates change, crossing both limits of squared direction length.
+    limit = 538 if fp64 else 75
+    extreme = 560 if fp64 else 80
+    for axis, label in enumerate('yzx'):
+        def xyz(x, y, z):
+            v = (x, y, z)
+            return ' '.join(str(k) for k in v[-axis:] + v[:-axis])
+
+        def scene(power, accel, geometry='triangle'):
+            h = 2.0 ** (1 - power)
+            target = ' '.join(xyz(x, h, z) for x, z in ((-.25, -.25), (.25, -.25), (0, .25)))
+            shape = f'Shape "trianglemesh" "point3 P" [{target}] "integer indices" [0 1 2]'
+            if geometry != 'triangle':
+                line = ' '.join(xyz(x, h, 0) for x in (-.3, -.1, .1, .3))
+                shape = f'Shape "curve" "string type" "{geometry}" "float width" .1 "point3 P" [{line}]'
+                if geometry == 'ribbon':
+                    n = xyz(0, -1, 0)
+                    shape += f' "normal N" [{n} {n}]'
+            light = ' '.join(xyz(x, 4, z) for x, z in ((-2, -2), (2, -2), (2, 2), (-2, 2)))
+            return f'''Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 3
+PixelFilter "box"
+LookAt 0 0 0 {xyz(0, 1, 0)} {xyz(0, 0, 1)}
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+Accelerator "{accel}"
+WorldBegin
+ObjectBegin "target"
+    {shape}
+ObjectEnd
+AttributeBegin
+    Scale {xyz(1, 2.0 ** power, 1)}
+    ObjectInstance "target"
+AttributeEnd
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+Shape "trianglemesh" "point3 P" [{light}] "integer indices" [0 1 2 0 2 3]
+'''
+        for mode in ('bvh', 'kdtree', 'wavefront'):
+            accel = 'kdtree' if mode == 'kdtree' else 'bvh'
+            flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+            if mode == 'wavefront':
+                flags += WAVE
+            for kind, power in (('subnormal', limit - 1), ('underflow', limit),
+                                ('large', extreme), ('small', -extreme)):
+                for shape in ('triangle', 'flat', 'cylinder', 'ribbon'):
+                    family = 'instance' if shape == 'triangle' else f'curve/{shape}'
+                    yield Case(f'{family}/{label}/{mode}/{kind}', scene(power, accel, shape),
+                               flags=flags, size=(3, 3), mask='111101111',
+                               control=scene(0, 'bvh', shape))
+
+
+def closest_hits():
+    # Both surfaces cover the center. Their material is the only visible
+    # evidence of which primitive won the equal-distance comparison.
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    for shape in ('bilinear', 'triangle', 'curve'):
+        for sign, view in ((-1, 'left'), (0, 'center'), (1, 'right')):
+            x = sign * (1 if shape == 'curve' else 2)
+            hdr = f'''Option "rendercoordsys" "world"
+LookAt {x} 0 -2 0 0 0 0 1 0
+Camera "perspective" "float fov" 45
+Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 1
+PixelFilter "box"
+Integrator "path" "integer maxdepth" {int(shape == 'curve')}
+WorldBegin
+'''
+            if shape == 'curve':
+                hdr += 'LightSource "point" "point3 from" [1 0 -2] "rgb I" [10 10 10]\n'
+            parts = []
+            for side, color in ((-1, '1 0 0'), (1, '0 1 0')):
+                if shape == 'curve':
+                    cx, cz = side / 16, side / 32
+                    points = ' '.join(f'{cx} {i} {cz}' for i in (-1.5, -.5, .5, 1.5))
+                    surface = f'''Material "diffuse" "rgb reflectance" [{color}]
+Shape "curve" "string type" "flat" "float width" .5 "integer splitdepth" 0 "point3 P" [{points}]'''
+                else:
+                    left, right = side / 2 - 1, side / 2 + 1
+                    kind = ('"bilinearmesh"' if shape == 'bilinear' else
+                            '"trianglemesh" "integer indices" [0 1 2 2 1 3]')
+                    surface = f'''AreaLightSource "diffuse" "rgb L" [{color}] "bool twosided" true
+Shape {kind} "point3 P" [{left} -1 0 {right} -1 0 {left} 1 0 {right} 1 0]'''
+                parts.append(f'AttributeBegin\n{surface}\nAttributeEnd\n')
+            for order, pair in (('forward', parts), ('reverse', parts[::-1])):
+                yield Case(f'tie/{shape}/{view}/{order}', hdr + ''.join(pair),
+                           flags=flags, size=(1, 1), replay=True)
+
+    hdr = '''LookAt 0 0 0 0 0 2 0 1 0
+Camera "perspective" "float fov" 45
+Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 1
+PixelFilter "box"
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "point" "point3 from" [0 0 0] "rgb I" [10 10 10]
+MakeNamedMaterial "left" "string type" "diffuse" "rgb reflectance" [1 0 0]
+MakeNamedMaterial "right" "string type" "diffuse" "rgb reflectance" [0 1 0]
+'''
+    tri = '''AttributeBegin
+NamedMaterial "left"
+Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-1 -1 2 1 -1 2 0 1 2]
+AttributeEnd
+'''
+    fiber = ('Shape "curve" "string type" "flat" "float width" .5 "integer splitdepth" 0 '
+             '"point3 P" [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\n')
+    cur = 'AttributeBegin\nNamedMaterial "right"\n' + fiber + 'AttributeEnd\n'
+    for label, scene in (('triangle-first', tri + cur), ('curve-first', cur + tri)):
+        yield Case(f'tie/mixed/{label}', hdr + scene, flags=flags, size=(1, 1), replay=True)
+
+    # Reusing a direct-curve cache across definitions can retain an index
+    # into the previous object, even when both graphics states are identical.
+    defs = ''.join(f'ObjectBegin "fiber{i}"\n{fiber}ObjectEnd\n' for i in range(4))
+    # Keep one instance transform in the control as well. Even an identity
+    # transform propagates point error into the spawned shadow ray.
+    control = (hdr + 'NamedMaterial "right"\nObjectBegin "fiber"\n' + fiber +
+               'ObjectEnd\nObjectInstance "fiber"\n')
+    for target in (0, 3):
+        text = hdr + 'NamedMaterial "right"\n' + defs + f'ObjectInstance "fiber{target}"\n'
+        yield Case(f'assembly/curves/{target}', text, flags=flags, size=(1, 1),
+                   replay=True, control=control)
+
+
+def packet_ties():
+    """Exercise original leaf boundaries, packet boundaries and mixed shape dispatch."""
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    owners = (('red', '1 0 0'), ('green', '0 1 0'))
+    header = '''Option "rendercoordsys" "world"
+LookAt 0 0 -2 0 0 0 0 1 0
+Camera "perspective" "float fov" 45
+Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 1
+PixelFilter "box"
+Integrator "path" "integer maxdepth" 1
+Accelerator "bvh"
+WorldBegin
+LightSource "point" "point3 from" [0 0 -2] "rgb I" [8 8 8]
+Texture "opaque" "float" "constant" "float value" 1
+'''
+    for owner, color in owners:
+        header += f'MakeNamedMaterial "{owner}" "string type" "diffuse" "rgb reflectance" [{color}]\n'
+
+    def part(owner, shape):
+        return f'AttributeBegin\nNamedMaterial "{owner}"\n{shape}\nAttributeEnd\n'
+
+    def triangle(face, offset=0, alpha=False):
+        opaque = ' "texture alpha" "opaque"' if alpha else ''
+        return (f'Shape "trianglemesh" "integer indices" [0 1 2] "integer faceIndices" [{face}] '
+                f'"point3 P" [{offset-1} -1 0 {offset+1} -1 0 {offset} 1 0]{opaque}')
+
+    for count in (2, 8, 9, 17):
+        for layout in ('same', 'shift', 'masked'):
+            parts = []
+            for i in range(count):
+                offset = 0 if layout == 'same' else (2*i - count + 1) / 64
+                owner = owners[int(i == count - 1)][0]
+                parts.append(part(owner, triangle(100 + i, offset, layout == 'masked')))
+            for view, eye in (('forward', 0), ('left', -1), ('right', 1)):
+                base = header.replace('LookAt 0', f'LookAt {eye}')
+                for order, seq in (('ab', parts), ('ba', parts[::-1])):
+                    name = f'tie/packet/{count}/{layout}/{view}/{order}'
+                    yield Case(name, base + ''.join(seq), flags=flags, size=(1, 1), replay=True)
+
+    # The 65,536th primitive triggers parallel partitioning. The front/back
+    # swap moves the first face to the end of a large identical-centroid leaf.
+    # Both targets must keep the same winner in the four-thread replay.
+    def copies(center, count):
+        return ('Shape "trianglemesh" "integer indices" [' + '0 1 2 ' * count +
+                f'] "point3 P" [{center-1} -1 0 {center+1} -1 0 {center} 2 0]')
+
+    batch = (part('red', copies(10, 1)) + part('red', copies(0, 1)) +
+             part('green', copies(10, 65533)) + part('green', copies(0, 1)))
+    for label, x in (('pair', 0), ('large', 10)):
+        base = header.replace('LookAt 0 0 -2 0', f'LookAt {x} 0 -2 {x}')
+        base = base.replace('"point3 from" [0', f'"point3 from" [{x}')
+        yield Case(f'tie/parallel/{label}', base + batch, flags=flags, size=(1, 1), replay=True)
+
+    # A single unsplittable leaf must remain a leaf across the 16-bit boundary.
+    # The last primitive is the only green one, so a truncated count is visible.
+    for count in (65535, 65536, 65537):
+        batch = part('red', copies(0, count - 1)) + part('green', copies(0, 1))
+        yield Case(f'tie/leaf/{count}', header + batch, flags=flags, size=(1, 1), replay=True)
+
+    plane = part('red', triangle(1))
+    patch = 'Shape "bilinearmesh" "point3 P" [-1 -1 0 1 -1 0 -1 1 0 1 1 0]'
+    shapes = (
+        ('patch', patch),
+        ('disk', 'Shape "disk" "float radius" 1'),
+        ('sphere', 'Translate 0 0 1\nShape "sphere" "float radius" 1'),
+        ('masked', triangle(2, alpha=True)),
+        ('instance', 'ObjectInstance "overlap"'),
+    )
+    for shape, text in shapes:
+        base = header
+        if shape == 'instance':
+            base += 'ObjectBegin "overlap"\n' + part('green', triangle(2)) + 'ObjectEnd\n'
+        other = part('green', text)
+        for order, pair in (('ab', plane + other), ('ba', other + plane)):
+            for path, opts in (('cpu', flags), ('wavefront', flags + WAVE)):
+                yield Case(f'tie/shapes/{shape}/{path}/{order}', base + pair,
+                           flags=opts, size=(1, 1), replay=True)
+
+
+def imported_instances():
+    # Import inside an object uses the active instance's geometry list.
+    # The nested import and its two siblings cover different pixels.
+    header = '''Film "rgb" "bool savefp16" false "integer xresolution" 5 "integer yresolution" 3
+PixelFilter "box"
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+ObjectBegin "group"
+'''
+    tail = '''ObjectEnd
+ObjectInstance "group"
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+Shape "trianglemesh" "point3 P" [-4 -4 4 4 -4 4 4 4 4 -4 4 4] "integer indices" [0 1 2 0 2 3]
+'''
+    for kind in ('triangles', 'curves'):
+        def item(x):
+            if kind == 'curves':
+                line = ' '.join(f'{x} {y} 2' for y in (-.25, -.1, .1, .25))
+                return f'Shape "curve" "string type" "flat" "float width" .2 "point3 P" [{line}]\n'
+            return (f'Shape "trianglemesh" "point3 P" [{x - .25} -.25 2 {x + .25} -.25 2 {x} .25 2] '
+                    '"integer indices" [0 1 2]\n')
+
+        left, center, right = (item(x) for x in (-2 / 3, 0, 2 / 3))
+        files = (('layer.pbrt', left + 'Import "nested.pbrt"\n'), ('nested.pbrt', center),
+                 ('right.pbrt', right))
+        for name, body in (('nested', 'Import "layer.pbrt"\n' + right),
+                           ('siblings', 'Import "layer.pbrt"\nImport "right.pbrt"\n')):
+            yield Case(f'assembly/import/{kind}/{name}', header + body + tail,
+                       flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'),
+                       size=(5, 3), replay=True, mask='111111000111111',
+                       control=header + left + center + right + tail, files=files)
+
+
+def emitter_scales(fp64):
+    """Area and reciprocal area must stay finite at both projection scales."""
+    power = 280 if fp64 else 40
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+
+    def scene(exponent, accel, reverse):
+        s = 2.0 ** exponent
+        indices = '2 1 0' if reverse else '0 1 2'
+        return f'''Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-3 3 -1 1]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+Accelerator "{accel}"
+WorldBegin
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+Shape "trianglemesh" "integer indices" [{indices}]
+    "point3 P" [{-s} {-s} 2 {s} {-s} 2 0 {s} 2]
+'''
+
+    for mode in ('bvh', 'kdtree', 'wavefront'):
+        accel = 'kdtree' if mode == 'kdtree' else 'bvh'
+        args = flags + WAVE if mode == 'wavefront' else flags
+        for label, scale, ordinary, mask in (('small', -power, 0, '010'), ('large', power, 3, '111')):
+            for order in ('front', 'back'):
+                reverse = order == 'back'
+                yield Case(f'emitter/{mode}/{label}/{order}', scene(scale, accel, reverse),
+                           flags=args, size=(3, 1), mask=mask, control=scene(ordinary, 'bvh', reverse))
+
+
+def oblique_shadows(fp64):
+    """Keep a visible lit pixel on each side of an instanced blocker."""
+    lights = {
+        'point': 'LightSource "point" "point3 from" [0 2 0] "rgb I" [10 10 10]',
+        'distant': 'LightSource "distant" "point3 from" [0 1 -2] "point3 to" [0 0 0] '
+                   '"rgb L" [1 1 1]',
+    }
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+
+    def scene(kind, light, uniform, power, accel):
+        z = 2.0 ** power
+        s = z if uniform else 1.0
+        if kind == 'triangle':
+            points = ' '.join(f'{x/s} {y/s} {2/z}' for x, y in
+                              ((-.25, .75), (.25, .75), (0, 1.25)))
+            shape = f'Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [{points}]'
+        else:
+            points = ' '.join(f'{x/s} {1/s} {2/z}' for x in (-.3, -.1, .1, .3))
+            shape = (f'Shape "curve" "string type" "{kind}" "float width" {.15/s} '
+                     f'"point3 P" [{points}]')
+            if kind == 'ribbon':
+                shape += ' "normal N" [0 0 -1 0 0 -1]'
+        return f'''Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 1
+PixelFilter "box"
+Camera "orthographic" "float screenwindow" [-3 3 -1 1]
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+Accelerator "{accel}"
+WorldBegin
+{lights[light]}
+ObjectBegin "blocker"
+    {shape}
+ObjectEnd
+AttributeBegin
+    Scale {s} {s} {z}
+    ObjectInstance "blocker"
+AttributeEnd
+Material "diffuse" "rgb reflectance" [.5 .5 .5]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [-3 -3 4 3 -3 4 3 3 4 -3 3 4]
+'''
+
+    exponent = 560 if fp64 else 80
+    for light in lights:
+        for kind in ('triangle', 'flat', 'cylinder', 'ribbon'):
+            control = scene(kind, light, True, 0, 'bvh')
+            for scale in ('axis', 'uniform'):
+                for mode in ('bvh', 'kdtree', 'wavefront'):
+                    accel = 'kdtree' if mode == 'kdtree' else 'bvh'
+                    args = flags + WAVE if mode == 'wavefront' else flags
+                    powers = [('small', -exponent), ('large', exponent)]
+                    if kind == 'triangle' and scale == 'uniform':
+                        # Below the exponent rescaling threshold the projected
+                        # edges can still be smaller than the axial error bound.
+                        mid = (49, 55, 80) if fp64 else (20, 24, 28)
+                        powers.extend((f'narrow{i}', e) for i, e in enumerate(mid))
+                    for label, power in powers:
+                        text = scene(kind, light, scale == 'uniform', power, accel)
+                        yield Case(f'oblique/{kind}/{light}/{scale}/{mode}/{label}', text,
+                                   flags=args, size=(3, 1), mask='101', control=control)
+
+
+def shadow_limits(fp64):
+    # The reference promotes 0.0001f before subtraction in a double build.
+    # Place the blocker on the center shadow ray, including t == tMax. The
+    # other eight pixels stay lit, so a black frame cannot pass as a hit.
+    limits = ((.99989, .999899999999, .999900000001, .9999000000025262, .999900000004, .99991)
+              if fp64 else (.99989, .9998998, .99989993, .9998999834060669, .99990006, .99991))
+    labels = ('near', 'below', 'inside', 'endpoint', 'outside', 'far')
+    for mode in ('path', 'volpath', 'wavefront', 'bdpt'):
+        flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+        integrator = mode
+        if mode == 'wavefront':
+            flags += WAVE
+            integrator = 'volpath'
+        for label, t in zip(labels, limits, strict=True):
+            x, w = 2 * t, .000021
+            text = f'''Option "rendercoordsys" "world"
+Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 3
+PixelFilter "box"
+LookAt 0 0 -2 0 0 0 0 1 0
+Camera "perspective" "float fov" 44
+Sampler "independent" "integer pixelsamples" 1
+Integrator "{integrator}" "integer maxdepth" 1
+Accelerator "bvh"
+WorldBegin
+LightSource "point" "point3 from" [2 0 -2] "rgb I" [16 16 16]
+Material "diffuse" "rgb reflectance" [.5 .5 .5]
+Shape "trianglemesh" "integer indices" [0 1 2 0 2 3] "point3 P" [-2 -2 0 -2 2 0 2 2 0 2 -2 0]
+Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [{x-w} {-w} {-x} {x+w} {-w} {-x} {x} {w} {-x}]
+'''
+            mask = '111111111' if label in ('outside', 'far') else '111101111'
+            for accel in ('bvh', 'kdtree'):
+                yield Case(f'shadow/{mode}/{accel}/{label}', text.replace('"bvh"', f'"{accel}"'),
+                           flags=flags, size=(3, 3), mask=mask,
+                           control=text if accel == 'kdtree' else '')
+
+
+def cases(fp64=False):
+    yield from emitter_scales(fp64)
+    yield from oblique_shadows(fp64)
+    yield from shadow_limits(fp64)
+    yield from imported_instances()
+    yield from closest_hits()
+    yield from packet_ties()
+    yield from scaled_instances(fp64)
+    yield from slab_rays(fp64)
+    yield from edges()
+    yield from displacements()
+    yield from mixtures()
+    yield from media()
+    yield from integrators()
+    yield from measured()
+    yield from lights()
+    yield from image_lights()
+    yield from textures()
+    yield from texels()
+    yield from decoding()
+    yield from scalar_textures(fp64)
+    yield from varying_alpha()
+    yield from patterns()
+    yield from moving()
+    yield from sampling()
+    yield from cameras()
+    yield from surfaces()

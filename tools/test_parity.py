@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from check_parity_cli import changed
-from check_path_parity import asset_scene, controls, flat_receivers, suite
+from check_path_parity import asset_scene, controls, flat_receivers, parse_mse, suite
 from check_rgb_tables import compare, load
 from parity_cases import audit_cases
 
@@ -113,6 +113,33 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn('coefficients=1', result.stdout)
             self.assertIn('coefficients=0', result.stdout)
+
+    def test_function_sample_counts_and_analytic_step(self):
+        curve = '1 1\n4 0\n9 0.04\n16 0\n'
+        self.assertEqual(parse_mse('step', curve), (1, 0, .04, 0))
+        for bad in ('', curve + '16 0\n', curve.replace('9 ', '8 '), curve.replace('4 0', '4 1'),
+                    curve.replace('16 0', '16 nan'), curve.replace('0.04', '-0.01'),
+                    curve.replace('0.04', 'inf'), curve.replace('1 1', '1 1 1')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_mse('step', bad)
+        with self.assertRaises(ValueError):
+            parse_mse('diagonal', '1 0\n6 0\n36 0\n')
+
+    def test_function_checks_both_replays_for_each_seed(self):
+        args = Namespace(renderer=Path('port'), reference=Path('v4'), seeds=2, spp=32,
+                         scenes=None, case=['function_step'])
+        for index in (1, 2, 3):
+            frames = [(1, 0, .04, 0)] * 8
+            frames[4 + index] = (1, 0, .05, 0)
+            result = unittest.TestResult()
+            with patch('check_path_parity.function_errors', side_effect=frames) as run:
+                suite(args).run(result)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.failures), 1)
+            self.assertIn('seed=1', result.failures[0][0].id())
+            self.assertEqual([c.args for c in run.call_args_list[:4]],
+                             [(exe, 'step', 0, threads) for threads in (1, 4)
+                              for exe in (args.reference, args.renderer)])
 
     def test_reference_mismatch_and_repeatability_are_independent(self):
         args = Namespace(renderer=Path('port'), reference=Path('v4'), threads=1, seeds=1,

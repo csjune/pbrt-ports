@@ -1,0 +1,313 @@
+"""Self-tests for the live v4 comparison runner, including negative controls."""
+
+from collections import Counter
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from check_render_parity import check_mask, compare, difference, material_choices, seed_groups, select
+from check_sppm import decode_pfm, render
+from render_cases import Case, cases, write_maps
+
+
+def pixel(value):
+    return struct.pack('<fff', value, value, value)
+
+
+class CaseTests(unittest.TestCase):
+    def test_inventory(self):
+        for fp64 in (False, True):
+            bank = list(cases(fp64))
+            keys = {c.name for c in bank}
+            self.assertEqual(len(keys), len(bank))
+            self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
+            self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
+                'media': 112, 'integrator': 23, 'measured': 25, 'light': 42, 'image-light': 48,
+                'texture': 145,
+                'sampler': 36, 'seed': 36,
+                'motion': 54, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 30, 'filter': 15,
+                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
+                'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 3,
+                'tie': 117, 'assembly': 6, 'shadow': 48, 'oblique': 114, 'emitter': 12})
+            for c in bank:
+                self.assertTrue(c.seeds and all(c.size), c.name)
+                self.assertEqual(c.text.count('WorldBegin'), 1, c.name)
+                self.assertNotIn('{integrator}', c.text, c.name)
+                if c.mask:
+                    self.assertEqual(len(c.mask), c.size[0] * c.size[1], c.name)
+                if c.control_seed is not None:
+                    self.assertTrue(c.name.startswith('seed/'))
+                    self.assertTrue(c.seed_key)
+                    self.assertNotEqual(c.control_seed, c.seeds[0])
+                    self.assertEqual(c.text.split('Film ', 1)[-1], c.control.split('Film ', 1)[-1])
+                elif c.name.startswith('decode/'):
+                    self.assertTrue(c.contrast and c.control)
+                    self.assertIn('"float value" 0.375', c.control)
+                    self.assertEqual(c.size, (96, 64))
+                    self.assertEqual(set(dict(c.files)), {'dark.png'})
+                elif c.name.startswith('alpha/'):
+                    self.assertTrue(c.control and c.contrast)
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    images = dict(c.files)
+                    self.assertEqual(len(images), 3)
+                    for file in ('expected.png', 'contrast.png'):
+                        self.assertEqual(struct.unpack_from('>II', images[file], 16), (13, 7))
+                    self.assertNotEqual(images['expected.png'], images['contrast.png'])
+                    self.assertEqual('--disable-image-textures' in c.flags, c.name.endswith('/disabled'))
+                elif c.name.startswith(('scalar/', 'color/')):
+                    self.assertTrue(c.control and c.contrast)
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    images = dict(c.files)
+                    self.assertNotEqual(images['expected.png'], images['contrast.png'])
+                    if 'quantization' not in c.name:
+                        self.assertIn('source.png', images)
+                    for raw in images.values():
+                        self.assertEqual(struct.unpack_from('>II', raw, 16), (8, 8))
+                elif c.contrast:
+                    self.assertTrue(c.name.startswith('texel/'))
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    images = dict(c.files)
+                    for fname, dims in (('source.png', (13, 7)), ('expected.png', (1, 1)),
+                                        ('contrast.png', (1, 1))):
+                        self.assertEqual(struct.unpack_from('>II', images[fname], 16), dims)
+                    self.assertNotEqual(images['expected.png'], images['contrast.png'])
+                elif c.control and c.name.startswith('assembly/'):
+                    self.assertTrue(c.replay)
+                    self.assertNotIn('Import "', c.control)
+                    self.assertNotEqual(c.text, c.control)
+                    if c.files:
+                        self.assertEqual(len(dict(c.files)), len(c.files))
+                        self.assertIn('nested.pbrt', dict(c.files))
+                elif c.control and c.name.startswith(('instance/', 'curve/', 'oblique/', 'emitter/')):
+                    self.assertIn('Accelerator "bvh"', c.control)
+                    self.assertNotEqual(c.text, c.control)
+                elif c.control:
+                    self.assertEqual(c.text.replace('"kdtree"', '"bvh"'), c.control)
+                if c.name.startswith('image-light/'):
+                    self.assertEqual(c.text.count('LightSource "'), 1)
+                    self.assertIn('"float ' + c.name.split('/')[2] + '" 23', c.text)
+                if c.name.startswith('tie/'):
+                    self.assertTrue(c.replay)
+                    self.assertEqual(c.size, (1, 1))
+                    self.assertIn('[1 0 0]', c.text)
+                    self.assertIn('[0 1 0]', c.text)
+                if c.probabilities:
+                    self.assertEqual(sum(c.probabilities), 1)
+                    self.assertTrue(c.replay)
+
+    def test_measured_material_fixtures(self):
+        bank = select(list(cases()), ['measured/*'])
+        tables = {}
+        for case in bank:
+            self.assertIn('Material "measured"', case.text)
+            (filename, data), = case.files
+            self.assertIn(f'"{filename}"', case.text)
+            self.assertEqual(data[:14], b'tensor_file\0\1\0')
+            self.assertEqual(struct.unpack_from('<I', data, 14), (10,))
+            family = case.name.split('/')[1]
+            self.assertEqual(tables.setdefault(family, data), data)
+        self.assertEqual(len(set(tables.values())), 5)
+
+    def test_precision_specific_ray_inputs(self):
+        a, b = list(cases()), list(cases(True))
+        different = [c.name for c, d in zip(a, b, strict=True) if c.text != d.text]
+        self.assertTrue(different)
+        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')) for name in different))
+        for fp64, exponent in ((False, -130), (True, -1026)):
+            case, = select(cases(fp64), ['slab/x/bvh/enter'])
+            self.assertIn(str(2.0 ** exponent), case.text)
+
+    def test_seed_contract_is_independent_of_renderer_output(self):
+        groups = {
+            'volpath': [0, 1, 2, 1, 1, 2, 3, 1, 2],
+            'bdpt': [0, 1, 2, 1, 1, 2, 3, 1, 2],
+            'wavefront': [0, 1, 2, 3, 3, 4, 5, 6, 7],
+            'mlt': [0, 0, 0, 1, 1, 1, 2, 2, 2],
+        }
+        for mode, expected in groups.items():
+            bank = select(cases(), [f'seed/{mode}/*'])
+            self.assertEqual(seed_groups(c.seed_key for c in bank), expected)
+            self.assertNotEqual(seed_groups([pixel(1)] * len(bank)), expected)
+
+    def test_pattern_matching(self):
+        chosen = select(cases(), ['mix/*', 'mix/amount/*'])
+        self.assertEqual(len(chosen), 24)
+        with self.assertRaisesRegex(ValueError, 'typo'):
+            select(cases(), ['mix/*', 'typo'])
+        with self.assertRaises(ValueError):
+            select([], [])
+
+    def test_map_generation_is_repeatable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_maps(root)
+            first = {p.name: p.read_bytes() for p in root.iterdir()}
+            self.assertEqual(struct.unpack_from('>II', first['odd.png'], 16), (13, 7))
+            self.assertEqual(struct.unpack_from('>II', first['alpha-tiles.png'], 16), (32, 128))
+            decode_pfm(first['map.pfm'], 16, 16)
+            write_maps(root)
+            self.assertEqual(first, {p.name: p.read_bytes() for p in root.iterdir()})
+
+
+class OutputTests(unittest.TestCase):
+    def test_reject_bad_frames(self):
+        header = b'PF\n1 1\n-1.0\n'
+        data = pixel(1)
+        self.assertEqual(decode_pfm(header + data, 1, 1), data)
+        for bad in [b'', header.replace(b'PF', b'Pf') + data, header.replace(b'1 1', b'1 2') + data,
+                    header.replace(b'-1', b'1') + data, header + data[:-1], header + data + b'x',
+                    header + pixel(float('nan')), header + pixel(float('inf')), header + pixel(0)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_pfm(bad, 1, 1)
+
+    def test_changed_bits_and_orientation(self):
+        a = pixel(1) + pixel(0) + pixel(2) + pixel(3)
+        b = pixel(1) + struct.pack('<fff', 0, -0., 0) + pixel(2) + pixel(4)
+        self.assertIsNone(difference(a, a, 2, 2))
+        msg = difference(a, b, 2, 2)
+        self.assertIn('2/4 pixels', msg)
+        self.assertIn('(1,1) G', msg)
+        self.assertIn('0x80000000', msg)
+        self.assertIn('(1,0) R', difference(a, a[:36] + b[12:24], 2, 2))
+        with self.assertRaises(ValueError):
+            difference(a, a[:-1], 2, 2)
+
+    @patch('check_sppm.subprocess.run')
+    def test_cannot_reuse_previous_render(self, run):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'out.pfm').write_bytes(b'PF\n1 1\n-1\n' + pixel(1))
+            with self.assertRaises(FileNotFoundError):
+                render(Path('fake.dll'), root, 1, 1, 1, flags=('--wavefront',))
+            command = run.call_args.args[0]
+            self.assertEqual(command[:3], ['dotnet', Path('fake.dll'), '--wavefront'])
+            self.assertTrue(run.call_args.kwargs['check'])
+
+    def test_masks_and_mixture_controls(self):
+        a, b, c = pixel(.1), pixel(.5), pixel(.9)
+        check_mask(a + pixel(0) + b, '101')
+        with self.assertRaisesRegex(ValueError, 'hit mask'):
+            check_mask(a + pixel(0) + b, '111')
+        palette = [v * 4096 for v in (a, b, c)]
+        probabilities = (.25, .25, .5)
+        self.assertEqual(material_choices((a + b + c + c) * 1024, palette, probabilities),
+                         bytes((0, 1, 2, 2)) * 1024)
+        with self.assertRaisesRegex(ValueError, 'frequencies'):
+            material_choices((a + c) * 2048, palette, probabilities)
+        with self.assertRaisesRegex(ValueError, 'pure material'):
+            material_choices(pixel(.7) * 4096, palette, probabilities)
+        with self.assertRaisesRegex(ValueError, 'Coincident'):
+            material_choices(a * 4096, [a * 4096] * 3, probabilities)
+        with self.assertRaisesRegex(ValueError, 'frequencies'):
+            material_choices(a * 4095 + b, palette, (1, 0, 0))
+
+    @patch('check_render_parity.render')
+    def test_shared_defects_fail_in_exact_mode(self, run):
+        a, b, c = (pixel(v) for v in (1, 2, 3))
+        case = Case('tie/probe', 'test', size=(1, 1))
+        run.side_effect = [a, a, a, a]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('Cannot identify winning surface', failure)
+
+        case = Case('mix/probe', 'test', size=(1, 1), probabilities=(.5, .5, 0))
+        run.side_effect = [a, a, a, b, c, b, a, c]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('1/1 material choices differ', failure)
+
+    @patch('check_render_parity.render')
+    def test_integrators_require_seed_response(self, run):
+        case = Case('integrator/probe', 'test', (4, 37), size=(1, 1))
+        a, b = pixel(1), pixel(2)
+        run.side_effect = [a, a, a, a]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('Identical output', failure)
+        run.side_effect = [a, a, b, b]
+        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+
+    @patch('check_render_parity.render')
+    def test_replay_identifies_failing_process(self, run):
+        case = Case('probe', 'test', (7,), size=(1, 1), replay=True)
+        a, b = pixel(1), pixel(1.5)
+        for frames, name in (([a, b, a, b], 'candidate:'), ([a, a, b, a], 'v4 replay'),
+                             ([a, a, a, b], 'candidate replay')):
+            run.side_effect = frames
+            failure, = compare(case, Path('v4'), Path('port'), 1)
+            self.assertIn(name, failure)
+            self.assertIn('seed=7', failure)
+
+    @patch('check_render_parity.render')
+    def test_material_positions_even_when_histograms_match(self, run):
+        case = Case('probe', 'test', (7,), size=(2, 1), probabilities=(.5, .5, 0))
+        a, b, c = pixel(1), pixel(2), pixel(3)
+        palette = [a + a, b + b, c + c]
+        run.side_effect = [a + b, b + a, *palette, *palette]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'choices')
+        self.assertIn('2/2 material choices differ', failure)
+
+    @patch('check_render_parity.render')
+    def test_tie_controls_do_not_require_shared_color_math(self, run):
+        case = Case('tie/probe', 'test', size=(1, 1))
+        a, b, c, d = (pixel(v) for v in (1, 2, 1.01, 2.01))
+        run.side_effect = [a, c, a, b, c, d]
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1, 'ties'), [])
+        run.side_effect = [a, d, a, b, c, d]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'ties')
+        self.assertIn('Expected red surface, got green', failure)
+        run.side_effect = [a, c, a, b, c, c]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'ties')
+        self.assertIn('Cannot identify winning surface', failure)
+
+    @patch('check_render_parity.render')
+    def test_masks_also_check_closest_surface_within_each_renderer(self, run):
+        case = Case('probe', 'test', size=(1, 1), control='control')
+        a, b = pixel(1), pixel(2)
+        run.side_effect = [a, b, a, b]
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1, 'hits'), [])
+        run.side_effect = [a, b, a, a]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'hits')
+        self.assertIn('candidate independent BVH', failure)
+
+    @patch('check_render_parity.render')
+    def test_texel_controls_reject_both_wrong_color_and_no_effect(self, run):
+        case = Case('texel/test', 'test', size=(1, 1), control='same', contrast='different')
+        a, b, c, d = (pixel(v) for v in (1, 2, 1.01, 2.01))
+        run.side_effect = [a, c, a, b, c, d]
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1, 'texels'), [])
+        run.side_effect = [a, c, a, b, d, b]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'texels')
+        self.assertIn('candidate texel control', failure)
+        run.side_effect = [a, c, a, b, c, c]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'texels')
+        self.assertIn('candidate texel contrast', failure)
+
+    @patch('check_render_parity.render')
+    def test_seed_groups_and_explicit_zero(self, run):
+        a, b = pixel(1), pixel(2)
+        self.assertEqual(seed_groups([a, b, b, a]), [0, 1, 1, 0])
+        self.assertNotEqual(seed_groups([a, b]), seed_groups([a, a]))
+        case = Case('seed/probe', 'test', (91,), size=(1, 1), control='control', control_seed=0)
+        run.side_effect = [a, b, a, b]
+        pairs = []
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1, 'seeds', pairs), [])
+        self.assertEqual([c.kwargs['seed'] for c in run.call_args_list], [91, 91, 0, 0])
+        self.assertEqual(pairs, [(a, b)])
+        run.side_effect = [a, b, a, a]
+        failure, = compare(case, Path('v4'), Path('port'), 1, 'seeds')
+        self.assertIn('candidate scene vs CLI seed', failure)
+
+    @patch('check_render_parity.render')
+    def test_failures_dont_skip_later_seeds(self, run):
+        case = Case('probe', 'test', (1, 2, 3), size=(1, 1))
+        run.side_effect = [subprocess.TimeoutExpired('v4', 1), pixel(1),
+                           subprocess.CalledProcessError(2, 'port'), pixel(1), pixel(2)]
+        failures = compare(case, Path('v4'), Path('port'), 1)
+        self.assertEqual(len(failures), 3)
+        for i, msg in enumerate(failures, 1):
+            self.assertIn(f'seed={i}', msg)
+
+
+if __name__ == '__main__':
+    unittest.main()

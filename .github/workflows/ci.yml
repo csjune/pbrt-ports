@@ -550,11 +550,18 @@ jobs:
           fi
 
   build-and-test-cpp:
-    name: cpp (ubuntu-latest, Clang 23, Zero-CRT C++20)
+    name: cpp (ubuntu-latest, Clang 23, Zero-CRT C++20, FP${{ matrix.bits }})
     needs: changes
     if: needs.changes.outputs.cpp == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [32, 64]
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
+    env:
+      FLOAT_AS_DOUBLE: ${{ matrix.bits == 64 && '1' || '0' }}
+      BUILD_DIR: ${{ matrix.bits == 64 && 'build-double' || 'build' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -588,24 +595,30 @@ jobs:
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
       - name: Check implicit memory calls and LTO archive extraction
+        if: matrix.bits == 32
         run: |
           python3 tools/check_memory_libcalls.py cpp
           python3 tools/check_strlen.py cpp
 
-      - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP32)
+      - name: Check generated double-precision angle tables
+        if: matrix.bits == 64
         working-directory: cpp
         run: |
           set -euo pipefail
-          make BUILD_NATIVE=0 all
+          python3 tools/gen_asin_f64.py | cmp - src/sys/asin_f64.inc
+          python3 tools/gen_atan2_f64.py | cmp - src/sys/atan2_f64.inc
+          python3 tools/gen_projection_tan_f64.py | cmp - src/pbrt/util/projection_tan_f64.inc
+
+      - name: Build all 7 CLIs and tests and verify Zero-CRT
+        working-directory: cpp
+        run: make BUILD_NATIVE=0 FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" all
+
+      - name: Verify the release profile and companion CLIs
+        if: matrix.bits == 32
+        working-directory: cpp
+        run: |
+          set -euo pipefail
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
-          python3 ../tools/check_mesh_cli.py build/pbrt
-          python3 ../tools/check_film_cli.py build/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt build/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build/pbrt
-          python3 ../tools/check_transport_cli.py build/pbrt
-          python3 ../tools/check_surface_cli.py build/pbrt
-          python3 ../tools/check_cli_flags.py --port cpp build/pbrt
-          python3 ../tools/check_parity_cli.py build/pbrt
           build/imgtool help >/dev/null
           build/plytool help >/dev/null
           build/pspec --help >/dev/null
@@ -615,19 +628,63 @@ jobs:
           test -s /tmp/cpp_ci_r2s.cpp
           rm -f /tmp/cpp_ci_r2s.cpp
 
-      - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP64)
-        working-directory: cpp
+      - name: Check cpp CLI flags and transport
         run: |
           set -euo pipefail
-          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 all
-          python3 ../tools/check_mesh_cli.py build-double/pbrt
-          python3 ../tools/check_film_cli.py build-double/pbrt
-          python3 ../tools/check_portal_bdpt.py --legacy-mlt --fp64 build-double/pbrt
-          python3 ../tools/check_sppm.py --legacy-grid build-double/pbrt
-          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
-          python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
-          python3 ../tools/check_cli_flags.py --port cpp build-double/pbrt
-          python3 ../tools/check_parity_cli.py build-double/pbrt
+          renderer="cpp/$BUILD_DIR/pbrt"
+          flags=()
+          if [[ $FLOAT_AS_DOUBLE == 1 ]]; then flags+=(--fp64); fi
+          python3 tools/check_mesh_cli.py "$renderer"
+          python3 tools/check_film_cli.py "$renderer"
+          python3 tools/check_portal_bdpt.py "${flags[@]}" "$renderer"
+          python3 tools/check_sppm.py "$renderer"
+          python3 tools/check_transport_cli.py "${flags[@]}" "$renderer"
+          python3 tools/check_surface_cli.py "${flags[@]}" "$renderer"
+          python3 tools/check_cli_flags.py --port cpp "${flags[@]}" "$renderer"
+
+      - name: Cache the matching portable v4o renderer and test executable
+        id: cache-v4o
+        uses: actions/cache@v4
+        with:
+          path: |
+            v4o/${{ env.BUILD_DIR }}/pbrt
+            v4o/${{ env.BUILD_DIR }}/pbrt_test
+          key: cpp-v4o-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ hashFiles('v4o/CMakeLists.txt', 'v4o/cmake/**', 'v4o/src/**', 'data/rgbspectrum/*.bin', 'tools/bin_to_rgbspectrum_cpp.py') }}
+
+      # Cached renderers also need the OpenEXR and OpenGL shared libraries.
+      - name: Install v4o dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+
+      - name: Build the v4o reference renderer
+        if: steps.cache-v4o.outputs.cache-hit != 'true'
+        run: |
+          cmake -S v4o -B "v4o/$BUILD_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
+            -DPBRT_ENABLE_LTO=OFF \
+            -DPBRT_PGO_MODE=OFF
+          ninja -C "v4o/$BUILD_DIR" pbrt_exe pbrt_test
+
+      - name: Compare cpp cameras, CLI behavior, paths, and renders against v4o
+        run: |
+          set -euo pipefail
+          renderer="cpp/$BUILD_DIR/pbrt"
+          reference="v4o/$BUILD_DIR/pbrt"
+          flags=()
+          if [[ $FLOAT_AS_DOUBLE == 1 ]]; then flags+=(--fp64); fi
+          python3 cpp/tools/check_test_inventory.py "cpp/$BUILD_DIR/pbrt_test" --reference "v4o/$BUILD_DIR/pbrt_test"
+          python3 tools/check_camera_cli.py "$renderer" --reference "$reference"
+          python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
+          python3 tools/check_path_parity.py "$renderer" "$reference" --exact --compare-mix --compare-functions --seeds 2 --spp 32
+          python3 tools/check_render_parity.py "$renderer" --reference "$reference" "${flags[@]}" --jobs 2
 
   build-and-test-zig:
     name: zig (ubuntu-latest, Zig 0.17.1, Zero-CRT)

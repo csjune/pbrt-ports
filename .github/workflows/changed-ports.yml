@@ -95,7 +95,16 @@ jobs:
           changed '^cs/' && cs=true || true
           changed '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
           changed '^(v4$|v4o/|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)' && v4o=true || true
-          changed '^cpp/' && cpp=true || true
+          changed '^(cpp/|tools/gen_sampling_f64\.py$)' && cpp=true || true
+          if changed '^data/math/(angles64|log64)\.h$'; then
+            c=true
+            cpp=true
+          fi
+          # Only the main workflow compares cpp against the portable v4o renderer.
+          if [ "$WORKFLOW_FILE" = ci.yml ] &&
+             changed '^(v4o/(CMakeLists\.txt$|cmake/|src/)|tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$)'; then
+            cpp=true
+          fi
           changed '^zig/' && zig=true || true
           if changed '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/|zig/src/apps/rgb2spec_opt_main\.zig)'; then
             c=true

@@ -205,6 +205,7 @@ jobs:
           export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
           python tools/build.py --mode all --lto full --test --check-zero-crt
           python ../tools/check_mesh_cli.py build/pbrt
+          python ../tools/check_cli_flags.py --port cpp build/pbrt
           python ../tools/check_parity_cli.py build/pbrt
 
       # Port 6: zig (Zero-CRT Zig 0.17.1)

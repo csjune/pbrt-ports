@@ -26,7 +26,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Pbrt\Pbrt.csproj" />
-    <!-- The command-line tools, which ToolsTests runs as separate processes. -->
+    <!-- The command-line tools run as separate processes in the tests. -->
+    <ProjectReference Include="..\..\src\Pbrt.Rgb2SpecOpt\Pbrt.Rgb2SpecOpt.csproj" />
     <ProjectReference Include="..\..\src\Pbrt.PlyTool\Pbrt.PlyTool.csproj" />
     <ProjectReference Include="..\..\src\Pbrt.NanoVDB2Pbrt\Pbrt.NanoVDB2Pbrt.csproj" />
     <ProjectReference Include="..\..\src\Pbrt.CyHair2Pbrt\Pbrt.CyHair2Pbrt.csproj" />

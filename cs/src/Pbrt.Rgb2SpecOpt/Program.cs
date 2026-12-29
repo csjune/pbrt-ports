@@ -433,6 +433,33 @@ public static class Program
 
     static double sqr(double x) => x * x;
 
+    // Match the uncontracted Lab transform used to fit the shared CPU tables.
+    // Even a one-ulp change in a cube root can change the optimizer's path.
+    // Here x > (6/29)^3, so every finite input is positive and normal.
+    static double lab_cbrt(double x)
+    {
+        if (!double.IsFinite(x))
+            return x;
+        ulong bits = BitConverter.DoubleToUInt64Bits(x);
+        int e = (int)(bits >> 52) - 1022;
+        double m = BitConverter.UInt64BitsToDouble((bits & 0x000fffffffffffff) | 0x3fe0000000000000);
+
+        // Degree-six estimate on [1/2, 1), followed by one Halley step.
+        double y = -0.14526389938548637 * m + 0.7849323449766392;
+        y = y * m - 1.8346927748361308;
+        y = y * m + 2.4469312256353444;
+        y = y * m - 2.114994941673713;
+        y = y * m + 1.508191937815849;
+        y = y * m + 0.35489576504391984;
+        double cube = (y * y) * y;
+        double root = (y * (2 * m + cube)) / (m + 2 * cube);
+
+        // The signed remainder e % 3 is in [-2, 2].
+        ReadOnlySpan<double> scale = [0.6299605249474365, 0.7937005259840997, 1.0,
+                                      1.2599210498948732, 1.5874010519681996];
+        return Math.ScaleB(root * scale[2 + e % 3], e / 3);
+    }
+
     static void cie_lab(Span<double> p)
     {
         double X = 0.0, Y = 0.0, Z = 0.0, Xw = xyz_whitepoint[0], Yw = xyz_whitepoint[1],
@@ -446,7 +473,7 @@ public static class Program
         {
             double delta = 6.0 / 29.0;
             if (t > delta * delta * delta)
-                return Math.Cbrt(t);
+                return lab_cbrt(t);
             else
                 return t / (delta * delta * 3.0) + (4.0 / 29.0);
         }

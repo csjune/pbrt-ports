@@ -124,6 +124,7 @@ Reformatting options:
         string logLevel = "error";
         string renderCoordSys = "cameraworld";
         bool format = false, toPly = false;
+        Span<Float> crop = stackalloc Float[4];
 
         // Process command-line arguments
         for (int iter = 0; iter < args.Count; ++iter)
@@ -140,19 +141,13 @@ Reformatting options:
                 Environment.Exit(1);
             }
 
-            string cropWindow = "", pixelBounds = "", pixel = "", pixelMaterial = "";
+            string pixelBounds = "", pixel = "", pixelMaterial = "";
             bool noCompactMeshes = false;
             if (ParseArg(args, ref iter, "no-compact-meshes", ref noCompactMeshes, onError))
                 options.compactMeshes = !noCompactMeshes;
-            else if (ParseArg(args, ref iter, "cropwindow", ref cropWindow, onError))
+            else if (ParseArg(args, ref iter, "cropwindow", crop, onError))
             {
-                List<Float> c = SplitStringToFloats(cropWindow, ',');
-                if (c.Count != 4)
-                {
-                    usage("Didn't find four values after --cropwindow");
-                    return 1;
-                }
-                options.cropWindow = new Bounds2f(new Point2f(c[0], c[2]), new Point2f(c[1], c[3]));
+                options.cropWindow = new Bounds2f(new Point2f(crop[0], crop[2]), new Point2f(crop[1], crop[3]));
             }
             else if (ParseArg(args, ref iter, "pixel", ref pixel, onError))
             {

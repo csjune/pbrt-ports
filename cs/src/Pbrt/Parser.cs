@@ -147,7 +147,7 @@ public sealed class Tokenizer : IDisposable
             else if (HasExtension(filename, ".gz"))
                 tokenizer.input = OpenGzip(filename, out _);
             else
-                tokenizer.input = File.OpenRead(filename);
+                tokenizer.input = File.OpenRead(InputPath(filename));
 
             tokenizer.contents = ArrayPool<byte>.Shared.Rent(64 * 1024);
             tokenizer.pooled = true;
@@ -1509,13 +1509,12 @@ public static partial class Util
                                 filename = ResolveFilename(filename);
                                 // Catch Include cycles, which would otherwise recurse
                                 // until memory is exhausted.
-                                string? fullFilename = filename.Length > 0 ? Path.GetFullPath(filename) : null;
+                                string? fullFilename = FullInputPath(filename);
                                 foreach (Tokenizer f in fileStack)
                                 {
                                     if (f.loc.filename == filename ||
-                                        (fullFilename != null && f.loc.filename.Length > 0 &&
-                                         f.loc.filename != "<stdin>" &&
-                                         Path.GetFullPath(f.loc.filename) == fullFilename))
+                                        (fullFilename != null && f.loc.filename != "<stdin>" &&
+                                         FullInputPath(f.loc.filename) == fullFilename))
                                         ErrorExit(tokLoc, $"{filename}: recursive Include of file");
                                 }
                                 Tokenizer? tinc = Tokenizer.CreateFromFile(filename, ParseError);

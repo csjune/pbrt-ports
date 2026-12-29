@@ -10,6 +10,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Pbrt;
@@ -18,11 +19,47 @@ public static partial class Util
 {
     private static string searchDirectory = "";
 
+    // File.OpenRead, File.Exists and Path.GetFullPath remove ".." before
+    // making a system call. On Unix it refers to the parent of the resolved
+    // directory, which may be the target of a symbolic link.
+    [LibraryImport("libc", EntryPoint = "realpath", StringMarshalling = StringMarshalling.Utf8,
+                   SetLastError = true)]
+    private static partial nint RealPath(string path, nint buffer);
+
+    private static unsafe string? UnixPath(string path)
+    {
+        if (path.Length == 0 || path.Contains('\0'))
+            return null;
+        nint result = RealPath(path, 0);
+        if (result == 0)
+            return null;
+        try
+        {
+            return Marshal.PtrToStringUTF8(result);
+        }
+        finally
+        {
+            NativeMemory.Free((void*)result);
+        }
+    }
+
+    // Also handle a top-level scene and the current-directory fallback.
+    // Never let .NET erase an inaccessible or missing parent component.
+    internal static string InputPath(string filename)
+    {
+        if (OperatingSystem.IsWindows() || !filename.Contains("..", StringComparison.Ordinal))
+            return filename;
+        return UnixPath(filename) ?? throw new IOException($"{filename}: {Marshal.GetLastPInvokeErrorMessage()}");
+    }
+
+    private static string? FullInputPath(string filename) =>
+        filename.Length == 0 ? null : OperatingSystem.IsWindows() ? Path.GetFullPath(filename) : UnixPath(filename);
+
     // File and Filename Function Definitions
     public static void SetSearchDirectory(string filename)
     {
         string path = filename;
-        if (!Directory.Exists(path))
+        if (!Directory.Exists(OperatingSystem.IsWindows() ? path : UnixPath(path)))
             path = Path.GetDirectoryName(path) ?? "";
         searchDirectory = path;
     }
@@ -40,6 +77,8 @@ public static partial class Util
             return filename;
 
         string filepath = Path.Combine(searchDirectory, filename);
+        if (!OperatingSystem.IsWindows())
+            return UnixPath(filepath) ?? filename;
         if (File.Exists(filepath) || Directory.Exists(filepath))
             return Path.GetFullPath(filepath);
         return filename;
@@ -66,7 +105,8 @@ public static partial class Util
         return filenames;
     }
 
-    public static bool FileExists(string filename) => File.Exists(filename);
+    public static bool FileExists(string filename) =>
+        File.Exists(OperatingSystem.IsWindows() ? filename : UnixPath(filename));
 
     public static bool HasExtension(string filename, string e)
     {
@@ -95,7 +135,7 @@ public static partial class Util
     {
         try
         {
-            return File.ReadAllBytes(filename);
+            return File.ReadAllBytes(InputPath(filename));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -109,7 +149,7 @@ public static partial class Util
     // the total size of a concatenated stream.
     internal static GZipStream OpenGzip(string filename, out uint size)
     {
-        FileStream file = File.OpenRead(filename);
+        FileStream file = File.OpenRead(InputPath(filename));
         try
         {
             if (file.Length < 18)
@@ -217,7 +257,7 @@ public static partial class Util
         byte[] contents;
         try
         {
-            contents = File.ReadAllBytes(filename);
+            contents = File.ReadAllBytes(InputPath(filename));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

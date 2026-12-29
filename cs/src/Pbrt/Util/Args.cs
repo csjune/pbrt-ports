@@ -84,16 +84,6 @@ public static partial class Util
         return true;
     }
 
-    private static bool matchPrefix(string str, string prefix)
-    {
-        if (prefix.Length > str.Length)
-            return false;
-        for (int i = 0; i < prefix.Length; ++i)
-            if (prefix[i] != str[i])
-                return false;
-        return true;
-    }
-
     // The shared ParseArg() logic: _init_ parses a value into the output;
     // _enable_ (for bool arguments) sets it for a bare "--name".
     private static bool ParseArg(IReadOnlyList<string> args, ref int iter, string name,
@@ -107,10 +97,14 @@ public static partial class Util
         else
             arg = arg[1..];
 
-        if (matchPrefix(normalizeArg(arg), normalizeArg(name + '=')))
+        int equals = arg.IndexOf('=');
+        if (normalizeArg(equals < 0 ? arg : arg[..equals]) != normalizeArg(name))
+            return false;
+        if (equals >= 0)
         {
-            // --arg=value
-            string value = arg[(name.Length + 1)..];
+            // --arg=value. The original spelling can have a different
+            // number of dashes or underscores than the canonical name.
+            string value = arg[(equals + 1)..];
             if (!init(value))
             {
                 onError($"invalid value \"{value}\" for --{name} argument");
@@ -118,7 +112,7 @@ public static partial class Util
             }
             return true;
         }
-        else if (normalizeArg(arg) == normalizeArg(name))
+        else
         {
             // --arg <value>, except for bool arguments, which are set to true
             // without expecting another argument.
@@ -138,8 +132,6 @@ public static partial class Util
             }
             return true;
         }
-        else
-            return false;
     }
 
     // Sets _out_ only if parsing succeeds (pbrt writes through its pointer
@@ -232,7 +224,7 @@ public static partial class Util
                                 Action<string> onError)
     {
         float[] v = new float[@out.Length];
-        bool ok = ParseArg(args, ref iter, name, s => initArgs(SplitStringToFloats(s, ',').ConvertAll(f => (float)f), v), null, onError);
+        bool ok = ParseArg(args, ref iter, name, s => initArgs(SplitFloats<float>(s, ','), v), null, onError);
         if (ok)
             v.CopyTo(@out);
         return ok;

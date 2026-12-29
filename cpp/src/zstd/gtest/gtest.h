@@ -16,12 +16,22 @@
 namespace testing {
 
 struct TestResult {
-    bool failed = false;
-    void fail(const char *file, int line, const std::string &msg) {
+    bool failed = false, fatal = false;
+    std::string *capture = nullptr;
+    void fail(const char *file, int line, bool isFatal, const std::string &msg) {
         failed = true;
-        fprintf(stderr, "%s:%d: Failure\n  %s\n", file, line, msg.c_str());
+        fatal |= isFatal;
+        if (capture)
+            *capture += msg + "\n";
+        else
+            fprintf(stderr, "%s:%d: Failure\n  %s\n", file, line, msg.c_str());
     }
 };
+
+inline TestResult &current_result() {
+    static TestResult r;
+    return r;
+}
 
 class Test {
 public:
@@ -29,6 +39,11 @@ public:
     virtual void SetUp() {}
     virtual void TearDown() {}
     virtual void TestBody() = 0;
+    void Run() {
+        SetUp();
+        if (!current_result().fatal) TestBody();
+        TearDown();
+    }
 };
 
 struct TestCaseInfo {
@@ -39,11 +54,6 @@ struct TestCaseInfo {
 
 inline std::vector<TestCaseInfo> &registry() {
     static std::vector<TestCaseInfo> r;
-    return r;
-}
-
-inline TestResult &current_result() {
-    static TestResult r;
     return r;
 }
 
@@ -170,11 +180,10 @@ inline int _cpp_run_tests(const char *filter = nullptr) {
         ++run;
         if (reportProgress) fprintf(stderr, "[ RUN      ] %s\n", full.c_str());
         TestResult &res = current_result();
-        res.failed = false;
+        res = {};
         Test *t = tc.factory();
-        t->SetUp();
-        t->TestBody();
-        t->TearDown();
+        // A helper called by the fixture constructor may have failed.
+        if (!res.fatal) t->Run();
         delete t;
         if (res.failed) {
             ++failed;
@@ -192,19 +201,23 @@ inline int RUN_ALL_TESTS() { return _cpp_run_tests(nullptr); }
 
 struct _AssertStream {
     std::ostringstream os;
+    template <typename T> _AssertStream &operator<<(const T &v) { os << v; return *this; }
+    _AssertStream &operator<<(std::ostream &(*m)(std::ostream &)) { os << m; return *this; }
+};
+
+// Assignment binds after all streamed diagnostics and returns void, so
+// a failed ASSERT can return from the enclosing function without exceptions.
+struct _AssertFailure {
     const char *file;
     int line;
-    bool cond;
     bool fatal;
-    _AssertStream(const char *f, int l, bool c, bool ft, const char *expr)
-        : file(f), line(l), cond(c), fatal(ft) {
-        if (!cond) os << expr;
+    const char *expr;
+    void operator=(const _AssertStream &msg) const {
+        std::string detail = msg.os.str();
+        std::string text = expr;
+        if (!detail.empty()) text += "\n  " + detail;
+        current_result().fail(file, line, fatal, text);
     }
-    ~_AssertStream() {
-        if (!cond) current_result().fail(file, line, os.str());
-    }
-    template <typename T> _AssertStream &operator<<(const T &v) { if (!cond) os << v; return *this; }
-    _AssertStream &operator<<(std::ostream &(*m)(std::ostream &)) { if (!cond) os << m; return *this; }
 };
 
 template <typename A, typename B>
@@ -312,34 +325,36 @@ inline std::vector<typename std::common_type_t<Ts...>> Values(Ts... vs) {
 #define INSTANTIATE_TEST_SUITE_P(prefix, suite, gen) \
     INSTANTIATE_TEST_CASE_P(prefix, suite, gen)
 
-#define _CPP_EXPECT_OP(cond, expr, fatal) \
-    if (bool _cpp_ok = (cond); true) \
-        if (!_cpp_ok) ::testing::_AssertStream(__FILE__, __LINE__, false, fatal, expr)
+#define _CPP_FAILURE(expr, fatal) \
+    ::testing::_AssertFailure{__FILE__, __LINE__, fatal, expr} = ::testing::_AssertStream{}
+#define _CPP_EXPECT_OP(cond, expr) (cond) ? (void)0 : _CPP_FAILURE(expr, false)
+// The return makes this a single check, also safe in an unbraced if/else.
+#define _CPP_ASSERT_OP(cond, expr) while (!(cond)) return _CPP_FAILURE(expr, true)
 
-#define EXPECT_TRUE(c)   ::testing::_AssertStream(__FILE__, __LINE__, bool(c), false, "EXPECT_TRUE(" #c ") failed")
-#define EXPECT_FALSE(c)  ::testing::_AssertStream(__FILE__, __LINE__, !bool(c), false, "EXPECT_FALSE(" #c ") failed")
-#define EXPECT_EQ(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_eq_val((a), (b)), false, "EXPECT_EQ(" #a ", " #b ") failed")
-#define EXPECT_NE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_ne_val((a), (b)), false, "EXPECT_NE(" #a ", " #b ") failed")
-#define EXPECT_LT(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_lt_val((a), (b)), false, "EXPECT_LT(" #a ", " #b ") failed")
-#define EXPECT_LE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_le_val((a), (b)), false, "EXPECT_LE(" #a ", " #b ") failed")
-#define EXPECT_GT(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_gt_val((a), (b)), false, "EXPECT_GT(" #a ", " #b ") failed")
-#define EXPECT_GE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_ge_val((a), (b)), false, "EXPECT_GE(" #a ", " #b ") failed")
-#define EXPECT_FLOAT_EQ(a, b) ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_float_eq((a), (b)), false, "EXPECT_FLOAT_EQ(" #a ", " #b ") failed")
-#define EXPECT_DOUBLE_EQ(a, b) ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_double_eq((a), (b)), false, "EXPECT_DOUBLE_EQ(" #a ", " #b ") failed")
-#define EXPECT_NEAR(a, b, e) ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_near_val((a), (b), double(e)), false, "EXPECT_NEAR(" #a ", " #b ", " #e ") failed")
-#define EXPECT_STREQ(a, b) ::testing::_AssertStream(__FILE__, __LINE__, strcmp((a), (b)) == 0, false, "EXPECT_STREQ(" #a ", " #b ") failed")
+#define EXPECT_TRUE(c)   _CPP_EXPECT_OP(bool(c), "EXPECT_TRUE(" #c ") failed")
+#define EXPECT_FALSE(c)  _CPP_EXPECT_OP(!bool(c), "EXPECT_FALSE(" #c ") failed")
+#define EXPECT_EQ(a, b)  _CPP_EXPECT_OP(::testing::_eq_val((a), (b)), "EXPECT_EQ(" #a ", " #b ") failed")
+#define EXPECT_NE(a, b)  _CPP_EXPECT_OP(::testing::_ne_val((a), (b)), "EXPECT_NE(" #a ", " #b ") failed")
+#define EXPECT_LT(a, b)  _CPP_EXPECT_OP(::testing::_lt_val((a), (b)), "EXPECT_LT(" #a ", " #b ") failed")
+#define EXPECT_LE(a, b)  _CPP_EXPECT_OP(::testing::_le_val((a), (b)), "EXPECT_LE(" #a ", " #b ") failed")
+#define EXPECT_GT(a, b)  _CPP_EXPECT_OP(::testing::_gt_val((a), (b)), "EXPECT_GT(" #a ", " #b ") failed")
+#define EXPECT_GE(a, b)  _CPP_EXPECT_OP(::testing::_ge_val((a), (b)), "EXPECT_GE(" #a ", " #b ") failed")
+#define EXPECT_FLOAT_EQ(a, b) _CPP_EXPECT_OP(::testing::_float_eq((a), (b)), "EXPECT_FLOAT_EQ(" #a ", " #b ") failed")
+#define EXPECT_DOUBLE_EQ(a, b) _CPP_EXPECT_OP(::testing::_double_eq((a), (b)), "EXPECT_DOUBLE_EQ(" #a ", " #b ") failed")
+#define EXPECT_NEAR(a, b, e) _CPP_EXPECT_OP(::testing::_near_val((a), (b), double(e)), "EXPECT_NEAR(" #a ", " #b ", " #e ") failed")
+#define EXPECT_STREQ(a, b) _CPP_EXPECT_OP(strcmp((a), (b)) == 0, "EXPECT_STREQ(" #a ", " #b ") failed")
 #define EXPECT_DEATH(stmt, regex) ((void)0)
 #define EXPECT_DEATH_IF_SUPPORTED(stmt, regex) ((void)0)
-#define ADD_FAILURE() ::testing::_AssertStream(__FILE__, __LINE__, false, false, "ADD_FAILURE()")
-#define FAIL() do { ::testing::current_result().fail(__FILE__, __LINE__, "FAIL()"); return; } while (0)
+#define ADD_FAILURE() _CPP_FAILURE("ADD_FAILURE()", false)
+#define FAIL() return _CPP_FAILURE("FAIL()", true)
 
-#define ASSERT_TRUE(c)   ::testing::_AssertStream(__FILE__, __LINE__, bool(c), true, "ASSERT_TRUE(" #c ") failed")
-#define ASSERT_FALSE(c)  ::testing::_AssertStream(__FILE__, __LINE__, !bool(c), true, "ASSERT_FALSE(" #c ") failed")
-#define ASSERT_EQ(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_eq_val((a), (b)), true, "ASSERT_EQ(" #a ", " #b ") failed")
-#define ASSERT_NE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_ne_val((a), (b)), true, "ASSERT_NE(" #a ", " #b ") failed")
-#define ASSERT_LT(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_lt_val((a), (b)), true, "ASSERT_LT(" #a ", " #b ") failed")
-#define ASSERT_LE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_le_val((a), (b)), true, "ASSERT_LE(" #a ", " #b ") failed")
-#define ASSERT_GT(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_gt_val((a), (b)), true, "ASSERT_GT(" #a ", " #b ") failed")
-#define ASSERT_GE(a, b)  ::testing::_AssertStream(__FILE__, __LINE__, ::testing::_ge_val((a), (b)), true, "ASSERT_GE(" #a ", " #b ") failed")
+#define ASSERT_TRUE(c)   _CPP_ASSERT_OP(bool(c), "ASSERT_TRUE(" #c ") failed")
+#define ASSERT_FALSE(c)  _CPP_ASSERT_OP(!bool(c), "ASSERT_FALSE(" #c ") failed")
+#define ASSERT_EQ(a, b)  _CPP_ASSERT_OP(::testing::_eq_val((a), (b)), "ASSERT_EQ(" #a ", " #b ") failed")
+#define ASSERT_NE(a, b)  _CPP_ASSERT_OP(::testing::_ne_val((a), (b)), "ASSERT_NE(" #a ", " #b ") failed")
+#define ASSERT_LT(a, b)  _CPP_ASSERT_OP(::testing::_lt_val((a), (b)), "ASSERT_LT(" #a ", " #b ") failed")
+#define ASSERT_LE(a, b)  _CPP_ASSERT_OP(::testing::_le_val((a), (b)), "ASSERT_LE(" #a ", " #b ") failed")
+#define ASSERT_GT(a, b)  _CPP_ASSERT_OP(::testing::_gt_val((a), (b)), "ASSERT_GT(" #a ", " #b ") failed")
+#define ASSERT_GE(a, b)  _CPP_ASSERT_OP(::testing::_ge_val((a), (b)), "ASSERT_GE(" #a ", " #b ") failed")
 #define GTEST_SKIP() return
 inline int RUN_ALL_TESTS() { return ::testing::RUN_ALL_TESTS(); }

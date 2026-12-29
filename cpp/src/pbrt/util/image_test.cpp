@@ -885,10 +885,7 @@ TEST(ImageIO, QuadPtex) {
     for (PtexTestFile kind : {PtexTestFile::Quad, PtexTestFile::TiledHalf}) {
         bool tiled = kind == PtexTestFile::TiledHalf;
         std::string path = inTestDir(tiled ? "quad-tiled.ptx" : "quad-filter.ptx");
-        if (FileExists(path)) {
-            ADD_FAILURE() << "Test output already exists: " << path;
-            return;
-        }
+        ASSERT_FALSE(FileExists(path));
         ASSERT_TRUE(WriteFileContents(path, MakePtexTestFile(kind)));
         FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
         auto sample = [&](float u, float v, float du, float dv) {
@@ -917,10 +914,7 @@ TEST(ImageIO, QuadPtex) {
 
 TEST(ImageIO, TrianglePtex) {
     const std::string path = inTestDir("triangle-filter.ptx");
-    if (FileExists(path)) {
-        ADD_FAILURE() << "Test output already exists: " << path;
-        return;
-    }
+    ASSERT_FALSE(FileExists(path));
     ASSERT_TRUE(WriteFileContents(path, MakePtexTestFile(PtexTestFile::Triangle)));
     FloatPtexTexture texture(path, ColorEncoding::Linear, 1);
     auto sample = [&](int face, float u, float v, float ux, float vx, float uy, float vy) {
@@ -946,10 +940,7 @@ TEST(ImageIO, TrianglePtex) {
 
 TEST(ImageIO, RawDwaChunk) {
     const std::string path = inTestDir("raw-dwa.exr");
-    if (FileExists(path)) {
-        ADD_FAILURE() << "Test output already exists: " << path;
-        return;
-    }
+    ASSERT_FALSE(FileExists(path));
     for (auto format : {PixelFormat::Half, PixelFormat::Float}) {
         Image image(format, {1, 1}, {"Y"});
         image.SetChannel({0, 0}, 0, .625f);
@@ -958,17 +949,9 @@ TEST(ImageIO, RawDwaChunk) {
         // A single texel cannot shrink, so the one scanline chunk is raw.
         // Change only the header attribute (name, type, 32-bit length, value).
         size_t attr = data.find("compression");
-        if (attr == std::string::npos) {
-            EXPECT_NE(std::string::npos, attr);
-            EXPECT_TRUE(RemoveFile(path));
-            return;
-        }
+        ASSERT_NE(std::string::npos, attr);
         size_t value = attr + 2 * sizeof("compression") + sizeof(uint32_t);
-        if (value >= data.size()) {
-            EXPECT_LT(value, data.size());
-            EXPECT_TRUE(RemoveFile(path));
-            return;
-        }
+        ASSERT_LT(value, data.size());
         for (int mode : {8, 9}) {  // DWAA, DWAB
             data[value] = char(mode);
             ASSERT_TRUE(WriteFileContents(path, data));
@@ -998,10 +981,7 @@ TEST(ImageIO, DwaIdctOrder) {
         "\3101H\0\241,\303R\206\031\014\012@Q\011 V\0\262\027\260\375\007\252\373\017\0"
         "t\316\020\371x^\223^\015\0\0\343\0\307";
     const std::string path = inTestDir("dwa-idct.exr");
-    if (FileExists(path)) {
-        ADD_FAILURE() << "Test output already exists: " << path;
-        return;
-    }
+    ASSERT_FALSE(FileExists(path));
     ASSERT_TRUE(WriteFileContents(path, std::string(bytes, sizeof(bytes) - 1)));
     auto read = Image::Read(path);
     EXPECT_TRUE(RemoveFile(path));

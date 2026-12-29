@@ -67,6 +67,39 @@ TEST(ZstdRuntime, SamplingLogAndExp) {
     EXPECT_EQ(c_cosh(711.), std::numeric_limits<double>::infinity());
 }
 
+TEST(ZstdRuntime, AssertionControlFlow) {
+    struct Probe : testing::Test {
+        int checks = 0, messages = 0;
+        std::string trace;
+        void SetUp() override {
+            ASSERT_TRUE(++checks == 1) << ++messages;
+            EXPECT_FALSE(false) << ++messages;
+            EXPECT_FALSE(true) << "continue";
+            trace += 'S';
+            ASSERT_EQ(++checks, 3) << "stop " << ++messages;
+            trace += 'X';
+        }
+        void TestBody() override { trace += 'B'; }
+        void TearDown() override { trace += 'T'; }
+    } probe;
+
+    // Capture the intentional failures without failing the enclosing test.
+    auto &result = testing::current_result();
+    auto saved = result;
+    std::string output;
+    result.capture = &output;
+    probe.Run();
+    bool fatal = result.failed && result.fatal;
+    result = saved;
+
+    EXPECT_TRUE(fatal);
+    EXPECT_EQ(probe.checks, 2);
+    EXPECT_EQ(probe.messages, 1);
+    EXPECT_EQ(probe.trace, "ST");
+    EXPECT_NE(output.find("continue"), std::string::npos);
+    EXPECT_NE(output.find("stop 1"), std::string::npos);
+}
+
 TEST(ZstdRuntime, TestNameFilters) {
     const char *name = "AnalyticTestScenes/RenderTest.RadianceMatches/164";
     EXPECT_TRUE(testing::_match_filter(name, "A*:B*"));

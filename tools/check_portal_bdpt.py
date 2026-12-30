@@ -84,10 +84,13 @@ def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
                   if fp64 else
                   (0.0788041747, 0.0417509327, 0.00016634386, 0.00009418474))
     else:
-        # v4 and v4o sample the Gaussian filter border in this scene.
-        values = ((0.0708463699, 0.0333870915, 0.00015024465, 0.00007665896)
+        # v4 CPU with the full-map emission proposal, aperture support and
+        # Gaussian filter border. Check both unclamped and clamped splats.
+        values = ((0.0061781308539175395, 0.002929434325718224,
+                   1.2599856365535873e-05, 6.282269356816528e-06)
                   if fp64 else
-                  (0.0707723639, 0.0383053423, 0.00014965962, 0.00008626204))
+                  (0.00661002940459758, 0.003394917894911487,
+                   1.3539095973950335e-05, 7.323392548563845e-06))
     cases = [('', *values[:2]), ('"float maxcomponentvalue" 0.2', *values[2:])]
     for setting, total, band in cases:
         test = scene.replace('Film "rgb"', f'Film "rgb" {setting}')
@@ -103,12 +106,11 @@ def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
 def check(exe, root, fp64=False, *, legacy_mlt=False):
     (root / 'white.pfm').write_bytes(b'PF\n32 32\n-1.0\n' + struct.pack('<f', 1) * (32 * 32 * 3))
     check_aperture(exe, root)
-    # For this small window the original clipping bug loses over 10% of
-    # mean RGB. Compare four seeds, not noisy individual light-path splats.
+    # Average four seeds to limit the effect of noisy individual splats.
     means = [math.fsum(render(exe, root, FLOOR, seed)) / 960 for seed in range(4)]
     mean = math.fsum(means) / len(means)
-    # v4, same four seeds, independent 512 spp
-    reference = 0.0650959192 if fp64 else 0.06543997
+    # v4 CPU, independent 512 spp, emission gated at the aperture.
+    reference = 0.006187410096104757 if fp64 else 0.006198140037470956
     if not math.isclose(mean, reference, rel_tol=0.04):
         raise AssertionError(f'Portal MIS: mean {mean} vs {reference}, seeds {means}')
     # Vertex::Le uses ray(1). Every escaped endpoint is beyond the near

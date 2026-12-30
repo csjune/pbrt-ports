@@ -203,6 +203,8 @@ to the main image with the same crop, reconstruction filter and RGB space.
 The [portal check](../tools/check_portal_bdpt.py) averages four seeds using
 512 samples per pixel for BDPT and 128 mutations per pixel for MLT. It checks
 the full MLT frame and a four-row band with and without per-state clamping.
+Path, BDPT and LightPath must keep a floor dark when the opening lies below
+it or faces away, and illuminate the same floor through an upper opening.
 Near and far portals separately check the escaped camera endpoint.
 The [transport check](../tools/check_transport_cli.py)
 also tests an interface between the receiver and the camera. LightPath

@@ -756,7 +756,8 @@ PBRT_INLINE Float4 hair_mp4(const HairBxDFData *hd, Float cos_ti, Float sin_ti, 
     Float4 log_in = gt12 ? inv_a : i0_4;
     Float4 lg4    = (Float4){ cf_log(log_in[0]), cf_log(log_in[1]),
                               cf_log(log_in[2]), cf_log(log_in[3]) };
-    Float4 asym   = a4 + PBRT_F(0.5) * (lg4 - PBRT_F(1.83787706640934548356) + PBRT_F(0.125) * inv_a);
+    // LogI0 uses log(2 * Pi) with Pi already rounded to Float.
+    Float4 asym   = a4 + PBRT_F(0.5) * (lg4 - PBRT_F(1.8378770664093453) + PBRT_F(0.125) * inv_a);
     Float4 log_i0 = gt12 ? asym : lg4;
 
     Float4 arg_s  = log_i0 - b4 - hd->inv_v + 0.6931f + hd->mp_c;
@@ -942,11 +943,7 @@ static BSDFSample hair_sample_f(const HairBxDFData *hd, Vec3f wo, Float uc, Vec2
 }
 
 SampledSpectrum pbrt_hair_sigma_a_from_concentration(Float ce, Float cp, const SampledWavelengths *swl) {
-    Vec3f rgb = {
-        ce * PBRT_F(0.419) + cp * PBRT_F(0.187),
-        ce * PBRT_F(0.697) + cp * PBRT_F(0.400),
-        ce * PBRT_F(1.370) + cp * PBRT_F(1.050)
-    };
+    Vec3f rgb = pbrt_hair_concentration_rgb(ce, cp);
     return pbrt_rgb_unbounded_sample(pbrt_colorspace_get(PBRT_CS_SRGB), rgb, swl);
 }
 

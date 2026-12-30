@@ -3689,9 +3689,9 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
                     eu = -1;
                     ph = -1;
                 }
-                const eta = try getFloatTexParam(b, ts, pl, "eta", 1.55, false, pm.loc);
-                const bm = try getFloatTexParam(b, ts, pl, "beta_m", 0.3, false, pm.loc);
-                const bn = try getFloatTexParam(b, ts, pl, "beta_n", 0.3, false, pm.loc);
+                const eta = try getFloatTexParam(b, ts, pl, "eta", bxdf_mod.hair_default_eta, false, pm.loc);
+                const bm = try getFloatTexParam(b, ts, pl, "beta_m", bxdf_mod.hair_default_beta, false, pm.loc);
+                const bn = try getFloatTexParam(b, ts, pl, "beta_n", bxdf_mod.hair_default_beta, false, pm.loc);
                 const al = try getFloatTexParam(b, ts, pl, "alpha", 2.0, false, pm.loc);
                 mat_id = try ms.addHair(alloc, sa, co, eu, ph, eta, bm, bn, al);
             },

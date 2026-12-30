@@ -569,6 +569,36 @@ fn test_fix8_tabulated_bssrdf() {
     ffi.lml_test_record(fixtures.t_fix8(), (ca && (c45 && c67)) as i32)
 }
 
+fn test_hair_defaults() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    let path = mem.literal("build/test_tmp/test_pbrt_hair.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(path, mem.literal("WorldBegin\nMaterial \"hair\" \"float eumelanin\" [0.78]\nMaterial \"hair\" \"rgb sigma_a\" [0 0 0] \"float eta\" [1.5] \"float beta_m\" [0.4375] \"float beta_n\" [0.25] \"float alpha\" [0]\n"))
+    parser.parse_scene_file(path, sc)
+    ffi.lml_fs_remove(path)
+    var passed = false
+    if mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS) == 3 {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let first = mats + layout.PBRT_MATERIAL_SIZE
+        let bm = mem.load_f64(first + layout.PBRT_MATERIAL_ROUGHNESS_U)
+        let bn = mem.load_f64(first + layout.PBRT_MATERIAL_ROUGHNESS_V)
+        let eta = mem.load_f64(first + layout.PBRT_MATERIAL_ETA)
+        let defaults = bm == (0.3 as f32 as f64) && bn == (0.3 as f32 as f64) && eta == (1.55 as f32 as f64)
+        // The transmission lobe crosses the LogI0 rounding boundary at beta_m = 7/16.
+        let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        let wi = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+        let uv = rec.Vec2f { x: 0.0, y: 0.5 }
+        let wl = rec.F64x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+        let pdf = bxdf.bsdf_pdf_ex(mats, 2, 0, n, x, uv, n, wi, wl)
+        bxdf.material_bake(first + layout.PBRT_MATERIAL_SIZE, 0, 0)
+        let baked = bxdf.bsdf_pdf_ex(mats, 2, 0, n, x, uv, n, wi, wl)
+        passed = defaults && pdf == 4.4173867305362045 as f64 && baked == pdf
+    }
+    ffi.lml_test_record(mem.literal("parity/hair_defaults_and_log_i0"), passed as i32)
+    scene.scene_free(sc)
+}
+
 fn test_fix9_cond_tex_reflectance() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let pdf_a: usize = mem.stack(8, 8)
@@ -2227,6 +2257,7 @@ pub fn test_parity_fixes_all() {
     test_fix7()
     test_fix8_tabulated_bssrdf()
     test_fix9_cond_tex_reflectance()
+    test_hair_defaults()
     test_triangle_geometric_normal()
     test_fix10_tri_n_bump_tan()
     test_fix11_halton_dp_and_filtersamp()

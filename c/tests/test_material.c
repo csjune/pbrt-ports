@@ -658,9 +658,9 @@ static void test_hair(void) {
     /* 1. Explicit sigma_a = 0 & h = -1 + 2*0.75 = +0.5 */
     EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, m_hair_sa, &si, &swl, true, PBRT_F(0.5), &bsdf, nullptr, nullptr));
     EXPECT_NEAR_F32(bsdf.bxdf.hair.h, PBRT_F(0.5), PBRT_F(1e-6));
-    EXPECT_NEAR_F32(bsdf.bxdf.hair.eta, PBRT_F(1.55), PBRT_F(1e-6));
-    EXPECT_NEAR_F32(bsdf.bxdf.hair.beta_m, PBRT_F(0.3), PBRT_F(1e-6));
-    EXPECT_NEAR_F32(bsdf.bxdf.hair.beta_n, PBRT_F(0.3), PBRT_F(1e-6));
+    EXPECT_TRUE(bsdf.bxdf.hair.eta == 1.55f);
+    EXPECT_TRUE(bsdf.bxdf.hair.beta_m == 0.3f);
+    EXPECT_TRUE(bsdf.bxdf.hair.beta_n == 0.3f);
     EXPECT_NEAR_F32(bsdf.bxdf.hair.sigma_a[0], PBRT_F(0.0), PBRT_F(1e-6));
 
     /* Verify h = -1 + 2*v at v=0.0, 0.25, 1.0 */
@@ -685,6 +685,16 @@ static void test_hair(void) {
     SampledSpectrum expected_mel_sa = pbrt_hair_sigma_a_from_concentration(PBRT_F(0.8), PBRT_F(0.4), &swl);
     EXPECT_NEAR_F32(bsdf.bxdf.hair.sigma_a[0], expected_mel_sa[0], PBRT_F(1e-5));
 
+    /* Both dynamic and baked absorption use v4's binary32 pigment measurements. */
+    Float ce = PBRT_F(0.8), cp = PBRT_F(0.4);
+    Vec3f pigment = vec3(ce * .419f + cp * .187f, ce * .697f + cp * .4f, ce * 1.37f + cp * 1.05f);
+    SampledSpectrum measured = pbrt_rgb_unbounded_sample(pbrt_colorspace_get(PBRT_CS_SRGB), pigment, &swl);
+    for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(bsdf.bxdf.hair.sigma_a[i] == measured[i]);
+    pbrt_mat_store_bake(&ms, &ts);
+    EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, m_hair_mel, &si, &swl, true, PBRT_F(0.5), &bsdf, nullptr, nullptr));
+    EXPECT_TRUE(bsdf.bxdf.hair.eta == 1.55f && bsdf.bxdf.hair.beta_m == .3f && bsdf.bxdf.hair.beta_n == .3f);
+    for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(bsdf.bxdf.hair.sigma_a[i] == measured[i]);
+
     /* 4. Default brown hair (ce=1.3, cp=0.0) + sampling check */
     EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, m_hair_def, &si, &swl, true, PBRT_F(0.5), &bsdf, nullptr, nullptr));
     SampledSpectrum expected_def_sa = pbrt_hair_sigma_a_from_concentration(PBRT_F(1.3), PBRT_F(0.0), &swl);
@@ -692,6 +702,17 @@ static void test_hair(void) {
     BSDFSample bs = pbrt_bsdf_sample_f(&bsdf, si.wo, PBRT_F(0.37), vec2(PBRT_F(0.41), PBRT_F(0.63)),
                                        PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &swl);
     EXPECT_TRUE(bs.valid && bs.pdf > PBRT_F(0.0) && !spec_has_nan(bs.f));
+
+    /* The transmission lobe crosses the LogI0 rounding boundary at beta_m = 7/16. */
+    PbrtBxDF lobe = pbrt_bxdf_hair(0, 1.5f, spec_zero(), .4375f, .25f, 0);
+    Vec3f wo = vec3(0, 0, 1), wi = vec3(0, 0, -1);
+    Float pdf = pbrt_bxdf_pdf(&lobe, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(Float_to_bits(pdf) == 0x4011ab676d55bfdcULL);
+#else
+    EXPECT_TRUE(Float_to_bits(pdf) == 0x408d5b3eu);
+#endif
+    EXPECT_TRUE(pbrt_bxdf_f(&lobe, wo, wi, PBRT_TRANSPORT_RADIANCE)[0] == pdf);
 
     pbrt_mat_store_destroy(&ms);
     pbrt_tex_store_destroy(&ts);

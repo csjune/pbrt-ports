@@ -995,6 +995,62 @@ entry:
 ; Fix 9: Textured "reflectance" on conductor (kind=1) & coatedconductor (kind=5)
 ; ============================================================================
 
+@s_hair_defaults = private unnamed_addr constant [173 x i8] c"WorldBegin\0AMaterial \22hair\22 \22float eumelanin\22 [0.78]\0AMaterial \22hair\22 \22rgb sigma_a\22 [0 0 0] \22float eta\22 [1.5] \22float beta_m\22 [0.4375] \22float beta_n\22 [0.25] \22float alpha\22 [0]\0A\00", align 1
+@t_hair_defaults = private unnamed_addr constant [32 x i8] c"parity/hair_defaults_and_log_i0\00", align 1
+
+declare float @pbrt_bsdf_pdf_ex(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+
+define internal void @test_hair_defaults() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_sc, ptr @s_hair_defaults)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
+  %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
+  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nm = load i32, ptr %nm_p, align 4
+  %valid = icmp eq i32 %nm, 3
+  br i1 %valid, label %check, label %finish
+check:
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mats_p, align 8
+  %bm_p = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1, i32 7
+  %bn_p = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1, i32 8
+  %eta_p = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1, i32 9
+  %bm = load float, ptr %bm_p, align 4
+  %bn = load float, ptr %bn_p, align 4
+  %eta = load float, ptr %eta_p, align 4
+  ; Binary32 0.3f and 1.55f as exact ratios, including in the double build.
+  %width = fdiv float 5033165.0, 16777216.0
+  %index = fdiv float 6501171.0, 4194304.0
+  %ok_m = fcmp oeq float %bm, %width
+  %ok_n = fcmp oeq float %bn, %width
+  %ok_eta = fcmp oeq float %eta, %index
+  %both = and i1 %ok_m, %ok_n
+  %defaults = and i1 %both, %ok_eta
+  ; The transmission lobe crosses the LogI0 rounding boundary at beta_m = 7/16.
+  %ns = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %wi = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %uv = insertvalue %struct.Vec2f zeroinitializer, float 0.5, 1
+  %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
+  %hair_pdf = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %wl)
+  %hair = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
+  call void @pbrt_material_bake(ptr %hair, ptr null, i32 0)
+  %baked_pdf = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %wl)
+  %reference = fcmp oeq float %hair_pdf, f0x408D5B3E
+  %cache = fcmp oeq float %baked_pdf, %hair_pdf
+  %lobe = and i1 %reference, %cache
+  %ok = and i1 %defaults, %lobe
+  br label %finish
+finish:
+  %result = phi i1 [ false, %entry ], [ %ok, %check ]
+  %pass = zext i1 %result to i32
+  call void @lml_test_record(ptr @t_hair_defaults, i32 %pass)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
 define internal void @test_fix9_cond_tex_reflectance() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -3505,6 +3561,7 @@ entry:
   call void @test_fix7()
   call void @test_fix8_tabulated_bssrdf()
   call void @test_fix9_cond_tex_reflectance()
+  call void @test_hair_defaults()
   call void @test_triangle_geometric_normal()
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()

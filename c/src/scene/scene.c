@@ -2980,9 +2980,9 @@ static void build_all_materials(SceneBuilder *b, PbrtScene *s) {
             i32 ph = get_float_tex_param(b, ts, pl, "pheomelanin", PBRT_F(0.0), false, pm->loc);
             if (sa >= 0)      { co = -1; eu = -1; ph = -1; }
             else if (co >= 0) { eu = -1; ph = -1; }
-            i32 eta = get_float_tex_param(b, ts, pl, "eta", PBRT_F(1.55), false, pm->loc);
-            i32 bm  = get_float_tex_param(b, ts, pl, "beta_m", PBRT_F(0.3), false, pm->loc);
-            i32 bn  = get_float_tex_param(b, ts, pl, "beta_n", PBRT_F(0.3), false, pm->loc);
+            i32 eta = get_float_tex_param(b, ts, pl, "eta", PBRT_HAIR_DEFAULT_ETA, false, pm->loc);
+            i32 bm  = get_float_tex_param(b, ts, pl, "beta_m", PBRT_HAIR_DEFAULT_BETA, false, pm->loc);
+            i32 bn  = get_float_tex_param(b, ts, pl, "beta_n", PBRT_HAIR_DEFAULT_BETA, false, pm->loc);
             i32 al  = get_float_tex_param(b, ts, pl, "alpha", PBRT_F(2.0), false, pm->loc);
             mat_id = pbrt_mat_add_hair(ms, sa, co, eu, ph, eta, bm, bn, al);
             break;

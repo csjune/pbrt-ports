@@ -195,7 +195,7 @@ HEX_CONST_MAP: dict[str, str] = {
     "f0x3FD5555560000000": "f0x3FD5555555555555",  # 1/3
     "f0x3FE5555560000000": "f0x3FE5555555555555",  # 2/3
     "f0x3FC5555560000000": "f0x3FC5555555555555",  # 1/6
-    "f0x3FFD67F1C0000000": "f0x3FFD67F1C864BEB5",  # ln(2*Pi)
+    "f0x3FFD67F1C0000000": "f0x3FFD67F1C864BEB4",  # Hair LogI0 uses log(2 * rounded binary64 Pi)
 }
 
 # Library/source-only FP32-rounded hex constants upgraded to FP64 (kept out of tests/*.ll)
@@ -1942,6 +1942,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     s = patch_test_generic(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     # v4 FP64 reference, not the widened FP32 result.
+    s = must_replace(s, "%hair_pdf, f0x4011AB67C0000000", "%hair_pdf, f0x4011AB676D55BFDC", "hair transmission PDF")
     s = must_replace(s, "%camera.x, f0xBFCE09BB40000000", "%camera.x, f0xBFCE09BB55673A7F", "v4 camera origin")
     s = must_replace(s, "%concat.x, f0x3FB9999900000000", "%concat.x, f0x3FB9999999999998", "v4 concatenated origin")
     s = must_replace(s, "%glass0, f0x3FF87EAF00000000", "%glass0, f0x3FF87EAF0A7F7F64", "BK7 wavelength 0")
@@ -4856,6 +4857,12 @@ def patch_parser_ll(text: str) -> str:
                      "ptr @k_variation, double f0x3FC99999A0000000)", "marble default variation")
     s = must_replace(s, "ptr @k_eta, double f0x3FF547AE147AE148)",
                      "ptr @k_eta, double f0x3FF547AE20000000)", "subsurface default eta")
+    # HairMaterial::Create uses binary32 defaults even in a double build.
+    for name in ("beta_m", "beta_n"):
+        s = must_replace(s, f"ptr @k_{name}, double f0x3FD3333333333333)",
+                         f"ptr @k_{name}, double f0x3FD3333340000000)", f"hair default {name}")
+    s = must_replace(s, "ptr @k_eta, double f0x3FF8CCCCCCCCCCCD)",
+                     "ptr @k_eta, double f0x3FF8CCCCC0000000)", "hair default eta")
     # CPU v4 promotes the float MLT defaults even in a double build.
     s = must_replace(s, "ptr @k_sigma, double f0x3F847AE147AE147B)",
                      "ptr @k_sigma, double f0x3F847AE140000000)", "MLT default sigma")

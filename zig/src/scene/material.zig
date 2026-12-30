@@ -417,9 +417,9 @@ pub const HairMaterial = struct {
     alpha_tex: i32 = -1, // float tex id, -1 -> 2.0 (degrees)
     baked_params_valid: bool = false,
     baked_sigma_a_valid: bool = false,
-    baked_eta: Float = 1.55,
-    baked_bm: Float = 0.3,
-    baked_bn: Float = 0.3,
+    baked_eta: Float = bxdf_mod.hair_default_eta,
+    baked_bm: Float = bxdf_mod.hair_default_beta,
+    baked_bn: Float = bxdf_mod.hair_default_beta,
     baked_alpha: Float = 2.0,
     baked_sigma_a_poly: RGBSigmoidPoly = .{},
     baked_sigma_a_scale: Float = 0.0,
@@ -767,7 +767,7 @@ fn ensureDefaultHairBaked() void {
     g_default_hair_lock.lock();
     defer g_default_hair_lock.unlock();
     if (g_default_hair_ready.load(.monotonic) != 0) return;
-    const rgb = Vec3.init(1.3 * 0.419, 1.3 * 0.697, 1.3 * 1.370);
+    const rgb = bxdf_mod.hairConcentrationRgb(1.3, 0.0);
     const baked = bakeUnboundedSrgb(rgb);
     g_default_hair_poly = baked.poly;
     g_default_hair_scale = baked.scale;
@@ -933,10 +933,10 @@ pub const MaterialStore = struct {
                     }
                 },
                 .hair => |*h_mat| {
-                    if (tryConstFloatTex(tex_store, h_mat.beta_m_tex, 0.3)) |bm| {
-                        if (tryConstFloatTex(tex_store, h_mat.beta_n_tex, 0.3)) |bn| {
+                    if (tryConstFloatTex(tex_store, h_mat.beta_m_tex, bxdf_mod.hair_default_beta)) |bm| {
+                        if (tryConstFloatTex(tex_store, h_mat.beta_n_tex, bxdf_mod.hair_default_beta)) |bn| {
                             if (tryConstFloatTex(tex_store, h_mat.alpha_tex, 2.0)) |alpha| {
-                                if (tryConstFloatTex(tex_store, h_mat.eta_tex, 1.55)) |eta| {
+                                if (tryConstFloatTex(tex_store, h_mat.eta_tex, bxdf_mod.hair_default_eta)) |eta| {
                                     h_mat.baked_bm = types.fclamp(bm, 1e-2, 1.0);
                                     h_mat.baked_bn = types.fclamp(bn, 1e-2, 1.0);
                                     h_mat.baked_alpha = alpha;
@@ -964,11 +964,7 @@ pub const MaterialStore = struct {
                             ok_mel = true;
                         }
                         if (ok_mel) {
-                            const rgb = Vec3.init(
-                                ce * 0.419 + cp * 0.187,
-                                ce * 0.697 + cp * 0.400,
-                                ce * 1.370 + cp * 1.050,
-                            );
+                            const rgb = bxdf_mod.hairConcentrationRgb(ce, cp);
                             const baked = bakeUnboundedSrgb(rgb);
                             h_mat.baked_sigma_a_poly = baked.poly;
                             h_mat.baked_sigma_a_scale = baked.scale;
@@ -1679,11 +1675,11 @@ pub const MaterialStore = struct {
                     bm = if (h_mat.beta_m_tex >= 0 and tex_store != null)
                         tex_store.?.evalFloat(h_mat.beta_m_tex, &ctx)
                     else
-                        0.3;
+                        bxdf_mod.hair_default_beta;
                     bn = if (h_mat.beta_n_tex >= 0 and tex_store != null)
                         tex_store.?.evalFloat(h_mat.beta_n_tex, &ctx)
                     else
-                        0.3;
+                        bxdf_mod.hair_default_beta;
                     bm = types.fclamp(bm, 1e-2, 1.0);
                     bn = types.fclamp(bn, 1e-2, 1.0);
                     alpha = if (h_mat.alpha_tex >= 0 and tex_store != null)
@@ -1693,7 +1689,7 @@ pub const MaterialStore = struct {
                     eta = if (h_mat.eta_tex >= 0 and tex_store != null)
                         tex_store.?.evalFloat(h_mat.eta_tex, &ctx)
                     else
-                        1.55;
+                        bxdf_mod.hair_default_eta;
                 }
 
                 var sig_a: SampledSpectrum = undefined;
@@ -2331,6 +2327,22 @@ test "Hair (all absorption modes & bake), Measured (owned & borrowed), Named loo
         const bsdf_h = ms.evalBsdf(&ts, mid, &si, &swl, -1.0, true, .radiance, null).?;
         try t.expect(bsdf_h.isGlossy());
         try t.expectApproxEqAbs(@as(Float, 0.5), bsdf_h.bxdf.hair.h, 1e-6);
+        if (mid == m_hair_def) {
+            try t.expectEqual(@as(Float, @as(f32, 1.55)), bsdf_h.bxdf.hair.eta);
+            try t.expectEqual(@as(Float, @as(f32, 0.3)), bsdf_h.bxdf.hair.beta_m);
+            try t.expectEqual(@as(Float, @as(f32, 0.3)), bsdf_h.bxdf.hair.beta_n);
+        } else if (mid == m_hair_mel) {
+            const ce: Float = 1.2;
+            const cp: Float = 0.4;
+            const pigment = Vec3.init(
+                ce * @as(f32, 0.419) + cp * @as(f32, 0.187),
+                ce * @as(f32, 0.697) + cp * @as(f32, 0.4),
+                ce * @as(f32, 1.37) + cp * @as(f32, 1.05),
+            );
+            const measured = spec.rgbUnboundedSample(spec.getColorSpace(.srgb), pigment, &swl);
+            try t.expectEqual(measured, bsdf_h.bxdf.hair.sigma_a);
+            try t.expectEqual(measured, bxdf_mod.hairSigmaAFromConcentration(ce, cp, &swl));
+        }
         const hs = bsdf_h.sampleF(si.wo, 0.4, Vec2.init(0.3, 0.7), .radiance, BxDFReflTransFlags.all);
         try t.expect(hs.valid and hs.pdf > 0.0 and !spec.specHasNan(hs.f));
     }

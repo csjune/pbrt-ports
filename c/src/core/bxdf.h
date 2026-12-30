@@ -333,7 +333,14 @@ PbrtBxDF pbrt_bxdf_hair(Float h, Float eta, SampledSpectrum sigma_a,
 PbrtBxDF pbrt_bxdf_normalized_fresnel(Float eta);
 PbrtBxDF pbrt_bxdf_measured(const MeasuredBxDFData *data, const SampledWavelengths *swl);
 
-/* Hair helpers */
+/* Hair defaults and pigment data are binary32 literals in v4, even for double builds. */
+#define PBRT_HAIR_DEFAULT_ETA 1.55f
+#define PBRT_HAIR_DEFAULT_BETA 0.3f
+
+PBRT_INLINE Vec3f pbrt_hair_concentration_rgb(Float ce, Float cp) {
+    return vec3(ce * 0.419f + cp * 0.187f, ce * 0.697f + cp * 0.4f, ce * 1.37f + cp * 1.05f);
+}
+
 SampledSpectrum pbrt_hair_sigma_a_from_concentration(Float ce, Float cp, const SampledWavelengths *swl);
 SampledSpectrum pbrt_hair_sigma_a_from_reflectance(SampledSpectrum c, Float beta_n);
 

@@ -533,7 +533,8 @@ fn hair_mp4(cti: f64, ctp4: rec.F64x4, sti: f64, stp4: rec.F64x4, variance: rec.
     let log_in: rec.F64x4 = vec.select_f64x4(gt12, inv_a, i0_4)
     let lg4: rec.F64x4 = ffi.lml_log4(log_in)
     let inv_8a: rec.F64x4 = vec.fmul_f64x4(rec.F64x4 { x: 0.125, y: 0.125, z: 0.125, w: 0.125 }, inv_a)
-    let s0: rec.F64x4 = vec.fsub_f64x4(lg4, rec.F64x4 { x: 1.8378770664093456, y: 1.8378770664093456, z: 1.8378770664093456, w: 1.8378770664093456 })
+    // LogI0 uses log(2 * Pi) with Pi already rounded to Float.
+    let s0: rec.F64x4 = vec.fsub_f64x4(lg4, rec.F64x4 { x: 1.8378770664093453, y: 1.8378770664093453, z: 1.8378770664093453, w: 1.8378770664093453 })
     let asym: rec.F64x4 = ffi.fmuladd_v4f64(rec.F64x4 { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }, vec.fadd_f64x4(s0, inv_8a), a4)
     let log_i0: rec.F64x4 = vec.select_f64x4(gt12, asym, lg4)
     let arg_s0: rec.F64x4 = vec.fsub_f64x4(log_i0, b4)

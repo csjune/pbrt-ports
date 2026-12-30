@@ -185,7 +185,7 @@ static void ensure_default_hair_baked(void) {
     i32 expected = 0;
     if (atomic_compare_exchange_strong_explicit(&g_default_hair_baked, &expected, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
-        Vec3f rgb = { PBRT_F(1.3) * PBRT_F(0.419), PBRT_F(1.3) * PBRT_F(0.697), PBRT_F(1.3) * PBRT_F(1.370) };
+        Vec3f rgb = pbrt_hair_concentration_rgb(PBRT_F(1.3), PBRT_F(0.0));
         bake_unbounded_srgb(rgb, &g_default_hair_poly, &g_default_hair_scale);
         atomic_store_explicit(&g_default_hair_baked, 2, memory_order_release);
     } else {
@@ -313,11 +313,11 @@ void pbrt_mat_store_bake(PbrtMaterialStore *store, const PbrtTextureStore *tex_s
                 &m->coated_conductor.baked_cond_tr);
             break;
         case PBRT_MAT_HAIR: {
-            Float bm = PBRT_F(0.3), bn = PBRT_F(0.3), alpha = PBRT_F(2.0), eta = PBRT_F(1.55);
-            if (try_const_float_tex(tex_store, m->hair.beta_m_tex, PBRT_F(0.3), &bm) &&
-                try_const_float_tex(tex_store, m->hair.beta_n_tex, PBRT_F(0.3), &bn) &&
+            Float bm, bn, alpha, eta;
+            if (try_const_float_tex(tex_store, m->hair.beta_m_tex, PBRT_HAIR_DEFAULT_BETA, &bm) &&
+                try_const_float_tex(tex_store, m->hair.beta_n_tex, PBRT_HAIR_DEFAULT_BETA, &bn) &&
                 try_const_float_tex(tex_store, m->hair.alpha_tex, PBRT_F(2.0), &alpha) &&
-                try_const_float_tex(tex_store, m->hair.eta_tex, PBRT_F(1.55), &eta)) {
+                try_const_float_tex(tex_store, m->hair.eta_tex, PBRT_HAIR_DEFAULT_ETA, &eta)) {
                 m->hair.baked_bm = cf_clamp(bm, PBRT_F(1e-2), PBRT_F(1.0));
                 m->hair.baked_bn = cf_clamp(bn, PBRT_F(1e-2), PBRT_F(1.0));
                 m->hair.baked_alpha = alpha;
@@ -338,11 +338,7 @@ void pbrt_mat_store_bake(PbrtMaterialStore *store, const PbrtTextureStore *tex_s
                     ok_mel = true;
                 }
                 if (ok_mel) {
-                    Vec3f rgb = {
-                        ce * PBRT_F(0.419) + cp * PBRT_F(0.187),
-                        ce * PBRT_F(0.697) + cp * PBRT_F(0.400),
-                        ce * PBRT_F(1.370) + cp * PBRT_F(1.050)
-                    };
+                    Vec3f rgb = pbrt_hair_concentration_rgb(ce, cp);
                     bake_unbounded_srgb(rgb, &m->hair.baked_sigma_a_poly, &m->hair.baked_sigma_a_scale);
                     m->hair.baked_sigma_a_valid = true;
                 }
@@ -1010,10 +1006,10 @@ bool pbrt_material_eval_bsdf(const PbrtMaterialStore *store,
         } else {
             bm = (m->hair.beta_m_tex >= 0 && tex_store)
                  ? pbrt_tex_eval_float(tex_store, m->hair.beta_m_tex, &ctx)
-                 : PBRT_F(0.3);
+                 : PBRT_HAIR_DEFAULT_BETA;
             bn = (m->hair.beta_n_tex >= 0 && tex_store)
                  ? pbrt_tex_eval_float(tex_store, m->hair.beta_n_tex, &ctx)
-                 : PBRT_F(0.3);
+                 : PBRT_HAIR_DEFAULT_BETA;
             bm = cf_clamp(bm, PBRT_F(1e-2), PBRT_F(1.0));
             bn = cf_clamp(bn, PBRT_F(1e-2), PBRT_F(1.0));
             alpha = (m->hair.alpha_tex >= 0 && tex_store)
@@ -1021,7 +1017,7 @@ bool pbrt_material_eval_bsdf(const PbrtMaterialStore *store,
                     : PBRT_F(2.0);
             eta = (m->hair.eta_tex >= 0 && tex_store)
                   ? pbrt_tex_eval_float(tex_store, m->hair.eta_tex, &ctx)
-                  : PBRT_F(1.55);
+                  : PBRT_HAIR_DEFAULT_ETA;
         }
 
         SampledSpectrum sig_a;

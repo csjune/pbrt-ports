@@ -2409,10 +2409,10 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                         let is_h: i32 = ffi.lml_str_eq(type_str, mem.literal("hair"))
                                         if is_h != 0 {
                                             mem.store_i32(f0, 7)
-                                            let bm: f64 = lexer.pl_get_float(pl, mem.literal("beta_m"), 0.3)
-                                            let bn: f64 = lexer.pl_get_float(pl, mem.literal("beta_n"), 0.3)
+                                            let bm: f64 = lexer.pl_get_float(pl, mem.literal("beta_m"), 0.3 as f32 as f64)
+                                            let bn: f64 = lexer.pl_get_float(pl, mem.literal("beta_n"), 0.3 as f32 as f64)
                                             let alp: f64 = lexer.pl_get_float(pl, mem.literal("alpha"), 2.0)
-                                            let eh: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.55)
+                                            let eh: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.55 as f32 as f64)
                                             mem.store_f64(f7, bm)
                                             mem.store_f64(f8, bn)
                                             mem.store_f64(f9, eh)

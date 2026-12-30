@@ -1329,12 +1329,16 @@ fn layeredPdf(ld: *const LayeredBxDFData, is_conductor: bool, wo_in: Vec3, wi_in
 // 7. HairBxDF (Exact Marschner / Chiang pbrt-v4, 4-Lobe SIMD Vectorized)
 // ============================================================================
 
+// Hair defaults and pigment data are binary32 literals in v4, even for double builds.
+pub const hair_default_eta: Float = @as(f32, 1.55);
+pub const hair_default_beta: Float = @as(f32, 0.3);
+
 pub const HairBxDFData = struct {
     h: Float = 0.0,
-    eta: Float = 1.55,
+    eta: Float = hair_default_eta,
     sigma_a: SampledSpectrum = spec.specZero(),
-    beta_m: Float = 0.3,
-    beta_n: Float = 0.3,
+    beta_m: Float = hair_default_beta,
+    beta_n: Float = hair_default_beta,
     v: [4]Float = @splat(0.0),
     s: Float = 0.0,
     sin2k_alpha: [3]Float = @splat(0.0),
@@ -1393,7 +1397,8 @@ inline fn hairMp4(hd: *const HairBxDFData, cos_ti: Float, sin_ti: Float, cos_to:
     const inv_a = v1 / a_safe;
     const log_in = @select(Float, gt12, inv_a, bessel_vec);
     const lg4 = Float4{ m.cfLog(log_in[0]), m.cfLog(log_in[1]), m.cfLog(log_in[2]), m.cfLog(log_in[3]) };
-    const asym = a4 + @as(Float4, @splat(0.5)) * (lg4 - @as(Float4, @splat(1.83787706640934548356)) + @as(Float4, @splat(0.125)) * inv_a);
+    // LogI0 uses log(2 * Pi) with Pi already rounded to Float.
+    const asym = a4 + @as(Float4, @splat(0.5)) * (lg4 - @as(Float4, @splat(1.8378770664093453)) + @as(Float4, @splat(0.125)) * inv_a);
     const log_i0 = @select(Float, gt12, asym, lg4);
 
     const arg_s = log_i0 - b4 - hd.inv_v + @as(Float4, @splat(@as(f32, 0.6931))) + hd.mp_c;
@@ -1602,12 +1607,16 @@ fn hairSampleF(hd: *const HairBxDFData, wo: Vec3, uc_in: Float, u: Vec2) BSDFSam
     return BSDFSample.make(fsum, wi, pdf_val, BxDFFlags.glossy_reflection, 1.0, false);
 }
 
-pub fn hairSigmaAFromConcentration(ce: Float, cp: Float, swl: *const SampledWavelengths) SampledSpectrum {
-    const rgb = Vec3.init(
-        ce * 0.419 + cp * 0.187,
-        ce * 0.697 + cp * 0.400,
-        ce * 1.370 + cp * 1.050,
+pub fn hairConcentrationRgb(ce: Float, cp: Float) Vec3 {
+    return Vec3.init(
+        ce * @as(f32, 0.419) + cp * @as(f32, 0.187),
+        ce * @as(f32, 0.697) + cp * @as(f32, 0.4),
+        ce * @as(f32, 1.37) + cp * @as(f32, 1.05),
     );
+}
+
+pub fn hairSigmaAFromConcentration(ce: Float, cp: Float, swl: *const SampledWavelengths) SampledSpectrum {
+    const rgb = hairConcentrationRgb(ce, cp);
     return spec.rgbUnboundedSample(spec.getColorSpace(.srgb), rgb, swl);
 }
 
@@ -2606,6 +2615,16 @@ test "BxDF Diffuse, Conductor, Dielectric, ThinDielectric, CoatedDiffuse, Hair c
     const nf = BxDF.initNormalizedFresnel(1.3);
     const nfs = nf.sampleF(wo, 0.5, u, .radiance, BxDFReflTransFlags.all);
     try t.expect(nfs.valid and nfs.pdf > 0.0 and nfs.f[0] > 0.0);
+}
+
+test "HairBxDF transmission crosses the LogI0 rounding boundary at beta_m = 7/16" {
+    const lobe = BxDF.initHair(0, 1.5, spec.specZero(), 0.4375, 0.25, 0);
+    const wo = Vec3.init(0, 0, 1);
+    const wi = Vec3.init(0, 0, -1);
+    const pdf = lobe.pdf(wo, wi, .radiance, BxDFReflTransFlags.all);
+    const expected: Float = if (types.float_as_double) 0x1.1ab676d55bfdcp+2 else 0x1.1ab67cp+2;
+    try std.testing.expectEqual(expected, pdf);
+    try std.testing.expectEqual(expected, lobe.f(wo, wi, .radiance)[0]);
 }
 
 test "HairBxDF remaps the residual lobe as in v4" {

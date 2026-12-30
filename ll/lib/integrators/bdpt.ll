@@ -1777,9 +1777,8 @@ p_img_inf:
   br i1 %has_p, label %pi_ok, label %pi_z
 pi_ok:
   %mi_i = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %nd_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %d)
-  %wl_i0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_i, %struct.Vec3f %nd_i)
-  %wl_i = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_i0)
+  %wl_i0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_i, %struct.Vec3f %d)
+  %wl_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wl_i0)
   %uv_i = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_i)
   %mp_i = call float @pbrt_pc2d_pdf(ptr %pc2_i, %struct.Vec2f %uv_i)
   %pd_i = fdiv float %mp_i, f0x41490FDB

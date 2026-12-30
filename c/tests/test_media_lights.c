@@ -1554,6 +1554,27 @@ static void test_image_infinite_rounded_uv(void) {
     }
 }
 
+/* A direction that rounds onto the north pole maps to (0.5, 0.5).
+ * Normalizing again would move it into the black texel on the left. */
+static void test_image_infinite_pdf_direction(void) {
+    f32 pixels[2 * 2 * 3] = {};
+    pixels[9] = pixels[10] = pixels[11] = 1;
+    CImage img = { .width = 2, .height = 2, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                   .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels };
+    PbrtLight l;
+    EXPECT_TRUE(pbrt_light_init_image_infinite(&l, xf_identity(), img, false, nullptr, 1));
+    pbrt_light_preprocess(&l, bounds3f_make(vec3(-1, -1, -1), vec3(1, 1, 1)));
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3_splat(0), 0);
+    Vec3f wi = vec3(-0x1p-11, 0, 1);
+    Float expected = PBRT_F(1.0) / PBRT_PI;
+    EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, wi, false) == expected);
+    EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, wi, true) == expected);
+    Float pos, dir;
+    pbrt_light_pdf_le_inf(&l, ray_make(ctx.p, v3_neg(wi), 0, -1), &pos, &dir);
+    EXPECT_TRUE(dir == expected);
+    pbrt_light_destroy(&l);
+}
+
 static void test_image_infinite_light_real_exr(void) {
     char exr_path[512];
     if (!test_scene_path(exr_path, sizeof(exr_path), PAVILION_NIGHT_EXR_REL) ||
@@ -3346,6 +3367,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(light_disk_pdf);
     TEST_RUN(uniform_infinite_light);
     TEST_RUN(image_infinite_rounded_uv);
+    TEST_RUN(image_infinite_pdf_direction);
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_window_precision);
     TEST_RUN(portal_image_infinite_light);

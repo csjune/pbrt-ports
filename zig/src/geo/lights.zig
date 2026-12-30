@@ -2846,7 +2846,8 @@ pub const ImageInfiniteLight = struct {
     }
 
     pub fn pdfLi(self: *const ImageInfiniteLight, wi: Vec3, allow_incomplete_pdf: bool) Float {
-        const wl = self.render_from_light.applyInvVec(wi).norm();
+        // As in v4, avoid shifting the PDF lookup into an adjacent texel.
+        const wl = self.render_from_light.applyInvVec(wi);
         const uv = vm.equalAreaSphereToSquare(wl);
         const dist = if (allow_incomplete_pdf) &self.compensated_distrib else &self.distrib;
         return dist.pdf(uv) / (4.0 * types.pi);
@@ -2874,7 +2875,7 @@ pub const ImageInfiniteLight = struct {
     }
 
     pub fn pdfLeInf(self: *const ImageInfiniteLight, ray: Ray) LightPdfLe {
-        const wl = self.render_from_light.applyInvVec(ray.d).norm().neg();
+        const wl = self.render_from_light.applyInvVec(ray.d).neg();
         return .{
             .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) / (4.0 * types.pi),
@@ -4849,6 +4850,31 @@ test "Portal window keeps dim columns and evaluates the incident Jacobian" {
         const jac = (types.pi * types.pi) * (1 - wi.y * wi.y) * (1 - wi.x * wi.x) / -wi.z;
         try t.expectEqual(density / jac, light.pdfLi(ctx, wi));
     }
+}
+
+test "image infinite PDFs use the transformed direction without renormalizing" {
+    // At the north pole both coordinates round to 0.5. Normalizing again
+    // would move the lookup into the black texel to its left.
+    var pixels: [2 * 2 * 3]f32 = @splat(0);
+    @memset(pixels[9..12], 1);
+    const img = Image{
+        .width = 2,
+        .height = 2,
+        .n_channels = 3,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &pixels,
+    };
+    var light = try Light.initImageInfinite(std.testing.allocator, Transform.identity(), img, false, null, 1);
+    defer light.deinit(std.testing.allocator);
+    light.preprocess(Bounds3.init(Vec3.init(-1, -1, -1), Vec3.init(1, 1, 1)));
+    const ctx = LightSampleContext.point(Vec3.zero(), 0);
+    const wi = Vec3.init(-0x1p-11, 0, 1);
+    const expected: Float = 1.0 / types.pi;
+    try std.testing.expectEqual(expected, light.pdfLi(ctx, wi, false));
+    try std.testing.expectEqual(expected, light.pdfLi(ctx, wi, true));
+    const emitted = Ray.init(Vec3.zero(), wi.neg(), 0, -1);
+    try std.testing.expectEqual(expected, light.pdfLeInf(emitted).pdf_dir);
 }
 
 test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInfinite lights" {

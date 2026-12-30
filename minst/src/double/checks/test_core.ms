@@ -1526,11 +1526,42 @@ fn check_directional_pmf() {
     }
 }
 
+// The pole maps to texel (1, 1). Normalizing again would select the black neighbor.
+fn check_infinite_pdf() {
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    let dist = mem.stack(layout.PIECEWISE_CONSTANT2D_SIZE, 16)
+    let pixels = mem.stack(32, 16)
+    let pos = mem.stack(8, 8)
+    let dir = mem.stack(8, 8)
+    mem.fill(pixels, 0, 32)
+    mem.store_f64(pixels + 24, 1.0)
+    let ready = light_setup.pc2d_init(dist, pixels, 2, 2) != 0
+    c_check(ready)
+    if !ready { return }
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 5)
+    linalg_shims.xform_identity(light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
+    mem.store_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION, dist)
+    mem.store_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, dist)
+    let zero = rec.zero_vec3f()
+    let wi = linalg_shims.vec3_make(-0.00048828125, 0.0, 1.0)
+    let ray = linalg_shims.vec3_neg(wi)
+    let full = lights.light_pdf_li(light, zero, zero, zero, wi, 0, rec.zero_vec2f())
+    let comp = lights.light_pdf_li(light, zero, zero, zero, wi, 1, rec.zero_vec2f())
+    bdpt.light_pdf_le(light, zero, zero, ray, 0, pos, dir, rec.zero_vec2f())
+    c_check(full > 0.0 && comp == full)
+    c_check(mem.load_f64(dir) == full)
+    lights.pc2d_free(dist)
+}
+
 fn test_light_tree_probes() {
     c_begin(mem.literal("core/light_tree_ordering"))
     let p: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 2.0)
     check_tree_probes(fixtures.tree_split(), 3, 3, p)
     check_tree_probes(fixtures.tree_partition(), 6, 6, p)
+    c_end()
+    c_begin(mem.literal("core/infinite_pdf"))
+    check_infinite_pdf()
     c_end()
     c_begin(mem.literal("core/light_tree_quantized"))
     check_directional_pmf()

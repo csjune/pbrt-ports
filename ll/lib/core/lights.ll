@@ -3228,8 +3228,8 @@ p_img:
   br i1 %bad, label %ret0, label %pi_eval
 pi_eval:
   %minv = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %wl0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %minv, %struct.Vec3f %wi)
-  %wl = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl0)
+  ; Match v4's PDF lookup without moving across a texel boundary.
+  %wl = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %minv, %struct.Vec3f %wi)
   %uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl)
   %mp = call float @pbrt_pc2d_pdf(ptr %pc2, %struct.Vec2f %uv)
   %res = fdiv float %mp, f0x41490FDB

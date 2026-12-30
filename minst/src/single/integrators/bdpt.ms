@@ -886,9 +886,8 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
                 mem.store_f32(out_pdf_dir, 0.0 as f32)
                 return
             }
-            let nd_i: rec.Vec3f = linalg_shims.vec3_neg(d)
-            let wl_i0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nd_i)
-            let wl_i: rec.Vec3f = linalg_shims.vec3_normalize(wl_i0)
+            let wl_i0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
+            let wl_i: rec.Vec3f = linalg_shims.vec3_neg(wl_i0)
             let uv_i: rec.Vec2f = lights.equal_area_sphere_to_square(wl_i)
             let mp_i: f32 = lights.pc2d_pdf(pc2_i, uv_i)
             let pd_i: f32 = mp_i / 12.566371 as f32

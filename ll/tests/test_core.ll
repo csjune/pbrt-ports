@@ -2229,6 +2229,55 @@ done:
   ret void
 }
 
+%struct.PiecewiseConstant2D = type {
+  i32, i32, float, float, ptr, ptr, ptr, float, i32, ptr, ptr, ptr, ptr
+}
+declare i32 @pbrt_pc2d_init(ptr, ptr, i32, i32)
+declare void @pbrt_pc2d_free(ptr)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
+@n_sky_pdf = private unnamed_addr constant [18 x i8] c"core/infinite_pdf\00"
+
+; The pole maps to texel (1, 1). Normalizing the direction again would
+; move the lookup into the black texel to the left.
+define internal void @check_infinite_pdf() nounwind {
+entry:
+  %lt = alloca %struct.PbrtLight, align 32
+  %dist = alloca %struct.PiecewiseConstant2D, align 16
+  %pixels = alloca [4 x float], align 16
+  %pos = alloca float, align 4
+  %dir = alloca float, align 4
+  store [4 x float] [float 0.0, float 0.0, float 0.0, float 1.0], ptr %pixels, align 16
+  %init = call i32 @pbrt_pc2d_init(ptr %dist, ptr %pixels, i32 2, i32 2)
+  %ok = icmp ne i32 %init, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %ready, label %done
+ready:
+  store %struct.PbrtLight zeroinitializer, ptr %lt, align 32
+  store i32 5, ptr %lt, align 4
+  %xf = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 1
+  %full = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 12
+  %comp = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 13
+  call void @pbrt_xform_identity(ptr %xf)
+  store ptr %dist, ptr %full, align 8
+  store ptr %dist, ptr %comp, align 8
+  %wi = call %struct.Vec3f @pbrt_vec3_make(float -0.00048828125, float 0.0, float 1.0)
+  %ray = call %struct.Vec3f @pbrt_vec3_make(float 0.00048828125, float 0.0, float -1.0)
+  %f = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0, %struct.Vec2f zeroinitializer)
+  %c = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 1, %struct.Vec2f zeroinitializer)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %ray, i32 0, ptr %pos, ptr %dir, %struct.Vec2f zeroinitializer)
+  %e = load float, ptr %dir, align 4
+  %positive = fcmp ogt float %f, 0.0
+  %same = fcmp oeq float %c, %f
+  %reverse = fcmp oeq float %e, %f
+  call void @c_check(i1 %positive)
+  call void @c_check(i1 %same)
+  call void @c_check(i1 %reverse)
+  call void @pbrt_pc2d_free(ptr %dist)
+  br label %done
+done:
+  ret void
+}
+
 define internal void @test_light_tree_probes() nounwind {
 entry:
   ; Skip the cheaper X bucket 0; scan from both ends when partitioning.
@@ -2238,6 +2287,9 @@ entry:
   call void @check_tree_probes(ptr @tree_partition, i32 6, i32 6, %struct.Vec3f %p)
   call void @c_end()
   ; Collinear points force equal splitting; far lights set the 16-bit grid.
+  call void @c_begin(ptr @n_sky_pdf)
+  call void @check_infinite_pdf()
+  call void @c_end()
   call void @c_begin(ptr @n_tree_quant)
   call void @check_directional_pmf()
   call void @check_triangle_light_axis()

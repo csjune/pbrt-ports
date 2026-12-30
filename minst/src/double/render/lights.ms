@@ -1164,8 +1164,8 @@ pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec
             if pc2 == 0 {
                 return 0.0
             }
-            let wl0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, wi)
-            let wl: rec.Vec3f = linalg_shims.vec3_normalize(wl0)
+            // Match v4's PDF lookup without moving across a texel boundary.
+            let wl: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, wi)
             let uv: rec.Vec2f = equal_area_sphere_to_square(wl)
             let mp: f64 = pc2d_pdf(pc2, uv)
             return mp / 12.566370614359172

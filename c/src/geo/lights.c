@@ -2318,7 +2318,9 @@ Float pbrt_light_pdf_li(const PbrtLight *l, PbrtLightSampleCtx ctx, Vec3f wi,
         return allow_incomplete_pdf ? PBRT_F(0.0) : pbrt_uniform_sphere_pdf();
 
     case PBRT_LIGHT_IMAGE_INFINITE: {
-        Vec3f wl = v3_norm(xf_inv_vec(&l->render_from_light, wi));
+        /* v4 queries the PDF with the transformed direction. Renormalizing
+         * here can move a texel lookup across a boundary. */
+        Vec3f wl = xf_inv_vec(&l->render_from_light, wi);
         Vec2f uv = pbrt_equal_area_sphere_to_square(wl);
         const PiecewiseConstant2D *dist = allow_incomplete_pdf ? &l->compensated_distrib : &l->distrib;
         return pbrt_pc2d_pdf(dist, uv) / (PBRT_F(4.0) * PBRT_PI);
@@ -2614,7 +2616,7 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
         pdir = pbrt_uniform_sphere_pdf();
         break;
     case PBRT_LIGHT_IMAGE_INFINITE: {
-        Vec3f wl = v3_neg(v3_norm(xf_inv_vec(&l->render_from_light, ray.d)));
+        Vec3f wl = v3_neg(xf_inv_vec(&l->render_from_light, ray.d));
         ppos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         pdir = pbrt_pc2d_pdf(&l->distrib, pbrt_equal_area_sphere_to_square(wl)) / (PBRT_F(4.0) * PBRT_PI);
         break;

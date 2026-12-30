@@ -125,7 +125,7 @@ Vec3f pbrt_swl_to_xyz(SampledSpectrum L, const SampledWavelengths *swl);
 Float   pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl);
 
 /* ============================================================================
- * Blackbody, Piecewise Linear Endpoint-Clamped Eval, Named Spectra & CIE D
+ * Blackbody, Piecewise Linear Spectra, Named Spectra & CIE D
  * ============================================================================ */
 
 /* One cache per sampled wavelength packet, shared across emission events. */
@@ -141,7 +141,8 @@ Float             pbrt_blackbody(Float lambda_nm, Float T);
 Float             pbrt_blackbody_norm(Float lambda_nm, Float T);
 SampledSpectrum pbrt_blackbody_sample(Float T, bool normalize, const SampledWavelengths *swl);
 
-/* Exact PiecewiseLinearSpectrum::FromInterleaved endpoint clamping */
+/* Scene-supplied spectra are zero outside their knots. */
+Float             pbrt_piecewise_linear_eval(const Float *pairs, i32 n_floats, Float lambda_nm);
 Float             pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm);
 Float             pbrt_named_spectrum_eval(i32 id, Float lambda_nm);
 SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl);

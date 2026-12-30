@@ -51,9 +51,13 @@ static void test_spectrum_descriptor(void) {
 
     static const Float pairs[6] = { PBRT_F(400.0), PBRT_F(0.2), PBRT_F(550.0), PBRT_F(0.8), PBRT_F(700.0), PBRT_F(0.4) };
     PbrtSpectrum pwl = pbrt_spec_pwl(pairs, 6, PBRT_F(2.0), true);
-    EXPECT_NEAR_F32(pbrt_spectrum_eval_lambda(&pwl, PBRT_F(350.0)), PBRT_F(0.4), PBRT_F(1e-5));
+    EXPECT_TRUE(pbrt_spectrum_eval_lambda(&pwl, PBRT_F(350.0)) == 0);
     EXPECT_NEAR_F32(pbrt_spectrum_eval_lambda(&pwl, PBRT_F(550.0)), PBRT_F(1.6), PBRT_F(1e-5));
-    EXPECT_NEAR_F32(pbrt_spectrum_eval_lambda(&pwl, PBRT_F(750.0)), PBRT_F(0.8), PBRT_F(1e-5));
+    EXPECT_TRUE(pbrt_spectrum_eval_lambda(&pwl, PBRT_F(750.0)) == 0);
+    SampledWavelengths endpoints = {.lambda = {PBRT_F(399.5), 400, 700, PBRT_F(700.5)}};
+    SampledSpectrum bounds = pbrt_spectrum_eval(&pwl, &endpoints);
+    EXPECT_TRUE(bounds[0] == 0 && bounds[1] == PBRT_F(0.4));
+    EXPECT_TRUE(bounds[2] == PBRT_F(0.8) && bounds[3] == 0);
     EXPECT_NEAR_F32(pbrt_spectrum_max_value(&pwl), PBRT_F(1.6), PBRT_F(1e-5));
     pbrt_spectrum_destroy(&pwl);
 }

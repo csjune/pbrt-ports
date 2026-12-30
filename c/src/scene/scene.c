@@ -386,7 +386,7 @@ static bool parse_spd_file(const char *resolved_path, Float **out_pairs, i32 *ou
     }
 
     Float *vals = nullptr;
-    i32  n = 0, cap = 0;
+    usize n = 0, cap = 0;
     usize pos = 0;
     while (pos < sz) {
         while (pos < sz && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n'))
@@ -402,9 +402,10 @@ static bool parse_spd_file(const char *resolved_path, Float **out_pairs, i32 *ou
             ++pos;
         Float fv = PBRT_F(0.0);
         if (pbrt_lex_parse_f32((const char *)(buf + start), pos - start, &fv)) {
+            if (n >= INT32_MAX) { sys_free(vals); sys_free(buf); return false; }
             if (n >= cap) {
-                i32 nc = cap ? cap * 2 : 64;
-                Float *nv = (Float *)sys_realloc(vals, (usize)nc * sizeof(Float));
+                usize nc = cap ? cap * 2 : 64;
+                Float *nv = (Float *)sys_realloc(vals, nc * sizeof(Float));
                 if (!nv) { sys_free(vals); sys_free(buf); return false; }
                 vals = nv;
                 cap  = nc;
@@ -418,7 +419,7 @@ static bool parse_spd_file(const char *resolved_path, Float **out_pairs, i32 *ou
         return false;
     }
     *out_pairs   = vals;
-    *out_nfloats = n;
+    *out_nfloats = (i32)n;
     return true;
 }
 
@@ -2451,25 +2452,22 @@ static bool extract_spectrum(const SceneBuilder *b, const PbrtParamList *pl, con
         *out = pbrt_spec_pwl(p->values.floats, (i32)p->count, PBRT_F(1.0), true);
         return true;
     }
-    case PBRT_PSPEC_NAMED: {
-        i32 nid = pbrt_find_named_spectrum_id(p->values.strings[0]);
-        if (nid < 0) {
-            builder_warn(b, loc, "named spectrum \"%s\" not found", p->values.strings[0]);
-            *out = pbrt_spec_constant(PBRT_F(0.0));
-        } else {
-            *out = pbrt_spec_named(nid);
-        }
-        return true;
-    }
+    case PBRT_PSPEC_NAMED:
     case PBRT_SPEC_FILENAME: {
+        // A file name need not contain a slash or extension.
+        i32 nid = pbrt_find_named_spectrum_id(p->values.strings[0]);
+        if (nid >= 0) {
+            *out = pbrt_spec_named(nid);
+            return true;
+        }
         char *resolved = resolve_asset_path(b->root_dir, loc, p->values.strings[0]);
         Float *pairs = nullptr;
         i32 nf = 0;
         bool ok = resolved && parse_spd_file(resolved, &pairs, &nf);
         sys_free(resolved);
         if (ok) {
-            *out = pbrt_spec_pwl(pairs, nf, PBRT_F(1.0), true);
-            sys_free(pairs);
+            *out = pbrt_spec_pwl(pairs, nf, PBRT_F(1.0), false);
+            out->pwl.owns_data = true;
         } else {
             builder_warn(b, loc, "failed to load spectrum file \"%s\"", p->values.strings[0]);
             *out = pbrt_spec_constant(PBRT_F(0.0));
@@ -2518,25 +2516,22 @@ static bool extract_spec_param(const SceneBuilder *b, const PbrtParamList *pl, c
         *out = pbrt_spec_param_piecewise(p->values.floats, (i32)p->count, true);
         return true;
     }
-    case PBRT_PSPEC_NAMED: {
-        i32 nid = pbrt_find_named_spectrum_id(p->values.strings[0]);
-        if (nid < 0) {
-            builder_warn(b, loc, "named spectrum \"%s\" not found", p->values.strings[0]);
-            *out = pbrt_spec_param_const(PBRT_F(0.0));
-        } else {
-            *out = pbrt_spec_param_named(nid);
-        }
-        return true;
-    }
+    case PBRT_PSPEC_NAMED:
     case PBRT_SPEC_FILENAME: {
+        // A file name need not contain a slash or extension.
+        i32 nid = pbrt_find_named_spectrum_id(p->values.strings[0]);
+        if (nid >= 0) {
+            *out = pbrt_spec_param_named(nid);
+            return true;
+        }
         char *resolved = resolve_asset_path(b->root_dir, loc, p->values.strings[0]);
         Float *pairs = nullptr;
         i32 nf = 0;
         bool ok = resolved && parse_spd_file(resolved, &pairs, &nf);
         sys_free(resolved);
         if (ok) {
-            *out = pbrt_spec_param_piecewise(pairs, nf, true);
-            sys_free(pairs);
+            *out = pbrt_spec_param_piecewise(pairs, nf, false);
+            out->owns_data = true;
         } else {
             builder_warn(b, loc, "failed to load spectrum file \"%s\"", p->values.strings[0]);
             *out = pbrt_spec_param_const(PBRT_F(0.0));

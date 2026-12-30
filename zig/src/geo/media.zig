@@ -342,7 +342,7 @@ pub const SpecParam = struct {
             },
             .blackbody => spec.blackbodyNorm(lambda_nm, self.val),
             .named => spec.namedSpectrumEval(self.named_id, lambda_nm),
-            .piecewise_linear => spec.evalPairsClamped(self.pairs, lambda_nm),
+            .piecewise_linear => spec.piecewiseLinearEval(self.pairs, lambda_nm),
             .dense => blk: {
                 if (self.dense.len == 0) break :blk 0.0;
                 const idx = spec.spectralIndex(lambda_nm) orelse break :blk 0.0;
@@ -379,10 +379,10 @@ pub const SpecParam = struct {
             .blackbody => spec.blackbodySample(self.val, true, swl),
             .named => spec.namedSpectrumSample(self.named_id, swl),
             .piecewise_linear => .{
-                spec.evalPairsClamped(self.pairs, swl.lambda[0]),
-                spec.evalPairsClamped(self.pairs, swl.lambda[1]),
-                spec.evalPairsClamped(self.pairs, swl.lambda[2]),
-                spec.evalPairsClamped(self.pairs, swl.lambda[3]),
+                spec.piecewiseLinearEval(self.pairs, swl.lambda[0]),
+                spec.piecewiseLinearEval(self.pairs, swl.lambda[1]),
+                spec.piecewiseLinearEval(self.pairs, swl.lambda[2]),
+                spec.piecewiseLinearEval(self.pairs, swl.lambda[3]),
             },
             .dense => blk: {
                 if (self.dense.len == 0) break :blk spec.specZero();
@@ -459,6 +459,9 @@ pub const SpecParam = struct {
         var v_first: Float = 0.0;
         if (self.kind == .piecewise_linear and self.pairs.len >= 2 and (self.pairs.len & 1) == 0) {
             v_first = self.pairs[1];
+            // An otherwise flat curve can still be zero on part of the visible range.
+            if (v_first != 0 and (self.pairs[0] > spec.lambda_min or self.pairs[self.pairs.len - 2] < spec.lambda_max))
+                return null;
             if (!m.cfIsfinite(v_first) or v_first < 0.0) return null;
             var idx: usize = 3;
             while (idx < self.pairs.len) : (idx += 2) {
@@ -3341,9 +3344,11 @@ test "SpecParam all kinds, scaled, tabulated, photometric, XYZ & scattering pres
     const pairs = [_]Float{ 400.0, 1.25, 550.0, 1.25, 700.0, 1.25 };
     var pw = try SpecParam.piecewiseOwned(alloc, &pairs);
     defer pw.deinit(alloc);
-    try t.expectEqual(@as(?Float, 1.25), pw.isAchromatic());
-    const pw_tab = pw.sampleTabulated(&swl);
-    try t.expectApproxEqAbs(@as(Float, 1.25), pw_tab[0], 1e-6);
+    try t.expect(pw.isAchromatic() == null);
+    const band = SampledWavelengths{ .lambda = .{ 399, 400, 700, 701 }, .pdf = spec.specSplat(1) };
+    try t.expectEqual(SampledSpectrum{ 0, 1.25, 1.25, 0 }, pw.sampleTabulated(&band));
+    const full = SpecParam.piecewiseBorrowed(&.{ 360, 1.25, 830, 1.25 });
+    try t.expectEqual(@as(?Float, 1.25), full.isAchromatic());
 
     // Dense owned
     var dense_buf: [spec.n_cie_samples]Float = @splat(0.75);

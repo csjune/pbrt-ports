@@ -176,7 +176,7 @@ Float pbrt_spectrum_eval_lambda(const PbrtSpectrum *spec, Float lambda_nm) {
         return pbrt_named_spectrum_eval(spec->named.id, lambda_nm) * sc;
     case PBRT_SPEC_PIECEWISE_LINEAR:
         if (!spec->pwl.pairs || spec->pwl.n_floats < 2) return PBRT_F(0.0);
-        return pbrt_eval_pairs_clamped(spec->pwl.pairs, spec->pwl.n_floats, lambda_nm) * sc;
+        return pbrt_piecewise_linear_eval(spec->pwl.pairs, spec->pwl.n_floats, lambda_nm) * sc;
     }
     return PBRT_F(0.0);
 }
@@ -217,10 +217,10 @@ SampledSpectrum pbrt_spectrum_eval(const PbrtSpectrum *spec, const SampledWavele
     case PBRT_SPEC_PIECEWISE_LINEAR: {
         if (!spec->pwl.pairs || spec->pwl.n_floats < 2) return spec_zero();
         return spec_make(
-            pbrt_eval_pairs_clamped(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[0]) * sc,
-            pbrt_eval_pairs_clamped(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[1]) * sc,
-            pbrt_eval_pairs_clamped(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[2]) * sc,
-            pbrt_eval_pairs_clamped(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[3]) * sc);
+            pbrt_piecewise_linear_eval(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[0]) * sc,
+            pbrt_piecewise_linear_eval(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[1]) * sc,
+            pbrt_piecewise_linear_eval(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[2]) * sc,
+            pbrt_piecewise_linear_eval(spec->pwl.pairs, spec->pwl.n_floats, swl->lambda[3]) * sc);
     }
     }
     return spec_zero();

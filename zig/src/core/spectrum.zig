@@ -263,6 +263,14 @@ pub fn blackbodySample(T: Float, normalize: bool, swl: *const SampledWavelengths
     return blackbodyCached(T, normalize, swl, &cache);
 }
 
+// Inline and file spectra use the original knots without the padding
+// that FromInterleaved adds to built-in tables.
+pub fn piecewiseLinearEval(pairs: []const Float, lambda_nm: Float) Float {
+    const n = pairs.len / 2;
+    if (n == 0 or lambda_nm < pairs[0] or lambda_nm > pairs[2 * (n - 1)]) return 0;
+    return evalScaledPairs(pairs, lambda_nm, 1);
+}
+
 pub fn evalPairsClamped(pairs: []const Float, lambda_nm: Float) Float {
     return evalScaledPairs(pairs, lambda_nm, 1.0);
 }

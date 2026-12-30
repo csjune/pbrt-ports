@@ -2378,6 +2378,15 @@ static void test_achromatic_spectrum(void) {
     pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
     EXPECT_TRUE(m.is_achromatic);
     pbrt_medium_destroy(&m);
+    const Float band[] = {400, 1, 700, 1};
+    sa = pbrt_spec_param_piecewise(band, 4, true);
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(!m.is_achromatic);
+    swl = (SampledWavelengths){ .lambda = {399, 400, 700, 701} };
+    mp = pbrt_medium_sample_point(&m, vec3(0, 0, 0), &swl);
+    EXPECT_TRUE(mp.sigma_a[0] == 0 && mp.sigma_a[1] == 1);
+    EXPECT_TRUE(mp.sigma_a[2] == 1 && mp.sigma_a[3] == 0);
+    pbrt_medium_destroy(&m);
     Float dense[PBRT_N_CIE_SAMPLES];
     for (i32 i = 0; i < PBRT_N_CIE_SAMPLES; ++i) dense[i] = 1;
     sa = (PbrtSpecParam){ .kind = PBRT_SP_DENSE, .dense = dense };

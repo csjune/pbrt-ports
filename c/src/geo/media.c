@@ -100,6 +100,7 @@ PbrtSpecParam pbrt_spec_param_piecewise(const Float *pairs, i32 n_floats, bool c
     sp.n_floats = n_floats;
     if (copy_data && pairs && n_floats > 0) {
         Float *buf = (Float *)sys_alloc((usize)n_floats * sizeof(Float));
+        if (!buf) return pbrt_spec_param_const(0);
         memcpy(buf, pairs, (usize)n_floats * sizeof(Float));
         sp.pairs = buf;
         sp.owns_data = true;
@@ -246,7 +247,7 @@ Float pbrt_spec_param_eval(const PbrtSpecParam *sp, Float lambda_nm) {
     case PBRT_SP_NAMED:
         return pbrt_named_spectrum_eval(sp->named_id, lambda_nm);
     case PBRT_SP_PIECEWISE_LINEAR:
-        return pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, lambda_nm);
+        return pbrt_piecewise_linear_eval(sp->pairs, sp->n_floats, lambda_nm);
     case PBRT_SP_DENSE: {
         if (!sp->dense) return PBRT_F(0.0);
         i32 idx = pbrt_spectral_index(lambda_nm);
@@ -287,10 +288,10 @@ SampledSpectrum pbrt_spec_param_sample(const PbrtSpecParam *sp, const SampledWav
         return pbrt_named_spectrum_sample(sp->named_id, swl);
     case PBRT_SP_PIECEWISE_LINEAR:
         return (SampledSpectrum){
-            pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, swl->lambda[0]),
-            pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, swl->lambda[1]),
-            pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, swl->lambda[2]),
-            pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, swl->lambda[3])
+            pbrt_piecewise_linear_eval(sp->pairs, sp->n_floats, swl->lambda[0]),
+            pbrt_piecewise_linear_eval(sp->pairs, sp->n_floats, swl->lambda[1]),
+            pbrt_piecewise_linear_eval(sp->pairs, sp->n_floats, swl->lambda[2]),
+            pbrt_piecewise_linear_eval(sp->pairs, sp->n_floats, swl->lambda[3])
         };
     case PBRT_SP_DENSE:
         return (SampledSpectrum){
@@ -779,6 +780,10 @@ static bool spec_param_is_achromatic(const PbrtSpecParam *sp, Float *out_val) {
     i32 count, stride;
     if (sp->kind == PBRT_SP_PIECEWISE_LINEAR && sp->pairs &&
         sp->n_floats >= 2 && sp->n_floats % 2 == 0) {
+        // An otherwise flat curve can still be zero on part of the visible range.
+        if (sp->pairs[1] != 0 && (sp->pairs[0] > PBRT_LAMBDA_MIN ||
+                                  sp->pairs[sp->n_floats - 2] < PBRT_LAMBDA_MAX))
+            return false;
         values = sp->pairs + 1;
         count = sp->n_floats / 2;
         stride = 2;

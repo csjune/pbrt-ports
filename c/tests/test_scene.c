@@ -1044,6 +1044,74 @@ static void run_real_scene_test(const RealSceneSpec *spec) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_spectrum_table_lifetime(void) {
+    // The root file takes precedence over the one next to the included material.
+    // Retain all seven pairs after the parser and the file buffers are gone.
+    static const char dir[] = "build/test_tmp/spectrum";
+    static const char sub[] = "build/test_tmp/spectrum/sub";
+    static const char entry[] = "build/test_tmp/spectrum/main.pbrt";
+    static const char included[] = "build/test_tmp/spectrum/sub/glass.pbrt";
+    static const char data[] = "build/test_tmp/spectrum/ior.spd";
+    static const char local[] = "build/test_tmp/spectrum/sub/ior.spd";
+    static const char bare[] = "build/test_tmp/spectrum/curve";
+    static const char main_scene[] =
+        "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+        "WorldBegin\nInclude \"sub/glass.pbrt\"\n";
+    static const char materials[] =
+        "Material \"dielectric\" \"spectrum eta\" [450 1.25 475 1.75 500 1.375 "
+        "525 1.5 550 1.875 625 1.3125 650 1.75]\nShape \"sphere\"\n"
+        "Material \"dielectric\" \"spectrum eta\" \"ior.spd\"\nShape \"sphere\"\n"
+        "Material \"dielectric\" \"spectrum eta\" \"curve\"\nShape \"sphere\"\n";
+    static const char table[] =
+        "# glass\n450 1.25\n475 1.75\n500 1.375\n525 1.5\n550 1.875\n625 1.3125\n650 1.75\n";
+    static const char different[] = "450 1.875\n650 2\n";
+    (void)sys_mkdir(dir);
+    (void)sys_mkdir(sub);
+    EXPECT_TRUE(sys_write_entire_file(entry, main_scene, sizeof(main_scene) - 1));
+    EXPECT_TRUE(sys_write_entire_file(included, materials, sizeof(materials) - 1));
+    EXPECT_TRUE(sys_write_entire_file(data, table, sizeof(table) - 1));
+    EXPECT_TRUE(sys_write_entire_file(bare, table, sizeof(table) - 1));
+    EXPECT_TRUE(sys_write_entire_file(local, different, sizeof(different) - 1));
+
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_file(entry, &opts, &scene, &err);
+    (void)sys_unlink(entry);
+    (void)sys_unlink(included);
+    (void)sys_unlink(data);
+    (void)sys_unlink(bare);
+    (void)sys_unlink(local);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.materials.n_materials, 4);
+    SurfaceInteraction si = {};
+    si.wo = si.n = si.shading.n = vec3(0, 0, 1);
+    si.dpdu = si.shading.dpdu = vec3(1, 0, 0);
+    si.dpdv = si.shading.dpdv = vec3(0, 1, 0);
+    for (i32 i = 1; i < scene.materials.n_materials; ++i) {
+        const PbrtMaterial *mat = pbrt_mat_store_get(&scene.materials, i);
+        EXPECT_TRUE(mat && mat->kind == PBRT_MAT_DIELECTRIC);
+        if (!mat || mat->kind != PBRT_MAT_DIELECTRIC) continue;
+        const PbrtSpectrum *s = &mat->dielectric.eta_spec;
+        const Float wavelengths[] = {PBRT_F(449.5), 450, 475, 550, 600, 650, PBRT_F(650.5)};
+        const Float expected[] = {0, PBRT_F(1.25), PBRT_F(1.75), PBRT_F(1.875),
+                                  PBRT_F(1.5), PBRT_F(1.75), 0};
+        si.material_id = i;
+        for (i32 j = 0; j < 7; ++j) {
+            SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.4));
+            swl.lambda[0] = wavelengths[j];
+            EXPECT_TRUE(pbrt_spectrum_eval_lambda(s, wavelengths[j]) == expected[j]);
+            PbrtBSDF bsdf = {};
+            EXPECT_TRUE(pbrt_material_eval_bsdf(&scene.materials, &scene.textures, i, &si,
+                                                &swl, true, PBRT_F(0.5), &bsdf, nullptr, nullptr));
+            EXPECT_TRUE(swl.secondary_terminated);
+            EXPECT_TRUE(bsdf.bxdf.dielectric.eta == (expected[j] == 0 ? 1 : expected[j]));
+        }
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_realistic_camera_file_loc_lifetime(void) {
     /* Regression: pbrt_scene_build_file frees parser fname_arena before Phase 2
      * resolve_asset_path(..., b->cam_loc, lfile). Ensure Included Camera "realistic"
@@ -1765,6 +1833,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(inline_normal_weights);
         TEST_RUN(transformed_patterns);
         TEST_RUN(ptex_texture_scene);
+        TEST_RUN(spectrum_table_lifetime);
         TEST_RUN(realistic_camera_file_loc_lifetime);
         TEST_RUN(reject_nested_object_instance);
         TEST_RUN(mix_name_keys);

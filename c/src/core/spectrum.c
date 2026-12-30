@@ -190,6 +190,15 @@ static Float eval_interleaved(const Float *pairs, i32 nf, Float lambda, Float sc
     return eval_scaled_pairs(pairs, nf, lambda, scale);
 }
 
+// Inline and file spectra use the original knots without the padding
+// that FromInterleaved adds to built-in tables.
+Float pbrt_piecewise_linear_eval(const Float *pairs, i32 n_floats, Float lambda_nm) {
+    i32 n = n_floats / 2;
+    if (!pairs || n < 1 || lambda_nm < pairs[0] || lambda_nm > pairs[2 * (n - 1)])
+        return 0;
+    return eval_scaled_pairs(pairs, 2 * n, lambda_nm, 1);
+}
+
 Float pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm) {
     return eval_scaled_pairs(pairs, n_floats, lambda_nm, PBRT_F(1.0));
 }

@@ -3143,21 +3143,18 @@ fn extractSpectrum(
         .inline_pairs => {
             return try tex.PbrtSpectrum.pwl(b.allocator, p.floats(), 1.0, true);
         },
-        .named => {
-            const sname = p.strings()[0];
-            if (spec_data.findNamedSpectrumId(sname)) |nid| {
+        .named, .filename => {
+            // A file name need not contain a slash or extension.
+            const raw = p.strings()[0];
+            if (spec_data.findNamedSpectrumId(raw)) |nid| {
                 return tex.PbrtSpectrum.named(nid);
             }
-            b.warn(loc, "named spectrum \"{s}\" not found", .{sname});
-            return tex.PbrtSpectrum.constant(0.0);
-        },
-        .filename => {
-            const raw = p.strings()[0];
             const resolved = try resolveAssetPath(b.allocator, b.root_dir, loc, raw);
             defer b.allocator.free(resolved);
             if (try parseSpdFile(b.allocator, resolved)) |pairs| {
-                defer b.allocator.free(pairs);
-                return try tex.PbrtSpectrum.pwl(b.allocator, pairs, 1.0, true);
+                var value = tex.PbrtSpectrum.pwlBorrowed(pairs, 1.0);
+                value.data.piecewise_linear.owned_buf = pairs;
+                return value;
             }
             b.warn(loc, "failed to load spectrum file \"{s}\"", .{raw});
             return tex.PbrtSpectrum.constant(0.0);
@@ -3215,21 +3212,18 @@ fn extractSpecParam(
         .inline_pairs => {
             return .{ .param = try media.SpecParam.piecewiseOwned(b.allocator, p.floats()), .extra_scale = 1.0 };
         },
-        .named => {
-            const sname = p.strings()[0];
-            if (spec_data.findNamedSpectrumId(sname)) |nid| {
+        .named, .filename => {
+            // A file name need not contain a slash or extension.
+            const raw = p.strings()[0];
+            if (spec_data.findNamedSpectrumId(raw)) |nid| {
                 return .{ .param = media.SpecParam.named(nid), .extra_scale = 1.0 };
             }
-            b.warn(loc, "named spectrum \"{s}\" not found", .{sname});
-            return .{ .param = media.SpecParam.constant(0.0), .extra_scale = 1.0 };
-        },
-        .filename => {
-            const raw = p.strings()[0];
             const resolved = try resolveAssetPath(b.allocator, b.root_dir, loc, raw);
             defer b.allocator.free(resolved);
             if (try parseSpdFile(b.allocator, resolved)) |pairs| {
-                defer b.allocator.free(pairs);
-                return .{ .param = try media.SpecParam.piecewiseOwned(b.allocator, pairs), .extra_scale = 1.0 };
+                var param = media.SpecParam.piecewiseBorrowed(pairs);
+                param.owns_data = true;
+                return .{ .param = param };
             }
             b.warn(loc, "failed to load spectrum file \"{s}\"", .{raw});
             return .{ .param = media.SpecParam.constant(0.0), .extra_scale = 1.0 };
@@ -7081,6 +7075,64 @@ test "extreme PLY edge lengths and a midpoint that rounds to an endpoint" {
         try t.expectEqual(case.vertices, mesh.n_verts);
         try t.expect(mesh.face_indices != null);
         for (mesh.face_indices.?) |face| try t.expectEqual(17, face);
+    }
+}
+
+test "spectrum tables retain all knots after a nested Include" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = @splat(0);
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const sub = try std.fs.path.join(alloc, &.{ dir, "sub" });
+    try std.Io.Dir.createDirAbsolute(fs.defaultIo(), sub, .default_dir);
+    const entry = try std.fs.path.join(alloc, &.{ dir, "main.pbrt" });
+    try fs.writeFile(entry,
+        \\Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+        \\WorldBegin
+        \\Include "sub/glass.pbrt"
+    );
+    try fs.writeFile(try std.fs.path.join(alloc, &.{ sub, "glass.pbrt" }),
+        \\Material "dielectric" "spectrum eta" [450 1.25 475 1.75 500 1.375 525 1.5 550 1.875 625 1.3125 650 1.75]
+        \\Shape "sphere"
+        \\Material "dielectric" "spectrum eta" "ior.spd"
+        \\Shape "sphere"
+        \\Material "dielectric" "spectrum eta" "curve"
+        \\Shape "sphere"
+    );
+    const table = "# glass\n450 1.25\n475 1.75\n500 1.375\n525 1.5\n550 1.875\n625 1.3125\n650 1.75\n";
+    try fs.writeFile(try std.fs.path.join(alloc, &.{ dir, "ior.spd" }), table);
+    try fs.writeFile(try std.fs.path.join(alloc, &.{ dir, "curve" }), table);
+    try fs.writeFile(try std.fs.path.join(alloc, &.{ sub, "ior.spd" }), "450 1.875\n650 2\n");
+    var err: ParseError = .{};
+    var scene = try loadSceneFile(t.allocator, entry, .{}, &err);
+    defer scene.deinit();
+    try t.expectEqual(4, scene.materials.materials.items.len);
+    var si = SurfaceInteraction{};
+    si.wo = Vec3.init(0, 0, 1);
+    si.n = si.wo;
+    si.shading.n = si.n;
+    si.dpdu = Vec3.init(1, 0, 0);
+    si.shading.dpdu = si.dpdu;
+    si.dpdv = Vec3.init(0, 1, 0);
+    si.shading.dpdv = si.dpdv;
+    for (scene.materials.materials.items[1..], 1..) |*mat, id| {
+        try t.expect(mat.data == .dielectric);
+        const curve = &mat.data.dielectric.eta_spec;
+        si.material_id = @intCast(id);
+        const wavelengths = [_]Float{ 449.5, 450, 475, 550, 600, 650, 650.5 };
+        const expected = [_]Float{ 0, 1.25, 1.75, 1.875, 1.5, 1.75, 0 };
+        for (wavelengths, expected) |lambda, value| {
+            try t.expectEqual(value, curve.evalLambda(lambda));
+            var swl = spec.sampleVisibleWavelengths(0.4);
+            swl.lambda[0] = lambda;
+            const bsdf = scene.materials.evalBsdf(&scene.textures, si.material_id, &si, &swl, 0.5, true, .radiance, null).?;
+            try t.expect(swl.secondary_terminated);
+            try t.expectEqual(if (value == 0) @as(Float, 1) else value, bsdf.bxdf.dielectric.eta);
+        }
     }
 }
 

@@ -334,7 +334,7 @@ pub const PbrtSpectrum = struct {
             .named => |id| return spec.namedSpectrumEval(id, lambda_nm) * sc,
             .piecewise_linear => |pl| {
                 if (pl.pairs.len < 2) return 0.0;
-                return spec.evalPairsClamped(pl.pairs, lambda_nm) * sc;
+                return spec.piecewiseLinearEval(pl.pairs, lambda_nm) * sc;
             },
             .dense => |d| return evalDenseLambda(&d, lambda_nm) * sc,
         }
@@ -371,10 +371,10 @@ pub const PbrtSpectrum = struct {
             .piecewise_linear => |pl| {
                 if (pl.pairs.len < 2) return spec.specZero();
                 return spec.specMake(
-                    spec.evalPairsClamped(pl.pairs, swl.lambda[0]) * sc,
-                    spec.evalPairsClamped(pl.pairs, swl.lambda[1]) * sc,
-                    spec.evalPairsClamped(pl.pairs, swl.lambda[2]) * sc,
-                    spec.evalPairsClamped(pl.pairs, swl.lambda[3]) * sc,
+                    spec.piecewiseLinearEval(pl.pairs, swl.lambda[0]) * sc,
+                    spec.piecewiseLinearEval(pl.pairs, swl.lambda[1]) * sc,
+                    spec.piecewiseLinearEval(pl.pairs, swl.lambda[2]) * sc,
+                    spec.piecewiseLinearEval(pl.pairs, swl.lambda[3]) * sc,
                 );
             },
             .dense => |d| {
@@ -3131,6 +3131,11 @@ test "PbrtSpectrum all variants, scaling, maxValue, toRGB, photometricNorm" {
     defer pwl_sp.deinit(alloc);
     try t.expectApproxEqAbs(@as(Float, 1.0), pwl_sp.evalLambda(450.0), 1e-5);
     try t.expectApproxEqAbs(@as(Float, 1.6), pwl_sp.maxValue(), 1e-5);
+
+    const endpoints = SampledWavelengths{ .lambda = .{ 399.5, 400, 700, 700.5 }, .pdf = spec.specSplat(1) };
+    try t.expectEqual(@as(Float, 0), pwl_sp.evalLambda(350));
+    try t.expectEqual(@as(Float, 0), pwl_sp.evalLambda(750));
+    try t.expectEqual(SampledSpectrum{ 0, 0.4, 0.8, 0 }, pwl_sp.eval(&endpoints));
 
     // Dense spectrum sampled from PWL
     var dense_sp = try PbrtSpectrum.fromSpectrumDense(alloc, &pwl_sp, 360, 830);

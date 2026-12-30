@@ -2653,7 +2653,26 @@ check:
   %mat_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
   %tex = load ptr, ptr %tex_p, align 8
   %mats = load ptr, ptr %mat_p, align 8
-  call void @pbrt_material_bake(ptr %mats, ptr %tex, i32 %nm)
+  %nt_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nt = load i32, ptr %nt_p, align 4
+  br label %bake
+
+bake:
+  %i = phi i64 [ 1, %check ], [ %next, %bake ]
+  %material = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i
+  call void @pbrt_material_bake(ptr %material, ptr %tex, i32 %nt)
+  ; Only the last material has a static roughness distribution.
+  %bp = getelementptr %struct.PbrtMaterial, ptr %material, i64 0, i32 17
+  %bf = load i32, ptr %bp, align 4
+  %distribution = and i32 %bf, 8
+  %cached = icmp ne i32 %distribution, 0
+  %last = icmp eq i64 %i, 5
+  %cache_ok = icmp eq i1 %cached, %last
+  call void @c_check(i1 %cache_ok)
+  %next = add nuw nsw i64 %i, 1
+  br i1 %last, label %prepare, label %bake
+
+prepare:
   %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %du = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
   %top = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 6

@@ -1738,7 +1738,16 @@ fn test_coated_conductor_roughness() {
     if valid {
         let tex: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
         let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
-        bxdf.material_bake(mats, tex, nm)
+        let nt = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+        var i: i32 = 1
+        while i < nm {
+            let material = mats + i as usize * layout.PBRT_MATERIAL_SIZE
+            bxdf.material_bake(material, tex, nt)
+            // Only the last material has a static roughness distribution.
+            let flags = mem.load_i32(material + layout.PBRT_MATERIAL_BAKED_FLAGS)
+            c_check(((flags & 8) != 0) == (i == 5))
+            i = i + 1
+        }
         let n: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
         let du: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.0 as f32)
         let top: usize = prep + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0

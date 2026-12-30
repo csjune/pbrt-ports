@@ -1014,30 +1014,34 @@ entry:
   br i1 %has3, label %chk_f9, label %fail_f9
 
 chk_f9:
-  call void @pbrt_material_bake(ptr %mats, ptr %texs, i32 %nm)
+  %nt_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nt = load i32, ptr %nt_p, align 4
+  ; Constant roughness is cached (bit 3), textured reflectance stays dynamic (bit 0).
   ; mats[1] = conductor with dark texture (0.04): f1 >= 0, bflags bit 0 == 0 (dynamic), normal-incidence f ~ 0.04 * D(0)/4
   %m1 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1
+  call void @pbrt_material_bake(ptr %m1, ptr %texs, i32 %nt)
   %m1_k = load i32, ptr %m1, align 4
   %m1_f1p = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 1
   %m1_bfp = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 17
   %m1_f1 = load i32, ptr %m1_f1p, align 4
   %m1_bf = load i32, ptr %m1_bfp, align 4
-  %m1_b0 = and i32 %m1_bf, 1
+  %m1_mask = and i32 %m1_bf, 9
   %ok_m1k = icmp eq i32 %m1_k, 1
   %ok_m1t = icmp sge i32 %m1_f1, 0
-  %ok_m1d = icmp eq i32 %m1_b0, 0
+  %ok_m1d = icmp eq i32 %m1_mask, 8
 
   ; mats[2] = coatedconductor with dark texture (0.04): f1 >= 0, bflags bit 0 == 0
   %m2 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
+  call void @pbrt_material_bake(ptr %m2, ptr %texs, i32 %nt)
   %m2_k = load i32, ptr %m2, align 4
   %m2_f1p = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 1
   %m2_bfp = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 17
   %m2_f1 = load i32, ptr %m2_f1p, align 4
   %m2_bf = load i32, ptr %m2_bfp, align 4
-  %m2_b0 = and i32 %m2_bf, 1
+  %m2_mask = and i32 %m2_bf, 9
   %ok_m2k = icmp eq i32 %m2_k, 5
   %ok_m2t = icmp sge i32 %m2_f1, 0
-  %ok_m2d = icmp eq i32 %m2_b0, 0
+  %ok_m2d = icmp eq i32 %m2_mask, 8
 
   ; Evaluate normal-incidence reflectance for conductor(tex=0.04, roughness=0.2 -> alpha=sqrt(0.2)):
   ; D(0) = 1/(pi*0.2) ~ 1.59, f = D*G*F/4 ~ 0.014 vs old bug (r=0.5 fallback) -> f ~ 0.18 (>12x higher!)

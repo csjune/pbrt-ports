@@ -580,23 +580,26 @@ fn test_fix9_cond_tex_reflectance() {
         scene.scene_free(sc)
         return
     }
-    bxdf.material_bake(mats, texs, nm)
+    let nt = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    // Constant roughness is cached (bit 3), textured reflectance stays dynamic (bit 0).
     let m1: usize = mats + layout.PBRT_MATERIAL_SIZE
+    bxdf.material_bake(m1, texs, nt)
     let m1_k: i32 = mem.load_i32(m1)
     let m1_f1: i32 = mem.load_i32(m1 + layout.PBRT_MATERIAL_TEXTURE0)
     let m1_bf: i32 = mem.load_i32(m1 + layout.PBRT_MATERIAL_BAKED_FLAGS)
-    let m1_b0: i32 = m1_bf & 1
+    let m1_mask: i32 = m1_bf & 9
     let ok_m1k: bool = m1_k == 1
     let ok_m1t: bool = m1_f1 >= 0
-    let ok_m1d: bool = m1_b0 == 0
+    let ok_m1d: bool = m1_mask == 8
     let m2: usize = mats + 2 as usize * layout.PBRT_MATERIAL_SIZE
+    bxdf.material_bake(m2, texs, nt)
     let m2_k: i32 = mem.load_i32(m2)
     let m2_f1: i32 = mem.load_i32(m2 + layout.PBRT_MATERIAL_TEXTURE0)
     let m2_bf: i32 = mem.load_i32(m2 + layout.PBRT_MATERIAL_BAKED_FLAGS)
-    let m2_b0: i32 = m2_bf & 1
+    let m2_mask: i32 = m2_bf & 9
     let ok_m2k: bool = m2_k == 5
     let ok_m2t: bool = m2_f1 >= 0
-    let ok_m2d: bool = m2_b0 == 0
+    let ok_m2d: bool = m2_mask == 8
     let p0: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
     let ns: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
     let du: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.0 as f32)

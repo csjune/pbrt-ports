@@ -632,11 +632,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
                                  SampledWavelengths swl, Float eta_scale, u8 flags,
                                  PbrtLightSampleCtx prev_ctx) {
     const PbrtScene *scene = ctx->scene;
-    /* Exact v4 EnqueueWorkAfterIntersection: non-transition surfaces inherit ray.medium_id */
-    if (ctx->has_media && si->medium_inside == si->medium_outside) {
-        si->medium_inside  = ray.medium_id;
-        si->medium_outside = ray.medium_id;
-    }
+    if (ctx->has_media) wf_prepare_surface_hit(si, ray);
     PbrtMaterialKind mk = wf_resolve_material(scene, si);
 
     /* Transparent "interface" boundary: skip without incrementing depth! */

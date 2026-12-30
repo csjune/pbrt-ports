@@ -659,6 +659,27 @@ static void test_wavefront_medium_weights(void) {
 #else
     EXPECT_TRUE(limit == 0x1.fff2e4p-1f);
 #endif
+    // A second normalization of -ray.d changes the reverse PDF by one ULP.
+    {
+        PbrtDisk disk = pbrt_disk_make(xf_identity(), false, 4, 2, 0, 360);
+        Ray in = ray_make(vec3(0, 0, 0), v3_norm(vec3(1, 1, 42)), 0, 7);
+        PbrtShapeSampleContext ctx = {};
+        SurfaceInteraction hit = {};
+        Float t;
+        EXPECT_TRUE(pbrt_disk_intersect(&disk, in, PBRT_INF, nullptr, nullptr, -1, 0, &hit, &t));
+        Vec3f wo = hit.wo;
+        wf_prepare_surface_hit(&hit, ray_make(in.o, in.d, 0, -1));
+        EXPECT_TRUE(hit.wo.z == wo.z);
+        wf_prepare_surface_hit(&hit, in);
+        EXPECT_TRUE(hit.medium_inside == 7 && hit.medium_outside == 7);
+        Float pdf = pbrt_disk_pdf_from_ctx(&disk, &ctx, v3_neg(hit.wo));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(pdf == 0x1.4680fa180ece5p+0);
+#else
+        EXPECT_TRUE(pdf == 0x1.4680fap+0f);
+#endif
+    }
+
     // The squared lengths underflow or overflow at the extremes.
 #ifdef PBRT_FLOAT_AS_DOUBLE
     const Float distances[] = {0x1p-600, 8, 0x1p600};

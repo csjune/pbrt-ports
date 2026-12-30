@@ -2,6 +2,14 @@
 #include "core/sampling.h"
 #include "core/spectrum.h"
 
+/* The medium queue keeps the original ray direction for emission MIS
+ * and material evaluation. Surface intersections can renormalize wo. */
+PBRT_INLINE void wf_prepare_surface_hit(SurfaceInteraction *si, Ray ray) {
+    if (ray.medium_id >= 0) si->wo = v3_neg(ray.d);
+    if (si->medium_inside == si->medium_outside)
+        si->medium_inside = si->medium_outside = ray.medium_id;
+}
+
 /* The intersection point can differ from ray(tHit) after refinement.
  * Shadow transmittance stops at that point. Preserve a finite ratio even
  * when either squared length is subnormal or overflowing. */

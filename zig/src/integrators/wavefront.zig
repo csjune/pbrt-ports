@@ -814,6 +814,16 @@ inline fn resolveMaterial(scene: *const sc.Scene, si: *SurfaceInteraction) Mater
     return mk;
 }
 
+// The medium queue keeps the original ray direction for emission MIS
+// and material evaluation. Surface intersections can renormalize wo.
+inline fn prepareSurfaceHit(si: *SurfaceInteraction, ray: Ray) void {
+    if (ray.medium_id >= 0) si.wo = ray.d.neg();
+    if (si.medium_inside == si.medium_outside) {
+        si.medium_inside = ray.medium_id;
+        si.medium_outside = ray.medium_id;
+    }
+}
+
 // Shared routing for a surface hit (used by both Stage 2 Intersect & Stage 3 Unscattered Medium).
 fn routeSurfaceHit(
     ctx: *const WfRenderCtx,
@@ -832,11 +842,7 @@ fn routeSurfaceHit(
     prev_ctx: LightSampleContext,
 ) void {
     const scene = ctx.scene;
-    // Exact v4 EnqueueWorkAfterIntersection: non-transition surfaces inherit ray.medium_id.
-    if (ctx.has_media and si.medium_inside == si.medium_outside) {
-        si.medium_inside = ray.medium_id;
-        si.medium_outside = ray.medium_id;
-    }
+    if (ctx.has_media) prepareSurfaceHit(si, ray);
     const orig_mat_id = si.material_id;
     const mk = resolveMaterial(scene, si);
 
@@ -2861,6 +2867,20 @@ test "wavefront boundary parameters and normalized medium weights" {
     const limit: Float = 1.0 - wf_shadow_eps;
     try std.testing.expectEqual(@as(Float, if (Float == f64) 0x1.fff2e48e9p-1 else 0x1.fff2e4p-1), limit);
     if (Float == f64) try std.testing.expect(0.999900000001 < limit);
+    // A second normalization of -ray.d changes the reverse PDF by one ULP.
+    {
+        const disk = shapes.Disk.init(Transform.identity(), false, 4, 2, 0, 360);
+        const incoming = Ray.init(Vec3.zero(), Vec3.init(1, 1, 42).norm(), 0, 7);
+        var hit = disk.intersect(incoming, types.inf, null, null, -1, 0).?.intr;
+        const wo = hit.wo;
+        prepareSurfaceHit(&hit, Ray.init(incoming.o, incoming.d, 0, -1));
+        try std.testing.expectEqual(wo.z, hit.wo.z);
+        prepareSurfaceHit(&hit, incoming);
+        try std.testing.expect(hit.medium_inside == 7 and hit.medium_outside == 7);
+        const pdf = disk.pdfFromCtx(&.{}, hit.wo.neg());
+        try std.testing.expectEqual(@as(Float, if (Float == f64) 0x1.4680fa180ece5p+0 else 0x1.4680fap+0), pdf);
+    }
+
     const distances = if (Float == f64) [_]Float{ 0x1p-600, 8, 0x1p600 } else [_]Float{ 0x1p-80, 8, 0x1p80 };
     const o = Vec3.zero();
     for (distances) |distance| {

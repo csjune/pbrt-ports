@@ -242,9 +242,9 @@ PBRT_INLINE Float pbrt_srgb8_to_linear(u8 v) {
     return g_spec_SRGBToLinearLUT[v];
 }
 
-PBRT_INLINE u8 pbrt_linear_to_srgb8(Float v) {
+PBRT_INLINE Float pbrt_encode_srgb(Float v) {
     if (!(v > 0)) return 0;
-    if (v >= 1) return 255;
+    if (v >= 1) return 1;
     Float encoded = 12.92f * v;
     if (v > 0.0031308f) {
         f32 x = (f32)cf_sqrt(v);
@@ -260,7 +260,11 @@ PBRT_INLINE u8 pbrt_linear_to_srgb8(Float v) {
         q = c_fmaf(x, q, 4.178892964897981e-7f);
         encoded = (p / q) * v;
     }
-    return (u8)c_floor((f64)(PBRT_F(255.0) * encoded) + 0.5);
+    return encoded;
+}
+
+PBRT_INLINE u8 pbrt_linear_to_srgb8(Float v) {
+    return (u8)c_floor((f64)(PBRT_F(255.0) * pbrt_encode_srgb(v)) + 0.5);
 }
 
 PBRT_INLINE Float pbrt_srgb_to_linear(Float v) {

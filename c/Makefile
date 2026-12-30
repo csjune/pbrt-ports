@@ -118,7 +118,7 @@ GEO_SRCS := src/geo/shapes.c src/geo/bvh.c src/geo/media.c src/geo/lights.c
 SCENE_SRCS := src/scene/lexer.c src/scene/parser.c src/scene/material.c src/scene/scene.c
 
 INT_SRCS := src/integrators/path.c src/integrators/bdpt.c \
-            src/integrators/sppm.c src/integrators/wavefront.c
+            src/integrators/sppm.c src/integrators/wavefront.c src/integrators/function.c
 
 SYS_ASM_OBJ := $(if $(SYS_ASM),$(patsubst src/%.S,$(BUILD)/obj/%.o,$(SYS_ASM)),)
 SYS_OBJS    := $(SYS_ASM_OBJ) \
@@ -142,7 +142,7 @@ FAST_TEST_BINS := $(BUILD)/c_test $(BUILD)/test_codec_img $(BUILD)/test_codec_ge
                   $(BUILD)/test_imgtool
 
 INT_TEST_BINS  := $(BUILD)/test_scene $(BUILD)/test_path $(BUILD)/test_bdpt \
-                  $(BUILD)/test_sppm $(BUILD)/test_wavefront
+                  $(BUILD)/test_sppm $(BUILD)/test_wavefront $(BUILD)/test_function
 
 TEST_BINS := $(FAST_TEST_BINS) $(INT_TEST_BINS)
 ALL_BINS  := $(APP_BINS) $(TEST_BINS)
@@ -320,6 +320,9 @@ $(BUILD)/test_bdpt: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OB
 	$(LINK_BIN)
 
 $(BUILD)/test_sppm: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(BUILD)/obj/integrators/sppm.o $(BUILD)/obj/tests/test_sppm.o
+	$(LINK_BIN)
+
+$(BUILD)/test_function: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(BUILD)/obj/integrators/function.o $(BUILD)/obj/tests/test_function.o
 	$(LINK_BIN)
 
 $(BUILD)/test_wavefront: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(BUILD)/obj/integrators/path.o $(BUILD)/obj/integrators/wavefront.o $(BUILD)/obj/tests/test_wavefront.o

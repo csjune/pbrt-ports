@@ -8,6 +8,7 @@
  *   --displacement-edge-scale, --format, --upgrade, --toply, --help
  */
 #include "integrators/integrator.h"
+#include "integrators/function.h"
 #include "scene/number.h"
 #include "sys/display.h"
 #include "sys/io_fmt.h"
@@ -142,6 +143,7 @@ static const char *integrator_kind_name(PbrtIntegratorKind k, bool wf) {
     case PBRT_INTEGRATOR_SIMPLE_PATH:    return "simplepath";
     case PBRT_INTEGRATOR_SIMPLE_VOLPATH: return "simplevolpath";
     case PBRT_INTEGRATOR_RANDOM_WALK:    return "randomwalk";
+    case PBRT_INTEGRATOR_FUNCTION:       return "function";
     }
     return "volpath";
 }
@@ -180,6 +182,8 @@ static void dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
         break;
     case PBRT_INTEGRATOR_SIMPLE_VOLPATH:
         pbrt_integrate_simple_volpath(scene, opts, stats);
+        break;
+    case PBRT_INTEGRATOR_FUNCTION: // Handles its own report and preview before dispatch.
         break;
     case PBRT_INTEGRATOR_RANDOM_WALK:
         pbrt_integrate_random_walk(scene, opts, stats);
@@ -460,6 +464,13 @@ int c_main(int argc, char **argv) {
         pbrt_scene_destroy(&scene);
         sys_parallel_cleanup();
         return 0;
+    }
+
+    if (scene.integrator.kind == PBRT_INTEGRATOR_FUNCTION && !scene.use_wavefront && !opts.use_wavefront) {
+        bool written = pbrt_integrate_function(&scene);
+        pbrt_scene_destroy(&scene);
+        sys_parallel_cleanup();
+        return written ? 0 : 1;
     }
 
     bool sppm = scene.integrator.kind == PBRT_INTEGRATOR_SPPM &&

@@ -3432,6 +3432,37 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     else if (c_streq(iname, "simplepath"))       ic.kind = PBRT_INTEGRATOR_SIMPLE_PATH;
     else if (c_streq(iname, "simplevolpath"))    ic.kind = PBRT_INTEGRATOR_SIMPLE_VOLPATH;
     else if (c_streq(iname, "randomwalk"))       ic.kind = PBRT_INTEGRATOR_RANDOM_WALK;
+    else if (c_streq(iname, "function")) {
+        ic.kind = PBRT_INTEGRATOR_FUNCTION;
+        const char *name = pbrt_param_get_one_string(ipl, "function", "step");
+        if (c_streq(name, "step")) ic.function_kind = PBRT_FUNCTION_STEP;
+        else if (c_streq(name, "diagonal")) ic.function_kind = PBRT_FUNCTION_DIAGONAL;
+        else if (c_streq(name, "disk")) ic.function_kind = PBRT_FUNCTION_DISK;
+        else if (c_streq(name, "checkerboard")) ic.function_kind = PBRT_FUNCTION_CHECKERBOARD;
+        else if (c_streq(name, "rotatedcheckerboard")) ic.function_kind = PBRT_FUNCTION_ROTATED_CHECKERBOARD;
+        else if (c_streq(name, "gaussian")) ic.function_kind = PBRT_FUNCTION_GAUSSIAN;
+        else {
+            builder_set_err(b, b->integrator_loc, "%s: function for FunctionIntegrator unknown", name);
+            return false;
+        }
+        if (s->sampler.kind == PBRT_SAMPLER_SOBOL) {
+            builder_set_err(b, b->integrator_loc, "\"sobol\" sampler should be replaced with \"paddedsobol\" for the \"function\" integrator.");
+            return false;
+        }
+        ic.function_skip_bad = pbrt_param_get_one_bool(ipl, "skipbad", true);
+        char fallback[40];
+        c_snprintf(fallback, sizeof(fallback), "%s-mse.txt", name);
+        const char *path = b->opts.outfile_override;
+        if (!path || !path[0]) path = fallback;
+        ic.function_output = c_strdup(pbrt_param_get_one_string(ipl, "filename", path));
+        const char *preview = pbrt_param_get_one_string(ipl, "imagefilename", "");
+        if (preview[0]) ic.function_image = c_strdup(preview);
+        if (!ic.function_output || (preview[0] && !ic.function_image)) {
+            sys_free(ic.function_output);
+            sys_free(ic.function_image);
+            return false;
+        }
+    }
 
     const char *ls_s = pbrt_param_get_one_string(ipl, "lightsampler", "bvh");
     if (c_streq(ls_s, "uniform"))    ic.light_sampler_kind = PBRT_LSAMPLER_UNIFORM;
@@ -4977,6 +5008,8 @@ void pbrt_scene_destroy(PbrtScene *s) {
     pbrt_camera_destroy(&s->camera);
     pbrt_sampler_destroy(&s->sampler);
     pbrt_film_destroy(&s->film);
+    sys_free(s->integrator.function_output);
+    sys_free(s->integrator.function_image);
     sys_free(s->out_filename);
 
     memset(s, 0, sizeof(*s));

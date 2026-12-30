@@ -50,7 +50,17 @@ typedef enum PbrtIntegratorKind : u8 {
     PBRT_INTEGRATOR_SIMPLE_PATH    = 7,
     PBRT_INTEGRATOR_SIMPLE_VOLPATH = 8,
     PBRT_INTEGRATOR_RANDOM_WALK    = 9,
+    PBRT_INTEGRATOR_FUNCTION       = 10,
 } PbrtIntegratorKind;
+
+typedef enum PbrtFunctionKind : u8 {
+    PBRT_FUNCTION_STEP,
+    PBRT_FUNCTION_DIAGONAL,
+    PBRT_FUNCTION_DISK,
+    PBRT_FUNCTION_CHECKERBOARD,
+    PBRT_FUNCTION_ROTATED_CHECKERBOARD,
+    PBRT_FUNCTION_GAUSSIAN,
+} PbrtFunctionKind;
 
 typedef struct PbrtIntegratorConfig {
     PbrtIntegratorKind   kind;                 /* default PBRT_INTEGRATOR_VOLPATH */
@@ -71,6 +81,10 @@ typedef struct PbrtIntegratorConfig {
     i32                  seed;                 /* default 0 */
     bool                 sample_lights;        /* SimplePath: default true */
     bool                 sample_bsdf;          /* SimplePath: default true */
+    PbrtFunctionKind     function_kind;
+    bool                 function_skip_bad;
+    char                *function_output;      /* independent of Film filename */
+    char                *function_image;
 } PbrtIntegratorConfig;
 
 typedef enum PbrtRenderCoordSys : u8 {

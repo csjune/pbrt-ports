@@ -33,7 +33,7 @@ GEO_SRCS = ['src/geo/shapes.c', 'src/geo/bvh.c', 'src/geo/media.c', 'src/geo/lig
 SCENE_SRCS = ['src/scene/lexer.c', 'src/scene/parser.c', 'src/scene/material.c', 'src/scene/scene.c']
 INT_SRCS = [
     'src/integrators/path.c', 'src/integrators/bdpt.c',
-    'src/integrators/sppm.c', 'src/integrators/wavefront.c',
+    'src/integrators/sppm.c', 'src/integrators/wavefront.c', 'src/integrators/function.c',
 ]
 
 APPS = {
@@ -61,6 +61,7 @@ TESTS = {
     'test_path': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/path.c', 'tests/test_path.c'],
     'test_bdpt': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/bdpt.c', 'tests/test_bdpt.c'],
     'test_sppm': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/sppm.c', 'tests/test_sppm.c'],
+    'test_function': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/function.c', 'tests/test_function.c'],
     'test_wavefront': SYS_SRCS + DATA_SRCS + CODEC_SRCS + CORE_SRCS + GEO_SRCS + SCENE_SRCS + ['src/integrators/path.c', 'src/integrators/wavefront.c', 'tests/test_wavefront.c'],
 }
 

@@ -157,6 +157,7 @@ declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bound
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
 declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 
 declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f)
 declare i1 @pbrt_alias_build(ptr, ptr, i32, double, ptr)
@@ -4004,9 +4005,26 @@ ka_peak_done:
   %is_sh = icmp ne ptr %sh, null
   br i1 %is_sh, label %shape_lb, label %mesh_lb
 shape_lb:
-  ; A full cone conservatively includes every normal on clipped and curved emitters.
   %sb = call %struct.Bounds3f @pbrt_shape_bounds(ptr %sh)
-  %sw = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %axis_z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %shape_kind = load i32, ptr %sh, align 4
+  %is_disk = icmp eq i32 %shape_kind, 1
+  br i1 %is_disk, label %disk_normal, label %shape_cone
+disk_normal:
+  ; DirectionCone and LightBounds each normalize the oriented disk normal.
+  %xf = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 1
+  %rvp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 11
+  %rv = load i32, ptr %rvp, align 4
+  %reverse = trunc i32 %rv to i1
+  %normal = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %axis_z)
+  %flipped = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %normal)
+  %oriented = select i1 %reverse, %struct.Vec3f %flipped, %struct.Vec3f %normal
+  %cone_axis = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %oriented)
+  %lb_axis = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cone_axis)
+  br label %shape_cone
+shape_cone:
+  %sw = phi %struct.Vec3f [ %axis_z, %shape_lb ], [ %lb_axis, %disk_normal ]
+  %sco = phi float [ -1.0, %shape_lb ], [ 1.0, %disk_normal ]
   %sa_sh = load float, ptr %f6, align 4
   %sa_scale = fmul float %scale, %sa_sh
   %sa_flux = fmul float %sa_scale, f0x40490FDB
@@ -4100,12 +4118,12 @@ fa_merge_cone:
   br label %emit_lb
 
 emit_lb:
-  %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba3, %fa_merge_cone ], [ %sb, %shape_lb ]
-  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %gn_axis, %fa_merge_cone ], [ %sw, %shape_lb ]
-  %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_merge_cone ], [ %sp, %shape_lb ]
-  %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ 1.0, %fa_merge_cone ], [ -1.0, %shape_lb ]
-  %ece = phi float [ %cos_hemi, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ %cos_hemi, %gonio_done ], [ %cos_hemi, %fa_merge_cone ], [ %cos_hemi, %shape_lb ]
-  %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_merge_cone ], [ %sts, %shape_lb ]
+  %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba3, %fa_merge_cone ], [ %sb, %shape_cone ]
+  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %gn_axis, %fa_merge_cone ], [ %sw, %shape_cone ]
+  %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_merge_cone ], [ %sp, %shape_cone ]
+  %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ 1.0, %fa_merge_cone ], [ %sco, %shape_cone ]
+  %ece = phi float [ %cos_hemi, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ %cos_hemi, %gonio_done ], [ %cos_hemi, %fa_merge_cone ], [ %cos_hemi, %shape_cone ]
+  %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_merge_cone ], [ %sts, %shape_cone ]
   %phi_pos = fcmp ogt float %ephi, 0.0
   br i1 %phi_pos, label %store_lb, label %ret_zero
 store_lb:

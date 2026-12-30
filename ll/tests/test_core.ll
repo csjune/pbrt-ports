@@ -4291,6 +4291,65 @@ end:
   ret void
 }
 
+@c_direction_name = private unnamed_addr constant [22 x i8] c"core/light_directions\00"
+@c_direction_path = private unnamed_addr constant [33 x i8] c"tests/data/light-directions.pbrt\00"
+
+; Two coincident disks emit into opposite hemispheres. The distant light's
+; local direction must survive a translation larger than its endpoints.
+define internal void @test_light_directions() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @c_begin(ptr @c_direction_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %r = call i32 @pbrt_parse_scene_file(ptr @c_direction_path, ptr %sc)
+  %parsed = icmp ne i32 %r, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %np, align 4
+  %three = icmp eq i32 %count, 3
+  %ok = icmp ne i32 %f, 0
+  %ready = and i1 %ok, %three
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %sample, label %end
+sample:
+  %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  %below = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -4.0, float 0.0)
+  %above = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 4.0, float 0.0)
+  %front = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %below, %struct.Vec3f zeroinitializer, i32 0)
+  %back = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %below, %struct.Vec3f zeroinitializer, i32 1)
+  %reverse = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %above, %struct.Vec3f zeroinitializer, i32 1)
+  %lit = fcmp oeq float %front, 0.5
+  %dark = fcmp oeq float %back, 0.0
+  %flipped = fcmp oeq float %reverse, 0.5
+  call void @c_check(i1 %lit)
+  call void @c_check(i1 %dark)
+  call void @c_check(i1 %flipped)
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %lights = load ptr, ptr %lp, align 8
+  %sun = getelementptr %struct.PbrtLight, ptr %lights, i64 2
+  %lams = fadd <4 x float> zeroinitializer, <float 460.0, float 550.0, float 625.0, float 730.0>
+  %li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %sun, ptr null, %struct.Vec3f %below, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, <4 x float> %lams, i32 0)
+  %axis = call %struct.Vec3f @pbrt_vec3_make(float -2.0, float 4.0, float -1.0)
+  %local = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %axis)
+  %expected = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %local)
+  %x = extractvalue %struct.LightLiSample %li, 1, 0
+  %z = extractvalue %struct.LightLiSample %li, 1, 2
+  %ex = extractvalue %struct.Vec3f %expected, 0
+  %ez = extractvalue %struct.Vec3f %expected, 2
+  %same_x = fcmp oeq float %x, %ex
+  %same_z = fcmp oeq float %z, %ez
+  call void @c_check(i1 %same_x)
+  call void @c_check(i1 %same_z)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 @c_spot_name = private unnamed_addr constant [18 x i8] c"core/spot_oblique\00"
 @c_spot_path = private unnamed_addr constant [28 x i8] c"tests/data/spot-tilted.pbrt\00"
 
@@ -6687,6 +6746,7 @@ entry:
   call void @test_sw_tangent()
   call void @test_sw_normalization()
   call void @test_mapped_emitters()
+  call void @test_light_directions()
   call void @test_spot_oblique()
   call void @test_disk_interval()
   call void @test_bssrdf_oblique_exit()

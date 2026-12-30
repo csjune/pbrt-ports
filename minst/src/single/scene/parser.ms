@@ -5100,20 +5100,28 @@ fn parse_medium_emission(sc: usize, pl: usize, cs: usize, med: usize, scale: f32
     }
 }
 
-// SpotLight::Create uses the inverse of the rounded direction frame.
-// A transposed frame changes the intensity in the penumbra.
-fn spot_transform(ctm: usize, origin: rec.Vec3f, target: rec.Vec3f, out: usize) {
+// Both lights build their frame in local space. SpotLight::Create uses
+// the inverse of its rounded frame. DistantLight::Create uses its columns.
+fn oriented_light_transform(ctm: usize, origin: rec.Vec3f, target: rec.Vec3f, out: usize, distant: bool) {
     let orient = mem.stack(layout.TRANSFORM_SIZE, 32)
     let shift = mem.stack(layout.TRANSFORM_SIZE, 32)
     let local = mem.stack(layout.TRANSFORM_SIZE, 32)
-    let d = linalg_shims.vec3_normalize(linalg_shims.vec3_sub(target, origin))
-    let dir = if linalg_shims.vec3_len_sq(d) > 0.0 { d } else { linalg_shims.vec3_make(0.0, 0.0, 1.0) }
+    let d = if distant { linalg_shims.vec3_sub(origin, target) } else { linalg_shims.vec3_sub(target, origin) }
+    let axis = linalg_shims.vec3_normalize(d)
+    let fallback = if distant { linalg_shims.vec3_make(0.0, 0.0, -1.0) } else { linalg_shims.vec3_make(0.0, 0.0, 1.0) }
+    let dir = if linalg_shims.vec3_len_sq(axis) > 0.0 { axis } else { fallback }
     let basis = linalg_shims.frame_from_unit_z(dir)
     linalg_shims.xform_identity(orient)
     let inv = orient + layout.TRANSFORM_INVERSE
     codec.write_vec3f(inv, basis.x)
     codec.write_vec3f(inv + 16, basis.y)
     codec.write_vec3f(inv + 32, basis.z)
+    if distant {
+        linalg_shims.mat4_transpose(inv, orient)
+        linalg_shims.mat4_invert(orient, inv)
+        animated.compose(ctm, orient, out)
+        return
+    }
     linalg_shims.mat4_invert(inv, orient)
     linalg_shims.xform_translate(origin, shift)
     animated.compose(shift, orient, local)
@@ -5170,7 +5178,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             let fr_sp: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("from"), zero)
             let to_sp: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("to"), z1)
             let spot = lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
-            spot_transform(ctm, fr_sp, to_sp, spot)
+            oriented_light_transform(ctm, fr_sp, to_sp, spot, false)
             let pw_fr = linalg_shims.mat4_apply_point(spot, zero)
             let dir_sp = linalg_shims.vec3_normalize(linalg_shims.mat4_apply_vec(spot, z1))
             let ca_deg: f32 = lexer.pl_get_float(pl, mem.literal("coneangle"), 30.0 as f32)
@@ -5200,9 +5208,9 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                 mem.store_i32(f0, 2)
                 let fr_di: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("from"), zero)
                 let to_di: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("to"), z1)
-                let df_w: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, fr_di)
-                let dt_w: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, to_di)
-                let wi_d0: rec.Vec3f = linalg_shims.vec3_sub(df_w, dt_w)
+                let distant = lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
+                oriented_light_transform(ctm, fr_di, to_di, distant, true)
+                let wi_d0 = linalg_shims.mat4_apply_vec(distant, z1)
                 let wi_d: rec.Vec3f = linalg_shims.vec3_normalize(wi_d0)
                 codec.write_vec3f(f4, wi_d)
                 let di_ev: f32 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0 as f32)

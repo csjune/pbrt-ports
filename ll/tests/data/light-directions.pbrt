@@ -1,0 +1,13 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Integrator "path" "string lightsampler" "exhaustive"
+Camera "perspective"
+WorldBegin
+AttributeBegin
+    Translate 1e24 1e24 1e24
+    LightSource "distant" "point3 from" [-2 4 0] "point3 to" [0 0 1]
+AttributeEnd
+Rotate 90 1 0 0
+AreaLightSource "diffuse" "rgb L" [1 1 1]
+Shape "disk" "float radius" 1
+ReverseOrientation
+Shape "disk" "float radius" 1

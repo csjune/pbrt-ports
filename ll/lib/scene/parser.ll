@@ -7614,19 +7614,22 @@ done:
   ret void
 }
 
-; SpotLight::Create composes Translate(from) with the inverse of the
-; rounded direction frame. A transposed frame changes the penumbra.
+; Build the frame before applying the scene transform. SpotLight::Create
+; uses the inverse of its rounded frame, DistantLight::Create its columns.
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
-define internal void @spot_transform(ptr %ctm, %struct.Vec3f %from, %struct.Vec3f %to, ptr %out) nounwind {
+define internal void @oriented_light_transform(ptr %ctm, %struct.Vec3f %from, %struct.Vec3f %to, ptr %out, i1 %distant) nounwind {
 entry:
   %orient = alloca %struct.Transform, align 32
   %shift = alloca %struct.Transform, align 32
   %local = alloca %struct.Transform, align 32
-  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %to, %struct.Vec3f %from)
+  %a = select i1 %distant, %struct.Vec3f %from, %struct.Vec3f %to
+  %b = select i1 %distant, %struct.Vec3f %to, %struct.Vec3f %from
+  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %a, %struct.Vec3f %b)
   %d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv)
   %len2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %d)
   %valid = fcmp ogt float %len2, 0.0
-  %dir = select i1 %valid, %struct.Vec3f %d, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }
+  %fallback = select i1 %distant, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }
+  %dir = select i1 %valid, %struct.Vec3f %d, %struct.Vec3f %fallback
   %basis = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %dir)
   %x = extractvalue %struct.Frame %basis, 0
   %y = extractvalue %struct.Frame %basis, 1
@@ -7638,6 +7641,13 @@ entry:
   store %struct.Vec3f %x, ptr %inv, align 4
   store %struct.Vec3f %y, ptr %row1, align 4
   store %struct.Vec3f %z, ptr %row2, align 4
+  br i1 %distant, label %parallel, label %spot
+parallel:
+  call void @pbrt_mat4_transpose(ptr %inv, ptr %orient)
+  %invertible = call i32 @pbrt_mat4_invert(ptr %orient, ptr %inv)
+  call void @pbrt_scene_compose(ptr %ctm, ptr %orient, ptr %out)
+  ret void
+spot:
   %ok = call i32 @pbrt_mat4_invert(ptr %inv, ptr %orient)
   call void @pbrt_xform_translate(%struct.Vec3f %from, ptr %shift)
   call void @pbrt_scene_compose(ptr %shift, ptr %orient, ptr %local)
@@ -7712,7 +7722,7 @@ do_spot:
   store i32 1, ptr %f0, align 4
   %fr_sp = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_from, %struct.Vec3f %zero)
   %to_sp = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_to, %struct.Vec3f %z1)
-  call void @spot_transform(ptr %ctm, %struct.Vec3f %fr_sp, %struct.Vec3f %to_sp, ptr %f1)
+  call void @oriented_light_transform(ptr %ctm, %struct.Vec3f %fr_sp, %struct.Vec3f %to_sp, ptr %f1, i1 false)
   %pw_fr = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %f1, %struct.Vec3f %zero)
   %axis_sp = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %f1, %struct.Vec3f %z1)
   %dir_sp = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %axis_sp)
@@ -7750,9 +7760,8 @@ do_dist:
   store i32 2, ptr %f0, align 4
   %fr_di = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_from, %struct.Vec3f %zero)
   %to_di = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_to, %struct.Vec3f %z1)
-  %df_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %fr_di)
-  %dt_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %to_di)
-  %wi_d0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %df_w, %struct.Vec3f %dt_w)
+  call void @oriented_light_transform(ptr %ctm, %struct.Vec3f %fr_di, %struct.Vec3f %to_di, ptr %f1, i1 true)
+  %wi_d0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %f1, %struct.Vec3f %z1)
   %wi_d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wi_d0)
   store %struct.Vec3f %wi_d, ptr %f4, align 4
   %di_ev = call float @pbrt_pl_get_float(ptr %pl, ptr @k_illuminance, float -1.0)

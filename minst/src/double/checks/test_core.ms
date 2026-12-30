@@ -823,6 +823,32 @@ fn test_mapped_emitters() {
 
 // The CPU samples the bright core and the smooth penumbra separately.
 // Direction PDF evaluation transforms the emitted ray back to light space.
+// The disks face opposite hemispheres. Transforming both distant-light
+// endpoints independently would erase their difference under translation.
+fn test_light_directions() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    c_begin(mem.literal("core/light_directions"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/light-directions.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 3
+    c_check(ready)
+    if ready {
+        let ls = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+        let below = linalg_shims.vec3_make(0.0, -4.0, 0.0)
+        let above = linalg_shims.vec3_make(0.0, 4.0, 0.0)
+        c_check(lights.light_sampler_pmf(ls, below, rec.zero_vec3f(), 0) == 0.5)
+        c_check(lights.light_sampler_pmf(ls, below, rec.zero_vec3f(), 1) == 0.0)
+        c_check(lights.light_sampler_pmf(ls, above, rec.zero_vec3f(), 1) == 0.5)
+        let sun = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS) + 2 * layout.PBRT_LIGHT_SIZE
+        let lams = rec.F64x4 { x: 460.0, y: 550.0, z: 625.0, w: 730.0 }
+        let li = lights.light_sample_li(sun, 0, below, rec.zero_vec3f(), rec.zero_vec2f(), 0.0, lams, 0)
+        let local = linalg_shims.vec3_normalize(linalg_shims.vec3_make(-2.0, 4.0, -1.0))
+        let expected = linalg_shims.vec3_normalize(local)
+        c_check(li.wi.x == expected.x && li.wi.y == expected.y && li.wi.z == expected.z)
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 fn test_spot_oblique() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
@@ -4343,6 +4369,7 @@ pub fn test_core_all() {
     test_sw_tangent()
     test_sw_normalization()
     test_mapped_emitters()
+    test_light_directions()
     test_spot_oblique()
     test_disk_interval()
     test_bssrdf_oblique_exit()

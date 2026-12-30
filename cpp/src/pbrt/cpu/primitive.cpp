@@ -164,13 +164,15 @@ pstd::optional<ShapeIntersection> SimplePrimitive::Intersect(const Ray &r,
 pstd::optional<ShapeIntersection> TransformedPrimitive::Intersect(const Ray &r,
                                                                   Float tMax) const {
     // Transform ray to primitive-space and intersect with primitive
-    Ray ray = renderFromPrimitive->ApplyInverse(r, &tMax);
+    Float dt;
+    Ray ray = renderFromPrimitive->ApplyInverse(r, &tMax, &dt);
     pstd::optional<ShapeIntersection> si = primitive.Intersect(ray, tMax);
     if (!si)
         return {};
     CHECK_LT(si->tHit, 1.001 * tMax);
 
     // Return transformed instance's intersection information
+    si->tHit = RestoreRayParameter(si->tHit, dt);
     si->intr = (*renderFromPrimitive)(si->intr);
     CHECK_GE(Dot(si->intr.n, si->intr.shading.n), 0);
     return si;
@@ -193,12 +195,14 @@ pstd::optional<ShapeIntersection> AnimatedPrimitive::Intersect(const Ray &r,
                                                                Float tMax) const {
     // Compute _ray_ after transformation by _renderFromPrimitive_
     Transform interpRenderFromPrimitive = renderFromPrimitive.Interpolate(r.time);
-    Ray ray = interpRenderFromPrimitive.ApplyInverse(r, &tMax);
+    Float dt;
+    Ray ray = interpRenderFromPrimitive.ApplyInverse(r, &tMax, &dt);
     pstd::optional<ShapeIntersection> si = primitive.Intersect(ray, tMax);
     if (!si)
         return {};
 
     // Transform instance's intersection data to rendering space
+    si->tHit = RestoreRayParameter(si->tHit, dt);
     si->intr = interpRenderFromPrimitive(si->intr);
     CHECK_GE(Dot(si->intr.n, si->intr.shading.n), 0);
     return si;

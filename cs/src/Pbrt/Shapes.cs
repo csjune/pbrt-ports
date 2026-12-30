@@ -2123,7 +2123,7 @@ public sealed class Curve : Shape
     {
         nCurveHits.Denom();
         // Transform _Ray_ to curve's object space
-        Ray ray = common.objectFromRender.Apply(r);
+        Ray ray = common.objectFromRender.Apply(r, ref tMax, out Float offset);
 
         // Reparameterize only when the transformed direction length is
         // outside the normal range. Restore the caller's t below.
@@ -2185,8 +2185,8 @@ public sealed class Curve : Shape
         // Recursively test for ray--curve intersection
         bool hit = RecursiveIntersect(in common, ray, tMax, cp, in objectFromRayM, in rayFromObjectM,
                                       uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
-        if (hit && wantSi && scale != 1)
-            si.tHit /= scale;
+        if (hit && wantSi)
+            si.tHit = Transform.RestoreRayParameter(si.tHit / scale, offset);
         return hit;
     }
 

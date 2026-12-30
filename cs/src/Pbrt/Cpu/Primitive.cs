@@ -189,12 +189,13 @@ public sealed class TransformedPrimitive : Primitive
     public override bool TryIntersect(in Ray r, Float tMax, out ShapeIntersection si)
     {
         // Transform ray to primitive-space and intersect with primitive
-        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax, out Float dt);
         if (!primitive.TryIntersect(in ray, tMax, out si))
             return false;
         CHECK_LT((double)si.tHit, 1.001 * tMax);
 
         // Return transformed instance's intersection information
+        si.tHit = Transform.RestoreRayParameter(si.tHit, dt);
         si.intr = renderFromPrimitive.Apply(si.intr);
         CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
         return true;
@@ -237,29 +238,32 @@ public sealed class AnimatedPrimitive : Primitive
         // Compute _ray_ after transformation by _renderFromPrimitive_ without heap Transform allocation
         if (r.time <= renderFromPrimitive.startTime)
         {
-            Ray ray = renderFromPrimitive.startTransform.ApplyInverse(r, ref tMax);
+            Ray ray = renderFromPrimitive.startTransform.ApplyInverse(r, ref tMax, out Float startOffset);
             if (!primitive.TryIntersect(in ray, tMax, out si))
                 return false;
+            si.tHit = Transform.RestoreRayParameter(si.tHit, startOffset);
             si.intr = renderFromPrimitive.startTransform.Apply(si.intr);
             CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
             return true;
         }
         if (r.time >= renderFromPrimitive.endTime)
         {
-            Ray ray = renderFromPrimitive.endTransform.ApplyInverse(r, ref tMax);
+            Ray ray = renderFromPrimitive.endTransform.ApplyInverse(r, ref tMax, out Float endOffset);
             if (!primitive.TryIntersect(in ray, tMax, out si))
                 return false;
+            si.tHit = Transform.RestoreRayParameter(si.tHit, endOffset);
             si.intr = renderFromPrimitive.endTransform.Apply(si.intr);
             CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
             return true;
         }
         renderFromPrimitive.InterpolateMatrix(r.time, out SquareMatrix4 m, out SquareMatrix4 mInv);
         SquareMatrix4 mInvT = Transpose(in mInv);
-        Ray interpRay = Transform.ApplyInverseRayCols(in mInvT, in r, ref tMax);
+        Ray interpRay = Transform.ApplyInverseRayCols(in mInvT, in r, ref tMax, out Float dt);
         if (!primitive.TryIntersect(in interpRay, tMax, out si))
             return false;
 
         // Transform instance's intersection data to rendering space
+        si.tHit = Transform.RestoreRayParameter(si.tHit, dt);
         si.intr = Transform.ApplySurfaceInteractionMatrices(in m, in mInv, in si.intr);
         CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
         return true;

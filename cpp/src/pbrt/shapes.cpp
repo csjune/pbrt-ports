@@ -622,7 +622,8 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
     ++nCurveTests;
 #endif
     // Transform _Ray_ to curve's object space
-    Ray ray = (*common->objectFromRender)(r);
+    Float dt;
+    Ray ray = (*common->objectFromRender)(r, &tMax, &dt);
     // A large instance scale can make the squared direction vanish or
     // overflow. Keep the same segment in object space and restore t below.
     Float scale = 1, len2 = LengthSquared(ray.d);
@@ -684,8 +685,8 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
     pstd::span<const Point3f> cpSpan(cp);
     bool hit = RecursiveIntersect(ray, tMax, cpSpan, Inverse(rayFromObject), uMin,
                                   uMax, maxDepth, si);
-    if (hit && si && scale != 1)
-        (*si)->tHit /= scale;
+    if (hit && si)
+        (*si)->tHit = RestoreRayParameter((*si)->tHit / scale, dt);
     return hit;
 }
 

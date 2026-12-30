@@ -311,6 +311,65 @@ public class AggregatesTests
     }
 
     [Fact]
+    public void InstanceParentParameter()
+    {
+        // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+        Float z = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? 23 : 52);
+        Transform id = new(), xf = Translate(new Vector3f(0, 0, -z));
+        TriangleMesh mesh = new(id, false, [0, 1, 2, 3, 4, 5],
+            [new(-2, -2, z), new(2, -2, z), new(0, 2, z), new(-2, -2, 1), new(2, -2, 1), new(0, 2, 1)],
+            null, null, null, [17, 31]);
+        List<Primitive> faces = [];
+        foreach (Shape shape in Triangle.CreateTriangles(mesh))
+            faces.Add(new SimplePrimitive(shape, null));
+        BVHAggregate blas = new([faces[0]]);
+        TransformedPrimitive instance = new(blas, xf);
+        AnimatedTransform motion = new(Translate(new Vector3f(-1, 0, -z)), 0, Translate(new Vector3f(1, 0, -z)), 1);
+        AnimatedPrimitive moving = new(blas, motion);
+        foreach (Primitive prim in new Primitive[] { instance, new BVHAggregate([instance]), moving })
+        {
+            foreach (Float time in new Float[] { 0, .5f, 1 })
+            {
+                Ray ray = new(new Point3f(0, 0, 5), new Vector3f(0, 0, -1), time);
+                Assert.True(prim.TryIntersect(ray, Infinity, out var hit));
+                Assert.Equal(5, hit.tHit);
+                Assert.Equal(0, hit.intr.p().z);
+                Assert.True(prim.IntersectP(ray, hit.tHit));
+                Assert.True(prim.TryIntersect(ray, hit.tHit, out _));
+                Assert.False(prim.IntersectP(ray, NextFloatDown(hit.tHit)));
+                Assert.False(prim.TryIntersect(ray, NextFloatDown(hit.tHit), out _));
+                BVHAggregate scene = new([prim, faces[1]]);
+                Assert.True(scene.TryIntersect(ray, Infinity, out hit));
+                Assert.Equal(4, hit.tHit);
+                Assert.Equal(31, hit.intr.faceIndex);
+            }
+        }
+
+        TransformedPrimitive inner = new(faces[1], id);
+        BVHAggregate middle = new([inner]);
+        BVHAggregate nested = new([new TransformedPrimitive(middle, id)]);
+        Ray shortRay = new(new Point3f(0, 0, 2), new Vector3f(0, 0, -1));
+        Assert.True(nested.TryIntersect(shortRay, Infinity, out var nestedHit));
+        Assert.Equal(1, nestedHit.tHit);
+        Assert.True(nested.IntersectP(shortRay, nestedHit.tHit));
+        Assert.False(nested.IntersectP(shortRay, NextFloatDown(nestedHit.tHit)));
+    }
+
+    [Fact]
+    public void CurveParentParameter()
+    {
+        Transform id = new();
+        Point3f[] cp = [new(-3, 0, 1), new(-1, 0, 1), new(1, 0, 1), new(3, 0, 1)];
+        CurveCommon common = new(cp, .25f, .25f, CurveType.Flat, [], id, id, false);
+        Curve curve = new(common, 0, 1);
+        Ray ray = new(new Point3f(0, 0, 2), new Vector3f(0, 0, -1));
+        Assert.True(curve.TryIntersect(ray, Infinity, out var hit));
+        Assert.Equal(1, hit.tHit);
+        Assert.True(curve.IntersectP(ray, 1));
+        Assert.False(curve.IntersectP(ray, NextFloatDown((Float)1)));
+    }
+
+    [Fact]
     public void IdentityInstancePropagatesPositionError()
     {
         Transform id = new();
@@ -326,7 +385,7 @@ public class AggregatesTests
         foreach (Primitive tree in new Primitive[] { instance, new BVHAggregate([instance]) })
         {
             Assert.True(tree.TryIntersect(ray, 8, out var hit));
-            Assert.Equal(1 - unit, hit.tHit);
+            Assert.Equal(1, hit.tHit);
             Assert.Equal(1.6875f * unit, hit.intr.pi.Error().z);
             Assert.True(tree.IntersectP(ray, 8));
             Assert.False(tree.IntersectP(ray, .5f));

@@ -150,6 +150,9 @@ internal sealed class StaticInstanceTransform(Transform transform)
     public Ray ApplyInverse(in Ray ray, ref float tMax) =>
         Transform.ApplyInverseRayCols(inverseColumns, ray, ref tMax);
 
+    public Ray ApplyInverse(in Ray ray, ref float tMax, out float offset) =>
+        Transform.ApplyInverseRayCols(inverseColumns, ray, ref tMax, out offset);
+
     public SurfaceInteraction Apply(in SurfaceInteraction si) =>
         Transform.ApplySurfaceInteractionMatrices(forward, Transpose(inverseColumns), si);
 }
@@ -4039,6 +4042,8 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
         {
             MaterializeInstanceHit(in hit, ray.time, ray.medium, ref si);
         }
+        // Raw leaf payloads retain local distances during materialization.
+        si.tHit = hit.THit;
         return true;
     }
 
@@ -4195,11 +4200,11 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
             int instIdx = hotInstIndices[first + i];
             ref readonly HotInstanceEntry inst = ref instances[instIdx];
             float instTMax = curTMax;
-            Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
+            Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax, out float offset);
             if (inst.ChildTree.IntersectRaw(in instRay, instTMax, ref outHit, ref outGenericSi))
             {
                 CHECK_LT((double)outHit.THit, 1.001 * instTMax);
-                curTMax = outHit.THit;
+                curTMax = outHit.THit = Transform.RestoreRayParameter(outHit.THit, offset);
                 hit = true;
                 if (outHit.InstIndex < 0)
                 {
@@ -4743,11 +4748,11 @@ internal sealed unsafe partial class MBVH8Tree : IDisposable
                 int instIdx = pr.ElemIndex;
                 ref readonly HotInstanceEntry inst = ref instances[instIdx];
                 float instTMax = curTMax;
-                Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
+                Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax, out float offset);
                 if (!inst.ChildTree.IntersectRaw(in instRay, instTMax, ref outHit, ref outGenericSi))
                     return false;
                 CHECK_LT((double)outHit.THit, 1.001 * instTMax);
-                curTMax = outHit.THit;
+                curTMax = outHit.THit = Transform.RestoreRayParameter(outHit.THit, offset);
                 if (outHit.InstIndex < 0)
                 {
                     outHit.InstIndex = instIdx;

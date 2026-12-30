@@ -3312,9 +3312,9 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaAn
 
 // An identity instance still offsets the ray and propagates the hit interval.
 PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline Ray TransformHotInstanceRay(
-    const HotInstance &inst, const Ray &r, float &tMaxObj) {
+    const HotInstance &inst, const Ray &r, float &tMaxObj, Float *offset = nullptr) {
     Float tMaxF = tMaxObj;
-    Ray tr = inst.renderFromObjPtr->ApplyInverse(r, &tMaxF);
+    Ray tr = inst.renderFromObjPtr->ApplyInverse(r, &tMaxF, offset);
     tMaxObj = float(tMaxF);
     return tr;
 }
@@ -4592,6 +4592,8 @@ static inline SurfaceInteraction MaterializeTriangle(const TriangleMesh *mesh,
         si = *genericSi;
     }
 
+    // Leaf payloads hold local distances. Traversal restores t at each instance.
+    si.tHit = hit.t;
     for (int i = 0; i < int(hit.instDepth); ++i)
         TransformHotInstanceSI(*hit.instChain[i], si.intr);
     return si;
@@ -4720,8 +4722,9 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
         }
         for (int i = 0; i < cnt; ++i) {
             const HotInstance &inst = hotInstances[first + i];
+            Float dt;
             float tMaxObj = curTMax;
-            Ray objRay = TransformHotInstanceRay(inst, ray, tMaxObj);
+            Ray objRay = TransformHotInstanceRay(inst, ray, tMaxObj, &dt);
             if (tMaxObj <= 0.f)
                 continue;
             MBVH8RawHit subHit;
@@ -4750,7 +4753,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
                     subHit.instDepth = 0;
                 }
                 hit = subHit;
-                curTMax = subHit.t;
+                hit.t = curTMax = RestoreRayParameter(subHit.t, dt);
                 hitAny = true;
             }
         }

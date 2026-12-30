@@ -267,7 +267,11 @@ public sealed partial class Transform : IEquatable<Transform>
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static Ray ApplyRayCols(in SquareMatrix4 cols, in Ray r, ref Float tMax)
+    internal static Ray ApplyRayCols(in SquareMatrix4 cols, in Ray r, ref Float tMax) =>
+        ApplyRayCols(in cols, in r, ref tMax, out _);
+
+    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static Ray ApplyRayCols(in SquareMatrix4 cols, in Ray r, ref Float tMax, out Float offset)
     {
         Point3fi o = ApplyPoint3fiCols(in cols, new Point3fi(r.o));
 #if PBRT_FLOAT_AS_DOUBLE
@@ -276,14 +280,17 @@ public sealed partial class Transform : IEquatable<Transform>
         Vector128<float> rd = (cols.Row(0) * r.d.x + cols.Row(1) * r.d.y) + cols.Row(2) * r.d.z;
 #endif
         Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
-        return OffsetRay(o, d, r, ref tMax);
+        return OffsetRay(o, d, r, ref tMax, out offset);
     }
 
     // Keep t in the original ray parameterization even when a squared
     // direction or the projection of the origin error is out of range.
-    internal static Float TransformedRayOffset(Vector3f d, Vector3f error)
+    internal static Float TransformedRayOffset(Vector3f d, Vector3f error) =>
+        ProjectRayOffset(Abs(d), error);
+
+    private static Float ProjectRayOffset(Vector3f d, Vector3f delta)
     {
-        Float len2 = LengthSquared(d), projection = Dot(Abs(d), error);
+        Float len2 = LengthSquared(d), projection = Dot(d, delta);
         if (len2 >= FloatMin && !IsInf(len2) && !IsInf(projection))
             return projection / len2;
 
@@ -291,23 +298,45 @@ public sealed partial class Transform : IEquatable<Transform>
         if (scale == 0)
             return 0;
         Vector3f q = d / scale;
-        return (Dot(Abs(q), error) / LengthSquared(q)) / scale;
+        return (Dot(q, delta) / LengthSquared(q)) / scale;
     }
 
-    private static Ray OffsetRay(Point3fi o, Vector3f d, in Ray r, ref Float tMax)
+    private static Ray OffsetRay(Point3fi o, Vector3f d, in Ray r, ref Float tMax, out Float offset)
     {
+        offset = 0;
         if (d != default)
         {
-            Float dt = TransformedRayOffset(d, o.Error());
-            o += d * dt;
-            tMax -= dt;
+            // The interval midpoint can move by a different amount after rounding.
+            Point3f original = new(o);
+            Vector3f shift = d * TransformedRayOffset(d, o.Error());
+            // Adding zero can round the interval outward and move a parallel ray off an edge.
+            if (shift.x != 0) o.x += shift.x;
+            if (shift.y != 0) o.y += shift.y;
+            if (shift.z != 0) o.z += shift.z;
+            offset = FMath.Max(0, ProjectRayOffset(d, new Point3f(o) - original));
+            tMax -= offset;
         }
-
         return new Ray(new Point3f(o), d, r.time, r.medium);
+    }
+
+    // Invert the rounded subtraction. Return the first representable parent
+    // limit that will still admit this hit after the origin shift.
+    internal static Float RestoreRayParameter(Float t, Float dt)
+    {
+        if (dt == 0)
+            return t;
+        Float parent = t + dt;
+        if (parent - dt < t)
+            return NextFloatUp(parent);
+        Float prev = NextFloatDown(parent);
+        return prev - dt >= t ? prev : parent;
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Ray Apply(in Ray r, ref Float tMax) => ApplyRayCols(in mT, in r, ref tMax);
+
+    internal Ray Apply(in Ray r, ref Float tMax, out Float offset) =>
+        ApplyRayCols(in mT, in r, ref tMax, out offset);
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public RayDifferential Apply(in RayDifferential r)
@@ -477,7 +506,11 @@ public sealed partial class Transform : IEquatable<Transform>
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal static Ray ApplyInverseRayCols(in SquareMatrix4 invCols, in Ray r, ref Float tMax)
+    internal static Ray ApplyInverseRayCols(in SquareMatrix4 invCols, in Ray r, ref Float tMax) =>
+        ApplyInverseRayCols(in invCols, in r, ref tMax, out _);
+
+    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static Ray ApplyInverseRayCols(in SquareMatrix4 invCols, in Ray r, ref Float tMax, out Float offset)
     {
         Point3fi o = ApplyInversePoint3fiCols(in invCols, new Point3fi(r.o));
 #if PBRT_FLOAT_AS_DOUBLE
@@ -488,11 +521,14 @@ public sealed partial class Transform : IEquatable<Transform>
         Vector128<float> rd = xy + invCols.Row(2) * r.d.z;
 #endif
         Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
-        return OffsetRay(o, d, r, ref tMax);
+        return OffsetRay(o, d, r, ref tMax, out offset);
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public Ray ApplyInverse(in Ray r, ref Float tMax) => ApplyInverseRayCols(in mInvT, in r, ref tMax);
+
+    internal Ray ApplyInverse(in Ray r, ref Float tMax, out Float offset) =>
+        ApplyInverseRayCols(in mInvT, in r, ref tMax, out offset);
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public RayDifferential ApplyInverse(in RayDifferential r)

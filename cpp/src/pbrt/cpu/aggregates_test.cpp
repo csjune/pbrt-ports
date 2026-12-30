@@ -122,6 +122,80 @@ TEST(BVHAggregate, PackedCurveReference) {
     }
 }
 
+TEST(BVHAggregate, InstanceParentParameter) {
+    // In object space the origin advances by three units, leaving t=2.
+    // In the parent's ray the same hit is at t=5, behind the face at t=4.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float z = 0x1p52;
+#else
+    constexpr Float z = 0x1p23f;
+#endif
+    Transform id, xf = Translate({0, 0, -z});
+    TriangleMesh mesh(id, false, {0, 1, 2, 3, 4, 5},
+                      {{-2, -2, z}, {2, -2, z}, {0, 2, z},
+                       {-2, -2, 1}, {2, -2, 1}, {0, 2, 1}},
+                      {}, {}, {}, {17, 31}, Allocator());
+    auto triangles = Triangle::CreateTriangles(&mesh, Allocator());
+    SimplePrimitive farFace(triangles[0], nullptr), nearFace(triangles[1], nullptr);
+    BVHAggregate blas({&farFace});
+    TransformedPrimitive instance(&blas, &xf);
+    BVHAggregate tlas({&instance});
+    AnimatedTransform motion(Translate({-1, 0, -z}), 0, Translate({1, 0, -z}), 1);
+    AnimatedPrimitive moving(&blas, motion);
+    Ray ray({0, 0, 5}, {0, 0, -1}, .5f);
+    for (Primitive prim : {Primitive(&instance), Primitive(&tlas), Primitive(&moving)}) {
+        auto hit = prim.Intersect(ray, Infinity);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(5, hit->tHit);
+        EXPECT_EQ(0, hit->intr.p().z);
+        EXPECT_TRUE(prim.IntersectP(ray, hit->tHit));
+        EXPECT_TRUE(bool(prim.Intersect(ray, hit->tHit)));
+        EXPECT_FALSE(prim.IntersectP(ray, NextFloatDown(hit->tHit)));
+        EXPECT_FALSE(bool(prim.Intersect(ray, NextFloatDown(hit->tHit))));
+        BVHAggregate scene({prim, &nearFace});
+        hit = scene.Intersect(ray, Infinity);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(4, hit->tHit);
+        EXPECT_EQ(31, hit->intr.faceIndex);
+    }
+
+    // At either endpoint the central ray touches an edge. Its zero x
+    // displacement must leave the original interval unchanged.
+    for (Float time : {Float(0), Float(1)}) {
+        Ray edgeRay({0, 0, 5}, {0, 0, -1}, time);
+        EXPECT_TRUE(moving.IntersectP(edgeRay, 5));
+        auto hit = moving.Intersect(edgeRay, 5);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_EQ(5, hit->tHit);
+    }
+
+    // Accumulate one offset per level, also when compact hits are materialized.
+    TransformedPrimitive inner(&nearFace, &id);
+    BVHAggregate middle({&inner});
+    TransformedPrimitive outer(&middle, &id);
+    BVHAggregate nested({&outer});
+    Ray shortRay({0, 0, 2}, {0, 0, -1});
+    auto hit = nested.Intersect(shortRay, Infinity);
+    ASSERT_TRUE(bool(hit));
+    EXPECT_EQ(1, hit->tHit);
+    EXPECT_TRUE(nested.IntersectP(shortRay, hit->tHit));
+    EXPECT_FALSE(nested.IntersectP(shortRay, NextFloatDown(hit->tHit)));
+}
+
+TEST(Curve, ParentRayParameter) {
+    Transform identity;
+    Point3f cp[] = {{-3, 0, 1}, {-1, 0, 1}, {1, 0, 1}, {3, 0, 1}};
+    CurveCommon common({cp, 4}, .25f, .25f, CurveType::Flat, {}, &identity, &identity,
+                       false);
+    Curve curve(&common, 0, 1);
+    Ray ray({0, 0, 2}, {0, 0, -1});
+    auto hit = curve.Intersect(ray, Infinity);
+    ASSERT_TRUE(bool(hit));
+    EXPECT_EQ(1, hit->tHit);
+    EXPECT_TRUE(curve.IntersectP(ray, 1));
+    EXPECT_FALSE(curve.IntersectP(ray, NextFloatDown(Float(1))));
+}
+
 TEST(BVHAggregate, IdentityInstancePropagatesPositionError) {
     Transform id;
     auto *mesh = new TriangleMesh(id, false, {0, 1, 2, 1, 3, 2},
@@ -141,7 +215,7 @@ TEST(BVHAggregate, IdentityInstancePropagatesPositionError) {
 #else
     constexpr Float unit = 0x1p-21f;
 #endif
-    EXPECT_EQ(1 - unit, hit->tHit);
+    EXPECT_EQ(1, hit->tHit);
     EXPECT_EQ(1.6875f * unit, hit->intr.pi.Error().z);
     EXPECT_TRUE(tlas.IntersectP(ray, 8));
     EXPECT_FALSE(tlas.IntersectP(ray, .5f));

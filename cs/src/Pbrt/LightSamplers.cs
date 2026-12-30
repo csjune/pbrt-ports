@@ -508,6 +508,11 @@ public sealed class BVHLightSampler : LightSampler
     public override SampledLight? Sample(in LightSampleContext ctx, Float u) =>
         TrySample(ctx, u, out SampledLight sampled) ? sampled : null;
 
+    // A bounded light with zero power also has no bit trail. Only unbounded
+    // lights receive a share of the infinite-light group.
+    private Float MissingTrailProbability(Light light) =>
+        light.Type() is LightType.Infinite or LightType.DeltaDirection ? infinitePMFReturn : 0;
+
     public override Float PMF(in LightSampleContext ctx, Light light)
     {
         // Handle infinite _light_ PMF computation via O(1) dense lookup table
@@ -516,16 +521,18 @@ public sealed class BVHLightSampler : LightSampler
         {
             uint off = (uint)(light.samplerUid - minUid);
             if (off >= (uint)bitTrailById.Length || !hasTrail![off])
-                return infinitePMFReturn;
+                return MissingTrailProbability(light);
             bitTrail = bitTrailById[off];
         }
         else if (lightToBitTrailFallback is null || !lightToBitTrailFallback.TryGetValue(light, out bitTrail))
-            return infinitePMFReturn;
+            return MissingTrailProbability(light);
 
         if (nodes.Length == 1)
         {
             DCHECK(ReferenceEquals(light, lights[nodes[0].childOrLightIndex]));
-            return oneMinusPInfinite;
+            // A single leaf has no parent to reject a zero-importance sample.
+            return nodes[0].lightBounds.Importance(ctx.p(), ctx.ns, allLightBounds) > 0
+                ? oneMinusPInfinite : 0;
         }
 
         // Initialize local variables for BVH traversal for PMF computation

@@ -5128,6 +5128,28 @@ test "Light tree uses v4 quantization and a compensated receiver normal" {
     }
 }
 
+test "Light tree excludes a zero-power neighbor and a rejected root from the PMF" {
+    const alloc = std.testing.allocator;
+    const p = Vec3.init(0, 1, 0);
+    const n = Vec3.init(0, 0, 1);
+    var store = LightStore.init();
+    defer store.deinit(alloc);
+    for ([_]Float{ 1, 0 }) |scale| {
+        _ = try store.add(alloc, Light.initPoint(Transform.translate(p), SpecParam.constant(1), scale, -1));
+    }
+    var ls = try LightSampler.init(alloc, .bvh, store.slice());
+    defer ls.deinit(alloc);
+    const origin = LightSampleContext.surface(Vec3.zero(), Vec3.zero(), Vec3.zero(), Vec3.zero(), 0);
+    const selected = ls.sample(origin, 0.5).?;
+    try std.testing.expectEqual(0, selected.light_idx);
+    try std.testing.expectEqual(1, selected.pmf);
+    try std.testing.expectEqual(selected.pmf, ls.pmf(origin, 0));
+    try std.testing.expectEqual(0, ls.pmf(origin, 1));
+    const surface = LightSampleContext.surface(p, Vec3.zero(), n, n, 0);
+    try std.testing.expect(ls.sample(surface, 0.5) == null);
+    try std.testing.expectEqual(0, ls.pmf(surface, 0));
+}
+
 test "uniform light probability is rounded before promotion" {
     const sampler = UniformLightSampler.init(3);
     const chosen = sampler.sampleNoCtx(0.5).?;

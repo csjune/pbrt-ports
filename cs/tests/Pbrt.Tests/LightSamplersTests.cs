@@ -92,6 +92,39 @@ public class LightSamplersTests
     }
 
     [Fact]
+    public void ZeroPowerIsNotInfinite()
+    {
+        ConstantSpectrum white = new(1);
+        PointLight active = new(new Transform(), default, white, 1);
+        PointLight black = new(new Transform(), default, white, 0);
+        DistantLight sun = new(new Transform(), white, 1);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 2)), default, default);
+        BVHLightSampler sampler = new([active, black]);
+        Assert.True(sampler.TrySample(ctx, 0.5f, out SampledLight sample));
+        Assert.Same(active, sample.light);
+        Assert.Equal((Float)1, sample.p);
+        Assert.Equal(sample.p, sampler.PMF(ctx, active));
+        Assert.Equal((Float)0, sampler.PMF(ctx, black));
+
+        // Distant lights also have no bit trail, but keep their unbounded share.
+        BVHLightSampler mixed = new([active, black, sun]);
+        Assert.Equal((Float)0.5, mixed.PMF(ctx, active));
+        Assert.Equal((Float)0, mixed.PMF(ctx, black));
+        Assert.Equal((Float)0.5, mixed.PMF(ctx, sun));
+    }
+
+    [Fact]
+    public void RejectedRootHasZeroPMF()
+    {
+        PointLight point = new(new Transform(), default, new ConstantSpectrum(1), 1);
+        BVHLightSampler sampler = new([point]);
+        Normal3f n = new(0, 0, 1);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 0)), n, n);
+        Assert.False(sampler.TrySample(ctx, 0, out _));
+        Assert.Equal((Float)0, sampler.PMF(ctx, point));
+    }
+
+    [Fact]
     public void CoincidentPointLightsHaveFiniteImportanceAndPmf()
     {
         Light[] lights = [new PointLight(new Transform(), default, new ConstantSpectrum(1), 1),

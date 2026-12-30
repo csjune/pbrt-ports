@@ -444,14 +444,15 @@ class BVHLightSampler {
 
     PBRT_CPU_GPU
     Float PMF(const LightSampleContext &ctx, Light light) const {
-        // Fast path for infinite lights (avoids hash table probe)
-        if (IsInfiniteLight(light.Type()))
+        // Distant and infinite lights have no bounds. A bounded light
+        // omitted for zero power has no bit trail and no probability mass.
+        LightType type = light.Type();
+        if (IsInfiniteLight(type) || type == LightType::DeltaDirection)
             return infiniteLightPMF;
 
-        // Single hash lookup for bounded lights (also catches DistantLight / zero-phi)
         const uint64_t *bitTrailPtr = lightToBitTrail.Lookup(light);
         if (!bitTrailPtr)
-            return infiniteLightPMF;
+            return 0;
 
         // Initialize local variables for BVH traversal for PMF computation
         uint64_t bitTrail = *bitTrailPtr;
@@ -467,6 +468,10 @@ class BVHLightSampler {
             const LightBVHNode *node = &nodes[nodeIndex];
             if (node->isLeaf) {
                 DCHECK_EQ(light, lights[node->childOrLightIndex]);
+                // A single leaf has no parent to reject a zero-importance sample.
+                if (nodeIndex == 0 &&
+                    !(node->lightBounds.Importance(p, n, allLightBounds) > 0))
+                    return 0;
                 return pmf;
             }
             // Compute child importances and update PMF for current node

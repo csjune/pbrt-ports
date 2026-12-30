@@ -2402,6 +2402,29 @@ static void test_light_tree_directional_pdf(void) {
     for (i32 i = 0; i < 3; ++i) pbrt_light_destroy(&lights[i]);
 }
 
+/* With one bounded leaf and a zero-power neighbor, reverse probabilities
+ * must agree with both a successful sample and a rejected root. */
+static void test_light_tree_single_leaf(void) {
+    Vec3f p = vec3(0, 1, 0), n = vec3(0, 0, 1);
+    PbrtLight lights[2];
+    pbrt_light_init_point(&lights[0], xf_translate(p), pbrt_spec_param_const(1), 1, -1);
+    pbrt_light_init_point(&lights[1], xf_translate(p), pbrt_spec_param_const(1), 0, -1);
+    PbrtLightSampler ls;
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, 2);
+    PbrtLightSampleCtx ctx = {};
+    i32 selected = -1;
+    Float pdf = 0;
+    EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, 0.5, &selected, &pdf));
+    EXPECT_TRUE(selected == 0 && pdf == 1);
+    EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, 0) == pdf);
+    EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, 1) == 0);
+    ctx = pbrt_light_ctx_surface(p, vec3(0, 0, 0), n, n, 0);
+    EXPECT_TRUE(!pbrt_light_sampler_sample(&ls, ctx, 0.5, &selected, &pdf));
+    EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, 0) == 0);
+    pbrt_light_sampler_destroy(&ls);
+    for (i32 i = 0; i < 2; ++i) pbrt_light_destroy(&lights[i]);
+}
+
 static void test_light_samplers(void) {
     constexpr i32 N_LIGHTS = 22;
     PbrtLight lights[N_LIGHTS];
@@ -3309,6 +3332,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(patch_light_rounding);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);
+    TEST_RUN(light_tree_single_leaf);
     TEST_RUN(light_samplers);
     TEST_RUN(light_tree_intervals);
     TEST_RUN(deep_light_trails);

@@ -2176,6 +2176,25 @@ sample:
   call void @c_check(i1 %us_ok)
   call void @c_check(i1 %up_ok)
   call void @pbrt_light_sampler_free(ptr %ls)
+
+  ; With just one bounded leaf, a black neighbor is never selectable. A
+  ; surface at the point light itself also rejects the only remaining leaf.
+  %black_scale = getelementptr %struct.PbrtLight, ptr %lights, i32 1, i32 3
+  %black_pos = getelementptr %struct.PbrtLight, ptr %lights, i32 1, i32 4
+  store float 0.0, ptr %black_scale, align 4
+  store %struct.Vec3f %a, ptr %black_pos, align 4
+  call void @pbrt_light_sampler_init(ptr %ls, i32 2, ptr %lights, i32 2, ptr null)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, i32 0, float 1.0)
+  %black = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, i32 1)
+  %inactive = fcmp oeq float %black, 0.0
+  call void @c_check(i1 %inactive)
+  %id0 = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %a, %struct.Vec3f %n, float 0.5, ptr %pmf)
+  %none = icmp eq i32 %id0, -1
+  call void @c_check(i1 %none)
+  %rejected = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %a, %struct.Vec3f %n, i32 0)
+  %excluded = fcmp oeq float %rejected, 0.0
+  call void @c_check(i1 %excluded)
+  call void @pbrt_light_sampler_free(ptr %ls)
   ret void
 }
 

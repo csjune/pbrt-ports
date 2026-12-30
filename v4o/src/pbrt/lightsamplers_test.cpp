@@ -101,6 +101,41 @@ TEST(BVHLightSampling, OverflowingImportanceSum) {
     }
 }
 
+TEST(BVHLightSampling, ZeroPowerIsNotInfinite) {
+    ConstantSpectrum white(1);
+    PointLight active(Transform(), MediumInterface(), &white, 1);
+    PointLight black(Transform(), MediumInterface(), &white, 0);
+    DistantLight sun(Transform(), &white, 1);
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 2)), Normal3f(), Normal3f());
+
+    std::vector<Light> lights{&active, &black};
+    BVHLightSampler sampler(lights, Allocator());
+    auto sample = sampler.Sample(ctx, Float(0.5));
+    ASSERT_TRUE(bool(sample));
+    EXPECT_EQ(&active, sample->light.Cast<PointLight>());
+    EXPECT_EQ(Float(1), sample->p);
+    EXPECT_EQ(sample->p, sampler.PMF(ctx, &active));
+    EXPECT_EQ(Float(0), sampler.PMF(ctx, &black));
+
+    // Distant lights also have no bit trail, but keep their unbounded share.
+    lights.push_back(&sun);
+    BVHLightSampler mixed(lights, Allocator());
+    EXPECT_EQ(Float(0.5), mixed.PMF(ctx, &active));
+    EXPECT_EQ(Float(0), mixed.PMF(ctx, &black));
+    EXPECT_EQ(Float(0.5), mixed.PMF(ctx, &sun));
+}
+
+TEST(BVHLightSampling, RejectedRootHasZeroPMF) {
+    ConstantSpectrum white(1);
+    PointLight point(Transform(), MediumInterface(), &white, 1);
+    std::vector<Light> lights{&point};
+    BVHLightSampler sampler(lights, Allocator());
+    Normal3f n(0, 0, 1);
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 0)), n, n);
+    EXPECT_FALSE(bool(sampler.Sample(ctx, 0)));
+    EXPECT_EQ(Float(0), sampler.PMF(ctx, &point));
+}
+
 TEST(BVHLightSampling, OneSpot) {
     Transform id;
     std::vector<Light> lights;

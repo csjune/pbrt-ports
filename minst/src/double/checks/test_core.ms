@@ -1492,6 +1492,17 @@ fn check_directional_pmf() {
     c_check(us == mem.f32_from_bits(0x3eaaaaab) as f64)
     c_check(lights.light_sampler_pmf(ls, receiver, n, 1) == us)
     light_setup.light_sampler_free(ls)
+
+    // Exclude a black neighbor and a rejected root from the reverse PMF.
+    let neighbor = array + layout.PBRT_LIGHT_SIZE
+    mem.store_f64(neighbor + layout.PBRT_LIGHT_SCALE, 0.0)
+    codec.write_vec3f(neighbor + layout.PBRT_LIGHT_POSITION_OR_DIRECTION, a)
+    light_setup.light_sampler_init(ls, 2, array, 2, 0)
+    check_receiver_pmf(ls, receiver, medium, 0, 1.0)
+    c_check(lights.light_sampler_pmf(ls, receiver, medium, 1) == 0.0)
+    c_check(lights.light_sampler_sample(ls, a, n, 0.5, pmf) == -1)
+    c_check(lights.light_sampler_pmf(ls, a, n, 0) == 0.0)
+    light_setup.light_sampler_free(ls)
 }
 
 fn test_light_tree_probes() {

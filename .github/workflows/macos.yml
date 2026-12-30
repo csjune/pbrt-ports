@@ -100,7 +100,7 @@ jobs:
           path: c/data
           key: c-data-bin-v2-${{ hashFiles('c/tools/gen_tables.py') }}
 
-      - name: "c: Build 7 CLIs, run 15 unit tests, and verify Zero-CRT"
+      - name: "c: Build, test and verify Zero-CRT in FP32 and FP64"
         id: mac-c
         if: needs.changes.outputs.c == 'true' && steps.mac-llvm.outcome == 'success'
         continue-on-error: true
@@ -112,6 +112,7 @@ jobs:
             python tools/gen_tables.py ../v4o/src/pbrt/util
           fi
           python tools/build.py --mode all --test --check-zero-crt
+          python tools/build.py --float-as-double --mode all --test --check-zero-crt --out-dir build-double
           python ../tools/check_mesh_cli.py build/pbrt
           python ../tools/check_parity_cli.py build/pbrt
 

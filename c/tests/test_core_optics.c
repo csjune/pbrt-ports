@@ -97,6 +97,27 @@ static void test_component_division(void) {
 }
 
 static void test_vecmath_and_transform(void) {
+    // A uniform instance scale changes coordinates but preserves the ray parameter.
+    {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        const Float large = 0x1p560;
+#else
+        const Float large = 0x1p80f;
+#endif
+        Ray r = ray_make(vec3(0, 0, 4), vec3(0, 2, -4), 0, -1);
+        Transform id = xf_identity();
+        Float ref = 1;
+        Ray normal = xf_inv_ray_tmax(&id, r, &ref);
+        EXPECT_TRUE(ref < 1 && ref > 0);
+        for (int i = 0; i < 2; ++i) {
+            Float scale = i ? large : 1 / large;
+            Transform instance = xf_scale(scale, scale, scale);
+            Float limit = 1;
+            Ray hit = xf_inv_ray_tmax(&instance, r, &limit);
+            EXPECT_TRUE(limit == ref);
+            EXPECT_TRUE(hit.o.y * scale == normal.o.y && hit.o.z * scale == normal.o.z);
+        }
+    }
     // Point3fi adds z and translation before combining with x and y.
     {
 #ifdef PBRT_FLOAT_AS_DOUBLE

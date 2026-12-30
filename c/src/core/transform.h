@@ -265,11 +265,22 @@ PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
     }
     Vec3f d = mat4_apply_vec(m, r.d);
     Float l2 = v3_len_sq(d);
-    if (l2 > PBRT_F(0.0)) {
+    if (d.x != 0 || d.y != 0 || d.z != 0) {
         Float ox_e = (hx - lx) * PBRT_F(0.5);
         Float oy_e = (hy - ly) * PBRT_F(0.5);
         Float oz_e = (hz - lz) * PBRT_F(0.5);
-        Float dt = (cf_fabs(d.x) * ox_e + cf_fabs(d.y) * oy_e + cf_fabs(d.z) * oz_e) / l2;
+        Vec3f err = vec3(ox_e, oy_e, oz_e);
+        Float projection = v3_dot(v3_abs(d), err);
+        Float dt;
+        if (l2 >= PBRT_MIN_NORMAL && !cf_isinf(l2) && !cf_isinf(projection)) {
+            dt = projection / l2;
+        } else {
+            // Squaring a finite direction may overflow or underflow. Keep t in
+            // the original ray parameterization after scaling the projection.
+            Float scale = v3_max_comp(v3_abs(d));
+            Vec3f q = v3_div(d, scale);
+            dt = (v3_dot(v3_abs(q), err) / v3_len_sq(q)) / scale;
+        }
         Float ddx = d.x * dt, ddy = d.y * dt, ddz = d.z * dt;
         lx = pbrt_next_float_down(lx + ddx);
         hx = pbrt_next_float_up(hx + ddx);

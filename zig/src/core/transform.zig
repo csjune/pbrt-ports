@@ -341,11 +341,20 @@ pub const Transform = struct {
         }
         const d = matApplyVec(mat, r.d);
         const l2 = d.lenSq();
-        if (l2 > 0.0) {
+        if (d.x != 0 or d.y != 0 or d.z != 0) {
             const ox_e = (hx - lx) * 0.5;
             const oy_e = (hy - ly) * 0.5;
             const oz_e = (hz - lz) * 0.5;
-            const dt = (m.cfFabs(d.x) * ox_e + m.cfFabs(d.y) * oy_e + m.cfFabs(d.z) * oz_e) / l2;
+            const err = Vec3.init(ox_e, oy_e, oz_e);
+            const projection = d.abs().dot(err);
+            const dt = if (l2 >= std.math.floatMin(Float) and !m.cfIsinf(l2) and !m.cfIsinf(projection))
+                projection / l2
+            else blk: {
+                // Preserve the ray parameter when the squared length overflows or underflows.
+                const s = d.abs().maxComp();
+                const q = d.div(s);
+                break :blk (q.abs().dot(err) / q.lenSq()) / s;
+            };
             const ddx = d.x * dt;
             const ddy = d.y * dt;
             const ddz = d.z * dt;
@@ -688,4 +697,21 @@ test "forward transform propagates lens point error along a non-unit ray" {
     try std.testing.expectEqual(expected, tr.o);
     try std.testing.expectEqual(r.time, tr.time);
     try std.testing.expectEqual(r.medium_id, tr.medium_id);
+}
+
+test "instance ray projection keeps the parameter across extreme scales" {
+    const large: Float = if (Float == f32) 0x1p80 else 0x1p560;
+    const r = Ray.init(Vec3.init(0, 0, 4), Vec3.init(0, 2, -4), 0, -1);
+    const id = Transform.identity();
+    var reference: Float = 1;
+    const normal = id.applyInvRayTMax(r, &reference);
+    try std.testing.expect(reference < 1 and reference > 0);
+    for ([_]Float{ large, 1 / large }) |s| {
+        const instance = Transform.scale(s, s, s);
+        var limit: Float = 1;
+        const hit = instance.applyInvRayTMax(r, &limit);
+        try std.testing.expectEqual(reference, limit);
+        try std.testing.expectEqual(normal.o.y, hit.o.y * s);
+        try std.testing.expectEqual(normal.o.z, hit.o.z * s);
+    }
 }

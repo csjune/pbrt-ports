@@ -1,4 +1,4 @@
-/* Shared by the BDPT/MLT integrator and its path-density tests. */
+/* Shared by the BDPT/MLT integrator and its light-path tests. */
 #ifndef PBRT_INTEGRATORS_BDPT_INTERNAL_H
 #define PBRT_INTEGRATORS_BDPT_INTERNAL_H
 
@@ -36,6 +36,18 @@ typedef struct PbrtBDPTVertex {
     i32                material_id;
     i32                face_index;
 } PbrtBDPTVertex;
+
+typedef struct BDPTGenericSampler {
+    void *ctx;
+    Float (*get_1d)(void *ctx);
+    Vec2f (*get_2d)(void *ctx);
+    i32   spp;
+} BDPTGenericSampler;
+
+i32 pbrt_bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler *power_ls,
+                                SampledWavelengths *swl, BDPTGenericSampler *samp,
+                                i32 max_depth, Float time,
+                                PbrtBDPTVertex *path, bool regularize, i64 *ray_count);
 
 /* Preserve the direction and PDF returned by SampleLi for s == 1. */
 typedef struct PbrtBDPTDirectSample {

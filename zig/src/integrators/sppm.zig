@@ -758,7 +758,8 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
         const u_light1 = sppmHalton2D(&halton_dim, halton_index, digit_perms);
 
         var swl = ctx.pass_swl;
-        const les = scene.lights[@intCast(sl.light_idx)].sampleLe(
+        const light = &scene.lights[@intCast(sl.light_idx)];
+        const les = light.sampleLe(
             u_light0,
             u_light1,
             &swl,
@@ -849,6 +850,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
                 continue;
             };
 
+            if (depth == 0 and !light.acceptsFirstScatter(si.p)) break;
             null_cnt = 0;
             // Sequence Sample1D before Sample2D explicitly (left-to-right).
             const uc = sppmHalton1D(&halton_dim, halton_index, digit_perms);

@@ -3266,6 +3266,21 @@ pub const PortalImageInfiniteLight = struct {
         return false;
     }
 
+    // The disk may be inside the portal. Test the entire line, including
+    // negative t, without dividing by a grazing direction.
+    fn containsEmissionLine(self: *const PortalImageInfiniteLight, ray: Ray) bool {
+        const d = self.portal_frame.toLocal(ray.d.neg());
+        if (!(d.z > 0.0)) return false;
+        const a = self.portal_frame.toLocal(self.portal[0].sub(ray.o));
+        const b = self.portal_frame.toLocal(self.portal[2].sub(ray.o));
+        inline for (0..2) |i| {
+            const v0 = vm.diffOfProducts(d.comp(i), a.z, a.comp(i), d.z);
+            const v1 = vm.diffOfProducts(d.comp(i), b.z, b.comp(i), d.z);
+            if (!((v0 <= 0 and v1 >= 0) or (v1 <= 0 and v0 >= 0))) return false;
+        }
+        return true;
+    }
+
     pub fn imageBounds(self: *const PortalImageInfiniteLight, p: Vec3) ?Bounds2 {
         const m0 = self.imageFromRender(self.portal[0].sub(p).norm()) orelse return null;
         const m1 = self.imageFromRender(self.portal[2].sub(p).norm()) orelse return null;
@@ -3340,8 +3355,8 @@ pub const PortalImageInfiniteLight = struct {
         const cd = samp.sampleUniformDiskConcentric(u_dir);
         const p_disk = self.scene_center.add(wf.fromLocal(Vec3.init(cd.x, cd.y, 0.0)).scale(self.scene_radius));
         const ro = p_disk.add(w.neg().scale(self.scene_radius));
-        out.L = self.imageLookup(sampled.p, swl);
         out.ray = Ray.init(ro, w, time, -1);
+        out.L = if (self.containsEmissionLine(out.ray)) self.imageLookup(sampled.p, swl) else spec.specZero();
         out.p_light = ro;
         out.pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius));
         out.pdf_dir = sampled.pdf / rd.duv_dw;
@@ -3809,6 +3824,16 @@ pub const Light = union(LightKind) {
             .portal_image_infinite => |*l| l.preprocess(scene_bounds),
             else => {},
         }
+    }
+
+    // SampleLe checks the line. The first actual interaction determines
+    // whether the light reached the interior before scattering.
+    pub inline fn acceptsFirstScatter(self: *const Light, p: Vec3) bool {
+        return switch (self.*) {
+            .portal_image_infinite => |*l| Vec3.dot(l.portal[0].sub(p), l.portal_frame.z) > 0 and
+                Vec3.dot(l.portal[2].sub(p), l.portal_frame.z) > 0,
+            else => true,
+        };
     }
 
     pub fn le(self: *const Light, ray: Ray, swl: *const SampledWavelengths) SampledSpectrum {
@@ -5287,6 +5312,52 @@ test "portal narrow window keeps the sampled column" {
         try std.testing.expectEqual(li.pdf, light.pdfLi(ctx, li.wi));
     }
     try std.testing.expect(valid > 0);
+}
+
+test "portal emission clips radiance while preserving the proposal" {
+    const t = std.testing;
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    const half = Vec2.init(0.5, 0.5);
+    const corners = [4]Vec3{ Vec3.init(-0.5, -2, -3), Vec3.init(0.5, -2, -3), Vec3.init(0.5, -1, -3), Vec3.init(-0.5, -1, -3) };
+    var light = try Light.initPortalImageInfinite(t.allocator, Transform.identity(), &image, null, 1, corners);
+    defer light.deinit(t.allocator);
+    light.preprocess(Bounds3.init(Vec3.init(-1, -1, -1), Vec3.init(1, 1, 1)));
+    // A hit behind the disk (negative ray parameter) is valid. The opposite
+    // direction misses the aperture but has the same proposal.
+    for ([_]bool{ false, true }) |miss| {
+        const uv = Vec2.init(if (miss) 0.625 else 0.375, 0.5);
+        const s = light.sampleLe(uv, half, &swl, 0.25, null, null);
+        try t.expect(s.valid and s.pdf_pos > 0 and s.pdf_dir > 0);
+        try t.expect(s.ray.time == 0.25 and s.ray.o.z > -3 and s.ray.d.z > 0);
+        try t.expectEqual(miss, s.ray.d.y < 0);
+        try t.expectEqual(miss, spec.specIsZero(s.L));
+        const to_light = Ray.init(Vec3.zero(), s.ray.d.neg(), s.ray.time, -1);
+        try t.expectEqual(light.le(to_light, &swl)[0], s.L[0]);
+        const pdf = light.pdfLeInf(s.ray);
+        try t.expectEqual(pdf.pdf_pos, s.pdf_pos);
+        try t.expectApproxEqAbs(pdf.pdf_dir, s.pdf_dir, vm.gamma(16) * s.pdf_dir);
+    }
+    const square = [4]Vec3{ Vec3.init(-1, -1, 1), Vec3.init(-1, 1, 1), Vec3.init(1, 1, 1), Vec3.init(1, -1, 1) };
+    var gate = try Light.initPortalImageInfinite(t.allocator, Transform.identity(), &image, null, 1, square);
+    defer gate.deinit(t.allocator);
+    // Test all four edges at a corner, and one representable step outside.
+    for (0..4) |i| {
+        for ([_]bool{ false, true }) |miss| {
+            const hi: Float = if (miss) vm.nextFloatUp(1) else 1;
+            const x: Float = if (i == 0) -hi else if (i == 1) hi else 1;
+            const y: Float = if (i == 2) -hi else if (i == 3) hi else 1;
+            gate.preprocess(Bounds3.init(Vec3.init(x, y, -2), Vec3.init(x, y, 2)));
+            const s = gate.sampleLe(half, half, &swl, 0, null, null);
+            try t.expect(s.valid and s.pdf_pos > 0 and s.pdf_dir > 0);
+            try t.expectEqual(miss, spec.specIsZero(s.L));
+            try t.expectEqual(Vec3.init(x, y, 2), s.ray.o);
+            try t.expect(!gate.acceptsFirstScatter(s.ray.o));
+        }
+    }
+    try t.expect(!gate.acceptsFirstScatter(Vec3.init(0, 0, 1)));
+    try t.expect(gate.acceptsFirstScatter(Vec3.init(0, 0, vm.nextFloatDown(1))));
 }
 
 test "portal emission density is independent of the direct sampling window" {

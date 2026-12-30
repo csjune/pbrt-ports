@@ -358,6 +358,14 @@ void pbrt_light_init_diffuse_area(PbrtLight *l, Transform render_from_light,
 
 void pbrt_light_destroy(PbrtLight *l);
 
+/* SampleLe checks the infinite line. Its disk may lie on either side of
+ * the portal, so only the first real interaction can check the half-space. */
+PBRT_INLINE bool pbrt_light_accepts_first_scatter(const PbrtLight *l, Vec3f p) {
+    if (l->kind != PBRT_LIGHT_PORTAL_IMAGE_INFINITE) return true;
+    return v3_dot(v3_sub(l->portal[0], p), l->portal_frame.z) > 0 &&
+           v3_dot(v3_sub(l->portal[2], p), l->portal_frame.z) > 0;
+}
+
 /* Full Unified Light API */
 void pbrt_light_preprocess(PbrtLight *l, Bounds3f scene_bounds);
 

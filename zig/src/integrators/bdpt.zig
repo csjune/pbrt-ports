@@ -621,6 +621,7 @@ fn vertexPdf(
 // ============================================================================
 
 const RandomWalkMedCtx = struct {
+    emitter: ?*const lights.Light,
     samp: *const BdptGenericSampler,
     vertex: *BdptVertex,
     prev: *BdptVertex,
@@ -659,6 +660,12 @@ fn randomWalkMedCb(
         c.terminated = true;
         return false;
     } else if (ev == 1) {
+        if (c.emitter) |light| {
+            if (!light.acceptsFirstScatter(p)) {
+                c.terminated = true;
+                return false;
+            }
+        }
         const pdf = T_maj[0] * mp.sigma_s[0];
         if (!(pdf > 0.0) or !math.cfIsfinite(pdf)) {
             c.terminated = true;
@@ -710,6 +717,7 @@ fn bdptRandomWalk(
     pdf_init: Float,
     max_depth: i32,
     mode: TransportMode,
+    emitter: ?*const lights.Light,
     path: []BdptVertex,
     regularize: bool,
     ray_count: ?*i64,
@@ -741,6 +749,7 @@ fn bdptRandomWalk(
                 const u_maj = samp.get1D();
 
                 var mctx = RandomWalkMedCtx{
+                    .emitter = if (bounces == 0) emitter else null,
                     .samp = samp,
                     .vertex = vertex,
                     .prev = prev,
@@ -794,6 +803,10 @@ fn bdptRandomWalk(
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
         };
+
+        if (emitter) |light| {
+            if (bounces == 0 and !light.acceptsFirstScatter(si.p)) break;
+        }
 
         if (scene.force_diffuse) {
             const component = samp.get1D();
@@ -859,6 +872,7 @@ fn generateCameraSubpath(
         if (pdf_dir != 0) pdf_dir else scene.camera.pdfWe(rd.ray).pdf_dir,
         max_depth - 1,
         .radiance,
+        null,
         path,
         regularize,
         ray_count,
@@ -914,6 +928,7 @@ fn generateLightSubpath(
         les.pdf_dir,
         max_depth - 1,
         .importance,
+        light,
         path,
         regularize,
         ray_count,
@@ -1662,6 +1677,7 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                         continue;
                     };
 
+                    if (depth == 0 and !light.acceptsFirstScatter(si.p)) break;
                     const cur_depth = depth;
                     depth += 1;
                     if (cur_depth == ctx.max_depth) break;
@@ -2653,6 +2669,57 @@ test "bdpt portal MIS uses the direct window only for s=1" {
     try checkPortalMis(sources[0..1], axis, true, false);
     try checkPortalMis(&sources, outside, false, false);
     try checkPortalMis(&sources, axis, true, true);
+}
+
+test "bdpt portal gates the first real scattering event" {
+    // Follow one axial light ray, stopping at its first real vertex. The
+    // interface at z=2 is outside the z=1 window and inside the z=3 window.
+    const Center = struct {
+        fn one(_: *anyopaque) Float {
+            return 0.5;
+        }
+        fn two(_: *anyopaque) Vec2 {
+            return Vec2.init(0.5, 0.5);
+        }
+    };
+    const scene_fmt =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\MakeNamedMedium "fog" "string type" "homogeneous" "rgb sigma_a" [0 0 0] "rgb sigma_s" [4 4 4]
+        \\LightSource "infinite" "rgb L" [1 1 1] "point3 portal" [-1 -1 {0d}  -1 1 {0d}  1 1 {0d}  1 -1 {0d}]
+        \\AttributeBegin
+        \\{1s}
+        \\Shape "disk" "float height" 2 "float radius" 4
+        \\AttributeEnd
+        \\Material "diffuse"
+        \\Shape "disk" "float radius" 4
+    ;
+    const fog = "Material \"interface\" MediumInterface \"fog\" \"\"";
+    const cases = [_]struct { top: []const u8, z: i32, vertices: i32, kind: BdptVertexKind }{
+        .{ .top = "Material \"diffuse\"", .z = 1, .vertices = 1, .kind = .light },
+        .{ .top = "Material \"interface\"", .z = 1, .vertices = 2, .kind = .surface },
+        .{ .top = fog, .z = 1, .vertices = 1, .kind = .light },
+        .{ .top = fog, .z = 3, .vertices = 2, .kind = .medium },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        const src = try std.fmt.allocPrint(alloc, scene_fmt, .{ case.z, case.top });
+        defer alloc.free(src);
+        var opts = sc.SceneOverrides.default();
+        opts.n_threads = 1;
+        var perr = sc.ParseError{};
+        var scene = try sc.loadSceneString(alloc, src, "portal.pbrt", opts, &perr);
+        defer scene.deinit();
+        var sampler = try lights.LightSampler.init(alloc, .uniform, scene.lights);
+        defer sampler.deinit(alloc);
+        var swl = spec.sampleVisibleWavelengths(0.5);
+        const fixed = BdptGenericSampler{ .ctx = &swl, .get_1d_fn = Center.one, .get_2d_fn = Center.two, .spp = 1 };
+        var path: [2]BdptVertex = undefined;
+        const n = generateLightSubpath(&scene, &sampler, &swl, &fixed, 2, 0, &path, false, null);
+        try std.testing.expectEqual(case.vertices, n);
+        try std.testing.expectEqual(case.kind, path[@intCast(n - 1)].kind);
+        if (n == 2) try std.testing.expect(path[1].p.z < @as(Float, @floatFromInt(case.z)));
+    }
 }
 
 test "bdpt escaped endpoint ray(1) portal visibility" {

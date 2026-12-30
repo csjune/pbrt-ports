@@ -616,8 +616,9 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
         Vec2f u_light1 = sppm_halton_2d(&halton_dim, halton_index, digit_perms);
 
         SampledWavelengths swl = ctx->pass_swl;
+        const PbrtLight *light = &scene->lights[light_idx];
         PbrtLightLeSample les = pbrt_light_sample_le(
-            &scene->lights[light_idx], u_light0, u_light1, &swl, ctx->photon_time,
+            light, u_light0, u_light1, &swl, ctx->photon_time,
             pbrt_tex_eval_alpha, (void *)&scene->textures);
         if (!les.valid || !(les.pdf_pos > PBRT_F(0.0)) || !(les.pdf_dir > PBRT_F(0.0)) ||
             !spec_any_nonzero(les.L))
@@ -710,6 +711,8 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
                 continue;
             }
 
+            if (depth == 0 && !pbrt_light_accepts_first_scatter(light, si.p))
+                break;
             null_cnt = 0;
             /* Sequence Sample1D before Sample2D explicitly (left-to-right). */
             Float uc = sppm_halton_1d(&halton_dim, halton_index, digit_perms);

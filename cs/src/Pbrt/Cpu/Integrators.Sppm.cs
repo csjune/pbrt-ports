@@ -631,6 +631,10 @@ public sealed class SPPMIntegrator : Integrator
                             continue;
                         }
 
+                        if (depth == 0 && light is PortalImageInfiniteLight portal &&
+                            !portal.OnReceiverSide(isect.p()))
+                            break;
+
                         // Sample BSDF _fr_ and direction _wi_ for reflected photon
                         Vector3f wo = -photonRay.d;
                         // Sequence Sample1D before Sample2D explicitly (left-to-right).

@@ -246,6 +246,65 @@ static void test_portal_mis(void) {
     pbrt_light_destroy(&lights[0]);
 }
 
+static Float portal_center_1d(void *ctx) {
+    (void)ctx;
+    return .5f;
+}
+
+static Vec2f portal_center_2d(void *ctx) {
+    (void)ctx;
+    return vec2(.5f, .5f);
+}
+
+static void test_portal_first_scatter(void) {
+    // Follow one axial light ray, stopping at its first real vertex. The
+    // interface at z=2 is outside the z=1 window and inside the z=3 window.
+    const char *fog = "Material \"interface\" MediumInterface \"fog\" \"\"";
+    const struct {
+        const char *top;
+        i32 portal_z;
+        i32 vertices;
+        PbrtBDPTVertexKind kind;
+    } cases[] = {
+        {"Material \"diffuse\"", 1, 1, BDPT_VERTEX_LIGHT},
+        {"Material \"interface\"", 1, 2, BDPT_VERTEX_SURFACE},
+        {fog, 1, 1, BDPT_VERTEX_LIGHT},
+        {fog, 3, 2, BDPT_VERTEX_MEDIUM},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[1024];
+        i32 z = cases[i].portal_z;
+        i32 len = c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+            "WorldBegin\n"
+            "MakeNamedMedium \"fog\" \"string type\" \"homogeneous\" "
+            "\"rgb sigma_a\" [0 0 0] \"rgb sigma_s\" [4 4 4]\n"
+            "LightSource \"infinite\" \"rgb L\" [1 1 1] "
+            "\"point3 portal\" [-1 -1 %d  -1 1 %d  1 1 %d  1 -1 %d]\n"
+            "AttributeBegin\n%s\nShape \"disk\" \"float height\" 2 \"float radius\" 4\nAttributeEnd\n"
+            "Material \"diffuse\"\nShape \"disk\" \"float radius\" 4\n",
+            z, z, z, z, cases[i].top);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.n_threads = 1;
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, (usize)len, "portal.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok);
+        if (!ok) return;
+        PbrtLightSampler sampler;
+        pbrt_light_sampler_init(&sampler, PBRT_LSAMPLER_UNIFORM, scene.lights, scene.n_lights);
+        BDPTGenericSampler fixed = {.get_1d = portal_center_1d, .get_2d = portal_center_2d, .spp = 1};
+        SampledWavelengths swl = pbrt_swl_sample_visible(.5f);
+        PbrtBDPTVertex path[2] = {};
+        i32 n = pbrt_bdpt_gen_light_subpath(&scene, &sampler, &swl, &fixed, 2, 0, path, false, nullptr);
+        EXPECT_TRUE(n == cases[i].vertices);
+        EXPECT_TRUE(n > 0 && path[n - 1].kind == cases[i].kind);
+        if (n == 2) EXPECT_TRUE(path[1].p.z < z);
+        pbrt_light_sampler_destroy(&sampler);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_mlt_bootstrap_sum(void) {
     const Float dark[] = {0, -0.0f, 0};
     const Float tiny[] = {0, 0x1p-100f, 0};
@@ -712,6 +771,7 @@ static void test_media_interface_infinite_dispersive(void) {
 int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
     TEST_RUN(portal_mis);
+    TEST_RUN(portal_first_scatter);
     TEST_RUN(mlt_bootstrap_sum);
     TEST_RUN(mlt_raster_and_budget);
     if (argc < 2 || !c_streq(argv[1], "--unit")) {

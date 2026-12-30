@@ -433,7 +433,8 @@ public static class Bdpt
             else if (evt == 1)
             {
                 Float pdf = T_maj[0] * mp.sigma_s[0];
-                if (pdf == 0)
+                if (pdf == 0 || (bounces == 0 && path[prev].ei.light is PortalImageInfiniteLight portal &&
+                                 !portal.OnReceiverSide(p)))
                 {
                     terminated = true;
                     return false;
@@ -620,6 +621,11 @@ public static class Bdpt
             }
 
             // Possibly regularize the BSDF
+            // Null boundaries do not count as the first scattering event.
+            if (bounces == 0 && path[prev].ei.light is PortalImageInfiniteLight portal &&
+                !portal.OnReceiverSide(isect.p()))
+                break;
+
             if (regularize && anyNonSpecularBounces)
             {
                 PathIntegrator.regularizedBSDFs.Num();

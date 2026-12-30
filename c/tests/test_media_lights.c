@@ -2016,6 +2016,60 @@ static void test_portal_narrow_window(void) {
     pbrt_light_destroy(&light);
 }
 
+static void test_portal_emission_support(void) {
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    SampledWavelengths swl = make_fixed_swl(.25f);
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    Vec2f half = vec2(.5f, .5f);
+    Vec3f zero = vec3(0, 0, 0);
+    PbrtLight light;
+    Vec3f corners[] = {{-.5f, -2, -3}, {.5f, -2, -3}, {.5f, -1, -3}, {-.5f, -1, -3}};
+    bool ready = pbrt_light_init_portal_infinite(&light, xf_identity(), &image, srgb, 1, corners);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    pbrt_light_preprocess(&light, (Bounds3f){vec3(-1, -1, -1), vec3(1, 1, 1)});
+    // A hit on the portal behind the disk (negative ray parameter) is valid.
+    // The opposite direction misses the aperture but has the same proposal.
+    for (i32 miss = 0; miss < 2; ++miss) {
+        Vec2f uv = vec2(miss ? .625f : .375f, .5f);
+        PbrtLightLeSample s = pbrt_light_sample_le(&light, uv, half, &swl, .25f, nullptr, nullptr);
+        EXPECT_TRUE(s.valid && s.pdf_pos > 0 && s.pdf_dir > 0);
+        EXPECT_TRUE(s.ray.time == .25f && s.ray.o.z > -3 && s.ray.d.z > 0);
+        EXPECT_TRUE((s.ray.d.y < 0) == miss);
+        EXPECT_TRUE(spec_is_zero(s.L) == miss);
+        Ray to_light = ray_make(zero, v3_neg(s.ray.d), s.ray.time, -1);
+        EXPECT_TRUE(pbrt_light_le(&light, to_light, &swl)[0] == s.L[0]);
+        Float pos, dir;
+        pbrt_light_pdf_le_inf(&light, s.ray, &pos, &dir);
+        EXPECT_TRUE(pos == s.pdf_pos);
+        EXPECT_NEAR_F64(dir, s.pdf_dir, pbrt_gamma(16) * s.pdf_dir);
+    }
+    pbrt_light_destroy(&light);
+
+    Vec3f square[] = {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}};
+    ready = pbrt_light_init_portal_infinite(&light, xf_identity(), &image, srgb, 1, square);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    // Test all four edges at a corner, and one representable step outside.
+    for (i32 i = 0; i < 4; ++i) {
+        for (i32 miss = 0; miss < 2; ++miss) {
+            Float hi = miss ? pbrt_next_float_up(1) : 1;
+            Float x = i == 0 ? -hi : i == 1 ? hi : 1;
+            Float y = i == 2 ? -hi : i == 3 ? hi : 1;
+            pbrt_light_preprocess(&light, (Bounds3f){vec3(x, y, -2), vec3(x, y, 2)});
+            PbrtLightLeSample s = pbrt_light_sample_le(&light, half, half, &swl, 0, nullptr, nullptr);
+            EXPECT_TRUE(s.valid && s.pdf_pos > 0 && s.pdf_dir > 0 && spec_is_zero(s.L) == miss);
+            EXPECT_TRUE(s.ray.o.x == x && s.ray.o.y == y && s.ray.o.z == 2);
+            EXPECT_TRUE(!pbrt_light_accepts_first_scatter(&light, s.ray.o));
+        }
+    }
+    EXPECT_TRUE(!pbrt_light_accepts_first_scatter(&light, vec3(0, 0, 1)));
+    EXPECT_TRUE(pbrt_light_accepts_first_scatter(&light, vec3(0, 0, pbrt_next_float_down(1))));
+    pbrt_light_destroy(&light);
+}
+
 static void test_portal_emission_density(void) {
     f32 texel[] = {1, 1, 1};
     CImage image = {.width = 1, .height = 1, .n_channels = 3,
@@ -3702,6 +3756,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_window_endpoints);
     TEST_RUN(portal_sample_edges);
     TEST_RUN(portal_narrow_window);
+    TEST_RUN(portal_emission_support);
     TEST_RUN(portal_emission_density);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);

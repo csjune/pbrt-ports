@@ -238,6 +238,44 @@ public class LightParityTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    public void PortalEmissionCrossesApertureBeforeScattering(int z)
+    {
+        PortalImageInfiniteLight portal = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",
+            [new(-1, -1, z), new(-1, 1, z), new(1, 1, z), new(1, -1, z)]);
+        portal.Preprocess(new Bounds3f(new Point3f(-2, -2, -2), new Point3f(2, 2, 2)));
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        Point2f center = new(.5f, .5f);
+        var hit = portal.SampleLe(center, center, ref lambda, 0);
+        Assert.True(hit.HasValue);
+        Assert.True(hit.Value.L[0] > 0 && hit.Value.pdfDir > 0 && hit.Value.pdfPos > 0);
+        Assert.Equal(z == 5, portal.OnReceiverSide(hit.Value.ray.o));
+        Assert.True(portal.OnReceiverSide(default));
+        Assert.False(portal.OnReceiverSide(new Point3f(0, 0, z)));
+        Assert.False(portal.OnReceiverSide(new Point3f(0, 0, z + 1)));
+        Assert.True(portal.Le(new Ray(default, -hit.Value.ray.d), lambda)[0] > 0);
+
+        // Disk points outside the opening retain their proposal density.
+        foreach (Point2f disk in new Point2f[] { new(.125f, .5f), new(.875f, .5f),
+                                                 new(.5f, .125f), new(.5f, .875f) })
+        {
+            var miss = portal.SampleLe(center, disk, ref lambda, 0);
+            Assert.True(miss.HasValue);
+            Assert.Equal(0, miss.Value.L[0]);
+            Assert.Equal(hit.Value.pdfPos, miss.Value.pdfPos);
+            Assert.Equal(hit.Value.pdfDir, miss.Value.pdfDir);
+            portal.PDF_Le(miss.Value.ray, out Float pos, out Float dir);
+            Assert.Equal(pos, miss.Value.pdfPos);
+            Assert.Equal(dir, miss.Value.pdfDir);
+        }
+        var tilted = portal.SampleLe(new Point2f(.625f, .5f), center, ref lambda, 0);
+        Assert.True(tilted.HasValue);
+        Assert.Equal(z == 1, tilted.Value.L[0] > 0);
+        Assert.Equal(portal.Le(new Ray(default, -tilted.Value.ray.d), lambda)[0], tilted.Value.L[0]);
+    }
+
     [Fact]
     public void PortalDirectAndEmissionDensitiesUseDifferentWindows()
     {

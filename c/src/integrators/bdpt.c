@@ -114,13 +114,6 @@ static void init_worker_sampler(PbrtSampler *dst, const PbrtScene *scene,
  * 2. Generic Sampler Interface (Shared Between PbrtSampler & MLTSampler)
  * ============================================================================ */
 
-typedef struct BDPTGenericSampler {
-    void *ctx;
-    Float   (*get_1d)(void *ctx);
-    Vec2f (*get_2d)(void *ctx);
-    i32   spp;
-} BDPTGenericSampler;
-
 static Float pbrt_samp_get_1d(void *ctx) {
     return pbrt_sampler_get_1d((PbrtSampler *)ctx);
 }
@@ -479,6 +472,7 @@ static Float vertex_pdf(const PbrtScene *scene, const PbrtBDPTVertex *v,
  * ============================================================================ */
 
 typedef struct RandomWalkMedCtx {
+    const PbrtLight    *emitter;
     BDPTGenericSampler *samp;
     PbrtBDPTVertex     *vertex;
     PbrtBDPTVertex     *prev;
@@ -514,6 +508,10 @@ static bool random_walk_med_cb(Vec3f p, PbrtMediumProps mp,
         c->terminated = true;
         return false;
     } else if (ev == 1) {
+        if (c->emitter && !pbrt_light_accepts_first_scatter(c->emitter, p)) {
+            c->terminated = true;
+            return false;
+        }
         Float pdf = T_maj[0] * mp.sigma_s[0];
         if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) {
             c->terminated = true;
@@ -557,7 +555,7 @@ static bool random_walk_med_cb(Vec3f p, PbrtMediumProps mp,
 static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
                             RayDiff rd, BDPTGenericSampler *samp,
                             SampledSpectrum beta, Float pdf_init,
-                            i32 max_depth, PbrtTransportMode mode,
+                            i32 max_depth, PbrtTransportMode mode, const PbrtLight *emitter,
                             PbrtBDPTVertex *path, bool regularize, i64 *ray_count) {
     if (max_depth <= 0) return 0;
 
@@ -588,6 +586,7 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
                 Float u_maj = samp->get_1d(samp->ctx);
 
                 RandomWalkMedCtx mctx = {
+                    .emitter          = bounces == 0 ? emitter : nullptr,
                     .samp             = samp,
                     .vertex           = vertex,
                     .prev             = prev,
@@ -645,6 +644,9 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             continue;
         }
 
+        if (bounces == 0 && emitter && !pbrt_light_accepts_first_scatter(emitter, si.p))
+            break;
+
         if (scene->force_diffuse) {
             Float uc = samp->get_1d(samp->ctx);
             Vec2f u = samp->get_2d(samp->ctx);
@@ -695,14 +697,14 @@ static i32 bdpt_gen_camera_subpath(const PbrtScene *scene, RayDiff rd,
     path[0] = vertex_create_camera_ray(&scene->camera, rd.ray);
     if (pdf_dir == 0) pbrt_camera_pdf_we(&scene->camera, rd.ray, nullptr, &pdf_dir);
     return bdpt_random_walk(scene, swl, rd, samp, spec_splat(1), pdf_dir,
-                            max_depth - 1, PBRT_TRANSPORT_RADIANCE,
+                            max_depth - 1, PBRT_TRANSPORT_RADIANCE, nullptr,
                             path + 1, regularize, ray_count) + 1;
 }
 
-static i32 bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler *power_ls,
-                                  SampledWavelengths *swl, BDPTGenericSampler *samp,
-                                  i32 max_depth, Float time,
-                                  PbrtBDPTVertex *path, bool regularize, i64 *ray_count) {
+i32 pbrt_bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler *power_ls,
+                                SampledWavelengths *swl, BDPTGenericSampler *samp,
+                                i32 max_depth, Float time,
+                                PbrtBDPTVertex *path, bool regularize, i64 *ray_count) {
     if (max_depth <= 0 || scene->n_lights <= 0) return 0;
 
     i32 lid = -1;
@@ -731,7 +733,7 @@ static i32 bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler
     rd.has_diffs = false;
 
     i32 n_verts = bdpt_random_walk(scene, swl, rd, samp, beta, les.pdf_dir,
-                                   max_depth - 1, PBRT_TRANSPORT_IMPORTANCE,
+                                   max_depth - 1, PBRT_TRANSPORT_IMPORTANCE, light,
                                    path + 1, regularize, ray_count);
 
     /* Correct subpath sampling densities for infinite / distant lights */
@@ -1115,8 +1117,9 @@ static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw)
                     // A rejected camera ray still allows an independently sampled t=1 connection.
                     cam_verts[0] = camera_endpoint(&scene->camera, cs.time);
                 }
-                i32 n_light = bdpt_gen_light_subpath(scene, ctx->power_ls, &swl, &gsamp, max_light,
-                                                       cam_verts[0].time, light_verts, ctx->regularize, &local_rays);
+                i32 n_light = pbrt_bdpt_gen_light_subpath(
+                    scene, ctx->power_ls, &swl, &gsamp, max_light, cam_verts[0].time,
+                    light_verts, ctx->regularize, &local_rays);
                 // Direct lighting (s=1) is independent of the emitted light path.
                 i32 light_limit = i32_max(n_light, 1);
                 i32 last_camera = ctx->weight_films ? max_cam : n_cam;
@@ -1399,6 +1402,8 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                         continue;
                     }
 
+                    if (depth == 0 && !pbrt_light_accepts_first_scatter(light, si.p))
+                        break;
                     if (depth++ == ctx->max_depth)
                         break;
 
@@ -1759,8 +1764,8 @@ static SampledSpectrum mlt_eval_L(const PbrtScene *scene, const PbrtLightSampler
     }
 
     mlt_sampler_start_stream(ms, MLT_STREAM_LIGHT);
-    i32 n_light = bdpt_gen_light_subpath(scene, power_ls, out_swl, &gsamp, s, cam_verts[0].time,
-                                         light_verts, regularize, ray_count);
+    i32 n_light = pbrt_bdpt_gen_light_subpath(scene, power_ls, out_swl, &gsamp, s,
+                                             cam_verts[0].time, light_verts, regularize, ray_count);
     if (s > 1 && n_light != s) return spec_zero();
 
     mlt_sampler_start_stream(ms, MLT_STREAM_CONNECTION);

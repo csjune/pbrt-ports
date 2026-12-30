@@ -1751,6 +1751,21 @@ static Vec3f portal_render_from_image(const PbrtLight *l, Vec2f uv, Float *out_d
     return frame_from_local(l->portal_frame, w);
 }
 
+/* Test both pairs of edges without dividing by the grazing direction.
+ * The emission disk can be inside the portal, so a negative t is valid. */
+static bool portal_contains_emission_line(const PbrtLight *l, Ray ray) {
+    Vec3f d = frame_to_local(l->portal_frame, v3_neg(ray.d));
+    if (!(d.z > 0)) return false;
+    Vec3f a = frame_to_local(l->portal_frame, v3_sub(l->portal[0], ray.o));
+    Vec3f b = frame_to_local(l->portal_frame, v3_sub(l->portal[2], ray.o));
+    for (i32 i = 0; i < 2; ++i) {
+        Float v0 = pbrt_diff_of_products(v3_comp(d, i), a.z, v3_comp(a, i), d.z);
+        Float v1 = pbrt_diff_of_products(v3_comp(d, i), b.z, v3_comp(b, i), d.z);
+        if (!((v0 <= 0 && v1 >= 0) || (v1 <= 0 && v0 >= 0))) return false;
+    }
+    return true;
+}
+
 static bool portal_image_bounds(const PbrtLight *l, Vec3f p, Bounds2f *out_b) {
     Vec2f p0, p1;
     if (!portal_image_from_render(l, v3_norm(v3_sub(l->portal[0], p)), &p0, nullptr))
@@ -2689,8 +2704,8 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         Vec3f p_disk = v3_add(l->scene_center,
                               v3_scale(frame_from_local(wf, vec3(cd.x, cd.y, PBRT_F(0.0))), l->scene_radius));
         Vec3f ro = v3_add(p_disk, v3_scale(v3_neg(w), l->scene_radius));
-        out.L = portal_image_lookup(l, uv, swl);
         out.ray = ray_make(ro, w, time, -1);
+        out.L = portal_contains_emission_line(l, out.ray) ? portal_image_lookup(l, uv, swl) : spec_zero();
         out.p_light = ro;
         out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         out.pdf_dir = map_pdf / duv_dw;

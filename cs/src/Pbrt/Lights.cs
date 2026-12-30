@@ -1754,9 +1754,30 @@ public sealed class PortalImageInfiniteLight : LightBase
 
         Float pdfPos = 1 / (Pi * Sqr(sceneRadius));
 
-        SampledSpectrum L = ImageLookup(uv, lambda);
-
+        // A miss keeps the full proposal density but carries no radiance.
+        SampledSpectrum L = CrossesPortal(ray) ? ImageLookup(uv, lambda) : new SampledSpectrum(0);
         return new LightLeSample(L, ray, pdfPos, pdfDir);
+    }
+
+    internal bool OnReceiverSide(Point3f p) =>
+        Dot(portal[0] - p, portalFrame.z) > 0 && Dot(portal[2] - p, portalFrame.z) > 0;
+
+    // Test the whole line because the sampling disk may lie on either side.
+    private bool CrossesPortal(in Ray ray)
+    {
+        Vector3f d = portalFrame.ToLocal(-ray.d);
+        if (!(d.z > 0))
+            return false;
+        Vector3f a = portalFrame.ToLocal(portal[0] - ray.o);
+        Vector3f b = portalFrame.ToLocal(portal[2] - ray.o);
+        for (int i = 0; i < 2; ++i)
+        {
+            Float da = DifferenceOfProducts(d[i], a.z, a[i], d.z);
+            Float db = DifferenceOfProducts(d[i], b.z, b[i], d.z);
+            if (!((da <= 0 && db >= 0) || (da >= 0 && db <= 0)))
+                return false;
+        }
+        return true;
     }
 
     public override void PDF_Le(in Ray ray, out Float pdfPos, out Float pdfDir)

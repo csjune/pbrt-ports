@@ -778,6 +778,9 @@ public sealed class LightPathIntegrator : ImageTileIntegrator
             }
 
             // End path if maximum depth reached
+            if (depth == 0 && light is PortalImageInfiniteLight portal && !portal.OnReceiverSide(isect.p()))
+                break;
+
             if (depth++ == maxDepth)
                 break;
 

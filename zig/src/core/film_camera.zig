@@ -5081,6 +5081,19 @@ test "Camera minimum differentials, crop window EXR dataWindow, wide Mitchell, a
     }
 }
 
+test "wide gamut to sRGB matrix coefficients follow v4 ordered FMAs" {
+    const to = spec.getColorSpace(.srgb).rgb_from_xyz;
+    const p3 = Mat3.mul(to, spec.getColorSpace(.dci_p3).xyz_from_rgb);
+    const rec = Mat3.mul(to, spec.getColorSpace(.rec2020).xyz_from_rgb);
+    const aces = Mat3.mul(to, spec.getColorSpace(.aces2065_1).xyz_from_rgb);
+    const actual = [_]Float{ p3.m[0][2], rec.m[1][0], aces.m[1][2], aces.m[2][0] };
+    const expected = if (Float == f64)
+        [_]Float{ -0x1.bf52d13e21e10p-54, -0x1.fe36a741198c6p-4, -0x1.7eede544539c7p-4, -0x1.1963c5fd74f96p-6 }
+    else
+        [_]Float{ -0x1.81192ap-24, -0x1.fe36dep-4, -0x1.7eee0cp-4, -0x1.196408p-6 };
+    try std.testing.expectEqualSlices(Float, &expected, &actual);
+}
+
 test "non-EXR film writes convert the stored ACES float image to linear sRGB" {
     const t = std.testing;
     const box = Filter.initBox(Vec2.init(0.5, 0.5));

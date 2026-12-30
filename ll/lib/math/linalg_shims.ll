@@ -31,7 +31,6 @@ declare i32 @lml_bounds3_longest_axis(%struct.Bounds3f)
 declare i32 @lml_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 
 declare void @lml_mat3_identity(ptr)
-declare void @lml_mat3_mul_compensated(ptr, ptr, ptr)
 declare i32 @lml_mat3_invert_compensated(ptr, ptr)
 declare void @lml_mat4_identity(ptr)
 declare void @lml_mat4_transpose(ptr, ptr)
@@ -479,8 +478,44 @@ define dso_local void @pbrt_mat3_identity(ptr %out) nounwind alwaysinline {
   ret void
 }
 
-define dso_local void @pbrt_mat3_mul(ptr %a, ptr %b, ptr %out) nounwind alwaysinline {
-  call void @lml_mat3_mul_compensated(ptr %a, ptr %b, ptr %out)
+; SquareMatrix<3> products accumulate three FMAs in increasing k order.
+; Store through a temporary so either input can also be the destination.
+define dso_local void @pbrt_mat3_mul(ptr %a, ptr %b, ptr %out) nounwind {
+entry:
+  %tmp = alloca [9 x float], align 16
+  br label %row
+row:
+  %i = phi i64 [ 0, %entry ], [ %next_i, %advance ]
+  %r = getelementptr %struct.Vec3f, ptr %a, i64 %i
+  %v = load %struct.Vec3f, ptr %r, align 4
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %result = getelementptr %struct.Vec3f, ptr %tmp, i64 %i
+  br label %column
+column:
+  %j = phi i64 [ 0, %row ], [ %next_j, %column ]
+  %p = getelementptr float, ptr %b, i64 %j
+  %q = getelementptr float, ptr %p, i64 3
+  %s = getelementptr float, ptr %p, i64 6
+  %u = load float, ptr %p, align 4
+  %v1 = load float, ptr %q, align 4
+  %w = load float, ptr %s, align 4
+  %first = call float @llvm.fma.f32(float %x, float %u, float 0.0)
+  %second = call float @llvm.fma.f32(float %y, float %v1, float %first)
+  %sum = call float @llvm.fma.f32(float %z, float %w, float %second)
+  %dst = getelementptr float, ptr %result, i64 %j
+  store float %sum, ptr %dst, align 4
+  %next_j = add nuw i64 %j, 1
+  %more_cols = icmp ult i64 %next_j, 3
+  br i1 %more_cols, label %column, label %advance
+advance:
+  %next_i = add nuw i64 %i, 1
+  %more_rows = icmp ult i64 %next_i, 3
+  br i1 %more_rows, label %row, label %done
+done:
+  %matrix = load [9 x float], ptr %tmp, align 16
+  store [9 x float] %matrix, ptr %out, align 4
   ret void
 }
 

@@ -2856,6 +2856,24 @@ declare ptr @pbrt_spectrum_cie_xyz_lut()
 declare %struct.Vec3f @pbrt_swl_to_lut4(ptr, <4 x float>, %struct.SampledWavelengths)
 declare <4 x float> @pbrt_densely_sampled_eval4(ptr, <4 x float>)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
+declare void @pbrt_mat3_mul(ptr, ptr, ptr)
+
+; Exact coefficients of v4 ConvertRGBColorSpace, including the nearly
+; cancelling P3 blue-to-red term and both ACES rounding cases.
+define internal void @check_to_srgb(i32 %id, i64 %index, float %expected) nounwind {
+entry:
+  %matrix = alloca [9 x float], align 16
+  %src = call ptr @pbrt_colorspace_for_image(i32 %id)
+  %dst = call ptr @pbrt_colorspace_for_image(i32 1)
+  %from = getelementptr float, ptr %src, i64 8
+  %to = getelementptr float, ptr %dst, i64 17
+  call void @pbrt_mat3_mul(ptr %to, ptr %from, ptr %matrix)
+  %p = getelementptr float, ptr %matrix, i64 %index
+  %value = load float, ptr %p, align 4
+  %ok = fcmp oeq float %value, %expected
+  call void @c_check(i1 %ok)
+  ret void
+}
 
 define internal void @check_illuminant(i32 %id, float %r, float %g, float %b) nounwind {
 entry:
@@ -2887,6 +2905,10 @@ entry:
 define internal void @test_illuminant_conversion() nounwind {
 entry:
   call void @c_begin(ptr @n_illuminant)
+  call void @check_to_srgb(i32 2, i64 2, float f0xB3C08C95)
+  call void @check_to_srgb(i32 3, i64 3, float f0xBDFF1B6F)
+  call void @check_to_srgb(i32 4, i64 5, float f0xBDBF7706)
+  call void @check_to_srgb(i32 4, i64 6, float f0xBC8CB204)
   call void @check_illuminant(i32 1, float f0x42C4A9B3, float f0x42C9813E, float f0x4342C421)
   call void @check_illuminant(i32 2, float f0x42C585BC, float f0x42C95813, float f0x433A4F7C)
   call void @check_illuminant(i32 3, float f0x42CE9BB2, float f0x42CB4E5D, float f0x4338E8A7)

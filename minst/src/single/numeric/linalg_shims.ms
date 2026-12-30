@@ -350,8 +350,24 @@ fn mat3_identity(out: usize) {
     ffi.lml_mat3_identity(out)
 }
 
+// Match SquareMatrix<3> products and allow output to alias either input.
 pub fn mat3_mul(a: usize, b: usize, out: usize) {
-    ffi.lml_mat3_mul_compensated(a, b, out)
+    let result = mem.stack(layout.SQUARE_MATRIX3_SIZE, 16)
+    var i: usize = 0
+    while i < 3 {
+        let row = codec.read_vec3f(a + i * layout.VEC3F_SIZE)
+        var j: usize = 0
+        while j < 3 {
+            let p = b + j * 4
+            let first = ffi.fma_f32(row.x, mem.load_f32(p), 0.0)
+            let second = ffi.fma_f32(row.y, mem.load_f32(p + layout.VEC3F_SIZE), first)
+            let sum = ffi.fma_f32(row.z, mem.load_f32(p + 2 * layout.VEC3F_SIZE), second)
+            mem.store_f32(result + (3 * i + j) * 4, sum)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    mem.copy(out, result, layout.SQUARE_MATRIX3_SIZE)
 }
 
 // v4 rounds the products and additions in each row independently.

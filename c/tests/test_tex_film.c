@@ -1465,6 +1465,24 @@ static void test_mipmap_unquantized_reductions(void) {
 }
 
 static void test_film_output_colorspace(void) {
+    // v4 ConvertRGBColorSpace uses ordered FMAs even when cancellation
+    // leaves a coefficient near zero (the P3 blue-to-red term).
+    Mat3 to = pbrt_colorspace_get(PBRT_CS_SRGB)->rgb_from_xyz;
+    Mat3 p3 = mat3_mul(to, pbrt_colorspace_get(PBRT_CS_DCI_P3)->xyz_from_rgb);
+    Mat3 rec = mat3_mul(to, pbrt_colorspace_get(PBRT_CS_REC2020)->xyz_from_rgb);
+    Mat3 aces = mat3_mul(to, pbrt_colorspace_get(PBRT_CS_ACES2065_1)->xyz_from_rgb);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(p3.m[0][2] == -0x1.bf52d13e21e10p-54);
+    EXPECT_TRUE(rec.m[1][0] == -0x1.fe36a741198c6p-4);
+    EXPECT_TRUE(aces.m[1][2] == -0x1.7eede544539c7p-4);
+    EXPECT_TRUE(aces.m[2][0] == -0x1.1963c5fd74f96p-6);
+#else
+    EXPECT_TRUE(p3.m[0][2] == -0x1.81192ap-24f);
+    EXPECT_TRUE(rec.m[1][0] == -0x1.fe36dep-4f);
+    EXPECT_TRUE(aces.m[1][2] == -0x1.7eee0cp-4f);
+    EXPECT_TRUE(aces.m[2][0] == -0x1.196408p-6f);
+#endif
+
     PbrtFilter filter;
     pbrt_filter_init_box(&filter, vec2(.5f, .5f));
     PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);

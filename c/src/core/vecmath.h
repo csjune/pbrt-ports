@@ -943,11 +943,14 @@ PBRT_INLINE Float pbrt_dot6(Float a0, Float b0, Float a1, Float b1, Float a2, Fl
 
 PBRT_INLINE Mat3 mat3_mul(Mat3 a, Mat3 b) {
     Mat3 r;
+    // v4's matrix-matrix overload accumulates in increasing k order.
     for (i32 i = 0; i < 3; ++i)
-        for (i32 j = 0; j < 3; ++j)
-            r.m[i][j] = pbrt_dot3(a.m[i][0], b.m[0][j],
-                                    a.m[i][1], b.m[1][j],
-                                    a.m[i][2], b.m[2][j]);
+        for (i32 j = 0; j < 3; ++j) {
+            Float sum = 0;
+            for (i32 k = 0; k < 3; ++k)
+                sum = cf_fma(a.m[i][k], b.m[k][j], sum);
+            r.m[i][j] = sum;
+        }
     return r;
 }
 

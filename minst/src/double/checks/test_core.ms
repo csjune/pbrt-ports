@@ -1952,6 +1952,14 @@ fn test_coated_conductor_roughness() {
     c_end()
 }
 
+fn check_to_srgb(id: i32, index: usize, expected: f64) {
+    let matrix = mem.stack(layout.SQUARE_MATRIX3_SIZE, 16)
+    let src = spectrum.colorspace_for_image(id)
+    let dst = spectrum.colorspace_srgb()
+    linalg_shims.mat3_mul(dst + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, src + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB, matrix)
+    c_check(mem.load_f64(matrix + index * 8) == expected)
+}
+
 fn check_illuminant(id: i32, r: f64, g: f64, b: f64) {
     let cs = spectrum.colorspace_for_image(id)
     let light = mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT)
@@ -1965,6 +1973,10 @@ fn check_illuminant(id: i32, r: f64, g: f64, b: f64) {
 // Exact v4 white-light samples for sRGB, DCI-P3, Rec.2020 and ACES2065-1.
 fn test_illuminant_conversion() {
     c_begin(mem.literal("core/illuminant_conversion"))
+    check_to_srgb(2, 2, mem.f64_from_bits(0xbc9bf52d13e21e10))
+    check_to_srgb(3, 3, mem.f64_from_bits(0xbfbfe36a741198c6))
+    check_to_srgb(4, 5, mem.f64_from_bits(0xbfb7eede544539c7))
+    check_to_srgb(4, 6, mem.f64_from_bits(0xbf91963c5fd74f96))
     check_illuminant(1, 98.33156150400897, 100.75229762557866, 194.766042565688)
     check_illuminant(2, 98.76126846914316, 100.67192877430378, 186.3103777407118)
     check_illuminant(3, 103.30409897469275, 101.65297214100217, 184.9086960942051)

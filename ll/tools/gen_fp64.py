@@ -96,7 +96,6 @@ LML_MAP: dict[str, str] = {
     "lml_bounds3_longest_axis": "lml_bounds3_longest_axis_f64",
     "lml_bounds3_intersects_ray": "lml_bounds3_intersects_ray_f64",
     "lml_mat3_identity": "lml_mat3_identity_f64",
-    "lml_mat3_mul_compensated": "lml_mat3_mul_compensated_f64",
     "lml_mat3_invert_compensated": "lml_mat3_invert_compensated_f64",
     "lml_mat4_identity": "lml_mat4_identity_f64",
     "lml_mat4_transpose": "lml_mat4_transpose_f64",
@@ -1003,6 +1002,13 @@ def patch_test_core_ll(text: str) -> str:
         oblique = must_replace(oblique, single, double, "test_core.ll oblique exit")
     s = s[:lo] + oblique + s[hi:]
     # The four built-in color spaces have their own double-precision primaries.
+    for single, double in (
+        ("f0xBE781192A0000000", "f0xBC9BF52D13E21E10"),
+        ("f0xBFBFE36DE0000000", "f0xBFBFE36A741198C6"),
+        ("f0xBFB7EEE0C0000000", "f0xBFB7EEDE544539C7"),
+        ("f0xBF91964080000000", "f0xBF91963C5FD74F96"),
+    ):
+        s = must_replace(s, single, double, "test_core.ll wide-gamut conversion")
     s = must_replace(s, "call void @check_illuminant(i32 1, double f0x4058953660000000, double f0x40593027C0000000, double f0x4068588420000000)",
                      "call void @check_illuminant(i32 1, double f0x405895384DBE1531, double f0x40593025A4F0AE01, double f0x406858836BB2DF2A)",
                      "test_core.ll illuminant 1")

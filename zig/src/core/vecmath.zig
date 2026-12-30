@@ -1105,7 +1105,10 @@ pub const Mat3 = extern struct {
     pub inline fn mul(a: Mat3, b: Mat3) Mat3 {
         var r: Mat3 = undefined;
         for (0..3) |i| for (0..3) |j| {
-            r.m[i][j] = dot3(a.m[i][0], b.m[0][j], a.m[i][1], b.m[1][j], a.m[i][2], b.m[2][j]);
+            // v4's matrix-matrix overload accumulates in increasing k order.
+            var sum: Float = 0;
+            inline for (0..3) |k| sum = m.cfFma(a.m[i][k], b.m[k][j], sum);
+            r.m[i][j] = sum;
         };
         return r;
     }

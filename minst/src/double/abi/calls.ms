@@ -311,8 +311,6 @@ pub extern fn lml_mat3_identity_f64(arg0: ptr)
 
 pub extern fn lml_mat3_invert_compensated_f64(arg0: ptr, arg1: ptr) -> i32
 
-pub extern fn lml_mat3_mul_compensated_f64(arg0: ptr, arg1: ptr, arg2: ptr)
-
 pub extern fn lml_mat4_apply_point_f64(arg0: ptr, arg1: rec.Vec3f) -> rec.Vec3f
 
 pub extern fn lml_mat4_identity_f64(arg0: ptr)

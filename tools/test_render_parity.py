@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
+                'media': 114, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36, 'sensor': 8,

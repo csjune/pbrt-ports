@@ -150,6 +150,20 @@ def media():
                            WAVE if wave else (), size, wave and depth == 3)
 
 
+    # After a phase event the camera's neighboring rays no longer follow the
+    # sampled path. Texture filtering must use a fresh footprint estimate.
+    checker = """AttributeBegin
+    Scale 0.38 0.38 0.38
+    Texture "cells" "spectrum" "checkerboard" "integer dimension" 3
+        "rgb tex1" [0.04 0.2 0.68] "rgb tex2" [0.81 0.43 0.06]
+AttributeEnd"""
+    textured = FLOOR.replace('"rgb reflectance" [0.4 0.25 0.7]', '"texture reflectance" "cells"')
+    for name, medium in (('homogeneous', aniso), ('grid', grid)):
+        scene = medium_scene(medium, f'{checker}\n{POINT}', objects=textured)
+        text = scene.format(integrator='Integrator "volpath" "integer maxdepth" 3')
+        yield Case(f'media/phase-filter/{name}', text, (11, 13), replay=True)
+
+
 def density_ramp(offset):
     """One 8^3 NanoVDB 32.3.3 leaf, voxel size 0.5, density 1 + index x."""
     magic, version = b'NanoVDB0', (32 << 21) | (3 << 10) | 3

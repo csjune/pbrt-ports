@@ -234,6 +234,18 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check(stage, frame(exe, scene=case.control), image)
                             stage = f'{label} {group} dark control'
                             check(stage, bytes(len(image)), frame(exe, scene=case.contrast))
+                        elif group == 'filtering':
+                            # A scene option overrides the CLI default. Check both
+                            # directions independently on each executable.
+                            plain = tuple(f for f in case.flags if f != '--disable-texture-filtering')
+                            stage = f'{label} filtering disabled'
+                            check(stage, image, frame(exe, scene=case.control))
+                            check(stage, image, frame(exe, scene=case.control, flags=plain))
+                            stage = f'{label} filtering restored'
+                            enabled = frame(exe, scene=case.contrast)
+                            check(stage, enabled, frame(exe, flags=plain))
+                            if enabled == image:
+                                raise ValueError('Disabling texture filtering did not affect the checkerboards')
                         elif case.name.startswith('photon-grid/') and case.contrast:
                             stage = f'{label} SPPM radius boundary'
                             check_photon_boundary(image, frame(exe, scene=case.control),

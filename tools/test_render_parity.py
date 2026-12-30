@@ -28,7 +28,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 72,
-                'texture': 147, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
+                'texture': 147, 'filtering': 7, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'outer-scale': 10,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
@@ -217,6 +217,19 @@ class CaseTests(unittest.TestCase):
                     head, args = c.text.split('Texture "r"', 1)
                     changed = args.replace(f'"float {param}" {factor}', f'"float {param}" 1')
                     self.assertEqual(head + 'Texture "r"' + changed, c.contrast)
+                elif c.name.startswith('filtering/'):
+                    mode = c.name.split('/')[1]
+                    self.assertEqual(c.replay, mode != 'mlt')
+                    flags = ('--disable-texture-filtering',)
+                    self.assertEqual(c.flags, flags + (('--wavefront',) if mode == 'wavefront' else ()))
+                    active = 'path' if mode == 'wavefront' else mode
+                    self.assertIn(f'Integrator "{active}"', c.text)
+                    self.assertEqual(c.control, 'Option "disabletexturefiltering" true\n' + c.text)
+                    self.assertEqual(c.contrast, 'Option "disabletexturefiltering" false\n' + c.text)
+                    self.assertEqual(c.text.count('"checkerboard"'), 2)
+                    self.assertIn('"texture tex1" "volume"', c.text)
+                    self.assertIn('"texture reflectance" "surface"', c.text)
+                    self.assertEqual(c.text.count('Shape "disk"'), 2)
                 elif c.name.startswith('mix/filtered/'):
                     self.assertEqual(set(dict(c.files)), {'mask.png', 'solid.png'})
                     mode = c.name.split('/')[-1]
@@ -638,6 +651,30 @@ class OutputTests(unittest.TestCase):
         run.side_effect = [full, full, full, short, short, short]
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('candidate spectrum control', failure)
+
+    @patch('check_render_parity.render')
+    def test_filtering_controls_check_cli_and_scene_precedence(self, run):
+        case = Case('filtering/wavefront', 'base', flags=('--disable-texture-filtering', '--wavefront'),
+                    size=(1, 1), control='off', contrast='on')
+        disabled, enabled = pixel(1), pixel(.5)
+        args = case, Path('v4'), Path('port'), 1
+        valid = [disabled, disabled, enabled, enabled]
+        run.side_effect = [disabled, disabled, *valid, *valid]
+        self.assertEqual(compare(*args), [])
+        flags = [call.kwargs['flags'] for call in run.call_args_list]
+        self.assertTrue(all('--wavefront' in group for group in flags))
+        self.assertEqual(['--disable-texture-filtering' in group for group in flags],
+                         [True, True] + [True, False, True, False] * 2)
+        run.side_effect = [disabled] * 6
+        failure, = compare(*args)
+        self.assertIn('reference filtering restored', failure)
+        self.assertIn('did not affect', failure)
+        run.side_effect = [disabled, disabled, *valid, disabled, enabled, enabled, enabled]
+        failure, = compare(*args)
+        self.assertIn('candidate filtering disabled', failure)
+        run.side_effect = [disabled, disabled, *valid, disabled, disabled, enabled, disabled]
+        failure, = compare(*args)
+        self.assertIn('candidate filtering restored', failure)
 
     @patch('check_render_parity.render')
     def test_texel_controls_reject_both_wrong_color_and_no_effect(self, run):

@@ -1230,6 +1230,42 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "density"'''
                    contrast=masked(mask.replace('4096', '1')))
 
 
+def texture_filtering():
+    # A minified UV checker reads another checker in render space. The front
+    # disk is visible to the camera and the back disk returns indirect light,
+    # so photon and light paths also need the zero-footprint fallback.
+    for mode in ('path', 'volpath', 'wavefront', 'bdpt', 'mlt', 'lightpath', 'sppm'):
+        wave = mode == 'wavefront'
+        integrator = '"path"' if wave else f'"{mode}"'
+        if mode == 'mlt':
+            integrator += ' "integer bootstrapsamples" 512 "integer chains" 16 "integer mutationsperpixel" 16'
+        elif mode == 'sppm':
+            integrator += ' "integer photonsperiteration" 512 "float radius" 0.35'
+        text = f'''Film "rgb" "bool savefp16" false "integer xresolution" 16 "integer yresolution" 12
+PixelFilter "box"
+Camera "perspective" "float fov" 42
+Sampler "independent" "integer pixelsamples" 8
+Integrator {integrator} "integer maxdepth" 2
+WorldBegin
+LightSource "point" "point3 from" [0.25 -0.125 0.5] "rgb I" [12 12 12]
+AttributeBegin
+    Translate 0.03125 0.03125 0.03125
+    Scale 0.0625 0.0625 0.0625
+    Texture "volume" "spectrum" "checkerboard" "integer dimension" 3
+        "rgb tex1" [0.125 0.25 0.375] "rgb tex2" [0.875 0.75 0.625]
+AttributeEnd
+Texture "surface" "spectrum" "checkerboard" "float uscale" 31 "float vscale" 37
+    "texture tex1" "volume" "rgb tex2" [0.25 0.375 0.5]
+Material "diffuse" "texture reflectance" "surface"
+Shape "disk" "float height" 3 "float radius" 2.25
+Shape "disk" "float height" -1 "float radius" 2.25
+'''
+        flags = ('--disable-texture-filtering',) + (WAVE if wave else ())
+        yield Case(f'filtering/{mode}', text, (7,), flags, (16, 12), replay=mode != 'mlt',
+                   control='Option "disabletexturefiltering" true\n' + text,
+                   contrast='Option "disabletexturefiltering" false\n' + text)
+
+
 def terminal_glass():
     """Evaluate a visible emitter at the depth limit without a scattering event."""
     for integrator in ('path', 'volpath'):
@@ -2151,6 +2187,7 @@ def cases(fp64=False):
     yield from edges()
     yield from displacements(fp64)
     yield from mixtures()
+    yield from texture_filtering()
     yield from material_inputs()
     yield from terminal_glass()
     yield from media()

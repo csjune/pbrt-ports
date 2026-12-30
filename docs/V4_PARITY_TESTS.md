@@ -114,7 +114,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,802 cases, 2,311 seed comparisons and 522 four-thread replays
+The suite contains 1,809 cases, 2,318 seed comparisons and 528 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -142,6 +142,10 @@ The `mix/filtered/*` cases compare a minified mask with its coarsest mip texel
 and unminified checks. Wavefront coverage includes nested mixtures, a camera
 inside a medium and an orthographic camera.
 Each check also requires a distinct result from its contrast scene.
+The seven `filtering/*` cases use nested UV and 3D checkerboards on facing disks.
+The CLI switch and an explicit `true` must agree. An explicit `false` must
+restore the default filtered result and change the image. This covers path,
+volume path, wavefront, BDPT, MLT, light tracing and SPPM.
 
 The `terminal/*` cases illuminate the camera with an emissive glass surface
 at depth zero. BK7 and F11 both select a single wavelength. A constant index

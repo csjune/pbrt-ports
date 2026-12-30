@@ -285,6 +285,40 @@ entry:
   ret float %m
 }
 
+; VolPath and Wavefront both use (beta * etaScale) / Average(r_u).
+; Precomputing etaScale / Average(r_u) rounds differently at depth two.
+define dso_local <4 x float> @pbrt_volume_survive_roulette(<4 x float> %beta, <4 x float> %ru, float %eta, i1 %enabled, float %u) nounwind memory(none) {
+entry:
+  br i1 %enabled, label %check_ru, label %keep
+check_ru:
+  %avg = call float @pbrt_spec_avg(<4 x float> %ru)
+  %positive = fcmp ogt float %avg, 0.0
+  br i1 %positive, label %check_rr, label %kill
+check_rr:
+  %ves = call <4 x float> @splat4(float %eta)
+  %vavg = call <4 x float> @splat4(float %avg)
+  %weighted = fmul <4 x float> %beta, %ves
+  %scaled = fdiv <4 x float> %weighted, %vavg
+  %peak = call float @spec4_max(<4 x float> %scaled)
+  %full = fcmp oge float %peak, 1.0
+  br i1 %full, label %keep, label %sample
+sample:
+  %q = fsub float 1.0, %peak
+  %valid = fcmp olt float %q, 1.0
+  %survives = fcmp oge float %u, %q
+  %ok = and i1 %valid, %survives
+  br i1 %ok, label %scale, label %kill
+scale:
+  %prob = fsub float 1.0, %q
+  %vp = call <4 x float> @splat4(float %prob)
+  %survived = fdiv <4 x float> %beta, %vp
+  ret <4 x float> %survived
+keep:
+  ret <4 x float> %beta
+kill:
+  ret <4 x float> zeroinitializer
+}
+
 ; Safe exp(-dt * sigma_maj) avoiding 0 * +inf = NaN
 define internal <4 x float> @safe_exp_neg_dt(<4 x float> %sig, float %dt_in) nounwind memory(none) alwaysinline {
 entry:
@@ -2075,36 +2109,11 @@ pre_rr:
   ; surface sample, even at depth one or when roulette is inactive.
   %u_rr_s = call float @pbrt_sampler_get_1d(ptr %samp)
   %gt_d1 = icmp sgt i32 %depth_surf, 1
-  br i1 %gt_d1, label %chk_rr_ru, label %spawn_surf
-chk_rr_ru:
-  %ru_avg = call float @pbrt_spec_avg(<4 x float> %ru_cur_surf)
-  %ru_pos = fcmp ogt float %ru_avg, 0.0
-  br i1 %ru_pos, label %chk_rr, label %spawn_surf
-chk_rr:
-  %rr_sc = fdiv float %eta_sc_surf, %ru_avg
-  %b_surf_max = call float @spec4_max(<4 x float> %beta_cur_surf)
-  %rr_max = fmul float %b_surf_max, %rr_sc
-  %do_rr_s = fcmp olt float %rr_max, 1.0
-  br i1 %do_rr_s, label %run_rr, label %spawn_surf
-run_rr:
-  %q0 = fsub float 1.0, %rr_max
-  %q_ge0 = fcmp oge float %q0, 0.0
-  %q1 = select i1 %q_ge0, float %q0, float 0.0
-  %q_le1 = fcmp ole float %q1, 1.0
-  %q = select i1 %q_le1, float %q1, float 1.0
-  %kill = fcmp ult float %u_rr_s, %q
-  br i1 %kill, label %ret_done_rr, label %surv_rr
-surv_rr:
-  %omq = fsub float 1.0, %q
-  %omq_bad = fcmp ule float %omq, 0.0
-  br i1 %omq_bad, label %ret_done_rr, label %surv_rr_ok
-surv_rr_ok:
-  %survival = call <4 x float> @splat4(float %omq)
-  %beta_rr = fdiv <4 x float> %beta_cur_surf, %survival
-  br label %spawn_surf
-
+  %beta_surf = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %beta_cur_surf, <4 x float> %ru_cur_surf, float %eta_sc_surf, i1 %gt_d1, float %u_rr_s)
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %beta_surf)
+  %dead = icmp ne i32 %black, 0
+  br i1 %dead, label %ret_done_rr, label %spawn_surf
 spawn_surf:
-  %beta_surf = phi <4 x float> [ %beta_cur_surf, %pre_rr ], [ %beta_cur_surf, %chk_rr_ru ], [ %beta_cur_surf, %chk_rr ], [ %beta_rr, %surv_rr_ok ]
   %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %cur_wi_surf)
   %nro_surf = extractvalue %struct.Ray %nray, 0
   %nrd_surf = extractvalue %struct.Ray %nray, 1

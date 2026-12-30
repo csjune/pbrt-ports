@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use formats.image
 use integrators.bdpt
+use integrators.volpath
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -116,26 +117,6 @@ fn enqueue_shadow(queue: usize, count: usize, pid: i32, depth: i32, o: rec.Vec3f
     mem.store_i32(item + layout.WF_SHADOW_ITEM_IS_DELTA, delta)
 }
 
-pub fn survive_roulette(beta: rec.F32x4, ru: rec.F32x4, eta_scale: f32, enabled: bool, u: f32) -> rec.F32x4 {
-    if !enabled {
-        return beta
-    }
-    let avg = spectrum.spec_avg(ru)
-    if !(avg > 0.0) {
-        return rec.zero_f32x4()
-    }
-    let scaled = vec.fdiv_f32x4(vec.fmul_f32x4(beta, wf_splat4(eta_scale)), wf_splat4(avg))
-    let peak = wf_spec4_max(scaled)
-    if peak >= 1.0 {
-        return beta
-    }
-    let q = 1.0 as f32 - peak
-    if u < q || q >= 1.0 {
-        return rec.zero_f32x4()
-    }
-    return vec.fdiv_f32x4(beta, wf_splat4(1.0 as f32 - q))
-}
-
 // Disk::PDF and Cylinder::PDF intersect the light with -si.wo. In vacuum
 // normalization can change that direction, and a null surface can shift
 // the traced ray. Keep the launch origin across transparent boundaries.
@@ -211,7 +192,7 @@ fn scatter_subsurface(sc: usize, st: usize, pid: i32, depth: i32, si: usize, mat
         let cosine = linalg_shims.abs_dot_normal(bs.wi, ns)
         let product = vec.fmul_f32x4(vec.fmul_f32x4(weight, bs.f), wf_splat4(cosine))
         let exit_beta = vec.fdiv_f32x4(product, wf_splat4(bs.pdf))
-        let next_beta = survive_roulette(exit_beta, r_u, eta_scale, depth > 1, u_rr)
+        let next_beta = volpath.survive_roulette(exit_beta, r_u, eta_scale, depth > 1, u_rr)
         if spectrum.spec_is_black(next_beta) == 0 {
             let r_l = vec.fdiv_f32x4(r_u, wf_splat4(bs.pdf))
             enqueue_surface(st, pid, depth, exit_si, ctx_n, bs.wi, next_beta, r_u, r_l, eta_scale, 2, next_queue, n_next)
@@ -760,7 +741,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                         let rl_sc: rec.F32x4 = vec.fdiv_f32x4(ru_sc_f, vph)
                         var beta = vec.fdiv_f32x4(vec.fmul_f32x4(b_sc_f, vph), vph)
                         let eta = mem.load_f32(st + layout.WF_PATH_STATE_ETA_SCALE)
-                        beta = survive_roulette(beta, ru_sc_f, eta, depth >= 1, u_rr)
+                        beta = volpath.survive_roulette(beta, ru_sc_f, eta, depth >= 1, u_rr)
                         if spectrum.spec_is_black(beta) != 0 {
                             i = i + 1
                             continue
@@ -1231,7 +1212,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                             let istr: bool = (bs_fl & 2) != 0
                             let es_new: f32 = if istr { eta_sc * (bs_eta * bs_eta) } else { eta_sc }
                             let u_rr: f32 = film_camera.sampler_get_1d(samp)
-                            let beta_fin = survive_roulette(beta_up, ru, es_new, depth >= 1, u_rr)
+                            let beta_fin = volpath.survive_roulette(beta_up, ru, es_new, depth >= 1, u_rr)
                             if spectrum.spec_is_black(beta_fin) == 0 {
                                 if istr && mk == 10 {
                                     scatter_subsurface(sc, st, pid, depth, si, mp, mat_id, lams, beta_fin, ru, es_new, u_ls, u_l2, u_bs, u_rr, sh_q, n_sh_p, next_q, n_next_p)

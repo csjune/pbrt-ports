@@ -181,6 +181,7 @@ declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWa
 declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare float @pbrt_spec_avg(<4 x float>)
+declare <4 x float> @pbrt_volume_survive_roulette(<4 x float>, <4 x float>, float, i1, float) nounwind memory(none)
 declare <4 x float> @pbrt_spec_clamp_zero(<4 x float>)
 declare float @pbrt_hg_p(float, float)
 declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
@@ -349,39 +350,6 @@ entry:
   %dim = add i32 %prior, 6
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %x, i32 %y, i32 %index, i32 %dim)
   ret void
-}
-
-; Keep camera/surface and medium continuations on the same roulette rule.
-define dso_local <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %beta, <4 x float> %ru, float %eta, i1 %enabled, float %u) nounwind memory(none) {
-entry:
-  br i1 %enabled, label %check_ru, label %keep
-check_ru:
-  %avg = call float @pbrt_spec_avg(<4 x float> %ru)
-  %positive = fcmp ogt float %avg, 0.0
-  br i1 %positive, label %check_rr, label %kill
-check_rr:
-  %ves = call <4 x float> @wf_splat4(float %eta)
-  %vavg = call <4 x float> @wf_splat4(float %avg)
-  %weighted = fmul <4 x float> %beta, %ves
-  %scaled = fdiv <4 x float> %weighted, %vavg
-  %peak = call float @wf_spec4_max(<4 x float> %scaled)
-  %full = fcmp oge float %peak, 1.0
-  br i1 %full, label %keep, label %sample
-sample:
-  %q = fsub float 1.0, %peak
-  %valid = fcmp olt float %q, 1.0
-  %survives = fcmp oge float %u, %q
-  %ok = and i1 %valid, %survives
-  br i1 %ok, label %scale, label %kill
-scale:
-  %prob = fsub float 1.0, %q
-  %vp = call <4 x float> @wf_splat4(float %prob)
-  %survived = fdiv <4 x float> %beta, %vp
-  ret <4 x float> %survived
-keep:
-  ret <4 x float> %beta
-kill:
-  ret <4 x float> zeroinitializer
 }
 
 ; Shading after medium traversal uses -ray.d, even if intersection
@@ -1062,7 +1030,7 @@ med_push_next:
   %eta_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 8
   %eta = load float, ptr %eta_p, align 4
   %roulette = icmp sge i32 %depth, 1
-  %survivor = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %phase_beta, <4 x float> %ru_sc_f, float %eta, i1 %roulette, float %u_rr)
+  %survivor = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %phase_beta, <4 x float> %ru_sc_f, float %eta, i1 %roulette, float %u_rr)
   %black = call i32 @pbrt_spec_is_black(<4 x float> %survivor)
   %continue = icmp eq i32 %black, 0
   br i1 %continue, label %med_enqueue, label %item_next
@@ -1504,7 +1472,7 @@ indirect:
   %projected = fmul <4 x float> %product, %vc
   %exit_beta = fdiv <4 x float> %projected, %vp
   %roulette = icmp sgt i32 %depth, 1
-  %next_beta = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %exit_beta, <4 x float> %r_u, float %es_new, i1 %roulette, float %u_rr)
+  %next_beta = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %exit_beta, <4 x float> %r_u, float %es_new, i1 %roulette, float %u_rr)
   %black = call i32 @pbrt_spec_is_black(<4 x float> %next_beta)
   %survive = icmp eq i32 %black, 0
   br i1 %survive, label %queue, label %direct
@@ -2096,7 +2064,7 @@ aft_rl:
   ; Russian Roulette (keep u_rr sampler draw unconditional for stream parity)
   %u_rr = call float @pbrt_sampler_get_1d(ptr %samp)
   %roulette = icmp sge i32 %depth, 1
-  %beta_fin = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %beta_up, <4 x float> %ru, float %es_new, i1 %roulette, float %u_rr)
+  %beta_fin = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %beta_up, <4 x float> %ru, float %es_new, i1 %roulette, float %u_rr)
   %black = call i32 @pbrt_spec_is_black(<4 x float> %beta_fin)
   %continue = icmp eq i32 %black, 0
   br i1 %continue, label %select_route, label %next

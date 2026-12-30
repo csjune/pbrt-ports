@@ -1250,9 +1250,13 @@ fn test_p7_wavefront() {
     p7_chk(vacuum.x == num.x / 3.0)
     p7_chk(tracked.x == num.x * (one.x / 3.0))
     p7_chk(vacuum.x != tracked.x)
-    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, false, 0.5).x == 0.25)
-    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, true, 0.5).x == 0.0)
-    p7_chk(wavefront.survive_roulette(quarter, one, 1.0, true, 0.75).x == 1.0)
+    p7_chk(volpath.survive_roulette(quarter, one, 1.0, false, 0.5).x == 0.25)
+    p7_chk(volpath.survive_roulette(quarter, one, 1.0, true, 0.5).x == 0.0)
+    p7_chk(volpath.survive_roulette(quarter, one, 1.0, true, 0.75).x == 1.0)
+    // 5 / 6 differs from 5 * (1 / 6) in both precisions.
+    let five = rec.F32x4 { x: 5.0, y: 5.0, z: 5.0, w: 5.0 }
+    let six = rec.F32x4 { x: 6.0, y: 6.0, z: 6.0, w: 6.0 }
+    p7_chk(volpath.survive_roulette(five, six, 1.0, true, 0.5).x == 6.0)
     p7_end()
 }
 

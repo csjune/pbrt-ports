@@ -133,7 +133,7 @@ declare float @pbrt_wavefront_escaped_density(<4 x float>, <4 x float>, float, f
 declare float @pbrt_wavefront_area_pdf(ptr, ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare <4 x float> @pbrt_random_walk_unwind(ptr, i32, <4 x float>)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
-declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
+declare <4 x float> @pbrt_volume_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
 declare void @pbrt_wavefront_prepare_surface(ptr, %struct.Vec3f, i32)
 declare %struct.Ray @pbrt_wavefront_shadow_continue(ptr, %struct.Vec3f, i32)
 declare <4 x float> @pbrt_wavefront_shadow_weight(<4 x float>, <4 x float>, float, i1)
@@ -2558,18 +2558,25 @@ entry:
   call void @p7_chk(i1 %vac_ok)
   call void @p7_chk(i1 %trk_ok)
   call void @p7_chk(i1 %diff)
-  %keep = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 false, float 0.5)
+  %keep = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 false, float 0.5)
   %keep0 = extractelement <4 x float> %keep, i32 0
   %keep_ok = fcmp oeq float %keep0, 0.25
   call void @p7_chk(i1 %keep_ok)
-  %kill = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.5)
+  %kill = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.5)
   %kill0 = extractelement <4 x float> %kill, i32 0
   %kill_ok = fcmp oeq float %kill0, 0.0
   call void @p7_chk(i1 %kill_ok)
-  %live = call <4 x float> @pbrt_wavefront_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.75)
+  %live = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %quarter, <4 x float> %one, float 1.0, i1 true, float 0.75)
   %live0 = extractelement <4 x float> %live, i32 0
   %live_ok = fcmp oeq float %live0, 1.0
   call void @p7_chk(i1 %live_ok)
+  ; 5 / 6 differs from 5 * (1 / 6) in both precisions.
+  %five = shufflevector <4 x float> <float 5.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %six = shufflevector <4 x float> <float 6.0, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %weighted = call <4 x float> @pbrt_volume_survive_roulette(<4 x float> %five, <4 x float> %six, float 1.0, i1 true, float 0.5)
+  %survivor = extractelement <4 x float> %weighted, i32 0
+  %ordered = fcmp oeq float %survivor, 6.0
+  call void @p7_chk(i1 %ordered)
   call void @p7_end()
   ret void
 }

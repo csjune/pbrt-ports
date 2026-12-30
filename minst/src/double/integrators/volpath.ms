@@ -41,6 +41,28 @@ pub fn volpath_mis_density(r_l: rec.F64x4, r_u: rec.F64x4, r_p: rec.F64x4, p_l: 
     return spectrum.spec_avg(vec.fadd_f64x4(light, scatter))
 }
 
+// VolPath and Wavefront use (beta * etaScale) / Average(r_u).
+// Scaling by a precomputed reciprocal changes the survival weight.
+pub fn survive_roulette(beta: rec.F64x4, ru: rec.F64x4, eta_scale: f64, enabled: bool, u: f64) -> rec.F64x4 {
+    if !enabled {
+        return beta
+    }
+    let avg = spectrum.spec_avg(ru)
+    if !(avg > 0.0) {
+        return rec.zero_f64x4()
+    }
+    let scaled = vec.fdiv_f64x4(vec.fmul_f64x4(beta, splat4(eta_scale)), splat4(avg))
+    let peak = spec4_max(scaled)
+    if peak >= 1.0 {
+        return beta
+    }
+    let q = 1.0 as f64 - peak
+    if u < q || q >= 1.0 {
+        return rec.zero_f64x4()
+    }
+    return vec.fdiv_f64x4(beta, splat4(1.0 as f64 - q))
+}
+
 fn spec4_is_achrom(v: rec.F64x4) -> bool {
     let v0: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(v, rec.zero_f64x4())
     return vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(v, v0)) == 15
@@ -1347,37 +1369,10 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     }
                     let local_prev_ls_n: rec.Vec3f = lights.light_context_normal(lsamp, cur_ng_surf, cur_ns_surf)
                     let u_rr_s: f64 = film_camera.sampler_get_1d(samp)
-                    var beta_surf: rec.F64x4 = rec.zero_f64x4()
-                    if depth_surf > 1 {
-                        let ru_avg: f64 = spectrum.spec_avg(ru_cur_surf)
-                        if ru_avg > 0.0 {
-                            let rr_sc: f64 = eta_sc_surf / ru_avg
-                            let b_surf_max: f64 = spec4_max(beta_cur_surf)
-                            let rr_max: f64 = b_surf_max * rr_sc
-                            if rr_max < 1.0 {
-                                let q0: f64 = 1.0 - rr_max
-                                let q1: f64 = if q0 >= 0.0 { q0 } else { 0.0 }
-                                let q: f64 = if q1 <= 1.0 { q1 } else { 1.0 }
-                                if !(u_rr_s >= q) {
-                                    exit_bounce_loop = 9
-                                    break
-                                }
-                                let omq: f64 = 1.0 - q
-                                if !(omq > 0.0) {
-                                    exit_bounce_loop = 9
-                                    break
-                                }
-                                let survival: rec.F64x4 = splat4(omq)
-                                let beta_rr: rec.F64x4 = vec.fdiv_f64x4(beta_cur_surf, survival)
-                                beta_surf = beta_rr
-                            } else {
-                                beta_surf = beta_cur_surf
-                            }
-                        } else {
-                            beta_surf = beta_cur_surf
-                        }
-                    } else {
-                        beta_surf = beta_cur_surf
+                    let beta_surf = survive_roulette(beta_cur_surf, ru_cur_surf, eta_sc_surf, depth_surf > 1, u_rr_s)
+                    if spectrum.spec_is_black(beta_surf) != 0 {
+                        exit_bounce_loop = 9
+                        break
                     }
                     let nray: rec.Ray = ray_interaction.spawn_ray(si, cur_wi_surf)
                     let nro_surf: rec.Vec3f = nray.origin

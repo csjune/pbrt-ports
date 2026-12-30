@@ -159,7 +159,7 @@ PBRT_NOINLINE static SampledSpectrum conductor_f(TrowbridgeReitz tr, SampledSpec
     if (wm_l2 == PBRT_F(0.0)) return spec_zero();
     wm = v3_div(wm, cf_sqrt(wm_l2));
     SampledSpectrum F = pbrt_fr_complex(v3_abs_dot(wo, wm), eta, k);
-    return F * (tr_D(tr, wm) * tr_G(tr, wo, wi) / (PBRT_F(4.0) * cos_i * cos_o));
+    return tr_D(tr, wm) * F * tr_G(tr, wo, wi) / (PBRT_F(4.0) * cos_i * cos_o);
 }
 
 PBRT_NOINLINE static Float conductor_pdf(TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample_flags) {
@@ -183,7 +183,7 @@ PBRT_NOINLINE static BSDFSample conductor_sample_f(TrowbridgeReitz tr, SampledSp
         Vec3f wi = { -wo.x, -wo.y, wo.z };
         Float cos_i = pbrt_abs_cos_theta(wi);
         if (cos_i == PBRT_F(0.0)) return bsdf_invalid();
-        SampledSpectrum f = pbrt_fr_complex(cos_i, eta, k) * (PBRT_F(1.0) / cos_i);
+        SampledSpectrum f = pbrt_fr_complex(cos_i, eta, k) / cos_i;
         return bsdf_make(f, wi, PBRT_F(1.0), PBRT_BXDF_SPECULAR_REFL, PBRT_F(1.0), false);
     }
     if (wo.z == PBRT_F(0.0)) return bsdf_invalid();
@@ -198,11 +198,11 @@ PBRT_NOINLINE static BSDFSample conductor_sample_f(TrowbridgeReitz tr, SampledSp
     Float lam_o = tr_lambda(tr, wo);
     Float lam_i = tr_lambda(tr, wi);
     Float abs_wom = cf_fabs(wo_dot_wm);
-    Float inv_4co = PBRT_F(0.25) / cos_o;
+    Float G = PBRT_F(1.0) / (PBRT_F(1.0) + lam_o + lam_i);
     Float G1_o = PBRT_F(1.0) / (PBRT_F(1.0) + lam_o);
     Float pdf = (abs_wom > PBRT_F(0.0)) ? ((G1_o / cos_o * D * abs_wom) / (PBRT_F(4.0) * abs_wom)) : PBRT_F(0.0);
     SampledSpectrum F = pbrt_fr_complex(abs_wom, eta, k);
-    SampledSpectrum f = F * (D * inv_4co / ((PBRT_F(1.0) + lam_o + lam_i) * cos_i));
+    SampledSpectrum f = D * F * G / (PBRT_F(4.0) * cos_i * cos_o);
     return bsdf_make(f, wi, pdf, PBRT_BXDF_GLOSSY_REFL, PBRT_F(1.0), false);
 }
 
@@ -338,7 +338,7 @@ PBRT_NOINLINE static SampledSpectrum conductor_f_and_pdf(TrowbridgeReitz tr, Sam
         }
     }
     SampledSpectrum F = pbrt_fr_complex(v3_abs_dot(wo, wm), eta, k);
-    return F * (D * G / (PBRT_F(4.0) * cos_i * cos_o));
+    return D * F * G / (PBRT_F(4.0) * cos_i * cos_o);
 }
 
 /* ============================================================================
@@ -623,7 +623,7 @@ PBRT_NOINLINE static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool
                 Float ps_pdf = PBRT_F(0.0);
                 Vec3f ps_wi = pbrt_sample_hg(v3_neg(w), ld->g, up, &ps_pdf);
                 if (ps_pdf == PBRT_F(0.0) || ps_wi.z == PBRT_F(0.0)) return bsdf_invalid();
-                f = f * ld->albedo * ps_pdf;
+                f *= ld->albedo * ps_pdf;
                 pdf *= ps_pdf;
                 specular_path = false;
                 w = ps_wi;
@@ -677,12 +677,12 @@ PBRT_NOINLINE static Float layered_pdf(const LayeredBxDFData *ld, bool is_conduc
 
     /* Bottom reflector never transmits -> opposite-hemisphere estimator is identically 0 */
     if (!pbrt_same_hemisphere(wo, wi))
-        return cf_lerp(PBRT_F(0.9), PBRT_INV_4PI, PBRT_F(0.0));
+        return cf_lerp((Float)0.9f, PBRT_INV_4PI, PBRT_F(0.0));
 
     bool entered_top = ld->two_sided || (wo.z > PBRT_F(0.0));
     if (PBRT_UNLIKELY(!entered_top)) {
         Float bp = layered_bottom_pdf(ld, is_conductor, wo, wi, PBRT_RT_REFLECTION);
-        return cf_lerp(PBRT_F(0.9), PBRT_INV_4PI, bp);
+        return cf_lerp((Float)0.9f, PBRT_INV_4PI, bp);
     }
 
     PbrtRNG rng = pbrt_rng_make(hash_seed_vec3(ld->seed, wi), hash_vec3(wo));
@@ -716,7 +716,7 @@ PBRT_NOINLINE static Float layered_pdf(const LayeredBxDFData *ld, bool is_conduc
         }
     }
 
-    return cf_lerp(PBRT_F(0.9), PBRT_INV_4PI, pdf_sum / (Float)ld->n_samples);
+    return cf_lerp((Float)0.9f, PBRT_INV_4PI, pdf_sum / (Float)ld->n_samples);
 }
 
 /* ============================================================================

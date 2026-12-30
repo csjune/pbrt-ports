@@ -999,6 +999,39 @@ static void test_dielectric_bk7_and_regularize(void) {
 
 /* Seed 0 with explicit left-to-right RNG draw order. This probes the BSDF
    walk, the independent PDF walk and a sample which traverses both interfaces. */
+// Values from v4 ConductorBxDF and CoatedConductorBxDF, with the same
+// single-precision material inputs in both builds. The second sample
+// scatters inside the coat before exiting.
+static void test_conductor_rounding(void) {
+    TrowbridgeReitz base = tr_make(.49f, .49f);
+    PbrtBxDF metal = pbrt_bxdf_conductor(base, spec_splat(.13f), spec_splat(3));
+    PbrtBxDF coat = pbrt_bxdf_coated_conductor(tr_make(.4f, .4f), 1.5f, base, spec_splat(.13f),
+                                               spec_splat(3), .6f, spec_splat(.86f), .23f, 10, 1, true);
+    Vec3f wi = pbrt_sample_uniform_hemisphere(vec2(PBRT_F(1.0) / 6, 0));
+    PbrtRNG rng = pbrt_rng_make(293, 105);
+    for (int i = 0; i < 8; ++i) {
+        Float uc = pbrt_rng_float(&rng);
+        Float x = pbrt_rng_float(&rng), y = pbrt_rng_float(&rng);
+        if (i != 0 && i != 7) continue;
+        Vec3f wo = pbrt_sample_uniform_hemisphere(vec2((Float)(i + 1) / 10, 0));
+        const PbrtBxDF *bxdf = i ? &coat : &metal;
+        Float pdf;
+        SampledSpectrum f = pbrt_bxdf_f_and_pdf(bxdf, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &pdf);
+        BSDFSample s = pbrt_bxdf_sample_f(bxdf, wo, uc, vec2(x, y), PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(s.valid);
+        EXPECT_TRUE(pbrt_bxdf_f(bxdf, wo, wi, PBRT_TRANSPORT_RADIANCE)[0] == f[0]);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(Float_to_bits(f[0]) == (i ? 0x3f902759fa115c26ULL : 0x3fd1cc5d1b42b349ULL));
+        EXPECT_TRUE(Float_to_bits(s.f[0]) == (i ? 0x3e9b67e0cd47ed15ULL : 0x3fc0bab22243cc9fULL));
+        if (i) EXPECT_TRUE(Float_to_bits(pdf) == 0x3fb1331bd55491c3ULL);
+#else
+        EXPECT_TRUE(Float_to_bits(f[0]) == (i ? 0x3da578d9u : 0x3e8e62e9u));
+        EXPECT_TRUE(Float_to_bits(s.f[0]) == (i ? 0x396528efu : 0x3ff369dcu));
+        if (i) EXPECT_TRUE(Float_to_bits(pdf) == 0x3dd0982du);
+#endif
+    }
+}
+
 static void test_layered_reference_streams(void) {
     const PbrtBxDF coat = pbrt_bxdf_coated_diffuse(tr_make(PBRT_F(.27), PBRT_F(.54)), PBRT_F(1.5), spec_splat(PBRT_F(.7)),
                                                    PBRT_F(.3), spec_splat(PBRT_F(.65)), PBRT_F(.25), 10, 3, true);
@@ -1935,6 +1968,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(dielectric_critical_angle);
     TEST_RUN(dielectric_bk7_and_regularize);
     TEST_RUN(coated_conductor_walk);
+    TEST_RUN(conductor_rounding);
     TEST_RUN(layered_reference_streams);
     TEST_RUN(coated_diffuse_551_mis);
     TEST_RUN(hair_low_absorption);

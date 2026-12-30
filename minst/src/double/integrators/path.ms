@@ -19,6 +19,34 @@ use render.ray_interaction
 use scene.scene
 use std.native as mem
 
+// GetBSDF computes the texture footprint before resolving the mix.
+// A selected interface advances the incoming differentials by tHit.
+// Project a copy and commit it only for a scattering child.
+pub fn resolve_path_mix(mats: usize, n_mats: i32, mat_id: i32, textures: usize, si: usize, ray_diff: usize, cam: usize, md: usize, scale: f64, time: f64) -> rec.TextureDiffsFlagResult {
+    let tmp = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 4)
+    var result = rec.zero_texture_diffs_flag_result()
+    if ray_diff != 0 {
+        codec.write_pbrt_ray_diff(tmp, codec.read_pbrt_ray_diff(ray_diff))
+        result = film_camera.project_ray_diffs(si, tmp)
+    }
+    if !result.flag {
+        let value = if md != 0 && scale > 0.0 {
+            film_camera.si_texture_diffs_approx(cam, time, md, scale, si)
+        } else {
+            film_camera.unfiltered_texture_diffs(si)
+        }
+        result = rec.TextureDiffsFlagResult { value, flag: false }
+    }
+    let id = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id, textures, si, result.value)
+    if result.flag && id >= 0 && id < n_mats {
+        let mat = mats + id as usize * layout.PBRT_MATERIAL_SIZE
+        if mem.load_i32(mat) != 6 {
+            codec.write_pbrt_ray_diff(ray_diff, codec.read_pbrt_ray_diff(tmp))
+        }
+    }
+    return result
+}
+
 fn splat4(v: f64) -> rec.F64x4 {
     let a: rec.F64x4 = rec.F64x4 { x: v, y: 0.0, z: 0.0, w: 0.0 }
     let b: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(a, rec.zero_f64x4())
@@ -154,8 +182,11 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
             var mat_id: i32 = 0
             var mp_chk: usize = 0
             var mk_chk: i32 = 0
+            var mixed = rec.zero_texture_diffs_flag_result()
             if is_mix_e {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                let diff_in: usize = if live_diff { ray_diff } else { 0 }
+                mixed = resolve_path_mix(mats, n_mats, mat_id0, textures, si, diff_in, cam_li, cam_md, diff_scale, ray0.time)
+                let mat_id_rm = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                 let rm_ok0: bool = mat_id_rm >= 0
                 if rm_ok0 && (mat_id_rm < n_mats) {
                     let mp_rm: usize = mats + mat_id_rm as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
@@ -201,7 +232,10 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     let has_tex: bool = (ht012 || (layer_flags != 0)) || has_bm
                     var uv_diffs: rec.TextureDiffs = rec.zero_texture_diffs()
                     var can_carry: bool = false
-                    if live_diff {
+                    if is_mix_e {
+                        uv_diffs = mixed.value
+                        can_carry = mixed.flag
+                    } else if live_diff {
                         let projected: rec.TextureDiffsFlagResult = film_camera.project_ray_diffs(si, ray_diff)
                         let uvd_p: rec.TextureDiffs = projected.value
                         if projected.flag {

@@ -5,6 +5,7 @@ use abi.records as rec
 use integrators.diffuse
 use formats.image
 use integrators.bdpt
+use integrators.path as path_integrator
 use integrators.simplevol
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -1133,13 +1134,15 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             var mat_id: i32 = 0
             var mp_chk: usize = 0
             var mk_chk: i32 = 0
+            var mixed = rec.zero_texture_diffs_flag_result()
             if is_mix_e {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                let diff_in: usize = if live_diff { ray_diff } else { 0 }
+                mixed = path_integrator.resolve_path_mix(mats, n_mats, mat_id0, textures, si, diff_in, cam_li, cam_md, diff_scale, ray0.time)
+                let mat_id_rm = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                 let rm_ok0: bool = mat_id_rm >= 0
                 if rm_ok0 && (mat_id_rm < n_mats) {
                     let mp_rm: usize = mats + mat_id_rm as i64 as usize * layout.PBRT_MATERIAL_SIZE
                     let mk_rm: i32 = mem.load_i32(mp_rm)
-                    mem.store_i32(si_mat_ptr, mat_id_rm)
                     mat_id = mat_id_rm
                     mp_chk = mp_rm
                     mk_chk = mk_rm
@@ -1180,7 +1183,10 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     let has_tex: bool = (ht012 || (layer_flags != 0)) || has_bm
                     var uv_diffs: rec.TextureDiffs = rec.zero_texture_diffs()
                     var can_carry: bool = false
-                    if live_diff {
+                    if is_mix_e {
+                        uv_diffs = mixed.value
+                        can_carry = mixed.flag
+                    } else if live_diff {
                         let projected: rec.TextureDiffsFlagResult = film_camera.project_ray_diffs(si, ray_diff)
                         let uvd_p: rec.TextureDiffs = projected.value
                         if projected.flag {

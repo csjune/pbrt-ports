@@ -1,0 +1,7 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+Texture "mask" "float" "checkerboard" "float tex1" 0 "float tex2" 1
+MakeNamedMaterial "blue" "string type" "diffuse"
+MakeNamedMaterial "white" "string type" "diffuse"
+Material "mix" "string materials" ["blue" "white"] "texture amount" "mask"

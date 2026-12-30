@@ -121,7 +121,7 @@ declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32) memory(read)
 declare <4 x float> @pbrt_dielectric_f_and_pdf_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, float, i32, ptr)
 declare %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, i32, float, i32)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
-declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
+declare i32 @pbrt_resolve_mix_material_diff(ptr, i32, i32, ptr, ptr, %struct.TextureDiffs)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
@@ -162,6 +162,55 @@ declare void @pbrt_sampler_set_resolution(ptr, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+
+; GetBSDF computes the texture footprint before resolving the mix.
+; Project a copy since a selected interface still needs the incoming ray
+; differentials to advance by tHit. A scattering child reuses the projection.
+define dso_local { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n_mats, i32 %mat_id, ptr %textures, ptr %si, ptr %ray_diff, ptr %cam, ptr %md, float %scale, float %time) nounwind {
+entry:
+  %tmp = alloca %struct.PbrtRayDiff, align 4
+  %live = icmp ne ptr %ray_diff, null
+  br i1 %live, label %project, label %fallback
+project:
+  %input = load %struct.PbrtRayDiff, ptr %ray_diff, align 4
+  store %struct.PbrtRayDiff %input, ptr %tmp, align 4
+  %projected = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %tmp)
+  %ok = extractvalue { %struct.TextureDiffs, i1 } %projected, 1
+  br i1 %ok, label %choose, label %fallback
+fallback:
+  %can_approx = icmp ne ptr %md, null
+  %enabled = fcmp ogt float %scale, 0.0
+  %approx = and i1 %can_approx, %enabled
+  br i1 %approx, label %estimate, label %unfiltered
+estimate:
+  %d = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si, float %time)
+  %estimated = insertvalue { %struct.TextureDiffs, i1 } zeroinitializer, %struct.TextureDiffs %d, 0
+  br label %choose
+unfiltered:
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %ng = load %struct.Vec3f, ptr %np, align 4
+  %unscaled = insertvalue { %struct.TextureDiffs, i1 } zeroinitializer, %struct.Vec3f %ng, 0, 3
+  br label %choose
+choose:
+  %result = phi { %struct.TextureDiffs, i1 } [ %projected, %project ], [ %estimated, %estimate ], [ %unscaled, %unfiltered ]
+  %uv = extractvalue { %struct.TextureDiffs, i1 } %result, 0
+  %carry = extractvalue { %struct.TextureDiffs, i1 } %result, 1
+  %id = call i32 @pbrt_resolve_mix_material_diff(ptr %mats, i32 %n_mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv)
+  %valid = icmp ult i32 %id, %n_mats
+  %check = and i1 %carry, %valid
+  br i1 %check, label %inspect, label %done
+inspect:
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %id
+  %kind = load i32, ptr %mat, align 4
+  %interface = icmp eq i32 %kind, 6
+  br i1 %interface, label %done, label %commit
+commit:
+  %ray = load %struct.PbrtRayDiff, ptr %tmp, align 4
+  store %struct.PbrtRayDiff %ray, ptr %ray_diff, align 4
+  br label %done
+done:
+  ret { %struct.TextureDiffs, i1 } %result
+}
 
 define internal <4 x float> @splat4(float %v) nounwind memory(none) alwaysinline {
 entry:
@@ -430,7 +479,9 @@ chk_mat_kind:
   br i1 %is_mix_e, label %resolve_mix, label %after_mix
 
 resolve_mix:
-  %mat_id_rm = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si)
+  %diff_in = select i1 %live_diff, ptr %ray_diff, ptr null
+  %mix_uv = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si, ptr %diff_in, ptr %cam_li, ptr %cam_md, float %diff_scale, float %diff_time)
+  %mat_id_rm = load i32, ptr %si_mat_ptr, align 4
   %rm_ok0 = icmp sge i32 %mat_id_rm, 0
   %rm_ok1 = icmp slt i32 %mat_id_rm, %n_mats
   %rm_ok = and i1 %rm_ok0, %rm_ok1
@@ -442,6 +493,7 @@ resolve_mix_ok:
   br label %after_mix
 
 after_mix:
+  %mixed = phi { %struct.TextureDiffs, i1 } [ zeroinitializer, %chk_mat_kind ], [ %mix_uv, %resolve_mix_ok ]
   %mat_id = phi i32 [ %mat_id0, %chk_mat_kind ], [ %mat_id_rm, %resolve_mix_ok ]
   %mp_chk = phi ptr [ %mp_chk0, %chk_mat_kind ], [ %mp_rm, %resolve_mix_ok ]
   %mk_chk = phi i32 [ %mk_chk0, %chk_mat_kind ], [ %mk_rm, %resolve_mix_ok ]
@@ -489,6 +541,12 @@ after_term_sec:
   %f17 = load i32, ptr %f17_p, align 4
   %bm_bits = and i32 %f17, -16
   %has_bm = icmp ne i32 %bm_bits, 0
+  br i1 %is_mix_e, label %reuse_mix, label %regular_material
+reuse_mix:
+  %mixed_uv = extractvalue { %struct.TextureDiffs, i1 } %mixed, 0
+  %mixed_carry = extractvalue { %struct.TextureDiffs, i1 } %mixed, 1
+  br label %after_uvd
+regular_material:
   %t0_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 1
   %t1_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 2
   %t2_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 3
@@ -523,8 +581,8 @@ uvd_approx_go:
   %uvd_a = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %after_uvd
 after_uvd:
-  %uv_diffs = phi %struct.TextureDiffs [ %uvd_p, %project_diffs ], [ %no_filter, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
-  %can_carry = phi i1 [ true, %project_diffs ], [ false, %uvd_approx ], [ false, %uvd_approx_go ]
+  %uv_diffs = phi %struct.TextureDiffs [ %mixed_uv, %reuse_mix ], [ %uvd_p, %project_diffs ], [ %no_filter, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
+  %can_carry = phi i1 [ %mixed_carry, %reuse_mix ], [ true, %project_diffs ], [ false, %uvd_approx ], [ false, %uvd_approx_go ]
   %has_bm_e = call i1 @llvm.expect.i1(i1 %has_bm, i1 false)
   br i1 %has_bm_e, label %do_bump, label %after_bump
 do_bump:

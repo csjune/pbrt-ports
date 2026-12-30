@@ -3698,6 +3698,89 @@ entry:
   ret void
 }
 
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+@k_path_mix = private unnamed_addr constant [28 x i8] c"core/path_mix_differentials\00", align 1
+@k_mix_mask = private unnamed_addr constant [30 x i8] c"tests/data/mix-footprint.pbrt\00", align 1
+declare { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, float, float)
+
+; CPU v4 picks the first child at a point and the second with the
+; projected checkerboard footprint, in both precisions.
+define internal void @test_path_mix_differentials() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %si = alloca %struct.SurfaceInteraction, align 4
+  %diff = alloca %struct.PbrtRayDiff, align 4
+  call void @c_begin(ptr @k_path_mix)
+  call void @pbrt_scene_init(ptr %sc)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @k_mix_mask, ptr %sc)
+  %parsed = icmp ne i32 %rc, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %n = load i32, ptr %np, align 4
+  %four = icmp eq i32 %n, 4
+  %ready = and i1 %parsed, %four
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %probe, label %done
+probe:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mats = load ptr, ptr %mp, align 8
+  %tex = load ptr, ptr %tp, align 8
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f { float 2.0, float 0.0, float 0.0 }, 0
+  %s1 = insertvalue %struct.SurfaceInteraction %s0, %struct.Vec3f %z, 2
+  %s2 = insertvalue %struct.SurfaceInteraction %s1, %struct.Vec3f %z, 3
+  %s3 = insertvalue %struct.SurfaceInteraction %s2, %struct.Vec3f %z, 4
+  %s4 = insertvalue %struct.SurfaceInteraction %s3, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, 5
+  %s5 = insertvalue %struct.SurfaceInteraction %s4, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, 6
+  %s6 = insertvalue %struct.SurfaceInteraction %s5, %struct.Vec2f { float 0.25, float 0.25 }, 7
+  %surface = insertvalue %struct.SurfaceInteraction %s6, i32 3, 9
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %mid = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %point = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n, i32 3, ptr %tex, ptr %si, ptr null, ptr null, ptr null, float 0.0, float 0.0)
+  %first = load i32, ptr %mid, align 4
+  %first_ok = icmp eq i32 %first, 1
+  call void @c_check(i1 %first_ok)
+  %o = insertvalue %struct.Vec3f %z, float 2.0, 0
+  %r0 = insertvalue %struct.PbrtRayDiff poison, %struct.Vec3f %o, 0
+  %r1 = insertvalue %struct.PbrtRayDiff %r0, %struct.Vec3f %o, 1
+  %r2 = insertvalue %struct.PbrtRayDiff %r1, %struct.Vec3f { float 2.0, float 0.0, float -1.0 }, 2
+  %r = insertvalue %struct.PbrtRayDiff %r2, %struct.Vec3f { float 0.0, float 2.0, float -1.0 }, 3
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  store i32 3, ptr %mid, align 4
+  %filtered = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n, i32 3, ptr %tex, ptr %si, ptr %diff, ptr null, ptr null, float 1.0, float 0.0)
+  %second = load i32, ptr %mid, align 4
+  %second_ok = icmp eq i32 %second, 2
+  call void @c_check(i1 %second_ok)
+  %carry = extractvalue { %struct.TextureDiffs, i1 } %filtered, 1
+  call void @c_check(i1 %carry)
+  %uv = extractvalue { %struct.TextureDiffs, i1 } %filtered, 0, 0
+  %uv_ok = fcmp oeq <4 x float> %uv, <float 2.0, float 0.0, float 0.0, float 2.0>
+  %all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %uv_ok)
+  call void @c_check(i1 %all)
+  %projected = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %px = extractvalue %struct.PbrtRayDiff %projected, 0, 0
+  %px_ok = fcmp oeq float %px, 4.0
+  call void @c_check(i1 %px_ok)
+  ; A selected interface must instead preserve the incoming ray until SkipIntersection.
+  %white = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
+  store i32 6, ptr %white, align 4
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  store i32 3, ptr %mid, align 4
+  %iface = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n, i32 3, ptr %tex, ptr %si, ptr %diff, ptr null, ptr null, float 1.0, float 0.0)
+  %iface_child = load i32, ptr %mid, align 4
+  %iface_ok = icmp eq i32 %iface_child, 2
+  call void @c_check(i1 %iface_ok)
+  %incoming = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %original = extractvalue %struct.PbrtRayDiff %incoming, 0, 0
+  %original_ok = fcmp oeq float %original, 2.0
+  call void @c_check(i1 %original_ok)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 ; Regression 5: Sensor lookup, sensor-space negative sRGB preservation, MixMaterial stochastic resolution, and ray/UV differentials
 define internal void @test_reg_accuracy_parity() nounwind {
 entry:
@@ -7228,6 +7311,7 @@ entry:
   call void @test_sampler_modes()
   call void @test_reg_stratified_2d()
   call void @test_reg_accuracy_parity()
+  call void @test_path_mix_differentials()
   call void @test_specular_differentials()
   call void @test_reg_parser_556_robust()
   call void @test_filter_table()

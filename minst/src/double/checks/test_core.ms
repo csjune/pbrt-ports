@@ -2451,6 +2451,60 @@ fn test_specular_differentials() {
     c_end()
 }
 
+// CPU v4 picks the first child at a point and the second with the
+// projected checkerboard footprint, in both precisions.
+fn test_path_mix_differentials() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 4)
+    let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 4)
+    c_begin(mem.literal("core/path_mix_differentials"))
+    scene.scene_init(sc)
+    let rc = parser.parse_scene_file(mem.literal("tests/data/mix-footprint.pbrt"), sc)
+    let n = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let ready = rc != 0 && n == 4
+    c_check(ready)
+    if ready {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let tex = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        codec.write_surface_interaction(si, rec.zero_surface_interaction())
+        codec.write_vec3f(si, rec.Vec3f { x: 2.0, y: 0.0, z: 0.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, z)
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_NORMAL, z)
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL, z)
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_DPDU, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 })
+        codec.write_vec3f(si + layout.SURFACE_INTERACTION_DPDV, rec.Vec3f { x: 0.0, y: 1.0, z: 0.0 })
+        codec.write_vec2f(si + layout.SURFACE_INTERACTION_UV, rec.Vec2f { x: 0.25, y: 0.25 })
+        let mid = si + layout.SURFACE_INTERACTION_MATERIAL
+        mem.store_i32(mid, 3)
+        path.resolve_path_mix(mats, n, 3, tex, si, 0, 0, 0, 0.0, 0.0)
+        c_check(mem.load_i32(mid) == 1)
+        let o = rec.Vec3f { x: 2.0, y: 0.0, z: 1.0 }
+        let dx = rec.Vec3f { x: 2.0, y: 0.0, z: -1.0 }
+        let dy = rec.Vec3f { x: 0.0, y: 2.0, z: -1.0 }
+        let r = rec.PbrtRayDiff { rx_origin: o, ry_origin: o, rx_direction: dx, ry_direction: dy }
+        codec.write_pbrt_ray_diff(diff, r)
+        mem.store_i32(mid, 3)
+        let filtered = path.resolve_path_mix(mats, n, 3, tex, si, diff, 0, 0, 1.0, 0.0)
+        c_check(mem.load_i32(mid) == 2)
+        c_check(filtered.flag)
+        let uv = filtered.value.uv
+        c_check(uv.x == 2.0 && uv.y == 0.0 && uv.z == 0.0 && uv.w == 2.0)
+        let projected = codec.read_pbrt_ray_diff(diff)
+        c_check(projected.rx_origin.x == 4.0)
+        // SkipIntersection needs the incoming ray when the selected child is an interface.
+        mem.store_i32(mats + 2 * layout.PBRT_MATERIAL_SIZE, 6)
+        codec.write_pbrt_ray_diff(diff, r)
+        mem.store_i32(mid, 3)
+        path.resolve_path_mix(mats, n, 3, tex, si, diff, 0, 0, 1.0, 0.0)
+        let incoming = codec.read_pbrt_ray_diff(diff)
+        c_check(mem.load_i32(mid) == 2)
+        c_check(incoming.rx_origin.x == 2.0)
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 // Regression 5: Sensor lookup, sensor-space negative sRGB preservation, MixMaterial stochastic resolution, and ray/UV differentials
 fn test_reg_accuracy_parity() {
     let flt: usize = mem.stack(layout.PBRT_FILTER_SIZE, 8)
@@ -4671,6 +4725,7 @@ pub fn test_core_all() {
     test_sampler_modes()
     test_reg_stratified_2d()
     test_reg_accuracy_parity()
+    test_path_mix_differentials()
     test_specular_differentials()
     test_reg_parser_556_robust()
     test_filter_table()

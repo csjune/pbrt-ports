@@ -163,6 +163,26 @@ pub fn invert_linear_sample(x: f64, a: f64, b: f64) -> f64 {
 }
 
 pub fn bilinear_pdf(p: rec.Vec2f, w: usize) -> f64 {
+    // PBRT sums both the weighted basis and the weights left to right.
+    if p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 {
+        let w0 = mem.load_f64(w)
+        let w1 = mem.load_f64(w + 8)
+        let w2 = mem.load_f64(w + 16)
+        let w3 = mem.load_f64(w + 24)
+        let sum = ((w0 + w1) + w2) + w3
+        let mx = 1.0 as f64 - p.x
+        let my = 1.0 as f64 - p.y
+        let a = (mx * my) * w0
+        let b = (p.x * my) * w1
+        let c = (mx * p.y) * w2
+        let d = (p.x * p.y) * w3
+        let num = 4.0 as f64 * (((a + b) + c) + d)
+        let inf = mem.f64_from_bits(0x7ff0000000000000)
+        if sum > 0.0 && sum < inf && num < inf {
+            return num / sum
+        }
+    }
+    // Retain scaled sampling for degenerate or out-of-range inputs.
     let result: f64 = ffi.lml_bilinear_pdf_f64(p, w)
     return result
 }

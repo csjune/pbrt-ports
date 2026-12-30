@@ -1059,7 +1059,7 @@ pub fn curve_fill_si(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f, 
     let dt: rec.Vec3f = linalg_shims.vec3_scale(d, t_hit * ray_scale)
     let point: rec.Vec3f = linalg_shims.vec3_add(o, dt)
     let radius: rec.Vec3f = linalg_shims.vec3_make(hw_hit, hw_hit, hw_hit)
-    let obj: rec.Vec3fVec3fResult = shapes.point_bounds(point, radius)
+    let obj: rec.Vec3fVec3fResult = linalg_shims.point_bounds(point, radius)
     let neg: rec.Vec3f = linalg_shims.vec3_neg(d)
     let unit: rec.Vec3f = intersection.normalize_interaction_direction(neg)
     let matrix: usize = if xf == 0 { data.curve_identity() } else { xf }

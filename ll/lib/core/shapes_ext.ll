@@ -112,6 +112,7 @@ declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %str
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
 declare float @pbrt_gamma(i32) memory(none)
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32) nounwind
 
 ; ============================================================================
@@ -771,6 +772,13 @@ entry:
 ; Deferred SurfaceInteraction materialization for a winning BilinearPatch hit (runs AT MOST ONCE per ray!)
 define dso_local void @pbrt_bilinear_fill_si(ptr readonly captures(none) %shape, i32 %shape_id, %struct.Vec3f %rd, float %t, float %u, float %v, ptr noalias writeonly captures(none) %out_si) nounwind {
 entry:
+  call %struct.Vec3f @pbrt_bilinear_surface(ptr %shape, i32 %shape_id, %struct.Vec3f %rd, float %t, float %u, float %v, ptr %out_si)
+  ret void
+}
+
+; Return the parameter-space cross product before any texture reparameterization.
+define dso_local %struct.Vec3f @pbrt_bilinear_surface(ptr readonly captures(none) %shape, i32 %shape_id, %struct.Vec3f %rd, float %t, float %u, float %v, ptr noalias writeonly captures(none) %out_si) nounwind {
+entry:
   %ep = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
   %d = load ptr, ptr %ep, align 8
   %f0 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 0
@@ -972,8 +980,11 @@ store_si:
   %s12 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 12
   %s13 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 13
   %s14 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 14
-  store %struct.Vec3f %p_hit, ptr %s0, align 4
-  store %struct.Vec3f %pe, ptr %s1, align 4
+  %bounds = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %p_hit, %struct.Vec3f %pe)
+  %mid = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
+  %err = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
+  store %struct.Vec3f %mid, ptr %s0, align 4
+  store %struct.Vec3f %err, ptr %s1, align 4
   store %struct.Vec3f %wo, ptr %s2, align 4
   store %struct.Vec3f %n, ptr %s3, align 4
   store %struct.Vec3f %ns, ptr %s4, align 4
@@ -995,7 +1006,7 @@ store_si:
   store %struct.Vec3f %dnds, ptr %s15, align 4
   %s16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
   store %struct.Vec3f %dndt, ptr %s16, align 4
-  ret void
+  ret %struct.Vec3f %patch_n
 }
 
 define dso_local i32 @pbrt_bilinear_intersect_p(ptr %shape, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {

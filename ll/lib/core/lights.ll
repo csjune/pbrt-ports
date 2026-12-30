@@ -2303,6 +2303,7 @@ declare %struct.Bounds3f @pbrt_shape_bounds(ptr) nounwind memory(read)
 declare float @pbrt_shape_emitter_measure(ptr, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
 declare float @pbrt_sphere_cone(ptr captures(none), %struct.Vec3f, %struct.Vec2f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @pbrt_shape_sample_emitter(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr) nounwind
+declare i32 @pbrt_shape_sample_emitter_pdf(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr, ptr) nounwind
 
 ; Inverse area density, common to SampleLi / PDF_Li and SampleLe / PDF_Le.
 define dso_local float @pbrt_area_measure(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n) nounwind memory(read) {
@@ -2320,14 +2321,14 @@ shape:
   ret float %j
 }
 
-define dso_local float @pbrt_area_sample_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr captures(none) %err, ptr captures(none) %out_uv) nounwind {
+define dso_local float @pbrt_sample_area_pdf(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr captures(none) %err, ptr captures(none) %out_uv) nounwind {
 entry:
   %r = call { float, float } @area_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr %err, ptr %out_uv, i1 false, i1 false, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer)
-  %area = extractvalue { float, float } %r, 0
-  ret float %area
+  %density = extractvalue { float, float } %r, 0
+  ret float %density
 }
 
-; Return {local area measure, shape-conditioned directional PDF or zero}.
+; Return {sampled area PDF, shape-conditioned directional PDF or zero}.
 ; Emitted rays and area-only estimators do not have a reference point.
 define internal { float, float } @area_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr captures(none) %err, ptr captures(none) %out_uv, i1 %direct, i1 %incident, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n) nounwind {
 entry:
@@ -2341,7 +2342,13 @@ entry:
   %mid = load i32, ptr %f8, align 4
   %ts = load i32, ptr %f9, align 4
 
+  %pdf_ptr = alloca float, align 4
   %tot_area = load float, ptr %f6, align 4
+  %positive = fcmp ogt float %tot_area, 0.0
+  %den = select i1 %positive, float %tot_area, float 1.0
+  %uniform = fdiv float 1.0, %den
+  %initial = select i1 %positive, float %uniform, float 0.0
+  store float %initial, ptr %pdf_ptr, align 4
   %shape = load ptr, ptr %f13, align 8
   %shape_ok = icmp ne ptr %shape, null
   br i1 %shape_ok, label %sa_shape, label %sa_mesh
@@ -2376,7 +2383,7 @@ sa_cone:
   %outside = fcmp ogt float %cone, 0.0
   br i1 %outside, label %sa_shading, label %sa_surface
 sa_surface:
-  %sample_face = call i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a, ptr %err)
+  %sample_face = call i32 @pbrt_shape_sample_emitter_pdf(ptr %shape, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a, ptr %err, ptr %pdf_ptr)
   br label %sa_shading
 sa_shading:
   %face = phi i32 [ 0, %sa_cone ], [ %sample_face, %sa_surface ], [ %rect_face, %sa_rect_uv ]
@@ -2444,7 +2451,7 @@ sa_store_uv:
   store %struct.Vec2f %uv_out, ptr %out_uv, align 4
   br label %sa_ret
 sa_ret:
-  %j = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %pl_a, %struct.Vec3f %nl_a)
+  %j = load float, ptr %pdf_ptr, align 4
   %r0 = insertvalue { float, float } poison, float %j, 0
   %r = insertvalue { float, float } %r0, float %direction_pdf, 1
   ret { float, float } %r
@@ -2749,9 +2756,9 @@ s_distant:
 s_area:
   %ts = load i32, ptr %f9, align 4
   %ap = call { float, float } @area_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr %err_a, ptr %uv_a, i1 true, i1 %incident, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n)
-  %tot_area = extractvalue { float, float } %ap, 0
+  %pos_pdf = extractvalue { float, float } %ap, 0
   %dir_pdf = extractvalue { float, float } %ap, 1
-  %valid_a = fcmp ogt float %tot_area, 0.0
+  %valid_a = fcmp ogt float %pos_pdf, 0.0
   br i1 %valid_a, label %sa_dist, label %fail
 sa_dist:
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
@@ -2781,8 +2788,7 @@ sa_normal:
 sa_density:
   ; Convert only the fallback area sample; the projected PDF is already per sr.
   %jacobian_a = fdiv float %abs_cl, %d2_a
-  %inv_area = fdiv float 1.0, %tot_area
-  %area_pdf = fdiv float %inv_area, %jacobian_a
+  %area_pdf = fdiv float %pos_pdf, %jacobian_a
   %projected = fcmp ogt float %dir_pdf, 0.0
   %pdf_a = select i1 %projected, float %dir_pdf, float %area_pdf
   %pdf_pos_a = fcmp ogt float %pdf_a, 0.0

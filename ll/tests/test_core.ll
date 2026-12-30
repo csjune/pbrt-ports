@@ -4455,6 +4455,28 @@ entry:
   ret void
 }
 
+; Two v4 proposals with the same receiver normal. The rectangle uses a
+; projected density and the warped patch uses its true local Jacobian.
+define internal void @check_patch_density(ptr %light, %struct.Vec3f %p, float %x, float %y, float %want, float %error) nounwind {
+entry:
+  %err = alloca %struct.Vec3f, align 4
+  %nl = alloca %struct.Vec3f, align 4
+  %ns = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f { float 0.0, float 2.0, float -1.0 })
+  %ux = fdiv float %x, 257.0
+  %uy = fdiv float %y, 257.0
+  %ux0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %u = insertvalue %struct.Vec2f %ux0, float %uy, 1
+  %s = call %struct.LightLiSample @pbrt_bdpt_sample_li(ptr %light, ptr null, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %u, float 0.625, <4 x float> <float 460.0, float 510.0, float 550.0, float 610.0>, ptr %nl, ptr %err)
+  %pdf = extractvalue %struct.LightLiSample %s, 2
+  %pdf_ok = fcmp oeq float %pdf, %want
+  call void @c_check(i1 %pdf_ok)
+  %pe = load %struct.Vec3f, ptr %err, align 4
+  %ey = extractvalue %struct.Vec3f %pe, 1
+  %bounds_ok = fcmp oeq float %ey, %error
+  call void @c_check(i1 %bounds_ok)
+  ret void
+}
+
 define internal void @test_patch_incident() nounwind {
 entry:
   %patch = alloca %struct.BilinearPatchData, align 8
@@ -4493,6 +4515,9 @@ entry:
   ; area proposal even with a nonzero shading normal. Allow four ULPs
   ; for this 42k/sr case separately from the ordinary absolute assertions.
   call void @check_patch(ptr %light, float -500.0, %struct.Vec3f %ny, float -1.4375, float 0.5, float f0x47256214, float f0x47256214)
+  call void @check_patch_density(ptr %light, %struct.Vec3f { float -2.375, float 0.0, float -0.75 }, float 178.5, float 241.5, float f0x404ACEF6, float 0.0)
+  store %struct.Vec3f { float 1.0, float f0x409CCCCD, float 1.0 }, ptr %p11, align 4
+  call void @check_patch_density(ptr %light, %struct.Vec3f { float -3.875, float 0.0, float -0.625 }, float 73.5, float 236.5, float f0x40ED6906, float f0x36E00000)
   call void @c_end()
   ret void
 }

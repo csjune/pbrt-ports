@@ -81,14 +81,15 @@ fn patch_weights(data_value: usize, w: usize) -> bool {
     return true
 }
 
-pub fn patch_area_uv(data_value: usize, u: rec.Vec2f) -> rec.Vec2f {
+pub fn patch_area_uv(data_value: usize, u: rec.Vec2f) -> rec.Vec2fF32Result {
     let weights: usize = mem.stack(16, 4)
     let warp: bool = patch_weights(data_value, weights)
     if !warp {
-        return u
+        return rec.Vec2fF32Result { a: u, b: 1.0 }
     }
     let uv: rec.Vec2f = sampling.sample_bilinear(u, weights)
-    return uv
+    let pdf = sampling.bilinear_pdf(uv, weights)
+    return rec.Vec2fF32Result { a: uv, b: pdf }
 }
 
 // A light hit supplies a render-space point, not its parameter coordinates.

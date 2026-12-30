@@ -952,6 +952,18 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
                      "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
                      "test_core.ll measured parameter weight")
+    # v4 reference densities and endpoint bounds for a rectangle and a warped patch.
+    lo = s.index("define internal void @test_patch_incident()")
+    hi = s.index("\n}", lo)
+    patch = s[lo:hi]
+    for single, double in (
+        ("f0x400959DEC0000000", "f0x400959DEFEB0F48A"),
+        ("f0x40139999A0000000", "f0x401399999999999A"),
+        ("f0x401DAD20C0000000", "f0x401DAD2064BD8CF4"),
+        ("f0x3EDC000000000000", "f0x3D0C000000000000"),
+    ):
+        patch = must_replace(patch, single, double, "test_core.ll patch sampling")
+    s = s[:lo] + patch + s[hi:]
     # CPU v4 measured BRDF evaluation and samples use the working precision.
     lo = s.index("define internal void @test_measured_brdf()")
     hi = s.index("\n}", lo)

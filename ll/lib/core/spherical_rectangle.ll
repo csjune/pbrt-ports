@@ -126,16 +126,23 @@ warp:
   ret i1 true
 }
 
-define dso_local %struct.Vec2f @pbrt_patch_area_uv(ptr captures(none) %data, %struct.Vec2f %u) nounwind memory(read) {
+define dso_local { %struct.Vec2f, float } @pbrt_patch_area_uv(ptr captures(none) %data, %struct.Vec2f %u) nounwind memory(read) {
 entry:
   %weights = alloca [4 x float], align 4
   %warp = call i1 @patch_weights(ptr %data, ptr %weights)
   br i1 %warp, label %sample, label %uniform
 sample:
   %uv = call %struct.Vec2f @pbrt_sample_bilinear(%struct.Vec2f %u, ptr %weights)
-  ret %struct.Vec2f %uv
+  %pdf = call float @pbrt_bilinear_pdf(%struct.Vec2f %uv, ptr %weights)
+  br label %done
 uniform:
-  ret %struct.Vec2f %u
+  br label %done
+done:
+  %coords = phi %struct.Vec2f [ %u, %uniform ], [ %uv, %sample ]
+  %density = phi float [ 1.0, %uniform ], [ %pdf, %sample ]
+  %r0 = insertvalue { %struct.Vec2f, float } poison, %struct.Vec2f %coords, 0
+  %r = insertvalue { %struct.Vec2f, float } %r0, float %density, 1
+  ret { %struct.Vec2f, float } %r
 }
 
 ; A light hit supplies a render-space point, not its parameter coordinates.

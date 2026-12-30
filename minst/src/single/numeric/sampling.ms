@@ -164,6 +164,26 @@ pub fn invert_linear_sample(x: f32, a: f32, b: f32) -> f32 {
 }
 
 pub fn bilinear_pdf(p: rec.Vec2f, w: usize) -> f32 {
+    // PBRT sums both the weighted basis and the weights left to right.
+    if p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 {
+        let w0 = mem.load_f32(w)
+        let w1 = mem.load_f32(w + 4)
+        let w2 = mem.load_f32(w + 8)
+        let w3 = mem.load_f32(w + 12)
+        let sum = ((w0 + w1) + w2) + w3
+        let mx = 1.0 as f32 - p.x
+        let my = 1.0 as f32 - p.y
+        let a = (mx * my) * w0
+        let b = (p.x * my) * w1
+        let c = (mx * p.y) * w2
+        let d = (p.x * p.y) * w3
+        let num = 4.0 as f32 * (((a + b) + c) + d)
+        let inf = mem.f32_from_bits(0x7f800000)
+        if sum > 0.0 && sum < inf && num < inf {
+            return num / sum
+        }
+    }
+    // Retain scaled sampling for degenerate or out-of-range inputs.
     let result: f32 = ffi.lml_bilinear_pdf(p, w)
     return result
 }

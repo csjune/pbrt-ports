@@ -7,6 +7,30 @@ use numeric.lanes as vec
 use std.native as mem
 use tables.storage as data
 
+// A Point3fi is reconstructed from outward-rounded bounds at each space
+// change. Its Error() is half their width, not the input radius.
+pub fn point_bounds(p: rec.Vec3f, e: rec.Vec3f) -> rec.Vec3fVec3fResult {
+    let i0: rec.Interval = float_bits.interval_from_err(p.x, e.x)
+    let i1: rec.Interval = float_bits.interval_from_err(p.y, e.y)
+    let i2: rec.Interval = float_bits.interval_from_err(p.z, e.z)
+    let r: rec.Vec3fVec3fResult = point_intervals(i0, i1, i2)
+    return r
+}
+
+pub fn point_intervals(i0: rec.Interval, i1: rec.Interval, i2: rec.Interval) -> rec.Vec3fVec3fResult {
+    let m0: f64 = (i0.lo + i0.hi) * 0.5
+    let err0: f64 = (i0.hi - i0.lo) * 0.5
+    let m1: f64 = (i1.lo + i1.hi) * 0.5
+    let err1: f64 = (i1.hi - i1.lo) * 0.5
+    let m2: f64 = (i2.lo + i2.hi) * 0.5
+    let err2: f64 = (i2.hi - i2.lo) * 0.5
+    let mid: rec.Vec3f = vec3_make(m0, m1, m2)
+    let err_value: rec.Vec3f = vec3_make(err0, err1, err2)
+    let r0: rec.Vec3fVec3fResult = rec.Vec3fVec3fResult { a: mid, b: rec.zero_vec3f() }
+    let r: rec.Vec3fVec3fResult = vec.with_vec3f_vec3f_result_1(r0, err_value)
+    return r
+}
+
 pub fn vec3_make(x: f64, y: f64, z: f64) -> rec.Vec3f {
     let r: rec.Vec3f = ffi.lml_vec3_make_f64(x, y, z)
     return r

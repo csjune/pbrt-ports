@@ -159,7 +159,7 @@ pub fn tri_point_uv(mesh: usize, tri_idx: i32, b: rec.Vec3f, out_p: usize, out_n
     if out_err != 0 {
         let s2: rec.Vec3f = linalg_shims.vec3_scale(v2, (1.0 as f32 - b0) - b1)
         let rad: rec.Vec3f = triangle_point_error(s0, s1, s2, 6)
-        let interval: rec.Vec3fVec3fResult = point_bounds(pt, rad)
+        let interval: rec.Vec3fVec3fResult = linalg_shims.point_bounds(pt, rad)
         let mid: rec.Vec3f = interval.a
         codec.write_vec3f(out_err, interval.b)
         sample_p = mid
@@ -490,7 +490,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     let p01: rec.Vec3f = linalg_shims.vec3_add(s0, s1)
     let rawPoint: rec.Vec3f = linalg_shims.vec3_add(p01, s2)
     let radius: rec.Vec3f = triangle_point_error(s0, s1, s2, 7)
-    let bounds: rec.Vec3fVec3fResult = point_bounds(rawPoint, radius)
+    let bounds: rec.Vec3fVec3fResult = linalg_shims.point_bounds(rawPoint, radius)
     let pHit: rec.Vec3f = bounds.a
     let pErr: rec.Vec3f = bounds.b
     let dp02: rec.Vec3f = linalg_shims.vec3_sub(v0, v2)
@@ -828,30 +828,6 @@ fn qi_mid(i: rec.Interval) -> f32 {
     return (i.lo + i.hi) * 0.5 as f32
 }
 
-// A Point3fi is reconstructed from outward-rounded bounds at each space
-// change. Its Error() is half their width, not the input radius.
-pub fn point_bounds(p: rec.Vec3f, e: rec.Vec3f) -> rec.Vec3fVec3fResult {
-    let i0: rec.Interval = float_bits.interval_from_err(p.x, e.x)
-    let i1: rec.Interval = float_bits.interval_from_err(p.y, e.y)
-    let i2: rec.Interval = float_bits.interval_from_err(p.z, e.z)
-    let r: rec.Vec3fVec3fResult = point_intervals(i0, i1, i2)
-    return r
-}
-
-fn point_intervals(i0: rec.Interval, i1: rec.Interval, i2: rec.Interval) -> rec.Vec3fVec3fResult {
-    let m0: f32 = qi_mid(i0)
-    let err0: f32 = (i0.hi - i0.lo) * 0.5 as f32
-    let m1: f32 = qi_mid(i1)
-    let err1: f32 = (i1.hi - i1.lo) * 0.5 as f32
-    let m2: f32 = qi_mid(i2)
-    let err2: f32 = (i2.hi - i2.lo) * 0.5 as f32
-    let mid: rec.Vec3f = linalg_shims.vec3_make(m0, m1, m2)
-    let err_value: rec.Vec3f = linalg_shims.vec3_make(err0, err1, err2)
-    let r0: rec.Vec3fVec3fResult = rec.Vec3fVec3fResult { a: mid, b: rec.zero_vec3f() }
-    let r: rec.Vec3fVec3fResult = vec.with_vec3f_vec3f_result_1(r0, err_value)
-    return r
-}
-
 // Point3fi groups the translation with z. Its error bound sums the magnitudes
 // in row order and propagates the incoming error separately.
 fn point_interval_row(row: rec.F32x4, p: rec.Vec3f, e: rec.Vec3f) -> rec.F32F32Result {
@@ -914,7 +890,7 @@ pub fn transform_hit_bounds(m: usize, p: rec.Vec3f, e: rec.Vec3f) -> rec.Vec3fVe
         oy = py
         oz = pz
     }
-    let r: rec.Vec3fVec3fResult = point_intervals(ox, oy, oz)
+    let r: rec.Vec3fVec3fResult = linalg_shims.point_intervals(ox, oy, oz)
     return r
 }
 
@@ -1525,7 +1501,7 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
                 let do_flip_i: bool = ((rev_i ^ sw_s0) & 1) != 0
                 let nn_si: rec.Vec3f = linalg_shims.vec3_neg(p_si)
                 let n_obj_i: rec.Vec3f = if do_flip_i { nn_si } else { p_si }
-                let obj_i: rec.Vec3fVec3fResult = point_bounds(p_si, pe_si)
+                let obj_i: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p_si, pe_si)
                 let render_i: rec.Vec3fVec3fResult = transform_hit_bounds(m, obj_i.a, obj_i.b)
                 let n_w0_i: rec.Vec3f = mat4_apply_normal_inline(xfp + layout.TRANSFORM_INVERSE, n_obj_i)
                 let n_w_i: rec.Vec3f = intersection.normalize_interaction_direction(n_w0_i)
@@ -1719,7 +1695,7 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
     let nn_obj: rec.Vec3f = linalg_shims.vec3_neg(n_obj0)
     let n_obj: rec.Vec3f = if do_flip { nn_obj } else { n_obj0 }
     let mi_fin: usize = xfp + layout.TRANSFORM_INVERSE
-    let object: rec.Vec3fVec3fResult = point_bounds(raw_p, raw_e)
+    let object: rec.Vec3fVec3fResult = linalg_shims.point_bounds(raw_p, raw_e)
     let render: rec.Vec3fVec3fResult = transform_hit_bounds(m, object.a, object.b)
     let n_w0: rec.Vec3f = mat4_apply_normal_inline(mi_fin, n_obj)
     let n_w: rec.Vec3f = intersection.normalize_interaction_direction(n_w0)
@@ -1838,7 +1814,7 @@ pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out
     let offset: rec.Vec3f = linalg_shims.vec3_scale(n, r)
     let p: rec.Vec3f = linalg_shims.vec3_add(center, offset)
     let rp_err: rec.Vec3f = emitter_error(p, 5)
-    let pi: rec.Vec3fVec3fResult = point_bounds(p, rp_err)
+    let pi: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p, rp_err)
     let obj: rec.Vec3f = mat4_apply_point_affine(xf + layout.TRANSFORM_INVERSE, p)
     let uv: rec.Vec2f = emitter_sphere_uv(shape, obj, r)
     let rv: i32 = mem.load_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT)
@@ -1852,15 +1828,26 @@ pub fn sphere_cone(shape: usize, ref: rec.Vec3f, u: rec.Vec2f, out_p: usize, out
 }
 
 pub fn shape_sample_emitter(shape: usize, u: rec.Vec2f, out_p: usize, out_n: usize, out_uv: usize, out_err: usize) -> i32 {
+    let scratch = mem.stack(4, 4)
+    return shape_sample_emitter_pdf(shape, u, out_p, out_n, out_uv, out_err, scratch)
+}
+
+// Preserve the supplied uniform density for quadrics. A patch instead
+// needs the parameter density and Jacobian at the same sampled UV.
+pub fn shape_sample_emitter_pdf(shape: usize, u: rec.Vec2f, out_p: usize, out_n: usize, out_uv: usize, out_err: usize, out_pdf: usize) -> i32 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let x: f32 = u.x
     let y: f32 = u.y
     let kind: i32 = mem.load_i32(shape)
     if kind == 3 {
         let data_value: usize = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
-        let patch_uv: rec.Vec2f = spherical_rectangle.patch_area_uv(data_value, u)
+        let proposal = spherical_rectangle.patch_area_uv(data_value, u)
+        let patch_uv = proposal.a
         let zaxis: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
-        shapes_ext.bilinear_fill_si(shape, -1, zaxis, 0.0 as f32, patch_uv.x, patch_uv.y, si)
+        let cross = shapes_ext.bilinear_fill_si(shape, -1, zaxis, 0.0 as f32, patch_uv.x, patch_uv.y, si)
+        let jac = linalg_shims.vec3_len(cross)
+        let density: f32 = if jac > 0.0 { proposal.b / jac } else { 0.0 }
+        mem.store_f32(out_pdf, density)
         let face: i32 = mem.load_i32(shape + layout.PBRT_SHAPE_P0)
         let ebl: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
         codec.write_vec3f(out_err, ebl)
@@ -1935,7 +1922,7 @@ pub fn shape_sample_emitter(shape: usize, u: rec.Vec2f, out_p: usize, out_n: usi
             uv = cuv
         }
     }
-    let bounds: rec.Vec3fVec3fResult = point_bounds(obj, error)
+    let bounds: rec.Vec3fVec3fResult = linalg_shims.point_bounds(obj, error)
     let render: rec.Vec3fVec3fResult = transform_hit_bounds(xf, bounds.a, bounds.b)
     let nw: rec.Vec3f = linalg_shims.xform_apply_normal(xf, no)
     let n: rec.Vec3f = linalg_shims.vec3_normalize(nw)

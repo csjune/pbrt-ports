@@ -617,12 +617,12 @@ pub fn area_measure(light: usize, p: rec.Vec3f, n: rec.Vec3f) -> f64 {
     return j
 }
 
-pub fn area_sample_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: usize, pn_a: usize, err_value: usize, out_uv: usize) -> f64 {
+pub fn sample_area_pdf(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: usize, pn_a: usize, err_value: usize, out_uv: usize) -> f64 {
     let r: rec.F64F64Result = area_position(light, meshes, u, u_tri, pt_a, pn_a, err_value, out_uv, false, false, rec.zero_vec3f(), rec.zero_vec3f())
     return r.a
 }
 
-// Return {local area measure, shape-conditioned directional PDF or zero}.
+// Return {sampled area PDF, shape-conditioned directional PDF or zero}.
 // Emitted rays and area-only estimators do not have a reference point.
 fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: usize, pn_a: usize, err_value: usize, out_uv: usize, direct: bool, incident: bool, ref_p: rec.Vec3f, ref_n: rec.Vec3f) -> rec.F64F64Result {
     let uv_a: usize = mem.stack(layout.VEC2F_SIZE, 8)
@@ -633,6 +633,9 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
     let shape: usize = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
     var tidx: i32 = 0
     var flags: usize = 0
+    let pos_pdf = mem.stack(8, 8)
+    let uniform: f64 = if tot_area > 0.0 { 1.0 as f64 / tot_area } else { 0.0 }
+    mem.store_f64(pos_pdf, uniform)
     var direction_pdf: f64 = 0.0
     if shape != 0 {
         var visit_sa_surface: bool = false
@@ -669,7 +672,7 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
             visit_sa_surface = true
         }
         if visit_sa_surface {
-            let sample_face: i32 = shapes.shape_sample_emitter(shape, u, pt_a, pn_a, uv_a, err_value)
+            let sample_face: i32 = shapes.shape_sample_emitter_pdf(shape, u, pt_a, pn_a, uv_a, err_value, pos_pdf)
             face = sample_face
             shape_pdf = 0.0
         }
@@ -738,8 +741,8 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
         let uv_out: rec.Vec2f = codec.read_vec2f(uv_a)
         codec.write_vec2f(out_uv, uv_out)
     }
-    let j: f64 = area_measure(light, pl_a, nl_a)
-    let r0: rec.F64F64Result = rec.F64F64Result { a: j, b: 0.0 }
+    let density = mem.load_f64(pos_pdf)
+    let r0: rec.F64F64Result = rec.F64F64Result { a: density, b: 0.0 }
     let r: rec.F64F64Result = vec.with_f64_f64_result_1(r0, direction_pdf)
     return r
 }
@@ -861,9 +864,9 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
         3 => {
             let ts: i32 = mem.load_i32(f9)
             let ap: rec.F64F64Result = area_position(light, meshes, u, u_tri, pt_a, pn_a, err_a, uv_a, true, incident, ref_p, ref_n)
-            let tot_area: f64 = ap.a
+            let pos_pdf: f64 = ap.a
             let dir_pdf: f64 = ap.b
-            if !(tot_area > 0.0) {
+            if !(pos_pdf > 0.0) {
                 return rec.zero_light_li_sample()
             }
             let pl_a: rec.Vec3f = codec.read_vec3f(pt_a)
@@ -886,7 +889,7 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
                 codec.write_vec3f(out_err, pe_a)
                 codec.write_vec3f(out_n, nl_a)
             }
-            let area_pdf: f64 = (1.0 as f64 / tot_area) / (abs_cl / d2_a)
+            let area_pdf: f64 = pos_pdf / (abs_cl / d2_a)
             let pdf_a: f64 = if dir_pdf > 0.0 { dir_pdf } else { area_pdf }
             if !(pdf_a > 0.0 && pdf_a < mem.f64_from_bits(0x7ff0000000000000)) {
                 return rec.zero_light_li_sample()

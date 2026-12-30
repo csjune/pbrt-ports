@@ -1225,7 +1225,7 @@ ret0:
 }
 
 declare float @pbrt_area_measure(ptr, %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
-declare float @pbrt_area_sample_position(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr captures(none), ptr captures(none)) nounwind
+declare float @pbrt_sample_area_pdf(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr captures(none), ptr captures(none)) nounwind
 
 define dso_local i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f %u1, %struct.Vec2f %u2, float %u_tri, <4 x float> %lams, ptr %out_s) nounwind {
 entry:
@@ -1439,13 +1439,12 @@ le_distant:
 le_area:
   %ts_raw = load i32, ptr %f9, align 4
   %ts_a = and i32 %ts_raw, 1
-  %tot_a = call float @pbrt_area_sample_position(ptr %light, ptr %meshes, %struct.Vec2f %u1, float %u_tri, ptr %pt_a, ptr %pn_a, ptr %out_err, ptr %uv_a)
-  %bad_a = fcmp ule float %tot_a, 0.0
+  %ppos_a = call float @pbrt_sample_area_pdf(ptr %light, ptr %meshes, %struct.Vec2f %u1, float %u_tri, ptr %pt_a, ptr %pn_a, ptr %out_err, ptr %uv_a)
+  %bad_a = fcmp ule float %ppos_a, 0.0
   br i1 %bad_a, label %fail, label %la_pick
 la_pick:
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
   %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
-  %ppos_a = fdiv float 1.0, %tot_a
   %is_ts = icmp ne i32 %ts_a, 0
   br i1 %is_ts, label %la_twoside, label %la_oneside
 la_oneside:

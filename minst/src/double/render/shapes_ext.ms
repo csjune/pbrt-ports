@@ -413,7 +413,7 @@ fn blp_combine(du: rec.Vec3f, a: f64, dv: rec.Vec3f, b: f64) -> rec.Vec3f {
 }
 
 // Deferred SurfaceInteraction materialization for a winning BilinearPatch hit (runs AT MOST ONCE per ray.)
-pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f64, u: f64, v: f64, out_si: usize) {
+pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f64, u: f64, v: f64, out_si: usize) -> rec.Vec3f {
     let d: usize = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
     let f4: usize = d + layout.BILINEAR_PATCH_DATA_N00
     let f5: usize = d + layout.BILINEAR_PATCH_DATA_N01
@@ -596,8 +596,9 @@ pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f64, u: f
     let pe: rec.Vec3f = linalg_shims.vec3_scale(sum2, g6)
     let wo0: rec.Vec3f = linalg_shims.vec3_neg(rd)
     let wo: rec.Vec3f = linalg_shims.shading_normalize(wo0)
-    codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, p_hit)
-    codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_ERROR, pe)
+    let bounds: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p_hit, pe)
+    codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, bounds.a)
+    codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_ERROR, bounds.b)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_WO, wo)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_NORMAL, n)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_SHADING_NORMAL, ns)
@@ -615,6 +616,8 @@ pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f64, u: f
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_OUTSIDE, out_med)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DNDU, dnds)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DNDV, dndt)
+    // Use the original parametric derivatives for area sampling.
+    return patch_n
 }
 
 pub fn bilinear_intersect_p(shape: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64) -> i32 {

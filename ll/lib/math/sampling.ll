@@ -306,6 +306,54 @@ declare float @lml_bilinear_pdf(%struct.Vec2f, ptr) nounwind
 
 define dso_local float @pbrt_bilinear_pdf(%struct.Vec2f %p, ptr captures(none) %w) nounwind memory(read) alwaysinline {
 entry:
+  ; Match PBRT's left-to-right sums for finite patch weights. Keep the
+  ; scaled implementation for degenerate or out-of-range inputs.
+  %x = extractvalue %struct.Vec2f %p, 0
+  %y = extractvalue %struct.Vec2f %p, 1
+  %xlo = fcmp oge float %x, 0.0
+  %xhi = fcmp ole float %x, 1.0
+  %ylo = fcmp oge float %y, 0.0
+  %yhi = fcmp ole float %y, 1.0
+  %xok = and i1 %xlo, %xhi
+  %yok = and i1 %ylo, %yhi
+  %inside = and i1 %xok, %yok
+  br i1 %inside, label %density, label %fallback
+
+density:
+  %p1 = getelementptr float, ptr %w, i64 1
+  %p2 = getelementptr float, ptr %w, i64 2
+  %p3 = getelementptr float, ptr %w, i64 3
+  %w0 = load float, ptr %w, align 4
+  %w1 = load float, ptr %p1, align 4
+  %w2 = load float, ptr %p2, align 4
+  %w3 = load float, ptr %p3, align 4
+  %w01 = fadd float %w0, %w1
+  %w012 = fadd float %w01, %w2
+  %sum = fadd float %w012, %w3
+  %mx = fsub float 1.0, %x
+  %my = fsub float 1.0, %y
+  %b0 = fmul float %mx, %my
+  %b1 = fmul float %x, %my
+  %b2 = fmul float %mx, %y
+  %b3 = fmul float %x, %y
+  %a0 = fmul float %b0, %w0
+  %a1 = fmul float %b1, %w1
+  %a2 = fmul float %b2, %w2
+  %a3 = fmul float %b3, %w3
+  %a01 = fadd float %a0, %a1
+  %a012 = fadd float %a01, %a2
+  %a = fadd float %a012, %a3
+  %num = fmul float 4.0, %a
+  %pos = fcmp ogt float %sum, 0.0
+  %finite = fcmp olt float %sum, 0x7FF0000000000000
+  %ok = and i1 %pos, %finite
+  %numok = fcmp olt float %num, 0x7FF0000000000000
+  %valid = and i1 %ok, %numok
+  br i1 %valid, label %done, label %fallback
+done:
+  %pdf = fdiv float %num, %sum
+  ret float %pdf
+fallback:
   %result = call float @lml_bilinear_pdf(%struct.Vec2f %p, ptr %w)
   ret float %result
 }

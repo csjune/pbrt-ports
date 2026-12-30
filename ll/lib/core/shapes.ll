@@ -2452,7 +2452,7 @@ miss:
 
 ; Area emitters use the intersection geometry. Quadrics sample uniformly in
 ; object area (azimuth and z or squared radius); warped patches use a bilinear area proposal.
-declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
+declare %struct.Vec3f @pbrt_bilinear_surface(ptr, i32, %struct.Vec3f, float, float, float, ptr)
 
 declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f) nounwind memory(none)
 declare %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f) nounwind memory(none)
@@ -2601,10 +2601,19 @@ done:
   ret float %pdf
 }
 
-declare %struct.Vec2f @pbrt_patch_area_uv(ptr captures(none), %struct.Vec2f) nounwind memory(read)
+declare { %struct.Vec2f, float } @pbrt_patch_area_uv(ptr captures(none), %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_patch_area_measure(ptr captures(none), %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
 
 define dso_local i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr %out_uv, ptr %out_err) nounwind {
+entry:
+  %pdf = alloca float, align 4
+  %face = call i32 @pbrt_shape_sample_emitter_pdf(ptr %shape, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr %out_uv, ptr %out_err, ptr %pdf)
+  ret i32 %face
+}
+
+; The caller supplies the uniform area density. Patches override it with
+; the UV proposal divided by the Jacobian at the actual sampled UV.
+define dso_local i32 @pbrt_shape_sample_emitter_pdf(ptr %shape, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr %out_uv, ptr %out_err, ptr %out_pdf) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %x = extractvalue %struct.Vec2f %u, 0
@@ -2615,12 +2624,20 @@ entry:
 bilinear:
   %patch_data = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
   %data = load ptr, ptr %patch_data, align 8
-  %patch_uv = call %struct.Vec2f @pbrt_patch_area_uv(ptr %data, %struct.Vec2f %u)
+  %proposal = call { %struct.Vec2f, float } @pbrt_patch_area_uv(ptr %data, %struct.Vec2f %u)
+  %patch_uv = extractvalue { %struct.Vec2f, float } %proposal, 0
+  %param_pdf = extractvalue { %struct.Vec2f, float } %proposal, 1
   %pu = extractvalue %struct.Vec2f %patch_uv, 0
   %pv = extractvalue %struct.Vec2f %patch_uv, 1
   ; Use the hit routine's UV interpolation and orientation, including custom ST.
   %zaxis = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
-  call void @pbrt_bilinear_fill_si(ptr %shape, i32 -1, %struct.Vec3f %zaxis, float 0.0, float %pu, float %pv, ptr %si)
+  %cross = call %struct.Vec3f @pbrt_bilinear_surface(ptr %shape, i32 -1, %struct.Vec3f %zaxis, float 0.0, float %pu, float %pv, ptr %si)
+  %jac = call float @pbrt_vec3_len(%struct.Vec3f %cross)
+  %positive = fcmp ogt float %jac, 0.0
+  %den = select i1 %positive, float %jac, float 1.0
+  %area_pdf = fdiv float %param_pdf, %den
+  %density = select i1 %positive, float %area_pdf, float 0.0
+  store float %density, ptr %out_pdf, align 4
   %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %stp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %fp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2

@@ -2803,6 +2803,19 @@ fn check_patch(light: usize, height: f64, ns: rec.Vec3f, x: f64, z: f64, forward
     check_abs_error(rev, reverse, tol)
 }
 
+// Reference densities and endpoint bounds from v4. The rectangle samples
+// solid angle, while the warped patch applies the local area Jacobian.
+fn check_patch_density(light: usize, p: rec.Vec3f, x: f64, y: f64, want: f64, error_y: f64) {
+    let err_value = mem.stack(layout.VEC3F_SIZE, 8)
+    let nl = mem.stack(layout.VEC3F_SIZE, 8)
+    let ns = linalg_shims.vec3_normalize(rec.Vec3f { x: 0.0, y: 2.0, z: -1.0 })
+    let u = rec.Vec2f { x: x / 257.0, y: y / 257.0 }
+    let s = lights.bdpt_sample_li(light, 0, p, ns, u, 0.625, rec.F64x4 { x: 460.0, y: 510.0, z: 550.0, w: 610.0 }, nl, err_value)
+    let pe = codec.read_vec3f(err_value)
+    c_check(s.pdf == want)
+    c_check(pe.y == error_y)
+}
+
 fn test_patch_incident() {
     let patch: usize = mem.stack(layout.BILINEAR_PATCH_DATA_SIZE, 8)
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
@@ -2828,6 +2841,9 @@ fn test_patch_incident() {
     check_patch(light, 1.0, ny, -1.2939382791519165, 0.2717874050140381, 2.6080737113952637, 2.6080734729766846)
     check_patch(light, 1.0, nx, -1.4418288469314575, 0.2785773277282715, 3.236433506011963, 3.236433744430542)
     check_patch(light, -500.0, ny, -1.4375, 0.5, 42338.078125, 42338.078125)
+    check_patch_density(light, rec.Vec3f { x: -2.375, y: 0.0, z: -0.75 }, 178.5, 241.5, 3.168882360244031, 0.0)
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P11, rec.Vec3f { x: 1.0, y: 4.9, z: 1.0 })
+    check_patch_density(light, rec.Vec3f { x: -3.875, y: 0.0, z: -0.625 }, 73.5, 236.5, 7.419068883961916, 1.2434497875801753e-14)
     c_end()
 }
 

@@ -590,11 +590,10 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
         3 => {
             let ts_raw: i32 = mem.load_i32(f9)
             let ts_a: i32 = ts_raw & 1
-            let tot_a: f32 = lights.area_sample_position(light, meshes, u1, u_tri, pt_a, pn_a, out_err, uv_a)
-            if tot_a > 0.0 as f32 {
+            let ppos_a: f32 = lights.sample_area_pdf(light, meshes, u1, u_tri, pt_a, pn_a, out_err, uv_a)
+            if ppos_a > 0.0 as f32 {
                 let pl_a: rec.Vec3f = codec.read_vec3f(pt_a)
                 let nl_a: rec.Vec3f = codec.read_vec3f(pn_a)
-                let ppos_a: f32 = 1.0 as f32 / tot_a
                 var wl_a: rec.Vec3f = rec.zero_vec3f()
                 var pdir_a: f32 = 0.0
                 if ts_a != 0 {

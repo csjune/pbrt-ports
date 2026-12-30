@@ -712,6 +712,9 @@ i32 pbrt_mat_add_mix(PbrtMaterialStore *s, i32 mat0, i32 mat1, i32 amount_tex) {
     PbrtMaterial m = pbrt_mat_default(PBRT_MAT_MIX);
     m.mix.mat_id[0] = mat0;
     m.mix.mat_id[1] = mat1;
+    // Hand-built materials have no names. The parser supplies name keys.
+    m.mix.keys[0] = (u64)mat0;
+    m.mix.keys[1] = (u64)mat1;
     m.mix.amount_tex = amount_tex;
     return pbrt_mat_store_add(s, m);
 }
@@ -720,13 +723,12 @@ i32 pbrt_mat_add_mix(PbrtMaterialStore *s, i32 mat0, i32 mat1, i32 amount_tex) {
  * Mix Resolution, Bump/Normal, BSDF, BSSRDF & GBuffer AOV Albedo
  * ============================================================================ */
 
-Float pbrt_material_mix_hash(Vec3f p, Vec3f wo, i32 mat0, i32 mat1) {
-    /* Six Floats and two 64-bit material identities, in that order. Use
-       stable handles in place of process-specific tagged addresses. */
+Float pbrt_material_mix_hash(Vec3f p, Vec3f wo, u64 key0, u64 key1) {
+    /* HashFloat uses the Float components followed by two ordered 64-bit keys. */
     struct {
         Vec3f p, wo;
         u64 m0, m1;
-    } key = {p, wo, (u64)mat0, (u64)mat1};
+    } key = {p, wo, key0, key1};
     _Static_assert(sizeof(key) == 6 * sizeof(Float) + 2 * sizeof(u64),
                    "mix hash must not include padding");
     u64 h = pbrt_murmur_hash64a(&key, sizeof(key), 0);
@@ -767,7 +769,7 @@ i32 pbrt_material_resolve_mix(const PbrtMaterialStore *store,
             Float u = use_hash
                     ? pbrt_material_mix_hash(si ? si->p : vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
                                              si ? si->wo : vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)),
-                                             m->mix.mat_id[0], m->mix.mat_id[1])
+                                             m->mix.keys[0], m->mix.keys[1])
                     : u_cur;
             if (amt < u) {
                 cur = m->mix.mat_id[0];

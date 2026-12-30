@@ -397,6 +397,21 @@ inline fn imgRemapCoords(px: *i32, py: *i32, w: i32, h: i32, wrap: ImgWrapMode) 
     }
 }
 
+// Keep U8 samples encoded up to the point of use. In FP64 the decoded
+// sRGB table and linear values cannot be stored in float pixels losslessly.
+inline fn lightImageChannel(img: *const Image, pixel: usize, c: usize) Float {
+    const nc: usize = @intCast(img.n_channels);
+    const idx = pixel * nc + c;
+    if (img.pixels_f32) |pix| return pix[idx];
+    const pixels = img.pixels_u8 orelse return 0;
+    const value = pixels[idx];
+    if (img.u8_encoding == .linear or (img.alpha_linear and c + 1 == nc))
+        return @as(Float, @floatFromInt(value)) / 255.0;
+    if (img.u8_encoding == .gamma and img.u8_gamma > 0)
+        return m.cfPow(@as(Float, @floatFromInt(value)) / 255.0, img.u8_gamma);
+    return spec.srgb8ToLinear(value);
+}
+
 inline fn imgGetChannel(img: *const Image, x_in: i32, y_in: i32, c_in: i32, wrap: ImgWrapMode) Float {
     if (img.width <= 0 or img.height <= 0 or img.n_channels <= 0) return 0.0;
     var c = c_in;
@@ -405,15 +420,8 @@ inline fn imgGetChannel(img: *const Image, x_in: i32, y_in: i32, c_in: i32, wrap
     var x = x_in;
     var y = y_in;
     imgRemapCoords(&x, &y, img.width, img.height, wrap);
-    const idx: usize = (@as(usize, @intCast(y)) * @as(usize, @intCast(img.width)) + @as(usize, @intCast(x))) *
-        @as(usize, @intCast(img.n_channels)) + @as(usize, @intCast(c));
-    if (img.pixels_f32) |pf| {
-        return @floatCast(pf[idx]);
-    }
-    if (img.pixels_u8) |pu| {
-        return spec.srgbToLinear(@as(Float, @floatFromInt(pu[idx])) * (1.0 / 255.0));
-    }
-    return 0.0;
+    const pixel = @as(usize, @intCast(y)) * @as(usize, @intCast(img.width)) + @as(usize, @intCast(x));
+    return lightImageChannel(img, pixel, @intCast(c));
 }
 
 fn imgLookupNearestRgb(img: *const Image, uv: Vec2, wrap: ImgWrapMode) Vec3 {
@@ -459,9 +467,84 @@ fn imgBilerpRgb(img: *const Image, uv: Vec2, wrap: ImgWrapMode) Vec3 {
         const v1 = imgGetChannel(img, xi + 1, yi, ch, wrap);
         const v2 = imgGetChannel(img, xi, yi + 1, ch, wrap);
         const v3 = imgGetChannel(img, xi + 1, yi + 1, ch, wrap);
-        out[c] = m.cfFma(w11, v3, m.cfFma(w01, v2, m.cfFma(w00, v0, w10 * v1)));
+        out[c] = w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
     }
     return Vec3.init(out[0], out[1], out[2]);
+}
+
+pub fn lightImageAverage(img: *const Image, pixel: usize) Float {
+    const r = lightImageChannel(img, pixel, 0);
+    if (img.n_channels < 3) return r;
+    return (r + lightImageChannel(img, pixel, 1) + lightImageChannel(img, pixel, 2)) / 3.0;
+}
+
+pub fn lightImageMeanLuminance(img: *const Image, cs: *const RGBColorSpace) Float {
+    const n = @as(usize, @intCast(img.width)) * @as(usize, @intCast(img.height));
+    var sum: Float = 0;
+    // Accumulate one channel at a time, in Image::GetChannel order.
+    for (0..n) |p| {
+        if (img.n_channels < 3) {
+            sum += lightImageChannel(img, p, 0);
+        } else {
+            for (0..3) |c| sum += lightImageChannel(img, p, c) * cs.xyz_from_rgb.m[1][c];
+        }
+    }
+    return if (n == 0) 0 else sum / @as(Float, @floatFromInt(n));
+}
+
+pub fn lightImageIlluminance(img: *const Image, cs: *const RGBColorSpace) Float {
+    if (img.width <= 0 or img.height <= 0) return 0;
+    const w: usize = @intCast(img.width);
+    const h: usize = @intCast(img.height);
+    var sum: f64 = 0;
+    for (0..h) |y| {
+        const v = (@as(f32, @floatFromInt(y)) + 0.5) / @as(Float, @floatFromInt(h));
+        for (0..w) |x| {
+            const u = (@as(f32, @floatFromInt(x)) + 0.5) / @as(Float, @floatFromInt(w));
+            const z = vm.equalAreaSquareToSphere(Vec2.init(u, v)).z;
+            if (z <= 0) continue;
+            const p = y * w + x;
+            if (img.n_channels < 3) {
+                sum += @as(f64, lightImageChannel(img, p, 0)) * z;
+            } else {
+                for (0..3) |c| sum += @as(f64, lightImageChannel(img, p, c)) * cs.xyz_from_rgb.m[1][c] * z;
+            }
+        }
+    }
+    return @floatCast(sum * (4 * types.pi / (@as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(h)))));
+}
+
+pub fn lightGoniometricImage(allocator: std.mem.Allocator, src: *const Image, sum_y: *Float) Error!Image {
+    // Store the RGB average in the source format before computing power.
+    if (src.width <= 0 or src.height <= 0 or src.n_channels <= 0) return error.InvalidImage;
+    const n = @as(usize, @intCast(src.width)) * @as(usize, @intCast(src.height));
+    const bytes = src.pixels_u8 != null and src.pixels_f32 == null;
+    var dst = Image{
+        .width = src.width,
+        .height = src.height,
+        .n_channels = 1,
+        .fmt = if (bytes) .u8 else src.fmt,
+        .colorspace = src.colorspace,
+        .u8_encoding = src.u8_encoding,
+        .u8_gamma = src.u8_gamma,
+    };
+    if (bytes) dst.pixels_u8 = try allocator.alloc(u8, n) else dst.pixels_f32 = try allocator.alloc(f32, n);
+    sum_y.* = 0;
+    for (0..n) |p| {
+        var y = lightImageAverage(src, p);
+        if (dst.pixels_f32) |pix| {
+            pix[p] = if (src.fmt == .half) types.halfToF32(types.f32ToHalf(@floatCast(y))) else @floatCast(y);
+        } else if (src.n_channels < 3) {
+            dst.pixels_u8.?[p] = src.pixels_u8.?[p * @as(usize, @intCast(src.n_channels))];
+        } else if (src.u8_encoding == .linear or src.u8_encoding == .gamma) {
+            if (src.u8_encoding == .gamma and src.u8_gamma > 0) y = m.cfPow(y, 1.0 / @as(Float, src.u8_gamma));
+            dst.pixels_u8.?[p] = @intFromFloat(types.fclamp(255 * y + 0.5, 0, 255));
+        } else {
+            dst.pixels_u8.?[p] = spec.linearToSrgb8(y);
+        }
+        sum_y.* += lightImageChannel(&dst, p, 0);
+    }
+    return dst;
 }
 
 inline fn imgPixelAvg(img: *const Image, x: i32, y: i32) Float {
@@ -2043,7 +2126,7 @@ pub const PointLight = struct {
         const d2 = d.lenSq();
         if (d2 == 0.0) return out;
         out.wi = d.div(m.cfSqrt(d2));
-        out.L = spec.specSplat(self.scale / d2) * self.I.sampleTabulated(swl);
+        out.L = spec.specSplat(self.scale) * self.I.sampleTabulated(swl) / spec.specSplat(d2);
         out.pdf = 1.0;
         out.p_light = p;
         out.valid = true;
@@ -2297,12 +2380,40 @@ pub const ProjectionLight = struct {
     scale: Float = 1.0,
     medium_id: i32 = -1,
     fov: Float = 90.0,
-    hither: Float = 1e-3,
+    hither: Float = @as(f32, 1e-3),
     area: Float = 0.0,
     screen_bounds: Bounds2 = Bounds2.empty(),
     screen_from_light: Transform = Transform.identity(),
     light_from_screen: Transform = Transform.identity(),
     distrib: PiecewiseConstant2D = .{},
+
+    inline fn jacobian(sb: Bounds2, lfs: *const Transform, x: usize, y: usize, w: usize, h: usize) Float {
+        // The reference forms these raster fractions in float, even in FP64.
+        const ps = sb.lerp(Vec2.init(
+            (@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(w)),
+            (@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(h)),
+        ));
+        const wl = lfs.applyPoint(Vec3.init(ps.x, ps.y, 0)).norm();
+        return wl.z * wl.z * wl.z;
+    }
+
+    pub fn power(self: *const ProjectionLight) Float {
+        const w: usize = @intCast(self.image.width);
+        const h: usize = @intCast(self.image.height);
+        var sum: Float = 0;
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const p = y * w + x;
+                const dwdA = jacobian(self.screen_bounds, &self.light_from_screen, x, y, w, h);
+                if (self.image.n_channels < 3) {
+                    sum += lightImageChannel(&self.image, p, 0) * dwdA;
+                } else {
+                    for (0..3) |c| sum += lightImageChannel(&self.image, p, c) * self.image_cs.xyz_from_rgb.m[1][c] * dwdA;
+                }
+            }
+        }
+        return self.area * sum / @as(Float, @floatFromInt(w * h));
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -2318,32 +2429,24 @@ pub const ProjectionLight = struct {
             return error.InvalidImage;
         }
         const image_cs = cs orelse spec.getColorSpace(.srgb);
-        const hither: Float = 1e-3;
+        const hither: Float = @as(f32, 1e-3);
         const aspect: Float = @as(Float, @floatFromInt(image.width)) / @as(Float, @floatFromInt(image.height));
         const screen_bounds: Bounds2 = if (aspect > 1.0)
             .{ .pmin = Vec2.init(-aspect, -1.0), .pmax = Vec2.init(aspect, 1.0) }
         else
             .{ .pmin = Vec2.init(-1.0, -1.0 / aspect), .pmax = Vec2.init(1.0, 1.0 / aspect) };
-        const screen_from_light = Transform.perspective(fov_deg, hither, 1e30);
+        const screen_from_light = Transform.perspective(fov_deg, hither, @as(f32, 1e30));
         const light_from_screen = screen_from_light.invert();
         const opposite = m.cfTan(vm.radians(fov_deg) * 0.5);
-        const proj_area = 4.0 * opposite * opposite * (if (aspect > 1.0) aspect else (1.0 / aspect));
+        const proj_area = 4.0 * (opposite * opposite) * (if (aspect > 1.0) aspect else (1.0 / aspect));
 
         const w: usize = @intCast(image.width);
         const h: usize = @intCast(image.height);
         const d = try allocator.alloc(Float, w * h);
         defer allocator.free(d);
-        const wf: Float = @floatFromInt(image.width);
-        const hf: Float = @floatFromInt(image.height);
         for (0..h) |y| {
             for (0..w) |x| {
-                const ps = screen_bounds.lerp(Vec2.init(
-                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
-                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
-                ));
-                const wl = light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
-                const ct = types.fmax(0.0, wl.z);
-                const dwdA = ct * ct * ct;
+                const dwdA = jacobian(screen_bounds, &light_from_screen, x, y, w, h);
                 d[y * w + x] = imgPixelAvg(&image, @intCast(x), @intCast(y)) * dwdA;
             }
         }
@@ -2414,7 +2517,7 @@ pub const ProjectionLight = struct {
         const w = self.light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
         const ct = w.z;
         if (!(ct > 0.0)) return out;
-        const pdf_dir = pdf_val * self.screen_bounds.area() / (self.area * ct * ct * ct);
+        const pdf_dir = pdf_val * self.screen_bounds.area() / (self.area * (ct * ct * ct));
         const uv = self.screen_bounds.offset(ps);
         const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .clamp), Vec3.splat(0.0));
         var r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), w, time, self.medium_id));
@@ -2438,7 +2541,7 @@ pub const ProjectionLight = struct {
             {
                 const ct = wl.z;
                 pdir = self.distrib.pdf(Vec2.init(ps.x, ps.y)) *
-                    self.screen_bounds.area() / (self.area * ct * ct * ct);
+                    self.screen_bounds.area() / (self.area * (ct * ct * ct));
             }
         }
         return .{ .pdf_pos = 0.0, .pdf_dir = pdir };
@@ -2447,20 +2550,12 @@ pub const ProjectionLight = struct {
     pub fn phi(self: *const ProjectionLight, swl: *const SampledWavelengths) SampledSpectrum {
         const w = self.image.width;
         const h = self.image.height;
-        const wf: Float = @floatFromInt(w);
-        const hf: Float = @floatFromInt(h);
         var sum = spec.specZero();
         var y: i32 = 0;
         while (y < h) : (y += 1) {
             var x: i32 = 0;
             while (x < w) : (x += 1) {
-                const ps = self.screen_bounds.lerp(Vec2.init(
-                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
-                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
-                ));
-                const wl = self.light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
-                const ct = types.fmax(0.0, wl.z);
-                const dwdA = ct * ct * ct;
+                const dwdA = jacobian(self.screen_bounds, &self.light_from_screen, @intCast(x), @intCast(y), @intCast(w), @intCast(h));
                 const rgb = Vec3.init(
                     types.fmax(0.0, imgGetChannel(&self.image, x, y, 0, .clamp)),
                     types.fmax(0.0, imgGetChannel(&self.image, x, y, 1, .clamp)),
@@ -2561,7 +2656,7 @@ pub const GoniometricLight = struct {
     pub fn evalI(self: *const GoniometricLight, w: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
         const uv = vm.equalAreaSphereToSquare(w);
         const v = types.fmax(0.0, imgLookupNearestCh0(&self.image, uv, .octahedral));
-        return spec.specSplat(self.scale * v) * self.I.sampleTabulated(swl);
+        return spec.specSplat(self.scale) * self.I.sampleTabulated(swl) * spec.specSplat(v);
     }
 
     pub fn sampleLi(self: *const GoniometricLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
@@ -2960,26 +3055,23 @@ pub const PortalImageInfiniteLight = struct {
         const l = c.light;
         const eq = c.eq_img;
         const w: usize = @intCast(c.w);
-        const inv_w = 1.0 / @as(Float, @floatFromInt(c.w));
-        const inv_h = 1.0 / @as(Float, @floatFromInt(c.h));
+        const wf: f32 = @floatFromInt(c.w);
+        const hf: f32 = @floatFromInt(c.h);
         const dst = l.image.pixels_f32.?;
 
         for (y0..y1) |y| {
-            const v = (@as(Float, @floatFromInt(y)) + 0.5) * inv_h;
+            const v = (@as(f32, @floatFromInt(y)) + 0.5) / hf;
             for (0..w) |x| {
-                const u = (@as(Float, @floatFromInt(x)) + 0.5) * inv_w;
+                const u = (@as(f32, @floatFromInt(x)) + 0.5) / wf;
                 const rd = l.renderFromImage(Vec2.init(u, v));
                 const wl = l.render_from_light.applyInvVec(rd.w).norm();
                 const uv_eq = vm.equalAreaSphereToSquare(wl);
                 const rgb = imgBilerpRgb(eq, uv_eq, .octahedral);
-                const r = types.fmax(0.0, rgb.x);
-                const g = types.fmax(0.0, rgb.y);
-                const b = types.fmax(0.0, rgb.z);
                 const p_idx = y * w + x;
-                dst[p_idx * 3 + 0] = @floatCast(r);
-                dst[p_idx * 3 + 1] = @floatCast(g);
-                dst[p_idx * 3 + 2] = @floatCast(b);
-                c.dist_vals[p_idx] = (r + g + b) * (1.0 / 3.0) * rd.duv_dw;
+                dst[p_idx * 3 + 0] = @floatCast(rgb.x);
+                dst[p_idx * 3 + 1] = @floatCast(rgb.y);
+                dst[p_idx * 3 + 2] = @floatCast(rgb.z);
+                c.dist_vals[p_idx] = lightImageAverage(&l.image, p_idx) * rd.duv_dw;
             }
         }
     }
@@ -3069,18 +3161,16 @@ pub const PortalImageInfiniteLight = struct {
         const beta = m.cfAtan2(w.y, w.z);
         return .{
             .uv = Vec2.init(
-                types.fclamp((alpha + types.pi_over_2) * types.inv_pi, 0.0, 1.0),
-                types.fclamp((beta + types.pi_over_2) * types.inv_pi, 0.0, 1.0),
+                types.fclamp((alpha + types.pi_over_2) / types.pi, 0.0, 1.0),
+                types.fclamp((beta + types.pi_over_2) / types.pi, 0.0, 1.0),
             ),
             .duv_dw = duv_dw,
         };
     }
 
     pub fn renderFromImage(self: *const PortalImageInfiniteLight, uv: Vec2) PortalRenderDir {
-        const u = types.fclamp(uv.x, 1e-6, 1.0 - 1e-6);
-        const v = types.fclamp(uv.y, 1e-6, 1.0 - 1e-6);
-        const alpha = -types.pi_over_2 + u * types.pi;
-        const beta = -types.pi_over_2 + v * types.pi;
+        const alpha = -types.pi_over_2 + uv.x * types.pi;
+        const beta = -types.pi_over_2 + uv.y * types.pi;
         const x = m.cfTan(alpha);
         const y = m.cfTan(beta);
         const w = Vec3.init(x, y, 1.0).norm();
@@ -3196,16 +3286,16 @@ pub const PortalImageInfiniteLight = struct {
     pub fn phi(self: *const PortalImageInfiniteLight, swl: *const SampledWavelengths) SampledSpectrum {
         const w = self.image.width;
         const h = self.image.height;
-        const wf: Float = @floatFromInt(w);
-        const hf: Float = @floatFromInt(h);
+        const wf: f32 = @floatFromInt(w);
+        const hf: f32 = @floatFromInt(h);
         var sum = spec.specZero();
         var y: i32 = 0;
         while (y < h) : (y += 1) {
             var x: i32 = 0;
             while (x < w) : (x += 1) {
                 const st = Vec2.init(
-                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
-                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
+                    (@as(f32, @floatFromInt(x)) + 0.5) / wf,
+                    (@as(f32, @floatFromInt(y)) + 0.5) / hf,
                 );
                 const rd = self.renderFromImage(st);
                 if (!(rd.duv_dw > 0.0)) continue;
@@ -5079,4 +5169,108 @@ test "infinite light endpoint rounds the displacement before addition" {
     const wi = Vec3.init(0.5 + e, 0, 0);
     const point = infiniteLightPoint(Vec3.init(-0.25, 0, 0), wi, (0.5 - e) / 2);
     try std.testing.expectEqual(@as(Float, 0), point.x);
+}
+
+test "image light normalization uses renderer-precision channels and the stored Y map" {
+    const t = std.testing;
+    // Same two-sided sphere and 13 x 7 sRGB map as the v4 power fixture.
+    var pixels: [13 * 7 * 3]u8 = undefined;
+    for (0..7) |y| {
+        for (0..13) |x| {
+            for (0..3) |c| {
+                pixels[3 * (13 * y + x) + c] =
+                    @intCast(10 + (13 + 53 * x + 87 * y + 43 * c + 19 * y * x + 17 * y * c + 29 * x * c) % 244);
+            }
+        }
+    }
+    const im = Image{
+        .width = 13,
+        .height = 7,
+        .n_channels = 3,
+        .fmt = .u8,
+        .u8_encoding = .srgb,
+        .pixels_u8 = &pixels,
+    };
+    const cs = spec.getColorSpace(.srgb);
+    const ill = SpecParam.named(cs.illuminant_id);
+    const r: Float = 0.7;
+    const area = 2 * types.pi * r * (r + r);
+    const ke = lightImageMeanLuminance(&im, cs) * (2 * area * types.pi);
+    const scale = (1 / ill.toPhotometric()) * (23 / ke);
+    var proj = try ProjectionLight.init(t.allocator, Transform.identity(), im, false, cs, 1, 63, -1);
+    defer proj.deinit(t.allocator);
+    var sum_y: Float = 0;
+    var map = try lightGoniometricImage(t.allocator, &im, &sum_y);
+    defer map.deinit(t.allocator);
+    try t.expect(map.n_channels == 1 and map.pixels_u8 != null and map.pixels_f32 == null);
+    try t.expectEqual(@as(Float, if (Float == f64) 0.018753395283143345 else 0.018753424286842346), scale);
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.ed80ccd9b9612p-2 else 0x1.ed80aep-2), proj.power());
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.cdd3dc82dbf66p-1 else 0x1.cdd3cap-1), lightImageIlluminance(&im, cs));
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.b555782ddd34cp+4 else 0x1.b5557ap+4), sum_y);
+
+    // Round r*r before the subtraction in the equal-area pixel map.
+    const p = Vec2.init(@as(f32, @bitCast(@as(u32, 0x3b808000))), @as(f32, @bitCast(@as(u32, 0x3f101000))));
+    try t.expectEqual(@as(Float, if (Float == f64) -0x1.c587a3ep-3 else -0x1.c587ap-3), vm.equalAreaSquareToSphere(p).z);
+}
+
+test "byte image lights preserve the spectrum through direct and compensated sampling" {
+    const t = std.testing;
+    // Reference RGBIlluminantSpectrum samples for linear and sRGB bytes.
+    const expected: [2][4]Float = if (Float == f64) .{
+        .{ 0x1.3f0e918d3ea94p-1, 0x1.7c01cd199f353p-3, 0x1.9b56f675ffb8dp-6, 0x1.567245712ea20p-8 },
+        .{ 0x1.1415d3b072bfap-2, 0x1.9aa29bbdfc008p-5, 0x1.eab905295fe41p-8, 0x1.dd4b5cd441489p-10 },
+    } else .{
+        .{ 0x1.3f0ea4p-1, 0x1.7c01f8p-3, 0x1.9b56f6p-6, 0x1.56721cp-8 },
+        .{ 0x1.1415d4p-2, 0x1.9aa296p-5, 0x1.eab8f6p-8, 0x1.dd4b9p-10 },
+    };
+    var pixels = [_]u8{ 17, 98, 143 };
+    const swl = spec.sampleUniformWavelengths(0.25, spec.lambda_min, spec.lambda_max);
+    const scale: Float = @as(f32, 1.357);
+    for ([_]codec.ImgEncoding{ .linear, .srgb }, expected) |enc, values| {
+        const img = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .u8, .u8_encoding = enc, .pixels_u8 = &pixels };
+        var light = try Light.initImageInfinite(t.allocator, Transform.identity(), img, false, null, scale);
+        defer light.deinit(t.allocator);
+        light.preprocess(Bounds3.init(Vec3.init(-1, 0, 0), Vec3.init(1, 0, 0)));
+        const ctx = LightSampleContext.point(Vec3.zero(), 0);
+        const uv = Vec2.init(0.23, 0.35);
+        const le = light.sampleLe(uv, Vec2.init(0.5, 0.5), &swl, 0, null, null);
+        const phi = light.phi(&swl);
+        try t.expect(le.valid);
+        inline for (values, 0..) |v, k| {
+            try t.expectEqual(scale * v, le.L[k]);
+            try t.expectEqual(4 * types.pi * types.pi * scale * v, phi[k]);
+        }
+        for ([_]bool{ false, true }) |comp| {
+            const li = light.sampleLi(ctx, uv, &swl, comp, null, null);
+            try t.expect(li.valid);
+            try t.expectEqual(types.inv_4pi, li.pdf);
+            inline for (values, 0..) |v, k| try t.expectEqual(scale * v, li.L[k]);
+        }
+    }
+}
+
+test "point sources scale intensity before inverse-square falloff" {
+    const t = std.testing;
+    var value = [_]f32{0.713};
+    const map = Image{ .width = 1, .height = 1, .n_channels = 1, .fmt = .float, .pixels_f32 = &value };
+    const intensity: Float = @as(f32, 1.237);
+    const scale: Float = @as(f32, 1.357);
+    const swl = spec.sampleUniformWavelengths(0.25, spec.lambda_min, spec.lambda_max);
+    var lights = [_]Light{
+        Light.initPoint(Transform.identity(), SpecParam.constant(intensity), scale, -1),
+        Light.initSpot(Transform.identity(), SpecParam.constant(intensity), scale, 45, 30, -1),
+        try Light.initGoniometric(t.allocator, Transform.identity(), SpecParam.constant(intensity), scale, map, false, -1),
+    };
+    defer for (&lights) |*light| light.deinit(t.allocator);
+    for (1..16) |i| {
+        const p = Vec3.init(0.125, 0.25, 0.65 + @as(f32, @floatFromInt(i)) * 0.17);
+        const ctx = LightSampleContext.point(p, 0);
+        for (&lights, 0..) |*light, j| {
+            const li = light.sampleLi(ctx, Vec2.init(0, 0), &swl, false, null, null);
+            var emitted = scale * intensity;
+            if (j == 2) emitted *= value[0];
+            try t.expect(li.valid);
+            try t.expectEqual(emitted / p.lenSq(), li.L[0]);
+        }
+    }
 }

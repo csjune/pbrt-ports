@@ -1160,8 +1160,7 @@ static void test_normal_map_linear_bytes(void) {
     for (i32 i = 0; i < 256; ++i) {
         Vec2f st = vec2(((i % 16) + 0.5f) / 16, ((i / 16) + 0.5f) / 16);
         Vec3f n = pbrt_mipmap_lookup_normal(&mm, st);
-        // v4 LinearColorEncoding divides by a float literal in both builds.
-        Float expected = (Float)((f32)i / 255.f);
+        Float expected = (Float)i / PBRT_F(255.0);
         EXPECT_TRUE(n.x == expected && n.y == expected && n.z == expected);
     }
     pbrt_mipmap_destroy(&mm);
@@ -1244,8 +1243,8 @@ static void test_camera_inverse_differentials(void) {
 }
 
 static void test_mipmap_srgb_bytes(void) {
-    // A 2x2 displacement map. The 1x1 mip falls directly on a byte-rounding
-    // boundary in v4's FP32 LinearToSRGB8, just below it in double precision.
+    // The renderer's sRGB table and encoder place the 1x1 mip on the
+    // same side of the byte boundary in both precisions.
     u8 values[] = {21, 141, 202, 106};
     CImage img = { .width=2, .height=2, .n_channels=1, .fmt=CIMG_FMT_U8, .pixels_u8=values };
     PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
@@ -1257,7 +1256,7 @@ static void test_mipmap_srgb_bytes(void) {
     if (!ok) return;
     i32 mismatches = 0;
     for (i32 i = 0; i < 256; ++i)
-        mismatches += mm.u8_lut[i] != pbrt_srgb_to_linear((Float)i / PBRT_F(255.0));
+        mismatches += mm.u8_lut[i] != pbrt_srgb8_to_linear((u8)i) || pbrt_linear_to_srgb8(mm.u8_lut[i]) != (u8)i;
     EXPECT_EQ_I64(mismatches, 0);
     Vec2f st = vec2(PBRT_F(0.5), PBRT_F(0.453125));
     Float v = pbrt_mipmap_lookup_float(&mm, st, vec2(0, 0), vec2(0, 0));
@@ -1266,14 +1265,8 @@ static void test_mipmap_srgb_bytes(void) {
     mm.wrap_x = mm.wrap_y = PBRT_WRAP_CLAMP;
     rgb = pbrt_mipmap_lookup_rgb(&mm, st, vec2(0, 0), vec2(0, 0));
     EXPECT_TRUE(rgb.x == v && rgb.y == v && rgb.z == v);
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_EQ_I64(mm.levels[1].data_u8[0], 137);
-    Float a = mm.u8_lut[21], b = mm.u8_lut[141], c = mm.u8_lut[202], d = mm.u8_lut[106];
-    EXPECT_TRUE(v == (19 * a / 64 + 19 * b / 64 + 13 * c / 64 + 13 * d / 64));
-#else
     EXPECT_EQ_I64(mm.levels[1].data_u8[0], 138);
-    EXPECT_TRUE(v == 0x1.d82898p-3f);  // v4 MIPMap::Filter<Float>
-#endif
+    EXPECT_TRUE(v == PBRT_F(0x1.d828981b3f4bap-3));  // v4 MIPMap::Filter<Float>
     pbrt_mipmap_destroy(&mm);
 }
 

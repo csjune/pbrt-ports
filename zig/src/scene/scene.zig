@@ -962,11 +962,6 @@ fn imageHasBadPixels(img: *const codec.Image) bool {
     return false;
 }
 
-fn csLuminanceVec(cs_opt: ?*const RGBColorSpace) Vec3 {
-    const cs = cs_opt orelse spec.getColorSpace(.srgb);
-    return Vec3.init(cs.xyz_from_rgb.m[1][0], cs.xyz_from_rgb.m[1][1], cs.xyz_from_rgb.m[1][2]);
-}
-
 fn cloneParsedParamInto(arena_alloc: std.mem.Allocator, src: *const ParsedParam, may_be_unused: bool) !ParsedParam {
     var dst = src.*;
     dst.used = false;
@@ -2792,11 +2787,7 @@ const StreamImgMipCtx = struct {
 
 fn streamImgMipOne(idx: usize, c: *const StreamImgMipCtx) void {
     const ent = &c.raw_imgs[idx];
-    const img_res = if (ent.keep_for_light)
-        codec.readImage(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma))
-    else
-        codec.readImageCompact(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma));
-
+    const img_res = codec.readImageCompact(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma));
     ent.img = img_res catch {
         ent.loaded = false;
         if (!c.quiet) {
@@ -3720,7 +3711,8 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
             .mix => {
                 var id0: i32 = 0;
                 var id1: i32 = 0;
-                if (pl.getStrings("materials")) |mnames| {
+                const names = pl.getStrings("materials");
+                if (names) |mnames| {
                     if (mnames.len >= 2) {
                         id0 = b.named_mat_map.get(mnames[0]) orelse blk: {
                             b.warn(pm.loc, "mix material \"{s}\" not found", .{mnames[0]});
@@ -3734,6 +3726,12 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
                 }
                 const amt = try getFloatTexParam(b, ts, pl, "amount", 0.5, false, pm.loc);
                 mat_id = try ms.addMix(alloc, id0, id1, amt);
+                if (names) |mnames| {
+                    if (mnames.len >= 2) {
+                        const mix = ms.getMut(mat_id).?;
+                        mix.data.mix.keys = .{ vm.murmurHash64A(mnames[0], 0), vm.murmurHash64A(mnames[1], 0) };
+                    }
+                }
             },
         }
 
@@ -4427,25 +4425,8 @@ fn computeAreaLightScale(
     if (phi_v > 0.0 and area > 0.0) {
         var k_e: Float = 1.0;
         if (img_opt) |img| {
-            if (img.width > 0 and img.height > 0) {
-                if (img.pixels_f32) |pix| {
-                    const lum = csLuminanceVec(img_cs);
-                    var sum: f64 = 0.0;
-                    const nc: usize = @intCast(img.n_channels);
-                    const npix: usize = @as(usize, @intCast(img.width)) * @as(usize, @intCast(img.height));
-                    for (0..npix) |p_idx| {
-                        const px = pix[p_idx * nc ..];
-                        if (nc >= 3) {
-                            sum += @as(f64, px[0]) * @as(f64, @floatCast(lum.x)) +
-                                @as(f64, px[1]) * @as(f64, @floatCast(lum.y)) +
-                                @as(f64, px[2]) * @as(f64, @floatCast(lum.z));
-                        } else {
-                            sum += @as(f64, px[0]);
-                        }
-                    }
-                    k_e = @floatCast(sum / @as(f64, @floatFromInt(npix)));
-                }
-            }
+            if (img.width > 0 and img.height > 0 and (img.pixels_f32 != null or img.pixels_u8 != null))
+                k_e = lights.lightImageMeanLuminance(img, img_cs);
         }
         k_e *= (if (two_sided) @as(Float, 2.0) else @as(Float, 1.0)) * area * types.pi;
         if (k_e > 0.0) scale *= phi_v / k_e;
@@ -4629,43 +4610,13 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
             const phot = ill.toPhotometric();
             if (phot > 0.0) sc /= phot;
 
-            if (power > 0.0) {
-                if (img.pixels_f32) |pix| {
-                    const wf: Float = @floatFromInt(img.width);
-                    const hf: Float = @floatFromInt(img.height);
-                    const aspect = wf / hf;
-                    const sb: Bounds2 = if (aspect > 1.0)
-                        .{ .pmin = Vec2.init(-aspect, -1.0), .pmax = Vec2.init(aspect, 1.0) }
-                    else
-                        .{ .pmin = Vec2.init(-1.0, -1.0 / aspect), .pmax = Vec2.init(1.0, 1.0 / aspect) };
-                    const lfs = Transform.perspective(fov, 1e-3, 1e30).invert();
-                    const opp = m.cfTan(vm.radians(fov) * 0.5);
-                    const area_p = 4.0 * opp * opp * (if (aspect > 1.0) aspect else (1.0 / aspect));
-                    const lum = csLuminanceVec(ics);
-                    var sum: f64 = 0.0;
-                    const nc: usize = @intCast(img.n_channels);
-                    const w_u: usize = @intCast(img.width);
-                    const h_u: usize = @intCast(img.height);
-                    for (0..h_u) |y| {
-                        for (0..w_u) |x| {
-                            const ps = sb.lerp(Vec2.init((@as(Float, @floatFromInt(x)) + 0.5) / wf, (@as(Float, @floatFromInt(y)) + 0.5) / hf));
-                            const wl = lfs.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
-                            const dwdA = wl.z * wl.z * wl.z;
-                            const px = pix[(y * w_u + x) * nc ..];
-                            const val: Float = if (nc >= 3)
-                                (@as(Float, px[0]) * lum.x + @as(Float, px[1]) * lum.y + @as(Float, px[2]) * lum.z)
-                            else
-                                @as(Float, px[0]);
-                            sum += @as(f64, @floatCast(val)) * @as(f64, @floatCast(dwdA));
-                        }
-                    }
-                    const denom = @as(f64, @floatCast(area_p)) * sum / (@as(f64, @floatFromInt(w_u)) * @as(f64, @floatFromInt(h_u)));
-                    if (denom > 0.0) sc *= @floatCast(@as(f64, @floatCast(power)) / denom);
-                }
-            }
             const rfl = Transform.compose(pl_ent.render_from_light, Transform.scale(1.0, -1.0, 1.0));
             if (lights.Light.initProjection(alloc, rfl, img.*, false, ics, sc, fov, med_id)) |light_val| {
                 var l = light_val;
+                if (power > 0) {
+                    const k_e = l.projection.power();
+                    if (k_e > 0) l.projection.scale *= power / k_e;
+                }
                 lv.append(alloc, l) catch |err| {
                     l.deinit(alloc);
                     return err;
@@ -4683,7 +4634,7 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
             if (phot > 0.0) sc /= phot;
 
             const src_opt = getSceneLightImage(b, s, pl_ent.raw_img_id);
-            if (src_opt == null or src_opt.?.pixels_f32 == null) {
+            if (src_opt == null or (src_opt.?.pixels_f32 == null and src_opt.?.pixels_u8 == null)) {
                 const phi_v = pl.getOneFloat("power", -1.0);
                 if (phi_v > 0.0) sc *= phi_v / (4.0 * types.pi);
                 var l = lights.Light.initPoint(pl_ent.render_from_light, I_spec, sc, med_id);
@@ -4694,31 +4645,20 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
                 continue;
             }
             const src_img = src_opt.?;
-            const src_pix = src_img.pixels_f32.?;
-            const npix: usize = @as(usize, @intCast(src_img.width)) * @as(usize, @intCast(src_img.height));
-            const y_pix = try alloc.alloc(f32, npix);
-            var yimg = codec.Image{
-                .width = src_img.width,
-                .height = src_img.height,
-                .n_channels = 1,
-                .fmt = .float,
-                .colorspace = src_img.colorspace,
-                .pixels_f32 = y_pix,
+            var sum_y: Float = 0;
+            var yimg = lights.lightGoniometricImage(alloc, src_img, &sum_y) catch |err| {
+                I_spec.deinit(alloc);
+                return err;
             };
-            var sumY: f64 = 0.0;
-            const nc: usize = @intCast(src_img.n_channels);
-            for (0..npix) |p_idx| {
-                const px = src_pix[p_idx * nc ..];
-                const v: f32 = if (nc >= 3) ((px[0] + px[1] + px[2]) * (1.0 / 3.0)) else px[0];
-                y_pix[p_idx] = v;
-                sumY += @as(f64, v);
-            }
             const phi_v = pl.getOneFloat("power", -1.0);
-            if (phi_v > 0.0 and sumY > 0.0) {
-                const k_e = 4.0 * types.pi_d * sumY / @as(f64, @floatFromInt(npix));
-                sc *= @floatCast(@as(f64, @floatCast(phi_v)) / k_e);
+            if (phi_v > 0 and sum_y > 0) {
+                const npix = @as(usize, @intCast(yimg.width)) * @as(usize, @intCast(yimg.height));
+                const k_e = 4 * types.pi * sum_y / @as(Float, @floatFromInt(npix));
+                sc *= phi_v / k_e;
             }
-            if (lights.Light.initGoniometric(alloc, pl_ent.render_from_light, I_spec, sc, yimg, true, med_id)) |light_val| {
+            const swap_yz = Mat4{ .m = .{ .{ 1, 0, 0, 0 }, .{ 0, 0, 1, 0 }, .{ 0, 1, 0, 0 }, .{ 0, 0, 0, 1 } } };
+            const rfl = Transform.compose(pl_ent.render_from_light, Transform.fromPair(swap_yz, swap_yz));
+            if (lights.Light.initGoniometric(alloc, rfl, I_spec, sc, yimg, true, med_id)) |light_val| {
                 var l = light_val;
                 lv.append(alloc, l) catch |err| {
                     l.deinit(alloc);
@@ -4786,7 +4726,7 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
                 }
 
                 const use_img = use_img_ptr.?;
-                if (use_img.pixels_f32 == null or imageHasBadPixels(use_img)) {
+                if ((use_img.pixels_f32 == null and use_img.pixels_u8 == null) or imageHasBadPixels(use_img)) {
                     if (used_synth) synth_img.deinit(alloc);
                     b.warn(pl_ent.loc, "infinite light has invalid image", .{});
                     continue;
@@ -4797,30 +4737,8 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
                 if (phot > 0.0) sc /= phot;
 
                 if (E_v > 0.0) {
-                    const lum = csLuminanceVec(ics);
-                    var illum: f64 = 0.0;
-                    const w_u: usize = @intCast(use_img.width);
-                    const h_u: usize = @intCast(use_img.height);
-                    const nc: usize = @intCast(use_img.n_channels);
-                    const wf: Float = @floatFromInt(use_img.width);
-                    const hf: Float = @floatFromInt(use_img.height);
-                    const pix = use_img.pixels_f32.?;
-                    for (0..h_u) |y| {
-                        const vv = (@as(Float, @floatFromInt(y)) + 0.5) / hf;
-                        for (0..w_u) |x| {
-                            const uu = (@as(Float, @floatFromInt(x)) + 0.5) / wf;
-                            const dir = vm.equalAreaSquareToSphere(Vec2.init(uu, vv));
-                            if (dir.z <= 0.0) continue;
-                            const px = pix[(y * w_u + x) * nc ..];
-                            const lv_px: Float = if (nc >= 3)
-                                (@as(Float, px[0]) * lum.x + @as(Float, px[1]) * lum.y + @as(Float, px[2]) * lum.z)
-                            else
-                                @as(Float, px[0]);
-                            illum += @as(f64, @floatCast(lv_px)) * @as(f64, @floatCast(dir.z));
-                        }
-                    }
-                    illum *= 4.0 * types.pi_d / (@as(f64, @floatFromInt(w_u)) * @as(f64, @floatFromInt(h_u)));
-                    if (illum > 0.0) sc *= @floatCast(@as(f64, @floatCast(E_v)) / illum);
+                    const k_e = lights.lightImageIlluminance(use_img, ics);
+                    if (k_e > 0) sc *= E_v / k_e;
                 }
 
                 if (has_portal) {
@@ -4982,21 +4900,16 @@ fn resolveShapeAlpha(b: *const SceneBuilder, ts: *tex.TextureStore, sh: *const P
 
 fn buildBlpEmissionDistrib(allocator: std.mem.Allocator, img: *const codec.Image) !?*const sampling.PiecewiseConstant2D {
     if (img.width <= 0 or img.height <= 0) return null;
-    const pix = img.pixels_f32 orelse return null;
+    if (img.pixels_f32 == null and img.pixels_u8 == null) return null;
     const w: usize = @intCast(img.width);
     const h: usize = @intCast(img.height);
-    const nc: usize = @intCast(img.n_channels);
     const vals = try allocator.alloc(Float, w * h);
     defer allocator.free(vals);
     for (0..h) |y| {
         // Flip Y to match DiffuseAreaLight lookup
         const sy = h - 1 - y;
         for (0..w) |x| {
-            const px = pix[(sy * w + x) * nc ..];
-            const v: Float = if (nc >= 3)
-                ((@as(Float, px[0]) + @as(Float, px[1]) + @as(Float, px[2])) * (1.0 / 3.0))
-            else
-                @as(Float, px[0]);
+            const v = lights.lightImageAverage(img, sy * w + x);
             vals[y * w + x] = types.fmax(0.0, v);
         }
     }
@@ -6376,6 +6289,43 @@ test "Scene KdTree accelerator, CLI overrides (force_diffuse, quick, crop_window
     try t.expectError(LoadError.ParseFailed, res);
     try t.expect(perr.has_error);
     try t.expect(std.mem.indexOf(u8, perr.message(), "ObjectInstance") != null);
+}
+
+test "named mix hashes preserve pair boundaries, UTF-8 and declaration order" {
+    const t = std.testing;
+    // CPU choices of the second child at 64 consecutive hit points.
+    const pairs = [_]struct { []const u8, []const u8, u64, u64 }{
+        .{ "ab", "c", 0x36d7f7e5f4350a19, 0x27f8c838cab2aead },
+        .{ "a", "bc", 0x41e077462de70e1c, 0x7fe22efe26abb169 },
+        .{ "café", "silver", 0xf8088b5507754aa8, 0x50f14b02681b0785 },
+    };
+    for (pairs) |pair| {
+        for ([_]bool{ false, true }) |reverse| {
+            var buf: [512]u8 = undefined;
+            const src = try std.fmt.bufPrint(&buf, "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\n" ++
+                "MakeNamedMaterial \"{s}\" \"string type\" \"diffuse\"\n" ++
+                "MakeNamedMaterial \"{s}\" \"string type\" \"diffuse\"\n" ++
+                "Material \"mix\" \"string materials\" [\"{s}\" \"{s}\"]\nShape \"disk\"\n", .{
+                if (reverse) pair[1] else pair[0], if (reverse) pair[0] else pair[1], pair[0], pair[1],
+            });
+            var scene = try loadSceneString(t.allocator, src, "mix.pbrt", .{ .quiet = true }, null);
+            defer scene.deinit();
+            var found: usize = 0;
+            for (scene.materials.materials.items, 0..) |*mat, i| {
+                if (mat.kind() != .mix) continue;
+                found += 1;
+                var mask: u64 = 0;
+                var si = SurfaceInteraction{ .wo = Vec3.init(0, 0, 1) };
+                for (0..64) |k| {
+                    si.p = Vec3.init(@floatFromInt(k), 0, 0);
+                    const id = scene.materials.resolveMix(&scene.textures, @intCast(i), &si, -1);
+                    if (id == mat.data.mix.mat_id[1]) mask |= @as(u64, 1) << @intCast(k);
+                }
+                try t.expectEqual(if (types.float_as_double) pair[3] else pair[2], mask);
+            }
+            try t.expectEqual(1, found);
+        }
+    }
 }
 
 test "integrator budgets are checked at their source location before overrides" {

@@ -596,25 +596,6 @@ PBRT_INLINE u8 mipmap_encode_u8_thresh(Float v, const Float thresh[256]) {
     return (u8)lo;
 }
 
-static Float g_srgb_u8_lut[256];
-static _Atomic i32 g_srgb_tbl_state = 0;
-
-static void ensure_srgb_u8_tables(void) {
-    if (PBRT_LIKELY(atomic_load_explicit(&g_srgb_tbl_state, memory_order_acquire) == 2))
-        return;
-    i32 expected = 0;
-    if (atomic_compare_exchange_strong_explicit(&g_srgb_tbl_state, &expected, 1,
-                                                memory_order_acq_rel, memory_order_acquire)) {
-        // The rounded reciprocals change displacement even before interpolation.
-        for (i32 i = 0; i < 256; ++i)
-            g_srgb_u8_lut[i] = pbrt_srgb_to_linear((Float)i / PBRT_F(255.0));
-        atomic_store_explicit(&g_srgb_tbl_state, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&g_srgb_tbl_state, memory_order_acquire) != 2)
-            sys_cpu_relax();
-    }
-}
-
 // Only explicit gamma encodings use inverse thresholds. For sRGB these
 // disagree with v4's forward conversion at half-byte boundaries.
 typedef struct MipGammaTable {
@@ -622,34 +603,10 @@ typedef struct MipGammaTable {
     u8 hint[1024];
 } MipGammaTable;
 
-PBRT_INLINE u8 mipmap_encode_srgb(Float v) {
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    Float encoded = pbrt_linear_to_srgb(v);
-#else
-    // Same minimax approximation and FMA order as v4 LinearToSRGB.
-    Float encoded = 12.92f * v;
-    if (v > 0.0031308f) {
-        Float x = cf_sqrt(v);
-        Float p = cf_fma(x, -0.016202083165206348f, 0.7551545191665577f);
-        p = cf_fma(x, p, 2.0041169284241644f);
-        p = cf_fma(x, p, 0.7642611304733891f);
-        p = cf_fma(x, p, 0.03453868659826638f);
-        p = cf_fma(x, p, -0.0016829072605308378f);
-        Float q = x + 1.8970238036421054f;
-        q = cf_fma(x, q, 0.6085338522168684f);
-        q = cf_fma(x, q, 0.03467195408529984f);
-        q = cf_fma(x, q, -0.00004375359692957097f);
-        q = cf_fma(x, q, 4.178892964897981e-7f);
-        encoded = p / q * v;
-    }
-#endif
-    return (u8)c_floor((f64)(PBRT_F(255.0) * encoded) + 0.5);
-}
-
 PBRT_INLINE u8 mipmap_encode_u8(Float v, const MipGammaTable *gamma) {
     if (!(v > PBRT_F(0.0))) return 0u;
     if (v >= PBRT_F(1.0)) return 255u;
-    if (!gamma) return mipmap_encode_srgb(v);
+    if (!gamma) return pbrt_linear_to_srgb8(v);
     const Float *thresh = gamma->thresh;
     i32 idx = (i32)(cf_sqrt(v) * PBRT_F(1023.0));
     i32 q = (i32)gamma->hint[idx];
@@ -858,9 +815,9 @@ static void mip_resample_y_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     }
 }
 
-/* Direct U8 inputs can stay compact until the first reduction. */
-PBRT_INLINE Float mip_decode_u8(u8 v, i32 channel, i32 alpha_ch, const Float *lut) {
-    return channel == alpha_ch ? (Float)v * (PBRT_F(1.0) / PBRT_F(255.0)) : lut[v];
+/* Image::GeneratePyramid reduces float pixels, even in FP64 builds. */
+PBRT_INLINE f32 mip_decode_u8(u8 v, i32 channel, i32 alpha_ch, const Float *lut) {
+    return channel == alpha_ch ? (f32)v / 255.f : (f32)lut[v];
 }
 
 typedef struct MipEncodeCtx {
@@ -955,14 +912,14 @@ static void mip_downsample_rows(i64 y0, i64 y1, i32 tid, void *raw) {
             if (c->bytes) {
                 const u8 *v = c->bytes + i;
                 for (i32 k = 0; k < c->nc; ++k)
-                    *out++ = PBRT_F(0.25) * (mip_decode_u8(v[k], k, c->alpha_ch, c->lut) +
+                    *out++ = 0.25f * (mip_decode_u8(v[k], k, c->alpha_ch, c->lut) +
                                      mip_decode_u8(v[k + dx], k, c->alpha_ch, c->lut) +
                                      mip_decode_u8(v[k + dy], k, c->alpha_ch, c->lut) +
                                      mip_decode_u8(v[k + dx + dy], k, c->alpha_ch, c->lut));
             } else {
                 const Float *v = c->src + i;
                 for (i32 k = 0; k < c->nc; ++k)
-                    *out++ = PBRT_F(0.25) * (v[k] + v[k + dx] + v[k + dy] + v[k + dx + dy]);
+                    *out++ = 0.25f * ((f32)v[k] + (f32)v[k + dx] + (f32)v[k + dy] + (f32)v[k + dx + dy]);
             }
         }
     }
@@ -1017,14 +974,12 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
     const MipGammaTable *gamma = use_gamma ? &gamma_table : NULL;
     if (storage == PBRT_MIP_U8) {
         if (!use_linear && !use_gamma) {
-            ensure_srgb_u8_tables();
-            memcpy(mm->u8_lut, g_srgb_u8_lut, sizeof(mm->u8_lut));
+            memcpy(mm->u8_lut, g_spec_SRGBToLinearLUT, sizeof(mm->u8_lut));
         } else {
             for (i32 i = 0; i < 256; ++i) {
-                Float u = (Float)i * (PBRT_F(1.0) / PBRT_F(255.0));
+                Float u = (Float)i / PBRT_F(255.0);
                 if (use_linear) {
-                    // LinearColorEncoding::ToLinear uses byte / 255.f even in FP64.
-                    mm->u8_lut[i] = (Float)((f32)i / 255.f);
+                    mm->u8_lut[i] = u;
                 } else {
                     mm->u8_lut[i] = (i == 0) ? PBRT_F(0.0) : ((i == 255) ? PBRT_F(1.0) : cf_pow(u, opt.gamma));
                 }

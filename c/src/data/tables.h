@@ -11,6 +11,7 @@ typedef struct {
 } PbrtNamedSpecEntry;
 
 extern const i32 g_primes[1000];
+extern const Float g_spec_SRGBToLinearLUT[256];
 
 // CIE 1931 1nm curves (360..830nm, 471 entries) and D-illuminant basis
 extern const Float g_spec_CIE_X[471];

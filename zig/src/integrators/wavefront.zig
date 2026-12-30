@@ -3480,7 +3480,7 @@ test "wavefront homogeneous participating medium + interface boundary" {
 
     // The corrected v4 free-flight stream leaves no dark pixels at seed
     // zero. Exercise the exact location of one dark pixel in each width.
-    opts.seed = if (Float == f32) 13 else 8;
+    opts.seed = if (Float == f32) 13 else 1;
     for ([_]i32{ 4, 8 }) |spp| {
         opts.spp_override = spp;
         var scene = try sc.loadSceneString(alloc, med_src, "wf_medium.pbrt", opts, &perr);
@@ -3495,7 +3495,7 @@ test "wavefront homogeneous participating medium + interface boundary" {
         const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
         try t.expect(check.mean_luma > 0.05);
         if (spp == 4) {
-            const pos = if (Float == f32) Point2i.init(6, 9) else Point2i.init(10, 3);
+            const pos = if (Float == f32) Point2i.init(15, 5) else Point2i.init(11, 10);
             const dark = scene.film.getPixelRgb(pos, stats.splat_scale);
             try t.expect(dark.x == 0 and dark.y == 0 and dark.z == 0);
         }

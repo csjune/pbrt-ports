@@ -957,22 +957,6 @@ inline fn mipmapEncodeU8Thresh(v: Float, thresh: *const [256]Float) u8 {
     return @intCast(lo);
 }
 
-var g_srgb_u8_lut: [256]Float = undefined;
-var g_srgb_tbl_lock: thread.SpinLock = .{};
-var g_srgb_tbl_ready: std.atomic.Value(u32) = .init(0);
-
-fn ensureSrgbU8Tables() void {
-    if (g_srgb_tbl_ready.load(.acquire) != 0) return;
-    g_srgb_tbl_lock.lock();
-    defer g_srgb_tbl_lock.unlock();
-    if (g_srgb_tbl_ready.load(.monotonic) != 0) return;
-
-    // The rounded reciprocals change displacement even before interpolation.
-    for (0..256) |idx|
-        g_srgb_u8_lut[idx] = spec.srgbToLinear(@as(Float, @floatFromInt(idx)) / 255.0);
-    g_srgb_tbl_ready.store(1, .release);
-}
-
 // Only explicit gamma encodings use inverse thresholds. For sRGB these
 // disagree with v4's forward conversion at half-byte boundaries.
 const MipGammaTable = struct {
@@ -980,29 +964,10 @@ const MipGammaTable = struct {
     hint: [1024]u8,
 };
 
-inline fn mipmapEncodeSrgb(v: Float) u8 {
-    const encoded = if (types.float_as_double) spec.linearToSrgb(v) else if (v <= 0.0031308) 12.92 * v else blk: {
-        // Same minimax approximation and FMA order as v4 LinearToSRGB.
-        const x = m.cfSqrt(v);
-        var p = m.cfFma(x, -0.016202083165206348, 0.7551545191665577);
-        p = m.cfFma(x, p, 2.0041169284241644);
-        p = m.cfFma(x, p, 0.7642611304733891);
-        p = m.cfFma(x, p, 0.03453868659826638);
-        p = m.cfFma(x, p, -0.0016829072605308378);
-        var q = x + 1.8970238036421054;
-        q = m.cfFma(x, q, 0.6085338522168684);
-        q = m.cfFma(x, q, 0.03467195408529984);
-        q = m.cfFma(x, q, -0.00004375359692957097);
-        q = m.cfFma(x, q, 4.178892964897981e-7);
-        break :blk p / q * v;
-    };
-    return @intFromFloat(@round(255.0 * encoded));
-}
-
 inline fn mipmapEncodeU8(v: Float, gamma: ?*const MipGammaTable) u8 {
     if (!(v > 0.0)) return 0;
     if (v >= 1.0) return 255;
-    const table = gamma orelse return mipmapEncodeSrgb(v);
+    const table = gamma orelse return spec.linearToSrgb8(v);
     const thresh = &table.thresh;
     const idx: usize = @intFromFloat(m.cfSqrt(v) * 1023.0);
     var q: usize = table.hint[idx];
@@ -1011,8 +976,9 @@ inline fn mipmapEncodeU8(v: Float, gamma: ?*const MipGammaTable) u8 {
     return @intCast(q);
 }
 
-inline fn mipDecodeU8(v: u8, channel: i32, alpha_ch: i32, lut: *const [256]Float) Float {
-    return if (channel == alpha_ch) @as(Float, @floatFromInt(v)) * (1.0 / 255.0) else lut[v];
+// Image::GeneratePyramid reduces float pixels, even in FP64 builds.
+inline fn mipDecodeU8(v: u8, channel: i32, alpha_ch: i32, lut: *const [256]Float) f32 {
+    return if (channel == alpha_ch) @as(f32, @floatFromInt(v)) / 255.0 else @floatCast(lut[v]);
 }
 
 const MipResampleXCtx = struct {
@@ -1362,7 +1328,8 @@ fn mipDownsampleRows(c: *const MipDownsampleCtx, y0: usize, y1: usize) void {
             } else {
                 const v = c.src.?[idx..];
                 for (0..nc) |k| {
-                    c.dst[out_idx] = 0.25 * (v[k] + v[k + dx] + v[k + dy] + v[k + dx + dy]);
+                    c.dst[out_idx] = 0.25 * (@as(f32, @floatCast(v[k])) + @as(f32, @floatCast(v[k + dx])) +
+                        @as(f32, @floatCast(v[k + dy])) + @as(f32, @floatCast(v[k + dx + dy])));
                     out_idx += 1;
                 }
             }
@@ -1552,15 +1519,13 @@ pub const MIPMap = struct {
         var gamma_table: MipGammaTable = undefined;
         if (storage == .u8) {
             if (!use_linear and !use_gamma) {
-                ensureSrgbU8Tables();
-                mm.u8_lut = g_srgb_u8_lut;
+                mm.u8_lut = spec_data.spec_SRGBToLinearLUT;
             } else {
                 const inv255: Float = 1.0 / 255.0;
                 for (0..256) |idx| {
-                    const uv = @as(Float, @floatFromInt(idx)) * inv255;
+                    const uv = @as(Float, @floatFromInt(idx)) / 255.0;
                     if (use_linear) {
-                        // LinearColorEncoding::ToLinear uses byte / 255.f even in FP64.
-                        mm.u8_lut[idx] = @as(f32, @floatFromInt(idx)) / 255.0;
+                        mm.u8_lut[idx] = uv;
                     } else {
                         mm.u8_lut[idx] = if (idx == 0) 0.0 else if (idx == 255) 1.0 else m.cfPow(uv, opt.gamma);
                     }
@@ -3678,7 +3643,7 @@ test "normal maps preserve the native texel centers and repeat seam" {
     try std.testing.expectEqual(Vec3.init(0.5, 0, 0.5), mm.lookupNormal(Vec2.init(-1, 0.5)));
 }
 
-test "linear normal maps decode all bytes by FP32 division in both precisions" {
+test "linear normal maps decode bytes in renderer precision" {
     const alloc = std.testing.allocator;
     var bytes: [256 * 3]u8 = undefined;
     for (&bytes, 0..) |*v, i| v.* = @intCast(i / 3);
@@ -3691,7 +3656,7 @@ test "linear normal maps decode all bytes by FP32 division in both precisions" {
         const u = (@as(Float, @floatFromInt(i % 16)) + 0.5) / 16;
         const v = (@as(Float, @floatFromInt(i / 16)) + 0.5) / 16;
         const n = mm.lookupNormal(Vec2.init(u, v));
-        const expected: Float = @as(f32, @floatFromInt(i)) / 255.0;
+        const expected: Float = @as(Float, @floatFromInt(i)) / 255.0;
         try std.testing.expectEqual(expected, n.x);
         try std.testing.expectEqual(expected, n.y);
         try std.testing.expectEqual(expected, n.z);
@@ -3754,8 +3719,8 @@ test "sRGB displacement decodes bytes, interpolates and encodes the next mip" {
     var mm = try MIPMap.initFromImage(alloc, &image, opt);
     defer mm.deinit(alloc);
     for (mm.u8_lut, 0..) |linear, i| {
-        const u = @as(Float, @floatFromInt(i)) / 255.0;
-        try std.testing.expectEqual(spec.srgbToLinear(u), linear);
+        try std.testing.expectEqual(spec.srgb8ToLinear(@intCast(i)), linear);
+        try std.testing.expectEqual(@as(u8, @intCast(i)), spec.linearToSrgb8(linear));
     }
     const zero = Vec2.init(0, 0);
     const st = Vec2.init(0.5, 0.453125);
@@ -3764,15 +3729,10 @@ test "sRGB displacement decodes bytes, interpolates and encodes the next mip" {
     mm.wrap_x = .clamp;
     mm.wrap_y = .clamp;
     try std.testing.expectEqual(Vec3.init(v, v, v), mm.lookupRgb(st, zero, zero));
-    // The mean is exactly on a byte boundary with v4's FP32 LinearToSRGB8.
-    if (types.float_as_double) {
-        try std.testing.expectEqual(@as(u8, 137), mm.levels[1].data.u8[0]);
-        const t = &mm.u8_lut;
-        try std.testing.expectEqual(19 * t[21] / 64 + 19 * t[141] / 64 + 13 * t[202] / 64 + 13 * t[106] / 64, v);
-    } else {
-        try std.testing.expectEqual(@as(u8, 138), mm.levels[1].data.u8[0]);
-        try std.testing.expectEqual(@as(Float, 0x1.d82898p-3), v); // v4 MIPMap::Filter<Float>
-    }
+    // The renderer's sRGB table and encoder place the 1x1 mip on the
+    // same side of the byte boundary in both precisions.
+    try std.testing.expectEqual(@as(u8, 138), mm.levels[1].data.u8[0]);
+    try std.testing.expectEqual(@as(Float, 0x1.d828981b3f4bap-3), v);
 }
 
 test "MIPMap parallel NPOT U8/F32 paths, X-only/Y-only resize, gamma/linear U8, channels & Ptex store" {

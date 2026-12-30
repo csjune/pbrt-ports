@@ -627,7 +627,7 @@ static void test_wavefront_medium_position(void) {
         "    AttributeEnd";
     PbrtSceneOptions opts = pbrt_scene_options_default();
     opts.use_wavefront = true;
-    opts.seed = sizeof(Float) == 4 ? 13 : 8;
+    opts.seed = sizeof(Float) == 4 ? 13 : 1;
     PbrtScene scene = {};
     PbrtParseError err = {};
     if (!pbrt_scene_build_string(src, sizeof(src) - 1, "wf_medium.pbrt", &opts, &scene, &err)) {
@@ -639,8 +639,8 @@ static void test_wavefront_medium_position(void) {
     for (i32 y = 0; y < 16; ++y) {
         for (i32 x = 0; x < 16; ++x) {
             Vec3f rgb = pbrt_film_get_pixel_rgb(&scene.film, pt2i(x, y), rs.splat_scale);
-            bool expected_dark = sizeof(Float) == 4 ? (x == 6 && y == 9)
-                                                     : (x == 10 && y == 3);
+            bool expected_dark = sizeof(Float) == 4 ? (x == 15 && y == 5)
+                                                     : (x == 11 && y == 10);
             EXPECT_TRUE(expected_dark ? (rgb.x == 0 && rgb.y == 0 && rgb.z == 0)
                                       : (rgb.x + rgb.y + rgb.z > 0));
         }

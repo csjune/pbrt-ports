@@ -360,6 +360,7 @@ typedef struct PbrtMaterial {
 
         struct {
             i32 mat_id[2];
+            u64 keys[2]; /* ordered name hashes, independent of material table order */
             i32 amount_tex; /* float tex id, -1 -> constant 0.5 */
         } mix;
     };
@@ -429,7 +430,7 @@ i32 pbrt_mat_add_mix(PbrtMaterialStore *s, i32 mat0, i32 mat1, i32 amount_tex);
  * ============================================================================ */
 
 /* v4 HashFloat(p, wo, mat0, mat1) with stable 64-bit material identities. */
-Float pbrt_material_mix_hash(Vec3f p, Vec3f wo, i32 mat0, i32 mat1);
+Float pbrt_material_mix_hash(Vec3f p, Vec3f wo, u64 key0, u64 key1);
 
 /*
  * Recursively resolves nested MixMaterials to a concrete material id.

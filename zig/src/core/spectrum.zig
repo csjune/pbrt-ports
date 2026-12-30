@@ -677,6 +677,32 @@ pub inline fn linearToSrgb(v: Float) Float {
     return 1.055 * m.cfPow(v, 1.0 / 2.4) - 0.055;
 }
 
+/// Encoded byte images use the renderer's discrete table. The inverse
+/// keeps the float intermediates of LinearToSRGB in both precisions.
+pub inline fn srgb8ToLinear(v: u8) Float {
+    return spec_data.spec_SRGBToLinearLUT[v];
+}
+
+pub inline fn linearToSrgb8(v: Float) u8 {
+    if (!(v > 0)) return 0;
+    if (v >= 1) return 255;
+    const encoded = if (v <= @as(f32, 0.0031308)) @as(f32, 12.92) * v else blk: {
+        const x: f32 = @floatCast(m.cfSqrt(v));
+        var p = m.fmaf(x, @as(f32, -0.016202083165206348), @as(f32, 0.7551545191665577));
+        p = m.fmaf(x, p, @as(f32, 2.0041169284241644));
+        p = m.fmaf(x, p, @as(f32, 0.7642611304733891));
+        p = m.fmaf(x, p, @as(f32, 0.03453868659826638));
+        p = m.fmaf(x, p, @as(f32, -0.0016829072605308378));
+        var q = x + @as(f32, 1.8970238036421054);
+        q = m.fmaf(x, q, @as(f32, 0.6085338522168684));
+        q = m.fmaf(x, q, @as(f32, 0.03467195408529984));
+        q = m.fmaf(x, q, @as(f32, -0.00004375359692957097));
+        q = m.fmaf(x, q, @as(f32, 4.178892964897981e-7));
+        break :blk (p / q) * v;
+    };
+    return @intFromFloat(@round(255.0 * encoded));
+}
+
 pub inline fn srgbToLinear(v: Float) Float {
     if (v <= 0.04045) return v / 12.92;
     return m.cfPow((v + 0.055) / 1.055, 2.4);

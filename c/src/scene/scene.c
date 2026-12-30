@@ -437,12 +437,6 @@ static bool cimage_has_bad_pixels(const CImage *img) {
     return false;
 }
 
-static Vec3f cs_luminance_vec(const RGBColorSpace *cs) {
-    if (!cs) cs = pbrt_colorspace_get(PBRT_CS_SRGB);
-    /* Row 1 of xyz_from_rgb gives Y (luminance) weights for R, G, B */
-    return vec3(cs->xyz_from_rgb.m[1][0], cs->xyz_from_rgb.m[1][1], cs->xyz_from_rgb.m[1][2]);
-}
-
 /* ============================================================================
  * 3. Deferred Asset Caches & Builder Data Structures
  * ============================================================================ */
@@ -2157,9 +2151,7 @@ typedef struct StreamImgMipCtx {
 
 static void stream_img_mip_one(i64 idx, StreamImgMipCtx *c) {
     RawImgEntry *ent = &c->raw_imgs[idx];
-    ent->loaded = ent->keep_for_light
-                      ? c_image_read(ent->path, ent->enc, ent->gamma, &ent->img)
-                      : c_image_read_compact(ent->path, ent->enc, ent->gamma, &ent->img);
+    ent->loaded = c_image_read_compact(ent->path, ent->enc, ent->gamma, &ent->img);
     if (!ent->loaded) {
         if (!c->quiet)
             c_eprintf("warning: failed to load image \"%s\"\n", ent->path);
@@ -3044,6 +3036,11 @@ static void build_all_materials(SceneBuilder *b, PbrtScene *s) {
             }
             i32 amt = get_float_tex_param(b, ts, pl, "amount", PBRT_F(0.5), false, pm->loc);
             mat_id = pbrt_mat_add_mix(ms, id0, id1, amt);
+            PbrtMaterial *mix = pbrt_mat_store_get_mut(ms, mat_id);
+            if (mix && mnames && n_m >= 2u) {
+                for (i32 i = 0; i < 2; ++i)
+                    mix->mix.keys[i] = pbrt_murmur_hash64a(mnames[i], strlen(mnames[i]), 0);
+            }
             break;
         }
         }
@@ -3602,20 +3599,8 @@ static Float compute_area_light_scale(const PendingAreaLight *pal, const CImage 
     Float phi_v = pbrt_param_get_one_float(pl, "power", -PBRT_F(1.0));
     if (phi_v > PBRT_F(0.0) && area > PBRT_F(0.0)) {
         Float k_e = PBRT_F(1.0);
-        if (img && img->width > 0 && img->height > 0 && img->pixels_f32) {
-            Vec3f lum = cs_luminance_vec(img_cs);
-            f64 sum = 0.0;
-            i32 nc = img->n_channels;
-            usize npix = (usize)img->width * (usize)img->height;
-            for (usize p = 0; p < npix; ++p) {
-                const f32 *px = img->pixels_f32 + p * (usize)nc;
-                if (nc >= 3)
-                    sum += (f64)px[0] * lum.x + (f64)px[1] * lum.y + (f64)px[2] * lum.z;
-                else
-                    sum += (f64)px[0];
-            }
-            k_e = (Float)(sum / (f64)npix);
-        }
+        if (img && img->width > 0 && img->height > 0 && (img->pixels_f32 || img->pixels_u8))
+            k_e = pbrt_light_image_mean_luminance(img, use_img_cs);
         k_e *= (two_sided ? PBRT_F(2.0) : PBRT_F(1.0)) * area * PBRT_PI;
         if (k_e > PBRT_F(0.0)) scale *= phi_v / k_e;
     }
@@ -3753,34 +3738,14 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
             Float phot = pbrt_spec_param_to_photometric(&ill);
             if (phot > PBRT_F(0.0)) sc /= phot;
 
-            if (power > PBRT_F(0.0) && img->pixels_f32) {
-                Float aspect = (Float)img->width / (Float)img->height;
-                Bounds2f sb = (aspect > PBRT_F(1.0))
-                              ? (Bounds2f){ { -aspect, -PBRT_F(1.0) }, { aspect, PBRT_F(1.0) } }
-                              : (Bounds2f){ { -PBRT_F(1.0), -PBRT_F(1.0) / aspect }, { PBRT_F(1.0), PBRT_F(1.0) / aspect } };
-                Transform lfs = xf_invert(xf_perspective(fov, PBRT_F(1e-3), PBRT_F(1e30)));
-                Float opp = cf_tan(pbrt_radians(fov) * PBRT_F(0.5));
-                Float A = PBRT_F(4.0) * opp * opp * (aspect > PBRT_F(1.0) ? aspect : PBRT_F(1.0) / aspect);
-                Vec3f lum = cs_luminance_vec(ics);
-                f64 sum = 0.0;
-                i32 nc = img->n_channels;
-                for (i32 y = 0; y < img->height; ++y) {
-                    for (i32 x = 0; x < img->width; ++x) {
-                        Vec2f ps = bounds2f_lerp(sb, vec2(((Float)x + PBRT_F(0.5)) / (Float)img->width,
-                                                          ((Float)y + PBRT_F(0.5)) / (Float)img->height));
-                        Vec3f wl = v3_norm(xf_point(&lfs, vec3(ps.x, ps.y, PBRT_F(0.0))));
-                        Float dwdA = wl.z * wl.z * wl.z;
-                        const f32 *px = img->pixels_f32 + ((usize)y * (usize)img->width + (usize)x) * (usize)nc;
-                        Float val = (nc >= 3) ? (px[0] * lum.x + px[1] * lum.y + px[2] * lum.z) : px[0];
-                        sum += (f64)val * (f64)dwdA;
-                    }
-                }
-                f64 denom = (f64)A * sum / ((f64)img->width * (f64)img->height);
-                if (denom > 0.0) sc *= (Float)((f64)power / denom);
-            }
             Transform rfl = xf_compose(pl_ent->render_from_light, xf_scale(PBRT_F(1.0), -PBRT_F(1.0), PBRT_F(1.0)));
-            if (pbrt_light_init_projection(&light, rfl, *img, false, ics, sc, fov, med_id))
+            if (pbrt_light_init_projection(&light, rfl, *img, false, ics, sc, fov, med_id)) {
+                if (power > 0) {
+                    Float k_e = pbrt_light_projection_power(&light);
+                    if (k_e > 0) light.scale *= power / k_e;
+                }
                 (void)light_vec_push(lv, light);
+            }
         } else if (c_streq(pl_ent->name, "goniometric")) {
             PbrtSpecParam I;
             Float extra = PBRT_F(1.0);
@@ -3790,7 +3755,7 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
             Float phot = pbrt_spec_param_to_photometric(&I);
             if (phot > PBRT_F(0.0)) sc /= phot;
             const CImage *src_img = get_scene_light_image(b, s, pl_ent->raw_img_id);
-            if (!src_img || !src_img->pixels_f32) {
+            if (!src_img || (!src_img->pixels_f32 && !src_img->pixels_u8)) {
                 /* Fallback to point light if no goniometric map provided */
                 Float phi_v = pbrt_param_get_one_float(pl, "power", -PBRT_F(1.0));
                 if (phi_v > PBRT_F(0.0)) sc *= phi_v / (PBRT_F(4.0) * PBRT_PI);
@@ -3798,29 +3763,20 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
                 (void)light_vec_push(lv, light);
                 continue;
             }
-            /* Convert to 1-channel Y image matching pbrt-v4 GoniometricLight::Create */
-            CImage yimg = {};
-            yimg.width = src_img->width;
-            yimg.height = src_img->height;
-            yimg.n_channels = 1;
-            yimg.fmt = CIMG_FMT_FLOAT;
-            yimg.colorspace = src_img->colorspace;
-            usize npix = (usize)yimg.width * (usize)yimg.height;
-            yimg.pixels_f32 = (f32 *)sys_alloc(npix * sizeof(f32));
-            f64 sumY = 0.0;
-            i32 nc = src_img->n_channels;
-            for (usize p = 0; p < npix; ++p) {
-                const f32 *px = src_img->pixels_f32 + p * (usize)nc;
-                Float v = (nc >= 3) ? (((Float)px[0] + (Float)px[1] + (Float)px[2]) * (PBRT_F(1.0) / PBRT_F(3.0))) : (Float)px[0];
-                yimg.pixels_f32[p] = (f32)v;
-                sumY += (f64)v;
+            CImage yimg;
+            Float sum_y;
+            if (!pbrt_light_goniometric_image(src_img, &yimg, &sum_y)) {
+                pbrt_spec_param_destroy(&I);
+                continue;
             }
             Float phi_v = pbrt_param_get_one_float(pl, "power", -PBRT_F(1.0));
-            if (phi_v > PBRT_F(0.0) && sumY > 0.0) {
-                f64 k_e = 4.0 * (f64)PBRT_PI * sumY / (f64)npix;
-                sc *= (Float)((f64)phi_v / k_e);
+            if (phi_v > 0 && sum_y > 0) {
+                Float k_e = 4 * PBRT_PI * sum_y / (Float)((usize)yimg.width * yimg.height);
+                sc *= phi_v / k_e;
             }
-            if (pbrt_light_init_goniometric(&light, pl_ent->render_from_light, I, sc,
+            Mat4 swap_yz = { .m = {{1,0,0,0}, {0,0,1,0}, {0,1,0,0}, {0,0,0,1}} };
+            Transform rfl = xf_compose(pl_ent->render_from_light, xf_from_pair(swap_yz, swap_yz));
+            if (pbrt_light_init_goniometric(&light, rfl, I, sc,
                                             yimg, true, med_id)) {
                 (void)light_vec_push(lv, light);
             } else {
@@ -3880,7 +3836,7 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
                     ics = pbrt_colorspace_get((PbrtColorSpaceId)use_img->colorspace);
                 }
 
-                if (!use_img || !use_img->pixels_f32 || cimage_has_bad_pixels(use_img)) {
+                if (!use_img || (!use_img->pixels_f32 && !use_img->pixels_u8) || cimage_has_bad_pixels(use_img)) {
                     if (used_synth) c_image_free(&synth_img);
                     builder_warn(b, pl_ent->loc, "infinite light has invalid image");
                     continue;
@@ -3891,22 +3847,8 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
                 if (phot > PBRT_F(0.0)) sc /= phot;
 
                 if (E_v > PBRT_F(0.0)) {
-                    Vec3f lum = cs_luminance_vec(ics);
-                    f64 illum = 0.0;
-                    i32 w = use_img->width, h = use_img->height, nc = use_img->n_channels;
-                    for (i32 y = 0; y < h; ++y) {
-                        Float v = ((Float)y + PBRT_F(0.5)) / (Float)h;
-                        for (i32 x = 0; x < w; ++x) {
-                            Float u = ((Float)x + PBRT_F(0.5)) / (Float)w;
-                            Vec3f dir = pbrt_equal_area_square_to_sphere(vec2(u, v));
-                            if (dir.z <= PBRT_F(0.0)) continue;
-                            const f32 *px = use_img->pixels_f32 + ((usize)y * (usize)w + (usize)x) * (usize)nc;
-                            Float lv_px = (nc >= 3) ? (px[0] * lum.x + px[1] * lum.y + px[2] * lum.z) : px[0];
-                            illum += (f64)lv_px * (f64)dir.z;
-                        }
-                    }
-                    illum *= 4.0 * (f64)PBRT_PI / ((f64)w * (f64)h);
-                    if (illum > 0.0) sc *= (Float)((f64)E_v / illum);
+                    Float k_e = pbrt_light_image_illuminance(use_img, ics);
+                    if (k_e > 0) sc *= E_v / k_e;
                 }
 
                 if (has_portal) {
@@ -4040,16 +3982,15 @@ static i32 resolve_shape_alpha(const SceneBuilder *b, PbrtTextureStore *ts, cons
 }
 
 static PiecewiseConstant2D *build_blp_emission_distrib(const CImage *img) {
-    if (!img || img->width <= 0 || img->height <= 0 || !img->pixels_f32) return nullptr;
-    i32 w = img->width, h = img->height, nc = img->n_channels;
+    if (!img || img->width <= 0 || img->height <= 0 || (!img->pixels_f32 && !img->pixels_u8)) return nullptr;
+    i32 w = img->width, h = img->height;
     Float *vals = (Float *)sys_alloc((usize)w * (usize)h * sizeof(Float));
     if (!vals) return nullptr;
     for (i32 y = 0; y < h; ++y) {
         /* Flip Y to match DiffuseAreaLight lookup */
         i32 sy = h - 1 - y;
         for (i32 x = 0; x < w; ++x) {
-            const f32 *px = img->pixels_f32 + ((usize)sy * (usize)w + (usize)x) * (usize)nc;
-            Float v = (nc >= 3) ? ((px[0] + px[1] + px[2]) * (PBRT_F(1.0) / PBRT_F(3.0))) : px[0];
+            Float v = pbrt_light_image_average(img, (usize)sy * (usize)w + (usize)x);
             vals[(usize)y * (usize)w + (usize)x] = cf_max(PBRT_F(0.0), v);
         }
     }

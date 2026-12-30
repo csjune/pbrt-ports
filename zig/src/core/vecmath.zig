@@ -960,11 +960,13 @@ pub inline fn equalAreaSquareToSphere(p: Vec2) Vec3 {
     const d = m.cfFabs(signed_dist);
     const r = 1.0 - d;
     const phi = (if (r == 0.0) @as(Float, 1.0) else ((vp - up) / r + 1.0)) * types.pi_over_4;
-    const z = m.cfCopysign(m.cfFma(-r, r, 1.0), signed_dist);
+    // Round the squared radius before both subtractions as in EqualAreaSquareToSphere.
+    const r2 = r * r;
+    const z = m.cfCopysign(1.0 - r2, signed_dist);
     const sc = m.cfSincos(phi);
     const cos_phi = m.cfCopysign(sc.c, u);
     const sin_phi = m.cfCopysign(sc.s, v);
-    const rad = m.cfSafeSqrt(m.cfFma(-r, r, 2.0));
+    const rad = m.cfSafeSqrt(2.0 - r2);
     return .{ .x = (cos_phi * r) * rad, .y = (sin_phi * r) * rad, .z = z };
 }
 

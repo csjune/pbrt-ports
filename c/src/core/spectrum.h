@@ -235,6 +235,34 @@ PBRT_INLINE Float pbrt_linear_to_srgb(Float v) {
     return PBRT_F(1.055) * cf_pow(v, PBRT_F(1.0) / PBRT_F(2.4)) - PBRT_F(0.055);
 }
 
+/* Encoded byte images use the renderer's discrete sRGB table, not the
+ * continuous transfer curve. Quantization uses the same intermediate
+ * float values as LinearToSRGB in both renderer precisions. */
+PBRT_INLINE Float pbrt_srgb8_to_linear(u8 v) {
+    return g_spec_SRGBToLinearLUT[v];
+}
+
+PBRT_INLINE u8 pbrt_linear_to_srgb8(Float v) {
+    if (!(v > 0)) return 0;
+    if (v >= 1) return 255;
+    Float encoded = 12.92f * v;
+    if (v > 0.0031308f) {
+        f32 x = (f32)cf_sqrt(v);
+        f32 p = c_fmaf(x, -0.016202083165206348f, 0.7551545191665577f);
+        p = c_fmaf(x, p, 2.0041169284241644f);
+        p = c_fmaf(x, p, 0.7642611304733891f);
+        p = c_fmaf(x, p, 0.03453868659826638f);
+        p = c_fmaf(x, p, -0.0016829072605308378f);
+        f32 q = x + 1.8970238036421054f;
+        q = c_fmaf(x, q, 0.6085338522168684f);
+        q = c_fmaf(x, q, 0.03467195408529984f);
+        q = c_fmaf(x, q, -0.00004375359692957097f);
+        q = c_fmaf(x, q, 4.178892964897981e-7f);
+        encoded = (p / q) * v;
+    }
+    return (u8)c_floor((f64)(PBRT_F(255.0) * encoded) + 0.5);
+}
+
 PBRT_INLINE Float pbrt_srgb_to_linear(Float v) {
     if (v <= PBRT_F(0.04045)) return v / PBRT_F(12.92);
     return cf_pow((v + PBRT_F(0.055)) / PBRT_F(1.055), PBRT_F(2.4));

@@ -1309,20 +1309,21 @@ fn nvdbMajorantZWorker(c: *const NvdbMajorantCtx, z_start: usize, z_end: usize) 
 // Unit Tests
 // ============================================================================
 
-test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 fast path & majorant" {
-    const t = std.testing;
-    const alloc = t.allocator;
+const test_upper = 736 + 64 + 32;
+const test_lower = test_upper + 270400;
+const test_values = test_lower + 33856 + 96;
 
+fn syntheticGridBytes(alloc: std.mem.Allocator) ![]u8 {
     // Layout: GridData(672) + TreeData(64) + RootData(64) + 1 RootTile(32)
     //       + Upper(270400) + Lower(33856) + Leaf(2144)
     const root_off: usize = 672 + 64;
-    const upper_off: usize = root_off + 64 + 32;
-    const lower_off: usize = upper_off + 270400;
+    const upper_off: usize = test_upper;
+    const lower_off: usize = test_lower;
     const leaf_off: usize = lower_off + 33856;
     const total_sz: usize = leaf_off + 2144;
 
     const raw = try alloc.alloc(u8, total_sz);
-    defer alloc.free(raw);
+    errdefer alloc.free(raw);
     @memset(raw, 0);
 
     // GridData header
@@ -1383,6 +1384,16 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
         }
     }
 
+    return raw;
+}
+
+test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 fast path & majorant" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const raw = try syntheticGridBytes(alloc);
+    defer alloc.free(raw);
+    const total_sz = raw.len;
     var grid = try NanoVdbGrid.loadMem(alloc, raw, "density");
     defer grid.deinit(alloc);
 
@@ -1452,4 +1463,101 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
     var zgrid = try NanoVdbGrid.loadMem(alloc, seg, "density");
     defer zgrid.deinit(alloc);
     try t.expectApproxEqAbs(@as(Float, 1.5 + 2.0 * 2.25 + 3.0 * 3.75), zgrid.sampleWorld(.{ 1.5, 2.25, 3.75 }), 1e-5);
+}
+
+test "NanoVDB signed stencil limits reject only missing neighbors and nonfinite inputs" {
+    const t = std.testing;
+    const raw = try syntheticGridBytes(t.allocator);
+    defer t.allocator.free(raw);
+    std.mem.writeInt(u32, raw[764..768], @bitCast(@as(f32, 0.25)), .little);
+    std.mem.writeInt(i64, raw[808..816], 0, .little);
+    std.mem.writeInt(u32, raw[820..824], @bitCast(@as(f32, 0.75)), .little);
+    for (0..3) |axis| {
+        for ([_]i32{ std.math.minInt(i32), std.math.maxInt(i32) }) |endpoint| {
+            const high = endpoint > 0;
+            var key = [_]i32{ 0, 0, 0 };
+            key[axis] = endpoint;
+            std.mem.writeInt(u64, raw[800..808], nvdbCoordToRootKey(key[0], key[1], key[2]), .little);
+            var grid = try NanoVdbGrid.loadMem(t.allocator, raw, "density");
+            defer grid.deinit(t.allocator);
+            var acc = grid.initAccessor();
+            const limit: Float = @floatFromInt(endpoint);
+            const bits = stypes.floatToBits(limit);
+            const below = stypes.bitsToFloat(if (high) bits - 1 else bits + 1);
+            const probes = [_]Float{ if (high) below else limit, if (high) limit else below, stypes.inf, -stypes.inf, stypes.nan };
+            for (probes, 0..) |v, i| {
+                var p: [3]Float = @splat(0);
+                p[axis] = v;
+                const want: Float = if (i == 0) 0.75 else 0.25;
+                try t.expectEqual(want, grid.sampleIndex(p[0], p[1], p[2]));
+                try t.expectEqual(want, acc.sampleIndexFast(p[0], p[1], p[2]));
+            }
+        }
+    }
+}
+
+test "NanoVDB trilinear precision in the cached leaf, on faces, edges and corners" {
+    const t = std.testing;
+    const raw = try syntheticGridBytes(t.allocator);
+    defer t.allocator.free(raw);
+    for (0..512) |i| {
+        const value = @as(f32, @floatFromInt((37 * i + 19) % 113)) / 13;
+        std.mem.writeInt(u32, raw[test_values + 4 * i ..][0..4], @bitCast(value), .little);
+    }
+    var grid = try NanoVdbGrid.loadMem(t.allocator, raw, "density");
+    defer grid.deinit(t.allocator);
+    var acc = grid.initAccessor();
+    for ([_]i32{ -1, 7 }) |edge| {
+        for (0..8) |mask| {
+            const x: i32 = if (mask & 1 != 0) edge else 2;
+            const y: i32 = if (mask & 2 != 0) edge else 3;
+            const z: i32 = if (mask & 4 != 0) edge else 4;
+            const fx: Float = @floatFromInt(x);
+            const fy: Float = @floatFromInt(y);
+            const fz: Float = @floatFromInt(z);
+            const px = fx + 0.3187;
+            const py = fy + 0.4639;
+            const pz = fz + 0.6191;
+            var row: [2]Float = undefined;
+            for (0..2) |dx| {
+                var col: [2]Float = undefined;
+                for (0..2) |dy| {
+                    const ix = x + @as(i32, @intCast(dx));
+                    const iy = y + @as(i32, @intCast(dy));
+                    const a: Float = grid.getVoxel(ix, iy, z);
+                    const b: Float = grid.getVoxel(ix, iy, z + 1);
+                    col[dy] = a + (pz - fz) * (b - a);
+                }
+                row[dx] = col[0] + (py - fy) * (col[1] - col[0]);
+            }
+            const want = row[0] + (px - fx) * (row[1] - row[0]);
+            try t.expectEqual(want, grid.sampleIndex(px, py, pz));
+            try t.expectEqual(want, acc.sampleIndex(px, py, pz));
+            try t.expectEqual(want, acc.sampleIndexFast(px, py, pz));
+        }
+    }
+}
+
+test "NanoVDB majorants include inactive leaf and tile values, and background only for missing roots" {
+    const t = std.testing;
+    const raw = try syntheticGridBytes(t.allocator);
+    defer t.allocator.free(raw);
+    @memset(raw[test_values..], 0);
+    for (0..3) |a| std.mem.writeInt(i32, raw[748 + 4 * a ..][0..4], 4096, .little);
+    // Stored statistics describe only the active value.
+    std.mem.writeInt(u64, raw[test_upper + 24 ..][0..8], 2, .little);
+    std.mem.writeInt(u64, raw[test_lower + 24 ..][0..8], 2, .little);
+    for ([_]usize{ 772, test_upper + 8228, test_lower + 1060, test_values - 12, test_values }) |pos|
+        std.mem.writeInt(u32, raw[pos..][0..4], @bitCast(@as(f32, 1)), .little);
+    std.mem.writeInt(u32, raw[test_values + 4 * (4 << 6) ..][0..4], @bitCast(@as(f32, 7)), .little);
+    std.mem.writeInt(u32, raw[test_lower + 1096 ..][0..4], @bitCast(@as(f32, 8)), .little);
+    std.mem.writeInt(u32, raw[test_upper + 8264 ..][0..4], @bitCast(@as(f32, 9)), .little);
+    std.mem.writeInt(u32, raw[764..768], @bitCast(@as(f32, 10)), .little);
+    var grid = try NanoVdbGrid.loadMem(t.allocator, raw, "density");
+    defer grid.deinit(t.allocator);
+    for ([_]Float{ 6, 126, 4094, 4095 }, 0..) |e, i| {
+        var value = [_]f32{0};
+        grid.buildMajorantInBounds(1, 1, 1, @splat(0), @splat(e), &value);
+        try t.expectEqual(@as(f32, @floatFromInt(7 + i)), value[0]);
+    }
 }

@@ -1104,6 +1104,117 @@ static Vec3f synth_quadrant_img(i32 x, i32 y, i32 w, i32 h) {
     return vec3(PBRT_F(0.2), PBRT_F(0.2), PBRT_F(0.2));
 }
 
+static void test_image_light_normalization(void) {
+    // The same two-sided sphere and 13 x 7 sRGB map as the v4 power fixture.
+    // The non-square raster also distinguishes float screen fractions from
+    // renderer-precision fractions when normalizing a projection light.
+    u8 pixels[13 * 7 * 3];
+    for (i32 y = 0; y < 7; ++y)
+        for (i32 x = 0; x < 13; ++x)
+            for (i32 c = 0; c < 3; ++c)
+                pixels[3 * (13 * y + x) + c] =
+                    (u8)(10 + (13 + 53*x + 87*y + 43*c + 19*y*x + 17*y*c + 29*x*c) % 244);
+    CImage im = { .width = 13, .height = 7, .n_channels = 3, .fmt = CIMG_FMT_U8,
+                  .u8_encoding = CIMG_ENC_SRGB, .pixels_u8 = pixels };
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    PbrtSpecParam ill = pbrt_spec_param_named(cs->illuminant_id);
+    Float phot = pbrt_spec_param_to_photometric(&ill);
+    Float r = PBRT_F(0.7), area = 2 * PBRT_PI * r * (r + r);
+    Float ke = pbrt_light_image_mean_luminance(&im, cs) * (2 * area * PBRT_PI);
+    Float scale = (1 / phot) * (23 / ke);
+    Float illum = pbrt_light_image_illuminance(&im, cs);
+    PbrtLight light;
+    bool ok = pbrt_light_init_projection(&light, xf_identity(), im, false, cs, 1, 63, -1);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    Float proj = pbrt_light_projection_power(&light);
+    pbrt_light_destroy(&light);
+    Float sum_y;
+    CImage map;
+    ok = pbrt_light_goniometric_image(&im, &map, &sum_y);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_TRUE(map.n_channels == 1 && map.pixels_u8 && !map.pixels_f32);
+    c_image_free(&map);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(scale == 0.018753395283143345);
+    EXPECT_TRUE(proj == 0x1.ed80ccd9b9612p-2);
+    EXPECT_TRUE(illum == 0x1.cdd3dc82dbf66p-1);
+    EXPECT_TRUE(sum_y == 0x1.b555782ddd34cp+4);
+#else
+    EXPECT_TRUE(scale == 0.018753424286842346f);
+    EXPECT_TRUE(proj == 0x1.ed80aep-2f);
+    EXPECT_TRUE(illum == 0x1.cdd3cap-1f);
+    EXPECT_TRUE(sum_y == 0x1.b5557ap+4f);
+#endif
+}
+
+static void test_byte_light_radiance(void) {
+    // RGBIlluminantSpectrum::Sample for linear and sRGB bytes, computed by
+    // the reference renderer. An intermediate float image loses FP64 bits.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float expected[2][4] = {
+        {0x1.3f0e918d3ea94p-1, 0x1.7c01cd199f353p-3, 0x1.9b56f675ffb8dp-6, 0x1.567245712ea20p-8},
+        {0x1.1415d3b072bfap-2, 0x1.9aa29bbdfc008p-5, 0x1.eab905295fe41p-8, 0x1.dd4b5cd441489p-10},
+    };
+#else
+    const Float expected[2][4] = {
+        {0x1.3f0ea4p-1f, 0x1.7c01f8p-3f, 0x1.9b56f6p-6f, 0x1.56721cp-8f},
+        {0x1.1415d4p-2f, 0x1.9aa296p-5f, 0x1.eab8f6p-8f, 0x1.dd4b9p-10f},
+    };
+#endif
+    u8 pixels[3] = {17, 98, 143};
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    Float scale = 1.357f;
+    for (i32 e = 0; e < 2; ++e) {
+        CImage img = { .width = 1, .height = 1, .n_channels = 3, .fmt = CIMG_FMT_U8,
+                       .u8_encoding = e ? CIMG_ENC_SRGB : CIMG_ENC_LINEAR, .pixels_u8 = pixels };
+        PbrtLight light;
+        bool ok = pbrt_light_init_image_infinite(&light, xf_identity(), img, false, nullptr, scale);
+        EXPECT_TRUE(ok);
+        if (!ok) return;
+        pbrt_light_preprocess(&light, (Bounds3f){vec3(-1, 0, 0), vec3(1, 0, 0)});
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), 0);
+        Vec2f uv = vec2(0.23f, 0.35f);
+        PbrtLightLeSample le = pbrt_light_sample_le(&light, uv, vec2(0.5f, 0.5f), &swl, 0, nullptr, nullptr);
+        SampledSpectrum phi = pbrt_light_phi(&light, &swl);
+        EXPECT_TRUE(le.valid);
+        for (i32 k = 0; k < 4; ++k) {
+            EXPECT_TRUE(le.L[k] == scale * expected[e][k]);
+            EXPECT_TRUE(phi[k] == 4 * PBRT_PI * PBRT_PI * scale * expected[e][k]);
+        }
+        for (i32 comp = 0; comp <= 1; ++comp) {
+            PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, uv, &swl, comp != 0, nullptr, nullptr);
+            EXPECT_TRUE(li.valid && li.pdf == PBRT_INV_4PI);
+            for (i32 k = 0; k < 4; ++k) EXPECT_TRUE(li.L[k] == scale * expected[e][k]);
+        }
+        pbrt_light_destroy(&light);
+    }
+}
+
+static void test_point_light_scale_order(void) {
+    f32 value = 0.713f;
+    CImage map = { .width = 1, .height = 1, .n_channels = 1, .fmt = CIMG_FMT_FLOAT, .pixels_f32 = &value };
+    PbrtLight lights[3];
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    Float intensity = 1.237f, scale = 1.357f;
+    pbrt_light_init_point(&lights[0], xf_identity(), pbrt_spec_param_const(intensity), scale, -1);
+    pbrt_light_init_spot(&lights[1], xf_identity(), pbrt_spec_param_const(intensity), scale, 45, 30, -1);
+    EXPECT_TRUE(pbrt_light_init_goniometric(&lights[2], xf_identity(), pbrt_spec_param_const(intensity),
+                                             scale, map, false, -1));
+    for (i32 i = 1; i < 16; ++i) {
+        Vec3f p = vec3(0.125f, 0.25f, 0.65f + i * 0.17f);
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(p, 0);
+        for (i32 j = 0; j < 3; ++j) {
+            PbrtLightLiSample li = pbrt_light_sample_li(&lights[j], ctx, vec2(0, 0), &swl, false, nullptr, nullptr);
+            Float emitted = scale * intensity;
+            if (j == 2) emitted *= value;
+            EXPECT_TRUE(li.valid && li.L[0] == emitted / v3_len_sq(p));
+        }
+    }
+    for (i32 j = 0; j < 3; ++j) pbrt_light_destroy(&lights[j]);
+}
+
 static void test_projection_goniometric_lights(void) {
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.45));
@@ -2381,7 +2492,7 @@ static void test_nanovdb_disk_equal_area_and_light_parity(void) {
 #endif
     }
 
-    /* 2. EqualAreaSquareToSphere FMA(-r, r, 1/2), (cosPhi * r) * rad, and portable sincosf rounding */
+    /* 2. EqualAreaSquareToSphere separately rounded r*r, (cosPhi * r) * rad, and portable sincosf rounding */
     {
         Float sc_s = PBRT_F(0.0), sc_c = PBRT_F(0.0);
         cf_sincos(test_u32_f32(0x3f8e53edu), &sc_s, &sc_c);
@@ -2400,17 +2511,17 @@ static void test_nanovdb_disk_equal_area_and_light_parity(void) {
 #ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_EQ_I64(test_f32_bits(ea0.x), 0xbf799e9fu);
         EXPECT_EQ_I64(test_f32_bits(ea0.y), 0x3c5f1292u);
-        EXPECT_EQ_I64(test_f32_bits(ea0.z), 0xbe62c3d2u);
+        EXPECT_EQ_I64(test_f32_bits(ea0.z), 0xbe62c3d0u);
 #else
         EXPECT_NEAR_F32(ea0.x, test_u32_f32(0xbf799e9fu), 1e-6);
         EXPECT_NEAR_F32(ea0.y, test_u32_f32(0x3c5f1292u), 1e-6);
-        EXPECT_NEAR_F32(ea0.z, test_u32_f32(0xbe62c3d2u), 1e-6);
+        EXPECT_TRUE(ea0.z == -0x1.c587a3ep-3);
 #endif
         Vec3f ea1 = pbrt_equal_area_square_to_sphere(vec2(test_u32_f32(0x3effb535u), test_u32_f32(0x3f0faf57u)));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-        EXPECT_EQ_I64(test_f32_bits(ea1.z), 0x3f7c1585u);
+        EXPECT_EQ_I64(test_f32_bits(ea1.z), 0x3f7c1584u);
 #else
-        EXPECT_NEAR_F32(ea1.z, test_u32_f32(0x3f7c1585u), 1e-6);
+        EXPECT_TRUE(ea1.z == 0x1.f82b0902099ep-1);
 #endif
     }
 
@@ -2889,6 +3000,9 @@ int c_main(int argc, char **argv) {
     TEST_RUN(ratio_tracking_535_guards);
 
     TEST_RUN(point_distant_spot_lights);
+    TEST_RUN(image_light_normalization);
+    TEST_RUN(byte_light_radiance);
+    TEST_RUN(point_light_scale_order);
     TEST_RUN(projection_goniometric_lights);
     TEST_RUN(uniform_infinite_light);
     TEST_RUN(image_infinite_rounded_uv);

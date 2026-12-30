@@ -461,6 +461,7 @@ pub const SubsurfaceMaterial = struct {
 
 pub const MixMaterial = struct {
     mat_id: [2]i32 = .{ -1, -1 },
+    keys: [2]u64 = .{ 0, 0 },
     amount_tex: i32 = -1, // float tex id, -1 -> constant 0.5
 };
 
@@ -538,8 +539,10 @@ pub fn materialKindFromName(name: []const u8) ?MaterialKind {
 
 /// v4 HashFloat(p, wo, mat0, mat1) with stable 64-bit material identities.
 pub fn materialMixHash(p: Vec3, wo: Vec3, mat_a: i32, mat_b: i32) Float {
-    // Six Floats and two 64-bit material identities, in that order. Use
-    // stable handles in place of process-specific tagged addresses.
+    return mixKeyHash(p, wo, @bitCast(@as(i64, mat_a)), @bitCast(@as(i64, mat_b)));
+}
+
+fn mixKeyHash(p: Vec3, wo: Vec3, key0: u64, key1: u64) Float {
     const Key = extern struct {
         p: Vec3,
         wo: Vec3,
@@ -552,8 +555,8 @@ pub fn materialMixHash(p: Vec3, wo: Vec3, mat_a: i32, mat_b: i32) Float {
     const key = Key{
         .p = p,
         .wo = wo,
-        .m0 = @bitCast(@as(i64, mat_a)),
-        .m1 = @bitCast(@as(i64, mat_b)),
+        .m0 = key0,
+        .m1 = key1,
     };
     const h = vm.murmurHash64A(std.mem.asBytes(&key), 0);
     return @as(Float, @floatFromInt(@as(u32, @truncate(h)))) * 0x1p-32;
@@ -1328,6 +1331,8 @@ pub const MaterialStore = struct {
     ) !i32 {
         var mat = Material.default(.mix);
         mat.data.mix.mat_id = .{ mat_a, mat_b };
+        // Hand-built materials have no names. The parser supplies name keys.
+        mat.data.mix.keys = .{ @bitCast(@as(i64, mat_a)), @bitCast(@as(i64, mat_b)) };
         mat.data.mix.amount_tex = amount_tex;
         return self.add(allocator, mat);
     }
@@ -1391,11 +1396,11 @@ pub const MaterialStore = struct {
                 cur = mx.mat_id[1];
             } else {
                 const u_draw: Float = if (use_hash)
-                    materialMixHash(
+                    mixKeyHash(
                         if (si) |s| s.p else Vec3.zero(),
                         if (si) |s| s.wo else Vec3.init(0.0, 0.0, 1.0),
-                        mx.mat_id[0],
-                        mx.mat_id[1],
+                        mx.keys[0],
+                        mx.keys[1],
                     )
                 else
                     u_cur;

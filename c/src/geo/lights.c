@@ -352,18 +352,28 @@ PBRT_INLINE bool cimg_remap_coords(i32 *px, i32 *py, i32 w, i32 h, CImgWrapMode 
     return true;
 }
 
+/* Keep U8 samples encoded up to the point of use. In FP64 the decoded
+ * sRGB table and linear values cannot be stored in float pixels losslessly. */
+PBRT_INLINE Float light_image_channel(const CImage *img, usize pixel, i32 c) {
+    usize idx = pixel * (usize)img->n_channels + (usize)c;
+    if (img->pixels_f32) return img->pixels_f32[idx];
+    if (!img->pixels_u8) return 0;
+    u8 value = img->pixels_u8[idx];
+    if (img->u8_encoding == CIMG_ENC_LINEAR ||
+        (img->alpha_linear && c == img->n_channels - 1))
+        return value / PBRT_F(255.0);
+    if (img->u8_encoding == CIMG_ENC_GAMMA && img->u8_gamma > 0)
+        return cf_pow(value / PBRT_F(255.0), img->u8_gamma);
+    return pbrt_srgb8_to_linear(value);
+}
+
 PBRT_INLINE Float cimg_get_channel(const CImage *img, i32 x, i32 y, i32 c, CImgWrapMode wrap) {
     if (!img || img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
         return PBRT_F(0.0);
     if (c < 0) c = 0;
     if (c >= img->n_channels) c = img->n_channels - 1;
     cimg_remap_coords(&x, &y, img->width, img->height, wrap);
-    usize idx = ((usize)y * (usize)img->width + (usize)x) * (usize)img->n_channels + (usize)c;
-    if (img->pixels_f32)
-        return img->pixels_f32[idx];
-    if (img->pixels_u8)
-        return pbrt_srgb_to_linear((Float)img->pixels_u8[idx] * (PBRT_F(1.0) / PBRT_F(255.0)));
-    return PBRT_F(0.0);
+    return light_image_channel(img, (usize)y * (usize)img->width + (usize)x, c);
 }
 
 static Vec3f cimg_lookup_nearest_rgb(const CImage *img, Vec2f uv, CImgWrapMode wrap) {
@@ -407,9 +417,77 @@ static Vec3f cimg_bilerp_rgb(const CImage *img, Vec2f uv, CImgWrapMode wrap) {
         Float v1 = cimg_get_channel(img, xi + 1, yi, ch, wrap);
         Float v2 = cimg_get_channel(img, xi, yi + 1, ch, wrap);
         Float v3 = cimg_get_channel(img, xi + 1, yi + 1, ch, wrap);
-        out[c] = cf_fma(w11, v3, cf_fma(w01, v2, cf_fma(w00, v0, w10 * v1)));
+        out[c] = w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
     }
     return vec3(out[0], out[1], out[2]);
+}
+
+Float pbrt_light_image_average(const CImage *img, usize pixel) {
+    Float r = light_image_channel(img, pixel, 0);
+    if (img->n_channels < 3) return r;
+    return (r + light_image_channel(img, pixel, 1) + light_image_channel(img, pixel, 2)) / 3;
+}
+
+Float pbrt_light_image_mean_luminance(const CImage *img, const RGBColorSpace *cs) {
+    usize n = (usize)img->width * (usize)img->height;
+    Float sum = 0;
+    // Accumulate one channel at a time, in Image::GetChannel order.
+    for (usize p = 0; p < n; ++p) {
+        if (img->n_channels < 3) sum += light_image_channel(img, p, 0);
+        else for (i32 c = 0; c < 3; ++c)
+            sum += light_image_channel(img, p, c) * cs->xyz_from_rgb.m[1][c];
+    }
+    return n ? sum / (Float)n : 0;
+}
+
+Float pbrt_light_image_illuminance(const CImage *img, const RGBColorSpace *cs) {
+    i32 w = img->width, h = img->height;
+    if (w <= 0 || h <= 0) return 0;
+    f64 sum = 0;
+    for (i32 y = 0; y < h; ++y) {
+        Float v = (y + 0.5f) / (Float)h;
+        for (i32 x = 0; x < w; ++x) {
+            Float u = (x + 0.5f) / (Float)w;
+            Float z = pbrt_equal_area_square_to_sphere(vec2(u, v)).z;
+            if (z <= 0) continue;
+            usize p = (usize)y * (usize)w + (usize)x;
+            if (img->n_channels < 3) sum += (f64)light_image_channel(img, p, 0) * z;
+            else for (i32 c = 0; c < 3; ++c)
+                sum += (f64)light_image_channel(img, p, c) * cs->xyz_from_rgb.m[1][c] * z;
+        }
+    }
+    return (Float)(sum * (4 * PBRT_PI / ((f64)w * h)));
+}
+
+bool pbrt_light_goniometric_image(const CImage *src, CImage *dst, Float *sum_y) {
+    // GoniometricLight::Create stores the RGB average in the original format
+    // before using the Y image for normalization, sampling, and evaluation.
+    if (src->width <= 0 || src->height <= 0 || src->n_channels <= 0) return false;
+    usize n = (usize)src->width * (usize)src->height;
+    bool bytes = src->pixels_u8 && !src->pixels_f32;
+    *dst = (CImage){ .width = src->width, .height = src->height, .n_channels = 1,
+                    .fmt = bytes ? CIMG_FMT_U8 : src->fmt, .colorspace = src->colorspace,
+                    .u8_encoding = src->u8_encoding, .u8_gamma = src->u8_gamma };
+    if (bytes) dst->pixels_u8 = sys_alloc(n);
+    else dst->pixels_f32 = sys_alloc(n * sizeof(f32));
+    if (!dst->pixels_f32 && !dst->pixels_u8) return false;
+    *sum_y = 0;
+    for (usize p = 0; p < n; ++p) {
+        Float y = pbrt_light_image_average(src, p);
+        if (!bytes) {
+            dst->pixels_f32[p] = src->fmt == CIMG_FMT_HALF ? half_to_f32(f32_to_half((f32)y)) : (f32)y;
+        } else if (src->n_channels < 3) {
+            dst->pixels_u8[p] = src->pixels_u8[p * (usize)src->n_channels];
+        } else if (src->u8_encoding == CIMG_ENC_LINEAR || src->u8_encoding == CIMG_ENC_GAMMA) {
+            if (src->u8_encoding == CIMG_ENC_GAMMA && src->u8_gamma > 0)
+                y = cf_pow(y, PBRT_F(1.0) / src->u8_gamma);
+            dst->pixels_u8[p] = (u8)cf_clamp(255 * y + PBRT_F(0.5), 0, 255);
+        } else {
+            dst->pixels_u8[p] = pbrt_linear_to_srgb8(y);
+        }
+        *sum_y += light_image_channel(dst, p, 0);
+    }
+    return true;
 }
 
 PBRT_INLINE Float cimg_pixel_avg(const CImage *img, i32 x, i32 y) {
@@ -1590,17 +1668,15 @@ static bool portal_image_from_render(const PbrtLight *l, Vec3f w_render,
     Float alpha = cf_atan2(w.x, w.z);
     Float beta  = cf_atan2(w.y, w.z);
     if (out_uv) {
-        *out_uv = vec2(cf_clamp((alpha + PBRT_PI_OVER_2) * PBRT_INV_PI, PBRT_F(0.0), PBRT_F(1.0)),
-                       cf_clamp((beta + PBRT_PI_OVER_2) * PBRT_INV_PI, PBRT_F(0.0), PBRT_F(1.0)));
+        *out_uv = vec2(cf_clamp((alpha + PBRT_PI_OVER_2) / PBRT_PI, PBRT_F(0.0), PBRT_F(1.0)),
+                       cf_clamp((beta + PBRT_PI_OVER_2) / PBRT_PI, PBRT_F(0.0), PBRT_F(1.0)));
     }
     return true;
 }
 
 static Vec3f portal_render_from_image(const PbrtLight *l, Vec2f uv, Float *out_duv_dw) {
-    Float u = cf_clamp(uv.x, PBRT_F(1e-6), PBRT_F(1.0) - PBRT_F(1e-6));
-    Float v = cf_clamp(uv.y, PBRT_F(1e-6), PBRT_F(1.0) - PBRT_F(1e-6));
-    Float alpha = -PBRT_PI_OVER_2 + u * PBRT_PI;
-    Float beta  = -PBRT_PI_OVER_2 + v * PBRT_PI;
+    Float alpha = -PBRT_PI_OVER_2 + uv.x * PBRT_PI;
+    Float beta  = -PBRT_PI_OVER_2 + uv.y * PBRT_PI;
     Float x = cf_tan(alpha), y = cf_tan(beta);
     Vec3f w = v3_norm(vec3(x, y, PBRT_F(1.0)));
     if (out_duv_dw)
@@ -1671,6 +1747,29 @@ void pbrt_light_init_spot(PbrtLight *l, Transform render_from_light, PbrtSpecPar
     l->alpha_tex_id = -1;
 }
 
+PBRT_INLINE Float projection_jacobian(const PbrtLight *l, i32 x, i32 y) {
+    // The reference forms these raster fractions in float, even in FP64.
+    Vec2f uv = vec2((x + 0.5f) / l->image.width, (y + 0.5f) / l->image.height);
+    Vec2f ps = bounds2f_lerp(l->proj_screen_bounds, uv);
+    Vec3f wl = v3_norm(xf_point(&l->proj_light_from_screen, vec3(ps.x, ps.y, 0)));
+    return wl.z * wl.z * wl.z;
+}
+
+Float pbrt_light_projection_power(const PbrtLight *l) {
+    const CImage *img = &l->image;
+    Float sum = 0;
+    for (i32 y = 0; y < img->height; ++y) {
+        for (i32 x = 0; x < img->width; ++x) {
+            usize p = (usize)y * img->width + x;
+            Float dwdA = projection_jacobian(l, x, y);
+            if (img->n_channels < 3) sum += light_image_channel(img, p, 0) * dwdA;
+            else for (i32 c = 0; c < 3; ++c)
+                sum += light_image_channel(img, p, c) * l->image_cs->xyz_from_rgb.m[1][c] * dwdA;
+        }
+    }
+    return l->proj_area * sum / (Float)((usize)img->width * img->height);
+}
+
 bool pbrt_light_init_projection(PbrtLight *l, Transform render_from_light,
                                 CImage image, bool owns_image, const RGBColorSpace *cs,
                                 Float scale, Float fov_deg, i32 medium_id) {
@@ -1688,7 +1787,7 @@ bool pbrt_light_init_projection(PbrtLight *l, Transform render_from_light,
     l->scale = scale;
     l->medium_id = medium_id;
     l->proj_fov = fov_deg;
-    l->proj_hither = PBRT_F(1e-3);
+    l->proj_hither = 1e-3f;
     l->alpha_tex_id = -1;
 
     Float aspect = (Float)image.width / (Float)image.height;
@@ -1696,20 +1795,16 @@ bool pbrt_light_init_projection(PbrtLight *l, Transform render_from_light,
         l->proj_screen_bounds = (Bounds2f){ { -aspect, -PBRT_F(1.0) }, { aspect, PBRT_F(1.0) } };
     else
         l->proj_screen_bounds = (Bounds2f){ { -PBRT_F(1.0), -PBRT_F(1.0) / aspect }, { PBRT_F(1.0), PBRT_F(1.0) / aspect } };
-    l->proj_screen_from_light = xf_perspective(fov_deg, l->proj_hither, PBRT_F(1e30));
+    l->proj_screen_from_light = xf_perspective(fov_deg, l->proj_hither, 1e30f);
     l->proj_light_from_screen = xf_invert(l->proj_screen_from_light);
     Float opposite = cf_tan(pbrt_radians(fov_deg) * PBRT_F(0.5));
-    l->proj_area = PBRT_F(4.0) * opposite * opposite * (aspect > PBRT_F(1.0) ? aspect : (PBRT_F(1.0) / aspect));
+    l->proj_area = PBRT_F(4.0) * (opposite * opposite) * (aspect > PBRT_F(1.0) ? aspect : (PBRT_F(1.0) / aspect));
 
     i32 w = image.width, h = image.height;
     Float *d = (Float *)sys_alloc((usize)w * (usize)h * sizeof(Float));
     for (i32 y = 0; y < h; ++y) {
         for (i32 x = 0; x < w; ++x) {
-            Vec2f ps = bounds2f_lerp(l->proj_screen_bounds,
-                                     vec2(((Float)x + PBRT_F(0.5)) / (Float)w, ((Float)y + PBRT_F(0.5)) / (Float)h));
-            Vec3f wl = v3_norm(xf_point(&l->proj_light_from_screen, vec3(ps.x, ps.y, PBRT_F(0.0))));
-            Float ct = cf_max(PBRT_F(0.0), wl.z);
-            Float dwdA = ct * ct * ct;
+            Float dwdA = projection_jacobian(l, x, y);
             d[(usize)y * (usize)w + (usize)x] = cimg_pixel_avg(&l->image, x, y) * dwdA;
         }
     }
@@ -1830,25 +1925,21 @@ static void portal_resample_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     PbrtLight *l = c->l;
     const CImage *eq = c->eq_img;
     i32 w = c->w, h = c->h;
-    Float inv_w = PBRT_F(1.0) / (Float)w, inv_h = PBRT_F(1.0) / (Float)h;
-
     for (i32 y = (i32)y0; y < (i32)y1; ++y) {
-        Float v = ((Float)y + PBRT_F(0.5)) * inv_h;
+        Float v = (y + 0.5f) / h;
         for (i32 x = 0; x < w; ++x) {
-            Float u = ((Float)x + PBRT_F(0.5)) * inv_w;
+            Float u = (x + 0.5f) / w;
             Float duv_dw = PBRT_F(0.0);
             Vec3f wr = portal_render_from_image(l, vec2(u, v), &duv_dw);
             Vec3f wl = v3_norm(xf_inv_vec(&l->render_from_light, wr));
             Vec2f uv_eq = pbrt_equal_area_sphere_to_square(wl);
             Vec3f rgb = cimg_bilerp_rgb(eq, uv_eq, CIMG_WRAP_OCTAHEDRAL);
-            Float r = cf_max(PBRT_F(0.0), rgb.x);
-            Float g = cf_max(PBRT_F(0.0), rgb.y);
-            Float b = cf_max(PBRT_F(0.0), rgb.z);
             usize p_idx = (usize)y * (usize)w + (usize)x;
-            l->image.pixels_f32[p_idx * 3 + 0] = r;
-            l->image.pixels_f32[p_idx * 3 + 1] = g;
-            l->image.pixels_f32[p_idx * 3 + 2] = b;
-            c->dist_vals[p_idx] = (r + g + b) * (PBRT_F(1.0) / PBRT_F(3.0)) * duv_dw;
+            f32 *dst = l->image.pixels_f32 + p_idx * 3;
+            dst[0] = (f32)rgb.x;
+            dst[1] = (f32)rgb.y;
+            dst[2] = (f32)rgb.z;
+            c->dist_vals[p_idx] = pbrt_light_image_average(&l->image, p_idx) * duv_dw;
         }
     }
 }
@@ -1987,7 +2078,7 @@ static SampledSpectrum proj_eval_i(const PbrtLight *l, Vec3f w, const SampledWav
 static SampledSpectrum gonio_eval_i(const PbrtLight *l, Vec3f w, const SampledWavelengths *swl) {
     Vec2f uv = pbrt_equal_area_sphere_to_square(w);
     Float v = cf_max(PBRT_F(0.0), cimg_lookup_nearest_ch0(&l->image, uv, CIMG_WRAP_OCTAHEDRAL));
-    return spec_splat(l->scale * v) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
+    return spec_splat(l->scale) * pbrt_spec_param_sample_tabulated(&l->spec, swl) * spec_splat(v);
 }
 
 static SampledSpectrum spot_eval_i(const PbrtLight *l, Vec3f w, const SampledWavelengths *swl) {
@@ -2090,7 +2181,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
         Float d2 = v3_len_sq(d);
         if (d2 == PBRT_F(0.0)) return out;
         out.wi = v3_div(d, cf_sqrt(d2));
-        out.L = spec_splat(l->scale / d2) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
+        out.L = spec_splat(l->scale) * pbrt_spec_param_sample_tabulated(&l->spec, swl) / spec_splat(d2);
         out.pdf = PBRT_F(1.0);
         out.p_light = p;
         out.valid = true;
@@ -2357,7 +2448,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         Vec3f w = v3_norm(xf_point(&l->proj_light_from_screen, vec3(ps.x, ps.y, PBRT_F(0.0))));
         Float ct = w.z;
         if (!(ct > PBRT_F(0.0))) return out;
-        Float pdf_dir = pdf * bounds2f_area(l->proj_screen_bounds) / (l->proj_area * ct * ct * ct);
+        Float pdf_dir = pdf * bounds2f_area(l->proj_screen_bounds) / (l->proj_area * (ct * ct * ct));
         Vec2f uv = bounds2f_offset(l->proj_screen_bounds, ps);
         Vec3f rgb = v3_max(cimg_lookup_nearest_rgb(&l->image, uv, CIMG_WRAP_CLAMP), vec3_splat(PBRT_F(0.0)));
         Ray r_world = xf_ray(&l->render_from_light, ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), w, time, l->medium_id));
@@ -2550,7 +2641,7 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
                 ps.y >= l->proj_screen_bounds.pmin.y && ps.y <= l->proj_screen_bounds.pmax.y) {
                 Float ct = wl.z;
                 pdir = pbrt_pc2d_pdf(&l->distrib, vec2(ps.x, ps.y)) *
-                       bounds2f_area(l->proj_screen_bounds) / (l->proj_area * ct * ct * ct);
+                       bounds2f_area(l->proj_screen_bounds) / (l->proj_area * (ct * ct * ct));
             }
         }
         break;
@@ -2612,11 +2703,7 @@ SampledSpectrum pbrt_light_phi(const PbrtLight *l, const SampledWavelengths *swl
         SampledSpectrum sum = spec_zero();
         for (i32 y = 0; y < h; ++y) {
             for (i32 x = 0; x < w; ++x) {
-                Vec2f ps = bounds2f_lerp(l->proj_screen_bounds,
-                                         vec2(((Float)x + PBRT_F(0.5)) / (Float)w, ((Float)y + PBRT_F(0.5)) / (Float)h));
-                Vec3f wl = v3_norm(xf_point(&l->proj_light_from_screen, vec3(ps.x, ps.y, PBRT_F(0.0))));
-                Float ct = cf_max(PBRT_F(0.0), wl.z);
-                Float dwdA = ct * ct * ct;
+                Float dwdA = projection_jacobian(l, x, y);
                 Vec3f rgb = vec3(cf_max(PBRT_F(0.0), cimg_get_channel(&l->image, x, y, 0, CIMG_WRAP_CLAMP)),
                                  cf_max(PBRT_F(0.0), cimg_get_channel(&l->image, x, y, 1, CIMG_WRAP_CLAMP)),
                                  cf_max(PBRT_F(0.0), cimg_get_channel(&l->image, x, y, 2, CIMG_WRAP_CLAMP)));
@@ -2666,7 +2753,7 @@ SampledSpectrum pbrt_light_phi(const PbrtLight *l, const SampledWavelengths *swl
         SampledSpectrum sum = spec_zero();
         for (i32 y = 0; y < h; ++y) {
             for (i32 x = 0; x < w; ++x) {
-                Vec2f st = vec2(((Float)x + PBRT_F(0.5)) / (Float)w, ((Float)y + PBRT_F(0.5)) / (Float)h);
+                Vec2f st = vec2((x + 0.5f) / w, (y + 0.5f) / h);
                 Float duv_dw = PBRT_F(0.0);
                 (void)portal_render_from_image(l, st, &duv_dw);
                 if (!(duv_dw > PBRT_F(0.0))) continue;

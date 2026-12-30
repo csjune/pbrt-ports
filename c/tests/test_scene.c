@@ -750,6 +750,49 @@ static void test_realistic_camera_file_loc_lifetime(void) {
     (void)sys_rmdir(dir);
 }
 
+static void test_mix_name_keys(void) {
+    /* CPU choices for 64 points. The first two pairs share the same
+     * concatenation. Reversing declaration order must leave each mask intact. */
+    static const struct { const char *a, *b; u64 mask32, mask64; } cases[] = {
+        {"ab", "c", 0x36d7f7e5f4350a19ULL, 0x27f8c838cab2aeadULL},
+        {"a", "bc", 0x41e077462de70e1cULL, 0x7fe22efe26abb169ULL},
+        {"caf\xc3\xa9", "silver", 0xf8088b5507754aa8ULL, 0x50f14b02681b0785ULL}
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        for (int reverse = 0; reverse < 2; ++reverse) {
+            char src[512];
+            c_snprintf(src, sizeof(src),
+                       "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\n"
+                       "MakeNamedMaterial \"%s\" \"string type\" \"diffuse\"\n"
+                       "MakeNamedMaterial \"%s\" \"string type\" \"diffuse\"\n"
+                       "Material \"mix\" \"string materials\" [\"%s\" \"%s\"]\nShape \"disk\"\n",
+                       reverse ? cases[i].b : cases[i].a, reverse ? cases[i].a : cases[i].b,
+                       cases[i].a, cases[i].b);
+            PbrtScene scene = {};
+            PbrtParseError err = {};
+            PbrtSceneOptions opts = pbrt_scene_options_default();
+            bool ok = pbrt_scene_build_string(src, strlen(src), "mix.pbrt", &opts, &scene, &err);
+            EXPECT_TRUE(ok);
+            int found = 0;
+            for (i32 j = 0; ok && j < scene.materials.n_materials; ++j) {
+                const PbrtMaterial *m = pbrt_mat_store_get(&scene.materials, j);
+                if (m->kind != PBRT_MAT_MIX) continue;
+                ++found;
+                u64 mask = 0;
+                SurfaceInteraction si = { .wo = vec3(0, 0, 1) };
+                for (int k = 0; k < 64; ++k) {
+                    si.p = vec3((Float)k, 0, 0);
+                    i32 id = pbrt_material_resolve_mix(&scene.materials, &scene.textures, j, &si, -1);
+                    if (id == m->mix.mat_id[1]) mask |= 1ULL << k;
+                }
+                EXPECT_TRUE(mask == (sizeof(Float) == 4 ? cases[i].mask32 : cases[i].mask64));
+            }
+            EXPECT_EQ_I64(found, 1);
+            pbrt_scene_destroy(&scene);
+        }
+    }
+}
+
 static void test_integrator_error_locations(void) {
     static const struct { const char *params, *msg; } cases[] = {
         {"\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive"},
@@ -1043,6 +1086,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(ptex_texture_scene);
         TEST_RUN(realistic_camera_file_loc_lifetime);
         TEST_RUN(reject_nested_object_instance);
+        TEST_RUN(mix_name_keys);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(iss51_anim_curves_and_point_filter);

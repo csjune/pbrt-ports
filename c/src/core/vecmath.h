@@ -808,13 +808,15 @@ PBRT_INLINE Vec3f pbrt_equal_area_square_to_sphere(Vec2f p) {
     Float r = PBRT_F(1.0) - d;
 
     Float phi = ((r == PBRT_F(0.0)) ? PBRT_F(1.0) : ((vp - up) / r + PBRT_F(1.0))) * PBRT_PI_OVER_4;
-    Float z = cf_copysign(cf_fma(-r, r, PBRT_F(1.0)), signed_dist);
+    // Round the squared radius before both subtractions as in EqualAreaSquareToSphere.
+    Float r2 = r * r;
+    Float z = cf_copysign(PBRT_F(1.0) - r2, signed_dist);
 
     Float sp, cp;
     cf_sincos(phi, &sp, &cp);
     Float cos_phi = cf_copysign(cp, u);
     Float sin_phi = cf_copysign(sp, v);
-    Float rad = cf_safe_sqrt(cf_fma(-r, r, PBRT_F(2.0)));
+    Float rad = cf_safe_sqrt(PBRT_F(2.0) - r2);
     return (Vec3f){ (cos_phi * r) * rad, (sin_phi * r) * rad, z };
 }
 

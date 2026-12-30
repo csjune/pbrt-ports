@@ -318,6 +318,13 @@ void pbrt_light_init_distant(PbrtLight *l, Transform render_from_light, PbrtSpec
 void pbrt_light_init_spot(PbrtLight *l, Transform render_from_light, PbrtSpecParam I,
                           Float scale, Float total_width_deg, Float falloff_start_deg, i32 medium_id);
 
+/* Image-light normalization uses the same decoded pixels as lookup. */
+Float pbrt_light_image_average(const CImage *img, usize pixel);
+Float pbrt_light_image_mean_luminance(const CImage *img, const RGBColorSpace *cs);
+Float pbrt_light_image_illuminance(const CImage *img, const RGBColorSpace *cs);
+Float pbrt_light_projection_power(const PbrtLight *l);
+bool pbrt_light_goniometric_image(const CImage *src, CImage *dst, Float *sum_y);
+
 bool pbrt_light_init_projection(PbrtLight *l, Transform render_from_light,
                                 CImage image, bool owns_image, const RGBColorSpace *cs,
                                 Float scale, Float fov_deg, i32 medium_id);

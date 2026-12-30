@@ -1504,6 +1504,39 @@ public class AliasTableTests
 
 public class SummedAreaTests
 {
+    [Theory]
+    [InlineData(2, 1)]
+    [InlineData(3, 1)]
+    [InlineData(10, 9)]
+    public void OneUlpWindowRetainsItsMass(int n, int k)
+    {
+        foreach (bool vertical in new[] { false, true })
+        {
+            Array2D<Float> values = new(vertical ? 1 : n, vertical ? n : 1);
+            values[vertical ? 0 : k - 1, vertical ? k - 1 : 0] = 2;
+            values[vertical ? 0 : k, vertical ? k : 0] = 1;
+            SummedAreaTable sat = new(values);
+            WindowedPiecewiseConstant2D dist = new(values);
+            Bounds2f Window(Float lo, Float hi) =>
+                new(new Point2f(vertical ? 0 : lo, vertical ? lo : 0),
+                    new Point2f(vertical ? 1 : hi, vertical ? hi : 1));
+            Float edge = (Float)k / n, high = NextFloatUp(edge);
+            Bounds2f b = Window(edge, high);
+            Assert.Equal(high - edge, sat.Integral(b));
+            Assert.Equal((Float)0, sat.Integral(Window(1, 1)));
+            foreach (Float u in new Float[] { 0, .5f, OneMinusEpsilon })
+            {
+                var p = dist.Sample(new Point2f(u, u), b, out Float pdf);
+                Assert.True(p.HasValue);
+                Assert.True(Inside(p.Value, b));
+                Assert.Equal(1 / (high - edge), pdf);
+                Assert.Equal(pdf, dist.PDF(p.Value, b));
+            }
+            Float left = NextFloatDown(edge), right = NextFloatUp(high);
+            Assert.Equal(2 * (edge - left) + (right - edge), sat.Integral(Window(left, right)));
+        }
+    }
+
     [Fact]
     public void SparseWindowEndpoints()
     {

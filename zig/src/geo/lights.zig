@@ -210,8 +210,7 @@ pub const SummedAreaTable = struct {
 
     // A normalized k/n can sit a fraction of a texel across the boundary
     // when promoted to double. Snap only exact Float encodings of k/n.
-    fn gridCoordinate(value: Float, n: i32) f64 {
-        const p = types.fclamp(value, 0, 1);
+    fn gridCoordinate(p: Float, n: i32) f64 {
         const q = @as(f64, p) * @as(f64, @floatFromInt(n));
         if ((n & (n - 1)) != 0) {
             const k: i32 = @intFromFloat(q + 0.5);
@@ -234,33 +233,118 @@ pub const SummedAreaTable = struct {
             dx * (1.0 - dy) * v10 + dx * dy * v11;
     }
 
-    pub fn integral(self: *const SummedAreaTable, extent: Bounds2) Float {
-        if (self.sum.len == 0 or self.nx <= 0 or self.ny <= 0) return 0.0;
-        const x0 = gridCoordinate(extent.pmin.x, self.nx);
-        const x1 = gridCoordinate(extent.pmax.x, self.nx);
-        const y0 = gridCoordinate(extent.pmin.y, self.ny);
-        const y1 = gridCoordinate(extent.pmax.y, self.ny);
-        const s = (self.lookup(x1, y1) - self.lookup(x0, y1)) +
-            (self.lookup(x0, y0) - self.lookup(x1, y0));
-        const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
-        return @floatCast(types.f64Max(s / area_n, 0.0));
+    // Occupied cell indices and fractional coverage at the two ends of an axis.
+    const Span = struct { a: i32, b: i32, first: f64, last: f64 };
+
+    fn boundary(i: i32, n: i32) Float {
+        return @as(Float, @floatFromInt(i)) / @as(Float, @floatFromInt(n));
     }
 
-    // Interpolate within the selected column. Rounded k/n coordinates can
-    // include enough of a bright adjacent column to select an empty row.
-    fn columnPrefix(self: *const SummedAreaTable, x: i32, y: Float) f64 {
-        const sy = gridCoordinate(y, self.ny);
+    fn isThin(lo: Float, hi: Float, n: i32, a: f64, b: f64) bool {
+        if (b - a > 2) return false;
+        // The first boundary at or above lo starts a full cell only if it fits.
+        var k: i32 = @intFromFloat(a);
+        if (lo > boundary(k, n)) k += 1;
+        return k >= n or hi < boundary(k + 1, n);
+    }
+
+    fn span(lo: Float, hi: Float, n: i32, a: f64, b: f64) Span {
+        // Multiplication by n may collapse both endpoints onto a grid line.
+        // Resolve the side and the clipped width in the original coordinates.
+        var i = @min(@as(i32, @intFromFloat(a)), n - 1);
+        var j = @min(@as(i32, @intFromFloat(b)), n - 1);
+        if (i > 0 and lo < boundary(i, n)) {
+            i -= 1;
+        } else if (i < n - 1 and lo >= boundary(i + 1, n)) {
+            i += 1;
+        }
+        if (j > 0 and hi <= boundary(j, n)) {
+            j -= 1;
+        } else if (j < n - 1 and hi > boundary(j + 1, n)) {
+            j += 1;
+        }
+
+        const cut_left = lo > boundary(i, n);
+        const cut_right = hi < boundary(j + 1, n);
+        const nf: f64 = @floatFromInt(n);
+        if (i == j) {
+            const thin = cut_left or cut_right;
+            const width = if (thin) (@as(f64, hi) - lo) * nf else 1;
+            return .{ .a = i, .b = j, .first = width, .last = 0 };
+        }
+        const first = if (cut_left) (@as(f64, boundary(i + 1, n)) - lo) * nf else 1;
+        const last = if (cut_right) (@as(f64, hi) - boundary(j, n)) * nf else 1;
+        return .{ .a = i, .b = j, .first = first, .last = last };
+    }
+
+    inline fn prefix(self: *const SummedAreaTable, x0: i32, x1: i32, y: i32) f64 {
+        return self.lookupInt(x1, y) - self.lookupInt(x0, y);
+    }
+
+    // Subtract integer prefixes before weighting narrow strips. Interpolating
+    // the large cumulative sums first can erase an entire fractional texel.
+    fn strip(self: *const SummedAreaTable, x0: i32, x1: i32, y: Span) f64 {
+        const a = self.prefix(x0, x1, y.a);
+        const b = self.prefix(x0, x1, y.a + 1);
+        var s = y.first * (b - a);
+        if (y.b > y.a) {
+            var c = b;
+            if (y.b > y.a + 1) {
+                c = self.prefix(x0, x1, y.b);
+                s += c - b;
+            }
+            s += y.last * (self.prefix(x0, x1, y.b + 1) - c);
+        }
+        return s;
+    }
+
+    pub fn integral(self: *const SummedAreaTable, extent: Bounds2) Float {
+        if (self.sum.len == 0 or self.nx <= 0 or self.ny <= 0) return 0;
+        const lx = types.fclamp(extent.pmin.x, 0, 1);
+        const hx = types.fclamp(extent.pmax.x, 0, 1);
+        const ly = types.fclamp(extent.pmin.y, 0, 1);
+        const hy = types.fclamp(extent.pmax.y, 0, 1);
+        if (!(lx < hx and ly < hy)) return 0;
+        const x0 = gridCoordinate(lx, self.nx);
+        const x1 = gridCoordinate(hx, self.nx);
+        const y0 = gridCoordinate(ly, self.ny);
+        const y1 = gridCoordinate(hy, self.ny);
+        const area: f64 = @floatFromInt(@as(i64, self.nx) * self.ny);
+        if (isThin(lx, hx, self.nx, x0, x1) or isThin(ly, hy, self.ny, y0, y1)) {
+            const x = span(lx, hx, self.nx, x0, x1);
+            const y = span(ly, hy, self.ny, y0, y1);
+            var s = x.first * self.strip(x.a, x.a + 1, y);
+            if (x.b > x.a + 1) s += self.strip(x.a + 1, x.b, y);
+            if (x.b > x.a) s += x.last * self.strip(x.b, x.b + 1, y);
+            return @floatCast(types.f64Max(s / area, 0));
+        }
+        const s = (self.lookup(x1, y1) - self.lookup(x0, y1)) +
+            (self.lookup(x0, y0) - self.lookup(x1, y0));
+        return @floatCast(types.f64Max(s / area, 0));
+    }
+
+    // Cache the lower endpoint for all the conditional CDF queries.
+    const Column = struct { x: i32, lo: Float, y0: f64, bottom: f64 };
+
+    fn columnPrefix(self: *const SummedAreaTable, x: i32, sy: f64) f64 {
         const j: i32 = @intFromFloat(sy);
         const t = sy - @as(f64, @floatFromInt(j));
-        const a = self.lookupInt(x + 1, j) - self.lookupInt(x, j);
-        const b = self.lookupInt(x + 1, j + 1) - self.lookupInt(x, j + 1);
+        const a = self.prefix(x, x + 1, j);
+        const b = self.prefix(x, x + 1, j + 1);
         return (1 - t) * a + t * b;
     }
 
-    fn columnIntegral(self: *const SummedAreaTable, x: i32, bottom: f64, hi: Float) Float {
-        const s = self.columnPrefix(x, hi) - bottom;
-        const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
-        return @floatCast(types.f64Max(s / area_n, 0));
+    fn columnIntegral(self: *const SummedAreaTable, col: Column, ymax: Float) Float {
+        const hi = types.fclamp(ymax, 0, 1);
+        if (!(col.lo < hi)) return 0;
+        const y1 = gridCoordinate(hi, self.ny);
+        const area: f64 = @floatFromInt(@as(i64, self.nx) * self.ny);
+        if (isThin(col.lo, hi, self.ny, col.y0, y1)) {
+            const y = span(col.lo, hi, self.ny, col.y0, y1);
+            return @floatCast(types.f64Max(self.strip(col.x, col.x + 1, y) / area, 0));
+        }
+        const s = self.columnPrefix(col.x, y1) - col.bottom;
+        return @floatCast(types.f64Max(s / area, 0));
     }
 };
 
@@ -301,7 +385,7 @@ pub const WindowedPiecewiseConstant2D = struct {
     }
 
     // A null column selects the x marginal. Otherwise sample y in that column.
-    inline fn sampleBisect(sat: *const SummedAreaTable, b: Bounds2, u: Float, integral: Float, column: ?i32, bottom: f64) ?Float {
+    inline fn sampleBisect(sat: *const SummedAreaTable, b: Bounds2, u: Float, integral: Float, column: ?SummedAreaTable.Column) ?Float {
         const n = if (column == null) sat.nx else sat.ny;
         const nf: Float = @floatFromInt(n);
         var lo = if (column == null) b.pmin.x else b.pmin.y;
@@ -323,7 +407,7 @@ pub const WindowedPiecewiseConstant2D = struct {
                 end = mid;
                 continue;
             }
-            const f = if (column) |x| sat.columnIntegral(x, bottom, edge) / integral else blk: {
+            const f = if (column) |col| sat.columnIntegral(col, edge) / integral else blk: {
                 var bx = b;
                 bx.pmax.x = edge;
                 break :blk sat.integral(bx) / integral;
@@ -355,15 +439,17 @@ pub const WindowedPiecewiseConstant2D = struct {
         if (!(b_int > 0.0)) return null;
 
         var p: Vec2 = .{};
-        p.x = sampleBisect(&self.sat, b, u.x, b_int, null, 0) orelse return null;
+        p.x = sampleBisect(&self.sat, b, u.x, b_int, null) orelse return null;
 
         const nxf: Float = @floatFromInt(self.nx);
         const x = std.math.clamp(@as(i32, @intFromFloat(p.x * nxf)), 0, self.nx - 1);
-        const bottom = self.sat.columnPrefix(x, b.pmin.y);
-        const cond_int = self.sat.columnIntegral(x, bottom, b.pmax.y);
+        const lo = types.fclamp(b.pmin.y, 0, 1);
+        const y0 = SummedAreaTable.gridCoordinate(lo, self.ny);
+        const column = SummedAreaTable.Column{ .x = x, .lo = lo, .y0 = y0, .bottom = self.sat.columnPrefix(x, y0) };
+        const cond_int = self.sat.columnIntegral(column, b.pmax.y);
         if (!(cond_int > 0.0)) return null;
 
-        p.y = sampleBisect(&self.sat, b, u.y, cond_int, x, bottom) orelse return null;
+        p.y = sampleBisect(&self.sat, b, u.y, cond_int, column) orelse return null;
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
 
@@ -5012,6 +5098,68 @@ test "portal conditional sampling stays in the selected column" {
     }
 }
 
+test "portal thin integral retains one ULP of positive support" {
+    const t = std.testing;
+    // The last texel has unit density. Interpolated prefixes on opposite
+    // edges of a one-ULP window may round to the same double.
+    for (1..4) |axes| {
+        const nx: i32 = if (axes & 1 != 0) 2 else 1;
+        const ny: i32 = if (axes & 2 != 0) 2 else 1;
+        var values: [4]Float = @splat(2);
+        values[@intCast(nx * ny - 1)] = 1;
+        var d = try WindowedPiecewiseConstant2D.init(t.allocator, &values, nx, ny);
+        defer d.deinit(t.allocator);
+        for ([_]Float{ 0.5, vm.nextFloatDown(1) }) |lo| {
+            const hi = vm.nextFloatUp(lo);
+            const a = Vec2.init(if (nx == 2) lo else 0, if (ny == 2) lo else 0);
+            const b = Vec2.init(if (nx == 2) hi else 1, if (ny == 2) hi else 1);
+            const window = Bounds2.init(a, b);
+            const area = if (axes == 3) (hi - lo) * (hi - lo) else hi - lo;
+            try t.expectEqual(area, d.sat.integral(window));
+            const s = d.sample(Vec2.init(0.5, 0.5), window) orelse return error.MissingSample;
+            try t.expectEqual(1 / area, s.pdf);
+            try t.expectEqual(s.pdf, d.pdf(s.p, window));
+            const empty = Bounds2.init(b, b);
+            try t.expectEqual(@as(Float, 0), d.sat.integral(empty));
+            try t.expect(d.sample(Vec2.init(0.5, 0.5), empty) == null);
+        }
+    }
+
+    // Multiplying by 3 can map both edges to 1. At 9/10 the two
+    // sides have equal mass despite a 1:2 ratio of covered widths.
+    for ([_]bool{ false, true }) |split| {
+        const n: i32 = if (split) 10 else 3;
+        const k: usize = if (split) 9 else 1;
+        const edge = @as(Float, @floatFromInt(k)) / @as(Float, @floatFromInt(n));
+        const left = if (split) vm.nextFloatDown(edge) else edge;
+        const right = if (split) vm.nextFloatUp(vm.nextFloatUp(edge)) else vm.nextFloatUp(edge);
+        var values: [10]Float = @splat(0);
+        values[k - 1] = 2;
+        values[k] = 1;
+        const mass = 2 * (edge - left) + (right - edge);
+        for ([_]bool{ false, true }) |y| {
+            var d = try WindowedPiecewiseConstant2D.init(t.allocator, &values, if (y) 1 else n, if (y) n else 1);
+            defer d.deinit(t.allocator);
+            const win = if (y) Bounds2.init(Vec2.init(0, left), Vec2.init(1, right)) else Bounds2.init(Vec2.init(left, 0), Vec2.init(right, 1));
+            try t.expectEqual(mass, d.sat.integral(win));
+            const sample = d.sample(Vec2.init(0.5, 0.5), win) orelse return error.MissingSample;
+            try t.expect((if (y) sample.p.y else sample.p.x) >= edge);
+            try t.expectEqual(1 / mass, sample.pdf);
+            try t.expectEqual(sample.pdf, d.pdf(sample.p, win));
+        }
+    }
+
+    // Three columns of coverage straddle a row boundary. The weighted
+    // row sums are 15 and 12, respectively.
+    const cells = [_]Float{ 2, 4, 6, 8, 1, 3, 5, 7 };
+    const lo = vm.nextFloatDown(0.5);
+    const hi = vm.nextFloatUp(0.5);
+    const b = Bounds2.init(Vec2.init(0.125, lo), Vec2.init(0.875, hi));
+    var sat = try SummedAreaTable.init(t.allocator, &cells, 4, 2);
+    defer sat.deinit(t.allocator);
+    try t.expectEqual((15 * (0.5 - lo) + 12 * (hi - 0.5)) / 4, sat.integral(b));
+}
+
 test "portal sparse CDF endpoints select a representable lit texel" {
     const t = std.testing;
     const full = Bounds2.init(Vec2.init(0, 0), Vec2.init(1, 1));
@@ -5161,8 +5309,7 @@ test "portal emission density is independent of the direct sampling window" {
         // SampleLi covers one quarter of the unit square. SampleLe uses all
         // of it, even when translating the portal hides it from the origin.
         const pi2: Float = types.pi * types.pi;
-        // Differencing the four interpolated prefixes rounds 4/pi² down one ULP in FP64.
-        const direct: Float = if (Float == f64) 0.40528473456935105 else 4 / pi2;
+        const direct = 4 / pi2;
         try t.expectEqual(direct, light.pdfLi(ctx, center, false));
         try t.expectEqual(@as(Float, 0), light.pdfLi(ctx, miss, false));
         if (x != 0) try t.expectEqual(@as(Float, 0), light.pdfLi(LightSampleContext.point(zero, 0), center, false));

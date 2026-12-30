@@ -1383,6 +1383,38 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, OneUlpWindowRetainsItsMass) {
+    for (int n : {2, 3, 10})
+        for (bool vertical : {false, true}) {
+            int k = n == 10 ? 9 : 1;
+            Array2D<Float> values(vertical ? 1 : n, vertical ? n : 1);
+            for (int i = 0; i < n; ++i)
+                values(vertical ? 0 : i, vertical ? i : 0) =
+                    i == k ? 1 : i == k - 1 ? 2 : 0;
+            SummedAreaTable sat(values);
+            WindowedPiecewiseConstant2D dist(values);
+            auto window = [vertical](Float lo, Float hi) {
+                return Bounds2f(Point2f(vertical ? 0 : lo, vertical ? lo : 0),
+                                Point2f(vertical ? 1 : hi, vertical ? hi : 1));
+            };
+            Float edge = Float(k) / n, hi = NextFloatUp(edge);
+            Bounds2f b = window(edge, hi);
+            EXPECT_EQ(sat.Integral(b), hi - edge);
+            EXPECT_EQ(sat.Integral(window(1, 1)), 0);
+            for (Float u : {Float(0), Float(.5), OneMinusEpsilon}) {
+                Float pdf = 0;
+                auto p = dist.Sample({u, u}, b, &pdf);
+                ASSERT_TRUE(bool(p));
+                EXPECT_TRUE(Inside(*p, b));
+                EXPECT_EQ(pdf, 1 / (hi - edge));
+                EXPECT_EQ(dist.PDF(*p, b), pdf);
+            }
+            // A window split at a non-binary grid line must retain both sides.
+            Float left = NextFloatDown(edge), right = NextFloatUp(hi);
+            EXPECT_EQ(sat.Integral(window(left, right)), 2 * (edge - left) + (right - edge));
+        }
+}
+
 TEST(SummedArea, SparseWindowEndpoints) {
     Bounds2f b(Point2f(0, 0), Point2f(1, 1));
     for (int n : {3, 6, 22, 25})

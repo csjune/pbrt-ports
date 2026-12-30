@@ -1804,6 +1804,71 @@ static void test_portal_conditional_column(void) {
     }
 }
 
+static void test_portal_thin_integral(void) {
+    // The last texel has unit density. Interpolated prefixes on opposite
+    // edges of a one-ULP window may round to the same double.
+    for (i32 axes = 1; axes <= 3; ++axes) {
+        i32 nx = (axes & 1) ? 2 : 1, ny = (axes & 2) ? 2 : 1;
+        Float values[4] = {2, 2, 2, 2};
+        values[nx * ny - 1] = 1;
+        PbrtWindowedPC2D d;
+        pbrt_wpc2d_init(&d, values, nx, ny);
+        for (i32 edge = 0; edge < 2; ++edge) {
+            Float lo = edge ? pbrt_next_float_down(1) : PBRT_F(0.5);
+            Float hi = pbrt_next_float_up(lo);
+            Bounds2f b = bounds2f_make(vec2(nx == 2 ? lo : 0, ny == 2 ? lo : 0),
+                                       vec2(nx == 2 ? hi : 1, ny == 2 ? hi : 1));
+            Float area = axes == 3 ? (hi - lo) * (hi - lo) : hi - lo;
+            EXPECT_TRUE(pbrt_sat_integral(&d.sat, b) == area);
+            Float pdf = 0;
+            Vec2f p = {};
+            EXPECT_TRUE(pbrt_wpc2d_sample(&d, vec2(.5f, .5f), b, &p, &pdf));
+            EXPECT_TRUE(pdf == 1 / area && pbrt_wpc2d_pdf(&d, p, b) == pdf);
+            b.pmin = b.pmax;
+            EXPECT_TRUE(pbrt_sat_integral(&d.sat, b) == 0);
+            EXPECT_TRUE(!pbrt_wpc2d_sample(&d, vec2(.5f, .5f), b, &p, &pdf));
+        }
+        pbrt_wpc2d_destroy(&d);
+    }
+
+    // Multiplying by 3 can map both edges to 1. At 9/10 the two
+    // sides have equal mass despite a 1:2 ratio of covered widths.
+    for (i32 split = 0; split <= 1; ++split) {
+        i32 n = split ? 10 : 3, k = split ? 9 : 1;
+        Float edge = (Float)k / n;
+        Float lo = split ? pbrt_next_float_down(edge) : edge;
+        Float hi = pbrt_next_float_up(edge);
+        if (split) hi = pbrt_next_float_up(hi);
+        Float values[10] = {};
+        values[k - 1] = 2;
+        values[k] = 1;
+        Float mass = 2 * (edge - lo) + (hi - edge);
+        for (i32 y = 0; y <= 1; ++y) {
+            PbrtWindowedPC2D d;
+            pbrt_wpc2d_init(&d, values, y ? 1 : n, y ? n : 1);
+            Bounds2f b = y ? bounds2f_make(vec2(0, lo), vec2(1, hi))
+                           : bounds2f_make(vec2(lo, 0), vec2(hi, 1));
+            EXPECT_TRUE(pbrt_sat_integral(&d.sat, b) == mass);
+            Float pdf = 0;
+            Vec2f p = {};
+            EXPECT_TRUE(pbrt_wpc2d_sample(&d, vec2(.5f, .5f), b, &p, &pdf));
+            EXPECT_TRUE((y ? p.y : p.x) >= edge);
+            EXPECT_TRUE(pdf == 1 / mass && pbrt_wpc2d_pdf(&d, p, b) == pdf);
+            pbrt_wpc2d_destroy(&d);
+        }
+    }
+
+    // Three columns of coverage straddle a row boundary. The weighted
+    // row sums are 15 and 12, respectively.
+    const Float cells[8] = {2, 4, 6, 8, 1, 3, 5, 7};
+    Float lo = pbrt_next_float_down(.5f), hi = pbrt_next_float_up(.5f);
+    Bounds2f b = bounds2f_make(vec2(.125f, lo), vec2(.875f, hi));
+    PbrtSummedAreaTable sat;
+    pbrt_sat_init(&sat, cells, 4, 2);
+    EXPECT_TRUE(pbrt_sat_integral(&sat, b) == (15 * (.5f - lo) + 12 * (hi - .5f)) / 4);
+    pbrt_sat_destroy(&sat);
+}
+
 static void test_portal_sparse_cdf(void) {
     // Endpoints of a CDF plateau must still select the only lit texel.
     const Float u[] = {0, .5f, PBRT_ONE_MINUS_EPS, 1};
@@ -1971,12 +2036,7 @@ static void test_portal_emission_density(void) {
         /* SampleLi covers one quarter of the unit square. SampleLe uses all
            of it, even when translating the portal hides it from the origin. */
         Float pi2 = PBRT_PI * PBRT_PI;
-#ifdef PBRT_FLOAT_AS_DOUBLE
-        /* Interpolating and differencing the four prefixes rounds 4/pi² down one ULP. */
-        Float direct = 0.40528473456935105;
-#else
         Float direct = 4 / pi2;
-#endif
         EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, center, false) == direct);
         EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, miss, false) == 0);
         if (x) EXPECT_TRUE(pbrt_light_pdf_li(&l, pbrt_light_ctx_point(zero, 0), center, false) == 0);
@@ -3637,6 +3697,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_window_precision);
     TEST_RUN(portal_grid_coordinates);
     TEST_RUN(portal_conditional_column);
+    TEST_RUN(portal_thin_integral);
     TEST_RUN(portal_sparse_cdf);
     TEST_RUN(portal_window_endpoints);
     TEST_RUN(portal_sample_edges);

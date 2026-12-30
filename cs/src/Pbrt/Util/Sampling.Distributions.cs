@@ -525,7 +525,7 @@ public sealed class SummedAreaTable
 {
     // SummedAreaTable Private Members
     private readonly Array2D<double> sum;
-    internal readonly double area;
+    private readonly double area;
 
     // SummedAreaTable Public Methods
     public SummedAreaTable(Array2D<Float> values)
@@ -545,24 +545,143 @@ public sealed class SummedAreaTable
                 sum[x, y] = (values[x, y] + sum[x - 1, y] + sum[x, y - 1] - sum[x - 1, y - 1]);
     }
 
-    public Float Integral(Bounds2f extent)
+    public Float Integral(Bounds2f extent) => new Marginal(this, extent).Integral(extent.pMax.x);
+
+    internal interface ICumulative
     {
-        // Subtract the interpolated prefixes before rounding to Float. A bright
-        // texel outside the window can otherwise erase a dim texel inside it.
-        double s = (Lookup(extent.pMax.x, extent.pMax.y) -
-                    Lookup(extent.pMin.x, extent.pMax.y)) +
-                   (Lookup(extent.pMin.x, extent.pMin.y) -
-                    Lookup(extent.pMax.x, extent.pMin.y));
-        return Max((Float)(s / area), 0);
+        Float Integral(Float upper);
     }
 
-    // SummedAreaTable Internal/Private Methods
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    // Take the difference on integer column boundaries before interpolating
-    // in y. Reconstructing x via k / width can include a bright neighbor.
-    internal double ColumnPrefix(int column, Float y)
+    // Cache the fixed corners and the lower endpoint during bisection.
+    internal readonly struct Marginal : ICumulative
     {
-        double row = GridCoordinate(y, sum.YSize());
+        private readonly SummedAreaTable sat;
+        private readonly Bounds2f bounds;
+        private readonly double x0, y0, y1, bottom, top;
+
+        internal Marginal(SummedAreaTable sat, Bounds2f b)
+        {
+            this.sat = sat;
+            bounds = b;
+            x0 = GridCoordinate(b.pMin.x, sat.sum.XSize());
+            y0 = GridCoordinate(b.pMin.y, sat.sum.YSize());
+            y1 = GridCoordinate(b.pMax.y, sat.sum.YSize());
+            bottom = sat.Lookup(x0, y0);
+            top = sat.Lookup(x0, y1);
+        }
+
+        public Float Integral(Float upper)
+        {
+            Point2f lo = bounds.pMin;
+            Float high = bounds.pMax.y;
+            if (!(lo.x < upper && lo.y < high))
+                return 0;
+            int nx = sat.sum.XSize(), ny = sat.sum.YSize();
+            double x1 = GridCoordinate(upper, nx);
+            double s;
+            if (Thin(lo.x, upper, nx, x0, x1) || Thin(lo.y, high, ny, y0, y1))
+            {
+                CellSpan x = Cells(lo.x, upper, nx, x0, x1);
+                CellSpan y = Cells(lo.y, high, ny, y0, y1);
+                s = x.First * sat.Strip(x.A, x.A + 1, y);
+                if (x.B > x.A + 1)
+                    s += sat.Strip(x.A + 1, x.B, y);
+                if (x.B > x.A)
+                    s += x.Last * sat.Strip(x.B, x.B + 1, y);
+            }
+            else
+                s = (sat.Lookup(x1, y1) - top) + (bottom - sat.Lookup(x1, y0));
+            return Max((Float)(s / sat.area), 0);
+        }
+    }
+
+    internal readonly struct Conditional : ICumulative
+    {
+        private readonly SummedAreaTable sat;
+        private readonly int column;
+        private readonly Float lo;
+        private readonly double a, bottom;
+
+        internal Conditional(SummedAreaTable sat, int column, Float lo)
+        {
+            this.sat = sat;
+            this.column = column;
+            this.lo = lo;
+            a = GridCoordinate(lo, sat.sum.YSize());
+            bottom = sat.ColumnPrefix(column, a);
+        }
+
+        public Float Integral(Float upper)
+        {
+            if (!(lo < upper))
+                return 0;
+            int n = sat.sum.YSize();
+            double b = GridCoordinate(upper, n);
+            double s = Thin(lo, upper, n, a, b)
+                ? sat.Strip(column, column + 1, Cells(lo, upper, n, a, b))
+                : sat.ColumnPrefix(column, b) - bottom;
+            return Max((Float)(s / sat.area), 0);
+        }
+    }
+
+    // Use the four-corner formula if each axis contains a complete texel.
+    private static bool Thin(Float lo, Float hi, int n, double a, double b)
+    {
+        if (b - a > 2)
+            return false;
+        int k = (int)a;
+        if (lo > (Float)k / n)
+            ++k;
+        return k >= n || hi < (Float)(k + 1) / n;
+    }
+
+    private readonly struct CellSpan(int a, int b, double first, double last)
+    {
+        public readonly int A = a, B = b;
+        public readonly double First = first, Last = last;
+    }
+
+    private static CellSpan Cells(Float lo, Float hi, int n, double a, double b)
+    {
+        int i = Min((int)a, n - 1), j = Min((int)b, n - 1);
+        if (i > 0 && lo < (Float)i / n)
+            --i;
+        else if (i < n - 1 && lo >= (Float)(i + 1) / n)
+            ++i;
+        if (j > 0 && hi <= (Float)j / n)
+            --j;
+        else if (j < n - 1 && hi > (Float)(j + 1) / n)
+            ++j;
+        bool cutLeft = lo > (Float)i / n, cutRight = hi < (Float)(j + 1) / n;
+        if (i == j)
+            return new(i, j, cutLeft || cutRight ? ((double)hi - lo) * n : 1, 0);
+        double first = cutLeft ? ((double)((Float)(i + 1) / n) - lo) * n : 1;
+        double last = cutRight ? ((double)hi - (Float)j / n) * n : 1;
+        return new(i, j, first, last);
+    }
+
+    // Subtract integer SAT prefixes before weighting the partially covered cells.
+    private double Strip(int x0, int x1, CellSpan y)
+    {
+        double Prefix(int j) => LookupInt(x1, j) - LookupInt(x0, j);
+        double a = Prefix(y.A), b = Prefix(y.A + 1);
+        double s = y.First * (b - a);
+        if (y.B > y.A)
+        {
+            double c = b;
+            if (y.B > y.A + 1)
+            {
+                c = Prefix(y.B);
+                s += c - b;
+            }
+            s += y.Last * (Prefix(y.B + 1) - c);
+        }
+        return s;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private double ColumnPrefix(int column, double row)
+    {
         int i = (int)row;
         double dy = row - i;
         double a = LookupInt(column + 1, i) - LookupInt(column, i);
@@ -583,10 +702,8 @@ public sealed class SummedAreaTable
         return q;
     }
 
-    internal double Lookup(double x, double y)
+    private double Lookup(double x, double y)
     {
-        x = GridCoordinate(x, sum.XSize());
-        y = GridCoordinate(y, sum.YSize());
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values
@@ -630,30 +747,22 @@ public sealed class WindowedPiecewiseConstant2D
     public Point2f? Sample(Point2f u, Bounds2f b, out Float pdf)
     {
         pdf = 0;
-        double area = sat.area;
-        // Hoist invariant left-edge SAT corners once for both bInt and marginal bisection
-        double lMinMax = sat.Lookup(b.pMin.x, b.pMax.y);
-        double lMinMin = sat.Lookup(b.pMin.x, b.pMin.y);
-        double lMaxMax = sat.Lookup(b.pMax.x, b.pMax.y);
-        double lMaxMin = sat.Lookup(b.pMax.x, b.pMin.y);
-        Float bInt = Max((Float)(((lMaxMax - lMinMax) + (lMinMin - lMaxMin)) / area), 0);
+        SummedAreaTable.Marginal marginal = new(sat, b);
+        Float bInt = marginal.Integral(b.pMax.x);
         if (bInt == 0)
             return null;
 
-        // Sample marginal windowed function in $x$ (zero-alloc inline bisection)
         Point2f p;
         int nx = func.XSize();
-        if (!SampleBisection(u[0], b.pMin.x, b.pMax.x, nx, bInt, -1, lMinMin, lMinMax,
-                             b.pMin.y, b.pMax.y, out p.x))
+        if (!SampleBisection(marginal, u[0], b.pMin.x, b.pMax.x, nx, bInt, out p.x))
             return null;
 
         int column = Min((int)(p.x * nx), nx - 1);
-        double bottom = sat.ColumnPrefix(column, b.pMin.y);
-        Float condIntegral = Max((Float)((sat.ColumnPrefix(column, b.pMax.y) - bottom) / area), 0);
+        SummedAreaTable.Conditional conditional = new(sat, column, b.pMin.y);
+        Float condIntegral = conditional.Integral(b.pMax.y);
         if (condIntegral == 0)
             return null;
-        if (!SampleBisection(u[1], b.pMin.y, b.pMax.y, func.YSize(), condIntegral, column,
-                             bottom, 0, 0, 0, out p.y))
+        if (!SampleBisection(conditional, u[1], b.pMin.y, b.pMax.y, func.YSize(), condIntegral, out p.y))
             return null;
 
         // Compute PDF and return point sampled from windowed function
@@ -672,10 +781,9 @@ public sealed class WindowedPiecewiseConstant2D
     }
 
     // WindowedPiecewiseConstant2D Private Methods
-    // A negative column selects the marginal, otherwise use its conditional.
-    private bool SampleBisection(Float u, Float min, Float max, int n, Float integral,
-                                 int column, double bottom, double top,
-                                 Float yMin, Float yMax, out Float sample)
+    private static bool SampleBisection<T>(in T cdf, Float u, Float min, Float max, int n,
+                                            Float integral, out Float sample)
+        where T : struct, SummedAreaTable.ICumulative
     {
         // Split on grid edges to find the nonempty cell at a CDF plateau.
         int first = 0, end = n;
@@ -694,10 +802,7 @@ public sealed class WindowedPiecewiseConstant2D
                 end = mid;
                 continue;
             }
-            double s = column < 0
-                ? (sat.Lookup(edge, yMax) - top) + (bottom - sat.Lookup(edge, yMin))
-                : sat.ColumnPrefix(column, edge) - bottom;
-            Float f = Max((Float)(s / sat.area), 0) / integral;
+            Float f = cdf.Integral(edge) / integral;
             if (u == 1 ? f < 1 : f <= u)
             {
                 first = mid;

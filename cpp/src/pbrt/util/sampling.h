@@ -1096,22 +1096,107 @@ class SummedAreaTable {
                     (values(x, y) + sum(x - 1, y) + sum(x, y - 1) - sum(x - 1, y - 1));
     }
 
+    // A partial cell can be lost if a large prefix is interpolated first.
+    // Subtract the integer prefixes before weighting the clipped strips.
     PBRT_CPU_GPU
     Float Integral(Bounds2f extent) const {
-        // Subtract the interpolated prefixes before rounding to Float. A bright
-        // texel outside the window can otherwise erase a dim texel inside it.
-        double s = (Lookup(extent.pMax.x, extent.pMax.y) -
-                    Lookup(extent.pMin.x, extent.pMax.y)) +
-                   (Lookup(extent.pMin.x, extent.pMin.y) -
-                    Lookup(extent.pMax.x, extent.pMin.y));
-        return std::max<Float>(s / (double(sum.XSize()) * sum.YSize()), 0);
+        Point2f lo = extent.pMin, hi = extent.pMax;
+        if (!(lo.x < hi.x && lo.y < hi.y))
+            return 0;
+        int nx = sum.XSize(), ny = sum.YSize();
+        double x0 = GridCoordinate(lo.x, nx), x1 = GridCoordinate(hi.x, nx);
+        double y0 = GridCoordinate(lo.y, ny), y1 = GridCoordinate(hi.y, ny);
+        double s;
+        if (Thin(lo.x, hi.x, nx, x0, x1) || Thin(lo.y, hi.y, ny, y0, y1)) {
+            CellSpan x = Cells(lo.x, hi.x, nx, x0, x1);
+            CellSpan y = Cells(lo.y, hi.y, ny, y0, y1);
+            s = x.first * Strip(x.a, x.a + 1, y);
+            if (x.b > x.a + 1)
+                s += Strip(x.a + 1, x.b, y);
+            if (x.b > x.a)
+                s += x.last * Strip(x.b, x.b + 1, y);
+        } else {
+            s = (Lookup(x1, y1) - Lookup(x0, y1)) + (Lookup(x0, y0) - Lookup(x1, y0));
+        }
+        return std::max<Float>(s / (double(nx) * ny), 0);
+    }
+
+    std::string ToString() const;
+
+  private:
+    friend class WindowedPiecewiseConstant2D;
+
+    PBRT_CPU_GPU
+    double ColumnInterval(int x, Float lo, Float hi, double a, double bottom) const {
+        if (!(lo < hi))
+            return 0;
+        int n = sum.YSize();
+        double b = GridCoordinate(hi, n);
+        if (Thin(lo, hi, n, a, b))
+            return Strip(x, x + 1, Cells(lo, hi, n, a, b));
+        return ColumnPrefix(x, b) - bottom;
+    }
+
+    // Inclusive occupied cell indices and the two fractional widths.
+    struct CellSpan {
+        int a, b;
+        double first, last;
+    };
+
+    // Use the four-corner formula when both axes contain a whole cell.
+    // A span longer than two cells always contains at least one full cell.
+    PBRT_CPU_GPU
+    static bool Thin(Float lo, Float hi, int n, double a, double b) {
+        if (b - a > 2)
+            return false;
+        // k is the first grid boundary at or above the clipped low end.
+        int k = int(a);
+        if (lo > Float(k) / n)
+            ++k;
+        return k >= n || hi < Float(k + 1) / n;
+    }
+
+    PBRT_CPU_GPU
+    static CellSpan Cells(Float lo, Float hi, int n, double a, double b) {
+        int i = std::min(int(a), n - 1), j = std::min(int(b), n - 1);
+        if (i > 0 && lo < Float(i) / n)
+            --i;
+        else if (i < n - 1 && lo >= Float(i + 1) / n)
+            ++i;
+        if (j > 0 && hi <= Float(j) / n)
+            --j;
+        else if (j < n - 1 && hi > Float(j + 1) / n)
+            ++j;
+        bool cutLeft = lo > Float(i) / n, cutRight = hi < Float(j + 1) / n;
+        if (i == j) {
+            bool thin = cutLeft || cutRight;
+            return {i, j, thin ? (double(hi) - lo) * n : 1, 0};
+        }
+        double first = cutLeft ? (double(Float(i + 1) / n) - lo) * n : 1;
+        double last = cutRight ? (double(hi) - Float(j) / n) * n : 1;
+        return {i, j, first, last};
+    }
+
+    PBRT_CPU_GPU
+    double Strip(int x0, int x1, CellSpan y) const {
+        auto prefix = [&](int j) { return LookupInt(x1, j) - LookupInt(x0, j); };
+        double a = prefix(y.a), b = prefix(y.a + 1);
+        double s = y.first * (b - a);
+        if (y.b > y.a) {
+            double c = b;
+            if (y.b > y.a + 1) {
+                c = prefix(y.b);
+                s += c - b;
+            }
+            s += y.last * (prefix(y.b + 1) - c);
+        }
+        return s;
     }
 
     // Take the difference at integer column boundaries before interpolating
     // in y. Reconstructing x via k / width can include a bright neighbor.
     PBRT_CPU_GPU
-    double ColumnPrefix(int column, Float y) const {
-        double row = GridCoordinate(y, sum.YSize());
+    double ColumnPrefix(int column, double row) const {
         int i = int(row);
         double dy = row - i;
         double a = LookupInt(column + 1, i) - LookupInt(column, i);
@@ -1119,10 +1204,6 @@ class SummedAreaTable {
         return (1 - dy) * a + dy * b;
     }
 
-    std::string ToString() const;
-
-  private:
-    // SummedAreaTable Private Methods
     // A window edge represented by Float(k) / n belongs exactly on k.
     // Keep neighboring representable coordinates at their fractional positions.
     PBRT_CPU_GPU
@@ -1138,8 +1219,6 @@ class SummedAreaTable {
 
     PBRT_CPU_GPU
     double Lookup(double x, double y) const {
-        x = GridCoordinate(x, sum.XSize());
-        y = GridCoordinate(y, sum.YSize());
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values
@@ -1195,10 +1274,12 @@ class WindowedPiecewiseConstant2D {
 
         // Sample conditional windowed function in $y$
         int nx = func.XSize(), column = std::min(int(p.x * nx), nx - 1);
-        double bottom = sat.ColumnPrefix(column, b.pMin.y);
+        double base = sat.GridCoordinate(b.pMin.y, func.YSize());
+        double bottom = sat.ColumnPrefix(column, base);
         double area = double(nx) * func.YSize();
         auto columnIntegral = [&](Float y) -> Float {
-            return std::max<Float>((sat.ColumnPrefix(column, y) - bottom) / area, 0);
+            double mass = sat.ColumnInterval(column, b.pMin.y, y, base, bottom);
+            return std::max<Float>(mass / area, 0);
         };
         Float condIntegral = columnIntegral(b.pMax.y);
         if (condIntegral == 0)

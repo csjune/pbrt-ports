@@ -1226,31 +1226,6 @@ static void wf_stage_hit_area_lights(const WfRenderCtx *ctx, PbrtTileWavefrontSt
  * 11. Stage 6: Material Evaluation Bucketed by PbrtMaterialKind
  * ============================================================================ */
 
-static SampledSpectrum wf_bsdf_albedo_for_gbuffer(const PbrtBSDF *bsdf, Vec3f wo) {
-    if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE)
-        return bsdf->bxdf.diffuse.R;
-    if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE_TRANS)
-        return bsdf->bxdf.diffuse_trans.R + bsdf->bxdf.diffuse_trans.T;
-
-    static const Float uc_rho[16] = {
-        PBRT_F(0.75741637), PBRT_F(0.37870818), PBRT_F(0.7083487),  PBRT_F(0.18935409),
-        PBRT_F(0.9149363),  PBRT_F(0.35417435), PBRT_F(0.5990858),  PBRT_F(0.09467703),
-        PBRT_F(0.8578725),  PBRT_F(0.45746812), PBRT_F(0.686759),   PBRT_F(0.17708716),
-        PBRT_F(0.9674518),  PBRT_F(0.2995429),  PBRT_F(0.5083201),  PBRT_F(0.047338516)
-    };
-    static const Vec2f u_rho[16] = {
-        { PBRT_F(0.855985), PBRT_F(0.570367) }, { PBRT_F(0.381823), PBRT_F(0.851844) },
-        { PBRT_F(0.285328), PBRT_F(0.764262) }, { PBRT_F(0.733380), PBRT_F(0.114073) },
-        { PBRT_F(0.542663), PBRT_F(0.344465) }, { PBRT_F(0.127274), PBRT_F(0.414848) },
-        { PBRT_F(0.964700), PBRT_F(0.947162) }, { PBRT_F(0.594089), PBRT_F(0.643463) },
-        { PBRT_F(0.095109), PBRT_F(0.170369) }, { PBRT_F(0.825444), PBRT_F(0.263359) },
-        { PBRT_F(0.429467), PBRT_F(0.454469) }, { PBRT_F(0.244460), PBRT_F(0.816459) },
-        { PBRT_F(0.756135), PBRT_F(0.731258) }, { PBRT_F(0.516165), PBRT_F(0.152852) },
-        { PBRT_F(0.180888), PBRT_F(0.214174) }, { PBRT_F(0.898579), PBRT_F(0.503897) }
-    };
-    return pbrt_bsdf_rho(bsdf, wo, uc_rho, u_rho, 16);
-}
-
 static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontState *st,
                                     WfRayQueue *next_rays, u32 beg, u32 end) {
     const PbrtScene *scene = ctx->scene;
@@ -1287,7 +1262,7 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
 
         /* 3. GBuffer VisibleSurface at depth 0 (or first non-specular bounce if unset) */
         if (ctx->init_vis_surf && depth == 0 && !st->pixels.vis_surf[pidx].set) {
-            SampledSpectrum albedo = wf_bsdf_albedo_for_gbuffer(&bsdf, si->wo);
+            SampledSpectrum albedo = pbrt_bsdf_albedo(&bsdf, si->wo);
             st->pixels.vis_surf[pidx] = pbrt_visible_surface_from_si(si, albedo);
         }
 

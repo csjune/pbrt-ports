@@ -1093,39 +1093,9 @@ bool pbrt_material_has_subsurface(const PbrtMaterialStore *store, i32 mat_id) {
     return m ? m->has_subsurface : false;
 }
 
-SampledSpectrum pbrt_material_eval_albedo(const PbrtMaterialStore *store,
-                                          const PbrtTextureStore *tex_store,
-                                          i32 mat_id,
-                                          const SurfaceInteraction *si,
-                                          const SampledWavelengths *swl) {
-    if (!store || !si || !swl) return spec_zero();
-
-    i32 resolved_id = pbrt_material_resolve_mix(store, tex_store, mat_id, si, -PBRT_F(1.0));
-    const PbrtMaterial *m = pbrt_mat_store_get(store, resolved_id);
-    if (!m || m->kind == PBRT_MAT_NONE || m->kind == PBRT_MAT_MIX)
-        return spec_zero();
-
-    /* Fast exact analytical path for Diffuse & DiffuseTransmission */
-    if (m->kind == PBRT_MAT_DIFFUSE) {
-        PbrtTexEvalCtx ctx = pbrt_tex_ctx_from_si(si);
-        SampledSpectrum r = (m->diffuse.reflectance_tex >= 0 && tex_store)
-                            ? pbrt_tex_eval_spectrum(tex_store, m->diffuse.reflectance_tex, &ctx, swl)
-                            : spec_splat(PBRT_F(0.5));
-        return spec_clamp(r, PBRT_F(0.0), PBRT_F(1.0));
-    }
-    if (m->kind == PBRT_MAT_DIFFUSE_TRANSMISSION) {
-        PbrtTexEvalCtx ctx = pbrt_tex_ctx_from_si(si);
-        Float sc = cf_max(PBRT_F(0.0), m->diffuse_trans.scale);
-        SampledSpectrum r = (m->diffuse_trans.reflectance_tex >= 0 && tex_store)
-                            ? pbrt_tex_eval_spectrum(tex_store, m->diffuse_trans.reflectance_tex, &ctx, swl)
-                            : spec_splat(PBRT_F(0.25));
-        SampledSpectrum t = (m->diffuse_trans.transmittance_tex >= 0 && tex_store)
-                            ? pbrt_tex_eval_spectrum(tex_store, m->diffuse_trans.transmittance_tex, &ctx, swl)
-                            : spec_splat(PBRT_F(0.25));
-        return spec_clamp(r * sc, PBRT_F(0.0), PBRT_F(1.0)) + spec_clamp(t * sc, PBRT_F(0.0), PBRT_F(1.0));
-    }
-
-    /* Exact pbrt-v4 16-sample BSDF::rho estimator (operates on local copies, never mutates si/swl) */
+/* v4 estimates reflectance in the local frame, including diffuse lobes.
+ * Fixed samples keep the visible surface independent of the path sampler. */
+SampledSpectrum pbrt_bsdf_albedo(const PbrtBSDF *bsdf, Vec3f wo) {
     static const Float uc_rho[16] = {
         PBRT_F(0.75741637), PBRT_F(0.37870818), PBRT_F(0.7083487),  PBRT_F(0.18935409),
         PBRT_F(0.9149363),  PBRT_F(0.35417435), PBRT_F(0.5990858),  PBRT_F(0.09467703),
@@ -1142,6 +1112,20 @@ SampledSpectrum pbrt_material_eval_albedo(const PbrtMaterialStore *store,
         { PBRT_F(0.756135), PBRT_F(0.731258) }, { PBRT_F(0.516165), PBRT_F(0.152852) },
         { PBRT_F(0.180888), PBRT_F(0.214174) }, { PBRT_F(0.898579), PBRT_F(0.503897) }
     };
+    return pbrt_bsdf_rho(bsdf, wo, uc_rho, u_rho, 16);
+}
+
+SampledSpectrum pbrt_material_eval_albedo(const PbrtMaterialStore *store,
+                                          const PbrtTextureStore *tex_store,
+                                          i32 mat_id,
+                                          const SurfaceInteraction *si,
+                                          const SampledWavelengths *swl) {
+    if (!store || !si || !swl) return spec_zero();
+
+    i32 resolved_id = pbrt_material_resolve_mix(store, tex_store, mat_id, si, -PBRT_F(1.0));
+    const PbrtMaterial *m = pbrt_mat_store_get(store, resolved_id);
+    if (!m || m->kind == PBRT_MAT_NONE || m->kind == PBRT_MAT_MIX)
+        return spec_zero();
 
     SurfaceInteraction local_si = *si;
     SampledWavelengths local_swl = *swl;
@@ -1151,6 +1135,5 @@ SampledSpectrum pbrt_material_eval_albedo(const PbrtMaterialStore *store,
         return spec_zero();
     }
 
-    Vec3f wo_eval = (v3_len_sq(local_si.wo) > PBRT_F(1e-12)) ? local_si.wo : bsdf.shading_frame.z;
-    return pbrt_bsdf_rho(&bsdf, wo_eval, uc_rho, u_rho, 16);
+    return pbrt_bsdf_albedo(&bsdf, local_si.wo);
 }

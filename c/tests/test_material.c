@@ -292,6 +292,11 @@ static void test_interface_and_diffuse(void) {
     SampledSpectrum alb0 = pbrt_material_eval_albedo(&ms, &ts, m_diff_def, &si, &swl);
     EXPECT_NEAR_F32(alb0[0], PBRT_F(0.5), PBRT_F(1e-6));
 
+    /* A grazing local direction has no BSDF sample, even for diffuse. */
+    SurfaceInteraction grazing = si;
+    grazing.wo = vec3(1, 0, 0);
+    EXPECT_TRUE(spec_is_zero(pbrt_material_eval_albedo(&ms, &ts, m_diff_def, &grazing, &swl)));
+
     /* Clamped diffuse = 1.0 */
     EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, m_diff_clamped, &si, &swl, true, PBRT_F(0.5), &bsdf, nullptr, nullptr));
     SampledSpectrum f1 = pbrt_bsdf_f(&bsdf, vec3(0, 0, 1), vec3(0, 0, 1), PBRT_TRANSPORT_RADIANCE);
@@ -332,6 +337,15 @@ static void test_diffuse_transmission(void) {
     SampledSpectrum ft = pbrt_bsdf_f(&bsdf, vec3(0, 0, 1), vec3(0, 0, -1), PBRT_TRANSPORT_RADIANCE);
     EXPECT_NEAR_F32(fr[0], PBRT_F(0.25) * PBRT_INV_PI, PBRT_F(1e-6));
     EXPECT_NEAR_F32(ft[0], PBRT_F(0.25) * PBRT_INV_PI, PBRT_F(1e-6));
+
+    /* With disjoint spectra, ten of the sixteen fixed samples reflect.
+     * A shortcut that returns R + T would give (1, .5) instead. */
+    PbrtBxDF split = pbrt_bxdf_diffuse_trans((SampledSpectrum){1, 0, 0, 0},
+                                             (SampledSpectrum){0, PBRT_F(0.5), 0, 0}, 1);
+    PbrtBSDF spectral = pbrt_bsdf_from_si(&si, split);
+    SampledSpectrum estimate = pbrt_bsdf_albedo(&spectral, si.wo);
+    EXPECT_NEAR_F32(estimate[0], PBRT_F(0.9375), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(estimate[1], PBRT_F(0.5625), PBRT_F(1e-6));
 
     SampledSpectrum alb = pbrt_material_eval_albedo(&ms, &ts, m_def, &si, &swl);
     EXPECT_NEAR_F32(alb[0], PBRT_F(0.50), PBRT_F(1e-6));

@@ -303,6 +303,11 @@ pub const BSDF = struct {
         return r / spec.specSplat(@floatFromInt(n));
     }
 
+    /// Use v4's fixed local-frame samples for every G-buffer material, including diffuse.
+    pub fn albedo(self: *const BSDF, wo: Vec3) SampledSpectrum {
+        return self.rho(wo, &rho_uc_samples, &rho_u_samples);
+    }
+
     pub inline fn forceDiffuse(self: *BSDF, wo: Vec3, uc: Float, u: Vec2) void {
         const reflectance = self.rho(wo, &.{uc}, &.{u});
         self.bxdf = BxDF.initDiffuse(reflectance);
@@ -1760,34 +1765,6 @@ pub const MaterialStore = struct {
         const mat = self.get(resolved_id) orelse return spec.specZero();
         if (mat.kind() == .none or mat.kind() == .mix) return spec.specZero();
 
-        // Fast exact analytical path for Diffuse & DiffuseTransmission
-        switch (mat.data) {
-            .diffuse => |d| {
-                const ctx = TexEvalContext.fromSurfaceInteraction(si);
-                const r = if (d.reflectance_tex >= 0 and tex_store != null)
-                    tex_store.?.evalSpectrum(d.reflectance_tex, &ctx, swl)
-                else
-                    spec.specSplat(0.5);
-                return spec.specClamp(r, 0.0, 1.0);
-            },
-            .diffuse_transmission => |dt| {
-                const ctx = TexEvalContext.fromSurfaceInteraction(si);
-                const sc = types.fmax(0.0, dt.scale);
-                const r = if (dt.reflectance_tex >= 0 and tex_store != null)
-                    tex_store.?.evalSpectrum(dt.reflectance_tex, &ctx, swl)
-                else
-                    spec.specSplat(0.25);
-                const t = if (dt.transmittance_tex >= 0 and tex_store != null)
-                    tex_store.?.evalSpectrum(dt.transmittance_tex, &ctx, swl)
-                else
-                    spec.specSplat(0.25);
-                const sv = spec.specSplat(sc);
-                return spec.specClamp(r * sv, 0.0, 1.0) + spec.specClamp(t * sv, 0.0, 1.0);
-            },
-            else => {},
-        }
-
-        // Exact pbrt-v4 16-sample BSDF::rho estimator (operates on local copies, never mutates si/swl)
         var local_si = si.*;
         var local_swl = swl.*;
         const bsdf = self.evalBsdf(
@@ -1801,8 +1778,7 @@ pub const MaterialStore = struct {
             null,
         ) orelse return spec.specZero();
 
-        const wo_eval = if (local_si.wo.lenSq() > 1e-12) local_si.wo else bsdf.shading_frame.z;
-        return bsdf.rho(wo_eval, &rho_uc_samples, &rho_u_samples);
+        return bsdf.albedo(local_si.wo);
     }
 };
 
@@ -1983,6 +1959,16 @@ test "BSDF world<->local round-trip, diffuse world-space fast path, flags, rho, 
     try t.expect(cond_bsdf.bxdf.conductor.tr.alpha_y >= 0.1);
 }
 
+test "G-buffer reflectance uses the fixed local-frame transmission samples" {
+    const si = makeTestSi();
+    const split = BxDF.initDiffuseTransmission(.{ 1, 0, 0, 0 }, .{ 0, 0.5, 0, 0 }, 1);
+    const bsdf = BSDF.fromSi(&si, split);
+    const estimate = bsdf.albedo(si.wo);
+    // Ten of sixteen samples reflect. R + T would give (1, .5).
+    try std.testing.expectApproxEqAbs(@as(Float, 0.9375), estimate[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(Float, 0.5625), estimate[1], 1e-6);
+}
+
 test "materialKindFromName, Interface, Diffuse, and DiffuseTransmission" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -2033,6 +2019,11 @@ test "materialKindFromName, Interface, Diffuse, and DiffuseTransmission" {
         try t.expectApproxEqAbs(@as(Float, 0.5), bsdf_d.bxdf.diffuse.r[lane], tol);
         try t.expectApproxEqAbs(@as(Float, 0.5), alb_d[lane], tol);
     }
+
+    // A grazing local direction has no BSDF sample, even for diffuse.
+    var grazing = si;
+    grazing.wo = Vec3.init(1, 0, 0);
+    try t.expect(spec.specIsZero(ms.evalAlbedo(&ts, m_diff_def, &grazing, &swl)));
 
     // DiffuseTransmission clamping & both lobes
     const bsdf_dt = ms.evalBsdf(&ts, m_dt, &si, &swl, -1.0, true, .radiance, null).?;

@@ -103,10 +103,7 @@ inline fn siSkipIntersection(si: *const SurfaceInteraction, rd: *RayDiff, t_hit:
 }
 
 fn evalVisibleSurface(si: *const SurfaceInteraction, bsdf: *const BSDF) fc.VisibleSurface {
-    const albedo: SampledSpectrum = if (bsdf.bxdf == .diffuse)
-        bsdf.bxdf.diffuse.r
-    else
-        bsdf.rho(si.wo, &mat_mod.rho_uc_samples, &mat_mod.rho_u_samples);
+    const albedo = bsdf.albedo(si.wo);
     return fc.VisibleSurface.fromSurfaceInteraction(si, albedo);
 }
 

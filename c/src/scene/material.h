@@ -479,6 +479,8 @@ bool pbrt_material_eval_bsdf(const PbrtMaterialStore *store,
 bool pbrt_material_is_transparent(const PbrtMaterialStore *store, i32 mat_id);
 bool pbrt_material_has_subsurface(const PbrtMaterialStore *store, i32 mat_id);
 
+SampledSpectrum pbrt_bsdf_albedo(const PbrtBSDF *bsdf, Vec3f wo);
+
 /* Evaluates surface albedo for GBufferFilm AOV (does NOT mutate si or swl) */
 SampledSpectrum pbrt_material_eval_albedo(const PbrtMaterialStore *store,
                                           const PbrtTextureStore *tex_store,

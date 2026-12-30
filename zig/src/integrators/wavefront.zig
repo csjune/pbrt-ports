@@ -1759,14 +1759,6 @@ fn stageHitAreaLights(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
 // 11. Stage 6: Material Evaluation Bucketed by MaterialKind
 // ============================================================================
 
-fn bsdfAlbedoForGbuffer(bsdf: *const mat_mod.BSDF, wo: Vec3) SampledSpectrum {
-    if (bsdf.bxdf == .diffuse) return bsdf.bxdf.diffuse.r;
-    if (bsdf.bxdf == .diffuse_transmission) {
-        return bsdf.bxdf.diffuse_transmission.r + bsdf.bxdf.diffuse_transmission.t;
-    }
-    return bsdf.rho(wo, &mat_mod.rho_uc_samples, &mat_mod.rho_u_samples);
-}
-
 fn evalMaterialBucket(
     ctx: *const WfRenderCtx,
     st: *TileWavefrontState,
@@ -1806,7 +1798,7 @@ fn evalMaterialBucket(
 
         // 3. GBuffer VisibleSurface at depth 0
         if (ctx.init_vis_surf and depth == 0 and !st.pixels.vis_surf[pidx].set) {
-            const albedo = bsdfAlbedoForGbuffer(&bsdf, si.wo);
+            const albedo = bsdf.albedo(si.wo);
             st.pixels.vis_surf[pidx] = fc.VisibleSurface.fromSurfaceInteraction(si, albedo);
         }
 

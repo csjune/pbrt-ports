@@ -22,25 +22,6 @@
 
 #define PBRT_TILE_SIZE       16
 
-/* Exact pbrt-v4 16-sample sequences for BSDF::rho() albedo estimation (VisibleSurface) */
-static const Float g_uc_rho[16] = {
-    PBRT_F(0.75741637), PBRT_F(0.37870818), PBRT_F(0.7083487),  PBRT_F(0.18935409),
-    PBRT_F(0.9149363),  PBRT_F(0.35417435), PBRT_F(0.5990858),  PBRT_F(0.09467703),
-    PBRT_F(0.8578725),  PBRT_F(0.45746812), PBRT_F(0.686759),   PBRT_F(0.17708716),
-    PBRT_F(0.9674518),  PBRT_F(0.2995429),  PBRT_F(0.5083201),  PBRT_F(0.047338516)
-};
-
-static const Vec2f g_u_rho[16] = {
-    { PBRT_F(0.855985), PBRT_F(0.570367) }, { PBRT_F(0.381823), PBRT_F(0.851844) },
-    { PBRT_F(0.285328), PBRT_F(0.764262) }, { PBRT_F(0.733380), PBRT_F(0.114073) },
-    { PBRT_F(0.542663), PBRT_F(0.344465) }, { PBRT_F(0.127274), PBRT_F(0.414848) },
-    { PBRT_F(0.964700), PBRT_F(0.947162) }, { PBRT_F(0.594089), PBRT_F(0.643463) },
-    { PBRT_F(0.095109), PBRT_F(0.170369) }, { PBRT_F(0.825444), PBRT_F(0.263359) },
-    { PBRT_F(0.429467), PBRT_F(0.454469) }, { PBRT_F(0.244460), PBRT_F(0.816459) },
-    { PBRT_F(0.756135), PBRT_F(0.731258) }, { PBRT_F(0.516165), PBRT_F(0.152852) },
-    { PBRT_F(0.180888), PBRT_F(0.214174) }, { PBRT_F(0.898579), PBRT_F(0.503897) }
-};
-
 PBRT_INLINE PbrtRNG sample_medium_rng(PbrtSampler *sampler) {
     Float seq = pbrt_sampler_get_1d(sampler);
     Float offset = pbrt_sampler_get_1d(sampler);
@@ -245,12 +226,7 @@ PBRT_INLINE void si_skip_intersection(const SurfaceInteraction *si, RayDiff *rd,
 }
 
 static PbrtVisibleSurface eval_visible_surface(const SurfaceInteraction *si, const PbrtBSDF *bsdf) {
-    SampledSpectrum albedo;
-    if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE) {
-        albedo = bsdf->bxdf.diffuse.R;
-    } else {
-        albedo = pbrt_bsdf_rho(bsdf, si->wo, g_uc_rho, g_u_rho, 16);
-    }
+    SampledSpectrum albedo = pbrt_bsdf_albedo(bsdf, si->wo);
     return pbrt_visible_surface_from_si(si, albedo);
 }
 

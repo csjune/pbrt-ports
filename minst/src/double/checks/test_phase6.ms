@@ -1736,6 +1736,36 @@ fn t_p6_medium_emission() {
     p6_end()
 }
 
+fn check_portal_rgb(first: usize, index: usize, r: f64, g: f64, b: f64) {
+    let light = first + index * layout.PBRT_LIGHT_SIZE
+    let rgb = codec.read_vec3f(light + layout.PBRT_LIGHT_RGB)
+    p6_check(rgb.x == r && rgb.y == g && rgb.z == b)
+    p6_check(mem.load_f64(light + layout.PBRT_LIGHT_SCALE) == mem.load_f64(first + layout.PBRT_LIGHT_SCALE))
+}
+
+// CPU v4 SpectrumToXYZ and sRGB conversion before storing the image.
+fn t_p6_portal_spectra() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    p6_begin(mem.literal("phase6/portal_spectra"))
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/portal-spectra.pbrt"), sc)
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 8
+    p6_check(parsed)
+    if parsed {
+        let first = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        check_portal_rgb(first, 0, 0.92417170106631397, 0.87135484220420645, 0.91709193091613361)
+        check_portal_rgb(first, 1, 1.1250444559954904, 0.60056974167955135, 0.47105250651145081)
+        check_portal_rgb(first, 2, 0.71668017336812373, 0.41564846751348883, 0.13455429459452842)
+        check_portal_rgb(first, 3, 0.99999999999999967, 1.0000000000000002, 1.0000000000000002)
+        check_portal_rgb(first, 4, 0.011130251258718461, 0.001480348334080885, -0.00021896891086268944)
+        check_portal_rgb(first, 5, 0.0089223420261409225, -0.014815658481408284, 0.18955353749500387)
+        check_portal_rgb(first, 6, 1.0086611776610472, 0.19470760153291342, 0.073944947773094655)
+        check_portal_rgb(first, 7, 0.69982775003193076, 0.24968324800927805, 0.099893714960529637)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_light_scale() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     p6_begin(mem.literal("phase6/photometric_light_scale"))
@@ -2280,6 +2310,7 @@ pub fn test_phase6_all() {
     t_p6_camera_motion()
     t_p6_medium_emission()
     t_p6_light_scale()
+    t_p6_portal_spectra()
     t_p6_blackbody_emission()
     t_p6_e2e()
     t_p6_hot_blp()

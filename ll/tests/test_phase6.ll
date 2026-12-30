@@ -3003,6 +3003,70 @@ done:
   ret void
 }
 
+@t_portal_spectra = private unnamed_addr constant [22 x i8] c"phase6/portal_spectra\00"
+@s_portal_file = private unnamed_addr constant [31 x i8] c"tests/data/portal-spectra.pbrt\00"
+; CPU v4 SpectrumToXYZ and sRGB conversion before storing the image.
+@portal_rgb_ref = private constant [24 x float] [
+  float f0x3F6C9666, float f0x3F5F1132, float f0x3F6AC692,
+  float f0x3F90016C, float f0x3F19BEF7, float f0x3EF12DDA,
+  float f0x3F37784A, float f0x3ED4CFF1, float f0x3E09C89E,
+  float f0x3F7FFFFF, float f0x3F800001, float f0x3F800000,
+  float f0x3C365B87, float f0x3AC2087D, float f0xB9659B24,
+  float f0x3C122EF0, float f0xBC72BD70, float f0x3E421A59,
+  float f0x3F811BCD, float f0x3E47612C, float f0x3D977087,
+  float f0x3F3327D4, float f0x3E7FACEB, float f0x3DCC9523
+]
+
+define internal void @t_p6_portal_spectra() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @p6_begin(ptr @t_portal_spectra)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_portal_file, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
+  %n = load i32, ptr %np, align 4
+  %count = icmp eq i32 %n, 8
+  %parsed = and i1 %ok, %count
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %inspect, label %done
+inspect:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 18
+  %lights = load ptr, ptr %lp, align 8
+  %first = getelementptr %struct.PbrtLight, ptr %lights, i32 0, i32 3
+  %scale = load float, ptr %first, align 4
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %inspect ], [ %next, %advance ]
+  %rgb = getelementptr %struct.PbrtLight, ptr %lights, i64 %i, i32 2
+  %sp = getelementptr %struct.PbrtLight, ptr %lights, i64 %i, i32 3
+  %stored = load float, ptr %sp, align 4
+  %same_scale = fcmp oeq float %stored, %scale
+  call void @p6_check(i1 %same_scale)
+  %base = mul nuw nsw i64 %i, 3
+  br label %channel
+channel:
+  %j = phi i64 [ 0, %loop ], [ %inc, %channel ]
+  %index = add nuw nsw i64 %base, %j
+  %a = getelementptr float, ptr %rgb, i64 %j
+  %r = getelementptr float, ptr @portal_rgb_ref, i64 %index
+  %actual = load float, ptr %a, align 4
+  %reference = load float, ptr %r, align 4
+  %same = fcmp oeq float %actual, %reference
+  call void @p6_check(i1 %same)
+  %inc = add nuw nsw i64 %j, 1
+  %another = icmp ult i64 %inc, 3
+  br i1 %another, label %channel, label %advance
+advance:
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, 8
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_light_scale = private unnamed_addr constant [31 x i8] c"phase6/photometric_light_scale\00"
 @s_scale_file = private unnamed_addr constant [28 x i8] c"tests/data/light-scale.pbrt\00"
 @scale_ref = private constant [6 x float] [
@@ -3880,6 +3944,7 @@ entry:
   call void @t_p6_camera_motion()
   call void @t_p6_medium_emission()
   call void @t_p6_light_scale()
+  call void @t_p6_portal_spectra()
   call void @t_p6_blackbody_emission()
   call void @t_p6_e2e()
   call void @t_p6_hot_blp()

@@ -5022,6 +5022,50 @@ fn parse_medium_coefficients(sc: usize, pl: usize, med: usize) {
     mem.store_usize(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, ss)
 }
 
+// A portal without a file stores SpectrumToXYZ(L) in a one-pixel sRGB
+// image. Keep signed channels until the radiance lookup so the distribution
+// uses the original RGB mean. RGB literals are illuminants in the source space.
+fn portal_input_rgb(sc: usize, pl: usize, active: usize, fallback: rec.Vec3f) -> rec.Vec3f {
+    let param = lexer.pl_find(pl, mem.literal("L"))
+    if param == 0 {
+        return fallback
+    }
+    var values: usize = 0
+    if mem.load_i32(param) == 4 {
+        // Four-wide evaluation needs one extra lane beyond 830 nm.
+        values = mem.stack(1888, 32)
+        let space = if active == 0 { data.cs_srgb() } else { active }
+        let rgb = lexer.pl_get_vec3(pl, mem.literal("L"), fallback)
+        let poly = spectrum.rgb_unbounded_bake_in_space(space, rgb)
+        var offset: usize = 0
+        while offset < 471 {
+            let nm = (offset + 360) as f32
+            let lambda = rec.F32x4 { x: nm, y: nm + 1.0, z: nm + 2.0, w: nm + 3.0 }
+            let intensities = spectrum.rgb_poly4_illum_eval_in_space(space, poly, lambda)
+            codec.write_f32x4(values + offset * 4, intensities)
+            offset = offset + 4
+        }
+    } else {
+        let table = parse_dense_spectrum(sc, param)
+        if table == 0 {
+            return lexer.pl_get_vec3_unnorm(pl, mem.literal("L"), fallback)
+        }
+        values = table + layout.PBRT_EMISSION_VALUES
+    }
+    var sum = rec.zero_f32x4()
+    var i: usize = 0
+    while i < 471 {
+        let v = mem.load_f32(values + i * 4)
+        let weights = codec.read_f32x4(data.spec_cie_xyz() + i * 16)
+        let val = rec.F32x4 { x: v, y: v, z: v, w: v }
+        sum = vec.fadd_f32x4(sum, vec.fmul_f32x4(val, weights))
+        i = i + 1
+    }
+    let y_integral: f32 = 106.856895
+    let xyz = linalg_shims.vec3_make(sum.x / y_integral, sum.y / y_integral, sum.z / y_integral)
+    return linalg_shims.mat3_mul_vec3(data.cs_srgb() + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, xyz)
+}
+
 fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f32, rgbp: usize, scalep: usize, source: usize, tag: usize) -> bool {
     let p = lexer.pl_find(pl, name)
     if p != 0 {
@@ -5511,15 +5555,14 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                             } else {
                                 let up_ok: i32 = image.image_init(img_up, 1, 1, 3, 2, 0)
                                 if up_ok != 0 {
-                                    let L_ptl: rec.Vec3f = lexer.pl_get_vec3_unnorm(pl, mem.literal("L"), one)
-                                    let L_ptl_cs: usize = literal_rgb_space(pl, mem.literal("L"), rgb_cs)
-                                    mem.store_usize(input_space, L_ptl_cs)
+                                    let L_ptl = portal_input_rgb(sc, pl, rgb_cs, one)
+                                    mem.store_usize(input_space, 0)
                                     image.image_set_channel(img_up, 0, 0, 0, L_ptl.x)
                                     image.image_set_channel(img_up, 0, 0, 1, L_ptl.y)
                                     image.image_set_channel(img_up, 0, 0, 2, L_ptl.z)
                                     scene.scene_add_image(sc, img_up)
                                     codec.write_vec3f(f2, L_ptl)
-                                    mem.store_f32(f3, light_illuminant_scale(L_ptl_cs, sc_in) * ui_sc_f)
+                                    mem.store_f32(f3, light_illuminant_scale(0, sc_in) * ui_sc_f)
                                     mem.store_usize(f11, img_up)
                                     ptl_f = ptl_f_ui
                                     visit_set_ptl = true

@@ -1841,6 +1841,24 @@ def patch_test_phase6_ll(text: str) -> str:
     ):
         s = must_replace(s, promoted, expected, "test_phase6.ll medium spectra")
 
+    # CPU v4 portal RGB before the image rounds each channel to float.
+    portal_rgb = (
+        "f0x3FED92D087FEFE02", "f0x3FEBE2238CCF4E4B", "f0x3FED58D12D56BAA8",
+        "f0x3FF2002E9D90BF75", "f0x3FE337DE08EF630D", "f0x3FDE25B9698A97B0",
+        "f0x3FE6EF0B4249D8B1", "f0x3FDA99FC07A696C8", "f0x3FC139133B68F0D1",
+        "f0x3FEFFFFFFFFFFFFD", "f0x3FF0000000000001", "f0x3FF0000000000001",
+        "f0x3F86CB7509383C3A", "f0x3F584107EB9EC4D5", "f0xBF2CB3609F3ADDCF",
+        "f0x3F8245E079A5E430", "f0xBF8E57AC052BBB70", "f0x3FC8434A5230EA56",
+        "f0x3FF02379E72CC8E2", "f0x3FC8EC2DBE6EE83F", "f0x3FB2EE0E5C63CE7E",
+        "f0x3FE664FD2A670D90", "f0x3FCFF59EE4478A3E", "f0x3FB992A26ED4D7FD",
+    )
+    start = s.index("@portal_rgb_ref = ")
+    end = s.index("\n]", start)
+    if len(re.findall(r"f0x[0-9A-F]+", s[start:end])) != len(portal_rgb):
+        raise RuntimeError("gen_fp64: portal RGB reference count changed")
+    refs = iter(portal_rgb)
+    s = s[:start] + re.sub(r"f0x[0-9A-F]+", lambda _: next(refs), s[start:end]) + s[end:]
+
     # Exact CPU v4 scales from the sRGB illuminant and light parameters.
     for promoted, expected in (
         ("f0x3F832A73E0000000", "f0x3F832A732B8CE5FA"),

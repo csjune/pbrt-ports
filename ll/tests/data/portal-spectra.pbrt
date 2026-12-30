@@ -1,0 +1,23 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Camera "perspective"
+WorldBegin
+# Identical windows isolate how each source is converted to a one-pixel image.
+LightSource "infinite" "blackbody L" 6500
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "spectrum L" [395 0.6 490 0.5 615 0.85 700 1.25]
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "spectrum L" "spectrum/samples.spd"
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "spectrum L" "stdillum-D65"
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "blackbody L" 1500
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "spectrum L" [450 1 460 1]
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+AttributeBegin
+    ColorSpace "rec2020"
+    LightSource "infinite" "rgb L" [0.7 0.25 0.1]
+        "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+AttributeEnd
+LightSource "infinite" "rgb L" [0.7 0.25 0.1]
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]

@@ -7534,6 +7534,10 @@ med_reject:
 %struct.PbrtEmission = type { ptr, float, float, float, [471 x float] }
 declare ptr @pbrt_scene_blackbody(ptr, float)
 declare ptr @pbrt_scene_emission_pairs(ptr, ptr, i32, i32)
+declare ptr @pbrt_spectrum_cie_xyz_lut() memory(none)
+declare <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr, %struct.Vec3f) memory(read)
+declare <4 x float> @pbrt_rgb_poly4_illum_eval_in_space(ptr, <4 x float>, <4 x float>) memory(read)
+declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f) memory(read)
 
 ; The illuminant's integrated Y differs slightly from the CIE Y integral.
 ; Divide before applying the power/illuminance multiplier, as in v4.
@@ -7651,6 +7655,78 @@ entry:
   store ptr %sa, ptr %ap, align 8
   store ptr %ss, ptr %sp, align 8
   ret void
+}
+
+; A portal without a file stores SpectrumToXYZ(L) in a one-pixel sRGB
+; image. Keep signed channels until the radiance lookup so the distribution
+; uses the original RGB mean. RGB literals are illuminants in the source space.
+define internal %struct.Vec3f @portal_input_rgb(ptr %sc, ptr %pl, ptr %active, %struct.Vec3f %default) nounwind {
+entry:
+  ; Four-wide evaluation needs one extra lane beyond 830 nm.
+  %buffer = alloca [472 x float], align 32
+  %srgb = call ptr @pbrt_colorspace_for_image(i32 0)
+  %param = call ptr @pbrt_pl_find(ptr %pl, ptr @k_L)
+  %missing = icmp eq ptr %param, null
+  br i1 %missing, label %fallback, label %check
+check:
+  %kind = load i32, ptr %param, align 4
+  %literal = icmp eq i32 %kind, 4
+  br i1 %literal, label %illuminant, label %spectral
+spectral:
+  %table = call ptr @parse_dense_spectrum(ptr %sc, ptr %param)
+  %valid = icmp ne ptr %table, null
+  %samples = getelementptr %struct.PbrtEmission, ptr %table, i32 0, i32 4
+  br i1 %valid, label %integrate, label %fallback
+fallback:
+  %legacy = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %pl, ptr @k_L, %struct.Vec3f %default)
+  ret %struct.Vec3f %legacy
+illuminant:
+  %unspecified = icmp eq ptr %active, null
+  %space = select i1 %unspecified, ptr %srgb, ptr %active
+  %rgb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_L, %struct.Vec3f %default)
+  %poly = call <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr %space, %struct.Vec3f %rgb)
+  br label %batch
+batch:
+  %offset = phi i64 [ 0, %illuminant ], [ %step, %batch ]
+  %nm = uitofp i64 %offset to float
+  %base = insertelement <4 x float> poison, float %nm, i32 0
+  %splat = shufflevector <4 x float> %base, <4 x float> poison, <4 x i32> zeroinitializer
+  %lambda = fadd <4 x float> %splat, <float 360.0, float 361.0, float 362.0, float 363.0>
+  %intensities = call <4 x float> @pbrt_rgb_poly4_illum_eval_in_space(ptr %space, <4 x float> %poly, <4 x float> %lambda)
+  %dst = getelementptr float, ptr %buffer, i64 %offset
+  store <4 x float> %intensities, ptr %dst, align 16
+  %step = add nuw nsw i64 %offset, 4
+  %next = icmp ult i64 %step, 471
+  br i1 %next, label %batch, label %integrate
+integrate:
+  %values = phi ptr [ %samples, %spectral ], [ %buffer, %batch ]
+  %cie = call ptr @pbrt_spectrum_cie_xyz_lut()
+  br label %sum
+sum:
+  %i = phi i64 [ 0, %integrate ], [ %inc, %sum ]
+  %xyz = phi <4 x float> [ zeroinitializer, %integrate ], [ %total, %sum ]
+  %src = getelementptr float, ptr %values, i64 %i
+  %v = load float, ptr %src, align 4
+  %v0 = insertelement <4 x float> poison, float %v, i32 0
+  %val = shufflevector <4 x float> %v0, <4 x float> poison, <4 x i32> zeroinitializer
+  %weights = getelementptr <4 x float>, ptr %cie, i64 %i
+  %w = load <4 x float>, ptr %weights, align 16
+  %term = fmul <4 x float> %val, %w
+  %total = fadd <4 x float> %xyz, %term
+  %inc = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %inc, 471
+  br i1 %more, label %sum, label %convert
+convert:
+  %sx = extractelement <4 x float> %total, i32 0
+  %sy = extractelement <4 x float> %total, i32 1
+  %sz = extractelement <4 x float> %total, i32 2
+  %x = fdiv float %sx, f0x42D5B6BB
+  %y = fdiv float %sy, f0x42D5B6BB
+  %z = fdiv float %sz, f0x42D5B6BB
+  %color = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  %mat = getelementptr %struct.RGBColorSpace, ptr %srgb, i32 0, i32 5
+  %out = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %mat, %struct.Vec3f %color)
+  ret %struct.Vec3f %out
 }
 
 ; Resolve fixed sources at declaration time. A portal with no image instead
@@ -8342,10 +8418,8 @@ unif_ptl_fail:
   call void @lml_free(ptr %img_up)
   br label %unif_std
 unif_ptl_ok:
-  ; Match pbrt-v4 lights.cpp:1582-1619: convert non-RGB L via SpectrumToXYZ (/ CIE_Y_integral, NOT sy1)
-  %L_ptl = call %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr %pl, ptr @k_L, %struct.Vec3f %one)
-  %L_ptl_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_L, ptr %rgb_cs)
-  store ptr %L_ptl_cs, ptr %input_space, align 8
+  %L_ptl = call %struct.Vec3f @portal_input_rgb(ptr %sc, ptr %pl, ptr %rgb_cs, %struct.Vec3f %one)
+  store ptr null, ptr %input_space, align 8
   %ur = extractvalue %struct.Vec3f %L_ptl, 0
   %ug = extractvalue %struct.Vec3f %L_ptl, 1
   %ub = extractvalue %struct.Vec3f %L_ptl, 2
@@ -8354,7 +8428,7 @@ unif_ptl_ok:
   call void @pbrt_image_set_channel(ptr %img_up, i32 0, i32 0, i32 2, float %ub)
   %iid_up = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_up)
   store %struct.Vec3f %L_ptl, ptr %f2, align 4
-  %up_norm = call float @light_illuminant_scale(ptr %L_ptl_cs, float %sc_in)
+  %up_norm = call float @light_illuminant_scale(ptr null, float %sc_in)
   %up_sc_e = fmul float %up_norm, %ui_sc_f
   store float %up_sc_e, ptr %f3, align 4
   store ptr %img_up, ptr %f11, align 8

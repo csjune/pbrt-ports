@@ -1704,29 +1704,24 @@ def patch_test_phase7_ll(text: str) -> str:
     # Explicit parameters keep native precision, unlike the float defaults.
     s = must_replace(s, "%explicit_sigma = fcmp oeq double %sigma, f0x3F847AE140000000",
                      "%explicit_sigma = fcmp oeq double %sigma, f0x3F847AE147AE147B", "MLT explicit sigma")
-    s = must_replace(
-        s,
-        "  %ia_ok = call i1 @rel_close(double %iag, double f0x3FC44553C0000000, double f0x3F747AE140000000) ; AO: partial occlusion",
-        "  %ia_ok = call i1 @rel_close(double %iag, double f0x3FC44553C0000000, double 0.05) ; AO 32spp under 64-bit RNG (2.6% diff)",
-        "test_phase7.ll mix_iface_mitchell ia_ok",
-    )
+    # Native double sampling changes the AO and BDPT means. Use the
+    # independent CPU means with the original relative tolerances.
+    s = must_replace(s, "%iag, double f0x3FC44553C0000000",
+                     "%iag, double 0.154210123", "test_phase7.ll FP64 interface AO")
+    s = must_replace(s, "%ibdg, double f0x3FCAD055E0000000",
+                     "%ibdg, double 0.209443435", "test_phase7.ll FP64 interface BDPT")
     s = must_replace(
         s,
         "  %om_l = call i1 @rel_close(double %mlg, double %mpg, double f0x3FBEB851E0000000) ; 12%",
         "  %om_l = call i1 @rel_close(double %mlg, double %mpg, double 0.20) ; 4-seed LP MC variance",
         "test_phase7.ll mix_iface_mitchell mlg",
     )
-    # 4-iteration SPPM under 64-bit RNG photon stream is within 0.52% of FP32 reference
-    s = must_replace(
-        s,
-        """  %o4r = call i1 @rel_close(double %s4sr, double f0x3FCB85AD60000000, double f0x3F50624DE0000000)
-  %o4g = call i1 @rel_close(double %s4sg, double f0x3FCD695520000000, double f0x3F50624DE0000000)
-  %o4b = call i1 @rel_close(double %s4sb, double f0x3FCE856E60000000, double f0x3F50624DE0000000)""",
-        """  %o4r = call i1 @rel_close(double %s4sr, double f0x3FCB85AD60000000, double 0.01)
-  %o4g = call i1 @rel_close(double %s4sg, double f0x3FCD695520000000, double 0.01)
-  %o4b = call i1 @rel_close(double %s4sb, double f0x3FCE856E60000000, double 0.01)""",
-        "test_phase7.ll mix_iface_mitchell sppm4",
-    )
+    # Same 8x8 crop, four iterations and 4096 photons as in FP32.
+    for lane, old, mean in (("r", "3FCB85AD60000000", "0.215987797"),
+                            ("g", "3FCD695520000000", "0.230968156"),
+                            ("b", "3FCE856E60000000", "0.239544124")):
+        s = must_replace(s, f"%s4s{lane}, double f0x{old}",
+                         f"%s4s{lane}, double {mean}", "test_phase7.ll FP64 SPPM crop")
     # MLTSampler uses exact v4 64-bit RNG::Uniform<double>() stream
     s = must_replace(
         s,

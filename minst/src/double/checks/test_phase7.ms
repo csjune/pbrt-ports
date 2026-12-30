@@ -1367,7 +1367,7 @@ fn test_p7_mix_iface_mitchell() {
     p7_chk(om_m)
     p7_chk(om_s)
     let ia: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 1, 32, 0, 0.0, 8, 8, fin, 0, 0)
-    let ia_ok: bool = rel_close(ia.y, 0.15836569666862488, 0.05)
+    let ia_ok: bool = rel_close(ia.y, 0.154210123, 0.005)
     p7_chk(ia_ok)
     let isp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 2, 32, 0, 0.0, 8, 8, fin, 0, 0)
     let ilp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 4, 64, 0, 0.0, 8, 8, fin, 0, 0)
@@ -1377,7 +1377,7 @@ fn test_p7_mix_iface_mitchell() {
     let ibdg: f64 = ibd.y
     let oi_p: bool = isp.y == 0.0
     let oi_l: bool = ilp.y == 0.0
-    let oi_b: bool = rel_close(ibdg, 0.20948289334774017, 0.004999999888241291)
+    let oi_b: bool = rel_close(ibdg, 0.209443435, 0.004999999888241291)
     let oi_m: bool = rel_close(iml.y, ibdg, 0.15000000596046448)
     let oi_s: bool = ism.y == 0.0
     p7_chk(oi_p)
@@ -1394,9 +1394,9 @@ fn test_p7_mix_iface_mitchell() {
     p7_chk(of_b)
     p7_chk(of_s)
     let s4s: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 7, 4, 4096, 1.0, 8, 8, fin, 0, 0)
-    let o4r: bool = rel_close(s4s.x, 0.21501700580120087, 0.01)
-    let o4g: bool = rel_close(s4s.y, 0.229776993393898, 0.01)
-    let o4b: bool = rel_close(s4s.z, 0.23844699561595917, 0.01)
+    let o4r: bool = rel_close(s4s.x, 0.215987797, 0.001)
+    let o4g: bool = rel_close(s4s.y, 0.230968156, 0.001)
+    let o4b: bool = rel_close(s4s.z, 0.239544124, 0.001)
     p7_chk(o4r)
     p7_chk(o4g)
     p7_chk(o4b)

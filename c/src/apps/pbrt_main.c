@@ -98,13 +98,14 @@ static bool parse_csv_ints(const char *s, i32 *out, i32 expected) {
     return *p == '\0';
 }
 
-/* Only fold the option name. An inline value starts after the actual '='. */
-static bool match_flag(const char *arg, const char *name, const char **out_eq_val) {
-    if (*arg != '-') return false;
+/* Match v4 normalizeArg. Only an option name may end at '='; a boolean
+ * value must match in full, including any additional '=' characters. */
+static bool match_normalized(const char *arg, const char *name, const char **out_eq_val) {
     for (;;) {
         while (*arg == '-' || *arg == '_') ++arg;
         while (*name == '-' || *name == '_') ++name;
         if (!*name) {
+            if (!out_eq_val) return !*arg;
             if (*arg && *arg != '=') return false;
             *out_eq_val = *arg ? arg + 1 : nullptr;
             return true;
@@ -115,6 +116,10 @@ static bool match_flag(const char *arg, const char *name, const char **out_eq_va
         ++arg;
         ++name;
     }
+}
+
+static bool match_flag(const char *arg, const char *name, const char **out_eq_val) {
+    return *arg == '-' && match_normalized(arg, name, out_eq_val);
 }
 
 static bool consume_value(int argc, char **argv, int *idx, const char *eq_val,
@@ -203,6 +208,29 @@ int c_main(int argc, char **argv) {
     Point2i pixel_material = { 0, 0 };
     const char *display_server = nullptr;
 
+    /* A bare boolean never consumes the next argument. Null targets are
+     * recognized v4 options that this port currently warns about. */
+    const struct {
+        const char *name;
+        bool *target;
+    } bool_options[] = {
+        { "disable-image-textures", &opts.disable_image_textures },
+        { "disable-pixel-jitter", &opts.disable_pixel_jitter },
+        { "disable-texture-filtering", &opts.disable_texture_filtering },
+        { "disable-wavelength-jitter", &opts.disable_wavelength_jitter },
+        { "force-diffuse", &opts.force_diffuse },
+        { "format", &do_format },
+        { "quick", &opts.quick_render },
+        { "quiet", &opts.quiet },
+        { "stats", &print_stats },
+        { "toply", &do_toply },
+        { "upgrade", &do_upgrade },
+        { "wavefront", &opts.use_wavefront },
+        { "log-utilization", nullptr },
+        { "pixelstats", nullptr },
+        { "write-partial-images", nullptr },
+    };
+
     const char *filenames[256];
     u32 n_files = 0;
 
@@ -281,32 +309,10 @@ int c_main(int argc, char **argv) {
                 pbrt_usage("invalid --displacement-edge-scale value");
                 return 1;
             }
-        } else if (match_flag(arg, "disable-pixel-jitter", &eq)) {
-            opts.disable_pixel_jitter = true;
-        } else if (match_flag(arg, "disable-wavelength-jitter", &eq)) {
-            opts.disable_wavelength_jitter = true;
-        } else if (match_flag(arg, "disable-texture-filtering", &eq)) {
-            opts.disable_texture_filtering = true;
-        } else if (match_flag(arg, "force-diffuse", &eq)) {
-            opts.force_diffuse = true;
-        } else if (match_flag(arg, "quick", &eq)) {
-            opts.quick_render = true;
-        } else if (match_flag(arg, "quiet", &eq)) {
-            opts.quiet = true;
-        } else if (match_flag(arg, "stats", &eq)) {
-            print_stats = true;
         } else if (match_flag(arg, "compact-meshes", &eq)) {
             opts.compact_meshes = true;
         } else if (match_flag(arg, "no-compact-meshes", &eq)) {
             opts.compact_meshes = false;
-        } else if (match_flag(arg, "wavefront", &eq)) {
-            opts.use_wavefront = true;
-        } else if (match_flag(arg, "format", &eq)) {
-            do_format = true;
-        } else if (match_flag(arg, "upgrade", &eq)) {
-            do_upgrade = true;
-        } else if (match_flag(arg, "toply", &eq)) {
-            do_toply = true;
         } else if (match_flag(arg, "pixelmaterial", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "pixelmaterial", &val)) return 1;
             i32 pm[2];
@@ -316,8 +322,6 @@ int c_main(int argc, char **argv) {
             }
             has_pixel_material = true;
             pixel_material = (Point2i){ pm[0], pm[1] };
-        } else if (match_flag(arg, "disable-image-textures", &eq)) {
-            opts.disable_image_textures = true;
         } else if (match_flag(arg, "render-coord-sys", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "render-coord-sys", &val)) return 1;
             if (c_streq(val, "camera"))           opts.render_coord_sys = PBRT_RENDER_CS_CAMERA;
@@ -337,14 +341,27 @@ int c_main(int argc, char **argv) {
                    match_flag(arg, "debugstart", &eq)) {
             if (!consume_value(argc, argv, &i, eq, arg, &val)) return 1;
             c_eprintf("pbrt: warning: option %s is not supported in pbrt-c (ignored)\n", arg);
-        } else if (match_flag(arg, "pixelstats", &eq) ||
-                   match_flag(arg, "log-utilization", &eq) ||
-                   match_flag(arg, "write-partial-images", &eq)) {
-            c_eprintf("pbrt: warning: option %s is not supported in pbrt-c (ignored)\n", arg);
         } else {
-            c_eprintf("pbrt: unknown argument \"%s\"\n", arg);
-            pbrt_usage(nullptr);
-            return 1;
+            usize j = 0;
+            while (j < ARRAY_LEN(bool_options) && !match_flag(arg, bool_options[j].name, &eq))
+                ++j;
+            if (j == ARRAY_LEN(bool_options)) {
+                c_eprintf("pbrt: unknown argument \"%s\"\n", arg);
+                pbrt_usage(nullptr);
+                return 1;
+            }
+            bool enabled = true;
+            if (eq) {
+                enabled = match_normalized(eq, "true", nullptr);
+                if (!enabled && !match_normalized(eq, "false", nullptr)) {
+                    c_eprintf("pbrt: invalid value \"%s\" for --%s argument\n", eq, bool_options[j].name);
+                    return 1;
+                }
+            }
+            if (bool_options[j].target)
+                *bool_options[j].target = enabled;
+            else
+                c_eprintf("pbrt: warning: option %s is not supported in pbrt-c (ignored)\n", arg);
         }
     }
 

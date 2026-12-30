@@ -104,23 +104,28 @@ fn parseCsvInts(s: []const u8, out: []i32) bool {
     return idx == out.len;
 }
 
-/// Fold only the option name and keep the original inline value verbatim.
-fn matchFlag(arg: []const u8, name: []const u8, out_eq: *?[]const u8) bool {
-    if (arg.len < 2 or arg[0] != '-') return false;
-    var i: usize = 1;
+/// Match v4 normalizeArg. Only an option name may end at '='; a boolean
+/// value must match in full, including any additional '=' characters.
+fn matchNormalized(arg: []const u8, name: []const u8, out_eq: ?*?[]const u8) bool {
+    var i: usize = 0;
     var j: usize = 0;
     while (true) {
         while (i < arg.len and (arg[i] == '-' or arg[i] == '_')) i += 1;
         while (j < name.len and (name[j] == '-' or name[j] == '_')) j += 1;
         if (j == name.len) {
+            const eq = out_eq orelse return i == arg.len;
             if (i < arg.len and arg[i] != '=') return false;
-            out_eq.* = if (i < arg.len) arg[i + 1 ..] else null;
+            eq.* = if (i < arg.len) arg[i + 1 ..] else null;
             return true;
         }
         if (i == arg.len or std.ascii.toLower(arg[i]) != name[j]) return false;
         i += 1;
         j += 1;
     }
+}
+
+fn matchFlag(arg: []const u8, name: []const u8, out_eq: *?[]const u8) bool {
+    return arg.len >= 2 and arg[0] == '-' and matchNormalized(arg, name, out_eq);
 }
 
 fn consumeValue(
@@ -152,6 +157,26 @@ pub fn main(init: std.process.Init) !u8 {
     var has_pixel_material = false;
     var pixel_material = Point2i{ .x = 0, .y = 0 };
     var display_server: ?[]const u8 = null;
+
+    // A bare boolean never consumes the next argument. Null targets are
+    // recognized v4 options that this port currently warns about.
+    const bool_options = [_]struct { name: []const u8, target: ?*bool }{
+        .{ .name = "disable-image-textures", .target = &opts.disable_image_textures },
+        .{ .name = "disable-pixel-jitter", .target = &opts.disable_pixel_jitter },
+        .{ .name = "disable-texture-filtering", .target = &opts.disable_texture_filtering },
+        .{ .name = "disable-wavelength-jitter", .target = &opts.disable_wavelength_jitter },
+        .{ .name = "force-diffuse", .target = &opts.force_diffuse },
+        .{ .name = "format", .target = &do_format },
+        .{ .name = "quick", .target = &opts.quick },
+        .{ .name = "quiet", .target = &opts.quiet },
+        .{ .name = "stats", .target = &print_stats },
+        .{ .name = "toply", .target = &do_toply },
+        .{ .name = "upgrade", .target = &do_upgrade },
+        .{ .name = "wavefront", .target = &opts.use_wavefront },
+        .{ .name = "log-utilization", .target = null },
+        .{ .name = "pixelstats", .target = null },
+        .{ .name = "write-partial-images", .target = null },
+    };
 
     var filenames: std.ArrayList([]const u8) = .empty;
     defer filenames.deinit(alloc);
@@ -231,34 +256,10 @@ pub fn main(init: std.process.Init) !u8 {
                 return 1;
             }
             opts.displacement_edge_scale = s;
-        } else if (matchFlag(arg, "disable-pixel-jitter", &eq)) {
-            opts.disable_pixel_jitter = true;
-        } else if (matchFlag(arg, "disable-wavelength-jitter", &eq)) {
-            opts.disable_wavelength_jitter = true;
-        } else if (matchFlag(arg, "disable-texture-filtering", &eq)) {
-            opts.disable_texture_filtering = true;
-        } else if (matchFlag(arg, "disable-image-textures", &eq)) {
-            opts.disable_image_textures = true;
-        } else if (matchFlag(arg, "force-diffuse", &eq)) {
-            opts.force_diffuse = true;
-        } else if (matchFlag(arg, "quick", &eq)) {
-            opts.quick = true;
-        } else if (matchFlag(arg, "quiet", &eq)) {
-            opts.quiet = true;
-        } else if (matchFlag(arg, "stats", &eq)) {
-            print_stats = true;
         } else if (matchFlag(arg, "compact-meshes", &eq)) {
             opts.compact_meshes = true;
         } else if (matchFlag(arg, "no-compact-meshes", &eq)) {
             opts.compact_meshes = false;
-        } else if (matchFlag(arg, "wavefront", &eq)) {
-            opts.use_wavefront = true;
-        } else if (matchFlag(arg, "format", &eq)) {
-            do_format = true;
-        } else if (matchFlag(arg, "upgrade", &eq)) {
-            do_upgrade = true;
-        } else if (matchFlag(arg, "toply", &eq)) {
-            do_toply = true;
         } else if (matchFlag(arg, "pixelmaterial", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "pixelmaterial") orelse return 1;
             var pm: [2]i32 = undefined;
@@ -291,15 +292,32 @@ pub fn main(init: std.process.Init) !u8 {
         {
             _ = consumeValue(args, &arg_i, eq, arg) orelse return 1;
             writeErrFmt("pbrt: warning: option {s} is not supported in pbrt-zig (ignored)\n", .{arg});
-        } else if (matchFlag(arg, "pixelstats", &eq) or
-            matchFlag(arg, "log-utilization", &eq) or
-            matchFlag(arg, "write-partial-images", &eq))
-        {
-            writeErrFmt("pbrt: warning: option {s} is not supported in pbrt-zig (ignored)\n", .{arg});
         } else {
-            writeErrFmt("pbrt: unknown argument \"{s}\"\n", .{arg});
-            printUsage(null);
-            return 1;
+            const option = for (bool_options) |opt| {
+                if (matchFlag(arg, opt.name, &eq)) break opt;
+            } else {
+                writeErrFmt("pbrt: unknown argument \"{s}\"\n", .{arg});
+                printUsage(null);
+                return 1;
+            };
+            var enabled = true;
+            if (eq) |value| {
+                enabled = matchNormalized(value, "true", null);
+                if (!enabled and !matchNormalized(value, "false", null)) {
+                    // Inline values can exceed writeErrFmt's fixed buffer.
+                    fs.writeStderr("pbrt: invalid value \"");
+                    fs.writeStderr(value);
+                    writeErrFmt("\" for --{s} argument\n", .{option.name});
+                    return 1;
+                }
+            }
+            if (option.target) |target| {
+                target.* = enabled;
+            } else {
+                fs.writeStderr("pbrt: warning: option ");
+                fs.writeStderr(arg);
+                fs.writeStderr(" is not supported in pbrt-zig (ignored)\n");
+            }
         }
     }
 

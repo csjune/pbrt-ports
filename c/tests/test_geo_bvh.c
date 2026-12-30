@@ -1278,6 +1278,77 @@ static bool brute_force_intersect(const BruteForceScene *sc, Ray ray, Float t_ma
     return hit;
 }
 
+static void test_cwbvh8_coincident_order(void) {
+    // These triangles meet the ray at t=4. A planar second leaf starts
+    // exactly at tMax, but a sloping second leaf can still win the tie.
+    for (i32 tilted = 0; tilted <= 1; ++tilted) {
+        const Float s = tilted * PBRT_F(0.5);
+        Vec3f p[] = { vec3(-3, -1, 4 - 3 * s), vec3(1, -1, 4 + s), vec3(0, 2, 4),
+                      vec3(-1, -1, 4 - s), vec3(3, -1, 4 + 3 * s), vec3(0, 2, 4) };
+        i32 index[] = { 0, 1, 2, 3, 4, 5 }, faces[] = { 1, 2 };
+        PbrtTriangleMesh mesh = { .n_verts = 6, .n_tris = 2, .p = p, .indices = index, .face_indices = faces };
+        for (i32 alpha = -1; alpha <= 0; ++alpha) {
+            PbrtBVHBuilder bb;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, alpha);
+            PbrtBVH bvh;
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+            for (i32 sign = -1; sign <= 1; sign += 2) {
+                Ray r = ray_make(vec3(-sign, 0, 0), vec3(sign * PBRT_F(0.25), 0, 1), 0, -1);
+                const i32 first = sign < 0 ? 2 : 1;
+                const Float limits[] = { 4, PBRT_INF };
+                for (i32 j = 0; j < 2; ++j) {
+                    SurfaceInteraction si = {0};
+                    Float t = 0;
+                    EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, limits[j], nullptr, nullptr, 0, &si, &t));
+                    EXPECT_TRUE(t == 4);
+                    EXPECT_EQ_I64(si.face_index, tilted ? 3 - first : first);
+                }
+                EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, r, 4, nullptr, nullptr, 0));
+                EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, r, pbrt_next_float_down(4), nullptr, nullptr, 0));
+            }
+            pbrt_bvh_destroy(&bvh);
+            pbrt_bvh_builder_destroy(&bb);
+        }
+    }
+}
+
+static void test_cwbvh8_partition_ties(void) {
+    // Serial Hoare swaps the two misplaced triangles. Each coincident
+    // centroid group is one leaf, even if its size exceeds 16 bits.
+    const i32 n = 65539;
+    Vec3f p[] = { vec3(-1, -1, 4), vec3(1, -1, 4), vec3(0, 1, 4),
+                  vec3(9, -1, 4), vec3(11, -1, 4), vec3(10, 1, 4) };
+    i32 *index = sys_alloc(3 * (usize)n * sizeof(i32));
+    i32 *faces = sys_alloc((usize)n * sizeof(i32));
+    for (i32 i = 0; i < n; ++i) {
+        for (i32 j = 0; j < 3; ++j)
+            index[3 * i + j] = (i == 1 || i == n - 1 ? 0 : 3) + j;
+        faces[i] = i;
+    }
+    PbrtTriangleMesh mesh = { .n_verts = 6, .n_tris = n, .p = p, .indices = index, .face_indices = faces };
+    PbrtBVHBuilder bb;
+    pbrt_bvh_builder_init(&bb);
+    pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
+    for (i32 workers = 1; workers <= 4; workers += 3) {
+        sys_parallel_init(workers);
+        PbrtBVH bvh;
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+        for (i32 side = 0; side < 2; ++side) {
+            Ray r = ray_make(vec3(10 * side, 0, 0), vec3(0, 0, 1), 0, -1);
+            SurfaceInteraction si = {};
+            Float t = 0;
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, PBRT_INF, nullptr, nullptr, 0, &si, &t));
+            EXPECT_EQ_I64(si.face_index, 1 - side);
+        }
+        pbrt_bvh_destroy(&bvh);
+    }
+    sys_parallel_cleanup();
+    pbrt_bvh_builder_destroy(&bb);
+    sys_free(faces);
+    sys_free(index);
+}
+
 static void test_cwbvh8_worker_order(void) {
     // More than 32768 primitives trigger the block partitioner. A different
     // order within a leaf changes the winning lane for exactly tied hits.
@@ -2177,6 +2248,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(extreme_surface_frames);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
+    TEST_RUN(cwbvh8_coincident_order);
+    TEST_RUN(cwbvh8_partition_ties);
     TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(cwbvh8_subnormal_slabs);

@@ -85,11 +85,10 @@ typedef struct PbrtCWBVH8Node {
     u32 leaf_idx[8];
     u8  leaf_kind[8];
     u8  meta[8];
-    u32 base_index_child;
-    u32 base_index_prim;
+    u8  visit[4][3];       /* 3-bit visit rank per child and direction octant */
     u8  valid_mask;
     u8  imask;
-    u8  _pad[6];
+    u8  _pad[2];
 } PbrtCWBVH8Node;
 #else
 typedef struct PbrtCWBVH8Node {
@@ -107,10 +106,9 @@ typedef struct PbrtCWBVH8Node {
     u32 leaf_idx[8];        /* 64..95:  child node idx (internal) or leaf block/item idx */
     u8  leaf_kind[8];       /* 96..103: PbrtBVHLeafKind */
     u8  meta[8];            /* 104..111: internal = 0x20|rank (0..7); leaf = inline count (1..255) */
-    u32 base_index_child;   /* 112..115: base index of contiguous internal children in nodes[] */
-    u32 base_index_prim;    /* 116..119: base index of contiguous leaf descriptors */
-    u8  imask;              /* 120:     bitmask of internal child slots */
-    u8  _pad[7];            /* 121..127 */
+    u8  visit[4][3];       /* 112..123: 3-bit visit rank per child, four octants */
+    u8  imask;              /* 124: bitmask of internal child slots */
+    u8  _pad[3];
 } PbrtCWBVH8Node;
 static_assert(sizeof(PbrtCWBVH8Node) == 128, "PbrtCWBVH8Node must be 128 bytes");
 #endif
@@ -164,6 +162,7 @@ typedef struct PbrtMultiLeaf {
     u32 count;
     u8  last_block_count; /* 1..8 for Tri8/AlphaTri8 multi-leaves */
     u8  _pad[3];
+    Bounds3f bounds;       /* The entire leaf shares a single interval test. */
 } PbrtMultiLeaf;
 
 /* Forward declaration for 2-level TLAS/BLAS instancing */
@@ -211,11 +210,13 @@ struct PbrtBVH {
     /* Opaque Tri8 leaves */
     PbrtTri8       *tri8_verts;
     PbrtTri8Meta   *tri8_meta;
+    u32            *tri8_order;  /* Original binary splits within each packet. */
     u32             n_tri8_blocks;
 
     /* AlphaTri8 leaves */
     PbrtTri8          *alpha_verts;
     PbrtAlphaTri8Meta *alpha_meta;
+    u32               *alpha_order;
     u32                n_alpha_blocks;
 
     /* Direct HotCurve leaves + optional ribbon normals side-table */

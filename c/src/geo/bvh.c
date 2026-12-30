@@ -436,7 +436,7 @@ PBRT_INLINE void simd_box_accum(SimdBox *b, SimdBox *c2, const BVHBuildPrim *bp)
     Float4 mx = bprim_max4(bp);
     b->bmin = v4_min(b->bmin, mn);
     b->bmax = v4_max(b->bmax, mx);
-    Float4 c2v = mn + mx;
+    Float4 c2v = mn * PBRT_F(0.5) + mx * PBRT_F(0.5);
     c2->bmin = v4_min(c2->bmin, c2v);
     c2->bmax = v4_max(c2->bmax, c2v);
 }
@@ -519,23 +519,34 @@ static void compute_range_bounds(const BVHBuildPrim *bprims, u32 start, u32 end,
     *out_c2 = c2;
 }
 
+PBRT_INLINE Float prim_center(const BVHBuildPrim *p, i32 dim) {
+    return PBRT_F(0.5) * p->pmin[dim] + PBRT_F(0.5) * p->pmax[dim];
+}
+
+// Offset() divides before scaling by the bucket count. Multiplication by
+// a rounded reciprocal can move a primitive to an adjacent bucket.
+PBRT_INLINE Float bucket_coord(Float x, Float lo, Float extent) {
+    Float v = PBRT_F(12.0) * ((x - lo) / extent);
+    return c_isfinite(v) ? v : (x > lo ? PBRT_F(12.0) : PBRT_F(0.0));
+}
+
 /* Hoare 2-pointer in-place partition computing exact Left & Right (bounds, c2bounds) in 1 pass */
 static u32 hoare_partition_bounds(BVHBuildPrim *bprims, u32 start, u32 end,
-                                  i32 dim, Float c2min, Float inv_ext, Float thresh,
+                                  i32 dim, Float c2min, Float extent, Float thresh,
                                   SimdBox *lb, SimdBox *lc2, SimdBox *rb, SimdBox *rc2) {
     SimdBox lB = simd_box_empty(), lC = simd_box_empty();
     SimdBox rB = simd_box_empty(), rC = simd_box_empty();
     u32 i = start, j = end;
     for (;;) {
         while (i < j) {
-            Float c2a = bprims[i].pmin[dim] + bprims[i].pmax[dim];
-            if ((c2a - c2min) * inv_ext >= thresh) break;
+            Float c2a = prim_center(&bprims[i], dim);
+            if (bucket_coord(c2a, c2min, extent) >= thresh) break;
             simd_box_accum(&lB, &lC, &bprims[i]);
             ++i;
         }
         while (i < j) {
-            Float c2a = bprims[j - 1].pmin[dim] + bprims[j - 1].pmax[dim];
-            if ((c2a - c2min) * inv_ext < thresh) break;
+            Float c2a = prim_center(&bprims[j - 1], dim);
+            if (bucket_coord(c2a, c2min, extent) < thresh) break;
             --j;
             simd_box_accum(&rB, &rC, &bprims[j]);
         }
@@ -572,7 +583,7 @@ typedef struct BVH2Node {
     u8       is_leaf;       /* 1 if leaf, 0 if interior */
     u8       kind;          /* NODE_KIND_* */
     u8       collapse;      /* 1 => collapse whole subtree into 1 CWBVH8 leaf */
-    u8       _pad;
+    u8       axis;          /* original binary split dimension */
 } BVH2Node;
 #ifndef PBRT_FLOAT_AS_DOUBLE
 static_assert(sizeof(BVH2Node) == 40, "BVH2Node must be 40 bytes");
@@ -585,7 +596,7 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     node->bounds = simd_box_to_bounds3f(b_in);
     u32 n = end - start;
 
-    if (n == 1u || (depth >= 120 && n <= 16380u)) {
+    if (n == 1u || depth >= 120 || simd_box_sa(b_in) == PBRT_F(0.0)) {
         node->is_leaf = 1u;
         node->first_prim = start;
         node->n_prims = n;
@@ -593,29 +604,17 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     }
 
     i32 dim = simd_box_max_dim(c2_in);
+    node->axis = (u8)dim;
     Float c2min = c2_in.bmin[dim];
     Float c2max = c2_in.bmax[dim];
     Float c2ext = c2max - c2min;
 
     if (!(c2ext > PBRT_F(0.0))) {
-        if (n <= 255u) {
-            node->is_leaf = 1u;
-            node->first_prim = start;
-            node->n_prims = n;
-            return my_idx;
-        }
-        u32 mid = start + (n >> 1);
-        SimdBox lb, lc2, rb, rc2;
-        compute_range_bounds(bprims, start, mid, &lb, &lc2);
-        compute_range_bounds(bprims, mid, end, &rb, &rc2);
-        node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
-        nodes[my_idx].c0 = c0;
-        nodes[my_idx].c1 = c1;
+        node->is_leaf = 1u;
+        node->first_prim = start;
+        node->n_prims = n;
         return my_idx;
     }
-
     if (depth >= 64) {
         u32 mid = start + (n >> 1);
         SimdBox lb, lc2, rb, rc2;
@@ -630,8 +629,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     }
 
     if (n == 2u) {
-        Float c0a = bprims[start].pmin[dim] + bprims[start].pmax[dim];
-        Float c1a = bprims[start + 1].pmin[dim] + bprims[start + 1].pmax[dim];
+        Float c0a = prim_center(&bprims[start], dim);
+        Float c1a = prim_center(&bprims[start + 1], dim);
         if (c0a > c1a) {
             BVHBuildPrim tmp = bprims[start];
             bprims[start] = bprims[start + 1];
@@ -658,10 +657,10 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         bk_cnt[k] = 0u;
     }
 
-    Float inv_ext = (Float)N_BUCKETS / c2ext;
+    Float extent = c2ext;
     for (u32 i = start; i < end; ++i) {
-        Float c2a = bprims[i].pmin[dim] + bprims[i].pmax[dim];
-        i32 bi = (i32)((c2a - c2min) * inv_ext);
+        Float c2a = prim_center(&bprims[i], dim);
+        i32 bi = (i32)(bucket_coord(c2a, c2min, extent));
         if (bi < 0) bi = 0;
         if (bi >= N_BUCKETS) bi = N_BUCKETS - 1;
         bk_box[bi].bmin = v4_min(bk_box[bi].bmin, bprim_min4(&bprims[i]));
@@ -697,7 +696,7 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     Float sa_tot = simd_box_sa(b_in);
     Float leaf_cost = (Float)n;
     Float split_cost = (sa_tot > PBRT_F(0.0)) ? (PBRT_F(0.5) + min_cost / sa_tot) : PBRT_F(0.0);
-    if (n <= sah_leaf_max && sa_tot > PBRT_F(0.0) && split_cost >= leaf_cost) {
+    if (n <= sah_leaf_max && !(split_cost < leaf_cost)) {
         node->is_leaf = 1u;
         node->first_prim = start;
         node->n_prims = n;
@@ -706,7 +705,7 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
 
     SimdBox lb, lc2, rb, rc2;
     Float thresh = (Float)(best_split + 1);
-    u32 mid = hoare_partition_bounds(bprims, start, end, dim, c2min, inv_ext, thresh,
+    u32 mid = hoare_partition_bounds(bprims, start, end, dim, c2min, extent, thresh,
                                      &lb, &lc2, &rb, &rc2);
     if (mid == start || mid == end) {
         mid = start + (n >> 1);
@@ -722,12 +721,11 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     return my_idx;
 }
 
-/* Parallel top-frontier SAH BVH2 build (parallel binning + O(1)-scratch in-place parallel Hoare partition) */
+/* Parallel top-frontier SAH BVH2 build (parallel binning + ranked in-place Hoare partition) */
 constexpr i32 BVH2_MAX_TASKS        = 128;
 constexpr i32 BVH2_PAR_SLICES       = 32;
 constexpr u32 BVH2_PAR_THRESH       = 32768u;
 constexpr i32 BVH2_HOARE_MAX_CHUNKS = 128;
-constexpr i32 BVH2_SWAP_MAX_JOBS    = 512;
 
 typedef struct BVH2Task {
     i32     parent_node;
@@ -783,7 +781,7 @@ typedef struct BVH2BinParCtx {
     i32                 n_slices;
     i32                 dim;
     Float                 c2min;
-    Float                 inv_ext;
+    Float                 extent;
     SimdBox             bk_box[BVH2_PAR_SLICES][12];
     u32                 bk_cnt[BVH2_PAR_SLICES][12];
 } BVH2BinParCtx;
@@ -793,7 +791,7 @@ static void bvh2_bin_slice_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
     BVH2BinParCtx *ctx = (BVH2BinParCtx *)vctx;
     const i32 dim = ctx->dim;
     const Float c2min = ctx->c2min;
-    const Float inv_ext = ctx->inv_ext;
+    const Float extent = ctx->extent;
     for (i64 s = s0; s < s1; ++s) {
         SimdBox bkb[12];
         u32     bkc[12];
@@ -804,8 +802,8 @@ static void bvh2_bin_slice_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
         u32 a = ctx->start + (u32)(((u64)s * (u64)ctx->len) / (u64)ctx->n_slices);
         u32 b = ctx->start + (u32)(((u64)(s + 1) * (u64)ctx->len) / (u64)ctx->n_slices);
         for (u32 i = a; i < b; ++i) {
-            Float c2a = ctx->src[i].pmin[dim] + ctx->src[i].pmax[dim];
-            i32 bi = i32_clamp((i32)((c2a - c2min) * inv_ext), 0, 11);
+            Float c2a = prim_center(&ctx->src[i], dim);
+            i32 bi = i32_clamp((i32)(bucket_coord(c2a, c2min, extent)), 0, 11);
             bkb[bi].bmin = v4_min(bkb[bi].bmin, bprim_min4(&ctx->src[i]));
             bkb[bi].bmax = v4_max(bkb[bi].bmax, bprim_max4(&ctx->src[i]));
             ++bkc[bi];
@@ -817,156 +815,111 @@ static void bvh2_bin_slice_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
     }
 }
 
-typedef struct BVH2HoareOut {
+// Record the global partition predicate before any swaps. For each chunk
+// in the front half, pair its misplaced entries with the corresponding
+// back-to-front ranks, exactly as in the serial two-pointer partition.
+typedef struct BVH2SplitChunk {
     alignas(64) SimdBox lb, lc2, rb, rc2;
-    u32                 left_cnt;
-} BVH2HoareOut;
+    u32 left;
+} BVH2SplitChunk;
 
-typedef struct BVH2HoareParCtx {
-    BVHBuildPrim *bprims;
-    const u32    *chunk_start;
-    BVH2HoareOut *outs;
-    i32           dim;
-    Float           c2min;
-    Float           inv_ext;
-    Float           thresh;
-} BVH2HoareParCtx;
+typedef struct BVH2Split {
+    BVHBuildPrim *prims;
+    u64 *left;
+    i32 dim;
+    Float c2min, extent, thresh;
+    u32 mid, chunks;
+    u32 first[BVH2_HOARE_MAX_CHUNKS + 1];
+    u32 prefix[BVH2_HOARE_MAX_CHUNKS + 1];
+    BVH2SplitChunk out[BVH2_HOARE_MAX_CHUNKS];
+} BVH2Split;
 
-static void bvh2_hoare_chunk_worker(i64 c0, i64 c1, i32 tid, void *vctx) {
+static void bvh2_mark_left(i64 c0, i64 c1, i32 tid, void *vctx) {
     (void)tid;
-    BVH2HoareParCtx *ctx = (BVH2HoareParCtx *)vctx;
+    BVH2Split *ctx = vctx;
     for (i64 c = c0; c < c1; ++c) {
-        u32 cs = ctx->chunk_start[c];
-        u32 ce = ctx->chunk_start[c + 1];
-        BVH2HoareOut *o = &ctx->outs[c];
-        u32 split = hoare_partition_bounds(ctx->bprims, cs, ce,
-                                           ctx->dim, ctx->c2min, ctx->inv_ext, ctx->thresh,
-                                           &o->lb, &o->lc2, &o->rb, &o->rc2);
-        o->left_cnt = split - cs;
+        BVH2SplitChunk *o = &ctx->out[c];
+        o->lb = o->lc2 = o->rb = o->rc2 = simd_box_empty();
+        o->left = 0;
+        u32 end = ctx->first[c + 1];
+        for (u32 i = ctx->first[c]; i < end; ) {
+            u32 w = i / 64, n = end - i < 64 ? end - i : 64;
+            u64 mask = 0;
+            for (u32 k = 0; k < n; ++k, ++i) {
+                const BVHBuildPrim *p = &ctx->prims[i];
+                if (bucket_coord(prim_center(p, ctx->dim), ctx->c2min, ctx->extent) < ctx->thresh) {
+                    mask |= (u64)1 << k;
+                    simd_box_accum(&o->lb, &o->lc2, p);
+                    ++o->left;
+                } else {
+                    simd_box_accum(&o->rb, &o->rc2, p);
+                }
+            }
+            ctx->left[w] = mask;
+        }
     }
 }
 
-typedef struct BVH2SwapRange {
-    u32 start, len;
-} BVH2SwapRange;
+PBRT_INLINE bool bvh2_is_left(const BVH2Split *ctx, u32 i) {
+    return (ctx->left[i / 64] >> (i % 64)) & 1u;
+}
 
-typedef struct BVH2SwapJob {
-    u32 a, b, len;
-} BVH2SwapJob;
-
-typedef struct BVH2SwapParCtx {
-    BVHBuildPrim      *bprims;
-    const BVH2SwapJob *jobs;
-} BVH2SwapParCtx;
-
-static void bvh2_hoare_swap_worker(i64 j0, i64 j1, i32 tid, void *vctx) {
+static void bvh2_swap_ranks(i64 c0, i64 c1, i32 tid, void *vctx) {
     (void)tid;
-    BVH2SwapParCtx *ctx = (BVH2SwapParCtx *)vctx;
-    BVHBuildPrim *bprims = ctx->bprims;
-    for (i64 j = j0; j < j1; ++j) {
-        const BVH2SwapJob job = ctx->jobs[j];
-        BVHBuildPrim *pa = bprims + job.a;
-        BVHBuildPrim *pb = bprims + job.b;
-        u32 n = job.len;
-        for (u32 k = 0; k < n; ++k) {
-            Float8 va, vb;
-            __builtin_memcpy(&va, &pa[k], sizeof(va));
-            __builtin_memcpy(&vb, &pb[k], sizeof(vb));
-            __builtin_memcpy(&pa[k], &vb, sizeof(vb));
-            __builtin_memcpy(&pb[k], &va, sizeof(va));
+    BVH2Split *ctx = vctx;
+    for (i64 c = c0; c < c1; ++c) {
+        u32 i = ctx->first[c], end = ctx->first[c + 1] < ctx->mid ? ctx->first[c + 1] : ctx->mid;
+        while (i < end && bvh2_is_left(ctx, i)) ++i;
+        if (i >= end) continue;
+        // One-based rank of the first partner among all left entries.
+        u32 rank = ctx->mid - (ctx->first[c] - ctx->prefix[c]);
+        u32 r = ctx->chunks;
+        while (ctx->prefix[r - 1] >= rank) --r;
+        u32 j = ctx->first[r], skip = ctx->prefix[r] - rank;
+        while (skip) {
+            if (bvh2_is_left(ctx, --j)) --skip;
+        }
+        for (; i < end; ++i) {
+            if (bvh2_is_left(ctx, i)) continue;
+            while (!bvh2_is_left(ctx, --j)) {}
+            BVHBuildPrim tmp = ctx->prims[i];
+            ctx->prims[i] = ctx->prims[j];
+            ctx->prims[j] = tmp;
         }
     }
 }
 
-/* O(1)-scratch 2-pass in-place parallel Hoare block partition with exact Left/Right bounds */
 static u32 bvh2_parallel_partition_bounds(BVHBuildPrim *bprims, u32 start, u32 end,
-                                          i32 dim, Float c2min, Float inv_ext, Float thresh,
-                                          SimdBox *out_lb, SimdBox *out_lc2,
-                                          SimdBox *out_rb, SimdBox *out_rc2) {
-    u32 len = end - start;
-    i32 n_chunks = i32_clamp((i32)(len / 16384u), 16, BVH2_HOARE_MAX_CHUNKS);
-    u32 chunk_start[BVH2_HOARE_MAX_CHUNKS + 1];
-    BVH2HoareOut outs[BVH2_HOARE_MAX_CHUNKS];
-    for (i32 c = 0; c <= n_chunks; ++c)
-        chunk_start[c] = start + (u32)(((u64)len * (u64)c) / (u64)n_chunks);
-
-    /* Pass 1: chunk-local in-place Hoare partition + child bounds */
-    BVH2HoareParCtx hctx = {
-        .bprims      = bprims,
-        .chunk_start = chunk_start,
-        .outs        = outs,
-        .dim         = dim,
-        .c2min       = c2min,
-        .inv_ext     = inv_ext,
-        .thresh      = thresh,
-    };
-    sys_parallel_for(0, n_chunks, 1, bvh2_hoare_chunk_worker, &hctx);
-
-    u32 total_left = 0u;
-    SimdBox lb = simd_box_empty(), lc2 = simd_box_empty();
-    SimdBox rb = simd_box_empty(), rc2 = simd_box_empty();
-    for (i32 c = 0; c < n_chunks; ++c) {
-        total_left += outs[c].left_cnt;
-        simd_box_union(&lb, outs[c].lb);
-        simd_box_union(&lc2, outs[c].lc2);
-        simd_box_union(&rb, outs[c].rb);
-        simd_box_union(&rc2, outs[c].rc2);
+                                          i32 dim, Float c2min, Float extent, Float thresh,
+                                          SimdBox *lb, SimdBox *lc2, SimdBox *rb, SimdBox *rc2) {
+    u32 len = end - start, words = (len - 1) / 64 + 1;
+    u32 nchunks = (u32)i32_clamp((i32)(len / 16384u), 16, BVH2_HOARE_MAX_CHUNKS);
+    BVH2Split ctx;
+    ctx.prims = bprims + start;
+    ctx.left = bvh_alloc(words, sizeof(u64), 16);
+    ctx.dim = dim;
+    ctx.c2min = c2min;
+    ctx.extent = extent;
+    ctx.thresh = thresh;
+    ctx.chunks = nchunks;
+    for (u32 c = 0; c < nchunks; ++c)
+        ctx.first[c] = (u32)(((u64)c * words) / nchunks) * 64;
+    ctx.first[nchunks] = len;
+    sys_parallel_for(0, nchunks, 1, bvh2_mark_left, &ctx);
+    *lb = *lc2 = *rb = *rc2 = simd_box_empty();
+    ctx.prefix[0] = 0;
+    for (u32 c = 0; c < nchunks; ++c) {
+        const BVH2SplitChunk *o = &ctx.out[c];
+        simd_box_union(lb, o->lb);
+        simd_box_union(lc2, o->lc2);
+        simd_box_union(rb, o->rb);
+        simd_box_union(rc2, o->rc2);
+        ctx.prefix[c + 1] = ctx.prefix[c] + o->left;
     }
-    *out_lb = lb; *out_lc2 = lc2;
-    *out_rb = rb; *out_rc2 = rc2;
-
-    u32 mid = start + total_left;
-    if (mid == start || mid == end)
-        return mid;
-
-    /* Collect contiguous misplaced ranges: right elems in [start, mid) & left elems in [mid, end) */
-    BVH2SwapRange mis_r[BVH2_HOARE_MAX_CHUNKS];
-    BVH2SwapRange mis_l[BVH2_HOARE_MAX_CHUNKS];
-    i32 n_mis_r = 0, n_mis_l = 0;
-    u32 tot_mis = 0u;
-    for (i32 c = 0; c < n_chunks; ++c) {
-        u32 s = chunk_start[c];
-        u32 e = chunk_start[c + 1];
-        u32 m = s + outs[c].left_cnt;
-        u32 r_end = (e < mid) ? e : mid;
-        if (r_end > m) {
-            u32 r_len = r_end - m;
-            mis_r[n_mis_r++] = (BVH2SwapRange){ m, r_len };
-            tot_mis += r_len;
-        }
-        u32 l_start = (s > mid) ? s : mid;
-        if (m > l_start)
-            mis_l[n_mis_l++] = (BVH2SwapRange){ l_start, m - l_start };
-    }
-    if (tot_mis == 0u)
-        return mid;
-
-    /* Pair misplaced slices into balanced disjoint swap jobs (n_jobs <= n_chunks + 64 < 512) */
-    u32 max_job = tot_mis >> 6;
-    if (max_job < 32768u) max_job = 32768u;
-    BVH2SwapJob jobs[BVH2_SWAP_MAX_JOBS];
-    i32 n_jobs = 0;
-    i32 ir = 0, il = 0;
-    u32 r_off = 0u, l_off = 0u;
-    while (ir < n_mis_r && il < n_mis_l) {
-        u32 r_rem = mis_r[ir].len - r_off;
-        u32 l_rem = mis_l[il].len - l_off;
-        u32 take = (r_rem < l_rem) ? r_rem : l_rem;
-        if (take > max_job) take = max_job;
-        jobs[n_jobs++] = (BVH2SwapJob){ mis_r[ir].start + r_off, mis_l[il].start + l_off, take };
-        r_off += take;
-        l_off += take;
-        if (r_off == mis_r[ir].len) { ++ir; r_off = 0u; }
-        if (l_off == mis_l[il].len) { ++il; l_off = 0u; }
-    }
-
-    /* Pass 2: parallel AVX2 32B disjoint range swaps */
-    BVH2SwapParCtx sctx = { .bprims = bprims, .jobs = jobs };
-    if (n_jobs > 1)
-        sys_parallel_for(0, n_jobs, 1, bvh2_hoare_swap_worker, &sctx);
-    else if (n_jobs == 1)
-        bvh2_hoare_swap_worker(0, 1, 0, &sctx);
-    return mid;
+    ctx.mid = ctx.prefix[nchunks];
+    sys_parallel_for(0, nchunks, 1, bvh2_swap_ranks, &ctx);
+    sys_free(ctx.left);
+    return start + ctx.mid;
 }
 
 typedef struct BVH2ParCtx {
@@ -998,16 +951,13 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
     SimdBox root_b, root_c2;
     compute_range_bounds_par(bprims, 0u, n_prims, nthreads, &root_b, &root_c2);
 
-    if (n_prims < 8192u) {
+    if (nthreads <= 1 || n_prims < 8192u) {
         u32 cnt = 0;
         i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
 
-    /* Block and recursive Hoare partitioning do not preserve the same order.
-     * Keep their boundary independent of the worker count so equal-distance
-     * hits see the same primitive order, including on a single worker. */
     BVH2Task tasks[BVH2_MAX_TASKS];
     i32 n_tasks = 1;
     u32 top_nodes = 0;
@@ -1019,6 +969,10 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
         for (i32 i = 0; i < n_tasks; ++i) {
             u32 len = tasks[i].end - tasks[i].start;
             if (len > best_n) {
+                SimdBox centers = tasks[i].c2box;
+                i32 axis = simd_box_max_dim(centers);
+                if (!(centers.bmax[axis] > centers.bmin[axis]) ||
+                    simd_box_sa(tasks[i].box) == PBRT_F(0.0)) continue;
                 best_n = len;
                 best = i;
             }
@@ -1033,18 +987,14 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
         Float c2ext = tk.c2box.bmax[dim] - c2min;
         SimdBox lb, lc2, rb, rc2;
         u32 mid;
-        if (!(c2ext > PBRT_F(0.0))) {
-            mid = tk.start + (len >> 1);
-            compute_range_bounds_par(bprims, tk.start, mid, nthreads, &lb, &lc2);
-            compute_range_bounds_par(bprims, mid, tk.end, nthreads, &rb, &rc2);
-        } else if (len >= BVH2_PAR_THRESH) {
-            /* Parallel 12-bucket SAH binning + O(1)-scratch in-place parallel Hoare partition */
+        if (len >= BVH2_PAR_THRESH) {
+            /* Parallel 12-bucket SAH binning + ranked in-place Hoare partition */
             constexpr i32 NB = 12;
             i32 ns = i32_min(BVH2_PAR_SLICES, nthreads * 2);
-            Float inv_ext = (Float)NB / c2ext;
+            Float extent = c2ext;
             BVH2BinParCtx bctx = {
                 .src = bprims, .start = tk.start, .len = len, .n_slices = ns,
-                .dim = dim, .c2min = c2min, .inv_ext = inv_ext
+                .dim = dim, .c2min = c2min, .extent = extent
             };
             sys_parallel_for(0, ns, 1, bvh2_bin_slice_worker, &bctx);
 
@@ -1083,7 +1033,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
                 compute_range_bounds_par(bprims, mid, tk.end, nthreads, &rb, &rc2);
             } else {
                 mid = bvh2_parallel_partition_bounds(bprims, tk.start, tk.end,
-                                                     dim, c2min, inv_ext, (Float)(bs + 1),
+                                                     dim, c2min, extent, (Float)(bs + 1),
                                                      &lb, &lc2, &rb, &rc2);
                 if (mid == tk.start || mid == tk.end) {
                     mid = tk.start + (len >> 1);
@@ -1095,10 +1045,10 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
             constexpr i32 NB = 12;
             SimdBox bkb[NB]; u32 bkc[NB];
             for (i32 k = 0; k < NB; ++k) { bkb[k] = simd_box_empty(); bkc[k] = 0; }
-            Float inv_ext = (Float)NB / c2ext;
+            Float extent = c2ext;
             for (u32 i = tk.start; i < tk.end; ++i) {
-                Float c2a = bprims[i].pmin[dim] + bprims[i].pmax[dim];
-                i32 bi = i32_clamp((i32)((c2a - c2min) * inv_ext), 0, NB - 1);
+                Float c2a = prim_center(&bprims[i], dim);
+                i32 bi = i32_clamp((i32)(bucket_coord(c2a, c2min, extent)), 0, NB - 1);
                 bkb[bi].bmin = v4_min(bkb[bi].bmin, bprim_min4(&bprims[i]));
                 bkb[bi].bmax = v4_max(bkb[bi].bmax, bprim_max4(&bprims[i]));
                 ++bkc[bi];
@@ -1110,7 +1060,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
             for (i32 k = NB - 1; k >= 1; --k) { simd_box_union(&cb, bkb[k]); cc += bkc[k]; cost[k - 1] += (Float)cc * simd_box_sa(cb); }
             i32 bs = 0;
             for (i32 k = 1; k < NB - 1; ++k) if (cost[k] < cost[bs]) bs = k;
-            mid = hoare_partition_bounds(bprims, tk.start, tk.end, dim, c2min, inv_ext, (Float)(bs + 1),
+            mid = hoare_partition_bounds(bprims, tk.start, tk.end, dim, c2min, extent, (Float)(bs + 1),
                                          &lb, &lc2, &rb, &rc2);
             if (mid == tk.start || mid == tk.end) {
                 mid = tk.start + (len >> 1);
@@ -1122,6 +1072,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
         i32 ni = (i32)top_nodes++;
         nodes[ni].bounds = simd_box_to_bounds3f(tk.box);
         nodes[ni].is_leaf = 0u;
+        nodes[ni].axis = (u8)dim;
         nodes[ni].c0 = nodes[ni].c1 = -1;
         if (tk.parent_node >= 0) {
             if (tk.child_slot == 0) nodes[tk.parent_node].c0 = ni;
@@ -1195,12 +1146,9 @@ static void classify_bvh2_combine(BVH2Node *nodes, i32 idx) {
         Float sa_c = bounds3f_surface_area(c0->bounds) + bounds3f_surface_area(c1->bounds);
         if (tp <= 4u || sa_p == PBRT_F(0.0) || sa_c >= PBRT_F(0.55) * sa_p)
             n->collapse = 1;
-    } else if ((kind == NODE_KIND_CURVE || kind == NODE_KIND_BLP) && tp <= 4u) {
-        Float sa_p = bounds3f_surface_area(n->bounds);
-        Float sa_c = bounds3f_surface_area(c0->bounds) + bounds3f_surface_area(c1->bounds);
-        if (sa_p == PBRT_F(0.0) || sa_c >= PBRT_F(0.85) * sa_p)
-            n->collapse = 1;
     }
+    /* Only triangle packets retain the original subtree order. Other
+     * shapes keep their binary leaf boundaries in the wide node. */
 }
 
 static void classify_bvh2(BVH2Node *nodes, i32 idx, const u32 *prim_order,
@@ -1304,7 +1252,22 @@ PBRT_INLINE bool bvh2_is_cw_leaf(const BVH2Node *n) {
     return n->is_leaf != 0u || n->collapse != 0u;
 }
 
-static i32 expand_cw_children(const BVH2Node *nodes, i32 idx, i32 out_ch[8]) {
+/* Opposite octants visit the same binary tree in reverse order. Four
+ * permutations of eight 3-bit ranks fit in the existing 128-byte node. */
+static void split_child_rank(u8 ranks[4][8], i32 slot, i32 count, u8 axis) {
+    for (u32 o = 0; o < 4; ++o) {
+        u8 rank = ranks[o][slot];
+        u8 swap = (u8)((o >> axis) & 1u);
+        for (i32 i = 0; i < count; ++i)
+            if (ranks[o][i] > rank) ++ranks[o][i];
+        ranks[o][slot] = rank + swap;
+        ranks[o][count] = rank + (1u - swap);
+    }
+}
+
+static i32 expand_cw_children(const BVH2Node *nodes, i32 idx, i32 out_ch[8], u8 visit[4][3]) {
+    u8 ranks[4][8] = {{0}};
+    if (visit) split_child_rank(ranks, 0, 1, nodes[idx].axis);
     const BVH2Node *n = &nodes[idx];
     out_ch[0] = n->c0;
     out_ch[1] = n->c1;
@@ -1324,8 +1287,16 @@ static i32 expand_cw_children(const BVH2Node *nodes, i32 idx, i32 out_ch[8]) {
         }
         if (best_slot < 0) break;
         const BVH2Node *exp = &nodes[out_ch[best_slot]];
+        if (visit) split_child_rank(ranks, best_slot, nch, exp->axis);
         out_ch[best_slot] = exp->c0;
         out_ch[nch++] = exp->c1;
+    }
+    if (visit) {
+        for (i32 o = 0; o < 4; ++o) {
+            u32 packed = 0;
+            for (i32 i = 0; i < nch; ++i) packed |= (u32)ranks[o][i] << (3 * i);
+            for (i32 i = 0; i < 3; ++i) visit[o][i] = (u8)(packed >> (8 * i));
+        }
     }
     return nch;
 }
@@ -1441,7 +1412,7 @@ static void count_cw_subtree(const BVH2Node *nodes, i32 idx, const u32 *prim_ord
                              const PbrtBVHBuilder *builder, CWCounts *c) {
     c->n_nodes += 1u;
     i32 ch[8];
-    i32 nch = expand_cw_children(nodes, idx, ch);
+    i32 nch = expand_cw_children(nodes, idx, ch, nullptr);
     for (i32 i = 0; i < nch; ++i) {
         if (bvh2_is_cw_leaf(&nodes[ch[i]]))
             count_cw_leaf(nodes, ch[i], prim_order, builder, c);
@@ -1457,7 +1428,7 @@ static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
                              const u32 child_idx[8],
                              const u8 child_kind[8],
                              const u8 child_meta[8],
-                             u8 imask, u32 base_index_child, u32 base_index_prim) {
+                             u8 imask, const u8 visit[4][3]) {
     memset(dst, 0, sizeof(*dst));
     u8 valid = 0u;
     for (i32 i = 0; i < out_slot; ++i) {
@@ -1482,15 +1453,14 @@ static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
     }
     dst->valid_mask       = valid;
     dst->imask            = imask;
-    dst->base_index_child = base_index_child;
-    dst->base_index_prim  = base_index_prim;
+    if (visit) memcpy(dst->visit, visit, sizeof(dst->visit));
 }
 #else
 static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
                              const Bounds3f child_bounds[8],
                              const u32 child_idx[8], const u8 child_kind[8],
                              const u8 child_meta[8], u8 imask,
-                             u32 base_index_child, u32 base_index_prim) {
+                             const u8 visit[4][3]) {
     memset(dst, 0, sizeof(*dst));
     if (out_slot == 0) return;
 
@@ -1548,8 +1518,7 @@ static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
     }
 
     dst->imask = imask;
-    dst->base_index_child = base_index_child;
-    dst->base_index_prim  = base_index_prim;
+    if (visit) memcpy(dst->visit, visit, sizeof(dst->visit));
     for (i32 i = 0; i < out_slot; ++i) {
         dst->leaf_idx[i]  = child_idx[i];
         dst->leaf_kind[i] = child_kind[i];
@@ -1572,6 +1541,25 @@ static bool transform_is_identity(const Transform *t) {
     return true;
 }
 
+/* A packet retains its binary leaves in preorder. A split takes three
+ * bits (1 and the axis). Leaf sizes 1, 2 and 3..8 take 1, 4 and 7 bits.
+ * At most 29 bits are needed for eight lanes. A multi-packet leaf uses
+ * one bounds test before entering the block loop. */
+#define PACKET_DEGENERATE (1u << 31)
+static u32 packet_tree(const BVH2Node *nodes, i32 idx, u32 *used) {
+    const BVH2Node *n = &nodes[idx];
+    if (n->is_leaf) {
+        u32 k = n->n_prims;
+        *used = k == 1 ? 1 : (k == 2 ? 4 : 7);
+        return k == 1 ? 0u : (k == 2 ? 7u : 15u | ((k - 3u) << 4));
+    }
+    u32 nl, nr;
+    u32 left = packet_tree(nodes, n->c0, &nl);
+    u32 right = packet_tree(nodes, n->c1, &nr);
+    *used = 3 + nl + nr;
+    return 1u | ((u32)n->axis << 1) | (left << 3) | (right << (3 + nl));
+}
+
 static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
                          const PbrtBVHBuilder *builder, PbrtBVH *bvh, CWCounts *cur,
                          u32 *out_idx, u8 *out_kind, u8 *out_meta) {
@@ -1583,18 +1571,21 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
     collect_subtree_prims(nodes, idx, prim_order, pbuf, &cnt);
 
     if (n->kind == NODE_KIND_TRI_OPAQUE) {
+        u32 *orders = bvh->tri8_order;
         u32 first_blk = cur->n_tri8_blocks;
         u32 cur_blk = first_blk;
         i32 lane = 0;
-        u32 total_valid = 0;
+        u32 used;
         for (u32 i = 0; i < cnt; ++i) {
             const PbrtPrimRef *ref = &builder->prim_refs[pbuf[i]];
             const PbrtShapeGroup *g = &builder->groups[ref->group_id];
             const PbrtTriangleMesh *mesh = builder->trimeshes[g->shape_id];
             const i32 *v = &mesh->indices[3u * ref->prim_id];
             Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
+            if (lane == 0)
+                orders[cur_blk] = cnt <= 8 ? packet_tree(nodes, idx, &used) : 0u;
             if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
-                continue;
+                orders[cur_blk] |= PACKET_DEGENERATE;
 
             PbrtTri8 *blk = &bvh->tri8_verts[cur_blk];
             blk->p0[0][lane] = p0.x; blk->p0[1][lane] = p0.y; blk->p0[2][lane] = p0.z;
@@ -1602,16 +1593,13 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             blk->p2[0][lane] = p2.x; blk->p2[1][lane] = p2.y; blk->p2[2][lane] = p2.z;
             bvh->tri8_meta[cur_blk].group_id[lane]  = ref->group_id;
             bvh->tri8_meta[cur_blk].local_tri[lane] = ref->prim_id;
-            ++total_valid;
             ++lane;
             if (lane == 8) {
                 ++cur_blk;
                 lane = 0;
             }
         }
-        if (total_valid == 0) {
-            *out_idx = 0; *out_kind = PBRT_LEAF_EMPTY; *out_meta = 0;
-        } else {
+        {
             u8 last_cnt = 8u;
             if (lane > 0) {
                 PbrtTri8 *blk = &bvh->tri8_verts[cur_blk];
@@ -1633,25 +1621,28 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
                 *out_meta = last_cnt;
             } else {
                 u32 ml_idx = cur->n_multi_leaves++;
-                bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first_blk, n_blks, last_cnt, {0} };
+                bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first_blk, n_blks, last_cnt, {0}, n->bounds };
                 *out_idx  = ml_idx;
                 *out_kind = PBRT_LEAF_TRI8_MULTI;
                 *out_meta = 0u;
             }
         }
     } else if (n->kind == NODE_KIND_TRI_ALPHA) {
+        u32 *orders = bvh->alpha_order;
         u32 first_blk = cur->n_alpha_blocks;
         u32 cur_blk = first_blk;
         i32 lane = 0;
-        u32 total_valid = 0;
+        u32 used;
         for (u32 i = 0; i < cnt; ++i) {
             const PbrtPrimRef *ref = &builder->prim_refs[pbuf[i]];
             const PbrtShapeGroup *g = &builder->groups[ref->group_id];
             const PbrtTriangleMesh *mesh = builder->trimeshes[g->shape_id];
             const i32 *v = &mesh->indices[3u * ref->prim_id];
             Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
+            if (lane == 0)
+                orders[cur_blk] = cnt <= 8 ? packet_tree(nodes, idx, &used) : 0u;
             if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
-                continue;
+                orders[cur_blk] |= PACKET_DEGENERATE;
 
             PbrtTri8 *blk = &bvh->alpha_verts[cur_blk];
             blk->p0[0][lane] = p0.x; blk->p0[1][lane] = p0.y; blk->p0[2][lane] = p0.z;
@@ -1673,16 +1664,13 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             am->group_id[lane]     = ref->group_id;
             am->local_tri[lane]    = ref->prim_id;
 
-            ++total_valid;
             ++lane;
             if (lane == 8) {
                 ++cur_blk;
                 lane = 0;
             }
         }
-        if (total_valid == 0) {
-            *out_idx = 0; *out_kind = PBRT_LEAF_EMPTY; *out_meta = 0;
-        } else {
+        {
             u8 last_cnt = 8u;
             if (lane > 0) {
                 PbrtTri8 *blk = &bvh->alpha_verts[cur_blk];
@@ -1708,7 +1696,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
                 *out_meta = last_cnt;
             } else {
                 u32 ml_idx = cur->n_multi_leaves++;
-                bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first_blk, n_blks, last_cnt, {0} };
+                bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first_blk, n_blks, last_cnt, {0}, n->bounds };
                 *out_idx  = ml_idx;
                 *out_kind = PBRT_LEAF_ALPHA8_MULTI;
                 *out_meta = 0u;
@@ -1739,7 +1727,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             *out_meta = (u8)cnt;
         } else {
             u32 ml_idx = cur->n_multi_leaves++;
-            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0} };
+            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0}, n->bounds };
             *out_idx  = ml_idx;
             *out_kind = PBRT_LEAF_CURVE_MULTI;
             *out_meta = 0u;
@@ -1768,7 +1756,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             *out_meta = (u8)cnt;
         } else {
             u32 ml_idx = cur->n_multi_leaves++;
-            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0} };
+            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0}, n->bounds };
             *out_idx  = ml_idx;
             *out_kind = PBRT_LEAF_BLP_MULTI;
             *out_meta = 0u;
@@ -1808,7 +1796,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             *out_meta = (u8)cnt;
         } else {
             u32 ml_idx = cur->n_multi_leaves++;
-            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0} };
+            bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0}, n->bounds };
             *out_idx  = ml_idx;
             *out_kind = PBRT_LEAF_INSTANCE_MULTI;
             *out_meta = 0u;
@@ -1864,7 +1852,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             bvh->generic_refs[cur->n_generic_prims++] = out_ref;
         }
         u32 ml_idx = cur->n_multi_leaves++;
-        bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0} };
+        bvh->multi_leaves[ml_idx] = (PbrtMultiLeaf){ first, cnt, 0u, {0}, n->bounds };
         *out_idx  = ml_idx;
         *out_kind = PBRT_LEAF_GENERIC;
         *out_meta = 0u;
@@ -1877,7 +1865,8 @@ static void emit_cw_node(const BVH2Node *nodes, i32 bvh2_idx, u32 dst_node_idx,
                          const u32 *prim_order, const PbrtBVHBuilder *builder,
                          PbrtBVH *bvh, CWCounts *cur) {
     i32 ch[8];
-    i32 nch = expand_cw_children(nodes, bvh2_idx, ch);
+    u8 visit[4][3];
+    i32 nch = expand_cw_children(nodes, bvh2_idx, ch, visit);
 
     Bounds3f c_bounds[8];
     u32      c_idx[8];
@@ -1888,8 +1877,7 @@ static void emit_cw_node(const BVH2Node *nodes, i32 bvh2_idx, u32 dst_node_idx,
     i32      n_internal = 0;
     i32      out_slot = 0;
     u8       imask = 0u;
-    u32      base_prim = cur->n_tri8_blocks + cur->n_alpha_blocks + cur->n_hot_curves +
-                         cur->n_hot_blps + cur->n_hot_instances + cur->n_multi_leaves;
+
 
     /* First count internal children so we reserve them contiguously at base_child */
     for (i32 i = 0; i < nch; ++i)
@@ -1924,7 +1912,7 @@ static void emit_cw_node(const BVH2Node *nodes, i32 bvh2_idx, u32 dst_node_idx,
     }
 
     pack_cwbvh8_node(&bvh->nodes[dst_node_idx], out_slot, c_bounds, c_idx, c_kind, c_meta,
-                     imask, base_child, base_prim);
+                     imask, visit);
 
     for (i32 r = 0; r < int_rank; ++r)
         emit_cw_node(nodes, int_bvh2[r], int_dst[r], prim_order, builder, bvh, cur);
@@ -2009,10 +1997,12 @@ static void alloc_cwbvh8_arrays(PbrtBVH *out_bvh, const CWCounts *totals) {
     out_bvh->nodes = (PbrtCWBVH8Node *)bvh_alloc(totals->n_nodes, sizeof(PbrtCWBVH8Node), 64);
     if (totals->n_tri8_blocks > 0) {
         out_bvh->tri8_verts = (PbrtTri8 *)bvh_alloc(totals->n_tri8_blocks, sizeof(PbrtTri8), alignof(PbrtTri8));
+        out_bvh->tri8_order = bvh_alloc(totals->n_tri8_blocks, sizeof(u32), 16);
         out_bvh->tri8_meta  = (PbrtTri8Meta *)bvh_alloc(totals->n_tri8_blocks, sizeof(PbrtTri8Meta), 16);
     }
     if (totals->n_alpha_blocks > 0) {
         out_bvh->alpha_verts = (PbrtTri8 *)bvh_alloc(totals->n_alpha_blocks, sizeof(PbrtTri8), alignof(PbrtTri8));
+        out_bvh->alpha_order = bvh_alloc(totals->n_alpha_blocks, sizeof(u32), 16);
         out_bvh->alpha_meta  = (PbrtAlphaTri8Meta *)bvh_alloc(totals->n_alpha_blocks, sizeof(PbrtAlphaTri8Meta), 32);
     }
     if (totals->n_hot_curves > 0) {
@@ -2054,12 +2044,8 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     if (max_bvh2_nodes > INT32_MAX)
         bvh_fatal("BVH node index overflow\n");
 
-    /* The SAH cap is not an early exit: partition before packing Tri8 so
-     * shared-edge hits retain their shading-frame order. Mixed leaves
-     * still need single primitives for the typed emitters. */
-    bool pure_tris = (b->n_blpmeshes == 0 && b->n_spheres == 0 && b->n_cylinders == 0 &&
-                      b->n_disks == 0 && b->n_curves == 0 && b->n_instances == 0);
-    u32 sah_leaf_max = pure_tris ? 4u : 1u;
+    /* Match the reference leaf size, including mixed primitive leaves. */
+    const u32 sah_leaf_max = 4u;
 
     /* 1. Compute per-primitive bounds in parallel */
     BVHBuildPrim *bprims = (BVHBuildPrim *)bvh_alloc(n_prims, sizeof(BVHBuildPrim), 64);
@@ -2108,7 +2094,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
             ++q_head;
 
             i32 ch[8];
-            i32 nch = expand_cw_children(bvh2_nodes, cur_bvh2, ch);
+            i32 nch = expand_cw_children(bvh2_nodes, cur_bvh2, ch, nullptr);
             i32 n_internal = 0;
             for (i32 i = 0; i < nch; ++i)
                 if (!bvh2_is_cw_leaf(&bvh2_nodes[ch[i]])) ++n_internal;
@@ -2159,16 +2145,15 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         CWCounts top_cur = {0};
         for (i32 t = 0; t < n_top; ++t) {
             i32 ch[8];
-            i32 nch = expand_cw_children(bvh2_nodes, top_items[t].bvh2_idx, ch);
+            u8 visit[4][3];
+            i32 nch = expand_cw_children(bvh2_nodes, top_items[t].bvh2_idx, ch, visit);
             Bounds3f c_bounds[8];
             u32      c_idx[8];
             u8       c_kind[8];
             u8       c_meta[8];
             i32      out_slot = 0;
             u8       imask = 0u;
-            u32      base_prim = top_cur.n_tri8_blocks + top_cur.n_alpha_blocks +
-                                 top_cur.n_hot_curves + top_cur.n_hot_blps +
-                                 top_cur.n_hot_instances + top_cur.n_multi_leaves;
+
             u32      base_child = top_items[t].base_child;
             i32      int_rank = 0;
             for (i32 i = 0; i < nch; ++i) {
@@ -2193,7 +2178,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
                 }
             }
             pack_cwbvh8_node(&out_bvh->nodes[top_items[t].dst_node_idx], out_slot,
-                             c_bounds, c_idx, c_kind, c_meta, imask, base_child, base_prim);
+                             c_bounds, c_idx, c_kind, c_meta, imask, visit);
         }
 
         /* LPT-sort frontier subtrees descending by prim count and emit in parallel */
@@ -2243,7 +2228,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
             Bounds3f cb[8]; cb[0] = bvh2_nodes[root_idx].bounds;
             u32 ci[8] = { li }; u8 ck[8] = { lk }; u8 cm[8] = { lm };
             pack_cwbvh8_node(&out_bvh->nodes[0], lk != PBRT_LEAF_EMPTY ? 1 : 0,
-                             cb, ci, ck, cm, 0u, 0u, 0u);
+                             cb, ci, ck, cm, 0u, nullptr);
         } else {
             emit_cw_node(bvh2_nodes, root_idx, 0u, prim_order, b, out_bvh, &cur);
         }
@@ -2335,8 +2320,10 @@ void pbrt_bvh_destroy(PbrtBVH *bvh) {
     sys_free(bvh->nodes);
     sys_free(bvh->tri8_verts);
     sys_free(bvh->tri8_meta);
+    sys_free(bvh->tri8_order);
     sys_free(bvh->alpha_verts);
     sys_free(bvh->alpha_meta);
+    sys_free(bvh->alpha_order);
     sys_free(bvh->hot_curves);
     sys_free(bvh->hot_curve_ribbon_idx);
     sys_free(bvh->curve_ribbons);
@@ -3347,6 +3334,90 @@ PBRT_INLINE void bvh_finish_hit(const PbrtBVH *bvh, const BVHCompactHit *hit,
     }
 }
 
+PBRT_INLINE u32 ray_octant(Ray ray) {
+    return (u32)!!__builtin_signbit(ray.d.x) | ((u32)!!__builtin_signbit(ray.d.y) << 1) |
+           ((u32)!!__builtin_signbit(ray.d.z) << 2);
+}
+
+/* Decode the original binary leaves as one byte mask per leaf. Lane
+ * order inside a leaf stays fixed, only subtree order depends on signs. */
+static u64 packet_leaves(u32 *bits, u32 octant, u32 *lane) {
+    u32 code = *bits;
+    if (!(code & 1u) || (code & 7u) == 7u) {
+        u32 count = !(code & 1u) ? 1u : !(code & 8u) ? 2u : 3u + ((code >> 4) & 7u);
+        *bits >>= count == 1 ? 1 : (count == 2 ? 4 : 7);
+        u32 mask = ((1u << count) - 1u) << *lane;
+        *lane += count;
+        return mask;
+    }
+    *bits >>= 3;
+    u64 a = packet_leaves(bits, octant, lane);
+    u64 b = packet_leaves(bits, octant, lane);
+    if (octant & (1u << ((code >> 1) & 3u))) {
+        u64 tmp = a; a = b; b = tmp;
+    }
+    u32 shift = 64u - ((u32)__builtin_clzll(a) & ~7u);
+    return a | (b << shift);
+}
+
+/* Conservative quantization can admit a triangle on the wrong side of a
+ * slab, or a second leaf whose near plane is the current hit. The initial
+ * upper endpoint is inclusive. Subsequent leaf entries are strictly nearer. */
+PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initial) {
+    Float lo = 0, hi = initial ? pbrt_next_float_up(t_max) : t_max;
+    const Float limit = hi;
+    for (i32 k = 0; k < 3; ++k) {
+        Float o = v3_comp(ray.o, k), d = v3_comp(ray.d, k);
+        Float mn = v3_comp(box.pmin, k), mx = v3_comp(box.pmax, k);
+        if (d == 0) {
+            if (o < mn || o > mx) return false;
+            continue;
+        }
+        Float inv = PBRT_F(1.0) / d;
+        Float tn = slab_distance(mn - o, d, inv), tf = slab_distance(mx - o, d, inv);
+        if (tn > tf) { Float tmp = tn; tn = tf; tf = tmp; }
+        tf *= 1 + 2 * pbrt_gamma(3);
+        if (tn > lo) lo = tn;
+        if (tf < hi) hi = tf;
+        if (lo > hi) return false;
+    }
+    return lo < limit && hi > 0;
+}
+
+PBRT_INLINE Bounds3f triangle_leaf_bounds(const PbrtTri8 *blk, u32 group) {
+    Bounds3f box = bounds3f_empty();
+    do {
+        u32 i = (u32)__builtin_ctz(group);
+        group &= group - 1u;
+        box = bounds3f_union_pt(box, vec3(blk->p0[0][i], blk->p0[1][i], blk->p0[2][i]));
+        box = bounds3f_union_pt(box, vec3(blk->p1[0][i], blk->p1[1][i], blk->p1[2][i]));
+        box = bounds3f_union_pt(box, vec3(blk->p2[0][i], blk->p2[1][i], blk->p2[2][i]));
+    } while (group);
+    return box;
+}
+
+PBRT_NOINLINE static u32 remove_degenerate(const PbrtTri8 *blk, u32 lanes) {
+    u32 keep = lanes;
+    while (lanes) {
+        u32 i = (u32)__builtin_ctz(lanes);
+        lanes &= lanes - 1;
+        Vec3f p0 = vec3(blk->p0[0][i], blk->p0[1][i], blk->p0[2][i]);
+        Vec3f p1 = vec3(blk->p1[0][i], blk->p1[1][i], blk->p1[2][i]);
+        Vec3f p2 = vec3(blk->p2[0][i], blk->p2[1][i], blk->p2[2][i]);
+        if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == 0)
+            keep &= ~(1u << i);
+    }
+    return keep;
+}
+
+/* Each block in a large leaf has already passed its shared bounds test. */
+PBRT_INLINE u64 candidate_groups(u32 code, Ray ray, u32 mask, u32 blk_cnt) {
+    if (blk_cnt != 1) return mask;
+    if (code == 0) return 1;
+    u32 lane = 0;
+    return packet_leaves(&code, ray_octant(ray), &lane);
+}
+
 PBRT_INLINE void bvh_dispatch_leaf_closest(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
     const BVHRayTriCtx *rctx,
@@ -3363,6 +3434,7 @@ PBRT_INLINE void bvh_dispatch_leaf_closest(
             blk_idx  = ml->first;
             blk_cnt  = ml->count;
             last_cnt = ml->last_block_count;
+            if (!binary_leaf_hit(ml->bounds, rctx->ray, *cur_tmax, hit->kind == BVH_HIT_NONE)) return;
         }
         for (u32 b = 0; b < blk_cnt; ++b) {
             const PbrtTri8 *blk = &verts[blk_idx + b];
@@ -3373,14 +3445,32 @@ PBRT_INLINE void bvh_dispatch_leaf_closest(
             i32 cnt = (b + 1u == blk_cnt) ? (i32)last_cnt : 8;
             Float8 e0, e1, e2;
             u32 cand = test_tri8_edges(blk, cnt, &rctx->rp, &e0, &e1, &e2);
-            if (PBRT_UNLIKELY(cand != 0u)) {
-                if (PBRT_LIKELY(!is_alpha)) {
-                    tri8_closest_tail(blk, cand, e0, e1, e2, rctx, cur_tmax, hit, blk_idx + b);
-                } else {
-                    alpha_tri8_closest_tail(blk, &bvh->alpha_meta[blk_idx + b], cand,
-                                            e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u,
-                                            cur_tmax, hit, blk_idx + b);
-                }
+            if (!cand) continue;
+            u32 index = blk_idx + b;
+            u32 code = is_alpha ? bvh->alpha_order[index] : bvh->tri8_order[index];
+            if (PBRT_UNLIKELY(code & PACKET_DEGENERATE))
+                cand = remove_degenerate(blk, cand);
+            u64 groups = candidate_groups(code, rctx->ray, cand, blk_cnt);
+            for (; groups && cand; groups >>= 8) {
+                u32 group = (u8)groups;
+                u32 lanes = group & cand;
+                if (!lanes) continue;
+                cand &= ~group;
+                if (blk_cnt == 1 && !binary_leaf_hit(triangle_leaf_bounds(blk, group), rctx->ray,
+                                                     *cur_tmax, hit->kind == BVH_HIT_NONE)) continue;
+                /* A zero edge takes the scalar fallback. Interleave such
+                 * lanes with the vector hits in original primitive order. */
+                u32 edge = v8_movemask((e0 == v8_splat(0)) | (e1 == v8_splat(0)) | (e2 == v8_splat(0)));
+                do {
+                    u32 batch = (edge & lanes) ? lanes & (0u - lanes) : lanes;
+                    if (PBRT_LIKELY(!is_alpha))
+                        tri8_closest_tail(blk, batch, e0, e1, e2, rctx, cur_tmax, hit, index);
+                    else
+                        alpha_tri8_closest_tail(blk, &bvh->alpha_meta[index], batch,
+                                                e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u,
+                                                cur_tmax, hit, index);
+                    lanes &= ~batch;
+                } while (lanes);
             }
         }
     } else if (cur_kind == PBRT_LEAF_CURVE || cur_kind == PBRT_LEAF_CURVE_MULTI) {
@@ -3393,6 +3483,31 @@ PBRT_INLINE void bvh_dispatch_leaf_closest(
 }
 
 /* Stackless fast path for leaf-only wide roots (e.g. small aggregates & small BLASes) */
+/* Nonempty nibbles are marked with bit 3. Extracting the lowest live
+ * nibble gives the next child in binary depth-first order. */
+PBRT_INLINE u32 ordered_slots(const PbrtCWBVH8Node *node, u32 mask, u32 octant) {
+    if ((mask & (mask - 1u)) == 0u) return 8u | (u32)__builtin_ctz(mask);
+    const u8 *v = node->visit[octant < 4 ? octant : 7 - octant];
+    u32 ranks = (u32)v[0] | ((u32)v[1] << 8) | ((u32)v[2] << 16);
+    if (ranks == 0) ranks = 0xfac688u;  /* identity for manually built nodes */
+    if (octant >= 4) ranks = ~ranks;
+    u32 order = 0;
+    do {
+        u32 slot = (u32)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        u32 rank = (ranks >> (3 * slot)) & 7u;
+        order |= (slot | 8u) << (4 * rank);
+    } while (mask);
+    return order;
+}
+
+PBRT_INLINE u32 next_slot(u32 *order) {
+    u32 shift = (u32)__builtin_ctz(*order) & ~3u;
+    u32 slot = (*order >> shift) & 7u;
+    *order &= ~(15u << shift);
+    return slot;
+}
+
 PBRT_NOINLINE static bool bvh_intersect_leaf_only_root(
     const PbrtBVH *bvh, Ray ray, Float t_max,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
@@ -3428,47 +3543,10 @@ PBRT_NOINLINE static bool bvh_intersect_leaf_only_root(
     hit.kind = BVH_HIT_NONE;
     Float cur_tmax = t_max;
 
-    struct { u8 lane; Float t; } items[8];
-    i32 n = 0;
-    i32 i0 = __builtin_ctz(hit_mask);
-    hit_mask &= hit_mask - 1u;
-    if (!hit_mask) {
-        items[0] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
-        n = 1;
-    } else {
-        i32 i1 = __builtin_ctz(hit_mask);
-        hit_mask &= hit_mask - 1u;
-        if (!hit_mask) {
-            if (tmin_v[i0] <= tmin_v[i1]) {
-                items[0] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
-                items[1] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
-            } else {
-                items[0] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
-                items[1] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
-            }
-            n = 2;
-        } else {
-            items[n++] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
-            items[n++] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
-            while (hit_mask) {
-                i32 lane = __builtin_ctz(hit_mask);
-                hit_mask &= hit_mask - 1u;
-                items[n++] = (typeof(items[0])){ (u8)lane, tmin_v[lane] };
-            }
-            for (i32 a = 1; a < n; ++a) {
-                typeof(items[0]) key = items[a];
-                i32 j = a - 1;
-                while (j >= 0 && items[j].t < key.t) {
-                    items[j + 1] = items[j];
-                    --j;
-                }
-                items[j + 1] = key;
-            }
-        }
-    }
-    for (i32 k = n - 1; k >= 0; --k) {
-        if (items[k].t > cur_tmax) continue;
-        i32 ln = items[k].lane;
+    u32 slots = ordered_slots(node, hit_mask, ray_octant(ray));
+    while (slots) {
+        u32 ln = next_slot(&slots);
+        if (tmin_v[ln] > cur_tmax) continue;
         bvh_dispatch_leaf_closest(bvh, node->leaf_idx[ln], node->leaf_kind[ln],
                                   node->meta[ln], &rctx, alpha_fn, alpha_ctx,
                                   alpha_u, &cur_tmax, &hit, out_si);
@@ -3536,61 +3614,24 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
             }
 
             if (hit_mask) {
-                i32 i0 = __builtin_ctz(hit_mask);
-                hit_mask &= hit_mask - 1u;
-                if (!hit_mask) {
-                    cur_idx  = node->leaf_idx[i0];
-                    cur_kind = node->leaf_kind[i0];
-                    cur_meta = node->meta[i0];
-                    continue;
+                u32 order = ordered_slots(node, hit_mask, ray_octant(ray));
+                u32 first = next_slot(&order);
+                if (order) {
+                    if (PBRT_UNLIKELY(sp > stk_cap - 8))
+                        bvh_stack_grow(&stk, &stk_cap, sp, stack_buf);
+                    prefetch_bvh_child(bvh, node->leaf_idx[first], node->leaf_kind[first]);
+                    /* Push in reverse visit order. */
+                    do {
+                        u32 shift = (31u - (u32)__builtin_clz(order)) & ~3u;
+                        u32 lane = (order >> shift) & 7u;
+                        order &= ~(15u << shift);
+                        stk[sp++] = (BVHStackItem){ node->leaf_idx[lane], node->leaf_kind[lane],
+                                                    node->meta[lane], tmin_v[lane] };
+                    } while (order);
                 }
-
-                if (PBRT_UNLIKELY(sp > stk_cap - 8))
-                    bvh_stack_grow(&stk, &stk_cap, sp, stack_buf);
-
-                i32 i1 = __builtin_ctz(hit_mask);
-                hit_mask &= hit_mask - 1u;
-                if (!hit_mask) {
-                    i32 near_l = (tmin_v[i0] <= tmin_v[i1]) ? i0 : i1;
-                    i32 far_l  = (tmin_v[i0] <= tmin_v[i1]) ? i1 : i0;
-                    cur_idx  = node->leaf_idx[near_l];
-                    cur_kind = node->leaf_kind[near_l];
-                    cur_meta = node->meta[near_l];
-                    prefetch_bvh_child(bvh, cur_idx, cur_kind);
-                    stk[sp++] = (BVHStackItem){ node->leaf_idx[far_l], node->leaf_kind[far_l],
-                                                node->meta[far_l], tmin_v[far_l] };
-                    continue;
-                }
-
-                i32 base_sp = sp;
-                Float t0 = tmin_v[i0], t1 = tmin_v[i1];
-                i32 min_l = (t1 <= t0) ? i1 : i0;
-                Float min_t = (t1 <= t0) ? t1 : t0;
-                stk[sp++] = (BVHStackItem){ node->leaf_idx[i0], node->leaf_kind[i0], node->meta[i0], t0 };
-                stk[sp++] = (BVHStackItem){ node->leaf_idx[i1], node->leaf_kind[i1], node->meta[i1], t1 };
-                while (hit_mask) {
-                    i32 lane = __builtin_ctz(hit_mask);
-                    hit_mask &= hit_mask - 1u;
-                    Float tl = tmin_v[lane];
-                    if (tl <= min_t) { min_t = tl; min_l = lane; }
-                    stk[sp++] = (BVHStackItem){ node->leaf_idx[lane], node->leaf_kind[lane],
-                                                node->meta[lane], tl };
-                }
-                prefetch_bvh_child(bvh, node->leaf_idx[min_l], node->leaf_kind[min_l]);
-                /* Insertion sort descending by t_min so closest child is popped first */
-                for (i32 a = base_sp + 1; a < sp; ++a) {
-                    BVHStackItem key = stk[a];
-                    i32 j = a - 1;
-                    while (j >= base_sp && stk[j].t_min < key.t_min) {
-                        stk[j + 1] = stk[j];
-                        --j;
-                    }
-                    stk[j + 1] = key;
-                }
-                BVHStackItem top = stk[--sp];
-                cur_idx  = top.idx;
-                cur_kind = top.kind;
-                cur_meta = top.meta;
+                cur_idx = node->leaf_idx[first];
+                cur_kind = node->leaf_kind[first];
+                cur_meta = node->meta[first];
                 continue;
             }
         } else {
@@ -3710,6 +3751,7 @@ PBRT_INLINE bool bvh_dispatch_leaf_any(
             blk_idx  = ml->first;
             blk_cnt  = ml->count;
             last_cnt = ml->last_block_count;
+            if (!binary_leaf_hit(ml->bounds, rctx->ray, t_max, true)) return false;
         }
         for (u32 b = 0; b < blk_cnt; ++b) {
             const PbrtTri8 *blk = &verts[blk_idx + b];
@@ -3720,14 +3762,24 @@ PBRT_INLINE bool bvh_dispatch_leaf_any(
             i32 cnt = (b + 1u == blk_cnt) ? (i32)last_cnt : 8;
             Float8 e0, e1, e2;
             u32 cand = test_tri8_edges(blk, cnt, &rctx->rp, &e0, &e1, &e2);
-            if (PBRT_UNLIKELY(cand != 0u)) {
+            if (!cand) continue;
+            u32 index = blk_idx + b;
+            u32 code = is_alpha ? bvh->alpha_order[index] : bvh->tri8_order[index];
+            if (PBRT_UNLIKELY(code & PACKET_DEGENERATE))
+                cand = remove_degenerate(blk, cand);
+            u64 groups = candidate_groups(code, rctx->ray, cand, blk_cnt);
+            for (; groups && cand; groups >>= 8) {
+                u32 group = (u8)groups;
+                u32 lanes = group & cand;
+                if (!lanes) continue;
+                cand &= ~group;
+                if (blk_cnt == 1 && !binary_leaf_hit(triangle_leaf_bounds(blk, group), rctx->ray,
+                                                     t_max, true)) continue;
                 if (PBRT_LIKELY(!is_alpha)) {
-                    if (tri8_any_tail(blk, cand, e0, e1, e2, rctx, t_max))
-                        return true;
-                } else {
-                    if (alpha_tri8_any_tail(blk, &bvh->alpha_meta[blk_idx + b], cand,
-                                            e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, t_max))
-                        return true;
+                    if (tri8_any_tail(blk, lanes, e0, e1, e2, rctx, t_max)) return true;
+                } else if (alpha_tri8_any_tail(blk, &bvh->alpha_meta[index], lanes,
+                                               e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, t_max)) {
+                    return true;
                 }
             }
         }

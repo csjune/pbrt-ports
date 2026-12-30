@@ -32,7 +32,6 @@ declare i32 @lml_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float
 
 declare void @lml_mat3_identity(ptr)
 declare void @lml_mat3_mul_compensated(ptr, ptr, ptr)
-declare %struct.Vec3f @lml_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare i32 @lml_mat3_invert_compensated(ptr, ptr)
 declare void @lml_mat4_identity(ptr)
 declare void @lml_mat4_transpose(ptr, ptr)
@@ -446,7 +445,16 @@ define dso_local void @pbrt_mat3_mul(ptr %a, ptr %b, ptr %out) nounwind alwaysin
 }
 
 define dso_local %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %m, %struct.Vec3f %v) nounwind memory(read) alwaysinline {
-  %r = call %struct.Vec3f @lml_mat3_mul_vec3(ptr %m, %struct.Vec3f %v)
+  ; Match v4's separately rounded products and additions.
+  %p1 = getelementptr %struct.Vec3f, ptr %m, i64 1
+  %p2 = getelementptr %struct.Vec3f, ptr %m, i64 2
+  %r0 = load %struct.Vec3f, ptr %m, align 4
+  %r1 = load %struct.Vec3f, ptr %p1, align 4
+  %r2 = load %struct.Vec3f, ptr %p2, align 4
+  %x = call float @pbrt_shading_dot(%struct.Vec3f %r0, %struct.Vec3f %v)
+  %y = call float @pbrt_shading_dot(%struct.Vec3f %r1, %struct.Vec3f %v)
+  %z = call float @pbrt_shading_dot(%struct.Vec3f %r2, %struct.Vec3f %v)
+  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
   ret %struct.Vec3f %r
 }
 

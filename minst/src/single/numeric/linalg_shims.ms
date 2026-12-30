@@ -308,9 +308,12 @@ pub fn mat3_mul(a: usize, b: usize, out: usize) {
     ffi.lml_mat3_mul_compensated(a, b, out)
 }
 
+// v4 rounds the products and additions in each row independently.
 pub fn mat3_mul_vec3(m: usize, v: rec.Vec3f) -> rec.Vec3f {
-    let r: rec.Vec3f = ffi.lml_mat3_mul_vec3(m, v)
-    return r
+    let r0 = codec.read_vec3f(m)
+    let r1 = codec.read_vec3f(m + layout.VEC3F_SIZE)
+    let r2 = codec.read_vec3f(m + 2 * layout.VEC3F_SIZE)
+    return vec3_make(shading_dot(r0, v), shading_dot(r1, v), shading_dot(r2, v))
 }
 
 pub fn mat3_invert(m: usize, out: usize) -> i32 {

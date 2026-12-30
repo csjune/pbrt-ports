@@ -179,6 +179,12 @@ def custom_spectra():
         'texture': room('Texture "patch" "spectrum" "constant" "spectrum value" {spd}\n'
                         '    Material "diffuse" "texture reflectance" "patch"'),
         'emitter': room(lights='LightSource "point" "point3 from" [1 3 -2] "spectrum I" {spd}'),
+        'portal': room(lights='LightSource "infinite" "spectrum L" {spd} '
+                              '"point3 portal" [-2 0 -3  2 0 -3  2 4 -3  -2 4 -3]'),
+        'coating': room('Material "coateddiffuse" "float thickness" 0.5 "spectrum albedo" {spd}'),
+        'hair': room('Material "hair" "spectrum sigma_a" {spd}'),
+        'bilerp': room('Texture "patch" "spectrum" "bilerp" "spectrum v00" {spd}\n'
+                       '    Material "diffuse" "texture reflectance" "patch"'),
         'medium': fog,
     }
     for name, template in templates.items():
@@ -303,11 +309,13 @@ Shape "sphere" "float radius" .7''',
         'sky': 'LightSource "infinite" "string filename" "map.pfm"',
         'sky-srgb': 'LightSource "infinite" "string filename" "rgb.png"',
         'sky-linear': 'LightSource "infinite" "string filename" "linear.qoi"',
+        'portal-blackbody': ('LightSource "infinite" "blackbody L" 6500 '
+                             '"point3 portal" [-2 0 -3  2 0 -3  2 4 -3  -2 4 -3]'),
         'portal': ('LightSource "infinite" "string filename" "map.pfm" '
                    '"point3 portal" [-2 0 -3  2 0 -3  2 4 -3  -2 4 -3]'),
     }
     for name, light in lights.items():
-        parameter = 'illuminance' if name.startswith('sky') or name == 'portal' else 'power'
+        parameter = 'illuminance' if name.startswith(('sky', 'portal')) else 'power'
         for setting in ('scale', parameter):
             emitter, suffix, shape = light.partition('\nShape ')
             source = f'AttributeBegin\n{emitter} "float {setting}" 23{suffix}{shape}\nAttributeEnd'

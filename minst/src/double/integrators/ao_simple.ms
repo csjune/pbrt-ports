@@ -18,6 +18,7 @@ use render.light_setup
 use render.lights
 use render.materials
 use render.ray_interaction
+use runtime.args_log
 use scene.scene
 use std.native as mem
 
@@ -726,6 +727,23 @@ pub fn render_simplepath(sc: usize, out_override: usize) -> i32 {
     return ok_value
 }
 
+// Each frame stores emission and f * absCos. Divide the weighted
+// incident radiance by the PDF before adding the local emission.
+pub fn random_walk_unwind(steps: usize, depth: i32, tail: rec.F64x4) -> rec.F64x4 {
+    let pdf = splat4(0.07957747154594767)
+    var L = tail
+    var i = depth
+    while i > 0 {
+        i = i - 1
+        let step = steps + i as usize * 64
+        let emitted = codec.read_f64x4(step)
+        let fcos = codec.read_f64x4(step + 32)
+        let scattered = vec.fdiv_f64x4(vec.fmul_f64x4(fcos, L), pdf)
+        L = vec.fadd_f64x4(emitted, scattered)
+    }
+    return L
+}
+
 fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, ctx: usize, ray_diff: usize) -> rec.F64x4 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let lams: rec.F64x4 = swl.lambda
@@ -744,145 +762,110 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     let inf_ids: usize = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
     let n_inf: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS)
-    let one4: rec.F64x4 = splat4(1.0)
-    var depth: i32 = 0
-    var L: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    var beta: rec.F64x4 = one4
-    var ro: rec.Vec3f = ro0
-    var rd: rec.Vec3f = rd0
-    var exit_walk_loop: i32 = 0
-    var L_after_emit: rec.F64x4 = rec.zero_f64x4()
+    let local = mem.stack(1024, 32)
+    let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    var steps = local
+    var capacity = 16 as usize
+    var depth = 0 as i32
+    var ro = ro0
+    var rd = rd0
+    var emitted = rec.zero_f64x4()
     loop {
-        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
+        emitted = rec.zero_f64x4()
+        let hit = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
         if hit == 0 {
-            exit_walk_loop = 0
+            if inf_ids != 0 && lights_2 != 0 {
+                var i = 0 as i32
+                while i < n_inf {
+                    let lid = mem.load_i32(inf_ids + i as usize * 4)
+                    if lid >= 0 && lid < n_lights {
+                        let light = lights_2 + lid as usize * layout.PBRT_LIGHT_SIZE
+                        emitted = vec.fadd_f64x4(emitted, lights.light_le_ray(light, ro, rd, lams))
+                    }
+                    i = i + 1
+                }
+            }
             break
         }
-        let si_p: rec.Vec3f = codec.read_vec3f(si)
         // v4 uses the original ray for this BSDF sample. The transformed
         // interaction normalizes wo again, changing layered seeds and roulette.
-        let si_wo = linalg_shims.vec3_neg(rd)
-        let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
-        let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
-        var mats: usize = scene_mats
-        let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
-        let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
-        let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
-        let has_al0: bool = al_id >= 0
-        let has_al1: bool = al_id < n_lights
-        let has_al2: bool = lights_2 != 0
-        if (has_al0 && has_al1) && has_al2 {
-            let Le_a: rec.F64x4 = lights.light_area_l(lights_2 + al_id as i64 as usize * layout.PBRT_LIGHT_SIZE, si_n, si_uv, si_wo, lams)
-            let L_al: rec.F64x4 = vec.fadd_f64x4(L, vec.fmul_f64x4(beta, Le_a))
-            L_after_emit = L_al
-        } else {
-            L_after_emit = L
+        let wo = linalg_shims.vec3_neg(rd)
+        let uv = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        let al_id = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
+        if al_id >= 0 && al_id < n_lights && lights_2 != 0 {
+            let light = lights_2 + al_id as usize * layout.PBRT_LIGHT_SIZE
+            let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+            emitted = lights.light_area_l(light, n, uv, wo, lams)
+        }
+        if depth >= max_depth {
+            break
+        }
+
+        var mats = scene_mats
+        var mat_id = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+        if mats == 0 || mat_id < 0 || mat_id >= n_mats {
+            break
         }
         let uvd = footprint.at_hit(ctx, si, ray0.time, if depth == 0 { ray_diff } else { 0 })
-        let mok0: bool = mats != 0
-        let mok1: bool = mat_id0 >= 0
-        let mok2: bool = mat_id0 < n_mats
-        if (mok0 && mok1) && mok2 {
-            var visit_after_mix: bool = false
-            let mp0: usize = mats + mat_id0 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-            let mk0: i32 = mem.load_i32(mp0)
-            var mat_id: i32 = 0
-            var mp: usize = 0
-            var mk: i32 = 0
-            if mk0 == 9 {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id0, textures, si, uvd)
-                let rm_ok0: bool = mat_id_rm >= 0
-                if rm_ok0 && (mat_id_rm < n_mats) {
-                    let mp_rm: usize = mats + mat_id_rm as i64 as usize * layout.PBRT_MATERIAL_SIZE
-                    let mk_rm: i32 = mem.load_i32(mp_rm)
-                    mat_id = mat_id_rm
-                    mp = mp_rm
-                    mk = mk_rm
-                    visit_after_mix = true
-                }
-            } else {
-                mat_id = mat_id0
-                mp = mp0
-                mk = mk0
-                visit_after_mix = true
+        var material = mats + mat_id as usize * layout.PBRT_MATERIAL_SIZE
+        if mem.load_i32(material) == 9 {
+            mat_id = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id, textures, si, uvd)
+            if mat_id < 0 || mat_id >= n_mats {
+                break
             }
-            if visit_after_mix {
-                if mk != 6 {
-                    if depth >= max_depth {
-                        exit_walk_loop = 1
-                        break
-                    }
-                    let f17: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let has_bm_e: bool = (f17 & - 16) != 0
-                    if has_bm_e {
-                        materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
-                    }
-                    let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
-                    let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
-                    if diffuse.enabled(sc) {
-                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                        diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
-                        mats = forced
-                        mat_id = 0
-                    }
-                    let u: rec.Vec2f = film_camera.sampler_get_2d(samp)
-                    let wp: rec.Vec3f = sampling.sample_uniform_sphere(u)
-                    let f: rec.F64x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, wp, lams, 0)
-                    let cos_w: f64 = linalg_shims.abs_dot_normal(wp, si_ns)
-                    let vcos: rec.F64x4 = splat4(cos_w)
-                    let fcos: rec.F64x4 = vec.fmul_f64x4(f, vcos)
-                    let fblk: i32 = spectrum.spec_is_black(fcos)
-                    if fblk != 0 {
-                        exit_walk_loop = 1
-                        break
-                    }
-                    let fourpi: rec.F64x4 = splat4(12.566370614359172)
-                    let beta_next: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta, fcos), fourpi)
-                    let nray: rec.Ray = ray_interaction.spawn_ray(si, wp)
-                    let nro: rec.Vec3f = nray.origin
-                    let nrd: rec.Vec3f = nray.direction
-                    let depth_next: i32 = depth + 1
-                    depth = depth_next
-                    L = L_after_emit
-                    beta = beta_next
-                    ro = nro
-                    rd = nrd
-                    continue
-                }
+            material = mats + mat_id as usize * layout.PBRT_MATERIAL_SIZE
+        }
+        // A null BSDF terminates LiRandomWalk at the current emission.
+        if mem.load_i32(material) == 6 {
+            break
+        }
+        let flags = mem.load_i32(material + layout.PBRT_MATERIAL_BAKED_FLAGS)
+        if (flags & - 16) != 0 {
+            materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
+        }
+        let p = codec.read_vec3f(si + layout.SURFACE_INTERACTION_P)
+        let ns = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
+        let dpdu = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+        let face = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+        if diffuse.enabled(sc) {
+            diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
+            mats = forced
+            mat_id = 0
+        }
+        let wp = sampling.sample_uniform_sphere(film_camera.sampler_get_2d(samp))
+        let f = bxdf.bsdf_f_diff(mats, mat_id, textures, p, face, ns, dpdu, uv, uvd, wo, wp, lams, 0)
+        let fcos = vec.fmul_f64x4(f, splat4(linalg_shims.abs_dot_normal(wp, ns)))
+        if spectrum.spec_is_black(fcos) != 0 {
+            break
+        }
+
+        // Grow only when the path actually reaches the current capacity.
+        if depth as usize == capacity {
+            let bytes = capacity * 64
+            let next: usize = ffi.lml_alloc((2 * bytes) as i64)
+            if next == 0 {
+                args_log.error_exit(mem.literal("Random walk exceeds available memory"))
             }
+            mem.copy(next, steps, bytes)
+            if steps != local {
+                ffi.lml_free(steps)
+            }
+            steps = next
+            capacity = capacity * 2
         }
-        let iray: rec.Ray = ray_interaction.spawn_ray(si, rd)
-        let iro: rec.Vec3f = iray.origin
-        L = L_after_emit
-        ro = iro
+        let step = steps + depth as usize * 64
+        codec.write_f64x4(step, emitted)
+        codec.write_f64x4(step + 32, fcos)
+        depth = depth + 1
+        let ray = ray_interaction.spawn_ray(si, wp)
+        ro = ray.origin
+        rd = ray.direction
     }
-    if exit_walk_loop != 0 {
-        return L_after_emit
+    let result = random_walk_unwind(steps, depth, emitted)
+    if steps != local {
+        ffi.lml_free(steps)
     }
-    let has_inf0: bool = n_inf > 0
-    let has_inf1: bool = inf_ids != 0
-    let has_inf2: bool = lights_2 != 0
-    if !((has_inf0 && has_inf1) && has_inf2) {
-        return L
-    }
-    var ii: i32 = 0
-    var L_inf: rec.F64x4 = L
-    while !(ii >= n_inf) {
-        let ilid: i32 = mem.load_i32(inf_ids + ii as i64 as usize * 4)
-        let il_ge0: bool = ilid >= 0
-        var L_inf1: rec.F64x4 = rec.zero_f64x4()
-        if il_ge0 && (ilid < n_lights) {
-            let Le_i: rec.F64x4 = lights.light_le_ray(lights_2 + ilid as i64 as usize * layout.PBRT_LIGHT_SIZE, ro, rd, lams)
-            let L_inf_a: rec.F64x4 = vec.fadd_f64x4(L_inf, vec.fmul_f64x4(beta, Le_i))
-            L_inf1 = L_inf_a
-        } else {
-            L_inf1 = L_inf
-        }
-        let ii1: i32 = ii + 1
-        ii = ii1
-        L_inf = L_inf1
-    }
-    return L_inf
+    return result
 }
 
 fn randomwalk_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {

@@ -710,6 +710,15 @@ fn test_p7_mis_order() {
     p7_chk(path.mis_direct(1.0, seven, one, 3.0).x == 7.0 as f32 / 3.0 as f32)
     p7_chk(path.mis_emission(beta, 0.75, seven).x == 1.75)
     p7_chk(path.mis_emission(beta2, third, seven).x == 1.75)
+    // Forward throughput gives the float below 11.5 in both precisions.
+    let steps = mem.stack(64, 32)
+    let pdf = 0.07957747 as f32
+    codec.write_f32x4(steps, vec.with_f32x4_0(rec.zero_f32x4(), 0.125))
+    codec.write_f32x4(steps + 16, vec.with_f32x4_0(rec.zero_f32x4(), 13.0 * pdf))
+    codec.write_f32x4(steps + 32, f)
+    codec.write_f32x4(steps + 48, vec.with_f32x4_0(rec.zero_f32x4(), 0.5 * pdf))
+    p7_chk(ao_simple.random_walk_unwind(steps, 0, one).x == 1.0)
+    p7_chk(ao_simple.random_walk_unwind(steps, 2, one).x == 11.5)
     // Only lane zero is nonzero. Its weighted contribution is 7 * ((1/3) * 0.75).
     p7_chk(volpath.volpath_mis_density(seven, seven, beta, 0.75, 1.0, true) == 0.4375)
     p7_chk(volpath.volpath_mis_density(rec.zero_f32x4(), seven, beta, 1.0, 0.75, false) == 0.4375)

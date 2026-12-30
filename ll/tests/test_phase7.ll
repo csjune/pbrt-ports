@@ -130,6 +130,7 @@ declare void @lml_img_free(ptr)
 ; Reference PathIntegrator + Phase 7 Integrators
 declare float @pbrt_render_path_film(ptr)
 declare float @pbrt_wavefront_area_pdf(ptr, ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
+declare <4 x float> @pbrt_random_walk_unwind(ptr, i32, <4 x float>)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
 declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
 declare void @pbrt_wavefront_prepare_surface(ptr, %struct.Vec3f, i32)
@@ -1543,6 +1544,28 @@ entry:
   call void @p7_chk(i1 %b)
   call void @p7_chk(i1 %c)
   call void @p7_chk(i1 %d)
+  ; Forward throughput gives the float below 11.5 in both precisions.
+  %steps = alloca [4 x <4 x float>], align 32
+  %w0p = getelementptr <4 x float>, ptr %steps, i64 1
+  %e1p = getelementptr <4 x float>, ptr %steps, i64 2
+  %w1p = getelementptr <4 x float>, ptr %steps, i64 3
+  %w0 = fmul float 13.0, f0x3DA2F983
+  %w1 = fmul float 0.5, f0x3DA2F983
+  %e0v = insertelement <4 x float> zeroinitializer, float 0.125, i32 0
+  %w0v = insertelement <4 x float> zeroinitializer, float %w0, i32 0
+  %w1v = insertelement <4 x float> zeroinitializer, float %w1, i32 0
+  store <4 x float> %e0v, ptr %steps, align 16
+  store <4 x float> %w0v, ptr %w0p, align 16
+  store <4 x float> %f, ptr %e1p, align 16
+  store <4 x float> %w1v, ptr %w1p, align 16
+  %empty = call <4 x float> @pbrt_random_walk_unwind(ptr %steps, i32 0, <4 x float> %one)
+  %walk = call <4 x float> @pbrt_random_walk_unwind(ptr %steps, i32 2, <4 x float> %one)
+  %start = extractelement <4 x float> %empty, i32 0
+  %end = extractelement <4 x float> %walk, i32 0
+  %start_ok = fcmp oeq float %start, 1.0
+  %end_ok = fcmp oeq float %end, 11.5
+  call void @p7_chk(i1 %start_ok)
+  call void @p7_chk(i1 %end_ok)
   ; Only lane zero is nonzero. Its weighted contribution is 7 * ((1/3) * 0.75).
   %light = call float @pbrt_volpath_mis_density(<4 x float> %seven, <4 x float> %seven, <4 x float> %beta, float 0.75, float 1.0, i1 true)
   %scatter = call float @pbrt_volpath_mis_density(<4 x float> zeroinitializer, <4 x float> %seven, <4 x float> %beta, float 1.0, float 0.75, i1 false)

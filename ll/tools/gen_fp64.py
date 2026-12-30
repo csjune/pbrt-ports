@@ -1812,6 +1812,11 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # RandomWalk divides by the active precision's uniform-sphere density.
+    for factor in ("13.0", "0.5"):
+        s = must_replace(s, f"fmul double {factor}, f0x3FB45F3060000000",
+                         f"fmul double {factor}, f0x3FB45F306DC9C883",
+                         "test_phase7.ll random walk PDF")
     # The independent sampler and medium RNG both draw native Float values.
     for before, after in (
         ("%whole1, 1528", "%whole1, 1499"),

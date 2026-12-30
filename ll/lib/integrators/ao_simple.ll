@@ -1139,9 +1139,43 @@ entry:
 ; 3. RandomWalk Integrator (RandomWalkIntegrator)
 ; ============================================================================
 
+%struct.RandomWalkStep = type { <4 x float>, <4 x float> }
+@rw_oom = private unnamed_addr constant [37 x i8] c"Random walk exceeds available memory\00"
+declare void @pbrt_error_exit(ptr) noreturn
+declare ptr @lml_alloc(i64)
+declare void @lml_free(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+; LiRandomWalk returns from the last bounce first. Divide the weighted
+; incident radiance by the PDF before adding the local emission.
+define dso_local <4 x float> @pbrt_random_walk_unwind(ptr %steps, i32 %depth, <4 x float> %tail) nounwind memory(argmem: read) {
+entry:
+  %pdf = call <4 x float> @splat4(float f0x3DA2F983)
+  br label %loop
+loop:
+  %i = phi i32 [ %depth, %entry ], [ %prev, %body ]
+  %L = phi <4 x float> [ %tail, %entry ], [ %result, %body ]
+  %stop = icmp sle i32 %i, 0
+  br i1 %stop, label %done, label %body
+body:
+  %prev = sub i32 %i, 1
+  %index = zext i32 %prev to i64
+  %step = getelementptr %struct.RandomWalkStep, ptr %steps, i64 %index
+  %weight = getelementptr %struct.RandomWalkStep, ptr %step, i64 0, i32 1
+  %emitted = load <4 x float>, ptr %step, align 8
+  %fcos = load <4 x float>, ptr %weight, align 8
+  %weighted = fmul <4 x float> %fcos, %L
+  %scattered = fdiv <4 x float> %weighted, %pdf
+  %result = fadd <4 x float> %emitted, %scattered
+  br label %loop
+done:
+  ret <4 x float> %L
+}
+
 define dso_local <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
 entry:
   %ray_time = extractvalue %struct.Ray %ray0, 2
+  %local = alloca [16 x %struct.RandomWalkStep], align 32
   %replacement = alloca %struct.PbrtMaterial, align 32
   %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -1172,15 +1206,14 @@ rw_init:
   %n_lights = load i32, ptr %nlights_p, align 4
   %inf_ids = load ptr, ptr %inf_ids_p, align 8
   %n_inf = load i32, ptr %n_inf_p, align 4
-  %one4 = call <4 x float> @splat4(float 1.0)
   br label %walk_loop
 
 walk_loop:
-  %depth = phi i32 [ 0, %rw_init ], [ %depth_next, %step_dir ], [ %depth, %iface_pass ]
-  %L = phi <4 x float> [ zeroinitializer, %rw_init ], [ %L_after_emit, %step_dir ], [ %L_after_emit, %iface_pass ]
-  %beta = phi <4 x float> [ %one4, %rw_init ], [ %beta_next, %step_dir ], [ %beta, %iface_pass ]
-  %ro = phi %struct.Vec3f [ %ro0, %rw_init ], [ %nro, %step_dir ], [ %iro, %iface_pass ]
-  %rd = phi %struct.Vec3f [ %rd0, %rw_init ], [ %nrd, %step_dir ], [ %rd, %iface_pass ]
+  %depth = phi i32 [ 0, %rw_init ], [ %depth_next, %step_dir ]
+  %capacity = phi i64 [ 16, %rw_init ], [ %capacity_next, %step_dir ]
+  %steps = phi ptr [ %local, %rw_init ], [ %steps_next, %step_dir ]
+  %ro = phi %struct.Vec3f [ %ro0, %rw_init ], [ %nro, %step_dir ]
+  %rd = phi %struct.Vec3f [ %rd0, %rw_init ], [ %nrd, %step_dir ]
 
   %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
@@ -1192,14 +1225,12 @@ on_miss:
   %has_inf2 = icmp ne ptr %lights, null
   %has_inf01 = and i1 %has_inf0, %has_inf1
   %has_inf = and i1 %has_inf01, %has_inf2
-  br i1 %has_inf, label %inf_loop, label %ret_cur
-ret_cur:
-  ret <4 x float> %L
+  br i1 %has_inf, label %inf_loop, label %unwind
 inf_loop:
   %ii = phi i32 [ 0, %on_miss ], [ %ii1, %inf_next ]
-  %L_inf = phi <4 x float> [ %L, %on_miss ], [ %L_inf1, %inf_next ]
+  %L_inf = phi <4 x float> [ zeroinitializer, %on_miss ], [ %L_inf1, %inf_next ]
   %idone = icmp sge i32 %ii, %n_inf
-  br i1 %idone, label %ret_inf, label %inf_step
+  br i1 %idone, label %unwind, label %inf_step
 inf_step:
   %ii64 = sext i32 %ii to i64
   %idp = getelementptr i32, ptr %inf_ids, i64 %ii64
@@ -1212,26 +1243,22 @@ inf_eval:
   %il64 = sext i32 %ilid to i64
   %ilt = getelementptr %struct.PbrtLight, ptr %lights, i64 %il64
   %Le_i = call <4 x float> @pbrt_light_le_ray(ptr %ilt, %struct.Vec3f %ro, %struct.Vec3f %rd, <4 x float> %lams)
-  %ci = fmul <4 x float> %beta, %Le_i
-  %L_inf_a = fadd <4 x float> %L_inf, %ci
+  %L_inf_a = fadd <4 x float> %L_inf, %Le_i
   br label %inf_next
 inf_next:
   %L_inf1 = phi <4 x float> [ %L_inf, %inf_step ], [ %L_inf_a, %inf_eval ]
   %ii1 = add i32 %ii, 1
   br label %inf_loop
-ret_inf:
-  ret <4 x float> %L_inf
 
 on_hit:
   %si_p = load %struct.Vec3f, ptr %si, align 4
-  %si_wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
 
-  %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
+  %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
   %mat_id0 = load i32, ptr %si_mat_p, align 4
@@ -1248,18 +1275,19 @@ eval_al:
   %al64 = sext i32 %al_id to i64
   %alt = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
   %Le_a = call <4 x float> @pbrt_light_area_l(ptr %alt, %struct.Vec3f %si_n, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, <4 x float> %lams)
-  %ca = fmul <4 x float> %beta, %Le_a
-  %L_al = fadd <4 x float> %L, %ca
   br label %after_emit
 after_emit:
-  %L_after_emit = phi <4 x float> [ %L, %on_hit ], [ %L_al, %eval_al ]
+  %L_after_emit = phi <4 x float> [ zeroinitializer, %on_hit ], [ %Le_a, %eval_al ]
+  %hit_max = icmp sge i32 %depth, %max_depth
+  br i1 %hit_max, label %ret_emit, label %check_material
 
+check_material:
   %mok0 = icmp ne ptr %mats, null
   %mok1 = icmp sge i32 %mat_id0, 0
   %mok2 = icmp slt i32 %mat_id0, %n_mats
   %mok01 = and i1 %mok0, %mok1
   %mok = and i1 %mok01, %mok2
-  br i1 %mok, label %chk_mk, label %iface_pass
+  br i1 %mok, label %chk_mk, label %ret_emit
 chk_mk:
   %m64_0 = sext i32 %mat_id0 to i64
   %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
@@ -1271,7 +1299,7 @@ resolve_mix:
   %rm_ok0 = icmp sge i32 %mat_id_rm, 0
   %rm_ok1 = icmp slt i32 %mat_id_rm, %n_mats
   %rm_ok = and i1 %rm_ok0, %rm_ok1
-  br i1 %rm_ok, label %resolve_mix_ok, label %iface_pass
+  br i1 %rm_ok, label %resolve_mix_ok, label %ret_emit
 resolve_mix_ok:
   %m64_rm = sext i32 %mat_id_rm to i64
   %mp_rm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_rm
@@ -1282,15 +1310,7 @@ after_mix:
   %mp = phi ptr [ %mp0, %chk_mk ], [ %mp_rm, %resolve_mix_ok ]
   %mk = phi i32 [ %mk0, %chk_mk ], [ %mk_rm, %resolve_mix_ok ]
   %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_pass, label %chk_depth
-iface_pass:
-  %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
-  %iro = extractvalue %struct.Ray %iray, 0
-  br label %walk_loop
-
-chk_depth:
-  %hit_max = icmp sge i32 %depth, %max_depth
-  br i1 %hit_max, label %ret_emit, label %samp_sph
+  br i1 %is_iface, label %ret_emit, label %samp_sph
 
 samp_sph:
   %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
@@ -1322,12 +1342,40 @@ use_bsdf:
   %fcos = fmul <4 x float> %f, %vcos
   %fblk = call i32 @pbrt_spec_is_black(<4 x float> %fcos)
   %is_fblk = icmp ne i32 %fblk, 0
-  br i1 %is_fblk, label %ret_emit, label %step_dir
+  br i1 %is_fblk, label %ret_emit, label %push
 
+; Grow only for actual long walks. The depth is i32, so twice the
+; capacity in bytes fits in i64 for both spectrum sizes.
+push:
+  %index = zext i32 %depth to i64
+  %full = icmp eq i64 %index, %capacity
+  br i1 %full, label %grow, label %step_dir
+grow:
+  %larger = shl i64 %capacity, 1
+  %bytes = mul i64 %capacity, ptrtoint (ptr getelementptr (%struct.RandomWalkStep, ptr null, i64 1) to i64)
+  %more = shl i64 %bytes, 1
+  %next = call ptr @lml_alloc(i64 %more)
+  %no_memory = icmp eq ptr %next, null
+  br i1 %no_memory, label %error, label %copy
+error:
+  call void @pbrt_error_exit(ptr @rw_oom)
+  unreachable
+copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr %next, ptr %steps, i64 %bytes, i1 false)
+  %was_local = icmp eq ptr %steps, %local
+  br i1 %was_local, label %grown, label %release
+release:
+  call void @lml_free(ptr %steps)
+  br label %grown
+grown:
+  br label %step_dir
 step_dir:
-  %fourpi = call <4 x float> @splat4(float f0x41490FDB) ; 4*pi = 1 / UniformSpherePDF
-  %b0 = fmul <4 x float> %beta, %fcos
-  %beta_next = fmul <4 x float> %b0, %fourpi
+  %steps_next = phi ptr [ %steps, %push ], [ %next, %grown ]
+  %capacity_next = phi i64 [ %capacity, %push ], [ %larger, %grown ]
+  %step = getelementptr %struct.RandomWalkStep, ptr %steps_next, i64 %index
+  %weight = getelementptr %struct.RandomWalkStep, ptr %step, i64 0, i32 1
+  store <4 x float> %L_after_emit, ptr %step, align 8
+  store <4 x float> %fcos, ptr %weight, align 8
   %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %wp)
   %nro = extractvalue %struct.Ray %nray, 0
   %nrd = extractvalue %struct.Ray %nray, 1
@@ -1335,7 +1383,17 @@ step_dir:
   br label %walk_loop
 
 ret_emit:
-  ret <4 x float> %L_after_emit
+  br label %unwind
+unwind:
+  %tail = phi <4 x float> [ %L_after_emit, %ret_emit ], [ %L_inf, %inf_loop ], [ zeroinitializer, %on_miss ]
+  %L = call <4 x float> @pbrt_random_walk_unwind(ptr %steps, i32 %depth, <4 x float> %tail)
+  %on_stack = icmp eq ptr %steps, %local
+  br i1 %on_stack, label %done, label %free_heap
+free_heap:
+  call void @lml_free(ptr %steps)
+  br label %done
+done:
+  ret <4 x float> %L
 }
 
 define internal void @randomwalk_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %sc) nounwind {

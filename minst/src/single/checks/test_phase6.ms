@@ -2631,6 +2631,54 @@ fn check_portal_mis(portal_light: usize, centered: bool, mixed: bool) {
     }
 }
 
+// A centered disk sample with a power-of-two radius crosses the origin
+// exactly. Test both edges and misses by one width, with and without rotation.
+fn check_distant_portal(light: usize, les: usize, lams: rec.F32x4) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(48, 8) // 4 * VEC3F_SIZE
+    let unit = codec.read_portal(fixtures.unit_portal())
+    let axis_x = linalg_shims.vec3_normalize(linalg_shims.vec3_make(3.0, 4.0, 0.0))
+    let axis_y = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let tilted = rec.Frame { x: axis_x, y: axis_y, z: linalg_shims.vec3_cross(axis_x, axis_y) }
+    let large = 128.0 as f32 / (ffi.lml_next_float_up(1.0) - 1.0 as f32)
+    let mid = rec.Vec2f { x: 0.5, y: 0.5 }
+    let u = rec.Vec2f { x: 0.625, y: 0.5 }
+    codec.write_vec3f(light + layout.PBRT_LIGHT_SCENE_CENTER, rec.zero_vec3f())
+    mem.store_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION, data_value)
+    mem.store_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, quad)
+    var i: i32 = 0
+    while i < 16 {
+        let radius = if i < 8 { 1.0 as f32 } else { large }
+        let rotated = (i & 4) != 0
+        let frame = if rotated { tilted } else { unit.frame }
+        codec.write_portal(data_value, rec.Portal { resolution: 1, frame, rgb: unit.rgb, summed_area_table: unit.summed_area_table })
+        mem.store_f32(light + layout.PBRT_LIGHT_P0, radius)
+        let h = radius / large
+        let side = (i & 3) - 2
+        let lo = side as f32 * h
+        let hi = lo + h
+        var j: usize = 0
+        while j < 4 {
+            let x = if j < 2 { lo } else { hi }
+            let y = if j == 1 || j == 2 { h } else { -h }
+            let p = if rotated { linalg_shims.vec3_make(3.0 * x, 4.0 * x, y) } else { linalg_shims.vec3_make(x, y, 0.0) }
+            codec.write_vec3f(quad + j * layout.VEC3F_SIZE, p)
+            j = j + 1
+        }
+        let drawn = bdpt.light_sample_le(light, 0, u, mid, 0.0, lams, les)
+        p6_check(drawn != 0)
+        let origin = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POINT)
+        let d = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_DIRECTION)
+        let hit = linalg_shims.vec3_add(origin, linalg_shims.vec3_scale(d, radius))
+        p6_check(hit.x == 0.0 && hit.y == 0.0 && hit.z == 0.0)
+        p6_check(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) > 0.0)
+        p6_check(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_DIRECTION_PDF) > 0.0)
+        let black = spectrum.spec_is_black(codec.read_f32x4(les))
+        p6_check((black == 0) == (lo <= 0.0 && hi >= 0.0))
+        i = i + 1
+    }
+}
+
 fn t_p6_portal_lines() {
     p6_begin(mem.literal("phase6/portal_emission_lines"))
     let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
@@ -2671,6 +2719,7 @@ fn t_p6_portal_lines() {
     }
     p6_check(!portal.accepts_first_scatter(light, linalg_shims.vec3_make(0.0, 0.0, 1.0)))
     p6_check(portal.accepts_first_scatter(light, linalg_shims.vec3_make(0.0, 0.0, inside)))
+    check_distant_portal(light, les, swl.lambda)
     p6_end()
 }
 

@@ -4493,6 +4493,111 @@ declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare i1 @pbrt_portal_accepts_first_scatter(ptr, %struct.Vec3f) nounwind memory(read)
 
+declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
+
+; A centered disk sample with a power-of-two radius passes through the
+; origin exactly. Test both edges and misses by one width, tilted and axial.
+define internal void @check_distant_portal(ptr %light, ptr %les, <4 x float> %lams) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 16
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  %unit = load %struct.Portal, ptr @unit_portal, align 8
+  %ax = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f { float 3.0, float 4.0, float 0.0 })
+  %ay = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %az = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ax, %struct.Vec3f %ay)
+  %f0 = insertvalue %struct.Frame poison, %struct.Vec3f %ax, 0
+  %f1 = insertvalue %struct.Frame %f0, %struct.Vec3f %ay, 1
+  %fr = insertvalue %struct.Frame %f1, %struct.Vec3f %az, 2
+  %tilt = insertvalue %struct.Portal %unit, %struct.Frame %fr, 1
+  %up = call float @lml_next_float_up(float 1.0)
+  %spacing = fsub float %up, 1.0
+  %large = fdiv float 128.0, %spacing
+  %rad = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 6
+  %info = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 12
+  %pts = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 13
+  %ctr = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 14
+  store ptr %data, ptr %info, align 8
+  store ptr %quad, ptr %pts, align 8
+  store %struct.Vec3f zeroinitializer, ptr %ctr, align 4
+  br label %cases
+cases:
+  %i = phi i32 [ 0, %entry ], [ %next, %draw ]
+  %tiny = icmp slt i32 %i, 8
+  %radius = select i1 %tiny, float 1.0, float %large
+  %bit = and i32 %i, 4
+  %rotated = icmp ne i32 %bit, 0
+  %portal = select i1 %rotated, %struct.Portal %tilt, %struct.Portal %unit
+  store %struct.Portal %portal, ptr %data, align 16
+  store float %radius, ptr %rad, align 4
+  %h = fdiv float %radius, %large
+  %nh = fneg float %h
+  %side = and i32 %i, 3
+  %offset = sub i32 %side, 2
+  %s = sitofp i32 %offset to float
+  %lo = fmul float %s, %h
+  %hi = fadd float %lo, %h
+  br label %corners
+corners:
+  %j = phi i32 [ 0, %cases ], [ %j1, %corners ]
+  %left = icmp slt i32 %j, 2
+  %x = select i1 %left, float %lo, float %hi
+  %jm = sub i32 %j, 1
+  %top = icmp ult i32 %jm, 2
+  %y = select i1 %top, float %h, float %nh
+  %x3 = fmul float %x, 3.0
+  %x4 = fmul float %x, 4.0
+  %aligned = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 0.0)
+  %turned = call %struct.Vec3f @pbrt_vec3_make(float %x3, float %x4, float %y)
+  %p = select i1 %rotated, %struct.Vec3f %turned, %struct.Vec3f %aligned
+  %corner = getelementptr %struct.Vec3f, ptr %quad, i32 %j
+  store %struct.Vec3f %p, ptr %corner, align 4
+  %j1 = add i32 %j, 1
+  %more = icmp slt i32 %j1, 4
+  br i1 %more, label %corners, label %draw
+draw:
+  %drawn = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f { float 0.625, float 0.5 }, %struct.Vec2f { float 0.5, float 0.5 }, float 0.0, <4 x float> %lams, ptr %les)
+  %valid = icmp ne i32 %drawn, 0
+  call void @p6_check(i1 %valid)
+  %po = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 1
+  %pd = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 2
+  %ps = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 4
+  %ds = getelementptr %struct.LightLeSample, ptr %les, i32 0, i32 5
+  %o = load %struct.Vec3f, ptr %po, align 4
+  %d = load %struct.Vec3f, ptr %pd, align 4
+  %dr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %radius)
+  %hit = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %dr)
+  %hx = extractvalue %struct.Vec3f %hit, 0
+  %hy = extractvalue %struct.Vec3f %hit, 1
+  %hz = extractvalue %struct.Vec3f %hit, 2
+  %x0 = fcmp oeq float %hx, 0.0
+  %y0 = fcmp oeq float %hy, 0.0
+  %z0 = fcmp oeq float %hz, 0.0
+  call void @p6_check(i1 %x0)
+  call void @p6_check(i1 %y0)
+  call void @p6_check(i1 %z0)
+  %pdf_p = load float, ptr %ps, align 4
+  %pdf_d = load float, ptr %ds, align 4
+  %pos_ok = fcmp ogt float %pdf_p, 0.0
+  %dir_ok = fcmp ogt float %pdf_d, 0.0
+  call void @p6_check(i1 %pos_ok)
+  call void @p6_check(i1 %dir_ok)
+  %L = load <4 x float>, ptr %les, align 16
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %L)
+  %lit = icmp eq i32 %black, 0
+  %a = fcmp ole float %lo, 0.0
+  %b = fcmp oge float %hi, 0.0
+  %inside = and i1 %a, %b
+  %match = icmp eq i1 %lit, %inside
+  call void @p6_check(i1 %match)
+  %next = add i32 %i, 1
+  %again = icmp slt i32 %next, 16
+  br i1 %again, label %cases, label %done
+done:
+  ret void
+}
+
 define internal void @t_p6_portal_lines() nounwind {
 entry:
   %light = alloca %struct.PbrtLight, align 32
@@ -4583,6 +4688,7 @@ scatter:
   %behind = call i1 @pbrt_portal_accepts_first_scatter(ptr %light, %struct.Vec3f %below)
   call void @p6_check(i1 %reject)
   call void @p6_check(i1 %behind)
+  call void @check_distant_portal(ptr %light, ptr %les, <4 x float> %lams)
   call void @p6_end()
   ret void
 }

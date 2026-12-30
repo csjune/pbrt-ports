@@ -34,6 +34,8 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.floor.f32(float)
 declare i32 @llvm.smin.i32(i32, i32)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -845,6 +847,32 @@ done:
   ret float %result
 }
 
+define internal float @corner_extent(float %x, float %y, float %z) nounwind memory(none) alwaysinline {
+entry:
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %yz = call float @llvm.maxnum.f32(float %ay, float %az)
+  %m = call float @llvm.maxnum.f32(float %ax, float %yz)
+  ret float %m
+}
+
+; TwoSum(corner, -origin) recovers what was lost in the rounded offset.
+; Keep it through the cross product so distinct edges can still be resolved.
+define internal %struct.Vec3f @offset_cross(%struct.Vec3f %toward, %struct.Vec3f %corner, %struct.Vec3f %origin, %struct.Vec3f %offset) nounwind memory(none) {
+entry:
+  %split = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %offset, %struct.Vec3f %corner)
+  %kept = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %offset, %struct.Vec3f %split)
+  %lo_a = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %corner, %struct.Vec3f %kept)
+  %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %origin)
+  %lo_b = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %neg, %struct.Vec3f %split)
+  %residual = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %lo_a, %struct.Vec3f %lo_b)
+  %hi = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %toward, %struct.Vec3f %offset)
+  %lo = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %toward, %struct.Vec3f %residual)
+  %result = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %hi, %struct.Vec3f %lo)
+  ret %struct.Vec3f %result
+}
+
 define internal i1 @brackets(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
   %a_lo = fcmp ole float %a, 0.0
@@ -887,6 +915,38 @@ test:
   %bx = extractvalue %struct.Vec3f %b, 0
   %by = extractvalue %struct.Vec3f %b, 1
   %bz = extractvalue %struct.Vec3f %b, 2
+  ; Form the equivalent determinant before projecting into the frame
+  ; when the aperture could lose half of the available precision.
+  %sx = fsub float %ax, %bx
+  %sy = fsub float %ay, %by
+  %wx = call float @llvm.fabs.f32(float %sx)
+  %wy = call float @llvm.fabs.f32(float %sy)
+  %width = call float @llvm.minnum.f32(float %wx, float %wy)
+  %ea = call float @corner_extent(float %ax, float %ay, float %az)
+  %eb = call float @corner_extent(float %bx, float %by, float %bz)
+  %extent = fadd float %ea, %eb
+  %g = call float @pbrt_gamma(i32 8)
+  %cutoff = call float @llvm.sqrt.f32(float %g)
+  %threshold = fmul float %cutoff, %extent
+  %distant = fcmp ole float %width, %threshold
+  br i1 %distant, label %world, label %local
+world:
+  %ca = call %struct.Vec3f @offset_cross(%struct.Vec3f %toward, %struct.Vec3f %v0, %struct.Vec3f %p, %struct.Vec3f %pa)
+  %cb = call %struct.Vec3f @offset_cross(%struct.Vec3f %toward, %struct.Vec3f %v2, %struct.Vec3f %p, %struct.Vec3f %pb)
+  %fx = extractvalue %struct.Frame %fr, 0
+  %fy = extractvalue %struct.Frame %fr, 1
+  %fz = extractvalue %struct.Frame %fr, 2
+  %nx = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %fx, %struct.Vec3f %fz)
+  %ny = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %fy, %struct.Vec3f %fz)
+  %wxa = call float @pbrt_vec3_dot(%struct.Vec3f %ca, %struct.Vec3f %nx)
+  %wxb = call float @pbrt_vec3_dot(%struct.Vec3f %cb, %struct.Vec3f %nx)
+  %wya = call float @pbrt_vec3_dot(%struct.Vec3f %ca, %struct.Vec3f %ny)
+  %wyb = call float @pbrt_vec3_dot(%struct.Vec3f %cb, %struct.Vec3f %ny)
+  %x_ok = call i1 @brackets(float %wxa, float %wxb)
+  %y_ok = call i1 @brackets(float %wya, float %wyb)
+  %inside = and i1 %x_ok, %y_ok
+  ret i1 %inside
+local:
   %x0 = call float @pbrt_diff_of_products(float %dx, float %az, float %ax, float %dz)
   %x1 = call float @pbrt_diff_of_products(float %dx, float %bz, float %bx, float %dz)
   %y0 = call float @pbrt_diff_of_products(float %dy, float %az, float %ay, float %dz)

@@ -279,6 +279,20 @@ fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis: i32, 
     return value
 }
 
+fn corner_extent(p: rec.Vec3f) -> f64 {
+    return ffi.maxnum_f64(ffi.fabs_f64(p.x), ffi.maxnum_f64(ffi.fabs_f64(p.y), ffi.fabs_f64(p.z)))
+}
+
+// TwoSum(corner, -origin) recovers what was lost in the rounded offset.
+// Keep it through the cross product so distinct edges can still be resolved.
+fn offset_cross(toward: rec.Vec3f, corner: rec.Vec3f, origin: rec.Vec3f, offset: rec.Vec3f) -> rec.Vec3f {
+    let split = linalg_shims.vec3_sub(offset, corner)
+    let lost_corner = linalg_shims.vec3_sub(corner, linalg_shims.vec3_sub(offset, split))
+    let lost_origin = linalg_shims.vec3_sub(linalg_shims.vec3_neg(origin), split)
+    let residual = linalg_shims.vec3_add(lost_corner, lost_origin)
+    return linalg_shims.vec3_add(linalg_shims.vec3_cross(toward, offset), linalg_shims.vec3_cross(toward, residual))
+}
+
 // Test the complete emission line. The scene disk can lie between the
 // aperture and a valid first scatter, so the crossing may have negative t.
 fn brackets(a: f64, b: f64) -> bool {
@@ -292,10 +306,25 @@ pub fn contains_emission_line(light: usize, origin: rec.Vec3f, toward: rec.Vec3f
     let fr = data_record.frame
     let d = linalg_shims.frame_to_local(fr, toward)
     if !(d.z > 0.0) { return false }
-    let pa = linalg_shims.vec3_sub(codec.read_vec3f(points), origin)
-    let pb = linalg_shims.vec3_sub(codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE), origin)
+    let p0 = codec.read_vec3f(points)
+    let p2 = codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE)
+    let pa = linalg_shims.vec3_sub(p0, origin)
+    let pb = linalg_shims.vec3_sub(p2, origin)
     let a = linalg_shims.frame_to_local(fr, pa)
     let b = linalg_shims.frame_to_local(fr, pb)
+    // Switch to the equivalent world-space determinant only when the
+    // aperture spans less than about half the available precision.
+    let width = ffi.minnum_f64(ffi.fabs_f64(a.x - b.x), ffi.fabs_f64(a.y - b.y))
+    let extent = corner_extent(a) + corner_extent(b)
+    if width <= ffi.sqrt_f64(float_bits.gamma(8)) * extent {
+        let ca = offset_cross(toward, p0, origin, pa)
+        let cb = offset_cross(toward, p2, origin, pb)
+        let nx = linalg_shims.vec3_cross(fr.x, fr.z)
+        let ny = linalg_shims.vec3_cross(fr.y, fr.z)
+        let x = brackets(linalg_shims.vec3_dot(ca, nx), linalg_shims.vec3_dot(cb, nx))
+        let y = brackets(linalg_shims.vec3_dot(ca, ny), linalg_shims.vec3_dot(cb, ny))
+        return x && y
+    }
     let ax = float_bits.diff_of_products(d.x, a.z, a.x, d.z)
     let bx = float_bits.diff_of_products(d.x, b.z, b.x, d.z)
     let ay = float_bits.diff_of_products(d.y, a.z, a.y, d.z)

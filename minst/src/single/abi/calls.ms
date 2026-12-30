@@ -180,8 +180,6 @@ pub extern fn lml_color_identify(arg0: ptr) -> i32
 
 pub extern fn lml_color_init(arg0: ptr, arg1: ptr) -> i32
 
-pub extern fn lml_color_matrices(arg0: rec.Vec3f, arg1: rec.Vec3f, arg2: rec.Vec3f, arg3: rec.Vec3f, arg4: ptr, arg5: ptr) -> i32
-
 pub extern fn lml_color_rgb_conversion_matrix(arg0: ptr, arg1: ptr, arg2: ptr)
 
 pub extern fn lml_color_white_balance_matrix(arg0: f32, arg1: f32, arg2: f32, arg3: f32, arg4: ptr)
@@ -387,8 +385,6 @@ pub extern fn lml_mat3_identity(arg0: ptr)
 pub extern fn lml_mat3_invert_compensated(arg0: ptr, arg1: ptr) -> i32
 
 pub extern fn lml_mat3_mul_compensated(arg0: ptr, arg1: ptr, arg2: ptr)
-
-pub extern fn lml_mat3_mul_vec3(arg0: ptr, arg1: rec.Vec3f) -> rec.Vec3f
 
 pub extern fn lml_mat4_apply_point(arg0: ptr, arg1: rec.Vec3f) -> rec.Vec3f
 

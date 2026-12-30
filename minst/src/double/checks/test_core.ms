@@ -1438,12 +1438,16 @@ fn test_layered_streams() {
     let wi: rec.Vec3f = linalg_shims.vec3_make(-0.47999998927116394, 0.36000001430511475, 0.800000011920929)
     let spec: rec.F64x4 = bxdf.bsdf_prepared_f_and_pdf(prep, ns, wi, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, 0, pdf)
     let p: f64 = mem.load_f64(pdf)
-    let f_ok: bool = core_near(spec.x, 0.106296231197, 1e-5)
-    let p_ok: bool = core_near(p, 0.465291980411, 1e-5)
+    let f_ok: bool = core_near(spec.x, 0.1063010303512248, 1e-12)
+    let p_ok: bool = core_near(p, 0.4652919804111014, 1e-12)
     c_check(f_ok)
     c_check(p_ok)
     let bs: rec.BSDFSample = bxdf.bsdf_prepared_sample(prep, ns, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 0.824999988079071, rec.Vec2f { x: 0.0625, y: 0.875 }, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, 0)
-    c_check(bs.pdf >= 0.0)
+    c_check(core_near(bs.wi.x, 0.2165393747473888, 1e-12))
+    c_check(core_near(bs.wi.y, -0.2556232069698061, 1e-12))
+    c_check(core_near(bs.wi.z, 0.9422141344951694, 1e-12))
+    c_check(core_near(bs.f.x, 3.1913305871463833, 1e-12))
+    c_check(core_near(bs.pdf, 4.3985378290547459, 1e-12))
     c_end()
 }
 
@@ -1462,8 +1466,8 @@ fn check_conductor_walk(d: i32, expected: f64) {
     let wi: rec.Vec3f = linalg_shims.vec3_make(-0.47999998927116394, 0.36000001430511475, 0.800000011920929)
     let spec: rec.F64x4 = bxdf.bsdf_prepared_f_and_pdf(prep, ns, wi, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, 0, pdf)
     let p: f64 = mem.load_f64(pdf)
-    let f_ok: bool = c_ex_close(spec.x, expected)
-    let p_ok: bool = core_near(p, 0.345821363118, 1e-5)
+    let f_ok: bool = core_near(spec.x, expected, 1e-12)
+    let p_ok: bool = core_near(p, 0.34582136311818573, 1e-12)
     c_check(f_ok)
     c_check(p_ok)
     let bs: rec.BSDFSample = bxdf.bsdf_prepared_sample(prep, ns, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 0.824999988079071, rec.Vec2f { x: 0.25, y: 0.5 }, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, 0)
@@ -1480,9 +1484,9 @@ fn check_conductor_walk(d: i32, expected: f64) {
     let zz_: f64 = z * z
     let w_unit_: bool = core_near((xx_ + yy_) + zz_, 1.0, 1e-6)
     c_check(w_unit_)
-    let energy_ok: bool = core_near(bs.f.x, 0.499696749169, 1e-5)
+    let energy_ok: bool = core_near(bs.f.x, 0.4996967491685121, 1e-12)
     c_check(energy_ok)
-    let density_ok: bool = core_near(density, 0.5287531551, 1e-5)
+    let density_ok: bool = core_near(density, 0.5287531550996432, 1e-12)
     c_check(density_ok)
 }
 
@@ -1623,10 +1627,30 @@ fn test_coated_conductor_roughness() {
     c_end()
 }
 
+fn check_illuminant(id: i32, r: f64, g: f64, b: f64) {
+    let cs = spectrum.colorspace_for_image(id)
+    let light = mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT)
+    let swl = spectrum.swl_sample_visible(0.15625)
+    let illum = spectrum.densely_sampled_eval4(light, swl.lambda)
+    let xyz = spectrum.swl_to_lut4(spectrum.spectrum_cie_xyz_lut(), illum, swl)
+    let rgb = linalg_shims.mat3_mul_vec3(cs + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, xyz)
+    c_check(rgb.x == r && rgb.y == g && rgb.z == b)
+}
+
+// Exact v4 white-light samples for sRGB, DCI-P3, Rec.2020 and ACES2065-1.
+fn test_illuminant_conversion() {
+    c_begin(mem.literal("core/illuminant_conversion"))
+    check_illuminant(1, 98.33156150400897, 100.75229762557866, 194.766042565688)
+    check_illuminant(2, 98.76126846914316, 100.67192877430378, 186.3103777407118)
+    check_illuminant(3, 103.30409897469275, 101.65297214100217, 184.9086960942051)
+    check_illuminant(4, 115.45244468145539, 110.10073460237788, 182.3288783166033)
+    c_end()
+}
+
 fn test_conductor_walk() {
     c_begin(mem.literal("core/coated_conductor_walk"))
-    check_conductor_walk(1, 0.060910644724)
-    check_conductor_walk(10, 0.099081004012)
+    check_conductor_walk(1, 0.060914288216540879)
+    check_conductor_walk(10, 0.099087368051768529)
     c_end()
 }
 
@@ -3867,6 +3891,7 @@ pub fn test_core_all() {
     test_light_tree_probes()
     test_spectral_light_bounds()
     test_exhaustive_lights()
+    test_illuminant_conversion()
     test_conductor_walk()
     test_layered_streams()
     test_coated_conductor_roughness()

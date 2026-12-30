@@ -172,9 +172,14 @@ pub fn densely_sampled_eval4(vals471: usize, lams: rec.F32x4) -> rec.F32x4 {
 
 // Evaluate interleaved (lambda, value) pairs with linear interpolation matching pbrt-v4
 pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f32) -> f32 {
+    return scaled_piecewise_eval(pairs, nfloats, lambda, 1.0)
+}
+
+// PiecewiseLinearSpectrum::Scale rounds each knot before interpolation.
+fn scaled_piecewise_eval(pairs: usize, nfloats: i32, lambda: f32, scale: f32) -> f32 {
     let bad_p: bool = pairs == 0
     let bad_n: bool = nfloats < 2
-    let bad_l: bool = lambda != lambda || lambda != lambda
+    let bad_l: bool = lambda != lambda
     if (bad_p || bad_n) || bad_l {
         return 0.0 as f32
     }
@@ -187,7 +192,7 @@ pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f32) -> f32 {
     }
     if npairs == 1 {
         let v_only: f32 = mem.load_f32(pairs + 4)
-        return v_only
+        return v_only * scale
     }
     var sz: i32 = npairs
     var first: i32 = 0
@@ -208,9 +213,9 @@ pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f32) -> f32 {
     let max_o: i32 = npairs - 2
     let i0_64: i64 = ((if o1 > max_o { max_o } else { o1 }) << 1) as u32 as i64
     let lam0: f32 = mem.load_f32(pairs + i0_64 as usize * 4)
-    let val0: f32 = mem.load_f32(pairs + (i0_64 + 1) as usize * 4)
+    let val0: f32 = mem.load_f32(pairs + (i0_64 + 1) as usize * 4) * scale
     let lam1: f32 = mem.load_f32(pairs + (i0_64 + 2) as usize * 4)
-    let val1: f32 = mem.load_f32(pairs + (i0_64 + 3) as usize * 4)
+    let val1: f32 = mem.load_f32(pairs + (i0_64 + 3) as usize * 4) * scale
     let num: f32 = lambda - lam0
     let den: f32 = lam1 - lam0
     if !(den < 0.0 as f32 || den > 0.0 as f32) {
@@ -640,8 +645,46 @@ fn xyz_from_xy(xy: rec.Vec2f) -> rec.Vec3f {
         return rz
     }
     let X: f32 = x / y
-    let r: rec.Vec3f = linalg_shims.vec3_make(X, 1.0 as f32, (1.0 as f32 - (x + y)) / y)
+    let r: rec.Vec3f = linalg_shims.vec3_make(X, 1.0 as f32, (1.0 as f32 - x - y) / y)
     return r
+}
+
+// The built-in primaries are well scaled. Keep the determinant and
+// cofactors in the same order as v4 so rounding agrees in both precisions.
+fn invert_color_matrix(m: usize, out: usize) -> i32 {
+    let a = codec.read_vec3f(m)
+    let b = codec.read_vec3f(m + layout.VEC3F_SIZE)
+    let c = codec.read_vec3f(m + 2 * layout.VEC3F_SIZE)
+    let u = linalg_shims.vec3_cross(b, c)
+    let v = linalg_shims.vec3_cross(c, a)
+    let w = linalg_shims.vec3_cross(a, b)
+    let minor1 = float_bits.diff_of_products(b.x, c.z, b.z, c.x)
+    let det = ffi.fma_f32(a.z, u.z, float_bits.diff_of_products(a.x, u.x, a.y, minor1))
+    if det == 0.0 {
+        return 0
+    }
+    let scale = 1.0 as f32 / det
+    codec.write_vec3f(out, linalg_shims.vec3_make(scale * u.x, scale * v.x, scale * w.x))
+    codec.write_vec3f(out + layout.VEC3F_SIZE, linalg_shims.vec3_make(scale * u.y, scale * v.y, scale * w.y))
+    codec.write_vec3f(out + 2 * layout.VEC3F_SIZE, linalg_shims.vec3_make(scale * u.z, scale * v.z, scale * w.z))
+    return 1
+}
+
+// Scale the primary columns by the white point in the primary basis.
+fn primary_matrices(r: rec.Vec3f, g: rec.Vec3f, b: rec.Vec3f, white: rec.Vec3f, to_xyz: usize, to_rgb: usize) -> i32 {
+    let raw = mem.stack(layout.SQUARE_MATRIX3_SIZE, 8)
+    let inv = mem.stack(layout.SQUARE_MATRIX3_SIZE, 8)
+    codec.write_vec3f(raw, linalg_shims.vec3_make(r.x, g.x, b.x))
+    codec.write_vec3f(raw + layout.VEC3F_SIZE, linalg_shims.vec3_make(r.y, g.y, b.y))
+    codec.write_vec3f(raw + 2 * layout.VEC3F_SIZE, linalg_shims.vec3_make(r.z, g.z, b.z))
+    if invert_color_matrix(raw, inv) == 0 {
+        return 0
+    }
+    let c = linalg_shims.mat3_mul_vec3(inv, white)
+    codec.write_vec3f(to_xyz, linalg_shims.vec3_make(r.x * c.x, g.x * c.y, b.x * c.z))
+    codec.write_vec3f(to_xyz + layout.VEC3F_SIZE, linalg_shims.vec3_make(r.y * c.x, g.y * c.y, b.y * c.z))
+    codec.write_vec3f(to_xyz + 2 * layout.VEC3F_SIZE, linalg_shims.vec3_make(r.z * c.x, g.z * c.y, b.z * c.z))
+    return invert_color_matrix(to_xyz, to_rgb)
 }
 
 fn colorspace_init(cs: usize, r_xy: rec.Vec2f, g_xy: rec.Vec2f, b_xy: rec.Vec2f, illum_name: usize, rgb2spec_bin: usize) {
@@ -672,7 +715,6 @@ fn colorspace_init(cs: usize, r_xy: rec.Vec2f, g_xy: rec.Vec2f, b_xy: rec.Vec2f,
     loop {
         let val: f32 = piecewise_linear_eval(pairs, nfloats, (yi + 360) as f32)
         let yi64: i64 = yi as i64
-        mem.store_f32(illum471 + yi64 as usize * 4, val)
         let cy: f32 = mem.load_f32(data.spec_cie_y() + yi64 as usize * 4)
         ysum1 = ysum + (val * cy)
         let yi1: i32 = yi + 1
@@ -695,8 +737,7 @@ fn colorspace_init(cs: usize, r_xy: rec.Vec2f, g_xy: rec.Vec2f, b_xy: rec.Vec2f,
     loop {
         let xi64: i64 = xi as i64
         let ip2: usize = illum471 + xi64 as usize * 4
-        let v0: f32 = mem.load_f32(ip2)
-        let v: f32 = v0 * sc
+        let v = scaled_piecewise_eval(pairs, nfloats, (xi + 360) as f32, sc)
         mem.store_f32(ip2, v)
         let cxv: f32 = mem.load_f32(data.spec_cie_x() + xi64 as usize * 4)
         let cyv: f32 = mem.load_f32(data.spec_cie_y() + xi64 as usize * 4)
@@ -726,7 +767,7 @@ fn colorspace_init(cs: usize, r_xy: rec.Vec2f, g_xy: rec.Vec2f, b_xy: rec.Vec2f,
         let R: rec.Vec3f = xyz_from_xy(r_xy)
         let G: rec.Vec3f = xyz_from_xy(g_xy)
         let B: rec.Vec3f = xyz_from_xy(b_xy)
-        let solved: i32 = ffi.lml_color_matrices(R, G, B, W, xyz_from_rgb, rgb_from_xyz)
+        let solved: i32 = primary_matrices(R, G, B, W, xyz_from_rgb, rgb_from_xyz)
         if solved != 0 {
             let f6: usize = cs + layout.RGB_COLOR_SPACE_ILLUMINANT
             let old_illum: usize = mem.load_usize(f6)
@@ -755,7 +796,7 @@ pub fn colorspace_init_std(srgb_bin: usize, dcip3_bin: usize, rec2020_bin: usize
     let p3_r: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.68 as f32, y: 0.0 }, 0.32 as f32)
     let p3_g: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.265 as f32, y: 0.0 }, 0.69 as f32)
     colorspace_init(data.cs_dcip3(), p3_r, p3_g, sr_b, mem.literal("stdillum-D65"), dcip3_bin)
-    let r2_r: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.70799994 as f32, y: 0.0 }, 0.292 as f32)
+    let r2_r: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.708 as f32, y: 0.0 }, 0.292 as f32)
     let r2_g: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.17 as f32, y: 0.0 }, 0.797 as f32)
     let r2_b: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.131 as f32, y: 0.0 }, 0.046 as f32)
     colorspace_init(data.cs_rec2020(), r2_r, r2_g, r2_b, mem.literal("stdillum-D65"), rec2020_bin)

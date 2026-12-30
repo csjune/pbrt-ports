@@ -148,8 +148,6 @@ pub extern fn lml_ceil(arg0: f64) -> f64
 
 pub extern fn lml_color_identify(arg0: ptr) -> i32
 
-pub extern fn lml_color_matrices_f64(arg0: rec.Vec3f, arg1: rec.Vec3f, arg2: rec.Vec3f, arg3: rec.Vec3f, arg4: ptr, arg5: ptr) -> i32
-
 pub extern fn lml_cosine_hemisphere_pdf_f64(arg0: f64) -> f64
 
 pub extern fn lml_crc32(arg0: ptr, arg1: i64, arg2: i32) -> i32
@@ -313,8 +311,6 @@ pub extern fn lml_mat3_identity_f64(arg0: ptr)
 pub extern fn lml_mat3_invert_compensated_f64(arg0: ptr, arg1: ptr) -> i32
 
 pub extern fn lml_mat3_mul_compensated_f64(arg0: ptr, arg1: ptr, arg2: ptr)
-
-pub extern fn lml_mat3_mul_vec3_f64(arg0: ptr, arg1: rec.Vec3f) -> rec.Vec3f
 
 pub extern fn lml_mat4_apply_point_f64(arg0: ptr, arg1: rec.Vec3f) -> rec.Vec3f
 

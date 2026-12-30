@@ -1427,7 +1427,7 @@ fn test_layered_streams() {
     let wi: rec.Vec3f = linalg_shims.vec3_make(-0.48 as f32, 0.36 as f32, 0.8 as f32)
     let spec: rec.F32x4 = bxdf.bsdf_prepared_f_and_pdf(prep, ns, wi, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, 0, pdf)
     let p: f32 = mem.load_f32(pdf)
-    let f_ok: bool = c_ex_close(spec.x, 0.09083315 as f32)
+    let f_ok: bool = c_ex_close(spec.x, 0.0908382 as f32)
     let p_ok: bool = c_ex_close(p, 0.47917953 as f32)
     c_check(f_ok)
     c_check(p_ok)
@@ -1616,10 +1616,30 @@ fn test_coated_conductor_roughness() {
     c_end()
 }
 
+fn check_illuminant(id: i32, r: f32, g: f32, b: f32) {
+    let cs = spectrum.colorspace_for_image(id)
+    let light = mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT)
+    let swl = spectrum.swl_sample_visible(0.15625)
+    let illum = spectrum.densely_sampled_eval4(light, swl.lambda)
+    let xyz = spectrum.swl_to_lut4(spectrum.spectrum_cie_xyz_lut(), illum, swl)
+    let rgb = linalg_shims.mat3_mul_vec3(cs + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, xyz)
+    c_check(rgb.x == r && rgb.y == g && rgb.z == b)
+}
+
+// Exact v4 white-light samples for sRGB, DCI-P3, Rec.2020 and ACES2065-1.
+fn test_illuminant_conversion() {
+    c_begin(mem.literal("core/illuminant_conversion"))
+    check_illuminant(1, 98.3314437866211, 100.75242614746094, 194.76612854003906)
+    check_illuminant(2, 98.76119995117188, 100.6720199584961, 186.31048583984375)
+    check_illuminant(3, 103.30409240722656, 101.6530532836914, 184.90879821777344)
+    check_illuminant(4, 115.45249938964844, 110.1007308959961, 182.3288116455078)
+    c_end()
+}
+
 fn test_conductor_walk() {
     c_begin(mem.literal("core/coated_conductor_walk"))
-    check_conductor_walk(1, 0.06996911 as f32)
-    check_conductor_walk(10, 0.08024055 as f32)
+    check_conductor_walk(1, 0.06997364 as f32)
+    check_conductor_walk(10, 0.08024462 as f32)
     c_end()
 }
 
@@ -3592,7 +3612,7 @@ fn test_coating_dielectric_conductor_parity() {
     let lams: rec.F32x4 = rec.F32x4 { x: 550.0 as f32, y: 550.0 as f32, z: 550.0 as f32, w: 550.0 as f32 }
     let f_cd: rec.F32x4 = bxdf.bsdf_f_and_pdf_diff_reg(mats, 0, 0, rec.zero_vec3f(), 0, ns, dpdu, rec.zero_vec2f(), rec.zero_texture_diffs(), wo, wi, lams, 0, 0, p_fp)
     let p_cd0: f32 = mem.load_f32(p_fp)
-    chk_f32_bits(f_cd.x, 0.049751587 as f32)
+    chk_f32_bits(f_cd.x, 0.04975381 as f32)
     chk_f32_bits(p_cd0, 0.4368942 as f32)
     let p_cd_only: f32 = bxdf.bsdf_pdf_diff_reg(mats, 0, 0, rec.zero_vec3f(), 0, ns, dpdu, rec.zero_vec2f(), rec.zero_texture_diffs(), wo, wi, lams, 0)
     chk_f32_bits(p_cd_only, 0.4368942 as f32)
@@ -3600,7 +3620,7 @@ fn test_coating_dielectric_conductor_parity() {
     c_check(pok == 1)
     let fp_pr: rec.F32x4 = bxdf.bsdf_prepared_f_and_pdf(prep, ns, wi, lams, 0, p_fp)
     let pp_pr0: f32 = mem.load_f32(p_fp)
-    chk_f32_bits(fp_pr.x, 0.049751587 as f32)
+    chk_f32_bits(fp_pr.x, 0.04975381 as f32)
     chk_f32_bits(pp_pr0, 0.4368942 as f32)
     let po_pr: f32 = bxdf.bsdf_prepared_pdf(prep, ns, wi, lams)
     chk_f32_bits(po_pr, 0.4368942 as f32)
@@ -3796,6 +3816,7 @@ pub fn test_core_all() {
     test_light_tree_probes()
     test_spectral_light_bounds()
     test_exhaustive_lights()
+    test_illuminant_conversion()
     test_conductor_walk()
     test_layered_streams()
     test_coated_conductor_roughness()

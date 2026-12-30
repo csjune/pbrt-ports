@@ -340,6 +340,12 @@ pub fn tr_is_smooth(tr: rec.TrowbridgeReitz) -> bool {
 }
 
 // Conductor f(wo, wi) in local shading space
+// Round the spectral products before dividing by the cosine term.
+fn conductor_brdf(d: f32, F: rec.F32x4, g: f32, den: f32) -> rec.F32x4 {
+    let df = vec.fmul_f32x4(spec_splat(d), F)
+    return vec.fdiv_f32x4(vec.fmul_f32x4(df, spec_splat(g)), spec_splat(den))
+}
+
 pub fn conductor_f(wo: rec.Vec3f, wi: rec.Vec3f, tr: rec.TrowbridgeReitz, eta: rec.F32x4, k: rec.F32x4) -> rec.F32x4 {
     let woz: f32 = wo.z
     let wiz: f32 = wi.z
@@ -369,8 +375,7 @@ pub fn conductor_f(wo: rec.Vec3f, wi: rec.Vec3f, tr: rec.TrowbridgeReitz, eta: r
     let wo_wm: f32 = linalg_shims.shading_dot(wo, wm)
     let awo_wm: f32 = ffi.fabs_f32(wo_wm)
     let F: rec.F32x4 = fresnel_complex_spec4(awo_wm, eta, k)
-    let vsc: rec.F32x4 = spec_splat((d * g) / den)
-    return vec.fmul_f32x4(F, vsc)
+    return conductor_brdf(d, F, g, den)
 }
 
 pub fn conductor_pdf(wo: rec.Vec3f, wi: rec.Vec3f, tr: rec.TrowbridgeReitz) -> f32 {
@@ -432,8 +437,8 @@ pub fn conductor_f_and_pdf(wo: rec.Vec3f, wi: rec.Vec3f, tr: rec.TrowbridgeReitz
                 let wo_wm: f32 = linalg_shims.shading_dot(wo, wm)
                 let awo_wm: f32 = ffi.fabs_f32(wo_wm)
                 let F: rec.F32x4 = fresnel_complex_spec4(awo_wm, eta, k)
-                let vsc: rec.F32x4 = spec_splat(d / (loli1 * den))
-                let res: rec.F32x4 = vec.fmul_f32x4(F, vsc)
+                let g: f32 = 1.0 as f32 / loli1
+                let res: rec.F32x4 = conductor_brdf(d, F, g, den)
                 let pden_ok: bool = awo_wm > 0.0 as f32
                 let pnum: f32 = (((1.0 as f32 / lo1) / cos_o) * d) * awo_wm
                 let pdf: f32 = if pden_ok { pnum / (4.0 as f32 * awo_wm) } else { 0.0 as f32 }
@@ -457,8 +462,8 @@ pub fn conductor_sample(wo: rec.Vec3f, u: rec.Vec2f, tr: rec.TrowbridgeReitz, et
         let nwx: f32 = -wo.x
         let wi_s: rec.Vec3f = linalg_shims.vec3_make(nwx, -wo.y, woz)
         let Fs: rec.F32x4 = fresnel_complex_spec4(ac, eta, k)
-        let vic: rec.F32x4 = spec_splat(1.0 as f32 / ac)
-        let s0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), vec.fmul_f32x4(Fs, vic))
+        let vc: rec.F32x4 = spec_splat(ac)
+        let s0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), vec.fdiv_f32x4(Fs, vc))
         let s1: rec.BSDFSample = vec.with_bsdfsample_1(s0, wi_s)
         let s2: rec.BSDFSample = vec.with_bsdfsample_2(s1, 1.0 as f32)
         let s3: rec.BSDFSample = vec.with_bsdfsample_3(s2, 5)
@@ -486,8 +491,8 @@ pub fn conductor_sample(wo: rec.Vec3f, u: rec.Vec2f, tr: rec.TrowbridgeReitz, et
     let lo1: f32 = 1.0 as f32 + lo
     let loli1: f32 = lo1 + li
     let F: rec.F32x4 = fresnel_complex_spec4(awo_wm, eta, k)
-    let vsc: rec.F32x4 = spec_splat(d / (loli1 * den))
-    let f: rec.F32x4 = vec.fmul_f32x4(F, vsc)
+    let g: f32 = 1.0 as f32 / loli1
+    let f: rec.F32x4 = conductor_brdf(d, F, g, den)
     let pnum: f32 = (((1.0 as f32 / lo1) / cos_o) * d) * awo_wm
     let pdf: f32 = pnum / (4.0 as f32 * awo_wm)
     let r0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), f)

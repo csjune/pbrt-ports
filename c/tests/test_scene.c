@@ -1266,6 +1266,62 @@ static void test_crop_precision_and_bounds(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_medium_cloud_options(void) {
+    const struct { const char *param, *unused; u32 line; } cases[] = {
+        {"\"float scale\" 2", "scale", 4},
+        {"\"rgb Le\" [1 2 3]", "Le", 4},
+        {"\"float Lescale\" 2", "Lescale", 4},
+        {"\"float densityy\" 1", "densityy", 4},
+        {"\"integer density\" 1 \"float density\" 0.5", "density", 4},
+        {"\"vector3 p1\" [1 1 1]", "p1", 4},
+        {"\"float sigma_a\" 0.5", "sigma_a", 4},
+        {"\"texture sigma_s\" \"paint\"", "sigma_s", 4},
+        {"\"rgb sigma_s\" [1 1 1] \"spectrum sigma_s\" [400 1 700 2]", "sigma_s", 4},
+        {"\"float scale\" 2\n    \"rgb Le\" [1 1 1]", "Le", 5},
+    };
+    PbrtSceneOptions opts = {.quiet = true};
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[512], expected[96];
+        c_snprintf(src, sizeof(src),
+                   "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+                   "WorldBegin\nMakeNamedMedium \"sky\" \"string type\" \"cloud\"\n"
+                   "    %s\n", cases[i].param);
+        c_snprintf(expected, sizeof(expected), "\"%s\": unused parameter.", cases[i].unused);
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "cloud-options.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(!ok);
+        if (ok) { pbrt_scene_destroy(&scene); continue; }
+        EXPECT_TRUE(err.has_error && err.loc.filename && c_streq(err.loc.filename, "cloud-options.pbrt"));
+        EXPECT_EQ_I64(err.loc.line, cases[i].line);
+        EXPECT_EQ_I64(err.loc.column, 5);
+        EXPECT_TRUE(c_streq(err.message, expected));
+    }
+
+    /* Unused Attribute defaults are allowed. Only a used declaration with
+     * the same type and name shadows a previous explicit parameter. */
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+        "WorldBegin\nAttribute \"medium\" \"float scale\" 7 \"float sigma_s\" 3\n"
+        "MakeNamedMedium \"sky\" \"string type\" \"cloud\"\n"
+        "    \"float g\" 0.1 \"float g\" 0.5 \"blackbody sigma_a\" 3500\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "cloud-attrs.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    const SampledWavelengths swl = {.lambda = {400, 500, 600, 700}};
+    EXPECT_TRUE(scene.media.count == 1);
+    if (scene.media.count == 1) {
+        PbrtMediumProps mp = pbrt_medium_sample_point(&scene.media.items[0], vec3(0.5f, 0.5f, 0.5f), &swl);
+        PbrtSpecParam blackbody = pbrt_spec_param_blackbody(3500);
+        SampledSpectrum sa = pbrt_spec_param_sample_tabulated(&blackbody, &swl);
+        EXPECT_TRUE(mp.g == 0.5f && mp.sigma_s[0] > 0 && mp.sigma_a[0] == mp.sigma_s[0] * sa[0]);
+        pbrt_spec_param_destroy(&blackbody);
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_medium_cloud(void) {
     const char *src =
         "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
@@ -1902,6 +1958,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(mix_name_keys);
         TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(mipmap_cache_precision);
+        TEST_RUN(medium_cloud_options);
         TEST_RUN(medium_cloud);
         TEST_RUN(medium_emission);
         TEST_RUN(scene_seed_precedence);

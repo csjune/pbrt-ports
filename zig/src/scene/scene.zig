@@ -3791,6 +3791,23 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
 // 8. Phase 2: Build Participating Media
 // ============================================================================
 
+// CloudMedium requests a spectrum value. The generic extractor also
+// accepts scalar coefficients and looks up textures, which would mark
+// those parameters used and hide invalid declarations from ReportUnused.
+fn cloudSpectrum(b: *const SceneBuilder, pm: *const PendingMed, name: []const u8) !media.SpecParam {
+    const params = pm.params.params;
+    var i = params.len;
+    while (i > 0) {
+        i -= 1;
+        const p = &params[i];
+        if (p.param_type != .rgb and p.param_type != .blackbody and p.param_type != .spectrum) continue;
+        if (!std.mem.eql(u8, p.name, name)) continue;
+        const one = ParamList{ .params = params[i .. i + 1] };
+        if (try extractSpecParam(b, &one, name, .unbounded, pm.cs, pm.loc)) |ex| return ex.param;
+    }
+    return media.SpecParam.constant(1);
+}
+
 fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
     const alloc = b.allocator;
 
@@ -3837,15 +3854,10 @@ fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
             const g = pl.getOneFloat("g", 0.0);
             med_opt = media.Medium.initHomogeneous(sa, ss, scale, le, le_scale, g);
         } else if (std.mem.eql(u8, pm.type_name, "cloud")) {
-            var sa = if (try extractSpecParam(b, pl, "sigma_a", .unbounded, cs, pm.loc)) |ex|
-                ex.param
-            else
-                media.SpecParam.constant(1);
+            var sa = try cloudSpectrum(b, pm, "sigma_a");
             errdefer sa.deinit(alloc);
-            const ss = if (try extractSpecParam(b, pl, "sigma_s", .unbounded, cs, pm.loc)) |ex|
-                ex.param
-            else
-                media.SpecParam.constant(1);
+            var ss = try cloudSpectrum(b, pm, "sigma_s");
+            errdefer ss.deinit(alloc);
             // CloudMedium has no separate extinction scale or emission.
             med_opt = media.Medium.initCloud(.{
                 .render_from_medium = rfm,
@@ -3857,6 +3869,10 @@ fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
                 .wispiness = pl.getOneFloat("wispiness", 1),
                 .frequency = pl.getOneFloat("frequency", 5),
             });
+            if (pl.firstUnused()) |unused| {
+                b.setError(unused.loc, "\"{s}\": unused parameter.", .{unused.name});
+                return error.InvalidScene;
+            }
         } else if (std.mem.eql(u8, pm.type_name, "uniformgrid")) {
             var nx = pl.getOneInt("nx", 1);
             var ny = pl.getOneInt("ny", 1);
@@ -5966,7 +5982,12 @@ fn finalizeBuilderIntoScene(
     buildAllTextures(b, &s) catch return LoadError.OutOfMemory;
     buildAllMaterials(b, &s) catch return LoadError.OutOfMemory;
     buildAllMedia(b, &s) catch |err| {
-        if (out_err) |oe| oe.setError(.{}, "failed to build participating media ({s})", .{@errorName(err)});
+        if (out_err) |oe| {
+            if (b.err.has_error)
+                oe.copyFrom(&b.err)
+            else
+                oe.setError(.{}, "failed to build participating media ({s})", .{@errorName(err)});
+        }
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
     buildCamera(b, &s) catch |err| {
@@ -6565,7 +6586,57 @@ test "cropwindow rounds at film precision and rejects empty pixel bounds" {
     }, &perr));
 }
 
-test "CloudMedium parsing keeps the camera link and ignores unrelated scale and Le" {
+test "CloudMedium rejects unused options at the parameter location" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, []const u8, u32 }{
+        .{ "\"float scale\" 2", "scale", 4 },
+        .{ "\"rgb Le\" [1 2 3]", "Le", 4 },
+        .{ "\"float Lescale\" 2", "Lescale", 4 },
+        .{ "\"float densityy\" 1", "densityy", 4 },
+        .{ "\"integer density\" 1 \"float density\" 0.5", "density", 4 },
+        .{ "\"vector3 p1\" [1 1 1]", "p1", 4 },
+        .{ "\"float sigma_a\" 0.5", "sigma_a", 4 },
+        .{ "\"texture sigma_s\" \"paint\"", "sigma_s", 4 },
+        .{ "\"rgb sigma_s\" [1 1 1] \"spectrum sigma_s\" [400 1 700 2]", "sigma_s", 4 },
+        .{ "\"float scale\" 2\n    \"rgb Le\" [1 1 1]", "Le", 5 },
+    };
+    for (cases) |c| {
+        var src_buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&src_buf, "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n" ++
+            "WorldBegin\nMakeNamedMedium \"sky\" \"string type\" \"cloud\"\n    {s}\n", .{c[0]});
+        var perr: ParseError = .{};
+        try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, src, "cloud-options.pbrt", .{ .quiet = true }, &perr));
+        try t.expect(perr.has_error);
+        try t.expectEqualStrings("cloud-options.pbrt", perr.filename());
+        try t.expectEqual(c[2], perr.line);
+        try t.expectEqual(5, perr.column);
+        var msg_buf: [96]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&msg_buf, "\"{s}\": unused parameter.", .{c[1]});
+        try t.expectEqualStrings(expected, perr.message());
+    }
+
+    // Unused Attribute defaults are allowed. Only a used declaration with
+    // the same type and name shadows a previous explicit parameter.
+    const src =
+        \\Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        \\WorldBegin
+        \\Attribute "medium" "float scale" 7 "float sigma_s" 3
+        \\MakeNamedMedium "sky" "string type" "cloud"
+        \\    "float g" 0.1 "float g" 0.5 "blackbody sigma_a" 3500
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(t.allocator, src, "cloud-attrs.pbrt", .{ .quiet = true }, &perr);
+    defer scene.deinit();
+    const swl = spec.SampledWavelengths{ .lambda = .{ 400, 500, 600, 700 } };
+    try t.expectEqual(1, scene.media.items.items.len);
+    const mp = scene.media.items.items[0].samplePoint(Vec3.splat(0.5), &swl);
+    var blackbody = media.SpecParam.blackbody(3500);
+    defer blackbody.deinit(t.allocator);
+    const sa = blackbody.sampleTabulated(&swl);
+    try t.expect(mp.g == 0.5 and mp.sigma_s[0] > 0 and mp.sigma_a[0] == mp.sigma_s[0] * sa[0]);
+}
+
+test "CloudMedium parsing keeps the camera link and medium transform" {
     const t = std.testing;
     const src =
         \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4

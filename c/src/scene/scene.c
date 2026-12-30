@@ -1453,7 +1453,11 @@ static void cb_make_named_medium(void *user, const char *name, const PbrtParamLi
 
     const char *type = pbrt_param_get_one_string(&merged, "type", "");
     i32 dens_id = -1, temp_id = -1;
-    if (c_streq(type, "nanovdb")) {
+    if (c_streq(type, "cloud")) {
+        // ReportUnused runs after the parser's filename storage is released.
+        for (u32 i = b->gs.attr_medium.count; i < merged.count; ++i)
+            merged.params[i].loc = builder_intern_loc(b, merged.params[i].loc);
+    } else if (c_streq(type, "nanovdb")) {
         const char *fn = pbrt_param_get_one_string(&merged, "filename", "");
         const char *gname = pbrt_param_get_one_string(&merged, "gridname", "density");
         const char *tname = pbrt_param_get_one_string(&merged, "temperaturename", "temperature");
@@ -3083,7 +3087,25 @@ static void build_all_materials(SceneBuilder *b, PbrtScene *s) {
  * 10. Phase 2: Build Participating Media
  * ============================================================================ */
 
-static void build_all_media(SceneBuilder *b, PbrtScene *s) {
+// CloudMedium requests a spectrum value. The generic extractor also
+// accepts scalar coefficients and looks up textures, which would mark
+// those parameters used and hide invalid declarations from ReportUnused.
+static PbrtSpecParam cloud_spectrum(const SceneBuilder *b, const PbrtParamList *pl,
+                                     const char *name, const RGBColorSpace *cs, PbrtFileLoc loc) {
+    for (u32 i = pl->count; i-- > 0;) {
+        PbrtParsedParam *p = &pl->params[i];
+        if (p->type != PBRT_PARAM_RGB && p->type != PBRT_PARAM_BLACKBODY &&
+            p->type != PBRT_PARAM_SPECTRUM) continue;
+        if (!c_streq(p->name, name)) continue;
+        PbrtParamList one = {.params = p, .count = 1};
+        PbrtSpecParam result;
+        if (extract_spec_param(b, &one, name, PBRT_RGB_SPEC_UNBOUNDED, cs, loc, &result, nullptr))
+            return result;
+    }
+    return pbrt_spec_param_const(1);
+}
+
+static bool build_all_media(SceneBuilder *b, PbrtScene *s) {
     for (i32 i = 0; i < b->n_meds; ++i) {
         const PendingMed *pm = &b->meds[i];
         const PbrtParamList *pl = &pm->params;
@@ -3130,11 +3152,8 @@ static void build_all_media(SceneBuilder *b, PbrtScene *s) {
             pbrt_medium_init_homogeneous(&med, sa, ss, scale, le, le_scale, g);
             ok = true;
         } else if (c_streq(pm->type_name, "cloud")) {
-            PbrtSpecParam sa, ss;
-            if (!extract_spec_param(b, pl, "sigma_a", PBRT_RGB_SPEC_UNBOUNDED, cs, pm->loc, &sa, nullptr))
-                sa = pbrt_spec_param_const(1);
-            if (!extract_spec_param(b, pl, "sigma_s", PBRT_RGB_SPEC_UNBOUNDED, cs, pm->loc, &ss, nullptr))
-                ss = pbrt_spec_param_const(1);
+            PbrtSpecParam sa = cloud_spectrum(b, pl, "sigma_a", cs, pm->loc);
+            PbrtSpecParam ss = cloud_spectrum(b, pl, "sigma_s", cs, pm->loc);
             Vec3f p0 = pbrt_param_get_one_point3(pl, "p0", vec3(0, 0, 0));
             Vec3f p1 = pbrt_param_get_one_point3(pl, "p1", vec3(1, 1, 1));
             /* CloudMedium has no separate extinction scale or emission. */
@@ -3143,6 +3162,12 @@ static void build_all_media(SceneBuilder *b, PbrtScene *s) {
                                    pbrt_param_get_one_float(pl, "density", 1),
                                    pbrt_param_get_one_float(pl, "wispiness", 1),
                                    pbrt_param_get_one_float(pl, "frequency", 5));
+            const PbrtParsedParam *unused;
+            if (pbrt_param_has_unused(pl, &unused)) {
+                builder_set_err(b, unused->loc, "\"%s\": unused parameter.", unused->name);
+                pbrt_medium_destroy(&med);
+                return false;
+            }
             ok = true;
         } else if (c_streq(pm->type_name, "uniformgrid")) {
             i32 nx = pbrt_param_get_one_int(pl, "nx", 1);
@@ -3245,6 +3270,7 @@ static void build_all_media(SceneBuilder *b, PbrtScene *s) {
             (void)simap_upsert(&b->named_med_map, pm->name, mid);
         }
     }
+    return true;
 }
 
 /* ============================================================================
@@ -4926,7 +4952,7 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
     transfer_light_images_to_scene(b, s);
     build_all_textures(b, s);
     build_all_materials(b, s);
-    build_all_media(b, s);
+    if (!build_all_media(b, s)) goto fail;
 
     if (!build_camera(b, s)) {
         builder_set_err(b, b->cam_loc, "failed to initialize camera");

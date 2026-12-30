@@ -376,7 +376,8 @@ bool pbrt_param_has_unused(const PbrtParamList *pl, const PbrtParsedParam **out_
         *out_first_unused = nullptr;
     if (!pl || !pl->params)
         return false;
-    for (u32 i = 0; i < pl->count; ++i) {
+    // Report in lookup order, as ParameterDictionary::ReportUnused does.
+    for (u32 i = pl->count; i-- > 0;) {
         const PbrtParsedParam *p = &pl->params[i];
         if (p->used || p->may_be_unused)
             continue;
@@ -384,7 +385,7 @@ bool pbrt_param_has_unused(const PbrtParamList *pl, const PbrtParsedParam **out_
         bool shadowed = false;
         for (u32 j = i + 1; j < pl->count; ++j) {
             const PbrtParsedParam *q = &pl->params[j];
-            if (q->used && q->type == p->type && c_streq(q->name, p->name)) {
+            if (q->used && !q->may_be_unused && q->type == p->type && c_streq(q->name, p->name)) {
                 shadowed = true;
                 break;
             }

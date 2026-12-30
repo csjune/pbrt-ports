@@ -427,14 +427,16 @@ pub const ParamList = struct {
         return ptr[0 .. p.values.float.len / 3];
     }
 
-    /// Returns the first unused parameter (ignoring parameters shadowed by a later used
-    /// declaration of the same type & name, matching pbrt-v4).
+    /// Report in lookup order. A later used declaration shadows only the same type and name.
     pub fn firstUnused(self: *const ParamList) ?*const ParsedParam {
-        for (self.params, 0..) |*p, idx| {
+        var idx = self.params.len;
+        while (idx > 0) {
+            idx -= 1;
+            const p = &self.params[idx];
             if (p.used or p.may_be_unused) continue;
             var shadowed = false;
             for (self.params[idx + 1 ..]) |*q| {
-                if (q.used and q.param_type == p.param_type and std.mem.eql(u8, q.name, p.name)) {
+                if (q.used and !q.may_be_unused and q.param_type == p.param_type and std.mem.eql(u8, q.name, p.name)) {
                     shadowed = true;
                     break;
                 }

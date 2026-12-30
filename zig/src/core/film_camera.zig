@@ -846,8 +846,8 @@ pub const CameraTransform = struct {
             .world => Transform.identity(),
         };
         const render_from_world = world_from_render.invert();
-        const rfc0 = Transform.compose(render_from_world, world_from_camera.start_xf);
-        const rfc1 = Transform.compose(render_from_world, world_from_camera.end_xf);
+        const rfc0 = xf.sceneCompose(render_from_world, world_from_camera.start_xf);
+        const rfc1 = xf.sceneCompose(render_from_world, world_from_camera.end_xf);
         return .{
             .render_from_camera = AnimatedTransform.make(rfc0, world_from_camera.start_time, rfc1, world_from_camera.end_time),
             .world_from_render = world_from_render,
@@ -4110,6 +4110,56 @@ test "perspective half-angle rounding matches v4 camera scale (#264)" {
         const ray = p.applyInvVec(.{ .x = 1, .y = -1, .z = 0 });
         try std.testing.expectEqual(@as(f32, @bitCast(ray_bits)), ray.x);
         try std.testing.expectEqual(-ray.x, ray.y);
+    }
+}
+
+test "Extreme affine camera transforms retain tiny rows during inversion" {
+    const t = std.testing;
+    const large = m.cfLdexp(1.0, if (types.float_as_double) 700 else 100);
+    const small = 1.0 / large;
+    const a = Mat4{ .m = .{
+        .{ large, large, 0, large },
+        .{ small, -small, 0, small },
+        .{ 0, 0, large, 2 },
+        .{ 0, 0, 0, 1 },
+    } };
+    const inv = a.inverse() orelse return error.TestUnexpectedResult;
+    try t.expectEqual(small / 2, inv.m[0][0]);
+    try t.expectEqual(large / 2, inv.m[0][1]);
+    try t.expectEqual(small / 2, inv.m[1][0]);
+    try t.expectEqual(-large / 2, inv.m[1][1]);
+    try t.expectEqual(@as(Float, -1), inv.m[0][3]);
+    try t.expectEqual(@as(Float, 0), inv.m[1][3]);
+    try t.expectEqual(-2 * small, inv.m[2][3]);
+    for ([_]Float{ small, large }) |scale| {
+        var diagonal = Transform.scale(scale, scale, scale).m;
+        const inverse = diagonal.inverse() orelse return error.TestUnexpectedResult;
+        try t.expectEqual(1 / scale, inverse.m[0][0]);
+        try t.expectEqual(1 / scale, inverse.m[2][2]);
+        diagonal.m[1][1] = 0;
+        try t.expect(diagonal.inverse() == null);
+    }
+}
+
+test "Moving LookAt trajectory matches CPU v4 in all three render spaces" {
+    const t = std.testing;
+    const start = Transform.lookAt(Vec3.init(0, 1.6, -5), Vec3.init(0, 0.95, 0.5), Vec3.init(0, 1, 0)).invert();
+    const end = Transform.lookAt(Vec3.init(-1, 2.1, -4.3), Vec3.init(0.1, 0.95, 0.6), Vec3.init(0, 1, 0)).invert();
+    const world = AnimatedTransform.make(start, 1, end, 3);
+    const expected = if (types.float_as_double) [3][2]Float{
+        .{ 0.10807253116945663, 4.8934050418925365e-17 },
+        .{ 0.10807253116945663, -0.009933577963054963 },
+        .{ 0.08123823374049227, 0.41867422907585006 },
+    } else [3][2]Float{
+        .{ 0.10807252675294876, 1.770547042312387e-10 },
+        .{ 0.10807252675294876, -0.009933593682944775 },
+        .{ 0.08123824000358582, 0.41867417097091675 },
+    };
+    for ([_]RenderingCoordinateSystem{ .camera_world, .world, .camera }, 0..) |mode, i| {
+        const camera = CameraTransform.init(world, mode);
+        const sample = camera.render_from_camera.interpolate(if (i == 2) 2.75 else 2.0);
+        try t.expectEqual(expected[i][0], sample.m.m[0][2]);
+        try t.expectEqual(expected[i][1], sample.m_inv.m[0][3]);
     }
 }
 

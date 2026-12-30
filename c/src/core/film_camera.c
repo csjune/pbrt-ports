@@ -52,37 +52,33 @@ Float pbrt_quat_dot(PbrtQuaternion a, PbrtQuaternion b) {
 PbrtQuaternion pbrt_quat_norm(PbrtQuaternion q) {
     Float l = cf_sqrt(pbrt_quat_dot(q, q));
     if (l <= PBRT_F(0.0)) return pbrt_quat_identity();
-    Float inv = PBRT_F(1.0) / l;
-    return (PbrtQuaternion){ v3_scale(q.v, inv), q.w * inv };
+    return (PbrtQuaternion){ v3_div(q.v, l), q.w / l };
+}
+
+static Float sin_x_over_x(Float x) {
+    return PBRT_F(1.0) - x * x == PBRT_F(1.0) ? PBRT_F(1.0) : cf_sin(x) / x;
+}
+
+static PbrtQuaternion slerp_part(PbrtQuaternion q, Float t, Float theta, Float denominator) {
+    Float factor = sin_x_over_x(t * theta);
+    return (PbrtQuaternion){
+        v3_div(v3_scale(v3_scale(q.v, t), factor), denominator),
+        q.w * t * factor / denominator
+    };
 }
 
 PbrtQuaternion pbrt_quat_slerp(Float t, PbrtQuaternion q1, PbrtQuaternion q2) {
-    Float cos_theta = pbrt_quat_dot(q1, q2);
-    if (cos_theta < PBRT_F(0.0)) {
+    if (pbrt_quat_dot(q1, q2) < PBRT_F(0.0)) {
         q2.v = v3_neg(q2.v);
         q2.w = -q2.w;
-        cos_theta = -cos_theta;
     }
-    if (cos_theta > PBRT_F(0.9995)) {
-        PbrtQuaternion q = {
-            v3_add(v3_scale(q1.v, PBRT_F(1.0) - t), v3_scale(q2.v, t)),
-            (PBRT_F(1.0) - t) * q1.w + t * q2.w
-        };
-        return pbrt_quat_norm(q);
-    }
-    Float theta = cf_safe_acos(cos_theta);
-    Float thetap = theta * t;
-    PbrtQuaternion qperp = {
-        v3_sub(q2.v, v3_scale(q1.v, cos_theta)),
-        q2.w - q1.w * cos_theta
-    };
-    qperp = pbrt_quat_norm(qperp);
-    Float s, c;
-    cf_sincos(thetap, &s, &c);
-    return (PbrtQuaternion){
-        v3_add(v3_scale(q1.v, c), v3_scale(qperp.v, s)),
-        q1.w * c + qperp.w * s
-    };
+    /* Use the chord length even for very small camera rotations. */
+    PbrtQuaternion chord = { v3_sub(q2.v, q1.v), q2.w - q1.w };
+    Float theta = PBRT_F(2.0) * cf_safe_asin(cf_sqrt(pbrt_quat_dot(chord, chord)) / PBRT_F(2.0));
+    Float denominator = sin_x_over_x(theta);
+    PbrtQuaternion a = slerp_part(q1, PBRT_F(1.0) - t, theta, denominator);
+    PbrtQuaternion b = slerp_part(q2, t, theta, denominator);
+    return (PbrtQuaternion){ v3_add(a.v, b.v), a.w + b.w };
 }
 
 PbrtQuaternion pbrt_quat_from_transform(const Transform *xf) {
@@ -112,11 +108,10 @@ PbrtQuaternion pbrt_quat_from_transform(const Transform *xf) {
         q[k] = (m->m[k][i] + m->m[i][k]) * s;
         quat.v = vec3(q[0], q[1], q[2]);
     }
-    return pbrt_quat_norm(quat);
+    return quat;
 }
 
 Transform pbrt_transform_from_quat(PbrtQuaternion q) {
-    q = pbrt_quat_norm(q);
     Float xx = q.v.x * q.v.x, yy = q.v.y * q.v.y, zz = q.v.z * q.v.z;
     Float xy = q.v.x * q.v.y, xz = q.v.x * q.v.z, yz = q.v.y * q.v.z;
     Float wx = q.w * q.v.x,   wy = q.w * q.v.y,   wz = q.w * q.v.z;
@@ -176,7 +171,7 @@ void pbrt_transform_decompose(const Transform *xf, Vec3f *T, Mat4 *R, Mat4 *S) {
 
     Mat4 Rinv;
     if (!mat4_inverse(*R, &Rinv)) Rinv = mat4_identity();
-    *S = mat4_mul(Rinv, M);
+    *S = scene_matrix_product(Rinv, M);
 }
 
 Transform pbrt_transform_rotate_from_to(Vec3f from, Vec3f to) {
@@ -256,15 +251,15 @@ Transform pbrt_anim_xf_interpolate(const PbrtAnimatedTransform *at, Float time) 
     Vec3f trans = v3_lerp(dt, at->T[0], at->T[1]);
     PbrtQuaternion rot = pbrt_quat_slerp(dt, at->R[0], at->R[1]);
 
-    Mat4 scale_m;
-    for (i32 i = 0; i < 4; ++i)
-        for (i32 j = 0; j < 4; ++j)
+    Mat4 scale_m = mat4_identity();
+    for (i32 i = 0; i < 3; ++i)
+        for (i32 j = 0; j < 3; ++j)
             scale_m.m[i][j] = cf_lerp(dt, at->S[0].m[i][j], at->S[1].m[i][j]);
 
     Transform Txf = xf_translate(trans);
     Transform Rxf = pbrt_transform_from_quat(rot);
     Transform Sxf = xf_from_mat4(scale_m);
-    return xf_compose(Txf, xf_compose(Rxf, Sxf));
+    return scene_compose(scene_compose(Txf, Rxf), Sxf);
 }
 
 Vec3f pbrt_anim_xf_point(const PbrtAnimatedTransform *at, Vec3f p, Float time) {

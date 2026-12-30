@@ -13,6 +13,21 @@ const Ray = vm.Ray;
 const RayDiff = vm.RayDiff;
 const SurfaceInteraction = vm.SurfaceInteraction;
 
+// v4 accumulates each scene matrix product with FMA in column order.
+// The rounded matrix determines both the vertices and the next CTM.
+pub fn sceneMatrixProduct(a: Mat4, b: Mat4) Mat4 {
+    var result: Mat4 = std.mem.zeroes(Mat4);
+    for (0..4) |i| for (0..4) |k| {
+        for (0..4) |j|
+            result.m[i][j] = m.cfFma(a.m[i][k], b.m[k][j], result.m[i][j]);
+    };
+    return result;
+}
+
+pub fn sceneCompose(a: Transform, b: Transform) Transform {
+    return Transform.fromPair(sceneMatrixProduct(a.m, b.m), sceneMatrixProduct(b.m_inv, a.m_inv));
+}
+
 pub const Transform = struct {
     m: Mat4 = Mat4.identity(),
     m_inv: Mat4 = Mat4.identity(),
@@ -435,30 +450,27 @@ pub const Quaternion = struct {
         return .{ .v = q.v.div(l), .w = q.w / l };
     }
 
-    pub fn slerp(t: Float, q1: Quaternion, q2_in: Quaternion) Quaternion {
-        var q2 = q2_in;
-        var cos_theta = dot(q1, q2);
-        if (cos_theta < 0.0) {
-            q2 = .{ .v = q2.v.neg(), .w = -q2.w };
-            cos_theta = -cos_theta;
-        }
-        if (cos_theta > 0.9995) {
-            return norm(.{
-                .v = Vec3.lerp(t, q1.v, q2.v),
-                .w = types.flerp(t, q1.w, q2.w),
-            });
-        }
-        const theta = m.cfSafeAcos(cos_theta);
-        const thetap = theta * t;
-        const qperp = norm(.{
-            .v = q2.v.sub(q1.v.scale(cos_theta)),
-            .w = q2.w - q1.w * cos_theta,
-        });
-        const sc = m.cfSincos(thetap);
+    fn sinXOverX(x: Float) Float {
+        return if (1.0 - x * x == 1.0) 1.0 else m.cfSin(x) / x;
+    }
+
+    fn slerpPart(q: Quaternion, t: Float, theta: Float, denominator: Float) Quaternion {
+        const factor = sinXOverX(t * theta);
         return .{
-            .v = q1.v.scale(sc.c).add(qperp.v.scale(sc.s)),
-            .w = q1.w * sc.c + qperp.w * sc.s,
+            .v = q.v.scale(t).scale(factor).div(denominator),
+            .w = q.w * t * factor / denominator,
         };
+    }
+
+    pub fn slerp(t: Float, q1: Quaternion, q2_in: Quaternion) Quaternion {
+        const q2 = if (dot(q1, q2_in) < 0.0) Quaternion{ .v = q2_in.v.neg(), .w = -q2_in.w } else q2_in;
+        // Use the chord length even for very small camera rotations.
+        const chord = Quaternion{ .v = q2.v.sub(q1.v), .w = q2.w - q1.w };
+        const theta = 2.0 * m.cfSafeAsin(m.cfSqrt(dot(chord, chord)) / 2.0);
+        const denominator = sinXOverX(theta);
+        const a = slerpPart(q1, 1.0 - t, theta, denominator);
+        const b = slerpPart(q2, t, theta, denominator);
+        return .{ .v = a.v.add(b.v), .w = a.w + b.w };
     }
 
     pub fn fromMat4(mat: *const Mat4) Quaternion {
@@ -544,7 +556,7 @@ pub fn decomposeTransform(xf: *const Transform) struct { T: Vec3, R: Mat4, S: Ma
         if (norm_diff <= 0.0001) break;
     }
     const R_inv = R.inverse() orelse Mat4.identity();
-    const S = Mat4.mul(R_inv, M);
+    const S = sceneMatrixProduct(R_inv, M);
     return .{ .T = T, .R = R, .S = S };
 }
 
@@ -604,7 +616,7 @@ pub const AnimatedTransform = struct {
         for (0..3) |i| for (0..3) |j| {
             scl.m[i][j] = types.flerp(dt, at.S[0].m[i][j], at.S[1].m[i][j]);
         };
-        return Transform.compose(Transform.translate(trans), Transform.compose(rot.toTransform(), Transform.fromMat4(scl)));
+        return sceneCompose(sceneCompose(Transform.translate(trans), rot.toTransform()), Transform.fromMat4(scl));
     }
 
     pub inline fn applyPoint(at: *const AnimatedTransform, p: Vec3, time: Float) Vec3 {

@@ -1025,7 +1025,65 @@ PBRT_INLINE Float mat4_det3x3(Mat4 a) {
 
 /* Compensated Laplace expansion from pbrt-v4 (via Google Ion, Apache-2.0).
  * The signs and order of the six products in the determinant matter. */
+/* A small entry in a column with a very large peak may be essential
+ * for its own row. Combine the two exponents before scaling each entry. */
+PBRT_INLINE bool mat4_needs_balance(Mat4 a) {
+    if (a.m[3][0] != 0 || a.m[3][1] != 0 || a.m[3][2] != 0 || a.m[3][3] != 1)
+        return false;
+    for (i32 i = 0; i < 3; ++i) {
+        Float row = 0, col = 0;
+        for (i32 j = 0; j < 3; ++j) {
+            row = cf_max(row, cf_fabs(a.m[i][j]));
+            col = cf_max(col, cf_fabs(a.m[j][i]));
+        }
+        if (pbrt_geometry_scale(row) != 1 || pbrt_geometry_scale(col) != 1)
+            return true;
+    }
+    return false;
+}
+
+static bool mat4_inverse_balanced(Mat4 a, Mat4 *out) {
+    i32 row[3], col[3], exp[3][3];
+    for (i32 j = 0; j < 3; ++j) {
+        col[j] = -8192;
+        for (i32 i = 0; i < 3; ++i) {
+            Float x = a.m[i][j];
+            if (!cf_isfinite(x)) return false;
+            exp[i][j] = pbrt_binary_exponent(x) - 1;
+            if (x != 0 && exp[i][j] > col[j]) col[j] = exp[i][j];
+        }
+        if (col[j] == -8192) return false;
+    }
+
+    Mat3 linear;
+    for (i32 i = 0; i < 3; ++i) {
+        row[i] = -8192;
+        for (i32 j = 0; j < 3; ++j)
+            if (a.m[i][j] != 0 && exp[i][j] - col[j] > row[i])
+                row[i] = exp[i][j] - col[j];
+        if (row[i] == -8192) return false;
+        for (i32 j = 0; j < 3; ++j)
+            linear.m[i][j] = cf_ldexp(a.m[i][j], -row[i] - col[j]);
+    }
+
+    Mat3 inverse;
+    if (!mat3_inverse(linear, &inverse)) return false;
+    Mat4 result = mat4_identity();
+    for (i32 i = 0; i < 3; ++i) {
+        for (i32 j = 0; j < 3; ++j) {
+            result.m[i][j] = cf_ldexp(inverse.m[i][j], -col[i] - row[j]);
+            if (!cf_isfinite(result.m[i][j])) return false;
+        }
+        result.m[i][3] = -pbrt_dot3(result.m[i][0], a.m[0][3], result.m[i][1], a.m[1][3],
+                                     result.m[i][2], a.m[2][3]);
+        if (!cf_isfinite(result.m[i][3])) return false;
+    }
+    *out = result;
+    return true;
+}
+
 PBRT_INLINE bool mat4_inverse(Mat4 a, Mat4 *out) {
+    if (mat4_needs_balance(a)) return mat4_inverse_balanced(a, out);
     const Float (*m)[4] = a.m;
     Float s0 = pbrt_diff_of_products(m[0][0], m[1][1], m[1][0], m[0][1]);
     Float s1 = pbrt_diff_of_products(m[0][0], m[1][2], m[1][0], m[0][2]);

@@ -943,9 +943,9 @@ fn xfFromPbrtM16(tr: *const [16]Float) Transform {
 test "Camera matrix inverts before transposing as in v4" {
     const xf = xfFromPbrtM16(&.{
         -0.999887, 0.00390257, 0.0145262, 0,
-        0, 0.965755, -0.259457, 0,
-        0.0150413, 0.259428, 0.965645, 0,
-        0.146624, -9.36998, 28.765, 1,
+        0,         0.965755,   -0.259457, 0,
+        0.0150413, 0.259428,   0.965645,  0,
+        0.146624,  -9.36998,   28.765,    1,
     });
     const x = -xf.m_inv.m[0][3];
     if (types.float_as_double) {
@@ -955,20 +955,8 @@ test "Camera matrix inverts before transposing as in v4" {
     }
 }
 
-// v4 accumulates each scene matrix product with FMA in column order.
-// The rounded matrix determines both the vertices and the next CTM.
-fn sceneMatrixProduct(a: Mat4, b: Mat4) Mat4 {
-    var result: Mat4 = std.mem.zeroes(Mat4);
-    for (0..4) |i| for (0..4) |k| {
-        for (0..4) |j|
-            result.m[i][j] = m.cfFma(a.m[i][k], b.m[k][j], result.m[i][j]);
-    };
-    return result;
-}
-
-fn sceneCompose(a: Transform, b: Transform) Transform {
-    return Transform.fromPair(sceneMatrixProduct(a.m, b.m), sceneMatrixProduct(b.m_inv, a.m_inv));
-}
+const sceneMatrixProduct = xform.sceneMatrixProduct;
+const sceneCompose = xform.sceneCompose;
 
 test "Concatenating a shear accumulates camera translations in v4 order" {
     const shift = Transform.translate(Vec3.init(-0.2, -0.5, 0.6));

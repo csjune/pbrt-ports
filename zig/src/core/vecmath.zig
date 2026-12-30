@@ -1162,7 +1162,61 @@ pub const Mat4 = extern struct {
         const minor2 = diffOfProducts(a.m[1][0], a.m[2][1], a.m[1][1], a.m[2][0]);
         return m.cfFma(a.m[0][2], minor2, diffOfProducts(a.m[0][0], minor0, a.m[0][1], minor1));
     }
+    // A small entry in a column with a very large peak may be essential
+    // for its own row. Combine both exponents before scaling each entry.
+    fn needsBalance(a: Mat4) bool {
+        if (a.m[3][0] != 0 or a.m[3][1] != 0 or a.m[3][2] != 0 or a.m[3][3] != 1)
+            return false;
+        for (0..3) |i| {
+            var row: Float = 0;
+            var col: Float = 0;
+            for (0..3) |j| {
+                row = @max(row, @abs(a.m[i][j]));
+                col = @max(col, @abs(a.m[j][i]));
+            }
+            if (geometryScale(row) != 1 or geometryScale(col) != 1) return true;
+        }
+        return false;
+    }
+
+    fn inverseBalanced(a: Mat4) ?Mat4 {
+        var row: [3]i32 = undefined;
+        var col: [3]i32 = undefined;
+        var exp: [3][3]i32 = undefined;
+        for (0..3) |j| {
+            col[j] = -8192;
+            for (0..3) |i| {
+                const x = a.m[i][j];
+                if (!m.cfIsfinite(x)) return null;
+                exp[i][j] = std.math.frexp(x).exponent - 1;
+                if (x != 0) col[j] = @max(col[j], exp[i][j]);
+            }
+            if (col[j] == -8192) return null;
+        }
+        var linear: Mat3 = undefined;
+        for (0..3) |i| {
+            row[i] = -8192;
+            for (0..3) |j| {
+                if (a.m[i][j] != 0) row[i] = @max(row[i], exp[i][j] - col[j]);
+            }
+            if (row[i] == -8192) return null;
+            for (0..3) |j| linear.m[i][j] = m.cfLdexp(a.m[i][j], -row[i] - col[j]);
+        }
+        const inv = linear.inverse() orelse return null;
+        var result = Mat4.identity();
+        for (0..3) |i| {
+            for (0..3) |j| {
+                result.m[i][j] = m.cfLdexp(inv.m[i][j], -col[i] - row[j]);
+                if (!m.cfIsfinite(result.m[i][j])) return null;
+            }
+            result.m[i][3] = -dot3(result.m[i][0], a.m[0][3], result.m[i][1], a.m[1][3], result.m[i][2], a.m[2][3]);
+            if (!m.cfIsfinite(result.m[i][3])) return null;
+        }
+        return result;
+    }
+
     pub inline fn inverse(a: Mat4) ?Mat4 {
+        if (a.needsBalance()) return a.inverseBalanced();
         const s0 = diffOfProducts(a.m[0][0], a.m[1][1], a.m[1][0], a.m[0][1]);
         const s1 = diffOfProducts(a.m[0][0], a.m[1][2], a.m[1][0], a.m[0][2]);
         const s2 = diffOfProducts(a.m[0][0], a.m[1][3], a.m[1][0], a.m[0][3]);

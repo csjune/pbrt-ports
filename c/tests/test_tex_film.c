@@ -526,6 +526,57 @@ static void test_bump_and_normal_map(void) {
  * 4. AnimatedTransform Tests
  * ============================================================================ */
 
+/* Direct CPU v4 samples of the moving LookAt pair in the camera parity scenes. */
+static void test_camera_trajectory(void) {
+    Transform start = xf_invert(xf_look_at(vec3(0, PBRT_F(1.6), -5),
+                                          vec3(0, PBRT_F(0.95), PBRT_F(0.5)), vec3(0, 1, 0)));
+    Transform end = xf_invert(xf_look_at(vec3(-1, PBRT_F(2.1), PBRT_F(-4.3)),
+                                        vec3(PBRT_F(0.1), PBRT_F(0.95), PBRT_F(0.6)), vec3(0, 1, 0)));
+    PbrtAnimatedTransform world = pbrt_anim_xf_make(start, 1, end, 3);
+    Transform mid = pbrt_anim_xf_interpolate(&world, 2);
+    Transform frames[] = { xf_translate(xf_point(&mid, vec3(0, 0, 0))), xf_identity(), mid };
+    const Float expected[3][2] = {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        { 0.10807253116945663, 4.8934050418925365e-17 },
+        { 0.10807253116945663, -0.009933577963054963 },
+        { 0.08123823374049227, 0.41867422907585006 },
+#else
+        { PBRT_F(0.10807252675294876), PBRT_F(1.770547042312387e-10) },
+        { PBRT_F(0.10807252675294876), PBRT_F(-0.009933593682944775) },
+        { PBRT_F(0.08123824000358582), PBRT_F(0.41867417097091675) },
+#endif
+    };
+    for (int i = 0; i < 3; ++i) {
+        Transform inv = xf_invert(frames[i]);
+        PbrtAnimatedTransform camera = pbrt_anim_xf_make(scene_compose(inv, start), 1,
+                                                         scene_compose(inv, end), 3);
+        Transform xf = pbrt_anim_xf_interpolate(&camera, i == 2 ? PBRT_F(2.75) : PBRT_F(2.0));
+        EXPECT_TRUE(xf.m.m[0][2] == expected[i][0]);
+        EXPECT_TRUE(xf.m_inv.m[0][3] == expected[i][1]);
+    }
+}
+
+static void test_extreme_camera_transform(void) {
+    const Float large = cf_ldexp(PBRT_F(1.0), sizeof(Float) == 4 ? 100 : 700);
+    const Float small = PBRT_F(1.0) / large;
+    /* Scaling the columns first would round the entire second row to zero. */
+    Mat4 a = {{{ large, large, 0, large }, { small, -small, 0, small },
+               { 0, 0, large, 2 }, { 0, 0, 0, 1 }}};
+    Mat4 inv;
+    EXPECT_TRUE(mat4_inverse(a, &inv));
+    EXPECT_TRUE(inv.m[0][0] == small / 2 && inv.m[0][1] == large / 2);
+    EXPECT_TRUE(inv.m[1][0] == small / 2 && inv.m[1][1] == -large / 2);
+    EXPECT_TRUE(inv.m[0][3] == -1 && inv.m[1][3] == 0 && inv.m[2][3] == -2 * small);
+    for (int i = 0; i < 2; ++i) {
+        Float scale = i ? large : small;
+        Mat4 diagonal = xf_scale(scale, scale, scale).m;
+        EXPECT_TRUE(mat4_inverse(diagonal, &diagonal));
+        EXPECT_TRUE(diagonal.m[0][0] == 1 / scale && diagonal.m[2][2] == 1 / scale);
+        diagonal.m[1][1] = 0;
+        EXPECT_TRUE(!mat4_inverse(diagonal, &inv));
+    }
+}
+
 static void test_animated_transform(void) {
     Transform xf0 = xf_translate(vec3(PBRT_F(1.0), PBRT_F(2.0), PBRT_F(3.0)));
     PbrtAnimatedTransform st = pbrt_anim_xf_make(xf0, PBRT_F(0.0), xf0, PBRT_F(1.0));
@@ -1922,6 +1973,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_mapping_derivatives);
     TEST_RUN(procedural_and_real_textures);
     TEST_RUN(bump_and_normal_map);
+    TEST_RUN(camera_trajectory);
+    TEST_RUN(extreme_camera_transform);
     TEST_RUN(animated_transform);
     TEST_RUN(filters_and_sampler);
     TEST_RUN(film_double_accumulators);

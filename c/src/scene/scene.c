@@ -985,22 +985,6 @@ static i32 cache_reg_bsdf(SceneBuilder *b, const char *raw_path, PbrtFileLoc loc
  * 5. Graphics State Stack & Phase 1 Parser Callbacks
  * ============================================================================ */
 
-/* v4's Transform composition accumulates the four columns with FMA,
- * from left to right. Keep this order for scene and instance transforms:
- * the rounded matrix determines both the vertices and the next CTM. */
-static Mat4 scene_matrix_product(Mat4 a, Mat4 b) {
-    Mat4 result = {};
-    for (i32 i = 0; i < 4; ++i)
-        for (i32 k = 0; k < 4; ++k)
-            for (i32 j = 0; j < 4; ++j)
-                result.m[i][j] = cf_fma(a.m[i][k], b.m[k][j], result.m[i][j]);
-    return result;
-}
-
-static Transform scene_compose(Transform a, Transform b) {
-    return xf_from_pair(scene_matrix_product(a.m, b.m), scene_matrix_product(b.m_inv, a.m_inv));
-}
-
 static void gs_apply_xform(GraphicsState *gs, Transform t, bool replace) {
     if (gs->active_xform_bits & 1u)
         gs->ctm[0] = replace ? t : scene_compose(gs->ctm[0], t);

@@ -727,6 +727,30 @@ fn test_sw_normalization() {
     c_end()
 }
 
+// CPU TabulatedBSSRDF with sigma_a = .46875 and sigma_s = .78125. The two
+// stencils round differently and a vector dot for ni changes the final bit.
+fn test_bssrdf_oblique_exit() {
+    c_begin(mem.literal("core/bssrdf_oblique_exit"))
+    let tbl = bssrdf.bssrdf_table_get_or_create(0.0, 1.5)
+    c_check(tbl != 0)
+    if tbl != 0 {
+        let ns = linalg_shims.vec3_make(0.36, 0.48, 0.8)
+        let ni = linalg_shims.vec3_make(0.8, 0.48, -0.36)
+        let base = linalg_shims.frame_from_unit_z(ns)
+        let diff = linalg_shims.vec3_make(0.09375, -0.375, -0.34375)
+        let st = rec.F32x4 { x: 1.25, y: 1.25, z: 1.25, w: 1.25 }
+        let rho = rec.F32x4 { x: 0.625, y: 0.625, z: 0.625, w: 0.625 }
+        let pdfp = mem.stack(32, 32)
+        let sp = bssrdf.tabulated_bssrdf_eval_sp(tbl, st, rho, base, diff, ni, pdfp)
+        let pdf = codec.read_f32x4(pdfp)
+        let radial = bssrdf.tabulated_bssrdf_pdf_sr(tbl, st, rho, 0.09375)
+        c_check(sp.x == mem.f32_from_bits(0x3c4db21e))
+        c_check(pdf.x == mem.f32_from_bits(0x3df529fc))
+        c_check(radial.x == mem.f32_from_bits(0x403e9691))
+    }
+    c_end()
+}
+
 // v4 CPU WeightedReservoirSampler with 300 equally weighted candidates.
 // Re-trace through the BVH so an early exit or skipped candidate also fails.
 // 0.999 is strictly inside the binary32 quantile in a double build.
@@ -2609,7 +2633,6 @@ fn test_measured_brdf() {
     c_end()
 }
 
-
 fn uv_reference(a: f32, b: f32, c: f32) -> f32 {
     let p: f32 = a * -2.0 as f32
     let q: f32 = b * 1.125 as f32
@@ -4002,6 +4025,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_bssrdf_oblique_exit()
     test_bssrdf_probe_limit()
     test_bssrdf_reservoir()
     test_mbvh8_stack_growth()

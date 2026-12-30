@@ -135,7 +135,8 @@ declare float @pbrt_vec3_len(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_reflect(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Frame @pbrt_shading_frame(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
-declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f)
 declare float @pbrt_cosine_hemisphere_pdf(float)
@@ -1689,8 +1690,9 @@ done:
   ret float %cl
 }
 
-; Evaluate single-wavelength TabulatedBSSRDF::Sr(r) given precomputed rho spline offset & weights
-define internal float @bss_eval_sr_one(ptr readonly captures(none) %tbl, i32 %rho_off, ptr readonly captures(none) %rho_w, float %sigma_t_i, float %r) nounwind memory(argmem: read) {
+; Both stencils accumulate all 16 taps in order. Sr combines the two
+; weights first, PDF_Sr multiplies the table entry by the rho weight first.
+define internal float @bss_eval_sr_one(ptr readonly captures(none) %tbl, i32 %rho_off, ptr readonly captures(none) %rho_w, float %sigma_t_i, float %r, i1 %pdf) nounwind memory(argmem: read) {
 entry:
   %rad_off_a = alloca i32, align 4
   %rad_w = alloca [4 x float], align 16
@@ -1721,7 +1723,7 @@ k_prep:
   br label %k_loop
 k_loop:
   %k = phi i32 [ 0, %k_prep ], [ %k1, %k_next ]
-  %row_acc = phi float [ 0.0, %k_prep ], [ %row_acc_n, %k_next ]
+  %row_acc = phi float [ %sr_j, %k_prep ], [ %row_acc_n, %k_next ]
   %k64 = sext i32 %k to i64
   %pkw = getelementptr inbounds [4 x float], ptr %rad_w, i64 0, i64 %k64
   %kw = load float, ptr %pkw, align 4
@@ -1732,20 +1734,20 @@ k_ld:
   %ci64 = sext i32 %ci to i64
   %pp = getelementptr inbounds float, ptr %row_ptr, i64 %ci64
   %pv = load float, ptr %pp, align 4
-  %ra1.mul = fmul float %pv, %kw
+  %weight = fmul float %rwj, %kw
+  %weighted = fmul float %pv, %rwj
+  %a = select i1 %pdf, float %weighted, float %weight
+  %b = select i1 %pdf, float %kw, float %pv
+  %ra1.mul = fmul float %a, %b
   %ra1 = fadd float %row_acc, %ra1.mul
   br label %k_next
 k_next:
   %row_acc_n = phi float [ %row_acc, %k_loop ], [ %ra1, %k_ld ]
   %k1 = add nuw nsw i32 %k, 1
   %kmore = icmp slt i32 %k1, 4
-  br i1 %kmore, label %k_loop, label %j_add
-j_add:
-  %sr_ja.mul = fmul float %rwj, %row_acc_n
-  %sr_ja = fadd float %sr_j, %sr_ja.mul
-  br label %j_next
+  br i1 %kmore, label %k_loop, label %j_next
 j_next:
-  %sr_j_n = phi float [ %sr_j, %j_loop ], [ %sr_ja, %j_add ]
+  %sr_j_n = phi float [ %sr_j, %j_loop ], [ %row_acc_n, %k_next ]
   %j1 = add nuw nsw i32 %j, 1
   %jmore = icmp slt i32 %j1, 4
   br i1 %jmore, label %j_loop, label %scale_sr
@@ -1785,7 +1787,7 @@ loop:
   br i1 %rho_g, label %eval_c, label %next
 eval_c:
   %rho_off = load i32, ptr %rho_off_a, align 4
-  %sr_i = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_i, float %r)
+  %sr_i = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_i, float %r, i1 false)
   %acc1 = insertelement <4 x float> %acc, float %sr_i, i32 %i
   br label %next
 next:
@@ -1845,7 +1847,7 @@ re_done:
   %re_pos = fcmp ogt float %re_n, 0.0
   br i1 %re_pos, label %eval_p, label %next
 eval_p:
-  %sr_i = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_i, float %r)
+  %sr_i = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_i, float %r, i1 true)
   %pdf_i = fdiv float %sr_i, %re_n
   %acc1 = insertelement <4 x float> %acc, float %pdf_i, i32 %i
   br label %next
@@ -2577,14 +2579,138 @@ entry:
   ret i32 %ok
 }
 
+; Evaluate Sp and PDF_Sp together so the four rho stencils can be shared.
+; Project displacement with vector dots and the exit normal with normal dots.
+define dso_local <4 x float> @pbrt_tabulated_bssrdf_eval_sp(ptr readonly captures(none) %tbl, <4 x float> %st_vec, <4 x float> %rho_vec, %struct.Frame %base, %struct.Vec3f %diff, %struct.Vec3f %ni, ptr writeonly captures(none) %out_pdf) nounwind {
+eval_sp:
+  %rho_off_a = alloca i32, align 4
+  %rho_w = alloca [4 x float], align 16
+  %dist = call float @pbrt_vec3_len(%struct.Vec3f %diff)
+  %d_loc = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %base, %struct.Vec3f %diff)
+  %dlx = extractvalue %struct.Vec3f %d_loc, 0
+  %dly = extractvalue %struct.Vec3f %d_loc, 1
+  %dlz = extractvalue %struct.Vec3f %d_loc, 2
+  %vx = extractvalue %struct.Frame %base, 0
+  %nlx = call float @pbrt_dot_normal(%struct.Vec3f %vx, %struct.Vec3f %ni)
+  %vy = extractvalue %struct.Frame %base, 1
+  %nly = call float @pbrt_dot_normal(%struct.Vec3f %vy, %struct.Vec3f %ni)
+  %vz = extractvalue %struct.Frame %base, 2
+  %nlz = call float @pbrt_dot_normal(%struct.Vec3f %vz, %struct.Vec3f %ni)
+
+  %dlx2 = fmul float %dlx, %dlx
+  %dly2 = fmul float %dly, %dly
+  %dlz2 = fmul float %dlz, %dlz
+  %rp0_2 = fadd float %dly2, %dlz2
+  %rp1_2 = fadd float %dlz2, %dlx2
+  %rp2_2 = fadd float %dlx2, %dly2
+  %rproj0 = call float @lml_safe_sqrtf(float %rp0_2)
+  %rproj1 = call float @lml_safe_sqrtf(float %rp1_2)
+  %rproj2 = call float @lml_safe_sqrtf(float %rp2_2)
+
+  %anx0 = call float @llvm.fabs.f32(float %nlx)
+  %any0 = call float @llvm.fabs.f32(float %nly)
+  %anz0 = call float @llvm.fabs.f32(float %nlz)
+  %has_wx = fcmp ogt float %anx0, 0.0
+  %has_wy = fcmp ogt float %any0, 0.0
+  %has_wz = fcmp ogt float %anz0, 0.0
+
+  %rho_arr = getelementptr inbounds %struct.BSSRDFTable, ptr %tbl, i64 0, i32 4
+  %reff_arr = getelementptr inbounds %struct.BSSRDFTable, ptr %tbl, i64 0, i32 7
+  br label %wl_loop
+
+wl_loop:
+  %ch = phi i32 [ 0, %eval_sp ], [ %ch1, %wl_next ]
+  %sp_acc = phi <4 x float> [ zeroinitializer, %eval_sp ], [ %sp_acc_n, %wl_next ]
+  %pdf_acc = phi <4 x float> [ zeroinitializer, %eval_sp ], [ %pdf_acc_n, %wl_next ]
+  %st_c = extractelement <4 x float> %st_vec, i32 %ch
+  %rho_c = extractelement <4 x float> %rho_vec, i32 %ch
+  %ok_rw = call i32 @pbrt_catmull_rom_weights(ptr %rho_arr, i32 100, float %rho_c, ptr %rho_off_a, ptr %rho_w)
+  %rw_g = icmp ne i32 %ok_rw, 0
+  br i1 %rw_g, label %wl_eval, label %wl_next
+
+wl_eval:
+  %rho_off = load i32, ptr %rho_off_a, align 4
+  %sr_d = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %dist, i1 false)
+  %sp_acc1 = insertelement <4 x float> %sp_acc, float %sr_d, i32 %ch
+  ; Compute rhoEff[ch] from hoisted rho spline weights
+  br label %re_loop
+re_loop:
+  %rj = phi i32 [ 0, %wl_eval ], [ %rj1, %re_next ]
+  %re_s = phi float [ 0.0, %wl_eval ], [ %re_n, %re_next ]
+  %rj64 = sext i32 %rj to i64
+  %prw = getelementptr inbounds [4 x float], ptr %rho_w, i64 0, i64 %rj64
+  %rwj = load float, ptr %prw, align 4
+  %rw_nz = fcmp one float %rwj, 0.0
+  br i1 %rw_nz, label %re_ld, label %re_next
+re_ld:
+  %ridx = add nsw i32 %rho_off, %rj
+  %ridx64 = sext i32 %ridx to i64
+  %pre = getelementptr inbounds float, ptr %reff_arr, i64 %ridx64
+  %rev = load float, ptr %pre, align 4
+  %re1.mul = fmul float %rev, %rwj
+  %re1 = fadd float %re_s, %re1.mul
+  br label %re_next
+re_next:
+  %re_n = phi float [ %re_s, %re_loop ], [ %re1, %re_ld ]
+  %rj1 = add nuw nsw i32 %rj, 1
+  %rmore = icmp slt i32 %rj1, 4
+  br i1 %rmore, label %re_loop, label %re_done
+re_done:
+  %re_pos = fcmp ogt float %re_n, 0.0
+  br i1 %re_pos, label %pdf_ax0, label %wl_next
+
+pdf_ax0:
+  br i1 %has_wx, label %pdf_ev0, label %pdf_ax1
+pdf_ev0:
+  %sr_p0 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj0, i1 true)
+  %pdf0 = fdiv float %sr_p0, %re_n
+  %projected0 = fmul float %pdf0, %anx0
+  %pm0 = fmul float %projected0, 0.25
+  br label %pdf_ax1
+pdf_ax1:
+  %pa0 = phi float [ 0.0, %pdf_ax0 ], [ %pm0, %pdf_ev0 ]
+  br i1 %has_wy, label %pdf_ev1, label %pdf_ax2
+pdf_ev1:
+  %sr_p1 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj1, i1 true)
+  %pdf1 = fdiv float %sr_p1, %re_n
+  %projected1 = fmul float %pdf1, %any0
+  %pm1.mul = fmul float %projected1, 0.25
+  %pm1 = fadd float %pa0, %pm1.mul
+  br label %pdf_ax2
+pdf_ax2:
+  %pa1 = phi float [ %pa0, %pdf_ax1 ], [ %pm1, %pdf_ev1 ]
+  br i1 %has_wz, label %pdf_ev2, label %pdf_fin
+pdf_ev2:
+  %sr_p2 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj2, i1 true)
+  %pdf2 = fdiv float %sr_p2, %re_n
+  %projected2 = fmul float %pdf2, %anz0
+  %pm2.mul = fmul float %projected2, 0.5
+  %pm2 = fadd float %pa1, %pm2.mul
+  br label %pdf_fin
+pdf_fin:
+  %pa2 = phi float [ %pa1, %pdf_ax2 ], [ %pm2, %pdf_ev2 ]
+  %pdf_acc1 = insertelement <4 x float> %pdf_acc, float %pa2, i32 %ch
+  br label %wl_next
+
+wl_next:
+  %sp_acc_n = phi <4 x float> [ %sp_acc, %wl_loop ], [ %sp_acc1, %re_done ], [ %sp_acc1, %pdf_fin ]
+  %pdf_acc_n = phi <4 x float> [ %pdf_acc, %wl_loop ], [ %pdf_acc, %re_done ], [ %pdf_acc1, %pdf_fin ]
+  %ch1 = add nuw nsw i32 %ch, 1
+  %ch_more = icmp slt i32 %ch1, 4
+  br i1 %ch_more, label %wl_loop, label %done
+
+done:
+  store <4 x float> %pdf_acc_n, ptr %out_pdf, align 16
+  ret <4 x float> %sp_acc_n
+}
+
 define internal i32 @bss_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale, float %ray_time) nounwind {
 entry:
   %endpoints = alloca [2 x %struct.Vec3f], align 8
   %st_a = alloca <4 x float>, align 16
   %rho_a = alloca <4 x float>, align 16
   %chosen_si = alloca %struct.SurfaceInteraction, align 16
-  %rho_off_a = alloca i32, align 4
-  %rho_w = alloca [4 x float], align 16
+  %sp_pdf = alloca <4 x float>, align 16
 
   %b_null = icmp eq ptr %bvh, null
   %m_null = icmp eq ptr %mat, null
@@ -2701,117 +2827,8 @@ eval_sp:
   %ns_i = load %struct.Vec3f, ptr %cns_p, align 4
 
   %diff = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pi, %struct.Vec3f %po)
-  %dist = call float @pbrt_vec3_len(%struct.Vec3f %diff)
-  %d_loc = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %base, %struct.Vec3f %diff)
-  %n_loc = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %base, %struct.Vec3f %ni)
-  %dlx = extractvalue %struct.Vec3f %d_loc, 0
-  %dly = extractvalue %struct.Vec3f %d_loc, 1
-  %dlz = extractvalue %struct.Vec3f %d_loc, 2
-  %nlx = extractvalue %struct.Vec3f %n_loc, 0
-  %nly = extractvalue %struct.Vec3f %n_loc, 1
-  %nlz = extractvalue %struct.Vec3f %n_loc, 2
-
-  %dlx2 = fmul float %dlx, %dlx
-  %dly2 = fmul float %dly, %dly
-  %dlz2 = fmul float %dlz, %dlz
-  %rp0_2 = fadd float %dly2, %dlz2
-  %rp1_2 = fadd float %dlz2, %dlx2
-  %rp2_2 = fadd float %dlx2, %dly2
-  %rproj0 = call float @lml_safe_sqrtf(float %rp0_2)
-  %rproj1 = call float @lml_safe_sqrtf(float %rp1_2)
-  %rproj2 = call float @lml_safe_sqrtf(float %rp2_2)
-
-  %anx0 = call float @llvm.fabs.f32(float %nlx)
-  %any0 = call float @llvm.fabs.f32(float %nly)
-  %anz0 = call float @llvm.fabs.f32(float %nlz)
-  %wx_p = fmul float 0.25, %anx0
-  %wy_p = fmul float 0.25, %any0
-  %wz_p = fmul float 0.5, %anz0
-  %has_wx = fcmp ogt float %wx_p, 0.0
-  %has_wy = fcmp ogt float %wy_p, 0.0
-  %has_wz = fcmp ogt float %wz_p, 0.0
-
-  %rho_arr = getelementptr inbounds %struct.BSSRDFTable, ptr %tbl, i64 0, i32 4
-  %reff_arr = getelementptr inbounds %struct.BSSRDFTable, ptr %tbl, i64 0, i32 7
-  br label %wl_loop
-
-wl_loop:
-  %ch = phi i32 [ 0, %eval_sp ], [ %ch1, %wl_next ]
-  %sp_acc = phi <4 x float> [ zeroinitializer, %eval_sp ], [ %sp_acc_n, %wl_next ]
-  %pdf_acc = phi <4 x float> [ zeroinitializer, %eval_sp ], [ %pdf_acc_n, %wl_next ]
-  %st_c = extractelement <4 x float> %st_vec, i32 %ch
-  %rho_c = extractelement <4 x float> %rho_vec, i32 %ch
-  %ok_rw = call i32 @pbrt_catmull_rom_weights(ptr %rho_arr, i32 100, float %rho_c, ptr %rho_off_a, ptr %rho_w)
-  %rw_g = icmp ne i32 %ok_rw, 0
-  br i1 %rw_g, label %wl_eval, label %wl_next
-
-wl_eval:
-  %rho_off = load i32, ptr %rho_off_a, align 4
-  %sr_d = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %dist)
-  %sp_acc1 = insertelement <4 x float> %sp_acc, float %sr_d, i32 %ch
-  ; Compute rhoEff[ch] from hoisted rho spline weights
-  br label %re_loop
-re_loop:
-  %rj = phi i32 [ 0, %wl_eval ], [ %rj1, %re_next ]
-  %re_s = phi float [ 0.0, %wl_eval ], [ %re_n, %re_next ]
-  %rj64 = sext i32 %rj to i64
-  %prw = getelementptr inbounds [4 x float], ptr %rho_w, i64 0, i64 %rj64
-  %rwj = load float, ptr %prw, align 4
-  %rw_nz = fcmp one float %rwj, 0.0
-  br i1 %rw_nz, label %re_ld, label %re_next
-re_ld:
-  %ridx = add nsw i32 %rho_off, %rj
-  %ridx64 = sext i32 %ridx to i64
-  %pre = getelementptr inbounds float, ptr %reff_arr, i64 %ridx64
-  %rev = load float, ptr %pre, align 4
-  %re1.mul = fmul float %rev, %rwj
-  %re1 = fadd float %re_s, %re1.mul
-  br label %re_next
-re_next:
-  %re_n = phi float [ %re_s, %re_loop ], [ %re1, %re_ld ]
-  %rj1 = add nuw nsw i32 %rj, 1
-  %rmore = icmp slt i32 %rj1, 4
-  br i1 %rmore, label %re_loop, label %re_done
-re_done:
-  %re_pos = fcmp ogt float %re_n, 0.0
-  br i1 %re_pos, label %pdf_ax0, label %wl_next
-
-pdf_ax0:
-  br i1 %has_wx, label %pdf_ev0, label %pdf_ax1
-pdf_ev0:
-  %sr_p0 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj0)
-  %pm0 = fmul float %wx_p, %sr_p0
-  br label %pdf_ax1
-pdf_ax1:
-  %pa0 = phi float [ 0.0, %pdf_ax0 ], [ %pm0, %pdf_ev0 ]
-  br i1 %has_wy, label %pdf_ev1, label %pdf_ax2
-pdf_ev1:
-  %sr_p1 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj1)
-  %pm1.mul = fmul float %wy_p, %sr_p1
-  %pm1 = fadd float %pa0, %pm1.mul
-  br label %pdf_ax2
-pdf_ax2:
-  %pa1 = phi float [ %pa0, %pdf_ax1 ], [ %pm1, %pdf_ev1 ]
-  br i1 %has_wz, label %pdf_ev2, label %pdf_fin
-pdf_ev2:
-  %sr_p2 = call float @bss_eval_sr_one(ptr %tbl, i32 %rho_off, ptr %rho_w, float %st_c, float %rproj2)
-  %pm2.mul = fmul float %wz_p, %sr_p2
-  %pm2 = fadd float %pa1, %pm2.mul
-  br label %pdf_fin
-pdf_fin:
-  %pa2 = phi float [ %pa1, %pdf_ax2 ], [ %pm2, %pdf_ev2 ]
-  %pdf_c = fdiv float %pa2, %re_n
-  %pdf_acc1 = insertelement <4 x float> %pdf_acc, float %pdf_c, i32 %ch
-  br label %wl_next
-
-wl_next:
-  %sp_acc_n = phi <4 x float> [ %sp_acc, %wl_loop ], [ %sp_acc1, %re_done ], [ %sp_acc1, %pdf_fin ]
-  %pdf_acc_n = phi <4 x float> [ %pdf_acc, %wl_loop ], [ %pdf_acc, %re_done ], [ %pdf_acc1, %pdf_fin ]
-  %ch1 = add nuw nsw i32 %ch, 1
-  %ch_more = icmp slt i32 %ch1, 4
-  br i1 %ch_more, label %wl_loop, label %sp_check
-
-sp_check:
+  %sp_acc_n = call <4 x float> @pbrt_tabulated_bssrdf_eval_sp(ptr %tbl, <4 x float> %st_vec, <4 x float> %rho_vec, %struct.Frame %base, %struct.Vec3f %diff, %struct.Vec3f %ni, ptr %sp_pdf)
+  %pdf_acc_n = load <4 x float>, ptr %sp_pdf, align 16
   %sp_blk = call i32 @pbrt_spec_is_black(<4 x float> %sp_acc_n)
   %sp_ok = icmp eq i32 %sp_blk, 0
   %pdf0 = extractelement <4 x float> %pdf_acc_n, i32 0

@@ -960,64 +960,39 @@ pub fn tabulated_bssrdf_eval_rho_eff(tbl: usize, rho: f64) -> f64 {
     return cl
 }
 
-// Evaluate single-wavelength TabulatedBSSRDF::Sr(r) given precomputed rho spline offset & weights
-fn bss_eval_sr_one(tbl: usize, rho_off: i32, rho_w: usize, sigma_t_i: f64, r: f64) -> f64 {
-    let rad_off_a: usize = mem.stack(4, 4)
-    let rad_w: usize = mem.stack(32, 16)
-    let r_opt: f64 = r * sigma_t_i
-    let ok_r: i32 = catmull_rom_weights(tbl + layout.BSSRDF_TABLE_RADIUS_SAMPLES, 64, r_opt, rad_off_a, rad_w)
-    if ok_r == 0 {
+// Sr multiplies the spline weights first. PDF_Sr multiplies the table
+// entry by its rho weight first. Both accumulate all taps in row order.
+fn bss_eval_sr_one(tbl: usize, rho_off: i32, rho_w: usize, sigma_t_i: f64, r: f64, pdf: bool) -> f64 {
+    let rad_off_a = mem.stack(4, 4)
+    let rad_w = mem.stack(32, 16)
+    let r_opt = r * sigma_t_i
+    if catmull_rom_weights(tbl + layout.BSSRDF_TABLE_RADIUS_SAMPLES, 64, r_opt, rad_off_a, rad_w) == 0 {
         return 0.0
     }
-    let rad_off: i32 = mem.load_i32(rad_off_a)
-    let prof_arr: usize = tbl + layout.BSSRDF_TABLE_PROFILE
+    let rad_off = mem.load_i32(rad_off_a)
+    let profile = tbl + layout.BSSRDF_TABLE_PROFILE
+    var sr: f64 = 0.0
     var j: i32 = 0
-    var sr_j: f64 = 0.0
-    var sr_j_n: f64 = 0.0
-    loop {
-        let rwj: f64 = mem.load_f64(rho_w + j as i64 as usize * 8)
-        if rwj < 0.0 || rwj > 0.0 {
-            let row_ptr: usize = prof_arr + ((rho_off + j) as i64 * 64) as usize * 8
+    while j < 4 {
+        let rw = mem.load_f64(rho_w + j as usize * 8)
+        if rw != 0.0 {
             var k: i32 = 0
-            var row_acc: f64 = 0.0
-            var row_acc_n: f64 = 0.0
-            loop {
-                let kw: f64 = mem.load_f64(rad_w + k as i64 as usize * 8)
-                if kw < 0.0 || kw > 0.0 {
-                    let pv: f64 = mem.load_f64(row_ptr + (rad_off + k) as i64 as usize * 8)
-                    let ra1: f64 = row_acc + (pv * kw)
-                    row_acc_n = ra1
-                } else {
-                    row_acc_n = row_acc
+            while k < 4 {
+                let kw = mem.load_f64(rad_w + k as usize * 8)
+                if kw != 0.0 {
+                    let idx = (rho_off + j) * 64 + rad_off + k
+                    let pv = mem.load_f64(profile + idx as usize * 8)
+                    sr = sr + if pdf { (pv * rw) * kw } else { (rw * kw) * pv }
                 }
-                let k1: i32 = k + 1
-                if !(k1 < 4) {
-                    break
-                }
-                k = k1
-                row_acc = row_acc_n
+                k = k + 1
             }
-            let sr_ja: f64 = sr_j + (rwj * row_acc_n)
-            sr_j_n = sr_ja
-        } else {
-            sr_j_n = sr_j
         }
-        let j1: i32 = j + 1
-        if !(j1 < 4) {
-            break
-        }
-        j = j1
-        sr_j = sr_j_n
+        j = j + 1
     }
-    var sr_u: f64 = 0.0
-    if r_opt < 0.0 || r_opt > 0.0 {
-        let sr_div: f64 = sr_j_n / (6.283185307179586 * r_opt)
-        sr_u = sr_div
-    } else {
-        sr_u = sr_j_n
+    if r_opt != 0.0 {
+        sr = sr / (6.283185307179586 as f64 * r_opt)
     }
-    let sr_pos: f64 = ffi.maxnum_f64(sr_u * (sigma_t_i * sigma_t_i), 0.0)
-    return sr_pos
+    return ffi.maxnum_f64(sr * (sigma_t_i * sigma_t_i), 0.0)
 }
 
 pub fn tabulated_bssrdf_sr(tbl: usize, sigma_t: rec.F64x4, rho: rec.F64x4, r: f64) -> rec.F64x4 {
@@ -1035,7 +1010,7 @@ pub fn tabulated_bssrdf_sr(tbl: usize, sigma_t: rec.F64x4, rho: rec.F64x4, r: f6
         let ok_rho: i32 = catmull_rom_weights(rho_arr, 100, vec.at_f64x4(rho, i as i32), rho_off_a, rho_w)
         if ok_rho != 0 {
             let rho_off: i32 = mem.load_i32(rho_off_a)
-            let sr_i: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_i, r)
+            let sr_i: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_i, r, false)
             let acc1: rec.F64x4 = vec.replace_f64x4(acc, sr_i, i as i32)
             acc_n = acc1
         } else {
@@ -1087,7 +1062,7 @@ pub fn tabulated_bssrdf_pdf_sr(tbl: usize, sigma_t: rec.F64x4, rho: rec.F64x4, r
                 re_s = re_n
             }
             if re_n > 0.0 {
-                let sr_i: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_i, r)
+                let sr_i: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_i, r, true)
                 let acc1: rec.F64x4 = vec.replace_f64x4(acc, sr_i / re_n, i as i32)
                 acc_n = acc1
             } else {
@@ -1430,12 +1405,102 @@ pub fn bssrdf_probe_wavefront(bvh_2: usize, mat: usize, mat_id: i32, textures: u
     return probe_sample(bvh_2, mat, mat_id, textures, entry_si, rec.zero_texture_diffs(), lams, u1, u2, 0, beta, ru, out_pi, out_beta, out_ru, ray_time)
 }
 
+// Evaluate Sp and PDF_Sp together so the four rho stencils can be shared.
+// Project displacement with vector dots and the exit normal with normal dots.
+pub fn tabulated_bssrdf_eval_sp(tbl: usize, st_vec: rec.F64x4, rho_vec: rec.F64x4, base: rec.Frame, diff: rec.Vec3f, ni: rec.Vec3f, out_pdf: usize) -> rec.F64x4 {
+    let rho_off_a: usize = mem.stack(4, 4)
+    let rho_w: usize = mem.stack(32, 16)
+    let dist: f64 = linalg_shims.vec3_len(diff)
+    let d_loc: rec.Vec3f = linalg_shims.frame_to_local_unfused(base, diff)
+    let dlx: f64 = d_loc.x
+    let dly: f64 = d_loc.y
+    let dlz: f64 = d_loc.z
+    let dlx2: f64 = dlx * dlx
+    let dly2: f64 = dly * dly
+    let dlz2: f64 = dlz * dlz
+    let rp0_2: f64 = dly2 + dlz2
+    let rp1_2: f64 = dlz2 + dlx2
+    let rp2_2: f64 = dlx2 + dly2
+    let rproj0: f64 = ffi.lml_safe_sqrt_f64(rp0_2)
+    let rproj1: f64 = ffi.lml_safe_sqrt_f64(rp1_2)
+    let rproj2: f64 = ffi.lml_safe_sqrt_f64(rp2_2)
+    let anx = ffi.fabs_f64(linalg_shims.dot_normal(base.x, ni))
+    let any = ffi.fabs_f64(linalg_shims.dot_normal(base.y, ni))
+    let anz = ffi.fabs_f64(linalg_shims.dot_normal(base.z, ni))
+    let rho_arr: usize = tbl + layout.BSSRDF_TABLE_RHO_SAMPLES
+    let reff_arr: usize = tbl + layout.BSSRDF_TABLE_RHO_EFF
+    var ch: i32 = 0
+    var sp_acc: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    var pdf_acc: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    var sp_acc_n: rec.F64x4 = rec.zero_f64x4()
+    var pdf_acc_n: rec.F64x4 = rec.zero_f64x4()
+    loop {
+        let st_c: f64 = vec.at_f64x4(st_vec, ch as i32)
+        let ok_rw: i32 = catmull_rom_weights(rho_arr, 100, vec.at_f64x4(rho_vec, ch as i32), rho_off_a, rho_w)
+        if ok_rw != 0 {
+            let rho_off: i32 = mem.load_i32(rho_off_a)
+            let sr_d: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, dist, false)
+            let sp_acc1: rec.F64x4 = vec.replace_f64x4(sp_acc, sr_d, ch as i32)
+            var rj: i32 = 0
+            var re_s: f64 = 0.0
+            var re_n: f64 = 0.0
+            loop {
+                let rwj: f64 = mem.load_f64(rho_w + rj as i64 as usize * 8)
+                if rwj < 0.0 || rwj > 0.0 {
+                    let rev: f64 = mem.load_f64(reff_arr + (rho_off + rj) as i64 as usize * 8)
+                    let re1: f64 = re_s + (rev * rwj)
+                    re_n = re1
+                } else {
+                    re_n = re_s
+                }
+                let rj1: i32 = rj + 1
+                if !(rj1 < 4) {
+                    break
+                }
+                rj = rj1
+                re_s = re_n
+            }
+            if re_n > 0.0 {
+                var pdf: f64 = 0.0
+                if anx > 0.0 {
+                    let sr = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj0, true)
+                    pdf = pdf + ((sr / re_n) * anx) * 0.25
+                }
+                if any > 0.0 {
+                    let sr = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj1, true)
+                    pdf = pdf + ((sr / re_n) * any) * 0.25
+                }
+                if anz > 0.0 {
+                    let sr = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj2, true)
+                    pdf = pdf + ((sr / re_n) * anz) * 0.5
+                }
+                let pdf_acc1: rec.F64x4 = vec.replace_f64x4(pdf_acc, pdf, ch)
+                sp_acc_n = sp_acc1
+                pdf_acc_n = pdf_acc1
+            } else {
+                sp_acc_n = sp_acc1
+                pdf_acc_n = pdf_acc
+            }
+        } else {
+            sp_acc_n = sp_acc
+            pdf_acc_n = pdf_acc
+        }
+        let ch1: i32 = ch + 1
+        if !(ch1 < 4) {
+            break
+        }
+        ch = ch1
+        sp_acc = sp_acc_n
+        pdf_acc = pdf_acc_n
+    }
+    codec.write_f64x4(out_pdf, pdf_acc_n)
+    return sp_acc_n
+}
+
 fn probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si: usize, footprint: rec.TextureDiffs, lams: rec.F64x4, u1: f64, u2: rec.Vec2f, sampler: usize, beta: rec.F64x4, ru: rec.F64x4, out_pi: usize, out_weight: usize, out_ru_scale: usize, ray_time: f64) -> i32 {
     let st_a: usize = mem.stack(32, 32)
     let rho_a: usize = mem.stack(32, 32)
     let chosen_si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
-    let rho_off_a: usize = mem.stack(4, 4)
-    let rho_w: usize = mem.stack(32, 16)
     let b_null: bool = bvh_2 == 0
     let m_null: bool = mat == 0
     let s_null: bool = entry_si == 0
@@ -1514,107 +1579,9 @@ fn probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si
     let ni: rec.Vec3f = codec.read_vec3f(chosen_si + layout.SURFACE_INTERACTION_NORMAL)
     let ns_i: rec.Vec3f = codec.read_vec3f(chosen_si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
     let diff: rec.Vec3f = linalg_shims.vec3_sub(pi, po)
-    let dist: f64 = linalg_shims.vec3_len(diff)
-    let d_loc: rec.Vec3f = linalg_shims.frame_to_local(base, diff)
-    let n_loc: rec.Vec3f = linalg_shims.frame_to_local(base, ni)
-    let dlx: f64 = d_loc.x
-    let dly: f64 = d_loc.y
-    let dlz: f64 = d_loc.z
-    let dlx2: f64 = dlx * dlx
-    let dly2: f64 = dly * dly
-    let dlz2: f64 = dlz * dlz
-    let rp0_2: f64 = dly2 + dlz2
-    let rp1_2: f64 = dlz2 + dlx2
-    let rp2_2: f64 = dlx2 + dly2
-    let rproj0: f64 = ffi.lml_safe_sqrt_f64(rp0_2)
-    let rproj1: f64 = ffi.lml_safe_sqrt_f64(rp1_2)
-    let rproj2: f64 = ffi.lml_safe_sqrt_f64(rp2_2)
-    let anx0: f64 = ffi.fabs_f64(n_loc.x)
-    let any0: f64 = ffi.fabs_f64(n_loc.y)
-    let anz0: f64 = ffi.fabs_f64(n_loc.z)
-    let wx_p: f64 = 0.25 * anx0
-    let wy_p: f64 = 0.25 * any0
-    let wz_p: f64 = 0.5 * anz0
-    let has_wx: bool = wx_p > 0.0
-    let has_wy: bool = wy_p > 0.0
-    let has_wz: bool = wz_p > 0.0
-    let rho_arr: usize = tbl + layout.BSSRDF_TABLE_RHO_SAMPLES
-    let reff_arr: usize = tbl + layout.BSSRDF_TABLE_RHO_EFF
-    var ch: i32 = 0
-    var sp_acc: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    var pdf_acc: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    var sp_acc_n: rec.F64x4 = rec.zero_f64x4()
-    var pdf_acc_n: rec.F64x4 = rec.zero_f64x4()
-    loop {
-        let st_c: f64 = vec.at_f64x4(st_vec, ch as i32)
-        let ok_rw: i32 = catmull_rom_weights(rho_arr, 100, vec.at_f64x4(rho_vec, ch as i32), rho_off_a, rho_w)
-        if ok_rw != 0 {
-            let rho_off: i32 = mem.load_i32(rho_off_a)
-            let sr_d: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, dist)
-            let sp_acc1: rec.F64x4 = vec.replace_f64x4(sp_acc, sr_d, ch as i32)
-            var rj: i32 = 0
-            var re_s: f64 = 0.0
-            var re_n: f64 = 0.0
-            loop {
-                let rwj: f64 = mem.load_f64(rho_w + rj as i64 as usize * 8)
-                if rwj < 0.0 || rwj > 0.0 {
-                    let rev: f64 = mem.load_f64(reff_arr + (rho_off + rj) as i64 as usize * 8)
-                    let re1: f64 = re_s + (rev * rwj)
-                    re_n = re1
-                } else {
-                    re_n = re_s
-                }
-                let rj1: i32 = rj + 1
-                if !(rj1 < 4) {
-                    break
-                }
-                rj = rj1
-                re_s = re_n
-            }
-            if re_n > 0.0 {
-                var pa0: f64 = 0.0
-                if has_wx {
-                    let sr_p0: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj0)
-                    let pm0: f64 = wx_p * sr_p0
-                    pa0 = pm0
-                } else {
-                    pa0 = 0.0
-                }
-                var pa1: f64 = 0.0
-                if has_wy {
-                    let sr_p1: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj1)
-                    let pm1: f64 = pa0 + (wy_p * sr_p1)
-                    pa1 = pm1
-                } else {
-                    pa1 = pa0
-                }
-                var pa2: f64 = 0.0
-                if has_wz {
-                    let sr_p2: f64 = bss_eval_sr_one(tbl, rho_off, rho_w, st_c, rproj2)
-                    let pm2: f64 = pa1 + (wz_p * sr_p2)
-                    pa2 = pm2
-                } else {
-                    pa2 = pa1
-                }
-                let pdf_acc1: rec.F64x4 = vec.replace_f64x4(pdf_acc, pa2 / re_n, ch as i32)
-                sp_acc_n = sp_acc1
-                pdf_acc_n = pdf_acc1
-            } else {
-                sp_acc_n = sp_acc1
-                pdf_acc_n = pdf_acc
-            }
-        } else {
-            sp_acc_n = sp_acc
-            pdf_acc_n = pdf_acc
-        }
-        let ch1: i32 = ch + 1
-        if !(ch1 < 4) {
-            break
-        }
-        ch = ch1
-        sp_acc = sp_acc_n
-        pdf_acc = pdf_acc_n
-    }
+    let sp_pdf = mem.stack(32, 32)
+    let sp_acc_n = tabulated_bssrdf_eval_sp(tbl, st_vec, rho_vec, base, diff, ni, sp_pdf)
+    let pdf_acc_n = codec.read_f64x4(sp_pdf)
     let sp_blk: i32 = spectrum.spec_is_black(sp_acc_n)
     let sp_ok: bool = sp_blk == 0
     let pdf0: f64 = pdf_acc_n.x

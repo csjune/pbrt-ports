@@ -1201,6 +1201,47 @@ entry:
   ret void
 }
 
+declare ptr @pbrt_bssrdf_table_get_or_create(float, float)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
+declare <4 x float> @pbrt_tabulated_bssrdf_eval_sp(ptr, <4 x float>, <4 x float>, %struct.Frame, %struct.Vec3f, %struct.Vec3f, ptr)
+declare <4 x float> @pbrt_tabulated_bssrdf_pdf_sr(ptr, <4 x float>, <4 x float>, float)
+@c_sp_name = private unnamed_addr constant [25 x i8] c"core/bssrdf_oblique_exit\00"
+
+; CPU TabulatedBSSRDF with sigma_a = .46875 and sigma_s = .78125. The two
+; stencils round differently and a vector dot for ni changes the final bit.
+define internal void @test_bssrdf_oblique_exit() nounwind {
+entry:
+  %pdfp = alloca <4 x float>, align 32
+  call void @c_begin(ptr @c_sp_name)
+  %tbl = call ptr @pbrt_bssrdf_table_get_or_create(float 0.0, float 1.5)
+  %ready = icmp ne ptr %tbl, null
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %compute, label %end
+compute:
+  %ns = call %struct.Vec3f @pbrt_vec3_make(float f0x3EB851EC, float f0x3EF5C28F, float f0x3F4CCCCD)
+  %ni = call %struct.Vec3f @pbrt_vec3_make(float f0x3F4CCCCD, float f0x3EF5C28F, float f0xBEB851EC)
+  %base = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ns)
+  %diff = call %struct.Vec3f @pbrt_vec3_make(float 0.09375, float -0.375, float -0.34375)
+  %st = shufflevector <4 x float> <float 1.25, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %rho = shufflevector <4 x float> <float 0.625, float 0.0, float 0.0, float 0.0>, <4 x float> poison, <4 x i32> zeroinitializer
+  %sp = call <4 x float> @pbrt_tabulated_bssrdf_eval_sp(ptr %tbl, <4 x float> %st, <4 x float> %rho, %struct.Frame %base, %struct.Vec3f %diff, %struct.Vec3f %ni, ptr %pdfp)
+  %pdf = load <4 x float>, ptr %pdfp, align 32
+  %radial = call <4 x float> @pbrt_tabulated_bssrdf_pdf_sr(ptr %tbl, <4 x float> %st, <4 x float> %rho, float 0.09375)
+  %sp0 = extractelement <4 x float> %sp, i32 0
+  %pdf0 = extractelement <4 x float> %pdf, i32 0
+  %rad0 = extractelement <4 x float> %radial, i32 0
+  %sp_match = fcmp oeq float %sp0, f0x3C4DB21E
+  %pdf_match = fcmp oeq float %pdf0, f0x3DF529FC
+  %rad_match = fcmp oeq float %rad0, f0x403E9691
+  call void @c_check(i1 %sp_match)
+  call void @c_check(i1 %pdf_match)
+  call void @c_check(i1 %rad_match)
+  br label %end
+end:
+  call void @c_end()
+  ret void
+}
+
 declare i32 @pbrt_bssrdf_probe_sample(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr)
 @c_limit_name = private unnamed_addr constant [24 x i8] c"core/bssrdf_probe_limit\00"
 @c_limit_file = private unnamed_addr constant [33 x i8] c"tests/data/subsurface-probe.pbrt\00"
@@ -6213,6 +6254,7 @@ entry:
   call void @test_reg_deep_bvh()
   call void @test_sw_tangent()
   call void @test_sw_normalization()
+  call void @test_bssrdf_oblique_exit()
   call void @test_bssrdf_probe_limit()
   call void @test_bssrdf_reservoir()
   call void @test_mbvh8_stack_growth()

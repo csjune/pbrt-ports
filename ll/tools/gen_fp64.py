@@ -932,6 +932,20 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%inside = insertvalue %struct.Vec2f zeroinitializer, double f0x3FEFF7CEC0000000, 0",
                      "%inside = insertvalue %struct.Vec2f zeroinitializer, double 0.999, 0",
                      "test_core.ll BSSRDF interior radius")
+    lo = s.index("define internal void @test_bssrdf_oblique_exit()")
+    hi = s.index("\n}", lo)
+    oblique = s[lo:hi]
+    for single, double in (
+        ("f0x3FD70A3D80000000", "f0x3FD70A3D70A3D70A"),  # 0.36
+        ("f0xBFD70A3D80000000", "f0xBFD70A3D70A3D70A"),
+        ("f0x3FDEB851E0000000", "f0x3FDEB851EB851EB8"),  # 0.48
+        ("f0x3FE99999A0000000", "f0x3FE999999999999A"),  # 0.8
+        ("f0x3F89B643C0000000", "f0x3F89B5FA467988A6"),  # Sp
+        ("f0x3FBEA53F80000000", "f0x3FBEA52B672FBAF6"),  # PDF_Sp
+        ("f0x4007D2D220000000", "f0x4007D2E215165A0F"),  # PDF_Sr
+    ):
+        oblique = must_replace(oblique, single, double, "test_core.ll oblique exit")
+    s = s[:lo] + oblique + s[hi:]
     # The four built-in color spaces have their own double-precision primaries.
     s = must_replace(s, "call void @check_illuminant(i32 1, double f0x4058953660000000, double f0x40593027C0000000, double f0x4068588420000000)",
                      "call void @check_illuminant(i32 1, double f0x405895384DBE1531, double f0x40593025A4F0AE01, double f0x406858836BB2DF2A)",

@@ -1202,10 +1202,12 @@ static BSDFSample measured_sample_f(const MeasuredBxDFData *brdf, Float4 lambda,
     PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
 
     PLSample sl = pbrt_pl2d_sample2(&brdf->luminance, u, &angles);
+    if (!(sl.pdf > 0) || !cf_isfinite(sl.pdf)) return bsdf_invalid();
     Vec2f ul = sl.p;
     Float lum_pdf = sl.pdf;
 
     PLSample sv = pbrt_pl2d_sample2(&brdf->vndf, ul, &angles);
+    if (!(sv.pdf > 0) || !cf_isfinite(sv.pdf)) return bsdf_invalid();
     Vec2f u_wm = sv.p;
     Float pdf = sv.pdf;
 

@@ -1683,10 +1683,12 @@ fn measuredSampleF(
     const angles = brdf.vndf.angles(phi_o, theta_o);
 
     const sl = brdf.luminance.sample2(u, &angles);
+    if (!(sl.pdf > 0) or !std.math.isFinite(sl.pdf)) return BSDFSample.invalid();
     const ul = sl.p;
     const lum_pdf = sl.pdf;
 
     const sv = brdf.vndf.sample2(ul, &angles);
+    if (!(sv.pdf > 0) or !std.math.isFinite(sv.pdf)) return BSDFSample.invalid();
     const u_wm = sv.p;
     var pdf_val = sv.pdf;
 
@@ -2768,6 +2770,8 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         .sample = Float4{ 0x1.a45bea5d017a4p-4, 0x1.b392661bc36b3p-4, 0x1.bf08f978700b7p-4, 0x1.cfd6edc6fcc4bp-4 },
         .sample_pdf = @as(Float, 0x1.61bfa9489d8bap-3),
         .pole_pdf = @as(Float, 0x1.45855605e1ddep+17),
+        .seam_pdf = @as(Float, 0x1.23dee2c98b552p-1),
+        .seam_eval = @as(Float, 0x1.23dee28fb17f3p-1),
     } else .{
         .f = Float4{ 0x1.1812fp-3, 0x1.23c0dap-3, 0x1.2c8dcep-3, 0x1.39748ap-3 },
         .pdf = @as(Float, 0x1.e2f5dcp-5),
@@ -2775,6 +2779,8 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         .sample = Float4{ 0x1.a45beep-4, 0x1.b3926cp-4, 0x1.bf08fep-4, 0x1.cfd6f2p-4 },
         .sample_pdf = @as(Float, 0x1.61bfaep-3),
         .pole_pdf = @as(Float, 0x1.458556p+17),
+        .seam_pdf = @as(Float, 0x1.23defp-1),
+        .seam_eval = @as(Float, 0x1.23df0cp-1),
     };
     var pdf: Float = 0;
     const f = mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf);
@@ -2791,6 +2797,29 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
     const f_check = mbxdf.fAndPdf(wo, ms.wi, .radiance, BxDFReflTransFlags.all, &pdf_check);
     try t.expectApproxEqRel(ms.pdf, pdf_check, if (types.float_as_double) 1e-6 else 1e-3);
     try t.expectApproxEqRel(ms.f[0], f_check[0], if (types.float_as_double) 1e-6 else 1e-3);
+    // An out-of-range VNDF azimuth used to wrap to the opposite PDF seam.
+    const z: Float = 0.734375;
+    const seam = Vec3.init(m.cfSqrt(1 - z * z), 0, z);
+    const angles = mdata.vndf.angles(0, vm.sphericalTheta(seam));
+    for ([_]Float{ 1, types.one_minus_eps }) |uy| {
+        const edge = Vec2.init(0.25, uy);
+        const lum = mdata.luminance.sample2(edge, &angles);
+        const normal = mdata.vndf.sample2(lum.p, &angles);
+        try t.expectEqual(types.one_minus_eps, normal.p.y);
+        const s = mbxdf.sampleF(seam, 0.5, edge, .radiance, .all);
+        try t.expect(s.valid and s.wi.y > 0);
+        try t.expectEqual(expected.seam_pdf, s.pdf);
+        try t.expectEqual(expected.seam_eval, mbxdf.pdf(seam, s.wi, .radiance, .all));
+    }
+    var zeros: [8]Float = @splat(0);
+    for ([_]*PiecewiseLinear2D{ &mdata.luminance, &mdata.vndf }) |table| {
+        const saved = table.*;
+        defer table.* = saved;
+        table.marginal_cdf = zeros[0..4];
+        table.conditional_cdf = &zeros;
+        table.data = &zeros;
+        try t.expect(!mbxdf.sampleF(wo, 0.5, u, .radiance, .all).valid);
+    }
     // A black spectrum suppresses only the combined PDF.
     @memset(mdata.spectra.data, 0);
     try t.expectEqual(spec.specZero(), mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf));

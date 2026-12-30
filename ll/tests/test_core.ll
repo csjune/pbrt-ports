@@ -5797,6 +5797,7 @@ declare <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr, %struct.Vec3f, %struct.Ve
 declare float @pbrt_measured_bsdf_pdf(ptr, %struct.Vec3f, %struct.Vec3f)
 declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>)
 @n_measured_brdf = private unnamed_addr constant [19 x i8] c"core/measured_brdf\00"
+@measured_cell_path = private unnamed_addr constant [30 x i8] c"tests/data/measured-cell.bsdf\00"
 @measured_path = private unnamed_addr constant [25 x i8] c"tests/data/measured.bsdf\00"
 
 ; Nonuniform 2x2 RGL table, one phi, two theta knots, 362.7f and 828.125f nm.
@@ -5857,6 +5858,78 @@ evaluate:
   call void @c_check(i1 %sp_ok)
   %pole_ok = fcmp oeq float %pole, f0x4822C2AB
   call void @c_check(i1 %pole_ok)
+  ; The VNDF row inversion rounds just above one. Keep the small azimuth offset.
+  %z_sq = fmul float 0.734375, 0.734375
+  %x_sq = fsub float 1.0, %z_sq
+  %edge_x = call float @llvm.sqrt.f32(float %x_sq)
+  %edge_wo = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 0.734375 }, float %edge_x, 0
+  %edge = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %edge_wo, %struct.Vec2f { float 0.25, float f0x3F7FFFFF }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %edge_f = extractvalue %struct.BSDFSample %edge, 0
+  %edge_f0 = extractelement <4 x float> %edge_f, i32 0
+  %edge_pdf = extractvalue %struct.BSDFSample %edge, 2
+  %edge_wi = extractvalue %struct.BSDFSample %edge, 1
+  %edge_ff = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mat, %struct.Vec3f %edge_wo, %struct.Vec3f %edge_wi, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>, ptr %pdf)
+  %edge_rf = extractelement <4 x float> %edge_ff, i32 0
+  %edge_rp = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %edge_wo, %struct.Vec3f %edge_wi)
+  %edge_wx = extractvalue %struct.BSDFSample %edge, 1, 0
+  %edge_wy = extractvalue %struct.BSDFSample %edge, 1, 1
+  %edge_wz = extractvalue %struct.BSDFSample %edge, 1, 2
+  %edge_wx_ok = fcmp oeq float %edge_wx, f0xBF582586
+  call void @c_check(i1 %edge_wx_ok)
+  %edge_wy_ok = fcmp oeq float %edge_wy, f0x338A7787
+  call void @c_check(i1 %edge_wy_ok)
+  %edge_wz_ok = fcmp oeq float %edge_wz, f0x3F092C80
+  call void @c_check(i1 %edge_wz_ok)
+  %edge_f0_ok = fcmp oeq float %edge_f0, f0x3E4BAE22
+  call void @c_check(i1 %edge_f0_ok)
+  %edge_rf_ok = fcmp oeq float %edge_rf, f0x3E4BAE1F
+  call void @c_check(i1 %edge_rf_ok)
+  %edge_pdf_ok = fcmp oeq float %edge_pdf, f0x3F11EF78
+  call void @c_check(i1 %edge_pdf_ok)
+  %edge_rp_ok = fcmp oeq float %edge_rp, f0x3F11EF86
+  call void @c_check(i1 %edge_rp_ok)
+  ; The 3x3 VNDF has theta slices at 0, .5, .875, 1. The first is the
+  ; outer product of (7,3,7), the middle two of (2,0,2), and the last is
+  ; zero. The uniform 2x2 luminance is 2^-128 on the first slice and 1
+  ; elsewhere. Only the middle spectra vary from 1 to 2 along y.
+  %cell_id = call i32 @pbrt_measured_bsdf_load(ptr @measured_cell_path)
+  %cell_loaded = icmp sge i32 %cell_id, 0
+  call void @c_check(i1 %cell_loaded)
+  br i1 %cell_loaded, label %cells, label %done
+
+cells:
+  store i32 %cell_id, ptr %slot, align 4
+  ; Preserve exact interior knots with positive density on both sides.
+  %row = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.25, float 0.5 }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %row_pdf = extractvalue %struct.BSDFSample %row, 2
+  %row_ok = fcmp oeq float %row_pdf, f0x3F229F89
+  call void @c_check(i1 %row_ok)
+  %column = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 0.5, float 0.875 }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %column_pdf = extractvalue %struct.BSDFSample %column, 2
+  %column_ok = fcmp oeq float %column_pdf, f0x3D5BEABC
+  call void @c_check(i1 %column_ok)
+  ; A zero-density knot stays on the positive side of the interval.
+  %sparse = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %edge_wo, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %sparse_pdf = extractvalue %struct.BSDFSample %sparse, 2
+  %sparse_ok = fcmp oeq float %sparse_pdf, f0x26907C81
+  call void @c_check(i1 %sparse_ok)
+  ; An empty conditional row inverts to (0,0), not the middle spectrum.
+  %mirror_x = fneg float %edge_x
+  %mirror = insertvalue %struct.Vec3f %edge_wo, float %mirror_x, 0
+  %empty_f = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mat, %struct.Vec3f %edge_wo, %struct.Vec3f %mirror, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>, ptr %pdf)
+  %empty_f0 = extractelement <4 x float> %empty_f, i32 0
+  %empty_f_ok = fcmp oeq float %empty_f0, f0x3EAE4C41
+  call void @c_check(i1 %empty_f_ok)
+  %empty_p = load float, ptr %pdf, align 4
+  %empty_p_ok = fcmp oeq float %empty_p, 0.0
+  call void @c_check(i1 %empty_p_ok)
+  ; An all-zero VNDF must produce no sample.
+  %zero_x = call float @llvm.sqrt.f32(float 0.75)
+  %zero_wo = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 0.5 }, float %zero_x, 0
+  %zero_s = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %zero_wo, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %zero_pdf = extractvalue %struct.BSDFSample %zero_s, 2
+  %zero_ok = fcmp oeq float %zero_pdf, 0.0
+  call void @c_check(i1 %zero_ok)
   br label %done
 done:
   call void @c_end()

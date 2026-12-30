@@ -1781,13 +1781,28 @@ class PiecewiseLinear2D {
                 }
 
                 /* Normalize CDFs and PDF (if requested) */
-                float normalization = 1.f / marginal_cdf[m_size.y - 1];
-                for (size_t i = 0; i < n_values; ++i)
-                    conditional_cdf[i] *= normalization;
-                for (size_t i = 0; i < m_size.y; ++i)
-                    marginal_cdf[i] *= normalization;
-                for (size_t i = 0; i < n_values; ++i)
-                    data_out[i] = data[i] * normalization;
+                float total = marginal_cdf[m_size.y - 1];
+                if (!(total > 0) || !IsFinite(total)) {
+                    std::fill(conditional_cdf, conditional_cdf + n_values, 0.f);
+                    std::fill(marginal_cdf, marginal_cdf + m_size.y, 0.f);
+                    std::fill(data_out, data_out + n_values, 0.f);
+                } else if (total <= 0x1p-128f) {
+                    // Only divide directly when the float reciprocal would overflow.
+                    for (size_t i = 0; i < n_values; ++i)
+                        conditional_cdf[i] /= total;
+                    for (size_t i = 0; i < m_size.y; ++i)
+                        marginal_cdf[i] /= total;
+                    for (size_t i = 0; i < n_values; ++i)
+                        data_out[i] = data[i] / total;
+                } else {
+                    float normalization = 1.f / total;
+                    for (size_t i = 0; i < n_values; ++i)
+                        conditional_cdf[i] *= normalization;
+                    for (size_t i = 0; i < m_size.y; ++i)
+                        marginal_cdf[i] *= normalization;
+                    for (size_t i = 0; i < n_values; ++i)
+                        data_out[i] = data[i] * normalization;
+                }
 
                 marginal_cdf += m_size.y;
                 conditional_cdf += n_values;
@@ -2033,6 +2048,9 @@ class PiecewiseLinear2D {
                                      param_weight);
         };
 
+        // A normalized float CDF can end just below the largest variate.
+        // Use its own endpoint so a trailing plateau is never selected.
+        sample.y = std::min<Float>(sample.y, fetch_marginal(m_size.y - 1));
         uint32_t row = (uint32_t)FindIntervalBranchless(
             m_size.y, [&](size_t idx) { return fetch_marginal((uint32_t)idx) < sample.y; });
 
@@ -2048,10 +2066,17 @@ class PiecewiseLinear2D {
               r1 = lookup<Dimension>(m_conditional_cdf.data(), offset + (m_size.x * 2 - 1),
                                      slice_size, param_weight);
 
-        bool is_const = std::abs(r0 - r1) < 1e-4f * (r0 + r1);
+        if (!(r0 + r1 > 0))
+            return {Point2f(0, 0), 0};
+        // The tolerance can round to zero for equal subnormal densities.
+        bool is_const = r0 == r1 || std::abs(r0 - r1) < 1e-4f * (r0 + r1);
         sample.y = is_const ? (2.f * sample.y)
                             : (r0 - SafeSqrt(r0 * r0 - 2.f * sample.y * (r0 - r1)));
         sample.y /= is_const ? (r0 + r1) : (r0 - r1);
+        // Roundoff in the inverse can cross a knot. Keep interior knots
+        // exact, but never interpolate at an empty row or wrap the azimuth.
+        Float yMax = (row + 2 == m_size.y || r1 == 0) ? OneMinusEpsilon : Float(1);
+        sample.y = Clamp(sample.y, Float(0), yMax);
 
         /* Sample the column next */
         sample.x *= (1.f - sample.y) * r0 + sample.y * r1;
@@ -2065,6 +2090,7 @@ class PiecewiseLinear2D {
             return (1.f - sample.y) * v0 + sample.y * v1;
         };
 
+        sample.x = std::min<Float>(sample.x, fetch_conditional(m_size.x - 1));
         uint32_t col = (uint32_t)FindIntervalBranchless(
             m_size.x,
             [&](size_t idx) { return fetch_conditional((uint32_t)idx) < sample.x; });
@@ -2083,13 +2109,19 @@ class PiecewiseLinear2D {
               c0 = FMA((1.f - sample.y), v00, sample.y * v01),
               c1 = FMA((1.f - sample.y), v10, sample.y * v11);
 
-        is_const = std::abs(c0 - c1) < 1e-4f * (c0 + c1);
+        if (!(c0 + c1 > 0))
+            return {Point2f(0, 0), 0};
+        is_const = c0 == c1 || std::abs(c0 - c1) < 1e-4f * (c0 + c1);
         sample.x = is_const ? (2.f * sample.x)
                             : (c0 - SafeSqrt(c0 * c0 - 2.f * sample.x * (c0 - c1)));
         sample.x /= is_const ? (c0 + c1) : (c0 - c1);
+        Float xMax = (col + 2 == m_size.x || c1 == 0) ? OneMinusEpsilon : Float(1);
+        sample.x = Clamp(sample.x, Float(0), xMax);
 
+        // The patch size itself is rounded to float, even in a double build.
         return {
-            Point2f((col + sample.x) * m_patch_size.x, (row + sample.y) * m_patch_size.y),
+            Point2f(std::min((col + sample.x) * m_patch_size.x, OneMinusEpsilon),
+                    std::min((row + sample.y) * m_patch_size.y, OneMinusEpsilon)),
             ((1.f - sample.x) * c0 + sample.x * c1) * HProd(m_inv_patch_size)};
     }
 
@@ -2138,7 +2170,10 @@ class PiecewiseLinear2D {
               r1 = lookup<Dimension>(m_conditional_cdf.data(), offset + (m_size.x * 2 - 1),
                                      slice_size, param_weight);
 
-        sample.x /= (1.f - sample.y) * r0 + sample.y * r1;
+        Float mass = (1.f - sample.y) * r0 + sample.y * r1;
+        if (!(mass > 0))
+            return {Point2f(0, 0), 0};
+        sample.x /= mass;
 
         /* Invert the Y component */
         sample.y *= r0 + .5f * sample.y * (r1 - r0);

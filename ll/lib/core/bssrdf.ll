@@ -2869,6 +2869,23 @@ fill_hdr:
   ret i32 1
 }
 
+; CDF entries are stored in binary32. For a positive total at or below
+; 2^-128, taking the reciprocal first would overflow.
+define internal float @pl2d_normalize(float %v, float %tot, float %inv, i1 %valid, i1 %tiny) nounwind memory(none) alwaysinline {
+entry:
+  br i1 %valid, label %scale, label %empty
+scale:
+  br i1 %tiny, label %divide, label %mul
+divide:
+  %ratio = fdiv float %v, %tot
+  ret float %ratio
+mul:
+  %result = fmul float %v, %inv
+  ret float %result
+empty:
+  ret float 0.0
+}
+
 ; Build normalized PiecewiseLinear2D<2> with conditional + marginal CDFs (exact v4 double-precision integration)
 ; Keeps contiguous [n_phi][n_theta][y][x] and [n_phi][n_theta][y] row-major layout (4-byte stride along x for L1-dense col_bs!)
 define internal i32 @pl2d_init_cdf(ptr %pl, ptr %src_bytes, i32 %xSize, i32 %ySize, i32 %p0_sz, i32 %p1_sz, ptr %p0_v, ptr %p1_v) nounwind {
@@ -3067,8 +3084,10 @@ norm_prep:
   %t_pos = fcmp ogt float %tot, 0.0
   %t_fin = fcmp olt float %tot, f0x7F800000
   %t_ok = and i1 %t_pos, %t_fin
-  %inv_t = fdiv float 1.0, %tot
-  %norm = select i1 %t_ok, float %inv_t, float 0.0
+  %tiny = fcmp ole float %tot, f0x00200000
+  %normal = fcmp ogt float %tot, f0x00200000
+  %den = select i1 %normal, float %tot, float 1.0
+  %inv_t = fdiv float 1.0, %den
   br label %norm_val_loop
 
 norm_val_loop:
@@ -3079,11 +3098,11 @@ norm_val_loop:
 norm_val_step:
   %cc_np = getelementptr float, ptr %cc_sl, i64 %ni
   %cc_nv = load float, ptr %cc_np, align 4
-  %cc_sc = fmul float %cc_nv, %norm
+  %cc_sc = call float @pl2d_normalize(float %cc_nv, float %tot, float %inv_t, i1 %t_ok, i1 %tiny)
   %ni_b = shl i64 %ni, 2
   %src_np = getelementptr i8, ptr %src_sl, i64 %ni_b
   %src_nv = load float, ptr %src_np, align 1
-  %dst_sc = fmul float %src_nv, %norm
+  %dst_sc = call float @pl2d_normalize(float %src_nv, float %tot, float %inv_t, i1 %t_ok, i1 %tiny)
   %dst_np = getelementptr float, ptr %dst_sl, i64 %ni
   store float %cc_sc, ptr %cc_np, align 4
   store float %dst_sc, ptr %dst_np, align 4
@@ -3098,7 +3117,7 @@ norm_m_loop:
 norm_m_step:
   %mc_np = getelementptr float, ptr %mc_sl, i64 %mi
   %mc_nv = load float, ptr %mc_np, align 4
-  %mc_sc = fmul float %mc_nv, %norm
+  %mc_sc = call float @pl2d_normalize(float %mc_nv, float %tot, float %inv_t, i1 %t_ok, i1 %tiny)
   store float %mc_sc, ptr %mc_np, align 4
   %mi1 = add i64 %mi, 1
   br label %norm_m_loop
@@ -4140,6 +4159,11 @@ entry:
   %d_base = add i64 %dp0_off, %dp1_off
 
   ; Step 1: Sample row via branchless binary search on contiguous mcdf[phi][theta][y]
+  ; Cap the target at the actual last binary32 marginal CDF entry.
+  %ym1_64 = sub i64 %ys64, 1
+  %m_last_i = add i64 %m_base, %ym1_64
+  %m_last = call float @pl2d_lookup2_t(ptr %mcdf, i64 %m_last_i, i64 %m_phi_stride, i64 %m_th, i1 %is_aniso, float %w00, float %w01, float %w10, float %w11)
+  %sy_t = call float @llvm.minnum.f32(float %sy0, float %m_last)
   %ym2 = sub i32 %ys, 2
   br i1 %is_aniso, label %row_bs_aniso, label %row_prep_iso
 
@@ -4164,7 +4188,7 @@ row_step_iso:
   %ri_v1 = load float, ptr %ri_q1, align 4
   %ri_t1 = fmul float %ri_v1, %w11
   %ri_mv = call float @llvm.fma.f32(float %ri_v0, float %w10, float %ri_t1)
-  %ri_lt = fcmp olt float %ri_mv, %sy0
+  %ri_lt = fcmp olt float %ri_mv, %sy_t
   %ri_m1 = add i32 %ri_mid, 1
   %ri_h1 = add i32 %ri_half, 1
   %ri_rem = sub i32 %ri_sz, %ri_h1
@@ -4184,7 +4208,7 @@ row_step_aniso:
   %ra_mid64 = sext i32 %ra_mid to i64
   %ra_mi = add i64 %m_base, %ra_mid64
   %ra_mv = call float @pl2d_lookup2_aniso(ptr %mcdf, i64 %ra_mi, i64 %m_phi_stride, i64 %m_th, float %w00, float %w01, float %w10, float %w11)
-  %ra_lt = fcmp olt float %ra_mv, %sy0
+  %ra_lt = fcmp olt float %ra_mv, %sy_t
   %ra_m1 = add i32 %ra_mid, 1
   %ra_h1 = add i32 %ra_half, 1
   %ra_rem = sub i32 %ra_sz, %ra_h1
@@ -4203,7 +4227,7 @@ row_done:
 
   %m_ri = add i64 %m_base, %row64
   %m_rv = call float @pl2d_lookup2_t(ptr %mcdf, i64 %m_ri, i64 %m_phi_stride, i64 %m_th, i1 %is_aniso, float %w00, float %w01, float %w10, float %w11)
-  %sy_rem = fsub float %sy0, %m_rv
+  %sy_rem = fsub float %sy_t, %m_rv
 
   %row_yoff = mul i64 %row64, %xs64
   %off = add i64 %d_base, %row_yoff
@@ -4217,7 +4241,9 @@ row_done:
   %r_sum = fadd float %r0, %r1
   %r_adiff = call float @llvm.fabs.f32(float %r_diff)
   %r_thr = fmul float f0x38D1B717, %r_sum ; 1e-4 * (r0 + r1)
-  %r_const = fcmp olt float %r_adiff, %r_thr
+  %r_equal = fcmp oeq float %r0, %r1
+  %r_close = fcmp olt float %r_adiff, %r_thr
+  %r_const = or i1 %r_equal, %r_close
   %ry_lin_n = fmul float 2.0, %sy_rem
   %r0_sq = fmul float %r0, %r0
   %ry_q0 = fmul float %ry_lin_n, %r_diff
@@ -4226,19 +4252,26 @@ row_done:
   %ry_q_n = fsub float %r0, %ry_sq
   %ry_num = select i1 %r_const, float %ry_lin_n, float %ry_q_n
   %ry_den = select i1 %r_const, float %r_sum, float %r_diff
-  %ry_den_ok = fcmp one float %ry_den, 0.0
+  %ry_den_ok = fcmp ogt float %r_sum, 0.0
   br i1 %ry_den_ok, label %col_init, label %ret_zero
 
 col_init:
   %sy_div = fdiv float %ry_num, %ry_den
-  %sy = call float @bss_clamp_nan(float %sy_div, float 0.0, float 1.0)
+  %r_last = icmp eq i32 %row, %ym2
+  %r_empty = fcmp oeq float %r1, 0.0
+  %r_open = or i1 %r_last, %r_empty
+  %sy_max = select i1 %r_open, float f0x3F7FFFFF, float 1.0
+  %sy = call float @bss_clamp_nan(float %sy_div, float 0.0, float %sy_max)
   %omsy = fsub float 1.0, %sy
 
   ; Step 2: Sample column via branchless binary search on contiguous ccdf[phi][theta][y][x] (4B stride along x!)
   %r1_sy = fmul float %sy, %r1
   %row_int.mul = fmul float %omsy, %r0
   %row_int = fadd float %r1_sy, %row_int.mul
-  %sx_t = fmul float %sx0, %row_int
+  ; In FP32 the last conditional fetch is row_int. In FP64 its inputs
+  ; and result round to binary32 separately (see measured_float_boundaries).
+  %sx_target = fmul float %sx0, %row_int
+  %sx_t = call float @llvm.minnum.f32(float %sx_target, float %row_int)
   %xm2 = sub i32 %xs, 2
   br i1 %is_aniso, label %col_bs_aniso, label %col_prep_iso
 
@@ -4340,7 +4373,9 @@ col_done:
   %c_sum = fadd float %c0, %c1
   %c_adiff = call float @llvm.fabs.f32(float %c_diff)
   %c_thr = fmul float f0x38D1B717, %c_sum
-  %c_const = fcmp olt float %c_adiff, %c_thr
+  %c_equal = fcmp oeq float %c0, %c1
+  %c_close = fcmp olt float %c_adiff, %c_thr
+  %c_const = or i1 %c_equal, %c_close
   %cx_lin_n = fmul float 2.0, %sx_rem
   %c0_sq = fmul float %c0, %c0
   %cx_q0 = fmul float %cx_lin_n, %c_diff
@@ -4349,20 +4384,26 @@ col_done:
   %cx_q_n = fsub float %c0, %cx_sq
   %cx_num = select i1 %c_const, float %cx_lin_n, float %cx_q_n
   %cx_den = select i1 %c_const, float %c_sum, float %c_diff
-  %cx_den_ok = fcmp one float %cx_den, 0.0
+  %cx_den_ok = fcmp ogt float %c_sum, 0.0
   br i1 %cx_den_ok, label %emit, label %ret_zero
 
 emit:
   %sx_div = fdiv float %cx_num, %cx_den
-  %sx = call float @bss_clamp_nan(float %sx_div, float 0.0, float 1.0)
+  %c_last = icmp eq i32 %col, %xm2
+  %c_empty = fcmp oeq float %c1, 0.0
+  %c_open = or i1 %c_last, %c_empty
+  %sx_max = select i1 %c_open, float f0x3F7FFFFF, float 1.0
+  %sx = call float @bss_clamp_nan(float %sx_div, float 0.0, float %sx_max)
   %omsx = fsub float 1.0, %sx
 
   %col_f = sitofp i32 %col to float
   %row_f = sitofp i32 %row to float
   %px_c = fadd float %col_f, %sx
   %py_r = fadd float %row_f, %sy
-  %out_x = fmul float %px_c, %patch_x
-  %out_y = fmul float %py_r, %patch_y
+  %out_x_raw = fmul float %px_c, %patch_x
+  %out_x = call float @llvm.minnum.f32(float %out_x_raw, float f0x3F7FFFFF)
+  %out_y_raw = fmul float %py_r, %patch_y
+  %out_y = call float @llvm.minnum.f32(float %out_y_raw, float f0x3F7FFFFF)
 
   %sx_c1 = fmul float %sx, %c1
   %pdf_raw.mul = fmul float %omsx, %c0
@@ -4538,9 +4579,14 @@ inv_finish:
   %row_int.mul = fmul float %omfy, %r0
   %row_int = fadd float %fy_r1, %row_int.mul
   %ri_ok = fcmp ogt float %row_int, 0.0
+  br i1 %ri_ok, label %invert, label %empty
+
+empty:
+  ret %struct.PLSample zeroinitializer
+
+invert:
   %x_div = fdiv float %x1, %row_int
-  %x_sel = select i1 %ri_ok, float %x_div, float 0.0
-  %out_x = call float @bss_clamp_nan(float %x_sel, float 0.0, float 1.0)
+  %out_x = call float @bss_clamp_nan(float %x_div, float 0.0, float 1.0)
 
   ; Invert Y
   %rdiff = fsub float %r1, %r0

@@ -1837,6 +1837,16 @@ fn pl2d_init_raw(pl: usize, src_bytes: usize, xSize: i32, ySize: i32, p0_sz: i32
     return 1
 }
 
+// The tables are binary32 even when evaluating a double-precision BSDF.
+// A reciprocal overflows when the positive total is at most 2^-128.
+fn pl2d_normalize(v: f64, total: f64, inv: f64, valid: bool, tiny: bool) -> f64 {
+    if !valid {
+        return 0.0
+    }
+    let scaled = if tiny { v / total } else { v * inv }
+    return scaled as f32 as f64
+}
+
 // Build normalized PiecewiseLinear2D<2> with conditional + marginal CDFs (exact v4 double-precision integration)
 // Keeps contiguous [n_phi][n_theta][y][x] and [n_phi][n_theta][y] row-major layout (4-byte stride along x for L1-dense col_bs.)
 fn pl2d_init_cdf(pl: usize, src_bytes: usize, xSize: i32, ySize: i32, p0_sz: i32, p1_sz: i32, p0_v: usize, p1_v: usize) -> i32 {
@@ -1948,7 +1958,8 @@ fn pl2d_init_cdf(pl: usize, src_bytes: usize, xSize: i32, ySize: i32, p0_sz: i32
             let tot: f64 = mem.load_f64(mc_sl + ym1_64 as usize * 8)
             let t_pos: bool = tot > 0.0
             let t_ok: bool = t_pos && (tot < mem.f64_from_bits(0x7ff0000000000000))
-            let norm: f64 = if t_ok { (1.0 / tot) as f32 as f64 } else { 0.0 }
+            let tiny = tot <= mem.f32_from_bits(0x00200000) as f64
+            let norm: f64 = if t_ok && !tiny { (1.0 / tot) as f32 as f64 } else { 0.0 }
             var ni: i64 = 0
             var mi: i64 = 0
             loop {
@@ -1959,15 +1970,15 @@ fn pl2d_init_cdf(pl: usize, src_bytes: usize, xSize: i32, ySize: i32, p0_sz: i32
                 let cc_np: usize = cc_sl + ni as usize * 8
                 let cc_nv: f64 = mem.load_f64(cc_np)
                 let bf32_4: f32 = mem.load_f32(src_sl + (ni << 2) as usize)
-                mem.store_f64(cc_np, (cc_nv * norm) as f32 as f64)
-                mem.store_f64(dst_sl + ni as usize * 8, (bf32_4 as f64 * norm) as f32 as f64)
+                mem.store_f64(cc_np, pl2d_normalize(cc_nv, tot, norm, t_ok, tiny))
+                mem.store_f64(dst_sl + ni as usize * 8, pl2d_normalize(bf32_4 as f64, tot, norm, t_ok, tiny))
                 let ni1: i64 = ni + 1
                 ni = ni1
             }
             while !(mi >= y64) {
                 let mc_np: usize = mc_sl + mi as usize * 8
                 let mc_nv: f64 = mem.load_f64(mc_np)
-                mem.store_f64(mc_np, (mc_nv * norm) as f32 as f64)
+                mem.store_f64(mc_np, pl2d_normalize(mc_nv, tot, norm, t_ok, tiny))
                 let mi1: i64 = mi + 1
                 mi = mi1
             }
@@ -2616,8 +2627,9 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let data_value: usize = mem.load_usize(pl + layout.PL2D_VALUES)
     let mcdf: usize = mem.load_usize(pl + layout.PL2D_MARGINAL_CDF)
     let ccdf: usize = mem.load_usize(pl + layout.PL2D_CONDITIONAL_CDF)
-    let sx0: f64 = bss_clamp_nan(sample_in.x, 1.1102230246251565e-16, 0.9999999999999999)
-    let sy0: f64 = bss_clamp_nan(sample_in.y, 1.1102230246251565e-16, 0.9999999999999999)
+    let end: f64 = 0.9999999999999999
+    let sx0: f64 = bss_clamp_nan(sample_in.x, 1.1102230246251565e-16, end)
+    let sy0: f64 = bss_clamp_nan(sample_in.y, 1.1102230246251565e-16, end)
     let w00: f64 = pw0.weight0
     let w01: f64 = pw0.weight1
     let w10: f64 = pw1.weight0
@@ -2638,6 +2650,9 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let phi_stride: i64 = sl_sz64 * nth64
     let dp0_off: i64 = if is_aniso { idx0_64 * phi_stride } else { 0 }
     let d_base: i64 = dp0_off + (idx1_64 * d_th)
+    // Bound the search by the last marginal CDF entry as fetched in binary32.
+    let m_last = pl2d_lookup2_t(mcdf, m_base + (ys64 - 1), m_phi_stride, m_th, is_aniso, w00, w01, w10, w11) as f32 as f64
+    let sy_t = if m_last < sy0 { m_last } else { sy0 }
     let ym2: i32 = ys - 2
     var r_fi: i32 = 0
     if is_aniso {
@@ -2651,7 +2666,7 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
             let ra_half: i32 = (ra_sz as u32 >> 1 as u32) as i32
             let ra_mid: i32 = ra_fi + ra_half
             let ra_mv: f64 = pl2d_lookup2_aniso(mcdf, m_base + ra_mid as i64, m_phi_stride, m_th, w00, w01, w10, w11)
-            let ra_lt: bool = ra_mv as f32 as f64 < sy0
+            let ra_lt: bool = ra_mv as f32 as f64 < sy_t
             let ra_m1: i32 = ra_mid + 1
             let ra_rem: i32 = ra_sz - (ra_half + 1)
             let ra_fi_n: i32 = if ra_lt { ra_m1 } else { ra_fi }
@@ -2675,7 +2690,7 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
             let ri_v0: f64 = mem.load_f64(m_p0 + ri_mid64 as usize * 8)
             let ri_v1: f64 = mem.load_f64(m_p1 + ri_mid64 as usize * 8)
             let ri_mv: f64 = ffi.fma_f64(ri_v0, w10, ri_v1 * w11)
-            let ri_lt: bool = ri_mv as f32 as f64 < sy0
+            let ri_lt: bool = ri_mv as f32 as f64 < sy_t
             let ri_m1: i32 = ri_mid + 1
             let ri_rem: i32 = ri_sz - (ri_half + 1)
             let ri_fi_n: i32 = if ri_lt { ri_m1 } else { ri_fi }
@@ -2689,7 +2704,7 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let row: i32 = if row_c0 > ym2 { ym2 } else { row_c0 }
     let row64: i64 = row as i64
     let m_rv: f64 = pl2d_lookup2_t(mcdf, m_base + row64, m_phi_stride, m_th, is_aniso, w00, w01, w10, w11)
-    let sy_rem: f64 = sy0 - m_rv as f32 as f64
+    let sy_rem: f64 = sy_t - m_rv as f32 as f64
     let off: i64 = d_base + (row64 * xs64)
     let r0_i: i64 = off + (xs64 - 1)
     let r1_i: i64 = r0_i + xs64
@@ -2698,19 +2713,24 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let r_diff: f64 = r0 - r1
     let r_sum: f64 = r0 + r1
     let r_adiff: f64 = ffi.fabs_f64(r_diff)
-    let r_const: bool = r_adiff < (9.999999747378752e-5 * r_sum)
+    let r_const: bool = r0 == r1 || r_adiff < (9.999999747378752e-5 * r_sum)
     let ry_lin_n: f64 = 2.0 * sy_rem
     let r0_sq: f64 = r0 * r0
     let ry_sq: f64 = ffi.lml_safe_sqrt_f64(r0_sq - (ry_lin_n * r_diff))
     let ry_num: f64 = if r_const { ry_lin_n } else { r0 - ry_sq }
     let ry_den: f64 = if r_const { r_sum } else { r_diff }
-    if !(ry_den < 0.0 || ry_den > 0.0) {
+    if !(r_sum > 0.0) {
         return rec.zero_plsample()
     }
-    let sy: f64 = bss_clamp_nan(ry_num / ry_den, 0.0, 1.0)
+    let sy_max = if row == ym2 || r1 == 0.0 { end } else { 1.0 }
+    let sy: f64 = bss_clamp_nan(ry_num / ry_den, 0.0, sy_max)
     let omsy: f64 = 1.0 - sy
     let r1_sy: f64 = sy * r1
-    let sx_t: f64 = sx0 * (r1_sy + (omsy * r0))
+    let row_int = r1_sy + (omsy * r0)
+    let sx_target = sx0 * row_int
+    // The cap uses the same precision as the conditional search.
+    let last = (omsy * (r0 as f32 as f64) + sy * (r1 as f32 as f64)) as f32 as f64
+    let sx_t = if last < sx_target { last } else { sx_target }
     let xm2: i32 = xs - 2
     var c_fi: i32 = 0
     if is_aniso {
@@ -2789,21 +2809,24 @@ fn pl2d_sample2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let c_diff: f64 = c0 - c1
     let c_sum: f64 = c0 + c1
     let c_adiff: f64 = ffi.fabs_f64(c_diff)
-    let c_const: bool = c_adiff < (9.999999747378752e-5 * c_sum)
+    let c_const: bool = c0 == c1 || c_adiff < (9.999999747378752e-5 * c_sum)
     let cx_lin_n: f64 = 2.0 * sx_rem
     let c0_sq: f64 = c0 * c0
     let cx_sq: f64 = ffi.lml_safe_sqrt_f64(c0_sq - (cx_lin_n * c_diff))
     let cx_num: f64 = if c_const { cx_lin_n } else { c0 - cx_sq }
     let cx_den: f64 = if c_const { c_sum } else { c_diff }
-    if !(cx_den < 0.0 || cx_den > 0.0) {
+    if !(c_sum > 0.0) {
         return rec.zero_plsample()
     }
-    let sx: f64 = bss_clamp_nan(cx_num / cx_den, 0.0, 1.0)
+    let sx_max = if col == xm2 || c1 == 0.0 { end } else { 1.0 }
+    let sx: f64 = bss_clamp_nan(cx_num / cx_den, 0.0, sx_max)
     let omsx: f64 = 1.0 - sx
     let px_c: f64 = col as f64 + sx
     let py_r: f64 = row as f64 + sy
-    let out_x: f64 = px_c * patch_x
-    let out_y: f64 = py_r * patch_y
+    let raw_x = px_c * patch_x
+    let out_x = if raw_x > end { end } else { raw_x }
+    let raw_y = py_r * patch_y
+    let out_y = if raw_y > end { end } else { raw_y }
     let sx_c1: f64 = sx * c1
     let pdf: f64 = (sx_c1 + (omsx * c0)) * esc
     let v2_0: rec.Vec2f = rec.Vec2f { x: out_x, y: 0.0 }
@@ -2930,8 +2953,10 @@ fn pl2d_invert2_pw(pl: usize, sample_in: rec.Vec2f, pw0: rec.ParamWeight, pw1: r
     let x1: f64 = x0 + (fy_cv1 + (omfy * cv0))
     let fy_r1: f64 = fy * r1
     let row_int: f64 = fy_r1 + (omfy * r0)
-    let ri_ok: bool = row_int > 0.0
-    let out_x: f64 = bss_clamp_nan(if ri_ok { x1 / row_int } else { 0.0 }, 0.0, 1.0)
+    if !(row_int > 0.0) {
+        return rec.zero_plsample()
+    }
+    let out_x: f64 = bss_clamp_nan(x1 / row_int, 0.0, 1.0)
     let rdiff: f64 = r1 - r0
     let out_y: f64 = bss_clamp_nan((fy * (r0 + ((0.5 * fy) * rdiff))) + mc, 0.0, 1.0)
     let pdf: f64 = pdf_raw * esc

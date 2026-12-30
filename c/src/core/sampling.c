@@ -658,10 +658,22 @@ void pbrt_pl2d_init(PiecewiseLinear2D *pl, const Float *data, i32 x_size, i32 y_
                                (f64)ccdf[(usize)(y + 2) * (usize)x_size - 1]);
                 mcdf[y + 1] = (f32)msum;
             }
-            f32 inv_norm = mcdf[y_size - 1] > 0 ? 1.f / (f32)mcdf[y_size - 1] : 0.f;
-            for (usize i = 0; i < n_values; ++i) ccdf[i] = (f32)ccdf[i] * inv_norm;
-            for (i32 i = 0; i < y_size; ++i) mcdf[i] = (f32)mcdf[i] * inv_norm;
-            for (usize i = 0; i < n_values; ++i) dout[i] = (f32)din[i] * inv_norm;
+            f32 total = (f32)mcdf[y_size - 1];
+            if (!(total > 0) || !c_isfinitef(total)) {
+                memset(ccdf, 0, n_values * sizeof(Float));
+                memset(mcdf, 0, (usize)y_size * sizeof(Float));
+                memset(dout, 0, n_values * sizeof(Float));
+            } else if (total <= 0x1p-128f) {
+                // Only divide directly when the float reciprocal would overflow.
+                for (usize i = 0; i < n_values; ++i) ccdf[i] = (f32)ccdf[i] / total;
+                for (i32 i = 0; i < y_size; ++i) mcdf[i] = (f32)mcdf[i] / total;
+                for (usize i = 0; i < n_values; ++i) dout[i] = (f32)din[i] / total;
+            } else {
+                f32 inv_norm = 1.f / total;
+                for (usize i = 0; i < n_values; ++i) ccdf[i] = (f32)ccdf[i] * inv_norm;
+                for (i32 i = 0; i < y_size; ++i) mcdf[i] = (f32)mcdf[i] * inv_norm;
+                for (usize i = 0; i < n_values; ++i) dout[i] = (f32)din[i] * inv_norm;
+            }
 
             mcdf += y_size;
             ccdf += n_values;
@@ -752,12 +764,25 @@ Float pbrt_pl2d_eval2(const PiecewiseLinear2D *pl, Vec2f pos, const PL2DAngles *
     return pl2d_eval_impl(pl, pos, 2, angles->offset, angles->weights);
 }
 
+/* Invert one positive-mass cell. Keep shared knots exact, but never
+ * extrapolate past a zero endpoint or wrap the last azimuth to zero. */
+PBRT_INLINE Float pl2d_sample_cell(Float u, Float a, Float b, bool last) {
+    bool flat = a == b || cf_fabs(a - b) < 1e-4f * (a + b);
+    Float t = flat ? PBRT_F(2.0) * u : a - cf_safe_sqrt(a * a - PBRT_F(2.0) * u * (a - b));
+    t /= flat ? a + b : a - b;
+    return cf_clamp(t, 0, last || b == 0 ? PBRT_ONE_MINUS_EPS : PBRT_F(1.0));
+}
+
 PBRT_INLINE PLSample pl2d_sample_impl(const PiecewiseLinear2D *pl, Vec2f u, i32 dim,
                                   u32 slice_offset, const Float *pw) {
     Float sx = cf_clamp(u.x, PBRT_F(1.0) - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
     Float sy = cf_clamp(u.y, PBRT_F(1.0) - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
 
     u32 m_off = slice_offset * (u32)pl->size_y;
+    /* Rounding the stored CDF can put the target in an empty trailing cell. */
+    u32 height = (u32)pl->size_y;
+    Float marginal = (f32)pl2d_lookup(pl, pl->marginal_cdf, m_off + height - 1, height, pw, dim);
+    sy = cf_min(sy, marginal);
     /* Binary search marginal CDF: last idx where fetch_marginal(idx) < sy */
     isize sz = (isize)pl->size_y - 2, first = 1;
     while (sz > 0) {
@@ -776,12 +801,12 @@ PBRT_INLINE PLSample pl2d_sample_impl(const PiecewiseLinear2D *pl, Vec2f u, i32 
     Float r0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)pl->size_x - 1u, slice_size, pw, dim);
     Float r1 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)(pl->size_x * 2 - 1), slice_size, pw, dim);
 
-    bool is_const = cf_fabs(r0 - r1) < 1e-4f * (r0 + r1);
-    sy = is_const ? (PBRT_F(2.0) * sy) : (r0 - cf_safe_sqrt(r0 * r0 - PBRT_F(2.0) * sy * (r0 - r1)));
-    Float rden = is_const ? (r0 + r1) : (r0 - r1);
-    sy = (rden != PBRT_F(0.0)) ? (sy / rden) : PBRT_F(0.0);
-
+    if (!(r0 + r1 > 0)) return (PLSample){};
+    sy = pl2d_sample_cell(sy, r0, r1, row + 2 == height);
     sx *= (PBRT_F(1.0) - sy) * r0 + sy * r1;
+    /* Match the float lookups and final float rounding used in the search. */
+    Float conditional = (f32)((PBRT_F(1.0) - sy) * (f32)r0 + sy * (f32)r1);
+    sx = cf_min(sx, conditional);
 
     sz = (isize)pl->size_x - 2; first = 1;
     while (sz > 0) {
@@ -807,14 +832,13 @@ PBRT_INLINE PLSample pl2d_sample_impl(const PiecewiseLinear2D *pl, Vec2f u, i32 
     Float c0 = cf_fma(PBRT_F(1.0) - sy, v00, sy * v01);
     Float c1 = cf_fma(PBRT_F(1.0) - sy, v10, sy * v11);
 
-    is_const = cf_fabs(c0 - c1) < 1e-4f * (c0 + c1);
-    sx = is_const ? (PBRT_F(2.0) * sx) : (c0 - cf_safe_sqrt(c0 * c0 - PBRT_F(2.0) * sx * (c0 - c1)));
-    Float cden = is_const ? (c0 + c1) : (c0 - c1);
-    sx = (cden != PBRT_F(0.0)) ? (sx / cden) : PBRT_F(0.0);
+    if (!(c0 + c1 > 0)) return (PLSample){};
+    sx = pl2d_sample_cell(sx, c0, c1, col + 2 == (u32)pl->size_x);
 
     Float hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
     return (PLSample){
-        { ((Float)col + sx) * pl->patch_size.x, ((Float)row + sy) * pl->patch_size.y },
+        { cf_min(((Float)col + sx) * pl->patch_size.x, PBRT_ONE_MINUS_EPS),
+          cf_min(((Float)row + sy) * pl->patch_size.y, PBRT_ONE_MINUS_EPS) },
         ((PBRT_F(1.0) - sx) * c0 + sx * c1) * hprod
     };
 }
@@ -862,7 +886,8 @@ PBRT_INLINE PLSample pl2d_invert_impl(const PiecewiseLinear2D *pl, Vec2f sample,
     Float r0 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)pl->size_x - 1u, slice_size, pw, dim);
     Float r1 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)(pl->size_x * 2 - 1), slice_size, pw, dim);
     Float rinterp = (PBRT_F(1.0) - sy) * r0 + sy * r1;
-    sx = (rinterp > PBRT_F(0.0)) ? (sx / rinterp) : PBRT_F(0.0);
+    if (!(rinterp > 0)) return (PLSample){};
+    sx /= rinterp;
 
     sy *= r0 + PBRT_F(0.5) * sy * (r1 - r0);
     u32 m_off = (u32)py + (slice_offset * (u32)pl->size_y);

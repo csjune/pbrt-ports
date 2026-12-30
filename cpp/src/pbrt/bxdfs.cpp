@@ -955,11 +955,15 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> MeasuredBxDF::Sample_f(Vector3f wo, Floa
     auto s = brdf->luminance.SampleWithParams(u, params2);
     u = s.p;
     Float lum_pdf = s.pdf;
+    if (!(lum_pdf > 0) || !IsFinite(lum_pdf))
+        return {};
 
     // Sample visible normal distribution of measured BRDF
     s = brdf->vndf.SampleWithParams(u, params2);
     Point2f u_wm = s.p;
     Float pdf = s.pdf;
+    if (!(pdf > 0) || !IsFinite(pdf))
+        return {};
 
     // Map from microfacet normal to incident direction
     Float phi_m = u2phi(u_wm.y), theta_m = u2theta(u_wm.x);

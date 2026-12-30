@@ -3541,6 +3541,44 @@ fn test_measured_brdf() {
     c_check(sample.f.w == mem.f64_from_bits(0x3fbcfd6edc6fcc4b))
     c_check(sample.pdf == mem.f64_from_bits(0x3fc61bfa9489d8ba))
     c_check(pole_pdf == mem.f64_from_bits(0x41045855605e1dde))
+    // The VNDF row inversion rounds just above one. Keep the small azimuth offset.
+    let edge_z: f64 = 0.734375
+    let edge_wo = rec.Vec3f { x: ffi.sqrt_f64(1.0 - edge_z * edge_z), y: 0.0, z: edge_z }
+    let edge = bssrdf.measured_bsdf_sample(mat, edge_wo, rec.Vec2f { x: 0.25, y: mem.f64_from_bits(0x3fefffffffffffff) }, wl)
+    let reval = bssrdf.measured_bsdf_f_and_pdf(mat, edge_wo, edge.wi, wl, pdf)
+    c_check(reval.x == mem.f64_from_bits(0x3fc975c4cb8c2800))
+    c_check(bssrdf.measured_bsdf_pdf(mat, edge_wo, edge.wi) == mem.f64_from_bits(0x3fe23dee28fb17f3))
+    c_check(edge.wi.x == mem.f64_from_bits(0xbfeb04b0e619283c))
+    c_check(edge.wi.y == mem.f64_from_bits(0x3ca81dca8d7cfa52))
+    c_check(edge.wi.z == mem.f64_from_bits(0x3fe1258fb934fe5c))
+    c_check(edge.f.x == mem.f64_from_bits(0x3fc975c4cf163021))
+    c_check(edge.pdf == mem.f64_from_bits(0x3fe23dee2c98b552))
+    // The 3x3 VNDF has theta slices at 0, .5, .875, 1. The first is the
+    // outer product of (7,3,7), the middle two of (2,0,2), and the last is
+    // zero. The uniform 2x2 luminance is 2^-128 on the first slice and 1
+    // elsewhere. Only the middle spectra vary from 1 to 2 along y.
+    let cell_id = bssrdf.measured_bsdf_load(mem.literal("tests/data/measured-cell.bsdf"))
+    c_check(cell_id >= 0)
+    if cell_id >= 0 {
+        mem.store_i32(mat + layout.PBRT_MATERIAL_TEXTURE0, cell_id)
+        // Preserve exact interior knots with positive density on both sides.
+        let row = bssrdf.measured_bsdf_sample(mat, pole, rec.Vec2f { x: 0.25, y: 0.5 }, wl)
+        c_check(row.pdf == mem.f64_from_bits(0x3fe453f1a227368d))
+        let column = bssrdf.measured_bsdf_sample(mat, pole, rec.Vec2f { x: 0.5, y: 0.875 }, wl)
+        c_check(column.pdf == mem.f64_from_bits(0x3fab7d57d44eaf1e))
+        // A zero-density knot stays on the positive side of the interval.
+        let sparse = bssrdf.measured_bsdf_sample(mat, edge_wo, rec.Vec2f { x: 0.5, y: 0.5 }, wl)
+        c_check(sparse.pdf == mem.f64_from_bits(0x39320f8ffbe2a742))
+        // An empty conditional row inverts to (0,0), not the middle spectrum.
+        let mirror = rec.Vec3f { x: -edge_wo.x, y: 0.0, z: edge_z }
+        let empty_f = bssrdf.measured_bsdf_f_and_pdf(mat, edge_wo, mirror, wl, pdf)
+        c_check(empty_f.x == mem.f64_from_bits(0x3fd5c9882b931057))
+        c_check(mem.load_f64(pdf) == 0.0)
+        // An all-zero VNDF must produce no sample.
+        let zero_wo = rec.Vec3f { x: ffi.sqrt_f64(0.75), y: 0.0, z: 0.5 }
+        let zero_s = bssrdf.measured_bsdf_sample(mat, zero_wo, rec.Vec2f { x: 0.5, y: 0.5 }, wl)
+        c_check(zero_s.pdf == 0.0)
+    }
     c_end()
 }
 

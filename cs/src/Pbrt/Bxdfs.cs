@@ -2076,10 +2076,14 @@ public sealed class MeasuredBxDF : BxDF
         PiecewiseLinear2DParam2 params2 = brdf.luminance.LookupParams2(phi_o, theta_o);
 
         PLSample s = brdf.luminance.SampleWithParams(u, in params2);
+        if (!(s.pdf > 0) || !Float.IsFinite(s.pdf))
+            return null;
         u = s.p;
         Float lum_pdf = s.pdf;
 
         s = brdf.vndf.SampleWithParams(u, in params2);
+        if (!(s.pdf > 0) || !Float.IsFinite(s.pdf))
+            return null;
         Point2f u_wm = s.p;
         Float pdf = s.pdf;
 

@@ -914,10 +914,22 @@ pub const PiecewiseLinear2D = struct {
                     msum += 0.5 * (@as(f64, @floatCast(ccdf[(y + 1) * x_size - 1])) + @as(f64, @floatCast(ccdf[(y + 2) * x_size - 1])));
                     mcdf[y + 1] = @as(f32, @floatCast(msum));
                 }
-                const inv_norm: Float = if (mcdf[y_size - 1] > 0.0) stored(1.0 / mcdf[y_size - 1]) else 0.0;
-                for (0..n_values) |k| ccdf[k] = stored(ccdf[k] * inv_norm);
-                for (0..y_size) |k| mcdf[k] = stored(mcdf[k] * inv_norm);
-                for (0..n_values) |k| dout[k] = stored(stored(din[k]) * inv_norm);
+                const total: f32 = @floatCast(mcdf[y_size - 1]);
+                if (!(total > 0) or !std.math.isFinite(total)) {
+                    @memset(ccdf, 0);
+                    @memset(mcdf, 0);
+                    @memset(dout, 0);
+                } else if (total <= 0x1p-128) {
+                    // Only divide directly when the float reciprocal would overflow.
+                    for (ccdf) |*v| v.* = @as(f32, @floatCast(v.*)) / total;
+                    for (mcdf) |*v| v.* = @as(f32, @floatCast(v.*)) / total;
+                    for (dout, din) |*v, x| v.* = @as(f32, @floatCast(x)) / total;
+                } else {
+                    const inv_norm: Float = @as(f32, 1.0) / total;
+                    for (0..n_values) |k| ccdf[k] = stored(ccdf[k] * inv_norm);
+                    for (0..y_size) |k| mcdf[k] = stored(mcdf[k] * inv_norm);
+                    for (0..n_values) |k| dout[k] = stored(stored(din[k]) * inv_norm);
+                }
             }
         } else {
             const hprod = pl.inv_patch_size.x * pl.inv_patch_size.y;
@@ -1048,10 +1060,24 @@ pub const PiecewiseLinear2D = struct {
         return pl.evalImpl(pos, 2, ang.offset, &ang.weights);
     }
 
+    // Invert one positive-mass cell. Keep shared knots exact, but never
+    // extrapolate past a zero endpoint or wrap the last azimuth to zero.
+    inline fn sampleCell(u: Float, a: Float, b: Float, last: bool) Float {
+        const flat = a == b or m.cfFabs(a - b) < @as(Float, @as(f32, 1e-4)) * (a + b);
+        var t = if (flat) 2.0 * u else a - m.cfSafeSqrt(a * a - 2.0 * u * (a - b));
+        t /= if (flat) a + b else a - b;
+        return types.fclamp(t, 0, if (last or b == 0) types.one_minus_eps else 1);
+    }
+
+    const no_sample = PLSample{ .p = Vec2.init(0, 0), .pdf = 0 };
+
     fn sampleImpl(pl: *const PiecewiseLinear2D, u: Vec2, dim: i32, slice_offset: u32, pw: []const Float) PLSample {
         var sx = types.fclamp(u.x, 1.0 - types.one_minus_eps, types.one_minus_eps);
         var sy = types.fclamp(u.y, 1.0 - types.one_minus_eps, types.one_minus_eps);
         const m_off = @as(usize, slice_offset) * pl.size_y;
+        // Rounding the stored CDF can put the target in an empty trailing cell.
+        const marginal = stored(pl.lookup(pl.marginal_cdf, m_off + pl.size_y - 1, pl.size_y, pw, dim));
+        sy = types.fmin(sy, marginal);
 
         var sz: isize = @as(isize, @intCast(pl.size_y)) - 2;
         var first: isize = 1;
@@ -1073,11 +1099,12 @@ pub const PiecewiseLinear2D = struct {
         var off = row * pl.size_x + @as(usize, slice_offset) * slice_size;
         const r0 = pl.lookup(pl.conditional_cdf, off + pl.size_x - 1, slice_size, pw, dim);
         const r1 = pl.lookup(pl.conditional_cdf, off + pl.size_x * 2 - 1, slice_size, pw, dim);
-        var is_const = m.cfFabs(r0 - r1) < @as(Float, @as(f32, 1e-4)) * (r0 + r1);
-        sy = if (is_const) (2.0 * sy) else (r0 - m.cfSafeSqrt(r0 * r0 - 2.0 * sy * (r0 - r1)));
-        const rden = if (is_const) (r0 + r1) else (r0 - r1);
-        sy = if (rden != 0.0) (sy / rden) else 0.0;
+        if (!(r0 + r1 > 0)) return no_sample;
+        sy = sampleCell(sy, r0, r1, row + 2 == pl.size_y);
         sx *= (1.0 - sy) * r0 + sy * r1;
+        // Match the float lookups and final float rounding used in the search.
+        const conditional = stored((1.0 - sy) * stored(r0) + sy * stored(r1));
+        sx = types.fmin(sx, conditional);
 
         sz = @as(isize, @intCast(pl.size_x)) - 2;
         first = 1;
@@ -1106,13 +1133,14 @@ pub const PiecewiseLinear2D = struct {
         const v11 = pl.lookup(pl.data, off + pl.size_x + 1, slice_size, pw, dim);
         const c0 = m.cfFma(1.0 - sy, v00, sy * v01);
         const c1 = m.cfFma(1.0 - sy, v10, sy * v11);
-        is_const = m.cfFabs(c0 - c1) < @as(Float, @as(f32, 1e-4)) * (c0 + c1);
-        sx = if (is_const) (2.0 * sx) else (c0 - m.cfSafeSqrt(c0 * c0 - 2.0 * sx * (c0 - c1)));
-        const cden = if (is_const) (c0 + c1) else (c0 - c1);
-        sx = if (cden != 0.0) (sx / cden) else 0.0;
+        if (!(c0 + c1 > 0)) return no_sample;
+        sx = sampleCell(sx, c0, c1, col + 2 == pl.size_x);
         const hprod = pl.inv_patch_size.x * pl.inv_patch_size.y;
         return .{
-            .p = Vec2.init((@as(Float, @floatFromInt(col)) + sx) * pl.patch_size.x, (@as(Float, @floatFromInt(row)) + sy) * pl.patch_size.y),
+            .p = Vec2.init(
+                types.fmin((@as(Float, @floatFromInt(col)) + sx) * pl.patch_size.x, types.one_minus_eps),
+                types.fmin((@as(Float, @floatFromInt(row)) + sy) * pl.patch_size.y, types.one_minus_eps),
+            ),
             .pdf = ((1.0 - sx) * c0 + sx * c1) * hprod,
         };
     }
@@ -1156,7 +1184,8 @@ pub const PiecewiseLinear2D = struct {
         const r0 = pl.lookup(pl.conditional_cdf, row_off + pl.size_x - 1, slice_size, pw, dim);
         const r1 = pl.lookup(pl.conditional_cdf, row_off + pl.size_x * 2 - 1, slice_size, pw, dim);
         const rinterp = (1.0 - sy) * r0 + sy * r1;
-        sx = if (rinterp > 0.0) (sx / rinterp) else 0.0;
+        if (!(rinterp > 0)) return no_sample;
+        sx /= rinterp;
 
         sy *= r0 + 0.5 * sy * (r1 - r0);
         const m_off = py + @as(usize, slice_offset) * pl.size_y;
@@ -2299,6 +2328,57 @@ test "phase samples match CPU directions and the sampled PDF" {
         try std.testing.expectEqual(Vec3.init(v[3], v[4], v[5]), wi);
         try std.testing.expectEqual(v[6], pdf);
     }
+}
+
+test "measured material inverse CDF stays in the selected cell and table" {
+    const alloc = std.testing.allocator;
+    const top = types.one_minus_eps;
+    // Positive densities used to extrapolate to negative PDFs or infinities.
+    // The sparse tails also exercise rounded CDF endpoints on both axes.
+    const cases = [_]struct { nx: usize, ny: usize, data: []const Float }{
+        .{ .nx = 2, .ny = 2, .data = &.{ 1, 0.5, 1, 0x1p-15 } },
+        .{ .nx = 2, .ny = 2, .data = &.{ 3, 3, 0x1p-14, 0x1p-14 } },
+        .{ .nx = 2, .ny = 2, .data = &.{ 3, 3, 0x1p-17, 0x1p-17 } },
+        .{ .nx = 2, .ny = 2, .data = &.{ 1, 40, 0, 0 } },
+        .{ .nx = 2, .ny = 3, .data = &.{ 40, 1, 0, 0, 0, 0 } },
+        .{ .nx = 3, .ny = 2, .data = &.{ 2, 0, 0, 1, 0, 0 } },
+    };
+    for (cases) |case| {
+        var grid = try PiecewiseLinear2D.init(alloc, case.data, case.nx, case.ny, 0, &.{}, &.{}, true, true);
+        defer grid.deinit(alloc);
+        const s = grid.sample(Vec2.init(top, top), &.{});
+        try std.testing.expect(s.p.x >= 0 and s.p.x <= top and s.p.y >= 0 and s.p.y <= top);
+        try std.testing.expect(s.pdf > 0 and m.cfIsfinite(s.pdf));
+        if (case.ny == 3) {
+            try std.testing.expect(s.p.y < 0.5);
+            const inv = grid.invert(Vec2.init(0.5, 0.75), &.{});
+            try std.testing.expect(inv.p.x == 0 and inv.p.y == 0 and inv.pdf == 0);
+        }
+        if (case.nx == 3) try std.testing.expect(s.p.x < 0.5);
+    }
+    // A rounded patch width can push even a uniform sample outside the table.
+    const ones: [26]Float = @splat(1);
+    var uniform = try PiecewiseLinear2D.init(alloc, &ones, 13, 2, 0, &.{}, &.{}, true, true);
+    defer uniform.deinit(alloc);
+    const end = uniform.sample(Vec2.init(top, top), &.{});
+    try std.testing.expect(end.p.x <= top and end.p.x > 0.99 and end.pdf > 0);
+
+    var peak = try PiecewiseLinear2D.init(alloc, &.{ 1, 4, 1, 4, 16, 4, 1, 4, 1 }, 3, 3, 0, &.{}, &.{}, true, true);
+    defer peak.deinit(alloc);
+    const knot = peak.sample(Vec2.init(0.25, 0.5), &.{});
+    try std.testing.expect(knot.p.y == 0.5 and knot.pdf > 0);
+
+    // The table mass is representable in float, but its reciprocal is not.
+    const values: [4]Float = @splat(0x1p-128);
+    var tiny = try PiecewiseLinear2D.init(alloc, &values, 2, 2, 0, &.{}, &.{}, true, true);
+    defer tiny.deinit(alloc);
+    const center = tiny.sample(Vec2.init(0.5, 0.5), &.{});
+    try std.testing.expect(center.p.x == 0.5 and center.p.y == 0.5 and center.pdf == 1);
+
+    var empty = try PiecewiseLinear2D.init(alloc, &.{ 0, 0, 0, 0 }, 2, 2, 0, &.{}, &.{}, true, true);
+    defer empty.deinit(alloc);
+    const none = empty.sample(Vec2.init(0.5, 0.5), &.{});
+    try std.testing.expect(none.p.x == 0 and none.p.y == 0 and none.pdf == 0);
 }
 
 test "measured material patch widths and CDF storage match CPU v4" {

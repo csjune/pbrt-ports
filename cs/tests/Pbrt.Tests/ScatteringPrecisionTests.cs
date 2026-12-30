@@ -100,6 +100,137 @@ public class ScatteringPrecisionTests
         }
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void PiecewiseLinearSamplingStaysInTheSelectedCell(int dimension)
+    {
+        int[] sizes = Enumerable.Repeat(1, dimension).ToArray();
+        float[][] knots = Enumerable.Repeat(new float[] { 0 }, dimension).ToArray();
+        Float[] parameters = new Float[dimension];
+        Point2f hi = new(OneMinusEpsilon, OneMinusEpsilon);
+
+        Point2f Check(float[] data, int width, int height)
+        {
+            PiecewiseLinear2D table = new(data, width, height, sizes, knots);
+            PLSample s = table.Sample(hi, parameters);
+            Assert.InRange(s.p.x, 0, OneMinusEpsilon);
+            Assert.InRange(s.p.y, 0, OneMinusEpsilon);
+            Assert.True(Float.IsFinite(s.pdf) && s.pdf > 0);
+            return s.p;
+        }
+
+        // Positive knots can still round the root of the local CDF beyond one.
+        Check([1, .5f, 1, 1f / 32768], 2, 2);
+        Check([3, 3, 1f / 16384, 1f / 16384], 2, 2);
+        Check([3, 3, 1f / 131072, 1f / 131072], 2, 2);
+        Check([1, 40, 0, 0], 2, 2);
+        // The stored final CDF can round below the requested variate.
+        Assert.True(Check([40, 1, 0, 0, 0, 0], 2, 3).y < .5f);
+        Assert.True(Check([40, 0, 0, 1, 0, 0], 3, 2).x < .5f);
+        Check(Enumerable.Repeat(1f, 26).ToArray(), 13, 2);
+
+        // A shared boundary with positive density remains closed.
+        PiecewiseLinear2D uniform = new(Enumerable.Repeat(1f, 9).ToArray(), 3, 3, sizes, knots);
+        Point2f mid = new(.5f, .5f);
+        Assert.Equal(mid, uniform.Sample(mid, parameters).p);
+        Assert.Equal(mid, uniform.Invert(mid, parameters).p);
+
+        PiecewiseLinear2D empty = new([0, 0, 0, 0], 2, 2, sizes, knots);
+        Assert.Equal(0, empty.Evaluate(mid, parameters));
+        Assert.Equal(default(PLSample), empty.Sample(hi, parameters));
+        Assert.Equal(default(PLSample), empty.Invert(mid, parameters));
+        PiecewiseLinear2D tail = new([1, 1, 0, 0, 0, 0], 2, 3, sizes, knots);
+        Assert.Equal(default(PLSample), tail.Invert(mid, parameters));
+    }
+
+    [Fact]
+    public void PiecewiseLinearNormalizesATinyPositiveTableWithoutOverflow()
+    {
+        // Both render precisions store CDFs in float. At 2^-128 the float
+        // reciprocal overflows, though every normalized entry is finite.
+        float a = BitsToFloat(0x00200000u);
+        PiecewiseLinear2D table = new([a, a, a, a], 2, 2);
+        Point2f u = new(.25f, .75f);
+        PLSample sample = table.Sample(u);
+        Assert.Equal(u, sample.p);
+        Assert.Equal(1, sample.pdf);
+        Assert.Equal(1, table.Evaluate(u));
+        Assert.Equal(u, table.Invert(u).p);
+    }
+
+    [Fact]
+    public void PiecewiseLinearConstantCellSurvivesAnUnderflowedThreshold()
+    {
+        // Interpolate the empty slice with a small positive weight. In FP32
+        // both endpoint densities are positive but 1e-4f * their sum is zero.
+        PiecewiseLinear2D table = new([0, 0, 0, 0, 1, 1, 1, 1], 2, 2, [2], [[0, 1]]);
+        const float weight = 2 * float.Epsilon;
+        PLSample sample = table.Sample(new Point2f(.5f, .5f), weight);
+        Assert.Equal(new Point2f(.5f, OneMinusEpsilon), sample.p);
+        Assert.Equal(weight, sample.pdf);
+    }
+
+    [Fact]
+    public void MeasuredSamplingDoesNotWrapAcrossTheAzimuthSeam()
+    {
+        // The two angular slices of the measured.bsdf fixture.
+        float[][] angles = [[0], [.2f, 1.57f]];
+        MeasuredBxDFData data = new()
+        {
+            isotropic = true,
+            ndf = new([.625f, 1, .375f, .8125f], 2, 2, normalize: false, buildCdf: false),
+            sigma = new([.5f, .3125f, .625f, .8125f], 2, 2, normalize: false, buildCdf: false),
+            vndf = new([1, 2, 1, 2, 2, 3, 1, 2], 2, 2, [1, 2], angles),
+            luminance = new([1, 1, 2, 2, 2, 1, 3, 1], 2, 2, [1, 2], angles),
+            spectra = new([.21875f, .375f, .53125f, .28125f, .4375f, .59375f, .34375f, .5f,
+                           .25f, .40625f, .5625f, .3125f, .46875f, .21875f, .375f, .53125f],
+                          2, 2, [1, 2, 2], [angles[0], angles[1], [362.7f, 828.125f]], false, false)
+        };
+        const Float z = .734375f;
+        Vector3f wo = new(FMath.Sqrt(1 - z * z), 0, z);
+        Point2f u = new(.25f, OneMinusEpsilon);
+        Float theta = SphericalTheta(wo);
+        PLSample lum = data.luminance.Sample(u, 0, theta);
+        Assert.Equal(OneMinusEpsilon, data.vndf.Sample(lum.p, 0, theta).p.y);
+        MeasuredBxDF bxdf = new(data, SampledWavelengths.SampleVisible(.5f));
+        var sample = bxdf.Sample_f(wo, .5f, u);
+        Assert.True(sample.HasValue);
+        Assert.True(sample.Value.wi.y > 0);
+        // The forward and inverse computations round independently in pbrt-v4.
+#if PBRT_FLOAT_AS_DOUBLE
+        Float forward = BitsToFloat(0x3fe23dee2c98b552UL);
+        Float inverse = BitsToFloat(0x3fe23dee28fb17f3UL);
+#else
+        Float forward = BitsToFloat(0x3f11ef78u);
+        Float inverse = BitsToFloat(0x3f11ef86u);
+#endif
+        Assert.Equal(forward, sample.Value.pdf);
+        Assert.Equal(inverse, bxdf.PDF(wo, sample.Value.wi, TransportMode.Radiance));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MeasuredSamplingRejectsZeroProbability(bool emptyVndf)
+    {
+        PiecewiseLinear2D empty = new([0, 0, 0, 0], 2, 2, [1, 1], [[0], [0]]);
+        PiecewiseLinear2D uniform = new([1, 1, 1, 1], 2, 2, [1, 1], [[0], [0]]);
+        MeasuredBxDFData data = new()
+        {
+            isotropic = true,
+            ndf = uniform,
+            sigma = uniform,
+            spectra = new([1, 1, 1, 1], 2, 2, [1, 1, 1], [[0], [0], [500]], false, false),
+            luminance = emptyVndf ? uniform : empty,
+            vndf = emptyVndf ? empty : uniform
+        };
+        MeasuredBxDF bxdf = new(data, SampledWavelengths.SampleVisible(.5f));
+        Assert.Null(bxdf.Sample_f(new Vector3f(0, 0, 1), .5f, new Point2f(.25f, .5f)));
+    }
+
     [Fact]
     public void MeasuredSpectraRetainMidpointsAndClampEndpoints()
     {

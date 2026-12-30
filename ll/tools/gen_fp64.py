@@ -1137,6 +1137,17 @@ def patch_test_core_ll(text: str) -> str:
         ("f0x3FBCFD6F20000000", "f0x3FBCFD6EDC6FCC4B"),
         ("f0x3FC61BFAE0000000", "f0x3FC61BFA9489D8BA"),
         ("f0x4104585560000000", "f0x41045855605E1DDE"),
+        ("f0x3FE453F120000000", "f0x3FE453F1A227368D"),
+        ("f0x3FAB7D5780000000", "f0x3FAB7D57D44EAF1E"),
+        ("f0x3CD20F9020000000", "f0x39320F8FFBE2A742"),
+        ("f0x3FD5C98820000000", "f0x3FD5C9882B931057"),
+        ("f0xBFEB04B0C0000000", "f0xBFEB04B0E619283C"),
+        ("f0x3E714EF0E0000000", "f0x3CA81DCA8D7CFA52"),
+        ("f0x3FE1259000000000", "f0x3FE1258FB934FE5C"),
+        ("f0x3FC975C440000000", "f0x3FC975C4CF163021"),
+        ("f0x3FC975C3E0000000", "f0x3FC975C4CB8C2800"),
+        ("f0x3FE23DEF00000000", "f0x3FE23DEE2C98B552"),
+        ("f0x3FE23DF0C0000000", "f0x3FE23DEE28FB17F3"),
     ):
         measured = must_replace(measured, single, double, "test_core.ll measured BRDF")
     s = s[:lo] + measured + s[hi:]
@@ -3701,7 +3712,7 @@ def measured_float_boundaries(s: str) -> str:
     boundaries = {
         "pl2d_init_raw": "px py unit stored",
         "pl2d_init_cdf": "px py cf mf inv_t cc_sc dst_sc mc_sc",
-        "pl2d_sample2_pw": "ri_mv ra_mv m_rv cvi0 cvi1 cmvi cva0 cva1 cmva fc0 fc1 fc",
+        "pl2d_sample2_pw": "m_last ri_mv ra_mv m_rv cvi0 cvi1 cmvi cva0 cva1 cmva fc0 fc1 fc",
         "pl2d_eval0": "value",
         "pl2d_eval2_pw": "res",
     }
@@ -3718,6 +3729,22 @@ def measured_float_boundaries(s: str) -> str:
             body = (body[:split] + f"\n  %{name}.f = fptrunc double %{name} to float"
                     f"\n  %{name}.rounded = fpext float %{name}.f to double" + rest)
         if fn == "pl2d_sample2_pw":
+            # The search target uses the unrounded row integral. The cap
+            # follows fetch_conditional, including its float locals and return.
+            body = must_replace(
+                body, "  %sx_t = call double @llvm.minnum.f64(double %sx_target, double %row_int)",
+                """  %last0.f = fptrunc double %r0 to float
+  %last1.f = fptrunc double %r1 to float
+  %last0 = fpext float %last0.f to double
+  %last1 = fpext float %last1.f to double
+  %last0.mul = fmul double %omsy, %last0
+  %last1.mul = fmul double %sy, %last1
+  %last_sum = fadd double %last0.mul, %last1.mul
+  %last.f = fptrunc double %last_sum to float
+  %last = fpext float %last.f to double
+  %sx_t = call double @llvm.minnum.f64(double %sx_target, double %last)""",
+                "measured conditional endpoint",
+            )
             # CPU uses 1e-4f, not a double literal, for both linear limits.
             body = body.replace("f0x3F1A36E2EB1C432D", "f0x3F1A36E2E0000000")
         s = s[:start] + body + s[end:]

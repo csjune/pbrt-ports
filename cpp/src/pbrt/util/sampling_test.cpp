@@ -80,6 +80,99 @@ TEST(PiecewiseLinear2D, MeasuredAngularWeights) {
         EXPECT_EQ(0.5, batch[i]);
 }
 
+TEST(PiecewiseLinear2D, UpperTailStaysInSupportedCells) {
+    // A rounded CDF may end just below the largest variate. Selecting a
+    // trailing empty cell or extrapolating its density can yield NaN.
+    auto check = [](const float *data, int nx, int ny) {
+        PiecewiseLinear2D<0> table({}, data, nx, ny);
+        for (Point2f u : {Point2f(OneMinusEpsilon, OneMinusEpsilon),
+                          Point2f(.5f, OneMinusEpsilon), Point2f(OneMinusEpsilon, .5f)}) {
+            auto s = table.Sample(u);
+            EXPECT_TRUE(s.p.x >= 0 && s.p.x < 1);
+            EXPECT_TRUE(s.p.y >= 0 && s.p.y < 1);
+            EXPECT_TRUE(s.pdf > 0 && std::isfinite(s.pdf));
+        }
+    };
+    const float positive[] = {1, .5f, 1, 1.f / 32768};
+    const float thin[] = {3, 3, 1.f / 16384, 1.f / 16384};
+    const float emptyRow[] = {1, 40, 0, 0};
+    const float rows[] = {40, 1, 0, 0, 0, 0};
+    const float cols[] = {40, 0, 0, 1, 0, 0};
+    check(positive, 2, 2);
+    check(thin, 2, 2);
+    check(emptyRow, 2, 2);
+    check(rows, 2, 3);
+    check(cols, 3, 2);
+    // The reciprocal of the number of patches is stored at table precision.
+    float uniform[26];
+    for (float &v : uniform)
+        v = 1;
+    check(uniform, 13, 2);
+    check(uniform, 2, 13);
+}
+
+TEST(PiecewiseLinear2D, MeasuredAzimuthDoesNotWrapAtUpperBound) {
+    // Luminance and visible normals use consecutive warps of the same sample.
+    const float phi[] = {0}, theta[] = {.2f, 1.57f};
+    const float lum[] = {1, 1, 2, 2, 2, 1, 3, 1};
+    const float ndf[] = {1, 2, 1, 2, 2, 3, 1, 2};
+    PiecewiseLinear2D<2> luminance({}, lum, 2, 2, {{1, 2}}, {{phi, theta}});
+    PiecewiseLinear2D<2> vndf({}, ndf, 2, 2, {{1, 2}}, {{phi, theta}});
+    Float angle = SphericalTheta(Vector3f(std::sqrt(1 - Sqr(Float(.734375))), 0,
+                                         Float(.734375)));
+    auto l = luminance.Sample({.25f, OneMinusEpsilon}, Float(0), angle);
+    auto n = vndf.Sample(l.p, Float(0), angle);
+    EXPECT_TRUE(l.p.y > .999f && l.p.y < 1);
+    EXPECT_TRUE(n.p.y > .999f && n.p.y < 1);
+    EXPECT_GT(n.pdf, 0);
+    EXPECT_NEAR(n.pdf, vndf.Evaluate(n.p, Float(0), angle), 2e-6f);
+    auto back = vndf.Invert(n.p, Float(0), angle);
+    EXPECT_NEAR(l.p.x, back.p.x, 2e-6f);
+    EXPECT_NEAR(l.p.y, back.p.y, 2e-6f);
+}
+
+TEST(PiecewiseLinear2D, EmptyCellsAndInteriorKnots) {
+    const float empty[] = {0, 0, 0, 0};
+    PiecewiseLinear2D<0> zero({}, empty, 2, 2);
+    auto s = zero.Sample({.25f, .75f});
+    EXPECT_EQ(s.pdf, 0);
+    EXPECT_EQ(s.p, Point2f(0, 0));
+    EXPECT_EQ(zero.Evaluate({.25f, .75f}), 0);
+    const float data[] = {2, 1, 0, 0, 1, 2};
+    PiecewiseLinear2D<0> split({}, data, 2, 3);
+    auto back = split.Invert({.25f, .5f});
+    EXPECT_EQ(back.pdf, 0);
+    EXPECT_EQ(back.p, Point2f(0, 0));
+
+    // On a nonempty interior knot both adjacent cells share the same density.
+    const float symmetric[] = {49, 21, 49, 21, 9, 21, 49, 21, 49};
+    PiecewiseLinear2D<0> table({}, symmetric, 3, 3);
+    auto row = table.Sample({.25f, .5f});
+    auto col = table.Sample({.5f, .875f});
+    EXPECT_EQ(row.p.y, .5f);
+    EXPECT_EQ(col.p.x, .5f);
+    EXPECT_NEAR(row.pdf, table.Evaluate(row.p), 1e-7f);
+    EXPECT_NEAR(col.pdf, table.Evaluate(col.p), 1e-7f);
+}
+
+TEST(PiecewiseLinear2D, TinyMassDoesNotOverflowOrDivideByZero) {
+    const float tiny[] = {0x1p-128f, 0x1p-128f, 0x1p-128f, 0x1p-128f};
+    PiecewiseLinear2D<0> uniform({}, tiny, 2, 2);
+    auto s = uniform.Sample({.25f, .75f});
+    EXPECT_EQ(s.p, Point2f(.25f, .75f));
+    EXPECT_EQ(s.pdf, 1);
+
+    // The interpolation weight makes the relative tolerance round to zero
+    // in binary32, even though the interpolated slice has positive mass.
+    const float data[] = {0, 0, 0, 0, 1, 1, 1, 1}, axis[] = {0, 1};
+    PiecewiseLinear2D<1> slices({}, data, 2, 2, {2}, {axis});
+    Float weight = BitsToFloat(2u);
+    auto mixed = slices.Sample({.5f, .375f}, weight);
+    EXPECT_EQ(mixed.p.x, .5f);
+    EXPECT_TRUE(mixed.p.y >= 0 && mixed.p.y < 1);
+    EXPECT_EQ(mixed.pdf, weight);
+}
+
 TEST(SampleDiscrete, Basics) {
     Float pdf;
 

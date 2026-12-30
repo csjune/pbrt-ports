@@ -113,7 +113,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.PbrtSampler = type {
   i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
@@ -2675,6 +2675,8 @@ slab_ok:
   %sk = load i32, ptr %sk_p, align 4
   %spp = load i32, ptr %spp_p, align 4
   %seed = load i32, ptr %seed_p, align 4
+  %global_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 50
+  %global_seed = load i32, ptr %global_p, align 4
   %fw_sr = load i32, ptr %fw_p, align 4
   %fh_sr = load i32, ptr %fh_p, align 4
   br label %init_samp_loop
@@ -2744,7 +2746,7 @@ wf_step:
   %do_med = icmp sgt i32 %n_med, 0
   br i1 %do_med, label %run_med, label %aft_med
 run_med:
-  call void @wf_stage_sample_medium(ptr %sc, i32 %stride, ptr %states, ptr %med_q, i32 %n_med, i32 %s_idx, i32 %seed, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  call void @wf_stage_sample_medium(ptr %sc, i32 %stride, ptr %states, ptr %med_q, i32 %n_med, i32 %s_idx, i32 %global_seed, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
   br label %aft_med
 
 aft_med:
@@ -2768,7 +2770,7 @@ aft_hit:
   %do_sh = icmp sgt i32 %n_sh, 0
   br i1 %do_sh, label %run_sh, label %wf_swap
 run_sh:
-  call void @wf_stage_trace_shadows(ptr %sc, ptr %states, ptr %sh_q, i32 %n_sh, i32 %has_iface, i32 %s_idx, i32 %seed, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  call void @wf_stage_trace_shadows(ptr %sc, ptr %states, ptr %sh_q, i32 %n_sh, i32 %has_iface, i32 %s_idx, i32 %global_seed, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
   br label %wf_swap
 
 wf_swap:

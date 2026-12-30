@@ -52,7 +52,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
@@ -949,7 +949,7 @@ setup:
 
   %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %md_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
-  %seed_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
+  %seed_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 50
   %ei_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
   %ef_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
   %spp_r = load i32, ptr %spp_p, align 4

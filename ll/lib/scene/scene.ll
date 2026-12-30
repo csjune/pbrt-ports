@@ -107,12 +107,12 @@
 ; 23:media, 24:n_media, 25:cap_media,
 ; 26:curves, 27:n_curves, 28:n_curve_parents,
 ; 29:shapes, 30:n_shapes, 31:cap_shapes,
-; 32:seed, 33:use_wavefront, 34:extra_int, 35:extra_float,
+; 32:sampler seed, 33:use_wavefront, 34:extra_int, 35:extra_float,
 ; 36:images, 37:n_images, 38:cap_images,
 ; 39:inf_light_ids, 40:n_inf_lights, 41:accel_kind, 42:accel_aux,
 ; 43:mlt_chains, sppm_digit_permutations_seed or function ID, 44:mlt_large_step_probability,
 ; 45:randomization, 46:grid width, 47:disable stratified jitter,
-; 48:disabled jitter mask (pixel=1, wavelength=2), 49:BDPT/MLT regularize
+; 48:disabled jitter mask (pixel=1, wavelength=2), 49:BDPT/MLT regularize, 50:global seed
 %struct.PbrtScene = type {
   %struct.PbrtCamera, %struct.PbrtFilm,
   i32, i32, i32, i32, i32, ptr, ptr,
@@ -128,7 +128,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 
 declare i32 @pbrt_curve_append(ptr, ptr, ptr, ptr, i32)

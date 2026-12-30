@@ -43,7 +43,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.LmlByteBuf = type { ptr, i32, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }

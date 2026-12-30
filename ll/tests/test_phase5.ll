@@ -80,7 +80,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -1005,6 +1005,8 @@ wavefront:
   %seed = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 32
   %jitter = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
   store i32 11, ptr %seed, align 4
+  %global_seed = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 50
+  store i32 11, ptr %global_seed, align 4
   store i32 3, ptr %jitter, align 4
   call void @pbrt_render_wavefront_film(ptr %scene)
   br label %image_ready

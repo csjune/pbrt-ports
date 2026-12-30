@@ -88,7 +88,7 @@
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.PbrtLex = type { ptr, i64, i64, i32, i32, ptr, i32, i32 }
 %struct.PbrtParam = type { i32, ptr, i32, ptr, ptr, ptr, ptr }
@@ -179,7 +179,8 @@
   i32, %struct.Transform, [64 x %struct.Transform], [64 x i32], float, float, float,
   ptr, ; 77: source location of the selected Integrator
   ptr, ptr, float, float, ; 78-81: selected lens path, aperture, diameter, focus
-  ptr ; 82: pending camera transform over shutter interval
+  ptr, ; 82: pending camera transform over shutter interval
+  i1, i1 ; 83-84: explicit sampler and SPPM seeds, including zero
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
@@ -9384,9 +9385,7 @@ sd_parse:
 sd_set:
   %sd_v64 = load i64, ptr %opt_iv, align 8
   %sd_v32 = trunc i64 %sd_v64 to i32
-  %sc_sdp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
   %ctx_sdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
-  store i32 %sd_v32, ptr %sc_sdp, align 4
   store i32 %sd_v32, ptr %ctx_sdp, align 4
   call void @pbrt_lex_consume(ptr %lex)
   br label %reset_arena
@@ -9918,6 +9917,10 @@ store_sampler:
   %sd = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_seed, i32 %samp_def)
   store i32 %spp_eff, ptr %sc_spp, align 4
   store i32 %sd, ptr %sc_seed, align 4
+  %sam_sd_arg = call ptr @pbrt_pl_find(ptr %pl, ptr @k_seed)
+  %sam_explicit = icmp ne ptr %sam_sd_arg, null
+  %sam_seed_set = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 83
+  store i1 %sam_explicit, ptr %sam_seed_set, align 1
   br label %reset_arena
 
 ; --- Integrator ---
@@ -10048,6 +10051,10 @@ int_p_sppm:
   %sppm_seed = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_seed, i32 %sppm_def)
   %sppm_sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
   store i32 %sppm_seed, ptr %sppm_sp, align 4
+  %sppm_sd_arg = call ptr @pbrt_pl_find(ptr %pl, ptr @k_seed)
+  %sppm_explicit = icmp ne ptr %sppm_sd_arg, null
+  %sppm_seed_set = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 84
+  store i1 %sppm_explicit, ptr %sppm_seed_set, align 1
   %sppm_ppi = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_photonsperiteration, i32 0)
   %sppm_rad = call float @pbrt_pl_get_float(ptr %pl, ptr @k_radius, float 1.0)
   store i32 %sppm_ppi, ptr %sc_ei, align 4
@@ -10629,6 +10636,38 @@ entry:
   ret i32 %result
 }
 
+; Options can appear after the sampler and integrator. Preserve any explicit
+; seeds from their final directives and let all other streams inherit the option.
+define internal void @resolve_seeds(ptr %ctx, ptr %sc) nounwind {
+entry:
+  %src = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
+  %seed = load i32, ptr %src, align 4
+  %global = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 50
+  store i32 %seed, ptr %global, align 4
+  %local = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 83
+  %fixed = load i1, ptr %local, align 1
+  br i1 %fixed, label %integrator, label %camera
+camera:
+  %sampler = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
+  store i32 %seed, ptr %sampler, align 4
+  br label %integrator
+integrator:
+  %kind_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %kind = load i32, ptr %kind_p, align 4
+  %sppm = icmp eq i32 %kind, 9
+  %manual = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 84
+  %explicit = load i1, ptr %manual, align 1
+  %inherit = xor i1 %explicit, true
+  %use_default = and i1 %sppm, %inherit
+  br i1 %use_default, label %photon, label %done
+photon:
+  %permutation = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  store i32 %seed, ptr %permutation, align 4
+  br label %done
+done:
+  ret void
+}
+
 define dso_local i32 @pbrt_parse_scene_in_space(ptr %path, ptr %scene, i32 %initial_space) nounwind {
 entry:
   %ctx = alloca %struct.PbrtParseCtx, align 16
@@ -10713,6 +10752,7 @@ after_init_cs:
   %validate = icmp ne i32 %parsed_input, 0
   br i1 %validate, label %check_integrator, label %parse_done
 check_integrator:
+  call void @resolve_seeds(ptr %ctx, ptr %scene)
   %valid = call i32 @validate_integrator(ptr %ctx, ptr %scene)
   br label %parse_done
 parse_done:

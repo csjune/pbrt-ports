@@ -64,7 +64,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   ptr, i32, i32,
   ptr, i32, i32, ptr,
   i32, float,
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32
 }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
@@ -354,6 +354,10 @@ entry:
   %use_seed = icmp sge i32 %seed_ov, 0
   %seed = select i1 %use_seed, i32 %seed_ov, i32 %scene_seed
   store i32 %seed, ptr %sp, align 4
+  %op = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 50
+  %global = load i32, ptr %op, align 4
+  %effective = select i1 %use_seed, i32 %seed_ov, i32 %global
+  store i32 %effective, ptr %op, align 4
   %has_spp = icmp sgt i32 %spp_ov, 0
   br i1 %has_spp, label %set_spp, label %set_ex
 set_spp:
@@ -2227,6 +2231,39 @@ entry:
   ret void
 }
 
+@n_seeds = private unnamed_addr constant [19 x i8] c"phase7/scene_seeds\00", align 1
+@s_seed0 = private unnamed_addr constant [146 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ASampler \22independent\22 \22integer seed\22 0\0AIntegrator \22sppm\22\0AOption \22seed\22 311\0AWorldBegin\0A\00", align 1
+@s_seed1 = private unnamed_addr constant [146 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ASampler \22independent\22\0AIntegrator \22sppm\22 \22integer seed\22 719\0AOption \22seed\22 0\0AWorldBegin\0A\00", align 1
+
+define internal void @check_scene_seeds(ptr %text, i32 %global, i32 %sampler, i32 %photon) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %parsed = call i1 @p7_parse_scene(ptr %sc, ptr %text, i32 1)
+  %gptr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 50
+  %sptr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
+  %pptr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  %g = load i32, ptr %gptr, align 4
+  %s = load i32, ptr %sptr, align 4
+  %p = load i32, ptr %pptr, align 4
+  %gok = icmp eq i32 %g, %global
+  %sok = icmp eq i32 %s, %sampler
+  %pok = icmp eq i32 %p, %photon
+  call void @p7_chk(i1 %gok)
+  call void @p7_chk(i1 %sok)
+  call void @p7_chk(i1 %pok)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_seeds() nounwind {
+entry:
+  call void @p7_begin(ptr @n_seeds)
+  call void @check_scene_seeds(ptr @s_seed0, i32 311, i32 0, i32 311)
+  call void @check_scene_seeds(ptr @s_seed1, i32 0, i32 0, i32 719)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_nested() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3575,6 +3612,7 @@ entry:
   call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_reverse()
+  call void @test_p7_seeds()
   call void @test_p7_nested()
   call void @test_p7_wavefront()
   call void @test_p7_camera_bounds()

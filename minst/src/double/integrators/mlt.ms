@@ -498,7 +498,7 @@ pub fn render_mlt_film(sc: usize) -> f64 {
         light_setup.light_sampler_init(power_ls, 1, lights, n_lights, meshes)
         let spp_r: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
         let md_r: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
-        let seed: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SEED)
+        let seed: i32 = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
         let ei: i32 = mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT)
         let ef: f64 = mem.load_f64(sc + layout.PBRT_SCENE_EXTRA_FLOAT)
         let mut_pp: i32 = if spp_r > 0 { spp_r } else { 1 }

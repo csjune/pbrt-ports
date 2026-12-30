@@ -127,6 +127,9 @@ fn run_scene_seeded(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: 
     parser.parse_scene_file(path_2, sc)
     let sp: usize = sc + layout.PBRT_SCENE_SEED
     let scene_seed: i32 = mem.load_i32(sp)
+    if seed_ov >= 0 {
+        mem.store_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED, seed_ov)
+    }
     mem.store_i32(sp, if seed_ov >= 0 { seed_ov } else { scene_seed })
     if spp_ov > 0 {
         mem.store_i32(sc + layout.PBRT_SCENE_SPP, spp_ov)
@@ -1092,6 +1095,27 @@ fn check_nested_ray(tree: usize, x: f64, y: f64, time: f64, expected: i32) {
     p7_chk(bvh.bvh_intersect_p_at(tree, ro, rd, 4.0, time) == 0)
 }
 
+fn check_scene_seeds(text: usize, global_seed: i32, sampler: i32, photon: i32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let path = mem.literal("build/p7_seeds.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(path, text)
+    let ready = parser.parse_scene_file(path, sc) != 0
+    ffi.lml_fs_remove(path)
+    p7_chk(ready)
+    p7_chk(mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED) == global_seed)
+    p7_chk(mem.load_i32(sc + layout.PBRT_SCENE_SEED) == sampler)
+    p7_chk(mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED) == photon)
+    scene.scene_free(sc)
+}
+
+fn test_p7_seeds() {
+    p7_begin(mem.literal("phase7/scene_seeds"))
+    check_scene_seeds(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer seed\" 0\nIntegrator \"sppm\"\nOption \"seed\" 311\nWorldBegin\n"), 311, 0, 311)
+    check_scene_seeds(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\"\nIntegrator \"sppm\" \"integer seed\" 719\nOption \"seed\" 0\nWorldBegin\n"), 0, 0, 719)
+    p7_end()
+}
+
 fn test_p7_nested() {
     p7_begin(mem.literal("phase7/nested_animated_shape"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -1985,6 +2009,7 @@ pub fn test_phase7_all() {
     test_p7_strategies()
     test_p7_masked()
     test_p7_reverse()
+    test_p7_seeds()
     test_p7_nested()
     test_p7_wavefront()
     test_p7_camera_bounds()

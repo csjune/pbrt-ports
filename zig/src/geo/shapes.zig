@@ -4758,6 +4758,13 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     const nb_d = disk.normalBounds();
     try t.expectApproxEqAbs(@as(Float, 1.0), nb_d.w.z, tol);
 
+    // Disk::BasicIntersect rounds the ray product before adding the origin.
+    const large_disk = Disk.init(Transform.identity(), false, 0, 1000, 0, 360);
+    const grazing = Ray.init(Vec3.init(0, 170, 50), Vec3.init(0x1.a9c52cp-3, -0x1.c7c17p-1, -0x1.9f36f8p-2), 0, -1);
+    const grazing_hit = large_disk.intersect(grazing, types.inf, null, null, -1, 0).?;
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.ed3d204024891p+6 else 0x1.ed3d2p+6), grazing_hit.t_hit);
+    try t.expectEqual(@as(Float, if (types.float_as_double) -0x1.7a79976da4accp+8 else -0x1.7a7998p+8), grazing_hit.intr.dpdu.x);
+
     // A sector includes the center and uses the phi=0 tangent frame there.
     const sector = Disk.init(Transform.identity(), false, 2, 2, 0, 90);
     const axis = Ray.init(Vec3.init(0, 0, 0), Vec3.init(0, 0, 1), 0, -1);

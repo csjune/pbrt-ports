@@ -2625,7 +2625,7 @@ static u32 test_f32_bits(f32 v) { u32 u; __builtin_memcpy(&u, &v, 4); return u; 
 static f32 test_u32_f32(u32 u)  { f32 v; __builtin_memcpy(&v, &u, 4); return v; }
 
 static void test_nanovdb_disk_equal_area_and_light_parity(void) {
-    /* 1. Disk::BasicIntersect FMA hit point -> dpdu.x bit-exact parity with v4 */
+    /* 1. Disk::BasicIntersect rounds the ray product before adding the origin. */
     {
         PbrtDisk disk = {
             .render_from_obj = xf_identity(),
@@ -2640,10 +2640,10 @@ static void test_nanovdb_disk_equal_area_and_light_parity(void) {
         EXPECT_TRUE(pbrt_disk_intersect(&disk, r, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si, &t_hit));
 #ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_EQ_I64(test_f32_bits(t_hit), 0x42f69e90u);
-        EXPECT_EQ_I64(test_f32_bits(si.dpdu.x), 0xc3bd3ccdu);
+        EXPECT_EQ_I64(test_f32_bits(si.dpdu.x), 0xc3bd3cccu);
 #else
-        EXPECT_NEAR_F32(t_hit, test_u32_f32(0x42f69e90u), 1e-4);
-        EXPECT_NEAR_F32(si.dpdu.x, test_u32_f32(0xc3bd3ccdu), 1e-3);
+        EXPECT_TRUE(t_hit == 0x1.ed3d204024891p+6);
+        EXPECT_TRUE(si.dpdu.x == -0x1.7a79976da4accp+8);
 #endif
 
         /* Translated disk must apply Point3fi outward-rounded error bounds before ray offset. */

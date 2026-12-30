@@ -315,6 +315,11 @@ fn partition(workers: i32) -> bool {
 // Off-axis faces force a median partition or an 18-event edge sort.
 // Finalize both scene paths without starting either integrator.
 fn edge_scene(source: usize, face: i32) -> bool {
+    return fixture_scene(source, face, -1)
+}
+
+fn fixture_scene(source: usize, face: i32, owner: i32) -> bool {
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let path: usize = mem.literal("build/test_edge_ties.pbrt")
     if scene_files.write_text(path, source) == 0 { return false }
@@ -325,7 +330,17 @@ fn edge_scene(source: usize, face: i32) -> bool {
         mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, wave)
         let z: f64 = 0.0
         let ray: rec.Vec3f = vec.vec3_make(z, z, 1.0 as f64)
-        good = scene.scene_finalize(sc) != 0 && check_ray(sc + layout.PBRT_SCENE_BVH, rec.zero_vec3f(), ray, 4.0 as f64, face)
+        good = scene.scene_finalize(sc) != 0
+        if good {
+            let tree = sc + layout.PBRT_SCENE_BVH
+            if owner < 0 {
+                good = check_ray(tree, rec.zero_vec3f(), ray, 4.0 as f64, face)
+            } else {
+                good = bvh.bvh_intersect(tree, rec.zero_vec3f(), ray, 100.0, si) != 0 &&
+                    mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL) == owner &&
+                    mem.load_f64(si + layout.SURFACE_INTERACTION_T) == 2.0
+            }
+        }
         wave = wave + 1
     }
     scene.scene_free(sc)
@@ -334,6 +349,17 @@ fn edge_scene(source: usize, face: i32) -> bool {
 
 pub fn test_intersection() {
     rgb2spec_init.colorspace_init_builtins()
+    // Equal hits inside a leaf follow declaration order. Disk alone excludes tMax.
+    let triangle_first = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nMakeNamedMaterial \"red\" \"string type\" \"diffuse\" \"rgb reflectance\" [1 0 0]\nMakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [0 1 0]\nAttributeBegin\nNamedMaterial \"red\"\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 2 1 -1 2 0 1 2]\nAttributeEnd\nAttributeBegin\nNamedMaterial \"green\"\nShape \"curve\" \"string type\" \"flat\" \"integer splitdepth\" 0 \"float width\" 0.5 \"point3 P\" [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/triangle_first"), fixture_scene(triangle_first, 0, 2) as i32)
+    let curve_first = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nMakeNamedMaterial \"red\" \"string type\" \"diffuse\" \"rgb reflectance\" [1 0 0]\nMakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [0 1 0]\nAttributeBegin\nNamedMaterial \"green\"\nShape \"curve\" \"string type\" \"flat\" \"integer splitdepth\" 0 \"float width\" 0.5 \"point3 P\" [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\nAttributeEnd\nAttributeBegin\nNamedMaterial \"red\"\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 2 1 -1 2 0 1 2]\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/curve_first"), fixture_scene(curve_first, 0, 1) as i32)
+    let instance_order = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nMakeNamedMaterial \"red\" \"string type\" \"diffuse\" \"rgb reflectance\" [1 0 0]\nMakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [0 1 0]\nObjectBegin \"pair\"\nAttributeBegin\nNamedMaterial \"green\"\nShape \"curve\" \"string type\" \"flat\" \"integer splitdepth\" 0 \"float width\" 0.5 \"point3 P\" [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\nAttributeEnd\nAttributeBegin\nNamedMaterial \"red\"\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 2 1 -1 2 0 1 2]\nAttributeEnd\nObjectEnd\nObjectInstance \"pair\"\n")
+    ffi.lml_test_record(mem.literal("intersection/instance_order"), fixture_scene(instance_order, 0, 1) as i32)
+    let disk_first = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nMakeNamedMaterial \"red\" \"string type\" \"diffuse\" \"rgb reflectance\" [1 0 0]\nMakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [0 1 0]\nAttributeBegin\nNamedMaterial \"green\"\nTranslate 0 0 2\nShape \"disk\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nNamedMaterial \"red\"\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 2 1 -1 2 0 1 2]\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/disk_first"), fixture_scene(disk_first, 0, 1) as i32)
+    let disk_last = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nMakeNamedMaterial \"red\" \"string type\" \"diffuse\" \"rgb reflectance\" [1 0 0]\nMakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [0 1 0]\nAttributeBegin\nNamedMaterial \"red\"\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 2 1 -1 2 0 1 2]\nAttributeEnd\nAttributeBegin\nNamedMaterial \"green\"\nTranslate 0 0 2\nShape \"disk\" \"float radius\" 1\nAttributeEnd\n")
+    ffi.lml_test_record(mem.literal("intersection/disk_last"), fixture_scene(disk_last, 0, 1) as i32)
     // Test all builders against the same world-space queries.
     let bvh_scaled: bool = scaled_instance(537, 4) && scaled_instance(538, 4) && scaled_instance(560, 4) && scaled_instance(-560, 4)
     ffi.lml_test_record(mem.literal("intersection/bvh_scaled_instance"), bvh_scaled as i32)

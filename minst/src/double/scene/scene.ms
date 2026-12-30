@@ -337,6 +337,9 @@ pub fn scene_add_mesh(sc: usize, mesh: usize) -> i32 {
         return -1
     }
     mem.copy(slot, mesh, sz as usize)
+    let others = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
+    let segments = mem.load_i32(sc + layout.PBRT_SCENE_N_CURVES)
+    mem.store_i32(slot + layout.PBRT_TRI_MESH_ORDER, idx + others + segments + 1)
     return idx
 }
 
@@ -418,6 +421,9 @@ pub fn scene_add_shape(sc: usize, shape: usize) -> i32 {
         return -1
     }
     mem.copy(slot, shape, sz as usize)
+    let others = mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES)
+    let segments = mem.load_i32(sc + layout.PBRT_SCENE_N_CURVES)
+    mem.store_i32(slot + layout.PBRT_SHAPE_ORDER, idx + others + segments + 1)
     return idx
 }
 
@@ -705,6 +711,9 @@ pub fn proto_add_mesh(proto: usize, mesh: usize) -> i32 {
         return -1
     }
     mem.copy(slot, mesh, sz as usize)
+    let others = mem.load_i32(proto + layout.PBRT_PROTO_N_SHAPES)
+    let segments = mem.load_i32(proto + layout.PBRT_PROTO_N_CURVES)
+    mem.store_i32(slot + layout.PBRT_TRI_MESH_ORDER, idx + others + segments + 1)
     return idx
 }
 
@@ -721,6 +730,9 @@ pub fn proto_add_shape(proto: usize, shape: usize) -> i32 {
         return -1
     }
     mem.copy(slot, shape, sz as usize)
+    let others = mem.load_i32(proto + layout.PBRT_PROTO_N_MESHES)
+    let segments = mem.load_i32(proto + layout.PBRT_PROTO_N_CURVES)
+    mem.store_i32(slot + layout.PBRT_SHAPE_ORDER, idx + others + segments + 1)
     return idx
 }
 

@@ -1655,6 +1655,7 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
                     pii = pii_n
                 }
                 if !(pii <= 0) {
+                    order.restore_shape_order(bprims, ordered, meshes, nm_c, shapes_2, ns_c, nc_c, tot_t64 as i32)
                     var visit_run_ser: bool = false
                     var nodes_fin: usize = 0
                     var nc: i32 = 0

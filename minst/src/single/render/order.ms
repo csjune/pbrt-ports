@@ -9,6 +9,67 @@ use std.native as mem
 pub const EDGE_SIZE: usize = 2 * 4
 pub const EDGE_TAG: usize = 4
 
+// Mesh, shape and curve workers fill separate contiguous ranges. Merge them
+// back into declaration order before splitting or selecting an equal hit.
+// The output reference array is still unused, so it can hold the permutation.
+fn mesh_order(mesh: usize) -> i32 {
+    return mem.load_i32(mesh + layout.PBRT_TRI_MESH_ORDER) & 2147483647
+}
+
+pub fn restore_shape_order(prims: usize, dest: usize, meshes: usize, nm: i32, shapes: usize, ns: i32, nc: i32, nt: i32) {
+    let mixed = (nm > 0 && ns + nc > 0) || (ns > 0 && nc > 0)
+    if !mixed { return }
+    let last_mesh = if nm == 0 { 0 } else { mesh_order(meshes + (nm - 1) as usize * layout.PBRT_TRI_MESH_SIZE) }
+    let last_shape = if ns == 0 { nm } else { mem.load_i32(shapes + (ns - 1) as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_ORDER) }
+    if last_mesh == nm && last_shape == nm + ns { return }
+
+    var mi: i32 = 0
+    var si: i32 = 0
+    var ci: i32 = 0
+    var tri: i32 = 0
+    var next: i32 = 0
+    while mi < nm || si < ns || ci < nc {
+        let ordinal = mi + si + ci + 1
+        let mesh = meshes + mi as usize * layout.PBRT_TRI_MESH_SIZE
+        let shape = shapes + si as usize * layout.PBRT_SHAPE_SIZE
+        if mi < nm && mesh_order(mesh) == ordinal {
+            let n = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+            var i: i32 = 0
+            while i < n {
+                mem.store_i32(dest + tri as usize * 4, next)
+                next = next + 1
+                tri = tri + 1
+                i = i + 1
+            }
+            mi = mi + 1
+        } else if si < ns && mem.load_i32(shape + layout.PBRT_SHAPE_ORDER) == ordinal {
+            mem.store_i32(dest + (nt + si) as usize * 4, next)
+            next = next + 1
+            si = si + 1
+        } else if ci < nc {
+            mem.store_i32(dest + (nt + ns + ci) as usize * 4, next)
+            next = next + 1
+            ci = ci + 1
+        } else {
+            // Raw builder inputs have no scene order.
+            return
+        }
+    }
+    var k: i32 = 0
+    while k < next {
+        let p = dest + k as usize * 4
+        let target = mem.load_i32(p)
+        if target == k {
+            k = k + 1
+        } else {
+            let q = dest + target as usize * 4
+            exchange(prims, 0, k, target)
+            mem.store_i32(p, mem.load_i32(q))
+            mem.store_i32(q, target)
+        }
+    }
+}
+
 fn center(base: usize, i: i32, axis: i32) -> f32 {
     let p: usize = base + i as usize * layout.BVH_BUILD_PRIM_SIZE + axis as usize * 4
     return mem.load_f32(p) + mem.load_f32(p + layout.BVH_BUILD_PRIM_PMAX_TID)

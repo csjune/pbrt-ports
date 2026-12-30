@@ -1422,6 +1422,8 @@ pub const PBRT_SENSOR_DESC_BLUE: usize = 24
 pub const PBRT_SENSOR_DESC_SIZE: usize = 32
 
 pub const PBRT_SHAPE_KIND: usize = 0
+// Store the declaration order in the alignment gap before the transform.
+pub const PBRT_SHAPE_ORDER: usize = 4
 pub const PBRT_SHAPE_RENDER_FROM_OBJECT: usize = 16
 pub const PBRT_SHAPE_P0: usize = 144
 pub const PBRT_SHAPE_P1: usize = 148
@@ -1471,6 +1473,8 @@ pub const PBRT_TRI_MESH_AREA_LIGHT_BASE: usize = 44
 pub const PBRT_TRI_MESH_REVERSE_ORIENT: usize = 48
 pub const PBRT_TRI_MESH_INSIDE_MED_ID: usize = 52
 pub const PBRT_TRI_MESH_OUTSIDE_MED_ID: usize = 56
+// The low 31 bits hold a one-based declaration order. Zero denotes a raw mesh.
+pub const PBRT_TRI_MESH_ORDER: usize = 60
 pub const PBRT_TRI_MESH_SIZE: usize = 64
 
 pub const PBRT_TRI_MESH_DATA_N_VERTS: usize = 0

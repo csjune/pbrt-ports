@@ -497,8 +497,26 @@ declare i32 @pbrt_scene_finalize(ptr)
 @edge_kd_leaf_name = private unnamed_addr constant [26 x i8] c"intersection/edge_kd_leaf\00"
 @edge_kd_leaf_src = private unnamed_addr constant [423 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 9\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\0A\00"
 
+@triangle_first_name = private unnamed_addr constant [28 x i8] c"intersection/triangle_first\00"
+@triangle_first_src = private unnamed_addr constant [523 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22green\22\0AShape \22curve\22 \22string type\22 \22flat\22 \22integer splitdepth\22 0 \22float width\22 0.5 \22point3 P\22 [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\0AAttributeEnd\0A\00"
+@curve_first_name = private unnamed_addr constant [25 x i8] c"intersection/curve_first\00"
+@curve_first_src = private unnamed_addr constant [523 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AAttributeBegin\0ANamedMaterial \22green\22\0AShape \22curve\22 \22string type\22 \22flat\22 \22integer splitdepth\22 0 \22float width\22 0.5 \22point3 P\22 [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0A\00"
+@instance_order_name = private unnamed_addr constant [28 x i8] c"intersection/instance_order\00"
+@instance_order_src = private unnamed_addr constant [574 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AObjectBegin \22pair\22\0AAttributeBegin\0ANamedMaterial \22green\22\0AShape \22curve\22 \22string type\22 \22flat\22 \22integer splitdepth\22 0 \22float width\22 0.5 \22point3 P\22 [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0AObjectEnd\0AObjectInstance \22pair\22\0A\00"
+@disk_first_name = private unnamed_addr constant [24 x i8] c"intersection/disk_first\00"
+@disk_first_src = private unnamed_addr constant [446 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AAttributeBegin\0ANamedMaterial \22green\22\0ATranslate 0 0 2\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0A\00"
+@disk_last_name = private unnamed_addr constant [23 x i8] c"intersection/disk_last\00"
+@disk_last_src = private unnamed_addr constant [446 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22green\22\0ATranslate 0 0 2\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0A\00"
+
 define internal i32 @edge_scene(ptr %source, i32 %face) nounwind {
 entry:
+  %ok = call i32 @fixture_scene(ptr %source, i32 %face, i32 -1)
+  ret i32 %ok
+}
+
+define internal i32 @fixture_scene(ptr %source, i32 %face, i32 %owner) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
   %sc = alloca %struct.PbrtScene, align 16
   call void @pbrt_scene_init(ptr %sc)
   %w = call i32 @test_write_scene(ptr @edge_path, ptr %source)
@@ -515,9 +533,28 @@ build:
   store i32 %wave, ptr %wave_slot, align 4
   %built = call i32 @pbrt_scene_finalize(ptr %sc)
   %ready = icmp ne i32 %built, 0
-  br i1 %ready, label %query, label %done
+  br i1 %ready, label %check, label %done
+check:
+  %by_face = icmp slt i32 %owner, 0
+  br i1 %by_face, label %face_check, label %owner_check
+face_check:
+  %edge = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 %face)
+  br label %query
+owner_check:
+  %owner_hit = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 100.0, ptr %si)
+  %found = icmp ne i32 %owner_hit, 0
+  br i1 %found, label %verify_owner, label %query
+verify_owner:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %mp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %t = load float, ptr %tp, align 4
+  %id = load i32, ptr %mp, align 4
+  %same_t = fcmp oeq float %t, 2.0
+  %same_id = icmp eq i32 %id, %owner
+  %matches = and i1 %same_t, %same_id
+  br label %query
 query:
-  %hit = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 %face)
+  %hit = phi i1 [ %edge, %face_check ], [ false, %owner_check ], [ %matches, %verify_owner ]
   %cpu = icmp eq i32 %wave, 0
   %again = and i1 %hit, %cpu
   br i1 %again, label %build, label %done
@@ -643,6 +680,17 @@ entry:
 define void @test_intersection() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  ; Equal hits inside a leaf follow declaration order. Disk alone excludes tMax.
+  %triangle_first = call i32 @fixture_scene(ptr @triangle_first_src, i32 0, i32 2)
+  call void @lml_test_record(ptr @triangle_first_name, i32 %triangle_first)
+  %curve_first = call i32 @fixture_scene(ptr @curve_first_src, i32 0, i32 1)
+  call void @lml_test_record(ptr @curve_first_name, i32 %curve_first)
+  %instance_order = call i32 @fixture_scene(ptr @instance_order_src, i32 0, i32 1)
+  call void @lml_test_record(ptr @instance_order_name, i32 %instance_order)
+  %disk_first = call i32 @fixture_scene(ptr @disk_first_src, i32 0, i32 1)
+  call void @lml_test_record(ptr @disk_first_name, i32 %disk_first)
+  %disk_last = call i32 @fixture_scene(ptr @disk_last_src, i32 0, i32 1)
+  call void @lml_test_record(ptr @disk_last_name, i32 %disk_last)
   %bvh_scaled = call i32 @scaled_instances(i32 4)
   call void @lml_test_record(ptr @bvh_scaled_name, i32 %bvh_scaled)
   %hlbvh_scaled = call i32 @scaled_instances(i32 -3)

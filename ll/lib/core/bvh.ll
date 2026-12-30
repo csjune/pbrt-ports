@@ -2094,6 +2094,135 @@ entry:
 ; Positive values set the SAH primitive limit. -1 selects equal counts
 ; and -2 selects midpoint splitting, both with a single-primitive stop.
 ; -3 builds an HLBVH and -4 builds a kd-tree using the same inputs.
+; Mesh, shape and curve workers fill contiguous ranges by type. Recover the
+; declaration order before a split or an equal hit depends on it. The output
+; reference buffer is still unused and holds the source -> destination map.
+define internal void @restore_shape_order(ptr captures(none) %prims, ptr captures(none) %dest, ptr readonly captures(none) %meshes, i32 %nm, ptr readonly captures(none) %shapes, i32 %ns, i32 %nc, i32 %nt) nounwind memory(argmem: readwrite) {
+entry:
+  %has_m = icmp ne i32 %nm, 0
+  %has_s = icmp ne i32 %ns, 0
+  %has_c = icmp ne i32 %nc, 0
+  %non_mesh = or i1 %has_s, %has_c
+  %mx = and i1 %has_m, %non_mesh
+  %sx = and i1 %has_s, %has_c
+  %mixed = or i1 %mx, %sx
+  %groups = add i32 %nm, %ns
+  %curves_begin = add i32 %nt, %ns
+  %total = add i32 %curves_begin, %nc
+  br i1 %mixed, label %test_mesh, label %done
+test_mesh:
+  br i1 %has_m, label %last_mesh, label %test_shape
+last_mesh:
+  %last_m = sub i32 %nm, 1
+  %lm = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %last_m
+  %lmp = getelementptr i32, ptr %lm, i32 15
+  %lm_raw = load i32, ptr %lmp, align 4
+  %lm_order = and i32 %lm_raw, 2147483647
+  %sorted_m = icmp eq i32 %lm_order, %nm
+  br i1 %sorted_m, label %test_shape, label %map
+test_shape:
+  br i1 %has_s, label %last_shape, label %done
+last_shape:
+  %last_s = sub i32 %ns, 1
+  %ls = getelementptr %struct.PbrtShape, ptr %shapes, i32 %last_s
+  %lsp = getelementptr i32, ptr %ls, i32 1
+  %ls_order = load i32, ptr %lsp, align 4
+  %sorted_s = icmp eq i32 %ls_order, %groups
+  br i1 %sorted_s, label %done, label %map
+
+map:
+  %mi = phi i32 [ 0, %last_mesh ], [ 0, %last_shape ], [ %mi1, %mesh_done ], [ %mi, %shape_set ], [ %mi, %curve_set ]
+  %si = phi i32 [ 0, %last_mesh ], [ 0, %last_shape ], [ %si, %mesh_done ], [ %si1, %shape_set ], [ %si, %curve_set ]
+  %ci = phi i32 [ 0, %last_mesh ], [ 0, %last_shape ], [ %ci, %mesh_done ], [ %ci, %shape_set ], [ %ci1, %curve_set ]
+  %tri = phi i32 [ 0, %last_mesh ], [ 0, %last_shape ], [ %end, %mesh_done ], [ %tri, %shape_set ], [ %tri, %curve_set ]
+  %used = add i32 %si, %ci
+  %ord0 = add i32 %used, %mi
+  %ordinal = add i32 %ord0, 1
+  %next = add i32 %used, %tri
+  %more = icmp ult i32 %next, %total
+  br i1 %more, label %try_mesh, label %permute
+try_mesh:
+  %maybe_m = icmp ult i32 %mi, %nm
+  br i1 %maybe_m, label %mesh_order, label %try_shape
+mesh_order:
+  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %mi
+  %mp = getelementptr i32, ptr %mesh, i32 15
+  %raw = load i32, ptr %mp, align 4
+  %order = and i32 %raw, 2147483647
+  %is_mesh = icmp eq i32 %order, %ordinal
+  br i1 %is_mesh, label %mesh_span, label %try_shape
+mesh_span:
+  %np = getelementptr %struct.PbrtTriMesh, ptr %mesh, i32 0, i32 1
+  %n = load i32, ptr %np, align 4
+  %positive = icmp sgt i32 %n, 0
+  %length = select i1 %positive, i32 %n, i32 0
+  %end = add i32 %tri, %length
+  br i1 %positive, label %mesh_set, label %mesh_done
+mesh_set:
+  %i = phi i32 [ %tri, %mesh_span ], [ %inc, %mesh_set ]
+  %to = add i32 %i, %used
+  %tp = getelementptr i32, ptr %dest, i32 %i
+  store i32 %to, ptr %tp, align 4
+  %inc = add i32 %i, 1
+  %remain = icmp ult i32 %inc, %end
+  br i1 %remain, label %mesh_set, label %mesh_done
+mesh_done:
+  %mi1 = add i32 %mi, 1
+  br label %map
+try_shape:
+  %maybe_s = icmp ult i32 %si, %ns
+  br i1 %maybe_s, label %shape_order, label %try_curve
+shape_order:
+  %shape = getelementptr %struct.PbrtShape, ptr %shapes, i32 %si
+  %sp = getelementptr i32, ptr %shape, i32 1
+  %so = load i32, ptr %sp, align 4
+  %is_shape = icmp eq i32 %so, %ordinal
+  br i1 %is_shape, label %shape_set, label %try_curve
+shape_set:
+  %src_s = add i32 %nt, %si
+  %to_s = getelementptr i32, ptr %dest, i32 %src_s
+  store i32 %next, ptr %to_s, align 4
+  %si1 = add i32 %si, 1
+  br label %map
+try_curve:
+  ; Direct builder inputs have no scene order. Keep their original layout.
+  %maybe_c = icmp ult i32 %ci, %nc
+  br i1 %maybe_c, label %curve_set, label %done
+curve_set:
+  %src_c = add i32 %curves_begin, %ci
+  %to_c = getelementptr i32, ptr %dest, i32 %src_c
+  store i32 %next, ptr %to_c, align 4
+  %ci1 = add i32 %ci, 1
+  br label %map
+
+permute:
+  %k = phi i32 [ 0, %map ], [ %k1, %advance ], [ %k, %swap ]
+  %walk = icmp ult i32 %k, %total
+  br i1 %walk, label %step, label %done
+step:
+  %dp = getelementptr i32, ptr %dest, i32 %k
+  %target = load i32, ptr %dp, align 4
+  %fixed = icmp eq i32 %target, %k
+  br i1 %fixed, label %advance, label %swap
+swap:
+  %a = getelementptr %struct.BVHBuildPrim, ptr %prims, i32 %k
+  %b = getelementptr %struct.BVHBuildPrim, ptr %prims, i32 %target
+  %va = load %struct.BVHBuildPrim, ptr %a, align 16
+  %vb = load %struct.BVHBuildPrim, ptr %b, align 16
+  store %struct.BVHBuildPrim %vb, ptr %a, align 16
+  store %struct.BVHBuildPrim %va, ptr %b, align 16
+  %dq = getelementptr i32, ptr %dest, i32 %target
+  %moved = load i32, ptr %dq, align 4
+  store i32 %moved, ptr %dp, align 4
+  store i32 %target, ptr %dq, align 4
+  br label %permute
+advance:
+  %k1 = add i32 %k, 1
+  br label %permute
+done:
+  ret void
+}
+
 define dso_local i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 %policy, ptr %settings) nounwind {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
@@ -2416,6 +2545,8 @@ free_empty:
   br label %ret_empty
 
 choose_build:
+  %tri_count = trunc i64 %tot_t64 to i32
+  call void @restore_shape_order(ptr %bprims, ptr %ordered, ptr %meshes, i32 %nm_c, ptr %shapes, i32 %ns_c, i32 %nc_c, i32 %tri_count)
   switch i32 %policy, label %choose_binary [
     i32 -4, label %kd_build
     i32 -3, label %hl_build

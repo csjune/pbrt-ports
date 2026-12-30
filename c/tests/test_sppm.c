@@ -392,6 +392,11 @@ static FilmSummary summarize_film(const PbrtFilm *film, Float splat_scale) {
  * Test 1: Cornell Box SPPM vs Unbiased Reference Path Tracer + Radius Shrinkage
  * ============================================================================ */
 
+static void test_sppm_roulette_floor(void) {
+    EXPECT_TRUE(pbrt_sppm_roulette_probability(PBRT_F(0.96875)) == (Float)0x1.99999ap-5);
+    EXPECT_TRUE(pbrt_sppm_roulette_probability(PBRT_F(0.875)) == PBRT_F(0.125));
+}
+
 static void test_cornell_box_sppm_parity(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
@@ -707,6 +712,7 @@ int c_main(int argc, char **argv) {
     }
 
     c_printf("=== P5-C C23 SPPM Integrator Verification & Parity Suite ===\n");
+    TEST_RUN(sppm_roulette_floor);
     TEST_RUN(cornell_box_sppm_parity);
     TEST_RUN(glass_sphere_caustic);
     TEST_RUN(interface_mirror_and_infinite_lights);

@@ -459,7 +459,7 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
                 if (!cf_isfinite(max_rr))
                     break;
                 if (max_rr < PBRT_F(1.0)) {
-                    Float q = cf_max(PBRT_F(0.05), PBRT_F(1.0) - max_rr);
+                    Float q = pbrt_sppm_roulette_probability(max_rr);
                     if (pbrt_sampler_get_1d(&sampler) < q)
                         break;
                     Float survive = PBRT_F(1.0) - q;

@@ -247,6 +247,16 @@ inline fn sppmHalton2D(dim: *i32, halton_index: u64, tbl_opt: ?*const sampling.D
     return Vec2.init(a0, a1);
 }
 
+// The SPPM camera path uses v4's .05f floor in both Float modes.
+inline fn sppmRouletteProbability(max_rr: Float) Float {
+    return types.fmax(@as(f32, 0.05), 1.0 - max_rr);
+}
+
+test "sppm camera roulette keeps the binary32 floor" {
+    try std.testing.expectEqual(@as(Float, 0x1.99999ap-5), sppmRouletteProbability(0.96875));
+    try std.testing.expectEqual(@as(Float, 0.125), sppmRouletteProbability(0.875));
+}
+
 inline fn sppmResolution(cells: Float) i32 {
     if (!(cells > 1)) return 1;
     return if (@as(f64, cells) < 2147483647.0) @intFromFloat(cells) else std.math.maxInt(i32);
@@ -577,7 +587,7 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
                 const max_rr = spec.specMaxComp(rr_beta);
                 if (!math.cfIsfinite(max_rr)) break;
                 if (max_rr < 1.0) {
-                    const q = types.fmax(0.05, 1.0 - max_rr);
+                    const q = sppmRouletteProbability(max_rr);
                     if (sampler.get1D() < q) break;
                     const survive = 1.0 - q;
                     if (!(survive > 0.0)) break;

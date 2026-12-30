@@ -4539,16 +4539,37 @@ entry:
   ret %struct.TextureDiffs %c
 }
 
-define dso_local { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff) nounwind memory(argmem: readwrite) {
+; Like v4 SurfaceInteraction::ComputeDifferentials, disable the projected
+; and approximate footprints. The geometric normal still drives DirectionMix.
+@g_disable_tex_filter = internal global i32 0, align 4
+
+define dso_local void @pbrt_set_disable_texture_filtering(i32 %v) nounwind {
+  store i32 %v, ptr @g_disable_tex_filter, align 4
+  ret void
+}
+
+define dso_local { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff) nounwind memory(read, argmem: readwrite) {
 entry:
+  %p = load %struct.Vec3f, ptr %si, align 4
+  %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %option = load i32, ptr @g_disable_tex_filter, align 4
+  %disabled = icmp ne i32 %option, 0
+  br i1 %disabled, label %point, label %project
+point:
+  %yp = getelementptr %struct.PbrtRayDiff, ptr %diff, i64 0, i32 1
+  store %struct.Vec3f %p, ptr %diff, align 4
+  store %struct.Vec3f %p, ptr %yp, align 4
+  %zero = insertvalue { %struct.TextureDiffs, i1 } zeroinitializer, %struct.Vec3f %n, 0, 3
+  %unfiltered = insertvalue { %struct.TextureDiffs, i1 } %zero, i1 true, 1
+  ret { %struct.TextureDiffs, i1 } %unfiltered
+
+project:
   %r = load %struct.PbrtRayDiff, ptr %diff, align 4
   %rxo = extractvalue %struct.PbrtRayDiff %r, 0
   %ryo = extractvalue %struct.PbrtRayDiff %r, 1
   %rxd = extractvalue %struct.PbrtRayDiff %r, 2
   %ryd = extractvalue %struct.PbrtRayDiff %r, 3
-  %p = load %struct.Vec3f, ptr %si, align 4
-  %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
-  %n = load %struct.Vec3f, ptr %np, align 4
   ; The differential plane uses Dot(Normal3f, Vector3f) in v4.
   %dnx = call float @pbrt_dot_normal(%struct.Vec3f %rxd, %struct.Vec3f %n)
   %dny = call float @pbrt_dot_normal(%struct.Vec3f %ryd, %struct.Vec3f %n)
@@ -4590,12 +4611,16 @@ declare %struct.Frame @pbrt_rotate_from_to_rows(%struct.Vec3f, %struct.Vec3f) no
 define internal %struct.TextureDiffs @si_approx(ptr captures(none) %cam, ptr captures(none) %md, float %diff_scale, ptr captures(none) %si, ptr captures(none) %outputs, float %time) nounwind {
 entry:
   %scratch = alloca %struct.Transform, align 32
-  %m_wfc = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
-  %mi_cfw = getelementptr %struct.Transform, ptr %m_wfc, i64 0, i32 1
-  %p = load %struct.Vec3f, ptr %si, align 4
   %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %n = load %struct.Vec3f, ptr %np, align 4
 
+  %option = load i32, ptr @g_disable_tex_filter, align 4
+  %disabled = icmp ne i32 %option, 0
+  br i1 %disabled, label %ret0, label %transform
+transform:
+  %m_wfc = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
+  %mi_cfw = getelementptr %struct.Transform, ptr %m_wfc, i64 0, i32 1
+  %p = load %struct.Vec3f, ptr %si, align 4
   %pcam = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi_cfw, %struct.Vec3f %p)
   %pl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pcam)
   %pl_ok = fcmp ogt float %pl2, 0.0

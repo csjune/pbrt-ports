@@ -1144,13 +1144,7 @@ fail:
 ; MIPMap Forwarding Shims (via lml-ext/imgproc)
 ; ============================================================================
 
-@g_disable_tex_filter = internal global i32 0, align 4
 @g_disable_img_tex = internal global i32 0, align 4
-
-define dso_local void @pbrt_set_disable_texture_filtering(i32 %v) nounwind {
-  store i32 %v, ptr @g_disable_tex_filter, align 4
-  ret void
-}
 
 define dso_local void @pbrt_set_disable_image_textures(i32 %v) nounwind {
   store i32 %v, ptr @g_disable_img_tex, align 4
@@ -1257,12 +1251,10 @@ entry:
 define dso_local i32 @pbrt_mipmap_init_ex(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso, float %gamma, i1 %keep_alpha) nounwind {
 entry:
   call void @pbrt_ensure_io_hooks()
-  %dtf = load i32, ptr @g_disable_tex_filter, align 4
-  %no_flt = icmp ne i32 %dtf, 0
-  %eff_mode = select i1 %no_flt, i32 0, i32 %filter_mode
+  ; A disabled footprint does not change the requested interpolation.
   %dit = load i32, ptr @g_disable_img_tex, align 4
   %collapse = icmp ne i32 %dit, 0
-  %r = call i32 @pbrt_texture_build(ptr %mm, ptr %src, i32 %wrap, i32 %eff_mode, float %max_aniso, float %gamma, i1 %keep_alpha, i1 %collapse)
+  %r = call i32 @pbrt_texture_build(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso, float %gamma, i1 %keep_alpha, i1 %collapse)
   ret i32 %r
 }
 

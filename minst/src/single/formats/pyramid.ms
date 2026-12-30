@@ -265,8 +265,8 @@ pub fn build(mm: usize, src: usize, wrap: i32, mode: i32, max_aniso: f32, gamma:
     }
     mem.store_i32(mm, stored)
     mem.store_i32(mm + layout.LML_MIP_MAP_WRAP_MODE, wrap)
-    let mode_used: i32 = if mem.load_i32(data.disable_tex_filter()) != 0 { 0 } else { mode }
-    mem.store_i32(mm + layout.LML_MIP_MAP_FILTER_MODE, mode_used)
+    // A disabled footprint does not change the requested interpolation.
+    mem.store_i32(mm + layout.LML_MIP_MAP_FILTER_MODE, mode)
     mem.store_f32(mm + layout.LML_MIP_MAP_MAX_ANISOTROPY, max_aniso as f32)
     mem.store_usize(mm + layout.LML_MIP_MAP_LEVELS, levels)
     let meta: usize = levels + descriptors

@@ -84,7 +84,6 @@ declare i1 @pbrt_force_diffuse_enabled(ptr)
 declare i32 @pbrt_scene_finalize(ptr)
 declare void @pbrt_scene_compact_meshes(ptr)
 declare void @pbrt_scene_free(ptr)
-declare void @pbrt_set_disable_texture_filtering(i32)
 declare void @pbrt_set_disable_image_textures(i32)
 declare void @pbrt_set_quick_render(i32)
 declare void @pbrt_set_displacement_edge_scale(float)
@@ -963,18 +962,13 @@ chk_wf_ov:
   %do_wf = icmp ne i32 %wavefront, 0
   %fd_on = call i1 @pbrt_force_diffuse_enabled(ptr %scene)
   %conflict = and i1 %fd_on, %do_wf
-  br i1 %conflict, label %err_fd_wf, label %set_filter
+  br i1 %conflict, label %err_fd_wf, label %check_quick
 err_fd_wf:
   call void @pbrt_err(ptr @s_err_fd_wf)
   call void @pbrt_scene_free(ptr %scene)
   call void @lml_parallel_cleanup()
   ret i32 1
-set_filter:
-  %opt_bits = load i32, ptr %sc_djm, align 4
-  %tf_bit = and i32 %opt_bits, 4
-  %tf_off = lshr i32 %tf_bit, 2
-  call void @pbrt_set_disable_texture_filtering(i32 %tf_off)
-
+check_quick:
   ; Ensure --quick forces spp=1 even when the scene omits Sampler (non-MLT)
   %qk_v = load i32, ptr %do_quick, align 4
   %qk_on = icmp ne i32 %qk_v, 0

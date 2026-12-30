@@ -6,6 +6,7 @@ use formats.pyramid
 use formats.texture
 use formats.texture_io
 use std.native as mem
+use tables.storage
 
 // Reference bits come from CPU MIPMap::Filter on the same raw pixel grids.
 fn check_resize(vertical: bool) -> bool {
@@ -118,7 +119,30 @@ fn check_tga() -> bool {
     return left == 1.0 as f64 && right == 1.0 as f64
 }
 
+// At zero footprint the requested bilinear filter still interpolates the
+// first two texels. Forcing nearest would give zero at this location.
+fn check_disabled_filter_mode() -> bool {
+    let src = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    if ffi.lml_img_init(src, 2, 2, 1, 2, 0) == 0 { return false }
+    let px = mem.load_usize(src + layout.LML_IMAGE_PIXELS)
+    mem.store_f32(px, 0.0)
+    mem.store_f32(px + 4, 1.0)
+    mem.store_f32(px + 8, 0.0)
+    mem.store_f32(px + 12, 1.0)
+    let old = mem.load_i32(storage.disable_tex_filter())
+    image.set_disable_texture_filtering(1)
+    let built = pyramid.build(mm, src, 1, 1, 8.0, 0.0, false)
+    image.set_disable_texture_filtering(old)
+    ffi.lml_img_free(src)
+    if built == 0 { return false }
+    let v = image.mipmap_lookup_scalar(mm, 0.375, 0.25, 0.0, 0.0, 0.0, 0.0)
+    image.mipmap_free(mm)
+    return v == 0.25
+}
+
 pub fn test_texture() {
+    ffi.lml_test_record(mem.literal("texture/disabled_filter_mode"), check_disabled_filter_mode() as i32)
     ffi.lml_test_record(mem.literal("texture/one_axis_resize"), (check_resize(false) && check_resize(true)) as i32)
     ffi.lml_test_record(mem.literal("texture/rgba_ewa_gamma"), check_rgba() as i32)
     ffi.lml_test_record(mem.literal("texture/png16_alpha"), check_png() as i32)

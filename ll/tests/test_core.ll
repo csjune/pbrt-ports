@@ -181,7 +181,7 @@ declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f,
 declare float @pbrt_camera_diff_scale(i32)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
-declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(read, argmem: readwrite)
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
 declare <4 x float> @pbrt_si_uv_diffs_from_dp(ptr, %struct.Vec3f, %struct.Vec3f)
@@ -3847,6 +3847,107 @@ declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare float @pbrt_wavefront_diff_scale(ptr) memory(argmem: read)
 declare { %struct.TextureDiffs, i1 } @pbrt_wavefront_prepare_hit(ptr, i32, ptr, ptr, ptr, ptr, float, float, %struct.Vec3f, i32)
+
+@k_no_filter = private unnamed_addr constant [32 x i8] c"core/disabled_texture_filtering\00", align 1
+declare void @pbrt_set_disable_texture_filtering(i32)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr, float)
+
+; Exercise scalar projection and the camera fallback on one footprint.
+; In both cases the nested checker must select the interface when disabled.
+define internal void @test_disabled_texture_filtering() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %si = alloca %struct.SurfaceInteraction, align 4
+  %md = alloca %struct.PbrtCamMinDiff, align 4
+  %diff = alloca %struct.PbrtRayDiff, align 4
+  call void @c_begin(ptr @k_no_filter)
+  call void @pbrt_scene_init(ptr %sc)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @k_wave_mask, ptr %sc)
+  %parsed = icmp ne i32 %rc, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %init, label %done
+init:
+  %flags = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 48
+  store i32 4, ptr %flags, align 4
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ok = icmp ne i32 %f, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %probe, label %done
+probe:
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mats = load ptr, ptr %mp, align 8
+  %n = load i32, ptr %np, align 4
+  %tex = load ptr, ptr %tp, align 8
+  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %md)
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, 0
+  %s1 = insertvalue %struct.SurfaceInteraction %s0, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, 2
+  %s2 = insertvalue %struct.SurfaceInteraction %s1, %struct.Vec3f %z, 3
+  %s3 = insertvalue %struct.SurfaceInteraction %s2, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, 4
+  %s4 = insertvalue %struct.SurfaceInteraction %s3, %struct.Vec3f { float 0.0625, float 0.0, float 0.0 }, 5
+  %s5 = insertvalue %struct.SurfaceInteraction %s4, %struct.Vec3f { float 0.0, float 0.0625, float 0.0 }, 6
+  %s6 = insertvalue %struct.SurfaceInteraction %s5, %struct.Vec2f { float 0.25, float 0.25 }, 7
+  %surface = insertvalue %struct.SurfaceInteraction %s6, i32 4, 9
+  %r0 = insertvalue %struct.PbrtRayDiff zeroinitializer, %struct.Vec3f { float 0.125, float 0.0, float 0.0 }, 0
+  %r1 = insertvalue %struct.PbrtRayDiff %r0, %struct.Vec3f { float 0.0, float -0.125, float 0.0 }, 1
+  %r2 = insertvalue %struct.PbrtRayDiff %r1, %struct.Vec3f %z, 2
+  %r = insertvalue %struct.PbrtRayDiff %r2, %struct.Vec3f %z, 3
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  %project = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %used = extractvalue { %struct.TextureDiffs, i1 } %project, 1
+  call void @c_check(i1 %used)
+  %origins = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %px = extractvalue %struct.PbrtRayDiff %origins, 0, 0
+  %py = extractvalue %struct.PbrtRayDiff %origins, 1, 1
+  %x_ok = fcmp oeq float %px, 0.0
+  %y_ok = fcmp oeq float %py, 0.0
+  call void @c_check(i1 %x_ok)
+  call void @c_check(i1 %y_ok)
+  %mid = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  br label %choose
+choose:
+  %by_ray = phi i1 [ true, %probe ], [ false, %choose ]
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  %input = select i1 %by_ray, ptr %diff, ptr null
+  %result = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n, i32 4, ptr %tex, ptr %si, ptr %input, ptr %cam, ptr %md, float 0.5, float 0.25)
+  %child = load i32, ptr %mid, align 4
+  %iface = icmp eq i32 %child, 1
+  call void @c_check(i1 %iface)
+  %uv = extractvalue { %struct.TextureDiffs, i1 } %result, 0, 0
+  %zero = fcmp oeq <4 x float> %uv, zeroinitializer
+  %uv_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %zero)
+  %dx = extractvalue { %struct.TextureDiffs, i1 } %result, 0, 1, 0
+  %dy = extractvalue { %struct.TextureDiffs, i1 } %result, 0, 2, 1
+  %ng = extractvalue { %struct.TextureDiffs, i1 } %result, 0, 3, 2
+  %dx_ok = fcmp oeq float %dx, 0.0
+  %dy_ok = fcmp oeq float %dy, 0.0
+  %ng_ok = fcmp oeq float %ng, 1.0
+  call void @c_check(i1 %uv_ok)
+  call void @c_check(i1 %dx_ok)
+  call void @c_check(i1 %dy_ok)
+  call void @c_check(i1 %ng_ok)
+  br i1 %by_ray, label %choose, label %check_position
+check_position:
+  call void @pbrt_si_position_diffs(ptr %cam, ptr %md, float 0.5, ptr %si, ptr %diff, float 0.25)
+  %position = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %ox = extractvalue %struct.PbrtRayDiff %position, 0, 0
+  %oy = extractvalue %struct.PbrtRayDiff %position, 1, 1
+  %ox_ok = fcmp oeq float %ox, 0.0
+  %oy_ok = fcmp oeq float %oy, 0.0
+  call void @c_check(i1 %ox_ok)
+  call void @c_check(i1 %oy_ok)
+  br label %done
+done:
+  call void @pbrt_set_disable_texture_filtering(i32 0)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
 
 ; An outer constant leads to a nested checker. At four spp its true
 ; footprint covers a full period, but point sampling selects the interface.
@@ -7598,6 +7699,7 @@ entry:
   call void @test_sampler_modes()
   call void @test_reg_stratified_2d()
   call void @test_reg_accuracy_parity()
+  call void @test_disabled_texture_filtering()
   call void @test_path_mix_differentials()
   call void @test_wavefront_mix_footprint()
   call void @test_specular_differentials()

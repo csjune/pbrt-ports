@@ -145,6 +145,7 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 
 declare void @pbrt_xform_identity(ptr)
 declare void @pbrt_filter_init_default(ptr)
+declare void @pbrt_set_disable_texture_filtering(i32)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_set_imaging_ratio(ptr, float)
 declare void @pbrt_film_free(ptr)
@@ -1421,6 +1422,10 @@ entry:
 
 define dso_local i32 @pbrt_scene_finalize(ptr %sc) nounwind {
 entry:
+  ; Set the final scene value before any integrator starts its workers.
+  %disable_filter = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 4)
+  %filter_bit = zext i1 %disable_filter to i32
+  call void @pbrt_set_disable_texture_filtering(i32 %filter_bit)
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %fpix = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
   %pix = load ptr, ptr %fpix, align 8

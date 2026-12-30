@@ -152,6 +152,30 @@ fail:
   ret i1 false
 }
 
+@filter_label = private unnamed_addr constant [29 x i8] c"texture/disabled_filter_mode\00"
+declare void @pbrt_set_disable_texture_filtering(i32)
+@ramp = private constant [4 x i32] [i32 0, i32 1065353216, i32 0, i32 1065353216], align 8
+@ramp_image = private constant %struct.LmlImage { i32 2, i32 2, i32 1, i32 2, i32 0, i32 1, ptr @ramp, i64 16 }, align 8
+
+; At zero footprint the requested bilinear filter still interpolates the
+; first two texels. Forcing nearest would give zero at this location.
+define internal i1 @check_disabled_filter_mode() nounwind {
+entry:
+  %mm = alloca %struct.LmlMIPMap, align 8
+  call void @pbrt_set_disable_texture_filtering(i32 1)
+  %built = call i32 @pbrt_mipmap_init_ex(ptr %mm, ptr @ramp_image, i32 1, i32 1, float 8.0, float 0.0, i1 false)
+  call void @pbrt_set_disable_texture_filtering(i32 0)
+  %ok = icmp ne i32 %built, 0
+  br i1 %ok, label %lookup, label %fail
+lookup:
+  %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.375, float 0.25, float 0.0, float 0.0, float 0.0, float 0.0)
+  call void @pbrt_mipmap_free(ptr %mm)
+  %same = fcmp oeq float %v, 0.25
+  ret i1 %same
+fail:
+  ret i1 false
+}
+
 define dso_local void @test_texture() nounwind {
 entry:
   %quarter = call float @pbrt_encode_srgb(float 0.25)
@@ -175,5 +199,8 @@ entry:
   %tga = call i1 @check_tga()
   %t = zext i1 %tga to i32
   call void @lml_test_record(ptr @tga_label, i32 %t)
+  %filtered = call i1 @check_disabled_filter_mode()
+  %good = zext i1 %filtered to i32
+  call void @lml_test_record(ptr @filter_label, i32 %good)
   ret void
 }

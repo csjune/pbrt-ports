@@ -836,7 +836,7 @@ pub const AliasTable = struct {
 // ============================================================================
 
 pub const PLSample = struct { p: Vec2, pdf: Float };
-pub const PL2DAngles = struct { offset: u32, weights: [4]Float, sample_weights: [4]Float };
+pub const PL2DAngles = struct { offset: u32, weights: [4]Float };
 
 pub const PiecewiseLinear2D = struct {
     dim: i32 = 0,
@@ -972,7 +972,7 @@ pub const PiecewiseLinear2D = struct {
         return m.cfFma(a, w[4], b * w[5]);
     }
 
-    inline fn axisWeights(pl: *const PiecewiseLinear2D, d: usize, value: Float, w: *[2]Float, sampling: bool) u32 {
+    inline fn axisWeights(pl: *const PiecewiseLinear2D, d: usize, value: Float, w: *[2]Float) u32 {
         if (pl.param_size[d] <= 1) {
             w[0] = 1.0;
             w[1] = 0.0;
@@ -982,18 +982,20 @@ pub const PiecewiseLinear2D = struct {
         const idx = sortedInterval(v, value);
         const p0 = v[idx];
         const p1 = v[idx + 1];
-        const width = if (sampling) p1 - p0 else stored(p1 - p0);
+        // All lookups subtract knots in renderer precision before rounding
+        // the weight to the precision of the measured table.
+        const width = p1 - p0;
         const t: f32 = if (width > 0) @floatCast(types.fclamp((value - p0) / width, 0.0, 1.0)) else 0;
         w[0] = 1.0 - t;
         w[1] = t;
         return pl.param_strides[d] * @as(u32, @intCast(idx));
     }
 
-    fn paramWeights(pl: *const PiecewiseLinear2D, params: []const Float, pw: *[6]Float, sampling: bool) u32 {
+    fn paramWeights(pl: *const PiecewiseLinear2D, params: []const Float, pw: *[6]Float) u32 {
         var offset: u32 = 0;
         for (0..@intCast(pl.dim)) |d| {
             var w2: [2]Float = undefined;
-            offset += pl.axisWeights(d, params[d], &w2, sampling);
+            offset += pl.axisWeights(d, params[d], &w2);
             pw[2 * d] = w2[0];
             pw[2 * d + 1] = w2[1];
         }
@@ -1003,14 +1005,9 @@ pub const PiecewiseLinear2D = struct {
     pub fn angles(pl: *const PiecewiseLinear2D, phi: Float, theta: Float) PL2DAngles {
         var w0: [2]Float = undefined;
         var w1: [2]Float = undefined;
-        const o0 = pl.axisWeights(0, phi, &w0, false);
-        const o1 = pl.axisWeights(1, theta, &w1, false);
-        const weights = [4]Float{ w0[0], w0[1], w1[0], w1[1] };
-        if (Float == f64) {
-            _ = pl.axisWeights(0, phi, &w0, true);
-            _ = pl.axisWeights(1, theta, &w1, true);
-        }
-        return .{ .offset = o0 + o1, .weights = weights, .sample_weights = .{ w0[0], w0[1], w1[0], w1[1] } };
+        const o0 = pl.axisWeights(0, phi, &w0);
+        const o1 = pl.axisWeights(1, theta, &w1);
+        return .{ .offset = o0 + o1, .weights = .{ w0[0], w0[1], w1[0], w1[1] } };
     }
 
     const Patch = struct { index: usize, wx: [2]Float, wy: [2]Float };
@@ -1036,12 +1033,14 @@ pub const PiecewiseLinear2D = struct {
         const hprod = pl.inv_patch_size.x * pl.inv_patch_size.y;
         const a = m.cfFma(patch.wx[0], v00, patch.wx[1] * v10);
         const b = m.cfFma(patch.wx[0], v01, patch.wx[1] * v11);
-        return stored(m.cfFma(patch.wy[0], a, patch.wy[1] * b) * hprod);
+        const value = m.cfFma(patch.wy[0], a, patch.wy[1] * b) * hprod;
+        // Only spectra use PiecewiseLinear2D<3, Float> in the CPU reference.
+        return if (dim == 3) value else stored(value);
     }
 
     pub fn eval(pl: *const PiecewiseLinear2D, pos: Vec2, params: []const Float) Float {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw, false);
+        const off = pl.paramWeights(params, &pw);
         return pl.evalImpl(pos, pl.dim, off, &pw);
     }
 
@@ -1120,12 +1119,12 @@ pub const PiecewiseLinear2D = struct {
 
     pub fn sample(pl: *const PiecewiseLinear2D, u: Vec2, params: []const Float) PLSample {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw, true);
+        const off = pl.paramWeights(params, &pw);
         return pl.sampleImpl(u, pl.dim, off, &pw);
     }
 
     pub fn sample2(pl: *const PiecewiseLinear2D, u: Vec2, ang: *const PL2DAngles) PLSample {
-        return pl.sampleImpl(u, 2, ang.offset, &ang.sample_weights);
+        return pl.sampleImpl(u, 2, ang.offset, &ang.weights);
     }
 
     fn invertImpl(pl: *const PiecewiseLinear2D, s_in: Vec2, dim: i32, slice_offset: u32, pw: []const Float) PLSample {
@@ -1168,7 +1167,7 @@ pub const PiecewiseLinear2D = struct {
 
     pub fn invert(pl: *const PiecewiseLinear2D, s_in: Vec2, params: []const Float) PLSample {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw, false);
+        const off = pl.paramWeights(params, &pw);
         return pl.invertImpl(s_in, pl.dim, off, &pw);
     }
 
@@ -1204,7 +1203,7 @@ pub const PiecewiseLinear2D = struct {
         var corners: [4]Float4 = undefined;
         inline for (0..4) |i| {
             var w: [2]Float = undefined;
-            const p_off = base + @as(usize, pl.axisWeights(2, lambda[i], &w, false)) * slice_size;
+            const p_off = base + @as(usize, pl.axisWeights(2, lambda[i], &w)) * slice_size;
             const a = angleCorners(pl.data, p_off, pl.size_x, dp, dt, ang.weights);
             const b = angleCorners(pl.data, p_off + dl, pl.size_x, dp, dt, ang.weights);
             corners[i] = blend4(a, b, w[0], w[1]);
@@ -1214,7 +1213,7 @@ pub const PiecewiseLinear2D = struct {
         const a = blend4(v[0], v[1], patch.wx[0], patch.wx[1]);
         const b = blend4(v[2], v[3], patch.wx[0], patch.wx[1]);
         const result = blend4(a, b, patch.wy[0], patch.wy[1]) * @as(Float4, @splat(pl.inv_patch_size.x * pl.inv_patch_size.y));
-        return @floatCast(@as(@Vector(4, f32), @floatCast(result)));
+        return result;
     }
 };
 

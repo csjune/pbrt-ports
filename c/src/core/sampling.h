@@ -319,9 +319,6 @@ typedef struct PiecewiseLinear2D {
 typedef struct PL2DAngles {
     u32 offset;
     Float weights[4];
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    Float sample_weights[4]; // Sample subtracts promoted knots, unlike Evaluate/Invert.
-#endif
 } PL2DAngles;
 
 PL2DAngles pbrt_pl2d_angles(const PiecewiseLinear2D *pl, Float phi, Float theta);

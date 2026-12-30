@@ -578,7 +578,7 @@ PBRT_INLINE Float pl2d_lookup(const PiecewiseLinear2D *pl, const Float *data, u3
     return cf_fma(a, w[4], b * w[5]);
 }
 
-PBRT_INLINE u32 pl2d_axis(const PiecewiseLinear2D *pl, i32 d, Float value, Float *w, bool sampling) {
+PBRT_INLINE u32 pl2d_axis(const PiecewiseLinear2D *pl, i32 d, Float value, Float *w) {
     if (pl->param_size[d] <= 1) {
         w[0] = PBRT_F(1.0);
         w[1] = PBRT_F(0.0);
@@ -587,29 +587,26 @@ PBRT_INLINE u32 pl2d_axis(const PiecewiseLinear2D *pl, i32 d, Float value, Float
     const Float *v = pl->param_values[d];
     u32 idx = (u32)sorted_interval(v, (i32)pl->param_size[d], value);
     Float p0 = v[idx], p1 = v[idx + 1];
-    // v4 promotes knots before subtraction in Sample only.
-    Float width = sampling ? p1 - p0 : (f32)p1 - (f32)p0;
+    // All lookups subtract knots in renderer precision, then round the
+    // interpolation weights to the precision of the measured table.
+    Float width = p1 - p0;
     f32 t = width > 0 ? (f32)cf_clamp((value - p0) / width, PBRT_F(0.0), PBRT_F(1.0)) : 0.f;
     w[0] = 1.f - t;
     w[1] = t;
     return pl->param_strides[d] * idx;
 }
 
-static u32 pl2d_param_weights(const PiecewiseLinear2D *pl, const Float *params, Float pw[6], bool sampling) {
+static u32 pl2d_param_weights(const PiecewiseLinear2D *pl, const Float *params, Float pw[6]) {
     u32 offset = 0;
     for (i32 d = 0; d < pl->dim; ++d)
-        offset += pl2d_axis(pl, d, params[d], &pw[2 * d], sampling);
+        offset += pl2d_axis(pl, d, params[d], &pw[2 * d]);
     return offset;
 }
 
 PL2DAngles pbrt_pl2d_angles(const PiecewiseLinear2D *pl, Float phi, Float theta) {
     PL2DAngles a;
-    a.offset = pl2d_axis(pl, 0, phi, a.weights, false);
-    a.offset += pl2d_axis(pl, 1, theta, a.weights + 2, false);
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    pl2d_axis(pl, 0, phi, a.sample_weights, true);
-    pl2d_axis(pl, 1, theta, a.sample_weights + 2, true);
-#endif
+    a.offset = pl2d_axis(pl, 0, phi, a.weights);
+    a.offset += pl2d_axis(pl, 1, theta, a.weights + 2);
     return a;
 }
 
@@ -740,12 +737,14 @@ PBRT_INLINE Float pl2d_eval_impl(const PiecewiseLinear2D *pl, Vec2f pos, i32 dim
     Float hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
     Float a = cf_fma(patch.wx[0], v00, patch.wx[1] * v10);
     Float b = cf_fma(patch.wx[0], v01, patch.wx[1] * v11);
-    return (f32)(cf_fma(patch.wy[0], a, patch.wy[1] * b) * hprod);
+    Float value = cf_fma(patch.wy[0], a, patch.wy[1] * b) * hprod;
+    // Only spectra use PiecewiseLinear2D<3, Float> in the CPU reference.
+    return dim == 3 ? value : (f32)value;
 }
 
 Float pbrt_pl2d_eval(const PiecewiseLinear2D *pl, Vec2f pos, const Float *params) {
     Float pw[6];
-    u32 offset = pl2d_param_weights(pl, params, pw, false);
+    u32 offset = pl2d_param_weights(pl, params, pw);
     return pl2d_eval_impl(pl, pos, pl->dim, offset, pw);
 }
 
@@ -822,16 +821,12 @@ PBRT_INLINE PLSample pl2d_sample_impl(const PiecewiseLinear2D *pl, Vec2f u, i32 
 
 PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const Float *params) {
     Float pw[6];
-    u32 offset = pl2d_param_weights(pl, params, pw, true);
+    u32 offset = pl2d_param_weights(pl, params, pw);
     return pl2d_sample_impl(pl, u, pl->dim, offset, pw);
 }
 
 PLSample pbrt_pl2d_sample2(const PiecewiseLinear2D *pl, Vec2f u, const PL2DAngles *angles) {
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    return pl2d_sample_impl(pl, u, 2, angles->offset, angles->sample_weights);
-#else
     return pl2d_sample_impl(pl, u, 2, angles->offset, angles->weights);
-#endif
 }
 
 PBRT_INLINE PLSample pl2d_invert_impl(const PiecewiseLinear2D *pl, Vec2f sample, i32 dim,
@@ -879,7 +874,7 @@ PBRT_INLINE PLSample pl2d_invert_impl(const PiecewiseLinear2D *pl, Vec2f sample,
 
 PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const Float *params) {
     Float pw[6];
-    u32 offset = pl2d_param_weights(pl, params, pw, false);
+    u32 offset = pl2d_param_weights(pl, params, pw);
     return pl2d_invert_impl(pl, sample, pl->dim, offset, pw);
 }
 
@@ -918,7 +913,7 @@ Float4 pbrt_pl2d_eval_spectra(const PiecewiseLinear2D *pl, Vec2f pos,
     Float4 corners[4];
     for (i32 i = 0; i < 4; ++i) {
         Float w[2];
-        const Float *p = base + pl2d_axis(pl, 2, lambda[i], w, false) * slice_size;
+        const Float *p = base + pl2d_axis(pl, 2, lambda[i], w) * slice_size;
         Float4 a = pl2d_angle_corners(p, pl->size_x, dp, dt, angles->weights);
         Float4 b = pl2d_angle_corners(p + dl, pl->size_x, dp, dt, angles->weights);
         corners[i] = pl2d_blend(a, b, w);
@@ -930,7 +925,6 @@ Float4 pbrt_pl2d_eval_spectra(const PiecewiseLinear2D *pl, Vec2f pos,
     Float4 a = pl2d_blend(v[0], v[1], patch.wx);
     Float4 b = pl2d_blend(v[2], v[3], patch.wx);
     Float4 result = pl2d_blend(a, b, patch.wy) * (pl->inv_patch_size.x * pl->inv_patch_size.y);
-    for (int i = 0; i < 4; ++i) result[i] = (f32)result[i];
     return result;
 }
 

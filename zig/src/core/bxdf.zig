@@ -1649,35 +1649,6 @@ inline fn measU2Phi(u: Float) Float {
     return (2.0 * u - 1.0) * types.pi;
 }
 
-fn measuredF(brdf_opt: ?*const MeasuredBxDFData, lambda: Float4, wo_in: Vec3, wi_in: Vec3) SampledSpectrum {
-    const brdf = brdf_opt orelse return spec.specZero();
-    if (!vm.sameHemisphere(wo_in, wi_in)) return spec.specZero();
-    var wo = wo_in;
-    var wi = wi_in;
-    if (wo.z < 0.0) {
-        wo = wo.neg();
-        wi = wi.neg();
-    }
-    var wm = wi.add(wo);
-    if (wm.lenSq() == 0.0) return spec.specZero();
-    wm = wm.norm();
-
-    const theta_o = vm.sphericalTheta(wo);
-    const phi_o = m.cfAtan2(wo.y, wo.x);
-    const theta_m = vm.sphericalTheta(wm);
-    const phi_m = m.cfAtan2(wm.y, wm.x);
-    const u_wo = Vec2.init(measTheta2U(theta_o), measPhi2U(phi_o));
-    var u_wm = Vec2.init(measTheta2U(theta_m), measPhi2U(if (brdf.isotropic) (phi_m - phi_o) else phi_m));
-    u_wm.y -= m.cfFloor(u_wm.y);
-
-    const angles = brdf.vndf.angles(phi_o, theta_o);
-    const ui = brdf.vndf.invert2(u_wm, &angles);
-
-    const fr = spec.specClampZero(brdf.spectra.evalSpectra(ui.p, &angles, lambda));
-    const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.cosTheta(wi));
-    return fr * spec.specSplat(scale);
-}
-
 fn measuredSampleF(
     brdf_opt: ?*const MeasuredBxDFData,
     lambda: Float4,
@@ -1719,8 +1690,9 @@ fn measuredSampleF(
     const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.absCosTheta(wi));
     fr = fr * spec.specSplat(scale);
 
-    const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sc.s, 1e-6);
-    pdf_val = if (jac > 0.0) (pdf_val * lum_pdf / jac) else 0.0;
+    const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sc.s, @as(f32, 1e-6));
+    // Match the separate VNDF density conversion before applying luminance.
+    pdf_val = if (jac > 0.0) ((pdf_val / jac) * lum_pdf) else 0.0;
     if (flip_wi) wi = wi.neg();
     return BSDFSample.make(fr, wi, pdf_val, BxDFFlags.glossy_reflection, 1.0, false);
 }
@@ -1749,7 +1721,7 @@ fn measuredPdf(brdf_opt: ?*const MeasuredBxDFData, wo_in: Vec3, wi_in: Vec3, sam
     const ui = brdf.vndf.invert2(u_wm, &angles);
     const lum_pdf = brdf.luminance.eval2(ui.p, &angles);
     const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
-    const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, 1e-6);
+    const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, @as(f32, 1e-6));
     return if (jac > 0.0) (ui.pdf * lum_pdf / jac) else 0.0;
 }
 
@@ -1794,20 +1766,27 @@ fn measuredFAndPdf(
     const angles = brdf.vndf.angles(phi_o, theta_o);
     const ui = brdf.vndf.invert2(u_wm, &angles);
 
+    // Direct evaluation multiplies the spectrum before dividing. Sample_f
+    // instead computes one scalar factor for all wavelengths.
+    const fr = spec.specClampZero(brdf.spectra.evalSpectra(ui.p, &angles, lambda));
+    const ndf = brdf.ndf.eval(u_wm, &.{});
+    const den = 4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.cosTheta(wi);
+    const value = fr * spec.specSplat(ndf) / spec.specSplat(den);
     if (out_pdf) |p| {
-        if (sample_flags.hasReflection()) {
+        if (sample_flags.hasReflection() and !spec.specIsZero(value)) {
             const lum_pdf = brdf.luminance.eval2(ui.p, &angles);
             const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
-            const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, 1e-6);
+            const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, @as(f32, 1e-6));
             p.* = if (jac > 0.0) (ui.pdf * lum_pdf / jac) else 0.0;
         } else {
             p.* = 0.0;
         }
     }
+    return value;
+}
 
-    const fr = spec.specClampZero(brdf.spectra.evalSpectra(ui.p, &angles, lambda));
-    const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.cosTheta(wi));
-    return fr * spec.specSplat(scale);
+fn measuredF(brdf: ?*const MeasuredBxDFData, lambda: Float4, wo: Vec3, wi: Vec3) SampledSpectrum {
+    return measuredFAndPdf(brdf, lambda, wo, wi, .all, null);
 }
 
 // ============================================================================

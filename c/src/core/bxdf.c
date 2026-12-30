@@ -1195,28 +1195,6 @@ static Float meas_phi2u(Float phi)     { return phi * PBRT_INV_2PI + PBRT_F(0.5)
 static Float meas_u2theta(Float u)     { return u * u * PBRT_PI_OVER_2; }
 static Float meas_u2phi(Float u)       { return (PBRT_F(2.0) * u - PBRT_F(1.0)) * PBRT_PI; }
 
-static SampledSpectrum measured_f(const MeasuredBxDFData *brdf, Float4 lambda, Vec3f wo, Vec3f wi) {
-    if (!brdf || !pbrt_same_hemisphere(wo, wi)) return spec_zero();
-    if (wo.z < PBRT_F(0.0)) { wo = v3_neg(wo); wi = v3_neg(wi); }
-    Vec3f wm = v3_add(wi, wo);
-    if (v3_len_sq(wm) == PBRT_F(0.0)) return spec_zero();
-    wm = v3_norm(wm);
-
-    Float theta_o = pbrt_spherical_theta(wo), phi_o = cf_atan2(wo.y, wo.x);
-    Float theta_m = pbrt_spherical_theta(wm), phi_m = cf_atan2(wm.y, wm.x);
-    Vec2f u_wo = { meas_theta2u(theta_o), meas_phi2u(phi_o) };
-    Vec2f u_wm = { meas_theta2u(theta_m), meas_phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m) };
-    u_wm.y -= cf_floor(u_wm.y);
-
-    PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
-    PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
-
-    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ui.p, &angles, lambda));
-    Float scale = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr) /
-                (PBRT_F(4.0) * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_cos_theta(wi));
-    return fr * scale;
-}
-
 static BSDFSample measured_sample_f(const MeasuredBxDFData *brdf, Float4 lambda,
                                     Vec3f wo, Vec2f u, u32 sample_flags) {
     if (!brdf || !(sample_flags & PBRT_RT_REFLECTION)) return bsdf_invalid();
@@ -1248,8 +1226,9 @@ static BSDFSample measured_sample_f(const MeasuredBxDFData *brdf, Float4 lambda,
                 (PBRT_F(4.0) * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_abs_cos_theta(wi));
     fr = fr * scale;
 
-    Float jac = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, PBRT_F(1e-6));
-    pdf = (jac > PBRT_F(0.0)) ? (pdf * lum_pdf / jac) : PBRT_F(0.0);
+    Float jac = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, (Float)1e-6f);
+    // Match the separate VNDF density conversion before applying luminance.
+    pdf = (jac > PBRT_F(0.0)) ? ((pdf / jac) * lum_pdf) : PBRT_F(0.0);
     if (flip_wi) wi = v3_neg(wi);
     return bsdf_make(fr, wi, pdf, PBRT_BXDF_GLOSSY_REFL, PBRT_F(1.0), false);
 }
@@ -1271,7 +1250,7 @@ static Float measured_pdf(const MeasuredBxDFData *brdf, Vec3f wo, Vec3f wi, u32 
     PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
     Float lum_pdf = pbrt_pl2d_eval2(&brdf->luminance, ui.p, &angles);
     Float sin_tm = cf_sqrt(wm.x * wm.x + wm.y * wm.y);
-    Float jac = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, PBRT_F(1e-6));
+    Float jac = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, (Float)1e-6f);
     return jac > PBRT_F(0.0) ? (ui.pdf * lum_pdf / jac) : PBRT_F(0.0);
 }
 
@@ -1299,21 +1278,27 @@ static SampledSpectrum measured_f_and_pdf(const MeasuredBxDFData *brdf, Float4 l
     PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
     PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
 
+    // Direct evaluation multiplies the spectrum before dividing. Sample_f
+    // instead computes one scalar factor for all wavelengths.
+    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ui.p, &angles, lambda));
+    Float ndf = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr);
+    Float den = PBRT_F(4.0) * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_cos_theta(wi);
+    SampledSpectrum value = fr * ndf / den;
     if (out_pdf) {
-        if (sample_flags & PBRT_RT_REFLECTION) {
+        if ((sample_flags & PBRT_RT_REFLECTION) && spec_any_nonzero(value)) {
             Float lum_pdf = pbrt_pl2d_eval2(&brdf->luminance, ui.p, &angles);
             Float sin_tm  = cf_sqrt(wm.x * wm.x + wm.y * wm.y);
-            Float jac     = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, PBRT_F(1e-6));
+            Float jac     = PBRT_F(4.0) * v3_dot(wo, wm) * cf_max(PBRT_F(2.0) * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, (Float)1e-6f);
             *out_pdf    = jac > PBRT_F(0.0) ? (ui.pdf * lum_pdf / jac) : PBRT_F(0.0);
         } else {
             *out_pdf = PBRT_F(0.0);
         }
     }
+    return value;
+}
 
-    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ui.p, &angles, lambda));
-    Float scale = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr) /
-                (PBRT_F(4.0) * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_cos_theta(wi));
-    return fr * scale;
+static SampledSpectrum measured_f(const MeasuredBxDFData *brdf, Float4 lambda, Vec3f wo, Vec3f wi) {
+    return measured_f_and_pdf(brdf, lambda, wo, wi, PBRT_RT_ALL, nullptr);
 }
 
 /* ============================================================================

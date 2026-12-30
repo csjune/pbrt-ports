@@ -1193,13 +1193,8 @@ fn lb_load_v3(arr: usize, vi: i32) -> rec.Vec3f {
 }
 
 fn lb_norm_or_z(v: rec.Vec3f) -> rec.Vec3f {
-    let l2: f64 = linalg_shims.vec3_len_sq(v)
-    let ok_value: bool = l2 > 0.0
-    let len_value: f64 = ffi.sqrt_f64(if ok_value { l2 } else { 1.0 })
-    let vn: rec.Vec3f = linalg_shims.vec3_scale(v, 1.0 / len_value)
-    let z1: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-    let res: rec.Vec3f = if ok_value { vn } else { z1 }
-    return res
+    if linalg_shims.vec3_len_sq(v) > 0.0 { return linalg_shims.vec3_normalize(v) }
+    return linalg_shims.vec3_make(0.0, 0.0, 1.0)
 }
 
 // LightBase::LookupSpectrum forms a DenselySampledSpectrum before Bounds().
@@ -1373,7 +1368,8 @@ fn lb_compact_coord(x: f64, lo: f64, hi: f64, upper: bool) -> f64 {
     let scaled: f64 = clamp * 65535.0
     let down: f64 = ffi.floor_f64(scaled)
     let up: f64 = ffi.ceil_f64(scaled)
-    let t: f64 = (if upper { up } else { down }) / 65535.0
+    let q = if upper { up } else { down }
+    let t = linalg_shims.decode_light_coordinate(q, 65535.0, false)
     let a: f64 = (1.0 - t) * lo
     return a + (t * hi)
 }
@@ -1381,7 +1377,7 @@ fn lb_compact_coord(x: f64, lo: f64, hi: f64, upper: bool) -> f64 {
 fn lb_compact_cos(cos: f64) -> f64 {
     let v: f64 = float_bits.clampf(cos, -1.0, 1.0)
     let q: f64 = ffi.floor_f64(((v + 1.0) * 0.5) * 32767.0)
-    return ((q / 32767.0) * 2.0) - 1.0
+    return linalg_shims.decode_light_coordinate(q, 32767.0, true)
 }
 
 pub fn lb_compact(lb: rec.LightBounds, all_value: rec.Bounds3f) -> rec.LightBounds {
@@ -1582,7 +1578,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
             ew = wp
             ephi = phi_p
             eco = -1.0
-            ece = 0.0
+            ece = ffi.lml_cos(1.5707963267948966)
             ets = 0
         }
         1 => {
@@ -1652,7 +1648,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
                 ew = sw
                 ephi = sp
                 eco = -1.0
-                ece = 0.0
+                ece = ffi.lml_cos(1.5707963267948966)
                 ets = sts
             } else {
                 let mid_a: i32 = mem.load_i32(f8)
@@ -1723,7 +1719,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
                 ew = gn_axis
                 ephi = phi_a
                 eco = 1.0
-                ece = 0.0
+                ece = ffi.lml_cos(1.5707963267948966)
                 ets = ts_a
             }
         }
@@ -1847,7 +1843,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
             ew = wgn
             ephi = phi_gn
             eco = -1.0
-            ece = 0.0
+            ece = ffi.lml_cos(1.5707963267948966)
             ets = 0
         }
         _ => {

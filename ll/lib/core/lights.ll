@@ -121,6 +121,7 @@ declare <4 x float> @llvm.minnum.v4f32(<4 x float>, <4 x float>)
 declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.floor.f32(float)
 declare float @llvm.ceil.f32(float)
+declare float @pbrt_decode_light_coordinate(float, float, i1) nounwind memory(none)
 declare i32 @pbrt_octahedral_encode(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_octahedral_decode(i32) nounwind memory(none)
 
@@ -3035,10 +3036,7 @@ define internal %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %v) nounwind memory(no
 entry:
   %l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %v)
   %ok = fcmp ogt float %l2, 0.0
-  %l2_s = select i1 %ok, float %l2, float 1.0
-  %len = call float @llvm.sqrt.f32(float %l2_s)
-  %inv = fdiv float 1.0, %len
-  %vn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v, float %inv)
+  %vn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
   %z1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %res = select i1 %ok, %struct.Vec3f %vn, %struct.Vec3f %z1
   ret %struct.Vec3f %res
@@ -3294,7 +3292,7 @@ grid:
   %down = call float @llvm.floor.f32(float %scaled)
   %up = call float @llvm.ceil.f32(float %scaled)
   %q = select i1 %upper, float %up, float %down
-  %t = fdiv float %q, 65535.0
+  %t = call float @pbrt_decode_light_coordinate(float %q, float 65535.0, i1 false)
   %u = fsub float 1.0, %t
   %a = fmul float %u, %lo
   %b = fmul float %t, %hi
@@ -3309,9 +3307,7 @@ entry:
   %t = fmul float %shift, 0.5
   %scaled = fmul float %t, 32767.0
   %q = call float @llvm.floor.f32(float %scaled)
-  %f = fdiv float %q, 32767.0
-  %twice = fmul float %f, 2.0
-  %result = fsub float %twice, 1.0
+  %result = call float @pbrt_decode_light_coordinate(float %q, float 32767.0, i1 true)
   ret float %result
 }
 
@@ -3572,6 +3568,7 @@ entry:
 
   %kind = load i32, ptr %f0, align 4
   %scale = load float, ptr %f3, align 4
+  %cos_hemi = call float @pbrt_cpu_cosf(float f0x3FC90FDB)
   switch i32 %kind, label %ret_zero [
     i32 0, label %k_point
     i32 1, label %k_spot
@@ -3870,7 +3867,7 @@ emit_lb:
   %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %gn_axis, %fa_merge_cone ], [ %sw, %shape_lb ]
   %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_merge_cone ], [ %sp, %shape_lb ]
   %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ 1.0, %fa_merge_cone ], [ -1.0, %shape_lb ]
-  %ece = phi float [ 0.0, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ 0.0, %gonio_done ], [ 0.0, %fa_merge_cone ], [ 0.0, %shape_lb ]
+  %ece = phi float [ %cos_hemi, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ %cos_hemi, %gonio_done ], [ %cos_hemi, %fa_merge_cone ], [ %cos_hemi, %shape_lb ]
   %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_merge_cone ], [ %sts, %shape_lb ]
   %phi_pos = fcmp ogt float %ephi, 0.0
   br i1 %phi_pos, label %store_lb, label %ret_zero

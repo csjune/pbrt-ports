@@ -238,7 +238,7 @@ fn check_light_radius(lt: usize, exponent: i32) {
     let d = ffi.lml_ldexpf(1.0, exponent)
     let lo = rec.Vec3f { x: -3.0 as f32 * d, y: -4.0 as f32 * d, z: 0.0 }
     let hi = rec.Vec3f { x: 3.0 as f32 * d, y: 4.0 as f32 * d, z: 0.0 }
-    light_setup.light_preprocess(lt, 0, rec.Bounds3f { lo: lo, hi: hi })
+    light_setup.light_preprocess(lt, 0, rec.Bounds3f { lo, hi })
     p7_chk(mem.load_f32(lt + layout.PBRT_LIGHT_P0) == 5.0 as f32 * d)
 }
 

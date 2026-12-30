@@ -923,6 +923,9 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%reference = fcmp oeq double %sampled, f0x3FCD545900000000",
+                     "%reference = fcmp oeq double %sampled, f0x3FCD544F161961AA",
+                     "test_core.ll oblique receiver probability")
     s = must_replace(s, "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E40000000",
                      "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E48E90000",
                      "test_core.ll CPU shadow endpoint")
@@ -3259,6 +3262,22 @@ def patch_accel_extra_ll(text: str) -> str:
 
 def patch_linalg_shims_ll(text: str) -> str:
     s = generic_transform(text)
+    # Preserve v4's 16-bit grid division and signed remap in binary32.
+    s = must_replace(
+        s,
+        """  %fraction = fdiv double %q, %limit
+  %twice = fmul double 2.0, %fraction
+  %mapped = fsub double %twice, 1.0
+  %out = select i1 %signed, double %mapped, double %fraction""",
+        """  %q32 = fptrunc double %q to float
+  %limit32 = fptrunc double %limit to float
+  %fraction = fdiv float %q32, %limit32
+  %twice = fmul float 2.0, %fraction
+  %mapped = fsub float %twice, 1.0
+  %out32 = select i1 %signed, float %mapped, float %fraction
+  %out = fpext float %out32 to double""",
+        "compact light coordinate decode",
+    )
     # v4 raises the affine geometry scale limit from 2^30 to 2^98.
     s = must_replace(s, "  %small = fcmp olt double %v, f0x3E10000000000000",
                      "  %small = fcmp olt double %v, f0x39D0000000000000", "affine small scale")

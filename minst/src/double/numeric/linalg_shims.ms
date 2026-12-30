@@ -274,9 +274,22 @@ pub fn octahedral_encode(v: rec.Vec3f) -> i32 {
     return r
 }
 
+// Compact coordinates and directions use binary32 even in the FP64 port.
+pub fn decode_light_coordinate(q: f64, limit: f64, signed: bool) -> f64 {
+    let fraction = q as f32 / limit as f32
+    let value = if signed { 2.0 as f32 * fraction - 1.0 as f32 } else { fraction }
+    return value as f64
+}
+
 pub fn octahedral_decode(packed: i32) -> rec.Vec3f {
-    let r: rec.Vec3f = ffi.lml_octahedral_decode_f64(packed)
-    return r
+    let x = decode_light_coordinate((packed & 65535) as f64, 65535.0, true)
+    let y = decode_light_coordinate((packed as u32 >> 16 as u32) as f64, 65535.0, true)
+    let ax = ffi.fabs_f64(x)
+    let ay = ffi.fabs_f64(y)
+    let z = 1.0 as f64 - (ax + ay)
+    let a = if z < 0.0 { ffi.copysign_f64(1.0 as f64 - ay, x) } else { x }
+    let b = if z < 0.0 { ffi.copysign_f64(1.0 as f64 - ax, y) } else { y }
+    return vec3_normalize(vec3_make(a, b, z))
 }
 
 pub fn bounds3_empty() -> rec.Bounds3f {
@@ -490,7 +503,7 @@ fn extreme_axis(x: f64) -> bool {
 fn needs_balance(m: usize) -> bool {
     let last = m + 12 * 8
     if mem.load_f64(last) != 0.0 || mem.load_f64(last + 8) != 0.0 ||
-       mem.load_f64(last + 2 * 8) != 0.0 || mem.load_f64(last + 3 * 8) != 1.0 {
+    mem.load_f64(last + 2 * 8) != 0.0 || mem.load_f64(last + 3 * 8) != 1.0 {
         return false
     }
     var i: usize = 0

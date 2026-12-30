@@ -1222,6 +1222,41 @@ fn check_triangle_light_axis() {
     light_setup.light_sampler_free(ls)
 }
 
+// CPU v4's three-point light tree, with an oblique receiver normal.
+fn check_directional_pmf() {
+    let count = 3 * layout.PBRT_LIGHT_SIZE
+    let array = mem.stack(1536, 32) // 3 * PBRT_LIGHT_SIZE
+    let source = mem.stack(layout.PBRT_EMISSION_SIZE, 16)
+    let ls = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 16)
+    let pmf = mem.stack(8, 8)
+    mem.fill(array, 0, count)
+    mem.fill(source, 0, layout.PBRT_EMISSION_SIZE)
+    mem.store_f64(source + layout.PBRT_EMISSION_PEAK, 1.0)
+    let a = linalg_shims.vec3_make(0.0, 2.0, 0.0)
+    let b = linalg_shims.vec3_make(1.0, 3.0, -2.0)
+    let c = linalg_shims.vec3_make(-1.0, 3.0, -1.0)
+    var i: i32 = 0
+    loop {
+        let p = if i == 0 { a } else { if i == 1 { b } else { c } }
+        let lt = array + i as usize * layout.PBRT_LIGHT_SIZE
+        mem.store_f64(lt + layout.PBRT_LIGHT_SCALE, 1.0)
+        codec.write_vec3f(lt + layout.PBRT_LIGHT_POSITION_OR_DIRECTION, p)
+        mem.store_i32(lt + layout.PBRT_LIGHT_SPECTRUM_KIND, 2)
+        mem.store_usize(lt + layout.PBRT_LIGHT_SPECTRUM_TABLE, source)
+        i = i + 1
+        if i == 3 { break }
+    }
+    light_setup.light_sampler_init(ls, 2, array, 3, 0)
+    let receiver = linalg_shims.vec3_make(-0.875, -0.75, 1.125)
+    let n = linalg_shims.vec3_normalize(linalg_shims.vec3_make(3.0, -4.0, 12.0))
+    let id = lights.light_sampler_sample(ls, receiver, n, 0.5, pmf)
+    let expected = mem.f64_from_bits(0x3fcd544f161961aa)
+    c_check(id == 1)
+    c_check(mem.load_f64(pmf) == expected)
+    c_check(lights.light_sampler_pmf(ls, receiver, n, 1) == expected)
+    light_setup.light_sampler_free(ls)
+}
+
 fn test_light_tree_probes() {
     c_begin(mem.literal("core/light_tree_ordering"))
     let p: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 2.0)
@@ -1229,6 +1264,7 @@ fn test_light_tree_probes() {
     check_tree_probes(fixtures.tree_partition(), 6, 6, p)
     c_end()
     c_begin(mem.literal("core/light_tree_quantized"))
+    check_directional_pmf()
     check_triangle_light_axis()
     let near: rec.Vec3f = linalg_shims.vec3_make(0.019999999552965164, 0.009999999776482582, 0.009999999776482582)
     check_tree_probes(fixtures.tree_compact(), 4, 2, near)

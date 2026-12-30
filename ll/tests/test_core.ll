@@ -71,6 +71,7 @@ declare %struct.ImageCoordinates @pbrt_image_coordinates(ptr captures(none), %st
   i32, i32, i32, %struct.Vec3f
 }
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
+%struct.PbrtEmission = type { ptr, float, float, float, [471 x float] }
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
@@ -1934,6 +1935,57 @@ done:
 
 @n_tree_order = private constant [25 x i8] c"core/light_tree_ordering\00"
 @n_tree_quant = private constant [26 x i8] c"core/light_tree_quantized\00"
+; Three equally bright point lights, a quantized coordinate and an oblique
+; receiver normal. Sample and PMF both use the CPU v4 light-tree probability.
+define internal void @check_directional_pmf() nounwind {
+entry:
+  %lights = alloca [3 x %struct.PbrtLight], align 32
+  %source = alloca %struct.PbrtEmission, align 16
+  %ls = alloca %struct.PbrtLightSampler, align 16
+  %pmf = alloca float, align 4
+  store [3 x %struct.PbrtLight] zeroinitializer, ptr %lights, align 32
+  store %struct.PbrtEmission zeroinitializer, ptr %source, align 16
+  %peak = getelementptr %struct.PbrtEmission, ptr %source, i64 0, i32 3
+  store float 1.0, ptr %peak, align 4
+  %a = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 2.0, float 0.0)
+  %b = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 3.0, float -2.0)
+  %c = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 3.0, float -1.0)
+  br label %init
+init:
+  %i = phi i32 [ 0, %entry ], [ %next, %init ]
+  %first = icmp eq i32 %i, 0
+  %last = icmp eq i32 %i, 2
+  %bc = select i1 %last, %struct.Vec3f %c, %struct.Vec3f %b
+  %position = select i1 %first, %struct.Vec3f %a, %struct.Vec3f %bc
+  %lt = getelementptr %struct.PbrtLight, ptr %lights, i32 %i
+  %scale = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 3
+  %pos = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 4
+  %mode = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 17
+  %data = getelementptr %struct.PbrtLight, ptr %lt, i32 0, i32 18
+  store float 1.0, ptr %scale, align 4
+  store %struct.Vec3f %position, ptr %pos, align 4
+  store i32 2, ptr %mode, align 4
+  store ptr %source, ptr %data, align 8
+  %next = add i32 %i, 1
+  br i1 %last, label %sample, label %init
+sample:
+  call void @pbrt_light_sampler_init(ptr %ls, i32 2, ptr %lights, i32 3, ptr null)
+  %p = call %struct.Vec3f @pbrt_vec3_make(float -0.875, float -0.75, float 1.125)
+  %v = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float -4.0, float 12.0)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
+  %id = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, float 0.5, ptr %pmf)
+  %sampled = load float, ptr %pmf, align 4
+  %evaluated = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 1)
+  %selected = icmp eq i32 %id, 1
+  %reference = fcmp oeq float %sampled, f0x3E6AA2C8
+  %matching = fcmp oeq float %evaluated, %sampled
+  call void @c_check(i1 %selected)
+  call void @c_check(i1 %reference)
+  call void @c_check(i1 %matching)
+  call void @pbrt_light_sampler_free(ptr %ls)
+  ret void
+}
+
 define internal void @test_light_tree_probes() nounwind {
 entry:
   ; Skip the cheaper X bucket 0; scan from both ends when partitioning.
@@ -1944,6 +1996,7 @@ entry:
   call void @c_end()
   ; Collinear points force equal splitting; far lights set the 16-bit grid.
   call void @c_begin(ptr @n_tree_quant)
+  call void @check_directional_pmf()
   call void @check_triangle_light_axis()
   %near = call %struct.Vec3f @pbrt_vec3_make(float f0x3CA3D70A, float f0x3C23D70A, float f0x3C23D70A)
   call void @check_tree_probes(ptr @tree_compact, i32 4, i32 2, %struct.Vec3f %near)

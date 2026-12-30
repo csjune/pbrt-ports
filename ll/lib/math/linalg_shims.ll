@@ -22,7 +22,7 @@ declare %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @lml_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @lml_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare i32 @lml_octahedral_encode(%struct.Vec3f)
-declare %struct.Vec3f @lml_octahedral_decode_f32(i32)
+declare float @llvm.copysign.f32(float, float)
 declare %struct.Bounds3f @lml_bounds3_empty()
 declare %struct.Bounds3f @lml_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @lml_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
@@ -404,8 +404,38 @@ define dso_local i32 @pbrt_octahedral_encode(%struct.Vec3f %v) nounwind memory(n
   ret i32 %r
 }
 
+; CPU v4 uses 65535.f and 32767.f for compact light bounds and directions.
+; The quotient and the optional signed remap both round in binary32.
+define dso_local float @pbrt_decode_light_coordinate(float %q, float %limit, i1 %signed) nounwind memory(none) alwaysinline {
+entry:
+  %fraction = fdiv float %q, %limit
+  %twice = fmul float 2.0, %fraction
+  %mapped = fsub float %twice, 1.0
+  %out = select i1 %signed, float %mapped, float %fraction
+  ret float %out
+}
+
 define dso_local %struct.Vec3f @pbrt_octahedral_decode(i32 %packed) nounwind memory(none) alwaysinline {
-  %r = call %struct.Vec3f @lml_octahedral_decode_f32(i32 %packed)
+entry:
+  %qx = and i32 %packed, 65535
+  %qy = lshr i32 %packed, 16
+  %fx = uitofp i32 %qx to float
+  %fy = uitofp i32 %qy to float
+  %x = call float @pbrt_decode_light_coordinate(float %fx, float 65535.0, i1 true)
+  %y = call float @pbrt_decode_light_coordinate(float %fy, float 65535.0, i1 true)
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %xy = fadd float %ax, %ay
+  %z = fsub float 1.0, %xy
+  %lower = fcmp olt float %z, 0.0
+  %mx = fsub float 1.0, %ay
+  %my = fsub float 1.0, %ax
+  %rx = call float @llvm.copysign.f32(float %mx, float %x)
+  %ry = call float @llvm.copysign.f32(float %my, float %y)
+  %a = select i1 %lower, float %rx, float %x
+  %b = select i1 %lower, float %ry, float %y
+  %v = call %struct.Vec3f @pbrt_vec3_make(float %a, float %b, float %z)
+  %r = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
   ret %struct.Vec3f %r
 }
 

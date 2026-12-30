@@ -2275,6 +2275,96 @@ entry:
 @s_hidden = private unnamed_addr constant [322 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22orthographic\22\0AIntegrator \22lightpath\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1.75 1 -1 1.75 1 1 1.75 -1 1 1.75] \22integer indices\22 [0 2 1 0 3 2] \22float alpha\22 0\0A\00"
 declare i32 @pbrt_light_is_delta(ptr)
 
+@n_alpha_emitters = private unnamed_addr constant [27 x i8] c"phase7/alpha_emitter_class\00"
+@p_alpha_emitters = private unnamed_addr constant [30 x i8] c"tests/data/alpha-emitter.pbrt\00"
+
+define internal void @test_p7_alpha_emitters() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %one = alloca %struct.PbrtScene, align 32
+  %les = alloca %struct.LightLeSample, align 32
+  call void @p7_begin(ptr @n_alpha_emitters)
+  call void @pbrt_scene_init(ptr %sc)
+  %parse = call i32 @pbrt_parse_scene_file(ptr @p_alpha_emitters, ptr %sc)
+  %parsed = icmp ne i32 %parse, 0
+  call void @p7_chk(i1 %parsed)
+  br i1 %parsed, label %build, label %done
+build:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %count_p, align 4
+  %valid = icmp ne i32 %built, 0
+  %complete = icmp eq i32 %count, 10
+  %ready = and i1 %valid, %complete
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %setup, label %done
+setup:
+  store %struct.PbrtScene zeroinitializer, ptr %one, align 32
+  %one_count = getelementptr %struct.PbrtScene, ptr %one, i64 0, i32 19
+  store i32 1, ptr %one_count, align 4
+  %one_light = getelementptr %struct.PbrtScene, ptr %one, i64 0, i32 18
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %base = load ptr, ptr %lights_p, align 8
+  %meshes = load ptr, ptr %meshes_p, align 8
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  br label %check
+check:
+  %i = phi i32 [ 0, %setup ], [ %next, %check ]
+  %light = getelementptr %struct.PbrtLight, ptr %base, i32 %i
+  %index = uitofp i32 %i to float
+  %center = fmul float %index, 3.0
+  %x = fadd float %center, 0.25
+  %receiver = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  ; Exact zero constants emit without a visible surface. Negative
+  ; and nonconstant zero masks hide both the light and the disk.
+  %invisible = icmp ult i32 %i, 4
+  %visible = icmp eq i32 %i, 9
+  %emits = or i1 %invisible, %visible
+  store ptr %light, ptr %one_light, align 8
+  %delta = call i32 @pbrt_light_is_delta(ptr %light)
+  %is_delta = icmp ne i32 %delta, 0
+  %class_ok = icmp eq i1 %is_delta, %invisible
+  call void @p7_chk(i1 %class_ok)
+  %allowed = call i1 @pbrt_simplevol_supported_lights(ptr %one)
+  %simple_ok = icmp ne i1 %allowed, %invisible
+  call void @p7_chk(i1 %simple_ok)
+  %hit = call i32 @pbrt_bvh_intersect_p(ptr %tree, %struct.Vec3f %receiver, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0)
+  %found = icmp ne i32 %hit, 0
+  %hit_ok = icmp eq i1 %found, %visible
+  call void @p7_chk(i1 %hit_ok)
+  %li = call %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %receiver, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.25, float 0.75 }, float 0.5, <4 x float> %lams)
+  %sample_type = extractvalue %struct.LightLiSample %li, 4
+  %sample_delta = icmp ne i32 %sample_type, 0
+  %delta_ok = icmp eq i1 %sample_delta, %invisible
+  call void @p7_chk(i1 %delta_ok)
+  %status = extractvalue %struct.LightLiSample %li, 5
+  %pdf = extractvalue %struct.LightLiSample %li, 2
+  %L = extractvalue %struct.LightLiSample %li, 0
+  %L0 = extractelement <4 x float> %L, i32 0
+  %success = icmp ne i32 %status, 0
+  %positive = fcmp ogt float %pdf, 0.0
+  %bright = fcmp ogt float %L0, 0.0
+  %sampled = icmp eq i1 %success, %emits
+  call void @p7_chk(i1 %sampled)
+  %lit = and i1 %positive, %bright
+  %li_ok = icmp eq i1 %lit, %emits
+  call void @p7_chk(i1 %li_ok)
+  %le = call i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f { float 0.25, float 0.75 }, %struct.Vec2f { float 0.25, float 0.75 }, float 0.5, <4 x float> %lams, ptr %les)
+  %emitted = icmp ne i32 %le, 0
+  %le_ok = icmp eq i1 %emitted, %emits
+  call void @p7_chk(i1 %le_ok)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 10
+  br i1 %more, label %check, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_hidden() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -4230,6 +4320,7 @@ entry:
   call void @test_p7_alpha_quadric()
   call void @test_p7_emitter()
   call void @test_p7_hidden()
+  call void @test_p7_alpha_emitters()
   call void @test_p7_gbuffer()
   call void @test_p7_albedo()
   call void @test_p7_strategies()

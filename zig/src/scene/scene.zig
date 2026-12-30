@@ -1121,6 +1121,7 @@ const NamedSpecTexIds = struct {
 const PendingTex = struct {
     name: []const u8,
     is_spectrum: bool = false,
+    float_id: i32 = -1,
     texname: []const u8,
     params: ParamList = .{},
     render_from_tex: Transform = Transform.identity(),
@@ -1341,6 +1342,7 @@ const SceneBuilder = struct {
 
     // Phase 2 lookup maps
     float_tex_map: std.StringHashMapUnmanaged(i32) = .empty,
+    area_alpha: []const AlphaKind = &.{},
     spec_tex_map: std.StringHashMapUnmanaged(i32) = .empty,
     spec_tex_ids: std.ArrayList(NamedSpecTexIds) = .empty,
     named_mat_map: std.StringHashMapUnmanaged(i32) = .empty,
@@ -3511,6 +3513,7 @@ fn buildAllTextures(b: *SceneBuilder, s: *Scene) !void {
     for (b.texs.items) |*pt| {
         if (!pt.is_spectrum) {
             const tid = try buildOneFloatTex(b, &s.textures, pt);
+            pt.float_id = tid;
             try b.float_tex_map.put(b.allocator, pt.name, tid);
         } else {
             var ids = NamedSpecTexIds{};
@@ -4985,6 +4988,38 @@ fn resolveShapeMedium(b: *const SceneBuilder, name_opt: ?[]const u8) i32 {
     return b.named_med_map.get(name) orelse -1;
 }
 
+// v4's FloatScaledTexture::Create strips unit factors. Classify in creation
+// order without rewriting textures shared with materials or other masks.
+const AlphaKind = enum { other, zero, one };
+
+fn classifyAreaAlpha(b: *SceneBuilder, ts: *const tex.TextureStore) !void {
+    if (b.area_lights.items.len == 0 or b.float_tex_map.count() == 0) return;
+    const kinds = try b.arenaAlloc().alloc(AlphaKind, ts.float_texs.items.len);
+    for (ts.float_texs.items, 0..) |*t, i| {
+        kinds[i] = switch (t.*) {
+            .constant => |v| if (v == 0) .zero else if (v == 1) .one else .other,
+            else => .other,
+        };
+    }
+    for (b.texs.items) |*pt| {
+        if (pt.float_id < 0) continue;
+        const id: usize = @intCast(pt.float_id);
+        switch (ts.float_texs.items[id]) {
+            .constant => {
+                // Missing images and unsupported textures use a black fallback.
+                if (!std.mem.eql(u8, pt.texname, "constant")) kinds[id] = .other;
+            },
+            .scale => |sc| {
+                const left = kinds[@intCast(sc.tex_a)];
+                const right = kinds[@intCast(sc.tex_b)];
+                kinds[id] = if (left == .one) right else if (right == .one) left else .other;
+            },
+            else => {},
+        }
+    }
+    b.area_alpha = kinds;
+}
+
 const AlphaResolveResult = struct {
     tex_id: i32 = -1,
     const_zero: bool = false,
@@ -4993,14 +5028,17 @@ const AlphaResolveResult = struct {
 fn resolveShapeAlpha(b: *const SceneBuilder, ts: *tex.TextureStore, sh: *const PendingShape) !AlphaResolveResult {
     if (sh.alpha_tex_name) |tname| {
         if (tname.len > 0) {
-            if (b.float_tex_map.get(tname)) |tid| return .{ .tex_id = tid, .const_zero = false };
+            if (b.float_tex_map.get(tname)) |tid| return .{
+                .tex_id = tid,
+                .const_zero = b.area_alpha.len != 0 and b.area_alpha[@intCast(tid)] == .zero,
+            };
             b.warn(sh.loc, "alpha texture \"{s}\" not found", .{tname});
             return .{};
         }
     }
     if (sh.has_const_alpha) {
         const tid = try ts.addFloatConstant(b.allocator, sh.const_alpha);
-        return .{ .tex_id = tid, .const_zero = sh.const_alpha <= 0.0 };
+        return .{ .tex_id = tid, .const_zero = sh.const_alpha == 0.0 };
     }
     return .{};
 }
@@ -5502,6 +5540,7 @@ fn addInstances(b: *SceneBuilder, builder: *bvh.BVHBuilder, instances: []const P
 }
 
 fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
+    try classifyAreaAlpha(b, &s.textures);
     const alloc = b.allocator;
 
     var ms = MeshStoreVec{};
@@ -6221,6 +6260,54 @@ const test_scene_full =
     \\AttributeEnd
     \\
 ;
+
+test "constant zero alpha removes the area light mask but keeps the primitive masked" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const file = try std.fs.path.join(t.allocator, &.{ dir, "alpha.pbrt" });
+    defer t.allocator.free(file);
+    try tmp.dir.writeFile(fs.defaultIo(), .{ .sub_path = "black.pfm", .data = "PF\n1 1\n-1.0\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" });
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Texture "zero" "float" "constant" "float value" -0
+        \\Texture "negative" "float" "constant" "float value" -0.5
+        \\Texture "pass" "float" "scale" "texture tex" "zero" "float scale" 1
+        \\Texture "nested" "float" "scale" "float tex" 1 "texture scale" "pass"
+        \\Texture "product" "float" "scale" "texture tex" "zero" "float scale" 2
+        \\Texture "black" "float" "imagemap" "string filename" "black.pfm"
+        \\AreaLightSource "diffuse" "bool twosided" true
+        \\Shape "disk" "float alpha" 0
+        \\Translate 3 0 0 Shape "disk" "texture alpha" "zero"
+        \\Translate 3 0 0 Shape "disk" "texture alpha" "nested"
+        \\Translate 3 0 0 Shape "disk" "float alpha" -0.5
+        \\Translate 3 0 0 Shape "disk" "texture alpha" "negative"
+        \\Translate 3 0 0 Shape "disk" "texture alpha" "product"
+        \\Translate 3 0 0 Shape "disk" "texture alpha" "black"
+        \\Translate 3 0 0 Shape "disk" "float alpha" 1
+    ;
+    var perr: ParseError = .{};
+    var s = try loadSceneString(t.allocator, src, file, SceneOverrides.default(), &perr);
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 8), s.lights.len);
+    try t.expectEqual(@as(usize, 1), s.textures.mipmaps.items.len);
+    const swl = SampledWavelengths{ .lambda = .{ 460, 550, 625, 730 } };
+    for (s.lights, 0..) |*light, i| {
+        const invisible = i < 3;
+        const visible = i == 7;
+        try t.expectEqual(if (invisible) lights.LightType.delta_position else .area, light.lightType());
+        try t.expectEqual(invisible or visible, light.diffuse_area.alpha_tex_id < 0);
+        const from = Vec3.init(@as(Float, @floatFromInt(3 * i)) + 0.25, 0, 2);
+        const ray = Ray.init(from, Vec3.init(0, 0, -1), 0, -1);
+        try t.expectEqual(visible, s.intersectPAlpha(ray, 3, 0.5));
+        const li = light.sampleLi(lights.LightSampleContext.point(from, 0), Vec2.init(0.25, 0.75), &swl, false, tex.evalAlphaCallback, @ptrCast(&s.textures));
+        try t.expectEqual(invisible or visible, li.valid);
+        if (li.valid) try t.expect(li.pdf > 0 and li.L[0] > 0);
+    }
+}
 
 test "oblique disk reverse PDF and spot penumbra match the CPU" {
     const src =

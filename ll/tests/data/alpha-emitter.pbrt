@@ -1,0 +1,38 @@
+Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+Camera "orthographic"
+WorldBegin
+Texture "zero" "float" "constant" "float value" 0
+Texture "negative" "float" "constant" "float value" -0.25
+Texture "one" "float" "constant" "float value" 1
+Texture "both" "float" "scale" "texture tex" "one" "float scale" 1
+Texture "right" "float" "scale" "texture tex" "zero" "texture scale" "both"
+Texture "left" "float" "scale" "float tex" 1 "texture scale" "right"
+Texture "product" "float" "scale" "float tex" 0 "float scale" 2
+Texture "mask" "float" "checkerboard" "float tex1" 0 "float tex2" 0
+Texture "mix" "float" "mix" "float tex1" 0 "float tex2" 1 "float amount" 0
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+
+# Only exact zero constants, including identity scale aliases, are delta lights.
+Shape "disk" "float height" 2 "float alpha" 0
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "zero"
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "right"
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "left"
+
+# Negative constants and other textures evaluating to zero mask the light too.
+Translate 3 0 0
+Shape "disk" "float height" 2 "float alpha" -0.25
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "negative"
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "product"
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "mask"
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "mix"
+
+# Fully visible control.
+Translate 3 0 0
+Shape "disk" "float height" 2 "texture alpha" "one"

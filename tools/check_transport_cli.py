@@ -32,6 +32,50 @@ Shape "sphere" "float radius" 0.8
 '''
 
 
+ALPHA_TEXTURES = '''Texture "zero" "float" "constant" "float value" -0
+Texture "negative" "float" "constant" "float value" -0.25
+Texture "one" "float" "constant" "float value" 1
+Texture "right" "float" "scale" "texture tex" "zero" "float scale" 1
+Texture "left" "float" "scale" "texture tex" "one" "texture scale" "right"
+Texture "product" "float" "scale" "float tex" 0 "float scale" 2
+'''
+HIDDEN = ('"float alpha" 0', '"texture alpha" "zero"', '"texture alpha" "right"',
+          '"texture alpha" "left"')
+MASKED = ('"float alpha" -0.25', '"texture alpha" "negative"', '"texture alpha" "product"')
+
+
+def check_alpha_emitters(exe, root):
+    # Only a constant zero makes the light invisible while preserving emission.
+    # A scale with a unit operand inherits its other operand's texture type.
+    scene = '''Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+PixelFilter "box"
+Camera "orthographic"
+Sampler "sobol" "integer pixelsamples" 64
+Integrator "{mode}" "integer maxdepth" 1 {options}
+WorldBegin
+''' + ALPHA_TEXTURES + '''Material "diffuse" "rgb reflectance" [0.5 0.5 0.5]
+Shape "trianglemesh" "point3 P" [-1 -1 2  1 -1 2  1 1 2  -1 1 2] "integer indices" [0 2 1 0 3 2]
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+Shape "disk" "float height" 1.75 "float radius" 1.5 {alpha}
+'''
+    mlt = '"integer chains" 4 "integer bootstrapsamples" 1024 "integer mutationsperpixel" 64'
+
+    def image(mode, alpha, *, allow_black=False):
+        text = scene.format(mode=mode, alpha=alpha, options=mlt if mode == 'mlt' else '')
+        (root / 'scene.pbrt').write_text(text, encoding='ascii')
+        return render(exe, root, 1, 4, 4, allow_black=allow_black)
+
+    for mode in ('path', 'bdpt', 'lightpath', 'mlt'):
+        reference = image(mode, HIDDEN[0])
+        if mode == 'path':
+            assert image(mode, '"texture alpha" "one"') != reference
+        for alpha in HIDDEN[1:]:
+            assert image(mode, alpha) == reference, (mode, alpha)
+    for alpha in MASKED:
+        data = image('path', alpha, allow_black=True)
+        assert not any(struct.unpack('<48f', data)), alpha
+
+
 def check_simplevolpath(exe, root):
     header = '''Film "rgb" "integer xresolution" 4 "integer yresolution" 4
 Camera "perspective" "float fov" 24
@@ -49,9 +93,11 @@ MakeNamedMaterial "white" "string type" "diffuse" "rgb reflectance" [1 1 1]
 Material "mix" "string materials" ["black" "white"] "float amount" '''
     light_error = b'only supports area and infinite light sources'
     surface_error = b"doesn't support surface scattering"
+    lamp = ALPHA_TEXTURES + 'Translate 9 0 0\nAreaLightSource "diffuse"\nShape "disk" '
     for name, body, message in (
         ('point', 'LightSource "point"\n', light_error),
         ('distant', 'LightSource "distant"\n', light_error),
+        *((alpha, lamp + alpha, light_error) for alpha in HIDDEN),
         ('diffuse', white + sphere, surface_error),
         ('mix', mix + '1\n' + sphere, surface_error),
         ('glass', 'Material "dielectric"\n' + sphere, surface_error),
@@ -77,6 +123,8 @@ Material "mix" "string materials" ["black" "white"] "float amount" '''
     # Reject scattering only when a real BSDF sample is obtained. A missed
     # scatterer and a transparent boundary leave the environment visible.
     empty = image('')
+    for alpha in MASKED:
+        assert image(lamp + alpha) == empty, alpha
     assert image(white + 'Translate 9 0 0\n' + sphere) == empty
     assert image('Material "interface"\n' + sphere) == empty
     for mat in (black, mix + '0\n'):
@@ -417,6 +465,7 @@ Shape "trianglemesh" "point3 P" [-2 -2 2  -2 2 2  2 2 2  2 -2 2] "integer indice
 
 
 def check(exe, root, fp64=False):
+    check_alpha_emitters(exe, root)
     check_simplevolpath(exe, root)
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)

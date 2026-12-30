@@ -495,6 +495,56 @@ static void test_concat_transform_rounding(void) {
     pbrt_scene_destroy(&scene);
 }
 
+/* Only a constant zero removes the emitter's mask. The primitive stays masked. */
+static void test_area_light_zero_alpha(void) {
+    const char *path = "build/test_tmp/black.pfm";
+    f32 black[3] = {};
+    CImage img = { .width = 1, .height = 1, .n_channels = 3, .fmt = CIMG_FMT_FLOAT, .pixels_f32 = black };
+    EXPECT_TRUE(c_pfm_write(path, &img));
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "Texture \"zero\" \"float\" \"constant\" \"float value\" -0\n"
+        "Texture \"negative\" \"float\" \"constant\" \"float value\" -0.5\n"
+        "Texture \"pass\" \"float\" \"scale\" \"texture tex\" \"zero\" \"float scale\" 1\n"
+        "Texture \"nested\" \"float\" \"scale\" \"float tex\" 1 \"texture scale\" \"pass\"\n"
+        "Texture \"product\" \"float\" \"scale\" \"texture tex\" \"zero\" \"float scale\" 2\n"
+        "Texture \"black\" \"float\" \"imagemap\" \"string filename\" \"black.pfm\"\n"
+        "AreaLightSource \"diffuse\" \"bool twosided\" true\n"
+        "Shape \"disk\" \"float alpha\" 0\n"
+        "Translate 3 0 0 Shape \"disk\" \"texture alpha\" \"zero\"\n"
+        "Translate 3 0 0 Shape \"disk\" \"texture alpha\" \"nested\"\n"
+        "Translate 3 0 0 Shape \"disk\" \"float alpha\" -0.5\n"
+        "Translate 3 0 0 Shape \"disk\" \"texture alpha\" \"negative\"\n"
+        "Translate 3 0 0 Shape \"disk\" \"texture alpha\" \"product\"\n"
+        "Translate 3 0 0 Shape \"disk\" \"texture alpha\" \"black\"\n"
+        "Translate 3 0 0 Shape \"disk\" \"float alpha\" 1\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene s = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "build/test_tmp/alpha.pbrt", &opts, &s, &err);
+    (void)sys_unlink(path);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(s.n_lights, 8);
+    EXPECT_EQ_I64(s.textures.n_mipmaps, 1);
+    SampledWavelengths swl = { .lambda = { 460, 550, 625, 730 } };
+    for (i32 i = 0; i < s.n_lights; ++i) {
+        const PbrtLight *light = &s.lights[i];
+        bool invisible = i < 3, opaque = i == 7;
+        EXPECT_EQ_I64(light->type, invisible ? PBRT_LTYPE_DELTA_POSITION : PBRT_LTYPE_AREA);
+        EXPECT_TRUE((light->alpha_tex_id < 0) == (invisible || opaque));
+        Vec3f from = vec3(3 * i + PBRT_F(0.25), 0, 2);
+        Ray ray = ray_make(from, vec3(0, 0, -1), 0, -1);
+        EXPECT_TRUE(pbrt_scene_intersect_p(&s, ray, 3, PBRT_F(0.5)) == opaque);
+        PbrtLightLiSample li = pbrt_light_sample_li(light, pbrt_light_ctx_point(from, 0),
+            vec2(PBRT_F(0.25), PBRT_F(0.75)), &swl, false, pbrt_tex_eval_alpha, &s.textures);
+        EXPECT_TRUE(li.valid == (invisible || opaque));
+        if (li.valid) EXPECT_TRUE(li.pdf > 0 && li.L[0] > 0);
+    }
+    pbrt_scene_destroy(&s);
+}
+
 /* CPU Disk::Sample and PDF at an oblique point, with the same position
    used for a spot near its penumbra. The reverse PDF retraces a shape. */
 static void test_oblique_disk_and_spot(void) {
@@ -1940,6 +1990,7 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(area_light_zero_alpha);
         TEST_RUN(oblique_disk_and_spot);
         TEST_RUN(connection_transmittance);
         TEST_RUN(camera_matrix_order);

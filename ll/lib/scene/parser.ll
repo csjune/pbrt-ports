@@ -3516,15 +3516,14 @@ rd_const_a:
   %lt1 = fcmp olt float %av, 1.0
   br i1 %lt1, label %mk_const_a, label %ret_rev
 mk_const_a:
-  %pos_a = fcmp ogt float %av, 0.0
-  %ac = select i1 %pos_a, float %av, float 0.0
+  ; Keep the original value. Only an exact zero is an invisible emitter.
   %tszp = getelementptr %struct.PbrtTexture, ptr null, i64 1
   %tsz = ptrtoint ptr %tszp to i64
   call void @llvm.memset.p0.i64(ptr %ctex, i8 0, i64 %tsz, i1 false)
   %cf2 = getelementptr %struct.PbrtTexture, ptr %ctex, i64 0, i32 2
   %cf3 = getelementptr %struct.PbrtTexture, ptr %ctex, i64 0, i32 3
   %cf4 = getelementptr %struct.PbrtTexture, ptr %ctex, i64 0, i32 4
-  %av3 = call %struct.Vec3f @pbrt_vec3_make(float %ac, float %ac, float %ac)
+  %av3 = call %struct.Vec3f @pbrt_vec3_make(float %av, float %av, float %av)
   store %struct.Vec3f %av3, ptr %cf2, align 4
   store float 1.0, ptr %cf3, align 4
   store float 1.0, ptr %cf4, align 4
@@ -5267,6 +5266,54 @@ ret_false:
   ret i1 false
 }
 
+; v4 folds an identity FloatScaledTexture to its other operand. Track
+; constant zero (bit 2) or one (bit 3) in Scale options for emitters.
+; Preserve the original texture graph for hit masks and material baking.
+define internal i32 @alpha_constant_class(ptr %sc, i32 %tid, float %literal) nounwind memory(read) {
+entry:
+  %inline = icmp slt i32 %tid, 0
+  br i1 %inline, label %classify, label %lookup
+lookup:
+  %table_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %table = load ptr, ptr %table_p, align 8
+  %count = load i32, ptr %count_p, align 4
+  %present = icmp ne ptr %table, null
+  %in_range = icmp slt i32 %tid, %count
+  %valid = and i1 %present, %in_range
+  br i1 %valid, label %lookup_kind, label %other
+lookup_kind:
+  %tex = getelementptr %struct.PbrtTexture, ptr %table, i32 %tid
+  %kind = load i32, ptr %tex, align 4
+  switch i32 %kind, label %other [
+    i32 0, label %constant
+    i32 4, label %scale
+  ]
+constant:
+  %rgb = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 2
+  %x = load float, ptr %rgb, align 4
+  br label %classify
+classify:
+  %value = phi float [ %literal, %entry ], [ %x, %constant ]
+  %zero = fcmp oeq float %value, 0.0
+  %one = fcmp oeq float %value, 1.0
+  %nonzero = select i1 %one, i32 8, i32 0
+  %class = select i1 %zero, i32 4, i32 %nonzero
+  ret i32 %class
+scale:
+  %data_p = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 8
+  %data = load ptr, ptr %data_p, align 8
+  %have = icmp ne ptr %data, null
+  br i1 %have, label %options, label %other
+options:
+  %flags_p = getelementptr %struct.PbrtProcTexData, ptr %data, i64 0, i32 3
+  %flags = load i32, ptr %flags_p, align 4
+  %alias = and i32 %flags, 12
+  ret i32 %alias
+other:
+  ret i32 0
+}
+
 ; Keep indices while the scene arrays can move. Shapes use ~id and meshes use id.
 define internal void @attach_emitter(ptr %ctx, i32 %id, i1 %is_shape) nounwind {
 entry:
@@ -5343,34 +5390,10 @@ al_chk_inv:
   %alp = phi ptr [ %sh_lid, %al_shape ], [ %m_lid, %al_mesh ]
   %al_mf8 = load i32, ptr %al_mf8p, align 4
   %al_ab = lshr i32 %al_mf8, 1
-  %al_hab = icmp ugt i32 %al_ab, 0
-  br i1 %al_hab, label %al_chk_tex, label %al_store_l9
-al_chk_tex:
   %al_atid = sub i32 %al_ab, 1
-  %al_tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
-  %al_ntp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
-  %al_texs = load ptr, ptr %al_tp, align 8
-  %al_nt = load i32, ptr %al_ntp, align 4
-  %al_t_ok0 = icmp ne ptr %al_texs, null
-  %al_t_ok1 = icmp slt i32 %al_atid, %al_nt
-  %al_t_ok = and i1 %al_t_ok0, %al_t_ok1
-  br i1 %al_t_ok, label %al_chk_t0, label %al_store_l9
-al_chk_t0:
-  %al_at64 = sext i32 %al_atid to i64
-  %al_tx = getelementptr %struct.PbrtTexture, ptr %al_texs, i64 %al_at64
-  %al_tkp = getelementptr %struct.PbrtTexture, ptr %al_tx, i64 0, i32 0
-  %al_tk = load i32, ptr %al_tkp, align 4
-  %al_is_c = icmp eq i32 %al_tk, 0
-  br i1 %al_is_c, label %al_chk_val, label %al_store_l9
-al_chk_val:
-  %al_vp = getelementptr %struct.PbrtTexture, ptr %al_tx, i64 0, i32 2
-  %al_vv = load %struct.Vec3f, ptr %al_vp, align 4
-  %al_vx = extractvalue %struct.Vec3f %al_vv, 0
-  %al_is_z = fcmp ole float %al_vx, 0.0
-  %al_inv_bit = select i1 %al_is_z, i32 2, i32 0
-  br label %al_store_l9
-al_store_l9:
-  %al_inv = phi i32 [ 0, %al_chk_inv ], [ 0, %al_chk_tex ], [ 0, %al_chk_t0 ], [ %al_inv_bit, %al_chk_val ]
+  %al_class = call i32 @alpha_constant_class(ptr %sc, i32 %al_atid, float 1.0)
+  %al_is_z = icmp eq i32 %al_class, 4
+  %al_inv = select i1 %al_is_z, i32 2, i32 0
   %aT_b0 = and i32 %aT, 1
   %aT_pk = or i32 %aT_b0, %al_inv
 
@@ -8940,6 +8963,22 @@ pt_checker:
 pt_scale:
   call void @parse_tex_or_rgb2(ptr %ctx, ptr %pl, ptr @k_tex, ptr @k_tex1, %struct.Vec3f %one_t, ptr %pd0, ptr %pd4)
   call void @parse_tex_or_rgb2(ptr %ctx, ptr %pl, ptr @k_scale, ptr @k_tex2, %struct.Vec3f %one_t, ptr %pd1, ptr %pd5)
+  %scale_float = call i32 @lml_str_eq(ptr %ttype, ptr @k_float)
+  %scalar = icmp ne i32 %scale_float, 0
+  br i1 %scalar, label %scale_alpha, label %reg_tex
+scale_alpha:
+  ; Never turn a product that only evaluates to zero into a constant.
+  %a_id = load i32, ptr %pd0, align 4
+  %b_id = load i32, ptr %pd1, align 4
+  %a_default = load float, ptr %pd4, align 4
+  %b_default = load float, ptr %pd5, align 4
+  %a_class = call i32 @alpha_constant_class(ptr %sc, i32 %a_id, float %a_default)
+  %b_class = call i32 @alpha_constant_class(ptr %sc, i32 %b_id, float %b_default)
+  %a_one = icmp eq i32 %a_class, 8
+  %b_one = icmp eq i32 %b_class, 8
+  %right_identity = select i1 %b_one, i32 %a_class, i32 0
+  %alias = select i1 %a_one, i32 %b_class, i32 %right_identity
+  store i32 %alias, ptr %pd3, align 4
   br label %reg_tex
 
 pt_mix:

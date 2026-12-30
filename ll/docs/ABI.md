@@ -326,10 +326,16 @@ image declarations. `ImageCoordinates` returns six scalars in image order
 (s, 1−t, dsdx, dtdx, dsdy, dtdy).
 
 An image with a non-unit scale or `invert` enabled has a Scale node
-referencing the filtered image. For this node `PbrtProcTexData` field 3
-holds the invert flag and field 5 the scale. Inversion clamps `1 − scaled`
-to zero from below per channel before spectral conversion. The shared
-MIPMap holds neither option. Ordinary Scale nodes leave field 3 zero.
+referencing the filtered image. In `PbrtProcTexData` field 3, bit 1 marks
+this image operation and bit 0 requests inversion. Field 5 holds its
+scale. Inversion clamps `1 − scaled` to zero from below per channel before
+spectral conversion. The shared MIPMap holds neither option.
+
+For ordinary float Scale nodes, bits 2 and 3 of field 3 identify v4
+identity-scale aliases of constant zero and one, respectively. Only the
+parser uses these bits to identify invisible emitters. Equal-valued
+nonconstant masks keep their normal alpha test, as do negative values.
+The primitive keeps its original mask even when the light is invisible.
 
 Coated conductor fields 7/8 give the interface and conductor U roughness.
 For textured or anisotropic roughness, bit 0 of field 25 is set. Field 24 holds

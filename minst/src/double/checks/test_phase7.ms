@@ -8,6 +8,7 @@ use integrators.ao_simple
 use integrators.bdpt
 use integrators.mlt
 use integrators.path
+use integrators.simplevol
 use integrators.sppm
 use integrators.volpath
 use integrators.wavefront
@@ -1030,6 +1031,48 @@ fn test_p7_emitter() {
     p7_begin(mem.literal("phase7/emitter_extreme_area"))
     check_emitter(mem.literal("Film \"rgb\" \"integer xresolution\" 3 \"integer yresolution\" 1\nPixelFilter \"box\"\nCamera \"orthographic\" \"float screenwindow\" [-3 3 -1 1]\nIntegrator \"path\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-5.14755758946802892e-85 -5.14755758946802892e-85 2 5.14755758946802892e-85 -5.14755758946802892e-85 2 0 5.14755758946802892e-85 2]\n"), -560)
     check_emitter(mem.literal("Film \"rgb\" \"integer xresolution\" 3 \"integer yresolution\" 1\nPixelFilter \"box\"\nCamera \"orthographic\" \"float screenwindow\" [-3 3 -1 1]\nIntegrator \"path\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [2 1 0] \"point3 P\" [-1.94266889222572907e+84 -1.94266889222572907e+84 2 1.94266889222572907e+84 -1.94266889222572907e+84 2 0 1.94266889222572907e+84 2]\n"), 560)
+    p7_end()
+}
+
+fn test_p7_alpha_emitters() {
+    p7_begin(mem.literal("phase7/alpha_emitter_class"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let one = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let les = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/alpha-emitter.pbrt"), sc) != 0
+    let ready = parsed && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 10
+    p7_chk(ready)
+    if ready {
+        mem.fill(one, 0, layout.PBRT_SCENE_SIZE)
+        mem.store_i32(one + layout.PBRT_SCENE_N_LIGHTS, 1)
+        let base = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let meshes = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        let u = rec.Vec2f { x: 0.25, y: 0.75 }
+        let swl = spectrum.swl_sample_visible(0.5)
+        var i: i32 = 0
+        while i < 10 {
+            let light = base + i as usize * layout.PBRT_LIGHT_SIZE
+            let receiver = linalg_shims.vec3_make(i as f64 * 3.0 + 0.25, 0.0, 0.0)
+            let ray = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+            // Exact zero constants emit without a visible surface. Negative
+            // and nonconstant zero masks hide both the light and the disk.
+            let invisible = i < 4
+            let visible = i == 9
+            let emits = invisible || visible
+            mem.store_usize(one + layout.PBRT_SCENE_LIGHTS, light)
+            p7_chk((lights.light_is_delta(light) != 0) == invisible)
+            p7_chk(simplevol.supported_lights(one) == !invisible)
+            p7_chk((bvh.bvh_intersect_p(sc + layout.PBRT_SCENE_BVH, receiver, ray, 4.0) != 0) == visible)
+            let li = lights.path_sample_li(light, meshes, receiver, rec.zero_vec3f(), u, 0.5, swl.lambda)
+            p7_chk((li.valid != 0) == emits)
+            p7_chk((li.is_delta != 0) == invisible)
+            p7_chk((li.pdf > 0.0 && li.radiance.x > 0.0) == emits)
+            p7_chk((bdpt.light_sample_le(light, meshes, u, u, 0.5, swl.lambda, les) != 0) == emits)
+            i = i + 1
+        }
+    }
+    scene.scene_free(sc)
     p7_end()
 }
 
@@ -2268,6 +2311,7 @@ pub fn test_phase7_all() {
     test_p7_alpha_quadric()
     test_p7_emitter()
     test_p7_hidden()
+    test_p7_alpha_emitters()
     test_p7_gbuffer()
     test_p7_albedo()
     test_p7_strategies()

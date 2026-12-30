@@ -503,6 +503,7 @@ typedef struct NamedSpecTexIds {
 typedef struct PendingTex {
     const char          *name;
     bool                 is_spectrum;
+    i32                  float_id;
     const char          *texname;
     PbrtParamList        params;
     Transform            render_from_tex;
@@ -759,6 +760,7 @@ typedef struct SceneBuilder {
 
     /* Phase 2 lookup maps */
     StrIntMap         float_tex_map;
+    u8               *area_alpha;
     StrIntMap         spec_tex_map;
     NamedSpecTexIds  *spec_tex_ids;
     i32               n_spec_tex_ids, cap_spec_tex_ids;
@@ -2816,6 +2818,7 @@ static void build_all_textures(SceneBuilder *b, PbrtScene *s) {
         const PendingTex *pt = &b->texs[i];
         if (!pt->is_spectrum) {
             i32 tid = build_one_float_tex(b, &s->textures, pt);
+            b->texs[i].float_id = tid;
             (void)simap_upsert(&b->float_tex_map, pt->name, tid);
         } else {
             NamedSpecTexIds ids;
@@ -4080,17 +4083,53 @@ static i32 resolve_shape_medium(const SceneBuilder *b, const char *name) {
     return simap_find(&b->named_med_map, name);
 }
 
+/* v4's FloatScaledTexture::Create strips unit factors. Classify in creation
+   order without rewriting textures shared with materials or other masks. */
+enum { ALPHA_OTHER, ALPHA_ZERO, ALPHA_ONE };
+
+static bool classify_area_alpha(SceneBuilder *b, const PbrtTextureStore *ts) {
+    if (!b->n_area_lights || !b->float_tex_map.count) return true;
+    u8 *kinds = (u8 *)sys_arena_alloc(&b->arena, (usize)ts->n_float, 1u);
+    if (!kinds) return false;
+    for (i32 i = 0; i < ts->n_float; ++i) {
+        const PbrtFloatTex *t = &ts->float_texs[i];
+        kinds[i] = ALPHA_OTHER;
+        if (t->kind == PBRT_TEX_CONSTANT) {
+            if (t->constant == 0) kinds[i] = ALPHA_ZERO;
+            if (t->constant == 1) kinds[i] = ALPHA_ONE;
+        }
+    }
+    for (i32 i = 0; i < b->n_texs; ++i) {
+        const PendingTex *pt = &b->texs[i];
+        if (pt->is_spectrum || pt->float_id < 0) continue;
+        const PbrtFloatTex *t = &ts->float_texs[pt->float_id];
+        if (t->kind == PBRT_TEX_CONSTANT && !c_streq(pt->texname, "constant")) {
+            /* Missing images and unsupported textures use a black fallback. */
+            kinds[pt->float_id] = ALPHA_OTHER;
+        } else if (t->kind == PBRT_TEX_SCALE && t->scale.tex_a >= 0 && t->scale.tex_b >= 0) {
+            u8 left = kinds[t->scale.tex_a], right = kinds[t->scale.tex_b];
+            if (left == ALPHA_ONE) kinds[pt->float_id] = right;
+            else if (right == ALPHA_ONE) kinds[pt->float_id] = left;
+        }
+    }
+    b->area_alpha = kinds;
+    return true;
+}
+
 static i32 resolve_shape_alpha(const SceneBuilder *b, PbrtTextureStore *ts, const PendingShape *sh,
                                bool *out_const_zero) {
     *out_const_zero = false;
     if (sh->alpha_tex_name && sh->alpha_tex_name[0]) {
         i32 tid = simap_find(&b->float_tex_map, sh->alpha_tex_name);
-        if (tid >= 0) return tid;
+        if (tid >= 0) {
+            *out_const_zero = b->area_alpha && b->area_alpha[tid] == ALPHA_ZERO;
+            return tid;
+        }
         builder_warn(b, sh->loc, "alpha texture \"%s\" not found", sh->alpha_tex_name);
         return -1;
     }
     if (sh->has_const_alpha) {
-        if (sh->const_alpha <= PBRT_F(0.0)) *out_const_zero = true;
+        *out_const_zero = sh->const_alpha == PBRT_F(0.0);
         return pbrt_tex_add_float_constant(ts, sh->const_alpha);
     }
     return -1;
@@ -4556,6 +4595,7 @@ static void init_prototype_builder(PbrtBVHBuilder *builder) {
 }
 
 static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
+    if (!classify_area_alpha(b, &s->textures)) return false;
     MeshStoreVec ms = {};
     LightVec     lv = {};
 

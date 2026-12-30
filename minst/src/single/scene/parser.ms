@@ -1906,9 +1906,9 @@ fn pack_mesh_flags(ctx: usize, pl: usize, rev: i32) -> i32 {
     if !(av < 1.0 as f32) {
         return rev1
     }
-    let ac: f32 = if av > 0.0 as f32 { av } else { 0.0 as f32 }
+    // Keep the original value. Only an exact zero is an invisible emitter.
     mem.fill(ctex, 0, layout.PBRT_TEXTURE_SIZE as i64 as usize)
-    let av3: rec.Vec3f = linalg_shims.vec3_make(ac, ac, ac)
+    let av3: rec.Vec3f = linalg_shims.vec3_make(av, av, av)
     codec.write_vec3f(ctex + layout.PBRT_TEXTURE_VALUE, av3)
     mem.store_f32(ctex + layout.PBRT_TEXTURE_U_SCALE, 1.0 as f32)
     mem.store_f32(ctex + layout.PBRT_TEXTURE_V_SCALE, 1.0 as f32)
@@ -3257,6 +3257,31 @@ fn cur_state_is_interface_mat(ctx: usize) -> bool {
     return mk == 6
 }
 
+// v4 folds an identity FloatScaledTexture to its other operand. Track
+// constant zero or one in Scale options for emitters without changing
+// the texture graph used by the hit mask or by material baking.
+const ALPHA_ZERO: i32 = 4
+const ALPHA_ONE: i32 = 8
+
+fn alpha_constant_class(sc: usize, tid: i32, literal: f32) -> i32 {
+    var value = literal
+    if tid >= 0 {
+        let table = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        if table == 0 || tid >= mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES) { return 0 }
+        let tex = table + tid as usize * layout.PBRT_TEXTURE_SIZE
+        let kind = mem.load_i32(tex + layout.PBRT_TEXTURE_KIND)
+        if kind == 4 {
+            let data = mem.load_usize(tex + layout.PBRT_TEXTURE_EXTRA)
+            if data == 0 { return 0 }
+            return mem.load_i32(data + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM) & (ALPHA_ZERO | ALPHA_ONE)
+        }
+        if kind != 0 { return 0 }
+        value = mem.load_f32(tex + layout.PBRT_TEXTURE_VALUE)
+    }
+    if value == 0.0 { return ALPHA_ZERO }
+    return if value == 1.0 { ALPHA_ONE } else { 0 }
+}
+
 // Keep indices while the scene arrays can move. Shapes use ~id and meshes use id.
 fn attach_emitter(ctx: usize, id: i32, is_shape: bool) {
     let ctm: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
@@ -3313,28 +3338,8 @@ fn attach_emitter(ctx: usize, id: i32, is_shape: bool) {
     }
     let al_mf8: i32 = mem.load_i32(al_mf8p)
     let al_ab: i32 = (al_mf8 as u32 >> 1 as u32) as i32
-    var al_inv: i32 = 0
-    if al_ab as u32 > 0 as u32 {
-        let al_atid: i32 = al_ab - 1
-        let al_texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-        let al_nt: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
-        let al_t_ok0: bool = al_texs != 0
-        if al_t_ok0 && (al_atid < al_nt) {
-            let al_tx: usize = al_texs + al_atid as i64 as usize * layout.PBRT_TEXTURE_SIZE
-            let al_tk: i32 = mem.load_i32(al_tx + layout.PBRT_TEXTURE_KIND)
-            if al_tk == 0 {
-                let al_vv: rec.Vec3f = codec.read_vec3f(al_tx + layout.PBRT_TEXTURE_VALUE)
-                let al_inv_bit: i32 = if al_vv.x <= 0.0 as f32 { 2 } else { 0 }
-                al_inv = al_inv_bit
-            } else {
-                al_inv = 0
-            }
-        } else {
-            al_inv = 0
-        }
-    } else {
-        al_inv = 0
-    }
+    let alpha = alpha_constant_class(sc, al_ab - 1, 1.0)
+    let al_inv = if alpha == ALPHA_ZERO { 2 } else { 0 }
     let aT_pk: i32 = (aT & 1) | al_inv
     mem.store_i32(l0, 3)
     mem.copy(l1, ctm, layout.TRANSFORM_SIZE as i64 as usize)
@@ -6036,6 +6041,16 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                         4 => {
                             parse_tex_or_rgb2(ctx, pl, mem.literal("tex"), mem.literal("tex1"), one_t, pd0, pd4)
                             parse_tex_or_rgb2(ctx, pl, mem.literal("scale"), mem.literal("tex2"), one_t, pd1, pd5)
+                            if ffi.lml_str_eq(ttype, mem.literal("float")) != 0 {
+                                // Never promote a product that only evaluates to zero.
+                                let a = alpha_constant_class(sc, mem.load_i32(pd0), mem.load_f32(pd4))
+                                let b = alpha_constant_class(sc, mem.load_i32(pd1), mem.load_f32(pd5))
+                                if a == ALPHA_ONE {
+                                    mem.store_i32(pd3, b)
+                                } else if b == ALPHA_ONE {
+                                    mem.store_i32(pd3, a)
+                                }
+                            }
                         }
                         5 => {
                             parse_tex_or_rgb(ctx, pl, mem.literal("tex1"), zero_t, pd0, pd4)

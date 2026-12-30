@@ -347,6 +347,28 @@ entry:
   ret i1 %ok
 }
 
+; These fixtures dispatch directly after parsing a different integrator.
+; Camera splats for MLT use the continuous sample bounds, selected by
+; scene kind 8. Test switch indices are not scene kind values.
+define internal i32 @p7_render_mlt(ptr %sc, ptr %output) nounwind {
+entry:
+  %kind = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %saved = load i32, ptr %kind, align 4
+  store i32 8, ptr %kind, align 4
+  %write = icmp ne ptr %output, null
+  br i1 %write, label %file, label %film
+file:
+  %ok = call i32 @pbrt_render_mlt(ptr %sc, ptr %output)
+  br label %restore
+film:
+  call float @pbrt_render_mlt_film(ptr %sc)
+  br label %restore
+restore:
+  %status = phi i32 [ %ok, %file ], [ 1, %film ]
+  store i32 %saved, ptr %kind, align 4
+  ret i32 %status
+}
+
 ; Render a scene file with integrator id (0=path,1=ao,2=simplepath,3=randomwalk,4=lightpath,5=bdpt,6=mlt,7=sppm)
 ; Overrides spp, extra_int, extra_float, and returns region mean RGB + left/right wall color check.
 define internal %struct.Vec3f @run_scene_int(ptr %path, i32 %int_id, i32 %spp_ov, i32 %ei_ov, float %ef_ov, i32 %w, i32 %h, ptr %out_fin, ptr %out_left, ptr %out_right) nounwind {
@@ -416,7 +438,7 @@ r_bd:
   %t5 = call float @pbrt_render_bdpt_film(ptr %sc)
   br label %extract
 r_mlt:
-  %t6 = call float @pbrt_render_mlt_film(ptr %sc)
+  %t6 = call i32 @p7_render_mlt(ptr %sc, ptr null)
   br label %extract
 r_sppm:
   %t7 = call float @pbrt_render_sppm_film(ptr %sc)
@@ -3295,7 +3317,7 @@ r_bd:
   %t5 = call float @pbrt_render_bdpt_film(ptr %sc)
   br label %meas
 r_mlt:
-  %t6 = call float @pbrt_render_mlt_film(ptr %sc)
+  %t6 = call i32 @p7_render_mlt(ptr %sc, ptr null)
   br label %meas
 r_sppm:
   %t7 = call float @pbrt_render_sppm_film(ptr %sc)
@@ -3472,7 +3494,7 @@ d0_4: %dt4 = call float @pbrt_render_lightpath_film(ptr %sc)
   br label %d0_chk
 d0_5: %dt5 = call float @pbrt_render_bdpt_film(ptr %sc)
   br label %d0_chk
-d0_6: %dt6 = call float @pbrt_render_mlt_film(ptr %sc)
+d0_6: %dt6 = call i32 @p7_render_mlt(ptr %sc, ptr null)
   br label %d0_chk
 d0_7: %dt7 = call float @pbrt_render_sppm_film(ptr %sc)
   br label %d0_chk
@@ -3526,7 +3548,7 @@ w4_c:
   %r4 = call i32 @pbrt_render_bdpt(ptr %sc, ptr @p_out_pfm)
   br label %w_chk
 w5_c:
-  %r5 = call i32 @pbrt_render_mlt(ptr %sc, ptr @p_out_pfm)
+  %r5 = call i32 @p7_render_mlt(ptr %sc, ptr @p_out_pfm)
   br label %w_chk
 w6_c:
   %r6 = call i32 @pbrt_render_sppm(ptr %sc, ptr @p_out_pfm)
@@ -3895,11 +3917,12 @@ entry:
   %tpr = extractvalue %struct.Vec3f %tp, 0
   %seam = fcmp ogt float %tpg, %tpr
   call void @p7_chk(i1 %seam)
-  %ot_p = call i1 @rel_close(float %tpg, float 1.220703125, float 0.0625)
+  ; CPU v4 portal G means, seed 0, 10x10, depth 4. The first three EXRs store half channels.
+  %ot_p = call i1 @rel_close(float %tpg, float f0x3F9C3716, float 0.00048828125)
   call void @p7_chk(i1 %ot_p)
-  %ot_b = call i1 @rel_close(float %tbg, float 1.46875, float f0x3DCCCCCD)
-  %ot_m = call i1 @rel_close(float %tmg, float 1.4931640625, float f0x3E19999A)
-  %ot_s = call i1 @rel_close(float %tsg, float 1.279296875, float f0x3DF5C28F)
+  %ot_b = call i1 @rel_close(float %tbg, float f0x3F9BB434, float 0.00048828125)
+  %ot_m = call i1 @rel_close(float %tmg, float f0x3F9B3DE9, float 0.00048828125)
+  %ot_s = call i1 @rel_close(float %tsg, float f0x3FA3B8F0, float 0.00048828125)
   call void @p7_chk(i1 %ot_b)
   call void @p7_chk(i1 %ot_m)
   call void @p7_chk(i1 %ot_s)

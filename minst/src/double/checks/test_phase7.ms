@@ -112,6 +112,23 @@ fn rel_close(val: f64, ref: f64, tol: f64) -> bool {
     return ad < (ref * tol)
 }
 
+// These fixtures dispatch directly after parsing a different integrator.
+// Camera splats for MLT use the continuous sample bounds, selected by
+// scene kind 8. Test switch indices are not scene kind values.
+fn p7_render_mlt(sc: usize, output: usize) -> i32 {
+    let kind = sc + layout.PBRT_SCENE_INTEGRATOR_KIND
+    let saved = mem.load_i32(kind)
+    mem.store_i32(kind, 8)
+    var status: i32 = 1
+    if output != 0 {
+        status = mlt.render_mlt(sc, output)
+    } else {
+        mlt.render_mlt_film(sc)
+    }
+    mem.store_i32(kind, saved)
+    return status
+}
+
 // Render a scene file with integrator id (0=path,1=ao,2=simplepath,3=randomwalk,4=lightpath,5=bdpt,6=mlt,7=sppm)
 // Overrides spp, extra_int, extra_float, and returns region mean RGB + left/right wall color check.
 fn run_scene_int(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: f64, w: i32, h: i32, out_fin: usize, out_left: usize, out_right: usize) -> rec.Vec3f {
@@ -155,7 +172,7 @@ fn run_scene_seeded(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: 
             bdpt.render_bdpt_film(sc)
         }
         6 => {
-            mlt.render_mlt_film(sc)
+            p7_render_mlt(sc, 0)
         }
         7 => {
             sppm.render_sppm_film(sc)
@@ -1618,7 +1635,7 @@ fn caustic_center_luma(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_o
             bdpt.render_bdpt_film(sc)
         }
         6 => {
-            mlt.render_mlt_film(sc)
+            p7_render_mlt(sc, 0)
         }
         7 => {
             sppm.render_sppm_film(sc)
@@ -1743,7 +1760,7 @@ fn test_p7_edges() {
                 bdpt.render_bdpt_film(sc)
             }
             6 => {
-                mlt.render_mlt_film(sc)
+                p7_render_mlt(sc, 0)
             }
             7 => {
                 sppm.render_sppm_film(sc)
@@ -1786,7 +1803,7 @@ fn test_p7_edges() {
                 rc = r4
             }
             5 => {
-                let r5: i32 = mlt.render_mlt(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                let r5: i32 = p7_render_mlt(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
                 rc = r5
             }
             6 => {
@@ -2030,11 +2047,12 @@ fn test_p7_phase6_lights_dof() {
     let ts: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), 7, 16, 4096, 0.0, 10, 10, fin, 0, 0)
     let tpg: f64 = tp.y
     p7_chk(tpg > tp.x)
-    let ot_p: bool = rel_close(tpg, 1.220703125, 0.0625)
+    // CPU v4 portal G means, seed 0, 10x10, depth 4. The first three EXRs store half channels.
+    let ot_p: bool = rel_close(tpg, 1.2239776897430419, 0.00048828125)
     p7_chk(ot_p)
-    let ot_b: bool = rel_close(tb.y, 1.46875, 0.10000000149011612)
-    let ot_m: bool = rel_close(tm.y, 1.4931640625, 0.15000000596046448)
-    let ot_s: bool = rel_close(ts.y, 1.279296875, 0.11999999731779099)
+    let ot_b: bool = rel_close(tb.y, 1.2208086442947388, 0.00048828125)
+    let ot_m: bool = rel_close(tm.y, 1.2138128614425658, 0.00048828125)
+    let ot_s: bool = rel_close(ts.y, 1.2022092475462705, 0.00048828125)
     p7_chk(ot_b)
     p7_chk(ot_m)
     p7_chk(ot_s)

@@ -835,32 +835,31 @@ pub const Vec3Interval = struct {
 
 fn xfInvPointIv(t: *const Transform, p: Vec3) Vec3Interval {
     const mat = &t.m_inv;
-    var xp = (mat.m[0][0] * p.x + mat.m[0][1] * p.y) + (mat.m[0][2] * p.z + mat.m[0][3]);
-    var yp = (mat.m[1][0] * p.x + mat.m[1][1] * p.y) + (mat.m[1][2] * p.z + mat.m[1][3]);
-    var zp = (mat.m[2][0] * p.x + mat.m[2][1] * p.y) + (mat.m[2][2] * p.z + mat.m[2][3]);
+    const xp = (mat.m[0][0] * p.x + mat.m[0][1] * p.y) + (mat.m[0][2] * p.z + mat.m[0][3]);
+    const yp = (mat.m[1][0] * p.x + mat.m[1][1] * p.y) + (mat.m[1][2] * p.z + mat.m[1][3]);
+    const zp = (mat.m[2][0] * p.x + mat.m[2][1] * p.y) + (mat.m[2][2] * p.z + mat.m[2][3]);
     const wp = (mat.m[3][0] * p.x + mat.m[3][1] * p.y) + (mat.m[3][2] * p.z + mat.m[3][3]);
     const g3 = vm.gamma(3);
-    var ex = g3 * (m.cfFabs(mat.m[0][0] * p.x) + m.cfFabs(mat.m[0][1] * p.y) +
+    const ex = g3 * (m.cfFabs(mat.m[0][0] * p.x) + m.cfFabs(mat.m[0][1] * p.y) +
         m.cfFabs(mat.m[0][2] * p.z) + m.cfFabs(mat.m[0][3]));
-    var ey = g3 * (m.cfFabs(mat.m[1][0] * p.x) + m.cfFabs(mat.m[1][1] * p.y) +
+    const ey = g3 * (m.cfFabs(mat.m[1][0] * p.x) + m.cfFabs(mat.m[1][1] * p.y) +
         m.cfFabs(mat.m[1][2] * p.z) + m.cfFabs(mat.m[1][3]));
-    var ez = g3 * (m.cfFabs(mat.m[2][0] * p.x) + m.cfFabs(mat.m[2][1] * p.y) +
+    const ez = g3 * (m.cfFabs(mat.m[2][0] * p.x) + m.cfFabs(mat.m[2][1] * p.y) +
         m.cfFabs(mat.m[2][2] * p.z) + m.cfFabs(mat.m[2][3]));
-    if (wp != 1.0 and wp != 0.0) {
-        const inv = 1.0 / wp;
-        xp *= inv;
-        yp *= inv;
-        zp *= inv;
-        const ainv = m.cfFabs(inv);
-        ex *= ainv;
-        ey *= ainv;
-        ez *= ainv;
-    }
-    return .{
+    // Round both endpoints before dividing. Even an affine inverse can
+    // have a homogeneous coordinate one step away from one.
+    var result = Vec3Interval{
         .x = Interval.fromErr(xp, ex),
         .y = Interval.fromErr(yp, ey),
         .z = Interval.fromErr(zp, ez),
     };
+    if (wp != 1.0) {
+        const w = Interval.exact(wp);
+        result.x = result.x.div(w);
+        result.y = result.y.div(w);
+        result.z = result.z.div(w);
+    }
+    return result;
 }
 
 fn xfInvVecIv(t: *const Transform, v: Vec3) Vec3Interval {
@@ -4702,6 +4701,23 @@ test "sphere intersection preserves the inverse shear's exact cancellation" {
     const normal_y: Float = if (types.float_as_double) 0x1.e5b9d136c6d96p-1 else 0x1.e5b9d6p-1;
     try std.testing.expectEqual(distance, hit.t_hit);
     try std.testing.expectEqual(normal_y, hit.intr.n.y);
+}
+
+test "quadrics divide the transformed origin interval when inverse w rounds below one" {
+    const t = std.testing;
+    const xf = Transform.fromMat4(Transform.scale(107, 1, 1).m);
+    try t.expectEqual(vm.nextFloatDown(1), xf.m_inv.m[3][3]);
+    const sphere = Sphere.init(xf, false, 1, -1, 1, 360);
+    const cylinder = Cylinder.init(xf, false, 1, -1, 1, 360);
+    const disk = Disk.init(xf, false, 0, 1, 0, 360);
+    const ray = Ray.init(Vec3.init(0, 1.625, 0.5), Vec3.init(0, -1, 0), 0, -1);
+    const axial = Ray.init(Vec3.init(0, 0.5, 1.625), Vec3.init(0, 0, -1), 0, -1);
+    const ball = sphere.intersect(ray, 2, null, null, -1, 0).?;
+    const side = cylinder.intersect(ray, 2, null, null, -1, 0).?;
+    const face = disk.intersect(axial, 2, null, null, -1, 0).?;
+    try t.expectEqual(1.625 - m.cfSqrt(0.75), ball.t_hit);
+    try t.expectEqual(@as(Float, 0.625), side.t_hit);
+    try t.expectEqual(@as(Float, 1.625), face.t_hit);
 }
 
 test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampling" {

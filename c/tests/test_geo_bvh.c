@@ -522,6 +522,26 @@ static void test_analytic_shapes_and_blp(void) {
 #endif
     }
 
+    /* Inverting this affine scale rounds w to the predecessor of one.
+     * Divide the transformed origin interval, including both endpoints. */
+    {
+        Transform xf = xf_from_mat4(xf_scale(107, 1, 1).m);
+        EXPECT_TRUE(xf.m_inv.m[3][3] == pbrt_next_float_down(1));
+        PbrtSphere sphere = pbrt_sphere_make(xf, false, 1, -1, 1, 360);
+        PbrtCylinder cylinder = pbrt_cylinder_make(xf, false, 1, -1, 1, 360);
+        PbrtDisk disk = pbrt_disk_make(xf, false, 0, 1, 0, 360);
+        Ray ray = ray_make(vec3(0, PBRT_F(1.625), PBRT_F(0.5)), vec3(0, -1, 0), 0, -1);
+        Ray axial = ray_make(vec3(0, PBRT_F(0.5), PBRT_F(1.625)), vec3(0, 0, -1), 0, -1);
+        SurfaceInteraction si;
+        Float t = 0;
+        EXPECT_TRUE(pbrt_sphere_intersect(&sphere, ray, 2, nullptr, nullptr, -1, 0, &si, &t));
+        EXPECT_TRUE(t == PBRT_F(1.625) - cf_sqrt(PBRT_F(0.75)));
+        EXPECT_TRUE(pbrt_cylinder_intersect(&cylinder, ray, 2, nullptr, nullptr, -1, 0, &si, &t));
+        EXPECT_TRUE(t == PBRT_F(0.625));
+        EXPECT_TRUE(pbrt_disk_intersect(&disk, axial, 2, nullptr, nullptr, -1, 0, &si, &t));
+        EXPECT_TRUE(t == PBRT_F(1.625));
+    }
+
     /* 2a. Sphere: full transformed + clipped partial sphere + alpha test */
     {
         Transform xf = xf_compose(xf_translate(vec3(PBRT_F(1.0), -PBRT_F(2.0), PBRT_F(3.0))),

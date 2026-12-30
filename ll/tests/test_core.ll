@@ -1285,6 +1285,65 @@ declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 
 ; The predecessor of one rounds up to one at the interval midpoint.
 ; A hit exactly at tMax is excluded. Scale dpdv before dividing by r.
+declare i32 @pbrt_mat4_invert(ptr, ptr)
+declare float @llvm.sqrt.f32(float)
+
+@c_qw_name = private unnamed_addr constant [15 x i8] c"core/quadric_w\00"
+
+define internal void @check_quadric_t(ptr %shape, %struct.Vec3f %ro, %struct.Vec3f %rd, float %expected) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %h = call i32 @pbrt_shape_intersect(ptr %shape, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float 2.0, ptr %si)
+  %ok = icmp ne i32 %h, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %hit, label %end
+hit:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp
+  %exact = fcmp oeq float %t, %expected
+  call void @c_check(i1 %exact)
+  br label %end
+end:
+  ret void
+}
+
+; Even an affine transform can have an inverse w one step below 1.
+define internal void @test_quadric_w() nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 32
+  call void @c_begin(ptr @c_qw_name)
+  store %struct.PbrtShape zeroinitializer, ptr %shape
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  %inv = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  call void @pbrt_xform_scale(float 107.0, float 1.0, float 1.0, ptr %xf)
+  %inverted = call i32 @pbrt_mat4_invert(ptr %xf, ptr %inv)
+  %ok = icmp ne i32 %inverted, 0
+  call void @c_check(i1 %ok)
+  %radius = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %zmin = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
+  %zmax = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  %phi = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  store float 1.0, ptr %radius
+  store float -1.0, ptr %zmin
+  store float 1.0, ptr %zmax
+  store float f0x40C90FDB, ptr %phi
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.625, float 0.5)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float 0.0)
+  %chord = call float @llvm.sqrt.f32(float 0.75)
+  %ball = fsub float 1.625, %chord
+  call void @check_quadric_t(ptr %shape, %struct.Vec3f %ro, %struct.Vec3f %rd, float %ball)
+  store i32 2, ptr %shape
+  call void @check_quadric_t(ptr %shape, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.625)
+  store i32 1, ptr %shape
+  store float 0.0, ptr %zmin
+  store float 0.0, ptr %zmax
+  %axial = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.5, float 1.625)
+  %down = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  call void @check_quadric_t(ptr %shape, %struct.Vec3f %axial, %struct.Vec3f %down, float 1.625)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_disk_interval() nounwind {
 entry:
   %disk = alloca %struct.PbrtShape, align 32
@@ -7042,6 +7101,7 @@ entry:
   call void @test_area_power()
   call void @test_spot_oblique()
   call void @test_disk_interval()
+  call void @test_quadric_w()
   call void @test_bssrdf_oblique_exit()
   call void @test_bssrdf_probe_limit()
   call void @test_bssrdf_reservoir()

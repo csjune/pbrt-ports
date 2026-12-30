@@ -1025,15 +1025,32 @@ fn qi_transform(row: rec.F32x4, p: rec.Vec3f, point: bool) -> rec.Interval {
     return i
 }
 
+fn qi_origin_w(mi: usize, p: rec.Vec3f) -> f32 {
+    let row = codec.read_f32x4(mi + 48)
+    let pair = point_interval_row(row, p, rec.zero_vec3f())
+    return pair.a
+}
+
+// Point3fi rounds the endpoints before dividing. Even an affine
+// transform can yield an inverse w one step away from one.
+fn qi_origin(row: rec.F32x4, p: rec.Vec3f, w: f32) -> rec.Interval {
+    let i = qi_transform(row, p, true)
+    if w == 1.0 as f32 {
+        return i
+    }
+    return qi_div(i, rec.Interval { lo: w, hi: w })
+}
+
 fn quadric_roots(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, radius: f32, tmax: f32, sphere: bool) -> rec.QuadricRoots {
+    let ow = qi_origin_w(mi, ro)
     let rowx: rec.F32x4 = codec.read_f32x4(mi)
-    let ox: rec.Interval = qi_transform(rowx, ro, true)
+    let ox: rec.Interval = qi_origin(rowx, ro, ow)
     let dx: rec.Interval = qi_transform(rowx, rd, false)
     let rowy: rec.F32x4 = codec.read_f32x4(mi + 16)
-    let oy: rec.Interval = qi_transform(rowy, ro, true)
+    let oy: rec.Interval = qi_origin(rowy, ro, ow)
     let dy: rec.Interval = qi_transform(rowy, rd, false)
     let rowz: rec.F32x4 = codec.read_f32x4(mi + 32)
-    let oz: rec.Interval = qi_transform(rowz, ro, true)
+    let oz: rec.Interval = qi_origin(rowz, ro, ow)
     let dz: rec.Interval = qi_transform(rowz, rd, false)
     let r0: rec.Interval = rec.Interval { lo: radius, hi: 0.0 }
     let r: rec.Interval = vec.with_interval_1(r0, radius)
@@ -1235,8 +1252,9 @@ fn disk_basic_intersect(shape: usize, ro_w: rec.Vec3f, rd_w: rec.Vec3f, tmax: f3
     let irad: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P2)
     let phimax: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P3)
     // Disk::BasicIntersect uses the midpoints of transformed intervals.
+    let ow = qi_origin_w(mi, ro_w)
     let rowz = codec.read_f32x4(mi + 32)
-    let oiz = qi_mid(qi_transform(rowz, ro_w, true))
+    let oiz = qi_mid(qi_origin(rowz, ro_w, ow))
     let diz = qi_mid(qi_transform(rowz, rd_w, false))
     if !(diz < 0.0 as f32 || diz > 0.0 as f32) {
         return 0
@@ -1248,8 +1266,8 @@ fn disk_basic_intersect(shape: usize, ro_w: rec.Vec3f, rd_w: rec.Vec3f, tmax: f3
     }
     let rowx = codec.read_f32x4(mi)
     let rowy = codec.read_f32x4(mi + 16)
-    let px = qi_mid(qi_transform(rowx, ro_w, true)) + t * qi_mid(qi_transform(rowx, rd_w, false))
-    let py = qi_mid(qi_transform(rowy, ro_w, true)) + t * qi_mid(qi_transform(rowy, rd_w, false))
+    let px = qi_mid(qi_origin(rowx, ro_w, ow)) + t * qi_mid(qi_transform(rowx, rd_w, false))
+    let py = qi_mid(qi_origin(rowy, ro_w, ow)) + t * qi_mid(qi_transform(rowy, rd_w, false))
     let px2: f32 = px * px
     let d2: f32 = px2 + (py * py)
     let r2: f32 = rad * rad

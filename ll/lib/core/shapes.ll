@@ -1594,19 +1594,45 @@ entry:
   ret %struct.Interval %i
 }
 
+define internal float @qi_origin_w(ptr captures(none) %mi, %struct.Vec3f %p) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %rowp = getelementptr <4 x float>, ptr %mi, i64 3
+  %row = load <4 x float>, ptr %rowp, align 4
+  %pair = call { float, float } @point_interval_row(<4 x float> %row, %struct.Vec3f %p, %struct.Vec3f zeroinitializer)
+  %w = extractvalue { float, float } %pair, 0
+  ret float %w
+}
+
+; Point3fi rounds the endpoints before dividing. Even an affine
+; transform can yield an inverse w one step away from one.
+define internal %struct.Interval @qi_origin(<4 x float> %row, %struct.Vec3f %p, float %w) nounwind alwaysinline memory(none) {
+entry:
+  %i = call %struct.Interval @qi_transform(<4 x float> %row, %struct.Vec3f %p, i1 true)
+  %unit = fcmp oeq float %w, 1.0
+  br i1 %unit, label %affine, label %project
+affine:
+  ret %struct.Interval %i
+project:
+  %w0 = insertvalue %struct.Interval poison, float %w, 0
+  %wi = insertvalue %struct.Interval %w0, float %w, 1
+  %r = call %struct.Interval @qi_div(%struct.Interval %i, %struct.Interval %wi)
+  ret %struct.Interval %r
+}
+
 define internal %struct.QuadricRoots @quadric_roots(ptr captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %radius, float %tmax, i1 %sphere) nounwind memory(argmem: read) {
 entry:
+  %ow = call float @qi_origin_w(ptr %mi, %struct.Vec3f %ro)
   %rowpx = getelementptr <4 x float>, ptr %mi, i64 0
   %rowx = load <4 x float>, ptr %rowpx, align 4
-  %ox = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %ro, i1 true)
+  %ox = call %struct.Interval @qi_origin(<4 x float> %rowx, %struct.Vec3f %ro, float %ow)
   %dx = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %rd, i1 false)
   %rowpy = getelementptr <4 x float>, ptr %mi, i64 1
   %rowy = load <4 x float>, ptr %rowpy, align 4
-  %oy = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %ro, i1 true)
+  %oy = call %struct.Interval @qi_origin(<4 x float> %rowy, %struct.Vec3f %ro, float %ow)
   %dy = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %rd, i1 false)
   %rowpz = getelementptr <4 x float>, ptr %mi, i64 2
   %rowz = load <4 x float>, ptr %rowpz, align 4
-  %oz = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %ro, i1 true)
+  %oz = call %struct.Interval @qi_origin(<4 x float> %rowz, %struct.Vec3f %ro, float %ow)
   %dz = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %rd, i1 false)
   ; a = dot(d,d), b = 2 dot(d,o), c = dot(o,o) - r^2 (omit z for cylinders).
   %r0 = insertvalue %struct.Interval poison, float %radius, 0
@@ -1857,9 +1883,10 @@ entry:
   %phimax = load float, ptr %p3p, align 4
 
   ; Disk::BasicIntersect uses the midpoints of transformed intervals.
+  %ow = call float @qi_origin_w(ptr %mi, %struct.Vec3f %ro_w)
   %rowpz = getelementptr <4 x float>, ptr %mi, i64 2
   %rowz = load <4 x float>, ptr %rowpz, align 4
-  %oz_iv = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %ro_w, i1 true)
+  %oz_iv = call %struct.Interval @qi_origin(<4 x float> %rowz, %struct.Vec3f %ro_w, float %ow)
   %dz_iv = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %rd_w, i1 false)
   %oiz = call float @qi_mid(%struct.Interval %oz_iv)
   %diz = call float @qi_mid(%struct.Interval %dz_iv)
@@ -1875,13 +1902,13 @@ eval:
 chk_r:
   %rowpx = getelementptr <4 x float>, ptr %mi, i64 0
   %rowx = load <4 x float>, ptr %rowpx, align 4
-  %ox_iv = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %ro_w, i1 true)
+  %ox_iv = call %struct.Interval @qi_origin(<4 x float> %rowx, %struct.Vec3f %ro_w, float %ow)
   %dx_iv = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %rd_w, i1 false)
   %oix = call float @qi_mid(%struct.Interval %ox_iv)
   %dix = call float @qi_mid(%struct.Interval %dx_iv)
   %rowpy = getelementptr <4 x float>, ptr %mi, i64 1
   %rowy = load <4 x float>, ptr %rowpy, align 4
-  %oy_iv = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %ro_w, i1 true)
+  %oy_iv = call %struct.Interval @qi_origin(<4 x float> %rowy, %struct.Vec3f %ro_w, float %ow)
   %dy_iv = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %rd_w, i1 false)
   %oiy = call float @qi_mid(%struct.Interval %oy_iv)
   %diy = call float @qi_mid(%struct.Interval %dy_iv)

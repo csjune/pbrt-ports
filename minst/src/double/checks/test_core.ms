@@ -907,6 +907,41 @@ fn test_spot_oblique() {
 
 // The predecessor of one rounds up to one at the interval midpoint.
 // A hit exactly at tMax is excluded. Scale dpdv before dividing by r.
+fn check_quadric_t(shape: usize, ro: rec.Vec3f, rd: rec.Vec3f, expected: f64) {
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let hit = shapes.shape_intersect(shape, 0, ro, rd, 2.0, si)
+    c_check(hit != 0)
+    if hit != 0 {
+        c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_T) == expected)
+    }
+}
+
+// Even an affine transform can have an inverse w one step below 1.
+fn test_quadric_w() {
+    c_begin(mem.literal("core/quadric_w"))
+    let shape = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
+    codec.write_pbrt_shape(shape, rec.zero_pbrt_shape())
+    let xf = shape + layout.PBRT_SHAPE_RENDER_FROM_OBJECT
+    linalg_shims.xform_scale(107.0, 1.0, 1.0, xf)
+    c_check(linalg_shims.mat4_invert(xf, xf + layout.TRANSFORM_INVERSE) != 0)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P0, 1.0)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P1, -1.0)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P2, 1.0)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P3, 6.283185307179586)
+    let ro = linalg_shims.vec3_make(0.0, 1.625, 0.5)
+    let rd = linalg_shims.vec3_make(0.0, -1.0, 0.0)
+    check_quadric_t(shape, ro, rd, 1.625 as f64 - ffi.sqrt_f64(0.75))
+    mem.store_i32(shape + layout.PBRT_SHAPE_KIND, 2)
+    check_quadric_t(shape, ro, rd, 0.625)
+    mem.store_i32(shape + layout.PBRT_SHAPE_KIND, 1)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P1, 0.0)
+    mem.store_f64(shape + layout.PBRT_SHAPE_P2, 0.0)
+    let axial = linalg_shims.vec3_make(0.0, 0.5, 1.625)
+    let down = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    check_quadric_t(shape, axial, down, 1.625)
+    c_end()
+}
+
 fn test_disk_interval() {
     c_begin(mem.literal("core/disk_interval"))
     let disk = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
@@ -4554,6 +4589,7 @@ pub fn test_core_all() {
     test_area_power()
     test_spot_oblique()
     test_disk_interval()
+    test_quadric_w()
     test_bssrdf_oblique_exit()
     test_bssrdf_probe_limit()
     test_bssrdf_reservoir()

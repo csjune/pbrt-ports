@@ -553,12 +553,16 @@ static Vec3iv xf_inv_point_iv(const Transform *t, Vec3f p) {
                    cf_fabs(m->m[1][2] * p.z) + cf_fabs(m->m[1][3]));
     Float ez = g3 * (cf_fabs(m->m[2][0] * p.x) + cf_fabs(m->m[2][1] * p.y) +
                    cf_fabs(m->m[2][2] * p.z) + cf_fabs(m->m[2][3]));
-    if (wp != PBRT_F(1.0) && wp != PBRT_F(0.0)) {
-        Float inv = PBRT_F(1.0) / wp;
-        xp *= inv; yp *= inv; zp *= inv;
-        ex *= cf_fabs(inv); ey *= cf_fabs(inv); ez *= cf_fabs(inv);
+    /* Point3fi rounds the endpoints before the homogeneous divide.
+     * Inversion can round w away from one even for affine transforms. */
+    Vec3iv result = { iv_from_err(xp, ex), iv_from_err(yp, ey), iv_from_err(zp, ez) };
+    if (wp != PBRT_F(1.0)) {
+        PbrtInterval w = iv_exact(wp);
+        result.x = iv_div(result.x, w);
+        result.y = iv_div(result.y, w);
+        result.z = iv_div(result.z, w);
     }
-    return (Vec3iv){ iv_from_err(xp, ex), iv_from_err(yp, ey), iv_from_err(zp, ez) };
+    return result;
 }
 
 static Vec3iv xf_inv_vec_iv(const Transform *t, Vec3f v) {

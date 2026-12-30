@@ -1218,6 +1218,43 @@ static void test_point_light_scale_order(void) {
     for (i32 j = 0; j < 3; ++j) pbrt_light_destroy(&lights[j]);
 }
 
+/* Exact SampleLe / PDF_Le values from the nonuniform projection and
+ * goniometric maps below. An extra normalization changes both directions. */
+static void test_image_emission_directions(void) {
+    f32 pixels[105];
+    for (i32 i = 0; i < 105; ++i)
+        pixels[i] = ((i * 7) % 23 + 1) / 32.f;
+    CImage im = {.width = 7, .height = 5, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                 .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels};
+    PbrtLight light[2];
+    EXPECT_TRUE(pbrt_light_init_projection(&light[0], xf_rotate_x(21), im, false,
+                                           pbrt_colorspace_get(PBRT_CS_SRGB), 23, 73, -1));
+    im.width = 5;
+    im.n_channels = 1;
+    EXPECT_TRUE(pbrt_light_init_goniometric(&light[1], xf_rotate_y(37), pbrt_spec_param_const(1),
+                                            23, im, false, -1));
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.25));
+    const Vec2f u[] = {{3.5f / 128, 0.5f / 128}, {95.5f / 128, 23.5f / 128}};
+    const Float expected[2][3] = {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        {-0x1.2eb06c8b32b83p-1, 0x1.c048f18f9ab56p-2, 0x1.c048f18f9ab54p-2},
+        {0x1.2ad3d02a3674ep-2, 0x1.015412e40fc9dp-3, 0x1.015412e40fc9dp-3},
+#else
+        {-0x1.2eb06cp-1f, 0x1.c048fep-2f, 0x1.c048f4p-2f},
+        {0x1.2ad3c8p-2f, 0x1.015414p-3f, 0x1.015414p-3f},
+#endif
+    };
+    for (i32 i = 0; i < 2; ++i) {
+        PbrtLightLeSample le = pbrt_light_sample_le(&light[i], u[i], vec2(0, 0), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.ray.d.x == expected[i][0]);
+        EXPECT_TRUE(le.pdf_dir == expected[i][1]);
+        Float pos, dir;
+        pbrt_light_pdf_le_inf(&light[i], le.ray, &pos, &dir);
+        EXPECT_TRUE(pos == 0 && dir == expected[i][2]);
+        pbrt_light_destroy(&light[i]);
+    }
+}
+
 static void test_projection_goniometric_lights(void) {
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.45));
@@ -3135,6 +3172,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_light_normalization);
     TEST_RUN(byte_light_radiance);
     TEST_RUN(point_light_scale_order);
+    TEST_RUN(image_emission_directions);
     TEST_RUN(projection_goniometric_lights);
     TEST_RUN(triangle_area_density);
     TEST_RUN(light_disk_pdf);

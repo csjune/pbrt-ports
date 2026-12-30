@@ -2450,7 +2450,6 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         Vec2f uv = bounds2f_offset(l->proj_screen_bounds, ps);
         Vec3f rgb = v3_max(cimg_lookup_nearest_rgb(&l->image, uv, CIMG_WRAP_CLAMP), vec3_splat(PBRT_F(0.0)));
         Ray r_world = xf_ray(&l->render_from_light, ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), w, time, l->medium_id));
-        r_world.d = v3_norm(r_world.d);
         out.L = spec_splat(l->scale) * pbrt_rgb_illuminant_sample(l->image_cs, rgb, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2465,9 +2464,8 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         Vec2f uv = pbrt_pc2d_sample(&l->distrib, u1, &pdf, nullptr);
         if (!(pdf > PBRT_F(0.0))) return out;
         Vec3f wl = pbrt_equal_area_square_to_sphere(uv);
-        Float pdf_dir = pdf * PBRT_INV_4PI;
+        Float pdf_dir = pdf / (PBRT_F(4.0) * PBRT_PI);
         Ray r_world = xf_ray(&l->render_from_light, ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), wl, time, l->medium_id));
-        r_world.d = v3_norm(r_world.d);
         out.L = gonio_eval_i(l, wl, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2648,7 +2646,7 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
     case PBRT_LIGHT_GONIOMETRIC: {
         Vec3f wl = v3_norm(xf_inv_vec(&l->render_from_light, ray.d));
         ppos = PBRT_F(0.0);
-        pdir = pbrt_pc2d_pdf(&l->distrib, pbrt_equal_area_sphere_to_square(wl)) * PBRT_INV_4PI;
+        pdir = pbrt_pc2d_pdf(&l->distrib, pbrt_equal_area_sphere_to_square(wl)) / (PBRT_F(4.0) * PBRT_PI);
         break;
     }
     case PBRT_LIGHT_UNIFORM_INFINITE:

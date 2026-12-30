@@ -2500,8 +2500,7 @@ pub const ProjectionLight = struct {
         const pdf_dir = pdf_val * self.screen_bounds.area() / (self.area * (ct * ct * ct));
         const uv = self.screen_bounds.offset(ps);
         const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .clamp), Vec3.splat(0.0));
-        var r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), w, time, self.medium_id));
-        r_world.d = r_world.d.norm();
+        const r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), w, time, self.medium_id));
         out.L = spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2661,9 +2660,8 @@ pub const GoniometricLight = struct {
         const uv = self.distrib.sample(u_pos, &pdf_val, null);
         if (!(pdf_val > 0.0)) return out;
         const wl = vm.equalAreaSquareToSphere(uv);
-        const pdf_dir = pdf_val * types.inv_4pi;
-        var r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), wl, time, self.medium_id));
-        r_world.d = r_world.d.norm();
+        const pdf_dir = pdf_val / (4.0 * types.pi);
+        const r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), wl, time, self.medium_id));
         out.L = self.evalI(wl, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2677,7 +2675,7 @@ pub const GoniometricLight = struct {
         const wl = self.render_from_light.applyInvVec(ray.d).norm();
         return .{
             .pdf_pos = 0.0,
-            .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) * types.inv_4pi,
+            .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) / (4.0 * types.pi),
         };
     }
 
@@ -4720,6 +4718,47 @@ test "light disk position PDF uses the exact scene radius" {
             const radius = if (distant) light.distant.scene_radius else light.uniform_infinite.scene_radius;
             try std.testing.expectEqual(5 * d, radius);
         }
+    }
+}
+
+test "image emission directions and reverse PDFs" {
+    const t = std.testing;
+    var pixels: [105]f32 = undefined;
+    for (&pixels, 0..) |*pixel, i| pixel.* = @as(f32, @floatFromInt((i * 7) % 23 + 1)) / 32.0;
+    var im = Image{
+        .width = 7,
+        .height = 5,
+        .n_channels = 3,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &pixels,
+    };
+    var proj = try Light.initProjection(t.allocator, Transform.rotateX(21), im, false, null, 23, 73, -1);
+    defer proj.deinit(t.allocator);
+    im.width = 5;
+    im.n_channels = 1;
+    im.pixels_f32 = pixels[0..25];
+    var gonio = try Light.initGoniometric(t.allocator, Transform.rotateY(37), SpecParam.constant(1), 23, im, false, -1);
+    defer gonio.deinit(t.allocator);
+
+    // v4 transforms the already unit-length local direction exactly once.
+    const expected: [2][3]Float = if (Float == f64) .{
+        .{ -0x1.2eb06c8b32b83p-1, 0x1.c048f18f9ab56p-2, 0x1.c048f18f9ab54p-2 },
+        .{ 0x1.2ad3d02a3674ep-2, 0x1.015412e40fc9dp-3, 0x1.015412e40fc9dp-3 },
+    } else .{
+        .{ -0x1.2eb06cp-1, 0x1.c048fep-2, 0x1.c048f4p-2 },
+        .{ 0x1.2ad3c8p-2, 0x1.015414p-3, 0x1.015414p-3 },
+    };
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    const points = [_]Vec2{ Vec2.init(3.5 / 128.0, 0.5 / 128.0), Vec2.init(95.5 / 128.0, 23.5 / 128.0) };
+    for ([_]*Light{ &proj, &gonio }, points, expected) |l, u, want| {
+        const le = l.sampleLe(u, Vec2.init(0, 0), &swl, 0, null, null);
+        try t.expect(le.valid);
+        try t.expectEqual(want[0], le.ray.d.x);
+        try t.expectEqual(want[1], le.pdf_dir);
+        const pdf = l.pdfLeInf(le.ray);
+        try t.expectEqual(@as(Float, 0), pdf.pdf_pos);
+        try t.expectEqual(want[2], pdf.pdf_dir);
     }
 }
 

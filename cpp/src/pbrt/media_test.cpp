@@ -225,7 +225,7 @@ TEST(NanoVDBMedium, TranslatedDensityAndTemperature) {
 
 TEST(NanoVDBMedium, MajorantIncludesRoundedCellBoundary) {
     // The upper y face of cell 12 maps just above index 13 in both
-    // precisions. With one voxel of filter padding, v4 rounds up to 15.
+    // precisions. With one voxel of filter padding, the upper bound rounds up to 15.
     // Missing that voxel would skip a distance draw, even in empty space.
     constexpr double spacing = .31;
     nanovdb::GridBuilder<float> builder(0.f);
@@ -240,16 +240,34 @@ TEST(NanoVDBMedium, MajorantIncludesRoundedCellBoundary) {
     NanoVDBMedium volume(Transform(), &one, &one, 1, 0, std::move(grid), {}, 0, 0, 1,
                          Allocator());
 
-    // Stay inside cell (32, 12, 32) so adjacent majorants cannot mask a miss.
-    Point3f p(Float(32.5 * spacing), Float(12.5 * spacing), Float(32.5 * spacing));
-    Ray ray(p, Vector3f(1, 0, 0), 0, &volume);
+    // Stay inside one cell so an adjacent majorant cannot mask a miss.
     auto lambda = SampledWavelengths::SampleVisible(.5f);
-    EXPECT_EQ(volume.SamplePoint(p, lambda).sigma_a, SampledSpectrum(0.f));
-    auto iter = volume.SampleRay(ray, Float(spacing / 4), lambda);
-    auto seg = iter.Next();
-    ASSERT_TRUE(seg.has_value());
-    EXPECT_EQ(seg->sigma_maj, SampledSpectrum(2.f));
-    EXPECT_FALSE(iter.Next().has_value());
+    auto check = [&](int y, Float expected) {
+        Point3f p(Float(32.5 * spacing), Float((y + .5) * spacing), Float(32.5 * spacing));
+        Ray ray(p, Vector3f(1, 0, 0), 0, &volume);
+        EXPECT_EQ(volume.SamplePoint(p, lambda).sigma_a, SampledSpectrum(0.f));
+        Float tMax = Float(spacing / 4);
+        auto iter = volume.SampleRay(ray, tMax, lambda);
+        auto seg = iter.Next();
+        // An empty cell may be skipped or returned with a zero majorant.
+        EXPECT_EQ(seg ? seg->sigma_maj : SampledSpectrum(0.f), SampledSpectrum(expected));
+        EXPECT_FALSE(iter.Next().has_value());
+
+        RNG rng(1, 2), reference = rng;
+        if (expected > 0)
+            reference.Uniform<Float>();
+        bool sampled = false;
+        SampleT_maj(ray, tMax, .001f, rng, lambda,
+                    [&](Point3f, MediumProperties, SampledSpectrum maj, SampledSpectrum) {
+                        sampled = true;
+                        EXPECT_EQ(maj, SampledSpectrum(expected));
+                        return false;
+                    });
+        EXPECT_EQ(sampled, expected > 0);
+        EXPECT_EQ(rng - reference, 0);
+    };
+    check(11, 0);
+    check(12, 2);
 }
 
 TEST(NanoVDBMedium, MajorantIncludesInactiveValuesAndMissingTiles) {

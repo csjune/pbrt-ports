@@ -303,7 +303,8 @@ public class NanoVDBTests
         }
     }
 
-    private static byte[] MakeTransformedGrid(string name, double[] mat, double[] invMat, double[] vec)
+    private static byte[] MakeTransformedGrid(string name, double[] mat, double[] invMat, double[] vec,
+                                              double maxIndex = 7)
     {
         const int grid = 0, tree = 672, root = tree + 64, tiles = root + 64, upper = tiles + 32;
         const int lower = upper + 270400, leaf = lower + 33856, size = leaf + 2144;
@@ -338,9 +339,9 @@ public class NanoVDBTests
         double wMaxX = double.NegativeInfinity, wMaxY = double.NegativeInfinity, wMaxZ = double.NegativeInfinity;
         for (int corner = 0; corner < 8; ++corner)
         {
-            double ix = (corner & 1) != 0 ? 7.0 : 0.0;
-            double iy = (corner & 2) != 0 ? 7.0 : 0.0;
-            double iz = (corner & 4) != 0 ? 7.0 : 0.0;
+            double ix = (corner & 1) != 0 ? maxIndex : 0.0;
+            double iy = (corner & 2) != 0 ? maxIndex : 0.0;
+            double iz = (corner & 4) != 0 ? maxIndex : 0.0;
             double wx = mat[0] * ix + mat[1] * iy + mat[2] * iz + vec[0];
             double wy = mat[3] * ix + mat[4] * iy + mat[5] * iz + vec[1];
             double wz = mat[6] * ix + mat[7] * iy + mat[8] * iz + vec[2];
@@ -376,6 +377,69 @@ public class NanoVDBTests
         SetVoxel(0, 7, 0, 3.0f);
         SetVoxel(7, 7, 7, 8.0f);
         return b;
+    }
+
+    [Fact]
+    public void MajorantIncludesRoundedCellBoundary()
+    {
+        // The upper face of cell 39 maps just above y=5 in both precisions.
+        // After padding and rounding up it includes the value 3 at (0,7,0).
+        // Missing this neighbor changes the random draws even in empty space.
+        const double s = 1.95, inv = 1 / s;
+        byte[] grid = MakeTransformedGrid("density",
+            [s, 0, 0, 0, s, 0, 0, 0, s], [inv, 0, 0, 0, inv, 0, 0, 0, inv],
+            [0, 0, 0], maxIndex: 8);
+        NanoVDBMedium volume = new(new Transform(), new ConstantSpectrum(1), new ConstantSpectrum(1),
+                                   1, 0, new NanoVDBGridHandle(grid), null, 0, 0, 1);
+        var lambda = SampledWavelengths.SampleVisible(.5f);
+        void Check(int y, Float expected)
+        {
+            // A short ray stays in one cell, so neighboring maxima cannot mask a miss.
+            const Float cell = (Float)(s / 8);
+            Point3f p = new(cell / 2, (y + .5f) * cell, cell / 2);
+            Assert.Equal(new SampledSpectrum(0), volume.SamplePoint(p, lambda).sigma_a);
+            Ray ray = new(p, new Vector3f(1, 0, 0), 0, volume);
+            Float tMax = cell / 4;
+            RayMajorantIterator iter = volume.SampleRay(ray, tMax, lambda);
+            RayMajorantSegment? seg = iter.Next();
+            Assert.True(seg.HasValue);
+            Assert.Equal(new SampledSpectrum(expected), seg.Value.sigma_maj);
+            Assert.Null(iter.Next());
+
+            RNG rng = new(1, 2), reference = rng;
+            if (expected > 0)
+                reference.Uniform<Float>();
+            bool sampled = false;
+            SampleT_maj(ray, tMax, .001f, ref rng, lambda,
+                (Point3f q, in MediumProperties mp, SampledSpectrum maj, SampledSpectrum tr, ref RNG stream) =>
+                {
+                    sampled = true;
+                    Assert.Equal(new SampledSpectrum(expected), maj);
+                    return false;
+                });
+            Assert.Equal(expected > 0, sampled);
+            Assert.Equal(0, rng - reference);
+        }
+        Check(38, 0);
+        Check(39, 6);
+    }
+
+    [Fact]
+    public void MajorantIncludesInactiveValuesAndMissingTiles()
+    {
+        // MakeGrid stores values even where the leaf's active mask is clear.
+        // Compare the hierarchical maximum with independent voxel lookups.
+        NanoVDBFloatGrid grid = new(MakeGrid("density"));
+        foreach ((int lo, int hi) in new[] { (-2, -1), (-1, 0), (6, 7), (7, 8), (16, 127),
+                                             (127, 128), (4095, 4096), (8191, 8192), (8192, 8193) })
+        {
+            float expected = 0;
+            for (int x = lo; x <= hi; ++x)
+                for (int y = 0; y < 8; ++y)
+                    for (int z = 0; z < 8; ++z)
+                        expected = Math.Max(expected, grid.GetValue(x, y, z));
+            Assert.Equal(expected, grid.BBoxMax(lo, 0, 0, hi, 7, 7));
+        }
     }
 
     [Fact]

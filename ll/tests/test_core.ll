@@ -4387,6 +4387,43 @@ end:
   ret void
 }
 
+@c_area_power_name = private unnamed_addr constant [16 x i8] c"core/area_power\00"
+@c_area_power_path = private unnamed_addr constant [27 x i8] c"tests/data/area-power.pbrt\00"
+
+; Native v4 scale after multiplying mean image luminance by the full
+; two-sided flux factor. Reassociating the products changes both precisions.
+define internal void @test_area_power() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @c_begin(ptr @c_area_power_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %r = call i32 @pbrt_parse_scene_file(ptr @c_area_power_path, ptr %sc)
+  %parsed = icmp ne i32 %r, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %np, align 4
+  %one = icmp eq i32 %count, 1
+  %ok = icmp ne i32 %f, 0
+  %ready = and i1 %ok, %one
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %check, label %end
+check:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %light = load ptr, ptr %lp, align 8
+  %sp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %scale = load float, ptr %sp, align 4
+  %same = fcmp oeq float %scale, f0x3C357C23
+  call void @c_check(i1 %same)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 @c_spot_name = private unnamed_addr constant [18 x i8] c"core/spot_oblique\00"
 @c_spot_path = private unnamed_addr constant [28 x i8] c"tests/data/spot-tilted.pbrt\00"
 
@@ -6826,6 +6863,7 @@ entry:
   call void @test_sw_normalization()
   call void @test_mapped_emitters()
   call void @test_light_directions()
+  call void @test_area_power()
   call void @test_spot_oblique()
   call void @test_disk_interval()
   call void @test_bssrdf_oblique_exit()

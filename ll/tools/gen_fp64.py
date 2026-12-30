@@ -960,6 +960,7 @@ def patch_test_core_ll(text: str) -> str:
     ):
         emitters = must_replace(emitters, single, double, "test_core.ll mapped emitters")
     s = s[:lo] + emitters + s[hi:]
+    s = must_replace(s, "f0x3F86AF8460000000", "f0x3F86AFB3441076C8", "test_core.ll image area power")
     lo = s.index("define internal void @test_spot_oblique()")
     hi = s.index("\n}", lo)
     spot = s[lo:hi]

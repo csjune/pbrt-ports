@@ -1,0 +1,5 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Camera "perspective"
+WorldBegin
+AreaLightSource "diffuse" "string filename" "tex8.png" "bool twosided" true "float power" 23
+Shape "sphere" "float radius" 0.7

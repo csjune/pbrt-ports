@@ -5045,9 +5045,9 @@ pwr_calc:
   %ts_b = and i32 %fl_pw, 1
   %is_ts = icmp ne i32 %ts_b, 0
   %ts_m = select i1 %is_ts, float 2.0, float 1.0
-  %ke_base = fmul float %ke_img, %ts_m
-  %ke0 = fmul float %ke_base, %area_pw
-  %ke = fmul float %ke0, f0x40490FDB ; Pi
+  %area_sides = fmul float %ts_m, %area_pw
+  %flux_pw = fmul float %area_sides, f0x40490FDB ; Pi
+  %ke = fmul float %ke_img, %flux_pw
   %ke_ok = fcmp ogt float %ke, 0.0
   br i1 %ke_ok, label %pwr_scale, label %clr_pwr
 pwr_scale:

@@ -3184,7 +3184,8 @@ fn expand_area_lights(sc: usize) -> i32 {
                         area_pw = area_s
                     }
                     let fl_pw: i32 = mem.load_i32(light + layout.PBRT_LIGHT_FLAGS)
-                    let ke: f64 = ((ke_img * (if (fl_pw & 1) != 0 { 2.0 } else { 1.0 })) * area_pw) * 3.141592653589793
+                    let ts_m: f64 = if (fl_pw & 1) != 0 { 2.0 } else { 1.0 }
+                    let ke: f64 = ke_img * ((ts_m * area_pw) * 3.141592653589793)
                     if ke > 0.0 {
                         let l3_pw: usize = light + layout.PBRT_LIGHT_SCALE
                         let sc_old: f64 = mem.load_f64(l3_pw)

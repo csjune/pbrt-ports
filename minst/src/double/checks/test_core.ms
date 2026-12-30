@@ -850,6 +850,20 @@ fn test_light_directions() {
     c_end()
 }
 
+fn test_area_power() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    c_begin(mem.literal("core/area_power"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/area-power.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 1
+    c_check(ready)
+    if ready {
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        c_check(mem.load_f64(light + layout.PBRT_LIGHT_SCALE) == mem.f64_from_bits(0x3f86afb3441076c8))
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 fn test_spot_oblique() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
@@ -4425,6 +4439,7 @@ pub fn test_core_all() {
     test_sw_normalization()
     test_mapped_emitters()
     test_light_directions()
+    test_area_power()
     test_spot_oblique()
     test_disk_interval()
     test_bssrdf_oblique_exit()

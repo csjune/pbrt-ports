@@ -127,6 +127,7 @@ declare void @lml_img_free(ptr)
 declare float @pbrt_render_path_film(ptr)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
 declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
+declare %struct.Ray @pbrt_wavefront_shadow_continue(ptr, %struct.Vec3f, i32)
 declare <4 x float> @pbrt_wavefront_shadow_weight(<4 x float>, <4 x float>, float, i1)
 declare void @pbrt_render_wavefront_film(ptr)
 declare float @pbrt_render_ao_film(ptr)
@@ -2221,6 +2222,33 @@ entry:
   %sss = call i32 @pbrt_wavefront_dimensions_per_bounce(ptr %sc)
   %sss_ok = icmp eq i32 %sss, 10
   call void @p7_chk(i1 %sss_ok)
+
+  ; Direction precedes the ray offset, and equal IDs preserve the active medium.
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %err = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %n = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %inside = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
+  %outside = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
+  store %struct.Vec3f { float 1.0, float 2.0, float 3.0 }, ptr %si, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 0.125 }, ptr %err, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %n, align 4
+  store i32 4, ptr %inside, align 4
+  store i32 4, ptr %outside, align 4
+  %ray = call %struct.Ray @pbrt_wavefront_shadow_continue(ptr %si, %struct.Vec3f { float 2.0, float 2.0, float 3.0625 }, i32 7)
+  %oz = extractvalue %struct.Ray %ray, 0, 2
+  %dz = extractvalue %struct.Ray %ray, 1, 2
+  %med = extractvalue %struct.Ray %ray, 3
+  %origin_ok = fcmp ogt float %oz, 3.0625
+  %dir_ok = fcmp oeq float %dz, 0.0625
+  %med_ok = icmp eq i32 %med, 7
+  call void @p7_chk(i1 %origin_ok)
+  call void @p7_chk(i1 %dir_ok)
+  call void @p7_chk(i1 %med_ok)
+  store i32 3, ptr %inside, align 4
+  %back = call %struct.Ray @pbrt_wavefront_shadow_continue(ptr %si, %struct.Vec3f zeroinitializer, i32 7)
+  %inner = extractvalue %struct.Ray %back, 3
+  %back_ok = icmp eq i32 %inner, 3
+  call void @p7_chk(i1 %back_ok)
 
   ; Dividing 7 by 3 and multiplying by its rounded reciprocal differ by
   ; one ULP in both precisions. The opaque and tracked paths use each.

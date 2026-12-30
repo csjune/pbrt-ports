@@ -206,6 +206,7 @@ declare %struct.Vec3f @pbrt_shadow_direction(%struct.Vec3f, %struct.Vec3f, %stru
 declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr) nounwind
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
+declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare float @pbrt_tri_sample_area(ptr, i32, %struct.Vec2f, ptr, ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -2585,23 +2586,6 @@ entry:
   ret i32 %r
 }
 
-; Current ray medium takes precedence on a non-transition surface.
-define internal void @bdpt_inherit_medium(ptr %si, i32 %medium) nounwind alwaysinline {
-entry:
-  %in = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
-  %out = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
-  %inside = load i32, ptr %in, align 4
-  %outside = load i32, ptr %out, align 4
-  %same = icmp eq i32 %inside, %outside
-  br i1 %same, label %inherit, label %done
-inherit:
-  store i32 %medium, ptr %in, align 4
-  store i32 %medium, ptr %out, align 4
-  br label %done
-done:
-  ret void
-}
-
 define internal void @bdpt_vertex_media(ptr %v, i32 %inside, i32 %outside) nounwind alwaysinline {
 entry:
   %in = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 21
@@ -2875,7 +2859,7 @@ advance:
   %is_seeded = phi i1 [ %seeded, %begin ], [ true, %sample ]
   br i1 %has_hit, label %boundary, label %finish
 boundary:
-  call void @bdpt_inherit_medium(ptr %si, i32 %medium)
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %medium)
   %ray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f %p1, %struct.Vec3f %e1, %struct.Vec3f %n1, ptr %bound)
   %nro = extractvalue %struct.Ray %ray, 0
   %nrd = extractvalue %struct.Ray %ray, 1
@@ -3106,7 +3090,7 @@ add_esc:
 
 on_hit:
   %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
-  call void @bdpt_inherit_medium(ptr %si, i32 %medium)
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %medium)
   %mat_id0 = load i32, ptr %si_mat_p, align 4
   %m_ok0 = icmp sge i32 %mat_id0, 0
   %m_ok1 = icmp slt i32 %mat_id0, %n_mats

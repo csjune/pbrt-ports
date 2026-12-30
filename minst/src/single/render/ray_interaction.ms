@@ -61,6 +61,17 @@ pub fn offset_ray_origin(p: rec.Vec3f, pErr: rec.Vec3f, n: rec.Vec3f, w: rec.Vec
     return res
 }
 
+// A surface without a medium transition inherits the ray medium, including
+// when both sides of an explicit MediumInterface name the same medium.
+pub fn inherit_medium(si: usize, medium: i32) {
+    let inside = si + layout.SURFACE_INTERACTION_INSIDE
+    let outside = si + layout.SURFACE_INTERACTION_OUTSIDE
+    if mem.load_i32(inside) == mem.load_i32(outside) {
+        mem.store_i32(inside, medium)
+        mem.store_i32(outside, medium)
+    }
+}
+
 pub fn spawn_ray(si: usize, d: rec.Vec3f) -> rec.Ray {
     let p: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_P)
     let pe: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)

@@ -73,6 +73,12 @@ pub fn dimensions_per_bounce(sc: usize) -> i32 {
     return 7
 }
 
+// Preserve the direction to the clipped point even when the origin moves past it.
+pub fn shadow_continue(si: usize, target: rec.Vec3f, medium: i32) -> rec.Ray {
+    ray_interaction.inherit_medium(si, medium)
+    return ray_interaction.spawn_ray_to_point(si, target)
+}
+
 // A vacuum without null interfaces uses direct division on the CPU.
 // Tracked paths normalize transmittance before applying the light term.
 pub fn shadow_weight(numerator: rec.F32x4, transmission: rec.F32x4, denominator: f32, opaque_vacuum: bool) -> rec.F32x4 {
@@ -944,15 +950,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
         let pid: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_PATH_ID)
         let rd: rec.Vec3f = codec.read_vec3f(hq + layout.WF_HIT_ITEM_DIRECTION)
         let hit_med: i32 = mem.load_i32(hq + layout.WF_HIT_ITEM_MEDIUM)
-        let si_inm_p: usize = si + layout.SURFACE_INTERACTION_INSIDE
-        let si_outm_p: usize = si + layout.SURFACE_INTERACTION_OUTSIDE
-        let si_inm: i32 = mem.load_i32(si_inm_p)
-        let si_outm: i32 = mem.load_i32(si_outm_p)
-        let inm_neg: bool = si_inm < 0
-        if inm_neg && (si_outm < 0) {
-            mem.store_i32(si_inm_p, hit_med)
-            mem.store_i32(si_outm_p, hit_med)
-        }
+        ray_interaction.inherit_medium(si, hit_med)
         let st: usize = states + pid as i64 as usize * layout.WF_PATH_STATE_SIZE
         let path_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
         let swl_p: usize = st + layout.WF_PATH_STATE_WAVELENGTHS
@@ -1225,7 +1223,6 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 16)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
-    let ltmax_a: usize = mem.stack(4, 4)
     let rt_tr_a: usize = mem.stack(16, 16)
     let rt_ru_a: usize = mem.stack(16, 16)
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
@@ -1483,18 +1480,9 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                         exit_tr_loop = 0
                         break
                     }
-                    let sh_inm_p: usize = s_si + layout.SURFACE_INTERACTION_INSIDE
-                    let sh_outm_p: usize = s_si + layout.SURFACE_INTERACTION_OUTSIDE
-                    let sh_inm: i32 = mem.load_i32(sh_inm_p)
-                    let sh_outm: i32 = mem.load_i32(sh_outm_p)
-                    let sh_in_neg: bool = sh_inm < 0
-                    if sh_in_neg && (sh_outm < 0) {
-                        mem.store_i32(sh_inm_p, lmed)
-                        mem.store_i32(sh_outm_p, lmed)
-                    }
                     // Keep the clipped endpoint fixed across null interfaces.
                     let target = ray_interaction.ray_at(lro0, lrd0, ltm0)
-                    let nr_sh = ray_interaction.spawn_ray_to(s_si, target, ltmax_a)
+                    let nr_sh = shadow_continue(s_si, target, lmed)
                     let lro_n: rec.Vec3f = nr_sh.origin
                     let lrd_n: rec.Vec3f = nr_sh.direction
                     let lmed_n: i32 = nr_sh.medium

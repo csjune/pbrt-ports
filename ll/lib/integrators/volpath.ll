@@ -165,6 +165,7 @@ declare <4 x float> @pbrt_spec_clamp_zero(<4 x float>)
 declare float @pbrt_hg_p(float, float)
 declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 
+declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Vec3f @pbrt_shadow_direction(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
@@ -834,18 +835,7 @@ tr_after_med:
 chk_tr_end:
   br i1 %is_shit, label %tr_adv, label %tr_done
 tr_adv:
-  ; Propagate active shadow medium if interface hit had no MediumInterface (in_m < 0 && out_m < 0)
-  %sh_inm_p = getelementptr %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 13
-  %sh_outm_p = getelementptr %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 14
-  %sh_inm = load i32, ptr %sh_inm_p, align 4
-  %sh_outm = load i32, ptr %sh_outm_p, align 4
-  %sh_in_neg = icmp slt i32 %sh_inm, 0
-  %sh_out_neg = icmp slt i32 %sh_outm, 0
-  %sh_no_mi = and i1 %sh_in_neg, %sh_out_neg
-  br i1 %sh_no_mi, label %tr_adv_prop, label %tr_adv_spawn
-tr_adv_prop:
-  store i32 %lmed, ptr %sh_inm_p, align 4
-  store i32 %lmed, ptr %sh_outm_p, align 4
+  call void @pbrt_si_inherit_medium(ptr %s_si, i32 %lmed)
   br label %tr_adv_spawn
 tr_adv_spawn:
   %nr_sh = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %s_si, %struct.Vec3f %ls_pl, %struct.Vec3f %ls_err, %struct.Vec3f %endpoint_n, ptr %ltmax_a)
@@ -929,18 +919,7 @@ entry:
   br i1 %got_pi, label %sss_eval_exit, label %ret_fail_entry
 
 sss_eval_exit:
-  ; Propagate ambient medium onto pi_si if pi_si had no MediumInterface
-  %pi_inm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %pi_si, i64 0, i32 13
-  %pi_outm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %pi_si, i64 0, i32 14
-  %pi_inm = load i32, ptr %pi_inm_p, align 4
-  %pi_outm = load i32, ptr %pi_outm_p, align 4
-  %pi_in_neg = icmp slt i32 %pi_inm, 0
-  %pi_out_neg = icmp slt i32 %pi_outm, 0
-  %pi_no_mi = and i1 %pi_in_neg, %pi_out_neg
-  br i1 %pi_no_mi, label %sss_prop_med, label %sss_after_prop
-sss_prop_med:
-  store i32 %med_id, ptr %pi_inm_p, align 4
-  store i32 %med_id, ptr %pi_outm_p, align 4
+  call void @pbrt_si_inherit_medium(ptr %pi_si, i32 %med_id)
   br label %sss_after_prop
 sss_after_prop:
   %wt_v = load <4 x float>, ptr %sss_wt, align 16
@@ -1475,18 +1454,7 @@ ret_miss:
 
 ; --- Surface Hit ---
 on_hit:
-  ; Propagate incoming ray's active medium if hit surface had no MediumInterface (in_m < 0 && out_m < 0)
-  %si_inm_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
-  %si_outm_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
-  %si_inm = load i32, ptr %si_inm_p, align 4
-  %si_outm = load i32, ptr %si_outm_p, align 4
-  %inm_neg = icmp slt i32 %si_inm, 0
-  %outm_neg = icmp slt i32 %si_outm, 0
-  %no_mi_hit = and i1 %inm_neg, %outm_neg
-  br i1 %no_mi_hit, label %on_hit_prop_med, label %on_hit_go
-on_hit_prop_med:
-  store i32 %med_id, ptr %si_inm_p, align 4
-  store i32 %med_id, ptr %si_outm_p, align 4
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %med_id)
   br label %on_hit_go
 on_hit_go:
   %si_p_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0

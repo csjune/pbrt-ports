@@ -1094,6 +1094,20 @@ fn test_p7_wavefront() {
     mem.store_i32(mats + layout.PBRT_MATERIAL_KIND, 10)
     p7_chk(wavefront.dimensions_per_bounce(sc) == 10)
 
+    // Direction precedes the ray offset, and equal IDs preserve the active medium.
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_P, linalg_shims.vec3_make(1.0, 2.0, 3.0))
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_ERROR, linalg_shims.vec3_make(0.0, 0.0, 0.125))
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_NORMAL, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    mem.store_i32(si + layout.SURFACE_INTERACTION_INSIDE, 4)
+    mem.store_i32(si + layout.SURFACE_INTERACTION_OUTSIDE, 4)
+    let target = linalg_shims.vec3_make(2.0, 2.0, 3.0625)
+    let ray = wavefront.shadow_continue(si, target, 7)
+    p7_chk(ray.origin.z > target.z && ray.direction.z == 0.0625)
+    p7_chk(ray.medium == 7)
+    mem.store_i32(si + layout.SURFACE_INTERACTION_INSIDE, 3)
+    p7_chk(wavefront.shadow_continue(si, rec.zero_vec3f(), 7).medium == 3)
+
     // Division and multiplication by the reciprocal differ by one ULP.
     let one = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
     let num = rec.F64x4 { x: 7.0, y: 7.0, z: 7.0, w: 7.0 }

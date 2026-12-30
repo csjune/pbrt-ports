@@ -1501,17 +1501,6 @@ fn shadow_occluded(sc: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64) -> i32 {
     return r
 }
 
-// A surface without a medium transition inherits the ray medium, including
-// when both sides of an explicit MediumInterface name the same medium.
-fn inherit_medium(si: usize, medium: i32) {
-    let inside = si + layout.SURFACE_INTERACTION_INSIDE
-    let outside = si + layout.SURFACE_INTERACTION_OUTSIDE
-    if mem.load_i32(inside) == mem.load_i32(outside) {
-        mem.store_i32(inside, medium)
-        mem.store_i32(outside, medium)
-    }
-}
-
 fn set_vertex_medium(v: usize, medium: i32) {
     mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_INSIDE, medium)
     mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_OUTSIDE, medium)
@@ -1678,7 +1667,7 @@ pub fn bdpt_transmittance(sc: usize, v0: usize, v1: usize, lams: rec.F64x4, samp
         if hit == 0 {
             break
         }
-        inherit_medium(si, medium)
+        ray_interaction.inherit_medium(si, medium)
         let ray = ray_interaction.spawn_ray_to_interaction(si, p1, e1, n1, bound)
         ro = ray.origin
         rd = ray.direction
@@ -1810,7 +1799,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F64x4, ro0: rec.Vec3f, rd0: rec.Ve
             }
         }
         if hit != 0 {
-            inherit_medium(si, medium)
+            ray_interaction.inherit_medium(si, medium)
         }
         if hit == 0 {
             exit_loop = 1

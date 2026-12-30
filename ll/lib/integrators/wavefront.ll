@@ -204,13 +204,14 @@ declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare i32 @pbrt_scene_has_interface(ptr)
 declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
+declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare i32 @pbrt_bssrdf_probe_wavefront(ptr, ptr, i32, ptr, ptr, <4 x float>, float, %struct.Vec2f, <4 x float>, <4 x float>, ptr, ptr, ptr)
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
 declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
-declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
+declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
@@ -379,6 +380,14 @@ keep:
   ret <4 x float> %beta
 kill:
   ret <4 x float> zeroinitializer
+}
+
+; Preserve the direction to the clipped point even when the origin moves past it.
+define dso_local %struct.Ray @pbrt_wavefront_shadow_continue(ptr %si, %struct.Vec3f %target, i32 %medium) nounwind alwaysinline {
+entry:
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %medium)
+  %ray = call %struct.Ray @pbrt_spawn_ray_to_point(ptr %si, %struct.Vec3f %target)
+  ret %struct.Ray %ray
 }
 
 ; CPU tiled vacuum shadows divide radiance directly. Tracking paths
@@ -1638,18 +1647,7 @@ step_go:
   %rd = load %struct.Vec3f, ptr %h2, align 4
   %hit_med = load i32, ptr %h3, align 4
 
-  ; Propagate incoming ray's active medium if hit surface had no MediumInterface (in_m < 0 && out_m < 0)
-  %si_inm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
-  %si_outm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
-  %si_inm = load i32, ptr %si_inm_p, align 4
-  %si_outm = load i32, ptr %si_outm_p, align 4
-  %inm_neg = icmp slt i32 %si_inm, 0
-  %outm_neg = icmp slt i32 %si_outm, 0
-  %no_mi_hit = and i1 %inm_neg, %outm_neg
-  br i1 %no_mi_hit, label %hit_prop_med, label %hit_med_ready
-hit_prop_med:
-  store i32 %hit_med, ptr %si_inm_p, align 4
-  store i32 %hit_med, ptr %si_outm_p, align 4
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %hit_med)
   br label %hit_med_ready
 hit_med_ready:
 
@@ -2049,7 +2047,6 @@ entry:
   %iter = alloca %struct.MajorantIter, align 16
   %mcache = alloca %struct.MedRayCache, align 16
   %rng = alloca %struct.PbrtRNG, align 8
-  %ltmax_a = alloca float, align 4
   %rt_tr_a = alloca <4 x float>, align 16
   %rt_ru_a = alloca <4 x float>, align 16
 
@@ -2348,22 +2345,9 @@ tr_after_med:
   %istbm = icmp ne i32 %tbm, 0
   br i1 %istbm, label %next, label %chk_tr_end
 chk_tr_end:
-  br i1 %is_shit, label %tr_adv, label %tr_done
-tr_adv:
-  %sh_inm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 13
-  %sh_outm_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %s_si, i64 0, i32 14
-  %sh_inm = load i32, ptr %sh_inm_p, align 4
-  %sh_outm = load i32, ptr %sh_outm_p, align 4
-  %sh_in_neg = icmp slt i32 %sh_inm, 0
-  %sh_out_neg = icmp slt i32 %sh_outm, 0
-  %sh_no_mi = and i1 %sh_in_neg, %sh_out_neg
-  br i1 %sh_no_mi, label %tr_adv_prop, label %tr_adv_spawn
-tr_adv_prop:
-  store i32 %lmed, ptr %sh_inm_p, align 4
-  store i32 %lmed, ptr %sh_outm_p, align 4
-  br label %tr_adv_spawn
+  br i1 %is_shit, label %tr_adv_spawn, label %tr_done
 tr_adv_spawn:
-  %nr_sh = call %struct.Ray @pbrt_spawn_ray_to(ptr %s_si, %struct.Vec3f %ls_pl, ptr %ltmax_a)
+  %nr_sh = call %struct.Ray @pbrt_wavefront_shadow_continue(ptr %s_si, %struct.Vec3f %ls_pl, i32 %lmed)
   %lro_n = extractvalue %struct.Ray %nr_sh, 0
   %lrd_n = extractvalue %struct.Ray %nr_sh, 1
   %lmed_n = extractvalue %struct.Ray %nr_sh, 3

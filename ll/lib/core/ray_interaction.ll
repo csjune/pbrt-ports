@@ -100,6 +100,23 @@ entry:
   ret %struct.Vec3f %res
 }
 
+; Current ray medium takes precedence on a non-transition surface.
+define dso_local void @pbrt_si_inherit_medium(ptr %si, i32 %medium) nounwind alwaysinline {
+entry:
+  %in = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 13
+  %out = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 14
+  %inside = load i32, ptr %in, align 4
+  %outside = load i32, ptr %out, align 4
+  %same = icmp eq i32 %inside, %outside
+  br i1 %same, label %inherit, label %done
+inherit:
+  store i32 %medium, ptr %in, align 4
+  store i32 %medium, ptr %out, align 4
+  br label %done
+done:
+  ret void
+}
+
 define dso_local %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %d) nounwind memory(read) {
 entry:
   %p0 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0

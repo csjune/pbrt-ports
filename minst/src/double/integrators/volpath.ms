@@ -543,15 +543,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                 exit_tr_loop = 0
                 break
             }
-            let sh_inm_p: usize = s_si + layout.SURFACE_INTERACTION_INSIDE
-            let sh_outm_p: usize = s_si + layout.SURFACE_INTERACTION_OUTSIDE
-            let sh_inm: i32 = mem.load_i32(sh_inm_p)
-            let sh_outm: i32 = mem.load_i32(sh_outm_p)
-            let sh_in_neg: bool = sh_inm < 0
-            if sh_in_neg && (sh_outm < 0) {
-                mem.store_i32(sh_inm_p, lmed)
-                mem.store_i32(sh_outm_p, lmed)
-            }
+            ray_interaction.inherit_medium(s_si, lmed)
             let nr_sh: rec.Ray = ray_interaction.spawn_ray_to_interaction(s_si, ls_pl, ls_err, endpoint_n, ltmax_a)
             let lro_n: rec.Vec3f = nr_sh.origin
             let lrd_n: rec.Vec3f = nr_sh.direction
@@ -618,15 +610,7 @@ fn volpath_sss_step(sc: usize, mp_chk: usize, mat_id: i32, si: usize, uv_diffs: 
         mem.store_i32(out + layout.VOLPATH_SSS_OUT_VALID, 0)
         return
     }
-    let pi_inm_p: usize = pi_si + layout.SURFACE_INTERACTION_INSIDE
-    let pi_outm_p: usize = pi_si + layout.SURFACE_INTERACTION_OUTSIDE
-    let pi_inm: i32 = mem.load_i32(pi_inm_p)
-    let pi_outm: i32 = mem.load_i32(pi_outm_p)
-    let pi_in_neg: bool = pi_inm < 0
-    if pi_in_neg && (pi_outm < 0) {
-        mem.store_i32(pi_inm_p, med_id)
-        mem.store_i32(pi_outm_p, med_id)
-    }
+    ray_interaction.inherit_medium(pi_si, med_id)
     let wt_v: rec.F64x4 = codec.read_f64x4(sss_wt)
     let ru_sc_v: rec.F64x4 = codec.read_f64x4(sss_ru_sc)
     let beta_sss: rec.F64x4 = vec.fmul_f64x4(beta_up, wt_v)
@@ -1066,15 +1050,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             exit_bounce_loop = 5
             break
         }
-        let si_inm_p: usize = si + layout.SURFACE_INTERACTION_INSIDE
-        let si_outm_p: usize = si + layout.SURFACE_INTERACTION_OUTSIDE
-        let si_inm: i32 = mem.load_i32(si_inm_p)
-        let si_outm: i32 = mem.load_i32(si_outm_p)
-        let inm_neg: bool = si_inm < 0
-        if inm_neg && (si_outm < 0) {
-            mem.store_i32(si_inm_p, med_id)
-            mem.store_i32(si_outm_p, med_id)
-        }
+        ray_interaction.inherit_medium(si, med_id)
         let si_p_ptr: usize = si + layout.SURFACE_INTERACTION_P
         let si_n_ptr: usize = si + layout.SURFACE_INTERACTION_NORMAL
         let si_mat_ptr: usize = si + layout.SURFACE_INTERACTION_MATERIAL

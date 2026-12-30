@@ -1413,6 +1413,23 @@ PBRT_CPU_GPU Float PortalImageInfiniteLight::PDF_Li(LightSampleContext ctx, Vect
     return pdf / duv_dw;
 }
 
+PBRT_CPU_GPU bool PortalImageInfiniteLight::CrossesPortal(const Ray &ray) const {
+    // The sampling disk may lie on either side of the portal. Test the
+    // entire line, without dividing by a possibly tiny normal component.
+    Vector3f d = portalFrame.ToLocal(-ray.d);
+    if (!(d.z > 0))
+        return false;
+    Vector3f a = portalFrame.ToLocal(portal[0] - ray.o);
+    Vector3f b = portalFrame.ToLocal(portal[2] - ray.o);
+    for (int i = 0; i < 2; ++i) {
+        Float da = DifferenceOfProducts(d[i], a.z, a[i], d.z);
+        Float db = DifferenceOfProducts(d[i], b.z, b[i], d.z);
+        if (!((da <= 0 && db >= 0) || (da >= 0 && db <= 0)))
+            return false;
+    }
+    return true;
+}
+
 PBRT_CPU_GPU pstd::optional<LightLeSample> PortalImageInfiniteLight::SampleLe(
     Point2f u1, Point2f u2, SampledWavelengths &lambda, Float time) const {
     Float mapPDF;
@@ -1454,8 +1471,8 @@ PBRT_CPU_GPU pstd::optional<LightLeSample> PortalImageInfiniteLight::SampleLe(
     Float pdfPos = 1 / (Pi * Sqr(sceneRadius));
 #endif
 
-    SampledSpectrum L = ImageLookup(*uv, lambda);
-
+    // The disk and the full map still define the proposal, including misses.
+    SampledSpectrum L = CrossesPortal(ray) ? ImageLookup(*uv, lambda) : SampledSpectrum(0);
     return LightLeSample(L, ray, pdfPos, pdfDir);
 }
 

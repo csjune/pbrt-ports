@@ -923,6 +923,10 @@ void LightPathIntegrator::EvaluatePixelSample(Point2i pPixel, int sampleIndex,
         }
 
         // End path if maximum depth reached
+        if (depth == 0 && light.Is<PortalImageInfiniteLight>() &&
+            !light.Cast<PortalImageInfiniteLight>()->OnReceiverSide(isect.p()))
+            break;
+
         if (depth++ == maxDepth)
             break;
 
@@ -2697,6 +2701,10 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
         bool scattered = false, terminated = false;
         // Trace a ray and sample the medium, if any
         Vertex &vertex = path[bounces], &prev = path[bounces - 1];
+        // Keep checking across null boundaries until the first scattering event.
+        const auto *portal = bounces == 0 && mode == TransportMode::Importance
+                                 ? prev.ei.light.CastOrNullptr<PortalImageInfiniteLight>()
+                                 : nullptr;
         pstd::optional<ShapeIntersection> si = integrator.Intersect(ray);
         if (ray.medium) {
             // Sample participating medium for _RandomWalk()_ ray
@@ -2723,7 +2731,7 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
                     } else if (mode == 1) {
                         // Handle scattering for _RandomWalk()_ ray
                         Float pdf = T_maj[0] * mp.sigma_s[0];
-                        if (pdf == 0) {
+                        if (pdf == 0 || (portal && !portal->OnReceiverSide(p))) {
                             terminated = true;
                             return false;
                         }
@@ -2804,6 +2812,9 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
             isect.SkipIntersection(&ray, si->tHit);
             continue;
         }
+
+        if (portal && !portal->OnReceiverSide(isect.p()))
+            break;
 
         // Possibly regularize the BSDF
         if (regularize && anyNonSpecularBounces) {
@@ -4085,6 +4096,10 @@ void SPPMIntegrator::Render() {
                         --depth;
                         continue;
                     }
+
+                    if (depth == 0 && light.Is<PortalImageInfiniteLight>() &&
+                        !light.Cast<PortalImageInfiniteLight>()->OnReceiverSide(isect.p()))
+                        break;
 
                     // Sample BSDF _fr_ and direction _wi_ for reflected photon
                     Vector3f wo = -photonRay.d;

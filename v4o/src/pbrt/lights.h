@@ -728,12 +728,22 @@ class PortalImageInfiniteLight : public LightBase {
         LOG_FATAL("Shouldn't be called for non-area lights");
     }
 
+    // Scattering on the far side precedes transport through the aperture.
+    PBRT_CPU_GPU
+    bool OnReceiverSide(Point3f p) const {
+        return Dot(portal[0] - p, portalFrame.z) > 0 &&
+               Dot(portal[2] - p, portalFrame.z) > 0;
+    }
+
     pstd::optional<LightBounds> Bounds() const { return {}; }
 
     std::string ToString() const;
 
   private:
     // PortalImageInfiniteLight Private Methods
+    PBRT_CPU_GPU
+    bool CrossesPortal(const Ray &ray) const;
+
     PBRT_CPU_GPU
     SampledSpectrum ImageLookup(Point2f uv, const SampledWavelengths &lambda) const;
 

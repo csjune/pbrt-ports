@@ -65,6 +65,51 @@ TEST(PortalLight, SampledEdgesKeepTheirSupport) {
     }
 }
 
+TEST(PortalLight, EmissionCrossesApertureBeforeScattering) {
+    // A near portal is between the disk and the receiver. A far portal is
+    // behind the disk, so testing only the forward half-ray would lose it.
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    for (Float z : {Float(1), Float(5)}) {
+        Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+        for (int c = 0; c < 3; ++c)
+            image.SetChannel({0, 0}, c, 1);
+        PortalImageInfiniteLight portal(
+            Transform(), std::move(image), RGBColorSpace::sRGB, 1, "unit",
+            {{-1, -1, z}, {-1, 1, z}, {1, 1, z}, {1, -1, z}}, {});
+        portal.Preprocess(Bounds3f({-2, -2, -2}, {2, 2, 2}));
+        Point2f center(.5f, .5f);
+        auto hit = portal.SampleLe(center, center, lambda, 0);
+        ASSERT_TRUE(bool(hit));
+        EXPECT_GT(hit->L[0], 0);
+        EXPECT_GT(hit->pdfDir, 0);
+        EXPECT_GT(hit->pdfPos, 0);
+        EXPECT_EQ(portal.OnReceiverSide(hit->ray.o), z == 5);
+        EXPECT_TRUE(portal.OnReceiverSide(Point3f()));
+        EXPECT_FALSE(portal.OnReceiverSide(Point3f(0, 0, z)));
+        EXPECT_FALSE(portal.OnReceiverSide(Point3f(0, 0, z + 1)));
+        EXPECT_GT(portal.Le(Ray(Point3f(), -hit->ray.d), lambda)[0], 0);
+
+        // Moving the point on the disk can miss either side of either axis.
+        for (Point2f disk : {Point2f(.125f, .5f), Point2f(.875f, .5f),
+                             Point2f(.5f, .125f), Point2f(.5f, .875f)}) {
+            auto miss = portal.SampleLe(center, disk, lambda, 0);
+            ASSERT_TRUE(bool(miss));
+            EXPECT_EQ(miss->L[0], 0);
+            EXPECT_EQ(miss->pdfPos, hit->pdfPos);
+            EXPECT_EQ(miss->pdfDir, hit->pdfDir);
+            Float pos, dir;
+            portal.PDF_Le(miss->ray, &pos, &dir);
+            EXPECT_EQ(miss->pdfPos, pos);
+            EXPECT_EQ(miss->pdfDir, dir);
+        }
+
+        auto tilted = portal.SampleLe({.625f, .5f}, center, lambda, 0);
+        ASSERT_TRUE(bool(tilted));
+        EXPECT_EQ(tilted->L[0] > 0, z == 1);
+        EXPECT_EQ(tilted->L[0], portal.Le(Ray(Point3f(), -tilted->ray.d), lambda)[0]);
+    }
+}
+
 TEST(PortalLight, DirectAndEmissionDensitiesUseDifferentWindows) {
     Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
     for (int c = 0; c < 3; ++c)

@@ -48,6 +48,27 @@ def render(exe, root, scene, seed=0):
     return rgb
 
 
+def check_aperture(exe, root):
+    # Look straight down at an opaque floor. Light above the floor can
+    # reach its top. A lower window cannot illuminate that face, and a
+    # receiver on the far side of the opening cannot receive its emission.
+    template = SCENE.replace('LookAt {eye} 0 1 0', 'LookAt {eye} 0 0 1')
+    floor = FLOOR[FLOOR.index('Material'):]
+    for name, bottom, z in [('below', -2, -3), ('before', -2, 3), ('above', 1, -3)]:
+        top = bottom + 1
+        portal = (f'-0.5 {bottom} {z}  0.5 {bottom} {z}  '
+                  f'0.5 {top} {z}  -0.5 {top} {z}')
+        scene = template.format(eye='0 1 0 0 0 0', spp=256, depth=1, portal=portal, geometry=floor)
+        for integrator in ('path', 'bdpt', 'lightpath'):
+            text = scene.replace('Integrator "bdpt"', f'Integrator "{integrator}"')
+            rgb = render(exe, root, text)
+            if name == 'above':
+                if math.fsum(rgb) <= 0:
+                    raise AssertionError(f'{integrator}: no light through the upper portal')
+            elif any(rgb):
+                raise AssertionError(f'{integrator}: portal leak ({name}), peak {max(map(abs, rgb))}')
+
+
 def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
     # Both integrators use the BDPT subpath generators. Compare the first
     # four PFM rows, not just the total: an extra selector changes the light
@@ -81,6 +102,7 @@ def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
 
 def check(exe, root, fp64=False, *, legacy_mlt=False):
     (root / 'white.pfm').write_bytes(b'PF\n32 32\n-1.0\n' + struct.pack('<f', 1) * (32 * 32 * 3))
+    check_aperture(exe, root)
     # For this small window the original clipping bug loses over 10% of
     # mean RGB. Compare four seeds, not noisy individual light-path splats.
     means = [math.fsum(render(exe, root, FLOOR, seed)) / 960 for seed in range(4)]

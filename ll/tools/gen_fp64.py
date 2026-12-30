@@ -947,6 +947,9 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D700000000",
                      "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D70A3D70A5",
                      "test_core.ll specular differential")
+    s = must_replace(s, "zeroinitializer, i32 1, double f0x3FEF9EB3A0000000",
+                     "zeroinitializer, i32 1, double f0x3FEF9EB3836157E9",
+                     "test_core.ll merged area cone probability")
     s = must_replace(s, "%n, i32 1, double f0x3FCD545900000000",
                      "%n, i32 1, double f0x3FCD544F161961AA",
                      "test_core.ll oblique receiver probability")

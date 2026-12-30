@@ -2221,6 +2221,72 @@ entry:
   ret void
 }
 
+; The light tree merges triangle normals (12,1,4) and (-12,1,4).
+; The rotation and normalization order places the x code just below 32768.
+@cone_points = private constant [9 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float 6.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float 2.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float -6.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float -4.0, float 2.0 },
+  %struct.Vec3f { float 0.0, float -8.0, float 3.0 },
+  %struct.Vec3f { float 1.0, float 8.0, float 2.0 },
+  %struct.Vec3f { float 0.0, float 2.0, float 32.0 },
+  %struct.Vec3f { float 0.0, float -2.0, float 33.0 },
+  %struct.Vec3f { float 1.0, float 2.0, float 32.0 }
+]
+@cone_idx = private constant [9 x i32] [i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8]
+define internal void @check_area_cone_pmf() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %lights = alloca [3 x %struct.PbrtLight], align 32
+  %source = alloca %struct.PbrtEmission, align 16
+  %ls = alloca %struct.PbrtLightSampler, align 16
+  store %struct.PbrtTriMesh { i32 9, i32 3, ptr @cone_points, ptr null, ptr null, ptr @cone_idx, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0 }, ptr %mesh, align 16
+  store %struct.PbrtEmission zeroinitializer, ptr %source, align 16
+  %peak = getelementptr %struct.PbrtEmission, ptr %source, i64 0, i32 3
+  store float 1.0, ptr %peak, align 4
+  %area = insertvalue %struct.PbrtLight zeroinitializer, i32 3, 0
+  %unit = insertvalue %struct.PbrtLight %area, float 1.0, 3
+  %mode = insertvalue %struct.PbrtLight %unit, i32 2, 17
+  %emitter = insertvalue %struct.PbrtLight %mode, ptr %source, 18
+  br label %init
+init:
+  %i = phi i32 [ 0, %entry ], [ %next, %init ]
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i32 %i
+  %face = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 7
+  store %struct.PbrtLight %emitter, ptr %light, align 16
+  store i32 %i, ptr %face, align 4
+  call void @pbrt_light_preprocess(ptr %light, ptr %mesh, %struct.Bounds3f zeroinitializer)
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %init, label %setup
+setup:
+  call void @pbrt_light_sampler_init(ptr %ls, i32 2, ptr %lights, i32 3, ptr %mesh)
+  %slot = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 4
+  %tree = load ptr, ptr %slot, align 8
+  %have = icmp ne ptr %tree, null
+  call void @c_check(i1 %have)
+  br i1 %have, label %load, label %done
+load:
+  %pairs = load ptr, ptr %tree, align 8
+  %built = icmp ne ptr %pairs, null
+  call void @c_check(i1 %built)
+  br i1 %built, label %check, label %done
+check:
+  %axis = call %struct.Vec3f @pbrt_octahedral_decode(i32 2576973823)
+  %ex = extractvalue %struct.Vec3f %axis, 0
+  %xp = getelementptr %struct.LightSiblingPair, ptr %pairs, i64 0, i32 5
+  %x = load float, ptr %xp, align 4
+  %same = fcmp oeq float %ex, %x
+  call void @c_check(i1 %same)
+  %p = call %struct.Vec3f @pbrt_vec3_make(float -240.0, float 0.0, float 48.0)
+  call void @check_receiver_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, i32 1, float f0x3F7CF59D)
+  br label %done
+done:
+  call void @pbrt_light_sampler_free(ptr %ls)
+  ret void
+}
+
 ; Three equally bright point lights and CPU v4 light-tree probabilities.
 define internal void @check_directional_pmf() nounwind {
 entry:
@@ -2456,6 +2522,7 @@ entry:
   call void @c_begin(ptr @n_tree_quant)
   call void @check_directional_pmf()
   call void @check_triangle_light_axis()
+  call void @check_area_cone_pmf()
   %near = call %struct.Vec3f @pbrt_vec3_make(float f0x3CA3D70A, float f0x3C23D70A, float f0x3C23D70A)
   call void @check_tree_probes(ptr @tree_compact, i32 4, i32 2, %struct.Vec3f %near)
   call void @c_end()

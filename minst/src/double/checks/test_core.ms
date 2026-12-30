@@ -1502,6 +1502,58 @@ fn check_receiver_pmf(ls: usize, receiver: rec.Vec3f, n: rec.Vec3f, expected_id:
     c_check(lights.light_sampler_pmf(ls, receiver, n, expected_id) == expected)
 }
 
+// The light tree merges triangle normals (12,1,4) and (-12,1,4).
+// The rotation and normalization order places the x code just below 32768.
+fn check_area_cone_pmf() {
+    let mesh = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
+    let pts = mem.stack(216, 16)
+    let indices = mem.stack(36, 4)
+    let array = mem.stack(1536, 32)
+    let source = mem.stack(layout.PBRT_EMISSION_SIZE, 16)
+    let ls = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 16)
+    mem.fill(array, 0, 3 * layout.PBRT_LIGHT_SIZE)
+    mem.fill(source, 0, layout.PBRT_EMISSION_SIZE)
+    mem.store_f64(source + layout.PBRT_EMISSION_PEAK, 1.0)
+    var i: i32 = 0
+    while i < 9 {
+        mem.store_i32(indices + i as usize * 4, i)
+        i = i + 1
+    }
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 9, n_tris: 3, positions: pts, normals: 0, uv: 0, indices, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: 0, outside_med_id: 0, order: 0 })
+    i = 0
+    while i < 3 {
+        let y: f64 = if i == 0 { 6.0 } else { if i == 1 { -4.0 } else { 2.0 } }
+        let z: f64 = if i == 0 { 0.0 } else { if i == 1 { 2.0 } else { 32.0 } }
+        let end: f64 = if i == 0 { -6.0 } else { if i == 1 { 8.0 } else { 2.0 } }
+        let p = pts + (i * 3) as usize * layout.VEC3F_SIZE
+        codec.write_vec3f(p, rec.Vec3f { x: 0.0, y, z })
+        codec.write_vec3f(p + layout.VEC3F_SIZE, rec.Vec3f { x: 0.0, y: y - 4.0 as f64, z: z + 1.0 as f64 })
+        codec.write_vec3f(p + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: end, z })
+        let lt = array + i as usize * layout.PBRT_LIGHT_SIZE
+        mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 3)
+        mem.store_i32(lt + layout.PBRT_LIGHT_P1, i)
+        mem.store_f64(lt + layout.PBRT_LIGHT_SCALE, 1.0)
+        mem.store_i32(lt + layout.PBRT_LIGHT_SPECTRUM_KIND, 2)
+        mem.store_usize(lt + layout.PBRT_LIGHT_SPECTRUM_TABLE, source)
+        light_setup.light_preprocess(lt, mesh, rec.zero_bounds3f())
+        i = i + 1
+    }
+    light_setup.light_sampler_init(ls, 2, array, 3, mesh)
+    let tree = mem.load_usize(ls + layout.PBRT_LIGHT_SAMPLER_BVH_DATA)
+    c_check(tree != 0)
+    if tree != 0 {
+        let pairs = mem.load_usize(tree)
+        c_check(pairs != 0)
+        if pairs != 0 {
+            let axis = linalg_shims.octahedral_decode(-1717993473) // 0x99997fff
+            c_check(mem.load_f64(pairs + layout.LIGHT_SIBLING_PAIR_WX) == axis.x)
+            let p = rec.Vec3f { x: -240.0, y: 0.0, z: 48.0 }
+            check_receiver_pmf(ls, p, rec.zero_vec3f(), 1, mem.f64_from_bits(0x3fef9eb3836157e9))
+        }
+    }
+    light_setup.light_sampler_free(ls)
+}
+
 // CPU v4's three-point light tree, with surface and medium receivers.
 fn check_directional_pmf() {
     let count = 6 * layout.PBRT_LIGHT_SIZE
@@ -1658,6 +1710,7 @@ fn test_light_tree_probes() {
     c_begin(mem.literal("core/light_tree_quantized"))
     check_directional_pmf()
     check_triangle_light_axis()
+    check_area_cone_pmf()
     let near: rec.Vec3f = linalg_shims.vec3_make(0.019999999552965164, 0.009999999776482582, 0.009999999776482582)
     check_tree_probes(fixtures.tree_compact(), 4, 2, near)
     c_end()

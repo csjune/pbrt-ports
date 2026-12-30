@@ -1692,6 +1692,11 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Rear distances after a rejected near hit are recomputed in binary64.
+    s = must_replace(s, "double f0x400FF49380000000)", "double f0x400FF493D86E8160)",
+                     "test_phase7.ll alpha sphere distance")
+    s = must_replace(s, "double f0x400F4F6200000000)", "double f0x400F4F626F85D819)",
+                     "test_phase7.ll alpha cylinder distance")
     # Tiny and large emitter edges use powers of two in the native precision.
     for before, after in (
         ("9.09494701772928238e-13", "5.14755758946802892e-85"),
@@ -4786,61 +4791,6 @@ def patch_bvh_ll(text: str) -> str:
         "  %sb_i = bitcast double %scale to i32\n  %sb_i1 = add i32 %sb_i, 1\n  %s_up = bitcast i32 %sb_i1 to double",
         "  %sb_i = bitcast double %scale to i64\n  %sb_i1 = add i64 %sb_i, 1\n  %s_up = bitcast i64 %sb_i1 to double",
         "bvh.ll scale bump",
-    )
-    # 3. Ray hash (line 7048): asymmetric SplitMix combining of all 7 64-bit words + 53-bit uniform output
-    s = must_replace(
-        s,
-        """  %b0 = bitcast double %ox to i32
-  %b1 = bitcast double %oy to i32
-  %b2 = bitcast double %oz to i32
-  %b3 = bitcast double %dx to i32
-  %b4 = bitcast double %dy to i32
-  %b5 = bitcast double %dz to i32
-  %b6 = bitcast double %tc to i32
-  %z0 = zext i32 %b0 to i64
-  %z1 = zext i32 %b1 to i64
-  %z2 = zext i32 %b2 to i64
-  %z3 = zext i32 %b3 to i64
-  %z4 = zext i32 %b4 to i64
-  %z5 = zext i32 %b5 to i64
-  %z6 = zext i32 %b6 to i64
-  %s1 = shl i64 %z1, 32
-  %w0 = or i64 %z0, %s1
-  %s3 = shl i64 %z3, 32
-  %w1 = or i64 %z2, %s3
-  %s5 = shl i64 %z5, 32
-  %w2 = or i64 %z4, %s5""",
-        """  %z0 = bitcast double %ox to i64
-  %z1 = bitcast double %oy to i64
-  %z2 = bitcast double %oz to i64
-  %z3 = bitcast double %dx to i64
-  %z4 = bitcast double %dy to i64
-  %z5 = bitcast double %dz to i64
-  %z6 = bitcast double %tc to i64
-  %z1_s = lshr i64 %z1, 30
-  %z1_x = xor i64 %z1, %z1_s
-  %z1_m = mul i64 %z1_x, -4658895280553007687
-  %w0 = xor i64 %z0, %z1_m
-  %z3_s = lshr i64 %z3, 27
-  %z3_x = xor i64 %z3, %z3_s
-  %z3_m = mul i64 %z3_x, -7723592293110705685
-  %w1 = xor i64 %z2, %z3_m
-  %z5_s = lshr i64 %z5, 31
-  %z5_x = xor i64 %z5, %z5_s
-  %z5_m = mul i64 %z5_x, -7046029254386353131
-  %w2 = xor i64 %z4, %z5_m""",
-        "bvh.ll ray hash",
-    )
-    s = must_replace(
-        s,
-        """  %h24 = lshr i64 %h, 40
-  %u32 = trunc i64 %h24 to i32
-  %uf = uitofp i32 %u32 to double
-  %u = fmul double %uf, f0x3E70000000000000 ; 0x1p-24""",
-        """  %h53 = lshr i64 %h, 11
-  %uf = uitofp i64 %h53 to double
-  %u = fmul double %uf, f0x3CA0000000000000 ; 0x1p-53""",
-        "bvh.ll ray hash 53-bit output",
     )
     return dedup_declares(s)
 

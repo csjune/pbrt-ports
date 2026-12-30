@@ -6733,67 +6733,21 @@ query:
 ; Stochastic Alpha-Cutout & BLAS/TLAS Instance Helpers
 ; ============================================================================
 
-; Deterministic SplitMix64 hash of (ro, rd, tHit) -> uniform float in [0, 1) (pbrt-v4 HashFloat)
-define internal float @alpha_hash_u(%struct.Vec3f %ro, %struct.Vec3f %rd, float %t) nounwind memory(none) alwaysinline {
+declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
+
+; v4 HashFloat hashes the seven native components, including signed zeros.
+define internal float @alpha_hash_u(%struct.Vec3f %ro, %struct.Vec3f %rd, float %t) nounwind {
 entry:
-  %ox0 = extractvalue %struct.Vec3f %ro, 0
-  %oy0 = extractvalue %struct.Vec3f %ro, 1
-  %oz0 = extractvalue %struct.Vec3f %ro, 2
-  %dx0 = extractvalue %struct.Vec3f %rd, 0
-  %dy0 = extractvalue %struct.Vec3f %rd, 1
-  %dz0 = extractvalue %struct.Vec3f %rd, 2
-  ; Canonicalize -0.0 -> +0.0 before bitcasting
-  %ox = fadd float %ox0, 0.0
-  %oy = fadd float %oy0, 0.0
-  %oz = fadd float %oz0, 0.0
-  %dx = fadd float %dx0, 0.0
-  %dy = fadd float %dy0, 0.0
-  %dz = fadd float %dz0, 0.0
-  %tc = fadd float %t, 0.0
-  %b0 = bitcast float %ox to i32
-  %b1 = bitcast float %oy to i32
-  %b2 = bitcast float %oz to i32
-  %b3 = bitcast float %dx to i32
-  %b4 = bitcast float %dy to i32
-  %b5 = bitcast float %dz to i32
-  %b6 = bitcast float %tc to i32
-  %z0 = zext i32 %b0 to i64
-  %z1 = zext i32 %b1 to i64
-  %z2 = zext i32 %b2 to i64
-  %z3 = zext i32 %b3 to i64
-  %z4 = zext i32 %b4 to i64
-  %z5 = zext i32 %b5 to i64
-  %z6 = zext i32 %b6 to i64
-  %s1 = shl i64 %z1, 32
-  %w0 = or i64 %z0, %s1
-  %s3 = shl i64 %z3, 32
-  %w1 = or i64 %z2, %s3
-  %s5 = shl i64 %z5, 32
-  %w2 = or i64 %z4, %s5
-
-  %h0 = add i64 %w0, -7046029254386353131
-  %h0a = lshr i64 %h0, 30
-  %h0b = xor i64 %h0, %h0a
-  %h0c = mul i64 %h0b, -4658895280553007687
-  %h1 = xor i64 %h0c, %w1
-  %h1a = lshr i64 %h1, 27
-  %h1b = xor i64 %h1, %h1a
-  %h1c = mul i64 %h1b, -7723592293110705685
-  %h2 = xor i64 %h1c, %w2
-  %h2a = lshr i64 %h2, 30
-  %h2b = xor i64 %h2, %h2a
-  %h2c = mul i64 %h2b, -4658895280553007687
-  %h3 = xor i64 %h2c, %z6
-  %h3a = lshr i64 %h3, 27
-  %h3b = xor i64 %h3, %h3a
-  %h3c = mul i64 %h3b, -7723592293110705685
-  %h3d = lshr i64 %h3c, 31
-  %h = xor i64 %h3c, %h3d
-
-  %h24 = lshr i64 %h, 40
-  %u32 = trunc i64 %h24 to i32
-  %uf = uitofp i32 %u32 to float
-  %u = fmul float %uf, f0x33800000 ; 0x1p-24
+  %key = alloca [7 x float], align 8
+  %direction = getelementptr float, ptr %key, i64 3
+  %distance = getelementptr float, ptr %key, i64 6
+  store %struct.Vec3f %ro, ptr %key, align 8
+  store %struct.Vec3f %rd, ptr %direction, align 4
+  store float %t, ptr %distance, align 4
+  %h = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr ([7 x float], ptr null, i64 1) to i64), i64 0)
+  %low = trunc i64 %h to i32
+  %uf = uitofp i32 %low to float
+  %u = fmul float %uf, f0x2F800000
   ret float %u
 }
 
@@ -7611,6 +7565,78 @@ ret_false:
   ret i1 false
 }
 
+declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
+
+; Keep a rejected candidate separate from the previous closest hit. As in
+; GeometricPrimitive, the far side is a new ray with its own hash and tMax.
+define internal i32 @masked_shape_hit(ptr %shape, i32 %id, ptr %textures, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr %out) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %fp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  %flags = load i32, ptr %fp, align 4
+  %bits = lshr i32 %flags, 1
+  %mask = icmp ne i32 %bits, 0
+  %bound = icmp ne ptr %textures, null
+  %masked = and i1 %mask, %bound
+  %predicate = icmp eq ptr %out, null
+  br i1 %masked, label %setup, label %opaque
+opaque:
+  br i1 %predicate, label %pred, label %full
+pred:
+  %p = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit)
+  ret i32 %p
+full:
+  %f = call i32 @pbrt_shape_intersect(ptr %shape, i32 %id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr %out)
+  ret i32 %f
+setup:
+  %tid = sub i32 %bits, 1
+  %ep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  br label %test
+test:
+  %origin = phi %struct.Vec3f [ %ro, %setup ], [ %next, %offset ]
+  %prior = phi float [ 0.0, %setup ], [ %t, %offset ]
+  %first = phi i1 [ true, %setup ], [ false, %offset ]
+  %remaining = fsub float %limit, %prior
+  %hit = call i32 @pbrt_shape_intersect(ptr %shape, i32 %id, %struct.Vec3f %origin, %struct.Vec3f %rd, float %remaining, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  br i1 %found, label %evaluate, label %miss
+evaluate:
+  %pos = load %struct.Vec3f, ptr %si, align 4
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %t = load float, ptr %tp, align 4
+  %a = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %tid, float 1.0, %struct.Vec3f %pos, i32 0, %struct.Vec2f %uv, %struct.Vec3f %n)
+  %solid = fcmp oge float %a, 1.0
+  br i1 %solid, label %accept, label %cutout
+cutout:
+  %positive = fcmp ogt float %a, 0.0
+  br i1 %positive, label %stochastic, label %reject
+stochastic:
+  %u = call float @alpha_hash_u(%struct.Vec3f %origin, %struct.Vec3f %rd, float %t)
+  %pass = fcmp ole float %u, %a
+  br i1 %pass, label %accept, label %reject
+reject:
+  br i1 %first, label %offset, label %miss
+offset:
+  %err = load %struct.Vec3f, ptr %ep, align 4
+  %next = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %pos, %struct.Vec3f %err, %struct.Vec3f %n, %struct.Vec3f %rd)
+  br label %test
+accept:
+  br i1 %predicate, label %done, label %copy
+copy:
+  %total = fadd float %prior, %t
+  store float %total, ptr %tp, align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %out, ptr %si, i64 ptrtoint (ptr getelementptr (%struct.SurfaceInteraction, ptr null, i64 1) to i64), i1 false)
+  br label %done
+done:
+  ret i32 1
+miss:
+  ret i32 0
+}
+
 define internal void @mbvh8_leaf_ext_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
@@ -7936,7 +7962,7 @@ gb_accept:
   br label %gen_next
 
 g_sh_std:
-  %gs_ok = call i32 @pbrt_shape_intersect(ptr %gshp, i32 %gtid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %out_si)
+  %gs_ok = call i32 @masked_shape_hit(ptr %gshp, i32 %gtid, ptr %textures_g, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %out_si)
   %gs_b = icmp ne i32 %gs_ok, 0
   br i1 %gs_b, label %g_hit_si, label %gen_next
 
@@ -8224,7 +8250,7 @@ gb_anext:
   br i1 %gbk_m, label %gb_aloop, label %gen_cont
 
 g_sh_std:
-  %gs_ok = call i32 @pbrt_shape_intersect_p(ptr %gshp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %gs_ok = call i32 @masked_shape_hit(ptr %gshp, i32 %gtid, ptr %textures_g, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null)
   br label %g_chk
 
 g_chk_cv:

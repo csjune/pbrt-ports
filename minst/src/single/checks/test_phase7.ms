@@ -822,6 +822,44 @@ fn check_emitter(text: usize, exponent: i32) {
     scene.scene_free(sc)
 }
 
+// In each pair v4 rejects the near hit. Only the first ray accepts the back.
+fn check_alpha_ray(tree: usize, y: f32, expected: f32) {
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let ro = rec.Vec3f { x: -3.0, y, z: 0.0 }
+    let rd = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let hit = bvh.bvh_intersect(tree, ro, rd, 6.0, si) != 0
+    let any = bvh.bvh_intersect_p(tree, ro, rd, 6.0) != 0
+    p7_chk(bvh.bvh_intersect_p(tree, ro, rd, 3.0) == 0)
+    p7_chk(hit == (expected > 0.0))
+    p7_chk(any == (expected > 0.0))
+    if hit {
+        p7_chk(mem.load_f32(si + layout.SURFACE_INTERACTION_T) == expected)
+    }
+}
+
+fn check_alpha_shape(source: usize, ok_y: f32, no_y: f32, rear: f32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let path = mem.literal("build/p7_alpha.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(path, source)
+    let parsed = parser.parse_scene_file(path, sc) != 0
+    ffi.lml_fs_remove(path)
+    let ready = parsed && scene.scene_finalize(sc) != 0
+    p7_chk(ready)
+    if ready {
+        check_alpha_ray(sc + layout.PBRT_SCENE_BVH, ok_y, rear)
+        check_alpha_ray(sc + layout.PBRT_SCENE_BVH, no_y, 0.0)
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_alpha_quadric() {
+    p7_begin(mem.literal("phase7/quadric_alpha"))
+    check_alpha_shape(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nShape \"sphere\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1 \"float alpha\" 0.5\n"), 0.10546875, -0.1328125, 3.99442195892334)
+    check_alpha_shape(mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nShape \"cylinder\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1 \"float alpha\" 0.5\n"), -0.40625, -0.05859375, 3.9137611389160156)
+    p7_end()
+}
+
 fn test_p7_emitter() {
     p7_begin(mem.literal("phase7/emitter_extreme_area"))
     check_emitter(mem.literal("Film \"rgb\" \"integer xresolution\" 3 \"integer yresolution\" 1\nPixelFilter \"box\"\nCamera \"orthographic\" \"float screenwindow\" [-3 3 -1 1]\nIntegrator \"path\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-9.09494701772928238e-13 -9.09494701772928238e-13 2 9.09494701772928238e-13 -9.09494701772928238e-13 2 0 9.09494701772928238e-13 2]\n"), -80)
@@ -1847,6 +1885,7 @@ pub fn test_phase7_all() {
     test_p7_mis_order()
     test_p7_balance()
     test_p7_ply_edges()
+    test_p7_alpha_quadric()
     test_p7_emitter()
     test_p7_hidden()
     test_p7_gbuffer()

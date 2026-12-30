@@ -1610,6 +1610,76 @@ done:
   ret void
 }
 
+@n_qa = private unnamed_addr constant [21 x i8] c"phase7/quadric_alpha\00"
+@p_qa = private unnamed_addr constant [20 x i8] c"build/p7_alpha.pbrt\00"
+@s_qa_sphere = private unnamed_addr constant [152 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AShape \22sphere\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1 \22float alpha\22 0.5\0A\00"
+@s_qa_cylinder = private unnamed_addr constant [154 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AShape \22cylinder\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1 \22float alpha\22 0.5\0A\00"
+
+declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+
+; In each pair v4 rejects the near hit. Only the first ray accepts the back.
+define internal void @check_alpha_ray(ptr %tree, float %y, float %expected) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %ro = insertvalue %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, float %y, 1
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %h = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 6.0, ptr %si)
+  %p = call i32 @pbrt_bvh_intersect_p(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 6.0)
+  %short = call i32 @pbrt_bvh_intersect_p(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 3.0)
+  %no_front = icmp eq i32 %short, 0
+  call void @p7_chk(i1 %no_front)
+  %got = icmp ne i32 %h, 0
+  %any = icmp ne i32 %p, 0
+  %want = fcmp ogt float %expected, 0.0
+  %correct = icmp eq i1 %want, %got
+  %agrees = icmp eq i1 %want, %any
+  call void @p7_chk(i1 %correct)
+  call void @p7_chk(i1 %agrees)
+  br i1 %got, label %distance, label %done
+distance:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp, align 4
+  %close = fcmp oeq float %t, %expected
+  call void @p7_chk(i1 %close)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @check_alpha_shape(ptr %source, float %ok_y, float %no_y, float %rear) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %saved = call i32 @test_write_scene(ptr @p_qa, ptr %source)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_qa, ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_qa)
+  %ok = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %build, label %done
+build:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %built, 0
+  call void @p7_chk(i1 %ready)
+  br i1 %ready, label %check, label %done
+check:
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  call void @check_alpha_ray(ptr %tree, float %ok_y, float %rear)
+  call void @check_alpha_ray(ptr %tree, float %no_y, float 0.0)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_alpha_quadric() nounwind {
+entry:
+  call void @p7_begin(ptr @n_qa)
+  call void @check_alpha_shape(ptr @s_qa_sphere, float 0.10546875, float -0.1328125, float f0x407FA49C)
+  call void @check_alpha_shape(ptr @s_qa_cylinder, float -0.40625, float -0.05859375, float f0x407A7B10)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_emitter() nounwind {
 entry:
   call void @p7_begin(ptr @n_emitter)
@@ -3185,6 +3255,7 @@ entry:
   call void @test_p7_balance()
   call void @test_p7_motion()
   call void @test_p7_ply_edges()
+  call void @test_p7_alpha_quadric()
   call void @test_p7_emitter()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()

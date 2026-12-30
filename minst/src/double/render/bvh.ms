@@ -10,6 +10,7 @@ use render.curves
 use render.intersection
 use render.order
 use render.materials
+use render.ray_interaction
 use render.shapes
 use render.shapes_ext
 use runtime.args_log
@@ -4430,31 +4431,14 @@ fn tri8_test_any(blk: usize, bi: i32, alpha: bool, vm8: u8, kx: i64, ky: i64, kz
     return tri8_query(blk, bi, alpha, mask, pack, bvh, 0, cv + layout.CURVE_RAY_PREP_ORIGIN, cv + layout.CURVE_RAY_PREP_RAY_DIRECTION, limit)
 }
 
+// v4 HashFloat hashes the seven native components, including signed zeros.
 fn alpha_hash_u(ro: rec.Vec3f, rd: rec.Vec3f, t: f64) -> f64 {
-    let ox: f64 = ro.x + 0.0
-    let oy: f64 = ro.y + 0.0
-    let oz: f64 = ro.z + 0.0
-    let dx: f64 = rd.x + 0.0
-    let dy: f64 = rd.y + 0.0
-    let dz: f64 = rd.z + 0.0
-    let tc: f64 = t + 0.0
-    let z0: i64 = mem.f64_bits(ox) as i64
-    let z1: i64 = mem.f64_bits(oy) as i64
-    let z2: i64 = mem.f64_bits(oz) as i64
-    let z3: i64 = mem.f64_bits(dx) as i64
-    let z4: i64 = mem.f64_bits(dy) as i64
-    let z5: i64 = mem.f64_bits(dz) as i64
-    let z6: i64 = mem.f64_bits(tc) as i64
-    let w0: i64 = z0 ^ ((z1 ^ (z1 as u64 >> 30 as u64) as i64) * -4658895280553007687)
-    let w1: i64 = z2 ^ ((z3 ^ (z3 as u64 >> 27 as u64) as i64) * -7723592293110705685)
-    let w2: i64 = z4 ^ ((z5 ^ (z5 as u64 >> 31 as u64) as i64) * -7046029254386353131)
-    let h0: i64 = w0 + -7046029254386353131
-    let h1: i64 = ((h0 ^ (h0 as u64 >> 30 as u64) as i64) * -4658895280553007687) ^ w1
-    let h2: i64 = ((h1 ^ (h1 as u64 >> 27 as u64) as i64) * -7723592293110705685) ^ w2
-    let h3: i64 = ((h2 ^ (h2 as u64 >> 30 as u64) as i64) * -4658895280553007687) ^ z6
-    let h3c: i64 = (h3 ^ (h3 as u64 >> 27 as u64) as i64) * -7723592293110705685
-    let h53: i64 = ((h3c ^ (h3c as u64 >> 31 as u64) as i64) as u64 >> 11 as u64) as i64
-    return h53 as u64 as f64 * 1.1102230246251565e-16
+    let key = mem.stack(56, 8)
+    codec.write_vec3f(key, ro)
+    codec.write_vec3f(key + layout.VEC3F_SIZE, rd)
+    mem.store_f64(key + 2 * layout.VEC3F_SIZE, t)
+    let hash = ffi.lml_murmur_hash64a(key, 56, 0)
+    return hash as u32 as f64 * 2.3283064365386963e-10 as f64
 }
 
 // Load Vec3f from flat float* array at vertex index idx
@@ -4961,6 +4945,45 @@ fn eval_blp_alpha(hbp: usize, shapes_2: usize, textures: usize, ro: rec.Vec3f, r
     return !(u_h > a)
 }
 
+// A rejected candidate must leave the previous closest hit untouched.
+// The far side uses the offset origin and its own ray parameter for the hash.
+fn masked_shape_hit(shape: usize, id: i32, textures: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f64, out: usize) -> i32 {
+    let flags = mem.load_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT)
+    let tid = (flags as u32 >> 1 as u32) as i32 - 1
+    if tid < 0 || textures == 0 {
+        if out == 0 {
+            return shapes.shape_intersect_p(shape, ro, rd, limit)
+        }
+        return shapes.shape_intersect(shape, id, ro, rd, limit, out)
+    }
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    var origin = ro
+    var prior: f64 = 0.0
+    var first = true
+    while shapes.shape_intersect(shape, id, origin, rd, limit - prior, si) != 0 {
+        let pos = codec.read_vec3f(si + layout.SURFACE_INTERACTION_P)
+        let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+        let uv = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        let t = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
+        let a = materials.eval_texture_float_full(textures, tid, 1.0, pos, 0, uv, n)
+        if a >= 1.0 || (a > 0.0 && alpha_hash_u(origin, rd, t) <= a) {
+            if out != 0 {
+                mem.store_f64(si + layout.SURFACE_INTERACTION_T, prior + t)
+                mem.copy(out, si, layout.SURFACE_INTERACTION_SIZE)
+            }
+            return 1
+        }
+        if !first {
+            break
+        }
+        let error_v = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
+        origin = ray_interaction.offset_ray_origin(pos, error_v, n, rd)
+        prior = t
+        first = false
+    }
+    return 0
+}
+
 fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t: usize = mem.stack(8, 8)
@@ -5202,7 +5225,7 @@ fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_s
                     visit_g_sh_std = true
                 }
                 if visit_g_sh_std {
-                    let gs_ok: i32 = shapes.shape_intersect(gshp, gtid, ro, rd, gtm, out_si)
+                    let gs_ok: i32 = masked_shape_hit(gshp, gtid, textures_g, ro, rd, gtm, out_si)
                     if gs_ok != 0 {
                         visit_g_hit_si = true
                     }
@@ -5426,7 +5449,7 @@ fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tma
                     visit_g_sh_std = true
                 }
                 if visit_g_sh_std {
-                    let gs_ok: i32 = shapes.shape_intersect_p(gshp, ro, rd, tmax)
+                    let gs_ok: i32 = masked_shape_hit(gshp, gtid, textures_g, ro, rd, tmax, 0)
                     gok = gs_ok
                     visit_g_chk = true
                 }

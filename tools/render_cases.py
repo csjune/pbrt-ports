@@ -1156,10 +1156,10 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "density"'''
             yield Case(f'mix/amount/{mode}/{label}', mix_scene(choice), (0,), flags, (96, 64),
                        True, (1 - amount, amount, 0))
 
-    # The mask covers many repeats per pixel. Its coarsest mip texel is
-    # exactly one half. A zero footprint instead sees individual checks.
+    # The mask covers many repeats per pixel. Its coarsest mip texel
+    # rounds to byte 128. A zero footprint instead sees individual checks.
     rows = b''.join(b'\0' + bytes(255 * ((x + y) & 1) for x in range(8)) for y in range(8))
-    files = (('mask.png', png(8, 8, 1, rows)),)
+    files = (('mask.png', png(8, 8, 1, rows)), ('solid.png', png(1, 1, 1, b'\0\x80')))
     for mode in ('path', 'volpath'):
         def masked(spec):
             text = mix_scene(f'''Texture "mask" "float" {spec}
@@ -1167,12 +1167,12 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "mask"''')
             return text.replace('Integrator "path"', f'Integrator "{mode}"')
 
         mask = ('"imagemap" "string filename" "mask.png" "string encoding" "linear" '
-                '"float uscale" 4096 "float vscale" 4096')
-        yield Case(f'mix/filtered/{mode}', masked(mask + ' "string filter" "trilinear"'),
+                '"string filter" "trilinear" "float uscale" 4096 "float vscale" 4096')
+        yield Case(f'mix/filtered/{mode}', masked(mask),
                    flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'),
                    size=(96, 64), replay=True, files=files,
-                   control=masked('"constant" "float value" 0.5'),
-                   contrast=masked(mask + ' "string filter" "point"'))
+                   control=masked(mask.replace('mask.png', 'solid.png')),
+                   contrast=masked(mask.replace('4096', '1')))
 
 
 def scalar_textures(fp64):

@@ -173,10 +173,10 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'"float edgelength" {scale}', c.text)
                     self.assertEqual(c.contrast, c.control.replace('"float edgelength" 1', '"float edgelength" 2'))
                 elif c.name.startswith('mix/filtered/'):
-                    self.assertEqual(set(dict(c.files)), {'mask.png'})
+                    self.assertEqual(set(dict(c.files)), {'mask.png', 'solid.png'})
                     self.assertIn(f'Integrator "{c.name.split("/")[-1]}"', c.text)
-                    self.assertIn('"constant" "float value" 0.5', c.control)
-                    self.assertEqual(c.text.replace('"trilinear"', '"point"'), c.contrast)
+                    self.assertEqual(c.text.replace('mask.png', 'solid.png'), c.control)
+                    self.assertEqual(c.text.replace('4096', '1'), c.contrast)
                 elif c.contrast:
                     self.assertTrue(c.name.startswith('texel/'))
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)

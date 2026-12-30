@@ -738,6 +738,30 @@ fn test_sw_normalization() {
     c_end()
 }
 
+// The predecessor of one rounds up to one at the interval midpoint.
+// A hit exactly at tMax is excluded. Scale dpdv before dividing by r.
+fn test_disk_interval() {
+    c_begin(mem.literal("core/disk_interval"))
+    let disk = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    codec.write_pbrt_shape(disk, rec.zero_pbrt_shape())
+    mem.store_i32(disk + layout.PBRT_SHAPE_KIND, 1)
+    linalg_shims.xform_identity(disk + layout.PBRT_SHAPE_RENDER_FROM_OBJECT)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P0, 1.5)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P1, 1.0)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P3, 6.283185307179586)
+    let ro = linalg_shims.vec3_make(0.1875, 0.25, 0.0)
+    let rd = linalg_shims.vec3_make(0.0, 0.0, mem.f64_from_bits(0x3fefffffffffffff))
+    c_check(shapes.shape_intersect_p(disk, ro, rd, 1.0) == 0)
+    let hit = shapes.shape_intersect(disk, 0, ro, rd, 2.0, si)
+    c_check(hit != 0)
+    if hit != 0 {
+        c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_T) == 1.0)
+        c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_DPDV) == -0.9)
+    }
+    c_end()
+}
+
 // CPU TabulatedBSSRDF with sigma_a = .46875 and sigma_s = .78125. The two
 // stencils round differently and a vector dot for ni changes the final bit.
 fn test_bssrdf_oblique_exit() {
@@ -4100,6 +4124,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_disk_interval()
     test_bssrdf_oblique_exit()
     test_bssrdf_probe_limit()
     test_bssrdf_reservoir()

@@ -1234,19 +1234,22 @@ fn disk_basic_intersect(shape: usize, ro_w: rec.Vec3f, rd_w: rec.Vec3f, tmax: f3
     let ht: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P1)
     let irad: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P2)
     let phimax: f32 = mem.load_f32(shape + layout.PBRT_SHAPE_P3)
-    let oi: rec.Vec3f = mat4_apply_point_affine(mi, ro_w)
-    let di: rec.Vec3f = mat4_apply_vec_affine(mi, rd_w)
-    let diz: f32 = di.z
+    // Disk::BasicIntersect uses the midpoints of transformed intervals.
+    let rowz = codec.read_f32x4(mi + 32)
+    let oiz = qi_mid(qi_transform(rowz, ro_w, true))
+    let diz = qi_mid(qi_transform(rowz, rd_w, false))
     if !(diz < 0.0 as f32 || diz > 0.0 as f32) {
         return 0
     }
-    let t: f32 = (ht - oi.z) / diz
+    let t: f32 = (ht - oiz) / diz
     let le0: bool = !(t > 0.0 as f32)
-    if le0 || !(t <= tmax) {
+    if le0 || !(t < tmax) {
         return 0
     }
-    let px: f32 = oi.x + (t * di.x)
-    let py: f32 = oi.y + (t * di.y)
+    let rowx = codec.read_f32x4(mi)
+    let rowy = codec.read_f32x4(mi + 16)
+    let px = qi_mid(qi_transform(rowx, ro_w, true)) + t * qi_mid(qi_transform(rowx, rd_w, false))
+    let py = qi_mid(qi_transform(rowy, ro_w, true)) + t * qi_mid(qi_transform(rowy, rd_w, false))
     let px2: f32 = px * px
     let d2: f32 = px2 + (py * py)
     let r2: f32 = rad * rad
@@ -1618,11 +1621,8 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
                 linalg_shims.vec3_make(0.0 as f32, pm_k * rad_k, 0.0 as f32)
             }
             let sc_k0: f32 = ir_k - rad_k
-            let sc_k: f32 = if rh_pos { sc_k0 / r_hit } else { 0.0 as f32 }
-            let dvx_k0: f32 = px_k * sc_k
-            let dvy_k0: f32 = py_k * sc_k
-            let dvx_k: f32 = if rh_pos { dvx_k0 } else { sc_k0 }
-            let dvy_k: f32 = if rh_pos { dvy_k0 } else { 0.0 as f32 }
+            let dvx_k = if rh_pos { (px_k * sc_k0) / r_hit } else { sc_k0 }
+            let dvy_k = if rh_pos { (py_k * sc_k0) / r_hit } else { 0.0 as f32 }
             let dpdv_k: rec.Vec3f = linalg_shims.vec3_make(dvx_k, dvy_k, 0.0 as f32)
             let n_k: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
             let pe_k: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)

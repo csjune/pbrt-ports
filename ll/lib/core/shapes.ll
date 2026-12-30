@@ -1818,24 +1818,35 @@ entry:
   %irad = load float, ptr %p2p, align 4
   %phimax = load float, ptr %p3p, align 4
 
-  %oi = call %struct.Vec3f @mat4_apply_point_affine(ptr %mi, %struct.Vec3f %ro_w)
-  %di = call %struct.Vec3f @mat4_apply_vec_affine(ptr %mi, %struct.Vec3f %rd_w)
-  %diz = extractvalue %struct.Vec3f %di, 2
+  ; Disk::BasicIntersect uses the midpoints of transformed intervals.
+  %rowpz = getelementptr <4 x float>, ptr %mi, i64 2
+  %rowz = load <4 x float>, ptr %rowpz, align 4
+  %oz_iv = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %ro_w, i1 true)
+  %dz_iv = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %rd_w, i1 false)
+  %oiz = call float @qi_mid(%struct.Interval %oz_iv)
+  %diz = call float @qi_mid(%struct.Interval %dz_iv)
   %par = fcmp ueq float %diz, 0.0
   br i1 %par, label %miss, label %eval
 eval:
-  %oiz = extractvalue %struct.Vec3f %oi, 2
   %dz = fsub float %ht, %oiz
   %t = fdiv float %dz, %diz
   %le0 = fcmp ule float %t, 0.0
-  %gtmax = fcmp ugt float %t, %tmax
+  %gtmax = fcmp uge float %t, %tmax
   %oob = or i1 %le0, %gtmax
   br i1 %oob, label %miss, label %chk_r
 chk_r:
-  %oix = extractvalue %struct.Vec3f %oi, 0
-  %oiy = extractvalue %struct.Vec3f %oi, 1
-  %dix = extractvalue %struct.Vec3f %di, 0
-  %diy = extractvalue %struct.Vec3f %di, 1
+  %rowpx = getelementptr <4 x float>, ptr %mi, i64 0
+  %rowx = load <4 x float>, ptr %rowpx, align 4
+  %ox_iv = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %ro_w, i1 true)
+  %dx_iv = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %rd_w, i1 false)
+  %oix = call float @qi_mid(%struct.Interval %ox_iv)
+  %dix = call float @qi_mid(%struct.Interval %dx_iv)
+  %rowpy = getelementptr <4 x float>, ptr %mi, i64 1
+  %rowy = load <4 x float>, ptr %rowpy, align 4
+  %oy_iv = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %ro_w, i1 true)
+  %dy_iv = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %rd_w, i1 false)
+  %oiy = call float @qi_mid(%struct.Interval %oy_iv)
+  %diy = call float @qi_mid(%struct.Interval %dy_iv)
   %px.mul = fmul float %t, %dix
   %px = fadd float %oix, %px.mul
   %py.mul = fmul float %t, %diy
@@ -2307,9 +2318,10 @@ fill_dsk:
   %dpdu_k = call %struct.Vec3f @pbrt_vec3_make(float %dux_k, float %duy_k, float 0.0)
   %sc_k0 = fsub float %ir_k, %rad_k
   %safe_r_hit = select i1 %rh_pos, float %r_hit, float 1.0
-  %sc_k = fdiv float %sc_k0, %safe_r_hit
-  %dvx_k0 = fmul float %px_k, %sc_k
-  %dvy_k0 = fmul float %py_k, %sc_k
+  %sx_k = fmul float %px_k, %sc_k0
+  %sy_k = fmul float %py_k, %sc_k0
+  %dvx_k0 = fdiv float %sx_k, %safe_r_hit
+  %dvy_k0 = fdiv float %sy_k, %safe_r_hit
   %dvx_k = select i1 %rh_pos, float %dvx_k0, float %sc_k0
   %dvy_k = select i1 %rh_pos, float %dvy_k0, float 0.0
   %dpdv_k = call %struct.Vec3f @pbrt_vec3_make(float %dvx_k, float %dvy_k, float 0.0)

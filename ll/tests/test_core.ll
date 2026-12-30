@@ -1201,6 +1201,52 @@ entry:
   ret void
 }
 
+declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+@c_disk_name = private unnamed_addr constant [19 x i8] c"core/disk_interval\00"
+
+; The predecessor of one rounds up to one at the interval midpoint.
+; A hit exactly at tMax is excluded. Scale dpdv before dividing by r.
+define internal void @test_disk_interval() nounwind {
+entry:
+  %disk = alloca %struct.PbrtShape, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  call void @c_begin(ptr @c_disk_name)
+  store %struct.PbrtShape zeroinitializer, ptr %disk
+  store i32 1, ptr %disk
+  %xf = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  %radius = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 2
+  %height = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 3
+  %phi = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 5
+  store float 1.5, ptr %radius
+  store float 1.0, ptr %height
+  store float f0x40C90FDB, ptr %phi
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.1875, float 0.25, float 0.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float f0x3F7FFFFF)
+  %endpoint = call i32 @pbrt_shape_intersect_p(ptr %disk, %struct.Vec3f %ro, %struct.Vec3f %rd, float 1.0)
+  %excluded = icmp eq i32 %endpoint, 0
+  call void @c_check(i1 %excluded)
+  %hit = call i32 @pbrt_shape_intersect(ptr %disk, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float 2.0, ptr %si)
+  %ok = icmp ne i32 %hit, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %check, label %end
+check:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp
+  %mid = fcmp oeq float %t, 1.0
+  call void @c_check(i1 %mid)
+  %vp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6, i32 0
+  %vx = load float, ptr %vp
+  %expected = fdiv float -9.0, 10.0
+  %slope = fcmp oeq float %vx, %expected
+  call void @c_check(i1 %slope)
+  br label %end
+end:
+  call void @c_end()
+  ret void
+}
+
 declare ptr @pbrt_bssrdf_table_get_or_create(float, float)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare <4 x float> @pbrt_tabulated_bssrdf_eval_sp(ptr, <4 x float>, <4 x float>, %struct.Frame, %struct.Vec3f, %struct.Vec3f, ptr)
@@ -6254,6 +6300,7 @@ entry:
   call void @test_reg_deep_bvh()
   call void @test_sw_tangent()
   call void @test_sw_normalization()
+  call void @test_disk_interval()
   call void @test_bssrdf_oblique_exit()
   call void @test_bssrdf_probe_limit()
   call void @test_bssrdf_reservoir()

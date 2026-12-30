@@ -6,8 +6,8 @@
 declare float @lml_fclamp(float, float, float) memory(none)
 declare float @lml_diff_of_products_compensated(float, float, float, float) memory(none)
 declare float @lml_sum_of_products_compensated(float, float, float, float) memory(none)
-declare float @lml_safe_asinf(float) memory(none)
-declare float @lml_safe_acosf(float) memory(none)
+declare float @pbrt_cpu_safe_asinf(float) memory(none)
+declare float @pbrt_cpu_safe_acosf(float) memory(none)
 declare i32 @lml_quadratic_compensated(float, float, float, ptr captures(none), ptr captures(none))
 declare i32 @lml_find_interval_f32(i32, ptr captures(none), float) memory(read)
 
@@ -106,12 +106,12 @@ define dso_local float @pbrt_clampf(float %v, float %lo, float %hi) nounwind mem
 }
 
 define dso_local float @pbrt_safe_asinf(float %x) nounwind memory(none) alwaysinline {
-  %r = call float @lml_safe_asinf(float %x)
+  %r = call float @pbrt_cpu_safe_asinf(float %x)
   ret float %r
 }
 
 define dso_local float @pbrt_safe_acosf(float %x) nounwind memory(none) alwaysinline {
-  %r = call float @lml_safe_acosf(float %x)
+  %r = call float @pbrt_cpu_safe_acosf(float %x)
   ret float %r
 }
 

@@ -33,6 +33,7 @@ declare i32 @lml_str_len(ptr captures(none)) nounwind memory(read)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare i1 @llvm.expect.i1(i1, i1)
 declare i32 @lml_parse_f32(ptr, ptr, ptr)
+declare i32 @pbrt_parse_number_f32(ptr, i64, i1, ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare i32 @lml_parse_f64_slice(ptr, i64, ptr, ptr)
 declare i32 @lml_parse_i64_slice(ptr, i64, ptr, ptr)
@@ -765,8 +766,35 @@ entry:
   ret void
 }
 
-; Single-pass Clinger fast ASCII float parser (bit-exact IEEE-754 double -> float for <= 15 sig digits & |exp| <= 22;
-; falls back to lml_parse_f64_slice outside that range or for inf/nan/malformed tokens).
+; Keep existing acceptance of non-decimal spellings while rounding every
+; decimal token (both scalar and array forms) at the renderer precision.
+define internal i32 @parse_scene_number(ptr %s, ptr %end, ptr %out) nounwind {
+entry:
+  %n = call i32 @lml_str_len(ptr %s)
+  %len = zext i32 %n to i64
+  %parsed = call i32 @pbrt_parse_number_f32(ptr %s, i64 %len, i1 false, ptr %out)
+  %ok = icmp ne i32 %parsed, 0
+  br i1 %ok, label %success, label %other
+
+success:
+  %need_end = icmp ne ptr %end, null
+  br i1 %need_end, label %save_end, label %done
+
+save_end:
+  %last = getelementptr i8, ptr %s, i64 %len
+  store ptr %last, ptr %end, align 8
+  br label %done
+
+done:
+  ret i32 1
+
+other:
+  %legacy = call i32 @lml_parse_f32(ptr %s, ptr %end, ptr %out)
+  ret i32 %legacy
+}
+
+; Single-pass Clinger path for up to 15 significant digits and |exp| <= 22.
+; Revisit potential binary32 midpoints to prevent double rounding.
 ; Returns { new_pos, float_val, ok (1=parsed full token, 0=invalid) }.
 define internal { i64, float, i32 } @lex_parse_f32_fast(ptr captures(none) %buf, i64 %len, i64 %p0, ptr captures(none) %dv_a, ptr captures(none) %end_p) nounwind alwaysinline {
 entry:
@@ -948,7 +976,7 @@ convert:
 
 ret_zero_signed:
   %fz = select i1 %is_neg, float -0.0, float 0.0
-  %rz0 = insertvalue { i64, float, i32 } undef, i64 %p_fin, 0
+  %rz0 = insertvalue { i64, float, i32 } poison, i64 %p_fin, 0
   %rz1 = insertvalue { i64, float, i32 } %rz0, float %fz, 1
   %rz2 = insertvalue { i64, float, i32 } %rz1, i32 1, 2
   ret { i64, float, i32 } %rz2
@@ -981,10 +1009,16 @@ cl_div:
   br label %cl_fin
 cl_fin:
   %dv0 = phi double [ %dv_p, %cl_mul ], [ %dv_n, %cl_div ]
+  %dv_bits = bitcast double %dv0 to i64
+  %dv_low = and i64 %dv_bits, 536870911
+  %midpoint = icmp eq i64 %dv_low, 268435456
+  br i1 %midpoint, label %fb_parse, label %cl_return
+
+cl_return:
   %dv_neg = fneg double %dv0
   %dv_s = select i1 %is_neg, double %dv_neg, double %dv0
   %fv_c = fptrunc double %dv_s to float
-  %rc0 = insertvalue { i64, float, i32 } undef, i64 %p_fin, 0
+  %rc0 = insertvalue { i64, float, i32 } poison, i64 %p_fin, 0
   %rc1 = insertvalue { i64, float, i32 } %rc0, float %fv_c, 1
   %rc2 = insertvalue { i64, float, i32 } %rc1, i32 1, 2
   ret { i64, float, i32 } %rc2
@@ -1006,9 +1040,21 @@ fb_scan_step:
   br label %fb_scan_loop
 
 fb_parse:
-  %p_fb = phi i64 [ %pe0, %exp_sign ], [ %p_fin, %chk_clinger ], [ %ps, %fb_scan_loop ], [ %ps, %fb_scan_chk ]
+  %p_fb = phi i64 [ %pe0, %exp_sign ], [ %p_fin, %chk_clinger ], [ %p_fin, %cl_fin ], [ %ps, %fb_scan_loop ], [ %ps, %fb_scan_chk ]
   %ft_ptr = getelementptr inbounds i8, ptr %buf, i64 %p0
   %ft_len = sub nsw i64 %p_fb, %p0
+  %exact = call i32 @pbrt_parse_number_f32(ptr %ft_ptr, i64 %ft_len, i1 false, ptr %dv_a)
+  %exact_ok = icmp ne i32 %exact, 0
+  br i1 %exact_ok, label %fb_exact, label %fb_other
+
+fb_exact:
+  %value = load float, ptr %dv_a, align 4
+  %ex0 = insertvalue { i64, float, i32 } poison, i64 %p_fb, 0
+  %ex1 = insertvalue { i64, float, i32 } %ex0, float %value, 1
+  %ex2 = insertvalue { i64, float, i32 } %ex1, i32 1, 2
+  ret { i64, float, i32 } %ex2
+
+fb_other:
   %ft_end = getelementptr inbounds i8, ptr %buf, i64 %p_fb
   store double 0.0, ptr %dv_a, align 8
   store ptr null, ptr %end_p, align 8
@@ -1022,12 +1068,12 @@ fb_chk_end:
 fb_ok:
   %fdv = load double, ptr %dv_a, align 8
   %ffv = fptrunc double %fdv to float
-  %rf0 = insertvalue { i64, float, i32 } undef, i64 %p_fb, 0
+  %rf0 = insertvalue { i64, float, i32 } poison, i64 %p_fb, 0
   %rf1 = insertvalue { i64, float, i32 } %rf0, float %ffv, 1
   %rf2 = insertvalue { i64, float, i32 } %rf1, i32 1, 2
   ret { i64, float, i32 } %rf2
 fb_fail:
-  %rb0 = insertvalue { i64, float, i32 } undef, i64 %p_fb, 0
+  %rb0 = insertvalue { i64, float, i32 } poison, i64 %p_fb, 0
   %rb1 = insertvalue { i64, float, i32 } %rb0, float 0.0, 1
   %rb2 = insertvalue { i64, float, i32 } %rb1, i32 0, 2
   ret { i64, float, i32 } %rb2
@@ -1230,7 +1276,7 @@ ret_zero:
 slow:
   %k = call i32 @pbrt_lex_peek(ptr %lex)
   %s = call ptr @pbrt_lex_str(ptr %lex)
-  %ok = call i32 @lml_parse_f32(ptr %s, ptr null, ptr %val)
+  %ok = call i32 @parse_scene_number(ptr %s, ptr null, ptr %val)
   call void @pbrt_lex_consume(ptr %lex)
   %v = load float, ptr %val, align 4
   ret float %v
@@ -1910,7 +1956,7 @@ ai_flt_chk:
 ai_flt:
   store float 0.0, ptr %fv_a, align 4
   store ptr null, ptr %end_p, align 8
-  %okf = call i32 @lml_parse_f32(ptr %as, ptr %end_p, ptr %fv_a)
+  %okf = call i32 @parse_scene_number(ptr %as, ptr %end_p, ptr %fv_a)
   %bf_ok = icmp ne i32 %okf, 0
   br i1 %bf_ok, label %ai_flt_end, label %ai_next
 ai_flt_end:
@@ -2004,7 +2050,7 @@ sv_do_f_chk:
 sv_do_f:
   store float 0.0, ptr %fv_a, align 4
   store ptr null, ptr %end_p, align 8
-  %sokf = call i32 @lml_parse_f32(ptr %ss, ptr %end_p, ptr %fv_a)
+  %sokf = call i32 @parse_scene_number(ptr %ss, ptr %end_p, ptr %fv_a)
   %sb_f = icmp ne i32 %sokf, 0
   br i1 %sb_f, label %sv_do_f_end, label %sv_eat
 sv_do_f_end:

@@ -129,7 +129,7 @@ declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
-declare float @lml_cosf(float) nounwind memory(none)
+declare float @pbrt_cpu_cosf(float) nounwind memory(none)
 declare float @lml_next_float_down(float) nounwind memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
@@ -3099,7 +3099,7 @@ do_rot:
   %w1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %vp, float %sr)
   %w_raw = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %w0, %struct.Vec3f %w1)
   %w_fin = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w_raw)
-  %co0 = call float @lml_cosf(float %to)
+  %co0 = call float @pbrt_cpu_cosf(float %to)
   %co = call float @pbrt_clampf(float %co0, float -1.0, float 1.0)
   %r0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %w_fin, 0
   %r1 = insertvalue %struct.DirectionCone %r0, float %co, 1
@@ -3200,7 +3200,7 @@ eval:
   %m0 = fmul float f0x40C90FDB, %omco ; 2*pi*(1 - cosTheta_o)
   %tw2 = fmul float 2.0, %tw
   %ang = fsub float %to, %tw2
-  %c_ang = call float @lml_cosf(float %ang)
+  %c_ang = call float @pbrt_cpu_cosf(float %ang)
   %t1a = fmul float %tw2, %so
   %t1b = fsub float %t1a, %c_ang
   %to2 = fmul float 2.0, %to
@@ -3566,7 +3566,7 @@ k_spot:
   %t_fal = call float @pbrt_safe_acosf(float %cfal)
   %dt_s0 = fsub float %t_tot, %t_fal
   %dt_s = call float @fmax_z(float %dt_s0, float 0.0)
-  %ce_s0 = call float @lml_cosf(float %dt_s)
+  %ce_s0 = call float @pbrt_cpu_cosf(float %dt_s)
   %at_one = fcmp oeq float %ce_s0, 1.0
   %falloff = fcmp one float %ctot, %cfal
   %ce_ge1 = and i1 %at_one, %falloff

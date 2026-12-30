@@ -135,9 +135,8 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
     let ltmax_a: usize = mem.stack(8, 8)
     let light_n: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let light_err: usize = mem.stack(layout.VEC3F_SIZE, 8)
-    let rt_tr_a: usize = mem.stack(8, 8)
-    let rt_rl_a: usize = mem.stack(8, 8)
-    let rt_ru_a: usize = mem.stack(8, 8)
+    let rt_tr_a: usize = mem.stack(32, 32)
+    let rt_ru_a: usize = mem.stack(32, 32)
     let s_si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
@@ -382,24 +381,14 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                 var visit_rt_gen_init: bool = false
                 let rt_tmax0: f64 = spec4_max(T_ray)
                 if rt_tmax0 > 0.0 {
-                    let rt_rl_avg: f64 = spectrum.spec_avg(rl_t)
-                    let rt_ru_avg: f64 = spectrum.spec_avg(ru_t)
-                    let rt_rl_n: f64 = rt_rl_avg / rt_tmax0
-                    let rt_ru_n: f64 = rt_ru_avg / rt_tmax0
-                    let rt_ach: i32 = media.medium_nvdb_ratio_track_achrom(med_ptr, lro, lrd_unit, seg_tmax_n, tile_acc_d, rng, 1.0, rt_rl_n, rt_ru_n, rt_tr_a, rt_rl_a, rt_ru_a)
+                    let rt_ach: i32 = media.medium_nvdb_ratio_track(med_ptr, lro, lrd_unit, seg_tmax_n, tile_acc_d, rng, T_ray, rl_t, ru_t, rt_tr_a, rt_ru_a)
                     if rt_ach != 0 {
-                        let rt_sc_tr: f64 = mem.load_f64(rt_tr_a)
-                        if !(rt_sc_tr > 0.0) {
+                        let Tr_ach = codec.read_f64x4(rt_tr_a)
+                        if spectrum.spec_is_black(Tr_ach) != 0 {
                             exit_tr_loop = 1
                             break
                         }
-                        let rt_vtr: rec.F64x4 = splat4(rt_sc_tr)
-                        let Tr_ach: rec.F64x4 = vec.fmul_f64x4(T_ray, rt_vtr)
-                        let rt_ru_raw: f64 = mem.load_f64(rt_ru_a)
-                        let rt_has_ru: bool = rt_ru_n > 0.0
-                        let rt_sc_ru: f64 = if rt_has_ru { rt_ru_raw / (if rt_has_ru { rt_ru_n } else { 1.0 }) } else { 0.0 }
-                        let rt_vru: rec.F64x4 = splat4(rt_sc_ru)
-                        let ru_ach: rec.F64x4 = vec.fmul_f64x4(ru_t, rt_vru)
+                        let ru_ach = codec.read_f64x4(rt_ru_a)
                         T_after_med = Tr_ach
                         rl_after_med = rl_t
                         ru_after_med = ru_ach
@@ -451,8 +440,8 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                                 exit_rt_in_loop = 0
                                 break
                             }
-                            let st_r: rec.F64x4 = media.medium_sample_sigma_t_ray(med_ptr, lro, lrd_unit, t_next, lams, tile_acc_d, mcache)
-                            let sn_r: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(seg_maj, st_r))
+                            let rt_mp = media.medium_sample_point_ray(med_ptr, lro, lrd_unit, t_next, lams, tile_acc_d, tile_acc_t, mcache)
+                            let sn_r: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(vec.fsub_f64x4(seg_maj, rt_mp.sigma_a), rt_mp.sigma_s))
                             let ea: rec.F64x4 = safe_exp_neg_dt(seg_maj, t_next - t_cur)
                             let Tm_hit: rec.F64x4 = vec.fmul_f64x4(T_maj_in, ea)
                             let pdf_rt: f64 = Tm_hit.x * maj0
@@ -692,7 +681,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let wi_ph_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let dt_t_a: usize = mem.stack(8, 8)
-    let dt_rl_a: usize = mem.stack(8, 8)
+    let dt_rl_a: usize = mem.stack(32, 32)
     let dt_g_a: usize = mem.stack(8, 8)
     let dt_L_a: usize = mem.stack(32, 32)
     let lams: rec.F64x4 = codec.read_f64x4(swl_p + layout.SAMPLED_WAVELENGTHS_LAMBDA)
@@ -785,10 +774,8 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             }
             var visit_m_sca_nee: bool = false
             codec.write_f64x4(dt_L_a, L)
-            let dt_ru_avg: f64 = spectrum.spec_avg(r_u)
-            let dt_ru_pos: bool = dt_ru_avg > 0.0
-            let dt_iru: f64 = if dt_ru_pos { 1.0 / (if dt_ru_pos { dt_ru_avg } else { 1.0 }) } else { 0.0 }
-            let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_p, ro, rd_n, tmax_m, u_maj0, -1.0, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, beta, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
+            codec.write_f64x4(dt_rl_a, r_l)
+            let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_p, ro, rd_n, tmax_m, u_maj0, -1.0, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, beta, r_u, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
             var mt_sca: f64 = 0.0
             var g_sca: f64 = 0.0
             var L_sca_in: rec.F64x4 = rec.zero_f64x4()
@@ -820,9 +807,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     depth_med_f = depth_dt
                     visit_m_sca_nee = true
                 } else {
-                    let dt_rl_sc: f64 = mem.load_f64(dt_rl_a)
-                    let dt_vrl: rec.F64x4 = splat4(dt_rl_sc)
-                    let rl_dt: rec.F64x4 = vec.fmul_f64x4(r_l, dt_vrl)
+                    let rl_dt = codec.read_f64x4(dt_rl_a)
                     let dt_ub_blk: i32 = spectrum.spec_is_black(beta)
                     let dt_uru_blk: i32 = spectrum.spec_is_black(r_u)
                     if (dt_ub_blk | dt_uru_blk) != 0 {
@@ -918,22 +903,17 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                             L_em = L_in
                         }
                         ss0 = ss_m.x
-                        let p_abs: f64 = sa_m.x / mm0
-                        let p_sca: f64 = ss0 / mm0
-                        let p_as: f64 = p_abs + p_sca
-                        let p_nul0: f64 = (1.0 - p_abs) - p_sca
-                        let p_tot: f64 = p_as + (if p_nul0 > 0.0 { p_nul0 } else { 0.0 })
-                        let um_ev: f64 = film_camera.rng_uniform_f32(rng)
-                        let um_sc: f64 = um_ev * p_tot
-                        if um_sc < p_abs {
+                        let um_ev = film_camera.rng_uniform_f32(rng)
+                        let event = media.medium_event_mode(sa_m.x, ss0, mm0, um_ev)
+                        if event == 0 {
                             exit_m_in_loop = 2
                             break
                         }
-                        if um_sc < p_as {
+                        if event == 1 {
                             exit_m_in_loop = 3
                             break
                         }
-                        let sn_m: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(ms_maj, vec.fadd_f64x4(sa_m, ss_m)))
+                        let sn_m: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(vec.fsub_f64x4(ms_maj, sa_m), ss_m))
                         let pdf_nl: f64 = Tm_ev.x * sn_m.x
                         if !(pdf_nl > 0.0) {
                             exit_m_in_loop = 2

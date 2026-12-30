@@ -55,7 +55,7 @@ declare float @llvm.sqrt.f32(float)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_clampf(float, float, float) memory(none)
-declare float @lml_sinf(float) memory(none)
+declare float @pbrt_cpu_sinf(float) memory(none)
 declare { float, float } @pbrt_fast_sincosf(float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -961,8 +961,8 @@ rib_slerp:
   %omu = fsub float 1.0, %s_hit
   %a0_s = fmul float %omu, %na
   %a1_s = fmul float %s_hit, %na
-  %s0_r = call float @lml_sinf(float %a0_s)
-  %s1_r = call float @lml_sinf(float %a1_s)
+  %s0_r = call float @pbrt_cpu_sinf(float %a0_s)
+  %s1_r = call float @pbrt_cpu_sinf(float %a1_s)
   %s0_sc = fmul float %s0_r, %inv_sa
   %s1_sc = fmul float %s1_r, %inv_sa
   %rn0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n0, float %s0_sc)

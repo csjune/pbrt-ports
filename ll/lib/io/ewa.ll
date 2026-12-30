@@ -8,7 +8,7 @@
 %struct.LmlMIPMap = type { i32, i32, i32, float, ptr }
 
 declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32) nounwind memory(read)
-declare float @lml_logf(float) nounwind memory(none)
+declare float @pbrt_cpu_logf(float) nounwind memory(none)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.floor.f32(float)
 declare float @llvm.ceil.f32(float)
@@ -270,7 +270,7 @@ lookup:
   %dt = select i1 %swap, float %tx, float %ty
   %s1 = fmul float %ds, %scale
   %t1 = fmul float %dt, %scale
-  %log = call float @lml_logf(float %radius)
+  %log = call float @pbrt_cpu_logf(float %radius)
   %log2 = fmul float %log, f0x3FB8AA3B
   %last = sub i32 %count, 1
   %offset = sitofp i32 %last to float

@@ -71,7 +71,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   i32, i32, i32, i32, i32,
   [2 x { i32, i32, float }], i32
 }
-%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f }
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
 %struct.MLTSampler = type {
   %struct.PbrtRNG, float, float, i32,
@@ -95,6 +95,9 @@ declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
 declare float @pbrt_spec_avg(<4 x float>)
 
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
+declare %struct.Ray @pbrt_camera_generate_ray_pdf(ptr, %struct.Vec2f, %struct.Vec2f, float, ptr, ptr)
+declare i32 @pbrt_realistic_lens_load_mask(ptr, float, float, float, ptr)
+declare void @pbrt_realistic_lens_release(i32)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
 
@@ -161,6 +164,11 @@ declare float @pbrt_mlt_sampler_get_1d(ptr)
 @n_p7_9 = private unnamed_addr constant [29 x i8] c"phase7/proj_gonio_portal_dof\00", align 1
 @n_p7_10 = private unnamed_addr constant [32 x i8] c"phase7/reg_path_wf_iface_shadow\00", align 1
 @n_p7_11 = private unnamed_addr constant [34 x i8] c"phase7/reg_simplepath_iface_nodbl\00", align 1
+@n_p7_masked = private unnamed_addr constant [34 x i8] c"phase7/realistic_masked_transport\00", align 1
+@p7_lens_path = private unnamed_addr constant [20 x i8] c"build/p7_masked.dat\00", align 1
+@p7_lens_text = private unnamed_addr constant [34 x i8] c"50 5 1.5 20\0A-50 2 1 20\0A0 45 0 16\0A\00", align 1
+@p7_lens_mask = private unnamed_addr constant [7 x i8] c"square\00", align 1
+@n_p7_reverse = private unnamed_addr constant [32 x i8] c"phase7/reverse_camera_densities\00", align 1
 @n_p7_bounds = private unnamed_addr constant [33 x i8] c"phase7/perspective_sample_bounds\00", align 1
 @n_p7_12 = private unnamed_addr constant [22 x i8] c"phase7/reg_ortho_bdpt\00", align 1
 @n_p7_sppm_iso = private unnamed_addr constant [24 x i8] c"phase7/sppm_iso_scaling\00", align 1
@@ -402,6 +410,109 @@ cleanup:
 ; ============================================================================
 ; Test 1: Camera We/PDF_We/SampleWi, Light SampleLe/PDF_Le, MLTSampler Unit
 ; ============================================================================
+
+@n_budget = private unnamed_addr constant [29 x i8] c"phase7/mlt_continuous_budget\00", align 1
+@n_hero = private unnamed_addr constant [34 x i8] c"phase7/terminated_spectral_splats\00", align 1
+
+declare i64 @pbrt_mlt_mutation_budget(float, i32, ptr)
+declare i64 @pbrt_mlt_chain_mutations(i64, i64, i64)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
+declare void @pbrt_spectral_splat(ptr, i64, <4 x float>, %struct.SampledWavelengths, float)
+
+define internal void @test_p7_budget() nounwind {
+entry:
+  %density = alloca float, align 4
+  call void @p7_begin(ptr @n_budget)
+  %total0 = call i64 @pbrt_mlt_mutation_budget(float 0.375, i32 1, ptr %density)
+  %valid0 = icmp eq i64 %total0, 1
+  call void @p7_chk(i1 %valid0)
+  %ratio0 = load float, ptr %density, align 4
+  %expected0 = fdiv float 1.0, 0.375
+  %ok0 = fcmp oeq float %ratio0, %expected0
+  call void @p7_chk(i1 %ok0)
+  %total1 = call i64 @pbrt_mlt_mutation_budget(float 1.875, i32 1, ptr %density)
+  %valid1 = icmp eq i64 %total1, 2
+  call void @p7_chk(i1 %valid1)
+  %ratio1 = load float, ptr %density, align 4
+  %expected1 = fdiv float 2.0, 1.875
+  %ok1 = fcmp oeq float %ratio1, %expected1
+  call void @p7_chk(i1 %ok1)
+  %total2 = call i64 @pbrt_mlt_mutation_budget(float 1.875, i32 8, ptr %density)
+  %valid2 = icmp eq i64 %total2, 15
+  call void @p7_chk(i1 %valid2)
+  %ratio2 = load float, ptr %density, align 4
+  %expected2 = fdiv float 15.0, 1.875
+  %ok2 = fcmp oeq float %ratio2, %expected2
+  call void @p7_chk(i1 %ok2)
+  %total3 = call i64 @pbrt_mlt_mutation_budget(float 0.0, i32 1, ptr %density)
+  %valid3 = icmp eq i64 %total3, 0
+  call void @p7_chk(i1 %valid3)
+  %total4 = call i64 @pbrt_mlt_mutation_budget(float f0x7F800000, i32 1, ptr %density)
+  %valid4 = icmp eq i64 %total4, 0
+  call void @p7_chk(i1 %valid4)
+  %total5 = call i64 @pbrt_mlt_mutation_budget(float f0x7FC00000, i32 1, ptr %density)
+  %valid5 = icmp eq i64 %total5, 0
+  call void @p7_chk(i1 %valid5)
+  %total6 = call i64 @pbrt_mlt_mutation_budget(float f0x5F000000, i32 1, ptr %density)
+  %valid6 = icmp eq i64 %total6, 0
+  call void @p7_chk(i1 %valid6)
+  ; The full product of chain index and total would overflow i64.
+  %count0 = call i64 @pbrt_mlt_chain_mutations(i64 9223372036854771712, i64 2147483647, i64 0)
+  %split0 = icmp eq i64 %count0, 4294967297
+  call void @p7_chk(i1 %split0)
+  %count1 = call i64 @pbrt_mlt_chain_mutations(i64 9223372036854771712, i64 2147483647, i64 1073741823)
+  %split1 = icmp eq i64 %count1, 4294967297
+  call void @p7_chk(i1 %split1)
+  %count2 = call i64 @pbrt_mlt_chain_mutations(i64 9223372036854771712, i64 2147483647, i64 2147483646)
+  %split2 = icmp eq i64 %count2, 4294967298
+  call void @p7_chk(i1 %split2)
+  %count3 = call i64 @pbrt_mlt_chain_mutations(i64 2, i64 7, i64 3)
+  %split3 = icmp eq i64 %count3, 1
+  call void @p7_chk(i1 %split3)
+  %count4 = call i64 @pbrt_mlt_chain_mutations(i64 2, i64 7, i64 4)
+  %split4 = icmp eq i64 %count4, 0
+  call void @p7_chk(i1 %split4)
+  call void @p7_end()
+  ret void
+}
+
+define internal void @test_p7_hero() nounwind {
+entry:
+  %film = alloca %struct.PbrtFilm, align 8
+  %bucket = alloca [3 x double], align 8
+  call void @p7_begin(ptr @n_hero)
+  store %struct.PbrtFilm zeroinitializer, ptr %film, align 8
+  store [3 x double] zeroinitializer, ptr %bucket, align 8
+  store i32 1, ptr %film, align 4
+  %height = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 1
+  %limit = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 7
+  %flags = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %opts = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12
+  %aux = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 13
+  store i32 1, ptr %height, align 4
+  store float 4.0, ptr %limit, align 4
+  store i32 2, ptr %flags, align 4
+  store %struct.FilmOptions { float 0.0, ptr null, i32 1, float 400.0, float 700.0 }, ptr %opts, align 8
+  store ptr %bucket, ptr %aux, align 8
+  %sw = insertvalue %struct.SampledWavelengths { <4 x float> <float 500.0, float 525.0, float 550.0, float 575.0>, <4 x float> zeroinitializer }, <4 x float> <float 0.25, float 0.0, float 0.0, float 0.0>, 1
+  %L = insertelement <4 x float> splat (float 1024.0), float 2.0, i32 0
+  call void @pbrt_spectral_sample(ptr %film, i32 0, i32 0, <4 x float> %L, %struct.SampledWavelengths %sw, float 1.0)
+  call void @pbrt_spectral_splat(ptr %film, i64 0, <4 x float> %L, %struct.SampledWavelengths %sw, float 1.0)
+  %sum = load double, ptr %bucket, align 8
+  %active = fcmp ogt double %sum, 854.0
+  call void @p7_chk(i1 %active)
+  %sp = getelementptr [3 x double], ptr %bucket, i64 0, i64 2
+  %splat = load double, ptr %sp, align 8
+  %ok = fcmp oeq double %splat, 2.0
+  call void @p7_chk(i1 %ok)
+  %big = insertelement <4 x float> %L, float 8.0, i32 0
+  call void @pbrt_spectral_splat(ptr %film, i64 0, <4 x float> %big, %struct.SampledWavelengths %sw, float 1.0)
+  %after = load double, ptr %sp, align 8
+  %clamped = fcmp oeq double %after, 6.0
+  call void @p7_chk(i1 %clamped)
+  call void @p7_end()
+  ret void
+}
 
 define internal void @test_p7_unit() nounwind {
 entry:
@@ -815,6 +926,190 @@ parse:
   ret void
 }
 
+define internal void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f %ref, float %position, float %direction, float %weight, float %pdf, float %x, float %y) nounwind {
+entry:
+  %sample = alloca %struct.BDPTCameraWiSample, align 8
+  %pos = alloca float, align 4
+  %dir = alloca float, align 4
+  %ok = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %ref, %struct.Vec2f { float 0.75, float 0.5 }, ptr %sample)
+  %got = icmp ne i32 %ok, 0
+  %expected = fcmp ogt float %weight, 0.0
+  %matches = icmp eq i1 %got, %expected
+  call void @p7_chk(i1 %matches)
+  br i1 %got, label %check, label %done
+check:
+  %s = load %struct.BDPTCameraWiSample, ptr %sample, align 8
+  %lens = extractvalue %struct.BDPTCameraWiSample %s, 4
+  %wi = extractvalue %struct.BDPTCameraWiSample %s, 1
+  %d = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi, float -1.0)
+  %we = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %lens, %struct.Vec3f %d, ptr null)
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %film, %struct.Vec3f %lens, %struct.Vec3f %d, ptr %pos, ptr %dir)
+  %pp = load float, ptr %pos, align 4
+  %pd = load float, ptr %dir, align 4
+  %sw = extractvalue %struct.BDPTCameraWiSample %s, 0
+  %sp = extractvalue %struct.BDPTCameraWiSample %s, 2
+  %sd = extractvalue %struct.BDPTCameraWiSample %s, 6
+  %ok_we = call i1 @rel_close(float %we, float %weight, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_we)
+  %ok_pp = call i1 @rel_close(float %pp, float %position, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_pp)
+  %ok_pd = call i1 @rel_close(float %pd, float %direction, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_pd)
+  %ok_sw = call i1 @rel_close(float %sw, float %weight, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_sw)
+  %ok_sp = call i1 @rel_close(float %sp, float %pdf, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_sp)
+  %ok_sd = call i1 @rel_close(float %sd, float %direction, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_sd)
+  %unique = fcmp oge float %x, 0.0
+  br i1 %unique, label %raster, label %done
+raster:
+  %rx = extractvalue %struct.BDPTCameraWiSample %s, 3, 0
+  %ry = extractvalue %struct.BDPTCameraWiSample %s, 3, 1
+  %ok_rx = call i1 @rel_close(float %rx, float %x, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_rx)
+  %ok_ry = call i1 @rel_close(float %ry, float %y, float f0x3727C5AC)
+  call void @p7_chk(i1 %ok_ry)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @test_p7_masked() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 32
+  %cam = alloca %struct.PbrtCamera, align 32
+  %film = alloca %struct.PbrtFilm, align 8
+  %filter = alloca %struct.PbrtFilter, align 8
+  %sample = alloca %struct.BDPTCameraWiSample, align 8
+  %raster = alloca %struct.Vec2f, align 8
+  %pos = alloca float, align 4
+  %dir = alloca float, align 4
+  %weight = alloca float, align 4
+  %cached = alloca float, align 4
+  call void @p7_begin(ptr @n_p7_masked)
+  %saved = call i32 @test_write_scene(ptr @p7_lens_path, ptr @p7_lens_text)
+  %written = icmp ne i32 %saved, 0
+  call void @p7_chk(i1 %written)
+  %id = call i32 @pbrt_realistic_lens_load_mask(ptr @p7_lens_path, float 16.0, float 2.0, float 35.0, ptr @p7_lens_mask)
+  %loaded = icmp sge i32 %id, 0
+  call void @p7_chk(i1 %loaded)
+  br i1 %loaded, label %init, label %done
+init:
+  store %struct.PbrtFilter { i32 0, float 0.5, float 0.5, float 0.0, float 0.0 }, ptr %filter, align 8
+  %init_film = call i32 @pbrt_film_init(ptr %film, i32 80, i32 40, i32 16, i32 8, i32 64, i32 32, float f0x7F800000, ptr %filter)
+  %ready = icmp ne i32 %init_film, 0
+  call void @p7_chk(i1 %ready)
+  call void @pbrt_xform_identity(ptr %xf)
+  %kind = add i32 %id, 3
+  call void @pbrt_camera_init(ptr %cam, i32 %kind, ptr %xf, float 45.0, i32 80, i32 40, float 0.0, float 2.0, float 0.125, float 0.625, i32 7, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %ray = call %struct.Ray @pbrt_camera_generate_ray_pdf(ptr %cam, %struct.Vec2f { float 53.0, float 13.0 }, %struct.Vec2f { float f0x3F051EB8, float f0x3F2E147B }, float 0.75, ptr %weight, ptr %cached)
+  %wt = load float, ptr %weight, align 4
+  %pd = load float, ptr %cached, align 4
+  %positive = fcmp ogt float %wt, 0.0
+  %cache_ok = fcmp ogt float %pd, 0.0
+  call void @p7_chk(i1 %positive)
+  call void @p7_chk(i1 %cache_ok)
+  %ro = extractvalue %struct.Ray %ray, 0
+  %rd = extractvalue %struct.Ray %ray, 1
+  %we = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %raster)
+  %got = load %struct.Vec2f, ptr %raster, align 8
+  %x = extractvalue %struct.Vec2f %got, 0
+  %y = extractvalue %struct.Vec2f %got, 1
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %pos, ptr %dir)
+  %p = load float, ptr %pos, align 4
+  %d = load float, ptr %dir, align 4
+  ; A normalized square stop transmits pi over one quarter of the image.
+  %okw = call i1 @rel_close(float %we, float f0x45C85B4F, float f0x38D1B717)
+  %okx = call i1 @rel_close(float %x, float 53.0, float f0x38D1B717)
+  %oky = call i1 @rel_close(float %y, float 13.0, float f0x38D1B717)
+  %okp = call i1 @rel_close(float %p, float f0x4544EF17, float f0x38D1B717)
+  %okd = call i1 @rel_close(float %d, float %pd, float f0x38D1B717)
+  call void @p7_chk(i1 %okw)
+  call void @p7_chk(i1 %okx)
+  call void @p7_chk(i1 %oky)
+  call void @p7_chk(i1 %okp)
+  call void @p7_chk(i1 %okd)
+  %reverse = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float -1.0)
+  %outside = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %rd)
+  %back = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %reverse, ptr null)
+  %off = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %outside, %struct.Vec3f %rd, ptr null)
+  %reject_back = fcmp oeq float %back, 0.0
+  %reject_off = fcmp oeq float %off, 0.0
+  call void @p7_chk(i1 %reject_back)
+  call void @p7_chk(i1 %reject_off)
+  %target = call %struct.Vec3f @pbrt_vec3_make(float f0xBDF5C28F, float f0xBDF5C28F, float 2.0)
+  %sampled = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %target, %struct.Vec2f { float 0.75, float 0.75 }, ptr %sample)
+  %valid = icmp ne i32 %sampled, 0
+  call void @p7_chk(i1 %valid)
+  br i1 %valid, label %check, label %edge
+check:
+  %s = load %struct.BDPTCameraWiSample, ptr %sample, align 8
+  %importance = extractvalue %struct.BDPTCameraWiSample %s, 0
+  %direction_pdf = extractvalue %struct.BDPTCameraWiSample %s, 6
+  %ok_i = call i1 @rel_close(float %importance, float f0x45C85B4F, float f0x38D1B717)
+  %ok_dir = fcmp ogt float %direction_pdf, 0.0
+  call void @p7_chk(i1 %ok_i)
+  call void @p7_chk(i1 %ok_dir)
+  br label %edge
+edge:
+  %blocked = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %target, %struct.Vec2f { float f0x3F59999A, float f0x3F59999A }, ptr %sample)
+  %reject = icmp eq i32 %blocked, 0
+  call void @p7_chk(i1 %reject)
+  call void @pbrt_realistic_lens_release(i32 %id)
+  call void @pbrt_film_free(ptr %film)
+  br label %done
+done:
+  call void @p7_end()
+  ret void
+}
+
+define internal void @test_p7_reverse() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 32
+  %cam = alloca %struct.PbrtCamera, align 32
+  %film = alloca %struct.PbrtFilm, align 8
+  %filter = alloca %struct.PbrtFilter, align 8
+  call void @p7_begin(ptr @n_p7_reverse)
+  call void @pbrt_xform_identity(ptr %xf)
+  store %struct.PbrtFilter { i32 0, float 0.5, float 0.5, float 0.0, float 0.0 }, ptr %filter, align 8
+  %ok0 = call i32 @pbrt_film_init(ptr %film, i32 80, i32 40, i32 0, i32 0, i32 80, i32 40, float f0x7F800000, ptr %filter)
+  %init0 = icmp ne i32 %ok0, 0
+  call void @p7_chk(i1 %init0)
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf, float 90.0, i32 80, i32 40, float 0.0, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; parallel near
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 2.0, float -0.5, float 2.0 }, float f0x3DAAAAAB, float 1.0, float f0x3DAAAAAB, float 1.0, float 60.0, float 20.0)
+  ; parallel far
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 2.0, float -0.5, float 11.0 }, float f0x3DAAAAAB, float 1.0, float f0x3DAAAAAB, float 1.0, float 60.0, float 20.0)
+  ; parallel behind
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 2.0, float -0.5, float -1.0 }, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0)
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf, float 90.0, i32 80, i32 40, float 0.25, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; ortho aperture
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 2.0, float -0.5, float 4.0 }, float f0x40A2F983, float f0x3FEA5567, float f0x4125CF49, float f0x42DFC5A8, float 60.0, float 20.0)
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 80, i32 40, float 0.25, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; perspective aperture
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 8.0, float -2.0, float 4.0 }, float f0x40A2F983, float f0x3F7795A9, float f0x41326D78, float f0x446C6D07, float 60.0, float 20.0)
+  call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float 90.0, i32 80, i32 40, float 0.0, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; equal area
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 1.0, float 0.0, float 1.0 }, float 1.0, float f0x3DA2F983, float f0x3DA2F983, float 2.0, float 60.0, float 30.0)
+  call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float -90.0, i32 80, i32 40, float 0.0, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; latlong
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 1.0, float f0x3D4F817B, float f0x3D4F817B, float 1.0, float 20.0, float 20.0)
+  ; pole
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0)
+  call void @pbrt_film_free(ptr %film)
+  store %struct.PbrtFilter { i32 0, float 2.0, float 2.0, float 0.0, float 0.0 }, ptr %filter, align 8
+  %ok8 = call i32 @pbrt_film_init(ptr %film, i32 1, i32 1, i32 0, i32 0, i32 1, i32 1, float f0x7F800000, ptr %filter)
+  %init8 = icmp ne i32 %ok8, 0
+  call void @p7_chk(i1 %init8)
+  call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float 90.0, i32 1, i32 1, float 0.0, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 3.0, float -2.0, float 1.0)
+  ; wide seam
+  call void @check_reverse(ptr %cam, ptr %film, %struct.Vec3f { float 1.0, float 0.0, float 1.0 }, float 1.0, float f0x3FA2F983, float f0x3FA2F983, float 2.0, float -1.0, float -1.0)
+  call void @pbrt_film_free(ptr %film)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_camera_bounds() nounwind {
 entry:
   %xf = alloca %struct.Transform, align 16
@@ -838,12 +1133,12 @@ entry:
   call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 7.75, i1 false)
   call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 81.75, i1 true)
   call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 82.25, i1 false)
-  ; v4 derives cosTotalWidth from raster (-radius.x, -radius.y), not
-  ; from an arbitrary epsilon or the cropped film. On this shifted screen
-  ; the right side of the raster falls outside the resulting cone.
+  ; A cone through the upper left corner rejects valid shifted rays.
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 60.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float 0.0, float 3.0, float -1.0, float 1.0)
   call void @check_camera_support(ptr %cam, ptr %film, float 34.0, float 50.0, i1 true)
-  call void @check_camera_support(ptr %cam, ptr %film, float 36.0, float 50.0, i1 false)
+  call void @check_camera_support(ptr %cam, ptr %film, float 36.0, float 50.0, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 76.0, float 50.0, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 102.0, float 50.0, i1 false)
   ; A wide symmetric screen can conversely have valid rays with cos < 1e-6.
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float -4194304.0, float 4194304.0, float -1.0, float 1.0)
   call void @check_camera_support(ptr %cam, ptr %film, float 75.0, float 50.0, i1 true)
@@ -1904,7 +2199,7 @@ entry:
   %dpp = fsub float %pp, 0.0625
   %adpp = call float @llvm.fabs.f32(float %dpp)
   %ok_pp = fcmp olt float %adpp, f0x3A83126F
-  %ok_pd = fcmp oeq float %pd, 0.0
+  %ok_pd = fcmp oeq float %pd, 1.0
   call void @p7_chk(i1 %ok_pp)
   call void @p7_chk(i1 %ok_pd)
 
@@ -2035,7 +2330,11 @@ entry:
 
 define dso_local void @test_phase7_all() nounwind {
 entry:
+  call void @test_p7_budget()
+  call void @test_p7_hero()
   call void @test_p7_unit()
+  call void @test_p7_masked()
+  call void @test_p7_reverse()
   call void @test_p7_camera_bounds()
   call void @test_p7_mlt_streams()
   call void @test_p7_ao()

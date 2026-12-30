@@ -2,6 +2,8 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use common.check_cpu_math
+use common.check_number
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -72,11 +74,11 @@ fn t_float_bits() {
     let cross: rec.Vec3f = linalg_shims.vec3_cross(left, right)
     ffi.lml_test_record(mem.literal("fp64/cross_product_rounding"), (cross.z == -0.11111111111111109) as i32)
     let rim0d: rec.Vec3f = sampling.sample_cosine_hemisphere(rec.Vec2f { x: 0.845703125, y: 0.0 })
-    let rim0ok: bool = rim0d.z == 0.0
+    let rim0ok: bool = rim0d.z == mem.f64_from_bits(0x3e46a09e667f3bcd)
     let rim1d: rec.Vec3f = sampling.sample_cosine_hemisphere(rec.Vec2f { x: 0.154296875, y: 1.0 })
-    let rim_edges: bool = rim0ok && (rim1d.z == 0.0)
+    let rim_edges: bool = rim0ok && (rim1d.z == mem.f64_from_bits(0x3e46a09e667f3bcd))
     let rim_phase: rec.F64F64Result = scattering.fast_sincosf(2.9270603368594315)
-    ffi.lml_test_record(mem.literal("fp64/disk_rim"), (rim_edges && (rim_phase.b == -0.9770760663801927)) as i32)
+    ffi.lml_test_record(mem.literal("fp64/disk_rim"), (rim_edges && (rim_phase.b == mem.f64_from_bits(0xbfef443506d9d503))) as i32)
     let dop: f64 = float_bits.diff_of_products(3.0, 7.0, 4.0, 5.0)
     let ok4: i32 = near_f32(dop, 1.0, 0.0)
     lml_test_assert_true(ok4, mem.literal("math check"))
@@ -270,30 +272,22 @@ fn check_cosine_sample(u: f64, v: f64, x: f64, y: f64, z: f64) {
     let b: rec.Vec2f = vec.with_vec2f_1(a, v)
     let w: rec.Vec3f = sampling.sample_cosine_hemisphere(b)
     let wz: f64 = w.z
-    let ex_i: i32 = near_f32(w.x, x, 1e-6)
-    let ey_i: i32 = near_f32(w.y, y, 1e-6)
-    let ez_i: i32 = near_f32(wz, z, 0.001)
-    let ex: bool = ex_i != 0
-    let ey: bool = ey_i != 0
-    let ez: bool = ez_i != 0
-    lml_test_assert_true((ex && ey) as i32, mem.literal("math check"))
-    lml_test_assert_true(ez as i32, mem.literal("math check"))
-    let pdf: f64 = sampling.cosine_hemisphere_pdf(wz)
-    let nonneg: bool = pdf >= 0.0
-    lml_test_assert_true((nonneg || false) as i32, mem.literal("math check"))
+    lml_test_assert_true((w.x == x && w.y == y && wz == z) as i32, mem.literal("math check"))
+    let pdf = sampling.cosine_hemisphere_pdf(wz)
+    lml_test_assert_true((if z > 0.0 { pdf > 0.0 } else { pdf == 0.0 }) as i32, mem.literal("math check"))
 }
 
 fn t_cosine_reference() {
     lml_test_begin(mem.literal("math/cosine_rim"))
-    check_cosine_sample(0.0068359375, 0.0, -0.6994733214378357, -0.7146586775779724, 0.000244140625)
-    check_cosine_sample(0.0556640625, 0.0, -0.6426570415496826, -0.7661539912223816, 0.0)
-    check_cosine_sample(0.1650390625, 0.0, -0.502212405204773, -0.8647443056106567, 0.0)
+    check_cosine_sample(0.0068359375, 0.0, -0.6994733446402838, -0.714658687862769, 1.0536712127723509e-08)
+    check_cosine_sample(0.0556640625, 0.0, -0.6426570339662269, -0.7661539901963128, 1.4901161193847656e-08)
+    check_cosine_sample(0.1650390625, 0.0, -0.5022124740457109, -0.8647442575194624, 0.0)
     lml_test_end()
     lml_test_begin(mem.literal("math/cosine_floor"))
-    check_cosine_sample(0.9025322794914246, 0.3911168575286865, 0.7869650721549988, -0.16974960267543793, 0.5931872129440308)
-    check_cosine_sample(0.14725355803966522, 0.3758810758590698, -0.6787241697311401, -0.19249337911605835, 0.7087169885635376)
-    check_cosine_sample(0.3088129758834839, 0.8752809762954712, -0.29236647486686707, 0.6912778615951538, 0.6608000993728638)
-    check_cosine_sample(0.6238486170768738, 0.25720757246017456, 0.18937842547893524, -0.4471336007118225, 0.874189555644989)
+    check_cosine_sample(0.9025322794914246, 0.3911168575286865, 0.7869650709611248, -0.16974958385045055, 0.593187201370487)
+    check_cosine_sample(0.14725355803966522, 0.3758810758590698, -0.6787241769771339, -0.19249337871577663, 0.7087170032793744)
+    check_cosine_sample(0.3088129758834839, 0.8752809762954712, -0.2923664925179482, 0.6912778592793788, 0.6608000872600366)
+    check_cosine_sample(0.6238486170768738, 0.25720757246017456, 0.18937838712957655, -0.44713362429024034, 0.8741895380964442)
     lml_test_end()
 }
 
@@ -579,14 +573,10 @@ fn t_scattering() {
     let es1: f64 = spectrum.fast_exp(-1.5)
     let es2: f64 = spectrum.fast_exp(0.0)
     let es3: f64 = spectrum.fast_exp(4.25)
-    let eok0: i32 = near_f32(ev4.x, es0, 9.999999974752427e-7)
-    let eok1: i32 = near_f32(ev4.y, es1, 9.999999974752427e-7)
-    let eok2: i32 = near_f32(ev4.z, es2, 9.999999974752427e-7)
-    let eok3: i32 = near_f32(ev4.w, es3, 9.999999747378752e-6)
-    lml_test_assert_true(eok0, mem.literal("math check"))
-    lml_test_assert_true(eok1, mem.literal("math check"))
-    lml_test_assert_true(eok2, mem.literal("math check"))
-    lml_test_assert_true(eok3, mem.literal("math check"))
+    lml_test_assert_true((ev4.x == es0 && mem.f64_bits(es0) == 0x36ea8c1f14e2af5d) as i32, mem.literal("FastExp"))
+    lml_test_assert_true((ev4.y == es1 && mem.f64_bits(es1) == 0x3fcc8f87724b5c1d) as i32, mem.literal("FastExp"))
+    lml_test_assert_true((ev4.z == es2 && mem.f64_bits(es2) == 0x3ff0000000000000) as i32, mem.literal("FastExp"))
+    lml_test_assert_true((ev4.w == es3 && mem.f64_bits(es3) == 0x405186bf136d679d) as i32, mem.literal("FastExp"))
     let bb4: rec.F64x4 = spectrum.blackbody_normalized4(rec.F64x4 { x: 400.0, y: 550.0, z: 650.0, w: 760.0 }, 2800.0)
     let bbs0: f64 = spectrum.blackbody_normalized(400.0, 2800.0)
     let bbs1: f64 = spectrum.blackbody_normalized(550.0, 2800.0)
@@ -1203,24 +1193,23 @@ fn t_hg_ref() {
     lml_test_end()
 }
 
-// The CPU reference rounds both atanh and cosh to float. Test the actual
-// first packet lane rather than deriving the expected PDF from that lane.
-fn check_visible_pair(index: i32, lambda: f64, pdf: f64) {
-    let sw: rec.SampledWavelengths = spectrum.swl_sample_visible(index as u32 as f64 / 262144.0)
-    let lok_i: i32 = near_f32(sw.lambda.x, lambda, 0.001)
-    let pok_i: i32 = near_f32(sw.density.x, pdf, 1e-6)
-    let lok: bool = lok_i != 0
-    lml_test_assert_true((lok && (pok_i != 0)) as i32, mem.literal("math check"))
+// Independent wavelength and PDF bit patterns include both endpoints.
+fn check_visible_pair(index: i32, lambda: u64, pdf: u64) {
+    let sw = spectrum.swl_sample_visible(index as f64 / 262144.0)
+    let same = mem.f64_bits(sw.lambda.x) == lambda && mem.f64_bits(sw.density.x) == pdf
+    lml_test_assert_true(same as i32, mem.literal("visible pair"))
 }
 
 fn t_visible_pairs() {
     lml_test_begin(mem.literal("math/visible_reference_pairs"))
-    check_visible_pair(8, 360.0291442871094, 0.0010471987770870328)
-    check_visible_pair(143, 360.5194091796875, 0.0010535494657233357)
-    check_visible_pair(508, 361.83038330078125, 0.0010706853354349732)
-    check_visible_pair(75119, 489.88116455078125, 0.003502323990687728)
-    check_visible_pair(145733, 560.279052734375, 0.0038401426281780005)
-    check_visible_pair(196608, 616.856201171875, 0.002900074701756239)
+    check_visible_pair(0, 0x40767ffff9532ec1, 0x0000000000000000)
+    check_visible_pair(8, 0x407680775c87db45, 0x3f5128454f5c481f)
+    check_visible_pair(143, 0x4076884f9448f432, 0x3f5142e86061a171)
+    check_visible_pair(508, 0x40769d49413334e6, 0x3f518ac79744b8d2)
+    check_visible_pair(75119, 0x407e9e193594d12f, 0x3f6cb0e78d440505)
+    check_visible_pair(145733, 0x4081823b8f829052, 0x3f6f755cbc067d8e)
+    check_visible_pair(196608, 0x408346d98bbbaaeb, 0x3f67c1e57a9524ca)
+    check_visible_pair(262144, 0x4089f0001493abaa, 0x0000000000000000)
     lml_test_end()
 }
 
@@ -1231,9 +1220,9 @@ fn t_visible_spectrum() {
     lml_test_assert_true((mean == 4194304.75) as i32, mem.literal("math check"))
     let start: f64 = spectrum.sample_visible_wavelength(0.0)
     let end: f64 = spectrum.sample_visible_wavelength(1.0)
-    let first: bool = start < 360.0
-    let last_a: f64 = ffi.fabs_f64(end - 830.0000392472041)
-    lml_test_assert_true((first && (last_a <= 1e-12)) as i32, mem.literal("math check"))
+    let first = mem.f64_bits(start) == 0x40767ffff9532ec1
+    let last = mem.f64_bits(end) == 0x4089f0001493abaa
+    lml_test_assert_true((first && last) as i32, mem.literal("visible endpoints"))
     let pre: f64 = spectrum.sample_visible_wavelength(0.9999)
     let prepdf: f64 = spectrum.visible_wavelength_pdf(pre)
     lml_test_assert_true((prepdf > 0.0) as i32, mem.literal("math check"))
@@ -1251,10 +1240,8 @@ fn t_visible_spectrum() {
             let lam: f64 = vec.at_f64x4(lams, j as i32)
             let pdf: f64 = vec.at_f64x4(pdfs, j as i32)
             let density: f64 = spectrum.visible_wavelength_pdf(lam)
-            let eq_i_: i32 = near_f32(lam, ref, 0.001)
-            let eqp_i_: i32 = near_f32(pdf, density, 1e-6)
-            let eq: bool = eq_i_ != 0
-            let eqp: bool = eqp_i_ != 0
+            let eq = lam == ref
+            let eqp = pdf == density
             let endpoint: bool = k == 4
             let outside: bool = (k == 0) || endpoint
             let support: bool = outside == (pdf == 0.0)
@@ -1523,6 +1510,8 @@ fn t_sample_round() {
 }
 
 pub fn test_math_all() {
+    check_cpu_math.run()
+    check_number.run()
     t_float_bits()
     t_vec_frame_oct()
     t_bounds3()

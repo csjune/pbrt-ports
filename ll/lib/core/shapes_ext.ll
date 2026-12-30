@@ -937,7 +937,7 @@ entry:
 }
 
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
-declare float @lml_sinf(float) nounwind memory(none)
+declare float @pbrt_cpu_sinf(float) nounwind memory(none)
 
 ; Exact Loop limit-surface unit tangent normals Normalize(Cross(T, S)) computed
 ; from the subdivided mesh topology, with area-weighted face-normal fallback for
@@ -1321,7 +1321,7 @@ bd_v5_loop:
 bd_v5_step:
   %bkf = sitofp i32 %bk to float
   %bk_ang = fmul float %bkf, %b_theta
-  %bk_sn = call float @lml_sinf(float %bk_ang)
+  %bk_sn = call float @pbrt_cpu_sinf(float %bk_ang)
   %bk_wt = fmul float %b_cf, %bk_sn
   %bk64 = sext i32 %bk to i64
   %bkp = getelementptr %struct.Vec3f, ptr %ring, i64 %bk64

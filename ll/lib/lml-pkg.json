@@ -47,6 +47,7 @@
     "core/portal.ll",
     "core/lights.ll",
     "scene/scene.ll",
+    "scene/number.ll",
     "scene/lexer.ll",
     "scene/parser.ll",
     "scene/format_upgrade.ll",

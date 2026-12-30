@@ -96,8 +96,7 @@ pub fn mlt_sampler_start_stream(ms: usize, stream_idx: i32) {
 pub fn mlt_erf_inv(a: f32) -> f32 {
     let r: f32 = ffi.fma_f32(a, -a, 1.0 as f32)
     let arg: f32 = ffi.maxnum_f32(r, 1.1754943e-38 as f32)
-    let log_d: f64 = ffi.lml_log(arg as f64)
-    let t: f32 = log_d as f32
+    let t: f32 = ffi.lml_logf(arg)
     if t < -6.125 as f32 {
         let tail0: f32 = ffi.fma_f32(3.0369757e-10 as f32, t, 2.932431e-8 as f32)
         let tail1: f32 = ffi.fma_f32(tail0, t, 1.2215033e-6 as f32)
@@ -257,6 +256,7 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
     let rd_storage: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 4)
     let pr_new: usize = mem.stack(layout.VEC2F_SIZE, 4)
     let has_new: usize = mem.stack(4, 4)
+    let cached = mem.stack(4, 4)
     let w_cam_a: usize = mem.stack(4, 4)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     if n_lights <= 0 {
@@ -314,19 +314,26 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
     codec.write_vec2f(out_praster, pr)
     let u_time: f32 = mlt_sampler_get_1d(ms)
     let u_lens: rec.Vec2f = mlt_sampler_get_2d(ms)
-    let ray: rec.Ray = film_camera.camera_generate_ray_weighted(sc + layout.PBRT_SCENE_CAMERA, pr, u_lens, u_time, w_cam_a)
-    let w_cam: f32 = mem.load_f32(w_cam_a)
-    if !(w_cam > 0.0 as f32) {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-    }
-    let ray_diff: usize = bdpt.bdpt_camera_diffs(sc, ray, pr, u_lens, u_time, scale, rd_storage)
-    let n_cam: i32 = bdpt.bdpt_gen_camera_subpath(sc, ray, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), t, cam_verts, cam_md, fallback, ray_diff)
-    if n_cam != t {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
+    // t == 1 samples the camera from a light vertex, independently of
+    // whether the unused primary lens sample would have passed the stop.
+    let time = film_camera.camera_sample_time(sc + layout.PBRT_SCENE_CAMERA, u_time)
+    var w_cam: f32 = 1.0
+    if t != 1 {
+        let ray: rec.Ray = film_camera.camera_generate_ray_pdf(sc + layout.PBRT_SCENE_CAMERA, pr, u_lens, u_time, w_cam_a, cached)
+        w_cam = mem.load_f32(w_cam_a)
+        if !(w_cam > 0.0 as f32) {
+            return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
+        }
+        let ray_diff: usize = bdpt.bdpt_camera_diffs(sc, ray, pr, u_lens, u_time, scale, rd_storage)
+        let n_cam: i32 = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), t, cam_verts, cam_md, fallback, ray_diff, mem.load_f32(cached))
+        if n_cam != t {
+            return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
+        }
     }
     mlt_sampler_start_stream(ms, 1)
-    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, ray.time, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
-    if n_light != s {
+    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, time, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
+    // s == 1 obtains a new light sample from the camera subpath.
+    if s > 1 && n_light != s {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
     mlt_sampler_start_stream(ms, 2)
@@ -338,8 +345,7 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
     }
     let vns: rec.F32x4 = splat4(n_strat as f32)
     let L_s: rec.F32x4 = vec.fmul_f32x4(L0, vns)
-    let w_eff: f32 = if t == 1 { 1.0 as f32 } else { w_cam }
-    let vw_cam: rec.F32x4 = splat4(w_eff)
+    let vw_cam = splat4(w_cam)
     return vec.fmul_f32x4(L_s, vw_cam)
 }
 
@@ -384,6 +390,25 @@ fn mlt_boot_worker(start: i64, end: i64, tid: i32, vctx: usize) {
     ffi.lml_free(heap)
 }
 
+// The remainder and chain index each fit in i32 even if the total is large.
+pub fn chain_mutations(n_tot_mut: i64, n_chains: i64, ci: i64) -> i64 {
+    let base: i64 = (n_tot_mut as u64 / n_chains as u64) as i64
+    let rem: i64 = (n_tot_mut as u64 % n_chains as u64) as i64
+    let carry: bool = (((ci * rem) as u64 % n_chains as u64) as i64 + rem) as u64 >= n_chains as u64
+    let n_mut: i64 = base + carry as i64
+    return n_mut
+}
+
+// Round the entire continuous budget once. A zero result is invalid.
+pub fn mutation_budget(area: f32, mpp: i32, density: usize) -> i64 {
+    let n = ffi.ceil_f64(area as f64 * mpp as f64)
+    if !(n > 0.0 && n < 9223372036854775808.0) {
+        return 0
+    }
+    mem.store_f32(density, (n / area as f64) as f32)
+    return n as i64
+}
+
 fn mlt_chain_worker(start: i64, end: i64, tid: i32, vctx: usize) {
     let local_paths: usize = mem.stack(24576, 16)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
@@ -417,10 +442,7 @@ fn mlt_chain_worker(start: i64, end: i64, tid: i32, vctx: usize) {
     let film: usize = sc + layout.PBRT_SCENE_FILM
     var ci: i64 = start
     while !(ci >= end) {
-        let base: i64 = (n_tot_mut as u64 / n_chains as u64) as i64
-        let rem: i64 = (n_tot_mut as u64 % n_chains as u64) as i64
-        let carry: bool = (((ci * rem) as u64 % n_chains as u64) as i64 + rem) as u64 >= n_chains as u64
-        let n_mut: i64 = base + carry as i64
+        let n_mut = chain_mutations(n_tot_mut, n_chains, ci)
         if n_mut > 0 {
             let rh: i64 = ffi.lml_mix_bits(ci)
             ffi.lml_rng_set_sequence(rng, ci, rh)
@@ -514,98 +536,97 @@ pub fn render_mlt_film(sc: usize) -> f32 {
         let area: f32 = width * height
         let valid_w: bool = width > 0.0 as f32
         let both: bool = valid_w && (height > 0.0 as f32)
-        if both && (area < 9.223372e18 as f32) {
-            let product: rec.I64FlagResult = vec.smul_with_overflow_i64(area as i64, mut_pp as u32 as i64)
-            let n_tot_mut: i64 = product.value
-            if !product.flag {
-                let has_iface: i32 = bdpt.scene_has_interface(sc)
-                let nd64: i64 = nd as u32 as i64
-                let has_ov_b: bool = ei > 0
-                let n_boot: i64 = if has_ov_b { ei as u32 as i64 } else { 100000 }
-                let n_bsamp: i64 = n_boot * nd64
-                let too_many: bool = n_bsamp as u64 > 2147483647 as u64
-                if !(too_many || (max_depth > 2147483644)) {
-                    let nc_raw: i32 = mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED)
-                    let n_chains: i64 = (if nc_raw > 0 { nc_raw } else { 1000 }) as u32 as i64
-                    let large_prob: f32 = mem.load_f32(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY)
-                    let sigma: f32 = if ef > 0.0 as f32 { ef } else { 0.01 as f32 }
-                    let w_bytes: i64 = n_bsamp * 4 as i64
-                    let weights: usize = ffi.lml_alloc_zero(w_bytes)
-                    if weights != 0 {
-                        film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, cam_md)
-                        let scale: f32 = film_camera.camera_diff_scale(mut_pp)
-                        let fixed_px: bool = scene.scene_jitter_disabled(sc, 1)
-                        let fallback: f32 = if fixed_px { 1.0 as f32 } else { scale }
-                        mem.store_usize(bctx + layout.MLT_BOOT_CTX_CAMERA_DIFFERENTIALS, cam_md)
-                        mem.store_f32(bctx + layout.MLT_BOOT_CTX_SCALE, scale)
-                        mem.store_f32(bctx + layout.MLT_BOOT_CTX_FALLBACK, fallback)
-                        mem.store_usize(bctx + layout.MLT_BOOT_CTX_SCENE, sc)
-                        mem.store_usize(bctx + layout.MLT_BOOT_CTX_POWER_SAMPLER, power_ls)
-                        mem.store_usize(bctx + layout.MLT_BOOT_CTX_WEIGHTS, weights)
-                        mem.store_i32(bctx + layout.MLT_BOOT_CTX_MAX_DEPTH, max_depth)
-                        mem.store_f32(bctx + layout.MLT_BOOT_CTX_SIGMA, sigma)
-                        mem.store_f32(bctx + layout.MLT_BOOT_CTX_LARGE_STEP_PROBABILITY, large_prob)
-                        mem.store_i32(bctx + layout.MLT_BOOT_CTX_SEED, seed)
-                        mem.store_i32(bctx + layout.MLT_BOOT_CTX_HAS_INTERFACE, has_iface)
-                        ffi.lml_parallel_for(0, n_boot, 32, mem.function(mlt_boot_worker), bctx)
-                        var si: i64 = 0
-                        var sum_d: f64 = 0.0
-                        while !(si >= n_bsamp) {
-                            let wv: f32 = mem.load_f32(weights + si as usize * 4)
-                            let sum_d1: f64 = sum_d + wv as f64
-                            let si1: i64 = si + 1
-                            si = si1
-                            sum_d = sum_d1
-                        }
-                        var visit_cleanup_zero: bool = false
-                        let b: f32 = (sum_d * (nd64 as f32 / n_bsamp as f32) as f64) as f32
-                        if b > 0.0 as f32 {
-                            let n_bsamp32: i32 = n_bsamp as i32
-                            let aliases: usize = ffi.lml_alloc_zero(w_bytes)
-                            if aliases != 0 {
-                                let table_ok: bool = sampling.alias_build(weights, aliases, n_bsamp32, sum_d, 0)
-                                if table_ok {
-                                    let tab0: rec.MLTBootstrap = rec.MLTBootstrap { weights, aliases: 0, count: 0 }
-                                    let tab1: rec.MLTBootstrap = vec.with_mltbootstrap_1(tab0, aliases)
-                                    let table: rec.MLTBootstrap = vec.with_mltbootstrap_2(tab1, n_bsamp32)
-                                    codec.write_mltbootstrap(bdist, table)
-                                    mem.store_usize(cctx + layout.MLT_CHAIN_CTX_CAMERA_DIFFERENTIALS, cam_md)
-                                    mem.store_f32(cctx + layout.MLT_CHAIN_CTX_SCALE, scale)
-                                    mem.store_f32(cctx + layout.MLT_CHAIN_CTX_FALLBACK, fallback)
-                                    mem.store_usize(cctx + layout.MLT_CHAIN_CTX_SCENE, sc)
-                                    mem.store_usize(cctx + layout.MLT_CHAIN_CTX_POWER_SAMPLER, power_ls)
-                                    mem.store_usize(cctx + layout.MLT_CHAIN_CTX_DISTRIBUTION, bdist)
-                                    mem.store_i32(cctx + layout.MLT_CHAIN_CTX_MAX_DEPTH, max_depth)
-                                    mem.store_i64(cctx + layout.MLT_CHAIN_CTX_CHAINS, n_chains)
-                                    mem.store_i64(cctx + layout.MLT_CHAIN_CTX_MUTATIONS, n_tot_mut)
-                                    mem.store_f32(cctx + layout.MLT_CHAIN_CTX_SIGMA, sigma)
-                                    mem.store_f32(cctx + layout.MLT_CHAIN_CTX_LARGE_STEP_PROBABILITY, large_prob)
-                                    mem.store_i32(cctx + layout.MLT_CHAIN_CTX_SEED, seed)
-                                    mem.store_i32(cctx + layout.MLT_CHAIN_CTX_HAS_INTERFACE, has_iface)
-                                    ffi.lml_parallel_for(0, n_chains, 1, mem.function(mlt_chain_worker), cctx)
-                                    bdpt.film_scale_splats(film, b / mut_pp as f32)
-                                    ffi.lml_free(aliases)
-                                    visit_cleanup_zero = true
-                                }
-                            }
-                        } else {
+        let density = mem.stack(4, 4)
+        let n_tot_mut = mutation_budget(area, mut_pp, density)
+        if !both || n_tot_mut == 0 {
+            args_log.error_exit(mem.literal("MLT mutation budget exceeds the available size"))
+            return 0.0
+        }
+        let has_iface: i32 = bdpt.scene_has_interface(sc)
+        let nd64: i64 = nd as u32 as i64
+        let has_ov_b: bool = ei > 0
+        let n_boot: i64 = if has_ov_b { ei as u32 as i64 } else { 100000 }
+        let n_bsamp: i64 = n_boot * nd64
+        let too_many: bool = n_bsamp as u64 > 2147483647 as u64
+        if !(too_many || (max_depth > 2147483644)) {
+            let nc_raw: i32 = mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED)
+            let n_chains: i64 = (if nc_raw > 0 { nc_raw } else { 1000 }) as u32 as i64
+            let large_prob: f32 = mem.load_f32(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY)
+            let sigma: f32 = if ef > 0.0 as f32 { ef } else { 0.01 as f32 }
+            let w_bytes: i64 = n_bsamp * 4 as i64
+            let weights: usize = ffi.lml_alloc_zero(w_bytes)
+            if weights != 0 {
+                film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, cam_md)
+                let scale: f32 = film_camera.camera_diff_scale(mut_pp)
+                let fixed_px: bool = scene.scene_jitter_disabled(sc, 1)
+                let fallback: f32 = if fixed_px { 1.0 as f32 } else { scale }
+                mem.store_usize(bctx + layout.MLT_BOOT_CTX_CAMERA_DIFFERENTIALS, cam_md)
+                mem.store_f32(bctx + layout.MLT_BOOT_CTX_SCALE, scale)
+                mem.store_f32(bctx + layout.MLT_BOOT_CTX_FALLBACK, fallback)
+                mem.store_usize(bctx + layout.MLT_BOOT_CTX_SCENE, sc)
+                mem.store_usize(bctx + layout.MLT_BOOT_CTX_POWER_SAMPLER, power_ls)
+                mem.store_usize(bctx + layout.MLT_BOOT_CTX_WEIGHTS, weights)
+                mem.store_i32(bctx + layout.MLT_BOOT_CTX_MAX_DEPTH, max_depth)
+                mem.store_f32(bctx + layout.MLT_BOOT_CTX_SIGMA, sigma)
+                mem.store_f32(bctx + layout.MLT_BOOT_CTX_LARGE_STEP_PROBABILITY, large_prob)
+                mem.store_i32(bctx + layout.MLT_BOOT_CTX_SEED, seed)
+                mem.store_i32(bctx + layout.MLT_BOOT_CTX_HAS_INTERFACE, has_iface)
+                ffi.lml_parallel_for(0, n_boot, 32, mem.function(mlt_boot_worker), bctx)
+                var si: i64 = 0
+                var sum_d: f64 = 0.0
+                while !(si >= n_bsamp) {
+                    let wv: f32 = mem.load_f32(weights + si as usize * 4)
+                    let sum_d1: f64 = sum_d + wv as f64
+                    let si1: i64 = si + 1
+                    si = si1
+                    sum_d = sum_d1
+                }
+                var visit_cleanup_zero: bool = false
+                let b: f32 = (sum_d * (nd64 as f32 / n_bsamp as f32) as f64) as f32
+                if b > 0.0 as f32 {
+                    let n_bsamp32: i32 = n_bsamp as i32
+                    let aliases: usize = ffi.lml_alloc_zero(w_bytes)
+                    if aliases != 0 {
+                        let table_ok: bool = sampling.alias_build(weights, aliases, n_bsamp32, sum_d, 0)
+                        if table_ok {
+                            let tab0: rec.MLTBootstrap = rec.MLTBootstrap { weights, aliases: 0, count: 0 }
+                            let tab1: rec.MLTBootstrap = vec.with_mltbootstrap_1(tab0, aliases)
+                            let table: rec.MLTBootstrap = vec.with_mltbootstrap_2(tab1, n_bsamp32)
+                            codec.write_mltbootstrap(bdist, table)
+                            mem.store_usize(cctx + layout.MLT_CHAIN_CTX_CAMERA_DIFFERENTIALS, cam_md)
+                            mem.store_f32(cctx + layout.MLT_CHAIN_CTX_SCALE, scale)
+                            mem.store_f32(cctx + layout.MLT_CHAIN_CTX_FALLBACK, fallback)
+                            mem.store_usize(cctx + layout.MLT_CHAIN_CTX_SCENE, sc)
+                            mem.store_usize(cctx + layout.MLT_CHAIN_CTX_POWER_SAMPLER, power_ls)
+                            mem.store_usize(cctx + layout.MLT_CHAIN_CTX_DISTRIBUTION, bdist)
+                            mem.store_i32(cctx + layout.MLT_CHAIN_CTX_MAX_DEPTH, max_depth)
+                            mem.store_i64(cctx + layout.MLT_CHAIN_CTX_CHAINS, n_chains)
+                            mem.store_i64(cctx + layout.MLT_CHAIN_CTX_MUTATIONS, n_tot_mut)
+                            mem.store_f32(cctx + layout.MLT_CHAIN_CTX_SIGMA, sigma)
+                            mem.store_f32(cctx + layout.MLT_CHAIN_CTX_LARGE_STEP_PROBABILITY, large_prob)
+                            mem.store_i32(cctx + layout.MLT_CHAIN_CTX_SEED, seed)
+                            mem.store_i32(cctx + layout.MLT_CHAIN_CTX_HAS_INTERFACE, has_iface)
+                            ffi.lml_parallel_for(0, n_chains, 1, mem.function(mlt_chain_worker), cctx)
+                            bdpt.film_scale_splats(film, b / mem.load_f32(density))
+                            ffi.lml_free(aliases)
                             visit_cleanup_zero = true
                         }
-                        if visit_cleanup_zero {
-                            ffi.lml_free(weights)
-                            light_setup.light_sampler_free(power_ls)
-                            let t1: i64 = ffi.lml_time_monotonic_ns()
-                            let sec: f32 = ((t1 - t0) as f64 / 1000000000.0) as f32
-                            image.exr_set_default_render_time_sec(sec)
-                            return sec
-                        }
                     }
+                } else {
+                    visit_cleanup_zero = true
                 }
-                args_log.error_exit(mem.literal("MLT table or sample index exceeds the available size"))
-                return 0.0
+                if visit_cleanup_zero {
+                    ffi.lml_free(weights)
+                    light_setup.light_sampler_free(power_ls)
+                    let t1: i64 = ffi.lml_time_monotonic_ns()
+                    let sec: f32 = ((t1 - t0) as f64 / 1000000000.0) as f32
+                    image.exr_set_default_render_time_sec(sec)
+                    return sec
+                }
             }
         }
-        light_setup.light_sampler_free(power_ls)
+        args_log.error_exit(mem.literal("MLT table or sample index exceeds the available size"))
+        return 0.0
     }
     let t_e: i64 = ffi.lml_time_monotonic_ns()
     let sece: f32 = ((t_e - t0) as f64 / 1000000000.0) as f32

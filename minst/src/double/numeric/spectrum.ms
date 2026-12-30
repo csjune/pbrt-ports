@@ -29,66 +29,13 @@ pub fn spec_is_black(s: rec.F64x4) -> i32 {
     return (m == 0) as i32
 }
 
-// pbrt-v4 util/math.h: the same cubic and binary32 exponent cutoff, not
-// the differently approximated general-purpose lml_expf_approx.
-fn fast_exp_f32(x: f32) -> f32 {
-    let xp: f32 = x * 1.442695 as f32
-    if !(xp >= -127.0 as f32) {
-        let zero: f32 = if (x != x || x != x) { x } else { 0.0 as f32 }
-        return zero
-    }
-    if xp >= 128.0 as f32 {
-        return mem.f32_from_bits(0x7f800000)
-    }
-    let floor: f32 = ffi.floor_f32(xp)
-    let f: f32 = xp - floor
-    let q2: f32 = ffi.fma_f32(f, 0.07814557 as f32, 0.22617356 as f32)
-    let q1: f32 = ffi.fma_f32(f, q2, 0.6955569 as f32)
-    let p: f32 = ffi.fma_f32(f, q1, 1.0 as f32)
-    let bits: i32 = mem.f32_bits(p) as i32
-    let e: i32 = (bits as u32 >> 23 as u32) as i32 + floor as i32
-    let small: bool = e <= 0
-    let big: bool = e >= 255
-    let exp: i32 = e << 23
-    let hi: f32 = if big { mem.f32_from_bits(0x7f800000) } else { mem.f32_from_bits(((bits & 8388607) | exp) as u32) }
-    let res: f32 = if small { 0.0 as f32 } else { hi }
-    return res
-}
-
+// FastExp retains the active renderer precision through every scattering event.
 pub fn fast_exp(x: f64) -> f64 {
-    let rf: f32 = fast_exp_f32(x as f32)
-    return rf as f64
-}
-
-// SampleT_maj & Blackbody use the same cubic polynomial as scalar FastExp in 4-wide SIMD.
-fn fast_exp4_f32(x: rec.F32x4) -> rec.F32x4 {
-    let xp: rec.F32x4 = vec.fmul_f32x4(x, rec.F32x4 { x: 1.442695 as f32, y: 1.442695 as f32, z: 1.442695 as f32, w: 1.442695 as f32 })
-    let under: rec.Flagx4 = vec.ult_f32x4_to_flagx4(xp, rec.F32x4 { x: -127.0 as f32, y: -127.0 as f32, z: -127.0 as f32, w: -127.0 as f32 })
-    let over: rec.Flagx4 = vec.oge_f32x4_to_flagx4(xp, rec.F32x4 { x: 128.0 as f32, y: 128.0 as f32, z: 128.0 as f32, w: 128.0 as f32 })
-    let xp_c0: rec.F32x4 = vec.select_f32x4(under, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, xp)
-    let xp_safe: rec.F32x4 = vec.select_f32x4(over, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, xp_c0)
-    let floor: rec.F32x4 = ffi.floor_v4f32(xp_safe)
-    let f: rec.F32x4 = vec.fsub_f32x4(xp_safe, floor)
-    let q2: rec.F32x4 = ffi.fma_v4f32(f, rec.F32x4 { x: 0.07814557 as f32, y: 0.07814557 as f32, z: 0.07814557 as f32, w: 0.07814557 as f32 }, rec.F32x4 { x: 0.22617356 as f32, y: 0.22617356 as f32, z: 0.22617356 as f32, w: 0.22617356 as f32 })
-    let q1: rec.F32x4 = ffi.fma_v4f32(f, q2, rec.F32x4 { x: 0.6955569 as f32, y: 0.6955569 as f32, z: 0.6955569 as f32, w: 0.6955569 as f32 })
-    let p: rec.F32x4 = ffi.fma_v4f32(f, q1, rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 })
-    let bits: rec.I32x4 = vec.bitcast_f32x4_to_i32x4(p)
-    let e: rec.I32x4 = vec.add_i32x4(vec.lshr_i32x4(bits, rec.I32x4 { x: 23, y: 23, z: 23, w: 23 }), vec.fptosi_f32x4_to_i32x4(floor))
-    let small: rec.Flagx4 = vec.sle_i32x4_to_flagx4(e, rec.I32x4 { x: 0, y: 0, z: 0, w: 0 })
-    let big: rec.Flagx4 = vec.sge_i32x4_to_flagx4(e, rec.I32x4 { x: 255, y: 255, z: 255, w: 255 })
-    let exp: rec.I32x4 = vec.shl_i32x4(e, rec.I32x4 { x: 23, y: 23, z: 23, w: 23 })
-    let mantissa: rec.I32x4 = vec.and_i32x4(bits, rec.I32x4 { x: 8388607, y: 8388607, z: 8388607, w: 8388607 })
-    let hi: rec.F32x4 = vec.select_f32x4(big, rec.F32x4 { x: mem.f32_from_bits(0x7f800000), y: mem.f32_from_bits(0x7f800000), z: mem.f32_from_bits(0x7f800000), w: mem.f32_from_bits(0x7f800000) }, vec.bitcast_i32x4_to_f32x4(vec.or_i32x4(mantissa, exp)))
-    let eval_r: rec.F32x4 = vec.select_f32x4(small, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, hi)
-    let r_over: rec.F32x4 = vec.select_f32x4(over, rec.F32x4 { x: mem.f32_from_bits(0x7f800000), y: mem.f32_from_bits(0x7f800000), z: mem.f32_from_bits(0x7f800000), w: mem.f32_from_bits(0x7f800000) }, eval_r)
-    let low_v: rec.F32x4 = vec.select_f32x4(vec.uno_f32x4_to_flagx4(x, x), x, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let res: rec.F32x4 = vec.select_f32x4(under, low_v, r_over)
-    return res
+    return ffi.lml_exp(x)
 }
 
 pub fn fast_exp4(x: rec.F64x4) -> rec.F64x4 {
-    let rf: rec.F32x4 = fast_exp4_f32(vec.fptrunc_f64x4_to_f32x4(x))
-    return vec.fpext_f32x4_to_f64x4(rf)
+    return ffi.lml_exp4(x)
 }
 
 pub fn blackbody(lambda_nm: f64, T: f64) -> f64 {
@@ -267,32 +214,11 @@ pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f64) -> f64 {
     return res
 }
 
-// FP32 CPU visible sampling. As in the C port, use the fdlibm reductions
-// for log1p and expm1 and the Arm expf cubic (see c/LICENSES). These kernels
-// are bounded by the wavelength range, not replacements for general libm.
-fn visible_log1p(arg: f64) -> f64 {
-    let r: f64 = ffi.lml_log1p(arg)
-    return r
-}
-
-fn visible_cosh(arg: f64) -> f64 {
-    let r: f64 = ffi.lml_cosh(arg)
-    return r
-}
-
-// v4 SampleVisibleWavelengths. Use the FP32 atanh identity
-// sign(x) * log1p(2a/(1-a))/2, a=abs(x). For a < 1/2 form the
-// correction 2a*a/(1-a) separately so 1+a cannot round away a small x.
+// The sampling constants originate as binary32. Evaluate atanh and cosh
+// directly in the active precision before rounding the wavelength or PDF.
 pub fn sample_visible_wavelength(u: f64) -> f64 {
     let x: f64 = 0.8569106459617615 - (1.8275020122528076 * u)
-    let a: f64 = ffi.fabs_f64(x)
-    let twice: f64 = a + a
-    let den: f64 = 1.0 - a
-    let small: bool = a < 0.5
-    let num: f64 = if small { twice * a } else { twice }
-    let base: f64 = if small { twice } else { 0.0 }
-    let l: f64 = visible_log1p(base + (num / den))
-    let ath: f64 = ffi.copysign_f64(l * 0.5, x)
+    let ath = ffi.lml_atanh(x)
     return 538.0 - (138.88888549804688 * ath)
 }
 
@@ -301,7 +227,7 @@ pub fn visible_wavelength_pdf(lambda: f64) -> f64 {
     if lt || (lambda > 830.0) {
         return 0.0
     }
-    let ch: f64 = visible_cosh(0.007199999876320362 * (lambda - 538.0))
+    let ch: f64 = ffi.lml_cosh(0.007199999876320362 * (lambda - 538.0))
     return 0.003939804155379534 / (ch * ch)
 }
 

@@ -8,6 +8,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
+use render.film_camera
 use render.materials
 use render.ray_interaction
 use std.native as mem
@@ -1024,50 +1025,6 @@ pub fn medium_bake(med: usize) {
                 let nv_ok1: bool = nv_st_ok && nv_gxok
                 let nv_ok2: bool = nv_gyok && nv_gzok
                 if (nv_ok0 && nv_ok1) && nv_ok2 {
-                    let nv_inv_st: f32 = 1.0 as f32 / nv_st_sc
-                    let nv_pabs: f32 = nv_sa_sc * nv_inv_st
-                    let nv_par0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, nv_st_sc)
-                    let nv_par1: rec.F32x4 = vec.with_f32x4_1(nv_par0, nv_inv_st)
-                    let nv_par: rec.F32x4 = vec.with_f32x4_2(nv_par1, nv_pabs)
-                    let nv_idgx: f32 = 1.0 as f32 / nv_dgx
-                    let nv_idgy: f32 = 1.0 as f32 / nv_dgy
-                    let nv_idgz: f32 = 1.0 as f32 / nv_dgz
-                    let nv_idg0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, nv_idgx)
-                    let nv_idg1: rec.F32x4 = vec.with_f32x4_1(nv_idg0, nv_idgy)
-                    let nv_idg: rec.F32x4 = vec.with_f32x4_2(nv_idg1, nv_idgz)
-                    let nvm0: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX)
-                    let nvm1: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 4)
-                    let nvm2: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 8)
-                    let nvm3: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 12)
-                    let nvm4: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 16)
-                    let nvm5: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 20)
-                    let nvm6: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 24)
-                    let nvm7: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 28)
-                    let nvm8: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_INVERSE_MATRIX + 32)
-                    let nvtvx: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_TRANSLATION)
-                    let nvtvy: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_TRANSLATION + 4)
-                    let nvtvz: f32 = mem.load_f32(nv_dg + layout.PBRT_NANO_VDB_GRID_TRANSLATION + 8)
-                    let nc0_0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, nvm0)
-                    let nc0_1: rec.F32x4 = vec.with_f32x4_1(nc0_0, nvm3)
-                    let nc0: rec.F32x4 = vec.with_f32x4_2(nc0_1, nvm6)
-                    let nc1_0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, nvm1)
-                    let nc1_1: rec.F32x4 = vec.with_f32x4_1(nc1_0, nvm4)
-                    let nc1: rec.F32x4 = vec.with_f32x4_2(nc1_1, nvm7)
-                    let nc2_0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, nvm2)
-                    let nc2_1: rec.F32x4 = vec.with_f32x4_1(nc2_0, nvm5)
-                    let nc2: rec.F32x4 = vec.with_f32x4_2(nc2_1, nvm8)
-                    let vntx: rec.F32x4 = splat4(nvtvx)
-                    let vnty: rec.F32x4 = splat4(nvtvy)
-                    let vntz: rec.F32x4 = splat4(nvtvz)
-                    let nb_t0: rec.F32x4 = vec.fmul_f32x4(vntz, nc2)
-                    let nb_t1: rec.F32x4 = vec.fadd_f32x4(nb_t0, vec.fmul_f32x4(vnty, nc1))
-                    let nb: rec.F32x4 = vec.fneg_f32x4(vec.fadd_f32x4(nb_t1, vec.fmul_f32x4(vntx, nc0)))
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_PARAMS, nv_par)
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_INVERSE_DIAGONAL, nv_idg)
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_COLUMN0, nc0)
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_COLUMN1, nc1)
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_COLUMN2, nc2)
-                    codec.write_f32x4(bp + layout.MED_BAKED_NV_TRANSLATION, nb)
                     let nv_fl: i64 = if nv_em == 0 { 3 } else { 1 }
                     mem.store_i64(bp + layout.MED_BAKED_FLAGS, nv_fl)
                 }
@@ -1143,7 +1100,7 @@ fn sample_nvdb_impl(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc_d: usize, a
     let g: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_G)
     let dgrid_nv: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
     if dgrid_nv != 0 {
-        let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+        let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
         var dnv0: f32 = 0.0
         if acc_d != 0 {
             let idx_d: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(dgrid_nv, pm_nv)
@@ -1349,7 +1306,7 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
         if dgrid_nv == 0 {
             return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
         }
-        let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_point(mi_nv, p_w)
+        let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi_nv, p_w)
         var dnv0: f32 = 0.0
         if acc_d != 0 {
             let idx_d: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(dgrid_nv, pm_nv)
@@ -1387,7 +1344,7 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
     match kind {
         1 => {
             let bnd_u: rec.Bounds3f = codec.read_bounds3f(f2)
-            let pm_u: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_u: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let po_u: rec.Vec3f = bounds_offset(bnd_u, pm_u)
             let nx_u: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NX)
             let ny_u: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NY)
@@ -1417,7 +1374,7 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
         }
         2 => {
             let bnd_r: rec.Bounds3f = codec.read_bounds3f(f2)
-            let pm_r: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_r: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let po_r: rec.Vec3f = bounds_offset(bnd_r, pm_r)
             let nx_r: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NX)
             let ny_r: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NY)
@@ -1468,7 +1425,7 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
             return vec.fadd_f32x4(sa_r, vec.fmul_f32x4(ss_r0, vs_r))
         }
         3 => {
-            let pm_c: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_c: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let dc: f32 = cloud_eval_density(med, pm_c)
             let dc_sc: f32 = dc * sscale
             if !(dc_sc > 0.0 as f32) {
@@ -1542,7 +1499,7 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
     match kind {
         1 => {
             let bnd_u: rec.Bounds3f = codec.read_bounds3f(f2)
-            let pm_u: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_u: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let po_u: rec.Vec3f = bounds_offset(bnd_u, pm_u)
             let nx_u: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NX)
             let ny_u: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NY)
@@ -1646,7 +1603,7 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
         }
         2 => {
             let bnd_r: rec.Bounds3f = codec.read_bounds3f(f2)
-            let pm_r: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_r: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let po_r: rec.Vec3f = bounds_offset(bnd_r, pm_r)
             let nx_r: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NX)
             let ny_r: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_NY)
@@ -1735,7 +1692,7 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
             return rr3
         }
         3 => {
-            let pm_c: rec.Vec3f = linalg_shims.mat4_apply_point(mi, p_w)
+            let pm_c: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(mi, p_w)
             let dc: f32 = cloud_eval_density(med, pm_c)
             let dc_sc: f32 = dc * sscale
             var sa_c: rec.F32x4 = rec.zero_f32x4()
@@ -1820,8 +1777,7 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
     }
 }
 
-// Fast ray-parameter sigma_t sampler using per-ray cached spectra & index-space NanoVDB stepping.
-// Eliminates per-step mat4_apply_point, world_to_index, and 2x pbrt_rgb_poly4_eval.
+// Cache spectra and transform the sampled world point at each event.
 pub fn medium_sample_sigma_t_ray(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, t: f32, lams: rec.F32x4, acc_d: usize, cache: usize) -> rec.F32x4 {
     if cache != 0 {
         let mode: i32 = mem.load_i32(cache + layout.MED_RAY_CACHE_MODE)
@@ -1832,7 +1788,7 @@ pub fn medium_sample_sigma_t_ray(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, 
             let np0: rec.Vec3f = rec.Vec3f { x: npx, y: 0.0, z: 0.0 }
             let np1: rec.Vec3f = vec.with_vec3f_1(np0, npy)
             let npt: rec.Vec3f = vec.with_vec3f_2(np1, npz)
-            let pm_st: rec.Vec3f = linalg_shims.mat4_apply_point(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM + layout.TRANSFORM_INVERSE, npt)
+            let pm_st: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM + layout.TRANSFORM_INVERSE, npt)
             let dg_st: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
             let idx_d: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(dg_st, pm_st)
             let dnv0: f32 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc_d, idx_d)
@@ -1849,7 +1805,7 @@ pub fn medium_sample_sigma_t_ray(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, 
     return fb
 }
 
-// Fast ray-parameter full MediumProps sampler using per-ray cached spectra & index-space NanoVDB stepping.
+// Cache spectra and transform the sampled world point at each event.
 pub fn medium_sample_point_ray(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, t: f32, lams: rec.F32x4, acc_d: usize, acc_t: usize, cache: usize) -> rec.MediumProps {
     if cache != 0 {
         let mode: i32 = mem.load_i32(cache + layout.MED_RAY_CACHE_MODE)
@@ -1861,7 +1817,7 @@ pub fn medium_sample_point_ray(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, t:
             let p0: rec.Vec3f = rec.Vec3f { x: ix, y: 0.0, z: 0.0 }
             let p1: rec.Vec3f = vec.with_vec3f_1(p0, iy)
             let pt_nv: rec.Vec3f = vec.with_vec3f_2(p1, iz)
-            let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_point(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM + layout.TRANSFORM_INVERSE, pt_nv)
+            let pm_nv: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM + layout.TRANSFORM_INVERSE, pt_nv)
             let dg_nv: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
             let idx_d: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(dg_nv, pm_nv)
             let dnv0: f32 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc_d, idx_d)
@@ -2119,8 +2075,6 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
                     return
                 }
                 let g_nc: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_G)
-                let idx_dro: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(dgrid_nc, ro_m)
-                let idx_drd: rec.Vec3f = nanovdb.nanovdb_world_to_index_vector(dgrid_nc, rd_m)
                 let nc1: usize = cache + layout.MED_RAY_CACHE_EMISSION_MODE
                 mem.store_i32(cache + layout.MED_RAY_CACHE_MODE, 1)
                 mem.store_i32(nc1, 0)
@@ -2128,8 +2082,6 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
                 codec.write_f32x4(cache + layout.MED_RAY_CACHE_SIGMA_A, sa_dda)
                 codec.write_f32x4(cache + layout.MED_RAY_CACHE_SIGMA_S, ss_dda)
                 codec.write_f32x4(cache + layout.MED_RAY_CACHE_SIGMA_T, st_dda)
-                codec.write_vec3f(cache + layout.MED_RAY_CACHE_DENSITY_ORIGIN, idx_dro)
-                codec.write_vec3f(cache + layout.MED_RAY_CACHE_DENSITY_DIRECTION, idx_drd)
                 if need_em == 0 {
                     return
                 }
@@ -2143,14 +2095,10 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
                 }
                 let tgrid_nc: usize = mem.load_usize(med + layout.PBRT_MEDIUM_TEMPERATURE)
                 if tgrid_nc != 0 {
-                    let idx_tro: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(tgrid_nc, ro_m)
-                    let idx_trd: rec.Vec3f = nanovdb.nanovdb_world_to_index_vector(tgrid_nc, rd_m)
                     let toff_nc: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_TEMPERATURE_OFFSET)
                     let tsc_nc: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_TEMPERATURE_SCALE)
                     mem.store_i32(nc1, 1)
                     mem.store_f32(cache + layout.MED_RAY_CACHE_LE_SCALE, lsc_nc)
-                    codec.write_vec3f(cache + layout.MED_RAY_CACHE_TEMPERATURE_ORIGIN, idx_tro)
-                    codec.write_vec3f(cache + layout.MED_RAY_CACHE_TEMPERATURE_DIRECTION, idx_trd)
                     mem.store_f32(cache + layout.MED_RAY_CACHE_TEMPERATURE_OFFSET, toff_nc)
                     mem.store_f32(cache + layout.MED_RAY_CACHE_TEMPERATURE_SCALE, tsc_nc)
                     return
@@ -2346,20 +2294,6 @@ pub fn medium_iter_next(iter: usize) -> rec.MajorantSeg {
     return rec.zero_majorant_seg()
 }
 
-// Bit-exact inline PCG32 step matching pbrt_rng_uniform_f32 (Zero-CRT leaf loop helper).
-fn pcg32_step_f32(old: i64, inc: i64) -> rec.F32I64Result {
-    let nxt: i64 = (old * 6364136223846793005) + inc
-    let s2: i64 = (((old as u64 >> 18 as u64) as i64 ^ old) as u64 >> 27 as u64) as i64
-    let xsh: i32 = s2 as i32
-    let rot: i32 = (old as u64 >> 59 as u64) as i64 as i32
-    let r1: i32 = (xsh as u32 >> rot as u32) as i32
-    let v: f32 = (r1 | (xsh << ((0 - rot) & 31))) as u32 as f32 * 2.3283064e-10 as f32
-    let res: f32 = if v > 0.99999994 as f32 { 0.99999994 as f32 } else { v }
-    let p0: rec.F32I64Result = rec.F32I64Result { a: res, b: 0 }
-    let p1: rec.F32I64Result = vec.with_f32_i64_result_1(p0, nxt)
-    return p1
-}
-
 fn poly4_is_const_achrom(p: rec.F32x4) -> bool {
     let z0: bool = p.x == 0.0 as f32
     let z1: bool = p.y == 0.0 as f32
@@ -2369,1081 +2303,231 @@ fn poly4_is_const_achrom(p: rec.F32x4) -> bool {
     return a01 && (z2 && sc_ok)
 }
 
-// Fused achromatic NanoVDB ratio-tracking shadow transmittance.
-// Returns 1 if handled (writing *out_Tr, *out_rl, *out_ru), 0 if caller must fall back to general path.
+// Keep the spectral DDA and its world-point lookup even for achromatic
+// extinction. Only the extinction itself can be reduced to a scalar.
+fn nvdb_can_track(med: usize, acc: usize) -> bool {
+    if mem.load_i32(med + layout.PBRT_MEDIUM_KIND) != 4 || acc == 0 {
+        return false
+    }
+    let bp = med_get_baked(med, 4)
+    if bp == 0 || (mem.load_i64(bp + layout.MED_BAKED_FLAGS) & 1) == 0 {
+        return false
+    }
+    let density = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
+    return density != 0 && mem.load_usize(acc + layout.PBRT_NANO_VDB_ACCESSOR_GRID) == density
+}
+
+// Equivalent to SampleDiscrete({pAbsorb, pScatter, pNull}, u).
+pub fn medium_event_mode(sa: f32, ss: f32, maj: f32, u: f32) -> i32 {
+    let pa = sa / maj
+    let ps = ss / maj
+    let pas = pa + ps
+    let pn = ffi.maxnum_f32(0.0, (1.0 as f32 - pa) - ps)
+    let total = pas + pn
+    let scaled = u * total
+    let x = if scaled == total { ffi.lml_next_float_down(total) } else { scaled }
+    if x < pa {
+        return 0
+    }
+    return if x < pas { 1 } else { 2 }
+}
+
+type NvdbStep {
+    t: f32
+    t_exit: f32
+    maj: f32
+    u: f32
+    tr: f32
+}
+
+fn nvdb_begin(u: f32) -> NvdbStep {
+    return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u: u, tr: 1.0 }
+}
+
+// Even coincident cell crossings consume a distance variate when the
+// majorant is positive. Only a real or null event resets T_maj.
+fn nvdb_next(iter: usize, rng: usize, state: NvdbStep) -> NvdbStep {
+    var t = state.t
+    var t_exit = state.t_exit
+    var maj = state.maj
+    var u = state.u
+    var tr: f32 = 1.0
+    loop {
+        if maj == 0.0 as f32 {
+            let seg = medium_iter_next(iter)
+            if seg.valid == 0 {
+                return NvdbStep { t: 0.0, t_exit: 0.0, maj: 0.0, u: u, tr: tr }
+            }
+            if !(seg.sigma_maj.x > 0.0 as f32 && seg.sigma_maj.x < mem.f32_from_bits(0x7f800000)) {
+                continue
+            }
+            maj = seg.sigma_maj.x
+            t = seg.t_min
+            t_exit = seg.t_max
+        }
+        let tn = t + sampling.sample_exponential(u, maj)
+        u = film_camera.rng_uniform_f32(rng)
+        let hit = tn < t_exit
+        let stop = if hit { tn } else { t_exit }
+        tr = tr * spectrum.fast_exp(-(stop - t) * maj)
+        if hit {
+            return NvdbStep { t: tn, t_exit: t_exit, maj: maj, u: u, tr: tr }
+        }
+        maj = 0.0
+    }
+}
+
+fn positive_finite(v: f32) -> bool {
+    return v > 0.0 as f32 && v < mem.f32_from_bits(0x7f800000)
+}
+
+fn finite_weight(v: rec.F32x4) -> bool {
+    let inf = mem.f32_from_bits(0x7f800000)
+    return ffi.fabs_f32(v.x) < inf && ffi.fabs_f32(v.y) < inf && ffi.fabs_f32(v.z) < inf && ffi.fabs_f32(v.w) < inf
+}
+
+pub fn medium_nvdb_ratio_track(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, acc_d: usize, rng: usize, Tr_in: rec.F32x4, rl: rec.F32x4, ru_in: rec.F32x4, out_Tr: usize, out_ru: usize) -> i32 {
+    if !nvdb_can_track(med, acc_d) {
+        return 0
+    }
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
+    let cache = mem.stack(layout.MED_RAY_CACHE_SIZE, 16)
+    let zero = rec.zero_f32x4()
+    var state = nvdb_begin(film_camera.rng_uniform_f32(rng))
+    // Dense spectra are zero outside the visible domain, even for gray.
+    let lams = splat4(550.0)
+    medium_iter_init_cached(med, ro, rd_unit, tmax, lams, iter, cache, 0)
+    var tr = Tr_in
+    var ru = ru_in
+    loop {
+        state = nvdb_next(iter, rng, state)
+        if state.maj == 0.0 as f32 {
+            if state.tr == 0.0 as f32 {
+                tr = zero
+            }
+            break
+        }
+        let pdf = state.tr * state.maj
+        if !positive_finite(pdf) {
+            tr = zero
+            break
+        }
+        let mp = medium_sample_point_ray(med, ro, rd_unit, state.t, lams, acc_d, 0, cache)
+        let sn = ffi.maxnum_f32(0.0, (state.maj - mp.sigma_a.x) - mp.sigma_s.x)
+        let ratio = splat4((state.tr * sn) / pdf)
+        tr = vec.fmul_f32x4(tr, ratio)
+        ru = vec.fmul_f32x4(ru, ratio)
+        let avg = spectrum.spec_avg(vec.fadd_f32x4(rl, ru))
+        if !positive_finite(avg) || !finite_weight(tr) {
+            tr = zero
+            break
+        }
+        let est = vec.fdiv_f32x4(tr, splat4(avg))
+        let cutoff = 0.05 as f32
+        if est.x < cutoff && est.y < cutoff && est.z < cutoff && est.w < cutoff {
+            if film_camera.rng_uniform_f32(rng) < 0.75 as f32 {
+                tr = zero
+                break
+            }
+            tr = vec.fmul_f32x4(tr, splat4(4.0))
+        }
+        if spectrum.spec_is_black(tr) != 0 {
+            break
+        }
+    }
+    codec.write_f32x4(out_Tr, tr)
+    codec.write_f32x4(out_ru, ru)
+    return 1
+}
+
+// Scalar entry point for callers with achromatic path weights.
 pub fn medium_nvdb_ratio_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, acc_d: usize, rng: usize, Tr_in: f32, rl_in: f32, ru_in: f32, out_Tr: usize, out_rl: usize, out_ru: usize) -> i32 {
-    let t0_a: usize = mem.stack(4, 4)
-    let t1_a: usize = mem.stack(4, 4)
-    let kind: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_KIND)
-    let is_nv: bool = kind == 4
-    if !(is_nv && (acc_d != 0)) {
-        return 0
-    }
-    let dgrid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
-    let maj_grid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_MAJORANT_GRID)
-    let has_mg: bool = maj_grid != 0
-    if !(has_mg && (dgrid != 0)) {
-        return 0
-    }
-    let bp: usize = maj_grid + 1048576
-    let mag: i64 = mem.load_i64(bp)
-    let fl: i64 = mem.load_i64(bp + layout.MED_BAKED_FLAGS)
-    let acc_g: usize = mem.load_usize(acc_d + layout.PBRT_NANO_VDB_ACCESSOR_GRID)
-    let mag_ok: bool = mag == 5567905677702612273
-    let fl_ok: bool = (fl & 1) != 0
-    let acc_ok: bool = acc_g == dgrid
-    if !((mag_ok && fl_ok) && acc_ok) {
-        return 0
-    }
-    let mi: usize = (med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM) + layout.TRANSFORM_INVERSE
-    let bnd: rec.Bounds3f = codec.read_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS)
-    let ro_m: rec.Vec3f = linalg_shims.mat4_apply_point(mi, ro)
-    let rd_m: rec.Vec3f = linalg_shims.mat4_apply_vec(mi, rd_unit)
-    let hit: i32 = bounds_intersect_t(bnd, ro_m, rd_m, tmax, t0_a, t1_a)
-    if hit == 0 {
-        mem.store_f32(out_Tr, Tr_in)
+    let tr = mem.stack(16, 16)
+    let ru = mem.stack(16, 16)
+    let rc = medium_nvdb_ratio_track(med, ro, rd_unit, tmax, acc_d, rng, splat4(Tr_in), splat4(rl_in), splat4(ru_in), tr, ru)
+    if rc != 0 {
+        mem.store_f32(out_Tr, mem.load_f32(tr))
         mem.store_f32(out_rl, rl_in)
-        mem.store_f32(out_ru, ru_in)
-        return 1
+        mem.store_f32(out_ru, mem.load_f32(ru))
     }
-    let t0: f32 = mem.load_f32(t0_a)
-    let t1: f32 = mem.load_f32(t1_a)
-    let data_value: usize = mem.load_usize(dgrid + layout.PBRT_NANO_VDB_GRID_BUFFER)
-    let dsz: i64 = mem.load_i64(dgrid + layout.PBRT_NANO_VDB_GRID_DATA_SIZE)
-    let nv_par: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_PARAMS)
-    let vinv_dg: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_INVERSE_DIAGONAL)
-    let st_sc: f32 = nv_par.x
-    let inv_dgx: f32 = vinv_dg.x
-    let inv_dgy: f32 = vinv_dg.y
-    let inv_dgz: f32 = vinv_dg.z
-    let bp0: rec.Vec3f = bnd.lo
-    let ox_m: f32 = ro_m.x
-    let oy_m: f32 = ro_m.y
-    let oz_m: f32 = ro_m.z
-    let dx_m: f32 = rd_m.x
-    let dy_m: f32 = rd_m.y
-    let dz_m: f32 = rd_m.z
-    let off0: f32 = ox_m - bp0.x
-    let off1: f32 = oy_m - bp0.y
-    let off2: f32 = oz_m - bp0.z
-    let go0: f32 = off0 * inv_dgx
-    let go1: f32 = off1 * inv_dgy
-    let go2: f32 = off2 * inv_dgz
-    let gd0_r: f32 = dx_m * inv_dgx
-    let gd1_r: f32 = dy_m * inv_dgy
-    let gd2_r: f32 = dz_m * inv_dgz
-    let gi0: f32 = go0 + (t0 * gd0_r)
-    let gi1: f32 = go1 + (t0 * gd1_r)
-    let gi2: f32 = go2 + (t0 * gd2_r)
-    let z0: bool = !(gd0_r < 0.0 as f32 || gd0_r > 0.0 as f32)
-    let z1: bool = !(gd1_r < 0.0 as f32 || gd1_r > 0.0 as f32)
-    let z2: bool = !(gd2_r < 0.0 as f32 || gd2_r > 0.0 as f32)
-    let gd0: f32 = if z0 { 0.0 as f32 } else { gd0_r }
-    let gd1: f32 = if z1 { 0.0 as f32 } else { gd1_r }
-    let gd2: f32 = if z2 { 0.0 as f32 } else { gd2_r }
-    let gds0: f32 = if z0 { 1.0 as f32 } else { gd0 }
-    let gds1: f32 = if z1 { 1.0 as f32 } else { gd1 }
-    let gds2: f32 = if z2 { 1.0 as f32 } else { gd2 }
-    let vgd0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, gds0)
-    let vgd1: rec.F32x4 = vec.with_f32x4_1(vgd0, gds1)
-    let vgd: rec.F32x4 = vec.with_f32x4_2(vgd1, gds2)
-    let vinv_gd: rec.F32x4 = vec.fdiv_f32x4(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, vgd)
-    let inv_gd0: f32 = vinv_gd.x
-    let inv_gd1: f32 = vinv_gd.y
-    let inv_gd2: f32 = vinv_gd.z
-    let gv0: f32 = gi0 * 64.0 as f32
-    let gv1: f32 = gi1 * 64.0 as f32
-    let gv2: f32 = gi2 * 64.0 as f32
-    let gfl0: f32 = ffi.floor_f32(gv0)
-    let gfl1: f32 = ffi.floor_f32(gv1)
-    let gfl2: f32 = ffi.floor_f32(gv2)
-    let vx_0: i32 = safe_fptosi_range(gfl0, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vy_0: i32 = safe_fptosi_range(gfl1, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vz_0: i32 = safe_fptosi_range(gfl2, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let aig0: f32 = ffi.fabs_f32(inv_gd0)
-    let aig1: f32 = ffi.fabs_f32(inv_gd1)
-    let aig2: f32 = ffi.fabs_f32(inv_gd2)
-    let dt0_r: f32 = aig0 * 0.015625 as f32
-    let dt1_r: f32 = aig1 * 0.015625 as f32
-    let dt2_r: f32 = aig2 * 0.015625 as f32
-    let dt0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { dt0_r }
-    let dt1: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { dt1_r }
-    let dt2: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { dt2_r }
-    let vdt0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, dt0)
-    let vdt1: rec.F32x4 = vec.with_f32x4_1(vdt0, dt1)
-    let v_dt: rec.F32x4 = vec.with_f32x4_2(vdt1, dt2)
-    let pd0: bool = gd0 >= 0.0 as f32
-    let pd1: bool = gd1 >= 0.0 as f32
-    let pd2: bool = gd2 >= 0.0 as f32
-    let vxp1: i32 = vx_0 + 1
-    let vyp1: i32 = vy_0 + 1
-    let vzp1: i32 = vz_0 + 1
-    let nv0: i32 = if pd0 { vxp1 } else { vx_0 }
-    let nv1: i32 = if pd1 { vyp1 } else { vy_0 }
-    let nv2: i32 = if pd2 { vzp1 } else { vz_0 }
-    let nvp0: f32 = nv0 as f32 * 0.015625 as f32
-    let nvp1: f32 = nv1 as f32 * 0.015625 as f32
-    let nvp2: f32 = nv2 as f32 * 0.015625 as f32
-    let dnv0: f32 = nvp0 - gi0
-    let dnv1: f32 = nvp1 - gi1
-    let dnv2: f32 = nvp2 - gi2
-    let tc0_nz: f32 = t0 + (dnv0 * inv_gd0)
-    let tc1_nz: f32 = t0 + (dnv1 * inv_gd1)
-    let tc2_nz: f32 = t0 + (dnv2 * inv_gd2)
-    let nt0_0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { tc0_nz }
-    let nt1_0: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { tc1_nz }
-    let nt2_0: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { tc2_nz }
-    let vnt0_0: rec.F32x4 = rec.F32x4 { x: nt0_0, y: 0.0, z: 0.0, w: 0.0 }
-    let vnt0_1: rec.F32x4 = vec.with_f32x4_1(vnt0_0, nt1_0)
-    let vnt0_2: rec.F32x4 = vec.with_f32x4_2(vnt0_1, nt2_0)
-    let v_nt_0: rec.F32x4 = vec.with_f32x4_3(vnt0_2, t1)
-    let st0: i32 = if pd0 { 1 } else { -1 }
-    let st1: i32 = if pd1 { 1 } else { -1 }
-    let st2: i32 = if pd2 { 1 } else { -1 }
-    let lm0: i32 = if pd0 { 64 } else { -1 }
-    let lm1: i32 = if pd1 { 64 } else { -1 }
-    let lm2: i32 = if pd2 { 64 } else { -1 }
-    let nc0: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN0)
-    let nc1: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN1)
-    let nc2: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN2)
-    let nb: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_TRANSLATION)
-    let vox: rec.F32x4 = splat4(ox_m)
-    let voy: rec.F32x4 = splat4(oy_m)
-    let voz: rec.F32x4 = splat4(oz_m)
-    let iro_a: rec.F32x4 = vec.fadd_f32x4(nb, vec.fmul_f32x4(voz, nc2))
-    let iro_b: rec.F32x4 = vec.fadd_f32x4(iro_a, vec.fmul_f32x4(voy, nc1))
-    let v_iro: rec.F32x4 = vec.fadd_f32x4(iro_b, vec.fmul_f32x4(vox, nc0))
-    let vdx: rec.F32x4 = splat4(dx_m)
-    let vdy: rec.F32x4 = splat4(dy_m)
-    let vdz: rec.F32x4 = splat4(dz_m)
-    let ird_a: rec.F32x4 = vec.fmul_f32x4(vdz, nc2)
-    let ird_b: rec.F32x4 = vec.fadd_f32x4(ird_a, vec.fmul_f32x4(vdy, nc1))
-    let v_ird: rec.F32x4 = vec.fadd_f32x4(ird_b, vec.fmul_f32x4(vdx, nc0))
-    let rng_sp: usize = rng + layout.LML_RNG_STATE
-    let rng_st_init: i64 = mem.load_i64(rng_sp)
-    let rng_inc: i64 = mem.load_i64(rng + layout.LML_RNG_INCREMENT)
-    let rng0_p: rec.F32I64Result = pcg32_step_f32(rng_st_init, rng_inc)
-    let u0: f32 = rng0_p.a
-    let rng_st0: i64 = rng0_p.b
-    var cur_tmin: f32 = t0
-    var vx: i32 = vx_0
-    var vy: i32 = vy_0
-    var vz: i32 = vz_0
-    var v_nt: rec.F32x4 = v_nt_0
-    var Tr_s: f32 = Tr_in
-    var ru_s: f32 = ru_in
-    var u_s: f32 = u0
-    var rng_s: i64 = rng_st0
-    var exit_dda_loop: i32 = 0
-    var Tr_in_l: f32 = 0.0
-    var ru_in_l: f32 = 0.0
-    var rng_in_1: i64 = 0
-    var rng_z: i64 = 0
-    loop {
-        let t1_l: f32 = v_nt.w
-        let vx_oob: bool = vx as u32 >= 64 as u32
-        let vy_oob: bool = vy as u32 >= 64 as u32
-        let vz_oob: bool = vz as u32 >= 64 as u32
-        let t_done: bool = !(cur_tmin < t1_l)
-        let vo0: bool = vx_oob || vy_oob
-        if vo0 || (vz_oob || t_done) {
-            exit_dda_loop = 0
-            break
-        }
-        let nt0: f32 = v_nt.x
-        let nt1: f32 = v_nt.y
-        let nt2: f32 = v_nt.z
-        let c01: bool = nt0 < nt1
-        let c02: bool = nt0 < nt2
-        let c12: bool = nt1 < nt2
-        let is_ax0: bool = c01 && c02
-        let is_ax1: bool = !c01 && c12
-        let is_ax2: bool = !(is_ax0 || is_ax1)
-        let nt_12: f32 = if is_ax1 { nt1 } else { nt2 }
-        let nt_sel: f32 = if is_ax0 { nt0 } else { nt_12 }
-        let texit: f32 = ffi.minnum_f32(t1_l, nt_sel)
-        let gidx0: i32 = vz << 12
-        let gp: usize = maj_grid + ((gidx0 | (vy << 6)) | vx) as u32 as i64 as usize * 4
-        let maj_d: f32 = mem.load_f32(gp)
-        let vx_p: i32 = vx + st0
-        let vy_p: i32 = vy + st1
-        let vz_p: i32 = vz + st2
-        let vx_n: i32 = if is_ax0 { vx_p } else { vx }
-        let vy_n: i32 = if is_ax1 { vy_p } else { vy }
-        let vz_n: i32 = if is_ax2 { vz_p } else { vz }
-        let v_nt_p: rec.F32x4 = vec.fadd_f32x4(v_nt, v_dt)
-        let vm0: rec.Flagx4 = vec.with_flagx4_0(rec.Flagx4 { x: false, y: false, z: false, w: false }, is_ax0)
-        let vm1: rec.Flagx4 = vec.with_flagx4_1(vm0, is_ax1)
-        let vmask: rec.Flagx4 = vec.with_flagx4_2(vm1, is_ax2)
-        let v_nt_n: rec.F32x4 = vec.select_f32x4(vmask, v_nt_p, v_nt)
-        let hl0: bool = vx_p == lm0
-        let hl1: bool = vy_p == lm1
-        let hl2: bool = vz_p == lm2
-        let hm0: bool = is_ax0 && hl0
-        let hm1: bool = is_ax1 && hl1
-        let hm2: bool = is_ax2 && hl2
-        let hit_lim: bool = (hm0 || hm1) || hm2
-        let stop: bool = !(nt_sel < t1_l) || hit_lim
-        let tmin_n: f32 = if stop { t1_l } else { texit }
-        let sigma_maj: f32 = st_sc * maj_d
-        let has_maj: bool = sigma_maj > 0.0 as f32
-        if !(has_maj && (cur_tmin < texit)) {
-            if stop {
-                exit_dda_loop = 0
-                break
-            }
-            cur_tmin = tmin_n
-            vx = vx_n
-            vy = vy_n
-            vz = vz_n
-            v_nt = v_nt_n
-            continue
-        }
-        let inv_maj_d: f32 = 1.0 as f32 / maj_d
-        var t_cur: f32 = cur_tmin
-        Tr_in_l = Tr_s
-        ru_in_l = ru_s
-        var u_in: f32 = u_s
-        var rng_in: i64 = rng_s
-        var u_next: f32 = 0.0
-        var exit_in_loop: i32 = 0
-        loop {
-            let dt_step: f32 = sampling.sample_exponential(u_in, sigma_maj)
-            let t_next: f32 = t_cur + dt_step
-            let rng1_p: rec.F32I64Result = pcg32_step_f32(rng_in, rng_inc)
-            u_next = rng1_p.a
-            rng_in_1 = rng1_p.b
-            if !(t_next < texit) {
-                exit_in_loop = 0
-                break
-            }
-            let vt: rec.F32x4 = splat4(t_next)
-            let d: f32 = nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc_d, dgrid, data_value, dsz, vec.fadd_f32x4(v_iro, vec.fmul_f32x4(vt, v_ird)))
-            var Tr_rr: f32 = 0.0
-            var ru_rr: f32 = 0.0
-            var rng_rr: i64 = 0
-            if d > 0.0 as f32 {
-                let sn_d0: f32 = maj_d - d
-                if !(sn_d0 > 0.0 as f32) {
-                    rng_z = rng_in_1
-                    exit_in_loop = 1
-                    break
-                }
-                let ratio: f32 = sn_d0 * inv_maj_d
-                let Tr_nz: f32 = Tr_in_l * ratio
-                let ru_nz: f32 = ru_in_l * ratio
-                let tr_alive0: bool = Tr_nz > 0.0 as f32
-                let rlru: f32 = rl_in + ru_nz
-                let both_pos: bool = tr_alive0 && (rlru > 0.0 as f32)
-                if !both_pos {
-                    rng_z = rng_in_1
-                    exit_in_loop = 1
-                    break
-                }
-                let do_rr: bool = Tr_nz < (0.05 as f32 * rlru)
-                if do_rr {
-                    let rng_rr_p: rec.F32I64Result = pcg32_step_f32(rng_in_1, rng_inc)
-                    let rng_rr_st: i64 = rng_rr_p.b
-                    if rng_rr_p.a < 0.75 as f32 {
-                        rng_z = rng_rr_st
-                        exit_in_loop = 1
-                        break
-                    }
-                    let Tr_sc: f32 = Tr_nz * 4.0 as f32
-                    Tr_rr = Tr_sc
-                    ru_rr = ru_nz
-                    rng_rr = rng_rr_st
-                } else {
-                    Tr_rr = Tr_nz
-                    ru_rr = ru_nz
-                    rng_rr = rng_in_1
-                }
-            } else {
-                Tr_rr = Tr_in_l
-                ru_rr = ru_in_l
-                rng_rr = rng_in_1
-            }
-            t_cur = t_next
-            Tr_in_l = Tr_rr
-            ru_in_l = ru_rr
-            u_in = u_next
-            rng_in = rng_rr
-        }
-        if exit_in_loop != 0 {
-            exit_dda_loop = 2
-            break
-        }
-        if stop {
-            exit_dda_loop = 1
-            break
-        }
-        cur_tmin = tmin_n
-        vx = vx_n
-        vy = vy_n
-        vz = vz_n
-        v_nt = v_nt_n
-        Tr_s = Tr_in_l
-        ru_s = ru_in_l
-        u_s = u_next
-        rng_s = rng_in_1
-    }
-    match exit_dda_loop {
-        0 => {
-            mem.store_i64(rng_sp, rng_s)
-            mem.store_f32(out_Tr, Tr_s)
-            mem.store_f32(out_rl, rl_in)
-            mem.store_f32(out_ru, ru_s)
-            return 1
-        }
-        1 => {
-            mem.store_i64(rng_sp, rng_in_1)
-            mem.store_f32(out_Tr, Tr_in_l)
-            mem.store_f32(out_rl, rl_in)
-            mem.store_f32(out_ru, ru_in_l)
-            return 1
-        }
-        _ => {
-            mem.store_i64(rng_sp, rng_z)
-            mem.store_f32(out_Tr, 0.0 as f32)
-            mem.store_f32(out_rl, rl_in)
-            mem.store_f32(out_ru, 0.0 as f32)
-            return 1
-        }
-    }
+    return rc
 }
 
-// Fused achromatic non-emissive NanoVDB delta-tracking for camera/bounce rays.
-// Uses pre-baked MedBaked constants & column-major index transform + XMM-packed DDA/index state +
-// algebraically simplified null-first event selection (eliminates albedo & inv_maj_d from inner loop.).
-// Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
-// 1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated.
-fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, first_mode: f32, acc_d: usize, rng: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
-    let t0_a: usize = mem.stack(4, 4)
-    let t1_a: usize = mem.stack(4, 4)
-    let kind: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_KIND)
-    let is_nv: bool = kind == 4
-    if !(is_nv && (acc_d != 0)) {
-        return -1
+// VolPath and wavefront have different rounding points in the emission
+// term. Both average the weighted spectrum only after dividing by pdf.
+fn nvdb_add_emission(wave: bool, beta: rec.F32x4, ru: rec.F32x4, state: NvdbStep, mp: rec.MediumProps, io_L: usize) {
+    let pdf = state.maj * state.tr
+    if spectrum.spec_is_black(mp.le) != 0 || !(pdf > 0.0 as f32) {
+        return
     }
-    let dgrid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
-    let maj_grid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_MAJORANT_GRID)
-    let has_mg: bool = maj_grid != 0
-    if !(has_mg && (dgrid != 0)) {
-        return -1
+    let tm = splat4(state.tr)
+    let r = vec.fmul_f32x4(vec.fmul_f32x4(ru, splat4(state.maj)), tm)
+    let avg = spectrum.spec_avg(vec.fdiv_f32x4(r, splat4(pdf)))
+    if !positive_finite(avg) {
+        return
     }
-    let bp: usize = maj_grid + 1048576
-    let mag: i64 = mem.load_i64(bp)
-    let fl: i64 = mem.load_i64(bp + layout.MED_BAKED_FLAGS)
-    let acc_g: usize = mem.load_usize(acc_d + layout.PBRT_NANO_VDB_ACCESSOR_GRID)
-    let mag_ok: bool = mag == 5567905677702612273
-    let fl_ok: bool = (fl & 2) != 0
-    let acc_ok: bool = acc_g == dgrid
-    if !((mag_ok && fl_ok) && acc_ok) {
-        return -1
+    var weight = beta
+    var den = avg
+    if wave {
+        weight = vec.fmul_f32x4(vec.fmul_f32x4(beta, mp.sigma_a), tm)
+        den = pdf * avg
+    } else {
+        let bp = vec.fdiv_f32x4(vec.fmul_f32x4(beta, tm), splat4(pdf))
+        weight = vec.fmul_f32x4(bp, mp.sigma_a)
     }
-    let mi: usize = (med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM) + layout.TRANSFORM_INVERSE
-    let bnd: rec.Bounds3f = codec.read_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS)
-    let ro_m: rec.Vec3f = linalg_shims.mat4_apply_point(mi, ro)
-    let rd_m: rec.Vec3f = linalg_shims.mat4_apply_vec(mi, rd_unit)
-    let hit: i32 = bounds_intersect_t(bnd, ro_m, rd_m, tmax, t0_a, t1_a)
-    if hit == 0 {
-        mem.store_f32(out_rl_scale, 1.0 as f32)
-        return 0
-    }
-    let t0: f32 = mem.load_f32(t0_a)
-    let t1: f32 = mem.load_f32(t1_a)
-    let data_value: usize = mem.load_usize(dgrid + layout.PBRT_NANO_VDB_GRID_BUFFER)
-    let dsz: i64 = mem.load_i64(dgrid + layout.PBRT_NANO_VDB_GRID_DATA_SIZE)
-    let nv_par: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_PARAMS)
-    let vinv_dg: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_INVERSE_DIAGONAL)
-    let st_sc: f32 = nv_par.x
-    let p_abs_fac: f32 = nv_par.z
-    let inv_dgx: f32 = vinv_dg.x
-    let inv_dgy: f32 = vinv_dg.y
-    let inv_dgz: f32 = vinv_dg.z
-    let bp0: rec.Vec3f = bnd.lo
-    let ox_m: f32 = ro_m.x
-    let oy_m: f32 = ro_m.y
-    let oz_m: f32 = ro_m.z
-    let dx_m: f32 = rd_m.x
-    let dy_m: f32 = rd_m.y
-    let dz_m: f32 = rd_m.z
-    let off0: f32 = ox_m - bp0.x
-    let off1: f32 = oy_m - bp0.y
-    let off2: f32 = oz_m - bp0.z
-    let go0: f32 = off0 * inv_dgx
-    let go1: f32 = off1 * inv_dgy
-    let go2: f32 = off2 * inv_dgz
-    let gd0_r: f32 = dx_m * inv_dgx
-    let gd1_r: f32 = dy_m * inv_dgy
-    let gd2_r: f32 = dz_m * inv_dgz
-    let gi0: f32 = go0 + (t0 * gd0_r)
-    let gi1: f32 = go1 + (t0 * gd1_r)
-    let gi2: f32 = go2 + (t0 * gd2_r)
-    let z0: bool = !(gd0_r < 0.0 as f32 || gd0_r > 0.0 as f32)
-    let z1: bool = !(gd1_r < 0.0 as f32 || gd1_r > 0.0 as f32)
-    let z2: bool = !(gd2_r < 0.0 as f32 || gd2_r > 0.0 as f32)
-    let gd0: f32 = if z0 { 0.0 as f32 } else { gd0_r }
-    let gd1: f32 = if z1 { 0.0 as f32 } else { gd1_r }
-    let gd2: f32 = if z2 { 0.0 as f32 } else { gd2_r }
-    let gds0: f32 = if z0 { 1.0 as f32 } else { gd0 }
-    let gds1: f32 = if z1 { 1.0 as f32 } else { gd1 }
-    let gds2: f32 = if z2 { 1.0 as f32 } else { gd2 }
-    let vgd0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, gds0)
-    let vgd1: rec.F32x4 = vec.with_f32x4_1(vgd0, gds1)
-    let vgd: rec.F32x4 = vec.with_f32x4_2(vgd1, gds2)
-    let vinv_gd: rec.F32x4 = vec.fdiv_f32x4(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, vgd)
-    let inv_gd0: f32 = vinv_gd.x
-    let inv_gd1: f32 = vinv_gd.y
-    let inv_gd2: f32 = vinv_gd.z
-    let gv0: f32 = gi0 * 64.0 as f32
-    let gv1: f32 = gi1 * 64.0 as f32
-    let gv2: f32 = gi2 * 64.0 as f32
-    let gfl0: f32 = ffi.floor_f32(gv0)
-    let gfl1: f32 = ffi.floor_f32(gv1)
-    let gfl2: f32 = ffi.floor_f32(gv2)
-    let vx_0: i32 = safe_fptosi_range(gfl0, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vy_0: i32 = safe_fptosi_range(gfl1, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vz_0: i32 = safe_fptosi_range(gfl2, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let aig0: f32 = ffi.fabs_f32(inv_gd0)
-    let aig1: f32 = ffi.fabs_f32(inv_gd1)
-    let aig2: f32 = ffi.fabs_f32(inv_gd2)
-    let dt0_r: f32 = aig0 * 0.015625 as f32
-    let dt1_r: f32 = aig1 * 0.015625 as f32
-    let dt2_r: f32 = aig2 * 0.015625 as f32
-    let dt0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { dt0_r }
-    let dt1: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { dt1_r }
-    let dt2: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { dt2_r }
-    let vdt0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, dt0)
-    let vdt1: rec.F32x4 = vec.with_f32x4_1(vdt0, dt1)
-    let v_dt: rec.F32x4 = vec.with_f32x4_2(vdt1, dt2)
-    let pd0: bool = gd0 >= 0.0 as f32
-    let pd1: bool = gd1 >= 0.0 as f32
-    let pd2: bool = gd2 >= 0.0 as f32
-    let vxp1: i32 = vx_0 + 1
-    let vyp1: i32 = vy_0 + 1
-    let vzp1: i32 = vz_0 + 1
-    let nv0: i32 = if pd0 { vxp1 } else { vx_0 }
-    let nv1: i32 = if pd1 { vyp1 } else { vy_0 }
-    let nv2: i32 = if pd2 { vzp1 } else { vz_0 }
-    let nvp0: f32 = nv0 as f32 * 0.015625 as f32
-    let nvp1: f32 = nv1 as f32 * 0.015625 as f32
-    let nvp2: f32 = nv2 as f32 * 0.015625 as f32
-    let dnv0: f32 = nvp0 - gi0
-    let dnv1: f32 = nvp1 - gi1
-    let dnv2: f32 = nvp2 - gi2
-    let tc0_nz: f32 = t0 + (dnv0 * inv_gd0)
-    let tc1_nz: f32 = t0 + (dnv1 * inv_gd1)
-    let tc2_nz: f32 = t0 + (dnv2 * inv_gd2)
-    let nt0_0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { tc0_nz }
-    let nt1_0: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { tc1_nz }
-    let nt2_0: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { tc2_nz }
-    let vnt0_0: rec.F32x4 = rec.F32x4 { x: nt0_0, y: 0.0, z: 0.0, w: 0.0 }
-    let vnt0_1: rec.F32x4 = vec.with_f32x4_1(vnt0_0, nt1_0)
-    let vnt0_2: rec.F32x4 = vec.with_f32x4_2(vnt0_1, nt2_0)
-    let v_nt_0: rec.F32x4 = vec.with_f32x4_3(vnt0_2, t1)
-    let st0: i32 = if pd0 { 1 } else { -1 }
-    let st1: i32 = if pd1 { 1 } else { -1 }
-    let st2: i32 = if pd2 { 1 } else { -1 }
-    let lm0: i32 = if pd0 { 64 } else { -1 }
-    let lm1: i32 = if pd1 { 64 } else { -1 }
-    let lm2: i32 = if pd2 { 64 } else { -1 }
-    let nc0: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN0)
-    let nc1: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN1)
-    let nc2: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN2)
-    let nb: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_TRANSLATION)
-    let vox: rec.F32x4 = splat4(ox_m)
-    let voy: rec.F32x4 = splat4(oy_m)
-    let voz: rec.F32x4 = splat4(oz_m)
-    let iro_a: rec.F32x4 = vec.fadd_f32x4(nb, vec.fmul_f32x4(voz, nc2))
-    let iro_b: rec.F32x4 = vec.fadd_f32x4(iro_a, vec.fmul_f32x4(voy, nc1))
-    let v_iro: rec.F32x4 = vec.fadd_f32x4(iro_b, vec.fmul_f32x4(vox, nc0))
-    let vdx: rec.F32x4 = splat4(dx_m)
-    let vdy: rec.F32x4 = splat4(dy_m)
-    let vdz: rec.F32x4 = splat4(dz_m)
-    let ird_a: rec.F32x4 = vec.fmul_f32x4(vdz, nc2)
-    let ird_b: rec.F32x4 = vec.fadd_f32x4(ird_a, vec.fmul_f32x4(vdy, nc1))
-    let v_ird: rec.F32x4 = vec.fadd_f32x4(ird_b, vec.fmul_f32x4(vdx, nc0))
-    let rng_sp: usize = rng + layout.LML_RNG_STATE
-    let rng_st0: i64 = mem.load_i64(rng_sp)
-    let rng_inc: i64 = mem.load_i64(rng + layout.LML_RNG_INCREMENT)
-    var cur_tmin: f32 = t0
-    var vx: i32 = vx_0
-    var vy: i32 = vy_0
-    var vz: i32 = vz_0
-    var v_nt: rec.F32x4 = v_nt_0
-    var rl_s: f32 = 1.0 as f32
-    var u_s: f32 = u_init
-    var rng_s: i64 = rng_st0
-    var exit_dda_loop: i32 = 0
-    var rl_in: f32 = 0.0
-    var t_next: f32 = 0.0
-    var rng_in_1: i64 = 0
-    var d: f32 = 0.0
-    // Wavefront chooses the event before entering the first segment.
-    // VolPath uses a negative sentinel and draws it at each collision.
-    var mode = first_mode
-    var rng_in_2: i64 = 0
-    var u_sc_d: f32 = 0.0
-    loop {
-        let t1_l: f32 = v_nt.w
-        let vx_oob: bool = vx as u32 >= 64 as u32
-        let vy_oob: bool = vy as u32 >= 64 as u32
-        let vz_oob: bool = vz as u32 >= 64 as u32
-        let t_done: bool = !(cur_tmin < t1_l)
-        let vo0: bool = vx_oob || vy_oob
-        if vo0 || (vz_oob || t_done) {
-            exit_dda_loop = 0
-            break
-        }
-        let nt0: f32 = v_nt.x
-        let nt1: f32 = v_nt.y
-        let nt2: f32 = v_nt.z
-        let c01: bool = nt0 < nt1
-        let c02: bool = nt0 < nt2
-        let c12: bool = nt1 < nt2
-        let is_ax0: bool = c01 && c02
-        let is_ax1: bool = !c01 && c12
-        let is_ax2: bool = !(is_ax0 || is_ax1)
-        let nt_12: f32 = if is_ax1 { nt1 } else { nt2 }
-        let nt_sel: f32 = if is_ax0 { nt0 } else { nt_12 }
-        let texit: f32 = ffi.minnum_f32(t1_l, nt_sel)
-        let gidx0: i32 = vz << 12
-        let gp: usize = maj_grid + ((gidx0 | (vy << 6)) | vx) as u32 as i64 as usize * 4
-        let maj_d: f32 = mem.load_f32(gp)
-        let vx_p: i32 = vx + st0
-        let vy_p: i32 = vy + st1
-        let vz_p: i32 = vz + st2
-        let vx_n: i32 = if is_ax0 { vx_p } else { vx }
-        let vy_n: i32 = if is_ax1 { vy_p } else { vy }
-        let vz_n: i32 = if is_ax2 { vz_p } else { vz }
-        let v_nt_p: rec.F32x4 = vec.fadd_f32x4(v_nt, v_dt)
-        let vm0: rec.Flagx4 = vec.with_flagx4_0(rec.Flagx4 { x: false, y: false, z: false, w: false }, is_ax0)
-        let vm1: rec.Flagx4 = vec.with_flagx4_1(vm0, is_ax1)
-        let vmask: rec.Flagx4 = vec.with_flagx4_2(vm1, is_ax2)
-        let v_nt_n: rec.F32x4 = vec.select_f32x4(vmask, v_nt_p, v_nt)
-        let hl0: bool = vx_p == lm0
-        let hl1: bool = vy_p == lm1
-        let hl2: bool = vz_p == lm2
-        let hm0: bool = is_ax0 && hl0
-        let hm1: bool = is_ax1 && hl1
-        let hm2: bool = is_ax2 && hl2
-        let hit_lim: bool = (hm0 || hm1) || hm2
-        let stop: bool = !(nt_sel < t1_l) || hit_lim
-        let tmin_n: f32 = if stop { t1_l } else { texit }
-        let sigma_maj: f32 = st_sc * maj_d
-        let has_maj: bool = sigma_maj > 0.0 as f32
-        if !(has_maj && (cur_tmin < texit)) {
-            if stop {
-                exit_dda_loop = 0
-                break
-            }
-            cur_tmin = tmin_n
-            vx = vx_n
-            vy = vy_n
-            vz = vz_n
-            v_nt = v_nt_n
-            continue
-        }
-        var t_cur: f32 = cur_tmin
-        rl_in = rl_s
-        var u_in: f32 = u_s
-        var rng_in: i64 = rng_s
-        var u_next: f32 = 0.0
-        var exit_in_loop: i32 = 0
-        loop {
-            let dt_step: f32 = sampling.sample_exponential(u_in, sigma_maj)
-            t_next = t_cur + dt_step
-            let rng1_p: rec.F32I64Result = pcg32_step_f32(rng_in, rng_inc)
-            u_next = rng1_p.a
-            rng_in_1 = rng1_p.b
-            if !(t_next < texit) {
-                exit_in_loop = 0
-                break
-            }
-            let vt: rec.F32x4 = splat4(t_next)
-            d = nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc_d, dgrid, data_value, dsz, vec.fadd_f32x4(v_iro, vec.fmul_f32x4(vt, v_ird)))
-            let rng2_p: rec.F32I64Result = pcg32_step_f32(rng_in_1, rng_inc)
-            let u_ev = if first_mode >= 0.0 { mode } else { rng2_p.a }
-            mode = rng2_p.a
-            rng_in_2 = rng2_p.b
-            var rl_next: f32 = 0.0
-            if d > 0.0 as f32 {
-                let sn_d: f32 = maj_d - d
-                let can_null: bool = sn_d > 0.0 as f32
-                let scale_d: f32 = if can_null { maj_d } else { d }
-                u_sc_d = u_ev * scale_d
-                if !(can_null && (u_sc_d >= d)) {
-                    exit_in_loop = 1
-                    break
-                }
-                let rl_nz: f32 = rl_in * (maj_d / sn_d)
-                let rl_abs: f32 = ffi.fabs_f32(rl_nz)
-                if !(rl_abs < mem.f32_from_bits(0x7f800000)) {
-                    exit_in_loop = 2
-                    break
-                }
-                rl_next = rl_nz
-            } else {
-                rl_next = rl_in
-            }
-            t_cur = t_next
-            rl_in = rl_next
-            u_in = u_next
-            rng_in = rng_in_2
-        }
-        match exit_in_loop {
-            0 => {
-                if stop {
-                    exit_dda_loop = 1
-                    break
-                }
-                cur_tmin = tmin_n
-                vx = vx_n
-                vy = vy_n
-                vz = vz_n
-                v_nt = v_nt_n
-                rl_s = rl_in
-                u_s = u_next
-                rng_s = rng_in_1
-                continue
-            }
-            1 => {
-                exit_dda_loop = 2
-                break
-            }
-            _ => {
-                exit_dda_loop = 3
-                break
-            }
-        }
-    }
-    match exit_dda_loop {
-        0 => {
-            mem.store_i64(rng_sp, rng_s)
-            mem.store_f32(out_rl_scale, rl_s)
-            return 0
-        }
-        1 => {
-            mem.store_i64(rng_sp, rng_in_1)
-            mem.store_f32(out_rl_scale, rl_in)
-            return 0
-        }
-        2 => {
-            let not_abs: bool = !(u_sc_d < (p_abs_fac * d))
-            if not_abs && (p_abs_fac < 1.0 as f32) {
-                mem.store_i64(rng_sp, rng_in_2)
-                let g: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_G)
-                mem.store_f32(out_t, t_next)
-                mem.store_f32(out_rl_scale, rl_in)
-                mem.store_f32(out_g, g)
-                return 1
-            }
-        }
-        _ => {
-        }
-    }
-    mem.store_i64(rng_sp, rng_in_2)
-    return 2
+    let add = vec.fdiv_f32x4(vec.fmul_f32x4(weight, mp.le), splat4(den))
+    codec.write_f32x4(io_L, vec.fadd_f32x4(codec.read_f32x4(io_L), add))
 }
 
-// Fused achromatic NanoVDB delta-tracking supporting BOTH non-emissive clouds and
-// emissive blackbody temperature volumes (dispatches non-emissive to the zero-overhead
-// with 4-wide blackbody_spec4).
-// Returns: -1 = not eligible (fallback), 0 = unscattered, 1 = scattered, 2 = absorbed/terminated.
-pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, first_mode: f32, acc_d: usize, acc_t: usize, rng: usize, lams: rec.F32x4, allow_emit: i32, beta: rec.F32x4, inv_ru_avg: f32, io_L: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
-    let t0_a: usize = mem.stack(4, 4)
-    let t1_a: usize = mem.stack(4, 4)
-    let kind: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_KIND)
-    let is_nv: bool = kind == 4
-    if !(is_nv && (acc_d != 0)) {
+// Wavefront prefetches the first event variate before traversing any
+// cells. VolPath passes -1 and draws it only at an event.
+pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, first_mode: f32, acc_d: usize, acc_t: usize, rng: usize, lams: rec.F32x4, allow_emit: i32, beta: rec.F32x4, ru: rec.F32x4, io_L: usize, out_t: usize, io_rl: usize, out_g: usize) -> i32 {
+    if !nvdb_can_track(med, acc_d) {
         return -1
     }
-    let dgrid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_DENSITY)
-    let maj_grid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_MAJORANT_GRID)
-    let has_mg: bool = maj_grid != 0
-    if !(has_mg && (dgrid != 0)) {
-        return -1
-    }
-    let bp: usize = maj_grid + 1048576
-    let mag: i64 = mem.load_i64(bp)
-    let fl: i64 = mem.load_i64(bp + layout.MED_BAKED_FLAGS)
-    let acc_g: usize = mem.load_usize(acc_d + layout.PBRT_NANO_VDB_ACCESSOR_GRID)
-    let mag_ok: bool = mag == 5567905677702612273
-    let ach_ok: bool = (fl & 1) != 0
-    let acc_ok: bool = acc_g == dgrid
-    if !((mag_ok && ach_ok) && acc_ok) {
-        return -1
-    }
-    if (fl & 2) != 0 {
-        let rc_ne: i32 = medium_nvdb_delta_track_achrom(med, ro, rd_unit, tmax, u_init, first_mode, acc_d, rng, out_t, out_rl_scale, out_g)
-        return rc_ne
-    }
-    let tgrid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_TEMPERATURE)
-    let lscale: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_LE_SCALE)
-    let toff: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_TEMPERATURE_OFFSET)
-    let tsc: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_TEMPERATURE_SCALE)
-    let has_tg: bool = tgrid != 0
-    let lsc_pos: bool = lscale > 0.0 as f32
-    let want_em: bool = allow_emit != 0
-    if (!has_tg && lsc_pos) && want_em {
-        return -1
-    }
-    let mi: usize = (med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM) + layout.TRANSFORM_INVERSE
-    let bnd: rec.Bounds3f = codec.read_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS)
-    let ro_m: rec.Vec3f = linalg_shims.mat4_apply_point(mi, ro)
-    let rd_m: rec.Vec3f = linalg_shims.mat4_apply_vec(mi, rd_unit)
-    let hit: i32 = bounds_intersect_t(bnd, ro_m, rd_m, tmax, t0_a, t1_a)
-    if hit == 0 {
-        mem.store_f32(out_rl_scale, 1.0 as f32)
-        return 0
-    }
-    let t0: f32 = mem.load_f32(t0_a)
-    let t1: f32 = mem.load_f32(t1_a)
-    let data_value: usize = mem.load_usize(dgrid + layout.PBRT_NANO_VDB_GRID_BUFFER)
-    let dsz: i64 = mem.load_i64(dgrid + layout.PBRT_NANO_VDB_GRID_DATA_SIZE)
-    let nv_par: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_PARAMS)
-    let vinv_dg: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_INVERSE_DIAGONAL)
-    let st_sc: f32 = nv_par.x
-    let p_abs_fac: f32 = nv_par.z
-    let inv_dgx: f32 = vinv_dg.x
-    let inv_dgy: f32 = vinv_dg.y
-    let inv_dgz: f32 = vinv_dg.z
-    let pabs_pos: bool = p_abs_fac > 0.0 as f32
-    let iru_pos: bool = inv_ru_avg > 0.0 as f32
-    let iru_abs: f32 = ffi.fabs_f32(inv_ru_avg)
-    let iru_fin: bool = iru_abs < mem.f32_from_bits(0x7f800000)
-    let em0: bool = want_em && has_tg
-    let em1: bool = lsc_pos && pabs_pos
-    let em2: bool = iru_pos && iru_fin
-    let emit_on: bool = (em0 && em1) && em2
-    let emit_base: f32 = lscale * inv_ru_avg
-    let use_at: bool = acc_t != 0
-    let L_init: rec.F32x4 = codec.read_f32x4(io_L)
-    let bp0: rec.Vec3f = bnd.lo
-    let ox_m: f32 = ro_m.x
-    let oy_m: f32 = ro_m.y
-    let oz_m: f32 = ro_m.z
-    let dx_m: f32 = rd_m.x
-    let dy_m: f32 = rd_m.y
-    let dz_m: f32 = rd_m.z
-    let off0: f32 = ox_m - bp0.x
-    let off1: f32 = oy_m - bp0.y
-    let off2: f32 = oz_m - bp0.z
-    let go0: f32 = off0 * inv_dgx
-    let go1: f32 = off1 * inv_dgy
-    let go2: f32 = off2 * inv_dgz
-    let gd0_r: f32 = dx_m * inv_dgx
-    let gd1_r: f32 = dy_m * inv_dgy
-    let gd2_r: f32 = dz_m * inv_dgz
-    let gi0: f32 = go0 + (t0 * gd0_r)
-    let gi1: f32 = go1 + (t0 * gd1_r)
-    let gi2: f32 = go2 + (t0 * gd2_r)
-    let z0: bool = !(gd0_r < 0.0 as f32 || gd0_r > 0.0 as f32)
-    let z1: bool = !(gd1_r < 0.0 as f32 || gd1_r > 0.0 as f32)
-    let z2: bool = !(gd2_r < 0.0 as f32 || gd2_r > 0.0 as f32)
-    let gd0: f32 = if z0 { 0.0 as f32 } else { gd0_r }
-    let gd1: f32 = if z1 { 0.0 as f32 } else { gd1_r }
-    let gd2: f32 = if z2 { 0.0 as f32 } else { gd2_r }
-    let gds0: f32 = if z0 { 1.0 as f32 } else { gd0 }
-    let gds1: f32 = if z1 { 1.0 as f32 } else { gd1 }
-    let gds2: f32 = if z2 { 1.0 as f32 } else { gd2 }
-    let vgd0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, gds0)
-    let vgd1: rec.F32x4 = vec.with_f32x4_1(vgd0, gds1)
-    let vgd: rec.F32x4 = vec.with_f32x4_2(vgd1, gds2)
-    let vinv_gd: rec.F32x4 = vec.fdiv_f32x4(rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 }, vgd)
-    let inv_gd0: f32 = vinv_gd.x
-    let inv_gd1: f32 = vinv_gd.y
-    let inv_gd2: f32 = vinv_gd.z
-    let gv0: f32 = gi0 * 64.0 as f32
-    let gv1: f32 = gi1 * 64.0 as f32
-    let gv2: f32 = gi2 * 64.0 as f32
-    let gfl0: f32 = ffi.floor_f32(gv0)
-    let gfl1: f32 = ffi.floor_f32(gv1)
-    let gfl2: f32 = ffi.floor_f32(gv2)
-    let vx_0: i32 = safe_fptosi_range(gfl0, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vy_0: i32 = safe_fptosi_range(gfl1, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let vz_0: i32 = safe_fptosi_range(gfl2, 0.0 as f32, 63.0 as f32, 0.0 as f32)
-    let aig0: f32 = ffi.fabs_f32(inv_gd0)
-    let aig1: f32 = ffi.fabs_f32(inv_gd1)
-    let aig2: f32 = ffi.fabs_f32(inv_gd2)
-    let dt0_r: f32 = aig0 * 0.015625 as f32
-    let dt1_r: f32 = aig1 * 0.015625 as f32
-    let dt2_r: f32 = aig2 * 0.015625 as f32
-    let dt0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { dt0_r }
-    let dt1: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { dt1_r }
-    let dt2: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { dt2_r }
-    let vdt0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, dt0)
-    let vdt1: rec.F32x4 = vec.with_f32x4_1(vdt0, dt1)
-    let v_dt: rec.F32x4 = vec.with_f32x4_2(vdt1, dt2)
-    let pd0: bool = gd0 >= 0.0 as f32
-    let pd1: bool = gd1 >= 0.0 as f32
-    let pd2: bool = gd2 >= 0.0 as f32
-    let vxp1: i32 = vx_0 + 1
-    let vyp1: i32 = vy_0 + 1
-    let vzp1: i32 = vz_0 + 1
-    let nv0: i32 = if pd0 { vxp1 } else { vx_0 }
-    let nv1: i32 = if pd1 { vyp1 } else { vy_0 }
-    let nv2: i32 = if pd2 { vzp1 } else { vz_0 }
-    let nvp0: f32 = nv0 as f32 * 0.015625 as f32
-    let nvp1: f32 = nv1 as f32 * 0.015625 as f32
-    let nvp2: f32 = nv2 as f32 * 0.015625 as f32
-    let dnv0: f32 = nvp0 - gi0
-    let dnv1: f32 = nvp1 - gi1
-    let dnv2: f32 = nvp2 - gi2
-    let tc0_nz: f32 = t0 + (dnv0 * inv_gd0)
-    let tc1_nz: f32 = t0 + (dnv1 * inv_gd1)
-    let tc2_nz: f32 = t0 + (dnv2 * inv_gd2)
-    let nt0_0: f32 = if z0 { mem.f32_from_bits(0x7f800000) } else { tc0_nz }
-    let nt1_0: f32 = if z1 { mem.f32_from_bits(0x7f800000) } else { tc1_nz }
-    let nt2_0: f32 = if z2 { mem.f32_from_bits(0x7f800000) } else { tc2_nz }
-    let vnt0_0: rec.F32x4 = rec.F32x4 { x: nt0_0, y: 0.0, z: 0.0, w: 0.0 }
-    let vnt0_1: rec.F32x4 = vec.with_f32x4_1(vnt0_0, nt1_0)
-    let vnt0_2: rec.F32x4 = vec.with_f32x4_2(vnt0_1, nt2_0)
-    let v_nt_0: rec.F32x4 = vec.with_f32x4_3(vnt0_2, t1)
-    let st0: i32 = if pd0 { 1 } else { -1 }
-    let st1: i32 = if pd1 { 1 } else { -1 }
-    let st2: i32 = if pd2 { 1 } else { -1 }
-    let lm0: i32 = if pd0 { 64 } else { -1 }
-    let lm1: i32 = if pd1 { 64 } else { -1 }
-    let lm2: i32 = if pd2 { 64 } else { -1 }
-    let nc0: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN0)
-    let nc1: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN1)
-    let nc2: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_COLUMN2)
-    let nb: rec.F32x4 = codec.read_f32x4(bp + layout.MED_BAKED_NV_TRANSLATION)
-    let vox: rec.F32x4 = splat4(ox_m)
-    let voy: rec.F32x4 = splat4(oy_m)
-    let voz: rec.F32x4 = splat4(oz_m)
-    let iro_a: rec.F32x4 = vec.fadd_f32x4(nb, vec.fmul_f32x4(voz, nc2))
-    let iro_b: rec.F32x4 = vec.fadd_f32x4(iro_a, vec.fmul_f32x4(voy, nc1))
-    let v_iro: rec.F32x4 = vec.fadd_f32x4(iro_b, vec.fmul_f32x4(vox, nc0))
-    let vdx: rec.F32x4 = splat4(dx_m)
-    let vdy: rec.F32x4 = splat4(dy_m)
-    let vdz: rec.F32x4 = splat4(dz_m)
-    let ird_a: rec.F32x4 = vec.fmul_f32x4(vdz, nc2)
-    let ird_b: rec.F32x4 = vec.fadd_f32x4(ird_a, vec.fmul_f32x4(vdy, nc1))
-    let v_ird: rec.F32x4 = vec.fadd_f32x4(ird_b, vec.fmul_f32x4(vdx, nc0))
-    let rng_sp: usize = rng + layout.LML_RNG_STATE
-    let rng_st0: i64 = mem.load_i64(rng_sp)
-    let rng_inc: i64 = mem.load_i64(rng + layout.LML_RNG_INCREMENT)
-    var cur_tmin: f32 = t0
-    var vx: i32 = vx_0
-    var vy: i32 = vy_0
-    var vz: i32 = vz_0
-    var v_nt: rec.F32x4 = v_nt_0
-    var rl_s: f32 = 1.0 as f32
-    var u_s: f32 = u_init
-    var rng_s: i64 = rng_st0
-    var L_s: rec.F32x4 = L_init
-    var exit_dda_loop: i32 = 0
-    var rl_in: f32 = 0.0
-    var L_in: rec.F32x4 = rec.zero_f32x4()
-    var t_next: f32 = 0.0
-    var rng_in_1: i64 = 0
-    var d: f32 = 0.0
-    // Wavefront chooses the event before entering the first segment.
-    // VolPath uses a negative sentinel and draws it at each collision.
-    var mode = first_mode
-    var rng_in_2: i64 = 0
-    var L_ev: rec.F32x4 = rec.zero_f32x4()
-    var u_sc_d: f32 = 0.0
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
+    let cache = mem.stack(layout.MED_RAY_CACHE_SIZE, 16)
+    let wave = first_mode >= 0.0 as f32
+    var mode_u = first_mode
+    var state = nvdb_begin(u_init)
+    medium_iter_init_cached(med, ro, rd_unit, tmax, lams, iter, cache, allow_emit)
     loop {
-        let t1_l: f32 = v_nt.w
-        let vx_oob: bool = vx as u32 >= 64 as u32
-        let vy_oob: bool = vy as u32 >= 64 as u32
-        let vz_oob: bool = vz as u32 >= 64 as u32
-        let t_done: bool = !(cur_tmin < t1_l)
-        let vo0: bool = vx_oob || vy_oob
-        if vo0 || (vz_oob || t_done) {
-            exit_dda_loop = 0
-            break
+        state = nvdb_next(iter, rng, state)
+        if state.maj == 0.0 as f32 {
+            return if state.tr == 0.0 as f32 { 2 } else { 0 }
         }
-        let nt0: f32 = v_nt.x
-        let nt1: f32 = v_nt.y
-        let nt2: f32 = v_nt.z
-        let c01: bool = nt0 < nt1
-        let c02: bool = nt0 < nt2
-        let c12: bool = nt1 < nt2
-        let is_ax0: bool = c01 && c02
-        let is_ax1: bool = !c01 && c12
-        let is_ax2: bool = !(is_ax0 || is_ax1)
-        let nt_12: f32 = if is_ax1 { nt1 } else { nt2 }
-        let nt_sel: f32 = if is_ax0 { nt0 } else { nt_12 }
-        let texit: f32 = ffi.minnum_f32(t1_l, nt_sel)
-        let gidx0: i32 = vz << 12
-        let gp: usize = maj_grid + ((gidx0 | (vy << 6)) | vx) as u32 as i64 as usize * 4
-        let maj_d: f32 = mem.load_f32(gp)
-        let vx_p: i32 = vx + st0
-        let vy_p: i32 = vy + st1
-        let vz_p: i32 = vz + st2
-        let vx_n: i32 = if is_ax0 { vx_p } else { vx }
-        let vy_n: i32 = if is_ax1 { vy_p } else { vy }
-        let vz_n: i32 = if is_ax2 { vz_p } else { vz }
-        let v_nt_p: rec.F32x4 = vec.fadd_f32x4(v_nt, v_dt)
-        let vm0: rec.Flagx4 = vec.with_flagx4_0(rec.Flagx4 { x: false, y: false, z: false, w: false }, is_ax0)
-        let vm1: rec.Flagx4 = vec.with_flagx4_1(vm0, is_ax1)
-        let vmask: rec.Flagx4 = vec.with_flagx4_2(vm1, is_ax2)
-        let v_nt_n: rec.F32x4 = vec.select_f32x4(vmask, v_nt_p, v_nt)
-        let hl0: bool = vx_p == lm0
-        let hl1: bool = vy_p == lm1
-        let hl2: bool = vz_p == lm2
-        let hm0: bool = is_ax0 && hl0
-        let hm1: bool = is_ax1 && hl1
-        let hm2: bool = is_ax2 && hl2
-        let hit_lim: bool = (hm0 || hm1) || hm2
-        let stop: bool = !(nt_sel < t1_l) || hit_lim
-        let tmin_n: f32 = if stop { t1_l } else { texit }
-        let sigma_maj: f32 = st_sc * maj_d
-        let has_maj: bool = sigma_maj > 0.0 as f32
-        if !(has_maj && (cur_tmin < texit)) {
-            if stop {
-                exit_dda_loop = 0
-                break
-            }
-            cur_tmin = tmin_n
-            vx = vx_n
-            vy = vy_n
-            vz = vz_n
-            v_nt = v_nt_n
-            continue
+        if spectrum.spec_is_black(beta) != 0 {
+            return 2
         }
-        let inv_maj_d: f32 = 1.0 as f32 / maj_d
-        var t_cur: f32 = cur_tmin
-        rl_in = rl_s
-        var u_in: f32 = u_s
-        var rng_in: i64 = rng_s
-        L_in = L_s
-        var u_next: f32 = 0.0
-        var exit_in_loop: i32 = 0
-        loop {
-            let dt_step: f32 = sampling.sample_exponential(u_in, sigma_maj)
-            t_next = t_cur + dt_step
-            let rng1_p: rec.F32I64Result = pcg32_step_f32(rng_in, rng_inc)
-            u_next = rng1_p.a
-            rng_in_1 = rng1_p.b
-            if !(t_next < texit) {
-                exit_in_loop = 0
-                break
-            }
-            let vt: rec.F32x4 = splat4(t_next)
-            d = nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc_d, dgrid, data_value, dsz, vec.fadd_f32x4(v_iro, vec.fmul_f32x4(vt, v_ird)))
-            let rng2_p: rec.F32I64Result = pcg32_step_f32(rng_in_1, rng_inc)
-            let u_ev = if first_mode >= 0.0 { mode } else { rng2_p.a }
-            mode = rng2_p.a
-            rng_in_2 = rng2_p.b
-            var rl_next: f32 = 0.0
-            var L_next: rec.F32x4 = rec.zero_f32x4()
-            if d > 0.0 as f32 {
-                if emit_on {
-                    let pmx: f32 = ox_m + (t_next * dx_m)
-                    let pmy: f32 = oy_m + (t_next * dy_m)
-                    let pmz: f32 = oz_m + (t_next * dz_m)
-                    let pm0: rec.Vec3f = rec.Vec3f { x: pmx, y: 0.0, z: 0.0 }
-                    let pm1: rec.Vec3f = vec.with_vec3f_1(pm0, pmy)
-                    let pm: rec.Vec3f = vec.with_vec3f_2(pm1, pmz)
-                    var t_raw: f32 = 0.0
-                    if use_at {
-                        let idx_t: rec.Vec3f = nanovdb.nanovdb_world_to_index_point(tgrid, pm)
-                        let t_raw_c: f32 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc_t, idx_t)
-                        t_raw = t_raw_c
-                    } else {
-                        let t_raw_u: f32 = nanovdb.nanovdb_sample_trilinear_world(tgrid, pm)
-                        t_raw = t_raw_u
-                    }
-                    let t_adj: f32 = (t_raw - toff) * tsc
-                    if t_adj > 100.0 as f32 {
-                        let bb: rec.F32x4 = blackbody_spec4(lams, t_adj)
-                        let vw_em: rec.F32x4 = splat4((p_abs_fac * (d * inv_maj_d)) * emit_base)
-                        let L_em: rec.F32x4 = vec.fadd_f32x4(L_in, vec.fmul_f32x4(vec.fmul_f32x4(beta, bb), vw_em))
-                        L_ev = L_em
-                    } else {
-                        L_ev = L_in
-                    }
-                } else {
-                    L_ev = L_in
-                }
-                let sn_d: f32 = maj_d - d
-                let can_null: bool = sn_d > 0.0 as f32
-                let scale_d: f32 = if can_null { maj_d } else { d }
-                u_sc_d = u_ev * scale_d
-                if !(can_null && (u_sc_d >= d)) {
-                    exit_in_loop = 1
-                    break
-                }
-                let rl_nz: f32 = rl_in * (maj_d / sn_d)
-                let rl_abs: f32 = ffi.fabs_f32(rl_nz)
-                if !(rl_abs < mem.f32_from_bits(0x7f800000)) {
-                    exit_in_loop = 2
-                    break
-                }
-                rl_next = rl_nz
-                L_next = L_ev
-            } else {
-                rl_next = rl_in
-                L_next = L_in
-            }
-            t_cur = t_next
-            rl_in = rl_next
-            u_in = u_next
-            rng_in = rng_in_2
-            L_in = L_next
+        let mp = medium_sample_point_ray(med, ro, rd_unit, state.t, lams, acc_d, acc_t, cache)
+        nvdb_add_emission(wave, beta, ru, state, mp, io_L)
+        if !wave {
+            mode_u = film_camera.rng_uniform_f32(rng)
         }
-        match exit_in_loop {
-            0 => {
-                if stop {
-                    exit_dda_loop = 1
-                    break
-                }
-                cur_tmin = tmin_n
-                vx = vx_n
-                vy = vy_n
-                vz = vz_n
-                v_nt = v_nt_n
-                rl_s = rl_in
-                u_s = u_next
-                rng_s = rng_in_1
-                L_s = L_in
-                continue
+        let mode = medium_event_mode(mp.sigma_a.x, mp.sigma_s.x, state.maj, mode_u)
+        if mode == 0 {
+            return 2
+        }
+        if mode == 1 {
+            if !(state.tr * mp.sigma_s.x > 0.0 as f32) || spectrum.spec_is_black(ru) != 0 {
+                return 2
             }
-            1 => {
-                exit_dda_loop = 2
-                break
-            }
-            _ => {
-                exit_dda_loop = 3
-                break
-            }
+            mem.store_f32(out_t, state.t)
+            mem.store_f32(out_g, mp.phase_g)
+            return 1
+        }
+        let sn = ffi.maxnum_f32(0.0, (state.maj - mp.sigma_a.x) - mp.sigma_s.x)
+        let null_pdf = state.tr * sn
+        if !(null_pdf > 0.0 as f32) {
+            return 2
+        }
+        let ratio = splat4((state.tr * state.maj) / null_pdf)
+        codec.write_f32x4(io_rl, vec.fmul_f32x4(codec.read_f32x4(io_rl), ratio))
+        if wave {
+            mode_u = film_camera.rng_uniform_f32(rng)
+        }
+        if spectrum.spec_is_black(ru) != 0 {
+            return 2
         }
     }
-    match exit_dda_loop {
-        0 => {
-            codec.write_f32x4(io_L, L_s)
-            mem.store_i64(rng_sp, rng_s)
-            mem.store_f32(out_rl_scale, rl_s)
-            return 0
-        }
-        1 => {
-            codec.write_f32x4(io_L, L_in)
-            mem.store_i64(rng_sp, rng_in_1)
-            mem.store_f32(out_rl_scale, rl_in)
-            return 0
-        }
-        2 => {
-            let not_abs: bool = !(u_sc_d < (p_abs_fac * d))
-            if not_abs && (p_abs_fac < 1.0 as f32) {
-                codec.write_f32x4(io_L, L_ev)
-                mem.store_i64(rng_sp, rng_in_2)
-                let g: f32 = mem.load_f32(med + layout.PBRT_MEDIUM_G)
-                mem.store_f32(out_t, t_next)
-                mem.store_f32(out_rl_scale, rl_in)
-                mem.store_f32(out_g, g)
-                return 1
-            }
-        }
-        _ => {
-        }
-    }
-    codec.write_f32x4(io_L, L_ev)
-    mem.store_i64(rng_sp, rng_in_2)
-    return 2
 }

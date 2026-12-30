@@ -15,14 +15,11 @@
 }
 
 declare float @llvm.sqrt.f32(float)
-declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare float @lml_powf(float, float) memory(none)
-declare double @llvm.fma.f64(double, double, double)
-declare float @llvm.copysign.f32(float, float)
+declare float @pbrt_cpu_powf(float, float) memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @pbrt_lerp(float, float, float) memory(none)
 declare i32 @pbrt_find_interval_f32(ptr readonly captures(none), i32, float) memory(read)
@@ -578,75 +575,20 @@ entry:
 ; Blackbody & PiecewiseLinear / DenselySampled Spectra
 ; ============================================================================
 
-declare float @llvm.fma.f32(float, float, float)
+declare float @pbrt_cpu_expf(float) nounwind memory(none)
+declare <4 x float> @pbrt_cpu_exp4f(<4 x float>) nounwind memory(none)
 
-; pbrt-v4 util/math.h: the same cubic and binary32 exponent cutoff, not
-; the differently approximated general-purpose lml_expf_approx.
+; v4 util/math.h keeps FastExp in the active renderer precision.
 define dso_local float @pbrt_fast_exp(float %x) nounwind memory(none) alwaysinline {
 entry:
-  %xp = fmul float %x, f0x3FB8AA3B
-  %normal = fcmp oge float %xp, -127.0
-  br i1 %normal, label %high, label %low
-low:
-  %nan = fcmp uno float %x, %x
-  %zero = select i1 %nan, float %x, float 0.0
-  ret float %zero
-high:
-  %over = fcmp oge float %xp, 128.0
-  br i1 %over, label %inf, label %eval
-inf:
-  ret float f0x7F800000
-eval:
-  %floor = call float @llvm.floor.f32(float %xp)
-  %i = fptosi float %floor to i32
-  %f = fsub float %xp, %floor
-  %q2 = call float @llvm.fma.f32(float %f, float f0x3DA00AC9, float f0x3E679A0B)
-  %q1 = call float @llvm.fma.f32(float %f, float %q2, float f0x3F321004)
-  %p = call float @llvm.fma.f32(float %f, float %q1, float 1.0)
-  %bits = bitcast float %p to i32
-  %bias = lshr i32 %bits, 23
-  %e = add i32 %bias, %i
-  %small = icmp sle i32 %e, 0
-  %big = icmp sge i32 %e, 255
-  %exp = shl i32 %e, 23
-  %mantissa = and i32 %bits, 8388607
-  %raw = or i32 %mantissa, %exp
-  %v = bitcast i32 %raw to float
-  %hi = select i1 %big, float f0x7F800000, float %v
-  %res = select i1 %small, float 0.0, float %hi
-  ret float %res
+  %r = call float @pbrt_cpu_expf(float %x)
+  ret float %r
 }
 
-; SampleT_maj & Blackbody use the same cubic polynomial as scalar FastExp in 4-wide SIMD.
 define dso_local <4 x float> @pbrt_fast_exp4(<4 x float> %x) nounwind memory(none) alwaysinline {
 entry:
-  %xp = fmul <4 x float> %x, <float f0x3FB8AA3B, float f0x3FB8AA3B, float f0x3FB8AA3B, float f0x3FB8AA3B>
-  %under = fcmp ult <4 x float> %xp, <float -127.0, float -127.0, float -127.0, float -127.0>
-  %over = fcmp oge <4 x float> %xp, <float 128.0, float 128.0, float 128.0, float 128.0>
-  %xp_c0 = select <4 x i1> %under, <4 x float> zeroinitializer, <4 x float> %xp
-  %xp_safe = select <4 x i1> %over, <4 x float> zeroinitializer, <4 x float> %xp_c0
-  %floor = call <4 x float> @llvm.floor.v4f32(<4 x float> %xp_safe)
-  %i = fptosi <4 x float> %floor to <4 x i32>
-  %f = fsub <4 x float> %xp_safe, %floor
-  %q2 = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> <float f0x3DA00AC9, float f0x3DA00AC9, float f0x3DA00AC9, float f0x3DA00AC9>, <4 x float> <float f0x3E679A0B, float f0x3E679A0B, float f0x3E679A0B, float f0x3E679A0B>)
-  %q1 = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> %q2, <4 x float> <float f0x3F321004, float f0x3F321004, float f0x3F321004, float f0x3F321004>)
-  %p = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> %q1, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
-  %bits = bitcast <4 x float> %p to <4 x i32>
-  %bias = lshr <4 x i32> %bits, <i32 23, i32 23, i32 23, i32 23>
-  %e = add <4 x i32> %bias, %i
-  %small = icmp sle <4 x i32> %e, zeroinitializer
-  %big = icmp sge <4 x i32> %e, <i32 255, i32 255, i32 255, i32 255>
-  %exp = shl <4 x i32> %e, <i32 23, i32 23, i32 23, i32 23>
-  %mantissa = and <4 x i32> %bits, <i32 8388607, i32 8388607, i32 8388607, i32 8388607>
-  %raw = or <4 x i32> %mantissa, %exp
-  %v = bitcast <4 x i32> %raw to <4 x float>
-  %hi = select <4 x i1> %big, <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>, <4 x float> %v
-  %eval_r = select <4 x i1> %small, <4 x float> zeroinitializer, <4 x float> %hi
-  %r_over = select <4 x i1> %over, <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>, <4 x float> %eval_r
-  %nan = fcmp uno <4 x float> %x, %x
-  %low_v = select <4 x i1> %nan, <4 x float> %x, <4 x float> zeroinitializer
-  %res = select <4 x i1> %under, <4 x float> %low_v, <4 x float> %r_over
-  ret <4 x float> %res
+  %r = call <4 x float> @pbrt_cpu_exp4f(<4 x float> %x)
+  ret <4 x float> %r
 }
 
 define dso_local float @pbrt_blackbody(float %lambda_nm, float %T) nounwind memory(none) {
@@ -926,163 +868,15 @@ do_lerp:
 ; SampledWavelengths (Visible importance sampling + CIE XYZ / Y conversion)
 ; ============================================================================
 
-; FP32 CPU visible sampling. As in the C port, use the fdlibm reductions
-; for log1p and expm1 and the Arm expf cubic (see c/LICENSES). These kernels
-; are bounded by the wavelength range, not replacements for general libm.
-define internal float @visible_log1p(float %arg) nounwind memory(none) {
-entry:
-  %small = fcmp olt float %arg, f0x3ED413CD
-  br i1 %small, label %series, label %reduce
-reduce:
-  ; Reduce 1 + arg = 2^k (1 + f) about sqrt(2), keeping its rounding error.
-  %u = fadd float 1.0, %arg
-  %big = fcmp oge float %u, 2.0
-  %d0 = fsub float %u, %arg
-  %e0 = fsub float 1.0, %d0
-  %d1 = fsub float %u, 1.0
-  %e1 = fsub float %arg, %d1
-  %lost = select i1 %big, float %e0, float %e1
-  %correction = fdiv float %lost, %u
-  %bits = bitcast float %u to i32
-  %frac = and i32 %bits, 8388607
-  %upper = icmp uge i32 %frac, 3474679
-  %bias = select i1 %upper, i32 126, i32 127
-  %exp = lshr i32 %bits, 23
-  %power = sub i32 %exp, %bias
-  %kf = sitofp i32 %power to float
-  %shifted = shl i32 %bias, 23
-  %mb = or i32 %frac, %shifted
-  %m = bitcast i32 %mb to float
-  %red = fsub float %m, 1.0
-  br label %series
-series:
-  %k = phi float [ 0.0, %entry ], [ %kf, %reduce ]
-  %err = phi float [ 0.0, %entry ], [ %correction, %reduce ]
-  %f = phi float [ %arg, %entry ], [ %red, %reduce ]
-  %den = fadd float 2.0, %f
-  %s = fdiv float %f, %den
-  %q = fmul float %s, %s
-  %half = fmul float 0.5, %f
-  %h = fmul float %half, %f
-  %m0 = fmul float %q, f0x3E178897
-  %p0 = fadd float f0x3E1CD04F, %m0
-  %m1 = fmul float %q, %p0
-  %p1 = fadd float f0x3E3A3325, %m1
-  %m2 = fmul float %q, %p1
-  %p2 = fadd float f0x3E638E29, %m2
-  %m3 = fmul float %q, %p2
-  %p3 = fadd float f0x3E924925, %m3
-  %m4 = fmul float %q, %p3
-  %p4 = fadd float f0x3ECCCCCD, %m4
-  %m5 = fmul float %q, %p4
-  %p5 = fadd float f0x3F2AAAAB, %m5
-  %poly = fmul float %q, %p5
-  %hs = fadd float %h, %poly
-  %t = fmul float %s, %hs
-  %lo = fmul float %k, f0x3717F7D1
-  %high = fmul float %k, f0x3F317180
-  %c = fadd float %lo, %err
-  %tail = fadd float %t, %c
-  %d = fsub float %h, %tail
-  %diff = fsub float %d, %f
-  %l = fsub float %high, %diff
-  ret float %l
-}
+declare float @pbrt_cpu_atanhf(float) nounwind memory(none)
+declare float @pbrt_cpu_coshf(float) nounwind memory(none)
 
-; 2^(j/32) used only by the binary64 range reduction inside expf.
-@visible_exp_scale = private unnamed_addr constant [32 x double] [
-  double f0x3FF0000000000000, double f0x3FF059B0D3158574, double f0x3FF0B5586CF9890F, double f0x3FF11301D0125B51,
-  double f0x3FF172B83C7D517B, double f0x3FF1D4873168B9AA, double f0x3FF2387A6E756238, double f0x3FF29E9DF51FDEE1,
-  double f0x3FF306FE0A31B715, double f0x3FF371A7373AA9CB, double f0x3FF3DEA64C123422, double f0x3FF44E086061892D,
-  double f0x3FF4BFDAD5362A27, double f0x3FF5342B569D4F82, double f0x3FF5AB07DD485429, double f0x3FF6247EB03A5585,
-  double f0x3FF6A09E667F3BCD, double f0x3FF71F75E8EC5F74, double f0x3FF7A11473EB0187, double f0x3FF82589994CCE13,
-  double f0x3FF8ACE5422AA0DB, double f0x3FF93737B0CDC5E5, double f0x3FF9C49182A3F090, double f0x3FFA5503B23E255D,
-  double f0x3FFAE89F995AD3AD, double f0x3FFB7F76F2FB5E47, double f0x3FFC199BDD85529C, double f0x3FFCB720DCEF9069,
-  double f0x3FFD5818DCFBA487, double f0x3FFDFC97337B9B5F, double f0x3FFEA4AFA2A490DA, double f0x3FFF50765B6E4540
-], align 64
-
-define internal float @visible_cosh(float %arg) nounwind memory(none) {
-entry:
-  %x = call float @llvm.fabs.f32(float %arg)
-  %small = fcmp olt float %x, f0x3EB17218
-  br i1 %small, label %expm1, label %exp
-expm1:
-  %half = fmul float %x, 0.5
-  %q = fmul float %x, %half
-  %m0 = fmul float %q, f0xB457EDBB
-  %p0 = fadd float f0x36867E54, %m0
-  %m1 = fmul float %q, %p0
-  %p1 = fadd float f0xB8A670CE, %m1
-  %m2 = fmul float %q, %p1
-  %p2 = fadd float f0x3AD00D01, %m2
-  %m3 = fmul float %q, %p2
-  %p3 = fadd float f0xBD088889, %m3
-  %poly = fmul float %q, %p3
-  %r = fadd float 1.0, %poly
-  %rh = fmul float %r, %half
-  %t = fsub float 3.0, %rh
-  %xt = fmul float %x, %t
-  %den = fsub float 6.0, %xt
-  %num = fsub float %r, %t
-  %rat = fdiv float %num, %den
-  %e = fmul float %q, %rat
-  %xe = fmul float %x, %e
-  %d = fsub float %xe, %q
-  %m = fsub float %x, %d
-  %p = fadd float 1.0, %m
-  %twice = fadd float %p, %p
-  %mm = fmul float %m, %m
-  %quot = fdiv float %mm, %twice
-  %near = fadd float 1.0, %quot
-  ret float %near
-exp:
-  ; The PDF's support test bounds x by 2.1024, hence 16 <= i <= 97.
-  %xd = fpext float %x to double
-  %z = fmul double %xd, f0x40471547652B82FE
-  %round = fadd double %z, 0.5
-  %i = fptoui double %round to i32
-  %id = uitofp i32 %i to double
-  %zi = fsub double %z, %id
-  %rem = fmul double %zi, 0.03125
-  %rr = fmul double %rem, %rem
-  %a = call double @llvm.fma.f64(double f0x3FAC6AF84B912394, double %rem, double f0x3FCEBFCE50FAC4F3)
-  %b = call double @llvm.fma.f64(double f0x3FE62E42FF0C52D6, double %rem, double 1.0)
-  %fit = call double @llvm.fma.f64(double %a, double %rr, double %b)
-  %index = and i32 %i, 31
-  %power = lshr i32 %i, 5
-  %ip = shl i32 1, %power
-  %pow2 = uitofp i32 %ip to double
-  %ptr = getelementptr [32 x double], ptr @visible_exp_scale, i32 0, i32 %index
-  %factor = load double, ptr %ptr, align 8
-  %scale = fmul double %factor, %pow2
-  %value = fmul double %scale, %fit
-  %ef = fptrunc double %value to float
-  %positive = fmul float 0.5, %ef
-  %negative = fdiv float 0.5, %ef
-  %far = fadd float %positive, %negative
-  ret float %far
-}
-
-; v4 SampleVisibleWavelengths. Use the FP32 atanh identity
-; sign(x) * log1p(2a/(1-a))/2, a=abs(x). For a < 1/2 form the
-; correction 2a*a/(1-a) separately so 1+a cannot round away a small x.
 define dso_local float @pbrt_sample_visible_wavelength(float %u) nounwind memory(none) {
 entry:
   ; Round both products separately. The FP32 endpoint then has a positive PDF.
   %scaled = fmul float f0x3FE9EB96, %u
   %x = fsub float f0x3F5B5E7F, %scaled
-  %a = call float @llvm.fabs.f32(float %x)
-  %twice = fadd float %a, %a
-  %den = fsub float 1.0, %a
-  %small = fcmp olt float %a, 0.5
-  %corr = fmul float %twice, %a
-  %num = select i1 %small, float %corr, float %twice
-  %base = select i1 %small, float %twice, float 0.0
-  %q = fdiv float %num, %den
-  %arg = fadd float %base, %q
-  %l = call float @visible_log1p(float %arg)
-  %half = fmul float %l, 0.5
-  %ath = call float @llvm.copysign.f32(float %half, float %x)
+  %ath = call float @pbrt_cpu_atanhf(float %x)
   %offset = fmul float f0x430AE38E, %ath
   %lambda = fsub float 538.0, %offset
   ret float %lambda
@@ -1099,7 +893,7 @@ ret0:
 compute:
   %d = fsub float %lambda, 538.0
   %arg = fmul float f0x3BEBEDFA, %d
-  %ch = call float @visible_cosh(float %arg)
+  %ch = call float @pbrt_cpu_coshf(float %arg)
   %ch2 = fmul float %ch, %ch
   %res = fdiv float f0x3B811979, %ch2 ; 0.0039398042 / cosh^2(...)
   ret float %res

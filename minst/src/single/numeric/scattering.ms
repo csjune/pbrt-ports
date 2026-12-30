@@ -8,19 +8,11 @@ use numeric.sampling
 use std.native as mem
 
 pub fn sincos(x: f32) -> rec.F32F32Result {
-    let sp: usize = mem.stack(4, 8)
-    let cp: usize = mem.stack(4, 8)
-    ffi.lml_sincosf(x, sp, cp)
-    let s: f32 = mem.load_f32(sp)
-    let c: f32 = mem.load_f32(cp)
-    let a: rec.F32F32Result = rec.F32F32Result { a: s, b: 0.0 }
-    let pair: rec.F32F32Result = vec.with_f32_f32_result_1(a, c)
-    return pair
+    return ffi.lml_sampling_sincosf(x)
 }
 
 pub fn fast_sincosf(x: f32) -> rec.F32F32Result {
-    let result: rec.F32F32Result = ffi.lml_sampling_sincosf(x)
-    return result
+    return sincos(x)
 }
 
 pub fn reflect(wo: rec.Vec3f, n: rec.Vec3f) -> rec.Vec3f {

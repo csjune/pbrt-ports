@@ -461,21 +461,6 @@ fn make_tr(r_in: f32, remap: i32) -> rec.TrowbridgeReitz {
     return r
 }
 
-fn hair_asin(x: f32) -> f32 {
-    let yd: f64 = ffi.lml_safe_asin_f64(x as f64)
-    return yd as f32
-}
-
-fn hair_log(x: f32) -> f32 {
-    let yd: f64 = ffi.lml_log(x as f64)
-    return yd as f32
-}
-
-fn hair_cos(x: f32) -> f32 {
-    let yd: f64 = ffi.lml_cos(x as f64)
-    return yd as f32
-}
-
 // Cache only the final log term or the denominator. Folding 1/v into
 // the log term changes the cancellation at small longitudinal widths.
 fn hair_mp_prep(v: f32, out_c: usize, out_small: usize) {
@@ -521,7 +506,7 @@ fn hair_cdf_limits(s: f32) -> rec.F32F32Result {
 
 fn hair_sample_trimmed_logistic(u_in: f32, s: f32, ca: f32, cb: f32) -> f32 {
     let a: f32 = (1.0 as f32 - u_in) * ca
-    let lg: f32 = hair_log((1.0 as f32 / (a + (u_in * cb))) - 1.0 as f32)
+    let lg: f32 = ffi.lml_logf((1.0 as f32 / (a + (u_in * cb))) - 1.0 as f32)
     let x: f32 = materials.clamp_nan_b(-s * lg, -3.1415927 as f32, 3.1415927 as f32)
     return x
 }
@@ -762,7 +747,7 @@ fn hair_prepare(sto: f32, cto: f32, eta: f32, h: f32, sa: rec.F32x4, ap4: usize,
         mem.store_f32(pdf4 + 8, r2)
         mem.store_f32(pdf4 + 12, r3)
     }
-    let gt: f32 = hair_asin(sgt)
+    let gt: f32 = ffi.lml_safe_asinf(sgt)
     return gt
 }
 
@@ -912,7 +897,7 @@ fn hair_eval_core(mp: usize, bflags: i32, wo: rec.Vec3f, wi: rec.Vec3f, h: f32, 
     let wiz: f32 = wi.z
     let sto: f32 = wo.x + 0.0 as f32
     let cto: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (sto * sto))
-    let go: f32 = hair_asin(h)
+    let go: f32 = ffi.lml_safe_asinf(h)
     let sti: f32 = wi.x + 0.0 as f32
     let cti: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (sti * sti))
     let phi_i: f32 = ffi.lml_atan2f(wiz, wi.y)
@@ -1084,7 +1069,7 @@ fn hair_sample(mp: usize, bflags: i32, wo: rec.Vec3f, uc_in: f32, u: rec.Vec2f, 
     let sto: f32 = wo.x + 0.0 as f32
     let cto: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (sto * sto))
     let phi_o: f32 = ffi.lml_atan2f(wo.z, wo.y)
-    let go: f32 = hair_asin(h)
+    let go: f32 = ffi.lml_safe_asinf(h)
     let eta: f32 = safe_eta_b(eta_in)
     let gt: f32 = hair_prepare(sto, cto, eta, h, sa, ap4, pdf4)
     let vsto: rec.F32x4 = materials.spec_splat(sto)
@@ -1116,10 +1101,10 @@ fn hair_sample(mp: usize, bflags: i32, wo: rec.Vec3f, uc_in: f32, u: rec.Vec2f, 
     let u0m: f32 = ffi.maxnum_f32(u0, 1e-5 as f32)
     let omu0: f32 = 1.0 as f32 - u0
     let en2ov: f32 = spectrum.fast_exp(-2.0 as f32 / vp_s)
-    let lg_v: f32 = hair_log(u0m + (omu0 * en2ov))
+    let lg_v: f32 = ffi.lml_logf(u0m + (omu0 * en2ov))
     let cosT: f32 = 1.0 as f32 + (vp_s * lg_v)
     let sinT: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (cosT * cosT))
-    let cosP: f32 = hair_cos(6.2831855 as f32 * u.y)
+    let cosP: f32 = ffi.lml_cosf(6.2831855 as f32 * u.y)
     let sti0: f32 = -cosT * vec.at_f32x4(stp4, p_sel as i32)
     let sti: f32 = sti0 + ((sinT * cosP) * vec.at_f32x4(ctp4, p_sel as i32))
     let cti: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (sti * sti))
@@ -2470,12 +2455,12 @@ pub fn bsdf_sample(mats: usize, mat_id: i32, textures: usize, ns: rec.Vec3f, uv:
 
 // v4 HashFloat(p, wo, m0, m1). Preserve the Float bit patterns and the two
 // 64-bit handles, using stable material IDs rather than process addresses.
-fn mix_hash_u(p: rec.Vec3f, wo: rec.Vec3f, m0: i32, m1: i32) -> f32 {
+fn mix_hash_u(p: rec.Vec3f, wo: rec.Vec3f, m0: i64, m1: i64) -> f32 {
     let key: usize = mem.stack(40, 8)
     codec.write_vec3f(key, p)
     codec.write_vec3f(key + 12, wo)
-    mem.store_i64(key + 24, m0 as i64)
-    mem.store_i64(key + 32, m1 as i64)
+    mem.store_i64(key + 24, m0)
+    mem.store_i64(key + 32, m1)
     let hash: i64 = ffi.lml_murmur_hash64a(key, 40 as i64, 0)
     return hash as i32 as u32 as f32 * 2.3283064e-10 as f32
 }
@@ -2520,7 +2505,10 @@ pub fn resolve_mix_material_diff(mats: usize, n_mats: i32, mat_id: i32, textures
             if amt0 >= 1.0 as f32 {
                 next = m1
             } else {
-                let u: f32 = mix_hash_u(si_p, si_wo, m0, m1)
+                let named = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED1) == 1
+                let k0 = if named { mem.load_i64(mp + layout.PBRT_MATERIAL_BAKED0) } else { m0 as i64 }
+                let k1 = if named { mem.load_i64(mp + layout.PBRT_MATERIAL_BAKED0 + 8) } else { m1 as i64 }
+                let u: f32 = mix_hash_u(si_p, si_wo, k0, k1)
                 let picked: i32 = if amt0 < u { m0 } else { m1 }
                 next = picked
             }

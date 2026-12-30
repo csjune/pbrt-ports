@@ -14,6 +14,8 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
+use render.film_aux
+use render.realistic_cam
 use render.film_camera
 use scene.parser
 use scene.scene
@@ -163,6 +165,58 @@ fn run_scene_seeded(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: 
     ffi.lml_img_free(img)
     scene.scene_free(sc)
     return mean
+}
+
+fn test_p7_budget() {
+    p7_begin(mem.literal("phase7/mlt_continuous_budget"))
+    let density = mem.stack(4, 4)
+    p7_chk(mlt.mutation_budget(0.375, 1, density) == 1)
+    p7_chk(mem.load_f32(density) == 1.0 as f32 / 0.375 as f32)
+    p7_chk(mlt.mutation_budget(1.875, 1, density) == 2)
+    p7_chk(mem.load_f32(density) == 2.0 as f32 / 1.875 as f32)
+    p7_chk(mlt.mutation_budget(1.875, 8, density) == 15)
+    p7_chk(mem.load_f32(density) == 8.0)
+    p7_chk(mlt.mutation_budget(0.0, 1, density) == 0)
+    p7_chk(mlt.mutation_budget(mem.f32_from_bits(0x7f800000), 1, density) == 0)
+    p7_chk(mlt.mutation_budget(9223372036854775808.0, 1, density) == 0)
+    // The product of the chain index and total would overflow i64.
+    let total: i64 = 9223372036854771712
+    let chains: i64 = 2147483647
+    p7_chk(mlt.chain_mutations(total, chains, 0) == 4294967297)
+    p7_chk(mlt.chain_mutations(total, chains, chains / 2) == 4294967297)
+    p7_chk(mlt.chain_mutations(total, chains, chains - 1) == 4294967298)
+    p7_chk(mlt.chain_mutations(2, 7, 3) == 1)
+    p7_chk(mlt.chain_mutations(2, 7, 4) == 0)
+    p7_end()
+}
+
+fn test_p7_hero() {
+    p7_begin(mem.literal("phase7/terminated_spectral_splats"))
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let bucket = mem.stack(layout.BUCKET_SIZE, 8)
+    mem.fill(film, 0, layout.PBRT_FILM_SIZE)
+    mem.fill(bucket, 0, layout.BUCKET_SIZE)
+    mem.store_i32(film + layout.PBRT_FILM_WIDTH, 1)
+    mem.store_i32(film + layout.PBRT_FILM_HEIGHT, 1)
+    mem.store_i32(film + layout.PBRT_FILM_FLAGS, 2)
+    mem.store_f32(film + layout.PBRT_FILM_MAX_COMPONENT, 4.0)
+    let options = film + layout.PBRT_FILM_OPTIONS
+    mem.store_i32(options + layout.FILM_OPTIONS_N_BUCKETS, 1)
+    mem.store_f32(options + layout.FILM_OPTIONS_WAVELENGTH_MIN, 400.0)
+    mem.store_f32(options + layout.FILM_OPTIONS_WAVELENGTH_MAX, 700.0)
+    mem.store_usize(film + layout.PBRT_FILM_AUX, bucket)
+    let sw = rec.SampledWavelengths {
+        lambda: rec.F32x4 { x: 500.0, y: 525.0, z: 550.0, w: 575.0 },
+        density: rec.F32x4 { x: 0.25, y: 0.0, z: 0.0, w: 0.0 }
+    }
+    let L = rec.F32x4 { x: 2.0, y: 1024.0, z: 1024.0, w: 1024.0 }
+    film_aux.spectral_sample(film, 0, 0, L, sw, 1.0)
+    film_aux.spectral_splat(film, 0, L, sw, 1.0)
+    p7_chk(mem.load_f64(bucket) > 854.0)
+    p7_chk(mem.load_f64(bucket + layout.BUCKET_SPLAT) == 2.0)
+    film_aux.spectral_splat(film, 0, vec.with_f32x4_0(L, 8.0), sw, 1.0)
+    p7_chk(mem.load_f64(bucket + layout.BUCKET_SPLAT) == 6.0)
+    p7_end()
 }
 
 fn test_p7_unit() {
@@ -459,6 +513,129 @@ fn test_p7_mlt_streams() {
     p7_end()
 }
 
+fn check_reverse(cam: usize, film: usize, ref: rec.Vec3f, position: f32, direction: f32, weight: f32, pdf: f32, x: f32, y: f32) {
+    let sample = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    let pos = mem.stack(4, 4)
+    let dir = mem.stack(4, 4)
+    let is_valid = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, ref, rec.Vec2f { x: 0.75, y: 0.5 }, sample)
+    p7_chk((is_valid != 0) == (weight > 0.0))
+    if is_valid == 0 {
+        return
+    }
+    let lens = codec.read_vec3f(sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS)
+    let d = linalg_shims.vec3_neg(codec.read_vec3f(sample + layout.BDPT_CAMERA_WI_SAMPLE_WI))
+    let raster = codec.read_vec2f(sample + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
+    let we = bdpt.bdpt_camera_we(cam, film, 0.0, lens, d, 0)
+    bdpt.bdpt_camera_pdf_we(cam, film, 0.0, lens, d, pos, dir)
+    let eps: f32 = 0.00001
+    p7_chk(rel_close(we, weight, eps))
+    p7_chk(rel_close(mem.load_f32(pos), position, eps))
+    p7_chk(rel_close(mem.load_f32(dir), direction, eps))
+    p7_chk(rel_close(mem.load_f32(sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT), weight, eps))
+    p7_chk(rel_close(mem.load_f32(sample + layout.BDPT_CAMERA_WI_SAMPLE_PDF), pdf, eps))
+    p7_chk(rel_close(mem.load_f32(sample + layout.BDPT_CAMERA_WI_SAMPLE_DIRECTION_PDF), direction, eps))
+    if x >= 0.0 {
+        p7_chk(rel_close(raster.x, x, eps))
+        p7_chk(rel_close(raster.y, y, eps))
+    }
+}
+
+fn test_p7_masked() {
+    p7_begin(mem.literal("phase7/realistic_masked_transport"))
+    let file = mem.literal("build/p7_masked.dat")
+    let saved = scene_files.write_text(file, mem.literal("50 5 1.5 20\n-50 2 1 20\n0 45 0 16\n"))
+    p7_chk(saved != 0)
+    let id = realistic_cam.realistic_lens_load_mask(file, 16.0, 2.0, 35.0, mem.literal("square"))
+    p7_chk(id >= 0)
+    if id < 0 {
+        p7_end()
+        return
+    }
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let filter_value = mem.stack(layout.PBRT_FILTER_SIZE, 8)
+    let sample = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    let raster = mem.stack(layout.VEC2F_SIZE, 8)
+    let position = mem.stack(4, 4)
+    let direction = mem.stack(4, 4)
+    let weight = mem.stack(4, 4)
+    let cached = mem.stack(4, 4)
+    codec.write_pbrt_filter(filter_value, rec.PbrtFilter { kind: 0, radius_x: 0.5, radius_y: 0.5, param_a: 0.0, param_b: 0.0 })
+    p7_chk(film_camera.film_init(film, 80, 40, 16, 8, 64, 32, mem.f32_from_bits(0x7f800000), filter_value) != 0)
+    linalg_shims.xform_identity(xf)
+    film_camera.camera_init(cam, id + 3, xf, 45.0, 80, 40, 0.0, 2.0, 0.125, 0.625, 7, 0, -1.0, 1.0, -1.0, 1.0)
+    let p = rec.Vec2f { x: 53.0, y: 13.0 }
+    let u = rec.Vec2f { x: 0.52, y: 0.68 }
+    let ray = film_camera.camera_generate_ray_pdf(cam, p, u, 0.75, weight, cached)
+    p7_chk(mem.load_f32(weight) > 0.0 && mem.load_f32(cached) > 0.0)
+    let we = bdpt.bdpt_camera_we(cam, film, ray.time, ray.origin, ray.direction, raster)
+    let got = codec.read_vec2f(raster)
+    bdpt.bdpt_camera_pdf_we(cam, film, ray.time, ray.origin, ray.direction, position, direction)
+    // A normalized square stop transmits pi over one quarter of the image.
+    let expected: f32 = 6411.413757168516
+    let eps: f32 = 0.0001
+    p7_chk(rel_close(we, expected, eps))
+    p7_chk(rel_close(got.x, p.x, eps) && rel_close(got.y, p.y, eps))
+    p7_chk(rel_close(mem.load_f32(position), 3150.943033386325, eps))
+    p7_chk(rel_close(mem.load_f32(direction), mem.load_f32(cached), eps))
+    let reverse = linalg_shims.vec3_neg(ray.direction)
+    p7_chk(bdpt.bdpt_camera_we(cam, film, ray.time, ray.origin, reverse, 0) == 0.0)
+    let outside = linalg_shims.vec3_add(ray.origin, ray.direction)
+    p7_chk(bdpt.bdpt_camera_we(cam, film, ray.time, outside, ray.direction, 0) == 0.0)
+    let target = linalg_shims.vec3_make(-0.12, -0.12, 2.0)
+    let valid = bdpt.bdpt_camera_sample_wi(cam, film, 0.25, target, rec.Vec2f { x: 0.75, y: 0.75 }, sample)
+    p7_chk(valid == 1)
+    if valid != 0 {
+        p7_chk(rel_close(mem.load_f32(sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT), expected, eps))
+        p7_chk(mem.load_f32(sample + layout.BDPT_CAMERA_WI_SAMPLE_DIRECTION_PDF) > 0.0)
+    }
+    p7_chk(bdpt.bdpt_camera_sample_wi(cam, film, 0.25, target, rec.Vec2f { x: 0.85, y: 0.85 }, sample) == 0)
+    realistic_cam.realistic_lens_release(id)
+    film_camera.film_free(film)
+    p7_end()
+}
+
+fn test_p7_reverse() {
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let filter_value = mem.stack(layout.PBRT_FILTER_SIZE, 8)
+    p7_begin(mem.literal("phase7/reverse_camera_densities"))
+    linalg_shims.xform_identity(xf)
+    codec.write_pbrt_filter(filter_value, rec.PbrtFilter { kind: 0, radius_x: 0.5, radius_y: 0.5, param_a: 0.0, param_b: 0.0 })
+    p7_chk(film_camera.film_init(film, 80, 40, 0, 0, 80, 40, mem.f32_from_bits(0x7f800000), filter_value) != 0)
+    film_camera.camera_init(cam, 1, xf, 90.0, 80, 40, 0.0, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // parallel near
+    check_reverse(cam, film, linalg_shims.vec3_make(2.0, -0.5, 2.0), 0.08333333333333333, 1.0, 0.08333333333333333, 1.0, 60.0, 20.0)
+    // parallel far
+    check_reverse(cam, film, linalg_shims.vec3_make(2.0, -0.5, 11.0), 0.08333333333333333, 1.0, 0.08333333333333333, 1.0, 60.0, 20.0)
+    // parallel behind
+    check_reverse(cam, film, linalg_shims.vec3_make(2.0, -0.5, -1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    film_camera.camera_init(cam, 1, xf, 90.0, 80, 40, 0.25, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // ortho aperture
+    check_reverse(cam, film, linalg_shims.vec3_make(2.0, -0.5, 4.0), 5.092958178940651, 1.8307312291162192, 10.363107047901536, 111.88605104123425, 60.0, 20.0)
+    film_camera.camera_init(cam, 0, xf, 90.0, 80, 40, 0.25, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // perspective aperture
+    check_reverse(cam, film, linalg_shims.vec3_make(8.0, -2.0, 4.0), 5.092958178940651, 0.9671273789406647, 11.15172615362255, 945.703544573432, 60.0, 20.0)
+    film_camera.camera_init(cam, 2, xf, 90.0, 80, 40, 0.0, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // equal area
+    check_reverse(cam, film, linalg_shims.vec3_make(1.0, 0.0, 1.0), 1.0, 0.07957747154594767, 0.07957747154594767, 2.0, 60.0, 30.0)
+    film_camera.camera_init(cam, 2, xf, -90.0, 80, 40, 0.0, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // latlong
+    check_reverse(cam, film, linalg_shims.vec3_make(0.0, 0.0, 1.0), 1.0, 0.05066059182116889, 0.05066059182116889, 1.0, 20.0, 20.0)
+    // pole
+    check_reverse(cam, film, linalg_shims.vec3_make(0.0, 1.0, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    film_camera.film_free(film)
+    codec.write_pbrt_filter(filter_value, rec.PbrtFilter { kind: 0, radius_x: 2.0, radius_y: 2.0, param_a: 0.0, param_b: 0.0 })
+    p7_chk(film_camera.film_init(film, 1, 1, 0, 0, 1, 1, mem.f32_from_bits(0x7f800000), filter_value) != 0)
+    film_camera.camera_init(cam, 2, xf, 90.0, 1, 1, 0.0, 4.0, 0.0, 1.0, -1, 1, -1.0, 3.0, -2.0, 1.0)
+    // wide seam
+    check_reverse(cam, film, linalg_shims.vec3_make(1.0, 0.0, 1.0), 1.0, 1.2732395447351628, 1.2732395447351628, 2.0, -1.0, -1.0)
+    film_camera.film_free(film)
+    p7_end()
+}
+
 fn test_p7_camera_bounds() {
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 16)
@@ -480,7 +657,9 @@ fn test_p7_camera_bounds() {
     check_camera_support(cam, film, 50.0 as f32, 82.25 as f32, false)
     film_camera.camera_init(cam, 0, xf, 60.0 as f32, 100, 100, 0.0 as f32, 1000.0 as f32, 0.0 as f32, 1.0 as f32, -1, 1, 0.0 as f32, 3.0 as f32, -1.0 as f32, 1.0 as f32)
     check_camera_support(cam, film, 34.0 as f32, 50.0 as f32, true)
-    check_camera_support(cam, film, 36.0 as f32, 50.0 as f32, false)
+    check_camera_support(cam, film, 36.0 as f32, 50.0 as f32, true)
+    check_camera_support(cam, film, 76.0 as f32, 50.0 as f32, true)
+    check_camera_support(cam, film, 102.0 as f32, 50.0 as f32, false)
     film_camera.camera_init(cam, 0, xf, 90.0 as f32, 100, 100, 0.0 as f32, 1000.0 as f32, 0.0 as f32, 1.0 as f32, -1, 1, -4194304.0 as f32, 4194304.0 as f32, -1.0 as f32, 1.0 as f32)
     check_camera_support(cam, film, 75.0 as f32, 50.0 as f32, true)
     film_camera.film_free(film)
@@ -1178,7 +1357,7 @@ fn test_p7_reg_ortho_bdpt() {
     let pd: f32 = mem.load_f32(pdf_dir)
     let adpp: f32 = ffi.fabs_f32(pp - 0.0625 as f32)
     let ok_pp: bool = adpp < 0.001 as f32
-    let ok_pd: bool = pd == 0.0 as f32
+    let ok_pd: bool = pd == 1.0 as f32
     p7_chk(ok_pp)
     p7_chk(ok_pd)
     let step: rec.Vec3f = linalg_shims.vec3_scale(rd, 2.0 as f32)
@@ -1269,7 +1448,11 @@ fn test_p7_sppm_iso_scaling() {
 }
 
 pub fn test_phase7_all() {
+    test_p7_budget()
+    test_p7_hero()
     test_p7_unit()
+    test_p7_masked()
+    test_p7_reverse()
     test_p7_camera_bounds()
     test_p7_mlt_streams()
     test_p7_ao()

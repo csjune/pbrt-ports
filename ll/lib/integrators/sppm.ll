@@ -7,6 +7,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -83,16 +84,16 @@
 ; SPPMPixel (read-only during Pass 3 photon shooting; accumulation split to SPPMPhotonAcc):
 ; 0:radius, 1:Ld, 2:tau, 3:n,
 ; 4:vp_valid, 5:vp_p, 6:vp_wo, 7:vp_ns, 8:vp_dpdu, 9:vp_uv, 10:vp_mat_id, 11:vp_beta,
-; 12:vp_tri_idx
+; 12:vp_tri_idx, 13:hero wavelength only, 14:sampled diffuse reflectance
 %struct.SPPMPixel = type {
   float, %struct.Vec3f, %struct.Vec3f, float,
   i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32, <4 x float>,
-  i32
+  i32, i32, <4 x float>
 }
 
 ; Replay each hit (including zero flux) in photon order, not a per-task
 ; subtotal. This preserves single-thread FP32 rounding and integer M.
-%struct.SPPMPhotonAcc = type { [3 x float], i32 }
+%struct.SPPMPhotonAcc = type { [3 x float], i64 }
 %struct.SPPMDeposit = type { i32, %struct.Vec3f }
 %struct.SPPMBlock = type { i32, [4096 x %struct.SPPMDeposit] }
 %struct.SPPMBatch = type { ptr, ptr, i64 }
@@ -100,15 +101,15 @@
 ; One cache line per partial bounds reduction.
 %struct.SPPMBoundsRed = type { %struct.Bounds3f, float, i32, [32 x i8] }
 
-; 0:next, 1:pidx. Every entry in a bucket is tested against the radius, as in v4.
-%struct.SPPMGridNode = type { ptr, i32 }
+; 0: next, 1: pixel index, 2..4: full cell key for collision resolution.
+%struct.SPPMGridNode = type { ptr, i32, i32, i32, i32 }
 
 ; Shared iteration context passed to workers:
 ; 0:sc, 1:pixels, 2:shoot_ls, 3:grid, 4:arenas, 5:n_arenas,
 ; 6:x0, 7:y0, 8:cw, 9:ch, 10:iter, 11:max_depth, 12:photons_per_iter,
 ; 13:hash_size, 14:grid_bounds, 15:grid_res[3], 16:pass_swl, 17:seed,
-; 18:accs, 19:b_red, 20:npix, 21:b_chunks, 22:rgb_mat[3],
-; 23:x1, 24:full_w, 25:full_h, 26:max_comp, 27:film_pix
+; 18:accs, 19:b_red, 20:npix, 21:b_chunks, 22:output matrix (nine packed Floats),
+; 23:x1, 24:full_w, 25:full_h, 26:reserved, 27:film_pix
 %struct.SPPMCtx = type {
   ptr, ptr, ptr, ptr, ptr, i32,
   i32, i32, i32, i32, i32, i32, i64,
@@ -218,28 +219,48 @@ entry:
   ret float %m
 }
 
-define internal float @sppm_dot4(<4 x float> %a, <4 x float> %b) nounwind memory(none) alwaysinline {
+declare i1 @pbrt_force_diffuse_enabled(ptr) nounwind memory(argmem: read)
+declare void @pbrt_prepare_diffuse(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, ptr) nounwind
+declare void @pbrt_bsdf_diffuse_spectrum(ptr, <4 x float>) nounwind
+declare void @pbrt_sampler_init(ptr, i32, i32, i32)
+declare %struct.SampledWavelengths @pbrt_swl_terminate_secondary(%struct.SampledWavelengths) nounwind memory(none)
+
+; The camera and light subpaths share a wavelength packet, but either path
+; may have encountered a dispersive surface before the current deposit.
+define internal void @sppm_update_wavelengths(ptr captures(none) %swl, ptr captures(none) %mat) nounwind memory(argmem: readwrite) alwaysinline {
 entry:
-  %p = fmul <4 x float> %a, %b
-  %p0 = extractelement <4 x float> %p, i32 0
-  %p1 = extractelement <4 x float> %p, i32 1
-  %p2 = extractelement <4 x float> %p, i32 2
-  %p3 = extractelement <4 x float> %p, i32 3
-  %s01 = fadd float %p0, %p1
-  %s23 = fadd float %p2, %p3
-  %s = fadd float %s01, %s23
-  ret float %s
+  %flag_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
+  %flag = load i32, ptr %flag_p, align 4
+  %tag = and i32 %flag, 65280
+  %disp = icmp ne i32 %tag, 0
+  br i1 %disp, label %terminate, label %done
+terminate:
+  %packet = load %struct.SampledWavelengths, ptr %swl, align 16
+  %hero = call %struct.SampledWavelengths @pbrt_swl_terminate_secondary(%struct.SampledWavelengths %packet)
+  store %struct.SampledWavelengths %hero, ptr %swl, align 16
+  br label %done
+done:
+  ret void
 }
 
-define internal %struct.Vec3f @sppm_spec_to_rgb_mat(<4 x float> %L, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b) nounwind memory(none) alwaysinline {
+declare void @pbrt_film_output_matrix(ptr, ptr)
+declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) nounwind memory(none)
+
+; Evaluate the sensor at the contribution, then apply exposure and the
+; output transform before accumulating. A precombined 3x4 matrix rounds
+; differently, particularly for contributions with only one wavelength.
+define internal %struct.Vec3f @sppm_output_rgb(<4 x float> %L, ptr %ctx, %struct.SampledWavelengths %swl) nounwind alwaysinline {
 entry:
-  %r = call float @sppm_dot4(<4 x float> %L, <4 x float> %row_r)
-  %g = call float @sppm_dot4(<4 x float> %L, <4 x float> %row_g)
-  %b = call float @sppm_dot4(<4 x float> %L, <4 x float> %row_b)
-  %v0 = insertvalue %struct.Vec3f poison, float %r, 0
-  %v1 = insertvalue %struct.Vec3f %v0, float %g, 1
-  %v2 = insertvalue %struct.Vec3f %v1, float %b, 2
-  ret %struct.Vec3f %v2
+  %scene = load ptr, ptr %ctx, align 8
+  %film = getelementptr inbounds %struct.PbrtScene, ptr %scene, i64 0, i32 1
+  %matrix = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 22
+  %ir_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 6
+  %ir = load float, ptr %ir_p, align 4
+  %raw = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> %L, %struct.SampledWavelengths %swl)
+  %sensor = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %raw, float %ir)
+  %rgb = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %matrix, %struct.Vec3f %sensor)
+  ret %struct.Vec3f %rgb
 }
 
 declare float @pbrt_power_heuristic(i32, float, i32, float) nounwind memory(none)
@@ -252,9 +273,9 @@ entry:
   %prev = load %struct.Vec3f, ptr %acc, align 4
   %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %prev, %struct.Vec3f %delta)
   store %struct.Vec3f %sum, ptr %acc, align 4
-  %m = load i32, ptr %count, align 4
-  %next = add i32 %m, 1
-  store i32 %next, ptr %count, align 4
+  %m = load i64, ptr %count, align 8
+  %next = add i64 %m, 1
+  store i64 %next, ptr %count, align 8
   ret void
 }
 
@@ -418,13 +439,13 @@ ret2:
   ret i32 2
 }
 
-define internal void @sppm_add_ld(ptr captures(none) %dst_rgb, <4 x float> %L, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b) nounwind alwaysinline {
+define internal void @sppm_add_ld(ptr captures(none) %dst_rgb, <4 x float> %L, ptr %vctx, %struct.SampledWavelengths %pass_swl) nounwind alwaysinline {
 entry:
   %blk = call i32 @pbrt_spec_is_black(<4 x float> %L)
   %is_blk = icmp ne i32 %blk, 0
   br i1 %is_blk, label %done, label %conv
 conv:
-  %rgb0 = call %struct.Vec3f @sppm_spec_to_rgb_mat(<4 x float> %L, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b)
+  %rgb0 = call %struct.Vec3f @sppm_output_rgb(<4 x float> %L, ptr %vctx, %struct.SampledWavelengths %pass_swl)
   %r = extractvalue %struct.Vec3f %rgb0, 0
   %g = extractvalue %struct.Vec3f %rgb0, 1
   %b = extractvalue %struct.Vec3f %rgb0, 2
@@ -446,52 +467,25 @@ done:
   ret void
 }
 
-; NaN/Inf-safe 1D grid coordinate mapping with exact in-range flag (D3-H17)
-define internal i32 @sppm_safe_grid_coord(float %rel, float %diag, i32 %res, ptr writeonly captures(none) %out_ok) nounwind alwaysinline {
+; Clamp on both sides. The exact radius test decides whether a photon
+; belongs to a visible point, including the last face and flat dimensions.
+define internal i32 @sppm_safe_grid_coord(float %rel, float %diag, i32 %res) nounwind memory(none) alwaysinline {
 entry:
-  %res_ok = icmp sgt i32 %res, 0
-  %d_ok = fcmp ogt float %diag, 0.0
-  %ok0 = and i1 %res_ok, %d_ok
-  br i1 %ok0, label %comp, label %bad
-comp:
-  %resf = sitofp i32 %res to float
-  %o0 = fdiv float %rel, %diag
-  %s0 = fmul float %o0, %resf
-  %fl = call float @llvm.trunc.f32(float %s0)
-  %sfl = fsub float %fl, %fl
-  %fin = fcmp oeq float %sfl, 0.0
-  br i1 %fin, label %chk_rng, label %bad
-chk_rng:
-  %rm1 = sub nsw i32 %res, 1
-  %lt0 = fcmp olt float %fl, 0.0
-  br i1 %lt0, label %ret_lo, label %chk_hi
-chk_hi:
-  %ge_r = fcmp oge float %fl, %resf
-  br i1 %ge_r, label %ret_hi, label %conv
-conv:
-  %iv = fptosi float %fl to i32
-  %c0 = icmp slt i32 %iv, 0
-  %iv1 = select i1 %c0, i32 0, i32 %iv
-  %c1 = icmp sgt i32 %iv1, %rm1
-  %iv2 = select i1 %c1, i32 %rm1, i32 %iv1
-  store i32 1, ptr %out_ok, align 4
-  ret i32 %iv2
-ret_lo:
-  store i32 0, ptr %out_ok, align 4
+  %flat = icmp sle i32 %res, 1
+  br i1 %flat, label %first, label %scale
+first:
   ret i32 0
-ret_hi:
-  store i32 0, ptr %out_ok, align 4
-  ret i32 %rm1
-bad:
-  store i32 0, ptr %out_ok, align 4
-  ret i32 0
+scale:
+  %rf = sitofp i32 %res to float
+  %frac = fdiv float %rel, %diag
+  %c = fmul float %frac, %rf
+  %last = sub nuw nsw i32 %res, 1
+  %index = call i32 @sppm_safe_clamp_i32(float %c, i32 0, i32 %last)
+  ret i32 %index
 }
 
-define internal i32 @sppm_to_grid(%struct.Vec3f %p, %struct.Bounds3f %bounds, ptr readonly captures(none) %grid_res, ptr writeonly captures(none) %out_ix, ptr writeonly captures(none) %out_iy, ptr writeonly captures(none) %out_iz) nounwind alwaysinline {
+define internal void @sppm_to_grid(%struct.Vec3f %p, %struct.Bounds3f %bounds, ptr readonly captures(none) %grid_res, ptr writeonly captures(none) %out_ix, ptr writeonly captures(none) %out_iy, ptr writeonly captures(none) %out_iz) nounwind alwaysinline {
 entry:
-  %okx_a = alloca i32, align 4
-  %oky_a = alloca i32, align 4
-  %okz_a = alloca i32, align 4
   %mn = extractvalue %struct.Bounds3f %bounds, 0
   %mx = extractvalue %struct.Bounds3f %bounds, 1
   %diag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx, %struct.Vec3f %mn)
@@ -510,20 +504,114 @@ entry:
   %gr1 = load i32, ptr %gr1p, align 4
   %gr2 = load i32, ptr %gr2p, align 4
 
-  %ix = call i32 @sppm_safe_grid_coord(float %rx, float %dx, i32 %gr0, ptr %okx_a)
-  %iy = call i32 @sppm_safe_grid_coord(float %ry, float %dy, i32 %gr1, ptr %oky_a)
-  %iz = call i32 @sppm_safe_grid_coord(float %rz, float %dz, i32 %gr2, ptr %okz_a)
-  %okx = load i32, ptr %okx_a, align 4
-  %oky = load i32, ptr %oky_a, align 4
-  %okz = load i32, ptr %okz_a, align 4
+  %ix = call i32 @sppm_safe_grid_coord(float %rx, float %dx, i32 %gr0)
+  %iy = call i32 @sppm_safe_grid_coord(float %ry, float %dy, i32 %gr1)
+  %iz = call i32 @sppm_safe_grid_coord(float %rz, float %dz, i32 %gr2)
 
   store i32 %ix, ptr %out_ix, align 4
   store i32 %iy, ptr %out_iy, align 4
   store i32 %iz, ptr %out_iz, align 4
-  %ok01 = and i32 %okx, %oky
-  %r = and i32 %ok01, %okz
-  ret i32 %r
+  ret void
 }
+
+define internal i1 @sppm_same_cell(ptr captures(none) %node, i32 %gx, i32 %gy, i32 %gz) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %px = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 2
+  %vx = load i32, ptr %px, align 4
+  %eqx = icmp eq i32 %vx, %gx
+  %py = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 3
+  %vy = load i32, ptr %py, align 4
+  %eqy = icmp eq i32 %vy, %gy
+  %pz = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 4
+  %vz = load i32, ptr %pz, align 4
+  %eqz = icmp eq i32 %vz, %gz
+  %xy = and i1 %eqx, %eqy
+  %xyz = and i1 %xy, %eqz
+  ret i1 %xyz
+}
+
+declare float @llvm.maxnum.f32(float, float)
+declare i1 @llvm.is.fpclass.f32(float, i32 immarg)
+
+; Squaring either extreme of the supported radius range can lose every
+; useful bit. Preserve the ordinary path and rescale only at those limits.
+define internal i1 @sppm_in_radius(%struct.Vec3f %diff, float %r) nounwind memory(none) {
+entry:
+  %r2 = fmul float %r, %r
+  %normal = call i1 @llvm.is.fpclass.f32(float %r2, i32 256)
+  br i1 %normal, label %ordinary, label %scaled
+ordinary:
+  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %diff)
+  %ok = fcmp ole float %d2, %r2
+  ret i1 %ok
+scaled:
+  %x = extractvalue %struct.Vec3f %diff, 0
+  %y = extractvalue %struct.Vec3f %diff, 1
+  %z = extractvalue %struct.Vec3f %diff, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %scale = call float @llvm.maxnum.f32(float %xy, float %az)
+  %same = fcmp oeq float %scale, 0.0
+  br i1 %same, label %center, label %norm
+center:
+  ret i1 true
+norm:
+  %nx = fdiv float %ax, %scale
+  %ny = fdiv float %ay, %scale
+  %nz = fdiv float %az, %scale
+  %n = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz)
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %n)
+  %dist = fmul float %len, %scale
+  %inside = fcmp ole float %dist, %r
+  ret i1 %inside
+}
+
+define internal float @sppm_shrink_flux(float %flux, float %new, float %old, float %factor) nounwind memory(none) alwaysinline {
+entry:
+  %prod = fmul float %flux, %new
+  %normal = call i1 @llvm.is.fpclass.f32(float %prod, i32 264)
+  %new_ok = call i1 @llvm.is.fpclass.f32(float %new, i32 256)
+  %old_ok = call i1 @llvm.is.fpclass.f32(float %old, i32 504)
+  %squares = and i1 %new_ok, %old_ok
+  %ok = and i1 %normal, %squares
+  %a = fdiv float %prod, %old
+  %b = fmul float %flux, %factor
+  %result = select i1 %ok, float %a, float %b
+  ret float %result
+}
+
+define internal float @sppm_indirect(float %tau, float %np_pi, float %r) nounwind memory(none) alwaysinline {
+entry:
+  %r2 = fmul float %r, %r
+  %area = fmul float %np_pi, %r2
+  %normal = call i1 @llvm.is.fpclass.f32(float %r2, i32 256)
+  %finite = call i1 @llvm.is.fpclass.f32(float %area, i32 504)
+  %ok = and i1 %normal, %finite
+  br i1 %ok, label %ordinary, label %scaled
+ordinary:
+  %value = fdiv float %tau, %area
+  ret float %value
+scaled:
+  %den = fmul float %np_pi, %r
+  %d = fdiv float %tau, %den
+  %e = fdiv float %d, %r
+  ret float %e
+}
+
+define internal float @sppm_axis_resolution(float %res, float %d, float %max) nounwind memory(none) alwaysinline {
+entry:
+  %scaled = fmul float %res, %d
+  %ok = call i1 @llvm.is.fpclass.f32(float %scaled, i32 504)
+  %a = fdiv float %scaled, %max
+  %frac = fdiv float %d, %max
+  %b = fmul float %res, %frac
+  %axis = select i1 %ok, float %a, float %b
+  ret float %axis
+}
+
+declare float @lml_next_float_up(float) nounwind memory(none)
 
 define internal i32 @sppm_grid_hash(i32 %ix, i32 %iy, i32 %iz, i32 %hash_size) nounwind memory(none) alwaysinline {
 entry:
@@ -579,13 +667,12 @@ entry:
 ; 1. SPPM Camera Pass: Direct Lighting (SampleLd) + Visible Point Generation
 ; ============================================================================
 
-define internal <4 x float> @sppm_sample_ld(ptr noalias readonly captures(none) %sc, ptr noalias readonly captures(none) %si, <4 x float> %lams, ptr noalias captures(none) %samp) nounwind {
+define internal <4 x float> @sppm_sample_ld(ptr noalias readonly captures(none) %sc, ptr noalias readonly captures(none) %si, ptr %mats, i32 %mat_id, <4 x float> %lams, ptr noalias captures(none) %samp) nounwind {
 entry:
   %p_l_a = alloca float, align 4
   %stmax_a = alloca float, align 4
   %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
   %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
-  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
   %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
   %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
   %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
@@ -607,7 +694,6 @@ samp_l:
   %si_ns_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
-  %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
   %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
@@ -616,10 +702,8 @@ samp_l:
   %ls_n = call %struct.Vec3f @pbrt_light_context_normal(ptr %lsamp, %struct.Vec3f %si_n, %struct.Vec3f %si_ns)
   %si_dp = load %struct.Vec3f, ptr %si_dp_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
-  %mat_id = load i32, ptr %si_mat_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
 
-  %mats = load ptr, ptr %mats_p, align 8
   %n_mats = load i32, ptr %nm_p, align 4
   %mok0 = icmp sge i32 %mat_id, 0
   %mok1 = icmp slt i32 %mat_id, %n_mats
@@ -699,6 +783,8 @@ fin:
 
 define internal void @sppm_camera_worker(i32 %tx0, i32 %ty0, i32 %tx1, i32 %ty1, i32 %tid, ptr readonly captures(none) %vctx) nounwind {
 entry:
+  %camera_swl = alloca %struct.SampledWavelengths, align 32
+  %forced = alloca %struct.PbrtMaterial, align 32
   %samp = alloca %struct.PbrtSampler, align 8
   %si = alloca %struct.SurfaceInteraction, align 16
   %w_cam_a = alloca float, align 4
@@ -711,11 +797,9 @@ entry:
   %it_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 10
   %md_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 11
   %swl_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 16
-  %rr_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 0
-  %rg_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 1
-  %rb_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 2
 
   %sc = load ptr, ptr %sc_p, align 8
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %pixels = load ptr, ptr %pix_p, align 8
   %bx0 = load i32, ptr %bx0_p, align 4
   %by0 = load i32, ptr %by0_p, align 4
@@ -725,9 +809,6 @@ entry:
   %time = call float @pbrt_radical_inverse_indexed(i32 2, i64 %iter_time)
   %max_depth = load i32, ptr %md_p, align 4
   %pass_swl = load %struct.SampledWavelengths, ptr %swl_p, align 16
-  %row_r = load <4 x float>, ptr %rr_p, align 16
-  %row_g = load <4 x float>, ptr %rg_p, align 16
-  %row_b = load <4 x float>, ptr %rb_p, align 16
   %lams = extractvalue %struct.SampledWavelengths %pass_swl, 0
 
   %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
@@ -784,6 +865,7 @@ x_loop:
   br i1 %xdone, label %y_next, label %pix_start
 
 pix_start:
+  store %struct.SampledWavelengths %pass_swl, ptr %camera_swl, align 16
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %iter, i32 0)
   %cs_sample = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %samp, ptr %flt)
   %foff = extractvalue %struct.CameraSample %cs_sample, 0
@@ -884,7 +966,8 @@ inf_next:
   %ii1 = add i32 %ii, 1
   br label %inf_loop
 inf_done:
-  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %L_inf, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b)
+  %wl_L_inf = load %struct.SampledWavelengths, ptr %camera_swl, align 16
+  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %L_inf, ptr %vctx, %struct.SampledWavelengths %wl_L_inf)
   br label %x_next
 
 on_hit:
@@ -896,7 +979,7 @@ on_hit:
   %si_al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
 
-  %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
+  %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
   %mat_id0 = load i32, ptr %si_mat_p, align 4
@@ -943,6 +1026,13 @@ iface_pass:
 eval_emit:
   %mat_id = phi i32 [ %mat_id0, %on_hit ], [ %mid_crm, %cam_res_mix ], [ %mat_id_c, %cam_after_mix ]
   %cm_ok = phi i1 [ false, %on_hit ], [ false, %cam_res_mix ], [ true, %cam_after_mix ]
+  br i1 %cm_ok, label %camera_lambda, label %check_emission
+camera_lambda:
+  %material = getelementptr inbounds %struct.PbrtMaterial, ptr %mats, i32 %mat_id
+  call void @sppm_update_wavelengths(ptr %camera_swl, ptr %material)
+  store i32 %mat_id, ptr %si_mat_p, align 4
+  br label %check_emission
+check_emission:
   %hal0 = icmp sge i32 %al_id, 0
   %hal1 = icmp slt i32 %al_id, %n_lights
   %hal2 = icmp ne ptr %lights, null
@@ -974,7 +1064,8 @@ al_add:
   %vwa = call <4 x float> @splat4(float %wa_f)
   %ca0 = fmul <4 x float> %beta, %Le_a
   %ca = fmul <4 x float> %ca0, %vwa
-  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %ca, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b)
+  %wl_ca = load %struct.SampledWavelengths, ptr %camera_swl, align 16
+  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %ca, ptr %vctx, %struct.SampledWavelengths %wl_ca)
   br label %chk_term
 
 chk_term:
@@ -1000,20 +1091,32 @@ do_cam_bump:
   call void @pbrt_apply_bump_map(ptr %mats, i32 %n_mats, ptr %textures, ptr %si)
   br label %after_cam_bump
 after_cam_bump:
+  br i1 %force, label %cam_replace, label %cam_shade
+cam_replace:
+  call void @pbrt_prepare_diffuse(ptr %forced, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, ptr %samp)
+  %reflectance_p = getelementptr inbounds %struct.PbrtMaterial, ptr %forced, i64 0, i32 13
+  %reflectance = load <4 x float>, ptr %reflectance_p, align 4
+  br label %cam_shade
+cam_shade:
+  %cam_mats = phi ptr [ %mats, %after_cam_bump ], [ %forced, %cam_replace ]
+  %cam_id = phi i32 [ %mat_id, %after_cam_bump ], [ 0, %cam_replace ]
+  %cam_kind = phi i32 [ %mk_d, %after_cam_bump ], [ 0, %cam_replace ]
+  %rho = phi <4 x float> [ zeroinitializer, %after_cam_bump ], [ %reflectance, %cam_replace ]
   %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
   %ls_n = call %struct.Vec3f @pbrt_light_context_normal(ptr %lsamp, %struct.Vec3f %si_n, %struct.Vec3f %si_ns)
   %si_dp = load %struct.Vec3f, ptr %si_dp_p, align 4
   %depth_next = add nsw i32 %depth, 1
-  %mcls = call i32 @sppm_mat_class_fast(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %mk_d)
+  %mcls = call i32 @sppm_mat_class_fast(ptr %cam_mats, i32 %n_mats, i32 %cam_id, i32 %cam_kind)
   %not_delta = icmp ne i32 %mcls, 0
   br i1 %not_delta, label %eval_ld, label %chk_vp
 
 eval_ld:
-  %Ld = call <4 x float> @sppm_sample_ld(ptr %sc, ptr %si, <4 x float> %lams, ptr %samp)
+  %Ld = call <4 x float> @sppm_sample_ld(ptr %sc, ptr %si, ptr %cam_mats, i32 %cam_id, <4 x float> %lams, ptr %samp)
   %bLd = fmul <4 x float> %beta, %Ld
-  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %bLd, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b)
+  %wl_bLd = load %struct.SampledWavelengths, ptr %camera_swl, align 16
+  call void @sppm_add_ld(ptr %pix_ld, <4 x float> %bLd, ptr %vctx, %struct.SampledWavelengths %wl_bLd)
   br label %chk_vp
 
 chk_vp:
@@ -1040,7 +1143,16 @@ set_vp:
   store %struct.Vec3f %si_ns, ptr %vp7, align 4
   store %struct.Vec3f %si_dp, ptr %vp8, align 4
   store %struct.Vec2f %si_uv, ptr %vp9, align 4
-  store i32 %mat_id, ptr %vp10, align 4
+  store i32 %cam_id, ptr %vp10, align 4
+  %vp13 = getelementptr inbounds %struct.SPPMPixel, ptr %pix, i64 0, i32 13
+  %vp14 = getelementptr inbounds %struct.SPPMPixel, ptr %pix, i64 0, i32 14
+  %packet = load %struct.SampledWavelengths, ptr %camera_swl, align 16
+  %pdfs = extractvalue %struct.SampledWavelengths %packet, 1
+  %pdf1 = extractelement <4 x float> %pdfs, i32 1
+  %hero_only = fcmp oeq float %pdf1, 0.0
+  %hero_flag = zext i1 %hero_only to i32
+  store i32 %hero_flag, ptr %vp13, align 4
+  store <4 x float> %rho, ptr %vp14, align 16
   store i32 %si_tri, ptr %vp12, align 4
   store <4 x float> %beta, ptr %vp11, align 16
   br label %sample_bsdf
@@ -1049,7 +1161,7 @@ sample_bsdf:
   %have_vp_next = phi i32 [ %have_vp, %chk_vp ], [ 1, %set_vp ]
   %uc = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_bs = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
+  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %cam_mats, i32 %cam_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
   %bs_f = extractvalue %struct.BSDFSample %bs, 0
   %bs_wi = extractvalue %struct.BSDFSample %bs, 1
   %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
@@ -1086,7 +1198,7 @@ upd_cam:
   %is_prop = icmp ne i32 %prop_bit, 0
   br i1 %is_prop, label %recomp_p, label %after_p
 recomp_p:
-  %pp_c = call float @pbrt_bsdf_pdf_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams)
+  %pp_c = call float @pbrt_bsdf_pdf_full(ptr %cam_mats, i32 %cam_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams)
   br label %after_p
 after_p:
   %prev_pdf_next = phi float [ %bs_pdf, %upd_cam ], [ %pp_c, %recomp_p ]
@@ -1205,11 +1317,12 @@ insert_vp:
   %pp = getelementptr inbounds %struct.SPPMPixel, ptr %pix, i64 0, i32 5
   %r = load float, ptr %rp, align 4
   %vp_p = load %struct.Vec3f, ptr %pp, align 4
-  %rv = call %struct.Vec3f @pbrt_vec3_make(float %r, float %r, float %r)
+  %r_up = call float @lml_next_float_up(float %r)
+  %rv = call %struct.Vec3f @pbrt_vec3_make(float %r_up, float %r_up, float %r_up)
   %pmin_w = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %vp_p, %struct.Vec3f %rv)
   %pmax_w = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %vp_p, %struct.Vec3f %rv)
-  %ok_mn = call i32 @sppm_to_grid(%struct.Vec3f %pmin_w, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %min_x, ptr %min_y, ptr %min_z)
-  %ok_mx = call i32 @sppm_to_grid(%struct.Vec3f %pmax_w, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %max_x, ptr %max_y, ptr %max_z)
+  call void @sppm_to_grid(%struct.Vec3f %pmin_w, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %min_x, ptr %min_y, ptr %min_z)
+  call void @sppm_to_grid(%struct.Vec3f %pmax_w, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %max_x, ptr %max_y, ptr %max_z)
   %xlo = load i32, ptr %min_x, align 4
   %ylo = load i32, ptr %min_y, align 4
   %zlo = load i32, ptr %min_z, align 4
@@ -1241,6 +1354,12 @@ gx_link:
   %n0 = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 0
   %n1 = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 1
   store i32 %pidx32, ptr %n1, align 4
+  %n2 = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 2
+  store i32 %gx, ptr %n2, align 4
+  %n3 = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 3
+  store i32 %gy, ptr %n3, align 4
+  %n4 = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 4
+  store i32 %gz, ptr %n4, align 4
   %old0 = load atomic ptr, ptr %head_p monotonic, align 8
   br label %cas_loop
 cas_loop:
@@ -1276,6 +1395,9 @@ done:
 
 define internal void @sppm_trace_block(i64 %start, i64 %end, ptr captures(none) %log, ptr readonly captures(none) %vctx) nounwind {
 entry:
+  %material_sampler = alloca %struct.PbrtSampler, align 16
+  %replacement = alloca %struct.PbrtMaterial, align 32
+  %photon_swl = alloca %struct.SampledWavelengths, align 32
   %p_l_a = alloca float, align 4
   %les = alloca %struct.LightLeSample, align 16
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -1296,9 +1418,6 @@ entry:
   %swl_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 16
   %sd_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 17
   %acc_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 18
-  %rr_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 0
-  %rg_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 1
-  %rb_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 22, i64 2
 
   %sc = load ptr, ptr %sc_p, align 8
   %pixels = load ptr, ptr %pix_p, align 8
@@ -1312,9 +1431,6 @@ entry:
   %pass_swl = load %struct.SampledWavelengths, ptr %swl_p, align 16
   %seed = load i32, ptr %sd_p, align 4
   %accs = load ptr, ptr %acc_p, align 8
-  %row_r = load <4 x float>, ptr %rr_p, align 16
-  %row_g = load <4 x float>, ptr %rg_p, align 16
-  %row_b = load <4 x float>, ptr %rb_p, align 16
   %lams = extractvalue %struct.SampledWavelengths %pass_swl, 0
 
   %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
@@ -1330,17 +1446,36 @@ entry:
   %n_mats = load i32, ptr %nm_p, align 4
   %lights = load ptr, ptr %lights_p, align 8
   %n_lights = load i32, ptr %nl_p, align 4
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  %hero_swl = call %struct.SampledWavelengths @pbrt_swl_terminate_secondary(%struct.SampledWavelengths %pass_swl)
   %it64 = sext i32 %iter to i64
   %hbase = mul i64 %it64, %ppi
   %l_null = icmp eq ptr %lights, null
+  br i1 %force, label %init_materials, label %begin_photons
+init_materials:
+  %spp_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %spp = load i32, ptr %spp_p, align 4
+  call void @pbrt_sampler_init(ptr %material_sampler, i32 1, i32 %spp, i32 %seed)
+  call void @pbrt_sampler_set_resolution(ptr %material_sampler, i32 1, i32 1)
+  br label %begin_photons
+begin_photons:
   br i1 %l_null, label %done, label %ph_loop
 
 ph_loop:
-  %pi = phi i64 [ %start, %entry ], [ %pi1, %ph_next ]
+  %pi = phi i64 [ %start, %begin_photons ], [ %pi1, %ph_next ]
   %pdone = icmp sge i64 %pi, %end
   br i1 %pdone, label %done, label %ph_start
 
 ph_start:
+  store %struct.SampledWavelengths %pass_swl, ptr %photon_swl, align 16
+  br i1 %force, label %seed_materials, label %choose_light
+seed_materials:
+  ; No dependence on previous camera tiles, log replay or worker assignment.
+  %pi32 = trunc i64 %pi to i32
+  %stream = xor i32 %iter, -1
+  call void @pbrt_sampler_start_pixel(ptr %material_sampler, i32 %pi32, i32 %stream, i32 0, i32 0)
+  br label %choose_light
+choose_light:
   %hidx = add i64 %hbase, %pi
   %ul = call float @sppm_halton_sample(i32 0, i64 %hidx, i32 %seed)
   %pick = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %shoot_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, float %ul, ptr %p_l_a)
@@ -1409,10 +1544,12 @@ ph_beta:
   %ro0 = phi %struct.Vec3f [ %ro_a, %ph_area_o ], [ %le_p, %ph_std_o ]
   %den0 = fmul float %p_l, %le_pp
   %den = fmul float %den0, %le_pd
-  %bsc = fdiv float %acos, %den
-  %vbsc = call <4 x float> @splat4(float %bsc)
-  %beta0 = fmul <4 x float> %le_L, %vbsc
-  br label %b_loop
+  %cosines = call <4 x float> @splat4(float %acos)
+  %dens = call <4 x float> @splat4(float %den)
+  %numerator = fmul <4 x float> %le_L, %cosines
+  %beta0 = fdiv <4 x float> %numerator, %dens
+  %den_ok = fcmp ogt float %den, 0.0
+  br i1 %den_ok, label %b_loop, label %ph_next
 
 b_loop:
   %depth = phi i32 [ 0, %ph_beta ], [ %depth1, %b_step ], [ %depth, %iface_pass ]
@@ -1436,61 +1573,18 @@ b_hit:
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
-  %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
+  %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
   %mat_id0 = load i32, ptr %si_mat_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
 
-  ; D3-H8: Bounds-check mat_id before indexing mats
-  %pm_ok0 = icmp sge i32 %mat_id0, 0
-  %pm_ok1 = icmp slt i32 %mat_id0, %n_mats
-  %pm_ok2 = icmp ne ptr %mats, null
-  %pm_ok01 = and i1 %pm_ok0, %pm_ok1
-  %pm_ok = and i1 %pm_ok01, %pm_ok2
-  br i1 %pm_ok, label %ph_chk_iface, label %ph_next
-
-ph_chk_iface:
-  ; Resolve MixMaterial (kind == 9) & skip Interface material
-  %m64_0 = sext i32 %mat_id0 to i64
-  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
-  %mk0 = load i32, ptr %mp0, align 4
-  %is_mix_p = icmp eq i32 %mk0, 9
-  br i1 %is_mix_p, label %ph_res_mix, label %ph_after_mix
-ph_res_mix:
-  %mid_prm = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si)
-  %prm_ok0 = icmp sge i32 %mid_prm, 0
-  %prm_ok1 = icmp slt i32 %mid_prm, %n_mats
-  %prm_ok = and i1 %prm_ok0, %prm_ok1
-  br i1 %prm_ok, label %ph_res_mix_ok, label %ph_next
-ph_res_mix_ok:
-  %m64_prm = sext i32 %mid_prm to i64
-  %mp_prm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_prm
-  %mk_prm = load i32, ptr %mp_prm, align 4
-  br label %ph_after_mix
-ph_after_mix:
-  %mat_id = phi i32 [ %mat_id0, %ph_chk_iface ], [ %mid_prm, %ph_res_mix_ok ]
-  %mp = phi ptr [ %mp0, %ph_chk_iface ], [ %mp_prm, %ph_res_mix_ok ]
-  %mk = phi i32 [ %mk0, %ph_chk_iface ], [ %mk_prm, %ph_res_mix_ok ]
-  %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_pass, label %chk_deposit
-
-iface_pass:
-  %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
-  %iro = extractvalue %struct.Ray %iray, 0
-  br label %b_loop
-
-; Deposit indirect photons (depth > 0) to nearby visible points in hash grid
-chk_deposit:
+  ; Deposit at the intersection before resolving a mix or a null interface.
   %gt0 = icmp sgt i32 %depth, 0
-  br i1 %gt0, label %lookup_grid, label %bounce_photon
+  br i1 %gt0, label %lookup_grid, label %check_material
 
 lookup_grid:
-  %in_g = call i32 @sppm_to_grid(%struct.Vec3f %si_p, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %gx_a, ptr %gy_a, ptr %gz_a)
-  %in_b = icmp ne i32 %in_g, 0
-  br i1 %in_b, label %walk_cell, label %bounce_photon
-
-walk_cell:
+  call void @sppm_to_grid(%struct.Vec3f %si_p, %struct.Bounds3f %gbounds, ptr %gr_p, ptr %gx_a, ptr %gy_a, ptr %gz_a)
   %gx = load i32, ptr %gx_a, align 4
   %gy = load i32, ptr %gy_a, align 4
   %gz = load i32, ptr %gz_a, align 4
@@ -1503,16 +1597,19 @@ walk_cell:
   br label %node_loop
 
 node_loop:
-  %node = phi ptr [ %head, %walk_cell ], [ %next_node, %node_next ]
+  %node = phi ptr [ %head, %lookup_grid ], [ %next_node, %node_next ]
   %is_null = icmp eq ptr %node, null
-  br i1 %is_null, label %bounce_photon, label %node_chk
+  br i1 %is_null, label %check_material, label %node_chk
 
 node_chk:
   %n_nxt_p = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 0
   %n_pid_p = getelementptr inbounds %struct.SPPMGridNode, ptr %node, i64 0, i32 1
   %next_node = load ptr, ptr %n_nxt_p, align 8
   call void @llvm.prefetch.p0(ptr %next_node, i32 0, i32 3, i32 1)
-  ; Do not deduplicate a visible point that covers two cells in this bucket.
+  ; A visible point has one entry per overlapped cell, not per bucket.
+  %match = call i1 @sppm_same_cell(ptr %node, i32 %gx, i32 %gy, i32 %gz)
+  br i1 %match, label %check_radius, label %node_next
+check_radius:
   %pidx32 = load i32, ptr %n_pid_p, align 4
   %pidx64 = zext i32 %pidx32 to i64
   %pix = getelementptr inbounds %struct.SPPMPixel, ptr %pixels, i64 %pidx64
@@ -1521,9 +1618,7 @@ node_chk:
   %rad = load float, ptr %rp, align 4
   %vp_p = load %struct.Vec3f, ptr %vp_pp, align 4
   %diff = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %vp_p, %struct.Vec3f %si_p)
-  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %diff)
-  %r2 = fmul float %rad, %rad
-  %in_r = fcmp ole float %d2, %r2
+  %in_r = call i1 @sppm_in_radius(%struct.Vec3f %diff, float %rad)
   br i1 %in_r, label %node_accum, label %node_next
 
 node_accum:
@@ -1545,11 +1640,19 @@ node_accum:
   %vpm_ok0 = icmp sge i32 %vp_mid, 0
   %vpm_ok1 = icmp slt i32 %vp_mid, %n_mats
   %vpm_ok = and i1 %vpm_ok0, %vpm_ok1
-  br i1 %vpm_ok, label %node_eval_f, label %node_inc_m
+  br i1 %vpm_ok, label %vp_material, label %node_inc_m
+vp_material:
+  br i1 %force, label %restore_rho, label %node_eval_f
+restore_rho:
+  %rho_p = getelementptr inbounds %struct.SPPMPixel, ptr %pix, i64 0, i32 14
+  %rho = load <4 x float>, ptr %rho_p, align 16
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %replacement, <4 x float> %rho)
+  br label %node_eval_f
 
 node_eval_f:
+  %vp_mats = phi ptr [ %mats, %vp_material ], [ %replacement, %restore_rho ]
   ; The visible point uses the default BSDF::f mode (Radiance), not the photon transport mode.
-  %f_vp = call <4 x float> @pbrt_bsdf_f_full(ptr %mats, i32 %vp_mid, ptr %textures, %struct.Vec3f %vp_p, i32 %vp_tri, %struct.Vec3f %vp_ns, %struct.Vec3f %vp_dp, %struct.Vec2f %vp_uv, %struct.Vec3f %vp_wo, %struct.Vec3f %wi_ph, <4 x float> %lams, i32 0)
+  %f_vp = call <4 x float> @pbrt_bsdf_f_full(ptr %vp_mats, i32 %vp_mid, ptr %textures, %struct.Vec3f %vp_p, i32 %vp_tri, %struct.Vec3f %vp_ns, %struct.Vec3f %vp_dp, %struct.Vec2f %vp_uv, %struct.Vec3f %vp_wo, %struct.Vec3f %wi_ph, <4 x float> %lams, i32 0)
   %phi0 = fmul <4 x float> %beta, %f_vp
   %pblk = call i32 @pbrt_spec_is_black(<4 x float> %phi0)
   %p_nb = icmp eq i32 %pblk, 0
@@ -1557,8 +1660,12 @@ node_eval_f:
 
 node_splat:
   %phi = fmul <4 x float> %vp_beta, %phi0
-  ; Precomputed [3 x <4 x float>] spectrum -> sensorRGB matrix (3 dot products, 0 table lookups!)
-  %rgb = call %struct.Vec3f @sppm_spec_to_rgb_mat(<4 x float> %phi, <4 x float> %row_r, <4 x float> %row_g, <4 x float> %row_b)
+  %hero_p = getelementptr inbounds %struct.SPPMPixel, ptr %pix, i64 0, i32 13
+  %hero_flag = load i32, ptr %hero_p, align 4
+  %vp_hero = icmp ne i32 %hero_flag, 0
+  %light_swl = load %struct.SampledWavelengths, ptr %photon_swl, align 16
+  %wl = select i1 %vp_hero, %struct.SampledWavelengths %hero_swl, %struct.SampledWavelengths %light_swl
+  %rgb = call %struct.Vec3f @sppm_output_rgb(<4 x float> %phi, ptr %vctx, %struct.SampledWavelengths %wl)
   %cr = extractvalue %struct.Vec3f %rgb, 0
   %cg = extractvalue %struct.Vec3f %rgb, 1
   %cb = extractvalue %struct.Vec3f %rgb, 2
@@ -1599,7 +1706,49 @@ append:
 node_next:
   br label %node_loop
 
+check_material:
+  ; D3-H8: Bounds-check mat_id before indexing mats
+  %pm_ok0 = icmp sge i32 %mat_id0, 0
+  %pm_ok1 = icmp slt i32 %mat_id0, %n_mats
+  %pm_ok2 = icmp ne ptr %mats, null
+  %pm_ok01 = and i1 %pm_ok0, %pm_ok1
+  %pm_ok = and i1 %pm_ok01, %pm_ok2
+  br i1 %pm_ok, label %ph_chk_iface, label %ph_next
+
+ph_chk_iface:
+  ; Resolve MixMaterial (kind == 9) & skip Interface material
+  %m64_0 = sext i32 %mat_id0 to i64
+  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
+  %mk0 = load i32, ptr %mp0, align 4
+  %is_mix_p = icmp eq i32 %mk0, 9
+  br i1 %is_mix_p, label %ph_res_mix, label %ph_after_mix
+ph_res_mix:
+  %mid_prm = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si)
+  %prm_ok0 = icmp sge i32 %mid_prm, 0
+  %prm_ok1 = icmp slt i32 %mid_prm, %n_mats
+  %prm_ok = and i1 %prm_ok0, %prm_ok1
+  br i1 %prm_ok, label %ph_res_mix_ok, label %ph_next
+ph_res_mix_ok:
+  %m64_prm = sext i32 %mid_prm to i64
+  %mp_prm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_prm
+  %mk_prm = load i32, ptr %mp_prm, align 4
+  br label %ph_after_mix
+ph_after_mix:
+  %mat_id = phi i32 [ %mat_id0, %ph_chk_iface ], [ %mid_prm, %ph_res_mix_ok ]
+  %mp = phi ptr [ %mp0, %ph_chk_iface ], [ %mp_prm, %ph_res_mix_ok ]
+  %mk = phi i32 [ %mk0, %ph_chk_iface ], [ %mk_prm, %ph_res_mix_ok ]
+  %is_iface = icmp eq i32 %mk, 6
+  br i1 %is_iface, label %iface_pass, label %bounce_photon
+
+iface_pass:
+  %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
+  %iro = extractvalue %struct.Ray %iray, 0
+  br label %b_loop
+
+; Deposit indirect photons (depth > 0) to nearby visible points in hash grid
 bounce_photon:
+  call void @sppm_update_wavelengths(ptr %photon_swl, ptr %mp)
+  store i32 %mat_id, ptr %si_mat_p, align 4
   ; Inline bump-map guard (mp from ph_chk_iface dominates bounce_photon)
   %f17_pp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %f17_p = load i32, ptr %f17_pp, align 4
@@ -1611,6 +1760,13 @@ do_ph_bump:
   call void @pbrt_apply_bump_map(ptr %mats, i32 %n_mats, ptr %textures, ptr %si)
   br label %after_ph_bump
 after_ph_bump:
+  br i1 %force, label %ph_replace, label %ph_sample
+ph_replace:
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, ptr %material_sampler)
+  br label %ph_sample
+ph_sample:
+  %ph_mats = phi ptr [ %mats, %after_ph_bump ], [ %replacement, %ph_replace ]
+  %ph_id = phi i32 [ %mat_id, %after_ph_bump ], [ 0, %ph_replace ]
   %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
@@ -1627,7 +1783,7 @@ after_ph_bump:
   %ub0 = insertvalue %struct.Vec2f poison, float %ux, 0
   %ub = insertvalue %struct.Vec2f %ub0, float %uy, 1
 
-  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %ub, <4 x float> %lams, i32 1)
+  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_full(ptr %ph_mats, i32 %ph_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %ub, <4 x float> %lams, i32 1)
   %bs_f = extractvalue %struct.BSDFSample %bs, 0
   %bs_wi = extractvalue %struct.BSDFSample %bs, 1
   %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
@@ -1838,7 +1994,8 @@ b_add:
   %bpp_p = getelementptr inbounds %struct.SPPMPixel, ptr %bp, i64 0, i32 5
   %br = load float, ptr %rad_p, align 4
   %bpp = load %struct.Vec3f, ptr %bpp_p, align 4
-  %brv = call %struct.Vec3f @pbrt_vec3_make(float %br, float %br, float %br)
+  %br_up = call float @lml_next_float_up(float %br)
+  %brv = call %struct.Vec3f @pbrt_vec3_make(float %br_up, float %br_up, float %br_up)
   %bmn = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %bpp, %struct.Vec3f %brv)
   %bmx = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %bpp, %struct.Vec3f %brv)
   %gb1 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %gbox, %struct.Vec3f %bmn)
@@ -1886,8 +2043,8 @@ up_step:
   %ua = getelementptr inbounds %struct.SPPMPhotonAcc, ptr %accs, i64 %ui
   %um_p = getelementptr inbounds %struct.SPPMPhotonAcc, ptr %ua, i64 0, i32 1
   %uvp_p = getelementptr inbounds %struct.SPPMPixel, ptr %up, i64 0, i32 4
-  %m = load i32, ptr %um_p, align 4
-  %has_m = icmp sgt i32 %m, 0
+  %m = load i64, ptr %um_p, align 8
+  %has_m = icmp ne i64 %m, 0
   br i1 %has_m, label %up_shrink, label %up_clear_vp
 
 up_shrink:
@@ -1906,7 +2063,7 @@ up_shrink:
   %p2 = load float, ptr %up2, align 4
   %phi_v = call %struct.Vec3f @pbrt_vec3_make(float %p0, float %p1, float %p2)
 
-  %mf = sitofp i32 %m to float
+  %mf = uitofp i64 %m to float
   %gm = fmul float f0x3F2AAAAB, %mf ; gamma = 2/3
   %n_new = fadd float %n_old, %gm
   %nm = fadd float %n_old, %mf
@@ -1921,18 +2078,17 @@ up_shrink:
   ; Keep v4's rounded rNew^2 and rOld^2 instead of reusing the count ratio.
   %r2_new = fmul float %r_new, %r_new
   %r2_old = fmul float %r_old, %r_old
-  %tx2 = fmul float %tx0, %r2_new
-  %ty2 = fmul float %ty0, %r2_new
-  %tz2 = fmul float %tz0, %r2_new
-  %tx1 = fdiv float %tx2, %r2_old
-  %ty1 = fdiv float %ty2, %r2_old
-  %tz1 = fdiv float %tz2, %r2_old
+  %shrink = fdiv float %r_new, %r_old
+  %factor = fmul float %shrink, %shrink
+  %tx1 = call float @sppm_shrink_flux(float %tx0, float %r2_new, float %r2_old, float %factor)
+  %ty1 = call float @sppm_shrink_flux(float %ty0, float %r2_new, float %r2_old, float %factor)
+  %tz1 = call float @sppm_shrink_flux(float %tz0, float %r2_new, float %r2_old, float %factor)
   %tau_new = call %struct.Vec3f @pbrt_vec3_make(float %tx1, float %ty1, float %tz1)
 
   store float %r_new, ptr %ur_p, align 4
   store float %n_new, ptr %un_p, align 4
   store %struct.Vec3f %tau_new, ptr %ut_p, align 4
-  store i32 0, ptr %um_p, align 4
+  store i64 0, ptr %um_p, align 8
   store float 0.0, ptr %up0, align 4
   store float 0.0, ptr %up1, align 4
   store float 0.0, ptr %up2, align 4
@@ -1960,7 +2116,6 @@ entry:
   %x1_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 23
   %fw_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 24
   %fh_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 25
-  %mc_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 26
   %fp_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 27
 
   %pixels = load ptr, ptr %pix_p, align 8
@@ -1971,9 +2126,7 @@ entry:
   %x1 = load i32, ptr %x1_p, align 4
   %full_w = load i32, ptr %fw_p, align 4
   %full_h = load i32, ptr %fh_p, align 4
-  %max_comp = load float, ptr %mc_p, align 4
   %film_pix = load ptr, ptr %fp_p, align 8
-  %n_mc = fneg float %max_comp
   ; Reconstruct Ld / nIterations + tau / (totalPhotons * Pi * r^2).
   %iter_p = getelementptr inbounds %struct.SPPMCtx, ptr %vctx, i64 0, i32 10
   %iterations = load i32, ptr %iter_p, align 4
@@ -2022,40 +2175,21 @@ wx_step:
   %wrad = load float, ptr %wr_p, align 4
   %wld = load %struct.Vec3f, ptr %wld_p, align 4
   %wtau = load %struct.Vec3f, ptr %wtau_p, align 4
-  %r2 = fmul float %wrad, %wrad
-  %den = fmul float %np_pi, %r2
-  %den_pos = fcmp ogt float %den, 0.0
-  %safe_den = select i1 %den_pos, float %den, float 1.0
   %ldr = extractvalue %struct.Vec3f %wld, 0
   %tr = extractvalue %struct.Vec3f %wtau, 0
   %r_dir = fdiv float %ldr, %nf
-  %r_ind0 = fdiv float %tr, %safe_den
-  %r_ind = select i1 %den_pos, float %r_ind0, float 0.0
-  %r0 = fadd float %r_dir, %r_ind
+  %r_ind = call float @sppm_indirect(float %tr, float %np_pi, float %wrad)
+  %rf = fadd float %r_dir, %r_ind
   %ldg = extractvalue %struct.Vec3f %wld, 1
   %tg = extractvalue %struct.Vec3f %wtau, 1
   %g_dir = fdiv float %ldg, %nf
-  %g_ind0 = fdiv float %tg, %safe_den
-  %g_ind = select i1 %den_pos, float %g_ind0, float 0.0
-  %g0 = fadd float %g_dir, %g_ind
+  %g_ind = call float @sppm_indirect(float %tg, float %np_pi, float %wrad)
+  %gf = fadd float %g_dir, %g_ind
   %ldb = extractvalue %struct.Vec3f %wld, 2
   %tb = extractvalue %struct.Vec3f %wtau, 2
   %b_dir = fdiv float %ldb, %nf
-  %b_ind0 = fdiv float %tb, %safe_den
-  %b_ind = select i1 %den_pos, float %b_ind0, float 0.0
-  %b0 = fadd float %b_dir, %b_ind
-  %r1_c = fcmp olt float %r0, %max_comp
-  %r1 = select i1 %r1_c, float %r0, float %max_comp
-  %g1_c = fcmp olt float %g0, %max_comp
-  %g1 = select i1 %g1_c, float %g0, float %max_comp
-  %b1_c = fcmp olt float %b0, %max_comp
-  %b1 = select i1 %b1_c, float %b0, float %max_comp
-  %rf_c = fcmp ogt float %r1, %n_mc
-  %rf = select i1 %rf_c, float %r1, float %n_mc
-  %gf_c = fcmp ogt float %g1, %n_mc
-  %gf = select i1 %gf_c, float %g1, float %n_mc
-  %bf_c = fcmp ogt float %b1, %n_mc
-  %bf = select i1 %bf_c, float %b1, float %n_mc
+  %b_ind = call float @sppm_indirect(float %tb, float %np_pi, float %wrad)
+  %bf = fadd float %b_dir, %b_ind
 
   %w_ok0 = icmp sge i32 %wx, 0
   %w_ok1 = icmp slt i32 %wx, %full_w
@@ -2104,8 +2238,6 @@ entry:
   %y0_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 3
   %x1_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 4
   %y1_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 5
-  %ir_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 6
-  %mc_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 7
   %fpix_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
 
   %full_w = load i32, ptr %fw_p, align 4
@@ -2114,11 +2246,6 @@ entry:
   %y0_r = load i32, ptr %y0_p, align 4
   %x1_r = load i32, ptr %x1_p, align 4
   %y1_r = load i32, ptr %y1_p, align 4
-  %ir_raw = load float, ptr %ir_p, align 4
-  %ir_pos = fcmp ogt float %ir_raw, 0.0
-  %ir_eff = select i1 %ir_pos, float %ir_raw, float 1.0
-  %ir_v = call <4 x float> @splat4(float %ir_eff)
-  %max_comp = load float, ptr %mc_p, align 4
   %film_pix = load ptr, ptr %fpix_p, align 8
 
   ; D3-C4: Validate full_w, full_h, film_pix != null, and clamp crop bounds inside [0,full_w]x[0,full_h]
@@ -2365,12 +2492,9 @@ fill_ctx:
   %c20 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 20
   %c21 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 21
   %c22_0 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 22, i64 0
-  %c22_1 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 22, i64 1
-  %c22_2 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 22, i64 2
   %c23 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 23
   %c24 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 24
   %c25 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 25
-  %c26 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 26
   %c27 = getelementptr inbounds %struct.SPPMCtx, ptr %ctx, i64 0, i32 27
 
   store ptr %sc, ptr %c0, align 8
@@ -2394,8 +2518,8 @@ fill_ctx:
   store i32 %x1, ptr %c23, align 4
   store i32 %full_w, ptr %c24, align 4
   store i32 %full_h, ptr %c25, align 4
-  store float %max_comp, ptr %c26, align 4
   store ptr %film_pix, ptr %c27, align 8
+  call void @pbrt_film_output_matrix(ptr %film, ptr %c22_0)
   br label %iter_loop
 
 ; --- Main Progressive Iterations Loop ---
@@ -2413,42 +2537,6 @@ iter_cam:
   %u_lam = select i1 %fixed_wave, float 0.5, float %sampled_lam
   %pass_swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   store %struct.SampledWavelengths %pass_swl, ptr %c16, align 16
-
-  ; Precompute exact [3 x <4 x float>] spectrum -> sensorRGB matrix ONCE per iteration
-  %rgb_e0 = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> <float 1.0, float 0.0, float 0.0, float 0.0>, %struct.SampledWavelengths %pass_swl)
-  %rgb_e1 = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, %struct.SampledWavelengths %pass_swl)
-  %rgb_e2 = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, %struct.SampledWavelengths %pass_swl)
-  %rgb_e3 = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, %struct.SampledWavelengths %pass_swl)
-  %m_r0 = extractvalue %struct.Vec3f %rgb_e0, 0
-  %m_g0 = extractvalue %struct.Vec3f %rgb_e0, 1
-  %m_b0 = extractvalue %struct.Vec3f %rgb_e0, 2
-  %m_r1 = extractvalue %struct.Vec3f %rgb_e1, 0
-  %m_g1 = extractvalue %struct.Vec3f %rgb_e1, 1
-  %m_b1 = extractvalue %struct.Vec3f %rgb_e1, 2
-  %m_r2 = extractvalue %struct.Vec3f %rgb_e2, 0
-  %m_g2 = extractvalue %struct.Vec3f %rgb_e2, 1
-  %m_b2 = extractvalue %struct.Vec3f %rgb_e2, 2
-  %m_r3 = extractvalue %struct.Vec3f %rgb_e3, 0
-  %m_g3 = extractvalue %struct.Vec3f %rgb_e3, 1
-  %m_b3 = extractvalue %struct.Vec3f %rgb_e3, 2
-  %rr_0 = insertelement <4 x float> poison, float %m_r0, i32 0
-  %rr_1 = insertelement <4 x float> %rr_0, float %m_r1, i32 1
-  %rr_2 = insertelement <4 x float> %rr_1, float %m_r2, i32 2
-  %rr_3 = insertelement <4 x float> %rr_2, float %m_r3, i32 3
-  %rg_0 = insertelement <4 x float> poison, float %m_g0, i32 0
-  %rg_1 = insertelement <4 x float> %rg_0, float %m_g1, i32 1
-  %rg_2 = insertelement <4 x float> %rg_1, float %m_g2, i32 2
-  %rg_3 = insertelement <4 x float> %rg_2, float %m_g3, i32 3
-  %rb_0 = insertelement <4 x float> poison, float %m_b0, i32 0
-  %rb_1 = insertelement <4 x float> %rb_0, float %m_b1, i32 1
-  %rb_2 = insertelement <4 x float> %rb_1, float %m_b2, i32 2
-  %rb_3 = insertelement <4 x float> %rb_2, float %m_b3, i32 3
-  %rr_s = fmul <4 x float> %rr_3, %ir_v
-  %rg_s = fmul <4 x float> %rg_3, %ir_v
-  %rb_s = fmul <4 x float> %rb_3, %ir_v
-  store <4 x float> %rr_s, ptr %c22_0, align 16
-  store <4 x float> %rg_s, ptr %c22_1, align 16
-  store <4 x float> %rb_s, ptr %c22_2, align 16
 
   ; Pass 1: Camera visible points + direct lighting
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @sppm_camera_worker, ptr %ctx)
@@ -2516,12 +2604,9 @@ bg_res:
   %bgr0 = fdiv float %max_d, %max_r
   %bgr = call i32 @sppm_safe_clamp_i32(float %bgr0, i32 1, i32 2147483647)
   %bgrf = sitofp i32 %bgr to float
-  %rx0 = fmul float %bgrf, %gx_d
-  %ry0 = fmul float %bgrf, %gy_d
-  %rz0 = fmul float %bgrf, %gz_d
-  %rx1 = fdiv float %rx0, %max_d
-  %ry1 = fdiv float %ry0, %max_d
-  %rz1 = fdiv float %rz0, %max_d
+  %rx1 = call float @sppm_axis_resolution(float %bgrf, float %gx_d, float %max_d)
+  %ry1 = call float @sppm_axis_resolution(float %bgrf, float %gy_d, float %max_d)
+  %rz1 = call float @sppm_axis_resolution(float %bgrf, float %gz_d, float %max_d)
   %rxi_c = call i32 @sppm_safe_clamp_i32(float %rx1, i32 1, i32 2147483647)
   %ryi_c = call i32 @sppm_safe_clamp_i32(float %ry1, i32 1, i32 2147483647)
   %rzi_c = call i32 @sppm_safe_clamp_i32(float %rz1, i32 1, i32 2147483647)
@@ -2569,6 +2654,10 @@ write_film:
   %y0_64 = sext i32 %y0 to i64
   %y1_64 = sext i32 %y1 to i64
   call void @lml_parallel_for(i64 %y0_64, i64 %y1_64, i64 16, ptr @sppm_write_film_worker, ptr %ctx)
+  %flags_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %flags = load i32, ptr %flags_p, align 4
+  %out_flags = or i32 %flags, 2048
+  store i32 %out_flags, ptr %flags_p, align 4
   br label %cleanup
 
 cleanup:

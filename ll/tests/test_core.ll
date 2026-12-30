@@ -870,11 +870,11 @@ entry:
   %raster_x = extractvalue %struct.Vec2f %sample, 0
   %raster_y = extractvalue %struct.Vec2f %sample, 1
   %raster_w = load float, ptr %w_a, align 4
-  %raster_x_ok = fcmp oeq float %raster_x, f0xBE876592
+  %raster_x_ok = fcmp oeq float %raster_x, f0xBE8765D0
   call void @c_check(i1 %raster_x_ok)
-  %raster_y_ok = fcmp oeq float %raster_y, f0x3F03825C
+  %raster_y_ok = fcmp oeq float %raster_y, f0x3F038214
   call void @c_check(i1 %raster_y_ok)
-  %raster_w_ok = fcmp oeq float %raster_w, f0x3F713B64
+  %raster_w_ok = fcmp oeq float %raster_w, f0x3F713B37
   call void @c_check(i1 %raster_w_ok)
 
   %rc = call i32 @pbrt_film_init(ptr %film, i32 4, i32 4, i32 0, i32 0, i32 4, i32 4, float f0x7F800000, ptr %flt)
@@ -3417,6 +3417,7 @@ entry:
 
 declare <4 x float> @pbrt_fast_exp4(<4 x float>) nounwind memory(none)
 declare void @pbrt_seed_medium_rng(ptr captures(none), float, float) nounwind memory(argmem: write)
+declare void @pbrt_seed_wavefront_medium_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, float, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
 declare <4 x float> @pbrt_path_li(ptr, %struct.Ray, %struct.SampledWavelengths, ptr) nounwind
@@ -3428,20 +3429,23 @@ declare <4 x float> @pbrt_volpath_li(ptr, %struct.Ray, %struct.SampledWavelength
 @v4_segment = private unnamed_addr constant [5 x i32] [i32 1051811760, i32 1060378245, i32 1065228623, i32 1049912141, i32 1030411934], align 4
 @v4_shadow = private unnamed_addr constant [5 x i32] [i32 1042176681, i32 1061063978, i32 1059626597, i32 1020567346, i32 1064213480], align 4
 
+@v4_wavefront = private unnamed_addr constant [5 x i32] [i32 1062331104, i32 1026828124, i32 1060687156, i32 1043908202, i32 1064977629], align 4
+
 define internal void @test_volpath_rng() nounwind {
 entry:
   %seg = alloca %struct.PbrtRNG, align 8
+  %wf = alloca %struct.PbrtRNG, align 8
   %sh = alloca %struct.PbrtRNG, align 8
   call void @c_begin(ptr @n_vol_rng)
-  ; Reference v4 spectral FastExp including the underflow cutoff.
+  ; Reference v4 spectral FastExp keeps exp(-100) nonzero.
   %tr = call <4 x float> @pbrt_fast_exp4(<4 x float> <float 0.0, float -0.25, float -1.0, float -100.0>)
-  %tb = bitcast <4 x float> %tr to <4 x i32>
-  %te = icmp eq <4 x i32> %tb, <i32 1065353216, i32 1061641712, i32 1052530480, i32 0>
+  %te = fcmp oeq <4 x float> %tr, <float f0x3F800000, float f0x3F475F7D, float f0x3EBC5AB2, float f0x0000001B>
   %mask = bitcast <4 x i1> %te to i4
   %all = icmp eq i4 %mask, -1
   call void @c_check(i1 %all)
   call void @pbrt_seed_medium_rng(ptr %seg, float 0.25, float 0.75)
   call void @pbrt_seed_shadow_rng(ptr %sh, %struct.Vec3f {float 1.0, float -2.0, float 0.5}, %struct.Vec3f {float 0.5, float -0.0, float -1.0}, i32 -17, i32 9, i32 117, i32 3, i32 -7)
+  call void @pbrt_seed_wavefront_medium_rng(ptr %wf, %struct.Vec3f {float 1.0, float -2.0, float 0.5}, %struct.Vec3f {float 0.5, float -0.0, float -1.0}, float 4.0, i32 10, i32 31, i32 19, i32 2, i32 -7)
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
@@ -3449,6 +3453,8 @@ loop:
   %b = call float @pbrt_rng_uniform_f32(ptr %sh)
   call void @check_sample_bits(float %a, ptr @v4_segment, i64 %i)
   call void @check_sample_bits(float %b, ptr @v4_shadow, i64 %i)
+  %c = call float @pbrt_rng_uniform_f32(ptr %wf)
+  call void @check_sample_bits(float %c, ptr @v4_wavefront, i64 %i)
   %next = add nuw i64 %i, 1
   %more = icmp ult i64 %next, 5
   br i1 %more, label %loop, label %done
@@ -3909,13 +3915,17 @@ entry:
       %struct.Vec3f { float f0xBF66445F, float f0x3EC91B15, float f0xBE440C80 },
       %struct.Vec2f { float f0x3F0FAA52, float f0x3F49C928 }, %struct.Vec3f zeroinitializer, i1 true)
   %tx = extractvalue { %struct.Vec3f, float } %tilt, 0, 0
-  call void @check_abs_error(float %tx, float f0x3F14388C, float 0.0)
+  %tx_exact = fcmp oeq float %tx, f0x3F143890
+  call void @c_check(i1 %tx_exact)
   %ty = extractvalue { %struct.Vec3f, float } %tilt, 0, 1
-  call void @check_abs_error(float %ty, float f0x3D893576, float 0.0)
+  %ty_exact = fcmp oeq float %ty, f0x3D89357B
+  call void @c_check(i1 %ty_exact)
   %tz = extractvalue { %struct.Vec3f, float } %tilt, 0, 2
-  call void @check_abs_error(float %tz, float f0x3EB54189, float 0.0)
+  %tz_exact = fcmp oeq float %tz, f0x3EB54183
+  call void @c_check(i1 %tz_exact)
   %tpdf = extractvalue { %struct.Vec3f, float } %tilt, 1
-  call void @check_abs_error(float %tpdf, float f0x40C5AD66, float 0.0)
+  %tpdf_exact = fcmp oeq float %tpdf, f0x40C5AD70
+  call void @c_check(i1 %tpdf_exact)
   ; The second medium vertex samples a partial angle sum of 6.542006,
   ; beyond one turn. A one-ULP emitter position change reseeds the shadow ray.
   %wide = call { %struct.Vec3f, float } @pbrt_tri_spherical(ptr @wide_tri, i32 0,
@@ -4154,14 +4164,14 @@ entry:
   call void @pbrt_filter_init_default(ptr %flt)
   %center = call float @pbrt_filter_eval(ptr %flt, %struct.Vec2f zeroinitializer)
   %area = call float @pbrt_filter_integral(ptr %flt)
-  call void @check_abs_error(float %center, float f0x3F1F5FC7, float f0x3456BF95)
-  call void @check_abs_error(float %area, float f0x3F71394E, float f0x34A10FB0)
+  call void @check_abs_error(float %center, float f0x3F1F5FB2, float f0x3456BF95)
+  call void @check_abs_error(float %area, float f0x3F713904, float f0x34A10FB0)
   call void @check_filter_record(%struct.PbrtFilter { i32 2, float f0x3FC00000, float f0x3FC00000, float f0x3F000000, float f0x00000000 },
                                  %struct.Vec2f { float f0x3F600000, float f0x3EA00000 },
-                                 float f0x3F0F8270, float f0xBE757D94, float f0x3F713B64)
+                                 float f0x3F0F8264, float f0xBE757DB4, float f0x3F713B36)
   call void @check_filter_record(%struct.PbrtFilter { i32 2, float f0x3FA00000, float f0x40100000, float f0x3F333333, float f0x00000000 },
                                  %struct.Vec2f { float f0x3E400000, float f0x3F400000 },
-                                 float f0xBEF75B8E, float f0x3EEF1E72, float f0x3F2063E6)
+                                 float f0xBEF75C58, float f0x3EEF1F0E, float f0x3F2063A3)
   call void @check_filter_record(%struct.PbrtFilter { i32 3, float f0x40000000, float f0x40000000, float f0x3EAAAAAB, float f0x3EAAAAAB },
                                  %struct.Vec2f { float f0x3C23D70A, float f0x3F000000 },
                                  float f0xBFB5AA46, float f0xB3800000, float f0xBF928B0A)
@@ -4276,12 +4286,12 @@ entry:
   call void @c_check(i1 %rx_ok)
   call void @c_check(i1 %ry_ok)
 
-  ; A scaled camera must still generate a unit direction in LL.
+  ; A scaled camera must preserve the transformed ray parameterization.
   call void @pbrt_xform_scale(float 1.0, float 1.0, float 2.0, ptr %xf)
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 8, i32 8, float 0.0, float 100.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
   %scaled = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f { float 4.0, float 4.0 }, %struct.Vec2f zeroinitializer, float 0.5)
   %z = extractvalue %struct.Ray %scaled, 1, 2
-  %ok = fcmp oeq float %z, 1.0
+  %ok = fcmp oeq float %z, 2.0
   call void @c_check(i1 %ok)
   call void @c_end()
   ret void
@@ -5454,7 +5464,7 @@ entry:
   %f_cd = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 0, i32 0, ptr %p_fp)
   %f_cd0 = extractelement <4 x float> %f_cd, i32 0
   %p_cd0 = load float, ptr %p_fp, align 4
-  call void @chk_f32_bits(float %f_cd0, float f0x3D4BC852)
+  call void @chk_f32_bits(float %f_cd0, float f0x3D4BCAA7)
   call void @chk_f32_bits(float %p_cd0, float f0x3EDFB099)
   %p_cd_only = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 0)
   call void @chk_f32_bits(float %p_cd_only, float f0x3EDFB099)
@@ -5464,7 +5474,7 @@ entry:
   %fp_pr = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %lams, i32 0, ptr %p_fp)
   %fp_pr0 = extractelement <4 x float> %fp_pr, i32 0
   %pp_pr0 = load float, ptr %p_fp, align 4
-  call void @chk_f32_bits(float %fp_pr0, float f0x3D4BC852)
+  call void @chk_f32_bits(float %fp_pr0, float f0x3D4BCAA7)
   call void @chk_f32_bits(float %pp_pr0, float f0x3EDFB099)
   %po_pr = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %lams)
   call void @chk_f32_bits(float %po_pr, float f0x3EDFB099)

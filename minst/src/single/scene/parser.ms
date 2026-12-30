@@ -2458,6 +2458,14 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                     }
                                                     let nm_arr: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_NAMED_MATERIALS)
                                                     let nm_cnt: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_MATERIALS)
+                                                    // Mix materials can reuse their otherwise unused baked color slots.
+                                                    if m1_s != 0 && m2_s != 0 {
+                                                        let h1 = ffi.lml_murmur_hash64a(m1_s, ffi.lml_str_len(m1_s) as i64, 0)
+                                                        let h2 = ffi.lml_murmur_hash64a(m2_s, ffi.lml_str_len(m2_s) as i64, 0)
+                                                        mem.store_i64(mat + layout.PBRT_MATERIAL_BAKED0, h1)
+                                                        mem.store_i64(mat + layout.PBRT_MATERIAL_BAKED0 + 8, h2)
+                                                        mem.store_i32(mat + layout.PBRT_MATERIAL_BAKED1, 1)
+                                                    }
                                                     let mid1: i32 = name_table_find(nm_arr, nm_cnt, m1_s)
                                                     let mid2: i32 = name_table_find(nm_arr, nm_cnt, m2_s)
                                                     mem.store_i32(f1, mid1)
@@ -2755,6 +2763,9 @@ fn read_camera_window(ctx: usize, pl: usize) {
 // Replacing a camera discards both its validation state and its lens path.
 fn read_camera_parameters(ctx: usize, name: usize, pl: usize) {
     let error = ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR
+    let aperture_path = ctx + layout.PBRT_PARSE_CTX_CAMERA_APERTURE_PATH
+    ffi.lml_free(mem.load_usize(aperture_path))
+    mem.store_usize(aperture_path, 0)
     let path = ctx + layout.PBRT_PARSE_CTX_CAMERA_LENS_PATH
     ffi.lml_free(mem.load_usize(path))
     mem.store_usize(path, 0)
@@ -2790,6 +2801,15 @@ fn read_camera_parameters(ctx: usize, name: usize, pl: usize) {
                 mem.store_usize(error, mem.literal("Could not resolve realistic camera lensfile.\n"))
             }
             mem.store_usize(path, full)
+        }
+        let mask = lexer.pl_get_str(pl, mem.literal("aperture"), 0)
+        if mask != 0 && mem.load_u8(mask) != 0 {
+            if realistic_cam.builtin_aperture(mask) {
+                mem.store_usize(aperture_path, ffi.lml_strdup(mask))
+            } else {
+                let directory = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
+                mem.store_usize(aperture_path, scene.path_join_alloc(directory, mask))
+            }
         }
         mem.store_f32(ctx + layout.PBRT_PARSE_CTX_APERTURE_DIAMETER, lexer.pl_get_float(pl, mem.literal("aperturediameter"), 1.0))
         mem.store_f32(ctx + layout.PBRT_PARSE_CTX_FOCUS_DISTANCE, lexer.pl_get_float(pl, mem.literal("focusdistance"), 10.0))
@@ -2921,6 +2941,7 @@ fn commit_camera_film(ctx: usize) -> i32 {
     let y1: i32 = if y1_a > h { h } else { y1_a }
     let emp_x: bool = x0 >= x1
     if emp_x || (y0 >= y1) {
+        args_log.err_value(mem.literal("Empty pixel bounds.\n"))
         return 0
     }
     let sc_film: usize = sc + layout.PBRT_SCENE_FILM
@@ -2940,7 +2961,8 @@ fn commit_camera_film(ctx: usize) -> i32 {
         let focus = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FOCUS_DISTANCE)
         // Compute the exit pupil once, using the final film dimensions.
         let diagonal = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FILM_DIAGONAL)
-        let lens = realistic_cam.realistic_lens_load_film(file, aperture, focus, diagonal)
+        let mask = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_APERTURE_PATH)
+        let lens = realistic_cam.realistic_lens_load_mask(file, aperture, focus, diagonal, mask)
         if lens < 0 {
             args_log.err_value(mem.literal("Could not read realistic camera lensfile.\n"))
             return 0
@@ -6037,6 +6059,82 @@ fn keep_integrator(sc: usize, kind: i32, name: usize, pl: usize) -> bool {
     return keep_integrator_text(sc + layout.PBRT_SCENE_FUNCTION_IMAGE, image)
 }
 
+// The lexer has already consumed "Integrator". Save a prefix before leaving
+// the input stream, since the final directive may come from a nested file.
+fn keep_integrator_location(ctx: usize, path: usize, lex: usize) -> bool {
+    let source = mem.load_usize(lex + layout.PBRT_LEX_BUFFER)
+    let start = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - 10
+    var line: i64 = 1
+    var column: i64 = 1
+    var i: i64 = 0
+    while i < start {
+        if mem.load_u8(source + i as usize) == 10 {
+            line = line + 1
+            column = 1
+        } else {
+            column = column + 1
+        }
+        i = i + 1
+    }
+    let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+    ffi.lml_buf_init(buf)
+    let name = ffi.lml_buf_push_cstr(buf, path)
+    let sep = ffi.lml_buf_push_u8(buf, 58)
+    ffi.lml_fmt_i64(buf, line)
+    let mid = ffi.lml_buf_push_u8(buf, 58)
+    ffi.lml_fmt_i64(buf, column)
+    let tail = ffi.lml_buf_push_cstr(buf, mem.literal(": "))
+    let end = ffi.lml_buf_push_u8(buf, 0)
+    if (name & sep & mid & tail & end) == 0 {
+        ffi.lml_buf_free(buf)
+        return false
+    }
+    let slot = ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION
+    ffi.lml_free(mem.load_usize(slot))
+    mem.store_usize(slot, mem.load_usize(buf + layout.LML_BYTE_BUF_DATA))
+    return true
+}
+
+fn integrator_error(ctx: usize, message: usize) -> i32 {
+    let location = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION)
+    if location != 0 {
+        args_log.err_value(location)
+    }
+    args_log.err_value(message)
+    return 0
+}
+
+// Only the last Integrator directive selects the estimator. Validate its
+// original values before command-line sample overrides can hide bad budgets.
+fn validate_integrator(ctx: usize, sc: usize) -> i32 {
+    let kind = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
+    if kind == 9 {
+        let radius = mem.load_f32(sc + layout.PBRT_SCENE_EXTRA_FLOAT)
+        if !(radius > 0.0 as f32 && radius < mem.f32_from_bits(0x7f800000)) {
+            return integrator_error(ctx, mem.literal("SPPM radius must be finite and positive.\n"))
+        }
+    }
+    if kind == 8 {
+        if mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH) < 0 {
+            return integrator_error(ctx, mem.literal("MLT maxdepth must be nonnegative.\n"))
+        }
+        if mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT) < 1 {
+            return integrator_error(ctx, mem.literal("MLT bootstrapsamples must be positive.\n"))
+        }
+        if mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED) < 1 {
+            return integrator_error(ctx, mem.literal("MLT chains must be positive.\n"))
+        }
+        if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_MLT_MUTATIONS_PER_PIXEL) < 1 {
+            return integrator_error(ctx, mem.literal("MLT mutationsperpixel must be positive.\n"))
+        }
+        let probability = mem.load_f32(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY)
+        if !(probability >= 0.0 as f32 && probability <= 1.0 as f32) {
+            return integrator_error(ctx, mem.literal("MLT largestepprobability must lie in [0, 1].\n"))
+        }
+    }
+    return 1
+}
+
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
     let ctm_oi: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 16)
@@ -6723,6 +6821,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     if e_in == 0 {
                                         continue
                                     }
+                                    if !keep_integrator_location(ctx, path, lex) {
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     let it_s: usize = consume_string_arena(lex, arena)
                                     if it_s == 0 {
                                         exit_tok_loop = 1
@@ -6771,18 +6873,20 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                             mem.store_i32(sc_ei, ao_flag)
                                             mem.store_f32(sc_ef, ao_md)
                                         }
+                                        7 => {
+                                            let strategies = lexer.pl_get_int(pl, mem.literal("visualizestrategies"), 0)
+                                            let weights = lexer.pl_get_int(pl, mem.literal("visualizeweights"), 0)
+                                            let flags = ((strategies != 0) as i32) | (if weights != 0 { 2 } else { 0 })
+                                            mem.store_i32(sc_ei, flags)
+                                            if flags != 0 && md > 5 {
+                                                mem.store_i32(sc + layout.PBRT_SCENE_MAX_DEPTH, 5)
+                                            }
+                                        }
                                         8 => {
                                             let mlt_bs: i32 = lexer.pl_get_int(pl, mem.literal("bootstrapsamples"), 100000)
                                             let mlt_sig: f32 = lexer.pl_get_float(pl, mem.literal("sigma"), 0.01 as f32)
                                             let mlt_nc: i32 = lexer.pl_get_int(pl, mem.literal("chains"), 1000)
                                             let mlt_lp: f32 = lexer.pl_get_float(pl, mem.literal("largestepprobability"), 0.3 as f32)
-                                            let nc_good: bool = mlt_nc > 0
-                                            let counts_good: bool = nc_good && (mlt_bs > 0)
-                                            let lp_lo: bool = mlt_lp >= 0.0 as f32
-                                            if !(counts_good && (lp_lo && (mlt_lp <= 1.0 as f32))) {
-                                                exit_tok_loop = 1
-                                                break
-                                            }
                                             mem.store_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, mlt_nc)
                                             mem.store_f32(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY, mlt_lp)
                                             mem.store_i32(sc_ei, mlt_bs)
@@ -7233,6 +7337,10 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
             break
         }
     }
+    if ok_value != 0 {
+        ok_value = validate_integrator(ctx, scene_2)
+    }
+    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_INTEGRATOR_LOCATION))
     let iw: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD)
     let ok_p: bool = ok_value != 0
     var final_ok: i32 = 0
@@ -7266,6 +7374,7 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     ply_queue_free(ctx)
     disp_queue_free(ctx)
     mip_cache_free(ctx)
+    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_APERTURE_PATH))
     ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_LENS_PATH))
     ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION))
     coordsys_free(ctx)

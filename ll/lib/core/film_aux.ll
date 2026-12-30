@@ -163,8 +163,8 @@ entry:
   %m1 = call float @llvm.maxnum.f32(float %l0, float %l1)
   %m2 = call float @llvm.maxnum.f32(float %l2, float %l3)
   %mp = call float @llvm.maxnum.f32(float %m1, float %m2)
-  %mt = select i1 %term, float %l0, float %mp
-  %m = select i1 %splat, float %mp, float %mt
+  ; #315 The same wavelengths participate in sample and splat clamping.
+  %m = select i1 %term, float %l0, float %mp
   %large = fcmp ogt float %m, %mc
   %den = select i1 %large, float %m, float 1.0
   %cl = fdiv float %mc, %den

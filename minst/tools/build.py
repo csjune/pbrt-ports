@@ -71,7 +71,7 @@ def stage_tables(packer, assets, variants):
             filename, symbol = SAMPLES[name]
             source = util / filename
         else:
-            if name.partition("_")[0] not in variants:
+            if name.partition("_")[0] not in variants | {"common"}:
                 continue
             source = PORT / "tables" / Path(name).with_suffix(".txt")
             symbol = "PackedBits"
@@ -182,6 +182,9 @@ class Build:
         stage_tables(packer, self.sources / "assets", set(variants.values()))
         for variant in sorted(set(variants.values())):
             shutil.copytree(PORT / "src" / variant, self.sources / variant)
+            common = PORT / "src" / "common"
+            if common.is_dir():
+                shutil.copytree(common, self.sources / variant / "common")
         if goals == {"tables"}:
             return
         for name, variant in variants.items():

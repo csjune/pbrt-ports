@@ -18,10 +18,9 @@ entry:
   ret void
 }
 
-; Wavefront shadow rays can repeat exactly across camera samples. Keep
-; the three-Float geometry keys (including signed zero) and mix the five
-; packed i32 path coordinates into the offset in a single hash.
-define dso_local void @pbrt_seed_shadow_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed) nounwind memory(argmem: write) alwaysinline {
+; Hash the signed pixel, sample, depth and seed as five packed i32s.
+; The original direction, including signed zero, is part of both streams.
+define internal i64 @wavefront_offset(%struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed) nounwind memory(none) alwaysinline {
 entry:
   %key = alloca %struct.Vec3f, align 8
   %path = alloca [5 x i32], align 8
@@ -32,11 +31,32 @@ entry:
   %k4 = insertvalue [5 x i32] %k3, i32 %seed, 4
   store [5 x i32] %k4, ptr %path, align 8
   %mix = call i64 @lml_murmur_hash64a(ptr %path, i64 20, i64 0)
-  store %struct.Vec3f %o, ptr %key, align 8
-  %seq = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
   store %struct.Vec3f %d, ptr %key, align 8
   %direction = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
   %offset = xor i64 %direction, %mix
+  ret i64 %offset
+}
+
+define dso_local void @pbrt_seed_shadow_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed) nounwind memory(argmem: write) alwaysinline {
+entry:
+  %key = alloca %struct.Vec3f, align 8
+  store %struct.Vec3f %o, ptr %key, align 8
+  %seq = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  %offset = call i64 @wavefront_offset(%struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed)
+  call void @lml_rng_set_sequence(ptr %rng, i64 %seq, i64 %offset)
+  ret void
+}
+
+; Free-flight distances use Hash(o, tMax) before normalizing the ray.
+; Keep the hit distance contiguous with the origin in both precisions.
+define dso_local void @pbrt_seed_wavefront_medium_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d, float %tmax, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed) nounwind memory(argmem: write) alwaysinline {
+entry:
+  %key = alloca [4 x float], align 8
+  store %struct.Vec3f %o, ptr %key, align 8
+  %t = getelementptr inbounds [4 x float], ptr %key, i64 0, i64 3
+  store float %tmax, ptr %t, align 4
+  %seq = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr ([4 x float], ptr null, i64 1) to i64), i64 0)
+  %offset = call i64 @wavefront_offset(%struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed)
   call void @lml_rng_set_sequence(ptr %rng, i64 %seq, i64 %offset)
   ret void
 }
@@ -83,28 +103,76 @@ ratio:
   ret float %result
 }
 
-declare %struct.Vec2f @lml_sample_uniform_disk_polar(%struct.Vec2f) nounwind
+declare float @llvm.sqrt.f32(float)
+declare float @llvm.fabs.f32(float)
+declare float @lml_safe_sqrtf(float) nounwind memory(none)
+declare { float, float } @pbrt_cpu_sincos_pairf(float) nounwind memory(none)
+
+define internal %struct.Vec2f @disk_point(float %radius, float %theta) nounwind memory(none) alwaysinline {
+entry:
+  %sc = call { float, float } @pbrt_cpu_sincos_pairf(float %theta)
+  %sin = extractvalue { float, float } %sc, 0
+  %cos = extractvalue { float, float } %sc, 1
+  %x = fmul float %radius, %cos
+  %y = fmul float %radius, %sin
+  %v0 = insertvalue %struct.Vec2f poison, float %x, 0
+  %v1 = insertvalue %struct.Vec2f %v0, float %y, 1
+  ret %struct.Vec2f %v1
+}
 
 define dso_local %struct.Vec2f @pbrt_sample_uniform_disk_polar(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec2f @lml_sample_uniform_disk_polar(%struct.Vec2f %u)
+  %u0 = extractvalue %struct.Vec2f %u, 0
+  %u1 = extractvalue %struct.Vec2f %u, 1
+  %radius = call float @llvm.sqrt.f32(float %u0)
+  %theta = fmul float f0x40C90FDB, %u1
+  %result = call %struct.Vec2f @disk_point(float %radius, float %theta)
   ret %struct.Vec2f %result
 }
-
-declare %struct.Vec2f @lml_sample_uniform_disk_concentric(%struct.Vec2f) nounwind
 
 define dso_local %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec2f @lml_sample_uniform_disk_concentric(%struct.Vec2f %u)
+  %u0 = extractvalue %struct.Vec2f %u, 0
+  %u1 = extractvalue %struct.Vec2f %u, 1
+  %twice_x = fmul float 2.0, %u0
+  %twice_y = fmul float 2.0, %u1
+  %x = fsub float %twice_x, 1.0
+  %y = fsub float %twice_y, 1.0
+  %zx = fcmp oeq float %x, 0.0
+  %zy = fcmp oeq float %y, 0.0
+  %central = and i1 %zx, %zy
+  br i1 %central, label %center, label %map
+center:
+  ret %struct.Vec2f zeroinitializer
+map:
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %horizontal = fcmp ogt float %ax, %ay
+  %radius = select i1 %horizontal, float %x, float %y
+  %minor = select i1 %horizontal, float %y, float %x
+  %ratio = fdiv float %minor, %radius
+  %angle = fmul float f0x3F490FDB, %ratio
+  %complement = fsub float f0x3FC90FDB, %angle
+  %theta = select i1 %horizontal, float %angle, float %complement
+  %result = call %struct.Vec2f @disk_point(float %radius, float %theta)
   ret %struct.Vec2f %result
 }
 
-declare %struct.Vec3f @lml_sample_cosine_hemisphere(%struct.Vec2f) nounwind
-
 define dso_local %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_sample_cosine_hemisphere(%struct.Vec2f %u)
-  ret %struct.Vec3f %result
+  %disk = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u)
+  %x = extractvalue %struct.Vec2f %disk, 0
+  %y = extractvalue %struct.Vec2f %disk, 1
+  ; The order of the two subtractions decides whether a rim sample has zero PDF.
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %rest = fsub float 1.0, %xx
+  %zz = fsub float %rest, %yy
+  %z = call float @lml_safe_sqrtf(float %zz)
+  %v0 = insertvalue %struct.Vec3f poison, float %x, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %y, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %z, 2
+  ret %struct.Vec3f %v2
 }
 
 declare float @lml_cosine_hemisphere_pdf(float) nounwind
@@ -115,19 +183,14 @@ entry:
   ret float %result
 }
 
-; The general-purpose samplers permit contraction. CPU v4 rounds z*z
-; and u*cosThetaMax before the subtraction or addition. Keep that policy
-; here, but share the bounded azimuth kernel with the other samplers.
-declare float @lml_safe_sqrtf(float) nounwind memory(none)
-declare { float, float } @lml_sampling_sincosf(float) nounwind memory(none)
-
+; Round z*z and u*cosThetaMax independently before subtracting or adding.
 define internal %struct.Vec3f @uniform_direction(float %z, float %u1) alwaysinline nounwind memory(none) {
 entry:
   %square = fmul float %z, %z
   %rem = fsub float 1.0, %square
   %radius = call float @lml_safe_sqrtf(float %rem)
   %phi = fmul float f0x40C90FDB, %u1
-  %sc = call { float, float } @lml_sampling_sincosf(float %phi)
+  %sc = call { float, float } @pbrt_cpu_sincos_pairf(float %phi)
   %sin = extractvalue { float, float } %sc, 0
   %cos = extractvalue { float, float } %sc, 1
   %x = fmul float %radius, %cos
@@ -189,32 +252,29 @@ entry:
   ret %struct.Vec3f %b
 }
 
-; v4 SampleExponential rounds 1-u before taking the logarithm. LML can
-; recover the lost bits with log1p(-u). Pass the variate corresponding to
-; the rounded survival probability so it evaluates the same log as v4.
-; For u >= 1/2 both subtractions are exact, preserving the entire tail.
-define internal float @exponential_variate(float %u) nounwind memory(none) alwaysinline {
-entry:
-  %survival = fsub float 1.0, %u
-  %rounded = fsub float 1.0, %survival
-  ret float %rounded
-}
+; Preserve free flights even when subtracting the sample from one would
+; lose every bit. Round log1p at the active precision before scaling.
+declare float @pbrt_cpu_log1pf(float) nounwind memory(none)
 
-declare float @lml_sample_exponential_with_inv_rate(float, float) nounwind
+define internal float @exponential_depth(float %u) nounwind memory(none) alwaysinline {
+entry:
+  %neg = fneg float %u
+  %log = call float @pbrt_cpu_log1pf(float %neg)
+  %depth = fneg float %log
+  ret float %depth
+}
 
 define dso_local float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
 entry:
-  %rounded = call float @exponential_variate(float %u_in)
-  %result = call float @lml_sample_exponential_with_inv_rate(float %rounded, float %inv_sigma)
+  %depth = call float @exponential_depth(float %u_in)
+  %result = fmul float %depth, %inv_sigma
   ret float %result
 }
 
-declare float @lml_sample_exponential(float, float) nounwind
-
 define dso_local float @pbrt_sample_exponential(float %u, float %a) nounwind memory(none) alwaysinline {
 entry:
-  %rounded = call float @exponential_variate(float %u)
-  %result = call float @lml_sample_exponential(float %rounded, float %a)
+  %depth = call float @exponential_depth(float %u)
+  %result = fdiv float %depth, %a
   ret float %result
 }
 

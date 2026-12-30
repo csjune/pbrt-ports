@@ -176,13 +176,16 @@
   ptr, i32, i32,
   ptr, i32, i32,
   %struct.FilmOptions, i32, %struct.Vec3f, float,
-  i32, %struct.Transform, [64 x %struct.Transform], [64 x i32], float, float, float
+  i32, %struct.Transform, [64 x %struct.Transform], [64 x i32], float, float, float,
+  ptr, ; 77: source location of the selected Integrator
+  ptr, ptr, float, float ; 78-81: selected lens path, aperture, diameter, focus
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
+declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
 declare i32 @lml_str_len(ptr captures(none)) nounwind memory(read)
 declare void @pbrt_err(ptr)
 declare void @pbrt_warn(ptr)
@@ -200,9 +203,9 @@ declare float @lml_ceilf(float)
 
 declare ptr @pbrt_read_entire_file(ptr, ptr)
 declare i32 @lml_gzip_decompress_capped_alloc(ptr, i64, i64, ptr, ptr)
-declare float @lml_cosf(float)
-declare float @lml_sinf(float)
-declare float @lml_tanf(float)
+declare float @pbrt_cpu_cosf(float)
+declare float @pbrt_cpu_sinf(float)
+declare float @pbrt_cpu_tanf(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_safe_acosf(float)
 declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f)
@@ -304,8 +307,8 @@ declare %struct.Vec3f @pbrt_pl_get_vec3_unnorm(ptr, ptr, %struct.Vec3f)
 declare ptr @pbrt_pl_get_floats(ptr, ptr, ptr)
 declare ptr @pbrt_pl_get_ints(ptr, ptr, ptr)
 
-declare i32 @pbrt_realistic_lens_load(ptr, float, float)
-declare void @pbrt_realistic_lens_set_diagonal(i32, float)
+declare i32 @pbrt_realistic_lens_load_mask(ptr, float, float, float, ptr)
+declare i32 @pbrt_aperture_kind(ptr)
 declare i32 @pbrt_measured_sss_preset(ptr, ptr, ptr)
 declare i32 @pbrt_measured_bsdf_load(ptr)
 declare void @pbrt_loopsubdiv_build(ptr, i32, ptr, i32, i32, ptr, ptr, ptr, ptr)
@@ -536,6 +539,7 @@ done:
 @k_bezier = private unnamed_addr constant [7 x i8] c"bezier\00", align 1
 @opt_rcs = private unnamed_addr constant [15 x i8] c"rendercoordsys\00", align 1
 @opt_dtf = private unnamed_addr constant [24 x i8] c"disabletexturefiltering\00", align 1
+@opt_wf = private unnamed_addr constant [10 x i8] c"wavefront\00", align 1
 @opt_fd = private unnamed_addr constant [13 x i8] c"forcediffuse\00", align 1
 @opt_seed = private unnamed_addr constant [5 x i8] c"seed\00", align 1
 @opt_des = private unnamed_addr constant [22 x i8] c"displacementedgescale\00", align 1
@@ -617,6 +621,7 @@ done:
 @k_filename = private unnamed_addr constant [9 x i8] c"filename\00", align 1
 @k_xresolution = private unnamed_addr constant [12 x i8] c"xresolution\00", align 1
 @k_yresolution = private unnamed_addr constant [12 x i8] c"yresolution\00", align 1
+@err_empty_bounds = private unnamed_addr constant [21 x i8] c"Empty pixel bounds.\0A\00"
 @k_cropwindow = private unnamed_addr constant [11 x i8] c"cropwindow\00", align 1
 @k_pixelbounds = private unnamed_addr constant [12 x i8] c"pixelbounds\00", align 1
 @k_savefp16 = private unnamed_addr constant [9 x i8] c"savefp16\00", align 1
@@ -762,6 +767,7 @@ done:
 
 ; Phase 6 keywords
 @k_lensfile = private unnamed_addr constant [9 x i8] c"lensfile\00", align 1
+@k_aperture = private unnamed_addr constant [9 x i8] c"aperture\00", align 1
 @k_apdiam = private unnamed_addr constant [17 x i8] c"aperturediameter\00", align 1
 @k_focusdist = private unnamed_addr constant [14 x i8] c"focusdistance\00", align 1
 @k_diagonal = private unnamed_addr constant [9 x i8] c"diagonal\00", align 1
@@ -4174,6 +4180,26 @@ mx_res:
   %nm_cnt_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 10
   %nm_arr = load ptr, ptr %nm_arr_p, align 8
   %nm_cnt = load i32, ptr %nm_cnt_p, align 4
+  ; The hash is based on the ordered names, independent of declaration order.
+  %mx1_valid = icmp ne ptr %m1_s, null
+  %mx2_valid = icmp ne ptr %m2_s, null
+  %both_named = and i1 %mx1_valid, %mx2_valid
+  br i1 %both_named, label %mix_names, label %mix_ids
+mix_names:
+  %len1 = call i32 @lml_str_len(ptr %m1_s)
+  %len2 = call i32 @lml_str_len(ptr %m2_s)
+  %len1_64 = zext i32 %len1 to i64
+  %len2_64 = zext i32 %len2 to i64
+  %key1 = call i64 @lml_murmur_hash64a(ptr %m1_s, i64 %len1_64, i64 0)
+  %key2 = call i64 @lml_murmur_hash64a(ptr %m2_s, i64 %len2_64, i64 0)
+  %key_slot1 = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 13
+  %key_slot2 = getelementptr i8, ptr %key_slot1, i64 8
+  %named_slot = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 14
+  store i64 %key1, ptr %key_slot1, align 4
+  store i64 %key2, ptr %key_slot2, align 4
+  store i32 1, ptr %named_slot, align 4
+  br label %mix_ids
+mix_ids:
   %mid1 = call i32 @name_table_find(ptr %nm_arr, i32 %nm_cnt, ptr %m1_s)
   %mid2 = call i32 @name_table_find(ptr %nm_arr, i32 %nm_cnt, ptr %m2_s)
   store i32 %mid1, ptr %f1, align 4
@@ -4381,6 +4407,92 @@ entry:
 ; WorldBegin: Commit Film & Camera to PbrtScene
 ; ============================================================================
 
+; Camera parameters may be replaced or come from an included file. Save
+; resolved paths while its directory and parameter storage are still live.
+define internal void @clear_lens_paths(ptr %ctx) nounwind {
+entry:
+  %lp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 78
+  %mp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 79
+  %lens = load ptr, ptr %lp, align 8
+  %mask = load ptr, ptr %mp, align 8
+  call void @lml_free(ptr %lens)
+  call void @lml_free(ptr %mask)
+  store ptr null, ptr %lp, align 8
+  store ptr null, ptr %mp, align 8
+  ret void
+}
+
+define internal void @read_lens_parameters(ptr %ctx, ptr %pl) nounwind {
+entry:
+  %cdp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
+  %lp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 78
+  %mp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 79
+  %ap = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 80
+  %fp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 81
+  %dir = load ptr, ptr %cdp, align 8
+  %diameter = call float @pbrt_pl_get_float(ptr %pl, ptr @k_apdiam, float 1.0)
+  %focus = call float @pbrt_pl_get_float(ptr %pl, ptr @k_focusdist, float 10.0)
+  store float %diameter, ptr %ap, align 4
+  store float %focus, ptr %fp, align 4
+  %lens = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_lensfile, ptr null)
+  %have_lens = icmp ne ptr %lens, null
+  br i1 %have_lens, label %check_lens, label %aperture
+check_lens:
+  %first = load i8, ptr %lens, align 1
+  %text = icmp ne i8 %first, 0
+  br i1 %text, label %join, label %aperture
+join:
+  %file = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %lens)
+  store ptr %file, ptr %lp, align 8
+  br label %aperture
+aperture:
+  %mask = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_aperture, ptr null)
+  %have_mask = icmp ne ptr %mask, null
+  br i1 %have_mask, label %check_mask, label %done
+check_mask:
+  %ch = load i8, ptr %mask, align 1
+  %named = icmp ne i8 %ch, 0
+  br i1 %named, label %kind, label %done
+kind:
+  %k = call i32 @pbrt_aperture_kind(ptr %mask)
+  %builtin = icmp ne i32 %k, 0
+  br i1 %builtin, label %shape, label %image
+shape:
+  %copy = call ptr @pbrt_strdup(ptr %mask)
+  store ptr %copy, ptr %mp, align 8
+  br label %done
+image:
+  %path = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %mask)
+  store ptr %path, ptr %mp, align 8
+  br label %done
+done:
+  ret void
+}
+
+define internal i32 @resolve_camera_kind(ptr %ctx, i32 %kind) nounwind {
+entry:
+  %real = icmp eq i32 %kind, 3
+  br i1 %real, label %load, label %simple
+simple:
+  ret i32 %kind
+load:
+  %dp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 69
+  %lp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 78
+  %mp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 79
+  %ap = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 80
+  %fp = getelementptr inbounds %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 81
+  %diagonal = load float, ptr %dp, align 4
+  %lens = load ptr, ptr %lp, align 8
+  %mask = load ptr, ptr %mp, align 8
+  %diameter = load float, ptr %ap, align 4
+  %focus = load float, ptr %fp, align 4
+  %id = call i32 @pbrt_realistic_lens_load_mask(ptr %lens, float %diameter, float %focus, float %diagonal, ptr %mask)
+  %valid = icmp sge i32 %id, 0
+  %value = add i32 %id, 3
+  %resolved = select i1 %valid, i32 %value, i32 0
+  ret i32 %resolved
+}
+
 define internal i32 @commit_camera_film(ptr %ctx) nounwind {
 entry:
   %render_from_camera = alloca %struct.Transform, align 16
@@ -4518,7 +4630,11 @@ init_film:
   %emp_x = icmp sge i32 %x0, %x1
   %emp_y = icmp sge i32 %y0, %y1
   %emp = or i1 %emp_x, %emp_y
-  br i1 %emp, label %ret_fail, label %do_film_init
+  br i1 %emp, label %empty_bounds, label %do_film_init
+
+empty_bounds:
+  call void @pbrt_err(ptr @err_empty_bounds)
+  br label %ret_fail
 
 do_film_init:
   %sc_film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
@@ -4553,7 +4669,8 @@ film_ok:
   %csw2p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 27
   %csw3p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 28
 
-  %ck = load i32, ptr %ckp, align 4
+  %requested = load i32, ptr %ckp, align 4
+  %ck = call i32 @resolve_camera_kind(ptr %ctx, i32 %requested)
   %cfov = load float, ptr %cfovp, align 4
   %clr = load float, ptr %clrp, align 4
   %cfd = load float, ptr %cfdp, align 4
@@ -4585,15 +4702,6 @@ film_ok:
   %world_origin = call %struct.Vec3f @render_origin(ptr %ctx)
   %cam_origin = getelementptr %struct.PbrtCamera, ptr %sc_cam, i64 0, i32 15
   store %struct.Vec3f %world_origin, ptr %cam_origin, align 4
-  %is_real_wb = icmp sge i32 %ck, 3
-  br i1 %is_real_wb, label %set_real_diag, label %after_real_diag
-set_real_diag:
-  %rc_lid_wb = sub i32 %ck, 3
-  %f_diag_wbp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 69
-  %f_diag_wb = load float, ptr %f_diag_wbp, align 4
-  call void @pbrt_realistic_lens_set_diagonal(i32 %rc_lid_wb, float %f_diag_wb)
-  br label %after_real_diag
-after_real_diag:
   ; Apply deferred MLT mutationsperpixel (matching pbrt-v4: independent of Sampler pixelsamples)
   %sc_ik_c = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
   %ik_c = load i32, ptr %sc_ik_c, align 4
@@ -6404,7 +6512,7 @@ cv_load_rn:
   %nv0w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nv0w0)
   %nv1w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nv1w0)
   %nang = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %nv0w, %struct.Vec3f %nv1w)
-  %snang = call float @lml_sinf(float %nang)
+  %snang = call float @pbrt_cpu_sinf(float %nang)
   %snz = fcmp oeq float %snang, 0.0
   %inv_sn0 = fdiv float 1.0, %snang
   %inv_sn = select i1 %snz, float 0.0, float %inv_sn0
@@ -6475,7 +6583,7 @@ object_normals:
   %obj_n0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rn0)
   %obj_n1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rn1)
   %obj_angle = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %obj_n0, %struct.Vec3f %obj_n1)
-  %obj_sin = call float @lml_sinf(float %obj_angle)
+  %obj_sin = call float @pbrt_cpu_sinf(float %obj_angle)
   %obj_zero = fcmp oeq float %obj_sin, 0.0
   %obj_inv = fdiv float 1.0, %obj_sin
   %obj_is = select i1 %obj_zero, float 0.0, float %obj_inv
@@ -7340,8 +7448,8 @@ do_spot:
   %cf_deg = fsub float %ca_deg, %cd_deg
   %ca_rad = fmul float %ca_deg, f0x3C8EFA35
   %cf_rad = fmul float %cf_deg, f0x3C8EFA35
-  %cos_tot = call float @lml_cosf(float %ca_rad)
-  %cos_fal = call float @lml_cosf(float %cf_rad)
+  %cos_tot = call float @pbrt_cpu_cosf(float %ca_rad)
+  %cos_fal = call float @pbrt_cpu_cosf(float %cf_rad)
   store %struct.Vec3f %pw_fr, ptr %f4, align 4
   store %struct.Vec3f %dir_sp, ptr %f5, align 4
   store float %cos_tot, ptr %f6, align 4
@@ -7418,7 +7526,7 @@ pr_store:
   %iid_pr = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_pr)
   %fov_pr = call float @pbrt_pl_get_float(ptr %pl, ptr @k_fov, float 90.0)
   %hfov_r = fmul float %fov_pr, f0x3C0EFA35 ; * pi / 360
-  %thf_pr = call float @lml_tanf(float %hfov_r)
+  %thf_pr = call float @pbrt_cpu_tanf(float %hfov_r)
   %pr_wp = getelementptr %struct.PbrtImage, ptr %img_pr, i64 0, i32 0
   %pr_hp = getelementptr %struct.PbrtImage, ptr %img_pr, i64 0, i32 1
   %pr_w = load i32, ptr %pr_wp, align 4
@@ -8474,6 +8582,141 @@ put_nul:
   ret ptr %out
 }
 
+%struct.LmlByteBuf = type { ptr, i32, i32 }
+declare void @lml_buf_init(ptr)
+declare void @lml_buf_free(ptr)
+declare i32 @lml_buf_push_cstr(ptr, ptr)
+declare i32 @lml_buf_push_u8(ptr, i8)
+declare void @lml_fmt_i64(ptr, i64)
+@k_visualizestrategies = private unnamed_addr constant [20 x i8] c"visualizestrategies\00"
+@k_visualizeweights = private unnamed_addr constant [17 x i8] c"visualizeweights\00"
+@err_int_depth = private unnamed_addr constant [35 x i8] c"MLT maxdepth must be nonnegative.\0A\00"
+@err_int_bootstrap = private unnamed_addr constant [40 x i8] c"MLT bootstrapsamples must be positive.\0A\00"
+@err_int_chains = private unnamed_addr constant [30 x i8] c"MLT chains must be positive.\0A\00"
+@err_int_mutations = private unnamed_addr constant [41 x i8] c"MLT mutationsperpixel must be positive.\0A\00"
+@err_int_large_step = private unnamed_addr constant [46 x i8] c"MLT largestepprobability must lie in [0, 1].\0A\00"
+@err_int_radius = private unnamed_addr constant [42 x i8] c"SPPM radius must be finite and positive.\0A\00"
+
+; The token has been consumed, leaving the position just after "Integrator".
+; Keep a prefix owned by the parse context even after a nested Include returns.
+define internal i1 @keep_integrator_location(ptr %ctx, ptr %path, ptr %lex) nounwind {
+entry:
+  %buf = alloca %struct.LmlByteBuf, align 8
+  %source = load ptr, ptr %lex, align 8
+  %posp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  %pos = load i64, ptr %posp, align 8
+  %start = sub i64 %pos, 10
+  br label %scan
+scan:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %line = phi i64 [ 1, %entry ], [ %ln, %advance ]
+  %column = phi i64 [ 1, %entry ], [ %col, %advance ]
+  %done = icmp sge i64 %i, %start
+  br i1 %done, label %format, label %advance
+advance:
+  %cp = getelementptr i8, ptr %source, i64 %i
+  %c = load i8, ptr %cp, align 1
+  %nl = icmp eq i8 %c, 10
+  %inc = zext i1 %nl to i64
+  %ln = add i64 %line, %inc
+  %col1 = add i64 %column, 1
+  %col = select i1 %nl, i64 1, i64 %col1
+  %next = add i64 %i, 1
+  br label %scan
+format:
+  call void @lml_buf_init(ptr %buf)
+  %a = call i32 @lml_buf_push_cstr(ptr %buf, ptr %path)
+  %b = call i32 @lml_buf_push_u8(ptr %buf, i8 58)
+  call void @lml_fmt_i64(ptr %buf, i64 %line)
+  %d = call i32 @lml_buf_push_u8(ptr %buf, i8 58)
+  call void @lml_fmt_i64(ptr %buf, i64 %column)
+  %e = call i32 @lml_buf_push_u8(ptr %buf, i8 58)
+  %f = call i32 @lml_buf_push_u8(ptr %buf, i8 32)
+  %g = call i32 @lml_buf_push_u8(ptr %buf, i8 0)
+  %ab = and i32 %a, %b
+  %de = and i32 %d, %e
+  %fg = and i32 %f, %g
+  %abcd = and i32 %ab, %de
+  %all = and i32 %abcd, %fg
+  %good = icmp ne i32 %all, 0
+  br i1 %good, label %save, label %fail
+save:
+  %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
+  %old = load ptr, ptr %slot, align 8
+  call void @lml_free(ptr %old)
+  %text = load ptr, ptr %buf, align 8
+  store ptr %text, ptr %slot, align 8
+  ret i1 true
+fail:
+  call void @lml_buf_free(ptr %buf)
+  ret i1 false
+}
+
+define internal i32 @integrator_error(ptr %ctx, ptr %message) nounwind {
+entry:
+  %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
+  %location = load ptr, ptr %slot, align 8
+  %known = icmp ne ptr %location, null
+  br i1 %known, label %prefix, label %diagnose
+prefix:
+  call void @pbrt_err(ptr %location)
+  br label %diagnose
+diagnose:
+  call void @pbrt_err(ptr %message)
+  ret i32 0
+}
+
+; Check the final Integrator before --quick and --spp can mask a bad budget.
+define internal i32 @validate_integrator(ptr %ctx, ptr %sc) nounwind {
+entry:
+  %kp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %kind = load i32, ptr %kp, align 4
+  switch i32 %kind, label %ok [
+    i32 8, label %mlt
+    i32 9, label %sppm
+  ]
+sppm:
+  %rp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
+  %radius = load float, ptr %rp, align 4
+  %positive = fcmp ogt float %radius, 0.0
+  %finite = fcmp olt float %radius, f0x7F800000
+  %valid = and i1 %positive, %finite
+  br i1 %valid, label %ok, label %fail
+mlt:
+  %dp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
+  %depth = load i32, ptr %dp, align 4
+  %bad_depth = icmp slt i32 %depth, 0
+  br i1 %bad_depth, label %fail, label %bootstrap
+bootstrap:
+  %bp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %bs = load i32, ptr %bp, align 4
+  %bad_bs = icmp slt i32 %bs, 1
+  br i1 %bad_bs, label %fail, label %chains
+chains:
+  %cp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  %nc = load i32, ptr %cp, align 4
+  %bad_nc = icmp slt i32 %nc, 1
+  br i1 %bad_nc, label %fail, label %mutations
+mutations:
+  %mp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 44
+  %mpp = load i32, ptr %mp, align 4
+  %bad_mpp = icmp slt i32 %mpp, 1
+  br i1 %bad_mpp, label %fail, label %large_step
+large_step:
+  %pp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 44
+  %prob = load float, ptr %pp, align 4
+  %lo = fcmp oge float %prob, 0.0
+  %hi = fcmp ole float %prob, 1.0
+  %range = and i1 %lo, %hi
+  br i1 %range, label %ok, label %fail
+fail:
+  %msg = phi ptr [ @err_int_radius, %sppm ], [ @err_int_depth, %mlt ], [ @err_int_bootstrap, %bootstrap ], [ @err_int_chains, %chains ], [ @err_int_mutations, %mutations ], [ @err_int_large_step, %large_step ]
+  %err = call i32 @integrator_error(ptr %ctx, ptr %msg)
+  ret i32 %err
+ok:
+  ret i32 1
+}
+
 define internal i32 @parse_stream(ptr %ctx, ptr %path, i32 %depth) nounwind {
 entry:
   %ctm_oi = alloca %struct.Transform, align 16
@@ -8772,7 +9015,10 @@ option_name:
   %opt_fd_b = icmp ne i32 %opt_fd_i, 0
   %opt_k0 = or i1 %opt_px, %opt_wl
   %opt_k1 = or i1 %opt_dtf_b, %opt_fd_b
-  %opt_known = or i1 %opt_k0, %opt_k1
+  %opt_bits = or i1 %opt_k0, %opt_k1
+  %opt_wfi = call i32 @lml_str_eq(ptr %opt_name, ptr @opt_wf)
+  %opt_is_wf = icmp ne i32 %opt_wfi, 0
+  %opt_known = or i1 %opt_bits, %opt_is_wf
   %opt_kind = call i32 @pbrt_lex_peek(ptr %lex)
   br i1 %opt_known, label %option_value, label %opt_chk_rcs
 opt_chk_rcs:
@@ -8866,7 +9112,14 @@ option_bool:
   %opt_f = call i32 @lml_str_eq(ptr %opt_value, ptr @opt_false)
   %opt_tf = or i32 %opt_t, %opt_f
   %opt_ok = icmp ne i32 %opt_tf, 0
-  br i1 %opt_ok, label %set_jitter, label %bad_option
+  br i1 %opt_ok, label %set_bool, label %bad_option
+set_bool:
+  br i1 %opt_is_wf, label %set_wavefront, label %set_jitter
+set_wavefront:
+  %wf_field = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 33
+  store i32 %opt_t, ptr %wf_field, align 4
+  call void @pbrt_lex_consume(ptr %lex)
+  br label %reset_arena
 bad_option:
   call void @pbrt_err(ptr @opt_invalid)
   br label %cleanup_fail
@@ -9186,36 +9439,17 @@ do_cam:
   %is_ortho = call i32 @lml_str_eq(ptr %cam_t, ptr @k_orthographic)
   %is_sph = call i32 @lml_str_eq(ptr %cam_t, ptr @k_spherical)
   %is_real = call i32 @lml_str_eq(ptr %cam_t, ptr @k_realistic)
-  %ck0 = select i1 false, i32 0, i32 0
+  call void @clear_lens_paths(ptr %ctx)
   %bo = icmp ne i32 %is_ortho, 0
   %bs = icmp ne i32 %is_sph, 0
   %br = icmp ne i32 %is_real, 0
-  %ck1 = select i1 %bo, i32 1, i32 %ck0
+  %ck1 = select i1 %bo, i32 1, i32 0
   %ck2 = select i1 %bs, i32 2, i32 %ck1
   %ckp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 16
   br i1 %br, label %cam_real, label %cam_std_k
 cam_real:
-  %lf_s = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_lensfile, ptr null)
-  %ap_d = call float @pbrt_pl_get_float(ptr %pl, ptr @k_apdiam, float 1.0)
-  %f_dst = call float @pbrt_pl_get_float(ptr %pl, ptr @k_focusdist, float 10.0)
-  %has_lf = icmp ne ptr %lf_s, null
-  br i1 %has_lf, label %cam_real_join, label %cam_real_null
-cam_real_join:
-  %rc_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
-  %rc_cd = load ptr, ptr %rc_cdp, align 8
-  %rc_full = call ptr @pbrt_path_join_alloc(ptr %rc_cd, ptr %lf_s)
-  %lid_j = call i32 @pbrt_realistic_lens_load(ptr %rc_full, float %ap_d, float %f_dst)
-  call void @lml_free(ptr %rc_full)
-  br label %cam_real_fin
-cam_real_null:
-  %lid_n = call i32 @pbrt_realistic_lens_load(ptr null, float %ap_d, float %f_dst)
-  br label %cam_real_fin
-cam_real_fin:
-  %lid_rc = phi i32 [ %lid_j, %cam_real_join ], [ %lid_n, %cam_real_null ]
-  %lid_ok = icmp sge i32 %lid_rc, 0
-  %ck_rc0 = add i32 %lid_rc, 3
-  %ck_rc = select i1 %lid_ok, i32 %ck_rc0, i32 0
-  store i32 %ck_rc, ptr %ckp, align 4
+  call void @read_lens_parameters(ptr %ctx, ptr %pl)
+  store i32 3, ptr %ckp, align 4
   br label %cam_params
 cam_std_k:
   store i32 %ck2, ptr %ckp, align 4
@@ -9368,6 +9602,9 @@ store_sampler:
 
 ; --- Integrator ---
 do_int:
+  %saved_loc = call i1 @keep_integrator_location(ptr %ctx, ptr %path, ptr %lex)
+  br i1 %saved_loc, label %read_int, label %cleanup_fail
+read_int:
   %it_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
   %i_vp = call i32 @lml_str_eq(ptr %it_s, ptr @k_volpath)
@@ -9420,6 +9657,7 @@ do_int:
     i32 1, label %int_p_path
     i32 2, label %int_p_sp
     i32 4, label %int_p_ao
+    i32 7, label %int_p_bdpt
     i32 8, label %int_p_mlt
     i32 9, label %int_p_sppm
   ]
@@ -9444,20 +9682,26 @@ int_p_ao:
   store i32 %ao_flag, ptr %sc_ei, align 4
   store float %ao_md, ptr %sc_ef, align 4
   br label %int_chk_ls
+int_p_bdpt:
+  %strat = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_visualizestrategies, i32 0)
+  %weight = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_visualizeweights, i32 0)
+  %strat_on = icmp ne i32 %strat, 0
+  %weight_on = icmp ne i32 %weight, 0
+  %strat_flag = zext i1 %strat_on to i32
+  %weight_flag = select i1 %weight_on, i32 2, i32 0
+  %diag_flags = or i32 %strat_flag, %weight_flag
+  store i32 %diag_flags, ptr %sc_ei, align 4
+  %diag_on = icmp ne i32 %diag_flags, 0
+  %deep = icmp sgt i32 %md, 5
+  %limit_depth = and i1 %diag_on, %deep
+  %diag_depth = select i1 %limit_depth, i32 5, i32 %md
+  store i32 %diag_depth, ptr %sc_md, align 4
+  br label %int_chk_ls
 int_p_mlt:
   %mlt_bs = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_bootstrapsamples, i32 100000)
   %mlt_sig = call float @pbrt_pl_get_float(ptr %pl, ptr @k_sigma, float f0x3C23D70A)
   %mlt_nc = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_chains, i32 1000)
   %mlt_lp = call float @pbrt_pl_get_float(ptr %pl, ptr @k_largestepprobability, float f0x3E99999A)
-  %nc_good = icmp sgt i32 %mlt_nc, 0
-  %bs_good = icmp sgt i32 %mlt_bs, 0
-  %counts_good = and i1 %nc_good, %bs_good
-  %lp_lo = fcmp oge float %mlt_lp, 0.0
-  %lp_hi = fcmp ole float %mlt_lp, 1.0
-  %lp_good = and i1 %lp_lo, %lp_hi
-  %mlt_valid = and i1 %counts_good, %lp_good
-  br i1 %mlt_valid, label %store_mlt, label %cleanup_fail
-store_mlt:
   %sc_nc = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
   %sc_lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 44
   store i32 %mlt_nc, ptr %sc_nc, align 4
@@ -10104,7 +10348,17 @@ after_init_cs:
   %new_bd = call ptr @pbrt_path_dirname_alloc(ptr %path)
   store ptr %new_bd, ptr %sc_bd, align 8
 
-  %ok = call i32 @parse_stream(ptr %ctx, ptr %path, i32 0)
+  %parsed_input = call i32 @parse_stream(ptr %ctx, ptr %path, i32 0)
+  %validate = icmp ne i32 %parsed_input, 0
+  br i1 %validate, label %check_integrator, label %parse_done
+check_integrator:
+  %valid = call i32 @validate_integrator(ptr %ctx, ptr %scene)
+  br label %parse_done
+parse_done:
+  %ok = phi i32 [ 0, %after_init_cs ], [ %valid, %check_integrator ]
+  %location_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 77
+  %location = load ptr, ptr %location_p, align 8
+  call void @lml_free(ptr %location)
 
   ; If parse succeeded but file lacked WorldBegin, still commit film/camera
   %iw_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
@@ -10118,7 +10372,8 @@ late_commit:
   br label %post_parse
 
 post_parse:
-  %final_ok = phi i32 [ %ok, %after_init_cs ], [ %lc_ok, %late_commit ]
+  %final_ok = phi i32 [ %ok, %parse_done ], [ %lc_ok, %late_commit ]
+  call void @clear_lens_paths(ptr %ctx)
   %fin_good = icmp ne i32 %final_ok, 0
   br i1 %fin_good, label %run_deferred, label %free_tables
 

@@ -70,7 +70,7 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(read)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
 declare void @pbrt_mat4_transpose(ptr, ptr)
 declare float @llvm.fabs.f32(float)
@@ -161,7 +161,7 @@ camera:
   %forward = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 0
   %inv = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
   call void @pbrt_mat4_transpose(ptr %forward, ptr %normal_mat)
-  %cp = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %inv, %struct.Vec3f %p)
+  %cp = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inv, %struct.Vec3f %p)
   %cn = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %normal_mat, %struct.Vec3f %n0)
   %cns = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %normal_mat, %struct.Vec3f %ns0)
   %cx = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inv, %struct.Vec3f %dx)

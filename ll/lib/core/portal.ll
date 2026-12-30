@@ -14,8 +14,8 @@ declare ptr @lml_alloc_zero(i64)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32) memory(read)
 declare float @pbrt_sum_of_products(float, float, float, float) memory(none)
 declare float @llvm.sqrt.f32(float)
-declare float @lml_tanf(float) memory(none)
-declare float @lml_atan2f(float, float) memory(none)
+declare float @pbrt_cpu_tanf(float) memory(none)
+declare float @pbrt_cpu_atan2f(float, float) memory(none)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.floor.f32(float)
@@ -53,7 +53,7 @@ entry:
   ; Layered reflection hashes the resulting direction, including low bits.
   %scaled = fmul float %u, f0x40490FDB
   %b = fsub float %scaled, f0x3FC90FDB
-  %t = call float @lml_tanf(float %b)
+  %t = call float @pbrt_cpu_tanf(float %b)
   ret float %t
 }
 
@@ -95,7 +95,7 @@ normalize:
 
 define internal float @axis(float %x, float %z) nounwind memory(none) {
 entry:
-  %a = call float @lml_atan2f(float %x, float %z)
+  %a = call float @pbrt_cpu_atan2f(float %x, float %z)
   %b = fadd float %a, f0x3FC90FDB
   %s = fdiv float %b, f0x40490FDB
   %lo = call float @llvm.maxnum.f32(float %s, float 0.0)

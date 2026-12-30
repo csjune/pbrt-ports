@@ -1718,8 +1718,14 @@ done:
   ret void
 }
 
+declare void @pbrt_realistic_lens_release(i32)
+
 define dso_local void @pbrt_scene_free(ptr %sc) nounwind {
 entry:
+  %camera_kind = load i32, ptr %sc, align 4
+  %lens_id = sub i32 %camera_kind, 3
+  call void @pbrt_realistic_lens_release(i32 %lens_id)
+  store i32 0, ptr %sc, align 4
   %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
   %ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
@@ -2011,57 +2017,12 @@ free_misc:
   ret void
 }
 
-; Convert non-transparent, non-mix materials to diffuse before scene finalize (--force-diffuse).
-define dso_local void @pbrt_scene_force_diffuse(ptr %sc) nounwind {
+; A forced diffuse surface is a sampled, hit-local BSDF, never a scene edit.
+define dso_local i1 @pbrt_force_diffuse_enabled(ptr captures(none) %sc) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %null_sc = icmp eq ptr %sc, null
-  br i1 %null_sc, label %done, label %load_mats
-load_mats:
-  %mp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
-  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
-  %mats = load ptr, ptr %mp_p, align 8
-  %nm = load i32, ptr %nm_p, align 4
-  %no_mats = icmp eq ptr %mats, null
-  %nm_le0 = icmp sle i32 %nm, 0
-  %skip = or i1 %no_mats, %nm_le0
-  br i1 %skip, label %done, label %loop
-loop:
-  %i = phi i32 [ 0, %load_mats ], [ %i1, %next ]
-  %i64 = sext i32 %i to i64
-  %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i64
-  %kind = load i32, ptr %mp, align 4
-  %is_diff = icmp eq i32 %kind, 0
-  %is_iface = icmp eq i32 %kind, 6
-  %is_mix = icmp eq i32 %kind, 9
-  %skip0 = or i1 %is_diff, %is_iface
-  %keep = or i1 %skip0, %is_mix
-  br i1 %keep, label %next, label %conv
-conv:
-  store i32 0, ptr %mp, align 4
-  %t0_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
-  %t0 = load i32, ptr %t0_p, align 4
-  %has_tex = icmp sge i32 %t0, 0
-  br i1 %has_tex, label %next, label %chk_rgb
-chk_rgb:
-  %r_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
-  %rv = load %struct.Vec3f, ptr %r_p, align 4
-  %rx = extractvalue %struct.Vec3f %rv, 0
-  %ry = extractvalue %struct.Vec3f %rv, 1
-  %rz = extractvalue %struct.Vec3f %rv, 2
-  %z0 = fcmp oeq float %rx, 0.0
-  %z1 = fcmp oeq float %ry, 0.0
-  %z2 = fcmp oeq float %rz, 0.0
-  %z01 = and i1 %z0, %z1
-  %all_z = and i1 %z01, %z2
-  br i1 %all_z, label %set_gray, label %next
-set_gray:
-  %gray = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
-  store %struct.Vec3f %gray, ptr %r_p, align 4
-  br label %next
-next:
-  %i1 = add i32 %i, 1
-  %more = icmp slt i32 %i1, %nm
-  br i1 %more, label %loop, label %done
-done:
-  ret void
+  %p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 48
+  %mask = load i32, ptr %p, align 4
+  %bit = and i32 %mask, 8
+  %enabled = icmp ne i32 %bit, 0
+  ret i1 %enabled
 }

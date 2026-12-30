@@ -62,13 +62,13 @@ declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare <4 x float> @lml_exp4f(<4 x float>)
-declare float @lml_expf(float)
+declare <4 x float> @pbrt_cpu_exp4f(<4 x float>)
+declare float @pbrt_cpu_expf(float)
 declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
-declare float @lml_logf(float)
-declare float @lml_sinf(float)
-declare float @lml_atan2f(float, float)
-declare float @lml_powf(float, float)
+declare float @pbrt_cpu_logf(float)
+declare float @pbrt_cpu_sinf(float)
+declare float @pbrt_cpu_atan2f(float, float)
+declare float @pbrt_cpu_powf(float, float)
 declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float)
 declare float @lml_safe_sqrtf(float)
@@ -689,7 +689,7 @@ bk_hair:
   %cdf_min = extractvalue { float, float } %extents, 0
   %cdf_max = extractvalue { float, float } %extents, 1
   %arad = fmul float %alp, f0x3C8EFA35
-  %sa0_h = call float @lml_sinf(float %arad)
+  %sa0_h = call float @pbrt_cpu_sinf(float %arad)
   %sa02_h = fmul float %sa0_h, %sa0_h
   %om_sa0h = fsub float 1.0, %sa02_h
   %ca0_h = call float @lml_safe_sqrtf(float %om_sa0h)
@@ -720,7 +720,7 @@ bk_hair_col_gray:
   %hcr_zero = fcmp oeq float %hcr_hi, 0.0
   %hcr_pos = select i1 %hcr_neg, float 1.0, float %hcr_hi
   %hcr_pos2 = select i1 %hcr_zero, float 1.0, float %hcr_pos
-  %hcr_lg = call float @lml_logf(float %hcr_pos2)
+  %hcr_lg = call float @pbrt_cpu_logf(float %hcr_pos2)
   %hcr_t = fdiv float %hcr_lg, %hd_den
   %hcr_sa0 = fmul float %hcr_t, %hcr_t
   %hcr_sa1 = select i1 %hcr_zero, float f0x7F800000, float %hcr_sa0
@@ -2667,52 +2667,16 @@ fail:
 ; + ThinDielectricBxDF
 ; ============================================================================
 
-declare float @lml_sinhf(float) nounwind memory(none)
+declare float @pbrt_cpu_sinhf(float) nounwind memory(none)
 declare <4 x float> @pbrt_fast_exp4(<4 x float>) nounwind memory(none)
 
-; An angle or logarithm rounded inside the approximation can perturb
-; several later curve hits. Evaluate the sample in double and round each
-; function result once to Float, keeping the lobe arithmetic unchanged.
-declare double @lml_safe_asin_f64(double) nounwind memory(none)
-define internal float @hair_asin(float %x) nounwind memory(none) alwaysinline {
-entry:
-  %xd = fpext float %x to double
-  %yd = call double @lml_safe_asin_f64(double %xd)
-  %y = fptrunc double %yd to float
-  ret float %y
-}
+declare float @pbrt_cpu_safe_asinf(float) nounwind memory(none)
+declare float @pbrt_cpu_cosf(float) nounwind memory(none)
+declare { float, float } @pbrt_cpu_sincos_pairf(float) nounwind memory(none)
 
-declare double @lml_log(double) nounwind memory(none)
-define internal float @hair_log(float %x) nounwind memory(none) alwaysinline {
-entry:
-  %xd = fpext float %x to double
-  %yd = call double @lml_log(double %xd)
-  %y = fptrunc double %yd to float
-  ret float %y
-}
-
-declare double @lml_cos(double) nounwind memory(none)
-define internal float @hair_cos(float %x) nounwind memory(none) alwaysinline {
-entry:
-  %xd = fpext float %x to double
-  %yd = call double @lml_cos(double %xd)
-  %y = fptrunc double %yd to float
-  ret float %y
-}
-
-declare void @lml_sincos(double, ptr captures(none), ptr captures(none)) nounwind memory(argmem: write)
 define dso_local { float, float } @pbrt_hair_sincos(float %x) nounwind memory(none) alwaysinline {
 entry:
-  %sd = alloca double, align 8
-  %cd = alloca double, align 8
-  %xd = fpext float %x to double
-  call void @lml_sincos(double %xd, ptr %sd, ptr %cd)
-  %s64 = load double, ptr %sd, align 8
-  %c64 = load double, ptr %cd, align 8
-  %s = fptrunc double %s64 to float
-  %c = fptrunc double %c64 to float
-  %a = insertvalue { float, float } poison, float %s, 0
-  %r = insertvalue { float, float } %a, float %c, 1
+  %r = call { float, float } @pbrt_cpu_sincos_pairf(float %x)
   ret { float, float } %r
 }
 
@@ -2725,13 +2689,13 @@ entry:
 small:
   %v2 = fmul float 2.0, %v
   %iv2 = fdiv float 1.0, %v2
-  %lv2 = call float @lml_logf(float %iv2)
+  %lv2 = call float @pbrt_cpu_logf(float %iv2)
   store float %lv2, ptr %out_c, align 4
   store i8 1, ptr %out_small, align 1
   ret void
 large:
   %iv = fdiv float 1.0, %v
-  %sh = call float @lml_sinhf(float %iv)
+  %sh = call float @pbrt_cpu_sinhf(float %iv)
   %sh2 = fmul float %sh, 2.0
   %den = fmul float %sh2, %v
   store float %den, ptr %out_c, align 4
@@ -2746,7 +2710,7 @@ entry:
   %ax = call float @llvm.fabs.f32(float %x)
   %nax = fneg float %ax
   %arg = fdiv float %nax, %s
-  %e = call float @lml_expf(float %arg)
+  %e = call float @pbrt_cpu_expf(float %arg)
   %ope = fadd float 1.0, %e
   %ope2 = fmul float %ope, %ope
   %den = fmul float %s, %ope2
@@ -2765,8 +2729,8 @@ entry:
   %scale = select i1 %positive, float %s, float f0x358637BD
   %q = fdiv float f0x40490FDB, %scale
   %nq = fneg float %q
-  %a = call float @lml_expf(float %q)
-  %b = call float @lml_expf(float %nq)
+  %a = call float @pbrt_cpu_expf(float %q)
+  %b = call float @pbrt_cpu_expf(float %nq)
   %da = fadd float 1.0, %a
   %db = fadd float 1.0, %b
   %lo = fdiv float 1.0, %da
@@ -2784,7 +2748,7 @@ entry:
   %u = fadd float %a, %b
   %inv_u = fdiv float 1.0, %u
   %arg = fsub float %inv_u, 1.0
-  %lg = call float @hair_log(float %arg)
+  %lg = call float @pbrt_cpu_logf(float %arg)
   %ns = fneg float %s
   %x0 = fmul float %ns, %lg
   %x = call float @clamp_nan_b(float %x0, float f0xC0490FDB, float f0x40490FDB)
@@ -2869,7 +2833,7 @@ entry:
   %a_safe = select <4 x i1> %gt12, <4 x float> %a4, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
   %inv_a = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %a_safe
   %log_in = select <4 x i1> %gt12, <4 x float> %inv_a, <4 x float> %i0_4
-  %lg4 = call <4 x float> @lml_log4f(<4 x float> %log_in)
+  %lg4 = call <4 x float> @pbrt_cpu_log4f(<4 x float> %log_in)
   %inv_8a = fmul <4 x float> <float 0.125, float 0.125, float 0.125, float 0.125>, %inv_a
   %s0 = fsub <4 x float> %lg4, <float f0x3FEB3F8E, float f0x3FEB3F8E, float f0x3FEB3F8E, float f0x3FEB3F8E>
   %s1 = fadd <4 x float> %s0, %inv_8a
@@ -2926,7 +2890,7 @@ entry:
   %nax = fneg <4 x float> %ax
   %vs = call <4 x float> @spec_splat(float %s)
   %arg = fdiv <4 x float> %nax, %vs
-  %e4 = call <4 x float> @lml_exp4f(<4 x float> %arg)
+  %e4 = call <4 x float> @pbrt_cpu_exp4f(<4 x float> %arg)
   %ope = fadd <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %e4
   %ope2 = fmul <4 x float> %ope, %ope
   %den = fmul <4 x float> %vs, %ope2
@@ -2944,7 +2908,7 @@ entry:
   ret float %r
 }
 
-declare <4 x float> @lml_log4f(<4 x float>) nounwind memory(none)
+declare <4 x float> @pbrt_cpu_log4f(<4 x float>) nounwind memory(none)
 
 ; HairBxDF::SigmaAFromReflectance sums powers, not a Horner polynomial.
 define internal float @hair_reflectance_denominator(float %bn) nounwind memory(none) alwaysinline {
@@ -2974,7 +2938,7 @@ entry:
   %cc0 = select <4 x i1> %c_hi, <4 x float> %c, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
   %cc1 = select <4 x i1> %c_neg, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %cc0
   %cc = select <4 x i1> %c_zero, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %cc1
-  %lg = call <4 x float> @lml_log4f(<4 x float> %cc)
+  %lg = call <4 x float> @pbrt_cpu_log4f(<4 x float> %cc)
   %vid = call <4 x float> @spec_splat(float %denom)
   %t = fdiv <4 x float> %lg, %vid
   %res0 = fmul <4 x float> %t, %t
@@ -3036,7 +3000,7 @@ entry:
 
   ; sin2kAlpha[0..2], cos2kAlpha[0..2]
   %arad = fmul float %alpha_deg, f0x3C8EFA35
-  %sa0 = call float @lml_sinf(float %arad)
+  %sa0 = call float @pbrt_cpu_sinf(float %arad)
   %sa02 = fmul float %sa0, %sa0
   %om_sa0 = fsub float 1.0, %sa02
   %ca0 = call float @lml_safe_sqrtf(float %om_sa0)
@@ -3145,7 +3109,7 @@ entry:
   %vpc_z4 = shufflevector <4 x i1> %vpc_is_z, <4 x i1> poison, <4 x i32> zeroinitializer
   %zp_mask = or <4 x i1> %sa_is_z, %vpc_z4
   %exp_arg = select <4 x i1> %zp_mask, <4 x float> zeroinitializer, <4 x float> %exp_arg0
-  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
+  %T = call <4 x float> @pbrt_cpu_exp4f(<4 x float> %exp_arg)
 
   %h2 = fmul float %h, %h
   %omh2 = fsub float 1.0, %h2
@@ -3232,7 +3196,7 @@ do_pdf:
   store float %r3, ptr %dp3, align 4
   br label %done
 done:
-  %gt = call float @hair_asin(float %sgt)
+  %gt = call float @pbrt_cpu_safe_asinf(float %sgt)
   ret float %gt
 }
 
@@ -3444,14 +3408,14 @@ setup_done:
   %sto2 = fmul float %sto, %sto
   %om_sto2 = fsub float 1.0, %sto2
   %cto = call float @lml_safe_sqrtf(float %om_sto2)
-  %go = call float @hair_asin(float %h)
+  %go = call float @pbrt_cpu_safe_asinf(float %h)
 
   %sti = fadd float %wix, 0.0
   %sti2 = fmul float %sti, %sti
   %om_sti2 = fsub float 1.0, %sti2
   %cti = call float @lml_safe_sqrtf(float %om_sti2)
-  %phi_i = call float @lml_atan2f(float %wiz, float %wiy)
-  %phi_o = call float @lml_atan2f(float %woz, float %woy)
+  %phi_i = call float @pbrt_cpu_atan2f(float %wiz, float %wiy)
+  %phi_o = call float @pbrt_cpu_atan2f(float %woz, float %woy)
   %phi = fsub float %phi_i, %phi_o
 
   %eta = call float @safe_eta_b(float %eta_in)
@@ -3642,8 +3606,8 @@ setup_done:
   %sto2 = fmul float %sto, %sto
   %om_sto2 = fsub float 1.0, %sto2
   %cto = call float @lml_safe_sqrtf(float %om_sto2)
-  %phi_o = call float @lml_atan2f(float %woz, float %woy)
-  %go = call float @hair_asin(float %h)
+  %phi_o = call float @pbrt_cpu_atan2f(float %woz, float %woy)
+  %go = call float @pbrt_cpu_safe_asinf(float %h)
 
   %eta = call float @safe_eta_b(float %eta_in)
   %gt = call float @hair_prepare(float %sto, float %cto, float %eta, float %h, <4 x float> %sa, ptr %ap4, ptr %pdf4)
@@ -3702,14 +3666,14 @@ setup_done:
   %en2ov = call float @pbrt_fast_exp(float %n2ov)
   %lg_arg.mul = fmul float %omu0, %en2ov
   %lg_arg = fadd float %u0m, %lg_arg.mul
-  %lg_v = call float @hair_log(float %lg_arg)
+  %lg_v = call float @pbrt_cpu_logf(float %lg_arg)
   %cosT.mul = fmul float %vp_s, %lg_v
   %cosT = fadd float 1.0, %cosT.mul
   %cosT2 = fmul float %cosT, %cosT
   %om_cT2 = fsub float 1.0, %cosT2
   %sinT = call float @lml_safe_sqrtf(float %om_cT2)
   %a_phi = fmul float f0x40C90FDB, %u1
-  %cosP = call float @hair_cos(float %a_phi)
+  %cosP = call float @pbrt_cpu_cosf(float %a_phi)
   %ncT = fneg float %cosT
   %sti0 = fmul float %ncT, %stpo
   %sTcP = fmul float %sinT, %cosP
@@ -3745,7 +3709,7 @@ dphi_done:
   %np4 = call <4 x float> @hair_np4(float %dphi, float %sv_cl, float %mass, float %go, float %gt)
   %pdf_fin = call float @hair_density(<4 x float> %ap_pdf_v, <4 x float> %mp4, <4 x float> %np4)
   ; Sample_f uses the sampled angle for the density and the rounded wi for f.
-  %angle = call float @lml_atan2f(float %wiz, float %wiy)
+  %angle = call float @pbrt_cpu_atan2f(float %wiz, float %wiy)
   %phi = fsub float %angle, %phi_o
   %nf = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %mass, float %go, float %gt)
   %f_fin = call <4 x float> @hair_value(ptr %ap4, <4 x float> %mp4, <4 x float> %nf, float %wiz)
@@ -4263,6 +4227,17 @@ axes:
 
 define internal <4 x float> @mat_eval_albedo_r0(ptr captures(none) %mp, i32 %bflags, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams) nounwind alwaysinline {
 entry:
+  %direct = icmp eq i32 %bflags, 2
+  br i1 %direct, label %check_sampled, label %regular
+check_sampled:
+  %mat_kind = load i32, ptr %mp, align 4
+  %is_diffuse = icmp eq i32 %mat_kind, 0
+  br i1 %is_diffuse, label %sampled, label %regular
+sampled:
+  %sp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
+  %spectrum = load <4 x float>, ptr %sp, align 4
+  ret <4 x float> %spectrum
+regular:
   %hb = and i32 %bflags, 1
   %is_b = icmp ne i32 %hb, 0
   br i1 %is_b, label %bk, label %dyn
@@ -5106,7 +5081,7 @@ entry:
   ret float %r
 }
 
-define internal %struct.BSDFSample @bsdf_sample_rec(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 %parent) nounwind {
+define internal %struct.BSDFSample @bsdf_sample_rec(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 %parent, i1 %local_sample) nounwind {
 entry:
   %pmix_a = alloca float, align 4
   %bad0 = icmp eq ptr %mats, null
@@ -5130,6 +5105,10 @@ build_frame:
   %fr = call %struct.Frame @pbrt_shading_frame(%struct.Vec3f %dpdu, %struct.Vec3f %ns)
   %wo = call %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %wo_w)
   %woz = extractvalue %struct.Vec3f %wo, 2
+  %grazing = fcmp oeq float %woz, 0.0
+  %empty_rho = and i1 %local_sample, %grazing
+  br i1 %empty_rho, label %s_empty, label %sample_kind
+sample_kind:
   switch i32 %kind, label %s_diff [
     i32 0, label %s_diff
     i32 1, label %s_cond
@@ -5171,7 +5150,7 @@ sm_rem:
   %sm_ok = and i1 %sm_ok0, %sm_ok1
   br i1 %sm_ok, label %sm_call, label %s_empty
 sm_call:
-  %sm_res = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %sel_mid, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc_rem, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 %mat_id)
+  %sm_res = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %sel_mid, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc_rem, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 %mat_id, i1 false)
   %sm_pdf = extractvalue %struct.BSDFSample %sm_res, 2
   %sm_fl = extractvalue %struct.BSDFSample %sm_res, 3
   %sm_pos = fcmp ogt float %sm_pdf, 0.0
@@ -5266,7 +5245,7 @@ s_diff:
   %ipi = call <4 x float> @spec_splat(float f0x3EA2F983)
   %f_d = fmul <4 x float> %sr_d, %ipi
   %pdf_d = call float @pbrt_cosine_hemisphere_pdf(float %dz)
-  %sd0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_d, 0
+  %sd0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_d, 0
   %sd1 = insertvalue %struct.BSDFSample %sd0, %struct.Vec3f %wi_dl, 1
   %sd2 = insertvalue %struct.BSDFSample %sd1, float %pdf_d, 2
   %sd3 = insertvalue %struct.BSDFSample %sd2, i32 1, 3
@@ -5406,7 +5385,7 @@ sdt_r_fin:
   %f_dtr = fmul <4 x float> %srdt, %ipir
   %cp_r = call float @pbrt_cosine_hemisphere_pdf(float %dtz)
   %pdf_dtr = fmul float %cp_r, %pr
-  %sra0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_dtr, 0
+  %sra0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_dtr, 0
   %sra1 = insertvalue %struct.BSDFSample %sra0, %struct.Vec3f %wir_dt, 1
   %sra2 = insertvalue %struct.BSDFSample %sra1, float %pdf_dtr, 2
   %sra3 = insertvalue %struct.BSDFSample %sra2, i32 1, 3
@@ -5435,7 +5414,7 @@ sdt_t_fin:
   %f_dtt = fmul <4 x float> %stdt, %ipit
   %cp_t = call float @pbrt_cosine_hemisphere_pdf(float %dtz)
   %pdf_dtt = fmul float %cp_t, %pt
-  %sta0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_dtt, 0
+  %sta0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_dtt, 0
   %sta1 = insertvalue %struct.BSDFSample %sta0, %struct.Vec3f %wit_dt, 1
   %sta2 = insertvalue %struct.BSDFSample %sta1, float %pdf_dtt, 2
   %sta3 = insertvalue %struct.BSDFSample %sta2, i32 2, 3
@@ -5511,27 +5490,98 @@ scc_go:
 
 to_world:
   %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sra4, %sdt_r_fin ], [ %sta4, %sdt_t_fin ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
+  br i1 %local_sample, label %local_result, label %world_result
+local_result:
+  ret %struct.BSDFSample %bs
+world_result:
   %wi_loc = extractvalue %struct.BSDFSample %bs, 1
   %wi_w = call %struct.Vec3f @pbrt_bsdf_from_local(%struct.Frame %fr, %struct.Vec3f %wi_loc)
   %bs_w = insertvalue %struct.BSDFSample %bs, %struct.Vec3f %wi_w, 1
   ret %struct.BSDFSample %bs_w
 }
 
+; Directional-hemispherical reflectance uses the sampled local cosine.
+; Transforming wi to world space and back would introduce another rounding.
+declare float @pbrt_sampler_get_1d(ptr)
+declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+
+; GetBSDF takes an extra 1D and 2D sample for each real surface when
+; force-diffuse is enabled. The replacement lives only for this bounce.
+define dso_local void @pbrt_prepare_diffuse(ptr captures(none) %target, ptr %mats, i32 %id, ptr %textures, ptr captures(none) %si, %struct.TextureDiffs %footprint, <4 x float> %lams, ptr %samp) nounwind {
+entry:
+  %uc = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %rho = call <4 x float> @pbrt_bsdf_rho_sample(ptr %mats, i32 %id, ptr %textures, ptr %si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %uc, %struct.Vec2f %u)
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %target, <4 x float> %rho)
+  ret void
+}
+
+define dso_local <4 x float> @pbrt_bsdf_rho_sample(ptr %mats, i32 %id, ptr %textures, ptr captures(none) %si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %uc, %struct.Vec2f %u) nounwind {
+entry:
+  %pp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0
+  %p = load %struct.Vec3f, ptr %pp, align 4
+  %facep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
+  %face = load i32, ptr %facep, align 4
+  %nsp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %ns = load %struct.Vec3f, ptr %nsp, align 4
+  %dpdup = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
+  %dpdu = load %struct.Vec3f, ptr %dpdup, align 4
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %wop = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %wo = load %struct.Vec3f, ptr %wop, align 4
+  %bs = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %id, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 0, i32 0, i32 2147483647, i1 true)
+  %pdf = extractvalue %struct.BSDFSample %bs, 2
+  %flags = extractvalue %struct.BSDFSample %bs, 3
+  %positive = fcmp ogt float %pdf, 0.0
+  %sampled = icmp ne i32 %flags, 0
+  %ok = and i1 %positive, %sampled
+  br i1 %ok, label %estimate, label %empty
+estimate:
+  %f = extractvalue %struct.BSDFSample %bs, 0
+  %z = extractvalue %struct.BSDFSample %bs, 1, 2
+  %cos = call float @llvm.fabs.f32(float %z)
+  %c = call <4 x float> @spec_splat(float %cos)
+  %p4 = call <4 x float> @spec_splat(float %pdf)
+  %fc = fmul <4 x float> %f, %c
+  %rho = fdiv <4 x float> %fc, %p4
+  ret <4 x float> %rho
+empty:
+  ret <4 x float> zeroinitializer
+}
+
+; Temporary diffuse materials reserve baked flag 2 for sampled reflectance.
+define dso_local void @pbrt_bsdf_diffuse_spectrum(ptr captures(none) %target, <4 x float> %rho) nounwind memory(argmem: write) {
+entry:
+  store %struct.PbrtMaterial zeroinitializer, ptr %target, align 8
+  %t0 = getelementptr %struct.PbrtMaterial, ptr %target, i64 0, i32 1
+  %t1 = getelementptr %struct.PbrtMaterial, ptr %target, i64 0, i32 2
+  %t2 = getelementptr %struct.PbrtMaterial, ptr %target, i64 0, i32 3
+  store i32 -1, ptr %t0, align 4
+  store i32 -1, ptr %t1, align 4
+  store i32 -1, ptr %t2, align 4
+  %flags = getelementptr %struct.PbrtMaterial, ptr %target, i64 0, i32 17
+  %baked = getelementptr %struct.PbrtMaterial, ptr %target, i64 0, i32 13
+  store i32 2, ptr %flags, align 4
+  store <4 x float> %rho, ptr %baked, align 4
+  ret void
+}
+
 define dso_local %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg) nounwind {
 entry:
-  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 2147483647)
+  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 %reg, i32 2147483647, i1 false)
   ret %struct.BSDFSample %r
 }
 
 define dso_local %struct.BSDFSample @pbrt_bsdf_sample_diff(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode) nounwind {
 entry:
-  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 0, i32 2147483647)
+  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 0, i32 2147483647, i1 false)
   ret %struct.BSDFSample %r
 }
 
 define dso_local %struct.BSDFSample @pbrt_bsdf_sample_full(ptr captures(none) %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode) nounwind {
 entry:
-  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 0, i32 2147483647)
+  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 %mode, i32 0, i32 2147483647, i1 false)
   ret %struct.BSDFSample %r
 }
 
@@ -5540,7 +5590,7 @@ entry:
   %u_p = extractvalue %struct.Vec2f %uv, 0
   %v_p = extractvalue %struct.Vec2f %uv, 1
   %p_def = call %struct.Vec3f @pbrt_vec3_make(float %u_p, float %v_p, float 0.0)
-  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p_def, i32 -1, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 0, i32 0, i32 2147483647)
+  %r = call %struct.BSDFSample @bsdf_sample_rec(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p_def, i32 -1, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo_w, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 0, i32 0, i32 2147483647, i1 false)
   ret %struct.BSDFSample %r
 }
 
@@ -5550,17 +5600,14 @@ entry:
   ret %struct.BSDFSample %r
 }
 
-; v4 HashFloat(p, wo, m0, m1). Preserve the Float bit patterns and the two
-; 64-bit handles, using stable material IDs rather than process addresses.
-define internal float @mix_hash_u(%struct.Vec3f %p, %struct.Vec3f %wo, i32 %m0, i32 %m1) nounwind memory(none) alwaysinline {
+; Hash all six Float bit patterns followed by two ordered 64-bit keys.
+define internal float @mix_hash_u(%struct.Vec3f %p, %struct.Vec3f %wo, i64 %id0, i64 %id1) nounwind memory(none) alwaysinline {
 entry:
   %key = alloca { %struct.Vec3f, %struct.Vec3f, i64, i64 }, align 8
   %p_p = getelementptr inbounds { %struct.Vec3f, %struct.Vec3f, i64, i64 }, ptr %key, i64 0, i32 0
   %wo_p = getelementptr inbounds { %struct.Vec3f, %struct.Vec3f, i64, i64 }, ptr %key, i64 0, i32 1
   %m0_p = getelementptr inbounds { %struct.Vec3f, %struct.Vec3f, i64, i64 }, ptr %key, i64 0, i32 2
   %m1_p = getelementptr inbounds { %struct.Vec3f, %struct.Vec3f, i64, i64 }, ptr %key, i64 0, i32 3
-  %id0 = sext i32 %m0 to i64
-  %id1 = sext i32 %m1 to i64
   store %struct.Vec3f %p, ptr %p_p, align 8
   store %struct.Vec3f %wo, ptr %wo_p, align 4
   store i64 %id0, ptr %m0_p, align 8
@@ -5627,7 +5674,20 @@ chk_ge1:
   %ge1 = fcmp oge float %amt0, 1.0
   br i1 %ge1, label %pick1, label %do_hash
 do_hash:
-  %u = call float @mix_hash_u(%struct.Vec3f %si_p, %struct.Vec3f %si_wo, i32 %m0, i32 %m1)
+  ; The two baked color slots are unused by a mix. Programmatic materials
+  ; without names retain their explicit table handles as keys.
+  %key0p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
+  %key1p = getelementptr i8, ptr %key0p, i64 8
+  %namedp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
+  %named_flag = load i32, ptr %namedp, align 4
+  %named = icmp eq i32 %named_flag, 1
+  %key0 = load i64, ptr %key0p, align 4
+  %key1 = load i64, ptr %key1p, align 4
+  %id0 = sext i32 %m0 to i64
+  %id1 = sext i32 %m1 to i64
+  %k0 = select i1 %named, i64 %key0, i64 %id0
+  %k1 = select i1 %named, i64 %key1, i64 %id1
+  %u = call float @mix_hash_u(%struct.Vec3f %si_p, %struct.Vec3f %si_wo, i64 %k0, i64 %k1)
   %lt_u = fcmp olt float %amt0, %u
   %picked = select i1 %lt_u, i32 %m0, i32 %m1
   br label %step_pick

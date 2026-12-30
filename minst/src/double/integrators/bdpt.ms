@@ -18,6 +18,7 @@ use render.film_camera
 use render.light_setup
 use render.lights
 use render.materials
+use render.realistic_cam
 use render.ray_interaction
 use runtime.args_log
 use scene.scene
@@ -29,7 +30,7 @@ fn splat4(v: f64) -> rec.F64x4 {
     return b
 }
 
-fn bdpt_compute_splat_scale(sc: usize) -> rec.F64F64Result {
+fn bdpt_compute_splat_scale(sc: usize, continuous: bool) -> rec.F64F64Result {
     let film: usize = sc + layout.PBRT_SCENE_FILM
     let fw: i32 = mem.load_i32(film)
     let fh: i32 = mem.load_i32(film + layout.PBRT_FILM_HEIGHT)
@@ -40,7 +41,11 @@ fn bdpt_compute_splat_scale(sc: usize) -> rec.F64F64Result {
     let cw: i32 = x1 - x0
     let ch: i32 = y1 - y0
     let fa: f64 = fw as f64 * fh as f64
-    let ca: f64 = cw as f64 * ch as f64
+    var ca = (cw as i64 * ch as i64) as f64
+    if continuous {
+        let bounds = film_camera.film_sample_bounds(film)
+        ca = (bounds.z - bounds.x) * (bounds.w - bounds.y)
+    }
     let ca_ok: bool = ca > 0.0
     let splat_sc: f64 = if ca_ok { fa / ca } else { 1.0 }
     let inv_ok: bool = splat_sc > 0.0
@@ -99,532 +104,335 @@ fn bsdf_sample_mode(mats: usize, mat_id: i32, textures: usize, ns: rec.Vec3f, dp
     return bs
 }
 
-// v4 computes the cone from the full raster, not the cropped sample bounds.
-fn perspective_cos_width(film: usize, th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64, rxf: f64, ryf: f64) -> f64 {
-    let rx: f64 = mem.load_f64(film + layout.PBRT_FILM_PIXEL_FILTER + layout.PBRT_FILTER_RADIUS_X)
-    let ry: f64 = mem.load_f64(film + layout.PBRT_FILM_PIXEL_FILTER + layout.PBRT_FILTER_RADIUS_Y)
-    let x: f64 = -rx
-    let corner: rec.Vec3f = film_camera.perspective_direction(th, sx0, sx1, sy0, sy1, rxf, ryf, x, -ry)
-    return corner.z
+// We, PDF_We and SampleWi must agree on the same shutter transform, crop
+// and filter support, including all raster preimages on spherical seams.
+fn no_camera_sample() -> realistic_cam.CameraEvaluation {
+    return realistic_cam.CameraEvaluation { weight: 0.0, position_pdf: 0.0, direction_pdf: 0.0, raster: rec.zero_vec2f() }
 }
 
-// FilmBase::SampleBounds is inclusive: filter footprints centered outside
-// the crop can still reach the first/last pixel. We and PDF_We must agree.
-fn bdpt_in_sample_bounds(film: usize, x: f64, y: f64) -> bool {
-    let b: rec.F64x4 = film_camera.film_sample_bounds(film)
-    let lo: rec.F64x2 = vec.swizzle_f64x4_0_1(b, rec.zero_f64x4())
-    let hi: rec.F64x2 = vec.swizzle_f64x4_2_3(b, rec.zero_f64x4())
-    let p0: rec.F64x2 = rec.F64x2 { x, y: 0.0 }
-    let p: rec.F64x2 = vec.with_f64x2_1(p0, y)
-    let ge: rec.Flagx2 = vec.oge_f64x2_to_flagx2(p, lo)
-    let inside: rec.Flagx2 = vec.and_flagx2(ge, vec.ole_f64x2_to_flagx2(p, hi))
-    return inside.x && inside.y
+fn camera_inside(bounds: rec.F64x4, p: rec.Vec2f) -> bool {
+    return p.x >= bounds.x && p.x <= bounds.z && p.y >= bounds.y && p.y <= bounds.w
+}
+
+fn camera_max_abs(v: rec.Vec3f) -> f64 {
+    return ffi.maxnum_f64(ffi.fabs_f64(v.x), ffi.maxnum_f64(ffi.fabs_f64(v.y), ffi.fabs_f64(v.z)))
+}
+
+fn camera_direction(v: rec.Vec3f) -> rec.Vec3f {
+    let d2 = linalg_shims.vec3_len_sq(v)
+    if d2 < 2.2250738585072014e-308 || !(d2 < mem.f64_from_bits(0x7ff0000000000000)) {
+        let scale = camera_max_abs(v)
+        if !(scale > 0.0) {
+            return rec.zero_vec3f()
+        }
+        return linalg_shims.vec3_normalize(linalg_shims.vec3_make(v.x / scale, v.y / scale, v.z / scale))
+    }
+    return linalg_shims.vec3_normalize(v)
+}
+
+fn camera_lens_area(radius: f64) -> f64 {
+    if radius == 0.0 {
+        return 1.0
+    }
+    return 3.141592653589793 as f64 * (radius * radius)
+}
+
+fn projective_eval(cam: usize, frame: usize, bounds: rec.F64x4, ro: rec.Vec3f, rd: rec.Vec3f) -> realistic_cam.CameraEvaluation {
+    let inverse = frame + layout.TRANSFORM_INVERSE
+    let perspective = mem.load_i32(cam + layout.PBRT_CAMERA_KIND) == 0
+    let x0 = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_X0)
+    let x1 = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_X1)
+    let y0 = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_Y0)
+    let y1 = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_Y1)
+    let radius = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
+    let focus = mem.load_f64(cam + layout.PBRT_CAMERA_FOCAL_DISTANCE)
+    let w = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X) as f64
+    let h = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y) as f64
+    let inv_x = 1.0 as f64 / (x1 - x0)
+    let inv_y = 1.0 as f64 / (y1 - y0)
+    let mx = w * inv_x
+    let my = -h * inv_y
+    let tx = w * (inv_x * -x0)
+    let ty = -h * (inv_y * -y1)
+    var p = rec.zero_vec3f()
+    var pos: f64 = 0.0
+    var dir: f64 = 0.0
+    var weight: f64 = 0.0
+    var raster = rec.zero_vec2f()
+    if perspective {
+        // A cone through one corner can reject valid shifted windows and lenses.
+        let forward = linalg_shims.mat4_apply_vec(frame, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+        let c = linalg_shims.vec3_dot(rd, forward)
+        if !(c > 0.0) {
+            return no_camera_sample()
+        }
+        let distance = (if radius > 0.0 { focus } else { 1.0 as f64 }) / c
+        if !((distance - distance) == 0.0) {
+            return no_camera_sample()
+        }
+        let target = linalg_shims.vec3_add(ro, linalg_shims.vec3_scale(rd, distance))
+        p = linalg_shims.mat4_apply_inverse_point(inverse, target)
+        let th = mem.load_f64(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
+        let lo = film_camera.perspective_raster_point(th, x0, x1, y0, y1, w, h, 0.0, 0.0, 0)
+        let hi = film_camera.perspective_raster_point(th, x0, x1, y0, y1, w, h, w, h, 0)
+        let area = ffi.fabs_f64((hi.x / hi.z - lo.x / lo.z) * (hi.y / hi.z - lo.y / lo.z))
+        let aperture = camera_lens_area(radius)
+        let c2 = c * c
+        pos = 1.0 / aperture
+        dir = 1.0 / (area * (c2 * c))
+        weight = 1.0 / (area * aperture * (c2 * c2))
+        let projection = 1.0 as f64 / th
+        raster = rec.Vec2f { x: ((mx * projection) * p.x + tx * p.z) / p.z, y: ((my * projection) * p.y + ty * p.z) / p.z }
+    } else {
+        let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+        let d = camera_direction(linalg_shims.mat4_apply_vec(inverse, rd))
+        let tol = float_bits.gamma(32) * ffi.maxnum_f64(1.0, camera_max_abs(ro))
+        let area = ffi.fabs_f64((x1 - x0) * (y1 - y0))
+        if ffi.fabs_f64(o.z) > tol || !(area > 0.0) {
+            return no_camera_sample()
+        }
+        if radius <= 0.0 {
+            if !(d.z > 0.0) || ffi.fabs_f64(d.x) > float_bits.gamma(32) || ffi.fabs_f64(d.y) > float_bits.gamma(32) {
+                return no_camera_sample()
+            }
+            p = o
+            pos = 1.0 / area
+            dir = 1.0
+            weight = pos
+        } else {
+            let aperture = radius + tol
+            if !(d.z * focus > 0.0) || o.x * o.x + o.y * o.y > aperture * aperture {
+                return no_camera_sample()
+            }
+            let distance = (focus - o.z) / d.z
+            if !((distance - distance) == 0.0) {
+                return no_camera_sample()
+            }
+            p = linalg_shims.vec3_add(o, linalg_shims.vec3_scale(d, distance))
+            let c = ffi.fabs_f64(d.z)
+            let f = focus / c
+            pos = 1.0 / camera_lens_area(radius)
+            dir = (f * f) / (area * c)
+            weight = pos * dir / c
+        }
+        raster = rec.Vec2f { x: mx * p.x + tx, y: my * p.y + ty }
+    }
+    if !camera_inside(bounds, raster) || !(weight > 0.0 && dir > 0.0 && weight - weight == 0.0 && dir - dir == 0.0) {
+        return realistic_cam.CameraEvaluation { weight: 0.0, position_pdf: 0.0, direction_pdf: 0.0, raster }
+    }
+    return realistic_cam.CameraEvaluation { weight, position_pdf: pos, direction_pdf: dir, raster }
+}
+
+fn spherical_raster(p: rec.Vec2f, w: f64, h: f64, bounds: rec.F64x4, latlong: bool, u: f64, pdf: f64) -> realistic_cam.CameraEvaluation {
+    let dx = ffi.maxnum_f64(-bounds.x, bounds.z - w)
+    let dy = ffi.maxnum_f64(-bounds.y, bounds.w - h)
+    if camera_inside(bounds, p) && (dx <= 0.0 || (p.x > dx && p.x < w - dx)) && (dy <= 0.0 || (p.y > dy && p.y < h - dy)) {
+        return realistic_cam.CameraEvaluation { weight: pdf, position_pdf: 1.0, direction_pdf: pdf, raster: p }
+    }
+    // The lattice periods are one or two image widths, and two heights.
+    // Store each family's first raster coordinate, row width and total size.
+    let groups = mem.stack(128, 32)
+    let n: i32 = if latlong { 2 } else { 4 }
+    let xp = if latlong { w } else { 2.0 as f64 * w }
+    let yp = 2.0 as f64 * h
+    var i: i32 = 0
+    var total: f64 = 0.0
+    while i < n {
+        var q = p
+        if i == 1 {
+            q = if latlong { rec.Vec2f { x: p.x + w / 2.0, y: -p.y } } else { rec.Vec2f { x: -p.x, y: h - p.y } }
+        } else if i == 2 {
+            q = rec.Vec2f { x: w - p.x, y: -p.y }
+        } else if i == 3 {
+            q = rec.Vec2f { x: p.x + w, y: p.y + h }
+        }
+        let x = q.x + xp * ffi.ceil_f64((bounds.x - q.x) / xp)
+        let y = q.y + yp * ffi.ceil_f64((bounds.y - q.y) / yp)
+        let nx = ffi.floor_f64((bounds.z - x) / xp) + 1.0
+        let ny = ffi.floor_f64((bounds.w - y) / yp) + 1.0
+        var count = nx * ny
+        var j: i32 = 0
+        while j < i {
+            let prev = codec.read_f64x4(groups + j as usize * layout.BOUNDS2F_SIZE)
+            if prev.x == x && prev.y == y {
+                count = 0.0
+            }
+            j = j + 1
+        }
+        codec.write_f64x4(groups + i as usize * layout.BOUNDS2F_SIZE, rec.F64x4 { x, y, z: nx, w: count })
+        total = total + count
+        i = i + 1
+    }
+    let density = total * pdf
+    if !(density > 0.0 && density - density == 0.0) {
+        return no_camera_sample()
+    }
+    var index = ffi.minnum_f64(ffi.floor_f64(u * total), total - 1.0)
+    i = 0
+    while i < n {
+        let row = codec.read_f64x4(groups + i as usize * layout.BOUNDS2F_SIZE)
+        if index < row.w {
+            let y = ffi.floor_f64(index / row.z)
+            let x = index - y * row.z
+            let raster = rec.Vec2f { x: row.x + x * xp, y: row.y + y * yp }
+            return realistic_cam.CameraEvaluation { weight: density, position_pdf: 1.0, direction_pdf: density, raster }
+        }
+        index = index - row.w
+        i = i + 1
+    }
+    return no_camera_sample()
+}
+
+fn spherical_eval(cam: usize, frame: usize, bounds: rec.F64x4, ro: rec.Vec3f, rd: rec.Vec3f, u: f64) -> realistic_cam.CameraEvaluation {
+    let inverse = frame + layout.TRANSFORM_INVERSE
+    let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+    if camera_max_abs(o) > float_bits.gamma(32) * ffi.maxnum_f64(1.0, camera_max_abs(ro)) {
+        return no_camera_sample()
+    }
+    let d = camera_direction(linalg_shims.mat4_apply_vec(inverse, rd))
+    if linalg_shims.vec3_len_sq(d) == 0.0 {
+        return no_camera_sample()
+    }
+    let x = ffi.fabs_f64(d.x)
+    let y = ffi.fabs_f64(d.z)
+    let hi = ffi.maxnum_f64(x, y)
+    let lo = ffi.minnum_f64(x, y)
+    let ratio = if hi == 0.0 { 0.0 as f64 } else { lo / hi }
+    let st = hi * ffi.sqrt_f64(1.0 + ratio * ratio)
+    let pi: f64 = 3.141592653589793
+    let latlong = mem.load_f64(cam + layout.PBRT_CAMERA_FOV) < 0.0
+    var ux: f64 = 0.0
+    var uy: f64 = 0.0
+    var pdf: f64 = 0.0
+    if latlong {
+        if st == 0.0 {
+            return no_camera_sample()
+        }
+        let phi = ffi.lml_atan2(d.z, d.x)
+        ux = (if phi < 0.0 { phi + 2.0 * pi } else { phi }) / (2.0 * pi)
+        uy = ffi.lml_atan2(st, d.y) / pi
+        pdf = 1.0 / (2.0 * (pi * pi) * st)
+    } else {
+        // Stable at the poles even when 1 - abs(d.y) would round to zero.
+        let r = ffi.minnum_f64(1.0, st / ffi.sqrt_f64(1.0 + ffi.fabs_f64(d.y)))
+        var b = if r == 0.0 { 0.0 as f64 } else { r * (2.0 / pi) * ffi.lml_atan2(y, x) }
+        var a = r - b
+        if d.y < 0.0 {
+            let old_a = a
+            a = 1.0 - b
+            b = 1.0 - old_a
+        }
+        ux = (1.0 + ffi.copysign_f64(a, d.x)) / 2.0
+        uy = (1.0 + ffi.copysign_f64(b, d.z)) / 2.0
+        pdf = 0.07957747154594767
+    }
+    if !(pdf > 0.0 && pdf - pdf == 0.0) {
+        return no_camera_sample()
+    }
+    let w = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X) as f64
+    let h = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y) as f64
+    return spherical_raster(rec.Vec2f { x: ux * w, y: uy * h }, w, h, bounds, latlong, u, pdf)
+}
+
+fn camera_eval(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd: rec.Vec3f, u: f64) -> realistic_cam.CameraEvaluation {
+    if cam == 0 || film == 0 {
+        return no_camera_sample()
+    }
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let frame = animated.transform_at(cam, time, scratch)
+    let bounds = film_camera.film_sample_bounds(film)
+    let kind = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
+    if kind == 2 {
+        return spherical_eval(cam, frame, bounds, ro, rd, u)
+    }
+    if kind >= 3 {
+        let inverse = frame + layout.TRANSFORM_INVERSE
+        let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+        let d = camera_direction(linalg_shims.mat4_apply_vec(inverse, rd))
+        let tol = float_bits.gamma(32) * ffi.maxnum_f64(1.0, camera_max_abs(ro))
+        return realistic_cam.camera_eval(cam, bounds, o, d, tol)
+    }
+    return projective_eval(cam, frame, bounds, ro, rd)
 }
 
 pub fn bdpt_camera_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd: rec.Vec3f, out_praster: usize) -> f64 {
-    if cam == 0 {
-        return 0.0
+    let v = camera_eval(cam, film, time, ro, rd, 0.0)
+    if out_praster != 0 {
+        codec.write_vec2f(out_praster, v.raster)
     }
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let f1 = animated.transform_at(cam, time, frame)
-    let f2: usize = cam + layout.PBRT_CAMERA_FOV
-    let f3: usize = cam + layout.PBRT_CAMERA_TAN_HALF_FOV
-    let f4: usize = cam + layout.PBRT_CAMERA_SCREEN_X0
-    let f5: usize = cam + layout.PBRT_CAMERA_SCREEN_X1
-    let f6: usize = cam + layout.PBRT_CAMERA_SCREEN_Y0
-    let f7: usize = cam + layout.PBRT_CAMERA_SCREEN_Y1
-    let f8: usize = cam + layout.PBRT_CAMERA_LENS_RADIUS
-    let f9: usize = cam + layout.PBRT_CAMERA_FOCAL_DISTANCE
-    let kind: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-    let rx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
-    let ry: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
-    let rx_bad: bool = rx <= 0
-    if rx_bad || (ry <= 0) {
-        return 0.0
-    }
-    let m_p: usize = f1 + layout.TRANSFORM_MATRIX
-    let mi_p: usize = f1 + layout.TRANSFORM_INVERSE
-    let rxf: f64 = rx as f64
-    let ryf: f64 = ry as f64
-    match kind {
-        0 => {
-            let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-            let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-            let cos_t: f64 = linalg_shims.vec3_dot(rd, fwd)
-            let th: f64 = mem.load_f64(f3)
-            let sx0: f64 = mem.load_f64(f4)
-            let sx1: f64 = mem.load_f64(f5)
-            let sy0: f64 = mem.load_f64(f6)
-            let sy1: f64 = mem.load_f64(f7)
-            let width: f64 = perspective_cos_width(film, th, sx0, sx1, sy0, sy1, rxf, ryf)
-            if !(cos_t > width) {
-                return 0.0
-            }
-            let lr: f64 = mem.load_f64(f8)
-            let fd: f64 = mem.load_f64(f9)
-            let ath: f64 = ffi.fabs_f64(th)
-            let th_bad: bool = !(ath > 1e-12)
-            let dx_s: f64 = sx1 - sx0
-            let dy_s: f64 = sy1 - sy0
-            let sw_a: f64 = ffi.fabs_f64(dx_s * dy_s)
-            let sw_bad: bool = !(sw_a > 0.0)
-            let has_l: bool = lr > 0.0
-            let fd_b: bool = has_l && !(fd > 0.0)
-            if (th_bad || sw_bad) || fd_b {
-                return 0.0
-            }
-            let step: rec.Vec3f = linalg_shims.vec3_scale(rd, (if has_l { fd } else { 1.0 }) / cos_t)
-            let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
-            let pcz: f64 = pf_c.z
-            if !(pcz > 0.0) {
-                return 0.0
-            }
-            let den: f64 = pcz * th
-            let sx: f64 = pf_c.x / den
-            let sy: f64 = pf_c.y / den
-            let num_x: f64 = sx - sx0
-            let num_y: f64 = sy1 - sy
-            let nx: f64 = num_x / dx_s
-            let ny: f64 = num_y / dy_s
-            let px: f64 = nx * rxf
-            let py: f64 = ny * ryf
-            if out_praster != 0 {
-                let pr0: rec.Vec2f = rec.Vec2f { x: px, y: 0.0 }
-                let pr1: rec.Vec2f = vec.with_vec2f_1(pr0, py)
-                codec.write_vec2f(out_praster, pr1)
-            }
-            let in_b: bool = bdpt_in_sample_bounds(film, px, py)
-            if !in_b {
-                return 0.0
-            }
-            let A: f64 = sw_a * (th * th)
-            let lens_area: f64 = if has_l { 3.141592653589793 * (lr * lr) } else { 1.0 }
-            let c2: f64 = cos_t * cos_t
-            let c4: f64 = c2 * c2
-            let d1: f64 = (A * lens_area) * c4
-            let d1_b: bool = !(d1 > 0.0)
-            return if d1_b { 0.0 } else { 1.0 / d1 }
-        }
-        1 => {
-            let zv_o: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-            let fwd_o0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zv_o)
-            let fwd_o: rec.Vec3f = linalg_shims.vec3_normalize(fwd_o0)
-            let cos_o: f64 = linalg_shims.vec3_dot(rd, fwd_o)
-            let sx0_o: f64 = mem.load_f64(f4)
-            let sx1_o: f64 = mem.load_f64(f5)
-            let sy0_o: f64 = mem.load_f64(f6)
-            let sy1_o: f64 = mem.load_f64(f7)
-            let lr_o: f64 = mem.load_f64(f8)
-            let fd_o: f64 = mem.load_f64(f9)
-            let dx_o: f64 = sx1_o - sx0_o
-            let dy_o: f64 = sy1_o - sy0_o
-            let a_o: f64 = ffi.fabs_f64(dx_o * dy_o)
-            if !(a_o > 0.0) {
-                return 0.0
-            }
-            if !(lr_o > 0.0) {
-                if !(cos_o >= 0.999) {
-                    return 0.0
-                }
-                let ro_co: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, ro)
-                let nx_op1: f64 = (ro_co.x - sx0_o) / dx_o
-                let ny_op1: f64 = (sy1_o - ro_co.y) / dy_o
-                let px_op: f64 = nx_op1 * rxf
-                let py_op: f64 = ny_op1 * ryf
-                if out_praster != 0 {
-                    let prop0: rec.Vec2f = rec.Vec2f { x: px_op, y: 0.0 }
-                    let prop1: rec.Vec2f = vec.with_vec2f_1(prop0, py_op)
-                    codec.write_vec2f(out_praster, prop1)
-                }
-                let gx_op: bool = px_op >= 0.0
-                let lx_op: bool = px_op < rxf
-                let gy_op: bool = py_op >= 0.0
-                let ly_op: bool = py_op < ryf
-                let okx_op: bool = gx_op && lx_op
-                return if okx_op && (gy_op && ly_op) { 1.0 / a_o } else { 0.0 }
-            }
-            let beh_od: bool = !(cos_o > 1e-6)
-            if beh_od || !(fd_o > 0.0) {
-                return 0.0
-            }
-            let st_od: rec.Vec3f = linalg_shims.vec3_scale(rd, fd_o / cos_o)
-            let pfw_od: rec.Vec3f = linalg_shims.vec3_add(ro, st_od)
-            let pfc_od: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, pfw_od)
-            let nx_od0: f64 = pfc_od.x - sx0_o
-            let ny_od0: f64 = sy1_o - pfc_od.y
-            let nx_od: f64 = nx_od0 / dx_o
-            let ny_od: f64 = ny_od0 / dy_o
-            let px_od: f64 = nx_od * rxf
-            let py_od: f64 = ny_od * ryf
-            if out_praster != 0 {
-                let prod0: rec.Vec2f = rec.Vec2f { x: px_od, y: 0.0 }
-                let prod1: rec.Vec2f = vec.with_vec2f_1(prod0, py_od)
-                codec.write_vec2f(out_praster, prod1)
-            }
-            let gx_od: bool = px_od >= 0.0
-            let lx_od: bool = px_od < rxf
-            let gy_od: bool = py_od >= 0.0
-            let ly_od: bool = py_od < ryf
-            let okx_od: bool = gx_od && lx_od
-            if !(okx_od && (gy_od && ly_od)) {
-                return 0.0
-            }
-            let la_o: f64 = 3.141592653589793 * (lr_o * lr_o)
-            let c2_o: f64 = cos_o * cos_o
-            let c4_o: f64 = c2_o * c2_o
-            let fd2_o: f64 = fd_o * fd_o
-            let den_o1: f64 = (a_o * la_o) * c4_o
-            let den_ob: bool = !(den_o1 > 0.0)
-            return if den_ob { 0.0 } else { fd2_o / den_o1 }
-        }
-        2 => {
-            let wc_s0: rec.Vec3f = linalg_shims.mat4_apply_vec(mi_p, rd)
-            let wc_sl2: f64 = linalg_shims.vec3_len_sq(wc_s0)
-            if !(wc_sl2 > 0.0) {
-                return 0.0
-            }
-            let wc_s: rec.Vec3f = linalg_shims.vec3_normalize(wc_s0)
-            let fov_s: f64 = mem.load_f64(f2)
-            var nx_s: f64 = 0.0
-            var ny_s: f64 = 0.0
-            var we_s: f64 = 0.0
-            if fov_s < 0.0 {
-                let wx_r: f64 = wc_s.x
-                let wz_r: f64 = wc_s.z
-                let wy_r: f64 = float_bits.clampf(wc_s.y, -1.0, 1.0)
-                let st2_0: f64 = 1.0 - (wy_r * wy_r)
-                let sin_t: f64 = ffi.sqrt_f64(if st2_0 > 0.0 { st2_0 } else { 0.0 })
-                if !(sin_t > 1e-6) {
-                    return 0.0
-                }
-                let th_r: f64 = ffi.lml_acos(wy_r)
-                let ph_r0: f64 = ffi.lml_atan2(wz_r, wx_r)
-                let ph_neg: bool = ph_r0 < 0.0
-                let ph_r: f64 = if ph_neg { ph_r0 + 6.283185307179586 } else { ph_r0 }
-                let nx_r: f64 = ph_r * 0.15915494309189535
-                let ny_r: f64 = th_r * 0.3183098861837907
-                let we_r: f64 = 1.0 / (19.739208802178716 * sin_t)
-                nx_s = nx_r
-                ny_s = ny_r
-                we_s = we_r
-            } else {
-                let ea_v: rec.Vec3f = linalg_shims.vec3_make(wc_s.x, wc_s.z, wc_s.y)
-                let uv_e: rec.Vec2f = lights.equal_area_sphere_to_square(ea_v)
-                let nx_e: f64 = uv_e.x
-                let ny_e: f64 = uv_e.y
-                nx_s = nx_e
-                ny_s = ny_e
-                we_s = 0.07957747154594767
-            }
-            let px_s0: f64 = nx_s * rxf
-            let py_s0: f64 = ny_s * ryf
-            let rx_m: f64 = rxf - 0.0001
-            let ry_m: f64 = ryf - 0.0001
-            let px_s1: f64 = if px_s0 > 0.0 { px_s0 } else { 0.0 }
-            let px_s: f64 = if px_s1 < rx_m { px_s1 } else { rx_m }
-            let py_s1: f64 = if py_s0 > 0.0 { py_s0 } else { 0.0 }
-            let py_s: f64 = if py_s1 < ry_m { py_s1 } else { ry_m }
-            if out_praster == 0 {
-                return if (we_s - we_s) == 0.0 { we_s } else { 0.0 }
-            }
-            let prs0: rec.Vec2f = rec.Vec2f { x: px_s, y: 0.0 }
-            let prs1: rec.Vec2f = vec.with_vec2f_1(prs0, py_s)
-            codec.write_vec2f(out_praster, prs1)
-            return if (we_s - we_s) == 0.0 { we_s } else { 0.0 }
-        }
-        _ => {
-            return 0.0
-        }
-    }
+    return v.weight
 }
 
 pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
-    if cam != 0 {
-        let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-        let f1 = animated.transform_at(cam, time, frame)
-        let f2: usize = cam + layout.PBRT_CAMERA_FOV
-        let f3: usize = cam + layout.PBRT_CAMERA_TAN_HALF_FOV
-        let f4: usize = cam + layout.PBRT_CAMERA_SCREEN_X0
-        let f5: usize = cam + layout.PBRT_CAMERA_SCREEN_X1
-        let f6: usize = cam + layout.PBRT_CAMERA_SCREEN_Y0
-        let f7: usize = cam + layout.PBRT_CAMERA_SCREEN_Y1
-        let f8: usize = cam + layout.PBRT_CAMERA_LENS_RADIUS
-        let f9: usize = cam + layout.PBRT_CAMERA_FOCAL_DISTANCE
-        let kind: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-        let rx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
-        let ry: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
-        let rx_bad: bool = rx <= 0
-        if !(rx_bad || (ry <= 0)) {
-            let m_p: usize = f1 + layout.TRANSFORM_MATRIX
-            let mi_p: usize = f1 + layout.TRANSFORM_INVERSE
-            let rxf: f64 = rx as f64
-            let ryf: f64 = ry as f64
-            match kind {
-                0 => {
-                    let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-                    let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-                    let cos_t: f64 = linalg_shims.vec3_dot(rd, fwd)
-                    let th: f64 = mem.load_f64(f3)
-                    let sx0: f64 = mem.load_f64(f4)
-                    let sx1: f64 = mem.load_f64(f5)
-                    let sy0: f64 = mem.load_f64(f6)
-                    let sy1: f64 = mem.load_f64(f7)
-                    let width: f64 = perspective_cos_width(film, th, sx0, sx1, sy0, sy1, rxf, ryf)
-                    if cos_t > width {
-                        let lr: f64 = mem.load_f64(f8)
-                        let fd: f64 = mem.load_f64(f9)
-                        let ath: f64 = ffi.fabs_f64(th)
-                        let th_bad: bool = !(ath > 1e-12)
-                        let dx_s: f64 = sx1 - sx0
-                        let dy_s: f64 = sy1 - sy0
-                        let sw_a: f64 = ffi.fabs_f64(dx_s * dy_s)
-                        let sw_bad: bool = !(sw_a > 0.0)
-                        let has_l: bool = lr > 0.0
-                        let fd_b: bool = has_l && !(fd > 0.0)
-                        if !((th_bad || sw_bad) || fd_b) {
-                            let step: rec.Vec3f = linalg_shims.vec3_scale(rd, (if has_l { fd } else { 1.0 }) / cos_t)
-                            let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-                            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
-                            let pcz: f64 = pf_c.z
-                            if pcz > 0.0 {
-                                let den: f64 = pcz * th
-                                let sx: f64 = pf_c.x / den
-                                let sy: f64 = pf_c.y / den
-                                let num_x: f64 = sx - sx0
-                                let num_y: f64 = sy1 - sy
-                                let nx: f64 = num_x / dx_s
-                                let ny: f64 = num_y / dy_s
-                                let px: f64 = nx * rxf
-                                let in_b: bool = bdpt_in_sample_bounds(film, px, ny * ryf)
-                                if in_b {
-                                    let A: f64 = sw_a * (th * th)
-                                    let lens_area: f64 = if has_l { 3.141592653589793 * (lr * lr) } else { 1.0 }
-                                    let p_pos: f64 = 1.0 / lens_area
-                                    let ac3: f64 = A * ((cos_t * cos_t) * cos_t)
-                                    if ac3 > 0.0 {
-                                        let p_dir: f64 = 1.0 / ac3
-                                        mem.store_f64(out_pdf_pos, p_pos)
-                                        mem.store_f64(out_pdf_dir, p_dir)
-                                        return
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                1 => {
-                    let zv_o: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-                    let fwd_o0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zv_o)
-                    let fwd_o: rec.Vec3f = linalg_shims.vec3_normalize(fwd_o0)
-                    let cos_o: f64 = linalg_shims.vec3_dot(rd, fwd_o)
-                    let sx0_o: f64 = mem.load_f64(f4)
-                    let sx1_o: f64 = mem.load_f64(f5)
-                    let sy0_o: f64 = mem.load_f64(f6)
-                    let sy1_o: f64 = mem.load_f64(f7)
-                    let lr_o: f64 = mem.load_f64(f8)
-                    let fd_o: f64 = mem.load_f64(f9)
-                    let dx_o: f64 = sx1_o - sx0_o
-                    let dy_o: f64 = sy1_o - sy0_o
-                    let a_o: f64 = ffi.fabs_f64(dx_o * dy_o)
-                    if a_o > 0.0 {
-                        if lr_o > 0.0 {
-                            let beh_od: bool = !(cos_o > 1e-6)
-                            if !(beh_od || !(fd_o > 0.0)) {
-                                let st_od: rec.Vec3f = linalg_shims.vec3_scale(rd, fd_o / cos_o)
-                                let pfw_od: rec.Vec3f = linalg_shims.vec3_add(ro, st_od)
-                                let pfc_od: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, pfw_od)
-                                let nx_od0: f64 = pfc_od.x - sx0_o
-                                let ny_od0: f64 = sy1_o - pfc_od.y
-                                let nx_od: f64 = nx_od0 / dx_o
-                                let ny_od: f64 = ny_od0 / dy_o
-                                let px_od: f64 = nx_od * rxf
-                                let py_od: f64 = ny_od * ryf
-                                let gx_od: bool = px_od >= 0.0
-                                let lx_od: bool = px_od < rxf
-                                let gy_od: bool = py_od >= 0.0
-                                let ly_od: bool = py_od < ryf
-                                let okx_od: bool = gx_od && lx_od
-                                if okx_od && (gy_od && ly_od) {
-                                    let pp_od: f64 = 1.0 / (3.141592653589793 * (lr_o * lr_o))
-                                    let c3_o: f64 = (cos_o * cos_o) * cos_o
-                                    let fd2_o: f64 = fd_o * fd_o
-                                    let pd_od: f64 = fd2_o / (a_o * c3_o)
-                                    mem.store_f64(out_pdf_pos, pp_od)
-                                    mem.store_f64(out_pdf_dir, pd_od)
-                                    return
-                                }
-                            }
-                        } else {
-                            if cos_o >= 0.999 {
-                                let ro_co: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, ro)
-                                let nx_op0: f64 = ro_co.x - sx0_o
-                                let ny_op0: f64 = sy1_o - ro_co.y
-                                let nx_op: f64 = nx_op0 / dx_o
-                                let ny_op: f64 = ny_op0 / dy_o
-                                let px_op: f64 = nx_op * rxf
-                                let py_op: f64 = ny_op * ryf
-                                let gx_op: bool = px_op >= 0.0
-                                let lx_op: bool = px_op < rxf
-                                let gy_op: bool = py_op >= 0.0
-                                let ly_op: bool = py_op < ryf
-                                let okx_op: bool = gx_op && lx_op
-                                if okx_op && (gy_op && ly_op) {
-                                    mem.store_f64(out_pdf_pos, 1.0 / a_o)
-                                    mem.store_f64(out_pdf_dir, 0.0)
-                                    return
-                                }
-                            }
-                        }
-                    }
-                }
-                2 => {
-                    let wc_s0: rec.Vec3f = linalg_shims.mat4_apply_vec(mi_p, rd)
-                    let wc_sl2: f64 = linalg_shims.vec3_len_sq(wc_s0)
-                    if wc_sl2 > 0.0 {
-                        let wc_s: rec.Vec3f = linalg_shims.vec3_normalize(wc_s0)
-                        let fov_s: f64 = mem.load_f64(f2)
-                        if !(fov_s < 0.0) {
-                            mem.store_f64(out_pdf_pos, 1.0)
-                            mem.store_f64(out_pdf_dir, 0.07957747154594767)
-                            return
-                        }
-                        let wy_r: f64 = float_bits.clampf(wc_s.y, -1.0, 1.0)
-                        let st2_0: f64 = 1.0 - (wy_r * wy_r)
-                        let sin_t: f64 = ffi.sqrt_f64(if st2_0 > 0.0 { st2_0 } else { 0.0 })
-                        if sin_t > 1e-06 {
-                            let pd_r: f64 = 1.0 / (19.739208802178716 * sin_t)
-                            mem.store_f64(out_pdf_pos, 1.0)
-                            mem.store_f64(out_pdf_dir, pd_r)
-                            return
-                        }
-                    }
-                }
-                _ => {
-                }
-            }
-        }
-    }
-    mem.store_f64(out_pdf_pos, 0.0)
-    mem.store_f64(out_pdf_dir, 0.0)
+    let v = camera_eval(cam, film, time, ro, rd, 0.0)
+    mem.store_f64(out_pdf_pos, v.position_pdf)
+    mem.store_f64(out_pdf_dir, v.direction_pdf)
 }
 
 pub fn bdpt_camera_sample_wi(cam: usize, film: usize, time: f64, ref_p: rec.Vec3f, u: rec.Vec2f, out_sample: usize) -> i32 {
-    let pr_a: usize = mem.stack(layout.VEC2F_SIZE, 8)
-    if cam == 0 {
+    if cam == 0 || film == 0 {
         return 0
     }
-    var visit_k_lens_disk: bool = false
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let f1 = animated.transform_at(cam, time, frame)
-    let m_p: usize = f1 + layout.TRANSFORM_MATRIX
-    let mi_p: usize = f1 + layout.TRANSFORM_INVERSE
-    let kind: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-    let lr: f64 = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-    let has_l: bool = lr > 0.0
-    var we_f: f64 = 0.0
-    var wi_f: rec.Vec3f = rec.zero_vec3f()
-    var pdf_f: f64 = 0.0
-    var plw_f: rec.Vec3f = rec.zero_vec3f()
-    var nl_f: rec.Vec3f = rec.zero_vec3f()
-    match kind {
-        0 => {
-            visit_k_lens_disk = true
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let frame = animated.transform_at(cam, time, scratch)
+    let kind = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
+    let radius = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
+    let parallel = kind == 1 && radius <= 0.0
+    var local = rec.zero_vec3f()
+    var n = linalg_shims.mat4_apply_vec(frame, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    if parallel {
+        let p = linalg_shims.mat4_apply_inverse_point(frame + layout.TRANSFORM_INVERSE, ref_p)
+        if !(p.z > 0.0) {
+            return 0
         }
-        1 => {
-            if has_l {
-                visit_k_lens_disk = true
-            } else {
-                let ref_c: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, ref_p)
-                let rcx: f64 = ref_c.x
-                let rcy: f64 = ref_c.y
-                if !(ref_c.z > 1e-6) {
-                    return 0
-                }
-                let plc_o: rec.Vec3f = linalg_shims.vec3_make(rcx, rcy, 0.0)
-                let plw_o: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, plc_o)
-                let zv_o: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-                let nl_o0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zv_o)
-                let nl_o: rec.Vec3f = linalg_shims.vec3_normalize(nl_o0)
-                let dv_o: rec.Vec3f = linalg_shims.vec3_sub(plw_o, ref_p)
-                let d2_o: f64 = linalg_shims.vec3_len_sq(dv_o)
-                if !(d2_o > 0.0) {
-                    return 0
-                }
-                let wi_o: rec.Vec3f = linalg_shims.vec3_normalize(dv_o)
-                let nwi_o: rec.Vec3f = linalg_shims.vec3_neg(wi_o)
-                let we_o: f64 = bdpt_camera_we(cam, film, time, plw_o, nwi_o, pr_a)
-                if !(we_o > 0.0) {
-                    return 0
-                }
-                we_f = we_o
-                wi_f = wi_o
-                pdf_f = 1.0
-                plw_f = plw_o
-                nl_f = nl_o
-            }
+        local = linalg_shims.vec3_make(p.x, p.y, 0.0)
+        n = linalg_shims.vec3_normalize(n)
+    } else if kind >= 3 {
+        return realistic_cam.camera_sample_wi(cam, frame, film_camera.film_sample_bounds(film), ref_p, u, out_sample)
+    } else if kind != 2 {
+        let disk = sampling.sample_uniform_disk_concentric(u)
+        local = linalg_shims.vec3_make(disk.x * radius, disk.y * radius, 0.0)
+        if kind == 1 {
+            let inverted = mem.load_f64(cam + layout.PBRT_CAMERA_FOCAL_DISTANCE) < 0.0
+            n = linalg_shims.vec3_normalize(if inverted { linalg_shims.vec3_neg(n) } else { n })
         }
-        2 => {
-            let plw_s: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, rec.zero_vec3f())
-            let dv_s: rec.Vec3f = linalg_shims.vec3_sub(plw_s, ref_p)
-            let d2_s: f64 = linalg_shims.vec3_len_sq(dv_s)
-            if !(d2_s > 0.0) {
-                return 0
-            }
-            let wi_s: rec.Vec3f = linalg_shims.vec3_normalize(dv_s)
-            let nwi_s: rec.Vec3f = linalg_shims.vec3_neg(wi_s)
-            let we_s: f64 = bdpt_camera_we(cam, film, time, plw_s, nwi_s, pr_a)
-            if !(we_s > 0.0) {
-                return 0
-            }
-            we_f = we_s
-            wi_f = wi_s
-            pdf_f = d2_s
-            plw_f = plw_s
-            nl_f = nwi_s
+    }
+    let lens = linalg_shims.mat4_apply_point(frame, local)
+    var wi = linalg_shims.vec3_neg(n)
+    var pdf: f64 = 1.0
+    if !parallel {
+        let delta = linalg_shims.vec3_sub(lens, ref_p)
+        let d2 = linalg_shims.vec3_len_sq(delta)
+        if !(d2 > 0.0 && d2 - d2 == 0.0) {
+            return 0
         }
-        _ => {
+        let d = ffi.sqrt_f64(d2)
+        wi = linalg_shims.vec3_make(delta.x / d, delta.y / d, delta.z / d)
+        if kind == 2 {
+            n = linalg_shims.vec3_neg(wi)
+            pdf = d2
+        } else if kind == 0 {
+            let cosine = linalg_shims.abs_dot_normal(wi, n)
+            pdf = d * d / (cosine * camera_lens_area(radius))
+        } else {
+            let cosine = -linalg_shims.vec3_dot(wi, n)
+            pdf = d2 / (cosine * 3.141592653589793 as f64 * (radius * radius))
+        }
+        if !(pdf > 0.0 && pdf - pdf == 0.0) {
             return 0
         }
     }
-    if visit_k_lens_disk {
-        let dsk: rec.Vec2f = sampling.sample_uniform_disk_concentric(u)
-        let lr_eff: f64 = if has_l { lr } else { 0.0 }
-        let lx: f64 = dsk.x * lr_eff
-        let pl_c: rec.Vec3f = linalg_shims.vec3_make(lx, dsk.y * lr_eff, 0.0)
-        let pl_w: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, pl_c)
-        let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-        let nl: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-        let dv: rec.Vec3f = linalg_shims.vec3_sub(pl_w, ref_p)
-        let d2: f64 = linalg_shims.vec3_len_sq(dv)
-        if !(d2 > 0.0) {
-            return 0
-        }
-        let wi: rec.Vec3f = linalg_shims.vec3_normalize(dv)
-        let ac: f64 = linalg_shims.abs_dot_normal(nl, wi)
-        if !(ac > 0.0) {
-            return 0
-        }
-        let lens_area: f64 = if has_l { 3.141592653589793 * (lr * lr) } else { 1.0 }
-        let pdf: f64 = d2 / (ac * lens_area)
-        let nwi: rec.Vec3f = linalg_shims.vec3_neg(wi)
-        let we: f64 = bdpt_camera_we(cam, film, time, pl_w, nwi, pr_a)
-        if !(we > 0.0) {
-            return 0
-        }
-        we_f = we
-        wi_f = wi
-        pdf_f = pdf
-        plw_f = pl_w
-        nl_f = nl
+    let v = camera_eval(cam, film, time, lens, linalg_shims.vec3_neg(wi), u.x)
+    if !(v.weight > 0.0) {
+        return 0
     }
-    let pr: rec.Vec2f = codec.read_vec2f(pr_a)
-    mem.store_f64(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT, we_f)
-    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WI, wi_f)
-    mem.store_f64(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_PDF, pdf_f)
-    codec.write_vec2f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_RASTER, pr)
-    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS, plw_f)
-    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS_NORMAL, nl_f)
+    mem.store_f64(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT, v.weight)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WI, wi)
+    mem.store_f64(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_PDF, pdf)
+    codec.write_vec2f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_RASTER, v.raster)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS, lens)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS_NORMAL, n)
+    mem.store_f64(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_DIRECTION_PDF, v.direction_pdf)
     return 1
 }
 
@@ -1201,7 +1009,16 @@ fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f, t
     return sum
 }
 
-fn vertex_convert_density(cur: usize, pdf: f64, next: usize) -> f64 {
+fn camera_area(cam: usize) -> f64 {
+    if mem.load_i32(cam + layout.PBRT_CAMERA_KIND) != 1 || mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS) > 0.0 {
+        return 0.0
+    }
+    let dx = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_X1) - mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_X0)
+    let dy = mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_Y1) - mem.load_f64(cam + layout.PBRT_CAMERA_SCREEN_Y0)
+    return ffi.fabs_f64(dx * dy)
+}
+
+pub fn vertex_convert_density(cur: usize, pdf: f64, next: usize) -> f64 {
     let n_inf: i32 = mem.load_i32(next + layout.BDPT_VERTEX_IS_INFINITE)
     if n_inf != 0 {
         return pdf
@@ -1217,18 +1034,20 @@ fn vertex_convert_density(cur: usize, pdf: f64, next: usize) -> f64 {
     }
     let inv_d2: f64 = 1.0 / d2
     let nos: i32 = mem.load_i32(nos_p)
-    var pdf_f: f64 = 0.0
-    if nos == 0 {
-        pdf_f = pdf
-        return pdf_f * inv_d2
+    var projected = pdf
+    if nos != 0 {
+        let wn = linalg_shims.vec3_scale(w, ffi.sqrt_f64(inv_d2))
+        let n = codec.read_vec3f(nng_p)
+        projected = projected * linalg_shims.abs_dot_normal(n, wn)
     }
-    let inv_d: f64 = ffi.sqrt_f64(inv_d2)
-    let wn: rec.Vec3f = linalg_shims.vec3_scale(w, inv_d)
-    let nng: rec.Vec3f = codec.read_vec3f(nng_p)
-    let ac: f64 = linalg_shims.abs_dot_normal(nng, wn)
-    let pdf_c: f64 = pdf * ac
-    pdf_f = pdf_c
-    return pdf_f * inv_d2
+    // Parallel camera endpoints do not have inverse-square falloff.
+    if mem.load_i32(cur + layout.BDPT_VERTEX_KIND) == 0 {
+        let area = mem.load_f64(cur + layout.BDPT_VERTEX_ORTHO_AREA)
+        if area > 0.0 {
+            return projected / area
+        }
+    }
+    return projected * inv_d2
 }
 
 fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F64x4) -> bool {
@@ -1555,26 +1374,7 @@ fn vertex_pdf(sc: usize, cur: usize, prev: usize, next: usize, lams: rec.F64x4) 
     if t == 0 {
         let cam: usize = sc + layout.PBRT_SCENE_CAMERA
         bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, mem.load_f64(cur + layout.BDPT_VERTEX_TIME), cp, wn, cam_pp, cam_pd)
-        let ck: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-        let clr: f64 = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-        let is_op0: bool = ck == 1
-        if !(is_op0 && !(clr > 0.0)) {
-            let cpd: f64 = mem.load_f64(cam_pd)
-            let rc: f64 = vertex_convert_density(cur, cpd, next)
-            return rc
-        }
-        let n_inf_c: i32 = mem.load_i32(next + layout.BDPT_VERTEX_IS_INFINITE)
-        if n_inf_c != 0 {
-            return 0.0
-        }
-        let cpp: f64 = mem.load_f64(cam_pp)
-        let nos_c: i32 = mem.load_i32(next + layout.BDPT_VERTEX_ON_SURFACE)
-        if nos_c == 0 {
-            return cpp
-        }
-        let nng_c: rec.Vec3f = codec.read_vec3f(next + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
-        let ac_oc: f64 = linalg_shims.abs_dot_normal(nng_c, wn)
-        return cpp * ac_oc
+        return vertex_convert_density(cur, mem.load_f64(cam_pd), next)
     }
     if prev == 0 {
         return 0.0
@@ -2074,7 +1874,7 @@ pub fn bdpt_camera_diffs(sc: usize, ray: rec.Ray, pf: rec.Vec2f, lens: rec.Vec2f
     return storage_value
 }
 
-fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
+fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
     let pdf_pos: usize = mem.stack(8, 8)
     let pdf_dir: usize = mem.stack(8, 8)
     if max_verts <= 0 {
@@ -2095,17 +1895,12 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_c
     mem.store_i32(path + layout.BDPT_VERTEX_MATERIAL_ID, -1)
     mem.store_i32(path + layout.BDPT_VERTEX_LIGHT_ID, -1)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
-    bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, ray.time, ro, rd, pdf_pos, pdf_dir)
-    let ppos: f64 = mem.load_f64(pdf_pos)
-    let pdir: f64 = mem.load_f64(pdf_dir)
-    let ck: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-    let clr: f64 = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-    let is_op0: bool = ck == 1
-    let is_op: bool = is_op0 && !(clr > 0.0)
-    // A perspective endpoint is never a delta vertex. A reverse ray
-    // outside its projection still has a zero density in MIS.
-    let oob_std: bool = ck != 0 && !(pdir > 0.0)
-    mem.store_i32(path + layout.BDPT_VERTEX_DELTA, (if is_op { !(ppos > 0.0) } else { oob_std }) as i32)
+    mem.store_f64(path + layout.BDPT_VERTEX_ORTHO_AREA, camera_area(cam))
+    var pdir = cached
+    if cached == 0.0 {
+        bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, ray.time, ro, rd, pdf_pos, pdf_dir)
+        pdir = mem.load_f64(pdf_dir)
+    }
     var n: i32 = 0
     if use_direct {
         let nd: i32 = bdpt_random_walk_direct(sc, lams, ro, rd, samp_ctx, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff)
@@ -2114,33 +1909,21 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_c
         let ng: i32 = bdpt_random_walk_generic(sc, lams, ro, rd, samp_ctx, fn_1d, fn_2d, one4, pdir, max_verts, 0, path, cam_md, diff_scale, ray_diff)
         n = ng
     }
-    if !(is_op && (n > 1)) {
-        return n
-    }
-    let c1: usize = path + layout.BDPT_VERTEX_SIZE
-    let c1_pf: usize = c1 + layout.BDPT_VERTEX_PDF_FORWARD
-    let c1_ng_p: usize = c1 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL
-    let c1_os: i32 = mem.load_i32(c1 + layout.BDPT_VERTEX_ON_SURFACE)
-    var pf_op_f: f64 = 0.0
-    if c1_os != 0 {
-        let c1_ng: rec.Vec3f = codec.read_vec3f(c1_ng_p)
-        let ac_op: f64 = linalg_shims.abs_dot_normal(rd, c1_ng)
-        let pf_op: f64 = ppos * ac_op
-        pf_op_f = pf_op
-    } else {
-        pf_op_f = ppos
-    }
-    mem.store_f64(c1_pf, pf_op_f)
     return n
 }
 
-fn bdpt_gen_camera_subpath_direct(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
-    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale, ray_diff)
+fn bdpt_gen_camera_subpath_direct(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
+    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale, ray_diff, cached)
+    return r
+}
+
+pub fn bdpt_gen_camera_subpath_cached(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64) -> i32 {
+    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale, ray_diff, cached)
     return r
 }
 
 pub fn bdpt_gen_camera_subpath(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> i32 {
-    let r: i32 = bdpt_gen_camera_subpath_core(sc, ray, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale, ray_diff)
+    let r: i32 = bdpt_gen_camera_subpath_cached(sc, ray, lams, samp_ctx, fn_1d, fn_2d, max_verts, path, cam_md, diff_scale, ray_diff, 0.0)
     return r
 }
 
@@ -2269,7 +2052,7 @@ fn remap0(f: f64) -> f64 {
     return if (f < 0.0 || f > 0.0) { f } else { 1.0 }
 }
 
-fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F64x4, splat_sc: f64, inv_splat_sc: f64) -> f64 {
+fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F64x4, splat_sc: f64, camera_pdf: f64) -> f64 {
     if (s + t) == 2 {
         return 1.0
     }
@@ -2347,7 +2130,7 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
     if has_qs {
         let qs_prp: usize = qs + layout.BDPT_VERTEX_PDF_REVERSE
         let bak_qs_pr: f64 = mem.load_f64(qs_prp)
-        let np_qs = vertex_pdf(sc, pt, ptm, qs, lams)
+        let np_qs = if is_t1 { vertex_convert_density(pt, camera_pdf, qs) } else { vertex_pdf(sc, pt, ptm, qs, lams) }
         mem.store_f64(qs_prp, np_qs)
         saved_qs_pr = bak_qs_pr
     } else {
@@ -2386,8 +2169,8 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
         let cvm_d: i32 = mem.load_i32(cvm_dp)
         let r_num: f64 = remap0(cv_pr)
         let r_den: f64 = remap0(cv_pf)
-        let ri_c1: f64 = ri_c * (r_num / r_den)
-        let ri_c2: f64 = ri_c1 * (if ci == 1 { inv_splat_sc } else { 1.0 })
+        let ri_c1 = ri_c * (r_num / r_den)
+        let ri_c2 = if ci == 1 { ri_c1 / splat_sc } else { ri_c1 }
         let nd0: bool = cv_d == 0
         let both_nd: bool = nd0 && (cvm_d == 0)
         let sum_c1: f64 = if both_nd { sum_c + ri_c2 } else { sum_c }
@@ -2447,7 +2230,8 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
     return w_fin
 }
 
-fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp_ctx: usize, fn_1d: usize, fn_2d: usize, out_praster: usize, out_has_praster: usize, has_iface: i32, splat_sc: f64, inv_splat_sc: f64) -> rec.F64x4 {
+fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp_ctx: usize, fn_1d: usize, fn_2d: usize, out_praster: usize, out_has_praster: usize, has_iface: i32, splat_sc: f64, out_mis: usize) -> rec.F64x4 {
+    var camera_pdf: f64 = 0.0
     let sampled: usize = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
     let cs: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
     let p_l_a: usize = mem.stack(8, 8)
@@ -2512,8 +2296,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
             mem.fill(sampled, 0, layout.BDPT_VERTEX_SIZE as i64 as usize)
             codec.write_vec2f(out_praster, cs_pr)
             mem.store_i32(out_has_praster, 1)
-            let ck_t1: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
-            let cam_ons: i32 = if ck_t1 == 2 { 0 } else { 1 }
+            camera_pdf = mem.load_f64(cs + layout.BDPT_CAMERA_WI_SAMPLE_DIRECTION_PDF)
+            mem.store_f64(sampled + layout.BDPT_VERTEX_ORTHO_AREA, camera_area(cam))
             let c_beta: rec.F64x4 = splat4(cs_Wi / cs_pdf)
             mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 0)
             mem.store_f64(sampled + layout.BDPT_VERTEX_TIME, mem.load_f64(qs_1 + layout.BDPT_VERTEX_TIME))
@@ -2523,7 +2307,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
             codec.write_vec3f(sampled + layout.BDPT_VERTEX_SHADING_NORMAL, cs_nl)
             mem.store_i32(sampled + layout.BDPT_VERTEX_MATERIAL_ID, -1)
             mem.store_i32(sampled + layout.BDPT_VERTEX_LIGHT_ID, -1)
-            mem.store_i32(sampled + layout.BDPT_VERTEX_ON_SURFACE, cam_ons)
+            mem.store_i32(sampled + layout.BDPT_VERTEX_ON_SURFACE, 1)
             let qs1_b: rec.F64x4 = codec.read_f64x4(qs_1 + layout.BDPT_VERTEX_BETA)
             let qs1_f: rec.F64x4 = vertex_f(sc, qs_1, sampled, lams, 1)
             let lt1_1: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(qs1_b, qs1_f), c_beta)
@@ -2687,19 +2471,22 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
     if r_blk != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let mw: f64 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, splat_sc, inv_splat_sc)
+    let mw: f64 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, splat_sc, camera_pdf)
+    if out_mis != 0 {
+        mem.store_f64(out_mis, mw)
+    }
     let vmw: rec.F64x4 = splat4(mw)
     return vec.fmul_f64x4(L_raw, vmw)
 }
 
-fn bdpt_connect_direct(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp: usize, out_praster: usize, out_has_praster: usize, has_iface: i32, splat_sc: f64, inv_splat_sc: f64) -> rec.F64x4 {
-    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), out_praster, out_has_praster, has_iface, splat_sc, inv_splat_sc)
+fn bdpt_connect_direct(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp: usize, out_praster: usize, out_has_praster: usize, has_iface: i32, splat_sc: f64, out_mis: usize) -> rec.F64x4 {
+    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), out_praster, out_has_praster, has_iface, splat_sc, out_mis)
     return r
 }
 
 pub fn bdpt_connect_ex(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp_ctx: usize, fn_1d: usize, fn_2d: usize, out_praster: usize, out_has_praster: usize, has_iface: i32) -> rec.F64x4 {
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc)
-    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp_ctx, fn_1d, fn_2d, out_praster, out_has_praster, has_iface, ss.a, ss.b)
+    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 8)
+    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp_ctx, fn_1d, fn_2d, out_praster, out_has_praster, has_iface, ss.a, 0)
     return r
 }
 
@@ -2741,61 +2528,158 @@ pub fn bdpt_paths(local: usize, depth: i32) -> rec.AddrAddrAddrResult {
     return rec.zero_addr_addr_addr_result()
 }
 
-fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize, has_iface: i32, splat_sc: f64, inv_splat_sc: f64, cam_verts: usize, light_verts: usize, cam_md: usize, diff_scale: f64, ray_diff: usize) -> rec.F64x4 {
-    let pr_new: usize = mem.stack(layout.VEC2F_SIZE, 8)
-    let has_pr: usize = mem.stack(4, 4)
-    let lams: rec.F64x4 = swl.lambda
-    let md_raw: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
-    let max_depth: i32 = if md_raw < 0 { 0 } else { md_raw }
-    let max_cam: i32 = max_depth + 2
-    let max_light: i32 = max_depth + 1
-    let n_cam: i32 = bdpt_gen_camera_subpath_direct(sc, ray, lams, samp, max_cam, cam_verts, cam_md, diff_scale, ray_diff)
-    let n_light: i32 = bdpt_gen_light_subpath_direct(sc, power_ls, ray.time, lams, samp, max_light, light_verts, cam_md, diff_scale)
-    let film: usize = sc + layout.PBRT_SCENE_FILM
-    var t: i32 = 1
-    var L_tot: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    while !(t > n_cam) {
+// Strategy films share the main film's crop, response, filter, color space
+// and output precision. Each owns only its RGB accumulation buffers.
+pub fn strategy_index(s: i32, t: i32) -> usize {
+    let depth = s + t - 2
+    return (s + depth * (5 + depth) / 2) as usize
+}
+
+pub fn strategy_films(sc: usize) -> usize {
+    let flags = mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT)
+    let max_depth = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
+    if (flags & 3) == 0 || max_depth < 0 || max_depth > 5 {
+        return 0
+    }
+    let slots = (1 + max_depth) * (6 + max_depth) / 2
+    let films = ffi.lml_alloc_zero(slots as i64 * layout.PBRT_FILM_SIZE as i64)
+    if films == 0 {
+        return 0
+    }
+    let source = sc + layout.PBRT_SCENE_FILM
+    let width = mem.load_i32(source + layout.PBRT_FILM_WIDTH)
+    let height = mem.load_i32(source + layout.PBRT_FILM_HEIGHT)
+    let output_flags = mem.load_i32(source + layout.PBRT_FILM_FLAGS) & -2056
+    var depth: i32 = 0
+    while depth <= max_depth {
         var s: i32 = 0
-        var L_s: rec.F64x4 = L_tot
-        var L_after_s: rec.F64x4 = rec.zero_f64x4()
-        loop {
-            if s > n_light {
-                L_after_s = L_s
-                break
-            }
-            let depth: i32 = (s + t) - 2
-            let s_eq1: bool = s == 1
-            let both1: bool = s_eq1 && (t == 1)
-            var L_s_next: rec.F64x4 = rec.zero_f64x4()
-            if both1 || (depth as u32 > max_depth as u32) {
-                L_s_next = L_s
-            } else {
-                let Lp: rec.F64x4 = bdpt_connect_direct(sc, power_ls, lams, light_verts, cam_verts, s, t, samp, pr_new, has_pr, has_iface, splat_sc, inv_splat_sc)
-                if t == 1 {
-                    let lp_blk: i32 = spectrum.spec_is_black(Lp)
-                    let hpr: i32 = mem.load_i32(has_pr)
-                    let sp_ok0: bool = lp_blk == 0
-                    if sp_ok0 && (hpr != 0) {
-                        let pr: rec.Vec2f = codec.read_vec2f(pr_new)
-                        film_camera.film_add_splat_f(film, pr, Lp, swl)
-                        L_s_next = L_s
-                    } else {
-                        L_s_next = L_s
+        while s <= depth + 1 {
+            let t = depth + 2 - s
+            if s != 1 || t != 1 {
+                let film = films + strategy_index(s, t) * layout.PBRT_FILM_SIZE
+                let pixels = ffi.lml_alloc_zero_with_hugepage_hint((width as i64 * height as i64) << 5)
+                if pixels != 0 {
+                    mem.copy(film, source, layout.PBRT_FILM_SIZE)
+                    mem.store_i32(film + layout.PBRT_FILM_FLAGS, output_flags)
+                    mem.store_usize(film + layout.PBRT_FILM_PIXELS, pixels)
+                    mem.store_usize(film + layout.PBRT_FILM_SPLATS, 0)
+                    mem.store_usize(film + layout.PBRT_FILM_AUX, 0)
+                    if t == 1 {
+                        film_camera.film_alloc_splats(film)
                     }
-                } else {
-                    let L_acc: rec.F64x4 = vec.fadd_f64x4(L_s, Lp)
-                    L_s_next = L_acc
                 }
             }
-            let s1: i32 = s + 1
-            s = s1
-            L_s = L_s_next
+            s = s + 1
         }
-        let t1: i32 = t + 1
-        t = t1
-        L_tot = L_after_s
+        depth = depth + 1
     }
-    return L_tot
+    return films
+}
+
+pub fn finish_strategies(sc: usize, films: usize, scale: f64, write: bool) {
+    if films == 0 {
+        return
+    }
+    let temp = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let name = mem.stack(32, 8)
+    mem.copy(name, mem.literal("bdpt_d00_s00_t00.exr"), 21)
+    mem.copy(temp, sc, layout.PBRT_SCENE_SIZE)
+    let max_depth = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
+    var depth: i32 = 0
+    while depth <= max_depth {
+        var s: i32 = 0
+        while s <= depth + 1 {
+            let t = depth + 2 - s
+            let film = films + strategy_index(s, t) * layout.PBRT_FILM_SIZE
+            if mem.load_usize(film + layout.PBRT_FILM_PIXELS) != 0 {
+                if write {
+                    // Diagnostic depth is capped at five, so every index fits a digit.
+                    mem.store_u8(name + 7, (48 + depth) as u8)
+                    mem.store_u8(name + 11, (48 + s) as u8)
+                    mem.store_u8(name + 15, (48 + t) as u8)
+                    mem.copy(temp + layout.PBRT_SCENE_FILM, film, layout.PBRT_FILM_SIZE)
+                    if scene.scene_write_film(temp, name, scale) == 0 {
+                        args_log.warn(mem.literal("Could not write BDPT strategy image."))
+                    }
+                }
+                film_camera.film_free(film)
+            }
+            s = s + 1
+        }
+        depth = depth + 1
+    }
+    ffi.lml_free(films)
+}
+
+fn finite_spectrum(v: rec.F64x4) -> bool {
+    return v.x - v.x == 0.0 && v.y - v.y == 0.0 && v.z - v.z == 0.0 && v.w - v.w == 0.0
+}
+
+fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize, has_iface: i32, splat_sc: f64, cam_verts: usize, light_verts: usize, cam_md: usize, diff_scale: f64, ray_diff: usize, cached: f64, camera_weight: f64, strategies: usize, px: i32, py: i32, filter_weight: f64) -> rec.F64x4 {
+    let pr_new = mem.stack(layout.VEC2F_SIZE, 8)
+    let has_pr = mem.stack(4, 4)
+    let mis = mem.stack(8, 8)
+    let lams = swl.lambda
+    let md = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
+    let max_depth = if md < 0 { 0 } else { md }
+    let max_cam = max_depth + 2
+    let max_light = max_depth + 1
+    var n_cam: i32 = 1
+    if camera_weight > 0.0 {
+        n_cam = bdpt_gen_camera_subpath_direct(sc, ray, lams, samp, max_cam, cam_verts, cam_md, diff_scale, ray_diff, cached)
+    } else {
+        // A vignetted primary ray does not preclude a sampled t=1 connection.
+        mem.fill(cam_verts, 0, layout.BDPT_VERTEX_SIZE)
+        mem.store_f64(cam_verts + layout.BDPT_VERTEX_TIME, ray.time)
+    }
+    let emitted = bdpt_gen_light_subpath_direct(sc, power_ls, ray.time, lams, samp, max_light, light_verts, cam_md, diff_scale)
+    // Direct illumination samples its own light even if emission failed.
+    let n_light = if emitted < 1 { 1 } else { emitted }
+    let film = sc + layout.PBRT_SCENE_FILM
+    let weights = (mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT) & 2) != 0
+    let last_cam = if strategies != 0 { max_cam } else { n_cam }
+    var total = rec.zero_f64x4()
+    var t: i32 = 1
+    while t <= last_cam {
+        let last_light = if strategies != 0 && t > 1 { max_cam - t } else { n_light }
+        var s: i32 = 0
+        while s <= last_light {
+            let depth = s + t - 2
+            if depth >= 0 && depth <= max_depth && (s != 1 || t != 1) {
+                mem.store_i32(has_pr, 0)
+                mem.store_f64(mis, 0.0)
+                var path = rec.zero_f64x4()
+                if t <= n_cam && s <= n_light {
+                    path = bdpt_connect_direct(sc, power_ls, lams, light_verts, cam_verts, s, t, samp, pr_new, has_pr, has_iface, splat_sc, mis)
+                }
+                let splat = t == 1 && mem.load_i32(has_pr) != 0 && spectrum.spec_is_black(path) == 0 && finite_spectrum(path)
+                if strategies != 0 {
+                    let output = strategies + strategy_index(s, t) * layout.PBRT_FILM_SIZE
+                    if mem.load_usize(output + layout.PBRT_FILM_PIXELS) != 0 {
+                        let mw = mem.load_f64(mis)
+                        let value = if weights || mw == 0.0 { path } else { vec.fdiv_f64x4(path, splat4(mw)) }
+                        if t == 1 {
+                            if splat && finite_spectrum(value) {
+                                film_camera.film_add_splat_f(output, codec.read_vec2f(pr_new), value, swl)
+                            }
+                        } else {
+                            // Include zero-valued samples in the filter denominator.
+                            film_camera.film_add_sample(output, px, py, vec.fmul_f64x4(value, splat4(camera_weight)), swl, filter_weight)
+                        }
+                    }
+                }
+                if t != 1 {
+                    total = vec.fadd_f64x4(total, path)
+                } else if splat {
+                    film_camera.film_add_splat_f(film, codec.read_vec2f(pr_new), path, swl)
+                }
+            }
+            s = s + 1
+        }
+        t = t + 1
+    }
+    let scaled = vec.fmul_f64x4(total, splat4(camera_weight))
+    return if finite_spectrum(scaled) { scaled } else { rec.zero_f64x4() }
 }
 
 fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> rec.F64x4 {
@@ -2809,8 +2693,8 @@ fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let paths: rec.AddrAddrAddrResult = bdpt_paths(local_paths, max_depth)
     let hi: i32 = scene_has_interface(sc)
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc)
-    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, hi, ss.a, ss.b, paths.a, paths.b, min_diffs, ds, 0)
+    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, false)
+    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, hi, ss.a, paths.a, paths.b, min_diffs, ds, 0, 0.0, 1.0, 0, 0, 0, 1.0)
     ffi.lml_free(paths.c)
     return r
 }
@@ -2819,6 +2703,7 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
     let rd_storage: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
     let local_paths: usize = mem.stack(49152, 32)
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    let cached = mem.stack(8, 8)
     let w_cam_a: usize = mem.stack(8, 8)
     let cmd_p: usize = vctx + layout.BDPT_RENDER_CTX_CAMERA_DIFFERENTIALS
     let sc: usize = mem.load_usize(vctx + layout.BDPT_RENDER_CTX_SCENE)
@@ -2830,7 +2715,7 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
     let power_ls: usize = mem.load_usize(vctx + layout.BDPT_RENDER_CTX_POWER_SAMPLER)
     let has_iface: i32 = mem.load_i32(vctx + layout.BDPT_RENDER_CTX_HAS_INTERFACE)
     let splat_sc: f64 = mem.load_f64(vctx + layout.BDPT_RENDER_CTX_SPLAT_SCALE)
-    let inv_splat_sc: f64 = mem.load_f64(vctx + layout.BDPT_RENDER_CTX_INVERSE_SPLAT_SCALE)
+    let strategies = mem.load_usize(vctx + layout.BDPT_RENDER_CTX_STRATEGIES)
     let diff_scale: f64 = mem.load_f64(vctx + layout.BDPT_RENDER_CTX_DIFFERENTIAL_SCALE)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
     let film: usize = sc + layout.PBRT_SCENE_FILM
@@ -2874,18 +2759,14 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
                 let p_film: rec.Vec2f = vec.with_vec2f_1(p_film0, fy)
                 let u_time: f64 = cs_sample.time
                 let u_lens: rec.Vec2f = cs_sample.lens
-                let ray: rec.Ray = film_camera.camera_generate_ray_weighted(cam, p_film, u_lens, u_time, w_cam_a)
-                let w_cam: f64 = mem.load_f64(w_cam_a)
-                var L: rec.F64x4 = rec.zero_f64x4()
+                let ray = film_camera.camera_generate_ray_pdf(cam, p_film, u_lens, u_time, w_cam_a, cached)
+                let w_cam = mem.load_f64(w_cam_a)
+                var ray_diff: usize = 0
                 if w_cam > 0.0 {
-                    let ray_diff: usize = bdpt_camera_diffs(sc, ray, p_film, u_lens, u_time, diff_scale, rd_storage)
-                    let L0: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, has_iface, splat_sc, inv_splat_sc, cam_verts, light_verts, cmd_p, diff_scale, ray_diff)
-                    let vw_cam: rec.F64x4 = splat4(w_cam)
-                    let L_scaled: rec.F64x4 = vec.fmul_f64x4(L0, vw_cam)
-                    L = L_scaled
-                } else {
-                    L = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+                    ray_diff = bdpt_camera_diffs(sc, ray, p_film, u_lens, u_time, diff_scale, rd_storage)
                 }
+                let L = bdpt_li_ex(sc, power_ls, ray, swl, samp, has_iface, splat_sc, cam_verts, light_verts, cmd_p, diff_scale,
+                                   ray_diff, mem.load_f64(cached), w_cam, strategies, px, py, fw)
                 film_aux.spectral_sample(film, px, py, L, swl, fw)
                 let acc_next: rec.F64x4 = film_camera.film_accum_sample(acc_rgbw, sensor_lut, L, swl, fw, ir, mc)
                 let s1: i32 = s + 1
@@ -2942,7 +2823,9 @@ pub fn render_bdpt_film(sc: usize) -> f64 {
     mem.fill(power_ls, 0, layout.PBRT_LIGHT_SAMPLER_SIZE as i64 as usize)
     light_setup.light_sampler_init(power_ls, 1, lights_2, n_lights, meshes)
     let has_iface: i32 = scene_has_interface(sc)
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc)
+    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, false)
+    let strategies = strategy_films(sc)
+    mem.store_usize(ctx + layout.BDPT_RENDER_CTX_STRATEGIES, strategies)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_SCENE, sc)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_POWER_SAMPLER, power_ls)
     mem.store_i32(ctx + layout.BDPT_RENDER_CTX_HAS_INTERFACE, has_iface)
@@ -2962,7 +2845,9 @@ pub fn render_bdpt_film(sc: usize) -> f64 {
     let t1: i64 = ffi.lml_time_monotonic_ns()
     light_setup.light_sampler_free(power_ls)
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
-    film_scale_splats(film, 1.0 / (if spp > 0 { spp } else { 1 }) as f64)
+    let scale = 1.0 as f64 / (if spp > 0 { spp } else { 1 }) as f64
+    film_scale_splats(film, scale)
+    finish_strategies(sc, strategies, scale, true)
     let sec: f64 = (t1 - t0) as f64 / 1000000000.0
     image.exr_set_default_render_time_sec(sec)
     return sec

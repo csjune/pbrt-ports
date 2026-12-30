@@ -19,7 +19,7 @@ declare i32 @lml_parallel_num_threads()
 declare void @lml_thread_yield()
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
-declare float @lml_logf(float) nounwind memory(none)
+declare float @pbrt_cpu_logf(float) nounwind memory(none)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
 ; lml-ext/img
@@ -1263,7 +1263,7 @@ entry:
   %size = call float @llvm.maxnum.f32(float %x, float %y)
   %span = fmul float %size, 2.0
   %width = call float @llvm.maxnum.f32(float %span, float f0x322BCC77)
-  %ln = call float @lml_logf(float %width)
+  %ln = call float @pbrt_cpu_logf(float %width)
   %last = sub i32 %nl, 1
   %lastf = sitofp i32 %last to float
   %lod.mul = fmul float %ln, f0x3FB8AA3B
@@ -1444,7 +1444,7 @@ define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none
 ; roughness, opacity, bump heights and vertex displacement.
 declare i32 @lml_img_remap_coords(i32, i32, i32, i32, i32, ptr, ptr) nounwind
 declare i32 @lml_img_validate(ptr) nounwind memory(argmem: read)
-declare float @lml_powf(float, float) nounwind memory(none)
+declare float @pbrt_cpu_powf(float, float) nounwind memory(none)
 ; Publish the immutable sRGB table only after computing all 256 values.
 @scalar_srgb = internal global [256 x float] zeroinitializer, align 16
 @scalar_srgb_state = internal global i32 0, align 4
@@ -1474,7 +1474,7 @@ toe:
 power:
   %shift = fadd float %u, f0x3D6147AE
   %t = fdiv float %shift, f0x3F870A3D
-  %v = call float @lml_powf(float %t, float f0x4019999A)
+  %v = call float @pbrt_cpu_powf(float %t, float f0x4019999A)
   br label %write
 write:
   %value = phi float [ %l, %toe ], [ %v, %power ]

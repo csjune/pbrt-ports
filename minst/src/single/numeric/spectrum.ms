@@ -30,56 +30,13 @@ pub fn spec_is_black(s: rec.F32x4) -> i32 {
     return (vec.pack_flagx4(nz) == 0) as i32
 }
 
-// pbrt-v4 util/math.h: the same cubic and binary32 exponent cutoff, not
-// the differently approximated general-purpose lml_expf_approx.
+// FastExp retains the active renderer precision through every scattering event.
 pub fn fast_exp(x: f32) -> f32 {
-    let xp: f32 = x * 1.442695 as f32
-    if !(xp >= -127.0 as f32) {
-        let zero: f32 = if (x != x || x != x) { x } else { 0.0 as f32 }
-        return zero
-    }
-    if xp >= 128.0 as f32 {
-        return mem.f32_from_bits(0x7f800000)
-    }
-    let floor: f32 = ffi.floor_f32(xp)
-    let f: f32 = xp - floor
-    let q2: f32 = ffi.fma_f32(f, 0.07814557 as f32, 0.22617356 as f32)
-    let q1: f32 = ffi.fma_f32(f, q2, 0.6955569 as f32)
-    let p: f32 = ffi.fma_f32(f, q1, 1.0 as f32)
-    let bits: i32 = mem.f32_bits(p) as i32
-    let e: i32 = (bits as u32 >> 23 as u32) as i32 + floor as i32
-    let small: bool = e <= 0
-    let big: bool = e >= 255
-    let exp: i32 = e << 23
-    let hi: f32 = if big { mem.f32_from_bits(0x7f800000) } else { mem.f32_from_bits(((bits & 8388607) | exp) as u32) }
-    let res: f32 = if small { 0.0 as f32 } else { hi }
-    return res
+    return ffi.lml_expf(x)
 }
 
-// SampleT_maj & Blackbody use the same cubic polynomial as scalar FastExp in 4-wide SIMD.
 pub fn fast_exp4(x: rec.F32x4) -> rec.F32x4 {
-    let xp: rec.F32x4 = vec.fmul_f32x4(x, rec.F32x4 { x: 1.442695 as f32, y: 1.442695 as f32, z: 1.442695 as f32, w: 1.442695 as f32 })
-    let under: rec.Flagx4 = vec.ult_f32x4_to_flagx4(xp, rec.F32x4 { x: -127.0 as f32, y: -127.0 as f32, z: -127.0 as f32, w: -127.0 as f32 })
-    let over: rec.Flagx4 = vec.oge_f32x4_to_flagx4(xp, rec.F32x4 { x: 128.0 as f32, y: 128.0 as f32, z: 128.0 as f32, w: 128.0 as f32 })
-    let xp_c0: rec.F32x4 = vec.select_f32x4(under, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, xp)
-    let xp_safe: rec.F32x4 = vec.select_f32x4(over, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, xp_c0)
-    let floor: rec.F32x4 = ffi.floor_v4f32(xp_safe)
-    let f: rec.F32x4 = vec.fsub_f32x4(xp_safe, floor)
-    let q2: rec.F32x4 = ffi.fma_v4f32(f, rec.F32x4 { x: 0.07814557 as f32, y: 0.07814557 as f32, z: 0.07814557 as f32, w: 0.07814557 as f32 }, rec.F32x4 { x: 0.22617356 as f32, y: 0.22617356 as f32, z: 0.22617356 as f32, w: 0.22617356 as f32 })
-    let q1: rec.F32x4 = ffi.fma_v4f32(f, q2, rec.F32x4 { x: 0.6955569 as f32, y: 0.6955569 as f32, z: 0.6955569 as f32, w: 0.6955569 as f32 })
-    let p: rec.F32x4 = ffi.fma_v4f32(f, q1, rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 })
-    let bits: rec.I32x4 = vec.bitcast_f32x4_to_i32x4(p)
-    let e: rec.I32x4 = vec.add_i32x4(vec.lshr_i32x4(bits, rec.I32x4 { x: 23, y: 23, z: 23, w: 23 }), vec.fptosi_f32x4_to_i32x4(floor))
-    let small: rec.Flagx4 = vec.sle_i32x4_to_flagx4(e, rec.I32x4 { x: 0, y: 0, z: 0, w: 0 })
-    let big: rec.Flagx4 = vec.sge_i32x4_to_flagx4(e, rec.I32x4 { x: 255, y: 255, z: 255, w: 255 })
-    let exp: rec.I32x4 = vec.shl_i32x4(e, rec.I32x4 { x: 23, y: 23, z: 23, w: 23 })
-    let mantissa: rec.I32x4 = vec.and_i32x4(bits, rec.I32x4 { x: 8388607, y: 8388607, z: 8388607, w: 8388607 })
-    let hi: rec.F32x4 = vec.select_f32x4(big, rec.F32x4 { x: mem.f32_from_bits(0x7f800000), y: mem.f32_from_bits(0x7f800000), z: mem.f32_from_bits(0x7f800000), w: mem.f32_from_bits(0x7f800000) }, vec.bitcast_i32x4_to_f32x4(vec.or_i32x4(mantissa, exp)))
-    let eval_r: rec.F32x4 = vec.select_f32x4(small, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, hi)
-    let r_over: rec.F32x4 = vec.select_f32x4(over, rec.F32x4 { x: mem.f32_from_bits(0x7f800000), y: mem.f32_from_bits(0x7f800000), z: mem.f32_from_bits(0x7f800000), w: mem.f32_from_bits(0x7f800000) }, eval_r)
-    let low_v: rec.F32x4 = vec.select_f32x4(vec.uno_f32x4_to_flagx4(x, x), x, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let res: rec.F32x4 = vec.select_f32x4(under, low_v, r_over)
-    return res
+    return ffi.lml_exp4f(x)
 }
 
 pub fn blackbody(lambda_nm: f32, T: f32) -> f32 {
@@ -263,85 +220,11 @@ pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f32) -> f32 {
     return res
 }
 
-// FP32 CPU visible sampling. As in the C port, use the fdlibm reductions
-// for log1p and expm1 and the Arm expf cubic (see c/LICENSES). These kernels
-// are bounded by the wavelength range, not replacements for general libm.
-fn visible_log1p(arg: f32) -> f32 {
-    var k: f32 = 0.0
-    var err_value: f32 = 0.0
-    var f: f32 = 0.0
-    if arg < 0.41421357 as f32 {
-        k = 0.0 as f32
-        err_value = 0.0 as f32
-        f = arg
-    } else {
-        let u: f32 = 1.0 as f32 + arg
-        let big: bool = u >= 2.0 as f32
-        let e0: f32 = 1.0 as f32 - (u - arg)
-        let lost: f32 = if big { e0 } else { arg - (u - 1.0 as f32) }
-        let correction: f32 = lost / u
-        let bits: i32 = mem.f32_bits(u) as i32
-        let frac: i32 = bits & 8388607
-        let bias: i32 = if frac as u32 >= 3474679 as u32 { 126 } else { 127 }
-        let kf: f32 = ((bits as u32 >> 23 as u32) as i32 - bias) as f32
-        let red: f32 = mem.f32_from_bits((frac | (bias << 23)) as u32) - 1.0 as f32
-        k = kf
-        err_value = correction
-        f = red
-    }
-    let s: f32 = f / (2.0 as f32 + f)
-    let q: f32 = s * s
-    let h: f32 = (0.5 as f32 * f) * f
-    let p1: f32 = 0.18183573 as f32 + (q * (0.15313838 as f32 + (q * 0.14798199 as f32)))
-    let p4: f32 = 0.4 as f32 + (q * (0.2857143 as f32 + (q * (0.22222199 as f32 + (q * p1)))))
-    let t: f32 = s * (h + (q * (0.6666667 as f32 + (q * p4))))
-    let lo: f32 = k * 9.058001e-6 as f32
-    let high: f32 = k * 0.6931381 as f32
-    return high - ((h - (t + (lo + err_value))) - f)
-}
-
-fn visible_cosh(arg: f32) -> f32 {
-    let x: f32 = ffi.fabs_f32(arg)
-    if x < 0.3465736 as f32 {
-        let half: f32 = x * 0.5 as f32
-        let q: f32 = x * half
-        let p1: f32 = -7.936508e-5 as f32 + (q * (4.0082177e-6 as f32 + (q * -2.0109921e-7 as f32)))
-        let r: f32 = 1.0 as f32 + (q * (-0.033333335 as f32 + (q * (0.0015873016 as f32 + (q * p1)))))
-        let t: f32 = 3.0 as f32 - (r * half)
-        let den: f32 = 6.0 as f32 - (x * t)
-        let m: f32 = x - ((x * (q * ((r - t) / den))) - q)
-        let p: f32 = 1.0 as f32 + m
-        let twice: f32 = p + p
-        return 1.0 as f32 + ((m * m) / twice)
-    }
-    let z: f64 = x as f64 * 46.16624130844683
-    let i: i32 = (z + 0.5) as u32 as i32
-    let rem: f64 = (z - i as u32 as f64) * 0.03125
-    let rr: f64 = rem * rem
-    let a: f64 = ffi.fma_f64(0.05550361559341535, rem, 0.2402284522445722)
-    let b: f64 = ffi.fma_f64(0.6931471806916203, rem, 1.0)
-    let fit: f64 = ffi.fma_f64(a, rr, b)
-    let index: i32 = i & 31
-    let pow2: f64 = (1 << (i as u32 >> 5 as u32) as i32) as u32 as f64
-    let factor: f64 = mem.load_f64(data.visible_exp_scale() + index as usize * 8)
-    let ef: f32 = ((factor * pow2) * fit) as f32
-    let positive: f32 = 0.5 as f32 * ef
-    return positive + (0.5 as f32 / ef)
-}
-
-// v4 SampleVisibleWavelengths. Use the FP32 atanh identity
-// sign(x) * log1p(2a/(1-a))/2, a=abs(x). For a < 1/2 form the
-// correction 2a*a/(1-a) separately so 1+a cannot round away a small x.
+// The sampling constants originate as binary32. Evaluate atanh and cosh
+// directly in the active precision before rounding the wavelength or PDF.
 pub fn sample_visible_wavelength(u: f32) -> f32 {
     let x: f32 = 0.85691065 as f32 - (1.827502 as f32 * u)
-    let a: f32 = ffi.fabs_f32(x)
-    let twice: f32 = a + a
-    let den: f32 = 1.0 as f32 - a
-    let small: bool = a < 0.5 as f32
-    let num: f32 = if small { twice * a } else { twice }
-    let base: f32 = if small { twice } else { 0.0 as f32 }
-    let l: f32 = visible_log1p(base + (num / den))
-    let ath: f32 = ffi.copysign_f32(l * 0.5 as f32, x)
+    let ath = ffi.lml_atanhf(x)
     return 538.0 as f32 - (138.88888 as f32 * ath)
 }
 
@@ -350,7 +233,7 @@ pub fn visible_wavelength_pdf(lambda: f32) -> f32 {
     if lt || (lambda > 830.0 as f32) {
         return 0.0 as f32
     }
-    let ch: f32 = visible_cosh(0.0072 as f32 * (lambda - 538.0 as f32))
+    let ch: f32 = ffi.lml_coshf(0.0072 as f32 * (lambda - 538.0 as f32))
     return 0.003939804 as f32 / (ch * ch)
 }
 

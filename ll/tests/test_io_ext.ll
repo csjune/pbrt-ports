@@ -60,6 +60,8 @@ declare %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr, %struct.Vec3f)
 declare void @pbrt_nanovdb_accessor_init(ptr, ptr)
 declare float @pbrt_nanovdb_accessor_get(ptr, i32, i32, i32)
 declare float @pbrt_nanovdb_get_value(ptr, i32, i32, i32)
+declare float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr, %struct.Vec3f)
+declare float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr, ptr, i32, i32, i32, i32, i32, i32)
 declare float @pbrt_nanovdb_sample_trilinear_index(ptr, %struct.Vec3f)
 declare float @pbrt_nanovdb_sample_trilinear_world(ptr, %struct.Vec3f)
 
@@ -849,6 +851,24 @@ chk_bounds:
   call void @ie_check(i1 %kwti1)
   call void @ie_check(i1 %kwti2)
 
+  ; Probe both cached leaf and tile-edge interpolation. Rounding each
+  ; product separately changes the final bit in both renderer precisions.
+  %pt_leaf = call %struct.Vec3f @pbrt_vec3_make(float f0x3FD013D5, float f0x402FC78B, float f0x407998C2)
+  %val_leaf = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc, %struct.Vec3f %pt_leaf)
+  %want_leaf = fptrunc double f0x4009DB0742AE5D32 to float
+  %same_leaf = fcmp oeq float %val_leaf, %want_leaf
+  call void @ie_check(i1 %same_leaf)
+  %pt_edge = call %struct.Vec3f @pbrt_vec3_make(float f0x40EC10B0, float f0x4000507B, float f0x4048A57D)
+  %val_edge = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc, %struct.Vec3f %pt_edge)
+  %want_edge = fptrunc double f0x4011607B34E3FEB2 to float
+  %same_edge = fcmp oeq float %val_edge, %want_edge
+  call void @ie_check(i1 %same_edge)
+  ; The synthetic leaf has no active voxels, but stores nonzero values.
+  %stored_max = call float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 0, i32 0, i32 0, i32 7, i32 7, i32 7)
+  %max_expected = call float @nvdb_test_leaf_val(i32 7, i32 7, i32 7)
+  %max_ok = fcmp oeq float %stored_max, %max_expected
+  call void @ie_check(i1 %max_ok)
+
   ; Trilinear at voxel center (5,6,1) == LeafValue(5,6,1)
   %vc = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float 6.0, float 1.0)
   %tr_c = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %vc)
@@ -880,6 +900,51 @@ codec_next:
   br i1 %was0, label %codec_loop, label %nvdb_errs
 
 nvdb_errs:
+  ; Distinct FP64 world samples must survive a translation above 2^24.
+  ; FP32 sees both at the rounded grid origin. Use the original map bytes
+  ; for each precision and compare the world and index entry points.
+  %map_332 = getelementptr i8, ptr %g1, i64 332
+  store float 1.0, ptr %map_332, align 1
+  %map_368 = getelementptr i8, ptr %g1, i64 368
+  store float 100000000.0, ptr %map_368, align 1
+  %map_456 = getelementptr i8, ptr %g1, i64 456
+  store double 1.0, ptr %map_456, align 1
+  %map_488 = getelementptr i8, ptr %g1, i64 488
+  store double 2.0, ptr %map_488, align 1
+  %map_520 = getelementptr i8, ptr %g1, i64 520
+  store double 2.0, ptr %map_520, align 1
+  %map_528 = getelementptr i8, ptr %g1, i64 528
+  store double 100000004.0, ptr %map_528, align 1
+  %shift_file = call ptr @nvdb_make_test_file(i16 0, ptr %g1, ptr %g2, ptr %flen)
+  %shift_len = load i64, ptr %flen, align 8
+  %shift_read = call i32 @pbrt_nanovdb_read_mem(ptr %shift_file, i64 %shift_len, ptr @s_temp, ptr %grid)
+  call void @lml_free(ptr %shift_file)
+  %shift_ok = icmp ne i32 %shift_read, 0
+  call void @ie_check(i1 %shift_ok)
+  br i1 %shift_ok, label %shift_test, label %after_shift
+
+shift_test:
+  %origin = fadd float 100000000.0, 4.0
+  %shift_wx0 = fadd float %origin, 2.25
+  %shift_ix0 = fsub float %shift_wx0, %origin
+  %shift_world0 = call %struct.Vec3f @pbrt_vec3_make(float %shift_wx0, float 0.0, float 0.0)
+  %shift_index0 = call %struct.Vec3f @pbrt_vec3_make(float %shift_ix0, float 0.0, float 0.0)
+  %world_val0 = call float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %shift_world0)
+  %index_val0 = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %shift_index0)
+  %shift_match0 = fcmp oeq float %world_val0, %index_val0
+  call void @ie_check(i1 %shift_match0)
+  %shift_wx1 = fadd float %origin, 2.75
+  %shift_ix1 = fsub float %shift_wx1, %origin
+  %shift_world1 = call %struct.Vec3f @pbrt_vec3_make(float %shift_wx1, float 0.0, float 0.0)
+  %shift_index1 = call %struct.Vec3f @pbrt_vec3_make(float %shift_ix1, float 0.0, float 0.0)
+  %world_val1 = call float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %shift_world1)
+  %index_val1 = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %shift_index1)
+  %shift_match1 = fcmp oeq float %world_val1, %index_val1
+  call void @ie_check(i1 %shift_match1)
+  call void @pbrt_nanovdb_free(ptr %grid)
+  br label %after_shift
+
+after_shift:
   ; BLOSC (codec=2) must be rejected
   %f_blosc = call ptr @nvdb_make_test_file(i16 2, ptr %g1, ptr %g2, ptr %flen)
   %fl_b = load i64, ptr %flen, align 8

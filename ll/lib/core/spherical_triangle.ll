@@ -21,8 +21,8 @@ declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(non
 declare float @llvm.minnum.f32(float, float)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
-declare float @lml_atan2f(float, float) nounwind memory(none)
-declare { float, float } @lml_sampling_sincosf(float) nounwind memory(none)
+declare float @pbrt_cpu_atan2f(float, float) nounwind memory(none)
+declare { float, float } @pbrt_cpu_sincos_pairf(float) nounwind memory(none)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
@@ -115,50 +115,7 @@ entry:
   ret %struct.Vec3f %r2
 }
 
-; Half a unit chord is in [0, sqrt(1/2)] after the obtuse-angle fold.
-; fdlibm half-angle reduction (c/LICENSES/fdlibm.txt), CPU libm FP32
-; polynomial. Keep the separate roundings, including the split root.
-define internal float @chord_asin(float %x) nounwind memory(none) {
-entry:
-  %small = fcmp olt float %x, 0.5
-  %sq = fmul float %x, %x
-  %d = fsub float 1.0, %x
-  %half = fmul float %d, 0.5
-  %t = select i1 %small, float %sq, float %half
-  %m0 = fmul float %t, f0x3D2CB694
-  %p0 = fadd float %m0, f0x3CC6141E
-  %m1 = fmul float %t, %p0
-  %p1 = fadd float %m1, f0x3D3A3F25
-  %m2 = fmul float %t, %p1
-  %p2 = fadd float %m2, f0x3D9980F2
-  %m3 = fmul float %t, %p2
-  %p3 = fadd float %m3, f0x3E2AAAE4
-  %r = fmul float %t, %p3
-  br i1 %small, label %direct, label %reduce
-direct:
-  %xr = fmul float %x, %r
-  %asin = fadd float %x, %xr
-  ret float %asin
-reduce:
-  %root = call float @llvm.sqrt.f32(float %t)
-  %bits = bitcast float %root to i32
-  %masked = and i32 %bits, -4096
-  %hi = bitcast i32 %masked to float
-  %hh = fmul float %hi, %hi
-  %rem = fsub float %t, %hh
-  %sum = fadd float %root, %hi
-  %lo = fdiv float %rem, %sum
-  %twice = fadd float %root, %root
-  %product = fmul float %twice, %r
-  %tail = fadd float %lo, %lo
-  %delta = fsub float f0xB33BBD2E, %tail
-  %corr = fsub float %product, %delta
-  %head = fadd float %hi, %hi
-  %base = fsub float f0x3F490FDB, %head
-  %rest = fsub float %corr, %base
-  %result = fsub float f0x3F490FDB, %rest
-  ret float %result
-}
+declare float @pbrt_cpu_safe_asinf(float) nounwind memory(none)
 
 define internal float @tri_angle(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) {
 entry:
@@ -170,7 +127,7 @@ entry:
   %len2 = call float @tri_dot(%struct.Vec3f %d, %struct.Vec3f %d)
   %len = call float @llvm.sqrt.f32(float %len2)
   %x = fmul float %len, 0.5
-  %half = call float @chord_asin(float %x)
+  %half = call float @pbrt_cpu_safe_asinf(float %x)
   %theta = fadd float %half, %half
   %supp = fsub float f0x40490FDB, %theta
   %angle = select i1 %obtuse, float %supp, float %theta
@@ -229,10 +186,10 @@ entry:
   %hi = fmul float %x, %sum
   %ap_pi.mul = fmul float %one_m_x, f0x40490FDB
   %ap_pi = fadd float %ap_pi.mul, %hi
-  %sc = call { float, float } @lml_sampling_sincosf(float %alpha)
+  %sc = call { float, float } @pbrt_cpu_sincos_pairf(float %alpha)
   %sa = extractvalue { float, float } %sc, 0
   %ca = extractvalue { float, float } %sc, 1
-  %ap = call { float, float } @lml_sampling_sincosf(float %ap_pi)
+  %ap = call { float, float } @pbrt_cpu_sincos_pairf(float %ap_pi)
   %sap = extractvalue { float, float } %ap, 0
   %cap = extractvalue { float, float } %ap, 1
   %nsa = fneg float %sa
@@ -377,7 +334,7 @@ entry:
   %t0 = fadd float 1.0, %dot0
   %t1 = fadd float %t0, %dot1
   %den = fadd float %t1, %dot2
-  %half = call float @lml_atan2f(float %det, float %den)
+  %half = call float @pbrt_cpu_atan2f(float %det, float %den)
   %twice = fmul float 2.0, %half
   %omega = call float @llvm.fabs.f32(float %twice)
   %large = fcmp oge float %omega, f0x399D4952 ; 0.0003 sr

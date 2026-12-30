@@ -81,12 +81,15 @@
 }
 %struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
-%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f }
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SimpleRenderCtx = type { ptr, float, %struct.PbrtCamMinDiff }
 %struct.LightPathCtx = type { ptr, ptr, float }
+
+declare i1 @pbrt_force_diffuse_enabled(ptr) nounwind memory(argmem: read)
+declare void @pbrt_prepare_diffuse(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, ptr) nounwind
 
 declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
@@ -257,6 +260,14 @@ iface_pass:
   br label %retry
 
 eval_ao:
+  %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  br i1 %force_diffuse, label %consume_rho, label %sample_direction
+consume_rho:
+  ; Ambient occlusion discards the value, but the sampler must advance.
+  call float @pbrt_sampler_get_1d(ptr %samp)
+  call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  br label %sample_direction
+sample_direction:
   %n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %ng = load %struct.Vec3f, ptr %n_p, align 4
   %nrd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd0)
@@ -473,6 +484,8 @@ entry:
 
 define internal <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %ray_diff, ptr %cam_md, float %scale) nounwind {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
+  %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %si = alloca %struct.SurfaceInteraction, align 16
   %stmax_a = alloca float, align 4
   %light_n = alloca %struct.Vec3f, align 4
@@ -689,6 +702,13 @@ sp_do_bump:
   call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
   br label %sp_after_bump
 sp_after_bump:
+  br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
+replace_bsdf:
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uvd, <4 x float> %lams, ptr %samp)
+  br label %use_bsdf
+use_bsdf:
+  %active_mats = phi ptr [ %mats, %sp_after_bump ], [ %replacement, %replace_bsdf ]
+  %active_mat_id = phi i32 [ %mat_id, %sp_after_bump ], [ 0, %replace_bsdf ]
   %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
@@ -728,7 +748,7 @@ nee_samp:
   br i1 %ls_g, label %nee_f, label %after_nee
 
 nee_f:
-  %f_n = call <4 x float> @pbrt_bsdf_f_diff(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0)
+  %f_n = call <4 x float> @pbrt_bsdf_f_diff(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0)
   %cos_n = call float @pbrt_abs_dot_normal(%struct.Vec3f %ls_wi, %struct.Vec3f %si_ns)
   %vcos_n = call <4 x float> @splat4(float %cos_n)
   %fcos = fmul <4 x float> %f_n, %vcos_n
@@ -759,13 +779,13 @@ nee_add:
   br label %after_nee
 
 after_nee:
-  %L_after_nee = phi <4 x float> [ %L_after_emit, %sp_after_bump ], [ %L_after_emit, %choose_light ], [ %L_after_emit, %nee_samp ], [ %L_after_emit, %nee_f ], [ %L_after_emit, %nee_vis ], [ %L_nee, %nee_add ]
+  %L_after_nee = phi <4 x float> [ %L_after_emit, %use_bsdf ], [ %L_after_emit, %choose_light ], [ %L_after_emit, %nee_samp ], [ %L_after_emit, %nee_f ], [ %L_after_emit, %nee_vis ], [ %L_nee, %nee_add ]
   br i1 %sample_bsdf, label %do_bsdf, label %do_unif_dir
 
 do_bsdf:
   %uc = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_bs = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_diff(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
+  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_diff(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
   %bs_f = extractvalue %struct.BSDFSample %bs, 0
   %bs_wi = extractvalue %struct.BSDFSample %bs, 1
   %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
@@ -791,7 +811,7 @@ bsdf_ok:
 
 do_unif_dir:
   %u_un = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %rt = call i32 @pbrt_bsdf_refl_trans(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %rt = call i32 @pbrt_bsdf_refl_trans(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, <4 x float> %lams)
   %both = icmp eq i32 %rt, 3
   br i1 %both, label %sphere, label %hemisphere
 sphere:
@@ -816,7 +836,7 @@ hemisphere:
 uniform_eval:
   %wi_un = phi %struct.Vec3f [ %ws, %sphere ], [ %folded, %hemisphere ]
   %pdf_un = phi float [ f0x3DA2F983, %sphere ], [ f0x3E22F983, %hemisphere ]
-  %f_un = call <4 x float> @pbrt_bsdf_f_diff(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %wi_un, <4 x float> %lams, i32 0)
+  %f_un = call <4 x float> @pbrt_bsdf_f_diff(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %wi_un, <4 x float> %lams, i32 0)
   %cos_un = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_un, %struct.Vec3f %si_ns)
   %vcos_un = call <4 x float> @splat4(float %cos_un)
   %vpdf_un = call <4 x float> @splat4(float %pdf_un)
@@ -1032,6 +1052,8 @@ entry:
 
 define dso_local <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
+  %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %si = alloca %struct.SurfaceInteraction, align 16
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   %ro0 = extractvalue %struct.Ray %ray0, 0
@@ -1191,13 +1213,20 @@ rw_do_bump:
   call void @pbrt_apply_bump_map(ptr %mats, i32 %n_mats, ptr %textures, ptr %si)
   br label %rw_after_bump
 rw_after_bump:
+  br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
+replace_bsdf:
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, ptr %samp)
+  br label %use_bsdf
+use_bsdf:
+  %active_mats = phi ptr [ %mats, %rw_after_bump ], [ %replacement, %replace_bsdf ]
+  %active_mat_id = phi i32 [ %mat_id, %rw_after_bump ], [ 0, %replace_bsdf ]
   %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
   %si_dp = load %struct.Vec3f, ptr %si_dp_p, align 4
   %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %wp = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u)
-  %f = call <4 x float> @pbrt_bsdf_f_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %wp, <4 x float> %lams, i32 0)
+  %f = call <4 x float> @pbrt_bsdf_f_full(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %wp, <4 x float> %lams, i32 0)
   %cos_w = call float @pbrt_abs_dot_normal(%struct.Vec3f %wp, %struct.Vec3f %si_ns)
   %vcos = call <4 x float> @splat4(float %cos_w)
   %fcos = fmul <4 x float> %f, %vcos

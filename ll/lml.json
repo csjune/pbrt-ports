@@ -16,6 +16,8 @@
     "tests/test_main.ll",
     "tests/test_runtime.ll",
     "tests/test_math.ll",
+    "tests/test_cpu_math.ll",
+    "tests/test_number.ll",
     "tests/test_io.ll",
     "tests/test_io_ext.ll",
     "tests/test_core.ll",

@@ -58,7 +58,8 @@ declare void @pbrt_set_quiet(i32)
 declare void @pbrt_out(ptr)
 declare void @pbrt_err(ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
-declare i32 @lml_parse_f32(ptr, ptr, ptr)
+declare i32 @pbrt_parse_number_f32(ptr, i64, i1, ptr)
+declare i32 @lml_str_len(ptr captures(none)) nounwind memory(read)
 declare void @lml_fmt_i64(ptr, i64)
 declare void @lml_fmt_f32(ptr, float, i32)
 declare void @lml_buf_init(ptr)
@@ -78,7 +79,7 @@ declare void @pbrt_stat_print()
 declare void @pbrt_colorspace_init_builtins()
 declare void @pbrt_scene_init(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
-declare void @pbrt_scene_force_diffuse(ptr)
+declare i1 @pbrt_force_diffuse_enabled(ptr)
 declare i32 @pbrt_scene_finalize(ptr)
 declare void @pbrt_scene_compact_meshes(ptr)
 declare void @pbrt_scene_free(ptr)
@@ -137,7 +138,9 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_compact_off = private unnamed_addr constant [29 x i8] c"Mesh compaction option: off\0A\00", align 1
 @s_err_parse = private unnamed_addr constant [33 x i8] c"pbrt: failed to read scene file\0A\00", align 1
 @s_err_args = private unnamed_addr constant [32 x i8] c"pbrt: invalid or missing flags\0A\00", align 1
+@s_err_fd_wf = private unnamed_addr constant [66 x i8] c"pbrt: The wavefront integrator does not support --force-diffuse.\0A\00", align 1
 @s_err_sppm = private unnamed_addr constant [43 x i8] c"pbrt: SPPM does not support spectral film\0A\00", align 1
+@err_empty_bounds = private unnamed_addr constant [21 x i8] c"Empty pixel bounds.\0A\00"
 @s_err_film = private unnamed_addr constant [37 x i8] c"pbrt: failed to initialize film/bvh\0A\00", align 1
 @s_err_write = private unnamed_addr constant [36 x i8] c"pbrt: failed to write output image\0A\00", align 1
 @s_threads_pfx = private unnamed_addr constant [19 x i8] c"  worker threads: \00", align 1
@@ -174,35 +177,18 @@ ret0:
   ret i32 0
 }
 
-define internal i32 @parse_f32_strict(ptr %s, ptr %out) nounwind {
+define internal i32 @parse_f32_strict(ptr captures(none) %s, ptr captures(none) %out) nounwind {
 entry:
-  %endp = alloca ptr, align 8
-  %bad_s = icmp eq ptr %s, null
-  br i1 %bad_s, label %ret0, label %chk_emp
-chk_emp:
-  %c0 = load i8, ptr %s, align 1
-  %emp = icmp eq i8 %c0, 0
-  br i1 %emp, label %ret0, label %do_parse
-do_parse:
-  store ptr null, ptr %endp, align 8
-  %ok = call i32 @lml_parse_f32(ptr %s, ptr %endp, ptr %out)
-  %ok_b = icmp ne i32 %ok, 0
-  br i1 %ok_b, label %chk_end, label %ret0
-chk_end:
-  %ep = load ptr, ptr %endp, align 8
-  %ep_ok = icmp ne ptr %ep, null
-  br i1 %ep_ok, label %chk_nul, label %ret0
-chk_nul:
-  %ec = load i8, ptr %ep, align 1
-  %at_nul = icmp eq i8 %ec, 0
-  br i1 %at_nul, label %chk_fin, label %ret0
-chk_fin:
-  %v = load float, ptr %out, align 4
-  %av = call float @llvm.fabs.f32(float %v)
-  %fin = fcmp olt float %av, f0x7F800000
-  %res = zext i1 %fin to i32
-  ret i32 %res
-ret0:
+  %null = icmp eq ptr %s, null
+  br i1 %null, label %fail, label %parse
+
+parse:
+  %len = call i32 @lml_str_len(ptr %s)
+  %length = zext i32 %len to i64
+  %ok = call i32 @pbrt_parse_number_f32(ptr %s, i64 %length, i1 true, ptr %out)
+  ret i32 %ok
+
+fail:
   ret i32 0
 }
 
@@ -280,55 +266,46 @@ fail:
   ret i32 0
 }
 
-define internal i32 @parse_csv_f32_n(ptr %s, ptr %out, i32 %n) nounwind {
+; Convert slices directly, without a 63-byte temporary token limit.
+define internal i32 @parse_csv_f32_n(ptr captures(none) %s, ptr captures(none) %out, i32 %n) nounwind {
 entry:
-  %tok = alloca [64 x i8], align 1
-  %null_s = icmp eq ptr %s, null
-  br i1 %null_s, label %fail, label %item_loop
-item_loop:
-  %idx = phi i32 [ 0, %entry ], [ %idx1, %item_next ]
-  %cur = phi ptr [ %s, %entry ], [ %cur_next, %item_next ]
-  br label %copy_loop
-copy_loop:
-  %cp = phi ptr [ %cur, %item_loop ], [ %cp1, %copy_step ]
-  %len = phi i32 [ 0, %item_loop ], [ %len1, %copy_step ]
-  %ch = load i8, ptr %cp, align 1
-  %is_nul = icmp eq i8 %ch, 0
-  %is_c = icmp eq i8 %ch, 44
-  %at_end = or i1 %is_nul, %is_c
-  br i1 %at_end, label %tok_done, label %chk_cap
-chk_cap:
-  %too_long = icmp sge i32 %len, 63
-  br i1 %too_long, label %fail, label %copy_step
-copy_step:
-  %len64 = sext i32 %len to i64
-  %dst_p = getelementptr [64 x i8], ptr %tok, i64 0, i64 %len64
-  store i8 %ch, ptr %dst_p, align 1
-  %cp1 = getelementptr i8, ptr %cp, i64 1
-  %len1 = add i32 %len, 1
-  br label %copy_loop
-tok_done:
-  %tlen64 = sext i32 %len to i64
-  %nul_p = getelementptr [64 x i8], ptr %tok, i64 0, i64 %tlen64
-  store i8 0, ptr %nul_p, align 1
-  %idx64 = sext i32 %idx to i64
-  %out_p = getelementptr float, ptr %out, i64 %idx64
-  %ok = call i32 @parse_f32_strict(ptr %tok, ptr %out_p)
-  %ok_b = icmp ne i32 %ok, 0
-  br i1 %ok_b, label %chk_sep, label %fail
-chk_sep:
-  %idx1 = add i32 %idx, 1
-  %last = icmp sge i32 %idx1, %n
-  br i1 %last, label %chk_final_nul, label %chk_comma
-chk_final_nul:
-  br i1 %is_nul, label %ret_ok, label %fail
-chk_comma:
-  br i1 %is_c, label %item_next, label %fail
-item_next:
-  %cur_next = getelementptr i8, ptr %cp, i64 1
-  br label %item_loop
-ret_ok:
-  ret i32 1
+  %null = icmp eq ptr %s, null
+  br i1 %null, label %fail, label %item
+
+item:
+  %idx = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %first = phi ptr [ %s, %entry ], [ %after, %advance ]
+  br label %scan
+
+scan:
+  %len = phi i64 [ 0, %item ], [ %longer, %scan ]
+  %p = getelementptr i8, ptr %first, i64 %len
+  %ch = load i8, ptr %p, align 1
+  %nul = icmp eq i8 %ch, 0
+  %comma = icmp eq i8 %ch, 44
+  %end = or i1 %nul, %comma
+  %longer = add i64 %len, 1
+  br i1 %end, label %parse, label %scan
+
+parse:
+  %dest = getelementptr float, ptr %out, i32 %idx
+  %ok = call i32 @pbrt_parse_number_f32(ptr %first, i64 %len, i1 true, ptr %dest)
+  %valid = icmp ne i32 %ok, 0
+  br i1 %valid, label %check, label %fail
+
+check:
+  %next = add i32 %idx, 1
+  %last = icmp eq i32 %next, %n
+  br i1 %last, label %finish, label %advance
+
+advance:
+  %after = getelementptr i8, ptr %p, i64 1
+  br i1 %comma, label %item, label %fail
+
+finish:
+  %result = zext i1 %nul to i32
+  ret i32 %result
+
 fail:
   ret i32 0
 }
@@ -349,6 +326,7 @@ entry:
   %compact = alloca i1, align 1
   %dj_pix = alloca i32, align 4
   %dj_wav = alloca i32, align 4
+  %filter_off = alloca i32, align 4
   %do_fd = alloca i32, align 4
   %do_quick = alloca i32, align 4
   %des_tmp = alloca float, align 4
@@ -357,6 +335,7 @@ entry:
   store i1 true, ptr %compact, align 1
   store i32 0, ptr %dj_pix, align 4
   store i32 0, ptr %dj_wav, align 4
+  store i32 0, ptr %filter_off, align 4
   store i32 0, ptr %do_fd, align 4
   store i32 0, ptr %do_quick, align 4
   store float 1.0, ptr %des_tmp, align 4
@@ -674,7 +653,7 @@ c_dtf:
   %bdtf = icmp ne i32 %edtf, 0
   br i1 %bdtf, label %p_dtf, label %c_dit
 p_dtf:
-  call void @pbrt_set_disable_texture_filtering(i32 1)
+  store i32 1, ptr %filter_off, align 4
   %i_dtf = add i32 %i, 1
   br label %arg_next
 
@@ -871,6 +850,21 @@ run_scene:
   %default_sd = select i1 %has_sd, i32 %sd32, i32 0
   %sc_sd = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 32
   store i32 %default_sd, ptr %sc_sd, align 4
+  ; Scene options can override the corresponding CLI defaults in either direction.
+  %sc_wf = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 33
+  store i32 %use_wf, ptr %sc_wf, align 4
+  %djp_v = load i32, ptr %dj_pix, align 4
+  %djw_v = load i32, ptr %dj_wav, align 4
+  %djw_sh = shl i32 %djw_v, 1
+  %dj_add = or i32 %djp_v, %djw_sh
+  %tf_v = load i32, ptr %filter_off, align 4
+  %tf_sh = shl i32 %tf_v, 2
+  %fd_v = load i32, ptr %do_fd, align 4
+  %fd_sh = shl i32 %fd_v, 3
+  %tf_fd = or i32 %tf_sh, %fd_sh
+  %options = or i32 %dj_add, %tf_fd
+  %sc_djm = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
+  store i32 %options, ptr %sc_djm, align 4
   %pok_s = call i32 @pbrt_parse_scene_file(ptr %scene_path, ptr %scene)
   %ok_parse = icmp ne i32 %pok_s, 0
   br i1 %ok_parse, label %apply_ov, label %err_parse
@@ -895,18 +889,21 @@ set_spp:
   br label %chk_wf_ov
 
 chk_wf_ov:
-  %sc_wf = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 33
-  store i32 %use_wf, ptr %sc_wf, align 4
-
-  ; Apply --disable-pixel-jitter (bit 1) and --disable-wavelength-jitter (bit 2)
-  %djp_v = load i32, ptr %dj_pix, align 4
-  %djw_v = load i32, ptr %dj_wav, align 4
-  %djw_sh = shl i32 %djw_v, 1
-  %dj_add = or i32 %djp_v, %djw_sh
-  %sc_djm = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
-  %old_djm = load i32, ptr %sc_djm, align 4
-  %new_djm = or i32 %old_djm, %dj_add
-  store i32 %new_djm, ptr %sc_djm, align 4
+  %wavefront = load i32, ptr %sc_wf, align 4
+  %do_wf = icmp ne i32 %wavefront, 0
+  %fd_on = call i1 @pbrt_force_diffuse_enabled(ptr %scene)
+  %conflict = and i1 %fd_on, %do_wf
+  br i1 %conflict, label %err_fd_wf, label %set_filter
+err_fd_wf:
+  call void @pbrt_err(ptr @s_err_fd_wf)
+  call void @pbrt_scene_free(ptr %scene)
+  call void @lml_parallel_cleanup()
+  ret i32 1
+set_filter:
+  %opt_bits = load i32, ptr %sc_djm, align 4
+  %tf_bit = and i32 %opt_bits, 4
+  %tf_off = lshr i32 %tf_bit, 2
+  call void @pbrt_set_disable_texture_filtering(i32 %tf_off)
 
   ; Ensure --quick forces spp=1 even when the scene omits Sampler (non-MLT)
   %qk_v = load i32, ptr %do_quick, align 4
@@ -1035,7 +1032,10 @@ do_reinit:
   %emp_rx = icmp sge i32 %rx0, %rx1
   %emp_ry = icmp sge i32 %ry0, %ry1
   %emp_r = or i1 %emp_rx, %emp_ry
-  br i1 %emp_r, label %err_film, label %call_reinit
+  br i1 %emp_r, label %empty_bounds, label %call_reinit
+empty_bounds:
+  call void @pbrt_err(ptr @err_empty_bounds)
+  br label %err_film
 call_reinit:
   call void @pbrt_film_free(ptr %flm)
   %fok_r = call i32 @pbrt_film_init(ptr %flm, i32 %fw, i32 %fh, i32 %rx0, i32 %ry0, i32 %rx1, i32 %ry1, float %fmc, ptr %flt_copy)
@@ -1048,13 +1048,6 @@ reinit_ok:
   br label %do_fin
 
 do_fin:
-  %fd_v = load i32, ptr %do_fd, align 4
-  %fd_on = icmp ne i32 %fd_v, 0
-  br i1 %fd_on, label %apply_fd, label %do_fin_go
-apply_fd:
-  call void @pbrt_scene_force_diffuse(ptr %scene)
-  br label %do_fin_go
-do_fin_go:
   %fin_ok = call i32 @pbrt_scene_finalize(ptr %scene)
   %fin_bad = icmp eq i32 %fin_ok, 0
   br i1 %fin_bad, label %err_film, label %check_compact
@@ -1072,7 +1065,6 @@ err_film:
   ret i32 1
 
 do_render:
-  %do_wf = icmp ne i32 %use_wf, 0
   br i1 %do_wf, label %call_wf, label %chk_ik
 call_wf:
   %wok_wf = call i32 @pbrt_render_wavefront(ptr %scene, ptr %out_ov)

@@ -66,19 +66,32 @@ pub fn power_heuristic(nf: i32, fpdf: f64, ng: i32, gpdf: f64) -> f64 {
     return f2 / (if sum == 0.0 { 1.0 } else { sum })
 }
 
+fn disk_point(radius: f64, theta: f64) -> rec.Vec2f {
+    let sc = ffi.lml_sampling_sincos_f64(theta)
+    return rec.Vec2f { x: radius * sc.b, y: radius * sc.a }
+}
+
 pub fn sample_uniform_disk_polar(u: rec.Vec2f) -> rec.Vec2f {
-    let result: rec.Vec2f = ffi.lml_sample_uniform_disk_polar_f64(u)
-    return result
+    return disk_point(ffi.sqrt_f64(u.x), 6.283185307179586 * u.y)
 }
 
 pub fn sample_uniform_disk_concentric(u: rec.Vec2f) -> rec.Vec2f {
-    let result: rec.Vec2f = ffi.lml_sample_uniform_disk_concentric_f64(u)
-    return result
+    let x = 2.0 * u.x - 1.0
+    let y = 2.0 * u.y - 1.0
+    if x == 0.0 && y == 0.0 {
+        return rec.Vec2f { x: 0.0, y: 0.0 }
+    }
+    if ffi.fabs_f64(x) > ffi.fabs_f64(y) {
+        return disk_point(x, 0.7853981633974483 * (y / x))
+    }
+    return disk_point(y, 1.5707963267948966 - 0.7853981633974483 * (x / y))
 }
 
 pub fn sample_cosine_hemisphere(u: rec.Vec2f) -> rec.Vec3f {
-    let result: rec.Vec3f = ffi.lml_sample_cosine_hemisphere_f64(u)
-    return result
+    let d = sample_uniform_disk_concentric(u)
+    // The order of these two subtractions determines the PDF at the rim.
+    let z = ffi.lml_safe_sqrt_f64((1.0 - d.x * d.x) - d.y * d.y)
+    return rec.Vec3f { x: d.x, y: d.y, z }
 }
 
 pub fn cosine_hemisphere_pdf(cos_theta: f64) -> f64 {
@@ -125,24 +138,13 @@ pub fn sample_uniform_triangle_barycentric(u: rec.Vec2f) -> rec.Vec3f {
     return b
 }
 
-// v4 SampleExponential rounds 1-u before taking the logarithm. LML can
-// recover the lost bits with log1p(-u). Pass the variate corresponding to
-// the rounded survival probability so it evaluates the same log as v4.
-// For u >= 1/2 both subtractions are exact, preserving the entire tail.
-fn exponential_variate(u: f64) -> f64 {
-    return 1.0 - (1.0 - u)
-}
-
-pub fn sample_exponential_with_inv_rate(u_in: f64, inv_sigma: f64) -> f64 {
-    let rounded: f64 = exponential_variate(u_in)
-    let result: f64 = ffi.lml_sample_exponential_with_inv_rate_f64(rounded, inv_sigma)
-    return result
+// Preserve the sample even when the rounded survival probability is one.
+pub fn sample_exponential_with_inv_rate(u: f64, inv_sigma: f64) -> f64 {
+    return -ffi.lml_log1p(-u) * inv_sigma
 }
 
 pub fn sample_exponential(u: f64, a: f64) -> f64 {
-    let rounded: f64 = exponential_variate(u)
-    let result: f64 = ffi.lml_sample_exponential_f64(rounded, a)
-    return result
+    return -ffi.lml_log1p(-u) / a
 }
 
 pub fn linear_pdf(x: f64, a: f64, b: f64) -> f64 {

@@ -24,6 +24,7 @@ use render.materials
 use render.media
 use render.portal
 use render.procedural
+use integrators.bdpt
 use render.realistic_cam
 use render.shapes
 use render.shapes_ext
@@ -853,17 +854,25 @@ fn t_p6_cam_lights() {
     let w_persp: f64 = mem.load_f64(w_a)
     p6_check(w_persp == 1.0)
     let pt_in: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
-    let cwi: rec.RealisticCameraWiSample = realistic_cam.realistic_camera_sample_wi(cam, 0.0, pt_in, ul)
-    let kc0: bool = cwi.valid == 1
-    let kc1: bool = cwi.we > 0.0
-    let kc2: bool = cwi.pdf > 0.0
-    p6_check(kc0)
-    p6_check(kc1)
-    p6_check(kc2)
-    let fwd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-    realistic_cam.realistic_camera_pdf_we(cam, 0.0, fwd, pdf_p, pdf_d)
-    let pd_v: f64 = mem.load_f64(pdf_d)
-    p6_check(pd_v > 0.0)
+    let fwd = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    // Check the actual front surface and its PDF, distinct from the pinhole above.
+    let lens_film = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let sample = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    p6_check(film_camera.film_init(lens_film, 64, 64, 0, 0, 64, 64, mem.f64_from_bits(0x7ff0000000000000), 0) != 0)
+    film_camera.camera_init(cam, lid + 3, xf, 45.0, 64, 64, 0.0, 10.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    let valid = bdpt.bdpt_camera_sample_wi(cam, lens_film, 0.0, pt_in, ul, sample)
+    p6_check(valid == 1)
+    if valid == 1 {
+        p6_check(mem.load_f64(sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT) > 0.0)
+        p6_check(mem.load_f64(sample + layout.BDPT_CAMERA_WI_SAMPLE_PDF) > 0.0)
+        let lens = codec.read_vec3f(sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS)
+        let d = linalg_shims.vec3_neg(codec.read_vec3f(sample + layout.BDPT_CAMERA_WI_SAMPLE_WI))
+        bdpt.bdpt_camera_pdf_we(cam, lens_film, 0.0, lens, d, pdf_p, pdf_d)
+        p6_check(mem.load_f64(pdf_d) > 0.0 && mem.load_f64(pdf_p) > 0.0)
+    }
+    film_camera.film_free(lens_film)
+    realistic_cam.realistic_lens_release(lid)
+    realistic_cam.realistic_lens_release(lid_near)
     ffi.lml_img_init(img, 4, 4, 3, 2, 0)
     var iy: i32 = 0
     while !(iy >= 4) {

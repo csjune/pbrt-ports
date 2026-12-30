@@ -62,27 +62,6 @@ fn tri_unit(v: rec.Vec3f) -> rec.Vec3f {
     return r2
 }
 
-// Half a unit chord is in [0, sqrt(1/2)] after the obtuse-angle fold.
-// fdlibm half-angle reduction (c/LICENSES/fdlibm.txt), CPU libm FP32
-// polynomial. Keep the separate roundings, including the split root.
-fn chord_asin(x: f32) -> f32 {
-    let small: bool = x < 0.5 as f32
-    let sq: f32 = x * x
-    let t: f32 = if small { sq } else { (1.0 as f32 - x) * 0.5 as f32 }
-    let p1: f32 = (t * ((t * 0.042166308 as f32) + 0.024179514 as f32)) + 0.045470376 as f32
-    let r: f32 = t * ((t * ((t * p1) + 0.074952975 as f32)) + 0.16666752 as f32)
-    if small {
-        return x + (x * r)
-    }
-    let root: f32 = ffi.sqrt_f32(t)
-    let hi: f32 = mem.f32_from_bits((mem.f32_bits(root) as i32 & - 4096) as u32)
-    let rem: f32 = t - (hi * hi)
-    let lo: f32 = rem / (root + hi)
-    let product: f32 = (root + root) * r
-    let corr: f32 = product - (-4.371139e-8 as f32 - (lo + lo))
-    return 0.7853982 as f32 - (corr - (0.7853982 as f32 - (hi + hi)))
-}
-
 fn tri_angle(a: rec.Vec3f, b: rec.Vec3f) -> f32 {
     let dot: f32 = tri_dot(a, b)
     let obtuse: bool = dot < 0.0 as f32
@@ -91,7 +70,7 @@ fn tri_angle(a: rec.Vec3f, b: rec.Vec3f) -> f32 {
     let d: rec.Vec3f = if obtuse { sum } else { diff }
     let len2: f32 = tri_dot(d, d)
     let len_value: f32 = ffi.sqrt_f32(len2)
-    let half: f32 = chord_asin(len_value * 0.5 as f32)
+    let half: f32 = ffi.lml_safe_asinf(len_value * 0.5 as f32)
     let theta: f32 = half + half
     let angle: f32 = if obtuse { 3.1415927 as f32 - theta } else { theta }
     return angle

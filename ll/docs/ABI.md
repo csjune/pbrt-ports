@@ -66,7 +66,7 @@ Wavefront shadow tracking uses `Hash(origin)` as the sequence and `Hash(directio
 ```
 Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film dimensions before `@pbrt_sampler_start_pixel`, including for a crop. Fields 0–3 are kind, spp, seed and packed log₂ sample count (bits 0–5), randomization (bits 6–7) and log₂ resolution (shift 8). Field 4 stores the sequence index, 5–8 the next dimension, pixel x/y and sample index. Field 9 holds PCG state. Halton stores the base-2/3 scales in 10–11. Sobol uses 10 for the cache tag and 12 for its eight FP32 samples. ZSobol uses 13–15 for its 64-dimension Morton prefix cache (`cachedPrefixKey`, `prefixValid` bitmask, and 64 permuted pixel prefixes). Halton and Sobol reserve dimensions 0/1 for `@pbrt_sampler_get_pixel_2d`; their regular dimensions restart at 2, without splitting 2D requests at the table end. Stratified stores grid width and disable-jitter in 10–11. Scene fields 45–47 carry randomization (`0` none, `1` permute digits, `2` FastOwen, `3` Owen), grid width (`0` factors the CLI spp override) and disable-jitter to `@pbrt_scene_init_sampler`. Independent and Stratified use a 12-byte pixel/seed key and a 2¹⁶-step PCG stride; `@pbrt_rng_uniform_f32` rounds all 32 bits before clamping below one.
 
-`%struct.PbrtScene` fields 48–49 carry the disabled jitter mask (bit 0 pixel, bit 1 wavelength) and the shared BDPT/MLT walk regularization flag. `%struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }` holds the filter offset, weight, time and lens UV. `@pbrt_scene_camera_sample` consumes the pixel, time and lens dimensions even when forcing pixel centers. MLT skips the primary wavelength dimension when fixed, unlike the regular camera paths.
+`%struct.PbrtScene` fields 48–49 carry the option mask (bit 0 disables pixel jitter, bit 1 disables wavelength jitter, bit 2 disables texture filtering and bit 3 enables forced diffuse sampling) and the shared BDPT/MLT walk regularization flag. `%struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }` holds the filter offset, weight, time and lens UV. `@pbrt_scene_camera_sample` consumes the pixel, time and lens dimensions even when forcing pixel centers. MLT skips the primary wavelength dimension when fixed, unlike the regular camera paths.
 
 ### `%struct.LmlByteBuf` (16 bytes, align 8) — from `lml/core`
 ```llvm
@@ -278,7 +278,7 @@ material. Bare conductors set bit 0 and use the first record only when a
 roughness texture is present. Fields 7/8 hold their U/V literals and fields
 2/3 hold spectral curve IDs.
 
-- **Material** (`PbrtMaterial.kind`): `0..8` (Phases 4–5), `9=Mix` (`f1=mat_a, f2=mat_b, f3=amt_tex_id, f7=amount`), `10=Subsurface` (`f4=sigma_a, f5=sigma_s, f7=ru, f8=rv, f9=eta, f11=g`), `11=Measured` (`f1=measured_bsdf_id`).
+- **Material** (`PbrtMaterial.kind`): `0..8` (Phases 4–5), `9=Mix` (`f1=mat_a, f2=mat_b, f3=amt_tex_id, f7=amount, f13=two consecutive i64 name hashes, f14 starts with i32 1 for named pairs`), `10=Subsurface` (`f4=sigma_a, f5=sigma_s, f7=ru, f8=rv, f9=eta, f11=g`), `11=Measured` (`f1=measured_bsdf_id`).
   For baked hair, field 16 lane 3 stores the `SigmaAFromReflectance` denominator (not its reciprocal). Re-bake materials when changing renderer versions.
   - Conductors (1) and coated conductors (5) use `f2`/`f3` for named eta/k curves: `-2-id` identifies an entry in the named spectrum table, and `-1` leaves that channel on the RGB path. A missing channel defaults independently to copper unless reflectance was supplied. Named curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.
 - **Texture** (`PbrtTexture.kind`): `0=Constant`, `1=ImageMap`, `2=Bilerp`, `3=Checkerboard`, `4=Scale`, `5=Mix`, `6=Fbm`, `7=Wrinkled`, `8=Windy`, `9=Marble`, `10=Dots`, `11=DirectionMix` (`extra_ptr -> %struct.PbrtProcTexData`, 144B including the 64B texture-from-render matrix for 3D mappings), `12=Ptex` (`extra_ptr -> %struct.PbrtPtex`, 112B).
@@ -301,11 +301,11 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
 - **Camera** (`PbrtCamera.kind`): `0=Perspective`, `1=Orthographic`, `2=Spherical` (`fov >= 0` -> `equalarea`, `fov < 0` -> `equirectangular`), `>=3=Realistic` (`lens_id = kind - 3`; `@pbrt_realistic_lens_rear_z(lens_id)` exposes thick-lens autofocused rear distance).
   - Default CPU CameraWorld: field 1 stores `renderFromCamera`, field 15 stores the world position of the render origin. `pbrt_camera_init` zeroes this origin for standalone cameras. Parsed cameras set it for world-space GBuffer output. Apply `renderFromWorld` at each declaration (including media and textures); apply `worldFromRender` on the right of instance transforms, not on ordinary geometry or portal points.
   - `@pbrt_bdpt_camera_we`, `@pbrt_bdpt_camera_pdf_we` and `@pbrt_bdpt_camera_sample_wi` take borrowed camera and film pointers as the first two arguments. Perspective importance and its PDF both use inclusive, per-axis sample bounds `[cropMin - radius + 0.5, cropMax + radius - 0.5]`, not the full-resolution pixel rectangle.
-- **Film** (`PbrtFilm`): field 8 bits 0–2 encode kind (`0=RGB`, `1=GBuffer`, `2=Spectral`); bit 3 opts out of HALF EXR output (`savefp16=false`), bits 4–8 hold the sensor ID, bit 9 requests world-space GBuffer data and bit 10 marks an invalid coordinate system. A zero-initialized film defaults to HALF EXR output.
+- **Film** (`PbrtFilm`): field 8 bits 0–2 encode kind (`0=RGB`, `1=GBuffer`, `2=Spectral`); bit 3 opts out of HALF EXR output (`savefp16=false`), bits 4–8 hold the sensor ID, bit 9 requests world-space GBuffer data, bit 10 marks an invalid coordinate system and bit 11 marks pixels already accumulated in the output RGB space (SPPM). A zero-initialized film defaults to HALF EXR output.
   - Fields 9/10 own full-resolution RGBW (4 doubles per pixel) and optional splats (3 atomic doubles per pixel). Weighted contributions are formed in `float` first. Field 11 is the filter. Field 12 is `%struct.FilmOptions = { float, ptr, i32, float, float }`: white-balance temperature in K, borrowed output RGB color space, bucket count, minimum and maximum wavelength in nm. Preserve this field and the flags across crop changes.
   - Field 13 owns the optional plane allocated at scene finalization and freed with the film. Spectral: `[nbuckets x { double sum, double weight, double splat }]` per pixel, the last member updated atomically. GBuffer: `%struct.GPixel` has a double visible weight, 3 double albedo sums, 13 floats (position, depth derivatives, two normals and UV), an `i64` count and two RGB float triples for Welford mean and sum of squared deviations. RGB has no auxiliary plane.
   - `%struct.Visible = { i32, [13 x float], <4 x float> }` holds a valid flag, visible geometry and four-wavelength albedo until path completion (field 16 of `%struct.WfPathState` in wavefront mode). Only valid surface samples update geometry and variance. Camera RGB weights include the background.
-- **Realistic Camera Wi Sample** (`lib/core/realistic_cam.ll`): `%struct.RealisticCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec2f, i32 }` (`0:We, 1:wi, 2:pdf, 3:p_lens, 4:p_raster, 5:valid`), returned by `@pbrt_realistic_camera_sample_wi` / `@pbrt_realistic_camera_pdf_we` (kept distinct from Phase 7 BDPT's `@pbrt_bdpt_camera_sample_wi` / `@pbrt_bdpt_camera_pdf_we`).
+- **Realistic Camera** (`lib/core/realistic_cam.ll`). The loader `@pbrt_realistic_lens_load_mask(path, diameter, focus, diagonal, aperture)` returns an owned slot. Release it with `@pbrt_realistic_lens_release` or destroy the owning scene. The internal front cap, FP32 aperture image, and 64 pupil intervals are shared by forward and reverse tracing. `@pbrt_realistic_camera_eval` returns `%struct.CameraEvaluation = type { float, float, float, %struct.Vec2f }` (importance, position PDF, direction PDF, raster). `@pbrt_realistic_camera_sample_wi` writes the shared BDPT sample record. `@pbrt_camera_generate_ray_pdf` takes the same arguments as the weighted API plus an output pointer to the cached realistic direction PDF (zero for other models).
 - **Curve Pre-Blossom Flag** (`PbrtCurve.curve_type`, field 12): low 2 bits (`curve_type & 3`) encode geometry type (`0=Flat`, `1=Cylinder`, `2=Ribbon`); bit 8 (`256`) indicates control points `cp0..cp3` have already been pre-blossomed to `[uMin, uMax]` at parse time via `@pbrt_curve_prepare_subseg` (`w0..w1` remain full-curve widths interpolated by global `u`).
 
 ## 6. Phase 7 Integrator IDs & Bidirectional / Photon Structs (`lib/integrators/`)
@@ -320,9 +320,11 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
 | `4` | `ambientocclusion`, `ao` | `@pbrt_render_ao` | `extra_int = 1` if `cossample=false`; `extra_float = maxdistance` (`<=0` = Inf) |
 | `5` | `lightpath` | `@pbrt_render_lightpath` | — |
 | `6` | `randomwalk` | `@pbrt_render_randomwalk` | — |
-| `7` | `bdpt` | `@pbrt_render_bdpt` | — |
+| `7` | `bdpt` | `@pbrt_render_bdpt` | Field 34 bit 0 selects strategy images and bit 1 selects weight images. Either caps depth at five. |
 | `8` | `mlt` | `@pbrt_render_mlt` | `extra_int = bootstrapsamples`; `extra_float = sigma` (default `0.01`); scene fields 43–44 are `chains` (`i32`, default `1000`) and `largestepprobability` (`float`, default `0.3`); `mutationsperpixel` (default `100`) applied to `scene.spp` at `WorldBegin` (independent of `Sampler`, overridden by `--spp`) |
 | `9` | `sppm` | `@pbrt_render_sppm` | `extra_int = photonsperiteration` (default: cropped pixel count); scene field 43 is the digit-permutation seed; `extra_float = radius` (parser default `1.0`; `<=0` = auto for programmatic callers) |
+
+`PbrtParseCtx` field 77 owns the selected integrator location until final validation. Fields 78–81 retain the final camera’s resolved lens path, aperture path or shape, stop diameter and focus distance until the film diagonal is known. Only the last directive supplies the scene budget. SPPM requires a finite positive radius. MLT requires nonnegative depth and positive bootstrap, chain and mutation counts.
 
 MLT samples and counts mutations over the same filter-expanded `Film::SampleBounds` (FP32 area truncated before multiplying). Chain RNGs select the bootstrap sample by alias index and drive acceptance. Primary streams use the selected index and scene seed, not a fresh chain seed.
 
@@ -332,8 +334,8 @@ Both walks keep the triangle ID and UV footprint at each surface vertex. The cam
 
 ### Phase 7 Shared Structs (`bdpt.ll`, `mlt.ll`, `sppm.ll`)
 ```llvm
-; Camera Wi sample (BDPT / LightPath): 0:Wi, 1:wi, 2:pdf, 3:p_raster, 4:p_lens, 5:n_lens
-%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f }
+; Camera Wi sample (BDPT / LightPath): 0:Wi, 1:wi, 2:pdf, 3:p_raster, 4:p_lens, 5:n_lens, 6:pdf_dir
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
 
 ; Mesh emission carries the position error for BDPT/MLT, LightPath and SPPM.
 ; Analytic emitters keep the legacy bound. Non-area lights set it to zero.
@@ -359,10 +361,10 @@ Both walks keep the triangle ID and UV footprint at each surface vertex. The cam
 %struct.SPPMPixel = type {
   float, %struct.Vec3f, %struct.Vec3f, float,
   i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32, <4 x float>,
-  i32 ; visible-point triangle index
+  i32, i32, <4 x float> ; triangle index, hero-only flag, forced diffuse reflectance
 }
-%struct.SPPMGridNode = type { ptr, i32 }
-%struct.SPPMPhotonAcc = type { [3 x float], i32 }
+%struct.SPPMGridNode = type { ptr, i32, i32, i32, i32 }
+%struct.SPPMPhotonAcc = type { [3 x float], i64 }
 %struct.SPPMDeposit = type { i32, %struct.Vec3f }
 %struct.SPPMBlock = type { i32, [4096 x %struct.SPPMDeposit] }
 %struct.SPPMBatch = type { ptr, ptr, i64 }
@@ -376,8 +378,10 @@ base-3 wavelength and base-5 time samples. The reconstruction filter sets
 the camera sample position but does not multiply visible-point throughput.
 
 SPPM uses `Hash(Point3i) % NextPrime(nPixels)` with the cropped pixel count.
-Bucket collisions retain every radius-eligible entry, even when one visible
-point has multiple entries. Coordinates truncate toward zero.
+Each entry stores the pixel index and its three cell coordinates. A photon
+visits only entries in its own cell, even when several cells hash to the
+same bucket. Coordinates clamp to the final cell on the upper face. The
+per-pixel hit count stays integral until the progressive radius update.
 
 SPPM workers stage up to 4,096 hits per block of 64 photons, including hits
 with zero flux. The merge applies **individual** FP32 additions in photon

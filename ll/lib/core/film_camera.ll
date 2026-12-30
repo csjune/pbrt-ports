@@ -90,11 +90,11 @@ declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare i32 @lml_parallel_num_threads()
 
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
-declare float @lml_sinf(float)
-declare float @lml_tanf(float)
+declare float @pbrt_cpu_sinf(float)
+declare float @pbrt_cpu_tanf(float)
 declare float @pbrt_fast_exp(float) nounwind memory(none)
 declare ptr @lml_alloc_zero(i64)
-declare float @lml_erff(float)
+declare float @pbrt_cpu_erff(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_lerp(float, float, float)
 declare float @lml_safe_sqrtf(float)
@@ -116,6 +116,7 @@ declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat3_invert(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f)
 
@@ -461,7 +462,7 @@ declare float @pbrt_owen_scrambled_radical_inverse_indexed(i32, i64, i32) memory
 declare void @pbrt_sobol_simd_init()
 declare <8 x float> @pbrt_sobol_sample_prepared_block8(i64, i32, <8 x i32>, i32) memory(read)
 declare %struct.Ray @pbrt_realistic_generate_ray(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32)
-declare %struct.Ray @pbrt_realistic_generate_ray_weighted(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32, ptr)
+declare %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr, ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32, ptr, ptr)
 declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f)
 declare float @pbrt_radical_inverse_indexed(i32, i64)
 declare void @pbrt_halton_lut_init()
@@ -499,7 +500,7 @@ chk_iso:
 calc:
   %s2 = fmul float f0x3FB504F3, %pa ; sqrt(2) * sigma
   %arx = fdiv float %rx, %s2
-  %erx = call float @lml_erff(float %arx)
+  %erx = call float @pbrt_cpu_erff(float %arx)
   %er_gt0 = fcmp ogt float %erx, 0.0
   %er_le1 = fcmp ole float %erx, 1.0
   %er_ok = and i1 %er_gt0, %er_le1
@@ -614,7 +615,7 @@ entry:
 ret1:
   ret float 1.0
 eval:
-  %s = call float @lml_sinf(float %px)
+  %s = call float @pbrt_cpu_sinf(float %px)
   %r = fdiv float %s, %px
   ret float %r
 }
@@ -819,7 +820,7 @@ g_cached:
   %erx_c = fneg float %pb
   br label %g_have_erx
 g_calc:
-  %erx_n = call float @lml_erff(float %arx)
+  %erx_n = call float @pbrt_cpu_erff(float %arx)
   br label %g_have_erx
 g_have_erx:
   %erx = phi float [ %erx_c, %g_cached ], [ %erx_n, %g_calc ]
@@ -833,7 +834,7 @@ g_sq:
   ret float %gsq
 g_y:
   %ary = fdiv float %ry, %s2
-  %ery = call float @lml_erff(float %ary)
+  %ery = call float @pbrt_cpu_erff(float %ary)
   %ey = call float @filter_gaussian(float %ry, float %pa, float 0.0)
   %giy1 = fmul float 2.0, %ry
   %giy2 = fmul float %giy1, %ey
@@ -2633,8 +2634,8 @@ y_loop:
   br i1 %ydone, label %done, label %y_body
 y_body:
   %iyf = sitofp i32 %iy to float
-  %iyc = fadd float %iyf, 0.5
-  %dy = fsub float %py, %iyc
+  %iyc = fsub float %py, %iyf
+  %dy = fsub float %iyc, 0.5
   %y64 = zext nneg i32 %iy to i64
   %row = mul nuw nsw i64 %y64, %w64
   br label %x_loop
@@ -2644,8 +2645,8 @@ x_loop:
   br i1 %xdone, label %y_next, label %x_body
 x_body:
   %ixf = sitofp i32 %ix to float
-  %ixc = fadd float %ixf, 0.5
-  %dx = fsub float %px, %ixc
+  %ixc = fsub float %px, %ixf
+  %dx = fsub float %ixc, 0.5
   %fp0 = insertvalue %struct.Vec2f poison, float %dx, 0
   %fp = insertvalue %struct.Vec2f %fp0, float %dy, 1
   %wt = call float @pbrt_filter_eval(ptr %f11, %struct.Vec2f %fp)
@@ -2702,6 +2703,20 @@ entry:
 }
 
 ; Direct contiguous row conversion kernel for pbrt_film_to_image (serial or lml_parallel_for)
+define dso_local void @pbrt_film_output_matrix(ptr %film, ptr %wb_mat) nounwind {
+entry:
+  %f8 = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %flags = load i32, ptr %f8, align 4
+  %shift = lshr i32 %flags, 4
+  %sid = and i32 %shift, 31
+  %wb_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 0
+  %cs_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  %wb_t = load float, ptr %wb_p, align 4
+  %output_cs = load ptr, ptr %cs_p, align 8
+  call void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_t, ptr %output_cs, ptr %wb_mat)
+  ret void
+}
+
 define internal void @film_to_img_rows(ptr noalias captures(none) %pix, ptr captures(none) %spl, ptr noalias captures(none) %out_pix, ptr captures(none) %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 %oy_lo, i64 %oy_hi) nounwind {
 entry:
   %empty = icmp sge i64 %oy_lo, %oy_hi
@@ -2728,7 +2743,7 @@ row_init:
   br label %col_loop
 
 col_loop:
-  %ox = phi i64 [ 0, %row_init ], [ %ox_n, %store_px ]
+  %ox = phi i64 [ 0, %row_init ], [ %ox_n, %store_rgb ]
   %xdone = icmp sge i64 %ox, %cw64
   br i1 %xdone, label %row_next, label %col_load
 
@@ -2781,7 +2796,13 @@ store_px:
   %gf0 = phi float [ %g1, %col_load ], [ %g2, %add_spl ]
   %bf0 = phi float [ %b1, %col_load ], [ %b2, %add_spl ]
   %v_in = call %struct.Vec3f @pbrt_vec3_make(float %rf0, float %gf0, float %bf0)
-  %v_wb = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %wb_mat, %struct.Vec3f %v_in)
+  %raw = icmp eq ptr %wb_mat, null
+  br i1 %raw, label %store_rgb, label %convert_pixel
+convert_pixel:
+  %converted = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %wb_mat, %struct.Vec3f %v_in)
+  br label %store_rgb
+store_rgb:
+  %v_wb = phi %struct.Vec3f [ %v_in, %store_px ], [ %converted, %convert_pixel ]
   %rf = extractvalue %struct.Vec3f %v_wb, 0
   %gf = extractvalue %struct.Vec3f %v_wb, 1
   %bf = extractvalue %struct.Vec3f %v_wb, 2
@@ -2853,8 +2874,6 @@ entry:
   %x1_r = load i32, ptr %f4, align 4
   %y1_r = load i32, ptr %f5, align 4
   %f8_v = load i32, ptr %f8, align 4
-  %sid_sh = lshr i32 %f8_v, 4
-  %sid = and i32 %sid_sh, 31
 
   %pix = load ptr, ptr %f9, align 8
   %raw_splats = load ptr, ptr %f10, align 8
@@ -2904,11 +2923,10 @@ chk_outpix:
   br i1 %op_null, label %fail, label %prep_wb
 
 prep_wb:
-  %wb_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 0
-  %cs_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
-  %wb_t = load float, ptr %wb_p, align 4
-  %output_cs = load ptr, ptr %cs_p, align 8
-  call void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_t, ptr %output_cs, ptr %wb_mat)
+  %rgb_bit = and i32 %f8_v, 2048
+  %already_rgb = icmp ne i32 %rgb_bit, 0
+  call void @pbrt_film_output_matrix(ptr %film, ptr %wb_mat)
+  %out_transform = select i1 %already_rgb, ptr null, ptr %wb_mat
   %have_splats = icmp ne ptr %raw_splats, null
   br i1 %have_splats, label %filter_norm, label %dispatch
 filter_norm:
@@ -2948,7 +2966,7 @@ run_par:
   store ptr %pix, ptr %cp0, align 8
   store ptr %spl, ptr %cp1, align 8
   store ptr %out_pix, ptr %cp2, align 8
-  store ptr %wb_mat, ptr %cp3, align 8
+  store ptr %out_transform, ptr %cp3, align 8
   store i64 %fw64, ptr %cp4, align 8
   store i64 %cw64, ptr %cp5, align 8
   store i32 %x0, ptr %cp6, align 4
@@ -2963,7 +2981,7 @@ run_par:
   ret i32 1
 
 run_ser:
-  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 0, i64 %ch64)
+  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %out_transform, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 0, i64 %ch64)
   ret i32 1
 
 fail:
@@ -2999,7 +3017,7 @@ entry:
   store %struct.Transform %xf, ptr %f1, align 16
   store float %fov_deg, ptr %f2, align 4
   %hr = fmul float %fov_deg, f0x3C0EFA35 ; pi/360
-  %th = call float @lml_tanf(float %hr)
+  %th = call float @pbrt_cpu_tanf(float %hr)
   store float %th, ptr %f3, align 4
 
   %custom = icmp ne i32 %has_sw, 0
@@ -3041,17 +3059,9 @@ set_sw:
 }
 
 
-; Normalized camera-space pinhole direction shared with PerspectiveCamera's
-; upper-left filter corner in We and PDF_We (before any lens perturbation).
-define dso_local %struct.Vec3f @pbrt_perspective_direction(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py) nounwind memory(none) {
-entry:
-  %d = call %struct.Vec3f @perspective_raster_direction(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py, i32 0)
-  ret %struct.Vec3f %d
-}
-
 ; axis: 0 = primary, 1 = dxCamera, 2 = dyCamera. Only the nonzero
 ; coordinate of each camera-space offset needs to be evaluated.
-define internal %struct.Vec3f @perspective_raster_direction(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py, i32 %axis) nounwind memory(none) {
+define dso_local %struct.Vec3f @pbrt_perspective_raster_point(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py, i32 %axis) nounwind memory(none) {
 entry:
   ; cameraFromRaster = Inverse(Perspective(fov, .01f, 1000.f)) * screenFromRaster.
   ; In the inverse of the sparse projective matrix the first three nonzero
@@ -3110,6 +3120,16 @@ offset_y:
 normalize:
   %xx = phi float [ %x0, %entry ], [ %xshift, %offset_x ], [ %x0, %offset_y ]
   %yy = phi float [ %y0, %entry ], [ %y0, %offset_x ], [ %yshift, %offset_y ]
+  %point = call %struct.Vec3f @pbrt_vec3_make(float %xx, float %yy, float %zz)
+  ret %struct.Vec3f %point
+}
+
+define internal %struct.Vec3f @perspective_raster_direction(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py, i32 %axis) nounwind memory(none) {
+entry:
+  %p = call %struct.Vec3f @pbrt_perspective_raster_point(float %th, float %sx0, float %sx1, float %sy0, float %sy1, float %rxf, float %ryf, float %px, float %py, i32 %axis)
+  %xx = extractvalue %struct.Vec3f %p, 0
+  %yy = extractvalue %struct.Vec3f %p, 1
+  %zz = extractvalue %struct.Vec3f %p, 2
   %yy2 = fmul float %yy, %yy
   %xy2_product = fmul float %xx, %xx
   %xy2 = fadd float %xy2_product, %yy2
@@ -3134,7 +3154,7 @@ entry:
 
 define dso_local %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, ptr %out_weight) nounwind {
 entry:
-  %r = call %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 0, ptr %out_weight)
+  %r = call %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 0, ptr %out_weight, ptr null)
   ret %struct.Ray %r
 }
 
@@ -3142,11 +3162,18 @@ declare void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none), %str
 
 define internal %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis) nounwind memory(read) {
 entry:
-  %r = call %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr null)
+  %r = call %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr null, ptr null)
   ret %struct.Ray %r
 }
 
-define internal %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr %out_weight) nounwind {
+define dso_local %struct.Ray @pbrt_camera_generate_ray_pdf(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, ptr %out_weight, ptr %out_pdf_dir) nounwind {
+entry:
+  store float 0.0, ptr %out_pdf_dir, align 4
+  %r = call %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 0, ptr %out_weight, ptr %out_pdf_dir)
+  ret %struct.Ray %r
+}
+
+define internal %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr %out_weight, ptr %out_pdf_dir) nounwind {
 entry:
   %ro_out = alloca %struct.Vec3f, align 16
   %rd_out = alloca %struct.Vec3f, align 16
@@ -3196,7 +3223,8 @@ entry:
   br i1 %is_real, label %k_real, label %k_std
 k_real:
   %lid = sub i32 %kind, 3
-  %r_real = call %struct.Ray @pbrt_realistic_generate_ray_weighted(ptr %cam, i32 %lid, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight)
+  %lens_frame = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %r_real = call %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %lens_frame, i32 %lid, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr %out_pdf_dir)
   ret %struct.Ray %r_real
 k_std:
   %has_ow_std = icmp ne ptr %out_weight, null
@@ -3219,10 +3247,18 @@ k_persp:
 k_ortho:
   %odx = fsub float %sx1, %sx0
   %ody = fsub float %sy1, %sy0
-  %osx.mul = fmul float %nx, %odx
+  ; screenFromRaster has two independently rounded inverse scales.
+  %oinvx = fdiv float 1.0, %odx
+  %oinvy = fdiv float 1.0, %ody
+  %ocx = fdiv float 1.0, %oinvx
+  %ocy = fdiv float 1.0, %oinvy
+  %orx = fdiv float 1.0, %rxf
+  %ory = fdiv float -1.0, %ryf
+  %omx = fmul float %ocx, %orx
+  %omy = fmul float %ocy, %ory
+  %osx.mul = fmul float %px, %omx
+  %osy.mul = fmul float %py, %omy
   %osx = fadd float %sx0, %osx.mul
-  %nody = fneg float %ody
-  %osy.mul = fmul float %ny, %nody
   %osy = fadd float %sy1, %osy.mul
   %oo = call %struct.Vec3f @pbrt_vec3_make(float %osx, float %osy, float 0.0)
   %od = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
@@ -3251,12 +3287,29 @@ k_sph_eqrect:
   br label %k_sph_join
 
 k_sph_eqarea:
-  ; WrapEqualAreaSquare(nx, ny)
-  %u_lt0 = fcmp olt float %nx, 0.0
-  %nu_a = fneg float %nx
-  %ov_a = fsub float 1.0, %ny
-  %u1 = select i1 %u_lt0, float %nu_a, float %nx
-  %v1 = select i1 %u_lt0, float %ov_a, float %ny
+  ; Reduce complete periods before reflecting across the remaining seam.
+  %lo_x = fcmp olt float %nx, -1.0
+  %hi_x = fcmp ogt float %nx, 2.0
+  %far_x = or i1 %lo_x, %hi_x
+  %half_x = fmul float %nx, 0.5
+  %tile_x = call float @llvm.floor.f32(float %half_x)
+  %shift_x = fmul float %tile_x, 2.0
+  %fold_x = fsub float %nx, %shift_x
+  %ux = select i1 %far_x, float %fold_x, float %nx
+  %lo_y = fcmp olt float %ny, -1.0
+  %hi_y = fcmp ogt float %ny, 2.0
+  %far_y = or i1 %lo_y, %hi_y
+  %half_y = fmul float %ny, 0.5
+  %tile_y = call float @llvm.floor.f32(float %half_y)
+  %shift_y = fmul float %tile_y, 2.0
+  %fold_y = fsub float %ny, %shift_y
+  %uy = select i1 %far_y, float %fold_y, float %ny
+  ; WrapEqualAreaSquare(ux, uy)
+  %u_lt0 = fcmp olt float %ux, 0.0
+  %nu_a = fneg float %ux
+  %ov_a = fsub float 1.0, %uy
+  %u1 = select i1 %u_lt0, float %nu_a, float %ux
+  %v1 = select i1 %u_lt0, float %ov_a, float %uy
   %u_gt1 = fcmp ogt float %u1, 1.0
   %nu_b = fsub float 2.0, %u1
   %ov_b = fsub float 1.0, %v1
@@ -3311,25 +3364,22 @@ to_world:
   %oc = phi %struct.Vec3f [ %ro_c, %chk_dof ], [ %ro_d, %do_dof ], [ %so, %k_sph_join ]
   %dc = phi %struct.Vec3f [ %rd_c, %chk_dof ], [ %rd_d, %do_dof ], [ %sd, %k_sph_join ]
   %m_p = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
+  ; Only the main ray receives an origin error offset. Transform auxiliary
+  ; origins as ordinary points and preserve the direction parameterization.
+  %primary = icmp eq i32 %axis, 0
+  br i1 %primary, label %main_ray, label %aux_ray
+main_ray:
   call void @pbrt_mat4_apply_ray_tmax(ptr %m_p, %struct.Vec3f %oc, %struct.Vec3f %dc, float 0.0, ptr %ro_out, ptr %rd_out, ptr %unused_limit)
-  %ow = load %struct.Vec3f, ptr %ro_out, align 16
-  %dw0 = load %struct.Vec3f, ptr %rd_out, align 16
-  ; GenerateRay already normalized the perspective direction in camera
-  ; space. Re-normalizing after a rigid transform can change even an
-  ; identity ray's low bits (and the RNG keyed by a subsequent shadow ray).
-  ; Keep LL's unit-ray invariant for scales and the other camera models.
-  %persp = icmp eq i32 %kind, 0
-  %wd2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dw0)
-  %err = fsub float %wd2, 1.0
-  %ae = call float @llvm.fabs.f32(float %err)
-  %unit = fcmp ole float %ae, f0x35800000 ; 8 * FLT_EPSILON
-  %keep = and i1 %persp, %unit
-  br i1 %keep, label %emit, label %renormalize
-renormalize:
-  %normalized = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dw0)
+  %main_o = load %struct.Vec3f, ptr %ro_out, align 16
+  %main_d = load %struct.Vec3f, ptr %rd_out, align 16
+  br label %emit
+aux_ray:
+  %aux_o = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m_p, %struct.Vec3f %oc)
+  %aux_d = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %dc)
   br label %emit
 emit:
-  %dw = phi %struct.Vec3f [ %dw0, %to_world ], [ %normalized, %renormalize ]
+  %ow = phi %struct.Vec3f [ %main_o, %main_ray ], [ %aux_o, %aux_ray ]
+  %dw = phi %struct.Vec3f [ %main_d, %main_ray ], [ %aux_d, %aux_ray ]
   %r0 = insertvalue %struct.Ray poison, %struct.Vec3f %ow, 0
   %r1 = insertvalue %struct.Ray %r0, %struct.Vec3f %dw, 1
   %r2 = insertvalue %struct.Ray %r1, float %time, 2

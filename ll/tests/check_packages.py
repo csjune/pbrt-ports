@@ -34,6 +34,9 @@ OPTIONAL = {
 
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
+    'cpu_math.ll': {'pm_fma': {'0'}},
+    'cpu_helpers.ll': {'pbrt_cpu_erfinv': {'radicand', 'denominator'} |
+                       {f'{prefix}{i}' for prefix in ('m', 't') for i in range(8)}},
     'parser.ll': {'scene_matrix_product': {'sum'}},
     'lights.ll': {'pbrt_equal_area_sphere_to_square': {'p6', 'p5', 'p4', 'p3', 'p2', 'phi0'}},
     'bssrdf.ll': {
@@ -54,16 +57,13 @@ REQUIRED = {
 
 def required_sites(fp64):
     sites = REQUIRED.copy()
-    suffix = '_f32' if fp64 else ''  # FastExp stays in binary32
     sites['spectrum.ll'] = {
         'pbrt_rgb_poly4_eval': {'t0', 'x'}, 'pbrt_rgb_sigmoid_poly_sample4': {'t0', 'x'},
-        'pbrt_fast_exp' + suffix: {'q2', 'q1', 'p'}, 'pbrt_fast_exp4' + suffix: {'q2', 'q1', 'p'},
     }
     if fp64:
         sites['float_bits.ll'] = {f'pbrt_{op}_of_products': {'value', 'error'}
                                   for op in ('sum', 'diff')}
     else:
-        sites['spectrum.ll']['visible_cosh'] = {'a', 'b', 'fit'}
         sites['media.ll'] = {'nvdb_world_to_index_vec3r': {'rx0', 'rx', 'ry0', 'ry', 'rz0', 'rz'}}
         sites['mlt.ll'] = {'pbrt_mlt_erf_inv': {'r'} | {f'tail{i}' for i in range(8)} |
                                           {f'middle{i}' for i in range(9)}}
@@ -72,7 +72,8 @@ def required_sites(fp64):
 
 # LML may use a wider monotone lerp or contract vector dots. CPU v4 does not.
 GENERIC_ROUNDING = re.compile(
-    r'@lml_(?:lerpf|lerp_f64|vec3_(?:dot|abs_dot|len_sq|len|normalize|face_forward)(?:_f32|_f64)?)\('
+    r'@lml_(?:(?:safe_|sampling_)?(?:a?(?:sin|cos|tan)h?|atan2|sincos|log(?:1p|2|4|10)?|'
+    r'exp(?:2|4|m1)?|pow|erf(?:c|inv)?|cbrt|ldexp|fmod)(?:f|_f64)?|lerpf|lerp_f64|vec3_(?:dot|abs_dot|len_sq|len|normalize|face_forward)(?:_f32|_f64)?)\('
 )
 
 

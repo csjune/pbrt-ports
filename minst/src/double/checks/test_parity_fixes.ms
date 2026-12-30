@@ -1076,20 +1076,20 @@ fn test_gbuffer_samples() {
 
 fn test_exp_rounding() {
     let d0: f64 = sampling.sample_exponential(1.1920928955078125e-7, 1.0)
-    let p0: bool = approx_f(d0, 1.1920928955078125e-7, 1e-6)
+    let p0: bool = mem.f64_bits(d0) == 0x3e80000010000015
     let d1: f64 = sampling.sample_exponential(0.22053861618041992, 1.0)
-    let p1: bool = approx_f(d1, 0.24915213882923126, 1e-6)
+    let p1: bool = mem.f64_bits(d1) == 0x3fcfe4379006ee21
     let d2: f64 = sampling.sample_exponential(0.44454240798950195, 1.0)
-    let p2: bool = approx_f(d2, 0.5879630446434021, 1e-6)
+    let p2: bool = mem.f64_bits(d2) == 0x3fe2d097cffebf09
     let d3: f64 = sampling.sample_exponential(0.6650847792625427, 1.0)
-    let p3: bool = approx_f(d3, 1.093877911567688, 1e-6)
+    let p3: bool = mem.f64_bits(d3) == 0x3ff180860fe7cb4c
     let a: bool = p0 && p1
     let b: bool = p2 && p3
-    let u: f64 = 1.0 / 10.0
-    let rounded: f64 = 1.0 - (1.0 - u)
+    // 2^-65 gives a nonzero distance even though 1-u rounds to one.
+    let u: f64 = mem.f64_from_bits(0x3be0000000000000)
     let direct: f64 = sampling.sample_exponential(u, 2.0)
     let inverse: f64 = sampling.sample_exponential_with_inv_rate(u, 0.5)
-    let ref: f64 = sampling.sample_exponential(rounded, 2.0)
+    let ref: f64 = u * 0.5
     let rate_ok: bool = direct == ref
     let both: bool = rate_ok && (inverse == ref)
     ffi.lml_test_record(mem.literal("parity/exponential_rounding"), ((a && b) && both) as i32)
@@ -1097,10 +1097,11 @@ fn test_exp_rounding() {
 
 fn test_fp_math() {
     let t: f64 = sampling.sample_exponential_with_inv_rate(0.9999999999999999, 1.0)
-    let a: bool = approx_f(t, 36.7368005696771, 1e-6)
-    let edge: f64 = sampling.sample_exponential_with_inv_rate(1.0, 0.5)
-    let b: bool = approx_f(edge, 18.36840028483855, 1e-6)
-    let both: bool = a && b
+    let a = mem.f64_bits(t) == 0x40425e4f7b2737fa
+    // Exactly one corresponds to an infinite flight in the CPU integrator.
+    let edge = sampling.sample_exponential_with_inv_rate(1.0, 0.5)
+    let direct_edge = sampling.sample_exponential(1.0, 2.0)
+    let both = a && mem.f64_bits(edge) == 0x7ff0000000000000 && mem.f64_bits(direct_edge) == 0x7ff0000000000000
     let dt: f64 = sampling.sample_exponential(0.5, 2.938735877055719e-39)
     let direct: bool = approx_f(dt * 2.938735877055719e-39, 0.6931471805599453, 1.1920928955078125e-7)
     ffi.lml_test_record(mem.literal("parity/full_exponential_tail"), (both && direct) as i32)

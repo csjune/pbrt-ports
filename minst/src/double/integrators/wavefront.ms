@@ -340,7 +340,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
     let wi_ph_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let p_l_a: usize = mem.stack(8, 8)
     let dt_t_a: usize = mem.stack(8, 8)
-    let dt_rl_a: usize = mem.stack(8, 8)
+    let dt_rl_a: usize = mem.stack(32, 32)
     let dt_g_a: usize = mem.stack(8, 8)
     let dt_L_a: usize = mem.stack(32, 32)
     let ik_v: i32 = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
@@ -408,10 +408,8 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                 var visit_sca_nee: bool = false
                 var visit_unsc_route: bool = false
                 codec.write_f64x4(dt_L_a, L0)
-                let dt_ru_avg: f64 = spectrum.spec_avg(ru0)
-                let dt_ru_pos: bool = dt_ru_avg > 0.0
-                let dt_iru: f64 = if dt_ru_pos { 1.0 / (if dt_ru_pos { dt_ru_avg } else { 1.0 }) } else { 0.0 }
-                let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_ptr, ro, rd_n, tmax_m, um0, u_mode, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, b0, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
+                codec.write_f64x4(dt_rl_a, rl0)
+                let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_ptr, ro, rd_n, tmax_m, um0, u_mode, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, b0, ru0, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
                 var mt_sca: f64 = 0.0
                 var gm_sca: f64 = 0.0
                 var b_sc_f: rec.F64x4 = rec.zero_f64x4()
@@ -437,9 +435,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                                 visit_sca_nee = true
                             }
                         } else {
-                            let dt_rl_sc: f64 = mem.load_f64(dt_rl_a)
-                            let dt_vrl: rec.F64x4 = wf_splat4(dt_rl_sc)
-                            let rl_dt: rec.F64x4 = vec.fmul_f64x4(rl0, dt_vrl)
+                            let rl_dt = codec.read_f64x4(dt_rl_a)
                             codec.write_f64x4(b_p, b0)
                             codec.write_f64x4(ru_p, ru0)
                             codec.write_f64x4(rl_p, rl_dt)
@@ -519,12 +515,11 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                                 let pem: f64 = mj0 * Tm_ev.x
                                 if pem > 0.0 {
                                     let vpem: rec.F64x4 = wf_splat4(pem)
-                                    let bp: rec.F64x4 = vec.fdiv_f64x4(vec.fmul_f64x4(b_in, Tm_ev), vpem)
                                     let re: rec.F64x4 = vec.fdiv_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(ru_in, smaj), Tm_ev), vpem)
                                     let re_avg: f64 = spectrum.spec_avg(re)
                                     if re_avg > 0.0 {
-                                        let vre: rec.F64x4 = wf_splat4(re_avg)
-                                        let L_em_v: rec.F64x4 = vec.fadd_f64x4(L_in, vec.fdiv_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(bp, sa), le), vre))
+                                        let vre: rec.F64x4 = wf_splat4(pem * re_avg)
+                                        let L_em_v: rec.F64x4 = vec.fadd_f64x4(L_in, vec.fdiv_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(b_in, sa), Tm_ev), le), vre))
                                         L_em = L_em_v
                                     } else {
                                         L_em = L_in
@@ -536,18 +531,12 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                                 L_em = L_in
                             }
                             ss0 = ss.x
-                            let pa: f64 = sa.x / mj0
-                            let ps: f64 = ss0 / mj0
-                            let pas: f64 = pa + ps
-                            let pn0: f64 = (1.0 - pa) - ps
-                            let ptot: f64 = pas + (if pn0 > 0.0 { pn0 } else { 0.0 })
-                            let uev = u_mode
-                            let usc: f64 = uev * ptot
-                            if usc < pa {
+                            let event = media.medium_event_mode(sa.x, ss0, mj0, u_mode)
+                            if event == 0 {
                                 exit_in_loop = 2
                                 break
                             }
-                            if usc < pas {
+                            if event == 1 {
                                 exit_in_loop = 3
                                 break
                             }
@@ -1212,9 +1201,8 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let ltmax_a: usize = mem.stack(8, 8)
-    let rt_tr_a: usize = mem.stack(8, 8)
-    let rt_rl_a: usize = mem.stack(8, 8)
-    let rt_ru_a: usize = mem.stack(8, 8)
+    let rt_tr_a: usize = mem.stack(32, 32)
+    let rt_ru_a: usize = mem.stack(32, 32)
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
@@ -1319,24 +1307,14 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                         var visit_rt_gen_init: bool = false
                         let rt_tmax0: f64 = wf_spec4_max(T_ray)
                         if rt_tmax0 > 0.0 {
-                            let rt_rl_avg: f64 = spectrum.spec_avg(rl_t)
-                            let rt_ru_avg: f64 = spectrum.spec_avg(ru_t)
-                            let rt_rl_n: f64 = rt_rl_avg / rt_tmax0
-                            let rt_ru_n: f64 = rt_ru_avg / rt_tmax0
-                            let rt_ach: i32 = media.medium_nvdb_ratio_track_achrom(med_ptr, lro, lrd_u, seg_tmax, tile_acc_d, rng, 1.0, rt_rl_n, rt_ru_n, rt_tr_a, rt_rl_a, rt_ru_a)
+                            let rt_ach: i32 = media.medium_nvdb_ratio_track(med_ptr, lro, lrd_u, seg_tmax, tile_acc_d, rng, T_ray, rl_t, ru_t, rt_tr_a, rt_ru_a)
                             if rt_ach != 0 {
-                                let rt_sc_tr: f64 = mem.load_f64(rt_tr_a)
-                                if !(rt_sc_tr > 0.0) {
+                                let Tr_ach = codec.read_f64x4(rt_tr_a)
+                                if spectrum.spec_is_black(Tr_ach) != 0 {
                                     exit_tr_loop = 1
                                     break
                                 }
-                                let rt_vtr: rec.F64x4 = wf_splat4(rt_sc_tr)
-                                let Tr_ach: rec.F64x4 = vec.fmul_f64x4(T_ray, rt_vtr)
-                                let rt_ru_raw: f64 = mem.load_f64(rt_ru_a)
-                                let rt_has_ru: bool = rt_ru_n > 0.0
-                                let rt_sc_ru: f64 = if rt_has_ru { rt_ru_raw / (if rt_has_ru { rt_ru_n } else { 1.0 }) } else { 0.0 }
-                                let rt_vru: rec.F64x4 = wf_splat4(rt_sc_ru)
-                                let ru_ach: rec.F64x4 = vec.fmul_f64x4(ru_t, rt_vru)
+                                let ru_ach = codec.read_f64x4(rt_ru_a)
                                 T_after_med = Tr_ach
                                 rl_after_med = rl_t
                                 ru_after_med = ru_ach
@@ -1388,8 +1366,8 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                                         exit_rt_in = 0
                                         break
                                     }
-                                    let st_tot: rec.F64x4 = media.medium_sample_sigma_t_ray(med_ptr, lro, lrd_u, tn, lams, tile_acc_d, mcache)
-                                    let sn: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(smaj, st_tot))
+                                    let rt_mp = media.medium_sample_point_ray(med_ptr, lro, lrd_u, tn, lams, tile_acc_d, tile_acc_t, mcache)
+                                    let sn: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(vec.fsub_f64x4(smaj, rt_mp.sigma_a), rt_mp.sigma_s))
                                     let ea: rec.F64x4 = wf_exp_neg_dt(smaj, tn - tc)
                                     let Tm_h: rec.F64x4 = vec.fmul_f64x4(Tm_in, ea)
                                     let prt: f64 = Tm_h.x * mj0

@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use common.number
 use formats.display
 use formats.image
 use formats.image_io
@@ -48,30 +49,10 @@ fn parse_i64_strict(s: usize, out: usize) -> i32 {
 }
 
 fn parse_f32_strict(s: usize, out: usize) -> i32 {
-    let endp: usize = mem.stack(8, 8)
     if s == 0 {
         return 0
     }
-    let c0: u8 = mem.load_u8(s)
-    if c0 == 0 {
-        return 0
-    }
-    mem.store_usize(endp, 0)
-    let ok_value: i32 = ffi.lml_parse_f32(s, endp, out)
-    if ok_value == 0 {
-        return 0
-    }
-    let ep: usize = mem.load_usize(endp)
-    if ep == 0 {
-        return 0
-    }
-    let ec: u8 = mem.load_u8(ep)
-    if ec != 0 {
-        return 0
-    }
-    let v: f32 = mem.load_f32(out)
-    let av: f32 = ffi.fabs_f32(v)
-    return (av < mem.f32_from_bits(0x7f800000)) as i32
+    return number.store(s, ffi.lml_str_len(s) as usize, true, true, out) as i32
 }
 
 fn has_comma(s: usize) -> i32 {
@@ -154,62 +135,32 @@ fn parse_csv_i64_n(s: usize, out: usize, n: i32) -> i32 {
     return if exit_item_loop == 0 { 0 } else { is_nul as i32 }
 }
 
+// Convert slices directly so exact decimal subnormals and long inputs
+// are never cut at the old 63-byte temporary-buffer limit.
 fn parse_csv_f32_n(s: usize, out: usize, n: i32) -> i32 {
-    let tok: usize = mem.stack(64, 1)
     if s == 0 {
         return 0
     }
-    var idx: i32 = 0
-    var cur: usize = s
-    var is_nul: bool = false
-    var exit_item_loop: i32 = 0
-    loop {
-        var cp: usize = cur
-        var len_value: i32 = 0
-        var is_c: bool = false
-        var exit_copy_loop: i32 = 0
-        loop {
-            let ch: u8 = mem.load_u8(cp)
-            is_nul = ch == 0
-            is_c = ch == 44
-            if is_nul || is_c {
-                exit_copy_loop = 0
-                break
-            }
-            if len_value >= 63 {
-                exit_copy_loop = 1
-                break
-            }
-            mem.store_u8(tok + len_value as i64 as usize, ch)
-            let cp1: usize = cp + 1
-            let len1: i32 = len_value + 1
-            cp = cp1
-            len_value = len1
+    var cur = s
+    var i: i32 = 0
+    while i < n {
+        let first = cur
+        while mem.load_u8(cur) != 0 && mem.load_u8(cur) != 44 {
+            cur = cur + 1
         }
-        if exit_copy_loop != 0 {
-            exit_item_loop = 0
-            break
+        if !number.store(first, cur - first, true, true, out + i as usize * 4) {
+            return 0
         }
-        mem.store_u8(tok + len_value as i64 as usize, 0)
-        let ok_value: i32 = parse_f32_strict(tok, out + idx as i64 as usize * 4)
-        if ok_value == 0 {
-            exit_item_loop = 0
-            break
+        i = i + 1
+        if i == n {
+            return (mem.load_u8(cur) == 0) as i32
         }
-        let idx1: i32 = idx + 1
-        if idx1 >= n {
-            exit_item_loop = 1
-            break
+        if mem.load_u8(cur) != 44 {
+            return 0
         }
-        if !is_c {
-            exit_item_loop = 0
-            break
-        }
-        let cur_next: usize = cp + 1
-        idx = idx1
-        cur = cur_next
+        cur = cur + 1
     }
-    return if exit_item_loop == 0 { 0 } else { is_nul as i32 }
+    return 0
 }
 
 fn usage() -> usize {
@@ -1003,7 +954,9 @@ pub fn entry() -> i32 {
                         let ry1_a: i32 = if ry1_r < 0 { 0 } else { ry1_r }
                         let ry1: i32 = if ry1_a > fh { fh } else { ry1_a }
                         let emp_rx: bool = rx0 >= rx1
-                        if !(emp_rx || (ry0 >= ry1)) {
+                        if emp_rx || (ry0 >= ry1) {
+                            args_log.err_value(mem.literal("Empty pixel bounds.\n"))
+                        } else {
                             film_camera.film_free(flm)
                             let fok_r: i32 = film_camera.film_init(flm, fw, fh, rx0, ry0, rx1, ry1, fmc, flt_copy)
                             if fok_r != 0 {

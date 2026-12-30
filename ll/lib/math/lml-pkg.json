@@ -16,6 +16,8 @@
     "lml-ext/color": "github:lml-pkg/lml-ext@main#color"
   },
   "sources": [
+    "cpu_math.ll",
+    "cpu_helpers.ll",
     "float_bits.ll",
     "linalg_shims.ll",
     "spectrum.ll"

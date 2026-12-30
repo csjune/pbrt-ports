@@ -13,19 +13,44 @@
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
 }
-; Returned by @pbrt_realistic_camera_sample_wi:
-;   0:We (float scalar importance), 1:wi (unit dir from ref_p to lens),
-;   2:pdf, 3:p_lens (world pos on lens), 4:p_raster (pixel coords), 5:valid
-%struct.RealisticCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec2f, i32 }
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
+%struct.CameraEvaluation = type { float, float, float, %struct.Vec2f }
 
 ; Lens element: curvatureRadius (m), thickness (m), eta, apertureRadius (m)
 %struct.Bounds2f = type { float, float, float, float }
 %struct.LensElement = type { float, float, float, float }
-%struct.LensStack = type { [32 x %struct.LensElement], i32, float, float, [64 x %struct.Bounds2f], float, float, float } ; elems, count, rear_z, rear_r, exit_pupil_bounds, focus_dist, film_diag_m, orig_rear_z
-
+; 0 elements, 1 count, 2 rear z, 3 rear radius, 4 exit pupil bounds,
+; 5 focus distance, 6 diagonal, 7 unfocused rear z, 8 aperture image,
+; 9 image support radius, 10 front z, 11 aperture, 12 cap height, 13 area.
+%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.LensStack = type {
+  [32 x %struct.LensElement], i32, float, float, [64 x %struct.Bounds2f],
+  float, float, float, %struct.PbrtImage, float, float, float, float, float
+}
 @g_lens_stacks = internal global [16 x %struct.LensStack] zeroinitializer, align 8
-@g_lens_cnt = internal global i32 0, align 4
+@g_lens_slots = internal global i32 0, align 4
 
+declare i32 @llvm.cttz.i32(i32, i1 immarg)
+declare float @llvm.floor.f32(float)
+declare float @llvm.copysign.f32(float, float)
+declare float @pbrt_cpu_expf(float)
+declare float @pbrt_cpu_sinf(float)
+declare float @pbrt_cpu_cosf(float)
+declare i32 @lml_str_eq(ptr, ptr)
+declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
+declare void @pbrt_warn(ptr)
+declare i32 @pbrt_image_read(ptr, ptr)
+declare i32 @pbrt_image_init(ptr, i32, i32, i32, i32, i32)
+declare void @pbrt_image_free(ptr)
+declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
+declare void @pbrt_image_set_channel(ptr, i32, i32, i32, float)
+declare float @pbrt_add_then_next_up(float, float)
+declare float @pbrt_diff_of_products(float, float, float, float)
+declare void @pbrt_xform_identity(ptr)
+declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
+declare float @pbrt_vec3_len(%struct.Vec3f)
 declare ptr @pbrt_read_entire_file(ptr, ptr)
 declare void @lml_free(ptr)
 declare i32 @lml_parse_f32(ptr, ptr, ptr)
@@ -48,26 +73,409 @@ declare %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f)
 declare i32 @pbrt_refract(%struct.Vec3f, %struct.Vec3f, float, ptr, ptr)
 declare float @pbrt_radical_inverse_indexed(i32, i64)
 
+; Every camera owns a slot until scene destruction. Free the image before
+; publishing the slot so independent scene loads may safely reuse it.
+define dso_local void @pbrt_realistic_lens_release(i32 %id) nounwind {
+entry:
+  %valid = icmp ult i32 %id, 16
+  br i1 %valid, label %release, label %done
+release:
+  %index = zext nneg i32 %id to i64
+  %stk = getelementptr inbounds [16 x %struct.LensStack], ptr @g_lens_stacks, i64 0, i64 %index
+  %image = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 8
+  call void @pbrt_image_free(ptr %image)
+  store %struct.LensStack zeroinitializer, ptr %stk, align 8
+  %bit = shl i32 1, %id
+  %keep = xor i32 %bit, -1
+  %old = atomicrmw and ptr @g_lens_slots, i32 %keep release, align 4
+  br label %done
+done:
+  ret void
+}
+
+@mask_gaussian = private unnamed_addr constant [9 x i8] c"gaussian\00", align 1
+@mask_square = private unnamed_addr constant [7 x i8] c"square\00", align 1
+@mask_pentagon = private unnamed_addr constant [9 x i8] c"pentagon\00", align 1
+@mask_star = private unnamed_addr constant [5 x i8] c"star\00", align 1
+
+define dso_local i32 @pbrt_aperture_kind(ptr %name) nounwind {
+entry:
+  %g = call i32 @lml_str_eq(ptr %name, ptr @mask_gaussian)
+  %s = call i32 @lml_str_eq(ptr %name, ptr @mask_square)
+  %p = call i32 @lml_str_eq(ptr %name, ptr @mask_pentagon)
+  %r = call i32 @lml_str_eq(ptr %name, ptr @mask_star)
+  %gaussian = icmp ne i32 %g, 0
+  %square = icmp ne i32 %s, 0
+  %pentagon = icmp ne i32 %p, 0
+  %star = icmp ne i32 %r, 0
+  %a = select i1 %gaussian, i32 1, i32 0
+  %b = select i1 %square, i32 2, i32 %a
+  %c = select i1 %pentagon, i32 5, i32 %b
+  %d = select i1 %star, i32 10, i32 %c
+  ret i32 %d
+}
+
+define internal void @aperture_vertices(ptr %vertices, i32 %n) nounwind {
+entry:
+  %star = icmp eq i32 %n, 10
+  %a = call float @pbrt_cpu_cosf(float f0x3FA0D97C)
+  %b = call float @pbrt_cpu_cosf(float f0x3F20D97C)
+  %inner = fdiv float %a, %b
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %j = sub i32 9, %i
+  %even = shl i32 %i, 1
+  %index = select i1 %star, i32 %j, i32 %even
+  %k = sitofp i32 %index to float
+  %t = fmul float f0x40490FDB, %k
+  %angle = fdiv float %t, 5.0
+  %s = call float @pbrt_cpu_sinf(float %angle)
+  %c = call float @pbrt_cpu_cosf(float %angle)
+  %parity = and i32 %j, 1
+  %outer = icmp ne i32 %parity, 0
+  %rs = select i1 %outer, float 1.0, float %inner
+  %r = select i1 %star, float %rs, float f0x3F4CCCCD
+  %vx = select i1 %star, float %c, float %s
+  %vy = select i1 %star, float %s, float %c
+  %x = fmul float %r, %vx
+  %y = fmul float %r, %vy
+  %v0 = insertvalue %struct.Vec2f poison, float %x, 0
+  %v = insertvalue %struct.Vec2f %v0, float %y, 1
+  %dst = getelementptr inbounds %struct.Vec2f, ptr %vertices, i32 %i
+  store %struct.Vec2f %v, ptr %dst, align 4
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
+define internal float @aperture_shape(float %x, float %y, i32 %n, ptr %vertices) nounwind {
+entry:
+  switch i32 %n, label %polygon [
+    i32 1, label %gaussian
+    i32 2, label %square
+  ]
+gaussian:
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %d = fadd float %xx, %yy
+  %neg = fneg float %d
+  %v = call float @pbrt_cpu_expf(float %neg)
+  %edge = call float @pbrt_cpu_expf(float -1.0)
+  %raw = fsub float %v, %edge
+  %value = call float @llvm.maxnum.f32(float 0.0, float %raw)
+  ret float %value
+square:
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %sx = fcmp olt float %ax, 0.5
+  %sy = fcmp olt float %ay, 0.5
+  %inside = and i1 %sx, %sy
+  %sq = select i1 %inside, float 4.0, float 0.0
+  ret float %sq
+polygon:
+  %last = sub i32 %n, 1
+  %lp = getelementptr inbounds %struct.Vec2f, ptr %vertices, i32 %last
+  %initial = load %struct.Vec2f, ptr %lp, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %polygon ], [ %next, %loop ]
+  %a = phi %struct.Vec2f [ %initial, %polygon ], [ %b, %loop ]
+  %winding = phi i32 [ 0, %polygon ], [ %sum, %loop ]
+  %bp = getelementptr inbounds %struct.Vec2f, ptr %vertices, i32 %i
+  %b = load %struct.Vec2f, ptr %bp, align 4
+  %x0 = extractvalue %struct.Vec2f %a, 0
+  %y0 = extractvalue %struct.Vec2f %a, 1
+  %x1 = extractvalue %struct.Vec2f %b, 0
+  %y1 = extractvalue %struct.Vec2f %b, 1
+  %dx = fsub float %x, %x0
+  %dy = fsub float %y, %y0
+  %ex = fsub float %x1, %x0
+  %ey = fsub float %y1, %y0
+  %da = fmul float %dx, %ey
+  %db = fmul float %dy, %ex
+  %positive = fcmp ogt float %da, %db
+  %negative = fcmp olt float %da, %db
+  %below0 = fcmp ole float %y0, %y
+  %below1 = fcmp ole float %y1, %y
+  %crossed = xor i1 %below0, %below1
+  %up = select i1 %positive, i32 1, i32 0
+  %down = select i1 %negative, i32 -1, i32 0
+  %delta = select i1 %below0, i32 %up, i32 %down
+  %step = select i1 %crossed, i32 %delta, i32 0
+  %sum = add i32 %winding, %step
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %n
+  br i1 %more, label %loop, label %done
+done:
+  %in = icmp ne i32 %sum, 0
+  %result = uitofp i1 %in to float
+  ret float %result
+}
+
+; Decode one or three channels, flip vertically and normalize the stop's
+; integral to the area pi of the unit disk. The mask remains FP32 in FP64.
+define internal i1 @load_aperture(ptr %stk, ptr %name) nounwind {
+entry:
+  %vertices = alloca [10 x %struct.Vec2f], align 8
+  %src = alloca %struct.PbrtImage, align 8
+  store %struct.PbrtImage zeroinitializer, ptr %src, align 8
+  %dst = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 8
+  %kind = call i32 @pbrt_aperture_kind(ptr %name)
+  %input = icmp eq i32 %kind, 0
+  br i1 %input, label %decode, label %builtin
+decode:
+  %loaded = call i32 @pbrt_image_read(ptr %name, ptr %src)
+  %read = icmp ne i32 %loaded, 0
+  br i1 %read, label %dimensions, label %fail
+dimensions:
+  %data = load %struct.PbrtImage, ptr %src, align 8
+  %width = extractvalue %struct.PbrtImage %data, 0
+  %height = extractvalue %struct.PbrtImage %data, 1
+  %channels = extractvalue %struct.PbrtImage %data, 2
+  %wok = icmp sgt i32 %width, 0
+  %hok = icmp sgt i32 %height, 0
+  %sizeok = and i1 %wok, %hok
+  %mono = icmp eq i32 %channels, 1
+  %rgb = icmp sge i32 %channels, 3
+  %chok = or i1 %mono, %rgb
+  %valid = and i1 %sizeok, %chok
+  br i1 %valid, label %init, label %fail
+builtin:
+  %poly = icmp sge i32 %kind, 5
+  br i1 %poly, label %polygon, label %init
+polygon:
+  call void @aperture_vertices(ptr %vertices, i32 %kind)
+  br label %init
+init:
+  %w = phi i32 [ 256, %builtin ], [ 256, %polygon ], [ %width, %dimensions ]
+  %h = phi i32 [ 256, %builtin ], [ 256, %polygon ], [ %height, %dimensions ]
+  %color = phi i1 [ false, %builtin ], [ false, %polygon ], [ %rgb, %dimensions ]
+  %init_result = call i32 @pbrt_image_init(ptr %dst, i32 %w, i32 %h, i32 1, i32 2, i32 0)
+  %allocated = icmp ne i32 %init_result, 0
+  br i1 %allocated, label %setup, label %fail
+setup:
+  %wf = sitofp i32 %w to float
+  %hf = sitofp i32 %h to float
+  %last = sub i32 %h, 1
+  br label %loop
+loop:
+  %x = phi i32 [ 0, %setup ], [ %xn, %advance ]
+  %y = phi i32 [ 0, %setup ], [ %yn, %advance ]
+  %sum = phi float [ 0.0, %setup ], [ %total, %advance ]
+  %limit = phi float [ 0.0, %setup ], [ %max2, %advance ]
+  %sy = sub i32 %last, %y
+  %xf = sitofp i32 %x to float
+  %yf = sitofp i32 %y to float
+  %tx = fmul float %xf, 2.0
+  %ty = fmul float %yf, 2.0
+  %cx = fadd float %tx, 1.0
+  %cy = fadd float %ty, 1.0
+  br i1 %input, label %pixel, label %shape
+pixel:
+  %red = call float @pbrt_image_get_channel(ptr %src, i32 %x, i32 %sy, i32 0, i32 0)
+  br i1 %color, label %average, label %write
+average:
+  %green = call float @pbrt_image_get_channel(ptr %src, i32 %x, i32 %sy, i32 1, i32 0)
+  %blue = call float @pbrt_image_get_channel(ptr %src, i32 %x, i32 %sy, i32 2, i32 0)
+  %rg = fadd float %red, %green
+  %all = fadd float %rg, %blue
+  %gray = fdiv float %all, 3.0
+  br label %write
+shape:
+  %fx = fdiv float %cx, %wf
+  %fy = fdiv float %cy, %hf
+  %u = fsub float %fx, 1.0
+  %v = fsub float 1.0, %fy
+  %sh = call float @aperture_shape(float %u, float %v, i32 %kind, ptr %vertices)
+  br label %write
+write:
+  %value = phi float [ %red, %pixel ], [ %gray, %average ], [ %sh, %shape ]
+  call void @pbrt_image_set_channel(ptr %dst, i32 %x, i32 %y, i32 0, float %value)
+  %stored = call float @pbrt_image_get_channel(ptr %dst, i32 %x, i32 %y, i32 0, i32 0)
+  %total = fadd float %sum, %stored
+  %active = fcmp one float %value, 0.0
+  br i1 %active, label %footprint, label %advance
+footprint:
+  %ox = fsub float %cx, %wf
+  %oy = fsub float %cy, %hf
+  %ax = call float @llvm.fabs.f32(float %ox)
+  %ay = call float @llvm.fabs.f32(float %oy)
+  %ex = fadd float %ax, 2.0
+  %ey = fadd float %ay, 2.0
+  %dx = fdiv float %ex, %wf
+  %dy = fdiv float %ey, %hf
+  %dx2 = fmul float %dx, %dx
+  %dy2 = fmul float %dy, %dy
+  %d2 = fadd float %dx2, %dy2
+  %larger = call float @llvm.maxnum.f32(float %limit, float %d2)
+  br label %advance
+advance:
+  %max2 = phi float [ %limit, %write ], [ %larger, %footprint ]
+  %x1 = add i32 %x, 1
+  %end = icmp eq i32 %x1, %w
+  %inc = zext i1 %end to i32
+  %xn = select i1 %end, i32 0, i32 %x1
+  %yn = add i32 %y, %inc
+  %more = icmp slt i32 %yn, %h
+  br i1 %more, label %loop, label %finish
+finish:
+  %pos = fcmp ogt float %total, 0.0
+  %finite = fcmp olt float %total, f0x7F800000
+  %ok = and i1 %pos, %finite
+  br i1 %ok, label %normalize, label %fail
+normalize:
+  call void @pbrt_image_free(ptr %src)
+  %w64 = zext nneg i32 %w to i64
+  %h64 = zext nneg i32 %h to i64
+  %n = mul i64 %w64, %h64
+  %nf = sitofp i64 %n to float
+  %mean = fdiv float %total, %nf
+  %scale = fdiv float f0x3F490FDB, %mean
+  %radius = call float @llvm.sqrt.f32(float %max2)
+  %expanded = call float @pbrt_add_then_next_up(float %radius, float 0.0)
+  %rp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  store float %expanded, ptr %rp, align 4
+  br label %scale_loop
+scale_loop:
+  %ix = phi i32 [ 0, %normalize ], [ %ixn, %scale_loop ]
+  %iy = phi i32 [ 0, %normalize ], [ %iyn, %scale_loop ]
+  %old = call float @pbrt_image_get_channel(ptr %dst, i32 %ix, i32 %iy, i32 0, i32 0)
+  %new = fmul float %old, %scale
+  call void @pbrt_image_set_channel(ptr %dst, i32 %ix, i32 %iy, i32 0, float %new)
+  %ix1 = add i32 %ix, 1
+  %row_end = icmp eq i32 %ix1, %w
+  %increment = zext i1 %row_end to i32
+  %ixn = select i1 %row_end, i32 0, i32 %ix1
+  %iyn = add i32 %iy, %increment
+  %again = icmp slt i32 %iyn, %h
+  br i1 %again, label %scale_loop, label %done
+done:
+  ret i1 true
+fail:
+  call void @pbrt_image_free(ptr %src)
+  call void @pbrt_image_free(ptr %dst)
+  store %struct.PbrtImage zeroinitializer, ptr %dst, align 8
+  ret i1 false
+}
+
+define internal float @stop_texel(ptr %image, i32 %w, i32 %h, i32 %x, i32 %y) nounwind {
+entry:
+  %xok = icmp ult i32 %x, %w
+  %yok = icmp ult i32 %y, %h
+  %inside = and i1 %xok, %yok
+  br i1 %inside, label %read, label %black
+read:
+  %v = call float @pbrt_image_get_channel(ptr %image, i32 %x, i32 %y, i32 0, i32 0)
+  ret float %v
+black:
+  ret float 0.0
+}
+
+define internal float @stop_transmission(ptr %stk, %struct.Vec3f %p, float %radius) nounwind {
+entry:
+  %rp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  %support = load float, ptr %rp, align 4
+  %limit = fmul float %support, %radius
+  %max2 = fmul float %limit, %limit
+  %px = extractvalue %struct.Vec3f %p, 0
+  %py = extractvalue %struct.Vec3f %p, 1
+  %xx = fmul float %px, %px
+  %yy = fmul float %py, %py
+  %d2 = fadd float %xx, %yy
+  %inside = fcmp ole float %d2, %max2
+  %positive = fcmp ogt float %radius, 0.0
+  %valid = and i1 %inside, %positive
+  br i1 %valid, label %project, label %black
+project:
+  %image = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 8
+  %hp = getelementptr inbounds %struct.PbrtImage, ptr %image, i64 0, i32 1
+  %w = load i32, ptr %image, align 4
+  %h = load i32, ptr %hp, align 4
+  %wf = sitofp i32 %w to float
+  %hf = sitofp i32 %h to float
+  %x0 = fdiv float %px, %radius
+  %y0 = fdiv float %py, %radius
+  %x1 = fadd float %x0, 1.0
+  %y1 = fadd float %y0, 1.0
+  %u = fmul float %x1, 0.5
+  %v = fmul float %y1, 0.5
+  %tx = fmul float %u, %wf
+  %ty = fmul float %v, %hf
+  %x = fsub float %tx, 0.5
+  %y = fsub float %ty, 0.5
+  %xlo = fcmp ogt float %x, -1.0
+  %ylo = fcmp ogt float %y, -1.0
+  %xhi = fcmp olt float %x, %wf
+  %yhi = fcmp olt float %y, %hf
+  %xok = and i1 %xlo, %xhi
+  %yok = and i1 %ylo, %yhi
+  %ok = and i1 %xok, %yok
+  br i1 %ok, label %sample, label %black
+sample:
+  %fx = call float @llvm.floor.f32(float %x)
+  %fy = call float @llvm.floor.f32(float %y)
+  %ix = fptosi float %fx to i32
+  %iy = fptosi float %fy to i32
+  %jx = add i32 %ix, 1
+  %jy = add i32 %iy, 1
+  %dx = fsub float %x, %fx
+  %dy = fsub float %y, %fy
+  %cx = fsub float 1.0, %dx
+  %cy = fsub float 1.0, %dy
+  %a = call float @stop_texel(ptr %image, i32 %w, i32 %h, i32 %ix, i32 %iy)
+  %b = call float @stop_texel(ptr %image, i32 %w, i32 %h, i32 %jx, i32 %iy)
+  %c = call float @stop_texel(ptr %image, i32 %w, i32 %h, i32 %ix, i32 %jy)
+  %d = call float @stop_texel(ptr %image, i32 %w, i32 %h, i32 %jx, i32 %jy)
+  %wa = fmul float %cx, %cy
+  %wb = fmul float %dx, %cy
+  %wc = fmul float %cx, %dy
+  %wd = fmul float %dx, %dy
+  %va = fmul float %wa, %a
+  %vb = fmul float %wb, %b
+  %vc = fmul float %wc, %c
+  %vd = fmul float %wd, %d
+  %ab = fadd float %va, %vb
+  %abc = fadd float %ab, %vc
+  %result = fadd float %abc, %vd
+  ret float %result
+black:
+  ret float 0.0
+}
+
+@mask_error = private unnamed_addr constant [53 x i8] c"Could not load aperture image, using circular stops.\00", align 1
+
 ; ============================================================================
 ; Parse .dat Lens File into @g_lens_stacks
 ; ============================================================================
 
 define dso_local i32 @pbrt_realistic_lens_load(ptr %path, float %aperture_diam, float %focus_dist) nounwind {
 entry:
+  %id = call i32 @pbrt_realistic_lens_load_mask(ptr %path, float %aperture_diam, float %focus_dist, float 35.0, ptr null)
+  ret i32 %id
+}
+
+define dso_local i32 @pbrt_realistic_lens_load_mask(ptr %path, float %aperture_diam, float %focus_dist, float %diagonal, ptr %mask) nounwind {
+entry:
   %flen = alloca i64, align 8
   %val = alloca float, align 4
   %endp = alloca ptr, align 8
   %row = alloca [4 x float], align 4
 
-  %cnt0 = load atomic i32, ptr @g_lens_cnt seq_cst, align 4
+  %cnt0 = load atomic i32, ptr @g_lens_slots acquire, align 4
   br label %cas_slot
 cas_slot:
   %cnt = phi i32 [ %cnt0, %entry ], [ %cnt_cur, %try_claim ]
-  %full = icmp sge i32 %cnt, 16
+  %available = xor i32 %cnt, 65535
+  %full = icmp eq i32 %available, 0
   br i1 %full, label %ret_neg, label %try_claim
 try_claim:
-  %cnt1 = add i32 %cnt, 1
-  %cas = cmpxchg ptr @g_lens_cnt, i32 %cnt, i32 %cnt1 seq_cst seq_cst, align 4
+  %lid = call i32 @llvm.cttz.i32(i32 %available, i1 true)
+  %bit = shl i32 1, %lid
+  %cnt1 = or i32 %cnt, %bit
+  %cas = cmpxchg ptr @g_lens_slots, i32 %cnt, i32 %cnt1 acq_rel acquire, align 4
   %cnt_cur = extractvalue { i32, i1 } %cas, 0
   %claimed = extractvalue { i32, i1 } %cas, 1
   br i1 %claimed, label %alloc_slot, label %cas_slot
@@ -75,7 +483,6 @@ ret_neg:
   ret i32 -1
 
 alloc_slot:
-  %lid = add i32 %cnt, 0
   %lid64 = sext i32 %lid to i64
   %stk = getelementptr [16 x %struct.LensStack], ptr @g_lens_stacks, i64 0, i64 %lid64
   %cnt_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 1
@@ -90,7 +497,10 @@ alloc_slot:
   store float f0x3D4CCCCD, ptr %rz_p, align 4 ; 0.05m
   store float f0x3C75C28F, ptr %rr_p, align 4 ; 0.015m
   store float %focus_dist, ptr %fd_p, align 4
-  store float f0x3D0F5C29, ptr %diag_p, align 4 ; 0.035m
+  %diag_m = fmul float %diagonal, f0x3A83126F
+  store float %diag_m, ptr %diag_p, align 4
+  %support_p = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  store float 1.0, ptr %support_p, align 4
   store float f0x3D4CCCCD, ptr %orz_p, align 4
 
   %no_p = icmp eq ptr %path, null
@@ -206,15 +616,14 @@ store_elem:
   %thk_mm = load float, ptr %r1p, align 4
   %eta_v = load float, ptr %r2p, align 4
   %ap_mm = load float, ptr %r3p, align 4
-  ; Convert mm -> m (* 0.001) and diameter -> radius (* 0.0005)
-  %rad_m = fmul float %rad_mm, f0x3A83126F
-  %thk_m = fmul float %thk_mm, f0x3A83126F
-  %apr_m0 = fmul float %ap_mm, f0x3A03126F
-  ; Clamp stop (rad == 0) to aperture_diam * 0.0005 if positive
+  ; Lens dimensions are in mm, with diameter rather than radius.
+  %rad_m = fdiv float %rad_mm, 1000.0
+  %thk_m = fdiv float %thk_mm, 1000.0
+  %apr_m0 = fdiv float %ap_mm, 2000.0
   %is_stop = fcmp oeq float %rad_mm, 0.0
   %has_ap = fcmp ogt float %aperture_diam, 0.0
   %use_ap = and i1 %is_stop, %has_ap
-  %req_r = fmul float %aperture_diam, f0x3A03126F
+  %req_r = fdiv float %aperture_diam, 2000.0
   %ap_cl = call float @llvm.minnum.f32(float %apr_m0, float %req_r)
   %apr_m = select i1 %use_ap, float %ap_cl, float %apr_m0
 
@@ -266,9 +675,7 @@ init_fallback:
   store float f0x3D4CCCCD, ptr %rz_p, align 4
   store float f0x3C75C28F, ptr %rr_p, align 4
   store float f0x3D4CCCCD, ptr %orz_p, align 4
-  call void @focus_thick_lens(ptr %stk, float %focus_dist)
-  call void @compute_exit_pupil_bounds(ptr %stk)
-  ret i32 %lid
+  br label %configure
 
 finalize_stack:
   store i32 %ne_fin, ptr %cnt_p, align 4
@@ -282,6 +689,17 @@ finalize_stack:
   store float %lth, ptr %rz_p, align 4
   store float %lap, ptr %rr_p, align 4
   store float %lth, ptr %orz_p, align 4
+  br label %configure
+configure:
+  %have_mask = icmp ne ptr %mask, null
+  br i1 %have_mask, label %load, label %focus
+load:
+  %loaded = call i1 @load_aperture(ptr %stk, ptr %mask)
+  br i1 %loaded, label %focus, label %warn
+warn:
+  call void @pbrt_warn(ptr @mask_error)
+  br label %focus
+focus:
   call void @focus_thick_lens(ptr %stk, float %focus_dist)
   call void @compute_exit_pupil_bounds(ptr %stk)
   ret i32 %lid
@@ -378,19 +796,15 @@ solve:
   %R2 = fmul float %R, %R
   %c = fsub float %c2, %R2
 
-  %b2_d = fmul float %b, %b
   %ac4 = fmul float 4.0, %a
-  %ac4c = fmul float %ac4, %c
-  %disc = fsub float %b2_d, %ac4c
+  %disc = call float @pbrt_diff_of_products(float %b, float %b, float %ac4, float %c)
   %bad = fcmp ult float %disc, 0.0
   br i1 %bad, label %miss, label %roots
 
 roots:
   %rdisc = call float @llvm.sqrt.f32(float %disc)
-  %bn = fcmp olt float %b, 0.0
-  %bmr = fsub float %b, %rdisc
-  %bpr = fadd float %b, %rdisc
-  %bs = select i1 %bn, float %bmr, float %bpr
+  %root = call float @llvm.copysign.f32(float %rdisc, float %b)
+  %bs = fadd float %b, %root
   %q = fmul float -0.5, %bs
   %t0a = fdiv float %q, %a
   %qz = fcmp oeq float %q, 0.0
@@ -405,7 +819,7 @@ roots:
   %r_pos = fcmp ogt float %R, 0.0
   %use_closer = xor i1 %dz_pos, %r_pos
   %t = select i1 %use_closer, float %t0, float %t1
-  %t_bad = fcmp ule float %t, 0.0
+  %t_bad = fcmp ult float %t, 0.0
   br i1 %t_bad, label %miss, label %hit
 
 hit:
@@ -429,250 +843,326 @@ miss:
   ret i32 0
 }
 
-; Trace ray from film (z=0) through lens stack (rear ne-1 .. front 0) in camera space (+z toward scene)
-define internal i32 @trace_lenses_from_film(ptr %stk, %struct.Vec3f %ro_in, %struct.Vec3f %rd_in, ptr %out_ro, ptr %out_rd) nounwind {
+; Trace in camera space (+z towards the scene). For sampled connections
+; the first hit and normal are known, avoiding a second intersection.
+define internal float @trace_lenses(ptr %stk, %struct.Vec3f %ro_in, %struct.Vec3f %rd_in, i1 %from_film, float %front_z, ptr %front_normal, i1 %bound, ptr %out_ro, ptr %out_rd) nounwind {
 entry:
-  %t_a = alloca float, align 4
-  %n_a = alloca %struct.Vec3f, align 4
-  %wt_a = alloca %struct.Vec3f, align 4
-  %etap_a = alloca float, align 4
-  %cnt_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 1
-  %ne = load i32, ptr %cnt_p, align 4
-  %i_start = sub i32 %ne, 1
-  br label %trace_loop
-
-trace_loop:
-  %ei = phi i32 [ %i_start, %entry ], [ %ei1, %trace_next ]
-  %ro = phi %struct.Vec3f [ %ro_in, %entry ], [ %ro_n, %trace_next ]
-  %rd = phi %struct.Vec3f [ %rd_in, %entry ], [ %rd_n, %trace_next ]
-  %z_prev = phi float [ 0.0, %entry ], [ %z_el, %trace_next ]
-
-  %done = icmp slt i32 %ei, 0
-  br i1 %done, label %ok_out, label %trace_step
-
-trace_step:
-  %ei64 = sext i32 %ei to i64
-  %el = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 %ei64
-  %f_rad = getelementptr %struct.LensElement, ptr %el, i64 0, i32 0
-  %f_thk = getelementptr %struct.LensElement, ptr %el, i64 0, i32 1
-  %f_eta = getelementptr %struct.LensElement, ptr %el, i64 0, i32 2
-  %f_apr = getelementptr %struct.LensElement, ptr %el, i64 0, i32 3
-  %rad = load float, ptr %f_rad, align 4
-  %thk = load float, ptr %f_thk, align 4
-  %eta_el = load float, ptr %f_eta, align 4
-  %apr = load float, ptr %f_apr, align 4
-  %z_el = fadd float %z_prev, %thk
-
-  %is_stop = fcmp oeq float %rad, 0.0
-  br i1 %is_stop, label %do_stop, label %do_sph
-
-do_stop:
-  %roz = extractvalue %struct.Vec3f %ro, 2
-  %rdz = extractvalue %struct.Vec3f %rd, 2
-  %dz_z = fcmp oeq float %rdz, 0.0
-  br i1 %dz_z, label %fail, label %stop_t
-stop_t:
-  %dz_s = fsub float %z_el, %roz
-  %ts = fdiv float %dz_s, %rdz
-  %ts_bad = fcmp olt float %ts, 0.0
-  br i1 %ts_bad, label %fail, label %stop_hit
-stop_hit:
-  %step_s = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %ts)
-  %ph_s = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step_s)
-  %sx = extractvalue %struct.Vec3f %ph_s, 0
-  %sy = extractvalue %struct.Vec3f %ph_s, 1
-  %r2_s0 = fmul float %sx, %sx
-  %r2_s.mul = fmul float %sy, %sy
-  %r2_s = fadd float %r2_s0, %r2_s.mul
-  %apr2_s = fmul float %apr, %apr
-  %vig_s = fcmp ogt float %r2_s, %apr2_s
-  br i1 %vig_s, label %fail, label %trace_next
-
-do_sph:
-  %zc = fsub float %z_el, %rad
-  %hs = call i32 @lens_intersect_sphere(float %rad, float %zc, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %t_a, ptr %n_a)
-  %ok_h = icmp ne i32 %hs, 0
-  br i1 %ok_h, label %sph_hit, label %fail
-sph_hit:
-  %t_h = load float, ptr %t_a, align 4
-  %n_h = load %struct.Vec3f, ptr %n_a, align 4
-  %step_h = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %t_h)
-  %ph_h = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step_h)
-  %hx = extractvalue %struct.Vec3f %ph_h, 0
-  %hy = extractvalue %struct.Vec3f %ph_h, 1
-  %r2_h0 = fmul float %hx, %hx
-  %r2_h.mul = fmul float %hy, %hy
-  %r2_h = fadd float %r2_h0, %r2_h.mul
-  %apr2_h = fmul float %apr, %apr
-  %vig_h = fcmp ogt float %r2_h, %apr2_h
-  br i1 %vig_h, label %fail, label %sph_refract
-
-sph_refract:
-  %eim1 = sub i32 %ei, 1
-  %is_front = icmp slt i32 %eim1, 0
-  br i1 %is_front, label %eta_air, label %eta_prev
-eta_air:
-  br label %do_snell
-eta_prev:
-  %em64 = sext i32 %eim1 to i64
-  %elp = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 %em64
-  %etap_p = getelementptr %struct.LensElement, ptr %elp, i64 0, i32 2
-  %eta_p0 = load float, ptr %etap_p, align 4
-  %ep_z = fcmp ole float %eta_p0, 0.0
-  %eta_p = select i1 %ep_z, float 1.0, float %eta_p0
-  br label %do_snell
-
-do_snell:
-  %eta_t = phi float [ 1.0, %eta_air ], [ %eta_p, %eta_prev ]
-  %ei_z = fcmp ole float %eta_el, 0.0
-  %eta_i = select i1 %ei_z, float 1.0, float %eta_el
-  %eta_rel = fdiv float %eta_t, %eta_i
-  %wo_l0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_l = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wo_l0)
-  %rok = call i32 @pbrt_refract(%struct.Vec3f %wo_l, %struct.Vec3f %n_h, float %eta_rel, ptr %etap_a, ptr %wt_a)
-  %is_rok = icmp ne i32 %rok, 0
-  br i1 %is_rok, label %snell_ok, label %fail
-snell_ok:
-  %rd_r = load %struct.Vec3f, ptr %wt_a, align 4
-  br label %trace_next
-
-trace_next:
-  %ro_n = phi %struct.Vec3f [ %ph_s, %stop_hit ], [ %ph_h, %snell_ok ]
-  %rd_n = phi %struct.Vec3f [ %rd, %stop_hit ], [ %rd_r, %snell_ok ]
-  %ei1 = sub i32 %ei, 1
-  br label %trace_loop
-
-ok_out:
-  store %struct.Vec3f %ro, ptr %out_ro, align 4
-  store %struct.Vec3f %rd, ptr %out_rd, align 4
-  ret i32 1
-fail:
-  ret i32 0
+  %t_hit = alloca float, align 4
+  %normal = alloca %struct.Vec3f, align 4
+  %wt = alloca %struct.Vec3f, align 4
+  %etap = alloca float, align 4
+  %count_p = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 1
+  %count = load i32, ptr %count_p, align 4
+  %last = sub i32 %count, 1
+  %image = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 8
+  %width = load i32, ptr %image, align 4
+  %has_mask = icmp sgt i32 %width, 0
+  %support_p = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  %support = load float, ptr %support_p, align 4
+  %known = icmp ne ptr %front_normal, null
+  %apply = or i1 %from_film, %known
+  %do_mask = and i1 %apply, %has_mask
+  %masked = select i1 %bound, i1 false, i1 %do_mask
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %ro = phi %struct.Vec3f [ %ro_in, %entry ], [ %p, %advance ]
+  %rd = phi %struct.Vec3f [ %rd_in, %entry ], [ %new_dir, %advance ]
+  %z0 = phi float [ %front_z, %entry ], [ %z_next, %advance ]
+  %weight = phi float [ 1.0, %entry ], [ %throughput, %advance ]
+  %rev = sub i32 %last, %i
+  %index = select i1 %from_film, i32 %rev, i32 %i
+  %el = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 0, i32 %index
+  %element = load %struct.LensElement, ptr %el, align 4
+  %radius = extractvalue %struct.LensElement %element, 0
+  %thick = extractvalue %struct.LensElement %element, 1
+  %eta = extractvalue %struct.LensElement %element, 2
+  %aperture = extractvalue %struct.LensElement %element, 3
+  %z_plus = fadd float %z0, %thick
+  %z = select i1 %from_film, float %z_plus, float %z0
+  %stop = fcmp oeq float %radius, 0.0
+  %first = icmp eq i32 %i, 0
+  %sampled = and i1 %first, %known
+  br i1 %sampled, label %reuse, label %intersect
+reuse:
+  %front_n = load %struct.Vec3f, ptr %front_normal, align 4
+  store %struct.Vec3f %front_n, ptr %normal, align 4
+  br label %clip
+intersect:
+  br i1 %stop, label %plane, label %sphere
+plane:
+  %oz = extractvalue %struct.Vec3f %ro, 2
+  %dz = extractvalue %struct.Vec3f %rd, 2
+  %distance = fsub float %z, %oz
+  %tp = fdiv float %distance, %dz
+  %nonzero = fcmp one float %dz, 0.0
+  %positive = fcmp oge float %tp, 0.0
+  %plane_ok = and i1 %nonzero, %positive
+  br i1 %plane_ok, label %hit, label %miss
+sphere:
+  %center = fsub float %z, %radius
+  %has_hit = call i32 @lens_intersect_sphere(float %radius, float %center, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %t_hit, ptr %normal)
+  %sphere_ok = icmp ne i32 %has_hit, 0
+  br i1 %sphere_ok, label %sphere_hit, label %miss
+sphere_hit:
+  %ts = load float, ptr %t_hit, align 4
+  br label %hit
+hit:
+  %t = phi float [ %tp, %plane ], [ %ts, %sphere_hit ]
+  %offset = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %t)
+  %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %offset)
+  br label %clip
+clip:
+  %p = phi %struct.Vec3f [ %ro, %reuse ], [ %point, %hit ]
+  %use_mask = and i1 %stop, %masked
+  br i1 %use_mask, label %mask, label %disk
+mask:
+  %transmission = call float @stop_transmission(ptr %stk, %struct.Vec3f %p, float %aperture)
+  %value = fmul float %weight, %transmission
+  %transmits = fcmp one float %value, 0.0
+  br i1 %transmits, label %advance, label %miss
+disk:
+  %expand = and i1 %stop, %bound
+  %expanded = fmul float %aperture, %support
+  %a = select i1 %expand, float %expanded, float %aperture
+  %a2 = fmul float %a, %a
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %rr = fadd float %xx, %yy
+  %inside = fcmp ole float %rr, %a2
+  br i1 %inside, label %material, label %miss
+material:
+  br i1 %stop, label %advance, label %interface
+interface:
+  %has_prev = icmp sgt i32 %index, 0
+  br i1 %has_prev, label %previous, label %refract
+previous:
+  %prev = sub i32 %index, 1
+  %ep = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 0, i32 %prev, i32 2
+  %e = load float, ptr %ep, align 4
+  %air = fcmp oeq float %e, 0.0
+  %external = select i1 %air, float 1.0, float %e
+  br label %refract
+refract:
+  %before = phi float [ 1.0, %interface ], [ %external, %previous ]
+  %is_air = fcmp oeq float %eta, 0.0
+  %after = select i1 %is_air, float 1.0, float %eta
+  %eta_i = select i1 %from_film, float %after, float %before
+  %eta_t = select i1 %from_film, float %before, float %after
+  %ratio = fdiv float %eta_t, %eta_i
+  %n = load %struct.Vec3f, ptr %normal, align 4
+  %opposite = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  %wi = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %opposite)
+  %result = call i32 @pbrt_refract(%struct.Vec3f %wi, %struct.Vec3f %n, float %ratio, ptr %etap, ptr %wt)
+  %ok = icmp ne i32 %result, 0
+  br i1 %ok, label %transmit, label %miss
+transmit:
+  %outgoing = load %struct.Vec3f, ptr %wt, align 4
+  br label %advance
+advance:
+  %throughput = phi float [ %value, %mask ], [ %weight, %material ], [ %weight, %transmit ]
+  %new_dir = phi %struct.Vec3f [ %rd, %mask ], [ %rd, %material ], [ %outgoing, %transmit ]
+  %z_minus = fsub float %z, %thick
+  %z_next = select i1 %from_film, float %z, float %z_minus
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %count
+  br i1 %more, label %loop, label %finish
+finish:
+  %write = icmp ne ptr %out_ro, null
+  br i1 %write, label %store, label %done
+store:
+  store %struct.Vec3f %p, ptr %out_ro, align 4
+  store %struct.Vec3f %new_dir, ptr %out_rd, align 4
+  br label %done
+done:
+  ret float %throughput
+miss:
+  ret float 0.0
 }
 
-; Trace ray from scene (+z) through lens stack (front 0 .. rear ne-1) in camera space
-define internal i32 @trace_lenses_from_scene(ptr %stk, %struct.Vec3f %ro_in, %struct.Vec3f %rd_in, float %front_z, ptr %out_ro, ptr %out_rd) nounwind {
+define internal void @prepare_front(ptr %stk) nounwind {
 entry:
-  %t_a = alloca float, align 4
-  %n_a = alloca %struct.Vec3f, align 4
-  %wt_a = alloca %struct.Vec3f, align 4
-  %etap_a = alloca float, align 4
-  %cnt_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 1
-  %ne = load i32, ptr %cnt_p, align 4
-  br label %trace_loop
-
-trace_loop:
-  %ei = phi i32 [ 0, %entry ], [ %ei1, %trace_next ]
-  %ro = phi %struct.Vec3f [ %ro_in, %entry ], [ %ro_n, %trace_next ]
-  %rd = phi %struct.Vec3f [ %rd_in, %entry ], [ %rd_n, %trace_next ]
-  %z_el = phi float [ %front_z, %entry ], [ %z_next, %trace_next ]
-
-  %done = icmp sge i32 %ei, %ne
-  br i1 %done, label %ok_out, label %trace_step
-
-trace_step:
-  %ei64 = sext i32 %ei to i64
-  %el = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 %ei64
-  %f_rad = getelementptr %struct.LensElement, ptr %el, i64 0, i32 0
-  %f_thk = getelementptr %struct.LensElement, ptr %el, i64 0, i32 1
-  %f_eta = getelementptr %struct.LensElement, ptr %el, i64 0, i32 2
-  %f_apr = getelementptr %struct.LensElement, ptr %el, i64 0, i32 3
-  %rad = load float, ptr %f_rad, align 4
-  %thk = load float, ptr %f_thk, align 4
-  %eta_el = load float, ptr %f_eta, align 4
-  %apr = load float, ptr %f_apr, align 4
-
-  %is_stop = fcmp oeq float %rad, 0.0
-  br i1 %is_stop, label %do_stop, label %do_sph
-
-do_stop:
-  %roz = extractvalue %struct.Vec3f %ro, 2
-  %rdz = extractvalue %struct.Vec3f %rd, 2
-  %dz_z = fcmp oeq float %rdz, 0.0
-  br i1 %dz_z, label %fail, label %stop_t
-stop_t:
-  %dz_s = fsub float %z_el, %roz
-  %ts = fdiv float %dz_s, %rdz
-  %ts_bad = fcmp olt float %ts, 0.0
-  br i1 %ts_bad, label %fail, label %stop_hit
-stop_hit:
-  %step_s = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %ts)
-  %ph_s = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step_s)
-  %sx = extractvalue %struct.Vec3f %ph_s, 0
-  %sy = extractvalue %struct.Vec3f %ph_s, 1
-  %r2_s0 = fmul float %sx, %sx
-  %r2_s.mul = fmul float %sy, %sy
-  %r2_s = fadd float %r2_s0, %r2_s.mul
-  %apr2_s = fmul float %apr, %apr
-  %vig_s = fcmp ogt float %r2_s, %apr2_s
-  br i1 %vig_s, label %fail, label %trace_next
-
-do_sph:
-  %zc = fsub float %z_el, %rad
-  %hs = call i32 @lens_intersect_sphere(float %rad, float %zc, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %t_a, ptr %n_a)
-  %ok_h = icmp ne i32 %hs, 0
-  br i1 %ok_h, label %sph_hit, label %fail
-sph_hit:
-  %t_h = load float, ptr %t_a, align 4
-  %n_h = load %struct.Vec3f, ptr %n_a, align 4
-  %step_h = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %t_h)
-  %ph_h = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step_h)
-  %hx = extractvalue %struct.Vec3f %ph_h, 0
-  %hy = extractvalue %struct.Vec3f %ph_h, 1
-  %r2_h0 = fmul float %hx, %hx
-  %r2_h.mul = fmul float %hy, %hy
-  %r2_h = fadd float %r2_h0, %r2_h.mul
-  %apr2_h = fmul float %apr, %apr
-  %vig_h = fcmp ogt float %r2_h, %apr2_h
-  br i1 %vig_h, label %fail, label %sph_refract
-
-sph_refract:
-  %is_first = icmp eq i32 %ei, 0
-  br i1 %is_first, label %eta_i_air, label %eta_i_prev
-eta_i_air:
-  br label %do_snell
-eta_i_prev:
-  %eim1 = sub i32 %ei, 1
-  %em64 = sext i32 %eim1 to i64
-  %elp = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 0, i64 %em64
-  %etap_p = getelementptr %struct.LensElement, ptr %elp, i64 0, i32 2
-  %eta_p0 = load float, ptr %etap_p, align 4
-  %ep_z = fcmp ole float %eta_p0, 0.0
-  %eta_p = select i1 %ep_z, float 1.0, float %eta_p0
-  br label %do_snell
-
-do_snell:
-  %eta_i = phi float [ 1.0, %eta_i_air ], [ %eta_p, %eta_i_prev ]
-  %et_z = fcmp ole float %eta_el, 0.0
-  %eta_t = select i1 %et_z, float 1.0, float %eta_el
-  %eta_rel = fdiv float %eta_t, %eta_i
-  %wo_l0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_l = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wo_l0)
-  %rok = call i32 @pbrt_refract(%struct.Vec3f %wo_l, %struct.Vec3f %n_h, float %eta_rel, ptr %etap_a, ptr %wt_a)
-  %is_rok = icmp ne i32 %rok, 0
-  br i1 %is_rok, label %snell_ok, label %fail
-snell_ok:
-  %rd_r = load %struct.Vec3f, ptr %wt_a, align 4
-  br label %trace_next
-
-trace_next:
-  %ro_n = phi %struct.Vec3f [ %ph_s, %stop_hit ], [ %ph_h, %snell_ok ]
-  %rd_n = phi %struct.Vec3f [ %rd, %stop_hit ], [ %rd_r, %snell_ok ]
-  %z_next = fsub float %z_el, %thk
-  %ei1 = add i32 %ei, 1
-  br label %trace_loop
-
-ok_out:
-  store %struct.Vec3f %ro, ptr %out_ro, align 4
-  store %struct.Vec3f %rd, ptr %out_rd, align 4
-  ret i32 1
-fail:
-  ret i32 0
+  %cp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 1
+  %count = load i32, ptr %cp, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi float [ 0.0, %entry ], [ %z, %loop ]
+  %tp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 0, i32 %i, i32 1
+  %thickness = load float, ptr %tp, align 4
+  %z = fadd float %sum, %thickness
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %count
+  br i1 %more, label %loop, label %front
+front:
+  %radius = load float, ptr %stk, align 4
+  %ap = getelementptr inbounds %struct.LensElement, ptr %stk, i64 0, i32 3
+  %raw = load float, ptr %ap, align 4
+  %flat = fcmp oeq float %radius, 0.0
+  br i1 %flat, label %plane, label %cap
+plane:
+  %sp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  %support = load float, ptr %sp, align 4
+  %disk = fmul float %raw, %support
+  %r2 = fmul float %disk, %disk
+  %circle = fmul float f0x40490FDB, %r2
+  br label %finish
+cap:
+  %r = call float @llvm.fabs.f32(float %radius)
+  %a = call float @llvm.minnum.f32(float %r, float %raw)
+  %minus = fsub float %r, %a
+  %plus = fadd float %r, %a
+  %product = fmul float %minus, %plus
+  %limit = call float @llvm.maxnum.f32(float 0.0, float %product)
+  %s = call float @llvm.sqrt.f32(float %limit)
+  %denom = fadd float %r, %s
+  %a2 = fmul float %a, %a
+  %height = fdiv float %a2, %denom
+  %circumference = fmul float f0x40C90FDB, %r
+  %surface = fmul float %circumference, %height
+  br label %finish
+finish:
+  %aperture = phi float [ %disk, %plane ], [ %a, %cap ]
+  %h = phi float [ 0.0, %plane ], [ %height, %cap ]
+  %area = phi float [ %circle, %plane ], [ %surface, %cap ]
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 10
+  %rp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 11
+  %hp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 12
+  %area_p = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 13
+  store float %z, ptr %zp, align 4
+  store float %aperture, ptr %rp, align 4
+  store float %h, ptr %hp, align 4
+  store float %area, ptr %area_p, align 4
+  ret void
 }
 
-; Thick-lens autofocus matching pbrt-v4 RealisticCamera::FocusThickLens(focusDistance)
+define internal %struct.Vec3f @front_normal(ptr %stk, %struct.Vec3f %p) nounwind {
+entry:
+  %r = load float, ptr %stk, align 4
+  %flat = fcmp oeq float %r, 0.0
+  br i1 %flat, label %plane, label %cap
+plane:
+  ret %struct.Vec3f { float 0.0, float 0.0, float 1.0 }
+cap:
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 10
+  %z = load float, ptr %zp, align 4
+  %px = extractvalue %struct.Vec3f %p, 0
+  %py = extractvalue %struct.Vec3f %p, 1
+  %pz = extractvalue %struct.Vec3f %p, 2
+  %x = fdiv float %px, %r
+  %y = fdiv float %py, %r
+  %dz = fsub float %pz, %z
+  %d = fdiv float %dz, %r
+  %nz = fadd float 1.0, %d
+  %v = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %nz)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
+  ret %struct.Vec3f %n
+}
+
+define internal float @direction_pdf(ptr %stk, float %sensor_area, float %cos_scene, float %cos_film, float %pupil_pdf) nounwind {
+entry:
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 2
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 13
+  %z = load float, ptr %zp, align 4
+  %a = load float, ptr %ap, align 4
+  %z2 = fmul float %z, %z
+  %c2 = fmul float %cos_film, %cos_film
+  %c4 = fmul float %c2, %c2
+  %projected = fmul float %z2, %cos_scene
+  %numerator = fmul float %projected, %pupil_pdf
+  %denom = fmul float %sensor_area, %c4
+  %joint = fdiv float %numerator, %denom
+  %pdf = fmul float %joint, %a
+  ret float %pdf
+}
+
+; Blend the outer sixteenth of each interval towards the union, keeping
+; support when a reverse trace rounds to the other side of a bin edge.
+define internal %struct.Bounds2f @pupil_bounds(ptr %stk, float %radius) nounwind {
+entry:
+  %dp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 6
+  %diag = load float, ptr %dp, align 4
+  %half = fmul float %diag, 0.5
+  %ratio = fdiv float %radius, %half
+  %index0 = fmul float %ratio, 64.0
+  %index = call float @llvm.minnum.f32(float 64.0, float %index0)
+  %clamped = call float @llvm.minnum.f32(float 63.0, float %index)
+  %i = fptoui float %clamped to i32
+  %bp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 4, i32 %i
+  %b = load %struct.Bounds2f, ptr %bp, align 4
+  %if = uitofp i32 %i to float
+  %f = fsub float %index, %if
+  %left = fcmp olt float %f, 0.0625
+  %right = fcmp ogt float %f, 0.9375
+  %edge = or i1 %left, %right
+  %delta = select i1 %left, i32 -1, i32 1
+  %j = add i32 %i, %delta
+  %near = icmp ult i32 %j, 64
+  %test = and i1 %edge, %near
+  br i1 %test, label %neighbor, label %done
+neighbor:
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 4, i32 %j
+  %a = load %struct.Bounds2f, ptr %ap, align 4
+  %a0 = extractvalue %struct.Bounds2f %a, 0
+  %a1 = extractvalue %struct.Bounds2f %a, 1
+  %a2 = extractvalue %struct.Bounds2f %a, 2
+  %a3 = extractvalue %struct.Bounds2f %a, 3
+  %b0 = extractvalue %struct.Bounds2f %b, 0
+  %b1 = extractvalue %struct.Bounds2f %b, 1
+  %b2 = extractvalue %struct.Bounds2f %b, 2
+  %b3 = extractvalue %struct.Bounds2f %b, 3
+  %ax = fcmp ogt float %a2, %a0
+  %ay = fcmp ogt float %a3, %a1
+  %bx = fcmp ogt float %b2, %b0
+  %by = fcmp ogt float %b3, %b1
+  %va = and i1 %ax, %ay
+  %vb = and i1 %bx, %by
+  %both = and i1 %va, %vb
+  br i1 %both, label %blend, label %done
+blend:
+  %one_minus = fsub float 1.0, %f
+  %distance = call float @llvm.minnum.f32(float %f, float %one_minus)
+  %u = fmul float %distance, 16.0
+  %u2 = fmul float %u, %u
+  %twice = fmul float 2.0, %u
+  %slope = fsub float 3.0, %twice
+  %t = fmul float %u2, %slope
+  %inv = fsub float 1.0, %t
+  %union0 = call float @llvm.minnum.f32(float %a0, float %b0)
+  %lo0 = fmul float %inv, %union0
+  %hi0 = fmul float %t, %b0
+  %v0 = fadd float %lo0, %hi0
+  %q0 = call float @llvm.minnum.f32(float %b0, float %v0)
+  %out0 = insertvalue %struct.Bounds2f poison, float %q0, 0
+  %union1 = call float @llvm.minnum.f32(float %a1, float %b1)
+  %lo1 = fmul float %inv, %union1
+  %hi1 = fmul float %t, %b1
+  %v1 = fadd float %lo1, %hi1
+  %q1 = call float @llvm.minnum.f32(float %b1, float %v1)
+  %out1 = insertvalue %struct.Bounds2f %out0, float %q1, 1
+  %union2 = call float @llvm.maxnum.f32(float %a2, float %b2)
+  %lo2 = fmul float %inv, %union2
+  %hi2 = fmul float %t, %b2
+  %v2 = fadd float %lo2, %hi2
+  %q2 = call float @llvm.maxnum.f32(float %b2, float %v2)
+  %out2 = insertvalue %struct.Bounds2f %out1, float %q2, 2
+  %union3 = call float @llvm.maxnum.f32(float %a3, float %b3)
+  %lo3 = fmul float %inv, %union3
+  %hi3 = fmul float %t, %b3
+  %v3 = fadd float %lo3, %hi3
+  %q3 = call float @llvm.maxnum.f32(float %b3, float %v3)
+  %out3 = insertvalue %struct.Bounds2f %out2, float %q3, 3
+  ret %struct.Bounds2f %out3
+done:
+  ret %struct.Bounds2f %b
+}
+
 define internal void @focus_thick_lens(ptr %stk, float %focus_dist) nounwind {
 entry:
+  %identity = alloca %struct.Transform, align 32
+  %limit = alloca float, align 4
   %ro1 = alloca %struct.Vec3f, align 4
   %rd1 = alloca %struct.Vec3f, align 4
   %ro2 = alloca %struct.Vec3f, align 4
@@ -709,16 +1199,20 @@ trace_parax:
   %z_sc = fadd float %fz_acc1, 1.0
   %ro_sc = call %struct.Vec3f @pbrt_vec3_make(float %parax_x, float 0.0, float %z_sc)
   %rd_sc = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
-  %ok1 = call i32 @trace_lenses_from_scene(ptr %stk, %struct.Vec3f %ro_sc, %struct.Vec3f %rd_sc, float %fz_acc1, ptr %ro1, ptr %rd1)
-  %b1 = icmp ne i32 %ok1, 0
+  ; The v4 z reflection also advances the ray origin by its error bound.
+  call void @pbrt_xform_identity(ptr %identity)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %identity, %struct.Vec3f %ro_sc, %struct.Vec3f %rd_sc, float 0.0, ptr %ro1, ptr %rd1, ptr %limit)
+  %shifted = load %struct.Vec3f, ptr %ro1, align 4
+  %ok1 = call float @trace_lenses(ptr %stk, %struct.Vec3f %shifted, %struct.Vec3f %rd_sc, i1 false, float %fz_acc1, ptr null, i1 false, ptr %ro1, ptr %rd1)
+  %b1 = fcmp one float %ok1, 0.0
   br i1 %b1, label %trace_2, label %ret
 
 trace_2:
   %z_fl = fsub float %rear_z, 1.0
   %ro_fl = call %struct.Vec3f @pbrt_vec3_make(float %parax_x, float 0.0, float %z_fl)
   %rd_fl = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
-  %ok2 = call i32 @trace_lenses_from_film(ptr %stk, %struct.Vec3f %ro_fl, %struct.Vec3f %rd_fl, ptr %ro2, ptr %rd2)
-  %b2 = icmp ne i32 %ok2, 0
+  %ok2 = call float @trace_lenses(ptr %stk, %struct.Vec3f %ro_fl, %struct.Vec3f %rd_fl, i1 true, float 0.0, ptr null, i1 false, ptr %ro2, ptr %rd2)
+  %b2 = fcmp one float %ok2, 0.0
   br i1 %b2, label %cardinal, label %ret
 
 cardinal:
@@ -765,7 +1259,8 @@ solve_focus:
   %t_a0 = fsub float %pz1, %z_tgt
   %t_a = fsub float %t_a0, %pz0
   %f4 = fmul float 4.0, %f_len
-  %t_b = fsub float %t_a, %f4
+  %t_b0 = fsub float %t_a0, %f4
+  %t_b = fsub float %t_b0, %pz0
   %c_val = fmul float %t_a, %t_b
   %c_pos = fcmp ogt float %c_val, 0.0
   br i1 %c_pos, label %apply_delta, label %ret
@@ -793,13 +1288,22 @@ ret:
 
 define internal %struct.Bounds2f @bound_exit_pupil(ptr %stk, float %film_x0, float %film_x1) nounwind {
 entry:
-  %ro_tmp = alloca %struct.Vec3f, align 4
-  %rd_tmp = alloca %struct.Vec3f, align 4
   %rz_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 2
   %rr_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 3
   %rear_z = load float, ptr %rz_p, align 4
   %rear_r = load float, ptr %rr_p, align 4
-  %proj_r = fmul float %rear_r, 1.5
+  %cp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 1
+  %count = load i32, ptr %cp, align 4
+  %last = sub i32 %count, 1
+  %rear = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 0, i32 %last
+  %curvature = load float, ptr %rear, align 4
+  %plane = fcmp oeq float %curvature, 0.0
+  %sp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 9
+  %support = load float, ptr %sp, align 4
+  %extent = call float @llvm.maxnum.f32(float 1.0, float %support)
+  %scale = select i1 %plane, float %extent, float 1.0
+  %expanded = fmul float %rear_r, %scale
+  %proj_r = fmul float %expanded, 1.5
   %proj_w = fmul float %proj_r, 2.0
   %neg_proj_r = fneg float %proj_r
   br label %loop
@@ -810,7 +1314,7 @@ loop:
   %min_y = phi float [ f0x7F800000, %entry ], [ %min_y_n, %next ]
   %max_x = phi float [ f0xFF800000, %entry ], [ %max_x_n, %next ]
   %max_y = phi float [ f0xFF800000, %entry ], [ %max_y_n, %next ]
-  %done = icmp sge i32 %i, 65536
+  %done = icmp sge i32 %i, 1048576
   br i1 %done, label %finish, label %step
 
 step:
@@ -837,7 +1341,7 @@ step:
 trace:
   %iflt = sitofp i32 %i to float
   %ihalf = fadd float %iflt, 0.5
-  %t_fx = fdiv float %ihalf, 65536.0
+  %t_fx = fdiv float %ihalf, 1048576.0
   %fx.om = fsub float 1.0, %t_fx
   %fx.a = fmul float %fx.om, %film_x0
   %fx.b = fmul float %t_fx, %film_x1
@@ -845,9 +1349,8 @@ trace:
   %pf = call %struct.Vec3f @pbrt_vec3_make(float %fx, float 0.0, float 0.0)
   %pr = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rear_z)
   %d0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pr, %struct.Vec3f %pf)
-  %d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %d0)
-  %tr_ok = call i32 @trace_lenses_from_film(ptr %stk, %struct.Vec3f %pf, %struct.Vec3f %d, ptr %ro_tmp, ptr %rd_tmp)
-  %hit = icmp ne i32 %tr_ok, 0
+  %tr = call float @trace_lenses(ptr %stk, %struct.Vec3f %pf, %struct.Vec3f %d0, i1 true, float 0.0, ptr null, i1 true, ptr null, ptr null)
+  %hit = fcmp ogt float %tr, 0.0
   br i1 %hit, label %expand_b, label %next
 
 expand_b:
@@ -876,7 +1379,7 @@ pad_b:
   %d2 = fadd float %pw2, %pw2
   %diag = call float @llvm.sqrt.f32(float %d2)
   %exp2 = fmul float %diag, 2.0
-  %exp = fdiv float %exp2, 256.0
+  %exp = fdiv float %exp2, 1024.0
   %bx0 = fsub float %min_x, %exp
   %by0 = fsub float %min_y, %exp
   %bx1 = fadd float %max_x, %exp
@@ -897,12 +1400,21 @@ ret_empty:
 
 define internal void @compute_exit_pupil_bounds(ptr %stk) nounwind {
 entry:
+  call void @prepare_front(ptr %stk)
+  call void @lml_parallel_for(i64 0, i64 64, i64 1, ptr @sample_film_intervals, ptr %stk)
+  ret void
+}
+
+define internal void @sample_film_intervals(i64 %first, i64 %end, i32 %tid, ptr %stk) nounwind {
+entry:
+  %start = trunc i64 %first to i32
+  %stop = trunc i64 %end to i32
   %diag_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 6
   %film_diag = load float, ptr %diag_p, align 4
   %half_diag = fmul float %film_diag, 0.5
   br label %loop
 loop:
-  %bi = phi i32 [ 0, %entry ], [ %bi1, %loop ]
+  %bi = phi i32 [ %start, %entry ], [ %bi1, %loop ]
   %bif = sitofp i32 %bi to float
   %bi1 = add i32 %bi, 1
   %bi1f = sitofp i32 %bi1 to float
@@ -914,19 +1426,41 @@ loop:
   %bi64 = zext nneg i32 %bi to i64
   %dst = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 4, i64 %bi64
   store %struct.Bounds2f %pb, ptr %dst, align 4
-  %more = icmp slt i32 %bi1, 64
+  %more = icmp slt i32 %bi1, %stop
   br i1 %more, label %loop, label %done
 done:
   ret void
 }
 
+define internal %struct.Vec2f @sensor_size(ptr %stk, float %width, float %height) nounwind {
+entry:
+  %dp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 6
+  %diag = load float, ptr %dp, align 4
+  %aspect = fdiv float %height, %width
+  %a2 = fmul float %aspect, %aspect
+  %den = fadd float 1.0, %a2
+  %d2 = fmul float %diag, %diag
+  %q = fdiv float %d2, %den
+  %x = call float @llvm.sqrt.f32(float %q)
+  %y = fmul float %aspect, %x
+  %v = insertvalue %struct.Vec2f poison, float %x, 0
+  %out = insertvalue %struct.Vec2f %v, float %y, 1
+  ret %struct.Vec2f %out
+}
+
 define dso_local %struct.Ray @pbrt_realistic_generate_ray_weighted(ptr %cam, i32 %lens_id, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight) nounwind {
 entry:
+  %frame = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %r = call %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %frame, i32 %lens_id, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr null)
+  ret %struct.Ray %r
+}
+
+define dso_local %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %m_p, i32 %lens_id, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr %out_pdf_dir) nounwind {
+entry:
+  %limit = alloca float, align 4
   %ro_out = alloca %struct.Vec3f, align 4
   %rd_out = alloca %struct.Vec3f, align 4
 
-  %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
-  %m_p = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
   %f12 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 12
   %f13 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 13
   %rx = load i32, ptr %f12, align 4
@@ -948,23 +1482,29 @@ go:
   %py = extractvalue %struct.Vec2f %p_film, 1
   %rxf = sitofp i32 %rx to float
   %ryf = sitofp i32 %ry to float
-  %diag_px0 = fmul float %rxf, %rxf
-  %diag_px1.mul = fmul float %ryf, %ryf
-  %diag_px1 = fadd float %diag_px0, %diag_px1.mul
-  %diag_px = call float @llvm.sqrt.f32(float %diag_px1)
-  %diag_bad = fcmp ule float %diag_px, 0.0
-  br i1 %diag_bad, label %ret_zero, label %go_diag
-
+  %rxok = icmp sgt i32 %rx, 0
+  %ryok = icmp sgt i32 %ry, 0
+  %valid = and i1 %rxok, %ryok
+  br i1 %valid, label %go_diag, label %ret_zero
 go_diag:
-  %diag_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 6
-  %film_diag = load float, ptr %diag_p, align 4
-  %mm_per_px = fdiv float %film_diag, %diag_px
-  %cx_px = fmul float 0.5, %rxf
-  %cy_px = fmul float 0.5, %ryf
-  %dx_px = fsub float %cx_px, %px
-  %dy_px = fsub float %py, %cy_px
-  %fx = fmul float %dx_px, %mm_per_px
-  %fy = fmul float %dy_px, %mm_per_px
+  %size = call %struct.Vec2f @sensor_size(ptr %stk, float %rxf, float %ryf)
+  %width = extractvalue %struct.Vec2f %size, 0
+  %height = extractvalue %struct.Vec2f %size, 1
+  %u = fdiv float %px, %rxf
+  %v = fdiv float %py, %ryf
+  %min_x = fmul float %width, -0.5
+  %max_x = fmul float %width, 0.5
+  %min_y = fmul float %height, -0.5
+  %max_y = fmul float %height, 0.5
+  %cu = fsub float 1.0, %u
+  %cv = fsub float 1.0, %v
+  %hx0 = fmul float %cu, %min_x
+  %hx1 = fmul float %u, %max_x
+  %hy0 = fmul float %cv, %min_y
+  %hy1 = fmul float %v, %max_y
+  %fx0 = fadd float %hx0, %hx1
+  %fx = fneg float %fx0
+  %fy = fadd float %hy0, %hy1
   %p_sens = call %struct.Vec3f @pbrt_vec3_make(float %fx, float %fy, float 0.0)
 
   ; Sample exit pupil bound for radial bin of p_sens (matching v4 SampleExitPupil)
@@ -972,17 +1512,7 @@ go_diag:
   %rf2.mul = fmul float %fy, %fy
   %rf2 = fadd float %rf2_0, %rf2.mul
   %r_film = call float @llvm.sqrt.f32(float %rf2)
-  %half_diag = fmul float %film_diag, 0.5
-  %bin_f0 = fdiv float %r_film, %half_diag
-  %bin_f = fmul float %bin_f0, 64.0
-  %bin_i0 = fptosi float %bin_f to i32
-  %bin_lo = icmp slt i32 %bin_i0, 0
-  %bin_i1 = select i1 %bin_lo, i32 0, i32 %bin_i0
-  %bin_hi = icmp sgt i32 %bin_i1, 63
-  %r_idx = select i1 %bin_hi, i32 63, i32 %bin_i1
-  %r_idx64 = zext nneg i32 %r_idx to i64
-  %pb_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 4, i64 %r_idx64
-  %pb = load %struct.Bounds2f, ptr %pb_p, align 4
+  %pb = call %struct.Bounds2f @pupil_bounds(ptr %stk, float %r_film)
   %bx0 = extractvalue %struct.Bounds2f %pb, 0
   %by0 = extractvalue %struct.Bounds2f %pb, 1
   %bx1 = extractvalue %struct.Bounds2f %pb, 2
@@ -1025,33 +1555,41 @@ sample_pupil:
   %d_init0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p_pupil, %struct.Vec3f %p_sens)
   %d_init = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %d_init0)
 
-  %tr_ok = call i32 @trace_lenses_from_film(ptr %stk, %struct.Vec3f %p_sens, %struct.Vec3f %d_init, ptr %ro_out, ptr %rd_out)
-  %ok_tr = icmp ne i32 %tr_ok, 0
+  %tr = call float @trace_lenses(ptr %stk, %struct.Vec3f %p_sens, %struct.Vec3f %d_init0, i1 true, float 0.0, ptr null, i1 false, ptr %ro_out, ptr %rd_out)
+  %ok_tr = fcmp one float %tr, 0.0
   br i1 %ok_tr, label %to_world, label %ret_zero
-
 to_world:
-  %has_ow = icmp ne ptr %out_weight, null
-  br i1 %has_ow, label %store_w, label %emit_ray
-
-store_w:
+  %ro = load %struct.Vec3f, ptr %ro_out, align 4
+  %rd = load %struct.Vec3f, ptr %rd_out, align 4
   %cos_th = extractvalue %struct.Vec3f %d_init, 2
+  %has_ow = icmp ne ptr %out_weight, null
+  br i1 %has_ow, label %store_w, label %check_pdf
+store_w:
   %c2 = fmul float %cos_th, %cos_th
   %c4 = fmul float %c2, %c2
   %rear_z2 = fmul float %rear_z, %rear_z
   %w_den = fmul float %pdf_ep, %rear_z2
-  %w_ok = fcmp ogt float %w_den, 0.0
   %w_raw = fdiv float %c4, %w_den
-  %w_val = select i1 %w_ok, float %w_raw, float 0.0
+  %w_val = fmul float %tr, %w_raw
   store float %w_val, ptr %out_weight, align 4
+  br label %check_pdf
+check_pdf:
+  %cache = icmp ne ptr %out_pdf_dir, null
+  br i1 %cache, label %store_pdf, label %emit_ray
+store_pdf:
+  %n = call %struct.Vec3f @front_normal(ptr %stk, %struct.Vec3f %ro)
+  %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rd)
+  %cos_scene = call float @pbrt_dot_normal(%struct.Vec3f %unit, %struct.Vec3f %n)
+  %sensor = fmul float %width, %height
+  %pdf_dir = call float @direction_pdf(ptr %stk, float %sensor, float %cos_scene, float %cos_th, float %pdf_ep)
+  store float %pdf_dir, ptr %out_pdf_dir, align 4
   br label %emit_ray
-
 emit_ray:
-  %ro = load %struct.Vec3f, ptr %ro_out, align 4
-  %rd = load %struct.Vec3f, ptr %rd_out, align 4
-  %ow = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m_p, %struct.Vec3f %ro)
-  %dw0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %rd)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %m_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %ro_out, ptr %rd_out, ptr %limit)
+  %ow = load %struct.Vec3f, ptr %ro_out, align 4
+  %dw0 = load %struct.Vec3f, ptr %rd_out, align 4
   %dw = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dw0)
-  %r0 = insertvalue %struct.Ray undef, %struct.Vec3f %ow, 0
+  %r0 = insertvalue %struct.Ray poison, %struct.Vec3f %ow, 0
   %r1 = insertvalue %struct.Ray %r0, %struct.Vec3f %dw, 1
   %r2 = insertvalue %struct.Ray %r1, float %time, 2
   %r3 = insertvalue %struct.Ray %r2, i32 %med_id, 3
@@ -1065,7 +1603,7 @@ store_wz:
   store float 0.0, ptr %out_weight, align 4
   br label %ret_z_ray
 ret_z_ray:
-  %rz0 = insertvalue %struct.Ray undef, %struct.Vec3f zeroinitializer, 0
+  %rz0 = insertvalue %struct.Ray poison, %struct.Vec3f zeroinitializer, 0
   %rz1 = insertvalue %struct.Ray %rz0, %struct.Vec3f zeroinitializer, 1
   %rz2 = insertvalue %struct.Ray %rz1, float %time, 2
   %rz3 = insertvalue %struct.Ray %rz2, i32 %med_id, 3
@@ -1078,188 +1616,307 @@ entry:
   ret %struct.Ray %r
 }
 
-; ============================================================================
-; RealisticCamera Helper SampleWi & PDF_We (distinct from Phase 7 BDPT symbols)
-; ============================================================================
-
-define dso_local %struct.RealisticCameraWiSample @pbrt_realistic_camera_sample_wi(ptr %cam, %struct.Vec3f %ref_p, %struct.Vec2f %u_lens) nounwind memory(read) {
+; Evaluate a ray already on the front cap. Keep its exact sample position
+; through reverse tracing so a thin aperture edge cannot change support.
+define internal %struct.CameraEvaluation @front_eval(ptr %cam, ptr %stk, <4 x float> %bounds, %struct.Vec3f %p, %struct.Vec3f %w) nounwind {
 entry:
-  %f0 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0
-  %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
-  %m = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
-  %mi = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %f3 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 3
-  %f4 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 4
-  %f5 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 5
-  %f6 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 6
-  %f7 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 7
-  %f8 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 8
-  %f9 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 9
-  %f12 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 12
-  %f13 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 13
-
-  %kind = load i32, ptr %f0, align 4
-  %th = load float, ptr %f3, align 4
-  %sx0 = load float, ptr %f4, align 4
-  %sx1 = load float, ptr %f5, align 4
-  %sy0 = load float, ptr %f6, align 4
-  %sy1 = load float, ptr %f7, align 4
-  %lens_r = load float, ptr %f8, align 4
-  %focal_d = load float, ptr %f9, align 4
-  %rx = load i32, ptr %f12, align 4
-  %ry = load i32, ptr %f13, align 4
-
-  ; Sample point on camera lens in camera space
-  %has_dof = fcmp ogt float %lens_r, 0.0
-  br i1 %has_dof, label %dof_pt, label %pin_pt
-dof_pt:
-  %dsk = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u_lens)
-  %lx0 = extractvalue %struct.Vec2f %dsk, 0
-  %ly0 = extractvalue %struct.Vec2f %dsk, 1
-  %lx = fmul float %lx0, %lens_r
-  %ly = fmul float %ly0, %lens_r
-  %pl_c_d = call %struct.Vec3f @pbrt_vec3_make(float %lx, float %ly, float 0.0)
-  %lr2 = fmul float %lens_r, %lens_r
-  %la_d = fmul float f0x40490FDB, %lr2
-  br label %got_lens
-pin_pt:
-  %pl_c_p = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
-  br label %got_lens
-
-got_lens:
-  %pl_c = phi %struct.Vec3f [ %pl_c_d, %dof_pt ], [ %pl_c_p, %pin_pt ]
-  %lens_area = phi float [ %la_d, %dof_pt ], [ 1.0, %pin_pt ]
-  %pl_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m, %struct.Vec3f %pl_c)
-  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pl_w, %struct.Vec3f %ref_p)
-  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv)
-  %zd = fcmp ule float %d2, 0.0
-  br i1 %zd, label %fail, label %proj
-
-proj:
-  %wi = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv)
-  ; Ray from lens toward ref_p in camera space: w_cam = mi * (-wi)
-  %nwi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi)
-  %w_cam0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %nwi)
-  %w_cam = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %w_cam0)
-  %cos_th = extractvalue %struct.Vec3f %w_cam, 2
-  %behind = fcmp ule float %cos_th, 0.0
-  br i1 %behind, label %fail, label %map_raster
-
-map_raster:
-  ; Perspective camera projection to pixel raster
-  %ft = select i1 %has_dof, float %focal_d, float 1.0
-  %t_foc = fdiv float %ft, %cos_th
-  %st_f = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %w_cam, float %t_foc)
-  %pfoc = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pl_c, %struct.Vec3f %st_f)
-  %pfx = extractvalue %struct.Vec3f %pfoc, 0
-  %pfy = extractvalue %struct.Vec3f %pfoc, 1
-  %pfz = extractvalue %struct.Vec3f %pfoc, 2
-  %zth = fmul float %pfz, %th
-  %dsx = fsub float %sx1, %sx0
-  %dsy = fsub float %sy1, %sy0
-  %zth_b = fcmp ueq float %zth, 0.0
-  %dsx_b = fcmp ueq float %dsx, 0.0
-  %dsy_b = fcmp ueq float %dsy, 0.0
-  %mr0 = or i1 %zth_b, %dsx_b
-  %mr_bad = or i1 %mr0, %dsy_b
-  br i1 %mr_bad, label %fail, label %map_ok
-map_ok:
-  %sx = fdiv float %pfx, %zth
-  %sy = fdiv float %pfy, %zth
-  %nx0 = fsub float %sx, %sx0
-  %nx = fdiv float %nx0, %dsx
-  %ny0 = fsub float %sy1, %sy
-  %ny = fdiv float %ny0, %dsy
-  %ox0 = fcmp ult float %nx, 0.0
-  %ox1 = fcmp uge float %nx, 1.0
-  %oy0 = fcmp ult float %ny, 0.0
-  %oy1 = fcmp uge float %ny, 1.0
-  %ox = or i1 %ox0, %ox1
-  %oy = or i1 %oy0, %oy1
-  %oob = or i1 %ox, %oy
-  br i1 %oob, label %fail, label %emit
-
-emit:
-  %rxf = sitofp i32 %rx to float
-  %ryf = sitofp i32 %ry to float
-  %px = fmul float %nx, %rxf
-  %py = fmul float %ny, %ryf
-  %pr0 = insertvalue %struct.Vec2f undef, float %px, 0
-  %pr = insertvalue %struct.Vec2f %pr0, float %py, 1
-
-  ; Image plane area A at z=1: A = (sx1-sx0)*th * (sy1-sy0)*th
-  %aw = fmul float %dsx, %th
-  %ah = fmul float %dsy, %th
-  %A_img = fmul float %aw, %ah
-  %c2 = fmul float %cos_th, %cos_th
-  %c4 = fmul float %c2, %c2
-  %den_we0 = fmul float %A_img, %lens_area
-  %den_we = fmul float %den_we0, %c4
-  %We = fdiv float 1.0, %den_we
-  %den_pdf = fmul float %lens_area, %cos_th
-  %pdf = fdiv float %d2, %den_pdf
-
-  %r0 = insertvalue %struct.RealisticCameraWiSample undef, float %We, 0
-  %r1 = insertvalue %struct.RealisticCameraWiSample %r0, %struct.Vec3f %wi, 1
-  %r2 = insertvalue %struct.RealisticCameraWiSample %r1, float %pdf, 2
-  %r3 = insertvalue %struct.RealisticCameraWiSample %r2, %struct.Vec3f %pl_w, 3
-  %r4 = insertvalue %struct.RealisticCameraWiSample %r3, %struct.Vec2f %pr, 4
-  %r5 = insertvalue %struct.RealisticCameraWiSample %r4, i32 1, 5
-  ret %struct.RealisticCameraWiSample %r5
-
-fail:
-  ret %struct.RealisticCameraWiSample zeroinitializer
+  %origin = alloca %struct.Vec3f, align 4
+  %direction = alloca %struct.Vec3f, align 4
+  %normal = alloca %struct.Vec3f, align 4
+  %n = call %struct.Vec3f @front_normal(ptr %stk, %struct.Vec3f %p)
+  %cosine = call float @pbrt_dot_normal(%struct.Vec3f %w, %struct.Vec3f %n)
+  %facing = fcmp ogt float %cosine, 0.0
+  br i1 %facing, label %trace, label %miss
+trace:
+  store %struct.Vec3f %n, ptr %normal, align 4
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 10
+  %z = load float, ptr %zp, align 4
+  %in = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w)
+  %transmission = call float @trace_lenses(ptr %stk, %struct.Vec3f %p, %struct.Vec3f %in, i1 false, float %z, ptr %normal, i1 false, ptr %origin, ptr %direction)
+  %passes = fcmp ogt float %transmission, 0.0
+  br i1 %passes, label %rear, label %miss
+rear:
+  %ro = load %struct.Vec3f, ptr %origin, align 4
+  %rd = load %struct.Vec3f, ptr %direction, align 4
+  %oz = extractvalue %struct.Vec3f %ro, 2
+  %dz = extractvalue %struct.Vec3f %rd, 2
+  %neg = fneg float %oz
+  %t = fdiv float %neg, %dz
+  %back = fcmp olt float %dz, 0.0
+  %forward = fcmp ogt float %t, 0.0
+  %finite = fcmp olt float %t, f0x7F800000
+  %t_ok = and i1 %forward, %finite
+  %hits = and i1 %back, %t_ok
+  br i1 %hits, label %film, label %miss
+film:
+  %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %t)
+  %pf = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step)
+  %fx = extractvalue %struct.Vec3f %pf, 0
+  %fy = extractvalue %struct.Vec3f %pf, 1
+  %wp = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 12
+  %hp = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 13
+  %width_i = load i32, ptr %wp, align 4
+  %height_i = load i32, ptr %hp, align 4
+  %width = sitofp i32 %width_i to float
+  %height = sitofp i32 %height_i to float
+  %size = call %struct.Vec2f @sensor_size(ptr %stk, float %width, float %height)
+  %sx = extractvalue %struct.Vec2f %size, 0
+  %sy = extractvalue %struct.Vec2f %size, 1
+  %cx = fmul float %sx, 0.5
+  %cy = fmul float %sy, 0.5
+  %dx = fsub float %cx, %fx
+  %dy = fadd float %cy, %fy
+  %u = fdiv float %dx, %sx
+  %v = fdiv float %dy, %sy
+  %rx = fmul float %u, %width
+  %ry = fmul float %v, %height
+  %r0 = insertvalue %struct.Vec2f poison, float %rx, 0
+  %raster = insertvalue %struct.Vec2f %r0, float %ry, 1
+  %x0 = extractelement <4 x float> %bounds, i32 0
+  %y0 = extractelement <4 x float> %bounds, i32 1
+  %x1 = extractelement <4 x float> %bounds, i32 2
+  %y1 = extractelement <4 x float> %bounds, i32 3
+  %xlo = fcmp oge float %rx, %x0
+  %xhi = fcmp ole float %rx, %x1
+  %ylo = fcmp oge float %ry, %y0
+  %yhi = fcmp ole float %ry, %y1
+  %xok = and i1 %xlo, %xhi
+  %yok = and i1 %ylo, %yhi
+  %inside = and i1 %xok, %yok
+  br i1 %inside, label %pupil, label %reject
+pupil:
+  %xx = fmul float %fx, %fx
+  %yy = fmul float %fy, %fy
+  %r2 = fadd float %xx, %yy
+  %r = call float @llvm.sqrt.f32(float %r2)
+  %b = call %struct.Bounds2f @pupil_bounds(ptr %stk, float %r)
+  %bx0 = extractvalue %struct.Bounds2f %b, 0
+  %by0 = extractvalue %struct.Bounds2f %b, 1
+  %bx1 = extractvalue %struct.Bounds2f %b, 2
+  %by1 = extractvalue %struct.Bounds2f %b, 3
+  %rzp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 2
+  %rear_z = load float, ptr %rzp, align 4
+  %delta = fsub float %rear_z, %oz
+  %distance = fdiv float %delta, %dz
+  %shift = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %distance)
+  %pr = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %shift)
+  %px = extractvalue %struct.Vec3f %pr, 0
+  %py = extractvalue %struct.Vec3f %pr, 1
+  %axis = fcmp oeq float %r, 0.0
+  %c0 = fdiv float %fx, %r
+  %s0 = fdiv float %fy, %r
+  %c = select i1 %axis, float 1.0, float %c0
+  %s = select i1 %axis, float 0.0, float %s0
+  %cpx = fmul float %c, %px
+  %spy = fmul float %s, %py
+  %spx = fmul float %s, %px
+  %cpy = fmul float %c, %py
+  %x = fadd float %cpx, %spy
+  %y = fsub float %cpy, %spx
+  %low_x = fcmp oge float %x, %bx0
+  %high_x = fcmp ole float %x, %bx1
+  %low_y = fcmp oge float %y, %by0
+  %high_y = fcmp ole float %y, %by1
+  %valid_x = and i1 %low_x, %high_x
+  %valid_y = and i1 %low_y, %high_y
+  %supported = and i1 %valid_x, %valid_y
+  br i1 %supported, label %density, label %reject
+density:
+  %bw = fsub float %bx1, %bx0
+  %bh = fsub float %by1, %by0
+  %area = fmul float %bw, %bh
+  %pupil_pdf = fdiv float 1.0, %area
+  %sensor_area = fmul float %sx, %sy
+  %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rd)
+  %uz = extractvalue %struct.Vec3f %unit, 2
+  %cos_film = fneg float %uz
+  %pdf = call float @direction_pdf(ptr %stk, float %sensor_area, float %cosine, float %cos_film, float %pupil_pdf)
+  %positive = fcmp ogt float %pdf, 0.0
+  %bounded = fcmp olt float %pdf, f0x7F800000
+  %valid = and i1 %positive, %bounded
+  br i1 %valid, label %result, label %reject
+result:
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 13
+  %front_area = load float, ptr %ap, align 4
+  %pos = fdiv float 1.0, %front_area
+  %importance = fdiv float %transmission, %sensor_area
+  %a0 = insertvalue %struct.CameraEvaluation poison, float %importance, 0
+  %a1 = insertvalue %struct.CameraEvaluation %a0, float %pos, 1
+  %a2 = insertvalue %struct.CameraEvaluation %a1, float %pdf, 2
+  %a3 = insertvalue %struct.CameraEvaluation %a2, %struct.Vec2f %raster, 3
+  ret %struct.CameraEvaluation %a3
+reject:
+  %empty = insertvalue %struct.CameraEvaluation zeroinitializer, %struct.Vec2f %raster, 3
+  ret %struct.CameraEvaluation %empty
+miss:
+  ret %struct.CameraEvaluation zeroinitializer
 }
 
-; Camera::PDF_We helper
-define dso_local void @pbrt_realistic_camera_pdf_we(ptr %cam, %struct.Vec3f %rd_w, ptr %out_pdf_pos, ptr %out_pdf_dir) nounwind {
+define dso_local %struct.CameraEvaluation @pbrt_realistic_camera_eval(ptr %cam, <4 x float> %bounds, %struct.Vec3f %origin, %struct.Vec3f %w, float %tolerance) nounwind {
 entry:
-  %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
-  %mi = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %f3 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 3
-  %f4 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 4
-  %f5 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 5
-  %f6 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 6
-  %f7 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 7
-  %f8 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 8
+  %kind = load i32, ptr %cam, align 4
+  %id = sub i32 %kind, 3
+  %valid = icmp ult i32 %id, 16
+  br i1 %valid, label %lookup, label %fail
+lookup:
+  %stk = getelementptr inbounds [16 x %struct.LensStack], ptr @g_lens_stacks, i64 0, i32 %id
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 13
+  %area = load float, ptr %ap, align 4
+  %large = fcmp ogt float %area, 0.0
+  %rp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 11
+  %aperture = load float, ptr %rp, align 4
+  %max = fadd float %aperture, %tolerance
+  %max2 = fmul float %max, %max
+  %x = extractvalue %struct.Vec3f %origin, 0
+  %y = extractvalue %struct.Vec3f %origin, 1
+  %z = extractvalue %struct.Vec3f %origin, 2
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %d2 = fadd float %xx, %yy
+  %inside = fcmp ole float %d2, %max2
+  %test = and i1 %inside, %large
+  br i1 %test, label %type, label %fail
+type:
+  %radius = load float, ptr %stk, align 4
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 10
+  %front = load float, ptr %zp, align 4
+  %dz = fsub float %z, %front
+  %flat = fcmp oeq float %radius, 0.0
+  br i1 %flat, label %plane, label %cap
+plane:
+  %delta = call float @llvm.fabs.f32(float %dz)
+  %on_plane = fcmp ole float %delta, %tolerance
+  %proj = insertvalue %struct.Vec3f %origin, float %front, 2
+  br i1 %on_plane, label %eval, label %fail
+cap:
+  %r = call float @llvm.fabs.f32(float %radius)
+  %oz = fadd float %dz, %radius
+  %op = insertvalue %struct.Vec3f %origin, float %oz, 2
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %op)
+  %nonzero = fcmp ogt float %len, 0.0
+  %diff = fsub float %r, %len
+  %abs = call float @llvm.fabs.f32(float %diff)
+  %on_cap = fcmp ole float %abs, %tolerance
+  %sign = fmul float %oz, %radius
+  %front_face = fcmp oge float %sign, 0.0
+  %a = and i1 %front_face, %on_cap
+  %b = and i1 %a, %nonzero
+  br i1 %b, label %project, label %fail
+project:
+  %fraction = fdiv float %diff, %len
+  %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %op, float %fraction)
+  %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %origin, %struct.Vec3f %step)
+  br label %eval
+eval:
+  %p = phi %struct.Vec3f [ %proj, %plane ], [ %point, %project ]
+  %v = call %struct.CameraEvaluation @front_eval(ptr %cam, ptr %stk, <4 x float> %bounds, %struct.Vec3f %p, %struct.Vec3f %w)
+  ret %struct.CameraEvaluation %v
+fail:
+  ret %struct.CameraEvaluation zeroinitializer
+}
 
-  %th = load float, ptr %f3, align 4
-  %sx0 = load float, ptr %f4, align 4
-  %sx1 = load float, ptr %f5, align 4
-  %sy0 = load float, ptr %f6, align 4
-  %sy1 = load float, ptr %f7, align 4
-  %lens_r = load float, ptr %f8, align 4
+; Area on a sphere is uniform in cap height, for either curvature.
+define internal %struct.Vec3f @sample_front(ptr %stk, %struct.Vec2f %u) nounwind {
+entry:
+  %disk = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u)
+  %dx = extractvalue %struct.Vec2f %disk, 0
+  %dy = extractvalue %struct.Vec2f %disk, 1
+  %radius = load float, ptr %stk, align 4
+  %zp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 10
+  %z = load float, ptr %zp, align 4
+  %flat = fcmp oeq float %radius, 0.0
+  br i1 %flat, label %plane, label %cap
+plane:
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 11
+  %aperture = load float, ptr %ap, align 4
+  br label %finish
+cap:
+  %hp = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 12
+  %height = load float, ptr %hp, align 4
+  %xx = fmul float %dx, %dx
+  %yy = fmul float %dy, %dy
+  %d2 = fadd float %xx, %yy
+  %s = fmul float %height, %d2
+  %r = call float @llvm.fabs.f32(float %radius)
+  %diam = fmul float 2.0, %r
+  %delta = fsub float %diam, %s
+  %value = fmul float %height, %delta
+  %safe = call float @llvm.maxnum.f32(float 0.0, float %value)
+  %k = call float @llvm.sqrt.f32(float %safe)
+  %signed = call float @llvm.copysign.f32(float %s, float %radius)
+  %cap_z = fsub float %z, %signed
+  br label %finish
+finish:
+  %scale = phi float [ %aperture, %plane ], [ %k, %cap ]
+  %pz = phi float [ %z, %plane ], [ %cap_z, %cap ]
+  %x = fmul float %dx, %scale
+  %y = fmul float %dy, %scale
+  %p = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %pz)
+  ret %struct.Vec3f %p
+}
 
-  %wc0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %rd_w)
-  %wc = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wc0)
-  %ct = extractvalue %struct.Vec3f %wc, 2
-  %bad = fcmp ule float %ct, 0.0
-  br i1 %bad, label %ret0, label %ok
-
-ret0:
-  store float 0.0, ptr %out_pdf_pos, align 4
-  store float 0.0, ptr %out_pdf_dir, align 4
-  ret void
-
-ok:
-  %has_dof = fcmp ogt float %lens_r, 0.0
-  %lr2 = fmul float %lens_r, %lens_r
-  %la_d = fmul float f0x40490FDB, %lr2
-  %la = select i1 %has_dof, float %la_d, float 1.0
-  %dsx = fsub float %sx1, %sx0
-  %dsy = fsub float %sy1, %sy0
-  %aw = fmul float %dsx, %th
-  %ah = fmul float %dsy, %th
-  %A_img = fmul float %aw, %ah
-  %c3_0 = fmul float %ct, %ct
-  %c3 = fmul float %c3_0, %ct
-  %den = fmul float %A_img, %c3
-  %den_bad = fcmp ule float %den, 0.0
-  br i1 %den_bad, label %ret0, label %ok_div
-ok_div:
-  %ppos = fdiv float 1.0, %la
-  %pdir = fdiv float 1.0, %den
-  store float %ppos, ptr %out_pdf_pos, align 4
-  store float %pdir, ptr %out_pdf_dir, align 4
-  ret void
+define dso_local i32 @pbrt_realistic_camera_sample_wi(ptr %cam, ptr %frame, <4 x float> %bounds, %struct.Vec3f %ref, %struct.Vec2f %u, ptr %out_sample) nounwind {
+entry:
+  %kind = load i32, ptr %cam, align 4
+  %id = sub i32 %kind, 3
+  %valid = icmp ult i32 %id, 16
+  br i1 %valid, label %lookup, label %fail
+lookup:
+  %stk = getelementptr inbounds [16 x %struct.LensStack], ptr @g_lens_stacks, i64 0, i32 %id
+  %ap = getelementptr inbounds %struct.LensStack, ptr %stk, i64 0, i32 13
+  %area = load float, ptr %ap, align 4
+  %supported = fcmp ogt float %area, 0.0
+  br i1 %supported, label %surface, label %fail
+surface:
+  %local = call %struct.Vec3f @sample_front(ptr %stk, %struct.Vec2f %u)
+  %axis = call %struct.Vec3f @front_normal(ptr %stk, %struct.Vec3f %local)
+  %n0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %frame, %struct.Vec3f %axis)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n0)
+  %lens = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %frame, %struct.Vec3f %local)
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %lens, %struct.Vec3f %ref)
+  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %delta)
+  %positive = fcmp ogt float %d2, 0.0
+  %finite = fcmp olt float %d2, f0x7F800000
+  %nonzero = and i1 %positive, %finite
+  br i1 %nonzero, label %direction, label %fail
+direction:
+  %d = call float @llvm.sqrt.f32(float %d2)
+  %dx = extractvalue %struct.Vec3f %delta, 0
+  %dy = extractvalue %struct.Vec3f %delta, 1
+  %dz = extractvalue %struct.Vec3f %delta, 2
+  %x = fdiv float %dx, %d
+  %y = fdiv float %dy, %d
+  %z = fdiv float %dz, %d
+  %wi = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  %cos = call float @pbrt_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %n)
+  %facing = fneg float %cos
+  %projected = fmul float %area, %facing
+  %pdf = fdiv float %d2, %projected
+  %pos = fcmp ogt float %pdf, 0.0
+  %bounded = fcmp olt float %pdf, f0x7F800000
+  %ok = and i1 %pos, %bounded
+  br i1 %ok, label %evaluate, label %fail
+evaluate:
+  %inverse = getelementptr inbounds %struct.Transform, ptr %frame, i64 0, i32 1
+  %reverse = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi)
+  %v = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inverse, %struct.Vec3f %reverse)
+  %w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
+  %eval = call %struct.CameraEvaluation @front_eval(ptr %cam, ptr %stk, <4 x float> %bounds, %struct.Vec3f %local, %struct.Vec3f %w)
+  %weight = extractvalue %struct.CameraEvaluation %eval, 0
+  %passes = fcmp ogt float %weight, 0.0
+  br i1 %passes, label %emit, label %fail
+emit:
+  %pdf_dir = extractvalue %struct.CameraEvaluation %eval, 2
+  %raster = extractvalue %struct.CameraEvaluation %eval, 3
+  %s0 = insertvalue %struct.BDPTCameraWiSample poison, float %weight, 0
+  %s1 = insertvalue %struct.BDPTCameraWiSample %s0, %struct.Vec3f %wi, 1
+  %s2 = insertvalue %struct.BDPTCameraWiSample %s1, float %pdf, 2
+  %s3 = insertvalue %struct.BDPTCameraWiSample %s2, %struct.Vec2f %raster, 3
+  %s4 = insertvalue %struct.BDPTCameraWiSample %s3, %struct.Vec3f %lens, 4
+  %s5 = insertvalue %struct.BDPTCameraWiSample %s4, %struct.Vec3f %n, 5
+  %s6 = insertvalue %struct.BDPTCameraWiSample %s5, float %pdf_dir, 6
+  store %struct.BDPTCameraWiSample %s6, ptr %out_sample, align 4
+  ret i32 1
+fail:
+  ret i32 0
 }

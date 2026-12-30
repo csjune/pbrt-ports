@@ -467,6 +467,15 @@ fn t_nanovdb() {
             ie_check(kwti0)
             ie_check(kwti1)
             ie_check(kwti2)
+            // Non-fused Z-Y-X interpolation in the leaf and across a tile edge.
+            let pt_leaf: rec.Vec3f = linalg_shims.vec3_make(1.6256052255630493, 2.746554136276245, 3.8999485969543457)
+            let val_leaf: f64 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc, pt_leaf)
+            ie_check(val_leaf == 3.2319474420034107)
+            let pt_edge: rec.Vec3f = linalg_shims.vec3_make(7.377037048339844, 2.0049121379852295, 3.1351006031036377)
+            let val_edge: f64 = nanovdb.nanovdb_sample_trilinear_index_with_accessor(acc, pt_edge)
+            ie_check(val_edge == 4.344219995895104)
+            // Stored values count even when the leaf has no active voxels.
+            ie_check(nanovdb.nanovdb_max_nonnegative_in_index_box(grid, acc, 0, 0, 0, 7, 7, 7) == nvdb_test_leaf_val(7, 7, 7))
             let vc: rec.Vec3f = linalg_shims.vec3_make(5.0, 6.0, 1.0)
             let tr_c: f64 = nanovdb.nanovdb_sample_trilinear_index(grid, vc)
             let ec: f64 = nvdb_test_leaf_val(5, 6, 1)
@@ -485,6 +494,26 @@ fn t_nanovdb() {
             break
         }
         cod = 1
+    }
+    // Above 2^24, only the double map distinguishes the translated points.
+    mem.store_f32(g1 + 332, 1.0 as f32)
+    mem.store_f32(g1 + 368, 100000000.0 as f32)
+    mem.store_f64(g1 + 456, 1.0)
+    mem.store_f64(g1 + 488, 2.0)
+    mem.store_f64(g1 + 520, 2.0)
+    mem.store_f64(g1 + 528, 100000004.0)
+    let shifted: usize = nvdb_make_test_file(0, g1, g2, flen)
+    let ok_shift: i32 = nanovdb.nanovdb_read_mem(shifted, mem.load_i64(flen), mem.literal("temperature"), grid)
+    ffi.lml_free(shifted)
+    ie_check(ok_shift != 0)
+    if ok_shift != 0 {
+        let world0: rec.Vec3f = linalg_shims.vec3_make(100000006.25, 0.0, 0.0)
+        let index0: rec.Vec3f = linalg_shims.vec3_make(2.25, 0.0, 0.0)
+        ie_check(nanovdb.nanovdb_sample_trilinear_world(grid, world0) == nanovdb.nanovdb_sample_trilinear_index(grid, index0))
+        let world1: rec.Vec3f = linalg_shims.vec3_make(100000006.75, 0.0, 0.0)
+        let index1: rec.Vec3f = linalg_shims.vec3_make(2.75, 0.0, 0.0)
+        ie_check(nanovdb.nanovdb_sample_trilinear_world(grid, world1) == nanovdb.nanovdb_sample_trilinear_index(grid, index1))
+        nanovdb.nanovdb_free(grid)
     }
     let f_blosc: usize = nvdb_make_test_file(2, g1, g2, flen)
     let fl_b: i64 = mem.load_i64(flen)

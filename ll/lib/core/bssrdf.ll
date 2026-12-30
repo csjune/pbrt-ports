@@ -113,9 +113,9 @@ declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
-declare float @lml_expf(float) nounwind memory(none)
-declare float @lml_logf(float) nounwind memory(none)
-declare float @lml_atan2f(float, float) nounwind memory(none)
+declare float @pbrt_cpu_expf(float) nounwind memory(none)
+declare float @pbrt_cpu_logf(float) nounwind memory(none)
+declare float @pbrt_cpu_atan2f(float, float) nounwind memory(none)
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
 declare i32 @pbrt_find_interval_f32(ptr captures(none), i32, float) nounwind memory(read)
@@ -412,7 +412,7 @@ eval:
   %nr = fneg float %r_cl
   %d3 = fmul float 3.0, %d_cl
   %arg2 = fdiv float %nr, %d3
-  %e3 = call float @lml_expf(float %arg2)
+  %e3 = call float @pbrt_cpu_expf(float %arg2)
   %e32 = fmul float %e3, %e3
   %es = call float @llvm.fmuladd.f32(float %e32, float %e3, float %e3) ; exp(-r/d) + exp(-r/(3*d))
   %num = fmul float %A, %es
@@ -436,7 +436,7 @@ ret0:
 go:
   %u = call float @bss_clamp_nan(float %u_in, float f0x358637BD, float f0x3F7FFFFF)
   %omu = fsub float 1.0, %u
-  %l = call float @lml_logf(float %omu)
+  %l = call float @pbrt_cpu_logf(float %omu)
   ; Asymptotic max(-2*log(1-u), -3*log(1-u) - 3*log(4/3)) converges in ~2 Newton steps across [0, 1)
   %r_lo = fmul float -2.0, %l
   %r_hi = call float @llvm.fmuladd.f32(float -3.0, float %l, float f0xBF5CF099)
@@ -447,7 +447,7 @@ newton:
   %x = phi float [ %r0, %go ], [ %x_next, %newton ]
   %nx = fneg float %x
   %nx3 = fmul float %nx, f0x3EAAAAAB ; -x/3
-  %e3 = call float @lml_expf(float %nx3)
+  %e3 = call float @pbrt_cpu_expf(float %nx3)
   %e32 = fmul float %e3, %e3
   %e1 = fmul float %e32, %e3 ; exp(-x) = exp(-x/3)^3
   ; CDF(x) - u = (1 - u) - 0.25*e1 - 0.75*e3
@@ -1374,7 +1374,7 @@ init:
   %kh = fadd float %kf, 0.5
   %u = fdiv float %kh, 100.0
   %omu = fsub float 1.0, %u
-  %l = call float @lml_logf(float %omu)
+  %l = call float @pbrt_cpu_logf(float %omu)
   %nl = fneg float %l
   %k64 = sext i32 %k to i64
   %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
@@ -1405,7 +1405,7 @@ init:
   %kh = fadd float %kf, 0.5
   %u = fdiv float %kh, 100.0
   %omu = fsub float 1.0, %u
-  %l = call float @lml_logf(float %omu)
+  %l = call float @pbrt_cpu_logf(float %omu)
   %nl = fneg float %l
   %k64 = sext i32 %k to i64
   %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
@@ -1478,7 +1478,7 @@ exp_loop:
   %ekh = fadd float %ekf, 0.5
   %eu = fdiv float %ekh, 100.0
   %eomu = fsub float 1.0, %eu
-  %el = call float @lml_logf(float %eomu)
+  %el = call float @pbrt_cpu_logf(float %eomu)
   %enl = fneg float %el
   %ek64 = sext i32 %ek to i64
   %pek = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %ek64
@@ -4866,9 +4866,9 @@ eval:
   %wmz = fmul float %hz, %ihl
 
   %theta_o = call float @pbrt_safe_acosf(float %woz)
-  %phi_o = call float @lml_atan2f(float %woy, float %wox)
+  %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
   %theta_m = call float @pbrt_safe_acosf(float %wmz)
-  %phi_m = call float @lml_atan2f(float %wmy, float %wmx)
+  %phi_m = call float @pbrt_cpu_atan2f(float %wmy, float %wmx)
 
   %iso_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 0
   %nphi_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 1
@@ -5049,12 +5049,12 @@ eval_iso:
   %rx_0 = fmul float %wmx, %wox_u
   %rx.mul = fmul float %wmy, %woy_u
   %rx = fadd float %rx_0, %rx.mul
-  %phi_rel = call float @lml_atan2f(float %ry, float %rx)
+  %phi_rel = call float @pbrt_cpu_atan2f(float %ry, float %rx)
   br label %eval_join
 
 eval_aniso:
-  %phi_o = call float @lml_atan2f(float %woy, float %wox)
-  %phi_m = call float @lml_atan2f(float %wmy, float %wmx)
+  %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
+  %phi_m = call float @pbrt_cpu_atan2f(float %wmy, float %wmx)
   %phi_arr_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
   %pw0_a = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
@@ -5129,7 +5129,7 @@ flip_chk:
   %woy = extractvalue %struct.Vec3f %wo, 1
   %woz = extractvalue %struct.Vec3f %wo, 2
   %theta_o = call float @pbrt_safe_acosf(float %woz)
-  %phi_o = call float @lml_atan2f(float %woy, float %wox)
+  %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
 
   ; Compute (pw0, pw1) ONCE and share across pl_lm, pl_vn, pl_sp!
   %nphi_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 1

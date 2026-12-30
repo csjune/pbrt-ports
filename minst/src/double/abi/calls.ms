@@ -1,4 +1,13 @@
 use abi.records as rec
+use common.arithmetic as dd
+use common.errors as ep
+use common.exponential as ex
+use common.hyperbolic as hyp
+use common.inverse as inv
+use common.logarithm as lg
+use common.power as pw
+use common.trig as tr
+use std.native as mem
 
 // Package and compiler intrinsics. The caller owns memory passed by address.
 pub extern fn ceil_f64(arg0: f64) -> f64 = "llvm.ceil.f64"
@@ -85,8 +94,6 @@ pub extern fn vector_reduce_fmin_v4f64(arg0: vector<rec.F64x4>) -> f64 = "llvm.v
 
 pub extern fn lml_aces_filmic_fit_f64(arg0: f64) -> f64
 
-pub extern fn lml_acos(arg0: f64) -> f64
-
 pub extern fn lml_add_then_next_down_f64(arg0: f64, arg1: f64) -> f64
 
 pub extern fn lml_add_then_next_up_f64(arg0: f64, arg1: f64) -> f64
@@ -99,8 +106,6 @@ pub extern fn lml_alloc_zero(arg0: i64) -> ptr
 
 pub extern fn lml_alloc_zero_with_hugepage_hint(arg0: i64) -> ptr
 
-pub extern fn lml_angle_between_unit_vectors_rad_f64(arg0: rec.Vec3f, arg1: rec.Vec3f) -> f64
-
 pub extern fn lml_arena_alloc(arg0: ptr, arg1: i64, arg2: i64) -> ptr
 
 pub extern fn lml_arena_alloc_zero(arg0: ptr, arg1: i64, arg2: i64) -> ptr
@@ -110,12 +115,6 @@ pub extern fn lml_arena_free(arg0: ptr)
 pub extern fn lml_arena_init(arg0: ptr, arg1: i64)
 
 pub extern fn lml_arena_reset(arg0: ptr)
-
-pub extern fn lml_asin(arg0: f64) -> f64
-
-pub extern fn lml_atan(arg0: f64) -> f64
-
-pub extern fn lml_atan2(arg0: f64, arg1: f64) -> f64
 
 pub extern fn lml_balance_heuristic_f64(arg0: i32, arg1: f64, arg2: i32, arg3: f64) -> f64
 
@@ -145,19 +144,11 @@ pub extern fn lml_buf_push_cstr(arg0: ptr, arg1: ptr) -> i32
 
 pub extern fn lml_buf_push_u8(arg0: ptr, arg1: u8) -> i32
 
-pub extern fn lml_cbrt(arg0: f64) -> f64
-
 pub extern fn lml_ceil(arg0: f64) -> f64
 
 pub extern fn lml_color_identify(arg0: ptr) -> i32
 
 pub extern fn lml_color_matrices_f64(arg0: rec.Vec3f, arg1: rec.Vec3f, arg2: rec.Vec3f, arg3: rec.Vec3f, arg4: ptr, arg5: ptr) -> i32
-
-pub extern fn lml_cos(arg0: f64) -> f64
-
-pub extern fn lml_cosf(arg0: f32) -> f32
-
-pub extern fn lml_cosh(arg0: f64) -> f64
 
 pub extern fn lml_cosine_hemisphere_pdf_f64(arg0: f64) -> f64
 
@@ -171,29 +162,13 @@ pub extern fn lml_div_then_next_up_f64(arg0: f64, arg1: f64) -> f64
 
 pub extern fn lml_encode_morton2(arg0: i32, arg1: i32) -> i64
 
-pub extern fn lml_erf(arg0: f64) -> f64
-
-pub extern fn lml_erfinv(arg0: f64) -> f64
-
-pub extern fn lml_erfinvf(arg0: f32) -> f32
-
 pub extern fn lml_eval_cubic_bezier_f64(arg0: ptr, arg1: f64, arg2: ptr) -> rec.Vec3f
 
 pub extern fn lml_exit(arg0: i32)
 
-pub extern fn lml_exp(arg0: f64) -> f64
-
-pub extern fn lml_exp2(arg0: f64) -> f64
-
-pub extern fn lml_exp4(arg0: vector<rec.F64x4>) -> vector<rec.F64x4>
-
 pub extern fn lml_exp4f_approx(arg0: vector<rec.F32x4>) -> vector<rec.F32x4>
 
-pub extern fn lml_expf(arg0: f32) -> f32
-
 pub extern fn lml_expf_approx(arg0: f32) -> f32
-
-pub extern fn lml_expm1(arg0: f64) -> f64
 
 pub extern fn lml_exr_decode(arg0: ptr, arg1: i64, arg2: ptr) -> i32
 
@@ -234,8 +209,6 @@ pub extern fn lml_f32_to_half(arg0: f32) -> i16
 pub extern fn lml_fast_owen_scramble(arg0: i32, arg1: i32) -> i32
 
 pub extern fn lml_find_interval_f64(arg0: i32, arg1: ptr, arg2: f64) -> i32
-
-pub extern fn lml_fmod(arg0: f64, arg1: f64) -> f64
 
 pub extern fn lml_fmt_f64(arg0: ptr, arg1: f64, arg2: i32)
 
@@ -329,21 +302,9 @@ pub extern fn lml_invert_linear_sample_f64(arg0: f64, arg1: f64, arg2: f64) -> f
 
 pub extern fn lml_ipv4_parse_endpoint(arg0: ptr, arg1: ptr, arg2: ptr) -> i32
 
-pub extern fn lml_ldexp(arg0: f64, arg1: i32) -> f64
-
 pub extern fn lml_linear_pdf_f64(arg0: f64, arg1: f64, arg2: f64) -> f64
 
 pub extern fn lml_linear_to_srgb(arg0: f32) -> f32
-
-pub extern fn lml_log(arg0: f64) -> f64
-
-pub extern fn lml_log1p(arg0: f64) -> f64
-
-pub extern fn lml_log2(arg0: f64) -> f64
-
-pub extern fn lml_log4(arg0: vector<rec.F64x4>) -> vector<rec.F64x4>
-
-pub extern fn lml_logf(arg0: f32) -> f32
 
 pub extern fn lml_mat3_identity_f64(arg0: ptr)
 
@@ -493,8 +454,6 @@ pub extern fn lml_ply_write_file(arg0: ptr, arg1: ptr) -> i32
 
 pub extern fn lml_png_decode(arg0: ptr, arg1: i64, arg2: ptr) -> i32
 
-pub extern fn lml_pow(arg0: f64, arg1: f64) -> f64
-
 pub extern fn lml_ptex_data_type(arg0: ptr) -> i32
 
 pub extern fn lml_ptex_eval_bilinear(arg0: ptr, arg1: i32, arg2: f32, arg3: f32, arg4: i32, arg5: i32, arg6: ptr) -> i32
@@ -547,41 +506,13 @@ pub extern fn lml_rng_uniform_f32(arg0: ptr) -> f32
 
 pub extern fn lml_rng_uniform_u32(arg0: ptr) -> i32
 
-pub extern fn lml_safe_acos_f64(arg0: f64) -> f64
-
-pub extern fn lml_safe_asin_f64(arg0: f64) -> f64
-
 pub extern fn lml_safe_sqrt_f64(arg0: f64) -> f64
 
 pub extern fn lml_sample_bilinear_f64(arg0: rec.Vec2f, arg1: ptr) -> rec.Vec2f
 
-pub extern fn lml_sample_cosine_hemisphere_f64(arg0: rec.Vec2f) -> rec.Vec3f
-
-pub extern fn lml_sample_exponential_f64(arg0: f64, arg1: f64) -> f64
-
-pub extern fn lml_sample_exponential_with_inv_rate_f64(arg0: f64, arg1: f64) -> f64
-
 pub extern fn lml_sample_linear_f64(arg0: f64, arg1: f64, arg2: f64) -> f64
 
-pub extern fn lml_sample_uniform_disk_concentric_f64(arg0: rec.Vec2f) -> rec.Vec2f
-
-pub extern fn lml_sample_uniform_disk_polar_f64(arg0: rec.Vec2f) -> rec.Vec2f
-
 pub extern fn lml_sample_uniform_triangle_barycentric_f64(arg0: rec.Vec2f) -> rec.Vec3f
-
-pub extern fn lml_sampling_asin_f64(arg0: f64) -> f64
-
-pub extern fn lml_sampling_sincos_f64(arg0: f64) -> rec.F64F64Result
-
-pub extern fn lml_sin(arg0: f64) -> f64
-
-pub extern fn lml_sincos(arg0: f64, arg1: ptr, arg2: ptr)
-
-pub extern fn lml_sincosf(arg0: f32, arg1: ptr, arg2: ptr)
-
-pub extern fn lml_sinf(arg0: f32) -> f32
-
-pub extern fn lml_sinh(arg0: f64) -> f64
 
 pub extern fn lml_sobol_prepare8(arg0: ptr, arg1: ptr, arg2: ptr)
 
@@ -606,10 +537,6 @@ pub extern fn lml_strdup(arg0: ptr) -> ptr
 pub extern fn lml_sub_then_next_down_f64(arg0: f64, arg1: f64) -> f64
 
 pub extern fn lml_sub_then_next_up_f64(arg0: f64, arg1: f64) -> f64
-
-pub extern fn lml_tan(arg0: f64) -> f64
-
-pub extern fn lml_tanh(arg0: f64) -> f64
 
 pub extern fn lml_tcp_close(arg0: i64) -> i64
 
@@ -666,3 +593,237 @@ pub extern fn lml_zlib_decompress(arg0: ptr, arg1: i64, arg2: ptr, arg3: i64, ar
 pub extern fn sample_f64(arg0: ptr, arg1: ptr) -> f64 = indirect
 
 pub extern fn sample_vec2f(arg0: ptr, arg1: ptr) -> rec.Vec2f = indirect
+
+// CPU math uses the renderer precision and rounding rules. Keep these names
+// at the ABI boundary so the same call sites work in both precision builds.
+pub fn lml_acosf(x: f32) -> f32 {
+    return inv.acosf(x)
+}
+
+pub fn lml_acos(x: f64) -> f64 {
+    return inv.acos(x)
+}
+
+pub fn lml_asinf(x: f32) -> f32 {
+    return inv.asinf(x)
+}
+
+pub fn lml_asin(x: f64) -> f64 {
+    return inv.asin(x)
+}
+
+pub fn lml_atanf(x: f32) -> f32 {
+    return inv.atanf(x)
+}
+
+pub fn lml_atan(x: f64) -> f64 {
+    return inv.atan(x)
+}
+
+pub fn lml_atan2f(x: f32, y: f32) -> f32 {
+    return inv.atan2f(x, y)
+}
+
+pub fn lml_atan2(x: f64, y: f64) -> f64 {
+    return inv.atan2(x, y)
+}
+
+pub fn lml_atanhf(x: f32) -> f32 {
+    return ep.atanhf(x)
+}
+
+pub fn lml_atanh(x: f64) -> f64 {
+    return ep.atanh(x)
+}
+
+pub fn lml_cbrtf(x: f32) -> f32 {
+    return dd.narrow(pw.cube_root(x as f64))
+}
+
+pub fn lml_cbrt(x: f64) -> f64 {
+    return pw.cube_root(x).hi
+}
+
+pub fn lml_cosf(x: f32) -> f32 {
+    return tr.binary32(x, 1)
+}
+
+pub fn lml_cos(x: f64) -> f64 {
+    return tr.binary64(x, 1)
+}
+
+pub fn lml_coshf(x: f32) -> f32 {
+    return hyp.binary32(x, 1)
+}
+
+pub fn lml_cosh(x: f64) -> f64 {
+    return hyp.binary64(x, 1)
+}
+
+pub fn lml_erff(x: f32) -> f32 {
+    return ep.erff(x)
+}
+
+pub fn lml_erf(x: f64) -> f64 {
+    return ep.erf(x)
+}
+
+pub fn lml_erfcf(x: f32) -> f32 {
+    return ep.erfcf(x)
+}
+
+pub fn lml_erfc(x: f64) -> f64 {
+    return ep.erfc(x)
+}
+
+pub fn lml_erfinvf(x: f32) -> f32 {
+    return ep.erfinvf(x)
+}
+
+pub fn lml_erfinv(x: f64) -> f64 {
+    return ep.erfinv(x)
+}
+
+pub fn lml_expf(x: f32) -> f32 {
+    return ex.binary32(x, false, false)
+}
+
+pub fn lml_exp(x: f64) -> f64 {
+    return ex.binary64(x, false, false)
+}
+
+pub fn lml_exp2f(x: f32) -> f32 {
+    return ex.binary32(x, true, false)
+}
+
+pub fn lml_exp2(x: f64) -> f64 {
+    return ex.binary64(x, true, false)
+}
+
+pub fn lml_expm1f(x: f32) -> f32 {
+    return ex.binary32(x, false, true)
+}
+
+pub fn lml_expm1(x: f64) -> f64 {
+    return ex.binary64(x, false, true)
+}
+
+pub fn lml_fmodf(x: f32, y: f32) -> f32 {
+    return dd.fmod(x as f64, y as f64) as f32
+}
+
+pub fn lml_fmod(x: f64, y: f64) -> f64 {
+    return dd.fmod(x, y)
+}
+
+pub fn lml_ldexpf(x: f32, e: i32) -> f32 {
+    return dd.ldexp(x as f64, e) as f32
+}
+
+pub fn lml_ldexp(x: f64, e: i32) -> f64 {
+    return dd.ldexp(x, e)
+}
+
+pub fn lml_logf(x: f32) -> f32 {
+    return lg.binary32(x, 0)
+}
+
+pub fn lml_log(x: f64) -> f64 {
+    return lg.binary64(x, 0)
+}
+
+pub fn lml_log10f(x: f32) -> f32 {
+    return lg.binary32(x, 10)
+}
+
+pub fn lml_log10(x: f64) -> f64 {
+    return lg.binary64(x, 10)
+}
+
+pub fn lml_log1pf(x: f32) -> f32 {
+    return lg.log1pf(x)
+}
+
+pub fn lml_log1p(x: f64) -> f64 {
+    return lg.log1p(x)
+}
+
+pub fn lml_log2f(x: f32) -> f32 {
+    return lg.binary32(x, 2)
+}
+
+pub fn lml_log2(x: f64) -> f64 {
+    return lg.binary64(x, 2)
+}
+
+pub fn lml_powf(x: f32, y: f32) -> f32 {
+    return pw.powf(x, y)
+}
+
+pub fn lml_pow(x: f64, y: f64) -> f64 {
+    return pw.pow(x, y)
+}
+
+pub fn lml_sinf(x: f32) -> f32 {
+    return tr.binary32(x, 0)
+}
+
+pub fn lml_sin(x: f64) -> f64 {
+    return tr.binary64(x, 0)
+}
+
+pub fn lml_sinhf(x: f32) -> f32 {
+    return hyp.binary32(x, 0)
+}
+
+pub fn lml_sinh(x: f64) -> f64 {
+    return hyp.binary64(x, 0)
+}
+
+pub fn lml_tanf(x: f32) -> f32 {
+    return tr.binary32(x, 2)
+}
+
+pub fn lml_tan(x: f64) -> f64 {
+    return tr.binary64(x, 2)
+}
+
+pub fn lml_tanhf(x: f32) -> f32 {
+    return hyp.binary32(x, 2)
+}
+
+pub fn lml_tanh(x: f64) -> f64 {
+    return hyp.binary64(x, 2)
+}
+
+pub fn lml_exp4(v: rec.F64x4) -> rec.F64x4 {
+    return rec.F64x4 { x: lml_exp(v.x), y: lml_exp(v.y), z: lml_exp(v.z), w: lml_exp(v.w) }
+}
+
+pub fn lml_log4(v: rec.F64x4) -> rec.F64x4 {
+    return rec.F64x4 { x: lml_log(v.x), y: lml_log(v.y), z: lml_log(v.z), w: lml_log(v.w) }
+}
+
+pub fn lml_sincosf(x: f32, sp: usize, cp: usize) {
+    mem.store_f32(sp, lml_sinf(x))
+    mem.store_f32(cp, lml_cosf(x))
+}
+
+pub fn lml_sincos(x: f64, sp: usize, cp: usize) {
+    mem.store_f64(sp, lml_sin(x))
+    mem.store_f64(cp, lml_cos(x))
+}
+
+pub fn lml_sampling_sincos_f64(x: f64) -> rec.F64F64Result {
+    return rec.F64F64Result { a: lml_sin(x), b: lml_cos(x) }
+}
+
+pub fn lml_safe_asin_f64(x: f64) -> f64 {
+    let v = if x < -1.0 { -1.0 } else { if x > 1.0 { 1.0 } else { x } }
+    return lml_asin(v)
+}
+
+pub fn lml_safe_acos_f64(x: f64) -> f64 {
+    let v = if x < -1.0 { -1.0 } else { if x > 1.0 { 1.0 } else { x } }
+    return lml_acos(v)
+}

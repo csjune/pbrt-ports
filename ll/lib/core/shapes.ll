@@ -44,7 +44,7 @@ declare float @pbrt_clampf(float, float, float) memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) memory(none)
 declare float @pbrt_safe_acosf(float) memory(none)
-declare float @lml_atan2f(float, float) nounwind memory(none)
+declare float @pbrt_cpu_atan2f(float, float) nounwind memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr readonly captures(none), %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr readonly captures(none), %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %struct.Vec3f) memory(read)
@@ -1743,7 +1743,7 @@ chk_clip_nophi:
   br i1 %clipped_np, label %chk_retry, label %hit_ok
 
 eval_phi:
-  %phi0 = call float @lml_atan2f(float %py, float %px)
+  %phi0 = call float @pbrt_cpu_atan2f(float %py, float %px)
   %phi_neg = fcmp olt float %phi0, 0.0
   %phi_p = fadd float %phi0, f0x40C90FDB
   %phi_v = select i1 %phi_neg, float %phi_p, float %phi0
@@ -1840,7 +1840,7 @@ chk_phi_skip:
   %skip_or_center = or i1 %skip_phi, %is_center
   br i1 %skip_or_center, label %hit_ok, label %chk_phi
 chk_phi:
-  %phi0 = call float @lml_atan2f(float %py, float %px)
+  %phi0 = call float @pbrt_cpu_atan2f(float %py, float %px)
   %pneg = fcmp olt float %phi0, 0.0
   %phip = fadd float %phi0, f0x40C90FDB
   %phi = select i1 %pneg, float %phip, float %phi0
@@ -1947,7 +1947,7 @@ reproj_xy:
   %px = select i1 %zxy, float %epsx, float %px1
   br i1 %skip_phi, label %hit, label %eval_phi
 eval_phi:
-  %phi0 = call float @lml_atan2f(float %py, float %px)
+  %phi0 = call float @pbrt_cpu_atan2f(float %py, float %px)
   %pn = fcmp olt float %phi0, 0.0
   %pp = fadd float %phi0, f0x40C90FDB
   %phi = select i1 %pn, float %pp, float %phi0
@@ -2455,7 +2455,7 @@ entry:
 
 define internal float @emitter_azimuth(float %x, float %y, float %limit) nounwind memory(none) {
 entry:
-  %a = call float @lml_atan2f(float %y, float %x)
+  %a = call float @pbrt_cpu_atan2f(float %y, float %x)
   %neg = fcmp olt float %a, 0.0
   %wrap = fadd float %a, f0x40C90FDB
   %phi = select i1 %neg, float %wrap, float %a

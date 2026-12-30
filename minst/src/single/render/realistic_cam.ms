@@ -9,8 +9,213 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.scattering
+use runtime.args_log
 use std.native as mem
 use tables.storage as data
+
+// Each live camera owns one slot and its aperture image. Reusing slots
+// prevents a sequence of independent scenes from exhausting the table.
+fn reserve_lens() -> i32 {
+    var used = mem.atomic_load_i32(data.lens_slots())
+    loop {
+        var id: i32 = 0
+        while id < 16 && (used & (1 << id)) != 0 {
+            id = id + 1
+        }
+        if id == 16 {
+            return -1
+        }
+        let slot = vec.exchange_i32(data.lens_slots(), used, used | (1 << id))
+        if slot.flag {
+            return id
+        }
+        used = slot.value
+    }
+}
+
+pub fn realistic_lens_release(id: i32) {
+    if id < 0 || id >= 16 {
+        return
+    }
+    let stk = data.lens_stacks() + id as usize * layout.LENS_STACK_SIZE
+    ffi.lml_free(mem.load_usize(stk + layout.LENS_STACK_MASK))
+    mem.fill(stk, 0, layout.LENS_STACK_SIZE)
+    var used = mem.atomic_load_i32(data.lens_slots())
+    loop {
+        let slot = vec.exchange_i32(data.lens_slots(), used, used & (65535 ^ (1 << id)))
+        if slot.flag {
+            return
+        }
+        used = slot.value
+    }
+}
+
+pub fn builtin_aperture(name: usize) -> bool {
+    return ffi.lml_str_eq(name, mem.literal("gaussian")) != 0 ||
+        ffi.lml_str_eq(name, mem.literal("square")) != 0 ||
+        ffi.lml_str_eq(name, mem.literal("pentagon")) != 0 ||
+        ffi.lml_str_eq(name, mem.literal("star")) != 0
+}
+
+fn aperture_polygon(vertices: usize, star: bool) -> i32 {
+    let pi: f32 = 3.141592653589793
+    let inner = ffi.lml_cosf(pi * 72.0 / 180.0) / ffi.lml_cosf(pi * 36.0 / 180.0)
+    let n: i32 = if star { 10 } else { 5 }
+    var i: i32 = 0
+    while i < n {
+        var p = rec.zero_vec2f()
+        if star {
+            let j = n - 1 - i
+            let radius = if (j & 1) == 1 { 1.0 as f32 } else { inner }
+            let angle = pi * j as f32 / 5.0
+            p = rec.Vec2f { x: radius * ffi.lml_cosf(angle), y: radius * ffi.lml_sinf(angle) }
+        } else {
+            let angle = 2.0 * pi * i as f32 / 5.0
+            p = rec.Vec2f { x: 0.8 * ffi.lml_sinf(angle), y: 0.8 * ffi.lml_cosf(angle) }
+        }
+        codec.write_vec2f(vertices + i as usize * layout.VEC2F_SIZE, p)
+        i = i + 1
+    }
+    return n
+}
+
+fn aperture_shape(x: f32, y: f32, gaussian: bool, vertices: usize, n: i32) -> f32 {
+    if gaussian {
+        return ffi.maxnum_f32(0.0, ffi.lml_expf(-(x * x + y * y)) - ffi.lml_expf(-1.0))
+    }
+    if n == 0 {
+        return if ffi.fabs_f32(x) < 0.5 && ffi.fabs_f32(y) < 0.5 { 4.0 } else { 0.0 }
+    }
+    var winding: i32 = 0
+    var i: i32 = 0
+    var a = codec.read_vec2f(vertices + (n - 1) as usize * layout.VEC2F_SIZE)
+    while i < n {
+        let b = codec.read_vec2f(vertices + i as usize * layout.VEC2F_SIZE)
+        let e = (x - a.x) * (b.y - a.y) - (y - a.y) * (b.x - a.x)
+        if a.y <= y && b.y > y && e > 0.0 {
+            winding = winding + 1
+        } else if a.y > y && b.y <= y && e < 0.0 {
+            winding = winding - 1
+        }
+        a = b
+        i = i + 1
+    }
+    return if winding != 0 { 1.0 } else { 0.0 }
+}
+
+fn load_aperture(stk: usize, name: usize) -> bool {
+    let vertices = mem.stack(80, 8)
+    let image = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    mem.fill(image, 0, layout.PBRT_IMAGE_SIZE)
+    var w: i32 = 256
+    var h: i32 = 256
+    var channels: i32 = 0
+    var n: i32 = 0
+    let gaussian = ffi.lml_str_eq(name, mem.literal("gaussian")) != 0
+    let star = ffi.lml_str_eq(name, mem.literal("star")) != 0
+    if star || ffi.lml_str_eq(name, mem.literal("pentagon")) != 0 {
+        n = aperture_polygon(vertices, star)
+    } else if !gaussian && ffi.lml_str_eq(name, mem.literal("square")) == 0 {
+        let loaded = image_io.image_read(name, image)
+        w = mem.load_i32(image + layout.PBRT_IMAGE_WIDTH)
+        h = mem.load_i32(image + layout.PBRT_IMAGE_HEIGHT)
+        channels = mem.load_i32(image + layout.PBRT_IMAGE_CHANNELS)
+        if loaded == 0 || w <= 0 || h <= 0 || (channels != 1 && channels < 3) {
+            ffi.lml_img_free(image)
+            return false
+        }
+    }
+    let count = w as i64 * h as i64
+    if count > 2305843009213693951 {
+        ffi.lml_img_free(image)
+        return false
+    }
+    let pixels = ffi.lml_alloc(count * 4)
+    if pixels == 0 {
+        ffi.lml_img_free(image)
+        return false
+    }
+    var sum: f32 = 0.0
+    var limit2: f32 = 0.0
+    var y: i32 = 0
+    while y < h {
+        let sy = h - 1 - y
+        let v = -1.0 as f32 + (2.0 * sy as f32 + 1.0) / h as f32
+        var x: i32 = 0
+        while x < w {
+            var value: f32 = 0.0
+            if channels > 0 {
+                value = image_io.image_get_channel(image, x, sy, 0, 0)
+                if channels >= 3 {
+                    value = (value + image_io.image_get_channel(image, x, sy, 1, 0) + image_io.image_get_channel(image, x, sy, 2, 0)) / 3.0
+                }
+            } else {
+                let u = -1.0 as f32 + (2.0 * x as f32 + 1.0) / w as f32
+                value = aperture_shape(u, v, gaussian, vertices, n)
+            }
+            // The aperture texture itself always stores single precision texels.
+            let entry = pixels + (y as usize * w as usize + x as usize) * 4
+            mem.store_f32(entry, value)
+            sum = sum + mem.load_f32(entry)
+            if value != 0.0 {
+                let dx = (ffi.fabs_f32(2.0 * x as f32 + 1.0 - w as f32) + 2.0) / w as f32
+                let dy = (ffi.fabs_f32(2.0 * y as f32 + 1.0 - h as f32) + 2.0) / h as f32
+                limit2 = ffi.maxnum_f32(limit2, dx * dx + dy * dy)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    ffi.lml_img_free(image)
+    if !(sum > 0.0 && sum - sum == 0.0) {
+        ffi.lml_free(pixels)
+        return false
+    }
+    let scale = 0.7853981633974483 as f32 / (sum / count as f32)
+    var i: i64 = 0
+    while i < count {
+        let entry = pixels + i as usize * 4
+        mem.store_f32(entry, mem.load_f32(entry) * scale)
+        i = i + 1
+    }
+    mem.store_usize(stk + layout.LENS_STACK_MASK, pixels)
+    mem.store_i32(stk + layout.LENS_STACK_MASK_WIDTH, w)
+    mem.store_i32(stk + layout.LENS_STACK_MASK_HEIGHT, h)
+    mem.store_f32(stk + layout.LENS_STACK_MASK_RADIUS, ffi.lml_add_then_next_up(ffi.sqrt_f32(limit2), 0.0))
+    return true
+}
+
+fn aperture_texel(pixels: usize, w: i32, h: i32, x: i32, y: i32) -> f32 {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return 0.0
+    }
+    let entry = pixels + (y as usize * w as usize + x as usize) * 4
+    return mem.load_f32(entry)
+}
+
+fn stop_transmission(stk: usize, p: rec.Vec3f, radius: f32) -> f32 {
+    let support = mem.load_f32(stk + layout.LENS_STACK_MASK_RADIUS) * radius
+    if !(radius > 0.0 && p.x * p.x + p.y * p.y <= support * support) {
+        return 0.0
+    }
+    let pixels = mem.load_usize(stk + layout.LENS_STACK_MASK)
+    let w = mem.load_i32(stk + layout.LENS_STACK_MASK_WIDTH)
+    let h = mem.load_i32(stk + layout.LENS_STACK_MASK_HEIGHT)
+    let x = (p.x / radius + 1.0) * 0.5 * w as f32 - 0.5
+    let y = (p.y / radius + 1.0) * 0.5 * h as f32 - 0.5
+    if !(x > -1.0 && y > -1.0 && x < w as f32 && y < h as f32) {
+        return 0.0
+    }
+    let ix = ffi.floor_f32(x) as i32
+    let iy = ffi.floor_f32(y) as i32
+    let dx = x - ix as f32
+    let dy = y - iy as f32
+    let a = (1.0 - dx) * (1.0 - dy) * aperture_texel(pixels, w, h, ix, iy)
+    let b = dx * (1.0 - dy) * aperture_texel(pixels, w, h, ix + 1, iy)
+    let c = (1.0 - dx) * dy * aperture_texel(pixels, w, h, ix, iy + 1)
+    let d = dx * dy * aperture_texel(pixels, w, h, ix + 1, iy + 1)
+    return a + b + c + d
+}
 
 // A file is a flat sequence of radius, thickness, refractive index and
 // aperture diameter. Comments and line breaks may occur between fields.
@@ -53,7 +258,7 @@ fn read_elements(buf: usize, size: usize, aperture_diam: f32, elements: usize) -
                 let thickness = mem.load_f32(row + 4) / 1000.0
                 let eta = mem.load_f32(row + 8)
                 var diameter = mem.load_f32(row + 12) / 1000.0
-                if radius == 0.0 {
+                if radius == 0.0 && aperture_diam > 0.0 {
                     diameter = ffi.minnum_f32(diameter, aperture_diam / 1000.0)
                 }
                 let el = elements + count as usize * layout.LENS_ELEMENT_SIZE
@@ -75,6 +280,10 @@ pub fn realistic_lens_load(path: usize, aperture_diam: f32, focus_dist: f32) -> 
 
 // Focus and bound the exit pupil once, using the actual film diagonal in mm.
 pub fn realistic_lens_load_film(path: usize, aperture_diam: f32, focus_dist: f32, diagonal: f32) -> i32 {
+    return realistic_lens_load_mask(path, aperture_diam, focus_dist, diagonal, 0)
+}
+
+pub fn realistic_lens_load_mask(path: usize, aperture_diam: f32, focus_dist: f32, diagonal: f32, mask: usize) -> i32 {
     if !(diagonal > 0.0 && diagonal < mem.f32_from_bits(0x7f800000)) {
         return -1
     }
@@ -93,16 +302,9 @@ pub fn realistic_lens_load_film(path: usize, aperture_diam: f32, focus_dist: f32
     if count <= 0 {
         return -1
     }
-    var id = mem.atomic_load_i32(data.lens_cnt())
-    loop {
-        if id >= 16 {
-            return -1
-        }
-        let slot = vec.exchange_i32(data.lens_cnt(), id, id + 1)
-        if slot.flag {
-            break
-        }
-        id = slot.value
+    let id = reserve_lens()
+    if id < 0 {
+        return -1
     }
     let stk = data.lens_stacks() + id as usize * layout.LENS_STACK_SIZE
     mem.copy(stk + layout.LENS_STACK_ELEMENTS, elements, count as usize * layout.LENS_ELEMENT_SIZE)
@@ -115,6 +317,10 @@ pub fn realistic_lens_load_film(path: usize, aperture_diam: f32, focus_dist: f32
     mem.store_f32(stk + layout.LENS_STACK_THICKNESS, thickness)
     mem.store_f32(stk + layout.LENS_STACK_FOCUS_DISTANCE, focus_dist)
     mem.store_f32(stk + layout.LENS_STACK_FILM_DIAGONAL, diagonal * 0.001)
+    mem.store_f32(stk + layout.LENS_STACK_MASK_RADIUS, 1.0)
+    if mask != 0 && !load_aperture(stk, mask) {
+        args_log.warn(mem.literal("Could not load aperture image, using circular stops."))
+    }
     focus_thick_lens(stk, focus_dist)
     compute_exit_pupil_bounds(stk)
     return id
@@ -209,215 +415,165 @@ fn lens_intersect_sphere(R: f32, zCenter: f32, ro: rec.Vec3f, rd: rec.Vec3f, out
     return 1
 }
 
-// Trace ray from film (z=0) through lens stack (rear ne-1 .. front 0) in camera space (+z toward scene)
-fn trace_lenses_from_film(stk: usize, ro_in: rec.Vec3f, rd_in: rec.Vec3f, out_ro: usize, out_rd: usize) -> i32 {
-    let t_a: usize = mem.stack(4, 4)
-    let n_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let wt_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let etap_a: usize = mem.stack(4, 4)
-    let ne: i32 = mem.load_i32(stk + layout.LENS_STACK_COUNT)
-    let i_start: i32 = ne - 1
-    var ei: i32 = i_start
-    var ro: rec.Vec3f = ro_in
-    var rd: rec.Vec3f = rd_in
-    var z_prev: f32 = 0.0 as f32
-    var exit_trace_loop: i32 = 0
-    loop {
-        if ei < 0 {
-            exit_trace_loop = 0
-            break
+// Trace in camera space (+z towards the scene). From the scene a sampled
+// front cap already supplies its intersection and must not be hit twice.
+fn trace_lenses(stk: usize, ro_in: rec.Vec3f, rd_in: rec.Vec3f, from_film: bool, front_z: f32,
+                front_normal: usize, bound: bool, out_ro: usize, out_rd: usize) -> f32 {
+    let t_hit = mem.stack(4, 4)
+    let normal = mem.stack(layout.VEC3F_SIZE, 8)
+    let wt = mem.stack(layout.VEC3F_SIZE, 8)
+    let etap = mem.stack(4, 4)
+    let count = mem.load_i32(stk + layout.LENS_STACK_COUNT)
+    var z = if from_film { 0.0 as f32 } else { front_z }
+    var ro = ro_in
+    var rd = rd_in
+    var weight: f32 = 1.0
+    var i: i32 = 0
+    while i < count {
+        let index = if from_film { count - 1 - i } else { i }
+        let el = stk + layout.LENS_STACK_ELEMENTS + index as usize * layout.LENS_ELEMENT_SIZE
+        let radius = mem.load_f32(el + layout.LENS_ELEMENT_RADIUS)
+        let thickness = mem.load_f32(el + layout.LENS_ELEMENT_THICKNESS)
+        var aperture = mem.load_f32(el + layout.LENS_ELEMENT_APERTURE)
+        if from_film {
+            z = z + thickness
         }
-        let el: usize = stk + layout.LENS_STACK_ELEMENTS + ei as i64 as usize * layout.LENS_ELEMENT_SIZE
-        let rad: f32 = mem.load_f32(el + layout.LENS_ELEMENT_RADIUS)
-        let thk: f32 = mem.load_f32(el + layout.LENS_ELEMENT_THICKNESS)
-        let eta_el: f32 = mem.load_f32(el + layout.LENS_ELEMENT_ETA)
-        let apr: f32 = mem.load_f32(el + layout.LENS_ELEMENT_APERTURE)
-        let z_el: f32 = z_prev + thk
-        var ro_n: rec.Vec3f = rec.zero_vec3f()
-        var rd_n: rec.Vec3f = rec.zero_vec3f()
-        if rad == 0.0 as f32 {
-            let roz: f32 = ro.z
-            let rdz: f32 = rd.z
-            if rdz == 0.0 as f32 {
-                exit_trace_loop = 1
-                break
-            }
-            let ts: f32 = (z_el - roz) / rdz
-            if ts < 0.0 as f32 {
-                exit_trace_loop = 1
-                break
-            }
-            let step_s: rec.Vec3f = linalg_shims.vec3_scale(rd, ts)
-            let ph_s: rec.Vec3f = linalg_shims.vec3_add(ro, step_s)
-            let sx: f32 = ph_s.x
-            let sy: f32 = ph_s.y
-            let r2_s0: f32 = sx * sx
-            let r2_s: f32 = r2_s0 + (sy * sy)
-            if r2_s > (apr * apr) {
-                exit_trace_loop = 1
-                break
-            }
-            ro_n = ph_s
-            rd_n = rd
+        if i == 0 && front_normal != 0 {
+            codec.write_vec3f(normal, codec.read_vec3f(front_normal))
         } else {
-            let hs: i32 = lens_intersect_sphere(rad, z_el - rad, ro, rd, t_a, n_a)
-            if hs == 0 {
-                exit_trace_loop = 1
-                break
-            }
-            let t_h: f32 = mem.load_f32(t_a)
-            let n_h: rec.Vec3f = codec.read_vec3f(n_a)
-            let step_h: rec.Vec3f = linalg_shims.vec3_scale(rd, t_h)
-            let ph_h: rec.Vec3f = linalg_shims.vec3_add(ro, step_h)
-            let hx: f32 = ph_h.x
-            let hy: f32 = ph_h.y
-            let r2_h0: f32 = hx * hx
-            let r2_h: f32 = r2_h0 + (hy * hy)
-            if r2_h > (apr * apr) {
-                exit_trace_loop = 1
-                break
-            }
-            let eim1: i32 = ei - 1
-            var eta_t: f32 = 0.0
-            if eim1 < 0 {
-                eta_t = 1.0 as f32
+            var t: f32 = 0.0
+            if radius == 0.0 {
+                if rd.z == 0.0 {
+                    return 0.0
+                }
+                t = (z - ro.z) / rd.z
+                if !(t >= 0.0) {
+                    return 0.0
+                }
             } else {
-                let elp: usize = stk + layout.LENS_STACK_ELEMENTS + eim1 as i64 as usize * layout.LENS_ELEMENT_SIZE
-                let eta_p0: f32 = mem.load_f32(elp + layout.LENS_ELEMENT_ETA)
-                let eta_p: f32 = if eta_p0 <= 0.0 as f32 { 1.0 as f32 } else { eta_p0 }
-                eta_t = eta_p
+                if lens_intersect_sphere(radius, z - radius, ro, rd, t_hit, normal) == 0 {
+                    return 0.0
+                }
+                t = mem.load_f32(t_hit)
             }
-            let eta_i: f32 = if eta_el <= 0.0 as f32 { 1.0 as f32 } else { eta_el }
-            let eta_rel: f32 = eta_t / eta_i
-            let wo_l0: rec.Vec3f = linalg_shims.vec3_neg(rd)
-            let wo_l: rec.Vec3f = linalg_shims.vec3_normalize(wo_l0)
-            let rok: i32 = scattering.refract(wo_l, n_h, eta_rel, etap_a, wt_a)
-            if rok == 0 {
-                exit_trace_loop = 1
-                break
-            }
-            let rd_r: rec.Vec3f = codec.read_vec3f(wt_a)
-            ro_n = ph_h
-            rd_n = rd_r
+            ro = linalg_shims.vec3_add(ro, linalg_shims.vec3_scale(rd, t))
         }
-        let ei1: i32 = ei - 1
-        ei = ei1
-        ro = ro_n
-        rd = rd_n
-        z_prev = z_el
+        if radius == 0.0 && mem.load_usize(stk + layout.LENS_STACK_MASK) != 0 && !bound && (from_film || front_normal != 0) {
+            weight = weight * stop_transmission(stk, ro, aperture)
+            if weight == 0.0 {
+                return 0.0
+            }
+        } else {
+            if radius == 0.0 && bound {
+                // Enclose the entire rotating footprint, including bilinear taps.
+                aperture = aperture * mem.load_f32(stk + layout.LENS_STACK_MASK_RADIUS)
+            }
+            if ro.x * ro.x + ro.y * ro.y > aperture * aperture {
+                return 0.0
+            }
+        }
+        if radius != 0.0 {
+            var before: f32 = 1.0
+            if index > 0 {
+                let previous = mem.load_f32(el - layout.LENS_ELEMENT_SIZE + layout.LENS_ELEMENT_ETA)
+                if previous != 0.0 {
+                    before = previous
+                }
+            }
+            let eta = mem.load_f32(el + layout.LENS_ELEMENT_ETA)
+            let after = if eta == 0.0 { 1.0 as f32 } else { eta }
+            let ratio = if from_film { before / after } else { after / before }
+            let wi = linalg_shims.vec3_normalize(linalg_shims.vec3_neg(rd))
+            if scattering.refract(wi, codec.read_vec3f(normal), ratio, etap, wt) == 0 {
+                return 0.0
+            }
+            rd = codec.read_vec3f(wt)
+        }
+        if !from_film {
+            z = z - thickness
+        }
+        i = i + 1
     }
-    if exit_trace_loop != 0 {
-        return 0
+    if out_ro != 0 {
+        codec.write_vec3f(out_ro, ro)
+        codec.write_vec3f(out_rd, rd)
     }
-    codec.write_vec3f(out_ro, ro)
-    codec.write_vec3f(out_rd, rd)
-    return 1
+    return weight
 }
 
-// Trace ray from scene (+z) through lens stack (front 0 .. rear ne-1) in camera space
-fn trace_lenses_from_scene(stk: usize, ro_in: rec.Vec3f, rd_in: rec.Vec3f, front_z: f32, out_ro: usize, out_rd: usize) -> i32 {
-    let t_a: usize = mem.stack(4, 4)
-    let n_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let wt_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let etap_a: usize = mem.stack(4, 4)
-    let ne: i32 = mem.load_i32(stk + layout.LENS_STACK_COUNT)
-    var ei: i32 = 0
-    var ro: rec.Vec3f = ro_in
-    var rd: rec.Vec3f = rd_in
-    var z_el: f32 = front_z
-    var exit_trace_loop: i32 = 0
-    loop {
-        if ei >= ne {
-            exit_trace_loop = 0
-            break
-        }
-        let el: usize = stk + layout.LENS_STACK_ELEMENTS + ei as i64 as usize * layout.LENS_ELEMENT_SIZE
-        let rad: f32 = mem.load_f32(el + layout.LENS_ELEMENT_RADIUS)
-        let thk: f32 = mem.load_f32(el + layout.LENS_ELEMENT_THICKNESS)
-        let eta_el: f32 = mem.load_f32(el + layout.LENS_ELEMENT_ETA)
-        let apr: f32 = mem.load_f32(el + layout.LENS_ELEMENT_APERTURE)
-        var ro_n: rec.Vec3f = rec.zero_vec3f()
-        var rd_n: rec.Vec3f = rec.zero_vec3f()
-        if rad == 0.0 as f32 {
-            let roz: f32 = ro.z
-            let rdz: f32 = rd.z
-            if rdz == 0.0 as f32 {
-                exit_trace_loop = 1
-                break
-            }
-            let ts: f32 = (z_el - roz) / rdz
-            if ts < 0.0 as f32 {
-                exit_trace_loop = 1
-                break
-            }
-            let step_s: rec.Vec3f = linalg_shims.vec3_scale(rd, ts)
-            let ph_s: rec.Vec3f = linalg_shims.vec3_add(ro, step_s)
-            let sx: f32 = ph_s.x
-            let sy: f32 = ph_s.y
-            let r2_s0: f32 = sx * sx
-            let r2_s: f32 = r2_s0 + (sy * sy)
-            if r2_s > (apr * apr) {
-                exit_trace_loop = 1
-                break
-            }
-            ro_n = ph_s
-            rd_n = rd
-        } else {
-            let hs: i32 = lens_intersect_sphere(rad, z_el - rad, ro, rd, t_a, n_a)
-            if hs == 0 {
-                exit_trace_loop = 1
-                break
-            }
-            let t_h: f32 = mem.load_f32(t_a)
-            let n_h: rec.Vec3f = codec.read_vec3f(n_a)
-            let step_h: rec.Vec3f = linalg_shims.vec3_scale(rd, t_h)
-            let ph_h: rec.Vec3f = linalg_shims.vec3_add(ro, step_h)
-            let hx: f32 = ph_h.x
-            let hy: f32 = ph_h.y
-            let r2_h0: f32 = hx * hx
-            let r2_h: f32 = r2_h0 + (hy * hy)
-            if r2_h > (apr * apr) {
-                exit_trace_loop = 1
-                break
-            }
-            var eta_i: f32 = 0.0
-            if ei == 0 {
-                eta_i = 1.0 as f32
-            } else {
-                let elp: usize = stk + layout.LENS_STACK_ELEMENTS + (ei - 1) as i64 as usize * layout.LENS_ELEMENT_SIZE
-                let eta_p0: f32 = mem.load_f32(elp + layout.LENS_ELEMENT_ETA)
-                let eta_p: f32 = if eta_p0 <= 0.0 as f32 { 1.0 as f32 } else { eta_p0 }
-                eta_i = eta_p
-            }
-            let eta_t: f32 = if eta_el <= 0.0 as f32 { 1.0 as f32 } else { eta_el }
-            let eta_rel: f32 = eta_t / eta_i
-            let wo_l0: rec.Vec3f = linalg_shims.vec3_neg(rd)
-            let wo_l: rec.Vec3f = linalg_shims.vec3_normalize(wo_l0)
-            let rok: i32 = scattering.refract(wo_l, n_h, eta_rel, etap_a, wt_a)
-            if rok == 0 {
-                exit_trace_loop = 1
-                break
-            }
-            let rd_r: rec.Vec3f = codec.read_vec3f(wt_a)
-            ro_n = ph_h
-            rd_n = rd_r
-        }
-        let z_next: f32 = z_el - thk
-        let ei1: i32 = ei + 1
-        ei = ei1
-        ro = ro_n
-        rd = rd_n
-        z_el = z_next
+fn prepare_front(stk: usize) {
+    let count = mem.load_i32(stk + layout.LENS_STACK_COUNT)
+    var i: i32 = 0
+    var z: f32 = 0.0
+    while i < count {
+        z = z + mem.load_f32(stk + layout.LENS_STACK_ELEMENTS + i as usize * layout.LENS_ELEMENT_SIZE + layout.LENS_ELEMENT_THICKNESS)
+        i = i + 1
     }
-    if exit_trace_loop != 0 {
-        return 0
+    let pi: f32 = 3.141592653589793
+    let r = ffi.fabs_f32(mem.load_f32(stk + layout.LENS_ELEMENT_RADIUS))
+    var aperture = mem.load_f32(stk + layout.LENS_ELEMENT_APERTURE)
+    var height: f32 = 0.0
+    var area: f32 = 0.0
+    if r == 0.0 {
+        aperture = aperture * mem.load_f32(stk + layout.LENS_STACK_MASK_RADIUS)
+        area = pi * (aperture * aperture)
+    } else {
+        aperture = ffi.minnum_f32(r, aperture)
+        height = aperture * aperture / (r + ffi.sqrt_f32(ffi.maxnum_f32(0.0, (r - aperture) * (r + aperture))))
+        area = 2.0 * pi * r * height
     }
-    codec.write_vec3f(out_ro, ro)
-    codec.write_vec3f(out_rd, rd)
-    return 1
+    mem.store_f32(stk + layout.LENS_STACK_FRONT_Z, z)
+    mem.store_f32(stk + layout.LENS_STACK_FRONT_APERTURE, aperture)
+    mem.store_f32(stk + layout.LENS_STACK_FRONT_HEIGHT, height)
+    mem.store_f32(stk + layout.LENS_STACK_FRONT_AREA, area)
 }
 
-// Thick-lens autofocus matching pbrt-v4 RealisticCamera::FocusThickLens(focusDistance)
+fn front_normal(stk: usize, p: rec.Vec3f) -> rec.Vec3f {
+    let r = mem.load_f32(stk + layout.LENS_ELEMENT_RADIUS)
+    if r == 0.0 {
+        return linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    }
+    let z = mem.load_f32(stk + layout.LENS_STACK_FRONT_Z)
+    return linalg_shims.vec3_normalize(linalg_shims.vec3_make(p.x / r, p.y / r, 1.0 + (p.z - z) / r))
+}
+
+fn direction_pdf(stk: usize, sensor_area: f32, cos_scene: f32, cos_film: f32, pupil_pdf: f32) -> f32 {
+    let rear_z = mem.load_f32(stk + layout.LENS_STACK_REAR_Z)
+    let c2 = cos_film * cos_film
+    let joint = (rear_z * rear_z) * cos_scene * pupil_pdf / (sensor_area * (c2 * c2))
+    return joint * mem.load_f32(stk + layout.LENS_STACK_FRONT_AREA)
+}
+
+// Blend only the outer sixteenth of each radial interval towards its
+// neighbor's union. A reversed ray may round to either side of a seam.
+fn pupil_bounds(stk: usize, radius: f32) -> rec.Bounds2f {
+    let diag = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
+    let index = ffi.minnum_f32(64.0, radius / (diag * 0.5) * 64.0)
+    let i = if index >= 64.0 { 63 } else { index as i32 }
+    let bounds = stk + layout.LENS_STACK_PUPIL_BOUNDS
+    let b = codec.read_bounds2f(bounds + i as usize * layout.BOUNDS2F_SIZE)
+    let f = index - i as f32
+    let width: f32 = 0.0625
+    if (f >= width && f <= 1.0 - width) || b.x_min >= b.x_max || b.y_min >= b.y_max {
+        return b
+    }
+    let j = if f < width { i - 1 } else { i + 1 }
+    if j < 0 || j > 63 {
+        return b
+    }
+    let a = codec.read_bounds2f(bounds + j as usize * layout.BOUNDS2F_SIZE)
+    if a.x_min >= a.x_max || a.y_min >= a.y_max {
+        return b
+    }
+    let u = ffi.minnum_f32(f, 1.0 - f) / width
+    let t = u * u * (3.0 - 2.0 * u)
+    let x_min = ffi.minnum_f32(b.x_min, float_bits.lerp(t, ffi.minnum_f32(a.x_min, b.x_min), b.x_min))
+    let y_min = ffi.minnum_f32(b.y_min, float_bits.lerp(t, ffi.minnum_f32(a.y_min, b.y_min), b.y_min))
+    let x_max = ffi.maxnum_f32(b.x_max, float_bits.lerp(t, ffi.maxnum_f32(a.x_max, b.x_max), b.x_max))
+    let y_max = ffi.maxnum_f32(b.y_max, float_bits.lerp(t, ffi.maxnum_f32(a.y_max, b.y_max), b.y_max))
+    return rec.Bounds2f { x_min, y_min, x_max, y_max }
+}
+
 fn focus_thick_lens(stk: usize, focus_dist: f32) {
     let ro1: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let rd1: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -458,14 +614,14 @@ fn focus_thick_lens(stk: usize, focus_dist: f32) {
     linalg_shims.xform_identity(identity)
     linalg_shims.mat4_apply_ray_tmax(identity + layout.TRANSFORM_MATRIX, ro_sc, rd_sc, 0.0, ro1, rd1, unused)
     let shifted = codec.read_vec3f(ro1)
-    let ok1: i32 = trace_lenses_from_scene(stk, shifted, rd_sc, fz_acc1, ro1, rd1)
-    if ok1 == 0 {
+    let ok1 = trace_lenses(stk, shifted, rd_sc, false, fz_acc1, 0, false, ro1, rd1)
+    if ok1 == 0.0 {
         return
     }
     let ro_fl: rec.Vec3f = linalg_shims.vec3_make(parax_x, 0.0 as f32, rear_z - 1.0 as f32)
     let rd_fl: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
-    let ok2: i32 = trace_lenses_from_film(stk, ro_fl, rd_fl, ro2, rd2)
-    if ok2 == 0 {
+    let ok2 = trace_lenses(stk, ro_fl, rd_fl, true, 0.0, 0, false, ro2, rd2)
+    if ok2 == 0.0 {
         return
     }
     let o1: rec.Vec3f = codec.read_vec3f(ro1)
@@ -508,11 +664,12 @@ fn focus_thick_lens(stk: usize, focus_dist: f32) {
 const PUPIL_SAMPLES: i32 = 1048576
 
 fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
-    let ro_tmp: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let rd_tmp: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let rear_z: f32 = mem.load_f32(stk + layout.LENS_STACK_REAR_Z)
     let rear_r: f32 = mem.load_f32(stk + layout.LENS_STACK_REAR_RADIUS)
-    let proj_r: f32 = rear_r * 1.5 as f32
+    let last = mem.load_i32(stk + layout.LENS_STACK_COUNT) - 1
+    let stop = mem.load_f32(stk + last as usize * layout.LENS_ELEMENT_SIZE + layout.LENS_ELEMENT_RADIUS) == 0.0
+    let scale = if stop { ffi.maxnum_f32(1.0, mem.load_f32(stk + layout.LENS_STACK_MASK_RADIUS)) } else { 1.0 as f32 }
+    let proj_r = rear_r * scale * 1.5
     let proj_w: f32 = proj_r * 2.0 as f32
     let neg_proj_r: f32 = -proj_r
     var i: i32 = 0
@@ -548,8 +705,7 @@ fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
             let pf: rec.Vec3f = linalg_shims.vec3_make(fx_a + (t_fx * film_x1), 0.0 as f32, 0.0 as f32)
             let pr: rec.Vec3f = linalg_shims.vec3_make(rx, ry, rear_z)
             let d = linalg_shims.vec3_sub(pr, pf)
-            let tr_ok = trace_lenses_from_film(stk, pf, d, ro_tmp, rd_tmp)
-            if tr_ok != 0 {
+            if trace_lenses(stk, pf, d, true, 0.0, 0, true, 0, 0) > 0.0 {
                 let nx0: f32 = ffi.minnum_f32(min_x, rx)
                 let ny0: f32 = ffi.minnum_f32(min_y, ry)
                 let nx1: f32 = ffi.maxnum_f32(max_x, rx)
@@ -607,10 +763,11 @@ fn sample_film_intervals(first: i64, end: i64, tid: i32, stk: usize) {
 }
 
 fn compute_exit_pupil_bounds(stk: usize) {
+    prepare_front(stk)
     ffi.lml_parallel_for(0, 64, 1, mem.function(sample_film_intervals), stk)
 }
 
-pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: rec.Vec2f, time: f32, med_id: i32, out_weight: usize) -> rec.Ray {
+pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: rec.Vec2f, time: f32, med_id: i32, out_weight: usize, out_pdf_dir: usize) -> rec.Ray {
     let ro_out: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let rd_out: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
@@ -637,10 +794,7 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
             let p_sens: rec.Vec3f = linalg_shims.vec3_make(fx, fy, 0.0 as f32)
             let rf2_0: f32 = fx * fx
             let r_film: f32 = ffi.sqrt_f32(rf2_0 + (fy * fy))
-            let bin_i0: i32 = ((r_film / (film_diag * 0.5 as f32)) * 64.0 as f32) as i32
-            let bin_i1: i32 = if bin_i0 < 0 { 0 } else { bin_i0 }
-            let pb_p: usize = stk + layout.LENS_STACK_PUPIL_BOUNDS + (if bin_i1 > 63 { 63 } else { bin_i1 }) as u32 as i64 as usize * layout.BOUNDS2F_SIZE
-            let pb: rec.Bounds2f = codec.read_bounds2f(pb_p)
+            let pb = pupil_bounds(stk, r_film)
             let bx0: f32 = pb.x_min
             let by0: f32 = pb.y_min
             let bx1: f32 = pb.x_max
@@ -669,19 +823,20 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
                 let rot_y0: f32 = cos_t * ply
                 let p_pupil: rec.Vec3f = linalg_shims.vec3_make(rot_x, rot_y0 + (sin_t * plx), rear_z)
                 let d_init = linalg_shims.vec3_sub(p_pupil, p_sens)
-                let tr_ok = trace_lenses_from_film(stk, p_sens, d_init, ro_out, rd_out)
-                if tr_ok != 0 {
+                let transmission = trace_lenses(stk, p_sens, d_init, true, 0.0, 0, false, ro_out, rd_out)
+                if transmission != 0.0 {
+                    let ro = codec.read_vec3f(ro_out)
+                    let rd = codec.read_vec3f(rd_out)
+                    let cosine = linalg_shims.vec3_normalize(d_init).z
                     if out_weight != 0 {
-                        let cos_th = linalg_shims.vec3_normalize(d_init).z
-                        let c2: f32 = cos_th * cos_th
-                        let c4: f32 = c2 * c2
-                        let w_den: f32 = pdf_ep * (rear_z * rear_z)
-                        let w_ok: bool = w_den > 0.0 as f32
-                        let w_val: f32 = if w_ok { c4 / w_den } else { 0.0 as f32 }
-                        mem.store_f32(out_weight, w_val)
+                        let c2 = cosine * cosine
+                        let denom = pdf_ep * (rear_z * rear_z)
+                        mem.store_f32(out_weight, transmission * (c2 * c2 / denom))
                     }
-                    let ro: rec.Vec3f = codec.read_vec3f(ro_out)
-                    let rd: rec.Vec3f = codec.read_vec3f(rd_out)
+                    if out_pdf_dir != 0 {
+                        let scene_cos = linalg_shims.dot_normal(linalg_shims.vec3_normalize(rd), front_normal(stk, ro))
+                        mem.store_f32(out_pdf_dir, direction_pdf(stk, width * height, scene_cos, cosine, pdf_ep))
+                    }
                     // RealisticCamera applies the same origin offset as other
                     // cameras but explicitly normalizes its final direction.
                     let limit = mem.stack(4, 8)
@@ -708,128 +863,156 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
     return rz3
 }
 
-fn realistic_generate_ray(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: rec.Vec2f, time: f32, med_id: i32) -> rec.Ray {
-    let r: rec.Ray = realistic_generate_ray_weighted(cam, lens_id, p_film, u_lens, time, med_id, 0)
-    return r
+pub type CameraEvaluation {
+    pub weight: f32
+    pub position_pdf: f32
+    pub direction_pdf: f32
+    pub raster: rec.Vec2f
 }
 
-pub fn realistic_camera_sample_wi(cam: usize, time: f32, ref_p: rec.Vec3f, u_lens: rec.Vec2f) -> rec.RealisticCameraWiSample {
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let f1 = animated.transform_at(cam, time, frame)
-    let m: usize = f1 + layout.TRANSFORM_MATRIX
-    let mi: usize = f1 + layout.TRANSFORM_INVERSE
-    let th: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
-    let sx0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X0)
-    let sx1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X1)
-    let sy0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y0)
-    let sy1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y1)
-    let lens_r: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-    let focal_d: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_FOCAL_DISTANCE)
-    let rx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
-    let ry: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
-    let has_dof: bool = lens_r > 0.0 as f32
-    var pl_c: rec.Vec3f = rec.zero_vec3f()
-    var lens_area: f32 = 0.0
-    if has_dof {
-        let dsk: rec.Vec2f = sampling.sample_uniform_disk_concentric(u_lens)
-        let lx: f32 = dsk.x * lens_r
-        let pl_c_d: rec.Vec3f = linalg_shims.vec3_make(lx, dsk.y * lens_r, 0.0 as f32)
-        let la_d: f32 = 3.1415927 as f32 * (lens_r * lens_r)
-        pl_c = pl_c_d
-        lens_area = la_d
-    } else {
-        let pl_c_p: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
-        pl_c = pl_c_p
-        lens_area = 1.0 as f32
-    }
-    let pl_w: rec.Vec3f = linalg_shims.mat4_apply_point(m, pl_c)
-    let dv: rec.Vec3f = linalg_shims.vec3_sub(pl_w, ref_p)
-    let d2: f32 = linalg_shims.vec3_len_sq(dv)
-    if !(d2 > 0.0 as f32) {
-        return rec.zero_realistic_camera_wi_sample()
-    }
-    let wi: rec.Vec3f = linalg_shims.vec3_normalize(dv)
-    let nwi: rec.Vec3f = linalg_shims.vec3_neg(wi)
-    let w_cam0: rec.Vec3f = linalg_shims.mat4_apply_vec(mi, nwi)
-    let w_cam: rec.Vec3f = linalg_shims.vec3_normalize(w_cam0)
-    let cos_th: f32 = w_cam.z
-    if !(cos_th > 0.0 as f32) {
-        return rec.zero_realistic_camera_wi_sample()
-    }
-    let ft: f32 = if has_dof { focal_d } else { 1.0 as f32 }
-    let st_f: rec.Vec3f = linalg_shims.vec3_scale(w_cam, ft / cos_th)
-    let pfoc: rec.Vec3f = linalg_shims.vec3_add(pl_c, st_f)
-    let pfx: f32 = pfoc.x
-    let pfy: f32 = pfoc.y
-    let zth: f32 = pfoc.z * th
-    let dsx: f32 = sx1 - sx0
-    let dsy: f32 = sy1 - sy0
-    let zth_b: bool = !(zth < 0.0 as f32 || zth > 0.0 as f32)
-    let dsx_b: bool = !(dsx < 0.0 as f32 || dsx > 0.0 as f32)
-    let dsy_b: bool = !(dsy < 0.0 as f32 || dsy > 0.0 as f32)
-    if (zth_b || dsx_b) || dsy_b {
-        return rec.zero_realistic_camera_wi_sample()
-    }
-    let sx: f32 = pfx / zth
-    let sy: f32 = pfy / zth
-    let nx: f32 = (sx - sx0) / dsx
-    let ny: f32 = (sy1 - sy) / dsy
-    let ox0: bool = !(nx >= 0.0 as f32)
-    let ox1: bool = !(nx < 1.0 as f32)
-    let oy0: bool = !(ny >= 0.0 as f32)
-    let oy1: bool = !(ny < 1.0 as f32)
-    let ox: bool = ox0 || ox1
-    if ox || (oy0 || oy1) {
-        return rec.zero_realistic_camera_wi_sample()
-    }
-    let px: f32 = nx * rx as f32
-    let py: f32 = ny * ry as f32
-    let pr0: rec.Vec2f = rec.Vec2f { x: px, y: 0.0 }
-    let pr: rec.Vec2f = vec.with_vec2f_1(pr0, py)
-    let aw: f32 = dsx * th
-    let A_img: f32 = aw * (dsy * th)
-    let c2: f32 = cos_th * cos_th
-    let c4: f32 = c2 * c2
-    let We: f32 = 1.0 as f32 / ((A_img * lens_area) * c4)
-    let pdf: f32 = d2 / (lens_area * cos_th)
-    let r0: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_0(rec.zero_realistic_camera_wi_sample(), We)
-    let r1: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_1(r0, wi)
-    let r2: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_2(r1, pdf)
-    let r3: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_3(r2, pl_w)
-    let r4: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_4(r3, pr)
-    let r5: rec.RealisticCameraWiSample = vec.with_realistic_camera_wi_sample_5(r4, 1)
-    return r5
+fn rejected(raster: rec.Vec2f) -> CameraEvaluation {
+    return CameraEvaluation { weight: 0.0, position_pdf: 0.0, direction_pdf: 0.0, raster }
 }
 
-// Camera::PDF_We helper
-pub fn realistic_camera_pdf_we(cam: usize, time: f32, rd_w: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
-    let th: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
-    let sx0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X0)
-    let sx1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X1)
-    let sy0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y0)
-    let sy1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y1)
-    let lens_r: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let inverse = animated.transform_at(cam, time, frame) + layout.TRANSFORM_INVERSE
-    let wc0 = linalg_shims.mat4_apply_vec(inverse, rd_w)
-    let wc: rec.Vec3f = linalg_shims.vec3_normalize(wc0)
-    let ct: f32 = wc.z
-    if ct > 0.0 as f32 {
-        let has_dof: bool = lens_r > 0.0 as f32
-        let la: f32 = if has_dof { 3.1415927 as f32 * (lens_r * lens_r) } else { 1.0 as f32 }
-        let dsx: f32 = sx1 - sx0
-        let dsy: f32 = sy1 - sy0
-        let aw: f32 = dsx * th
-        let A_img: f32 = aw * (dsy * th)
-        let den: f32 = A_img * ((ct * ct) * ct)
-        if den > 0.0 as f32 {
-            let ppos: f32 = 1.0 as f32 / la
-            let pdir: f32 = 1.0 as f32 / den
-            mem.store_f32(out_pdf_pos, ppos)
-            mem.store_f32(out_pdf_dir, pdir)
-            return
+fn front_eval(cam: usize, stk: usize, bounds: rec.F32x4, p: rec.Vec3f, w: rec.Vec3f) -> CameraEvaluation {
+    let n = front_normal(stk, p)
+    let cosine = linalg_shims.dot_normal(w, n)
+    if !(cosine > 0.0) {
+        return rejected(rec.zero_vec2f())
+    }
+    let origin = mem.stack(layout.VEC3F_SIZE, 8)
+    let direction = mem.stack(layout.VEC3F_SIZE, 8)
+    let normal = mem.stack(layout.VEC3F_SIZE, 8)
+    codec.write_vec3f(normal, n)
+    let front_z = mem.load_f32(stk + layout.LENS_STACK_FRONT_Z)
+    let transmission = trace_lenses(stk, p, linalg_shims.vec3_neg(w), false, front_z, normal, false, origin, direction)
+    if !(transmission > 0.0) {
+        return rejected(rec.zero_vec2f())
+    }
+    let ro = codec.read_vec3f(origin)
+    let rd = codec.read_vec3f(direction)
+    let t = -ro.z / rd.z
+    if !(rd.z < 0.0 && t > 0.0 && t - t == 0.0) {
+        return rejected(rec.zero_vec2f())
+    }
+    let pf = linalg_shims.vec3_add(ro, linalg_shims.vec3_scale(rd, t))
+    let width = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X) as f32
+    let height = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y) as f32
+    let diag = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
+    let aspect = height / width
+    let sx = ffi.sqrt_f32((diag * diag) / (1.0 + aspect * aspect))
+    let sy = aspect * sx
+    let raster = rec.Vec2f { x: ((-pf.x + sx * 0.5) / sx) * width, y: ((pf.y + sy * 0.5) / sy) * height }
+    if !(raster.x >= bounds.x && raster.x <= bounds.z && raster.y >= bounds.y && raster.y <= bounds.w) {
+        return rejected(raster)
+    }
+    let r = ffi.sqrt_f32(pf.x * pf.x + pf.y * pf.y)
+    let b = pupil_bounds(stk, r)
+    if !(b.x_max > b.x_min && b.y_max > b.y_min) {
+        return rejected(raster)
+    }
+    let area = (b.x_max - b.x_min) * (b.y_max - b.y_min)
+    let rear_z = mem.load_f32(stk + layout.LENS_STACK_REAR_Z)
+    let pr = linalg_shims.vec3_add(ro, linalg_shims.vec3_scale(rd, (rear_z - ro.z) / rd.z))
+    let c = if r == 0.0 { 1.0 as f32 } else { pf.x / r }
+    let s = if r == 0.0 { 0.0 as f32 } else { pf.y / r }
+    let x = c * pr.x + s * pr.y
+    let y = -s * pr.x + c * pr.y
+    if !(x >= b.x_min && x <= b.x_max && y >= b.y_min && y <= b.y_max) {
+        return rejected(raster)
+    }
+    let sensor_area = sx * sy
+    let pdf = direction_pdf(stk, sensor_area, cosine, -linalg_shims.vec3_normalize(rd).z, 1.0 / area)
+    if !(pdf > 0.0 && pdf - pdf == 0.0) {
+        return rejected(raster)
+    }
+    let position = 1.0 as f32 / mem.load_f32(stk + layout.LENS_STACK_FRONT_AREA)
+    return CameraEvaluation { weight: transmission / sensor_area, position_pdf: position, direction_pdf: pdf, raster }
+}
+
+pub fn camera_eval(cam: usize, bounds: rec.F32x4, origin: rec.Vec3f, w: rec.Vec3f, tolerance: f32) -> CameraEvaluation {
+    let id = mem.load_i32(cam + layout.PBRT_CAMERA_KIND) - 3
+    if id < 0 || id >= 16 {
+        return rejected(rec.zero_vec2f())
+    }
+    let stk = data.lens_stacks() + id as usize * layout.LENS_STACK_SIZE
+    let area = mem.load_f32(stk + layout.LENS_STACK_FRONT_AREA)
+    let aperture = mem.load_f32(stk + layout.LENS_STACK_FRONT_APERTURE) + tolerance
+    var p = origin
+    if !(area > 0.0) || p.x * p.x + p.y * p.y > aperture * aperture {
+        return rejected(rec.zero_vec2f())
+    }
+    let radius = mem.load_f32(stk + layout.LENS_ELEMENT_RADIUS)
+    let z = mem.load_f32(stk + layout.LENS_STACK_FRONT_Z)
+    if radius == 0.0 {
+        if ffi.fabs_f32(p.z - z) > tolerance {
+            return rejected(rec.zero_vec2f())
         }
+        p = linalg_shims.vec3_make(p.x, p.y, z)
+    } else {
+        let r = ffi.fabs_f32(radius)
+        let op = linalg_shims.vec3_make(p.x, p.y, (p.z - z) + radius)
+        let length = linalg_shims.vec3_len(op)
+        if !(length > 0.0) || ffi.fabs_f32(length - r) > tolerance || op.z * radius < 0.0 {
+            return rejected(rec.zero_vec2f())
+        }
+        p = linalg_shims.vec3_add(p, linalg_shims.vec3_scale(op, (r - length) / length))
     }
-    mem.store_f32(out_pdf_pos, 0.0 as f32)
-    mem.store_f32(out_pdf_dir, 0.0 as f32)
+    return front_eval(cam, stk, bounds, p, w)
+}
+
+// Uniform area on a spherical cap is uniform height, for either curvature.
+fn sample_front(stk: usize, u: rec.Vec2f) -> rec.Vec3f {
+    let disk = sampling.sample_uniform_disk_concentric(u)
+    let radius = mem.load_f32(stk + layout.LENS_ELEMENT_RADIUS)
+    let z = mem.load_f32(stk + layout.LENS_STACK_FRONT_Z)
+    if radius == 0.0 {
+        let aperture = mem.load_f32(stk + layout.LENS_STACK_FRONT_APERTURE)
+        return linalg_shims.vec3_make(aperture * disk.x, aperture * disk.y, z)
+    }
+    let height = mem.load_f32(stk + layout.LENS_STACK_FRONT_HEIGHT)
+    let s = height * (disk.x * disk.x + disk.y * disk.y)
+    let k = ffi.sqrt_f32(ffi.maxnum_f32(0.0, height * (2.0 * ffi.fabs_f32(radius) - s)))
+    return linalg_shims.vec3_make(disk.x * k, disk.y * k, z - ffi.copysign_f32(s, radius))
+}
+
+pub fn camera_sample_wi(cam: usize, frame: usize, bounds: rec.F32x4, ref_p: rec.Vec3f, u: rec.Vec2f, out_sample: usize) -> i32 {
+    let id = mem.load_i32(cam + layout.PBRT_CAMERA_KIND) - 3
+    if id < 0 || id >= 16 {
+        return 0
+    }
+    let stk = data.lens_stacks() + id as usize * layout.LENS_STACK_SIZE
+    let area = mem.load_f32(stk + layout.LENS_STACK_FRONT_AREA)
+    if !(area > 0.0) {
+        return 0
+    }
+    let local = sample_front(stk, u)
+    let n = linalg_shims.vec3_normalize(linalg_shims.xform_apply_normal(frame, front_normal(stk, local)))
+    let lens = linalg_shims.mat4_apply_point(frame, local)
+    let delta = linalg_shims.vec3_sub(lens, ref_p)
+    let d2 = linalg_shims.vec3_len_sq(delta)
+    if !(d2 > 0.0 && d2 - d2 == 0.0) {
+        return 0
+    }
+    let d = ffi.sqrt_f32(d2)
+    let wi = linalg_shims.vec3_make(delta.x / d, delta.y / d, delta.z / d)
+    let cosine = -linalg_shims.dot_normal(wi, n)
+    let pdf = d2 / (area * cosine)
+    if !(pdf > 0.0 && pdf - pdf == 0.0) {
+        return 0
+    }
+    // Preserve the sampled point exactly at thin stop edges.
+    let w = linalg_shims.vec3_normalize(linalg_shims.mat4_apply_vec(frame + layout.TRANSFORM_INVERSE, linalg_shims.vec3_neg(wi)))
+    let v = front_eval(cam, stk, bounds, local, w)
+    if !(v.weight > 0.0) {
+        return 0
+    }
+    mem.store_f32(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT, v.weight)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_WI, wi)
+    mem.store_f32(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_PDF, pdf)
+    codec.write_vec2f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_RASTER, v.raster)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS, lens)
+    codec.write_vec3f(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_LENS_NORMAL, n)
+    mem.store_f32(out_sample + layout.BDPT_CAMERA_WI_SAMPLE_DIRECTION_PDF, v.direction_pdf)
+    return 1
 }

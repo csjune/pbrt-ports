@@ -1621,11 +1621,11 @@ pub fn film_add_splat_f(film: usize, p: rec.Vec2f, L: rec.F64x4, swl: rec.Sample
     let w64: i64 = w as u32 as i64
     var iy: i32 = sy0
     while !(iy >= sy1) {
-        let dy: f64 = py - (iy as f64 + 0.5)
+        let dy: f64 = (py - iy as f64) - 0.5
         let row: i64 = iy as u32 as i64 * w64
         var ix: i32 = sx0
         while !(ix >= sx1) {
-            let fp0: rec.Vec2f = rec.Vec2f { x: px - (ix as f64 + 0.5), y: 0.0 }
+            let fp0: rec.Vec2f = rec.Vec2f { x: (px - ix as f64) - 0.5, y: 0.0 }
             let fp: rec.Vec2f = vec.with_vec2f_1(fp0, dy)
             let wt: f64 = filter_eval(f11, fp)
             if wt < 0.0 || wt > 0.0 {
@@ -1664,6 +1664,14 @@ fn film_add_splat(film: usize, px: i32, py: i32, L: rec.F64x4, swl: rec.SampledW
 }
 
 // Direct contiguous row conversion kernel for pbrt_film_to_image (serial or lml_parallel_for)
+pub fn film_output_matrix(film: usize, wb_mat: usize) {
+    let flags = mem.load_i32(film + layout.PBRT_FILM_FLAGS)
+    let sid = (flags as u32 >> 4 as u32) as i32 & 31
+    let wb_t: f64 = mem.load_f64(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE)
+    let output_cs: usize = mem.load_usize(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE)
+    film_compute_out_rgb_from_sensor(sid, wb_t, output_cs, wb_mat)
+}
+
 fn film_to_img_rows(pix: usize, spl: usize, out_pix: usize, wb_mat: usize, fw64: i64, cw64: i64, x0: i32, y0: i32, x1: i32, integral: f64, splat_scale: f64, oy_lo: i64, oy_hi: i64) {
     if oy_lo >= oy_hi {
         return
@@ -1710,7 +1718,7 @@ fn film_to_img_rows(pix: usize, spl: usize, out_pix: usize, wb_mat: usize, fw64:
                 bf0 = b1
             }
             let v_in: rec.Vec3f = linalg_shims.vec3_make(rf0, gf0, bf0)
-            let v_wb: rec.Vec3f = linalg_shims.mat3_mul_vec3(wb_mat, v_in)
+            let v_wb = if wb_mat == 0 { v_in } else { linalg_shims.mat3_mul_vec3(wb_mat, v_in) }
             let dp0: usize = out_pix + (out_row_f + (ox * 3)) as usize * 4
             mem.store_f32(dp0, v_wb.x as f32)
             mem.store_f32(dp0 + 4, v_wb.y as f32)
@@ -1749,7 +1757,6 @@ pub fn film_to_image(film: usize, splat_scale: f64, out_img: usize) -> i32 {
     let x1_r: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1_r: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
     let f8_v: i32 = mem.load_i32(film + layout.PBRT_FILM_FLAGS)
-    let sid: i32 = (f8_v as u32 >> 4 as u32) as i32 & 31
     let pix: usize = mem.load_usize(film + layout.PBRT_FILM_PIXELS)
     let raw_splats: usize = mem.load_usize(film + layout.PBRT_FILM_SPLATS)
     let fw_b: bool = full_w <= 0
@@ -1780,9 +1787,11 @@ pub fn film_to_image(film: usize, splat_scale: f64, out_img: usize) -> i32 {
     if out_pix == 0 {
         return 0
     }
-    let wb_t: f64 = mem.load_f64(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE)
-    let output_cs: usize = mem.load_usize(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE)
-    film_compute_out_rgb_from_sensor(sid, wb_t, output_cs, wb_mat)
+    // SPPM converts every contribution before adding it to the film.
+    let output_transform: usize = if (f8_v & 2048) == 0 { wb_mat } else { 0 }
+    if output_transform != 0 {
+        film_output_matrix(film, wb_mat)
+    }
     var integral: f64 = 0.0
     var spl: usize = 0
     if raw_splats != 0 {
@@ -1802,13 +1811,13 @@ pub fn film_to_image(film: usize, splat_scale: f64, out_img: usize) -> i32 {
     let nt: i32 = ffi.lml_parallel_num_threads()
     let has_mt: bool = nt > 1
     if !((big && ch_gt1) && has_mt) {
-        film_to_img_rows(pix, spl, out_pix, wb_mat, fw64, cw64, x0, y0, x1, integral, splat_scale, 0, ch64)
+        film_to_img_rows(pix, spl, out_pix, output_transform, fw64, cw64, x0, y0, x1, integral, splat_scale, 0, ch64)
         return 1
     }
     mem.store_usize(ctx + layout.FILM_TO_IMG_CTX_PIXELS, pix)
     mem.store_usize(ctx + layout.FILM_TO_IMG_CTX_SPLATS, spl)
     mem.store_usize(ctx + layout.FILM_TO_IMG_CTX_OUTPUT, out_pix)
-    mem.store_usize(ctx + layout.FILM_TO_IMG_CTX_WHITE_BALANCE, wb_mat)
+    mem.store_usize(ctx + layout.FILM_TO_IMG_CTX_WHITE_BALANCE, output_transform)
     mem.store_i64(ctx + layout.FILM_TO_IMG_CTX_FULL_WIDTH, fw64)
     mem.store_i64(ctx + layout.FILM_TO_IMG_CTX_CROP_WIDTH, cw64)
     mem.store_i32(ctx + layout.FILM_TO_IMG_CTX_X0, x0)
@@ -1884,16 +1893,9 @@ pub fn camera_init(cam: usize, kind: i32, render_from_cam: usize, fov_deg: f64, 
     mem.store_i32(f14, med_id)
 }
 
-// Normalized camera-space pinhole direction shared with PerspectiveCamera's
-// upper-left filter corner in We and PDF_We (before any lens perturbation).
-pub fn perspective_direction(th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64, rxf: f64, ryf: f64, px: f64, py: f64) -> rec.Vec3f {
-    let d: rec.Vec3f = perspective_raster_direction(th, sx0, sx1, sy0, sy1, rxf, ryf, px, py, 0)
-    return d
-}
-
 // axis: 0 = primary, 1 = dxCamera, 2 = dyCamera. Only the nonzero
 // coordinate of each camera-space offset needs to be evaluated.
-fn perspective_raster_direction(th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64, rxf: f64, ryf: f64, px: f64, py: f64, axis: i32) -> rec.Vec3f {
+pub fn perspective_raster_point(th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64, rxf: f64, ryf: f64, px: f64, py: f64, axis: i32) -> rec.Vec3f {
     let far_near: f64 = 1000.0 - 0.009999999776482582
     let det: f64 = (1000.0 * 0.009999999776482582) / far_near
     let invdet: f64 = 1.0 / det
@@ -1941,6 +1943,14 @@ fn perspective_raster_direction(th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64,
             yy = y0
         }
     }
+    return linalg_shims.vec3_make(xx, yy, zz)
+}
+
+fn perspective_raster_direction(th: f64, sx0: f64, sx1: f64, sy0: f64, sy1: f64, rxf: f64, ryf: f64, px: f64, py: f64, axis: i32) -> rec.Vec3f {
+    let p = perspective_raster_point(th, sx0, sx1, sy0, sy1, rxf, ryf, px, py, axis)
+    let xx = p.x
+    let yy = p.y
+    let zz = p.z
     let yy2: f64 = yy * yy
     let xy2: f64 = (xx * xx) + yy2
     let len0: f64 = ffi.sqrt_f64((zz * zz) + xy2)
@@ -1967,16 +1977,21 @@ pub fn camera_generate_ray(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_t
 }
 
 pub fn camera_generate_ray_weighted(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f64, out_weight: usize) -> rec.Ray {
-    let r: rec.Ray = camera_ray_at_offset_w(cam, p_film, u_lens, u_time, 0, out_weight)
+    let r: rec.Ray = camera_ray_at_offset_w(cam, p_film, u_lens, u_time, 0, out_weight, 0)
     return r
+}
+
+pub fn camera_generate_ray_pdf(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f64, out_weight: usize, out_pdf_dir: usize) -> rec.Ray {
+    mem.store_f64(out_pdf_dir, 0.0)
+    return camera_ray_at_offset_w(cam, p_film, u_lens, u_time, 0, out_weight, out_pdf_dir)
 }
 
 fn camera_ray_at_offset(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f64, axis: i32) -> rec.Ray {
-    let r: rec.Ray = camera_ray_at_offset_w(cam, p_film, u_lens, u_time, axis, 0)
+    let r: rec.Ray = camera_ray_at_offset_w(cam, p_film, u_lens, u_time, axis, 0, 0)
     return r
 }
 
-fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f64, axis: i32, out_weight: usize) -> rec.Ray {
+fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f64, axis: i32, out_weight: usize, out_pdf_dir: usize) -> rec.Ray {
     let ro_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let rd_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let unused_limit: usize = mem.stack(8, 8)
@@ -2003,7 +2018,7 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     let ny: f64 = py / ryf
     let time: f64 = camera_sample_time(cam, u_time)
     if kind >= 3 {
-        let r_real: rec.Ray = realistic_cam.realistic_generate_ray_weighted(cam, kind - 3, p_film, u_lens, time, med_id, out_weight)
+        let r_real: rec.Ray = realistic_cam.realistic_generate_ray_weighted(cam, kind - 3, p_film, u_lens, time, med_id, out_weight, out_pdf_dir)
         return r_real
     }
     if out_weight != 0 {
@@ -2016,10 +2031,12 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     var dc: rec.Vec3f = rec.zero_vec3f()
     match kind {
         1 => {
-            let odx: f64 = sx1 - sx0
-            let ody: f64 = sy1 - sy0
-            let osx: f64 = sx0 + (nx * odx)
-            let oo: rec.Vec3f = linalg_shims.vec3_make(osx, sy1 + (ny * -ody), 0.0)
+            // Reproduce screenFromRaster's matrix composition and rounding.
+            let dx = 1.0 as f64 / (1.0 as f64 / (sx1 - sx0))
+            let dy = 1.0 as f64 / (1.0 as f64 / (sy1 - sy0))
+            let osx = (dx * (1.0 as f64 / rxf)) * px + sx0
+            let osy = (dy * (-1.0 as f64 / ryf)) * py + sy1
+            let oo = linalg_shims.vec3_make(osx, osy, 0.0)
             let od: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
             ro_c = oo
             rd_c = od
@@ -2038,11 +2055,14 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
                 let sd_r: rec.Vec3f = linalg_shims.vec3_make(sdx_r, theta_sc_pair.b, st * phi_sc_pair.a)
                 sd = sd_r
             } else {
-                let u_lt0: bool = nx < 0.0
-                let nu_a: f64 = -nx
-                let ov_a: f64 = 1.0 - ny
-                let u1: f64 = if u_lt0 { nu_a } else { nx }
-                let v1: f64 = if u_lt0 { ov_a } else { ny }
+                // Reduce whole periods before reflecting across the remaining seam.
+                let ux = if nx < -1.0 || nx > 2.0 { nx - 2.0 * ffi.floor_f64(nx / 2.0) } else { nx }
+                let uy = if ny < -1.0 || ny > 2.0 { ny - 2.0 * ffi.floor_f64(ny / 2.0) } else { ny }
+                let u_lt0: bool = ux < 0.0
+                let nu_a: f64 = -ux
+                let ov_a: f64 = 1.0 - uy
+                let u1: f64 = if u_lt0 { nu_a } else { ux }
+                let v1: f64 = if u_lt0 { ov_a } else { uy }
                 let u_gt1: bool = u1 > 1.0
                 let nu_b: f64 = 2.0 - u1
                 let ov_b: f64 = 1.0 - v1

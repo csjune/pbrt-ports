@@ -1,6 +1,7 @@
 use abi.calls as ffi
 use abi.layout
 use abi.records as rec
+use common.number
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.spectrum
@@ -313,6 +314,19 @@ fn is_tok_delim(c: u8) -> bool {
     return (s0 || (rb || q)) || h
 }
 
+// Round decimal scene values at the renderer precision. Leave other
+// spellings to the original parser, preserving its token acceptance.
+fn parse_scene_number(s: usize, end_p: usize, out: usize) -> i32 {
+    let len = ffi.lml_str_len(s) as usize
+    if !number.store(s, len, false, false, out) {
+        return ffi.lml_parse_f64(s, end_p, out)
+    }
+    if end_p != 0 {
+        mem.store_usize(end_p, s + len)
+    }
+    return 1
+}
+
 // Populate peek buffer with next token if has_peek == 0; returns peek_kind
 pub fn lex_peek(lex: usize) -> i32 {
     let f0: usize = lex + layout.PBRT_LEX_BUFFER
@@ -531,7 +545,7 @@ pub fn lex_consume(lex: usize) {
     mem.store_i32(lex + layout.PBRT_LEX_HAS_PEEK, 0)
 }
 
-// falls back to lml_parse_f64_slice outside that range or for inf/nan/malformed tokens).
+// falls back to exact decimal conversion outside that range).
 // Returns { new_pos, float_val, ok (1=parsed full token, 0=invalid) }.
 fn lex_parse_f32_fast(buf: usize, len_value: i64, p0: i64, dv_a: usize, end_p: usize) -> rec.I64F64I32Result {
     let c0: u8 = mem.load_u8(buf + p0 as usize)
@@ -772,6 +786,9 @@ fn lex_parse_f32_fast(buf: usize, len_value: i64, p0: i64, dv_a: usize, end_p: u
         }
     }
     let ft_len: i64 = p_fb - p0
+    if number.store(buf + p0 as usize, ft_len as usize, false, false, dv_a) {
+        return rec.I64F64I32Result { a: p_fb, b: mem.load_f64(dv_a), c: 1 }
+    }
     let ft_end: usize = buf + p_fb as usize
     mem.store_f64(dv_a, 0.0)
     mem.store_usize(end_p, 0)
@@ -966,7 +983,7 @@ pub fn lex_next_f32(lex: usize) -> f64 {
     }
     lex_peek(lex)
     let s: usize = lex_str(lex)
-    ffi.lml_parse_f64(s, 0, val)
+    parse_scene_number(s, 0, val)
     lex_consume(lex)
     let v: f64 = mem.load_f64(val)
     return v
@@ -2048,7 +2065,7 @@ fn pl_parse_impl(lex: usize, pl: usize, arena: usize) {
                             if visit_ai_flt {
                                 mem.store_f64(fv_a, 0.0)
                                 mem.store_usize(end_p, 0)
-                                let okf: i32 = ffi.lml_parse_f64(as_value, end_p, fv_a)
+                                let okf: i32 = parse_scene_number(as_value, end_p, fv_a)
                                 if okf != 0 {
                                     let ep_f: usize = mem.load_usize(end_p)
                                     let ec_f: u8 = mem.load_u8(ep_f)
@@ -2153,7 +2170,7 @@ fn pl_parse_impl(lex: usize, pl: usize, arena: usize) {
                             if s_is_n {
                                 mem.store_f64(fv_a, 0.0)
                                 mem.store_usize(end_p, 0)
-                                let sokf: i32 = ffi.lml_parse_f64(ss, end_p, fv_a)
+                                let sokf: i32 = parse_scene_number(ss, end_p, fv_a)
                                 if sokf != 0 {
                                     let sep_f: usize = mem.load_usize(end_p)
                                     let sec_f: u8 = mem.load_u8(sep_f)

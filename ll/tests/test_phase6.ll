@@ -90,7 +90,7 @@
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
 }
-%struct.RealisticCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec2f, i32 }
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
@@ -202,8 +202,11 @@ declare float @pbrt_realistic_lens_rear_z(i32)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare %struct.Ray @pbrt_camera_generate_ray_weighted(ptr, %struct.Vec2f, %struct.Vec2f, float, ptr)
-declare %struct.RealisticCameraWiSample @pbrt_realistic_camera_sample_wi(ptr, %struct.Vec3f, %struct.Vec2f)
-declare void @pbrt_realistic_camera_pdf_we(ptr, %struct.Vec3f, ptr, ptr)
+declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
+declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
+declare void @pbrt_realistic_lens_release(i32)
+declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
+declare void @pbrt_film_free(ptr)
 
 declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
 declare void @pbrt_light_free(ptr)
@@ -1359,6 +1362,8 @@ chk_dirmix:
 
 define internal void @t_p6_cam_lights() nounwind {
 entry:
+  %lens_film = alloca %struct.PbrtFilm, align 8
+  %lens_sample = alloca %struct.BDPTCameraWiSample, align 8
   %cam = alloca %struct.PbrtCamera, align 16
   %xf = alloca %struct.Transform, align 16
   %pdf_p = alloca float, align 4
@@ -1530,17 +1535,23 @@ rc_sum_done:
   %ksph1 = call i1 @p6_near(float %eqr_dy, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %ksph1)
 
-  ; Camera SampleWi & PDF_We on Perspective camera (weighted ray returns 1.0)
+  ; Check the perspective weight before returning to the real lens.
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 45.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
   %ray_persp = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0, ptr %w_a)
   %w_persp = load float, ptr %w_a, align 4
   %kwp = fcmp oeq float %w_persp, 1.0
   call void @p6_check(i1 %kwp)
   %pt_in = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 3.0)
-  %cwi = call %struct.RealisticCameraWiSample @pbrt_realistic_camera_sample_wi(ptr %cam, %struct.Vec3f %pt_in, %struct.Vec2f %ul)
-  %c_val = extractvalue %struct.RealisticCameraWiSample %cwi, 5
-  %c_we = extractvalue %struct.RealisticCameraWiSample %cwi, 0
-  %c_pdf = extractvalue %struct.RealisticCameraWiSample %cwi, 2
+  %film_ok = call i32 @pbrt_film_init(ptr %lens_film, i32 64, i32 64, i32 0, i32 0, i32 64, i32 64, float f0x7F800000, ptr null)
+  %film_ready = icmp ne i32 %film_ok, 0
+  call void @p6_check(i1 %film_ready)
+  call void @pbrt_camera_init(ptr %cam, i32 %ck_real, ptr %xf, float 45.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  store %struct.BDPTCameraWiSample zeroinitializer, ptr %lens_sample, align 8
+  %c_val = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %lens_film, %struct.Vec3f %pt_in, %struct.Vec2f %ul, ptr %lens_sample)
+  %cwi = load %struct.BDPTCameraWiSample, ptr %lens_sample, align 8
+  %c_we = extractvalue %struct.BDPTCameraWiSample %cwi, 0
+  %c_pdf = extractvalue %struct.BDPTCameraWiSample %cwi, 2
+  %c_lens = extractvalue %struct.BDPTCameraWiSample %cwi, 4
   %kc0 = icmp eq i32 %c_val, 1
   %kc1 = fcmp ogt float %c_we, 0.0
   %kc2 = fcmp ogt float %c_pdf, 0.0
@@ -1548,10 +1559,17 @@ rc_sum_done:
   call void @p6_check(i1 %kc1)
   call void @p6_check(i1 %kc2)
   %fwd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
-  call void @pbrt_realistic_camera_pdf_we(ptr %cam, %struct.Vec3f %fwd, ptr %pdf_p, ptr %pdf_d)
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %lens_film, %struct.Vec3f %c_lens, %struct.Vec3f %fwd, ptr %pdf_p, ptr %pdf_d)
   %pd_v = load float, ptr %pdf_d, align 4
   %kc3 = fcmp ogt float %pd_v, 0.0
   call void @p6_check(i1 %kc3)
+
+  %positive_pos = load float, ptr %pdf_p, align 4
+  %kc4 = fcmp ogt float %positive_pos, 0.0
+  call void @p6_check(i1 %kc4)
+  call void @pbrt_film_free(ptr %lens_film)
+  call void @pbrt_realistic_lens_release(i32 %lid)
+  call void @pbrt_realistic_lens_release(i32 %lid_near)
 
   ; Build constant 4x4 bright image for Projection / Goniometric / Portal lights
   %im_ok = call i32 @lml_img_init(ptr %img, i32 4, i32 4, i32 3, i32 2, i32 0)

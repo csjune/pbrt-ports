@@ -20,6 +20,7 @@ use render.light_setup
 use render.lights
 use render.media
 use runtime.args_log
+use render.realistic_cam
 use std.native as mem
 use tables.spectrum_data
 use tables.storage as data
@@ -1139,6 +1140,9 @@ pub fn clear_integrator_strings(sc: usize) {
 
 pub fn scene_free(sc: usize) {
     clear_integrator_strings(sc)
+    let camera_kind = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_KIND
+    realistic_cam.realistic_lens_release(mem.load_i32(camera_kind) - 3)
+    mem.store_i32(camera_kind, 0)
     let motion = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_MOTION
     ffi.lml_free(mem.load_usize(motion))
     mem.store_usize(motion, 0)

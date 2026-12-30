@@ -20,6 +20,7 @@
 %struct.TrowbridgeReitz = type { float, float }
 
 declare void @lml_test_record(ptr, i32)
+declare void @test_cpu_math()
 
 @g_tm_name = internal global ptr null, align 8
 @g_tm_ok = internal global i32 1, align 4
@@ -583,12 +584,12 @@ define internal void @t_cosine_reference() nounwind {
 entry:
   call void @lml_test_begin(ptr @n_cosine_rim)
   call void @check_cosine_sample(float f0x3BE00000, float 0.0, float f0xBF3310AF, float f0xBF36F3DF, float f0x39800000)
-  call void @check_cosine_sample(float f0x3D640000, float 0.0, float f0xBF24852C, float f0xBF4422AB, float 0.0)
+  call void @check_cosine_sample(float f0x3D640000, float 0.0, float f0xBF24852B, float f0xBF4422AB, float f0x39800000)
   call void @check_cosine_sample(float f0x3E290000, float 0.0, float f0xBF0090FE, float f0xBF5D5FE2, float 0.0)
   call void @lml_test_end()
   ; CPU v4: first diffuse bounce, before the second intersection.
   call void @lml_test_begin(ptr @n_cosine_floor)
-  call void @check_cosine_sample(float f0x3F670C5B, float f0x3EC84078, float f0x3F49768B, float f0xBE2DD2D7, float f0x3F17DB1E)
+  call void @check_cosine_sample(float f0x3F670C5B, float f0x3EC84078, float f0x3F49768B, float f0xBE2DD2D6, float f0x3F17DB1E)
   call void @check_cosine_sample(float f0x3E16C9A3, float f0x3EC0737C, float f0xBF2DC0DE, float f0xBE451CFC, float f0x3F356E7A)
   call void @check_cosine_sample(float f0x3E9E1CBC, float f0x3F60126A, float f0xBE95B10F, float f0x3F30F796, float f0x3F292A32)
   call void @check_cosine_sample(float f0x3F1FB48B, float f0x3E83B0B6, float f0x3E41EC6B, float f0xBEE4EEB2, float f0x3F5FCAE3)
@@ -1078,10 +1079,22 @@ entry:
   %es1 = call float @pbrt_fast_exp(float -1.5)
   %es2 = call float @pbrt_fast_exp(float 0.0)
   %es3 = call float @pbrt_fast_exp(float 4.25)
-  %eok0 = call i32 @near_f32(float %ev0, float %es0, float f0x358637BD)
-  %eok1 = call i32 @near_f32(float %ev1, float %es1, float f0x358637BD)
-  %eok2 = call i32 @near_f32(float %ev2, float %es2, float f0x358637BD)
-  %eok3 = call i32 @near_f32(float %ev3, float %es3, float f0x3727C5AC)
+  %evok0 = fcmp oeq float %ev0, %es0
+  %esok0 = fcmp oeq float %es0, f0x0000001B
+  %eboth0 = and i1 %evok0, %esok0
+  %eok0 = zext i1 %eboth0 to i32
+  %evok1 = fcmp oeq float %ev1, %es1
+  %esok1 = fcmp oeq float %es1, f0x3E647C3C
+  %eboth1 = and i1 %evok1, %esok1
+  %eok1 = zext i1 %eboth1 to i32
+  %evok2 = fcmp oeq float %ev2, %es2
+  %esok2 = fcmp oeq float %es2, f0x3F800000
+  %eboth2 = and i1 %evok2, %esok2
+  %eok2 = zext i1 %eboth2 to i32
+  %evok3 = fcmp oeq float %ev3, %es3
+  %esok3 = fcmp oeq float %es3, f0x428C35F9
+  %eboth3 = and i1 %evok3, %esok3
+  %eok3 = zext i1 %eboth3 to i32
   call void @lml_test_assert_true(i32 %eok0, ptr @m_ok)
   call void @lml_test_assert_true(i32 %eok1, ptr @m_ok)
   call void @lml_test_assert_true(i32 %eok2, ptr @m_ok)
@@ -1979,7 +1992,7 @@ done:
 ; Upstream increments by 1/4 and wraps only values strictly above one.
 @n_vis_pairs = private unnamed_addr constant [29 x i8] c"math/visible_reference_pairs\00"
 
-; The CPU reference rounds both atanh and cosh to float. Test the actual
+; The CPU reference rounds atanh and cosh to Float. Test the actual
 ; first packet lane rather than deriving the expected PDF from that lane.
 define internal void @check_visible_pair(i32 %index, float %lambda, float %pdf) nounwind {
 entry:
@@ -2001,10 +2014,10 @@ entry:
 define internal void @t_visible_pairs() nounwind {
 entry:
   call void @lml_test_begin(ptr @n_vis_pairs)
-  call void @check_visible_pair(i32 8, float f0x43B403BB, float f0x3A894229)
+  call void @check_visible_pair(i32 8, float f0x43B403BB, float f0x3A89422A)
   call void @check_visible_pair(i32 143, float f0x43B4427C, float f0x3A8A1741)
   call void @check_visible_pair(i32 508, float f0x43B4EA4A, float f0x3A8C563D)
-  call void @check_visible_pair(i32 75119, float f0x43F4F0CA, float f0x3B65873F)
+  call void @check_visible_pair(i32 75119, float f0x43F4F0CA, float f0x3B65873B)
   call void @check_visible_pair(i32 145733, float f0x440C11DC, float f0x3B7BAAE7)
   call void @check_visible_pair(i32 196608, float f0x441A36CC, float f0x3B3E0F2E)
   call void @lml_test_end()
@@ -2182,8 +2195,8 @@ entry:
 }
 
 @n_trig_pair = private unnamed_addr constant [15 x i8] c"math/trig_pair\00"
-declare float @lml_sinf(float) nounwind memory(none)
-declare float @lml_cosf(float) nounwind memory(none)
+declare float @pbrt_cpu_sinf(float) nounwind memory(none)
+declare float @pbrt_cpu_cosf(float) nounwind memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @llvm.copysign.f32(float, float)
 
@@ -2193,8 +2206,8 @@ entry:
   %pair = call { float, float } @pbrt_sincos(float %x)
   %s = extractvalue { float, float } %pair, 0
   %c = extractvalue { float, float } %pair, 1
-  %ss = call float @lml_sinf(float %x)
-  %cc = call float @lml_cosf(float %x)
+  %ss = call float @pbrt_cpu_sinf(float %x)
+  %cc = call float @pbrt_cpu_cosf(float %x)
   %se = fcmp oeq float %s, %ss
   %ce = fcmp oeq float %c, %cc
   %sn = fcmp uno float %s, %s
@@ -2449,6 +2462,7 @@ done:
 
 define dso_local void @test_math_all() nounwind {
 entry:
+  call void @test_cpu_math()
   call void @t_float_bits()
   call void @t_vec_frame_oct()
   call void @t_bounds3()

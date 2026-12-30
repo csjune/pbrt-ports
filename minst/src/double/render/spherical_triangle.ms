@@ -61,11 +61,6 @@ fn tri_unit(v: rec.Vec3f) -> rec.Vec3f {
     return r2
 }
 
-fn chord_asin(x: f64) -> f64 {
-    let r: f64 = ffi.lml_sampling_asin_f64(x)
-    return r
-}
-
 fn tri_angle(a: rec.Vec3f, b: rec.Vec3f) -> f64 {
     let dot: f64 = tri_dot(a, b)
     let obtuse: bool = dot < 0.0
@@ -74,7 +69,7 @@ fn tri_angle(a: rec.Vec3f, b: rec.Vec3f) -> f64 {
     let d: rec.Vec3f = if obtuse { sum } else { diff }
     let len2: f64 = tri_dot(d, d)
     let len_value: f64 = ffi.sqrt_f64(len2)
-    let half: f64 = chord_asin(len_value * 0.5)
+    let half: f64 = ffi.lml_safe_asin_f64(len_value * 0.5)
     let theta: f64 = half + half
     let angle: f64 = if obtuse { 3.141592653589793 - theta } else { theta }
     return angle

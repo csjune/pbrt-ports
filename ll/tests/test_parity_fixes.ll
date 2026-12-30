@@ -1823,24 +1823,20 @@ entry:
 define internal void @test_exp_rounding() nounwind {
 entry:
   %d0 = call float @pbrt_sample_exponential(float f0x34000000, float 1.0)
-  %p0 = fcmp oeq float %d0, f0x34000000
+  %p0 = fcmp oeq float %d0, f0x34000001
   %d1 = call float @pbrt_sample_exponential(float f0x3E61D4E0, float 1.0)
   %p1 = fcmp oeq float %d1, f0x3E7F21BD
   %d2 = call float @pbrt_sample_exponential(float f0x3EE39B10, float 1.0)
-  %p2 = fcmp oeq float %d2, f0x3F1684BF
+  %p2 = fcmp oeq float %d2, f0x3F1684BE
   %d3 = call float @pbrt_sample_exponential(float f0x3F2A42FF, float 1.0)
-  %p3 = fcmp oeq float %d3, f0x3F8C0431
+  %p3 = fcmp oeq float %d3, f0x3F8C0430
   %a = and i1 %p0, %p1
   %b = and i1 %p2, %p3
-  ; 0.1 and 1-(1-0.1) share the same rounded survival probability.
-  %u = fdiv float 1.0, 10.0
-  %survival = fsub float 1.0, %u
-  %rounded = fsub float 1.0, %survival
-  %direct = call float @pbrt_sample_exponential(float %u, float 2.0)
-  %inverse = call float @pbrt_sample_exponential_with_inv_rate(float %u, float 0.5)
-  %ref = call float @pbrt_sample_exponential(float %rounded, float 2.0)
-  %rate_ok = fcmp oeq float %direct, %ref
-  %inv_ok = fcmp oeq float %inverse, %ref
+  ; 2^-65 vanishes in 1-u at both widths. A real flight still results.
+  %direct = call float @pbrt_sample_exponential(float f0x1F000000, float 2.0)
+  %inverse = call float @pbrt_sample_exponential_with_inv_rate(float f0x1F000000, float 0.5)
+  %rate_ok = fcmp oeq float %direct, f0x1E800000
+  %inv_ok = fcmp oeq float %inverse, f0x1E800000
   %both = and i1 %rate_ok, %inv_ok
   %exact = and i1 %a, %b
   %all = and i1 %exact, %both
@@ -1853,9 +1849,13 @@ define internal void @test_fp_math() nounwind {
 entry:
   ; OneMinusEpsilon leaves a 2^-24 survival probability.
   %t = call float @pbrt_sample_exponential_with_inv_rate(float f0x3F7FFFFF, float 1.0)
-  %a = call i1 @approx_f(float %t, float f0x41851592, float f0x360637BD)
+  %a = fcmp oeq float %t, f0x41851592
+  ; At the endpoint log1p(-1) gives an infinite free path.
   %edge = call float @pbrt_sample_exponential_with_inv_rate(float 1.0, float 0.5)
-  %b = call i1 @approx_f(float %edge, float f0x41051592, float f0x360637BD)
+  %b1 = fcmp oeq float %edge, f0x7F800000
+  %edge_direct = call float @pbrt_sample_exponential(float 1.0, float 2.0)
+  %b2 = fcmp oeq float %edge_direct, f0x7F800000
+  %b = and i1 %b1, %b2
   %both = and i1 %a, %b
   ; For a tiny majorant, 1/sigma overflows. An optical distance of
   ; log(2) / 2^-128 remains finite when divided by the actual rate.

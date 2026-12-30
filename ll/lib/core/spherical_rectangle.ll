@@ -19,7 +19,7 @@ declare float @pbrt_bilinear_pdf(%struct.Vec2f, ptr captures(none)) nounwind mem
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
-declare float @lml_atan2f(float, float) nounwind memory(none)
+declare float @pbrt_cpu_atan2f(float, float) nounwind memory(none)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 
@@ -348,7 +348,7 @@ angular:
   %m = call float @llvm.fabs.f32(float %fu)
   %mag = fmul float %root, %m
   %xa = fsub float %bb, %mag
-  %theta = call float @lml_atan2f(float %ya, float %xa)
+  %theta = call float @pbrt_cpu_atan2f(float %ya, float %xa)
   %positive = fcmp ogt float %theta, 0.0
   %adjusted = fsub float %theta, f0x40C90FDB
   %theta2 = select i1 %positive, float %adjusted, float %theta

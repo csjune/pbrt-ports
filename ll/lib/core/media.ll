@@ -19,8 +19,7 @@
 ;   1: nv_flags (bit 0 = achromatic NanoVDB ratio-track ready, bit 1 = non-emissive delta-track ready),
 ;   2: sa_poly4, 3: ss_poly4, 4: le_poly4,
 ;   5: sa_grid_poly4 (<4 x float>*), 6: ss_grid_poly4, 7: le_grid_poly4,
-;   8: nv_params ({st_sc, inv_st, p_abs_fac, 0}), 9: nv_inv_dg ({1/dgx, 1/dgy, 1/dgz, 0}),
-;   10..12: nv_nc0..nv_nc2 (columns of NanoVDB inv_mat_f), 13: nv_nb (-N * tv)
+;   8..13: reserved to retain the sidecar layout
 %struct.MedBaked = type {
   i64, i64,
   <4 x float>, <4 x float>, <4 x float>,
@@ -65,9 +64,9 @@
   [3 x float], [3 x float], [3 x i32], [3 x i32], [3 x i32]
 }
 ; Stack-allocated per-ray medium cache (shared only by media.ll & volpath.ll; zero ABI change!)
-;  0:mode (0=fallback, 1=NanoVDB index-space + cached spectra), 1:em_mode (0=none, 1=temp_grid, 2=rgb_le),
+;  0:mode (0=fallback, 1=NanoVDB cached spectra), 1:em_mode (0=none, 1=temp_grid, 2=rgb_le),
 ;  2:g, 3:lscale, 4:sa_unit, 5:ss_unit, 6:st_unit, 7:le_unit,
-;  8:idx_d_ro, 9:idx_d_rd, 10:idx_t_ro, 11:idx_t_rd, 12:toff, 13:tsc
+;  8..11: reserved, 12:toff, 13:tsc
 %struct.MedRayCache = type {
   i32, i32, float, float,
   <4 x float>, <4 x float>, <4 x float>, <4 x float>,
@@ -126,7 +125,7 @@ declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr captures(none), %struct.Vec3f) memory(read)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr captures(none), %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr captures(none), %struct.Vec3f) memory(read)
 declare <4 x float> @pbrt_unbounded_in_space(ptr, %struct.Vec3f, <4 x float>) memory(read)
 declare <4 x float> @pbrt_illuminant_in_space(ptr, %struct.Vec3f, <4 x float>) memory(read)
@@ -1568,7 +1567,7 @@ chk_bake_nv:
   br i1 %is_nv_bk, label %bake_nv, label %set_magic
 
 bake_nv:
-  ; Pre-bake achromatic NanoVDB scalar constants, 1/dg, and column-major index transform ONCE!
+  ; The achromatic path uses the same inverse transforms as the spectral path.
   %nv_f6 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
   %nv_f14 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
   %nv_f21 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 21
@@ -1622,73 +1621,7 @@ bake_nv_grid:
   br i1 %nv_all_ok, label %bake_nv_store, label %set_magic
 
 bake_nv_store:
-  %nv_inv_st = fdiv float 1.0, %nv_st_sc
-  %nv_pabs = fmul float %nv_sa_sc, %nv_inv_st
-  %nv_par0 = insertelement <4 x float> zeroinitializer, float %nv_st_sc, i32 0
-  %nv_par1 = insertelement <4 x float> %nv_par0, float %nv_inv_st, i32 1
-  %nv_par = insertelement <4 x float> %nv_par1, float %nv_pabs, i32 2
-  %nv_idgx = fdiv float 1.0, %nv_dgx
-  %nv_idgy = fdiv float 1.0, %nv_dgy
-  %nv_idgz = fdiv float 1.0, %nv_dgz
-  %nv_idg0 = insertelement <4 x float> zeroinitializer, float %nv_idgx, i32 0
-  %nv_idg1 = insertelement <4 x float> %nv_idg0, float %nv_idgy, i32 1
-  %nv_idg = insertelement <4 x float> %nv_idg1, float %nv_idgz, i32 2
-  ; Load NanoVDB inv_mat_f[0..8] and trans_f[0..2] -> column-major nc0, nc1, nc2 and nb = -N*tv
-  %nvm0p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 0
-  %nvm1p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 1
-  %nvm2p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 2
-  %nvm3p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 3
-  %nvm4p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 4
-  %nvm5p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 5
-  %nvm6p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 6
-  %nvm7p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 7
-  %nvm8p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 7, i64 8
-  %nvtv0p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 8, i64 0
-  %nvtv1p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 8, i64 1
-  %nvtv2p = getelementptr %struct.PbrtNanoVDBGrid, ptr %nv_dg, i64 0, i32 8, i64 2
-  %nvm0 = load float, ptr %nvm0p, align 4
-  %nvm1 = load float, ptr %nvm1p, align 4
-  %nvm2 = load float, ptr %nvm2p, align 4
-  %nvm3 = load float, ptr %nvm3p, align 4
-  %nvm4 = load float, ptr %nvm4p, align 4
-  %nvm5 = load float, ptr %nvm5p, align 4
-  %nvm6 = load float, ptr %nvm6p, align 4
-  %nvm7 = load float, ptr %nvm7p, align 4
-  %nvm8 = load float, ptr %nvm8p, align 4
-  %nvtvx = load float, ptr %nvtv0p, align 4
-  %nvtvy = load float, ptr %nvtv1p, align 4
-  %nvtvz = load float, ptr %nvtv2p, align 4
-  %nc0_0 = insertelement <4 x float> zeroinitializer, float %nvm0, i32 0
-  %nc0_1 = insertelement <4 x float> %nc0_0, float %nvm3, i32 1
-  %nc0 = insertelement <4 x float> %nc0_1, float %nvm6, i32 2
-  %nc1_0 = insertelement <4 x float> zeroinitializer, float %nvm1, i32 0
-  %nc1_1 = insertelement <4 x float> %nc1_0, float %nvm4, i32 1
-  %nc1 = insertelement <4 x float> %nc1_1, float %nvm7, i32 2
-  %nc2_0 = insertelement <4 x float> zeroinitializer, float %nvm2, i32 0
-  %nc2_1 = insertelement <4 x float> %nc2_0, float %nvm5, i32 1
-  %nc2 = insertelement <4 x float> %nc2_1, float %nvm8, i32 2
-  %vntx = call <4 x float> @splat4(float %nvtvx)
-  %vnty = call <4 x float> @splat4(float %nvtvy)
-  %vntz = call <4 x float> @splat4(float %nvtvz)
-  %nb_t0 = fmul <4 x float> %vntz, %nc2
-  %nb_t1.mul = fmul <4 x float> %vnty, %nc1
-  %nb_t1 = fadd <4 x float> %nb_t0, %nb_t1.mul
-  %nb_pos.mul = fmul <4 x float> %vntx, %nc0
-  %nb_pos = fadd <4 x float> %nb_t1, %nb_pos.mul
-  %nb = fneg <4 x float> %nb_pos
   %bp1_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 1
-  %bp8_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 8
-  %bp9_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 9
-  %bp10_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 10
-  %bp11_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 11
-  %bp12_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 12
-  %bp13_nv = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 13
-  store <4 x float> %nv_par, ptr %bp8_nv, align 16
-  store <4 x float> %nv_idg, ptr %bp9_nv, align 16
-  store <4 x float> %nc0, ptr %bp10_nv, align 16
-  store <4 x float> %nc1, ptr %bp11_nv, align 16
-  store <4 x float> %nc2, ptr %bp12_nv, align 16
-  store <4 x float> %nb, ptr %bp13_nv, align 16
   %nv_noem = icmp eq i32 %nv_em, 0
   %nv_fl = select i1 %nv_noem, i64 3, i64 1
   store i64 %nv_fl, ptr %bp1_nv, align 8
@@ -1854,7 +1787,7 @@ entry:
   br i1 %has_dg, label %nv_ld_d, label %nv_zero_fast
 
 nv_ld_d:
-  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %use_ad = icmp ne ptr %acc_d, null
   br i1 %use_ad, label %nv_d_cached, label %nv_d_cold
 
@@ -2136,7 +2069,7 @@ do_nvdb:
   br i1 %has_dg, label %nv_ld_d, label %ret_zero
 
 nv_ld_d:
-  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_nv, %struct.Vec3f %p_w)
+  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi_nv, %struct.Vec3f %p_w)
   %use_ad = icmp ne ptr %acc_d, null
   br i1 %use_ad, label %nv_d_cached, label %nv_d_cold
 
@@ -2230,7 +2163,7 @@ homo_dyn:
 
 do_ug:
   %bnd_u = load %struct.Bounds3f, ptr %f2, align 4
-  %pm_u = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_u = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %po_u = call %struct.Vec3f @bounds_offset(%struct.Bounds3f %bnd_u, %struct.Vec3f %pm_u)
   %nxp_u = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 11
   %nyp_u = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 12
@@ -2274,7 +2207,7 @@ ug_s_dyn:
 
 do_rg:
   %bnd_r = load %struct.Bounds3f, ptr %f2, align 4
-  %pm_r = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_r = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %po_r = call %struct.Vec3f @bounds_offset(%struct.Bounds3f %bnd_r, %struct.Vec3f %pm_r)
   %nxp_r = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 11
   %nyp_r = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 12
@@ -2335,7 +2268,7 @@ rg_fin:
   ret <4 x float> %st_r
 
 do_cloud:
-  %pm_c = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_c = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %dc = call float @cloud_eval_density(ptr %med, %struct.Vec3f %pm_c)
   %dc_sc = fmul float %dc, %sscale
   %dc_pos = fcmp ogt float %dc_sc, 0.0
@@ -2481,7 +2414,7 @@ homo_fin:
 
 do_ug:
   %bnd_u = load %struct.Bounds3f, ptr %f2, align 4
-  %pm_u = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_u = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %po_u = call %struct.Vec3f @bounds_offset(%struct.Bounds3f %bnd_u, %struct.Vec3f %pm_u)
   %nxp_u = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 11
   %nyp_u = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 12
@@ -2604,7 +2537,7 @@ ug_fin:
 
 do_rg:
   %bnd_r = load %struct.Bounds3f, ptr %f2, align 4
-  %pm_r = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_r = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %po_r = call %struct.Vec3f @bounds_offset(%struct.Bounds3f %bnd_r, %struct.Vec3f %pm_r)
   %nxp_r = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 11
   %nyp_r = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 12
@@ -2694,7 +2627,7 @@ rg_fin:
   ret %struct.MediumProps %rr3
 
 do_cloud:
-  %pm_c = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %p_w)
+  %pm_c = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi, %struct.Vec3f %p_w)
   %dc = call float @cloud_eval_density(ptr %med, %struct.Vec3f %pm_c)
   %dc_sc = fmul float %dc, %sscale
   %dc_pos = fcmp ogt float %dc_sc, 0.0
@@ -2730,8 +2663,7 @@ cloud_ret:
   ret %struct.MediumProps %rc3
 }
 
-; Fast ray-parameter sigma_t sampler using per-ray cached spectra & index-space NanoVDB stepping.
-; Eliminates per-step mat4_apply_point, world_to_index, and 2x pbrt_rgb_poly4_eval!
+; Cache the spectra and transform the world point at each event.
 define dso_local <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t, <4 x float> %lams, ptr %acc_d, ptr %cache) nounwind {
 entry:
   %has_c = icmp ne ptr %cache, null
@@ -2758,7 +2690,7 @@ nv_fast:
   %np1 = insertvalue %struct.Vec3f %np0, float %npy, 1
   %npt = insertvalue %struct.Vec3f %np1, float %npz, 2
   %mi_st = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1, i32 1
-  %pm_st = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_st, %struct.Vec3f %npt)
+  %pm_st = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi_st, %struct.Vec3f %npt)
   %dg_stp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
   %dg_st = load ptr, ptr %dg_stp, align 8
   %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dg_st, %struct.Vec3f %pm_st)
@@ -2779,7 +2711,7 @@ fallback:
   ret <4 x float> %fb
 }
 
-; Fast ray-parameter full MediumProps sampler using per-ray cached spectra & index-space NanoVDB stepping.
+; Density and temperature can have different transforms. Sample both at the same point.
 define dso_local %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t, <4 x float> %lams, ptr %acc_d, ptr %acc_t, ptr %cache) nounwind {
 entry:
   %has_c = icmp ne ptr %cache, null
@@ -2808,7 +2740,7 @@ nv_fast:
   %p1 = insertvalue %struct.Vec3f %p0, float %iy, 1
   %pt_nv = insertvalue %struct.Vec3f %p1, float %iz, 2
   %mi_nv = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1, i32 1
-  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_nv, %struct.Vec3f %pt_nv)
+  %pm_nv = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi_nv, %struct.Vec3f %pt_nv)
   %dg_nvp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
   %dg_nv = load ptr, ptr %dg_nvp, align 8
   %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dg_nv, %struct.Vec3f %pm_nv)
@@ -3167,24 +3099,18 @@ fill_nv_cache:
 fill_nv_go:
   %f8_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 8
   %g_nc = load float, ptr %f8_nc, align 4
-  %idx_dro = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dgrid_nc, %struct.Vec3f %ro_m)
-  %idx_drd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %dgrid_nc, %struct.Vec3f %rd_m)
   %nc0 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 0
   %nc1 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 1
   %nc2 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 2
   %nc4 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 4
   %nc5 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 5
   %nc6 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 6
-  %nc8 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 8
-  %nc9 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 9
   store i32 1, ptr %nc0, align 4
   store i32 0, ptr %nc1, align 4
   store float %g_nc, ptr %nc2, align 4
   store <4 x float> %sa_dda, ptr %nc4, align 16
   store <4 x float> %ss_dda, ptr %nc5, align 16
   store <4 x float> %st_dda, ptr %nc6, align 16
-  store %struct.Vec3f %idx_dro, ptr %nc8, align 4
-  store %struct.Vec3f %idx_drd, ptr %nc9, align 4
 
   %want_em = icmp ne i32 %need_em, 0
   br i1 %want_em, label %fill_nv_chk_em, label %ret_dda
@@ -3208,21 +3134,15 @@ fill_nv_chk_tg:
   br i1 %has_tg_nc, label %fill_nv_temp, label %fill_nv_rgb
 
 fill_nv_temp:
-  %idx_tro = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %tgrid_nc, %struct.Vec3f %ro_m)
-  %idx_trd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %tgrid_nc, %struct.Vec3f %rd_m)
   %f9_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 9
   %f10_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 10
   %toff_nc = load float, ptr %f9_nc, align 4
   %tsc_nc = load float, ptr %f10_nc, align 4
   %nc3 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 3
-  %nc10 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 10
-  %nc11 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 11
   %nc12 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 12
   %nc13 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 13
   store i32 1, ptr %nc1, align 4
   store float %lsc_nc, ptr %nc3, align 4
-  store %struct.Vec3f %idx_tro, ptr %nc10, align 4
-  store %struct.Vec3f %idx_trd, ptr %nc11, align 4
   store float %toff_nc, ptr %nc12, align 4
   store float %tsc_nc, ptr %nc13, align 4
   br label %ret_dda
@@ -3461,38 +3381,6 @@ ret_none:
 }
 
 ; ============================================================================
-; Fused Register-Resident Achromatic NanoVDB Ratio & Delta Tracking
-; Keeps 64^3 DDA state, index-space ray, and scalar transmittance/weights
-; strictly in SSA registers and inlines @pbrt_nanovdb_sample_trilinear_prevalidated_f32.
-; ============================================================================
-
-declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
-
-; Bit-exact inline PCG32 step matching pbrt_rng_uniform_f32 (Zero-CRT leaf loop helper).
-define internal { float, i64 } @pcg32_step_f32(i64 %old, i64 %inc) nounwind memory(none) alwaysinline {
-entry:
-  %mul = mul i64 %old, 6364136223846793005
-  %nxt = add i64 %mul, %inc
-  %s1 = lshr i64 %old, 18
-  %x1 = xor i64 %s1, %old
-  %s2 = lshr i64 %x1, 27
-  %xsh = trunc i64 %s2 to i32
-  %rot64 = lshr i64 %old, 59
-  %rot = trunc i64 %rot64 to i32
-  %r1 = lshr i32 %xsh, %rot
-  %neg_rot = sub i32 0, %rot
-  %r2_sh = and i32 %neg_rot, 31
-  %r2 = shl i32 %xsh, %r2_sh
-  %u = or i32 %r1, %r2
-  %f = uitofp i32 %u to float
-  %v = fmul float %f, f0x2F800000
-  %over = fcmp ogt float %v, f0x3F7FFFFF
-  %res = select i1 %over, float f0x3F7FFFFF, float %v
-  %p0 = insertvalue { float, i64 } poison, float %res, 0
-  %p1 = insertvalue { float, i64 } %p0, i64 %nxt, 1
-  ret { float, i64 } %p1
-}
-
 define internal i1 @poly4_is_const_achrom(<4 x float> %p) nounwind memory(none) alwaysinline {
 entry:
   %c0 = extractelement <4 x float> %p, i32 0
@@ -3509,1270 +3397,381 @@ entry:
   ret i1 %ok
 }
 
-; Fused achromatic NanoVDB ratio-tracking shadow transmittance.
-; Uses pre-baked MedBaked constants & column-major index transform + XMM-packed DDA/index state (zero register spills!).
-; Returns 1 if handled (writing *out_Tr, *out_rl, *out_ru), 0 if caller must fall back to general path.
-define dso_local i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, float %Tr_in, float %rl_in, float %ru_in, ptr writeonly captures(none) %out_Tr, ptr writeonly captures(none) %out_rl, ptr writeonly captures(none) %out_ru) nounwind {
+; Share the reference DDA and world-point sampling with spectral media.
+; The achromatic path can use one extinction lane, but its incoming path
+; weights are spectra and must stay separate through each MIS update.
+declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
+declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
+declare float @pbrt_fast_exp(float) nounwind memory(none)
+declare float @pbrt_spec_avg(<4 x float>) nounwind memory(none)
+declare i32 @pbrt_spec_is_black(<4 x float>) nounwind memory(none)
+
+define internal i1 @nvdb_can_track(ptr %med, ptr %acc) nounwind memory(read) alwaysinline {
 entry:
-  %t0_a = alloca float, align 4
-  %t1_a = alloca float, align 4
-
-  %f0 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
+  %kind = load i32, ptr %med, align 4
   %is_nv = icmp eq i32 %kind, 4
-  %has_acc = icmp ne ptr %acc_d, null
-  %ok0 = and i1 %is_nv, %has_acc
-  br i1 %ok0, label %chk_baked, label %ret_fallback
+  %has_acc = icmp ne ptr %acc, null
+  %nv = and i1 %is_nv, %has_acc
+  br i1 %nv, label %check, label %fallback
+check:
+  %bp = call ptr @med_get_baked(ptr %med, i32 4)
+  %baked = icmp ne ptr %bp, null
+  br i1 %baked, label %flags, label %fallback
+flags:
+  %fp = getelementptr %struct.MedBaked, ptr %bp, i64 0, i32 1
+  %flags_v = load i64, ptr %fp, align 8
+  %bit = and i64 %flags_v, 1
+  %achrom = icmp ne i64 %bit, 0
+  %dp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
+  %density = load ptr, ptr %dp, align 8
+  %grid = load ptr, ptr %acc, align 8
+  %matched = icmp eq ptr %density, %grid
+  %valid = icmp ne ptr %density, null
+  %ready = and i1 %matched, %valid
+  %ok = and i1 %achrom, %ready
+  ret i1 %ok
+fallback:
+  ret i1 false
+}
 
-chk_baked:
-  %f14 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
-  %f20 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 20
-  %dgrid = load ptr, ptr %f14, align 8
-  %maj_grid = load ptr, ptr %f20, align 8
-  %has_mg = icmp ne ptr %maj_grid, null
-  %has_dg = icmp ne ptr %dgrid, null
-  %gok = and i1 %has_mg, %has_dg
-  br i1 %gok, label %chk_flags, label %ret_fallback
+; SampleDiscrete({pAbsorb, pScatter, pNull}, u), including the upper
+; endpoint correction. The sum can differ from one after rounding.
+define dso_local i32 @pbrt_medium_event_mode(float %sa, float %ss, float %maj, float %u) nounwind memory(none) alwaysinline {
+entry:
+  %pa = fdiv float %sa, %maj
+  %ps = fdiv float %ss, %maj
+  %pas = fadd float %pa, %ps
+  %rest = fsub float 1.0, %pa
+  %pn0 = fsub float %rest, %ps
+  %pn = call float @llvm.maxnum.f32(float 0.0, float %pn0)
+  %sum = fadd float %pas, %pn
+  %scaled = fmul float %u, %sum
+  %at_end = fcmp oeq float %scaled, %sum
+  br i1 %at_end, label %fix, label %pick
+fix:
+  %prev = call float @lml_next_float_down(float %sum)
+  br label %pick
+pick:
+  %x = phi float [ %scaled, %entry ], [ %prev, %fix ]
+  %absorb = fcmp olt float %x, %pa
+  %scatter = fcmp olt float %x, %pas
+  %other = select i1 %scatter, i32 1, i32 2
+  %mode = select i1 %absorb, i32 0, i32 %other
+  ret i32 %mode
+}
 
-chk_flags:
-  %bp = getelementptr inbounds float, ptr %maj_grid, i64 262144
-  %mag = load i64, ptr %bp, align 8
-  %bp1 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 1
-  %fl = load i64, ptr %bp1, align 8
-  %acc_gp = getelementptr inbounds %struct.PbrtNanoVDBAccessor, ptr %acc_d, i64 0, i32 0
-  %acc_g = load ptr, ptr %acc_gp, align 8
-  %mag_ok = icmp eq i64 %mag, 5567905677702612273
-  %fl_bit = and i64 %fl, 1
-  %fl_ok = icmp ne i64 %fl_bit, 0
-  %acc_ok = icmp eq ptr %acc_g, %dgrid
-  %ok_a = and i1 %mag_ok, %fl_ok
-  %ok_b = and i1 %ok_a, %acc_ok
-  br i1 %ok_b, label %xform_ray, label %ret_fallback
+; t, cell exit, majorant (zero at end), next distance variate, T_maj.
+; A positive-majorant segment consumes a variate even when two cell
+; crossings coincide. Only an actual event resets the accumulated T_maj.
+%struct.NvdbStep = type { float, float, float, float, float }
 
-ret_fallback:
-  ret i32 0
-
-xform_ray:
-  %f1 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 1
-  %mi = getelementptr inbounds %struct.Transform, ptr %f1, i64 0, i32 1
-  %f2 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 2
-  %bnd = load %struct.Bounds3f, ptr %f2, align 4
-  %ro_m = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %ro)
-  %rd_m = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %rd_unit)
-  %hit = call i32 @bounds_intersect_t(%struct.Bounds3f %bnd, %struct.Vec3f %ro_m, %struct.Vec3f %rd_m, float %tmax, ptr %t0_a, ptr %t1_a)
-  %is_hit = icmp ne i32 %hit, 0
-  br i1 %is_hit, label %setup_regs, label %ret_unchanged
-
-ret_unchanged:
-  store float %Tr_in, ptr %out_Tr, align 4
-  store float %rl_in, ptr %out_rl, align 4
-  store float %ru_in, ptr %out_ru, align 4
-  ret i32 1
-
-setup_regs:
-  %t0 = load float, ptr %t0_a, align 4
-  %t1 = load float, ptr %t1_a, align 4
-  %gdp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 0
-  %gdsp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 1
-  %data = load ptr, ptr %gdp, align 8
-  %dsz = load i64, ptr %gdsp, align 8
-
-  %bp8 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 8
-  %bp9 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 9
-  %bp10 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 10
-  %bp11 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 11
-  %bp12 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 12
-  %bp13 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 13
-  %nv_par = load <4 x float>, ptr %bp8, align 16
-  %vinv_dg = load <4 x float>, ptr %bp9, align 16
-  %st_sc = extractelement <4 x float> %nv_par, i32 0
-  %inv_dgx = extractelement <4 x float> %vinv_dg, i32 0
-  %inv_dgy = extractelement <4 x float> %vinv_dg, i32 1
-  %inv_dgz = extractelement <4 x float> %vinv_dg, i32 2
-
-  %bp0 = extractvalue %struct.Bounds3f %bnd, 0
-  %b0x = extractvalue %struct.Vec3f %bp0, 0
-  %b0y = extractvalue %struct.Vec3f %bp0, 1
-  %b0z = extractvalue %struct.Vec3f %bp0, 2
-
-  %ox_m = extractvalue %struct.Vec3f %ro_m, 0
-  %oy_m = extractvalue %struct.Vec3f %ro_m, 1
-  %oz_m = extractvalue %struct.Vec3f %ro_m, 2
-  %dx_m = extractvalue %struct.Vec3f %rd_m, 0
-  %dy_m = extractvalue %struct.Vec3f %rd_m, 1
-  %dz_m = extractvalue %struct.Vec3f %rd_m, 2
-
-  %off0 = fsub float %ox_m, %b0x
-  %off1 = fsub float %oy_m, %b0y
-  %off2 = fsub float %oz_m, %b0z
-  %go0 = fmul float %off0, %inv_dgx
-  %go1 = fmul float %off1, %inv_dgy
-  %go2 = fmul float %off2, %inv_dgz
-  %gd0_r = fmul float %dx_m, %inv_dgx
-  %gd1_r = fmul float %dy_m, %inv_dgy
-  %gd2_r = fmul float %dz_m, %inv_dgz
-  %gstep0 = fmul float %t0, %gd0_r
-  %gi0 = fadd float %go0, %gstep0
-  %gstep1 = fmul float %t0, %gd1_r
-  %gi1 = fadd float %go1, %gstep1
-  %gstep2 = fmul float %t0, %gd2_r
-  %gi2 = fadd float %go2, %gstep2
-
-  %z0 = fcmp ueq float %gd0_r, 0.0
-  %z1 = fcmp ueq float %gd1_r, 0.0
-  %z2 = fcmp ueq float %gd2_r, 0.0
-  %gd0 = select i1 %z0, float 0.0, float %gd0_r
-  %gd1 = select i1 %z1, float 0.0, float %gd1_r
-  %gd2 = select i1 %z2, float 0.0, float %gd2_r
-  %gds0 = select i1 %z0, float 1.0, float %gd0
-  %gds1 = select i1 %z1, float 1.0, float %gd1
-  %gds2 = select i1 %z2, float 1.0, float %gd2
-  %vgd0 = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float %gds0, i32 0
-  %vgd1 = insertelement <4 x float> %vgd0, float %gds1, i32 1
-  %vgd = insertelement <4 x float> %vgd1, float %gds2, i32 2
-  %vinv_gd = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %vgd
-  %inv_gd0 = extractelement <4 x float> %vinv_gd, i32 0
-  %inv_gd1 = extractelement <4 x float> %vinv_gd, i32 1
-  %inv_gd2 = extractelement <4 x float> %vinv_gd, i32 2
-
-  %gv0 = fmul float %gi0, 64.0
-  %gv1 = fmul float %gi1, 64.0
-  %gv2 = fmul float %gi2, 64.0
-  %gfl0 = call float @llvm.floor.f32(float %gv0)
-  %gfl1 = call float @llvm.floor.f32(float %gv1)
-  %gfl2 = call float @llvm.floor.f32(float %gv2)
-  %vx_0 = call i32 @safe_fptosi_range(float %gfl0, float 0.0, float 63.0, float 0.0)
-  %vy_0 = call i32 @safe_fptosi_range(float %gfl1, float 0.0, float 63.0, float 0.0)
-  %vz_0 = call i32 @safe_fptosi_range(float %gfl2, float 0.0, float 63.0, float 0.0)
-
-  %aig0 = call float @llvm.fabs.f32(float %inv_gd0)
-  %aig1 = call float @llvm.fabs.f32(float %inv_gd1)
-  %aig2 = call float @llvm.fabs.f32(float %inv_gd2)
-  %dt0_r = fmul float %aig0, 0.015625
-  %dt1_r = fmul float %aig1, 0.015625
-  %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
-  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
-  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
-  %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
-  %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
-  %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
-
-  %pd0 = fcmp oge float %gd0, 0.0
-  %pd1 = fcmp oge float %gd1, 0.0
-  %pd2 = fcmp oge float %gd2, 0.0
-  %vxp1 = add i32 %vx_0, 1
-  %vyp1 = add i32 %vy_0, 1
-  %vzp1 = add i32 %vz_0, 1
-  %nv0 = select i1 %pd0, i32 %vxp1, i32 %vx_0
-  %nv1 = select i1 %pd1, i32 %vyp1, i32 %vy_0
-  %nv2 = select i1 %pd2, i32 %vzp1, i32 %vz_0
-  %nvf0 = sitofp i32 %nv0 to float
-  %nvf1 = sitofp i32 %nv1 to float
-  %nvf2 = sitofp i32 %nv2 to float
-  %nvp0 = fmul float %nvf0, 0.015625
-  %nvp1 = fmul float %nvf1, 0.015625
-  %nvp2 = fmul float %nvf2, 0.015625
-  %dnv0 = fsub float %nvp0, %gi0
-  %dnv1 = fsub float %nvp1, %gi1
-  %dnv2 = fsub float %nvp2, %gi2
-  %tc0_nz.mul = fmul float %dnv0, %inv_gd0
-  %tc0_nz = fadd float %t0, %tc0_nz.mul
-  %tc1_nz.mul = fmul float %dnv1, %inv_gd1
-  %tc1_nz = fadd float %t0, %tc1_nz.mul
-  %tc2_nz.mul = fmul float %dnv2, %inv_gd2
-  %tc2_nz = fadd float %t0, %tc2_nz.mul
-  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
-  ; Pack {nt0, nt1, nt2, t1} into a single XMM register!
-  %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
-  %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
-  %vnt0_2 = insertelement <4 x float> %vnt0_1, float %nt2_0, i32 2
-  %v_nt_0 = insertelement <4 x float> %vnt0_2, float %t1, i32 3
-
-  %st0 = select i1 %pd0, i32 1, i32 -1
-  %st1 = select i1 %pd1, i32 1, i32 -1
-  %st2 = select i1 %pd2, i32 1, i32 -1
-  %lm0 = select i1 %pd0, i32 64, i32 -1
-  %lm1 = select i1 %pd1, i32 64, i32 -1
-  %lm2 = select i1 %pd2, i32 64, i32 -1
-
-  ; SIMD column-major transform (ro_m, rd_m) -> packed <4 x float> (v_iro, v_ird) with lane 3 = 0.0!
-  %nc0 = load <4 x float>, ptr %bp10, align 16
-  %nc1 = load <4 x float>, ptr %bp11, align 16
-  %nc2 = load <4 x float>, ptr %bp12, align 16
-  %nb = load <4 x float>, ptr %bp13, align 16
-  %vox = call <4 x float> @splat4(float %ox_m)
-  %voy = call <4 x float> @splat4(float %oy_m)
-  %voz = call <4 x float> @splat4(float %oz_m)
-  %iro_a.mul = fmul <4 x float> %voz, %nc2
-  %iro_a = fadd <4 x float> %nb, %iro_a.mul
-  %iro_b.mul = fmul <4 x float> %voy, %nc1
-  %iro_b = fadd <4 x float> %iro_a, %iro_b.mul
-  %v_iro.mul = fmul <4 x float> %vox, %nc0
-  %v_iro = fadd <4 x float> %iro_b, %v_iro.mul
-  %vdx = call <4 x float> @splat4(float %dx_m)
-  %vdy = call <4 x float> @splat4(float %dy_m)
-  %vdz = call <4 x float> @splat4(float %dz_m)
-  %ird_a = fmul <4 x float> %vdz, %nc2
-  %ird_b.mul = fmul <4 x float> %vdy, %nc1
-  %ird_b = fadd <4 x float> %ird_a, %ird_b.mul
-  %v_ird.mul = fmul <4 x float> %vdx, %nc0
-  %v_ird = fadd <4 x float> %ird_b, %v_ird.mul
-
-  %rng_sp = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 0
-  %rng_ip = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 1
-  %rng_st_init = load i64, ptr %rng_sp, align 8
-  %rng_inc = load i64, ptr %rng_ip, align 8
-  %rng0_p = call { float, i64 } @pcg32_step_f32(i64 %rng_st_init, i64 %rng_inc)
-  %u0 = extractvalue { float, i64 } %rng0_p, 0
-  %rng_st0 = extractvalue { float, i64 } %rng0_p, 1
-  br label %dda_loop
-
-dda_loop:
-  %cur_tmin = phi float [ %t0, %setup_regs ], [ %tmin_n, %dda_skip_cont ], [ %tmin_n, %in_exit_cont ]
-  %vx = phi i32 [ %vx_0, %setup_regs ], [ %vx_n, %dda_skip_cont ], [ %vx_n, %in_exit_cont ]
-  %vy = phi i32 [ %vy_0, %setup_regs ], [ %vy_n, %dda_skip_cont ], [ %vy_n, %in_exit_cont ]
-  %vz = phi i32 [ %vz_0, %setup_regs ], [ %vz_n, %dda_skip_cont ], [ %vz_n, %in_exit_cont ]
-  %v_nt = phi <4 x float> [ %v_nt_0, %setup_regs ], [ %v_nt_n, %dda_skip_cont ], [ %v_nt_n, %in_exit_cont ]
-  %Tr_s = phi float [ %Tr_in, %setup_regs ], [ %Tr_s, %dda_skip_cont ], [ %Tr_in_l, %in_exit_cont ]
-  %ru_s = phi float [ %ru_in, %setup_regs ], [ %ru_s, %dda_skip_cont ], [ %ru_in_l, %in_exit_cont ]
-  %u_s = phi float [ %u0, %setup_regs ], [ %u_s, %dda_skip_cont ], [ %u_next, %in_exit_cont ]
-  %rng_s = phi i64 [ %rng_st0, %setup_regs ], [ %rng_s, %dda_skip_cont ], [ %rng_in_1, %in_exit_cont ]
-
-  %t1_l = extractelement <4 x float> %v_nt, i32 3
-  %vx_oob = icmp uge i32 %vx, 64
-  %vy_oob = icmp uge i32 %vy, 64
-  %vz_oob = icmp uge i32 %vz, 64
-  %t_done = fcmp uge float %cur_tmin, %t1_l
-  %vo0 = or i1 %vx_oob, %vy_oob
-  %vo1 = or i1 %vz_oob, %t_done
-  %vo_oob = or i1 %vo0, %vo1
-  br i1 %vo_oob, label %done, label %dda_step
-
-dda_step:
-  %nt0 = extractelement <4 x float> %v_nt, i32 0
-  %nt1 = extractelement <4 x float> %v_nt, i32 1
-  %nt2 = extractelement <4 x float> %v_nt, i32 2
-  %c01 = fcmp olt float %nt0, %nt1
-  %c02 = fcmp olt float %nt0, %nt2
-  %c12 = fcmp olt float %nt1, %nt2
-  %is_ax0 = and i1 %c01, %c02
-  %not_c01 = xor i1 %c01, true
-  %is_ax1 = and i1 %not_c01, %c12
-  %is_ax01 = or i1 %is_ax0, %is_ax1
-  %is_ax2 = xor i1 %is_ax01, true
-
-  %nt_12 = select i1 %is_ax1, float %nt1, float %nt2
-  %nt_sel = select i1 %is_ax0, float %nt0, float %nt_12
-  %texit = call float @llvm.minnum.f32(float %t1_l, float %nt_sel)
-
-  %gidx0 = shl nuw nsw i32 %vz, 12
-  %gidx1 = shl nuw nsw i32 %vy, 6
-  %gidx2 = or i32 %gidx0, %gidx1
-  %gidx = or i32 %gidx2, %vx
-  %g64 = zext nneg i32 %gidx to i64
-  %gp = getelementptr inbounds float, ptr %maj_grid, i64 %g64
-  %maj_d = load float, ptr %gp, align 4
-
-  %vx_p = add nsw i32 %vx, %st0
-  %vy_p = add nsw i32 %vy, %st1
-  %vz_p = add nsw i32 %vz, %st2
-  %vx_n = select i1 %is_ax0, i32 %vx_p, i32 %vx
-  %vy_n = select i1 %is_ax1, i32 %vy_p, i32 %vy
-  %vz_n = select i1 %is_ax2, i32 %vz_p, i32 %vz
-
-  %v_nt_p = fadd <4 x float> %v_nt, %v_dt
-  %vm0 = insertelement <4 x i1> zeroinitializer, i1 %is_ax0, i32 0
-  %vm1 = insertelement <4 x i1> %vm0, i1 %is_ax1, i32 1
-  %vmask = insertelement <4 x i1> %vm1, i1 %is_ax2, i32 2
-  %v_nt_n = select <4 x i1> %vmask, <4 x float> %v_nt_p, <4 x float> %v_nt
-
-  %hl0 = icmp eq i32 %vx_p, %lm0
-  %hl1 = icmp eq i32 %vy_p, %lm1
-  %hl2 = icmp eq i32 %vz_p, %lm2
-  %hm0 = and i1 %is_ax0, %hl0
-  %hm1 = and i1 %is_ax1, %hl1
-  %hm2 = and i1 %is_ax2, %hl2
-  %hm01 = or i1 %hm0, %hm1
-  %hit_lim = or i1 %hm01, %hm2
-
-  %past = fcmp uge float %nt_sel, %t1_l
-  %stop = or i1 %past, %hit_lim
-  %tmin_n = select i1 %stop, float %t1_l, float %texit
-
-  %sigma_maj = fmul float %st_sc, %maj_d
-  %has_maj = fcmp ogt float %sigma_maj, 0.0
-  %has_len = fcmp olt float %cur_tmin, %texit
-  %run_vox = and i1 %has_maj, %has_len
-  br i1 %run_vox, label %vox_prep, label %dda_skip
-
-dda_skip:
-  br i1 %stop, label %done, label %dda_skip_cont
-
-dda_skip_cont:
-  br label %dda_loop
-
-vox_prep:
-  %inv_maj_d = fdiv float 1.0, %maj_d
-  br label %in_loop
-
-in_loop:
-  %t_cur = phi float [ %cur_tmin, %vox_prep ], [ %t_next, %step_cont ]
-  %Tr_in_l = phi float [ %Tr_s, %vox_prep ], [ %Tr_rr, %step_cont ]
-  %ru_in_l = phi float [ %ru_s, %vox_prep ], [ %ru_rr, %step_cont ]
-  %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
-  %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_rr, %step_cont ]
-
-  ; SampleT_maj divides by the rounded product, never a cached reciprocal.
-  %dt_step = call float @pbrt_sample_exponential(float %u_in, float %sigma_maj)
-  %t_next = fadd float %t_cur, %dt_step
-  %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
-  %u_next = extractvalue { float, i64 } %rng1_p, 0
-  %rng_in_1 = extractvalue { float, i64 } %rng1_p, 1
-  %in_seg = fcmp olt float %t_next, %texit
-  br i1 %in_seg, label %sample_d, label %in_exit
-
-in_exit:
-  br i1 %stop, label %done_in, label %in_exit_cont
-
-in_exit_cont:
-  br label %dda_loop
-
-sample_d:
-  %vt = call <4 x float> @splat4(float %t_next)
-  %vpos.mul = fmul <4 x float> %vt, %v_ird
-  %vpos = fadd <4 x float> %v_iro, %vpos.mul
-  %d = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
-  %d_pos = fcmp ogt float %d, 0.0
-  ; When d <= 0, Tr and ru are unchanged -> skip redundant chk_rr/rr_test!
-  br i1 %d_pos, label %upd_nz, label %step_cont
-
-upd_nz:
-  %sn_d0 = fsub float %maj_d, %d
-  %sn_pos = fcmp ogt float %sn_d0, 0.0
-  br i1 %sn_pos, label %upd_ratio, label %ret_zero
-
-upd_ratio:
-  %ratio = fmul float %sn_d0, %inv_maj_d
-  %Tr_nz = fmul float %Tr_in_l, %ratio
-  %ru_nz = fmul float %ru_in_l, %ratio
-  %tr_alive0 = fcmp ogt float %Tr_nz, 0.0
-  %rlru = fadd float %rl_in, %ru_nz
-  %rlru_pos = fcmp ogt float %rlru, 0.0
-  %both_pos0 = and i1 %tr_alive0, %rlru_pos
-  %both_pos = call i1 @llvm.expect.i1(i1 %both_pos0, i1 true)
-  br i1 %both_pos, label %rr_test, label %ret_zero
-
-rr_test:
-  %rr_thr = fmul float f0x3D4CCCCD, %rlru ; 0.05 * (rl + ru)
-  %do_rr0 = fcmp olt float %Tr_nz, %rr_thr
-  %do_rr = call i1 @llvm.expect.i1(i1 %do_rr0, i1 false)
-  br i1 %do_rr, label %do_rr_draw, label %step_cont
-
-do_rr_draw:
-  %rng_rr_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in_1, i64 %rng_inc)
-  %u_rr = extractvalue { float, i64 } %rng_rr_p, 0
-  %rng_rr_st = extractvalue { float, i64 } %rng_rr_p, 1
-  %kill_rr = fcmp olt float %u_rr, 0.75
-  br i1 %kill_rr, label %ret_zero, label %rr_surv
-
-rr_surv:
-  %Tr_sc = fmul float %Tr_nz, 4.0
-  br label %step_cont
-
-step_cont:
-  %Tr_rr = phi float [ %Tr_in_l, %sample_d ], [ %Tr_nz, %rr_test ], [ %Tr_sc, %rr_surv ]
-  %ru_rr = phi float [ %ru_in_l, %sample_d ], [ %ru_nz, %rr_test ], [ %ru_nz, %rr_surv ]
-  %rng_rr = phi i64 [ %rng_in_1, %sample_d ], [ %rng_in_1, %rr_test ], [ %rng_rr_st, %rr_surv ]
-  br label %in_loop
-
-ret_zero:
-  %rng_z = phi i64 [ %rng_in_1, %upd_nz ], [ %rng_in_1, %upd_ratio ], [ %rng_rr_st, %do_rr_draw ]
-  store i64 %rng_z, ptr %rng_sp, align 8
-  store float 0.0, ptr %out_Tr, align 4
-  store float %rl_in, ptr %out_rl, align 4
-  store float 0.0, ptr %out_ru, align 4
-  ret i32 1
-
-done_in:
-  store i64 %rng_in_1, ptr %rng_sp, align 8
-  store float %Tr_in_l, ptr %out_Tr, align 4
-  store float %rl_in, ptr %out_rl, align 4
-  store float %ru_in_l, ptr %out_ru, align 4
-  ret i32 1
-
+define internal %struct.NvdbStep @nvdb_next(ptr %iter, ptr %rng, %struct.NvdbStep %state) nounwind alwaysinline {
+entry:
+  %t0 = extractvalue %struct.NvdbStep %state, 0
+  %end0 = extractvalue %struct.NvdbStep %state, 1
+  %m0 = extractvalue %struct.NvdbStep %state, 2
+  %u0 = extractvalue %struct.NvdbStep %state, 3
+  %resume = fcmp ogt float %m0, 0.0
+  br i1 %resume, label %sample, label %advance
+advance:
+  %up = phi float [ %u0, %entry ], [ %un, %cross ], [ %up, %test ]
+  %tp = phi float [ 1.0, %entry ], [ %tr, %cross ], [ %tp, %test ]
+  %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %valid = extractvalue %struct.MajorantSeg %seg, 3
+  %more = icmp ne i32 %valid, 0
+  br i1 %more, label %test, label %done
+test:
+  %a = extractvalue %struct.MajorantSeg %seg, 0
+  %b = extractvalue %struct.MajorantSeg %seg, 1
+  %sv = extractvalue %struct.MajorantSeg %seg, 2
+  %m = extractelement <4 x float> %sv, i32 0
+  %positive = fcmp ogt float %m, 0.0
+  %finite = fcmp olt float %m, f0x7F800000
+  %ok = and i1 %positive, %finite
+  br i1 %ok, label %sample, label %advance
+sample:
+  %t = phi float [ %t0, %entry ], [ %a, %test ]
+  %exit = phi float [ %end0, %entry ], [ %b, %test ]
+  %maj = phi float [ %m0, %entry ], [ %m, %test ]
+  %u = phi float [ %u0, %entry ], [ %up, %test ]
+  %tr0 = phi float [ 1.0, %entry ], [ %tp, %test ]
+  %dt = call float @pbrt_sample_exponential(float %u, float %maj)
+  %tn = fadd float %t, %dt
+  %un = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %hit = fcmp olt float %tn, %exit
+  %stop = select i1 %hit, float %tn, float %exit
+  %dist = fsub float %stop, %t
+  %neg = fneg float %dist
+  %arg = fmul float %neg, %maj
+  %atten = call float @pbrt_fast_exp(float %arg)
+  %tr = fmul float %tr0, %atten
+  br i1 %hit, label %event, label %cross
+cross:
+  br label %advance
+event:
+  %s0 = insertvalue %struct.NvdbStep poison, float %tn, 0
+  %s1 = insertvalue %struct.NvdbStep %s0, float %exit, 1
+  %s2 = insertvalue %struct.NvdbStep %s1, float %maj, 2
+  %s3 = insertvalue %struct.NvdbStep %s2, float %un, 3
+  %s4 = insertvalue %struct.NvdbStep %s3, float %tr, 4
+  ret %struct.NvdbStep %s4
 done:
-  store i64 %rng_s, ptr %rng_sp, align 8
-  store float %Tr_s, ptr %out_Tr, align 4
+  %last = insertvalue %struct.NvdbStep zeroinitializer, float %tp, 4
+  ret %struct.NvdbStep %last
+}
+
+define internal float @nvdb_null_density(float %maj, float %sa, float %ss) nounwind memory(none) alwaysinline {
+entry:
+  %left = fsub float %maj, %sa
+  %rest = fsub float %left, %ss
+  %sn = call float @llvm.maxnum.f32(float 0.0, float %rest)
+  ret float %sn
+}
+
+; Return zero for unsupported media, without advancing the random stream.
+define dso_local i32 @pbrt_medium_nvdb_ratio_track(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr noalias %acc_d, ptr noalias %rng, <4 x float> %Tr_in, <4 x float> %rl, <4 x float> %ru_in, ptr writeonly %out_Tr, ptr writeonly %out_ru) nounwind {
+entry:
+  %iter = alloca %struct.MajorantIter, align 16
+  %cache = alloca %struct.MedRayCache, align 16
+  %ready = call i1 @nvdb_can_track(ptr %med, ptr %acc_d)
+  br i1 %ready, label %init, label %fallback
+fallback:
+  ret i32 0
+init:
+  ; Dense spectra are zero outside the visible domain, even for gray.
+  %lambda = call <4 x float> @splat4(float 550.0)
+  %u0 = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %start = insertvalue %struct.NvdbStep zeroinitializer, float %u0, 3
+  call void @pbrt_medium_iter_init_cached(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, <4 x float> %lambda, ptr %iter, ptr %cache, i32 0)
+  br label %step
+step:
+  %cur = phi %struct.NvdbStep [ %start, %init ], [ %ev, %alive ]
+  %Tr = phi <4 x float> [ %Tr_in, %init ], [ %Tr_next, %alive ]
+  %ru = phi <4 x float> [ %ru_in, %init ], [ %ru_new, %alive ]
+  %ev = call %struct.NvdbStep @nvdb_next(ptr %iter, ptr %rng, %struct.NvdbStep %cur)
+  %t = extractvalue %struct.NvdbStep %ev, 0
+  %maj = extractvalue %struct.NvdbStep %ev, 2
+  %tm = extractvalue %struct.NvdbStep %ev, 4
+  %end = fcmp oeq float %maj, 0.0
+  br i1 %end, label %finish, label %pdf_check
+pdf_check:
+  %pdf = fmul float %tm, %maj
+  %pos = fcmp ogt float %pdf, 0.0
+  %finite = fcmp olt float %pdf, f0x7F800000
+  %ok = and i1 %pos, %finite
+  br i1 %ok, label %weight, label %dead
+weight:
+  %mp = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t, <4 x float> %lambda, ptr %acc_d, ptr null, ptr %cache)
+  %sa4 = extractvalue %struct.MediumProps %mp, 0
+  %ss4 = extractvalue %struct.MediumProps %mp, 1
+  %sa = extractelement <4 x float> %sa4, i32 0
+  %ss = extractelement <4 x float> %ss4, i32 0
+  %sn = call float @nvdb_null_density(float %maj, float %sa, float %ss)
+  %tn = fmul float %tm, %sn
+  %ratio = fdiv float %tn, %pdf
+  %scale = call <4 x float> @splat4(float %ratio)
+  %Tr_new = fmul <4 x float> %Tr, %scale
+  %ru_new = fmul <4 x float> %ru, %scale
+  %sum = fadd <4 x float> %rl, %ru_new
+  %avg = call float @pbrt_spec_avg(<4 x float> %sum)
+  %avg_pos = fcmp ogt float %avg, 0.0
+  %avg_finite = fcmp olt float %avg, f0x7F800000
+  %avg_ok = and i1 %avg_pos, %avg_finite
+  %inf = call <4 x float> @splat4(float f0x7F800000)
+  %abs = call <4 x float> @llvm.fabs.v4f32(<4 x float> %Tr_new)
+  %finite4 = fcmp olt <4 x float> %abs, %inf
+  %mask = bitcast <4 x i1> %finite4 to i4
+  %Tr_ok = icmp eq i4 %mask, -1
+  %valid = and i1 %avg_ok, %Tr_ok
+  br i1 %valid, label %roulette, label %dead
+roulette:
+  %den = call <4 x float> @splat4(float %avg)
+  %est = fdiv <4 x float> %Tr_new, %den
+  %cutoff = call <4 x float> @splat4(float f0x3D4CCCCD)
+  %low = fcmp olt <4 x float> %est, %cutoff
+  %bits = bitcast <4 x i1> %low to i4
+  %rr = icmp eq i4 %bits, -1
+  br i1 %rr, label %draw, label %alive
+draw:
+  %u = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %kill = fcmp olt float %u, 0.75
+  br i1 %kill, label %dead, label %survive
+survive:
+  %four = call <4 x float> @splat4(float 4.0)
+  %boosted = fmul <4 x float> %Tr_new, %four
+  br label %alive
+alive:
+  %Tr_next = phi <4 x float> [ %boosted, %survive ], [ %Tr_new, %roulette ]
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %Tr_next)
+  %zero = icmp ne i32 %black, 0
+  br i1 %zero, label %dead, label %step
+finish:
+  %extinct = fcmp oeq float %tm, 0.0
+  %result = select i1 %extinct, <4 x float> zeroinitializer, <4 x float> %Tr
+  store <4 x float> %result, ptr %out_Tr, align 16
+  store <4 x float> %ru, ptr %out_ru, align 16
+  ret i32 1
+dead:
+  %ru_dead = phi <4 x float> [ %ru, %pdf_check ], [ %ru_new, %weight ], [ %ru_new, %draw ], [ %ru_new, %alive ]
+  store <4 x float> zeroinitializer, ptr %out_Tr, align 16
+  store <4 x float> %ru_dead, ptr %out_ru, align 16
+  ret i32 1
+}
+
+; Scalar entry point for callers with achromatic path weights.
+define dso_local i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr %acc_d, ptr %rng, float %Tr_in, float %rl_in, float %ru_in, ptr %out_Tr, ptr %out_rl, ptr %out_ru) nounwind {
+entry:
+  %Trp = alloca <4 x float>, align 16
+  %rup = alloca <4 x float>, align 16
+  %Tr = call <4 x float> @splat4(float %Tr_in)
+  %rl = call <4 x float> @splat4(float %rl_in)
+  %ru = call <4 x float> @splat4(float %ru_in)
+  %rc = call i32 @pbrt_medium_nvdb_ratio_track(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr %acc_d, ptr %rng, <4 x float> %Tr, <4 x float> %rl, <4 x float> %ru, ptr %Trp, ptr %rup)
+  %handled = icmp ne i32 %rc, 0
+  br i1 %handled, label %save, label %done
+save:
+  %tr0 = load float, ptr %Trp, align 16
+  %ru0 = load float, ptr %rup, align 16
+  store float %tr0, ptr %out_Tr, align 4
   store float %rl_in, ptr %out_rl, align 4
-  store float %ru_s, ptr %out_ru, align 4
-  ret i32 1
+  store float %ru0, ptr %out_ru, align 4
+  br label %done
+done:
+  ret i32 %rc
 }
 
-; Fused achromatic non-emissive NanoVDB delta-tracking for camera/bounce rays.
-; Uses pre-baked MedBaked constants & column-major index transform + XMM-packed DDA/index state +
-; algebraically simplified null-first event selection (eliminates albedo & inv_maj_d from inner loop!).
-; Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
-;           1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated.
-define dso_local i32 @pbrt_medium_nvdb_delta_track_achrom(ptr captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_rl_scale, ptr writeonly captures(none) %out_g) nounwind {
+; Keep the arithmetic order of each integrator. In particular, r_u must
+; be weighted per wavelength before computing its average.
+define internal void @nvdb_add_emission(i1 %wave, <4 x float> %beta, <4 x float> %ru, float %sa, float %maj, float %tm, <4 x float> %le, ptr %io_L) nounwind alwaysinline {
 entry:
-  %t0_a = alloca float, align 4
-  %t1_a = alloca float, align 4
-
-  %f0 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
-  %is_nv = icmp eq i32 %kind, 4
-  %has_acc = icmp ne ptr %acc_d, null
-  %ok0 = and i1 %is_nv, %has_acc
-  br i1 %ok0, label %chk_baked, label %ret_fallback
-
-chk_baked:
-  %f14 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
-  %f20 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 20
-  %dgrid = load ptr, ptr %f14, align 8
-  %maj_grid = load ptr, ptr %f20, align 8
-  %has_mg = icmp ne ptr %maj_grid, null
-  %has_dg = icmp ne ptr %dgrid, null
-  %gok = and i1 %has_mg, %has_dg
-  br i1 %gok, label %chk_flags, label %ret_fallback
-
-chk_flags:
-  %bp = getelementptr inbounds float, ptr %maj_grid, i64 262144
-  %mag = load i64, ptr %bp, align 8
-  %bp1 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 1
-  %fl = load i64, ptr %bp1, align 8
-  %acc_gp = getelementptr inbounds %struct.PbrtNanoVDBAccessor, ptr %acc_d, i64 0, i32 0
-  %acc_g = load ptr, ptr %acc_gp, align 8
-  %mag_ok = icmp eq i64 %mag, 5567905677702612273
-  %fl_bit = and i64 %fl, 2
-  %fl_ok = icmp ne i64 %fl_bit, 0
-  %acc_ok = icmp eq ptr %acc_g, %dgrid
-  %ok_a = and i1 %mag_ok, %fl_ok
-  %ok_b = and i1 %ok_a, %acc_ok
-  br i1 %ok_b, label %xform_ray, label %ret_fallback
-
-ret_fallback:
-  ret i32 -1
-
-xform_ray:
-  %f1 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 1
-  %mi = getelementptr inbounds %struct.Transform, ptr %f1, i64 0, i32 1
-  %f2 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 2
-  %bnd = load %struct.Bounds3f, ptr %f2, align 4
-  %ro_m = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %ro)
-  %rd_m = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %rd_unit)
-  %hit = call i32 @bounds_intersect_t(%struct.Bounds3f %bnd, %struct.Vec3f %ro_m, %struct.Vec3f %rd_m, float %tmax, ptr %t0_a, ptr %t1_a)
-  %is_hit = icmp ne i32 %hit, 0
-  br i1 %is_hit, label %setup_regs, label %ret_unsc_1
-
-ret_unsc_1:
-  store float 1.0, ptr %out_rl_scale, align 4
-  ret i32 0
-
-setup_regs:
-  %t0 = load float, ptr %t0_a, align 4
-  %t1 = load float, ptr %t1_a, align 4
-  %gdp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 0
-  %gdsp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 1
-  %data = load ptr, ptr %gdp, align 8
-  %dsz = load i64, ptr %gdsp, align 8
-
-  %bp8 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 8
-  %bp9 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 9
-  %bp10 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 10
-  %bp11 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 11
-  %bp12 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 12
-  %bp13 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 13
-  %nv_par = load <4 x float>, ptr %bp8, align 16
-  %vinv_dg = load <4 x float>, ptr %bp9, align 16
-  %st_sc = extractelement <4 x float> %nv_par, i32 0
-  %p_abs_fac = extractelement <4 x float> %nv_par, i32 2
-  %inv_dgx = extractelement <4 x float> %vinv_dg, i32 0
-  %inv_dgy = extractelement <4 x float> %vinv_dg, i32 1
-  %inv_dgz = extractelement <4 x float> %vinv_dg, i32 2
-
-  %bp0 = extractvalue %struct.Bounds3f %bnd, 0
-  %b0x = extractvalue %struct.Vec3f %bp0, 0
-  %b0y = extractvalue %struct.Vec3f %bp0, 1
-  %b0z = extractvalue %struct.Vec3f %bp0, 2
-
-  %ox_m = extractvalue %struct.Vec3f %ro_m, 0
-  %oy_m = extractvalue %struct.Vec3f %ro_m, 1
-  %oz_m = extractvalue %struct.Vec3f %ro_m, 2
-  %dx_m = extractvalue %struct.Vec3f %rd_m, 0
-  %dy_m = extractvalue %struct.Vec3f %rd_m, 1
-  %dz_m = extractvalue %struct.Vec3f %rd_m, 2
-
-  %off0 = fsub float %ox_m, %b0x
-  %off1 = fsub float %oy_m, %b0y
-  %off2 = fsub float %oz_m, %b0z
-  %go0 = fmul float %off0, %inv_dgx
-  %go1 = fmul float %off1, %inv_dgy
-  %go2 = fmul float %off2, %inv_dgz
-  %gd0_r = fmul float %dx_m, %inv_dgx
-  %gd1_r = fmul float %dy_m, %inv_dgy
-  %gd2_r = fmul float %dz_m, %inv_dgz
-  %gstep0 = fmul float %t0, %gd0_r
-  %gi0 = fadd float %go0, %gstep0
-  %gstep1 = fmul float %t0, %gd1_r
-  %gi1 = fadd float %go1, %gstep1
-  %gstep2 = fmul float %t0, %gd2_r
-  %gi2 = fadd float %go2, %gstep2
-
-  %z0 = fcmp ueq float %gd0_r, 0.0
-  %z1 = fcmp ueq float %gd1_r, 0.0
-  %z2 = fcmp ueq float %gd2_r, 0.0
-  %gd0 = select i1 %z0, float 0.0, float %gd0_r
-  %gd1 = select i1 %z1, float 0.0, float %gd1_r
-  %gd2 = select i1 %z2, float 0.0, float %gd2_r
-  %gds0 = select i1 %z0, float 1.0, float %gd0
-  %gds1 = select i1 %z1, float 1.0, float %gd1
-  %gds2 = select i1 %z2, float 1.0, float %gd2
-  %vgd0 = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float %gds0, i32 0
-  %vgd1 = insertelement <4 x float> %vgd0, float %gds1, i32 1
-  %vgd = insertelement <4 x float> %vgd1, float %gds2, i32 2
-  %vinv_gd = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %vgd
-  %inv_gd0 = extractelement <4 x float> %vinv_gd, i32 0
-  %inv_gd1 = extractelement <4 x float> %vinv_gd, i32 1
-  %inv_gd2 = extractelement <4 x float> %vinv_gd, i32 2
-
-  %gv0 = fmul float %gi0, 64.0
-  %gv1 = fmul float %gi1, 64.0
-  %gv2 = fmul float %gi2, 64.0
-  %gfl0 = call float @llvm.floor.f32(float %gv0)
-  %gfl1 = call float @llvm.floor.f32(float %gv1)
-  %gfl2 = call float @llvm.floor.f32(float %gv2)
-  %vx_0 = call i32 @safe_fptosi_range(float %gfl0, float 0.0, float 63.0, float 0.0)
-  %vy_0 = call i32 @safe_fptosi_range(float %gfl1, float 0.0, float 63.0, float 0.0)
-  %vz_0 = call i32 @safe_fptosi_range(float %gfl2, float 0.0, float 63.0, float 0.0)
-
-  %aig0 = call float @llvm.fabs.f32(float %inv_gd0)
-  %aig1 = call float @llvm.fabs.f32(float %inv_gd1)
-  %aig2 = call float @llvm.fabs.f32(float %inv_gd2)
-  %dt0_r = fmul float %aig0, 0.015625
-  %dt1_r = fmul float %aig1, 0.015625
-  %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
-  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
-  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
-  %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
-  %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
-  %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
-
-  %pd0 = fcmp oge float %gd0, 0.0
-  %pd1 = fcmp oge float %gd1, 0.0
-  %pd2 = fcmp oge float %gd2, 0.0
-  %vxp1 = add i32 %vx_0, 1
-  %vyp1 = add i32 %vy_0, 1
-  %vzp1 = add i32 %vz_0, 1
-  %nv0 = select i1 %pd0, i32 %vxp1, i32 %vx_0
-  %nv1 = select i1 %pd1, i32 %vyp1, i32 %vy_0
-  %nv2 = select i1 %pd2, i32 %vzp1, i32 %vz_0
-  %nvf0 = sitofp i32 %nv0 to float
-  %nvf1 = sitofp i32 %nv1 to float
-  %nvf2 = sitofp i32 %nv2 to float
-  %nvp0 = fmul float %nvf0, 0.015625
-  %nvp1 = fmul float %nvf1, 0.015625
-  %nvp2 = fmul float %nvf2, 0.015625
-  %dnv0 = fsub float %nvp0, %gi0
-  %dnv1 = fsub float %nvp1, %gi1
-  %dnv2 = fsub float %nvp2, %gi2
-  %tc0_nz.mul = fmul float %dnv0, %inv_gd0
-  %tc0_nz = fadd float %t0, %tc0_nz.mul
-  %tc1_nz.mul = fmul float %dnv1, %inv_gd1
-  %tc1_nz = fadd float %t0, %tc1_nz.mul
-  %tc2_nz.mul = fmul float %dnv2, %inv_gd2
-  %tc2_nz = fadd float %t0, %tc2_nz.mul
-  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
-  %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
-  %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
-  %vnt0_2 = insertelement <4 x float> %vnt0_1, float %nt2_0, i32 2
-  %v_nt_0 = insertelement <4 x float> %vnt0_2, float %t1, i32 3
-
-  %st0 = select i1 %pd0, i32 1, i32 -1
-  %st1 = select i1 %pd1, i32 1, i32 -1
-  %st2 = select i1 %pd2, i32 1, i32 -1
-  %lm0 = select i1 %pd0, i32 64, i32 -1
-  %lm1 = select i1 %pd1, i32 64, i32 -1
-  %lm2 = select i1 %pd2, i32 64, i32 -1
-
-  %nc0 = load <4 x float>, ptr %bp10, align 16
-  %nc1 = load <4 x float>, ptr %bp11, align 16
-  %nc2 = load <4 x float>, ptr %bp12, align 16
-  %nb = load <4 x float>, ptr %bp13, align 16
-  %vox = call <4 x float> @splat4(float %ox_m)
-  %voy = call <4 x float> @splat4(float %oy_m)
-  %voz = call <4 x float> @splat4(float %oz_m)
-  %iro_a.mul = fmul <4 x float> %voz, %nc2
-  %iro_a = fadd <4 x float> %nb, %iro_a.mul
-  %iro_b.mul = fmul <4 x float> %voy, %nc1
-  %iro_b = fadd <4 x float> %iro_a, %iro_b.mul
-  %v_iro.mul = fmul <4 x float> %vox, %nc0
-  %v_iro = fadd <4 x float> %iro_b, %v_iro.mul
-  %vdx = call <4 x float> @splat4(float %dx_m)
-  %vdy = call <4 x float> @splat4(float %dy_m)
-  %vdz = call <4 x float> @splat4(float %dz_m)
-  %ird_a = fmul <4 x float> %vdz, %nc2
-  %ird_b.mul = fmul <4 x float> %vdy, %nc1
-  %ird_b = fadd <4 x float> %ird_a, %ird_b.mul
-  %v_ird.mul = fmul <4 x float> %vdx, %nc0
-  %v_ird = fadd <4 x float> %ird_b, %v_ird.mul
-
-  %rng_sp = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 0
-  %rng_ip = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 1
-  %rng_st0 = load i64, ptr %rng_sp, align 8
-  %rng_inc = load i64, ptr %rng_ip, align 8
-  br label %dda_loop
-
-dda_loop:
-  %cur_tmin = phi float [ %t0, %setup_regs ], [ %tmin_n, %dda_skip_cont ], [ %tmin_n, %in_exit_cont ]
-  %vx = phi i32 [ %vx_0, %setup_regs ], [ %vx_n, %dda_skip_cont ], [ %vx_n, %in_exit_cont ]
-  %vy = phi i32 [ %vy_0, %setup_regs ], [ %vy_n, %dda_skip_cont ], [ %vy_n, %in_exit_cont ]
-  %vz = phi i32 [ %vz_0, %setup_regs ], [ %vz_n, %dda_skip_cont ], [ %vz_n, %in_exit_cont ]
-  %v_nt = phi <4 x float> [ %v_nt_0, %setup_regs ], [ %v_nt_n, %dda_skip_cont ], [ %v_nt_n, %in_exit_cont ]
-  %rl_s = phi float [ 1.0, %setup_regs ], [ %rl_s, %dda_skip_cont ], [ %rl_in, %in_exit_cont ]
-  %u_s = phi float [ %u_init, %setup_regs ], [ %u_s, %dda_skip_cont ], [ %u_next, %in_exit_cont ]
-  %rng_s = phi i64 [ %rng_st0, %setup_regs ], [ %rng_s, %dda_skip_cont ], [ %rng_in_1, %in_exit_cont ]
-
-  %t1_l = extractelement <4 x float> %v_nt, i32 3
-  %vx_oob = icmp uge i32 %vx, 64
-  %vy_oob = icmp uge i32 %vy, 64
-  %vz_oob = icmp uge i32 %vz, 64
-  %t_done = fcmp uge float %cur_tmin, %t1_l
-  %vo0 = or i1 %vx_oob, %vy_oob
-  %vo1 = or i1 %vz_oob, %t_done
-  %vo_oob = or i1 %vo0, %vo1
-  br i1 %vo_oob, label %done_unsc, label %dda_step
-
-dda_step:
-  %nt0 = extractelement <4 x float> %v_nt, i32 0
-  %nt1 = extractelement <4 x float> %v_nt, i32 1
-  %nt2 = extractelement <4 x float> %v_nt, i32 2
-  %c01 = fcmp olt float %nt0, %nt1
-  %c02 = fcmp olt float %nt0, %nt2
-  %c12 = fcmp olt float %nt1, %nt2
-  %is_ax0 = and i1 %c01, %c02
-  %not_c01 = xor i1 %c01, true
-  %is_ax1 = and i1 %not_c01, %c12
-  %is_ax01 = or i1 %is_ax0, %is_ax1
-  %is_ax2 = xor i1 %is_ax01, true
-
-  %nt_12 = select i1 %is_ax1, float %nt1, float %nt2
-  %nt_sel = select i1 %is_ax0, float %nt0, float %nt_12
-  %texit = call float @llvm.minnum.f32(float %t1_l, float %nt_sel)
-
-  %gidx0 = shl nuw nsw i32 %vz, 12
-  %gidx1 = shl nuw nsw i32 %vy, 6
-  %gidx2 = or i32 %gidx0, %gidx1
-  %gidx = or i32 %gidx2, %vx
-  %g64 = zext nneg i32 %gidx to i64
-  %gp = getelementptr inbounds float, ptr %maj_grid, i64 %g64
-  %maj_d = load float, ptr %gp, align 4
-
-  %vx_p = add nsw i32 %vx, %st0
-  %vy_p = add nsw i32 %vy, %st1
-  %vz_p = add nsw i32 %vz, %st2
-  %vx_n = select i1 %is_ax0, i32 %vx_p, i32 %vx
-  %vy_n = select i1 %is_ax1, i32 %vy_p, i32 %vy
-  %vz_n = select i1 %is_ax2, i32 %vz_p, i32 %vz
-
-  %v_nt_p = fadd <4 x float> %v_nt, %v_dt
-  %vm0 = insertelement <4 x i1> zeroinitializer, i1 %is_ax0, i32 0
-  %vm1 = insertelement <4 x i1> %vm0, i1 %is_ax1, i32 1
-  %vmask = insertelement <4 x i1> %vm1, i1 %is_ax2, i32 2
-  %v_nt_n = select <4 x i1> %vmask, <4 x float> %v_nt_p, <4 x float> %v_nt
-
-  %hl0 = icmp eq i32 %vx_p, %lm0
-  %hl1 = icmp eq i32 %vy_p, %lm1
-  %hl2 = icmp eq i32 %vz_p, %lm2
-  %hm0 = and i1 %is_ax0, %hl0
-  %hm1 = and i1 %is_ax1, %hl1
-  %hm2 = and i1 %is_ax2, %hl2
-  %hm01 = or i1 %hm0, %hm1
-  %hit_lim = or i1 %hm01, %hm2
-
-  %past = fcmp uge float %nt_sel, %t1_l
-  %stop = or i1 %past, %hit_lim
-  %tmin_n = select i1 %stop, float %t1_l, float %texit
-
-  %sigma_maj = fmul float %st_sc, %maj_d
-  %has_maj = fcmp ogt float %sigma_maj, 0.0
-  %has_len = fcmp olt float %cur_tmin, %texit
-  %run_vox = and i1 %has_maj, %has_len
-  br i1 %run_vox, label %vox_prep, label %dda_skip
-
-dda_skip:
-  br i1 %stop, label %done_unsc, label %dda_skip_cont
-
-dda_skip_cont:
-  br label %dda_loop
-
-vox_prep:
-  br label %in_loop
-
-in_loop:
-  %t_cur = phi float [ %cur_tmin, %vox_prep ], [ %t_next, %step_cont ]
-  %rl_in = phi float [ %rl_s, %vox_prep ], [ %rl_next, %step_cont ]
-  %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
-  %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_in_2, %step_cont ]
-
-  ; SampleT_maj divides by the rounded product, never a cached reciprocal.
-  %dt_step = call float @pbrt_sample_exponential(float %u_in, float %sigma_maj)
-  %t_next = fadd float %t_cur, %dt_step
-  %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
-  %u_next = extractvalue { float, i64 } %rng1_p, 0
-  %rng_in_1 = extractvalue { float, i64 } %rng1_p, 1
-  %in_seg = fcmp olt float %t_next, %texit
-  br i1 %in_seg, label %sample_d, label %in_exit
-
-in_exit:
-  br i1 %stop, label %done_unsc_in, label %in_exit_cont
-
-in_exit_cont:
-  br label %dda_loop
-
-sample_d:
-  %vt = call <4 x float> @splat4(float %t_next)
-  %vpos.mul = fmul <4 x float> %vt, %v_ird
-  %vpos = fadd <4 x float> %v_iro, %vpos.mul
-  %d = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
-  %rng2_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in_1, i64 %rng_inc)
-  %u_ev = extractvalue { float, i64 } %rng2_p, 0
-  %rng_in_2 = extractvalue { float, i64 } %rng2_p, 1
-  %d_pos = fcmp ogt float %d, 0.0
-  br i1 %d_pos, label %eval_ev, label %step_cont
-
-eval_ev:
-  ; Algebraic simplification (exact): multiply comparisons by maj_d > 0.
-  ; Never enter null-scatter when d >= maj_d (sn_d <= 0), preventing subnormal u_ev*d == d phantom absorption.
-  %sn_d = fsub float %maj_d, %d
-  %can_null = fcmp ogt float %sn_d, 0.0
-  %scale_d = select i1 %can_null, float %maj_d, float %d
-  %u_sc_d = fmul float %u_ev, %scale_d
-  %ge_d = fcmp oge float %u_sc_d, %d
-  %is_null = and i1 %can_null, %ge_d
-  br i1 %is_null, label %upd_null, label %chk_abs
-
-chk_abs:
-  %abs_thr = fmul float %p_abs_fac, %d
-  %is_abs = fcmp olt float %u_sc_d, %abs_thr
-  %not_abs = xor i1 %is_abs, true
-  %has_sca = fcmp olt float %p_abs_fac, 1.0
-  %do_sca = and i1 %not_abs, %has_sca
-  br i1 %do_sca, label %ret_sca, label %ret_abs
-
-upd_null:
-  %rl_fac = fdiv float %maj_d, %sn_d
-  %rl_nz = fmul float %rl_in, %rl_fac
-  %rl_abs = call float @llvm.fabs.f32(float %rl_nz)
-  %rl_fin = fcmp olt float %rl_abs, f0x7F800000
-  br i1 %rl_fin, label %step_cont, label %ret_abs
-
-step_cont:
-  %rl_next = phi float [ %rl_in, %sample_d ], [ %rl_nz, %upd_null ]
-  br label %in_loop
-
-ret_sca:
-  store i64 %rng_in_2, ptr %rng_sp, align 8
-  %f8 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 8
-  %g = load float, ptr %f8, align 4
-  store float %t_next, ptr %out_t, align 4
-  store float %rl_in, ptr %out_rl_scale, align 4
-  store float %g, ptr %out_g, align 4
-  ret i32 1
-
-ret_abs:
-  store i64 %rng_in_2, ptr %rng_sp, align 8
-  ret i32 2
-
-done_unsc_in:
-  store i64 %rng_in_1, ptr %rng_sp, align 8
-  store float %rl_in, ptr %out_rl_scale, align 4
-  ret i32 0
-
-done_unsc:
-  store i64 %rng_s, ptr %rng_sp, align 8
-  store float %rl_s, ptr %out_rl_scale, align 4
-  ret i32 0
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %le)
+  %active = icmp eq i32 %black, 0
+  %pdf = fmul float %maj, %tm
+  %valid = fcmp ogt float %pdf, 0.0
+  %emit = and i1 %active, %valid
+  br i1 %emit, label %compute, label %done
+compute:
+  %vmaj = call <4 x float> @splat4(float %maj)
+  %vtm = call <4 x float> @splat4(float %tm)
+  %vpdf = call <4 x float> @splat4(float %pdf)
+  %vsa = call <4 x float> @splat4(float %sa)
+  %r0 = fmul <4 x float> %ru, %vmaj
+  %r1 = fmul <4 x float> %r0, %vtm
+  %re = fdiv <4 x float> %r1, %vpdf
+  %avg = call float @pbrt_spec_avg(<4 x float> %re)
+  %pos = fcmp ogt float %avg, 0.0
+  %finite = fcmp olt float %avg, f0x7F800000
+  %ok = and i1 %pos, %finite
+  br i1 %ok, label %choose, label %done
+choose:
+  br i1 %wave, label %wf, label %vol
+wf:
+  %w0 = fmul <4 x float> %beta, %vsa
+  %w1 = fmul <4 x float> %w0, %vtm
+  %wden = fmul float %pdf, %avg
+  br label %accumulate
+vol:
+  %v0 = fmul <4 x float> %beta, %vtm
+  %v1 = fdiv <4 x float> %v0, %vpdf
+  %v2 = fmul <4 x float> %v1, %vsa
+  br label %accumulate
+accumulate:
+  %weight = phi <4 x float> [ %w1, %wf ], [ %v2, %vol ]
+  %den = phi float [ %wden, %wf ], [ %avg, %vol ]
+  %vden = call <4 x float> @splat4(float %den)
+  %lit = fmul <4 x float> %weight, %le
+  %part = fdiv <4 x float> %lit, %vden
+  %old = load <4 x float>, ptr %io_L, align 16
+  %new = fadd <4 x float> %old, %part
+  store <4 x float> %new, ptr %io_L, align 16
+  br label %done
+done:
+  ret void
 }
 
-; Fused achromatic NanoVDB delta-tracking supporting BOTH non-emissive clouds and
-; emissive blackbody temperature volumes (dispatches non-emissive to the zero-overhead
-; @pbrt_medium_nvdb_delta_track_achrom kernel, and handles emissive temperature grids inline
-; with 4-wide @pbrt_blackbody_spec4).
-; Returns: -1 = not eligible (fallback), 0 = unscattered, 1 = scattered, 2 = absorbed/terminated.
-define dso_local i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %acc_t, ptr noalias captures(none) %rng, <4 x float> %lams, i32 %allow_emit, <4 x float> %beta, float %inv_ru_avg, ptr captures(none) %io_L, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_rl_scale, ptr writeonly captures(none) %out_g) nounwind {
+; -1 requests spectral fallback. Otherwise 0 means no scatter, 1 scatter
+; and 2 absorption or extinction. Wavefront prefetches the mode before
+; traversing any cells. VolPath passes -1 and draws it only at an event.
+define dso_local i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, float %first_mode, ptr noalias %acc_d, ptr noalias %acc_t, ptr noalias %rng, <4 x float> %lams, i32 %allow_emit, <4 x float> %beta, <4 x float> %ru, ptr %io_L, ptr %out_t, ptr %io_rl, ptr %out_g) nounwind {
 entry:
-  %t0_a = alloca float, align 4
-  %t1_a = alloca float, align 4
-
-  %f0 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
-  %is_nv = icmp eq i32 %kind, 4
-  %has_acc = icmp ne ptr %acc_d, null
-  %ok0 = and i1 %is_nv, %has_acc
-  br i1 %ok0, label %chk_baked, label %ret_fallback
-
-chk_baked:
-  %f14 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
-  %f20 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 20
-  %dgrid = load ptr, ptr %f14, align 8
-  %maj_grid = load ptr, ptr %f20, align 8
-  %has_mg = icmp ne ptr %maj_grid, null
-  %has_dg = icmp ne ptr %dgrid, null
-  %gok = and i1 %has_mg, %has_dg
-  br i1 %gok, label %chk_flags, label %ret_fallback
-
-chk_flags:
-  %bp = getelementptr inbounds float, ptr %maj_grid, i64 262144
-  %mag = load i64, ptr %bp, align 8
-  %bp1 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 1
-  %fl = load i64, ptr %bp1, align 8
-  %acc_gp = getelementptr inbounds %struct.PbrtNanoVDBAccessor, ptr %acc_d, i64 0, i32 0
-  %acc_g = load ptr, ptr %acc_gp, align 8
-  %mag_ok = icmp eq i64 %mag, 5567905677702612273
-  %fl_ach = and i64 %fl, 1
-  %ach_ok = icmp ne i64 %fl_ach, 0
-  %acc_ok = icmp eq ptr %acc_g, %dgrid
-  %ok_a = and i1 %mag_ok, %ach_ok
-  %ok_b = and i1 %ok_a, %acc_ok
-  br i1 %ok_b, label %chk_nonem, label %ret_fallback
-
-chk_nonem:
-  %fl_ne = and i64 %fl, 2
-  %is_ne = icmp ne i64 %fl_ne, 0
-  br i1 %is_ne, label %tail_nonem, label %chk_emit
-
-tail_nonem:
-  %rc_ne = call i32 @pbrt_medium_nvdb_delta_track_achrom(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, ptr %acc_d, ptr %rng, ptr %out_t, ptr %out_rl_scale, ptr %out_g)
-  ret i32 %rc_ne
-
-chk_emit:
-  %f15 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 15
-  %f7 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 7
-  %f9 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 9
-  %f10 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 10
-  %tgrid = load ptr, ptr %f15, align 8
-  %lscale = load float, ptr %f7, align 4
-  %toff = load float, ptr %f9, align 4
-  %tsc = load float, ptr %f10, align 4
-  %has_tg = icmp ne ptr %tgrid, null
-  %lsc_pos = fcmp ogt float %lscale, 0.0
-  %want_em = icmp ne i32 %allow_emit, 0
-  ; Non-temperature RGB emission (tgrid == null && lscale > 0 && allow_emit): fall back to generic
-  %no_tg = xor i1 %has_tg, true
-  %need_rgb_fb0 = and i1 %no_tg, %lsc_pos
-  %need_rgb_fb = and i1 %need_rgb_fb0, %want_em
-  br i1 %need_rgb_fb, label %ret_fallback, label %xform_ray
-
-ret_fallback:
+  %iter = alloca %struct.MajorantIter, align 16
+  %cache = alloca %struct.MedRayCache, align 16
+  %ready = call i1 @nvdb_can_track(ptr %med, ptr %acc_d)
+  br i1 %ready, label %init, label %fallback
+fallback:
   ret i32 -1
-
-xform_ray:
-  %f1 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 1
-  %mi = getelementptr inbounds %struct.Transform, ptr %f1, i64 0, i32 1
-  %f2 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 2
-  %bnd = load %struct.Bounds3f, ptr %f2, align 4
-  %ro_m = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi, %struct.Vec3f %ro)
-  %rd_m = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %rd_unit)
-  %hit = call i32 @bounds_intersect_t(%struct.Bounds3f %bnd, %struct.Vec3f %ro_m, %struct.Vec3f %rd_m, float %tmax, ptr %t0_a, ptr %t1_a)
-  %is_hit = icmp ne i32 %hit, 0
-  br i1 %is_hit, label %setup_regs, label %ret_unsc_1
-
-ret_unsc_1:
-  store float 1.0, ptr %out_rl_scale, align 4
-  ret i32 0
-
-setup_regs:
-  %t0 = load float, ptr %t0_a, align 4
-  %t1 = load float, ptr %t1_a, align 4
-  %gdp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 0
-  %gdsp = getelementptr inbounds %struct.PbrtNanoVDBGrid, ptr %dgrid, i64 0, i32 1
-  %data = load ptr, ptr %gdp, align 8
-  %dsz = load i64, ptr %gdsp, align 8
-
-  %bp8 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 8
-  %bp9 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 9
-  %bp10 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 10
-  %bp11 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 11
-  %bp12 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 12
-  %bp13 = getelementptr inbounds %struct.MedBaked, ptr %bp, i64 0, i32 13
-  %nv_par = load <4 x float>, ptr %bp8, align 16
-  %vinv_dg = load <4 x float>, ptr %bp9, align 16
-  %st_sc = extractelement <4 x float> %nv_par, i32 0
-  %p_abs_fac = extractelement <4 x float> %nv_par, i32 2
-  %inv_dgx = extractelement <4 x float> %vinv_dg, i32 0
-  %inv_dgy = extractelement <4 x float> %vinv_dg, i32 1
-  %inv_dgz = extractelement <4 x float> %vinv_dg, i32 2
-
-  %pabs_pos = fcmp ogt float %p_abs_fac, 0.0
-  %iru_pos = fcmp ogt float %inv_ru_avg, 0.0
-  %iru_abs = call float @llvm.fabs.f32(float %inv_ru_avg)
-  %iru_fin = fcmp olt float %iru_abs, f0x7F800000
-  %em0 = and i1 %want_em, %has_tg
-  %em1 = and i1 %lsc_pos, %pabs_pos
-  %em2 = and i1 %iru_pos, %iru_fin
-  %em01 = and i1 %em0, %em1
-  %emit_on = and i1 %em01, %em2
-  %emit_base = fmul float %lscale, %inv_ru_avg
-  %use_at = icmp ne ptr %acc_t, null
-  %L_init = load <4 x float>, ptr %io_L, align 16
-
-  %bp0 = extractvalue %struct.Bounds3f %bnd, 0
-  %b0x = extractvalue %struct.Vec3f %bp0, 0
-  %b0y = extractvalue %struct.Vec3f %bp0, 1
-  %b0z = extractvalue %struct.Vec3f %bp0, 2
-
-  %ox_m = extractvalue %struct.Vec3f %ro_m, 0
-  %oy_m = extractvalue %struct.Vec3f %ro_m, 1
-  %oz_m = extractvalue %struct.Vec3f %ro_m, 2
-  %dx_m = extractvalue %struct.Vec3f %rd_m, 0
-  %dy_m = extractvalue %struct.Vec3f %rd_m, 1
-  %dz_m = extractvalue %struct.Vec3f %rd_m, 2
-
-  %off0 = fsub float %ox_m, %b0x
-  %off1 = fsub float %oy_m, %b0y
-  %off2 = fsub float %oz_m, %b0z
-  %go0 = fmul float %off0, %inv_dgx
-  %go1 = fmul float %off1, %inv_dgy
-  %go2 = fmul float %off2, %inv_dgz
-  %gd0_r = fmul float %dx_m, %inv_dgx
-  %gd1_r = fmul float %dy_m, %inv_dgy
-  %gd2_r = fmul float %dz_m, %inv_dgz
-  %gstep0 = fmul float %t0, %gd0_r
-  %gi0 = fadd float %go0, %gstep0
-  %gstep1 = fmul float %t0, %gd1_r
-  %gi1 = fadd float %go1, %gstep1
-  %gstep2 = fmul float %t0, %gd2_r
-  %gi2 = fadd float %go2, %gstep2
-
-  %z0 = fcmp ueq float %gd0_r, 0.0
-  %z1 = fcmp ueq float %gd1_r, 0.0
-  %z2 = fcmp ueq float %gd2_r, 0.0
-  %gd0 = select i1 %z0, float 0.0, float %gd0_r
-  %gd1 = select i1 %z1, float 0.0, float %gd1_r
-  %gd2 = select i1 %z2, float 0.0, float %gd2_r
-  %gds0 = select i1 %z0, float 1.0, float %gd0
-  %gds1 = select i1 %z1, float 1.0, float %gd1
-  %gds2 = select i1 %z2, float 1.0, float %gd2
-  %vgd0 = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float %gds0, i32 0
-  %vgd1 = insertelement <4 x float> %vgd0, float %gds1, i32 1
-  %vgd = insertelement <4 x float> %vgd1, float %gds2, i32 2
-  %vinv_gd = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %vgd
-  %inv_gd0 = extractelement <4 x float> %vinv_gd, i32 0
-  %inv_gd1 = extractelement <4 x float> %vinv_gd, i32 1
-  %inv_gd2 = extractelement <4 x float> %vinv_gd, i32 2
-
-  %gv0 = fmul float %gi0, 64.0
-  %gv1 = fmul float %gi1, 64.0
-  %gv2 = fmul float %gi2, 64.0
-  %gfl0 = call float @llvm.floor.f32(float %gv0)
-  %gfl1 = call float @llvm.floor.f32(float %gv1)
-  %gfl2 = call float @llvm.floor.f32(float %gv2)
-  %vx_0 = call i32 @safe_fptosi_range(float %gfl0, float 0.0, float 63.0, float 0.0)
-  %vy_0 = call i32 @safe_fptosi_range(float %gfl1, float 0.0, float 63.0, float 0.0)
-  %vz_0 = call i32 @safe_fptosi_range(float %gfl2, float 0.0, float 63.0, float 0.0)
-
-  %aig0 = call float @llvm.fabs.f32(float %inv_gd0)
-  %aig1 = call float @llvm.fabs.f32(float %inv_gd1)
-  %aig2 = call float @llvm.fabs.f32(float %inv_gd2)
-  %dt0_r = fmul float %aig0, 0.015625
-  %dt1_r = fmul float %aig1, 0.015625
-  %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
-  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
-  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
-  %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
-  %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
-  %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
-
-  %pd0 = fcmp oge float %gd0, 0.0
-  %pd1 = fcmp oge float %gd1, 0.0
-  %pd2 = fcmp oge float %gd2, 0.0
-  %vxp1 = add i32 %vx_0, 1
-  %vyp1 = add i32 %vy_0, 1
-  %vzp1 = add i32 %vz_0, 1
-  %nv0 = select i1 %pd0, i32 %vxp1, i32 %vx_0
-  %nv1 = select i1 %pd1, i32 %vyp1, i32 %vy_0
-  %nv2 = select i1 %pd2, i32 %vzp1, i32 %vz_0
-  %nvf0 = sitofp i32 %nv0 to float
-  %nvf1 = sitofp i32 %nv1 to float
-  %nvf2 = sitofp i32 %nv2 to float
-  %nvp0 = fmul float %nvf0, 0.015625
-  %nvp1 = fmul float %nvf1, 0.015625
-  %nvp2 = fmul float %nvf2, 0.015625
-  %dnv0 = fsub float %nvp0, %gi0
-  %dnv1 = fsub float %nvp1, %gi1
-  %dnv2 = fsub float %nvp2, %gi2
-  %tc0_nz.mul = fmul float %dnv0, %inv_gd0
-  %tc0_nz = fadd float %t0, %tc0_nz.mul
-  %tc1_nz.mul = fmul float %dnv1, %inv_gd1
-  %tc1_nz = fadd float %t0, %tc1_nz.mul
-  %tc2_nz.mul = fmul float %dnv2, %inv_gd2
-  %tc2_nz = fadd float %t0, %tc2_nz.mul
-  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
-  %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
-  %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
-  %vnt0_2 = insertelement <4 x float> %vnt0_1, float %nt2_0, i32 2
-  %v_nt_0 = insertelement <4 x float> %vnt0_2, float %t1, i32 3
-
-  %st0 = select i1 %pd0, i32 1, i32 -1
-  %st1 = select i1 %pd1, i32 1, i32 -1
-  %st2 = select i1 %pd2, i32 1, i32 -1
-  %lm0 = select i1 %pd0, i32 64, i32 -1
-  %lm1 = select i1 %pd1, i32 64, i32 -1
-  %lm2 = select i1 %pd2, i32 64, i32 -1
-
-  %nc0 = load <4 x float>, ptr %bp10, align 16
-  %nc1 = load <4 x float>, ptr %bp11, align 16
-  %nc2 = load <4 x float>, ptr %bp12, align 16
-  %nb = load <4 x float>, ptr %bp13, align 16
-  %vox = call <4 x float> @splat4(float %ox_m)
-  %voy = call <4 x float> @splat4(float %oy_m)
-  %voz = call <4 x float> @splat4(float %oz_m)
-  %iro_a.mul = fmul <4 x float> %voz, %nc2
-  %iro_a = fadd <4 x float> %nb, %iro_a.mul
-  %iro_b.mul = fmul <4 x float> %voy, %nc1
-  %iro_b = fadd <4 x float> %iro_a, %iro_b.mul
-  %v_iro.mul = fmul <4 x float> %vox, %nc0
-  %v_iro = fadd <4 x float> %iro_b, %v_iro.mul
-  %vdx = call <4 x float> @splat4(float %dx_m)
-  %vdy = call <4 x float> @splat4(float %dy_m)
-  %vdz = call <4 x float> @splat4(float %dz_m)
-  %ird_a = fmul <4 x float> %vdz, %nc2
-  %ird_b.mul = fmul <4 x float> %vdy, %nc1
-  %ird_b = fadd <4 x float> %ird_a, %ird_b.mul
-  %v_ird.mul = fmul <4 x float> %vdx, %nc0
-  %v_ird = fadd <4 x float> %ird_b, %v_ird.mul
-
-  %rng_sp = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 0
-  %rng_ip = getelementptr inbounds %struct.LmlRng, ptr %rng, i64 0, i32 1
-  %rng_st0 = load i64, ptr %rng_sp, align 8
-  %rng_inc = load i64, ptr %rng_ip, align 8
-  br label %dda_loop
-
-dda_loop:
-  %cur_tmin = phi float [ %t0, %setup_regs ], [ %tmin_n, %dda_skip_cont ], [ %tmin_n, %in_exit_cont ]
-  %vx = phi i32 [ %vx_0, %setup_regs ], [ %vx_n, %dda_skip_cont ], [ %vx_n, %in_exit_cont ]
-  %vy = phi i32 [ %vy_0, %setup_regs ], [ %vy_n, %dda_skip_cont ], [ %vy_n, %in_exit_cont ]
-  %vz = phi i32 [ %vz_0, %setup_regs ], [ %vz_n, %dda_skip_cont ], [ %vz_n, %in_exit_cont ]
-  %v_nt = phi <4 x float> [ %v_nt_0, %setup_regs ], [ %v_nt_n, %dda_skip_cont ], [ %v_nt_n, %in_exit_cont ]
-  %rl_s = phi float [ 1.0, %setup_regs ], [ %rl_s, %dda_skip_cont ], [ %rl_in, %in_exit_cont ]
-  %u_s = phi float [ %u_init, %setup_regs ], [ %u_s, %dda_skip_cont ], [ %u_next, %in_exit_cont ]
-  %rng_s = phi i64 [ %rng_st0, %setup_regs ], [ %rng_s, %dda_skip_cont ], [ %rng_in_1, %in_exit_cont ]
-  %L_s = phi <4 x float> [ %L_init, %setup_regs ], [ %L_s, %dda_skip_cont ], [ %L_in, %in_exit_cont ]
-
-  %t1_l = extractelement <4 x float> %v_nt, i32 3
-  %vx_oob = icmp uge i32 %vx, 64
-  %vy_oob = icmp uge i32 %vy, 64
-  %vz_oob = icmp uge i32 %vz, 64
-  %t_done = fcmp uge float %cur_tmin, %t1_l
-  %vo0 = or i1 %vx_oob, %vy_oob
-  %vo1 = or i1 %vz_oob, %t_done
-  %vo_oob = or i1 %vo0, %vo1
-  br i1 %vo_oob, label %done_unsc, label %dda_step
-
-dda_step:
-  %nt0 = extractelement <4 x float> %v_nt, i32 0
-  %nt1 = extractelement <4 x float> %v_nt, i32 1
-  %nt2 = extractelement <4 x float> %v_nt, i32 2
-  %c01 = fcmp olt float %nt0, %nt1
-  %c02 = fcmp olt float %nt0, %nt2
-  %c12 = fcmp olt float %nt1, %nt2
-  %is_ax0 = and i1 %c01, %c02
-  %not_c01 = xor i1 %c01, true
-  %is_ax1 = and i1 %not_c01, %c12
-  %is_ax01 = or i1 %is_ax0, %is_ax1
-  %is_ax2 = xor i1 %is_ax01, true
-
-  %nt_12 = select i1 %is_ax1, float %nt1, float %nt2
-  %nt_sel = select i1 %is_ax0, float %nt0, float %nt_12
-  %texit = call float @llvm.minnum.f32(float %t1_l, float %nt_sel)
-
-  %gidx0 = shl nuw nsw i32 %vz, 12
-  %gidx1 = shl nuw nsw i32 %vy, 6
-  %gidx2 = or i32 %gidx0, %gidx1
-  %gidx = or i32 %gidx2, %vx
-  %g64 = zext nneg i32 %gidx to i64
-  %gp = getelementptr inbounds float, ptr %maj_grid, i64 %g64
-  %maj_d = load float, ptr %gp, align 4
-
-  %vx_p = add nsw i32 %vx, %st0
-  %vy_p = add nsw i32 %vy, %st1
-  %vz_p = add nsw i32 %vz, %st2
-  %vx_n = select i1 %is_ax0, i32 %vx_p, i32 %vx
-  %vy_n = select i1 %is_ax1, i32 %vy_p, i32 %vy
-  %vz_n = select i1 %is_ax2, i32 %vz_p, i32 %vz
-
-  %v_nt_p = fadd <4 x float> %v_nt, %v_dt
-  %vm0 = insertelement <4 x i1> zeroinitializer, i1 %is_ax0, i32 0
-  %vm1 = insertelement <4 x i1> %vm0, i1 %is_ax1, i32 1
-  %vmask = insertelement <4 x i1> %vm1, i1 %is_ax2, i32 2
-  %v_nt_n = select <4 x i1> %vmask, <4 x float> %v_nt_p, <4 x float> %v_nt
-
-  %hl0 = icmp eq i32 %vx_p, %lm0
-  %hl1 = icmp eq i32 %vy_p, %lm1
-  %hl2 = icmp eq i32 %vz_p, %lm2
-  %hm0 = and i1 %is_ax0, %hl0
-  %hm1 = and i1 %is_ax1, %hl1
-  %hm2 = and i1 %is_ax2, %hl2
-  %hm01 = or i1 %hm0, %hm1
-  %hit_lim = or i1 %hm01, %hm2
-
-  %past = fcmp uge float %nt_sel, %t1_l
-  %stop = or i1 %past, %hit_lim
-  %tmin_n = select i1 %stop, float %t1_l, float %texit
-
-  %sigma_maj = fmul float %st_sc, %maj_d
-  %has_maj = fcmp ogt float %sigma_maj, 0.0
-  %has_len = fcmp olt float %cur_tmin, %texit
-  %run_vox = and i1 %has_maj, %has_len
-  br i1 %run_vox, label %vox_prep, label %dda_skip
-
-dda_skip:
-  br i1 %stop, label %done_unsc, label %dda_skip_cont
-
-dda_skip_cont:
-  br label %dda_loop
-
-vox_prep:
-  %inv_maj_d = fdiv float 1.0, %maj_d
-  br label %in_loop
-
-in_loop:
-  %t_cur = phi float [ %cur_tmin, %vox_prep ], [ %t_next, %step_cont ]
-  %rl_in = phi float [ %rl_s, %vox_prep ], [ %rl_next, %step_cont ]
-  %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
-  %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_in_2, %step_cont ]
-  %L_in = phi <4 x float> [ %L_s, %vox_prep ], [ %L_next, %step_cont ]
-
-  %dt_step = call float @pbrt_sample_exponential(float %u_in, float %sigma_maj)
-  %t_next = fadd float %t_cur, %dt_step
-  %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
-  %u_next = extractvalue { float, i64 } %rng1_p, 0
-  %rng_in_1 = extractvalue { float, i64 } %rng1_p, 1
-  %in_seg = fcmp olt float %t_next, %texit
-  br i1 %in_seg, label %sample_d, label %in_exit
-
-in_exit:
-  br i1 %stop, label %done_unsc_in, label %in_exit_cont
-
-in_exit_cont:
-  br label %dda_loop
-
-sample_d:
-  %vt = call <4 x float> @splat4(float %t_next)
-  %vpos.mul = fmul <4 x float> %vt, %v_ird
-  %vpos = fadd <4 x float> %v_iro, %vpos.mul
-  %d = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
-  %rng2_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in_1, i64 %rng_inc)
-  %u_ev = extractvalue { float, i64 } %rng2_p, 0
-  %rng_in_2 = extractvalue { float, i64 } %rng2_p, 1
-  %d_pos = fcmp ogt float %d, 0.0
-  br i1 %d_pos, label %chk_em_step, label %step_cont
-
-chk_em_step:
-  br i1 %emit_on, label %eval_temp, label %eval_ev
-
-eval_temp:
-  %pmx.mul = fmul float %t_next, %dx_m
-  %pmx = fadd float %ox_m, %pmx.mul
-  %pmy.mul = fmul float %t_next, %dy_m
-  %pmy = fadd float %oy_m, %pmy.mul
-  %pmz.mul = fmul float %t_next, %dz_m
-  %pmz = fadd float %oz_m, %pmz.mul
-  %pm0 = insertvalue %struct.Vec3f poison, float %pmx, 0
-  %pm1 = insertvalue %struct.Vec3f %pm0, float %pmy, 1
-  %pm = insertvalue %struct.Vec3f %pm1, float %pmz, 2
-  br i1 %use_at, label %temp_cached, label %temp_cold
-
-temp_cached:
-  %idx_t = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %tgrid, %struct.Vec3f %pm)
-  %t_raw_c = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_t, %struct.Vec3f %idx_t)
-  br label %temp_eval
-
-temp_cold:
-  %t_raw_u = call float @pbrt_nanovdb_sample_trilinear_world(ptr %tgrid, %struct.Vec3f %pm)
-  br label %temp_eval
-
-temp_eval:
-  %t_raw = phi float [ %t_raw_c, %temp_cached ], [ %t_raw_u, %temp_cold ]
-  %t_adj0 = fsub float %t_raw, %toff
-  %t_adj = fmul float %t_adj0, %tsc
-  %is_hot = fcmp ogt float %t_adj, 100.0
-  br i1 %is_hot, label %temp_bb, label %eval_ev
-
-temp_bb:
-  %bb = call <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %t_adj)
-  %d_norm = fmul float %d, %inv_maj_d
-  %p_abs_em = fmul float %p_abs_fac, %d_norm
-  %w_em = fmul float %p_abs_em, %emit_base
-  %vw_em = call <4 x float> @splat4(float %w_em)
-  %em_b = fmul <4 x float> %beta, %bb
-  %em_add = fmul <4 x float> %em_b, %vw_em
-  %L_em = fadd <4 x float> %L_in, %em_add
-  br label %eval_ev
-
-eval_ev:
-  %L_ev = phi <4 x float> [ %L_in, %chk_em_step ], [ %L_in, %temp_eval ], [ %L_em, %temp_bb ]
-  %sn_d = fsub float %maj_d, %d
-  %can_null = fcmp ogt float %sn_d, 0.0
-  %scale_d = select i1 %can_null, float %maj_d, float %d
-  %u_sc_d = fmul float %u_ev, %scale_d
-  %ge_d = fcmp oge float %u_sc_d, %d
-  %is_null = and i1 %can_null, %ge_d
-  br i1 %is_null, label %upd_null, label %chk_abs
-
-chk_abs:
-  %abs_thr = fmul float %p_abs_fac, %d
-  %is_abs = fcmp olt float %u_sc_d, %abs_thr
-  %not_abs = xor i1 %is_abs, true
-  %has_sca = fcmp olt float %p_abs_fac, 1.0
-  %do_sca = and i1 %not_abs, %has_sca
-  br i1 %do_sca, label %ret_sca, label %ret_abs
-
-upd_null:
-  %rl_fac = fdiv float %maj_d, %sn_d
-  %rl_nz = fmul float %rl_in, %rl_fac
-  %rl_abs = call float @llvm.fabs.f32(float %rl_nz)
-  %rl_fin = fcmp olt float %rl_abs, f0x7F800000
-  br i1 %rl_fin, label %step_cont, label %ret_abs
-
-step_cont:
-  %rl_next = phi float [ %rl_in, %sample_d ], [ %rl_nz, %upd_null ]
-  %L_next = phi <4 x float> [ %L_in, %sample_d ], [ %L_ev, %upd_null ]
-  br label %in_loop
-
-ret_sca:
-  store <4 x float> %L_ev, ptr %io_L, align 16
-  store i64 %rng_in_2, ptr %rng_sp, align 8
-  %f8 = getelementptr inbounds %struct.PbrtMedium, ptr %med, i64 0, i32 8
-  %g = load float, ptr %f8, align 4
-  store float %t_next, ptr %out_t, align 4
-  store float %rl_in, ptr %out_rl_scale, align 4
+init:
+  %wf = fcmp oge float %first_mode, 0.0
+  %start = insertvalue %struct.NvdbStep zeroinitializer, float %u_init, 3
+  %beta_black = call i32 @pbrt_spec_is_black(<4 x float> %beta)
+  %beta_zero = icmp ne i32 %beta_black, 0
+  %ru_black = call i32 @pbrt_spec_is_black(<4 x float> %ru)
+  %ru_zero = icmp ne i32 %ru_black, 0
+  call void @pbrt_medium_iter_init_cached(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, <4 x float> %lams, ptr %iter, ptr %cache, i32 %allow_emit)
+  br label %step
+step:
+  %cur = phi %struct.NvdbStep [ %start, %init ], [ %ev, %resume ]
+  %mode_u = phi float [ %first_mode, %init ], [ %next_mode, %resume ]
+  %ev = call %struct.NvdbStep @nvdb_next(ptr %iter, ptr %rng, %struct.NvdbStep %cur)
+  %t = extractvalue %struct.NvdbStep %ev, 0
+  %maj = extractvalue %struct.NvdbStep %ev, 2
+  %tm = extractvalue %struct.NvdbStep %ev, 4
+  %end = fcmp oeq float %maj, 0.0
+  br i1 %end, label %finish, label %check
+check:
+  br i1 %beta_zero, label %dead, label %sample
+sample:
+  %mp = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t, <4 x float> %lams, ptr %acc_d, ptr %acc_t, ptr %cache)
+  %sa4 = extractvalue %struct.MediumProps %mp, 0
+  %ss4 = extractvalue %struct.MediumProps %mp, 1
+  %sa = extractelement <4 x float> %sa4, i32 0
+  %ss = extractelement <4 x float> %ss4, i32 0
+  %le = extractvalue %struct.MediumProps %mp, 2
+  call void @nvdb_add_emission(i1 %wf, <4 x float> %beta, <4 x float> %ru, float %sa, float %maj, float %tm, <4 x float> %le, ptr %io_L)
+  br i1 %wf, label %pick, label %draw
+draw:
+  %vol_u = call float @pbrt_rng_uniform_f32(ptr %rng)
+  br label %pick
+pick:
+  %u = phi float [ %mode_u, %sample ], [ %vol_u, %draw ]
+  %mode = call i32 @pbrt_medium_event_mode(float %sa, float %ss, float %maj, float %u)
+  switch i32 %mode, label %dead [
+    i32 1, label %scatter
+    i32 2, label %null_event
+  ]
+scatter:
+  %pdf_s = fmul float %tm, %ss
+  %invalid = fcmp ule float %pdf_s, 0.0
+  %blocked = or i1 %invalid, %ru_zero
+  br i1 %blocked, label %dead, label %save
+save:
+  %g = extractvalue %struct.MediumProps %mp, 3
+  store float %t, ptr %out_t, align 4
   store float %g, ptr %out_g, align 4
   ret i32 1
-
-ret_abs:
-  store <4 x float> %L_ev, ptr %io_L, align 16
-  store i64 %rng_in_2, ptr %rng_sp, align 8
+null_event:
+  %sn = call float @nvdb_null_density(float %maj, float %sa, float %ss)
+  %pdf_n = fmul float %tm, %sn
+  %positive = fcmp ogt float %pdf_n, 0.0
+  br i1 %positive, label %update, label %dead
+update:
+  %pdf = fmul float %tm, %maj
+  %ratio = fdiv float %pdf, %pdf_n
+  %scale = call <4 x float> @splat4(float %ratio)
+  %rl = load <4 x float>, ptr %io_rl, align 16
+  %rl_next = fmul <4 x float> %rl, %scale
+  store <4 x float> %rl_next, ptr %io_rl, align 16
+  br i1 %wf, label %prefetch, label %resume
+prefetch:
+  %wf_u = call float @pbrt_rng_uniform_f32(ptr %rng)
+  br label %resume
+resume:
+  %next_mode = phi float [ %wf_u, %prefetch ], [ -1.0, %update ]
+  br i1 %ru_zero, label %dead, label %step
+finish:
+  %extinct = fcmp oeq float %tm, 0.0
+  %rc = select i1 %extinct, i32 2, i32 0
+  ret i32 %rc
+dead:
   ret i32 2
-
-done_unsc_in:
-  store <4 x float> %L_in, ptr %io_L, align 16
-  store i64 %rng_in_1, ptr %rng_sp, align 8
-  store float %rl_in, ptr %out_rl_scale, align 4
-  ret i32 0
-
-done_unsc:
-  store <4 x float> %L_s, ptr %io_L, align 16
-  store i64 %rng_s, ptr %rng_sp, align 8
-  store float %rl_s, ptr %out_rl_scale, align 4
-  ret i32 0
 }

@@ -77,8 +77,11 @@ pub fn orthonormal_basis_from_unit_vector(v1: rec.Vec3f, out_v2: usize, out_v3: 
 }
 
 pub fn angle_between_unit_vectors_rad(v1: rec.Vec3f, v2: rec.Vec3f) -> f32 {
-    let r: f32 = ffi.lml_angle_between_unit_vectors_rad_f32(v1, v2)
-    return r
+    let obtuse = vec3_dot(v1, v2) < 0.0 as f32
+    let chord = if obtuse { vec3_add(v1, v2) } else { vec3_sub(v2, v1) }
+    let half = ffi.lml_safe_asinf(vec3_len(chord) * 0.5 as f32)
+    let angle = half + half
+    return if obtuse { 3.141592653589793 as f32 - angle } else { angle }
 }
 
 pub fn frame_from_unit_z(z: rec.Vec3f) -> rec.Frame {

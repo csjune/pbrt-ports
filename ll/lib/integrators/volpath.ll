@@ -126,6 +126,9 @@
 ; Outlined BSSRDF step result: 0:L_out, 1:beta_sw, 2:ru_sss, 3:rl_sw, 4:sw_wi, 5:ok
 %struct.VolpathSssOut = type { <4 x float>, <4 x float>, <4 x float>, <4 x float>, %struct.Vec3f, i32 }
 
+declare i1 @pbrt_force_diffuse_enabled(ptr) nounwind memory(argmem: read)
+declare void @pbrt_prepare_diffuse(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, ptr) nounwind
+
 declare float @llvm.sqrt.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
@@ -204,12 +207,11 @@ declare %struct.MediumProps @pbrt_medium_sample_point_cached(ptr, %struct.Vec3f,
 declare <4 x float> @pbrt_medium_sample_sigma_t_cached(ptr, %struct.Vec3f, <4 x float>, ptr)
 declare void @pbrt_medium_iter_init(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr)
 declare void @pbrt_medium_iter_init_cached(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, i32)
-declare <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr)
 declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, ptr)
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
-declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, float, float, float, ptr, ptr, ptr)
-declare i32 @pbrt_medium_nvdb_delta_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, ptr, ptr)
-declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, float, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_medium_nvdb_ratio_track(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, <4 x float>, <4 x float>, <4 x float>, ptr, ptr)
+declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32)
@@ -415,9 +417,8 @@ entry:
   %ltmax_a = alloca float, align 4
   %light_n = alloca %struct.Vec3f, align 4
   %light_err = alloca %struct.Vec3f, align 4
-  %rt_tr_a = alloca float, align 4
-  %rt_rl_a = alloca float, align 4
-  %rt_ru_a = alloca float, align 4
+  %rt_tr_a = alloca <4 x float>, align 16
+  %rt_ru_a = alloca <4 x float>, align 16
   %s_si = alloca %struct.SurfaceInteraction, align 16
   %iter = alloca %struct.MajorantIter, align 16
   %mcache = alloca %struct.MedRayCache, align 16
@@ -479,7 +480,11 @@ ctx_material:
   %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %mi
   %material_kind = load i32, ptr %mat, align 4
   %sw = icmp eq i32 %bsdf_mode, 2
-  %ctx_kind = select i1 %sw, i32 0, i32 %material_kind
+  ; The prepared BSDF carries the sampled diffuse albedo. Keep scene
+  ; materials intact for interface checks on the subsequent shadow ray.
+  %forced = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  %is_diffuse = or i1 %sw, %forced
+  %ctx_kind = select i1 %is_diffuse, i32 0, i32 %material_kind
   %ctx_surface = call %struct.Vec3f @pbrt_direct_light_origin(ptr %si_ptr, ptr %prep_bsdf, i32 %ctx_kind)
   br label %pick_light
 ctx_med:
@@ -699,29 +704,18 @@ rt_accs_ready:
   br i1 %rt_tmax_pos, label %rt_try_achrom, label %rt_gen_init
 
 rt_try_achrom:
-  %rt_rl_avg = call float @pbrt_spec_avg(<4 x float> %rl_t)
-  %rt_ru_avg = call float @pbrt_spec_avg(<4 x float> %ru_t)
-  %rt_rl_n = fdiv float %rt_rl_avg, %rt_tmax0
-  %rt_ru_n = fdiv float %rt_ru_avg, %rt_tmax0
-  %rt_ach = call i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %seg_tmax_n, ptr %tile_acc_d, ptr %rng, float 1.0, float %rt_rl_n, float %rt_ru_n, ptr %rt_tr_a, ptr %rt_rl_a, ptr %rt_ru_a)
+  %rt_ach = call i32 @pbrt_medium_nvdb_ratio_track(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %seg_tmax_n, ptr %tile_acc_d, ptr %rng, <4 x float> %T_ray, <4 x float> %rl_t, <4 x float> %ru_t, ptr %rt_tr_a, ptr %rt_ru_a)
   %rt_ach_ok = icmp ne i32 %rt_ach, 0
   br i1 %rt_ach_ok, label %rt_achrom_done, label %rt_gen_init
 
 rt_achrom_done:
-  %rt_sc_tr = load float, ptr %rt_tr_a, align 4
-  %rt_tr_pos = fcmp ogt float %rt_sc_tr, 0.0
+  %Tr_ach = load <4 x float>, ptr %rt_tr_a, align 16
+  %rt_black = call i32 @pbrt_spec_is_black(<4 x float> %Tr_ach)
+  %rt_tr_pos = icmp eq i32 %rt_black, 0
   br i1 %rt_tr_pos, label %rt_achrom_scale, label %ret0
 
 rt_achrom_scale:
-  %rt_vtr = call <4 x float> @splat4(float %rt_sc_tr)
-  %Tr_ach = fmul <4 x float> %T_ray, %rt_vtr
-  %rt_ru_raw = load float, ptr %rt_ru_a, align 4
-  %rt_has_ru = fcmp ogt float %rt_ru_n, 0.0
-  %rt_ru_den = select i1 %rt_has_ru, float %rt_ru_n, float 1.0
-  %rt_sc_ru0 = fdiv float %rt_ru_raw, %rt_ru_den
-  %rt_sc_ru = select i1 %rt_has_ru, float %rt_sc_ru0, float 0.0
-  %rt_vru = call <4 x float> @splat4(float %rt_sc_ru)
-  %ru_ach = fmul <4 x float> %ru_t, %rt_vru
+  %ru_ach = load <4 x float>, ptr %rt_ru_a, align 16
   br label %tr_after_med
 
 rt_gen_init:
@@ -773,8 +767,11 @@ rt_in_loop:
   br i1 %in_seg, label %rt_sample, label %rt_seg_end_chr
 
 rt_sample:
-  %st_r = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %t_next, <4 x float> %lams, ptr %tile_acc_d, ptr %mcache)
-  %sn_r0 = fsub <4 x float> %seg_maj, %st_r
+  %rt_mp = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %t_next, <4 x float> %lams, ptr %tile_acc_d, ptr %tile_acc_t, ptr %mcache)
+  %rt_sa = extractvalue %struct.MediumProps %rt_mp, 0
+  %rt_ss = extractvalue %struct.MediumProps %rt_mp, 1
+  %rt_rest = fsub <4 x float> %seg_maj, %rt_sa
+  %sn_r0 = fsub <4 x float> %rt_rest, %rt_ss
   %sn_r = call <4 x float> @pbrt_spec_clamp_zero(<4 x float> %sn_r0)
   %dt_a = fsub float %t_next, %t_cur
   %ea = call <4 x float> @safe_exp_neg_dt(<4 x float> %seg_maj, float %dt_a)
@@ -1048,6 +1045,8 @@ ret_fail_sss:
 
 define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible) nounwind {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
+  %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %ray_diff = alloca %struct.PbrtRayDiff, align 4
   %si = alloca %struct.SurfaceInteraction, align 16
   %prep_bsdf = alloca %struct.PbrtPreparedBSDF, align 16
@@ -1057,7 +1056,7 @@ entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %wi_ph_a = alloca %struct.Vec3f, align 4
   %dt_t_a = alloca float, align 4
-  %dt_rl_a = alloca float, align 4
+  %dt_rl_a = alloca <4 x float>, align 16
   %dt_g_a = alloca float, align 4
   %dt_L_a = alloca <4 x float>, align 16
 
@@ -1176,12 +1175,8 @@ m_accs_ready:
   store <4 x float> %L, ptr %dt_L_a, align 16
   %dt_allow_b = icmp slt i32 %depth, %max_depth
   %dt_allow = zext i1 %dt_allow_b to i32
-  %dt_ru_avg = call float @pbrt_spec_avg(<4 x float> %r_u)
-  %dt_ru_pos = fcmp ogt float %dt_ru_avg, 0.0
-  %dt_ru_den = select i1 %dt_ru_pos, float %dt_ru_avg, float 1.0
-  %dt_iru0 = fdiv float 1.0, %dt_ru_den
-  %dt_iru = select i1 %dt_ru_pos, float %dt_iru0, float 0.0
-  %dt_rc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med_p, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, float %u_maj0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %rng, <4 x float> %lams, i32 %dt_allow, <4 x float> %beta, float %dt_iru, ptr %dt_L_a, ptr %dt_t_a, ptr %dt_rl_a, ptr %dt_g_a)
+  store <4 x float> %r_l, ptr %dt_rl_a, align 16
+  %dt_rc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med_p, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, float %u_maj0, float -1.0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %rng, <4 x float> %lams, i32 %dt_allow, <4 x float> %beta, <4 x float> %r_u, ptr %dt_L_a, ptr %dt_t_a, ptr %dt_rl_a, ptr %dt_g_a)
   %dt_ok = icmp sge i32 %dt_rc, 0
   br i1 %dt_ok, label %m_dt_handled, label %m_gen_init
 
@@ -1213,9 +1208,7 @@ m_dt_sca_go:
   br label %m_sca_nee
 
 m_dt_unsc:
-  %dt_rl_sc = load float, ptr %dt_rl_a, align 4
-  %dt_vrl = call <4 x float> @splat4(float %dt_rl_sc)
-  %rl_dt = fmul <4 x float> %r_l, %dt_vrl
+  %rl_dt = load <4 x float>, ptr %dt_rl_a, align 16
   %dt_ub_blk = call i32 @pbrt_spec_is_black(<4 x float> %beta)
   %dt_uru_blk = call i32 @pbrt_spec_is_black(<4 x float> %r_u)
   %dt_udead0 = or i32 %dt_ub_blk, %dt_uru_blk
@@ -1323,25 +1316,16 @@ m_pick_ev:
   %L_em = phi <4 x float> [ %L_in, %m_event_exp ], [ %L_in, %m_em_gen ], [ %L_in, %m_em_calc ], [ %L_em_v, %m_em_store ]
   %sa0 = extractelement <4 x float> %sa_m, i32 0
   %ss0 = extractelement <4 x float> %ss_m, i32 0
-  %p_abs = fdiv float %sa0, %mm0
-  %p_sca = fdiv float %ss0, %mm0
-  %p_as = fadd float %p_abs, %p_sca
-  %p_nonabs = fsub float 1.0, %p_abs
-  %p_nul0 = fsub float %p_nonabs, %p_sca
-  %p_nul_pos = fcmp ogt float %p_nul0, 0.0
-  %p_nul = select i1 %p_nul_pos, float %p_nul0, float 0.0
-  %p_tot = fadd float %p_as, %p_nul
   %um_ev = call float @pbrt_rng_uniform_f32(ptr %rng)
-  %um_sc = fmul float %um_ev, %p_tot
-
-  %is_abs = fcmp olt float %um_sc, %p_abs
+  %event = call i32 @pbrt_medium_event_mode(float %sa0, float %ss0, float %mm0, float %um_ev)
+  %is_abs = icmp eq i32 %event, 0
   br i1 %is_abs, label %ret_L_em, label %m_chk_sca
 
 ret_L_em:
   ret <4 x float> %L_em
 
 m_chk_sca:
-  %is_sca = fcmp olt float %um_sc, %p_as
+  %is_sca = icmp eq i32 %event, 1
   br i1 %is_sca, label %m_do_sca, label %m_do_null
 
 m_do_sca:
@@ -1390,8 +1374,8 @@ med_scatter_next:
   br label %bounce_loop
 
 m_do_null:
-  %st_n = fadd <4 x float> %sa_m, %ss_m
-  %sn_m0 = fsub <4 x float> %ms_maj, %st_n
+  %st_n = fsub <4 x float> %ms_maj, %sa_m
+  %sn_m0 = fsub <4 x float> %st_n, %ss_m
   %sn_m = call <4 x float> @pbrt_spec_clamp_zero(<4 x float> %sn_m0)
   %tm_n0 = extractelement <4 x float> %Tm_ev, i32 0
   %sn0 = extractelement <4 x float> %sn_m, i32 0
@@ -1713,6 +1697,15 @@ do_bump:
   call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs)
   br label %after_bump
 after_bump:
+  br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
+replace_bsdf:
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, ptr %samp)
+  br label %use_bsdf
+use_bsdf:
+  %active_mats = phi ptr [ %mats, %after_bump ], [ %replacement, %replace_bsdf ]
+  %active_mat_id = phi i32 [ %mat_id, %after_bump ], [ 0, %replace_bsdf ]
+  %active_mp_chk = phi ptr [ %mp_chk, %after_bump ], [ %replacement, %replace_bsdf ]
+  %active_mk_chk = phi i32 [ %mk_chk, %after_bump ], [ 0, %replace_bsdf ]
   %si_ns_ptr = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dpdu_ptr = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_ptr, align 4
@@ -1729,36 +1722,36 @@ approx_position:
 save_visible:
   %have_dp = or i1 %can_carry, %fallback
   %vis_film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  call void @pbrt_visible_capture(ptr %visible, ptr %vis_film, ptr %cam_li, ptr %si, ptr %ray_diff, i1 %have_dp, ptr %mats, i32 %mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams)
+  call void @pbrt_visible_capture(ptr %visible, ptr %vis_film, ptr %cam_li, ptr %si, ptr %ray_diff, i1 %have_dp, ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams)
   br i1 %hit_max, label %ret_al_done, label %shade_surface
 shade_surface:
   %depth_surf = add nuw nsw i32 %depth, 1
   %has_lights0 = icmp sgt i32 %n_lights, 0
   %has_lights1 = icmp ne ptr %lights, null
   %has_lights = and i1 %has_lights0, %has_lights1
-  %is_sss = icmp eq i32 %mk_chk, 10
+  %is_sss = icmp eq i32 %active_mk_chk, 10
   %is_sss_e = call i1 @llvm.expect.i1(i1 %is_sss, i1 false)
   br i1 %is_sss_e, label %chk_delta_sss, label %chk_delta_std
 chk_delta_sss:
-  %id_sss = call i32 @pbrt_dielectric_is_smooth_reg(ptr %mp_chk, i32 %do_reg)
+  %id_sss = call i32 @pbrt_dielectric_is_smooth_reg(ptr %active_mp_chk, i32 %do_reg)
   br label %after_delta_chk
 chk_delta_std:
-  %id_std = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs)
+  %id_std = call i32 @pbrt_mat_is_pure_delta_at(ptr %active_mats, i32 %n_mats, i32 %active_mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs)
   br label %after_delta_chk
 after_delta_chk:
   %is_delta_i = phi i32 [ %id_sss, %chk_delta_sss ], [ %id_std, %chk_delta_std ]
   %not_delta = icmp eq i32 %is_delta_i, 0
   %run_nee = and i1 %has_lights, %not_delta
   ; LL3: Prepare BSDF shading state once per surface hit when reused across NEE/sample/MIS PDF
-  %is_cd_p = icmp eq i32 %mk_chk, 4
-  %is_cc_p = icmp eq i32 %mk_chk, 5
+  %is_cd_p = icmp eq i32 %active_mk_chk, 4
+  %is_cc_p = icmp eq i32 %active_mk_chk, 5
   %is_coat_p = or i1 %is_cd_p, %is_cc_p
   %want_prep0 = or i1 %run_nee, %is_coat_p
   %not_sss_p = xor i1 %is_sss, true
   %try_prep = and i1 %want_prep0, %not_sss_p
   br i1 %try_prep, label %do_prep_bsdf, label %after_prep_bsdf
 do_prep_bsdf:
-  %prep_ok_i = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, <4 x float> %lams, i32 %do_reg, ptr %prep_bsdf)
+  %prep_ok_i = call i32 @pbrt_bsdf_prepare(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, <4 x float> %lams, i32 %do_reg, ptr %prep_bsdf)
   %prep_ok = icmp ne i32 %prep_ok_i, 0
   br label %after_prep_bsdf
 after_prep_bsdf:
@@ -1778,7 +1771,7 @@ after_nee:
   %u_bs = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   br i1 %is_sss, label %bs_samp_sss, label %bs_samp_std
 bs_samp_sss:
-  %bs_s = call %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr %mp_chk, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, i32 0, float %lam0, i32 %do_reg)
+  %bs_s = call %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr %active_mp_chk, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, i32 0, float %lam0, i32 %do_reg)
   br label %bs_samp_done
 bs_samp_std:
   br i1 %is_prep, label %bs_samp_prep, label %bs_samp_unprep
@@ -1786,7 +1779,7 @@ bs_samp_prep:
   %bs_p = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
   br label %bs_samp_done
 bs_samp_unprep:
-  %bs_d = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0, i32 %do_reg)
+  %bs_d = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0, i32 %do_reg)
   br label %bs_samp_done
 bs_samp_done:
   %bs = phi %struct.BSDFSample [ %bs_s, %bs_samp_sss ], [ %bs_p, %bs_samp_prep ], [ %bs_d, %bs_samp_unprep ]
@@ -1832,7 +1825,7 @@ recomp_pdf_prep:
   %pdf_mis_pp = call float @pbrt_bsdf_prepared_pdf(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %bs_wi, <4 x float> %lams)
   br label %calc_rl
 recomp_pdf_unprep:
-  %pdf_mis_p = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams, i32 %do_reg)
+  %pdf_mis_p = call float @pbrt_bsdf_pdf_diff_reg(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams, i32 %do_reg)
   br label %calc_rl
 calc_rl:
   %mis_pdf0 = phi float [ %bs_pdf, %chk_prop ], [ %pdf_mis_pp, %recomp_pdf_prep ], [ %pdf_mis_p, %recomp_pdf_unprep ]
@@ -1857,7 +1850,7 @@ after_rl:
 
 ; --- Cold Outlined Subsurface BSSRDF Probe Call ---
 sss_call:
-  call void @volpath_sss_step(ptr %sc, ptr %mp_chk, i32 %mat_id, ptr %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out)
+  call void @volpath_sss_step(ptr %sc, ptr %active_mp_chk, i32 %active_mat_id, ptr %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out)
   %so0 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 0
   %so5 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 5
   %L_after_sss_nee = load <4 x float>, ptr %so0, align 16

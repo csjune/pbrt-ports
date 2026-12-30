@@ -17,7 +17,7 @@ declare %struct.Vec3f @lml_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @lml_vec3_neg(%struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f, %struct.Vec3f)
 declare void @lml_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr, ptr)
-declare float @lml_angle_between_unit_vectors_rad_f32(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_cpu_safe_asinf(float) nounwind memory(none)
 declare %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @lml_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @lml_frame_from_local(%struct.Frame, %struct.Vec3f)
@@ -126,7 +126,18 @@ define dso_local void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %v1
 }
 
 define dso_local float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %v1, %struct.Vec3f %v2) nounwind memory(none) alwaysinline {
-  %r = call float @lml_angle_between_unit_vectors_rad_f32(%struct.Vec3f %v1, %struct.Vec3f %v2)
+  ; v4 AngleBetween folds obtuse angles to keep the half-chord small.
+  %dot = call float @pbrt_vec3_dot(%struct.Vec3f %v1, %struct.Vec3f %v2)
+  %obtuse = fcmp olt float %dot, 0.0
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %v1, %struct.Vec3f %v2)
+  %diff = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v1)
+  %chord = select i1 %obtuse, %struct.Vec3f %sum, %struct.Vec3f %diff
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %chord)
+  %arg = fmul float %len, 0.5
+  %half = call float @pbrt_cpu_safe_asinf(float %arg)
+  %theta = fadd float %half, %half
+  %complement = fsub float f0x40490FDB, %theta
+  %r = select i1 %obtuse, float %complement, float %theta
   ret float %r
 }
 
@@ -459,8 +470,8 @@ define dso_local void @pbrt_mat4_mul(ptr %a, ptr %b, ptr %out) nounwind alwaysin
   ret void
 }
 
-declare float @lml_log2f(float) nounwind memory(none)
-declare float @lml_ldexpf(float, i32) nounwind memory(none)
+declare float @pbrt_cpu_log2f(float) nounwind memory(none)
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
 declare float @llvm.maxnum.f32(float, float)
 declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 
@@ -524,11 +535,11 @@ row:
   %ok = and i1 %positive, %finite
   br i1 %ok, label %normalize, label %fallback
 normalize:
-  %log = call float @lml_log2f(float %norm)
+  %log = call float @pbrt_cpu_log2f(float %norm)
   %floor = call float @llvm.floor.f32(float %log)
   %exp = fptosi float %floor to i32
   %neg = sub i32 0, %exp
-  %factor = call float @lml_ldexpf(float 1.0, i32 %neg)
+  %factor = call float @pbrt_cpu_ldexpf(float 1.0, i32 %neg)
   %lane = insertelement <4 x float> poison, float %factor, i32 0
   %splat = shufflevector <4 x float> %lane, <4 x float> poison, <4 x i32> zeroinitializer
   %scaled = fmul <4 x float> %values, %splat

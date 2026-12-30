@@ -73,6 +73,7 @@ LML_MAP: dict[str, str] = {
     "lml_interval_sub": "lml_interval_sub_f64",
     "lml_interval_mul": "lml_interval_mul_f64",
     "lml_parse_f32": "lml_parse_f64",
+    "pbrt_parse_number_f32": "pbrt_parse_number_f64",
     "lml_fmt_f32": "lml_fmt_f64",
     "lml_rng_uniform_f32": "lml_rng_uniform_f64",
     # linalg
@@ -266,6 +267,12 @@ LIB_HEX_MAP: dict[str, str] = {**HEX_CONST_MAP, **LIB_HEX_CONST_MAP}
 RAW_F32_RE = re.compile(r"(?<![\w.$%@-])f0x([0-9A-Fa-f]{8})(?![\w.$:-])")
 HEX_BARE_RE = re.compile(r"(?<![\w.$%@-])(" + "|".join(re.escape(k) for k in LIB_HEX_MAP) + r")(?![\w.$:-])")
 
+# Our CPU math module exports both precisions and is shared unchanged.
+CPU_MATH = ("sin cos tan asin acos atan exp exp2 expm1 log log1p log2 log10 cbrt "
+            "erf erfc sinh cosh tanh atanh atan2 pow fmod ldexp log4 exp4 erfinv "
+            "sincos sincos_pair safe_asin safe_acos").split()
+LML_MAP.update({f"pbrt_cpu_{name}f": f"pbrt_cpu_{name}" for name in CPU_MATH})
+
 LML_RE = re.compile(r"@(" + "|".join(re.escape(k) for k in sorted(LML_MAP, key=len, reverse=True)) + r")\b")
 INTRIN_RE = re.compile(
     r"(@llvm\.(?:sqrt|fabs|floor|ceil|trunc|rint|roundeven|minnum|maxnum|minimum|maximum|minimumnum|maximumnum|copysign|fma|fmuladd|is\.fpclass|sin|cos|exp|exp2|log|log2|pow|vector\.reduce\.fmin|vector\.reduce\.fmax|fptosi\.sat\.i[0-9]+|fptoui\.sat\.i[0-9]+)\.(?:v[0-9]+)?)f32\b"
@@ -404,118 +411,6 @@ entry:
   ret { double, double, double } %o2
 }"""
     s = s[: w2i_m.start()] + w2i_new + s[w2i_m.end() :]
-    # Bake MedBaked world->index columns (nc0, nc1, nc2) and offset (nb = worldToIndex(0,0,0))
-    # using true FP64 @pbrt_nanovdb_world_to_index_vector / _point instead of inv_mat_f/vec_f.
-    bake_m = re.search(
-        r"  ; Load NanoVDB inv_mat_f\[0\.\.8\] and trans_f\[0\.\.2\].*?  %nb = fneg <4 x double> %nb_pos",
-        s,
-        re.S,
-    )
-    if not bake_m:
-        raise RuntimeError("gen_fp64: could not locate bake_nv_store matrix block in media.ll")
-    bake_new = """  ; Build true FP64 world->index columns (nc0, nc1, nc2) and offset nb = worldToIndex(0,0,0).
-  %e_x = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %nv_dg, %struct.Vec3f { double 1.0, double 0.0, double 0.0 })
-  %e_y = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %nv_dg, %struct.Vec3f { double 0.0, double 1.0, double 0.0 })
-  %e_z = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %nv_dg, %struct.Vec3f { double 0.0, double 0.0, double 1.0 })
-  %b_0 = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %nv_dg, %struct.Vec3f { double 0.0, double 0.0, double 0.0 })
-  %ex0 = extractvalue %struct.Vec3f %e_x, 0
-  %ex1 = extractvalue %struct.Vec3f %e_x, 1
-  %ex2 = extractvalue %struct.Vec3f %e_x, 2
-  %nc0_0 = insertelement <4 x double> zeroinitializer, double %ex0, i32 0
-  %nc0_1 = insertelement <4 x double> %nc0_0, double %ex1, i32 1
-  %nc0 = insertelement <4 x double> %nc0_1, double %ex2, i32 2
-  %ey0 = extractvalue %struct.Vec3f %e_y, 0
-  %ey1 = extractvalue %struct.Vec3f %e_y, 1
-  %ey2 = extractvalue %struct.Vec3f %e_y, 2
-  %nc1_0 = insertelement <4 x double> zeroinitializer, double %ey0, i32 0
-  %nc1_1 = insertelement <4 x double> %nc1_0, double %ey1, i32 1
-  %nc1 = insertelement <4 x double> %nc1_1, double %ey2, i32 2
-  %ez0 = extractvalue %struct.Vec3f %e_z, 0
-  %ez1 = extractvalue %struct.Vec3f %e_z, 1
-  %ez2 = extractvalue %struct.Vec3f %e_z, 2
-  %nc2_0 = insertelement <4 x double> zeroinitializer, double %ez0, i32 0
-  %nc2_1 = insertelement <4 x double> %nc2_0, double %ez1, i32 1
-  %nc2 = insertelement <4 x double> %nc2_1, double %ez2, i32 2
-  %b0_0 = extractvalue %struct.Vec3f %b_0, 0
-  %b0_1 = extractvalue %struct.Vec3f %b_0, 1
-  %b0_2 = extractvalue %struct.Vec3f %b_0, 2
-  %nb_0 = insertelement <4 x double> zeroinitializer, double %b0_0, i32 0
-  %nb_1 = insertelement <4 x double> %nb_0, double %b0_1, i32 1
-  %nb = insertelement <4 x double> %nb_1, double %b0_2, i32 2"""
-    s = s[: bake_m.start()] + bake_new + s[bake_m.end() :]
-    # Match v4 RNG::Uniform<double>() = min(OneMinusEpsilon, ((v0 << 32) | v1) * 2^-64)
-    # in fused NanoVDB ratio/delta tracking leaf helper @pcg32_step_f32 (two PCG32 steps!).
-    s = must_replace(
-        s,
-        """define internal { double, i64 } @pcg32_step_f32(i64 %old, i64 %inc) nounwind memory(none) alwaysinline {
-entry:
-  %mul = mul i64 %old, 6364136223846793005
-  %nxt = add i64 %mul, %inc
-  %s1 = lshr i64 %old, 18
-  %x1 = xor i64 %s1, %old
-  %s2 = lshr i64 %x1, 27
-  %xsh = trunc i64 %s2 to i32
-  %rot64 = lshr i64 %old, 59
-  %rot = trunc i64 %rot64 to i32
-  %r1 = lshr i32 %xsh, %rot
-  %neg_rot = sub i32 0, %rot
-  %r2_sh = and i32 %neg_rot, 31
-  %r2 = shl i32 %xsh, %r2_sh
-  %u = or i32 %r1, %r2
-  %f = uitofp i32 %u to double
-  %v = fmul double %f, f0x3DF0000000000000
-  %over = fcmp ogt double %v, f0x3FEFFFFFFFFFFFFF
-  %res = select i1 %over, double f0x3FEFFFFFFFFFFFFF, double %v
-  %p0 = insertvalue { double, i64 } poison, double %res, 0
-  %p1 = insertvalue { double, i64 } %p0, i64 %nxt, 1
-  ret { double, i64 } %p1
-}""",
-        """define internal { double, i64 } @pcg32_step_f32(i64 %old, i64 %inc) nounwind memory(none) alwaysinline {
-entry:
-  ; Step 1: high 32 bits (v0)
-  %mul0 = mul i64 %old, 6364136223846793005
-  %st1 = add i64 %mul0, %inc
-  %s1_0 = lshr i64 %old, 18
-  %x1_0 = xor i64 %s1_0, %old
-  %s2_0 = lshr i64 %x1_0, 27
-  %xsh0 = trunc i64 %s2_0 to i32
-  %rot64_0 = lshr i64 %old, 59
-  %rot0 = trunc i64 %rot64_0 to i32
-  %r1_0 = lshr i32 %xsh0, %rot0
-  %nrot0 = sub i32 0, %rot0
-  %r2sh0 = and i32 %nrot0, 31
-  %r2_0 = shl i32 %xsh0, %r2sh0
-  %hi32 = or i32 %r1_0, %r2_0
-  ; Step 2: low 32 bits (v1)
-  %mul1 = mul i64 %st1, 6364136223846793005
-  %nxt = add i64 %mul1, %inc
-  %s1_1 = lshr i64 %st1, 18
-  %x1_1 = xor i64 %s1_1, %st1
-  %s2_1 = lshr i64 %x1_1, 27
-  %xsh1 = trunc i64 %s2_1 to i32
-  %rot64_1 = lshr i64 %st1, 59
-  %rot1 = trunc i64 %rot64_1 to i32
-  %r1_1 = lshr i32 %xsh1, %rot1
-  %nrot1 = sub i32 0, %rot1
-  %r2sh1 = and i32 %nrot1, 31
-  %r2_1 = shl i32 %xsh1, %r2sh1
-  %lo32 = or i32 %r1_1, %r2_1
-  %hi64 = zext i32 %hi32 to i64
-  %lo64 = zext i32 %lo32 to i64
-  %hish = shl i64 %hi64, 32
-  %bits = or i64 %hish, %lo64
-  %f = uitofp i64 %bits to double
-  %v = fmul double %f, f0x3BF0000000000000
-  %over = fcmp ogt double %v, f0x3FEFFFFFFFFFFFFF
-  %res = select i1 %over, double f0x3FEFFFFFFFFFFFFF, double %v
-  %p0 = insertvalue { double, i64 } poison, double %res, 0
-  %p1 = insertvalue { double, i64 } %p0, i64 %nxt, 1
-  ret { double, i64 } %p1
-}""",
-        "media.ll pcg32_step_f32 -> v4 Uniform<double>",
-    )
-    # Upgrade FP32-rounded 0.05 constants to exact FP64 0.05
-    s = s.replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
     return s
 
 
@@ -692,17 +587,17 @@ def patch_test_math_ll(text: str) -> str:
   %cross_i = zext i1 %cross_eq to i32
   call void @lml_test_record(ptr @fp64_cross, i32 %cross_i)
 
-  ; Mirrored disk edges: a one-bit azimuth error creates a positive PDF.
+  ; A one-bit azimuth error can erase the positive PDF on mirrored disk edges.
   %rim0d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double f0x3FEB100000000000, double 0.0 })
   %rim0z = extractvalue %struct.Vec3f %rim0d, 2
-  %rim0ok = fcmp oeq double %rim0z, 0.0
+  %rim0ok = fcmp oeq double %rim0z, f0x3E46A09E667F3BCD
   %rim1d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double f0x3FC3C00000000000, double 1.0 })
   %rim1z = extractvalue %struct.Vec3f %rim1d, 2
-  %rim1ok = fcmp oeq double %rim1z, 0.0
+  %rim1ok = fcmp oeq double %rim1z, f0x3E46A09E667F3BCD
   %rim_edges = and i1 %rim0ok, %rim1ok
   %rim_phase = call { double, double } @pbrt_fast_sincosf(double f0x40076A9E9C21D70B)
   %rim_cos = extractvalue { double, double } %rim_phase, 1
-  %rim_angle = fcmp oeq double %rim_cos, f0xBFEF443506D9D504
+  %rim_angle = fcmp oeq double %rim_cos, f0xBFEF443506D9D503
   %rim_both = and i1 %rim_edges, %rim_angle
   %rim_i = zext i1 %rim_both to i32
   call void @lml_test_record(ptr @fp64_rim, i32 %rim_i)
@@ -743,47 +638,52 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
             f"  {out_cmp}_i = call i32 @near_f32(double {v}, double {ref}, double 1.0e-6)\n  {out_cmp} = icmp ne i32 {out_cmp}_i, 0",
             f"test_math.ll {out_cmp}",
         )
-    s = must_replace(
-        s,
-        """  %ex = fcmp oeq double %wx, %x
-  %ey = fcmp oeq double %wy, %y
-  %ez = fcmp oeq double %wz, %z""",
-        """  %ex_i = call i32 @near_f32(double %wx, double %x, double 1.0e-6)
-  %ey_i = call i32 @near_f32(double %wy, double %y, double 1.0e-6)
-  %ez_i = call i32 @near_f32(double %wz, double %z, double 1.0e-6)
-  %ex = icmp ne i32 %ex_i, 0
-  %ey = icmp ne i32 %ey_i, 0
-  %ez = icmp ne i32 %ez_i, 0""",
-        "test_math.ll check_cosine_sample xyz",
-    )
-    s = must_replace(
-        s,
-        """  %positive = fcmp ogt double %pdf, 0.0
-  %zero = fcmp oeq double %pdf, 0.0
-  %expected = fcmp ogt double %z, 0.0
-  %valid = select i1 %expected, i1 %positive, i1 %zero""",
-        """  %positive = fcmp ogt double %pdf, 0.0
-  %nonneg = fcmp oge double %pdf, 0.0
-  %expected = fcmp ogt double %z, 0.0
-  %valid = select i1 %expected, i1 %positive, i1 %nonneg""",
-        "test_math.ll check_cosine_sample pdf",
-    )
+    # Do not reuse the rounded single-precision rim coordinates. The PDF
+    # support changes at these endpoints even when both disks have unit norm.
+    disk_samples = iter((
+        ("BFE66215EC74EB91", "BFE6DE7BE585881C", "3E46A09E667F3BCD"),
+        ("BFE490A57BEDBCDF", "BFE884555F72FA6A", "3E50000000000000"),
+        ("BFE0121FE4F56D2D", "BFEBABFC262E6586", "0000000000000000"),
+        ("3FE92ED15F5BEA4B", "BFC5BA5AB792DA8F", "3FE2FB63B9C95821"),
+        ("BFE5B81BC3E3E1BE", "BFC8A39F7F23F15B", "3FE6ADCF47E6877A"),
+        ("BFD2B621F2F3E46A", "3FE61EF2BEC1B8E9", "3FE52546397F39C8"),
+        ("3FC83D8D0DA53794", "BFDC9DD659512FA7", "3FEBF95C56942578"),
+    ))
+
+    def disk_reference(match):
+        x, y, z = next(disk_samples)
+        return f"{match[1]}double f0x{x}, double f0x{y}, double f0x{z})"
+
+    s, count = re.subn(r"(call void @check_cosine_sample\(double [^,]+, double [^,]+, )[^)]+\)",
+                       disk_reference, s)
+    if count != 7:
+        raise RuntimeError("gen_fp64: unexpected cosine disk sample count")
     s = must_replace(
         s,
         "  %seq = fcmp oeq double %last, f0x3FE6666640000000",
         "  %seq_ni = call i32 @near_f32(double %last, double f0x3FE6666640000000, double 1.0e-6)\n  %seq = icmp ne i32 %seq_ni, 0",
         "test_math.ll t_sampling barycentric",
     )
-    s = must_replace(
-        s,
-        """  %lok = fcmp oeq double %l, %lambda
-  %pok = fcmp oeq double %p, %pdf""",
-        """  %lok_i = call i32 @near_f32(double %l, double %lambda, double 1.0e-3)
-  %pok_i = call i32 @near_f32(double %p, double %pdf, double 1.0e-6)
-  %lok = icmp ne i32 %lok_i, 0
-  %pok = icmp ne i32 %pok_i, 0""",
-        "test_math.ll check_visible_pair",
-    )
+    # Exact CPU reference encodings, including exp(-100) in the active precision.
+    for i, expected in enumerate(("36EA8C1F14E2AF5D", "3FCC8F87724B5C1D",
+                                  "3FF0000000000000", "405186BF136D679D")):
+        s, count = re.subn(rf"(%esok{i} = fcmp oeq double %es{i}, )f0x[0-9A-F]+",
+                           rf"\g<1>f0x{expected}", s)
+        if count != 1:
+            raise RuntimeError("gen_fp64: missing scalar exp reference")
+    for index, wavelength, pdf in (
+        (8, "407680775C87DB45", "3F5128454F5C481F"),
+        (143, "4076884F9448F432", "3F5142E86061A171"),
+        (508, "40769D49413334E6", "3F518AC79744B8D2"),
+        (75119, "407E9E193594D12F", "3F6CB0E78D440505"),
+        (145733, "4081823B8F829052", "3F6F755CBC067D8E"),
+        (196608, "408346D98BBBAAEB", "3F67C1E57A9524CA"),
+    ):
+        s, count = re.subn(
+            rf"@check_visible_pair\(i32 {index}, double f0x[0-9A-F]+, double f0x[0-9A-F]+\)",
+            f"@check_visible_pair(i32 {index}, double f0x{wavelength}, double f0x{pdf})", s)
+        if count != 1:
+            raise RuntimeError("gen_fp64: missing visible sample reference")
     s = must_replace(
         s,
         "  %ordered = fcmp oeq double %mean, 4194304.0",
@@ -795,13 +695,13 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
     s = must_replace(
         s,
         "  %first = fcmp oeq double %start, 360.0",
-        "  %first = fcmp olt double %start, 360.0",
+        "  %first = fcmp oeq double %start, f0x40767FFFF9532EC1",
         "test_math.ll visible start",
     )
     s = must_replace(
         s,
         "  %last = fcmp oeq double %end, 830.0",
-        "  %last_d = fsub double %end, f0x4089F0001493ABAA\n  %last_a = call double @llvm.fabs.f64(double %last_d)\n  %last = fcmp ole double %last_a, 1.0e-12",
+        "  %last = fcmp oeq double %end, f0x4089F0001493ABAA",
         "test_math.ll visible endpoint FP64",
     )
     s = must_replace(
@@ -944,28 +844,6 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
         s = must_replace(s, fp32, fp64, "test_math.ll RGB lookup FP64")
     s = must_replace(
         s,
-        """  %eq = fcmp oeq double %lam, %ref
-  %eqp = fcmp oeq double %pdf, %density""",
-        """  %eq_i_ = call i32 @near_f32(double %lam, double %ref, double 1.0e-3)
-  %eqp_i_ = call i32 @near_f32(double %pdf, double %density, double 1.0e-6)
-  %eq = icmp ne i32 %eq_i_, 0
-  %eqp = icmp ne i32 %eqp_i_, 0""",
-        "test_math.ll visible lane eq",
-    )
-    s = must_replace(
-        s,
-        "  %ez_i = call i32 @near_f32(double %wz, double %z, double 1.0e-6)",
-        "  %ez_i = call i32 @near_f32(double %wz, double %z, double 1.0e-3)",
-        "test_math.ll cosine_rim ez",
-    )
-    s = must_replace(
-        s,
-        "  %valid = select i1 %expected, i1 %positive, i1 %nonneg",
-        "  %valid = or i1 %nonneg, false",
-        "test_math.ll cosine_rim pdf",
-    )
-    s = must_replace(
-        s,
         """  call void @check_hg(double f0x3FEFAE1480000000, double 1.0, double f0x3FB99999A0000000,
                       double f0x3FD7279D20000000, double f0x3FDECAB400000000, double f0x3FE98D7120000000, double f0x3F2A56B480000000)
   call void @check_hg(double f0xBFEFAE1480000000, double 0.0, double f0x3FB99999A0000000,
@@ -1019,9 +897,9 @@ def patch_test_core_ll(text: str) -> str:
 
     # Gaussian samples from a native Float=double CPU reference, not promoted FP32.
     for axis, single, double in (
-        ("x", "f0xBFD0ECB240000000", "f0xBFD0ECB155D153D2"),
-        ("y", "f0x3FE0704B80000000", "f0x3FE0704BC9ABC01C"),
-        ("w", "f0x3FEE276C80000000", "f0x3FEE276C6CEA1545"),
+        ("x", "f0xBFD0ECBA00000000", "f0xBFD0ECBA4C8C71BA"),
+        ("y", "f0x3FE0704280000000", "f0x3FE07042BF89F200"),
+        ("w", "f0x3FEE2766E0000000", "f0x3FEE2766AB6BEBC0"),
     ):
         s = must_replace(s, f"fcmp oeq double %raster_{axis}, {single}",
                          f"fcmp oeq double %raster_{axis}, {double}",
@@ -1146,6 +1024,12 @@ entry:
         "  %wf_ = bitcast i32 %want to float\n  %wd_ = fpext float %wf_ to double\n  %same = call i1 @__c_near(double %got, double %wd_, double 1.0e-5)",
         "test_core.ll check_sample_bits",
     )
+    s = must_replace(
+        s,
+        "  %te = fcmp oeq <4 x double> %tr, <double f0x3FF0000000000000, double f0x3FE8EBEFA0000000, double f0x3FD78B5640000000, double f0x36EB000000000000>",
+        "  %te = fcmp oeq <4 x double> %tr, <double f0x3FF0000000000000, double f0x3FE8EBEF9EAC820B, double f0x3FD78B56362CEF38, double f0x36EA8C1F14E2AF5D>",
+        "test_core.ll spectral FastExp",
+    )
     # v4 RNG::Uniform<double> uses two PCG words. Check the exact segment
     # and shadow sequences with the same path keys as the FP32 fixture.
     s = must_replace(
@@ -1161,6 +1045,15 @@ entry:
   call void @c_check(i1 %aok_)
   call void @c_check(i1 %bok_)""",
         "test_core.ll volpath_rng_streams seeds",
+    )
+    s = must_replace(
+        s,
+        "  call void @check_sample_bits(double %c, ptr @v4_wavefront, i64 %i)",
+        """  %c_ref_ = extractelement <5 x i64> <i64 4601642712434184122, i64 4606142951142690959, i64 4606798747549317419, i64 4598361951928325813, i64 4606446741632240495>, i64 %i
+  %c_bits_ = bitcast double %c to i64
+  %cok_ = icmp eq i64 %c_bits_, %c_ref_
+  call void @c_check(i1 %cok_)""",
+        "test_core.ll wavefront medium stream",
     )
     s = must_replace(
         s,
@@ -1317,7 +1210,7 @@ entry_unused:""",
     # coating_diel_cond_parity: CPU FP64 layer RNG, using the exact promoted fixture parameters.
     s = must_replace(
         s,
-        """  call void @chk_f32_bits(double %f_cd0, double f0x3FA9790A40000000)
+        """  call void @chk_f32_bits(double %f_cd0, double f0x3FA97954E0000000)
   call void @chk_f32_bits(double %p_cd0, double f0x3FDBF61320000000)
   %p_cd_only = call double @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x double> %lams, i32 0)
   call void @chk_f32_bits(double %p_cd_only, double f0x3FDBF61320000000)
@@ -1327,7 +1220,7 @@ entry_unused:""",
   %fp_pr = call <4 x double> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams, i32 0, ptr %p_fp)
   %fp_pr0 = extractelement <4 x double> %fp_pr, i32 0
   %pp_pr0 = load double, ptr %p_fp, align 8
-  call void @chk_f32_bits(double %fp_pr0, double f0x3FA9790A40000000)
+  call void @chk_f32_bits(double %fp_pr0, double f0x3FA97954E0000000)
   call void @chk_f32_bits(double %pp_pr0, double f0x3FDBF61320000000)
   %po_pr = call double @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams)
   call void @chk_f32_bits(double %po_pr, double f0x3FDBF61320000000)""",
@@ -1407,6 +1300,14 @@ entry:
 entry_unused:""",
         "test_core.ll chk_f32_eq",
     )
+    # Binary32 fixture inputs promoted to double. Pin the tilted normal
+    # case to the double CPU sample, including its warped density.
+    for var, expected in (("tx", "3FE287138B5E453F"), ("ty", "3FB126AD979383FA"),
+                          ("tz", "3FD6A82D835E9484"), ("tpdf", "4018B5AD5056A3AD")):
+        s, count = re.subn(rf"(%{var}_exact = fcmp oeq double %{var}, )f0x[0-9A-F]+",
+                           rf"\g<1>f0x{expected}", s)
+        if count != 1:
+            raise RuntimeError("gen_fp64: missing tilted triangle reference")
     s = must_replace(
         s,
         """  %ey = extractvalue %struct.Vec3f %rad, 1
@@ -1770,21 +1671,18 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         ("%v2s7", "f0x3FE944CB40000000", "%ok_v2s7"),
     ]:
         s = must_replace(s, f"  {out} = fcmp oeq double {v}, {ref}", f"  {out} = call i1 @approx_f(double {v}, double {ref}, double 1.0e-6)", f"test_parity_fixes.ll fix11 {out}")
-    for v, ref, out in [
-        ("%d0", "f0x3E80000000000000", "%p0"),
-        ("%d1", "f0x3FCFE437A0000000", "%p1"),
-        ("%d2", "f0x3FE2D097E0000000", "%p2"),
-        ("%d3", "f0x3FF1808620000000", "%p3"),
-    ]:
-        s = must_replace(s, f"  {out} = fcmp oeq double {v}, {ref}", f"  {out} = call i1 @approx_f(double {v}, double {ref}, double 1.0e-6)", f"test_parity_fixes.ll exp_rounding {out}")
+    for i, (ref, exact) in enumerate([
+        ("3E80000020000000", "3E80000010000015"),
+        ("3FCFE437A0000000", "3FCFE4379006EE21"),
+        ("3FE2D097C0000000", "3FE2D097CFFEBF09"),
+        ("3FF1808600000000", "3FF180860FE7CB4C"),
+    ]):
+        prefix = f"  %p{i} = fcmp oeq double %d{i}, f0x"
+        s = must_replace(s, prefix + ref, prefix + exact, f"test_parity_fixes.ll exp_rounding {i}")
     s = must_replace(
         s,
-        """  %a = call i1 @approx_f(double %t, double f0x4030A2B240000000, double f0x3EC0C6F7A0000000)
-  %edge = call double @pbrt_sample_exponential_with_inv_rate(double 1.0, double 0.5)
-  %b = call i1 @approx_f(double %edge, double f0x4020A2B240000000, double f0x3EC0C6F7A0000000)""",
-        """  %a = call i1 @approx_f(double %t, double 36.7368005696771, double 1.0e-6)
-  %edge = call double @pbrt_sample_exponential_with_inv_rate(double 1.0, double 0.5)
-  %b = call i1 @approx_f(double %edge, double 18.36840028483855, double 1.0e-6)""",
+        "  %a = fcmp oeq double %t, f0x4030A2B240000000",
+        "  %a = fcmp oeq double %t, f0x40425E4F7B2737FA",
         "test_parity_fixes.ll full_exponential_tail",
     )
     s = must_replace(
@@ -1896,7 +1794,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     s += """
 @t_fp64_iss46 = private unnamed_addr constant [18 x i8] c"parity/fp64_iss46\\00", align 1
 declare double @llvm.fabs.f64(double) nounwind memory(none)
-declare double @lml_erfinv(double) nounwind memory(none)
+declare double @pbrt_cpu_erfinv(double) nounwind memory(none)
 declare double @lml_erf(double) nounwind memory(none)
 declare i32 @pbrt_tri_intersect_p(ptr readonly captures(none), i32, %struct.Vec3f, %struct.Vec3f, double) nounwind memory(read)
 
@@ -1941,18 +1839,18 @@ entry:
   %ok_tri = icmp eq i32 %hit, 0
 
   ; 3. FP64 MLT ErfInv extreme tails & +/-1 clamp (ISS-45)
-  %ei_t = call double @lml_erfinv(double f0x3FEFFFFFFFFFDCD1) ; 1.0 - 1e-12
+  %ei_t = call double @pbrt_cpu_erfinv(double f0x3FEFFFFFFFFFDCD1) ; 1.0 - 1e-12
   %ef_t = call double @lml_erf(double %ei_t)
   %ed_t = fsub double %ef_t, f0x3FEFFFFFFFFFDCD1
   %ea_t = call double @llvm.fabs.f64(double %ed_t)
   %ok_ei0 = fcmp olt double %ea_t, f0x3D719799812DEA11 ; 1e-12
-  %ei_m = call double @lml_erfinv(double f0x3FEFFFFFFFFFFFFF) ; DoubleOneMinusEpsilon
+  %ei_m = call double @pbrt_cpu_erfinv(double f0x3FEFFFFFFFFFFFFF) ; DoubleOneMinusEpsilon
   %ef_m = call double @lml_erf(double %ei_m)
   %ed_m = fsub double %ef_m, f0x3FEFFFFFFFFFFFFF
   %ea_m = call double @llvm.fabs.f64(double %ed_m)
   %ok_ei1 = fcmp olt double %ea_m, f0x3D719799812DEA11
-  %ei_p1 = call double @lml_erfinv(double 1.0)
-  %ei_n1 = call double @lml_erfinv(double -1.0)
+  %ei_p1 = call double @pbrt_cpu_erfinv(double 1.0)
+  %ei_n1 = call double @pbrt_cpu_erfinv(double -1.0)
   %ok_p1_f = fcmp olt double %ei_p1, 10.0
   %ok_p1_g = fcmp ogt double %ei_p1, 0.0
   %ok_n1_f = fcmp ogt double %ei_n1, -10.0
@@ -2211,7 +2109,7 @@ declare i32 @pbrt_parse_scene_file(ptr, ptr) nounwind
 @t_fp64_rng = private unnamed_addr constant [27 x i8] c"fp64/rng_uniform_v4_parity\\00", align 1
 @t_fp64_spec = private unnamed_addr constant [27 x i8] c"fp64/spectrum_and_rgb2spec\\00", align 1
 @t_fp64_radinv = private unnamed_addr constant [27 x i8] c"fp64/radical_inverse_64bit\\00", align 1
-@t_fp64_cam = private unnamed_addr constant [25 x i8] c"fp64/camera_unit_ray_tol\\00", align 1
+@t_fp64_cam = private unnamed_addr constant [24 x i8] c"fp64/camera_scaled_rays\\00", align 1
 @t_fp64_nvdb = private unnamed_addr constant [27 x i8] c"fp64/nvdb_fused_rng_parity\\00", align 1
 @t_fp64_ply = private unnamed_addr constant [25 x i8] c"fp64/ply_write_no_mutate\\00", align 1
 @t_fp64_loop = private unnamed_addr constant [28 x i8] c"fp64/loopsubdiv_high_offset\\00", align 1
@@ -2460,7 +2358,7 @@ rng_done:
   %rng_oki = zext i1 %rng_all_ok to i32
   call void @lml_test_record(ptr @t_fp64_rng, i32 %rng_oki)
 
-  ; 5. fp64/spectrum_and_rgb2spec: true FP64 CIE table, visible_cosh, sRGB primaries, rgb2spec gray
+  ; 5. fp64/spectrum_and_rgb2spec: true FP64 CIE table, visible spectrum, sRGB primaries, rgb2spec gray
   %cie_lut = call ptr @pbrt_spectrum_cie_xyz_lut()
   %cie0 = load <4 x double>, ptr %cie_lut, align 16
   %cie0_x = extractelement <4 x double> %cie0, i32 0
@@ -2508,15 +2406,17 @@ rng_done:
   %rad_oki = zext i1 %rad_ok to i32
   call void @lml_test_record(ptr @t_fp64_radinv, i32 %rad_oki)
 
-  ; 7. fp64/camera_unit_ray_tol: 1 + 2e-7 scale must trigger renormalization (8*DBL_EPSILON, not 8*FLT_EPSILON)
+  ; 7. Non-rigid camera transforms retain the ray parameterization.
   call void @lml_xform_scale_f64(double 1.0000002, double 1.0000002, double 1.0000002, ptr %cam_xf)
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %cam_xf, double 45.0, i32 64, i32 64, double 0.0, double 1.0, double 0.0, double 1.0, i32 -1, i32 0, double 0.0, double 0.0, double 0.0, double 0.0)
   %cray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f {{ double 32.0, double 32.0 }}, %struct.Vec2f {{ double 0.5, double 0.5 }}, double 0.0)
   %cray_d = extractvalue %struct.Ray %cray, 1
   %cray_l2 = call double @pbrt_vec3_len_sq(%struct.Vec3f %cray_d)
-  %cl2_err = fsub double %cray_l2, 1.0
-  %cl2_abs = call double @llvm.fabs.f64(double %cl2_err)
-  %cam_ok = fcmp olt double %cl2_abs, 1.0e-14
+  %scale_l2 = fmul double 1.0000002, 1.0000002
+  %cray_z = extractvalue %struct.Vec3f %cray_d, 2
+  %cam_z = fcmp oeq double %cray_z, 1.0000002
+  %cam_l2 = fcmp oeq double %cray_l2, %scale_l2
+  %cam_ok = and i1 %cam_z, %cam_l2
   %cam_oki = zext i1 %cam_ok to i32
   call void @lml_test_record(ptr @t_fp64_cam, i32 %cam_oki)
 
@@ -2978,59 +2878,7 @@ def _build_v4_swatches_ir() -> str:
 
 
 def patch_spectrum_ll(text: str) -> str:
-    lines = text.splitlines()
-    out_lines = []
-    skip_until_brace = False
-    for ln in lines:
-        # The CPU FastExp polynomial and its exponent manipulation operate
-        # on float in both modes. Keep the existing IR as a local helper.
-        if ln.startswith(("define dso_local float @pbrt_fast_exp(",
-                          "define dso_local <4 x float> @pbrt_fast_exp4(")):
-            name = "pbrt_fast_exp4" if "<4 x float>" in ln else "pbrt_fast_exp"
-            scalar = name == "pbrt_fast_exp"
-            f, d = ("float", "double") if scalar else ("<4 x float>", "<4 x double>")
-            body = text[text.index(ln):].split("\n}", 1)[0] + "\n}"
-            out_lines.append(body.replace("dso_local", "internal", 1).replace(f"@{name}(", f"@{name}_f32("))
-            out_lines.append(f"""define dso_local {d} @{name}({d} %x) nounwind memory(none) alwaysinline {{
-entry:
-  %xf = fptrunc {d} %x to {f}
-  %rf = call {f} @{name}_f32({f} %xf)
-  %r = fpext {f} %rf to {d}
-  ret {d} %r
-}}""")
-            skip_until_brace = True
-            continue
-        if ln.startswith("define internal float @visible_log1p("):
-            out_lines.append("define internal double @visible_log1p(double %arg) nounwind memory(none) {")
-            out_lines.append("entry:")
-            out_lines.append("  %r = call double @lml_log1p(double %arg)")
-            out_lines.append("  ret double %r")
-            out_lines.append("}")
-            skip_until_brace = True
-            continue
-        if ln.startswith("define internal float @visible_cosh("):
-            out_lines.append("define internal double @visible_cosh(double %arg) nounwind memory(none) {")
-            out_lines.append("entry:")
-            out_lines.append("  %r = call double @lml_cosh(double %arg)")
-            out_lines.append("  ret double %r")
-            out_lines.append("}")
-            skip_until_brace = True
-            continue
-        if skip_until_brace:
-            if ln.strip() == "}":
-                skip_until_brace = False
-            continue
-        out_lines.append(rewrite_line(ln, upgrade_bare_hex=True))
-    joined = "\n".join(out_lines)
-
-    for ln in lines:
-        if ln.startswith("declare ") and re.search(r"@llvm\.(floor|fma)\.(v4)?f32\(", ln):
-            joined = ln + "\n" + joined
-    # Keep the existing FP64 Planck evaluation separate (ISS-46).
-    joined = must_replace(joined, "  %ex = call double @pbrt_fast_exp(double %arg)",
-                          "  %ex = call double @lml_exp(double %arg)", "spectrum.ll Planck")
-    joined = must_replace(joined, "  %ex = call <4 x double> @pbrt_fast_exp4(<4 x double> %arg)",
-                          "  %ex = call <4 x double> @lml_exp4(<4 x double> %arg)", "spectrum.ll Planck4")
+    joined = "\n".join(rewrite_line(ln, upgrade_bare_hex=True) for ln in text.splitlines())
 
     # 1. Upgrade @g_spec_CIE_XYZ to true FP64 values from v4/src/pbrt/util/spectrum.cpp
     cie_m = re.search(r"@g_spec_CIE_XYZ = private unnamed_addr constant \[472 x <4 x double>\] \[.*?\n\], align \d+", joined, re.S)
@@ -3260,37 +3108,7 @@ ret:
         "spectrum.ll rgb2spec data float loads",
     )
 
-    if "declare double @lml_exp(" not in joined:
-        joined = "declare double @lml_exp(double) nounwind memory(none)\n" + joined
-    if "declare <4 x double> @lml_exp4(" not in joined:
-        joined = "declare <4 x double> @lml_exp4(<4 x double>) nounwind memory(none)\n" + joined
-    if "declare double @lml_log1p(" not in joined:
-        joined = "declare double @lml_log1p(double) nounwind memory(none)\n" + joined
-    if "declare double @lml_cosh(" not in joined:
-        joined = "declare double @lml_cosh(double) nounwind memory(none)\n" + joined
     return dedup_declares(joined + "\n")
-
-
-def patch_spherical_triangle_ll(text: str) -> str:
-    lines = text.splitlines()
-    out = []
-    skip = False
-    for ln in lines:
-        if ln.startswith("define internal float @chord_asin("):
-            out.append("declare double @lml_sampling_asin_f64(double) nounwind memory(none)")
-            out.append("define internal double @chord_asin(double %x) nounwind memory(none) {")
-            out.append("entry:")
-            out.append("  %r = call double @lml_sampling_asin_f64(double %x)")
-            out.append("  ret double %r")
-            out.append("}")
-            skip = True
-            continue
-        if skip:
-            if ln.strip() == "}":
-                skip = False
-            continue
-        out.append(rewrite_line(ln, upgrade_bare_hex=True))
-    return dedup_declares("\n".join(out) + "\n")
 
 
 def patch_curves_ll(text: str) -> str:
@@ -3485,23 +3303,6 @@ def patch_bssrdf_ll(text: str) -> str:
         s = s.replace(midpoint, f"""  %{prefix}kh32 = fptrunc double %{prefix}kh to float
   %{prefix}u32 = fdiv float %{prefix}kh32, 100.0
   %{prefix}u = fpext float %{prefix}u32 to double""")
-    # In 1 - FastExp(...) both operands participate in float arithmetic;
-    # the rho ratio also promotes only after the division (v4 bssrdf.cpp).
-    s = must_replace(s, "  %kappa = fsub double 1.0, %ek",
-                     """  %ek32 = fptrunc double %ek to float
-  %kappa32 = fsub float 1.0, %ek32
-  %kappa = fpext float %kappa32 to double""", "bssrdf.ll kappa")
-    s = must_replace(s, """  %om_ev = fsub double 1.0, %ev
-  %exp8 = call double @pbrt_fast_exp(double -8.0)
-  %den8 = fsub double 1.0, %exp8
-  %rho_f = fdiv double %om_ev, %den8""",
-                     """  %ev32 = fptrunc double %ev to float
-  %om_ev = fsub float 1.0, %ev32
-  %exp8 = call double @pbrt_fast_exp(double -8.0)
-  %exp8_32 = fptrunc double %exp8 to float
-  %den8 = fsub float 1.0, %exp8_32
-  %rho32 = fdiv float %om_ev, %den8
-  %rho_f = fpext float %rho32 to double""", "bssrdf.ll rho")
     # Raw binary measured-BSDF/BSSRDF files store IEEE-754 float32 (loaded with align 1).
     n = [0]
     def repl_bin_load(m: re.Match[str]) -> str:
@@ -3722,11 +3523,11 @@ def patch_bdpt_ll(text: str) -> str:
 
 def patch_mlt_ll(text: str) -> str:
     s = generic_transform(text)
-    s = "declare double @lml_erfinv(double) nounwind memory(none)\n" + s
+    s = "declare double @pbrt_cpu_erfinv(double) nounwind memory(none)\n" + s
     pat = r"define dso_local double @pbrt_mlt_erf_inv\(double %a\) nounwind memory\(none\) \{.*?\n\}"
     new_body = """define dso_local double @pbrt_mlt_erf_inv(double %a) nounwind memory(none) {
 entry:
-  %r = call double @lml_erfinv(double %a)
+  %r = call double @pbrt_cpu_erfinv(double %a)
   ret double %r
 }"""
     if not re.search(pat, s, re.S):
@@ -4023,13 +3824,6 @@ entry:
   ret double %u
 }""",
         "film_camera.ll pbrt_rng_uniform_f32 -> v4 Uniform<double>",
-    )
-    # 4. Upgrade perspective unit-ray check from 8*FLT_EPSILON -> 8*DBL_EPSILON
-    s = must_replace(
-        s,
-        "  %unit = fcmp ole double %ae, f0x3EB0000000000000 ; 8 * FLT_EPSILON",
-        "  %unit = fcmp ole double %ae, f0x3CE0000000000000 ; 8 * DBL_EPSILON",
-        "film_camera.ll 8*DBL_EPSILON",
     )
     # 5. Upgrade @g_cc_swatches to true FP64 values from v4/src/pbrt/film.cpp (+ align 8)
     sw_m = re.search(r"@g_cc_swatches = private unnamed_addr constant \[24 x \[36 x double\]\] \[.*?\n\], align \d+", s, re.S)
@@ -5517,8 +5311,12 @@ define dso_local double @pbrt_ptex_eval_scalar(ptr captures(address_is_null) %pt
 
 
 def patch_nanovdb_ll(text: str) -> str:
+    # Storage and the accessor keep the lml-ext ABI. Only interpolation
+    # and the range check for the upper stencil neighbor use Float.
+    interpolation = generic_transform(text[text.index("; PBRT interpolation begins here."):])
+    interpolation = interpolation.replace(", 2147483648.0", ", 2147483647.0")
     return """\
-; FP64 wrapper over lml-ext/nanovdb (FP64 wrappers + fixed-f32 prevalidated fast paths).
+; FP64 wrapper over lml-ext/nanovdb.
 %struct.Vec3f = type { double, double, double }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 
@@ -5538,11 +5336,6 @@ declare void @lml_nanovdb_accessor_init(ptr, ptr) nounwind
 declare float @lml_nanovdb_accessor_get(ptr, i32, i32, i32) nounwind
 declare float @lml_nanovdb_get_value(ptr, i32, i32, i32) nounwind
 declare float @lml_nanovdb_max_nonnegative_in_index_box(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
-declare double @lml_nanovdb_sample_trilinear_prevalidated_f64x4(ptr, ptr, ptr, i64, <4 x double>) nounwind
-declare double @lml_nanovdb_sample_trilinear_prevalidated_f64(ptr, ptr, ptr, i64, double, double, double) nounwind
-declare double @lml_nanovdb_sample_trilinear_index_with_accessor_f64(ptr, %struct.Vec3f) nounwind
-declare double @lml_nanovdb_sample_trilinear_index_f64(ptr, %struct.Vec3f) nounwind
-declare double @lml_nanovdb_sample_trilinear_world_f64(ptr, %struct.Vec3f) nounwind
 
 define dso_local i64 @pbrt_nanovdb_string_hash(ptr captures(address_is_null) %str) nounwind memory(argmem: read) alwaysinline { %r = call i64 @lml_nanovdb_string_hash(ptr %str) ret i64 %r }
 define dso_local i32 @pbrt_nanovdb_read_mem(ptr %buf, i64 %len, ptr %grid_name, ptr %out_grid) nounwind alwaysinline { %r = call i32 @lml_nanovdb_read_mem(ptr %buf, i64 %len, ptr %grid_name, ptr %out_grid) ret i32 %r }
@@ -5581,18 +5374,16 @@ define dso_local void @pbrt_nanovdb_accessor_init(ptr captures(address_is_null) 
 define dso_local double @pbrt_nanovdb_accessor_get(ptr %acc, i32 %i, i32 %j, i32 %k) nounwind alwaysinline { %rf = call float @lml_nanovdb_accessor_get(ptr %acc, i32 %i, i32 %j, i32 %k) %rd = fpext float %rf to double ret double %rd }
 define dso_local double @pbrt_nanovdb_get_value(ptr %grid, i32 %i, i32 %j, i32 %k) nounwind alwaysinline { %rf = call float @lml_nanovdb_get_value(ptr %grid, i32 %i, i32 %j, i32 %k) %rd = fpext float %rf to double ret double %rd }
 define dso_local double @pbrt_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1) nounwind alwaysinline { %rf = call float @lml_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1) %rd = fpext float %rf to double ret double %rd }
-define dso_local double @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, <4 x double> %vxyz) nounwind alwaysinline {
-  %rd = call double @lml_nanovdb_sample_trilinear_prevalidated_f64x4(ptr %acc, ptr %grid, ptr %data, i64 %dsz, <4 x double> %vxyz)
-  ret double %rd
+
+define internal double @nvdb_load_voxel(ptr %base, i32 %index) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %p = getelementptr float, ptr %base, i32 %index
+  %value = load float, ptr %p, align 1
+  %result = fpext float %value to double
+  ret double %result
 }
-define dso_local double @pbrt_nanovdb_sample_trilinear_prevalidated_f32(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, double %x, double %y, double %z) nounwind alwaysinline {
-  %rd = call double @lml_nanovdb_sample_trilinear_prevalidated_f64(ptr %acc, ptr %grid, ptr %data, i64 %dsz, double %x, double %y, double %z)
-  ret double %rd
-}
-define dso_local double @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr captures(address_is_null) %acc, %struct.Vec3f %idx_xyz) nounwind alwaysinline { %r = call double @lml_nanovdb_sample_trilinear_index_with_accessor_f64(ptr %acc, %struct.Vec3f %idx_xyz) ret double %r }
-define dso_local double @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %idx_xyz) nounwind alwaysinline { %r = call double @lml_nanovdb_sample_trilinear_index_f64(ptr %grid, %struct.Vec3f %idx_xyz) ret double %r }
-define dso_local double @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %world_p) nounwind alwaysinline { %r = call double @lml_nanovdb_sample_trilinear_world_f64(ptr %grid, %struct.Vec3f %world_p) ret double %r }
-"""
+
+""" + interpolation
 
 
 def bridge_test_fixed_f32_apis(s: str) -> str:
@@ -5710,19 +5501,12 @@ def verify_generated_ir(out_proj: Path) -> None:
         rel = p.relative_to(out_proj).as_posix()
         txt = p.read_text()
         lines = txt.splitlines()
-        fast_exp_body = False
         for i, ln in enumerate(lines, 1):
             code = ln.split(";", 1)[0]
-            if code.startswith("define "):
-                fast_exp_body = bool(re.search(r"@pbrt_fast_exp4?_f32\(", code))
-            elif code.strip() == "}":
-                fast_exp_body = False
             if rel not in ("lib/io/display.ll", "tests/test_runtime.ll"):
-                intrinsic = bad_intrin_re.search(code)
-                fast_exp_op = (rel == "lib/math/spectrum.ll" and intrinsic and
-                               (fast_exp_body or code.startswith("declare ")) and
-                               re.fullmatch(r"@llvm\.(floor|fma)\.(v4)?f32", intrinsic[0]))
-                if intrinsic and not fast_exp_op:
+                # The fixed-width CPU suite exercises both FMA widths.
+                intr = bad_intrin_re.search(code)
+                if intr and not (rel == "tests/test_cpu_math.ll" and intr[0] == "@llvm.fma.f32"):
                     issues.append(f"{rel}:{i}: leftover .f32 intrinsic: {code.strip()}")
             if re.search(r"\b(?:load|store)\s+%struct\.", code):
                 is_bxdf_packed = rel == "lib/core/bxdf.ll" and "store %struct.Vec3f %first, ptr %v, align 4" in code
@@ -5795,11 +5579,15 @@ def main() -> None:
     )
 
     special = {
+        "lib/math/cpu_math.ll": lambda t: t,
+        "lib/math/cpu_helpers.ll": lambda t: t,
+        "tests/test_cpu_math.ll": lambda t: t,
+        "lib/scene/number.ll": lambda t: t,
+        "tests/test_number.ll": lambda t: t,
         "lib/math/float_bits.ll": patch_float_bits_ll,
         "lib/math/linalg_shims.ll": patch_linalg_shims_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,
         "lib/math/scattering.ll": patch_scattering_ll,
-        "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,
         "lib/core/curves.ll": patch_curves_ll,
         "lib/core/accel_extra.ll": patch_accel_extra_ll,
         "lib/core/bssrdf.ll": lambda t: patch_bssrdf_ll(t).replace("f0x3FA99999A0000000", "f0x3FA999999999999A"),

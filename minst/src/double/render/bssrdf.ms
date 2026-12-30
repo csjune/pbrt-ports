@@ -676,7 +676,7 @@ fn bss_beam_diffusion_ms_fast(sigma_s: f64, sigma_a: f64, g: f64, f1: f64, f2: f
         let E0: f64 = phiD * cPhi
         let E: f64 = (EDn * cE) + E0
         let ek: f64 = spectrum.fast_exp(neg_2spt * (dr + zr))
-        ed_n = ((((1.0 as f32 - ek as f32) as f64 * rhop) * rhop) * E) + ed
+        ed_n = ((((1.0 - ek) * rhop) * rhop) * E) + ed
         let k1: i32 = k + 1
         if !(k1 < 100) {
             break
@@ -788,9 +788,9 @@ fn compute_beam_diffusion_bssrdf(g_in: f64, eta_in: f64, tbl: usize) {
     }
     loop {
         let ev: f64 = spectrum.fast_exp((-8.0 * ri as f64) / 99.0)
-        let om_ev: f32 = 1.0 as f32 - ev as f32
+        let om_ev: f64 = 1.0 - ev
         let exp8: f64 = spectrum.fast_exp(-8.0)
-        mem.store_f64(rho_arr + ri as i64 as usize * 8, (om_ev / (1.0 as f32 - exp8 as f32)) as f64)
+        mem.store_f64(rho_arr + ri as i64 as usize * 8, om_ev / (1.0 - exp8))
         let ri1: i32 = ri + 1
         if ri1 < 100 {
             ri = ri1

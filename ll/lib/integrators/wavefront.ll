@@ -158,7 +158,7 @@ declare <4 x float> @pbrt_fast_exp4(<4 x float>) nounwind memory(none)
 declare ptr @pbrt_os_mmap(i64)
 declare void @pbrt_os_munmap(ptr, i64)
 declare i64 @lml_time_monotonic_ns()
-declare void @pbrt_seed_medium_rng(ptr captures(none), float, float) nounwind memory(argmem: write)
+declare void @pbrt_seed_wavefront_medium_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, float, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @lml_parallel_num_threads()
@@ -231,12 +231,11 @@ declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struc
 
 declare void @pbrt_medium_nvdb_accs_init(ptr, ptr, ptr)
 declare void @pbrt_medium_iter_init_cached(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, i32)
-declare <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr)
 declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, ptr)
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
-declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, float, float, float, ptr, ptr, ptr)
-declare i32 @pbrt_medium_nvdb_delta_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, ptr, ptr)
-declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, float, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_medium_nvdb_ratio_track(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, <4 x float>, <4 x float>, <4 x float>, ptr, ptr)
+declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
 
 ; ============================================================================
 ; Helpers
@@ -532,7 +531,7 @@ ret:
 ; Stage 3: SampleMedium (Delta/Null Tracking over MediumSampleQueue)
 ; ============================================================================
 
-define internal void @wf_stage_sample_medium(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %med_q, i32 %n_med, ptr noalias writeonly captures(none) %miss_q, ptr noalias captures(none) %n_miss_p, ptr noalias writeonly captures(none) %hit_q, ptr noalias captures(none) %n_hit_p, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
+define internal void @wf_stage_sample_medium(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %med_q, i32 %n_med, i32 %sample_idx, i32 %seed, ptr noalias writeonly captures(none) %miss_q, ptr noalias captures(none) %n_miss_p, ptr noalias writeonly captures(none) %hit_q, ptr noalias captures(none) %n_hit_p, ptr noalias writeonly captures(none) %sh_q, ptr noalias captures(none) %n_sh_p, ptr noalias writeonly captures(none) %next_q, ptr noalias captures(none) %n_next_p, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
 entry:
   %iter = alloca %struct.MajorantIter, align 16
   %mcache = alloca %struct.MedRayCache, align 16
@@ -540,7 +539,7 @@ entry:
   %wi_ph_a = alloca %struct.Vec3f, align 4
   %p_l_a = alloca float, align 4
   %dt_t_a = alloca float, align 4
-  %dt_rl_a = alloca float, align 4
+  %dt_rl_a = alloca <4 x float>, align 16
   %dt_g_a = alloca float, align 4
   %dt_L_a = alloca <4 x float>, align 16
 
@@ -633,10 +632,15 @@ item_go2:
   %rd_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rd)
   %tmax_m = fmul float %tmax0, %rd_len
 
-  %uh0 = call float @pbrt_sampler_get_1d(ptr %samp)
-  %uh1 = call float @pbrt_sampler_get_1d(ptr %samp)
-  call void @pbrt_seed_medium_rng(ptr %rng, float %uh0, float %uh1)
-  %um0 = call float @pbrt_sampler_get_1d(ptr %samp)
+  ; The hit queue still carries the unscaled ray and its intersection t.
+  ; Sampling this medium must not consume any surface sampler dimensions.
+  %mxp = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 0
+  %myp = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 1
+  %mx = load i32, ptr %mxp, align 4
+  %my = load i32, ptr %myp, align 4
+  call void @pbrt_seed_wavefront_medium_rng(ptr %rng, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax0, i32 %mx, i32 %my, i32 %sample_idx, i32 %depth, i32 %seed)
+  %um0 = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %mode0 = call float @pbrt_rng_uniform_f32(ptr %rng)
 
   %mid64 = sext i32 %med_id to i64
   %med_ptr = getelementptr inbounds %struct.PbrtMedium, ptr %media, i64 %mid64
@@ -651,12 +655,8 @@ m_accs_ready:
   store <4 x float> %L0, ptr %dt_L_a, align 16
   %dt_allow_b = icmp slt i32 %depth, %max_depth
   %dt_allow = zext i1 %dt_allow_b to i32
-  %dt_ru_avg = call float @pbrt_spec_avg(<4 x float> %ru0)
-  %dt_ru_pos = fcmp ogt float %dt_ru_avg, 0.0
-  %dt_ru_den = select i1 %dt_ru_pos, float %dt_ru_avg, float 1.0
-  %dt_iru0 = fdiv float 1.0, %dt_ru_den
-  %dt_iru = select i1 %dt_ru_pos, float %dt_iru0, float 0.0
-  %dt_rc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med_ptr, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, float %um0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %rng, <4 x float> %lams, i32 %dt_allow, <4 x float> %b0, float %dt_iru, ptr %dt_L_a, ptr %dt_t_a, ptr %dt_rl_a, ptr %dt_g_a)
+  store <4 x float> %rl0, ptr %dt_rl_a, align 16
+  %dt_rc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med_ptr, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, float %um0, float %mode0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %rng, <4 x float> %lams, i32 %dt_allow, <4 x float> %b0, <4 x float> %ru0, ptr %dt_L_a, ptr %dt_t_a, ptr %dt_rl_a, ptr %dt_g_a)
   %dt_ok = icmp sge i32 %dt_rc, 0
   br i1 %dt_ok, label %m_dt_handled, label %m_gen_init
 
@@ -686,9 +686,7 @@ m_dt_sca_go:
   br label %sca_nee
 
 m_dt_unsc:
-  %dt_rl_sc = load float, ptr %dt_rl_a, align 4
-  %dt_vrl = call <4 x float> @wf_splat4(float %dt_rl_sc)
-  %rl_dt = fmul <4 x float> %rl0, %dt_vrl
+  %rl_dt = load <4 x float>, ptr %dt_rl_a, align 16
   store <4 x float> %b0, ptr %b_p, align 16
   store <4 x float> %ru0, ptr %ru_p, align 16
   store <4 x float> %rl_dt, ptr %rl_p, align 16
@@ -708,6 +706,7 @@ seg_loop:
   %b_s = phi <4 x float> [ %b0, %m_gen_init ], [ %b_s, %zero_maj_chr ], [ %b_in, %seg_end_chr ]
   %ru_s = phi <4 x float> [ %ru0, %m_gen_init ], [ %ru_s, %zero_maj_chr ], [ %ru_in, %seg_end_chr ]
   %rl_s = phi <4 x float> [ %rl0, %m_gen_init ], [ %rl_s, %zero_maj_chr ], [ %rl_in, %seg_end_chr ]
+  %mode_s = phi float [ %mode0, %m_gen_init ], [ %mode_s, %zero_maj_chr ], [ %uev, %seg_end_chr ]
   %um_s = phi float [ %um0, %m_gen_init ], [ %um_s, %zero_maj_chr ], [ %um_n, %seg_end_chr ]
 
   %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
@@ -739,6 +738,7 @@ in_loop:
   %b_in = phi <4 x float> [ %b_s, %seg_prep ], [ %b_nl_g, %null_cont ]
   %ru_in = phi <4 x float> [ %ru_s, %seg_prep ], [ %ru_nl_g, %null_cont ]
   %rl_in = phi <4 x float> [ %rl_s, %seg_prep ], [ %rl_nl_g, %null_cont ]
+  %uev = phi float [ %mode_s, %seg_prep ], [ %mode_n, %null_cont ]
   %uin = phi float [ %um_s, %seg_prep ], [ %um_n, %null_cont ]
 
   %dt = call float @pbrt_sample_exponential(float %uin, float %mj0)
@@ -780,8 +780,6 @@ em_gen:
   br i1 %peok, label %em_calc, label %pick_ev
 em_calc:
   %vpem = call <4 x float> @wf_splat4(float %pem)
-  %bp0 = fmul <4 x float> %b_in, %Tm_ev
-  %bp = fdiv <4 x float> %bp0, %vpem
   %re0 = fmul <4 x float> %ru_in, %smaj
   %re1 = fmul <4 x float> %re0, %Tm_ev
   %re = fdiv <4 x float> %re1, %vpem
@@ -789,8 +787,10 @@ em_calc:
   %reok = fcmp ogt float %re_avg, 0.0
   br i1 %reok, label %em_acc, label %pick_ev
 em_acc:
-  %vre = call <4 x float> @wf_splat4(float %re_avg)
-  %em0 = fmul <4 x float> %bp, %sa
+  %eden = fmul float %pem, %re_avg
+  %vre = call <4 x float> @wf_splat4(float %eden)
+  %bsa = fmul <4 x float> %b_in, %sa
+  %em0 = fmul <4 x float> %bsa, %Tm_ev
   %em1 = fmul <4 x float> %em0, %le
   %em2 = fdiv <4 x float> %em1, %vre
   %L_em_v = fadd <4 x float> %L_in, %em2
@@ -800,18 +800,8 @@ pick_ev:
   %L_em = phi <4 x float> [ %L_in, %ev_exp ], [ %L_in, %em_gen ], [ %L_in, %em_calc ], [ %L_em_v, %em_acc ]
   %sa0 = extractelement <4 x float> %sa, i32 0
   %ss0 = extractelement <4 x float> %ss, i32 0
-  %pa = fdiv float %sa0, %mj0
-  %ps = fdiv float %ss0, %mj0
-  %pas = fadd float %pa, %ps
-  %nonabs = fsub float 1.0, %pa
-  %pn0 = fsub float %nonabs, %ps
-  %pn_pos = fcmp ogt float %pn0, 0.0
-  %pn = select i1 %pn_pos, float %pn0, float 0.0
-  %ptot = fadd float %pas, %pn
-  %uev = call float @pbrt_rng_uniform_f32(ptr %rng)
-  %usc = fmul float %uev, %ptot
-
-  %is_abs = fcmp olt float %usc, %pa
+  %event = call i32 @pbrt_medium_event_mode(float %sa0, float %ss0, float %mj0, float %uev)
+  %is_abs = icmp eq i32 %event, 0
   br i1 %is_abs, label %term_Lem, label %chk_sca
 
 term_Lem:
@@ -819,7 +809,7 @@ term_Lem:
   br label %item_next
 
 chk_sca:
-  %is_sca = fcmp olt float %usc, %pas
+  %is_sca = icmp eq i32 %event, 1
   br i1 %is_sca, label %do_sca, label %do_null
 
 do_sca:
@@ -968,8 +958,8 @@ med_push_next:
   br label %item_next
 
 do_null:
-  %stn = fadd <4 x float> %sa, %ss
-  %sn0 = fsub <4 x float> %smaj, %stn
+  %stn = fsub <4 x float> %smaj, %sa
+  %sn0 = fsub <4 x float> %stn, %ss
   %sn = call <4 x float> @pbrt_spec_clamp_zero(<4 x float> %sn0)
   %tmn0 = extractelement <4 x float> %Tm_ev, i32 0
   %sn_c0 = extractelement <4 x float> %sn, i32 0
@@ -991,6 +981,7 @@ null_upd:
   %nd = icmp ne i32 %nd0, 0
   br i1 %nd, label %term_Lem, label %null_cont
 null_cont:
+  %mode_n = call float @pbrt_rng_uniform_f32(ptr %rng)
   br label %in_loop
 
 seg_end_chr:
@@ -1800,9 +1791,8 @@ entry:
   %mcache = alloca %struct.MedRayCache, align 16
   %rng = alloca %struct.PbrtRNG, align 8
   %ltmax_a = alloca float, align 4
-  %rt_tr_a = alloca float, align 4
-  %rt_rl_a = alloca float, align 4
-  %rt_ru_a = alloca float, align 4
+  %rt_tr_a = alloca <4 x float>, align 16
+  %rt_ru_a = alloca <4 x float>, align 16
 
   %mats_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 15
   %nmats_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 16
@@ -1960,29 +1950,18 @@ rt_accs_ready:
   br i1 %rt_tmax_pos, label %rt_try_achrom, label %rt_gen_init
 
 rt_try_achrom:
-  %rt_rl_avg = call float @pbrt_spec_avg(<4 x float> %rl_t)
-  %rt_ru_avg = call float @pbrt_spec_avg(<4 x float> %ru_t)
-  %rt_rl_n = fdiv float %rt_rl_avg, %rt_tmax0
-  %rt_ru_n = fdiv float %rt_ru_avg, %rt_tmax0
-  %rt_ach = call i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_u, float %seg_tmax, ptr %tile_acc_d, ptr %rng, float 1.0, float %rt_rl_n, float %rt_ru_n, ptr %rt_tr_a, ptr %rt_rl_a, ptr %rt_ru_a)
+  %rt_ach = call i32 @pbrt_medium_nvdb_ratio_track(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_u, float %seg_tmax, ptr %tile_acc_d, ptr %rng, <4 x float> %T_ray, <4 x float> %rl_t, <4 x float> %ru_t, ptr %rt_tr_a, ptr %rt_ru_a)
   %rt_ach_ok = icmp ne i32 %rt_ach, 0
   br i1 %rt_ach_ok, label %rt_achrom_done, label %rt_gen_init
 
 rt_achrom_done:
-  %rt_sc_tr = load float, ptr %rt_tr_a, align 4
-  %rt_tr_pos = fcmp ogt float %rt_sc_tr, 0.0
+  %Tr_ach = load <4 x float>, ptr %rt_tr_a, align 16
+  %rt_black = call i32 @pbrt_spec_is_black(<4 x float> %Tr_ach)
+  %rt_tr_pos = icmp eq i32 %rt_black, 0
   br i1 %rt_tr_pos, label %rt_achrom_scale, label %next
 
 rt_achrom_scale:
-  %rt_vtr = call <4 x float> @wf_splat4(float %rt_sc_tr)
-  %Tr_ach = fmul <4 x float> %T_ray, %rt_vtr
-  %rt_ru_raw = load float, ptr %rt_ru_a, align 4
-  %rt_has_ru = fcmp ogt float %rt_ru_n, 0.0
-  %rt_ru_den = select i1 %rt_has_ru, float %rt_ru_n, float 1.0
-  %rt_sc_ru0 = fdiv float %rt_ru_raw, %rt_ru_den
-  %rt_sc_ru = select i1 %rt_has_ru, float %rt_sc_ru0, float 0.0
-  %rt_vru = call <4 x float> @wf_splat4(float %rt_sc_ru)
-  %ru_ach = fmul <4 x float> %ru_t, %rt_vru
+  %ru_ach = load <4 x float>, ptr %rt_ru_a, align 16
   br label %tr_after_med
 
 rt_gen_init:
@@ -2034,8 +2013,11 @@ rt_in:
   br i1 %ins, label %rt_samp, label %rt_send_chr
 
 rt_samp:
-  %st_tot = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_u, float %tn, <4 x float> %lams, ptr %tile_acc_d, ptr %mcache)
-  %sn0 = fsub <4 x float> %smaj, %st_tot
+  %rt_mp = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_u, float %tn, <4 x float> %lams, ptr %tile_acc_d, ptr %tile_acc_t, ptr %mcache)
+  %rt_sa = extractvalue %struct.MediumProps %rt_mp, 0
+  %rt_ss = extractvalue %struct.MediumProps %rt_mp, 1
+  %rt_rest = fsub <4 x float> %smaj, %rt_sa
+  %sn0 = fsub <4 x float> %rt_rest, %rt_ss
   %sn = call <4 x float> @pbrt_spec_clamp_zero(<4 x float> %sn0)
   %dta = fsub float %tn, %tc
   %ea = call <4 x float> @wf_exp_neg_dt(<4 x float> %smaj, float %dta)
@@ -2508,7 +2490,7 @@ wf_step:
   %do_med = icmp sgt i32 %n_med, 0
   br i1 %do_med, label %run_med, label %aft_med
 run_med:
-  call void @wf_stage_sample_medium(ptr %sc, ptr %states, ptr %med_q, i32 %n_med, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  call void @wf_stage_sample_medium(ptr %sc, ptr %states, ptr %med_q, i32 %n_med, i32 %s_idx, i32 %seed, ptr %miss_q, ptr %n_miss_a, ptr %hit_q, ptr %n_hit_a, ptr %sh_q, ptr %n_sh_a, ptr %nxt_q, ptr %n_next_a, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
   br label %aft_med
 
 aft_med:

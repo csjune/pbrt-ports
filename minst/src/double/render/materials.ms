@@ -1498,16 +1498,7 @@ pub fn coated_sample(wo_in: rec.Vec3f, uc: f64, u: rec.Vec2f, tr_top: rec.Trowbr
 }
 
 pub fn hair_sincos(x: f64) -> rec.F64F64Result {
-    let sd: usize = mem.stack(8, 8)
-    let cd: usize = mem.stack(8, 8)
-    ffi.lml_sincos(x, sd, cd)
-    let s64: f64 = mem.load_f64(sd)
-    let c64: f64 = mem.load_f64(cd)
-    let s: f64 = s64
-    let c: f64 = c64
-    let a: rec.F64F64Result = rec.F64F64Result { a: s, b: 0.0 }
-    let r: rec.F64F64Result = vec.with_f64_f64_result_1(a, c)
-    return r
+    return ffi.lml_sampling_sincos_f64(x)
 }
 
 // Bounded reduction for Np. Sampled and evaluated azimuths are at most

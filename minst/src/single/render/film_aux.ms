@@ -104,8 +104,8 @@ fn accumulate(film: usize, aux: usize, index: i64, L: rec.F32x4, sw: rec.Sampled
     let m1: f32 = ffi.maxnum_f32(l0, L.y)
     let m2: f32 = ffi.maxnum_f32(L.z, L.w)
     let mp: f32 = ffi.maxnum_f32(m1, m2)
-    let mt: f32 = if term { l0 } else { mp }
-    let m: f32 = if splat { mp } else { mt }
+    // #315 Terminated wavelengths do not take part in either clamp.
+    let m: f32 = if term { l0 } else { mp }
     let large: bool = m > mc
     let den: f32 = if large { m } else { 1.0 as f32 }
     let scale: f32 = if large { mc / den } else { 1.0 as f32 }

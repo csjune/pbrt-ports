@@ -38,20 +38,14 @@ fn spec4_max(s: rec.F32x4) -> f32 {
     return m
 }
 
-fn sppm_dot4(a: rec.F32x4, b: rec.F32x4) -> f32 {
-    let p: rec.F32x4 = vec.fmul_f32x4(a, b)
-    let s01: f32 = p.x + p.y
-    return s01 + (p.z + p.w)
-}
-
-fn sppm_spec_to_rgb_mat(L: rec.F32x4, row_r: rec.F32x4, row_g: rec.F32x4, row_b: rec.F32x4) -> rec.Vec3f {
-    let r: f32 = sppm_dot4(L, row_r)
-    let g: f32 = sppm_dot4(L, row_g)
-    let b: f32 = sppm_dot4(L, row_b)
-    let v0: rec.Vec3f = rec.Vec3f { x: r, y: 0.0, z: 0.0 }
-    let v1: rec.Vec3f = vec.with_vec3f_1(v0, g)
-    let v2: rec.Vec3f = vec.with_vec3f_2(v1, b)
-    return v2
+// Sensor response, exposure and output transform round separately, before
+// summation. Combining them into a single linear map changes the estimator.
+fn sppm_output_rgb(L: rec.F32x4, ctx: usize, swl: rec.SampledWavelengths) -> rec.Vec3f {
+    let film = mem.load_usize(ctx + layout.SPPM_CTX_SC) + layout.PBRT_SCENE_FILM
+    let ir = mem.load_f32(film + layout.PBRT_FILM_IMAGING_RATIO)
+    let raw = film_camera.film_spectrum_to_sensor_rgb(film, L, swl)
+    let sensor = linalg_shims.vec3_scale(raw, ir)
+    return linalg_shims.mat3_mul_vec3(ctx + layout.SPPM_CTX_RGB_MAT, sensor)
 }
 
 fn sppm_deposit(accs: usize, pixel: i32, delta: rec.Vec3f) {
@@ -60,8 +54,8 @@ fn sppm_deposit(accs: usize, pixel: i32, delta: rec.Vec3f) {
     let prev: rec.Vec3f = codec.read_vec3f(acc)
     let sum: rec.Vec3f = linalg_shims.vec3_add(prev, delta)
     codec.write_vec3f(acc, sum)
-    let m: i32 = mem.load_i32(count)
-    mem.store_i32(count, m + 1)
+    let m: i64 = mem.load_i64(count)
+    mem.store_i64(count, m + 1)
 }
 
 // NaN/Inf-safe clamped fptosi into [lo, hi] (D3-H17)
@@ -80,12 +74,12 @@ fn sppm_safe_clamp_i32(v: f32, lo: i32, hi: i32) -> i32 {
     return if iv1 > hi { hi } else { iv1 }
 }
 
-fn sppm_add_ld(dst_rgb: usize, L: rec.F32x4, row_r: rec.F32x4, row_g: rec.F32x4, row_b: rec.F32x4) {
+fn sppm_add_ld(dst_rgb: usize, L: rec.F32x4, vctx: usize, pass_swl: rec.SampledWavelengths) {
     let blk: i32 = spectrum.spec_is_black(L)
     if blk != 0 {
         return
     }
-    let rgb0: rec.Vec3f = sppm_spec_to_rgb_mat(L, row_r, row_g, row_b)
+    let rgb0: rec.Vec3f = sppm_output_rgb(L, vctx, pass_swl)
     let r: f32 = rgb0.x
     let g: f32 = rgb0.y
     let b: f32 = rgb0.z
@@ -103,53 +97,76 @@ fn sppm_add_ld(dst_rgb: usize, L: rec.F32x4, row_r: rec.F32x4, row_g: rec.F32x4,
     codec.write_vec3f(dst_rgb, nr)
 }
 
-// NaN/Inf-safe 1D grid coordinate mapping with exact in-range flag (D3-H17)
-fn sppm_safe_grid_coord(rel: f32, diag: f32, res: i32, out_ok: usize) -> i32 {
-    let res_ok: bool = res > 0
-    if res_ok && (diag > 0.0 as f32) {
-        let resf: f32 = res as f32
-        let fl: f32 = ffi.trunc_f32((rel / diag) * resf)
-        if (fl - fl) == 0.0 as f32 {
-            let rm1: i32 = res - 1
-            if fl < 0.0 as f32 {
-                mem.store_i32(out_ok, 0)
-                return 0
-            }
-            if fl >= resf {
-                mem.store_i32(out_ok, 0)
-                return rm1
-            }
-            let iv: i32 = fl as i32
-            let iv1: i32 = if iv < 0 { 0 } else { iv }
-            let iv2: i32 = if iv1 > rm1 { rm1 } else { iv1 }
-            mem.store_i32(out_ok, 1)
-            return iv2
-        }
+// A flat axis has one cell. Points on the upper face belong to the
+// last cell. The exact radius test handles points outside the bounds.
+fn sppm_safe_grid_coord(rel: f32, diag: f32, res: i32) -> i32 {
+    if res <= 1 {
+        return 0
     }
-    mem.store_i32(out_ok, 0)
-    return 0
+    return sppm_safe_clamp_i32((rel / diag) * res as f32, 0, res - 1)
 }
 
-fn sppm_to_grid(p: rec.Vec3f, bounds: rec.Bounds3f, grid_res: usize, out_ix: usize, out_iy: usize, out_iz: usize) -> i32 {
-    let okx_a: usize = mem.stack(4, 4)
-    let oky_a: usize = mem.stack(4, 4)
-    let okz_a: usize = mem.stack(4, 4)
-    let mn: rec.Vec3f = bounds.lo
-    let diag: rec.Vec3f = linalg_shims.vec3_sub(bounds.hi, mn)
-    let rel: rec.Vec3f = linalg_shims.vec3_sub(p, mn)
-    let gr0: i32 = mem.load_i32(grid_res)
-    let gr1: i32 = mem.load_i32(grid_res + 4)
-    let gr2: i32 = mem.load_i32(grid_res + 8)
-    let ix: i32 = sppm_safe_grid_coord(rel.x, diag.x, gr0, okx_a)
-    let iy: i32 = sppm_safe_grid_coord(rel.y, diag.y, gr1, oky_a)
-    let iz: i32 = sppm_safe_grid_coord(rel.z, diag.z, gr2, okz_a)
-    let okx: i32 = mem.load_i32(okx_a)
-    let oky: i32 = mem.load_i32(oky_a)
-    let okz: i32 = mem.load_i32(okz_a)
-    mem.store_i32(out_ix, ix)
-    mem.store_i32(out_iy, iy)
-    mem.store_i32(out_iz, iz)
-    return (okx & oky) & okz
+fn sppm_to_grid(p: rec.Vec3f, bounds: rec.Bounds3f, grid_res: usize, out_ix: usize, out_iy: usize, out_iz: usize) {
+    let diag = linalg_shims.vec3_sub(bounds.hi, bounds.lo)
+    let rel = linalg_shims.vec3_sub(p, bounds.lo)
+    mem.store_i32(out_ix, sppm_safe_grid_coord(rel.x, diag.x, mem.load_i32(grid_res)))
+    mem.store_i32(out_iy, sppm_safe_grid_coord(rel.y, diag.y, mem.load_i32(grid_res + 4)))
+    mem.store_i32(out_iz, sppm_safe_grid_coord(rel.z, diag.z, mem.load_i32(grid_res + 8)))
+}
+
+// The same visible point can cover several cells in one hash bucket.
+fn sppm_same_cell(node: usize, gx: i32, gy: i32, gz: i32) -> bool {
+    return mem.load_i32(node + layout.SPPM_GRID_NODE_X) == gx &&
+        mem.load_i32(node + layout.SPPM_GRID_NODE_Y) == gy &&
+        mem.load_i32(node + layout.SPPM_GRID_NODE_Z) == gz
+}
+
+fn normal(x: f32) -> bool {
+    let exp = mem.f32_bits(x) & 0x7f800000
+    return exp != 0 && exp != 0x7f800000
+}
+
+// Keep the ordinary evaluation order. If r*r cannot represent the area,
+// measure in units of the largest displacement instead.
+fn sppm_in_radius(diff: rec.Vec3f, r: f32) -> bool {
+    let r2 = r * r
+    if normal(r2) {
+        return linalg_shims.vec3_len_sq(diff) <= r2
+    }
+    let x = ffi.fabs_f32(diff.x)
+    let y = ffi.fabs_f32(diff.y)
+    let z = ffi.fabs_f32(diff.z)
+    let scale = ffi.maxnum_f32(ffi.maxnum_f32(x, y), z)
+    if scale == 0.0 as f32 {
+        return true
+    }
+    let scaled = linalg_shims.vec3_make(x / scale, y / scale, z / scale)
+    return scale * linalg_shims.vec3_len(scaled) <= r
+}
+
+fn sppm_shrink_flux(flux: f32, new_area: f32, old_area: f32, factor: f32) -> f32 {
+    let product = flux * new_area
+    if normal(product) && normal(new_area) && old_area - old_area == 0.0 as f32 {
+        return product / old_area
+    }
+    return flux * factor
+}
+
+fn sppm_indirect(tau: f32, np_pi: f32, r: f32) -> f32 {
+    let r2 = r * r
+    let area = np_pi * r2
+    if normal(r2) && area - area == 0.0 as f32 {
+        return tau / area
+    }
+    return tau / (np_pi * r) / r
+}
+
+fn sppm_axis_resolution(res: f32, d: f32, max_d: f32) -> f32 {
+    let scaled = res * d
+    if scaled - scaled == 0.0 as f32 {
+        return scaled / max_d
+    }
+    return res * (d / max_d)
 }
 
 fn sppm_grid_hash(ix: i32, iy: i32, iz: i32, hash_size: i32) -> i32 {
@@ -280,28 +297,10 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x
     return vec.fmul_f32x4(vec.fmul_f32x4(fcos, ls_L), vsc)
 }
 
-fn sampler_for_worker(ctx: usize, tid: i32) -> usize {
-    let slots = mem.load_usize(ctx + layout.SPPM_CTX_SAMPLERS)
-    let nt = mem.load_i32(ctx + layout.SPPM_CTX_N_ARENAS)
-    if slots == 0 || tid < 0 || tid >= nt {
-        return 0
-    }
-    return slots + tid as usize * layout.PBRT_SAMPLER_SIZE
-}
-
-fn replay_sampler(ctx: usize, index: i64) -> usize {
-    let slots = mem.load_usize(ctx + layout.SPPM_CTX_REPLAY)
-    if slots == 0 {
-        return 0
-    }
-    return slots + index as usize * layout.PBRT_SAMPLER_SIZE
-}
-
 fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: usize) {
-    let saved = sampler_for_worker(vctx, tid)
-    let scratch = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
-    let samp = if saved != 0 { saved } else { scratch }
-    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let force = diffuse.enabled(mem.load_usize(vctx + layout.SPPM_CTX_SC))
+    let samp = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let w_cam_a: usize = mem.stack(4, 4)
     let sc: usize = mem.load_usize(vctx + layout.SPPM_CTX_SC)
     let pixels: usize = mem.load_usize(vctx + layout.SPPM_CTX_PIXELS)
@@ -312,9 +311,6 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
     let time: f32 = sampling.radical_inverse_indexed(2, iter as u32 as i64)
     let max_depth: i32 = mem.load_i32(vctx + layout.SPPM_CTX_MAX_DEPTH)
     let pass_swl: rec.SampledWavelengths = codec.read_sampled_wavelengths(vctx + layout.SPPM_CTX_PASS_SWL)
-    let row_r: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT)
-    let row_g: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT + 16)
-    let row_b: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT + 32)
     let lams: rec.F32x4 = pass_swl.lambda
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
     let flt: usize = (sc + layout.PBRT_SCENE_FILM) + layout.PBRT_FILM_PIXEL_FILTER
@@ -348,6 +344,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
         let row: i64 = (py - by0) as i64 * cw64
         var px: i32 = tx0
         while !(px >= tx1) {
+            var camera_swl = pass_swl
             film_camera.sampler_start_pixel(samp, px, py, iter, 0)
             let cs_sample: rec.CameraSample = scene.scene_camera_sample(sc, samp, flt)
             let foff: rec.Vec2f = cs_sample.offset
@@ -452,6 +449,12 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         mat_id = mat_id0
                         cm_ok = false
                     }
+                    if cm_ok {
+                        let material = mats + mat_id as usize * layout.PBRT_MATERIAL_SIZE
+                        if (mem.load_i32(material + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
+                            camera_swl = spectrum.swl_terminate_secondary(camera_swl)
+                        }
+                    }
                     let hal0: bool = al_id >= 0
                     let hal1: bool = al_id < n_lights
                     let hal2: bool = lights_2 != 0
@@ -472,13 +475,13 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                                 wa_f = w_a
                             }
                             let vwa: rec.F32x4 = splat4(wa_f)
-                            sppm_add_ld(pix_ld, vec.fmul_f32x4(vec.fmul_f32x4(beta, Le_a), vwa), row_r, row_g, row_b)
+                            sppm_add_ld(pix_ld, vec.fmul_f32x4(vec.fmul_f32x4(beta, Le_a), vwa), vctx, camera_swl)
                         }
                     }
                     let hit_max: bool = depth >= max_depth
                     let got_vp: bool = have_vp != 0
                     let cm_bad: bool = !cm_ok
-                    if cm_bad || ((hit_max || got_vp) && saved == 0) {
+                    if cm_bad || ((hit_max || got_vp) && !force) {
                         exit_bounce = 1
                         break
                     }
@@ -495,7 +498,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let depth_next: i32 = depth + 1
                     var visible_diffuse = false
                     var visible_glossy = false
-                    if saved != 0 {
+                    if force {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
                         diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
                         if hit_max || got_vp {
@@ -523,7 +526,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     // The light and its position are sampled even for a delta
                     // interface. Its zero BSDF contribution is discarded later.
                     let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd)
-                    sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), row_r, row_g, row_b)
+                    sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), vctx, camera_swl)
                     var have_vp_next: i32 = 0
                     if visible_diffuse || visible_glossy {
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_VALID, 1)
@@ -534,6 +537,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         codec.write_vec2f(pix + layout.SPPM_PIXEL_VP_UV, si_uv)
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_MAT_ID, mat_id)
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_TRI_IDX, si_tri)
+                        mem.store_i32(pix + layout.SPPM_PIXEL_VP_HERO, (camera_swl.density.y == 0.0 as f32) as i32)
                         codec.write_f32x4(pix + layout.SPPM_PIXEL_VP_BETA, beta)
                         if stored_diffs != 0 {
                             let index = (row + (px - bx0) as i64) as usize
@@ -654,7 +658,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                             ii = ii1
                             L_inf = L_inf1
                         }
-                        sppm_add_ld(pix_ld, L_inf, row_r, row_g, row_b)
+                        sppm_add_ld(pix_ld, L_inf, vctx, camera_swl)
                     }
                 }
             }
@@ -698,7 +702,8 @@ fn sppm_grid_insert_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vct
             if vp_v != 0 {
                 let r: f32 = mem.load_f32(pix + layout.SPPM_PIXEL_RADIUS)
                 let vp_p: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_P)
-                let rv: rec.Vec3f = linalg_shims.vec3_make(r, r, r)
+                let r_up = ffi.lml_next_float_up(r)
+                let rv = linalg_shims.vec3_make(r_up, r_up, r_up)
                 let pmin_w: rec.Vec3f = linalg_shims.vec3_sub(vp_p, rv)
                 let pmax_w: rec.Vec3f = linalg_shims.vec3_add(vp_p, rv)
                 sppm_to_grid(pmin_w, gbounds, gr_p, min_x, min_y, min_z)
@@ -721,6 +726,9 @@ fn sppm_grid_insert_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vct
                             if node != 0 {
                                 let n0: usize = node + layout.SPPM_GRID_NODE_NEXT
                                 mem.store_i32(node + layout.SPPM_GRID_NODE_PIDX, pidx32)
+                                mem.store_i32(node + layout.SPPM_GRID_NODE_X, gx)
+                                mem.store_i32(node + layout.SPPM_GRID_NODE_Y, gy)
+                                mem.store_i32(node + layout.SPPM_GRID_NODE_Z, gz)
                                 let old0: usize = mem.atomic_load_i64(head_p) as usize
                                 var old: usize = old0
                                 loop {
@@ -750,7 +758,7 @@ fn sppm_grid_insert_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vct
     }
 }
 
-fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usize) {
+fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
     let p_l_a: usize = mem.stack(4, 4)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 16)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
@@ -774,9 +782,6 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
     let pass_swl: rec.SampledWavelengths = codec.read_sampled_wavelengths(vctx + layout.SPPM_CTX_PASS_SWL)
     let seed: i32 = mem.load_i32(vctx + layout.SPPM_CTX_SEED)
     let accs: usize = mem.load_usize(vctx + layout.SPPM_CTX_ACCS)
-    let row_r: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT)
-    let row_g: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT + 16)
-    let row_b: rec.F32x4 = codec.read_f32x4(vctx + layout.SPPM_CTX_RGB_MAT + 32)
     let lams: rec.F32x4 = pass_swl.lambda
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
@@ -785,12 +790,24 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    // Diffuse material dimensions belong to the photon and iteration.
+    // Replaying a full log always starts with the same independent stream.
+    let force = diffuse.enabled(sc)
+    let sampler = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    if force {
+        film_camera.sampler_init(sampler, 1, mem.load_i32(sc + layout.PBRT_SCENE_SPP), seed)
+        film_camera.sampler_set_resolution(sampler, 1, 1)
+    }
     let hbase: i64 = iter as i64 * ppi
     if lights_2 == 0 {
         return
     }
     var pi: i64 = start
     while !(pi >= end) {
+        if force {
+            film_camera.sampler_start_pixel(sampler, pi as i32, -1 - iter, 0, 0)
+        }
+        var photon_swl = pass_swl
         let hidx: i64 = hbase + pi
         let ul: f32 = sppm_halton_sample(0, hidx, seed)
         let pick: rec.I32F32Result = lights.light_sampler_sample_remapped(shoot_ls, rec.zero_vec3f(), rec.zero_vec3f(), ul, p_l_a)
@@ -834,8 +851,13 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         acos = 1.0 as f32
                         ro0 = le_p
                     }
-                    let vbsc: rec.F32x4 = splat4(acos / ((p_l * le_pp) * le_pd))
-                    let beta0: rec.F32x4 = vec.fmul_f32x4(le_L, vbsc)
+                    let denom = (p_l * le_pp) * le_pd
+                    if !(denom > 0.0 as f32) {
+                        pi = pi + 1
+                        continue
+                    }
+                    let numerator = vec.fmul_f32x4(le_L, splat4(acos))
+                    let beta0 = vec.fdiv_f32x4(numerator, splat4(denom))
                     var depth: i32 = 0
                     var hdim: i32 = 5
                     var beta: rec.F32x4 = beta0
@@ -859,8 +881,103 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
                         var mats: usize = scene_mats
                         let uvd = footprint.at_hit(projection, si, path_time, 0)
-                        let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+                        if depth > 0 {
+                            sppm_to_grid(si_p, gbounds, gr_p, gx_a, gy_a, gz_a)
+                            let gx: i32 = mem.load_i32(gx_a)
+                            let gy: i32 = mem.load_i32(gy_a)
+                            let gz: i32 = mem.load_i32(gz_a)
+                            let h: i32 = sppm_grid_hash(gx, gy, gz, hash_size)
+                            let head: usize = mem.load_usize(grid + h as u32 as i64 as usize * 8)
+                            let wi_ph: rec.Vec3f = linalg_shims.vec3_neg(rd)
+                            var node: usize = head
+                            var exit_node_loop: i32 = 0
+                            loop {
+                                if node == 0 {
+                                    exit_node_loop = 0
+                                    break
+                                }
+                                let next_node: usize = mem.load_usize(node + layout.SPPM_GRID_NODE_NEXT)
+                                if !sppm_same_cell(node, gx, gy, gz) {
+                                    node = next_node
+                                    continue
+                                }
+                                let pidx32: i32 = mem.load_i32(node + layout.SPPM_GRID_NODE_PIDX)
+                                let pix: usize = pixels + pidx32 as u32 as i64 as usize * layout.SPPM_PIXEL_SIZE
+                                let rad: f32 = mem.load_f32(pix + layout.SPPM_PIXEL_RADIUS)
+                                let vp_p: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_P)
+                                let diff: rec.Vec3f = linalg_shims.vec3_sub(vp_p, si_p)
+                                if sppm_in_radius(diff, rad) {
+                                    let vp_wo: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_WO)
+                                    let vp_ns: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_NS)
+                                    let vp_dp: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_DPDU)
+                                    let vp_uv: rec.Vec2f = codec.read_vec2f(pix + layout.SPPM_PIXEL_VP_UV)
+                                    let vp_mid: i32 = mem.load_i32(pix + layout.SPPM_PIXEL_VP_MAT_ID)
+                                    let vp_beta: rec.F32x4 = codec.read_f32x4(pix + layout.SPPM_PIXEL_VP_BETA)
+                                    let vp_tri: i32 = mem.load_i32(pix + layout.SPPM_PIXEL_VP_TRI_IDX)
+                                    let vpm_ok0: bool = vp_mid >= 0
+                                    var hit_rgb: rec.Vec3f = rec.zero_vec3f()
+                                    if vpm_ok0 && (vp_mid < n_mats) {
+                                        var vp_mats = scene_mats
+                                        if force {
+                                            let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
+                                            let reflectance = codec.read_f32x4(rho + pidx32 as usize * 16)
+                                            vp_mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                                            bxdf.diffuse_spectrum(vp_mats, reflectance)
+                                        }
+                                        // Evaluate the visible point with the camera's
+                                        // original texture filter across photon deposits.
+                                        var vp_uvd = rec.zero_texture_diffs()
+                                        if stored_diffs != 0 {
+                                            vp_uvd = codec.read_texture_diffs(stored_diffs + pidx32 as usize * layout.TEXTURE_DIFFS_SIZE)
+                                        }
+                                        let f_vp: rec.F32x4 = bxdf.bsdf_f_diff(vp_mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_uvd, vp_wo, wi_ph, lams, 0)
+                                        let phi0: rec.F32x4 = vec.fmul_f32x4(beta, f_vp)
+                                        let pblk: i32 = spectrum.spec_is_black(phi0)
+                                        if pblk == 0 {
+                                            let hero = mem.load_i32(pix + layout.SPPM_PIXEL_VP_HERO) != 0
+                                            let swl = if hero { spectrum.swl_terminate_secondary(photon_swl) } else { photon_swl }
+                                            let rgb = sppm_output_rgb(vec.fmul_f32x4(vp_beta, phi0), vctx, swl)
+                                            let cr: f32 = rgb.x
+                                            let cg: f32 = rgb.y
+                                            let cb: f32 = rgb.z
+                                            let sr: f32 = cr - cr
+                                            let sg: f32 = cg - cg
+                                            let sb: f32 = cb - cb
+                                            let o0: bool = sr == 0.0 as f32
+                                            let o1: bool = sg == 0.0 as f32
+                                            let o2: bool = sb == 0.0 as f32
+                                            let finite: rec.Vec3f = if (o0 && o1) && o2 { rgb } else { rec.zero_vec3f() }
+                                            hit_rgb = finite
+                                        } else {
+                                            hit_rgb = rec.zero_vec3f()
+                                        }
+                                    } else {
+                                        hit_rgb = rec.zero_vec3f()
+                                    }
+                                    if log == 0 {
+                                        sppm_deposit(accs, pidx32, hit_rgb)
+                                    } else {
+                                        let used: i32 = mem.load_i32(log)
+                                        mem.store_i32(log, used + 1)
+                                        if !(used as u32 < 4096 as u32) {
+                                            exit_node_loop = 1
+                                            break
+                                        }
+                                        let entry_ptr: usize = log + layout.SPPM_BLOCK_HITS + used as usize * layout.SPPM_DEPOSIT_SIZE
+                                        let event0: rec.SPPMDeposit = rec.SPPMDeposit { pixel: pidx32, value: rec.zero_vec3f() }
+                                        let event: rec.SPPMDeposit = vec.with_sppmdeposit_1(event0, hit_rgb)
+                                        codec.write_sppmdeposit(entry_ptr, event)
+                                    }
+                                }
+                                node = next_node
+                            }
+                            if exit_node_loop != 0 {
+                                exit_b_loop = 1
+                                break
+                            }
+                        }
+                        let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                         let pm_ok0: bool = mat_id0 >= 0
                         let pm_ok1: bool = mat_id0 < n_mats
                         let pm_ok2: bool = mats != 0
@@ -896,103 +1013,8 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                             ro = iro
                             continue
                         }
-                        if depth > 0 {
-                            let in_g: i32 = sppm_to_grid(si_p, gbounds, gr_p, gx_a, gy_a, gz_a)
-                            if in_g != 0 {
-                                let gx: i32 = mem.load_i32(gx_a)
-                                let gy: i32 = mem.load_i32(gy_a)
-                                let gz: i32 = mem.load_i32(gz_a)
-                                let h: i32 = sppm_grid_hash(gx, gy, gz, hash_size)
-                                let head: usize = mem.load_usize(grid + h as u32 as i64 as usize * 8)
-                                let wi_ph: rec.Vec3f = linalg_shims.vec3_neg(rd)
-                                var node: usize = head
-                                var exit_node_loop: i32 = 0
-                                loop {
-                                    if node == 0 {
-                                        exit_node_loop = 0
-                                        break
-                                    }
-                                    let next_node: usize = mem.load_usize(node + layout.SPPM_GRID_NODE_NEXT)
-                                    let pidx32: i32 = mem.load_i32(node + layout.SPPM_GRID_NODE_PIDX)
-                                    let pix: usize = pixels + pidx32 as u32 as i64 as usize * layout.SPPM_PIXEL_SIZE
-                                    let rad: f32 = mem.load_f32(pix + layout.SPPM_PIXEL_RADIUS)
-                                    let vp_p: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_P)
-                                    let diff: rec.Vec3f = linalg_shims.vec3_sub(vp_p, si_p)
-                                    let d2: f32 = linalg_shims.vec3_len_sq(diff)
-                                    if d2 <= (rad * rad) {
-                                        let vp_wo: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_WO)
-                                        let vp_ns: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_NS)
-                                        let vp_dp: rec.Vec3f = codec.read_vec3f(pix + layout.SPPM_PIXEL_VP_DPDU)
-                                        let vp_uv: rec.Vec2f = codec.read_vec2f(pix + layout.SPPM_PIXEL_VP_UV)
-                                        let vp_mid: i32 = mem.load_i32(pix + layout.SPPM_PIXEL_VP_MAT_ID)
-                                        let vp_beta: rec.F32x4 = codec.read_f32x4(pix + layout.SPPM_PIXEL_VP_BETA)
-                                        let vp_tri: i32 = mem.load_i32(pix + layout.SPPM_PIXEL_VP_TRI_IDX)
-                                        let vpm_ok0: bool = vp_mid >= 0
-                                        var hit_rgb: rec.Vec3f = rec.zero_vec3f()
-                                        if vpm_ok0 && (vp_mid < n_mats) {
-                                            var vp_mats = scene_mats
-                                            if sampler != 0 {
-                                                let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
-                                                let reflectance = codec.read_f32x4(rho + pidx32 as usize * 16)
-                                                vp_mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                                                bxdf.diffuse_spectrum(vp_mats, reflectance)
-                                            }
-                                            // Evaluate the visible point with the camera's
-                                            // original texture filter across photon deposits.
-                                            var vp_uvd = rec.zero_texture_diffs()
-                                            if stored_diffs != 0 {
-                                                vp_uvd = codec.read_texture_diffs(stored_diffs + pidx32 as usize * layout.TEXTURE_DIFFS_SIZE)
-                                            }
-                                            let f_vp: rec.F32x4 = bxdf.bsdf_f_diff(vp_mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_uvd, vp_wo, wi_ph, lams, 0)
-                                            let phi0: rec.F32x4 = vec.fmul_f32x4(beta, f_vp)
-                                            let pblk: i32 = spectrum.spec_is_black(phi0)
-                                            if pblk == 0 {
-                                                let rgb: rec.Vec3f = sppm_spec_to_rgb_mat(vec.fmul_f32x4(vp_beta, phi0), row_r, row_g, row_b)
-                                                let cr: f32 = rgb.x
-                                                let cg: f32 = rgb.y
-                                                let cb: f32 = rgb.z
-                                                let sr: f32 = cr - cr
-                                                let sg: f32 = cg - cg
-                                                let sb: f32 = cb - cb
-                                                let o0: bool = sr == 0.0 as f32
-                                                let o1: bool = sg == 0.0 as f32
-                                                let o2: bool = sb == 0.0 as f32
-                                                let finite: rec.Vec3f = if (o0 && o1) && o2 { rgb } else { rec.zero_vec3f() }
-                                                hit_rgb = finite
-                                            } else {
-                                                hit_rgb = rec.zero_vec3f()
-                                            }
-                                        } else {
-                                            hit_rgb = rec.zero_vec3f()
-                                        }
-                                        if log == 0 {
-                                            sppm_deposit(accs, pidx32, hit_rgb)
-                                        } else {
-                                            let used: i32 = mem.load_i32(log)
-                                            mem.store_i32(log, used + 1)
-                                            if !(used as u32 < 4096 as u32) {
-                                                // A replay will supply the deposits. Complete the remaining
-                                                // paths to advance this worker's sampler in the same order.
-                                                if sampler != 0 {
-                                                    mem.store_i32(log, 4097)
-                                                    break
-                                                }
-                                                exit_node_loop = 1
-                                                break
-                                            }
-                                            let entry_ptr: usize = log + layout.SPPM_BLOCK_HITS + used as usize * layout.SPPM_DEPOSIT_SIZE
-                                            let event0: rec.SPPMDeposit = rec.SPPMDeposit { pixel: pidx32, value: rec.zero_vec3f() }
-                                            let event: rec.SPPMDeposit = vec.with_sppmdeposit_1(event0, hit_rgb)
-                                            codec.write_sppmdeposit(entry_ptr, event)
-                                        }
-                                    }
-                                    node = next_node
-                                }
-                                if exit_node_loop != 0 {
-                                    exit_b_loop = 1
-                                    break
-                                }
-                            }
+                        if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
+                            photon_swl = spectrum.swl_terminate_secondary(photon_swl)
                         }
                         let f17_p: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                         let hb_p: bool = (f17_p & - 16) != 0
@@ -1001,7 +1023,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         }
                         let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                         let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
-                        if sampler != 0 {
+                        if force {
                             let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
                             diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, sampler)
                             mats = forced
@@ -1098,11 +1120,7 @@ fn sppm_photon_worker(start: i64, end: i64, tid: i32, batch: usize) {
         mem.store_i32(log, 0)
         let lo: i64 = first + (i << 6)
         let hi: i64 = ffi.umin_i64(lo + 64, ppi)
-        let sampler = sampler_for_worker(ctx, tid)
-        if sampler != 0 {
-            mem.copy(replay_sampler(ctx, i), sampler, layout.PBRT_SAMPLER_SIZE)
-        }
-        sppm_trace_block(lo, hi, log, ctx, sampler)
+        sppm_trace_block(lo, hi, log, ctx)
         let next: i64 = i + 1
         i = next
     }
@@ -1111,7 +1129,7 @@ fn sppm_photon_worker(start: i64, end: i64, tid: i32, batch: usize) {
 fn sppm_shoot_photons(ctx: usize, logs: usize, accs: usize, ppi: i64) {
     let batch: usize = mem.stack(layout.SPPM_BATCH_SIZE, 8)
     if logs == 0 {
-        sppm_trace_block(0, ppi, 0, ctx, sampler_for_worker(ctx, 0))
+        sppm_trace_block(0, ppi, 0, ctx)
         return
     }
     let basep: usize = batch + layout.SPPM_BATCH_FIRST
@@ -1129,7 +1147,7 @@ fn sppm_shoot_photons(ctx: usize, logs: usize, accs: usize, ppi: i64) {
             if n as u32 > 4096 as u32 {
                 let lo: i64 = first + (i << 6)
                 let hi: i64 = ffi.umin_i64(lo + 64, ppi)
-                sppm_trace_block(lo, hi, 0, ctx, replay_sampler(ctx, i))
+                sppm_trace_block(lo, hi, 0, ctx)
             } else {
                 var j: i32 = 0
                 while j as u32 < n as u32 {
@@ -1177,7 +1195,8 @@ fn sppm_bounds_worker(start: i64, end: i64, tid: i32, vctx: usize) {
             if bvp != 0 {
                 let br: f32 = mem.load_f32(bp + layout.SPPM_PIXEL_RADIUS)
                 let bpp: rec.Vec3f = codec.read_vec3f(bp + layout.SPPM_PIXEL_VP_P)
-                let brv: rec.Vec3f = linalg_shims.vec3_make(br, br, br)
+                let br_up = ffi.lml_next_float_up(br)
+                let brv = linalg_shims.vec3_make(br_up, br_up, br_up)
                 let bmn: rec.Vec3f = linalg_shims.vec3_sub(bpp, brv)
                 let bmx: rec.Vec3f = linalg_shims.vec3_add(bpp, brv)
                 let gb1: rec.Bounds3f = linalg_shims.bounds3_union_pt(gbox, bmn)
@@ -1214,7 +1233,7 @@ fn sppm_upd_pixels_worker(start: i64, end: i64, tid: i32, vctx: usize) {
         let ua: usize = accs + ui as usize * layout.SPPM_PHOTON_ACC_SIZE
         let um_p: usize = ua + layout.SPPM_PHOTON_ACC_COUNT
         let uvp_p: usize = up + layout.SPPM_PIXEL_VP_VALID
-        let m: i32 = mem.load_i32(um_p)
+        let m: i64 = mem.load_i64(um_p)
         if m > 0 {
             let ur_p: usize = up + layout.SPPM_PIXEL_RADIUS
             let ut_p: usize = up + layout.SPPM_PIXEL_TAU
@@ -1236,16 +1255,16 @@ fn sppm_upd_pixels_worker(start: i64, end: i64, tid: i32, vctx: usize) {
             let tau_sum: rec.Vec3f = linalg_shims.vec3_add(tau_old, phi_v)
             let r2_new: f32 = r_new * r_new
             let r2_old: f32 = r_old * r_old
-            let tx2: f32 = tau_sum.x * r2_new
-            let ty2: f32 = tau_sum.y * r2_new
-            let tz2: f32 = tau_sum.z * r2_new
-            let tx1: f32 = tx2 / r2_old
-            let ty1: f32 = ty2 / r2_old
-            let tau_new: rec.Vec3f = linalg_shims.vec3_make(tx1, ty1, tz2 / r2_old)
+            let shrink = r_new / r_old
+            let factor = shrink * shrink
+            let tx = sppm_shrink_flux(tau_sum.x, r2_new, r2_old, factor)
+            let ty = sppm_shrink_flux(tau_sum.y, r2_new, r2_old, factor)
+            let tz = sppm_shrink_flux(tau_sum.z, r2_new, r2_old, factor)
+            let tau_new = linalg_shims.vec3_make(tx, ty, tz)
             mem.store_f32(ur_p, r_new)
             mem.store_f32(un_p, n_new)
             codec.write_vec3f(ut_p, tau_new)
-            mem.store_i32(um_p, 0)
+            mem.store_i64(um_p, 0)
             mem.store_f32(up0, 0.0 as f32)
             mem.store_f32(up1, 0.0 as f32)
             mem.store_f32(up2, 0.0 as f32)
@@ -1265,9 +1284,7 @@ fn sppm_write_film_worker(start: i64, end: i64, tid: i32, vctx: usize) {
     let x1: i32 = mem.load_i32(vctx + layout.SPPM_CTX_X1)
     let full_w: i32 = mem.load_i32(vctx + layout.SPPM_CTX_FULL_W)
     let full_h: i32 = mem.load_i32(vctx + layout.SPPM_CTX_FULL_H)
-    let max_comp: f32 = mem.load_f32(vctx + layout.SPPM_CTX_MAX_COMP)
     let film_pix: usize = mem.load_usize(vctx + layout.SPPM_CTX_FILM_PIX)
-    let n_mc: f32 = -max_comp
     let iterations: i32 = mem.load_i32(vctx + layout.SPPM_CTX_ITER)
     let photons: f32 = (iterations as u32 as i64 * ppi) as u64 as f32
     let nf: f32 = iterations as u32 as f32
@@ -1289,24 +1306,9 @@ fn sppm_write_film_worker(start: i64, end: i64, tid: i32, vctx: usize) {
             let wrad: f32 = mem.load_f32(wpix + layout.SPPM_PIXEL_RADIUS)
             let wld: rec.Vec3f = codec.read_vec3f(wpix + layout.SPPM_PIXEL_LD)
             let wtau: rec.Vec3f = codec.read_vec3f(wpix + layout.SPPM_PIXEL_TAU)
-            let den: f32 = np_pi * (wrad * wrad)
-            let den_pos: bool = den > 0.0 as f32
-            let safe_den: f32 = if den_pos { den } else { 1.0 as f32 }
-            let r_dir: f32 = wld.x / nf
-            let r_ind: f32 = if den_pos { wtau.x / safe_den } else { 0.0 as f32 }
-            let r0: f32 = r_dir + r_ind
-            let g_dir: f32 = wld.y / nf
-            let g_ind: f32 = if den_pos { wtau.y / safe_den } else { 0.0 as f32 }
-            let g0: f32 = g_dir + g_ind
-            let b_dir: f32 = wld.z / nf
-            let b_ind: f32 = if den_pos { wtau.z / safe_den } else { 0.0 as f32 }
-            let b0: f32 = b_dir + b_ind
-            let r1: f32 = if r0 < max_comp { r0 } else { max_comp }
-            let g1: f32 = if g0 < max_comp { g0 } else { max_comp }
-            let b1: f32 = if b0 < max_comp { b0 } else { max_comp }
-            let rf: f32 = if r1 > n_mc { r1 } else { n_mc }
-            let gf: f32 = if g1 > n_mc { g1 } else { n_mc }
-            let bf: f32 = if b1 > n_mc { b1 } else { n_mc }
+            let rf = wld.x / nf + sppm_indirect(wtau.x, np_pi, wrad)
+            let gf = wld.y / nf + sppm_indirect(wtau.y, np_pi, wrad)
+            let bf = wld.z / nf + sppm_indirect(wtau.z, np_pi, wrad)
             let w_ok0: bool = wx >= 0
             if (w_ok0 && (wx < full_w)) && hp_ok {
                 let v0: rec.F32x4 = rec.F32x4 { x: rf, y: 0.0, z: 0.0, w: 0.0 }
@@ -1334,10 +1336,6 @@ pub fn render_sppm_film(sc: usize) -> f32 {
     let y0_r: i32 = mem.load_i32(film + layout.PBRT_FILM_Y0)
     let x1_r: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1_r: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
-    let ir_raw: f32 = mem.load_f32(film + layout.PBRT_FILM_IMAGING_RATIO)
-    let ir_eff: f32 = if ir_raw > 0.0 as f32 { ir_raw } else { 1.0 as f32 }
-    let ir_v: rec.F32x4 = splat4(ir_eff)
-    let max_comp: f32 = mem.load_f32(film + layout.PBRT_FILM_MAX_COMPONENT)
     let film_pix: usize = mem.load_usize(film + layout.PBRT_FILM_PIXELS)
     let fwb: bool = full_w <= 0
     let fhb: bool = full_h <= 0
@@ -1421,15 +1419,13 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                 light_setup.light_sampler_free(shoot_ls)
                             } else {
                                 let bounds_bytes = nt64 * layout.SPPM_BOUNDS_RED_SIZE as i64
-                                // Stash one sampled BSDF per visible point and the per-worker
-                                // camera sampler used by GetBSDF during photon shooting.
                                 let force = diffuse.enabled(sc)
                                 // The forced diffuse spectrum already contains the
                                 // filtered result. Otherwise retain the projection
                                 // until the photon pass has evaluated the BSDF.
                                 let store_diffs = !force && mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES) != 0
                                 let diff_bytes = if store_diffs { npix * layout.TEXTURE_DIFFS_SIZE as i64 } else { 0 as i64 }
-                                let extra = if force { npix * 16 + (nt64 + 128) * layout.PBRT_SAMPLER_SIZE as i64 } else { 0 as i64 }
+                                let extra = if force { npix * 16 as i64 } else { 0 as i64 }
                                 let b_red = ffi.lml_alloc_zero(bounds_bytes + extra + diff_bytes)
                                 if b_red != 0 {
                                     var ia: i32 = 0
@@ -1459,9 +1455,7 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     let c15_1: usize = ctx + layout.SPPM_CTX_GRID_RES + 4
                                     let c15_2: usize = ctx + layout.SPPM_CTX_GRID_RES + 8
                                     let c16: usize = ctx + layout.SPPM_CTX_PASS_SWL
-                                    let c22_0: usize = ctx + layout.SPPM_CTX_RGB_MAT
-                                    let c22_1: usize = ctx + layout.SPPM_CTX_RGB_MAT + 16
-                                    let c22_2: usize = ctx + layout.SPPM_CTX_RGB_MAT + 32
+                                    film_camera.film_output_matrix(film, ctx + layout.SPPM_CTX_RGB_MAT)
                                     mem.store_usize(ctx + layout.SPPM_CTX_SC, sc)
                                     mem.store_usize(ctx + layout.SPPM_CTX_PIXELS, pixels)
                                     mem.store_usize(ctx + layout.SPPM_CTX_SHOOT_LS, shoot_ls)
@@ -1471,28 +1465,8 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     footprint.init(sc, ctx + layout.SPPM_CTX_PROJECTION)
                                     let stored_diffs = if store_diffs { b_red + bounds_bytes as usize } else { 0 as usize }
                                     mem.store_usize(ctx + layout.SPPM_CTX_VP_DIFFS, stored_diffs)
-                                    mem.store_usize(ctx + layout.SPPM_CTX_RHO, 0)
-                                    mem.store_usize(ctx + layout.SPPM_CTX_SAMPLERS, 0)
-                                    mem.store_usize(ctx + layout.SPPM_CTX_REPLAY, 0)
-                                    if force {
-                                        let rho = b_red + bounds_bytes as usize
-                                        let slots = rho + npix as usize * 16
-                                        let replay = slots + nt as usize * layout.PBRT_SAMPLER_SIZE
-                                        mem.store_usize(ctx + layout.SPPM_CTX_RHO, rho)
-                                        mem.store_usize(ctx + layout.SPPM_CTX_SAMPLERS, slots)
-                                        mem.store_usize(ctx + layout.SPPM_CTX_REPLAY, replay)
-                                        let sk = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
-                                        let spp = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
-                                        let sampler_seed = mem.load_i32(sc + layout.PBRT_SCENE_SEED)
-                                        var worker: i32 = 0
-                                        while worker < nt {
-                                            let slot = slots + worker as usize * layout.PBRT_SAMPLER_SIZE
-                                            scene.scene_init_sampler(sc, slot, sk, spp, sampler_seed)
-                                            film_camera.sampler_set_resolution(slot, full_w, full_h)
-                                            film_camera.sampler_start_pixel(slot, 0, 0, 0, 0)
-                                            worker = worker + 1
-                                        }
-                                    }
+                                    let rho: usize = if force { b_red + bounds_bytes as usize } else { 0 }
+                                    mem.store_usize(ctx + layout.SPPM_CTX_RHO, rho)
                                     mem.store_i32(ctx + layout.SPPM_CTX_X0, x0)
                                     mem.store_i32(ctx + layout.SPPM_CTX_Y0, y0)
                                     mem.store_i32(ctx + layout.SPPM_CTX_CW, cw)
@@ -1508,7 +1482,6 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     mem.store_i32(ctx + layout.SPPM_CTX_X1, x1)
                                     mem.store_i32(ctx + layout.SPPM_CTX_FULL_W, full_w)
                                     mem.store_i32(ctx + layout.SPPM_CTX_FULL_H, full_h)
-                                    mem.store_f32(ctx + layout.SPPM_CTX_MAX_COMP, max_comp)
                                     mem.store_usize(ctx + layout.SPPM_CTX_FILM_PIX, film_pix)
                                     var iter: i32 = 0
                                     while !(iter >= n_iters) {
@@ -1518,28 +1491,6 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                         let u_lam: f32 = if fixed_wave { 0.5 as f32 } else { sampled_lam }
                                         let pass_swl: rec.SampledWavelengths = film_aux.film_wavelengths(film, u_lam)
                                         codec.write_sampled_wavelengths(c16, pass_swl)
-                                        let rgb_e0: rec.Vec3f = film_camera.film_spectrum_to_sensor_rgb(film, rec.F32x4 { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, pass_swl)
-                                        let rgb_e1: rec.Vec3f = film_camera.film_spectrum_to_sensor_rgb(film, rec.F32x4 { x: 0.0 as f32, y: 1.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, pass_swl)
-                                        let rgb_e2: rec.Vec3f = film_camera.film_spectrum_to_sensor_rgb(film, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32, w: 0.0 as f32 }, pass_swl)
-                                        let rgb_e3: rec.Vec3f = film_camera.film_spectrum_to_sensor_rgb(film, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 1.0 as f32 }, pass_swl)
-                                        let rr_0: rec.F32x4 = rec.F32x4 { x: rgb_e0.x, y: 0.0, z: 0.0, w: 0.0 }
-                                        let rr_1: rec.F32x4 = vec.with_f32x4_1(rr_0, rgb_e1.x)
-                                        let rr_2: rec.F32x4 = vec.with_f32x4_2(rr_1, rgb_e2.x)
-                                        let rr_3: rec.F32x4 = vec.with_f32x4_3(rr_2, rgb_e3.x)
-                                        let rg_0: rec.F32x4 = rec.F32x4 { x: rgb_e0.y, y: 0.0, z: 0.0, w: 0.0 }
-                                        let rg_1: rec.F32x4 = vec.with_f32x4_1(rg_0, rgb_e1.y)
-                                        let rg_2: rec.F32x4 = vec.with_f32x4_2(rg_1, rgb_e2.y)
-                                        let rg_3: rec.F32x4 = vec.with_f32x4_3(rg_2, rgb_e3.y)
-                                        let rb_0: rec.F32x4 = rec.F32x4 { x: rgb_e0.z, y: 0.0, z: 0.0, w: 0.0 }
-                                        let rb_1: rec.F32x4 = vec.with_f32x4_1(rb_0, rgb_e1.z)
-                                        let rb_2: rec.F32x4 = vec.with_f32x4_2(rb_1, rgb_e2.z)
-                                        let rb_3: rec.F32x4 = vec.with_f32x4_3(rb_2, rgb_e3.z)
-                                        let rr_s: rec.F32x4 = vec.fmul_f32x4(rr_3, ir_v)
-                                        let rg_s: rec.F32x4 = vec.fmul_f32x4(rg_3, ir_v)
-                                        let rb_s: rec.F32x4 = vec.fmul_f32x4(rb_3, ir_v)
-                                        codec.write_f32x4(c22_0, rr_s)
-                                        codec.write_f32x4(c22_1, rg_s)
-                                        codec.write_f32x4(c22_2, rb_s)
                                         ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(sppm_camera_worker), ctx)
                                         ffi.lml_parallel_for(0, b_chunks, 1, mem.function(sppm_bounds_worker), ctx)
                                         let empty_b: rec.Bounds3f = linalg_shims.bounds3_empty()
@@ -1591,12 +1542,9 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                             if max_d > 0.0 as f32 {
                                                 let bgr: i32 = sppm_safe_clamp_i32(max_d / max_r, 1, 2147483647)
                                                 let bgrf: f32 = bgr as f32
-                                                let rx0: f32 = bgrf * gx_d
-                                                let ry0: f32 = bgrf * gy_d
-                                                let rz0: f32 = bgrf * gz_d
-                                                let rx1: f32 = rx0 / max_d
-                                                let ry1: f32 = ry0 / max_d
-                                                let rz1: f32 = rz0 / max_d
+                                                let rx1 = sppm_axis_resolution(bgrf, gx_d, max_d)
+                                                let ry1 = sppm_axis_resolution(bgrf, gy_d, max_d)
+                                                let rz1 = sppm_axis_resolution(bgrf, gz_d, max_d)
                                                 let rxi_c: i32 = sppm_safe_clamp_i32(rx1, 1, 2147483647)
                                                 let ryi_c: i32 = sppm_safe_clamp_i32(ry1, 1, 2147483647)
                                                 let rzi_c: i32 = sppm_safe_clamp_i32(rz1, 1, 2147483647)
@@ -1629,6 +1577,8 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     }
                                     mem.store_i32(c10, n_iters)
                                     ffi.lml_parallel_for(y0 as i64, y1 as i64, 16, mem.function(sppm_write_film_worker), ctx)
+                                    let flags = film + layout.PBRT_FILM_FLAGS
+                                    mem.store_i32(flags, mem.load_i32(flags) | 2048)
                                     var fa: i32 = 0
                                     loop {
                                         ffi.lml_arena_free(arenas + fa as i64 as usize * layout.PBRT_ARENA_SIZE)

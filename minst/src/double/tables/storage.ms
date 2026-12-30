@@ -94,12 +94,12 @@ pub fn lengths() -> usize {
     return embedded_renderer() + 23864
 }
 
-pub fn lens_cnt() -> usize {
+pub fn lens_slots() -> usize {
     return mem.static_zero(4, 4)
 }
 
 pub fn lens_stacks() -> usize {
-    return mem.static_zero(49920, 8)
+    return mem.static_zero(50816, 8)
 }
 
 pub fn log_level() -> usize {

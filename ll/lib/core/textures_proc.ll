@@ -20,7 +20,7 @@
 
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
 declare float @pbrt_safe_acosf(float) memory(none)
-declare float @lml_atan2f(float, float) memory(none)
+declare float @pbrt_cpu_atan2f(float, float) memory(none)
 declare float @llvm.sqrt.f32(float)
 
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
@@ -29,8 +29,8 @@ declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(argmem: 
 declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
-declare float @lml_sinf(float)
-declare float @lml_logf(float) nounwind memory(none)
+declare float @pbrt_cpu_sinf(float)
+declare float @pbrt_cpu_logf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_lerp(float, float, float)
 declare float @pbrt_perlin_noise3(float, float, float)
@@ -202,7 +202,7 @@ polar:
   %cyl = icmp eq i32 %kind, 2
   br i1 %cyl, label %cylinder, label %sphere
 cylinder:
-  %angle = call float @lml_atan2f(float %y, float %x)
+  %angle = call float @pbrt_cpu_atan2f(float %y, float %x)
   %offset = fadd float f0x40490FDB, %angle
   %cu = fmul float %offset, f0x3E22F983
   br label %gradients
@@ -212,7 +212,7 @@ sphere:
   %nu_y = extractvalue %struct.Vec3f %unit, 1
   %nz = extractvalue %struct.Vec3f %unit, 2
   %theta = call float @pbrt_safe_acosf(float %nz)
-  %phi0 = call float @lml_atan2f(float %nu_y, float %nx)
+  %phi0 = call float @pbrt_cpu_atan2f(float %nu_y, float %nx)
   %neg = fcmp olt float %phi0, 0.0
   %phi1 = fadd float %phi0, f0x40C90FDB
   %phi = select i1 %neg, float %phi1, float %phi0
@@ -287,7 +287,7 @@ entry:
   %len2 = call float @llvm.maxnum.f32(float %lx, float %ly)
   %has_size = fcmp ogt float %len2, 0.0
   %safe_len = select i1 %has_size, float %len2, float 1.0
-  %ln = call float @lml_logf(float %safe_len)
+  %ln = call float @pbrt_cpu_logf(float %safe_len)
   %log2 = fmul float %ln, f0x3FB8AA3B
   %half = fmul float %log2, 0.5
   %n0 = fsub float -1.0, %half
@@ -727,7 +727,7 @@ do_marble:
   %py_m = extractvalue %struct.Vec3f %pm, 1
   %m_arg.mul = fmul float %mb_f2, %fm
   %m_arg = fadd float %py_m, %m_arg.mul
-  %sm = call float @lml_sinf(float %m_arg)
+  %sm = call float @pbrt_cpu_sinf(float %m_arg)
   %t0_m = fadd float 1.0, %sm
   %t_m = fmul float 0.5, %t0_m
   ; Piecewise-linear palette lookup over 9 marble stops (indices 0..8)

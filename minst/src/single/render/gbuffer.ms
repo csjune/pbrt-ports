@@ -96,7 +96,7 @@ pub fn visible_capture(visible: usize, film: usize, cam: usize, time: f32, si: u
         let xf = animated.transform_at(cam, time, frame)
         let inv = xf + layout.TRANSFORM_INVERSE
         linalg_shims.mat4_transpose(xf, normal_mat)
-        let cp: rec.Vec3f = linalg_shims.mat4_apply_point(inv, p)
+        let cp: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(inv, p)
         let cn: rec.Vec3f = linalg_shims.mat4_apply_vec(normal_mat, n0)
         let cns: rec.Vec3f = linalg_shims.mat4_apply_vec(normal_mat, ns0)
         let cx: rec.Vec3f = linalg_shims.mat4_apply_vec(inv, dx)

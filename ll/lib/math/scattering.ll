@@ -29,31 +29,20 @@ declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 
 ; ============================================================================
-; Fast Zero-CRT Transcendentals (Branchless Cephes SinCos, Estrin Log)
+; CPU trigonometry shared with the geometric samplers
 ; ============================================================================
 
-; Full-range scalar pair. Do not substitute the sampling approximation.
-declare void @lml_sincosf(float, ptr captures(none), ptr captures(none)) nounwind memory(argmem: write)
+declare { float, float } @pbrt_cpu_sincos_pairf(float) nounwind memory(none)
 
 define dso_local { float, float } @pbrt_sincos(float %x) alwaysinline nounwind memory(none) {
 entry:
-  %sp = alloca float, align 8
-  %cp = alloca float, align 8
-  call void @lml_sincosf(float %x, ptr %sp, ptr %cp)
-  %s = load float, ptr %sp, align 8
-  %c = load float, ptr %cp, align 8
-  %a = insertvalue { float, float } poison, float %s, 0
-  %pair = insertvalue { float, float } %a, float %c, 1
-  ret { float, float } %pair
+  %result = call { float, float } @pbrt_cpu_sincos_pairf(float %x)
+  ret { float, float } %result
 }
-
-; Same angle reduction as the geometric samplers.
-; Returns { sin(x), cos(x) }.
-declare { float, float } @lml_sampling_sincosf(float) nounwind
 
 define dso_local { float, float } @pbrt_fast_sincosf(float %x) alwaysinline nounwind memory(none) {
 entry:
-  %result = call { float, float } @lml_sampling_sincosf(float %x)
+  %result = call { float, float } @pbrt_cpu_sincos_pairf(float %x)
   ret { float, float } %result
 }
 
@@ -663,7 +652,7 @@ build_dir:
   %s2 = fadd float 1.0, %s2_prod
   %st = call float @lml_safe_sqrtf(float %s2)
   %phi = fmul float f0x40C90FDB, %u1
-  %sincos = call {float, float} @lml_sampling_sincosf(float %phi)
+  %sincos = call {float, float} @pbrt_cpu_sincos_pairf(float %phi)
   %sp = extractvalue {float, float} %sincos, 0
   %cp = extractvalue {float, float} %sincos, 1
   %lx = fmul float %st, %cp

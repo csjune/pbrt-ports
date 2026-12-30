@@ -96,7 +96,7 @@ declare i1 @llvm.expect.i1(i1, i1)
 declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare void @pbrt_exr_set_default_render_time_sec(float)
-declare double @lml_log(double) memory(none)
+declare float @pbrt_cpu_logf(float) memory(none)
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @pbrt_clampf(float, float, float) memory(none)
@@ -116,7 +116,7 @@ declare %struct.Ray @pbrt_camera_generate_ray_weighted(ptr, %struct.Vec2f, %stru
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
 declare <4 x float> @pbrt_film_sample_bounds(ptr captures(none)) nounwind memory(argmem: read)
-declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+declare double @llvm.ceil.f64(double) nounwind memory(none)
 declare void @pbrt_film_alloc_splats(ptr)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
 declare i32 @pbrt_scene_write_film(ptr, ptr, float)
@@ -264,12 +264,7 @@ entry:
   %neg = fneg float %a
   %r = call float @llvm.fma.f32(float %a, float %neg, float 1.0)
   %arg = call float @llvm.maxnum.f32(float %r, float f0x00800000)
-  ; CPU ErfInv consumes one rounded binary32 logarithm. A one-ulp error
-  ; in the fast logf kernel perturbs primary samples (#201). Round the
-  ; wider kernel here, before evaluating the original float polynomial.
-  %arg_d = fpext float %arg to double
-  %log_d = call double @lml_log(double %arg_d)
-  %t = fptrunc double %log_d to float
+  %t = call float @pbrt_cpu_logf(float %arg)
   %outer = fcmp olt float %t, -6.125
   br i1 %outer, label %tail, label %middle
 
@@ -598,6 +593,12 @@ have_lambda:
 
   %u_time = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
   %u_lens = call %struct.Vec2f @pbrt_mlt_sampler_get_2d(ptr %ms)
+  ; t == 1 samples the camera from the light subpath, independently
+  ; of whether the primary lens sample would have passed the stop.
+  %independent_camera = icmp eq i32 %t, 1
+  br i1 %independent_camera, label %gen_light, label %gen_camera
+
+gen_camera:
   %ray = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pr, %struct.Vec2f %u_lens, float %u_time, ptr %w_cam_a)
   %w_cam = load float, ptr %w_cam_a, align 4
   %w_cam_ok = fcmp ogt float %w_cam, 0.0
@@ -612,9 +613,13 @@ cam_w_ok:
   br i1 %cam_ok, label %gen_light, label %ret_zero
 
 gen_light:
+  %camera_weight = phi float [ 1.0, %have_lambda ], [ %w_cam, %cam_w_ok ]
   call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 1)
   %n_light = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %power_ls, <4 x float> %lams, ptr %ms, ptr @pbrt_mlt_sampler_get_1d, ptr @pbrt_mlt_sampler_get_2d, i32 %s, ptr %light_verts, ptr %cam_md, float %fallback)
-  %light_ok = icmp eq i32 %n_light, %s
+  ; s == 1 obtains its own sample from the camera subpath.
+  %independent_light = icmp eq i32 %s, 1
+  %complete_light = icmp eq i32 %n_light, %s
+  %light_ok = or i1 %independent_light, %complete_light
   br i1 %light_ok, label %do_connect, label %ret_zero
 
 do_connect:
@@ -632,9 +637,7 @@ scale_l:
   %nstrat_f = sitofp i32 %n_strat to float
   %vns = call <4 x float> @splat4(float %nstrat_f)
   %L_s = fmul <4 x float> %L0, %vns
-  %is_t1 = icmp eq i32 %t, 1
-  %w_eff = select i1 %is_t1, float 1.0, float %w_cam
-  %vw_cam = call <4 x float> @splat4(float %w_eff)
+  %vw_cam = call <4 x float> @splat4(float %camera_weight)
   %L_out = fmul <4 x float> %L_s, %vw_cam
   ret <4 x float> %L_out
 
@@ -721,6 +724,42 @@ done:
   ret void
 }
 
+define dso_local i64 @pbrt_mlt_chain_mutations(i64 %n_tot_mut, i64 %n_chains, i64 %ci) nounwind memory(none) alwaysinline {
+entry:
+  ; The remainder and the chain index are both smaller than 2^31.
+  %base = udiv i64 %n_tot_mut, %n_chains
+  %rem = urem i64 %n_tot_mut, %n_chains
+  %offset = mul nuw i64 %ci, %rem
+  %phase = urem i64 %offset, %n_chains
+  %next = add nuw i64 %phase, %rem
+  %carry = icmp uge i64 %next, %n_chains
+  %extra = zext i1 %carry to i64
+  %n_mut = add nuw i64 %base, %extra
+  ret i64 %n_mut
+}
+
+; Round the continuous sample area only after multiplying by mutations per
+; pixel. Return zero for a non-positive, non-finite or unrepresentable budget.
+define dso_local i64 @pbrt_mlt_mutation_budget(float %area, i32 %mpp, ptr captures(none) %density) nounwind alwaysinline {
+entry:
+  %ad = fpext float %area to double
+  %md = sitofp i32 %mpp to double
+  %product = fmul double %ad, %md
+  %budget = call double @llvm.ceil.f64(double %product)
+  %positive = fcmp ogt double %budget, 0.0
+  %fits = fcmp olt double %budget, 9223372036854775808.0
+  %ok = and i1 %positive, %fits
+  br i1 %ok, label %valid, label %invalid
+valid:
+  %total = fptosi double %budget to i64
+  %ratio = fdiv double %budget, %ad
+  %d = fptrunc double %ratio to float
+  store float %d, ptr %density, align 4
+  ret i64 %total
+invalid:
+  ret i64 0
+}
+
 define internal void @mlt_chain_worker(i64 %start, i64 %end, i32 %tid, ptr readonly captures(none) %vctx) nounwind {
 entry:
   %local_paths = alloca [128 x %struct.BDPTVertex], align 16
@@ -777,15 +816,7 @@ c_loop:
 
 c_init:
   ; floor((i+1)*N/K) - floor(i*N/K), without overflowing the products.
-  ; The remainder and the chain index are both smaller than 2^31.
-  %base = udiv i64 %n_tot_mut, %n_chains
-  %rem = urem i64 %n_tot_mut, %n_chains
-  %offset = mul nuw i64 %ci, %rem
-  %phase = urem i64 %offset, %n_chains
-  %next = add nuw i64 %phase, %rem
-  %carry = icmp uge i64 %next, %n_chains
-  %extra = zext i1 %carry to i64
-  %n_mut = add nuw i64 %base, %extra
+  %n_mut = call i64 @pbrt_mlt_chain_mutations(i64 %n_tot_mut, i64 %n_chains, i64 %ci)
   %has_m = icmp sgt i64 %n_mut, 0
   br i1 %has_m, label %c_seed, label %c_next
 
@@ -880,6 +911,7 @@ entry:
   %bdist = alloca %struct.MLTBootstrap, align 8
   %cam_md = alloca %struct.PbrtCamMinDiff, align 4
   %bctx = alloca %struct.MLTBootCtx, align 8
+  %density = alloca float, align 4
   %cctx = alloca %struct.MLTChainCtx, align 8
 
   %t0 = call i64 @lml_time_monotonic_ns()
@@ -927,7 +959,7 @@ setup:
   %max_depth = select i1 %md_lt, i32 0, i32 %md_r
   %nd = add i32 %max_depth, 1
 
-  ; v4 truncates the FP32 area once, *before* multiplying by mutations/pixel.
+  ; MLT samples the continuous filter support of the cropped film.
   %bounds = call <4 x float> @pbrt_film_sample_bounds(ptr %film)
   %xmin = extractelement <4 x float> %bounds, i32 0
   %ymin = extractelement <4 x float> %bounds, i32 1
@@ -939,21 +971,10 @@ setup:
   %valid_w = fcmp ogt float %width, 0.0
   %valid_h = fcmp ogt float %height, 0.0
   %both = and i1 %valid_w, %valid_h
-  %fits = fcmp olt float %area, f0x5F000000
+  %n_tot_mut = call i64 @pbrt_mlt_mutation_budget(float %area, i32 %mut_pp, ptr %density)
+  %fits = icmp sgt i64 %n_tot_mut, 0
   %valid = and i1 %both, %fits
-  br i1 %valid, label %setup_dims, label %fail_early
-
-fail_early:
-  call void @pbrt_light_sampler_free(ptr %power_ls)
-  br label %done_empty
-
-setup_dims:
-  %npix = fptosi float %area to i64
-  %mpp64 = zext i32 %mut_pp to i64
-  %product = call { i64, i1 } @llvm.smul.with.overflow.i64(i64 %npix, i64 %mpp64)
-  %n_tot_mut = extractvalue { i64, i1 } %product, 0
-  %overflow = extractvalue { i64, i1 } %product, 1
-  br i1 %overflow, label %fail_early, label %parameters
+  br i1 %valid, label %parameters, label %size_error
 
 parameters:
   %has_iface = call i32 @pbrt_scene_has_interface(ptr %sc)
@@ -1086,7 +1107,7 @@ run_chains_go:
 
   call void @lml_parallel_for(i64 0, i64 %n_chains, i64 1, ptr @mlt_chain_worker, ptr %cctx)
 
-  %mppf = sitofp i32 %mut_pp to float
+  %mppf = load float, ptr %density, align 4
   %splat_sc = fdiv float %b, %mppf
   call void @pbrt_film_scale_splats(ptr %film, float %splat_sc)
   br label %free_alias

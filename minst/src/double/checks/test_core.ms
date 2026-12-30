@@ -60,7 +60,7 @@ fn check_triangle_tangents(width: f64, z: f64, expected: f64) {
     let normals: usize = mem.stack(72, 16)
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
-    let b: rec.Vec3f = rec.Vec3f { x: width, y: 0.0 as f64, z: z }
+    let b: rec.Vec3f = rec.Vec3f { x: width, y: 0.0 as f64, z }
     codec.write_vec3f(positions, rec.zero_vec3f())
     codec.write_vec3f(positions + 24, b)
     codec.write_vec3f(positions + 48, rec.Vec3f { x: 0.0 as f64, y: 1.0 as f64, z: 0.0 as f64 })
@@ -68,7 +68,7 @@ fn check_triangle_tangents(width: f64, z: f64, expected: f64) {
     codec.write_vec3f(normals, normal)
     codec.write_vec3f(normals + 24, normal)
     codec.write_vec3f(normals + 48, normal)
-    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: positions, normals: normals, uv: 0, indices: fixtures.triangle_light_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions, normals, uv: 0, indices: fixtures.triangle_light_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
     let rd: rec.Vec3f = rec.Vec3f { x: 0.0 as f64, y: 0.0 as f64, z: -1.0 as f64 }
     shapes.tri_fill_si(mesh, 0, 0, rd, 1.0 as f64, 0.5 as f64, 0.25 as f64, 0.25 as f64, si)
     chk_vec3_eq(codec.read_vec3f(si + layout.SURFACE_INTERACTION_DPDU), b)
@@ -1061,6 +1061,13 @@ fn test_disk_interval() {
     if hit != 0 {
         c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_T) == 1.0)
         c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_DPDV) == -0.9)
+        // The mix hash uses the exact wo bits, including the sign of zero.
+        // v4 scales all three components of the disk's radial derivative.
+        let wo = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+        let dpdv = codec.read_vec3f(si + layout.SURFACE_INTERACTION_DPDV)
+        c_check(mem.f64_bits(wo.x) == 0x8000000000000000)
+        c_check(mem.f64_bits(wo.y) == 0x8000000000000000)
+        c_check(mem.f64_bits(dpdv.z) == 0x8000000000000000)
     }
     c_end()
 }

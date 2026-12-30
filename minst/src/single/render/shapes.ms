@@ -746,29 +746,6 @@ fn mat4_apply_point_affine(m: usize, p: rec.Vec3f) -> rec.Vec3f {
     return ra
 }
 
-fn mat4_apply_vec_affine(m: usize, v: rec.Vec3f) -> rec.Vec3f {
-    let vv0: rec.F32x4 = vec.with_f32x4_0(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, v.x)
-    let vv1: rec.F32x4 = vec.with_f32x4_1(vv0, v.y)
-    let vv: rec.F32x4 = vec.with_f32x4_2(vv1, v.z)
-    let r0: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS)
-    let r1: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS + 16)
-    let r2: rec.F32x4 = codec.read_f32x4(m + layout.SQUARE_MATRIX4_ROWS + 32)
-    let p0: rec.F32x4 = vec.fmul_f32x4(r0, vv)
-    let p1: rec.F32x4 = vec.fmul_f32x4(r1, vv)
-    let p2: rec.F32x4 = vec.fmul_f32x4(r2, vv)
-    let a0: rec.F32x4 = vec.swizzle_f32x4_0_1_4_5(p0, p1)
-    let a1: rec.F32x4 = vec.swizzle_f32x4_2_3_6_7(p0, p1)
-    let s01: rec.F32x4 = vec.fadd_f32x4(a0, a1)
-    let b0: rec.F32x4 = vec.swizzle_f32x4_0_1_4_5(p2, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let b1: rec.F32x4 = vec.swizzle_f32x4_2_3_6_7(p2, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let s23: rec.F32x4 = vec.fadd_f32x4(b0, b1)
-    let even: rec.F32x4 = vec.swizzle_f32x4_0_2_4_6(s01, s23)
-    let odd: rec.F32x4 = vec.swizzle_f32x4_1_3_5_7(s01, s23)
-    let res4: rec.F32x4 = vec.fadd_f32x4(even, odd)
-    let r: rec.Vec3f = linalg_shims.vec3_make(res4.x, res4.y, res4.z)
-    return r
-}
-
 fn mat4_apply_normal_inline(mi: usize, n: rec.Vec3f) -> rec.Vec3f {
     let r0: rec.F32x4 = codec.read_f32x4(mi + layout.SQUARE_MATRIX4_ROWS)
     let r1: rec.F32x4 = codec.read_f32x4(mi + layout.SQUARE_MATRIX4_ROWS + 16)
@@ -1643,7 +1620,9 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
             let sc_k0: f32 = ir_k - rad_k
             let dvx_k = if rh_pos { (px_k * sc_k0) / r_hit } else { sc_k0 }
             let dvy_k = if rh_pos { (py_k * sc_k0) / r_hit } else { 0.0 as f32 }
-            let dpdv_k: rec.Vec3f = linalg_shims.vec3_make(dvx_k, dvy_k, 0.0 as f32)
+            // Scaling the radial derivative also determines the sign of its z component.
+            let dvz_k = if rh_pos { 0.0 * sc_k0 } else { 0.0 }
+            let dpdv_k = linalg_shims.vec3_make(dvx_k, dvy_k, dvz_k)
             let n_k: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
             let pe_k: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
             raw_p = p_k
@@ -1719,12 +1698,14 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
     let render: rec.Vec3fVec3fResult = transform_hit_bounds(m, object.a, object.b)
     let n_w0: rec.Vec3f = mat4_apply_normal_inline(mi_fin, n_obj)
     let n_w: rec.Vec3f = intersection.normalize_interaction_direction(n_w0)
-    let dpdu_w: rec.Vec3f = mat4_apply_vec_affine(m, dpdu_obj)
-    let dpdv_w: rec.Vec3f = mat4_apply_vec_affine(m, dpdv_obj)
+    // MixMaterial hashes the bits of wo. A translation times zero
+    // would erase negative zero on an axis-aligned camera ray.
+    let dpdu_w: rec.Vec3f = linalg_shims.mat4_apply_vec(m, dpdu_obj)
+    let dpdv_w: rec.Vec3f = linalg_shims.mat4_apply_vec(m, dpdv_obj)
     let wo0: rec.Vec3f = linalg_shims.vec3_neg(rd)
-    let wo_obj0: rec.Vec3f = mat4_apply_vec_affine(mi_fin, wo0)
+    let wo_obj0: rec.Vec3f = linalg_shims.mat4_apply_vec(mi_fin, wo0)
     let wo_obj: rec.Vec3f = intersection.normalize_interaction_direction(wo_obj0)
-    let wo_w0: rec.Vec3f = mat4_apply_vec_affine(m, wo_obj)
+    let wo_w0: rec.Vec3f = linalg_shims.mat4_apply_vec(m, wo_obj)
     let wo: rec.Vec3f = intersection.normalize_interaction_direction(wo_w0)
     let dndu: rec.Vec3f = mat4_apply_normal_inline(mi_fin, dn.a)
     let dndv: rec.Vec3f = mat4_apply_normal_inline(mi_fin, dn.b)

@@ -1509,6 +1509,8 @@ entry:
   ret void
 }
 
+declare i1 @llvm.is.fpclass.f32(float, i32 immarg)
+
 define internal void @test_disk_interval() nounwind {
 entry:
   %disk = alloca %struct.PbrtShape, align 32
@@ -1543,6 +1545,20 @@ check:
   %expected = fdiv float -9.0, 10.0
   %slope = fcmp oeq float %vx, %expected
   call void @c_check(i1 %slope)
+  ; The mix hash uses the exact wo bits, including the sign of zero.
+  ; v4 scales all three components of the disk's radial derivative.
+  %wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %wx = extractvalue %struct.Vec3f %wo, 0
+  %wy = extractvalue %struct.Vec3f %wo, 1
+  %vz_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6, i32 2
+  %vz = load float, ptr %vz_p, align 4
+  %wx_neg_zero = call i1 @llvm.is.fpclass.f32(float %wx, i32 32)
+  %wy_neg_zero = call i1 @llvm.is.fpclass.f32(float %wy, i32 32)
+  %vz_neg_zero = call i1 @llvm.is.fpclass.f32(float %vz, i32 32)
+  call void @c_check(i1 %wx_neg_zero)
+  call void @c_check(i1 %wy_neg_zero)
+  call void @c_check(i1 %vz_neg_zero)
   br label %end
 end:
   call void @c_end()

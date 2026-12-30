@@ -1154,39 +1154,6 @@ do_div:
   ret %struct.Vec3f %rp
 }
 
-define internal %struct.Vec3f @mat4_apply_vec_affine(ptr noalias readonly captures(none) %m, %struct.Vec3f %v) nounwind memory(argmem: read) alwaysinline {
-entry:
-  %vx = extractvalue %struct.Vec3f %v, 0
-  %vy = extractvalue %struct.Vec3f %v, 1
-  %vz = extractvalue %struct.Vec3f %v, 2
-  %vv0 = insertelement <4 x float> zeroinitializer, float %vx, i32 0
-  %vv1 = insertelement <4 x float> %vv0, float %vy, i32 1
-  %vv = insertelement <4 x float> %vv1, float %vz, i32 2
-  %r0p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
-  %r1p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
-  %r2p = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 2
-  %r0 = load <4 x float>, ptr %r0p, align 16
-  %r1 = load <4 x float>, ptr %r1p, align 16
-  %r2 = load <4 x float>, ptr %r2p, align 16
-  %p0 = fmul <4 x float> %r0, %vv
-  %p1 = fmul <4 x float> %r1, %vv
-  %p2 = fmul <4 x float> %r2, %vv
-  %a0 = shufflevector <4 x float> %p0, <4 x float> %p1, <4 x i32> <i32 0, i32 1, i32 4, i32 5>
-  %a1 = shufflevector <4 x float> %p0, <4 x float> %p1, <4 x i32> <i32 2, i32 3, i32 6, i32 7>
-  %s01 = fadd <4 x float> %a0, %a1
-  %b0 = shufflevector <4 x float> %p2, <4 x float> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 4, i32 5>
-  %b1 = shufflevector <4 x float> %p2, <4 x float> zeroinitializer, <4 x i32> <i32 2, i32 3, i32 6, i32 7>
-  %s23 = fadd <4 x float> %b0, %b1
-  %even = shufflevector <4 x float> %s01, <4 x float> %s23, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
-  %odd = shufflevector <4 x float> %s01, <4 x float> %s23, <4 x i32> <i32 1, i32 3, i32 5, i32 7>
-  %res4 = fadd <4 x float> %even, %odd
-  %rx = extractelement <4 x float> %res4, i32 0
-  %ry = extractelement <4 x float> %res4, i32 1
-  %rz = extractelement <4 x float> %res4, i32 2
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
-  ret %struct.Vec3f %r
-}
-
 define internal %struct.Vec3f @mat4_apply_normal_inline(ptr noalias readonly captures(none) %mi, %struct.Vec3f %n) nounwind memory(argmem: read) alwaysinline {
 entry:
   %nx = extractvalue %struct.Vec3f %n, 0
@@ -2384,7 +2351,8 @@ fill_dsk:
   %tangent_x = select i1 %rh_pos, float %px_k, float %rad_k
   %tangent_y = select i1 %rh_pos, float %py_k, float 0.0
   %npm_k = fneg float %pm_k
-  %dux_k = fmul float %npm_k, %tangent_y
+  %dux_off_center = fmul float %npm_k, %tangent_y
+  %dux_k = select i1 %rh_pos, float %dux_off_center, float 0.0
   %duy_k = fmul float %pm_k, %tangent_x
   %dpdu_k = call %struct.Vec3f @pbrt_vec3_make(float %dux_k, float %duy_k, float 0.0)
   %sc_k0 = fsub float %ir_k, %rad_k
@@ -2395,7 +2363,10 @@ fill_dsk:
   %dvy_k0 = fdiv float %sy_k, %safe_r_hit
   %dvx_k = select i1 %rh_pos, float %dvx_k0, float %sc_k0
   %dvy_k = select i1 %rh_pos, float %dvy_k0, float 0.0
-  %dpdv_k = call %struct.Vec3f @pbrt_vec3_make(float %dvx_k, float %dvy_k, float 0.0)
+  ; Scaling the radial derivative also determines the sign of its z component.
+  %sz_k = fmul float 0.0, %sc_k0
+  %dvz_k = select i1 %rh_pos, float %sz_k, float 0.0
+  %dpdv_k = call %struct.Vec3f @pbrt_vec3_make(float %dvx_k, float %dvy_k, float %dvz_k)
   %n_k = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %pe_k = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
   br label %finish
@@ -2473,12 +2444,14 @@ finish:
   %pe_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
   %n_w0 = call %struct.Vec3f @mat4_apply_normal_inline(ptr %mi_fin, %struct.Vec3f %n_obj)
   %n_w = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %n_w0)
-  %dpdu_w = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %dpdu_obj)
-  %dpdv_w = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %dpdv_obj)
+  ; MixMaterial hashes the bits of wo. A translation times zero
+  ; would erase negative zero on an axis-aligned camera ray.
+  %dpdu_w = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %dpdu_obj)
+  %dpdv_w = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %dpdv_obj)
   %wo0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_obj0 = call %struct.Vec3f @mat4_apply_vec_affine(ptr %mi_fin, %struct.Vec3f %wo0)
+  %wo_obj0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_fin, %struct.Vec3f %wo0)
   %wo_obj = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo_obj0)
-  %wo_w0 = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %wo_obj)
+  %wo_w0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %wo_obj)
   %wo = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo_w0)
   ; Like Transform::operator()(SurfaceInteraction), only normalize the
   ; surface normal. Its derivatives use the plain inverse transpose.

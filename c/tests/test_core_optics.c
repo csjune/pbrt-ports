@@ -865,6 +865,24 @@ static void test_complex_fresnel(void) {
     }
 }
 
+static void test_ggx_cutoffs(void) {
+    // CPU v4 uses binary32 literals for the GGX cutoffs in both precisions.
+    Float threshold = PBRT_F(1.0) / 1000;
+    EXPECT_TRUE(tr_is_smooth(tr_make(0, threshold)) == (threshold < (Float)1e-3f));
+    TrowbridgeReitz narrow = tr_make(0, 0.25);
+    EXPECT_TRUE(narrow.alpha_x == (Float)1e-4f);
+    tr_regularize(&narrow);
+    EXPECT_TRUE(narrow.alpha_x == (Float)0.1f && narrow.alpha_y == (Float)0.3f);
+
+    TrowbridgeReitz tr = tr_make(1, 1);
+    EXPECT_TRUE(tr_D(tr, vec3(1, 0, PBRT_F(1.0) / 10000)) == 0);
+    // After normalization, wh.z lies between 0.99999f and 0.99999 in FP64.
+    Vec3f tilted = tr_sample_wm(tr, vec3(PBRT_F(0.004474), 0, 1), vec2(0.25, 0));
+    EXPECT_TRUE(tilted.x > PBRT_F(0.5));
+    Vec3f rim = tr_sample_wm(tr, vec3(0, 0, 1), vec2(1, 0));
+    EXPECT_TRUE(rim.z == v3_norm(vec3(1, 0, 1e-6f)).z);
+}
+
 static void test_ggx_rounded_pole(void) {
     // Normalize((0.0002,0,1)) still has z == 1 in FP32. The projected
     // azimuth is undefined there and v4 uses sin^2(theta) == 0.
@@ -2037,6 +2055,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(rgb_table_interpolation);
     TEST_RUN(spectrum_and_nikon_d850);
     TEST_RUN(complex_fresnel);
+    TEST_RUN(ggx_cutoffs);
     TEST_RUN(ggx_rounded_pole);
     TEST_RUN(rough_conductor_bounce);
     TEST_RUN(frame_dielectric_conductor_parity);

@@ -2560,6 +2560,33 @@ fn check_triangle_emission(light: usize, mesh: usize) {
     c_check(y_ok)
 }
 
+// CPU v4 uses binary32 literals for the GGX cutoffs in both precisions.
+fn test_ggx_cutoffs() {
+    c_begin(mem.literal("core/ggx_cutoffs"))
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 16)
+    mem.fill(mat, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(mat + layout.PBRT_MATERIAL_KIND, 2)
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ETA, 1.5)
+    let threshold: f64 = 1.0 as f64 / 1000.0 as f64
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_V, threshold)
+    c_check((bxdf.dielectric_is_smooth_reg(mat, 0) != 0) == (threshold < 1e-3 as f32 as f64))
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_V, 0.25)
+    bxdf.material_bake(mat, 0, 0)
+    c_check(mem.load_f64(mat + layout.PBRT_MATERIAL_BAKED3) == 1e-4 as f32 as f64)
+    let regular = scattering.tr_regularize(rec.TrowbridgeReitz { alpha_x: 0.0, alpha_y: 0.25 })
+    c_check(regular.alpha_x == 0.1 as f32 as f64)
+    c_check(regular.alpha_y == 0.3 as f32 as f64)
+    let tr = rec.TrowbridgeReitz { alpha_x: 1.0, alpha_y: 1.0 }
+    let grazing = rec.Vec3f { x: 1.0, y: 0.0, z: 1.0 as f64 / 10000.0 as f64 }
+    c_check(scattering.tr_d(tr, grazing) == 0.0 as f64)
+    // After normalization, wh.z lies between 0.99999f and 0.99999 in FP64.
+    let tilted = scattering.tr_sample_wm(tr, rec.Vec3f { x: 0.004474, y: 0.0, z: 1.0 }, rec.Vec2f { x: 0.25, y: 0.0 })
+    c_check(tilted.x > 0.5 as f64)
+    let rim = scattering.tr_sample_wm(tr, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }, rec.Vec2f { x: 1.0, y: 0.0 })
+    c_check(rim.z == mem.f64_from_bits(0x3eb0c6f79ffff6c7))
+    c_end()
+}
+
 fn check_knot(knots: usize, size: i32, x: f64, idx: i32, left: f64, right: f64) {
     let pw: rec.ParamWeight = bssrdf.measured_param_weights(knots, size, x)
     let a: bool = pw.index == idx
@@ -4055,6 +4082,7 @@ pub fn test_core_all() {
     test_raster()
     test_mesh_dimensions()
     test_spline_order()
+    test_ggx_cutoffs()
     test_measured_knots()
     test_measured_brdf()
     test_uv_order()

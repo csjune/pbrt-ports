@@ -4049,6 +4049,60 @@ declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr cap
 ; rounded products. A cutout can distinguish even adjacent UV values.
 declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr) nounwind memory(read, argmem: readwrite)
 
+declare i32 @pbrt_dielectric_is_smooth_reg(ptr captures(none), i32) nounwind memory(read)
+declare %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeReitz) nounwind memory(none)
+declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f) nounwind memory(none)
+declare float @pbrt_tr_d(%struct.TrowbridgeReitz, %struct.Vec3f) nounwind memory(none)
+@n_ggx_cutoffs = private unnamed_addr constant [17 x i8] c"core/ggx_cutoffs\00"
+
+; CPU v4 uses binary32 literals for the GGX cutoffs in both precisions.
+define internal void @test_ggx_cutoffs() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  call void @c_begin(ptr @n_ggx_cutoffs)
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  store i32 2, ptr %mat, align 4
+  %eta = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  store float 1.5, ptr %eta, align 4
+  %rv = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
+  %threshold = fdiv float 1.0, 1000.0
+  store float %threshold, ptr %rv, align 4
+  %smooth = call i32 @pbrt_dielectric_is_smooth_reg(ptr %mat, i32 0)
+  %want_smooth = fcmp olt float %threshold, f0x3A83126F
+  %actual_smooth = icmp ne i32 %smooth, 0
+  %smooth_ok = icmp eq i1 %want_smooth, %actual_smooth
+  call void @c_check(i1 %smooth_ok)
+  store float 0.25, ptr %rv, align 4
+  call void @pbrt_material_bake(ptr %mat, ptr null, i32 0)
+  %baked = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 16
+  %ax = load float, ptr %baked, align 4
+  %narrow = fcmp oeq float %ax, f0x38D1B717
+  call void @c_check(i1 %narrow)
+  %regular = call %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeReitz { float 0.0, float 0.25 })
+  %low = extractvalue %struct.TrowbridgeReitz %regular, 0
+  %high = extractvalue %struct.TrowbridgeReitz %regular, 1
+  %low_ok = fcmp oeq float %low, f0x3DCCCCCD
+  %high_ok = fcmp oeq float %high, f0x3E99999A
+  call void @c_check(i1 %low_ok)
+  call void @c_check(i1 %high_ok)
+  %z = fdiv float 1.0, 10000.0
+  %grazing = insertvalue %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float %z, 2
+  %d = call float @pbrt_tr_d(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f %grazing)
+  %d_ok = fcmp oeq float %d, 0.0
+  call void @c_check(i1 %d_ok)
+  ; After normalization, wh.z lies between 0.99999f and 0.99999 in FP64.
+  %tilted = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f { float f0x3B929AA2, float 0.0, float 1.0 }, %struct.Vec2f { float 0.25, float 0.0 })
+  %tx = extractvalue %struct.Vec3f %tilted, 0
+  %tilted_ok = fcmp ogt float %tx, 0.5
+  call void @c_check(i1 %tilted_ok)
+  %rim = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float 1.0, float 0.0 })
+  %rz = extractvalue %struct.Vec3f %rim, 2
+  %rim_ok = fcmp oeq float %rz, f0x358637BD
+  call void @c_check(i1 %rim_ok)
+  call void @c_end()
+  ret void
+}
+
 %struct.ParamWeight = type { i32, float, float }
 declare %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none), i32, float) nounwind memory(argmem: read)
 @n_measured_knots = private unnamed_addr constant [20 x i8] c"core/measured_knots\00"
@@ -6154,6 +6208,7 @@ entry:
   call void @test_raster()
   call void @test_mesh_dimensions()
   call void @test_spline_order()
+  call void @test_ggx_cutoffs()
   call void @test_measured_knots()
   call void @test_measured_brdf()
   call void @test_uv_order()

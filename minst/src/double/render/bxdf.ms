@@ -442,9 +442,9 @@ fn make_tr_aniso(ru_in: f64, rv_in: f64, remap: i32) -> rec.TrowbridgeReitz {
     let av0: f64 = if do_r { rav } else { rv_in }
     let au1: f64 = ffi.maxnum_f64(au0, 0.0)
     let av1: f64 = ffi.maxnum_f64(av0, 0.0)
-    let rough: bool = (if au1 > av1 { au1 } else { av1 }) >= 0.001
-    let au_c: f64 = ffi.maxnum_f64(au1, 0.0001)
-    let av_c: f64 = ffi.maxnum_f64(av1, 0.0001)
+    let rough: bool = (if au1 > av1 { au1 } else { av1 }) >= 0.001 as f32 as f64
+    let au_c: f64 = ffi.maxnum_f64(au1, 0.0001 as f32 as f64)
+    let av_c: f64 = ffi.maxnum_f64(av1, 0.0001 as f32 as f64)
     let au: f64 = if rough { au_c } else { au1 }
     let av: f64 = if rough { av_c } else { av1 }
     let t0: rec.TrowbridgeReitz = rec.TrowbridgeReitz { alpha_x: au, alpha_y: 0.0 }

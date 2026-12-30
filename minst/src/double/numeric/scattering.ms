@@ -230,13 +230,16 @@ pub fn tr_roughness_to_alpha(r: f64) -> f64 {
 
 // TrowbridgeReitzDistribution::Regularize() (v4/src/pbrt/util/scattering.h:199-205)
 pub fn tr_regularize(tr: rec.TrowbridgeReitz) -> rec.TrowbridgeReitz {
+    // The GGX cutoffs are binary32 literals in both precisions.
+    let low: f64 = 0.1 as f32 as f64
+    let high: f64 = 0.3 as f32 as f64
     let ax: f64 = tr.alpha_x
     let ay: f64 = tr.alpha_y
-    let lx: bool = ax < 0.3
-    let axc: f64 = float_bits.clampf(ax * 2.0, 0.1, 0.3)
+    let lx: bool = ax < high
+    let axc: f64 = float_bits.clampf(ax * 2.0, low, high)
     let ax_r: f64 = if lx { axc } else { ax }
-    let ly: bool = ay < 0.3
-    let ayc: f64 = float_bits.clampf(ay * 2.0, 0.1, 0.3)
+    let ly: bool = ay < high
+    let ayc: f64 = float_bits.clampf(ay * 2.0, low, high)
     let ay_r: f64 = if ly { ayc } else { ay }
     let t0: rec.TrowbridgeReitz = rec.TrowbridgeReitz { alpha_x: ax_r, alpha_y: 0.0 }
     let t1: rec.TrowbridgeReitz = vec.with_trowbridge_reitz_1(t0, ay_r)
@@ -269,7 +272,7 @@ pub fn tr_d(tr: rec.TrowbridgeReitz, wm: rec.Vec3f) -> f64 {
     let wz: f64 = wm.z
     let c2: f64 = wz * wz
     let c4: f64 = c2 * c2
-    let grazing: bool = c4 < 1e-16
+    let grazing: bool = c4 < 1e-16 as f32 as f64
     let bad_ax: bool = !(ax > 0.0)
     if grazing || (bad_ax || !(ay > 0.0)) {
         return 0.0
@@ -331,7 +334,7 @@ pub fn tr_sample_wm(tr: rec.TrowbridgeReitz, w: rec.Vec3f, u: rec.Vec2f) -> rec.
     let wh: rec.Vec3f = if negz { nwh0 } else { wh0 }
     let whz: f64 = wh.z
     var t1: rec.Vec3f = rec.zero_vec3f()
-    if whz < 0.99999 {
+    if whz < 0.99999 as f32 as f64 {
         let t: rec.Vec3f = linalg_shims.vec3_cross(rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }, wh)
         let unit: rec.Vec3f = linalg_shims.shading_normalize(t)
         t1 = unit
@@ -359,7 +362,7 @@ pub fn tr_sample_wm(tr: rec.TrowbridgeReitz, w: rec.Vec3f, u: rec.Vec2f) -> rec.
     let nhz: f64 = (pz * whz) + nhz0
     let fx: f64 = ax * nhx
     let fy: f64 = ay * nhy
-    let fz: f64 = float_bits.clampf(nhz, 1e-6, mem.f64_from_bits(0x7ff0000000000000))
+    let fz: f64 = float_bits.clampf(nhz, 1e-6 as f32 as f64, mem.f64_from_bits(0x7ff0000000000000))
     let fy2: f64 = fy * fy
     let xy2: f64 = (fx * fx) + fy2
     let len_value: f64 = ffi.sqrt_f64(xy2 + (fz * fz))

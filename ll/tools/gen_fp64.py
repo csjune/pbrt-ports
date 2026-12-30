@@ -945,6 +945,9 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "call void @check_illuminant(i32 4, double f0x405CDCF5C0000000, double f0x405B867260000000, double f0x4066CA85A0000000)",
                      "call void @check_illuminant(i32 4, double f0x405CDCF4DA898667, double f0x405B86726F8BB278, double f0x4066CA862BD1C597)",
                      "test_core.ll illuminant 4")
+    # Normalize((1, 0, 1e-6f)) at the GGX sampling rim.
+    s = must_replace(s, "%rim_ok = fcmp oeq double %rz, f0x3EB0C6F7A0000000",
+                     "%rim_ok = fcmp oeq double %rz, f0x3EB0C6F79FFFF6C7", "GGX sampling rim")
     # All measured lookups subtract knots in Float, then round the weight.
     s = must_replace(s, "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
                      "double 0.0625, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
@@ -3602,8 +3605,24 @@ def patch_shapes_ext_ll(text: str) -> str:
     return s
 
 
+def keep_float_literals(s: str, function: str, *values: float) -> str:
+    """Restore CPU float literals within one widened function."""
+    match = re.search(rf"^define .* @{re.escape(function)}\(", s, re.M)
+    if not match:
+        raise RuntimeError(f"gen_fp64: expected function {function}")
+    start = match.start()
+    end = s.index("\n}", start)
+    body = s[start:end]
+    for value in values:
+        promoted = widen_f32(int.from_bytes(struct.pack(">f", value), "big"))
+        body = must_replace(body, f64_hex(value), promoted, f"{function} literal {value}f")
+    return s[:start] + body + s[end:]
+
+
 def patch_bxdf_ll(text: str) -> str:
     s = generic_transform(text)
+    s = keep_float_literals(s, "tr_is_smooth", 1e-3)
+    s = keep_float_literals(s, "make_tr_aniso", 1e-3, 1e-4)
     # LayeredBxDF::PDF uses the binary32 literal 0.9f in both precisions.
     for line in ("%omt = fsub double 1.0, ", "%weighted = fmul double "):
         s = must_replace(s, line + "f0x3FECCCCCCCCCCCCD", line + "f0x3FECCCCCC0000000",
@@ -5239,14 +5258,12 @@ def avoid_truncdfhf2(s: str) -> str:
 
 
 def patch_scattering_ll(text: str) -> str:
-    # SampleHenyeyGreenstein compares against the float literal 1e-3f even
-    # for double g. The generic decimal upgrade would move the branch.
-    return must_replace(
-        generic_transform(text),
-        "%iso = fcmp olt double %ag, f0x3F50624DD2F1A9FC",
-        "%iso = fcmp olt double %ag, f0x3F50624DE0000000",
-        "scattering.ll HG isotropic threshold",
-    )
+    # The GGX and Henyey-Greenstein cutoffs are float literals in CPU v4.
+    s = generic_transform(text)
+    s = keep_float_literals(s, "pbrt_tr_regularize", 0.1, 0.3)
+    s = keep_float_literals(s, "pbrt_tr_d", 1e-16)
+    s = keep_float_literals(s, "pbrt_tr_sample_wm", 0.99999, 1e-6)
+    return keep_float_literals(s, "pbrt_hg_sample", 1e-3)
 
 
 def patch_005_ll(text: str) -> str:

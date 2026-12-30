@@ -210,18 +210,19 @@ pub const TrowbridgeReitz = struct {
         return m.cfSqrt(types.fmax(roughness, 0.0));
     }
 
+    // CPU v4 defines the GGX cutoffs as f32 literals in both precisions.
     pub inline fn init(alpha_x_in: Float, alpha_y_in: Float) TrowbridgeReitz {
         var ax = alpha_x_in;
         var ay = alpha_y_in;
-        if (types.fmax(ax, ay) >= 1e-3) {
-            ax = types.fmax(ax, 1e-4);
-            ay = types.fmax(ay, 1e-4);
+        if (types.fmax(ax, ay) >= @as(f32, 1e-3)) {
+            ax = types.fmax(ax, @as(f32, 1e-4));
+            ay = types.fmax(ay, @as(f32, 1e-4));
         }
         return .{ .alpha_x = ax, .alpha_y = ay };
     }
 
     pub inline fn effectivelySmooth(self: TrowbridgeReitz) bool {
-        return types.fmax(self.alpha_x, self.alpha_y) < 1e-3;
+        return types.fmax(self.alpha_x, self.alpha_y) < @as(f32, 1e-3);
     }
 
     pub inline fn isSmooth(self: TrowbridgeReitz) bool {
@@ -230,8 +231,10 @@ pub const TrowbridgeReitz = struct {
 
     /// Exact pbrt-v4 TrowbridgeReitzDistribution::Regularize().
     pub inline fn regularize(self: *TrowbridgeReitz) void {
-        if (self.alpha_x < 0.3) self.alpha_x = types.fclamp(2.0 * self.alpha_x, 0.1, 0.3);
-        if (self.alpha_y < 0.3) self.alpha_y = types.fclamp(2.0 * self.alpha_y, 0.1, 0.3);
+        const lo: Float = @as(f32, 0.1);
+        const hi: Float = @as(f32, 0.3);
+        if (self.alpha_x < hi) self.alpha_x = types.fclamp(2 * self.alpha_x, lo, hi);
+        if (self.alpha_y < hi) self.alpha_y = types.fclamp(2 * self.alpha_y, lo, hi);
     }
 
     /// Keep v4's angular evaluation: at the pole, z can round to 1 even
@@ -239,7 +242,7 @@ pub const TrowbridgeReitz = struct {
     pub inline fn d(self: TrowbridgeReitz, wm: Vec3) Float {
         const tan2 = vm.tan2Theta(wm);
         const cos4 = types.fsqr(vm.cos2Theta(wm));
-        if (m.cfIsinf(tan2) or cos4 < 1e-16) return 0.0;
+        if (m.cfIsinf(tan2) or cos4 < @as(f32, 1e-16)) return 0.0;
         const cx = vm.cosPhi(wm) / self.alpha_x;
         const sy = vm.sinPhi(wm) / self.alpha_y;
         const one_plus_e = 1.0 + tan2 * (cx * cx + sy * sy);
@@ -275,7 +278,7 @@ pub const TrowbridgeReitz = struct {
         var wh = Vec3.init(self.alpha_x * w.x, self.alpha_y * w.y, w.z).norm();
         if (wh.z < 0.0) wh = wh.neg();
 
-        const t1 = if (wh.z < 0.99999)
+        const t1 = if (wh.z < @as(f32, 0.99999))
             Vec3.cross(Vec3.init(0.0, 0.0, 1.0), wh).norm()
         else
             Vec3.init(1.0, 0.0, 0.0);
@@ -291,7 +294,7 @@ pub const TrowbridgeReitz = struct {
         const pz2 = 1.0 - p2;
         const pz: Float = if (pz2 > 0.0) m.cfSqrt(pz2) else 0.0;
         const nh = t1.scale(p.x).add(t2.scale(py)).add(wh.scale(pz));
-        return Vec3.init(self.alpha_x * nh.x, self.alpha_y * nh.y, types.fmax(1e-6, nh.z)).norm();
+        return Vec3.init(self.alpha_x * nh.x, self.alpha_y * nh.y, types.fmax(@as(f32, 1e-6), nh.z)).norm();
     }
 };
 
@@ -2387,6 +2390,25 @@ test "fresnel dielectric reciprocity, TIR, complex SIMD bit-exactness, and momen
     try t.expect(fm1_in > 0.0 and fm1_in < 0.5);
     try t.expect(fm1_out > 0.0 and fm1_out < 0.5);
     try t.expect(fm2_out > 0.0 and fm2_out < 0.5);
+}
+
+test "GGX cutoffs use binary32 literals in both precisions" {
+    const t = std.testing;
+    const threshold: Float = 1.0 / 1000.0;
+    try t.expectEqual(threshold < @as(f32, 1e-3), TrowbridgeReitz.init(0, threshold).isSmooth());
+    var narrow = TrowbridgeReitz.init(0, 0.25);
+    try t.expectEqual(@as(Float, @as(f32, 1e-4)), narrow.alpha_x);
+    narrow.regularize();
+    try t.expectEqual(@as(Float, @as(f32, 0.1)), narrow.alpha_x);
+    try t.expectEqual(@as(Float, @as(f32, 0.3)), narrow.alpha_y);
+
+    const tr = TrowbridgeReitz.init(1, 1);
+    try t.expectEqual(@as(Float, 0), tr.d(Vec3.init(1, 0, 1.0 / 10000.0)));
+    // After normalization, wh.z lies between 0.99999f and 0.99999 in FP64.
+    const tilted = tr.sampleWm(Vec3.init(0.004474, 0, 1), Vec2.init(0.25, 0));
+    try t.expect(tilted.x > 0.5);
+    const rim = tr.sampleWm(Vec3.init(0, 0, 1), Vec2.init(1, 0));
+    try t.expectEqual(Vec3.init(1, 0, @as(f32, 1e-6)).norm().z, rim.z);
 }
 
 test "TrowbridgeReitz GGX VNDF sampling PDF integration and regularize" {

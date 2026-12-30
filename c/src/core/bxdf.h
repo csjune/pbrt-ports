@@ -73,22 +73,24 @@ PBRT_INLINE Float tr_roughness_to_alpha(Float roughness) {
     return cf_sqrt(cf_max(roughness, PBRT_F(0.0)));
 }
 
+/* CPU v4 defines the GGX cutoffs as float literals in both precisions. */
 PBRT_INLINE TrowbridgeReitz tr_make(Float alpha_x, Float alpha_y) {
-    if (cf_max(alpha_x, alpha_y) >= PBRT_F(1e-3)) {
-        alpha_x = cf_max(alpha_x, PBRT_F(1e-4));
-        alpha_y = cf_max(alpha_y, PBRT_F(1e-4));
+    if (cf_max(alpha_x, alpha_y) >= (Float)1e-3f) {
+        alpha_x = cf_max(alpha_x, (Float)1e-4f);
+        alpha_y = cf_max(alpha_y, (Float)1e-4f);
     }
     return (TrowbridgeReitz){ alpha_x, alpha_y };
 }
 
 PBRT_INLINE bool tr_is_smooth(TrowbridgeReitz tr) {
-    return cf_max(tr.alpha_x, tr.alpha_y) < PBRT_F(1e-3);
+    return cf_max(tr.alpha_x, tr.alpha_y) < (Float)1e-3f;
 }
 
 /* Exact pbrt-v4 TrowbridgeReitzDistribution::Regularize() */
 PBRT_INLINE void tr_regularize(TrowbridgeReitz *tr) {
-    if (tr->alpha_x < PBRT_F(0.3)) tr->alpha_x = cf_clamp(PBRT_F(2.0) * tr->alpha_x, PBRT_F(0.1), PBRT_F(0.3));
-    if (tr->alpha_y < PBRT_F(0.3)) tr->alpha_y = cf_clamp(PBRT_F(2.0) * tr->alpha_y, PBRT_F(0.1), PBRT_F(0.3));
+    const Float lo = 0.1f, hi = 0.3f;
+    if (tr->alpha_x < hi) tr->alpha_x = cf_clamp(2 * tr->alpha_x, lo, hi);
+    if (tr->alpha_y < hi) tr->alpha_y = cf_clamp(2 * tr->alpha_y, lo, hi);
 }
 
 /* Keep v4's angular evaluation: at the pole, z can round to 1 even
@@ -96,7 +98,7 @@ PBRT_INLINE void tr_regularize(TrowbridgeReitz *tr) {
 PBRT_INLINE Float tr_D(TrowbridgeReitz tr, Vec3f wm) {
     Float tan2 = pbrt_tan2_theta(wm);
     Float cos4 = cf_sqr(pbrt_cos2_theta(wm));
-    if (cf_isinf(tan2) || cos4 < PBRT_F(1e-16)) return PBRT_F(0.0);
+    if (cf_isinf(tan2) || cos4 < (Float)1e-16f) return PBRT_F(0.0);
     Float cx = pbrt_cos_phi(wm) / tr.alpha_x;
     Float sy = pbrt_sin_phi(wm) / tr.alpha_y;
     Float one_plus_e = PBRT_F(1.0) + tan2 * (cx * cx + sy * sy);
@@ -135,7 +137,7 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
     Vec3f wh = v3_norm((Vec3f){ tr.alpha_x * w.x, tr.alpha_y * w.y, w.z });
     if (wh.z < PBRT_F(0.0)) wh = v3_neg(wh);
 
-    Vec3f t1 = (wh.z < PBRT_F(0.99999)) ? v3_norm(v3_cross(vec3(0, 0, 1), wh))
+    Vec3f t1 = (wh.z < (Float)0.99999f) ? v3_norm(v3_cross(vec3(0, 0, 1), wh))
                                  : vec3(1, 0, 0);
     Vec3f t2 = v3_cross(wh, t1);
 
@@ -149,7 +151,7 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
     Float pz2 = PBRT_F(1.0) - p2;
     Float pz = (pz2 > PBRT_F(0.0)) ? cf_sqrt(pz2) : PBRT_F(0.0);
     Vec3f nh = v3_add(v3_add(v3_scale(t1, p.x), v3_scale(t2, py)), v3_scale(wh, pz));
-    return v3_norm(vec3(tr.alpha_x * nh.x, tr.alpha_y * nh.y, cf_max(PBRT_F(1e-6), nh.z)));
+    return v3_norm(vec3(tr.alpha_x * nh.x, tr.alpha_y * nh.y, cf_max((Float)1e-6f, nh.z)));
 }
 
 /* ============================================================================

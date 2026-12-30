@@ -333,7 +333,7 @@ fn fresnel_complex_spec4(cos_i: f64, eta: rec.F64x4, k: rec.F64x4) -> rec.F64x4 
 pub fn tr_is_smooth(tr: rec.TrowbridgeReitz) -> bool {
     let ax: f64 = tr.alpha_x
     let ay: f64 = tr.alpha_y
-    return !((if ax > ay { ax } else { ay }) >= 0.001)
+    return !((if ax > ay { ax } else { ay }) >= 0.001 as f32 as f64)
 }
 
 // Conductor f(wo, wi) in local shading space

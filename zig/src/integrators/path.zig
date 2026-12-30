@@ -1986,6 +1986,7 @@ fn aoLi(
     ray_count: *i64,
 ) SampledSpectrum {
     _ = nvdb;
+    _ = visible_surf;
     var rd = rd_in;
 
     while (true) {
@@ -1994,10 +1995,18 @@ fn aoLi(
             return spec.specZero();
 
         var si = hit.si;
-        maybeComputeSiDiffs(scene, rctx, &si, &rd, 0, visible_surf);
-        if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
+        // Only mix resolution calls GetBSDF in AO. Ordinary surfaces leave
+        // the sampler and active wavelengths unchanged, even with --force-diffuse.
+        if (scene.materials.isInterface(si.material_id)) {
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
+        }
+        if (scene.materials.isMix(si.material_id)) {
+            maybeComputeSiDiffs(scene, rctx, &si, &rd, 0, null);
+            if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
+                siSkipIntersection(&si, &rd, hit.t_hit);
+                continue;
+            }
         }
 
         // True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator
@@ -2021,7 +2030,6 @@ fn aoLi(
         ray_count.* += 1;
         if (!scene.intersectPAlpha(ao_ray, rctx.ao_max_dist, shapes.alpha_u_hash)) {
             const cos_w = Vec3.dotNormal(wi, n);
-            if (cos_w <= 0.0) return spec.specZero();
             const ill = spec.illuminantSample(rctx.ao_space, swl);
             // Keep v4's rounding at each spectral product and the final division.
             return (spec.specSplat(rctx.ao_illum_scale) * ill * spec.specSplat(cos_w)) /

@@ -1848,11 +1848,20 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
         if (!pbrt_scene_intersect(scene, rd.ray, PBRT_INF, PBRT_ALPHA_U_HASH, &si, &t_hit))
             return spec_zero();
 
-        maybe_compute_si_diffs(scene, rctx, &si, &rd, 0, visible_surf);
-        PbrtBSDF bsdf;
-        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
+        /* AO only calls GetBSDF to resolve a mix. Ordinary surfaces must not
+           consume --force-diffuse samples or terminate secondary wavelengths. */
+        const PbrtMaterial *mat = pbrt_mat_store_get(&scene->materials, si.material_id);
+        if (!mat || mat->kind == PBRT_MAT_NONE) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
+        }
+        if (mat->kind == PBRT_MAT_MIX) {
+            maybe_compute_si_diffs(scene, rctx, &si, &rd, 0, nullptr);
+            PbrtBSDF bsdf;
+            if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
+                si_skip_intersection(&si, &rd, t_hit);
+                continue;
+            }
         }
 
         /* True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator */
@@ -1877,7 +1886,6 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
         ++(*ray_count);
         if (!pbrt_scene_intersect_p(scene, ao_ray, rctx->ao_max_dist, PBRT_ALPHA_U_HASH)) {
             Float cos_w = v3_dot_normal(wi, n);
-            if (cos_w <= PBRT_F(0.0)) return spec_zero();
             SampledSpectrum ill = pbrt_illuminant_sample(rctx->ao_space, swl);
             /* Keep v4's rounding at each spectral product and the final division. */
             return (spec_splat(rctx->ao_illum_scale) * ill * spec_splat(cos_w)) /

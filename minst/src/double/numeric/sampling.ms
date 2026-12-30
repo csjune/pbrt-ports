@@ -99,7 +99,7 @@ pub fn cosine_hemisphere_pdf(cos_theta: f64) -> f64 {
     return result
 }
 
-fn uniform_direction(z: f64, u1: f64) -> rec.Vec3f {
+pub fn uniform_direction(z: f64, u1: f64) -> rec.Vec3f {
     let radius: f64 = ffi.lml_safe_sqrt_f64(1.0 - (z * z))
     let sc: rec.F64F64Result = ffi.lml_sampling_sincos_f64(6.283185307179586 * u1)
     let x: f64 = radius * sc.b

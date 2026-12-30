@@ -738,6 +738,49 @@ fn test_sw_normalization() {
     c_end()
 }
 
+// The CPU samples the bright core and the smooth penumbra separately.
+// Direction PDF evaluation transforms the emitted ray back to light space.
+fn test_spot_oblique() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(8, 8)
+    let pd = mem.stack(8, 8)
+    c_begin(mem.literal("core/spot_oblique"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/spot-tilted.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 1
+    c_check(ready)
+    if ready {
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let ref_p = linalg_shims.vec3_make(-1.125, -0.875, -2.25)
+        let lams = rec.F64x4 { x: 460.0, y: 550.0, z: 625.0, w: 730.0 }
+        let li = lights.light_sample_li(light, 0, ref_p, rec.zero_vec3f(), rec.zero_vec2f(), 0.0, lams, 0)
+        c_check(li.radiance.x == mem.f64_from_bits(0x3f7025eb2003b43e))
+        let u1 = rec.Vec2f { x: 62.5 as f64 / 257.0, y: 238.5 as f64 / 259.0 }
+        let u2 = rec.Vec2f { x: 247.5 as f64 / 256.0, y: 0.0 }
+        let tail = bdpt.light_sample_le(light, 0, u1, u2, 0.0, lams, le)
+        c_check(tail != 0)
+        if tail != 0 {
+            let sample = codec.read_light_le_sample(le)
+            bdpt.light_pdf_le(light, sample.point, rec.zero_vec3f(), sample.direction, 0, pp, pd, rec.zero_vec2f())
+            c_check(sample.point.x == mem.f64_from_bits(0xbfe18f9b13165d33))
+            c_check(sample.direction.x == mem.f64_from_bits(0x3fdb45000ad02a7d))
+            c_check(sample.radiance.x == mem.f64_from_bits(0x3fc7f0f1bdd19eb7))
+            c_check(sample.direction_pdf == mem.f64_from_bits(0x3fff265147efbf77))
+            c_check(mem.load_f64(pd) == mem.f64_from_bits(0x3fff265147efbf78))
+        }
+        let cu = rec.Vec2f { x: 0.5 as f64 / 257.0, y: 0.5 as f64 / 259.0 }
+        let core = bdpt.light_sample_le(light, 0, cu, rec.zero_vec2f(), 0.0, lams, le)
+        c_check(core != 0)
+        if core != 0 {
+            let center = codec.read_light_le_sample(le)
+            c_check(center.direction.x == mem.f64_from_bits(0x3fc6a178ea6e0011))
+            c_check(center.direction_pdf == mem.f64_from_bits(0x400afb0e44fe32d4))
+        }
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 // The predecessor of one rounds up to one at the interval midpoint.
 // A hit exactly at tMax is excluded. Scale dpdv before dividing by r.
 fn test_disk_interval() {
@@ -4138,6 +4181,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_spot_oblique()
     test_disk_interval()
     test_bssrdf_oblique_exit()
     test_bssrdf_probe_limit()

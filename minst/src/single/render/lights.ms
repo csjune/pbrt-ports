@@ -776,6 +776,17 @@ pub fn bdpt_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.
     return r
 }
 
+pub fn spot_falloff(ct: f32, a: f32, b: f32) -> f32 {
+    if ct < a {
+        return 0.0
+    }
+    if ct >= b {
+        return 1.0
+    }
+    let t = (ct - a) / (b - a)
+    return (t * t) * (3.0 as f32 - 2.0 as f32 * t)
+}
+
 fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f32, lams: rec.F32x4, allow_inc: i32, incident: bool, out_n: usize, out_err: usize) -> rec.LightLiSample {
     let pt_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let pn_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -784,7 +795,6 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
     let map_pdf: usize = mem.stack(4, 4)
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
     let f4: usize = light + layout.PBRT_LIGHT_POSITION_OR_DIRECTION
-    let f5: usize = light + layout.PBRT_LIGHT_DIRECTION
     let f6: usize = light + layout.PBRT_LIGHT_P0
     let f7: usize = light + layout.PBRT_LIGHT_P1
     let f9: usize = light + layout.PBRT_LIGHT_FLAGS
@@ -816,7 +826,6 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
         }
         1 => {
             let pos_s: rec.Vec3f = codec.read_vec3f(f4)
-            let ax_s: rec.Vec3f = codec.read_vec3f(f5)
             let c_tot: f32 = mem.load_f32(f6)
             let c_fall: f32 = mem.load_f32(f7)
             let dv_s: rec.Vec3f = linalg_shims.vec3_sub(pos_s, ref_p)
@@ -826,17 +835,12 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             }
             let wi_s: rec.Vec3f = linalg_shims.vec3_normalize(dv_s)
             let nwi_s: rec.Vec3f = linalg_shims.vec3_neg(wi_s)
-            let ct_s: f32 = linalg_shims.vec3_dot(nwi_s, ax_s)
-            if ct_s < c_tot {
+            let local = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nwi_s)
+            let ct_s = linalg_shims.vec3_normalize(local).z
+            let fall = spot_falloff(ct_s, c_tot, c_fall)
+            if !(fall > 0.0) {
                 return rec.zero_light_li_sample()
             }
-            let in_core: bool = ct_s >= c_fall
-            let num_f: f32 = ct_s - c_tot
-            let den_f: f32 = c_fall - c_tot
-            let df_ok: bool = den_f > 0.0 as f32
-            let d0_f: f32 = if df_ok { num_f / den_f } else { 1.0 as f32 }
-            let d2_f: f32 = d0_f * d0_f
-            let fall: f32 = if in_core { 1.0 as f32 } else { d2_f * (3.0 as f32 - (2.0 as f32 * d0_f)) }
             let spec_s: rec.F32x4 = light_eval_illum4(light, rgb, lams)
             let intensity = vec.fmul_f32x4(splat4(fall * scale), spec_s)
             let rs0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fdiv_f32x4(intensity, splat4(d2_s)))

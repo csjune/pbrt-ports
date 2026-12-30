@@ -932,6 +932,21 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%inside = insertvalue %struct.Vec2f zeroinitializer, double f0x3FEFF7CEC0000000, 0",
                      "%inside = insertvalue %struct.Vec2f zeroinitializer, double 0.999, 0",
                      "test_core.ll BSSRDF interior radius")
+    lo = s.index("define internal void @test_spot_oblique()")
+    hi = s.index("\n}", lo)
+    spot = s[lo:hi]
+    for single, double in (
+        ("f0x3F7025E9C0000000", "f0x3F7025EB2003B43E"),
+        ("f0xBFE18F9A40000000", "f0xBFE18F9B13165D33"),
+        ("f0x3FDB450000000000", "f0x3FDB45000AD02A7D"),
+        ("f0x3FC7F0F480000000", "f0x3FC7F0F1BDD19EB7"),
+        ("f0x3FFF265320000000", "f0x3FFF265147EFBF77"),
+        ("f0x3FFF265340000000", "f0x3FFF265147EFBF78"),
+        ("f0x3FC6A17200000000", "f0x3FC6A178EA6E0011"),
+        ("f0x400AFB0DE0000000", "f0x400AFB0E44FE32D4"),
+    ):
+        spot = must_replace(spot, single, double, "test_core.ll tilted spot")
+    s = s[:lo] + spot + s[hi:]
     lo = s.index("define internal void @test_bssrdf_oblique_exit()")
     hi = s.index("\n}", lo)
     oblique = s[lo:hi]
@@ -3737,7 +3752,11 @@ def patch_portal_ll(text: str) -> str:
 
 
 def patch_bdpt_ll(text: str) -> str:
-    return bridge_lml_img_get_channel(generic_transform(text))
+    s = bridge_lml_img_get_channel(generic_transform(text))
+    # NewtonBisection keeps its binary32 tolerance in the double renderer.
+    lo = s.index("define internal double @spot_sample_smoothstep(")
+    hi = s.index("\n}", lo)
+    return s[:lo] + s[lo:hi].replace("f0x3EB0C6F7A0B5ED8D", "f0x3EB0C6F7A0000000") + s[hi:]
 
 
 def patch_mlt_ll(text: str) -> str:

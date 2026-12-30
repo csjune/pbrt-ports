@@ -1227,6 +1227,131 @@ ret0:
 declare float @pbrt_area_pdf(ptr, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_sample_area_pdf(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr captures(none), ptr captures(none)) nounwind
 
+declare float @pbrt_spot_falloff(float, float, float) nounwind memory(none)
+declare %struct.Vec3f @pbrt_uniform_direction(float, float) nounwind memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
+declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
+
+define internal float @spot_smooth_pdf(float %x, float %a, float %b) nounwind memory(none) {
+entry:
+  %below = fcmp ult float %x, %a
+  %above = fcmp ugt float %x, %b
+  %outside = or i1 %below, %above
+  %empty = fcmp uge float %a, %b
+  %skip = or i1 %outside, %empty
+  br i1 %skip, label %zero, label %eval
+zero:
+  ret float 0.0
+eval:
+  %span = fsub float %b, %a
+  %scale = fdiv float 2.0, %span
+  %fall = call float @pbrt_spot_falloff(float %x, float %a, float %b)
+  %pdf = fmul float %scale, %fall
+  ret float %pdf
+}
+
+; Invert the normalized smoothstep CDF in cosine space. As in the CPU's
+; NewtonBisection, test the reduced bracket before taking the next step.
+define internal float @spot_sample_smoothstep(float %u, float %a, float %b) nounwind memory(none) {
+entry:
+  %span = fsub float %b, %a
+  %small = fcmp olt float %u, f0x358637BD
+  %empty = fcmp ule float %span, 0.0
+  %at_a = or i1 %small, %empty
+  br i1 %at_a, label %start, label %chk_b
+start:
+  ret float %a
+chk_b:
+  %remainder = fsub float 1.0, %u
+  %at_b = fcmp olt float %remainder, f0x358637BD
+  br i1 %at_b, label %end, label %init
+end:
+  ret float %b
+init:
+  %offset = fmul float %span, %u
+  %guess = fadd float %a, %offset
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %init ], [ %next, %step ]
+  %lo = phi float [ %a, %init ], [ %new_lo, %step ]
+  %hi = phi float [ %b, %init ], [ %new_hi, %step ]
+  %candidate = phi float [ %guess, %init ], [ %newton, %step ]
+  %above = fcmp ogt float %candidate, %lo
+  %below = fcmp olt float %candidate, %hi
+  %inside = and i1 %above, %below
+  %sum = fadd float %lo, %hi
+  %mid = fmul float 0.5, %sum
+  %x = select i1 %inside, float %candidate, float %mid
+  %d = fsub float %x, %a
+  %t = fdiv float %d, %span
+  %t2 = fmul float %t, %t
+  %t3 = fmul float %t2, %t
+  %t4 = fmul float %t2, %t2
+  %dbl = fmul float 2.0, %t3
+  %cdf = fsub float %dbl, %t4
+  %f = fsub float %cdf, %u
+  %negative = fcmp olt float %f, 0.0
+  %new_lo = select i1 %negative, float %x, float %lo
+  %new_hi = select i1 %negative, float %hi, float %x
+  %width = fsub float %new_hi, %new_lo
+  %narrow = fcmp olt float %width, f0x358637BD
+  %err = call float @llvm.fabs.f32(float %f)
+  %root = fcmp olt float %err, f0x358637BD
+  %done = or i1 %narrow, %root
+  %next = add nuw i32 %i, 1
+  %limit = icmp eq i32 %next, 64
+  %stop = or i1 %done, %limit
+  br i1 %stop, label %found, label %step
+step:
+  %dydx = call float @spot_smooth_pdf(float %x, float %a, float %b)
+  %dx = fdiv float %f, %dydx
+  %newton = fsub float %x, %dx
+  br label %loop
+found:
+  ret float %x
+}
+
+; SampleDiscrete({1 - b, (b - a) / 2}, u2.x) selects the bright cone or
+; its falloff. Keep the optional second dimension independent of u1.
+define internal %struct.Vec3f @spot_direction(%struct.Vec2f %u1, %struct.Vec2f %u2, float %a, float %b, ptr captures(none) %pdf) nounwind {
+entry:
+  %core = fsub float 1.0, %b
+  %span = fsub float %b, %a
+  %tail = fmul float 0.5, %span
+  %total = fadd float %core, %tail
+  %valid = fcmp ogt float %total, 0.0
+  br i1 %valid, label %choose, label %empty
+empty:
+  store float 0.0, ptr %pdf, align 4
+  ret %struct.Vec3f zeroinitializer
+choose:
+  %u = extractvalue %struct.Vec2f %u2, 0
+  %pick = fmul float %u, %total
+  %equal = fcmp oeq float %pick, %total
+  %down = call float @lml_next_float_down(float %total)
+  %sample = select i1 %equal, float %down, float %pick
+  %inner = fcmp olt float %sample, %core
+  br i1 %inner, label %center, label %edge
+center:
+  %section0 = fdiv float %core, %total
+  %cone = call float @pbrt_uniform_cone_pdf(float %b)
+  %pdf0 = fmul float %cone, %section0
+  %w0 = call %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %u1, float %b)
+  store float %pdf0, ptr %pdf, align 4
+  ret %struct.Vec3f %w0
+edge:
+  %section1 = fdiv float %tail, %total
+  %ux = extractvalue %struct.Vec2f %u1, 0
+  %uy = extractvalue %struct.Vec2f %u1, 1
+  %ct = call float @spot_sample_smoothstep(float %ux, float %a, float %b)
+  %smooth = call float @spot_smooth_pdf(float %ct, float %a, float %b)
+  %weighted = fmul float %smooth, %section1
+  %pdf1 = fdiv float %weighted, f0x40C90FDB
+  %w1 = call %struct.Vec3f @pbrt_uniform_direction(float %ct, float %uy)
+  store float %pdf1, ptr %pdf, align 4
+  ret %struct.Vec3f %w1
+}
+
 define dso_local i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f %u1, %struct.Vec2f %u2, float %u_tri, <4 x float> %lams, ptr %out_s) nounwind {
 entry:
   %out_err = getelementptr %struct.LightLeSample, ptr %out_s, i64 0, i32 8
@@ -1241,7 +1366,6 @@ entry:
   %f2 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 2
   %f3 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
   %f4 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 4
-  %f5 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 5
   %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
   %f7 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 7
   %f8 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 8
@@ -1256,7 +1380,7 @@ entry:
 
   switch i32 %kind, label %fail [
     i32 0, label %le_point
-    i32 1, label %le_spot
+    i32 1, label %le_spot_sample
     i32 2, label %le_distant
     i32 3, label %le_area
     i32 4, label %le_unif_inf
@@ -1383,28 +1507,19 @@ le_point:
   %L_p = fmul <4 x float> %spec_p, %vsc_p
   br label %store_out
 
-le_spot:
-  %pos_s = load %struct.Vec3f, ptr %f4, align 4
-  %ax_s = load %struct.Vec3f, ptr %f5, align 4
+le_spot_sample:
   %ctot_s = load float, ptr %f6, align 4
   %cfall_s = load float, ptr %f7, align 4
-  %wl_s = call %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %u1, float %ctot_s)
-  %pdir_s = call float @pbrt_uniform_cone_pdf(float %ctot_s)
-  %fr_s = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ax_s)
-  %dir_s = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr_s, %struct.Vec3f %wl_s)
+  %wl_s = call %struct.Vec3f @spot_direction(%struct.Vec2f %u1, %struct.Vec2f %u2, float %ctot_s, float %cfall_s, ptr %map_pdf)
+  %pdir_s = load float, ptr %map_pdf, align 4
+  %valid_spot = fcmp ogt float %pdir_s, 0.0
+  br i1 %valid_spot, label %le_spot, label %fail
+le_spot:
   %ct_s = extractvalue %struct.Vec3f %wl_s, 2
-  %in_c = fcmp oge float %ct_s, %cfall_s
-  %nf_s = fsub float %ct_s, %ctot_s
-  %df_s = fsub float %cfall_s, %ctot_s
-  %dz_s = fcmp ole float %df_s, 0.0
-  %t0_s = fdiv float %nf_s, %df_s
-  %t1_s = select i1 %dz_s, float 1.0, float %t0_s
-  %t_s = call float @pbrt_clampf(float %t1_s, float 0.0, float 1.0)
-  %t2_s = fmul float %t_s, %t_s
-  %two_t = fmul float 2.0, %t_s
-  %m3_t = fsub float 3.0, %two_t
-  %sm_s = fmul float %t2_s, %m3_t
-  %fall_s = select i1 %in_c, float 1.0, float %sm_s
+  %fall_s = call float @pbrt_spot_falloff(float %ct_s, float %ctot_s, float %cfall_s)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %f1, %struct.Vec3f zeroinitializer, %struct.Vec3f %wl_s, float f0x7F800000, ptr %pt_a, ptr %pn_a, ptr %map_pdf)
+  %pos_s = load %struct.Vec3f, ptr %pt_a, align 4
+  %dir_s = load %struct.Vec3f, ptr %pn_a, align 4
   %spec_s = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %sf_s = fmul float %scale, %fall_s
   %vsf_s = call <4 x float> @splat4(float %sf_s)
@@ -1598,7 +1713,6 @@ define dso_local void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.V
 entry:
   %f0 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 1
-  %f5 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 5
   %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
   %f7 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 7
   %f9 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
@@ -1673,12 +1787,33 @@ p_point:
   ret void
 
 p_spot:
-  %ax_s = load %struct.Vec3f, ptr %f5, align 4
   %ctot_s = load float, ptr %f6, align 4
-  %ct_s = call float @pbrt_vec3_dot(%struct.Vec3f %d, %struct.Vec3f %ax_s)
-  %in_s = fcmp oge float %ct_s, %ctot_s
-  %up_s = call float @pbrt_uniform_cone_pdf(float %ctot_s)
-  %pd_s = select i1 %in_s, float %up_s, float 0.0
+  %cfall_s = load float, ptr %f7, align 4
+  %core_s = fsub float 1.0, %cfall_s
+  %span_s = fsub float %cfall_s, %ctot_s
+  %tail_s = fmul float 0.5, %span_s
+  %mass_s = fadd float %core_s, %tail_s
+  %empty_s = fcmp ule float %mass_s, 0.0
+  br i1 %empty_s, label %ret0, label %p_spot_dir
+p_spot_dir:
+  %inv_s = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
+  %local_s = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inv_s, %struct.Vec3f %d)
+  %ct_s = extractvalue %struct.Vec3f %local_s, 2
+  %in_s = fcmp oge float %ct_s, %cfall_s
+  br i1 %in_s, label %p_spot_core, label %p_spot_tail
+p_spot_core:
+  %cone_s = call float @pbrt_uniform_cone_pdf(float %cfall_s)
+  %center_s = fmul float %cone_s, %core_s
+  %p0_s = fdiv float %center_s, %mass_s
+  br label %p_spot_done
+p_spot_tail:
+  %smooth_s = call float @spot_smooth_pdf(float %ct_s, float %ctot_s, float %cfall_s)
+  %edge_s = fmul float %smooth_s, %tail_s
+  %measure_s = fmul float %mass_s, f0x40C90FDB
+  %p1_s = fdiv float %edge_s, %measure_s
+  br label %p_spot_done
+p_spot_done:
+  %pd_s = phi float [ %p0_s, %p_spot_core ], [ %p1_s, %p_spot_tail ]
   store float 0.0, ptr %out_pdf_pos, align 4
   store float %pd_s, ptr %out_pdf_dir, align 4
   ret void

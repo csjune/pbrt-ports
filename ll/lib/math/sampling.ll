@@ -184,7 +184,7 @@ entry:
 }
 
 ; Round z*z and u*cosThetaMax independently before subtracting or adding.
-define internal %struct.Vec3f @uniform_direction(float %z, float %u1) alwaysinline nounwind memory(none) {
+define dso_local %struct.Vec3f @pbrt_uniform_direction(float %z, float %u1) alwaysinline nounwind memory(none) {
 entry:
   %square = fmul float %z, %z
   %rem = fsub float 1.0, %square
@@ -205,7 +205,7 @@ define dso_local %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f %u)
 entry:
   %z = extractvalue %struct.Vec2f %u, 0
   %u1 = extractvalue %struct.Vec2f %u, 1
-  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
+  %result = call %struct.Vec3f @pbrt_uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
 
@@ -215,7 +215,7 @@ entry:
   %u1 = extractvalue %struct.Vec2f %u, 1
   %twice = fmul float 2.0, %u0
   %z = fsub float 1.0, %twice
-  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
+  %result = call %struct.Vec3f @pbrt_uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
 
@@ -226,7 +226,7 @@ entry:
   %left = fsub float 1.0, %u0
   %right = fmul float %u0, %cos_theta_max
   %z = fadd float %left, %right
-  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
+  %result = call %struct.Vec3f @pbrt_uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
 

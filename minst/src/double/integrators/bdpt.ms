@@ -477,6 +477,68 @@ fn bdpt_img_le_uv(img: usize, scale: f64, uv: rec.Vec2f, lams: rec.F64x4) -> rec
     return vec.fmul_f64x4(spec, vs)
 }
 
+fn spot_smooth_pdf(x: f64, a: f64, b: f64) -> f64 {
+    if x < a || x > b || a >= b {
+        return 0.0
+    }
+    return (2.0 as f64 / (b - a)) * lights.spot_falloff(x, a, b)
+}
+
+// Invert the normalized smoothstep CDF in cosine space. Test the reduced
+// bracket before the Newton step, matching the CPU's NewtonBisection.
+fn spot_sample_smoothstep(u: f64, a: f64, b: f64) -> f64 {
+    let tol = 1e-6 as f32 as f64
+    if u < tol || !(a < b) {
+        return a
+    }
+    if 1.0 as f64 - u < tol {
+        return b
+    }
+    var lo = a
+    var hi = b
+    var x = a + (b - a) * u
+    var i: i32 = 0
+    loop {
+        if !(lo < x && x < hi) {
+            x = (lo + hi) * 0.5
+        }
+        let t = (x - a) / (b - a)
+        let t2 = t * t
+        let f = (2.0 as f64 * (t2 * t) - t2 * t2) - u
+        if f < 0.0 {
+            lo = x
+        } else {
+            hi = x
+        }
+        i = i + 1
+        if hi - lo < tol || ffi.fabs_f64(f) < tol || i == 64 {
+            return x
+        }
+        x = x - f / spot_smooth_pdf(x, a, b)
+    }
+}
+
+// Choose the bright cone or its falloff with u2.x, independently of u1.
+fn spot_direction(u1: rec.Vec2f, u2: rec.Vec2f, a: f64, b: f64, pdf: usize) -> rec.Vec3f {
+    let core = 1.0 as f64 - b
+    let tail = (b - a) * 0.5
+    let total = core + tail
+    if !(total > 0.0) {
+        mem.store_f64(pdf, 0.0)
+        return rec.zero_vec3f()
+    }
+    let pick = u2.x * total
+    let sample = if pick == total { ffi.lml_next_double_down(total) } else { pick }
+    if sample < core {
+        mem.store_f64(pdf, sampling.uniform_cone_pdf(b) * (core / total))
+        return sampling.sample_uniform_cone(u1, b)
+    }
+    let ct = spot_sample_smoothstep(u1.x, a, b)
+    let density = spot_smooth_pdf(ct, a, b) * (tail / total)
+    mem.store_f64(pdf, density / 6.283185307179586)
+    return sampling.uniform_direction(ct, u1.y)
+}
+
 pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f, u_tri: f64, lams: rec.F64x4, out_s: usize) -> i32 {
     var visit_sky_disk: bool = false
     var visit_store_out: bool = false
@@ -488,7 +550,6 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
     let map_pdf: usize = mem.stack(8, 8)
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
     let f4: usize = light + layout.PBRT_LIGHT_POSITION_OR_DIRECTION
-    let f5: usize = light + layout.PBRT_LIGHT_DIRECTION
     let f6: usize = light + layout.PBRT_LIGHT_P0
     let f7: usize = light + layout.PBRT_LIGHT_P1
     let f9: usize = light + layout.PBRT_LIGHT_FLAGS
@@ -527,22 +588,19 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
             visit_store_out = true
         }
         1 => {
-            let pos_s: rec.Vec3f = codec.read_vec3f(f4)
-            let ax_s: rec.Vec3f = codec.read_vec3f(f5)
-            let ctot_s: f64 = mem.load_f64(f6)
-            let cfall_s: f64 = mem.load_f64(f7)
-            let wl_s: rec.Vec3f = sampling.sample_uniform_cone(u1, ctot_s)
-            let pdir_s: f64 = sampling.uniform_cone_pdf(ctot_s)
-            let fr_s: rec.Frame = linalg_shims.frame_from_unit_z(ax_s)
-            let dir_s: rec.Vec3f = linalg_shims.frame_from_local(fr_s, wl_s)
-            let ct_s: f64 = wl_s.z
-            let in_c: bool = ct_s >= cfall_s
-            let nf_s: f64 = ct_s - ctot_s
-            let df_s: f64 = cfall_s - ctot_s
-            let dz_s: bool = df_s <= 0.0
-            let t_s: f64 = float_bits.clampf(if dz_s { 1.0 } else { nf_s / df_s }, 0.0, 1.0)
-            let t2_s: f64 = t_s * t_s
-            let fall_s: f64 = if in_c { 1.0 } else { t2_s * (3.0 - (2.0 * t_s)) }
+            let ctot_s = mem.load_f64(f6)
+            let cfall_s = mem.load_f64(f7)
+            let wl_s = spot_direction(u1, u2, ctot_s, cfall_s, map_pdf)
+            let pdir_s = mem.load_f64(map_pdf)
+            if !(pdir_s > 0.0) {
+                mem.store_i32(out_s + layout.LIGHT_LE_SAMPLE_VALID, 0)
+                return 0
+            }
+            let fall_s = lights.spot_falloff(wl_s.z, ctot_s, cfall_s)
+            let far = mem.f64_from_bits(0x7ff0000000000000)
+            linalg_shims.mat4_apply_ray_tmax(f1, rec.zero_vec3f(), wl_s, far, pt_a, pn_a, map_pdf)
+            let pos_s = codec.read_vec3f(pt_a)
+            let dir_s = codec.read_vec3f(pn_a)
             let spec_s: rec.F64x4 = lights.light_eval_illum4(light, rgb, lams)
             let vsf_s: rec.F64x4 = splat4(scale * fall_s)
             let L_s: rec.F64x4 = vec.fmul_f64x4(spec_s, vsf_s)
@@ -832,7 +890,6 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
 pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_n: i32, out_pdf_pos: usize, out_pdf_dir: usize, hit_uv: rec.Vec2f) {
     var visit_p_sky: bool = false
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
-    let f5: usize = light + layout.PBRT_LIGHT_DIRECTION
     let f6: usize = light + layout.PBRT_LIGHT_P0
     let f7: usize = light + layout.PBRT_LIGHT_P1
     let f9: usize = light + layout.PBRT_LIGHT_FLAGS
@@ -851,14 +908,22 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
             return
         }
         1 => {
-            let ax_s: rec.Vec3f = codec.read_vec3f(f5)
-            let ctot_s: f64 = mem.load_f64(f6)
-            let ct_s: f64 = linalg_shims.vec3_dot(d, ax_s)
-            let in_s: bool = ct_s >= ctot_s
-            let up_s: f64 = sampling.uniform_cone_pdf(ctot_s)
-            let pd_s: f64 = if in_s { up_s } else { 0.0 }
+            let a = mem.load_f64(f6)
+            let b = mem.load_f64(f7)
+            let core = 1.0 as f64 - b
+            let tail = (b - a) * 0.5
+            let total = core + tail
+            var density: f64 = 0.0
+            if total > 0.0 {
+                let local = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
+                if local.z >= b {
+                    density = sampling.uniform_cone_pdf(b) * core / total
+                } else {
+                    density = spot_smooth_pdf(local.z, a, b) * tail / (total * 6.283185307179586)
+                }
+            }
             mem.store_f64(out_pdf_pos, 0.0)
-            mem.store_f64(out_pdf_dir, pd_s)
+            mem.store_f64(out_pdf_dir, density)
             return
         }
         2 => {

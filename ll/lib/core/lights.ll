@@ -2468,6 +2468,26 @@ fail:
 ; Path pairs the projected triangle with pbrt_path_area_pdf at continuation
 ; hits. BDPT uses the same incident proposal but the full infinite-light PDF
 ; and carries the sampled endpoint normal into its reverse path densities.
+define dso_local float @pbrt_spot_falloff(float %ct, float %a, float %b) nounwind memory(none) {
+entry:
+  %below = fcmp ult float %ct, %a
+  %above = fcmp oge float %ct, %b
+  %outside = or i1 %below, %above
+  br i1 %outside, label %endpoint, label %penumbra
+endpoint:
+  %bound = select i1 %below, float 0.0, float 1.0
+  ret float %bound
+penumbra:
+  %offset = fsub float %ct, %a
+  %width = fsub float %b, %a
+  %t = fdiv float %offset, %width
+  %t2 = fmul float %t, %t
+  %twice = fmul float 2.0, %t
+  %factor = fsub float 3.0, %twice
+  %result = fmul float %t2, %factor
+  ret float %result
+}
+
 define dso_local %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams) nounwind {
 entry:
   %r = tail call %struct.LightLiSample @sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 1, i1 true, ptr null, ptr null)
@@ -2704,7 +2724,6 @@ sp_ok:
 
 s_spot:
   %pos_s = load %struct.Vec3f, ptr %f4, align 4
-  %ax_s = load %struct.Vec3f, ptr %f5, align 4
   %c_tot = load float, ptr %f6, align 4
   %c_fall = load float, ptr %f7, align 4
   %dv_s = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pos_s, %struct.Vec3f %ref_p)
@@ -2714,22 +2733,14 @@ s_spot:
 ss_chk:
   %wi_s = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_s)
   %nwi_s = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_s)
-  %ct_s = call float @pbrt_vec3_dot(%struct.Vec3f %nwi_s, %struct.Vec3f %ax_s)
-  %out_cone = fcmp olt float %ct_s, %c_tot
-  br i1 %out_cone, label %fail, label %ss_fall
+  %mi_sp = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
+  %wl_sp0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_sp, %struct.Vec3f %nwi_s)
+  %wl_sp = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_sp0)
+  %ct_s = extractvalue %struct.Vec3f %wl_sp, 2
+  %fall = call float @pbrt_spot_falloff(float %ct_s, float %c_tot, float %c_fall)
+  %lit = fcmp ogt float %fall, 0.0
+  br i1 %lit, label %ss_fall, label %fail
 ss_fall:
-  %in_core = fcmp oge float %ct_s, %c_fall
-  %num_f = fsub float %ct_s, %c_tot
-  %den_f = fsub float %c_fall, %c_tot
-  %df_ok = fcmp ogt float %den_f, 0.0
-  %d0_f_r = fdiv float %num_f, %den_f
-  %d0_f = select i1 %df_ok, float %d0_f_r, float 1.0
-  ; pbrt-v4 SmoothStep(x, a, b) = t * t * (3 - 2 * t)
-  %d2_f = fmul float %d0_f, %d0_f
-  %t2_f = fmul float 2.0, %d0_f
-  %tm3_f = fsub float 3.0, %t2_f
-  %sm_f = fmul float %d2_f, %tm3_f
-  %fall = select i1 %in_core, float 1.0, float %sm_f
   %spec_s = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %sf0 = fmul float %scale, %fall
   %vsf = call <4 x float> @splat4(float %sf0)

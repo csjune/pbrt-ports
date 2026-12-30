@@ -4081,6 +4081,97 @@ declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float,
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f) nounwind memory(read)
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
+@c_spot_name = private unnamed_addr constant [18 x i8] c"core/spot_oblique\00"
+@c_spot_path = private unnamed_addr constant [28 x i8] c"tests/data/spot-tilted.pbrt\00"
+
+; The CPU samples the bright core and the smooth penumbra separately.
+; Direction PDF evaluation transforms the emitted ray back to light space.
+define internal void @test_spot_oblique() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %le = alloca %struct.LightLeSample, align 32
+  %pp = alloca float, align 8
+  %pd = alloca float, align 8
+  call void @c_begin(ptr @c_spot_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %p = call i32 @pbrt_parse_scene_file(ptr @c_spot_path, ptr %sc)
+  %parsed = icmp ne i32 %p, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %n = load i32, ptr %np
+  %single = icmp eq i32 %n, 1
+  %ok = icmp ne i32 %f, 0
+  %ready = and i1 %ok, %single
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %incident, label %end
+incident:
+  %light = load ptr, ptr %lp
+  %ref = call %struct.Vec3f @pbrt_vec3_make(float -1.125, float -0.875, float -2.25)
+  %lams = fadd <4 x float> zeroinitializer, <float 460.0, float 550.0, float 625.0, float 730.0>
+  %li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr null, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, <4 x float> %lams, i32 0)
+  %L = extractvalue %struct.LightLiSample %li, 0
+  %I = extractelement <4 x float> %L, i32 0
+  %intensity = fcmp oeq float %I, f0x3B812F4E
+  call void @c_check(i1 %intensity)
+  %x = fdiv float 62.5, 257.0
+  %y = fdiv float 238.5, 259.0
+  %z = fdiv float 247.5, 256.0
+  %u0 = insertvalue %struct.Vec2f zeroinitializer, float %x, 0
+  %u1 = insertvalue %struct.Vec2f %u0, float %y, 1
+  %u2 = insertvalue %struct.Vec2f zeroinitializer, float %z, 0
+  %tail = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f %u1, %struct.Vec2f %u2, float 0.0, <4 x float> %lams, ptr %le)
+  %selected = icmp ne i32 %tail, 0
+  call void @c_check(i1 %selected)
+  br i1 %selected, label %penumbra, label %end
+penumbra:
+  %point_p = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 1
+  %dir_p = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 2
+  %pdf_p = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 5
+  %point = load %struct.Vec3f, ptr %point_p
+  %dir = load %struct.Vec3f, ptr %dir_p
+  %px = extractvalue %struct.Vec3f %point, 0
+  %dx = extractvalue %struct.Vec3f %dir, 0
+  %radiance = load float, ptr %le
+  %sample = load float, ptr %pdf_p
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %point, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir, i32 0, ptr %pp, ptr %pd, %struct.Vec2f zeroinitializer)
+  %query = load float, ptr %pd
+  %pos_ok = fcmp oeq float %px, f0xBF0C7CD2
+  %dir_ok = fcmp oeq float %dx, f0x3EDA2800
+  %L_ok = fcmp oeq float %radiance, f0x3E3F87A4
+  %sample_ok = fcmp oeq float %sample, f0x3FF93299
+  %query_ok = fcmp oeq float %query, f0x3FF9329A
+  call void @c_check(i1 %pos_ok)
+  call void @c_check(i1 %dir_ok)
+  call void @c_check(i1 %L_ok)
+  call void @c_check(i1 %sample_ok)
+  call void @c_check(i1 %query_ok)
+  %cx = fdiv float 0.5, 257.0
+  %cy = fdiv float 0.5, 259.0
+  %cu0 = insertvalue %struct.Vec2f zeroinitializer, float %cx, 0
+  %cu = insertvalue %struct.Vec2f %cu0, float %cy, 1
+  %core = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f %cu, %struct.Vec2f zeroinitializer, float 0.0, <4 x float> %lams, ptr %le)
+  %core_ok = icmp ne i32 %core, 0
+  call void @c_check(i1 %core_ok)
+  br i1 %core_ok, label %center, label %end
+center:
+  %cdx = load float, ptr %dir_p
+  %cpdf = load float, ptr %pdf_p
+  %cd_ok = fcmp oeq float %cdx, f0x3E350B90
+  %cp_ok = fcmp oeq float %cpdf, f0x4057D86F
+  call void @c_check(i1 %cd_ok)
+  call void @c_check(i1 %cp_ok)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 ; b=(1/4,1/4,1/2) on face 0. The x terms cancel at the sampled point,
 ; not in its error bound. Check both the stored interval and the ray.
 define internal void @check_triangle_emission(ptr %light, ptr %mesh) nounwind {
@@ -6325,6 +6416,7 @@ entry:
   call void @test_reg_deep_bvh()
   call void @test_sw_tangent()
   call void @test_sw_normalization()
+  call void @test_spot_oblique()
   call void @test_disk_interval()
   call void @test_bssrdf_oblique_exit()
   call void @test_bssrdf_probe_limit()

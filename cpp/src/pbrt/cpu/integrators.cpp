@@ -2964,6 +2964,12 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
         }
     }
 
+    // An impossible direct strategy contributes zero even if the running
+    // ratio has overflowed. Do not evaluate infinity times zero.
+    auto directRatio = [directScale](Float ratio) {
+        return directScale == 0 ? Float(0) : ratio * directScale;
+    };
+
     // Consider hypothetical connection strategies along the camera subpath
     Float ri = 1;
     for (int i = t - 1; i > 0; --i) {
@@ -2971,7 +2977,7 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
         // See https://github.com/mmp/pbrt-v4/issues/347
         if (i == 1) ri /= splatScale;
         if (!cameraVertices[i].delta && !cameraVertices[i - 1].delta)
-            sumRi += s == 0 && i == t - 1 ? ri * directScale : ri;
+            sumRi += s == 0 && i == t - 1 ? directRatio(ri) : ri;
     }
 
     // Consider hypothetical connection strategies along the light subpath
@@ -2981,7 +2987,7 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
         bool deltaLightvertex =
             i > 0 ? lightVertices[i - 1].delta : lightVertices[0].IsDeltaLight();
         if (!lightVertices[i].delta && !deltaLightvertex)
-            sumRi += i == 1 ? ri * directScale : ri;
+            sumRi += i == 1 ? directRatio(ri) : ri;
     }
     if (s == 1)
         sumRi *= directScale;

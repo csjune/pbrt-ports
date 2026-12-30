@@ -238,6 +238,31 @@ public class LightParityTests
         }
     }
 
+    [Fact]
+    public void PortalResolvesDistantApertureEdges()
+    {
+        Float large = sizeof(Float) == 4 ? 1L << 30 : 1L << 59;
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        foreach (Float radius in new Float[] { 1, large })
+        foreach (bool rotated in new[] { false, true })
+        {
+            Point3f Corner(Float x, Float y) => rotated ? new(3 * x, 4 * x, y) : new(x, y, 0);
+            Float h = radius / large;
+            for (int side = -2; side <= 1; ++side)
+            {
+                Float lo = h * side, hi = h * (side + 1);
+                PortalImageInfiniteLight portal = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",
+                    [Corner(lo, -h), Corner(lo, h), Corner(hi, h), Corner(hi, -h)]);
+                portal.Preprocess(new Bounds3f(new Point3f(0, 0, -radius), new Point3f(0, 0, radius)));
+                var sample = portal.SampleLe(new(.625f, .5f), new(.5f, .5f), ref lambda, 0);
+                Assert.True(sample.HasValue);
+                Assert.Equal(new Point3f(), sample.Value.ray.o + radius * sample.Value.ray.d);
+                Assert.True(sample.Value.pdfPos > 0 && sample.Value.pdfDir > 0);
+                Assert.Equal(lo <= 0 && hi >= 0, sample.Value.L[0] > 0);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(5)]

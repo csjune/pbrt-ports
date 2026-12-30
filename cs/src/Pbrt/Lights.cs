@@ -1762,6 +1762,15 @@ public sealed class PortalImageInfiniteLight : LightBase
     internal bool OnReceiverSide(Point3f p) =>
         Dot(portal[0] - p, portalFrame.z) > 0 && Dot(portal[2] - p, portalFrame.z) > 0;
 
+    // Recover the part of p - o lost to rounding before projecting onto
+    // the portal axes. Both edges of a distant opening can round to -o.
+    private static Vector3f PortalOffsetCross(Point3f p, in Ray ray)
+    {
+        Vector3f residual = new(TwoSum(p.x, -ray.o.x).err, TwoSum(p.y, -ray.o.y).err,
+                                TwoSum(p.z, -ray.o.z).err);
+        return Cross(-ray.d, p - ray.o) + Cross(-ray.d, residual);
+    }
+
     // Test the whole line because the sampling disk may lie on either side.
     private bool CrossesPortal(in Ray ray)
     {
@@ -1770,6 +1779,21 @@ public sealed class PortalImageInfiniteLight : LightBase
             return false;
         Vector3f a = portalFrame.ToLocal(portal[0] - ray.o);
         Vector3f b = portalFrame.ToLocal(portal[2] - ray.o);
+        Float width = FMath.Min(FMath.Abs(a.x - b.x), FMath.Abs(a.y - b.y));
+        Float extent = MaxComponentValue(Abs(a)) + MaxComponentValue(Abs(b));
+        if (width <= FMath.Sqrt(Gamma(8)) * extent)
+        {
+            Vector3f ca = PortalOffsetCross(portal[0], ray);
+            Vector3f cb = PortalOffsetCross(portal[2], ray);
+            for (int i = 0; i < 2; ++i)
+            {
+                Vector3f n = Cross(i == 0 ? portalFrame.x : portalFrame.y, portalFrame.z);
+                Float da = Dot(ca, n), db = Dot(cb, n);
+                if (!((da <= 0 && db >= 0) || (da >= 0 && db <= 0)))
+                    return false;
+            }
+            return true;
+        }
         for (int i = 0; i < 2; ++i)
         {
             Float da = DifferenceOfProducts(d[i], a.z, a[i], d.z);

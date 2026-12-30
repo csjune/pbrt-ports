@@ -1684,7 +1684,7 @@ fn simplePathLi(
             const u_sel = sampler.get1D();
             const n_lights: i32 = @intCast(scene.lights.len);
             const lid: i32 = @min(@as(i32, @intFromFloat(u_sel * @as(Float, @floatFromInt(n_lights)))), n_lights - 1);
-            const pmf: Float = 1.0 / @as(Float, @floatFromInt(n_lights));
+            const pmf = lights.uniformLightPmf(n_lights);
             const u_light = sampler.get2D();
             const ctx = LightSampleContext.fromSi(&si);
             const ls = scene.lights[@intCast(lid)].sampleLi(

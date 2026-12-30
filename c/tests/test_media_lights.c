@@ -2366,6 +2366,16 @@ static void test_light_samplers(void) {
     EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ex, q, 1), PBRT_F(0.2), PBRT_F(1e-6));
     pbrt_light_sampler_destroy(&ex);
 
+    // UniformLightSampler computes 1.f / count before promotion.
+    pbrt_light_sampler_init(&ex, PBRT_LSAMPLER_UNIFORM, lights, 3);
+    Float uniform_p = 0;
+    i32 uniform_id = -1;
+    EXPECT_TRUE(pbrt_light_sampler_sample(&ex, q, PBRT_F(0.5), &uniform_id, &uniform_p));
+    EXPECT_EQ_I64(uniform_id, 1);
+    EXPECT_TRUE(uniform_p == (Float)0x1.555556p-2f);
+    EXPECT_TRUE(pbrt_light_sampler_pmf(&ex, q, 1) == uniform_p);
+    pbrt_light_sampler_destroy(&ex);
+
     const PbrtLightSamplerKind kinds[4] = {
         PBRT_LSAMPLER_UNIFORM, PBRT_LSAMPLER_POWER, PBRT_LSAMPLER_BVH, PBRT_LSAMPLER_EXHAUSTIVE
     };

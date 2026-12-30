@@ -390,6 +390,11 @@ bool pbrt_light_bounds(const PbrtLight *l, PbrtLightBounds *out_bounds);
  * 4. Light Samplers (Uniform, Power AliasTable, Exact LightBVH)
  * ============================================================================ */
 
+// v4 computes 1.f / count before promotion to Float.
+PBRT_INLINE Float pbrt_uniform_light_pmf(i32 count) {
+    return (Float)(1.0f / (f32)count);
+}
+
 typedef enum PbrtLightSamplerKind : u8 {
     PBRT_LSAMPLER_UNIFORM = 0,
     PBRT_LSAMPLER_POWER,

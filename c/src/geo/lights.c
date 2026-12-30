@@ -3143,7 +3143,7 @@ bool pbrt_light_sampler_sample_no_ctx(const PbrtLightSampler *ls, Float u,
 
     i32 idx = i32_min((i32)(u * (Float)ls->n_lights), ls->n_lights - 1);
     if (out_light_idx) *out_light_idx = idx;
-    if (out_pmf) *out_pmf = PBRT_F(1.0) / (Float)ls->n_lights;
+    if (out_pmf) *out_pmf = pbrt_uniform_light_pmf(ls->n_lights);
     return true;
 }
 
@@ -3152,7 +3152,7 @@ Float pbrt_light_sampler_pmf_no_ctx(const PbrtLightSampler *ls, i32 light_idx) {
         return PBRT_F(0.0);
     if (ls->kind == PBRT_LSAMPLER_POWER && ls->power_alias.n > 0)
         return pbrt_alias_pmf(&ls->power_alias, light_idx);
-    return PBRT_F(1.0) / (Float)ls->n_lights;
+    return pbrt_uniform_light_pmf(ls->n_lights);
 }
 
 /* WeightedReservoirSampler in v4. A black light still consumes a draw.
@@ -3262,7 +3262,8 @@ Float pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx,
     if (ls->kind == PBRT_LSAMPLER_EXHAUSTIVE) {
         i32 ni = ls->n_infinite_lights;
         Float denom = (Float)(ni + (ls->n_lights > ni ? 1 : 0));
-        if (ls->light_bvh_state[light_idx] == 2) return PBRT_F(1.0) / denom;
+        if (ls->light_bvh_state[light_idx] == 2)
+            return pbrt_uniform_light_pmf(ni + (ls->n_lights > ni));
         Float q = exhaustive_probability(ls, ctx, &light_idx, nullptr);
         /* v4 uses a double literal in the PMF (but not in Sample). */
         return (Float)(q * (1.0 - (Float)ni / denom));
@@ -3275,7 +3276,7 @@ Float pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx,
     Float denom = (Float)(ls->n_infinite_lights + (ls->n_nodes > 0 ? 1 : 0));
     if (denom <= PBRT_F(0.0)) return PBRT_F(0.0);
     if (state == 2)
-        return PBRT_F(1.0) / denom;
+        return pbrt_uniform_light_pmf(ls->n_infinite_lights + (ls->n_nodes > 0));
 
     u64 bit_trail = ls->light_bit_trails[light_idx];
     Float p_inf = (Float)ls->n_infinite_lights / denom;

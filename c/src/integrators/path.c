@@ -1588,7 +1588,7 @@ static SampledSpectrum simple_path_li(const PbrtScene *scene,
         if (sample_lights && scene->n_lights > 0) {
             Float u_sel = pbrt_sampler_get_1d(sampler);
             i32 lid = i32_min((i32)(u_sel * (Float)scene->n_lights), scene->n_lights - 1);
-            Float pmf = PBRT_F(1.0) / (Float)scene->n_lights;
+            Float pmf = pbrt_uniform_light_pmf(scene->n_lights);
             Vec2f u_light = pbrt_sampler_get_2d(sampler);
             PbrtLightSampleCtx ctx = pbrt_light_ctx_from_si(&si);
             PbrtLightLiSample ls = pbrt_light_sample_li(&scene->lights[lid], ctx, u_light,

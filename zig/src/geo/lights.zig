@@ -3924,6 +3924,11 @@ pub const BVHBuildLight = struct {
     lb: LightBounds = LightBounds.empty(),
 };
 
+// v4 computes 1.f / count before promotion to Float.
+pub inline fn uniformLightPmf(count: i32) Float {
+    return @as(f32, 1.0) / @as(f32, @floatFromInt(count));
+}
+
 pub const UniformLightSampler = struct {
     n_lights: i32 = 0,
 
@@ -3939,12 +3944,12 @@ pub const UniformLightSampler = struct {
         if (self.n_lights <= 0) return null;
         const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
         const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
-        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+        return .{ .light_idx = idx, .pmf = uniformLightPmf(self.n_lights) };
     }
 
     pub fn pmfNoCtx(self: *const UniformLightSampler, light_idx: i32) Float {
         if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
-        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+        return uniformLightPmf(self.n_lights);
     }
 
     pub inline fn sample(self: *const UniformLightSampler, _: LightSampleContext, u: Float) ?SampledLight {
@@ -3995,13 +4000,13 @@ pub const PowerLightSampler = struct {
             return .{ .light_idx = @intCast(idx), .pmf = pmf_val };
         }
         const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
-        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+        return .{ .light_idx = idx, .pmf = uniformLightPmf(self.n_lights) };
     }
 
     pub fn pmfNoCtx(self: *const PowerLightSampler, light_idx: i32) Float {
         if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
         if (self.alias.bins.len > 0) return self.alias.pmf(@intCast(light_idx));
-        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+        return uniformLightPmf(self.n_lights);
     }
 
     pub inline fn sample(self: *const PowerLightSampler, _: LightSampleContext, u: Float) ?SampledLight {
@@ -4267,12 +4272,12 @@ pub const BVHLightSampler = struct {
         if (self.n_lights <= 0) return null;
         const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
         const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
-        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+        return .{ .light_idx = idx, .pmf = uniformLightPmf(self.n_lights) };
     }
 
     pub fn pmfNoCtx(self: *const BVHLightSampler, light_idx: i32) Float {
         if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
-        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+        return uniformLightPmf(self.n_lights);
     }
 
     pub fn sample(self: *const BVHLightSampler, ctx: LightSampleContext, u_in: Float) ?SampledLight {
@@ -4351,7 +4356,7 @@ pub const BVHLightSampler = struct {
         const has_bvh = self.nodes.len > 0;
         const denom: Float = @floatFromInt(n_inf + @as(usize, if (has_bvh) 1 else 0));
         if (denom <= 0.0) return 0.0;
-        if (state == 2) return 1.0 / denom;
+        if (state == 2) return uniformLightPmf(@intCast(n_inf + @intFromBool(has_bvh)));
 
         var bit_trail = self.light_bit_trails[uidx];
         const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
@@ -4441,12 +4446,12 @@ pub const ExhaustiveLightSampler = struct {
         if (self.n_lights <= 0) return null;
         const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
         const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
-        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+        return .{ .light_idx = idx, .pmf = uniformLightPmf(self.n_lights) };
     }
 
     pub fn pmfNoCtx(self: *const ExhaustiveLightSampler, light_idx: i32) Float {
         if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
-        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+        return uniformLightPmf(self.n_lights);
     }
 
     /// WeightedReservoirSampler in v4. A black light still consumes a draw.
@@ -4508,7 +4513,7 @@ pub const ExhaustiveLightSampler = struct {
         const ni = self.infinite_lights.len;
         const denom: Float = @floatFromInt(ni + @as(usize, if (self.bounded.len > 0) 1 else 0));
         if (denom <= 0.0) return 0.0;
-        if (self.light_state[@intCast(light_idx)] == 2) return 1.0 / denom;
+        if (self.light_state[@intCast(light_idx)] == 2) return uniformLightPmf(@intCast(ni + @intFromBool(self.bounded.len > 0)));
         var idx_mut = light_idx;
         const q = self.exhaustiveProbability(ctx, &idx_mut, null);
         // v4 uses a double literal in the PMF (but not in Sample).
@@ -5078,6 +5083,14 @@ test "Light tree uses v4 quantization and a compensated receiver normal" {
     try std.testing.expectEqual(1, selected.light_idx);
     try std.testing.expectEqual(expected, selected.pmf);
     try std.testing.expectEqual(expected, ls.pmf(ctx, 1));
+}
+
+test "uniform light probability is rounded before promotion" {
+    const sampler = UniformLightSampler.init(3);
+    const chosen = sampler.sampleNoCtx(0.5).?;
+    try std.testing.expectEqual(@as(i32, 1), chosen.light_idx);
+    try std.testing.expectEqual(@as(Float, 0x1.555556p-2), chosen.pmf);
+    try std.testing.expectEqual(chosen.pmf, sampler.pmfNoCtx(chosen.light_idx));
 }
 
 test "All 4 Light Samplers: PMF sums to 1.0, BVH tree parity, deep trails & ISS-45/49" {

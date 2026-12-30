@@ -2749,7 +2749,16 @@ test "v4 conductor rounding and scattering inside the coating" {
     const metal = BxDF.initConductor(base, eta, k);
     const coat = BxDF.initCoatedConductor(
         TrowbridgeReitz.init(@as(f32, 0.4), @as(f32, 0.4)),
-        1.5, base, eta, k, @as(f32, 0.6), spec.specSplat(@as(f32, 0.86)), @as(f32, 0.23), 10, 1, true,
+        1.5,
+        base,
+        eta,
+        k,
+        @as(f32, 0.6),
+        spec.specSplat(@as(f32, 0.86)),
+        @as(f32, 0.23),
+        10,
+        1,
+        true,
     );
     const wi = sampling.sampleUniformHemisphere(Vec2.init(1.0 / 6.0, 0));
     var rng = PbrtRNG.init(293, 105);

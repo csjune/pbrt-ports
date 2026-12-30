@@ -2892,6 +2892,20 @@ fn test_patch_incident() {
     check_patch_density(light, rec.Vec3f { x: -2.375, y: 0.0, z: -0.75 }, 178.5, 241.5, 3.168882360244031, 0.0)
     codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P11, rec.Vec3f { x: 1.0, y: 4.9, z: 1.0 })
     check_patch_density(light, rec.Vec3f { x: -3.875, y: 0.0, z: -0.625 }, 73.5, 236.5, 7.419068883961916, 1.2434497875801753e-14)
+
+    // The same point under an axis swap and a non-affine UV map.
+    let base = lights.area_pdf(light, rec.Vec2f { x: 0.25, y: 0.75 })
+    let swapped = rec.Vec2f { x: 0.75, y: 0.25 }
+    c_check(base != lights.area_pdf(light, swapped))
+    mem.store_i32(patch + layout.BILINEAR_PATCH_DATA_HAS_UV, 1)
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV01, rec.Vec2f { x: 1.0, y: 0.0 })
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV10, rec.Vec2f { x: 0.0, y: 1.0 })
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV11, rec.Vec2f { x: 1.0, y: 1.0 })
+    c_check(base == lights.area_pdf(light, swapped))
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV01, rec.Vec2f { x: 0.0, y: 1.0 })
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV10, rec.Vec2f { x: 1.0, y: 0.0 })
+    codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV11, rec.Vec2f { x: 2.0, y: 1.0 })
+    c_check(base == lights.area_pdf(light, rec.Vec2f { x: 0.4375, y: 0.75 }))
     c_end()
 }
 

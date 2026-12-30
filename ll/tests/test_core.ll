@@ -4006,6 +4006,7 @@ entry:
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
+declare float @pbrt_area_pdf(ptr, %struct.Vec2f)
 declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
 
 ; v4 SampleSphericalTriangle and InvertSphericalTriangleSample values for
@@ -4607,6 +4608,30 @@ entry:
   call void @check_patch_density(ptr %light, %struct.Vec3f { float -2.375, float 0.0, float -0.75 }, float 178.5, float 241.5, float f0x404ACEF6, float 0.0)
   store %struct.Vec3f { float 1.0, float f0x409CCCCD, float 1.0 }, ptr %p11, align 4
   call void @check_patch_density(ptr %light, %struct.Vec3f { float -3.875, float 0.0, float -0.625 }, float 73.5, float 236.5, float f0x40ED6906, float f0x36E00000)
+
+  ; An interaction stores texture coordinates. Both maps describe the
+  ; same parametric point on the warped patch, including the second root.
+  %base = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f { float 0.25, float 0.75 })
+  %other = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f { float 0.75, float 0.25 })
+  %varying = fcmp one float %base, %other
+  call void @c_check(i1 %varying)
+  %uv01 = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 9
+  %uv10 = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 10
+  %uv11 = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 11
+  %has_uv = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 13
+  store i32 1, ptr %has_uv, align 4
+  store %struct.Vec2f { float 1.0, float 0.0 }, ptr %uv01, align 4
+  store %struct.Vec2f { float 0.0, float 1.0 }, ptr %uv10, align 4
+  store %struct.Vec2f { float 1.0, float 1.0 }, ptr %uv11, align 4
+  %rotated = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f { float 0.75, float 0.25 })
+  %same_rotated = fcmp oeq float %base, %rotated
+  call void @c_check(i1 %same_rotated)
+  store %struct.Vec2f { float 0.0, float 1.0 }, ptr %uv01, align 4
+  store %struct.Vec2f { float 1.0, float 0.0 }, ptr %uv10, align 4
+  store %struct.Vec2f { float 2.0, float 1.0 }, ptr %uv11, align 4
+  %warped = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f { float 0.4375, float 0.75 })
+  %same_warped = fcmp oeq float %base, %warped
+  call void @c_check(i1 %same_warped)
   call void @c_end()
   ret void
 }

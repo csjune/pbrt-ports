@@ -1,0 +1,47 @@
+name: Compare CPU renderer against cpp
+description: Check the portable Linux renderer against the same precision of the standalone C++ reference.
+inputs:
+  renderer:
+    description: Path to the already built renderer
+    required: true
+  bits:
+    description: Renderer precision (32 or 64)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache the matching standalone cpp renderer
+      id: reference
+      uses: actions/cache@v4
+      with:
+        path: cpp/${{ inputs.bits == '64' && 'build-double' || 'build' }}/pbrt
+        key: cs-cpp-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ inputs.bits }}-${{ hashFiles('cpp/src/**', 'cpp/tools/**', 'data/math/cpu/**', 'data/rgbspectrum/*.bin') }}
+
+    - name: Build the portable reference on a cache miss
+      if: steps.reference.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        BITS: ${{ inputs.bits }}
+      run: |
+        set -euo pipefail
+        flags=()
+        if [[ "$BITS" == 64 ]]; then flags+=(--float-as-double); fi
+        python3 cpp/tools/build.py --mode apps --only pbrt --lto none --check-zero-crt "${flags[@]}"
+
+    - name: Compare cameras, CLI behavior, sampling and decoded RGB
+      shell: bash
+      env:
+        RENDERER: ${{ inputs.renderer }}
+        BITS: ${{ inputs.bits }}
+      run: |
+        set -euo pipefail
+        case "$BITS" in
+          32) reference=cpp/build/pbrt; flags=() ;;
+          64) reference=cpp/build-double/pbrt; flags=(--fp64) ;;
+          *) echo "Unsupported precision $BITS" >&2; exit 1 ;;
+        esac
+        python3 tools/check_camera_cli.py "$RENDERER" --reference "$reference"
+        python3 tools/check_parity_cli.py "$RENDERER" --strict --reference "$reference"
+        python3 tools/check_path_parity.py "$RENDERER" "$reference" --exact --compare-mix --compare-functions --seeds 2 --spp 32
+        python3 tools/check_render_parity.py "$RENDERER" --reference "$reference" "${flags[@]}" --jobs 4

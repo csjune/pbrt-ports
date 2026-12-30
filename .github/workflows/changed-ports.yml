@@ -116,13 +116,18 @@ jobs:
             c=true
             zig=true
           fi
-          # Linux also compares cpp against v4o and C# against cpp.
+          # Only Linux runs the four portable comparisons against cpp.
+          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^\.github/actions/compare-cpp/'; then
+            c=true
+            cs=true
+            ll=true
+            zig=true
+          fi
           if changed '^tools/(render_cases|check_render_parity|test_render_parity|check_camera_cli|test_camera_cli)\.py$'; then
-            v4o=true
             if [ "$WORKFLOW_FILE" = ci.yml ]; then
-              cpp=true
-              cs=true
+              run_all
             fi
+            v4o=true
           elif [ "$WORKFLOW_FILE" = ci.yml ] && changed '^v4o/(CMakeLists\.txt$|cmake/|src/)'; then
             cpp=true
           fi

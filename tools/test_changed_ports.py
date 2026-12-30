@@ -54,7 +54,8 @@ class ChangedPorts(unittest.TestCase):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):
                 v4o = {'v4o', 'cpp'} if caller == 'ci.yml' else {'v4o'}
-                fixtures = v4o | {'cs'} if caller == 'ci.yml' else v4o
+                fixtures = PORTS if caller == 'ci.yml' else v4o
+                cpp_checks = {'c', 'cs', 'll', 'zig'} if caller == 'ci.yml' else set()
                 for old, new, expected in (
                     ('cpp/tools/run_tests.py', 'docs/run_tests.py', {'cpp'}),
                     ('cpp/tools/check_test_inventory.py', 'docs/moved.py', {'cpp', 'v4o'}),
@@ -63,6 +64,7 @@ class ChangedPorts(unittest.TestCase):
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
                     ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', fixtures),
                     ('tools/render_cases.py', 'docs/render_cases.py', fixtures),
+                    ('.github/actions/compare-cpp/action.yml', 'docs/action.yml', cpp_checks),
                     ('data/math/cpu/base.h', 'docs/base.h', self.cpu_math_ports(caller)),
                     ('tools/check_function.py', 'docs/check.py',
                      {'c', 'll', 'zig'} if caller == 'ci.yml' else set()),
@@ -81,6 +83,7 @@ class ChangedPorts(unittest.TestCase):
             for caller in ('ci.yml', 'macos.yml'):
                 for file, expected in (('data/math/cpu/trig_tables.inc', self.cpu_math_ports(caller)),
                                        ('tools/check_function.py', {'c', 'll', 'zig'} if caller == 'ci.yml' else set()),
+                                       ('tools/check_render_parity.py', PORTS if caller == 'ci.yml' else {'v4o'}),
                                        ('tools/test_cpu_math.py', {'cpp', 'v4o'}),
                                        ('cs/tools/gen-cpu-math.py', {'cs'})):
                     self.assertEqual(self.selected(event, caller, [dict(status='added', filename=file)]), expected)

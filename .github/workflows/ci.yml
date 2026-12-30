@@ -122,7 +122,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ll == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -202,7 +202,6 @@ jobs:
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port ll build/pbrt
-          python3 ../tools/check_parity_cli.py build/pbrt
           python3 tests/check_film.py build/pbrt
 
       - name: Build, test, and verify FP64 (FLOAT_AS_DOUBLE=1)
@@ -219,7 +218,6 @@ jobs:
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port ll --fp64 build-double/pbrt
-          python3 ../tools/check_parity_cli.py build-double/pbrt
           python3 tests/check_film.py build-double/pbrt
 
       - name: Lint, build, and test companion CLIs
@@ -269,6 +267,18 @@ jobs:
             '
           done
 
+      - name: Compare ll against cpp (FP32)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: ll/build/pbrt
+          bits: '32'
+
+      - name: Compare ll against cpp (FP64)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: ll/build-double/pbrt
+          bits: '64'
+
       - name: Upload ll rgb2spec_opt artifact
         uses: actions/upload-artifact@v4
         with:
@@ -282,7 +292,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.c == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -361,7 +371,6 @@ jobs:
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port c build/pbrt
-          python3 ../tools/check_parity_cli.py build/pbrt
 
       - name: Build, test, and verify FP64 (FLOAT_AS_DOUBLE=1)
         working-directory: c
@@ -376,7 +385,18 @@ jobs:
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port c --fp64 build-double/pbrt
-          python3 ../tools/check_parity_cli.py build-double/pbrt
+
+      - name: Compare c against cpp (FP32)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: c/build/pbrt
+          bits: '32'
+
+      - name: Compare c against cpp (FP64)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: c/build-double/pbrt
+          bits: '64'
 
       - name: Upload c rgb2spec_opt artifact
         uses: actions/upload-artifact@v4
@@ -722,7 +742,6 @@ jobs:
       matrix:
         bits: [32, 64]
     env:
-      BUILD_DIR: ${{ matrix.bits == 64 && 'build-double' || 'build' }}
       BIN_DIR: ${{ matrix.bits == 64 && 'bin-double' || 'bin' }}
     steps:
       - uses: actions/checkout@v4
@@ -733,43 +752,24 @@ jobs:
       - *install-cpp-llvm
       - *configure-cpp-llvm
 
-      - name: Cache the matching standalone cpp renderer
-        id: reference
-        uses: actions/cache@v4
-        with:
-          path: cpp/${{ env.BUILD_DIR }}/pbrt
-          key: cs-cpp-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ hashFiles('cpp/src/**', 'cpp/tools/**', 'data/math/cpu/**', 'data/rgbspectrum/*.bin') }}
-
-      - name: Build the cpp reference
-        if: steps.reference.outputs.cache-hit != 'true'
+      - name: Build the C# renderer
         run: |
-          flags=()
-          if [[ "$BUILD_DIR" = build-double ]]; then flags+=(--float-as-double); fi
-          python3 cpp/tools/build.py --mode apps --only pbrt --lto none --check-zero-crt "${flags[@]}"
-
-      - name: Check cameras, CLI behavior, sampling and decoded C# renders
-        run: |
-          set -euo pipefail
           opts=()
-          flags=()
-          if [[ "$BIN_DIR" = bin-double ]]; then
-            opts+=(-p:PbrtFloatAsDouble=true)
-            flags+=(--fp64)
-          fi
+          if [[ "$BIN_DIR" = bin-double ]]; then opts+=(-p:PbrtFloatAsDouble=true); fi
           dotnet build cs/src/Pbrt.Cmd -c Release "${opts[@]}"
-          renderer="cs/src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          reference="cpp/$BUILD_DIR/pbrt"
-          python3 tools/check_camera_cli.py "$renderer" --reference "$reference"
-          python3 tools/check_parity_cli.py "$renderer" --strict --reference "$reference"
-          python3 tools/check_path_parity.py "$renderer" "$reference" --exact --compare-mix --compare-functions --seeds 2 --spp 32
-          python3 tools/check_render_parity.py "$renderer" --reference "$reference" "${flags[@]}" --jobs 4
+
+      - name: Compare cs against cpp
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: cs/src/Pbrt.Cmd/${{ env.BIN_DIR }}/Release/net11.0/Pbrt.Cmd
+          bits: ${{ matrix.bits }}
 
   build-and-test-zig:
     name: zig (ubuntu-latest, Zig 0.17.1, Zero-CRT)
     needs: changes
     if: needs.changes.outputs.zig == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -807,7 +807,6 @@ jobs:
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
           python3 ../tools/check_cli_flags.py --port zig build/pbrt
-          python3 ../tools/check_parity_cli.py build/pbrt
           build/imgtool help >/dev/null
           build/plytool help >/dev/null
           build/pspec --help >/dev/null
@@ -829,7 +828,22 @@ jobs:
           python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port zig --fp64 build-double/pbrt
-          python3 ../tools/check_parity_cli.py build-double/pbrt
+
+      - *cache-cpp-llvm
+      - *install-cpp-llvm
+      - *configure-cpp-llvm
+
+      - name: Compare zig against cpp (FP32)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: zig/build/pbrt
+          bits: '32'
+
+      - name: Compare zig against cpp (FP64)
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: zig/build-double/pbrt
+          bits: '64'
 
   cross-platform-cs:
     name: cs (${{ matrix.os }}, float)

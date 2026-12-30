@@ -13,6 +13,8 @@ on:
       - ll/tests/check_film.py
       - tools/check_*.py
       - tools/parity_cases.py
+      - tools/render_cases.py
+      - .github/actions/compare-cpp/**
       - tools/test_parity.py
   pull_request:
     paths:
@@ -25,6 +27,8 @@ on:
       - ll/tests/check_film.py
       - tools/check_*.py
       - tools/parity_cases.py
+      - tools/render_cases.py
+      - .github/actions/compare-cpp/**
       - tools/test_parity.py
   workflow_dispatch:
 
@@ -178,3 +182,17 @@ jobs:
 
       - name: Exercise all seven FP64 programs
         run: python tools/check_minst_cli.py --check-libraries --fp64 minst/build-double
+
+      - name: Compare minst against cpp (FP32)
+        if: matrix.os == 'ubuntu-24.04'
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: minst/build/pbrt
+          bits: '32'
+
+      - name: Compare minst against cpp (FP64)
+        if: matrix.os == 'ubuntu-24.04'
+        uses: ./.github/actions/compare-cpp
+        with:
+          renderer: minst/build-double/pbrt
+          bits: '64'

@@ -179,6 +179,85 @@ static const char SYNTH_SCENE_PBRT[] =
     "  ObjectInstance \"proto_pillar\"\n"
     "AttributeEnd\n";
 
+// A unit triangle splits on equality. Extreme scales exercise the scaled
+// norm, and the translated midpoint rounds to an endpoint in render space.
+static void test_ply_extreme_edges(void) {
+    const char ply[] =
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 3\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property float nx\n"
+        "property float ny\n"
+        "property float nz\n"
+        "property float u\n"
+        "property float v\n"
+        "element face 1\n"
+        "property list uchar int vertex_indices\n"
+        "property int face_indices\n"
+        "end_header\n"
+        "0 0 0 0 0 1 0 0\n"
+        "1 0 0 0 0 1 1 0\n"
+        "0 1 0 0 0 1 0 1\n"
+        "3 0 1 2 17\n";
+    const char *path = "build/test_tmp/p7_edge.pbrt";
+    const char *mesh_path = "build/test_tmp/p7_edge.ply";
+    EXPECT_TRUE(sys_write_entire_file(mesh_path, ply, sizeof(ply) - 1));
+#define PLY_CASE(transform, edge) \
+    "Option \"displacementedgescale\" 1\n" \
+    "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n" \
+    "WorldBegin\n" \
+    "Texture \"flat\" \"float\" \"constant\" \"float value\" 0\n" transform \
+    "\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" " edge "\n"
+    const struct {
+        const char *text;
+        i32 triangles, vertices;
+    } cases[] = {
+        { PLY_CASE("Scale 1 1 1", "1"), 4, 6 },
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        { PLY_CASE("Scale 1e+170 1e+170 1e+170", "1e+170"), 4, 6 },
+        { PLY_CASE("Scale 1e-170 1e-170 1e-170", "1e-170"), 4, 6 },
+        { PLY_CASE("Scale 1e+170 1e+170 1e+170", "2e+170"), 1, 3 },
+        { PLY_CASE("Translate 4503599627370496 0 0\nScale 1 1e-9 1", "1"), 1, 3 },
+        { PLY_CASE("Scale 1.17e18 3e16 1", "1.1703845521878697e18"), 1, 3 },
+#else
+        { PLY_CASE("Scale 1e+024 1e+024 1e+024", "1e+024"), 4, 6 },
+        { PLY_CASE("Scale 1e-024 1e-024 1e-024", "1e-024"), 4, 6 },
+        { PLY_CASE("Scale 1e+024 1e+024 1e+024", "2e+024"), 1, 3 },
+        { PLY_CASE("Translate 8388608.00000000 0 0\nScale 1 1e-9 1", "1"), 1, 3 },
+        { PLY_CASE("Scale 1.01e18 2e16 1", "1.0101979546543718e18"), 1, 3 },
+#endif
+    };
+#undef PLY_CASE
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *text = cases[i].text;
+        EXPECT_TRUE(sys_write_entire_file(path, text, strlen(text)));
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        bool loaded = pbrt_scene_build_file(path, &opts, &scene, &err);
+        EXPECT_TRUE(loaded);
+        if (!loaded) { c_eprintf("%s\n", err.message); continue; }
+        EXPECT_EQ_I64(scene.n_tri_meshes, 1);
+        if (scene.n_tri_meshes == 1) {
+            const PbrtTriangleMesh *mesh = scene.tri_meshes[0];
+            if (mesh->n_tris != cases[i].triangles || mesh->n_verts != cases[i].vertices)
+                c_eprintf("Unexpected refinement for %s\n", text);
+            EXPECT_EQ_I64(mesh->n_tris, cases[i].triangles);
+            EXPECT_EQ_I64(mesh->n_verts, cases[i].vertices);
+            EXPECT_TRUE(mesh->face_indices != nullptr);
+            if (mesh->face_indices)
+                for (i32 j = 0; j < mesh->n_tris; ++j)
+                    EXPECT_EQ_I64(mesh->face_indices[j], 17);
+        }
+        pbrt_scene_destroy(&scene);
+    }
+    sys_unlink(path);
+    sys_unlink(mesh_path);
+}
+
 static void test_inline_normal_weights(void) {
     // As for PLY meshes, use the inverse transpose before interpolation,
     // but only normalize the interpolated normal. Halfway between (0,0,2)
@@ -1163,6 +1242,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(camera_matrix_order);
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
+        TEST_RUN(ply_extreme_edges);
         TEST_RUN(inline_normal_weights);
         TEST_RUN(ptex_texture_scene);
         TEST_RUN(realistic_camera_file_loc_lifetime);

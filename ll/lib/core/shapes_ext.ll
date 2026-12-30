@@ -2147,25 +2147,8 @@ tri_step:
   %pt0 = load %struct.Vec3f, ptr %pp0, align 4
   %pt1 = load %struct.Vec3f, ptr %pp1, align 4
   %pt2 = load %struct.Vec3f, ptr %pp2, align 4
-  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt0)
-  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt1)
-  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt2)
-  %d01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
-  %d12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
-  %d20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
-
-  ; Split iff all edges finite and max(d01, d12, d20) >= max_dist (exact pbrt-v4 match)
-  %f01 = fcmp olt float %d01, f0x7F800000
-  %f12 = fcmp olt float %d12, f0x7F800000
-  %f20 = fcmp olt float %d20, f0x7F800000
-  %f012 = and i1 %f01, %f12
-  %all_fin = and i1 %f012, %f20
-  %s01 = fcmp oge float %d01, %max_dist
-  %s12 = fcmp oge float %d12, %max_dist
-  %s20 = fcmp oge float %d20, %max_dist
-  %s012 = or i1 %s01, %s12
-  %any_s = or i1 %s012, %s20
-  %do_sp = and i1 %all_fin, %any_s
+  %edge_index = call i32 @disp_split_index(ptr %ctm, %struct.Vec3f %pt0, %struct.Vec3f %pt1, %struct.Vec3f %pt2, float %max_dist)
+  %do_sp = icmp sge i32 %edge_index, 0
   %ssp = getelementptr inbounds %struct.BfsSplitTri, ptr %splits, i64 %i
   br i1 %do_sp, label %mark_split, label %mark_done
 
@@ -2176,12 +2159,8 @@ mark_done:
   br label %tri_next
 
 mark_split:
-  %gt_01_12 = fcmp ogt float %d01, %d12
-  %gt_01_20 = fcmp ogt float %d01, %d20
-  %gt_12_20 = fcmp ogt float %d12, %d20
-  %pick01 = and i1 %gt_01_12, %gt_01_20
-  %not_01_12 = xor i1 %gt_01_12, true
-  %pick12 = and i1 %not_01_12, %gt_12_20
+  %pick01 = icmp eq i32 %edge_index, 0
+  %pick12 = icmp eq i32 %edge_index, 1
   %va0 = select i1 %pick12, i32 %v1, i32 %v2
   %vb0 = select i1 %pick12, i32 %v2, i32 %v0
   %vc0 = select i1 %pick12, i32 %v0, i32 %v1
@@ -2833,23 +2812,8 @@ ser_check_d:
   %spt0 = load %struct.Vec3f, ptr %spp0, align 4
   %spt1 = load %struct.Vec3f, ptr %spp1, align 4
   %spt2 = load %struct.Vec3f, ptr %spp2, align 4
-  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt0)
-  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt1)
-  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt2)
-  %sd01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
-  %sd12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
-  %sd20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
-  %sf01 = fcmp olt float %sd01, f0x7F800000
-  %sf12 = fcmp olt float %sd12, f0x7F800000
-  %sf20 = fcmp olt float %sd20, f0x7F800000
-  %sf012 = and i1 %sf01, %sf12
-  %sall_f = and i1 %sf012, %sf20
-  %ss01 = fcmp oge float %sd01, %max_dist
-  %ss12 = fcmp oge float %sd12, %max_dist
-  %ss20 = fcmp oge float %sd20, %max_dist
-  %ss012 = or i1 %ss01, %ss12
-  %sany = or i1 %ss012, %ss20
-  %sdo = and i1 %sall_f, %sany
+  %edge_index = call i32 @disp_split_index(ptr %ctm, %struct.Vec3f %spt0, %struct.Vec3f %spt1, %struct.Vec3f %spt2, float %max_dist)
+  %sdo = icmp sge i32 %edge_index, 0
   br i1 %sdo, label %ser_split, label %ser_emit_leaf
 
 ser_emit_leaf:
@@ -2866,12 +2830,8 @@ ser_emit_leaf:
   br label %ser_next
 
 ser_split:
-  %sgt01_12 = fcmp ogt float %sd01, %sd12
-  %sgt01_20 = fcmp ogt float %sd01, %sd20
-  %sgt12_20 = fcmp ogt float %sd12, %sd20
-  %spick01 = and i1 %sgt01_12, %sgt01_20
-  %snot01_12 = xor i1 %sgt01_12, true
-  %spick12 = and i1 %snot01_12, %sgt12_20
+  %spick01 = icmp eq i32 %edge_index, 0
+  %spick12 = icmp eq i32 %edge_index, 1
   %sva0 = select i1 %spick12, i32 %sv1, i32 %sv2
   %svb0 = select i1 %spick12, i32 %sv2, i32 %sv0
   %svc0 = select i1 %spick12, i32 %sv0, i32 %sv1
@@ -3533,8 +3493,8 @@ done_m:
   ret float %m
 
 chk_rng:
-  %ge_lo = fcmp oge float %m, f0x21800000 ; 2^-60 (exact in FP32 & FP64)
-  %le_hi = fcmp ole float %m, f0x5D800000 ; 2^60  (exact in FP32 & FP64)
+  %ge_lo = fcmp oge float %m, f0x219392EF
+  %le_hi = fcmp ole float %m, f0x5D5E0B6B
   %fast_ok = and i1 %ge_lo, %le_hi
   br i1 %fast_ok, label %fast, label %scaled
 
@@ -3559,6 +3519,56 @@ scaled:
   %sl = call float @llvm.sqrt.f32(float %sd2)
   %res = fmul float %m, %sl
   ret float %res
+}
+
+; Return the longest edge (01, 12, 20) or -1 for a leaf. Both DFS
+; and BFS must test the object-space midpoint after transforming it. Large
+; translations can round it to an endpoint and make subdivision stall.
+define internal i32 @disp_split_index(ptr captures(none) %ctm, %struct.Vec3f %p0, %struct.Vec3f %p1, %struct.Vec3f %p2, float %limit) nounwind memory(argmem: read) {
+entry:
+  %m0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p0)
+  %m1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p1)
+  %m2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p2)
+  %d01 = call float @disp_edge_dist(%struct.Vec3f %m0, %struct.Vec3f %m1)
+  %d12 = call float @disp_edge_dist(%struct.Vec3f %m1, %struct.Vec3f %m2)
+  %d20 = call float @disp_edge_dist(%struct.Vec3f %m2, %struct.Vec3f %m0)
+  %f01 = fcmp olt float %d01, f0x7F800000
+  %f12 = fcmp olt float %d12, f0x7F800000
+  %f20 = fcmp olt float %d20, f0x7F800000
+  %f012 = and i1 %f01, %f12
+  %finite = and i1 %f012, %f20
+  %first = fcmp ogt float %d01, %d12
+  %d = select i1 %first, float %d01, float %d12
+  %either = fcmp ogt float %d, %d20
+  %longest = select i1 %either, float %d, float %d20
+  %large = fcmp oge float %longest, %limit
+  %test = and i1 %finite, %large
+  br i1 %test, label %midpoint, label %leaf
+
+midpoint:
+  %a0 = select i1 %first, %struct.Vec3f %p0, %struct.Vec3f %p1
+  %b0 = select i1 %first, %struct.Vec3f %p1, %struct.Vec3f %p2
+  %a = select i1 %either, %struct.Vec3f %a0, %struct.Vec3f %p2
+  %b = select i1 %either, %struct.Vec3f %b0, %struct.Vec3f %p0
+  %ma0 = select i1 %first, %struct.Vec3f %m0, %struct.Vec3f %m1
+  %mb0 = select i1 %first, %struct.Vec3f %m1, %struct.Vec3f %m2
+  %ma = select i1 %either, %struct.Vec3f %ma0, %struct.Vec3f %m2
+  %mb = select i1 %either, %struct.Vec3f %mb0, %struct.Vec3f %m0
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %a, %struct.Vec3f %b)
+  %mid = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.5)
+  %mm = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %mid)
+  %da = call float @disp_edge_dist(%struct.Vec3f %ma, %struct.Vec3f %mm)
+  %db = call float @disp_edge_dist(%struct.Vec3f %mm, %struct.Vec3f %mb)
+  %short_a = fcmp olt float %da, %longest
+  %short_b = fcmp olt float %db, %longest
+  %shorter = and i1 %short_a, %short_b
+  %index01 = select i1 %first, i32 0, i32 1
+  %index = select i1 %either, i32 %index01, i32 2
+  %result = select i1 %shorter, i32 %index, i32 -1
+  ret i32 %result
+
+leaf:
+  ret i32 -1
 }
 
 ; Exact O(orig_nt) subdivision triangle estimator (matches pbrt-v4o TriQuadMesh::DisplaceImpl)
@@ -4535,28 +4545,11 @@ dfs_pop:
   %p1 = load %struct.Vec3f, ptr %pp1, align 4
   %p2 = load %struct.Vec3f, ptr %pp2, align 4
 
-  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p0)
-  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p1)
-  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p2)
-  %d01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
-  %d12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
-  %d20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
-
-  ; Split iff all edges finite, any edge >= edge_length, depth < 32, and stack depth < 254
-  %f01 = fcmp olt float %d01, f0x7F800000
-  %f12 = fcmp olt float %d12, f0x7F800000
-  %f20 = fcmp olt float %d20, f0x7F800000
-  %f012 = and i1 %f01, %f12
-  %all_fin = and i1 %f012, %f20
-  %s01 = fcmp oge float %d01, %edge_length
-  %s12 = fcmp oge float %d12, %edge_length
-  %s20 = fcmp oge float %d20, %edge_length
-  %s012 = or i1 %s01, %s12
-  %any_s = or i1 %s012, %s20
+  %edge_index = call i32 @disp_split_index(ptr %ctm, %struct.Vec3f %p0, %struct.Vec3f %p1, %struct.Vec3f %p2, float %edge_length)
+  %do_s0 = icmp sge i32 %edge_index, 0
   %dep_ok = icmp slt i32 %dep, 32
   %can_push = icmp slt i32 %sp_pop, 254
   %lim_ok = and i1 %dep_ok, %can_push
-  %do_s0 = and i1 %all_fin, %any_s
   %do_split = and i1 %do_s0, %lim_ok
   br i1 %do_split, label %dfs_split, label %dfs_emit
 
@@ -4594,12 +4587,8 @@ dfs_emit_put:
 
 dfs_split:
   ; Exact pbrt-v4 longest-edge ordering (v[0], v[1]) is longest edge:
-  %gt_01_12 = fcmp ogt float %d01, %d12
-  %gt_01_20 = fcmp ogt float %d01, %d20
-  %gt_12_20 = fcmp ogt float %d12, %d20
-  %pick01 = and i1 %gt_01_12, %gt_01_20
-  %not_01_12 = xor i1 %gt_01_12, true
-  %pick12 = and i1 %not_01_12, %gt_12_20
+  %pick01 = icmp eq i32 %edge_index, 0
+  %pick12 = icmp eq i32 %edge_index, 1
   %va0 = select i1 %pick12, i32 %v1, i32 %v2
   %vb0 = select i1 %pick12, i32 %v2, i32 %v0
   %vc0 = select i1 %pick12, i32 %v0, i32 %v1

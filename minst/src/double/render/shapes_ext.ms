@@ -1448,29 +1448,13 @@ fn bfs_classify_worker(cs: i64, ce: i64, tid: i32, c: usize) {
                 let pt0: rec.Vec3f = codec.read_vec3f(pts + v0 as u32 as i64 as usize * layout.VEC3F_SIZE)
                 let pt1: rec.Vec3f = codec.read_vec3f(pts + v1 as u32 as i64 as usize * layout.VEC3F_SIZE)
                 let pt2: rec.Vec3f = codec.read_vec3f(pts + v2 as u32 as i64 as usize * layout.VEC3F_SIZE)
-                let metric0: rec.Vec3f = disp_metric_point(ctm, pt0)
-                let metric1: rec.Vec3f = disp_metric_point(ctm, pt1)
-                let metric2: rec.Vec3f = disp_metric_point(ctm, pt2)
-                let d01: f64 = disp_edge_dist(metric0, metric1)
-                let d12: f64 = disp_edge_dist(metric1, metric2)
-                let d20: f64 = disp_edge_dist(metric2, metric0)
-                let f01: bool = d01 < mem.f64_from_bits(0x7ff0000000000000)
-                let f12: bool = d12 < mem.f64_from_bits(0x7ff0000000000000)
-                let f20: bool = d20 < mem.f64_from_bits(0x7ff0000000000000)
-                let all_fin: bool = (f01 && f12) && f20
-                let s01: bool = d01 >= max_dist
-                let s12: bool = d12 >= max_dist
-                let s20: bool = d20 >= max_dist
-                let do_sp: bool = all_fin && ((s01 || s12) || s20)
+                let edge_index: i32 = disp_split_index(ctm, pt0, pt1, pt2, max_dist)
                 let ssp: usize = splits + i as usize * layout.BFS_SPLIT_TRI_SIZE
                 var nd_n: i64 = 0
                 var ns_n: i64 = 0
-                if do_sp {
-                    let gt_01_12: bool = d01 > d12
-                    let gt_01_20: bool = d01 > d20
-                    let gt_12_20: bool = d12 > d20
-                    let pick01: bool = gt_01_12 && gt_01_20
-                    let pick12: bool = !gt_01_12 && gt_12_20
+                if edge_index >= 0 {
+                    let pick01: bool = edge_index == 0
+                    let pick12: bool = edge_index == 1
                     let va0: i32 = if pick12 { v1 } else { v2 }
                     let vb0: i32 = if pick12 { v2 } else { v0 }
                     let vc0: i32 = if pick12 { v0 } else { v1 }
@@ -2125,25 +2109,10 @@ fn disp_refine_bfs(st: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usi
                 let spt0: rec.Vec3f = codec.read_vec3f(P_ser + sv0 as u32 as i64 as usize * layout.VEC3F_SIZE)
                 let spt1: rec.Vec3f = codec.read_vec3f(P_ser + sv1 as u32 as i64 as usize * layout.VEC3F_SIZE)
                 let spt2: rec.Vec3f = codec.read_vec3f(P_ser + sv2 as u32 as i64 as usize * layout.VEC3F_SIZE)
-                let metric0: rec.Vec3f = disp_metric_point(ctm, spt0)
-                let metric1: rec.Vec3f = disp_metric_point(ctm, spt1)
-                let metric2: rec.Vec3f = disp_metric_point(ctm, spt2)
-                let sd01: f64 = disp_edge_dist(metric0, metric1)
-                let sd12: f64 = disp_edge_dist(metric1, metric2)
-                let sd20: f64 = disp_edge_dist(metric2, metric0)
-                let sf01: bool = sd01 < mem.f64_from_bits(0x7ff0000000000000)
-                let sf12: bool = sd12 < mem.f64_from_bits(0x7ff0000000000000)
-                let sf20: bool = sd20 < mem.f64_from_bits(0x7ff0000000000000)
-                let sall_f: bool = (sf01 && sf12) && sf20
-                let ss01: bool = sd01 >= max_dist
-                let ss12: bool = sd12 >= max_dist
-                let ss20: bool = sd20 >= max_dist
-                if sall_f && ((ss01 || ss12) || ss20) {
-                    let sgt01_12: bool = sd01 > sd12
-                    let sgt01_20: bool = sd01 > sd20
-                    let sgt12_20: bool = sd12 > sd20
-                    let spick01: bool = sgt01_12 && sgt01_20
-                    let spick12: bool = !sgt01_12 && sgt12_20
+                let edge_index: i32 = disp_split_index(ctm, spt0, spt1, spt2, max_dist)
+                if edge_index >= 0 {
+                    let spick01: bool = edge_index == 0
+                    let spick12: bool = edge_index == 1
                     let sva0: i32 = if spick12 { sv1 } else { sv2 }
                     let svb0: i32 = if spick12 { sv2 } else { sv0 }
                     let svc0: i32 = if spick12 { sv0 } else { sv1 }
@@ -2519,8 +2488,8 @@ fn disp_edge_dist(a: rec.Vec3f, b: rec.Vec3f) -> f64 {
     if is_z || !(m < mem.f64_from_bits(0x7ff0000000000000)) {
         return m
     }
-    let ge_lo: bool = m >= 8.673617379884035e-19
-    if ge_lo && (m <= 1.152921504606847e18) {
+    let ge_lo: bool = m >= 1.0e-150
+    if ge_lo && (m <= 1.0e150) {
         let wxx: f64 = wx * wx
         let wxy: f64 = wxx + (wy * wy)
         let wl: f64 = ffi.sqrt_f64(wxy + (wz * wz))
@@ -2533,6 +2502,39 @@ fn disp_edge_dist(a: rec.Vec3f, b: rec.Vec3f) -> f64 {
     let sxy: f64 = sxx + (sy * sy)
     let sl: f64 = ffi.sqrt_f64(sxy + (sz * sz))
     return m * sl
+}
+
+// Return the longest edge (01, 12, 20) or -1 for a leaf. Test the
+// object-space midpoint after transformation because large translations
+// can round it to either endpoint, preventing further subdivision.
+fn disp_split_index(ctm: usize, p0: rec.Vec3f, p1: rec.Vec3f, p2: rec.Vec3f, limit: f64) -> i32 {
+    let m0: rec.Vec3f = disp_metric_point(ctm, p0)
+    let m1: rec.Vec3f = disp_metric_point(ctm, p1)
+    let m2: rec.Vec3f = disp_metric_point(ctm, p2)
+    let d01: f64 = disp_edge_dist(m0, m1)
+    let d12: f64 = disp_edge_dist(m1, m2)
+    let d20: f64 = disp_edge_dist(m2, m0)
+    let inf: f64 = mem.f64_from_bits(0x7ff0000000000000)
+    if !(d01 < inf && d12 < inf && d20 < inf) {
+        return -1
+    }
+    let first: bool = d01 > d12
+    let d: f64 = if first { d01 } else { d12 }
+    let either: bool = d > d20
+    let longest: f64 = if either { d } else { d20 }
+    if !(longest >= limit) {
+        return -1
+    }
+    let a: rec.Vec3f = if !either { p2 } else if first { p0 } else { p1 }
+    let b: rec.Vec3f = if !either { p0 } else if first { p1 } else { p2 }
+    let ma: rec.Vec3f = if !either { m2 } else if first { m0 } else { m1 }
+    let mb: rec.Vec3f = if !either { m0 } else if first { m1 } else { m2 }
+    let mid: rec.Vec3f = linalg_shims.vec3_scale(linalg_shims.vec3_add(a, b), 0.5 as f64)
+    let mm: rec.Vec3f = disp_metric_point(ctm, mid)
+    if !(disp_edge_dist(ma, mm) < longest && disp_edge_dist(mm, mb) < longest) {
+        return -1
+    }
+    return if !either { 2 } else if first { 0 } else { 1 }
 }
 
 // Exact O(orig_nt) subdivision triangle estimator (matches pbrt-v4o TriQuadMesh::DisplaceImpl)
@@ -3212,20 +3214,7 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
                     let p0: rec.Vec3f = codec.read_vec3f(P_cur + v0 as u32 as i64 as usize * layout.VEC3F_SIZE)
                     let p1: rec.Vec3f = codec.read_vec3f(P_cur + v1 as u32 as i64 as usize * layout.VEC3F_SIZE)
                     let p2: rec.Vec3f = codec.read_vec3f(P_cur + v2 as u32 as i64 as usize * layout.VEC3F_SIZE)
-                    let metric0: rec.Vec3f = disp_metric_point(ctm, p0)
-                    let metric1: rec.Vec3f = disp_metric_point(ctm, p1)
-                    let metric2: rec.Vec3f = disp_metric_point(ctm, p2)
-                    let d01: f64 = disp_edge_dist(metric0, metric1)
-                    let d12: f64 = disp_edge_dist(metric1, metric2)
-                    let d20: f64 = disp_edge_dist(metric2, metric0)
-                    let f01: bool = d01 < mem.f64_from_bits(0x7ff0000000000000)
-                    let f12: bool = d12 < mem.f64_from_bits(0x7ff0000000000000)
-                    let f20: bool = d20 < mem.f64_from_bits(0x7ff0000000000000)
-                    let all_fin: bool = (f01 && f12) && f20
-                    let s01: bool = d01 >= edge_length
-                    let s12: bool = d12 >= edge_length
-                    let s20: bool = d20 >= edge_length
-                    let any_s: bool = (s01 || s12) || s20
+                    let edge_index: i32 = disp_split_index(ctm, p0, p1, p2, edge_length)
                     let dep_ok: bool = dep < 32
                     let lim_ok: bool = dep_ok && (sp_pop < 254)
                     var sp_next: i32 = 0
@@ -3233,12 +3222,9 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
                     var I_next: usize = 0
                     var nt_next: i32 = 0
                     var tc_next: i32 = 0
-                    if (all_fin && any_s) && lim_ok {
-                        let gt_01_12: bool = d01 > d12
-                        let gt_01_20: bool = d01 > d20
-                        let gt_12_20: bool = d12 > d20
-                        let pick01: bool = gt_01_12 && gt_01_20
-                        let pick12: bool = !gt_01_12 && gt_12_20
+                    if edge_index >= 0 && lim_ok {
+                        let pick01: bool = edge_index == 0
+                        let pick12: bool = edge_index == 1
                         let va0: i32 = if pick12 { v1 } else { v2 }
                         let vb0: i32 = if pick12 { v2 } else { v0 }
                         let vc0: i32 = if pick12 { v0 } else { v1 }

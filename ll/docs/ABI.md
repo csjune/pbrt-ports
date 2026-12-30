@@ -106,11 +106,12 @@ Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film
 - The exponential sampling wrappers round the survival probability
   `1 - u` at renderer precision before passing the corresponding
   variate to LML. This matches the medium and coating samplers in v4.
-- `@pbrt_mat4_invert` equilibrates rows with reversible powers of two
-  before the compensated solve. For a render-space transform, the
-  largest translation component sets a common lower bound on the
-  scale of the three spatial rows. The inverse restores the original
-  units by scaling its columns. The destination may alias the input.
+- `@pbrt_mat4_invert` uses PBRT's compensated cofactor expansion for
+  ordinary matrices and balances extreme affine axes before inversion.
+  If neither calculation yields a valid inverse, the fallback solver
+  equilibrates rows with reversible powers of two, using the largest
+  translation component as a common lower bound for spatial rows.
+  The destination may alias the input.
 
 ### Package hierarchy (`linux-x86_64`)
 

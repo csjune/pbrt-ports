@@ -47,6 +47,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   i32, i32, ptr, %struct.PowerAlias,
   ptr, i32, ptr, i32, ptr, ptr, ptr
 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtScene = type {
   %struct.PbrtCamera, %struct.PbrtFilm,
   i32, i32, i32, i32, i32, ptr, ptr,
@@ -1010,7 +1011,7 @@ done:
   %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
 }
 
-@p_motion = private unnamed_addr constant [21 x i8] c"build/p7_motion.pbrt\00"
+@p_source = private unnamed_addr constant [21 x i8] c"build/p7_source.pbrt\00"
 @n_motion = private unnamed_addr constant [32 x i8] c"phase7/camera_motion_and_spaces\00"
 @s_motion = private unnamed_addr constant [401 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0ATransformTimes 2 6\0AActiveTransform EndTime\0ATranslate -4 0 0\0AActiveTransform All\0ACoordinateSystem \22scan\22\0AIdentity\0ACoordSysTransform \22scan\22\0ACamera \22perspective\22 \22float fov\22 45 \22float shutteropen\22 1 \22float shutterclose\22 7\0AIdentity\0ACoordinateSystem \22scan\22\0ATransformTimes 20 30\0AOption \22rendercoordsys\22 \22world\22\0AWorldBegin\0ALightSource \22infinite\22\0A\00"
 @s_named_motion = private unnamed_addr constant [212 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0AActiveTransform EndTime\0ATranslate -4 0 0\0AActiveTransform All\0ACamera \22perspective\22\0AIdentity\0ACoordSysTransform \22camera\22\0ACamera \22perspective\22\0AWorldBegin\0A\00"
@@ -1021,12 +1022,12 @@ declare i32 @pbrt_bdpt_camera_sample_wi_time(ptr, ptr, float, %struct.Vec3f, %st
 declare void @pbrt_bdpt_camera_pdf_we_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
 declare float @pbrt_bdpt_camera_we_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec3f, ptr)
 
-define internal i1 @motion_load(ptr %sc, ptr %text, i32 %mode) nounwind {
+define internal i1 @p7_parse_scene(ptr %sc, ptr %text, i32 %mode) nounwind {
 entry:
   call void @pbrt_scene_init(ptr %sc)
-  %saved = call i32 @test_write_scene(ptr @p_motion, ptr %text)
-  %parsed = call i32 @pbrt_parse_scene_in_space(ptr @p_motion, ptr %sc, i32 %mode)
-  %removed = call i32 @lml_fs_remove(ptr @p_motion)
+  %saved = call i32 @test_write_scene(ptr @p_source, ptr %text)
+  %parsed = call i32 @pbrt_parse_scene_in_space(ptr @p_source, ptr %sc, i32 %mode)
+  %removed = call i32 @lml_fs_remove(ptr @p_source)
   %read = icmp ne i32 %parsed, 0
   call void @p7_chk(i1 %read)
   ret i1 %read
@@ -1093,7 +1094,7 @@ entry:
   %flags = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
   %vx = getelementptr %struct.Visible, ptr %visible, i64 0, i32 1, i32 0
   call void @p7_begin(ptr @n_motion)
-  %loaded = call i1 @motion_load(ptr %sc, ptr @s_motion, i32 0)
+  %loaded = call i1 @p7_parse_scene(ptr %sc, ptr @s_motion, i32 0)
   br i1 %loaded, label %moving, label %release
 moving:
   %motion = load ptr, ptr %slot, align 8
@@ -1125,21 +1126,21 @@ moving:
   br label %release
 release:
   call void @pbrt_scene_free(ptr %sc)
-  %world = call i1 @motion_load(ptr %sc, ptr @s_motion, i32 1)
+  %world = call i1 @p7_parse_scene(ptr %sc, ptr @s_motion, i32 1)
   br i1 %world, label %world_mode, label %next
 world_mode:
   call void @motion_sample(ptr %sc, ptr %film, float 0.5, float 4.0, float 2.0)
   br label %next
 next:
   call void @pbrt_scene_free(ptr %sc)
-  %named = call i1 @motion_load(ptr %sc, ptr @s_named_motion, i32 0)
+  %named = call i1 @p7_parse_scene(ptr %sc, ptr @s_named_motion, i32 0)
   br i1 %named, label %inverted, label %replacement
 inverted:
   call void @motion_sample(ptr %sc, ptr %film, float 1.0, float 1.0, float -2.0)
   br label %replacement
 replacement:
   call void @pbrt_scene_free(ptr %sc)
-  %static = call i1 @motion_load(ptr %sc, ptr @s_static_motion, i32 0)
+  %static = call i1 @p7_parse_scene(ptr %sc, ptr @s_static_motion, i32 0)
   %replaced = load ptr, ptr %slot, align 8
   %released = icmp eq ptr %replaced, null
   call void @p7_chk(i1 %released)
@@ -1238,7 +1239,7 @@ define internal void @check_trajectory(i32 %mode, float %time, float %direction,
 entry:
   %sc = alloca %struct.PbrtScene, align 32
   %scratch = alloca %struct.Transform, align 32
-  %parsed = call i1 @motion_load(ptr %sc, ptr @s_trajectory, i32 %mode)
+  %parsed = call i1 @p7_parse_scene(ptr %sc, ptr @s_trajectory, i32 %mode)
   br i1 %parsed, label %check, label %done
 check:
   %frame = call ptr @pbrt_camera_transform_at(ptr %sc, float %time, ptr %scratch)
@@ -1334,6 +1335,60 @@ entry:
   %singular = call i32 @pbrt_mat4_invert(ptr %matrix, ptr %matrix)
   %rejected = icmp eq i32 %singular, 0
   call void @p7_chk(i1 %rejected)
+  call void @p7_end()
+  ret void
+}
+
+@n_edge = private unnamed_addr constant [25 x i8] c"phase7/ply_extreme_edges\00"
+@p_edge = private unnamed_addr constant [18 x i8] c"build/p7_edge.ply\00"
+@s_edge = private unnamed_addr constant [328 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aproperty float u\0Aproperty float v\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aproperty int face_indices\0Aend_header\0A0 0 0 0 0 1 0 0\0A1 0 0 0 0 1 1 0\0A0 1 0 0 0 1 0 1\0A3 0 1 2 17\0A\00"
+@s_edge_normal = private unnamed_addr constant [265 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1 1 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1\0A\00"
+@s_edge_large = private unnamed_addr constant [285 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1e+024 1e+024 1e+024\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1e+024\0A\00"
+@s_edge_small = private unnamed_addr constant [285 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1e-024 1e-024 1e-024\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1e-024\0A\00"
+@s_edge_limit = private unnamed_addr constant [285 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1e+024 1e+024 1e+024\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 2e+024\0A\00"
+@s_edge_stalled = private unnamed_addr constant [299 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0ATranslate 8388608.00000000 0 0\0AScale 1 1e-9 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1\0A\00"
+@s_edge_rounding = private unnamed_addr constant [294 x i8] c"Option \22displacementedgescale\22 1\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0ATexture \22flat\22 \22float\22 \22constant\22 \22float value\22 0\0AScale 1.01e18 2e16 1\0AShape \22plymesh\22 \22string filename\22 \22p7_edge.ply\22 \22texture displacement\22 \22flat\22 \22float edgelength\22 1.0101979546543718e18\0A\00"
+
+define internal void @edge_counts(ptr %text, i32 %triangles, i32 %vertices) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %loaded = call i1 @p7_parse_scene(ptr %sc, ptr %text, i32 0)
+  br i1 %loaded, label %check, label %done
+check:
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %n = load i32, ptr %np, align 4
+  %one = icmp eq i32 %n, 1
+  call void @p7_chk(i1 %one)
+  br i1 %one, label %counts, label %done
+counts:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %mesh = load ptr, ptr %mp, align 8
+  %tp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %nt = load i32, ptr %tp, align 4
+  %nv = load i32, ptr %mesh, align 4
+  %t = icmp eq i32 %nt, %triangles
+  %v = icmp eq i32 %nv, %vertices
+  call void @p7_chk(i1 %t)
+  call void @p7_chk(i1 %v)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_ply_edges() nounwind {
+entry:
+  call void @p7_begin(ptr @n_edge)
+  %saved = call i32 @test_write_scene(ptr @p_edge, ptr @s_edge)
+  %written = icmp ne i32 %saved, 0
+  call void @p7_chk(i1 %written)
+  call void @edge_counts(ptr @s_edge_normal, i32 4, i32 6)
+  call void @edge_counts(ptr @s_edge_large, i32 4, i32 6)
+  call void @edge_counts(ptr @s_edge_small, i32 4, i32 6)
+  call void @edge_counts(ptr @s_edge_limit, i32 1, i32 3)
+  call void @edge_counts(ptr @s_edge_stalled, i32 1, i32 3)
+  call void @edge_counts(ptr @s_edge_rounding, i32 1, i32 3)
+  %removed = call i32 @lml_fs_remove(ptr @p_edge)
   call void @p7_end()
   ret void
 }
@@ -2902,6 +2957,7 @@ entry:
   call void @test_p7_trajectory()
   call void @test_p7_balance()
   call void @test_p7_motion()
+  call void @test_p7_ply_edges()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()
   call void @test_p7_strategies()

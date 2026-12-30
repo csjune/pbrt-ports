@@ -1509,6 +1509,17 @@ const DispBuildMesh = struct {
     }
 };
 
+// A transformed midpoint may round to an endpoint even when the object
+// coordinates differ. Test it before allocating or caching a vertex.
+fn dispShortens(pe0: *const [3]Float, pe1: *const [3]Float, dmax: Float, dist_fn: ctypes.DisplaceDistFn, ctx: ?*anyopaque) bool {
+    const mid = [3]Float{
+        0.5 * (pe0[0] + pe1[0]),
+        0.5 * (pe0[1] + pe1[1]),
+        0.5 * (pe0[2] + pe1[2]),
+    };
+    return dist_fn(pe0, &mid, ctx) < dmax and dist_fn(&mid, pe1, ctx) < dmax;
+}
+
 fn dispRefineDfs(
     bm: *DispBuildMesh,
     emap: *EdgeSplitMap,
@@ -1567,16 +1578,15 @@ fn dispRefineDfs(
             }
         }
 
-        const res = try emap.findOrInsert(bm.allocator, e0, e1, @intCast(bm.v_len));
-        const vmid = if (res.inserted) try bm.addMidpoint(e0, e1) else res.val;
-
-        // Guard against degenerate non-shortening edges
-        const da = dist_fn(bm.p.items[@as(usize, @intCast(e0)) * 3 ..][0..3], bm.p.items[@as(usize, @intCast(vmid)) * 3 ..][0..3], ctx);
-        const db = dist_fn(bm.p.items[@as(usize, @intCast(vmid)) * 3 ..][0..3], bm.p.items[@as(usize, @intCast(e1)) * 3 ..][0..3], ctx);
-        if (!(da < dmax and db < dmax)) {
+        const pe0 = bm.p.items[@as(usize, @intCast(e0)) * 3 ..][0..3];
+        const pe1 = bm.p.items[@as(usize, @intCast(e1)) * 3 ..][0..3];
+        if (!dispShortens(pe0, pe1, dmax, dist_fn, ctx)) {
             try bm.tris.appendSlice(bm.allocator, &[_]i32{ v0, v1, v2 });
             return;
         }
+
+        const res = try emap.findOrInsert(bm.allocator, e0, e1, @intCast(bm.v_len));
+        const vmid = if (res.inserted) try bm.addMidpoint(e0, e1) else res.val;
 
         try dispRefineDfs(bm, emap, dist_fn, ctx, max_dist, e0, vmid, e2, depth + 1);
         v0 = vmid;
@@ -1691,14 +1701,7 @@ fn bfsClassifyWorker(c: *BfsLevelCtx, cs: usize, ce: usize) void {
                 }
                 const pe0 = c.pts[@as(usize, @intCast(e0)) * 3 ..][0..3];
                 const pe1 = c.pts[@as(usize, @intCast(e1)) * 3 ..][0..3];
-                const pmid = [3]Float{
-                    0.5 * (pe0[0] + pe1[0]),
-                    0.5 * (pe0[1] + pe1[1]),
-                    0.5 * (pe0[2] + pe1[2]),
-                };
-                const da = c.dist_fn(pe0, &pmid, c.user_ctx);
-                const db = c.dist_fn(&pmid, pe1, c.user_ctx);
-                if (!(da < dmax and db < dmax)) {
+                if (!dispShortens(pe0, pe1, dmax, c.dist_fn, c.user_ctx)) {
                     c.splits[idx] = .{ .e0 = -1, .e1 = 0, .e2 = 0 };
                     nd += 1;
                 } else {
@@ -2037,14 +2040,7 @@ pub fn displace(
                     }
                     const pe0 = bm.p.items[@as(usize, @intCast(e0)) * 3 ..][0..3];
                     const pe1 = bm.p.items[@as(usize, @intCast(e1)) * 3 ..][0..3];
-                    const pmid = [3]Float{
-                        0.5 * (pe0[0] + pe1[0]),
-                        0.5 * (pe0[1] + pe1[1]),
-                        0.5 * (pe0[2] + pe1[2]),
-                    };
-                    const da = dist_fn(pe0, &pmid, ctx);
-                    const db = dist_fn(&pmid, pe1, ctx);
-                    if (!(da < dmax and db < dmax)) {
+                    if (!dispShortens(pe0, pe1, dmax, dist_fn, ctx)) {
                         try bm.tris.appendSlice(allocator, &[_]i32{ v0, v1, v2 });
                         if (has_fi) try bm.tfi.append(allocator, cur_fi.items[idx]);
                         continue;

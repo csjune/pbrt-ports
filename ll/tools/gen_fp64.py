@@ -1640,6 +1640,15 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Same-width spellings keep the byte counts of the PLY fixtures intact.
+    for before, after in (
+        ("e+024", "e+170"),
+        ("e-024", "e-170"),
+        ("8388608.00000000", "4503599627370496"),
+        ("1.01e18 2e16", "1.17e18 3e16"),
+        ("1.0101979546543718e18", "1.1703845521878697e18"),
+    ):
+        s = must_replace(s, before, after, "extreme PLY scene " + before)
     s = must_replace(s, "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 100)",
                      "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 700)", "extreme affine scale")
     # Camera trajectory coordinates use native double samples from CPU v4.
@@ -3470,6 +3479,10 @@ edge_test:
 
 def patch_shapes_ext_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "%ge_lo = fcmp oge double %m, f0x3C32725DE0000000",
+                     "%ge_lo = fcmp oge double %m, f0x20CA2FE76A3F9475", "PLY safe lower length")
+    s = must_replace(s, "%le_hi = fcmp ole double %m, f0x43ABC16D674EC800",
+                     "%le_hi = fcmp ole double %m, f0x5F138D352E5096AF", "PLY safe upper length")
     s = must_replace(
         s,
         "  %face_idx = bitcast double %face_f to i32",

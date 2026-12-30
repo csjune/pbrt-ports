@@ -1693,6 +1693,18 @@ static i32 disp_add_midpoint(DispBuildMesh *bm, i32 e0, i32 e1) {
     return (i32)vmid;
 }
 
+// A transformed midpoint may round to an endpoint even when the object
+// coordinates differ. Test it before allocating or caching a vertex.
+static bool disp_shortens(const Float *pe0, const Float *pe1, Float dmax,
+                          CDisplaceDistFn dist_fn, void *ctx) {
+    Float mid[3] = {
+        PBRT_F(0.5) * (pe0[0] + pe1[0]),
+        PBRT_F(0.5) * (pe0[1] + pe1[1]),
+        PBRT_F(0.5) * (pe0[2] + pe1[2]),
+    };
+    return dist_fn(pe0, mid, ctx) < dmax && dist_fn(mid, pe1, ctx) < dmax;
+}
+
 static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
                             CDisplaceDistFn dist_fn, void *ctx, Float max_dist,
                             i32 v0, i32 v1, i32 v2, i32 depth) {
@@ -1719,6 +1731,14 @@ static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
             else           { e0 = v2; e1 = v0; e2 = v1; dmax = d20; }
         }
 
+        const Float *pe0 = bm->p + (usize)e0 * 3;
+        const Float *pe1 = bm->p + (usize)e1 * 3;
+        if (!disp_shortens(pe0, pe1, dmax, dist_fn, ctx)) {
+            if (!i32vec_push3(&bm->tris, v0, v1, v2))
+                bm->oom = true;
+            return;
+        }
+
         i32  vmid     = -1;
         bool inserted = false;
         if (!emap_find_or_insert(emap, e0, e1, (i32)bm->v_len, &vmid, &inserted)) {
@@ -1729,15 +1749,6 @@ static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
             i32 added = disp_add_midpoint(bm, e0, e1);
             if (added < 0) return;
             vmid = added;
-        }
-
-        // Guard against degenerate non-shortening edges
-        Float da = dist_fn(bm->p + (usize)e0 * 3, bm->p + (usize)vmid * 3, ctx);
-        Float db = dist_fn(bm->p + (usize)vmid * 3, bm->p + (usize)e1 * 3, ctx);
-        if (!(da < dmax && db < dmax)) {
-            if (!i32vec_push3(&bm->tris, v0, v1, v2))
-                bm->oom = true;
-            return;
         }
 
         disp_refine_dfs(bm, emap, dist_fn, ctx, max_dist, e0, vmid, e2, depth + 1);
@@ -1847,14 +1858,7 @@ static void bfs_classify_worker(i64 cs, i64 ce, i32 tid, void *raw) {
                 }
                 const Float *pe0 = c->pts + (usize)e0 * 3;
                 const Float *pe1 = c->pts + (usize)e1 * 3;
-                Float pmid[3] = {
-                    PBRT_F(0.5) * (pe0[0] + pe1[0]),
-                    PBRT_F(0.5) * (pe0[1] + pe1[1]),
-                    PBRT_F(0.5) * (pe0[2] + pe1[2]),
-                };
-                Float da = c->dist_fn(pe0, pmid, c->user_ctx);
-                Float db = c->dist_fn(pmid, pe1, c->user_ctx);
-                if (!(da < dmax && db < dmax)) {
+                if (!disp_shortens(pe0, pe1, dmax, c->dist_fn, c->user_ctx)) {
                     c->splits[i] = (BfsSplitTri){-1, 0, 0};
                     ++nd;
                 } else {
@@ -2167,14 +2171,7 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
                         }
                         const Float *pe0 = bm.p + (usize)e0 * 3;
                         const Float *pe1 = bm.p + (usize)e1 * 3;
-                        Float pmid[3] = {
-                            PBRT_F(0.5) * (pe0[0] + pe1[0]),
-                            PBRT_F(0.5) * (pe0[1] + pe1[1]),
-                            PBRT_F(0.5) * (pe0[2] + pe1[2]),
-                        };
-                        Float da = dist_fn(pe0, pmid, ctx);
-                        Float db = dist_fn(pmid, pe1, ctx);
-                        if (!(da < dmax && db < dmax)) {
+                        if (!disp_shortens(pe0, pe1, dmax, dist_fn, ctx)) {
                             if (!i32vec_push3(&bm.tris, v0, v1, v2) ||
                                 (has_fi && !i32vec_push(&bm.tfi, cur_fi.data[i]))) {
                                 bm.oom = true;

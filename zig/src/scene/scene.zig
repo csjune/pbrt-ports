@@ -6566,6 +6566,67 @@ test "Scene all materials, procedural textures, shapes, media, animated transfor
     try t.expect(scene.intersect(r_miss_t1, 20.0) == null);
 }
 
+test "extreme PLY edge lengths and a midpoint that rounds to an endpoint" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = @splat(0);
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const main = try std.fs.path.join(t.allocator, &.{ dir, "p7_edge.pbrt" });
+    defer t.allocator.free(main);
+    const mesh_path = try std.fs.path.join(t.allocator, &.{ dir, "p7_edge.ply" });
+    defer t.allocator.free(mesh_path);
+    try fs.writeFile(mesh_path,
+        \\ply
+        \\format ascii 1.0
+        \\element vertex 3
+        \\property float x
+        \\property float y
+        \\property float z
+        \\property float nx
+        \\property float ny
+        \\property float nz
+        \\property float u
+        \\property float v
+        \\element face 1
+        \\property list uchar int vertex_indices
+        \\property int face_indices
+        \\end_header
+        \\0 0 0 0 0 1 0 0
+        \\1 0 0 0 0 1 1 0
+        \\0 1 0 0 0 1 0 1
+        \\3 0 1 2 17
+    );
+    const prefix = "Option \"displacementedgescale\" 1\n" ++
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n" ++
+        "WorldBegin\n" ++
+        "Texture \"flat\" \"float\" \"constant\" \"float value\" 0\n";
+    const shape = "\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" ";
+    const large = if (types.float_as_double) "1e+170" else "1e+024";
+    const small = if (types.float_as_double) "1e-170" else "1e-024";
+    const translate = if (types.float_as_double) "4503599627370496" else "8388608";
+    const cases = [_]struct { text: []const u8, triangles: i32, vertices: i32 }{
+        .{ .text = prefix ++ "Scale 1 1 1" ++ shape ++ "1\n", .triangles = 4, .vertices = 6 },
+        .{ .text = prefix ++ "Scale " ++ large ++ " " ++ large ++ " " ++ large ++ shape ++ large ++ "\n", .triangles = 4, .vertices = 6 },
+        .{ .text = prefix ++ "Scale " ++ small ++ " " ++ small ++ " " ++ small ++ shape ++ small ++ "\n", .triangles = 4, .vertices = 6 },
+        .{ .text = prefix ++ "Scale " ++ large ++ " " ++ large ++ " " ++ large ++ shape ++ (if (types.float_as_double) "2e+170\n" else "2e+024\n"), .triangles = 1, .vertices = 3 },
+        .{ .text = prefix ++ "Translate " ++ translate ++ " 0 0\nScale 1 1e-9 1" ++ shape ++ "1\n", .triangles = 1, .vertices = 3 },
+        .{ .text = prefix ++ (if (types.float_as_double) "Scale 1.17e18 3e16 1" else "Scale 1.01e18 2e16 1") ++ shape ++ (if (types.float_as_double) "1.1703845521878697e18\n" else "1.0101979546543718e18\n"), .triangles = 1, .vertices = 3 },
+    };
+    for (cases) |case| {
+        try fs.writeFile(main, case.text);
+        var err: ParseError = .{};
+        var scene = try loadSceneFile(t.allocator, main, .{}, &err);
+        defer scene.deinit();
+        try t.expectEqual(1, scene.tri_meshes.len);
+        const mesh = scene.tri_meshes[0];
+        try t.expectEqual(case.triangles, mesh.n_tris);
+        try t.expectEqual(case.vertices, mesh.n_verts);
+        try t.expect(mesh.face_indices != null);
+        for (mesh.face_indices.?) |face| try t.expectEqual(17, face);
+    }
+}
+
 test "Import keeps inclusion history and isolates the final directive" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

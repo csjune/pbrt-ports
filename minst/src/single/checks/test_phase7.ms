@@ -617,6 +617,37 @@ fn test_p7_balance() {
     p7_end()
 }
 
+fn edge_counts(text: usize, triangles: i32, vertices: i32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let path = mem.literal("build/p7_edge.pbrt")
+    scene.scene_init(sc)
+    let loaded = scene_files.write_text(path, text) != 0 && parser.parse_scene_file(path, sc) != 0
+    ffi.lml_fs_remove(path)
+    let ready = loaded && mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES) == 1
+    p7_chk(ready)
+    if ready {
+        let mesh = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        p7_chk(mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS) == triangles)
+        p7_chk(mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS) == vertices)
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_ply_edges() {
+    p7_begin(mem.literal("phase7/ply_extreme_edges"))
+    let path = mem.literal("build/p7_edge.ply")
+    let ply = mem.literal("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\nelement face 1\nproperty list uchar int vertex_indices\nproperty int face_indices\nend_header\n0 0 0 0 0 1 0 0\n1 0 0 0 0 1 1 0\n0 1 0 0 0 1 0 1\n3 0 1 2 17\n")
+    p7_chk(scene_files.write_text(path, ply) != 0)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1 1 1\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1\n"), 4, 6)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1e+024 1e+024 1e+024\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1e+024\n"), 4, 6)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1e-024 1e-024 1e-024\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1e-024\n"), 4, 6)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1e+024 1e+024 1e+024\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 2e+024\n"), 1, 3)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nTranslate 8388608.00000000 0 0\nScale 1 1e-9 1\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1\n"), 1, 3)
+    edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1.01e18 2e16 1\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1.0101979546543718e18\n"), 1, 3)
+    ffi.lml_fs_remove(path)
+    p7_end()
+}
+
 fn test_p7_hidden() {
     p7_begin(mem.literal("phase7/invisible_area_light"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -1632,6 +1663,7 @@ pub fn test_phase7_all() {
     test_p7_unit()
     test_p7_trajectory()
     test_p7_balance()
+    test_p7_ply_edges()
     test_p7_hidden()
     test_p7_gbuffer()
     test_p7_strategies()

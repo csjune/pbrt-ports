@@ -1116,7 +1116,7 @@ fn test_p7_nested() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let path = mem.literal("build/p7_nested.pbrt")
     scene.scene_init(sc)
-    scene_files.write_text(path, mem.literal("Option \"rendercoordsys\" \"world\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nTransformTimes 2 4\nCamera \"perspective\"\nWorldBegin\nObjectBegin \"carrier\"\nAttributeBegin\nTranslate -2 0 0\nShape \"sphere\" \"float radius\" 0.125\nAttributeEnd\nActiveTransform EndTime\nTranslate 2 0 0\nActiveTransform All\nShape \"sphere\" \"float radius\" 0.125\nObjectEnd\nAttributeBegin\nActiveTransform EndTime\nTranslate 0 2 0\nScale 3 1 1\nActiveTransform All\nObjectInstance \"carrier\"\nAttributeEnd\nTranslate 0 -5 0\nObjectInstance \"carrier\"\n"))
+    scene_files.write_text(path, mem.literal("Option \"rendercoordsys\" \"world\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nTransformTimes 2 4\nCamera \"perspective\"\nWorldBegin\nObjectBegin \"carrier\"\nAttributeBegin\nTranslate -2 0 0\nShape \"sphere\" \"float radius\" 0.125\nAttributeEnd\nActiveTransform EndTime\nTranslate 2 0 0\nActiveTransform All\nShape \"sphere\" \"float radius\" 0.125\nObjectEnd\nAttributeBegin\nActiveTransform EndTime\nTranslate 0 2 0\nScale 3 1 1\nActiveTransform All\nObjectInstance \"carrier\"\nAttributeEnd\nTranslate 0 -5 0\nObjectInstance \"carrier\"\nIdentity\nObjectBegin \"swing\"\nTranslate 2 0 0\nShape \"sphere\" \"float radius\" 0.125\nObjectEnd\nTranslate 0 8 0\nActiveTransform StartTime\nRotate -80 0 0 1\nActiveTransform EndTime\nRotate 80 0 0 1\nActiveTransform All\nObjectInstance \"swing\"\n"))
     let ready = parser.parse_scene_file(path, sc) != 0 && scene.scene_finalize(sc) != 0
     ffi.lml_fs_remove(path)
     p7_chk(ready)
@@ -1132,6 +1132,10 @@ fn test_p7_nested() {
         check_nested_ray(tree, -4.0, 1.0, 3.0, 1)
         check_nested_ray(tree, 1.0, -5.0, 3.0, 1)
         check_nested_ray(tree, 0.0, -5.0, 3.0, 0)
+        // The swinging instance reaches x=2 only between its endpoints.
+        check_nested_ray(tree, 2.0, 8.0, 2.0, 0)
+        check_nested_ray(tree, 2.0, 8.0, 3.0, 1)
+        check_nested_ray(tree, 2.0, 8.0, 4.0, 0)
     }
     scene.scene_free(sc)
     p7_end()

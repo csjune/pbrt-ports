@@ -239,7 +239,7 @@ PbrtAnimatedTransform pbrt_anim_xf_make(Transform xf0, Float t0, Transform xf1, 
         at.R[1].v = v3_neg(at.R[1].v);
         at.R[1].w = -at.R[1].w;
     }
-    at.has_rotation = pbrt_quat_dot(at.R[0], at.R[1]) < PBRT_F(0.9995);
+    at.has_rotation = pbrt_quat_dot(at.R[0], at.R[1]) < 0.9995f;
     return at;
 }
 
@@ -378,7 +378,7 @@ static void anim_find_zeros(Float c1, Float c2, Float c3, Float c4, Float c5,
     if (dadt.lo > PBRT_F(0.0) || dadt.hi < PBRT_F(0.0) || dadt.lo == dadt.hi)
         return;
 
-    if (depth > 0 && (dadt.hi - dadt.lo) > PBRT_F(1e-3)) {
+    if (depth > 0 && (f64)(dadt.hi - dadt.lo) > 1e-3) {
         Float mid = (t_iv.lo + t_iv.hi) * PBRT_F(0.5);
         anim_find_zeros(c1, c2, c3, c4, c5, theta, aiv_pair(t_iv.lo, mid), zeros, n_zeros, depth - 1);
         anim_find_zeros(c1, c2, c3, c4, c5, theta, aiv_pair(mid, t_iv.hi), zeros, n_zeros, depth - 1);
@@ -393,7 +393,7 @@ static void anim_find_zeros(Float c1, Float c2, Float c3, Float c4, Float c5,
             if (fn == PBRT_F(0.0) || fpn == PBRT_F(0.0)) break;
             tn -= fn / fpn;
         }
-        if (tn >= t_iv.lo - PBRT_F(1e-3) && tn < t_iv.hi + PBRT_F(1e-3) && *n_zeros < 8)
+        if (tn >= t_iv.lo - 1e-3f && tn < t_iv.hi + 1e-3f && *n_zeros < 8)
             zeros[(*n_zeros)++] = tn;
     }
 }

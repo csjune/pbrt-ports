@@ -171,7 +171,7 @@ fn animFindZeros(
     );
     if (dadt.lo > 0.0 or dadt.hi < 0.0 or dadt.lo == dadt.hi) return;
 
-    if (depth > 0 and (dadt.hi - dadt.lo) > 1e-3) {
+    if (depth > 0 and @as(f64, dadt.hi - dadt.lo) > 1e-3) {
         const mid = (t_iv.lo + t_iv.hi) * 0.5;
         animFindZeros(c1, c2, c3, c4, c5, theta, AnimInterval.pair(t_iv.lo, mid), zeros, n_zeros, depth - 1);
         animFindZeros(c1, c2, c3, c4, c5, theta, AnimInterval.pair(mid, t_iv.hi), zeros, n_zeros, depth - 1);
@@ -186,7 +186,7 @@ fn animFindZeros(
             if (fn_val == 0.0 or fpn == 0.0) break;
             tn -= fn_val / fpn;
         }
-        if (tn >= t_iv.lo - 1e-3 and tn < t_iv.hi + 1e-3 and n_zeros.* < 8) {
+        if (tn >= t_iv.lo - @as(f32, 1e-3) and tn < t_iv.hi + @as(f32, 1e-3) and n_zeros.* < 8) {
             zeros[n_zeros.*] = tn;
             n_zeros.* += 1;
         }
@@ -201,13 +201,11 @@ pub fn motionBoundsExact(at: *const AnimatedTransform, b: Bounds3) Bounds3 {
         return at.start_xf.applyBounds(b).unionBox(at.end_xf.applyBounds(b));
     }
 
-    const q0 = at.R[0].norm();
-    var q1 = at.R[1].norm();
-    var cos_theta = Quaternion.dot(q0, q1);
-    if (cos_theta < 0.0) {
-        q1 = .{ .v = q1.v.neg(), .w = -q1.w };
-        cos_theta = -cos_theta;
-    }
+    // Use the same shortest-arc pair as interpolate(). Renormalizing
+    // either endpoint here perturbs the extrema of the transformed box.
+    const q0 = at.R[0];
+    const q1 = at.R[1];
+    const cos_theta = Quaternion.dot(q0, q1);
     const theta = m.cfAcos(types.fclamp(cos_theta, -1.0, 1.0));
     const qperp = Quaternion.norm(.{
         .v = q1.v.sub(q0.v.scale(cos_theta)),
@@ -4213,6 +4211,22 @@ test "Moving LookAt trajectory matches CPU v4 in all three render spaces" {
         try t.expectEqual(expected[i][0], sample.m.m[0][2]);
         try t.expectEqual(expected[i][1], sample.m_inv.m[0][3]);
     }
+}
+
+test "AnimatedTransform extrema use the original quaternion pair" {
+    const a = xf.sceneCompose(
+        xf.sceneCompose(Transform.translate(Vec3.init(0.125, -0.625, 0.25)), Transform.rotate(-32, Vec3.init(1, 5, 5))),
+        Transform.scale(1.25, 0.75, 1.125),
+    );
+    const b = xf.sceneCompose(
+        xf.sceneCompose(Transform.translate(Vec3.init(-0.5, 0.375, -0.125)), Transform.rotate(33, Vec3.init(2, 2, -2))),
+        Transform.scale(0.625, 1.5, 0.875),
+    );
+    const at = AnimatedTransform.make(a, -0.25, b, 1.25);
+    const box = Bounds3.init(Vec3.init(-1.5, -0.25, -0.5), Vec3.init(0.5, 1.25, 0.375));
+    // v4's minimum x occurs between the endpoints in both precisions.
+    const expected: Float = if (Float == f32) -1.7003313302993774 else -1.7003314641805318;
+    try std.testing.expectEqual(expected, motionBoundsExact(&at, box).pmin.x);
 }
 
 test "AnimatedTransform exact motion bounds (ISS-51) and CameraTransform" {

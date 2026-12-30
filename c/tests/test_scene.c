@@ -1266,7 +1266,19 @@ static void test_nested_animated_shape(void) {
         "ObjectInstance \"carrier\"\n"
         "AttributeEnd\n"
         "Translate 0 -5 0\n"
-        "ObjectInstance \"carrier\"\n";
+        "ObjectInstance \"carrier\"\n"
+        "Identity\n"
+        "ObjectBegin \"swing\"\n"
+        "Translate 2 0 0\n"
+        "Shape \"sphere\" \"float radius\" 0.125\n"
+        "ObjectEnd\n"
+        "Translate 0 8 0\n"
+        "ActiveTransform StartTime\n"
+        "Rotate -80 0 0 1\n"
+        "ActiveTransform EndTime\n"
+        "Rotate 80 0 0 1\n"
+        "ActiveTransform All\n"
+        "ObjectInstance \"swing\"\n";
     PbrtScene scene = {};
     PbrtParseError err = {};
     PbrtSceneOptions opts = pbrt_scene_options_default();
@@ -1280,6 +1292,10 @@ static void test_nested_animated_shape(void) {
         { -4, 1, 3, true },
         { 1, -5, 3, true },
         { 0, -5, 3, false },
+        // The swinging instance reaches x=2 only between its endpoints.
+        { 2, 8, 2, false },
+        { 2, 8, 3, true },
+        { 2, 8, 4, false },
     };
     for (usize i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
         Ray ray = { vec3(probes[i].x, probes[i].y, -5), vec3(0, 0, 1), probes[i].time, -1 };

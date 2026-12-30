@@ -592,7 +592,7 @@ pub const AnimatedTransform = struct {
         if (Quaternion.dot(r0, r1) < 0.0) {
             r1 = .{ .v = r1.v.neg(), .w = -r1.w };
         }
-        const has_rot = Quaternion.dot(r0, r1) < 0.9995;
+        const has_rot = Quaternion.dot(r0, r1) < @as(f32, 0.9995);
         return .{
             .start_xf = xf0,
             .end_xf = xf1,

@@ -257,6 +257,7 @@ declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float,
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
+declare %struct.Bounds3f @pbrt_rotation_bounds(ptr, %struct.Bounds3f, %struct.Bounds3f)
 declare ptr @pbrt_instance_transform_at(ptr, ptr, float, ptr)
 declare %struct.Bounds3f @pbrt_xform_apply_bounds(ptr, %struct.Bounds3f)
 declare float @pbrt_eval_texture_float_full(ptr, i32, float, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f)
@@ -2056,7 +2057,8 @@ animated:
   %last = getelementptr %struct.Transform, ptr %motion, i64 1
   %end = call %struct.Bounds3f @pbrt_xform_apply_bounds(ptr %last, %struct.Bounds3f %box)
   %combined = call %struct.Bounds3f @box_union_box(%struct.Bounds3f %start, %struct.Bounds3f %end)
-  ret %struct.Bounds3f %combined
+  %result = call %struct.Bounds3f @pbrt_rotation_bounds(ptr %motion, %struct.Bounds3f %box, %struct.Bounds3f %combined)
+  ret %struct.Bounds3f %result
 }
 
 define dso_local i32 @pbrt_bvh_build(ptr %bvh, ptr %meshes, i32 %n_meshes) nounwind {

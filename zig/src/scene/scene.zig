@@ -6591,6 +6591,18 @@ test "Scene nested animated shape and moving instance interpolate separately" {
         \\AttributeEnd
         \\Translate 0 -5 0
         \\ObjectInstance "carrier"
+        \\Identity
+        \\ObjectBegin "swing"
+        \\Translate 2 0 0
+        \\Shape "sphere" "float radius" 0.125
+        \\ObjectEnd
+        \\Translate 0 8 0
+        \\ActiveTransform StartTime
+        \\Rotate -80 0 0 1
+        \\ActiveTransform EndTime
+        \\Rotate 80 0 0 1
+        \\ActiveTransform All
+        \\ObjectInstance "swing"
     ;
     var perr: ParseError = .{};
     var scene = try loadSceneString(t.allocator, text, "nested.pbrt", .{ .quiet = true }, &perr);
@@ -6606,6 +6618,10 @@ test "Scene nested animated shape and moving instance interpolate separately" {
         .{ -4, 1, 3, true },
         .{ 1, -5, 3, true },
         .{ 0, -5, 3, false },
+        // The swinging instance reaches x=2 only between its endpoints.
+        .{ 2, 8, 2, false },
+        .{ 2, 8, 3, true },
+        .{ 2, 8, 4, false },
     };
     for (probes) |probe| {
         const ray = Ray.init(Vec3.init(probe[0], probe[1], -5), Vec3.init(0, 0, 1), probe[2], -1);

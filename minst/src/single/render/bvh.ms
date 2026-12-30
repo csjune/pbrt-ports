@@ -1459,7 +1459,7 @@ fn instance_bounds(inst: usize, box: rec.Bounds3f) -> rec.Bounds3f {
         return first
     }
     let last = shapes.xform_apply_bounds(motion + layout.TRANSFORM_SIZE, box)
-    return box_union_box(first, last)
+    return animated.rotation_bounds(motion, box, box_union_box(first, last))
 }
 
 pub fn bvh_build(bvh: usize, meshes: usize, n_meshes: i32) -> i32 {

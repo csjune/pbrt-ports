@@ -5283,6 +5283,11 @@ def avoid_truncdfhf2(s: str) -> str:
     )
 
 
+def patch_animated_ll(text: str) -> str:
+    # Newton's final interval expansion uses 1e-3f even in double builds.
+    return keep_float_literals(generic_transform(text), "motion_roots", 0.001)
+
+
 def patch_scattering_ll(text: str) -> str:
     # The GGX and Henyey-Greenstein cutoffs are float literals in CPU v4.
     s = generic_transform(text)
@@ -5422,6 +5427,7 @@ def main() -> None:
         "lib/core/bvh.ll": patch_bvh_ll,
         "lib/core/intersection.ll": patch_intersection_ll,
         "lib/core/bxdf.ll": patch_bxdf_ll,
+        "lib/core/animated.ll": patch_animated_ll,
         "lib/core/film_camera.ll": patch_film_camera_ll,
         "lib/core/gbuffer.ll": patch_gbuffer_ll,
         "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,

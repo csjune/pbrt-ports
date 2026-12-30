@@ -240,6 +240,17 @@ for the function integrator, in order of function name, report filename and
 preview filename. The last two may be null. Truncating the type breaks `lml decls`
 and `lml doc` across modules.
 
+`PbrtInstance` contains the borrowed prototype BVH, its static transform,
+the handedness flag and an optional owned `AnimatedTransform` pointer.
+`PbrtProto` fields 13–15 hold an array of animated children, its count
+and capacity. The scene owns all prototype storage, including anonymous
+leaves for moving shapes. Build those leaves before their enclosing
+definitions. At traversal time, interpolate each level independently.
+
+`@pbrt_bvh_intersect_at` and `@pbrt_bvh_intersect_p_at` take shutter time
+as the final argument. Keep that time throughout the path, including
+shadow and subsurface probes. Calls without the `_at` suffix use time zero.
+
 ### Phase 6 Core Tagged-Union IDs (`lib/core/`, `lib/scene/`)
 - **Accelerator** (`PbrtScene.accel_kind`, field 41): `0=SAH BVH`, `1=KdTree`, `2=HLBVH` (when `PbrtBVH.field11 != null`, BVH intersectors delegate to KdTree).
 - **Shape** (`PbrtShape.kind`): `0=Sphere`, `1=Disk`, `2=Cylinder`, `3=BilinearPatch` (`extra_ptr -> %struct.BilinearPatchData`, 136B: `p00, p01, p10, p11, n00, n01, n10, n11, uv00, uv01, uv10, uv11, has_n, has_uv`; `LoopSubdiv` tessellates into `%struct.PbrtTriMesh`).

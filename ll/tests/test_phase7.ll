@@ -2207,7 +2207,7 @@ entry:
   ret void
 }
 
-@s_nested = private unnamed_addr constant [519 x i8] c"Option \22rendercoordsys\22 \22world\22\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0ATransformTimes 2 4\0ACamera \22perspective\22\0AWorldBegin\0AObjectBegin \22carrier\22\0AAttributeBegin\0ATranslate -2 0 0\0AShape \22sphere\22 \22float radius\22 0.125\0AAttributeEnd\0AActiveTransform EndTime\0ATranslate 2 0 0\0AActiveTransform All\0AShape \22sphere\22 \22float radius\22 0.125\0AObjectEnd\0AAttributeBegin\0AActiveTransform EndTime\0ATranslate 0 2 0\0AScale 3 1 1\0AActiveTransform All\0AObjectInstance \22carrier\22\0AAttributeEnd\0ATranslate 0 -5 0\0AObjectInstance \22carrier\22\0A\00", align 1
+@s_nested = private unnamed_addr constant [752 x i8] c"Option \22rendercoordsys\22 \22world\22\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0ATransformTimes 2 4\0ACamera \22perspective\22\0AWorldBegin\0AObjectBegin \22carrier\22\0AAttributeBegin\0ATranslate -2 0 0\0AShape \22sphere\22 \22float radius\22 0.125\0AAttributeEnd\0AActiveTransform EndTime\0ATranslate 2 0 0\0AActiveTransform All\0AShape \22sphere\22 \22float radius\22 0.125\0AObjectEnd\0AAttributeBegin\0AActiveTransform EndTime\0ATranslate 0 2 0\0AScale 3 1 1\0AActiveTransform All\0AObjectInstance \22carrier\22\0AAttributeEnd\0ATranslate 0 -5 0\0AObjectInstance \22carrier\22\0AIdentity\0AObjectBegin \22swing\22\0ATranslate 2 0 0\0AShape \22sphere\22 \22float radius\22 0.125\0AObjectEnd\0ATranslate 0 8 0\0AActiveTransform StartTime\0ARotate -80 0 0 1\0AActiveTransform EndTime\0ARotate 80 0 0 1\0AActiveTransform All\0AObjectInstance \22swing\22\0A\00", align 1
 @n_nested = private unnamed_addr constant [29 x i8] c"phase7/nested_animated_shape\00", align 1
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
@@ -2287,6 +2287,10 @@ check:
   call void @p7_nested_ray(ptr %tree, float -4.0, float 1.0, float 3.0, i32 1)
   call void @p7_nested_ray(ptr %tree, float 1.0, float -5.0, float 3.0, i32 1)
   call void @p7_nested_ray(ptr %tree, float 0.0, float -5.0, float 3.0, i32 0)
+  ; The swinging instance reaches x=2 only between its endpoints.
+  call void @p7_nested_ray(ptr %tree, float 2.0, float 8.0, float 2.0, i32 0)
+  call void @p7_nested_ray(ptr %tree, float 2.0, float 8.0, float 3.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float 2.0, float 8.0, float 4.0, i32 0)
   br label %done
 done:
   call void @pbrt_scene_free(ptr %sc)

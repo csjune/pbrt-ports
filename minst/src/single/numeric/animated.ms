@@ -392,3 +392,283 @@ pub fn camera_metadata(cam: usize, world_to_camera: usize, world_to_ndc: usize) 
     store_m44f(world_to_ndc, ndc)
     return true
 }
+
+// One coordinate of the derivative has the form
+// a + (b + c*t) * cos(2*theta*t) + (d + e*t) * sin(2*theta*t).
+// The coefficients are linear in a point's three local coordinates.
+type MotionTerms {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+}
+
+// Differentiate the quaternion arc times the interpolated scale and
+// shear. Evaluate one column at a time in the order used by PBRT.
+fn motion_column(anim: usize, q: rec.F32x4, perp: rec.F32x4, theta: f32, axis: usize, column: usize) -> MotionTerms {
+    let q0x = q.x
+    let q0y = q.y
+    let q0z = q.z
+    let q0w = q.w
+    let qperpx = perp.x
+    let qperpy = perp.y
+    let qperpz = perp.z
+    let qperpw = perp.w
+    let s00 = entry(anim + SCALE0, 0, column)
+    let s01 = entry(anim + SCALE0, 1, column)
+    let s02 = entry(anim + SCALE0, 2, column)
+    let s10 = entry(anim + SCALE1, 0, column)
+    let s11 = entry(anim + SCALE1, 1, column)
+    let s12 = entry(anim + SCALE1, 2, column)
+    if axis == 0 {
+        let a = (-1.0 + q0y * q0y + q0z * q0z + qperpy * qperpy + qperpz * qperpz) * s00 + q0w * q0z * s01 -
+        qperpx * qperpy * s01 + qperpw * qperpz * s01 - q0w * q0y * s02 - qperpw * qperpy * s02 -
+        qperpx * qperpz * s02 + s10 - q0y * q0y * s10 - q0z * q0z * s10 - qperpy * qperpy * s10 -
+        qperpz * qperpz * s10 - q0w * q0z * s11 + qperpx * qperpy * s11 - qperpw * qperpz * s11 +
+        q0w * q0y * s12 + qperpw * qperpy * s12 + qperpx * qperpz * s12 + q0x * (- (q0y * s01) - q0z * s02 +
+            q0y * s11 + q0z * s12)
+        let b = - (qperpy * qperpy * s00) - qperpz * qperpz * s00 + qperpx * qperpy * s01 -
+        qperpw * qperpz * s01 + qperpw * qperpy * s02 + qperpx * qperpz * s02 + q0y * q0y * (s00 - s10) +
+        q0z * q0z * (s00 - s10) + qperpy * qperpy * s10 + qperpz * qperpz * s10 - qperpx * qperpy * s11 +
+        qperpw * qperpz * s11 - qperpw * qperpy * s12 - qperpx * qperpz * s12 +
+        2.0 * q0x * qperpy * s01 * theta - 2.0 * q0w * qperpz * s01 * theta +
+        2.0 * q0w * qperpy * s02 * theta + 2.0 * q0x * qperpz * s02 * theta + q0y * (q0x * (-s01 + s11) +
+            q0w * (-s02 + s12) + 2.0 * (-2.0 * qperpy * s00 + qperpx * s01 + qperpw * s02) * theta) +
+        q0z * (q0w * (s01 - s11) + q0x * (-s02 + s12) - 2.0 * (2.0 * qperpz * s00 + qperpw * s01 -
+                qperpx * s02) * theta)
+        let c = -2.0 * (q0x * qperpy * s01 - q0w * qperpz * s01 + q0w * qperpy * s02 + q0x * qperpz * s02 -
+            q0x * qperpy * s11 + q0w * qperpz * s11 - q0w * qperpy * s12 - q0x * qperpz * s12 +
+            q0y * (-2.0 * qperpy * s00 + qperpx * s01 + qperpw * s02 + 2.0 * qperpy * s10 - qperpx * s11 -
+                qperpw * s12) + q0z * (-2.0 * qperpz * s00 - qperpw * s01 + qperpx * s02 + 2.0 * qperpz * s10 +
+                qperpw * s11 - qperpx * s12)) * theta
+        let d = - (q0x * qperpy * s01) + q0w * qperpz * s01 - q0w * qperpy * s02 - q0x * qperpz * s02 +
+        q0x * qperpy * s11 - q0w * qperpz * s11 + q0w * qperpy * s12 + q0x * qperpz * s12 +
+        2.0 * q0y * q0y * s00 * theta + 2.0 * q0z * q0z * s00 * theta -
+        2.0 * qperpy * qperpy * s00 * theta - 2.0 * qperpz * qperpz * s00 * theta +
+        2.0 * qperpx * qperpy * s01 * theta - 2.0 * qperpw * qperpz * s01 * theta +
+        2.0 * qperpw * qperpy * s02 * theta + 2.0 * qperpx * qperpz * s02 * theta +
+        q0y * (- (qperpx * s01) - qperpw * s02 + 2.0 * qperpy * (s00 - s10) + qperpx * s11 + qperpw * s12 -
+            2.0 * q0x * s01 * theta - 2.0 * q0w * s02 * theta) + q0z * (2.0 * qperpz * s00 + qperpw * s01 -
+            qperpx * s02 - 2.0 * qperpz * s10 - qperpw * s11 + qperpx * s12 + 2.0 * q0w * s01 * theta -
+            2.0 * q0x * s02 * theta)
+        let e = 2.0 * (qperpy * qperpy * s00 + qperpz * qperpz * s00 - qperpx * qperpy * s01 +
+            qperpw * qperpz * s01 - qperpw * qperpy * s02 - qperpx * qperpz * s02 - qperpy * qperpy * s10 -
+            qperpz * qperpz * s10 + q0y * q0y * (-s00 + s10) + q0z * q0z * (-s00 + s10) +
+            qperpx * qperpy * s11 - qperpw * qperpz * s11 + q0y * (q0x * (s01 - s11) + q0w * (s02 - s12)) +
+            qperpw * qperpy * s12 + qperpx * qperpz * s12 + q0z * (- (q0w * s01) + q0x * s02 + q0w * s11 -
+                q0x * s12)) * theta
+        return MotionTerms { a, b, c, d, e }
+    }
+    if axis == 1 {
+        let a = - (qperpx * qperpy * s00) - qperpw * qperpz * s00 - s01 + q0z * q0z * s01 +
+        qperpx * qperpx * s01 + qperpz * qperpz * s01 - q0y * q0z * s02 + qperpw * qperpx * s02 -
+        qperpy * qperpz * s02 + qperpx * qperpy * s10 + qperpw * qperpz * s10 + q0w * q0z * (-s00 + s10) +
+        q0x * q0x * (s01 - s11) + s11 - q0z * q0z * s11 - qperpx * qperpx * s11 - qperpz * qperpz * s11 +
+        q0x * (q0y * (-s00 + s10) + q0w * (s02 - s12)) + q0y * q0z * s12 - qperpw * qperpx * s12 +
+        qperpy * qperpz * s12
+        let b = qperpx * qperpy * s00 + qperpw * qperpz * s00 + q0z * q0z * s01 - qperpx * qperpx * s01 -
+        qperpz * qperpz * s01 - q0y * q0z * s02 - qperpw * qperpx * s02 + qperpy * qperpz * s02 -
+        qperpx * qperpy * s10 - qperpw * qperpz * s10 + q0x * q0x * (s01 - s11) - q0z * q0z * s11 +
+        qperpx * qperpx * s11 + qperpz * qperpz * s11 + q0y * q0z * s12 + qperpw * qperpx * s12 -
+        qperpy * qperpz * s12 + 2.0 * q0z * qperpw * s00 * theta + 2.0 * q0y * qperpx * s00 * theta -
+        4.0 * q0z * qperpz * s01 * theta + 2.0 * q0z * qperpy * s02 * theta +
+        2.0 * q0y * qperpz * s02 * theta + q0x * (q0w * s02 + q0y * (-s00 + s10) - q0w * s12 +
+            2.0 * qperpy * s00 * theta - 4.0 * qperpx * s01 * theta - 2.0 * qperpw * s02 * theta) +
+        q0w * (- (q0z * s00) + q0z * s10 + 2.0 * qperpz * s00 * theta - 2.0 * qperpx * s02 * theta)
+        let c = 2.0 * (- (q0x * qperpy * s00) - q0w * qperpz * s00 + 2.0 * q0x * qperpx * s01 +
+            q0x * qperpw * s02 + q0w * qperpx * s02 + q0x * qperpy * s10 + q0w * qperpz * s10 -
+            2.0 * q0x * qperpx * s11 - q0x * qperpw * s12 - q0w * qperpx * s12 + q0z * (2.0 * qperpz * s01 -
+                qperpy * s02 + qperpw * (-s00 + s10) - 2.0 * qperpz * s11 + qperpy * s12) +
+            q0y * (- (qperpx * s00) - qperpz * s02 + qperpx * s10 + qperpz * s12)) * theta
+        let d = - (q0x * qperpy * s00) - q0w * qperpz * s00 + 2.0 * q0x * qperpx * s01 + q0x * qperpw * s02 +
+        q0w * qperpx * s02 + q0x * qperpy * s10 + q0w * qperpz * s10 - 2.0 * q0x * qperpx * s11 -
+        q0x * qperpw * s12 - q0w * qperpx * s12 + 2.0 * qperpx * qperpy * s00 * theta +
+        2.0 * qperpw * qperpz * s00 * theta + 2.0 * q0x * q0x * s01 * theta +
+        2.0 * q0z * q0z * s01 * theta - 2.0 * qperpx * qperpx * s01 * theta -
+        2.0 * qperpz * qperpz * s01 * theta + 2.0 * q0w * q0x * s02 * theta -
+        2.0 * qperpw * qperpx * s02 * theta + 2.0 * qperpy * qperpz * s02 * theta +
+        q0y * (- (qperpx * s00) - qperpz * s02 + qperpx * s10 + qperpz * s12 - 2.0 * q0x * s00 * theta) +
+        q0z * (2.0 * qperpz * s01 - qperpy * s02 + qperpw * (-s00 + s10) - 2.0 * qperpz * s11 +
+            qperpy * s12 - 2.0 * q0w * s00 * theta - 2.0 * q0y * s02 * theta)
+        let e = -2.0 * (qperpx * qperpy * s00 + qperpw * qperpz * s00 + q0z * q0z * s01 -
+            qperpx * qperpx * s01 - qperpz * qperpz * s01 - q0y * q0z * s02 - qperpw * qperpx * s02 +
+            qperpy * qperpz * s02 - qperpx * qperpy * s10 - qperpw * qperpz * s10 + q0w * q0z * (-s00 + s10) +
+            q0x * q0x * (s01 - s11) - q0z * q0z * s11 + qperpx * qperpx * s11 + qperpz * qperpz * s11 +
+            q0x * (q0y * (-s00 + s10) + q0w * (s02 - s12)) + q0y * q0z * s12 + qperpw * qperpx * s12 -
+            qperpy * qperpz * s12) * theta
+        return MotionTerms { a, b, c, d, e }
+    }
+    let a = (qperpw * qperpy * s00 - qperpx * qperpz * s00 - q0y * q0z * s01 - qperpw * qperpx * s01 -
+        qperpy * qperpz * s01 - s02 + q0y * q0y * s02 + qperpx * qperpx * s02 + qperpy * qperpy * s02 -
+        qperpw * qperpy * s10 + qperpx * qperpz * s10 + q0x * q0z * (-s00 + s10) + q0y * q0z * s11 +
+        qperpw * qperpx * s11 + qperpy * qperpz * s11 + q0w * (q0y * (s00 - s10) + q0x * (-s01 + s11)) +
+        q0x * q0x * (s02 - s12) + s12 - q0y * q0y * s12 - qperpx * qperpx * s12 - qperpy * qperpy * s12)
+    let b = (q0w * q0y * s00 - q0x * q0z * s00 - qperpw * qperpy * s00 + qperpx * qperpz * s00 -
+        q0w * q0x * s01 - q0y * q0z * s01 + qperpw * qperpx * s01 + qperpy * qperpz * s01 + q0x * q0x * s02 +
+        q0y * q0y * s02 - qperpx * qperpx * s02 - qperpy * qperpy * s02 - q0w * q0y * s10 + q0x * q0z * s10 +
+        qperpw * qperpy * s10 - qperpx * qperpz * s10 + q0w * q0x * s11 + q0y * q0z * s11 -
+        qperpw * qperpx * s11 - qperpy * qperpz * s11 - q0x * q0x * s12 - q0y * q0y * s12 +
+        qperpx * qperpx * s12 + qperpy * qperpy * s12 - 2.0 * q0y * qperpw * s00 * theta +
+        2.0 * q0z * qperpx * s00 * theta - 2.0 * q0w * qperpy * s00 * theta +
+        2.0 * q0x * qperpz * s00 * theta + 2.0 * q0x * qperpw * s01 * theta +
+        2.0 * q0w * qperpx * s01 * theta + 2.0 * q0z * qperpy * s01 * theta +
+        2.0 * q0y * qperpz * s01 * theta - 4.0 * q0x * qperpx * s02 * theta - 4.0 * q0y * qperpy * s02 * theta)
+    let c = -2.0 * (- (q0w * qperpy * s00) + q0x * qperpz * s00 + q0x * qperpw * s01 + q0w * qperpx * s01 -
+        2.0 * q0x * qperpx * s02 + q0w * qperpy * s10 - q0x * qperpz * s10 - q0x * qperpw * s11 -
+        q0w * qperpx * s11 + q0z * (qperpx * s00 + qperpy * s01 - qperpx * s10 - qperpy * s11) +
+        2.0 * q0x * qperpx * s12 + q0y * (qperpz * s01 - 2.0 * qperpy * s02 + qperpw * (-s00 + s10) -
+            qperpz * s11 + 2.0 * qperpy * s12)) * theta
+    let d = q0w * qperpy * s00 - q0x * qperpz * s00 - q0x * qperpw * s01 - q0w * qperpx * s01 +
+    2.0 * q0x * qperpx * s02 - q0w * qperpy * s10 + q0x * qperpz * s10 + q0x * qperpw * s11 +
+    q0w * qperpx * s11 - 2.0 * q0x * qperpx * s12 - 2.0 * qperpw * qperpy * s00 * theta +
+    2.0 * qperpx * qperpz * s00 * theta - 2.0 * q0w * q0x * s01 * theta +
+    2.0 * qperpw * qperpx * s01 * theta + 2.0 * qperpy * qperpz * s01 * theta +
+    2.0 * q0x * q0x * s02 * theta + 2.0 * q0y * q0y * s02 * theta - 2.0 * qperpx * qperpx * s02 * theta -
+    2.0 * qperpy * qperpy * s02 * theta + q0z * (- (qperpx * s00) - qperpy * s01 + qperpx * s10 +
+        qperpy * s11 - 2.0 * q0x * s00 * theta) + q0y * (- (qperpz * s01) + 2.0 * qperpy * s02 + qperpw * (s00 -
+            s10) + qperpz * s11 - 2.0 * qperpy * s12 + 2.0 * q0w * s00 * theta - 2.0 * q0z * s01 * theta)
+    let e = 2.0 * (qperpw * qperpy * s00 - qperpx * qperpz * s00 + q0y * q0z * s01 - qperpw * qperpx * s01 -
+        qperpy * qperpz * s01 - q0y * q0y * s02 + qperpx * qperpx * s02 + qperpy * qperpy * s02 +
+        q0x * q0z * (s00 - s10) - qperpw * qperpy * s10 + qperpx * qperpz * s10 + q0w * (q0y * (-s00 + s10) +
+            q0x * (s01 - s11)) - q0y * q0z * s11 + qperpw * qperpx * s11 + qperpy * qperpz * s11 +
+        q0y * q0y * s12 - qperpx * qperpx * s12 - qperpy * qperpy * s12 + q0x * q0x * (-s02 + s12)) * theta
+    return MotionTerms { a, b, c, d, e }
+}
+
+fn range_add(x: rec.Vec2f, y: rec.Vec2f) -> rec.Vec2f {
+    return rec.Vec2f { x: ffi.lml_next_float_down(x.x + y.x), y: ffi.lml_next_float_up(x.y + y.y) }
+}
+
+fn range_mul(x: rec.Vec2f, y: rec.Vec2f) -> rec.Vec2f {
+    let a = x.x * y.x
+    let b = x.y * y.x
+    let c = x.x * y.y
+    let d = x.y * y.y
+    let low = ffi.minnum_f32(ffi.minnum_f32(a, b), ffi.minnum_f32(c, d))
+    let high = ffi.maxnum_f32(ffi.maxnum_f32(a, b), ffi.maxnum_f32(c, d))
+    return rec.Vec2f { x: ffi.lml_next_float_down(low), y: ffi.lml_next_float_up(high) }
+}
+
+fn exact(value: f32) -> rec.Vec2f {
+    return rec.Vec2f { x: value, y: value }
+}
+
+fn range_trig(interval: rec.Vec2f, sine: bool) -> rec.Vec2f {
+    let start = ffi.maxnum_f32(0.0, interval.x)
+    let a = if sine { ffi.lml_sinf(start) } else { ffi.lml_cosf(start) }
+    let b = if sine { ffi.lml_sinf(interval.y) } else { ffi.lml_cosf(interval.y) }
+    var low = ffi.maxnum_f32(-1.0, ffi.lml_next_float_down(ffi.minnum_f32(a, b)))
+    var high = ffi.minnum_f32(1.0, ffi.lml_next_float_up(ffi.maxnum_f32(a, b)))
+    let pi = 3.141592653589793 as f32
+    let bottom = if sine { pi * 1.5 } else { pi }
+    if interval.x <= bottom && bottom <= interval.y {
+        low = -1.0
+    }
+    if sine && interval.x <= pi * 0.5 && pi * 0.5 <= interval.y {
+        high = 1.0
+    }
+    return rec.Vec2f { x: low, y: high }
+}
+
+// Exclude intervals whose derivative cannot be zero. Refine remaining
+// candidates with four Newton steps and keep at most eight per axis.
+fn motion_roots(k: MotionTerms, theta: f32, t: rec.Vec2f, depth: i32, roots: usize, count: i32) -> i32 {
+    if count >= 8 {
+        return count
+    }
+    let angle = range_mul(exact(2.0 as f32 * theta), t)
+    let cos_term = range_mul(range_add(exact(k.b), range_mul(exact(k.c), t)), range_trig(angle, false))
+    let sin_term = range_mul(range_add(exact(k.d), range_mul(exact(k.e), t)), range_trig(angle, true))
+    let rate = range_add(range_add(exact(k.a), cos_term), sin_term)
+    if rate.x > 0.0 || rate.y < 0.0 || rate.x == rate.y {
+        return count
+    }
+
+    let mid = (t.x + t.y) * 0.5
+    if depth > 0 && (rate.y - rate.x) as f64 > 0.001 {
+        let left = motion_roots(k, theta, rec.Vec2f { x: t.x, y: mid }, depth - 1, roots, count)
+        return motion_roots(k, theta, rec.Vec2f { x: mid, y: t.y }, depth - 1, roots, left)
+    }
+    var u = mid
+    var step: i32 = 0
+    while step < 4 {
+        let ct = ffi.lml_cosf(2.0 as f32 * theta * u)
+        let st = ffi.lml_sinf(2.0 as f32 * theta * u)
+        let b = k.b + k.c * u
+        let d = k.d + k.e * u
+        let value = k.a + b * ct + d * st
+        let slope = (k.c + 2.0 as f32 * d * theta) * ct + (k.e - 2.0 as f32 * b * theta) * st
+        if value == 0.0 || slope == 0.0 {
+            break
+        }
+        u = u - value / slope
+        step = step + 1
+    }
+    if u >= t.x - 0.001 && u < t.y + 0.001 {
+        mem.store_f32(roots + count as usize * STEP, u)
+        return count + 1
+    }
+    return count
+}
+
+fn motion_terms(x: MotionTerms, y: MotionTerms, z: MotionTerms, p: rec.Vec3f, delta: f32) -> MotionTerms {
+    return MotionTerms {
+        a: delta + x.a * p.x + y.a * p.y + z.a * p.z,
+        b: x.b * p.x + y.b * p.y + z.b * p.z,
+        c: x.c * p.x + y.c * p.y + z.c * p.z,
+        d: x.d * p.x + y.d * p.y + z.d * p.z,
+        e: x.e * p.x + y.e * p.y + z.e * p.z
+    }
+}
+
+// Translations and fixed rotations are bounded by the endpoint union.
+// A moving rotation may attain an interior extremum for any box corner.
+pub fn rotation_bounds(anim: usize, box: rec.Bounds3f, endpoints: rec.Bounds3f) -> rec.Bounds3f {
+    if mem.load_f32(anim + SINC) == 0.0 {
+        return endpoints
+    }
+    let q = codec.read_f32x4(anim + ROTATION0)
+    let q1 = codec.read_f32x4(anim + ROTATION1)
+    let cosine = dot(q, q1)
+    if cosine >= 0.9995 {
+        return endpoints
+    }
+    let theta = ffi.lml_acosf(ffi.maxnum_f32(-1.0, ffi.minnum_f32(cosine, 1.0)))
+    let projection = rec.F32x4 { x: q1.x - q.x * cosine, y: q1.y - q.y * cosine, z: q1.z - q.z * cosine, w: q1.w - q.w * cosine }
+    let length = ffi.sqrt_f32(dot(projection, projection))
+    let perp = rec.F32x4 { x: projection.x / length, y: projection.y / length, z: projection.z / length, w: projection.w / length }
+    let t0 = mem.load_f32(anim + TIME0)
+    let t1 = mem.load_f32(anim + TIME1)
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let roots = mem.stack(64, 8)
+    var bounds = endpoints
+    var axis: usize = 0
+    while axis < 3 {
+        let x = motion_column(anim, q, perp, theta, axis, 0)
+        let y = motion_column(anim, q, perp, theta, axis, 1)
+        let z = motion_column(anim, q, perp, theta, axis, 2)
+        let delta = entry(anim + FINISH, axis, 3) - entry(anim, axis, 3)
+        var corner: i32 = 0
+        while corner < 8 {
+            let p = rec.Vec3f {
+                x: if (corner & 1) == 0 { box.lo.x } else { box.hi.x },
+                y: if (corner & 2) == 0 { box.lo.y } else { box.hi.y },
+                z: if (corner & 4) == 0 { box.lo.z } else { box.hi.z }
+            }
+            let k = motion_terms(x, y, z, p, delta)
+            let count = motion_roots(k, theta, rec.Vec2f { x: 0.0, y: 1.0 }, 8, roots, 0)
+            var index: i32 = 0
+            while index < count {
+                let u = mem.load_f32(roots + index as usize * STEP)
+                let time = (1.0 as f32 - u) * t0 + u * t1
+                interpolate(anim, time, scratch)
+                bounds = mat.bounds3_union_pt(bounds, mat.mat4_apply_point(scratch, p))
+                index = index + 1
+            }
+            corner = corner + 1
+        }
+        axis = axis + 1
+    }
+    return bounds
+}

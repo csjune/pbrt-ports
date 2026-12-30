@@ -1504,6 +1504,26 @@ public class AliasTableTests
 
 public class SummedAreaTests
 {
+    [Fact]
+    public void ConditionalColumnExcludesBrightNeighbor()
+    {
+        Array2D<Float> values = new(3, 2);
+        values[0, 0] = 1;
+        values[1, 1] = 1 << 26;
+        WindowedPiecewiseConstant2D dist = new(values);
+        foreach (Float u in new Float[] { 0, (Float)1 / (1 << 28) })
+            foreach (Float lower in new Float[] { 0, .25f })
+            {
+                Bounds2f window = new(new Point2f(0, lower), new Point2f(1, 1));
+                var p = dist.Sample(new Point2f(u, .5f), window, out Float pdf);
+                Assert.True(p.HasValue);
+                Assert.Equal(0, (int)(p.Value.x * 3));
+                Assert.Equal((lower + .5f) / 2, p.Value.y);
+                Assert.True(pdf > 0);
+                Assert.Equal(pdf, dist.PDF(p.Value, window));
+            }
+    }
+
     [Theory]
     [InlineData(11, 5)]
     [InlineData(11, 9)]

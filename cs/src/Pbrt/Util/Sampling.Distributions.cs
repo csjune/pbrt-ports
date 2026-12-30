@@ -558,6 +558,18 @@ public sealed class SummedAreaTable
 
     // SummedAreaTable Internal/Private Methods
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    // Take the difference on integer column boundaries before interpolating
+    // in y. Reconstructing x via k / width can include a bright neighbor.
+    internal double ColumnPrefix(int column, Float y)
+    {
+        double row = (double)y * sum.YSize();
+        int i = (int)row;
+        double dy = row - i;
+        double a = LookupInt(column + 1, i) - LookupInt(column, i);
+        double b = LookupInt(column + 1, i + 1) - LookupInt(column, i + 1);
+        return (1 - dy) * a + dy * b;
+    }
+
     internal double Lookup(double x, double y)
     {
         // Rescale $(x,y)$ to table resolution and compute integer coordinates
@@ -621,26 +633,12 @@ public sealed class WindowedPiecewiseConstant2D
         int nx = func.XSize();
         p.x = SampleMarginal(u[0], b.pMin.x, b.pMax.x, b.pMin.y, b.pMax.y, lMinMin, lMinMax, bInt, area, nx);
 
-        // Compute 2D bounds _bCond_ for conditional sampling
-        Float x0 = Min(FMath.Floor(p.x * nx), nx - 1) / nx;
-        Bounds2f bCond = new(new Point2f(x0, b.pMin.y),
-                             new Point2f(FMath.Ceiling(p.x * nx) / nx, b.pMax.y));
-        if (bCond.pMin.x == bCond.pMax.x)
-            bCond.pMax.x += 1f / nx;
-
-        // Hoist invariant bottom-edge SAT corners once for both condIntegral and conditional bisection
-        double cMinMin = sat.Lookup(bCond.pMin.x, bCond.pMin.y);
-        double cMaxMin = sat.Lookup(bCond.pMax.x, bCond.pMin.y);
-        double cMinMax = sat.Lookup(bCond.pMin.x, bCond.pMax.y);
-        double cMaxMax = sat.Lookup(bCond.pMax.x, bCond.pMax.y);
-        double cBottomDiff = cMinMin - cMaxMin;
-        Float condIntegral = Max((Float)(((cMaxMax - cMinMax) + cBottomDiff) / area), 0);
+        int column = Min((int)(p.x * nx), nx - 1);
+        double bottom = sat.ColumnPrefix(column, b.pMin.y);
+        Float condIntegral = Max((Float)((sat.ColumnPrefix(column, b.pMax.y) - bottom) / area), 0);
         if (condIntegral == 0)
             return null;
-
-        // Sample conditional windowed function in $y$ (zero-alloc inline bisection)
-        p.y = SampleConditional(u[1], bCond.pMin.y, bCond.pMax.y, bCond.pMin.x, bCond.pMax.x,
-                                cBottomDiff, condIntegral, area, func.YSize());
+        p.y = SampleConditional(u[1], b.pMin.y, b.pMax.y, column, bottom, condIntegral, area, func.YSize());
 
         // Compute PDF and return point sampled from windowed function
         pdf = Eval(p) / bInt;
@@ -697,8 +695,8 @@ public sealed class WindowedPiecewiseConstant2D
         return InWindow(Clamp(Lerp(t, min, max), min, max), lo, hi, n);
     }
 
-    private Float SampleConditional(Float u, Float min, Float max, Float xMin, Float xMax,
-                                    double cBottomDiff, Float condIntegral, double area, int n)
+    private Float SampleConditional(Float u, Float min, Float max, int column,
+                                    double bottom, Float condIntegral, double area, int n)
     {
         Float lo = min, hi = max;
         Float pMin = 0, pMax = 1;
@@ -709,7 +707,7 @@ public sealed class WindowedPiecewiseConstant2D
             Float mid = (min + max) / 2;
             if (mid == min || mid == max)
                 break;
-            double s = (sat.Lookup(xMax, mid) - sat.Lookup(xMin, mid)) + cBottomDiff;
+            double s = sat.ColumnPrefix(column, mid) - bottom;
             Float pMid = Max((Float)(s / area), 0) / condIntegral;
             if (pMid > u)
             {

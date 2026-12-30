@@ -1107,6 +1107,18 @@ class SummedAreaTable {
         return std::max<Float>(s / (double(sum.XSize()) * sum.YSize()), 0);
     }
 
+    // Take the difference at integer column boundaries before interpolating
+    // in y. Reconstructing x via k / width can include a bright neighbor.
+    PBRT_CPU_GPU
+    double ColumnPrefix(int column, Float y) const {
+        double row = double(y) * sum.YSize();
+        int i = int(row);
+        double dy = row - i;
+        double a = LookupInt(column + 1, i) - LookupInt(column, i);
+        double b = LookupInt(column + 1, i + 1) - LookupInt(column, i + 1);
+        return (1 - dy) * a + dy * b;
+    }
+
     std::string ToString() const;
 
   private:
@@ -1169,23 +1181,17 @@ class WindowedPiecewiseConstant2D {
         p.x = SampleBisection(Px, u[0], b.pMin.x, b.pMax.x, func.XSize());
 
         // Sample conditional windowed function in $y$
-        // Compute 2D bounds _bCond_ for conditional sampling
-        int nx = func.XSize();
-        Float x0 = std::min<Float>(pstd::floor(p.x * nx), nx - 1) / nx;
-        Bounds2f bCond(Point2f(x0, b.pMin.y),
-                       Point2f(pstd::ceil(p.x * nx) / nx, b.pMax.y));
-        if (bCond.pMin.x == bCond.pMax.x)
-            bCond.pMax.x += 1.f / nx;
-        if (sat.Integral(bCond) == 0)
+        int nx = func.XSize(), column = std::min(int(p.x * nx), nx - 1);
+        double bottom = sat.ColumnPrefix(column, b.pMin.y);
+        double area = double(nx) * func.YSize();
+        auto columnIntegral = [&](Float y) -> Float {
+            return std::max<Float>((sat.ColumnPrefix(column, y) - bottom) / area, 0);
+        };
+        Float condIntegral = columnIntegral(b.pMax.y);
+        if (condIntegral == 0)
             return {};
 
-        // Define lambda function for conditional distribution and sample $y$
-        Float condIntegral = sat.Integral(bCond);
-        auto Py = [&, this](Float y) -> Float {
-            Bounds2f by = bCond;
-            by.pMax.y = y;
-            return sat.Integral(by) / condIntegral;
-        };
+        auto Py = [&](Float y) -> Float { return columnIntegral(y) / condIntegral; };
         p.y = SampleBisection(Py, u[1], b.pMin.y, b.pMax.y, func.YSize());
 
         // Compute PDF and return point sampled from windowed function

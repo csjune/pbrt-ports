@@ -1383,6 +1383,27 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, ConditionalColumnExcludesBrightNeighbor) {
+    Array2D<Float> values(3, 2);
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 3; ++x)
+            values(x, y) = 0;
+    values(0, 0) = 1;
+    values(1, 1) = 1 << 26;
+    WindowedPiecewiseConstant2D dist(values);
+    for (Float u : {Float(0), Float(0x1p-28f)})
+        for (Float lower : {Float(0), Float(.25)}) {
+            Bounds2f window(Point2f(0, lower), Point2f(1, 1));
+            Float pdf = 0;
+            auto p = dist.Sample({u, .5f}, window, &pdf);
+            ASSERT_TRUE(bool(p));
+            EXPECT_EQ(int(p->x * 3), 0);
+            EXPECT_EQ(p->y, (lower + .5f) / 2);
+            EXPECT_GT(pdf, 0);
+            EXPECT_EQ(dist.PDF(*p, window), pdf);
+        }
+}
+
 TEST(SummedArea, WindowEndpointsStayInTheSelectedTexel) {
     // k/n can round to either side of the integer boundary after scaling.
     for (int n : {11, 23})

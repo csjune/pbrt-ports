@@ -79,7 +79,7 @@ fn bdpt_correct_shading_normal(ng: rec.Vec3f, ns: rec.Vec3f, wo: rec.Vec3f, wi: 
     let wo_ng: f64 = linalg_shims.abs_dot_normal(wo, ng)
     let wi_ns: f64 = linalg_shims.abs_dot_normal(wi, ns)
     let den: f64 = wo_ng * wi_ns
-    if !(den > 1.3552527156068805e-20) {
+    if !(den > 0.0) {
         return 0.0
     }
     let q: f64 = (wo_ns * wi_ng) / den
@@ -2210,8 +2210,8 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
         acos = 1.0
         ro_start = le_p
     }
-    let vbsc: rec.F64x4 = splat4(acos / (pl_pos * le_pd))
-    let beta0: rec.F64x4 = vec.fmul_f64x4(le_L, vbsc)
+    let emitted = vec.fmul_f64x4(le_L, splat4(acos))
+    let beta0 = vec.fdiv_f64x4(emitted, splat4(pl_pos * le_pd))
     var nv: i32 = 0
     if use_direct {
         let nvd: i32 = bdpt_random_walk_direct(sc, lams, ro_start, le_d, samp_ctx, beta0, le_pd, max_verts, 1, path, cam_md, diff_scale, 0)
@@ -2526,9 +2526,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 let qs1_ns: rec.Vec3f = codec.read_vec3f(qs_1 + layout.BDPT_VERTEX_SHADING_NORMAL)
                 let ac_t1: f64 = linalg_shims.abs_dot_normal(cs_dir, qs1_ns)
                 let csn_t1: f64 = bdpt_correct_shading_normal(qs1_ng, qs1_ns, qs1_wo, cs_dir, 1)
-                let vac_t1: rec.F64x4 = splat4(ac_t1 * csn_t1)
-                let lt1_c: rec.F64x4 = vec.fmul_f64x4(lt1_1, vac_t1)
-                lt1_2 = lt1_c
+                let projected = vec.fmul_f64x4(lt1_1, splat4(ac_t1))
+                lt1_2 = vec.fmul_f64x4(projected, splat4(csn_t1))
             } else {
                 lt1_2 = lt1_1
             }
@@ -2585,8 +2584,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 let kind1: i32 = mem.load_i32(lt1)
                 let is_inf1: i32 = light_is_infinite(lt1)
                 let perr1: rec.Vec3f = codec.read_vec3f(err_a)
-                let vid1: rec.F64x4 = splat4(1.0 / (ls1_pdf * p_l1))
-                let l_beta1: rec.F64x4 = vec.fmul_f64x4(ls1_L, vid1)
+                let l_beta1 = vec.fdiv_f64x4(ls1_L, splat4(ls1_pdf * p_l1))
                 mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 1)
                 set_vertex_medium(sampled, if is_inf1 != 0 { -1 } else { mem.load_i32(lt1 + layout.PBRT_LIGHT_MEDIUM_ID) })
                 mem.store_f64(sampled + layout.BDPT_VERTEX_TIME, mem.load_f64(cam_verts + layout.BDPT_VERTEX_TIME))
@@ -2648,7 +2646,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                     return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                 }
                 let qsg_os: i32 = mem.load_i32(qs_g + layout.BDPT_VERTEX_ON_SURFACE)
-                var gv_fin: f64 = 0.0
+                var corrected = lg2
                 if qsg_os != 0 {
                     let qsg_p: rec.Vec3f = codec.read_vec3f(qs_g + layout.BDPT_VERTEX_POSITION)
                     let ptg_p: rec.Vec3f = codec.read_vec3f(pt_g + layout.BDPT_VERTEX_POSITION)
@@ -2658,14 +2656,14 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                     let dq2p: rec.Vec3f = linalg_shims.vec3_sub(ptg_p, qsg_p)
                     let wq2p: rec.Vec3f = linalg_shims.vec3_normalize(dq2p)
                     let csn_g: f64 = bdpt_correct_shading_normal(qsg_ng, qsg_ns, qsg_wo, wq2p, 1)
-                    let gv_c: f64 = gv * csn_g
-                    gv_fin = gv_c
-                } else {
-                    gv_fin = gv
+                    corrected = vec.fmul_f64x4(lg2, splat4(csn_g))
+                    if spectrum.spec_is_black(corrected) != 0 {
+                        return rec.zero_f64x4()
+                    }
                 }
                 let tr_g = bdpt_transmittance(sc, qs_g, pt_g, lams, samp_ctx, fn_1d, has_iface)
-                let vgv = vec.fmul_f64x4(splat4(gv_fin), tr_g)
-                let L_gen: rec.F64x4 = vec.fmul_f64x4(lg2, vgv)
+                let vgv = vec.fmul_f64x4(splat4(gv), tr_g)
+                let L_gen: rec.F64x4 = vec.fmul_f64x4(corrected, vgv)
                 L_raw = L_gen
             }
         }

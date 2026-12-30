@@ -363,7 +363,7 @@ comp:
   %wo_ng = call float @pbrt_abs_dot_normal(%struct.Vec3f %wo, %struct.Vec3f %ng)
   %wi_ns = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %ns)
   %den = fmul float %wo_ng, %wi_ns
-  %bad = fcmp ule float %den, f0x1E800000
+  %bad = fcmp ule float %den, 0.0
   br i1 %bad, label %ret0, label %div_ok
 div_ok:
   %num = fmul float %wo_ns, %wi_ng
@@ -3588,9 +3588,10 @@ start_walk:
   %acos = phi float [ %acos_a, %area_start ], [ 1.0, %nonarea_start ]
   %ro_start = phi %struct.Vec3f [ %ro_a, %area_start ], [ %le_p, %nonarea_start ]
   %denom = fmul float %pl_pos, %le_pd
-  %bscale = fdiv float %acos, %denom
-  %vbsc = call <4 x float> @splat4(float %bscale)
-  %beta0 = fmul <4 x float> %le_L, %vbsc
+  %cosine = call <4 x float> @splat4(float %acos)
+  %emitted = fmul <4 x float> %le_L, %cosine
+  %density = call <4 x float> @splat4(float %denom)
+  %beta0 = fdiv <4 x float> %emitted, %density
 
   br i1 %use_direct, label %walk_d, label %walk_g
 walk_d:
@@ -4062,9 +4063,10 @@ t1_cos:
   %qs1_ns = load %struct.Vec3f, ptr %qs1_nsp, align 4
   %ac_t1 = call float @pbrt_abs_dot_normal(%struct.Vec3f %cs_dir, %struct.Vec3f %qs1_ns)
   %csn_t1 = call float @bdpt_correct_shading_normal(%struct.Vec3f %qs1_ng, %struct.Vec3f %qs1_ns, %struct.Vec3f %qs1_wo, %struct.Vec3f %cs_dir, i32 1)
-  %ac_t1_f = fmul float %ac_t1, %csn_t1
-  %vac_t1 = call <4 x float> @splat4(float %ac_t1_f)
-  %lt1_c = fmul <4 x float> %lt1_1, %vac_t1
+  %vac_t1 = call <4 x float> @splat4(float %ac_t1)
+  %vcsn_t1 = call <4 x float> @splat4(float %csn_t1)
+  %projected_t1 = fmul <4 x float> %lt1_1, %vac_t1
+  %lt1_c = fmul <4 x float> %projected_t1, %vcsn_t1
   br label %t1_vis_chk
 t1_vis_chk:
   %lt1_2 = phi <4 x float> [ %lt1_1, %t1_eval_ok ], [ %lt1_c, %t1_cos ]
@@ -4146,9 +4148,8 @@ s1_eval:
   call void @bdpt_vertex_media(ptr %sampled, i32 %light_medium, i32 %light_medium)
   %perr1 = load %struct.Vec3f, ptr %err_a, align 4
   %den1 = fmul float %ls1_pdf, %p_l1
-  %inv_d1 = fdiv float 1.0, %den1
-  %vid1 = call <4 x float> @splat4(float %inv_d1)
-  %l_beta1 = fmul <4 x float> %ls1_L, %vid1
+  %density1 = call <4 x float> @splat4(float %den1)
+  %l_beta1 = fdiv <4 x float> %ls1_L, %density1
 
   %sv_s1_0 = getelementptr %struct.BDPTVertex, ptr %sampled, i64 0, i32 0
   %sv_s1_2 = getelementptr %struct.BDPTVertex, ptr %sampled, i64 0, i32 4
@@ -4252,14 +4253,17 @@ gen_csn_do:
   %dq2p = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %ptg_p, %struct.Vec3f %qsg_p)
   %wq2p = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dq2p)
   %csn_g = call float @bdpt_correct_shading_normal(%struct.Vec3f %qsg_ng, %struct.Vec3f %qsg_ns, %struct.Vec3f %qsg_wo, %struct.Vec3f %wq2p, i32 1)
-  %gv_c = fmul float %gv, %csn_g
-  br label %gen_mul
+  %vcsn = call <4 x float> @splat4(float %csn_g)
+  %corrected = fmul <4 x float> %lg2, %vcsn
+  %corr_black = call i32 @pbrt_spec_is_black(<4 x float> %corrected)
+  %corr_valid = icmp eq i32 %corr_black, 0
+  br i1 %corr_valid, label %gen_mul, label %ret_zero
 gen_mul:
-  %gv_fin = phi float [ %gv, %gen_csn ], [ %gv_c, %gen_csn_do ]
-  %vg = call <4 x float> @splat4(float %gv_fin)
+  %corrected_l = phi <4 x float> [ %lg2, %gen_csn ], [ %corrected, %gen_csn_do ]
+  %vg = call <4 x float> @splat4(float %gv)
   %tr_g = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %qs_g, ptr %pt_g, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, i32 %has_iface)
   %vgv = fmul <4 x float> %vg, %tr_g
-  %L_gen = fmul <4 x float> %lg2, %vgv
+  %L_gen = fmul <4 x float> %corrected_l, %vgv
   br label %do_mis
 
 ; --- Apply MISWeight ---

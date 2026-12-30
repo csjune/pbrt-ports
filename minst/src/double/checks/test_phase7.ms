@@ -293,7 +293,9 @@ fn test_p7_medium() {
             split = split + (boundary.x == 1.0) as i32
             i = i + 1
         }
-        p7_chk(whole > 1350 && whole < 1660 && split > 1350 && split < 1660)
+        // v4 independent sampler with seed 11. The second connection
+        // takes dimensions 2 and 3. Both estimates approach exp(-1).
+        p7_chk(whole == 1499 && split == 1482)
 
         // An infinite, purely scattering segment always creates a phase
         // vertex. Stopping at that vertex must not consume a phase sample.
@@ -304,7 +306,7 @@ fn test_p7_medium() {
         p7_chk(n == 2 && mem.load_i32(samp + layout.PBRT_SAMPLER_DIMENSION) == 4)
         p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_KIND) == 3 && bdpt.vertex_is_connectible(sc, next, lams))
         p7_chk(mem.load_f64(next + layout.BDPT_VERTEX_PHASE_G) == 0.25 && mem.load_f64(next + layout.BDPT_VERTEX_TIME) == 0.375)
-        p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_MEDIUM_OUTSIDE) == 1 && codec.read_vec3f(next + layout.BDPT_VERTEX_POSITION).z < 0.0)
+        p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_MEDIUM_OUTSIDE) == 1 && codec.read_vec3f(next + layout.BDPT_VERTEX_POSITION).z == -mem.f64_from_bits(0x401241a3f03e4910))
         p7_chk(mem.load_f64(next + layout.BDPT_VERTEX_PDF_FORWARD) > 0.0 && codec.read_f64x4(next + layout.BDPT_VERTEX_BETA).x == 1.0)
     }
     scene.scene_free(sc)

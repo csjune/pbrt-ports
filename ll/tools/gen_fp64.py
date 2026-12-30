@@ -1692,6 +1692,13 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # The independent sampler and medium RNG both draw native Float values.
+    for before, after in (
+        ("%whole1, 1528", "%whole1, 1499"),
+        ("%split1, 1499", "%split1, 1482"),
+        ("%z, f0xBFDA554B00000000", "%z, f0xC01241A3F03E4910"),
+    ):
+        s = must_replace(s, before, after, "test_phase7.ll BDPT medium " + before)
     # Rear distances after a rejected near hit are recomputed in binary64.
     s = must_replace(s, "double f0x400FF49380000000)", "double f0x400FF493D86E8160)",
                      "test_phase7.ll alpha sphere distance")

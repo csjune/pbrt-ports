@@ -645,13 +645,11 @@ loop:
   %again = icmp slt i32 %i1, 4096
   br i1 %again, label %loop, label %check
 check:
-  %wlo = icmp sgt i32 %whole1, 1350
-  %whi = icmp slt i32 %whole1, 1660
-  %whole_ok = and i1 %wlo, %whi
+  ; v4 independent sampler with seed 11. The second connection takes
+  ; dimensions 2 and 3. Both estimates approach exp(-1).
+  %whole_ok = icmp eq i32 %whole1, 1528
   call void @p7_chk(i1 %whole_ok)
-  %slo = icmp sgt i32 %split1, 1350
-  %shi = icmp slt i32 %split1, 1660
-  %split_ok = and i1 %slo, %shi
+  %split_ok = icmp eq i32 %split1, 1499
   call void @p7_chk(i1 %split_ok)
 
   ; A purely scattering medium always creates a phase vertex. Stopping
@@ -687,8 +685,8 @@ check:
   call void @p7_chk(i1 %medium_ok)
   %point = load %struct.Vec3f, ptr %target, align 4
   %z = extractvalue %struct.Vec3f %point, 2
-  %in_front = fcmp olt float %z, 0.0
-  call void @p7_chk(i1 %in_front)
+  %z_ok = fcmp oeq float %z, f0xBED2AA58
+  call void @p7_chk(i1 %z_ok)
   %pdf_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 5
   %pdf = load float, ptr %pdf_p, align 4
   %pdf_ok = fcmp ogt float %pdf, 0.0

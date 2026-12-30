@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -150,6 +151,49 @@ Shape "trianglemesh" "point3 P" [-5 -5 6 5 -5 6 5 5 6 -5 5 6] "integer indices" 
         actual = rgb[3 * pixel:3 * pixel + 3]
         assert max(abs(x - y) for x, y in zip(actual, expected)) < 1e-4, (
             '3D checker RGB', pixel, actual, expected)
+
+
+def check_cloud_options(exe, root):
+    header = '''Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+Camera "perspective"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "volpath" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite"
+MakeNamedMedium "sky" "string type" "cloud"
+    "float frequency" 2
+'''
+    src, dst = root / 'scene.pbrt', root / 'out.pfm'
+    # ReportUnused visits the most recent declaration first. A matching
+    # name alone cannot shadow a parameter of a different type.
+    for key, params in (
+        ('scale', '"float scale" 2'),
+        ('Le', '"rgb Le" [1 2 3]'),
+        ('Lescale', '"float Lescale" 2'),
+        ('unknown', '"float unknown" 1'),
+        ('density', '"integer density" 1\n    "float density" 0.5'),
+        ('p1', '"vector3 p1" [1 1 1]'),
+        ('sigma_a', '"float sigma_a" 0.5'),
+        ('sigma_s', '"texture sigma_s" "paint"'),
+        ('sigma_s', '"rgb sigma_s" [1 1 1]\n    "spectrum sigma_s" [400 1 700 2]'),
+        ('Le', '"float scale" 2\n    "rgb Le" [1 1 1]'),
+    ):
+        scene = header + '    ' + params + '\n'
+        src.write_text(scene, encoding='ascii')
+        dst.unlink(missing_ok=True)
+        result = subprocess.run([*command(exe), '--nthreads', '1', '--outfile', dst, src],
+                                cwd=root, capture_output=True, timeout=30)
+        assert result.returncode > 0, (params, result.returncode, result.stderr)
+        assert not dst.exists(), (params, 'created output for an invalid cloud')
+        # Column numbering differs across ports, but the file and line must
+        # point at the offending key, not the MakeNamedMedium directive.
+        line = scene[:scene.index(f' {key}"')].count('\n') + 1
+        diagnostic = rf'(?<![\w.-])scene\.pbrt:{line}:[0-9]+:[ \t]*"{key}": unused parameter\.'
+        assert re.search(diagnostic.encode('ascii'), result.stderr), (params, result.stderr)
+
+    # Repeating the same name and type is a valid override.
+    src.write_text(header + '    "float frequency" 5\n', encoding='ascii')
+    render(exe, root, 1, width=2, height=2)
 
 
 def check_medium_space(exe, root):
@@ -386,6 +430,7 @@ def check(exe, root, fp64=False, legacy_math=False):
     check_subpath_filtering(exe, root)
     check_interface_connections(exe, root)
     check_texture_coordinates(exe, root, fp64=fp64, legacy_math=legacy_math)
+    check_cloud_options(exe, root)
     check_medium_space(exe, root)
     check_mlt_bootstrap(exe, root)
     check_deep_paths(exe, root, fp64=fp64)

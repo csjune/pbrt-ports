@@ -5467,7 +5467,6 @@ pub const KdTree = struct {
         var node_idx: u32 = 0;
 
         while (true) {
-            if (ray_t_max < t_min) break;
             const node = &self.nodes[node_idx];
             if (!node.isLeaf()) {
                 const axis = node.splitAxis();
@@ -5521,6 +5520,9 @@ pub const KdTree = struct {
                     }
                 }
 
+                // A ray on a split plane visits overlapping sibling intervals.
+                // A pruned subtree can precede a nearer sibling on the stack.
+                while (sp > 0 and ray_t_max < stk[sp - 1].t_min) sp -= 1;
                 if (sp == 0) break;
                 sp -= 1;
                 node_idx = stk[sp].node_idx;
@@ -6167,6 +6169,35 @@ test "coincident triangles preserve the binary leaf interval and split direction
                 try t.expect(!bvh.intersectP(r, 3.99, null, null, 0));
             }
         }
+    }
+}
+
+test "KdTree retains a nearer coplanar sibling after pruning a distant subtree" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var points: [12]Vec3 = undefined;
+    var indices: [12]i32 = undefined;
+    const widths = [_]Float{ 1, -8, -8, -8 };
+    const heights = [_]Float{ 2, 3, 5, 7 };
+    for (widths, heights, 0..) |x, y, i| {
+        points[3 * i] = Vec3.init(0, y, -1);
+        points[3 * i + 1] = Vec3.init(x, y, 0);
+        points[3 * i + 2] = Vec3.init(0, y, 1);
+    }
+    for (&indices, 0..) |*index, i| index.* = @intCast(i);
+    var mesh = TriangleMesh{ .p = &points, .indices = &indices, .n_verts = 12, .n_tris = 4 };
+    var builder = BVHBuilder.init();
+    defer builder.deinit(alloc);
+    _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+    var kd = try builder.buildKdTree(alloc, .{});
+    defer kd.deinit(alloc);
+    for ([_]Float{ 0, -0.125, 0.125 }) |x| {
+        const ray = Ray.init(Vec3.init(x, 0, 0), Vec3.init(0, 1, 0), 0, -1);
+        const closest: Float = if (x < 0) 3 else 2;
+        const hit = kd.intersect(ray, 100, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(closest, hit.t_hit);
+        try t.expect(kd.intersectP(ray, closest, null, null, 0));
+        try t.expect(!kd.intersectP(ray, closest - 1, null, null, 0));
     }
 }
 

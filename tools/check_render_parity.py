@@ -225,9 +225,9 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                         if image == frame(exe, flags=other_flags):
                             raise ValueError('--force-diffuse did not change the material response')
                 if case.control:
+                    group = case.name.partition('/')[0]
                     for exe, image, label in results:
                         if shutter:
-                            group = case.name.partition('/')[0]
                             # Require a lit endpoint and a black negative control
                             # even if both renderers lose time in exactly the same way.
                             stage = f'{label} {group} shutter control'
@@ -244,12 +244,12 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             stage = f'{label} unsubdivided triangle'
                             check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
-                            subject = 'NanoVDB' if case.name.startswith('nanovdb/') else 'texel'
+                            subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
+                                             'spectrum': ('spectrum', 'Spectrum')}.get(group, ('texel', 'Texture'))
                             stage = f'{label} {subject} control'
                             check(stage, frame(exe, scene=case.control), image)
                             stage = f'{label} {subject} contrast'
                             if frame(exe, scene=case.contrast) == image:
-                                what = 'Density grid' if subject == 'NanoVDB' else 'Texture'
                                 raise ValueError(f'{what} does not affect the output')
                         elif case.name.startswith('photon-grid/'):
                             stage = f'{label} SPPM direct light control'

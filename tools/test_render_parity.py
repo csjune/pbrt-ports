@@ -28,7 +28,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 114, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
-                'texture': 147,
+                'texture': 147, 'spectrum': 14,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
@@ -45,6 +45,20 @@ class CaseTests(unittest.TestCase):
                     self.assertTrue(c.seed_key)
                     self.assertNotEqual(c.control_seed, c.seeds[0])
                     self.assertEqual(c.text.split('Film ', 1)[-1], c.control.split('Film ', 1)[-1])
+                elif c.name.startswith('spectrum/'):
+                    table = dict(c.files)['samples.spd'].decode('ascii').split()
+                    self.assertEqual(len(table), 26)
+                    self.assertEqual(table[::2][::12], ['450', '650'])
+                    self.assertIn('465.5', table)
+                    if c.name.endswith('/bounds'):
+                        file_scene, inline = c.text, c.control
+                        other = ['360', table[1], *table, '830', table[-1]]
+                    else:
+                        file_scene, inline = c.control, c.text
+                        other = table[:12]
+                    self.assertEqual(file_scene.count('"samples.spd"'), 1)
+                    self.assertEqual(file_scene.replace('"samples.spd"', '[' + ' '.join(table) + ']'), inline)
+                    self.assertEqual(file_scene.replace('"samples.spd"', '[' + ' '.join(other) + ']'), c.contrast)
                 elif c.name.startswith('preview/'):
                     self.assertTrue(c.replay)
                     self.assertIn('Integrator "sppm"', c.text)
@@ -543,6 +557,19 @@ class OutputTests(unittest.TestCase):
         run.side_effect = [fog, fog, fog, air, fog, fog]
         failure, = compare(case, Path('v4'), Path('port'), 1)
         self.assertIn('candidate NanoVDB contrast', failure)
+
+    @patch('check_render_parity.render')
+    def test_spectrum_controls_reject_shared_truncation_and_missing_files(self, run):
+        case = Case('spectrum/glass/tail', 'all', size=(1, 1), control='file', contrast='short')
+        full, short = pixel(1), pixel(.5)
+        run.side_effect = [full, full, full, short, full, short]
+        self.assertEqual(compare(case, Path('v4'), Path('port'), 1), [])
+        run.side_effect = [short] * 6
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('reference spectrum contrast', failure)
+        run.side_effect = [full, full, full, short, short, short]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('candidate spectrum control', failure)
 
     @patch('check_render_parity.render')
     def test_texel_controls_reject_both_wrong_color_and_no_effect(self, run):

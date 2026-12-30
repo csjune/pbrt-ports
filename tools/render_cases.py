@@ -164,6 +164,42 @@ AttributeEnd"""
         yield Case(f'media/phase-filter/{name}', text, (11, 13), replay=True)
 
 
+def custom_spectra():
+    # Nonuniform knots, including half wavelengths. The tail goes beyond both
+    # the six-pair inline shortcut and the end of the visible green band.
+    wavelengths = (450, 465.5, 482, 500, 515, 534.5, 550, 570, 590, 612, 620, 635, 650)
+    values = (.25, .375, .5, .25, .125, .25, .5, .75, .625, .375, .5, .625, .75)
+    scatter = FOG.replace('"rgb sigma_s" [0.15 0.15 0.15]', '"spectrum sigma_s" {spd}')
+    fog = medium_scene(scatter, POINT).replace('{integrator}', 'Integrator "volpath" "integer maxdepth" 3')
+    templates = {
+        'glass': room('Material "dielectric" "spectrum eta" {spd}'),
+        'metal-eta': room('Material "conductor" "spectrum eta" {spd} "float k" 2'),
+        'metal-k': room('Material "conductor" "float eta" 0.8 "spectrum k" {spd}'),
+        'diffuse': room('Material "diffuse" "spectrum reflectance" {spd}'),
+        'texture': room('Texture "patch" "spectrum" "constant" "spectrum value" {spd}\n'
+                        '    Material "diffuse" "texture reflectance" "patch"'),
+        'emitter': room(lights='LightSource "point" "point3 from" [1 3 -2] "spectrum I" {spd}'),
+        'medium': fog,
+    }
+    for name, template in templates.items():
+        offset = 1 if name == 'glass' else 0
+        table = [(w, v + offset) for w, v in zip(wavelengths, values, strict=True)]
+        data = '\n'.join(f'{w} {v}' for w, v in table) + '\n'
+        file_scene = template.format(spd='"samples.spd"')
+        files = (('samples.spd', data.encode('ascii')),)
+
+        def inline(pairs):
+            return template.format(spd='[' + ' '.join(f'{w} {v}' for w, v in pairs) + ']')
+
+        # Padding the table with constant endpoint values must change the
+        # result, as must dropping the last seven pairs of the original.
+        extended = [(360, table[0][1]), *table, (830, table[-1][1])]
+        yield Case(f'spectrum/{name}/bounds', file_scene, (5,), files=files,
+                   control=inline(table), contrast=inline(extended))
+        yield Case(f'spectrum/{name}/tail', inline(table), (7,), files=files,
+                   control=file_scene, contrast=inline(table[:6]))
+
+
 def density_ramp(offset):
     """One 8^3 NanoVDB 32.3.3 leaf, voxel size 0.5, density 1 + index x."""
     magic, version = b'NanoVDB0', (32 << 21) | (3 << 10) | 3
@@ -1906,6 +1942,7 @@ def cases(fp64=False):
     yield from displacements(fp64)
     yield from mixtures()
     yield from media()
+    yield from custom_spectra()
     yield from nanovdb(fp64)
     yield from integrators()
     yield from photon_grids(fp64)

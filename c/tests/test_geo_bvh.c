@@ -1445,6 +1445,41 @@ static bool brute_force_intersect(const BruteForceScene *sc, Ray ray, Float t_ma
     return hit;
 }
 
+static void test_cwbvh8_rounded_triangle_limit(void) {
+    /* Scalar v4 accepts the first triangle at tMax, then tScaled *
+     * (1 / det) rounds up one ULP. That admits the opposite winding,
+     * which rounds up once more and must win in primitive order. */
+    const Float z = PBRT_F(6.7);
+    const Float t2 = pbrt_next_float_up(pbrt_next_float_up(z));
+    Ray ray = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+    for (i32 sign = -1; sign <= 1; sign += 2) {
+        Vec3f p[] = {vec3(-sign, -5, z), vec3(12 * sign, -5, z), vec3(-sign, 12, z)};
+        i32 indices[] = {0, 1, 2, 0, 2, 1}, faces[] = {101, 102};
+        PbrtTriangleMesh mesh = {.p = p, .indices = indices, .face_indices = faces, .n_verts = 3, .n_tris = 2};
+        for (i32 alpha = -1; alpha <= 0; ++alpha) {
+            PbrtBVHBuilder bb;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, alpha);
+            PbrtBVH bvh;
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+            SurfaceInteraction si = {};
+            Float t = 0, opacity = 1;
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5), &si, &t));
+            EXPECT_TRUE(t == t2 && si.face_index == 102 && si.n.z == -sign);
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5)));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, ray, pbrt_next_float_down(z),
+                                               alpha_const_eval, &opacity, PBRT_F(0.5)));
+            if (alpha == 0) {
+                opacity = 0;
+                EXPECT_TRUE(!pbrt_bvh_intersect(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5), &si, &t));
+                EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5)));
+            }
+            pbrt_bvh_destroy(&bvh);
+            pbrt_bvh_builder_destroy(&bb);
+        }
+    }
+}
+
 static void test_cwbvh8_coincident_order(void) {
     // These triangles meet the ray at t=4. A planar second leaf starts
     // exactly at tMax, but a sloping second leaf can still win the tie.
@@ -2674,6 +2709,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(curve_extreme_scales);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
+    TEST_RUN(cwbvh8_rounded_triangle_limit);
     TEST_RUN(cwbvh8_coincident_order);
     TEST_RUN(shared_edge_order);
     TEST_RUN(quadric_alpha_restart);

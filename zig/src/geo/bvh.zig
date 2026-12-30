@@ -3601,6 +3601,19 @@ fn tri8AnyFallback(blk: *const Tri8, fb_mask_in: u32, ray: *const Ray, t_max: Fl
     return false;
 }
 
+// The current limit can reject the whole batch if no lane is eligible.
+// Otherwise tScaled * (1 / det) can round above the limit after a hit.
+// Keep all forward candidates for the per-lane limit checks in leaf order.
+inline fn tri8ClosestCandidates(mask: u32, det: Float8, t_scaled: Float8, limit: Float) u32 {
+    const zero = v8Splat(0.0);
+    const bound = v8Splat(limit) * det;
+    const pos = (det > zero) & (t_scaled > zero);
+    const neg = (det < zero) & (t_scaled < zero);
+    const within = (pos & (t_scaled <= bound)) | (neg & (t_scaled >= bound));
+    if (mask & v8Movemask(within) == 0) return 0;
+    return mask & v8Movemask(pos | neg);
+}
+
 fn tri8ClosestTail(
     blk: *const Tri8,
     cand_mask_in: u32,
@@ -3631,12 +3644,7 @@ fn tri8ClosestTail(
     const p2tz = (@as(Float8, blk.p2[rp.kz]) - voz) * vsz;
     const t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
-    const tmax_det = v8Splat(cur_tmax.*) * det;
-    const det_pos = det > vzero;
-    const det_neg = det < vzero;
-    const ok_pos = (t_scaled > vzero) & (t_scaled <= tmax_det);
-    const ok_neg = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    cand_mask &= v8Movemask((det_pos & ok_pos) | (det_neg & ok_neg));
+    cand_mask = tri8ClosestCandidates(cand_mask, det, t_scaled, cur_tmax.*);
     if (cand_mask == 0) return;
 
     const det_arr: [8]Float = det;
@@ -3824,12 +3832,7 @@ fn alphaTri8ClosestTail(
     const p2tz = (@as(Float8, blk.p2[rp.kz]) - voz) * vsz;
     const t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
-    const tmax_det = v8Splat(cur_tmax.*) * det;
-    const det_pos = det > vzero;
-    const det_neg = det < vzero;
-    const ok_pos = (t_scaled > vzero) & (t_scaled <= tmax_det);
-    const ok_neg = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    cand_mask &= v8Movemask((det_pos & ok_pos) | (det_neg & ok_neg));
+    cand_mask = tri8ClosestCandidates(cand_mask, det, t_scaled, cur_tmax.*);
     if (cand_mask == 0) return;
 
     const det_arr: [8]Float = det;
@@ -6187,6 +6190,48 @@ test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {
                 const ray = Ray.init(Vec3.init(@floatFromInt(10 * side), 0, 0), Vec3.init(0, 0, 1), 0, -1);
                 const hit = bvh.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
                 try t.expectEqual(@as(i32, @intCast(if (method == .hlbvh) n - 1 - side else 1 - side)), hit.si.face_index);
+            }
+        }
+    }
+}
+
+test "rounded triangle distance updates the limit within one packet" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const alphaEval = struct {
+        fn eval(ctx: ?*anyopaque, _: i32, _: Vec2, _: i32) Float {
+            const opacity: *const Float = @ptrCast(@alignCast(ctx.?));
+            return opacity.*;
+        }
+    }.eval;
+    // Scalar v4 accepts the first triangle at tMax, then tScaled *
+    // (1 / det) rounds up one ULP. That admits the opposite winding,
+    // which rounds up once more and must win in primitive order.
+    const z: Float = 6.7;
+    const t2 = vm.nextFloatUp(vm.nextFloatUp(z));
+    const ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, 1), 0, -1);
+    for ([_]Float{ -1, 1 }) |sign| {
+        var p = [_]Vec3{ Vec3.init(-sign, -5, z), Vec3.init(12 * sign, -5, z), Vec3.init(-sign, 12, z) };
+        var indices = [_]i32{ 0, 1, 2, 0, 2, 1 };
+        var faces = [_]i32{ 101, 102 };
+        var mesh = TriangleMesh{ .p = &p, .indices = &indices, .face_indices = &faces, .n_verts = 3, .n_tris = 2 };
+        for ([_]i32{ -1, 0 }) |alpha| {
+            var builder = BVHBuilder.init();
+            defer builder.deinit(alloc);
+            _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, alpha);
+            var bvh = try builder.build(alloc);
+            defer bvh.deinit(alloc);
+            var opacity: Float = 1;
+            const hit = bvh.intersect(ray, z, alphaEval, &opacity, 0.5) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(t2, hit.t_hit);
+            try t.expectEqual(@as(i32, 102), hit.si.face_index);
+            try t.expectEqual(-sign, hit.si.n.z);
+            try t.expect(bvh.intersectP(ray, z, alphaEval, &opacity, 0.5));
+            try t.expect(!bvh.intersectP(ray, vm.nextFloatDown(z), alphaEval, &opacity, 0.5));
+            if (alpha == 0) {
+                opacity = 0;
+                try t.expect(bvh.intersect(ray, z, alphaEval, &opacity, 0.5) == null);
+                try t.expect(!bvh.intersectP(ray, z, alphaEval, &opacity, 0.5));
             }
         }
     }

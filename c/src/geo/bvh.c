@@ -2946,6 +2946,19 @@ PBRT_NOINLINE PBRT_COLD static bool tri8_any_fallback(
     return false;
 }
 
+/* The current limit can reject the whole batch if no lane is eligible.
+ * Otherwise tScaled * (1 / det) can round above the limit after a hit.
+ * Keep all forward candidates for the per-lane limit checks in leaf order. */
+PBRT_INLINE u32 tri8_closest_candidates(u32 mask, Float8 det, Float8 t_scaled, Float limit) {
+    Float8 zero = v8_splat(PBRT_F(0.0));
+    Float8 bound = v8_splat(limit) * det;
+    FloatMask8 pos = (det > zero) & (t_scaled > zero);
+    FloatMask8 neg = (det < zero) & (t_scaled < zero);
+    FloatMask8 within = (pos & (t_scaled <= bound)) | (neg & (t_scaled >= bound));
+    if (!(mask & v8_movemask(within))) return 0;
+    return mask & v8_movemask(pos | neg);
+}
+
 PBRT_NOINLINE static void tri8_closest_tail(
     const PbrtTri8 *blk, u32 cand_mask,
     Float8 e0, Float8 e1, Float8 e2,
@@ -2967,11 +2980,7 @@ PBRT_NOINLINE static void tri8_closest_tail(
     Float8 p2tz = (blk->p2[rp->kz] - voz) * vsz;
     Float8 t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
-    Float8 tmax_det = v8_splat(*cur_tmax) * det;
-    FloatMask8 det_pos = (det > vzero);
-    FloatMask8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
-    FloatMask8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
+    cand_mask = tri8_closest_candidates(cand_mask, det, t_scaled, *cur_tmax);
     if (!cand_mask) return;
 
     while (cand_mask) {
@@ -3114,11 +3123,7 @@ PBRT_NOINLINE static void alpha_tri8_closest_tail(
     Float8 p2tz = (blk->p2[rp->kz] - voz) * vsz;
     Float8 t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
-    Float8 tmax_det = v8_splat(*cur_tmax) * det;
-    FloatMask8 det_pos = (det > vzero);
-    FloatMask8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
-    FloatMask8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
+    cand_mask = tri8_closest_candidates(cand_mask, det, t_scaled, *cur_tmax);
     if (!cand_mask) return;
 
     while (cand_mask) {

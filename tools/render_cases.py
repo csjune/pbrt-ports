@@ -1160,10 +1160,14 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "density"'''
     # rounds to byte 128. A zero footprint instead sees individual checks.
     rows = b''.join(b'\0' + bytes(255 * ((x + y) & 1) for x in range(8)) for y in range(8))
     files = (('mask.png', png(8, 8, 1, rows)), ('solid.png', png(1, 1, 1, b'\0\x80')))
-    for mode in ('path', 'volpath'):
+    for mode in ('path', 'volpath', 'simplepath', 'randomwalk'):
         def masked(spec):
             text = mix_scene(f'''Texture "mask" "float" {spec}
 Material "mix" "string materials" ["ab" "c"] "texture amount" "mask"''')
+            # A random walk cannot hit the zero-width distant source.
+            if mode == 'randomwalk':
+                text = text.replace('"distant" "point3 from" [0 0 -1] "point3 to" [0 0 0]',
+                                    '"infinite"')
             return text.replace('Integrator "path"', f'Integrator "{mode}"')
 
         mask = ('"imagemap" "string filename" "mask.png" "string encoding" "linear" '

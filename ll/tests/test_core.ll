@@ -3701,6 +3701,7 @@ entry:
 declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 @k_path_mix = private unnamed_addr constant [28 x i8] c"core/path_mix_differentials\00", align 1
 @k_mix_mask = private unnamed_addr constant [30 x i8] c"tests/data/mix-footprint.pbrt\00", align 1
+declare { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr, i32, ptr, ptr, ptr, ptr, ptr, float, float)
 declare { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, float, float)
 
 ; CPU v4 picks the first child at a point and the second with the
@@ -3761,10 +3762,32 @@ probe:
   %px = extractvalue %struct.PbrtRayDiff %projected, 0, 0
   %px_ok = fcmp oeq float %px, 4.0
   call void @c_check(i1 %px_ok)
+  ; RandomWalk and SimplePath share the camera ray projection. SpawnRay
+  ; drops the differential, so a later hit must not reuse those origins.
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  store i32 3, ptr %mid, align 4
+  %simple = call { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr %diff, ptr null, ptr null, float 1.0, float 0.0)
+  %simple_id = extractvalue { %struct.TextureDiffs, i32 } %simple, 1
+  %simple_ok = icmp eq i32 %simple_id, 2
+  call void @c_check(i1 %simple_ok)
+  %simple_uv = extractvalue { %struct.TextureDiffs, i32 } %simple, 0, 0
+  %same = fcmp oeq <4 x float> %simple_uv, %uv
+  %all_same = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  call void @c_check(i1 %all_same)
+  store i32 3, ptr %mid, align 4
+  %secondary = call { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr null, ptr null, ptr null, float 0.0, float 0.0)
+  %secondary_id = extractvalue { %struct.TextureDiffs, i32 } %secondary, 1
+  %secondary_ok = icmp eq i32 %secondary_id, 1
+  call void @c_check(i1 %secondary_ok)
   ; A selected interface must instead preserve the incoming ray until SkipIntersection.
   %white = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
   store i32 6, ptr %white, align 4
   store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  store i32 3, ptr %mid, align 4
+  %stop = call { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n, ptr %tex, ptr %si, ptr %diff, ptr null, ptr null, float 1.0, float 0.0)
+  %stop_id = extractvalue { %struct.TextureDiffs, i32 } %stop, 1
+  %stops = icmp eq i32 %stop_id, -1
+  call void @c_check(i1 %stops)
   store i32 3, ptr %mid, align 4
   %iface = call { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr %mats, i32 %n, i32 3, ptr %tex, ptr %si, ptr %diff, ptr null, ptr null, float 1.0, float 0.0)
   %iface_child = load i32, ptr %mid, align 4

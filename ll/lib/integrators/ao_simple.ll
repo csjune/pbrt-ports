@@ -129,8 +129,6 @@ declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
-declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
-declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare %struct.BSDFSample @pbrt_bsdf_sample_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -571,6 +569,73 @@ entry:
 ;    extra_int bit 1: 0 -> sampleBSDF=true (default), 1 -> uniform sphere
 ; ============================================================================
 
+; SimplePath and RandomWalk both call GetBSDF before spawning a ray
+; without differentials. Keep the original origins for SimplePath's
+; SkipIntersection if the selected child turns out to be an interface.
+define dso_local { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, ptr %ray_diff, ptr %cam, ptr %cam_md, float %scale, float %time) nounwind {
+entry:
+  %projected = alloca %struct.PbrtRayDiff, align 4
+  %mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %mat_id0 = load i32, ptr %mat_p, align 4
+  %has_mats = icmp ne ptr %mats, null
+  %in_range = icmp ult i32 %mat_id0, %n_mats
+  %valid = and i1 %has_mats, %in_range
+  br i1 %valid, label %footprint, label %no_bsdf
+footprint:
+  %live = icmp ne ptr %ray_diff, null
+  br i1 %live, label %project, label %fallback
+project:
+  %input = load %struct.PbrtRayDiff, ptr %ray_diff, align 4
+  store %struct.PbrtRayDiff %input, ptr %projected, align 4
+  %proj = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %projected)
+  %uv_proj = extractvalue { %struct.TextureDiffs, i1 } %proj, 0
+  %proj_ok = extractvalue { %struct.TextureDiffs, i1 } %proj, 1
+  br i1 %proj_ok, label %surface, label %fallback
+fallback:
+  %has_approx = icmp ne ptr %cam_md, null
+  br i1 %has_approx, label %approximate, label %unfiltered
+unfiltered:
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %ng = load %struct.Vec3f, ptr %np, align 4
+  %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ng, 3
+  br label %surface
+approximate:
+  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %cam_md, float %scale, ptr %si, float %time)
+  br label %surface
+surface:
+  %uvd = phi %struct.TextureDiffs [ %uv_proj, %project ], [ %uv_approx, %approximate ], [ %no_filter, %unfiltered ]
+  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %mat_id0
+  %mk0 = load i32, ptr %mp0, align 4
+  %is_mix = icmp eq i32 %mk0, 9
+  br i1 %is_mix, label %resolve_mix, label %after_mix
+resolve_mix:
+  %resolved = call i32 @pbrt_resolve_mix_material_diff(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
+  %resolved_ok = icmp ult i32 %resolved, %n_mats
+  br i1 %resolved_ok, label %after_mix, label %no_bsdf
+after_mix:
+  %id = phi i32 [ %mat_id0, %surface ], [ %resolved, %resolve_mix ]
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %id
+  %kind = load i32, ptr %mat, align 4
+  %is_iface = icmp eq i32 %kind, 6
+  br i1 %is_iface, label %no_bsdf, label %check_bump
+check_bump:
+  %flags_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 17
+  %flags = load i32, ptr %flags_p, align 4
+  %bits = and i32 %flags, -16
+  %bump = icmp ne i32 %bits, 0
+  %unlikely = call i1 @llvm.expect.i1(i1 %bump, i1 false)
+  br i1 %unlikely, label %do_bump, label %done
+do_bump:
+  call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
+  br label %done
+done:
+  %r0 = insertvalue { %struct.TextureDiffs, i32 } poison, %struct.TextureDiffs %uvd, 0
+  %r = insertvalue { %struct.TextureDiffs, i32 } %r0, i32 %id, 1
+  ret { %struct.TextureDiffs, i32 } %r
+no_bsdf:
+  ret { %struct.TextureDiffs, i32 } { %struct.TextureDiffs zeroinitializer, i32 -1 }
+}
+
 define internal <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %ray_diff, ptr %cam_md, float %scale) nounwind {
 entry:
   %diff_time = extractvalue %struct.Ray %ray0, 2
@@ -580,7 +645,6 @@ entry:
   %stmax_a = alloca float, align 4
   %light_n = alloca %struct.Vec3f, align 4
   %light_err = alloca %struct.Vec3f, align 4
-  %projected = alloca %struct.PbrtRayDiff, align 4
   %cam_li = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %has_rd = icmp ne ptr %ray_diff, null
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
@@ -686,7 +750,6 @@ on_hit:
   %si_p = load %struct.Vec3f, ptr %si, align 4
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
-  %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
 
@@ -695,7 +758,6 @@ on_hit:
   %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
-  %mat_id0 = load i32, ptr %si_mat_p, align 4
   %al_id = load i32, ptr %si_al_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
 
@@ -725,54 +787,12 @@ ret_emit:
   ret <4 x float> %L_after_emit
 footprint:
   %depth_next = add nuw nsw i32 %depth, 1
-  br i1 %live, label %project, label %fallback
-project:
-  ; Preserve the unprojected origins in case mix resolution selects an interface.
-  %input_diff = load %struct.PbrtRayDiff, ptr %ray_diff, align 4
-  store %struct.PbrtRayDiff %input_diff, ptr %projected, align 4
-  %proj = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %projected)
-  %uv_proj = extractvalue { %struct.TextureDiffs, i1 } %proj, 0
-  %proj_ok = extractvalue { %struct.TextureDiffs, i1 } %proj, 1
-  br i1 %proj_ok, label %surface, label %fallback
-fallback:
-  %has_approx = icmp ne ptr %cam_md, null
-  %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
-  br i1 %has_approx, label %approximate, label %surface
-approximate:
-  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %scale, ptr %si, float %diff_time)
-  br label %surface
-surface:
-  %uvd = phi %struct.TextureDiffs [ %uv_proj, %project ], [ %uv_approx, %approximate ], [ %no_filter, %fallback ]
-  ; Skip Interface material (or out-of-range mat_id)
-  %mok0 = icmp ne ptr %mats, null
-  %mok1 = icmp sge i32 %mat_id0, 0
-  %mok2 = icmp slt i32 %mat_id0, %n_mats
-  %mok01 = and i1 %mok0, %mok1
-  %mok = and i1 %mok01, %mok2
-  br i1 %mok, label %chk_mk, label %iface_diffs
-chk_mk:
-  %m64_0 = sext i32 %mat_id0 to i64
-  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
-  %mk0 = load i32, ptr %mp0, align 4
-  %is_mix = icmp eq i32 %mk0, 9
-  br i1 %is_mix, label %resolve_mix, label %after_mix
-resolve_mix:
-  %mat_id_rm = call i32 @pbrt_resolve_mix_material_diff(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
-  %rm_ok0 = icmp sge i32 %mat_id_rm, 0
-  %rm_ok1 = icmp slt i32 %mat_id_rm, %n_mats
-  %rm_ok = and i1 %rm_ok0, %rm_ok1
-  br i1 %rm_ok, label %resolve_mix_ok, label %iface_diffs
-resolve_mix_ok:
-  %m64_rm = sext i32 %mat_id_rm to i64
-  %mp_rm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_rm
-  %mk_rm = load i32, ptr %mp_rm, align 4
-  br label %after_mix
-after_mix:
-  %mat_id = phi i32 [ %mat_id0, %chk_mk ], [ %mat_id_rm, %resolve_mix_ok ]
-  %mp = phi ptr [ %mp0, %chk_mk ], [ %mp_rm, %resolve_mix_ok ]
-  %mk = phi i32 [ %mk0, %chk_mk ], [ %mk_rm, %resolve_mix_ok ]
-  %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_diffs, label %do_nee_chk
+  %diff_in = select i1 %live, ptr %ray_diff, ptr null
+  %surface = call { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, ptr %diff_in, ptr %cam_li, ptr %cam_md, float %scale, float %diff_time)
+  %uvd = extractvalue { %struct.TextureDiffs, i32 } %surface, 0
+  %mat_id = extractvalue { %struct.TextureDiffs, i32 } %surface, 1
+  %no_bsdf = icmp slt i32 %mat_id, 0
+  br i1 %no_bsdf, label %iface_diffs, label %sp_after_bump
 iface_diffs:
   br i1 %live, label %skip, label %iface_pass
 skip:
@@ -783,16 +803,6 @@ iface_pass:
   %iro = extractvalue %struct.Ray %iray, 0
   br label %bounce_loop
 
-do_nee_chk:
-  %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %f17 = load i32, ptr %f17_p, align 4
-  %bm_bits = and i32 %f17, -16
-  %has_bm = icmp ne i32 %bm_bits, 0
-  %has_bm_e = call i1 @llvm.expect.i1(i1 %has_bm, i1 false)
-  br i1 %has_bm_e, label %sp_do_bump, label %sp_after_bump
-sp_do_bump:
-  call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
-  br label %sp_after_bump
 sp_after_bump:
   br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
 replace_bsdf:
@@ -954,7 +964,7 @@ entry:
   ret <4 x float> %r
 }
 
-define internal void @simplepath_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %vctx) nounwind {
+define internal void @simple_camera_tile(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %vctx, ptr %integrate_ray) nounwind alwaysinline {
 entry:
   %samp = alloca %struct.PbrtSampler, align 8
   %w_cam_a = alloca float, align 4
@@ -1064,7 +1074,7 @@ generate_diff:
   call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time, float %scale, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %ray_diff)
   br label %integrate
 integrate:
-  %L0 = call <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, ptr %diff, ptr %cam_md, float %scale)
+  %L0 = call <4 x float> %integrate_ray(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, ptr %diff, ptr %cam_md, float %scale)
   %vw_cam = call <4 x float> @splat4(float %w_cam)
   %L_scaled = fmul <4 x float> %L0, %vw_cam
   br label %s_eval_done
@@ -1094,7 +1104,7 @@ done:
   ret void
 }
 
-define dso_local float @pbrt_render_simplepath_film(ptr %sc) nounwind {
+define internal float @render_simple_camera_film(ptr %sc, ptr %worker) nounwind {
 entry:
   %ctx = alloca %struct.SimpleRenderCtx, align 8
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
@@ -1117,15 +1127,34 @@ entry:
   %fixed = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 1)
   %scale = select i1 %fixed, float 1.0, float %ds
   store float %scale, ptr %c1, align 4
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %tex = load ptr, ptr %tex_p, align 8
+  %textured = icmp ne ptr %tex, null
+  br i1 %textured, label %find_diffs, label %render
+find_diffs:
   call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %c2)
+  br label %render
+render:
   %t0 = call i64 @lml_time_monotonic_ns()
-  call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @simplepath_tile_worker, ptr %ctx)
+  call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr %worker, ptr %ctx)
   %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
   call void @pbrt_exr_set_default_render_time_sec(float %sec)
+  ret float %sec
+}
+
+define internal void @simplepath_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %ctx) nounwind {
+entry:
+  call void @simple_camera_tile(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr %ctx, ptr @simplepath_li_ex)
+  ret void
+}
+
+define dso_local float @pbrt_render_simplepath_film(ptr %sc) nounwind {
+entry:
+  %sec = call float @render_simple_camera_film(ptr %sc, ptr @simplepath_tile_worker)
   ret float %sec
 }
 
@@ -1173,7 +1202,7 @@ done:
   ret <4 x float> %L
 }
 
-define dso_local <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
+define internal <4 x float> @randomwalk_li_ex(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %ray_diff, ptr %cam_md, float %scale) nounwind {
 entry:
   %ray_time = extractvalue %struct.Ray %ray0, 2
   %local = alloca [16 x %struct.RandomWalkStep], align 32
@@ -1189,6 +1218,7 @@ entry:
 ret_zero:
   ret <4 x float> zeroinitializer
 rw_init:
+  %cam_li = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %md_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
   %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
   %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
@@ -1255,14 +1285,12 @@ on_hit:
   %si_p = load %struct.Vec3f, ptr %si, align 4
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
-  %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
 
   %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
-  %mat_id0 = load i32, ptr %si_mat_p, align 4
   %al_id = load i32, ptr %si_al_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
 
@@ -1283,48 +1311,15 @@ after_emit:
   br i1 %hit_max, label %ret_emit, label %check_material
 
 check_material:
-  %mok0 = icmp ne ptr %mats, null
-  %mok1 = icmp sge i32 %mat_id0, 0
-  %mok2 = icmp slt i32 %mat_id0, %n_mats
-  %mok01 = and i1 %mok0, %mok1
-  %mok = and i1 %mok01, %mok2
-  br i1 %mok, label %chk_mk, label %ret_emit
-chk_mk:
-  %m64_0 = sext i32 %mat_id0 to i64
-  %mp0 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_0
-  %mk0 = load i32, ptr %mp0, align 4
-  %is_mix = icmp eq i32 %mk0, 9
-  br i1 %is_mix, label %resolve_mix, label %after_mix
-resolve_mix:
-  %mat_id_rm = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat_id0, ptr %textures, ptr %si)
-  %rm_ok0 = icmp sge i32 %mat_id_rm, 0
-  %rm_ok1 = icmp slt i32 %mat_id_rm, %n_mats
-  %rm_ok = and i1 %rm_ok0, %rm_ok1
-  br i1 %rm_ok, label %resolve_mix_ok, label %ret_emit
-resolve_mix_ok:
-  %m64_rm = sext i32 %mat_id_rm to i64
-  %mp_rm = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64_rm
-  %mk_rm = load i32, ptr %mp_rm, align 4
-  br label %after_mix
-after_mix:
-  %mat_id = phi i32 [ %mat_id0, %chk_mk ], [ %mat_id_rm, %resolve_mix_ok ]
-  %mp = phi ptr [ %mp0, %chk_mk ], [ %mp_rm, %resolve_mix_ok ]
-  %mk = phi i32 [ %mk0, %chk_mk ], [ %mk_rm, %resolve_mix_ok ]
-  %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %ret_emit, label %samp_sph
-
-samp_sph:
-  %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %f17 = load i32, ptr %f17_p, align 4
-  %bm_bits = and i32 %f17, -16
-  %has_bm = icmp ne i32 %bm_bits, 0
-  %has_bm_e = call i1 @llvm.expect.i1(i1 %has_bm, i1 false)
-  br i1 %has_bm_e, label %rw_do_bump, label %rw_after_bump
-rw_do_bump:
-  call void @pbrt_apply_bump_map(ptr %mats, i32 %n_mats, ptr %textures, ptr %si)
-  br label %rw_after_bump
+  ; SpawnRay(wp) does not propagate camera differentials.
+  %live = icmp eq i32 %depth, 0
+  %diff_in = select i1 %live, ptr %ray_diff, ptr null
+  %surface = call { %struct.TextureDiffs, i32 } @pbrt_simple_surface(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, ptr %diff_in, ptr %cam_li, ptr %cam_md, float %scale, float %ray_time)
+  %rw_tex = extractvalue { %struct.TextureDiffs, i32 } %surface, 0
+  %mat_id = extractvalue { %struct.TextureDiffs, i32 } %surface, 1
+  %no_bsdf = icmp slt i32 %mat_id, 0
+  br i1 %no_bsdf, label %ret_emit, label %rw_after_bump
 rw_after_bump:
-  %rw_tex = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
 replace_bsdf:
   call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %rw_tex, <4 x float> %lams, ptr %samp)
@@ -1398,147 +1393,21 @@ done:
   ret <4 x float> %L
 }
 
-define internal void @randomwalk_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %sc) nounwind {
+define dso_local <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
 entry:
-  %samp = alloca %struct.PbrtSampler, align 8
-  %w_cam_a = alloca float, align 4
-  %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
-  %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %flt = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 11
-  %sk_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 2
-  %spp_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
-  %seed_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 32
-  %sk = load i32, ptr %sk_p, align 4
-  %spp = load i32, ptr %spp_p, align 4
-  %seed = load i32, ptr %seed_p, align 4
-  %fw_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 0
-  %fh_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 1
-  %ir_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 6
-  %mc_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 7
-  %fpix_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 9
-  %fw_sr = load i32, ptr %fw_p, align 4
-  %fh_sr = load i32, ptr %fh_p, align 4
-  %ir_raw = load float, ptr %ir_p, align 4
-  %ir_pos = fcmp ogt float %ir_raw, 0.0
-  %ir = select i1 %ir_pos, float %ir_raw, float 1.0
-  %mc = load float, ptr %mc_p, align 4
-  %film_pix = load ptr, ptr %fpix_p, align 8
-  %sensor_lut = call ptr @pbrt_film_sensor_lut(ptr %film)
-  %has_pix = icmp ne ptr %film_pix, null
-  %fw64 = zext i32 %fw_sr to i64
-  call void @pbrt_scene_init_sampler(ptr %sc, ptr %samp, i32 %sk, i32 %spp, i32 %seed)
-  call void @pbrt_sampler_set_resolution(ptr %samp, i32 %fw_sr, i32 %fh_sr)
-  br label %y_loop
-y_loop:
-  %py = phi i32 [ %y0, %entry ], [ %py1, %y_next ]
-  %ydone = icmp sge i32 %py, %y1
-  br i1 %ydone, label %done, label %y_prep
-y_prep:
-  %pyf = sitofp i32 %py to float
-  %y_ge0 = icmp sge i32 %py, 0
-  %y_lt = icmp slt i32 %py, %fh_sr
-  %y_in = and i1 %y_ge0, %y_lt
-  %y_ok = and i1 %y_in, %has_pix
-  %py64 = zext i32 %py to i64
-  %row_off = mul i64 %py64, %fw64
-  br label %x_loop
-x_loop:
-  %px = phi i32 [ %x0, %y_prep ], [ %px1, %x_next ]
-  %xdone = icmp sge i32 %px, %x1
-  br i1 %xdone, label %y_next, label %x_prep
-x_prep:
-  %pxf = sitofp i32 %px to float
-  %x_ge0 = icmp sge i32 %px, 0
-  %x_lt = icmp slt i32 %px, %fw_sr
-  %x_in = and i1 %x_ge0, %x_lt
-  %pix_ok = and i1 %y_ok, %x_in
-  %pix_ok_e = call i1 @llvm.expect.i1(i1 %pix_ok, i1 true)
-  br i1 %pix_ok_e, label %x_load_pix, label %s_loop
-x_load_pix:
-  %px64 = zext nneg i32 %px to i64
-  %pidx = add nuw nsw i64 %row_off, %px64
-  %pix_cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
-  %acc_init = load <4 x double>, ptr %pix_cell, align 8
-  br label %s_loop
-s_loop:
-  %s = phi i32 [ 0, %x_prep ], [ 0, %x_load_pix ], [ %s1, %s_join ]
-  %acc = phi <4 x double> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
-  %cell_p = phi ptr [ null, %x_prep ], [ %pix_cell, %x_load_pix ], [ %cell_p, %s_join ]
-  %sdone = icmp sge i32 %s, %spp
-  br i1 %sdone, label %x_flush, label %s_step
-s_step:
-  call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
-  %sampled_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %fixed_wave = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 2)
-  %u_lam = select i1 %fixed_wave, float 0.5, float %sampled_lam
-  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
-  %cs_sample = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %samp, ptr %flt)
-  %foff = extractvalue %struct.CameraSample %cs_sample, 0
-  %fw = extractvalue %struct.CameraSample %cs_sample, 1
-  %ox = extractvalue %struct.Vec2f %foff, 0
-  %oy = extractvalue %struct.Vec2f %foff, 1
-  %fx0 = fadd float %pxf, %ox
-  %fx = fadd float %fx0, 0.5
-  %fy0 = fadd float %pyf, %oy
-  %fy = fadd float %fy0, 0.5
-  %pf0 = insertvalue %struct.Vec2f poison, float %fx, 0
-  %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_time = extractvalue %struct.CameraSample %cs_sample, 2
-  %u_lens = extractvalue %struct.CameraSample %cs_sample, 3
-  %ray = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time, ptr %w_cam_a)
-  %w_cam = load float, ptr %w_cam_a, align 4
-  %w_cam_ok = fcmp ogt float %w_cam, 0.0
-  br i1 %w_cam_ok, label %s_trace, label %s_eval_done
-s_trace:
-  %L0 = call <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp)
-  %vw_cam = call <4 x float> @splat4(float %w_cam)
-  %L_scaled = fmul <4 x float> %L0, %vw_cam
-  br label %s_eval_done
-s_eval_done:
-  %L = phi <4 x float> [ zeroinitializer, %s_step ], [ %L_scaled, %s_trace ]
-  br i1 %pix_ok_e, label %s_acc, label %s_join
-s_acc:
-  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
-  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
-  br label %s_join
-s_join:
-  %acc_next = phi <4 x double> [ %acc, %s_eval_done ], [ %acc_new, %s_acc ]
-  %s1 = add nuw nsw i32 %s, 1
-  br label %s_loop
-x_flush:
-  br i1 %pix_ok_e, label %x_store, label %x_next
-x_store:
-  store <4 x double> %acc, ptr %cell_p, align 8
-  br label %x_next
-x_next:
-  %px1 = add nsw i32 %px, 1
-  br label %x_loop
-y_next:
-  %py1 = add nsw i32 %py, 1
-  br label %y_loop
-done:
+  %r = call <4 x float> @randomwalk_li_ex(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr null, ptr null, float 0.0)
+  ret <4 x float> %r
+}
+
+define internal void @randomwalk_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %ctx) nounwind {
+entry:
+  call void @simple_camera_tile(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr %ctx, ptr @randomwalk_li_ex)
   ret void
 }
 
 define dso_local float @pbrt_render_randomwalk_film(ptr %sc) nounwind {
 entry:
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %x0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 2
-  %y0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 3
-  %x1p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 4
-  %y1p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 5
-  %x0 = load i32, ptr %x0p, align 4
-  %y0 = load i32, ptr %y0p, align 4
-  %x1 = load i32, ptr %x1p, align 4
-  %y1 = load i32, ptr %y1p, align 4
-  %t0 = call i64 @lml_time_monotonic_ns()
-  call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @randomwalk_tile_worker, ptr %sc)
-  %t1 = call i64 @lml_time_monotonic_ns()
-  %dt = sub i64 %t1, %t0
-  %dt_d = sitofp i64 %dt to double
-  %sec_d = fdiv double %dt_d, 1.0e9
-  %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_default_render_time_sec(float %sec)
+  %sec = call float @render_simple_camera_film(ptr %sc, ptr @randomwalk_tile_worker)
   ret float %sec
 }
 

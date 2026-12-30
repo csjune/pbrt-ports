@@ -12,6 +12,7 @@
 
 #define PBRT_BSSRDF_N_RHO    100
 #define PBRT_BSSRDF_N_RADIUS 64
+constexpr Float PBRT_SUBSURFACE_DEFAULT_ETA = 1.33f;
 
 /* ============================================================================
  * 100x64 Tabulated Beam-Diffusion BSSRDF Table & Thread-Safe Cache Pool

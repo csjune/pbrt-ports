@@ -432,7 +432,7 @@ pub const MeasuredMaterial = struct {
 
 pub const SubsurfaceMaterial = struct {
     mode: SubsurfaceMode = .sigma,
-    eta: Float = 1.33,
+    eta: Float = bssrdf_mod.default_eta,
     g: Float = 0.0, // enforced 0.0 for preset
     scale: Float = 1.0,
     uroughness_tex: i32 = -1, // float tex id, -1 -> 0.0
@@ -996,7 +996,7 @@ pub const MaterialStore = struct {
             .subsurface => |*sub| {
                 mat.has_subsurface = true;
                 if (!(sub.eta > 0.0) or !m.cfIsfinite(sub.eta)) {
-                    sub.eta = 1.33;
+                    sub.eta = bssrdf_mod.default_eta;
                 }
                 if (sub.mode == .preset) {
                     // Exact pbrt-v4: database stores reduced scattering coefficients -> enforce g=0
@@ -1263,7 +1263,7 @@ pub const MaterialStore = struct {
         var mat = Material.default(.subsurface);
         mat.data.subsurface.mode = .preset;
         mat.data.subsurface.scale = scale;
-        mat.data.subsurface.eta = if (eta > 0.0) eta else 1.33;
+        mat.data.subsurface.eta = if (eta > 0.0) eta else bssrdf_mod.default_eta;
         mat.data.subsurface.g = 0.0;
         mat.data.subsurface.uroughness_tex = uroughness_tex;
         mat.data.subsurface.vroughness_tex = vroughness_tex;
@@ -1290,7 +1290,7 @@ pub const MaterialStore = struct {
         mat.data.subsurface.mfp_tex = mfp_tex;
         mat.data.subsurface.scale = scale;
         mat.data.subsurface.g = g;
-        mat.data.subsurface.eta = if (eta > 0.0) eta else 1.33;
+        mat.data.subsurface.eta = if (eta > 0.0) eta else bssrdf_mod.default_eta;
         mat.data.subsurface.uroughness_tex = uroughness_tex;
         mat.data.subsurface.vroughness_tex = vroughness_tex;
         mat.data.subsurface.remap_roughness = remap_roughness;
@@ -1315,7 +1315,7 @@ pub const MaterialStore = struct {
         mat.data.subsurface.sigma_s_tex = sigma_s_tex;
         mat.data.subsurface.scale = scale;
         mat.data.subsurface.g = g;
-        mat.data.subsurface.eta = if (eta > 0.0) eta else 1.33;
+        mat.data.subsurface.eta = if (eta > 0.0) eta else bssrdf_mod.default_eta;
         mat.data.subsurface.uroughness_tex = uroughness_tex;
         mat.data.subsurface.vroughness_tex = vroughness_tex;
         mat.data.subsurface.remap_roughness = remap_roughness;

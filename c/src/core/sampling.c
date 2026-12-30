@@ -170,8 +170,8 @@ Float pbrt_invert_catmull_rom(const Float *nodes, const Float *f, i32 n, Float u
     Float a = PBRT_F(0.0), b = PBRT_F(1.0);
     Float fa = f0 - u;
     Float fb = f1 - u;
-    if (cf_fabs(fa) < PBRT_F(1e-6)) return x0;
-    if (cf_fabs(fb) < PBRT_F(1e-6)) return x1;
+    if (cf_fabs(fa) < 1e-6f) return x0;
+    if (cf_fabs(fb) < 1e-6f) return x1;
     bool start_neg = fa < PBRT_F(0.0);
     Float t = (fb != fa) ? (-fa / (fb - fa)) : PBRT_F(0.5);
 
@@ -185,7 +185,7 @@ Float pbrt_invert_catmull_rom(const Float *nodes, const Float *f, i32 n, Float u
         Float err = fhat - u;
         if (start_neg == (err < PBRT_F(0.0))) a = t;
         else                           b = t;
-        if ((b - a) < PBRT_F(1e-6) || cf_fabs(err) < PBRT_F(1e-6)) break;
+        if ((b - a) < 1e-6f || cf_fabs(err) < 1e-6f) break;
         t = (df != PBRT_F(0.0)) ? (t - err / df) : (PBRT_F(0.5) * (a + b));
     }
     return x0 + t * width;
@@ -193,7 +193,8 @@ Float pbrt_invert_catmull_rom(const Float *nodes, const Float *f, i32 n, Float u
 
 static Float cr_solve_segment(Float f0, Float f1, Float d0, Float d1, Float u_scaled, Float *out_fhat) {
     Float c2 = PBRT_F(0.5) * d0;
-    Float c3 = (PBRT_F(1.0) / PBRT_F(3.0)) * (-PBRT_F(2.0) * d0 - d1) + f1 - f0;
+    /* v4 evaluates the polynomial coefficient in binary32 first. */
+    Float c3 = (1.f / 3.f) * (-PBRT_F(2.0) * d0 - d1) + f1 - f0;
     Float c4 = PBRT_F(0.25) * (d0 + d1) + PBRT_F(0.5) * (f0 - f1);
     Float df2 = -PBRT_F(2.0) * d0 - d1 + PBRT_F(3.0) * (f1 - f0);
     Float df3 = d0 + d1 + PBRT_F(2.0) * (f0 - f1);
@@ -201,11 +202,11 @@ static Float cr_solve_segment(Float f0, Float f1, Float d0, Float d1, Float u_sc
     Float a = PBRT_F(0.0), b = PBRT_F(1.0);
     Float fa = -u_scaled;
     Float fb = pbrt_poly4(PBRT_F(1.0), PBRT_F(0.0), f0, c2, c3, c4) - u_scaled;
-    if (cf_fabs(fa) < PBRT_F(1e-6)) {
+    if (cf_fabs(fa) < 1e-6f) {
         if (out_fhat) *out_fhat = f0;
         return PBRT_F(0.0);
     }
-    if (cf_fabs(fb) < PBRT_F(1e-6)) {
+    if (cf_fabs(fb) < 1e-6f) {
         if (out_fhat) *out_fhat = f1;
         return PBRT_F(1.0);
     }
@@ -220,7 +221,7 @@ static Float cr_solve_segment(Float f0, Float f1, Float d0, Float d1, Float u_sc
         Float err = Fhat - u_scaled;
         if (start_neg == (err < PBRT_F(0.0))) a = t;
         else                           b = t;
-        if ((b - a) < PBRT_F(1e-6) || cf_fabs(err) < PBRT_F(1e-6)) break;
+        if ((b - a) < 1e-6f || cf_fabs(err) < 1e-6f) break;
         t = (fhat != PBRT_F(0.0)) ? (t - err / fhat) : (PBRT_F(0.5) * (a + b));
     }
     if (out_fhat) *out_fhat = fhat;

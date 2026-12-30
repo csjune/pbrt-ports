@@ -173,9 +173,10 @@ void pbrt_subsurface_from_diffuse(const BSSRDFTable *tbl, SampledSpectrum rho_ef
     for (i32 c = 0; c < 4; ++c) {
         Float rho = pbrt_invert_catmull_rom(tbl->rho_samples, tbl->rho_eff,
                                           PBRT_BSSRDF_N_RHO, rho_eff[c]);
-        Float inv_mfp = (mfp[c] > PBRT_F(0.0)) ? (PBRT_F(1.0) / mfp[c]) : PBRT_F(0.0);
-        ss[c] = rho * inv_mfp;
-        sa[c] = (PBRT_F(1.0) - rho) * inv_mfp;
+        if (mfp[c] > PBRT_F(0.0)) {
+            ss[c] = rho / mfp[c];
+            sa[c] = (PBRT_F(1.0) - rho) / mfp[c];
+        }
     }
     if (out_sigma_a) *out_sigma_a = sa;
     if (out_sigma_s) *out_sigma_s = ss;
@@ -361,7 +362,7 @@ SampledSpectrum pbrt_bssrdf_pdf_sr(const TabulatedBSSRDF *b, Float r) {
     for (i32 i = 0; i < 4; ++i) {
         if (b->rho_eff[i] > PBRT_F(0.0)) {
             Float sr = bssrdf_profile(b, i, r * b->sigma_t[i], true);
-            pdf[i] = sr * b->sigma_t[i] * b->sigma_t[i] / b->rho_eff[i];
+            pdf[i] = sr * (b->sigma_t[i] * b->sigma_t[i]) / b->rho_eff[i];
         }
     }
     return spec_clamp_zero(pdf);
@@ -415,7 +416,7 @@ bool pbrt_bssrdf_sample_probe_segment(const TabulatedBSSRDF *b, Float u1, Vec2f 
 
     Float r = PBRT_F(0.0), r_max = PBRT_F(0.0);
     if (!pbrt_bssrdf_sample_sr(b, u2.x, &r)) return false;
-    if (!pbrt_bssrdf_sample_sr(b, PBRT_F(0.999), &r_max)) return false;
+    if (!pbrt_bssrdf_sample_sr(b, 0.999f, &r_max)) return false;
     if (r >= r_max) return false;
 
     Float l = PBRT_F(2.0) * cf_sqrt(r_max * r_max - r * r);

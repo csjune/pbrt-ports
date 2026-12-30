@@ -1456,6 +1456,41 @@ static u64 plane_z0_probe(void *ctx, Vec3f p0, Vec3f p1, BSSRDFProbeHit *hits, u
     return 1;
 }
 
+/* CPU TabulatedBSSRDF at two extinction scales. Non-unit coefficients
+ * distinguish division by the mean free path and the squared PDF factor. */
+static void test_bssrdf_probe_reference(void) {
+    const Float eta = PBRT_SUBSURFACE_DEFAULT_ETA;
+    const BSSRDFTable *t = pbrt_bssrdf_table_get(0, eta);
+    SampledSpectrum rho, mfp, sa, ss;
+    for (i32 i = 0; i < 4; ++i) {
+        rho[i] = PBRT_F(0.65) - i * PBRT_F(0.15);
+        mfp[i] = PBRT_F(0.84) - i * PBRT_F(0.24);
+    }
+    pbrt_subsurface_from_diffuse(t, rho, mfp, &sa, &ss);
+    TabulatedBSSRDF b;
+    pbrt_bssrdf_init(&b, vec3(0.5, -0.25, PBRT_F(4.6)), vec3(0, PBRT_F(0.6), PBRT_F(0.8)),
+                     vec3(0, 0, 1), eta, sa, ss, t);
+    const Float u = PBRT_F(31.0) / 512;
+    Vec2f disk = vec2(PBRT_F(13.0) / 512, PBRT_F(39.0) / 512);
+    Float radius = 0;
+    Vec3f p0 = {}, p1 = {};
+    EXPECT_TRUE(pbrt_bssrdf_sample_sr(&b, disk.x, &radius));
+    EXPECT_TRUE(pbrt_bssrdf_sample_probe_segment(&b, u, disk, &p0, &p1));
+    SampledSpectrum pdf = pbrt_bssrdf_pdf_sr(&b, u * PBRT_F(1.3));
+    pbrt_subsurface_from_diffuse(t, rho, mfp / spec_splat(15), &sa, nullptr);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(ss[2] == 0x1.49ba07c68d413p+1 && sa[2] == 0x1.836ee0b30e840p+1);
+    EXPECT_TRUE(radius == 0x1.6bc4be2fbcbc4p-5);
+    EXPECT_TRUE(p0.y == -0x1.2044eb160ebf9p+4 && p1.z == -0x1.16c32a01571f0p+3);
+    EXPECT_TRUE(pdf[1] == 0x1.a2ac6de35fcb5p+0);
+#else
+    EXPECT_TRUE(ss[2] == 0x1.49ba2ep+1f && sa[2] == 0x1.836cacp+1f);
+    EXPECT_TRUE(radius == 0x1.6bc522p-5f);
+    EXPECT_TRUE(p0.y == -0x1.20462ep+4f && p1.z == -0x1.16c510p+3f);
+    EXPECT_TRUE(pdf[0] == 0x1.003660p+0f);
+#endif
+}
+
 /* Unit extinction isolates the two different interpolation orders. Combine
  * endpoint and interior albedos with both radius knots and their midpoints. */
 static void test_bssrdf_profile_stencil(void) {
@@ -1980,6 +2015,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(pl2d_specializations);
     TEST_RUN(blackbody_cache);
     TEST_RUN(measured_brdf_rgl);
+    TEST_RUN(bssrdf_probe_reference);
     TEST_RUN(bssrdf_profile_stencil);
     TEST_RUN(bssrdf_skin1_and_sample_sp);
     TEST_RUN(iss49_optics);

@@ -20,6 +20,7 @@ const BxDF = bxdf.BxDF;
 
 pub const n_rho_samples: usize = 100;
 pub const n_radius_samples: usize = 64;
+pub const default_eta: Float = @as(f32, 1.33);
 
 inline fn fastExpFloat(x: Float) Float {
     return vm.fastExp(x);
@@ -126,9 +127,10 @@ pub const BSSRDFTable = struct {
         var ss = spec.specZero();
         inline for (0..4) |c| {
             const rho = sampling.invertCatmullRom(&self.rho_samples, &self.rho_eff, rho_eff_val[c]);
-            const inv_mfp: Float = if (mfp[c] > 0.0) (1.0 / mfp[c]) else 0.0;
-            ss[c] = rho * inv_mfp;
-            sa[c] = (1.0 - rho) * inv_mfp;
+            if (mfp[c] > 0.0) {
+                ss[c] = rho / mfp[c];
+                sa[c] = (1.0 - rho) / mfp[c];
+            }
         }
         return .{ .sigma_a = sa, .sigma_s = ss };
     }
@@ -487,7 +489,7 @@ pub const TabulatedBSSRDF = struct {
         inline for (0..4) |ch| {
             if (self.rho_eff[ch] > 0.0) {
                 const sr = self.profileEval(ch, r * self.sigma_t[ch], true);
-                pdf_val[ch] = sr * self.sigma_t[ch] * self.sigma_t[ch] / self.rho_eff[ch];
+                pdf_val[ch] = sr * (self.sigma_t[ch] * self.sigma_t[ch]) / self.rho_eff[ch];
             }
         }
         return spec.specClampZero(pdf_val);
@@ -546,7 +548,7 @@ pub const TabulatedBSSRDF = struct {
         } else Frame.fromZ(self.ns);
 
         const r = self.sampleSr(u_disk.x) orelse return null;
-        const r_max = self.sampleSr(0.999) orelse return null;
+        const r_max = self.sampleSr(@as(f32, 0.999)) orelse return null;
         if (r >= r_max) return null;
 
         const l = 2.0 * m.cfSqrt(r_max * r_max - r * r);
@@ -641,6 +643,33 @@ test "measured subsurface presets lookup and sampling" {
     inline for (0..4) |lane| {
         try t.expect(sampled.sigma_a[lane] >= 0.0 and sampled.sigma_s[lane] > 0.0);
     }
+}
+
+test "CPU TabulatedBSSRDF probe endpoints and density at non-unit extinction" {
+    const t = std.testing;
+    const tbl = BSSRDFTable.get(0, default_eta);
+    var rho: SampledSpectrum = undefined;
+    var mfp: SampledSpectrum = undefined;
+    inline for (0..4) |i| {
+        const lane: Float = @floatFromInt(i);
+        rho[i] = @as(Float, 0.65) - lane * @as(Float, 0.15);
+        mfp[i] = @as(Float, 0.84) - lane * @as(Float, 0.24);
+    }
+    const sig = tbl.subsurfaceFromDiffuse(rho, mfp);
+    const dense = tbl.subsurfaceFromDiffuse(rho, mfp / spec.specSplat(15));
+    const b = TabulatedBSSRDF.init(Vec3.init(0.5, -0.25, 4.6), Vec3.init(0, 0.6, 0.8), Vec3.init(0, 0, 1), default_eta, sig.sigma_a, sig.sigma_s, tbl);
+    const u: Float = 31.0 / 512.0;
+    const disk = Vec2.init(13.0 / 512.0, 39.0 / 512.0);
+    const r = b.sampleSr(disk.x).?;
+    const seg = b.sampleProbeSegment(u, disk).?;
+    const pdf = b.pdfSr(u * 1.3);
+    const wide = Float == f64;
+    try t.expectEqual(@as(Float, if (wide) 0x1.49ba07c68d413p+1 else 0x1.49ba2ep+1), sig.sigma_s[2]);
+    try t.expectEqual(@as(Float, if (wide) 0x1.836ee0b30e840p+1 else 0x1.836cacp+1), dense.sigma_a[2]);
+    try t.expectEqual(@as(Float, if (wide) 0x1.6bc4be2fbcbc4p-5 else 0x1.6bc522p-5), r);
+    try t.expectEqual(@as(Float, if (wide) -0x1.2044eb160ebf9p+4 else -0x1.20462ep+4), seg.p0.y);
+    try t.expectEqual(@as(Float, if (wide) -0x1.16c32a01571f0p+3 else -0x1.16c510p+3), seg.p1.z);
+    try t.expectEqual(@as(Float, if (wide) 0x1.a2ac6de35fcb5p+0 else 0x1.003660p+0), pdf[if (wide) 1 else 0]);
 }
 
 test "subsurfaceFromDiffuse inversion round-trip" {

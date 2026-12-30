@@ -3693,7 +3693,7 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
             },
             .subsurface => {
                 const scale = pl.getOneFloat("scale", 1.0);
-                const eta = pl.getOneFloat("eta", 1.33);
+                const eta = pl.getOneFloat("eta", bssrdf_mod.default_eta);
                 const g = pl.getOneFloat("g", 0.0);
                 const uv_r = try getUvRoughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm.loc);
                 const remap = pl.getOneBool("remaproughness", true);

@@ -387,8 +387,8 @@ pub fn invertCatmullRom(nodes: []const Float, f: []const Float, u: Float) Float 
     var b: Float = 1.0;
     const fa = f0 - u;
     const fb = f1 - u;
-    if (m.cfFabs(fa) < 1e-6) return x0;
-    if (m.cfFabs(fb) < 1e-6) return x1;
+    if (m.cfFabs(fa) < @as(f32, 1e-6)) return x0;
+    if (m.cfFabs(fb) < @as(f32, 1e-6)) return x1;
     const start_neg = fa < 0.0;
     var t: Float = if (fb != fa) (-fa / (fb - fa)) else 0.5;
     for (0..64) |_| {
@@ -401,7 +401,7 @@ pub fn invertCatmullRom(nodes: []const Float, f: []const Float, u: Float) Float 
             (3.0 * t2 - 4.0 * t + 1.0) * d0 + (3.0 * t2 - 2.0 * t) * d1;
         const err = fhat - u;
         if (start_neg == (err < 0.0)) a = t else b = t;
-        if ((b - a) < 1e-6 or m.cfFabs(err) < 1e-6) break;
+        if ((b - a) < @as(f32, 1e-6) or m.cfFabs(err) < @as(f32, 1e-6)) break;
         t = if (df != 0.0) (t - err / df) else (0.5 * (a + b));
     }
     return x0 + t * width;
@@ -409,7 +409,8 @@ pub fn invertCatmullRom(nodes: []const Float, f: []const Float, u: Float) Float 
 
 fn crSolveSegment(f0: Float, f1: Float, d0: Float, d1: Float, u_scaled: Float, out_fhat: ?*Float) Float {
     const c2 = 0.5 * d0;
-    const c3 = (1.0 / 3.0) * (-2.0 * d0 - d1) + f1 - f0;
+    // v4 evaluates the polynomial coefficient in binary32 first.
+    const c3 = @as(Float, @as(f32, 1.0 / 3.0)) * (-2.0 * d0 - d1) + f1 - f0;
     const c4 = 0.25 * (d0 + d1) + 0.5 * (f0 - f1);
     const df2 = -2.0 * d0 - d1 + 3.0 * (f1 - f0);
     const df3 = d0 + d1 + 2.0 * (f0 - f1);
@@ -418,11 +419,11 @@ fn crSolveSegment(f0: Float, f1: Float, d0: Float, d1: Float, u_scaled: Float, o
     var b: Float = 1.0;
     const fa = -u_scaled;
     const fb = vm.poly4(1.0, 0.0, f0, c2, c3, c4) - u_scaled;
-    if (m.cfFabs(fa) < 1e-6) {
+    if (m.cfFabs(fa) < @as(f32, 1e-6)) {
         if (out_fhat) |of| of.* = f0;
         return 0.0;
     }
-    if (m.cfFabs(fb) < 1e-6) {
+    if (m.cfFabs(fb) < @as(f32, 1e-6)) {
         if (out_fhat) |of| of.* = f1;
         return 1.0;
     }
@@ -435,7 +436,7 @@ fn crSolveSegment(f0: Float, f1: Float, d0: Float, d1: Float, u_scaled: Float, o
         fhat = vm.poly3(t, f0, d0, df2, df3);
         const err = Fhat - u_scaled;
         if (start_neg == (err < 0.0)) a = t else b = t;
-        if ((b - a) < 1e-6 or m.cfFabs(err) < 1e-6) break;
+        if ((b - a) < @as(f32, 1e-6) or m.cfFabs(err) < @as(f32, 1e-6)) break;
         t = if (fhat != 0.0) (t - err / fhat) else (0.5 * (a + b));
     }
     if (out_fhat) |of| of.* = fhat;

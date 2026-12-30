@@ -452,7 +452,7 @@ PbrtMaterial pbrt_mat_default(PbrtMaterialKind kind) {
         break;
     case PBRT_MAT_SUBSURFACE:
         m.subsurface.mode = PBRT_SSS_SIGMA;
-        m.subsurface.eta = PBRT_F(1.33);
+        m.subsurface.eta = PBRT_SUBSURFACE_DEFAULT_ETA;
         m.subsurface.g = PBRT_F(0.0);
         m.subsurface.scale = PBRT_F(1.0);
         m.subsurface.uroughness_tex = -1;
@@ -480,7 +480,7 @@ i32 pbrt_mat_store_add(PbrtMaterialStore *store, PbrtMaterial mat) {
     if (mat.kind == PBRT_MAT_SUBSURFACE) {
         mat.has_subsurface = true;
         if (!(mat.subsurface.eta > PBRT_F(0.0)) || !cf_isfinite(mat.subsurface.eta))
-            mat.subsurface.eta = PBRT_F(1.33);
+            mat.subsurface.eta = PBRT_SUBSURFACE_DEFAULT_ETA;
         if (mat.subsurface.mode == PBRT_SSS_PRESET) {
             /* Exact pbrt-v4: database stores reduced scattering coefficients -> enforce g=0 */
             mat.subsurface.g = PBRT_F(0.0);
@@ -661,7 +661,7 @@ i32 pbrt_mat_add_subsurface_preset(PbrtMaterialStore *s, const char *preset_name
     PbrtMaterial m = pbrt_mat_default(PBRT_MAT_SUBSURFACE);
     m.subsurface.mode = PBRT_SSS_PRESET;
     m.subsurface.scale = scale;
-    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_F(1.33);
+    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_SUBSURFACE_DEFAULT_ETA;
     m.subsurface.g = PBRT_F(0.0);
     m.subsurface.uroughness_tex = uroughness_tex;
     m.subsurface.vroughness_tex = vroughness_tex;
@@ -685,7 +685,7 @@ i32 pbrt_mat_add_subsurface_diffuse(PbrtMaterialStore *s, i32 reflectance_tex, i
     m.subsurface.mfp_tex = mfp_tex;
     m.subsurface.scale = scale;
     m.subsurface.g = g;
-    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_F(1.33);
+    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_SUBSURFACE_DEFAULT_ETA;
     m.subsurface.uroughness_tex = uroughness_tex;
     m.subsurface.vroughness_tex = vroughness_tex;
     m.subsurface.remap_roughness = remap_roughness;
@@ -701,7 +701,7 @@ i32 pbrt_mat_add_subsurface_sigma(PbrtMaterialStore *s, i32 sigma_a_tex, i32 sig
     m.subsurface.sigma_s_tex = sigma_s_tex;
     m.subsurface.scale = scale;
     m.subsurface.g = g;
-    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_F(1.33);
+    m.subsurface.eta = (eta > PBRT_F(0.0)) ? eta : PBRT_SUBSURFACE_DEFAULT_ETA;
     m.subsurface.uroughness_tex = uroughness_tex;
     m.subsurface.vroughness_tex = vroughness_tex;
     m.subsurface.remap_roughness = remap_roughness;

@@ -2971,7 +2971,7 @@ static void build_all_materials(SceneBuilder *b, PbrtScene *s) {
 
         case PBRT_MAT_SUBSURFACE: {
             Float scale = pbrt_param_get_one_float(pl, "scale", PBRT_F(1.0));
-            Float eta   = pbrt_param_get_one_float(pl, "eta", PBRT_F(1.33));
+            Float eta   = pbrt_param_get_one_float(pl, "eta", PBRT_SUBSURFACE_DEFAULT_ETA);
             Float g     = pbrt_param_get_one_float(pl, "g", PBRT_F(0.0));
             i32 ur = -1, vr = -1;
             get_uv_roughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm->loc, &ur, &vr);

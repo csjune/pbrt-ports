@@ -727,6 +727,39 @@ fn test_sw_normalization() {
     c_end()
 }
 
+fn check_mapped_emission(light: usize, dir_x: f32, radiance: f32, pdf: f32, reverse: f32) {
+    let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(4, 4)
+    let pd = mem.stack(4, 4)
+    let lams = rec.F32x4 { x: 460.0, y: 550.0, z: 625.0, w: 730.0 }
+    let u = rec.Vec2f { x: 0.73828125, y: 0.18359375 }
+    let sampled = bdpt.light_sample_le(light, 0, u, rec.zero_vec2f(), 0.0, lams, le)
+    c_check(sampled != 0)
+    if sampled != 0 {
+        let sample = codec.read_light_le_sample(le)
+        bdpt.light_pdf_le(light, sample.point, rec.zero_vec3f(), sample.direction, 0, pp, pd, rec.zero_vec2f())
+        c_check(sample.direction.x == dir_x)
+        c_check(sample.radiance.x == radiance)
+        c_check(sample.direction_pdf == pdf)
+        c_check(mem.load_f32(pd) == reverse)
+    }
+}
+
+fn test_mapped_emitters() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    c_begin(mem.literal("core/mapped_emitters"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/mapped-beams.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 4
+    c_check(ready)
+    if ready {
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        check_mapped_emission(light, mem.f32_from_bits(0xbca8d210), mem.f32_from_bits(0x3e059f56), mem.f32_from_bits(0x3da32697), mem.f32_from_bits(0x3da32697))
+        check_mapped_emission(light + layout.PBRT_LIGHT_SIZE, mem.f32_from_bits(0x3da9914c), mem.f32_from_bits(0x3cc4f3f2), mem.f32_from_bits(0x3dc0046f), mem.f32_from_bits(0x3dc00471))
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 // The CPU samples the bright core and the smooth penumbra separately.
 // Direction PDF evaluation transforms the emitted ray back to light space.
 fn test_spot_oblique() {
@@ -1419,6 +1452,7 @@ fn test_spectral_light_bounds() {
         let g: f32 = lights.light_sampler_pmf(ls, rec.zero_vec3f(), rec.zero_vec3f(), 0)
         c_check(g == 0.5 as f32)
         light_setup.light_sampler_free(ls)
+        lights.light_free(l1)
         ffi.lml_img_free(img)
     }
     c_end()
@@ -4146,6 +4180,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_mapped_emitters()
     test_spot_oblique()
     test_disk_interval()
     test_bssrdf_oblique_exit()

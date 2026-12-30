@@ -214,6 +214,7 @@ declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, f
 
 declare <4 x float> @pbrt_image_infinite_le_uv(ptr captures(none), ptr captures(none), %struct.Vec2f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_image_illuminant(ptr captures(none), %struct.Vec3f, <4 x float>) nounwind memory(read)
+declare float @pbrt_gonio_value(ptr, %struct.Vec3f) nounwind memory(read)
 declare <4 x float> @pbrt_light_eval_illum4(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare %struct.Vec3f @pbrt_eval_texture_rgb(ptr, i32, %struct.Vec3f, %struct.Vec2f)
 declare float @pbrt_tr_roughness_to_alpha(float)
@@ -1440,59 +1441,29 @@ lpr_fin:
   br label %store_out
 
 le_gonio:
-  %pos_gn = load %struct.Vec3f, ptr %f4, align 4
-  %dir_gn = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u1)
-  %img_gn = load ptr, ptr %f11, align 8
-  %has_ign = icmp ne ptr %img_gn, null
-  br i1 %has_ign, label %lgn_lu, label %lgn_const
-lgn_lu:
-  %mi_gn = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %wl_gn0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_gn, %struct.Vec3f %dir_gn)
-  %wl_gn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_gn0)
-  %uv_gn = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_gn)
-  %wgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 0
-  %hgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 1
-  %cgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 2
-  %wg = load i32, ptr %wgp, align 4
-  %hg = load i32, ptr %hgp, align 4
-  %cg = load i32, ptr %cgp, align 4
-  %wgb = icmp sle i32 %wg, 0
-  %hgb = icmp sle i32 %hg, 0
-  %whgb = or i1 %wgb, %hgb
-  br i1 %whgb, label %lgn_const, label %lgn_lu_ok
-lgn_lu_ok:
-  %ug = extractvalue %struct.Vec2f %uv_gn, 0
-  %vg = extractvalue %struct.Vec2f %uv_gn, 1
-  %wgf = sitofp i32 %wg to float
-  %hgf = sitofp i32 %hg to float
-  %xg0 = fmul float %ug, %wgf
-  %yg0 = fmul float %vg, %hgf
-  %xgf = call float @llvm.floor.f32(float %xg0)
-  %ygf = call float @llvm.floor.f32(float %yg0)
-  %wgm1 = sub i32 %wg, 1
-  %hgm1 = sub i32 %hg, 1
-  %ixg = call i32 @bdpt_safe_fptosi_clamped(float %xgf, i32 %wgm1)
-  %iyg = call i32 @bdpt_safe_fptosi_clamped(float %ygf, i32 %hgm1)
-  %gv0 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
-  %gn_rgb = icmp sge i32 %cg, 3
-  br i1 %gn_rgb, label %lgn_rgb, label %lgn_gray
-lgn_rgb:
-  %gv1 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
-  %gv2 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
-  %gvs0 = fadd float %gv0, %gv1
-  %gvs1 = fadd float %gvs0, %gv2
-  %gv_avg = fmul float %gvs1, f0x3EAAAAAB
-  %gv_rp = fcmp ogt float %gv_avg, 0.0
-  %gv_r = select i1 %gv_rp, float %gv_avg, float 0.0
+  %pc_gn = load ptr, ptr %f12, align 8
+  %mapped_gn = icmp ne ptr %pc_gn, null
+  br i1 %mapped_gn, label %lgn_map, label %lgn_uniform
+lgn_uniform:
+  %sphere_gn = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u1)
   br label %lgn_emit
-lgn_gray:
-  %gv_gp = fcmp ogt float %gv0, 0.0
-  %gv_g = select i1 %gv_gp, float %gv0, float 0.0
-  br label %lgn_emit
-lgn_const:
+lgn_map:
+  %uv_gn = call %struct.Vec2f @pbrt_pc2d_sample(ptr %pc_gn, %struct.Vec2f %u1, ptr %map_pdf)
+  %density_gn = load float, ptr %map_pdf, align 4
+  %ok_gn = fcmp ogt float %density_gn, 0.0
+  br i1 %ok_gn, label %lgn_dir, label %fail
+lgn_dir:
+  %local_gn = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv_gn)
+  %pdf_gn = fdiv float %density_gn, f0x41490FDB
   br label %lgn_emit
 lgn_emit:
-  %gmult = phi float [ %gv_r, %lgn_rgb ], [ %gv_g, %lgn_gray ], [ 1.0, %lgn_const ]
+  %wl_gn = phi %struct.Vec3f [ %local_gn, %lgn_dir ], [ %sphere_gn, %lgn_uniform ]
+  %pdir_gn = phi float [ %pdf_gn, %lgn_dir ], [ f0x3DA2F983, %lgn_uniform ]
+  call void @pbrt_mat4_apply_ray_tmax(ptr %f1, %struct.Vec3f zeroinitializer, %struct.Vec3f %wl_gn, float f0x7F800000, ptr %pt_a, ptr %pn_a, ptr %map_pdf)
+  %pos_gn = load %struct.Vec3f, ptr %pt_a, align 4
+  %dir_gn = load %struct.Vec3f, ptr %pn_a, align 4
+  %img_gn = load ptr, ptr %f11, align 8
+  %gmult = call float @pbrt_gonio_value(ptr %img_gn, %struct.Vec3f %wl_gn)
   %spec_gn = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %vsc_gn = call <4 x float> @splat4(float %scale)
   %vg_gn = call <4 x float> @splat4(float %gmult)
@@ -1680,7 +1651,7 @@ store_out:
   %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %sky_disk ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
   %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
   %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %sky_disk ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
-  %out_pd = phi float [ f0x3DA2F983, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ f0x3DA2F983, %lgn_emit ]
+  %out_pd = phi float [ f0x3DA2F983, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ %pdir_gn, %lgn_emit ]
   %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %sky_disk ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
   %out_uv = phi %struct.Vec2f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %uv_val, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
 
@@ -1728,7 +1699,7 @@ entry:
     i32 4, label %p_unif_inf
     i32 5, label %p_img_inf
     i32 6, label %p_proj
-    i32 7, label %p_point
+    i32 7, label %p_gonio
     i32 8, label %p_portal
   ]
 
@@ -1780,6 +1751,21 @@ ppr_st:
   %pd_pr = fdiv float 1.0, %pden_p
   store float 0.0, ptr %out_pdf_pos, align 4
   store float %pd_pr, ptr %out_pdf_dir, align 4
+  ret void
+
+p_gonio:
+  %map_gn = load ptr, ptr %f12, align 8
+  %none_gn = icmp eq ptr %map_gn, null
+  br i1 %none_gn, label %p_point, label %p_gonio_map
+p_gonio_map:
+  %mi_gn = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
+  %w_gn = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_gn, %struct.Vec3f %d)
+  %wl_gn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %w_gn)
+  %uv_gn = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_gn)
+  %map_pdf_gn = call float @pbrt_pc2d_pdf(ptr %map_gn, %struct.Vec2f %uv_gn)
+  %pd_gn = fdiv float %map_pdf_gn, f0x41490FDB
+  store float 0.0, ptr %out_pdf_pos, align 4
+  store float %pd_gn, ptr %out_pdf_dir, align 4
   ret void
 
 p_point:

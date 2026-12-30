@@ -396,6 +396,35 @@ fn rgb_lum(rgb: rec.Vec3f) -> f32 {
     return a1 + (rgb.z * 0.0722 as f32)
 }
 
+// A scalar angular map needs its original radiance as well as the CDF.
+fn gonio_distribution(img: usize) -> usize {
+    if img == 0 { return 0 }
+    let w = mem.load_i32(img)
+    let h = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
+    let count = w as i64 * h as i64
+    if w <= 0 || h <= 0 || count > 268435456 { return 0 }
+    let values = ffi.lml_alloc(count * 4)
+    if values == 0 { return 0 }
+    var y: i32 = 0
+    while y < h {
+        var x: i32 = 0
+        while x < w {
+            let weight = image_io.image_get_channel(img, x, y, 0, 1)
+            mem.store_f32(values + (y as usize * w as usize + x as usize) * 4, weight)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let dist = ffi.lml_alloc_zero(layout.PIECEWISE_CONSTANT2D_SIZE as i64)
+    let built = pc2d_init(dist, values, w, h)
+    ffi.lml_free(values)
+    if built == 0 {
+        ffi.lml_free(dist)
+        return 0
+    }
+    return dist
+}
+
 pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f) {
     let ep_ctx: usize = mem.stack(layout.ENV_PREP_CTX_SIZE, 8)
     let ec_ctx: usize = mem.stack(layout.ENV_COMP_CTX_SIZE, 8)
@@ -711,6 +740,10 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             return
         }
         7 => {
+            let old = mem.load_usize(f12)
+            lights.pc2d_free(old)
+            ffi.lml_free(old)
+            mem.store_usize(f12, gonio_distribution(mem.load_usize(f11)))
             mem.store_f32(f15, lum * 12.566371 as f32)
             return
         }

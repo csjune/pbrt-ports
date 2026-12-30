@@ -5310,6 +5310,20 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                 let is_gn: i32 = ffi.lml_str_eq(ltype, mem.literal("goniometric"))
                 if is_gn != 0 {
                     mem.store_i32(f0, 7)
+                    // Compose swapYZ with the frame so that both ray directions
+                    // and inverse density queries use the same map convention.
+                    let swap = mem.stack(layout.TRANSFORM_SIZE, 16)
+                    linalg_shims.xform_identity(swap)
+                    var part: usize = 0
+                    while part < 2 {
+                        let mat = swap + part * layout.SQUARE_MATRIX4_SIZE
+                        mem.store_f64(mat + 5 * 8, 0.0)
+                        mem.store_f64(mat + 6 * 8, 1.0)
+                        mem.store_f64(mat + 9 * 8, 1.0)
+                        mem.store_f64(mat + 10 * 8, 0.0)
+                        part = part + 1
+                    }
+                    linalg_shims.xform_mul(ctm, swap, lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
                     let pos_gn: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, zero)
                     codec.write_vec3f(f4, pos_gn)
                     let fn_gn0: usize = lexer.pl_get_str(pl, mem.literal("filename"), 0)
@@ -5331,7 +5345,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                 let gnok: i32 = image.image_read(gn_full, img_gn)
                                 ffi.lml_free(gn_full)
                                 if gnok != 0 {
-                                    image.image_convert_to_srgb(img_gn)
+                                    pyramid.goniometric_map(img_gn)
                                     scene.scene_add_image(sc, img_gn)
                                     mem.store_usize(f11, img_gn)
                                 } else {
@@ -5347,8 +5361,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         if gn_im != 0 {
                             let gn_w: i32 = mem.load_i32(gn_im + layout.PBRT_IMAGE_WIDTH)
                             let gn_h: i32 = mem.load_i32(gn_im + layout.PBRT_IMAGE_HEIGHT)
-                            let gn_nc: i32 = mem.load_i32(gn_im + layout.PBRT_IMAGE_CHANNELS)
-                            let gn_is3: bool = gn_nc >= 3
                             let gn_wf: f64 = gn_w as f64
                             let gn_hf: f64 = gn_h as f64
                             var gny: i32 = 0
@@ -5357,16 +5369,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                 var gnx: i32 = 0
                                 var gn_sx: f64 = gn_sy
                                 while !(gnx >= gn_w) {
-                                    let gn_c0: f64 = image_io.image_get_channel(gn_im, gnx, gny, 0, 1)
-                                    var gn_yv: f64 = 0.0
-                                    if gn_is3 {
-                                        let gn_c1: f64 = image_io.image_get_channel(gn_im, gnx, gny, 1, 1)
-                                        let gn_c2: f64 = image_io.image_get_channel(gn_im, gnx, gny, 2, 1)
-                                        let gn_lum3: f64 = ((gn_c0 + gn_c1) + gn_c2) * 0.3333333333333333
-                                        gn_yv = gn_lum3
-                                    } else {
-                                        gn_yv = gn_c0
-                                    }
+                                    let gn_yv = image_io.image_get_channel(gn_im, gnx, gny, 0, 1)
                                     let gn_sx1: f64 = gn_sx + gn_yv
                                     let gnx1: i32 = gnx + 1
                                     gnx = gnx1

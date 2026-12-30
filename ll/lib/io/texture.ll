@@ -46,6 +46,14 @@ entry:
   ret void
 }
 
+define internal void @write_half(ptr captures(none) %pixels, i64 %i, float %v) nounwind memory(argmem: write) {
+entry:
+  %p = getelementptr i16, ptr %pixels, i64 %i
+  %h = call i16 @lml_f32_to_half(float %v)
+  store i16 %h, ptr %p, align 2
+  ret void
+}
+
 ; Image::FloatResizeUp uses binary32 for pixel centers and stores the
 ; filtered result of each axis in an f32 buffer.
 define internal float @resize_center(i32 %i, i32 %old, i32 %new) nounwind memory(none) {
@@ -898,6 +906,79 @@ linear:
   %biased = fadd float %v, 0.5
   %r = fptoui float %biased to i8
   ret i8 %r
+}
+
+; A goniometric source is measured in its own channels. Collapse RGB to
+; the arithmetic mean, then round once into the original image format.
+; Each output precedes the next unread pixel, so this is safe in place.
+define dso_local void @pbrt_goniometric_map(ptr %img) nounwind {
+entry:
+  %hp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 1
+  %cp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 2
+  %fp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 3
+  %ep = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 4
+  %pp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 6
+  %bp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 7
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %nc = load i32, ptr %cp, align 4
+  %pixels = load ptr, ptr %pp, align 8
+  %rgb = icmp sge i32 %nc, 3
+  %data = icmp ne ptr %pixels, null
+  %pw = icmp sgt i32 %w, 0
+  %ph = icmp sgt i32 %h, 0
+  %valid = and i1 %pw, %ph
+  %source = and i1 %rgb, %data
+  %convert = and i1 %valid, %source
+  br i1 %convert, label %init, label %done
+init:
+  %fmt = load i32, ptr %fp, align 4
+  %enc = load i32, ptr %ep, align 4
+  %srgb = icmp eq i32 %enc, 1
+  %w64 = zext i32 %w to i64
+  %h64 = zext i32 %h to i64
+  %count = mul i64 %w64, %h64
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %init ], [ %next, %step ]
+  %x64 = urem i64 %i, %w64
+  %y64 = udiv i64 %i, %w64
+  %x = trunc i64 %x64 to i32
+  %y = trunc i64 %y64 to i32
+  %r = call float @pbrt_texture_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  %g = call float @pbrt_texture_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
+  %b = call float @pbrt_texture_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
+  %rg = fadd float %r, %g
+  %sum = fadd float %rg, %b
+  %mean = fdiv float %sum, 3.0
+  switch i32 %fmt, label %byte [ i32 1, label %f16
+                                  i32 2, label %f32 ]
+byte:
+  %value = call i8 @encode_byte(float %mean, i1 %srgb, ptr null)
+  %dst = getelementptr i8, ptr %pixels, i64 %i
+  store i8 %value, ptr %dst, align 1
+  br label %step
+f16:
+  call void @write_half(ptr %pixels, i64 %i, float %mean)
+  br label %step
+f32:
+  call void @write_work(ptr %pixels, i64 %i, float %mean)
+  br label %step
+step:
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %count
+  br i1 %more, label %loop, label %publish
+publish:
+  %float = icmp eq i32 %fmt, 2
+  %short = icmp eq i32 %fmt, 1
+  %small = select i1 %short, i64 2, i64 1
+  %width = select i1 %float, i64 4, i64 %small
+  %bytes = mul i64 %count, %width
+  store i64 %bytes, ptr %bp, align 8
+  store i32 1, ptr %cp, align 4
+  br label %done
+done:
+  ret void
 }
 
 define internal void @publish_level(ptr %img, ptr %work, ptr %original, i32 %src.nc, ptr %inverse) nounwind {

@@ -1,0 +1,9 @@
+Film "rgb" "integer xresolution" 24 "integer yresolution" 16
+Camera "perspective"
+WorldBegin
+Translate 0 3 -1
+Rotate 37 0 1 0
+LightSource "goniometric" "string filename" "tex8.png" "float scale" 23
+LightSource "goniometric" "string filename" "tex32.exr" "float power" 23
+LightSource "projection" "string filename" "tex8.png" "float scale" 23 "float fov" 73
+LightSource "projection" "string filename" "tex32.exr" "float power" 23 "float fov" 73

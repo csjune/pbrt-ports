@@ -938,6 +938,20 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%inside = insertvalue %struct.Vec2f zeroinitializer, double f0x3FEFF7CEC0000000, 0",
                      "%inside = insertvalue %struct.Vec2f zeroinitializer, double 0.999, 0",
                      "test_core.ll BSSRDF interior radius")
+    lo = s.index("define internal void @test_mapped_emitters()")
+    hi = s.index("\n}", lo)
+    emitters = s[lo:hi]
+    for single, double in (
+        ("f0xBF951A4200000000", "f0xBF951A378F8B3CE0"),
+        ("f0x3FC0B3EAC0000000", "f0x3FC0B3EA21A6F56C"),
+        ("f0x3FB464D2E0000000", "f0x3FB464D2EB8A53B7"),
+        ("f0x3FB5322980000000", "f0x3FB5322ABF1A1900"),
+        ("f0x3F989E7E40000000", "f0x3F989E7FD7E5A0B7"),
+        ("f0x3FB8008DE0000000", "f0x3FB8008DC9AFC64D"),
+        ("f0x3FB8008E20000000", "f0x3FB8008DC9AFC64D"),
+    ):
+        emitters = must_replace(emitters, single, double, "test_core.ll mapped emitters")
+    s = s[:lo] + emitters + s[hi:]
     lo = s.index("define internal void @test_spot_oblique()")
     hi = s.index("\n}", lo)
     spot = s[lo:hi]
@@ -4298,8 +4312,8 @@ def patch_texture_ll(text: str) -> str:
         body, flags=re.M,
     )
     body = re.sub(
-        r"^  call void @write_work\((.*), double (%[\w.]+)\)$",
-        r"  \2.storage = fptrunc double \2 to float\n  call void @write_work(\1, float \2.storage)",
+        r"^  call void @(write_work|write_half)\((.*), double (%[\w.]+)\)$",
+        r"  \3.\1.storage = fptrunc double \3 to float\n  call void @\1(\2, float \3.\1.storage)",
         body, flags=re.M,
     )
     body = must_replace(

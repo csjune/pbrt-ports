@@ -2178,6 +2178,7 @@ check_img:
   %rounds = fcmp oeq float %g, 0.5
   call void @c_check(i1 %rounds)
   call void @pbrt_light_sampler_free(ptr %ls)
+  call void @pbrt_light_free(ptr %l1)
   call void @lml_img_free(ptr %img)
   br label %done
 done:
@@ -4137,6 +4138,75 @@ declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f) nounwind memory(read)
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 
 declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
+@c_emap_name = private unnamed_addr constant [21 x i8] c"core/mapped_emitters\00"
+@c_emap_path = private unnamed_addr constant [29 x i8] c"tests/data/mapped-beams.pbrt\00"
+
+; Reference SampleLe and PDF_Le may differ after the round trip.
+define internal void @check_mapped_emission(ptr %light, float %dir_x, float %L, float %pdf, float %reverse) nounwind {
+entry:
+  %le = alloca %struct.LightLeSample, align 32
+  %pp = alloca float, align 8
+  %pd = alloca float, align 8
+  %sampled = call i32 @pbrt_light_sample_le(ptr %light, ptr null, %struct.Vec2f { float 0.73828125, float 0.18359375 }, %struct.Vec2f zeroinitializer, float 0.0, <4 x float> <float 460.0, float 550.0, float 625.0, float 730.0>, ptr %le)
+  %valid = icmp ne i32 %sampled, 0
+  call void @c_check(i1 %valid)
+  br i1 %valid, label %check, label %done
+check:
+  %sp = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 1
+  %sd = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 2
+  %sf = getelementptr %struct.LightLeSample, ptr %le, i64 0, i32 5
+  %p = load %struct.Vec3f, ptr %sp, align 4
+  %d = load %struct.Vec3f, ptr %sd, align 4
+  %x = extractvalue %struct.Vec3f %d, 0
+  %intensity = load float, ptr %le, align 4
+  %density = load float, ptr %sf, align 4
+  call void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, %struct.Vec3f %d, i32 0, ptr %pp, ptr %pd, %struct.Vec2f zeroinitializer)
+  %query = load float, ptr %pd, align 4
+  %dx_ok = fcmp oeq float %x, %dir_x
+  %L_ok = fcmp oeq float %intensity, %L
+  %sample_ok = fcmp oeq float %density, %pdf
+  %query_ok = fcmp oeq float %query, %reverse
+  call void @c_check(i1 %dx_ok)
+  call void @c_check(i1 %L_ok)
+  call void @c_check(i1 %sample_ok)
+  call void @c_check(i1 %query_ok)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @test_mapped_emitters() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @c_begin(ptr @c_emap_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %p = call i32 @pbrt_parse_scene_file(ptr @c_emap_path, ptr %sc)
+  %parsed = icmp ne i32 %p, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %n = load i32, ptr %np
+  %single = icmp eq i32 %n, 4
+  %ok = icmp ne i32 %f, 0
+  %ready = and i1 %ok, %single
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %incident, label %end
+incident:
+  %light = load ptr, ptr %lp
+  %source0 = getelementptr %struct.PbrtLight, ptr %light, i64 0
+  call void @check_mapped_emission(ptr %source0, float f0xBCA8D210, float f0x3E059F56, float f0x3DA32697, float f0x3DA32697)
+  %source1 = getelementptr %struct.PbrtLight, ptr %light, i64 1
+  call void @check_mapped_emission(ptr %source1, float f0x3DA9914C, float f0x3CC4F3F2, float f0x3DC0046F, float f0x3DC00471)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 @c_spot_name = private unnamed_addr constant [18 x i8] c"core/spot_oblique\00"
 @c_spot_path = private unnamed_addr constant [28 x i8] c"tests/data/spot-tilted.pbrt\00"
 
@@ -6494,6 +6564,7 @@ entry:
   call void @test_reg_deep_bvh()
   call void @test_sw_tangent()
   call void @test_sw_normalization()
+  call void @test_mapped_emitters()
   call void @test_spot_oblique()
   call void @test_disk_interval()
   call void @test_bssrdf_oblique_exit()

@@ -125,6 +125,41 @@ fn encode_byte(value: f32, srgb: bool, inverse: usize) -> u8 {
     return (v * 255.0 as f32 + 0.5 as f32) as u8
 }
 
+// Average the original RGB channels before any color-space transform.
+// Compact in place and preserve the file's component format and transfer.
+pub fn goniometric_map(img: usize) {
+    let w = mem.load_i32(img)
+    let h = mem.load_i32(img + layout.LML_IMAGE_HEIGHT)
+    let nc = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
+    let pixels = mem.load_usize(img + layout.LML_IMAGE_PIXELS)
+    if nc < 3 || w <= 0 || h <= 0 || pixels == 0 { return }
+    let fmt = mem.load_i32(img + layout.LML_IMAGE_FORMAT)
+    let srgb = mem.load_i32(img + layout.LML_IMAGE_ENCODING) == 1
+    var y: i32 = 0
+    while y < h {
+        var x: i32 = 0
+        while x < w {
+            let r = texture.channel(img, x, y, 0, 1, 0)
+            let g = texture.channel(img, x, y, 1, 1, 0)
+            let b = texture.channel(img, x, y, 2, 1, 0)
+            let mean = ((r + g) + b) / 3.0
+            let i = y as usize * w as usize + x as usize
+            if fmt == 2 {
+                mem.store_f32(pixels + i * 4, mean as f32)
+            } else if fmt == 1 {
+                mem.store_i16(pixels + i * 2, ffi.lml_f32_to_half(mean as f32))
+            } else {
+                mem.store_u8(pixels + i, encode_byte(mean, srgb, 0))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let stride: usize = if fmt == 2 { 4 } else if fmt == 1 { 2 } else { 1 }
+    mem.store_usize(img + layout.PBRT_IMAGE_BYTES, w as usize * h as usize * stride)
+    mem.store_i32(img + layout.LML_IMAGE_CHANNELS, 1)
+}
+
 fn publish(image: usize, work: usize, original: usize, src_nc: i32, inverse: usize) {
     let dst: usize = mem.load_usize(image + layout.LML_IMAGE_PIXELS)
     let fmt: i32 = mem.load_i32(image + layout.LML_IMAGE_FORMAT)

@@ -778,48 +778,27 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
             }
         }
         7 => {
-            var visit_lgn_const: bool = false
-            let pos_gn: rec.Vec3f = codec.read_vec3f(f4)
-            let dir_gn: rec.Vec3f = sampling.sample_uniform_sphere(u1)
-            let img_gn: usize = mem.load_usize(f11)
-            var gmult: f64 = 0.0
-            if img_gn != 0 {
-                let wl_gn0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, dir_gn)
-                let wl_gn: rec.Vec3f = linalg_shims.vec3_normalize(wl_gn0)
-                let uv_gn: rec.Vec2f = lights.equal_area_sphere_to_square(wl_gn)
-                let wg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_WIDTH)
-                let hg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_HEIGHT)
-                let cg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_CHANNELS)
-                let wgb: bool = wg <= 0
-                if wgb || (hg <= 0) {
-                    visit_lgn_const = true
-                } else {
-                    let xg0: f64 = uv_gn.x * wg as f64
-                    let yg0: f64 = uv_gn.y * hg as f64
-                    let xgf: f64 = ffi.floor_f64(xg0)
-                    let ygf: f64 = ffi.floor_f64(yg0)
-                    let wgm1: i32 = wg - 1
-                    let hgm1: i32 = hg - 1
-                    let ixg: i32 = bdpt_safe_fptosi_clamped(xgf, wgm1)
-                    let iyg: i32 = bdpt_safe_fptosi_clamped(ygf, hgm1)
-                    let gv0: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 0, 3)
-                    if cg >= 3 {
-                        let gv1: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 1, 3)
-                        let gv2: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 2, 3)
-                        let gv_avg: f64 = ((gv0 + gv1) + gv2) * 0.3333333333333333
-                        let gv_r: f64 = if gv_avg > 0.0 { gv_avg } else { 0.0 }
-                        gmult = gv_r
-                    } else {
-                        let gv_g: f64 = if gv0 > 0.0 { gv0 } else { 0.0 }
-                        gmult = gv_g
-                    }
-                }
+            let dist = mem.load_usize(f12)
+            var wl = rec.zero_vec3f()
+            var density: f64 = 0.0
+            if dist == 0 {
+                wl = sampling.sample_uniform_sphere(u1)
+                density = 0.07957747154594767
             } else {
-                visit_lgn_const = true
+                let uv = lights.pc2d_sample(dist, u1, map_pdf)
+                let weight = mem.load_f64(map_pdf)
+                if !(weight > 0.0) {
+                    mem.store_i32(out_s + layout.LIGHT_LE_SAMPLE_VALID, 0)
+                    return 0
+                }
+                wl = env_map.equal_area_square_to_sphere(uv)
+                density = weight / 12.566370614359172
             }
-            if visit_lgn_const {
-                gmult = 1.0
-            }
+            let far = mem.f64_from_bits(0x7ff0000000000000)
+            linalg_shims.mat4_apply_ray_tmax(f1, rec.zero_vec3f(), wl, far, pt_a, pn_a, map_pdf)
+            let pos_gn = codec.read_vec3f(pt_a)
+            let dir_gn = codec.read_vec3f(pn_a)
+            let gmult = lights.gonio_value(mem.load_usize(f11), wl)
             let spec_gn: rec.F64x4 = lights.light_eval_illum4(light, rgb, lams)
             let base_gn = vec.fmul_f64x4(splat4(scale), spec_gn)
             let L_gn = vec.fmul_f64x4(base_gn, splat4(gmult))
@@ -828,7 +807,7 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
             out_d = dir_gn
             out_n = rec.zero_vec3f()
             out_pp = 1.0
-            out_pd = 0.07957747154594767
+            out_pd = density
             out_hn = 0
             out_uv = rec.zero_vec2f()
             visit_store_out = true
@@ -904,8 +883,15 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
             return
         }
         7 => {
+            let dist = mem.load_usize(f12)
+            var density: f64 = 0.07957747154594767
+            if dist != 0 {
+                let local = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
+                let uv = lights.equal_area_sphere_to_square(linalg_shims.vec3_normalize(local))
+                density = lights.pc2d_pdf(dist, uv) / 12.566370614359172
+            }
             mem.store_f64(out_pdf_pos, 0.0)
-            mem.store_f64(out_pdf_dir, 0.07957747154594767)
+            mem.store_f64(out_pdf_dir, density)
             return
         }
         1 => {

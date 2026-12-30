@@ -227,6 +227,7 @@ declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) nounwind memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
+declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare void @pbrt_xform_identity(ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_scale(float, float, float, ptr)
@@ -258,6 +259,7 @@ declare i64 @pbrt_number_bits(ptr, i64, i1, i1)
 declare i32 @pbrt_image_read_rgb(ptr, ptr, i32)
 declare float @pbrt_image_get_channel(ptr noalias captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare i32 @pbrt_image_has_nonfinite(ptr readonly captures(none)) nounwind memory(read)
+declare void @pbrt_goniometric_map(ptr)
 declare void @pbrt_image_convert_to_srgb(ptr)
 declare void @pbrt_colorspace_init_builtins()
 declare ptr @pbrt_colorspace_srgb() nounwind memory(none)
@@ -7618,6 +7620,7 @@ entry:
 define internal i1 @handle_light(ptr %ctx, ptr %ltype, ptr %pl) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 16
+  %swap_gn = alloca %struct.Transform, align 16
   %lt = alloca %struct.PbrtLight, align 16
   %arr_cnt = alloca i32, align 4
   %sc = load ptr, ptr %ctx, align 8
@@ -7884,6 +7887,17 @@ chk_gonio:
   br i1 %bgn, label %do_gonio, label %chk_inf
 
 do_gonio:
+  ; Put the map's Y/Z swap in both transforms for SampleLi, SampleLe and PDF_Le.
+  call void @pbrt_xform_identity(ptr %swap_gn)
+  %gn_0_1 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 0, i32 0, i64 1
+  store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %gn_0_1, align 16
+  %gn_0_2 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 0, i32 0, i64 2
+  store <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, ptr %gn_0_2, align 16
+  %gn_1_1 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 1, i32 0, i64 1
+  store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %gn_1_1, align 16
+  %gn_1_2 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 1, i32 0, i64 2
+  store <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, ptr %gn_1_2, align 16
+  call void @pbrt_xform_mul(ptr %ctm, ptr %swap_gn, ptr %f1)
   store i32 7, ptr %f0, align 4
   %pos_gn = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %zero)
   store %struct.Vec3f %pos_gn, ptr %f4, align 4
@@ -7916,7 +7930,7 @@ gn_read:
   %ok_gn = icmp ne i32 %gnok, 0
   br i1 %ok_gn, label %gn_keep, label %gn_free_img
 gn_keep:
-  call void @pbrt_image_convert_to_srgb(ptr %img_gn)
+  call void @pbrt_goniometric_map(ptr %img_gn)
   %iid_gn = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_gn)
   store ptr %img_gn, ptr %f11, align 8
   br label %gn_add
@@ -7937,11 +7951,8 @@ gn_pw_const:
 gn_pw_img:
   %gn_wp = getelementptr %struct.PbrtImage, ptr %gn_im, i64 0, i32 0
   %gn_hp = getelementptr %struct.PbrtImage, ptr %gn_im, i64 0, i32 1
-  %gn_cp2 = getelementptr %struct.PbrtImage, ptr %gn_im, i64 0, i32 2
   %gn_w = load i32, ptr %gn_wp, align 4
   %gn_h = load i32, ptr %gn_hp, align 4
-  %gn_nc = load i32, ptr %gn_cp2, align 4
-  %gn_is3 = icmp sge i32 %gn_nc, 3
   %gn_wf = sitofp i32 %gn_w to float
   %gn_hf = sitofp i32 %gn_h to float
   br label %gn_py
@@ -7956,17 +7967,9 @@ gn_px:
   %gnx_d = icmp sge i32 %gnx, %gn_w
   br i1 %gnx_d, label %gn_py_n, label %gn_px_b
 gn_px_b:
-  %gn_c0 = call float @pbrt_image_get_channel(ptr %gn_im, i32 %gnx, i32 %gny, i32 0, i32 1)
-  br i1 %gn_is3, label %gn_rgb, label %gn_px_n
-gn_rgb:
-  %gn_c1 = call float @pbrt_image_get_channel(ptr %gn_im, i32 %gnx, i32 %gny, i32 1, i32 1)
-  %gn_c2 = call float @pbrt_image_get_channel(ptr %gn_im, i32 %gnx, i32 %gny, i32 2, i32 1)
-  %gn_rg = fadd float %gn_c0, %gn_c1
-  %gn_rgb_s = fadd float %gn_rg, %gn_c2
-  %gn_lum3 = fmul float %gn_rgb_s, f0x3EAAAAAB
+  %gn_yv = call float @pbrt_image_get_channel(ptr %gn_im, i32 %gnx, i32 %gny, i32 0, i32 1)
   br label %gn_px_n
 gn_px_n:
-  %gn_yv = phi float [ %gn_c0, %gn_px_b ], [ %gn_lum3, %gn_rgb ]
   %gn_sx1 = fadd float %gn_sx, %gn_yv
   %gnx1 = add i32 %gnx, 1
   br label %gn_px

@@ -757,6 +757,17 @@ pub fn path_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.
     return r
 }
 
+pub fn gonio_value(img: usize, wl: rec.Vec3f) -> f64 {
+    if img == 0 { return 1.0 }
+    let w = mem.load_i32(img)
+    let h = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
+    if w <= 0 || h <= 0 { return 1.0 }
+    let uv = equal_area_sphere_to_square(wl)
+    let x = safe_fptosi_clamped(uv.x * w as f64, w - 1)
+    let y = safe_fptosi_clamped(uv.y * h as f64, h - 1)
+    return image_io.image_get_channel(img, x, y, 0, 1)
+}
+
 pub fn light_sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u: rec.Vec2f, u_tri: f64, lams: rec.F64x4, allow_inc: i32) -> rec.LightLiSample {
     let r: rec.LightLiSample = sample_li(light, meshes, ref_p, ref_n, u, u_tri, lams, allow_inc, false, 0, 0)
     return r
@@ -1026,49 +1037,10 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             if d2_gn <= 0.0 {
                 return rec.zero_light_li_sample()
             }
-            var visit_sgn_const: bool = false
-            let wi_gn: rec.Vec3f = linalg_shims.vec3_normalize(dv_gn)
-            let img_gn: usize = mem.load_usize(f11)
-            var gmult: f64 = 0.0
-            if img_gn != 0 {
-                let nwi_gn: rec.Vec3f = linalg_shims.vec3_neg(wi_gn)
-                let wl_gn0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nwi_gn)
-                let wl_gn1: rec.Vec3f = linalg_shims.vec3_normalize(wl_gn0)
-                let wl_gn: rec.Vec3f = linalg_shims.vec3_make(wl_gn1.x, wl_gn1.z, wl_gn1.y)
-                let uv_gn: rec.Vec2f = equal_area_sphere_to_square(wl_gn)
-                let wg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_WIDTH)
-                let hg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_HEIGHT)
-                let wgb: bool = wg <= 0
-                if wgb || (hg <= 0) {
-                    visit_sgn_const = true
-                } else {
-                    let xg0: f64 = uv_gn.x * wg as f64
-                    let yg0: f64 = uv_gn.y * hg as f64
-                    let xgf: f64 = ffi.floor_f64(xg0)
-                    let ygf: f64 = ffi.floor_f64(yg0)
-                    let wgm1: i32 = wg - 1
-                    let hgm1: i32 = hg - 1
-                    let ixg: i32 = safe_fptosi_clamped(xgf, wgm1)
-                    let iyg: i32 = safe_fptosi_clamped(ygf, hgm1)
-                    let cg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_CHANNELS)
-                    let gv0: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 0, 3)
-                    if cg >= 3 {
-                        let gv1: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 1, 3)
-                        let gv2: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 2, 3)
-                        let gv_avg: f64 = ((gv0 + gv1) + gv2) * 0.3333333333333333
-                        let gv_r: f64 = ffi.maxnum_f64(gv_avg, 0.0)
-                        gmult = gv_r
-                    } else {
-                        let gv_g: f64 = ffi.maxnum_f64(gv0, 0.0)
-                        gmult = gv_g
-                    }
-                }
-            } else {
-                visit_sgn_const = true
-            }
-            if visit_sgn_const {
-                gmult = 1.0
-            }
+            let wi_gn = linalg_shims.vec3_normalize(dv_gn)
+            let nwi = linalg_shims.vec3_neg(wi_gn)
+            let wl = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nwi)
+            let gmult = gonio_value(mem.load_usize(f11), wl)
             let spec_gn: rec.F64x4 = light_eval_illum4(light, rgb, lams)
             let base = vec.fmul_f64x4(splat4(scale), spec_gn)
             let intensity = vec.fmul_f64x4(base, splat4(gmult))

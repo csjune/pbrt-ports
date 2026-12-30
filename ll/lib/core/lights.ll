@@ -1454,6 +1454,94 @@ rescale:
   ret float %radius
 }
 
+; Construct the sampling distribution once. The texture remains available
+; for radiance queries and the usual light destructor owns the distribution.
+define internal ptr @gonio_distribution(ptr %img) nounwind {
+entry:
+  %empty = icmp eq ptr %img, null
+  br i1 %empty, label %none, label %size
+size:
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %pw = icmp sgt i32 %w, 0
+  %ph = icmp sgt i32 %h, 0
+  %valid = and i1 %pw, %ph
+  %w64 = zext i32 %w to i64
+  %h64 = zext i32 %h to i64
+  %count = mul i64 %w64, %h64
+  %fits = icmp ule i64 %count, 268435456
+  %ok = and i1 %valid, %fits
+  br i1 %ok, label %allocate, label %none
+allocate:
+  %bytes = mul i64 %count, ptrtoint (ptr getelementptr (float, ptr null, i32 1) to i64)
+  %data = call ptr @lml_alloc(i64 %bytes)
+  %oom = icmp eq ptr %data, null
+  br i1 %oom, label %none, label %row
+row:
+  %y = phi i32 [ 0, %allocate ], [ %yn, %advance ]
+  %yy = zext i32 %y to i64
+  %base = mul i64 %yy, %w64
+  br label %pixel
+pixel:
+  %x = phi i32 [ 0, %row ], [ %xn, %pixel ]
+  %xx = zext i32 %x to i64
+  %idx = add i64 %base, %xx
+  %dest = getelementptr float, ptr %data, i64 %idx
+  %value = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  store float %value, ptr %dest, align 4
+  %xn = add i32 %x, 1
+  %more = icmp ult i32 %xn, %w
+  br i1 %more, label %pixel, label %advance
+advance:
+  %yn = add i32 %y, 1
+  %rows = icmp ult i32 %yn, %h
+  br i1 %rows, label %row, label %build
+build:
+  %pc2 = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.PiecewiseConstant2D, ptr null, i32 1) to i64))
+  %built = call i32 @pbrt_pc2d_init(ptr %pc2, ptr %data, i32 %w, i32 %h)
+  call void @lml_free(ptr %data)
+  %ready = icmp ne i32 %built, 0
+  br i1 %ready, label %done, label %release
+release:
+  call void @lml_free(ptr %pc2)
+  br label %none
+none:
+  ret ptr null
+done:
+  ret ptr %pc2
+}
+
+define dso_local float @pbrt_gonio_value(ptr %img, %struct.Vec3f %wl) nounwind memory(read) {
+entry:
+  %nullimg = icmp eq ptr %img, null
+  br i1 %nullimg, label %unit, label %size
+size:
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %w = load i32, ptr %img, align 4
+  %h = load i32, ptr %hp, align 4
+  %pw = icmp sgt i32 %w, 0
+  %ph = icmp sgt i32 %h, 0
+  %valid = and i1 %pw, %ph
+  br i1 %valid, label %sample, label %unit
+sample:
+  %uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl)
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %wf = sitofp i32 %w to float
+  %hf = sitofp i32 %h to float
+  %xf = fmul float %u, %wf
+  %yf = fmul float %v, %hf
+  %xm = sub i32 %w, 1
+  %ym = sub i32 %h, 1
+  %x = call i32 @safe_fptosi_clamped(float %xf, i32 %xm)
+  %y = call i32 @safe_fptosi_clamped(float %yf, i32 %ym)
+  %result = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  ret float %result
+unit:
+  ret float 1.0
+}
+
 define dso_local void @pbrt_light_preprocess(ptr noalias captures(none) %light, ptr captures(none) %meshes, %struct.Bounds3f %world_bounds) nounwind {
 entry:
   %ep_ctx = alloca %struct.EnvPrepCtx, align 8
@@ -1562,6 +1650,12 @@ k_proj:
   ret void
 
 k_gonio:
+  %old_gn = load ptr, ptr %f12, align 8
+  call void @pbrt_pc2d_free(ptr %old_gn)
+  call void @lml_free(ptr %old_gn)
+  %img_gn = load ptr, ptr %f11, align 8
+  %dist_gn = call ptr @gonio_distribution(ptr %img_gn)
+  store ptr %dist_gn, ptr %f12, align 8
   %pw_gn = fmul float %lum, f0x41490FDB
   store float %pw_gn, ptr %f15, align 4
   ret void
@@ -2627,60 +2721,10 @@ s_gonio:
 sgn_ok:
   %wi_gn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_gn)
   %img_gn = load ptr, ptr %f11, align 8
-  %has_ign = icmp ne ptr %img_gn, null
-  br i1 %has_ign, label %sgn_lu, label %sgn_const
-sgn_lu:
   %nwi_gn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_gn)
   %mi_gn = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %wl_gn0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_gn, %struct.Vec3f %nwi_gn)
-  %wl_gn1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_gn0)
-  ; pbrt-v4 GoniometricLight::Create multiplies renderFromLight by swapYZ (1,0,0; 0,0,1; 0,1,0)
-  %gnx = extractvalue %struct.Vec3f %wl_gn1, 0
-  %gny = extractvalue %struct.Vec3f %wl_gn1, 1
-  %gnz = extractvalue %struct.Vec3f %wl_gn1, 2
-  %wl_gn = call %struct.Vec3f @pbrt_vec3_make(float %gnx, float %gnz, float %gny)
-  %uv_gn = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_gn)
-  %wgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 0
-  %hgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 1
-  %wg = load i32, ptr %wgp, align 4
-  %hg = load i32, ptr %hgp, align 4
-  %wgb = icmp sle i32 %wg, 0
-  %hgb = icmp sle i32 %hg, 0
-  %whgb = or i1 %wgb, %hgb
-  br i1 %whgb, label %sgn_const, label %sgn_lu_ok
-sgn_lu_ok:
-  %ug = extractvalue %struct.Vec2f %uv_gn, 0
-  %vg = extractvalue %struct.Vec2f %uv_gn, 1
-  %wgf = sitofp i32 %wg to float
-  %hgf = sitofp i32 %hg to float
-  %xg0 = fmul float %ug, %wgf
-  %yg0 = fmul float %vg, %hgf
-  %xgf = call float @llvm.floor.f32(float %xg0)
-  %ygf = call float @llvm.floor.f32(float %yg0)
-  %wgm1 = sub i32 %wg, 1
-  %hgm1 = sub i32 %hg, 1
-  %ixg = call i32 @safe_fptosi_clamped(float %xgf, i32 %wgm1)
-  %iyg = call i32 @safe_fptosi_clamped(float %ygf, i32 %hgm1)
-  %cgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 2
-  %cg = load i32, ptr %cgp, align 4
-  %gv0 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
-  %gn_rgb = icmp sge i32 %cg, 3
-  br i1 %gn_rgb, label %sgn_rgb, label %sgn_gray
-sgn_rgb:
-  %gv1 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
-  %gv2 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
-  %gvs0 = fadd float %gv0, %gv1
-  %gvs1 = fadd float %gvs0, %gv2
-  %gv_avg = fmul float %gvs1, f0x3EAAAAAB ; / 3.0 matching pbrt-v4 RGB Average()
-  %gv_r = call float @llvm.maxnum.f32(float %gv_avg, float 0.0)
-  br label %sgn_emit
-sgn_gray:
-  %gv_g = call float @llvm.maxnum.f32(float %gv0, float 0.0)
-  br label %sgn_emit
-sgn_const:
-  br label %sgn_emit
-sgn_emit:
-  %gmult = phi float [ %gv_r, %sgn_rgb ], [ %gv_g, %sgn_gray ], [ 1.0, %sgn_const ]
+  %wl_gn = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_gn, %struct.Vec3f %nwi_gn)
+  %gmult = call float @pbrt_gonio_value(ptr %img_gn, %struct.Vec3f %wl_gn)
   %spec_gn = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %vsc_gn = call <4 x float> @splat4(float %scale)
   %vg_gn = call <4 x float> @splat4(float %gmult)

@@ -738,6 +738,39 @@ fn test_sw_normalization() {
     c_end()
 }
 
+fn check_mapped_emission(light: usize, dir_x: f64, radiance: f64, pdf: f64, reverse: f64) {
+    let le = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let pp = mem.stack(8, 8)
+    let pd = mem.stack(8, 8)
+    let lams = rec.F64x4 { x: 460.0, y: 550.0, z: 625.0, w: 730.0 }
+    let u = rec.Vec2f { x: 0.73828125, y: 0.18359375 }
+    let sampled = bdpt.light_sample_le(light, 0, u, rec.zero_vec2f(), 0.0, lams, le)
+    c_check(sampled != 0)
+    if sampled != 0 {
+        let sample = codec.read_light_le_sample(le)
+        bdpt.light_pdf_le(light, sample.point, rec.zero_vec3f(), sample.direction, 0, pp, pd, rec.zero_vec2f())
+        c_check(sample.direction.x == dir_x)
+        c_check(sample.radiance.x == radiance)
+        c_check(sample.direction_pdf == pdf)
+        c_check(mem.load_f64(pd) == reverse)
+    }
+}
+
+fn test_mapped_emitters() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    c_begin(mem.literal("core/mapped_emitters"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/mapped-beams.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 4
+    c_check(ready)
+    if ready {
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        check_mapped_emission(light, mem.f64_from_bits(0xbf951a378f8b3ce0), mem.f64_from_bits(0x3fc0b3ea21a6f56c), mem.f64_from_bits(0x3fb464d2eb8a53b7), mem.f64_from_bits(0x3fb464d2eb8a53b7))
+        check_mapped_emission(light + layout.PBRT_LIGHT_SIZE, mem.f64_from_bits(0x3fb5322abf1a1900), mem.f64_from_bits(0x3f989e7fd7e5a0b7), mem.f64_from_bits(0x3fb8008dc9afc64d), mem.f64_from_bits(0x3fb8008dc9afc64d))
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 // The CPU samples the bright core and the smooth penumbra separately.
 // Direction PDF evaluation transforms the emitted ray back to light space.
 fn test_spot_oblique() {
@@ -1431,6 +1464,7 @@ fn test_spectral_light_bounds() {
         let rounds: bool = core_near(g, 0.5, 1e-5)
         c_check(rounds)
         light_setup.light_sampler_free(ls)
+        lights.light_free(l1)
         ffi.lml_img_free(img)
     }
     c_end()
@@ -4224,6 +4258,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_mapped_emitters()
     test_spot_oblique()
     test_disk_interval()
     test_bssrdf_oblique_exit()

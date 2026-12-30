@@ -13,6 +13,7 @@
  *   4. Participating media + transparent "interface" + infinite light + dispersive glass + regularize:
  *      0 NaNs/Infs, positive finite radiance across BDPT and MLT.
  */
+#include "integrators/bdpt_internal.h"
 #include "integrators/integrator.h"
 #include "scene/scene.h"
 #include "sys/io_fmt.h"
@@ -129,6 +130,121 @@ static const char CORNELL_BOX_PBRT[] =
     "    \"point3 P\" [ -0.35 1.98 -0.35  0.35 1.98 -0.35  0.35 1.98 0.35  -0.35 1.98 0.35 ]\n"
     "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
     "AttributeEnd\n";
+
+/* Compare the ratios against independently normalized path densities. The path
+ * is E-X-C or E-X-Y-C, where X receives light from the environment. */
+static void check_portal_mis(PbrtLight *lights, i32 count, Vec3f wi, bool two, bool transmit) {
+    i32 indices[] = {0, 1};
+    PbrtScene scene = {.lights = lights, .n_lights = count,
+                       .infinite_lights = indices, .n_infinite_lights = count};
+    PbrtLightSampler sampler;
+    pbrt_light_sampler_init(&sampler, transmit ? PBRT_LSAMPLER_POWER : PBRT_LSAMPLER_UNIFORM,
+                            lights, count);
+    Vec3f z = vec3(0, 0, 1), wo = transmit ? v3_neg(z) : z;
+    Vec3f err = transmit ? vec3(0, 0, .5f) : vec3(0, 0, 0);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(vec3(0, 0, 0), err, z, z, 0);
+    pbrt_light_ctx_offset(&ctx, z);
+    Float d = 0, e = 0;
+    for (i32 i = 0; i < count; ++i) {
+        Float pmf = pbrt_light_sampler_pmf_no_ctx(&sampler, i);
+        d += pbrt_light_pdf_li(&lights[i], ctx, wi, false) * pmf;
+        e += pbrt_light_infinite_origin_pdf(&lights[i], ctx.p, wi) * pmf;
+    }
+    Float b = wi.z * PBRT_INV_PI, h = wi.z / (PBRT_PI * (lights[0].scene_radius * lights[0].scene_radius));
+    Float yy = two ? PBRT_INV_PI : 1, k = two ? .25f : 1;
+    Float p[] = {b * yy, d * yy, e * h, two ? e * h * PBRT_INV_PI / k : 0};
+    Float total = p[0] + p[1] + p[2] + p[3];
+    PbrtBDPTVertex camera = {.kind = BDPT_VERTEX_CAMERA, .p = v3_scale(wo, two ? .5f : 1)};
+    PbrtBDPTVertex x = {.kind = BDPT_VERTEX_SURFACE, .ng = z, .ns = z, .p_err = err,
+                        .wo = wo, .pdf_fwd = yy, .pdf_rev = yy};
+    PbrtBxDF lambert = pbrt_bxdf_diffuse(spec_splat(1));
+    x.bsdf = pbrt_bsdf_init(frame_identity(), transmit
+        ? pbrt_bxdf_diffuse_trans(spec_zero(), spec_splat(1), 1) : lambert);
+    PbrtBDPTVertex y = {.kind = BDPT_VERTEX_SURFACE, .p = wo, .ng = v3_neg(wo),
+                        .ns = v3_neg(wo), .pdf_fwd = 1, .pdf_rev = PBRT_INV_PI};
+    y.bsdf = pbrt_bsdf_init(frame_from_xz(vec3(1, 0, 0), y.ns), lambert);
+    PbrtBDPTVertex env = {.kind = BDPT_VERTEX_LIGHT, .is_infinite_light = true,
+                          .p = wi, .light_idx = count - 1, .pdf_fwd = e, .pdf_rev = b};
+    PbrtBDPTVertex cam[] = {camera, two ? y : x, x, env};
+    i32 n = two ? 4 : 3;
+    cam[n - 1] = env;
+    cam[n - 1].light_idx = -1;
+    cam[n - 1].ng = v3_neg(wi);
+    cam[n - 1].pdf_fwd = b;
+    PbrtBDPTVertex light[] = {env, x, y};
+    light[1].pdf_fwd = h;
+    light[1].wo = wi;
+    light[2].pdf_fwd = PBRT_INV_PI;
+    PbrtBDPTDirectSample direct = {ctx, wi, pbrt_light_pdf_li(&lights[count - 1], ctx, wi, false)};
+    for (i32 s = 0; s < n; ++s) {
+        PbrtBDPTVertex sampled = s == 1 ? env : camera;
+        Float actual = pbrt_bdpt_mis_weight(&scene, &sampler, light, cam, &sampled, &direct,
+                                          two ? .25f : 1, s, n - s, k);
+        // Products of path densities and the ratio recurrence round separately.
+        EXPECT_NEAR_F64(actual, p[s] / total, pbrt_gamma(16) * (p[s] / total));
+    }
+    if (count == 2) {
+        // A distinguishable sample PDF catches accidental reevaluation of
+        // the selected sky. The other light must still evaluate its window.
+        direct.pdf *= 2;
+        Float extra = direct.pdf / 2 * pbrt_light_sampler_pmf_no_ctx(&sampler, count - 1) * yy;
+        Float expected = (p[1] + extra) / (total + extra);
+        Float actual = pbrt_bdpt_mis_weight(&scene, &sampler, light, cam, &env, &direct,
+                                          0, 1, n - 1, k);
+        EXPECT_NEAR_F64(actual, expected, pbrt_gamma(16) * expected);
+    }
+    if (!two && count == 2) {
+        // Adding a portal to the list must leave delta and finite endpoints unchanged.
+        PbrtLight controls[2] = {lights[0]};
+        scene.lights = controls;
+        PbrtLightShape tri = pbrt_lshape_triangle(vec3(-1, -1, 1), vec3(0, 1, 1), vec3(1, -1, 1),
+                                                 nullptr, nullptr, 0, false);
+        direct.wi = z;
+        for (i32 i = 0; i < 2; ++i) {
+            if (i == 0)
+                pbrt_light_init_distant(&controls[1], xf_identity(), pbrt_spec_param_const(1), 1);
+            else
+                pbrt_light_init_diffuse_area(&controls[1], xf_identity(), tri, pbrt_spec_param_const(1),
+                                             nullptr, false, nullptr, 1, false, -1, false, -1);
+            PbrtBDPTVertex endpoint = {.kind = BDPT_VERTEX_LIGHT, .is_infinite_light = i == 0,
+                                       .p = z, .light_idx = 1, .pdf_fwd = 1};
+            if (i == 1) endpoint.ng = endpoint.ns = v3_neg(z);
+            scene.n_infinite_lights = 0;
+            Float baseline = pbrt_bdpt_mis_weight(&scene, &sampler, light, cam, &endpoint,
+                                                  &direct, 0, 1, 2, 1);
+            scene.n_infinite_lights = 1;
+            Float actual = pbrt_bdpt_mis_weight(&scene, &sampler, light, cam, &endpoint,
+                                                &direct, 0, 1, 2, 1);
+            EXPECT_TRUE(actual == baseline && baseline > 0 && baseline < 1);
+            pbrt_light_destroy(&controls[1]);
+        }
+    }
+    pbrt_light_sampler_destroy(&sampler);
+}
+
+static void test_portal_mis(void) {
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    Vec3f corners[] = {{-2, -2, 2}, {-2, 2, 2}, {2, 2, 2}, {2, -2, 2}};
+    PbrtLight lights[2];
+    bool ready = pbrt_light_init_portal_infinite(&lights[0], xf_identity(), &image,
+                                                pbrt_colorspace_get(PBRT_CS_SRGB), 1, corners);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    pbrt_light_init_uniform_infinite(&lights[1], xf_identity(), pbrt_spec_param_const(1), 1);
+    for (i32 i = 0; i < 2; ++i)
+        pbrt_light_preprocess(&lights[i], (Bounds3f){vec3(-1, -1, 0), vec3(1, 1, 0)});
+    Vec3f axis = vec3(0, 0, 1), outside = v3_norm(vec3(2, 0, 1));
+    check_portal_mis(lights + 1, 1, axis, false, false);
+    check_portal_mis(lights, 1, axis, false, false);
+    check_portal_mis(lights, 1, outside, false, false);
+    check_portal_mis(lights, 1, axis, true, false);
+    check_portal_mis(lights, 2, outside, false, false);
+    check_portal_mis(lights, 2, axis, true, true);
+    pbrt_light_destroy(&lights[1]);
+    pbrt_light_destroy(&lights[0]);
+}
 
 static void test_mlt_bootstrap_sum(void) {
     const Float dark[] = {0, -0.0f, 0};
@@ -595,6 +711,7 @@ static void test_media_interface_infinite_dispersive(void) {
 
 int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
+    TEST_RUN(portal_mis);
     TEST_RUN(mlt_bootstrap_sum);
     TEST_RUN(mlt_raster_and_budget);
     if (argc < 2 || !c_streq(argv[1], "--unit")) {

@@ -500,7 +500,7 @@ fn vertexLe(
     return spec.specZero();
 }
 
-/// Sum of uncompensated directional densities over all infinite lights (allow_incomplete_pdf=false).
+/// Directional density of the emitted light subpath, including light selection.
 fn infiniteLightDensity(
     scene: *const sc.Scene,
     power_ls: *const lights.LightSampler,
@@ -957,12 +957,59 @@ fn bdptG(
     return tr * spec.specSplat(g);
 }
 
+fn bdptLightContext(v: *const BdptVertex, wo_camera: Vec3) lights.LightSampleContext {
+    if (!vertexIsOnSurface(v)) return lights.LightSampleContext.point(v.p, v.time);
+    var ctx = lights.LightSampleContext.surface(v.p, v.p_err, v.ng, v.ns, v.time);
+    if (v.kind == .surface) {
+        const flags = v.bsdf.flags();
+        if (flags.isReflective() and !flags.isTransmissive()) {
+            ctx.offset(wo_camera);
+        } else if (flags.isTransmissive() and !flags.isReflective()) {
+            ctx.offset(wo_camera.neg());
+        }
+    }
+    return ctx;
+}
+
+fn hasPortal(scene: *const sc.Scene) bool {
+    for (scene.infinite_lights) |id| {
+        if (id >= 0 and @as(usize, @intCast(id)) < scene.lights.len and
+            scene.lights[@intCast(id)].kind() == .portal_image_infinite) return true;
+    }
+    return false;
+}
+
+// Preserve the direction and PDF returned by SampleLi for s == 1.
+const DirectSample = struct {
+    ctx: lights.LightSampleContext,
+    wi: Vec3,
+    pdf: Float,
+};
+
+fn directDensity(
+    scene: *const sc.Scene,
+    power_ls: *const lights.LightSampler,
+    ctx: lights.LightSampleContext,
+    wi: Vec3,
+    selected: i32,
+    sampled_pdf: Float,
+) Float {
+    var d: Float = 0;
+    for (scene.infinite_lights) |id| {
+        if (id < 0 or @as(usize, @intCast(id)) >= scene.lights.len) continue;
+        const pdf = if (id == selected) sampled_pdf else scene.lights[@intCast(id)].pdfLi(ctx, wi, false);
+        d += pdf * power_ls.pmfNoCtx(id);
+    }
+    return d;
+}
+
 fn misWeight(
     scene: *const sc.Scene,
     power_ls: *const lights.LightSampler,
     light_verts: []BdptVertex,
     cam_verts: []BdptVertex,
     sampled: *BdptVertex,
+    direct: ?DirectSample,
     camera_pdf_dir: Float,
     s: i32,
     t: i32,
@@ -1025,6 +1072,25 @@ fn misWeight(
         qm.pdf_rev = vertexPdf(scene, qs.?, pt, qm);
     }
 
+    // The ratios telescope through the emission density E. Only the s'=1
+    // strategy samples the receiver's visible portal window with density D.
+    const origin = if (s == 0) pt.? else if (s == 1) sampled else &light_verts[0];
+    var direct_possible = true;
+    var direct_factor: Float = 1;
+    if (origin.is_infinite_light and !vertexIsDeltaLight(scene, origin) and hasPortal(scene)) {
+        const e = remap0(if (s == 0) origin.pdf_rev else origin.pdf_fwd);
+        const d = if (s == 1)
+            directDensity(scene, power_ls, direct.?.ctx, direct.?.wi, origin.light_idx, direct.?.pdf)
+        else blk: {
+            const receiver = if (s == 0) pt_minus.? else &light_verts[1];
+            const wi = if (s == 0) origin.ng.neg() else receiver.wo;
+            const wo = if (s == 0) receiver.wo else (if (s == 2) pt.?.p else light_verts[2].p).sub(receiver.p);
+            break :blk directDensity(scene, power_ls, bdptLightContext(receiver, wo), wi, -1, 0);
+        };
+        direct_possible = d > 0;
+        if (direct_possible) direct_factor = if (s == 1) e / d else d / e;
+    }
+
     var sum_ri: Float = 0.0;
 
     // Hypothetical strategies along the camera subpath (t >= 2 only)
@@ -1036,7 +1102,11 @@ fn misWeight(
         // mmp/pbrt-v4#347: crop-window scaling for hypothetical t' == 1 strategy
         if (ci == 1) ri /= crop_splat_scale;
         if (!cam_verts[cidx].delta and !cam_verts[cidx - 1].delta) {
-            sum_ri += ri;
+            if (s == 0 and ci == t - 1) {
+                if (direct_possible) sum_ri += ri * direct_factor;
+            } else {
+                sum_ri += ri;
+            }
         }
     }
 
@@ -1052,7 +1122,11 @@ fn misWeight(
         else
             vertexIsDeltaLight(scene, lv);
         if (!lv.delta and !delta_light_v) {
-            sum_ri += ri;
+            if (li == 1) {
+                if (direct_possible) sum_ri += ri * direct_factor;
+            } else {
+                sum_ri += ri;
+            }
         }
     }
 
@@ -1069,6 +1143,10 @@ fn misWeight(
     if (qs) |q| q.delta = saved_qs_delta;
     if (pt) |p| p.delta = saved_pt_delta;
 
+    if (s == 1) {
+        if (!direct_possible) return 0;
+        sum_ri *= direct_factor;
+    }
     const w = 1.0 / (1.0 + sum_ri);
     return if (math.cfIsfinite(w) and w >= 0.0) w else 0.0;
 }
@@ -1100,6 +1178,7 @@ fn connectBdpt(
     }
 
     var L = spec.specZero();
+    var direct: ?DirectSample = null;
     var sampled = BdptVertex{};
     var camera_pdf_dir: Float = 0;
 
@@ -1144,20 +1223,7 @@ fn connectBdpt(
         if (vertexIsConnectible(scene, pt) and scene.lights.len > 0) {
             if (power_ls.sampleNoCtx(samp.get1D())) |sl| {
                 if (sl.light_idx >= 0 and @as(usize, @intCast(sl.light_idx)) < scene.lights.len and sl.pmf > 0.0) {
-                    var lctx: lights.LightSampleContext = undefined;
-                    if (vertexIsOnSurface(pt)) {
-                        lctx = lights.LightSampleContext.surface(pt.p, pt.p_err, pt.ng, pt.ns, pt.time);
-                        if (pt.kind == .surface) {
-                            const flags = pt.bsdf.flags();
-                            if (flags.isReflective() and !flags.isTransmissive()) {
-                                lctx.offset(pt.wo);
-                            } else if (flags.isTransmissive() and !flags.isReflective()) {
-                                lctx.offset(pt.wo.neg());
-                            }
-                        }
-                    } else {
-                        lctx = lights.LightSampleContext.point(pt.p, pt.time);
-                    }
+                    const lctx = bdptLightContext(pt, pt.wo);
 
                     // allow_incomplete_pdf = false for bidirectional consistency
                     const light = &scene.lights[@intCast(sl.light_idx)];
@@ -1170,6 +1236,7 @@ fn connectBdpt(
                         @ptrCast(@constCast(&scene.textures)),
                     );
                     if (ls.valid and specValidNonzero(ls.L) and ls.pdf > 0.0) {
+                        direct = .{ .ctx = lctx, .wi = ls.wi, .pdf = ls.pdf };
                         sampled = vertexCreateLightLi(
                             light,
                             sl.light_idx,
@@ -1211,7 +1278,7 @@ fn connectBdpt(
 
     if (!specValidNonzero(L)) return spec.specZero();
 
-    const mis_w = misWeight(scene, power_ls, light_verts, cam_verts, &sampled, camera_pdf_dir, s, t, crop_splat_scale);
+    const mis_w = misWeight(scene, power_ls, light_verts, cam_verts, &sampled, direct, camera_pdf_dir, s, t, crop_splat_scale);
     if (out_mis_weight) |mw| mw.* = mis_w;
     L *= spec.specSplat(mis_w);
     return if (specValidNonzero(L)) L else spec.specZero();
@@ -2452,6 +2519,140 @@ test "bdpt cornell box renders finite positive radiance with zero leaks" {
 
     const mean = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
     try std.testing.expect(mean > 0.05 and mean < 50.0);
+}
+
+// Compare the ratios against independently normalized path densities. The path
+// is E-X-C or E-X-Y-C, where X receives light from the environment.
+fn checkPortalMis(sources: []lights.Light, wi: Vec3, two: bool, transmit: bool) !void {
+    var indices = [_]i32{ 0, 1 };
+    var scene = sc.Scene{ .lights = sources, .infinite_lights = indices[0..sources.len] };
+    var sampler = try lights.LightSampler.init(std.testing.allocator, if (transmit) .power else .uniform, sources);
+    defer sampler.deinit(std.testing.allocator);
+    const z = Vec3.init(0, 0, 1);
+    const wo = if (transmit) z.neg() else z;
+    const err = if (transmit) Vec3.init(0, 0, 0.5) else Vec3.zero();
+    var ctx = lights.LightSampleContext.surface(Vec3.zero(), err, z, z, 0);
+    ctx.offset(z);
+    var d: Float = 0;
+    var e: Float = 0;
+    for (sources, 0..) |*l, i| {
+        const pmf = sampler.pmfNoCtx(@intCast(i));
+        d += l.pdfLi(ctx, wi, false) * pmf;
+        e += l.infiniteOriginPdf(ctx.p, wi) * pmf;
+    }
+    const radius = lightSceneRadius(&sources[0]);
+    const b = wi.z * types.inv_pi;
+    const h = wi.z / (types.pi * (radius * radius));
+    const yy: Float = if (two) types.inv_pi else 1;
+    const k: Float = if (two) 0.25 else 1;
+    const p = [_]Float{ b * yy, d * yy, e * h, if (two) e * h * types.inv_pi / k else 0 };
+    const total = p[0] + p[1] + p[2] + p[3];
+    const camera = BdptVertex{ .kind = .camera, .p = wo.scale(if (two) 0.5 else 1) };
+    const lambert = bxdf.BxDF.initDiffuse(spec.specSplat(1));
+    const trans = bxdf.BxDF.initDiffuseTransmission(spec.specZero(), spec.specSplat(1), 1);
+    const x = BdptVertex{
+        .kind = .surface,
+        .ng = z,
+        .ns = z,
+        .wo = wo,
+        .p_err = err,
+        .pdf_fwd = yy,
+        .pdf_rev = yy,
+        .bsdf = BSDF.init(vm.Frame.identity(), if (transmit) trans else lambert),
+    };
+    const y = BdptVertex{
+        .kind = .surface,
+        .p = wo,
+        .ng = wo.neg(),
+        .ns = wo.neg(),
+        .pdf_fwd = 1,
+        .pdf_rev = types.inv_pi,
+        .bsdf = BSDF.init(vm.frameFromShading(Vec3.init(1, 0, 0), wo.neg()), lambert),
+    };
+    var env = BdptVertex{
+        .kind = .light,
+        .is_infinite_light = true,
+        .p = wi,
+        .light_idx = @intCast(sources.len - 1),
+        .pdf_fwd = e,
+        .pdf_rev = b,
+    };
+    var cam = [_]BdptVertex{ camera, if (two) y else x, x, env };
+    const n: usize = if (two) 4 else 3;
+    cam[n - 1] = env;
+    cam[n - 1].light_idx = -1;
+    cam[n - 1].ng = wi.neg();
+    cam[n - 1].pdf_fwd = b;
+    var light = [_]BdptVertex{ env, x, y };
+    light[1].pdf_fwd = h;
+    light[1].wo = wi;
+    light[2].pdf_fwd = types.inv_pi;
+    var direct = DirectSample{ .ctx = ctx, .wi = wi, .pdf = sources[sources.len - 1].pdfLi(ctx, wi, false) };
+    for (0..n) |s| {
+        var sampled = if (s == 1) env else camera;
+        const actual = misWeight(&scene, &sampler, &light, &cam, &sampled, direct, if (two) 0.25 else 1, @intCast(s), @intCast(n - s), k);
+        // Products of path densities and the ratio recurrence round separately.
+        try std.testing.expectApproxEqAbs(p[s] / total, actual, vm.gamma(16) * (p[s] / total));
+    }
+    if (sources.len == 2) {
+        // A distinguishable sample PDF catches accidental reevaluation of
+        // the selected sky. The other light must still evaluate its window.
+        direct.pdf *= 2;
+        const extra = direct.pdf / 2 * sampler.pmfNoCtx(env.light_idx) * yy;
+        const expected = (p[1] + extra) / (total + extra);
+        const actual = misWeight(&scene, &sampler, &light, &cam, &env, direct, 0, 1, @intCast(n - 1), k);
+        try std.testing.expectApproxEqAbs(expected, actual, vm.gamma(16) * expected);
+    }
+    if (!two and sources.len == 2) {
+        // Adding a portal to the list must leave delta and finite endpoints unchanged.
+        const id = lights.Transform.identity();
+        const one = lights.SpecParam.constant(1);
+        const tri = lights.LightShape.triangle(Vec3.init(-1, -1, 1), Vec3.init(0, 1, 1), Vec3.init(1, -1, 1), null, null, 0, false);
+        var controls = [_]lights.Light{ sources[0], undefined };
+        scene.lights = &controls;
+        direct.wi = z;
+        for (0..2) |i| {
+            controls[1] = if (i == 0)
+                lights.Light.initDistant(id, one, 1)
+            else
+                try lights.Light.initDiffuseArea(std.testing.allocator, id, tri, one, null, false, null, 1, false, -1, false, -1);
+            defer controls[1].deinit(std.testing.allocator);
+            var endpoint = BdptVertex{ .kind = .light, .is_infinite_light = i == 0, .p = z, .light_idx = 1, .pdf_fwd = 1 };
+            if (i == 1) {
+                endpoint.ng = z.neg();
+                endpoint.ns = z.neg();
+            }
+            scene.infinite_lights = &.{};
+            const baseline = misWeight(&scene, &sampler, &light, &cam, &endpoint, direct, 0, 1, 2, 1);
+            scene.infinite_lights = indices[0..1];
+            const actual = misWeight(&scene, &sampler, &light, &cam, &endpoint, direct, 0, 1, 2, 1);
+            try std.testing.expect(actual == baseline and baseline > 0 and baseline < 1);
+        }
+    }
+}
+
+test "bdpt portal MIS uses the direct window only for s=1" {
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = lights.Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const corners = [4]Vec3{
+        Vec3.init(-2, -2, 2), Vec3.init(-2, 2, 2), Vec3.init(2, 2, 2), Vec3.init(2, -2, 2),
+    };
+    const alloc = std.testing.allocator;
+    const id = lights.Transform.identity();
+    var sources = [_]lights.Light{
+        try lights.Light.initPortalImageInfinite(alloc, id, &image, null, 1, corners),
+        lights.Light.initUniformInfinite(id, lights.SpecParam.constant(1), 1),
+    };
+    defer for (&sources) |*l| l.deinit(alloc);
+    for (&sources) |*l| l.preprocess(vm.Bounds3.init(Vec3.init(-1, -1, 0), Vec3.init(1, 1, 0)));
+    const axis = Vec3.init(0, 0, 1);
+    const outside = Vec3.init(2, 0, 1).norm();
+    try checkPortalMis(sources[1..], axis, false, false);
+    try checkPortalMis(sources[0..1], axis, false, false);
+    try checkPortalMis(sources[0..1], outside, false, false);
+    try checkPortalMis(sources[0..1], axis, true, false);
+    try checkPortalMis(&sources, outside, false, false);
+    try checkPortalMis(&sources, axis, true, true);
 }
 
 test "bdpt escaped endpoint ray(1) portal visibility" {

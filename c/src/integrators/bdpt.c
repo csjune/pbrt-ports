@@ -16,6 +16,7 @@
  *   - Transparent "interface" boundary traversal, participating media delta/ratio tracking,
  *     BSDF regularization, and dispersive dielectric TerminateSecondary
  */
+#include "integrators/bdpt_internal.h"
 #include "integrators/integrator.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
@@ -131,39 +132,6 @@ static Vec2f pbrt_samp_get_2d(void *ctx) {
 /* ============================================================================
  * 3. Shared BDPT Vertex Representation & Methods
  * ============================================================================ */
-
-typedef enum PbrtBDPTVertexKind : u8 {
-    BDPT_VERTEX_CAMERA  = 0,
-    BDPT_VERTEX_LIGHT   = 1,
-    BDPT_VERTEX_SURFACE = 2,
-    BDPT_VERTEX_MEDIUM  = 3
-} PbrtBDPTVertexKind;
-
-typedef struct PbrtBDPTVertex {
-    PbrtBDPTVertexKind kind;
-    bool               delta;
-    bool               is_infinite_light;
-    Float              ortho_area; /* Nonzero for a parallel camera endpoint. */
-    SampledSpectrum    beta;
-    Float                pdf_fwd;
-    Float                pdf_rev;
-    Vec3f              p;
-    Vec3f              p_err;
-    Vec3f              ng;
-    Vec3f              ns;
-    Vec3f              wo;
-    Vec2f              uv;
-    Float                time;
-    i32                medium_id;
-    i32                medium_inside;
-    i32                medium_outside;
-    PbrtBSDF           bsdf;
-    Float                phase_g;
-    i32                light_idx;      /* >= 0 for concrete PbrtLight; -1 if none / escaped env */
-    i32                area_light_id;  /* >= 0 for emissive surface; -1 otherwise */
-    i32                material_id;
-    i32                face_index;
-} PbrtBDPTVertex;
 
 PBRT_INLINE bool vertex_is_on_surface(const PbrtBDPTVertex *v) {
     return v->ng.x != PBRT_F(0.0) || v->ng.y != PBRT_F(0.0) || v->ng.z != PBRT_F(0.0);
@@ -404,7 +372,7 @@ static SampledSpectrum vertex_le(const PbrtScene *scene, const PbrtBDPTVertex *v
     return spec_zero();
 }
 
-/* Sum of uncompensated directional densities over all infinite lights (allow_incomplete_pdf=false). */
+/* Directional density of the emitted light subpath, including light selection. */
 static Float infinite_light_density(const PbrtScene *scene, const PbrtLightSampler *power_ls,
                                   Vec3f w) {
     Float pdf = PBRT_F(0.0);
@@ -798,9 +766,41 @@ static SampledSpectrum bdpt_g(const PbrtScene *scene, BDPTGenericSampler *samp,
     return tr * spec_splat(g);
 }
 
-static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *power_ls,
+static PbrtLightSampleCtx bdpt_light_context(const PbrtBDPTVertex *v, Vec3f wo_camera) {
+    if (!vertex_is_on_surface(v)) return pbrt_light_ctx_point(v->p, v->time);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(v->p, v->p_err, v->ng, v->ns, v->time);
+    if (v->kind == BDPT_VERTEX_SURFACE) {
+        u32 flags = pbrt_bsdf_flags(&v->bsdf);
+        if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags))
+            pbrt_light_ctx_offset(&ctx, wo_camera);
+        else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags))
+            pbrt_light_ctx_offset(&ctx, v3_neg(wo_camera));
+    }
+    return ctx;
+}
+
+static bool bdpt_has_portal(const PbrtScene *scene) {
+    for (i32 i = 0; i < scene->n_infinite_lights; ++i)
+        if (scene->lights[scene->infinite_lights[i]].kind == PBRT_LIGHT_PORTAL_IMAGE_INFINITE)
+            return true;
+    return false;
+}
+
+static Float bdpt_direct_density(const PbrtScene *scene, const PbrtLightSampler *power_ls,
+                                 PbrtLightSampleCtx ctx, Vec3f wi, i32 selected, Float sampled_pdf) {
+    Float d = 0;
+    for (i32 i = 0; i < scene->n_infinite_lights; ++i) {
+        i32 id = scene->infinite_lights[i];
+        Float pdf = id == selected ? sampled_pdf : pbrt_light_pdf_li(&scene->lights[id], ctx, wi, false);
+        d += pdf * pbrt_light_sampler_pmf_no_ctx(power_ls, id);
+    }
+    return d;
+}
+
+Float pbrt_bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *power_ls,
                            PbrtBDPTVertex *light_verts, PbrtBDPTVertex *cam_verts,
-                           PbrtBDPTVertex *sampled, Float camera_pdf_dir, i32 s, i32 t, Float crop_splat_scale) {
+                           PbrtBDPTVertex *sampled, const PbrtBDPTDirectSample *direct,
+                           Float camera_pdf_dir, i32 s, i32 t, Float crop_splat_scale) {
     if (s + t == 2)
         return PBRT_F(1.0);
 
@@ -845,6 +845,26 @@ static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *pow
         qs_minus->pdf_rev = vertex_pdf(scene, qs, pt, qs_minus);
     }
 
+    /* The ratios telescope through the emission density E. Only the s'=1
+       strategy samples the receiver's visible portal window with density D. */
+    const PbrtBDPTVertex *origin = s == 0 ? pt : (s == 1 ? sampled : &light_verts[0]);
+    bool direct_possible = true;
+    Float direct_factor = 1;
+    if (origin->is_infinite_light && !vertex_is_delta_light(scene, origin) && bdpt_has_portal(scene)) {
+        Float e = remap0(s == 0 ? origin->pdf_rev : origin->pdf_fwd);
+        Float d;
+        if (s == 1) {
+            d = bdpt_direct_density(scene, power_ls, direct->ctx, direct->wi, origin->light_idx, direct->pdf);
+        } else {
+            const PbrtBDPTVertex *receiver = s == 0 ? pt_minus : &light_verts[1];
+            Vec3f wi = s == 0 ? v3_neg(origin->ng) : receiver->wo;
+            Vec3f wo = s == 0 ? receiver->wo : v3_sub(s == 2 ? pt->p : light_verts[2].p, receiver->p);
+            d = bdpt_direct_density(scene, power_ls, bdpt_light_context(receiver, wo), wi, -1, 0);
+        }
+        direct_possible = d > 0;
+        if (direct_possible) direct_factor = s == 1 ? e / d : d / e;
+    }
+
     Float sum_ri = PBRT_F(0.0);
 
     /* Hypothetical strategies along the camera subpath (t >= 2 only) */
@@ -853,8 +873,12 @@ static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *pow
         ri *= remap0(cam_verts[i].pdf_rev) / remap0(cam_verts[i].pdf_fwd);
         /* mmp/pbrt-v4#347: crop-window scaling for hypothetical t' == 1 strategy */
         if (i == 1) ri /= crop_splat_scale;
-        if (!cam_verts[i].delta && !cam_verts[i - 1].delta)
-            sum_ri += ri;
+        if (!cam_verts[i].delta && !cam_verts[i - 1].delta) {
+            if (s == 0 && i == t - 1) {
+                if (direct_possible) sum_ri += ri * direct_factor;
+            } else
+                sum_ri += ri;
+        }
     }
 
     /* Hypothetical strategies along the light subpath */
@@ -864,8 +888,12 @@ static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *pow
         ri *= remap0(lv->pdf_rev) / remap0(lv->pdf_fwd);
         bool delta_light_v = (i > 0) ? light_verts[i - 1].delta
                                      : vertex_is_delta_light(scene, lv);
-        if (!lv->delta && !delta_light_v)
-            sum_ri += ri;
+        if (!lv->delta && !delta_light_v) {
+            if (i == 1) {
+                if (direct_possible) sum_ri += ri * direct_factor;
+            } else
+                sum_ri += ri;
+        }
     }
 
     /* CRITICAL mmp/pbrt-v4#552 fix: multiply sumRi by crop_splat_scale when t == 1 */
@@ -880,6 +908,10 @@ static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *pow
     if (qs)       qs->delta         = saved_qs_delta;
     if (pt)       pt->delta         = saved_pt_delta;
 
+    if (s == 1) {
+        if (!direct_possible) return 0;
+        sum_ri *= direct_factor;
+    }
     Float w = PBRT_F(1.0) / (PBRT_F(1.0) + sum_ri);
     return (cf_isfinite(w) && w >= PBRT_F(0.0)) ? w : PBRT_F(0.0);
 }
@@ -901,6 +933,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
         return spec_zero();
 
     SampledSpectrum L = spec_zero();
+    PbrtBDPTDirectSample direct = {};
     PbrtBDPTVertex sampled = {};
     Float camera_pdf_dir = 0;
 
@@ -948,19 +981,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
             Float p_l = PBRT_F(0.0);
             if (pbrt_light_sampler_sample_no_ctx(power_ls, samp->get_1d(samp->ctx), &lid, &p_l) &&
                 lid >= 0 && lid < scene->n_lights && p_l > PBRT_F(0.0)) {
-                PbrtLightSampleCtx ctx;
-                if (vertex_is_on_surface(pt)) {
-                    ctx = pbrt_light_ctx_surface(pt->p, pt->p_err, pt->ng, pt->ns, pt->time);
-                    if (pt->kind == BDPT_VERTEX_SURFACE) {
-                        u32 flags = pbrt_bsdf_flags(&pt->bsdf);
-                        if (bxdf_is_reflective(flags) && !bxdf_is_transmissive(flags))
-                            pbrt_light_ctx_offset(&ctx, pt->wo);
-                        else if (bxdf_is_transmissive(flags) && !bxdf_is_reflective(flags))
-                            pbrt_light_ctx_offset(&ctx, v3_neg(pt->wo));
-                    }
-                } else {
-                    ctx = pbrt_light_ctx_point(pt->p, pt->time);
-                }
+                PbrtLightSampleCtx ctx = bdpt_light_context(pt, pt->wo);
 
                 /* allow_incomplete_pdf = false for bidirectional consistency */
                 PbrtLightLiSample ls = pbrt_light_sample_li(&scene->lights[lid], ctx,
@@ -968,6 +989,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                                                             pbrt_tex_eval_alpha,
                                                             (void *)&scene->textures);
                 if (ls.valid && spec_valid_nonzero(ls.L) && ls.pdf > PBRT_F(0.0)) {
+                    direct = (PbrtBDPTDirectSample){ctx, ls.wi, ls.pdf};
                     sampled = vertex_create_light_li(&scene->lights[lid], lid, &ls, pt->time,
                                                      ls.L / spec_splat(ls.pdf * p_l));
                     sampled.pdf_fwd = vertex_pdf_light_origin(scene, power_ls, &sampled, pt);
@@ -1004,8 +1026,8 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
     if (!spec_valid_nonzero(L))
         return spec_zero();
 
-    Float mis_w = bdpt_mis_weight(scene, power_ls, light_verts, cam_verts,
-                                &sampled, camera_pdf_dir, s, t, crop_splat_scale);
+    Float mis_w = pbrt_bdpt_mis_weight(scene, power_ls, light_verts, cam_verts,
+                                      &sampled, &direct, camera_pdf_dir, s, t, crop_splat_scale);
     if (out_mis_weight) *out_mis_weight = mis_w;
     L *= spec_splat(mis_w);
     return spec_valid_nonzero(L) ? L : spec_zero();

@@ -683,7 +683,7 @@ fn conductorF(tr: TrowbridgeReitz, eta: SampledSpectrum, k: SampledSpectrum, wo:
     if (wm_l2 == 0.0) return spec.specZero();
     wm = wm.div(m.cfSqrt(wm_l2));
     const F = frComplex(Vec3.absDot(wo, wm), eta, k);
-    return F * spec.specSplat(tr.d(wm) * tr.g(wo, wi) / (4.0 * cos_i * cos_o));
+    return spec.specSplat(tr.d(wm)) * F * spec.specSplat(tr.g(wo, wi)) / spec.specSplat(4.0 * cos_i * cos_o);
 }
 
 fn conductorPdf(tr: TrowbridgeReitz, wo: Vec3, wi: Vec3, sample_flags: BxDFReflTransFlags) Float {
@@ -741,7 +741,7 @@ fn conductorFAndPdf(
         }
     }
     const F = frComplex(Vec3.absDot(wo, wm), eta, k);
-    return F * spec.specSplat(D * G / (4.0 * cos_i * cos_o));
+    return spec.specSplat(D) * F * spec.specSplat(G) / spec.specSplat(4.0 * cos_i * cos_o);
 }
 
 fn conductorSampleF(
@@ -757,7 +757,7 @@ fn conductorSampleF(
         const wi = Vec3.init(-wo.x, -wo.y, wo.z);
         const cos_i = vm.absCosTheta(wi);
         if (cos_i == 0.0) return BSDFSample.invalid();
-        const f_val = frComplex(cos_i, eta, k) * spec.specSplat(1.0 / cos_i);
+        const f_val = frComplex(cos_i, eta, k) / spec.specSplat(cos_i);
         return BSDFSample.make(f_val, wi, 1.0, BxDFFlags.specular_reflection, 1.0, false);
     }
     if (wo.z == 0.0) return BSDFSample.invalid();
@@ -773,11 +773,11 @@ fn conductorSampleF(
     const lam_o = tr.lambda(wo);
     const lam_i = tr.lambda(wi);
     const abs_wom = m.cfFabs(wo_dot_wm);
-    const inv_4co = 0.25 / cos_o;
+    const G = 1.0 / (1.0 + lam_o + lam_i);
     const g1_o = 1.0 / (1.0 + lam_o);
     const pdf_val: Float = if (abs_wom > 0.0) ((g1_o / cos_o * D * abs_wom) / (4.0 * abs_wom)) else 0.0;
     const F = frComplex(abs_wom, eta, k);
-    const f_val = F * spec.specSplat(D * inv_4co / ((1.0 + lam_o + lam_i) * cos_i));
+    const f_val = spec.specSplat(D) * F * spec.specSplat(G) / spec.specSplat(4.0 * cos_i * cos_o);
     return BSDFSample.make(f_val, wi, pdf_val, BxDFFlags.glossy_reflection, 1.0, false);
 }
 
@@ -1226,7 +1226,7 @@ fn layeredSampleF(
                 var ps_pdf: Float = 0.0;
                 const ps_wi = sampling.sampleHg(w.neg(), ld.g, up, &ps_pdf);
                 if (ps_pdf == 0.0 or ps_wi.z == 0.0) return BSDFSample.invalid();
-                f_acc = f_acc * ld.albedo * spec.specSplat(ps_pdf);
+                f_acc *= ld.albedo * spec.specSplat(ps_pdf);
                 pdf_acc *= ps_pdf;
                 specular_path = false;
                 w = ps_wi;
@@ -1279,12 +1279,12 @@ fn layeredPdf(ld: *const LayeredBxDFData, is_conductor: bool, wo_in: Vec3, wi_in
     }
 
     // Bottom reflector never transmits -> opposite-hemisphere estimator is identically 0
-    if (!vm.sameHemisphere(wo, wi)) return types.flerp(0.9, types.inv_4pi, 0.0);
+    if (!vm.sameHemisphere(wo, wi)) return types.flerp(@as(f32, 0.9), types.inv_4pi, 0.0);
 
     const entered_top = ld.two_sided or (wo.z > 0.0);
     if (!entered_top) {
         const bp = layeredBottomPdf(ld, is_conductor, wo, wi, BxDFReflTransFlags.reflection);
-        return types.flerp(0.9, types.inv_4pi, bp);
+        return types.flerp(@as(f32, 0.9), types.inv_4pi, bp);
     }
 
     var rng = PbrtRNG.init(hashSeedVec3(ld.seed, wi), hashVec3(wo));
@@ -1319,7 +1319,7 @@ fn layeredPdf(ld: *const LayeredBxDFData, is_conductor: bool, wo_in: Vec3, wi_in
         }
     }
 
-    return types.flerp(0.9, types.inv_4pi, pdf_sum / ns_f);
+    return types.flerp(@as(f32, 0.9), types.inv_4pi, pdf_sum / ns_f);
 }
 
 // ============================================================================
@@ -2704,4 +2704,40 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
     const f_check = mbxdf.fAndPdf(wo, ms.wi, .radiance, BxDFReflTransFlags.all, &pdf_check);
     try t.expectApproxEqRel(ms.pdf, pdf_check, if (types.float_as_double) 1e-6 else 1e-3);
     try t.expectApproxEqRel(ms.f[0], f_check[0], if (types.float_as_double) 1e-6 else 1e-3);
+}
+
+test "v4 conductor rounding and scattering inside the coating" {
+    const t = std.testing;
+    const base = TrowbridgeReitz.init(@as(f32, 0.49), @as(f32, 0.49));
+    const eta = spec.specSplat(@as(f32, 0.13));
+    const k = spec.specSplat(3);
+    const metal = BxDF.initConductor(base, eta, k);
+    const coat = BxDF.initCoatedConductor(
+        TrowbridgeReitz.init(@as(f32, 0.4), @as(f32, 0.4)),
+        1.5, base, eta, k, @as(f32, 0.6), spec.specSplat(@as(f32, 0.86)), @as(f32, 0.23), 10, 1, true,
+    );
+    const wi = sampling.sampleUniformHemisphere(Vec2.init(1.0 / 6.0, 0));
+    var rng = PbrtRNG.init(293, 105);
+    for (0..8) |i| {
+        const uc = rng.nextFloat();
+        const ux = rng.nextFloat();
+        const uy = rng.nextFloat();
+        if (i != 0 and i != 7) continue;
+        const wo = sampling.sampleUniformHemisphere(Vec2.init(@as(Float, @floatFromInt(i + 1)) / 10.0, 0));
+        const b = if (i == 0) &metal else &coat;
+        var pdf: Float = 0;
+        const f = b.fAndPdf(wo, wi, .radiance, BxDFReflTransFlags.all, &pdf);
+        const s = b.sampleF(wo, uc, Vec2.init(ux, uy), .radiance, BxDFReflTransFlags.all);
+        try t.expect(s.valid);
+        try t.expectEqual(b.f(wo, wi, .radiance)[0], f[0]);
+        if (Float == f32) {
+            try t.expectEqual(@as(u32, if (i == 0) 0x3e8e62e9 else 0x3da578d9), types.floatToBits(f[0]));
+            try t.expectEqual(@as(u32, if (i == 0) 0x3ff369dc else 0x396528ef), types.floatToBits(s.f[0]));
+            if (i != 0) try t.expectEqual(0x3dd0982d, types.floatToBits(pdf));
+        } else {
+            try t.expectEqual(@as(u64, if (i == 0) 0x3fd1cc5d1b42b349 else 0x3f902759fa115c26), types.floatToBits(f[0]));
+            try t.expectEqual(@as(u64, if (i == 0) 0x3fc0bab22243cc9f else 0x3e9b67e0cd47ed15), types.floatToBits(s.f[0]));
+            if (i != 0) try t.expectEqual(0x3fb1331bd55491c3, types.floatToBits(pdf));
+        }
+    }
 }

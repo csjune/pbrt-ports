@@ -1103,11 +1103,13 @@ class SummedAreaTable {
 
     PBRT_CPU_GPU
     Float Integral(Bounds2f extent) const {
-        double s = (((double)Lookup(extent.pMax.x, extent.pMax.y) -
-                     (double)Lookup(extent.pMin.x, extent.pMax.y)) +
-                    ((double)Lookup(extent.pMin.x, extent.pMin.y) -
-                     (double)Lookup(extent.pMax.x, extent.pMin.y)));
-        return std::max<Float>(s / (sum.XSize() * sum.YSize()), 0);
+        // Subtract the interpolated prefixes before rounding to Float. A bright
+        // texel outside the window can otherwise erase a dim texel inside it.
+        double s = (Lookup(extent.pMax.x, extent.pMax.y) -
+                    Lookup(extent.pMin.x, extent.pMax.y)) +
+                   (Lookup(extent.pMin.x, extent.pMin.y) -
+                    Lookup(extent.pMax.x, extent.pMin.y));
+        return std::max<Float>(s / (double(sum.XSize()) * sum.YSize()), 0);
     }
 
     std::string ToString() const;
@@ -1115,22 +1117,22 @@ class SummedAreaTable {
   private:
     // SummedAreaTable Private Methods
     PBRT_CPU_GPU
-    Float Lookup(Float x, Float y) const {
+    double Lookup(double x, double y) const {
         // Rescale $(x,y)$ to table resolution and compute integer coordinates
         x *= sum.XSize();
         y *= sum.YSize();
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values
-        Float v00 = LookupInt(x0, y0), v10 = LookupInt(x0 + 1, y0);
-        Float v01 = LookupInt(x0, y0 + 1), v11 = LookupInt(x0 + 1, y0 + 1);
-        Float dx = x - int(x), dy = y - int(y);
+        double v00 = LookupInt(x0, y0), v10 = LookupInt(x0 + 1, y0);
+        double v01 = LookupInt(x0, y0 + 1), v11 = LookupInt(x0 + 1, y0 + 1);
+        double dx = x - int(x), dy = y - int(y);
         return (1 - dx) * (1 - dy) * v00 + (1 - dx) * dy * v01 + dx * (1 - dy) * v10 +
                dx * dy * v11;
     }
 
     PBRT_CPU_GPU
-    Float LookupInt(int x, int y) const {
+    double LookupInt(int x, int y) const {
         // Return zero at lower boundaries
         if (x == 0 || y == 0)
             return 0;

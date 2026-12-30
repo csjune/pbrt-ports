@@ -1422,6 +1422,26 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, DimPortalBesideBrightColumn) {
+    Array2D<Float> values(2, 2);
+    values(0, 0) = values(0, 1) = 1 << 26;
+    values(1, 0) = values(1, 1) = 1;
+    Bounds2f right(Point2f(.5f, 0), Point2f(1, 1));
+    Bounds2f inner(Point2f(.625f, .25f), Point2f(.875f, .75f));
+    SummedAreaTable sat(values);
+    EXPECT_EQ(.5f, sat.Integral(right));
+    EXPECT_EQ(.125f, sat.Integral(inner));
+
+    WindowedPiecewiseConstant2D dist(values);
+    Float pdf = 0;
+    auto sample = dist.Sample(Point2f(.25f, .25f), right, &pdf);
+    ASSERT_TRUE(bool(sample));
+    EXPECT_EQ(.625f, sample->x);
+    EXPECT_EQ(.25f, sample->y);
+    EXPECT_EQ(2.f, pdf);
+    EXPECT_EQ(pdf, dist.PDF(*sample, right));
+}
+
 TEST(SummedArea, Constant) {
     Array2D<Float> v(4, 4);
 

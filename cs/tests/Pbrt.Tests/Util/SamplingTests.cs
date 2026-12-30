@@ -1505,6 +1505,25 @@ public class AliasTableTests
 public class SummedAreaTests
 {
     [Fact]
+    public void DimPortalBesideBrightColumn()
+    {
+        Array2D<Float> values = new(2, 2);
+        values[0, 0] = values[0, 1] = 1 << 26;
+        values[1, 0] = values[1, 1] = 1;
+        Bounds2f right = new(new Point2f(.5f, 0), new Point2f(1, 1));
+        Bounds2f inner = new(new Point2f(.625f, .25f), new Point2f(.875f, .75f));
+        SummedAreaTable sat = new(values);
+        Assert.Equal(.5f, sat.Integral(right));
+        Assert.Equal(.125f, sat.Integral(inner));
+        WindowedPiecewiseConstant2D dist = new(values);
+        Point2f? sample = dist.Sample(new Point2f(.25f, .25f), right, out Float pdf);
+        Assert.True(sample.HasValue);
+        Assert.Equal(new Point2f(.625f, .25f), sample.Value);
+        Assert.Equal(2f, pdf);
+        Assert.Equal(pdf, dist.PDF(sample.Value, right));
+    }
+
+    [Fact]
     public void Constant()
     {
         Array2D<Float> v = new(4, 4);

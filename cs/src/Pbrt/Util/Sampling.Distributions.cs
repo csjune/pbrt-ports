@@ -547,16 +547,18 @@ public sealed class SummedAreaTable
 
     public Float Integral(Bounds2f extent)
     {
-        double s = (((double)Lookup(extent.pMax.x, extent.pMax.y) -
-                     (double)Lookup(extent.pMin.x, extent.pMax.y)) +
-                    ((double)Lookup(extent.pMin.x, extent.pMin.y) -
-                     (double)Lookup(extent.pMax.x, extent.pMin.y)));
+        // Subtract the interpolated prefixes before rounding to Float. A bright
+        // texel outside the window can otherwise erase a dim texel inside it.
+        double s = (Lookup(extent.pMax.x, extent.pMax.y) -
+                    Lookup(extent.pMin.x, extent.pMax.y)) +
+                   (Lookup(extent.pMin.x, extent.pMin.y) -
+                    Lookup(extent.pMax.x, extent.pMin.y));
         return Max((Float)(s / area), 0);
     }
 
     // SummedAreaTable Internal/Private Methods
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal Float Lookup(Float x, Float y)
+    internal double Lookup(double x, double y)
     {
         // Rescale $(x,y)$ to table resolution and compute integer coordinates
         x *= sum.XSize();
@@ -564,15 +566,15 @@ public sealed class SummedAreaTable
         int x0 = (int)x, y0 = (int)y;
 
         // Bilinearly interpolate between surrounding table values
-        Float v00 = LookupInt(x0, y0), v10 = LookupInt(x0 + 1, y0);
-        Float v01 = LookupInt(x0, y0 + 1), v11 = LookupInt(x0 + 1, y0 + 1);
-        Float dx = x - x0, dy = y - y0;
+        double v00 = LookupInt(x0, y0), v10 = LookupInt(x0 + 1, y0);
+        double v01 = LookupInt(x0, y0 + 1), v11 = LookupInt(x0 + 1, y0 + 1);
+        double dx = x - x0, dy = y - y0;
         return (1 - dx) * (1 - dy) * v00 + (1 - dx) * dy * v01 + dx * (1 - dy) * v10 +
                dx * dy * v11;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Float LookupInt(int x, int y)
+    private double LookupInt(int x, int y)
     {
         // Return zero at lower boundaries
         if (x == 0 || y == 0)
@@ -581,7 +583,7 @@ public sealed class SummedAreaTable
         // Reindex $(x,y)$ and return actual stored value
         x = Min(x - 1, sum.XSize() - 1);
         y = Min(y - 1, sum.YSize() - 1);
-        return (Float)sum[x, y];
+        return sum[x, y];
     }
 
     public override string ToString() => $"[ SummedAreaTable sum: {sum} ]";
@@ -662,7 +664,7 @@ public sealed class WindowedPiecewiseConstant2D
             DCHECK_LE(pMin, u);
             DCHECK_GE(pMax, u);
             Float mid = (min + max) / 2;
-            double s = ((double)sat.Lookup(mid, yMax) - lMinMax) + (lMinMin - (double)sat.Lookup(mid, yMin));
+            double s = (sat.Lookup(mid, yMax) - lMinMax) + (lMinMin - sat.Lookup(mid, yMin));
             Float pMid = Max((Float)(s / area), 0) / bInt;
             if (pMid > u)
             {
@@ -688,7 +690,7 @@ public sealed class WindowedPiecewiseConstant2D
             DCHECK_LE(pMin, u);
             DCHECK_GE(pMax, u);
             Float mid = (min + max) / 2;
-            double s = ((double)sat.Lookup(xMax, mid) - (double)sat.Lookup(xMin, mid)) + cBottomDiff;
+            double s = (sat.Lookup(xMax, mid) - sat.Lookup(xMin, mid)) + cBottomDiff;
             Float pMid = Max((Float)(s / area), 0) / condIntegral;
             if (pMid > u)
             {

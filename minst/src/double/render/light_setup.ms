@@ -190,7 +190,7 @@ fn pc2d_attach_rgb_pack(pc2: usize, img: usize) {
 // v4 PiecewiseConstant1D over [0,1]: divide before adding each term,
 // then divide the rounded prefix sums by the rounded integral. The same
 // routine builds every conditional CDF and the marginal over row integrals.
-fn pc2d_build_cdf(src: usize, weight: usize, cdf: usize, n: i32) -> f64 {
+fn pc2d_build_cdf(src: usize, weight: usize, cdf: usize, n: i32, span: f64) -> f64 {
     let count: i64 = n as u32 as i64
     let nf: f64 = n as f64
     mem.store_f64(cdf, 0.0)
@@ -202,7 +202,7 @@ fn pc2d_build_cdf(src: usize, weight: usize, cdf: usize, n: i32) -> f64 {
         let av: f64 = ffi.fabs_f64(raw)
         let val: f64 = if av < mem.f64_from_bits(0x7ff0000000000000) { av } else { 0.0 }
         mem.store_f64(weight + i as usize * 8, val)
-        total = acc + (val / nf)
+        total = acc + ((val * span) / nf)
         let next: i64 = i + 1
         mem.store_f64(cdf + next as usize * 8, total)
         if !(next as u64 < count as u64) {
@@ -228,14 +228,14 @@ fn pc2d_build_cdf(src: usize, weight: usize, cdf: usize, n: i32) -> f64 {
     return if usable { total } else { 0.0 }
 }
 
-fn pc2d_cdf_rows(values: usize, c_weights: usize, c_ccdf: usize, c_marg_w: usize, c_cg: usize, nu: i32, use_cg: bool, v0: i64, v1: i64) {
+fn pc2d_cdf_rows(values: usize, c_weights: usize, c_ccdf: usize, c_marg_w: usize, c_cg: usize, nu: i32, use_cg: bool, span_x: f64, v0: i64, v1: i64) {
     let nu64: i64 = nu as i64
     let nu_p1: i64 = nu64 + 1
     var cv64: i64 = v0
     while !(cv64 >= v1) {
         let c_row_px: i64 = cv64 * nu64
         let c_row_cdf: usize = c_ccdf + (cv64 * nu_p1) as usize * 8
-        let integral: f64 = pc2d_build_cdf(values + c_row_px as usize * 8, c_weights + c_row_px as usize * 8, c_row_cdf, nu)
+        let integral: f64 = pc2d_build_cdf(values + c_row_px as usize * 8, c_weights + c_row_px as usize * 8, c_row_cdf, nu, span_x)
         if use_cg {
             lights.cdf_build_guide(c_row_cdf, nu, c_cg + (cv64 * 129) as usize * 2)
         }
@@ -252,11 +252,17 @@ fn pc2d_cdf_rows_worker(v0: i64, v1: i64, tid: i32, ctx: usize) {
     let c_marg_w: usize = mem.load_usize(ctx + layout.PC2D_CDF_ROW_CTX_MARGINAL_WEIGHTS)
     let c_cg: usize = mem.load_usize(ctx + layout.PC2D_CDF_ROW_CTX_CONDITIONAL_GUIDE)
     let nu: i32 = mem.load_i32(ctx + layout.PC2D_CDF_ROW_CTX_WIDTH)
+    let span_x = mem.load_f64(ctx + layout.PC2D_CDF_ROW_CTX_SPAN_X)
     let ucg_i: i32 = mem.load_i32(ctx + layout.PC2D_CDF_ROW_CTX_USE_GUIDE)
-    pc2d_cdf_rows(values, c_weights, c_ccdf, c_marg_w, c_cg, nu, ucg_i != 0, v0, v1)
+    pc2d_cdf_rows(values, c_weights, c_ccdf, c_marg_w, c_cg, nu, ucg_i != 0, span_x, v0, v1)
 }
 
 pub fn pc2d_init(pc2: usize, values: usize, nu: i32, nv: i32) -> i32 {
+    return pc2d_init_domain(pc2, values, nu, nv, 1.0, 1.0)
+}
+
+// Integrate each axis over its actual domain before normalizing the CDF.
+fn pc2d_init_domain(pc2: usize, values: usize, nu: i32, nv: i32, span_x: f64, span_y: f64) -> i32 {
     let rctx: usize = mem.stack(layout.PC2D_CDF_ROW_CTX_SIZE, 8)
     if pc2 == 0 {
         return 0
@@ -356,14 +362,15 @@ pub fn pc2d_init(pc2: usize, values: usize, nu: i32, nv: i32) -> i32 {
         mem.store_usize(rctx + layout.PC2D_CDF_ROW_CTX_MARGINAL_WEIGHTS, c_marg_w)
         mem.store_usize(rctx + layout.PC2D_CDF_ROW_CTX_CONDITIONAL_GUIDE, c_cg)
         mem.store_i32(rctx + layout.PC2D_CDF_ROW_CTX_WIDTH, nu)
+        mem.store_f64(rctx + layout.PC2D_CDF_ROW_CTX_SPAN_X, span_x)
         mem.store_i32(rctx + layout.PC2D_CDF_ROW_CTX_USE_GUIDE, use_cg as i32)
         let cch0: i64 = nv64 / (cdf_thr as i64 << 2)
         let cchunk: i64 = if cch0 < 1 { 1 } else { cch0 }
         ffi.lml_parallel_for(0, nv64, cchunk, mem.function(pc2d_cdf_rows_worker), rctx)
     } else {
-        pc2d_cdf_rows(values, c_weights, c_ccdf, c_marg_w, c_cg, nu, use_cg, 0, nv64)
+        pc2d_cdf_rows(values, c_weights, c_ccdf, c_marg_w, c_cg, nu, use_cg, span_x, 0, nv64)
     }
-    let integral: f64 = pc2d_build_cdf(c_marg_w, c_marg_w, c_mcdf, nv)
+    let integral: f64 = pc2d_build_cdf(c_marg_w, c_marg_w, c_mcdf, nv, span_y)
     if use_mg {
         lights.cdf_build_guide(c_mcdf, nv, c_mg)
     }
@@ -394,8 +401,9 @@ fn rgb_lum(rgb: rec.Vec3f) -> f64 {
     return a1 + (rgb.z * 0.0722)
 }
 
-// A scalar angular map needs its original radiance as well as the CDF.
-fn gonio_distribution(img: usize) -> usize {
+// Projection maps weight the mean radiance by the solid angle per unit
+// screen area. Goniometric maps already use equal-area coordinates.
+fn direction_distribution(img: usize, project: bool, tangent: f64, aspect: f64) -> usize {
     if img == 0 { return 0 }
     let w = mem.load_i32(img)
     let h = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
@@ -407,14 +415,23 @@ fn gonio_distribution(img: usize) -> usize {
     while y < h {
         var x: i32 = 0
         while x < w {
-            let weight = image_io.image_get_channel(img, x, y, 0, 1)
+            var weight = image_io.image_get_channel(img, x, y, 0, 1)
+            if project {
+                let g = image_io.image_get_channel(img, x, y, 1, 1)
+                let b = image_io.image_get_channel(img, x, y, 2, 1)
+                let mean = ((weight + g) + b) / 3.0 as f64
+                weight = mean * lights.projection_jacobian(x, y, w, h, tangent, aspect)
+            }
             mem.store_f64(values + (y as usize * w as usize + x as usize) * 8, weight)
             x = x + 1
         }
         y = y + 1
     }
     let dist = ffi.lml_alloc_zero(layout.PIECEWISE_CONSTANT2D_SIZE as i64)
-    let built = pc2d_init(dist, values, w, h)
+    let bounds = lights.projection_extent(aspect)
+    let sx = if project { 2.0 as f64 * bounds.x } else { 1.0 as f64 }
+    let sy = if project { 2.0 as f64 * bounds.y } else { 1.0 as f64 }
+    let built = pc2d_init_domain(dist, values, w, h, sx, sy)
     ffi.lml_free(values)
     if built == 0 {
         ffi.lml_free(dist)
@@ -734,6 +751,12 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             return
         }
         6 => {
+            let old = mem.load_usize(f12)
+            lights.pc2d_free(old)
+            ffi.lml_free(old)
+            let tangent = mem.load_f64(f6)
+            let aspect = mem.load_f64(light + layout.PBRT_LIGHT_P1)
+            mem.store_usize(f12, direction_distribution(mem.load_usize(f11), true, tangent, aspect))
             mem.store_f64(f15, lum * 6.283185307179586)
             return
         }
@@ -741,7 +764,7 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
             let old = mem.load_usize(f12)
             lights.pc2d_free(old)
             ffi.lml_free(old)
-            mem.store_usize(f12, gonio_distribution(mem.load_usize(f11)))
+            mem.store_usize(f12, direction_distribution(mem.load_usize(f11), false, 1.0, 1.0))
             mem.store_f64(f15, lum * 12.566370614359172)
             return
         }

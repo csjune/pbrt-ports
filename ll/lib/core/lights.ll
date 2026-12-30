@@ -95,7 +95,7 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 }
 
 %struct.Pc2dPackCtx = type { ptr, ptr, ptr, ptr, i64, i64, i32 }
-%struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32 }
+%struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32, float }
 %struct.EnvPrepCtx = type { ptr, ptr, ptr, ptr, ptr, i64, i64, i32 }
 %struct.EnvCompCtx = type { ptr, ptr, i64, float }
 
@@ -165,6 +165,7 @@ declare i32 @pbrt_pc1d_init(ptr, ptr, i32, float, float)
 declare void @pbrt_pc1d_free(ptr)
 declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
 
+declare i32 @pbrt_spec_is_black(<4 x float>)
 declare float @pbrt_image_get_channel(ptr captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none), float, float, i32) nounwind memory(read)
 declare float @pbrt_tri_area(ptr captures(none), i32) nounwind memory(read)
@@ -722,7 +723,7 @@ done:
 ; v4 PiecewiseConstant1D over [0,1]: divide before adding each term,
 ; then divide the rounded prefix sums by the rounded integral. The same
 ; routine builds every conditional CDF and the marginal over row integrals.
-define internal float @pc2d_build_cdf(ptr captures(none) %src, ptr captures(none) %weight, ptr noalias captures(none) %cdf, i32 %n) nounwind memory(argmem: readwrite) {
+define internal float @pc2d_build_cdf(ptr captures(none) %src, ptr captures(none) %weight, ptr noalias captures(none) %cdf, i32 %n, float %span) nounwind memory(argmem: readwrite) {
 entry:
   %count = zext i32 %n to i64
   %nf = sitofp i32 %n to float
@@ -738,7 +739,8 @@ sum:
   %val = select i1 %finite, float %av, float 0.0
   %fp = getelementptr inbounds float, ptr %weight, i64 %i
   store float %val, ptr %fp, align 4
-  %area = fdiv float %val, %nf
+  %weighted = fmul float %val, %span
+  %area = fdiv float %weighted, %nf
   %total = fadd float %acc, %area
   %next = add nuw nsw i64 %i, 1
   %pc = getelementptr inbounds float, ptr %cdf, i64 %next
@@ -767,7 +769,7 @@ done:
   ret float %integral
 }
 
-define internal void @pc2d_cdf_rows(ptr noalias captures(none) %values, ptr noalias captures(none) %c_weights, ptr noalias captures(none) %c_ccdf, ptr noalias captures(none) %c_marg_w, ptr captures(none) %c_cg, i32 %nu, i1 %use_cg, i64 %v0, i64 %v1) nounwind {
+define internal void @pc2d_cdf_rows(ptr noalias captures(none) %values, ptr noalias captures(none) %c_weights, ptr noalias captures(none) %c_ccdf, ptr noalias captures(none) %c_marg_w, ptr captures(none) %c_cg, i32 %nu, i1 %use_cg, float %span_x, i64 %v0, i64 %v1) nounwind {
 entry:
   %nu64 = sext i32 %nu to i64
   %nu_p1 = add nuw nsw i64 %nu64, 1
@@ -784,7 +786,7 @@ v_init:
   %c_row_cdf = getelementptr inbounds float, ptr %c_ccdf, i64 %c_row_cdf_off
   %src = getelementptr inbounds float, ptr %values, i64 %c_row_px
   %dst = getelementptr inbounds float, ptr %c_weights, i64 %c_row_px
-  %integral = call float @pc2d_build_cdf(ptr %src, ptr %dst, ptr %c_row_cdf, i32 %nu)
+  %integral = call float @pc2d_build_cdf(ptr %src, ptr %dst, ptr %c_row_cdf, i32 %nu, float %span_x)
   br i1 %use_cg, label %do_cg, label %v_next
 
 do_cg:
@@ -811,6 +813,8 @@ entry:
   %c3 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 3
   %c4 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 4
   %c5 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 5
+  %c7 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 7
+  %span_x = load float, ptr %c7, align 4
   %c6 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 6
   %values = load ptr, ptr %c0, align 8
   %c_weights = load ptr, ptr %c1, align 8
@@ -820,11 +824,19 @@ entry:
   %nu = load i32, ptr %c5, align 4
   %ucg_i = load i32, ptr %c6, align 4
   %use_cg = icmp ne i32 %ucg_i, 0
-  call void @pc2d_cdf_rows(ptr %values, ptr %c_weights, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, i64 %v0, i64 %v1)
+  call void @pc2d_cdf_rows(ptr %values, ptr %c_weights, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, float %span_x, i64 %v0, i64 %v1)
   ret void
 }
 
 define dso_local i32 @pbrt_pc2d_init(ptr noalias captures(none) %pc2, ptr noalias captures(none) %values, i32 %nu, i32 %nv) nounwind {
+entry:
+  %built = call i32 @pc2d_init_domain(ptr %pc2, ptr %values, i32 %nu, i32 %nv, float 1.0, float 1.0)
+  ret i32 %built
+}
+
+; CDF integration uses the physical axis lengths. Returned coordinates
+; remain in [0,1] until the caller interpolates the screen bounds.
+define internal i32 @pc2d_init_domain(ptr noalias captures(none) %pc2, ptr noalias captures(none) %values, i32 %nu, i32 %nv, float %span_x, float %span_y) nounwind {
 entry:
   %rctx = alloca %struct.Pc2dCdfRowCtx, align 8
   %pc_null = icmp eq ptr %pc2, null
@@ -955,6 +967,8 @@ cdf_rows_par:
   %rc3 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 3
   %rc4 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 4
   %rc5 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 5
+  %rc7 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 7
+  store float %span_x, ptr %rc7, align 4
   %rc6 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 6
   store ptr %values, ptr %rc0, align 8
   store ptr %c_weights, ptr %rc1, align 8
@@ -972,11 +986,11 @@ cdf_rows_par:
   br label %cdf_v_reduce
 
 cdf_rows_ser:
-  call void @pc2d_cdf_rows(ptr %values, ptr %c_weights, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, i64 0, i64 %nv64)
+  call void @pc2d_cdf_rows(ptr %values, ptr %c_weights, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, float %span_x, i64 0, i64 %nv64)
   br label %cdf_v_reduce
 
 cdf_v_reduce:
-  %integral = call float @pc2d_build_cdf(ptr %c_marg_w, ptr %c_marg_w, ptr %c_mcdf, i32 %nv)
+  %integral = call float @pc2d_build_cdf(ptr %c_marg_w, ptr %c_marg_w, ptr %c_mcdf, i32 %nv, float %span_y)
   br i1 %use_mg, label %cdf_do_mg, label %finish_cdf
 
 cdf_do_mg:
@@ -1455,9 +1469,149 @@ rescale:
   ret float %radius
 }
 
+; Density lives in the screen rectangle, not in unit texture space.
+define internal %struct.Vec2f @projection_extent(float %aspect) nounwind memory(none) {
+entry:
+  %wide = fcmp ogt float %aspect, 1.0
+  %ia = fdiv float 1.0, %aspect
+  %bx = select i1 %wide, float %aspect, float 1.0
+  %by = select i1 %wide, float 1.0, float %ia
+  %x = insertvalue %struct.Vec2f undef, float %bx, 0
+  %b = insertvalue %struct.Vec2f %x, float %by, 1
+  ret %struct.Vec2f %b
+}
+
+define dso_local %struct.Vec2f @pbrt_projection_screen(%struct.Vec2f %uv, float %aspect) nounwind memory(none) {
+entry:
+  %b = call %struct.Vec2f @projection_extent(float %aspect)
+  %bx = extractvalue %struct.Vec2f %b, 0
+  %by = extractvalue %struct.Vec2f %b, 1
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %um = fsub float 1.0, %u
+  %vm = fsub float 1.0, %v
+  %x0 = fmul float %um, %bx
+  %x1 = fmul float %u, %bx
+  %y0 = fmul float %vm, %by
+  %y1 = fmul float %v, %by
+  %xs = fsub float %x1, %x0
+  %ys = fsub float %y1, %y0
+  %x = insertvalue %struct.Vec2f undef, float %xs, 0
+  %ps = insertvalue %struct.Vec2f %x, float %ys, 1
+  ret %struct.Vec2f %ps
+}
+
+define dso_local %struct.Vec2f @pbrt_projection_offset(%struct.Vec2f %ps, float %aspect) nounwind memory(none) {
+entry:
+  %b = call %struct.Vec2f @projection_extent(float %aspect)
+  %bx = extractvalue %struct.Vec2f %b, 0
+  %by = extractvalue %struct.Vec2f %b, 1
+  %xs = extractvalue %struct.Vec2f %ps, 0
+  %ys = extractvalue %struct.Vec2f %ps, 1
+  %tx = fadd float %xs, %bx
+  %ty = fadd float %ys, %by
+  %dx = fmul float 2.0, %bx
+  %dy = fmul float 2.0, %by
+  %u = fdiv float %tx, %dx
+  %v = fdiv float %ty, %dy
+  %x = insertvalue %struct.Vec2f undef, float %u, 0
+  %uv = insertvalue %struct.Vec2f %x, float %v, 1
+  ret %struct.Vec2f %uv
+}
+
+define dso_local %struct.Vec2f @pbrt_projection_uv(%struct.Vec3f %w, float %tangent, float %aspect) nounwind memory(none) {
+entry:
+  %wz = extractvalue %struct.Vec3f %w, 2
+  %front = fcmp oge float %wz, f0x3A83126F
+  %fov = fcmp ogt float %tangent, 0.0
+  %positive = fcmp ogt float %aspect, 0.0
+  %valid = and i1 %positive, %fov
+  %go = and i1 %front, %valid
+  br i1 %go, label %project, label %invalid
+project:
+  %wx = extractvalue %struct.Vec3f %w, 0
+  %wy = extractvalue %struct.Vec3f %w, 1
+  %k = fdiv float 1.0, %tangent
+  %x0 = fmul float %k, %wx
+  %y0 = fmul float %k, %wy
+  %sx = fdiv float %x0, %wz
+  %sy = fdiv float %y0, %wz
+  %b = call %struct.Vec2f @projection_extent(float %aspect)
+  %bx = extractvalue %struct.Vec2f %b, 0
+  %by = extractvalue %struct.Vec2f %b, 1
+  %ax = call float @llvm.fabs.f32(float %sx)
+  %ay = call float @llvm.fabs.f32(float %sy)
+  %inx = fcmp ole float %ax, %bx
+  %iny = fcmp ole float %ay, %by
+  %inside = and i1 %inx, %iny
+  br i1 %inside, label %sample, label %invalid
+sample:
+  %px = insertvalue %struct.Vec2f undef, float %sx, 0
+  %ps = insertvalue %struct.Vec2f %px, float %sy, 1
+  %uv = call %struct.Vec2f @pbrt_projection_offset(%struct.Vec2f %ps, float %aspect)
+  ret %struct.Vec2f %uv
+invalid:
+  ret %struct.Vec2f { float -1.0, float -1.0 }
+}
+
+; Keep the separate reciprocal and homogeneous division of Perspective().
+define dso_local %struct.Vec3f @pbrt_projection_ray(%struct.Vec2f %ps, float %tangent) nounwind memory(none) {
+entry:
+  %inv = fdiv float 1.0, %tangent
+  %k = fdiv float 1.0, %inv
+  %wp = fdiv float 1.0, f0x3A83126F
+  %sx = extractvalue %struct.Vec2f %ps, 0
+  %sy = extractvalue %struct.Vec2f %ps, 1
+  %px = fmul float %k, %sx
+  %py = fmul float %k, %sy
+  %wx = fdiv float %px, %wp
+  %wy = fdiv float %py, %wp
+  %wz = fdiv float 1.0, %wp
+  %w0 = call %struct.Vec3f @pbrt_vec3_make(float %wx, float %wy, float %wz)
+  %w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %w0)
+  ret %struct.Vec3f %w
+}
+
+define dso_local float @pbrt_projection_jacobian(i32 %x, i32 %y, i32 %width, i32 %height, float %tangent, float %aspect) nounwind memory(none) {
+entry:
+  %wf = sitofp i32 %width to float
+  %hf = sitofp i32 %height to float
+  %xf = sitofp i32 %x to float
+  %yf = sitofp i32 %y to float
+  %xc = fadd float %xf, 0.5
+  %yc = fadd float %yf, 0.5
+  %u = fdiv float %xc, %wf
+  %v = fdiv float %yc, %hf
+  %ux = insertvalue %struct.Vec2f undef, float %u, 0
+  %uv = insertvalue %struct.Vec2f %ux, float %v, 1
+  %ps = call %struct.Vec2f @pbrt_projection_screen(%struct.Vec2f %uv, float %aspect)
+  %w = call %struct.Vec3f @pbrt_projection_ray(%struct.Vec2f %ps, float %tangent)
+  %z = extractvalue %struct.Vec3f %w, 2
+  %z2 = fmul float %z, %z
+  %jac = fmul float %z2, %z
+  ret float %jac
+}
+
+define dso_local float @pbrt_projection_pdf(float %density, float %z, float %tangent, float %aspect) nounwind memory(none) {
+entry:
+  %wide = fcmp ogt float %aspect, 1.0
+  %ia = fdiv float 1.0, %aspect
+  %extent = select i1 %wide, float %aspect, float %ia
+  %screen_area = fmul float 4.0, %extent
+  %t2 = fmul float %tangent, %tangent
+  %a0 = fmul float 4.0, %t2
+  %area = fmul float %a0, %extent
+  %z2 = fmul float %z, %z
+  %jac = fmul float %z2, %z
+  %den = fmul float %area, %jac
+  %num = fmul float %density, %screen_area
+  %pdf = fdiv float %num, %den
+  ret float %pdf
+}
+
 ; Construct the sampling distribution once. The texture remains available
 ; for radiance queries and the usual light destructor owns the distribution.
-define internal ptr @gonio_distribution(ptr %img) nounwind {
+define internal ptr @direction_distribution(ptr %img, i1 %project, float %tangent, float %aspect) nounwind {
 entry:
   %empty = icmp eq ptr %img, null
   br i1 %empty, label %none, label %size
@@ -1485,12 +1639,24 @@ row:
   %base = mul i64 %yy, %w64
   br label %pixel
 pixel:
-  %x = phi i32 [ 0, %row ], [ %xn, %pixel ]
+  %x = phi i32 [ 0, %row ], [ %xn, %store ]
   %xx = zext i32 %x to i64
   %idx = add i64 %base, %xx
   %dest = getelementptr float, ptr %data, i64 %idx
   %value = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
-  store float %value, ptr %dest, align 4
+  br i1 %project, label %projection, label %store
+projection:
+  %g = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
+  %b = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
+  %rg = fadd float %value, %g
+  %rgb = fadd float %rg, %b
+  %mean = fdiv float %rgb, 3.0
+  %jac = call float @pbrt_projection_jacobian(i32 %x, i32 %y, i32 %w, i32 %h, float %tangent, float %aspect)
+  %weighted = fmul float %mean, %jac
+  br label %store
+store:
+  %weight = phi float [ %value, %pixel ], [ %weighted, %projection ]
+  store float %weight, ptr %dest, align 4
   %xn = add i32 %x, 1
   %more = icmp ult i32 %xn, %w
   br i1 %more, label %pixel, label %advance
@@ -1500,7 +1666,14 @@ advance:
   br i1 %rows, label %row, label %build
 build:
   %pc2 = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.PiecewiseConstant2D, ptr null, i32 1) to i64))
-  %built = call i32 @pbrt_pc2d_init(ptr %pc2, ptr %data, i32 %w, i32 %h)
+  %bounds = call %struct.Vec2f @projection_extent(float %aspect)
+  %bx = extractvalue %struct.Vec2f %bounds, 0
+  %by = extractvalue %struct.Vec2f %bounds, 1
+  %dx = fmul float 2.0, %bx
+  %dy = fmul float 2.0, %by
+  %sx = select i1 %project, float %dx, float 1.0
+  %sy = select i1 %project, float %dy, float 1.0
+  %built = call i32 @pc2d_init_domain(ptr %pc2, ptr %data, i32 %w, i32 %h, float %sx, float %sy)
   call void @lml_free(ptr %data)
   %ready = icmp ne i32 %built, 0
   br i1 %ready, label %done, label %release
@@ -1646,6 +1819,15 @@ dispatch:
   ]
 
 k_proj:
+  %old_pr = load ptr, ptr %f12, align 8
+  call void @pbrt_pc2d_free(ptr %old_pr)
+  call void @lml_free(ptr %old_pr)
+  %img_pr = load ptr, ptr %f11, align 8
+  %f7_pr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 7
+  %tangent = load float, ptr %f6, align 4
+  %aspect = load float, ptr %f7_pr, align 4
+  %dist_pr = call ptr @direction_distribution(ptr %img_pr, i1 true, float %tangent, float %aspect)
+  store ptr %dist_pr, ptr %f12, align 8
   %pw_pr = fmul float %lum, f0x40C90FDB
   store float %pw_pr, ptr %f15, align 4
   ret void
@@ -1655,7 +1837,7 @@ k_gonio:
   call void @pbrt_pc2d_free(ptr %old_gn)
   call void @lml_free(ptr %old_gn)
   %img_gn = load ptr, ptr %f11, align 8
-  %dist_gn = call ptr @gonio_distribution(ptr %img_gn)
+  %dist_gn = call ptr @direction_distribution(ptr %img_gn, i1 false, float 1.0, float 1.0)
   store ptr %dist_gn, ptr %f12, align 8
   %pw_gn = fmul float %lum, f0x41490FDB
   store float %pw_gn, ptr %f15, align 4
@@ -2065,11 +2247,11 @@ eval:
   %packed = phi ptr [ %pack, %lookup ], [ null, %check ]
   %sp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
   %scale = load float, ptr %sp, align 4
-  %L = call <4 x float> @image_le_uv(ptr %img, ptr %packed, i1 true, float %scale, %struct.Vec2f %uv, <4 x float> %lams)
+  %L = call <4 x float> @pbrt_image_le_uv(ptr %img, ptr %packed, i1 true, float %scale, %struct.Vec2f %uv, <4 x float> %lams)
   ret <4 x float> %L
 }
 
-define internal <4 x float> @image_le_uv(ptr captures(none) %img, ptr captures(none) %packed, i1 %oct, float %scale, %struct.Vec2f %uv, <4 x float> %lams) nounwind memory(read) {
+define dso_local <4 x float> @pbrt_image_le_uv(ptr captures(none) %img, ptr captures(none) %packed, i1 %oct, float %scale, %struct.Vec2f %uv, <4 x float> %lams) nounwind memory(read) {
 entry:
   %wp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 0
   %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
@@ -2663,49 +2845,24 @@ spr_ok:
   %nwi_pr = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_pr)
   %mi_pr = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
   %wl_pr0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_pr, %struct.Vec3f %nwi_pr)
-  %wl_pr = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_pr0)
-  %wlz = extractvalue %struct.Vec3f %wl_pr, 2
-  %z_bad = fcmp ole float %wlz, f0x3A83126F
-  br i1 %z_bad, label %fail, label %spr_proj
-spr_proj:
   %thf = load float, ptr %f6, align 4
   %asp = load float, ptr %f7, align 4
-  %wlx = extractvalue %struct.Vec3f %wl_pr, 0
-  %wly = extractvalue %struct.Vec3f %wl_pr, 1
-  %den_p = fmul float %wlz, %thf
-  %dp_bad = fcmp ule float %den_p, 0.0
-  %asp_bad = fcmp ule float %asp, 0.0
-  %pr_bad = or i1 %dp_bad, %asp_bad
-  br i1 %pr_bad, label %fail, label %spr_proj_ok
-spr_proj_ok:
-  %sx = fdiv float %wlx, %den_p
-  %sy = fdiv float %wly, %den_p
-  %ag1 = fcmp ogt float %asp, 1.0
-  %iasp = fdiv float 1.0, %asp
-  %bx = select i1 %ag1, float %asp, float 1.0
-  %by = select i1 %ag1, float 1.0, float %iasp
-  %asx = call float @llvm.fabs.f32(float %sx)
-  %asy = call float @llvm.fabs.f32(float %sy)
-  %ox = fcmp ogt float %asx, %bx
-  %oy = fcmp ogt float %asy, %by
-  %oob_p = or i1 %ox, %oy
-  br i1 %oob_p, label %fail, label %spr_img
+  %uv_pr = call %struct.Vec2f @pbrt_projection_uv(%struct.Vec3f %wl_pr0, float %thf, float %asp)
+  %u_pr = extractvalue %struct.Vec2f %uv_pr, 0
+  %inside_pr = fcmp oge float %u_pr, 0.0
+  br i1 %inside_pr, label %spr_img, label %fail
 spr_img:
-  %u_pr0 = fdiv float %sx, %bx
-  %v_pr0 = fdiv float %sy, %by
-  %u_pr1 = fadd float %u_pr0, 1.0
-  %v_pr1 = fsub float 1.0, %v_pr0
-  %u_pr = fmul float 0.5, %u_pr1
-  %v_pr = fmul float 0.5, %v_pr1
-  %uv_pr0 = insertvalue %struct.Vec2f undef, float %u_pr, 0
-  %uv_pr = insertvalue %struct.Vec2f %uv_pr0, float %v_pr, 1
   %img_pr = load ptr, ptr %f11, align 8
   %no_ipr = icmp eq ptr %img_pr, null
   br i1 %no_ipr, label %fail, label %spr_emit
 spr_emit:
-  %I_pr = call <4 x float> @image_le_uv(ptr %img_pr, ptr null, i1 false, float %scale, %struct.Vec2f %uv_pr, <4 x float> %lams)
+  %I_pr = call <4 x float> @pbrt_image_le_uv(ptr %img_pr, ptr null, i1 false, float %scale, %struct.Vec2f %uv_pr, <4 x float> %lams)
   %vd2_pr = call <4 x float> @splat4(float %d2_pr)
   %L_pr = fdiv <4 x float> %I_pr, %vd2_pr
+  %black_pr = call i32 @pbrt_spec_is_black(<4 x float> %L_pr)
+  %dark_pr = icmp ne i32 %black_pr, 0
+  br i1 %dark_pr, label %fail, label %spr_return
+spr_return:
   %rpr0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_pr, 0
   %rpr1 = insertvalue %struct.LightLiSample %rpr0, %struct.Vec3f %wi_pr, 1
   %rpr2 = insertvalue %struct.LightLiSample %rpr1, float 1.0, 2
@@ -4469,14 +4626,10 @@ black:
   ret <4 x float> zeroinitializer
 start:
   %has_pack = icmp ne ptr %packed, null
-  %wf = sitofp i32 %w to float
-  %hf = sitofp i32 %h to float
   %p02 = fmul float %p0, %p0
   %aspect = select i1 %project, float %p1, float 1.0
   %ia = fdiv float 1.0, %aspect
   %wide = fcmp ogt float %aspect, 1.0
-  %bx = select i1 %wide, float %aspect, float 1.0
-  %by = select i1 %wide, float 1.0, float %ia
   %extent = select i1 %wide, float %aspect, float %ia
   %a0 = fmul float 4.0, %p02
   %A = fmul float %a0, %extent
@@ -4515,32 +4668,7 @@ spectrum:
   %L = call <4 x float> @pbrt_image_illuminant(ptr %img, %struct.Vec3f %rgb, <4 x float> %lambda)
   br i1 %project, label %screen, label %add
 screen:
-  ; The screen rectangle has half-extents bx,by. Map the pixel center
-  ; back to the z=1 plane, then account for d(omega)/dA = cos^3(theta).
-  %xf = uitofp i32 %x to float
-  %yf = uitofp i32 %y to float
-  %xc = fadd float %xf, 0.5
-  %yc = fadd float %yf, 0.5
-  %u = fdiv float %xc, %wf
-  %v = fdiv float %yc, %hf
-  %um = fsub float 1.0, %u
-  %vm = fsub float 1.0, %v
-  %x0 = fmul float %um, %bx
-  %x1 = fmul float %u, %bx
-  %y0 = fmul float %vm, %by
-  %y1 = fmul float %v, %by
-  %xs = fsub float %x1, %x0
-  %ys = fsub float %y1, %y0
-  %dx = fmul float %xs, %p0
-  %dy = fmul float %ys, %p0
-  %xx = fmul float %dx, %dx
-  %yy = fmul float %dy, %dy
-  %xy = fadd float %xx, %yy
-  %len2 = fadd float %xy, 1.0
-  %length = call float @llvm.sqrt.f32(float %len2)
-  %ct = fdiv float 1.0, %length
-  %ct2 = fmul float %ct, %ct
-  %jac = fmul float %ct2, %ct
+  %jac = call float @pbrt_projection_jacobian(i32 %x, i32 %y, i32 %w, i32 %h, float %p0, float %p1)
   %jac4 = call <4 x float> @splat4(float %jac)
   %proj = fmul <4 x float> %L, %jac4
   br label %add

@@ -162,6 +162,8 @@ declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare i32 @pbrt_image_read(ptr, ptr)
+declare i32 @lml_img_clone(ptr, ptr)
+declare void @pbrt_goniometric_map(ptr)
 declare void @lml_img_free(ptr)
 declare i32 @lml_pfm_decode(ptr, i64, ptr)
 declare i32 @lml_qoi_decode(ptr, i64, ptr)
@@ -1477,6 +1479,7 @@ entry:
   %sc_p = alloca %struct.PbrtScene, align 16
   %sc_w = alloca %struct.PbrtScene, align 16
   %img = alloca %struct.PbrtImage, align 8
+  %gonio_img = alloca %struct.PbrtImage, align 8
   %lt = alloca %struct.PbrtLight, align 16
   call void @p6_begin(ptr @t_camlt)
 
@@ -1744,7 +1747,13 @@ test_lights:
   %kpr2 = icmp eq i32 %v_pbk, 0
   call void @p6_check(i1 %kpr2)
 
-  ; 2. Goniometric light (kind=7): verify RGB average (2.0+1.5+1.0)/3 = 1.5 vs null-img baseline (NOT ch0=2.0)
+  ; Apply the scene loader's RGB-to-scalar conversion before sampling.
+  store %struct.PbrtImage zeroinitializer, ptr %gonio_img, align 8
+  %cloned = call i32 @lml_img_clone(ptr %img, ptr %gonio_img)
+  %has_clone = icmp ne i32 %cloned, 0
+  call void @p6_check(i1 %has_clone)
+  call void @pbrt_goniometric_map(ptr %gonio_img)
+  store ptr %gonio_img, ptr %lf11, align 8
   store i32 7, ptr %lf0, align 4
   call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f %wb)
   %ref_g = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 2.0)
@@ -1762,6 +1771,8 @@ test_lights:
   %kgn1 = call i1 @p6_near(float %gn_rat, float 1.5, float f0x3A83126F)
   call void @p6_check(i1 %kgn0)
   call void @p6_check(i1 %kgn1)
+  call void @pbrt_light_free(ptr %lt)
+  call void @lml_img_free(ptr %gonio_img)
 
   ; 3. PortalImageInfinite (kind=8): portal quad at z=4, x,y in [-1,1], portalFrame.z = Cross(p3-p0, p1-p0) = (0,0,+1)
   %ptl = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr ([4 x %struct.Vec3f], ptr null, i32 1) to i64))

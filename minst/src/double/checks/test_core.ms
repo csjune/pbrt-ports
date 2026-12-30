@@ -768,6 +768,8 @@ fn test_mapped_emitters() {
         let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
         check_mapped_emission(light, mem.f64_from_bits(0xbf951a378f8b3ce0), mem.f64_from_bits(0x3fc0b3ea21a6f56c), mem.f64_from_bits(0x3fb464d2eb8a53b7), mem.f64_from_bits(0x3fb464d2eb8a53b7))
         check_mapped_emission(light + layout.PBRT_LIGHT_SIZE, mem.f64_from_bits(0x3fb5322abf1a1900), mem.f64_from_bits(0x3f989e7fd7e5a0b7), mem.f64_from_bits(0x3fb8008dc9afc64d), mem.f64_from_bits(0x3fb8008dc9afc64d))
+        check_mapped_emission(light + layout.PBRT_LIGHT_SIZE * 2, mem.f64_from_bits(0x3fe7c3bdd9ae35b2), mem.f64_from_bits(0x3fcbaf080713c50c), mem.f64_from_bits(0x3ff084c58a72bc0e), mem.f64_from_bits(0x3ff084c58a72bc0e))
+        check_mapped_emission(light + layout.PBRT_LIGHT_SIZE * 3, mem.f64_from_bits(0x3fe8e4f75402af40), mem.f64_from_bits(0x3fb59428d9f52af8), mem.f64_from_bits(0x3fe823f051ecf6db), mem.f64_from_bits(0x3fe823f051ecf6db))
     }
     scene.scene_free(sc)
     c_end()

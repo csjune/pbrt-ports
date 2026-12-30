@@ -6,6 +6,7 @@ use checks.scene_files
 use formats.display
 use formats.image
 use formats.nanovdb
+use formats.pyramid
 use formats.ptex
 use integrators.path
 use integrators.wavefront
@@ -1032,6 +1033,12 @@ fn t_p6_cam_lights() {
     let ref_bk: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -2.0)
     let sp_bk: rec.LightLiSample = lights.light_sample_li(lt, 0, ref_bk, fwd, ul, 0.5, lams, 0)
     p6_check(sp_bk.valid == 0)
+    // Apply the scene loader's RGB-to-scalar conversion before sampling.
+    let gonio_img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    mem.fill(gonio_img, 0, layout.PBRT_IMAGE_SIZE)
+    p6_check(ffi.lml_img_clone(img, gonio_img) != 0)
+    pyramid.goniometric_map(gonio_img)
+    mem.store_usize(lf11, gonio_img)
     mem.store_i32(lf0, 7)
     light_setup.light_preprocess(lt, 0, wb)
     let ref_g: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 2.0)
@@ -1046,6 +1053,8 @@ fn t_p6_cam_lights() {
     let kgn1: bool = p6_near(gn_rat, 1.5, 0.0010000000474974513)
     p6_check(kgn0)
     p6_check(kgn1)
+    lights.light_free(lt)
+    ffi.lml_img_free(gonio_img)
     let ptl: usize = ffi.lml_alloc_zero(96 as i64)
     let pq0: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, 4.0)
     let pq1: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 4.0)

@@ -4205,6 +4205,10 @@ incident:
   call void @check_mapped_emission(ptr %source0, float f0xBCA8D210, float f0x3E059F56, float f0x3DA32697, float f0x3DA32697)
   %source1 = getelementptr %struct.PbrtLight, ptr %light, i64 1
   call void @check_mapped_emission(ptr %source1, float f0x3DA9914C, float f0x3CC4F3F2, float f0x3DC0046F, float f0x3DC00471)
+  %source2 = getelementptr %struct.PbrtLight, ptr %light, i64 2
+  call void @check_mapped_emission(ptr %source2, float f0x3F3E1DEC, float f0x3E5D7847, float f0x3F842630, float f0x3F84262F)
+  %source3 = getelementptr %struct.PbrtLight, ptr %light, i64 3
+  call void @check_mapped_emission(ptr %source3, float f0x3F4727B9, float f0x3DACA15C, float f0x3F411F7F, float f0x3F411F7C)
   br label %end
 end:
   call void @pbrt_scene_free(ptr %sc)

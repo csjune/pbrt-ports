@@ -380,7 +380,58 @@ pub fn image_infinite_le_uv(light: usize, map_value: usize, uv: rec.Vec2f, lams:
     return L
 }
 
-fn image_le_uv(img: usize, packed: usize, oct: bool, scale: f32, uv: rec.Vec2f, lams: rec.F32x4) -> rec.F32x4 {
+// Projectors use the screen rectangle as the density domain. Preserve the
+// perspective transform's separate reciprocal and homogeneous division.
+pub fn projection_extent(aspect: f32) -> rec.Vec2f {
+    if aspect > 1.0 { return rec.Vec2f { x: aspect, y: 1.0 } }
+    return rec.Vec2f { x: 1.0, y: 1.0 as f32 / aspect }
+}
+
+pub fn projection_screen(uv: rec.Vec2f, aspect: f32) -> rec.Vec2f {
+    let b = projection_extent(aspect)
+    let x = (1.0 as f32 - uv.x) * -b.x + uv.x * b.x
+    let y = (1.0 as f32 - uv.y) * -b.y + uv.y * b.y
+    return rec.Vec2f { x, y }
+}
+
+pub fn projection_offset(ps: rec.Vec2f, aspect: f32) -> rec.Vec2f {
+    let b = projection_extent(aspect)
+    return rec.Vec2f { x: (ps.x + b.x) / (2.0 as f32 * b.x), y: (ps.y + b.y) / (2.0 as f32 * b.y) }
+}
+
+pub fn projection_uv(w: rec.Vec3f, tangent: f32, aspect: f32) -> rec.Vec2f {
+    let invalid = rec.Vec2f { x: -1.0, y: -1.0 }
+    if !(w.z >= 0.001 as f32) || !(tangent > 0.0) || !(aspect > 0.0) { return invalid }
+    let k = 1.0 as f32 / tangent
+    let ps = rec.Vec2f { x: k * w.x / w.z, y: k * w.y / w.z }
+    let b = projection_extent(aspect)
+    if !(ffi.fabs_f32(ps.x) <= b.x && ffi.fabs_f32(ps.y) <= b.y) { return invalid }
+    return projection_offset(ps, aspect)
+}
+
+pub fn projection_ray(ps: rec.Vec2f, tangent: f32) -> rec.Vec3f {
+    let k = 1.0 as f32 / (1.0 as f32 / tangent)
+    let wp = 1.0 as f32 / (0.001 as f32)
+    let w = rec.Vec3f { x: k * ps.x / wp, y: k * ps.y / wp, z: 1.0 as f32 / wp }
+    return linalg_shims.vec3_normalize(w)
+}
+
+pub fn projection_jacobian(x: i32, y: i32, width: i32, height: i32, tangent: f32, aspect: f32) -> f32 {
+    // Image::GetSamplingDistribution evaluates raster fractions in float.
+    let u = ((x as f32 + 0.5 as f32) / width as f32) as f32
+    let v = ((y as f32 + 0.5 as f32) / height as f32) as f32
+    let ps = projection_screen(rec.Vec2f { x: u, y: v }, aspect)
+    let w = projection_ray(ps, tangent)
+    return (w.z * w.z) * w.z
+}
+
+pub fn projection_pdf(density: f32, z: f32, tangent: f32, aspect: f32) -> f32 {
+    let extent = if aspect > 1.0 { aspect } else { 1.0 as f32 / aspect }
+    let area = (4.0 as f32 * (tangent * tangent)) * extent
+    return (density * (4.0 as f32 * extent)) / (area * ((z * z) * z))
+}
+
+pub fn image_le_uv(img: usize, packed: usize, oct: bool, scale: f32, uv: rec.Vec2f, lams: rec.F32x4) -> rec.F32x4 {
     let w: i32 = mem.load_i32(img + layout.PBRT_IMAGE_WIDTH)
     let h: i32 = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
     let wb: bool = w <= 0
@@ -981,47 +1032,16 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             }
             let wi_pr: rec.Vec3f = linalg_shims.vec3_normalize(dv_pr)
             let nwi_pr: rec.Vec3f = linalg_shims.vec3_neg(wi_pr)
-            let wl_pr0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nwi_pr)
-            let wl_pr: rec.Vec3f = linalg_shims.vec3_normalize(wl_pr0)
-            let wlz: f32 = wl_pr.z
-            if wlz <= 0.001 as f32 {
-                return rec.zero_light_li_sample()
-            }
-            let thf: f32 = mem.load_f32(f6)
-            let asp: f32 = mem.load_f32(f7)
-            let wlx: f32 = wl_pr.x
-            let wly: f32 = wl_pr.y
-            let den_p: f32 = wlz * thf
-            let dp_bad: bool = !(den_p > 0.0 as f32)
-            if dp_bad || !(asp > 0.0 as f32) {
-                return rec.zero_light_li_sample()
-            }
-            let sx: f32 = wlx / den_p
-            let sy: f32 = wly / den_p
-            let ag1: bool = asp > 1.0 as f32
-            let iasp: f32 = 1.0 as f32 / asp
-            let bx: f32 = if ag1 { asp } else { 1.0 as f32 }
-            let by: f32 = if ag1 { 1.0 as f32 } else { iasp }
-            let asx: f32 = ffi.fabs_f32(sx)
-            let asy: f32 = ffi.fabs_f32(sy)
-            let ox: bool = asx > bx
-            if ox || (asy > by) {
-                return rec.zero_light_li_sample()
-            }
-            let u_pr0: f32 = sx / bx
-            let v_pr0: f32 = sy / by
-            let u_pr1: f32 = u_pr0 + 1.0 as f32
-            let v_pr1: f32 = 1.0 as f32 - v_pr0
-            let u_pr: f32 = 0.5 as f32 * u_pr1
-            let v_pr: f32 = 0.5 as f32 * v_pr1
-            let uv_pr0: rec.Vec2f = rec.Vec2f { x: u_pr, y: 0.0 }
-            let uv_pr: rec.Vec2f = vec.with_vec2f_1(uv_pr0, v_pr)
+            let wl = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, nwi_pr)
+            let uv_pr = projection_uv(wl, mem.load_f32(f6), mem.load_f32(f7))
+            if uv_pr.x < 0.0 { return rec.zero_light_li_sample() }
             let img_pr: usize = mem.load_usize(f11)
             if img_pr == 0 {
                 return rec.zero_light_li_sample()
             }
             let intensity = image_le_uv(img_pr, 0, false, scale, uv_pr, lams)
             let L_pr = vec.fdiv_f32x4(intensity, splat4(d2_pr))
+            if spectrum.spec_is_black(L_pr) != 0 { return rec.zero_light_li_sample() }
             let rpr0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), L_pr)
             let rpr1: rec.LightLiSample = vec.with_light_li_sample_1(rpr0, wi_pr)
             let rpr2: rec.LightLiSample = vec.with_light_li_sample_2(rpr1, 1.0 as f32)
@@ -2249,14 +2269,10 @@ pub fn image_phi(img: usize, packed: usize, lambda: rec.F32x4, scale: f32, p0: f
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
     let has_pack: bool = packed != 0
-    let wf: f32 = w as f32
-    let hf: f32 = h as f32
     let p02: f32 = p0 * p0
     let aspect: f32 = if project { p1 } else { 1.0 as f32 }
     let ia: f32 = 1.0 as f32 / aspect
     let wide: bool = aspect > 1.0 as f32
-    let bx: f32 = if wide { aspect } else { 1.0 as f32 }
-    let by: f32 = if wide { 1.0 as f32 } else { ia }
     let extent: f32 = if wide { aspect } else { ia }
     let proj_scale: f32 = scale * ((4.0 as f32 * p02) * extent)
     let factor: f32 = if project { proj_scale } else { ((12.566371 as f32 * 3.1415927 as f32) * p02) * scale }
@@ -2293,26 +2309,7 @@ pub fn image_phi(img: usize, packed: usize, lambda: rec.F32x4, scale: f32, p0: f
         let L: rec.F32x4 = image_illuminant(img, rgb, lambda)
         var value: rec.F32x4 = rec.zero_f32x4()
         if project {
-            let xf: f32 = x as u32 as f32
-            let yf: f32 = y as u32 as f32
-            let xc: f32 = xf + 0.5 as f32
-            let yc: f32 = yf + 0.5 as f32
-            let u: f32 = xc / wf
-            let v: f32 = yc / hf
-            let um: f32 = 1.0 as f32 - u
-            let vm: f32 = 1.0 as f32 - v
-            let x0: f32 = um * bx
-            let x1: f32 = u * bx
-            let y0: f32 = vm * by
-            let y1: f32 = v * by
-            let xs: f32 = x1 - x0
-            let ys: f32 = y1 - y0
-            let dx: f32 = xs * p0
-            let dy: f32 = ys * p0
-            let xx: f32 = dx * dx
-            let length: f32 = ffi.sqrt_f32((xx + (dy * dy)) + 1.0 as f32)
-            let ct: f32 = 1.0 as f32 / length
-            let jac4: rec.F32x4 = splat4((ct * ct) * ct)
+            let jac4 = splat4(projection_jacobian(x, y, w, h, p0, p1))
             let proj: rec.F32x4 = vec.fmul_f32x4(L, jac4)
             value = proj
         } else {

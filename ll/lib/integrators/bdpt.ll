@@ -325,33 +325,6 @@ scale:
   ret float %splat_sc
 }
 
-; NaN/Inf-safe clamped fptosi -> [0, max_v] (D3-H17)
-define internal i32 @bdpt_safe_fptosi_clamped(float %v, i32 %max_v) nounwind memory(none) alwaysinline {
-entry:
-  %hi_ok = icmp sgt i32 %max_v, 0
-  %hi = select i1 %hi_ok, i32 %max_v, i32 0
-  %sub = fsub float %v, %v
-  %fin = fcmp oeq float %sub, 0.0
-  %ge0 = fcmp oge float %v, 0.0
-  %ok_lo = and i1 %fin, %ge0
-  br i1 %ok_lo, label %chk_hi, label %ret0
-chk_hi:
-  %hif = sitofp i32 %hi to float
-  %gt_hi = fcmp oge float %v, %hif
-  br i1 %gt_hi, label %ret_hi, label %conv
-conv:
-  %iv = fptosi float %v to i32
-  %cl0 = icmp slt i32 %iv, 0
-  %iv1 = select i1 %cl0, i32 0, i32 %iv
-  %cl1 = icmp sgt i32 %iv1, %hi
-  %iv2 = select i1 %cl1, i32 %hi, i32 %iv1
-  ret i32 %iv2
-ret_hi:
-  ret i32 %hi
-ret0:
-  ret i32 0
-}
-
 ; Veach shading-normal non-symmetry correction factor for TransportMode::Importance (D3-M1)
 define internal float @bdpt_correct_shading_normal(%struct.Vec3f %ng, %struct.Vec3f %ns, %struct.Vec3f %wo, %struct.Vec3f %wi, i32 %mode) nounwind memory(none) {
 entry:
@@ -1182,49 +1155,12 @@ entry:
   ret i32 %r
 }
 
-define internal <4 x float> @bdpt_img_le_uv(ptr %img, float %scale, %struct.Vec2f %uv, <4 x float> %lams) nounwind memory(read) {
-entry:
-  %inull = icmp eq ptr %img, null
-  br i1 %inull, label %ret0, label %load_wh
-load_wh:
-  %wp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 0
-  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
-  %w = load i32, ptr %wp, align 4
-  %h = load i32, ptr %hp, align 4
-  %wb = icmp sle i32 %w, 0
-  %hb = icmp sle i32 %h, 0
-  %whb = or i1 %wb, %hb
-  br i1 %whb, label %ret0, label %eval
-eval:
-  %u = extractvalue %struct.Vec2f %uv, 0
-  %v = extractvalue %struct.Vec2f %uv, 1
-  %wf = sitofp i32 %w to float
-  %hf = sitofp i32 %h to float
-  %xf = fmul float %u, %wf
-  %yf = fmul float %v, %hf
-  %xfl = call float @llvm.floor.f32(float %xf)
-  %yfl = call float @llvm.floor.f32(float %yf)
-  %wm1 = sub i32 %w, 1
-  %hm1 = sub i32 %h, 1
-  %ix = call i32 @bdpt_safe_fptosi_clamped(float %xfl, i32 %wm1)
-  %iy = call i32 @bdpt_safe_fptosi_clamped(float %yfl, i32 %hm1)
-  %r0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 0, i32 3)
-  %g0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 1, i32 3)
-  %b0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 2, i32 3)
-  %r_p = fcmp ogt float %r0, 0.0
-  %g_p = fcmp ogt float %g0, 0.0
-  %b_p = fcmp ogt float %b0, 0.0
-  %r = select i1 %r_p, float %r0, float 0.0
-  %g = select i1 %g_p, float %g0, float 0.0
-  %b = select i1 %b_p, float %b0, float 0.0
-  %rgb = call %struct.Vec3f @pbrt_vec3_make(float %r, float %g, float %b)
-  %spec = call <4 x float> @pbrt_image_illuminant(ptr %img, %struct.Vec3f %rgb, <4 x float> %lams)
-  %vs = call <4 x float> @splat4(float %scale)
-  %res = fmul <4 x float> %spec, %vs
-  ret <4 x float> %res
-ret0:
-  ret <4 x float> zeroinitializer
-}
+declare <4 x float> @pbrt_image_le_uv(ptr, ptr, i1, float, %struct.Vec2f, <4 x float>) nounwind memory(read)
+declare %struct.Vec2f @pbrt_projection_screen(%struct.Vec2f, float) nounwind memory(none)
+declare %struct.Vec2f @pbrt_projection_offset(%struct.Vec2f, float) nounwind memory(none)
+declare %struct.Vec2f @pbrt_projection_uv(%struct.Vec3f, float, float) nounwind memory(none)
+declare %struct.Vec3f @pbrt_projection_ray(%struct.Vec2f, float) nounwind memory(none)
+declare float @pbrt_projection_pdf(float, float, float, float) nounwind memory(none)
 
 declare float @pbrt_area_pdf(ptr, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_sample_area_pdf(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr captures(none), ptr captures(none)) nounwind
@@ -1394,50 +1330,32 @@ entry:
 
 le_proj:
   %img_pr = load ptr, ptr %f11, align 8
-  %no_ipr = icmp eq ptr %img_pr, null
-  br i1 %no_ipr, label %fail, label %lpr_ok
-lpr_ok:
-  %pos_pr = load %struct.Vec3f, ptr %f4, align 4
+  %pc_pr = load ptr, ptr %f12, align 8
   %thf_pr = load float, ptr %f6, align 4
   %asp_pr = load float, ptr %f7, align 4
-  %asp_bad = fcmp ule float %asp_pr, 0.0
-  br i1 %asp_bad, label %fail, label %lpr_ok2
-lpr_ok2:
-  %ag1_pr = fcmp ogt float %asp_pr, 1.0
-  %iasp_pr = fdiv float 1.0, %asp_pr
-  %bx_pr = select i1 %ag1_pr, float %asp_pr, float 1.0
-  %by_pr = select i1 %ag1_pr, float 1.0, float %iasp_pr
-  %ab_pr = fmul float %bx_pr, %by_pr
-  %th2_pr = fmul float %thf_pr, %thf_pr
-  %a0_pr = fmul float 4.0, %ab_pr
-  %az1_pr = fmul float %a0_pr, %th2_pr
-  %bad_az = fcmp ule float %az1_pr, 0.0
-  br i1 %bad_az, label %fail, label %lpr_eval
-lpr_eval:
-  %u_pr = extractvalue %struct.Vec2f %u1, 0
-  %v_pr = extractvalue %struct.Vec2f %u1, 1
-  %sx0_pr.mul = fmul float 2.0, %u_pr
-  %sx0_pr = fadd float -1.0, %sx0_pr.mul
-  %sy0_pr.mul = fmul float -2.0, %v_pr
-  %sy0_pr = fadd float 1.0, %sy0_pr.mul
-  %sx_pr = fmul float %sx0_pr, %bx_pr
-  %sy_pr = fmul float %sy0_pr, %by_pr
-  %dx_pr = fmul float %sx_pr, %thf_pr
-  %dy_pr = fmul float %sy_pr, %thf_pr
-  %dl_pr = call %struct.Vec3f @pbrt_vec3_make(float %dx_pr, float %dy_pr, float 1.0)
-  %wl_pr = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dl_pr)
-  %ct_pr = extractvalue %struct.Vec3f %wl_pr, 2
-  %ct2_pr = fmul float %ct_pr, %ct_pr
-  %ct3_pr = fmul float %ct2_pr, %ct_pr
-  %pd_den = fmul float %az1_pr, %ct3_pr
-  %pd_bad = fcmp ule float %pd_den, 0.0
-  br i1 %pd_bad, label %fail, label %lpr_fin
+  %has_img_pr = icmp ne ptr %img_pr, null
+  %has_map_pr = icmp ne ptr %pc_pr, null
+  %ready_pr = and i1 %has_img_pr, %has_map_pr
+  %ta_pr = fcmp ogt float %thf_pr, 0.0
+  %ap_pr = fcmp ogt float %asp_pr, 0.0
+  %size_pr = and i1 %ta_pr, %ap_pr
+  %ok_pr = and i1 %ready_pr, %size_pr
+  br i1 %ok_pr, label %lpr_sample, label %fail
+lpr_sample:
+  %uv_pr = call %struct.Vec2f @pbrt_pc2d_sample(ptr %pc_pr, %struct.Vec2f %u1, ptr %map_pdf)
+  %density_pr = load float, ptr %map_pdf, align 4
+  %positive_pr = fcmp ogt float %density_pr, 0.0
+  br i1 %positive_pr, label %lpr_fin, label %fail
 lpr_fin:
-  %pdir_pr = fdiv float 1.0, %pd_den
-  %m_pr = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
-  %dir_pr0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_pr, %struct.Vec3f %wl_pr)
-  %dir_pr = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dir_pr0)
-  %L_pr = call <4 x float> @bdpt_img_le_uv(ptr %img_pr, float %scale, %struct.Vec2f %u1, <4 x float> %lams)
+  %ps_pr = call %struct.Vec2f @pbrt_projection_screen(%struct.Vec2f %uv_pr, float %asp_pr)
+  %wl_pr = call %struct.Vec3f @pbrt_projection_ray(%struct.Vec2f %ps_pr, float %thf_pr)
+  %ct_pr = extractvalue %struct.Vec3f %wl_pr, 2
+  %pdir_pr = call float @pbrt_projection_pdf(float %density_pr, float %ct_pr, float %thf_pr, float %asp_pr)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %f1, %struct.Vec3f zeroinitializer, %struct.Vec3f %wl_pr, float f0x7F800000, ptr %pt_a, ptr %pn_a, ptr %map_pdf)
+  %pos_pr = load %struct.Vec3f, ptr %pt_a, align 4
+  %dir_pr = load %struct.Vec3f, ptr %pn_a, align 4
+  %tex_pr = call %struct.Vec2f @pbrt_projection_offset(%struct.Vec2f %ps_pr, float %asp_pr)
+  %L_pr = call <4 x float> @pbrt_image_le_uv(ptr %img_pr, ptr null, i1 false, float %scale, %struct.Vec2f %tex_pr, <4 x float> %lams)
   br label %store_out
 
 le_gonio:
@@ -1708,47 +1626,19 @@ p_proj:
   %wl_p0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_pr, %struct.Vec3f %d)
   %wl_p = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_p0)
   %wlz_p = extractvalue %struct.Vec3f %wl_p, 2
-  %zbad_p = fcmp ole float %wlz_p, f0x3A83126F
-  br i1 %zbad_p, label %ret0, label %ppr_chk
-ppr_chk:
   %thf_p = load float, ptr %f6, align 4
   %asp_p = load float, ptr %f7, align 4
-  %athf_p = call float @llvm.fabs.f32(float %thf_p)
-  %thf_pb = fcmp ule float %athf_p, f0x2B8CBCCC
-  %asp_pb = fcmp ule float %asp_p, 0.0
-  %ppr_bad = or i1 %thf_pb, %asp_pb
-  br i1 %ppr_bad, label %ret0, label %ppr_chk2
-ppr_chk2:
-  %wlx_p = extractvalue %struct.Vec3f %wl_p, 0
-  %wly_p = extractvalue %struct.Vec3f %wl_p, 1
-  %den_p = fmul float %wlz_p, %thf_p
-  %sx_p = fdiv float %wlx_p, %den_p
-  %sy_p = fdiv float %wly_p, %den_p
-  %ag1_p = fcmp ogt float %asp_p, 1.0
-  %iasp_p = fdiv float 1.0, %asp_p
-  %bx_p = select i1 %ag1_p, float %asp_p, float 1.0
-  %by_p = select i1 %ag1_p, float 1.0, float %iasp_p
-  %asx_p = call float @llvm.fabs.f32(float %sx_p)
-  %asy_p = call float @llvm.fabs.f32(float %sy_p)
-  %ox_p = fcmp ugt float %asx_p, %bx_p
-  %oy_p = fcmp ugt float %asy_p, %by_p
-  %oob_p = or i1 %ox_p, %oy_p
-  br i1 %oob_p, label %ret0, label %ppr_fin
-ppr_fin:
-  %ab_p = fmul float %bx_p, %by_p
-  %th2_p = fmul float %thf_p, %thf_p
-  %a0_p = fmul float 4.0, %ab_p
-  %az1_p = fmul float %a0_p, %th2_p
-  %bad_azp = fcmp ule float %az1_p, 0.0
-  br i1 %bad_azp, label %ret0, label %ppr_ok
-ppr_ok:
-  %c2_p = fmul float %wlz_p, %wlz_p
-  %c3_p = fmul float %c2_p, %wlz_p
-  %pden_p = fmul float %az1_p, %c3_p
-  %pden_b = fcmp ule float %pden_p, 0.0
-  br i1 %pden_b, label %ret0, label %ppr_st
+  %uv_p = call %struct.Vec2f @pbrt_projection_uv(%struct.Vec3f %wl_p, float %thf_p, float %asp_p)
+  %u_p = extractvalue %struct.Vec2f %uv_p, 0
+  %inside_p = fcmp oge float %u_p, 0.0
+  br i1 %inside_p, label %ppr_map, label %ret0
+ppr_map:
+  %map_p = load ptr, ptr %f12, align 8
+  %density_p = call float @pbrt_pc2d_pdf(ptr %map_p, %struct.Vec2f %uv_p)
+  %positive_p = fcmp ogt float %density_p, 0.0
+  br i1 %positive_p, label %ppr_st, label %ret0
 ppr_st:
-  %pd_pr = fdiv float 1.0, %pden_p
+  %pd_pr = call float @pbrt_projection_pdf(float %density_p, float %wlz_p, float %thf_p, float %asp_p)
   store float 0.0, ptr %out_pdf_pos, align 4
   store float %pd_pr, ptr %out_pdf_dir, align 4
   ret void

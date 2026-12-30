@@ -274,6 +274,7 @@ pub extern fn lml_img_decode_with_flags(arg0: ptr, arg1: i64, arg2: ptr, arg3: i
 
 pub extern fn lml_img_encode(arg0: ptr, arg1: i32, arg2: ptr, arg3: ptr) -> i32
 
+pub extern fn lml_img_clone(arg0: ptr, arg1: ptr) -> i32
 pub extern fn lml_img_free(arg0: ptr)
 
 pub extern fn lml_img_get_channel(arg0: ptr, arg1: i32, arg2: i32, arg3: i32, arg4: i32) -> f32

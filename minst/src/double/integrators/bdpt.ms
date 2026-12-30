@@ -4,7 +4,6 @@ use abi.layout
 use abi.records as rec
 use integrators.diffuse
 use formats.image
-use formats.image_io
 use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
@@ -52,21 +51,6 @@ fn bdpt_compute_splat_scale(sc: usize, continuous: bool) -> f64 {
     let ca_ok: bool = ca > 0.0
     let splat_sc: f64 = if ca_ok { fa / ca } else { 1.0 }
     return splat_sc
-}
-
-// NaN/Inf-safe clamped fptosi -> [0, max_v] (D3-H17)
-fn bdpt_safe_fptosi_clamped(v: f64, max_v: i32) -> i32 {
-    let hi: i32 = if max_v > 0 { max_v } else { 0 }
-    let fin: bool = (v - v) == 0.0
-    if !(fin && (v >= 0.0)) {
-        return 0
-    }
-    if v >= hi as f64 {
-        return hi
-    }
-    let iv: i32 = v as i32
-    let iv1: i32 = if iv < 0 { 0 } else { iv }
-    return if iv1 > hi { hi } else { iv1 }
 }
 
 // Veach shading-normal non-symmetry correction factor for TransportMode::Importance (D3-M1)
@@ -446,38 +430,6 @@ fn light_is_infinite(light: usize) -> i32 {
     return (a || (k5 || k8)) as i32
 }
 
-fn bdpt_img_le_uv(img: usize, scale: f64, uv: rec.Vec2f, lams: rec.F64x4) -> rec.F64x4 {
-    if img == 0 {
-        return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    }
-    let w: i32 = mem.load_i32(img + layout.PBRT_IMAGE_WIDTH)
-    let h: i32 = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
-    let wb: bool = w <= 0
-    if wb || (h <= 0) {
-        return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    }
-    let xf: f64 = uv.x * w as f64
-    let yf: f64 = uv.y * h as f64
-    let xfl: f64 = ffi.floor_f64(xf)
-    let yfl: f64 = ffi.floor_f64(yf)
-    let wm1: i32 = w - 1
-    let hm1: i32 = h - 1
-    let ix: i32 = bdpt_safe_fptosi_clamped(xfl, wm1)
-    let iy: i32 = bdpt_safe_fptosi_clamped(yfl, hm1)
-    let r0: f64 = image_io.image_get_channel(img, ix, iy, 0, 3)
-    let g0: f64 = image_io.image_get_channel(img, ix, iy, 1, 3)
-    let b0: f64 = image_io.image_get_channel(img, ix, iy, 2, 3)
-    let r_p: bool = r0 > 0.0
-    let g_p: bool = g0 > 0.0
-    let b_p: bool = b0 > 0.0
-    let r: f64 = if r_p { r0 } else { 0.0 }
-    let g: f64 = if g_p { g0 } else { 0.0 }
-    let rgb: rec.Vec3f = linalg_shims.vec3_make(r, g, if b_p { b0 } else { 0.0 })
-    let spec: rec.F64x4 = lights.image_illuminant(img, rgb, lams)
-    let vs: rec.F64x4 = splat4(scale)
-    return vec.fmul_f64x4(spec, vs)
-}
-
 fn spot_smooth_pdf(x: f64, a: f64, b: f64) -> f64 {
     if x < a || x > b || a >= b {
         return 0.0
@@ -735,46 +687,26 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
             }
         }
         6 => {
-            let img_pr: usize = mem.load_usize(f11)
-            if img_pr != 0 {
-                let pos_pr: rec.Vec3f = codec.read_vec3f(f4)
-                let thf_pr: f64 = mem.load_f64(f6)
-                let asp_pr: f64 = mem.load_f64(f7)
-                if asp_pr > 0.0 {
-                    let ag1_pr: bool = asp_pr > 1.0
-                    let iasp_pr: f64 = 1.0 / asp_pr
-                    let bx_pr: f64 = if ag1_pr { asp_pr } else { 1.0 }
-                    let by_pr: f64 = if ag1_pr { 1.0 } else { iasp_pr }
-                    let ab_pr: f64 = bx_pr * by_pr
-                    let th2_pr: f64 = thf_pr * thf_pr
-                    let az1_pr: f64 = (4.0 * ab_pr) * th2_pr
-                    if az1_pr > 0.0 {
-                        let sx0_pr: f64 = -1.0 + (2.0 * u1.x)
-                        let sy0_pr: f64 = 1.0 + (-2.0 * u1.y)
-                        let sx_pr: f64 = sx0_pr * bx_pr
-                        let sy_pr: f64 = sy0_pr * by_pr
-                        let dx_pr: f64 = sx_pr * thf_pr
-                        let dl_pr: rec.Vec3f = linalg_shims.vec3_make(dx_pr, sy_pr * thf_pr, 1.0)
-                        let wl_pr: rec.Vec3f = linalg_shims.vec3_normalize(dl_pr)
-                        let ct_pr: f64 = wl_pr.z
-                        let pd_den: f64 = az1_pr * ((ct_pr * ct_pr) * ct_pr)
-                        if pd_den > 0.0 {
-                            let pdir_pr: f64 = 1.0 / pd_den
-                            let dir_pr0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_MATRIX, wl_pr)
-                            let dir_pr: rec.Vec3f = linalg_shims.vec3_normalize(dir_pr0)
-                            let L_pr: rec.F64x4 = bdpt_img_le_uv(img_pr, scale, u1, lams)
-                            out_L = L_pr
-                            out_p = pos_pr
-                            out_d = dir_pr
-                            out_n = rec.zero_vec3f()
-                            out_pp = 1.0
-                            out_pd = pdir_pr
-                            out_hn = 0
-                            out_uv = rec.zero_vec2f()
-                            visit_store_out = true
-                        }
-                    }
-                }
+            let img = mem.load_usize(f11)
+            let dist = mem.load_usize(f12)
+            let tangent = mem.load_f64(f6)
+            let aspect = mem.load_f64(f7)
+            let uv = lights.pc2d_sample(dist, u1, map_pdf)
+            let density = mem.load_f64(map_pdf)
+            if img != 0 && density > 0.0 && tangent > 0.0 && aspect > 0.0 {
+                let ps = lights.projection_screen(uv, aspect)
+                let wl = lights.projection_ray(ps, tangent)
+                let far = mem.f64_from_bits(0x7ff0000000000000)
+                linalg_shims.mat4_apply_ray_tmax(f1, rec.zero_vec3f(), wl, far, pt_a, pn_a, map_pdf)
+                out_L = lights.image_le_uv(img, 0, false, scale, lights.projection_offset(ps, aspect), lams)
+                out_p = codec.read_vec3f(pt_a)
+                out_d = codec.read_vec3f(pn_a)
+                out_n = rec.zero_vec3f()
+                out_pp = 1.0
+                out_pd = lights.projection_pdf(density, wl.z, tangent, aspect)
+                out_hn = 0
+                out_uv = rec.zero_vec2f()
+                visit_store_out = true
             }
         }
         7 => {
@@ -964,39 +896,17 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
         6 => {
             let wl_p0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
             let wl_p: rec.Vec3f = linalg_shims.vec3_normalize(wl_p0)
-            let wlz_p: f64 = wl_p.z
-            if !(wlz_p <= 0.001) {
-                let thf_p: f64 = mem.load_f64(f6)
-                let asp_p: f64 = mem.load_f64(f7)
-                let athf_p: f64 = ffi.fabs_f64(thf_p)
-                let thf_pb: bool = !(athf_p > 1e-12)
-                if !(thf_pb || !(asp_p > 0.0)) {
-                    let den_p: f64 = wlz_p * thf_p
-                    let sx_p: f64 = wl_p.x / den_p
-                    let sy_p: f64 = wl_p.y / den_p
-                    let ag1_p: bool = asp_p > 1.0
-                    let iasp_p: f64 = 1.0 / asp_p
-                    let bx_p: f64 = if ag1_p { asp_p } else { 1.0 }
-                    let by_p: f64 = if ag1_p { 1.0 } else { iasp_p }
-                    let asx_p: f64 = ffi.fabs_f64(sx_p)
-                    let asy_p: f64 = ffi.fabs_f64(sy_p)
-                    let ox_p: bool = !(asx_p <= bx_p)
-                    if !(ox_p || !(asy_p <= by_p)) {
-                        let ab_p: f64 = bx_p * by_p
-                        let th2_p: f64 = thf_p * thf_p
-                        let az1_p: f64 = (4.0 * ab_p) * th2_p
-                        if az1_p > 0.0 {
-                            let pden_p: f64 = az1_p * ((wlz_p * wlz_p) * wlz_p)
-                            if pden_p > 0.0 {
-                                let pd_pr: f64 = 1.0 / pden_p
-                                mem.store_f64(out_pdf_pos, 0.0)
-                                mem.store_f64(out_pdf_dir, pd_pr)
-                                return
-                            }
-                        }
-                    }
-                }
+            let tangent = mem.load_f64(f6)
+            let aspect = mem.load_f64(f7)
+            let uv = lights.projection_uv(wl_p, tangent, aspect)
+            var pdf: f64 = 0.0
+            if uv.x >= 0.0 {
+                let density = lights.pc2d_pdf(mem.load_usize(f12), uv)
+                if density > 0.0 { pdf = lights.projection_pdf(density, wl_p.z, tangent, aspect) }
             }
+            mem.store_f64(out_pdf_pos, 0.0)
+            mem.store_f64(out_pdf_dir, pdf)
+            return
         }
         8 => {
             let sky: rec.Vec3f = linalg_shims.vec3_neg(d)

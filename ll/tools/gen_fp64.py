@@ -949,6 +949,14 @@ def patch_test_core_ll(text: str) -> str:
         ("f0x3F989E7E40000000", "f0x3F989E7FD7E5A0B7"),
         ("f0x3FB8008DE0000000", "f0x3FB8008DC9AFC64D"),
         ("f0x3FB8008E20000000", "f0x3FB8008DC9AFC64D"),
+        ("f0x3FE7C3BD80000000", "f0x3FE7C3BDD9AE35B2"),
+        ("f0x3FCBAF08E0000000", "f0x3FCBAF080713C50C"),
+        ("f0x3FF084C600000000", "f0x3FF084C58A72BC0E"),
+        ("f0x3FF084C5E0000000", "f0x3FF084C58A72BC0E"),
+        ("f0x3FE8E4F720000000", "f0x3FE8E4F75402AF40"),
+        ("f0x3FB5942B80000000", "f0x3FB59428D9F52AF8"),
+        ("f0x3FE823EFE0000000", "f0x3FE823F051ECF6DB"),
+        ("f0x3FE823EF80000000", "f0x3FE823F051ECF6DB"),
     ):
         emitters = must_replace(emitters, single, double, "test_core.ll mapped emitters")
     s = s[:lo] + emitters + s[hi:]
@@ -3820,6 +3828,16 @@ def patch_spherical_triangle_ll(text: str) -> str:
 
 def patch_lights_ll(text: str) -> str:
     s = generic_transform(text)
+    # ProjectionLight uses 1e-3f for hither, and forms image pixel centers
+    # in single precision before widening them for the screen transform.
+    s = keep_float_literals(s, "pbrt_projection_ray", 1e-3)
+    s = keep_float_literals(s, "pbrt_projection_uv", 1e-3)
+    start = s.index("  %wf = sitofp i32 %width to double", s.index("define dso_local double @pbrt_projection_jacobian("))
+    end = s.index("  %ux = insertvalue", start)
+    raster = s[start:end].replace("double", "float")
+    raster = raster.replace("%u =", "%u32 =").replace("%v =", "%v32 =")
+    s = (s[:start] + raster + "  %u = fpext float %u32 to double\n"
+         "  %v = fpext float %v32 to double\n" + s[end:])
     # UniformLightSampler uses 1.f / count even in a double-precision build.
     s = must_replace(
         s,

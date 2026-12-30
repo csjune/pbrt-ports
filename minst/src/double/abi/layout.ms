@@ -1411,7 +1411,8 @@ pub const PC2D_CDF_ROW_CTX_MARGINAL_WEIGHTS: usize = 24
 pub const PC2D_CDF_ROW_CTX_CONDITIONAL_GUIDE: usize = 32
 pub const PC2D_CDF_ROW_CTX_WIDTH: usize = 40
 pub const PC2D_CDF_ROW_CTX_USE_GUIDE: usize = 44
-pub const PC2D_CDF_ROW_CTX_SIZE: usize = 48
+pub const PC2D_CDF_ROW_CTX_SPAN_X: usize = 48
+pub const PC2D_CDF_ROW_CTX_SIZE: usize = 56
 
 pub const PC2D_PACK_CTX_PACKED: usize = 0
 pub const PC2D_PACK_CTX_WEIGHTS: usize = 8

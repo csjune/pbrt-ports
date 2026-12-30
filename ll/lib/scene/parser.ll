@@ -259,6 +259,7 @@ declare i64 @pbrt_number_bits(ptr, i64, i1, i1)
 declare i32 @pbrt_image_read_rgb(ptr, ptr, i32)
 declare float @pbrt_image_get_channel(ptr noalias captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare i32 @pbrt_image_has_nonfinite(ptr readonly captures(none)) nounwind memory(read)
+declare float @pbrt_projection_jacobian(i32, i32, i32, i32, float, float) nounwind memory(none)
 declare void @pbrt_goniometric_map(ptr)
 declare void @pbrt_image_convert_to_srgb(ptr)
 declare void @pbrt_colorspace_init_builtins()
@@ -7647,7 +7648,7 @@ entry:
 define internal i1 @handle_light(ptr %ctx, ptr %ltype, ptr %pl) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 16
-  %swap_gn = alloca %struct.Transform, align 16
+  %mapped_light_xf = alloca %struct.Transform, align 16
   %lt = alloca %struct.PbrtLight, align 16
   %arr_cnt = alloca i32, align 4
   %sc = load ptr, ptr %ctx, align 8
@@ -7826,8 +7827,6 @@ pr_pwr_init:
   %pr_ly2 = load float, ptr %pr_ly2p, align 4
   %pr_gt1 = fcmp ogt float %pr_asp, 1.0
   %pr_inva = fdiv float 1.0, %pr_asp
-  %pr_sxm = select i1 %pr_gt1, float %pr_asp, float 1.0
-  %pr_sym = select i1 %pr_gt1, float 1.0, float %pr_inva
   %pr_am = select i1 %pr_gt1, float %pr_asp, float %pr_inva
   %pr_th2 = fmul float %thf_pr, %thf_pr
   %pr_A0 = fmul float 4.0, %pr_th2
@@ -7839,14 +7838,6 @@ pr_py:
   %pry_d = icmp sge i32 %pry, %pr_h
   br i1 %pry_d, label %pr_pwr_done, label %pr_px_init
 pr_px_init:
-  %pryf = sitofp i32 %pry to float
-  %pry05 = fadd float %pryf, 0.5
-  %pr_v = fdiv float %pry05, %pr_hf
-  %pr_v2.mul = fmul float 2.0, %pr_v
-  %pr_v2 = fadd float -1.0, %pr_v2.mul
-  %pr_psy = fmul float %pr_v2, %pr_sym
-  %pr_wy = fmul float %pr_psy, %thf_pr
-  %pr_wy2 = fmul float %pr_wy, %pr_wy
   br label %pr_px
 pr_px:
   %prx = phi i32 [ 0, %pr_px_init ], [ %prx1, %pr_px_b ]
@@ -7854,39 +7845,31 @@ pr_px:
   %prx_d = icmp sge i32 %prx, %pr_w
   br i1 %prx_d, label %pr_py_n, label %pr_px_b
 pr_px_b:
-  %prxf = sitofp i32 %prx to float
-  %prx05 = fadd float %prxf, 0.5
-  %pr_u = fdiv float %prx05, %pr_wf
-  %pr_u2.mul = fmul float 2.0, %pr_u
-  %pr_u2 = fadd float -1.0, %pr_u2.mul
-  %pr_psx = fmul float %pr_u2, %pr_sxm
-  %pr_wx = fmul float %pr_psx, %thf_pr
-  %pr_r2a.mul = fmul float %pr_wx, %pr_wx
-  %pr_r2a = fadd float %pr_wy2, %pr_r2a.mul
-  %pr_r2 = fadd float 1.0, %pr_r2a
-  %pr_r = call float @llvm.sqrt.f32(float %pr_r2)
-  %pr_wz = fdiv float 1.0, %pr_r
-  %pr_wz2 = fmul float %pr_wz, %pr_wz
-  %pr_dw = fmul float %pr_wz2, %pr_wz
+  %pr_dw = call float @pbrt_projection_jacobian(i32 %prx, i32 %pry, i32 %pr_w, i32 %pr_h, float %thf_pr, float %pr_asp)
   %pr_c0 = call float @pbrt_image_get_channel(ptr %img_pr, i32 %prx, i32 %pry, i32 0, i32 1)
   %pr_c1 = call float @pbrt_image_get_channel(ptr %img_pr, i32 %prx, i32 %pry, i32 1, i32 1)
   %pr_c2 = call float @pbrt_image_get_channel(ptr %img_pr, i32 %prx, i32 %pry, i32 2, i32 1)
   %pr_l0 = fmul float %pr_c0, %pr_ly0
-  %pr_l1.mul = fmul float %pr_c1, %pr_ly1
-  %pr_l1 = fadd float %pr_l0, %pr_l1.mul
-  %pr_lum.mul = fmul float %pr_c2, %pr_ly2
-  %pr_lum = fadd float %pr_l1, %pr_lum.mul
-  %pr_sx1.mul = fmul float %pr_lum, %pr_dw
-  %pr_sx1 = fadd float %pr_sx, %pr_sx1.mul
+  %pr_r0 = fmul float %pr_l0, %pr_dw
+  %pr_sr = fadd float %pr_sx, %pr_r0
+  %pr_l1 = fmul float %pr_c1, %pr_ly1
+  %pr_g0 = fmul float %pr_l1, %pr_dw
+  %pr_sg = fadd float %pr_sr, %pr_g0
+  %pr_l2 = fmul float %pr_c2, %pr_ly2
+  %pr_b0 = fmul float %pr_l2, %pr_dw
+  %pr_sx1 = fadd float %pr_sg, %pr_b0
   %prx1 = add i32 %prx, 1
   br label %pr_px
 pr_py_n:
   %pry1 = add i32 %pry, 1
   br label %pr_py
 pr_pwr_done:
-  %pr_npix = fmul float %pr_wf, %pr_hf
-  %pr_avg = fdiv float %pr_sy, %pr_npix
-  %pr_ke = fmul float %pr_A, %pr_avg
+  %pr_w64 = zext i32 %pr_w to i64
+  %pr_h64 = zext i32 %pr_h to i64
+  %pr_n = mul i64 %pr_w64, %pr_h64
+  %pr_npix = uitofp i64 %pr_n to float
+  %pr_weighted = fmul float %pr_A, %pr_sy
+  %pr_ke = fdiv float %pr_weighted, %pr_npix
   %pr_ke_ok = fcmp ogt float %pr_ke, 0.0
   %pr_rat = fdiv float %pr_pwr, %pr_ke
   %pr_sc_p = fmul float %pr_norm, %pr_rat
@@ -7894,6 +7877,8 @@ pr_pwr_done:
   br label %pr_fin
 pr_fin:
   %pr_sc_fin = phi float [ %pr_norm, %pr_store ], [ %pr_sc_d, %pr_pwr_done ]
+  call void @pbrt_xform_scale(float 1.0, float -1.0, float 1.0, ptr %mapped_light_xf)
+  call void @pbrt_xform_mul(ptr %ctm, ptr %mapped_light_xf, ptr %f1)
   %pos_pr = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %zero)
   store i32 6, ptr %f0, align 4
   store %struct.Vec3f %one, ptr %f2, align 4
@@ -7915,16 +7900,16 @@ chk_gonio:
 
 do_gonio:
   ; Put the map's Y/Z swap in both transforms for SampleLi, SampleLe and PDF_Le.
-  call void @pbrt_xform_identity(ptr %swap_gn)
-  %gn_0_1 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 0, i32 0, i64 1
+  call void @pbrt_xform_identity(ptr %mapped_light_xf)
+  %gn_0_1 = getelementptr %struct.Transform, ptr %mapped_light_xf, i64 0, i32 0, i32 0, i64 1
   store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %gn_0_1, align 16
-  %gn_0_2 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 0, i32 0, i64 2
+  %gn_0_2 = getelementptr %struct.Transform, ptr %mapped_light_xf, i64 0, i32 0, i32 0, i64 2
   store <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, ptr %gn_0_2, align 16
-  %gn_1_1 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 1, i32 0, i64 1
+  %gn_1_1 = getelementptr %struct.Transform, ptr %mapped_light_xf, i64 0, i32 1, i32 0, i64 1
   store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %gn_1_1, align 16
-  %gn_1_2 = getelementptr %struct.Transform, ptr %swap_gn, i64 0, i32 1, i32 0, i64 2
+  %gn_1_2 = getelementptr %struct.Transform, ptr %mapped_light_xf, i64 0, i32 1, i32 0, i64 2
   store <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, ptr %gn_1_2, align 16
-  call void @pbrt_xform_mul(ptr %ctm, ptr %swap_gn, ptr %f1)
+  call void @pbrt_xform_mul(ptr %ctm, ptr %mapped_light_xf, ptr %f1)
   store i32 7, ptr %f0, align 4
   %pos_gn = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %zero)
   store %struct.Vec3f %pos_gn, ptr %f4, align 4

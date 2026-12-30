@@ -16,6 +16,7 @@ use numeric.spectrum
 use render.bssrdf
 use render.env_map
 use render.film_camera
+use render.lights
 use render.media
 use render.realistic_cam
 use render.shapes
@@ -5272,28 +5273,21 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         let pr_ly2: f64 = mem.load_f64(pr_ly2p)
                         let pr_gt1: bool = pr_asp > 1.0
                         let pr_inva: f64 = 1.0 / pr_asp
-                        let pr_sxm: f64 = if pr_gt1 { pr_asp } else { 1.0 }
-                        let pr_sym: f64 = if pr_gt1 { 1.0 } else { pr_inva }
                         let pr_am: f64 = if pr_gt1 { pr_asp } else { pr_inva }
                         let pr_A: f64 = (4.0 * (thf_pr * thf_pr)) * pr_am
                         var pry: i32 = 0
                         var pr_sy: f64 = 0.0
                         while !(pry >= pr_h) {
-                            let pr_wy: f64 = ((-1.0 + (2.0 * ((pry as f64 + 0.5) / pr_hf))) * pr_sym) * thf_pr
-                            let pr_wy2: f64 = pr_wy * pr_wy
                             var prx: i32 = 0
                             var pr_sx: f64 = pr_sy
                             while !(prx >= pr_w) {
-                                let pr_wx: f64 = ((-1.0 + (2.0 * ((prx as f64 + 0.5) / pr_wf))) * pr_sxm) * thf_pr
-                                let pr_r: f64 = ffi.sqrt_f64(1.0 + (pr_wy2 + (pr_wx * pr_wx)))
-                                let pr_wz: f64 = 1.0 / pr_r
-                                let pr_dw: f64 = (pr_wz * pr_wz) * pr_wz
+                                let pr_dw = lights.projection_jacobian(prx, pry, pr_w, pr_h, thf_pr, pr_asp)
                                 let pr_c0: f64 = image_io.image_get_channel(img_pr, prx, pry, 0, 1)
                                 let pr_c1: f64 = image_io.image_get_channel(img_pr, prx, pry, 1, 1)
                                 let pr_c2: f64 = image_io.image_get_channel(img_pr, prx, pry, 2, 1)
-                                let pr_l0: f64 = pr_c0 * pr_ly0
-                                let pr_l1: f64 = pr_l0 + (pr_c1 * pr_ly1)
-                                let pr_sx1: f64 = pr_sx + ((pr_l1 + (pr_c2 * pr_ly2)) * pr_dw)
+                                let red = pr_sx + (pr_c0 * pr_ly0) * pr_dw
+                                let green = red + (pr_c1 * pr_ly1) * pr_dw
+                                let pr_sx1 = green + (pr_c2 * pr_ly2) * pr_dw
                                 let prx1: i32 = prx + 1
                                 prx = prx1
                                 pr_sx = pr_sx1
@@ -5302,13 +5296,16 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                             pry = pry1
                             pr_sy = pr_sx
                         }
-                        let pr_ke: f64 = pr_A * (pr_sy / (pr_wf * pr_hf))
+                        let pr_ke: f64 = (pr_A * pr_sy) / (pr_w as i64 * pr_h as i64) as f64
                         let pr_ke_ok: bool = pr_ke > 0.0
                         let pr_sc_d: f64 = if pr_ke_ok { scale_eff * (pr_pwr / pr_ke) } else { scale_eff }
                         pr_sc_fin = pr_sc_d
                     } else {
                         pr_sc_fin = scale_eff
                     }
+                    let flip = mem.stack(layout.TRANSFORM_SIZE, 16)
+                    linalg_shims.xform_scale(1.0, -1.0, 1.0, flip)
+                    linalg_shims.xform_mul(ctm, flip, lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
                     let pos_pr: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, zero)
                     mem.store_i32(f0, 6)
                     codec.write_vec3f(f2, one)

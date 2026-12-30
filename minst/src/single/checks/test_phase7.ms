@@ -176,6 +176,23 @@ fn run_scene_seeded(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: 
     return mean
 }
 
+fn test_p7_bootstrap_sum() {
+    p7_begin(mem.literal("phase7/mlt_bootstrap_sum"))
+    let weights = mem.stack(3 * 4, 8)
+    mem.store_f32(weights, 0.0)
+    mem.store_f32(weights + 4, -0.0)
+    mem.store_f32(weights + 8, 0.0)
+    p7_chk(mlt.bootstrap_sum(weights, 3) == 0.0)
+    let tiny = mem.f64_from_bits(0x39b0000000000000)
+    mem.store_f32(weights + 4, tiny as f32)
+    p7_chk(mlt.bootstrap_sum(weights, 3) == tiny)
+    mem.store_f32(weights, 16777216.0)
+    mem.store_f32(weights + 4, 0.0)
+    mem.store_f32(weights + 8, 1.0)
+    p7_chk(mlt.bootstrap_sum(weights, 3) == 16777217.0)
+    p7_end()
+}
+
 fn test_p7_budget() {
     p7_begin(mem.literal("phase7/mlt_continuous_budget"))
     let density = mem.stack(4, 4)
@@ -1541,8 +1558,8 @@ fn test_p7_edges() {
         let ez: bool = me.y == 0.0 as f32
         p7_chk(fe_ok)
         p7_chk(ez)
-        let iid1: i32 = iid + 1
-        iid = iid1
+        // MLT (6) rejects an empty scene. The CLI test checks that exit.
+        iid = if iid == 5 { 7 } else { iid + 1 }
     }
     let m_p: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 0, 32, 0, 0.0 as f32, 12, 12, fin, 0, 0)
     let pg: f32 = m_p.y
@@ -1605,7 +1622,9 @@ fn test_p7_edges() {
     }
     while !(wi >= 7) {
         scene.scene_init(sc)
-        parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt"), sc)
+        // Exercise every writer with a valid scene. MLT needs a lit sky.
+        let src = if wi == 5 { mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt") } else { mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt") }
+        parser.parse_scene_file(src, sc)
         scene.scene_finalize(sc)
         var rc: i32 = 0
         match wi {
@@ -2072,6 +2091,7 @@ fn test_p7_sppm_iso_scaling() {
 }
 
 pub fn test_phase7_all() {
+    test_p7_bootstrap_sum()
     test_p7_budget()
     test_p7_hero()
     test_p7_medium()

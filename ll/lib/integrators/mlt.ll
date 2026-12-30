@@ -84,6 +84,7 @@
 %struct.MLTChainCtx = type { ptr, ptr, ptr, i32, i64, i64, float, float, i32, i32, ptr, float, float }
 
 declare { ptr, ptr, ptr } @pbrt_bdpt_paths(ptr, i32)
+@mlt_no_paths = private unnamed_addr constant [97 x i8] c"No light carrying paths found during bootstrap sampling! Are you trying to render a black image?\00"
 @mlt_size_error = private unnamed_addr constant [53 x i8] c"MLT table or sample index exceeds the available size\00"
 declare void @pbrt_error_exit(ptr) noreturn
 declare ptr @lml_alloc_zero(i64)
@@ -910,6 +911,27 @@ done:
 ; 4. MLTIntegrator Render Entrypoints
 ; ============================================================================
 
+; Decide whether bootstrap found a path before normalizing and rounding.
+define dso_local double @pbrt_mlt_bootstrap_sum(ptr readonly captures(none) %weights, i64 %n_bsamp) nounwind memory(argmem: read) {
+entry:
+  br label %sum_loop
+sum_loop:
+  %si = phi i64 [ 0, %entry ], [ %si1, %sum_step ]
+  %sum_d = phi double [ 0.0, %entry ], [ %sum_d1, %sum_step ]
+  %sdone = icmp sge i64 %si, %n_bsamp
+  br i1 %sdone, label %sum_done, label %sum_step
+sum_step:
+  %wp = getelementptr float, ptr %weights, i64 %si
+  %wv = load float, ptr %wp, align 4
+  %wd = fpext float %wv to double
+  %sum_d1 = fadd double %sum_d, %wd
+  %si1 = add i64 %si, 1
+  br label %sum_loop
+
+sum_done:
+  ret double %sum_d
+}
+
 define dso_local float @pbrt_render_mlt_film(ptr %sc) nounwind {
 entry:
   %power_ls = alloca %struct.PbrtLightSampler, align 8
@@ -930,16 +952,11 @@ entry:
   %n_lights = load i32, ptr %nlights_p, align 4
   %meshes = load ptr, ptr %meshes_p, align 8
   %nol = icmp sle i32 %n_lights, 0
-  br i1 %nol, label %done_empty, label %setup
+  br i1 %nol, label %no_paths, label %setup
 
-done_empty:
-  %t_e = call i64 @lml_time_monotonic_ns()
-  %dte = sub i64 %t_e, %t0
-  %dte_d = sitofp i64 %dte to double
-  %sece_d = fdiv double %dte_d, 1.0e9
-  %sece = fptrunc double %sece_d to float
-  call void @pbrt_exr_set_default_render_time_sec(float %sece)
-  ret float %sece
+no_paths:
+  call void @pbrt_error_exit(ptr @mlt_no_paths)
+  unreachable
 
 setup:
   %lsz_p = getelementptr %struct.PbrtLightSampler, ptr null, i64 1
@@ -1044,22 +1061,11 @@ run_boot:
 
   call void @lml_parallel_for(i64 0, i64 %n_boot, i64 32, ptr @mlt_boot_worker, ptr %bctx)
 
-  ; Sum bootstrap weights in double precision
-  br label %sum_loop
-sum_loop:
-  %si = phi i64 [ 0, %run_boot ], [ %si1, %sum_step ]
-  %sum_d = phi double [ 0.0, %run_boot ], [ %sum_d1, %sum_step ]
-  %sdone = icmp sge i64 %si, %n_bsamp
-  br i1 %sdone, label %sum_done, label %sum_step
-sum_step:
-  %wp = getelementptr float, ptr %weights, i64 %si
-  %wv = load float, ptr %wp, align 4
-  %wd = fpext float %wv to double
-  %sum_d1 = fadd double %sum_d, %wd
-  %si1 = add i64 %si, 1
-  br label %sum_loop
+  %sum_d = call double @pbrt_mlt_bootstrap_sum(ptr %weights, i64 %n_bsamp)
+  %black = fcmp oeq double %sum_d, 0.0
+  br i1 %black, label %no_paths, label %normalize
 
-sum_done:
+normalize:
   ; v4 multiplies the double sum by a Float ratio.
   %n_depths_f = sitofp i64 %nd64 to float
   %bsamp_f = sitofp i64 %n_bsamp to float
@@ -1068,7 +1074,7 @@ sum_done:
   %b_d = fmul double %sum_d, %boot_scale
   %b = fptrunc double %b_d to float
   %b_pos = fcmp ogt float %b, 0.0
-  br i1 %b_pos, label %run_chains, label %cleanup_zero
+  br i1 %b_pos, label %run_chains, label %cleanup_bootstrap
 
 run_chains:
   %n_bsamp32 = trunc i64 %n_bsamp to i32
@@ -1119,9 +1125,9 @@ run_chains_go:
 
 free_alias:
   call void @lml_free(ptr %aliases)
-  br label %cleanup_zero
+  br label %cleanup_bootstrap
 
-cleanup_zero:
+cleanup_bootstrap:
   call void @lml_free(ptr %weights)
   call void @pbrt_light_sampler_free(ptr %power_ls)
   %t1 = call i64 @lml_time_monotonic_ns()

@@ -458,6 +458,29 @@ declare i64 @pbrt_mlt_chain_mutations(i64, i64, i64)
 declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_spectral_splat(ptr, i64, <4 x float>, %struct.SampledWavelengths, float)
 
+@n_bootstrap_sum = private unnamed_addr constant [25 x i8] c"phase7/mlt_bootstrap_sum\00"
+declare double @pbrt_mlt_bootstrap_sum(ptr, i64)
+
+define internal void @test_p7_bootstrap_sum() nounwind {
+entry:
+  %weights = alloca [3 x float], align 8
+  call void @p7_begin(ptr @n_bootstrap_sum)
+  store [3 x float] [float 0.0, float -0.0, float 0.0], ptr %weights, align 8
+  %zero = call double @pbrt_mlt_bootstrap_sum(ptr %weights, i64 3)
+  %dark = fcmp oeq double %zero, 0.0
+  call void @p7_chk(i1 %dark)
+  store [3 x float] [float 0.0, float f0x0D800000, float 0.0], ptr %weights, align 8
+  %tiny = call double @pbrt_mlt_bootstrap_sum(ptr %weights, i64 3)
+  %nonzero = fcmp oeq double %tiny, f0x39B0000000000000
+  call void @p7_chk(i1 %nonzero)
+  store [3 x float] [float 16777216.0, float 0.0, float 1.0], ptr %weights, align 8
+  %sum = call double @pbrt_mlt_bootstrap_sum(ptr %weights, i64 3)
+  %exact = fcmp oeq double %sum, 16777217.0
+  call void @p7_chk(i1 %exact)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_budget() nounwind {
 entry:
   %density = alloca float, align 4
@@ -3052,7 +3075,7 @@ entry:
   %bw = icmp ne i32 %okw, 0
   call void @p7_chk(i1 %bw)
 
-  ; 1. Empty scene across ALL 7 integrators: must succeed with exact 0.0 and finite!
+  ; 1. MLT (6) rejects an empty scene. The CLI test checks that exit.
   br label %emp_loop
 emp_loop:
   %iid = phi i32 [ 1, %entry ], [ %iid1, %emp_step ]
@@ -3066,7 +3089,9 @@ emp_step:
   %ez = fcmp oeq float %eg, 0.0
   call void @p7_chk(i1 %fe_ok)
   call void @p7_chk(i1 %ez)
-  %iid1 = add i32 %iid, 1
+  %next_empty = add i32 %iid, 1
+  %skip_mlt = icmp eq i32 %next_empty, 6
+  %iid1 = select i1 %skip_mlt, i32 7, i32 %next_empty
   br label %emp_loop
 
 inf_test:
@@ -3147,14 +3172,16 @@ d0_next:
   %d0i1 = add i32 %d0i, 1
   br label %d0_loop
 
-  ; 4. Exercise all 7 top-level @pbrt_render_* file-write entrypoints on tiny empty scene
+  ; 4. Exercise every writer with a valid scene. MLT needs a lit sky.
 w_loop:
   %wi = phi i32 [ 0, %d0_loop ], [ %wi1, %w_next ]
   %wd = icmp sge i32 %wi, 7
   br i1 %wd, label %done, label %w_step
 w_step:
   call void @pbrt_scene_init(ptr %sc)
-  %pe2 = call i32 @pbrt_parse_scene_file(ptr @p_empty, ptr %sc)
+  %write_mlt = icmp eq i32 %wi, 5
+  %write_scene = select i1 %write_mlt, ptr @p_infsky, ptr @p_empty
+  %pe2 = call i32 @pbrt_parse_scene_file(ptr %write_scene, ptr %sc)
   %fe2 = call i32 @pbrt_scene_finalize(ptr %sc)
   switch i32 %wi, label %w0 [
     i32 0, label %w0
@@ -3850,6 +3877,7 @@ entry:
 
 define dso_local void @test_phase7_all() nounwind {
 entry:
+  call void @test_p7_bootstrap_sum()
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_medium()

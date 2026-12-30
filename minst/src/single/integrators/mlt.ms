@@ -507,6 +507,21 @@ fn mlt_chain_worker(start: i64, end: i64, tid: i32, vctx: usize) {
     ffi.lml_free(heap)
 }
 
+// Decide whether bootstrap found a path before normalizing and rounding.
+pub fn bootstrap_sum(weights: usize, count: i64) -> f64 {
+    var sum: f64 = 0.0
+    var i: i64 = 0
+    while i < count {
+        sum = sum + mem.load_f32(weights + i as usize * 4) as f64
+        i = i + 1
+    }
+    return sum
+}
+
+fn no_paths_error() {
+    args_log.error_exit(mem.literal("No light carrying paths found during bootstrap sampling! Are you trying to render a black image?"))
+}
+
 pub fn render_mlt_film(sc: usize) -> f32 {
     let power_ls: usize = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 8)
     let bdist: usize = mem.stack(layout.MLT_BOOTSTRAP_SIZE, 8)
@@ -519,7 +534,7 @@ pub fn render_mlt_film(sc: usize) -> f32 {
     let lights: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
-    if !(n_lights <= 0) {
+    if n_lights > 0 {
         mem.fill(power_ls, 0, layout.PBRT_LIGHT_SAMPLER_SIZE as i64 as usize)
         light_setup.light_sampler_init(power_ls, 1, lights, n_lights, meshes)
         let spp_r: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
@@ -572,16 +587,12 @@ pub fn render_mlt_film(sc: usize) -> f32 {
                 mem.store_i32(bctx + layout.MLT_BOOT_CTX_SEED, seed)
                 mem.store_i32(bctx + layout.MLT_BOOT_CTX_HAS_INTERFACE, has_iface)
                 ffi.lml_parallel_for(0, n_boot, 32, mem.function(mlt_boot_worker), bctx)
-                var si: i64 = 0
-                var sum_d: f64 = 0.0
-                while !(si >= n_bsamp) {
-                    let wv: f32 = mem.load_f32(weights + si as usize * 4)
-                    let sum_d1: f64 = sum_d + wv as f64
-                    let si1: i64 = si + 1
-                    si = si1
-                    sum_d = sum_d1
+                let sum_d = bootstrap_sum(weights, n_bsamp)
+                if sum_d == 0.0 {
+                    no_paths_error()
+                    return 0.0
                 }
-                var visit_cleanup_zero: bool = false
+                var cleanup_bootstrap: bool = false
                 let b: f32 = (sum_d * (nd64 as f32 / n_bsamp as f32) as f64) as f32
                 if b > 0.0 as f32 {
                     let n_bsamp32: i32 = n_bsamp as i32
@@ -609,13 +620,13 @@ pub fn render_mlt_film(sc: usize) -> f32 {
                             ffi.lml_parallel_for(0, n_chains, 1, mem.function(mlt_chain_worker), cctx)
                             bdpt.film_scale_splats(film, b / mem.load_f32(density))
                             ffi.lml_free(aliases)
-                            visit_cleanup_zero = true
+                            cleanup_bootstrap = true
                         }
                     }
                 } else {
-                    visit_cleanup_zero = true
+                    cleanup_bootstrap = true
                 }
-                if visit_cleanup_zero {
+                if cleanup_bootstrap {
                     ffi.lml_free(weights)
                     light_setup.light_sampler_free(power_ls)
                     let t1: i64 = ffi.lml_time_monotonic_ns()
@@ -628,10 +639,8 @@ pub fn render_mlt_film(sc: usize) -> f32 {
         args_log.error_exit(mem.literal("MLT table or sample index exceeds the available size"))
         return 0.0
     }
-    let t_e: i64 = ffi.lml_time_monotonic_ns()
-    let sece: f32 = ((t_e - t0) as f64 / 1000000000.0) as f32
-    image.exr_set_default_render_time_sec(sece)
-    return sece
+    no_paths_error()
+    return 0.0
 }
 
 pub fn render_mlt(sc: usize, out_override: usize) -> i32 {

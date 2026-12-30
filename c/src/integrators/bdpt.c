@@ -1600,6 +1600,12 @@ PBRT_INLINE Float mlt_small_step_mutate(PbrtRNG *rng, Float v_in, Float eff_sigm
     return cf_clamp(v, PBRT_F(0.0), PBRT_ONE_MINUS_EPS);
 }
 
+PBRT_NORETURN static void mlt_no_paths_error(void) {
+    c_eprintf("No light carrying paths found during bootstrap sampling! "
+              "Are you trying to render a black image?\n");
+    sys_exit_group(1);
+}
+
 PBRT_NORETURN static void mlt_size_error(void) {
     c_eprintf("MLT table or sample index exceeds the available size\n");
     sys_exit_group(1);
@@ -1923,10 +1929,7 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
 
     ensure_worker_pool(opts);
 
-    if (scene->n_lights <= 0) {
-        if (out_stats) out_stats->render_time_sec = sys_time_sec() - t0;
-        return;
-    }
+    if (scene->n_lights <= 0) mlt_no_paths_error();
 
     i32 max_depth = scene->integrator.max_depth >= 0 ? scene->integrator.max_depth : 5;
     if (max_depth > __INT_MAX__ - 3) mlt_size_error();
@@ -1988,9 +1991,8 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
 
     sys_parallel_for(0, (i64)n_bootstrap, 64, mlt_boot_worker, &bctx);
 
-    f64 w_sum = 0.0;
-    for (i32 i = 0; i < n_boot_total; ++i)
-        w_sum += (f64)boot_weights[i];
+    f64 w_sum = pbrt_mlt_bootstrap_sum(boot_weights, n_boot_total);
+    if (w_sum == 0.0) mlt_no_paths_error();
 
     // v4 forms this ratio in Float before multiplying the double sum.
     Float b = (Float)(((Float)n_depths / (Float)n_boot_total) * w_sum);

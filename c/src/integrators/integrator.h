@@ -141,6 +141,14 @@ PBRT_INLINE Vec2f pbrt_mlt_raster(Bounds2f sample_bounds, Vec2f u) {
     return bounds2f_lerp(sample_bounds, u);
 }
 
+/* Decide whether bootstrap found a path using the full double sum, before
+ * multiplying by the per-trial ratio and rounding back to Float. */
+PBRT_INLINE f64 pbrt_mlt_bootstrap_sum(const Float *weights, i32 count) {
+    f64 sum = 0.0;
+    for (i32 i = 0; i < count; ++i) sum += (f64)weights[i];
+    return sum;
+}
+
 /* MLT draws over continuous filter bounds. Round the entire budget once,
  * then normalize using the number of mutations actually performed. */
 PBRT_INLINE i64 pbrt_mlt_mutation_budget(Float area, i32 mutations_per_pixel, Float *density) {

@@ -1718,6 +1718,19 @@ pub const MltPrimarySample = struct {
     mod_backup: i64 = 0,
 };
 
+fn mltNoPathsError() noreturn {
+    fs.writeStderr("No light carrying paths found during bootstrap sampling! " ++
+        "Are you trying to render a black image?\n");
+    std.process.exit(1);
+}
+
+// Decide whether bootstrap found a path before normalizing and rounding to Float.
+fn mltBootstrapSum(weights: []const Float) f64 {
+    var sum: f64 = 0;
+    for (weights) |weight| sum += @floatCast(weight);
+    return sum;
+}
+
 fn mltSizeError() noreturn {
     fs.writeStderr("MLT table or sample index exceeds the available size\n");
     std.process.exit(1);
@@ -2251,10 +2264,7 @@ pub fn integrateMlt(
 
     ensureWorkerPool(opts);
 
-    if (scene.lights.len == 0) {
-        if (out_stats) |st| st.render_time_sec = thread.monotonicSeconds() - t0;
-        return;
-    }
+    if (scene.lights.len == 0) mltNoPathsError();
 
     const alloc = scene.allocator;
     const max_depth: i32 = if (opts.max_depth_override >= 0)
@@ -2323,8 +2333,8 @@ pub fn integrateMlt(
 
     thread.parallelFor(@intCast(n_bootstrap), 64, &bctx, mltBootWorker);
 
-    var w_sum: f64 = 0.0;
-    for (boot_weights) |w| w_sum += @floatCast(w);
+    const w_sum = mltBootstrapSum(boot_weights);
+    if (w_sum == 0) mltNoPathsError();
 
     // v4 forms this ratio in Float before multiplying the double sum.
     const ratio_f: Float = @as(Float, @floatFromInt(n_depths)) / @as(Float, @floatFromInt(n_boot_total));
@@ -2544,6 +2554,12 @@ test "lightpath cornell box splats finite positive radiance with zero leaks" {
 
     const mean = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
     try std.testing.expect(mean > 0.05 and mean < 50.0);
+}
+
+test "MLT bootstrap uses the full double sum before normalizing" {
+    try std.testing.expectEqual(@as(f64, 0), mltBootstrapSum(&.{ 0, -0.0, 0 }));
+    try std.testing.expectEqual(@as(f64, 0x1p-100), mltBootstrapSum(&.{ 0, 0x1p-100, 0 }));
+    try std.testing.expectEqual(@as(f64, 16777217), mltBootstrapSum(&.{ 0x1p24, 0, 1 }));
 }
 
 test "MLT raster uses separately rounded Lerp products" {

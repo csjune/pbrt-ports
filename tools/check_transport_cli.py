@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from check_sppm import render
+from check_sppm import command, render
 
 
 SCENE = '''Film "rgb" "bool savefp16" false "integer xresolution" 24 "integer yresolution" 16
@@ -117,6 +117,36 @@ def check_medium_space(exe, root):
         raw = render(exe, root, 1, width=24, height=16, seed=0)
         value = sum(struct.unpack('<1152f', raw)) / 1152
         assert abs(value - reference) < .015, ('grid before ' + where, value, reference)
+
+
+def check_mlt_bootstrap(exe, root):
+    # At depth zero the camera can see the sky, but cannot hit a point light.
+    header = """Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+Camera "perspective" "float fov" 45
+Sampler "independent" "integer pixelsamples" 4
+Integrator "mlt" "integer maxdepth" 0 "integer chains" 2
+    "integer bootstrapsamples" 32 "integer mutationsperpixel" 4
+WorldBegin
+"""
+    src = root / 'scene.pbrt'
+    dst = root / 'mlt-bootstrap.pfm'
+    for name, light in (('empty', ''), ('point', 'LightSource "point" "point3 from" [0 0 -1]\n')):
+        src.write_text(header + light, encoding='ascii')
+        dst.unlink(missing_ok=True)
+        for prior in (None, b'previous image'):
+            if prior is not None:
+                dst.write_bytes(prior)
+            result = subprocess.run([*command(exe), '--nthreads', '1', '--outfile', dst, src],
+                                    cwd=root, capture_output=True, timeout=30)
+            assert result.returncode > 0, (name, result.returncode, result.stderr)
+            assert b'No light carrying paths found during bootstrap sampling' in result.stderr, (
+                name, result.stderr)
+            if prior is None:
+                assert not dst.exists(), (name, 'created output after failed bootstrap')
+            else:
+                assert dst.read_bytes() == prior, (name, 'replaced output after failed bootstrap')
+    src.write_text(header + 'LightSource "infinite"\n', encoding='ascii')
+    render(exe, root, 1, width=4, height=4)
 
 
 def check_deep_paths(exe, root, fp64=False):
@@ -303,6 +333,7 @@ def check(exe, root, fp64=False, legacy_math=False):
     check_interface_connections(exe, root)
     check_texture_coordinates(exe, root, fp64=fp64, legacy_math=legacy_math)
     check_medium_space(exe, root)
+    check_mlt_bootstrap(exe, root)
     check_deep_paths(exe, root, fp64=fp64)
 
     def image(integrator='path', material='Material "diffuse"', *, options='',

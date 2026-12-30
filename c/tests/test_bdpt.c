@@ -130,6 +130,15 @@ static const char CORNELL_BOX_PBRT[] =
     "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
     "AttributeEnd\n";
 
+static void test_mlt_bootstrap_sum(void) {
+    const Float dark[] = {0, -0.0f, 0};
+    const Float tiny[] = {0, 0x1p-100f, 0};
+    const Float mixed[] = {0x1p24f, 0, 1};
+    EXPECT_TRUE(pbrt_mlt_bootstrap_sum(dark, 3) == 0.0);
+    EXPECT_TRUE(pbrt_mlt_bootstrap_sum(tiny, 3) == 0x1p-100);
+    EXPECT_TRUE(pbrt_mlt_bootstrap_sum(mixed, 3) == 16777217.0);
+}
+
 static void test_mlt_raster_and_budget(void) {
     // Lerp, not a fused second product. Both terms round to +/-0.25.
     Float e = sizeof(Float) == 4 ? 0x1p-14 : 0x1p-29;
@@ -586,6 +595,7 @@ static void test_media_interface_infinite_dispersive(void) {
 
 int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
+    TEST_RUN(mlt_bootstrap_sum);
     TEST_RUN(mlt_raster_and_budget);
     if (argc < 2 || !c_streq(argv[1], "--unit")) {
         TEST_RUN(cornell_bdpt_lightpath_mlt_parity);

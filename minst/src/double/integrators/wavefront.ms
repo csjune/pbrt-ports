@@ -199,7 +199,19 @@ fn scatter_subsurface(sc: usize, st: usize, pid: i32, depth: i32, si: usize, mat
     enqueue_shadow(shadow_queue, n_shadows, pid, depth, ray.origin, ray.direction, mem.load_f64(t_max), ray.medium, numerator, r_u, ls.pdf * mem.load_f64(pmf), mem.load_f64(pdf), ls.is_delta)
 }
 
+// Even identity camera motion advances a lens ray by its error bound.
+// The medium RNG hashes this adjusted origin.
+pub fn transform_camera_ray(motion: usize, camera: rec.Ray) -> rec.Ray {
+    let o = mem.stack(layout.VEC3F_SIZE, 16)
+    let d = mem.stack(layout.VEC3F_SIZE, 16)
+    let limit = mem.stack(8, 8)
+    linalg_shims.mat4_apply_ray_tmax(motion, camera.origin, camera.direction, 0.0, o, d, limit)
+    return rec.Ray { origin: codec.read_vec3f(o), direction: codec.read_vec3f(d), time: camera.time, medium: camera.medium }
+}
+
 fn wf_stage_gen_rays(sc: usize, x0: i32, y0: i32, x1: i32, y1: i32, s_idx: i32, states: usize, ray_q: usize, out_n_rays: usize) -> i32 {
+    let motion = mem.stack(layout.SQUARE_MATRIX4_SIZE, 32)
+    linalg_shims.mat4_identity(motion)
     let w_cam_a: usize = mem.stack(8, 8)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
     let film: usize = sc + layout.PBRT_SCENE_FILM
@@ -226,7 +238,8 @@ fn wf_stage_gen_rays(sc: usize, x0: i32, y0: i32, x1: i32, y1: i32, s_idx: i32, 
             let fy: f64 = (pyf + f_off.y) + 0.5
             let pf0: rec.Vec2f = rec.Vec2f { x: fx, y: 0.0 }
             let pf: rec.Vec2f = vec.with_vec2f_1(pf0, fy)
-            let ray: rec.Ray = film_camera.camera_generate_ray_weighted(cam, pf, cs_sample.lens, cs_sample.time, w_cam_a)
+            let camera_ray = film_camera.camera_generate_ray_weighted(cam, pf, cs_sample.lens, cs_sample.time, w_cam_a)
+            let ray = transform_camera_ray(motion, camera_ray)
             let w_cam: f64 = mem.load_f64(w_cam_a)
             let w_cam_ok: bool = w_cam > 0.0
             let ro: rec.Vec3f = ray.origin

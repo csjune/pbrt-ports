@@ -300,8 +300,30 @@ declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
 ; Stage 1: GenerateCameraRays -> RayQueue
 ; ============================================================================
 
+declare void @pbrt_mat4_identity(ptr)
+declare void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none), %struct.Vec3f, %struct.Vec3f, float, ptr noalias captures(none), ptr noalias captures(none), ptr noalias captures(none)) nounwind memory(argmem: readwrite)
+
+; Even the identity camera motion advances a lens ray by its error bound.
+; The medium RNG hashes this adjusted origin.
+define dso_local %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr %motion, %struct.Ray %camera) nounwind {
+entry:
+  %o = alloca %struct.Vec3f, align 16
+  %d = alloca %struct.Vec3f, align 16
+  %limit = alloca float, align 4
+  %ro = extractvalue %struct.Ray %camera, 0
+  %rd = extractvalue %struct.Ray %camera, 1
+  call void @pbrt_mat4_apply_ray_tmax(ptr %motion, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %o, ptr %d, ptr %limit)
+  %origin = load %struct.Vec3f, ptr %o, align 16
+  %direction = load %struct.Vec3f, ptr %d, align 16
+  %r = insertvalue %struct.Ray %camera, %struct.Vec3f %origin, 0
+  %ray = insertvalue %struct.Ray %r, %struct.Vec3f %direction, 1
+  ret %struct.Ray %ray
+}
+
 define internal i32 @wf_stage_gen_rays(ptr noalias readonly captures(none) %sc, i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %s_idx, ptr noalias captures(none) %states, ptr noalias writeonly captures(none) %ray_q, ptr noalias writeonly captures(none) %out_n_rays) nounwind {
 entry:
+  %motion = alloca %struct.SquareMatrix4, align 32
+  call void @pbrt_mat4_identity(ptr %motion)
   %w_cam_a = alloca float, align 4
   %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
@@ -352,7 +374,8 @@ x_step:
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
   %u_time = extractvalue %struct.CameraSample %cs_sample, 2
   %u_lens = extractvalue %struct.CameraSample %cs_sample, 3
-  %ray = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time, ptr %w_cam_a)
+  %camera_ray = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time, ptr %w_cam_a)
+  %ray = call %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr %motion, %struct.Ray %camera_ray)
   %w_cam = load float, ptr %w_cam_a, align 4
   %w_cam_ok = fcmp ogt float %w_cam, 0.0
   %ro = extractvalue %struct.Ray %ray, 0

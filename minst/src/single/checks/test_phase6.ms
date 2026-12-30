@@ -1276,6 +1276,22 @@ fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f32) 
 
 // Normalize with the color space's illuminant before applying power or
 // illuminance. Covers default white, explicit RGB and an area light.
+fn t_p6_camera_motion() {
+    p6_begin(mem.literal("phase6/identity_camera_motion"))
+    let motion = mem.stack(layout.SQUARE_MATRIX4_SIZE, 32)
+    linalg_shims.mat4_identity(motion)
+    let ray = wavefront.transform_camera_ray(motion, rec.Ray {
+            origin: rec.Vec3f { x: 0.125, y: -0.25, z: 0.0 },
+            direction: rec.Vec3f { x: 0.5, y: -0.5, z: 1.0 },
+            time: 0.375,
+            medium: 7,
+        })
+    p6_check(ray.origin.z == 3.725290298461914e-08 as f32)
+    p6_check(ray.time == 0.375)
+    p6_check(ray.medium == 7)
+    p6_end()
+}
+
 // Compare SamplePoint emission at 477.5 nm and the shadow path in all lanes.
 fn check_medium_point(mediums: usize, i: usize, x: f32, expected: f32) -> f32 {
     let med = mediums + i * layout.PBRT_MEDIUM_SIZE
@@ -1842,6 +1858,7 @@ pub fn test_phase6_all() {
     t_p6_disp_fmt()
     t_p6_multiple_inputs()
     t_p6_rgb_spaces()
+    t_p6_camera_motion()
     t_p6_medium_emission()
     t_p6_light_scale()
     t_p6_blackbody_emission()

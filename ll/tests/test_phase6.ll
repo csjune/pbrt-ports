@@ -2125,6 +2125,30 @@ done:
   ret void
 }
 
+@t_camera_motion = private unnamed_addr constant [30 x i8] c"phase6/identity_camera_motion\00"
+declare %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr, %struct.Ray)
+
+define internal void @t_p6_camera_motion() nounwind {
+entry:
+  %motion = alloca %struct.SquareMatrix4, align 32
+  call void @p6_begin(ptr @t_camera_motion)
+  call void @pbrt_mat4_identity(ptr %motion)
+  %ray = call %struct.Ray @pbrt_wavefront_transform_camera_ray(ptr %motion, %struct.Ray {
+      %struct.Vec3f {float 0.125, float -0.25, float 0.0},
+      %struct.Vec3f {float 0.5, float -0.5, float 1.0}, float 0.375, i32 7 })
+  %z = extractvalue %struct.Ray %ray, 0, 2
+  %time = extractvalue %struct.Ray %ray, 2
+  %medium = extractvalue %struct.Ray %ray, 3
+  %shift = fcmp oeq float %z, f0x33200000
+  %preserve_time = fcmp oeq float %time, 0.375
+  %preserve_medium = icmp eq i32 %medium, 7
+  call void @p6_check(i1 %shift)
+  call void @p6_check(i1 %preserve_time)
+  call void @p6_check(i1 %preserve_medium)
+  call void @p6_end()
+  ret void
+}
+
 @t_med_emit = private unnamed_addr constant [23 x i8] c"phase6/medium_emission\00"
 @s_med_emit = private unnamed_addr constant [32 x i8] c"tests/data/medium-emission.pbrt\00"
 declare <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr)
@@ -3042,6 +3066,7 @@ entry:
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()
   call void @t_p6_rgb_spaces()
+  call void @t_p6_camera_motion()
   call void @t_p6_medium_emission()
   call void @t_p6_light_scale()
   call void @t_p6_blackbody_emission()

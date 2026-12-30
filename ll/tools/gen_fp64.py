@@ -1619,6 +1619,8 @@ def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(s, "  %k_sz64 = icmp eq i64 %hsz, 64", "  %k_sz64 = icmp uge i64 %hsz, 64", "test_phase6.ll HotBLP sizeof")
+    s = must_replace(s, "%shift = fcmp oeq double %z, f0x3E64000000000000",
+                     "%shift = fcmp oeq double %z, f0x3C94000000000000", "test_phase6.ll camera motion")
     # Medium emission at 477.5 nm and the absorption coefficient after filtering.
     for promoted, expected in (
         ("f0x3F9C922FC0000000", "f0x3F9C922D7CC05782"),

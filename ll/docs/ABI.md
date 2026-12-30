@@ -331,6 +331,12 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
 | `9` | `sppm` | `@pbrt_render_sppm` | `extra_int = photonsperiteration` (default: cropped pixel count); scene field 43 is the digit-permutation seed; `extra_float = radius` (parser default `1.0`; `<=0` = auto for programmatic callers) |
 | `10` | `function` | `@pbrt_render_function` | Field 34 is `skipbad` (default 1). Field 43 selects step (0), diagonal (1), disk (2), checkerboard (3), rotatedcheckerboard (4) or gaussian (5). The sampler must differ from plain Sobol. |
 
+Path and SPPM share `@pbrt_mis_direct(weight, L, fCos, pdf)` and
+`@pbrt_mis_emission(beta, weight, Le)`. Both return a four-lane spectrum.
+The scalar weight multiplies the first spectrum before the second.
+The direct-light function divides the product by the scalar light PDF.
+Delta lights use weight one.
+
 `PbrtParseCtx` field 77 owns the selected integrator location until final validation. Fields 78–81 retain the final camera’s resolved lens path, aperture path or shape, stop diameter and focus distance until the film diagonal is known. Only the last directive supplies the scene budget. SPPM requires a finite positive radius. MLT requires nonnegative depth and positive bootstrap, chain and mutation counts.
 
 MLT samples and counts mutations over the same filter-expanded `Film::SampleBounds` (FP32 area truncated before multiplying). Chain RNGs select the bootstrap sample by alias index and drive acceptance. Primary streams use the selected index and scene seed, not a fresh chain seed.

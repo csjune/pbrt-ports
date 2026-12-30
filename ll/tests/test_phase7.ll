@@ -1285,6 +1285,42 @@ entry:
   ret void
 }
 
+declare <4 x float> @pbrt_mis_direct(float, <4 x float>, <4 x float>, float) nounwind memory(none)
+declare <4 x float> @pbrt_mis_emission(<4 x float>, float, <4 x float>) nounwind memory(none)
+
+@n_mis_order = private unnamed_addr constant [22 x i8] c"phase7/path_mis_order\00"
+
+define internal void @test_p7_mis_order() nounwind {
+entry:
+  call void @p7_begin(ptr @n_mis_order)
+  %third = fdiv float 1.0, 3.0
+  %seven = insertelement <4 x float> zeroinitializer, float 7.0, i32 0
+  %nine = insertelement <4 x float> zeroinitializer, float 9.0, i32 0
+  %f = insertelement <4 x float> zeroinitializer, float 0.375, i32 0
+  %one = insertelement <4 x float> zeroinitializer, float 1.0, i32 0
+  %beta = insertelement <4 x float> zeroinitializer, float %third, i32 0
+  %beta2 = insertelement <4 x float> zeroinitializer, float 0.75, i32 0
+  %area = call <4 x float> @pbrt_mis_direct(float 0.875, <4 x float> %nine, <4 x float> %f, float 3.0)
+  %delta = call <4 x float> @pbrt_mis_direct(float 1.0, <4 x float> %seven, <4 x float> %one, float 3.0)
+  %em = call <4 x float> @pbrt_mis_emission(<4 x float> %beta, float 0.75, <4 x float> %seven)
+  %em2 = call <4 x float> @pbrt_mis_emission(<4 x float> %beta2, float %third, <4 x float> %seven)
+  %v0 = extractelement <4 x float> %area, i32 0
+  %v1 = extractelement <4 x float> %delta, i32 0
+  %v2 = extractelement <4 x float> %em, i32 0
+  %v3 = extractelement <4 x float> %em2, i32 0
+  %ref = fdiv float 7.0, 3.0
+  %a = fcmp oeq float %v0, 0.984375
+  %b = fcmp oeq float %v1, %ref
+  %c = fcmp oeq float %v2, 1.75
+  %d = fcmp oeq float %v3, 1.75
+  call void @p7_chk(i1 %a)
+  call void @p7_chk(i1 %b)
+  call void @p7_chk(i1 %c)
+  call void @p7_chk(i1 %d)
+  call void @p7_end()
+  ret void
+}
+
 @n_balance = private unnamed_addr constant [30 x i8] c"phase7/extreme_affine_inverse\00"
 declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
 
@@ -2973,6 +3009,7 @@ entry:
   call void @test_p7_unit()
   call void @test_p7_rotation()
   call void @test_p7_trajectory()
+  call void @test_p7_mis_order()
   call void @test_p7_balance()
   call void @test_p7_motion()
   call void @test_p7_ply_edges()

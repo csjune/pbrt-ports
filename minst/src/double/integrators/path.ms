@@ -25,6 +25,16 @@ fn splat4(v: f64) -> rec.F64x4 {
     return b
 }
 
+// Path and SPPM round each product before dividing by the light PDF.
+pub fn mis_direct(weight: f64, L: rec.F64x4, fcos: rec.F64x4, pdf: f64) -> rec.F64x4 {
+    let weighted = vec.fmul_f64x4(splat4(weight), L)
+    return vec.fdiv_f64x4(vec.fmul_f64x4(weighted, fcos), splat4(pdf))
+}
+
+pub fn mis_emission(beta: rec.F64x4, weight: f64, Le: rec.F64x4) -> rec.F64x4 {
+    return vec.fmul_f64x4(vec.fmul_f64x4(beta, splat4(weight)), Le)
+}
+
 fn spec4_max(s: rec.F64x4) -> f64 {
     let s0: f64 = s.x
     let s1: f64 = s.y
@@ -121,8 +131,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     let w_a: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_a * lpdf_a)
                     wa_f = w_a
                 }
-                let vwa: rec.F64x4 = splat4(wa_f)
-                let L_al: rec.F64x4 = vec.fadd_f64x4(L, vec.fmul_f64x4(vec.fmul_f64x4(beta, Le_al), vwa))
+                let L_al: rec.F64x4 = vec.fadd_f64x4(L, mis_emission(beta, wa_f, Le_al))
                 L_after_emit = L_al
             }
         } else {
@@ -330,8 +339,8 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                                                 let wn_m: f64 = sampling.power_heuristic(1, p_light, 1, bpdf_n)
                                                 wn = wn_m
                                             }
-                                            let vsc_n: rec.F64x4 = splat4(wn / p_light)
-                                            let t2_n: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(beta, fcos), ls_L), vsc_n)
+                                            let Ld = mis_direct(wn, ls_L, fcos, p_light)
+                                            let t2_n = vec.fmul_f64x4(beta, Ld)
                                             let L_nee: rec.F64x4 = vec.fadd_f64x4(L_after_emit, t2_n)
                                             L_after_nee = L_nee
                                         } else {
@@ -499,8 +508,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                             let w_i: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_i * lpdf_i)
                             wi_f = w_i
                         }
-                        let vwi: rec.F64x4 = splat4(wi_f)
-                        let L_ia: rec.F64x4 = vec.fadd_f64x4(L_inf, vec.fmul_f64x4(vec.fmul_f64x4(beta, Le_inf), vwi))
+                        let L_ia: rec.F64x4 = vec.fadd_f64x4(L_inf, mis_emission(beta, wi_f, Le_inf))
                         L_inf1 = L_ia
                     }
                 } else {

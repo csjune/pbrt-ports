@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use integrators.diffuse
+use integrators.path
 use integrators.footprint
 use formats.image
 use integrators.bdpt
@@ -292,8 +293,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
         let w_m: f64 = sampling.power_heuristic(1, p_light, 1, bpdf)
         w = w_m
     }
-    let vsc: rec.F64x4 = splat4(w / p_light)
-    return vec.fmul_f64x4(vec.fmul_f64x4(fcos, ls_L), vsc)
+    return path.mis_direct(w, ls_L, fcos, p_light)
 }
 
 fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: usize) {
@@ -473,8 +473,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                                 let w_a: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_a * lpdf_a)
                                 wa_f = w_a
                             }
-                            let vwa: rec.F64x4 = splat4(wa_f)
-                            sppm_add_ld(pix_ld, vec.fmul_f64x4(vec.fmul_f64x4(beta, Le_a), vwa), vctx, camera_swl)
+                            sppm_add_ld(pix_ld, path.mis_emission(beta, wa_f, Le_a), vctx, camera_swl)
                         }
                     }
                     let hit_max: bool = depth >= max_depth
@@ -646,8 +645,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                                         let w_i: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_i * lpdf_i)
                                         wi_f = w_i
                                     }
-                                    let vwi: rec.F64x4 = splat4(wi_f)
-                                    let L_ia: rec.F64x4 = vec.fadd_f64x4(L_inf, vec.fmul_f64x4(vec.fmul_f64x4(beta, Le_i), vwi))
+                                    let L_ia: rec.F64x4 = vec.fadd_f64x4(L_inf, path.mis_emission(beta, wi_f, Le_i))
                                     L_inf1 = L_ia
                                 }
                             } else {

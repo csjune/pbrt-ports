@@ -598,6 +598,22 @@ fn test_p7_trajectory() {
     p7_end()
 }
 
+fn test_p7_mis_order() {
+    p7_begin(mem.literal("phase7/path_mis_order"))
+    let third = 1.0 as f32 / 3.0 as f32
+    let seven = vec.with_f32x4_0(rec.zero_f32x4(), 7.0)
+    let nine = vec.with_f32x4_0(rec.zero_f32x4(), 9.0)
+    let f = vec.with_f32x4_0(rec.zero_f32x4(), 0.375)
+    let one = vec.with_f32x4_0(rec.zero_f32x4(), 1.0)
+    let beta = vec.with_f32x4_0(rec.zero_f32x4(), third)
+    let beta2 = vec.with_f32x4_0(rec.zero_f32x4(), 0.75)
+    p7_chk(path.mis_direct(0.875, nine, f, 3.0).x == 0.984375)
+    p7_chk(path.mis_direct(1.0, seven, one, 3.0).x == 7.0 as f32 / 3.0 as f32)
+    p7_chk(path.mis_emission(beta, 0.75, seven).x == 1.75)
+    p7_chk(path.mis_emission(beta2, third, seven).x == 1.75)
+    p7_end()
+}
+
 // Dividing each column separately would erase the second row.
 fn test_p7_balance() {
     p7_begin(mem.literal("phase7/extreme_affine_inverse"))
@@ -1672,6 +1688,7 @@ pub fn test_phase7_all() {
     test_p7_hero()
     test_p7_unit()
     test_p7_trajectory()
+    test_p7_mis_order()
     test_p7_balance()
     test_p7_ply_edges()
     test_p7_hidden()

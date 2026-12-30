@@ -263,6 +263,8 @@ entry:
   ret %struct.Vec3f %rgb
 }
 
+declare <4 x float> @pbrt_mis_direct(float, <4 x float>, <4 x float>, float) nounwind memory(none)
+declare <4 x float> @pbrt_mis_emission(<4 x float>, float, <4 x float>) nounwind memory(none)
 declare float @pbrt_power_heuristic(i32, float, i32, float) nounwind memory(none)
 
 define internal void @sppm_deposit(ptr captures(none) %accs, i32 %pixel, %struct.Vec3f %delta) nounwind memory(argmem: readwrite) alwaysinline {
@@ -774,10 +776,7 @@ mis:
   br label %fin
 fin:
   %w = phi float [ 1.0, %accum ], [ %w_m, %mis ]
-  %sc_f = fdiv float %w, %p_light
-  %vsc = call <4 x float> @splat4(float %sc_f)
-  %t0 = fmul <4 x float> %fcos, %ls_L
-  %res = fmul <4 x float> %t0, %vsc
+  %res = call <4 x float> @pbrt_mis_direct(float %w, <4 x float> %ls_L, <4 x float> %fcos, float %p_light)
   ret <4 x float> %res
 }
 
@@ -956,9 +955,7 @@ inf_mis:
   br label %inf_add
 inf_add:
   %wi_f = phi float [ 1.0, %inf_w ], [ %w_i, %inf_mis ]
-  %vwi = call <4 x float> @splat4(float %wi_f)
-  %ci0 = fmul <4 x float> %beta, %Le_i
-  %ci = fmul <4 x float> %ci0, %vwi
+  %ci = call <4 x float> @pbrt_mis_emission(<4 x float> %beta, float %wi_f, <4 x float> %Le_i)
   %L_ia = fadd <4 x float> %L_inf, %ci
   br label %inf_next
 inf_next:
@@ -1061,9 +1058,7 @@ al_mis:
   br label %al_add
 al_add:
   %wa_f = phi float [ 1.0, %al_w ], [ %w_a, %al_mis ]
-  %vwa = call <4 x float> @splat4(float %wa_f)
-  %ca0 = fmul <4 x float> %beta, %Le_a
-  %ca = fmul <4 x float> %ca0, %vwa
+  %ca = call <4 x float> @pbrt_mis_emission(<4 x float> %beta, float %wa_f, <4 x float> %Le_a)
   %wl_ca = load %struct.SampledWavelengths, ptr %camera_swl, align 16
   call void @sppm_add_ld(ptr %pix_ld, <4 x float> %ca, ptr %vctx, %struct.SampledWavelengths %wl_ca)
   br label %chk_term

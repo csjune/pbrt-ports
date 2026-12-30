@@ -170,6 +170,25 @@ entry:
   ret <4 x float> %b
 }
 
+; Path and SPPM round each product before dividing by the light PDF.
+define dso_local <4 x float> @pbrt_mis_direct(float %weight, <4 x float> %L, <4 x float> %fcos, float %pdf) nounwind memory(none) alwaysinline {
+entry:
+  %w = call <4 x float> @splat4(float %weight)
+  %p = call <4 x float> @splat4(float %pdf)
+  %weighted = fmul <4 x float> %w, %L
+  %product = fmul <4 x float> %weighted, %fcos
+  %result = fdiv <4 x float> %product, %p
+  ret <4 x float> %result
+}
+
+define dso_local <4 x float> @pbrt_mis_emission(<4 x float> %beta, float %weight, <4 x float> %Le) nounwind memory(none) alwaysinline {
+entry:
+  %w = call <4 x float> @splat4(float %weight)
+  %weighted = fmul <4 x float> %beta, %w
+  %result = fmul <4 x float> %weighted, %Le
+  ret <4 x float> %result
+}
+
 declare float @pbrt_power_heuristic(i32, float, i32, float) nounwind memory(none)
 
 define internal float @spec4_max(<4 x float> %s) nounwind memory(none) alwaysinline {
@@ -318,9 +337,7 @@ inf_mis:
   br label %inf_add
 inf_add:
   %wi_f = phi float [ 1.0, %inf_w ], [ %w_i, %inf_mis ]
-  %vwi = call <4 x float> @splat4(float %wi_f)
-  %c_i0 = fmul <4 x float> %beta, %Le_inf
-  %c_i = fmul <4 x float> %c_i0, %vwi
+  %c_i = call <4 x float> @pbrt_mis_emission(<4 x float> %beta, float %wi_f, <4 x float> %Le_inf)
   %L_ia = fadd <4 x float> %L_inf, %c_i
   br label %inf_next
 inf_next:
@@ -376,9 +393,7 @@ al_mis:
   br label %al_add
 al_add:
   %wa_f = phi float [ 1.0, %al_w ], [ %w_a, %al_mis ]
-  %vwa = call <4 x float> @splat4(float %wa_f)
-  %c_a0 = fmul <4 x float> %beta, %Le_al
-  %c_a = fmul <4 x float> %c_a0, %vwa
+  %c_a = call <4 x float> @pbrt_mis_emission(<4 x float> %beta, float %wa_f, <4 x float> %Le_al)
   %L_al = fadd <4 x float> %L, %c_a
   br label %after_emit
 
@@ -665,11 +680,8 @@ nee_mis_calc:
   br label %nee_add
 nee_add:
   %wn = phi float [ 1.0, %nee_accum ], [ %wn_m, %nee_mis_calc ]
-  %scale_n = fdiv float %wn, %p_light
-  %vsc_n = call <4 x float> @splat4(float %scale_n)
-  %t0_n = fmul <4 x float> %beta, %fcos
-  %t1_n = fmul <4 x float> %t0_n, %ls_L
-  %t2_n = fmul <4 x float> %t1_n, %vsc_n
+  %Ld = call <4 x float> @pbrt_mis_direct(float %wn, <4 x float> %ls_L, <4 x float> %fcos, float %p_light)
+  %t2_n = fmul <4 x float> %beta, %Ld
   %L_nee = fadd <4 x float> %L_after_emit, %t2_n
   br label %after_nee
 

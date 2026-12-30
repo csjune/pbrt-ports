@@ -1536,6 +1536,8 @@ def instance_depth(fp64):
     # Advancing the object-space origin shortens the local ray. The center
     # emitter is at t=4, in front of the instance at t=5 (local t=2).
     # Its neighbors see the dark instance. The outer rays miss it entirely.
+    # Offset the screen's bounding-box center along y to make the BVH visit
+    # the instance first. A near-first traversal can hide an invalid hit t.
     z = 1 << (52 if fp64 else 23)
     flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
     for name, transform in (
@@ -1553,9 +1555,10 @@ Sampler "independent" "integer pixelsamples" 1
 PixelFilter "box"
 Integrator "path" "integer maxdepth" 0
 WorldBegin
+LightSource "infinite" "rgb L" [1 0 0]
 ObjectBegin "screen"
     Shape "trianglemesh" "integer indices" [0 1 2]
-        "point3 P" [-4.75 -2 {z} 4.75 -2 {z} 0 2 {z}]
+        "point3 P" [-9.5 -6 {z} 9.5 -6 {z} 0 2 {z}]
 ObjectEnd
 AttributeBegin
     {transform}
@@ -1565,8 +1568,6 @@ AttributeBegin
     AreaLightSource "diffuse" "rgb L" [0 1 0] "bool twosided" true
     Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-1 -1 1 1 -1 1 0 1 1]
 AttributeEnd
-AreaLightSource "diffuse" "rgb L" [1 0 0] "bool twosided" true
-Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-16 -5 -1 16 -5 -1 0 5 -1]
 '''
         yield Case(f'instance-depth/{name}', text, flags=flags, size=(5, 1), mask='10101')
 

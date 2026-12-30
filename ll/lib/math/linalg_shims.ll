@@ -784,25 +784,55 @@ after_w:
   %l01 = fadd float %l01_product, %dy2
   %l2_product = fmul float %dz, %dz
   %l2 = fadd float %l2_product, %l01
-  %l2_pos = fcmp ogt float %l2, 0.0
-  br i1 %l2_pos, label %offset_o, label %done
+  %abs_x = call float @llvm.fabs.f32(float %dx)
+  %abs_y = call float @llvm.fabs.f32(float %dy)
+  %abs_z = call float @llvm.fabs.f32(float %dz)
+  %xy_max = call float @llvm.maxnum.f32(float %abs_x, float %abs_y)
+  %scale = call float @llvm.maxnum.f32(float %xy_max, float %abs_z)
+  %nonzero = fcmp ogt float %scale, 0.0
+  br i1 %nonzero, label %project, label %done
 
-offset_o:
+project:
   %wx = fsub float %hx1, %lx1
   %wy = fsub float %hy1, %ly1
   %wz = fsub float %hz1, %lz1
   %oxe = fmul float %wx, 0.5
   %oye = fmul float %wy, 0.5
   %oze = fmul float %wz, 0.5
-  %adx = call float @llvm.fabs.f32(float %dx)
-  %ady = call float @llvm.fabs.f32(float %dy)
-  %adz = call float @llvm.fabs.f32(float %dz)
-  %t1 = fmul float %ady, %oye
-  %t01_product = fmul float %adx, %oxe
+  %t1 = fmul float %abs_y, %oye
+  %t01_product = fmul float %abs_x, %oxe
   %t01 = fadd float %t01_product, %t1
-  %num_product = fmul float %adz, %oze
+  %num_product = fmul float %abs_z, %oze
   %num = fadd float %num_product, %t01
-  %dt = fdiv float %num, %l2
+  %normal = fcmp oge float %l2, f0x00800000
+  %finite_l2 = fcmp olt float %l2, f0x7F800000
+  %finite_num = fcmp olt float %num, f0x7F800000
+  %finite = and i1 %finite_l2, %finite_num
+  %ordinary = and i1 %normal, %finite
+  br i1 %ordinary, label %direct, label %scaled
+direct:
+  %plain = fdiv float %num, %l2
+  br label %offset_o
+scaled:
+  ; Preserve the parameterization if squaring a finite direction loses its length.
+  %qx = fdiv float %abs_x, %scale
+  %qy = fdiv float %abs_y, %scale
+  %qz = fdiv float %abs_z, %scale
+  %xx = fmul float %qx, %qx
+  %yy = fmul float %qy, %qy
+  %zz = fmul float %qz, %qz
+  %xy = fadd float %xx, %yy
+  %ql2 = fadd float %xy, %zz
+  %qx_err = fmul float %qx, %oxe
+  %qy_err = fmul float %qy, %oye
+  %qz_err = fmul float %qz, %oze
+  %qxy = fadd float %qx_err, %qy_err
+  %qnum = fadd float %qxy, %qz_err
+  %param = fdiv float %qnum, %ql2
+  %stable = fdiv float %param, %scale
+  br label %offset_o
+offset_o:
+  %dt = phi float [ %plain, %direct ], [ %stable, %scaled ]
 
   %ddx = fmul float %dx, %dt
   %ddy = fmul float %dy, %dt

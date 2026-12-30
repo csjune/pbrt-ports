@@ -1820,6 +1820,42 @@ entry:
 ; The CPU density uses a rounded FP32 log before division. Check all bits.
 @exp_round = private unnamed_addr constant [28 x i8] c"parity/exponential_rounding\00", align 1
 
+@t_ray_scale = private constant [26 x i8] c"parity/instance_ray_scale\00"
+declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+
+define internal float @instance_limit(float %s) nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 32
+  %ro = alloca %struct.Vec3f, align 16
+  %rd = alloca %struct.Vec3f, align 16
+  %limit = alloca float, align 8
+  call void @pbrt_xform_scale(float %s, float %s, float %s, ptr %xf)
+  %o = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 4.0)
+  %d = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 2.0, float -4.0)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %xf, %struct.Vec3f %o, %struct.Vec3f %d, float 1.0, ptr %ro, ptr %rd, ptr %limit)
+  %r = load float, ptr %limit, align 8
+  ret float %r
+}
+
+define internal void @test_instance_scale() nounwind {
+entry:
+  %small = fmul float f0x00800000, f0x53800000
+  %large = fdiv float 1.0, %small
+  %a = call float @instance_limit(float %small)
+  %b = call float @instance_limit(float %large)
+  %ref = call float @instance_limit(float 1.0)
+  %positive = fcmp ogt float %ref, 0.0
+  %shorter = fcmp olt float %ref, 1.0
+  %valid = and i1 %positive, %shorter
+  %ae = fcmp oeq float %a, %ref
+  %be = fcmp oeq float %b, %ref
+  %same = and i1 %ae, %be
+  %pass = and i1 %valid, %same
+  %ok = zext i1 %pass to i32
+  call void @lml_test_record(ptr @t_ray_scale, i32 %ok)
+  ret void
+}
+
 define internal void @test_exp_rounding() nounwind {
 entry:
   %d0 = call float @pbrt_sample_exponential(float f0x34000000, float 1.0)
@@ -3167,6 +3203,7 @@ entry:
   call void @test_triangle_geometric_normal()
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()
+  call void @test_instance_scale()
   call void @test_exp_rounding()
   call void @test_fp_math()
   call void @test_v4_beam()

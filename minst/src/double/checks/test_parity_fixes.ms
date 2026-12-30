@@ -1074,6 +1074,26 @@ fn test_gbuffer_samples() {
     ffi.lml_test_record(mem.literal("parity/gbuffer_samples"), (a && (m_ok && s_ok)) as i32)
 }
 
+fn instance_limit(s: f64) -> f64 {
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let ro = mem.stack(layout.VEC3F_SIZE, 16)
+    let rd = mem.stack(layout.VEC3F_SIZE, 16)
+    let limit = mem.stack(8, 8)
+    linalg_shims.xform_scale(s, s, s, xf)
+    let o = linalg_shims.vec3_make(0.0, 0.0, 4.0)
+    let d = linalg_shims.vec3_make(0.0, 2.0, -4.0)
+    linalg_shims.mat4_apply_ray_tmax(xf, o, d, 1.0, ro, rd, limit)
+    return mem.load_f64(limit)
+}
+
+fn test_instance_scale() {
+    let small = mem.f64_from_bits(0x0290000000000000)
+    let reference = instance_limit(1.0)
+    let valid = reference > 0.0 && reference < 1.0
+    let same = instance_limit(small) == reference && instance_limit(1.0 as f64 / small) == reference
+    ffi.lml_test_record(mem.literal("parity/instance_ray_scale"), (valid && same) as i32)
+}
+
 fn test_exp_rounding() {
     let d0: f64 = sampling.sample_exponential(1.1920928955078125e-7, 1.0)
     let p0: bool = mem.f64_bits(d0) == 0x3e80000010000015
@@ -2037,6 +2057,7 @@ pub fn test_parity_fixes_all() {
     test_triangle_geometric_normal()
     test_fix10_tri_n_bump_tan()
     test_fix11_halton_dp_and_filtersamp()
+    test_instance_scale()
     test_exp_rounding()
     test_fp_math()
     test_v4_beam()

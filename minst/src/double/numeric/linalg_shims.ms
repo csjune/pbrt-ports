@@ -603,7 +603,7 @@ pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, o
     var lz_f: f64 = 0.0
     var hz_f: f64 = 0.0
     var tm_f: f64 = 0.0
-    if l2 > 0.0 {
+    if dx != 0.0 || dy != 0.0 || dz != 0.0 {
         let wx: f64 = hx1 - lx1
         let wy: f64 = hy1 - ly1
         let wz: f64 = hz1 - lz1
@@ -615,7 +615,21 @@ pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, o
         let adz: f64 = ffi.fabs_f64(dz)
         let t1: f64 = ady * oye
         let t01: f64 = (adx * oxe) + t1
-        let dt: f64 = ((adz * oze) + t01) / l2
+        let num = (adz * oze) + t01
+        let inf = mem.f64_from_bits(0x7ff0000000000000)
+        var dt: f64 = 0.0
+        if l2 >= mem.f64_from_bits(0x0010000000000000) && l2 < inf && num < inf {
+            dt = num / l2
+        } else {
+            // Squaring a finite direction can overflow or underflow.
+            let scale = ffi.maxnum_f64(ffi.maxnum_f64(adx, ady), adz)
+            let qx = adx / scale
+            let qy = ady / scale
+            let qz = adz / scale
+            let proj = (qx * oxe + qy * oye) + qz * oze
+            let len2 = (qx * qx + qy * qy) + qz * qz
+            dt = (proj / len2) / scale
+        }
         let ddx: f64 = dx * dt
         let ddy: f64 = dy * dt
         let ddz: f64 = dz * dt

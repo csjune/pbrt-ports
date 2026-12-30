@@ -594,7 +594,7 @@ pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, o
     var lz_f: f32 = 0.0
     var hz_f: f32 = 0.0
     var tm_f: f32 = 0.0
-    if l2 > 0.0 as f32 {
+    if dx != 0.0 as f32 || dy != 0.0 as f32 || dz != 0.0 as f32 {
         let wx: f32 = hx1 - lx1
         let wy: f32 = hy1 - ly1
         let wz: f32 = hz1 - lz1
@@ -606,7 +606,21 @@ pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, o
         let adz: f32 = ffi.fabs_f32(dz)
         let t1: f32 = ady * oye
         let t01: f32 = (adx * oxe) + t1
-        let dt: f32 = ((adz * oze) + t01) / l2
+        let num = (adz * oze) + t01
+        let inf = mem.f32_from_bits(0x7f800000)
+        var dt: f32 = 0.0
+        if l2 >= mem.f32_from_bits(0x00800000) && l2 < inf && num < inf {
+            dt = num / l2
+        } else {
+            // Squaring a finite direction can overflow or underflow.
+            let scale = ffi.maxnum_f32(ffi.maxnum_f32(adx, ady), adz)
+            let qx = adx / scale
+            let qy = ady / scale
+            let qz = adz / scale
+            let proj = (qx * oxe + qy * oye) + qz * oze
+            let len2 = (qx * qx + qy * qy) + qz * qz
+            dt = (proj / len2) / scale
+        }
         let ddx: f32 = dx * dt
         let ddy: f32 = dy * dt
         let ddz: f32 = dz * dt

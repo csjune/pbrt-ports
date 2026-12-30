@@ -69,7 +69,7 @@ def check_aperture(exe, root):
                 raise AssertionError(f'{integrator}: portal leak ({name}), peak {max(map(abs, rgb))}')
 
 
-def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
+def check_mlt(exe, root, fp64=False):
     # Both integrators use the BDPT subpath generators. Compare the first
     # four PFM rows, not just the total: an extra selector changes the light
     # stream even when the mean of the whole framebuffer barely moves.
@@ -78,19 +78,13 @@ def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
     scene = scene.replace('"pixelsamples" 512', '"pixelsamples" 128')
     # v4 CPU, the same seeds, 128 mutations per pixel. Repeated current
     # states must be clamped individually, not combined into one splat.
-    if legacy_mlt:
-        # Older ports still scale t=1 connections by the pixel window.
-        values = ((0.0738090607, 0.0340558106, 0.0001566150, 0.0000787067)
-                  if fp64 else
-                  (0.0788041747, 0.0417509327, 0.00016634386, 0.00009418474))
-    else:
-        # v4 CPU with the full-map emission proposal, aperture support and
-        # Gaussian filter border. Check both unclamped and clamped splats.
-        values = ((0.0061781308539175395, 0.002929434325718224,
-                   1.2599856365535873e-05, 6.282269356816528e-06)
-                  if fp64 else
-                  (0.00661002940459758, 0.003394917894911487,
-                   1.3539095973950335e-05, 7.323392548563845e-06))
+    # v4 CPU with the full-map emission proposal, aperture support and
+    # Gaussian filter border. Check both unclamped and clamped splats.
+    values = ((0.0061781308539175395, 0.002929434325718224,
+               1.2599856365535873e-05, 6.282269356816528e-06)
+              if fp64 else
+              (0.00661002940459758, 0.003394917894911487,
+               1.3539095973950335e-05, 7.323392548563845e-06))
     cases = [('', *values[:2]), ('"float maxcomponentvalue" 0.2', *values[2:])]
     for setting, total, band in cases:
         test = scene.replace('Film "rgb"', f'Film "rgb" {setting}')
@@ -103,7 +97,7 @@ def check_mlt(exe, root, fp64=False, *, legacy_mlt=False):
     print(f'PASS: portal MLT ({mode}) streams and clamped per-state splats: {exe}')
 
 
-def check(exe, root, fp64=False, *, legacy_mlt=False):
+def check(exe, root, fp64=False):
     (root / 'white.pfm').write_bytes(b'PF\n32 32\n-1.0\n' + struct.pack('<f', 1) * (32 * 32 * 3))
     check_aperture(exe, root)
     # Average four seeds to limit the effect of noisy individual splats.
@@ -121,16 +115,14 @@ def check(exe, root, fp64=False, *, legacy_mlt=False):
         raise AssertionError('The far portal should be visible')
     mode = 'FP64' if fp64 else 'FP32'
     print(f'PASS: portal BDPT ({mode}) mean RGB {mean:.8f} and escaped endpoints: {exe}')
-    check_mlt(exe, root, fp64=fp64, legacy_mlt=legacy_mlt)
+    check_mlt(exe, root, fp64=fp64)
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
-    ap.add_argument('--legacy-mlt', action='store_true',
-                    help='Use the previous portal baseline for ports without the sample-area correction')
     ap.add_argument('renderers', nargs='+', metavar='RENDERER')
     args = ap.parse_args()
     for name in args.renderers:
         with tempfile.TemporaryDirectory() as tmp:
-            check(Path(name).resolve(), Path(tmp), fp64=args.fp64, legacy_mlt=args.legacy_mlt)
+            check(Path(name).resolve(), Path(tmp), fp64=args.fp64)

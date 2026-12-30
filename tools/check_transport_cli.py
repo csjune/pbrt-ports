@@ -85,7 +85,7 @@ Material "mix" "string materials" ["black" "white"] "float amount" '''
     image('AreaLightSource "diffuse" "rgb L" [2 2 2] "bool twosided" true\n' + black + sphere)
 
 
-def check_texture_coordinates(exe, root, fp64=False, legacy_math=False):
+def check_texture_coordinates(exe, root, fp64=False):
     # Independent of the camera translation: moving the 3D texture by one
     # cell swaps its colors. The transform belongs to Texture, not Shape.
     def image(x, z=.5, integrator="path", offset=0):
@@ -128,18 +128,11 @@ Shape "trianglemesh" "point3 P" [-5 -5 6 5 -5 6 5 5 6 -5 5 6] "integer indices" 
         # interpolation. The wall is exactly on a checker boundary in Z.
         assert image(.375, offset=65536) == a, 'CameraWorld checker translation'
         delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-        # At the integer Z seam, one ulp of ray direction can change
-        # floor(p.z). Check each baseline independently and keep the
-        # interior-cell probes common to both sets of math functions.
-        if legacy_math:
-            # FP32 v4 at 00e1cdb0, seed 0 and 8 Sobol samples.
-            shift = .06601285
-            first = (.26581520, .05516629, .33551031)
-            second = (.13778186, .08896887, .52945185)
-        else:
-            shift = .06432469
-            first = (.23121287, .06240569, .46245888)
-            second = (.17238423, .08172949, .40250301)
+        # A single ulp in the ray direction can change floor(p.z) at
+        # the seam. Check both the v4 seam and interior cells.
+        shift = .06432469
+        first = (.23121287, .06240569, .46245888)
+        second = (.17238423, .08172949, .40250301)
         assert abs(delta - shift) < 1e-4, ('3D checker shift', delta, shift)
         checks = [
             (a, 32, first),
@@ -423,13 +416,13 @@ Shape "trianglemesh" "point3 P" [-2 -2 2  -2 2 2  2 2 2  2 -2 2] "integer indice
             assert abs(value - ref) < 5e-4 * abs(ref), (integrator, light, means, expected)
 
 
-def check(exe, root, fp64=False, legacy_math=False):
+def check(exe, root, fp64=False):
     check_simplevolpath(exe, root)
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)
     check_subpath_filtering(exe, root)
     check_interface_connections(exe, root)
-    check_texture_coordinates(exe, root, fp64=fp64, legacy_math=legacy_math)
+    check_texture_coordinates(exe, root, fp64=fp64)
     check_cloud_options(exe, root)
     check_medium_space(exe, root)
     check_mlt_bootstrap(exe, root)
@@ -551,13 +544,10 @@ def check(exe, root, fp64=False, legacy_math=False):
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
-    ap.add_argument('--legacy-math', action='store_true',
-                    help='Use the pre-portable-math FP32 checker seam in the other ports')
     ap.add_argument('renderers', nargs='+', metavar='RENDERER')
     args = ap.parse_args()
     mode = 'FP64' if args.fp64 else 'FP32'
     for renderer in args.renderers:
         with tempfile.TemporaryDirectory() as directory:
-            check(Path(renderer).resolve(), Path(directory), fp64=args.fp64,
-                  legacy_math=args.legacy_math)
+            check(Path(renderer).resolve(), Path(directory), fp64=args.fp64)
         print(f'{renderer}: transport contrasts ({mode}) OK')

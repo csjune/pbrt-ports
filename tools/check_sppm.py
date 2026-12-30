@@ -101,9 +101,8 @@ def check_invalid_radius(exe, root):
                              f'got status {result.returncode} and {result.stderr[:256]!r}')
 
 
-def check(exe, root, *, legacy_grid=False):
-    if not legacy_grid:
-        check_invalid_radius(exe, root)
+def check(exe, root):
+    check_invalid_radius(exe, root)
 
     for photons, iterations, radius in [(8197, 12, 1), (1539, 4, 16)]:
         scene = SCENE.format(photons=photons, iterations=iterations, radius=radius)
@@ -124,16 +123,16 @@ def check(exe, root, *, legacy_grid=False):
     count = 3 * 24 * 16
     mean = math.fsum(math.fsum(struct.unpack(f'<{count}f', render(exe, root, 1, seed=i)))
                      for i in range(4)) / (4 * count)
-    if not math.isclose(mean, 0.15981061 if legacy_grid else 0.15904669, rel_tol=0.005):
+    if not math.isclose(mean, 0.15904669, rel_tol=0.005):
         raise ValueError(f'v4 tilted-normal photon weight: {mean}')
 
-    # The first means come from testing every visible point once per photon
-    # intersection, without a grid. Keep the old collision counts explicit
-    # for ports that still accept every matching entry in a hash bucket.
-    for w, h, photons, radius, unique, legacy in [(2, 2, 1024, 1, 0.32649621, 0.42607808),
-                                                 (8, 6, 2048, 1, 0.34094847, 0.35638289),
-                                                 (8, 5, 2048, 0.04, 0.31106345, 0.33177281)]:
-        expected = legacy if legacy_grid else unique
+    # Test each visible point once per photon intersection without a grid
+    # to obtain the reference means for these collision-heavy scenes.
+    for w, h, photons, radius, expected in [
+        (2, 2, 1024, 1, 0.32649621),
+        (8, 6, 2048, 1, 0.34094847),
+        (8, 5, 2048, 0.04, 0.31106345),
+    ]:
         scene = SCENE.format(photons=photons, iterations=16, radius=radius)
         scene = scene.replace('xresolution" 24', f'xresolution" {w}')
         scene = scene.replace('yresolution" 16', f'yresolution" {h}')
@@ -156,10 +155,9 @@ def check(exe, root, *, legacy_grid=False):
     frame = render(exe, root, 1)
     tile = [v for y in range(4) for v in struct.unpack_from('<24f', frame, 12 * (24 * y + 8))]
     mean = sum(tile) / len(tile)
-    if not math.isclose(mean, 0.62877935 if legacy_grid else 0.62621086, rel_tol=0.01):
+    if not math.isclose(mean, 0.62621086, rel_tol=0.01):
         raise ValueError(f'Photon stream or pass wavelength mismatch: {mean}')
-    if not legacy_grid:
-        check_deposits(exe, root, frame)
+    check_deposits(exe, root, frame)
 
     # The default budget is the cropped pixel count, not the full frame or
     # a minimum photon count. Verify the count matters on this scene too.
@@ -203,10 +201,8 @@ def check(exe, root, *, legacy_grid=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderer', type=Path)
-    parser.add_argument('--legacy-grid', action='store_true',
-                        help='expect duplicate deposits in ports without the cell identity fix')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        check(args.renderer.resolve(strict=True), Path(directory), legacy_grid=args.legacy_grid)
-    mode = 'legacy grid' if args.legacy_grid else 'unique deposits per intersection'
-    print(f'PASS: SPPM {mode}, repeatability, photon streams, crop budget and independent seeds')
+        check(args.renderer.resolve(strict=True), Path(directory))
+    print('PASS: SPPM unique deposits per intersection, repeatability, photon streams, '
+          'crop budget and independent seeds')

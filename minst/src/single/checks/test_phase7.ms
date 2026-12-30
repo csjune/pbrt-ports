@@ -219,6 +219,16 @@ fn test_p7_hero() {
     p7_chk(mem.load_f64(bucket + layout.BUCKET_SPLAT) == 2.0)
     film_aux.spectral_splat(film, 0, vec.with_f32x4_0(L, 8.0), sw, 1.0)
     p7_chk(mem.load_f64(bucket + layout.BUCKET_SPLAT) == 6.0)
+    // With all four wavelengths active, 1024 still sets the clamp scale.
+    mem.fill(bucket, 0, layout.BUCKET_SIZE)
+    let full = rec.SampledWavelengths {
+        lambda: sw.lambda,
+        density: rec.F32x4 { x: 0.25, y: 0.25, z: 0.25, w: 0.25 }
+    }
+    film_aux.spectral_sample(film, 0, 0, L, full, 1.0)
+    film_aux.spectral_splat(film, 0, L, full, 1.0)
+    p7_chk(mem.load_f64(bucket + layout.BUCKET_SPLAT) == 12.0078125)
+    p7_chk(mem.load_f64(bucket) > 1283.0 && mem.load_f64(bucket) < 1284.0)
     p7_end()
 }
 
@@ -575,6 +585,35 @@ fn test_p7_trajectory() {
     check_trajectory(0, 2.0, 0.10807252675294876, 1.770547042312387e-10)
     check_trajectory(1, 2.0, 0.10807252675294876, -0.009933593682944775)
     check_trajectory(2, 2.75, 0.08123824000358582, 0.41867417097091675)
+    p7_end()
+}
+
+// Dividing each column separately would erase the second row.
+fn test_p7_balance() {
+    p7_begin(mem.literal("phase7/extreme_affine_inverse"))
+    let matrix = mem.stack(layout.SQUARE_MATRIX4_SIZE, 32)
+    let large = ffi.lml_ldexpf(1.0, 100)
+    let small = 1.0 as f32 / large
+    linalg_shims.mat4_identity(matrix)
+    mem.store_f32(matrix + 0, large)
+    mem.store_f32(matrix + 4, large)
+    mem.store_f32(matrix + 12, large)
+    mem.store_f32(matrix + 16, small)
+    mem.store_f32(matrix + 20, -small)
+    mem.store_f32(matrix + 28, small)
+    mem.store_f32(matrix + 40, large)
+    mem.store_f32(matrix + 44, 2.0)
+    p7_chk(linalg_shims.mat4_invert(matrix, matrix) != 0)
+    p7_chk(mem.load_f32(matrix + 0) == small / 2.0)
+    p7_chk(mem.load_f32(matrix + 4) == large / 2.0)
+    p7_chk(mem.load_f32(matrix + 12) == -1.0)
+    p7_chk(mem.load_f32(matrix + 16) == small / 2.0)
+    p7_chk(mem.load_f32(matrix + 20) == -large / 2.0)
+    p7_chk(mem.load_f32(matrix + 28) == 0.0)
+    p7_chk(mem.load_f32(matrix + 40) == small)
+    p7_chk(mem.load_f32(matrix + 44) == -2.0 * small)
+    mem.fill(matrix + 32, 0, 16)
+    p7_chk(linalg_shims.mat4_invert(matrix, matrix) == 0)
     p7_end()
 }
 
@@ -1592,6 +1631,7 @@ pub fn test_phase7_all() {
     test_p7_hero()
     test_p7_unit()
     test_p7_trajectory()
+    test_p7_balance()
     test_p7_hidden()
     test_p7_gbuffer()
     test_p7_strategies()

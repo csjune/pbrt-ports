@@ -345,8 +345,7 @@ entry:
 
 ; IntersectBilinearPatch (v4 shapes.h). Retain *both* valid roots for alpha
 ; rejection, not only the closest. Use tMax as the miss sentinel.
-; Lazily evaluates ray/patch error bound eps only when a root survives v bounds.
-define internal {float, float} @blp_root(float %u, i1 %first, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr captures(none) %eps_val, ptr captures(none) %eps_have, float %tmax) nounwind memory(argmem: readwrite) alwaysinline {
+define internal {float, float} @blp_root(float %u, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind memory(none) alwaysinline {
 entry:
   %uo = call %struct.Vec3f @v3_lerp(float %u, %struct.Vec3f %p00, %struct.Vec3f %p10)
   %other = call %struct.Vec3f @v3_lerp(float %u, %struct.Vec3f %p01, %struct.Vec3f %p11)
@@ -365,41 +364,54 @@ check_v:
 dist:
   %tn = call float @blp_det(%struct.Vec3f %delta, %struct.Vec3f %ud, %struct.Vec3f %perp)
   %t = fdiv float %tn, %p2
+  %forward = fcmp ogt float %t, 0.0
   %near = fcmp olt float %t, %tmax
-  br i1 %near, label %need_eps, label %miss
-need_eps:
-  %hv = load i8, ptr %eps_have, align 1
-  %has_e = icmp ne i8 %hv, 0
-  br i1 %has_e, label %load_eps, label %calc_eps
-calc_eps:
+  %valid = and i1 %forward, %near
+  br i1 %valid, label %bound, label %miss
+bound:
+  ; Compare in scene units. The ray speed is not part of the position error.
   %m0 = call float @blp_max_abs(%struct.Vec3f %ro)
-  %m1 = call float @blp_max_abs(%struct.Vec3f %rd)
+  %m1 = call float @blp_max_abs(%struct.Vec3f %p00)
+  %m2 = call float @blp_max_abs(%struct.Vec3f %p10)
+  %m3 = call float @blp_max_abs(%struct.Vec3f %p01)
+  %m4 = call float @blp_max_abs(%struct.Vec3f %p11)
   %s1 = fadd float %m0, %m1
-  %m2 = call float @blp_max_abs(%struct.Vec3f %p00)
   %s2 = fadd float %s1, %m2
-  %m3 = call float @blp_max_abs(%struct.Vec3f %p10)
   %s3 = fadd float %s2, %m3
-  %m4 = call float @blp_max_abs(%struct.Vec3f %p01)
-  %s4 = fadd float %s3, %m4
-  %m5 = call float @blp_max_abs(%struct.Vec3f %p11)
-  %s5 = fadd float %s4, %m5
+  %extent = fadd float %s3, %m4
   %gamma = call float @pbrt_gamma(i32 30)
-  %ec = fmul float %gamma, %s5
-  store float %ec, ptr %eps_val, align 4
-  store i8 1, ptr %eps_have, align 1
-  br label %check_front
-load_eps:
-  %el = load float, ptr %eps_val, align 4
-  br label %check_front
-check_front:
-  %eps = phi float [ %ec, %calc_eps ], [ %el, %load_eps ]
-  %threshold = fmul float %p2, %eps
-  %a = fcmp ogt float %tn, %threshold
-  %b = fcmp ogt float %t, %eps
-  %front = select i1 %first, i1 %a, i1 %b
-  br i1 %front, label %hit, label %miss
-hit:
+  %error = fmul float %gamma, %extent
+  %speed = call float @blp_max_abs(%struct.Vec3f %rd)
+  %distance = fmul float %t, %speed
+  %away = fcmp ogt float %distance, %error
+  br i1 %away, label %surface, label %miss
+surface:
   %v = fdiv float %vn, %p2
+  %distance2 = fmul float %distance, %distance
+  %band = fmul float %error, %extent
+  %close = fcmp ole float %distance2, %band
+  br i1 %close, label %check_side, label %hit
+check_side:
+  ; A rounded root can lie behind the ray on a nearly folded patch.
+  %e0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
+  %du = call %struct.Vec3f @v3_lerp(float %v, %struct.Vec3f %e0, %struct.Vec3f %e1)
+  %n = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %du, %struct.Vec3f %ud)
+  %nd = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %rd)
+  %offset = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ud, float %v)
+  %to_hit = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %delta, %struct.Vec3f %offset)
+  %side = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %to_hit)
+  %signed = fmul float %nd, %side
+  %back = fcmp olt float %signed, 0.0
+  %nd2 = fmul float %nd, %nd
+  %n2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
+  %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
+  %g = fmul float %gamma, %n2
+  %limit = fmul float %g, %d2
+  %stable = fcmp ogt float %nd2, %limit
+  %reject = and i1 %back, %stable
+  br i1 %reject, label %miss, label %hit
+hit:
   %h0 = insertvalue {float, float} poison, float %t, 0
   %h1 = insertvalue {float, float} %h0, float %v, 1
   ret {float, float} %h1
@@ -408,12 +420,10 @@ miss:
   ret {float, float} %no
 }
 
-define internal i32 @bilinear_solve_pts(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr captures(none) %out_t2, ptr captures(none) %out_u2, ptr captures(none) %out_v2) nounwind memory(argmem: write) {
+define internal i32 @bilinear_solve_scaled(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr captures(none) %out_t2, ptr captures(none) %out_u2, ptr captures(none) %out_v2) nounwind memory(argmem: write) {
 entry:
   %lo = alloca float, align 4
   %hi = alloca float, align 4
-  %eps_val = alloca float, align 4
-  %eps_have = alloca i8, align 1
   ; Three scalar triple products in parallel via 4-wide SIMD compensated Cross/Dot.
   %e = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
   %f = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p11)
@@ -508,11 +518,10 @@ check_roots:
   br i1 %any_u, label %eval_roots, label %miss
 
 eval_roots:
-  store i8 0, ptr %eps_have, align 1
   br i1 %u0_ok, label %first, label %after_first
 
 first:
-  %r0 = call {float, float} @blp_root(float %u0, i1 true, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %eps_val, ptr %eps_have, float %tmax)
+  %r0 = call {float, float} @blp_root(float %u0, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   %t0r = extractvalue {float, float} %r0, 0
   %v0r = extractvalue {float, float} %r0, 1
   br label %after_first
@@ -523,7 +532,7 @@ after_first:
   br i1 %u1_ok, label %second, label %order
 
 second:
-  %r1 = call {float, float} @blp_root(float %u1, i1 false, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %eps_val, ptr %eps_have, float %tmax)
+  %r1 = call {float, float} @blp_root(float %u1, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   %t1r = extractvalue {float, float} %r1, 0
   %v1r = extractvalue {float, float} %r1, 1
   br label %order
@@ -556,6 +565,124 @@ two:
   ret i32 2
 one:
   ret i32 1
+miss:
+  ret i32 0
+}
+
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
+declare float @llvm.minnum.f32(float, float)
+
+; Floor(log2(x)) for finite positive x. FP32 subnormals become normal on
+; conversion to double. Renormalize FP64 subnormals before reading the exponent.
+define internal i32 @blp_exponent(float %x) nounwind memory(none) {
+entry:
+  %d = fpext float %x to double
+  %tiny = fcmp olt double %d, f0x0010000000000000
+  %up = fmul double %d, f0x4350000000000000
+  %val = select i1 %tiny, double %up, double %d
+  %bias = select i1 %tiny, i32 1077, i32 1023
+  %bits = bitcast double %val to i64
+  %top = lshr i64 %bits, 52
+  %raw = trunc i64 %top to i32
+  %e = sub i32 %raw, %bias
+  ret i32 %e
+}
+
+; Divide directly, as 1/scale can overflow for nonzero subnormal coordinates.
+define internal %struct.Vec3f @blp_div(%struct.Vec3f %v, float %scale) nounwind memory(none) {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %dx = fdiv float %x, %scale
+  %dy = fdiv float %y, %scale
+  %dz = fdiv float %z, %scale
+  %out = call %struct.Vec3f @pbrt_vec3_make(float %dx, float %dy, float %dz)
+  ret %struct.Vec3f %out
+}
+
+; The discriminant squares a triple product. Restrict normalization to
+; extreme inputs, with independent exact powers of two for space and speed.
+define internal i32 @bilinear_solve_pts(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr captures(none) %out_t2, ptr captures(none) %out_u2, ptr captures(none) %out_v2) nounwind memory(argmem: write) {
+entry:
+  %t = alloca [2 x float], align 8
+  %u = alloca [2 x float], align 8
+  %v = alloca [2 x float], align 8
+  %dir = call float @blp_max_abs(%struct.Vec3f %rd)
+  %o = call float @blp_max_abs(%struct.Vec3f %ro)
+  %m00 = call float @blp_max_abs(%struct.Vec3f %p00)
+  %m10 = call float @blp_max_abs(%struct.Vec3f %p10)
+  %m01 = call float @blp_max_abs(%struct.Vec3f %p01)
+  %m11 = call float @blp_max_abs(%struct.Vec3f %p11)
+  %m0 = call float @llvm.maxnum.f32(float %m00, float %m10)
+  %m1 = call float @llvm.maxnum.f32(float %m01, float %m11)
+  %m = call float @llvm.maxnum.f32(float %m0, float %m1)
+  %pos = call float @llvm.maxnum.f32(float %o, float %m)
+  %hi = call float @llvm.maxnum.f32(float %dir, float %pos)
+  %lo = call float @llvm.minnum.f32(float %dir, float %pos)
+  %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %width, 8
+  %cap = select i1 %wide, double f0x4950000000000000, double 262144.0
+  %limit = fptrunc double %cap to float
+  %small = fdiv float 1.0, %limit
+  %under = fcmp ole float %hi, %limit
+  %over = fcmp oge float %lo, %small
+  %normal = and i1 %under, %over
+  br i1 %normal, label %fast, label %check
+fast:
+  %n = call i32 @bilinear_solve_scaled(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t2, ptr %out_u2, ptr %out_v2)
+  ret i32 %n
+check:
+  %positive = fcmp ogt float %lo, 0.0
+  %finite = fcmp olt float %hi, f0x7F800000
+  %valid = and i1 %positive, %finite
+  br i1 %valid, label %scale, label %miss
+scale:
+  %pe = call i32 @blp_exponent(float %pos)
+  %de = call i32 @blp_exponent(float %dir)
+  %ps = call float @pbrt_cpu_ldexpf(float 1.0, i32 %pe)
+  %ds = call float @pbrt_cpu_ldexpf(float 1.0, i32 %de)
+  %a = call %struct.Vec3f @blp_div(%struct.Vec3f %p00, float %ps)
+  %b = call %struct.Vec3f @blp_div(%struct.Vec3f %p10, float %ps)
+  %c = call %struct.Vec3f @blp_div(%struct.Vec3f %p01, float %ps)
+  %d = call %struct.Vec3f @blp_div(%struct.Vec3f %p11, float %ps)
+  %org = call %struct.Vec3f @blp_div(%struct.Vec3f %ro, float %ps)
+  %ray = call %struct.Vec3f @blp_div(%struct.Vec3f %rd, float %ds)
+  %hits = call i32 @bilinear_solve_scaled(%struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c, %struct.Vec3f %d, %struct.Vec3f %org, %struct.Vec3f %ray, float f0x7F800000, ptr %t, ptr %u, ptr %v)
+  %e = sub i32 %pe, %de
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %scale ], [ %inc, %next ]
+  %count = phi i32 [ 0, %scale ], [ %kept, %next ]
+  %more = icmp slt i32 %i, %hits
+  br i1 %more, label %test, label %end
+test:
+  %tp = getelementptr float, ptr %t, i32 %i
+  %raw = load float, ptr %tp, align 4
+  %th = call float @pbrt_cpu_ldexpf(float %raw, i32 %e)
+  %front = fcmp ogt float %th, 0.0
+  %inside = fcmp olt float %th, %tmax
+  %keep = and i1 %front, %inside
+  br i1 %keep, label %emit, label %next
+emit:
+  %up = getelementptr float, ptr %u, i32 %i
+  %vp = getelementptr float, ptr %v, i32 %i
+  %uh = load float, ptr %up, align 4
+  %vh = load float, ptr %vp, align 4
+  %to = getelementptr float, ptr %out_t2, i32 %count
+  %uo = getelementptr float, ptr %out_u2, i32 %count
+  %vo = getelementptr float, ptr %out_v2, i32 %count
+  store float %th, ptr %to, align 4
+  store float %uh, ptr %uo, align 4
+  store float %vh, ptr %vo, align 4
+  %added = add i32 %count, 1
+  br label %next
+next:
+  %kept = phi i32 [ %count, %test ], [ %added, %emit ]
+  %inc = add i32 %i, 1
+  br label %loop
+end:
+  ret i32 %count
 miss:
   ret i32 0
 }

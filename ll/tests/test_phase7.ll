@@ -511,6 +511,19 @@ entry:
   %after = load double, ptr %sp, align 8
   %clamped = fcmp oeq double %after, 6.0
   call void @p7_chk(i1 %clamped)
+  ; With all four wavelengths active, 1024 still sets the clamp scale.
+  store [3 x double] zeroinitializer, ptr %bucket, align 8
+  %full = insertvalue %struct.SampledWavelengths %sw, <4 x float> splat (float 0.25), 1
+  call void @pbrt_spectral_sample(ptr %film, i32 0, i32 0, <4 x float> %L, %struct.SampledWavelengths %full, float 1.0)
+  call void @pbrt_spectral_splat(ptr %film, i64 0, <4 x float> %L, %struct.SampledWavelengths %full, float 1.0)
+  %full_splat = load double, ptr %sp, align 8
+  %expected = fcmp oeq double %full_splat, 12.0078125
+  call void @p7_chk(i1 %expected)
+  %full_sum = load double, ptr %bucket, align 8
+  %lo = fcmp ogt double %full_sum, 1283.0
+  %hi = fcmp olt double %full_sum, 1284.0
+  %full_clamp = and i1 %lo, %hi
+  call void @p7_chk(i1 %full_clamp)
   call void @p7_end()
   ret void
 }
@@ -1249,6 +1262,78 @@ entry:
   call void @check_trajectory(i32 0, float 2.0, float f0x3DDD5521, float f0x2F42AC78)
   call void @check_trajectory(i32 1, float 2.0, float f0x3DDD5521, float f0xBC22C083)
   call void @check_trajectory(i32 2, float 2.75, float f0x3DA6603C, float f0x3ED65C76)
+  call void @p7_end()
+  ret void
+}
+
+@n_balance = private unnamed_addr constant [30 x i8] c"phase7/extreme_affine_inverse\00"
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
+
+; Dividing each column separately would erase the second row.
+define internal void @test_p7_balance() nounwind {
+entry:
+  %matrix = alloca %struct.SquareMatrix4, align 32
+  call void @p7_begin(ptr @n_balance)
+  %large = call float @pbrt_cpu_ldexpf(float 1.0, i32 100)
+  %small = fdiv float 1.0, %large
+  %neg = fneg float %small
+  %r00 = insertelement <4 x float> zeroinitializer, float %large, i32 0
+  %r01 = insertelement <4 x float> %r00, float %large, i32 1
+  %r0 = insertelement <4 x float> %r01, float %large, i32 3
+  %r10 = insertelement <4 x float> zeroinitializer, float %small, i32 0
+  %r11 = insertelement <4 x float> %r10, float %neg, i32 1
+  %r1 = insertelement <4 x float> %r11, float %small, i32 3
+  %r2 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 2.0>, float %large, i32 2
+  %row1 = getelementptr <4 x float>, ptr %matrix, i32 1
+  %row2 = getelementptr <4 x float>, ptr %matrix, i32 2
+  %row3 = getelementptr <4 x float>, ptr %matrix, i32 3
+  store <4 x float> %r0, ptr %matrix, align 16
+  store <4 x float> %r1, ptr %row1, align 16
+  store <4 x float> %r2, ptr %row2, align 16
+  store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %row3, align 16
+  %success = call i32 @pbrt_mat4_invert(ptr %matrix, ptr %matrix)
+  %solved = icmp ne i32 %success, 0
+  call void @p7_chk(i1 %solved)
+  %half_s = fmul float %small, 0.5
+  %half_l = fmul float %large, 0.5
+  %neg_l = fneg float %half_l
+  %tz = fmul float %small, -2.0
+  %p0 = getelementptr float, ptr %matrix, i32 0
+  %v0 = load float, ptr %p0, align 4
+  %ok0 = fcmp oeq float %v0, %half_s
+  call void @p7_chk(i1 %ok0)
+  %p1 = getelementptr float, ptr %matrix, i32 1
+  %v1 = load float, ptr %p1, align 4
+  %ok1 = fcmp oeq float %v1, %half_l
+  call void @p7_chk(i1 %ok1)
+  %p2 = getelementptr float, ptr %matrix, i32 3
+  %v2 = load float, ptr %p2, align 4
+  %ok2 = fcmp oeq float %v2, -1.0
+  call void @p7_chk(i1 %ok2)
+  %p3 = getelementptr float, ptr %matrix, i32 4
+  %v3 = load float, ptr %p3, align 4
+  %ok3 = fcmp oeq float %v3, %half_s
+  call void @p7_chk(i1 %ok3)
+  %p4 = getelementptr float, ptr %matrix, i32 5
+  %v4 = load float, ptr %p4, align 4
+  %ok4 = fcmp oeq float %v4, %neg_l
+  call void @p7_chk(i1 %ok4)
+  %p5 = getelementptr float, ptr %matrix, i32 7
+  %v5 = load float, ptr %p5, align 4
+  %ok5 = fcmp oeq float %v5, 0.0
+  call void @p7_chk(i1 %ok5)
+  %p6 = getelementptr float, ptr %matrix, i32 10
+  %v6 = load float, ptr %p6, align 4
+  %ok6 = fcmp oeq float %v6, %small
+  call void @p7_chk(i1 %ok6)
+  %p7 = getelementptr float, ptr %matrix, i32 11
+  %v7 = load float, ptr %p7, align 4
+  %ok7 = fcmp oeq float %v7, %tz
+  call void @p7_chk(i1 %ok7)
+  store <4 x float> zeroinitializer, ptr %row2, align 16
+  %singular = call i32 @pbrt_mat4_invert(ptr %matrix, ptr %matrix)
+  %rejected = icmp eq i32 %singular, 0
+  call void @p7_chk(i1 %rejected)
   call void @p7_end()
   ret void
 }
@@ -2815,6 +2900,7 @@ entry:
   call void @test_p7_unit()
   call void @test_p7_rotation()
   call void @test_p7_trajectory()
+  call void @test_p7_balance()
   call void @test_p7_motion()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()

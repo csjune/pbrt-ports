@@ -481,15 +481,130 @@ pub fn mat4_mul(a: usize, b: usize, out: usize) {
     ffi.lml_mat4_mul_compensated_f64(a, b, out)
 }
 
-// A scaled object far from the origin can have a valid inverse even when
-// the absolute residual of the translation row exceeds LML's bound.
-// Equilibrate rows with exact powers of two before the compensated solve.
-// For B = D M, M^-1 = B^-1 D, so scale the result's columns. If a scale
-// would lose bits or exceed the representable range, use the original solve.
+// Apply the v4 scale limits to the linear part, independently of translation.
+fn extreme_axis(x: f64) -> bool {
+    let limit: f64 = 316912650057057350374175801344.0
+    return x > 0.0 && (x < 1.0 as f64 / limit || x > limit)
+}
+
+fn needs_balance(m: usize) -> bool {
+    let last = m + 12 * 8
+    if mem.load_f64(last) != 0.0 || mem.load_f64(last + 8) != 0.0 ||
+       mem.load_f64(last + 2 * 8) != 0.0 || mem.load_f64(last + 3 * 8) != 1.0 {
+        return false
+    }
+    var i: usize = 0
+    while i < 3 {
+        var row: f64 = 0.0
+        var col: f64 = 0.0
+        var j: usize = 0
+        while j < 3 {
+            row = ffi.maxnum_f64(row, ffi.fabs_f64(mem.load_f64(m + (4 * i + j) * 8)))
+            col = ffi.maxnum_f64(col, ffi.fabs_f64(mem.load_f64(m + (4 * j + i) * 8)))
+            j = j + 1
+        }
+        if extreme_axis(row) || extreme_axis(col) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn linear_exponent(v: f64) -> i32 {
+    let x = ffi.fabs_f64(v)
+    let field = (mem.f64_bits(x) >> 52) as i32
+    if field != 0 {
+        return field - 1023
+    }
+    // A power-of-two shift normalizes a subnormal without losing bits.
+    return (mem.f64_bits(x * 4503599627370496.0) >> 52) as i32 - 1075
+}
+
+fn axis_exponent(base: usize, stride: usize, columns: usize) -> i32 {
+    var peak: i32 = -8192
+    var i: usize = 0
+    while i < 3 {
+        let v = mem.load_f64(base + i * stride)
+        if v != 0.0 {
+            let e = linear_exponent(v) - mem.load_i32(columns + 4 * i)
+            if e > peak {
+                peak = e
+            }
+        }
+        i = i + 1
+    }
+    if peak == -8192 {
+        return 0
+    }
+    return peak
+}
+
+fn balanced_affine(m: usize, out: usize) -> bool {
+    let columns = mem.stack(12, 4)
+    let rows = mem.stack(12, 4)
+    let linear = mem.stack(72, 16)
+    let inverse = mem.stack(72, 16)
+    let result = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    mem.fill(rows, 0, 12)
+    var j: usize = 0
+    while j < 3 {
+        mem.store_i32(columns + 4 * j, axis_exponent(m + 8 * j, 4 * 8, rows))
+        j = j + 1
+    }
+    var i: usize = 0
+    while i < 3 {
+        let base = m + i * 4 * 8
+        let row = axis_exponent(base, 8, columns)
+        mem.store_i32(rows + 4 * i, row)
+        j = 0
+        while j < 3 {
+            // Combining both exponents first keeps the smallest row intact.
+            let value = mem.load_f64(base + j * 8)
+            let shift = -row - mem.load_i32(columns + 4 * j)
+            mem.store_f64(linear + (3 * i + j) * 8, ffi.lml_ldexp(value, shift))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if !inverse3_cpu(linear, inverse) {
+        return false
+    }
+    mat4_identity(result)
+    let tx = mem.load_f64(m + 3 * 8)
+    let ty = mem.load_f64(m + 7 * 8)
+    let tz = mem.load_f64(m + 11 * 8)
+    i = 0
+    while i < 3 {
+        let dst = result + i * 4 * 8
+        let col = mem.load_i32(columns + 4 * i)
+        j = 0
+        while j < 3 {
+            let value = mem.load_f64(inverse + (i * 3 + j) * 8)
+            let shift = -col - mem.load_i32(rows + 4 * j)
+            mem.store_f64(dst + j * 8, ffi.lml_ldexp(value, shift))
+            j = j + 1
+        }
+        let dot = matrix_dot3(mem.load_f64(dst), tx, mem.load_f64(dst + 8), ty, mem.load_f64(dst + 2 * 8), tz)
+        if !(ffi.fabs_f64(dot) < mem.f64_from_bits(0x7ff0000000000000)) {
+            return false
+        }
+        mem.store_f64(dst + 3 * 8, -dot)
+        i = i + 1
+    }
+    mem.copy(out, result, layout.SQUARE_MATRIX4_SIZE)
+    return true
+}
+
 pub fn mat4_invert(m: usize, out: usize) -> i32 {
-    if inverse4_cpu(m, out) {
+    if needs_balance(m) {
+        if balanced_affine(m, out) {
+            return 1
+        }
+    } else if inverse4_cpu(m, out) {
         return 1
     }
+    // Retain the prior equilibrated solver for values outside the CPU range.
     let tx: f64 = mem.load_f64(m + 24)
     let ty: f64 = mem.load_f64(m + 56)
     let tz: f64 = mem.load_f64(m + 88)

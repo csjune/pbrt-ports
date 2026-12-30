@@ -154,63 +154,50 @@ fn blp_dop4(x: rec.F32x4, y: rec.F32x4, z: rec.F32x4, w: rec.F32x4) -> rec.F32x4
 
 // IntersectBilinearPatch (v4 shapes.h). Retain *both* valid roots for alpha
 // rejection, not only the closest. Use tMax as the miss sentinel.
-// Lazily evaluates ray/patch error bound eps only when a root survives v bounds.
-fn blp_root(u: f32, first: bool, p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.Vec3f, ro: rec.Vec3f, rd: rec.Vec3f, eps_val: usize, eps_have: usize, tmax: f32) -> rec.F32F32Result {
+fn blp_root(u: f32, p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.Vec3f, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> rec.F32F32Result {
     let uo: rec.Vec3f = v3_lerp(u, p00, p10)
     let other: rec.Vec3f = v3_lerp(u, p01, p11)
     let ud: rec.Vec3f = linalg_shims.vec3_sub(other, uo)
     let delta: rec.Vec3f = linalg_shims.vec3_sub(uo, ro)
     let perp: rec.Vec3f = linalg_shims.vec3_cross(rd, ud)
     let p2: f32 = linalg_shims.vec3_dot(perp, perp)
-    if p2 > 0.0 as f32 {
-        let vn: f32 = blp_det(delta, rd, perp)
-        let vl: bool = vn >= 0.0 as f32
-        if vl && (vn <= p2) {
-            let tn: f32 = blp_det(delta, ud, perp)
-            let t: f32 = tn / p2
-            if t < tmax {
-                let hv: u8 = mem.load_u8(eps_have)
-                var eps: f32 = 0.0
-                if hv != 0 {
-                    let el: f32 = mem.load_f32(eps_val)
-                    eps = el
-                } else {
-                    let m0: f32 = blp_max_abs(ro)
-                    let m1: f32 = blp_max_abs(rd)
-                    let s1: f32 = m0 + m1
-                    let m2: f32 = blp_max_abs(p00)
-                    let s2: f32 = s1 + m2
-                    let m3: f32 = blp_max_abs(p10)
-                    let s3: f32 = s2 + m3
-                    let m4: f32 = blp_max_abs(p01)
-                    let s4: f32 = s3 + m4
-                    let m5: f32 = blp_max_abs(p11)
-                    let s5: f32 = s4 + m5
-                    let gamma: f32 = float_bits.gamma(30)
-                    let ec: f32 = gamma * s5
-                    mem.store_f32(eps_val, ec)
-                    mem.store_u8(eps_have, 1)
-                    eps = ec
-                }
-                let a: bool = tn > (p2 * eps)
-                if if first { a } else { t > eps } {
-                    let v: f32 = vn / p2
-                    let h0: rec.F32F32Result = rec.F32F32Result { a: t, b: 0.0 }
-                    let h1: rec.F32F32Result = vec.with_f32_f32_result_1(h0, v)
-                    return h1
-                }
-            }
+    let miss = rec.F32F32Result { a: tmax, b: 0.0 as f32 }
+    if !(p2 > 0.0 as f32) {
+        return miss
+    }
+    let vn = blp_det(delta, rd, perp)
+    if !(vn >= 0.0 as f32 && vn <= p2) {
+        return miss
+    }
+    let t = blp_det(delta, ud, perp) / p2
+    if !(t > 0.0 as f32 && t < tmax) {
+        return miss
+    }
+    // Compare in scene units. The ray speed is not part of the position error.
+    let extent = blp_max_abs(ro) + blp_max_abs(p00) + blp_max_abs(p10) + blp_max_abs(p01) + blp_max_abs(p11)
+    let gamma = float_bits.gamma(30)
+    let bound = gamma * extent
+    let distance = t * blp_max_abs(rd)
+    if !(distance > bound) {
+        return miss
+    }
+    let v = vn / p2
+    if distance * distance <= bound * extent {
+        // A rounded root can lie behind the ray on a nearly folded patch.
+        let du = v3_lerp(v, linalg_shims.vec3_sub(p10, p00), linalg_shims.vec3_sub(p11, p01))
+        let n = linalg_shims.vec3_cross(du, ud)
+        let nd = linalg_shims.vec3_dot(n, rd)
+        let to_hit = linalg_shims.vec3_add(delta, linalg_shims.vec3_scale(ud, v))
+        if nd * linalg_shims.vec3_dot(n, to_hit) < 0.0 as f32 && nd * nd > gamma * linalg_shims.vec3_len_sq(n) * linalg_shims.vec3_len_sq(rd) {
+            return miss
         }
     }
-    let no: rec.F32F32Result = rec.F32F32Result { a: tmax, b: 0.0 }
-    return no
+    return rec.F32F32Result { a: t, b: v }
 }
 
-fn bilinear_solve_pts(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.Vec3f, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_t2: usize, out_u2: usize, out_v2: usize) -> i32 {
+fn bilinear_solve_scaled(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.Vec3f, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_t2: usize, out_u2: usize, out_v2: usize) -> i32 {
     let lo: usize = mem.stack(4, 4)
     let hi: usize = mem.stack(4, 4)
-    let eps_val: usize = mem.stack(4, 4)
-    let eps_have: usize = mem.stack(1, 1)
     let e: rec.Vec3f = linalg_shims.vec3_sub(p10, p00)
     let f: rec.Vec3f = linalg_shims.vec3_sub(p01, p11)
     let o0: rec.Vec3f = linalg_shims.vec3_sub(p00, ro)
@@ -270,11 +257,10 @@ fn bilinear_solve_pts(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.V
     if !(u0_ok || u1_ok) {
         return 0
     }
-    mem.store_u8(eps_have, 0)
     var t0: f32 = 0.0
     var v0: f32 = 0.0
     if u0_ok {
-        let r0: rec.F32F32Result = blp_root(u0, true, p00, p10, p01, p11, ro, rd, eps_val, eps_have, tmax)
+        let r0: rec.F32F32Result = blp_root(u0, p00, p10, p01, p11, ro, rd, tmax)
         let t0r: f32 = r0.a
         let v0r: f32 = r0.b
         t0 = t0r
@@ -286,7 +272,7 @@ fn bilinear_solve_pts(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.V
     var t1: f32 = 0.0
     var v1: f32 = 0.0
     if u1_ok {
-        let r1: rec.F32F32Result = blp_root(u1, false, p00, p10, p01, p11, ro, rd, eps_val, eps_have, tmax)
+        let r1: rec.F32F32Result = blp_root(u1, p00, p10, p01, p11, ro, rd, tmax)
         let t1r: f32 = r1.a
         let v1r: f32 = r1.b
         t1 = t1r
@@ -315,6 +301,60 @@ fn bilinear_solve_pts(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.V
     mem.store_f32(out_u2 + 4, second_u)
     mem.store_f32(out_v2 + 4, second_v)
     return 2
+}
+
+// Floor(log2(x)) for positive finite inputs, including subnormals.
+fn blp_exponent(x: f32) -> i32 {
+    let e = (mem.f32_bits(x) >> 23) as i32
+    if e != 0 {
+        return e - 127
+    }
+    return (mem.f32_bits(x * 16777216.0 as f32) >> 23) as i32 - 151
+}
+
+// Do not precompute the reciprocal of a potentially subnormal divisor.
+fn blp_div(v: rec.Vec3f, scale: f32) -> rec.Vec3f {
+    return linalg_shims.vec3_make(v.x / scale, v.y / scale, v.z / scale)
+}
+
+// The discriminant squares a triple product. Scale positions and direction
+// independently, then test t against the original open endpoint.
+fn bilinear_solve_pts(p00: rec.Vec3f, p10: rec.Vec3f, p01: rec.Vec3f, p11: rec.Vec3f, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_t2: usize, out_u2: usize, out_v2: usize) -> i32 {
+    let dir = blp_max_abs(rd)
+    let m0 = ffi.maxnum_f32(blp_max_abs(p00), blp_max_abs(p10))
+    let m1 = ffi.maxnum_f32(blp_max_abs(p01), blp_max_abs(p11))
+    let pos = ffi.maxnum_f32(blp_max_abs(ro), ffi.maxnum_f32(m0, m1))
+    let limit = 262144.0 as f32
+    if ffi.maxnum_f32(pos, dir) <= limit && ffi.minnum_f32(pos, dir) >= 1.0 as f32 / limit {
+        return bilinear_solve_scaled(p00, p10, p01, p11, ro, rd, tmax, out_t2, out_u2, out_v2)
+    }
+    let infinity = mem.f32_from_bits(0x7f800000)
+    if !(pos > 0.0 as f32 && dir > 0.0 as f32 && pos < infinity && dir < infinity) {
+        return 0
+    }
+    let pe = blp_exponent(pos)
+    let de = blp_exponent(dir)
+    let ps = ffi.lml_ldexpf(1.0 as f32, pe)
+    let ds = ffi.lml_ldexpf(1.0 as f32, de)
+    let t: usize = mem.stack(8, 4)
+    let u: usize = mem.stack(8, 4)
+    let v: usize = mem.stack(8, 4)
+    let hits = bilinear_solve_scaled(blp_div(p00, ps), blp_div(p10, ps), blp_div(p01, ps), blp_div(p11, ps), blp_div(ro, ps), blp_div(rd, ds), infinity, t, u, v)
+    var count: i32 = 0
+    var i: i32 = 0
+    while i < hits {
+        let source = i as usize * 4
+        let th = ffi.lml_ldexpf(mem.load_f32(t + source), pe - de)
+        if th > 0.0 as f32 && th < tmax {
+            let dest = count as usize * 4
+            mem.store_f32(out_t2 + dest, th)
+            mem.store_f32(out_u2 + dest, mem.load_f32(u + source))
+            mem.store_f32(out_v2 + dest, mem.load_f32(v + source))
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
 }
 
 // Returns 0, 1, or 2 sorted hits into out_t2[0..1], out_u2[0..1], out_v2[0..1].

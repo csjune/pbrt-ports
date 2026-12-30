@@ -1627,6 +1627,8 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 100)",
+                     "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 700)", "extreme affine scale")
     # Camera trajectory coordinates use native double samples from CPU v4.
     s = must_replace(s, "double f0x3FBBAAA420000000, double f0x3DE8558F00000000",
                      "double f0x3FBBAAA432F80073, double f0x3C8C35642813FE97", "camera trajectory 0")
@@ -3202,6 +3204,16 @@ def patch_accel_extra_ll(text: str) -> str:
         "  %first_64 = bitcast double %sp_f to i64\n  %first_i = trunc i64 %first_64 to i32",
         "accel_extra.ll leaf load",
     )
+    return s
+
+
+def patch_linalg_shims_ll(text: str) -> str:
+    s = generic_transform(text)
+    # v4 raises the affine geometry scale limit from 2^30 to 2^98.
+    s = must_replace(s, "  %small = fcmp olt double %v, f0x3E10000000000000",
+                     "  %small = fcmp olt double %v, f0x39D0000000000000", "affine small scale")
+    s = must_replace(s, "  %large = fcmp ogt double %v, f0x41D0000000000000",
+                     "  %large = fcmp ogt double %v, f0x4610000000000000", "affine large scale")
     return s
 
 
@@ -5615,6 +5627,7 @@ def main() -> None:
         "tests/test_cpu_math.ll": lambda t: t,
         "lib/scene/number.ll": lambda t: t,
         "tests/test_number.ll": lambda t: t,
+        "lib/math/linalg_shims.ll": patch_linalg_shims_ll,
         "lib/math/float_bits.ll": patch_float_bits_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,
         "lib/math/scattering.ll": patch_scattering_ll,

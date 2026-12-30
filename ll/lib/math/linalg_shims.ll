@@ -745,18 +745,230 @@ declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
 declare float @llvm.maxnum.f32(float, float)
 declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 
-; A scaled object far from the origin can have a valid inverse even when
-; the absolute residual of the translation row exceeds LML's bound.
-; Equilibrate rows with exact powers of two before the compensated solve.
-; For B = D M, M^-1 = B^-1 D, so scale the result's columns. If a scale
-; would lose bits or exceed the representable range, use the original solve.
+; v4 preserves the ordinary cofactor calculation unless a row or column of
+; an affine transform's linear part is outside the geometry scale limits.
+define internal i1 @extreme_axis(float %v) nounwind memory(none) alwaysinline {
+entry:
+  %nz = fcmp ogt float %v, 0.0
+  %small = fcmp olt float %v, f0x30800000
+  %large = fcmp ogt float %v, f0x4E800000
+  %outside = or i1 %small, %large
+  %result = and i1 %nz, %outside
+  ret i1 %result
+}
+
+define internal i1 @needs_balance(ptr %m) nounwind memory(argmem: read) {
+entry:
+  %p = getelementptr float, ptr %m, i64 12
+  %last = load <4 x float>, ptr %p, align 4
+  %same = fcmp oeq <4 x float> %last, <float 0.0, float 0.0, float 0.0, float 1.0>
+  %affine = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  br i1 %affine, label %axis, label %no
+axis:
+  %i = phi i32 [ 0, %entry ], [ %i1, %next ]
+  %base = mul i32 %i, 4
+  br label %scan
+scan:
+  %j = phi i32 [ 0, %axis ], [ %j1, %scan ]
+  %row = phi float [ 0.0, %axis ], [ %rmax, %scan ]
+  %col = phi float [ 0.0, %axis ], [ %cmax, %scan ]
+  %ij = add i32 %base, %j
+  %off = mul i32 %j, 4
+  %ji = add i32 %off, %i
+  %rp = getelementptr float, ptr %m, i32 %ij
+  %cp = getelementptr float, ptr %m, i32 %ji
+  %r = load float, ptr %rp, align 4
+  %c = load float, ptr %cp, align 4
+  %ar = call float @llvm.fabs.f32(float %r)
+  %ac = call float @llvm.fabs.f32(float %c)
+  %rmax = call float @llvm.maxnum.f32(float %ar, float %row)
+  %cmax = call float @llvm.maxnum.f32(float %ac, float %col)
+  %j1 = add i32 %j, 1
+  %full = icmp eq i32 %j1, 3
+  br i1 %full, label %check, label %scan
+check:
+  %er = call i1 @extreme_axis(float %rmax)
+  %ec = call i1 @extreme_axis(float %cmax)
+  %extreme = or i1 %er, %ec
+  br i1 %extreme, label %yes, label %next
+next:
+  %i1 = add i32 %i, 1
+  %end = icmp eq i32 %i1, 3
+  br i1 %end, label %no, label %axis
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+; Compute the binary exponent without a rounded logarithm. A power-of-two
+; shift normalizes subnormals before extracting the exponent field.
+define internal i32 @linear_exponent(float %v) nounwind memory(none) alwaysinline {
+entry:
+  %absolute = call float @llvm.fabs.f32(float %v)
+  %x = fpext float %absolute to double
+  %bits = bitcast double %x to i64
+  %field = lshr i64 %bits, 52
+  %tiny = icmp eq i64 %field, 0
+  %scaled = fmul double %x, 4503599627370496.0
+  %large_bits = bitcast double %scaled to i64
+  %adjusted = lshr i64 %large_bits, 52
+  %exponent = select i1 %tiny, i64 %adjusted, i64 %field
+  %bias = select i1 %tiny, i32 1075, i32 1023
+  %e = trunc i64 %exponent to i32
+  %value = sub i32 %e, %bias
+  ret i32 %value
+}
+
+; The two scaling factors are computed before any division so that an
+; intermediate, very small row cannot disappear during column scaling.
+define internal i32 @axis_exponent(ptr %base, i32 %stride, ptr %columns) nounwind memory(argmem: read) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
+  %max = phi i32 [ -8192, %entry ], [ %next, %loop ]
+  %offset = mul i32 %stride, %i
+  %p = getelementptr float, ptr %base, i32 %offset
+  %v = load float, ptr %p, align 4
+  %e = call i32 @linear_exponent(float %v)
+  %cp = getelementptr i32, ptr %columns, i32 %i
+  %c = load i32, ptr %cp, align 4
+  %normalized = sub i32 %e, %c
+  %nz = fcmp one float %v, 0.0
+  %larger = icmp sgt i32 %normalized, %max
+  %use = and i1 %nz, %larger
+  %next = select i1 %use, i32 %normalized, i32 %max
+  %i1 = add i32 %i, 1
+  %done = icmp eq i32 %i1, 3
+  br i1 %done, label %finish, label %loop
+finish:
+  %empty = icmp eq i32 %next, -8192
+  %result = select i1 %empty, i32 0, i32 %next
+  ret i32 %result
+}
+
+define internal i1 @balanced_affine(ptr %m, ptr %out) nounwind {
+entry:
+  %columns = alloca [3 x i32], align 4
+  %rows = alloca [3 x i32], align 4
+  %linear = alloca [9 x float], align 16
+  %inverse = alloca [9 x float], align 16
+  %result = alloca %struct.SquareMatrix4, align 32
+  store [3 x i32] zeroinitializer, ptr %rows, align 4
+  br label %col
+col:
+  %j = phi i32 [ 0, %entry ], [ %j1, %col ]
+  %column = getelementptr float, ptr %m, i32 %j
+  %ej = call i32 @axis_exponent(ptr %column, i32 4, ptr %rows)
+  %cp = getelementptr i32, ptr %columns, i32 %j
+  store i32 %ej, ptr %cp, align 4
+  %j1 = add i32 %j, 1
+  %cols_done = icmp eq i32 %j1, 3
+  br i1 %cols_done, label %row, label %col
+row:
+  %i = phi i32 [ 0, %col ], [ %i1, %row ]
+  %base = mul i32 %i, 4
+  %src = getelementptr float, ptr %m, i32 %base
+  %ei = call i32 @axis_exponent(ptr %src, i32 1, ptr %columns)
+  %rp = getelementptr i32, ptr %rows, i32 %i
+  store i32 %ei, ptr %rp, align 4
+  %i1 = add i32 %i, 1
+  %rows_done = icmp eq i32 %i1, 3
+  br i1 %rows_done, label %scale, label %row
+scale:
+  %k = phi i32 [ 0, %row ], [ %k1, %scale ]
+  %ri = udiv i32 %k, 3
+  %ci = urem i32 %k, 3
+  %ep0 = getelementptr i32, ptr %rows, i32 %ri
+  %ep1 = getelementptr i32, ptr %columns, i32 %ci
+  %r = load i32, ptr %ep0, align 4
+  %c = load i32, ptr %ep1, align 4
+  %sum = add i32 %r, %c
+  %shift = sub i32 0, %sum
+  %index = add i32 %k, %ri
+  %from = getelementptr float, ptr %m, i32 %index
+  %v = load float, ptr %from, align 4
+  %scaled = call float @pbrt_cpu_ldexpf(float %v, i32 %shift)
+  %to = getelementptr float, ptr %linear, i32 %k
+  store float %scaled, ptr %to, align 4
+  %k1 = add i32 %k, 1
+  %end = icmp eq i32 %k1, 9
+  br i1 %end, label %solve, label %scale
+solve:
+  %ok = call i1 @inverse3_cpu(ptr %linear, ptr %inverse)
+  br i1 %ok, label %init, label %fail
+init:
+  call void @pbrt_mat4_identity(ptr %result)
+  %txp = getelementptr float, ptr %m, i32 3
+  %typ = getelementptr float, ptr %m, i32 7
+  %tzp = getelementptr float, ptr %m, i32 11
+  %tx = load float, ptr %txp, align 4
+  %ty = load float, ptr %typ, align 4
+  %tz = load float, ptr %tzp, align 4
+  br label %restore
+restore:
+  %a = phi i32 [ 0, %init ], [ %a1, %advance ]
+  %offset = mul i32 %a, 4
+  %dst = getelementptr float, ptr %result, i32 %offset
+  %inv_base = mul i32 %a, 3
+  %inv_row = getelementptr float, ptr %inverse, i32 %inv_base
+  %col_slot = getelementptr i32, ptr %columns, i32 %a
+  %ce = load i32, ptr %col_slot, align 4
+  br label %element
+element:
+  %b = phi i32 [ 0, %restore ], [ %b1, %element ]
+  %row_slot = getelementptr i32, ptr %rows, i32 %b
+  %re = load i32, ptr %row_slot, align 4
+  %total = add i32 %ce, %re
+  %unshift = sub i32 0, %total
+  %sp = getelementptr float, ptr %inv_row, i32 %b
+  %s = load float, ptr %sp, align 4
+  %value = call float @pbrt_cpu_ldexpf(float %s, i32 %unshift)
+  %dp = getelementptr float, ptr %dst, i32 %b
+  store float %value, ptr %dp, align 4
+  %b1 = add i32 %b, 1
+  %has_row = icmp eq i32 %b1, 3
+  br i1 %has_row, label %translate, label %element
+translate:
+  %yp = getelementptr float, ptr %dst, i32 1
+  %zp = getelementptr float, ptr %dst, i32 2
+  %wp = getelementptr float, ptr %dst, i32 3
+  %x = load float, ptr %dst, align 4
+  %y = load float, ptr %yp, align 4
+  %z = load float, ptr %zp, align 4
+  %d = call float @matrix_dot3(float %x, float %tx, float %y, float %ty, float %z, float %tz)
+  %abs = call float @llvm.fabs.f32(float %d)
+  %finite = fcmp olt float %abs, f0x7F800000
+  br i1 %finite, label %advance, label %fail
+advance:
+  %w = fneg float %d
+  store float %w, ptr %wp, align 4
+  %a1 = add i32 %a, 1
+  %done = icmp eq i32 %a1, 3
+  br i1 %done, label %save, label %restore
+save:
+  %all = load %struct.SquareMatrix4, ptr %result, align 16
+  store %struct.SquareMatrix4 %all, ptr %out, align 4
+  ret i1 true
+fail:
+  ret i1 false
+}
+
 define dso_local i32 @pbrt_mat4_invert(ptr %m, ptr %out) nounwind {
 entry:
+  %extreme = call i1 @needs_balance(ptr %m)
+  br i1 %extreme, label %balance, label %ordinary
+balance:
+  %solved = call i1 @balanced_affine(ptr %m, ptr %out)
+  br i1 %solved, label %done, label %fallback
+ordinary:
   %ok = call i1 @inverse4_cpu(ptr %m, ptr %out)
   br i1 %ok, label %done, label %fallback
 done:
   ret i32 1
 fallback:
+  ; Retain the prior equilibrated solver for inputs outside the CPU range.
   ; Render-space affine transforms carry translation in the last column.
   ; Use the whole translation as the lower bound on each spatial row's
   ; magnitude. Independent scales here can amplify rounding in a rotated

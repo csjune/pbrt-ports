@@ -1528,6 +1528,116 @@ entry:
   ret void
 }
 
+declare float @lml_add_then_next_up(float, float) nounwind memory(none)
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
+@fp_shadow_scale = private unnamed_addr constant [29 x i8] c"parity/v4_patch_shadow_scale\00"
+
+; Scale the scene and the ray direction independently. Check the open endpoint,
+; a centered hit one ulp past it, and a ray starting within one ulp of the quad.
+define internal i1 @blp_shadow_case(float %size, float %speed) nounwind {
+entry:
+  %p = alloca [4 x %struct.Vec3f], align 8
+  %t = alloca [2 x float], align 8
+  %u = alloca [2 x float], align 8
+  %v = alloca [2 x float], align 8
+  %h = fmul float 0.5, %size
+  %nh = fneg float %h
+  %x = fmul float 1.5, %size
+  %z = fmul float 3.0, %size
+  %oz = fmul float 4.0, %size
+  %dz = fneg float %speed
+  %p00 = call %struct.Vec3f @pbrt_vec3_make(float %h, float %nh, float %z)
+  %p10 = call %struct.Vec3f @pbrt_vec3_make(float %x, float %nh, float %z)
+  %p01 = call %struct.Vec3f @pbrt_vec3_make(float %h, float %h, float %z)
+  %p11 = call %struct.Vec3f @pbrt_vec3_make(float %x, float %h, float %z)
+  %p1 = getelementptr %struct.Vec3f, ptr %p, i64 1
+  %p2 = getelementptr %struct.Vec3f, ptr %p, i64 2
+  %p3 = getelementptr %struct.Vec3f, ptr %p, i64 3
+  store %struct.Vec3f %p00, ptr %p, align 4
+  store %struct.Vec3f %p10, ptr %p1, align 4
+  store %struct.Vec3f %p01, ptr %p2, align 4
+  store %struct.Vec3f %p11, ptr %p3, align 4
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %oz)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float %speed, float 0.0, float %dz)
+  %distance = fdiv float %size, %speed
+  %next = call float @lml_add_then_next_up(float %distance, float 0.0)
+  %open = call i32 @pbrt_blp_intersect_hot(ptr %p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %distance, ptr %t, ptr %u, ptr %v)
+  %hit = call i32 @pbrt_blp_intersect_hot(ptr %p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %next, ptr %t, ptr %u, ptr %v)
+  %one = icmp eq i32 %hit, 1
+  br i1 %one, label %check, label %done
+check:
+  %th = load float, ptr %t, align 4
+  %uh = load float, ptr %u, align 4
+  %vh = load float, ptr %v, align 4
+  %above = call float @lml_add_then_next_up(float %z, float 0.0)
+  %start = call %struct.Vec3f @pbrt_vec3_make(float %size, float 0.0, float %above)
+  %normal = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %dz)
+  %self = call i32 @pbrt_blp_intersect_hot(ptr %p, %struct.Vec3f %start, %struct.Vec3f %normal, float %next, ptr %t, ptr %u, ptr %v)
+  %empty = or i32 %open, %self
+  %miss = icmp eq i32 %empty, 0
+  %exact = fcmp oeq float %th, %distance
+  %uc = fcmp oeq float %uh, 0.5
+  %vc = fcmp oeq float %vh, 0.5
+  %center = and i1 %uc, %vc
+  %valid = and i1 %miss, %exact
+  %pass = and i1 %center, %valid
+  br label %done
+done:
+  %ok = phi i1 [ false, %entry ], [ %pass, %check ]
+  ret i1 %ok
+}
+
+; A nearly folded patch. The ray starts below the plane and travels away.
+@fp_folded = private constant [4 x %struct.Vec3f] [
+  %struct.Vec3f { float f0xC3BD4BD1, float f0xC1B4C5F0, float f0xC31D939E },
+  %struct.Vec3f { float f0xC2BAF0C4, float f0xC1B4C5F0, float f0xC31D939E },
+  %struct.Vec3f { float f0xC3BD4BD1, float f0xC1B4C5F0, float f0xC2BAF0C4 },
+  %struct.Vec3f { float f0xC2BAF0C4, float f0xC1B4C5F0, float f0xC3657DBF } ]
+
+define internal void @test_blp_shadow() nounwind {
+entry:
+  %t = alloca [2 x float], align 8
+  %u = alloca [2 x float], align 8
+  %v = alloca [2 x float], align 8
+  %folded = call i32 @pbrt_blp_intersect_hot(ptr @fp_folded,
+      %struct.Vec3f { float f0xC374D53A, float f0xC1B4C602, float f0xC31D8030 },
+      %struct.Vec3f { float f0xC3783184, float f0xC228425A, float f0xC30A2187 },
+      float f0x7F800000, ptr %t, ptr %u, ptr %v)
+  %no_back_hit = icmp eq i32 %folded, 0
+  %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %width, 8
+  %exp = select i1 %wide, i32 -560, i32 -80
+  %step = call float @pbrt_cpu_ldexpf(float 1.0, i32 %exp)
+  %large = fdiv float 1.0, %step
+  %scales = alloca [4 x float], align 8
+  %s1 = getelementptr float, ptr %scales, i64 1
+  %s2 = getelementptr float, ptr %scales, i64 2
+  %s3 = getelementptr float, ptr %scales, i64 3
+  store float 1.0, ptr %scales, align 4
+  store float 1024.0, ptr %s1, align 4
+  store float %step, ptr %s2, align 4
+  store float %large, ptr %s3, align 4
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %ok = phi i1 [ %no_back_hit, %entry ], [ %pass, %loop ]
+  %at = getelementptr float, ptr %scales, i64 %i
+  %d = load float, ptr %at, align 4
+  %a = call i1 @blp_shadow_case(float 1.0, float %d)
+  %b = call i1 @blp_shadow_case(float %d, float 1.0)
+  %c = call i1 @blp_shadow_case(float %d, float %d)
+  %ab = and i1 %a, %b
+  %abc = and i1 %ab, %c
+  %pass = and i1 %ok, %abc
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 4
+  br i1 %more, label %loop, label %done
+done:
+  %rc = zext i1 %pass to i32
+  call void @lml_test_record(ptr @fp_shadow_scale, i32 %rc)
+  ret void
+}
+
 ; P(u,v) = (u,v,u*v). On y = 1-x, z = 3/16 we have u = 1/4 or
 ; 3/4. Trace in decreasing u so the larger root must be returned first.
 @fp_saddle = private constant [16 x float] [
@@ -1535,18 +1645,25 @@ entry:
   float 0.0, float 1.0, float 0.0, float 1.0, float 1.0, float 1.0,
   float 0.0, float 0.0, float 0.0, float 0.0 ]
 
-define internal void @test_v4_roots() nounwind {
+define internal i1 @v4_root_case(float %speed) nounwind {
 entry:
   %t = alloca [2 x float], align 4
   %u = alloca [2 x float], align 4
   %v = alloca [2 x float], align 4
   %ro = insertvalue %struct.Vec3f {float 1.0, float 0.0, float 0.0}, float 0.1875, 2
-  %rd = insertvalue %struct.Vec3f {float -1.0, float 0.0, float 0.0}, float 1.0, 1
-  %n = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 1.0, ptr %t, ptr %u, ptr %v)
+  %minus = fneg float %speed
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float %minus, float %speed, float 0.0)
+  %full = fdiv float 1.0, %speed
+  %far_t = fdiv float 0.75, %speed
+  %near_t = fdiv float 0.25, %speed
+  %n = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float %full, ptr %t, ptr %u, ptr %v)
   %two = icmp eq i32 %n, 2
   br i1 %two, label %check, label %done
 check:
-  %ts = load <2 x float>, ptr %t, align 4
+  %raw = load <2 x float>, ptr %t, align 4
+  %single = insertelement <2 x float> poison, float %speed, i32 0
+  %speeds = shufflevector <2 x float> %single, <2 x float> poison, <2 x i32> zeroinitializer
+  %ts = fmul <2 x float> %raw, %speeds
   %us = load <2 x float>, ptr %u, align 4
   %vs = load <2 x float>, ptr %v, align 4
   %ordered = fcmp oeq <2 x float> %ts, <float 0.25, float 0.75>
@@ -1557,15 +1674,30 @@ check:
   %b0 = extractelement <2 x i1> %b, i32 0
   %b1 = extractelement <2 x i1> %b, i32 1
   %sorted = and i1 %b0, %b1
-  %m = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.75, ptr %t, ptr %u, ptr %v)
+  %m = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float %far_t, ptr %t, ptr %u, ptr %v)
   %one = icmp eq i32 %m, 1
-  %k = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.25, ptr %t, ptr %u, ptr %v)
+  %k = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float %near_t, ptr %t, ptr %u, ptr %v)
   %none = icmp eq i32 %k, 0
   %limits = and i1 %one, %none
   %pass = and i1 %limits, %sorted
   br label %done
 done:
   %ok = phi i1 [ false, %entry ], [ %pass, %check ]
+  ret i1 %ok
+}
+
+define internal void @test_v4_roots() nounwind {
+entry:
+  %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %width, 8
+  %exp = select i1 %wide, i32 -560, i32 -80
+  %step = call float @pbrt_cpu_ldexpf(float 1.0, i32 %exp)
+  %large = fdiv float 1.0, %step
+  %unit = call i1 @v4_root_case(float 1.0)
+  %slow = call i1 @v4_root_case(float %step)
+  %fast = call i1 @v4_root_case(float %large)
+  %extremes = and i1 %slow, %fast
+  %ok = and i1 %unit, %extremes
   %ret = zext i1 %ok to i32
   call void @lml_test_record(ptr @fp_roots, i32 %ret)
   ret void
@@ -3207,6 +3339,7 @@ entry:
   call void @test_exp_rounding()
   call void @test_fp_math()
   call void @test_v4_beam()
+  call void @test_blp_shadow()
   call void @test_v4_roots()
   call void @test_v4_cdf()
   call void @test_hdr_edges()

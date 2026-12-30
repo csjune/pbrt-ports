@@ -866,16 +866,79 @@ fn test_v4_beam() {
     ffi.lml_test_record(mem.literal("parity/v4_planck_and_diffusion"), (xyz && ((fm_lo && (fm1_hi_ok && fm2_ok)) && both)) as i32)
 }
 
-fn test_v4_roots() {
+// Scale the scene and direction independently, preserving the open endpoint
+// and the self-intersection bound at one ulp above the quad.
+fn blp_shadow_case(size: f32, speed: f32) -> bool {
+    let p: usize = mem.stack(layout.HOT_BLP_SIZE, 8)
+    let t: usize = mem.stack(8, 4)
+    let u: usize = mem.stack(8, 4)
+    let v: usize = mem.stack(8, 4)
+    let h: f32 = 0.5 as f32 * size
+    let x: f32 = 1.5 as f32 * size
+    let z: f32 = 3.0 as f32 * size
+    codec.write_vec3f(p + layout.HOT_BLP_P00, linalg_shims.vec3_make(h, -h, z))
+    codec.write_vec3f(p + layout.HOT_BLP_P10, linalg_shims.vec3_make(x, -h, z))
+    codec.write_vec3f(p + layout.HOT_BLP_P01, linalg_shims.vec3_make(h, h, z))
+    codec.write_vec3f(p + layout.HOT_BLP_P11, linalg_shims.vec3_make(x, h, z))
+    let ro = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 4.0 as f32 * size)
+    let rd = linalg_shims.vec3_make(speed, 0.0 as f32, -speed)
+    let distance: f32 = size / speed
+    let next: f32 = ffi.lml_add_then_next_up(distance, 0.0 as f32)
+    if shapes_ext.blp_intersect_hot(p, ro, rd, distance, t, u, v) != 0 {
+        return false
+    }
+    if shapes_ext.blp_intersect_hot(p, ro, rd, next, t, u, v) != 1 {
+        return false
+    }
+    if mem.load_f32(t) != distance || mem.load_f32(u) != 0.5 as f32 || mem.load_f32(v) != 0.5 as f32 {
+        return false
+    }
+    let start = linalg_shims.vec3_make(size, 0.0 as f32, ffi.lml_add_then_next_up(z, 0.0 as f32))
+    let normal = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, -speed)
+    return shapes_ext.blp_intersect_hot(p, start, normal, next, t, u, v) == 0
+}
+
+// A nearly folded patch. The ray starts below the plane and travels away.
+fn blp_leaving_plane() -> bool {
+    let p: usize = mem.stack(layout.HOT_BLP_SIZE, 8)
+    let t: usize = mem.stack(8, 4)
+    let u: usize = mem.stack(8, 4)
+    let v: usize = mem.stack(8, 4)
+    codec.write_vec3f(p + layout.HOT_BLP_P00, linalg_shims.vec3_make(-378.592316 as f32, -22.5966492 as f32, -157.57663 as f32))
+    codec.write_vec3f(p + layout.HOT_BLP_P10, linalg_shims.vec3_make(-93.4702454 as f32, -22.5966492 as f32, -157.57663 as f32))
+    codec.write_vec3f(p + layout.HOT_BLP_P01, linalg_shims.vec3_make(-378.592316 as f32, -22.5966492 as f32, -93.4702454 as f32))
+    codec.write_vec3f(p + layout.HOT_BLP_P11, linalg_shims.vec3_make(-93.4702454 as f32, -22.5966492 as f32, -229.491196 as f32))
+    let ro = linalg_shims.vec3_make(-244.832916 as f32, -22.5966835 as f32, -157.500732 as f32)
+    let rd = linalg_shims.vec3_make(-248.19342 as f32, -42.0647964 as f32, -138.130966 as f32)
+    return shapes_ext.blp_intersect_hot(p, ro, rd, mem.f32_from_bits(0x7f800000), t, u, v) == 0
+}
+
+fn test_blp_shadow() {
+    let step: f32 = ffi.lml_ldexpf(1.0 as f32, -80)
+    var i: i32 = 0
+    var passed: bool = blp_leaving_plane()
+    while i < 4 {
+        let d: f32 = if i == 0 { 1.0 as f32 } else if i == 1 { 1024.0 as f32 } else if i == 2 { step } else { 1.0 as f32 / step }
+        let a = blp_shadow_case(1.0 as f32, d)
+        let b = blp_shadow_case(d, 1.0 as f32)
+        let c = blp_shadow_case(d, d)
+        passed = passed && a && b && c
+        i = i + 1
+    }
+    ffi.lml_test_record(mem.literal("parity/v4_patch_shadow_scale"), passed as i32)
+}
+
+fn v4_root_case(speed: f32) -> bool {
     let t: usize = mem.stack(8, 4)
     let u: usize = mem.stack(8, 4)
     let v: usize = mem.stack(8, 4)
     let ro: rec.Vec3f = vec.with_vec3f_2(rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }, 0.1875 as f32)
-    let rd: rec.Vec3f = vec.with_vec3f_1(rec.Vec3f { x: -1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }, 1.0 as f32)
-    let n: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 1.0 as f32, t, u, v)
+    let rd = linalg_shims.vec3_make(-speed, speed, 0.0 as f32)
+    let n: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 1.0 as f32 / speed, t, u, v)
     var ok_value: bool = false
     if n == 2 {
-        let ts: rec.F32x2 = codec.read_f32x2(t)
+        let raw = codec.read_f32x2(t)
+        let ts = rec.F32x2 { x: raw.x * speed, y: raw.y * speed }
         let us: rec.F32x2 = codec.read_f32x2(u)
         let vs: rec.F32x2 = codec.read_f32x2(v)
         let ordered: rec.Flagx2 = vec.oeq_f32x2_to_flagx2(ts, rec.F32x2 { x: 0.25 as f32, y: 0.75 as f32 })
@@ -883,15 +946,23 @@ fn test_v4_roots() {
         let same: rec.Flagx2 = vec.oeq_f32x2_to_flagx2(vs, ts)
         let b: rec.Flagx2 = vec.and_flagx2(vec.and_flagx2(ordered, reverse), same)
         let sorted: bool = b.x && b.y
-        let m: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 0.75 as f32, t, u, v)
+        let m: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 0.75 as f32 / speed, t, u, v)
         let one: bool = m == 1
-        let k: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 0.25 as f32, t, u, v)
+        let k: i32 = shapes_ext.blp_intersect_hot(fixtures.fp_saddle(), ro, rd, 0.25 as f32 / speed, t, u, v)
         let pass: bool = (one && (k == 0)) && sorted
         ok_value = pass
     } else {
         ok_value = false
     }
-    ffi.lml_test_record(mem.literal("parity/v4_sorted_patch_roots"), ok_value as i32)
+    return ok_value
+}
+
+fn test_v4_roots() {
+    let step = ffi.lml_ldexpf(1.0 as f32, -80)
+    let unit = v4_root_case(1.0 as f32)
+    let slow = v4_root_case(step)
+    let fast = v4_root_case(1.0 as f32 / step)
+    ffi.lml_test_record(mem.literal("parity/v4_sorted_patch_roots"), (unit && slow && fast) as i32)
 }
 
 fn test_v4_cdf() {
@@ -2052,6 +2123,7 @@ pub fn test_parity_fixes_all() {
     test_exp_rounding()
     test_fp_math()
     test_v4_beam()
+    test_blp_shadow()
     test_v4_roots()
     test_v4_cdf()
     test_hdr_edges()

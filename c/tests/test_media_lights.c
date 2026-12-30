@@ -1753,6 +1753,32 @@ static void test_portal_window_precision(void) {
     pbrt_light_destroy(&l);
 }
 
+static void test_portal_conditional_column(void) {
+    // The selected column emits only in the first row. Its bright neighbor
+    // emits only in the second, so even a rounded sliver changes the median.
+    const struct { i32 n, x; Float bright, u; } cases[] = {
+        {3, 0, 0x1p26f, 0}, {3, 0, 0x1p26f, 0x1p-28f}, {25, 6, 0x1p52f, 0x1p-54f},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        i32 n = cases[i].n, x = cases[i].x;
+        Float values[50] = {};
+        values[x] = 1;
+        values[n + x + 1] = cases[i].bright;
+        PbrtWindowedPC2D dist;
+        pbrt_wpc2d_init(&dist, values, n, 2);
+        for (i32 clipped = 0; clipped <= 1; ++clipped) {
+            Float inset = clipped ? PBRT_F(0.125) : 0;
+            Bounds2f b = bounds2f_make(vec2(0, inset), vec2(1, 1 - inset));
+            Vec2f p = {};
+            Float pdf = 0;
+            EXPECT_TRUE(pbrt_wpc2d_sample(&dist, vec2(cases[i].u, .5f), b, &p, &pdf));
+            EXPECT_TRUE((i32)(p.x * n) == x && p.y == (inset + PBRT_F(0.5)) / 2);
+            EXPECT_TRUE(pdf > 0 && pdf == pbrt_wpc2d_pdf(&dist, p, b));
+        }
+        pbrt_wpc2d_destroy(&dist);
+    }
+}
+
 static void test_portal_window_endpoints(void) {
     // A rounded k/n can index a black cell just outside either end of the window.
     const i32 cases[][2] = {{11, 5}, {11, 9}, {23, 7}, {23, 15}, {47, 24}};
@@ -3536,6 +3562,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_infinite_pdf_direction);
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_window_precision);
+    TEST_RUN(portal_conditional_column);
     TEST_RUN(portal_window_endpoints);
     TEST_RUN(portal_sample_edges);
     TEST_RUN(portal_narrow_window);

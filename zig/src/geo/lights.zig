@@ -232,6 +232,23 @@ pub const SummedAreaTable = struct {
         const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
         return @floatCast(types.f64Max(s / area_n, 0.0));
     }
+
+    // Interpolate within the selected column. Rounded k/n coordinates can
+    // include enough of a bright adjacent column to select an empty row.
+    fn columnPrefix(self: *const SummedAreaTable, x: i32, y: Float) f64 {
+        const sy = @as(f64, types.fclamp(y, 0, 1)) * @as(f64, @floatFromInt(self.ny));
+        const j: i32 = @intFromFloat(sy);
+        const t = sy - @as(f64, @floatFromInt(j));
+        const a = self.lookupInt(x + 1, j) - self.lookupInt(x, j);
+        const b = self.lookupInt(x + 1, j + 1) - self.lookupInt(x, j + 1);
+        return (1 - t) * a + t * b;
+    }
+
+    fn columnIntegral(self: *const SummedAreaTable, x: i32, lo: Float, hi: Float) Float {
+        const s = self.columnPrefix(x, hi) - self.columnPrefix(x, lo);
+        const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
+        return @floatCast(types.f64Max(s / area_n, 0));
+    }
 };
 
 pub const WindowedPC2DSample = struct {
@@ -274,8 +291,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         var lo = b.pmin.x;
         var hi = b.pmax.x;
         const nxf: Float = @floatFromInt(nx);
-        var iter: i32 = 0;
-        while (iter < 64 and (m.cfCeil(nxf * hi) - m.cfFloor(nxf * lo) > 1.0)) : (iter += 1) {
+        while (m.cfCeil(nxf * hi) - m.cfFloor(nxf * lo) > 1.0) {
             const mid = 0.5 * (lo + hi);
             if (mid == lo or mid == hi) break;
             var bx = b;
@@ -294,32 +310,24 @@ pub const WindowedPiecewiseConstant2D = struct {
         return types.fclamp(types.flerp(t, lo, hi), lo, hi);
     }
 
-    fn sampleBisectY(sat: *const SummedAreaTable, b_cond: Bounds2, cond_int: Float, u: Float, ny: i32) Float {
-        var lo = b_cond.pmin.y;
-        var hi = b_cond.pmax.y;
-        const nyf: Float = @floatFromInt(ny);
-        var iter: i32 = 0;
-        while (iter < 64 and (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0)) : (iter += 1) {
+    fn sampleBisectY(sat: *const SummedAreaTable, x: i32, b: Bounds2, cond_int: Float, u: Float) Float {
+        var lo = b.pmin.y;
+        var hi = b.pmax.y;
+        const nyf: Float = @floatFromInt(sat.ny);
+        while (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0) {
             const mid = 0.5 * (lo + hi);
             if (mid == lo or mid == hi) break;
-            var by = b_cond;
-            by.pmax.y = mid;
-            const pm = sat.integral(by) / cond_int;
+            const pm = sat.columnIntegral(x, b.pmin.y, mid) / cond_int;
             if (pm > u) hi = mid else lo = mid;
         }
-        var b_lo = b_cond;
-        b_lo.pmax.y = lo;
-        var b_hi = b_cond;
-        b_hi.pmax.y = hi;
-        const plo = sat.integral(b_lo) / cond_int;
-        const phi = sat.integral(b_hi) / cond_int;
+        const plo = sat.columnIntegral(x, b.pmin.y, lo) / cond_int;
+        const phi = sat.columnIntegral(x, b.pmin.y, hi) / cond_int;
         const den = phi - plo;
         const t = if (den > 0.0) ((u - plo) / den) else 0.5;
         return types.fclamp(types.flerp(t, lo, hi), lo, hi);
     }
 
     // An endpoint can round into the adjacent cell even when p < hi or p > lo.
-    // Use the same cell division as the conditional distribution.
     fn keepInWindow(value: Float, lo: Float, hi: Float, n: Float) Float {
         var p = value;
         while (p > lo and hi < 1 and m.cfFloor(p * n) / n >= hi) p = vm.nextFloatDown(p);
@@ -337,21 +345,11 @@ pub const WindowedPiecewiseConstant2D = struct {
         p.x = keepInWindow(p.x, b.pmin.x, b.pmax.x, @floatFromInt(self.nx));
 
         const nxf: Float = @floatFromInt(self.nx);
-        const inv_nx = 1.0 / nxf;
-        // Compute each edge directly to avoid rounding into an adjacent column.
-        var cx0 = @min(m.cfFloor(p.x * nxf), nxf - 1) / nxf;
-        var cx1 = m.cfCeil(p.x * nxf) / nxf;
-        if (cx0 == cx1) {
-            if (cx1 < 1.0) cx1 = types.fmin(1.0, cx1 + inv_nx) else cx0 = types.fmax(0.0, cx0 - inv_nx);
-        }
-        const b_cond = Bounds2{
-            .pmin = Vec2.init(cx0, b.pmin.y),
-            .pmax = Vec2.init(cx1, b.pmax.y),
-        };
-        const cond_int = self.sat.integral(b_cond);
+        const x = std.math.clamp(@as(i32, @intFromFloat(p.x * nxf)), 0, self.nx - 1);
+        const cond_int = self.sat.columnIntegral(x, b.pmin.y, b.pmax.y);
         if (!(cond_int > 0.0)) return null;
 
-        p.y = sampleBisectY(&self.sat, b_cond, cond_int, u.y, self.ny);
+        p.y = sampleBisectY(&self.sat, x, b, cond_int, u.y);
         p.y = keepInWindow(p.y, b.pmin.y, b.pmax.y, @floatFromInt(self.ny));
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
@@ -4947,6 +4945,33 @@ test "Portal window keeps dim columns and evaluates the incident Jacobian" {
         const xy = wi.x * wi.y;
         const jac = (types.pi * types.pi) * (-wi.z + xy * xy / -wi.z);
         try t.expectEqual(density / jac, light.pdfLi(ctx, wi));
+    }
+}
+
+test "portal conditional sampling stays in the selected column" {
+    // The selected column emits only in the first row. Its bright neighbor
+    // emits only in the second, so even a rounded sliver changes the median.
+    const cases = [_]struct { n: i32, x: usize, bright: Float, u: Float }{
+        .{ .n = 3, .x = 0, .bright = 0x1p26, .u = 0 },
+        .{ .n = 3, .x = 0, .bright = 0x1p26, .u = 0x1p-28 },
+        .{ .n = 25, .x = 6, .bright = 0x1p52, .u = 0x1p-54 },
+    };
+    for (cases) |case| {
+        var values: [50]Float = @splat(0);
+        const width: usize = @intCast(case.n);
+        values[case.x] = 1;
+        values[width + case.x + 1] = case.bright;
+        var dist = try WindowedPiecewiseConstant2D.init(std.testing.allocator, &values, case.n, 2);
+        defer dist.deinit(std.testing.allocator);
+        for ([_]Float{ 0, 0.125 }) |inset| {
+            const b = Bounds2.init(Vec2.init(0, inset), Vec2.init(1, 1 - inset));
+            const sample = dist.sample(Vec2.init(case.u, 0.5), b).?;
+            const column: usize = @intFromFloat(sample.p.x * @as(Float, @floatFromInt(case.n)));
+            try std.testing.expectEqual(case.x, column);
+            try std.testing.expectEqual((inset + 0.5) / 2, sample.p.y);
+            try std.testing.expect(sample.pdf > 0);
+            try std.testing.expectEqual(sample.pdf, dist.pdf(sample.p, b));
+        }
     }
 }
 

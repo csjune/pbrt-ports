@@ -246,7 +246,7 @@ PBRT_INLINE Float wpc2d_eval(const PbrtWindowedPC2D *w, Vec2f p) {
 static Float wpc2d_sample_bisect_x(const PbrtSummedAreaTable *sat, Bounds2f b, Float b_int,
                                  Float u, i32 nx) {
     Float lo = b.pmin.x, hi = b.pmax.x;
-    for (i32 iter = 0; iter < 64 && (cf_ceil((Float)nx * hi) - cf_floor((Float)nx * lo) > PBRT_F(1.0)); ++iter) {
+    while (cf_ceil((Float)nx * hi) - cf_floor((Float)nx * lo) > PBRT_F(1.0)) {
         Float mid = PBRT_F(0.5) * (lo + hi);
         if (mid == lo || mid == hi) break;
         Bounds2f bx = b;
@@ -264,29 +264,41 @@ static Float wpc2d_sample_bisect_x(const PbrtSummedAreaTable *sat, Bounds2f b, F
     return cf_clamp(cf_lerp(t, lo, hi), lo, hi);
 }
 
-static Float wpc2d_sample_bisect_y(const PbrtSummedAreaTable *sat, Bounds2f b_cond, Float cond_int,
-                                 Float u, i32 ny) {
-    Float lo = b_cond.pmin.y, hi = b_cond.pmax.y;
-    for (i32 iter = 0; iter < 64 && (cf_ceil((Float)ny * hi) - cf_floor((Float)ny * lo) > PBRT_F(1.0)); ++iter) {
+// Interpolate within the selected column. Rounded k/n coordinates can
+// include enough of a bright adjacent column to select an empty row.
+static f64 sat_column_prefix(const PbrtSummedAreaTable *sat, i32 x, Float y) {
+    f64 sy = (f64)cf_clamp(y, 0, 1) * sat->ny;
+    i32 j = (i32)sy;
+    f64 t = sy - j;
+    f64 a = sat_lookup_int(sat, x + 1, j) - sat_lookup_int(sat, x, j);
+    f64 b = sat_lookup_int(sat, x + 1, j + 1) - sat_lookup_int(sat, x, j + 1);
+    return (1 - t) * a + t * b;
+}
+
+static Float sat_column_integral(const PbrtSummedAreaTable *sat, i32 x, Float lo, Float hi) {
+    f64 s = sat_column_prefix(sat, x, hi) - sat_column_prefix(sat, x, lo);
+    return (Float)f64_max(s / ((f64)sat->nx * sat->ny), 0);
+}
+
+static Float wpc2d_sample_bisect_y(const PbrtSummedAreaTable *sat, i32 x, Bounds2f b,
+                                 Float cond_int, Float u) {
+    Float lo = b.pmin.y, hi = b.pmax.y;
+    i32 ny = sat->ny;
+    while (cf_ceil((Float)ny * hi) - cf_floor((Float)ny * lo) > PBRT_F(1.0)) {
         Float mid = PBRT_F(0.5) * (lo + hi);
         if (mid == lo || mid == hi) break;
-        Bounds2f by = b_cond;
-        by.pmax.y = mid;
-        Float pm = pbrt_sat_integral(sat, by) / cond_int;
+        Float pm = sat_column_integral(sat, x, b.pmin.y, mid) / cond_int;
         if (pm > u) hi = mid;
         else        lo = mid;
     }
-    Bounds2f b_lo = b_cond; b_lo.pmax.y = lo;
-    Bounds2f b_hi = b_cond; b_hi.pmax.y = hi;
-    Float plo = pbrt_sat_integral(sat, b_lo) / cond_int;
-    Float phi = pbrt_sat_integral(sat, b_hi) / cond_int;
+    Float plo = sat_column_integral(sat, x, b.pmin.y, lo) / cond_int;
+    Float phi = sat_column_integral(sat, x, b.pmin.y, hi) / cond_int;
     Float den = phi - plo;
     Float t = (den > PBRT_F(0.0)) ? ((u - plo) / den) : PBRT_F(0.5);
     return cf_clamp(cf_lerp(t, lo, hi), lo, hi);
 }
 
-/* An endpoint can round into the adjacent cell even when p < hi or p > lo.
-   Use the same cell division as the conditional distribution. */
+// An endpoint can round into the adjacent cell even when p < hi or p > lo.
 static Float wpc2d_keep_in_window(Float p, Float lo, Float hi, Float n) {
     while (p > lo && hi < 1 && cf_floor(p * n) / n >= hi) p = pbrt_next_float_down(p);
     while (p < hi && (cf_floor(p * n) + 1) / n <= lo) p = pbrt_next_float_up(p);
@@ -303,20 +315,11 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
     p.x = wpc2d_sample_bisect_x(&w->sat, b, b_int, u.x, w->nx);
     p.x = wpc2d_keep_in_window(p.x, b.pmin.x, b.pmax.x, (Float)w->nx);
 
-    Float inv_nx = PBRT_F(1.0) / (Float)w->nx;
-    // Divide each cell edge directly. Multiplying by a rounded reciprocal
-    // can include the next column when the map width is not a power of two.
-    Float cx0 = cf_min(cf_floor(p.x * (Float)w->nx), w->nx - 1) / (Float)w->nx;
-    Float cx1 = cf_ceil(p.x * (Float)w->nx) / (Float)w->nx;
-    if (cx0 == cx1) {
-        if (cx1 < PBRT_F(1.0)) cx1 = cf_min(PBRT_F(1.0), cx1 + inv_nx);
-        else            cx0 = cf_max(PBRT_F(0.0), cx0 - inv_nx);
-    }
-    Bounds2f b_cond = { { cx0, b.pmin.y }, { cx1, b.pmax.y } };
-    Float cond_int = pbrt_sat_integral(&w->sat, b_cond);
+    i32 x = i32_clamp((i32)(p.x * w->nx), 0, w->nx - 1);
+    Float cond_int = sat_column_integral(&w->sat, x, b.pmin.y, b.pmax.y);
     if (!(cond_int > PBRT_F(0.0))) return false;
 
-    p.y = wpc2d_sample_bisect_y(&w->sat, b_cond, cond_int, u.y, w->ny);
+    p.y = wpc2d_sample_bisect_y(&w->sat, x, b, cond_int, u.y);
     p.y = wpc2d_keep_in_window(p.y, b.pmin.y, b.pmax.y, (Float)w->ny);
     if (out_p) *out_p = p;
     if (out_pdf) *out_pdf = wpc2d_eval(w, p) / b_int;

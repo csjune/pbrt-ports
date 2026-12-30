@@ -14,7 +14,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -121,6 +121,9 @@
   i32, float,
   i32, i32, i32, i32, i32, i32
 }
+%struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare <4 x float> @pbrt_bsdf_f_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
@@ -1222,7 +1225,7 @@ setup:
   %nz = fdiv float 4.0, 5.0
   %n = call %struct.Vec3f @pbrt_vec3_make(float %nx, float 0.0, float %nz)
   %uv = insertvalue %struct.Vec2f { float 0.4375, float 0.0 }, float -0.4375, 1
-  %d0 = insertvalue %struct.TextureDiffs poison, <4 x float> <float 0.015625, float -0.0078125, float 0.03125, float 0.015625>, 0
+  %d0 = insertvalue %struct.TextureDiffs zeroinitializer, <4 x float> <float 0.015625, float -0.0078125, float 0.03125, float 0.015625>, 0
   %d1 = insertvalue %struct.TextureDiffs %d0, %struct.Vec3f {float 0.015625, float 0.015625, float -0.0078125}, 1
   %d = insertvalue %struct.TextureDiffs %d1, %struct.Vec3f {float 0.015625, float -0.03125, float 0.015625}, 2
   br label %loop
@@ -1258,6 +1261,8 @@ entry:
   %pdata = alloca [10 x %struct.PbrtProcTexData], align 16
   %ptex = alloca %struct.PbrtPtex, align 8
   %dm_mat = alloca %struct.PbrtMaterial, align 8
+  %dm_si = alloca %struct.SurfaceInteraction, align 16
+  %dm_ray = alloca %struct.PbrtRayDiff, align 16
   call void @p6_begin(ptr @t_tex)
 
   %tszp = getelementptr [12 x %struct.PbrtTexture], ptr null, i64 1
@@ -1367,12 +1372,12 @@ setup_spec:
   ; A symmetric triangle filter centered on a cell edge integrates each
   ; color over one half of the footprint. Only the relevant derivatives
   ; (UV in 2D, position in 3D) may affect the weight.
-  %edge2 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 1, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f {float 1.0, float 0.25}, %struct.TextureDiffs {<4 x float> <float 0.25, float 0.0, float 0.0, float 0.0>, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer}, i32 -1)
+  %edge2 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 1, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f {float 1.0, float 0.25}, %struct.TextureDiffs {<4 x float> <float 0.25, float 0.0, float 0.0, float 0.0>, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer}, i32 -1)
   %edge2_r = extractvalue %struct.Vec3f %edge2, 0
   %half2 = fcmp oeq float %edge2_r, 0.5
   call void @p6_check(i1 %half2)
   store i32 3, ptr %c_d3, align 4
-  %edge3 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 1, %struct.Vec3f {float 0.25, float 0.25, float -1.0}, %struct.Vec3f %up, %struct.Vec2f %uv_b, %struct.TextureDiffs {<4 x float> zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f {float 0.0, float 0.0, float -0.25}}, i32 -1)
+  %edge3 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 1, %struct.Vec3f {float 0.25, float 0.25, float -1.0}, %struct.Vec3f %up, %struct.Vec2f %uv_b, %struct.TextureDiffs {<4 x float> zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f {float 0.0, float 0.0, float -0.25}, %struct.Vec3f zeroinitializer}, i32 -1)
   %edge3_b = extractvalue %struct.Vec3f %edge3, 2
   %half3 = fcmp oeq float %edge3_b, 0.5
   call void @p6_check(i1 %half3)
@@ -1442,7 +1447,7 @@ chk_dirmix:
   call void @p6_check(i1 %kdm0)
   call void @p6_check(i1 %kdm1)
 
-  ; Verify DirectionMix through @pbrt_bsdf_f_ex uses real %ns (not synthetic (0,0,1))!
+  ; Queries without a SurfaceInteraction use their explicit normal.
   %dmszp = getelementptr %struct.PbrtMaterial, ptr null, i64 1
   %dmsz = ptrtoint ptr %dmszp to i64
   call void @llvm.memset.p0.i64(ptr %dm_mat, i8 0, i64 %dmsz, i1 false)
@@ -1456,6 +1461,32 @@ chk_dirmix:
   %a_dm_sd = call float @pbrt_spec_avg(<4 x float> %f_dm_sd)
   %kdm_bsdf = fcmp ogt float %a_dm_up, %a_dm_sd
   call void @p6_check(i1 %kdm_bsdf)
+
+  ; Project two parallel rays onto the same facet. Even at zero width the
+  ; facet normal selects blue, while the BSDF frame still faces up.
+  %dm_s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f %side, 3
+  %dm_s1 = insertvalue %struct.SurfaceInteraction %dm_s0, %struct.Vec3f %up, 4
+  %dm_s2 = insertvalue %struct.SurfaceInteraction %dm_s1, %struct.Vec3f %up, 5
+  %dm_s3 = insertvalue %struct.SurfaceInteraction %dm_s2, %struct.Vec3f %dp_z, 6
+  store %struct.SurfaceInteraction %dm_s3, ptr %dm_si, align 16
+  %dm_r0 = insertvalue %struct.PbrtRayDiff zeroinitializer, %struct.Vec3f %side, 2
+  %dm_r1 = insertvalue %struct.PbrtRayDiff %dm_r0, %struct.Vec3f %side, 3
+  store %struct.PbrtRayDiff %dm_r1, ptr %dm_ray, align 16
+  %pair_dm = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %dm_si, ptr %dm_ray)
+  %facet = extractvalue { %struct.TextureDiffs, i1 } %pair_dm, 0
+  %valid_dm = extractvalue { %struct.TextureDiffs, i1 } %pair_dm, 1
+  call void @p6_check(i1 %valid_dm)
+  %f_smooth = call <4 x float> @pbrt_bsdf_f_diff(ptr %dm_mat, i32 0, ptr %texs, %struct.Vec3f %p3, i32 -1, %struct.Vec3f %up, %struct.Vec3f %dp_z, %struct.Vec2f %uv_a, %struct.TextureDiffs %facet, %struct.Vec3f %up, %struct.Vec3f %up, <4 x float> %lams_r, i32 0)
+  %a_smooth = call float @pbrt_spec_avg(<4 x float> %f_smooth)
+  %ksmooth = fcmp oeq float %a_smooth, %a_dm_sd
+  call void @p6_check(i1 %ksmooth)
+  %r_smooth = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 9, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a, %struct.TextureDiffs %facet, i32 -1)
+  %blue = extractvalue %struct.Vec3f %r_smooth, 2
+  %red = extractvalue %struct.Vec3f %r_smooth, 0
+  %blue_ok = fcmp oeq float %blue, %dm1_b
+  %red_ok = fcmp oeq float %red, 0.0
+  %color_ok = and i1 %blue_ok, %red_ok
+  call void @p6_check(i1 %color_ok)
 
   ; Ptex (kind=12) on real test.ptx
   %pt_ok = call i32 @pbrt_ptex_open(ptr @p_ptx, ptr %ptex)

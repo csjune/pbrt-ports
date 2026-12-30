@@ -2,12 +2,13 @@
 ; Covers all 7 remaining integrators:
 ;   AO, SimplePath, RandomWalk, LightPath, BDPT, MLT, SPPM
 
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+%struct.VertexDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
-  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, i32, i32, i32, i32, %struct.VertexDiffs,
   i32, i32, float
 }
 

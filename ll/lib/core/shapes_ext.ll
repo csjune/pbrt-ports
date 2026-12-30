@@ -6,7 +6,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }

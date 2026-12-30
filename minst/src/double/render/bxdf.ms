@@ -2298,7 +2298,7 @@ pub fn resolve_mix_material_diff(mats: usize, n_mats: i32, mat_id: i32, textures
     let si_p: rec.Vec3f = codec.read_vec3f(si)
     let si_mat_p: usize = si + layout.SURFACE_INTERACTION_MATERIAL
     let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
-    let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
+    let si_ng: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
     let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
     let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
     var cur: i32 = mat_id
@@ -2319,7 +2319,7 @@ pub fn resolve_mix_material_diff(mats: usize, n_mats: i32, mat_id: i32, textures
         let m1: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
         let atid: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
         let ru: f64 = mem.load_f64(mp + layout.PBRT_MATERIAL_ROUGHNESS_U)
-        let amt0: f64 = materials.eval_texture_float_full_2(textures, atid, ru, si_p, si_tri, si_uv, footprint, si_ns)
+        let amt0: f64 = materials.eval_texture_float_full_2(textures, atid, ru, si_p, si_tri, si_uv, footprint, si_ng)
         var next: i32 = 0
         if !(amt0 > 0.0) {
             next = m0

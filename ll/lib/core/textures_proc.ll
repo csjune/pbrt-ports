@@ -5,7 +5,7 @@
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.ImageCoordinates = type { float, float, float, float, float, float }
 %struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
@@ -434,10 +434,22 @@ entry:
 
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 
-define internal float @direction_weight(ptr captures(none) %d, %struct.Vec3f %n) nounwind memory(argmem: read) {
+define internal float @direction_weight(ptr captures(none) %d, %struct.Vec3f %fallback, %struct.TextureDiffs %footprint) nounwind memory(argmem: read) {
 entry:
   %p = getelementptr %struct.PbrtProcTexData, ptr %d, i64 0, i32 6
   %dir = load %struct.Vec3f, ptr %p, align 4
+  ; Stand-alone texture queries provide a normal directly. A surface
+  ; footprint additionally carries the facet normal, even at zero filter width.
+  %ng = extractvalue %struct.TextureDiffs %footprint, 3
+  %nx = extractvalue %struct.Vec3f %ng, 0
+  %ny = extractvalue %struct.Vec3f %ng, 1
+  %nz = extractvalue %struct.Vec3f %ng, 2
+  %zx = fcmp oeq float %nx, 0.0
+  %zy = fcmp oeq float %ny, 0.0
+  %zz = fcmp oeq float %nz, 0.0
+  %zxy = and i1 %zx, %zy
+  %empty = and i1 %zxy, %zz
+  %n = select i1 %empty, %struct.Vec3f %fallback, %struct.Vec3f %ng
   %w = call float @pbrt_abs_dot_normal(%struct.Vec3f %dir, %struct.Vec3f %n)
   ret float %w
 }
@@ -865,7 +877,7 @@ do_dirmix:
   %dm_tb = load i32, ptr %dm_p1, align 4
   %dm_c0 = load %struct.Vec3f, ptr %dm_p4, align 4
   %dm_c1 = load %struct.Vec3f, ptr %dm_p5, align 4
-  %d_cl = call float @direction_weight(ptr %d, %struct.Vec3f %n)
+  %d_cl = call float @direction_weight(ptr %d, %struct.Vec3f %n, %struct.TextureDiffs %footprint)
   %da_r = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %dm_ta, %struct.Vec3f %dm_c0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %db_r = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %dm_tb, %struct.Vec3f %dm_c1, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %dm_r = call %struct.Vec3f @v3_lerp_t(float %d_cl, %struct.Vec3f %db_r, %struct.Vec3f %da_r)
@@ -976,7 +988,7 @@ dots:
   %dotw = select i1 %inside, float 0.0, float 1.0
   br label %blend
 direction:
-  %dw = call float @direction_weight(ptr %d, %struct.Vec3f %n)
+  %dw = call float @direction_weight(ptr %d, %struct.Vec3f %n, %struct.TextureDiffs %footprint)
   br label %blend
 scale:
   %factor = extractvalue %struct.Vec3f %b0, 0

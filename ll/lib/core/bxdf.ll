@@ -5,7 +5,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix3 = type { [9 x float] }
 %struct.RGBSigmoidPoly = type { float, float, float }
@@ -982,7 +982,7 @@ nm_sample:
   br label %nm_unpack
 nm_other:
   %nm_fb = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 1.0)
-  %nm_fallback = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %nmap_id, %struct.Vec3f %nm_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns)
+  %nm_fallback = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %nmap_id, %struct.Vec3f %nm_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n)
   br label %nm_unpack
 nm_unpack:
   %nm_rgb = phi %struct.Vec3f [ %nm_native, %nm_sample ], [ %nm_fallback, %nm_other ]
@@ -1037,7 +1037,7 @@ nmap_store:
 chk_bump:
   br i1 %has_disp, label %eval_bump, label %done
 eval_bump:
-  %d0 = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)
+  %d0 = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %u0 = extractvalue %struct.Vec2f %uv, 0
   %v0 = extractvalue %struct.Vec2f %uv, 1
@@ -1067,14 +1067,14 @@ eval_bump:
   %uvu = insertvalue %struct.Vec2f %uvu0, float %v0, 1
   %du_dp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdu, float %du)
   %pu = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %du_dp)
-  %du_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pu, %struct.Vec3f %ns, %struct.Vec2f %uvu, %struct.TextureDiffs %footprint, i32 %face_idx)
+  %du_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pu, %struct.Vec3f %n, %struct.Vec2f %uvu, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %v_sh = fadd float %v0, %dv
   %uvv0 = insertvalue %struct.Vec2f poison, float %u0, 0
   %uvv = insertvalue %struct.Vec2f %uvv0, float %v_sh, 1
   %dv_dp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdv, float %dv)
   %pv = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dv_dp)
-  %dv_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pv, %struct.Vec3f %ns, %struct.Vec2f %uvv, %struct.TextureDiffs %footprint, i32 %face_idx)
+  %dv_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pv, %struct.Vec3f %n, %struct.Vec2f %uvv, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %dd_u = fsub float %du_v, %d0
   %dd_v = fsub float %dv_v, %d0
@@ -5478,12 +5478,12 @@ define dso_local i32 @pbrt_resolve_mix_material_diff(ptr readonly captures(none)
 entry:
   %si_p = load %struct.Vec3f, ptr %si, align 4
   %si_wo_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
-  %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %si_ng_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %si_uv_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %si_mat_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_tri_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
   %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
-  %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
+  %si_ng = load %struct.Vec3f, ptr %si_ng_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
   br label %loop
@@ -5514,7 +5514,7 @@ do_mix:
   %m1 = load i32, ptr %m1p, align 4
   %atid = load i32, ptr %atp, align 4
   %ru = load float, ptr %rup, align 4
-  %amt0 = call float @eval_texture_float_full(ptr %textures, i32 %atid, float %ru, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec2f %si_uv, %struct.TextureDiffs %footprint, %struct.Vec3f %si_ns)
+  %amt0 = call float @eval_texture_float_full(ptr %textures, i32 %atid, float %ru, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec2f %si_uv, %struct.TextureDiffs %footprint, %struct.Vec3f %si_ng)
   %le0 = fcmp ule float %amt0, 0.0
   br i1 %le0, label %pick0, label %chk_ge1
 chk_ge1:

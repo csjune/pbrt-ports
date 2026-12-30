@@ -301,7 +301,9 @@ pub fn bilerp_weights(c: rec.ImageCoordinates) -> rec.F64x4 {
     return rec.F64x4 { x: a * b, y: c.u * b, z: a * c.v, w: c.u * c.v }
 }
 
-pub fn direction_weight(d: usize, n: rec.Vec3f) -> f64 {
+pub fn direction_weight(d: usize, fallback: rec.Vec3f, footprint: rec.TextureDiffs) -> f64 {
+    let ng = footprint.geometric_normal
+    let n = if ng.x == 0.0 && ng.y == 0.0 && ng.z == 0.0 { fallback } else { ng }
     let dir = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V10)
     return linalg_shims.abs_dot_normal(dir, n)
 }
@@ -533,7 +535,7 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                             let dm_tb: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_B)
                             let dm_c0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
                             let dm_c1: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
-                            let d_cl = direction_weight(d, n)
+                            let d_cl = direction_weight(d, n, footprint)
                             let da_r: rec.Vec3f = eval_child_rgb(texs, dm_ta, dm_c0, p, n, uv, footprint, face_idx, tid)
                             let db_r: rec.Vec3f = eval_child_rgb(texs, dm_tb, dm_c1, p, n, uv, footprint, face_idx, tid)
                             let dm_r: rec.Vec3f = v3_lerp_t(d_cl, db_r, da_r)

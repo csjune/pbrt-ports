@@ -2,7 +2,7 @@
 ; fixed samples from v4 cpu/integrators.cpp, never the transport sampler.
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SampledWavelengths = type { <4 x float>, <4 x float> }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtFilter = type { i32, float, float, float, float }

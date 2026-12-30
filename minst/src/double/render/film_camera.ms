@@ -2868,12 +2868,17 @@ pub fn camera_ray_diffs(cam: usize, pfilm: rec.Vec2f, ulens: rec.Vec2f, utime: f
 // Project the auxiliary rays onto the geometric tangent plane. The returned
 // UVs drive texture filtering and normal derivatives; p + dp becomes the new
 // origin at a specular bounce. A parallel ray needs the camera fallback.
+// DirectionMix uses the facet normal even with texture filtering disabled.
+pub fn unfiltered_texture_diffs(si: usize) -> rec.TextureDiffs {
+    var result = rec.zero_texture_diffs()
+    result.geometric_normal = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+    return result
+}
+
 fn texture_diffs(si: usize, dx: rec.Vec3f, dy: rec.Vec3f) -> rec.TextureDiffs {
-    let uv: rec.F64x4 = si_uv_diffs_from_dp(si, dx, dy)
-    let a: rec.TextureDiffs = rec.TextureDiffs { uv, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
-    let b: rec.TextureDiffs = vec.with_texture_diffs_1(a, dx)
-    let c: rec.TextureDiffs = vec.with_texture_diffs_2(b, dy)
-    return c
+    let uv = si_uv_diffs_from_dp(si, dx, dy)
+    let geometric_normal = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+    return rec.TextureDiffs { uv, dpdx: dx, dpdy: dy, geometric_normal }
 }
 
 pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
@@ -2883,7 +2888,7 @@ pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
         let p = codec.read_vec3f(si)
         codec.write_vec3f(diff, p)
         codec.write_vec3f(diff + layout.PBRT_RAY_DIFF_RY_ORIGIN, p)
-        return rec.TextureDiffsFlagResult { value: rec.zero_texture_diffs(), flag: true }
+        return rec.TextureDiffsFlagResult { value: unfiltered_texture_diffs(si), flag: true }
     }
     let r: rec.PbrtRayDiff = codec.read_pbrt_ray_diff(diff)
     let rxo: rec.Vec3f = r.rx_origin
@@ -2924,7 +2929,7 @@ pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
 // Approximate UV and render-space position differentials matching v4 CameraBase::Approximate_dp_dxy
 fn si_approx(cam: usize, time: f64, md: usize, diff_scale: f64, si: usize, outputs: usize) -> rec.TextureDiffs {
     if mem.load_i32(data.disable_tex_filter()) != 0 {
-        return rec.zero_texture_diffs()
+        return unfiltered_texture_diffs(si)
     }
     let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
     let m_wfc = animated.transform_at(cam, time, frame)
@@ -2933,7 +2938,7 @@ fn si_approx(cam: usize, time: f64, md: usize, diff_scale: f64, si: usize, outpu
     let pcam: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(m_wfc + layout.TRANSFORM_INVERSE, p)
     let pl2: f64 = linalg_shims.vec3_len_sq(pcam)
     if !(pl2 > 0.0) {
-        return rec.zero_texture_diffs()
+        return unfiltered_texture_diffs(si)
     }
     let pdir: rec.Vec3f = linalg_shims.vec3_normalize(pcam)
     let r0: rec.F64x4 = codec.read_f64x4(m_wfc + layout.SQUARE_MATRIX4_ROWS)
@@ -2966,7 +2971,7 @@ fn si_approx(cam: usize, time: f64, md: usize, diff_scale: f64, si: usize, outpu
     let adny: f64 = ffi.fabs_f64(dny)
     let okx: bool = adnx > 0.0
     if !(okx && (adny > 0.0)) {
-        return rec.zero_texture_diffs()
+        return unfiltered_texture_diffs(si)
     }
     let nmpx: f64 = linalg_shims.dot_normal(mpx, ndz)
     let nmpy: f64 = linalg_shims.dot_normal(mpy, ndz)

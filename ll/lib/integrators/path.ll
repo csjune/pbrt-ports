@@ -5,7 +5,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -517,12 +517,13 @@ uvd_approx:
   %has_md = icmp ne ptr %cam_md, null
   %want_uvd = and i1 %has_tex, %has_diffs_cfg
   %approx = and i1 %want_uvd, %has_md
+  %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %approx, label %uvd_approx_go, label %after_uvd
 uvd_approx_go:
   %uvd_a = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %after_uvd
 after_uvd:
-  %uv_diffs = phi %struct.TextureDiffs [ %uvd_p, %project_diffs ], [ zeroinitializer, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
+  %uv_diffs = phi %struct.TextureDiffs [ %uvd_p, %project_diffs ], [ %no_filter, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
   %can_carry = phi i1 [ true, %project_diffs ], [ false, %uvd_approx ], [ false, %uvd_approx_go ]
   %has_bm_e = call i1 @llvm.expect.i1(i1 %has_bm, i1 false)
   br i1 %has_bm_e, label %do_bump, label %after_bump

@@ -380,7 +380,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
                 let uv_approx: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_li, ray0.time, cam_md, scale, si)
                 uvd = uv_approx
             } else {
-                uvd = rec.zero_texture_diffs()
+                uvd = film_camera.unfiltered_texture_diffs(si)
             }
         }
         let mok0: bool = mats != 0

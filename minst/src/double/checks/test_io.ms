@@ -398,7 +398,7 @@ fn t_bump_rgb_lod() {
     if ok_value {
         codec.write_pbrt_texture(tex, rec.PbrtTexture { kind: 1, flags: 0, value: rec.zero_vec3f(), u_scale: 1.0, v_scale: 1.0, u_offset: 0.0, v_offset: 0.0, mip_map: 0, extra: 0, rgb_space: 0 })
         mem.store_usize(tex + layout.PBRT_TEXTURE_MIP_MAP, mm)
-        let diff: rec.TextureDiffs = rec.TextureDiffs { uv: rec.F64x4 { x: 0.3125, y: 0.0, z: 0.0, w: 0.125 }, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
+        let diff: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.F64x4 { x: 0.3125, y: 0.0, z: 0.0, w: 0.125 }, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
         let height: f64 = procedural.proc_tex_eval_float_diff(tex, 0, rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.375, y: 0.625 }, diff, -1)
         io_check(height == 0.375)
         image.mipmap_free(mm)

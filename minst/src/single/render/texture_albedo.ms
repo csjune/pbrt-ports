@@ -22,7 +22,7 @@ fn child_albedo(texs: usize, parent: i32, id: i32, space: usize, fallback: rec.V
 }
 
 fn weighted(c: rec.F32x4, w: f32) -> rec.F32x4 {
-    return vec.fmul_f32x4(c, rec.F32x4 { x: w, y: w, z: w, w: w })
+    return vec.fmul_f32x4(c, rec.F32x4 { x: w, y: w, z: w, w })
 }
 
 pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, p: rec.Vec3f, n: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, face_idx: i32, lams: rec.F32x4) -> rec.F32x4 {
@@ -60,7 +60,7 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
                         return child_albedo(texs, tid, b, space, b0, p, n, uv, footprint, face_idx, lams)
                     }
                     11 => {
-                        let amount = procedural.direction_weight(d, n)
+                        let amount = procedural.direction_weight(d, n, footprint)
                         let va = child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
                         let vb = child_albedo(texs, tid, b, space, b0, p, n, uv, footprint, face_idx, lams)
                         let first = weighted(va, amount)

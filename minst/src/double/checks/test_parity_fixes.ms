@@ -204,9 +204,9 @@ fn test_fix2_and_fix5() {
     codec.write_surface_interaction(si_b, si_val)
     codec.write_surface_interaction(si_z, si_val)
     let uvd_sm_uv: rec.F64x4 = vec.with_f64x4_1(rec.F64x4 { x: 0.0010000000474974513, y: 0.0, z: 0.0010000000474974513, w: 0.0 }, 0.0010000000474974513)
-    let uvd_sm: rec.TextureDiffs = rec.TextureDiffs { uv: uvd_sm_uv, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
+    let uvd_sm: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: uvd_sm_uv, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
     let uvd_lg_uv: rec.F64x4 = vec.with_f64x4_3(rec.F64x4 { x: 0.25, y: 0.25, z: 0.25, w: 0.25 }, 0.25)
-    let uvd_lg: rec.TextureDiffs = rec.TextureDiffs { uv: uvd_lg_uv, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
+    let uvd_lg: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: uvd_lg_uv, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
     materials.apply_bump_map_diff(mats, nm, texs, si_a, uvd_sm)
     materials.apply_bump_map_diff(mats, nm, texs, si_b, uvd_lg)
     materials.apply_bump_map_diff(mats, nm, texs, si_z, rec.zero_texture_diffs())

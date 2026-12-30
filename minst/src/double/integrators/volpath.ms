@@ -1198,7 +1198,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                             uv_diffs = uvd_a
                             can_carry = false
                         } else {
-                            uv_diffs = rec.zero_texture_diffs()
+                            uv_diffs = film_camera.unfiltered_texture_diffs(si)
                             can_carry = false
                         }
                     }

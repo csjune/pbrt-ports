@@ -1,3 +1,4 @@
+use abi.layout
 use abi.records as rec
 use std.native as mem
 
@@ -13,7 +14,7 @@ pub fn write_addr_array3(address: usize, value: rec.AddrArray3) {
 }
 
 pub fn read_bdptvertex(address: usize) -> rec.BDPTVertex {
-    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), time: mem.load_f32(address + 8), ortho_area: mem.load_f32(address + 12), beta: read_f32x4(address + 16), pdf_forward: mem.load_f32(address + 32), pdf_reverse: mem.load_f32(address + 36), position: read_vec3f(address + 40), position_error: read_vec3f(address + 52), wo: read_vec3f(address + 64), geometric_normal: read_vec3f(address + 76), shading_normal: read_vec3f(address + 88), dpdu: read_vec3f(address + 100), uv: read_vec2f(address + 112), material_id: mem.load_i32(address + 120), light_id: mem.load_i32(address + 124), on_surface: mem.load_i32(address + 128), is_infinite: mem.load_i32(address + 132), regularize: mem.load_i32(address + 136), triangle: mem.load_i32(address + 140), texture_differentials: read_texture_diffs(address + 144) }
+    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), time: mem.load_f32(address + 8), ortho_area: mem.load_f32(address + 12), beta: read_f32x4(address + 16), pdf_forward: mem.load_f32(address + 32), pdf_reverse: mem.load_f32(address + 36), position: read_vec3f(address + 40), position_error: read_vec3f(address + 52), wo: read_vec3f(address + 64), geometric_normal: read_vec3f(address + 76), shading_normal: read_vec3f(address + 88), dpdu: read_vec3f(address + 100), uv: read_vec2f(address + 112), material_id: mem.load_i32(address + 120), light_id: mem.load_i32(address + 124), on_surface: mem.load_i32(address + 128), is_infinite: mem.load_i32(address + 132), regularize: mem.load_i32(address + 136), triangle: mem.load_i32(address + 140), texture_differentials: read_vertex_texture_diffs(address) }
 }
 
 pub fn write_bdptvertex(address: usize, value: rec.BDPTVertex) {
@@ -37,7 +38,7 @@ pub fn write_bdptvertex(address: usize, value: rec.BDPTVertex) {
     mem.store_i32(address + 132, value.is_infinite)
     mem.store_i32(address + 136, value.regularize)
     mem.store_i32(address + 140, value.triangle)
-    write_texture_diffs(address + 144, value.texture_differentials)
+    write_vertex_texture_diffs(address, value.texture_differentials)
 }
 
 pub fn read_bvhprim_ref(address: usize) -> rec.BVHPrimRef {
@@ -1369,14 +1370,34 @@ pub fn write_surface_interaction(address: usize, value: rec.SurfaceInteraction) 
     write_vec3f(address + 156, value.shading_dpdv)
 }
 
-pub fn read_texture_diffs(address: usize) -> rec.TextureDiffs {
-    return rec.TextureDiffs { uv: read_f32x4(address), dpdx: read_vec3f(address + 16), dpdy: read_vec3f(address + 28) }
+fn read_derivatives(address: usize, ng: rec.Vec3f) -> rec.TextureDiffs {
+    return rec.TextureDiffs { uv: read_f32x4(address), dpdx: read_vec3f(address + 16), dpdy: read_vec3f(address + 28), geometric_normal: ng }
 }
 
-pub fn write_texture_diffs(address: usize, value: rec.TextureDiffs) {
+fn write_derivatives(address: usize, value: rec.TextureDiffs) {
     write_f32x4(address, value.uv)
     write_vec3f(address + 16, value.dpdx)
     write_vec3f(address + 28, value.dpdy)
+}
+
+// BDPT already saves the facet normal in its own field.
+pub fn read_vertex_texture_diffs(vertex: usize) -> rec.TextureDiffs {
+    let ng = read_vec3f(vertex + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
+    return read_derivatives(vertex + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS, ng)
+}
+
+pub fn write_vertex_texture_diffs(vertex: usize, value: rec.TextureDiffs) {
+    write_derivatives(vertex + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS, value)
+}
+
+// SPPM keeps each visible point's texture footprint in a separate array.
+pub fn read_texture_diffs(address: usize) -> rec.TextureDiffs {
+    return read_derivatives(address, read_vec3f(address + 40))
+}
+
+pub fn write_texture_diffs(address: usize, value: rec.TextureDiffs) {
+    write_derivatives(address, value)
+    write_vec3f(address + 40, value.geometric_normal)
 }
 
 pub fn read_transform(address: usize) -> rec.Transform {

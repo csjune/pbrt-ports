@@ -7,7 +7,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -54,11 +54,12 @@
   i32, float,
   i32, i32, i32, i32, i32, i32
 }
+%struct.VertexDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
-  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, i32, i32, i32, i32, %struct.VertexDiffs,
   i32, i32, float
 }
 

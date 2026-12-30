@@ -1841,7 +1841,7 @@ fn test_image_coordinates() {
     c_check(valid)
     if valid {
         let tex: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-        let d0: rec.TextureDiffs = rec.TextureDiffs { uv: rec.zero_f32x4(), dpdx: rec.Vec3f { x: 0.0 as f32, y: 2.0 as f32, z: 3.0 as f32 }, dpdy: rec.zero_vec3f() }
+        let d0: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.zero_f32x4(), dpdx: rec.Vec3f { x: 0.0 as f32, y: 2.0 as f32, z: 3.0 as f32 }, dpdy: rec.zero_vec3f() }
         let d: rec.TextureDiffs = vec.with_texture_diffs_2(d0, rec.Vec3f { x: 1.0 as f32, y: -1.0 as f32, z: -2.0 as f32 })
         let invpi: f32 = 1.0 as f32 / 3.1415927 as f32
         let neg: f32 = -0.5 as f32 * invpi

@@ -1742,10 +1742,11 @@ pub type TextureDiffs {
     pub uv: F32x4
     pub dpdx: Vec3f
     pub dpdy: Vec3f
+    pub geometric_normal: Vec3f
 }
 
 pub fn zero_texture_diffs() -> TextureDiffs {
-    return TextureDiffs { uv: zero_f32x4(), dpdx: zero_vec3f(), dpdy: zero_vec3f() }
+    return TextureDiffs { uv: zero_f32x4(), dpdx: zero_vec3f(), dpdy: zero_vec3f(), geometric_normal: zero_vec3f() }
 }
 
 pub type TextureDiffsFlagResult {

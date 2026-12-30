@@ -1852,7 +1852,7 @@ fn test_image_coordinates() {
     c_check(valid)
     if valid {
         let tex: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-        let d0: rec.TextureDiffs = rec.TextureDiffs { uv: rec.zero_f64x4(), dpdx: rec.Vec3f { x: 0.0, y: 2.0, z: 3.0 }, dpdy: rec.zero_vec3f() }
+        let d0: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.zero_f64x4(), dpdx: rec.Vec3f { x: 0.0, y: 2.0, z: 3.0 }, dpdy: rec.zero_vec3f() }
         let d: rec.TextureDiffs = vec.with_texture_diffs_2(d0, rec.Vec3f { x: 1.0, y: -1.0, z: -2.0 })
         let invpi: f64 = 1.0 / 3.1415927410125732
         let neg: f64 = -0.5 * invpi

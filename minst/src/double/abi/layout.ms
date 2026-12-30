@@ -1559,7 +1559,7 @@ pub const SPPM_CTX_RHO: usize = 416
 pub const SPPM_CTX_VP_DIFFS: usize = 448
 pub const SPPM_CTX_PROJECTION: usize = 456
 pub const SPPM_CTX_SIZE: usize = 576
-pub const TEXTURE_DIFFS_SIZE: usize = 80
+pub const TEXTURE_DIFFS_SIZE: usize = 104
 
 pub const SPPM_DEPOSIT_SIZE: usize = 32
 

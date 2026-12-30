@@ -223,7 +223,7 @@ pub fn apply_bump_map_diff(mats: usize, n_mats: i32, textures: usize, si: usize,
             nm_rgb = nm_native
         } else {
             let nm_fb: rec.Vec3f = linalg_shims.vec3_make(0.5 as f32, 0.5 as f32, 1.0 as f32)
-            let nm_fallback: rec.Vec3f = eval_texture_rgb_full_2(textures, nmap_id, nm_fb, p, face_idx, uv, rec.zero_texture_diffs(), ns)
+            let nm_fallback: rec.Vec3f = eval_texture_rgb_full_2(textures, nmap_id, nm_fb, p, face_idx, uv, rec.zero_texture_diffs(), n)
             nm_rgb = nm_fallback
         }
         let tx: f32 = -1.0 as f32 + (2.0 as f32 * nm_rgb.x)
@@ -265,7 +265,7 @@ pub fn apply_bump_map_diff(mats: usize, n_mats: i32, textures: usize, si: usize,
         if !has_disp {
             return
         }
-        let d0: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, p, ns, uv, footprint, face_idx)
+        let d0: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, p, n, uv, footprint, face_idx)
         let u0: f32 = uv.x
         let v0: f32 = uv.y
         let adudx: f32 = ffi.fabs_f32(uv_diffs.x)
@@ -282,13 +282,13 @@ pub fn apply_bump_map_diff(mats: usize, n_mats: i32, textures: usize, si: usize,
         let uvu: rec.Vec2f = vec.with_vec2f_1(uvu0, v0)
         let du_dp: rec.Vec3f = linalg_shims.vec3_scale(dpdu, du)
         let pu: rec.Vec3f = linalg_shims.vec3_add(p, du_dp)
-        let du_v: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, pu, ns, uvu, footprint, face_idx)
+        let du_v: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, pu, n, uvu, footprint, face_idx)
         let v_sh: f32 = v0 + dv
         let uvv0: rec.Vec2f = rec.Vec2f { x: u0, y: 0.0 }
         let uvv: rec.Vec2f = vec.with_vec2f_1(uvv0, v_sh)
         let dv_dp: rec.Vec3f = linalg_shims.vec3_scale(dpdv, dv)
         let pv: rec.Vec3f = linalg_shims.vec3_add(p, dv_dp)
-        let dv_v: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, pv, ns, uvv, footprint, face_idx)
+        let dv_v: f32 = procedural.proc_tex_eval_float_diff(textures, disp_id, pv, n, uvv, footprint, face_idx)
         let dd_u: f32 = du_v - d0
         let dd_v: f32 = dv_v - d0
         let gu: f32 = dd_u / du

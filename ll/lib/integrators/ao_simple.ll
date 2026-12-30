@@ -3,7 +3,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix3 = type { [9 x float] }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
@@ -131,7 +131,6 @@ declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, f
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
-declare <4 x float> @pbrt_bsdf_f_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -737,12 +736,13 @@ project:
   br i1 %proj_ok, label %surface, label %fallback
 fallback:
   %has_approx = icmp ne ptr %cam_md, null
+  %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %has_approx, label %approximate, label %surface
 approximate:
   %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %scale, ptr %si, float %diff_time)
   br label %surface
 surface:
-  %uvd = phi %struct.TextureDiffs [ %uv_proj, %project ], [ %uv_approx, %approximate ], [ zeroinitializer, %fallback ]
+  %uvd = phi %struct.TextureDiffs [ %uv_proj, %project ], [ %uv_approx, %approximate ], [ %no_filter, %fallback ]
   ; Skip Interface material (or out-of-range mat_id)
   %mok0 = icmp ne ptr %mats, null
   %mok1 = icmp sge i32 %mat_id0, 0
@@ -1324,9 +1324,10 @@ rw_do_bump:
   call void @pbrt_apply_bump_map(ptr %mats, i32 %n_mats, ptr %textures, ptr %si)
   br label %rw_after_bump
 rw_after_bump:
+  %rw_tex = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %force_diffuse, label %replace_bsdf, label %use_bsdf
 replace_bsdf:
-  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, ptr %samp)
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %rw_tex, <4 x float> %lams, ptr %samp)
   br label %use_bsdf
 use_bsdf:
   %active_mats = phi ptr [ %mats, %rw_after_bump ], [ %replacement, %replace_bsdf ]
@@ -1337,7 +1338,7 @@ use_bsdf:
   %si_dp = load %struct.Vec3f, ptr %si_dp_p, align 4
   %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %wp = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u)
-  %f = call <4 x float> @pbrt_bsdf_f_full(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %wp, <4 x float> %lams, i32 0)
+  %f = call <4 x float> @pbrt_bsdf_f_diff(ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %rw_tex, %struct.Vec3f %si_wo, %struct.Vec3f %wp, <4 x float> %lams, i32 0)
   %cos_w = call float @pbrt_abs_dot_normal(%struct.Vec3f %wp, %struct.Vec3f %si_ns)
   %vcos = call <4 x float> @splat4(float %cos_w)
   %fcos = fmul <4 x float> %f, %vcos

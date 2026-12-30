@@ -10,7 +10,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -124,11 +124,12 @@
 ; when forcing a diffuse BSDF.
 ; 21,22:inside/outside medium ids (-1 for vacuum). Equal for non-transitions.
 ; 23:Henyey-Greenstein phase parameter for medium vertices.
+%struct.VertexDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
-  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  i32, i32, i32, i32, i32, i32, %struct.VertexDiffs,
   i32, i32, float
 }
 
@@ -273,6 +274,24 @@ declare void @pbrt_sampler_set_resolution(ptr, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+
+; Field 10 already stores the geometric normal. Keep only the three
+; derivative fields in each vertex, preserving the BDPT and MLT layout.
+define internal %struct.TextureDiffs @vertex_texture_diffs(ptr captures(none) %v) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %np = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 10
+  %ng = load %struct.Vec3f, ptr %np, align 4
+  %ptr = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
+  %saved = load %struct.VertexDiffs, ptr %ptr, align 4
+  %uv = extractvalue %struct.VertexDiffs %saved, 0
+  %dx = extractvalue %struct.VertexDiffs %saved, 1
+  %dy = extractvalue %struct.VertexDiffs %saved, 2
+  %a = insertvalue %struct.TextureDiffs poison, <4 x float> %uv, 0
+  %b = insertvalue %struct.TextureDiffs %a, %struct.Vec3f %dx, 1
+  %c = insertvalue %struct.TextureDiffs %b, %struct.Vec3f %dy, 2
+  %foot = insertvalue %struct.TextureDiffs %c, %struct.Vec3f %ng, 3
+  ret %struct.TextureDiffs %foot
+}
 
 define internal <4 x float> @splat4(float %v) nounwind memory(none) alwaysinline {
 entry:
@@ -1960,8 +1979,7 @@ chk_surf:
   %uv = load %struct.Vec2f, ptr %uv_p, align 4
   %face_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 19
   %face = load i32, ptr %face_p, align 4
-  %footprint_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
-  %footprint = load %struct.TextureDiffs, ptr %footprint_p, align 4
+  %footprint = call %struct.TextureDiffs @vertex_texture_diffs(ptr %v)
   %known = icmp ult i32 %mid, %n_mats
   %present = icmp ne ptr %mats, null
   %valid = and i1 %known, %present
@@ -2088,9 +2106,8 @@ prepare:
   %dpdu = load %struct.Vec3f, ptr %dp_p, align 4
   %uv = load %struct.Vec2f, ptr %uv_p, align 4
   %tri_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 19
-  %uvd_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
   %tri = load i32, ptr %tri_p, align 4
-  %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
+  %uvd = call %struct.TextureDiffs @vertex_texture_diffs(ptr %v)
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 18
   %regularize = load i32, ptr %vertex_reg_p, align 4
   %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mid, ptr %texs, %struct.Vec3f %p, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, <4 x float> %lams, i32 %regularize, ptr %prep)
@@ -2155,9 +2172,8 @@ eval_sf:
   br i1 %mok, label %eval_f_go, label %ret0
 eval_f_go:
   %tri_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 19
-  %uvd_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
   %tri = load i32, ptr %tri_p, align 4
-  %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
+  %uvd = call %struct.TextureDiffs @vertex_texture_diffs(ptr %v)
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 18
   %regularize = load i32, ptr %vertex_reg_p, align 4
   %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
@@ -2484,9 +2500,8 @@ surface_pdf:
   br i1 %mok, label %ds_pdf_go, label %ret0
 ds_pdf_go:
   %tri_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 19
-  %uvd_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 20
   %tri = load i32, ptr %tri_p, align 4
-  %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
+  %uvd = call %struct.TextureDiffs @vertex_texture_diffs(ptr %cur)
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 18
   %regularize = load i32, ptr %vertex_reg_p, align 4
   %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
@@ -3272,7 +3287,13 @@ record_bsdf:
   %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surf ]
   %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surf ]
   %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surf ]
-  store %struct.TextureDiffs %foot, ptr %v18, align 16
+  %saved_uv = extractvalue %struct.TextureDiffs %foot, 0
+  %saved_dx = extractvalue %struct.TextureDiffs %foot, 1
+  %saved_dy = extractvalue %struct.TextureDiffs %foot, 2
+  %saved0 = insertvalue %struct.VertexDiffs poison, <4 x float> %saved_uv, 0
+  %saved1 = insertvalue %struct.VertexDiffs %saved0, %struct.Vec3f %saved_dx, 1
+  %saved = insertvalue %struct.VertexDiffs %saved1, %struct.Vec3f %saved_dy, 2
+  store %struct.VertexDiffs %saved, ptr %v18, align 16
   store i32 0, ptr %v15, align 4
 
   %pf_conv = call float @pbrt_bdpt_vertex_convert_density(ptr %prev, float %pdf_fwd, ptr %v)

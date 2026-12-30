@@ -1092,7 +1092,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                             let uvd_w: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_wf, path_time, cam_md, diff_scale, si)
                             uv_diffs = uvd_w
                         } else {
-                            uv_diffs = rec.zero_texture_diffs()
+                            uv_diffs = film_camera.unfiltered_texture_diffs(si)
                         }
                         let has_bmp: bool = has_bmp0
                         if has_bmp {

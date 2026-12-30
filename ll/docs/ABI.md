@@ -399,12 +399,16 @@ Both walks keep the triangle ID and UV footprint at each surface vertex. The cam
 ; when forcing a diffuse BSDF.
 ; 21,22:inside/outside medium ids (-1 for vacuum). Equal for non-transitions.
 ; 23:Henyey-Greenstein phase parameter for medium vertices.
-; Field 0: dudx, dvdx, dudy, dvdy. Fields 1 and 2: dpdx and dpdy in render space.
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+; The footprint stores (dudx, dvdx, dudy, dvdy), dpdx, dpdy and the
+; geometric normal for DirectionMix. A zero normal means that the
+; caller supplies an explicit normal without a surface interaction.
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+; BDPT and MLT recover the normal from field 10 of the vertex.
+%struct.VertexDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
   i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
-  %struct.Vec3f, %struct.Vec2f, i32, i32, i32, i32, i32, i32, %struct.TextureDiffs,
+  %struct.Vec3f, %struct.Vec2f, i32, i32, i32, i32, i32, i32, %struct.VertexDiffs,
   i32, i32, float
 }
 
@@ -413,6 +417,7 @@ Both walks keep the triangle ID and UV footprint at each surface vertex. The cam
 %struct.MLTSampler = type { %struct.PbrtRNG, float, float, i32, ptr, i32, i32, i64, i32, i64, i32, i32 }
 
 ; SPPM visible-point pixel & spatial hash grid node
+; Textured visible points have a separate array of TextureDiffs entries.
 %struct.SPPMPixel = type {
   float, %struct.Vec3f, %struct.Vec3f, float,
   i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32, <4 x float>,

@@ -14,7 +14,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -1890,12 +1890,13 @@ wf_after_term_sec:
   %time_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
   %diff_time = load float, ptr %time_slot, align 4
   %want_uvd = and i1 %has_tex, %has_wf_diffs
+  %no_filter = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_n, 3
   br i1 %want_uvd, label %wf_calc_uvd, label %wf_after_uvd
 wf_calc_uvd:
   %uvd_w = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %wf_after_uvd
 wf_after_uvd:
-  %uv_diffs = phi %struct.TextureDiffs [ zeroinitializer, %wf_after_term_sec ], [ %uvd_w, %wf_calc_uvd ]
+  %uv_diffs = phi %struct.TextureDiffs [ %no_filter, %wf_after_term_sec ], [ %uvd_w, %wf_calc_uvd ]
   %has_bmp = call i1 @llvm.expect.i1(i1 %has_bmp0, i1 false)
   br i1 %has_bmp, label %do_bump, label %after_bump
 do_bump:

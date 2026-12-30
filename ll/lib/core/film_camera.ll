@@ -5,7 +5,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
-%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -4496,10 +4496,15 @@ scale:
 ; Project the auxiliary rays onto the geometric tangent plane. The returned
 ; UVs drive texture filtering and normal derivatives; p + dp becomes the new
 ; origin at a specular bounce. A parallel ray needs the camera fallback.
+; The last member keeps the geometric normal for DirectionMix. BSDF
+; sampling and the local frame still use the interpolated shading normal.
 define internal %struct.TextureDiffs @texture_diffs(ptr captures(none) %si, %struct.Vec3f %dx, %struct.Vec3f %dy) nounwind memory(argmem: read) {
 entry:
   %uv = call <4 x float> @pbrt_si_uv_diffs_from_dp(ptr %si, %struct.Vec3f %dx, %struct.Vec3f %dy)
-  %a = insertvalue %struct.TextureDiffs poison, <4 x float> %uv, 0
+  %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %base = insertvalue %struct.TextureDiffs poison, %struct.Vec3f %n, 3
+  %a = insertvalue %struct.TextureDiffs %base, <4 x float> %uv, 0
   %b = insertvalue %struct.TextureDiffs %a, %struct.Vec3f %dx, 1
   %c = insertvalue %struct.TextureDiffs %b, %struct.Vec3f %dy, 2
   ret %struct.TextureDiffs %c
@@ -4658,7 +4663,8 @@ compute_uv:
   ret %struct.TextureDiffs %foot
 
 ret0:
-  ret %struct.TextureDiffs zeroinitializer
+  %empty = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, 3
+  ret %struct.TextureDiffs %empty
 }
 
 define dso_local %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si, float %time) nounwind memory(read) {

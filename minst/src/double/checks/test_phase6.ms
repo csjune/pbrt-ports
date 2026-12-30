@@ -606,6 +606,7 @@ fn pattern_value(texs: usize, i: i32) -> f64 {
     let n = rec.Vec3f { x: 0.6, y: 0.0, z: 0.8 }
     let uv = rec.Vec2f { x: 0.4375, y: -0.4375 }
     let d = rec.TextureDiffs {
+        geometric_normal: rec.zero_vec3f(),
         uv: rec.F64x4 { x: 0.015625, y: -0.0078125, z: 0.03125, w: 0.015625 },
         dpdx: rec.Vec3f { x: 0.015625, y: 0.015625, z: -0.0078125 },
         dpdy: rec.Vec3f { x: 0.015625, y: -0.03125, z: 0.015625 }
@@ -850,10 +851,10 @@ fn t_p6_tex() {
     let kt2: bool = p6_near(rck1.z, 1.0, 0.0010000000474974513)
     p6_check(kt1)
     p6_check(kt2)
-    let edge2: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, p3, up, rec.Vec2f { x: 1.0, y: 0.25 }, rec.TextureDiffs { uv: rec.F64x4 { x: 0.25, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }, -1)
+    let edge2: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, p3, up, rec.Vec2f { x: 1.0, y: 0.25 }, rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.F64x4 { x: 0.25, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }, -1)
     p6_check(edge2.x == 0.5)
     mem.store_i32(c_d3, 3)
-    let edge3: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, rec.Vec3f { x: 0.25, y: 0.25, z: -1.0 }, up, uv_b, rec.TextureDiffs { uv: rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.Vec3f { x: 0.0, y: 0.0, z: -0.25 } }, -1)
+    let edge3: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, rec.Vec3f { x: 0.25, y: 0.25, z: -1.0 }, up, uv_b, rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.Vec3f { x: 0.0, y: 0.0, z: -0.25 } }, -1)
     p6_check(edge3.z == 0.5)
     mem.store_i32(c_d3, 2)
     let rscl: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 2, p3, up, uv_a)
@@ -866,7 +867,7 @@ fn t_p6_tex() {
     let kt4b: bool = p6_near(rmix.z, 0.5, 0.0010000000474974513)
     p6_check(kt4a)
     p6_check(kt4b)
-    let wide: rec.TextureDiffs = rec.TextureDiffs { uv: rec.zero_f64x4(), dpdx: rec.Vec3f { x: 16.0, y: 0.0, z: 0.0 }, dpdy: rec.zero_vec3f() }
+    let wide: rec.TextureDiffs = rec.TextureDiffs { geometric_normal: rec.zero_vec3f(), uv: rec.zero_f64x4(), dpdx: rec.Vec3f { x: 16.0, y: 0.0, z: 0.0 }, dpdy: rec.zero_vec3f() }
     let filtered4: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 4, p3, up, rec.zero_vec2f(), wide, -1)
     let filtered_ok4: bool = p6_near(filtered4.x, 0.0, 9.999999974752427e-7)
     p6_check(filtered_ok4)
@@ -907,6 +908,25 @@ fn t_p6_tex() {
     let a_dm_up: f64 = spectrum.spec_avg(f_dm_up)
     let a_dm_sd: f64 = spectrum.spec_avg(f_dm_sd)
     p6_check(a_dm_up > a_dm_sd)
+    // Project two parallel rays onto the same facet. Even at zero width
+    // the facet selects blue, while the BSDF frame still faces up.
+    let dm_si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let dm_ray = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 16)
+    mem.fill(dm_si, 0, layout.SURFACE_INTERACTION_SIZE)
+    mem.fill(dm_ray, 0, layout.PBRT_RAY_DIFF_SIZE)
+    codec.write_vec3f(dm_si + layout.SURFACE_INTERACTION_NORMAL, side)
+    codec.write_vec3f(dm_si + layout.SURFACE_INTERACTION_SHADING_NORMAL, up)
+    codec.write_vec3f(dm_si + layout.SURFACE_INTERACTION_DPDU, up)
+    codec.write_vec3f(dm_si + layout.SURFACE_INTERACTION_DPDV, dp_z)
+    codec.write_vec3f(dm_ray + layout.PBRT_RAY_DIFF_RX_DIRECTION, side)
+    codec.write_vec3f(dm_ray + layout.PBRT_RAY_DIFF_RY_DIRECTION, side)
+    let pair_dm = film_camera.project_ray_diffs(dm_si, dm_ray)
+    p6_check(pair_dm.flag)
+    let facet = pair_dm.value
+    let f_smooth = bxdf.bsdf_f_diff(dm_mat, 0, texs, p3, -1, up, dp_z, uv_a, facet, up, up, lams_r, 0)
+    p6_check(spectrum.spec_avg(f_smooth) == a_dm_sd)
+    let r_smooth = procedural.proc_tex_eval_rgb_diff(texs, 9, p3, up, uv_a, facet, -1)
+    p6_check(r_smooth.z == rdm1.z && r_smooth.x == rdm1.x)
     let pt_ok: i32 = ptex.ptex_open(mem.literal("tests/data/test.ptx"), ptex_2)
     p6_check(pt_ok != 0)
     let t10: usize = texs + 10 as usize * layout.PBRT_TEXTURE_SIZE
@@ -2098,7 +2118,7 @@ fn check_dim_portal() {
     codec.write_f64x4(rgb + 64, bright)
     codec.write_f64x4(rgb + 96, dim)
     let frame = codec.read_portal(fixtures.unit_portal()).frame
-    codec.write_portal(data_value, rec.Portal { resolution: 2, frame: frame, rgb: rgb, summed_area_table: sat })
+    codec.write_portal(data_value, rec.Portal { resolution: 2, frame, rgb, summed_area_table: sat })
     codec.write_vec3f(quad, rec.Vec3f { x: 0.0, y: -1.0, z: 1.0 })
     codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: -1.0, z: 1.0 })
     codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 })

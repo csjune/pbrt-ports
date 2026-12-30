@@ -119,6 +119,7 @@ class Transform {
     PBRT_CPU_GPU
     explicit operator Quaternion() const;
 
+    bool TryDecompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) const;
     void Decompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) const;
 
     PBRT_CPU_GPU
@@ -200,6 +201,8 @@ Transform RotateY(Float theta);
 PBRT_CPU_GPU
 Transform RotateZ(Float theta);
 
+PBRT_CPU_GPU
+pstd::optional<Transform> TryLookAt(Point3f pos, Point3f look, Vector3f up);
 PBRT_CPU_GPU
 Transform LookAt(Point3f pos, Point3f look, Vector3f up);
 
@@ -617,6 +620,9 @@ class AnimatedTransform {
 
   private:
     // AnimatedTransform Private Methods
+    friend class CameraTransform;
+    bool Initialize(const Transform &start, Float t0, const Transform &end, Float t1);
+
     PBRT_CPU_GPU
     static void FindZeros(Float c1, Float c2, Float c3, Float c4, Float c5, Float theta,
                           Interval tInterval, pstd::span<Float> zeros, int *nZeros,
@@ -627,7 +633,7 @@ class AnimatedTransform {
     Vector3f T[2];
     Quaternion R[2];
     SquareMatrix<4> S[2];
-    bool hasRotation;
+    bool hasRotation = false;
     struct DerivativeTerm {
         PBRT_CPU_GPU
         DerivativeTerm() {}

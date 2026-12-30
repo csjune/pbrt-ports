@@ -77,6 +77,46 @@ struct CameraTestFilm {
 
 }  // namespace
 
+TEST(CameraTransform, ValidateEndpoints) {
+    auto valid = [](Transform first, Transform last) {
+        return bool(CameraTransform::TryCreate(first, 0, last, 1));
+    };
+    Transform identity, singular(SquareMatrix<4>::Zero(), SquareMatrix<4>::Zero());
+    EXPECT_FALSE(valid(singular, singular));
+    EXPECT_FALSE(valid(identity, singular));
+    EXPECT_FALSE(valid(singular, identity));
+    SquareMatrix<4> m;
+    m[0][3] = std::numeric_limits<Float>::infinity();
+    EXPECT_FALSE(valid(Transform(m, SquareMatrix<4>()), identity));
+    EXPECT_FALSE(valid(identity, Transform(SquareMatrix<4>(), m)));
+
+    // Invertibility of a projective matrix doesn't guarantee a finite origin.
+    SquareMatrix<4> projection(0, 0, 0, 1,  0, 1, 0, 0,
+                               0, 0, 1, 0,  1, 0, 0, 0);
+    Transform atInfinity(projection);
+    EXPECT_FALSE(valid(atInfinity, atInfinity));
+    // Its linear block can also fail polar decomposition even with finite w.
+    projection[3][3] = 1;
+    Transform noRotation(projection);
+    EXPECT_FALSE(valid(noRotation, identity));
+    EXPECT_FALSE(valid(identity, noRotation));
+
+    Transform reflected = Scale(-1, 1, 1);
+    EXPECT_TRUE(valid(reflected, reflected));
+    Transform largest = Inverse(Scale(std::numeric_limits<Float>::max(), 1, 1));
+    EXPECT_TRUE(valid(largest, largest));
+    EXPECT_TRUE(valid(identity, Translate(Vector3f(1, 2, 3))));
+}
+
+TEST(CameraTransform, DegenerateLookAt) {
+    Point3f eye(0, 0, 0), forward(0, 0, 1);
+    Vector3f up(0, 1, 0);
+    EXPECT_FALSE(TryLookAt(eye, eye, up));
+    EXPECT_FALSE(TryLookAt(eye, forward, Vector3f(0, 0, 0)));
+    EXPECT_FALSE(TryLookAt(eye, forward, Vector3f(0, 0, -1)));
+    EXPECT_TRUE(bool(TryLookAt(eye, forward, up)));
+}
+
 TEST(PerspectiveCamera, OffAxisFilmAndWideLens) {
     CameraTestFilm f;
     for (Float radius : {0.f, 1.f}) {

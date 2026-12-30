@@ -79,7 +79,7 @@ PBRT_CPU_GPU Transform RotateZ(Float theta) {
 }
 // clang-format on
 
-PBRT_CPU_GPU Transform LookAt(Point3f pos, Point3f look, Vector3f up) {
+PBRT_CPU_GPU pstd::optional<Transform> TryLookAt(Point3f pos, Point3f look, Vector3f up) {
     SquareMatrix<4> worldFromCamera;
     // Initialize fourth column of viewing matrix
     worldFromCamera[0][3] = pos.x;
@@ -88,13 +88,13 @@ PBRT_CPU_GPU Transform LookAt(Point3f pos, Point3f look, Vector3f up) {
     worldFromCamera[3][3] = 1;
 
     // Initialize first three columns of viewing matrix
+    if (!(Length(look - pos) > 0 && Length(up) > 0))
+        return {};
     Vector3f dir = Normalize(look - pos);
-    if (Length(Cross(Normalize(up), dir)) == 0)
-        LOG_FATAL("LookAt: \"up\" vector (%f, %f, %f) and viewing direction "
-                  "(%f, %f, %f) "
-                  "passed to LookAt are pointing in the same direction.",
-                  up.x, up.y, up.z, dir.x, dir.y, dir.z);
-    Vector3f right = Normalize(Cross(Normalize(up), dir));
+    Vector3f right = Cross(Normalize(up), dir);
+    if (!(Length(right) > 0))
+        return {};
+    right = Normalize(right);
     Vector3f newUp = Cross(dir, right);
     worldFromCamera[0][0] = right.x;
     worldFromCamera[1][0] = right.y;
@@ -109,8 +109,17 @@ PBRT_CPU_GPU Transform LookAt(Point3f pos, Point3f look, Vector3f up) {
     worldFromCamera[2][2] = dir.z;
     worldFromCamera[3][2] = 0.;
 
-    SquareMatrix<4> cameraFromWorld = InvertOrExit(worldFromCamera);
-    return Transform(cameraFromWorld, worldFromCamera);
+    auto cameraFromWorld = Inverse(worldFromCamera);
+    if (!cameraFromWorld)
+        return {};
+    return Transform(*cameraFromWorld, worldFromCamera);
+}
+
+PBRT_CPU_GPU Transform LookAt(Point3f pos, Point3f look, Vector3f up) {
+    auto t = TryLookAt(pos, look, up);
+    if (!t)
+        LOG_FATAL("LookAt requires a nonzero viewing direction and a nonparallel up vector");
+    return *t;
 }
 
 PBRT_CPU_GPU Transform Orthographic(Float zNear, Float zFar) {
@@ -185,6 +194,11 @@ PBRT_CPU_GPU Transform::operator Quaternion() const {
 }
 
 void Transform::Decompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) const {
+    if (!TryDecompose(T, R, S))
+        LOG_FATAL("Unable to decompose transform");
+}
+
+bool Transform::TryDecompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) const {
     // Extract translation _T_ from transformation matrix
     T->x = m[0][3];
     T->y = m[1][3];
@@ -202,8 +216,10 @@ void Transform::Decompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) c
     *R = M;
     do {
         // Compute next matrix _Rnext_ in series
-        SquareMatrix<4> Rit = InvertOrExit(Transpose(*R));
-        SquareMatrix<4> Rnext = (*R + Rit) / 2;
+        auto Rit = Inverse(Transpose(*R));
+        if (!Rit)
+            return false;
+        SquareMatrix<4> Rnext = (*R + *Rit) / 2;
 
         // Compute norm of difference between _R_ and _Rnext_
         norm = 0;
@@ -219,7 +235,15 @@ void Transform::Decompose(Vector3f *T, SquareMatrix<4> *R, SquareMatrix<4> *S) c
     // XXX TODO FIXME deal with flip...
 
     // Compute scale _S_ using rotation and original matrix
-    *S = InvertOrExit(*R) * M;
+    auto invR = Inverse(*R);
+    if (!invR)
+        return false;
+    *S = *invR * M;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            if (!IsFinite((*R)[i][j]) || !IsFinite((*S)[i][j]))
+                return false;
+    return true;
 }
 
 PBRT_CPU_GPU SurfaceInteraction Transform::operator()(const SurfaceInteraction &si) const {
@@ -364,19 +388,27 @@ std::string Transform::ToString() const {
 
 // AnimatedTransform Method Definitions
 AnimatedTransform::AnimatedTransform(const Transform &startTransform, Float startTime,
-                                     const Transform &endTransform, Float endTime)
-    : startTransform(startTransform),
-      endTransform(endTransform),
-      startTime(startTime),
-      endTime(endTime),
-      actuallyAnimated(startTransform != endTransform) {
+                                     const Transform &endTransform, Float endTime) {
+    if (!Initialize(startTransform, startTime, endTransform, endTime))
+        LOG_FATAL("Unable to decompose animated transform");
+}
+
+bool AnimatedTransform::Initialize(const Transform &start, Float t0, const Transform &end,
+                                   Float t1) {
+    startTransform = start;
+    endTransform = end;
+    startTime = t0;
+    endTime = t1;
+    actuallyAnimated = startTransform != endTransform;
     if (!actuallyAnimated)
-        return;
+        return true;
     // Decompose start and end transformations
     SquareMatrix<4> Rm;
-    startTransform.Decompose(&T[0], &Rm, &S[0]);
+    if (!startTransform.TryDecompose(&T[0], &Rm, &S[0]))
+        return false;
     R[0] = Quaternion(Transform(Rm));
-    endTransform.Decompose(&T[1], &Rm, &S[1]);
+    if (!endTransform.TryDecompose(&T[1], &Rm, &S[1]))
+        return false;
     R[1] = Quaternion(Transform(Rm));
     // Flip _R[1]_ if needed to select shortest path
     if (Dot(R[0], R[1]) < 0)
@@ -950,6 +982,7 @@ AnimatedTransform::AnimatedTransform(const Transform &startTransform, Float star
                  q0x * q0x * (-s022 + s122)) *
                 theta);
     }
+    return true;
 }
 
 PBRT_CPU_GPU Ray AnimatedTransform::operator()(const Ray &r, Float *tMax) const {

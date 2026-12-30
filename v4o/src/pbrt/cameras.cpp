@@ -26,6 +26,47 @@ namespace pbrt {
 
 // CameraTransform Method Definitions
 CameraTransform::CameraTransform(const AnimatedTransform &worldFromCamera) {
+    if (!Initialize(worldFromCamera))
+        LOG_FATAL("Unable to construct camera transform");
+}
+
+static bool FiniteCameraMatrix(const SquareMatrix<4> &m) {
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            if (!IsFinite(m[i][j]))
+                return false;
+    return true;
+}
+
+static bool ValidCameraEndpoint(const Transform &worldFromCamera) {
+    const auto &m = worldFromCamera.GetMatrix();
+    const auto &ctm = worldFromCamera.GetInverseMatrix();
+    if (!FiniteCameraMatrix(m) || !FiniteCameraMatrix(ctm) || m[3][3] == 0)
+        return false;
+    for (int i = 0; i < 3; ++i)
+        if (!IsFinite(m[i][3] / m[3][3]))
+            return false;
+    // Check the original CTM. Inverting its rounded reciprocal can overflow
+    // even when the specified scale and its inverse are both representable.
+    auto inverse = Inverse(ctm);
+    return inverse && FiniteCameraMatrix(*inverse);
+}
+
+pstd::optional<CameraTransform> CameraTransform::TryCreate(const Transform &worldFromCamera0,
+                                                         Float t0,
+                                                         const Transform &worldFromCamera1,
+                                                         Float t1) {
+    if (!ValidCameraEndpoint(worldFromCamera0) || !ValidCameraEndpoint(worldFromCamera1))
+        return {};
+    AnimatedTransform worldFromCamera;
+    CameraTransform camera;
+    if (!worldFromCamera.Initialize(worldFromCamera0, t0, worldFromCamera1, t1) ||
+        !camera.Initialize(worldFromCamera))
+        return {};
+    return camera;
+}
+
+bool CameraTransform::Initialize(const AnimatedTransform &worldFromCamera) {
     switch (Options->renderingSpace) {
     case RenderingCoordinateSystem::Camera: {
         // Compute _worldFromRender_ for camera-space rendering
@@ -53,8 +94,11 @@ CameraTransform::CameraTransform(const AnimatedTransform &worldFromCamera) {
     Transform renderFromWorld = Inverse(worldFromRender);
     Transform rfc[2] = {renderFromWorld * worldFromCamera.startTransform,
                         renderFromWorld * worldFromCamera.endTransform};
-    renderFromCamera = AnimatedTransform(rfc[0], worldFromCamera.startTime, rfc[1],
-                                         worldFromCamera.endTime);
+    for (const Transform &t : rfc)
+        if (!FiniteCameraMatrix(t.GetMatrix()) || !FiniteCameraMatrix(t.GetInverseMatrix()))
+            return false;
+    return renderFromCamera.Initialize(rfc[0], worldFromCamera.startTime, rfc[1],
+                                       worldFromCamera.endTime);
 }
 
 std::string CameraTransform::ToString() const {

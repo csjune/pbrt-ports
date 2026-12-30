@@ -153,17 +153,17 @@ void BasicSceneBuilder::Camera(const std::string &name, ParsedParameterVector pa
 
     VERIFY_OPTIONS("Camera");
 
-    TransformSet cameraFromWorld = graphicsState.ctm;
     TransformSet worldFromCamera = Inverse(graphicsState.ctm);
-    namedCoordinateSystems["camera"] = Inverse(cameraFromWorld);
+    namedCoordinateSystems["camera"] = worldFromCamera;
 
-    CameraTransform cameraTransform(
-        AnimatedTransform(worldFromCamera[0], graphicsState.transformStartTime,
-                          worldFromCamera[1], graphicsState.transformEndTime));
-    renderFromWorld = cameraTransform.RenderFromWorld();
-
-    camera = CameraSceneEntity(name, std::move(dict), loc, cameraTransform,
+    // The last Camera wins. Keep parsing if a later declaration can replace
+    // this one, without passing an invalid transform to the scene builder.
+    auto transform = CameraTransform::TryCreate(worldFromCamera[0], graphicsState.transformStartTime,
+                                                worldFromCamera[1], graphicsState.transformEndTime);
+    camera = CameraSceneEntity(name, std::move(dict), loc, transform.value_or(CameraTransform()),
                                graphicsState.currentOutsideMedium);
+    camera.validTransform = bool(transform);
+    renderFromWorld = camera.cameraTransform.RenderFromWorld();
 }
 
 void BasicSceneBuilder::AttributeBegin(FileLoc loc) {
@@ -622,20 +622,44 @@ void BasicSceneBuilder::ConcatTransform(Float tr[16], FileLoc loc) {
     });
 }
 
+// A zero matrix remains singular under concatenation and in named coordinate
+// systems. Identity or an explicit Transform replaces it like any other CTM.
+static Transform InvalidCameraTransform() {
+    return Transform(SquareMatrix<4>::Zero(), SquareMatrix<4>::Zero());
+}
+
 void BasicSceneBuilder::Rotate(Float angle, Float dx, Float dy, Float dz, FileLoc loc) {
+    if (currentBlock == BlockState::OptionsBlock && !(Length(Vector3f(dx, dy, dz)) > 0)) {
+        graphicsState.ForActiveTransforms([](auto) { return InvalidCameraTransform(); });
+        return;
+    }
     graphicsState.ForActiveTransforms(
         [=](auto t) { return t * pbrt::Rotate(angle, Vector3f(dx, dy, dz)); });
 }
 
 void BasicSceneBuilder::Scale(Float sx, Float sy, Float sz, FileLoc loc) {
+    if (currentBlock == BlockState::OptionsBlock && (sx == 0 || sy == 0 || sz == 0)) {
+        graphicsState.ForActiveTransforms([](auto) { return InvalidCameraTransform(); });
+        return;
+    }
     graphicsState.ForActiveTransforms(
         [=](auto t) { return t * pbrt::Scale(sx, sy, sz); });
 }
 
 void BasicSceneBuilder::LookAt(Float ex, Float ey, Float ez, Float lx, Float ly, Float lz,
                                Float ux, Float uy, Float uz, FileLoc loc) {
-    class Transform lookAt =
-        pbrt::LookAt(Point3f(ex, ey, ez), Point3f(lx, ly, lz), Vector3f(ux, uy, uz));
+    Point3f eye(ex, ey, ez), target(lx, ly, lz);
+    Vector3f up(ux, uy, uz);
+    // Normalizing parallel vectors of different lengths can round them
+    // apart. Test the original directions using a scaled cross product.
+    if (currentBlock == BlockState::OptionsBlock &&
+        LengthSquared(CrossForDirection(up, target - eye)) == 0) {
+        graphicsState.ForActiveTransforms([](auto) { return InvalidCameraTransform(); });
+        return;
+    }
+    auto lookAt = currentBlock == BlockState::OptionsBlock
+                      ? TryLookAt(eye, target, up).value_or(InvalidCameraTransform())
+                      : pbrt::LookAt(eye, target, up);
     graphicsState.ForActiveTransforms([=](auto t) { return t * lookAt; });
 }
 
@@ -796,6 +820,10 @@ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
         ErrorExit(&camera.loc,
                   "The specified camera shutter times imply that the shutter "
                   "does not open.  A black image will result.");
+
+    if (!camera.validTransform)
+        ErrorExit(&camera.loc,
+                  "Camera transform must be finite and invertible with a finite camera origin.");
 
     this->film = Film::Create(film.name, film.parameters, exposureTime,
                               camera.cameraTransform, filt, &film.loc, alloc);

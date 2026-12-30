@@ -29,6 +29,9 @@ class CameraTransform {
     // CameraTransform Public Methods
     CameraTransform() = default;
     explicit CameraTransform(const AnimatedTransform &worldFromCamera);
+    static pstd::optional<CameraTransform> TryCreate(const Transform &worldFromCamera0,
+                                                     Float t0, const Transform &worldFromCamera1,
+                                                     Float t1);
 
     PBRT_CPU_GPU
     Point3f RenderFromCamera(Point3f p, Float time) const {
@@ -92,6 +95,8 @@ class CameraTransform {
     std::string ToString() const;
 
   private:
+    bool Initialize(const AnimatedTransform &worldFromCamera);
+
     // CameraTransform Private Members
     AnimatedTransform renderFromCamera;
     Transform worldFromRender;

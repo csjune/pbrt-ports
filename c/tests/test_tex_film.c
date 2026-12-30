@@ -652,6 +652,18 @@ static void test_filters_and_sampler(void) {
     EXPECT_TRUE(gs.weight == 0.942309797f);
 #endif
 
+    /* Fusing the inverse CDF interpolation moves this sample in both precisions. */
+    gs = pbrt_filter_sample(&filters[2], vec2(PBRT_F(194.5) / 256, PBRT_F(30.5) / 256));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(gs.p.x == PBRT_F(0x1.624407d73730cp-2));
+    EXPECT_TRUE(gs.p.y == -PBRT_F(0x1.266cac5cfd91p-1));
+    EXPECT_TRUE(gs.weight == PBRT_F(0x1.e2766ab6bebbdp-1));
+#else
+    EXPECT_TRUE(gs.p.x == PBRT_F(0x1.6244p-2));
+    EXPECT_TRUE(gs.p.y == -PBRT_F(0x1.266cbp-1));
+    EXPECT_TRUE(gs.weight == PBRT_F(0x1.e2767p-1));
+#endif
+
     /* v4 FilterSampler uses 32 samples per radius unit even for subpixel
      * or wide filters. Check the sign and magnitude of a negative lobe. */
     PbrtFilter wide, narrow;

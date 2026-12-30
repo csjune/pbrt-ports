@@ -7,6 +7,7 @@ pub const path = @import("path.zig");
 pub const wavefront = @import("wavefront.zig");
 pub const bdpt = @import("bdpt.zig");
 pub const sppm = @import("sppm.zig");
+pub const function = @import("function.zig");
 
 pub const RenderStats = common.RenderStats;
 pub const SppmError = sppm.SppmError;
@@ -28,6 +29,7 @@ pub fn kindName(k: sc.IntegratorKind, wf: bool) []const u8 {
         .simplepath => "simplepath",
         .simplevolpath => "simplevolpath",
         .randomwalk => "randomwalk",
+        .function => "function",
     };
 }
 
@@ -48,5 +50,6 @@ pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *Re
         .simplepath => path.integrateSimplePath(scene, opts, out_stats),
         .simplevolpath => path.integrateSimpleVolPath(scene, opts, out_stats),
         .randomwalk => path.integrateRandomWalk(scene, opts, out_stats),
+        .function => {}, // The CLI handles report and preview output separately.
     }
 }

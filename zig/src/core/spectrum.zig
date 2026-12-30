@@ -683,9 +683,9 @@ pub inline fn srgb8ToLinear(v: u8) Float {
     return spec_data.spec_SRGBToLinearLUT[v];
 }
 
-pub inline fn linearToSrgb8(v: Float) u8 {
+pub inline fn encodeSrgb(v: Float) Float {
     if (!(v > 0)) return 0;
-    if (v >= 1) return 255;
+    if (v >= 1) return 1;
     const encoded = if (v <= @as(f32, 0.0031308)) @as(f32, 12.92) * v else blk: {
         const x: f32 = @floatCast(m.cfSqrt(v));
         var p = m.fmaf(x, @as(f32, -0.016202083165206348), @as(f32, 0.7551545191665577));
@@ -700,7 +700,11 @@ pub inline fn linearToSrgb8(v: Float) u8 {
         q = m.fmaf(x, q, @as(f32, 4.178892964897981e-7));
         break :blk (p / q) * v;
     };
-    return @intFromFloat(@round(255.0 * encoded));
+    return encoded;
+}
+
+pub inline fn linearToSrgb8(v: Float) u8 {
+    return @intFromFloat(@round(255.0 * encodeSrgb(v)));
 }
 
 pub inline fn srgbToLinear(v: Float) Float {

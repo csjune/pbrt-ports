@@ -95,6 +95,7 @@ pub const IntegratorKind = enum(u8) {
     simplepath = 7,
     simplevolpath = 8,
     randomwalk = 9,
+    function = 10,
 
     pub fn fromName(name: []const u8) ?IntegratorKind {
         if (std.mem.eql(u8, name, "volpath")) return .volpath;
@@ -107,6 +108,7 @@ pub const IntegratorKind = enum(u8) {
         if (std.mem.eql(u8, name, "simplepath")) return .simplepath;
         if (std.mem.eql(u8, name, "simplevolpath")) return .simplevolpath;
         if (std.mem.eql(u8, name, "randomwalk")) return .randomwalk;
+        if (std.mem.eql(u8, name, "function")) return .function;
         return null;
     }
 
@@ -122,8 +124,18 @@ pub const IntegratorKind = enum(u8) {
             .simplepath => "simplepath",
             .simplevolpath => "simplevolpath",
             .randomwalk => "randomwalk",
+            .function => "function",
         };
     }
+};
+
+pub const FunctionKind = enum {
+    step,
+    diagonal,
+    disk,
+    checkerboard,
+    rotatedcheckerboard,
+    gaussian,
 };
 
 pub const IntegratorConfig = struct {
@@ -148,6 +160,10 @@ pub const IntegratorConfig = struct {
     seed: i32 = 0,
     sample_lights: bool = true,
     sample_bsdf: bool = true,
+    function_kind: FunctionKind = .step,
+    function_skip_bad: bool = true,
+    function_output: []const u8 = &.{},
+    function_image: []const u8 = &.{},
 };
 
 pub const RenderCoordSys = enum(u8) {
@@ -365,6 +381,10 @@ pub const Scene = struct {
             self.has_film = false;
         }
 
+        alloc.free(self.integrator.function_output);
+        alloc.free(self.integrator.function_image);
+        self.integrator.function_output = &.{};
+        self.integrator.function_image = &.{};
         if (self.out_filename.len > 0) {
             alloc.free(self.out_filename);
             self.out_filename = &.{};
@@ -4307,6 +4327,24 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         ic.max_depth = 5;
     }
 
+    if (ic.kind == .function) {
+        const name = ipl.getOneString("function", "step");
+        ic.function_kind = std.meta.stringToEnum(FunctionKind, name) orelse {
+            b.setError(b.integrator_loc, "{s}: function for FunctionIntegrator unknown", .{name});
+            return error.InvalidScene;
+        };
+        if (s.sampler.kind == .sobol) {
+            b.setError(b.integrator_loc, "\"sobol\" sampler should be replaced with \"paddedsobol\" for the \"function\" integrator.", .{});
+            return error.InvalidScene;
+        }
+        ic.function_skip_bad = ipl.getOneBool("skipbad", true);
+        var fallback: [40]u8 = undefined;
+        const path = b.opts.outfile_override orelse "";
+        const default = if (path.len > 0) path else std.fmt.bufPrint(&fallback, "{s}-mse.txt", .{name}) catch unreachable;
+        ic.function_output = try alloc.dupe(u8, ipl.getOneString("filename", default));
+        errdefer alloc.free(ic.function_output);
+        ic.function_image = try alloc.dupe(u8, ipl.getOneString("imagefilename", ""));
+    }
     s.integrator = ic;
 }
 

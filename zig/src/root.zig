@@ -201,4 +201,5 @@ test "submodule tests" {
     std.testing.refAllDecls(integrator.wavefront);
     std.testing.refAllDecls(integrator.bdpt);
     std.testing.refAllDecls(integrator.sppm);
+    std.testing.refAllDecls(integrator.function);
 }

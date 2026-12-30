@@ -423,6 +423,14 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (scene.integrator.kind == .function and !use_wf) {
+        integ.function.run(&scene) catch |err| {
+            writeErrFmt("pbrt: failed to generate {s}: {s}\n", .{ scene.integrator.function_output, @errorName(err) });
+            return 1;
+        };
+        return 0;
+    }
+
     const is_sppm = scene.integrator.kind == .sppm and !use_wf;
     if (is_sppm and scene.film.kind == .spectral) {
         fs.writeStderr("pbrt: SPPM does not support spectral film\n");

@@ -218,6 +218,8 @@ fn sppm_halton_sample(dim: i32, idx: i64, seed: i32) -> f64 {
 fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x4, samp: usize, uvd: rec.TextureDiffs, ray_time: f64) -> rec.F64x4 {
     let p_l_a: usize = mem.stack(8, 8)
     let stmax_a: usize = mem.stack(8, 8)
+    let light_n = mem.stack(layout.VEC3F_SIZE, 8)
+    let light_err = mem.stack(layout.VEC3F_SIZE, 8)
     let meshes_p: usize = sc + layout.PBRT_SCENE_MESHES
     let texs_p: usize = sc + layout.PBRT_SCENE_TEXTURES
     let nm_p: usize = sc + layout.PBRT_SCENE_N_MATERIALS
@@ -244,9 +246,19 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
     if !((mok0 && mok1) && mok2) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
+    let textures = mem.load_usize(texs_p)
+    // Sample on the active side of a one-sided BSDF. Visibility still
+    // starts from the original interaction and offsets both endpoints.
+    let sides = bxdf.bsdf_refl_trans(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, lams)
+    var ctx_p = si_p
+    if sides == 1 || sides == 2 {
+        let direction = if sides == 1 { si_wo } else { linalg_shims.vec3_neg(si_wo) }
+        let error = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
+        ctx_p = ray_interaction.offset_ray_origin(si_p, error, si_n, direction)
+    }
     let u_ls: f64 = film_camera.sampler_get_1d(samp)
     let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
-    let pick: rec.I32F64Result = lights.light_sampler_sample_remapped(lsamp, si_p, ls_n, u_ls, p_l_a)
+    let pick: rec.I32F64Result = lights.light_sampler_sample_remapped(lsamp, ctx_p, ls_n, u_ls, p_l_a)
     let lid: i32 = pick.a
     let p_l: f64 = mem.load_f64(p_l_a)
     let ok0: bool = lid >= 0
@@ -256,7 +268,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
     let meshes: usize = mem.load_usize(meshes_p)
-    let ls: rec.LightLiSample = lights.path_sample_li(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, si_p, si_ns, u_l2, pick.b, lams)
+    let ls: rec.LightLiSample = lights.volpath_sample_li(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, ctx_p, si_ns, u_l2, pick.b, lams, light_n, light_err)
     let ls_L: rec.F64x4 = ls.radiance
     let ls_wi: rec.Vec3f = ls.wi
     let ls_pdf: f64 = ls.pdf
@@ -269,7 +281,6 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
     if !((v_ok && p_ok) && nlblk) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let textures: usize = mem.load_usize(texs_p)
     let f: rec.F64x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, ls_wi, lams, 0)
     let cos_n: f64 = linalg_shims.abs_dot_normal(ls_wi, si_ns)
     let vcos: rec.F64x4 = splat4(cos_n)
@@ -278,7 +289,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
     if fblk != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
+    let sray: rec.Ray = ray_interaction.spawn_ray_to_interaction(si, ls_pl, codec.read_vec3f(light_err), codec.read_vec3f(light_n), stmax_a)
     let stmax: f64 = mem.load_f64(stmax_a)
     let occ: i32 = bvh.bvh_intersect_p_at(bvh_2, sray.origin, sray.direction, stmax, ray_time)
     if occ != 0 {

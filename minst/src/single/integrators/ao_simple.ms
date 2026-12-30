@@ -448,13 +448,11 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
                                 let fcos: rec.F32x4 = vec.fmul_f32x4(f_n, vcos_n)
                                 let fblk: i32 = spectrum.spec_is_black(fcos)
                                 if fblk == 0 {
-                                    let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
-                                    let sro: rec.Vec3f = sray.origin
-                                    let nl: rec.Vec3f = codec.read_vec3f(light_n)
-                                    let el: rec.Vec3f = codec.read_vec3f(light_err)
-                                    let back: rec.Vec3f = linalg_shims.vec3_sub(sro, ls_pl)
-                                    let target: rec.Vec3f = ray_interaction.offset_ray_origin(ls_pl, el, nl, back)
-                                    let srd: rec.Vec3f = linalg_shims.vec3_sub(target, sro)
+                                    let nl = codec.read_vec3f(light_n)
+                                    let el = codec.read_vec3f(light_err)
+                                    let sray = ray_interaction.spawn_ray_to_interaction(si, ls_pl, el, nl, stmax_a)
+                                    let sro = sray.origin
+                                    let srd = sray.direction
                                     let stmax: f32 = mem.load_f32(stmax_a)
                                     let occl: i32 = bvh.bvh_intersect_p_at(bvh_2, sro, srd, stmax, ray0.time)
                                     if occl == 0 {

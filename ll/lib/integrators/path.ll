@@ -112,7 +112,7 @@ declare i32 @pbrt_spec_is_black(<4 x float>) memory(none)
 declare float @pbrt_spec_avg(<4 x float>) memory(none)
 
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f) memory(read)
-declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
+declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
@@ -142,7 +142,7 @@ declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr,
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
-declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
+declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare %struct.Vec3f @pbrt_light_context_normal(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
@@ -220,6 +220,8 @@ entry:
   %prep_bsdf = alloca %struct.PbrtPreparedBSDF, align 16
   %p_l_a = alloca float, align 4
   %stmax_a = alloca float, align 4
+  %light_n = alloca %struct.Vec3f, align 4
+  %light_err = alloca %struct.Vec3f, align 4
   %nee_bpdf_a = alloca float, align 4
 
   %lams_p = getelementptr inbounds %struct.SampledWavelengths, ptr %swl_p, i64 0, i32 0
@@ -606,7 +608,7 @@ nee_li:
   %lid64 = zext nneg i32 %lid to i64
   %lt_n = getelementptr inbounds %struct.PbrtLight, ptr %lights, i64 %lid64
   %u_lt = extractvalue { i32, float } %pick_lid, 1
-  %ls = call %struct.LightLiSample @pbrt_path_sample_li(ptr %lt_n, ptr %meshes, %struct.Vec3f %ctx_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams)
+  %ls = call %struct.LightLiSample @pbrt_volpath_sample_li(ptr %lt_n, ptr %meshes, %struct.Vec3f %ctx_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, ptr %light_n, ptr %light_err)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1
   %ls_pdf = extractvalue %struct.LightLiSample %ls, 2
@@ -647,7 +649,10 @@ nee_f_done:
   br i1 %not_fblk, label %nee_vis, label %after_nee
 
 nee_vis:
-  %sray = call %struct.Ray @pbrt_spawn_ray_to(ptr %si, %struct.Vec3f %ls_pl, ptr %stmax_a)
+  ; A point-only target changes the direction bits used by the alpha hash.
+  %ls_normal = load %struct.Vec3f, ptr %light_n, align 4
+  %ls_err = load %struct.Vec3f, ptr %light_err, align 4
+  %sray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f %ls_pl, %struct.Vec3f %ls_err, %struct.Vec3f %ls_normal, ptr %stmax_a)
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4

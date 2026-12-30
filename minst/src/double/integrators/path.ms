@@ -51,6 +51,8 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
     let prep_bsdf: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
     let p_l_a: usize = mem.stack(8, 8)
     let stmax_a: usize = mem.stack(8, 8)
+    let light_n = mem.stack(layout.VEC3F_SIZE, 8)
+    let light_err = mem.stack(layout.VEC3F_SIZE, 8)
     let nee_bpdf_a: usize = mem.stack(8, 8)
     let lams: rec.F64x4 = codec.read_f64x4(swl_p + layout.SAMPLED_WAVELENGTHS_LAMBDA)
     let lam0: f64 = lams.x
@@ -285,7 +287,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                         let pl_ok: bool = p_l > 0.0
                         if (lid_ok0 && lid_ok1) && pl_ok {
                             let lt_n: usize = lights_2 + lid as u32 as i64 as usize * layout.PBRT_LIGHT_SIZE
-                            let ls: rec.LightLiSample = lights.path_sample_li(lt_n, meshes, ctx_p, si_ns, u_l2, pick_lid.b, lams)
+                            let ls: rec.LightLiSample = lights.volpath_sample_li(lt_n, meshes, ctx_p, si_ns, u_l2, pick_lid.b, lams, light_n, light_err)
                             let ls_L: rec.F64x4 = ls.radiance
                             let ls_wi: rec.Vec3f = ls.wi
                             let ls_pdf: f64 = ls.pdf
@@ -313,7 +315,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                                     let fcos: rec.F64x4 = vec.fmul_f64x4(f_nee, vcos_n)
                                     let fblk: i32 = spectrum.spec_is_black(fcos)
                                     if fblk == 0 {
-                                        let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
+                                        let sray: rec.Ray = ray_interaction.spawn_ray_to_interaction(si, ls_pl, codec.read_vec3f(light_err), codec.read_vec3f(light_n), stmax_a)
                                         let stmax: f64 = mem.load_f64(stmax_a)
                                         let occl: i32 = bvh.bvh_intersect_p_at(bvh_2, sray.origin, sray.direction, stmax, ray0.time)
                                         if occl == 0 {

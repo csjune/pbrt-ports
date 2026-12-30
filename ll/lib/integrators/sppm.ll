@@ -160,20 +160,21 @@ declare i32 @pbrt_spec_is_black(<4 x float>)
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
-declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
+declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare float @pbrt_camera_sample_time(ptr, float)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
+declare i32 @pbrt_bsdf_refl_trans(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_bsdf_f_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare float @pbrt_bsdf_pdf_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare %struct.BSDFSample @pbrt_bsdf_sample_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
-declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
+declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
@@ -674,6 +675,8 @@ define internal <4 x float> @sppm_sample_ld(ptr noalias readonly captures(none) 
 entry:
   %p_l_a = alloca float, align 4
   %stmax_a = alloca float, align 4
+  %light_n = alloca %struct.Vec3f, align 4
+  %light_err = alloca %struct.Vec3f, align 4
   %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
   %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
   %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
@@ -716,9 +719,26 @@ samp_l:
   br i1 %mok, label %samp_l_go, label %ret0
 
 samp_l_go:
+  %textures = load ptr, ptr %texs_p, align 8
+  ; The light sampler uses the active side of the BSDF, while visibility
+  ; offsets both endpoints from the original interaction.
+  %sides = call i32 @pbrt_bsdf_refl_trans(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %si_wo, <4 x float> %lams)
+  %reflect = icmp eq i32 %sides, 1
+  %transmit = icmp eq i32 %sides, 2
+  %single = or i1 %reflect, %transmit
+  br i1 %single, label %offset_context, label %sample_context
+offset_context:
+  %back = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %si_wo)
+  %direction = select i1 %reflect, %struct.Vec3f %si_wo, %struct.Vec3f %back
+  %error_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %error = load %struct.Vec3f, ptr %error_p, align 4
+  %shifted = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %si_p, %struct.Vec3f %error, %struct.Vec3f %si_n, %struct.Vec3f %direction)
+  br label %sample_context
+sample_context:
+  %ctx_p = phi %struct.Vec3f [ %si_p, %samp_l_go ], [ %shifted, %offset_context ]
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %pick = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %lsamp, %struct.Vec3f %si_p, %struct.Vec3f %ls_n, float %u_ls, ptr %p_l_a)
+  %pick = call { i32, float } @pbrt_light_sampler_sample_remapped(ptr %lsamp, %struct.Vec3f %ctx_p, %struct.Vec3f %ls_n, float %u_ls, ptr %p_l_a)
   %lid = extractvalue { i32, float } %pick, 0
   %p_l = load float, ptr %p_l_a, align 4
   %ok0 = icmp sge i32 %lid, 0
@@ -733,7 +753,7 @@ eval_li:
   %l64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %l64
   %u_lt = extractvalue { i32, float } %pick, 1
-  %ls = call %struct.LightLiSample @pbrt_path_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams)
+  %ls = call %struct.LightLiSample @pbrt_volpath_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %ctx_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, ptr %light_n, ptr %light_err)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1
   %ls_pdf = extractvalue %struct.LightLiSample %ls, 2
@@ -749,7 +769,6 @@ eval_li:
   br i1 %good, label %eval_f, label %ret0
 
 eval_f:
-  %textures = load ptr, ptr %texs_p, align 8
   %f = call <4 x float> @pbrt_bsdf_f_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0)
   %cos_n = call float @pbrt_abs_dot_normal(%struct.Vec3f %ls_wi, %struct.Vec3f %si_ns)
   %vcos = call <4 x float> @splat4(float %cos_n)
@@ -759,7 +778,10 @@ eval_f:
   br i1 %nfblk, label %chk_vis, label %ret0
 
 chk_vis:
-  %sray = call %struct.Ray @pbrt_spawn_ray_to(ptr %si, %struct.Vec3f %ls_pl, ptr %stmax_a)
+  ; A point-only target changes the direction bits used by the alpha hash.
+  %ls_normal = load %struct.Vec3f, ptr %light_n, align 4
+  %ls_err = load %struct.Vec3f, ptr %light_err, align 4
+  %sray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f %ls_pl, %struct.Vec3f %ls_err, %struct.Vec3f %ls_normal, ptr %stmax_a)
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4

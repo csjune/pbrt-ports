@@ -2890,6 +2890,16 @@ fn test_light_origin() {
     check_origin_side(si, prep, 2, -0.12500001 as f32)
     codec.write_vec3f(wo, rec.Vec3f { x: 0.0 as f32, y: -1.0 as f32, z: 0.0 as f32 })
     check_origin_side(si, 0, 1, -0.12500001 as f32)
+
+    // Alpha tests hash the exact shadow direction. Both ends of the
+    // segment must leave their position intervals before subtraction.
+    let limit = mem.stack(4, 4)
+    let target = linalg_shims.vec3_make(0.0, 2.0, 0.0)
+    let error = linalg_shims.vec3_make(0.0, 0.25, 0.0)
+    let nl = linalg_shims.vec3_make(0.0, -1.0, 0.0)
+    let ray = ray_interaction.spawn_ray_to_interaction(si, target, error, nl, limit)
+    c_check(ray.origin.y == ffi.lml_next_float_up(0.125))
+    c_check(ray.direction.y == -ffi.lml_next_float_up(-1.625))
     c_end()
 }
 

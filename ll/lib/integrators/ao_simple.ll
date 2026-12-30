@@ -123,6 +123,7 @@ declare float @pbrt_colorspace_illuminant_photometric(ptr) nounwind memory(read)
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
+declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
@@ -847,13 +848,11 @@ nee_f:
   br i1 %nfblk, label %nee_vis, label %after_nee
 
 nee_vis:
-  %sray = call %struct.Ray @pbrt_spawn_ray_to(ptr %si, %struct.Vec3f %ls_pl, ptr %stmax_a)
-  %sro = extractvalue %struct.Ray %sray, 0
   %nl = load %struct.Vec3f, ptr %light_n, align 4
   %el = load %struct.Vec3f, ptr %light_err, align 4
-  %back = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %sro, %struct.Vec3f %ls_pl)
-  %target = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %ls_pl, %struct.Vec3f %el, %struct.Vec3f %nl, %struct.Vec3f %back)
-  %srd = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %target, %struct.Vec3f %sro)
+  %sray = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f %ls_pl, %struct.Vec3f %el, %struct.Vec3f %nl, ptr %stmax_a)
+  %sro = extractvalue %struct.Ray %sray, 0
+  %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4
   %occl = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, float %diff_time)
   %vis = icmp eq i32 %occl, 0

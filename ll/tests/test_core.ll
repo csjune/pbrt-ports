@@ -137,6 +137,7 @@ declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
 declare float @pbrt_spec_avg(<4 x float>)
 
+declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -4694,6 +4695,7 @@ entry:
 
 define internal void @test_light_origin() nounwind {
 entry:
+  %limit = alloca float, align 4
   %si = alloca %struct.SurfaceInteraction, align 16
   %prep = alloca %struct.PbrtPreparedBSDF, align 16
   call void @c_begin(ptr @n_light_side)
@@ -4728,6 +4730,18 @@ entry:
   call void @check_origin_side(ptr %si, ptr %prep, i32 2, float f0xBE000001)
   store %struct.Vec3f {float 0.0, float -1.0, float 0.0}, ptr %wo, align 4
   call void @check_origin_side(ptr %si, ptr null, i32 1, float f0xBE000001)
+
+  ; Both shadow endpoints affect the exact direction used by the alpha hash.
+  %segment = call %struct.Ray @pbrt_spawn_ray_to_interaction(ptr %si, %struct.Vec3f {float 0.0, float 2.0, float 0.0}, %struct.Vec3f {float 0.0, float 0.25, float 0.0}, %struct.Vec3f {float 0.0, float -1.0, float 0.0}, ptr %limit)
+  %origin_y = extractvalue %struct.Ray %segment, 0, 1
+  %dir_y = extractvalue %struct.Ray %segment, 1, 1
+  %shifted = call float @lml_next_float_up(float 0.125)
+  %back = call float @lml_next_float_up(float -1.625)
+  %direction = fneg float %back
+  %same_o = fcmp oeq float %origin_y, %shifted
+  %same_d = fcmp oeq float %dir_y, %direction
+  call void @c_check(i1 %same_o)
+  call void @c_check(i1 %same_d)
   call void @c_end()
   ret void
 }

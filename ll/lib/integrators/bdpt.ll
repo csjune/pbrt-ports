@@ -211,6 +211,10 @@ declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 %struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }
 declare %struct.CameraSample @pbrt_scene_camera_sample(ptr, ptr, ptr)
+declare i1 @pbrt_force_diffuse_enabled(ptr) memory(argmem: read)
+declare <4 x float> @pbrt_bsdf_rho_sample(ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f)
+declare void @pbrt_bsdf_diffuse_spectrum(ptr, <4 x float>)
+declare i32 @pbrt_bsdf_refl_trans(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>)
 declare i1 @pbrt_scene_jitter_disabled(ptr captures(none), i32) memory(argmem: read)
 declare ptr @pbrt_film_sensor_lut(ptr)
 declare <4 x double> @pbrt_film_accum_sample(<4 x double>, ptr captures(none), <4 x float>, %struct.SampledWavelengths, float, float, float) nounwind memory(read)
@@ -1837,7 +1841,7 @@ ordinary:
   ret float %res
 }
 
-define internal i1 @vertex_is_connectible(ptr %sc, ptr %v) nounwind {
+define dso_local i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %v, <4 x float> %lams) nounwind {
 entry:
   %tp = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 0
   %t = load i32, ptr %tp, align 4
@@ -1887,6 +1891,36 @@ chk_surf:
   %face = load i32, ptr %face_p, align 4
   %footprint_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
   %footprint = load %struct.TextureDiffs, ptr %footprint_p, align 4
+  %known = icmp ult i32 %mid, %n_mats
+  %present = icmp ne ptr %mats, null
+  %valid = and i1 %known, %present
+  br i1 %valid, label %override, label %ret_f
+override:
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  br i1 %force, label %cached, label %classify
+cached:
+  %rho = extractvalue %struct.TextureDiffs %footprint, 0
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %rho)
+  %scatter = icmp eq i32 %black, 0
+  ret i1 %scatter
+classify:
+  ; A black diffuse BSDF has no scattering flags. It must not advance the
+  ; sampler by attempting an impossible connection.
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %mid
+  %kind = load i32, ptr %mat, align 4
+  switch i32 %kind, label %delta [
+    i32 0, label %diffuse
+    i32 3, label %diffuse
+  ]
+diffuse:
+  %wo_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 9
+  %dp_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 12
+  %wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %dp = load %struct.Vec3f, ptr %dp_p, align 4
+  %lobes = call i32 @pbrt_bsdf_refl_trans(ptr %mats, i32 %mid, ptr %tex, %struct.Vec3f %pos, i32 %face, %struct.Vec3f %ns, %struct.Vec3f %dp, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %wo, <4 x float> %lams)
+  %active = icmp ne i32 %lobes, 0
+  ret i1 %active
+delta:
   %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mid, i32 %regularize, ptr %tex, %struct.Vec3f %pos, i32 %face, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
   %not_d = icmp eq i32 %is_d, 0
   ret i1 %not_d
@@ -1963,7 +1997,9 @@ material:
 classify:
   %idx = zext i32 %mid to i64
   %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
-  %kind = load i32, ptr %mat, align 4
+  %raw_kind = load i32, ptr %mat, align 4
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  %kind = select i1 %force, i32 0, i32 %raw_kind
   ; Only dielectric and diffuse transmission need evaluated lobe data.
   switch i32 %kind, label %origin [
     i32 2, label %prepare
@@ -1999,6 +2035,7 @@ unchanged:
 
 define internal <4 x float> @vertex_f(ptr %sc, ptr %v, ptr %next, <4 x float> %lams, i32 %mode) nounwind {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
   %vp_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 7
   %np_p = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 7
   %vp = load %struct.Vec3f, ptr %vp_p, align 4
@@ -2043,7 +2080,16 @@ eval_f_go:
   %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 18
   %regularize = load i32, ptr %vertex_reg_p, align 4
-  %f = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 %mid, ptr %texs, %struct.Vec3f %vp, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 %mode, i32 %regularize, ptr null)
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  br i1 %force, label %cached, label %evaluate
+cached:
+  %rho = extractvalue %struct.TextureDiffs %uvd, 0
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %replacement, <4 x float> %rho)
+  br label %evaluate
+evaluate:
+  %active_mats = phi ptr [ %replacement, %cached ], [ %mats, %eval_f_go ]
+  %active_id = phi i32 [ 0, %cached ], [ %mid, %eval_f_go ]
+  %f = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %active_mats, i32 %active_id, ptr %texs, %struct.Vec3f %vp, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 %mode, i32 %regularize, ptr null)
   ret <4 x float> %f
 ret0:
   ret <4 x float> zeroinitializer
@@ -2276,6 +2322,7 @@ eval_fin:
 
 define internal float @vertex_pdf(ptr %sc, ptr %cur, ptr %prev, ptr %next, <4 x float> %lams) nounwind {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
   %cam_pp = alloca float, align 4
   %cam_pd = alloca float, align 4
   %tp = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 0
@@ -2348,7 +2395,16 @@ ds_pdf_go:
   %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 18
   %regularize = load i32, ptr %vertex_reg_p, align 4
-  %bpdf = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mid, ptr %texs, %struct.Vec3f %cp, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wp, %struct.Vec3f %wn, <4 x float> %lams, i32 %regularize)
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  br i1 %force, label %cached, label %evaluate
+cached:
+  %rho = extractvalue %struct.TextureDiffs %uvd, 0
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %replacement, <4 x float> %rho)
+  br label %evaluate
+evaluate:
+  %active_mats = phi ptr [ %replacement, %cached ], [ %mats, %ds_pdf_go ]
+  %active_id = phi i32 [ 0, %cached ], [ %mid, %ds_pdf_go ]
+  %bpdf = call float @pbrt_bsdf_pdf_diff_reg(ptr %active_mats, i32 %active_id, ptr %texs, %struct.Vec3f %cp, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wp, %struct.Vec3f %wn, <4 x float> %lams, i32 %regularize)
   %rs = call float @pbrt_bdpt_vertex_convert_density(ptr %cur, float %bpdf, ptr %next)
   ret float %rs
 }
@@ -2561,6 +2617,7 @@ ret0:
 ; Alwaysinline core specialized for direct @pbrt_sampler_get_1d/2d (BDPT) and generic callbacks (MLT).
 define internal i32 @bdpt_random_walk_core(ptr noalias readonly captures(none) %sc, <4 x float> %lams, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr noalias captures(none) %samp_ctx, ptr %fn_1d, ptr %fn_2d, <4 x float> %beta0, float %pdf0, i32 %max_verts, i32 %mode, ptr noalias captures(none) %path, ptr readonly captures(none) %cam_md, float %diff_scale, ptr captures(none) %ray_diff) nounwind alwaysinline {
 entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
   %si = alloca %struct.SurfaceInteraction, align 16
   %projected_ray = alloca %struct.PbrtRayDiff, align 4
   %need_more = icmp sgt i32 %max_verts, 1
@@ -2568,6 +2625,7 @@ entry:
 ret1:
   ret i32 1
 setup:
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %time_p = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 2
   %time = load float, ptr %time_p, align 4
   %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
@@ -2782,7 +2840,24 @@ record_surf:
   %v18 = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 20
   store i32 %regularize, ptr %v16, align 4
   store i32 %si_tri, ptr %v17, align 4
-  store %struct.TextureDiffs %uvd, ptr %v18, align 16
+  %known = icmp ult i32 %mat_id, %n_mats
+  %valid = and i1 %known, %m_ok
+  %override = and i1 %force, %valid
+  br i1 %override, label %force_matte, label %record_bsdf
+force_matte:
+  ; Sample once even at a terminal vertex. Connection and MIS replays
+  ; use the cached, texture-independent spectrum in the four UV lanes.
+  %rho_uc = call float %fn_1d(ptr %samp_ctx)
+  %rho_u = call %struct.Vec2f %fn_2d(ptr %samp_ctx)
+  %rho = call <4 x float> @pbrt_bsdf_rho_sample(ptr %mats, i32 %mat_id, ptr %texs, ptr %si, %struct.TextureDiffs %uvd, <4 x float> %lams, float %rho_uc, %struct.Vec2f %rho_u)
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %replacement, <4 x float> %rho)
+  %cached = insertvalue %struct.TextureDiffs zeroinitializer, <4 x float> %rho, 0
+  br label %record_bsdf
+record_bsdf:
+  %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surf ]
+  %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surf ]
+  %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surf ]
+  store %struct.TextureDiffs %foot, ptr %v18, align 16
   store i32 0, ptr %v15, align 4
 
   %pf_conv = call float @pbrt_bdpt_vertex_convert_density(ptr %prev, float %pdf_fwd, ptr %v)
@@ -2790,14 +2865,14 @@ record_surf:
 
   %idx_next = add i32 %idx, 1
   %reached = icmp sge i32 %idx_next, %max_verts
-  %m_ok_not = xor i1 %m_ok, true
+  %m_ok_not = xor i1 %valid, true
   %stop_s = or i1 %reached, %m_ok_not
   br i1 %stop_s, label %done_inc, label %sample_bsdf
 
 sample_bsdf:
   %uc = call float %fn_1d(ptr %samp_ctx)
   %u2 = call %struct.Vec2f %fn_2d(ptr %samp_ctx)
-  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 %mat_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u2, <4 x float> %lams, i32 %mode, i32 %regularize)
+  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %active_mats, i32 %active_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u2, <4 x float> %lams, i32 %mode, i32 %regularize)
   %bs_f = extractvalue %struct.BSDFSample %bs, 0
   %bs_wi = extractvalue %struct.BSDFSample %bs, 1
   %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
@@ -2831,11 +2906,11 @@ non_delta:
   %is_prop = icmp ne i32 %prop_b, 0
   br i1 %is_prop, label %recomp_pf, label %after_pf
 recomp_pf:
-  %pf_p = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams, i32 %regularize)
+  %pf_p = call float @pbrt_bsdf_pdf_diff_reg(ptr %active_mats, i32 %active_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams, i32 %regularize)
   br label %after_pf
 after_pf:
   %pf_raw = phi float [ %bs_pdf, %non_delta ], [ %pf_p, %recomp_pf ]
-  %pr_raw = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %bs_wi, %struct.Vec3f %si_wo, <4 x float> %lams, i32 %regularize)
+  %pr_raw = call float @pbrt_bsdf_pdf_diff_reg(ptr %active_mats, i32 %active_id, ptr %texs, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %bs_wi, %struct.Vec3f %si_wo, <4 x float> %lams, i32 %regularize)
   br label %next_b
 
 mark_delta:
@@ -3480,7 +3555,7 @@ case_t1:
   %sm1_1 = sub i32 %s, 1
   %sm1_164 = sext i32 %sm1_1 to i64
   %qs_1 = getelementptr %struct.BDPTVertex, ptr %light_verts, i64 %sm1_164
-  %qs1_c = call i1 @vertex_is_connectible(ptr %sc, ptr %qs_1)
+  %qs1_c = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %qs_1, <4 x float> %lams)
   br i1 %qs1_c, label %t1_samp, label %ret_zero
 t1_samp:
   %u_c1 = call %struct.Vec2f %fn_2d(ptr %samp_ctx)
@@ -3584,7 +3659,7 @@ case_s1:
   %tm1_s = sub i32 %t, 1
   %tm1_s64 = sext i32 %tm1_s to i64
   %pt_1 = getelementptr %struct.BDPTVertex, ptr %cam_verts, i64 %tm1_s64
-  %pt1_c = call i1 @vertex_is_connectible(ptr %sc, ptr %pt_1)
+  %pt1_c = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %pt_1, <4 x float> %lams)
   br i1 %pt1_c, label %s1_pick, label %ret_zero
 s1_pick:
   ; The connection stream similarly consumes only 1D + 2D for SampleLi.
@@ -3700,8 +3775,8 @@ case_general:
   %tm1_g64 = sext i32 %tm1_g to i64
   %qs_g = getelementptr %struct.BDPTVertex, ptr %light_verts, i64 %sm1_g64
   %pt_g = getelementptr %struct.BDPTVertex, ptr %cam_verts, i64 %tm1_g64
-  %qsg_c = call i1 @vertex_is_connectible(ptr %sc, ptr %qs_g)
-  %ptg_c = call i1 @vertex_is_connectible(ptr %sc, ptr %pt_g)
+  %qsg_c = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %qs_g, <4 x float> %lams)
+  %ptg_c = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %sc, ptr %pt_g, <4 x float> %lams)
   %both_c = and i1 %qsg_c, %ptg_c
   br i1 %both_c, label %gen_eval, label %ret_zero
 gen_eval:

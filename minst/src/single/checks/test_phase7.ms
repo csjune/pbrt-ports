@@ -14,6 +14,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
+use render.gbuffer
 use render.film_aux
 use render.realistic_cam
 use render.film_camera
@@ -338,6 +339,15 @@ fn test_p7_unit() {
     codec.write_vec3f(vertex + layout.BDPT_VERTEX_WO, rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32 })
     codec.write_vec3f(vertex + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32 })
     mem.store_i32(vertex, 2)
+    // A terminal force-diffuse vertex uses cached rho for connectibility.
+    let vflags = scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK
+    let vrho = vertex + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS
+    mem.store_i32(vflags, 8)
+    p7_chk(!bdpt.vertex_is_connectible(scene_2, vertex, rec.zero_f32x4()))
+    codec.write_f32x4(vrho, rec.F32x4 { x: 0.0, y: 0.5, z: 0.0, w: 0.0 })
+    p7_chk(bdpt.vertex_is_connectible(scene_2, vertex, rec.zero_f32x4()))
+    mem.store_i32(vflags, 0)
+    codec.write_f32x4(vrho, rec.zero_f32x4())
     let vctx: rec.Vec3f = bdpt.bdpt_light_origin(scene_2, vertex, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
     let vshift: bool = vctx.z > 0.125 as f32
     mem.store_i32(vertex, 0)
@@ -540,6 +550,34 @@ fn check_reverse(cam: usize, film: usize, ref: rec.Vec3f, position: f32, directi
     }
 }
 
+fn test_p7_gbuffer() {
+    p7_begin(mem.literal("phase7/gbuffer_inverse_cancellation"))
+    let camera = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let visible = mem.stack(layout.VISIBLE_SIZE, 32)
+    mem.fill(camera, 0, layout.PBRT_CAMERA_SIZE)
+    mem.fill(film, 0, layout.PBRT_FILM_SIZE)
+    mem.fill(si, 0, layout.SURFACE_INTERACTION_SIZE)
+    let xf = camera + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
+    linalg_shims.xform_identity(xf)
+    // #324 Inverse application groups z with translation, losing the
+    // unit offset before cancellation. Forward application would yield 1.
+    let row = layout.SQUARE_MATRIX4_SIZE / 4
+    codec.write_f32x4(xf + row, rec.F32x4 { x: 0.0, y: 1.0, z: -1.0, w: -1.0 })
+    codec.write_f32x4(xf + layout.TRANSFORM_INVERSE + row, rec.F32x4 { x: 0.0, y: 1.0, z: 1.0, w: 1.0 })
+    let far: f32 = 9007199254740992.0
+    codec.write_vec3f(si, rec.Vec3f { x: 0.0, y: -far, z: far })
+    gbuffer.visible_capture(visible, film, camera, 0.0, si, 0, false, 0, -1, 0, rec.zero_texture_diffs(), rec.zero_f32x4())
+    p7_chk(codec.read_vec3f(visible + layout.VISIBLE_GEOMETRY).y == 0.0)
+    mem.store_i32(film + layout.PBRT_FILM_FLAGS, 512)
+    codec.write_vec3f(camera + layout.PBRT_CAMERA_RENDER_ORIGIN, rec.Vec3f { x: 0.0, y: 1.0, z: 0.0 })
+    codec.write_vec3f(si, rec.Vec3f { x: 0.0, y: 2.0, z: 3.0 })
+    gbuffer.visible_capture(visible, film, camera, 0.0, si, 0, false, 0, -1, 0, rec.zero_texture_diffs(), rec.zero_f32x4())
+    p7_chk(codec.read_vec3f(visible + layout.VISIBLE_GEOMETRY).y == 3.0)
+    p7_end()
+}
+
 fn test_p7_strategies() {
     p7_begin(mem.literal("phase7/strategy_film_and_density"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -549,6 +587,7 @@ fn test_p7_strategies() {
     mem.fill(camera, 0, layout.BDPT_VERTEX_SIZE)
     mem.fill(hit, 0, layout.BDPT_VERTEX_SIZE)
     mem.store_f32(camera + layout.BDPT_VERTEX_ORTHO_AREA, 12.0)
+    p7_chk(codec.read_bdptvertex(camera).ortho_area == 12.0)
     mem.store_i32(hit + layout.BDPT_VERTEX_ON_SURFACE, 1)
     codec.write_vec3f(hit + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, linalg_shims.vec3_make(0.0, 0.0, -1.0))
     codec.write_vec3f(hit + layout.BDPT_VERTEX_POSITION, linalg_shims.vec3_make(0.0, 0.0, 2.0))
@@ -1497,6 +1536,7 @@ pub fn test_phase7_all() {
     test_p7_budget()
     test_p7_hero()
     test_p7_unit()
+    test_p7_gbuffer()
     test_p7_strategies()
     test_p7_masked()
     test_p7_reverse()

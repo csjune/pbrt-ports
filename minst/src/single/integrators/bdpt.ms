@@ -1047,7 +1047,7 @@ pub fn vertex_convert_density(cur: usize, pdf: f32, next: usize) -> f32 {
     return projected * inv_d2
 }
 
-fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F32x4) -> bool {
+pub fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F32x4) -> bool {
     let t: i32 = mem.load_i32(v + layout.BDPT_VERTEX_KIND)
     match t {
         0 => {

@@ -32,6 +32,7 @@ pub type BDPTVertex {
     pub kind: i32
     pub delta: i32
     pub time: f64
+    pub ortho_area: f64
     pub beta: F64x4
     pub pdf_forward: f64
     pub pdf_reverse: f64
@@ -52,7 +53,7 @@ pub type BDPTVertex {
 }
 
 pub fn zero_bdptvertex() -> BDPTVertex {
-    return BDPTVertex { kind: 0, delta: 0, time: 0.0, beta: zero_f64x4(), pdf_forward: 0.0, pdf_reverse: 0.0, position: zero_vec3f(), position_error: zero_vec3f(), wo: zero_vec3f(), geometric_normal: zero_vec3f(), shading_normal: zero_vec3f(), dpdu: zero_vec3f(), uv: zero_vec2f(), material_id: 0, light_id: 0, on_surface: 0, is_infinite: 0, regularize: 0, triangle: 0, texture_differentials: zero_texture_diffs() }
+    return BDPTVertex { kind: 0, delta: 0, time: 0.0, ortho_area: 0.0, beta: zero_f64x4(), pdf_forward: 0.0, pdf_reverse: 0.0, position: zero_vec3f(), position_error: zero_vec3f(), wo: zero_vec3f(), geometric_normal: zero_vec3f(), shading_normal: zero_vec3f(), dpdu: zero_vec3f(), uv: zero_vec2f(), material_id: 0, light_id: 0, on_surface: 0, is_infinite: 0, regularize: 0, triangle: 0, texture_differentials: zero_texture_diffs() }
 }
 
 pub type BSDFSample {

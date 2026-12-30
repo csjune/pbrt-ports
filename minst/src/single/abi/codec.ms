@@ -13,13 +13,14 @@ pub fn write_addr_array3(address: usize, value: rec.AddrArray3) {
 }
 
 pub fn read_bdptvertex(address: usize) -> rec.BDPTVertex {
-    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), time: mem.load_f32(address + 8), beta: read_f32x4(address + 16), pdf_forward: mem.load_f32(address + 32), pdf_reverse: mem.load_f32(address + 36), position: read_vec3f(address + 40), position_error: read_vec3f(address + 52), wo: read_vec3f(address + 64), geometric_normal: read_vec3f(address + 76), shading_normal: read_vec3f(address + 88), dpdu: read_vec3f(address + 100), uv: read_vec2f(address + 112), material_id: mem.load_i32(address + 120), light_id: mem.load_i32(address + 124), on_surface: mem.load_i32(address + 128), is_infinite: mem.load_i32(address + 132), regularize: mem.load_i32(address + 136), triangle: mem.load_i32(address + 140), texture_differentials: read_texture_diffs(address + 144) }
+    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), time: mem.load_f32(address + 8), ortho_area: mem.load_f32(address + 12), beta: read_f32x4(address + 16), pdf_forward: mem.load_f32(address + 32), pdf_reverse: mem.load_f32(address + 36), position: read_vec3f(address + 40), position_error: read_vec3f(address + 52), wo: read_vec3f(address + 64), geometric_normal: read_vec3f(address + 76), shading_normal: read_vec3f(address + 88), dpdu: read_vec3f(address + 100), uv: read_vec2f(address + 112), material_id: mem.load_i32(address + 120), light_id: mem.load_i32(address + 124), on_surface: mem.load_i32(address + 128), is_infinite: mem.load_i32(address + 132), regularize: mem.load_i32(address + 136), triangle: mem.load_i32(address + 140), texture_differentials: read_texture_diffs(address + 144) }
 }
 
 pub fn write_bdptvertex(address: usize, value: rec.BDPTVertex) {
     mem.store_i32(address, value.kind)
     mem.store_i32(address + 4, value.delta)
     mem.store_f32(address + 8, value.time)
+    mem.store_f32(address + 12, value.ortho_area)
     write_f32x4(address + 16, value.beta)
     mem.store_f32(address + 32, value.pdf_forward)
     mem.store_f32(address + 36, value.pdf_reverse)

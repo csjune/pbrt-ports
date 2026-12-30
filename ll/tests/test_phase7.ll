@@ -10,6 +10,7 @@
   i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
 }
 
+declare i1 @pbrt_bdpt_vertex_is_connectible(ptr, ptr, <4 x float>)
 declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
@@ -694,6 +695,18 @@ entry:
   store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vwo, align 4
   store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vng, align 4
   store i32 2, ptr %vertex, align 4
+  ; A terminal force-diffuse vertex uses cached rho for connectibility.
+  %vflags = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
+  %vrho = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 20, i32 0
+  store i32 8, ptr %vflags, align 4
+  %vblack = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %scene, ptr %vertex, <4 x float> zeroinitializer)
+  %vblocked = xor i1 %vblack, true
+  call void @p7_chk(i1 %vblocked)
+  store <4 x float> <float 0.0, float 0.5, float 0.0, float 0.0>, ptr %vrho, align 16
+  %vscatter = call i1 @pbrt_bdpt_vertex_is_connectible(ptr %scene, ptr %vertex, <4 x float> zeroinitializer)
+  call void @p7_chk(i1 %vscatter)
+  store i32 0, ptr %vflags, align 4
+  store <4 x float> zeroinitializer, ptr %vrho, align 16
   %vctx = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %scene, ptr %vertex, <4 x float> zeroinitializer)
   %vcz = extractvalue %struct.Vec3f %vctx, 2
   %vshift = fcmp ogt float %vcz, 0.125
@@ -972,6 +985,55 @@ raster:
   call void @p7_chk(i1 %ok_ry)
   br label %done
 done:
+  ret void
+}
+
+%struct.Visible = type { i32, [13 x float], <4 x float> }
+%struct.SurfaceInteraction = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, ; shading dndu, dndv
+  %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
+}
+
+@n_p7_gbuffer = private unnamed_addr constant [36 x i8] c"phase7/gbuffer_inverse_cancellation\00"
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>)
+
+define internal void @test_p7_gbuffer() nounwind {
+entry:
+  %cam = alloca %struct.PbrtCamera, align 32
+  %film = alloca %struct.PbrtFilm, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %visible = alloca %struct.Visible, align 32
+  call void @p7_begin(ptr @n_p7_gbuffer)
+  store %struct.PbrtCamera zeroinitializer, ptr %cam, align 32
+  store %struct.PbrtFilm zeroinitializer, ptr %film, align 32
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 32
+  %xf = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  ; #324 Inverse application groups z with translation, losing the
+  ; unit offset before cancellation. Forward application would yield 1.
+  %forward = getelementptr %struct.Transform, ptr %xf, i64 0, i32 0, i32 0, i32 1
+  %inverse = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1, i32 0, i32 1
+  store <4 x float> <float 0.0, float 1.0, float -1.0, float -1.0>, ptr %forward, align 16
+  store <4 x float> <float 0.0, float 1.0, float 1.0, float 1.0>, ptr %inverse, align 16
+  store %struct.Vec3f { float 0.0, float -9007199254740992.0, float 9007199254740992.0 }, ptr %si, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer)
+  %y_p = getelementptr %struct.Visible, ptr %visible, i64 0, i32 1, i32 1
+  %y = load float, ptr %y_p, align 4
+  %inverse_ok = fcmp oeq float %y, 0.0
+  call void @p7_chk(i1 %inverse_ok)
+  %flags = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  store i32 512, ptr %flags, align 4
+  %origin = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 15
+  store %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %origin, align 4
+  store %struct.Vec3f { float 0.0, float 2.0, float 3.0 }, ptr %si, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer)
+  %world_y = load float, ptr %y_p, align 4
+  %world_ok = fcmp oeq float %world_y, 3.0
+  call void @p7_chk(i1 %world_ok)
+  call void @p7_end()
   ret void
 }
 
@@ -2439,6 +2501,7 @@ entry:
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_unit()
+  call void @test_p7_gbuffer()
   call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_reverse()

@@ -107,14 +107,15 @@ TEST(BVHAggregate, PackedCurveReference) {
             EXPECT_EQ(hit->intr.uv, generic->intr.uv);
             EXPECT_EQ(hit->intr.dpdu, generic->intr.dpdu);
             EXPECT_EQ(hit->intr.dpdv, generic->intr.dpdv);
-            EXPECT_FALSE(bvh.IntersectP(ray, hit->tHit - 0.00001f));
-            EXPECT_TRUE(bvh.IntersectP(ray, hit->tHit + 0.00001f));
+            EXPECT_FALSE(bvh.IntersectP(ray, NextFloatDown(hit->tHit)));
+            EXPECT_TRUE(bvh.IntersectP(ray, hit->tHit));
+            EXPECT_TRUE(bool(bvh.Intersect(ray, hit->tHit)));
             if (i == 0) {
 #ifdef PBRT_FLOAT_AS_DOUBLE
-                EXPECT_EQ(hit->tHit, 0x1.56c1a2881f44ap+0);
+                EXPECT_EQ(hit->tHit, 0x1.56c1a2881f44dp+0);
                 EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea3ed7dbcap+1);
 #else
-                EXPECT_EQ(hit->tHit, 0x1.56c1ap+0f);
+                EXPECT_EQ(hit->tHit, 0x1.56c1a6p+0f);
                 EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea4p+1f);
 #endif
             }
@@ -180,6 +181,29 @@ TEST(BVHAggregate, InstanceParentParameter) {
     EXPECT_EQ(1, hit->tHit);
     EXPECT_TRUE(nested.IntersectP(shortRay, hit->tHit));
     EXPECT_FALSE(nested.IntersectP(shortRay, NextFloatDown(hit->tHit)));
+}
+
+TEST(Curve, ScaledRayEndpoint) {
+    Transform id;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float large = 0x1p560;
+#else
+    constexpr Float large = 0x1p80f;
+#endif
+    for (Float y : {Float(1), Float(1.015625), Float(1.21875)}) {
+        Point3f cp[] = {{-3, y, 0}, {-1, y, 0}, {1, y, 0}, {3, y, 0}};
+        CurveCommon common({cp, 4}, .25f, .25f, CurveType::Flat, {}, &id, &id, false);
+        Curve curve(&common, 0, 1);
+        for (Float d : {1.0625f * large, 2.3125f * large, 1 / (1.625f * large)}) {
+            Ray ray({0, 0, 0}, {0, d, 0});
+            auto hit = curve.Intersect(ray, Infinity);
+            ASSERT_TRUE(bool(hit));
+            EXPECT_EQ(y / d, hit->tHit);
+            EXPECT_TRUE(curve.IntersectP(ray, hit->tHit));
+            EXPECT_TRUE(bool(curve.Intersect(ray, hit->tHit)));
+            EXPECT_FALSE(curve.IntersectP(ray, NextFloatDown(hit->tHit)));
+        }
+    }
 }
 
 TEST(Curve, ParentRayParameter) {

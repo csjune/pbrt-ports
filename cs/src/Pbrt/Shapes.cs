@@ -2118,6 +2118,12 @@ public sealed class Curve : Shape
         return IntersectSegment(in parent, uMin, uMax, in r, tMax, ref hasHit, ref si, wantSi);
     }
 
+    // Use the reported parameter directly: multiplying the limit back by
+    // either length can round down and exclude an endpoint.
+    private static bool CurveOverlapsRay(in Bounds3f b, Float length, Float scale, Float tMax) =>
+        b.pMin.x <= 0 && b.pMax.x >= 0 && b.pMin.y <= 0 && b.pMax.y >= 0 &&
+        b.pMax.z >= 0 && b.pMin.z / length / scale <= tMax;
+
     internal static bool IntersectSegment(in Segment common, Float uMin, Float uMax, in Ray r, Float tMax,
                                           ref bool hasHit, ref ShapeIntersection si, bool wantSi)
     {
@@ -2134,7 +2140,6 @@ public sealed class Curve : Shape
             if (scale == 0)
                 return false;
             ray.d /= scale;
-            tMax *= scale;
         }
 
         // Get object-space control points for curve segment, _cpObj_
@@ -2163,8 +2168,7 @@ public sealed class Curve : Shape
                                    Lerp(uMax, common.width0, common.width1));
         Bounds3f curveBounds = Union(new Bounds3f(cp[0], cp[1]), new Bounds3f(cp[2], cp[3]));
         curveBounds = Expand(curveBounds, 0.5f * maxWidth);
-        Bounds3f rayBounds = new(new Point3f(0, 0, 0), new Point3f(0, 0, Length(ray.d) * tMax));
-        if (!Overlaps(rayBounds, curveBounds))
+        if (!CurveOverlapsRay(curveBounds, Length(ray.d), scale, tMax))
             return false;
 
         // Compute refinement depth for curve, _maxDepth_
@@ -2183,7 +2187,7 @@ public sealed class Curve : Shape
         }
 
         // Recursively test for ray--curve intersection
-        bool hit = RecursiveIntersect(in common, ray, tMax, cp, in objectFromRayM, in rayFromObjectM,
+        bool hit = RecursiveIntersect(in common, ray, tMax, scale, cp, in objectFromRayM, in rayFromObjectM,
                                       uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
         if (hit && wantSi)
             si.tHit = Transform.RestoreRayParameter(si.tHit / scale, offset);
@@ -2191,7 +2195,7 @@ public sealed class Curve : Shape
     }
 
     [SkipLocalsInit]
-    private static bool RecursiveIntersect(in Segment common, in Ray ray, Float tMax, ReadOnlySpan<Point3f> cp,
+    private static bool RecursiveIntersect(in Segment common, in Ray ray, Float tMax, Float scale, ReadOnlySpan<Point3f> cp,
                                     in SquareMatrix4 objectFromRayM, in SquareMatrix4 rayFromObjectM,
                                     Float u0, Float u1, int depth, ref bool hasHit, ref ShapeIntersection si, bool wantSi)
     {
@@ -2210,12 +2214,11 @@ public sealed class Curve : Shape
                 ReadOnlySpan<Point3f> cps = cpSplit.Slice(3 * seg, 4);
                 Bounds3f curveBounds = Union(new Bounds3f(cps[0], cps[1]), new Bounds3f(cps[2], cps[3]));
                 curveBounds = Expand(curveBounds, 0.5f * maxWidth);
-                Bounds3f rayBounds = new(new Point3f(0, 0, 0), new Point3f(0, 0, Length(ray.d) * tMax));
-                if (!Overlaps(rayBounds, curveBounds))
+                if (!CurveOverlapsRay(curveBounds, Length(ray.d), scale, tMax))
                     continue;
 
                 // Recursively test ray-segment intersection
-                bool hit = RecursiveIntersect(in common, ray, tMax, cps, in objectFromRayM, in rayFromObjectM, u[seg], u[seg + 1], depth - 1, ref hasHit, ref si,
+                bool hit = RecursiveIntersect(in common, ray, tMax, scale, cps, in objectFromRayM, in rayFromObjectM, u[seg], u[seg + 1], depth - 1, ref hasHit, ref si,
                                               wantSi);
                 if (hit && !wantSi)
                     return true;
@@ -2283,15 +2286,13 @@ public sealed class Curve : Shape
             Float planeWidth = hitWidth / planeScale;
             if (ptCurveDist2 > Sqr(planeWidth) * 0.25f)
                 return false;
-            if (pc.z < 0 || pc.z > rayLength * tMax)
+            Float tHit = pc.z / rayLength;
+            if (pc.z < 0 || !(tHit / scale <= tMax))
                 return false;
 
             if (wantSi)
             {
                 // Initialize _ShapeIntersection_ for curve intersection
-                // Compute _tHit_ for curve intersection
-                // FIXME: this tHit isn't quite right for ribbons...
-                Float tHit = pc.z / rayLength;
                 if (hasHit && tHit > si.tHit)
                     return false;
 

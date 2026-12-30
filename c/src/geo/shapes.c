@@ -2547,7 +2547,6 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
     if (scale == 0) return false;
     Float len = v3_len(ray.d), width = cf_max(hc->width[0], hc->width[1]);
     if (!(len > 0 && width > 0 && t_max > 0)) return false;
-    Float max_z = len * (t_max * scale);
     CurveSegment stack[11];  /* one pending right sibling per level, depth <= 10 */
     int n = 1;
     Vec3f cp[4];
@@ -2564,7 +2563,7 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
                                          cf_lerp(s.u1, hc->width[0], hc->width[1]));
         Bounds3f b = bounds3f_union(bounds3f_make(p[0], p[1]), bounds3f_make(p[2], p[3]));
         if (b.pmin.x - hw > 0 || b.pmax.x + hw < 0 || b.pmin.y - hw > 0 || b.pmax.y + hw < 0 ||
-            b.pmin.z - hw > max_z || b.pmax.z + hw < 0) continue;
+            b.pmax.z + hw < 0 || (b.pmin.z - hw) / len / scale > t_max) continue;
         if (s.depth) {
             curve_subdivide(&s, &stack[n + 1], &stack[n]); // LIFO, left child first
             n += 2;
@@ -2602,9 +2601,10 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
         Vec3f pc = curve_eval(p, cf_clamp(w, 0, 1), &dp);
         Float d2 = pc.x * pc.x + pc.y * pc.y;
         Float plane_width = hit_w / plane_scale;
-        if (!(plane_width > 0) || d2 > plane_width * plane_width * PBRT_F(0.25) ||
-            pc.z < 0 || pc.z > max_z) continue;
+        if (!(plane_width > 0) || d2 > plane_width * plane_width * PBRT_F(0.25)) continue;
+        // A multiply-back can round down and exclude the reported endpoint.
         Float local_t = pc.z / len;
+        if (pc.z < 0 || !(local_t / scale <= t_max)) continue;
         if (found && local_t > out_hit->local_t) continue;
         Float t = pbrt_restore_ray_parameter(local_t / scale, dt);
         Float dv = cf_sqrt(d2) / plane_width;

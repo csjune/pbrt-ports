@@ -3305,7 +3305,6 @@ pub const HotCurve = struct {
         const len = ray.d.len();
         const width = types.fmax(self.width[0], self.width[1]);
         if (!(len > 0 and width > 0 and limit > 0)) return false;
-        const max_z = len * (limit * scale);
         // Each of the ten levels has at most one pending right sibling.
         var stack: [11]CurveSegment = undefined;
         var n: usize = 1;
@@ -3321,7 +3320,7 @@ pub const HotCurve = struct {
             const hw = 0.5 * types.fmax(types.flerp(s.u0, self.width[0], self.width[1]), types.flerp(s.u1, self.width[0], self.width[1]));
             const b = Bounds3.init(p[0], p[1]).unionBox(Bounds3.init(p[2], p[3]));
             if (b.pmin.x - hw > 0 or b.pmax.x + hw < 0 or b.pmin.y - hw > 0 or b.pmax.y + hw < 0 or
-                b.pmin.z - hw > max_z or b.pmax.z + hw < 0) continue;
+                b.pmax.z + hw < 0 or (b.pmin.z - hw) / len / scale > limit) continue;
             if (s.depth > 0) {
                 s.subdivide(&stack[n + 1], &stack[n]); // LIFO, left child first
                 n += 2;
@@ -3358,8 +3357,10 @@ pub const HotCurve = struct {
             const pc = curveEval(p, types.fclamp(w, 0, 1), &dp);
             const d2 = pc.x * pc.x + pc.y * pc.y;
             const plane_width = hit_w / plane_scale;
-            if (!(plane_width > 0) or d2 > plane_width * plane_width * 0.25 or pc.z < 0 or pc.z > max_z) continue;
+            if (!(plane_width > 0) or d2 > plane_width * plane_width * 0.25) continue;
+            // A multiply-back can round down and exclude the reported endpoint.
             const local_t = pc.z / len;
+            if (pc.z < 0 or !(local_t / scale <= limit)) continue;
             if (found and local_t > out_hit.?.local_t) continue;
             const t = Transform.restoreRayParameter(local_t / scale, dt);
             const dv = m.cfSqrt(d2) / plane_width;
@@ -4848,6 +4849,18 @@ test "extreme curve ray directions, transverse control points and distant origin
             }
         }
     }
+    // The product tMax * scale can round to either side of the endpoint.
+    for ([_]Float{ 1, 1.015625, 1.21875 }) |y| {
+        const points = [4]Vec3{ Vec3.init(-3, y, 0), Vec3.init(-1, y, 0), Vec3.init(1, y, 0), Vec3.init(3, y, 0) };
+        const flat = Curve.init(points, 0.25, 0.25, .flat, null, 0, 1, 0, false, false);
+        for ([_]Float{ 1.0625 * large, 2.3125 * large, 1 / (1.625 * large) }) |d| {
+            const r = Ray.init(Vec3.zero(), Vec3.init(0, d, 0), 0, -1);
+            const h = flat.intersect(r, types.inf, null, null, -1, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(y / d, h.t_hit);
+            try t.expect(flat.intersectP(r, h.t_hit, null, null, -1, 0));
+            try t.expect(!flat.intersectP(r, vm.nextFloatDown(h.t_hit), null, null, -1, 0));
+        }
+    }
     // A unit direction can vanish entirely when added to the origin.
     const cp = [4]Vec3{ Vec3.init(-3, 0, 0), Vec3.init(-1, 0, 0), Vec3.init(1, 0, 0), Vec3.init(3, 0, 0) };
     const curve = Curve.init(cp, 0.25, 0.25, .flat, null, 0, 1, 0, false, false);
@@ -4869,10 +4882,11 @@ test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {
             try std.testing.expectEqual(i < 6, hit != null);
             try std.testing.expectEqual(i < 6, seg.intersectP(ray, 10, null, null, -1, 0));
             if (hit) |h| {
-                try std.testing.expect(!seg.intersectP(ray, h.t_hit - 0.00001, null, null, -1, 0));
-                try std.testing.expect(seg.intersectP(ray, h.t_hit + 0.00001, null, null, -1, 0));
+                try std.testing.expect(!seg.intersectP(ray, vm.nextFloatDown(h.t_hit), null, null, -1, 0));
+                try std.testing.expect(seg.intersectP(ray, h.t_hit, null, null, -1, 0));
+                try std.testing.expect(seg.intersect(ray, h.t_hit, null, null, -1, 0) != null);
                 if (i == 0) {
-                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1ap+0 else 0x1.56c1a2881f44ap+0), h.t_hit);
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1a6p+0 else 0x1.56c1a2881f44dp+0), h.t_hit);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.0c1ea4p+1 else 0x1.0c1ea3ed7dbcap+1), h.intr.dpdu.x);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69174p-3 else 0x1.691731e97d4dcp-3), h.intr.p_err.x);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69173ap-3 else 0x1.691731e97d4d8p-3), h.intr.p_err.y);

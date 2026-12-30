@@ -617,6 +617,13 @@ bool Curve::IntersectP(const Ray &ray, Float tMax) const {
     return IntersectRay(ray, tMax, nullptr);
 }
 
+// The z bound uses the same quotient as the reported hit. Multiplying the
+// limit back by either length can round down and exclude an endpoint.
+static bool CurveOverlapsRay(const Bounds3f &b, Float length, Float scale, Float tMax) {
+    return b.pMin.x <= 0 && b.pMax.x >= 0 && b.pMin.y <= 0 && b.pMax.y >= 0 &&
+           b.pMax.z >= 0 && b.pMin.z / length / scale <= tMax;
+}
+
 bool Curve::IntersectRay(const Ray &r, Float tMax,
                          pstd::optional<ShapeIntersection> *si) const {
 #ifndef PBRT_IS_GPU_CODE
@@ -633,7 +640,6 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
         if (scale == 0)
             return false;
         ray.d = ray.d / scale;
-        tMax *= scale;
     }
 
     // Get object-space control points for curve segment, _cpObj_
@@ -663,8 +669,7 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
                               Lerp(uMax, common->width[0], common->width[1]));
     Bounds3f curveBounds = Union(Bounds3f(cp[0], cp[1]), Bounds3f(cp[2], cp[3]));
     curveBounds = Expand(curveBounds, 0.5f * maxWidth);
-    Bounds3f rayBounds(Point3f(0, 0, 0), Point3f(0, 0, Length(ray.d) * tMax));
-    if (!Overlaps(rayBounds, curveBounds))
+    if (!CurveOverlapsRay(curveBounds, Length(ray.d), scale, tMax))
         return false;
 
     // Compute refinement depth for curve, _maxDepth_
@@ -684,14 +689,15 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
 
     // Recursively test for ray--curve intersection
     pstd::span<const Point3f> cpSpan(cp);
-    bool hit = RecursiveIntersect(ray, tMax, cpSpan, Inverse(rayFromObject), uMin,
+    bool hit = RecursiveIntersect(ray, tMax, scale, cpSpan, Inverse(rayFromObject), uMin,
                                   uMax, maxDepth, si);
     if (hit && si)
         (*si)->tHit = RestoreRayParameter((*si)->tHit / scale, dt);
     return hit;
 }
 
-bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Point3f> cp,
+bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, Float scale,
+                               pstd::span<const Point3f> cp,
                                const Transform &objectFromRay, Float u0, Float u1,
                                int depth, pstd::optional<ShapeIntersection> *si) const {
     Float rayLength = Length(ray.d);
@@ -708,12 +714,11 @@ bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Poin
             Bounds3f curveBounds =
                 Union(Bounds3f(cps[0], cps[1]), Bounds3f(cps[2], cps[3]));
             curveBounds = Expand(curveBounds, 0.5f * maxWidth);
-            Bounds3f rayBounds(Point3f(0, 0, 0), Point3f(0, 0, Length(ray.d) * tMax));
-            if (!Overlaps(rayBounds, curveBounds))
+            if (!CurveOverlapsRay(curveBounds, Length(ray.d), scale, tMax))
                 continue;
 
             // Recursively test ray-segment intersection
-            bool hit = RecursiveIntersect(ray, tMax, cps, objectFromRay, u[seg],
+            bool hit = RecursiveIntersect(ray, tMax, scale, cps, objectFromRay, u[seg],
                                           u[seg + 1], depth - 1, si);
             if (hit && !si)
                 return true;
@@ -780,14 +785,13 @@ bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Poin
         Float planeWidth = hitWidth / planeScale;
         if (ptCurveDist2 > Sqr(planeWidth) * 0.25f)
             return false;
-        if (pc.z < 0 || pc.z > rayLength * tMax)
+        // Use the identical parameter test for closest and shadow queries.
+        Float tHit = pc.z / rayLength;
+        if (pc.z < 0 || !(tHit / scale <= tMax))
             return false;
 
         if (si) {
             // Initialize _ShapeIntersection_ for curve intersection
-            // Compute _tHit_ for curve intersection
-            // FIXME: this tHit isn't quite right for ribbons...
-            Float tHit = pc.z / rayLength;
             if (si->has_value() && tHit > si->value().tHit)
                 return false;
 

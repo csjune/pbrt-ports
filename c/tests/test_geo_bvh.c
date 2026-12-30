@@ -886,6 +886,23 @@ static void test_curve_extreme_scales(void) {
             }
         }
     }
+    // The product tMax * scale can round to either side of the endpoint.
+    const Float ys[] = {1, 1.015625f, 1.21875f};
+    const Float ds[] = {1.0625f * large, 2.3125f * large, 1 / (1.625f * large)};
+    for (int j = 0; j < 3; ++j) {
+        Float y = ys[j];
+        Vec3f points[] = {{-3,y,0}, {-1,y,0}, {1,y,0}, {3,y,0}};
+        PbrtCurve flat = pbrt_curve_make(points, .25f, .25f, PBRT_CURVE_FLAT,
+                                          nullptr, 0, 1, 0, false, false);
+        for (int k = 0; k < 3; ++k) {
+            Ray r = ray_make(vec3(0,0,0), vec3(0,ds[k],0), 0, -1);
+            Float distance = 0;
+            EXPECT_TRUE(pbrt_curve_intersect(&flat, r, PBRT_INF, nullptr, nullptr, -1, 0, nullptr, &distance));
+            EXPECT_TRUE(distance == y / ds[k]);
+            EXPECT_TRUE(pbrt_curve_intersect_p(&flat, r, distance, nullptr, nullptr, -1, 0));
+            EXPECT_TRUE(!pbrt_curve_intersect_p(&flat, r, pbrt_next_float_down(distance), nullptr, nullptr, -1, 0));
+        }
+    }
     // A unit direction can vanish entirely when added to the origin.
     Vec3f cp[4] = {{-3,0,0}, {-1,0,0}, {1,0,0}, {3,0,0}};
     PbrtCurve curve = pbrt_curve_make(cp, PBRT_F(0.25), PBRT_F(0.25), PBRT_CURVE_FLAT,
@@ -916,8 +933,9 @@ static void test_curves_and_568_fix(void) {
             EXPECT_TRUE(ok == (i < 6));
             EXPECT_TRUE(pbrt_bvh_intersect_p(&packed, r, 10, nullptr, nullptr, 0) == ok);
             if (!ok) continue;
-            EXPECT_TRUE(!pbrt_bvh_intersect_p(&packed, r, t - PBRT_F(0.00001), nullptr, nullptr, 0));
-            EXPECT_TRUE(pbrt_bvh_intersect_p(&packed, r, t + PBRT_F(0.00001), nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&packed, r, pbrt_next_float_down(t), nullptr, nullptr, 0));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&packed, r, t, nullptr, nullptr, 0));
+            EXPECT_TRUE(pbrt_bvh_intersect(&packed, r, t, nullptr, nullptr, 0, &h, &t));
             PbrtCurve part;
             pbrt_curve_extract_subseg(&c, 1, &part);
             Float direct_t = 0;
@@ -925,12 +943,12 @@ static void test_curves_and_568_fix(void) {
             EXPECT_TRUE(t == direct_t);
             if (i == 0) {
 #ifdef PBRT_FLOAT_AS_DOUBLE
-                EXPECT_TRUE(t == 0x1.56c1a2881f44ap+0);
+                EXPECT_TRUE(t == 0x1.56c1a2881f44dp+0);
                 EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea3ed7dbcap+1);
                 EXPECT_TRUE(h.p_err.x == 0x1.691731e97d4dcp-3);
                 EXPECT_TRUE(h.p_err.y == 0x1.691731e97d4d8p-3);
 #else
-                EXPECT_TRUE(t == 0x1.56c1ap+0f);
+                EXPECT_TRUE(t == 0x1.56c1a6p+0f);
                 EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea4p+1f);
                 EXPECT_TRUE(h.p_err.x == 0x1.69174p-3f);
                 EXPECT_TRUE(h.p_err.y == 0x1.69173ap-3f);

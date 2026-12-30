@@ -356,6 +356,35 @@ public class AggregatesTests
     }
 
     [Fact]
+    public void CurveNonUnitRayEndpoint()
+    {
+        Transform id = new();
+        Point3f[] cp = [new(-1, 0, 0), new(-.4f, .35f, .3f), new(.4f, -.2f, -.1f), new(1, 0, .2f)];
+        CurveCommon common = new(cp, .25f, .08f, CurveType.Cylinder, [], id, id, false);
+        Curve segment = new(common, .25f, .5f);
+        Ray ray = new(new Point3f(-.37f, .14f, -1.5f), new Vector3f(.17f, -.08f, 1.2f));
+        Assert.True(segment.TryIntersect(ray, Infinity, out var hit));
+        Assert.True(segment.IntersectP(ray, hit.tHit));
+        Assert.True(segment.TryIntersect(ray, hit.tHit, out _));
+        Assert.False(segment.IntersectP(ray, NextFloatDown(hit.tHit)));
+
+        Float large = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? 80 : 560);
+        foreach (Float y in new Float[] { 1, 1.015625f, 1.21875f })
+        {
+            Point3f[] flat = [new(-3, y, 0), new(-1, y, 0), new(1, y, 0), new(3, y, 0)];
+            Curve curve = new(new CurveCommon(flat, .25f, .25f, CurveType.Flat, [], id, id, false), 0, 1);
+            foreach (Float d in new Float[] { 1.0625f * large, 2.3125f * large, 1 / (1.625f * large) })
+            {
+                Ray scaled = new(new Point3f(0, 0, 0), new Vector3f(0, d, 0));
+                Assert.True(curve.TryIntersect(scaled, Infinity, out hit));
+                Assert.Equal(y / d, hit.tHit);
+                Assert.True(curve.IntersectP(scaled, hit.tHit));
+                Assert.False(curve.IntersectP(scaled, NextFloatDown(hit.tHit)));
+            }
+        }
+    }
+
+    [Fact]
     public void CurveParentParameter()
     {
         Transform id = new();

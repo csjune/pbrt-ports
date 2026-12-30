@@ -267,7 +267,7 @@ def main():
     if args.check_camera_errors:
         with TemporaryDirectory() as tmp:
             check_camera_errors(args.renderer.resolve(), Path(tmp))
-        print('PASS: camera shutter, lens and animated transform errors')
+        print('PASS: camera shutter, lens and transform checks')
         if not args.reference:
             return
     if not args.reference:

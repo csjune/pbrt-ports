@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from check_camera_cli import CAMERAS, cases, check_camera_errors, check_projection, compare, run, scene, signal
+from check_film_cli import check_camera_transforms
 
 
 def spot(x, y, value=1., *, crop=False):
@@ -111,6 +112,27 @@ class CameraRegressionTest(unittest.TestCase):
                     check_camera_errors('renderer', root)
             with patch('check_film_cli.subprocess.run', side_effect=response), self.assertRaises(ValueError):
                 check_camera_errors('renderer', root)
+
+    @patch('check_film_cli.render')
+    @patch('check_film_cli.subprocess.run')
+    def test_transform_diagnostics_and_final_camera(self, run_cli, render_frame):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for column in (2, 3):
+                message = f'camera-options.pbrt:3:{column}: Invalid camera transform'.encode()
+                run_cli.return_value = CompletedProcess([], 1, stderr=message)
+                other_column = 3 if column == 2 else 2
+                with self.assertRaises(ValueError):
+                    check_camera_transforms('renderer', root, column=other_column)
+                run_cli.return_value = CompletedProcess([], -6, stderr=message)
+                with self.assertRaises(ValueError):
+                    check_camera_transforms('renderer', root, column=column)
+                run_cli.return_value = CompletedProcess([], 1, stderr=message)
+                render_frame.side_effect = [b'a', b'b']
+                with self.assertRaisesRegex(ValueError, 'replaced camera'):
+                    check_camera_transforms('renderer', root, column=column)
+                render_frame.side_effect = [b'a', b'a', b'a']
+                check_camera_transforms('renderer', root, column=column)
 
     @patch('check_camera_cli.render', side_effect=ValueError('black'))
     def test_first_failure(self, _):

@@ -61,7 +61,7 @@ def check_motion(renderer: Path, imgtool: Path):
     # nor a particular light sampler. Normalizing removes exposure differences.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        check_camera_errors(renderer, root, motion=False)
+        check_camera_errors(renderer, root)
         check_camera_attributes(renderer, root, imgtool)
         src = root / 'camera.pbrt'
         out = root / 'frame.pfm'

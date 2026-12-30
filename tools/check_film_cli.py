@@ -8,6 +8,8 @@ import struct
 import subprocess
 import tempfile
 
+from check_sppm import render
+
 
 SCENE = '''Film "{kind}" "integer xresolution" 16 "integer yresolution" 12
 LookAt 0 0 -4 0 0 0 0 1 0
@@ -39,13 +41,78 @@ def attributes(image):
     return attrs
 
 
-def check_camera_errors(renderer, root, *, motion=True):
+def check_camera_failures(renderer, root, cases, column):
     """Invalid Camera directives must fail at their original Include location."""
     src, inner = root / 'rejected.pbrt', root / 'camera-options.pbrt'
     dst = root / 'rejected.pfm'
     src.write_text('Film "rgb" "integer xresolution" 2 "integer yresolution" 2\n'
                    'Camera "perspective"\nInclude "camera-options.pbrt"\nWorldBegin\n',
                    encoding='ascii')
+    location = f'camera-options.pbrt:3:{column}:'.encode()
+    for i, (transform, camera, reason) in enumerate(cases):
+        inner.write_text(f'# Declared in a nested file.\n{transform}\n  Camera {camera}\n',
+                         encoding='ascii')
+        dst.unlink(missing_ok=True)
+        if i % 2:
+            dst.write_bytes(b'unchanged')
+        result = subprocess.run([renderer, '--nthreads', '1', '--outfile', dst, src],
+                                cwd=root, capture_output=True, timeout=30)
+        untouched = dst.is_file() and dst.read_bytes() == b'unchanged' if i % 2 else not dst.exists()
+        if (result.returncode <= 0 or not untouched or location not in result.stderr
+                or reason.encode() not in result.stderr.lower()):
+            raise ValueError(f'{renderer} {transform} Camera {camera}: expected {reason} at the Camera directive '
+                             f'without writing output, got {result.returncode}, {result.stderr[:256]!r}')
+
+
+def check_camera_transforms(renderer, root, *, column):
+    singular = 'Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]'
+    # The first 4x4 is invertible but sends the camera origin to infinity.
+    # The second has a finite origin and a singular linear block in its inverse.
+    at_infinity = 'Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]'
+    no_rotation = 'Transform [-1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]'
+    bad = (
+        'Scale 1 0 1', singular, at_infinity,
+        'Rotate 17 1 2 3 Scale 0 1 1 Rotate 43 2 3 4',
+        'Concat' + singular + ' CoordinateSystem "bad" Identity CoordSysTransform "bad"',
+        'Rotate 32 0 0 0',
+        'LookAt 0 0 0  0 0 0  0 1 0',
+        'LookAt 0 0 0  0 0 1  0 0 0',
+        'LookAt 0 0 0  0 0 1  0 0 -1',
+        'LookAt 0 0 0  1 2 3  3 6 9',
+        'Scale 1e32 1 1 ' * 10,
+        'Scale 1e-32 1 1 ' * 10,
+        'ActiveTransform EndTime Scale 1 0 1 ActiveTransform All',
+        f'ActiveTransform StartTime {at_infinity} ActiveTransform All',
+        f'ActiveTransform EndTime {no_rotation} ActiveTransform All',
+    )
+    cases = [(transform, '"perspective"', 'transform') for transform in bad]
+    cases.append((singular, '"realistic"', 'transform'))
+    check_camera_failures(renderer, root, cases, column)
+
+    # Defer the error until WorldBegin. Replacing the camera must also reset
+    # its diagnostic, and a later transform must not alter the saved camera.
+    def frame(prefix, transform='Scale -1 1 1'):
+        (root / 'scene.pbrt').write_text(f"""Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+Sampler "independent" "integer pixelsamples" 2
+Integrator "path" "integer maxdepth" 0
+{prefix}
+Identity
+{transform}
+Camera "perspective"
+Scale 1 0 1
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+""", encoding='ascii')
+        return render(renderer, root, 1, 4, 4, flags=('--quiet',))
+
+    replaced = '\n'.join(f'Identity\n{t}\nCamera "orthographic"' for t in bad)
+    if frame(replaced) != frame(''):
+        raise ValueError('A replaced camera changed the final frame')
+    # The unscaled cross product of these nonparallel vectors underflows in FP32.
+    frame('', 'LookAt 0 0 0  1e-18 0 0  1e-18 1e-28 0')
+
+
+def check_camera_errors(renderer, root):
     (root / 'truncated.dat').write_text('50 5 1.5 30\n0 2 1.0\n', encoding='ascii')
     (root / 'malformed.dat').write_text('50 5 junk 1.5 30\n', encoding='ascii')
     cases = [
@@ -57,26 +124,8 @@ def check_camera_errors(renderer, root, *, motion=True):
         ('', '"realistic" "string lensfile" "truncated.dat"', 'lensfile'),
         ('', '"realistic" "string lensfile" "malformed.dat"', 'lensfile'),
     ]
-    if motion:
-        cases += [
-            ('ActiveTransform EndTime Scale 1 0 1 ActiveTransform All', '"perspective"', 'transform'),
-            ('ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All',
-             '"orthographic"', 'transform'),
-        ]
-
-    for i, (transform, camera, reason) in enumerate(cases):
-        inner.write_text(f'# Declared in a nested file.\n{transform}\n  Camera {camera}\n',
-                         encoding='ascii')
-        dst.unlink(missing_ok=True)
-        if i % 2:
-            dst.write_bytes(b'unchanged')
-        result = subprocess.run([renderer, '--nthreads', '1', '--outfile', dst, src],
-                                cwd=root, capture_output=True, timeout=30)
-        untouched = dst.is_file() and dst.read_bytes() == b'unchanged' if i % 2 else not dst.exists()
-        if (result.returncode <= 0 or not untouched or b'camera-options.pbrt:3:3:' not in result.stderr
-                or reason.encode() not in result.stderr.lower()):
-            raise ValueError(f'{renderer} camera {camera}: expected {reason} at the Camera directive '
-                             f'without writing output, got {result.returncode}, {result.stderr[:256]!r}')
+    check_camera_failures(renderer, root, cases, 3)
+    check_camera_transforms(renderer, root, column=3)
 
 
 def check_camera_tools(imgtool, root, source, attrs):
@@ -162,12 +211,20 @@ def check(renderer, tmp, imgtool=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('renderers', type=Path, nargs='+')
-    parser.add_argument('--check-camera-errors', action='store_true')
+    parser.add_argument('--check-camera-errors', action='store_true',
+                        help='Include shutter and lens diagnostics for ports with one-based columns')
+    parser.add_argument('--transforms-only', action='store_true')
     parser.add_argument('--imgtool', type=Path, help='Check EXR transforms through info and conversions')
     args = parser.parse_args()
     for exe in args.renderers:
         with tempfile.TemporaryDirectory() as root:
             if args.check_camera_errors:
                 check_camera_errors(exe.resolve(), Path(root))
+            else:
+                # v4, v4o, cpp and C# count columns from zero.
+                check_camera_transforms(exe.resolve(), Path(root), column=2)
+            if args.transforms_only:
+                print('PASS: camera transforms:', exe)
+                continue
             check(exe.resolve(), Path(root), args.imgtool.resolve() if args.imgtool else None)
         print('PASS: SPPM output and RGB EXR metadata:', exe)

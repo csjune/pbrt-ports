@@ -1327,6 +1327,9 @@ setup_spec:
   %uv_b = insertvalue %struct.Vec2f %uv_b0, float 0.25, 1
 
   ; Check Bilerp
+  call void @check_bilerp_reflectance(ptr %texs, float -1.0, float 0.0)
+  call void @check_bilerp_reflectance(ptr %texs, float 0.25, float 0.25)
+  call void @check_bilerp_reflectance(ptr %texs, float 2.0, float 1.0)
   %rbil = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 0, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
   %rbil_x = extractvalue %struct.Vec3f %rbil, 0
   %kt0 = call i1 @p6_near(float %rbil_x, float 0.5, float f0x3A83126F)
@@ -2203,6 +2206,34 @@ declare float @pbrt_named_spectrum_eval(i32, float) memory(read)
 @p6_cu_eta = private unnamed_addr constant [13 x i8] c"metal-Cu-eta\00"
 @p6_ag_eta = private unnamed_addr constant [13 x i8] c"metal-Ag-eta\00"
 @p6_cu_k = private unnamed_addr constant [11 x i8] c"metal-Cu-k\00"
+
+; Raw bilerp values may extrapolate. Only the resulting diffuse reflectance is bounded.
+define internal void @check_bilerp_reflectance(ptr captures(none) %texs, float %u, float %expected) nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 16
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %uv = insertvalue %struct.Vec2f zeroinitializer, float %u, 0
+  %cs = call ptr @pbrt_colorspace_for_image(i32 1)
+  %raw = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 0, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> <float 420.0, float 510.0, float 610.0, float 700.0>)
+  %first = extractelement <4 x float> %raw, i32 0
+  %raw_ok = fcmp oeq float %first, %u
+  call void @p6_check(i1 %raw_ok)
+  %status = call i32 @pbrt_bsdf_prepare(ptr %mat, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> <float 420.0, float 510.0, float 610.0, float 700.0>, i32 0, ptr %prep)
+  %ready = icmp ne i32 %status, 0
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %check, label %done
+check:
+  %refl = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %r = load float, ptr %refl, align 4
+  %ok = fcmp oeq float %r, %expected
+  call void @p6_check(i1 %ok)
+  br label %done
+done:
+  ret void
+}
 
 ; Check mixed RGB/named, default Cu and a coating with explicit Ag eta.
 @t_glass_map = private unnamed_addr constant [19 x i8] c"phase6/rough_glass\00"

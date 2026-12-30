@@ -4323,7 +4323,11 @@ dyn:
   %rgb_r0 = load %struct.Vec3f, ptr %r0p, align 4
   %sd_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %tex_r, i32 0)
   %sd = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %tex_r, ptr %sd_space, %struct.Vec3f %rgb_r0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  ret <4 x float> %sd
+  ; Bound the material after evaluating the complete texture, including extrapolation.
+  %lo = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %sd, <4 x float> zeroinitializer)
+  %one = call <4 x float> @spec_splat(float 1.0)
+  %bounded = call <4 x float> @llvm.minnum.v4f32(<4 x float> %lo, <4 x float> %one)
+  ret <4 x float> %bounded
 }
 
 define internal <4 x float> @dtrans_eval_baked_poly4(ptr captures(none) %poly_p, i32 %bflags, <4 x float> %lams) nounwind memory(read) alwaysinline {

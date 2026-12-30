@@ -700,6 +700,26 @@ fn t_p6_rough_glass() {
     p6_end()
 }
 
+// Raw bilerp values may extrapolate. Only the resulting diffuse reflectance is bounded.
+fn check_bilerp_reflectance(texs: usize, u: f32, expected: f32) {
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 16)
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    mem.fill(mat, 0, layout.PBRT_MATERIAL_SIZE)
+    let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let uv = rec.Vec2f { x: u, y: 0.0 }
+    let wl = rec.F32x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+    let p = rec.zero_vec3f()
+    let d = rec.zero_texture_diffs()
+    let raw = texture_albedo.texture_albedo(texs, 0, spectrum.colorspace_for_image(1), p, p, n, uv, d, 0, wl)
+    p6_check(raw.x == u)
+    let status = bxdf.bsdf_prepare(mat, 0, texs, p, 0, n, x, uv, d, n, wl, 0, prep)
+    p6_check(status != 0)
+    if status != 0 {
+        p6_check(mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_SPEC0) == expected)
+    }
+}
+
 fn t_p6_tex() {
     let texs: usize = mem.stack(768, 8)
     let pdata: usize = mem.stack(1760, 16)
@@ -758,6 +778,9 @@ fn t_p6_tex() {
     let uv_a: rec.Vec2f = vec.with_vec2f_1(uv_a0, 0.5 as f32)
     let uv_b0: rec.Vec2f = rec.Vec2f { x: 1.25 as f32, y: 0.0 }
     let uv_b: rec.Vec2f = vec.with_vec2f_1(uv_b0, 0.25 as f32)
+    check_bilerp_reflectance(texs, -1.0 as f32, 0.0 as f32)
+    check_bilerp_reflectance(texs, 0.25 as f32, 0.25 as f32)
+    check_bilerp_reflectance(texs, 2.0 as f32, 1.0 as f32)
     let rbil: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 0, p3, up, uv_a)
     let kt0: bool = p6_near(rbil.x, 0.5 as f32, 0.001 as f32)
     p6_check(kt0)

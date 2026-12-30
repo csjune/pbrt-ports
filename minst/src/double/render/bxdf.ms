@@ -1570,7 +1570,9 @@ fn mat_eval_albedo_r0(mp: usize, bflags: i32, textures: usize, p: rec.Vec3f, fac
     let rgb_r0: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB0)
     let sd_space: usize = materials.material_rgb_space(mp, textures, tex_r, 0)
     let sd: rec.F64x4 = texture_albedo.texture_albedo(textures, tex_r, sd_space, rgb_r0, p, ns, uv, footprint, face_idx, lams)
-    return sd
+    // Bound the material after evaluating the complete texture, including extrapolation.
+    let low = ffi.maxnum_v4f64(sd, rec.zero_f64x4())
+    return ffi.minnum_v4f64(low, materials.spec_splat(1.0 as f64))
 }
 
 // Convert textured conductor/coatedconductor reflectance r(lambda) to k = 2*sqrt(r)/sqrt(1-r) (eta = 1),

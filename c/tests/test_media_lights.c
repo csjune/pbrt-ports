@@ -1360,6 +1360,38 @@ static void test_projection_goniometric_lights(void) {
  * 8. UniformInfiniteLight (4 * pi^2 * R^2 Power Parity!)
  * ============================================================================ */
 
+/* At distance 223, a triangle with area 2 uses area sampling.
+ * (1 / 2) / (1 / 223^2) differs from 223^2 / 2 in both precisions. */
+static void test_triangle_area_density(void) {
+    Vec3f p[3] = { vec3(-1, -1, 223), vec3(1, -1, 223), vec3(0, 1, 223) };
+    i32 indices[3] = { 0, 1, 2 };
+    PbrtTriangleMesh mesh = { .p = p, .indices = indices, .n_verts = 3, .n_tris = 1 };
+    PbrtShapeSampleContext ctx = {0};
+    Vec2f u = vec2(0.5, 0.5);
+    Vec3f wi = vec3(0, 0, 1);
+    Float expected = PBRT_F(0.5) / (PBRT_F(1.0) / (223 * 223));
+    PbrtShapeSample sample = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, u);
+    EXPECT_TRUE(sample.valid && sample.pdf == expected);
+    EXPECT_TRUE(pbrt_triangle_pdf_from_ctx(&mesh, 0, &ctx, wi) == expected);
+
+    PbrtLightShape tri = pbrt_lshape_triangle(p[0], p[1], p[2], nullptr, nullptr, 0, false);
+    PbrtLight light;
+    pbrt_light_init_diffuse_area(&light, xf_identity(), tri, pbrt_spec_param_const(1),
+                                 nullptr, false, nullptr, 1, true, -1, false, -1);
+    SampledWavelengths swl = make_fixed_swl(0.5);
+    PbrtLightSampleCtx ref = pbrt_light_ctx_point(ctx.p, 0);
+    PbrtLightLiSample li = pbrt_light_sample_li(&light, ref, u, &swl, false, nullptr, nullptr);
+    EXPECT_TRUE(li.valid && li.pdf == expected);
+    EXPECT_TRUE(pbrt_light_pdf_li(&light, ref, wi, false) == expected);
+    pbrt_light_destroy(&light);
+
+    /* The 0.1-degree guard is a float literal even in the double renderer. */
+    Vec3f octant[3] = { vec3(1, 0, 0), vec3(0, 1, 0), vec3(0, 0, 1) };
+    Vec3f edge = v3_norm(vec3(1, 0, PBRT_F(0.00175)));
+    Vec2f uv = pbrt_invert_spherical_triangle_sample(octant, ctx.p, edge);
+    EXPECT_TRUE(uv.x == 0);
+}
+
 /* Both the light disk and its position density depend on the exact bound.
  * This radius separates Pi * (r * r) from (Pi * r) * r in both precisions. */
 static void test_light_disk_pdf(void) {
@@ -3031,6 +3063,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(byte_light_radiance);
     TEST_RUN(point_light_scale_order);
     TEST_RUN(projection_goniometric_lights);
+    TEST_RUN(triangle_area_density);
     TEST_RUN(light_disk_pdf);
     TEST_RUN(uniform_infinite_light);
     TEST_RUN(image_infinite_rounded_uv);

@@ -185,6 +185,16 @@ pub const DirectionCone = extern struct {
     }
 };
 
+/// Convert an area density to a directional one with v4's two divisions.
+/// Multiplying by the reciprocal first changes near-grazing MIS weights.
+pub inline fn areaToSolidAnglePdf(area_pdf: Float, normal: Vec3, wi: Vec3, distance_sq: Float) Float {
+    if (!(distance_sq > 0.0)) return 0.0;
+    const jacobian = Vec3.absDotNormal(wi, normal) / distance_sq;
+    if (!(jacobian > 0.0)) return 0.0;
+    const pdf = area_pdf / jacobian;
+    return if (pdf > 0.0 and m.cfIsfinite(pdf)) pdf else 0.0;
+}
+
 pub const ShapeSampleContext = struct {
     p: Vec3 = .{},
     p_err: Vec3 = .{},
@@ -403,7 +413,7 @@ pub fn invertSphericalTriangleSample(v: [3]Vec3, p: Vec3, w: Vec3) Vec2 {
     if (Vec3.dot(cp, a.add(c)) < 0.0) cp = cp.neg();
 
     var res_u0: Float = 0.0;
-    if (Vec3.dot(a, cp) > 0.99999847691) {
+    if (Vec3.dot(a, cp) > @as(f32, 0.99999847691)) {
         res_u0 = 0.0;
     } else {
         var n_cpb = Vec3.cross(cp, b);
@@ -1457,10 +1467,8 @@ pub fn triangleSampleFromCtx(mesh: *const TriangleMesh, tri_idx: i32, ctx: *cons
         const d2 = wi.lenSq();
         if (d2 == 0.0) return invalid;
         wi = wi.div(m.cfSqrt(d2));
-        const denom = Vec3.absDot(ss.n, wi.neg()) / d2;
-        if (!(denom > 0.0)) return invalid;
-        ss.pdf /= denom;
-        if (m.cfIsinf(ss.pdf) or m.cfIsnan(ss.pdf)) return invalid;
+        ss.pdf = areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
@@ -1509,10 +1517,7 @@ pub fn trianglePdfFromCtx(mesh: *const TriangleMesh, tri_idx: i32, ctx: *const S
         const ray = ctx.spawnRay(wi);
         const hit = triangleIntersect(mesh, tri_idx, ray, types.inf) orelse return 0.0;
         const area = triangleArea(mesh, tri_idx);
-        const denom = area * Vec3.absDot(hit.intr.n, wi.neg());
-        if (!(denom > 0.0)) return 0.0;
-        const pdf = Vec3.distSq(ctx.p, hit.intr.p) / denom;
-        return if (m.cfIsinf(pdf) or m.cfIsnan(pdf)) 0.0 else pdf;
+        return areaToSolidAnglePdf(1.0 / area, hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
     }
 
     var pdf = 1.0 / solid_angle;
@@ -2261,10 +2266,8 @@ pub fn blpSampleFromCtx(mesh: *const BilinearPatchMesh, patch_idx: i32, ctx: *co
         const d2 = wi.lenSq();
         if (d2 == 0.0) return invalid;
         wi = wi.div(m.cfSqrt(d2));
-        const denom = Vec3.absDot(ss.n, wi.neg()) / d2;
-        if (!(denom > 0.0)) return invalid;
-        ss.pdf /= denom;
-        if (m.cfIsinf(ss.pdf) or m.cfIsnan(ss.pdf)) return invalid;
+        ss.pdf = areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
@@ -2272,10 +2275,10 @@ pub fn blpSampleFromCtx(mesh: *const BilinearPatchMesh, patch_idx: i32, ctx: *co
     var pdf: Float = 1.0;
     if (ctx.ns.x != 0.0 or ctx.ns.y != 0.0 or ctx.ns.z != 0.0) {
         const w = [4]Float{
-            types.fmax(0.01, Vec3.absDot(d00, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d10, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d01, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d11, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d00, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d10, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d01, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d11, ctx.ns)),
         };
         u = samp.sampleBilinear(u, w);
         pdf *= samp.bilinearPdf(u, w);
@@ -2332,7 +2335,7 @@ pub fn blpPdfFromCtx(mesh: *const BilinearPatchMesh, patch_idx: i32, ctx: *const
     const d11 = p11.sub(ctx.p).norm();
     const qarea = sphericalQuadArea(d00, d10, d11, d01);
     if (!blpPtsAreRect(p00, p10, p01, p11) or mesh.image_dist != null or qarea <= blp_min_spherical_area) {
-        const denom = Vec3.absDot(hit.intr.n, wi.neg());
+        const denom = Vec3.absDotNormal(wi, hit.intr.n);
         if (!(denom > 0.0)) return 0.0;
         const pdf = blpPdf(mesh, patch_idx, hit.intr.uv) * (Vec3.distSq(ctx.p, hit.intr.p) / denom);
         return if (m.cfIsinf(pdf) or m.cfIsnan(pdf)) 0.0 else pdf;
@@ -2341,10 +2344,10 @@ pub fn blpPdfFromCtx(mesh: *const BilinearPatchMesh, patch_idx: i32, ctx: *const
     const pdf = 1.0 / qarea;
     if (ctx.ns.x != 0.0 or ctx.ns.y != 0.0 or ctx.ns.z != 0.0) {
         const w = [4]Float{
-            types.fmax(0.01, Vec3.absDot(d00, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d10, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d01, ctx.ns)),
-            types.fmax(0.01, Vec3.absDot(d11, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d00, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d10, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d01, ctx.ns)),
+            types.fmax(0.01, Vec3.absDotNormal(d11, ctx.ns)),
         };
         const u = invertSphericalRectangleSample(ctx.p, p00, p10.sub(p00), p01.sub(p00), hit.intr.p);
         return samp.bilinearPdf(u, w) * pdf;
@@ -2737,10 +2740,8 @@ pub const Sphere = struct {
             const d2 = wi.lenSq();
             if (d2 == 0.0) return invalid;
             wi = wi.div(m.cfSqrt(d2));
-            const denom = Vec3.absDot(ss.n, wi.neg()) / d2;
-            if (!(denom > 0.0)) return invalid;
-            ss.pdf /= denom;
-            if (m.cfIsinf(ss.pdf) or m.cfIsnan(ss.pdf)) return invalid;
+            ss.pdf = areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+            if (ss.pdf == 0) return invalid;
             return ss;
         }
 
@@ -2792,10 +2793,7 @@ pub const Sphere = struct {
         if (Vec3.distSq(p_origin, p_center) <= self.radius * self.radius) {
             const ray = ctx.spawnRay(wi);
             const hit = self.intersect(ray, types.inf, null, null, -1, 0.0) orelse return 0.0;
-            const denom = self.area() * Vec3.absDot(hit.intr.n, wi.neg());
-            if (!(denom > 0.0)) return 0.0;
-            const res = Vec3.distSq(ctx.p, hit.intr.p) / denom;
-            return if (m.cfIsinf(res) or m.cfIsnan(res)) 0.0 else res;
+            return areaToSolidAnglePdf(1.0 / self.area(), hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
         }
 
         const sin2_theta_max = (self.radius * self.radius) / Vec3.distSq(ctx.p, p_center);
@@ -3029,20 +3027,15 @@ pub const Cylinder = struct {
         const d2 = wi.lenSq();
         if (d2 == 0.0) return invalid;
         wi = wi.div(m.cfSqrt(d2));
-        const denom = Vec3.absDot(ss.n, wi.neg()) / d2;
-        if (!(denom > 0.0)) return invalid;
-        ss.pdf /= denom;
-        if (m.cfIsinf(ss.pdf) or m.cfIsnan(ss.pdf)) return invalid;
+        ss.pdf = areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
     pub fn pdfFromCtx(self: *const Cylinder, ctx: *const ShapeSampleContext, wi: Vec3) Float {
         const ray = ctx.spawnRay(wi);
         const hit = self.intersect(ray, types.inf, null, null, -1, 0.0) orelse return 0.0;
-        const denom = self.area() * Vec3.absDot(hit.intr.n, wi.neg());
-        if (!(denom > 0.0)) return 0.0;
-        const res = Vec3.distSq(ctx.p, hit.intr.p) / denom;
-        return if (m.cfIsinf(res) or m.cfIsnan(res)) 0.0 else res;
+        return areaToSolidAnglePdf(1.0 / self.area(), hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
     }
 };
 
@@ -3225,20 +3218,15 @@ pub const Disk = struct {
         const d2 = wi.lenSq();
         if (d2 == 0.0) return invalid;
         wi = wi.div(m.cfSqrt(d2));
-        const denom = Vec3.absDot(ss.n, wi.neg()) / d2;
-        if (!(denom > 0.0)) return invalid;
-        ss.pdf /= denom;
-        if (m.cfIsinf(ss.pdf) or m.cfIsnan(ss.pdf)) return invalid;
+        ss.pdf = areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
     pub fn pdfFromCtx(self: *const Disk, ctx: *const ShapeSampleContext, wi: Vec3) Float {
         const ray = ctx.spawnRay(wi);
         const hit = self.intersect(ray, types.inf, null, null, -1, 0.0) orelse return 0.0;
-        const denom = self.area() * Vec3.absDot(hit.intr.n, wi.neg());
-        if (!(denom > 0.0)) return 0.0;
-        const res = Vec3.distSq(ctx.p, hit.intr.p) / denom;
-        return if (m.cfIsinf(res) or m.cfIsnan(res)) 0.0 else res;
+        return areaToSolidAnglePdf(1.0 / self.area(), hit.intr.n, wi, Vec3.distSq(ctx.p, hit.intr.p));
     }
 };
 

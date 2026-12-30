@@ -68,6 +68,17 @@ typedef struct PbrtShapeSample {
     bool  valid;
 } PbrtShapeSample;
 
+/* Area to solid angle: v4 divides by the rounded projected density.
+ * Reassociating these divisions changes near-grazing MIS weights. */
+PBRT_INLINE Float pbrt_area_to_solid_angle_pdf(Float area_pdf, Vec3f n, Vec3f wi,
+                                                Float distance_sq) {
+    if (!(distance_sq > 0)) return 0;
+    Float jacobian = v3_abs_dot_normal(wi, n) / distance_sq;
+    if (!(jacobian > 0)) return 0;
+    Float pdf = area_pdf / jacobian;
+    return pdf > 0 && cf_isfinite(pdf) ? pdf : 0;
+}
+
 PBRT_INLINE PbrtShapeSampleContext pbrt_ssc_from_si(const SurfaceInteraction *si) {
     return (PbrtShapeSampleContext){ si->p, si->p_err, si->n, si->shading.n, si->time };
 }

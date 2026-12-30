@@ -199,7 +199,7 @@ Vec2f pbrt_invert_spherical_triangle_sample(const Vec3f v[3], Vec3f p, Vec3f w) 
         cp = v3_neg(cp);
 
     Float u0;
-    if (v3_dot(a, cp) > PBRT_F(0.99999847691)) {
+    if (v3_dot(a, cp) > (Float)0.99999847691f) {
         u0 = PBRT_F(0.0);
     } else {
         Vec3f n_cpb = v3_cross(cp, b), n_acp = v3_cross(a, cp);
@@ -1012,10 +1012,8 @@ PbrtShapeSample pbrt_triangle_sample_from_ctx(const PbrtTriangleMesh *mesh, i32 
         Float d2 = v3_len_sq(wi);
         if (d2 == PBRT_F(0.0)) return invalid;
         wi = v3_div(wi, cf_sqrt(d2));
-        Float denom = v3_abs_dot(ss.n, v3_neg(wi)) / d2;
-        if (!(denom > PBRT_F(0.0))) return invalid;
-        ss.pdf /= denom;
-        if (cf_isinf(ss.pdf) || cf_isnan(ss.pdf)) return invalid;
+        ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
@@ -1064,10 +1062,8 @@ Float pbrt_triangle_pdf_from_ctx(const PbrtTriangleMesh *mesh, i32 tri_idx,
         if (!pbrt_triangle_intersect(mesh, tri_idx, ray, PBRT_INF, &si, &t_hit))
             return PBRT_F(0.0);
         Float area = pbrt_triangle_area(mesh, tri_idx);
-        Float denom = area * v3_abs_dot(si.n, v3_neg(wi));
-        if (!(denom > PBRT_F(0.0))) return PBRT_F(0.0);
-        Float pdf = v3_dist_sq(ctx->p, si.p) / denom;
-        return (cf_isinf(pdf) || cf_isnan(pdf)) ? PBRT_F(0.0) : pdf;
+        return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / area, si.n, wi,
+                                             v3_dist_sq(ctx->p, si.p));
     }
 
     Float pdf = PBRT_F(1.0) / solid_angle;
@@ -1545,20 +1541,18 @@ PbrtShapeSample pbrt_blp_sample_from_ctx(const PbrtBilinearPatchMesh *mesh, i32 
         Float d2 = v3_len_sq(wi);
         if (d2 == PBRT_F(0.0)) return invalid;
         wi = v3_div(wi, cf_sqrt(d2));
-        Float denom = v3_abs_dot(ss.n, v3_neg(wi)) / d2;
-        if (!(denom > PBRT_F(0.0))) return invalid;
-        ss.pdf /= denom;
-        if (cf_isinf(ss.pdf) || cf_isnan(ss.pdf)) return invalid;
+        ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
     Float pdf = PBRT_F(1.0);
     if (ctx->ns.x != PBRT_F(0.0) || ctx->ns.y != PBRT_F(0.0) || ctx->ns.z != PBRT_F(0.0)) {
         Float w[4] = {
-            cf_max(PBRT_F(0.01), v3_abs_dot(v00, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v10, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v01, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v11, ctx->ns))
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v00, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v10, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v01, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v11, ctx->ns))
         };
         u = pbrt_sample_bilinear(u, w);
         pdf *= pbrt_bilinear_pdf(u, w);
@@ -1619,7 +1613,7 @@ Float pbrt_blp_pdf_from_ctx(const PbrtBilinearPatchMesh *mesh, i32 patch_idx,
     Float qarea = pbrt_spherical_quad_area(v00, v10, v11, v01);
     if (!blp_pts_are_rect(p00, p10, p01, p11) || mesh->image_dist ||
         qarea <= BLP_MIN_SPHERICAL_AREA) {
-        Float denom = v3_abs_dot(si.n, v3_neg(wi));
+        Float denom = v3_abs_dot_normal(wi, si.n);
         if (!(denom > PBRT_F(0.0))) return PBRT_F(0.0);
         Float pdf = pbrt_blp_pdf(mesh, patch_idx, si.uv) * (v3_dist_sq(ctx->p, si.p) / denom);
         return (cf_isinf(pdf) || cf_isnan(pdf)) ? PBRT_F(0.0) : pdf;
@@ -1628,10 +1622,10 @@ Float pbrt_blp_pdf_from_ctx(const PbrtBilinearPatchMesh *mesh, i32 patch_idx,
     Float pdf = PBRT_F(1.0) / qarea;
     if (ctx->ns.x != PBRT_F(0.0) || ctx->ns.y != PBRT_F(0.0) || ctx->ns.z != PBRT_F(0.0)) {
         Float w[4] = {
-            cf_max(PBRT_F(0.01), v3_abs_dot(v00, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v10, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v01, ctx->ns)),
-            cf_max(PBRT_F(0.01), v3_abs_dot(v11, ctx->ns))
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v00, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v10, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v01, ctx->ns)),
+            cf_max(PBRT_F(0.01), v3_abs_dot_normal(v11, ctx->ns))
         };
         Vec2f u = pbrt_invert_spherical_rectangle_sample(ctx->p, p00, v3_sub(p10, p00),
                                                          v3_sub(p01, p00), si.p);
@@ -1913,10 +1907,8 @@ PbrtShapeSample pbrt_sphere_sample_from_ctx(const PbrtSphere *s,
         Float d2 = v3_len_sq(wi);
         if (d2 == PBRT_F(0.0)) return invalid;
         wi = v3_div(wi, cf_sqrt(d2));
-        Float denom = v3_abs_dot(ss.n, v3_neg(wi)) / d2;
-        if (!(denom > PBRT_F(0.0))) return invalid;
-        ss.pdf /= denom;
-        if (cf_isinf(ss.pdf) || cf_isnan(ss.pdf)) return invalid;
+        ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+        if (ss.pdf == 0) return invalid;
         return ss;
     }
 
@@ -1973,10 +1965,8 @@ Float pbrt_sphere_pdf_from_ctx(const PbrtSphere *s,
         Float t_hit = PBRT_F(0.0);
         if (!pbrt_sphere_intersect(s, ray, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si, &t_hit))
             return PBRT_F(0.0);
-        Float denom = pbrt_sphere_area(s) * v3_abs_dot(si.n, v3_neg(wi));
-        if (!(denom > PBRT_F(0.0))) return PBRT_F(0.0);
-        Float pdf = v3_dist_sq(ctx->p, si.p) / denom;
-        return (cf_isinf(pdf) || cf_isnan(pdf)) ? PBRT_F(0.0) : pdf;
+        return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / pbrt_sphere_area(s), si.n, wi,
+                                             v3_dist_sq(ctx->p, si.p));
     }
 
     Float sin2_theta_max = (s->radius * s->radius) / v3_dist_sq(ctx->p, p_center);
@@ -2169,10 +2159,8 @@ PbrtShapeSample pbrt_cylinder_sample_from_ctx(const PbrtCylinder *cyl,
     Float d2 = v3_len_sq(wi);
     if (d2 == PBRT_F(0.0)) return invalid;
     wi = v3_div(wi, cf_sqrt(d2));
-    Float denom = v3_abs_dot(ss.n, v3_neg(wi)) / d2;
-    if (!(denom > PBRT_F(0.0))) return invalid;
-    ss.pdf /= denom;
-    if (cf_isinf(ss.pdf) || cf_isnan(ss.pdf)) return invalid;
+    ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+    if (ss.pdf == 0) return invalid;
     return ss;
 }
 
@@ -2183,10 +2171,8 @@ Float pbrt_cylinder_pdf_from_ctx(const PbrtCylinder *cyl,
     Float t_hit = PBRT_F(0.0);
     if (!pbrt_cylinder_intersect(cyl, ray, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si, &t_hit))
         return PBRT_F(0.0);
-    Float denom = pbrt_cylinder_area(cyl) * v3_abs_dot(si.n, v3_neg(wi));
-    if (!(denom > PBRT_F(0.0))) return PBRT_F(0.0);
-    Float pdf = v3_dist_sq(ctx->p, si.p) / denom;
-    return (cf_isinf(pdf) || cf_isnan(pdf)) ? PBRT_F(0.0) : pdf;
+    return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / pbrt_cylinder_area(cyl), si.n, wi,
+                                         v3_dist_sq(ctx->p, si.p));
 }
 
 /* --- Disk --- */
@@ -2311,10 +2297,8 @@ PbrtShapeSample pbrt_disk_sample_from_ctx(const PbrtDisk *d,
     Float d2 = v3_len_sq(wi);
     if (d2 == PBRT_F(0.0)) return invalid;
     wi = v3_div(wi, cf_sqrt(d2));
-    Float denom = v3_abs_dot(ss.n, v3_neg(wi)) / d2;
-    if (!(denom > PBRT_F(0.0))) return invalid;
-    ss.pdf /= denom;
-    if (cf_isinf(ss.pdf) || cf_isnan(ss.pdf)) return invalid;
+    ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+    if (ss.pdf == 0) return invalid;
     return ss;
 }
 
@@ -2325,10 +2309,8 @@ Float pbrt_disk_pdf_from_ctx(const PbrtDisk *d,
     Float t_hit = PBRT_F(0.0);
     if (!pbrt_disk_intersect(d, ray, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si, &t_hit))
         return PBRT_F(0.0);
-    Float denom = pbrt_disk_area(d) * v3_abs_dot(si.n, v3_neg(wi));
-    if (!(denom > PBRT_F(0.0))) return PBRT_F(0.0);
-    Float pdf = v3_dist_sq(ctx->p, si.p) / denom;
-    return (cf_isinf(pdf) || cf_isnan(pdf)) ? PBRT_F(0.0) : pdf;
+    return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / pbrt_disk_area(d), si.n, wi,
+                                         v3_dist_sq(ctx->p, si.p));
 }
 
 /* ============================================================================

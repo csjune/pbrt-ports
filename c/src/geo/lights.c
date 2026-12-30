@@ -1181,10 +1181,8 @@ static LShapeSample lshape_sample_area_to_solid_angle(const PbrtLightShape *sh,
     Float d2 = v3_len_sq(wi);
     if (d2 == PBRT_F(0.0)) { ss.valid = false; return ss; }
     wi = v3_div(wi, cf_sqrt(d2));
-    Float cos_l = v3_abs_dot(ss.n, v3_neg(wi));
-    if (cos_l == PBRT_F(0.0)) { ss.valid = false; return ss; }
-    ss.pdf *= d2 / cos_l;
-    if (!cf_isfinite(ss.pdf) || ss.pdf <= PBRT_F(0.0)) ss.valid = false;
+    ss.pdf = pbrt_area_to_solid_angle_pdf(ss.pdf, ss.n, wi, d2);
+    ss.valid = ss.pdf > 0;
     return ss;
 }
 
@@ -1241,10 +1239,10 @@ static LShapeSample lshape_sample_from_ctx(const PbrtLightShape *sh,
         Float pdf = PBRT_F(1.0);
         if (v3_len_sq(ctx.ns) > PBRT_F(0.0)) {
             Float w[4] = {
-                cf_max(PBRT_F(0.01), v3_abs_dot(v00, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v10, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v01, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v11, ctx.ns))
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v00, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v10, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v01, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v11, ctx.ns))
             };
             u = pbrt_sample_bilinear(u, w);
             pdf *= pbrt_bilinear_pdf(u, w);
@@ -1360,10 +1358,8 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
         if (sa < PBRT_TRI_MIN_SPH_AREA || sa > PBRT_TRI_MAX_SPH_AREA) {
             LShapeHit hit = lshape_intersect_tri(sh, ctx_spawn_ray(ctx, wi));
             if (!hit.hit) return PBRT_F(0.0);
-            Float cos_l = v3_abs_dot(hit.n, v3_neg(wi));
-            if (cos_l == PBRT_F(0.0)) return PBRT_F(0.0);
-            Float pdf = (PBRT_F(1.0) / sh->area) * (v3_dist_sq(ctx.p, hit.p) / cos_l);
-            return cf_isfinite(pdf) ? pdf : PBRT_F(0.0);
+            return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / sh->area, hit.n, wi,
+                                                 v3_dist_sq(ctx.p, hit.p));
         }
         Float pdf = PBRT_F(1.0) / sa;
         if (v3_len_sq(ctx.ns) > PBRT_F(0.0)) {
@@ -1383,7 +1379,7 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
         Float sa = pbrt_spherical_quad_area(v00, v10, v11, v01);
         if (!sh->blp.is_rectangle || sh->blp.emission_distrib != nullptr ||
             sa <= PBRT_BLP_MIN_SPH_AREA) {
-            Float cos_l = v3_abs_dot(hit.n, v3_neg(wi));
+            Float cos_l = v3_abs_dot_normal(wi, hit.n);
             if (cos_l == PBRT_F(0.0)) return PBRT_F(0.0);
             Float pdf = lshape_pdf_area(sh, hit.uv) * (v3_dist_sq(ctx.p, hit.p) / cos_l);
             return cf_isfinite(pdf) ? pdf : PBRT_F(0.0);
@@ -1391,10 +1387,10 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
         Float pdf = PBRT_F(1.0) / sa;
         if (v3_len_sq(ctx.ns) > PBRT_F(0.0)) {
             Float w[4] = {
-                cf_max(PBRT_F(0.01), v3_abs_dot(v00, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v10, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v01, ctx.ns)),
-                cf_max(PBRT_F(0.01), v3_abs_dot(v11, ctx.ns))
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v00, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v10, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v01, ctx.ns)),
+                cf_max(PBRT_F(0.01), v3_abs_dot_normal(v11, ctx.ns))
             };
             Vec2f u = pbrt_invert_spherical_rectangle_sample(ctx.p, p00, v3_sub(p10, p00),
                                                              v3_sub(p01, p00), hit.p);
@@ -1412,10 +1408,8 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
         if (v3_dist_sq(p_org, pc) <= r * r) {
             LShapeHit hit = lshape_intersect_sphere(sh, ctx_spawn_ray(ctx, wi));
             if (!hit.hit) return PBRT_F(0.0);
-            Float cos_l = v3_abs_dot(hit.n, v3_neg(wi));
-            if (cos_l == PBRT_F(0.0)) return PBRT_F(0.0);
-            Float pdf = (PBRT_F(1.0) / sh->area) * (v3_dist_sq(ctx.p, hit.p) / cos_l);
-            return cf_isfinite(pdf) ? pdf : PBRT_F(0.0);
+            return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / sh->area, hit.n, wi,
+                                                 v3_dist_sq(ctx.p, hit.p));
         }
         /* Outside sphere: return general cone solid-angle PDF (matches v4 Sphere::PDF) */
         Float sin2_theta_max = (r * r) / v3_dist_sq(ctx.p, pc);
@@ -1430,10 +1424,8 @@ static Float lshape_pdf_from_ctx(const PbrtLightShape *sh, PbrtLightSampleCtx ct
     case PBRT_LSHAPE_CYLINDER: {
         LShapeHit hit = lshape_intersect(sh, ctx_spawn_ray(ctx, wi));
         if (!hit.hit) return PBRT_F(0.0);
-        Float cos_l = v3_abs_dot(hit.n, v3_neg(wi));
-        if (cos_l == PBRT_F(0.0)) return PBRT_F(0.0);
-        Float pdf = (PBRT_F(1.0) / sh->area) * (v3_dist_sq(ctx.p, hit.p) / cos_l);
-        return cf_isfinite(pdf) ? pdf : PBRT_F(0.0);
+        return pbrt_area_to_solid_angle_pdf(PBRT_F(1.0) / sh->area, hit.n, wi,
+                                             v3_dist_sq(ctx.p, hit.p));
     }
 
     case PBRT_LSHAPE_NONE:
@@ -1489,7 +1481,7 @@ static Float eval_light_bounds_importance(Bounds3f bounds, Vec3f w, Float phi,
     Float d2 = cf_max(raw_d2, v3_len(bounds3f_diagonal(bounds)) * PBRT_F(0.5));
     if (d2 == PBRT_F(0.0)) d2 = PBRT_F(1e-12);
 
-    Vec3f wi = (raw_d2 > PBRT_F(0.0)) ? v3_scale(diff, PBRT_F(1.0) / cf_sqrt(raw_d2)) : vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+    Vec3f wi = (raw_d2 > PBRT_F(0.0)) ? v3_div(diff, cf_sqrt(raw_d2)) : vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
     Float cos_theta_w = v3_dot(w, wi);
     if (two_sided) cos_theta_w = cf_fabs(cos_theta_w);
     Float sin_theta_w = cf_safe_sqrt(PBRT_F(1.0) - cos_theta_w * cos_theta_w);
@@ -1506,7 +1498,7 @@ static Float eval_light_bounds_importance(Bounds3f bounds, Vec3f w, Float phi,
 
     Float importance = cf_min(phi * cos_thetap / d2, PBRT_FLOAT_MAX);
     if (v3_len_sq(n) > PBRT_F(0.0)) {
-        Float cos_theta_i = v3_abs_dot(wi, n);
+        Float cos_theta_i = v3_abs_dot_normal(wi, n);
         Float sin_theta_i = cf_safe_sqrt(PBRT_F(1.0) - cos_theta_i * cos_theta_i);
         Float cos_thetap_i = cos_sub_clamped(sin_theta_i, cos_theta_i, sin_theta_b, cos_theta_b);
         importance *= cos_thetap_i;
@@ -2146,7 +2138,7 @@ SampledSpectrum pbrt_light_l_area(const PbrtLight *l, Vec3f p, Vec3f n, Vec2f uv
                                   PbrtLightAlphaFn alpha_fn, void *alpha_ctx) {
     if (!l || l->kind != PBRT_LIGHT_DIFFUSE_AREA)
         return spec_zero();
-    if (!l->two_sided && v3_dot(n, w) < PBRT_F(0.0))
+    if (!l->two_sided && v3_dot_normal(w, n) < PBRT_F(0.0))
         return spec_zero();
     if (area_alpha_masked(l, p, uv, alpha_fn, alpha_ctx))
         return spec_zero();
@@ -2594,8 +2586,8 @@ void pbrt_light_pdf_le_pos(const PbrtLight *l, Vec3f p, Vec3f n, Vec2f uv, Vec3f
     }
     Float ppos = lshape_pdf_area(&l->shape, uv);
     Float pdir = l->two_sided
-                   ? (pbrt_cosine_hemisphere_pdf(v3_abs_dot(n, w)) * PBRT_F(0.5))
-                   : pbrt_cosine_hemisphere_pdf(cf_max(PBRT_F(0.0), v3_dot(n, w)));
+                   ? (pbrt_cosine_hemisphere_pdf(v3_abs_dot_normal(w, n)) * PBRT_F(0.5))
+                   : pbrt_cosine_hemisphere_pdf(cf_max(PBRT_F(0.0), v3_dot_normal(w, n)));
     if (out_pdf_pos) *out_pdf_pos = ppos;
     if (out_pdf_dir) *out_pdf_dir = pdir;
 }

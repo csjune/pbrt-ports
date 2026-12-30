@@ -1433,13 +1433,8 @@ pub const LightShape = struct {
             return ss;
         }
         wi = wi.div(m.cfSqrt(d2));
-        const cos_l = Vec3.absDot(ss.n, wi.neg());
-        if (cos_l == 0.0) {
-            ss.valid = false;
-            return ss;
-        }
-        ss.pdf *= d2 / cos_l;
-        if (!m.cfIsfinite(ss.pdf) or ss.pdf <= 0.0) ss.valid = false;
+        ss.pdf = shapes.areaToSolidAnglePdf(ss.pdf, ss.n, wi, d2);
+        ss.valid = ss.pdf > 0;
         return ss;
     }
 
@@ -1509,10 +1504,10 @@ pub const LightShape = struct {
                 var pdf_val: Float = 1.0;
                 if (ctx.ns.lenSq() > 0.0) {
                     const w = [4]Float{
-                        types.fmax(0.01, Vec3.absDot(v00, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v10, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v01, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v11, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v00, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v10, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v01, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v11, ctx.ns)),
                     };
                     u = samp.sampleBilinear(u, w);
                     pdf_val *= samp.bilinearPdf(u, w);
@@ -1621,10 +1616,7 @@ pub const LightShape = struct {
                 if (sa < tri_min_sph_area or sa > tri_max_sph_area) {
                     const hit = self.intersectTri(t, ctx.spawnRay(wi));
                     if (!hit.hit) return 0.0;
-                    const cos_l = Vec3.absDot(hit.n, wi.neg());
-                    if (cos_l == 0.0) return 0.0;
-                    const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
-                    return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                    return shapes.areaToSolidAnglePdf(1.0 / self.area, hit.n, wi, Vec3.distSq(ctx.p, hit.p));
                 }
                 var pdf_val = 1.0 / sa;
                 if (ctx.ns.lenSq() > 0.0) {
@@ -1647,7 +1639,7 @@ pub const LightShape = struct {
                 const v11 = p11.sub(ctx.p).norm();
                 const sa = shapes.sphericalQuadArea(v00, v10, v11, v01);
                 if (!b.is_rectangle or b.emission_distrib != null or sa <= blp_min_sph_area) {
-                    const cos_l = Vec3.absDot(hit.n, wi.neg());
+                    const cos_l = Vec3.absDotNormal(wi, hit.n);
                     if (cos_l == 0.0) return 0.0;
                     const pdf_val = self.pdfArea(hit.uv) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
                     return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
@@ -1655,10 +1647,10 @@ pub const LightShape = struct {
                 var pdf_val = 1.0 / sa;
                 if (ctx.ns.lenSq() > 0.0) {
                     const w = [4]Float{
-                        types.fmax(0.01, Vec3.absDot(v00, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v10, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v01, ctx.ns)),
-                        types.fmax(0.01, Vec3.absDot(v11, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v00, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v10, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v01, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDotNormal(v11, ctx.ns)),
                     };
                     const u = shapes.invertSphericalRectangleSample(ctx.p, p00, p10.sub(p00), p01.sub(p00), hit.p);
                     pdf_val *= samp.bilinearPdf(u, w);
@@ -1675,10 +1667,7 @@ pub const LightShape = struct {
                 if (Vec3.distSq(p_org, pc) <= r * r) {
                     const hit = self.intersectSphere(s, ctx.spawnRay(wi));
                     if (!hit.hit) return 0.0;
-                    const cos_l = Vec3.absDot(hit.n, wi.neg());
-                    if (cos_l == 0.0) return 0.0;
-                    const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
-                    return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                    return shapes.areaToSolidAnglePdf(1.0 / self.area, hit.n, wi, Vec3.distSq(ctx.p, hit.p));
                 }
                 // Outside sphere: general cone solid-angle PDF (matches v4 Sphere::PDF).
                 const sin2_theta_max = (r * r) / Vec3.distSq(ctx.p, pc);
@@ -1690,10 +1679,7 @@ pub const LightShape = struct {
             .disk, .cylinder => {
                 const hit = self.intersect(ctx.spawnRay(wi));
                 if (!hit.hit) return 0.0;
-                const cos_l = Vec3.absDot(hit.n, wi.neg());
-                if (cos_l == 0.0) return 0.0;
-                const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
-                return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                return shapes.areaToSolidAnglePdf(1.0 / self.area, hit.n, wi, Vec3.distSq(ctx.p, hit.p));
             },
             .none => return 0.0,
         }
@@ -1818,7 +1804,7 @@ fn evalLightBoundsImportance(
     var d2 = types.fmax(raw_d2, b.diagonal().len() * 0.5);
     if (d2 == 0.0) d2 = 1e-12;
 
-    const wi = if (raw_d2 > 0.0) diff.scale(1.0 / m.cfSqrt(raw_d2)) else Vec3.zero();
+    const wi = if (raw_d2 > 0.0) diff.div(m.cfSqrt(raw_d2)) else Vec3.zero();
     var cos_theta_w = Vec3.dot(w, wi);
     if (two_sided) cos_theta_w = m.cfFabs(cos_theta_w);
     const sin_theta_w = m.cfSafeSqrt(1.0 - cos_theta_w * cos_theta_w);
@@ -1834,7 +1820,7 @@ fn evalLightBoundsImportance(
 
     var imp = types.fmin(phi * cos_thetap / d2, types.float_max);
     if (n.lenSq() > 0.0) {
-        const cos_theta_i = Vec3.absDot(wi, n);
+        const cos_theta_i = Vec3.absDotNormal(wi, n);
         const sin_theta_i = m.cfSafeSqrt(1.0 - cos_theta_i * cos_theta_i);
         const cos_thetap_i = cosSubClamped(sin_theta_i, cos_theta_i, sin_theta_b, cos_theta_b);
         imp *= cos_thetap_i;
@@ -3408,7 +3394,7 @@ pub const DiffuseAreaLight = struct {
         alpha_fn: ?AlphaEvalFn,
         alpha_ctx: ?*anyopaque,
     ) SampledSpectrum {
-        if (!self.two_sided and Vec3.dot(n, w) < 0.0) return spec.specZero();
+        if (!self.two_sided and Vec3.dotNormal(w, n) < 0.0) return spec.specZero();
         if (self.alphaMasked(p, uv, alpha_fn, alpha_ctx)) return spec.specZero();
         if (self.image) |*im| {
             const uv_flip = Vec2.init(uv.x, 1.0 - uv.y);
@@ -3506,9 +3492,9 @@ pub const DiffuseAreaLight = struct {
     pub fn pdfLePos(self: *const DiffuseAreaLight, n: Vec3, uv: Vec2, w: Vec3) LightPdfLe {
         const ppos = self.shape.pdfArea(uv);
         const pdir = if (self.two_sided)
-            (samp.cosineHemispherePdf(Vec3.absDot(n, w)) * 0.5)
+            (samp.cosineHemispherePdf(Vec3.absDotNormal(w, n)) * 0.5)
         else
-            samp.cosineHemispherePdf(types.fmax(0.0, Vec3.dot(n, w)));
+            samp.cosineHemispherePdf(types.fmax(0.0, Vec3.dotNormal(w, n)));
         return .{ .pdf_pos = ppos, .pdf_dir = pdir };
     }
 
@@ -4652,6 +4638,36 @@ test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
     }
     try t.expectEqual(@as(Float, 0.0), wpc.pdf(Vec2.init(0.05, 0.05), win));
     try t.expect(wpc.windowDensity(Vec2.init(0.05, 0.05), win) > 0.0);
+}
+
+test "triangle fallback divides by the rounded solid angle Jacobian" {
+    var positions = [_]Vec3{ Vec3.init(-1, -1, 223), Vec3.init(1, -1, 223), Vec3.init(0, 1, 223) };
+    var indices = [_]i32{ 0, 1, 2 };
+    const mesh = shapes.TriangleMesh{ .p = &positions, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+    const ctx = shapes.ShapeSampleContext{};
+    const u = Vec2.init(0.5, 0.5);
+    const wi = Vec3.init(0, 0, 1);
+    const jacobian: Float = 1.0 / (223.0 * 223.0);
+    const expected: Float = 0.5 / jacobian;
+    const sample = shapes.triangleSampleFromCtx(&mesh, 0, &ctx, u);
+    try std.testing.expect(sample.valid);
+    try std.testing.expectEqual(expected, sample.pdf);
+    try std.testing.expectEqual(expected, shapes.trianglePdfFromCtx(&mesh, 0, &ctx, wi));
+
+    const tri = LightShape.triangle(positions[0], positions[1], positions[2], null, null, 0, false);
+    var light = try Light.initDiffuseArea(std.testing.allocator, Transform.identity(), tri, SpecParam.constant(1), null, false, null, 1, true, -1, false, -1);
+    defer light.deinit(std.testing.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const ref = LightSampleContext.point(ctx.p, 0);
+    const li = light.sampleLi(ref, u, &swl, false, null, null);
+    try std.testing.expect(li.valid);
+    try std.testing.expectEqual(expected, li.pdf);
+    try std.testing.expectEqual(expected, light.pdfLi(ref, wi, false));
+
+    // The 0.1-degree guard is a float literal even in the double renderer.
+    const octant = [3]Vec3{ Vec3.init(1, 0, 0), Vec3.init(0, 1, 0), Vec3.init(0, 0, 1) };
+    const edge = Vec3.init(1, 0, 0.00175).norm();
+    try std.testing.expectEqual(@as(Float, 0), shapes.invertSphericalTriangleSample(octant, ctx.p, edge).x);
 }
 
 test "light disk position PDF uses the exact scene radius" {

@@ -1532,6 +1532,45 @@ Shape "trianglemesh" "point3 P" [{light}] "integer indices" [0 1 2 0 2 3]
                                control=scene(0, 'bvh', shape))
 
 
+def instance_depth(fp64):
+    # Advancing the object-space origin shortens the local ray. The center
+    # emitter is at t=4, in front of the instance at t=5 (local t=2).
+    # Its neighbors see the dark instance. The outer rays miss it entirely.
+    z = 1 << (52 if fp64 else 23)
+    flags = ('--disable-pixel-jitter', '--disable-wavelength-jitter')
+    for name, transform in (
+            ('static', f'Translate 0 0 -{z}'),
+            ('moving', f'''ActiveTransform StartTime
+    Translate -0.125 0 -{z}
+    ActiveTransform EndTime
+    Translate 0.125 0 -{z}
+    ActiveTransform All''')):
+        text = f'''Option "rendercoordsys" "world"
+LookAt 0 0 5 0 0 0 0 1 0
+Camera "perspective" "float fov" 18
+Film "rgb" "bool savefp16" false "integer xresolution" 5 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 1
+PixelFilter "box"
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+ObjectBegin "screen"
+    Shape "trianglemesh" "integer indices" [0 1 2]
+        "point3 P" [-4.75 -2 {z} 4.75 -2 {z} 0 2 {z}]
+ObjectEnd
+AttributeBegin
+    {transform}
+    ObjectInstance "screen"
+AttributeEnd
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [0 1 0] "bool twosided" true
+    Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-1 -1 1 1 -1 1 0 1 1]
+AttributeEnd
+AreaLightSource "diffuse" "rgb L" [1 0 0] "bool twosided" true
+Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-16 -5 -1 16 -5 -1 0 5 -1]
+'''
+        yield Case(f'instance-depth/{name}', text, flags=flags, size=(5, 1), mask='10101')
+
+
 def closest_hits():
     # Both surfaces cover the center. Their material is the only visible
     # evidence of which primitive won the equal-distance comparison.
@@ -1933,6 +1972,7 @@ def cases(fp64=False):
     yield from shadow_limits(fp64)
     yield from quad_shadows(fp64)
     yield from imported_instances()
+    yield from instance_depth(fp64)
     yield from closest_hits()
     yield from packet_ties()
     yield from shared_edge_ties()

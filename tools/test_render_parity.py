@@ -32,7 +32,7 @@ class CaseTests(unittest.TestCase):
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
-                'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 5,
+                'edge': 12, 'slab': 72, 'instance': 36, 'instance-depth': 2, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
                 self.assertTrue(c.seeds and all(c.size), c.name)
@@ -45,10 +45,16 @@ class CaseTests(unittest.TestCase):
                     self.assertTrue(c.seed_key)
                     self.assertNotEqual(c.control_seed, c.seeds[0])
                     self.assertEqual(c.text.split('Film ', 1)[-1], c.control.split('Film ', 1)[-1])
+                elif c.name.startswith('instance-depth/'):
+                    self.assertEqual(c.mask, '10101')
+                    self.assertEqual(c.text.count('ObjectInstance "screen"'), 1)
+                    self.assertIn(f'0 -{1 << (52 if fp64 else 23)}\n', c.text)
+                    self.assertEqual('ActiveTransform' in c.text, c.name.endswith('/moving'))
+                    self.assertIn('--disable-pixel-jitter', c.flags)
                 elif c.name.startswith('spectrum/'):
                     table = dict(c.files)['samples.spd'].decode('ascii').split()
                     self.assertEqual(len(table), 26)
-                    self.assertEqual(table[::2][::12], ['450', '650'])
+                    self.assertEqual([table[0], table[-2]], ['450', '650'])
                     self.assertIn('465.5', table)
                     if c.name.endswith('/bounds'):
                         file_scene, inline = c.text, c.control
@@ -276,7 +282,8 @@ class CaseTests(unittest.TestCase):
         a, b = list(cases()), list(cases(True))
         different = [c.name for c, d in zip(a, b, strict=True) if c.text != d.text]
         self.assertTrue(different)
-        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/',
+        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'instance-depth/', 'curve/',
+                                             'shadow/', 'oblique/',
                                              'emitter/', 'photon-grid/', 'displacement/', 'nanovdb/'))
                             for name in different))
         for fp64, exponent in ((False, -130), (True, -1026)):

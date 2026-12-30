@@ -7,6 +7,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.scattering
 use render.procedural
+use render.spherical_rectangle
 use std.native as mem
 
 // When present, face IDs immediately follow the 3*n_tris vertex indices.
@@ -66,37 +67,95 @@ pub fn bilinear_area(shape: usize) -> f64 {
     let p01: rec.Vec3f = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P01)
     let p10: rec.Vec3f = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P10)
     let p11: rec.Vec3f = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P11)
-    let B: rec.Vec3f = linalg_shims.vec3_sub(p10, p00)
-    let C: rec.Vec3f = linalg_shims.vec3_sub(p01, p00)
-    let E: rec.Vec3f = linalg_shims.vec3_sub(p11, p01)
-    let D: rec.Vec3f = linalg_shims.vec3_sub(E, B)
-    var i: i32 = 0
-    var sum: f64 = 0.0
-    var acc: f64 = 0.0
-    loop {
-        let x: i32 = (i as u32 / 3 as u32) as i32
-        let y: i32 = (i as u32 % 3 as u32) as i32
-        let xf: f64 = x as u32 as f64
-        let yf: f64 = y as u32 as f64
-        let xc: f64 = xf + 0.5
-        let yc: f64 = yf + 0.5
-        let u: f64 = xc / 3.0
-        let v: f64 = yc / 3.0
-        let ud: rec.Vec3f = linalg_shims.vec3_scale(D, u)
-        let vd: rec.Vec3f = linalg_shims.vec3_scale(D, v)
-        let dpdu: rec.Vec3f = linalg_shims.vec3_add(B, vd)
-        let dpdv: rec.Vec3f = linalg_shims.vec3_add(C, ud)
-        let cross: rec.Vec3f = linalg_shims.vec3_cross(dpdu, dpdv)
-        let len_value: f64 = linalg_shims.vec3_len(cross)
-        acc = sum + len_value
-        let next: i32 = i + 1
-        if !(next as u32 < 9 as u32) {
-            break
-        }
-        i = next
-        sum = acc
+    if spherical_rectangle.rectangular(p00, p01, p10, p11) {
+        let a = linalg_shims.vec3_len(linalg_shims.vec3_sub(p01, p00))
+        let b = linalg_shims.vec3_len(linalg_shims.vec3_sub(p10, p00))
+        return a * b
     }
-    return acc / 9.0
+
+    // Construct the same 3 by 3 grid and sum the crossed diagonals.
+    // Replacing the cells by midpoint Jacobians changes the rounded flux.
+    let grid = mem.stack(384, 16)
+    var i: usize = 0
+    while i < 16 {
+        let u = (i / 4) as f64 / 3.0
+        let v = (i % 4) as f64 / 3.0
+        let pt = v3_lerp(u, v3_lerp(v, p00, p01), v3_lerp(v, p10, p11))
+        codec.write_vec3f(grid + i * layout.VEC3F_SIZE, pt)
+        i = i + 1
+    }
+    var area: f64 = 0.0
+    var cell: usize = 0
+    while cell < 9 {
+        let q = grid + (cell + cell / 3) * layout.VEC3F_SIZE
+        let a = linalg_shims.vec3_sub(codec.read_vec3f(q + 5 * layout.VEC3F_SIZE), codec.read_vec3f(q))
+        let b = linalg_shims.vec3_sub(codec.read_vec3f(q + 4 * layout.VEC3F_SIZE), codec.read_vec3f(q + layout.VEC3F_SIZE))
+        area = area + 0.5 as f64 * linalg_shims.vec3_len(linalg_shims.vec3_cross(a, b))
+        cell = cell + 1
+    }
+    return area
+}
+
+// Only coincident corners collapse a patch to a triangle.
+fn same_corner(a: rec.Vec3f, b: rec.Vec3f) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+fn oriented_patch_normal(du: rec.Vec3f, dv: rec.Vec3f, supplied: bool, shade: rec.Vec3f, reverse: bool) -> rec.Vec3f {
+    let n = linalg_shims.vec3_normalize(linalg_shims.vec3_cross(du, dv))
+    if supplied {
+        return linalg_shims.vec3_face_forward(n, shade)
+    }
+    return if reverse { linalg_shims.vec3_neg(n) } else { n }
+}
+
+fn normal_sum(a: rec.Vec3f, b: rec.Vec3f, c: rec.Vec3f, d: rec.Vec3f) -> rec.Vec3f {
+    return linalg_shims.vec3_add(linalg_shims.vec3_add(linalg_shims.vec3_add(a, b), c), d)
+}
+
+pub fn bilinear_normal_bounds(shape: usize) -> rec.DirectionCone {
+    let all = rec.DirectionCone { axis: linalg_shims.vec3_make(0.0, 0.0, 1.0), cos_theta: -1.0 }
+    let d = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
+    if d == 0 {
+        return all
+    }
+    let p00 = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P00)
+    let p10 = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P10)
+    let p01 = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P01)
+    let p11 = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_P11)
+    let supplied = mem.load_i32(d + layout.BILINEAR_PATCH_DATA_HAS_NORMALS) != 0
+    let orient = mem.load_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT)
+    let swaps = mem.load_i32(shape + layout.PBRT_SHAPE_SWAPS_HANDEDNESS)
+    let reverse = ((orient ^ swaps) & 1) != 0
+    var a = rec.zero_vec3f()
+    var b = rec.zero_vec3f()
+    var c = rec.zero_vec3f()
+    var e = rec.zero_vec3f()
+    if supplied {
+        a = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_N00)
+        b = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_N10)
+        c = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_N01)
+        e = codec.read_vec3f(d + layout.BILINEAR_PATCH_DATA_N11)
+    }
+    if same_corner(p00, p10) || same_corner(p10, p11) || same_corner(p11, p01) || same_corner(p01, p00) {
+        let du = linalg_shims.vec3_sub(v3_lerp(0.5, p10, p11), v3_lerp(0.5, p00, p01))
+        let dv = linalg_shims.vec3_sub(v3_lerp(0.5, p01, p11), v3_lerp(0.5, p00, p10))
+        let shade = linalg_shims.vec3_scale(normal_sum(a, b, c, e), 0.25)
+        let axis = oriented_patch_normal(du, dv, supplied, shade, reverse)
+        return rec.DirectionCone { axis: linalg_shims.vec3_normalize(axis), cos_theta: 1.0 }
+    }
+    let n00 = oriented_patch_normal(linalg_shims.vec3_sub(p10, p00), linalg_shims.vec3_sub(p01, p00), supplied, a, reverse)
+    let n10 = oriented_patch_normal(linalg_shims.vec3_sub(p11, p10), linalg_shims.vec3_sub(p00, p10), supplied, b, reverse)
+    let n01 = oriented_patch_normal(linalg_shims.vec3_sub(p00, p01), linalg_shims.vec3_sub(p11, p01), supplied, c, reverse)
+    let n11 = oriented_patch_normal(linalg_shims.vec3_sub(p01, p11), linalg_shims.vec3_sub(p10, p11), supplied, e, reverse)
+    let n = linalg_shims.vec3_normalize(normal_sum(n00, n10, n01, n11))
+    if !(linalg_shims.vec3_len_sq(n) > 0.0) {
+        return all
+    }
+    let lo = ffi.minnum_f64(linalg_shims.vec3_dot(n, n00), linalg_shims.vec3_dot(n, n01))
+    let hi = ffi.minnum_f64(linalg_shims.vec3_dot(n, n10), linalg_shims.vec3_dot(n, n11))
+    let ct = float_bits.clampf(ffi.minnum_f64(lo, hi), -1.0, 1.0)
+    return rec.DirectionCone { axis: linalg_shims.vec3_normalize(n), cos_theta: ct }
 }
 
 // Pack a BilinearPatch PbrtShape (kind==3) into a 64-byte 1-cache-line HotBLP record

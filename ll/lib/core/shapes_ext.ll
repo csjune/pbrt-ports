@@ -173,8 +173,11 @@ comp:
   ret %struct.Bounds3f %b4
 }
 
+declare i1 @pbrt_patch_rectangular(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+
 define dso_local float @pbrt_bilinear_area(ptr readonly captures(none) %shape) nounwind memory(read) {
 entry:
+  %grid = alloca [16 x %struct.Vec3f], align 16
   %ep = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
   %d = load ptr, ptr %ep, align 8
   %bad = icmp eq ptr %d, null
@@ -182,46 +185,195 @@ entry:
 ret0:
   ret float 0.0
 comp:
-  %f0 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 0
-  %f1 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 1
-  %f2 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 2
-  %f3 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 3
-  %p00 = load %struct.Vec3f, ptr %f0, align 4
-  %p01 = load %struct.Vec3f, ptr %f1, align 4
-  %p10 = load %struct.Vec3f, ptr %f2, align 4
-  %p11 = load %struct.Vec3f, ptr %f3, align 4
-  ; pbrt-v4 sums half the lengths of the crossed diagonals on a 3x3
-  ; grid. For a bilinear surface that is exactly the midpoint Jacobian
-  ; of each cell times 1/9. Only used for power / light selection.
-  %B = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
-  %C = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
-  %E = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
-  %D = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %E, %struct.Vec3f %B)
-  br label %cells
-cells:
-  %i = phi i32 [ 0, %comp ], [ %next, %cells ]
-  %sum = phi float [ 0.0, %comp ], [ %acc, %cells ]
-  %x = udiv i32 %i, 3
-  %y = urem i32 %i, 3
-  %xf = uitofp i32 %x to float
-  %yf = uitofp i32 %y to float
-  %xc = fadd float %xf, 0.5
-  %yc = fadd float %yf, 0.5
-  %u = fdiv float %xc, 3.0
-  %v = fdiv float %yc, 3.0
-  %ud = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %D, float %u)
-  %vd = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %D, float %v)
-  %dpdu = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %B, %struct.Vec3f %vd)
-  %dpdv = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %C, %struct.Vec3f %ud)
-  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu, %struct.Vec3f %dpdv)
-  %len = call float @pbrt_vec3_len(%struct.Vec3f %cross)
-  %acc = fadd float %sum, %len
-  %next = add i32 %i, 1
-  %more = icmp ult i32 %next, 9
-  br i1 %more, label %cells, label %done
-done:
-  %area = fdiv float %acc, 9.0
+  %corners = load [4 x %struct.Vec3f], ptr %d, align 4
+  %p00 = extractvalue [4 x %struct.Vec3f] %corners, 0
+  %p01 = extractvalue [4 x %struct.Vec3f] %corners, 1
+  %p10 = extractvalue [4 x %struct.Vec3f] %corners, 2
+  %p11 = extractvalue [4 x %struct.Vec3f] %corners, 3
+  %rect = call i1 @pbrt_patch_rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  br i1 %rect, label %rectangle, label %points
+rectangle:
+  %a = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %b = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %la = call float @pbrt_vec3_len(%struct.Vec3f %a)
+  %lb = call float @pbrt_vec3_len(%struct.Vec3f %b)
+  %area = fmul float %la, %lb
   ret float %area
+points:
+  ; Build the 4 by 4 grid first. A midpoint Jacobian per cell is
+  ; equivalent in real arithmetic but changes the rounded light flux.
+  %i = phi i64 [ 0, %comp ], [ %next, %points ]
+  %x = lshr i64 %i, 2
+  %y = and i64 %i, 3
+  %xf = uitofp i64 %x to float
+  %yf = uitofp i64 %y to float
+  %u = fdiv float %xf, 3.0
+  %v = fdiv float %yf, 3.0
+  %lo = call %struct.Vec3f @v3_lerp(float %v, %struct.Vec3f %p00, %struct.Vec3f %p01)
+  %hi = call %struct.Vec3f @v3_lerp(float %v, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  %pt = call %struct.Vec3f @v3_lerp(float %u, %struct.Vec3f %lo, %struct.Vec3f %hi)
+  %dst = getelementptr %struct.Vec3f, ptr %grid, i64 %i
+  store %struct.Vec3f %pt, ptr %dst, align 4
+  %next = add nuw i64 %i, 1
+  %more = icmp ult i64 %next, 16
+  br i1 %more, label %points, label %cells
+cells:
+  %j = phi i64 [ 0, %points ], [ %j1, %cells ]
+  %sum = phi float [ 0.0, %points ], [ %acc, %cells ]
+  %row = udiv i64 %j, 3
+  %k = add nuw i64 %row, %j
+  %q00 = getelementptr %struct.Vec3f, ptr %grid, i64 %k
+  %q01 = getelementptr %struct.Vec3f, ptr %q00, i64 1
+  %q10 = getelementptr %struct.Vec3f, ptr %q00, i64 4
+  %q11 = getelementptr %struct.Vec3f, ptr %q00, i64 5
+  %v00 = load %struct.Vec3f, ptr %q00, align 4
+  %v01 = load %struct.Vec3f, ptr %q01, align 4
+  %v10 = load %struct.Vec3f, ptr %q10, align 4
+  %v11 = load %struct.Vec3f, ptr %q11, align 4
+  %d0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v11, %struct.Vec3f %v00)
+  %d1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v10, %struct.Vec3f %v01)
+  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %d0, %struct.Vec3f %d1)
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %cross)
+  %cell = fmul float %len, 0.5
+  %acc = fadd float %sum, %cell
+  %j1 = add nuw i64 %j, 1
+  %again = icmp ult i64 %j1, 9
+  br i1 %again, label %cells, label %done
+done:
+  ret float %acc
+}
+
+%struct.DirectionCone = type { %struct.Vec3f, float }
+
+define internal i1 @same_corner(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %a, 0
+  %y = extractvalue %struct.Vec3f %a, 1
+  %z = extractvalue %struct.Vec3f %a, 2
+  %u = extractvalue %struct.Vec3f %b, 0
+  %v = extractvalue %struct.Vec3f %b, 1
+  %w = extractvalue %struct.Vec3f %b, 2
+  %a0 = fcmp oeq float %x, %u
+  %a1 = fcmp oeq float %y, %v
+  %a2 = fcmp oeq float %z, %w
+  %xy = and i1 %a0, %a1
+  %xyz = and i1 %xy, %a2
+  ret i1 %xyz
+}
+
+define internal %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %du, %struct.Vec3f %dv, i1 %supplied, %struct.Vec3f %shade, i1 %reverse) nounwind memory(none) alwaysinline {
+entry:
+  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %du, %struct.Vec3f %dv)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr)
+  br i1 %supplied, label %smooth, label %geometric
+smooth:
+  %ns = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %n, %struct.Vec3f %shade)
+  ret %struct.Vec3f %ns
+geometric:
+  %nn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %n)
+  %ng = select i1 %reverse, %struct.Vec3f %nn, %struct.Vec3f %n
+  ret %struct.Vec3f %ng
+}
+
+; Keep the parameter order 00, 10, 01, 11 even though the packed
+; patch stores the two middle vertices in the opposite order.
+define internal %struct.Vec3f @patch_normal_sum(%struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c, %struct.Vec3f %d) nounwind memory(none) alwaysinline {
+entry:
+  %ab = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %a, %struct.Vec3f %b)
+  %abc = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ab, %struct.Vec3f %c)
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %abc, %struct.Vec3f %d)
+  ret %struct.Vec3f %sum
+}
+
+define dso_local %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr readonly captures(none) %shape) nounwind memory(read) {
+entry:
+  %ep = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
+  %d = load ptr, ptr %ep, align 8
+  %empty = icmp eq ptr %d, null
+  br i1 %empty, label %all, label %prepare
+prepare:
+  %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  %sp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 12
+  %r = load i32, ptr %rp, align 4
+  %s = load i32, ptr %sp, align 4
+  %orient = xor i32 %r, %s
+  %reverse = trunc i32 %orient to i1
+  %np = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 12
+  %has = load i32, ptr %np, align 4
+  %provided = icmp ne i32 %has, 0
+  br i1 %provided, label %read_normals, label %classify
+read_normals:
+  %ns = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 4
+  %nv = load [4 x %struct.Vec3f], ptr %ns, align 4
+  br label %classify
+classify:
+  %normals = phi [4 x %struct.Vec3f] [ %nv, %read_normals ], [ zeroinitializer, %prepare ]
+  %a = extractvalue [4 x %struct.Vec3f] %normals, 0
+  %b = extractvalue [4 x %struct.Vec3f] %normals, 2
+  %c = extractvalue [4 x %struct.Vec3f] %normals, 1
+  %e = extractvalue [4 x %struct.Vec3f] %normals, 3
+  %corners = load [4 x %struct.Vec3f], ptr %d, align 4
+  %p00 = extractvalue [4 x %struct.Vec3f] %corners, 0
+  %p10 = extractvalue [4 x %struct.Vec3f] %corners, 2
+  %p01 = extractvalue [4 x %struct.Vec3f] %corners, 1
+  %p11 = extractvalue [4 x %struct.Vec3f] %corners, 3
+  %t0 = call i1 @same_corner(%struct.Vec3f %p00, %struct.Vec3f %p10)
+  %t1 = call i1 @same_corner(%struct.Vec3f %p10, %struct.Vec3f %p11)
+  %t2 = call i1 @same_corner(%struct.Vec3f %p11, %struct.Vec3f %p01)
+  %t3 = call i1 @same_corner(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %t01 = or i1 %t0, %t1
+  %t23 = or i1 %t2, %t3
+  %collapsed = or i1 %t01, %t23
+  br i1 %collapsed, label %triangle, label %quad
+triangle:
+  %u0 = call %struct.Vec3f @v3_lerp(float 0.5, %struct.Vec3f %p00, %struct.Vec3f %p01)
+  %u1 = call %struct.Vec3f @v3_lerp(float 0.5, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  %v0 = call %struct.Vec3f @v3_lerp(float 0.5, %struct.Vec3f %p00, %struct.Vec3f %p10)
+  %v1 = call %struct.Vec3f @v3_lerp(float 0.5, %struct.Vec3f %p01, %struct.Vec3f %p11)
+  %du = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %u1, %struct.Vec3f %u0)
+  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
+  %sum = call %struct.Vec3f @patch_normal_sum(%struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c, %struct.Vec3f %e)
+  %average = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.25)
+  %tn = call %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %du, %struct.Vec3f %dv, i1 %provided, %struct.Vec3f %average, i1 %reverse)
+  br label %make
+quad:
+  %x0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %y0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %x1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p10)
+  %y1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p00, %struct.Vec3f %p10)
+  %x2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p00, %struct.Vec3f %p01)
+  %y2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
+  %x3 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p11)
+  %y3 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p11)
+  %n00 = call %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %x0, %struct.Vec3f %y0, i1 %provided, %struct.Vec3f %a, i1 %reverse)
+  %n10 = call %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %x1, %struct.Vec3f %y1, i1 %provided, %struct.Vec3f %b, i1 %reverse)
+  %n01 = call %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %x2, %struct.Vec3f %y2, i1 %provided, %struct.Vec3f %c, i1 %reverse)
+  %n11 = call %struct.Vec3f @oriented_patch_normal(%struct.Vec3f %x3, %struct.Vec3f %y3, i1 %provided, %struct.Vec3f %e, i1 %reverse)
+  %nsum = call %struct.Vec3f @patch_normal_sum(%struct.Vec3f %n00, %struct.Vec3f %n10, %struct.Vec3f %n01, %struct.Vec3f %n11)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nsum)
+  %len = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
+  %valid = fcmp ogt float %len, 0.0
+  br i1 %valid, label %spread, label %all
+spread:
+  %d00 = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %n00)
+  %d10 = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %n10)
+  %d01 = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %n01)
+  %d11 = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %n11)
+  %m0 = call float @llvm.minnum.f32(float %d00, float %d01)
+  %m1 = call float @llvm.minnum.f32(float %d10, float %d11)
+  %ct = call float @llvm.minnum.f32(float %m0, float %m1)
+  %lo = call float @llvm.maxnum.f32(float %ct, float -1.0)
+  %hi = call float @llvm.minnum.f32(float %lo, float 1.0)
+  br label %make
+make:
+  %raw = phi %struct.Vec3f [ %tn, %triangle ], [ %n, %spread ]
+  %cos = phi float [ 1.0, %triangle ], [ %hi, %spread ]
+  %axis = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %raw)
+  %r0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %axis, 0
+  %r1 = insertvalue %struct.DirectionCone %r0, float %cos, 1
+  ret %struct.DirectionCone %r1
+all:
+  ret %struct.DirectionCone { %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float -1.0 }
 }
 
 ; Pack a BilinearPatch PbrtShape (kind==3) into a 64-byte 1-cache-line %struct.HotBLP record

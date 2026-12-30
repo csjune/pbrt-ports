@@ -4976,6 +4976,10 @@ entry:
   ret void
 }
 
+%struct.DirectionCone = type { %struct.Vec3f, float }
+declare %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr) nounwind memory(read)
+declare float @pbrt_bilinear_area(ptr) nounwind memory(read)
+
 define internal void @test_patch_incident() nounwind {
 entry:
   %patch = alloca %struct.BilinearPatchData, align 8
@@ -4995,6 +4999,9 @@ entry:
   store i32 3, ptr %shape, align 4
   %extra = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
   store ptr %patch, ptr %extra, align 8
+  %rect_area = call float @pbrt_bilinear_area(ptr %shape)
+  %rect_ok = fcmp oeq float %rect_area, 6.0
+  call void @c_check(i1 %rect_ok)
   store %struct.PbrtLight zeroinitializer, ptr %light, align 16
   store i32 3, ptr %light, align 4
   %rgb_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 2
@@ -5041,6 +5048,41 @@ entry:
   %warped = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f { float 0.4375, float 0.75 })
   %same_warped = fcmp oeq float %base, %warped
   call void @c_check(i1 %same_warped)
+  ; v4 normal cone and 3 by 3 area for a warped patch.
+  store %struct.Vec3f zeroinitializer, ptr %patch, align 4
+  store %struct.Vec3f { float 2.0, float 0.0, float 0.0 }, ptr %p10, align 4
+  store %struct.Vec3f { float 0.0, float 2.0, float 0.0 }, ptr %p01, align 4
+  store %struct.Vec3f { float 2.6875, float 2.0, float -1.5 }, ptr %p11, align 4
+  %nb = call %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr %shape)
+  %wx = extractvalue %struct.DirectionCone %nb, 0, 0
+  %ct = extractvalue %struct.DirectionCone %nb, 1
+  %measure = call float @pbrt_bilinear_area(ptr %shape)
+  %axis_ok = fcmp oeq float %wx, f0x3E7E40E6
+  %spread_ok = fcmp oeq float %ct, f0x3F68CA1A
+  %power_ok = fcmp oeq float %measure, f0x40A803A3
+  call void @c_check(i1 %axis_ok)
+  call void @c_check(i1 %spread_ok)
+  call void @c_check(i1 %power_ok)
+  ; A collapsed edge gives one oriented normal. Vertex normals take
+  ; precedence over the reverse-orientation bit.
+  store %struct.Vec3f { float 2.0, float 0.0, float 0.0 }, ptr %p11, align 4
+  %rv = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  store i32 1, ptr %rv, align 4
+  %tri = call %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr %shape)
+  %nz = extractvalue %struct.DirectionCone %tri, 0, 2
+  %cos = extractvalue %struct.DirectionCone %tri, 1
+  %down = fcmp oeq float %nz, -1.0
+  %flat = fcmp oeq float %cos, 1.0
+  call void @c_check(i1 %down)
+  call void @c_check(i1 %flat)
+  %n00 = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 4
+  %has_n = getelementptr %struct.BilinearPatchData, ptr %patch, i64 0, i32 12
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %n00, align 4
+  store i32 1, ptr %has_n, align 4
+  %smooth = call %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr %shape)
+  %out_z = extractvalue %struct.DirectionCone %smooth, 0, 2
+  %up = fcmp oeq float %out_z, 1.0
+  call void @c_check(i1 %up)
   call void @c_end()
   ret void
 }

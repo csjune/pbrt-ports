@@ -1645,15 +1645,21 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
             if sh != 0 {
                 let sb: rec.Bounds3f = shapes.shape_bounds(sh)
                 let z = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-                let disk = mem.load_i32(sh + layout.PBRT_SHAPE_KIND) == 1
+                let shape_kind = mem.load_i32(sh + layout.PBRT_SHAPE_KIND)
                 var sw = z
-                if disk {
+                var sco: f64 = -1.0
+                if shape_kind == 1 {
                     // Disk::NormalBounds transforms the oriented normal.
                     // DirectionCone and LightBounds each normalize the axis.
                     let normal = linalg_shims.xform_apply_normal(sh + layout.PBRT_SHAPE_RENDER_FROM_OBJECT, z)
                     let reverse = (mem.load_i32(sh + layout.PBRT_SHAPE_REVERSE_ORIENT) & 1) != 0
                     let axis = if reverse { linalg_shims.vec3_neg(normal) } else { normal }
                     sw = linalg_shims.vec3_normalize(linalg_shims.vec3_normalize(axis))
+                    sco = 1.0
+                } else if shape_kind == 3 {
+                    let cone = shapes_ext.bilinear_normal_bounds(sh)
+                    sw = linalg_shims.vec3_normalize(cone.axis)
+                    sco = cone.cos_theta
                 }
                 let sa_sh: f64 = mem.load_f64(f6)
                 let sp: f64 = peak_a * ((scale * sa_sh) * 3.141592653589793)
@@ -1662,7 +1668,7 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
                 eb = sb
                 ew = sw
                 ephi = sp
-                eco = if disk { 1.0 } else { -1.0 }
+                eco = sco
                 ece = ffi.lml_cos(1.5707963267948966)
                 ets = sts
             } else {

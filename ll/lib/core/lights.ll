@@ -2578,6 +2578,7 @@ ret0:
 
 declare float @pbrt_shape_area(ptr) nounwind memory(read)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr) nounwind memory(read)
+declare %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr) nounwind memory(read)
 declare float @pbrt_shape_emitter_pdf(ptr, %struct.Vec2f, float) nounwind memory(read)
 declare float @pbrt_sphere_cone(ptr captures(none), %struct.Vec3f, %struct.Vec2f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @pbrt_shape_sample_emitter(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr) nounwind
@@ -4008,8 +4009,16 @@ shape_lb:
   %sb = call %struct.Bounds3f @pbrt_shape_bounds(ptr %sh)
   %axis_z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %shape_kind = load i32, ptr %sh, align 4
-  %is_disk = icmp eq i32 %shape_kind, 1
-  br i1 %is_disk, label %disk_normal, label %shape_cone
+  switch i32 %shape_kind, label %shape_cone [
+    i32 1, label %disk_normal
+    i32 3, label %patch_normal
+  ]
+patch_normal:
+  %pc = call %struct.DirectionCone @pbrt_bilinear_normal_bounds(ptr %sh)
+  %pw0 = extractvalue %struct.DirectionCone %pc, 0
+  %pco = extractvalue %struct.DirectionCone %pc, 1
+  %pw = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pw0)
+  br label %shape_cone
 disk_normal:
   ; DirectionCone and LightBounds each normalize the oriented disk normal.
   %xf = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 1
@@ -4023,8 +4032,8 @@ disk_normal:
   %lb_axis = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cone_axis)
   br label %shape_cone
 shape_cone:
-  %sw = phi %struct.Vec3f [ %axis_z, %shape_lb ], [ %lb_axis, %disk_normal ]
-  %sco = phi float [ -1.0, %shape_lb ], [ 1.0, %disk_normal ]
+  %sw = phi %struct.Vec3f [ %axis_z, %shape_lb ], [ %lb_axis, %disk_normal ], [ %pw, %patch_normal ]
+  %sco = phi float [ -1.0, %shape_lb ], [ 1.0, %disk_normal ], [ %pco, %patch_normal ]
   %sa_sh = load float, ptr %f6, align 4
   %sa_scale = fmul float %scale, %sa_sh
   %sa_flux = fmul float %sa_scale, f0x40490FDB

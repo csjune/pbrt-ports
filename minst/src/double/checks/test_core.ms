@@ -22,6 +22,7 @@ use render.lights
 use render.procedural
 use render.ray_interaction
 use render.shapes
+use render.shapes_ext
 use render.spherical_triangle
 use scene.lexer
 use scene.parser
@@ -3103,6 +3104,7 @@ fn test_patch_incident() {
     codec.write_pbrt_shape(shape, rec.zero_pbrt_shape())
     mem.store_i32(shape, 3)
     mem.store_usize(shape + layout.PBRT_SHAPE_EXTRA, patch)
+    c_check(shapes_ext.bilinear_area(shape) == 6.0)
     codec.write_pbrt_light(light, rec.zero_pbrt_light())
     mem.store_i32(light, 3)
     codec.write_vec3f(light + layout.PBRT_LIGHT_RGB, rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 })
@@ -3132,6 +3134,27 @@ fn test_patch_incident() {
     codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV10, rec.Vec2f { x: 1.0, y: 0.0 })
     codec.write_vec2f(patch + layout.BILINEAR_PATCH_DATA_UV11, rec.Vec2f { x: 2.0, y: 1.0 })
     c_check(base == lights.area_pdf(light, rec.Vec2f { x: 0.4375, y: 0.75 }))
+
+    // v4 normal cone and 3 by 3 area for a warped patch.
+    codec.write_vec3f(patch, rec.zero_vec3f())
+    let right = linalg_shims.vec3_make(2.0, 0.0, 0.0)
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P10, right)
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P01, linalg_shims.vec3_make(0.0, 2.0, 0.0))
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P11, linalg_shims.vec3_make(2.6875, 2.0, -1.5))
+    let cone = shapes_ext.bilinear_normal_bounds(shape)
+    c_check(cone.axis.x == mem.f64_from_bits(0x3fcfc81ce7648c0a))
+    c_check(cone.cos_theta == mem.f64_from_bits(0x3fed19432d132978))
+    c_check(shapes_ext.bilinear_area(shape) == mem.f64_from_bits(0x401500747ce0cc98))
+
+    // A collapsed edge gives one oriented normal. Vertex normals take
+    // precedence over the reverse-orientation bit.
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_P11, right)
+    mem.store_i32(shape + layout.PBRT_SHAPE_REVERSE_ORIENT, 1)
+    let tri = shapes_ext.bilinear_normal_bounds(shape)
+    c_check(tri.axis.z == -1.0 && tri.cos_theta == 1.0)
+    codec.write_vec3f(patch + layout.BILINEAR_PATCH_DATA_N00, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    mem.store_i32(patch + layout.BILINEAR_PATCH_DATA_HAS_NORMALS, 1)
+    c_check(shapes_ext.bilinear_normal_bounds(shape).axis.z == 1.0)
     c_end()
 }
 

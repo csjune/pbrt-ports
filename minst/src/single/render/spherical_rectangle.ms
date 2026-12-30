@@ -15,7 +15,7 @@ fn dist2(a: rec.Vec3f, b: rec.Vec3f) -> f32 {
     return q
 }
 
-fn rectangular(p00: rec.Vec3f, p01: rec.Vec3f, p10: rec.Vec3f, p11: rec.Vec3f) -> bool {
+pub fn rectangular(p00: rec.Vec3f, p01: rec.Vec3f, p10: rec.Vec3f, p11: rec.Vec3f) -> bool {
     let d0: f32 = dist2(p00, p01)
     let side0: bool = d0 > 0.0 as f32
     let d1: f32 = dist2(p01, p11)

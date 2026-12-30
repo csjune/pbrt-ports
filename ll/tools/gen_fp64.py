@@ -1018,6 +1018,9 @@ def patch_test_core_ll(text: str) -> str:
         ("f0x40139999A0000000", "f0x401399999999999A"),
         ("f0x401DAD20C0000000", "f0x401DAD2064BD8CF4"),
         ("f0x3EDC000000000000", "f0x3D0C000000000000"),
+        ("f0x3FCFC81CC0000000", "f0x3FCFC81CE7648C0A"),
+        ("f0x3FED194340000000", "f0x3FED19432D132978"),
+        ("f0x4015007460000000", "f0x401500747CE0CC98"),
     ):
         patch = must_replace(patch, single, double, "test_core.ll patch sampling")
     s = s[:lo] + patch + s[hi:]

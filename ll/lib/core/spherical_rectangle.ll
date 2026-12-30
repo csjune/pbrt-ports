@@ -44,7 +44,7 @@ entry:
   ret float %q
 }
 
-define internal i1 @rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11) nounwind memory(none) {
+define dso_local i1 @pbrt_patch_rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11) nounwind memory(none) {
 entry:
   %d0 = call float @dist2(%struct.Vec3f %p00, %struct.Vec3f %p01)
   %side0 = fcmp ogt float %d0, 0.0
@@ -106,7 +106,7 @@ entry:
   %p10 = load %struct.Vec3f, ptr %f10, align 4
   %f11 = getelementptr %struct.Vec3f, ptr %data, i64 3
   %p11 = load %struct.Vec3f, ptr %f11, align 4
-  %rect = call i1 @rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  %rect = call i1 @pbrt_patch_rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11)
   br i1 %rect, label %uniform, label %warp
 uniform:
   ret i1 false
@@ -583,7 +583,7 @@ entry:
   %p10 = load %struct.Vec3f, ptr %f10, align 4
   %f11 = getelementptr %struct.Vec3f, ptr %data, i64 3
   %p11 = load %struct.Vec3f, ptr %f11, align 4
-  %rect = call i1 @rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  %rect = call i1 @pbrt_patch_rectangular(%struct.Vec3f %p00, %struct.Vec3f %p01, %struct.Vec3f %p10, %struct.Vec3f %p11)
   br i1 %rect, label %directions, label %fallback
 fallback:
   ret { %struct.Vec3f, %struct.Vec2f, float } { %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, float -1.0 }

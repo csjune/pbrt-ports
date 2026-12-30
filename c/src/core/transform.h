@@ -264,7 +264,21 @@ PBRT_INLINE Float pbrt_restore_ray_parameter(Float t, Float dt) {
 }
 
 /* Transform::operator() and ApplyInverse both offset a Point3fi origin. */
-PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float *offset) {
+PBRT_INLINE Float ray_axis_error(bool affine, const Float row[4], int i, Float a, Float p, Float error) {
+    // FastTwoSum recovers the smaller operand exactly for an exact translation.
+    if (affine && row[i] == 1 && row[(i + 1) % 3] == 0 && row[(i + 2) % 3] == 0 && cf_isfinite(p)) {
+        Float b = row[3];
+        if (cf_fabs(a) >= cf_fabs(b) ? p - a == b : p - b == a) return 0;
+    }
+    return error;
+}
+
+PBRT_INLINE Float ray_origin_midpoint(Float lo, Float hi, bool geometry) {
+    Float mid = (lo + hi) * PBRT_F(0.5);
+    return geometry && cf_isinf(mid) ? lo * PBRT_F(0.5) + hi * PBRT_F(0.5) : mid;
+}
+
+PBRT_INLINE Ray mat4_apply_ray_impl(const Mat4 *m, Ray r, Float *t_max, Float *offset, bool geometry) {
     Float x = r.o.x, y = r.o.y, z = r.o.z;
     Float xp, yp, zp, wp, ex, ey, ez;
     {
@@ -282,6 +296,12 @@ PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float 
         ex = g3 * (cf_fabs(p00) + cf_fabs(p01) + cf_fabs(p02) + cf_fabs(m->m[0][3]));
         ey = g3 * (cf_fabs(p10) + cf_fabs(p11) + cf_fabs(p12) + cf_fabs(m->m[1][3]));
         ez = g3 * (cf_fabs(p20) + cf_fabs(p21) + cf_fabs(p22) + cf_fabs(m->m[2][3]));
+    }
+    if (geometry) {
+        bool affine = m->m[3][0] == 0 && m->m[3][1] == 0 && m->m[3][2] == 0 && m->m[3][3] == 1;
+        ex = ray_axis_error(affine, m->m[0], 0, x, xp, ex);
+        ey = ray_axis_error(affine, m->m[1], 1, y, yp, ey);
+        ez = ray_axis_error(affine, m->m[2], 2, z, zp, ez);
     }
     Float lx = ex == PBRT_F(0.0) ? xp : pbrt_next_float_down(xp - ex);
     Float hx = ex == PBRT_F(0.0) ? xp : pbrt_next_float_up(xp + ex);
@@ -301,7 +321,8 @@ PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float 
         hz = pbrt_next_float_up(c0 > c1 ? c0 : c1);
     }
     Vec3f d = mat4_apply_vec(m, r.d);
-    Vec3f o = vec3((lx + hx) * PBRT_F(0.5), (ly + hy) * PBRT_F(0.5), (lz + hz) * PBRT_F(0.5));
+    Vec3f o = vec3(ray_origin_midpoint(lx, hx, geometry), ray_origin_midpoint(ly, hy, geometry),
+                   ray_origin_midpoint(lz, hz, geometry));
     Float dt = 0;
     if (d.x != 0 || d.y != 0 || d.z != 0) {
         Vec3f err = v3_scale(vec3(hx - lx, hy - ly, hz - lz), PBRT_F(0.5));
@@ -309,14 +330,14 @@ PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float 
         Vec3f original = o;
         // Adding an exact zero can round a parallel ray off a shared edge.
         if (shift.x != 0)
-            o.x = (pbrt_next_float_down(lx + shift.x) +
-                   pbrt_next_float_up(hx + shift.x)) * PBRT_F(0.5);
+            o.x = ray_origin_midpoint(pbrt_next_float_down(lx + shift.x),
+                                      pbrt_next_float_up(hx + shift.x), geometry);
         if (shift.y != 0)
-            o.y = (pbrt_next_float_down(ly + shift.y) +
-                   pbrt_next_float_up(hy + shift.y)) * PBRT_F(0.5);
+            o.y = ray_origin_midpoint(pbrt_next_float_down(ly + shift.y),
+                                      pbrt_next_float_up(hy + shift.y), geometry);
         if (shift.z != 0)
-            o.z = (pbrt_next_float_down(lz + shift.z) +
-                   pbrt_next_float_up(hz + shift.z)) * PBRT_F(0.5);
+            o.z = ray_origin_midpoint(pbrt_next_float_down(lz + shift.z),
+                                      pbrt_next_float_up(hz + shift.z), geometry);
         if (t_max || offset) {
             // Project the actual displacement after interval rounding.
             dt = cf_max(0, pbrt_project_ray_offset(d, v3_sub(o, original)));
@@ -327,8 +348,12 @@ PBRT_INLINE Ray mat4_apply_ray_offset(const Mat4 *m, Ray r, Float *t_max, Float 
     return (Ray){ o, d, r.time, r.medium_id };
 }
 
+PBRT_INLINE Ray mat4_apply_geometry_ray(const Mat4 *m, Ray r, Float *t_max, Float *offset) {
+    return mat4_apply_ray_impl(m, r, t_max, offset, true);
+}
+
 PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
-    return mat4_apply_ray_offset(m, r, t_max, nullptr);
+    return mat4_apply_ray_impl(m, r, t_max, nullptr, false);
 }
 
 PBRT_INLINE Ray xf_ray(const Transform *t, Ray r) {

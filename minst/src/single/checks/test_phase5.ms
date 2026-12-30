@@ -305,7 +305,7 @@ fn test_p5_curve() {
     p5_chk(split_hit == 1)
     let split_t: f32 = mem.load_f32(tp)
     let split_du: f32 = mem.load_f32(dup)
-    p5_chk(split_t == 1.3388923406600952 as f32)
+    p5_chk(split_t == 1.3388921022415161 as f32)
     p5_chk(curves.curve_intersect_p(cv, split_ro, split_rd, split_t) == 1)
     p5_chk(curves.curve_intersect_p(cv, split_ro, split_rd, ffi.lml_next_float_down(split_t)) == 0)
     p5_chk(split_du == 2.094685 as f32)
@@ -315,7 +315,7 @@ fn test_p5_curve() {
     let rot_hit: i32 = curves.curve_intersect(cv, 0, rec.Vec3f { x: -0.37 as f32, y: 0.14390625 as f32, z: -1.5 as f32 }, rec.Vec3f { x: 0.17 as f32, y: -0.08 as f32, z: 1.2 as f32 }, 10.0 as f32, si)
     p5_chk(rot_hit == 1)
     let rot_n: rec.Vec3f = codec.read_vec3f(nsp)
-    p5_chk(rot_n.z == 0.71519226 as f32)
+    p5_chk(rot_n.z == 0.7151923179626465 as f32)
     p5_end()
 }
 

@@ -948,7 +948,7 @@ static void test_curves_and_568_fix(void) {
                 EXPECT_TRUE(h.p_err.x == 0x1.691731e97d4dcp-3);
                 EXPECT_TRUE(h.p_err.y == 0x1.691731e97d4d8p-3);
 #else
-                EXPECT_TRUE(t == 0x1.56c1a6p+0f);
+                EXPECT_TRUE(t == 0x1.56c1a2p+0f);
                 EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea4p+1f);
                 EXPECT_TRUE(h.p_err.x == 0x1.69174p-3f);
                 EXPECT_TRUE(h.p_err.y == 0x1.69173ap-3f);
@@ -1776,8 +1776,81 @@ static void test_cwbvh8_vs_bruteforce(void) {
  * 6. 2-Level TLAS / BLAS Instancing Test (including negative-det handedness swap)
  * ============================================================================ */
 
+static void test_geometry_ray_axes(void) {
+    const Float large = cf_ldexp(1, sizeof(Float) == 4 ? 23 : 52);
+    const Float high = cf_ldexp(PBRT_F(1.5), sizeof(Float) == 4 ? 127 : 1023);
+    for (int sign = -1; sign <= 1; sign += 2) {
+        Transform tr = xf_translate(vec3(0, 0, sign * large));
+        Float distances[] = {0.5f, 0.75f, pbrt_next_float_down(1), 1};
+        for (int i = 0; i < 4; ++i) {
+            Ray r = ray_make(vec3(0, 0, sign * distances[i]), vec3(0, 0, sign), 0, -1);
+            Float limit = 8, dt = 0, ref = 8;
+            Ray q = mat4_apply_geometry_ray(&tr.m, r, &limit, &dt);
+            Ray ordinary = mat4_apply_ray_tmax(&tr.m, r, &ref);
+            EXPECT_TRUE(ref < 8);
+            if (distances[i] == 1)
+                EXPECT_TRUE(q.o.z == sign * (large + 1) && limit == 8 && dt == 0);
+            else
+                EXPECT_TRUE(q.o.z == ordinary.o.z && limit == ref && dt > 0);
+        }
+        Ray far = ray_make(vec3(sign * high, 0, 0), vec3(1, 0, 0), 0, -1);
+        Transform id = xf_identity(), undo = xf_translate(vec3(-sign * high, 0, 0));
+        Float limit = 8;
+        EXPECT_TRUE(mat4_apply_geometry_ray(&id.m, far, &limit, nullptr).o.x == far.o.x);
+        EXPECT_TRUE(mat4_apply_geometry_ray(&undo.m, far, &limit, nullptr).o.x == 0);
+        EXPECT_TRUE(limit == 8);
+    }
+    Transform mixed = xf_compose(xf_translate(vec3(0, 0, large)), xf_scale(2, 1, 1));
+    Ray r = ray_make(vec3(1, 0, 1), vec3(0, 0, 1), 0, -1);
+    Float limit = 8;
+    EXPECT_TRUE(mat4_apply_geometry_ray(&mixed.m, r, &limit, nullptr).o.z == large + 1);
+    EXPECT_TRUE(limit == 8);
+    r.d = vec3(1, 0, 0);
+    mat4_apply_geometry_ray(&mixed.m, r, &limit, nullptr);
+    EXPECT_TRUE(limit < 8);
+}
+
+static void test_near_curve_instance(void) {
+    Float z = cf_ldexp(1, sizeof(Float) == 4 ? 23 : 52);
+    for (int i = 0; i < 2; ++i, z *= 2) {
+        Float h = z + 4;
+        Vec3f cp[4] = {{0,-1.5f,h}, {0,-0.5f,h}, {0,0.5f,h}, {0,1.5f,h}};
+        PbrtCurve curve = pbrt_curve_make(cp, 0.5f, 0.5f, PBRT_CURVE_FLAT, nullptr, 0, 1, 0, false, false);
+        PbrtBVHBuilder bb;
+        pbrt_bvh_builder_init(&bb);
+        pbrt_bvh_builder_add_curves(&bb, &curve, 1, 17, -1, -1, -1, -1);
+        PbrtBVH blas = {};
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &blas));
+        pbrt_bvh_builder_destroy(&bb);
+        PbrtBVHInstance inst = {
+            .blas = &blas, .render_from_obj = xf_translate(vec3(0, 0, -z)),
+            .anim_render_from_obj = pbrt_anim_xf_make(xf_translate(vec3(-1, 0, -z)), 0,
+                                                       xf_translate(vec3(1, 0, -z)), 1),
+            .material_override = -1, .area_light_override = -1,
+        };
+        for (int animated = 0; animated <= 1; ++animated) {
+            inst.is_animated = animated != 0;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_instance(&bb, &inst);
+            PbrtBVH tlas = {};
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &tlas));
+            pbrt_bvh_builder_destroy(&bb);
+            Ray r = ray_make(vec3(0,0,0), vec3(0,0,1), 0.5f, -1);
+            Float t = 0, before = pbrt_next_float_down(4);
+            SurfaceInteraction si = {};
+            EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, 4, nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(t == 4 && si.p.z == pbrt_next_float_up(4));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, 4, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, before, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect(&tlas, r, before, nullptr, nullptr, 0, &si, &t));
+            pbrt_bvh_destroy(&tlas);
+        }
+        pbrt_bvh_destroy(&blas);
+    }
+}
+
 static void test_instance_parent_parameter(void) {
-    // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+    // The translated face at t=5 is behind the face at t=4.
     const Float z = cf_ldexp(1, sizeof(Float) == 4 ? 23 : 52);
     Vec3f far_p[] = {{-2,-2,z}, {2,-2,z}, {0,2,z}};
     Vec3f near_p[] = {{-2,-2,1}, {2,-2,1}, {0,2,1}};
@@ -1852,7 +1925,7 @@ static void test_instance_point_bounds(void) {
 #else
     const Float unit = 0x1p-21f;
 #endif
-    // v4 offsets the inverse ray and rounds the transformed hit even at identity.
+    // The exact inverse translation preserves the ray. The hit still carries position error.
     for (i32 i = 0; i <= 1; ++i) {
         PbrtBVHInstance inst = { .blas = &blas, .render_from_obj = xf_translate(vec3(0,0,i)),
                                  .material_override = -1, .area_light_override = -1 };
@@ -1871,7 +1944,7 @@ static void test_instance_point_bounds(void) {
         EXPECT_TRUE(si.p_err.z == (i ? 2.375f : 1.6875f) * unit);
         EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, 8, nullptr, nullptr, 0));
         EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, .5f, nullptr, nullptr, 0));
-        // A second level must restore both offsets exactly once.
+        // An outer identity instance must preserve the closed upper limit.
         inst.blas = &tlas;
         inst.render_from_obj = xf_identity();
         pbrt_bvh_builder_init(&bb);
@@ -2571,6 +2644,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(cwbvh8_subnormal_slabs);
     TEST_RUN(cwbvh8_slab_cancellation);
+    TEST_RUN(geometry_ray_axes);
+    TEST_RUN(near_curve_instance);
     TEST_RUN(instance_parent_parameter);
     TEST_RUN(curve_parent_parameter);
     TEST_RUN(instance_point_bounds);

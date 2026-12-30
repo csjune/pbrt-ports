@@ -630,7 +630,7 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
 #endif
     // Transform _Ray_ to curve's object space
     Float dt;
-    Ray ray = (*common->objectFromRender)(r, &tMax, &dt);
+    Ray ray = TransformGeometryRay(common->objectFromRender->GetMatrix(), r, &tMax, &dt);
     // A large instance scale can make the squared direction vanish or
     // overflow. Keep the same segment in object space and restore t below.
     Float scale = 1, len2 = LengthSquared(ray.d);

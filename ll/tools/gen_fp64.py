@@ -1678,12 +1678,12 @@ done:
         ("f0xBFEAB51DC0000000", "f0xBFEAB51DB5B860E8"),
     ):
         s = must_replace(s, old, reference, "test_phase5.ll hair reference")
-    s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A60000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44D", "test_phase5.ll v4 curve t")
+    s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A20000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44D", "test_phase5.ll v4 curve t")
     s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
     # CPU v4 Point3fi intervals after the compensated cofactor inverse.
     s = must_replace(s, "fcmp oeq double %split.err, f0x3FC6917400000000", "fcmp oeq double %split.err, f0x3FC691731E97D4DC", "test_phase5.ll curve point x interval")
     s = must_replace(s, "fcmp oeq double %split.ey, f0x3FC69173A0000000", "fcmp oeq double %split.ey, f0x3FC691731E97D4D8", "test_phase5.ll curve point y interval")
-    s = must_replace(s, "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAE0000000", "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAC4BF507A", "test_phase5.ll v4 cylinder normal")
+    s = must_replace(s, "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DB00000000", "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAC4BF507A", "test_phase5.ll v4 cylinder normal")
     s = must_replace(s, "  %err_ok = fcmp oeq double %err, f0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
     s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, f0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
     s = must_replace(
@@ -5011,6 +5011,16 @@ def patch_parser_ll(text: str) -> str:
 
 
 def patch_test_intersection_ll(text: str) -> str:
+    # Place the curve four units from the ray origin at a spacing of 1 or 2.
+    for name, old_size, new_size, small, large in (
+        ("curve_close", 296, 341, 8388608, 4503599627370496),
+        ("curve_motion_close", 361, 401, 16777216, 9007199254740992),
+    ):
+        fixture = next(line for line in text.splitlines() if line.startswith(f"@{name}_src ="))
+        updated = must_replace(fixture, f"[{old_size} x i8]", f"[{new_size} x i8]", name)
+        updated = must_replace(updated, str(small + 4), str(large + 4), name)
+        updated = must_replace(updated, f"-{small}", f"-{large}", name)
+        text = must_replace(text, fixture, updated, name)
     # Exercise both reciprocal overflow and the scaled projection in binary64.
     text = must_replace(text, "f0x00080000", "f0x0001000000000000", "test_intersection.ll delta")
     text = must_replace(text, "float 1.0, i32 -80)", "float 1.0, i32 -550)", "test_intersection.ll tiny direction")

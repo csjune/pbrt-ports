@@ -651,7 +651,7 @@ entry:
   call void @p5_chk(i1 %split.ok)
   %split.t = load float, ptr %tp, align 4
   %split.du = load float, ptr %dup, align 4
-  %split.t.ok = fcmp oeq float %split.t, f0x3FAB60D3
+  %split.t.ok = fcmp oeq float %split.t, f0x3FAB60D1
   call void @p5_chk(i1 %split.t.ok)
   %split.prev = call float @lml_next_float_down(float %split.t)
   %split.at = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f { float f0xBEBD70A4, float f0x3E0F5C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float %split.t)
@@ -677,7 +677,7 @@ entry:
   call void @p5_chk(i1 %rot.found)
   %rot.n = load %struct.Vec3f, ptr %nsp, align 4
   %rot.nz = extractvalue %struct.Vec3f %rot.n, 2
-  %rot.ok = fcmp oeq float %rot.nz, f0x3F3716D7
+  %rot.ok = fcmp oeq float %rot.nz, f0x3F3716D8
   call void @p5_chk(i1 %rot.ok)
   call void @p5_end()
   ret void

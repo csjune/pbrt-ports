@@ -253,8 +253,7 @@ declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
-declare float @pbrt_mat4_apply_ray_offset(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+declare float @pbrt_mat4_apply_geometry_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
 declare float @pbrt_restore_ray_parameter(float, float) nounwind memory(none)
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
@@ -7403,7 +7402,7 @@ do_ray:
   %xf_p = call ptr @pbrt_instance_transform_at(ptr %xf_static, ptr %motion, float %ray_time, ptr %scratch)
   %m_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 0
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
-  %offset = call float @pbrt_mat4_apply_ray_offset(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
+  %offset = call float @pbrt_mat4_apply_geometry_ray(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
   %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
   %rd_obj = load %struct.Vec3f, ptr %inst_d, align 16
   %tmax_obj = load float, ptr %inst_max, align 4
@@ -7533,7 +7532,7 @@ do_ray:
   %motion = load ptr, ptr %motion_ptr, align 8
   %xf_p = call ptr @pbrt_instance_transform_at(ptr %xf_static, ptr %motion, float %ray_time, ptr %scratch)
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
-  call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
+  %ignored_offset = call float @pbrt_mat4_apply_geometry_ray(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
   %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
   %rd_obj = load %struct.Vec3f, ptr %inst_d, align 16
   %tmax_obj = load float, ptr %inst_max, align 4

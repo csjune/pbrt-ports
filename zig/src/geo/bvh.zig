@@ -4096,14 +4096,14 @@ inline fn transformHotInstanceRay(
     r: Ray,
     cur_tmax: Float,
 ) InstRayResult {
-    // Even an identity instance offsets the ray by its position uncertainty.
+    // Keep the hit interval even when the inverse ray transform is exact.
     const xf: Transform = if ((inst.flags & hot_instance_flag_animated) != 0)
         anim_xforms[inst.anim_idx].interpolate(r.time)
     else
         inst.render_from_obj;
     var tmax_tmp = cur_tmax;
     var dt: Float = undefined;
-    const obj_ray = xf.applyInvRayOffset(r, &tmax_tmp, &dt);
+    const obj_ray = xf.applyInvGeometryRay(r, &tmax_tmp, &dt);
     return .{ .obj_ray = obj_ray, .tmax_obj = tmax_tmp, .dt = dt, .xf = xf };
 }
 
@@ -6532,10 +6532,44 @@ test "HotBLP, HotCurve (cylinder & ribbon), Sphere, Cylinder, Disk mixed leaves"
     }
 }
 
+test "near translated curve survives the instance and object transforms" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const large: Float = if (types.float_as_double) 0x1p52 else 0x1p23;
+    for ([_]Float{ large, 2 * large }) |z| {
+        const h = z + 4;
+        const cp = [4]Vec3{ Vec3.init(0, -1.5, h), Vec3.init(0, -0.5, h), Vec3.init(0, 0.5, h), Vec3.init(0, 1.5, h) };
+        const curve = Curve.init(cp, 0.5, 0.5, .flat, null, 0, 1, 0, false, false);
+        var bb = BVHBuilder.init();
+        _ = try bb.addCurves(alloc, &.{curve}, 17, -1, -1, -1, -1);
+        var blas = try bb.buildConsume(alloc);
+        defer blas.deinit(alloc);
+        for ([_]bool{ false, true }) |animated| {
+            const inst = BVHInstance{
+                .blas = &blas,
+                .render_from_obj = Transform.translate(Vec3.init(0, 0, -z)),
+                .anim_render_from_obj = AnimatedTransform.make(Transform.translate(Vec3.init(-1, 0, -z)), 0, Transform.translate(Vec3.init(1, 0, -z)), 1),
+                .is_animated = animated,
+            };
+            var tb = BVHBuilder.init();
+            _ = try tb.addInstance(alloc, &inst);
+            var tlas = try tb.buildConsume(alloc);
+            defer tlas.deinit(alloc);
+            const r = Ray.init(Vec3.init(0, 0, 0), Vec3.init(0, 0, 1), 0.5, -1);
+            const before = vm.nextFloatDown(4);
+            const hit = tlas.intersect(r, 4, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expect(hit.t_hit == 4 and hit.si.p.z == vm.nextFloatUp(4));
+            try t.expect(tlas.intersectP(r, 4, null, null, 0));
+            try t.expect(!tlas.intersectP(r, before, null, null, 0));
+            try t.expect(tlas.intersect(r, before, null, null, 0) == null);
+        }
+    }
+}
+
 test "instance restores parent parameter at shutter endpoints and interior" {
     const t = std.testing;
     const alloc = t.allocator;
-    // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+    // The translated face at t=5 is behind the face at t=4.
     const z: Float = if (types.float_as_double) 0x1p52 else 0x1p23;
     var far_p = [_]Vec3{ Vec3.init(-2, -2, z), Vec3.init(2, -2, z), Vec3.init(0, 2, z) };
     var near_p = [_]Vec3{ Vec3.init(-2, -2, 1), Vec3.init(2, -2, 1), Vec3.init(0, 2, 1) };
@@ -6579,7 +6613,7 @@ test "instance restores parent parameter at shutter endpoints and interior" {
     }
 }
 
-test "instance rays and hits round point bounds even at identity" {
+test "identity instance preserves the ray and encloses the hit" {
     const t = std.testing;
     const alloc = t.allocator;
     var mesh = TriangleMesh{
@@ -6611,7 +6645,7 @@ test "instance rays and hits round point bounds even at identity" {
         try t.expect(tlas.intersectP(ray, 8, null, null, 0));
         try t.expect(!tlas.intersectP(ray, 0.5, null, null, 0));
 
-        // A second level must restore both offsets exactly once.
+        // An outer identity instance must preserve the closed upper limit.
         var outer = BVHBuilder.init();
         _ = try outer.addInstance(alloc, &.{ .blas = &tlas, .render_from_obj = Transform.identity() });
         var nested = try outer.buildConsume(alloc);

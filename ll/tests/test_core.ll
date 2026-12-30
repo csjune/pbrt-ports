@@ -463,7 +463,7 @@ declare float @lml_next_float_up(float) nounwind memory(none)
 ], align 16
 @inst_idx = private constant [3 x i32] [ i32 0, i32 1, i32 2 ], align 4
 
-; Even an identity instance offsets the ray and rounds its hit bounds.
+; Even an identity instance must enclose the transformed hit.
 define internal void @test_instance_hit_bounds(i1 %mirror) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 16
@@ -533,7 +533,7 @@ verify:
   %before_ok = icmp eq i32 %before, 0
   call void @c_check(i1 %at_ok)
   call void @c_check(i1 %before_ok)
-  ; Accumulate both origin offsets, including the mirrored inner instance.
+  ; The outer identity instance must preserve the closed upper limit.
   store %struct.PbrtInstance zeroinitializer, ptr %outer, align 16
   store ptr %tlas, ptr %outer, align 8
   %outer_xf = getelementptr %struct.PbrtInstance, ptr %outer, i64 0, i32 1

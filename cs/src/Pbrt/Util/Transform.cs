@@ -283,6 +283,59 @@ public sealed partial class Transform : IEquatable<Transform>
         return OffsetRay(o, d, r, ref tMax, out offset);
     }
 
+    // Only geometry queries can remove translation error from the exact
+    // incoming origin. Keep ordinary point, camera and medium transforms intact.
+    internal Ray ApplyGeometryRay(in Ray r, ref Float tMax, out Float offset) =>
+        ApplyGeometryRayCols(in mT, in r, ref tMax, out offset);
+
+    internal Ray ApplyInverseGeometryRay(in Ray r, ref Float tMax, out Float offset) =>
+        ApplyGeometryRayCols(in mInvT, in r, ref tMax, out offset);
+
+    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static Ray ApplyGeometryRayCols(in SquareMatrix4 cols, in Ray r,
+                                             ref Float tMax, out Float offset)
+    {
+        var c0 = cols.Row(0);
+        var c1 = cols.Row(1);
+        var c2 = cols.Row(2);
+        var c3 = cols.Row(3);
+        var x = c0 * r.o.x;
+        var y = c1 * r.o.y;
+        var z = c2 * r.o.z;
+        var rp = (x + y) + (z + c3);
+        var rd = (c0 * r.d.x + c1 * r.d.y) + c2 * r.d.z;
+#if PBRT_FLOAT_AS_DOUBLE
+        var err = ((Vector256.Abs(x) + Vector256.Abs(y)) + Vector256.Abs(z) + Vector256.Abs(c3)) * Gamma(3);
+#else
+        var err = ((Vector128.Abs(x) + Vector128.Abs(y)) + Vector128.Abs(z) + Vector128.Abs(c3)) * Gamma(3);
+#endif
+        Point3f p = new(rp.GetElement(0), rp.GetElement(1), rp.GetElement(2));
+        Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
+        Vector3f e = new(err.GetElement(0), err.GetElement(1), err.GetElement(2));
+        if (cols[0, 3] == 0 && cols[1, 3] == 0 && cols[2, 3] == 0 && cols[3, 3] == 1)
+            for (int i = 0; i < 3; ++i)
+            {
+                // FastTwoSum recovers the smaller operand for an exact translation.
+                Float a = r.o[i], b = cols[3, i];
+                if (cols[i, i] == 1 && cols[(i + 1) % 3, i] == 0 && cols[(i + 2) % 3, i] == 0 &&
+                    Float.IsFinite(p[i]) && (FMath.Abs(a) >= FMath.Abs(b) ? p[i] - a == b : p[i] - b == a))
+                    e[i] = 0;
+            }
+        Point3fi o = new(p, e);
+        if (rp.GetElement(3) != 1)
+            o /= rp.GetElement(3);
+        return OffsetRay(o, d, r, ref tMax, out offset, geometry: true);
+    }
+
+    private static Float GeometryRayMidpoint(Interval x)
+    {
+        Float mid = x.Midpoint;
+        return IsInf(mid) ? x.LowerBound / 2 + x.UpperBound / 2 : mid;
+    }
+
+    private static Point3f GeometryRayOrigin(Point3fi o) =>
+        new(GeometryRayMidpoint(o.x), GeometryRayMidpoint(o.y), GeometryRayMidpoint(o.z));
+
     // Keep t in the original ray parameterization even when a squared
     // direction or the projection of the origin error is out of range.
     internal static Float TransformedRayOffset(Vector3f d, Vector3f error) =>
@@ -301,22 +354,25 @@ public sealed partial class Transform : IEquatable<Transform>
         return (Dot(q, delta) / LengthSquared(q)) / scale;
     }
 
-    private static Ray OffsetRay(Point3fi o, Vector3f d, in Ray r, ref Float tMax, out Float offset)
+    private static Ray OffsetRay(Point3fi o, Vector3f d, in Ray r, ref Float tMax, out Float offset,
+                                 bool geometry = false)
     {
         offset = 0;
+        Point3f origin = geometry ? GeometryRayOrigin(o) : new Point3f(o);
         if (d != default)
         {
             // The interval midpoint can move by a different amount after rounding.
-            Point3f original = new(o);
+            Point3f original = origin;
             Vector3f shift = d * TransformedRayOffset(d, o.Error());
             // Adding zero can round the interval outward and move a parallel ray off an edge.
             if (shift.x != 0) o.x += shift.x;
             if (shift.y != 0) o.y += shift.y;
             if (shift.z != 0) o.z += shift.z;
-            offset = FMath.Max(0, ProjectRayOffset(d, new Point3f(o) - original));
+            origin = geometry ? GeometryRayOrigin(o) : new Point3f(o);
+            offset = FMath.Max(0, ProjectRayOffset(d, origin - original));
             tMax -= offset;
         }
-        return new Ray(new Point3f(o), d, r.time, r.medium);
+        return new Ray(origin, d, r.time, r.medium);
     }
 
     // Invert the rounded subtraction. Return the first representable parent

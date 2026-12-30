@@ -2129,7 +2129,7 @@ public sealed class Curve : Shape
     {
         nCurveHits.Denom();
         // Transform _Ray_ to curve's object space
-        Ray ray = common.objectFromRender.Apply(r, ref tMax, out Float offset);
+        Ray ray = common.objectFromRender.ApplyGeometryRay(r, ref tMax, out Float offset);
 
         // Reparameterize only when the transformed direction length is
         // outside the normal range. Restore the caller's t below.

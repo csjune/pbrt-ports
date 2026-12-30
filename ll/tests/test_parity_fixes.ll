@@ -2089,6 +2089,79 @@ entry:
 @t_ray_scale = private constant [26 x i8] c"parity/instance_ray_scale\00"
 declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
 
+@t_geo_axis = private constant [25 x i8] c"parity/geometry_ray_axes\00"
+declare float @pbrt_mat4_apply_geometry_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+
+; The x row scales by two, the z row only translates. Only a lossless
+; translation may drop its point error, even in a mixed transform.
+define internal i1 @geometry_ray_axis(float %z, float %shift, i1 %exact, i1 %along_x) nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 32
+  %ro = alloca %struct.Vec3f, align 16
+  %rd = alloca %struct.Vec3f, align 16
+  %limit = alloca float, align 8
+  %v = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %shift)
+  call void @pbrt_xform_translate(%struct.Vec3f %v, ptr %xf)
+  store float 2.0, ptr %xf, align 4
+  %o = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float %z)
+  %dx = select i1 %along_x, float 1.0, float 0.0
+  %dz = select i1 %along_x, float 0.0, float 1.0
+  %d = call %struct.Vec3f @pbrt_vec3_make(float %dx, float 0.0, float %dz)
+  %dt = call float @pbrt_mat4_apply_geometry_ray(ptr %xf, %struct.Vec3f %o, %struct.Vec3f %d, float 8.0, ptr %ro, ptr %rd, ptr %limit)
+  %p = load %struct.Vec3f, ptr %ro, align 4
+  %oz = extractvalue %struct.Vec3f %p, 2
+  %t = load float, ptr %limit, align 4
+  br i1 %exact, label %preserved, label %rounded
+preserved:
+  %want = fadd float %z, %shift
+  %z_ok = fcmp oeq float %oz, %want
+  %dt_ok = fcmp oeq float %dt, 0.0
+  %limit_ok = fcmp oeq float %t, 8.0
+  %a = and i1 %z_ok, %dt_ok
+  %b = and i1 %a, %limit_ok
+  ret i1 %b
+rounded:
+  call void @pbrt_mat4_apply_ray_tmax(ptr %xf, %struct.Vec3f %o, %struct.Vec3f %d, float 8.0, ptr %ro, ptr %rd, ptr %limit)
+  %ref = load float, ptr %limit, align 4
+  %ref_p = load %struct.Vec3f, ptr %ro, align 4
+  %ref_z = extractvalue %struct.Vec3f %ref_p, 2
+  %shortened = fcmp ogt float %dt, 0.0
+  %same_t = fcmp oeq float %t, %ref
+  %ideal = fadd float %z, %shift
+  %expected = select i1 %along_x, float %ideal, float %ref_z
+  %same_z = fcmp oeq float %oz, %expected
+  %c = and i1 %same_z, %same_t
+  %e = and i1 %c, %shortened
+  ret i1 %e
+}
+
+define internal void @test_geometry_ray_axes() nounwind {
+entry:
+  %up = call float @lml_next_float_up(float 1.0)
+  %eps = fsub float %up, 1.0
+  %large = fdiv float 1.0, %eps
+  %prev = call float @lml_next_float_down(float 1.0)
+  %max = call float @lml_next_float_down(float f0x7F800000)
+  %high = fmul float %max, 0.75
+  %neg = fneg float %high
+  %a = call i1 @geometry_ray_axis(float 0.5, float %large, i1 false, i1 false)
+  %b = call i1 @geometry_ray_axis(float %large, float 0.75, i1 false, i1 false)
+  %c = call i1 @geometry_ray_axis(float %prev, float %large, i1 false, i1 false)
+  %d = call i1 @geometry_ray_axis(float 1.0, float %large, i1 true, i1 false)
+  %e = call i1 @geometry_ray_axis(float 1.0, float %large, i1 false, i1 true)
+  %f = call i1 @geometry_ray_axis(float %high, float 0.0, i1 true, i1 false)
+  %g = call i1 @geometry_ray_axis(float %high, float %neg, i1 true, i1 false)
+  %ab = and i1 %a, %b
+  %cd = and i1 %c, %d
+  %ef = and i1 %e, %f
+  %abcd = and i1 %ab, %cd
+  %efg = and i1 %ef, %g
+  %pass = and i1 %abcd, %efg
+  %ok = zext i1 %pass to i32
+  call void @lml_test_record(ptr @t_geo_axis, i32 %ok)
+  ret void
+}
+
 define internal float @instance_limit(float %s) nounwind {
 entry:
   %xf = alloca %struct.Transform, align 32
@@ -3565,6 +3638,7 @@ entry:
   call void @test_triangle_geometric_normal()
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()
+  call void @test_geometry_ray_axes()
   call void @test_instance_scale()
   call void @test_exp_rounding()
   call void @test_fp_math()

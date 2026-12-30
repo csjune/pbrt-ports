@@ -2542,7 +2542,7 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
                                   PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   Ray orig_ray, Float alpha_u, PbrtCurveHit *out_hit) {
     Float dt;
-    Ray ray = mat4_apply_ray_offset(&xf->m_inv, orig_ray, &t_max, &dt);
+    Ray ray = mat4_apply_geometry_ray(&xf->m_inv, orig_ray, &t_max, &dt);
     Float scale = curve_scale_ray(&ray);
     if (scale == 0) return false;
     Float len = v3_len(ray.d), width = cf_max(hc->width[0], hc->width[1]);
@@ -2620,7 +2620,7 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
 
 void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
                             const Transform *xf, Ray orig_ray, SurfaceInteraction *out_si) {
-    Ray ray = xf_inv_ray(xf, orig_ray);
+    Ray ray = mat4_apply_geometry_ray(&xf->m_inv, orig_ray, nullptr, nullptr);
     Float scale = curve_scale_ray(&ray);
     Vec3f dpdu, dpdv;
     curve_eval(hc->cp, hit->u, &dpdu);

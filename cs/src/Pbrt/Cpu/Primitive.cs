@@ -189,7 +189,7 @@ public sealed class TransformedPrimitive : Primitive
     public override bool TryIntersect(in Ray r, Float tMax, out ShapeIntersection si)
     {
         // Transform ray to primitive-space and intersect with primitive
-        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax, out Float dt);
+        Ray ray = renderFromPrimitive.ApplyInverseGeometryRay(in r, ref tMax, out Float dt);
         if (!primitive.TryIntersect(in ray, tMax, out si))
             return false;
         CHECK_LT((double)si.tHit, 1.001 * tMax);
@@ -207,7 +207,7 @@ public sealed class TransformedPrimitive : Primitive
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override bool IntersectP(in Ray r, Float tMax = Infinity)
     {
-        Ray ray = renderFromPrimitive.ApplyInverse(in r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverseGeometryRay(in r, ref tMax, out _);
         return primitive.IntersectP(ray, tMax);
     }
 }
@@ -238,7 +238,7 @@ public sealed class AnimatedPrimitive : Primitive
         // Compute _ray_ after transformation by _renderFromPrimitive_ without heap Transform allocation
         if (r.time <= renderFromPrimitive.startTime)
         {
-            Ray ray = renderFromPrimitive.startTransform.ApplyInverse(r, ref tMax, out Float startOffset);
+            Ray ray = renderFromPrimitive.startTransform.ApplyInverseGeometryRay(r, ref tMax, out Float startOffset);
             if (!primitive.TryIntersect(in ray, tMax, out si))
                 return false;
             si.tHit = Transform.RestoreRayParameter(si.tHit, startOffset);
@@ -248,7 +248,7 @@ public sealed class AnimatedPrimitive : Primitive
         }
         if (r.time >= renderFromPrimitive.endTime)
         {
-            Ray ray = renderFromPrimitive.endTransform.ApplyInverse(r, ref tMax, out Float endOffset);
+            Ray ray = renderFromPrimitive.endTransform.ApplyInverseGeometryRay(r, ref tMax, out Float endOffset);
             if (!primitive.TryIntersect(in ray, tMax, out si))
                 return false;
             si.tHit = Transform.RestoreRayParameter(si.tHit, endOffset);
@@ -258,7 +258,7 @@ public sealed class AnimatedPrimitive : Primitive
         }
         renderFromPrimitive.InterpolateMatrix(r.time, out SquareMatrix4 m, out SquareMatrix4 mInv);
         SquareMatrix4 mInvT = Transpose(in mInv);
-        Ray interpRay = Transform.ApplyInverseRayCols(in mInvT, in r, ref tMax, out Float dt);
+        Ray interpRay = Transform.ApplyGeometryRayCols(in mInvT, in r, ref tMax, out Float dt);
         if (!primitive.TryIntersect(in interpRay, tMax, out si))
             return false;
 
@@ -275,7 +275,17 @@ public sealed class AnimatedPrimitive : Primitive
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override bool IntersectP(in Ray r, Float tMax = Infinity)
     {
-        Ray ray = renderFromPrimitive.ApplyInverse(r, ref tMax);
+        Ray ray;
+        if (r.time <= renderFromPrimitive.startTime)
+            ray = renderFromPrimitive.startTransform.ApplyInverseGeometryRay(r, ref tMax, out _);
+        else if (r.time >= renderFromPrimitive.endTime)
+            ray = renderFromPrimitive.endTransform.ApplyInverseGeometryRay(r, ref tMax, out _);
+        else
+        {
+            renderFromPrimitive.InterpolateMatrix(r.time, out _, out SquareMatrix4 mInv);
+            SquareMatrix4 mInvT = Transpose(in mInv);
+            ray = Transform.ApplyGeometryRayCols(in mInvT, in r, ref tMax, out _);
+        }
         return primitive.IntersectP(ray, tMax);
     }
 }

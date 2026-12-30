@@ -300,19 +300,19 @@ pub const Transform = struct {
     }
 
     pub inline fn applyRay(t: *const Transform, r: Ray) Ray {
-        return applyRayMatrix(&t.m, r, null, null);
+        return applyRayMatrix(&t.m, r, null, null, false);
     }
 
     pub inline fn applyInvRay(t: *const Transform, r: Ray) Ray {
-        return applyRayMatrix(&t.m_inv, r, null, null);
+        return applyRayMatrix(&t.m_inv, r, null, null, false);
     }
 
     pub inline fn applyInvRayTMax(t: *const Transform, r: Ray, t_max: ?*Float) Ray {
-        return applyRayMatrix(&t.m_inv, r, t_max, null);
+        return applyRayMatrix(&t.m_inv, r, t_max, null, false);
     }
 
-    pub inline fn applyInvRayOffset(t: *const Transform, r: Ray, t_max: *Float, offset: *Float) Ray {
-        return applyRayMatrix(&t.m_inv, r, t_max, offset);
+    pub inline fn applyInvGeometryRay(t: *const Transform, r: Ray, t_max: ?*Float, offset: ?*Float) Ray {
+        return applyRayMatrix(&t.m_inv, r, t_max, offset, true);
     }
 
     fn projectRayOffset(d: Vec3, delta: Vec3) Float {
@@ -337,8 +337,24 @@ pub const Transform = struct {
         return if (prev - dt >= t) prev else parent;
     }
 
+    fn rayAxisError(affine: bool, mat: *const Mat4, comptime i: usize, a: Float, p: Float, err: Float) Float {
+        // FastTwoSum recovers the smaller operand exactly for an exact translation.
+        const row = mat.m[i];
+        if (affine and row[i] == 1 and row[(i + 1) % 3] == 0 and row[(i + 2) % 3] == 0 and m.cfIsfinite(p)) {
+            const b = row[3];
+            const exact = if (m.cfFabs(a) >= m.cfFabs(b)) p - a == b else p - b == a;
+            if (exact) return 0;
+        }
+        return err;
+    }
+
+    fn rayOriginMidpoint(lo: Float, hi: Float, comptime geometry: bool) Float {
+        const mid = (lo + hi) * 0.5;
+        return if (geometry and m.cfIsinf(mid)) lo * 0.5 + hi * 0.5 else mid;
+    }
+
     // Both forward and inverse transforms offset the Point3fi origin.
-    fn applyRayMatrix(mat: *const Mat4, r: Ray, t_max: ?*Float, offset: ?*Float) Ray {
+    fn applyRayMatrix(mat: *const Mat4, r: Ray, t_max: ?*Float, offset: ?*Float, comptime geometry: bool) Ray {
         const x = r.o.x;
         const y = r.o.y;
         const z = r.o.z;
@@ -356,10 +372,16 @@ pub const Transform = struct {
         const zp = (p20 + p21) + (p22 + mat.m[2][3]);
         const wp = (mat.m[3][0] * x + mat.m[3][1] * y) + (mat.m[3][2] * z + mat.m[3][3]);
         const g3 = vm.gamma(3);
-        const ex = g3 * (m.cfFabs(p00) + m.cfFabs(p01) + m.cfFabs(p02) + m.cfFabs(mat.m[0][3]));
-        const ey = g3 * (m.cfFabs(p10) + m.cfFabs(p11) + m.cfFabs(p12) + m.cfFabs(mat.m[1][3]));
-        const ez = g3 * (m.cfFabs(p20) + m.cfFabs(p21) + m.cfFabs(p22) + m.cfFabs(mat.m[2][3]));
+        var ex = g3 * (m.cfFabs(p00) + m.cfFabs(p01) + m.cfFabs(p02) + m.cfFabs(mat.m[0][3]));
+        var ey = g3 * (m.cfFabs(p10) + m.cfFabs(p11) + m.cfFabs(p12) + m.cfFabs(mat.m[1][3]));
+        var ez = g3 * (m.cfFabs(p20) + m.cfFabs(p21) + m.cfFabs(p22) + m.cfFabs(mat.m[2][3]));
 
+        if (geometry) {
+            const affine = mat.m[3][0] == 0 and mat.m[3][1] == 0 and mat.m[3][2] == 0 and mat.m[3][3] == 1;
+            ex = rayAxisError(affine, mat, 0, x, xp, ex);
+            ey = rayAxisError(affine, mat, 1, y, yp, ey);
+            ez = rayAxisError(affine, mat, 2, z, zp, ez);
+        }
         var lx = if (ex == 0.0) xp else vm.nextFloatDown(xp - ex);
         var hx = if (ex == 0.0) xp else vm.nextFloatUp(xp + ex);
         var ly = if (ey == 0.0) yp else vm.nextFloatDown(yp - ey);
@@ -381,7 +403,7 @@ pub const Transform = struct {
             hz = vm.nextFloatUp(if (c0 > c1) c0 else c1);
         }
         const d = matApplyVec(mat, r.d);
-        var o = Vec3.init((lx + hx) * 0.5, (ly + hy) * 0.5, (lz + hz) * 0.5);
+        var o = Vec3.init(rayOriginMidpoint(lx, hx, geometry), rayOriginMidpoint(ly, hy, geometry), rayOriginMidpoint(lz, hz, geometry));
         var dt: Float = 0;
         if (d.x != 0 or d.y != 0 or d.z != 0) {
             const err = Vec3.init(hx - lx, hy - ly, hz - lz).scale(0.5);
@@ -389,11 +411,11 @@ pub const Transform = struct {
             const original = o;
             // Adding an exact zero can round a parallel ray off a shared edge.
             if (shift.x != 0)
-                o.x = (vm.nextFloatDown(lx + shift.x) + vm.nextFloatUp(hx + shift.x)) * 0.5;
+                o.x = rayOriginMidpoint(vm.nextFloatDown(lx + shift.x), vm.nextFloatUp(hx + shift.x), geometry);
             if (shift.y != 0)
-                o.y = (vm.nextFloatDown(ly + shift.y) + vm.nextFloatUp(hy + shift.y)) * 0.5;
+                o.y = rayOriginMidpoint(vm.nextFloatDown(ly + shift.y), vm.nextFloatUp(hy + shift.y), geometry);
             if (shift.z != 0)
-                o.z = (vm.nextFloatDown(lz + shift.z) + vm.nextFloatUp(hz + shift.z)) * 0.5;
+                o.z = rayOriginMidpoint(vm.nextFloatDown(lz + shift.z), vm.nextFloatUp(hz + shift.z), geometry);
             if (t_max != null or offset != null) {
                 // Project the actual displacement after interval rounding.
                 dt = @max(0, projectRayOffset(d, o.sub(original)));
@@ -734,6 +756,44 @@ test "forward transform propagates lens point error along a non-unit ray" {
     try std.testing.expectEqual(expected, tr.o);
     try std.testing.expectEqual(r.time, tr.time);
     try std.testing.expectEqual(r.medium_id, tr.medium_id);
+}
+
+test "geometry rays preserve only exact translation axes" {
+    const t = std.testing;
+    const large: Float = if (Float == f32) 0x1p23 else 0x1p52;
+    const high: Float = if (Float == f32) 0x1.8p127 else 0x1.8p1023;
+    for ([_]Float{ -1, 1 }) |sign| {
+        const tr = Transform.translate(Vec3.init(0, 0, -sign * large));
+        for ([_]Float{ 0.5, 0.75, vm.nextFloatDown(1), 1 }) |distance| {
+            const r = Ray.init(Vec3.init(0, 0, sign * distance), Vec3.init(0, 0, sign), 0, -1);
+            var limit: Float = 8;
+            var dt: Float = 0;
+            const q = tr.applyInvGeometryRay(r, &limit, &dt);
+            var ref: Float = 8;
+            const ordinary = tr.applyInvRayTMax(r, &ref);
+            try t.expect(ref < 8);
+            if (distance == 1) {
+                try t.expect(q.o.z == sign * (large + 1) and limit == 8 and dt == 0);
+            } else {
+                try t.expect(q.o.z == ordinary.o.z and limit == ref and dt > 0);
+            }
+        }
+        const far = Ray.init(Vec3.init(sign * high, 0, 0), Vec3.init(1, 0, 0), 0, -1);
+        const undo = Transform.translate(Vec3.init(sign * high, 0, 0));
+        var limit: Float = 8;
+        const id = Transform.identity();
+        try t.expectEqual(far.o.x, id.applyInvGeometryRay(far, &limit, null).o.x);
+        try t.expectEqual(@as(Float, 0), undo.applyInvGeometryRay(far, &limit, null).o.x);
+        try t.expectEqual(@as(Float, 8), limit);
+    }
+    const mixed = Transform.compose(Transform.translate(Vec3.init(0, 0, -large)), Transform.scale(0.5, 1, 1));
+    var r = Ray.init(Vec3.init(1, 0, 1), Vec3.init(0, 0, 1), 0, -1);
+    var limit: Float = 8;
+    try t.expectEqual(large + 1, mixed.applyInvGeometryRay(r, &limit, null).o.z);
+    try t.expectEqual(@as(Float, 8), limit);
+    r.d = Vec3.init(1, 0, 0);
+    _ = mixed.applyInvGeometryRay(r, &limit, null);
+    try t.expect(limit < 8);
 }
 
 test "instance ray projection keeps the parameter across extreme scales" {

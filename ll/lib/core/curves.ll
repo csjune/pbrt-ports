@@ -37,7 +37,7 @@
   float 0.0, float 0.0, float 0.0, float 1.0], align 32
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_restore_ray_parameter(float, float) nounwind memory(none)
-declare float @pbrt_mat4_apply_ray_offset(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
+declare float @pbrt_mat4_apply_geometry_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { float, float } @pbrt_hair_sincos(float) nounwind memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
@@ -1150,7 +1150,7 @@ divide:
 }
 
 ; Project the actual sub-curve (not the parent chord) with v4 LookAt.
-; Direct callers without a transform still need the identity ray offset.
+; An absent transform gives the identity ray with zero offset.
 define internal float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame, ptr %out_offset) nounwind memory(argmem: readwrite) {
 entry:
   %unused = alloca float, align 4
@@ -1161,7 +1161,7 @@ entry:
   %identity = icmp eq ptr %xf, null
   %inv = getelementptr float, ptr %xf, i64 16
   %matrix = select i1 %identity, ptr @curve_identity, ptr %inv
-  %offset = call float @pbrt_mat4_apply_ray_offset(ptr %matrix, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %origin, ptr %direction, ptr %unused)
+  %offset = call float @pbrt_mat4_apply_geometry_ray(ptr %matrix, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %origin, ptr %direction, ptr %unused)
   store float %offset, ptr %out_offset, align 4
   %o = load %struct.Vec3f, ptr %origin, align 4
   %raw_d = load %struct.Vec3f, ptr %direction, align 4

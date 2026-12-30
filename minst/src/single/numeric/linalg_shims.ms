@@ -829,21 +829,45 @@ pub fn restore_ray_parameter(t: f32, dt: f32) -> f32 {
     return if prev - dt >= t { prev } else { parent }
 }
 
-fn shifted_ray_axis(lo: f32, hi: f32, shift: f32) -> f32 {
+fn ray_origin_midpoint(lo: f32, hi: f32, geometry: bool) -> f32 {
+    let mid = (lo + hi) * 0.5
+    if geometry && ffi.fabs_f32(mid) == mem.f32_from_bits(0x7f800000) {
+        return 0.5 * lo + 0.5 * hi
+    }
+    return mid
+}
+
+fn shifted_ray_axis(lo: f32, hi: f32, shift: f32, geometry: bool) -> f32 {
     // Adding zero can round an interval outward and move the ray off an edge.
     if shift == 0.0 {
-        return (lo + hi) * 0.5
+        return ray_origin_midpoint(lo, hi, geometry)
     }
-    return (ffi.lml_next_float_down(lo + shift) + ffi.lml_next_float_up(hi + shift)) * 0.5
+    return ray_origin_midpoint(ffi.lml_next_float_down(lo + shift), ffi.lml_next_float_up(hi + shift), geometry)
+}
+
+// Only geometry queries start with a known exact ray origin. FastTwoSum
+// recovers the smaller addend exactly when the translation did not round.
+fn ray_axis_error(affine: bool, diag: f32, off1: f32, off2: f32, a: f32, b: f32, sum: f32, bound: f32) -> f32 {
+    if affine && diag == 1.0 && off1 == 0.0 && off2 == 0.0 && ffi.fabs_f32(sum) < mem.f32_from_bits(0x7f800000) {
+        let exact = if ffi.fabs_f32(a) >= ffi.fabs_f32(b) { sum - a == b } else { sum - b == a }
+        if exact {
+            return 0.0
+        }
+    }
+    return bound
 }
 
 // Both forward camera transforms and inverse medium transforms propagate
 // Point3fi error, then offset along the unnormalized transformed direction.
 pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize) {
-    let ignored = mat4_apply_ray_offset(mi, ro, rd, tmax, out_ro, out_rd, out_tmax)
+    let ignored = mat4_apply_ray_impl(mi, ro, rd, tmax, out_ro, out_rd, out_tmax, false)
 }
 
-pub fn mat4_apply_ray_offset(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize) -> f32 {
+pub fn mat4_apply_geometry_ray(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize) -> f32 {
+    return mat4_apply_ray_impl(mi, ro, rd, tmax, out_ro, out_rd, out_tmax, true)
+}
+
+fn mat4_apply_ray_impl(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize, geometry: bool) -> f32 {
     let x: f32 = ro.x
     let y: f32 = ro.y
     let z: f32 = ro.z
@@ -887,17 +911,21 @@ pub fn mat4_apply_ray_offset(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32,
     let a01: f32 = ffi.fabs_f32(p01)
     let a02: f32 = ffi.fabs_f32(p02)
     let a03: f32 = ffi.fabs_f32(m03)
-    let ex: f32 = 1.7881396e-7 as f32 * (((a00 + a01) + a02) + a03)
+    let ex_bound: f32 = 1.7881396e-7 as f32 * (((a00 + a01) + a02) + a03)
     let a10: f32 = ffi.fabs_f32(p10)
     let a11: f32 = ffi.fabs_f32(p11)
     let a12: f32 = ffi.fabs_f32(p12)
     let a13: f32 = ffi.fabs_f32(m13)
-    let ey: f32 = 1.7881396e-7 as f32 * (((a10 + a11) + a12) + a13)
+    let ey_bound: f32 = 1.7881396e-7 as f32 * (((a10 + a11) + a12) + a13)
     let a20: f32 = ffi.fabs_f32(p20)
     let a21: f32 = ffi.fabs_f32(p21)
     let a22: f32 = ffi.fabs_f32(p22)
     let a23: f32 = ffi.fabs_f32(m23)
-    let ez: f32 = 1.7881396e-7 as f32 * (((a20 + a21) + a22) + a23)
+    let ez_bound: f32 = 1.7881396e-7 as f32 * (((a20 + a21) + a22) + a23)
+    let affine = geometry && r3.x == 0.0 && r3.y == 0.0 && r3.z == 0.0 && r3.w == 1.0
+    let ex = ray_axis_error(affine, m00, m01, m02, x, m03, xp, ex_bound)
+    let ey = ray_axis_error(affine, m11, m10, m12, y, m13, yp, ey_bound)
+    let ez = ray_axis_error(affine, m22, m20, m21, z, m23, zp, ez_bound)
     let ex0: bool = ex == 0.0 as f32
     let lx_s: f32 = xp - ex
     let hx_a: f32 = xp + ex
@@ -974,16 +1002,16 @@ pub fn mat4_apply_ray_offset(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32,
     let dz_xy: f32 = (m20 * rx_d) + dz_y
     let dz: f32 = (m22 * rz_d) + dz_xy
     let rd_m: rec.Vec3f = vec3_make(dx, dy, dz)
-    let original = vec3_make((lx1 + hx1) * 0.5, (ly1 + hy1) * 0.5, (lz1 + hz1) * 0.5)
+    let original = vec3_make(ray_origin_midpoint(lx1, hx1, geometry), ray_origin_midpoint(ly1, hy1, geometry), ray_origin_midpoint(lz1, hz1, geometry))
     var ro_m = original
     var offset: f32 = 0.0
     if dx != 0.0 || dy != 0.0 || dz != 0.0 {
         let error_value = vec3_make((hx1 - lx1) * 0.5, (hy1 - ly1) * 0.5, (hz1 - lz1) * 0.5)
         let ad = vec3_make(ffi.fabs_f32(dx), ffi.fabs_f32(dy), ffi.fabs_f32(dz))
         let dt = project_ray_offset(ad, error_value)
-        let ox = shifted_ray_axis(lx1, hx1, dx * dt)
-        let oy = shifted_ray_axis(ly1, hy1, dy * dt)
-        let oz = shifted_ray_axis(lz1, hz1, dz * dt)
+        let ox = shifted_ray_axis(lx1, hx1, dx * dt, geometry)
+        let oy = shifted_ray_axis(ly1, hy1, dy * dt, geometry)
+        let oz = shifted_ray_axis(lz1, hz1, dz * dt, geometry)
         ro_m = vec3_make(ox, oy, oz)
         // Use the actual displacement of the rounded interval midpoint.
         offset = ffi.maxnum_f32(0.0, project_ray_offset(rd_m, vec3_sub(ro_m, original)))

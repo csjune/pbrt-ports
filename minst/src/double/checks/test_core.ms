@@ -135,7 +135,7 @@ fn test_tri_zero_plane() {
     c_end()
 }
 
-// Even an identity instance offsets the ray and rounds its hit bounds.
+// Even an identity instance must enclose the transformed hit.
 fn test_instance_hit_bounds(mirror: bool) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
     let blas: usize = mem.stack(layout.PBRT_BVH_SIZE, 16)
@@ -183,7 +183,7 @@ fn test_instance_hit_bounds(mirror: bool) {
                 let before = ffi.lml_next_double_down(t)
                 c_check(bvh.bvh_intersect_p(tlas, ro, rd, t) == 1)
                 c_check(bvh.bvh_intersect_p(tlas, ro, rd, before) == 0)
-                // Accumulate both origin offsets, including the mirrored inner instance.
+                // The outer identity instance must preserve the closed upper limit.
                 let nested = mem.stack(layout.PBRT_BVH_SIZE, 16)
                 let outer = mem.stack(layout.PBRT_INSTANCE_SIZE, 16)
                 codec.write_pbrt_instance(outer, rec.zero_pbrt_instance())

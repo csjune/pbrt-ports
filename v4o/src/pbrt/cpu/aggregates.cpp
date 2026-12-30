@@ -3310,11 +3310,11 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaAn
                                         order);
 }
 
-// An identity instance still offsets the ray and propagates the hit interval.
+// An identity instance preserves the ray and still propagates the hit interval.
 PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline Ray TransformHotInstanceRay(
     const HotInstance &inst, const Ray &r, float &tMaxObj, Float *offset = nullptr) {
     Float tMaxF = tMaxObj;
-    Ray tr = inst.renderFromObjPtr->ApplyInverse(r, &tMaxF, offset);
+    Ray tr = TransformGeometryRay(inst.renderFromObjPtr->GetInverseMatrix(), r, &tMaxF, offset);
     tMaxObj = float(tMaxF);
     return tr;
 }

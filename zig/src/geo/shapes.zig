@@ -3299,7 +3299,7 @@ pub const HotCurve = struct {
     ) bool {
         var dt: Float = undefined;
         var limit = t_max;
-        var ray = xf.applyInvRayOffset(orig_ray, &limit, &dt);
+        var ray = xf.applyInvGeometryRay(orig_ray, &limit, &dt);
         const scale = scaleRay(&ray);
         if (scale == 0) return false;
         const len = ray.d.len();
@@ -3374,7 +3374,7 @@ pub const HotCurve = struct {
     }
 
     pub fn fillSi(self: *const HotCurve, hit: *const CurveHit, xf: *const Transform, orig_ray: Ray) SurfaceInteraction {
-        var ray = xf.applyInvRay(orig_ray);
+        var ray = xf.applyInvGeometryRay(orig_ray, null, null);
         const scale = scaleRay(&ray);
         var dpdu: Vec3 = undefined;
         _ = curveEval(self.cp, hit.u, &dpdu);
@@ -4886,7 +4886,7 @@ test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {
                 try std.testing.expect(seg.intersectP(ray, h.t_hit, null, null, -1, 0));
                 try std.testing.expect(seg.intersect(ray, h.t_hit, null, null, -1, 0) != null);
                 if (i == 0) {
-                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1a6p+0 else 0x1.56c1a2881f44dp+0), h.t_hit);
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1a2p+0 else 0x1.56c1a2881f44dp+0), h.t_hit);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.0c1ea4p+1 else 0x1.0c1ea3ed7dbcap+1), h.intr.dpdu.x);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69174p-3 else 0x1.691731e97d4dcp-3), h.intr.p_err.x);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69173ap-3 else 0x1.691731e97d4d8p-3), h.intr.p_err.y);

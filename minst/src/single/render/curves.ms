@@ -851,7 +851,7 @@ fn curve_divide(v: rec.Vec3f, scale: f32) -> rec.Vec3f {
 }
 
 // Project the actual sub-curve (not the parent chord) with v4 LookAt.
-// Direct callers without a transform still need the identity ray offset.
+// An absent transform gives the identity ray with zero offset.
 fn curve_frame(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, origin: usize, direction: usize, seg: usize, frame: usize, out_offset: usize) -> f32 {
     let unused: usize = mem.stack(4, 4)
     let fbx: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -859,7 +859,7 @@ fn curve_frame(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, origin: usize, direct
     let xf: usize = mem.load_usize(curve + layout.PBRT_CURVE_TRANSFORM)
     let identity: bool = xf == 0
     let matrix: usize = if identity { data.curve_identity() } else { xf + 64 }
-    let offset = linalg_shims.mat4_apply_ray_offset(matrix, ro, rd, 0.0, origin, direction, unused)
+    let offset = linalg_shims.mat4_apply_geometry_ray(matrix, ro, rd, 0.0, origin, direction, unused)
     mem.store_f32(out_offset, offset)
     let o: rec.Vec3f = codec.read_vec3f(origin)
     // Keep the same segment when the squared length cannot be represented.

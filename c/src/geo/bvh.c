@@ -3357,14 +3357,14 @@ PBRT_INLINE u32 eval_cwbvh8_node_fast(
 PBRT_INLINE Ray transform_hot_instance_ray(const PbrtBVH *bvh, const PbrtHotInstance *inst, Ray r,
                                            Float cur_tmax, Float *out_tmax_obj, Float *out_dt,
                                            Transform *out_xf) {
-    // Even an identity instance offsets the ray by its position uncertainty.
+    // Keep the hit interval even when the inverse ray transform is exact.
     Transform xf_local;
     const Transform *xf = (inst->flags & 2u)
         ? (xf_local = pbrt_anim_xf_interpolate(&bvh->anim_xforms[inst->anim_idx], r.time), &xf_local)
         : &inst->render_from_obj;
     if (out_xf) *out_xf = *xf;
     *out_tmax_obj = cur_tmax;
-    return mat4_apply_ray_offset(&xf->m_inv, r, out_tmax_obj, out_dt);
+    return mat4_apply_geometry_ray(&xf->m_inv, r, out_tmax_obj, out_dt);
 }
 
 PBRT_INLINE void apply_group_meta(SurfaceInteraction *si, const PbrtShapeGroup *g, u32 local_prim) {

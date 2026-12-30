@@ -115,7 +115,7 @@ TEST(BVHAggregate, PackedCurveReference) {
                 EXPECT_EQ(hit->tHit, 0x1.56c1a2881f44dp+0);
                 EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea3ed7dbcap+1);
 #else
-                EXPECT_EQ(hit->tHit, 0x1.56c1a6p+0f);
+                EXPECT_EQ(hit->tHit, 0x1.56c1a2p+0f);
                 EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea4p+1f);
 #endif
             }
@@ -123,9 +123,86 @@ TEST(BVHAggregate, PackedCurveReference) {
     }
 }
 
+TEST(BVHAggregate, ExactGeometryRayAxes) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float large = 0x1p52, high = 0x1.8p1023;
+#else
+    constexpr Float large = 0x1p23f, high = 0x1.8p127f;
+#endif
+    for (Float sign : {Float(-1), Float(1)}) {
+        Transform tr = Translate({0, 0, sign * large});
+        for (Float distance : {Float(.5), Float(.75), NextFloatDown(Float(1)), Float(1)}) {
+            Ray r({0, 0, sign * distance}, {0, 0, sign});
+            Float limit = 8, offset;
+            Ray q = TransformGeometryRay(tr.GetMatrix(), r, &limit, &offset);
+            Float refLimit = 8;
+            Ray ref = tr(r, &refLimit);
+            EXPECT_LT(refLimit, 8);
+            if (distance == 1) {
+                EXPECT_EQ(q.o.z, sign * (large + 1));
+                EXPECT_EQ(limit, 8);
+                EXPECT_EQ(offset, 0);
+            } else {
+                EXPECT_EQ(q.o, ref.o);
+                EXPECT_EQ(limit, refLimit);
+                EXPECT_GT(offset, 0);
+                Float parent = RestoreRayParameter(1, offset);
+                EXPECT_GE(parent - offset, 1);
+                EXPECT_LT(NextFloatDown(parent) - offset, 1);
+            }
+        }
+        // Both operands are finite, even when doubling either would overflow.
+        Ray far({sign * high, 0, 0}, {1, 0, 0});
+        Float limit = 8;
+        Transform id, undo = Translate({-sign * high, 0, 0});
+        EXPECT_EQ(TransformGeometryRay(id.GetMatrix(), far, &limit).o.x, far.o.x);
+        EXPECT_EQ(TransformGeometryRay(undo.GetMatrix(), far, &limit).o.x, 0);
+        EXPECT_EQ(limit, 8);
+    }
+    // A scale on x does not add uncertainty to an exactly translated z.
+    Transform mixed = Translate({0, 0, large}) * Scale(2, 1, 1);
+    Ray r({1, 0, 1}, {0, 0, 1});
+    Float limit = 8;
+    EXPECT_EQ(TransformGeometryRay(mixed.GetMatrix(), r, &limit).o.z, large + 1);
+    EXPECT_EQ(limit, 8);
+    r.d = {1, 0, 0};
+    TransformGeometryRay(mixed.GetMatrix(), r, &limit);
+    EXPECT_LT(limit, 8);
+}
+
+TEST(BVHAggregate, NearTranslatedCurve) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float large = 0x1p52;
+#else
+    constexpr Float large = 0x1p23f;
+#endif
+    for (Float z : {large, 2 * large}) {
+        Float h = z + 4;
+        Transform id, move = Translate({0, 0, -z});
+        Point3f cp[] = {{0, -1.5f, h}, {0, -.5f, h}, {0, .5f, h}, {0, 1.5f, h}};
+        CurveCommon common({cp, 4}, .5f, .5f, CurveType::Flat, {}, &id, &id, false);
+        Curve curve(&common, 0, 1);
+        SimplePrimitive part(&curve, nullptr);
+        BVHAggregate blas({&part});
+        TransformedPrimitive instance(&blas, &move);
+        BVHAggregate tree({&instance});
+        AnimatedTransform motion(Translate({-1, 0, -z}), 0, Translate({1, 0, -z}), 1);
+        AnimatedPrimitive animated(&blas, motion);
+        Ray ray({0, 0, 0}, {0, 0, 1}, .5f);
+        for (Primitive p : {Primitive(&instance), Primitive(&tree), Primitive(&animated)}) {
+            auto h = p.Intersect(ray, 4);
+            ASSERT_TRUE(bool(h));
+            EXPECT_EQ(4, h->tHit);
+            EXPECT_TRUE(p.IntersectP(ray, 4));
+            EXPECT_FALSE(p.IntersectP(ray, NextFloatDown(Float(4))));
+            EXPECT_FALSE(bool(p.Intersect(ray, NextFloatDown(Float(4)))));
+            EXPECT_FALSE(p.IntersectP(h->intr.SpawnRay(-ray.d), Infinity));
+        }
+    }
+}
+
 TEST(BVHAggregate, InstanceParentParameter) {
-    // In object space the origin advances by three units, leaving t=2.
-    // In the parent's ray the same hit is at t=5, behind the face at t=4.
+    // The translated face at t=5 is behind the face at t=4.
 #ifdef PBRT_FLOAT_AS_DOUBLE
     constexpr Float z = 0x1p52;
 #else
@@ -170,7 +247,7 @@ TEST(BVHAggregate, InstanceParentParameter) {
         EXPECT_EQ(5, hit->tHit);
     }
 
-    // Accumulate one offset per level, also when compact hits are materialized.
+    // Nested identity instances must preserve the same closed upper limit.
     TransformedPrimitive inner(&nearFace, &id);
     BVHAggregate middle({&inner});
     TransformedPrimitive outer(&middle, &id);
@@ -233,7 +310,7 @@ TEST(BVHAggregate, IdentityInstancePropagatesPositionError) {
     Ray ray({.25f, .25f, 2}, {0, 0, -1});
     auto hit = tlas.Intersect(ray, 8);
     ASSERT_TRUE(bool(hit));
-    // v4 offsets even an identity ray and encloses the transformed hit again.
+    // The identity ray stays fixed but the transformed hit still carries position error.
 #ifdef PBRT_FLOAT_AS_DOUBLE
     constexpr Float unit = 0x1p-50;
 #else

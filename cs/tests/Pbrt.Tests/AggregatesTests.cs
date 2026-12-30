@@ -280,7 +280,7 @@ public class AggregatesTests
 
             // Transformed: same as intersecting the ray in primitive space
             Float tMax = Infinity;
-            Ray rp = renderFromPrimitive.ApplyInverse(r, ref tMax, out Float offset);
+            Ray rp = renderFromPrimitive.ApplyInverseGeometryRay(r, ref tMax, out Float offset);
             ShapeIntersection? si = tp.Intersect(r);
             ShapeIntersection? sip = bvh.Intersect(rp, tMax);
             Assert.Equal(sip.HasValue, si.HasValue);
@@ -315,9 +315,83 @@ public class AggregatesTests
     }
 
     [Fact]
+    public void ExactGeometryRayAxes()
+    {
+        Float large = Float.ScaleB(1, sizeof(Float) == 4 ? 23 : 52);
+        Float high = Float.ScaleB(1.5f, sizeof(Float) == 4 ? 127 : 1023);
+        foreach (Float sign in new Float[] { -1, 1 })
+        {
+            Transform tr = Translate(new Vector3f(0, 0, sign * large));
+            foreach (Float distance in new Float[] { .5f, .75f, NextFloatDown((Float)1), 1 })
+            {
+                Ray ray = new(new Point3f(0, 0, sign * distance), new Vector3f(0, 0, sign));
+                Float limit = 8, reference = 8;
+                Ray q = tr.ApplyGeometryRay(ray, ref limit, out Float offset);
+                Ray ordinary = tr.Apply(ray, ref reference);
+                Assert.True(reference < 8);
+                if (distance == 1)
+                {
+                    Assert.Equal(sign * (large + 1), q.o.z);
+                    Assert.Equal(8, limit);
+                    Assert.Equal(0, offset);
+                }
+                else
+                {
+                    Assert.Equal(ordinary.o, q.o);
+                    Assert.Equal(reference, limit);
+                    Assert.True(offset > 0);
+                }
+            }
+            Ray far = new(new Point3f(sign * high, 0, 0), new Vector3f(1, 0, 0));
+            Float t = 8;
+            Transform id = new(), undo = Translate(new Vector3f(-sign * high, 0, 0));
+            Assert.Equal(far.o.x, id.ApplyGeometryRay(far, ref t, out _).o.x);
+            Assert.Equal(0, undo.ApplyGeometryRay(far, ref t, out _).o.x);
+            Assert.Equal(8, t);
+        }
+        Transform mixed = Translate(new Vector3f(0, 0, large)) * Scale(2, 1, 1);
+        Ray r = new(new Point3f(1, 0, 1), new Vector3f(0, 0, 1));
+        Float maximum = 8;
+        Assert.Equal(large + 1, mixed.ApplyGeometryRay(r, ref maximum, out _).o.z);
+        Assert.Equal(8, maximum);
+        r.d = new Vector3f(1, 0, 0);
+        mixed.ApplyGeometryRay(r, ref maximum, out _);
+        Assert.True(maximum < 8);
+    }
+
+    [Fact]
+    public void NearTranslatedCurve()
+    {
+        Float large = Float.ScaleB(1, sizeof(Float) == 4 ? 23 : 52);
+        foreach (Float z in new Float[] { large, 2 * large })
+        {
+            Float h = z + 4;
+            Transform id = new(), move = Translate(new Vector3f(0, 0, -z));
+            Point3f[] cp = [new(0, -1.5f, h), new(0, -.5f, h), new(0, .5f, h), new(0, 1.5f, h)];
+            CurveCommon common = new(cp, .5f, .5f, CurveType.Flat, [], id, id, false);
+            BVHAggregate blas = new([new SimplePrimitive(new Curve(common, 0, 1), null)]);
+            TransformedPrimitive instance = new(blas, move);
+            AnimatedTransform motion = new(Translate(new Vector3f(-1, 0, -z)), 0,
+                                           Translate(new Vector3f(1, 0, -z)), 1);
+            AnimatedPrimitive animated = new(blas, motion);
+            Ray ray = new(new Point3f(0, 0, 0), new Vector3f(0, 0, 1), .5f);
+            foreach (Primitive p in new Primitive[] { instance, new BVHAggregate([instance]), animated })
+            {
+                Assert.True(p.TryIntersect(ray, 4, out var hit));
+                Assert.Equal(4, hit.tHit);
+                Assert.Equal(NextFloatUp((Float)4), hit.intr.p().z);
+                Assert.True(p.IntersectP(ray, 4));
+                Assert.False(p.IntersectP(ray, NextFloatDown((Float)4)));
+                Assert.False(p.TryIntersect(ray, NextFloatDown((Float)4), out _));
+                Assert.False(p.IntersectP(hit.intr.SpawnRay(-ray.d), Infinity));
+            }
+        }
+    }
+
+    [Fact]
     public void InstanceParentParameter()
     {
-        // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+        // The translated face at t=5 is behind the face at t=4.
         Float z = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? 23 : 52);
         Transform id = new(), xf = Translate(new Vector3f(0, 0, -z));
         TriangleMesh mesh = new(id, false, [0, 1, 2, 3, 4, 5],
@@ -413,7 +487,7 @@ public class AggregatesTests
             triangles.Add(new SimplePrimitive(shape, null));
         TransformedPrimitive instance = new(new BVHAggregate(triangles), id);
         Ray ray = new(new Point3f(.25f, .25f, 2), new Vector3f(0, 0, -1));
-        // v4 offsets even an identity ray and encloses the transformed hit again.
+        // The identity instance preserves the ray and encloses the transformed hit.
         Float unit = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? -21 : -50);
         foreach (Primitive tree in new Primitive[] { instance, new BVHAggregate([instance]) })
         {

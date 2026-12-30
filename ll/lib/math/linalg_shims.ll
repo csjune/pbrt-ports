@@ -1287,8 +1287,47 @@ check_prev:
   ret float %answer
 }
 
+define internal float @ray_origin_midpoint(float %lo, float %hi, i1 %geometry) nounwind memory(none) alwaysinline {
+entry:
+  %sum = fadd float %lo, %hi
+  %mid = fmul float %sum, 0.5
+  %abs = call float @llvm.fabs.f32(float %mid)
+  %overflow = fcmp oeq float %abs, f0x7F800000
+  %fallback = and i1 %geometry, %overflow
+  %l = fmul float %lo, 0.5
+  %h = fmul float %hi, 0.5
+  %scaled = fadd float %l, %h
+  %result = select i1 %fallback, float %scaled, float %mid
+  ret float %result
+}
+
+; A geometry query starts with an exact input point. FastTwoSum recovers
+; the smaller addend exactly when the translation did not round.
+define internal float @ray_axis_error(i1 %affine, float %diag, float %off1, float %off2, float %a, float %b, float %sum, float %bound) nounwind memory(none) alwaysinline {
+entry:
+  %one = fcmp oeq float %diag, 1.0
+  %zero1 = fcmp oeq float %off1, 0.0
+  %zero2 = fcmp oeq float %off2, 0.0
+  %identity = and i1 %affine, %one
+  %pure = and i1 %zero1, %zero2
+  %translation = and i1 %identity, %pure
+  %abs = call float @llvm.fabs.f32(float %sum)
+  %finite = fcmp olt float %abs, f0x7F800000
+  %check = and i1 %translation, %finite
+  %aa = call float @llvm.fabs.f32(float %a)
+  %ab = call float @llvm.fabs.f32(float %b)
+  %order = fcmp oge float %aa, %ab
+  %large = select i1 %order, float %a, float %b
+  %small = select i1 %order, float %b, float %a
+  %recovered = fsub float %sum, %large
+  %equal = fcmp oeq float %recovered, %small
+  %exact = and i1 %check, %equal
+  %error = select i1 %exact, float 0.0, float %bound
+  ret float %error
+}
+
 ; Adding zero can round an interval outward and move the ray off an edge.
-define internal float @shifted_ray_axis(float %lo, float %hi, float %shift) nounwind memory(none) alwaysinline {
+define internal float @shifted_ray_axis(float %lo, float %hi, float %shift, i1 %geometry) nounwind memory(none) alwaysinline {
 entry:
   %zero = fcmp oeq float %shift, 0.0
   %l = fadd float %lo, %shift
@@ -1297,18 +1336,23 @@ entry:
   %hr = call float @lml_next_float_up(float %h)
   %a = select i1 %zero, float %lo, float %lr
   %b = select i1 %zero, float %hi, float %hr
-  %sum = fadd float %a, %b
-  %result = fmul float %sum, 0.5
+  %result = call float @ray_origin_midpoint(float %a, float %b, i1 %geometry)
   ret float %result
 }
 
 define dso_local void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax) nounwind memory(argmem: readwrite) {
 entry:
-  %dt = call float @pbrt_mat4_apply_ray_offset(ptr %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_ro, ptr %out_rd, ptr %out_tmax)
+  %dt = call float @mat4_apply_ray_impl(ptr %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_ro, ptr %out_rd, ptr %out_tmax, i1 false)
   ret void
 }
 
-define dso_local float @pbrt_mat4_apply_ray_offset(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax) nounwind memory(argmem: readwrite) {
+define dso_local float @pbrt_mat4_apply_geometry_ray(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax) nounwind memory(argmem: readwrite) {
+entry:
+  %dt = call float @mat4_apply_ray_impl(ptr %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_ro, ptr %out_rd, ptr %out_tmax, i1 true)
+  ret float %dt
+}
+
+define internal float @mat4_apply_ray_impl(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax, i1 %geometry) nounwind memory(argmem: readwrite) {
 entry:
   %x = extractvalue %struct.Vec3f %ro, 0
   %y = extractvalue %struct.Vec3f %ro, 1
@@ -1375,7 +1419,7 @@ entry:
   %s00 = fadd float %a00, %a01
   %s01 = fadd float %s00, %a02
   %s0 = fadd float %s01, %a03
-  %ex = fmul float f0x34400002, %s0
+  %ex_bound = fmul float f0x34400002, %s0
 
   %a10 = call float @llvm.fabs.f32(float %p10)
   %a11 = call float @llvm.fabs.f32(float %p11)
@@ -1384,7 +1428,7 @@ entry:
   %s10 = fadd float %a10, %a11
   %s11 = fadd float %s10, %a12
   %s1 = fadd float %s11, %a13
-  %ey = fmul float f0x34400002, %s1
+  %ey_bound = fmul float f0x34400002, %s1
 
   %a20 = call float @llvm.fabs.f32(float %p20)
   %a21 = call float @llvm.fabs.f32(float %p21)
@@ -1393,8 +1437,19 @@ entry:
   %s20 = fadd float %a20, %a21
   %s21 = fadd float %s20, %a22
   %s2 = fadd float %s21, %a23
-  %ez = fmul float f0x34400002, %s2
+  %ez_bound = fmul float f0x34400002, %s2
 
+  %a0 = fcmp oeq float %m30, 0.0
+  %a1 = fcmp oeq float %m31, 0.0
+  %a2 = fcmp oeq float %m32, 0.0
+  %a3 = fcmp oeq float %m33, 1.0
+  %row01 = and i1 %a0, %a1
+  %row23 = and i1 %a2, %a3
+  %last_row = and i1 %row01, %row23
+  %affine = and i1 %geometry, %last_row
+  %ex = call float @ray_axis_error(i1 %affine, float %m00, float %m01, float %m02, float %x, float %m03, float %xp, float %ex_bound)
+  %ey = call float @ray_axis_error(i1 %affine, float %m11, float %m10, float %m12, float %y, float %m13, float %yp, float %ey_bound)
+  %ez = call float @ray_axis_error(i1 %affine, float %m22, float %m20, float %m21, float %z, float %m23, float %zp, float %ez_bound)
   %ex0 = fcmp oeq float %ex, 0.0
   %lx_s = fsub float %xp, %ex
   %hx_a = fadd float %xp, %ex
@@ -1476,12 +1531,9 @@ after_w:
   %dz_product = fmul float %m22, %rz_d
   %dz = fadd float %dz_product, %dz_xy
   %rd_m = call %struct.Vec3f @pbrt_vec3_make(float %dx, float %dy, float %dz)
-  %sx = fadd float %lx1, %hx1
-  %sy = fadd float %ly1, %hy1
-  %sz = fadd float %lz1, %hz1
-  %ox = fmul float %sx, 0.5
-  %oy = fmul float %sy, 0.5
-  %oz = fmul float %sz, 0.5
+  %ox = call float @ray_origin_midpoint(float %lx1, float %hx1, i1 %geometry)
+  %oy = call float @ray_origin_midpoint(float %ly1, float %hy1, i1 %geometry)
+  %oz = call float @ray_origin_midpoint(float %lz1, float %hz1, i1 %geometry)
   %original = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %oz)
   %abs_x = call float @llvm.fabs.f32(float %dx)
   %abs_y = call float @llvm.fabs.f32(float %dy)
@@ -1503,9 +1555,9 @@ project:
   %ddx = fmul float %dx, %dt
   %ddy = fmul float %dy, %dt
   %ddz = fmul float %dz, %dt
-  %x2 = call float @shifted_ray_axis(float %lx1, float %hx1, float %ddx)
-  %y2 = call float @shifted_ray_axis(float %ly1, float %hy1, float %ddy)
-  %z2 = call float @shifted_ray_axis(float %lz1, float %hz1, float %ddz)
+  %x2 = call float @shifted_ray_axis(float %lx1, float %hx1, float %ddx, i1 %geometry)
+  %y2 = call float @shifted_ray_axis(float %ly1, float %hy1, float %ddy, i1 %geometry)
+  %z2 = call float @shifted_ray_axis(float %lz1, float %hz1, float %ddz, i1 %geometry)
   %shifted = call %struct.Vec3f @pbrt_vec3_make(float %x2, float %y2, float %z2)
   ; Use the actual displacement of the rounded interval midpoint.
   %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %shifted, %struct.Vec3f %original)

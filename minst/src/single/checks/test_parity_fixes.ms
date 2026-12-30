@@ -1212,6 +1212,44 @@ fn test_gbuffer_samples() {
     ffi.lml_test_record(mem.literal("parity/gbuffer_samples"), (a && (m_ok && s_ok)) as i32)
 }
 
+// The x row scales by two, the z row only translates. Only a lossless
+// translation may drop its point error, even in a mixed transform.
+fn geometry_ray_axis(z: f32, shift: f32, exact: bool, along_x: bool) -> bool {
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let ro = mem.stack(layout.VEC3F_SIZE, 16)
+    let rd = mem.stack(layout.VEC3F_SIZE, 16)
+    let limit = mem.stack(8, 8)
+    linalg_shims.xform_translate(linalg_shims.vec3_make(0.0, 0.0, shift), xf)
+    mem.store_f32(xf, 2.0)
+    let o = linalg_shims.vec3_make(1.0, 0.0, z)
+    let d = if along_x { linalg_shims.vec3_make(1.0, 0.0, 0.0) } else { linalg_shims.vec3_make(0.0, 0.0, 1.0) }
+    let dt = linalg_shims.mat4_apply_geometry_ray(xf, o, d, 8.0, ro, rd, limit)
+    let p = codec.read_vec3f(ro)
+    let t = mem.load_f32(limit)
+    if exact {
+        return p.z == z + shift && dt == 0.0 && t == 8.0
+    }
+    linalg_shims.mat4_apply_ray_tmax(xf, o, d, 8.0, ro, rd, limit)
+    let ref_p = codec.read_vec3f(ro)
+    let expected = if along_x { z + shift } else { ref_p.z }
+    return dt > 0.0 && mem.load_f32(limit) == t && expected == p.z
+}
+
+fn test_geometry_ray_axes() {
+    let eps: f32 = ffi.lml_next_float_up(1.0) - 1.0
+    let large: f32 = 1.0 as f32 / eps
+    let prev = ffi.lml_next_float_down(1.0)
+    let high: f32 = ffi.lml_next_float_down(mem.f32_from_bits(0x7f800000)) * 0.75
+    let a = geometry_ray_axis(0.5, large, false, false)
+    let b = geometry_ray_axis(large, 0.75, false, false)
+    let c = geometry_ray_axis(prev, large, false, false)
+    let d = geometry_ray_axis(1.0, large, true, false)
+    let e = geometry_ray_axis(1.0, large, false, true)
+    let f = geometry_ray_axis(high, 0.0, true, false)
+    let g = geometry_ray_axis(high, -high, true, false)
+    ffi.lml_test_record(mem.literal("parity/geometry_ray_axes"), (a && b && c && d && e && f && g) as i32)
+}
+
 fn instance_limit(s: f32) -> f32 {
     let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
     let ro = mem.stack(layout.VEC3F_SIZE, 16)
@@ -2251,6 +2289,7 @@ pub fn test_parity_fixes_all() {
     test_triangle_geometric_normal()
     test_fix10_tri_n_bump_tan()
     test_fix11_halton_dp_and_filtersamp()
+    test_geometry_ray_axes()
     test_instance_scale()
     test_exp_rounding()
     test_fp_math()

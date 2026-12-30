@@ -373,13 +373,25 @@ PBRT_CPU_GPU inline Float TransformedRayOffset(Vector3f d, Vector3f error) {
     return ProjectRayOffset(Abs(d), error);
 }
 
+// An exact finite coordinate may be too large to double when recovering
+// the midpoint. Halve each endpoint only if their sum overflowed.
+PBRT_CPU_GPU inline Float GeometryRayMidpoint(Interval x) {
+    Float midpoint = x.Midpoint();
+    return IsInf(midpoint) ? x.LowerBound() / 2 + x.UpperBound() / 2 : midpoint;
+}
+
+PBRT_CPU_GPU inline Point3f GeometryRayOrigin(Point3fi o) {
+    return {GeometryRayMidpoint(o.x), GeometryRayMidpoint(o.y), GeometryRayMidpoint(o.z)};
+}
+
 // Interval addition and conversion to a point can round the requested
 // offset. Use the displacement of the ray we actually trace in both spaces.
 PBRT_CPU_GPU inline Ray OffsetTransformedRay(Point3fi o, Vector3f d, const Ray &r,
-                                             Float *tMax, Float *offset) {
+                                             Float *tMax, Float *offset, bool geometry = false) {
     Float dt = 0;
+    Point3f origin = geometry ? GeometryRayOrigin(o) : Point3f(o);
     if (d != Vector3f(0, 0, 0)) {
-        Point3f original(o);
+        Point3f original = origin;
         Vector3f shift = d * TransformedRayOffset(d, o.Error());
         // Adding an exact zero would needlessly round the interval outward
         // and can move a parallel ray off a shared edge.
@@ -389,15 +401,45 @@ PBRT_CPU_GPU inline Ray OffsetTransformedRay(Point3fi o, Vector3f d, const Ray &
             o.y += shift.y;
         if (shift.z != 0)
             o.z += shift.z;
+        origin = geometry ? GeometryRayOrigin(o) : Point3f(o);
         if (tMax || offset) {
-            dt = std::max<Float>(0, ProjectRayOffset(d, Point3f(o) - original));
+            dt = std::max<Float>(0, ProjectRayOffset(d, origin - original));
             if (tMax)
                 *tMax -= dt;
         }
     }
     if (offset)
         *offset = dt;
-    return Ray(Point3f(o), d, r.time, r.medium);
+    return Ray(origin, d, r.time, r.medium);
+}
+
+// Geometry queries start with a point, not a position interval. An affine
+// identity row adds only its translation. In the magnitude order of
+// FastTwoSum, subtracting the larger operand recovers the smaller one
+// exactly iff the sum had no rounding error.
+PBRT_CPU_GPU inline Ray TransformGeometryRay(const SquareMatrix<4> &m, const Ray &r,
+                                            Float *tMax, Float *offset = nullptr) {
+    bool affine = m[3][0] == 0 && m[3][1] == 0 && m[3][2] == 0 && m[3][3] == 1;
+    Point3f p;
+    Vector3f d, error;
+    for (int i = 0; i < 3; ++i) {
+        Float x = m[i][0] * r.o.x, y = m[i][1] * r.o.y, z = m[i][2] * r.o.z;
+        Float a = r.o[i], b = m[i][3];
+        p[i] = (x + y) + (z + b);
+        d[i] = (m[i][0] * r.d.x + m[i][1] * r.d.y) + m[i][2] * r.d.z;
+        bool exact = affine && m[i][i] == 1 && m[i][(i + 1) % 3] == 0 &&
+                     m[i][(i + 2) % 3] == 0 && IsFinite(p[i]) &&
+                     (std::abs(a) >= std::abs(b) ? p[i] - a == b : p[i] - b == a);
+        error[i] = exact ? 0 : gamma(3) * (std::abs(x) + std::abs(y) + std::abs(z) +
+                                           std::abs(b));
+    }
+    Point3fi o(p, error);
+    if (!affine) {
+        Float w = (m[3][0] * r.o.x + m[3][1] * r.o.y) + (m[3][2] * r.o.z + m[3][3]);
+        if (w != 1)
+            o = o / w;
+    }
+    return OffsetTransformedRay(o, d, r, tMax, offset, true);
 }
 
 // Invert the shortening of a transformed ray. The nearest sum may round

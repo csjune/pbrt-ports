@@ -143,15 +143,14 @@ internal sealed class StaticInstanceTransform(Transform transform)
 
     public Transform Expand() => new(forward, Transpose(inverseColumns));
 
-    // Only bounds can bypass the Point3fi calculations at identity.
     public Bounds3f Apply(in Bounds3f bounds) => identity ? bounds : Transform.ApplyBounds(forward, bounds);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Ray ApplyInverse(in Ray ray, ref float tMax) =>
-        Transform.ApplyInverseRayCols(inverseColumns, ray, ref tMax);
+        Transform.ApplyGeometryRayCols(inverseColumns, ray, ref tMax, out _);
 
     public Ray ApplyInverse(in Ray ray, ref float tMax, out float offset) =>
-        Transform.ApplyInverseRayCols(inverseColumns, ray, ref tMax, out offset);
+        Transform.ApplyGeometryRayCols(inverseColumns, ray, ref tMax, out offset);
 
     public SurfaceInteraction Apply(in SurfaceInteraction si) =>
         Transform.ApplySurfaceInteractionMatrices(forward, Transpose(inverseColumns), si);

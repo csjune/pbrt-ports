@@ -4785,7 +4785,7 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: 
     let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
     let xf_p = instance_transform_at(inst, ray_time, scratch)
     let m_p: usize = xf_p + layout.TRANSFORM_MATRIX
-    let offset = linalg_shims.mat4_apply_ray_offset(xf_p + layout.TRANSFORM_INVERSE, ro, rd, tmax, inst_o, inst_d, inst_max)
+    let offset = linalg_shims.mat4_apply_geometry_ray(xf_p + layout.TRANSFORM_INVERSE, ro, rd, tmax, inst_o, inst_d, inst_max)
     let ro_obj: rec.Vec3f = codec.read_vec3f(inst_o)
     let rd_obj: rec.Vec3f = codec.read_vec3f(inst_d)
     let tmax_obj: f32 = mem.load_f32(inst_max)
@@ -4861,7 +4861,7 @@ fn inst_intersect_p(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_ti
     }
     let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
     let minv_p = instance_transform_at(inst, ray_time, scratch) + layout.TRANSFORM_INVERSE
-    linalg_shims.mat4_apply_ray_tmax(minv_p, ro, rd, tmax, inst_o, inst_d, inst_max)
+    let ignored_offset = linalg_shims.mat4_apply_geometry_ray(minv_p, ro, rd, tmax, inst_o, inst_d, inst_max)
     let ro_obj: rec.Vec3f = codec.read_vec3f(inst_o)
     let rd_obj: rec.Vec3f = codec.read_vec3f(inst_d)
     let tmax_obj: f32 = mem.load_f32(inst_max)

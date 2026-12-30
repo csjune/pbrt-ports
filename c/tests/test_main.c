@@ -16,6 +16,12 @@ static void test_sys_types_and_half(void) {
 #elif defined(__linux__) && defined(__aarch64__)
     EXPECT_EQ_I64(sizeof(SysStat), 128);
 #endif
+    const FloatMask4 m4 = (Float4){-1, 0, 1, 2} > (Float4){};
+    const FloatMask8 m8 = (Float8){-1, 0, 1, 2, 3, 4, -2, 0} <= (Float8){};
+    static_assert(sizeof(m4) == 4 * sizeof(Float));
+    static_assert(sizeof(m8) == 8 * sizeof(Float));
+    for (int i = 0; i < 4; ++i) EXPECT_EQ_I64(m4[i], i < 2 ? 0 : -1);
+    for (int i = 0; i < 8; ++i) EXPECT_EQ_I64(m8[i], i < 2 || i >= 6 ? -1 : 0);
     EXPECT_EQ_I64(f32_to_u32(1.0f), 0x3F800000u);
     EXPECT_NEAR_F32(u32_to_f32(0x40490FDBu), PBRT_PI, 1e-6f);
 

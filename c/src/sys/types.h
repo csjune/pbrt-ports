@@ -42,18 +42,19 @@ typedef f64   Float;
 typedef u64   FloatBits;
 typedef f64x4 Float4;
 typedef f64x8 Float8;
-typedef i64x4 FloatMask4;
-typedef i64x8 FloatMask8;
 #define PBRT_F(x) x
 #else
 typedef f32   Float;
 typedef u32   FloatBits;
 typedef f32x4 Float4;
 typedef f32x8 Float8;
-typedef i32x4 FloatMask4;
-typedef i32x8 FloatMask8;
 #define PBRT_F(x) x##f
 #endif
+// Clang's vector comparison type need not use int64_t. On Darwin,
+// double comparisons produce long lanes while int64_t is long long.
+typedef typeof((Float4){} == (Float4){}) FloatMask4;
+typedef typeof((Float8){} == (Float8){}) FloatMask8;
+
 static_assert(sizeof(Float) == sizeof(FloatBits), "Float and FloatBits must have the same size");
 
 #define PBRT_INLINE   static inline __attribute__((always_inline))

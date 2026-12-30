@@ -1678,12 +1678,9 @@ def patch_test_phase7_ll(text: str) -> str:
         "  %hdr_is0_ = icmp eq i32 %hdr_i, 0\n  %hdr_exp_ = select i1 %hdr_is0_, double 0.5, double 0.25\n  %hdr_zero = fcmp oeq double %hdr_p, %hdr_exp_",
         "test_phase7.ll hdr_pmf FP64",
     )
-    s = must_replace(
-        s,
-        "  %default_l = fcmp oeq double %l0, f0x3FD3333340000000",
-        "  %default_l = fcmp oeq double %l0, f0x3FD3333333333333",
-        "test_phase7.ll default mlt_large_step_prob FP64",
-    )
+    # Explicit parameters keep native precision, unlike the float defaults.
+    s = must_replace(s, "%explicit_sigma = fcmp oeq double %sigma, f0x3F847AE140000000",
+                     "%explicit_sigma = fcmp oeq double %sigma, f0x3F847AE147AE147B", "MLT explicit sigma")
     s = must_replace(
         s,
         "  %ia_ok = call i1 @rel_close(double %iag, double f0x3FC44553C0000000, double f0x3F747AE140000000) ; AO: partial occlusion",
@@ -3556,6 +3553,8 @@ def patch_bdpt_ll(text: str) -> str:
 
 def patch_mlt_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "%sigma = select i1 %has_sig, double %ef, double f0x3F847AE147AE147B",
+                     "%sigma = select i1 %has_sig, double %ef, double f0x3F847AE140000000", "MLT fallback sigma")
     s = "declare double @pbrt_cpu_erfinv(double) nounwind memory(none)\n" + s
     pat = r"define dso_local double @pbrt_mlt_erf_inv\(double %a\) nounwind memory\(none\) \{.*?\n\}"
     new_body = """define dso_local double @pbrt_mlt_erf_inv(double %a) nounwind memory(none) {
@@ -4459,6 +4458,8 @@ ret_fail:
 
 def patch_scene_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "store double f0x3FD3333333333333, ptr %large, align 8",
+                     "store double f0x3FD3333340000000, ptr %large, align 8", "MLT initial large step")
     s = must_replace(
         s, "  %input = load %struct.Vec3f, ptr %px, align 8",
         """  %values = load <3 x float>, ptr %px, align 4
@@ -4556,6 +4557,11 @@ def patch_scene_ll(text: str) -> str:
 
 def patch_parser_ll(text: str) -> str:
     s = generic_transform(text)
+    # CPU v4 promotes the float MLT defaults even in a double build.
+    s = must_replace(s, "ptr @k_sigma, double f0x3F847AE147AE147B)",
+                     "ptr @k_sigma, double f0x3F847AE140000000)", "MLT default sigma")
+    s = must_replace(s, "ptr @k_largestepprobability, double f0x3FD3333333333333)",
+                     "ptr @k_largestepprobability, double f0x3FD3333340000000)", "MLT default large step")
     # 1. Hash bitcast (line 1013): fold 64-bit double bits to 32-bit
     s = must_replace(
         s,

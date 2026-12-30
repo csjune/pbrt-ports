@@ -521,12 +521,22 @@ fn test_p7_mlt_streams() {
     let default_l: bool = l0 == 0.3 as f32
     p7_chk(default_n)
     p7_chk(default_l)
-    scene_files.write_text(mem.literal("pbrt_minst_test_mlt_options.pbrt"), mem.literal("Integrator \"mlt\" \"integer chains\" 7 \"integer bootstrapsamples\" 91 \"float largestepprobability\" 0.125 \"integer mutationsperpixel\" 17\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nLightSource \"infinite\"\n"))
+    // v4 promotes .01f and .3f. Explicit parameters keep full precision.
+    let defaults = mem.literal("pbrt_minst_test_mlt_options.pbrt")
+    scene_files.write_text(defaults, mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\"\nWorldBegin\n"))
+    p7_chk(parser.parse_scene_file(defaults, sc) != 0)
+    let sp = sc + layout.PBRT_SCENE_EXTRA_FLOAT
+    p7_chk(mem.load_f32(sp) == 0.01 as f32)
+    p7_chk(mem.load_f32(lp) == 0.3 as f32)
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    scene_files.write_text(mem.literal("pbrt_minst_test_mlt_options.pbrt"), mem.literal("Integrator \"mlt\" \"float sigma\" 0.01 \"integer chains\" 7 \"integer bootstrapsamples\" 91 \"float largestepprobability\" 0.125 \"integer mutationsperpixel\" 17\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nLightSource \"infinite\"\n"))
     let parsed: i32 = parser.parse_scene_file(mem.literal("pbrt_minst_test_mlt_options.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("pbrt_minst_test_mlt_options.pbrt"))
     p7_chk(parsed != 0)
     let n: i32 = mem.load_i32(np)
     let l: f32 = mem.load_f32(lp)
+    p7_chk(mem.load_f32(sp) == 0.01)
     let n_ok: bool = n == 7
     let l_ok: bool = l == 0.125 as f32
     p7_chk(n_ok)

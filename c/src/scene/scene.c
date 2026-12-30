@@ -3395,8 +3395,9 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
         .visualize_weights    = pbrt_param_get_one_bool(ipl, "visualizeweights", false),
         .chains               = pbrt_param_get_one_int(ipl, "chains", 1000),
         .mutations_per_pixel  = pbrt_param_get_one_int(ipl, "mutationsperpixel", 100),
-        .sigma                = pbrt_param_get_one_float(ipl, "sigma", PBRT_F(0.01)),
-        .large_step_prob      = pbrt_param_get_one_float(ipl, "largestepprobability", PBRT_F(0.3)),
+        // CPU v4 promotes the float defaults, even in double builds.
+        .sigma                = pbrt_param_get_one_float(ipl, "sigma", 0.01f),
+        .large_step_prob      = pbrt_param_get_one_float(ipl, "largestepprobability", 0.3f),
         .bootstrap_samples    = pbrt_param_get_one_int(ipl, "bootstrapsamples", 100000),
         .photons_per_iter     = pbrt_param_get_one_int(ipl, "photonsperiteration", -1),
         .radius               = pbrt_param_get_one_float(ipl, "radius", PBRT_F(1.0)),

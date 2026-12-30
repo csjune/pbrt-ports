@@ -2350,12 +2350,12 @@ pub fn integrateMlt(
     if (@as(i64, n_bootstrap) * @as(i64, n_depths) > std.math.maxInt(i32)) mltSizeError();
 
     const n_chains: i32 = if (scene.integrator.mlt_chains > 0) scene.integrator.mlt_chains else 1000;
-    const sigma: Float = if (scene.integrator.mlt_sigma > 0.0) scene.integrator.mlt_sigma else 0.01;
+    const sigma: Float = if (scene.integrator.mlt_sigma > 0.0) scene.integrator.mlt_sigma else @as(f32, 0.01);
     const large_p: Float = if (scene.integrator.mlt_large_step_prob >= 0.0 and
         scene.integrator.mlt_large_step_prob <= 1.0)
         scene.integrator.mlt_large_step_prob
     else
-        0.3;
+        @as(f32, 0.3);
     const seed: i32 = if (opts.seed != 0) opts.seed else scene.integrator.seed;
     const regularize = scene.integrator.regularize or scene.integrator.bdpt_regularize;
     const disable_wl = opts.disable_wavelength_jitter or scene.disable_wavelength_jitter;

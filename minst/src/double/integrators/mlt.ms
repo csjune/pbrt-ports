@@ -526,7 +526,7 @@ pub fn render_mlt_film(sc: usize) -> f64 {
             let nc_raw: i32 = mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED)
             let n_chains: i64 = (if nc_raw > 0 { nc_raw } else { 1000 }) as u32 as i64
             let large_prob: f64 = mem.load_f64(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY)
-            let sigma: f64 = if ef > 0.0 { ef } else { 0.01 }
+            let sigma: f64 = if ef > 0.0 { ef } else { (0.01 as f32) as f64 }
             let w_bytes: i64 = n_bsamp * 8 as i64
             let weights: usize = ffi.lml_alloc_zero(w_bytes)
             if weights != 0 {

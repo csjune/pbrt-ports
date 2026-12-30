@@ -149,7 +149,7 @@ pub fn scene_init(sc: usize) {
     mem.fill(sc, 0, layout.PBRT_SCENE_SIZE as i64 as usize)
     let f1: usize = sc + layout.PBRT_SCENE_FILM
     mem.store_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, 1000)
-    mem.store_f64(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY, 0.3)
+    mem.store_f64(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY, (0.3 as f32) as f64)
     mem.store_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND, 0)
     mem.store_i32(sc + layout.PBRT_SCENE_SPP, 16)
     mem.store_i32(sc + layout.PBRT_SCENE_RANDOMIZATION, 2)

@@ -149,8 +149,9 @@ pub const IntegratorConfig = struct {
     mlt_chains: i32 = 1000,
     mlt_mutations_per_pixel: i32 = 100,
     mlt_bootstrap: i32 = 100000,
-    mlt_sigma: Float = 0.01,
-    mlt_large_step_prob: Float = 0.3,
+    // CPU v4 promotes the float defaults, even in double builds.
+    mlt_sigma: Float = @as(f32, 0.01),
+    mlt_large_step_prob: Float = @as(f32, 0.3),
     sppm_photons_per_iter: i32 = -1,
     sppm_radius: Float = 1.0,
     sppm_write_freq: i32 = 1 << 30,
@@ -4261,8 +4262,8 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         .mlt_chains = ipl.getOneInt("chains", 1000),
         .mlt_mutations_per_pixel = ipl.getOneInt("mutationsperpixel", 100),
         .mlt_bootstrap = ipl.getOneInt("bootstrapsamples", 100000),
-        .mlt_sigma = ipl.getOneFloat("sigma", 0.01),
-        .mlt_large_step_prob = ipl.getOneFloat("largestepprobability", 0.3),
+        .mlt_sigma = ipl.getOneFloat("sigma", @as(f32, 0.01)),
+        .mlt_large_step_prob = ipl.getOneFloat("largestepprobability", @as(f32, 0.3)),
         .sppm_photons_per_iter = ipl.getOneInt("photonsperiteration", -1),
         .sppm_radius = ipl.getOneFloat("radius", 1.0),
         .sppm_write_freq = ipl.getOneInt("writefrequency", 1 << 30),
@@ -6394,6 +6395,23 @@ test "cropwindow rounds at film precision and rejects empty pixel bounds" {
     try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, valid, "crop.pbrt", .{
         .crop_window = .{ .pmin = Vec2.init(0, 0.25), .pmax = Vec2.init(1, 0.25) },
     }, &perr));
+}
+
+test "MLT promotes v4 float defaults and retains explicit precision" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\"\nWorldBegin\n",
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\" \"float sigma\" 0.01 \"float largestepprobability\" 0.3\nWorldBegin\n",
+    };
+    for (cases, 0..) |text, i| {
+        var perr: ParseError = .{};
+        var scene = try loadSceneString(t.allocator, text, "mlt.pbrt", .{}, &perr);
+        defer scene.deinit();
+        const sigma: Float = if (i == 0) @as(f32, 0.01) else 0.01;
+        const large: Float = if (i == 0) @as(f32, 0.3) else 0.3;
+        try t.expectEqual(sigma, scene.integrator.mlt_sigma);
+        try t.expectEqual(large, scene.integrator.mlt_large_step_prob);
+    }
 }
 
 test "integrator budgets are checked at their source location before overrides" {

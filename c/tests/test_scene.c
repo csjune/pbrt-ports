@@ -930,6 +930,25 @@ static void test_crop_precision_and_bounds(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_mlt_float_defaults(void) {
+    const char *cases[] = {
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\"\nWorldBegin\n",
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\" \"float sigma\" 0.01 \"float largestepprobability\" 0.3\nWorldBegin\n",
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(cases[i], strlen(cases[i]), "mlt.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok);
+        if (ok) {
+            EXPECT_TRUE(scene.integrator.sigma == (i ? PBRT_F(0.01) : 0.01f));
+            EXPECT_TRUE(scene.integrator.large_step_prob == (i ? PBRT_F(0.3) : 0.3f));
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_integrator_error_locations(void) {
     static const struct { const char *params, *msg; } cases[] = {
         {"\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive"},
@@ -1250,6 +1269,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(mix_name_keys);
         TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(mipmap_cache_precision);
+        TEST_RUN(mlt_float_defaults);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(iss51_anim_curves_and_point_filter);

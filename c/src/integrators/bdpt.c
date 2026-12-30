@@ -1986,11 +1986,11 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
     if ((i64)n_bootstrap * n_depths > __INT_MAX__) mlt_size_error();
 
     i32 n_chains = scene->integrator.chains > 0 ? scene->integrator.chains : 1000;
-    Float sigma    = scene->integrator.sigma > PBRT_F(0.0) ? scene->integrator.sigma : PBRT_F(0.01);
+    Float sigma    = scene->integrator.sigma > PBRT_F(0.0) ? scene->integrator.sigma : 0.01f;
     Float large_p  = (scene->integrator.large_step_prob >= PBRT_F(0.0) &&
                     scene->integrator.large_step_prob <= PBRT_F(1.0))
                        ? scene->integrator.large_step_prob
-                       : PBRT_F(0.3);
+                       : 0.3f;
     i32 seed = (opts && opts->seed != 0) ? opts->seed : scene->integrator.seed;
     bool regularize = scene->integrator.regularize;
     bool disable_wl = (opts && opts->disable_wavelength_jitter) ||

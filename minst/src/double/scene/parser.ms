@@ -6924,9 +6924,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                         }
                                         8 => {
                                             let mlt_bs: i32 = lexer.pl_get_int(pl, mem.literal("bootstrapsamples"), 100000)
-                                            let mlt_sig: f64 = lexer.pl_get_float(pl, mem.literal("sigma"), 0.01)
+                                            // The CPU defaults are float literals promoted to double.
+                                            let mlt_sig: f64 = lexer.pl_get_float(pl, mem.literal("sigma"), (0.01 as f32) as f64)
                                             let mlt_nc: i32 = lexer.pl_get_int(pl, mem.literal("chains"), 1000)
-                                            let mlt_lp: f64 = lexer.pl_get_float(pl, mem.literal("largestepprobability"), 0.3)
+                                            let mlt_lp: f64 = lexer.pl_get_float(pl, mem.literal("largestepprobability"), (0.3 as f32) as f64)
                                             mem.store_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, mlt_nc)
                                             mem.store_f64(sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY, mlt_lp)
                                             mem.store_i32(sc_ei, mlt_bs)

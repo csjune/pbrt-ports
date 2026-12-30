@@ -839,7 +839,8 @@ entry:
 
 @n_p7_mlt = private unnamed_addr constant [40 x i8] c"phase7/mlt_streams_alias_and_parameters\00"
 @p_mlt_opts = private unnamed_addr constant [30 x i8] c"pbrt_ll_test_mlt_options.pbrt\00"
-@s_mlt_opts = private unnamed_addr constant [247 x i8] c"Integrator \22mlt\22 \22integer chains\22 7 \22integer bootstrapsamples\22 91 \22float largestepprobability\22 0.125 \22integer mutationsperpixel\22 17\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22perspective\22\0AWorldBegin\0ALightSource \22infinite\22\0A\00"
+@s_mlt_defaults = private unnamed_addr constant [88 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AIntegrator \22mlt\22\0AWorldBegin\0A\00"
+@s_mlt_opts = private unnamed_addr constant [266 x i8] c"Integrator \22mlt\22 \22float sigma\22 0.01 \22integer chains\22 7 \22integer bootstrapsamples\22 91 \22float largestepprobability\22 0.125 \22integer mutationsperpixel\22 17\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22perspective\22\0AWorldBegin\0ALightSource \22infinite\22\0A\00"
 @p7_alias_expected = private constant [24 x i8] [i8 5, i8 5, i8 5, i8 5, i8 1, i8 5, i8 5, i8 5, i8 2, i8 2, i8 2, i8 2, i8 3, i8 3, i8 3, i8 5, i8 5, i8 5, i8 5, i8 5, i8 2, i8 2, i8 2, i8 2]
 
 define internal void @test_p7_mlt_streams() nounwind {
@@ -937,6 +938,20 @@ parse:
   %default_l = fcmp oeq float %l0, f0x3E99999A
   call void @p7_chk(i1 %default_n)
   call void @p7_chk(i1 %default_l)
+  ; v4 promotes .01f and .3f. Explicit scene parameters keep full precision.
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
+  %default_written = call i32 @test_write_scene(ptr @p_mlt_opts, ptr @s_mlt_defaults)
+  %default_parsed = call i32 @pbrt_parse_scene_file(ptr @p_mlt_opts, ptr %sc)
+  %default_valid = icmp ne i32 %default_parsed, 0
+  call void @p7_chk(i1 %default_valid)
+  %s0 = load float, ptr %sp, align 4
+  %large0 = load float, ptr %lp, align 4
+  %default_sigma = fcmp oeq float %s0, f0x3C23D70A
+  %default_large = fcmp oeq float %large0, f0x3E99999A
+  call void @p7_chk(i1 %default_sigma)
+  call void @p7_chk(i1 %default_large)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @pbrt_scene_init(ptr %sc)
   %written = call i32 @test_write_scene(ptr @p_mlt_opts, ptr @s_mlt_opts)
   %parsed = call i32 @pbrt_parse_scene_file(ptr @p_mlt_opts, ptr %sc)
   %removed = call i32 @lml_fs_remove(ptr @p_mlt_opts)
@@ -944,6 +959,9 @@ parse:
   call void @p7_chk(i1 %ok)
   %n = load i32, ptr %np, align 4
   %l = load float, ptr %lp, align 4
+  %sigma = load float, ptr %sp, align 4
+  %explicit_sigma = fcmp oeq float %sigma, f0x3C23D70A
+  call void @p7_chk(i1 %explicit_sigma)
   %n_ok = icmp eq i32 %n, 7
   %l_ok = fcmp oeq float %l, 0.125
   call void @p7_chk(i1 %n_ok)

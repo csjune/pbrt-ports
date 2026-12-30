@@ -392,7 +392,7 @@ declare void @lml_parallel_cleanup()
 
 ; Serial Hoare swaps the first and last triangle. The resulting right-hand
 ; leaf holds 65537 faces. Traversing in either direction ends on face zero.
-define internal i32 @partition(i32 %workers) nounwind {
+define internal i32 @partition(i32 %workers, i32 %policy) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %tree = alloca %struct.PbrtBVH, align 16
@@ -420,7 +420,7 @@ build:
   %m = insertvalue %struct.PbrtTriMesh { i32 6, i32 65539, ptr @partition_points, ptr null, ptr null, ptr null, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %ind, 5
   store %struct.PbrtTriMesh %m, ptr %mesh, align 8
   call void @lml_parallel_init(i32 %workers)
-  %built = call i32 @pbrt_bvh_build(ptr %tree, ptr %mesh, i32 1)
+  %built = call i32 @pbrt_bvh_build_config(ptr %tree, ptr %mesh, i32 1, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr null, i32 %policy, ptr null)
   call void @lml_parallel_cleanup()
   %success = icmp ne i32 %built, 0
   br i1 %success, label %query, label %fail
@@ -428,9 +428,13 @@ fail:
   call void @lml_free(ptr %ind)
   ret i32 0
 query:
-  %a = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 1)
-  %b = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 10.0, float 0.0, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 0)
-  %c = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 11.0, float 0.0, float 0.0 }, %struct.Vec3f { float -0.25, float 0.0, float 1.0 }, float 4.0, i32 0)
+  ; Hoare ordering ends in faces 1 and 0, stable Morton in 65538 and 65537.
+  %hlbvh = icmp eq i32 %policy, -3
+  %left = select i1 %hlbvh, i32 65538, i32 1
+  %right = select i1 %hlbvh, i32 65537, i32 0
+  %a = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 %left)
+  %b = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 10.0, float 0.0, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 %right)
+  %c = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 11.0, float 0.0, float 0.0 }, %struct.Vec3f { float -0.25, float 0.0, float 1.0 }, float 4.0, i32 %right)
   call void @pbrt_bvh_free(ptr %tree)
   call void @lml_free(ptr %ind)
   %both = and i1 %a, %b
@@ -681,6 +685,21 @@ entry:
 @kdtree_alpha_name = private unnamed_addr constant [26 x i8] c"intersection/kdtree_alpha\00"
 @kdtree_alpha_src = private unnamed_addr constant [270 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
 
+; Two same-cell faces must remain together. Distinct treelets use upper SAH
+; (x here), even when the high Morton bit orders them by y and the cap is 255.
+@hlbvh_cell_name = private unnamed_addr constant [24 x i8] c"intersection/hlbvh_cell\00"
+@hlbvh_cell_src = private unnamed_addr constant [328 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4 -0.75 -1 4 1.25 -1 4 0.25 1 4 2047 -1 4 2049 -1 4 2048 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8] \22integer faceIndices\22 [31 41 51]\0A\00"
+@hlbvh_mesh_order_name = private unnamed_addr constant [30 x i8] c"intersection/hlbvh_mesh_order\00"
+@hlbvh_mesh_order_src = private unnamed_addr constant [484 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [31]\0AShape \22trianglemesh\22 \22point3 P\22 [-0.75 -1 4 1.25 -1 4 0.25 1 4] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [41]\0AShape \22trianglemesh\22 \22point3 P\22 [2047 -1 4 2049 -1 4 2048 1 4] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [51]\0A\00"
+@sah_cell_name = private unnamed_addr constant [22 x i8] c"intersection/sah_cell\00"
+@sah_cell_src = private unnamed_addr constant [326 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22sah\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4 -0.75 -1 4 1.25 -1 4 0.25 1 4 2047 -1 4 2049 -1 4 2048 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8] \22integer faceIndices\22 [31 41 51]\0A\00"
+@hlbvh_upper_sah_name = private unnamed_addr constant [29 x i8] c"intersection/hlbvh_upper_sah\00"
+@hlbvh_upper_sah_src = private unnamed_addr constant [292 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -1 4 1 -1 4 -0.5 1.5 4 -1 -1.5 4 2 -1.5 4 0.5 1 4] \22integer indices\22 [0 1 2 3 4 5] \22integer faceIndices\22 [31 41]\0A\00"
+@hlbvh_treelet_cap_name = private unnamed_addr constant [31 x i8] c"intersection/hlbvh_treelet_cap\00"
+@hlbvh_treelet_cap_src = private unnamed_addr constant [372 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22 \22integer maxnodeprims\22 255\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -1 4 1 -1 4 -0.5 1.5 4] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [31]\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1.5 4 2 -1.5 4 0.5 1 4] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [41]\0A\00"
+@hlbvh_serial_name = private unnamed_addr constant [26 x i8] c"intersection/hlbvh_serial\00"
+@hlbvh_parallel_name = private unnamed_addr constant [28 x i8] c"intersection/hlbvh_parallel\00"
+
 define void @test_intersection() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
@@ -729,9 +748,23 @@ entry:
   call void @lml_test_record(ptr @edge_kd_leaf_name, i32 %kd_leaf)
   %tiny = call i32 @tiny_direction()
   call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)
-  %serial = call i32 @partition(i32 1)
+  %hlbvh_cell = call i32 @edge_scene(ptr @hlbvh_cell_src, i32 41)
+  call void @lml_test_record(ptr @hlbvh_cell_name, i32 %hlbvh_cell)
+  %hlbvh_mesh_order = call i32 @edge_scene(ptr @hlbvh_mesh_order_src, i32 41)
+  call void @lml_test_record(ptr @hlbvh_mesh_order_name, i32 %hlbvh_mesh_order)
+  %sah_cell = call i32 @edge_scene(ptr @sah_cell_src, i32 31)
+  call void @lml_test_record(ptr @sah_cell_name, i32 %sah_cell)
+  %hlbvh_upper_sah = call i32 @edge_scene(ptr @hlbvh_upper_sah_src, i32 31)
+  call void @lml_test_record(ptr @hlbvh_upper_sah_name, i32 %hlbvh_upper_sah)
+  %hlbvh_treelet_cap = call i32 @edge_scene(ptr @hlbvh_treelet_cap_src, i32 31)
+  call void @lml_test_record(ptr @hlbvh_treelet_cap_name, i32 %hlbvh_treelet_cap)
+  %hlbvh_serial = call i32 @partition(i32 1, i32 -3)
+  call void @lml_test_record(ptr @hlbvh_serial_name, i32 %hlbvh_serial)
+  %hlbvh_parallel = call i32 @partition(i32 4, i32 -3)
+  call void @lml_test_record(ptr @hlbvh_parallel_name, i32 %hlbvh_parallel)
+  %serial = call i32 @partition(i32 1, i32 4)
   call void @lml_test_record(ptr @partition_serial_name, i32 %serial)
-  %par = call i32 @partition(i32 4)
+  %par = call i32 @partition(i32 4, i32 4)
   call void @lml_test_record(ptr @partition_parallel_name, i32 %par)
   %small = call i32 @projected(i32 -40)
   call void @lml_test_record(ptr @oblique_small_name, i32 %small)

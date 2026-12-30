@@ -269,7 +269,7 @@ fn tiny_direction() -> bool {
 
 // The two misplaced triangles trade places in a global Hoare partition.
 // The larger centroid group has 65537 faces belonging to one binary leaf.
-fn partition(workers: i32) -> bool {
+fn partition(workers: i32, policy: i32) -> bool {
     let count: i32 = 65539
     let points: usize = mem.stack(18 * 4, 16)
     let indices: usize = ffi.lml_alloc(count as i64 * 12)
@@ -296,14 +296,18 @@ fn partition(workers: i32) -> bool {
         i = i + 1
     }
     ffi.lml_parallel_init(workers)
-    let built: bool = build_indexed(tree, mesh, points, indices, 6, count)
+    init_mesh(mesh, points, indices, 6, count)
+    let built = bvh.bvh_build_config(tree, mesh, 1, 0, 0, 0, 0, 0, 0, 0, policy, 0) != 0
     ffi.lml_parallel_cleanup()
     var passed: bool = false
     if built {
+        // Hoare ordering ends in faces 1 and 0, stable Morton in 65538 and 65537.
+        let left: i32 = if policy == -3 { count - 1 } else { 1 }
+        let right: i32 = if policy == -3 { count - 2 } else { 0 }
         let rd: rec.Vec3f = vec.vec3_make(z, z, one)
-        let a: bool = check_ray(tree, vec.vec3_make(z, z, z), rd, t, 1)
-        let b: bool = check_ray(tree, vec.vec3_make(x, z, z), rd, t, 0)
-        let c: bool = check_ray(tree, vec.vec3_make(x + one, z, z), vec.vec3_make(-0.25 as f32, z, one), t, 0)
+        let a: bool = check_ray(tree, vec.vec3_make(z, z, z), rd, t, left)
+        let b: bool = check_ray(tree, vec.vec3_make(x, z, z), rd, t, right)
+        let c: bool = check_ray(tree, vec.vec3_make(x + one, z, z), vec.vec3_make(-0.25 as f32, z, one), t, right)
         passed = a && b && c
         bvh.bvh_free(tree)
     }
@@ -395,8 +399,22 @@ pub fn test_intersection() {
     let kd_leaf_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\" \"integer maxprims\" 9\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26] \"integer faceIndices\" [17 18 19 20 21 22 23 24 25]\n")
     ffi.lml_test_record(mem.literal("intersection/edge_kd_leaf"), edge_scene(kd_leaf_scene, 18) as i32)
     ffi.lml_test_record(mem.literal("intersection/tiny_direction"), tiny_direction() as i32)
-    ffi.lml_test_record(mem.literal("intersection/partition_serial"), partition(1) as i32)
-    ffi.lml_test_record(mem.literal("intersection/partition_parallel"), partition(4) as i32)
+    // Two same-cell faces must remain together. Distinct treelets use upper SAH
+    // (x here), even when the high Morton bit orders them by y and the cap is 255.
+    let hlbvh_cell = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4 -0.75 -1 4 1.25 -1 4 0.25 1 4 2047 -1 4 2049 -1 4 2048 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8] \"integer faceIndices\" [31 41 51]\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_cell"), edge_scene(hlbvh_cell, 41) as i32)
+    let hlbvh_mesh_order = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4] \"integer indices\" [0 1 2] \"integer faceIndices\" [31]\nShape \"trianglemesh\" \"point3 P\" [-0.75 -1 4 1.25 -1 4 0.25 1 4] \"integer indices\" [0 1 2] \"integer faceIndices\" [41]\nShape \"trianglemesh\" \"point3 P\" [2047 -1 4 2049 -1 4 2048 1 4] \"integer indices\" [0 1 2] \"integer faceIndices\" [51]\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_mesh_order"), edge_scene(hlbvh_mesh_order, 41) as i32)
+    let sah_cell = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"sah\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4 -0.75 -1 4 1.25 -1 4 0.25 1 4 2047 -1 4 2049 -1 4 2048 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8] \"integer faceIndices\" [31 41 51]\n")
+    ffi.lml_test_record(mem.literal("intersection/sah_cell"), edge_scene(sah_cell, 31) as i32)
+    let hlbvh_upper_sah = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-2 -1 4 1 -1 4 -0.5 1.5 4 -1 -1.5 4 2 -1.5 4 0.5 1 4] \"integer indices\" [0 1 2 3 4 5] \"integer faceIndices\" [31 41]\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_upper_sah"), edge_scene(hlbvh_upper_sah, 31) as i32)
+    let hlbvh_treelet_cap = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\" \"integer maxnodeprims\" 255\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-2 -1 4 1 -1 4 -0.5 1.5 4] \"integer indices\" [0 1 2] \"integer faceIndices\" [31]\nShape \"trianglemesh\" \"point3 P\" [-1 -1.5 4 2 -1.5 4 0.5 1 4] \"integer indices\" [0 1 2] \"integer faceIndices\" [41]\n")
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_treelet_cap"), edge_scene(hlbvh_treelet_cap, 31) as i32)
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_serial"), partition(1, -3) as i32)
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_parallel"), partition(4, -3) as i32)
+    ffi.lml_test_record(mem.literal("intersection/partition_serial"), partition(1, 4) as i32)
+    ffi.lml_test_record(mem.literal("intersection/partition_parallel"), partition(4, 4) as i32)
     ffi.lml_test_record(mem.literal("intersection/oblique_small"), projected(-40) as i32)
     ffi.lml_test_record(mem.literal("intersection/oblique_large"), projected(40) as i32)
     ffi.lml_test_record(mem.literal("intersection/wide_order"), (many(16, false) && many(128, false)) as i32)

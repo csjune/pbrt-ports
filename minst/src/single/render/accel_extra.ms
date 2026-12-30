@@ -144,7 +144,9 @@ fn hlbvh_build_rec(mprims: usize, start: i32, end: i32, bit: i32, nodes: usize, 
         b_acc = b_acc1
     }
     codec.write_bounds3f(node + layout.LINEAR_BVH_NODE_BOUNDS, b_acc1)
-    if cnt == 1 || cnt < cap {
+    let first = mem.load_i32(mprims + start as usize * layout.MORTON_PRIM_SIZE)
+    let last = mem.load_i32(mprims + (end - 1) as usize * layout.MORTON_PRIM_SIZE)
+    if first == last || cnt < cap {
         let first_o: i32 = mem.load_i32(ord_cnt_p)
         var li: i32 = start
         var oi: i32 = first_o
@@ -166,71 +168,26 @@ fn hlbvh_build_rec(mprims: usize, start: i32, end: i32, bit: i32, nodes: usize, 
         }
         mem.store_i32(ord_cnt_p, oi1)
         mem.store_i32(node + layout.LINEAR_BVH_NODE_OFFSET, first_o)
-        mem.store_i16(node + layout.LINEAR_BVH_NODE_COUNT, cnt as i16)
-        mem.store_u8(node + layout.LINEAR_BVH_NODE_AXIS, 0)
+        // Equal codes form one stable leaf. Use the common 31-bit count
+        // layout rather than splitting a large tie at an arbitrary median.
+        let compact: i32 = if cnt <= 32767 { cnt } else { (cnt & 32767) | 32768 | ((cnt >> 15) << 16) }
+        mem.store_i32(node + layout.LINEAR_BVH_NODE_COUNT, compact)
         return nidx
     }
-    var visit_median_split: bool = false
-    var split: i32 = 0
-    var next_bit: i32 = 0
-    var ax: i32 = 0
-    if bit < 0 {
-        visit_median_split = true
-    } else {
-        let em1: i32 = end - 1
-        let mc_s: i32 = mem.load_i32(mprims + start as i64 as usize * layout.MORTON_PRIM_SIZE)
-        let mc_e: i32 = mem.load_i32(mprims + em1 as i64 as usize * layout.MORTON_PRIM_SIZE)
-        var bcur: i32 = bit
-        var exit_bit_scan: i32 = 0
-        var mask: i32 = 0
-        var ms: i32 = 0
-        loop {
-            if bcur < 0 {
-                exit_bit_scan = 0
-                break
-            }
-            mask = 1 << bcur
-            ms = mc_s & mask
-            if ms != (mc_e & mask) {
-                exit_bit_scan = 1
-                break
-            }
-            let bnext: i32 = bcur - 1
-            bcur = bnext
-        }
-        if exit_bit_scan == 0 {
-            visit_median_split = true
-        } else {
-            var lo: i32 = start
-            var hi: i32 = em1
-            var lo_n: i32 = 0
-            loop {
-                let mid: i32 = lo + ((hi - lo) >> 1)
-                let mcm: i32 = mem.load_i32(mprims + mid as i64 as usize * layout.MORTON_PRIM_SIZE)
-                let same: bool = (mcm & mask) == ms
-                lo_n = if same { mid } else { lo }
-                let hi_n: i32 = if same { hi } else { mid }
-                if !((hi_n - lo_n) > 1) {
-                    break
-                }
-                lo = lo_n
-                hi = hi_n
-            }
-            let split_bs: i32 = lo_n + 1
-            let nb_bs: i32 = bcur - 1
-            let ax_bs: i32 = bcur % 3
-            split = split_bs
-            next_bit = nb_bs
-            ax = ax_bs
-        }
+    var bcur = bit
+    while (first & (1 << bcur)) == (last & (1 << bcur)) {
+        bcur = bcur - 1
     }
-    if visit_median_split {
-        let split_m: i32 = start + (cnt >> 1)
-        let ax_m: i32 = linalg_shims.bounds3_longest_axis(b_acc1)
-        split = split_m
-        next_bit = -1
-        ax = ax_m
+    let mask = 1 << bcur
+    var lo = start
+    var split = end - 1
+    while split - lo > 1 {
+        let mid = lo + ((split - lo) >> 1)
+        let code = mem.load_i32(mprims + mid as usize * layout.MORTON_PRIM_SIZE)
+        if (code & mask) == (first & mask) { lo = mid } else { split = mid }
     }
+    let next_bit = bcur - 1
+    let ax = bcur % 3
     hlbvh_build_rec(mprims, start, split, next_bit, nodes, node_cnt_p, ordered, ord_cnt_p, cap)
     let right: i32 = hlbvh_build_rec(mprims, split, end, next_bit, nodes, node_cnt_p, ordered, ord_cnt_p, cap)
     mem.store_i32(node + layout.LINEAR_BVH_NODE_OFFSET, right)
@@ -261,10 +218,173 @@ fn morton_offset(x: f32, low: f32, high: f32) -> f32 {
     return (x - low) / (high - low)
 }
 
+// The high 12 Morton bits name at most 4096 treelets. Each descriptor holds
+// the root bounds followed by a half-open range in the stable radix order.
+fn treelet(roots: usize, i: i32) -> usize {
+    return roots + i as usize * (layout.BOUNDS3F_SIZE + 8)
+}
+
+fn gather_treelets(mprims: usize, count: i32, roots: usize) -> i32 {
+    var first: i32 = 0
+    var size: i32 = 0
+    while first < count {
+        let root = treelet(roots, size)
+        let p = mprims + first as usize * layout.MORTON_PRIM_SIZE
+        let prefix = mem.load_i32(p) >> 18
+        var bounds = codec.read_bounds3f(p + layout.MORTON_PRIM_BOUNDS)
+        var last = first + 1
+        while last < count {
+            let next = mprims + last as usize * layout.MORTON_PRIM_SIZE
+            if (mem.load_i32(next) >> 18) != prefix { break }
+            bounds = linalg_shims.bounds3_union_box(bounds, codec.read_bounds3f(next + layout.MORTON_PRIM_BOUNDS))
+            last = last + 1
+        }
+        codec.write_bounds3f(root, bounds)
+        mem.store_i32(root + layout.BOUNDS3F_SIZE, first)
+        mem.store_i32(root + layout.BOUNDS3F_SIZE + 4, last)
+        first = last
+        size = size + 1
+    }
+    return size
+}
+
+fn treelet_center(bounds: rec.Bounds3f) -> rec.Vec3f {
+    return linalg_shims.vec3_scale(linalg_shims.vec3_add(bounds.lo, bounds.hi), 0.5)
+}
+
+fn treelet_bucket(bounds: rec.Bounds3f, axis: i32, low: f32, extent: f32) -> i32 {
+    let center = v3_ax(treelet_center(bounds), axis)
+    let pos = ((center - low) / extent) * 12.0 as f32
+    if !(pos > 0.0 as f32) { return 0 }
+    if pos >= 12.0 as f32 { return 11 }
+    return pos as i32
+}
+
+// Partition from both ends. Reordering an equal-cost group changes which
+// coincident face wins when the ray enters multiple children at the same t.
+fn partition_treelets(roots: usize, start: i32, end: i32, axis: i32, low: f32, extent: f32, cut: i32) -> i32 {
+    let temp = mem.stack(6 * 4 + 8, 8)  // Bounds3f and two indices
+    var left = start
+    var right = end
+    while left < right {
+        let a = treelet(roots, left)
+        if treelet_bucket(codec.read_bounds3f(a), axis, low, extent) <= cut {
+            left = left + 1
+            continue
+        }
+        loop {
+            right = right - 1
+            if right == left { return left }
+            let b = treelet(roots, right)
+            if treelet_bucket(codec.read_bounds3f(b), axis, low, extent) <= cut {
+                mem.copy(temp, a, layout.BOUNDS3F_SIZE + 8)
+                mem.copy(a, b, layout.BOUNDS3F_SIZE + 8)
+                mem.copy(b, temp, layout.BOUNDS3F_SIZE + 8)
+                left = left + 1
+                break
+            }
+        }
+    }
+    return left
+}
+
+// Unlike the primitive SAH, this level counts treelets, uses a cost of 1/8
+// for traversal and always splits. Equal costs keep the first candidate.
+fn upper_split(roots: usize, start: i32, end: i32, axis: i32, centers: rec.Bounds3f, bounds: rec.Bounds3f) -> i32 {
+    let boxes = mem.stack(12 * 6 * 4, 16)
+    let counts = mem.stack(12 * 4, 16)
+    let costs = mem.stack(11 * 4, 16)
+    let mid = start + ((end - start) >> 1)
+    let low = v3_ax(centers.lo, axis)
+    let extent = v3_ax(centers.hi, axis) - low
+    if !(extent > 0.0 as f32) { return mid }
+    let empty = linalg_shims.bounds3_empty()
+    mem.fill(counts, 0, 12 * 4)
+    var i: i32 = 0
+    while i < 12 {
+        codec.write_bounds3f(boxes + i as usize * layout.BOUNDS3F_SIZE, empty)
+        i = i + 1
+    }
+    i = start
+    while i < end {
+        let b = codec.read_bounds3f(treelet(roots, i))
+        let slot = treelet_bucket(b, axis, low, extent) as usize
+        let n = counts + slot * 4
+        mem.store_i32(n, mem.load_i32(n) + 1)
+        let box = boxes + slot * layout.BOUNDS3F_SIZE
+        codec.write_bounds3f(box, linalg_shims.bounds3_union_box(codec.read_bounds3f(box), b))
+        i = i + 1
+    }
+    var acc = empty
+    var count: i32 = 0
+    i = 11
+    while i > 0 {
+        acc = linalg_shims.bounds3_union_box(acc, codec.read_bounds3f(boxes + i as usize * layout.BOUNDS3F_SIZE))
+        count = count + mem.load_i32(counts + i as usize * 4)
+        i = i - 1
+        mem.store_f32(costs + i as usize * 4, (count as f32) * linalg_shims.bounds3_surface_area(acc))
+    }
+    let area = linalg_shims.bounds3_surface_area(bounds)
+    var best = mem.f32_from_bits(0x7f800000)
+    var split: i32 = -1
+    acc = empty
+    count = 0
+    while i < 11 {
+        acc = linalg_shims.bounds3_union_box(acc, codec.read_bounds3f(boxes + i as usize * layout.BOUNDS3F_SIZE))
+        count = count + mem.load_i32(counts + i as usize * 4)
+        let left = (count as f32) * linalg_shims.bounds3_surface_area(acc)
+        let right = mem.load_f32(costs + i as usize * 4)
+        let cost = 0.125 as f32 + (left + right) / area
+        if cost < best {
+            best = cost
+            split = i
+        }
+        i = i + 1
+    }
+    if split < 0 { return mid }
+    let cut = partition_treelets(roots, start, end, axis, low, extent, split)
+    return if cut > start && cut < end { cut } else { mid }
+}
+
+// Emit in DFS order so the common binary and wide traversals see a left
+// child immediately after each internal node. Only the low 18 bits remain.
+fn build_upper_sah(roots: usize, start: i32, end: i32, mprims: usize, nodes: usize, node_count: usize, ordered: usize, ordered_count: usize, cap: i32) -> i32 {
+    if start + 1 == end {
+        let range = treelet(roots, start) + layout.BOUNDS3F_SIZE
+        let first = mem.load_i32(range)
+        let last = mem.load_i32(range + 4)
+        return hlbvh_build_rec(mprims, first, last, 17, nodes, node_count, ordered, ordered_count, cap)
+    }
+    var bounds = linalg_shims.bounds3_empty()
+    var centers = bounds
+    var i = start
+    while i < end {
+        let box = codec.read_bounds3f(treelet(roots, i))
+        bounds = linalg_shims.bounds3_union_box(bounds, box)
+        centers = linalg_shims.bounds3_union_pt(centers, treelet_center(box))
+        i = i + 1
+    }
+    let axis = linalg_shims.bounds3_longest_axis(centers)
+    let split = upper_split(roots, start, end, axis, centers, bounds)
+    let index = mem.load_i32(node_count)
+    mem.store_i32(node_count, index + 1)
+    build_upper_sah(roots, start, split, mprims, nodes, node_count, ordered, ordered_count, cap)
+    let right = build_upper_sah(roots, split, end, mprims, nodes, node_count, ordered, ordered_count, cap)
+    let node = nodes + index as usize * layout.LINEAR_BVH_NODE_SIZE
+    codec.write_bounds3f(node + layout.LINEAR_BVH_NODE_BOUNDS, bounds)
+    mem.store_i32(node + layout.LINEAR_BVH_NODE_OFFSET, right)
+    mem.store_i16(node + layout.LINEAR_BVH_NODE_COUNT, 0)
+    mem.store_u8(node + layout.LINEAR_BVH_NODE_AXIS, axis as u8)
+    return index
+}
+
 pub fn build_hlbvh(prims: usize, count: i32, nodes: usize, ordered: usize, settings: usize) -> i32 {
     let node_count: usize = mem.stack(4, 4)
     let ordered_count: usize = mem.stack(4, 4)
-    let mprims: usize = ffi.lml_alloc(count as i64 * layout.MORTON_PRIM_SIZE as i64)
+    if count <= 0 { return 0 }
+    let capacity: i32 = if count < 4096 { count } else { 4096 }
+    let bytes = count as usize * layout.MORTON_PRIM_SIZE
+    let mprims = ffi.lml_alloc((bytes + capacity as usize * (layout.BOUNDS3F_SIZE + 8)) as i64)
     if mprims == 0 { return 0 }
     var box: rec.Bounds3f = linalg_shims.bounds3_empty()
     var i: i32 = 0
@@ -299,7 +419,9 @@ pub fn build_hlbvh(prims: usize, count: i32, nodes: usize, ordered: usize, setti
     let cap: i32 = if limit <= 0 { 4 } else { if limit > 255 { 255 } else { limit } }
     mem.store_i32(node_count, 0)
     mem.store_i32(ordered_count, 0)
-    hlbvh_build_rec(mprims, 0, count, 29, nodes, node_count, ordered, ordered_count, cap)
+    let roots = mprims + bytes
+    let n_roots = gather_treelets(mprims, count, roots)
+    build_upper_sah(roots, 0, n_roots, mprims, nodes, node_count, ordered, ordered_count, cap)
     ffi.lml_free(mprims)
     return mem.load_i32(node_count)
 }

@@ -1,5 +1,5 @@
 ; Extra builders consume the same primitive list as the main BVH.
-; HLBVH emits a Morton-ordered binary tree for the common wide conversion.
+; HLBVH connects Morton-ordered treelets with an upper SAH hierarchy.
 ; Kd nodes refer to the ordered primitive array through split-plane ranges.
 %struct.Vec3f = type { float, float, float }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
@@ -29,6 +29,7 @@ declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
+declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
 
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) nounwind memory(none)
@@ -209,11 +210,11 @@ done:
 }
 
 ; ============================================================================
-; HLBVH Recursive LBVH Builder (binary search split on Morton bit, fallback median)
-; Directly emits DFS pre-order LinearBVHNode array!
+; Below a treelet, split on the highest remaining Morton bit. Equal codes
+; stay in one leaf regardless of the primitive cap.
 ; ============================================================================
 
-define internal i32 @hlbvh_build_rec(ptr %mprims, i32 %start, i32 %end, i32 %bit, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p, i32 %cap) nounwind {
+define internal i32 @hlbvh_build_rec(ptr readonly captures(none) %mprims, i32 %start, i32 %end, i32 %bit, ptr captures(none) %nodes, ptr captures(none) %node_cnt_p, ptr captures(none) %ordered, ptr captures(none) %ord_cnt_p, i32 %cap) nounwind {
 entry:
   %nidx = load i32, ptr %node_cnt_p, align 4
   %nidx1 = add i32 %nidx, 1
@@ -247,7 +248,7 @@ chk_leaf:
 
 chk_bits:
   %no_bits = icmp slt i32 %bit, 0
-  br i1 %no_bits, label %median_split, label %find_split
+  br i1 %no_bits, label %make_leaf, label %find_split
 
 make_leaf:
   %first_o = load i32, ptr %ord_cnt_p, align 4
@@ -276,11 +277,16 @@ fin_leaf:
   store i32 %oi1, ptr %ord_cnt_p, align 4
   %nf1 = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 1
   %nf2 = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 2
-  %nf3 = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 3
   store i32 %first_o, ptr %nf1, align 4
-  %cnt16 = trunc i32 %cnt to i16
-  store i16 %cnt16, ptr %nf2, align 2
-  store i8 0, ptr %nf3, align 1
+  ; Use the common 31-bit leaf count without truncating a large tie.
+  %extended = icmp ugt i32 %cnt, 32767
+  %lower = and i32 %cnt, 32767
+  %mark = or i32 %lower, 32768
+  %upper = and i32 %cnt, -32768
+  %shifted = shl i32 %upper, 1
+  %large = or i32 %shifted, %mark
+  %packed = select i1 %extended, i32 %large, i32 %cnt
+  store i32 %packed, ptr %nf2, align 4
   ret i32 %nidx
 
 find_split:
@@ -297,7 +303,7 @@ find_split:
 bit_scan:
   %bcur = phi i32 [ %bit, %find_split ], [ %bnext, %bit_step ]
   %bdone = icmp slt i32 %bcur, 0
-  br i1 %bdone, label %median_split, label %bit_chk
+  br i1 %bdone, label %make_leaf, label %bit_chk
 bit_chk:
   %mask = shl i32 1, %bcur
   %ms = and i32 %mc_s, %mask
@@ -327,21 +333,9 @@ bsearch:
   %more_bs = icmp sgt i32 %gap, 1
   br i1 %more_bs, label %bsearch, label %bsearch_done
 bsearch_done:
-  %split_bs = add i32 %lo_n, 1
-  %nb_bs = sub i32 %bcur, 1
-  %ax_bs = srem i32 %bcur, 3
-  br label %recurse
-
-median_split:
-  %half = ashr i32 %cnt, 1
-  %split_m = add i32 %start, %half
-  %ax_m = call i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %b_acc1)
-  br label %recurse
-
-recurse:
-  %split = phi i32 [ %split_bs, %bsearch_done ], [ %split_m, %median_split ]
-  %next_bit = phi i32 [ %nb_bs, %bsearch_done ], [ -1, %median_split ]
-  %ax = phi i32 [ %ax_bs, %bsearch_done ], [ %ax_m, %median_split ]
+  %split = add i32 %lo_n, 1
+  %next_bit = sub i32 %bcur, 1
+  %ax = srem i32 %bcur, 3
   %left = call i32 @hlbvh_build_rec(ptr %mprims, i32 %start, i32 %split, i32 %next_bit, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p, i32 %cap)
   %right = call i32 @hlbvh_build_rec(ptr %mprims, i32 %split, i32 %end, i32 %next_bit, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p, i32 %cap)
   %if1 = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 1
@@ -355,6 +349,271 @@ recurse:
 }
 
 ; The fourth lanes hold the identifiers packed by the common primitive pass.
+; The high 12 Morton bits name at most 4096 treelets. Each descriptor holds
+; the root bounds followed by a half-open range in the stable radix order.
+%struct.HLBVHTreelet = type { %struct.Bounds3f, i32, i32 }
+
+define internal i32 @gather_treelets(ptr readonly captures(none) %mprims, i32 %count, ptr writeonly captures(none) %roots) nounwind {
+entry:
+  br label %begin
+begin:
+  %first = phi i32 [ 0, %entry ], [ %last, %emit ]
+  %size = phi i32 [ 0, %entry ], [ %size1, %emit ]
+  %p = getelementptr %struct.MortonPrim, ptr %mprims, i32 %first
+  %code = load i32, ptr %p, align 4
+  %prefix = lshr i32 %code, 18
+  %bp = getelementptr %struct.MortonPrim, ptr %p, i32 0, i32 3
+  %initial = load %struct.Bounds3f, ptr %bp, align 4
+  %second = add i32 %first, 1
+  br label %scan
+scan:
+  %last = phi i32 [ %second, %begin ], [ %next, %extend ]
+  %box = phi %struct.Bounds3f [ %initial, %begin ], [ %union, %extend ]
+  %more = icmp slt i32 %last, %count
+  br i1 %more, label %compare, label %emit
+compare:
+  %q = getelementptr %struct.MortonPrim, ptr %mprims, i32 %last
+  %other = load i32, ptr %q, align 4
+  %head = lshr i32 %other, 18
+  %same = icmp eq i32 %head, %prefix
+  br i1 %same, label %extend, label %emit
+extend:
+  %otherp = getelementptr %struct.MortonPrim, ptr %q, i32 0, i32 3
+  %nb = load %struct.Bounds3f, ptr %otherp, align 4
+  %union = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %box, %struct.Bounds3f %nb)
+  %next = add i32 %last, 1
+  br label %scan
+emit:
+  %dest = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %size
+  %x = insertvalue %struct.HLBVHTreelet poison, %struct.Bounds3f %box, 0
+  %y = insertvalue %struct.HLBVHTreelet %x, i32 %first, 1
+  %z = insertvalue %struct.HLBVHTreelet %y, i32 %last, 2
+  store %struct.HLBVHTreelet %z, ptr %dest, align 4
+  %size1 = add i32 %size, 1
+  br i1 %more, label %begin, label %done
+done:
+  ret i32 %size1
+}
+
+define internal %struct.Vec3f @treelet_center(%struct.Bounds3f %bounds) nounwind alwaysinline memory(none) {
+entry:
+  %lo = extractvalue %struct.Bounds3f %bounds, 0
+  %hi = extractvalue %struct.Bounds3f %bounds, 1
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %lo, %struct.Vec3f %hi)
+  %center = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.5)
+  ret %struct.Vec3f %center
+}
+
+define internal i32 @treelet_bucket(%struct.Bounds3f %box, i32 %axis, float %low, float %extent) nounwind alwaysinline memory(none) {
+entry:
+  %center = call %struct.Vec3f @treelet_center(%struct.Bounds3f %box)
+  %x = call float @v3_ax(%struct.Vec3f %center, i32 %axis)
+  %delta = fsub float %x, %low
+  %offset = fdiv float %delta, %extent
+  %pos = fmul float %offset, 12.0
+  %positive = fcmp ogt float %pos, 0.0
+  %p = select i1 %positive, float %pos, float 0.0
+  %high = fcmp oge float %p, 12.0
+  %clamped = select i1 %high, float 11.0, float %p
+  %slot = fptosi float %clamped to i32
+  ret i32 %slot
+}
+
+; Partition from both ends. Reordering an equal-cost group changes which
+; coincident face wins when the ray enters multiple children at the same t.
+define internal i32 @partition_treelets(ptr captures(none) %roots, i32 %start, i32 %end, i32 %axis, float %low, float %extent, i32 %cut) nounwind {
+entry:
+  br label %scan
+scan:
+  %left = phi i32 [ %start, %entry ], [ %next, %step ]
+  %right = phi i32 [ %end, %entry ], [ %right1, %step ]
+  %more = icmp slt i32 %left, %right
+  br i1 %more, label %front, label %done
+front:
+  %a = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %left
+  %box = load %struct.Bounds3f, ptr %a, align 4
+  %slot = call i32 @treelet_bucket(%struct.Bounds3f %box, i32 %axis, float %low, float %extent)
+  %keep = icmp sle i32 %slot, %cut
+  br i1 %keep, label %step, label %back
+back:
+  %j = phi i32 [ %right, %front ], [ %prev, %check ]
+  %prev = sub i32 %j, 1
+  %met = icmp eq i32 %prev, %left
+  br i1 %met, label %done, label %check
+check:
+  %b = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %prev
+  %other = load %struct.Bounds3f, ptr %b, align 4
+  %bucket = call i32 @treelet_bucket(%struct.Bounds3f %other, i32 %axis, float %low, float %extent)
+  %move = icmp sle i32 %bucket, %cut
+  br i1 %move, label %swap, label %back
+swap:
+  %va = load %struct.HLBVHTreelet, ptr %a, align 4
+  %vb = load %struct.HLBVHTreelet, ptr %b, align 4
+  store %struct.HLBVHTreelet %vb, ptr %a, align 4
+  store %struct.HLBVHTreelet %va, ptr %b, align 4
+  br label %step
+step:
+  %right1 = phi i32 [ %right, %front ], [ %prev, %swap ]
+  %next = add i32 %left, 1
+  br label %scan
+done:
+  ret i32 %left
+}
+
+; Unlike the primitive SAH, this level counts treelets, uses a cost of 1/8
+; for traversal and always splits. Equal costs keep the first candidate.
+define internal i32 @upper_split(ptr captures(none) %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers, %struct.Bounds3f %bounds) nounwind noinline {
+entry:
+  %boxes = alloca [12 x %struct.Bounds3f], align 16
+  %counts = alloca [12 x i32], align 16
+  %costs = alloca [11 x float], align 16
+  %n = sub i32 %end, %start
+  %half = lshr i32 %n, 1
+  %mid = add i32 %start, %half
+  %lo = extractvalue %struct.Bounds3f %centers, 0
+  %hi = extractvalue %struct.Bounds3f %centers, 1
+  %low = call float @v3_ax(%struct.Vec3f %lo, i32 %axis)
+  %high = call float @v3_ax(%struct.Vec3f %hi, i32 %axis)
+  %extent = fsub float %high, %low
+  %positive = fcmp ogt float %extent, 0.0
+  br i1 %positive, label %init, label %median
+init:
+  %empty = call %struct.Bounds3f @pbrt_bounds3_empty()
+  store [12 x i32] zeroinitializer, ptr %counts, align 16
+  br label %clear
+clear:
+  %i = phi i32 [ 0, %init ], [ %i1, %clear ]
+  %slot = getelementptr %struct.Bounds3f, ptr %boxes, i32 %i
+  store %struct.Bounds3f %empty, ptr %slot, align 4
+  %i1 = add i32 %i, 1
+  %again = icmp ult i32 %i1, 12
+  br i1 %again, label %clear, label %bin
+bin:
+  %j = phi i32 [ %start, %clear ], [ %j1, %bin ]
+  %item = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %j
+  %box = load %struct.Bounds3f, ptr %item, align 4
+  %bucket = call i32 @treelet_bucket(%struct.Bounds3f %box, i32 %axis, float %low, float %extent)
+  %np = getelementptr i32, ptr %counts, i32 %bucket
+  %count = load i32, ptr %np, align 4
+  %count1 = add i32 %count, 1
+  store i32 %count1, ptr %np, align 4
+  %bp = getelementptr %struct.Bounds3f, ptr %boxes, i32 %bucket
+  %old = load %struct.Bounds3f, ptr %bp, align 4
+  %new = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %old, %struct.Bounds3f %box)
+  store %struct.Bounds3f %new, ptr %bp, align 4
+  %j1 = add i32 %j, 1
+  %more = icmp slt i32 %j1, %end
+  br i1 %more, label %bin, label %suffix
+suffix:
+  %r = phi i32 [ 11, %bin ], [ %r1, %suffix ]
+  %rb = phi %struct.Bounds3f [ %empty, %bin ], [ %rb1, %suffix ]
+  %rn = phi i32 [ 0, %bin ], [ %rn1, %suffix ]
+  %rp = getelementptr %struct.Bounds3f, ptr %boxes, i32 %r
+  %rbox = load %struct.Bounds3f, ptr %rp, align 4
+  %rb1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %rb, %struct.Bounds3f %rbox)
+  %rcp = getelementptr i32, ptr %counts, i32 %r
+  %rc = load i32, ptr %rcp, align 4
+  %rn1 = add i32 %rn, %rc
+  %rf = sitofp i32 %rn1 to float
+  %ra = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %rb1)
+  %cost = fmul float %rf, %ra
+  %r1 = sub i32 %r, 1
+  %dst = getelementptr float, ptr %costs, i32 %r1
+  store float %cost, ptr %dst, align 4
+  %down = icmp ugt i32 %r1, 0
+  br i1 %down, label %suffix, label %ready
+ready:
+  %area = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %bounds)
+  br label %prefix
+prefix:
+  %l = phi i32 [ 0, %ready ], [ %l1, %prefix ]
+  %lb = phi %struct.Bounds3f [ %empty, %ready ], [ %lb1, %prefix ]
+  %ln = phi i32 [ 0, %ready ], [ %ln1, %prefix ]
+  %best = phi float [ f0x7F800000, %ready ], [ %best1, %prefix ]
+  %split = phi i32 [ -1, %ready ], [ %split1, %prefix ]
+  %lp = getelementptr %struct.Bounds3f, ptr %boxes, i32 %l
+  %lbox = load %struct.Bounds3f, ptr %lp, align 4
+  %lb1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %lb, %struct.Bounds3f %lbox)
+  %lcp = getelementptr i32, ptr %counts, i32 %l
+  %lc = load i32, ptr %lcp, align 4
+  %ln1 = add i32 %ln, %lc
+  %lf = sitofp i32 %ln1 to float
+  %la = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %lb1)
+  %left = fmul float %lf, %la
+  %src = getelementptr float, ptr %costs, i32 %l
+  %right = load float, ptr %src, align 4
+  %sum = fadd float %left, %right
+  %ratio = fdiv float %sum, %area
+  %total = fadd float 0.125, %ratio
+  %better = fcmp olt float %total, %best
+  %best1 = select i1 %better, float %total, float %best
+  %split1 = select i1 %better, i32 %l, i32 %split
+  %l1 = add i32 %l, 1
+  %up = icmp ult i32 %l1, 11
+  br i1 %up, label %prefix, label %choose
+choose:
+  %valid = icmp sge i32 %split1, 0
+  br i1 %valid, label %divide, label %median
+divide:
+  %cut = call i32 @partition_treelets(ptr %roots, i32 %start, i32 %end, i32 %axis, float %low, float %extent, i32 %split1)
+  %left_ok = icmp sgt i32 %cut, %start
+  %right_ok = icmp slt i32 %cut, %end
+  %both = and i1 %left_ok, %right_ok
+  %result = select i1 %both, i32 %cut, i32 %mid
+  ret i32 %result
+median:
+  ret i32 %mid
+}
+
+; Emit in DFS order so the common binary and wide traversals see a left
+; child immediately after each internal node. Only the low 18 bits remain.
+define internal i32 @build_upper_sah(ptr captures(none) %roots, i32 %start, i32 %end, ptr readonly captures(none) %mprims, ptr captures(none) %nodes, ptr captures(none) %node_count, ptr captures(none) %ordered, ptr captures(none) %ordered_count, i32 %cap) nounwind {
+entry:
+  %next = add i32 %start, 1
+  %one = icmp eq i32 %next, %end
+  br i1 %one, label %leaf, label %interior
+leaf:
+  %a = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %start, i32 1
+  %b = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %start, i32 2
+  %first = load i32, ptr %a, align 4
+  %last = load i32, ptr %b, align 4
+  %sub = call i32 @hlbvh_build_rec(ptr %mprims, i32 %first, i32 %last, i32 17, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  ret i32 %sub
+interior:
+  %empty = call %struct.Bounds3f @pbrt_bounds3_empty()
+  br label %scan
+scan:
+  %i = phi i32 [ %start, %interior ], [ %i1, %scan ]
+  %bounds = phi %struct.Bounds3f [ %empty, %interior ], [ %bounds1, %scan ]
+  %centers = phi %struct.Bounds3f [ %empty, %interior ], [ %centers1, %scan ]
+  %p = getelementptr %struct.HLBVHTreelet, ptr %roots, i32 %i
+  %box = load %struct.Bounds3f, ptr %p, align 4
+  %bounds1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %bounds, %struct.Bounds3f %box)
+  %center = call %struct.Vec3f @treelet_center(%struct.Bounds3f %box)
+  %centers1 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %centers, %struct.Vec3f %center)
+  %i1 = add i32 %i, 1
+  %more = icmp slt i32 %i1, %end
+  br i1 %more, label %scan, label %recurse
+recurse:
+  %axis = call i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %centers1)
+  %split = call i32 @upper_split(ptr %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers1, %struct.Bounds3f %bounds1)
+  %index = load i32, ptr %node_count, align 4
+  %index1 = add i32 %index, 1
+  store i32 %index1, ptr %node_count, align 4
+  %left = call i32 @build_upper_sah(ptr %roots, i32 %start, i32 %split, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  %right = call i32 @build_upper_sah(ptr %roots, i32 %split, i32 %end, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  %node = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 %index
+  %offset = getelementptr %struct.LinearBVHNode, ptr %node, i32 0, i32 1
+  %count = getelementptr %struct.LinearBVHNode, ptr %node, i32 0, i32 2
+  %kind = getelementptr %struct.LinearBVHNode, ptr %node, i32 0, i32 3
+  %axis8 = trunc i32 %axis to i8
+  store %struct.Bounds3f %bounds1, ptr %node, align 4
+  store i32 %right, ptr %offset, align 4
+  store i16 0, ptr %count, align 2
+  store i8 %axis8, ptr %kind, align 1
+  ret i32 %index
+}
+
 define internal { %struct.Bounds3f, i32, i32 } @build_prim(ptr readonly captures(none) %prims, i64 %i) nounwind alwaysinline memory(argmem: read) {
 entry:
   %lo = getelementptr %struct.BVHBuildPrim, ptr %prims, i64 %i, i32 0
@@ -389,16 +648,25 @@ define dso_local i32 @pbrt_build_hlbvh(ptr readonly captures(none) %prims, i32 %
 entry:
   %node_count = alloca i32, align 4
   %ordered_count = alloca i32, align 4
+  %valid = icmp sgt i32 %count, 0
+  br i1 %valid, label %allocate, label %no_primitives
+no_primitives:
+  ret i32 0
+allocate:
   %n = zext i32 %count to i64
   %bytes = mul i64 %n, ptrtoint (ptr getelementptr (%struct.MortonPrim, ptr null, i32 1) to i64)
-  %mprims = call ptr @lml_alloc(i64 %bytes)
+  %small = icmp ult i64 %n, 4096
+  %capacity = select i1 %small, i64 %n, i64 4096
+  %extra = mul i64 %capacity, ptrtoint (ptr getelementptr (%struct.HLBVHTreelet, ptr null, i32 1) to i64)
+  %total = add i64 %bytes, %extra
+  %mprims = call ptr @lml_alloc(i64 %total)
   %bad = icmp eq ptr %mprims, null
   %empty = call %struct.Bounds3f @pbrt_bounds3_empty()
   br i1 %bad, label %failed, label %fill
 
 fill:
-  %i = phi i64 [ 0, %entry ], [ %next, %fill ]
-  %box = phi %struct.Bounds3f [ %empty, %entry ], [ %bounds, %fill ]
+  %i = phi i64 [ 0, %allocate ], [ %next, %fill ]
+  %box = phi %struct.Bounds3f [ %empty, %allocate ], [ %bounds, %fill ]
   %prim = call { %struct.Bounds3f, i32, i32 } @build_prim(ptr %prims, i64 %i)
   %b = extractvalue { %struct.Bounds3f, i32, i32 } %prim, 0
   %mid = extractvalue { %struct.Bounds3f, i32, i32 } %prim, 1
@@ -465,7 +733,9 @@ build:
   %cap = phi i32 [ 4, %check_limit ], [ %clamped, %read_limit ]
   store i32 0, ptr %node_count, align 4
   store i32 0, ptr %ordered_count, align 4
-  %root = call i32 @hlbvh_build_rec(ptr %mprims, i32 0, i32 %count, i32 29, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  %roots = getelementptr i8, ptr %mprims, i64 %bytes
+  %nroots = call i32 @gather_treelets(ptr %mprims, i32 %count, ptr %roots)
+  %root = call i32 @build_upper_sah(ptr %roots, i32 0, i32 %nroots, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
   call void @lml_free(ptr %mprims)
   %result = load i32, ptr %node_count, align 4
   ret i32 %result

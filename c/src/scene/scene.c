@@ -639,7 +639,8 @@ typedef struct GraphicsState {
 
 typedef struct StateStackEntry {
     GraphicsState state;
-    char          kind; /* 'a' = AttributeBegin, 't' = TransformBegin, 'o' = ObjectBegin */
+    i32           active_proto;
+    char          kind; /* 'a' = AttributeBegin, 't' = TransformBegin, 'o' = ObjectBegin, 'i' = Import */
 } StateStackEntry;
 
 typedef struct SceneBuilder {
@@ -1036,12 +1037,12 @@ static void builder_save_coord_sys(SceneBuilder *b, const char *name, const Tran
 
 static bool builder_push_state(SceneBuilder *b, char kind) {
     SCENE_VEC_GROW(b->stack, b->n_stack, b->cap_stack, 1, StateStackEntry);
-    b->stack[b->n_stack++] = (StateStackEntry){ .state = b->gs, .kind = kind };
+    b->stack[b->n_stack++] = (StateStackEntry){ .state = b->gs, .active_proto = b->active_proto, .kind = kind };
     return true;
 }
 
 static void builder_pop_state(SceneBuilder *b, char expected_kind, PbrtFileLoc loc) {
-    if (b->n_stack <= 0) {
+    if (b->n_stack <= 0 || b->stack[b->n_stack - 1].kind == 'i') {
         builder_warn(b, loc, "unmatched End directive");
         return;
     }
@@ -2070,33 +2071,20 @@ static void cb_object_instance(void *user, const char *name, PbrtFileLoc loc) {
     };
 }
 
-static void setup_parser_target(PbrtParserTarget *t, SceneBuilder *b);
-
-static void cb_import(void *user, const char *raw_filename, const char *resolved_path,
-                      PbrtFileLoc loc) {
-    (void)raw_filename;
+static void cb_import_scope(void *user, bool enter, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
-    if (!resolved_path || !resolved_path[0]) return;
-
-    /* Isolated Import: snapshot GraphicsState and stack depth, parse sub-file, restore. */
-    i32 saved_depth = b->n_stack;
-    GraphicsState saved_gs = b->gs;
-
-    PbrtParserTarget sub_target;
-    setup_parser_target(&sub_target, b);
-    PbrtParseError sub_err = {};
-    if (!pbrt_parse_file(resolved_path, &sub_target, &sub_err)) {
-        if (sub_err.has_error) {
-            PbrtFileLoc err_loc = sub_err.loc;
-            if (!err_loc.filename) err_loc.filename = resolved_path;
-            builder_set_err(b, err_loc, "%s", sub_err.message);
-        } else {
-            builder_set_err(b, loc, "failed to Import \"%s\"", resolved_path);
+    if (enter) {
+        if (!builder_push_state(b, 'i')) builder_set_err(b, loc, "out of memory in Import");
+        return;
+    }
+    while (b->n_stack > 0) {
+        const StateStackEntry *saved = &b->stack[--b->n_stack];
+        if (saved->kind == 'i') {
+            b->gs = saved->state;
+            b->active_proto = saved->active_proto;
+            return;
         }
     }
-
-    b->n_stack = saved_depth;
-    b->gs      = saved_gs;
 }
 
 static void setup_parser_target(PbrtParserTarget *t, SceneBuilder *b) {
@@ -2139,7 +2127,7 @@ static void setup_parser_target(PbrtParserTarget *t, SceneBuilder *b) {
     t->on_object_begin        = cb_object_begin;
     t->on_object_end          = cb_object_end;
     t->on_object_instance     = cb_object_instance;
-    t->on_import              = cb_import;
+    t->on_import_scope        = cb_import_scope;
 }
 
 /* ============================================================================

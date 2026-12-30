@@ -549,12 +549,12 @@ pub const ParserTarget = struct {
     on_object_instance: ?*const fn (user: ?*anyopaque, name: []const u8, loc: FileLoc) void = null,
 
     // Optional File / Comment / Completion Hooks
-    // If on_include == null: parser resolves relative to current file dir, checks normalized
-    //   cycles, and expands inline. If non-null: callback receives raw & resolved path instead.
-    // If on_import == null: parser expands inline with cycle detection. If non-null: callback
-    //   handles v4 parallel/isolated Import cleanly.
+    // A custom include/import callback takes over expansion (e.g. formatting).
+    // For inline expansion, the scope callback isolates graphics state while
+    // keeping the same scene root and file stack for cycle detection.
     on_include: ?*const fn (user: ?*anyopaque, raw_filename: []const u8, resolved_path: []const u8, loc: FileLoc) void = null,
     on_import: ?*const fn (user: ?*anyopaque, raw_filename: []const u8, resolved_path: []const u8, loc: FileLoc) void = null,
+    on_import_scope: ?*const fn (user: ?*anyopaque, enter: bool, loc: FileLoc) void = null,
     on_comment: ?*const fn (user: ?*anyopaque, text: []const u8, loc: FileLoc) void = null,
     on_end_of_files: ?*const fn (user: ?*anyopaque) void = null,
 
@@ -641,6 +641,7 @@ const IncludeFrame = struct {
     lex: Lexer,
     dir: []u8,
     canon_path: ?[]u8,
+    import_scope: bool = false,
     dev: u64 = 0,
     ino: u64 = 0,
 };
@@ -820,6 +821,11 @@ const ParseCtx = struct {
             }
             if (tok.kind == .eof) {
                 const last_loc = tok.loc;
+                // Leave the final directive's state intact during parameter lookahead.
+                if (self.stack[self.depth - 1].import_scope) {
+                    if (required) self.setErr(last_loc, "premature end of file", .{});
+                    return tok;
+                }
                 self.popFrame();
                 if (self.depth == 0) {
                     if (required) self.setErr(last_loc, "premature end of file", .{});
@@ -1313,8 +1319,17 @@ fn handleIncludeOrImport(ctx: *ParseCtx, is_import: bool, loc: FileLoc) bool {
     };
     defer ctx.allocator.free(norm);
 
-    if (builtin.os.tag == .windows and !fs.fileExists(norm) and ctx.root_dir.len > 0 and !std.mem.eql(u8, cur_dir, ctx.root_dir)) {
-        if (resolveAndNormalize(ctx.allocator, ctx.root_dir, raw_fn)) |n2| {
+    if (builtin.os.tag == .windows and !fs.fileExists(norm)) {
+        var base: []const u8 = ctx.root_dir;
+        var i = ctx.depth;
+        while (i > 0) {
+            i -= 1;
+            if (ctx.stack[i].import_scope) {
+                base = ctx.stack[i].dir;
+                break;
+            }
+        }
+        if (resolveAndNormalize(ctx.allocator, base, raw_fn)) |n2| {
             if (fs.fileExists(n2)) {
                 ctx.allocator.free(norm);
                 norm = n2;
@@ -1336,7 +1351,14 @@ fn handleIncludeOrImport(ctx: *ParseCtx, is_import: bool, loc: FileLoc) bool {
         }
     }
 
-    return ctx.pushFile(norm, loc);
+    if (!ctx.pushFile(norm, loc)) return false;
+    if (is_import) {
+        if (ctx.target.on_import_scope) |cb| {
+            ctx.stack[ctx.depth - 1].import_scope = true;
+            cb(ctx.target.user, true, loc);
+        }
+    }
+    return true;
 }
 
 fn parseDirectives(ctx: *ParseCtx) bool {
@@ -1347,7 +1369,12 @@ fn parseDirectives(ctx: *ParseCtx) bool {
 
         const tok = ctx.nextToken(false);
         if (ctx.failed) return false;
-        if (tok.kind == .eof) return true;
+        if (tok.kind == .eof) {
+            if (ctx.depth == 0) return true;
+            t.on_import_scope.?(t.user, false, tok.loc);
+            ctx.popFrame();
+            continue;
+        }
 
         if (tok.kind != .ident or tok.slice.len == 0) {
             ctx.setErr(tok.loc, "expected directive, got \"{s}\"", .{lexer.tokenSnippet(tok.slice)});

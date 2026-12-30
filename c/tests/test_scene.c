@@ -953,6 +953,29 @@ static void test_worldend_include_error_loc(void) {
     EXPECT_EQ_I64(err.loc.line, 2);
     pbrt_scene_destroy(&scene);
 
+    // The last imported directive sees the imported transform, while
+    // the following parent directive sees the original transform.
+    const char *isolated = "Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\n"
+                           "WorldBegin\nImport \"sub_worldend.pbrt\"\nShape \"sphere\"\n";
+    const char *moved = "Translate 4 0 0\nShape \"sphere\"\n";
+    EXPECT_TRUE(sys_write_entire_file(imp_path, isolated, strlen(isolated)));
+    EXPECT_TRUE(sys_write_entire_file(sub_path, moved, strlen(moved)));
+    ok = pbrt_scene_build_file(imp_path, &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (ok) {
+        for (int i = 0; i <= 1; ++i) {
+            Ray r = ray_make(vec3(4 * i, 0, -3), vec3(0, 0, 1), 0, -1);
+            EXPECT_TRUE(pbrt_scene_intersect_p(&scene, r, 5, PBRT_F(0.5)));
+        }
+    }
+    pbrt_scene_destroy(&scene);
+
+    const char *recursive = "Import \"imp_main.pbrt\"\n";
+    EXPECT_TRUE(sys_write_entire_file(sub_path, recursive, strlen(recursive)));
+    ok = pbrt_scene_build_file(imp_path, &opts, &scene, &err);
+    EXPECT_TRUE(!ok && err.has_error && c_strstr(err.message, "recursive") != nullptr);
+    pbrt_scene_destroy(&scene);
+
     (void)sys_unlink(imp_path);
     (void)sys_unlink(sub_path);
     (void)sys_unlink(main_path);

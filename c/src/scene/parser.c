@@ -410,6 +410,7 @@ typedef struct {
     char     *canon_path; // canonical normalized absolute path (for cycle detection)
     u64       dev;
     u64       ino;
+    bool      import_scope;
 } IncludeFrame;
 
 typedef struct {
@@ -608,6 +609,12 @@ static PbrtToken ctx_next_token(ParseCtx *ctx, bool required) {
         }
         if (PBRT_UNLIKELY(tok.kind == PBRT_TOK_EOF)) {
             PbrtFileLoc last_loc = tok.loc;
+            // Parameter lookahead can reach EOF before dispatching the last
+            // directive. Finish it inside the imported graphics state.
+            if (ctx->stack[ctx->depth - 1].import_scope) {
+                if (required) ctx_set_err(ctx, last_loc, "premature end of file");
+                return tok;
+            }
             ctx_pop_frame(ctx);
             if (ctx->depth == 0) {
                 if (required)
@@ -1152,12 +1159,18 @@ static bool handle_include_or_import(ParseCtx *ctx, bool is_import, PbrtFileLoc 
                               : ".";
 
 #if defined(_WIN32)
+    const char *base = ctx->root_dir;
+    for (u32 i = ctx->depth; i > 0; --i)
+        if (ctx->stack[i - 1].import_scope) {
+            base = ctx->stack[i - 1].dir;
+            break;
+        }
     char *joined = c_path_join(cur_dir, raw_fn);
     char *norm   = c_path_normalize(joined);
     sys_free(joined);
 
-    if (!sys_file_exists(norm) && ctx->root_dir && !c_streq(cur_dir, ctx->root_dir)) {
-        char *j2 = c_path_join(ctx->root_dir, raw_fn);
+    if (!sys_file_exists(norm) && base && !c_streq(cur_dir, base)) {
+        char *j2 = c_path_join(base, raw_fn);
         char *n2 = c_path_normalize(j2);
         sys_free(j2);
         if (sys_file_exists(n2)) {
@@ -1188,6 +1201,10 @@ static bool handle_include_or_import(ParseCtx *ctx, bool is_import, PbrtFileLoc 
 
     bool ok = ctx_push_file(ctx, norm, loc);
     sys_free(norm);
+    if (ok && is_import && ctx->target->on_import_scope) {
+        ctx->stack[ctx->depth - 1].import_scope = true;
+        ctx->target->on_import_scope(ctx->target->user, true, loc);
+    }
     return ok;
 }
 
@@ -1209,8 +1226,12 @@ static bool parse_directives(ParseCtx *ctx) {
         PbrtToken tok = ctx_next_token(ctx, false);
         if (ctx->failed)
             return false;
-        if (tok.kind == PBRT_TOK_EOF)
-            return true;
+        if (tok.kind == PBRT_TOK_EOF) {
+            if (ctx->depth == 0) return true;
+            t->on_import_scope(t->user, false, tok.loc);
+            ctx_pop_frame(ctx);
+            continue;
+        }
 
         if (PBRT_UNLIKELY(tok.kind != PBRT_TOK_IDENT || tok.len == 0)) {
             char snip[65];

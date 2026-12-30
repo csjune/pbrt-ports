@@ -1214,7 +1214,8 @@ const GraphicsState = struct {
 
 const StateStackEntry = struct {
     state: GraphicsState,
-    kind: u8, // 'a' = AttributeBegin, 't' = TransformBegin, 'o' = ObjectBegin
+    active_proto: i32,
+    kind: u8, // 'a' = AttributeBegin, 't' = TransformBegin, 'o' = ObjectBegin, 'i' = Import
 };
 
 const SceneBuilder = struct {
@@ -1694,11 +1695,11 @@ const SceneBuilder = struct {
     }
 
     fn pushState(self: *SceneBuilder, kind: u8) !void {
-        try self.stack.append(self.allocator, .{ .state = self.gs, .kind = kind });
+        try self.stack.append(self.allocator, .{ .state = self.gs, .kind = kind, .active_proto = self.active_proto });
     }
 
     fn popState(self: *SceneBuilder, expected_kind: u8, loc: FileLoc) void {
-        if (self.stack.items.len == 0) {
+        if (self.stack.items.len == 0 or self.stack.items[self.stack.items.len - 1].kind == 'i') {
             self.warn(loc, "unmatched End directive", .{});
             return;
         }
@@ -2707,34 +2708,21 @@ fn cbObjectInstance(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
     };
 }
 
-fn cbImport(user: ?*anyopaque, raw_filename: []const u8, resolved_path: []const u8, loc: FileLoc) void {
-    _ = raw_filename;
+fn cbImportScope(user: ?*anyopaque, enter: bool, loc: FileLoc) void {
     const b = getBuilder(user);
-    if (resolved_path.len == 0) return;
-
-    // Isolated Import: snapshot GraphicsState, stack depth, and active_target, parse sub-file, restore.
-    const saved_depth = b.stack.items.len;
-    const saved_gs = b.gs;
-    const saved_target = b.active_target;
-
-    var sub_target = setupParserTarget(b);
-    b.active_target = &sub_target;
-    var sub_err: ParseError = .{};
-    const ok = parser.parseFile(b.allocator, resolved_path, &sub_target, &sub_err);
-    b.active_target = saved_target;
-
-    if (!ok) {
-        if (sub_err.has_error) {
-            var err_loc = sub_err.loc();
-            if (err_loc.filename.len == 0) err_loc.filename = resolved_path;
-            b.setError(err_loc, "{s}", .{sub_err.message()});
-        } else if (!b.had_error) {
-            b.setError(loc, "failed to Import \"{s}\"", .{resolved_path});
+    if (enter) {
+        b.pushState('i') catch |err| {
+            b.setError(loc, "out of memory in Import ({s})", .{@errorName(err)});
+        };
+        return;
+    }
+    while (b.stack.pop()) |saved| {
+        if (saved.kind == 'i') {
+            b.gs = saved.state;
+            b.active_proto = saved.active_proto;
+            return;
         }
     }
-
-    b.stack.items.len = @min(saved_depth, b.stack.items.len);
-    b.gs = saved_gs;
 }
 
 fn setupParserTarget(b: *SceneBuilder) ParserTarget {
@@ -2778,7 +2766,7 @@ fn setupParserTarget(b: *SceneBuilder) ParserTarget {
         .on_object_begin = cbObjectBegin,
         .on_object_end = cbObjectEnd,
         .on_object_instance = cbObjectInstance,
-        .on_import = cbImport,
+        .on_import_scope = cbImportScope,
     };
 }
 
@@ -6550,4 +6538,33 @@ test "Scene all materials, procedural textures, shapes, media, animated transfor
     try t.expect(scene.intersect(r_t1, 20.0) != null);
     const r_miss_t1 = Ray.init(Vec3.init(14.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 1.0, -1);
     try t.expect(scene.intersect(r_miss_t1, 20.0) == null);
+}
+
+test "Import keeps inclusion history and isolates the final directive" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = @splat(0);
+    const dir = buf[0..try tmp.dir.realPath(fs.defaultIo(), &buf)];
+    const main = try std.fs.path.join(t.allocator, &.{ dir, "entry.pbrt" });
+    defer t.allocator.free(main);
+    const sub = try std.fs.path.join(t.allocator, &.{ dir, "part.pbrt" });
+    defer t.allocator.free(sub);
+    try fs.writeFile(main,
+        \\Film "rgb" "integer xresolution" 2 "integer yresolution" 2
+        \\WorldBegin
+        \\Import "part.pbrt"
+        \\Shape "sphere"
+    );
+    try fs.writeFile(sub, "Translate 4 0 0\nShape \"sphere\"\n");
+    var err: ParseError = .{};
+    var scene = try loadSceneFile(t.allocator, main, .{}, &err);
+    defer scene.deinit();
+    for ([_]Float{ 0, 4 }) |x| {
+        const ray = Ray.init(Vec3.init(x, 0, -3), Vec3.init(0, 0, 1), 0, -1);
+        try t.expect(scene.intersect(ray, 5) != null);
+    }
+    try fs.writeFile(sub, "Import \"entry.pbrt\"\n");
+    try t.expectError(LoadError.ParseFailed, loadSceneFile(t.allocator, main, .{}, &err));
+    try t.expect(std.mem.indexOf(u8, err.message(), "recursive") != null);
 }

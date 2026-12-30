@@ -314,12 +314,12 @@ typedef struct PbrtParserTarget {
     void (*on_object_instance)(void *user, const char *name, PbrtFileLoc loc);
 
     // Optional File / Comment / Completion Hooks
-    // If on_include == nullptr: parser resolves relative to current file dir, checks normalized
-    //   cycles, and expands inline. If non-null: callback receives raw & resolved path instead.
-    // If on_import == nullptr: parser expands inline with cycle detection. If non-null: callback
-    //   handles v4 parallel/isolated Import cleanly.
+    // A custom include/import callback takes over expansion (e.g. formatting).
+    // For inline expansion, the scope callback isolates graphics state while
+    // keeping the same scene root and file stack for cycle detection.
     void (*on_include)(void *user, const char *raw_filename, const char *resolved_path, PbrtFileLoc loc);
     void (*on_import)(void *user, const char *raw_filename, const char *resolved_path, PbrtFileLoc loc);
+    void (*on_import_scope)(void *user, bool enter, PbrtFileLoc loc);
     void (*on_comment)(void *user, const char *text, usize len, PbrtFileLoc loc);
     void (*on_end_of_files)(void *user);
 } PbrtParserTarget;

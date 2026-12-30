@@ -503,6 +503,25 @@ static void test_bilinear_shadow_scale(void) {
 static void test_analytic_shapes_and_blp(void) {
     PbrtRNG rng = pbrt_rng_make(202, 7);
 
+    /* A camera-space instance can cancel z against the translation.  The
+     * inverse shear must evaluate y + (z - 4) before forming intervals. */
+    {
+        Mat4 m = mat4_identity();
+        m.m[1][2] = -1;
+        m.m[1][3] = -4;
+        m.m[2][3] = 8;
+        PbrtSphere s = pbrt_sphere_make(xf_from_mat4(m), false, 1, -1, 1, 360);
+        Ray ray = ray_make(vec3(0, PBRT_F(0.6), 4), vec3(0, -1, 1), 0, -1);
+        SurfaceInteraction si = {};
+        Float t = 0;
+        EXPECT_TRUE(pbrt_sphere_intersect(&s, ray, 10, nullptr, nullptr, -1, 0, &si, &t));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(t == 0x1.999999999999ap+1 && si.n.y == 0x1.e5b9d136c6d96p-1);
+#else
+        EXPECT_TRUE(t == 0x1.99999cp+1f && si.n.y == 0x1.e5b9d6p-1f);
+#endif
+    }
+
     /* 2a. Sphere: full transformed + clipped partial sphere + alpha test */
     {
         Transform xf = xf_compose(xf_translate(vec3(PBRT_F(1.0), -PBRT_F(2.0), PBRT_F(3.0))),

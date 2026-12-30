@@ -4672,6 +4672,22 @@ test "bilinear shadow rays preserve a strict endpoint and the second root at all
     }
 }
 
+test "sphere intersection preserves the inverse shear's exact cancellation" {
+    // A camera-space instance can cancel z against the translation. The
+    // inverse shear must evaluate y + (z - 4) before forming intervals.
+    var mat = Mat4.identity();
+    mat.m[1][2] = -1;
+    mat.m[1][3] = -4;
+    mat.m[2][3] = 8;
+    const sphere = Sphere.init(Transform.fromMat4(mat), false, 1, -1, 1, 360);
+    const ray = Ray.init(Vec3.init(0, 0.6, 4), Vec3.init(0, -1, 1), 0, -1);
+    const hit = sphere.intersect(ray, 10, null, null, -1, 0).?;
+    const distance: Float = if (types.float_as_double) 0x1.999999999999ap+1 else 0x1.99999cp+1;
+    const normal_y: Float = if (types.float_as_double) 0x1.e5b9d136c6d96p-1 else 0x1.e5b9d6p-1;
+    try std.testing.expectEqual(distance, hit.t_hit);
+    try std.testing.expectEqual(normal_y, hit.intr.n.y);
+}
+
 test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampling" {
     const t = std.testing;
     const tol: Float = if (types.float_as_double) 1e-10 else 1e-4;

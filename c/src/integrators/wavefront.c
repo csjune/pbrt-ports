@@ -33,7 +33,6 @@
  * ============================================================================ */
 
 constexpr i32 WF_MAT_KIND_COUNT = 12; /* PBRT_MAT_NONE (0) .. PBRT_MAT_MIX (11) */
-constexpr Float WF_SHADOW_EPS     = PBRT_F(1e-4);
 constexpr i32 WF_MAX_BATCH_CAP  = 4096;
 
 enum : u8 {
@@ -1373,7 +1372,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                                    : ls.p_light;
                         Ray sh_ray = ray_make(p, v3_sub(pt, p), time, med_id);
                         wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray,
-                                         PBRT_F(1.0) - WF_SHADOW_EPS, pidx, depth, Ld, sh_r_u, sh_r_l, swl);
+                                         PBRT_F(1.0) - PBRT_SHADOW_EPS, pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }
                 }
             }
@@ -1756,7 +1755,7 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                          : -1;
             Ray sh_ray = pbrt_spawn_ray_to(si->p, si->p_err, si->n, si->time,
                                            ls.p_light, ls.p_light_err, ls.n_light, sh_med);
-            wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - WF_SHADOW_EPS,
+            wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - PBRT_SHADOW_EPS,
                              pidx, depth, Ld, sh_r_u, sh_r_l, swl);
         }
     }
@@ -2064,7 +2063,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                                      : -1;
                         Ray sh_ray = pbrt_spawn_ray_to(bsp.hit.p, bsp.hit.p_err, bsp.hit.n, time,
                                                        ls.p_light, ls.p_light_err, ls.n_light, sh_med);
-                        wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - WF_SHADOW_EPS,
+                        wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - PBRT_SHADOW_EPS,
                                          pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }
                 }

@@ -3317,6 +3317,10 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
 }
 
 test "wavefront boundary parameters and normalized medium weights" {
+    // A blocker just above the decimal value 0.9999 is visible in FP64.
+    const limit: Float = 1.0 - wf_shadow_eps;
+    try std.testing.expectEqual(@as(Float, if (Float == f64) 0x1.fff2e48e9p-1 else 0x1.fff2e4p-1), limit);
+    if (Float == f64) try std.testing.expect(0.999900000001 < limit);
     const distances = if (Float == f64) [_]Float{ 0x1p-600, 8, 0x1p600 } else [_]Float{ 0x1p-80, 8, 0x1p80 };
     const o = Vec3.zero();
     for (distances) |distance| {

@@ -107,6 +107,8 @@ PBRT_INLINE void sys_cpu_relax(void) {
 #endif
 }
 
+/* v4 rounds ShadowEpsilon to binary32, then subtracts it in Float. */
+constexpr Float PBRT_SHADOW_EPS = 1e-4f;
 constexpr Float PBRT_PI        = PBRT_F(3.14159265358979323846);
 constexpr Float PBRT_INV_PI    = PBRT_F(0.31830988618379067154);
 constexpr Float PBRT_INV_2PI   = PBRT_F(0.15915494309189533577);

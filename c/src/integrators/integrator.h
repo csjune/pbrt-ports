@@ -15,8 +15,6 @@ typedef struct PbrtRenderStats {
     Float splat_scale; /* passed to pbrt_film_write_image (1.0/spp for Path/BDPT/LightPath, etc.) */
 } PbrtRenderStats;
 
-#define PBRT_SHADOW_EPS PBRT_F(1e-4)
-
 /* SurfaceInteraction::SpawnRay, shared by surface, bidirectional and
  * photon-mapping camera walks. eta is the sampled relative index, including
  * on exit. The incident direction derivative is multiplied by eta, not 1/eta. */

@@ -185,7 +185,7 @@ finish:
   %dn = call float @pbrt_dot_normal(%struct.Vec3f %d, %struct.Vec3f %n)
   %going_out = fcmp ogt float %dn, 0.0
   %med = select i1 %going_out, i32 %out_m, i32 %in_m
-  store float f0x3F7FF972, ptr %out_tmax, align 4 ; 1 - 1e-4
+  store float f0x3F7FF972, ptr %out_tmax, align 4 ; 1 - ShadowEpsilon
   %r0 = insertvalue %struct.Ray poison, %struct.Vec3f %o, 0
   %r1 = insertvalue %struct.Ray %r0, %struct.Vec3f %d, 1
   %r2 = insertvalue %struct.Ray %r1, float 0.0, 2

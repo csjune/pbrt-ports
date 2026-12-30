@@ -414,6 +414,8 @@ entry:
   %sro = extractvalue %struct.Ray %sr, 0
   %srd = extractvalue %struct.Ray %sr, 1
   %stm = load float, ptr %stmax, align 4
+  %shadow_limit = fcmp oeq float %stm, f0x3F7FF972
+  call void @c_check(i1 %shadow_limit)
   %self0 = call i32 @pbrt_tri_intersect_p(ptr %mesh, i32 0, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stm)
   %self1 = call i32 @pbrt_tri_intersect_p(ptr %mesh, i32 1, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stm)
   %no_self0 = icmp eq i32 %self0, 0

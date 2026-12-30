@@ -650,6 +650,15 @@ static void test_wavefront_medium_position(void) {
 }
 
 static void test_wavefront_medium_weights(void) {
+    /* The CPU literal is binary32 before subtracting it from Float(1).
+       A blocker in the narrow interval above 0.9999 is visible in FP64. */
+    const Float limit = PBRT_F(1.0) - PBRT_SHADOW_EPS;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(limit == 0x1.fff2e48e9p-1);
+    EXPECT_TRUE(0.999900000001 < limit);
+#else
+    EXPECT_TRUE(limit == 0x1.fff2e4p-1f);
+#endif
     // The squared lengths underflow or overflow at the extremes.
 #ifdef PBRT_FLOAT_AS_DOUBLE
     const Float distances[] = {0x1p-600, 8, 0x1p600};

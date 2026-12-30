@@ -611,7 +611,7 @@ pub const Scene = struct {
 
             const dist = m.cfSqrt(dist2);
             const dir = seg.scale(1.0 / dist);
-            const t_max = dist * (1.0 - 1e-4);
+            const t_max = dist * (1.0 - types.shadow_eps);
             if (!(t_max > 0.0)) break;
 
             const ray = Ray.init(cur_o, dir, time, cur_med);

@@ -682,7 +682,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                                     let num: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(b_sc_f, vphv), ls_L)
                                     let pl_tot: f32 = p_l * ls_pdf
                                     let srd: rec.Vec3f = linalg_shims.vec3_sub(ls_pl, mpt)
-                                    enqueue_shadow(sh_q, n_sh_p, pid, depth, mpt, srd, 0.9999, med_id, num, ru_sc_f, pl_tot, phv, ls_dl)
+                                    enqueue_shadow(sh_q, n_sh_p, pid, depth, mpt, srd, ray_interaction.shadow_t_max(), med_id, num, ru_sc_f, pl_tot, phv, ls_dl)
                                 }
                             }
                         }

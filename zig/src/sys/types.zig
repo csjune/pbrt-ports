@@ -32,6 +32,8 @@ pub const inv_4pi: Float = 0.07957747154594766788;
 pub const pi_over_2: Float = 1.57079632679489661923;
 pub const pi_over_4: Float = 0.78539816339744830961;
 pub const sqrt2: Float = 1.41421356237309504880;
+// v4 rounds ShadowEpsilon to binary32, then subtracts it in Float.
+pub const shadow_eps: Float = @as(f32, 1e-4);
 pub const one_minus_eps: Float = if (float_as_double) 0x1.fffffffffffffp-1 else 0x1.fffffep-1;
 pub const inf: Float = std.math.inf(Float);
 pub const nan: Float = std.math.nan(Float);

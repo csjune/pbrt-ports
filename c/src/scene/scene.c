@@ -5096,7 +5096,7 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
 
         Float dist  = cf_sqrt(dist2);
         Vec3f dir = v3_scale(seg, PBRT_F(1.0) / dist);
-        Float t_max = dist * (PBRT_F(1.0) - PBRT_F(1e-4));
+        Float t_max = dist * (PBRT_F(1.0) - PBRT_SHADOW_EPS);
         if (!(t_max > PBRT_F(0.0))) break;
 
         Ray ray = ray_make(cur_o, dir, time, cur_med);

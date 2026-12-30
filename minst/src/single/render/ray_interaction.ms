@@ -6,6 +6,11 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use std.native as mem
 
+// The CPU subtracts the binary32 ShadowEpsilon in the active precision.
+pub fn shadow_t_max() -> f32 {
+    return 1.0 as f32 - 0.0001 as f32
+}
+
 // Ray::operator()(t) rounds the displacement before adding the origin.
 // This point feeds both medium lookups and the shadow-ray RNG.
 pub fn ray_at(o: rec.Vec3f, d: rec.Vec3f, t: f32) -> rec.Vec3f {
@@ -119,7 +124,7 @@ fn spawn_to(si: usize, p2: rec.Vec3f, err2: rec.Vec3f, n2: rec.Vec3f, interactio
     }
     let dn: f32 = linalg_shims.dot_normal(d, n)
     let med: i32 = if dn > 0.0 as f32 { out_m } else { in_m }
-    mem.store_f32(out_tmax, 0.9999 as f32)
+    mem.store_f32(out_tmax, shadow_t_max())
     let r0: rec.Ray = rec.Ray { origin: o, direction: rec.zero_vec3f(), time: 0.0, medium: 0 }
     let r1: rec.Ray = vec.with_ray_1(r0, d)
     let r2: rec.Ray = vec.with_ray_2(r1, 0.0 as f32)

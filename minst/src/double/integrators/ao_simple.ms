@@ -1129,7 +1129,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                 let Le_dv = lights.light_area_l(lt, le_n, le_uv, c0_dir, lams)
                 let dv_o = ray_interaction.offset_ray_origin(le_p, perr, le_n, c0_dir)
                 let dv_d = linalg_shims.vec3_sub(c0_pl, dv_o)
-                if spectrum.spec_is_black(Le_dv) == 0 && bvh.bvh_intersect_p(bvh_2, dv_o, dv_d, 0.9999 as f64) == 0 {
+                if spectrum.spec_is_black(Le_dv) == 0 && bvh.bvh_intersect_p(bvh_2, dv_o, dv_d, ray_interaction.shadow_t_max()) == 0 {
                     // The emitted point came from SampleLe, so use its area density.
                     let numerator = vec.fmul_f64x4(vec.fmul_f64x4(Le_dv, splat4(cosine)), splat4(c0_wi))
                     let L = vec.fdiv_f64x4(numerator, splat4(p_l * le_pp * c0_pdf))

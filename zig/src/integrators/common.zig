@@ -15,7 +15,7 @@ const SurfaceInteraction = vm.SurfaceInteraction;
 const SampledSpectrum = spec.SampledSpectrum;
 const BxDFFlags = bxdf.BxDFFlags;
 
-pub const shadow_eps: Float = 1e-4;
+pub const shadow_eps: Float = types.shadow_eps;
 
 pub const RenderStats = struct {
     render_time_sec: f64 = 0.0,

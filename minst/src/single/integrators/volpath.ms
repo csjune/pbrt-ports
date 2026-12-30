@@ -291,7 +291,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
         lro0 = p_med
         lrd0 = srd_m
         lmed0 = med_id
-        ltm0 = 0.9999 as f32
+        ltm0 = ray_interaction.shadow_t_max()
     }
     let one4: rec.F32x4 = splat4(1.0 as f32)
     let hm0: bool = n_media > 0

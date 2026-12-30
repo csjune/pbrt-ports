@@ -923,6 +923,9 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E40000000",
+                     "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E48E90000",
+                     "test_core.ll CPU shadow endpoint")
     # The four built-in color spaces have their own double-precision primaries.
     s = must_replace(s, "call void @check_illuminant(i32 1, double f0x4058953660000000, double f0x40593027C0000000, double f0x4068588420000000)",
                      "call void @check_illuminant(i32 1, double f0x405895384DBE1531, double f0x40593025A4F0AE01, double f0x406858836BB2DF2A)",
@@ -5793,6 +5796,13 @@ def main() -> None:
                 out_txt = patch_test_generic(txt)
             else:
                 out_txt = generic_transform(txt)
+            # Shadow rays use 1 - Float(1e-4f). Keep the separate 0.9999
+            # reflectance clamp in the material and scene modules unchanged.
+            if rel in {"lib/core/ray_interaction.ll", "lib/integrators/ao_simple.ll",
+                       "lib/integrators/bdpt.ll", "lib/integrators/volpath.ll",
+                       "lib/integrators/wavefront.ll"}:
+                out_txt = must_replace(out_txt, "f0x3FEFFF2E48E8A71E", "f0x3FEFFF2E48E90000",
+                                       f"{rel} shadow endpoint")
             out_txt = avoid_truncdfhf2(out_txt)
             dst.write_text(out_txt)
             count += 1

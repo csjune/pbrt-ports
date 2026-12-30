@@ -107,6 +107,7 @@ fn test_tri_zero_plane() {
     let sro: rec.Vec3f = sr.origin
     let srd: rec.Vec3f = sr.direction
     let stm: f32 = mem.load_f32(stmax)
+    c_check(stm == 0.9998999834060669 as f32)
     let self0: i32 = shapes.tri_intersect_p(mesh, 0, sro, srd, stm)
     let self1: i32 = shapes.tri_intersect_p(mesh, 1, sro, srd, stm)
     let no_self0: bool = self0 == 0

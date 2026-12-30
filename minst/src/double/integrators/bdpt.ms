@@ -1523,11 +1523,11 @@ fn bdpt_unoccluded_ex(sc: usize, v0: usize, v1: usize, has_iface: i32) -> bool {
     let no_if: bool = has_iface == 0
     var occl: i32 = 0
     if no_if {
-        let occ_b: i32 = bvh.bvh_intersect_p(sc + layout.PBRT_SCENE_BVH, ro, rd, 0.9999)
+        let occ_b: i32 = bvh.bvh_intersect_p(sc + layout.PBRT_SCENE_BVH, ro, rd, ray_interaction.shadow_t_max())
         occl = occ_b
         return occl == 0
     }
-    let occ_s: i32 = bdpt_shadow_occluded_slow(sc, ro, rd, 0.9999)
+    let occ_s: i32 = bdpt_shadow_occluded_slow(sc, ro, rd, ray_interaction.shadow_t_max())
     occl = occ_s
     return occl == 0
 }

@@ -272,7 +272,7 @@ LML_MAP.update({f"pbrt_cpu_{name}f": f"pbrt_cpu_{name}" for name in CPU_MATH})
 
 LML_RE = re.compile(r"@(" + "|".join(re.escape(k) for k in sorted(LML_MAP, key=len, reverse=True)) + r")\b")
 INTRIN_RE = re.compile(
-    r"(@llvm\.(?:sqrt|fabs|floor|ceil|trunc|rint|roundeven|minnum|maxnum|minimum|maximum|minimumnum|maximumnum|copysign|fma|fmuladd|is\.fpclass|sin|cos|exp|exp2|log|log2|pow|vector\.reduce\.fmin|vector\.reduce\.fmax|fptosi\.sat\.i[0-9]+|fptoui\.sat\.i[0-9]+)\.(?:v[0-9]+)?)f32\b"
+    r"(@llvm\.(?:sqrt|fabs|floor|ceil|trunc|rint|round|roundeven|minnum|maxnum|minimum|maximum|minimumnum|maximumnum|copysign|fma|fmuladd|is\.fpclass|sin|cos|exp|exp2|log|log2|pow|vector\.reduce\.fmin|vector\.reduce\.fmax|fptosi\.sat\.i[0-9]+|fptoui\.sat\.i[0-9]+)\.(?:v[0-9]+)?)f32\b"
 )
 # Keep comments, byte strings and quoted identifiers untouched.
 SPLIT_RE = re.compile(r'(;[^\n]*|c?"(?:[^"\\]|\\.)*")')
@@ -414,8 +414,7 @@ entry:
 def patch_test_io_ll(text: str) -> str:
     s = patch_test_generic(text)
     # The FP64 displacement lookup decodes sRGB in double precision.
-    s = must_replace(s, "fsub double %height, f0x3FCD828980000000", "fsub double %height, f0x3FCD8289383DDB20", "test_io.ll height")
-    s = must_replace(s, "%correct = fcmp ole double %error, 0.0", "%correct = fcmp ole double %error, f0x3CE0000000000000", "test_io.ll height tolerance")
+    s = must_replace(s, "fsub double %height, f0x3FCD828980000000", "fsub double %height, f0x3FCD828981B3F4BA", "test_io.ll height")
     # Fixed FP32 PbrtImage (format 2) test pixel buffers
     s = must_replace(
         s,
@@ -3994,8 +3993,18 @@ def patch_film_exr_ll(text: str) -> str:
     return s
 
 
+def _replace_texture_table(text: str, name: str, values: list[float]) -> str:
+    header = f"@{name} = private unnamed_addr constant [{len(values)} x double] [\n"
+    start = text.index(header) + len(header)
+    end = text.index("], align 16", start)
+    rows = ["  " + ", ".join(f"double {f64_hex(x)}" for x in values[i:i+4])
+            for i in range(0, len(values), 4)]
+    return text[:start] + ",\n".join(rows) + "\n" + text[end:]
+
+
 def patch_texture_ll(text: str) -> str:
-    # The rational approximations use fixed f32 coefficients and arithmetic.
+    # Input storage, each Lanczos pass, and pyramid reductions are binary32.
+    # Limit conversion to the boundary between these and renderer arithmetic.
     fixed, marker, renderer = text.partition("; Renderer precision\n")
     if not marker:
         raise ValueError("texture.ll precision boundary missing")
@@ -4007,27 +4016,36 @@ def patch_texture_ll(text: str) -> str:
         "  %gain = fpext float %gain32 to double",
         "texture.ll sRGB gain",
     )
-    return fixed + marker + body
+    body = re.sub(
+        r"^  (%[\w.]+) = call double (@(?:read_linear|resize_center)\(.*\))$",
+        r"  \1.f32 = call float \2\n  \1 = fpext float \1.f32 to double",
+        body, flags=re.M,
+    )
+    body = re.sub(
+        r"^  call void @write_work\((.*), double (%[\w.]+)\)$",
+        r"  \2.storage = fptrunc double \2 to float\n  call void @write_work(\1, float \2.storage)",
+        body, flags=re.M,
+    )
+    body = must_replace(
+        body, "  %wide = bitcast double %u to double\n  %round = fadd double %wide, 0.5",
+        "  %round = fadd double %u, 0.5", "texture.ll byte rounding",
+    )
+    srgb = _parse_cpp_float_array((V4_UTIL / "color.cpp").read_text(), "SRGBToLinearLUT")
+    return fixed + marker + _replace_texture_table(body, "byte_srgb", srgb)
 
 
 def patch_ewa_ll(text: str) -> str:
-    # The external LmlMIPMap stores its anisotropy limit as binary32.
-    return must_replace(
-        generic_transform(text),
-        "  %aniso = load double, ptr %ap, align 8",
-        "  %aniso32 = load float, ptr %ap, align 4\n"
-        "  %aniso = fpext float %aniso32 to double",
-        "ewa.ll LmlMIPMap max anisotropy",
-    )
+    # Round each exponential at the target precision, independent of host libm.
+    from decimal import Decimal, localcontext
+    with localcontext() as ctx:
+        ctx.prec = 80
+        edge = float(Decimal(-2).exp())
+        weights = [float(Decimal(-2 * (i / 127)).exp()) - edge for i in range(128)]
+    return _replace_texture_table(generic_transform(text), "ewa_weights", weights)
 
 
 def patch_image_ll(text: str) -> str:
     s = generic_transform(text)
-    # Decode U8 displacement in the render precision.
-    s = must_replace(s, "fdiv double %u, f0x4029D70A40000000", "fdiv double %u, f0x4029D70A3D70A3D7", "image.ll height 12.92")
-    s = must_replace(s, "fadd double %u, f0x3FAC28F5C0000000", "fadd double %u, f0x3FAC28F5C28F5C29", "image.ll height 0.055")
-    s = must_replace(s, "fdiv double %shift, f0x3FF0E147A0000000", "fdiv double %shift, f0x3FF0E147AE147AE1", "image.ll height 1.055")
-    s = bridge_lml_img_get_channel(s)
     s = bridge_lml_img_set_channel(s)
     # Bridge lml_exr_set_default_render_time_sec(float)
     s = must_replace(
@@ -4041,19 +4059,6 @@ def patch_image_ll(text: str) -> str:
         "  call void @lml_exr_set_default_render_time_sec(double %sec)",
         "  %sec_f = fptrunc double %sec to float\n  call void @lml_exr_set_default_render_time_sec(float %sec_f)",
         "image.ll exr render time call",
-    )
-    # Bridge lml_mipmap_init_f32(..., float)
-    s = must_replace(
-        s,
-        "declare i32 @lml_mipmap_init_f32(ptr, ptr, i32, i32, double)",
-        "declare i32 @lml_mipmap_init_f32(ptr, ptr, i32, i32, float)",
-        "image.ll mipmap_init decl",
-    )
-    s = must_replace(
-        s,
-        "  %r = call i32 @lml_mipmap_init_f32(ptr %mm, ptr %src, i32 %wrap, i32 %eff_mode, double %max_aniso)",
-        "  %ma_f = fptrunc double %max_aniso to float\n  %r = call i32 @lml_mipmap_init_f32(ptr %mm, ptr %src, i32 %wrap, i32 %eff_mode, float %ma_f)",
-        "image.ll mipmap_init call",
     )
     # LmlImage f32_body color-space matrix loop keeps float* storage
     s = must_replace(

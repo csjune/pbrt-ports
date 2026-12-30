@@ -411,6 +411,19 @@ entry:
     return s
 
 
+def patch_test_texture_ll(text: str) -> str:
+    # CPU MIPMap::Filter on the same grids at renderer precision.
+    references = {
+        "3E787BB3": "3FCF0F76C0000000", "3E563749": "3FCAC6E960000000",
+        "3F000D80": "3FE001B00D27B6A8", "3F25755A": "3FE4AEAB55898802",
+        "3EA28E0E": "3FD451C1D9A279B2", "3E888889": "3FD1111111111111",
+        "3B86E0FF": "3F70DC1FE000CB2E", "3EF39E49": "3FDE73C91E73C91F",
+    }
+    for single, double in references.items():
+        text = must_replace(text, "f0x" + single, "f0x" + double, "test_texture.ll reference")
+    return generic_transform(text)
+
+
 def patch_test_io_ll(text: str) -> str:
     s = patch_test_generic(text)
     # The FP64 displacement lookup decodes sRGB in double precision.
@@ -5649,6 +5662,7 @@ def main() -> None:
         "tests/test_cpu_math.ll": lambda t: t,
         "lib/scene/number.ll": lambda t: t,
         "tests/test_number.ll": lambda t: t,
+        "tests/test_texture.ll": patch_test_texture_ll,
         "lib/math/linalg_shims.ll": patch_linalg_shims_ll,
         "lib/math/float_bits.ll": patch_float_bits_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,

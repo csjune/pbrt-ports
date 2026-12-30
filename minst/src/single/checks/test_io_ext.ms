@@ -575,9 +575,12 @@ fn t_nanovdb() {
         cod = 1
     }
     // Above 2^24, only the double map distinguishes the translated points.
-    mem.store_f32(g1 + 332, 1.0 as f32)
+    // Half-unit voxels and a 1+x ramp on the sampled axis (#326).
+    mem.store_f32(g1 + 305248, 1.0 as f32)
+    mem.store_f32(g1 + 305760, 3.0 as f32)
+    mem.store_f32(g1 + 306016, 4.0 as f32)
     mem.store_f32(g1 + 368, 100000000.0 as f32)
-    mem.store_f64(g1 + 456, 1.0)
+    mem.store_f64(g1 + 456, 2.0)
     mem.store_f64(g1 + 488, 2.0)
     mem.store_f64(g1 + 520, 2.0)
     mem.store_f64(g1 + 528, 100000004.0)
@@ -588,10 +591,14 @@ fn t_nanovdb() {
     if ok_shift != 0 {
         let world0: rec.Vec3f = linalg_shims.vec3_make(100000000.0 as f32, 0.0 as f32, 0.0 as f32)
         let index0: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
-        ie_check(nanovdb.nanovdb_sample_trilinear_world(grid, world0) == nanovdb.nanovdb_sample_trilinear_index(grid, index0))
+        let sample0 = nanovdb.nanovdb_sample_trilinear_world(grid, world0)
+        ie_check(sample0 == nanovdb.nanovdb_sample_trilinear_index(grid, index0))
+        ie_check(sample0 == 1.0 as f32)
         let world1: rec.Vec3f = linalg_shims.vec3_make(100000000.0 as f32, 0.0 as f32, 0.0 as f32)
         let index1: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
-        ie_check(nanovdb.nanovdb_sample_trilinear_world(grid, world1) == nanovdb.nanovdb_sample_trilinear_index(grid, index1))
+        let sample1 = nanovdb.nanovdb_sample_trilinear_world(grid, world1)
+        ie_check(sample1 == nanovdb.nanovdb_sample_trilinear_index(grid, index1))
+        ie_check(sample1 == 1.0 as f32)
         nanovdb.nanovdb_free(grid)
     }
     let f_blosc: usize = nvdb_make_test_file(2, g1, g2, flen)

@@ -1051,12 +1051,17 @@ nvdb_errs:
   ; Distinct FP64 world samples must survive a translation above 2^24.
   ; FP32 sees both at the rounded grid origin. Use the original map bytes
   ; for each precision and compare the world and index entry points.
-  %map_332 = getelementptr i8, ptr %g1, i64 332
-  store float 1.0, ptr %map_332, align 1
+  ; Half-unit voxels and a 1+x ramp on the sampled axis (#326).
+  %ramp0 = getelementptr i8, ptr %g1, i64 305248
+  %ramp2 = getelementptr i8, ptr %g1, i64 305760
+  %ramp3 = getelementptr i8, ptr %g1, i64 306016
+  store float 1.0, ptr %ramp0, align 1
+  store float 3.0, ptr %ramp2, align 1
+  store float 4.0, ptr %ramp3, align 1
   %map_368 = getelementptr i8, ptr %g1, i64 368
   store float 100000000.0, ptr %map_368, align 1
   %map_456 = getelementptr i8, ptr %g1, i64 456
-  store double 1.0, ptr %map_456, align 1
+  store double 2.0, ptr %map_456, align 1
   %map_488 = getelementptr i8, ptr %g1, i64 488
   store double 2.0, ptr %map_488, align 1
   %map_520 = getelementptr i8, ptr %g1, i64 520
@@ -1073,22 +1078,30 @@ nvdb_errs:
 
 shift_test:
   %origin = fadd float 100000000.0, 4.0
-  %shift_wx0 = fadd float %origin, 2.25
-  %shift_ix0 = fsub float %shift_wx0, %origin
+  %shift_wx0 = fadd float %origin, 1.125
+  %local0 = fsub float %shift_wx0, %origin
+  %shift_ix0 = fmul float %local0, 2.0
   %shift_world0 = call %struct.Vec3f @pbrt_vec3_make(float %shift_wx0, float 0.0, float 0.0)
   %shift_index0 = call %struct.Vec3f @pbrt_vec3_make(float %shift_ix0, float 0.0, float 0.0)
   %world_val0 = call float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %shift_world0)
   %index_val0 = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %shift_index0)
   %shift_match0 = fcmp oeq float %world_val0, %index_val0
   call void @ie_check(i1 %shift_match0)
-  %shift_wx1 = fadd float %origin, 2.75
-  %shift_ix1 = fsub float %shift_wx1, %origin
+  %expected_shift0 = fadd float %shift_ix0, 1.0
+  %shift_exact0 = fcmp oeq float %world_val0, %expected_shift0
+  call void @ie_check(i1 %shift_exact0)
+  %shift_wx1 = fadd float %origin, 1.375
+  %local1 = fsub float %shift_wx1, %origin
+  %shift_ix1 = fmul float %local1, 2.0
   %shift_world1 = call %struct.Vec3f @pbrt_vec3_make(float %shift_wx1, float 0.0, float 0.0)
   %shift_index1 = call %struct.Vec3f @pbrt_vec3_make(float %shift_ix1, float 0.0, float 0.0)
   %world_val1 = call float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %shift_world1)
   %index_val1 = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %shift_index1)
   %shift_match1 = fcmp oeq float %world_val1, %index_val1
   call void @ie_check(i1 %shift_match1)
+  %expected_shift1 = fadd float %shift_ix1, 1.0
+  %shift_exact1 = fcmp oeq float %world_val1, %expected_shift1
+  call void @ie_check(i1 %shift_exact1)
   call void @pbrt_nanovdb_free(ptr %grid)
   br label %after_shift
 

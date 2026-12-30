@@ -1,0 +1,126 @@
+use abi.calls as ffi
+use abi.layout
+use abi.records as rec
+use formats.image
+use formats.pyramid
+use formats.texture
+use formats.texture_io
+use std.native as mem
+
+// Reference bits come from CPU MIPMap::Filter on the same raw pixel grids.
+fn check_resize(vertical: bool) -> bool {
+    let src: usize = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm: usize = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    let w: i32 = if vertical { 2 } else { 3 }
+    let h: i32 = if vertical { 3 } else { 2 }
+    if ffi.lml_img_init(src, w, h, 1, 2, 0) == 0 { return false }
+    let px: usize = mem.load_usize(src + layout.LML_IMAGE_PIXELS)
+    mem.store_f32(px, 0.25 as f32)
+    mem.store_f32(px + 4, 0.75 as f32)
+    mem.store_f32(px + 8, 0.5 as f32)
+    mem.store_f32(px + 12, 1.0 as f32)
+    mem.store_f32(px + 16, 0.0 as f32)
+    mem.store_f32(px + 20, 0.125 as f32)
+    let made: i32 = pyramid.build(mm, src, 2, 0, 8.0 as f32, 0.0 as f32, false)
+    ffi.lml_img_free(src)
+    if made == 0 { return false }
+    let z: f32 = 0.0
+    let v: f32 = image.mipmap_lookup_scalar(mm, 0.125 as f32, 0.125 as f32, z, z, z, z)
+    image.mipmap_free(mm)
+    let expected: u32 = if vertical { 0x3e563749 as u32 } else { 0x3e787bb3 as u32 }
+    return mem.f32_bits(v) == expected
+}
+
+fn check_rgba() -> bool {
+    let src: usize = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm: usize = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    if ffi.lml_img_init(src, 2, 2, 4, 0, 1) == 0 { return false }
+    let px: usize = mem.load_usize(src + layout.LML_IMAGE_PIXELS)
+    // (21,141,202,68), (106,15,238,255), (255,128,0,123), (35,56,76,197)
+    mem.store_u64(px + 0, 0xffee0f6a44ca8d15 as u64)
+    mem.store_u64(px + 8, 0xc54c38237b0080ff as u64)
+    let z: f32 = 0.0
+    var success: bool = false
+    if pyramid.build(mm, src, 0, 3, 8.0 as f32, z, false) != 0 {
+        let gray: f32 = image.mipmap_lookup_scalar(mm, 0.3125 as f32, 0.75 as f32, 0.5 as f32, 0.125 as f32, 0.03125 as f32, 0.0625 as f32)
+        let rgb: rec.Vec3f = image.mipmap_lookup_rgb(mm, 0.3125 as f32, 0.75 as f32, 0.5 as f32, 0.125 as f32, 0.03125 as f32, 0.0625 as f32)
+        let last: f32 = image.mipmap_lookup_scalar(mm, 0.0625 as f32, 0.9375 as f32, 1.25 as f32, z, z, 1.25 as f32)
+        success = (mem.f32_bits(gray) == 0x3f000d80) && (mem.f32_bits(rgb.x) == 0x3f25755a)
+        success = success && mem.f32_bits(last) == 0x3ea28e0e
+        image.mipmap_free(mm)
+    }
+    let gamma: f32 = texture_io.gamma_value(mem.literal("gamma 2.2"))
+    if pyramid.build(mm, src, 1, 0, 8.0 as f32, gamma, false) != 0 {
+        let a: f32 = image.mipmap_lookup_scalar(mm, 0.25 as f32, 0.25 as f32, z, z, z, z)
+        let color: rec.Vec3f = image.mipmap_lookup_rgb(mm, 0.25 as f32, 0.25 as f32, z, z, z, z)
+        success = success && mem.f32_bits(a) == 0x3e888889
+        success = success && mem.f32_bits(color.x) == 0x3b86e0ff
+        image.mipmap_free(mm)
+    } else { success = false }
+    mem.store_i32(src + layout.LML_IMAGE_ENCODING, 0)
+    mem.store_u8(px + 3, 255)
+    mem.store_u8(px + 11, 255)
+    mem.store_u8(px + 15, 255)
+    if pyramid.build(mm, src, 1, 0, 8.0 as f32, z, false) != 0 {
+        let mean: f32 = image.mipmap_lookup_scalar(mm, 0.25 as f32, 0.25 as f32, z, z, z, z)
+        success = success && mem.f32_bits(mean) == 0x3ef39e49
+        image.mipmap_free(mm)
+    } else { success = false }
+    ffi.lml_img_free(src)
+    return success
+}
+
+fn check_png() -> bool {
+    // Gray 4029 crosses a half-rounding boundary. Alpha 65534 becomes
+    // exactly 1 in half storage but must still select the alpha channel.
+    let raw: usize = mem.stack(72, 8)
+    mem.store_u64(raw + 0, 0x0a1a0a0d474e5089 as u64)
+    mem.store_u64(raw + 8, 0x524448490d000000 as u64)
+    mem.store_u64(raw + 16, 0x0100000001000000 as u64)
+    mem.store_u64(raw + 24, 0xd08ce50000000410 as u64)
+    mem.store_u64(raw + 32, 0x4144490d00000041 as u64)
+    mem.store_u64(raw + 40, 0xfffbdfe0639c7854 as u64)
+    mem.store_u64(raw + 48, 0xa911ca027405001f as u64)
+    mem.store_u64(raw + 56, 0x454900000000ded6 as u64)
+    mem.store_u64(raw + 64, 0x0000826042ae444e as u64)
+    let src: usize = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    let mm: usize = mem.stack(layout.PBRT_MIP_MAP_SIZE, 8)
+    let opts: usize = mem.stack(16, 8)
+    mem.fill(opts, 0, 16)
+    if texture_io.decode(raw, 70, src, 0, opts, mem.literal("near.png")) == 0 { return false }
+    let keep: bool = mem.load_i32(opts + 8) != 0
+    let made: i32 = pyramid.build(mm, src, 1, 0, 8.0 as f32, 0.0 as f32, keep)
+    ffi.lml_img_free(src)
+    if made == 0 { return false }
+    let z: f32 = 0.0
+    let v: f32 = image.mipmap_lookup_scalar(mm, 0.25 as f32, 0.25 as f32, z, z, z, z)
+    let c: rec.Vec3f = image.mipmap_lookup_rgb(mm, 0.25 as f32, 0.25 as f32, z, z, z, z)
+    image.mipmap_free(mm)
+    return keep && (v == 1.0 as f32) && (mem.f32_bits(c.x) == 0x3ba56000)
+}
+
+fn check_tga() -> bool {
+    // RLE, top-right origin. Two repeated red pixels followed by one blue.
+    let raw: usize = mem.stack(32, 8)
+    mem.store_u64(raw + 0, 0x00000000000a0000 as u64)
+    mem.store_u64(raw + 8, 0x0001000300000000 as u64)
+    mem.store_u64(raw + 16, 0xff00ff0000813018 as u64)
+    mem.store_u64(raw + 24, 0x0000000000000000 as u64)
+    let src: usize = mem.stack(layout.LML_IMAGE_SIZE, 8)
+    if texture_io.read_tga(raw, 25, src) != 0 {
+        ffi.lml_img_free(src)
+        return false
+    }
+    if texture_io.read_tga(raw, 26, src) == 0 { return false }
+    let left: f32 = texture.channel(src, 0, 0, 2, 1, 0)
+    let right: f32 = texture.channel(src, 2, 0, 0, 1, 0)
+    ffi.lml_img_free(src)
+    return left == 1.0 as f32 && right == 1.0 as f32
+}
+
+pub fn test_texture() {
+    ffi.lml_test_record(mem.literal("texture/one_axis_resize"), (check_resize(false) && check_resize(true)) as i32)
+    ffi.lml_test_record(mem.literal("texture/rgba_ewa_gamma"), check_rgba() as i32)
+    ffi.lml_test_record(mem.literal("texture/png16_alpha"), check_png() as i32)
+    ffi.lml_test_record(mem.literal("texture/tga_rle"), check_tga() as i32)
+}

@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.test_texture
 use formats.display
 use formats.image
 use formats.image_io
@@ -912,6 +913,7 @@ fn t_io_ply_and_display_regressions() {
 }
 
 pub fn test_io_all() {
+    test_texture.test_texture()
     t_zlib()
     t_png()
     t_exr()

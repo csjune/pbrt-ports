@@ -2049,11 +2049,18 @@ static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_
     /* Standard RGB image output (EXR / PNG / PFM / QOI) */
     f32 *pixels = (f32 *)sys_alloc(npix * 3 * sizeof(f32));
     if (!pixels) return false;
-    bool clamp_half = ends_with_ci(path, ".exr") && half;
+    const bool is_exr = ends_with_ci(path, ".exr");
+    const bool to_srgb = !is_exr && film->colorspace->id != PBRT_CS_SRGB;
+    const bool clamp_half = is_exr && half;
+    Mat3 m;
+    if (to_srgb)
+        m = mat3_mul(pbrt_colorspace_get(PBRT_CS_SRGB)->rgb_from_xyz, film->colorspace->xyz_from_rgb);
     for (i32 y = 0; y < film->height; ++y) {
         for (i32 x = 0; x < film->width; ++x) {
             Point2i p = pt2i(film->pixel_bounds.pmin.x + x, film->pixel_bounds.pmin.y + y);
             Vec3f rgb = pbrt_film_get_pixel_rgb(film, p, splat_scale);
+            // Image::Write converts the stored float channels, even in a double build.
+            if (to_srgb) rgb = mat3_mul_vec(m, vec3((f32)rgb.x, (f32)rgb.y, (f32)rgb.z));
             usize off = ((usize)y * (usize)film->width + (usize)x) * 3;
             pixels[off + 0] = (f32)clamp_fp16_if_needed(rgb.x, clamp_half);
             pixels[off + 1] = (f32)clamp_fp16_if_needed(rgb.y, clamp_half);
@@ -2066,7 +2073,7 @@ static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_
         .height = film->height,
         .n_channels = 3,
         .fmt = half ? CIMG_FMT_HALF : CIMG_FMT_FLOAT,
-        .colorspace = (CImgColorSpace)film->colorspace->id,
+        .colorspace = is_exr ? (CImgColorSpace)film->colorspace->id : CIMG_CS_SRGB,
         .has_alpha = false,
         .alpha_linear = false,
         .pixels_f32 = pixels,
@@ -2082,7 +2089,7 @@ static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_
     };
 
     bool ok;
-    if (ends_with_ci(path, ".exr")) {
+    if (is_exr) {
         const RGBColorSpace *cs = film->colorspace;
         f32 xy[8] = { (f32)cs->r.x, (f32)cs->r.y, (f32)cs->g.x, (f32)cs->g.y,
                       (f32)cs->b.x, (f32)cs->b.y, (f32)cs->w.x, (f32)cs->w.y };

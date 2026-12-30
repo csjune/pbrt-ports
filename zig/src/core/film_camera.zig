@@ -2193,12 +2193,28 @@ pub const Film = struct {
         return self.writeRgbImage(allocator, path, splat_scale, self.write_fp16);
     }
 
+    fn convertImageToSrgb(self: *const Film, img: *codec.Image) void {
+        if (self.colorspace.id == .srgb) return;
+        const to_srgb = Mat3.mul(spec.getColorSpace(.srgb).rgb_from_xyz, self.colorspace.xyz_from_rgb);
+        const pixels = img.pixels_f32.?;
+        // PBRT converts the stored float image, including for a double build.
+        var i: usize = 0;
+        while (i < pixels.len) : (i += 3) {
+            const v = to_srgb.mulVec(Vec3.init(pixels[i], pixels[i + 1], pixels[i + 2]));
+            pixels[i] = @floatCast(v.x);
+            pixels[i + 1] = @floatCast(v.y);
+            pixels[i + 2] = @floatCast(v.z);
+        }
+        img.colorspace = .srgb;
+    }
+
     fn writeRgbImage(self: *const Film, allocator: std.mem.Allocator, path: []const u8, splat_scale: Float, half: bool) !void {
         const is_exr = fs.endsWithIgnoreCase(path, ".exr");
         const clamp_half = is_exr and half;
         var img = try self.toImage(allocator, splat_scale, clamp_half);
         defer img.deinit(allocator);
         img.fmt = if (half) .half else .float;
+        if (!is_exr) self.convertImageToSrgb(&img);
 
         if (is_exr) {
             const cs = self.colorspace;
@@ -4993,6 +5009,30 @@ test "Camera minimum differentials, crop window EXR dataWindow, wide Mitchell, a
         try t.expect(rd.has_diffs);
         try t.expectApproxEqAbs(@as(Float, 1.0), rd.ray.d.len(), 1e-5);
     }
+}
+
+test "non-EXR film writes convert the stored ACES float image to linear sRGB" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var cfg = FilmConfig.default(1, 1);
+    cfg.colorspace_id = .aces2065_1;
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    film.pixels_in_output_space = true;
+    const values = [_]f32{ 0.875, 0.25, 0.0625 };
+    for (values, 0..) |v, j| film.rgb_pixels[0].rgb_sum[j].store(types.f64ToU64(v), .monotonic);
+    film.rgb_pixels[0].weight_sum.store(types.f64ToU64(1), .monotonic);
+    var img = try film.toImage(t.allocator, 1, false);
+    defer img.deinit(t.allocator);
+    try t.expectEqualSlices(f32, &values, img.pixels_f32.?);
+    film.convertImageToSrgb(&img);
+    const expected = if (Float == f64)
+        [_]f32{ 1.9338981, 0.09242911, 0.0154100675 }
+    else
+        [_]f32{ 1.9338957, 0.09242928, 0.015410088 };
+    try t.expectEqualSlices(f32, &expected, img.pixels_f32.?);
+    try t.expectEqual(codec.ImgColorSpace.srgb, img.colorspace);
+    try t.expectEqual(Vec3.init(0.875, 0.25, 0.0625), film.getPixelRgb(Point2i.init(0, 0), 1));
 }
 
 test "Spectral clamping, strategy film calibration, splat edges and SPPM output space" {

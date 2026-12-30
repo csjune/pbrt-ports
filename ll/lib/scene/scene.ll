@@ -4,6 +4,11 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
+%struct.SquareMatrix3 = type { [9 x float] }
+%struct.RGBColorSpace = type {
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
+  %struct.SquareMatrix3, %struct.SquareMatrix3, ptr, ptr
+}
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -145,6 +150,8 @@ declare i1 @pbrt_image_is_exr(ptr)
 declare i32 @pbrt_image_write_meta(ptr, ptr, ptr)
 declare float @pbrt_film_render_time() memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(none)
+declare void @pbrt_mat3_mul(ptr, ptr, ptr)
+declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
@@ -378,6 +385,34 @@ entry:
 
 @s_half_clamp = private unnamed_addr constant [44 x i8] c"Pixel values clamped to maximum fp16 value.\00", align 1
 
+; Untagged RGB output uses sRGB primaries. Convert from the actual float
+; film image even when the renderer evaluates the matrix in double precision.
+define internal void @film_image_to_srgb(ptr %img, ptr %cs, ptr %srgb) nounwind {
+entry:
+  %m = alloca %struct.SquareMatrix3, align 16
+  %to = getelementptr inbounds %struct.RGBColorSpace, ptr %srgb, i64 0, i32 5
+  %from = getelementptr inbounds %struct.RGBColorSpace, ptr %cs, i64 0, i32 4
+  call void @pbrt_mat3_mul(ptr %to, ptr %from, ptr %m)
+  %data = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 6
+  %size = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 7
+  %pixels = load ptr, ptr %data, align 8
+  %bytes = load i64, ptr %size, align 8
+  br label %loop
+loop:
+  %off = phi i64 [ 0, %entry ], [ %next, %convert ]
+  %more = icmp ult i64 %off, %bytes
+  br i1 %more, label %convert, label %done
+convert:
+  %px = getelementptr inbounds i8, ptr %pixels, i64 %off
+  %input = load %struct.Vec3f, ptr %px, align 4
+  %rgb = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %m, %struct.Vec3f %input)
+  store %struct.Vec3f %rgb, ptr %px, align 4
+  %next = add nuw i64 %off, 12
+  br label %loop
+done:
+  ret void
+}
+
 ; Only the writer owns this temporary linear Float RGB image. Pack it forward
 ; in place: a HALF store never overlaps a future Float load. Leave the film,
 ; display and general-purpose image I/O at their original precision.
@@ -454,13 +489,13 @@ convert:
 choose:
   %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %spp = load i32, ptr %spp_p, align 4
+  %exr = call i1 @pbrt_image_is_exr(ptr %path)
   br i1 %sppm, label %write, label %format
 format:
   %flags_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
   %flags = load i32, ptr %flags_p, align 4
   %fp32 = and i32 %flags, 8
   %savefp16 = icmp eq i32 %fp32, 0
-  %exr = call i1 @pbrt_image_is_exr(ptr %path)
   %kind = and i32 %flags, 7
   %rgb = icmp eq i32 %kind, 0
   br i1 %rgb, label %rgb_format, label %aux_format
@@ -507,7 +542,12 @@ write:
   %known = icmp ne ptr %cs, null
   %wide = icmp ne ptr %cs, %srgb
   %chroma = and i1 %known, %wide
-  br i1 %chroma, label %primaries, label %encode
+  br i1 %chroma, label %wide_rgb, label %encode
+wide_rgb:
+  br i1 %exr, label %primaries, label %to_srgb
+to_srgb:
+  call void @film_image_to_srgb(ptr %img, ptr %cs, ptr %srgb)
+  br label %encode
 primaries:
   ; The first four members of RGBColorSpace are R, G, B and white xy.
   %dst = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 4
@@ -517,7 +557,7 @@ primaries:
 encode:
   ; dataWindow | displayWindow | renderTimeSeconds | samplesPerPixel, plus
   ; chromaticities for non-sRGB films.
-  %bits = phi i32 [ 27, %write ], [ 31, %primaries ]
+  %bits = phi i32 [ 27, %write ], [ 27, %to_srgb ], [ 31, %primaries ]
   store i32 %bits, ptr %md, align 4
   %result = call i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr %md)
   call void @lml_img_free(ptr %img)

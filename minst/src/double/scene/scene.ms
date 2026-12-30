@@ -179,6 +179,28 @@ pub fn scene_init(sc: usize) {
     scene_add_material(sc, def_mat)
 }
 
+// Metadata-free RGB formats store sRGB primaries. The film image uses
+// float channels even when the color transform runs in double precision.
+fn film_image_to_srgb(img: usize, cs: usize, srgb: usize) {
+    let transform = mem.stack(layout.SQUARE_MATRIX3_SIZE, 16)
+    linalg_shims.mat3_mul(srgb + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB, transform)
+    let pixels = mem.load_usize(img + layout.PBRT_IMAGE_PIXELS)
+    let bytes = mem.load_i64(img + layout.PBRT_IMAGE_BYTES) as usize
+    var off: usize = 0
+    while off < bytes {
+        let p = pixels + off
+        let r = mem.load_f32(p) as f64
+        let g = mem.load_f32(p + 4) as f64
+        let b = mem.load_f32(p + 8) as f64
+        let v = linalg_shims.vec3_make(r, g, b)
+        let rgb = linalg_shims.mat3_mul_vec3(transform, v)
+        mem.store_f32(p, rgb.x as f32)
+        mem.store_f32(p + 4, rgb.y as f32)
+        mem.store_f32(p + 8, rgb.z as f32)
+        off = off + 12
+    }
+}
+
 // Only the writer owns this temporary linear Float RGB image. Pack it forward
 // in place: a HALF store never overlaps a future Float load. Leave the film,
 // display and general-purpose image I/O at their original precision.
@@ -275,7 +297,11 @@ fn scene_write_image(sc: usize, override: usize, splat_scale: f64, sppm: bool) -
     let srgb: usize = spectrum.colorspace_srgb()
     let known: bool = cs != 0
     var bits: i32 = 0
-    if known && (cs != srgb) {
+    let wide = known && (cs != srgb)
+    if wide && !exr {
+        film_image_to_srgb(img, cs, srgb)
+    }
+    if wide && exr {
         let dst: usize = md + layout.LML_EXR_METADATA_CHROMATICITIES
         let cd0: f64 = mem.load_f64(cs)
         let cd1: f64 = mem.load_f64(cs + 8)

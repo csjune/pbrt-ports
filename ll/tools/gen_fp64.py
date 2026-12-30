@@ -4472,6 +4472,30 @@ ret_fail:
 def patch_scene_ll(text: str) -> str:
     s = generic_transform(text)
     s = must_replace(
+        s, "  %input = load %struct.Vec3f, ptr %px, align 8",
+        """  %values = load <3 x float>, ptr %px, align 4
+  %wide = fpext <3 x float> %values to <3 x double>
+  %r = extractelement <3 x double> %wide, i32 0
+  %g = extractelement <3 x double> %wide, i32 1
+  %b = extractelement <3 x double> %wide, i32 2
+  %v0 = insertvalue %struct.Vec3f poison, double %r, 0
+  %v1 = insertvalue %struct.Vec3f %v0, double %g, 1
+  %input = insertvalue %struct.Vec3f %v1, double %b, 2""",
+        "scene.ll untagged input f32",
+    )
+    s = must_replace(
+        s, "  store %struct.Vec3f %rgb, ptr %px, align 8",
+        """  %or = extractvalue %struct.Vec3f %rgb, 0
+  %og = extractvalue %struct.Vec3f %rgb, 1
+  %ob = extractvalue %struct.Vec3f %rgb, 2
+  %c0 = insertelement <3 x double> poison, double %or, i32 0
+  %c1 = insertelement <3 x double> %c0, double %og, i32 1
+  %channels = insertelement <3 x double> %c1, double %ob, i32 2
+  %out = fptrunc <3 x double> %channels to <3 x float>
+  store <3 x float> %out, ptr %px, align 4""",
+        "scene.ll untagged output f32",
+    )
+    s = must_replace(
         s,
         """convert:
   %src = getelementptr inbounds double, ptr %pixels, i64 %i

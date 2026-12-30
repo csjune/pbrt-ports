@@ -1464,6 +1464,40 @@ static void test_mipmap_unquantized_reductions(void) {
     sys_free(big_half);
 }
 
+static void test_film_output_colorspace(void) {
+    PbrtFilter filter;
+    pbrt_filter_init_box(&filter, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);
+    cfg.colorspace_id = PBRT_CS_ACES2065_1;
+    PbrtFilm f;
+    EXPECT_TRUE(pbrt_film_init(&f, &cfg, &filter));
+    f.pixels_in_output_space = true;
+    f.rgb_pixels[0].weight_sum = f64_to_u64(1);
+    f.rgb_pixels[0].rgb_sum[0] = f64_to_u64(.875);
+    f.rgb_pixels[0].rgb_sum[1] = f64_to_u64(.25);
+    f.rgb_pixels[0].rgb_sum[2] = f64_to_u64(.0625);
+
+    // v4 ConvertRGBColorSpace(ACES2065_1, sRGB) on the float image.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const f32 expected[] = { 1.9338981f, .09242911f, .0154100675f };
+#else
+    const f32 expected[] = { 1.9338957f, .09242928f, .015410088f };
+#endif
+    const char *pfm = "build/test_tmp/test_aces.pfm";
+    const char *exr = "build/test_tmp/test_aces.exr";
+    EXPECT_TRUE(pbrt_film_write_image(&f, pfm, 1));
+    CImage img = {};
+    EXPECT_TRUE(c_image_read(pfm, CIMG_ENC_LINEAR, 0, &img));
+    for (i32 j = 0; img.pixels_f32 && j < 3; ++j) EXPECT_TRUE(img.pixels_f32[j] == expected[j]);
+    c_image_free(&img);
+    EXPECT_TRUE(pbrt_film_write_float_rgb(&f, exr, 1));
+    EXPECT_TRUE(c_image_read(exr, CIMG_ENC_LINEAR, 0, &img));
+    EXPECT_TRUE(img.pixels_f32 && img.pixels_f32[0] == .875f && img.pixels_f32[1] == .25f &&
+                img.pixels_f32[2] == .0625f);
+    c_image_free(&img);
+    pbrt_film_destroy(&f);
+}
+
 static void test_film_transport(void) {
     PbrtFilter filter;
     pbrt_filter_init_box(&filter, vec2(.5f, .5f));
@@ -1983,6 +2017,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(camera_minimum_differentials);
     TEST_RUN(perspective_oblique_raster);
     TEST_RUN(cameras_projective_and_spherical);
+    TEST_RUN(film_output_colorspace);
     TEST_RUN(film_transport);
     TEST_RUN(reverse_projective_and_spherical);
     TEST_RUN(reverse_filter_support);

@@ -121,7 +121,8 @@ define dso_local %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %a) nounwind m
 }
 
 define dso_local %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %v, %struct.Vec3f %ref) nounwind memory(none) alwaysinline {
-  %d = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %ref)
+  ; FaceForward on surface normals needs the sign of the compensated dot.
+  %d = call float @pbrt_dot_normal(%struct.Vec3f %v, %struct.Vec3f %ref)
   %flip = fcmp olt float %d, 0.0
   %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %v)
   %r = select i1 %flip, %struct.Vec3f %neg, %struct.Vec3f %v

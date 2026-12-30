@@ -82,6 +82,7 @@ declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_bsdf_from_local(%struct.Frame, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Frame @pbrt_shading_frame(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
@@ -294,6 +295,20 @@ entry:
   %cancel_ok = fcmp oeq float %cancel, 0.0
   %cancel_i = zext i1 %cancel_ok to i32
   call void @lml_test_assert_true(i32 %cancel_i, ptr @m_ok)
+
+  ; Rounded vector products cancel. The compensated normal dot is -ulp(1)^2.
+  %hi = call float @lml_next_float_up(float 1.0)
+  %lo = fsub float 2.0, %hi
+  %gn = call %struct.Vec3f @pbrt_vec3_make(float %hi, float 1.0, float 0.0)
+  %ref = call %struct.Vec3f @pbrt_vec3_make(float %lo, float -1.0, float 0.0)
+  %plain = call float @pbrt_vec3_dot(%struct.Vec3f %gn, %struct.Vec3f %ref)
+  %ff = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %gn, %struct.Vec3f %ref)
+  %ff_y = extractvalue %struct.Vec3f %ff, 1
+  %plain_zero = fcmp oeq float %plain, 0.0
+  %flipped = fcmp oeq float %ff_y, -1.0
+  %sign_ok = and i1 %plain_zero, %flipped
+  %sign_i = zext i1 %sign_ok to i32
+  call void @lml_test_assert_true(i32 %sign_i, ptr @m_ok)
 
   %z0 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 2.0, float 3.0)
   %z = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %z0)

@@ -97,6 +97,14 @@ static void test_component_division(void) {
 }
 
 static void test_vecmath_and_transform(void) {
+    // The rounded products cancel, while the normal dot is -ulp(1)^2.
+    {
+        Float hi = pbrt_next_float_up(PBRT_F(1.0));
+        Vec3f n = vec3(hi, 1, 0), ref = vec3(2 - hi, -1, 0);
+        EXPECT_TRUE(v3_dot(n, ref) == 0);
+        EXPECT_TRUE(v3_face_forward(n, ref).x == -hi);
+        EXPECT_TRUE(v3_face_forward(n, vec3(1, -hi, 0)).x == hi);
+    }
     // A uniform instance scale changes coordinates but preserves the ray parameter.
     {
 #ifdef PBRT_FLOAT_AS_DOUBLE

@@ -110,6 +110,13 @@ fn t_vec_frame_oct() {
     let db: rec.Vec3f = linalg_shims.vec3_make(1.0, t, 0.0)
     let cancel: f64 = linalg_shims.vec3_dot(da, db)
     lml_test_assert_true((cancel == 0.0) as i32, mem.literal("math check"))
+    // Rounded vector products cancel. The compensated normal dot is -ulp(1)^2.
+    let hi: f64 = ffi.lml_next_double_up(1.0)
+    let gn = linalg_shims.vec3_make(hi, 1.0, 0.0)
+    let ref = linalg_shims.vec3_make(2.0 - hi, -1.0, 0.0)
+    let plain = linalg_shims.vec3_dot(gn, ref)
+    let ff = linalg_shims.vec3_face_forward(gn, ref)
+    lml_test_assert_true((plain == 0.0 && ff.y == -1.0) as i32, mem.literal("normal face forward"))
     let z0: rec.Vec3f = linalg_shims.vec3_make(1.0, 2.0, 3.0)
     let z: rec.Vec3f = linalg_shims.vec3_normalize(z0)
     let fr: rec.Frame = linalg_shims.frame_from_unit_z(z)

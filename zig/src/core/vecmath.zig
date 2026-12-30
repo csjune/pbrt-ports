@@ -679,8 +679,9 @@ pub const Vec3 = extern struct {
     pub inline fn dist(a: Vec3, b: Vec3) Float {
         return a.sub(b).len();
     }
+    // Surface normals need the sign of the compensated dot at grazing incidence.
     pub inline fn faceForward(v: Vec3, ref: Vec3) Vec3 {
-        return if (dot(v, ref) < 0.0) v.neg() else v;
+        return if (dotNormal(v, ref) < 0.0) v.neg() else v;
     }
     pub inline fn comp(v: Vec3, axis: i32) Float {
         return if (axis == 0) v.x else if (axis == 1) v.y else v.z;
@@ -953,6 +954,15 @@ pub const Frame = extern struct {
         return f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z));
     }
 };
+
+test "normal faceForward retains the sign lost by a rounded vector dot" {
+    const hi = nextFloatUp(1);
+    const n = Vec3.init(hi, 1, 0);
+    const ref = Vec3.init(2 - hi, -1, 0);
+    try std.testing.expectEqual(@as(Float, 0), n.dot(ref));
+    try std.testing.expectEqual(-hi, n.faceForward(ref).x);
+    try std.testing.expectEqual(hi, n.faceForward(Vec3.init(1, -hi, 0)).x);
+}
 
 test "Frame.fromLocal rounds the two cancelling products separately" {
     const f = Frame.fromZ(Vec3.init(0.6, 0, 0.8));

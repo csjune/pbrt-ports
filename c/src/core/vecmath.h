@@ -509,8 +509,10 @@ PBRT_INLINE Float v3_dot_y_first(Vec3f a, Vec3f b) {
 }
 PBRT_INLINE Float v3_dist_sq(Vec3f a, Vec3f b) { return v3_len_sq(v3_sub(a, b)); }
 PBRT_INLINE Float v3_dist(Vec3f a, Vec3f b) { return v3_len(v3_sub(a, b)); }
+// The first argument is a surface normal. Near grazing incidence the
+// compensated dot can retain a negative sign lost by the vector dot.
 PBRT_INLINE Vec3f v3_face_forward(Vec3f v, Vec3f ref) {
-    return v3_dot(v, ref) < PBRT_F(0.0) ? v3_neg(v) : v;
+    return v3_dot_normal(v, ref) < PBRT_F(0.0) ? v3_neg(v) : v;
 }
 PBRT_INLINE Float v3_comp(Vec3f v, i32 axis) {
     return axis == 0 ? v.x : (axis == 1 ? v.y : v.z);

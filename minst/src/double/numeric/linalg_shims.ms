@@ -98,7 +98,7 @@ pub fn vec3_normalize(a: rec.Vec3f) -> rec.Vec3f {
 }
 
 pub fn vec3_face_forward(v: rec.Vec3f, ref: rec.Vec3f) -> rec.Vec3f {
-    let d: f64 = shading_dot(v, ref)
+    let d: f64 = dot_normal(v, ref)
     let flip: bool = d < 0.0
     let neg: rec.Vec3f = vec3_neg(v)
     let r: rec.Vec3f = if flip { neg } else { v }

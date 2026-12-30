@@ -407,7 +407,7 @@ fn lens_intersect_sphere(R: f64, zCenter: f64, ro: rec.Vec3f, rd: rec.Vec3f, out
     let hy: f64 = oy + (t * dy)
     let n0: rec.Vec3f = linalg_shims.vec3_make(hx, hy, oz + (t * dz))
     let n1: rec.Vec3f = linalg_shims.vec3_normalize(n0)
-    let dot: f64 = linalg_shims.vec3_dot(n1, rd)
+    let dot: f64 = linalg_shims.dot_normal(n1, rd)
     let flip: bool = dot > 0.0
     let nn: rec.Vec3f = linalg_shims.vec3_neg(n1)
     let nf: rec.Vec3f = if flip { nn } else { n1 }

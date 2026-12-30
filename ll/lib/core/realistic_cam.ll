@@ -64,7 +64,6 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
-declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
@@ -766,7 +765,7 @@ hit:
   %hz = fadd float %oz, %hz.mul
   %n0 = call %struct.Vec3f @pbrt_vec3_make(float %hx, float %hy, float %hz)
   %n1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n0)
-  %dot = call float @pbrt_vec3_dot(%struct.Vec3f %n1, %struct.Vec3f %rd)
+  %dot = call float @pbrt_dot_normal(%struct.Vec3f %n1, %struct.Vec3f %rd)
   %flip = fcmp ogt float %dot, 0.0
   %nn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %n1)
   %nf = select i1 %flip, %struct.Vec3f %nn, %struct.Vec3f %n1

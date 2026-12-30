@@ -1977,6 +1977,23 @@ public sealed class MeasuredBxDF : BxDF
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Float u2phi(Float u) => (2f * u - 1f) * Pi;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Float NormalAzimuth(Vector3f wm, Float phi_o, bool isotropic)
+    {
+        Float phi_m = FMath.Atan2(wm.y, wm.x);
+        Float y = phi2u(isotropic ? phi_m - phi_o : phi_m);
+        return y - FMath.Floor(y);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Point2f NormalCoordinates(Vector3f wm, Float phi_o, bool isotropic, out Float sinTheta_m)
+    {
+        // The transverse component still resolves the angle when wm.z rounds to one.
+        sinTheta_m = FMath.Sqrt(Sqr(wm.x) + Sqr(wm.y));
+        Float theta_m = FMath.Atan2(sinTheta_m, wm.z);
+        return new Point2f(theta2u(theta_m), NormalAzimuth(wm, phi_o, isotropic));
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     internal static SampledSpectrum EvalF(MeasuredBxDFData brdf, in SampledSpectrum lambdaVals,
@@ -1996,10 +2013,8 @@ public sealed class MeasuredBxDF : BxDF
         wm = Normalize(wm);
 
         Float theta_o = SphericalTheta(wo), phi_o = FMath.Atan2(wo.y, wo.x);
-        Float theta_m = SphericalTheta(wm), phi_m = FMath.Atan2(wm.y, wm.x);
         Point2f u_wo = new(theta2u(theta_o), phi2u(phi_o));
-        Point2f u_wm = new(theta2u(theta_m), phi2u(brdf.isotropic ? (phi_m - phi_o) : phi_m));
-        u_wm.y = u_wm.y - FMath.Floor(u_wm.y);
+        Point2f u_wm = NormalCoordinates(wm, phi_o, brdf.isotropic, out _);
 
         PiecewiseLinear2DParam2 params2 = brdf.vndf.LookupParams2(phi_o, theta_o);
         PLSample ui = brdf.vndf.InvertWithParams(u_wm, in params2);
@@ -2034,10 +2049,8 @@ public sealed class MeasuredBxDF : BxDF
         wm = Normalize(wm);
 
         Float theta_o = SphericalTheta(wo), phi_o = FMath.Atan2(wo.y, wo.x);
-        Float theta_m = SphericalTheta(wm), phi_m = FMath.Atan2(wm.y, wm.x);
         Point2f u_wo = new(theta2u(theta_o), phi2u(phi_o));
-        Point2f u_wm = new(theta2u(theta_m), phi2u(brdf.isotropic ? (phi_m - phi_o) : phi_m));
-        u_wm.y = u_wm.y - FMath.Floor(u_wm.y);
+        Point2f u_wm = NormalCoordinates(wm, phi_o, brdf.isotropic, out Float sinTheta_m);
 
         // Shared (phi_o, theta_o) lookup and 2D VNDF inversion across f, spectra, and luminance PDF
         PiecewiseLinear2DParam2 params2 = brdf.vndf.LookupParams2(phi_o, theta_o);
@@ -2047,7 +2060,6 @@ public sealed class MeasuredBxDF : BxDF
         if ((sampleFlags & BxDFReflTransFlags.Reflection) != 0)
         {
             Float lumPdf = brdf.luminance.EvaluateWithParams(ui.p, in params2);
-            Float sinTheta_m = FMath.Sqrt(Sqr(wm.x) + Sqr(wm.y));
             Float jacobian = 4f * Dot(wo, wm) * FMath.Max(2 * Sqr(Pi) * u_wm.x * sinTheta_m, (Float)1e-6f);
             pdf = ui.pdf * lumPdf / jacobian;
         }
@@ -2087,14 +2099,42 @@ public sealed class MeasuredBxDF : BxDF
         Point2f u_wm = s.p;
         Float pdf = s.pdf;
 
-        Float phi_m = u2phi(u_wm.y), theta_m = u2theta(u_wm.x);
-        if (brdf.isotropic)
-            phi_m += phi_o;
+        Float localPhi = u2phi(u_wm.y), theta_m = u2theta(u_wm.x);
+        Float phi_m = brdf.isotropic ? localPhi + phi_o : localPhi;
         (Float sinTheta_m, Float cosTheta_m) = BxdfMath.SinCos(theta_m);
         Vector3f wm = SphericalDirection(sinTheta_m, cosTheta_m, phi_m);
         Vector3f wi = Reflect(wo, wm);
         if (wi.z <= 0)
             return null;
+
+        // Near the pole or the azimuth seam, recovering the normal from the
+        // reflected direction can put it on the opposite side of the table.
+        Float extent = Dot(wo, wm) * sinTheta_m;
+        Float edge = FMath.Min(u_wm.y, 1 - u_wm.y);
+        if (extent * edge <= FMath.Sqrt(1 - OneMinusEpsilon))
+        {
+            for (int attempt = 0; attempt < 2; ++attempt)
+            {
+                Vector3f sum = wo + wi;
+                if (LengthSquared(sum) == 0)
+                    return null;
+                Float y = NormalAzimuth(Normalize(sum), phi_o, brdf.isotropic);
+                if (FMath.Abs(y - u_wm.y) <= .5f)
+                    break;
+                localPhi = localPhi > 0 ? NextFloatDown(localPhi) : NextFloatUp(localPhi);
+                Float angle = brdf.isotropic ? localPhi + phi_o : localPhi;
+                Vector3f candidate = Reflect(wo, SphericalDirection(sinTheta_m, cosTheta_m, angle));
+                if (candidate.z <= 0)
+                    break;
+                wi = candidate;
+            }
+            // Both the density and the spectrum must describe the returned direction.
+            pdf = EvalPDF(brdf, wo, wi, sampleFlags);
+            if (!(pdf > 0) || !Float.IsFinite(pdf))
+                return null;
+            SampledSpectrum value = EvalF(brdf, in lambdaVals, wo, wi);
+            return new BSDFSample(value, flipWi ? -wi : wi, pdf, BxDFFlags.GlossyReflection);
+        }
 
         SampledSpectrum fr = brdf.spectra.Evaluate4NonNegative(u, in params2, in lambdaVals);
 
@@ -2127,15 +2167,12 @@ public sealed class MeasuredBxDF : BxDF
         wm = Normalize(wm);
 
         Float theta_o = SphericalTheta(wo), phi_o = FMath.Atan2(wo.y, wo.x);
-        Float theta_m = SphericalTheta(wm), phi_m = FMath.Atan2(wm.y, wm.x);
 
-        Point2f u_wm = new(theta2u(theta_m), phi2u(brdf.isotropic ? (phi_m - phi_o) : phi_m));
-        u_wm.y = u_wm.y - FMath.Floor(u_wm.y);
+        Point2f u_wm = NormalCoordinates(wm, phi_o, brdf.isotropic, out Float sinTheta_m);
 
         PiecewiseLinear2DParam2 params2 = brdf.vndf.LookupParams2(phi_o, theta_o);
         PLSample ui = brdf.vndf.InvertWithParams(u_wm, in params2);
         Float pdf = brdf.luminance.EvaluateWithParams(ui.p, in params2);
-        Float sinTheta_m = FMath.Sqrt(Sqr(wm.x) + Sqr(wm.y));
         Float jacobian = 4f * Dot(wo, wm) * FMath.Max(2 * Sqr(Pi) * u_wm.x * sinTheta_m, (Float)1e-6f);
         return ui.pdf * pdf / jacobian;
     }

@@ -4093,14 +4093,75 @@ done:
   ret <4 x float> %acc1
 }
 
+declare float @lml_next_float_up(float) nounwind memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
+
+; Return the stored coordinate and the local fraction Invert will recover.
+; Even after clamping the fraction, adding the cell index or projecting
+; back can round onto an empty neighbor. Two steps cover both roundings.
+define dso_local %struct.Vec2f @pbrt_measured_project_axis(i32 %i, i32 %n, float %raw, float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %next = add i32 %i, 1
+  %last = icmp eq i32 %next, %n
+  %empty_lo = fcmp oeq float %a, 0.0
+  %empty_hi = fcmp oeq float %b, 0.0
+  %open_hi = or i1 %last, %empty_hi
+  %epsilon = fsub float 1.0, f0x3F7FFFFF
+  %lo = select i1 %empty_lo, float %epsilon, float 0.0
+  %hi = select i1 %open_hi, float f0x3F7FFFFF, float 1.0
+  %t = call float @bss_clamp_nan(float %raw, float %lo, float %hi)
+  %lower = sitofp i32 %i to float
+  %upper = sitofp i32 %next to float
+  %width = sitofp i32 %n to float
+  %sum = fadd float %lower, %t
+  %initial = fdiv float %sum, %width
+  %inside_lo = fcmp ogt float %t, 0.0
+  %inside_hi = fcmp olt float %t, 1.0
+  br label %project
+
+project:
+  %step = phi i32 [ 0, %entry ], [ %step1, %advance ]
+  %p = phi float [ %initial, %entry ], [ %p1, %advance ]
+  %q = fmul float %p, %width
+  %at_lo = fcmp oeq float %q, %lower
+  %at_hi = fcmp oeq float %q, %upper
+  %before = fcmp olt float %q, %lower
+  %after = fcmp ogt float %q, %upper
+  %lost_lo = and i1 %at_lo, %inside_lo
+  %lost_hi = and i1 %at_hi, %inside_hi
+  %up = or i1 %before, %lost_lo
+  %down = or i1 %after, %lost_hi
+  %adjust = or i1 %up, %down
+  %remaining = icmp ult i32 %step, 2
+  %again = and i1 %adjust, %remaining
+  br i1 %again, label %correct, label %done
+
+correct:
+  br i1 %up, label %increment, label %decrement
+increment:
+  %inc = call float @lml_next_float_up(float %p)
+  br label %advance
+decrement:
+  %dec = call float @lml_next_float_down(float %p)
+  br label %advance
+advance:
+  %p1 = phi float [ %inc, %increment ], [ %dec, %decrement ]
+  %step1 = add i32 %step, 1
+  br label %project
+
+done:
+  %local = fsub float %q, %lower
+  %r0 = insertvalue %struct.Vec2f poison, float %p, 0
+  %r = insertvalue %struct.Vec2f %r0, float %local, 1
+  ret %struct.Vec2f %r
+}
+
 ; PiecewiseLinear2D<2>::Sample with precomputed (pw0, pw1) on contiguous [phi][theta][y][x] layout
 ; Branchless row_bs / col_bs (iso/aniso hoisted out of loop; 4-byte contiguous x stride for L1-dense col_bs!)
 define internal %struct.PLSample @pl2d_sample2_pw(ptr %pl, %struct.Vec2f %sample_in, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1) nounwind memory(read) {
 entry:
   %p0 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 0
   %p1 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 1
-  %p2 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 2
-  %p3 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 3
   %p6 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 6
   %p7 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 7
   %p8 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 8
@@ -4111,8 +4172,6 @@ entry:
 
   %xs = load i32, ptr %p0, align 4
   %ys = load i32, ptr %p1, align 4
-  %patch_x = load float, ptr %p2, align 4
-  %patch_y = load float, ptr %p3, align 4
   %esc = load float, ptr %p6, align 4
   %sl_sz = load i32, ptr %p7, align 4
   %n0 = load i32, ptr %p8, align 4
@@ -4257,11 +4316,10 @@ row_done:
 
 col_init:
   %sy_div = fdiv float %ry_num, %ry_den
-  %r_last = icmp eq i32 %row, %ym2
-  %r_empty = fcmp oeq float %r1, 0.0
-  %r_open = or i1 %r_last, %r_empty
-  %sy_max = select i1 %r_open, float f0x3F7FFFFF, float 1.0
-  %sy = call float @bss_clamp_nan(float %sy_div, float 0.0, float %sy_max)
+  %ny = sub i32 %ys, 1
+  %y = call %struct.Vec2f @pbrt_measured_project_axis(i32 %row, i32 %ny, float %sy_div, float %r0, float %r1)
+  %out_y = extractvalue %struct.Vec2f %y, 0
+  %sy = extractvalue %struct.Vec2f %y, 1
   %omsy = fsub float 1.0, %sy
 
   ; Step 2: Sample column via branchless binary search on contiguous ccdf[phi][theta][y][x] (4B stride along x!)
@@ -4389,30 +4447,18 @@ col_done:
 
 emit:
   %sx_div = fdiv float %cx_num, %cx_den
-  %c_last = icmp eq i32 %col, %xm2
-  %c_empty = fcmp oeq float %c1, 0.0
-  %c_open = or i1 %c_last, %c_empty
-  %sx_max = select i1 %c_open, float f0x3F7FFFFF, float 1.0
-  %sx = call float @bss_clamp_nan(float %sx_div, float 0.0, float %sx_max)
+  %nx = sub i32 %xs, 1
+  %x = call %struct.Vec2f @pbrt_measured_project_axis(i32 %col, i32 %nx, float %sx_div, float %c0, float %c1)
+  %out_x = extractvalue %struct.Vec2f %x, 0
+  %sx = extractvalue %struct.Vec2f %x, 1
   %omsx = fsub float 1.0, %sx
-
-  %col_f = sitofp i32 %col to float
-  %row_f = sitofp i32 %row to float
-  %px_c = fadd float %col_f, %sx
-  %py_r = fadd float %row_f, %sy
-  %out_x_raw = fmul float %px_c, %patch_x
-  %out_x = call float @llvm.minnum.f32(float %out_x_raw, float f0x3F7FFFFF)
-  %out_y_raw = fmul float %py_r, %patch_y
-  %out_y = call float @llvm.minnum.f32(float %out_y_raw, float f0x3F7FFFFF)
-
   %sx_c1 = fmul float %sx, %c1
-  %pdf_raw.mul = fmul float %omsx, %c0
-  %pdf_raw = fadd float %sx_c1, %pdf_raw.mul
+  %pdf_raw = call float @llvm.fma.f32(float %omsx, float %c0, float %sx_c1)
   %pdf = fmul float %pdf_raw, %esc
 
-  %v2_0 = insertvalue %struct.Vec2f undef, float %out_x, 0
+  %v2_0 = insertvalue %struct.Vec2f poison, float %out_x, 0
   %v2 = insertvalue %struct.Vec2f %v2_0, float %out_y, 1
-  %res0 = insertvalue %struct.PLSample undef, %struct.Vec2f %v2, 0
+  %res0 = insertvalue %struct.PLSample poison, %struct.Vec2f %v2, 0
   %res = insertvalue %struct.PLSample %res0, float %pdf, 1
   ret %struct.PLSample %res
 
@@ -4611,6 +4657,17 @@ invert:
 ; (Fused f_and_pdf kills 50% pl2d_invert2; shared pw0/pw1 + lml_sincosf)
 ; ============================================================================
 
+define internal float @rgl_azimuth(float %x, float %y, float %phi_o, i1 %iso) nounwind memory(none) alwaysinline {
+entry:
+  %phi = call float @pbrt_cpu_atan2f(float %y, float %x)
+  %delta = fsub float %phi, %phi_o
+  %local = select i1 %iso, float %delta, float %phi
+  %u = call float @rgl_phi2u(float %local)
+  %base = call float @llvm.floor.f32(float %u)
+  %v = fsub float %u, %base
+  ret float %v
+}
+
 define internal float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m) nounwind memory(none) alwaysinline {
 entry:
   ; Round Pi to Float before squaring it. The Jacobian floor is 1e-6f.
@@ -4676,8 +4733,11 @@ eval:
 
   %theta_o = call float @pbrt_safe_acosf(float %woz)
   %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
-  %theta_m = call float @pbrt_safe_acosf(float %wmz)
-  %phi_m = call float @pbrt_cpu_atan2f(float %wmy, float %wmx)
+  %wmx2 = fmul float %wmx, %wmx
+  %sin2.mul = fmul float %wmy, %wmy
+  %sin2 = fadd float %wmx2, %sin2.mul
+  %sin_m = call float @llvm.sqrt.f32(float %sin2)
+  %theta_m = call float @pbrt_cpu_atan2f(float %sin_m, float %wmz)
 
   %iso_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 0
   %nphi_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 1
@@ -4696,8 +4756,6 @@ eval:
   %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o)
 
   %is_iso = icmp ne i32 %iso, 0
-  %phi_diff = fsub float %phi_m, %phi_o
-  %phi_m_use = select i1 %is_iso, float %phi_diff, float %phi_m
 
   %uwo_x = call float @rgl_theta2u(float %theta_o)
   %uwo_y = call float @rgl_phi2u(float %phi_o)
@@ -4705,9 +4763,7 @@ eval:
   %u_wo = insertvalue %struct.Vec2f %uwo0, float %uwo_y, 1
 
   %uwm_x = call float @rgl_theta2u(float %theta_m)
-  %uwm_y0 = call float @rgl_phi2u(float %phi_m_use)
-  %uwm_yf = call float @llvm.floor.f32(float %uwm_y0)
-  %uwm_y = fsub float %uwm_y0, %uwm_yf
+  %uwm_y = call float @rgl_azimuth(float %wmx, float %wmy, float %phi_o, i1 %is_iso)
   %uwm0 = insertvalue %struct.Vec2f undef, float %uwm_x, 0
   %u_wm = insertvalue %struct.Vec2f %uwm0, float %uwm_y, 1
 
@@ -4745,10 +4801,6 @@ eval:
 
 do_pdf:
   %lum_pdf = call float @pl2d_eval2_pw(ptr %pl_lm, %struct.Vec2f %ui_p, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1)
-  %wmx2 = fmul float %wmx, %wmx
-  %sin2.mul = fmul float %wmy, %wmy
-  %sin2 = fadd float %wmx2, %sin2.mul
-  %sin_m = call float @llvm.sqrt.f32(float %sin2)
   %d0 = fmul float %wox, %wmx
   %d1.mul = fmul float %woy, %wmy
   %d1 = fadd float %d0, %d1.mul
@@ -4823,7 +4875,11 @@ eval:
   %wmz = fdiv float %hz, %hl
 
   %theta_o = call float @pbrt_safe_acosf(float %woz)
-  %theta_m = call float @pbrt_safe_acosf(float %wmz)
+  %wmx2 = fmul float %wmx, %wmx
+  %sin2.mul = fmul float %wmy, %wmy
+  %sin2 = fadd float %wmx2, %sin2.mul
+  %sin_m = call float @llvm.sqrt.f32(float %sin2)
+  %theta_m = call float @pbrt_cpu_atan2f(float %sin_m, float %wmz)
 
   %iso_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 0
   %nphi_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 1
@@ -4840,17 +4896,12 @@ eval:
   %is_iso = icmp ne i32 %iso, 0
   ; Subtract the two rounded angles, including the single-phi case.
   %phi_o = call float @pbrt_cpu_atan2f(float %woy, float %wox)
-  %phi_m = call float @pbrt_cpu_atan2f(float %wmy, float %wmx)
   %phi_arr_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
   %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o)
-  %phi_diff = fsub float %phi_m, %phi_o
-  %phi_m_use = select i1 %is_iso, float %phi_diff, float %phi_m
 
   %uwm_x = call float @rgl_theta2u(float %theta_m)
-  %uwm_y0 = call float @rgl_phi2u(float %phi_m_use)
-  %uwm_yf = call float @llvm.floor.f32(float %uwm_y0)
-  %uwm_y = fsub float %uwm_y0, %uwm_yf
+  %uwm_y = call float @rgl_azimuth(float %wmx, float %wmy, float %phi_o, i1 %is_iso)
   %uwm0 = insertvalue %struct.Vec2f undef, float %uwm_x, 0
   %u_wm = insertvalue %struct.Vec2f %uwm0, float %uwm_y, 1
 
@@ -4863,10 +4914,6 @@ eval:
 
   %lum_pdf = call float @pl2d_eval2_pw(ptr %pl_lm, %struct.Vec2f %ui_p, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1)
 
-  %wmx2 = fmul float %wmx, %wmx
-  %sin2.mul = fmul float %wmy, %wmy
-  %sin2 = fadd float %wmx2, %sin2.mul
-  %sin_m = call float @llvm.sqrt.f32(float %sin2)
 
   %d0 = fmul float %wox, %wmx
   %d1.mul = fmul float %woy, %wmy
@@ -4886,6 +4933,53 @@ finish:
   %r_ok = and i1 %r_pos, %r_fin
   %out = select i1 %r_ok, float %res, float 0.0
   ret float %out
+}
+
+; Near the azimuth seam, reflection can round the normal onto the other
+; side of the table. Move the local azimuth toward zero at most twice.
+define internal %struct.Vec3f @rgl_refine_wi(%struct.Vec3f %wo, %struct.Vec3f %initial, float %u, float %start, float %phi_o, i1 %iso, float %st, float %ct) nounwind {
+entry:
+  br label %check
+check:
+  %wi = phi %struct.Vec3f [ %initial, %entry ], [ %trial, %accept ]
+  %angle = phi float [ %start, %entry ], [ %next, %accept ]
+  %second = phi i1 [ false, %entry ], [ true, %accept ]
+  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wo, %struct.Vec3f %wi)
+  %norm = call float @pbrt_vec3_len_sq(%struct.Vec3f %sum)
+  %valid = fcmp ogt float %norm, 0.0
+  br i1 %valid, label %recover, label %done
+recover:
+  %wm = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %sum)
+  %x = extractvalue %struct.Vec3f %wm, 0
+  %y = extractvalue %struct.Vec3f %wm, 1
+  %v = call float @rgl_azimuth(float %x, float %y, float %phi_o, i1 %iso)
+  %delta = fsub float %v, %u
+  %abs = call float @llvm.fabs.f32(float %delta)
+  %wrapped = fcmp ogt float %abs, 0.5
+  br i1 %wrapped, label %adjust, label %done
+adjust:
+  %negative = fcmp olt float %angle, 0.0
+  %inc = call float @lml_next_float_up(float %angle)
+  %dec = call float @lml_next_float_down(float %angle)
+  %next = select i1 %negative, float %inc, float %dec
+  %sum_phi = fadd float %next, %phi_o
+  %phi = select i1 %iso, float %sum_phi, float %next
+  %sc = call { float, float } @pbrt_fast_sincosf(float %phi)
+  %sn = extractvalue { float, float } %sc, 0
+  %cs = extractvalue { float, float } %sc, 1
+  %nx = fmul float %st, %cs
+  %ny = fmul float %st, %sn
+  %m = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %ct)
+  %trial = call %struct.Vec3f @pbrt_reflect(%struct.Vec3f %wo, %struct.Vec3f %m)
+  %z = extractvalue %struct.Vec3f %trial, 2
+  %ok = fcmp ogt float %z, 0.0
+  br i1 %ok, label %accept, label %done
+accept:
+  br i1 %second, label %last, label %check
+last:
+  ret %struct.Vec3f %trial
+done:
+  ret %struct.Vec3f %wi
 }
 
 define internal %struct.BSDFSample @rgl_bsdf_sample(ptr noalias captures(none) %rgl, %struct.Vec3f %wo_in, %struct.Vec2f %u, <4 x float> %lams) nounwind {
@@ -4982,7 +5076,28 @@ eval_sample:
   %d1 = fadd float %d0, %d1.mul
   %dot_om.mul = fmul float %woz, %ct_cl
   %dot_om = fadd float %d1, %dot_om.mul
+  %extent = fmul float %dot_om, %sin_m
+  %other = fsub float 1.0, %uwm_y
+  %edge = call float @llvm.minnum.f32(float %uwm_y, float %other)
+  %distance = fmul float %extent, %edge
+  %eps = fsub float 1.0, f0x3F7FFFFF
+  %limit = call float @llvm.sqrt.f32(float %eps)
+  %sensitive = fcmp ole float %distance, %limit
+  br i1 %sensitive, label %recover, label %forward
 
+recover:
+  %corrected = call %struct.Vec3f @rgl_refine_wi(%struct.Vec3f %wo, %struct.Vec3f %wi0, float %uwm_y, float %phi_m0, float %phi_o, i1 %is_iso, float %st_cl, float %ct_cl)
+  %actual_pdf = call float @rgl_bsdf_pdf(ptr %rgl, %struct.Vec3f %wo, %struct.Vec3f %corrected)
+  %positive = fcmp ogt float %actual_pdf, 0.0
+  %finite = fcmp olt float %actual_pdf, f0x7F800000
+  %ok = and i1 %positive, %finite
+  br i1 %ok, label %recover_f, label %ret0
+
+recover_f:
+  %actual_f = call <4 x float> @rgl_bsdf_f(ptr %rgl, %struct.Vec3f %wo, %struct.Vec3f %corrected, <4 x float> %lams)
+  br label %finish
+
+forward:
   %jac = call float @rgl_jacobian(float %dot_om, float %uwm_x, float %sin_m)
   %jac_ok = fcmp ogt float %jac, 0.0
   br i1 %jac_ok, label %calc_pdf, label %ret0
@@ -5018,12 +5133,18 @@ calc_fr:
   %vsc = call <4 x float> @splat4_b(float %sc)
   %fr = fmul <4 x float> %fr0, %vsc
 
-  %wi_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi0)
-  %wi = select i1 %flip_wi, %struct.Vec3f %wi_neg, %struct.Vec3f %wi0
+  br label %finish
 
-  %r0 = insertvalue %struct.BSDFSample undef, <4 x float> %fr, 0
+finish:
+  %sample_wi = phi %struct.Vec3f [ %wi0, %calc_fr ], [ %corrected, %recover_f ]
+  %sample_f = phi <4 x float> [ %fr, %calc_fr ], [ %actual_f, %recover_f ]
+  %sample_pdf = phi float [ %tot_pdf, %calc_fr ], [ %actual_pdf, %recover_f ]
+  %wi_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %sample_wi)
+  %wi = select i1 %flip_wi, %struct.Vec3f %wi_neg, %struct.Vec3f %sample_wi
+
+  %r0 = insertvalue %struct.BSDFSample poison, <4 x float> %sample_f, 0
   %r1 = insertvalue %struct.BSDFSample %r0, %struct.Vec3f %wi, 1
-  %r2 = insertvalue %struct.BSDFSample %r1, float %tot_pdf, 2
+  %r2 = insertvalue %struct.BSDFSample %r1, float %sample_pdf, 2
   %r3 = insertvalue %struct.BSDFSample %r2, i32 1, 3 ; GlossyReflection (non-specular)
   %r4 = insertvalue %struct.BSDFSample %r3, float 1.0, 4
   ret %struct.BSDFSample %r4

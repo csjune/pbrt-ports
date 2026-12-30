@@ -1700,6 +1700,31 @@ fn measuredSampleF(
     var wi = reflect(wo, wm);
     if (wi.z <= 0.0) return BSDFSample.invalid();
 
+    // A rounded reflection can cross the seam. Prefer the sampled side,
+    // then evaluate the actual returned direction near the seam or pole.
+    const extent = Vec3.dot(wo, wm) * sc.s;
+    if (extent * types.fmin(u_wm.y, 1.0 - u_wm.y) <= m.cfSqrt(1.0 - types.one_minus_eps)) {
+        var phi = measU2Phi(u_wm.y);
+        for (0..2) |_| {
+            const sum = wo.add(wi);
+            if (sum.lenSq() == 0) return BSDFSample.invalid();
+            const normal = sum.norm();
+            const azimuth = m.cfAtan2(normal.y, normal.x);
+            var y = measPhi2U(if (brdf.isotropic) azimuth - phi_o else azimuth);
+            y -= m.cfFloor(y);
+            if (m.cfFabs(y - u_wm.y) <= 0.5) break;
+            phi = if (phi > 0) vm.nextFloatDown(phi) else vm.nextFloatUp(phi);
+            const next = vm.sphericalDirection(sc.s, sc.c, if (brdf.isotropic) phi + phi_o else phi);
+            const candidate = reflect(wo, next);
+            if (candidate.z <= 0) break;
+            wi = candidate;
+        }
+        pdf_val = measuredPdf(brdf, wo, wi, sample_flags);
+        if (!(pdf_val > 0) or !std.math.isFinite(pdf_val)) return BSDFSample.invalid();
+        const value = measuredF(brdf, lambda, wo, wi);
+        return BSDFSample.make(value, if (flip_wi) wi.neg() else wi, pdf_val, BxDFFlags.glossy_reflection, 1.0, false);
+    }
+
     var fr = spec.specClampZero(brdf.spectra.evalSpectra(ul, &angles, lambda));
     const u_wo = Vec2.init(measTheta2U(theta_o), measPhi2U(phi_o));
     const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.absCosTheta(wi));
@@ -1727,7 +1752,8 @@ fn measuredPdf(brdf_opt: ?*const MeasuredBxDFData, wo_in: Vec3, wi_in: Vec3, sam
 
     const theta_o = vm.sphericalTheta(wo);
     const phi_o = m.cfAtan2(wo.y, wo.x);
-    const theta_m = vm.sphericalTheta(wm);
+    const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
+    const theta_m = m.cfAtan2(sin_tm, wm.z);
     const phi_m = m.cfAtan2(wm.y, wm.x);
     var u_wm = Vec2.init(measTheta2U(theta_m), measPhi2U(if (brdf.isotropic) (phi_m - phi_o) else phi_m));
     u_wm.y -= m.cfFloor(u_wm.y);
@@ -1735,7 +1761,6 @@ fn measuredPdf(brdf_opt: ?*const MeasuredBxDFData, wo_in: Vec3, wi_in: Vec3, sam
     const angles = brdf.vndf.angles(phi_o, theta_o);
     const ui = brdf.vndf.invert2(u_wm, &angles);
     const lum_pdf = brdf.luminance.eval2(ui.p, &angles);
-    const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
     const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, @as(f32, 1e-6));
     return if (jac > 0.0) (ui.pdf * lum_pdf / jac) else 0.0;
 }
@@ -1772,7 +1797,8 @@ fn measuredFAndPdf(
 
     const theta_o = vm.sphericalTheta(wo);
     const phi_o = m.cfAtan2(wo.y, wo.x);
-    const theta_m = vm.sphericalTheta(wm);
+    const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
+    const theta_m = m.cfAtan2(sin_tm, wm.z);
     const phi_m = m.cfAtan2(wm.y, wm.x);
     const u_wo = Vec2.init(measTheta2U(theta_o), measPhi2U(phi_o));
     var u_wm = Vec2.init(measTheta2U(theta_m), measPhi2U(if (brdf.isotropic) (phi_m - phi_o) else phi_m));
@@ -1790,7 +1816,6 @@ fn measuredFAndPdf(
     if (out_pdf) |p| {
         if (sample_flags.hasReflection() and !spec.specIsZero(value)) {
             const lum_pdf = brdf.luminance.eval2(ui.p, &angles);
-            const sin_tm = m.cfSqrt(wm.x * wm.x + wm.y * wm.y);
             const jac = 4.0 * Vec3.dot(wo, wm) * types.fmax(2.0 * types.pi * types.pi * u_wm.x * sin_tm, @as(f32, 1e-6));
             p.* = if (jac > 0.0) (ui.pdf * lum_pdf / jac) else 0.0;
         } else {
@@ -2768,9 +2793,9 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         .pdf = @as(Float, 0x1.e2f5dd1aa07efp-5),
         .wi = Vec3.init(-0x1.05d80f53d5bdp-3, -0x1.575b05497b2cap-3, 0x1.f47d847fca7c8p-1),
         .sample = Float4{ 0x1.a45bea5d017a4p-4, 0x1.b392661bc36b3p-4, 0x1.bf08f978700b7p-4, 0x1.cfd6edc6fcc4bp-4 },
-        .sample_pdf = @as(Float, 0x1.61bfa9489d8bap-3),
+        .sample_pdf = @as(Float, 0x1.61bfa9489d8b8p-3),
         .pole_pdf = @as(Float, 0x1.45855605e1ddep+17),
-        .seam_pdf = @as(Float, 0x1.23dee2c98b552p-1),
+        .seam_pdf = @as(Float, 0x1.23dee28fb17f3p-1),
         .seam_eval = @as(Float, 0x1.23dee28fb17f3p-1),
     } else .{
         .f = Float4{ 0x1.1812fp-3, 0x1.23c0dap-3, 0x1.2c8dcep-3, 0x1.39748ap-3 },
@@ -2779,8 +2804,8 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         .sample = Float4{ 0x1.a45beep-4, 0x1.b3926cp-4, 0x1.bf08fep-4, 0x1.cfd6f2p-4 },
         .sample_pdf = @as(Float, 0x1.61bfaep-3),
         .pole_pdf = @as(Float, 0x1.458556p+17),
-        .seam_pdf = @as(Float, 0x1.23defp-1),
-        .seam_eval = @as(Float, 0x1.23df0cp-1),
+        .seam_pdf = @as(Float, 0x1.23deecp-1),
+        .seam_eval = @as(Float, 0x1.23deecp-1),
     };
     var pdf: Float = 0;
     const f = mbxdf.fAndPdf(wo, wi, .radiance, .all, &pdf);
@@ -2810,6 +2835,20 @@ test "MeasuredBxDFData binary tensor_file loader and evaluation" {
         try t.expect(s.valid and s.wi.y > 0);
         try t.expectEqual(expected.seam_pdf, s.pdf);
         try t.expectEqual(expected.seam_eval, mbxdf.pdf(seam, s.wi, .radiance, .all));
+    }
+    // Rotated directions on both sides of the seam and a nearly axial normal.
+    for ([_]Float{ 856, 7136, 0 }) |k| {
+        const w = if (k == 0) pole else vm.sphericalDirection(seam.x, z, 2 * types.pi * k / 8192);
+        const edge = if (k == 0)
+            Vec2.init(if (Float == f32) 0x1p-7 else 0x1p-15, 0.25)
+        else
+            Vec2.init(0.25, if (k == 856) 1.0 - types.one_minus_eps else types.one_minus_eps);
+        for ([_]Vec3{ w, w.neg() }) |direction| {
+            const s = mbxdf.sampleF(direction, 0.5, edge, .radiance, .all);
+            try t.expect(s.valid and s.pdf > 0 and std.math.isFinite(s.pdf));
+            try t.expectEqual(s.pdf, mbxdf.pdf(direction, s.wi, .radiance, .all));
+            try t.expectEqual(s.f, mbxdf.f(direction, s.wi, .radiance));
+        }
     }
     var zeros: [8]Float = @splat(0);
     for ([_]*PiecewiseLinear2D{ &mdata.luminance, &mdata.vndf }) |table| {

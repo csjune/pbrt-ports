@@ -47,7 +47,8 @@ REQUIRED = {
         'pl2d_lookup3_iso': {'res'}, 'pl2d_lookup3_aniso': {'res'},
         'pl2d_eval0': {'r0', 'r1', 'res'}, 'pl2d_eval2_pw': {'r0', 'r1', 'raw'},
         'pl2d_eval3_spec4_pw': {'r0', 'r1', 'val'},
-        'pl2d_sample2_pw': {'ri_mv', 'cvi0', 'cvi1', 'c0', 'c1'},
+        # Sample and Invert use the same v4 FMA on the recovered coordinate.
+        'pl2d_sample2_pw': {'ri_mv', 'cvi0', 'cvi1', 'c0', 'c1', 'pdf_raw'},
         'pl2d_invert2_pw': {'c0', 'c1', 'pdf_raw'},
     },
     'bvh.ll': {'quantize_axis': {'s_top_f', 'q0_fma', 'q1_fma'},

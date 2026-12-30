@@ -80,9 +80,8 @@ public sealed class PiecewiseLinear2D
     private readonly int m_sizeX, m_sizeY, m_sliceSize;
     private readonly int m_maxPosX, m_maxPosY;
 
-    /// Size of a bilinear patch in the unit square
-    private readonly Vector2f m_patch_size, m_inv_patch_size;
-    private readonly Float m_patchSizeX, m_patchSizeY;
+    /// Number of bilinear patches along each axis
+    private readonly Vector2f m_inv_patch_size;
     private readonly Float m_invPatchSizeX, m_invPatchSizeY;
     private readonly Float m_invPatchArea;
 
@@ -137,10 +136,7 @@ public sealed class PiecewiseLinear2D
         m_sliceSize = xSize * ySize;
         m_maxPosX = xSize - 2;
         m_maxPosY = ySize - 2;
-        m_patch_size = new Vector2f(1f / (xSize - 1), 1f / (ySize - 1));
         m_inv_patch_size = new Vector2f(m_size - new Vector2i(1, 1));
-        m_patchSizeX = m_patch_size.x;
-        m_patchSizeY = m_patch_size.y;
         m_invPatchSizeX = m_inv_patch_size.x;
         m_invPatchSizeY = m_inv_patch_size.y;
         m_invPatchArea = m_invPatchSizeX * m_invPatchSizeY;
@@ -466,22 +462,39 @@ public sealed class PiecewiseLinear2D
         return SampleImpl2(sample, sliceOffset, p.W00, p.W01, p.W10, p.W11);
     }
 
-    // An interior knot with positive density belongs to both adjacent cells.
-    // Keep it exact, but stay below the end of the domain or a zero-density tail.
+    // Invert a linear density. Return both the unit coordinate p and the
+    // local coordinate t that Invert and Evaluate recover from it.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TrySampleCell(Float target, Float a, Float b, bool last, out Float t)
+    private static bool TrySampleCell(Float target, Float a, Float b, Float i, Float n,
+                                      out Float t, out Float p)
     {
         Float sum = a + b;
         if (!(sum > 0))
         {
-            t = 0;
+            t = p = 0;
             return false;
         }
         // The relative threshold can underflow for an equal, subnormal pair.
         bool constant = a == b || FMath.Abs(a - b) < 1e-4f * sum;
-        t = constant ? 2f * target : a - SafeSqrt(a * a - 2f * target * (a - b));
-        t /= constant ? sum : a - b;
-        t = Clamp(t, 0, last || b == 0 ? OneMinusEpsilon : 1);
+        Float twice = 2 * target;
+        t = constant ? twice / sum : (a - SafeSqrt(a * a - twice * (a - b))) / (a - b);
+        t = Clamp(t, a == 0 ? 1 - OneMinusEpsilon : 0,
+                  i + 1 == n || b == 0 ? OneMinusEpsilon : 1);
+
+        // Addition or division can round an interior sample onto an empty knot.
+        // The first step can still round back to that knot on multiplication.
+        p = (i + t) / n;
+        for (int step = 0; step < 2; ++step)
+        {
+            Float q = p * n;
+            if (q > i + 1 || (q == i + 1 && t < 1))
+                p = NextFloatDown(p);
+            else if (q < i || (q == i && t > 0))
+                p = NextFloatUp(p);
+            else
+                break;
+        }
+        t = p * n - i;
         return true;
     }
 
@@ -495,15 +508,12 @@ public sealed class PiecewiseLinear2D
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private PLSample SampleColumn(int col, int row, Float sx, Float sy, Float c0, Float c1)
+    private PLSample SampleColumn(int col, Float sx, Float y, Float c0, Float c1)
     {
-        if (!TrySampleCell(sx, c0, c1, col + 2 == m_sizeX, out sx))
+        if (!TrySampleCell(sx, c0, c1, col, m_invPatchSizeX, out sx, out Float x))
             return default;
-        // A rounded patch size can otherwise send the final coordinate past one.
-        return new PLSample(
-            new Point2f(FMath.Min((col + sx) * m_patchSizeX, OneMinusEpsilon),
-                        FMath.Min((row + sy) * m_patchSizeY, OneMinusEpsilon)),
-            ((1f - sx) * c0 + sx * c1) * m_invPatchArea);
+        Float pdf = FMA(1 - sx, c0, sx * c1);
+        return new PLSample(new Point2f(x, y), pdf * m_invPatchArea);
     }
 
     [SkipLocalsInit]
@@ -534,7 +544,7 @@ public sealed class PiecewiseLinear2D
         Float r0 = Unsafe.Add(ref condRef, offset + sizeX - 1);
         Float r1 = Unsafe.Add(ref condRef, offset + (sizeX * 2 - 1));
 
-        if (!TrySampleCell(sy, r0, r1, row + 2 == m_sizeY, out sy))
+        if (!TrySampleCell(sy, r0, r1, row, m_invPatchSizeY, out sy, out Float y))
             return default;
 
         Float sy0 = 1f - sy;
@@ -569,7 +579,7 @@ public sealed class PiecewiseLinear2D
         Float c0 = FMA(sy0, v00, sy * v01);
         Float c1 = FMA(sy0, v10, sy * v11);
 
-        return SampleColumn(col, row, sx, sy, c0, c1);
+        return SampleColumn(col, sx, y, c0, c1);
     }
 
     [SkipLocalsInit]
@@ -605,7 +615,7 @@ public sealed class PiecewiseLinear2D
         Float r0 = LookupDim1Scalar(ref condRef, offset + sizeX - 1, s0S, w00, w01);
         Float r1 = LookupDim1Scalar(ref condRef, offset + (sizeX * 2 - 1), s0S, w00, w01);
 
-        if (!TrySampleCell(sy, r0, r1, row + 2 == m_sizeY, out sy))
+        if (!TrySampleCell(sy, r0, r1, row, m_invPatchSizeY, out sy, out Float y))
             return default;
 
         Float sy0 = 1f - sy;
@@ -640,7 +650,7 @@ public sealed class PiecewiseLinear2D
         Float c0 = FMA(sy0, v00, sy * v01);
         Float c1 = FMA(sy0, v10, sy * v11);
 
-        return SampleColumn(col, row, sx, sy, c0, c1);
+        return SampleColumn(col, sx, y, c0, c1);
     }
 
     [SkipLocalsInit]
@@ -711,7 +721,7 @@ public sealed class PiecewiseLinear2D
         Float r0 = LookupDim2Scalar(ref condRef, offset + sizeX - 1, s0S, s1S, w00, w01, w10, w11);
         Float r1 = LookupDim2Scalar(ref condRef, offset + (sizeX * 2 - 1), s0S, s1S, w00, w01, w10, w11);
 
-        if (!TrySampleCell(sy, r0, r1, row + 2 == m_sizeY, out sy))
+        if (!TrySampleCell(sy, r0, r1, row, m_invPatchSizeY, out sy, out Float y))
             return default;
 
         /* Sample the column next (branchless specialized binary search) */
@@ -803,7 +813,7 @@ public sealed class PiecewiseLinear2D
         Float c0 = FMA(sy0, v00, sy * v01);
         Float c1 = FMA(sy0, v10, sy * v11);
 
-        return SampleColumn(col, row, sx, sy, c0, c1);
+        return SampleColumn(col, sx, y, c0, c1);
     }
 
     /// Inverse of the mapping implemented in Sample()
@@ -1237,7 +1247,7 @@ public sealed class PiecewiseLinear2D
         Float r0 = LookupFlat(Dimension, ref condRef, offset + m_sizeX - 1, slice_size, param_weight),
               r1 = LookupFlat(Dimension, ref condRef, offset + (m_sizeX * 2 - 1), slice_size, param_weight);
 
-        if (!TrySampleCell(sample.y, r0, r1, row + 2 == m_sizeY, out sample.y))
+        if (!TrySampleCell(sample.y, r0, r1, row, m_invPatchSizeY, out sample.y, out Float y))
             return default;
 
         sample.x = ConditionalTarget(sample.x, sample.y, r0, r1);
@@ -1270,7 +1280,7 @@ public sealed class PiecewiseLinear2D
               c0 = FMA((1f - sample.y), v00, sample.y * v01),
               c1 = FMA((1f - sample.y), v10, sample.y * v11);
 
-        return SampleColumn(col, row, sample.x, sample.y, c0, c1);
+        return SampleColumn(col, sample.x, y, c0, c1);
     }
 
     private PLSample InvertGeneric(Point2f sample, ReadOnlySpan<Float> param)

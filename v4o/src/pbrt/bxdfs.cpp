@@ -6,6 +6,7 @@
 
 #include <pbrt/bssrdf.h>
 #include <pbrt/interaction.h>
+#include <pbrt/measured.h>
 #include <pbrt/media.h>
 #include <pbrt/options.h>
 #include <pbrt/util/check.h>
@@ -753,33 +754,6 @@ std::string Tensor::ToString() const {
     return oss.str();
 }
 
-// MeasuredBxDFData Definition
-struct MeasuredBxDFData {
-    // MeasuredBxDFData Public Members
-    pstd::vector<float> wavelengths;
-    PiecewiseLinear2D<3, Float> spectra;
-    PiecewiseLinear2D<0> ndf;
-    PiecewiseLinear2D<2> vndf;
-    PiecewiseLinear2D<0> sigma;
-    bool isotropic;
-    PiecewiseLinear2D<2> luminance;
-    MeasuredBxDFData(Allocator alloc)
-        : ndf(alloc),
-          sigma(alloc),
-          vndf(alloc),
-          luminance(alloc),
-          spectra(alloc),
-          wavelengths(alloc) {}
-
-    static MeasuredBxDFData *Create(const std::string &filename, Allocator alloc);
-
-    std::string ToString() const {
-        return StringPrintf("[ MeasuredBxDFData filename: %s ]", filename);
-    }
-
-    std::string filename;
-};
-
 STAT_MEMORY_COUNTER("Memory/Measured BRDF data", measuredBRDFBytes);
 
 MeasuredBxDFData *MeasuredBxDFData::Create(const std::string &filename, Allocator alloc) {
@@ -910,7 +884,8 @@ PBRT_CPU_GPU SampledSpectrum MeasuredBxDF::f(Vector3f wo, Vector3f wi,
 
     // Map $\wo$ and $\wm$ to the unit square $[0,\,1]^2$
     Float theta_o = SphericalTheta(wo), phi_o = math::atan2(wo.y, wo.x);
-    Float theta_m = SphericalTheta(wm), phi_m = math::atan2(wm.y, wm.x);
+    Float sinTheta_m = std::sqrt(Sqr(wm.x) + Sqr(wm.y));
+    Float theta_m = math::atan2(sinTheta_m, wm.z), phi_m = math::atan2(wm.y, wm.x);
     Point2f u_wo(theta2u(theta_o), phi2u(phi_o));
     Point2f u_wm(theta2u(theta_m), phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m));
     u_wm[1] = u_wm[1] - pstd::floor(u_wm[1]);
@@ -976,6 +951,37 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> MeasuredBxDF::Sample_f(Vector3f wo, Floa
     if (wi.z <= 0)
         return {};
 
+    // At the pole or azimuth seam, rounding wi can move the reconstructed
+    // normal to the other side of the table. Keep the sampled side when a
+    // nearby angle suffices, then use the density of the returned direction.
+    Float extent = Dot(wo, wm) * sinTheta_m;
+    if (extent * std::min(u_wm.y, 1 - u_wm.y) <= std::sqrt(1 - OneMinusEpsilon)) {
+        Float phi = u2phi(u_wm.y);
+        for (int step = 0; step < 2; ++step) {
+            Vector3f m = wo + wi;
+            if (LengthSquared(m) == 0)
+                return {};
+            m = Normalize(m);
+            Float azimuth = math::atan2(m.y, m.x);
+            Float y = phi2u(brdf->isotropic ? azimuth - phi_o : azimuth);
+            y -= pstd::floor(y);
+            if (std::abs(y - u_wm.y) <= .5f)
+                break;
+            phi = phi > 0 ? NextFloatDown(phi) : NextFloatUp(phi);
+            Vector3f next = SphericalDirection(sinTheta_m, cosTheta_m,
+                                               brdf->isotropic ? phi + phi_o : phi);
+            Vector3f candidate = Reflect(wo, next);
+            if (candidate.z <= 0)
+                break;
+            wi = candidate;
+        }
+        Float density = PDF(wo, wi, mode, sampleFlags);
+        if (!(density > 0) || !IsFinite(density))
+            return {};
+        return BSDFSample(f(wo, wi, mode), flipWi ? -wi : wi, density,
+                          BxDFFlags::GlossyReflection);
+    }
+
     // Interpolate spectral BRDF
     SampledSpectrum fr(0);
     if constexpr (NSpectrumSamples == 4) {
@@ -1016,7 +1022,8 @@ PBRT_CPU_GPU Float MeasuredBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mod
 
     /* Cartesian -> spherical coordinates */
     Float theta_o = SphericalTheta(wo), phi_o = math::atan2(wo.y, wo.x);
-    Float theta_m = SphericalTheta(wm), phi_m = math::atan2(wm.y, wm.x);
+    Float sinTheta_m = std::sqrt(Sqr(wm.x) + Sqr(wm.y));
+    Float theta_m = math::atan2(sinTheta_m, wm.z), phi_m = math::atan2(wm.y, wm.x);
 
     /* Spherical coordinates -> unit coordinate system */
     Point2f u_wm(theta2u(theta_m), phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m));
@@ -1028,7 +1035,6 @@ PBRT_CPU_GPU Float MeasuredBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mod
     Float vndfPDF = ui.pdf;
 
     Float pdf = brdf->luminance.EvaluateWithParams(sample, params2);
-    Float sinTheta_m = std::sqrt(Sqr(wm.x) + Sqr(wm.y));
     Float jacobian =
         4.f * Dot(wo, wm) * std::max<Float>(2 * Sqr(Pi) * u_wm.x * sinTheta_m, 1e-6f);
     return vndfPDF * pdf / jacobian;

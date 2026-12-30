@@ -3446,8 +3446,24 @@ fn check_knot(knots: usize, size: i32, x: f32, idx: i32, left: f32, right: f32) 
     c_check(c)
 }
 
+// A zero-density endpoint must remain strictly outside the sampled point.
+fn check_measured_axis(i: i32, n: i32, t: f32) {
+    let s = bssrdf.measured_project_axis(i, n, t, t, 1.0 as f32 - t)
+    let back = s.x * (n as f32) - (i as f32)
+    c_check(back > 0.0 as f32 && back < 1.0 as f32 && s.y == back)
+}
+
 fn test_measured_knots() {
     c_begin(mem.literal("core/measured_knots"))
+    // A 4-wide [1,k,0,0] table ends on an empty cell. The mirror
+    // case has a leading plateau in a 32-wide table. Some widths
+    // need two successive representable steps to avoid the boundary.
+    check_measured_axis(1, 3, 1.0)
+    check_measured_axis(14, 31, 0.0)
+    check_measured_axis(5, 6, 0.0)
+    check_measured_axis(4, 11, 1.0)
+    check_measured_axis(1, 3, 0.0)
+    check_measured_axis(4, 6, 1.0)
     check_knot(fixtures.near_knots(), 1, 1.0 as f32, 0, 1.0 as f32, 0.0 as f32)
     check_knot(fixtures.near_knots(), 3, -1.0 as f32, 0, 1.0 as f32, 0.0 as f32)
     check_knot(fixtures.near_knots(), 3, 1.0 as f32, 0, 0.00048804283 as f32, 0.99951196 as f32)
@@ -3456,6 +3472,14 @@ fn test_measured_knots() {
     check_knot(fixtures.near_knots(), 3, 3.0 as f32, 1, 0.0 as f32, 1.0 as f32)
     check_knot(fixtures.wide_knots(), 2, 0.0625 as f32, 0, 0.93749994 as f32, 0.06250006 as f32)
     c_end()
+}
+
+fn check_measured_angle(mat: usize, wo: rec.Vec3f, u: rec.Vec2f, wl: rec.F32x4, expected_f: f32, expected_p: f32) {
+    let s = bssrdf.measured_bsdf_sample(mat, wo, u, wl)
+    let v = bssrdf.measured_bsdf_f_and_pdf(mat, wo, s.wi, wl, 0)
+    c_check(s.f.x == v.x && s.f.y == v.y && s.f.z == v.z && s.f.w == v.w)
+    c_check(s.pdf == bssrdf.measured_bsdf_pdf(mat, wo, s.wi))
+    c_check(s.f.x == expected_f && s.pdf == expected_p)
 }
 
 // Nonuniform 2x2 RGL table, one phi, two theta knots, 362.7f and 828.125f nm.
@@ -3501,13 +3525,19 @@ fn test_measured_brdf() {
     let edge_wo = rec.Vec3f { x: ffi.sqrt_f32(1.0 as f32 - edge_z * edge_z), y: 0.0, z: edge_z }
     let edge = bssrdf.measured_bsdf_sample(mat, edge_wo, rec.Vec2f { x: 0.25, y: mem.f32_from_bits(0x3f7fffff) }, wl)
     let reval = bssrdf.measured_bsdf_f_and_pdf(mat, edge_wo, edge.wi, wl, pdf)
-    c_check(reval.x == mem.f32_from_bits(0x3e4bae1f))
-    c_check(bssrdf.measured_bsdf_pdf(mat, edge_wo, edge.wi) == mem.f32_from_bits(0x3f11ef86))
+    c_check(reval.x == edge.f.x)
+    c_check(bssrdf.measured_bsdf_pdf(mat, edge_wo, edge.wi) == edge.pdf)
     c_check(edge.wi.x == mem.f32_from_bits(0xbf582586))
     c_check(edge.wi.y == mem.f32_from_bits(0x338a7787))
     c_check(edge.wi.z == mem.f32_from_bits(0x3f092c80))
     c_check(edge.f.x == mem.f32_from_bits(0x3e4bae22))
-    c_check(edge.pdf == mem.f32_from_bits(0x3f11ef78))
+    c_check(edge.pdf == mem.f32_from_bits(0x3f11ef76))
+    // Azimuths 2*Pi*k/8192 for k=856 and 7136 straddle the seam.
+    // At the pole, cos(theta_m) rounds to one even for a nonzero tilt.
+    let end = mem.f32_from_bits(0x3f7fffff)
+    check_measured_angle(mat, rec.Vec3f { x: mem.f32_from_bits(0x3f09a29d), y: mem.f32_from_bits(0x3ed41e4c), z: edge_z }, rec.Vec2f { x: 0.25, y: 1.0 as f32 - end }, wl, mem.f32_from_bits(0x3e2087ac), mem.f32_from_bits(0x3ee76e09))
+    check_measured_angle(mat, rec.Vec3f { x: mem.f32_from_bits(0x3eefa087), y: mem.f32_from_bits(0xbefbb024), z: edge_z }, rec.Vec2f { x: 0.25, y: end }, wl, mem.f32_from_bits(0x3e5f4d4d), mem.f32_from_bits(0x3f11ef79))
+    check_measured_angle(mat, pole, rec.Vec2f { x: 0.0078125, y: 0.25 }, wl, mem.f32_from_bits(0x3da448a6), mem.f32_from_bits(0x453d85b6))
     // The 3x3 VNDF has theta slices at 0, .5, .875, 1. The first is the
     // outer product of (7,3,7), the middle two of (2,0,2), and the last is
     // zero. The uniform 2x2 luminance is 2^-128 on the first slice and 1

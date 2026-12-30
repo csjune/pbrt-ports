@@ -5778,9 +5778,40 @@ entry:
   ret void
 }
 
+declare %struct.Vec2f @pbrt_measured_project_axis(i32, i32, float, float, float)
+
+; A zero-density endpoint must remain strictly outside the sampled point.
+define internal void @check_measured_axis(i32 %i, i32 %n, float %t) nounwind {
+entry:
+  %b = fsub float 1.0, %t
+  %s = call %struct.Vec2f @pbrt_measured_project_axis(i32 %i, i32 %n, float %t, float %t, float %b)
+  %p = extractvalue %struct.Vec2f %s, 0
+  %local = extractvalue %struct.Vec2f %s, 1
+  %nf = sitofp i32 %n to float
+  %base = sitofp i32 %i to float
+  %q = fmul float %p, %nf
+  %back = fsub float %q, %base
+  %lo = fcmp ogt float %back, 0.0
+  %hi = fcmp olt float %back, 1.0
+  %same = fcmp oeq float %local, %back
+  %inside = and i1 %lo, %hi
+  %ok = and i1 %same, %inside
+  call void @c_check(i1 %ok)
+  ret void
+}
+
 define internal void @test_measured_knots() nounwind {
 entry:
   call void @c_begin(ptr @n_measured_knots)
+  ; A 4-wide [1,k,0,0] table ends on an empty cell. The mirror
+  ; case has a leading plateau in a 32-wide table. Some widths
+  ; need two successive representable steps to avoid the boundary.
+  call void @check_measured_axis(i32 1, i32 3, float 1.0)
+  call void @check_measured_axis(i32 14, i32 31, float 0.0)
+  call void @check_measured_axis(i32 5, i32 6, float 0.0)
+  call void @check_measured_axis(i32 4, i32 11, float 1.0)
+  call void @check_measured_axis(i32 1, i32 3, float 0.0)
+  call void @check_measured_axis(i32 4, i32 6, float 1.0)
   call void @check_knot(ptr @near_knots, i32 1, float 1.0, i32 0, float 1.0, float 0.0)
   call void @check_knot(ptr @near_knots, i32 3, float -1.0, i32 0, float 1.0, float 0.0)
   call void @check_knot(ptr @near_knots, i32 3, float 1.0, i32 0, float f0x39FFE000, float f0x3F7FE004)
@@ -5799,6 +5830,28 @@ declare %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr, %struct.Vec3f, %struc
 @n_measured_brdf = private unnamed_addr constant [19 x i8] c"core/measured_brdf\00"
 @measured_cell_path = private unnamed_addr constant [30 x i8] c"tests/data/measured-cell.bsdf\00"
 @measured_path = private unnamed_addr constant [25 x i8] c"tests/data/measured.bsdf\00"
+
+define internal void @check_measured_angle(ptr %mat, %struct.Vec3f %wo, %struct.Vec2f %u, float %expected_f, float %expected_p) nounwind {
+entry:
+  %s = call %struct.BSDFSample @pbrt_measured_bsdf_sample(ptr %mat, %struct.Vec3f %wo, %struct.Vec2f %u, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>)
+  %wi = extractvalue %struct.BSDFSample %s, 1
+  %f = extractvalue %struct.BSDFSample %s, 0
+  %p = extractvalue %struct.BSDFSample %s, 2
+  %v = call <4 x float> @pbrt_measured_bsdf_f_and_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> <float 409.875, float 534.125, float 627.75, float 765.0>, ptr null)
+  %q = call float @pbrt_measured_bsdf_pdf(ptr %mat, %struct.Vec3f %wo, %struct.Vec3f %wi)
+  %same = fcmp oeq <4 x float> %f, %v
+  %mask = bitcast <4 x i1> %same to i4
+  %all = icmp eq i4 %mask, -1
+  %p_equal = fcmp oeq float %p, %q
+  %f0 = extractelement <4 x float> %f, i32 0
+  %ref_f = fcmp oeq float %f0, %expected_f
+  %ref_p = fcmp oeq float %p, %expected_p
+  call void @c_check(i1 %all)
+  call void @c_check(i1 %p_equal)
+  call void @c_check(i1 %ref_f)
+  call void @c_check(i1 %ref_p)
+  ret void
+}
 
 ; Nonuniform 2x2 RGL table, one phi, two theta knots, 362.7f and 828.125f nm.
 ; Check all four lanes and both density paths against CPU v4.
@@ -5882,12 +5935,19 @@ evaluate:
   call void @c_check(i1 %edge_wz_ok)
   %edge_f0_ok = fcmp oeq float %edge_f0, f0x3E4BAE22
   call void @c_check(i1 %edge_f0_ok)
-  %edge_rf_ok = fcmp oeq float %edge_rf, f0x3E4BAE1F
+  %edge_rf_ok = fcmp oeq float %edge_rf, %edge_f0
   call void @c_check(i1 %edge_rf_ok)
-  %edge_pdf_ok = fcmp oeq float %edge_pdf, f0x3F11EF78
+  %edge_pdf_ok = fcmp oeq float %edge_pdf, f0x3F11EF76
   call void @c_check(i1 %edge_pdf_ok)
-  %edge_rp_ok = fcmp oeq float %edge_rp, f0x3F11EF86
+  %edge_rp_ok = fcmp oeq float %edge_rp, %edge_pdf
   call void @c_check(i1 %edge_rp_ok)
+  ; Azimuths 2*Pi*k/8192 for k=856 and 7136 straddle the seam.
+  ; At the pole, cos(theta_m) rounds to one even for a nonzero tilt.
+  %bottom = fsub float 1.0, f0x3F7FFFFF
+  %low_u = insertvalue %struct.Vec2f { float 0.25, float 0.0 }, float %bottom, 1
+  call void @check_measured_angle(ptr %mat, %struct.Vec3f { float f0x3F09A29D, float f0x3ED41E4C, float 0.734375 }, %struct.Vec2f %low_u, float f0x3E2087AC, float f0x3EE76E09)
+  call void @check_measured_angle(ptr %mat, %struct.Vec3f { float f0x3EEFA087, float f0xBEFBB024, float 0.734375 }, %struct.Vec2f { float 0.25, float f0x3F7FFFFF }, float f0x3E5F4D4D, float f0x3F11EF79)
+  call void @check_measured_angle(ptr %mat, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f { float f0x3C000000, float 0.25 }, float f0x3DA448A6, float f0x453D85B6)
   ; The 3x3 VNDF has theta slices at 0, .5, .875, 1. The first is the
   ; outer product of (7,3,7), the middle two of (2,0,2), and the last is
   ; zero. The uniform 2x2 luminance is 2^-128 on the first slice and 1

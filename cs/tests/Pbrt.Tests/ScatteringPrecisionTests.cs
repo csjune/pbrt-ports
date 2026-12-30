@@ -146,6 +146,41 @@ public class ScatteringPrecisionTests
         Assert.Equal(default(PLSample), tail.Invert(mid, parameters));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void PiecewiseLinearReturnedCoordinateRetainsDensity(int dimension)
+    {
+        int[] sizes = Enumerable.Repeat(1, dimension).ToArray();
+        float[][] knots = Enumerable.Repeat(new float[] { 0 }, dimension).ToArray();
+        Float[] parameters = new Float[dimension];
+
+        void Check(float[] data, int width, int height, Point2f u)
+        {
+            PiecewiseLinear2D table = new(data, width, height, sizes, knots);
+            PLSample sample = table.Sample(u, parameters);
+            Assert.True(sample.pdf > 0);
+            Assert.Equal(sample.pdf, table.Invert(sample.p, parameters).pdf);
+            Assert.Equal((float)sample.pdf, table.Evaluate(sample.p, parameters));
+        }
+
+        // A local coordinate just below one can round onto the next empty cell.
+        foreach (float b in new[] { 11f, 89f })
+        {
+            Check([1, b, 0, 0, 1, b, 0, 0], 4, 2, new Point2f(OneMinusEpsilon, .5f));
+            Check([1, 1, b, b, 0, 0, 0, 0], 2, 4, new Point2f(.5f, OneMinusEpsilon));
+        }
+
+        // A single-precision reciprocal can put the double sample below 14/31.
+        float[] cols = new float[64], rows = new float[64];
+        cols[15] = cols[16] = cols[47] = cols[48] = 1;
+        rows[30] = rows[31] = rows[32] = rows[33] = 1;
+        Check(cols, 32, 2, new Point2f(1 - OneMinusEpsilon, .5f));
+        Check(rows, 2, 32, new Point2f(.5f, 1 - OneMinusEpsilon));
+    }
+
     [Fact]
     public void PiecewiseLinearNormalizesATinyPositiveTableWithoutOverflow()
     {
@@ -173,12 +208,11 @@ public class ScatteringPrecisionTests
         Assert.Equal(weight, sample.pdf);
     }
 
-    [Fact]
-    public void MeasuredSamplingDoesNotWrapAcrossTheAzimuthSeam()
+    private static MeasuredBxDFData MeasuredAngularFixture()
     {
         // The two angular slices of the measured.bsdf fixture.
         float[][] angles = [[0], [.2f, 1.57f]];
-        MeasuredBxDFData data = new()
+        return new MeasuredBxDFData()
         {
             isotropic = true,
             ndf = new([.625f, 1, .375f, .8125f], 2, 2, normalize: false, buildCdf: false),
@@ -189,6 +223,12 @@ public class ScatteringPrecisionTests
                            .25f, .40625f, .5625f, .3125f, .46875f, .21875f, .375f, .53125f],
                           2, 2, [1, 2, 2], [angles[0], angles[1], [362.7f, 828.125f]], false, false)
         };
+    }
+
+    [Fact]
+    public void MeasuredSamplingDoesNotWrapAcrossTheAzimuthSeam()
+    {
+        MeasuredBxDFData data = MeasuredAngularFixture();
         const Float z = .734375f;
         Vector3f wo = new(FMath.Sqrt(1 - z * z), 0, z);
         Point2f u = new(.25f, OneMinusEpsilon);
@@ -199,16 +239,70 @@ public class ScatteringPrecisionTests
         var sample = bxdf.Sample_f(wo, .5f, u);
         Assert.True(sample.HasValue);
         Assert.True(sample.Value.wi.y > 0);
-        // The forward and inverse computations round independently in pbrt-v4.
 #if PBRT_FLOAT_AS_DOUBLE
-        Float forward = BitsToFloat(0x3fe23dee2c98b552UL);
-        Float inverse = BitsToFloat(0x3fe23dee28fb17f3UL);
+        Float expected = BitsToFloat(0x3fe23dee28fb17f3UL);
 #else
-        Float forward = BitsToFloat(0x3f11ef78u);
-        Float inverse = BitsToFloat(0x3f11ef86u);
+        Float expected = BitsToFloat(0x3f11ef76u);
 #endif
-        Assert.Equal(forward, sample.Value.pdf);
-        Assert.Equal(inverse, bxdf.PDF(wo, sample.Value.wi, TransportMode.Radiance));
+        Assert.Equal(expected, sample.Value.pdf);
+        CheckMeasuredSample(bxdf, wo, sample.Value);
+    }
+
+    [Theory]
+    [InlineData(856, false)]
+    [InlineData(856, true)]
+    [InlineData(7136, false)]
+    [InlineData(7136, true)]
+    public void MeasuredSamplingPreservesTheRotatedAzimuthEdge(int k, bool flip)
+    {
+        const Float z = .734375f;
+        Vector3f wo = SphericalDirection(SafeSqrt(1 - z * z), z, 2 * Pi * k / 8192);
+        if (flip)
+            wo = -wo;
+        bool upper = k == 7136;
+        Point2f u = new(.25f, upper ? OneMinusEpsilon : 1 - OneMinusEpsilon);
+        MeasuredBxDF bxdf = new(MeasuredAngularFixture(), SampledWavelengths.SampleVisible(.5f));
+        var sample = bxdf.Sample_f(wo, .5f, u);
+        Assert.True(sample.HasValue);
+        Vector3f wi = sample.Value.wi;
+        Assert.True(SameHemisphere(wo, wi));
+        // The two sides of the seam have distinct densities in this table.
+        Assert.Equal(upper, sample.Value.pdf > .5f);
+        CheckMeasuredSample(bxdf, wo, sample.Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MeasuredSamplingRetainsThePolarAngleWhenZRoundsToOne(bool flip)
+    {
+        Vector3f wo = new(0, 0, 1);
+        if (flip)
+            wo = -wo;
+#if PBRT_FLOAT_AS_DOUBLE
+        const Float x = 1f / 32768;
+        Float expected = BitsToFloat(0x4101f1875b54f8b8UL);
+#else
+        const Float x = 1f / 128;
+        Float expected = BitsToFloat(0x453d85b6u);
+#endif
+        MeasuredBxDF bxdf = new(MeasuredAngularFixture(), SampledWavelengths.SampleVisible(.5f));
+        var sample = bxdf.Sample_f(wo, .5f, new Point2f(x, .25f));
+        Assert.True(sample.HasValue);
+        Vector3f wm = Normalize(wo + sample.Value.wi);
+        Assert.Equal(1, FMath.Abs(wm.z));
+        Assert.True(Sqr(wm.x) + Sqr(wm.y) > 0);
+        Assert.Equal(expected, sample.Value.pdf);
+        CheckMeasuredSample(bxdf, wo, sample.Value);
+    }
+
+    private static void CheckMeasuredSample(MeasuredBxDF bxdf, Vector3f wo, BSDFSample sample)
+    {
+        const TransportMode mode = TransportMode.Radiance;
+        Assert.Equal(sample.pdf, bxdf.PDF(wo, sample.wi, mode));
+        Assert.Equal(sample.f, bxdf.f(wo, sample.wi, mode));
+        Assert.Equal(sample.f, bxdf.f_and_pdf(wo, sample.wi, mode, out Float pdf));
+        Assert.Equal(sample.pdf, pdf);
     }
 
     [Theory]

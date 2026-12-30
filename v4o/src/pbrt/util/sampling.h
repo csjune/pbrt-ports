@@ -1728,7 +1728,6 @@ class PiecewiseLinear2D {
                       pstd::array<const float *, Dimension> param_values = {},
                       bool normalize = true, bool build_cdf = true)
         : m_size(xSize, ySize),
-          m_patch_size(1.f / (xSize - 1), 1.f / (ySize - 1)),
           m_inv_patch_size(m_size - Vector2i(1, 1)),
           m_param_values(alloc),
           m_data(alloc),
@@ -2073,15 +2072,7 @@ class PiecewiseLinear2D {
 
         if (!(r0 + r1 > 0))
             return {Point2f(0, 0), 0};
-        // The tolerance can round to zero for equal subnormal densities.
-        bool is_const = r0 == r1 || std::abs(r0 - r1) < 1e-4f * (r0 + r1);
-        sample.y = is_const ? (2.f * sample.y)
-                            : (r0 - SafeSqrt(r0 * r0 - 2.f * sample.y * (r0 - r1)));
-        sample.y /= is_const ? (r0 + r1) : (r0 - r1);
-        // Roundoff in the inverse can cross a knot. Keep interior knots
-        // exact, but never interpolate at an empty row or wrap the azimuth.
-        Float yMax = (row + 2 == m_size.y || r1 == 0) ? OneMinusEpsilon : Float(1);
-        sample.y = Clamp(sample.y, Float(0), yMax);
+        Float y = SampleCell(r0, r1, row, m_inv_patch_size.y, &sample.y);
 
         /* Sample the column next */
         sample.x *= (1.f - sample.y) * r0 + sample.y * r1;
@@ -2116,18 +2107,9 @@ class PiecewiseLinear2D {
 
         if (!(c0 + c1 > 0))
             return {Point2f(0, 0), 0};
-        is_const = c0 == c1 || std::abs(c0 - c1) < 1e-4f * (c0 + c1);
-        sample.x = is_const ? (2.f * sample.x)
-                            : (c0 - SafeSqrt(c0 * c0 - 2.f * sample.x * (c0 - c1)));
-        sample.x /= is_const ? (c0 + c1) : (c0 - c1);
-        Float xMax = (col + 2 == m_size.x || c1 == 0) ? OneMinusEpsilon : Float(1);
-        sample.x = Clamp(sample.x, Float(0), xMax);
-
-        // The patch size itself is rounded to float, even in a double build.
-        return {
-            Point2f(std::min((col + sample.x) * m_patch_size.x, OneMinusEpsilon),
-                    std::min((row + sample.y) * m_patch_size.y, OneMinusEpsilon)),
-            ((1.f - sample.x) * c0 + sample.x * c1) * HProd(m_inv_patch_size)};
+        Float x = SampleCell(c0, c1, col, m_inv_patch_size.x, &sample.x);
+        Float pdf = FMA(1 - sample.x, c0, sample.x * c1);
+        return {Point2f(x, y), pdf * HProd(m_inv_patch_size)};
     }
 
     PBRT_CPU_GPU PLSample InvertImpl(Point2f sample, uint32_t slice_offset,
@@ -2262,11 +2244,37 @@ class PiecewiseLinear2D {
     }
 #endif
 
+    // Invert a linear density on a nonempty patch. Return the coordinate in
+    // the unit square and its local value as recovered by Invert and Evaluate.
+    PBRT_CPU_GPU static Float SampleCell(Float a, Float b, Float i, Float n, Float *u) {
+        bool flat = a == b || std::abs(a - b) < 1e-4f * (a + b);
+        Float twice = 2 * (*u);
+        Float t = flat ? twice / (a + b)
+                       : (a - SafeSqrt(a * a - twice * (a - b))) / (a - b);
+        t = Clamp(t, a == 0 ? 1 - OneMinusEpsilon : Float(0),
+                  i + 1 == n || b == 0 ? OneMinusEpsilon : Float(1));
+
+        // Addition or division can round an interior point onto an empty
+        // knot. One step can still round back to that knot on multiplication.
+        Float p = (i + t) / n;
+        for (int step = 0; step < 2; ++step) {
+            Float q = p * n;
+            if (q > i + 1 || (q == i + 1 && t < 1))
+                p = NextFloatDown(p);
+            else if (q < i || (q == i && t > 0))
+                p = NextFloatUp(p);
+            else
+                break;
+        }
+        *u = p * n - i;
+        return p;
+    }
+
     /// Resolution of the discretized density function
     Vector2i m_size;
 
-    /// Size of a bilinear patch in the unit square
-    Vector2f m_patch_size, m_inv_patch_size;
+    /// Number of bilinear patches along each axis
+    Vector2f m_inv_patch_size;
 
     /// Resolution of each parameter (optional)
     uint32_t m_param_size[ArraySize];

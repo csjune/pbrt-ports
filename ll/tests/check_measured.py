@@ -9,7 +9,7 @@ import tempfile
 # binary32 even with PBRT_FLOAT_AS_DOUBLE. Both axes use nontrivial patches.
 EXPECTED = {
     'float': (0x3EC8C34F, 0x3F1BAC94, 0x3F955DB0, 0x3F908FCC, 0x3F69EB86),
-    'double': (0x3FD91869F263CDA3, 0x3FE37592658B3464, 0x3FF2ABB606797C48,
+    'double': (0x3FD91869E5D798B4, 0x3FE37592658B3464, 0x3FF2ABB606797C48,
                0x3FF211F980000000, 0x3FED3D70A0000000),
 }
 
@@ -37,6 +37,10 @@ STORES
 DRIVER = r'''
 #include <stdint.h>
 #include <math.h>
+float lml_next_float_up(float x) { return nextafterf(x, INFINITY); }
+float lml_next_float_down(float x) { return nextafterf(x, -INFINITY); }
+double lml_next_double_up(double x) { return nextafter(x, INFINITY); }
+double lml_next_double_down(double x) { return nextafter(x, -INFINITY); }
 float lml_safe_sqrtf(float x) { return sqrtf(fmaxf(0,x)); }
 double lml_safe_sqrt_f64(double x) { return sqrt(fmax(0,x)); }
 #include <stdio.h>

@@ -304,7 +304,6 @@ typedef struct PLSample {
 typedef struct PiecewiseLinear2D {
     i32   dim;
     i32   size_x, size_y;
-    Vec2f patch_size;
     Vec2f inv_patch_size;
     u32   param_size[3];
     u32   param_strides[3];

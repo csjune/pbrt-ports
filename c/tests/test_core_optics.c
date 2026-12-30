@@ -1414,6 +1414,23 @@ static void test_pl2d_edges(void) {
         if (cases[i].nx == 3) EXPECT_TRUE(s.p.x < .5f);
         pbrt_pl2d_destroy(&grid);
     }
+    for (int n = 0; n < 2; ++n) {
+        Float b = n ? 89 : 11;
+        Float data[8] = {1, b, 0, 0, 1, b, 0, 0};
+        pbrt_pl2d_init(&grid, data, 4, 2, 0, nullptr, nullptr, true, true);
+        PLSample s = pbrt_pl2d_sample(&grid, vec2(top, .5f), nullptr);
+        EXPECT_TRUE(s.pdf > 0 && pbrt_pl2d_invert(&grid, s.p, nullptr).pdf == s.pdf);
+        EXPECT_TRUE(pbrt_pl2d_eval(&grid, s.p, nullptr) == (f32)s.pdf);
+        pbrt_pl2d_destroy(&grid);
+    }
+    Float thin[64] = {};
+    thin[30] = thin[31] = thin[32] = thin[33] = 1;
+    pbrt_pl2d_init(&grid, thin, 2, 32, 0, nullptr, nullptr, true, true);
+    PLSample lower = pbrt_pl2d_sample(&grid, vec2(.5f, 1 - top), nullptr);
+    EXPECT_TRUE(lower.pdf > 0 && pbrt_pl2d_invert(&grid, lower.p, nullptr).pdf == lower.pdf);
+    EXPECT_TRUE(pbrt_pl2d_eval(&grid, lower.p, nullptr) == (f32)lower.pdf);
+    pbrt_pl2d_destroy(&grid);
+
     // A rounded patch width can push even a uniform sample outside the table.
     Float ones[26];
     for (i32 i = 0; i < 26; ++i) ones[i] = 1;
@@ -1443,7 +1460,7 @@ static void test_pl2d_edges(void) {
 }
 
 static void test_pl2d_specializations(void) {
-    // CPU PiecewiseLinear2D<2>: patch widths and stored CDFs are float.
+    // CPU PiecewiseLinear2D<2>: preserve Float coordinates over stored float CDFs.
     {
         Float data[24], phi[] = {0}, theta[] = {0, 1}, params[] = {0, 0.375};
         for (int i = 0; i < 24; ++i) data[i] = (float)(i % 7 + 1) * 0.17f;
@@ -1455,7 +1472,7 @@ static void test_pl2d_specializations(void) {
         PLSample v = pbrt_pl2d_sample(&grid, u, params);
         Float eval = pbrt_pl2d_eval(&grid, u, params);
 #ifdef PBRT_FLOAT_AS_DOUBLE
-        EXPECT_TRUE(v.p.x == 0x1.91869f263cda3p-2);
+        EXPECT_TRUE(v.p.x == 0x1.91869e5d798b4p-2);
         EXPECT_TRUE(v.p.y == 0x1.37592658b3464p-1);
         EXPECT_TRUE(v.pdf == 0x1.2abb606797c48p+0);
         EXPECT_TRUE(eval == 0x1.211f980000000p+0);
@@ -1619,9 +1636,9 @@ static void test_measured_brdf_rgl(void) {
     const Float expected_pdf = 0x1.e2f5dd1aa07efp-5;
     const Vec3f expected_wi = { -0x1.05d80f53d5bdp-3, -0x1.575b05497b2cap-3, 0x1.f47d847fca7c8p-1 };
     const Float4 expected_sample = { 0x1.a45bea5d017a4p-4, 0x1.b392661bc36b3p-4, 0x1.bf08f978700b7p-4, 0x1.cfd6edc6fcc4bp-4 };
-    const Float expected_sample_pdf = 0x1.61bfa9489d8bap-3;
+    const Float expected_sample_pdf = 0x1.61bfa9489d8b8p-3;
     const Float expected_pole_pdf = 0x1.45855605e1ddep+17;
-    const Float expected_seam_pdf = 0x1.23dee2c98b552p-1;
+    const Float expected_seam_pdf = 0x1.23dee28fb17f3p-1;
     const Float expected_seam_eval = 0x1.23dee28fb17f3p-1;
 #else
     const Float4 expected_f = { 0x1.1812fp-3, 0x1.23c0dap-3, 0x1.2c8dcep-3, 0x1.39748ap-3 };
@@ -1630,8 +1647,8 @@ static void test_measured_brdf_rgl(void) {
     const Float4 expected_sample = { 0x1.a45beep-4, 0x1.b3926cp-4, 0x1.bf08fep-4, 0x1.cfd6f2p-4 };
     const Float expected_sample_pdf = 0x1.61bfaep-3;
     const Float expected_pole_pdf = 0x1.458556p+17;
-    const Float expected_seam_pdf = 0x1.23defp-1;
-    const Float expected_seam_eval = 0x1.23df0cp-1;
+    const Float expected_seam_pdf = 0x1.23deecp-1;
+    const Float expected_seam_eval = 0x1.23deecp-1;
 #endif
     for (i32 i = 0; i < 4; ++i) {
         EXPECT_TRUE(f[i] == expected_f[i] && direct[i] == expected_f[i]);
@@ -1660,6 +1677,21 @@ static void test_measured_brdf_rgl(void) {
         EXPECT_TRUE(s.valid && s.pdf == expected_seam_pdf && s.wi.y > 0);
         Float density = pbrt_bxdf_pdf(&mb, seam, s.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
         EXPECT_TRUE(density == expected_seam_eval);
+    }
+    // Rotating the frame must not make the sampled density jump across the seam.
+    for (int i = 0; i < 3; ++i) {
+        Float phi = 2 * PBRT_PI * (i ? 7136 : 856) / 8192;
+        Vec3f w = i == 2 ? pole : pbrt_spherical_direction(seam.x, z, phi);
+        Vec2f edge = i == 2 ? vec2(sizeof(Float) == 4 ? 1.f / 128 : 1.f / 32768, .25f)
+                            : vec2(.25f, i ? PBRT_ONE_MINUS_EPS : 1 - PBRT_ONE_MINUS_EPS);
+        for (int sign = 0; sign < 2; ++sign) {
+            BSDFSample s = pbrt_bxdf_sample_f(&mb, w, .5f, edge, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+            EXPECT_TRUE(s.valid && s.pdf > 0 && cf_isfinite(s.pdf));
+            EXPECT_TRUE(s.pdf == pbrt_bxdf_pdf(&mb, w, s.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL));
+            SampledSpectrum value = pbrt_bxdf_f(&mb, w, s.wi, PBRT_TRANSPORT_RADIANCE);
+            for (int j = 0; j < 4; ++j) EXPECT_TRUE(value[j] == s.f[j]);
+            w = v3_neg(w);
+        }
     }
     PiecewiseLinear2D *tables[] = {&mdata->luminance, &mdata->vndf};
     Float zeros[8] = {};

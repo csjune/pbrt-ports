@@ -7,6 +7,8 @@
 
 #include <pbrt/pbrt.h>
 
+#include <pbrt/bxdfs.h>
+#include <pbrt/measured.h>
 #include <pbrt/util/float.h>
 #include <pbrt/util/image.h>
 #include <pbrt/util/lowdiscrepancy.h>
@@ -109,6 +111,71 @@ TEST(PiecewiseLinear2D, UpperTailStaysInSupportedCells) {
         v = 1;
     check(uniform, 13, 2);
     check(uniform, 2, 13);
+}
+
+TEST(PiecewiseLinear2D, ReturnedCoordinateRetainsDensity) {
+    // Converting a local coordinate to the unit square and back can put
+    // it exactly on a zero-density knot, even in a double build.
+    auto check = [](const float *data, int nx, int ny, Point2f u) {
+        PiecewiseLinear2D<0> table({}, data, nx, ny);
+        auto s = table.Sample(u);
+        auto back = table.Invert(s.p);
+        EXPECT_GT(s.pdf, 0);
+        EXPECT_EQ(back.pdf, s.pdf);
+        EXPECT_EQ(table.Evaluate(s.p), float(s.pdf));
+    };
+    for (float b : {11.f, 89.f}) {
+        const float cols[] = {1, b, 0, 0, 1, b, 0, 0};
+        const float rows[] = {1, 1, b, b, 0, 0, 0, 0};
+        check(cols, 4, 2, {OneMinusEpsilon, .5f});
+        check(rows, 2, 4, {.5f, OneMinusEpsilon});
+    }
+
+    // A binary32 reciprocal of 31 moves this FP64 sample below 14/31.
+    float cols[64] = {}, rows[64] = {};
+    cols[15] = cols[16] = cols[47] = cols[48] = 1;
+    rows[30] = rows[31] = rows[32] = rows[33] = 1;
+    check(cols, 32, 2, {1 - OneMinusEpsilon, .5f});
+    check(rows, 2, 32, {.5f, 1 - OneMinusEpsilon});
+}
+
+TEST(PiecewiseLinear2D, MeasuredDirectionsAtPoleAndSeam) {
+    // The rows of the angular tables deliberately differ on opposite sides
+    // of the azimuth seam. Test the direction a caller actually receives.
+    const float phi[] = {0}, theta[] = {.2f, 1.57f}, wavelengths[] = {362.7f, 828.125f};
+    const float ndf[] = {.625f, 1, .375f, .8125f}, sigma[] = {.5f, .3125f, .625f, .8125f};
+    const float lum[] = {1, 1, 2, 2, 2, 1, 3, 1}, vndf[] = {1, 2, 1, 2, 2, 3, 1, 2};
+    float spectra[16];
+    for (int i = 0; i < 16; ++i)
+        spectra[i] = float(7 + i * 5 % 13) / 32;
+    MeasuredBxDFData data{Allocator()};
+    data.isotropic = true;
+    data.ndf = PiecewiseLinear2D<0>({}, ndf, 2, 2, {}, {}, false, false);
+    data.sigma = PiecewiseLinear2D<0>({}, sigma, 2, 2, {}, {}, false, false);
+    data.luminance = PiecewiseLinear2D<2>({}, lum, 2, 2, {{1, 2}}, {{phi, theta}});
+    data.vndf = PiecewiseLinear2D<2>({}, vndf, 2, 2, {{1, 2}}, {{phi, theta}});
+    data.spectra = PiecewiseLinear2D<3, Float>(
+        {}, spectra, 2, 2, {{1, 2, 2}}, {{phi, theta, wavelengths}}, false, false);
+    MeasuredBxDF bxdf(&data, SampledWavelengths::SampleVisible(.5f));
+    auto check = [&](Vector3f wo, Point2f u) {
+        for (Vector3f w : {wo, -wo}) {
+            auto mode = TransportMode::Radiance;
+            auto flags = BxDFReflTransFlags::Reflection;
+            auto s = bxdf.Sample_f(w, .5f, u, mode, flags);
+            ASSERT_TRUE(bool(s));
+            EXPECT_TRUE(s->pdf > 0 && std::isfinite(s->pdf));
+            EXPECT_EQ(s->pdf, bxdf.PDF(w, s->wi, mode, flags));
+            auto value = bxdf.f(w, s->wi, mode);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_EQ(s->f[i], value[i]);
+        }
+    };
+    Float z = .734375f;
+    for (int k : {856, 7136}) {
+        Vector3f wo = SphericalDirection(SafeSqrt(1 - z * z), z, 2 * Pi * k / 8192);
+        check(wo, {.25f, k == 856 ? 1 - OneMinusEpsilon : OneMinusEpsilon});
+    }
+    check({0, 0, 1}, {sizeof(Float) == 4 ? 1.f / 128 : 1.f / 32768, .25f});
 }
 
 TEST(PiecewiseLinear2D, MeasuredAzimuthDoesNotWrapAtUpperBound) {

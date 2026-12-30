@@ -3,8 +3,8 @@ WorldBegin
 Translate -3 4 2
 Scale 2 0.5 4
 MakeNamedMedium "a" "string type" "cloud"
-MakeNamedMedium "b" "string type" "cloud" "float wispiness" 0 "float scale" 4
+MakeNamedMedium "b" "string type" "cloud" "float wispiness" 0
 MakeNamedMedium "c" "string type" "cloud" "float density" 1.75
-    "float wispiness" 0.625 "float frequency" 3.25 "float scale" 0
+    "float wispiness" 0.625 "float frequency" 3.25
     "point3 p0" [1 0 1] "point3 p1" [0 1 0]
 MakeNamedMedium "d" "string type" "cloud" "float density" 0

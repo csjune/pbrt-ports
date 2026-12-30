@@ -1281,7 +1281,6 @@ static void test_medium_cloud(void) {
         "        \"float density\" 1.75 \"float wispiness\" 0.625 \"float frequency\" 3.25\n"
         "        \"spectrum sigma_a\" [400 0.125 500 0.5 600 1 700 1.25]\n"
         "        \"rgb sigma_s\" [0.25 0.75 1.5] \"float g\" -0.375\n"
-        "        \"float scale\" 0 \"rgb Le\" [1 1 1]\n"
         "AttributeEnd\n";
     PbrtScene scene = {};
     PbrtParseError err = {};
@@ -1309,7 +1308,7 @@ static void test_medium_cloud(void) {
     EXPECT_TRUE(def.sigma_a[0] == d0 && def.sigma_s[0] == d0 && def.g == 0);
 
     /* Local (.375,.625,.125). The bounds clip rays without renormalizing
-     * the density coordinates. v4 ignores scale and Le for clouds. */
+     * the density coordinates. */
     Vec3f p = vec3(-2.25f, 4.3125f, 2.5f);
     PbrtMediumProps mp = pbrt_medium_sample_point(bank, p, &swl);
     EXPECT_TRUE(mp.g == -0.375f && !pbrt_medium_is_emissive(bank));

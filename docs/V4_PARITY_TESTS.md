@@ -128,7 +128,7 @@ and the conversion of float RGB pixels to sRGB for PFM output.
 
 The `cloud/*` cases use transformed procedural clouds with default, smooth and
 spectral coefficients. Simple volume, volume, wavefront, BDPT and MLT paths
-must agree with an ordered box without the unused scale parameter. Removing
+must agree for both orderings of the opposite corners. Removing
 the medium from the camera must change the image.
 
 The `spectrum/*` cases compare thirteen wavelength/value pairs supplied inline

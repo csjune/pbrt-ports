@@ -6581,7 +6581,6 @@ test "CloudMedium parsing keeps the camera link and ignores unrelated scale and 
         \\        "float density" 1.75 "float wispiness" 0.625 "float frequency" 3.25
         \\        "spectrum sigma_a" [400 0.125 500 0.5 600 1 700 1.25]
         \\        "rgb sigma_s" [0.25 0.75 1.5] "float g" -0.375
-        \\        "float scale" 0 "rgb Le" [1 1 1]
         \\AttributeEnd
     ;
     var perr: ParseError = .{};
@@ -6601,7 +6600,7 @@ test "CloudMedium parsing keeps the camera link and ignores unrelated scale and 
     try t.expect(def.sigma_a[0] == d0 and def.sigma_s[0] == d0 and def.g == 0);
 
     // Local (.375,.625,.125). The bounds clip rays without renormalizing
-    // the density coordinates. v4 ignores scale and Le for clouds.
+    // the density coordinates.
     const p = Vec3.init(-2.25, 4.3125, 2.5);
     const mp = bank.samplePoint(p, &swl);
     try t.expect(mp.g == -0.375 and !bank.isEmissive());

@@ -2769,7 +2769,7 @@ done:
 @s_cloud = private unnamed_addr constant [22 x i8] c"tests/data/cloud.pbrt\00", align 1
 
 ; In medium space this is (.375, .625, .125). v4 sampled with unit absorption
-; and scattering. The majorant is independent of density and of the scale key.
+; and scattering. The majorant is independent of the point density.
 define internal void @p6_check_cloud(ptr %med, float %expected) nounwind {
 entry:
   %iter = alloca %struct.MajorantIter, align 32

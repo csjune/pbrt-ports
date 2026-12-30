@@ -126,7 +126,7 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual('"spectrum sigma_a"' in c.text, kind == 'spectral')
                     self.assertEqual('"float wispiness" 0 ' in c.text, kind == 'smooth')
                     self.assertEqual(c.control.replace('"point3 p0" [0 0 0] "point3 p1" [1 1 1]',
-                                                       '"point3 p0" [1 0 1] "point3 p1" [0 1 0] "float scale" 0'),
+                                                       '"point3 p0" [1 0 1] "point3 p1" [0 1 0]'),
                                      c.text)
                     self.assertEqual(c.text.replace('MediumInterface "fog" "fog"',
                                                     'MediumInterface "" ""'), c.contrast)

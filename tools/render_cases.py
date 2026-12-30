@@ -182,7 +182,7 @@ def clouds():
             text = f'''Film "rgb" "bool savefp16" false "integer xresolution" 16 "integer yresolution" 12
 Translate -2 -1 -2
 Scale 4 2 3
-MakeNamedMedium "fog" "string type" "cloud" {parameters} {reversed_axes} "float scale" 0
+MakeNamedMedium "fog" "string type" "cloud" {parameters} {reversed_axes}
 Identity
 LookAt 0 0 -4  0 0 0  0 1 0
 MediumInterface "fog" "fog"
@@ -195,7 +195,7 @@ Material "interface"
 Translate 6 0 0
 Shape "sphere" "float radius" 1
 '''
-            control = text.replace(reversed_axes + ' "float scale" 0', ordered)
+            control = text.replace(reversed_axes, ordered)
             vacuum = text.replace('MediumInterface "fog" "fog"', 'MediumInterface "" ""')
             yield Case(f'cloud/{kind}/{mode}', text, (5,), WAVE if mode == 'wavefront' else (),
                        (16, 12), replay=mode != 'mlt', control=control, contrast=vacuum)

@@ -161,6 +161,38 @@ typedef struct PbrtRGBPixel {
     _Atomic u64 splat_rgb[3];
 } PbrtRGBPixel;
 
+/* Disjoint tiles can load and store the pixel once per batch. Resume from
+ * the saved sums so signed filter weights are applied in sample order. */
+typedef struct PbrtFilmTilePixel {
+    f64 rgb_sum[3];
+    f64 weight_sum;
+} PbrtFilmTilePixel;
+
+PBRT_INLINE PbrtFilmTilePixel pbrt_tile_pixel_load(const PbrtRGBPixel *src) {
+    PbrtFilmTilePixel pixel;
+    for (i32 i = 0; i < 3; ++i)
+        pixel.rgb_sum[i] = u64_to_f64(atomic_load_explicit(&src->rgb_sum[i], memory_order_relaxed));
+    pixel.weight_sum = u64_to_f64(atomic_load_explicit(&src->weight_sum, memory_order_relaxed));
+    return pixel;
+}
+
+PBRT_INLINE void pbrt_tile_pixel_add(PbrtFilmTilePixel *pixel, Vec3f rgb, Float weight, Float max_c) {
+    if (!cf_isfinite(rgb.x) || !cf_isfinite(rgb.y) || !cf_isfinite(rgb.z)) return;
+    Float m = cf_max(rgb.x, cf_max(rgb.y, rgb.z));
+    if (m > max_c && m > 0) rgb = v3_scale(rgb, max_c / m);
+    pixel->rgb_sum[0] += weight * rgb.x;
+    pixel->rgb_sum[1] += weight * rgb.y;
+    pixel->rgb_sum[2] += weight * rgb.z;
+    pixel->weight_sum += weight;
+}
+
+PBRT_INLINE void pbrt_tile_pixel_store_exclusive(PbrtRGBPixel *dst, const PbrtFilmTilePixel *pixel) {
+    // Mitchell and sinc weights can cancel while their RGB contribution remains.
+    for (i32 i = 0; i < 3; ++i)
+        atomic_store_explicit(&dst->rgb_sum[i], f64_to_u64(pixel->rgb_sum[i]), memory_order_relaxed);
+    atomic_store_explicit(&dst->weight_sum, f64_to_u64(pixel->weight_sum), memory_order_relaxed);
+}
+
 typedef struct PbrtVarianceEst {
     i64 count;
     Float mean;

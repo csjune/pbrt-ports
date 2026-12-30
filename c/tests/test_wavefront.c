@@ -696,6 +696,25 @@ static void test_wavefront_medium_weights(void) {
     for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
 }
 
+static void test_signed_filter_batch(void) {
+    PbrtRGBPixel dst = {};
+    PbrtFilmTilePixel pixel = pbrt_tile_pixel_load(&dst);
+    pbrt_tile_pixel_add(&pixel, vec3(2, 1, 4), 1, PBRT_INF);
+    pbrt_tile_pixel_add(&pixel, vec3(1, 2, 1), -1, PBRT_INF);
+    pbrt_tile_pixel_store_exclusive(&dst, &pixel);
+    pixel = pbrt_tile_pixel_load(&dst);
+    EXPECT_TRUE(pixel.weight_sum == 0 && pixel.rgb_sum[0] == 1);
+    EXPECT_TRUE(pixel.rgb_sum[1] == -1 && pixel.rgb_sum[2] == 3);
+
+    // Grouping this pair separately would preserve the first red sample.
+    Vec3f bright = vec3(0x1p54f, 0, 0);
+    pbrt_tile_pixel_add(&pixel, bright, 1, PBRT_INF);
+    pbrt_tile_pixel_add(&pixel, bright, -1, PBRT_INF);
+    pbrt_tile_pixel_store_exclusive(&dst, &pixel);
+    pixel = pbrt_tile_pixel_load(&dst);
+    EXPECT_TRUE(pixel.rgb_sum[0] == 0 && pixel.rgb_sum[1] == -1 && pixel.rgb_sum[2] == 3);
+}
+
 static void test_wavefront_camera_footprint(void) {
     const char src[] =
         "Film \"rgb\" \"integer xresolution\" 24 \"integer yresolution\" 16\n"
@@ -1093,6 +1112,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-D C23 CPU Tiled Wavefront Integrator Test Suite (%d threads) ===\n",
              sys_parallel_nthreads());
 
+    if (!filter || c_streq(filter, "signed_batch"))
+        TEST_RUN(signed_filter_batch);
     if (!filter || c_streq(filter, "camera_sample")) {
         TEST_RUN(wavefront_camera_footprint);
         TEST_RUN(wavefront_camera_sample);

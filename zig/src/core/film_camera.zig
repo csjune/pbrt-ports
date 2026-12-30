@@ -1254,6 +1254,27 @@ pub const SpectralPixel = struct {
 pub const FilmTilePixel = struct {
     rgb_sum: [3]f64 = .{ 0.0, 0.0, 0.0 },
     weight_sum: f64 = 0.0,
+
+    pub fn load(src: *const RGBPixel) FilmTilePixel {
+        var pixel: FilmTilePixel = .{};
+        inline for (0..3) |i| pixel.rgb_sum[i] = types.u64ToF64(src.rgb_sum[i].load(.monotonic));
+        pixel.weight_sum = types.u64ToF64(src.weight_sum.load(.monotonic));
+        return pixel;
+    }
+
+    pub fn add(self: *FilmTilePixel, rgb: Vec3, weight: Float) void {
+        self.rgb_sum[0] += weight * rgb.x;
+        self.rgb_sum[1] += weight * rgb.y;
+        self.rgb_sum[2] += weight * rgb.z;
+        self.weight_sum += weight;
+    }
+
+    /// Disjoint tiles have exclusive ownership. Mitchell and sinc weights
+    /// can cancel while their RGB contribution remains.
+    pub fn storeExclusive(self: FilmTilePixel, dst: *RGBPixel) void {
+        inline for (0..3) |i| dst.rgb_sum[i].store(types.f64ToU64(self.rgb_sum[i]), .monotonic);
+        dst.weight_sum.store(types.f64ToU64(self.weight_sum), .monotonic);
+    }
 };
 
 pub const FilmTile = struct {
@@ -1295,10 +1316,7 @@ pub const FilmTile = struct {
         if (!m.cfIsfinite(sensor_rgb.x) or !m.cfIsfinite(sensor_rgb.y) or !m.cfIsfinite(sensor_rgb.z)) return;
         const idx: usize = @as(usize, @intCast(p_film.y - self.bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
             @as(usize, @intCast(p_film.x - self.bounds.pmin.x));
-        self.pixels[idx].rgb_sum[0] += @as(f64, @floatCast(weight * sensor_rgb.x));
-        self.pixels[idx].rgb_sum[1] += @as(f64, @floatCast(weight * sensor_rgb.y));
-        self.pixels[idx].rgb_sum[2] += @as(f64, @floatCast(weight * sensor_rgb.z));
-        self.pixels[idx].weight_sum += @as(f64, @floatCast(weight));
+        self.pixels[idx].add(sensor_rgb, weight);
     }
 };
 

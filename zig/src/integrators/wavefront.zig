@@ -2551,10 +2551,9 @@ fn processTileBatch(
         var idx: usize = 0;
         while (idx < batch_n) {
             const p = st.pixels.p_pixel[idx];
-            var sum_r: f64 = 0.0;
-            var sum_g: f64 = 0.0;
-            var sum_b: f64 = 0.0;
-            var sum_w: f64 = 0.0;
+            const p_off: usize = @as(usize, @intCast(p.y - fy0)) * fw + @as(usize, @intCast(p.x - fx0));
+            const dst = &pixels[p_off];
+            var pixel = fc.FilmTilePixel.load(dst);
             while (true) {
                 const Lw = st.pixels.L[idx] * spec.specSplat(st.pixels.cam_weight[idx]);
                 var rgb = film.sensor.toSensorRgb(Lw, &st.pixels.swl[idx]);
@@ -2563,11 +2562,7 @@ fn processTileBatch(
                     if (mc > max_c and mc > 0.0) {
                         rgb = rgb.scale(max_c / mc);
                     }
-                    const wt = st.pixels.filter_weight[idx];
-                    sum_r += @as(f64, @floatCast(wt * rgb.x));
-                    sum_g += @as(f64, @floatCast(wt * rgb.y));
-                    sum_b += @as(f64, @floatCast(wt * rgb.z));
-                    sum_w += @as(f64, @floatCast(wt));
+                    pixel.add(rgb, st.pixels.filter_weight[idx]);
                 }
                 idx += 1;
                 if (idx >= batch_n or
@@ -2578,18 +2573,7 @@ fn processTileBatch(
                 }
             }
 
-            if (sum_w != 0.0) {
-                const p_off: usize = @as(usize, @intCast(p.y - fy0)) * fw + @as(usize, @intCast(p.x - fx0));
-                const dst = &pixels[p_off];
-                const r = types.u64ToF64(dst.rgb_sum[0].load(.monotonic)) + sum_r;
-                const g = types.u64ToF64(dst.rgb_sum[1].load(.monotonic)) + sum_g;
-                const b = types.u64ToF64(dst.rgb_sum[2].load(.monotonic)) + sum_b;
-                const wt = types.u64ToF64(dst.weight_sum.load(.monotonic)) + sum_w;
-                dst.rgb_sum[0].store(types.f64ToU64(r), .monotonic);
-                dst.rgb_sum[1].store(types.f64ToU64(g), .monotonic);
-                dst.rgb_sum[2].store(types.f64ToU64(b), .monotonic);
-                dst.weight_sum.store(types.f64ToU64(wt), .monotonic);
-            }
+            pixel.storeExclusive(dst);
         }
     } else if (ctx.init_vis_surf) {
         for (0..batch_n) |idx| {
@@ -2909,6 +2893,25 @@ test "wavefront boundary parameters and normalized medium weights" {
     const weight = media.mediumWeight(tiny, spec.specSplat(1), types.float_min);
     const beta = tiny * weight;
     for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
+}
+
+test "wavefront signed filter batches retain RGB and add in sample order" {
+    const t = std.testing;
+    var dst: fc.RGBPixel = .{};
+    var pixel = fc.FilmTilePixel.load(&dst);
+    pixel.add(Vec3.init(2, 1, 4), 1);
+    pixel.add(Vec3.init(1, 2, 1), -1);
+    pixel.storeExclusive(&dst);
+    pixel = fc.FilmTilePixel.load(&dst);
+    try t.expectEqual(@as(f64, 0), pixel.weight_sum);
+    try t.expectEqual([3]f64{ 1, -1, 3 }, pixel.rgb_sum);
+
+    // Grouping this pair separately would preserve the first red sample.
+    const bright = Vec3.init(0x1p54, 0, 0);
+    pixel.add(bright, 1);
+    pixel.add(bright, -1);
+    pixel.storeExclusive(&dst);
+    try t.expectEqual([3]f64{ 0, -1, 3 }, fc.FilmTilePixel.load(&dst).rgb_sum);
 }
 
 test "wavefront camera footprint uses the minimum differentials scaled by sample count" {

@@ -1921,42 +1921,18 @@ static void wf_process_tile_batch(const WfRenderCtx *ctx, PbrtTileWavefrontState
 
         for (i32 i = 0; i < batch_count; ) {
             Point2i p = st->pixels.p_pixel[i];
-            f64 sum_r = 0.0, sum_g = 0.0, sum_b = 0.0, sum_w = 0.0;
+            usize idx = (usize)(p.y - fy0) * (usize)fw + (usize)(p.x - fx0);
+            PbrtRGBPixel *dst = &pixels[idx];
+            PbrtFilmTilePixel pixel = pbrt_tile_pixel_load(dst);
             do {
                 SampledSpectrum Lw = st->pixels.L[i] * spec_splat(st->pixels.cam_weight[i]);
                 Vec3f rgb = pbrt_pixel_sensor_to_sensor_rgb(&film->sensor, Lw, &st->pixels.swl[i]);
-                if (cf_isfinite(rgb.x) && cf_isfinite(rgb.y) && cf_isfinite(rgb.z)) {
-                    Float m = cf_max(rgb.x, cf_max(rgb.y, rgb.z));
-                    if (m > max_c && m > PBRT_F(0.0))
-                        rgb = v3_scale(rgb, max_c / m);
-                    Float wt = st->pixels.filter_weight[i];
-                    sum_r += wt * rgb.x;
-                    sum_g += wt * rgb.y;
-                    sum_b += wt * rgb.z;
-                    sum_w += wt;
-                }
+                pbrt_tile_pixel_add(&pixel, rgb, st->pixels.filter_weight[i], max_c);
                 ++i;
             } while (i < batch_count &&
                      st->pixels.p_pixel[i].x == p.x && st->pixels.p_pixel[i].y == p.y);
 
-            if (sum_w != 0.0) {
-                usize idx = (usize)(p.y - fy0) * (usize)fw + (usize)(p.x - fx0);
-                PbrtRGBPixel *dst = &pixels[idx];
-                u64 ur = atomic_load_explicit(&dst->rgb_sum[0], memory_order_relaxed);
-                u64 ug = atomic_load_explicit(&dst->rgb_sum[1], memory_order_relaxed);
-                u64 ub = atomic_load_explicit(&dst->rgb_sum[2], memory_order_relaxed);
-                u64 uw = atomic_load_explicit(&dst->weight_sum, memory_order_relaxed);
-                f64 r, g, b, wt;
-                memcpy(&r, &ur, 8); memcpy(&g, &ug, 8);
-                memcpy(&b, &ub, 8); memcpy(&wt, &uw, 8);
-                r += sum_r; g += sum_g; b += sum_b; wt += sum_w;
-                memcpy(&ur, &r, 8); memcpy(&ug, &g, 8);
-                memcpy(&ub, &b, 8); memcpy(&uw, &wt, 8);
-                atomic_store_explicit(&dst->rgb_sum[0], ur, memory_order_relaxed);
-                atomic_store_explicit(&dst->rgb_sum[1], ug, memory_order_relaxed);
-                atomic_store_explicit(&dst->rgb_sum[2], ub, memory_order_relaxed);
-                atomic_store_explicit(&dst->weight_sum, uw, memory_order_relaxed);
-            }
+            pbrt_tile_pixel_store_exclusive(dst, &pixel);
         }
     } else if (ctx->init_vis_surf) {
         for (i32 i = 0; i < batch_count; ++i) {

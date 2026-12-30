@@ -405,7 +405,10 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
     for (i32 py = y0; py < y1; ++py) {
         for (i32 px = x0; px < x1; ++px) {
             Point2i p_pix = pt2i(px, py);
-            f64 sum_r = 0.0, sum_g = 0.0, sum_b = 0.0, sum_w = 0.0;
+            PbrtRGBPixel *dst = fast_rgb
+                ? &rgb_pixels[(usize)(py - fy0) * (usize)fw + (usize)(px - fx0)] : nullptr;
+            PbrtFilmTilePixel pixel;
+            if (fast_rgb) pixel = pbrt_tile_pixel_load(dst);
 
             for (i32 s = 0; s < spp; ++s) {
                 pbrt_sampler_start_pixel(sampler, p_pix, s, 0);
@@ -443,35 +446,14 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
 
                 if (fast_rgb) {
                     Vec3f rgb = pbrt_pixel_sensor_to_sensor_rgb(&film->sensor, L, &swl);
-                    if (cf_isfinite(rgb.x) && cf_isfinite(rgb.y) && cf_isfinite(rgb.z)) {
-                        Float m = cf_max(rgb.x, cf_max(rgb.y, rgb.z));
-                        if (m > max_c && m > PBRT_F(0.0))
-                            rgb = v3_scale(rgb, max_c / m);
-                        Float wt = cs.filter_weight;
-                        sum_r += wt * rgb.x;
-                        sum_g += wt * rgb.y;
-                        sum_b += wt * rgb.z;
-                        sum_w += wt;
-                    }
+                    pbrt_tile_pixel_add(&pixel, rgb, cs.filter_weight, max_c);
                 } else {
                     pbrt_film_add_sample(film, p_pix, L, &swl,
                                          uses_vs ? &vs : nullptr, cs.filter_weight);
                 }
             }
 
-            /* Disjoint 16x16 tiles => exclusive pixel ownership: flush ONCE without CAS! */
-            if (fast_rgb && sum_w != 0.0) {
-                usize idx = (usize)(py - fy0) * (usize)fw + (usize)(px - fx0);
-                PbrtRGBPixel *dst = &rgb_pixels[idx];
-                f64 r  = u64_to_f64(atomic_load_explicit(&dst->rgb_sum[0], memory_order_relaxed)) + sum_r;
-                f64 g  = u64_to_f64(atomic_load_explicit(&dst->rgb_sum[1], memory_order_relaxed)) + sum_g;
-                f64 b  = u64_to_f64(atomic_load_explicit(&dst->rgb_sum[2], memory_order_relaxed)) + sum_b;
-                f64 wt = u64_to_f64(atomic_load_explicit(&dst->weight_sum, memory_order_relaxed)) + sum_w;
-                atomic_store_explicit(&dst->rgb_sum[0], f64_to_u64(r), memory_order_relaxed);
-                atomic_store_explicit(&dst->rgb_sum[1], f64_to_u64(g), memory_order_relaxed);
-                atomic_store_explicit(&dst->rgb_sum[2], f64_to_u64(b), memory_order_relaxed);
-                atomic_store_explicit(&dst->weight_sum, f64_to_u64(wt), memory_order_relaxed);
-            }
+            if (fast_rgb) pbrt_tile_pixel_store_exclusive(dst, &pixel);
         }
     }
 

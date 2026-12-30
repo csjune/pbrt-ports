@@ -399,8 +399,10 @@ define internal %struct.Vec3f @treelet_center(%struct.Bounds3f %bounds) nounwind
 entry:
   %lo = extractvalue %struct.Bounds3f %bounds, 0
   %hi = extractvalue %struct.Bounds3f %bounds, 1
-  %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %lo, %struct.Vec3f %hi)
-  %center = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.5)
+  ; Halve before adding so a finite centroid stays finite.
+  %a = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %lo, float 0.5)
+  %b = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %hi, float 0.5)
+  %center = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %a, %struct.Vec3f %b)
   ret %struct.Vec3f %center
 }
 
@@ -462,7 +464,7 @@ done:
 
 ; Unlike the primitive SAH, this level counts treelets, uses a cost of 1/8
 ; for traversal and always splits. Equal costs keep the first candidate.
-define internal i32 @upper_split(ptr captures(none) %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers, %struct.Bounds3f %bounds) nounwind noinline {
+define internal i32 @upper_split(ptr captures(none) %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers, %struct.Bounds3f %bounds, i32 %depth) nounwind noinline {
 entry:
   %boxes = alloca [12 x %struct.Bounds3f], align 16
   %counts = alloca [12 x i32], align 16
@@ -475,8 +477,18 @@ entry:
   %low = call float @v3_ax(%struct.Vec3f %lo, i32 %axis)
   %high = call float @v3_ax(%struct.Vec3f %hi, i32 %axis)
   %extent = fsub float %high, %low
+  ; Bound the remaining recursion by median splits on a pathological tree.
+  %shallow = icmp ult i32 %depth, 64
   %positive = fcmp ogt float %extent, 0.0
-  br i1 %positive, label %init, label %median
+  %finite = fcmp olt float %extent, f0x7F800000
+  %span_ok = and i1 %positive, %finite
+  %area = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %bounds)
+  %nonzero = fcmp ogt float %area, 0.0
+  %bounded = fcmp olt float %area, f0x7F800000
+  %area_ok = and i1 %nonzero, %bounded
+  %regular = and i1 %span_ok, %area_ok
+  %search = and i1 %shallow, %regular
+  br i1 %search, label %init, label %median
 init:
   %empty = call %struct.Bounds3f @pbrt_bounds3_empty()
   store [12 x i32] zeroinitializer, ptr %counts, align 16
@@ -523,7 +535,6 @@ suffix:
   %down = icmp ugt i32 %r1, 0
   br i1 %down, label %suffix, label %ready
 ready:
-  %area = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %bounds)
   br label %prefix
 prefix:
   %l = phi i32 [ 0, %ready ], [ %l1, %prefix ]
@@ -567,7 +578,7 @@ median:
 
 ; Emit in DFS order so the common binary and wide traversals see a left
 ; child immediately after each internal node. Only the low 18 bits remain.
-define internal i32 @build_upper_sah(ptr captures(none) %roots, i32 %start, i32 %end, ptr readonly captures(none) %mprims, ptr captures(none) %nodes, ptr captures(none) %node_count, ptr captures(none) %ordered, ptr captures(none) %ordered_count, i32 %cap) nounwind {
+define internal i32 @build_upper_sah(ptr captures(none) %roots, i32 %start, i32 %end, ptr readonly captures(none) %mprims, ptr captures(none) %nodes, ptr captures(none) %node_count, ptr captures(none) %ordered, ptr captures(none) %ordered_count, i32 %cap, i32 %depth) nounwind {
 entry:
   %next = add i32 %start, 1
   %one = icmp eq i32 %next, %end
@@ -596,12 +607,13 @@ scan:
   br i1 %more, label %scan, label %recurse
 recurse:
   %axis = call i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %centers1)
-  %split = call i32 @upper_split(ptr %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers1, %struct.Bounds3f %bounds1)
+  %split = call i32 @upper_split(ptr %roots, i32 %start, i32 %end, i32 %axis, %struct.Bounds3f %centers1, %struct.Bounds3f %bounds1, i32 %depth)
+  %depth1 = add i32 %depth, 1
   %index = load i32, ptr %node_count, align 4
   %index1 = add i32 %index, 1
   store i32 %index1, ptr %node_count, align 4
-  %left = call i32 @build_upper_sah(ptr %roots, i32 %start, i32 %split, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
-  %right = call i32 @build_upper_sah(ptr %roots, i32 %split, i32 %end, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  %left = call i32 @build_upper_sah(ptr %roots, i32 %start, i32 %split, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap, i32 %depth1)
+  %right = call i32 @build_upper_sah(ptr %roots, i32 %split, i32 %end, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap, i32 %depth1)
   %node = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 %index
   %offset = getelementptr %struct.LinearBVHNode, ptr %node, i32 0, i32 1
   %count = getelementptr %struct.LinearBVHNode, ptr %node, i32 0, i32 2
@@ -637,6 +649,18 @@ define internal float @morton_offset(float %x, float %low, float %high) nounwind
 entry:
   %ok = fcmp ogt float %high, %low
   %d = fsub float %high, %low
+  %wide = fcmp oeq float %d, f0x7F800000
+  br i1 %wide, label %scale, label %ordinary
+scale:
+  ; An interval crossing zero can overflow before normalization.
+  %a = fmul float %low, 0.5
+  %b = fmul float %high, 0.5
+  %c = fmul float %x, 0.5
+  %span = fsub float %b, %a
+  %delta = fsub float %c, %a
+  %offset = fdiv float %delta, %span
+  ret float %offset
+ordinary:
   %den = select i1 %ok, float %d, float 1.0
   %dx = fsub float %x, %low
   %t = fdiv float %dx, %den
@@ -735,7 +759,7 @@ build:
   store i32 0, ptr %ordered_count, align 4
   %roots = getelementptr i8, ptr %mprims, i64 %bytes
   %nroots = call i32 @gather_treelets(ptr %mprims, i32 %count, ptr %roots)
-  %root = call i32 @build_upper_sah(ptr %roots, i32 0, i32 %nroots, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap)
+  %root = call i32 @build_upper_sah(ptr %roots, i32 0, i32 %nroots, ptr %mprims, ptr %nodes, ptr %node_count, ptr %ordered, ptr %ordered_count, i32 %cap, i32 0)
   call void @lml_free(ptr %mprims)
   %result = load i32, ptr %node_count, align 4
   ret i32 %result

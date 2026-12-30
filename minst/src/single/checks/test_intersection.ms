@@ -4,6 +4,7 @@ use abi.records as rec
 use numeric.linalg_shims as vec
 use checks.scene_files
 use render.bvh
+use render.accel_extra
 use scene.parser
 use scene.scene
 use tables.rgb2spec_init
@@ -269,6 +270,36 @@ fn tiny_direction() -> bool {
 
 // The two misplaced triangles trade places in a global Hoare partition.
 // The larger centroid group has 65537 faces belonging to one binary leaf.
+// The root span, and the sum of the two positive endpoint coordinates,
+// overflow even though each center is representable. Keep all three cells.
+fn hlbvh_wide() -> bool {
+    let prims = mem.stack(3 * 8 * 4, 32)
+    let nodes = mem.stack(5 * (6 * 4 + 8), 16)
+    let ordered = mem.stack(3 * 8, 8)
+    let limit = ffi.lml_next_float_down(mem.f32_from_bits(0x7f800000))
+    let high = limit * 0.875 as f32
+    let middle = limit * 0.625 as f32
+    var i: i32 = 0
+    mem.fill(prims, 0, 3 * layout.BVH_BUILD_PRIM_SIZE)
+    while i < 3 {
+        let x = if i == 0 { high } else { if i == 1 { -high } else { middle } }
+        let prim = prims + i as usize * layout.BVH_BUILD_PRIM_SIZE
+        let lo = prim + layout.BVH_BUILD_PRIM_PMIN_MID
+        let hi = prim + layout.BVH_BUILD_PRIM_PMAX_TID
+        mem.store_f32(lo, x)
+        mem.store_f32(hi, x)
+        mem.store_f32(lo + 4, -1.0)
+        mem.store_f32(hi + 4, 1.0)
+        mem.store_f32(lo + 2 * 4, -1.0)
+        mem.store_f32(hi + 2 * 4, 1.0)
+        i = i + 1
+    }
+    if accel_extra.build_hlbvh(prims, 3, nodes, ordered, 0) != 5 { return false }
+    return mem.load_u8(nodes + layout.LINEAR_BVH_NODE_AXIS) == 0 &&
+        mem.load_u8(nodes + 2 * layout.LINEAR_BVH_NODE_SIZE + layout.LINEAR_BVH_NODE_AXIS) == 0 &&
+        mem.load_f32(nodes + 3 * layout.LINEAR_BVH_NODE_SIZE) == middle
+}
+
 fn partition(workers: i32, policy: i32) -> bool {
     let count: i32 = 65539
     let points: usize = mem.stack(18 * 4, 16)
@@ -399,6 +430,7 @@ pub fn test_intersection() {
     let kd_leaf_scene: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"kdtree\" \"integer maxprims\" 9\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26] \"integer faceIndices\" [17 18 19 20 21 22 23 24 25]\n")
     ffi.lml_test_record(mem.literal("intersection/edge_kd_leaf"), edge_scene(kd_leaf_scene, 18) as i32)
     ffi.lml_test_record(mem.literal("intersection/tiny_direction"), tiny_direction() as i32)
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_wide"), hlbvh_wide() as i32)
     // Two same-cell faces must remain together. Distinct treelets use upper SAH
     // (x here), even when the high Morton bit orders them by y and the cap is 255.
     let hlbvh_cell = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\" \"string splitmethod\" \"hlbvh\" \"integer maxnodeprims\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4 -0.75 -1 4 1.25 -1 4 0.25 1 4 2047 -1 4 2049 -1 4 2048 1 4] \"integer indices\" [0 1 2 3 4 5 6 7 8] \"integer faceIndices\" [31 41 51]\n")

@@ -685,6 +685,59 @@ entry:
 @kdtree_alpha_name = private unnamed_addr constant [26 x i8] c"intersection/kdtree_alpha\00"
 @kdtree_alpha_src = private unnamed_addr constant [270 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
 
+; The root span, and the sum of the two positive endpoint coordinates,
+; overflow even though each center is representable. Keep all three cells.
+%struct.BVHBuildPrim = type { <4 x float>, <4 x float> }
+%struct.LinearBVHNode = type { %struct.Bounds3f, i32, i16, i8, i8 }
+declare i32 @pbrt_build_hlbvh(ptr, i32, ptr, ptr, ptr)
+@hlbvh_wide_name = private unnamed_addr constant [24 x i8] c"intersection/hlbvh_wide\00"
+
+define internal i32 @hlbvh_wide() nounwind {
+entry:
+  %prims = alloca [3 x %struct.BVHBuildPrim], align 32
+  %nodes = alloca [5 x %struct.LinearBVHNode], align 16
+  %ordered = alloca [3 x { i32, i32 }], align 8
+  %max = call float @lml_next_float_down(float f0x7F800000)
+  %high = fmul float %max, 0.875
+  %middle = fmul float %max, 0.625
+  %low = fneg float %high
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %first = icmp eq i32 %i, 0
+  %second = icmp eq i32 %i, 1
+  %other = select i1 %second, float %low, float %middle
+  %x = select i1 %first, float %high, float %other
+  %lo = insertelement <4 x float> <float 0.0, float -1.0, float -1.0, float 0.0>, float %x, i32 0
+  %hi = insertelement <4 x float> <float 0.0, float 1.0, float 1.0, float 0.0>, float %x, i32 0
+  %a = getelementptr %struct.BVHBuildPrim, ptr %prims, i32 %i, i32 0
+  %b = getelementptr %struct.BVHBuildPrim, ptr %prims, i32 %i, i32 1
+  store <4 x float> %lo, ptr %a, align 16
+  store <4 x float> %hi, ptr %b, align 16
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %fill, label %build
+build:
+  %count = call i32 @pbrt_build_hlbvh(ptr %prims, i32 3, ptr %nodes, ptr %ordered, ptr null)
+  %full = icmp eq i32 %count, 5
+  br i1 %full, label %check, label %fail
+check:
+  %rootp = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 0, i32 3
+  %rightp = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 2, i32 3
+  %root = load i8, ptr %rootp, align 1
+  %right = load i8, ptr %rightp, align 1
+  %axis = or i8 %root, %right
+  %both_x = icmp eq i8 %axis, 0
+  %leafp = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 3
+  %leaf = load float, ptr %leafp, align 4
+  %ordered_x = fcmp oeq float %leaf, %middle
+  %ok = and i1 %both_x, %ordered_x
+  %ret = zext i1 %ok to i32
+  ret i32 %ret
+fail:
+  ret i32 0
+}
+
 ; Two same-cell faces must remain together. Distinct treelets use upper SAH
 ; (x here), even when the high Morton bit orders them by y and the cap is 255.
 @hlbvh_cell_name = private unnamed_addr constant [24 x i8] c"intersection/hlbvh_cell\00"
@@ -748,6 +801,8 @@ entry:
   call void @lml_test_record(ptr @edge_kd_leaf_name, i32 %kd_leaf)
   %tiny = call i32 @tiny_direction()
   call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)
+  %wide_h = call i32 @hlbvh_wide()
+  call void @lml_test_record(ptr @hlbvh_wide_name, i32 %wide_h)
   %hlbvh_cell = call i32 @edge_scene(ptr @hlbvh_cell_src, i32 41)
   call void @lml_test_record(ptr @hlbvh_cell_name, i32 %hlbvh_cell)
   %hlbvh_mesh_order = call i32 @edge_scene(ptr @hlbvh_mesh_order_src, i32 41)

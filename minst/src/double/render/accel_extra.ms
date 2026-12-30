@@ -214,7 +214,13 @@ fn build_tid(prim: usize) -> i32 {
 
 fn morton_offset(x: f64, low: f64, high: f64) -> f64 {
     if !(high > low) { return 0.0 as f64 }
-    return (x - low) / (high - low)
+    // An interval crossing zero can overflow before normalization.
+    let span = high - low
+    if span == mem.f64_from_bits(0x7ff0000000000000) {
+        let half: f64 = 0.5
+        return (x * half - low * half) / (high * half - low * half)
+    }
+    return (x - low) / span
 }
 
 // The high 12 Morton bits name at most 4096 treelets. Each descriptor holds
@@ -248,7 +254,10 @@ fn gather_treelets(mprims: usize, count: i32, roots: usize) -> i32 {
 }
 
 fn treelet_center(bounds: rec.Bounds3f) -> rec.Vec3f {
-    return linalg_shims.vec3_scale(linalg_shims.vec3_add(bounds.lo, bounds.hi), 0.5)
+    // Halve before adding so a finite centroid stays finite.
+    let a = linalg_shims.vec3_scale(bounds.lo, 0.5)
+    let b = linalg_shims.vec3_scale(bounds.hi, 0.5)
+    return linalg_shims.vec3_add(a, b)
 }
 
 fn treelet_bucket(bounds: rec.Bounds3f, axis: i32, low: f64, extent: f64) -> i32 {
@@ -289,14 +298,19 @@ fn partition_treelets(roots: usize, start: i32, end: i32, axis: i32, low: f64, e
 
 // Unlike the primitive SAH, this level counts treelets, uses a cost of 1/8
 // for traversal and always splits. Equal costs keep the first candidate.
-fn upper_split(roots: usize, start: i32, end: i32, axis: i32, centers: rec.Bounds3f, bounds: rec.Bounds3f) -> i32 {
+fn upper_split(roots: usize, start: i32, end: i32, axis: i32, centers: rec.Bounds3f, bounds: rec.Bounds3f, depth: i32) -> i32 {
     let boxes = mem.stack(12 * 6 * 8, 16)
     let counts = mem.stack(12 * 4, 16)
     let costs = mem.stack(11 * 8, 16)
     let mid = start + ((end - start) >> 1)
     let low = v3_ax(centers.lo, axis)
     let extent = v3_ax(centers.hi, axis) - low
-    if !(extent > 0.0 as f64) { return mid }
+    // Bound the remaining recursion by median splits on a pathological tree.
+    let infinity = mem.f64_from_bits(0x7ff0000000000000)
+    let area = linalg_shims.bounds3_surface_area(bounds)
+    if depth >= 64 || !(extent > 0.0 as f64 && extent < infinity && area > 0.0 as f64 && area < infinity) {
+        return mid
+    }
     let empty = linalg_shims.bounds3_empty()
     mem.fill(counts, 0, 12 * 4)
     var i: i32 = 0
@@ -323,8 +337,7 @@ fn upper_split(roots: usize, start: i32, end: i32, axis: i32, centers: rec.Bound
         i = i - 1
         mem.store_f64(costs + i as usize * 8, (count as f64) * linalg_shims.bounds3_surface_area(acc))
     }
-    let area = linalg_shims.bounds3_surface_area(bounds)
-    var best = mem.f64_from_bits(0x7ff0000000000000)
+    var best = infinity
     var split: i32 = -1
     acc = empty
     count = 0
@@ -347,7 +360,7 @@ fn upper_split(roots: usize, start: i32, end: i32, axis: i32, centers: rec.Bound
 
 // Emit in DFS order so the common binary and wide traversals see a left
 // child immediately after each internal node. Only the low 18 bits remain.
-fn build_upper_sah(roots: usize, start: i32, end: i32, mprims: usize, nodes: usize, node_count: usize, ordered: usize, ordered_count: usize, cap: i32) -> i32 {
+fn build_upper_sah(roots: usize, start: i32, end: i32, mprims: usize, nodes: usize, node_count: usize, ordered: usize, ordered_count: usize, cap: i32, depth: i32) -> i32 {
     if start + 1 == end {
         let range = treelet(roots, start) + layout.BOUNDS3F_SIZE
         let first = mem.load_i32(range)
@@ -364,11 +377,11 @@ fn build_upper_sah(roots: usize, start: i32, end: i32, mprims: usize, nodes: usi
         i = i + 1
     }
     let axis = linalg_shims.bounds3_longest_axis(centers)
-    let split = upper_split(roots, start, end, axis, centers, bounds)
+    let split = upper_split(roots, start, end, axis, centers, bounds, depth)
     let index = mem.load_i32(node_count)
     mem.store_i32(node_count, index + 1)
-    build_upper_sah(roots, start, split, mprims, nodes, node_count, ordered, ordered_count, cap)
-    let right = build_upper_sah(roots, split, end, mprims, nodes, node_count, ordered, ordered_count, cap)
+    build_upper_sah(roots, start, split, mprims, nodes, node_count, ordered, ordered_count, cap, depth + 1)
+    let right = build_upper_sah(roots, split, end, mprims, nodes, node_count, ordered, ordered_count, cap, depth + 1)
     let node = nodes + index as usize * layout.LINEAR_BVH_NODE_SIZE
     codec.write_bounds3f(node + layout.LINEAR_BVH_NODE_BOUNDS, bounds)
     mem.store_i32(node + layout.LINEAR_BVH_NODE_OFFSET, right)
@@ -420,7 +433,7 @@ pub fn build_hlbvh(prims: usize, count: i32, nodes: usize, ordered: usize, setti
     mem.store_i32(ordered_count, 0)
     let roots = mprims + bytes
     let n_roots = gather_treelets(mprims, count, roots)
-    build_upper_sah(roots, 0, n_roots, mprims, nodes, node_count, ordered, ordered_count, cap)
+    build_upper_sah(roots, 0, n_roots, mprims, nodes, node_count, ordered, ordered_count, cap, 0)
     ffi.lml_free(mprims)
     return mem.load_i32(node_count)
 }

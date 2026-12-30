@@ -103,6 +103,10 @@ jobs:
             cpp=true
           fi
           changed '^data/math/(cpu/|(angles64|log64|kernels64)\.h$)' && c=true || true
+          # The Linux LLVM job checks the generated CPU math IR with Clang 23.
+          if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^data/math/cpu/'; then
+            ll=true
+          fi
           if [ "$WORKFLOW_FILE" = ci.yml ] && changed '^tools/check_function\.py$'; then
             c=true
             ll=true

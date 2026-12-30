@@ -41,6 +41,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the Zig and Minst CPU math tables
+        run: |
+          python3 zig/tools/gen-cpu-math.py --check
+          python3 minst/tools/gen-cpu-math.py --check
       - run: python3 -m unittest discover -s tools -v
 
   build-and-test-cs:
@@ -185,6 +189,7 @@ jobs:
         run: |
           set -euo pipefail
           lml lint
+          python3 tools/gen_cpu_math.py --check
           python3 tests/check_packages.py
           git diff --exit-code -- lml.lock apps/*/lml.lock
           lml test --cpu x86-64-v3

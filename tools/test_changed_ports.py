@@ -43,6 +43,13 @@ class ChangedPorts(unittest.TestCase):
         self.assertLessEqual(set(flags.values()), {'true', 'false'})
         return {port for port in PORTS if flags[port] == 'true'}
 
+    @staticmethod
+    def cpu_math_ports(caller):
+        ports = {'c', 'cpp', 'v4o', 'cs'}
+        if caller == 'ci.yml':
+            ports.add('ll')
+        return ports
+
     def test_moves(self):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):
@@ -56,7 +63,7 @@ class ChangedPorts(unittest.TestCase):
                     ('v4o/src/pbrt/cameras.cpp', 'docs/cameras.cpp', v4o),
                     ('tools/check_camera_cli.py', 'docs/check_camera_cli.py', fixtures),
                     ('tools/render_cases.py', 'docs/render_cases.py', fixtures),
-                    ('data/math/cpu/base.h', 'docs/base.h', {'c', 'cpp', 'v4o', 'cs'}),
+                    ('data/math/cpu/base.h', 'docs/base.h', self.cpu_math_ports(caller)),
                     ('tools/check_function.py', 'docs/check.py',
                      {'c', 'll', 'zig'} if caller == 'ci.yml' else set()),
                     ('tools/cpu_math/gen_trig.py', 'docs/gen.py', {'cpp', 'v4o'}),
@@ -72,7 +79,7 @@ class ChangedPorts(unittest.TestCase):
     def test_ordinary_paths(self):
         for event in ('push', 'pull_request'):
             for caller in ('ci.yml', 'macos.yml'):
-                for file, expected in (('data/math/cpu/trig_tables.inc', {'c', 'cpp', 'v4o', 'cs'}),
+                for file, expected in (('data/math/cpu/trig_tables.inc', self.cpu_math_ports(caller)),
                                        ('tools/check_function.py', {'c', 'll', 'zig'} if caller == 'ci.yml' else set()),
                                        ('tools/test_cpu_math.py', {'cpp', 'v4o'}),
                                        ('cs/tools/gen-cpu-math.py', {'cs'})):

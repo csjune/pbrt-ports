@@ -71,6 +71,20 @@ static inline SampledSpectrum pbrt_surface_weight(SampledSpectrum f, Float abs_c
     return (f * spec_splat(abs_cos)) / spec_splat(pdf);
 }
 
+/* LiRandomWalk returns from the last bounce first. Dividing the weighted
+ * incident radiance by the PDF preserves v4's rounding at each vertex. */
+typedef struct { SampledSpectrum emitted, fcos; } PbrtRandomWalkStep;
+
+static inline SampledSpectrum pbrt_random_walk_unwind(const PbrtRandomWalkStep *steps,
+                                                       i32 depth, SampledSpectrum L) {
+    const SampledSpectrum pdf = spec_splat(pbrt_uniform_sphere_pdf());
+    while (depth > 0) {
+        const PbrtRandomWalkStep *step = &steps[--depth];
+        L = step->emitted + (step->fcos * L) / pdf;
+    }
+    return L;
+}
+
 /* VolPath first multiplies the path density by a scalar proposal PDF.
  * Each resulting spectrum is then weighted by its shadow estimate. */
 static inline Float pbrt_volpath_mis_density(SampledSpectrum r_l, SampledSpectrum r_u,
@@ -145,6 +159,11 @@ PBRT_INLINE i64 pbrt_mlt_chain_mutations(i64 total, i64 chains, i64 i) {
 void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 
 /* P5-C: SPPM (src/integrators/sppm.c) */
+/* The SPPM camera path uses v4's .05f floor in both Float modes. */
+static inline Float pbrt_sppm_roulette_probability(Float max_rr) {
+    return cf_max((Float)0.05f, PBRT_F(1.0) - max_rr);
+}
+
 void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 
 /* P5-D: CPU Tiled Wavefront (src/integrators/wavefront.c) */

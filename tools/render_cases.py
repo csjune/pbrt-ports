@@ -831,6 +831,30 @@ def integrators():
             scene = room(material, integrator=mode, options=settings)
             yield Case(f'integrator/{mode}/{name}', scene, (4, 37),
                        replay=mode in ('randomwalk', 'sppm'))
+    # RandomWalk terminates on a null BSDF. The center ray sees the disk,
+    # and the two other rays escape into the environment.
+    walk = """Film "rgb" "bool savefp16" false "integer xresolution" 3 "integer yresolution" 1
+Camera "perspective" "float fov" 90
+Sampler "independent" "integer pixelsamples" 2
+Integrator "randomwalk" "integer maxdepth" 34
+WorldBegin
+"""
+    interface = walk + """LightSource "infinite" "rgb L" [1 1 1]
+Material "interface"
+Shape "disk" "float height" 1 "float radius" 0.25
+"""
+    yield Case('integrator/randomwalk/interface', interface, (4,), ('--disable-pixel-jitter',),
+               (3, 1), replay=True, mask='101')
+
+    # Each two-sided shell scatters in both hemispheres. A ray cannot leave
+    # all shells before the depth limit, exercising long return paths.
+    shells = walk + """Material "diffusetransmission" "rgb reflectance" [0.5 0.5 0.5]
+    "rgb transmittance" [0.5 0.5 0.5]
+AreaLightSource "diffuse" "rgb L" [1 1 1] "bool twosided" true
+"""
+    shells += ''.join(f'Shape "sphere" "float radius" {r}\n' for r in range(1, 36))
+    yield Case('integrator/randomwalk/shells', shells, (4,), size=(3, 1), replay=True,
+               mask='111')
     yield from photon_paths()
     for cosine in ('true', 'false'):
         for distance in ('0.25', '8'):

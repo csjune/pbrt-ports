@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'nanovdb': 2, 'integrator': 43, 'photon-grid': 12, 'preview': 4,
+                'media': 112, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
@@ -187,6 +187,19 @@ class CaseTests(unittest.TestCase):
                 if c.probabilities:
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
+
+    def test_random_walk_boundary_and_deep_paths(self):
+        bank = {c.name: c for c in cases() if c.name.startswith('integrator/randomwalk/')}
+        boundary = bank['integrator/randomwalk/interface']
+        self.assertIn('Material "interface"', boundary.text)
+        self.assertIn('--disable-pixel-jitter', boundary.flags)
+        self.assertEqual(boundary.mask, '101')
+        deep = bank['integrator/randomwalk/shells']
+        self.assertIn('Material "diffusetransmission"', deep.text)
+        self.assertIn('"integer maxdepth" 34', deep.text)
+        self.assertEqual(deep.text.count('Shape "sphere"'), 35)
+        self.assertEqual(deep.mask, '111')
+        self.assertTrue(boundary.replay and deep.replay)
 
     def test_ao_uses_the_film_illuminant(self):
         bank = {c.name: c for c in cases() if c.name.startswith('integrator/ao/')}

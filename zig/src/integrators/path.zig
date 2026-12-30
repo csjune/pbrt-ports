@@ -2019,6 +2019,33 @@ pub fn integrateAO(
 // 8. RandomWalkIntegrator (Exact Iterative pbrt-v4 Uniform-Sphere Random Walk)
 // ============================================================================
 
+const RandomWalkStep = struct { emitted: SampledSpectrum, fcos: SampledSpectrum };
+
+// LiRandomWalk returns from the last bounce first. Dividing the weighted
+// incident radiance by the PDF preserves v4's rounding at each vertex.
+fn randomWalkUnwind(steps: []const RandomWalkStep, tail: SampledSpectrum) SampledSpectrum {
+    const pdf = spec.specSplat(sampling.uniformSpherePdf());
+    var L = tail;
+    var i = steps.len;
+    while (i > 0) {
+        i -= 1;
+        L = steps[i].emitted + (steps[i].fcos * L) / pdf;
+    }
+    return L;
+}
+
+test "Random walk unwinds scattering and emission in return order" {
+    // Forward throughput gives the float below 11.5 in both precisions.
+    const pdf = sampling.uniformSpherePdf();
+    const steps = [_]RandomWalkStep{
+        .{ .emitted = spec.specSplat(0.125), .fcos = spec.specSplat(13 * pdf) },
+        .{ .emitted = spec.specSplat(0.375), .fcos = spec.specSplat(0.5 * pdf) },
+    };
+    const tail = spec.specSplat(1);
+    try std.testing.expectEqual(@as(Float, 1), randomWalkUnwind(&.{}, tail)[0]);
+    try std.testing.expectEqual(@as(Float, 11.5), randomWalkUnwind(&steps, tail)[0]);
+}
+
 fn randomWalkLi(
     scene: *const sc.Scene,
     rctx: *const RayTileCtx,
@@ -2031,17 +2058,21 @@ fn randomWalkLi(
 ) SampledSpectrum {
     _ = nvdb;
     var rd = rd_in;
-    var L = spec.specZero();
-    var beta = spec.specSplat(1.0);
+    // Keep common paths on the stack and grow only for actual long walks.
+    var local: [16]RandomWalkStep = undefined;
+    var steps: []RandomWalkStep = &local;
+    defer if (steps.ptr != local[0..].ptr) scene.allocator.free(steps);
+    var L: SampledSpectrum = undefined;
     var depth: i32 = 0;
 
     while (true) {
+        L = spec.specZero();
         ray_count.* += 1;
         const maybe_hit = scene.intersectAlpha(rd.ray, types.inf, shapes.alpha_u_hash);
         const hit = maybe_hit orelse {
             for (scene.infinite_lights) |lid| {
                 const l = &scene.lights[@intCast(lid)];
-                L = L + beta * l.le(rd.ray, swl);
+                L += l.le(rd.ray, swl);
             }
             break;
         };
@@ -2050,7 +2081,7 @@ fn randomWalkLi(
         const wo = rd.ray.d.neg();
         if (si.area_light_id >= 0 and @as(usize, @intCast(si.area_light_id)) < scene.lights.len) {
             const area_l = &scene.lights[@intCast(si.area_light_id)];
-            const Le = area_l.lArea(
+            L = area_l.lArea(
                 si.p,
                 si.n,
                 si.uv,
@@ -2059,24 +2090,27 @@ fn randomWalkLi(
                 tex.evalAlphaCallback,
                 @ptrCast(@constCast(&scene.textures)),
             );
-            L = L + beta * Le;
         }
+        if (depth >= rctx.max_depth) break;
 
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
-        const bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse {
-            siSkipIntersection(&si, &rd, hit.t_hit);
-            continue;
-        };
-
-        if (depth >= rctx.max_depth) break;
-        depth += 1;
+        const bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse break;
 
         const wp = sampling.sampleUniformSphere(sampler.get2D());
         const fcos = bsdf.f(wo, wp, .radiance) * spec.specSplat(Vec3.absDotNormal(wp, si.shading.n));
         if (!spec.specAnyNonzero(fcos) or !specAllFinite(fcos)) break;
 
-        beta = beta * fcos * spec.specSplat(4.0 * types.pi);
-        if (!specAllFinite(beta)) break;
+        if (steps.len == @as(usize, @intCast(depth))) {
+            const next = scene.allocator.alloc(RandomWalkStep, 2 * steps.len) catch {
+                @import("../sys/fs.zig").writeStderr("Random walk exceeds available memory\n");
+                std.process.exit(1);
+            };
+            @memcpy(next[0..steps.len], steps);
+            if (steps.ptr != local[0..].ptr) scene.allocator.free(steps);
+            steps = next;
+        }
+        steps[@intCast(depth)] = .{ .emitted = L, .fcos = fcos };
+        depth += 1;
         rd = rayDiffFromRay(vm.spawnRay(
             si.p,
             si.p_err,
@@ -2087,7 +2121,7 @@ fn randomWalkLi(
         ));
     }
 
-    return L;
+    return randomWalkUnwind(steps[0..@intCast(depth)], L);
 }
 
 pub fn integrateRandomWalk(

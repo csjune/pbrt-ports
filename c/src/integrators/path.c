@@ -13,6 +13,7 @@
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
+#include "sys/syscall.h"
 #include "sys/thread.h"
 
 /* ============================================================================
@@ -1872,40 +1873,37 @@ static SampledSpectrum random_walk_li(const PbrtScene *scene,
                                       PbrtVisibleSurface *visible_surf,
                                       i64 *ray_count) {
     (void)visible_surf;
-    SampledSpectrum L    = spec_zero();
-    SampledSpectrum beta = spec_splat(PBRT_F(1.0));
+    // Keep common paths on the stack and grow only for actual long walks.
+    PbrtRandomWalkStep local[16], *steps = local;
+    usize capacity = sizeof(local) / sizeof(local[0]);
+    SampledSpectrum L;
     i32 depth = 0;
 
     for (;;) {
+        L = spec_zero();
         SurfaceInteraction si;
         Float t_hit = PBRT_INF;
         ++(*ray_count);
         if (!pbrt_scene_intersect(scene, rd.ray, PBRT_INF, PBRT_ALPHA_U_HASH, &si, &t_hit)) {
             for (i32 i = 0; i < scene->n_infinite_lights; ++i) {
                 const PbrtLight *l = &scene->lights[scene->infinite_lights[i]];
-                L = L + beta * pbrt_light_le(l, rd.ray, swl);
+                L += pbrt_light_le(l, rd.ray, swl);
             }
             break;
         }
 
         Vec3f wo = v3_neg(rd.ray.d);
         if (si.area_light_id >= 0 && si.area_light_id < scene->n_lights) {
-            SampledSpectrum Le = pbrt_light_l_area(&scene->lights[si.area_light_id],
-                                                   si.p, si.n, si.uv, wo, swl,
-                                                   pbrt_tex_eval_alpha, (void *)&scene->textures);
-            L = L + beta * Le;
+            L = pbrt_light_l_area(&scene->lights[si.area_light_id], si.p, si.n, si.uv,
+                                  wo, swl, pbrt_tex_eval_alpha, (void *)&scene->textures);
         }
+        if (depth == rctx->max_depth)
+            break;
 
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
-        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
-            si_skip_intersection(&si, &rd, t_hit);
-            continue;
-        }
-
-        if (depth == rctx->max_depth)
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr))
             break;
-        ++depth;
 
         Vec3f wp = pbrt_sample_uniform_sphere(pbrt_sampler_get_2d(sampler));
         SampledSpectrum fcos = pbrt_bsdf_f(&bsdf, wo, wp, PBRT_TRANSPORT_RADIANCE) *
@@ -1913,13 +1911,25 @@ static SampledSpectrum random_walk_li(const PbrtScene *scene,
         if (!spec_any_nonzero(fcos) || !spec_all_finite(fcos))
             break;
 
-        beta = beta * fcos * spec_splat(PBRT_F(4.0) * PBRT_PI);
-        if (!spec_all_finite(beta))
-            break;
+        if ((usize)depth == capacity) {
+            capacity *= 2;
+            PbrtRandomWalkStep *next =
+                sys_alloc_aligned(capacity * sizeof(*steps), alignof(PbrtRandomWalkStep));
+            if (!next) {
+                c_eprintf("Random walk exceeds available memory\n");
+                sys_exit_group(1);
+            }
+            memcpy(next, steps, (usize)depth * sizeof(*steps));
+            if (steps != local) sys_free(steps);
+            steps = next;
+        }
+        steps[depth++] = (PbrtRandomWalkStep){L, fcos};
         rd = ray_diff_from_ray(pbrt_spawn_ray(si.p, si.p_err, si.n, si.time, wp,
                                               si_get_medium(&si, wp, rd.ray.medium_id)));
     }
 
+    L = pbrt_random_walk_unwind(steps, depth, L);
+    if (steps != local) sys_free(steps);
     return L;
 }
 

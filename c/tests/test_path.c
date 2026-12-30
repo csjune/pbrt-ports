@@ -871,6 +871,18 @@ static void test_path_mis_order(void) {
     EXPECT_TRUE(pbrt_mis_emission(spec_splat(0.75), third, seven)[0] == 1.75);
 }
 
+/* Forward throughput gives the float below 11.5 in both precisions. */
+static void test_random_walk_unwind(void) {
+    Float pdf = pbrt_uniform_sphere_pdf();
+    PbrtRandomWalkStep steps[] = {
+        {spec_splat(0.125), spec_splat(13 * pdf)},
+        {spec_splat(0.375), spec_splat(0.5 * pdf)}
+    };
+    SampledSpectrum tail = spec_splat(1);
+    EXPECT_TRUE(pbrt_random_walk_unwind(steps, 0, tail)[0] == 1);
+    EXPECT_TRUE(pbrt_random_walk_unwind(steps, 2, tail)[0] == 11.5);
+}
+
 /* 7 * ((1 / 3) * 0.75) is exact. The left-associated product differs
  * by one ulp in both precisions. Delta lights have no scatter term. */
 static void test_volpath_mis_density(void) {
@@ -997,6 +1009,7 @@ int c_main(int argc, char **argv) {
     if (!filter || c_streq(filter, "glass")) {
         TEST_RUN(extreme_shadow_segments);
         TEST_RUN(path_mis_order);
+        TEST_RUN(random_walk_unwind);
         TEST_RUN(volpath_mis_density);
         TEST_RUN(glass_surface_weight);
         TEST_RUN(glass_differentials);

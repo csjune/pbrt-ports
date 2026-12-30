@@ -1678,7 +1678,7 @@ done:
         ("f0xBFEAB51DC0000000", "f0xBFEAB51DB5B860E8"),
     ):
         s = must_replace(s, old, reference, "test_phase5.ll hair reference")
-    s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A00000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44A", "test_phase5.ll v4 curve t")
+    s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A60000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44D", "test_phase5.ll v4 curve t")
     s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
     # CPU v4 Point3fi intervals after the compensated cofactor inverse.
     s = must_replace(s, "fcmp oeq double %split.err, f0x3FC6917400000000", "fcmp oeq double %split.err, f0x3FC691731E97D4DC", "test_phase5.ll curve point x interval")

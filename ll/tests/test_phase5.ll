@@ -358,6 +358,7 @@ entry:
 ; ============================================================================
 
 @n_curve_scales = private unnamed_addr constant [28 x i8] c"phase5/curve_extreme_scales\00"
+declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) nounwind memory(none)
 
@@ -372,7 +373,7 @@ entry:
 
 ; Exercise the ray scale independently of the transverse extent and width.
 ; At a distant origin, adding one unit rounds back to that same origin.
-define internal void @curve_check_scale(float %d, float %s, i1 %distant) nounwind {
+define internal void @curve_check_scale(float %d, float %s, i1 %distant, float %height) nounwind {
 entry:
   %cv = alloca %struct.PbrtCurve, align 8
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -380,11 +381,14 @@ entry:
   %sz = ptrtoint ptr %szp to i64
   call void @llvm.memset.p0.i64(ptr %cv, i8 0, i64 %sz, i1 false)
   %twice = fmul float %d, 2.0
-  %y = select i1 %distant, float 0.0, float %twice
+  %explicit = fcmp ogt float %height, 0.0
+  %local_y = select i1 %explicit, float %height, float %twice
+  %y = select i1 %distant, float 0.0, float %local_y
   %oy = select i1 %distant, float %d, float 0.0
   %dy = select i1 %distant, float -1.0, float %d
   %width = fmul float %s, 0.25
-  %expected = select i1 %distant, float %d, float 2.0
+  %parameter = fdiv float %y, %d
+  %expected = select i1 %distant, float %d, float %parameter
   %early = fmul float %expected, 0.5
   %late = fmul float %expected, 1.5
   %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %oy, float 0.0)
@@ -438,6 +442,13 @@ loop:
 check:
   %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %t = load float, ptr %tp, align 4
+  %prev = call float @lml_next_float_down(float %t)
+  %at = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t)
+  %before = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f %ro, %struct.Vec3f %rd, float %prev)
+  %at_ok = icmp eq i32 %at, 1
+  %before_ok = icmp eq i32 %before, 0
+  call void @p5_chk(i1 %at_ok)
+  call void @p5_chk(i1 %before_ok)
   %ratio = fdiv float %t, %expected
   call void @curve_close(float %ratio, float 1.0)
   %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
@@ -475,12 +486,18 @@ entry:
   call void @p5_begin(ptr @n_curve_scales)
   %large = call float @pbrt_cpu_ldexpf(float 1.0, i32 80)
   %small = fdiv float 1.0, %large
-  call void @curve_check_scale(float 1.0, float 1.0, i1 false)
-  call void @curve_check_scale(float %large, float 1.0, i1 false)
-  call void @curve_check_scale(float %small, float 1.0, i1 false)
-  call void @curve_check_scale(float %large, float %large, i1 false)
-  call void @curve_check_scale(float %small, float %small, i1 false)
-  call void @curve_check_scale(float %large, float 1.0, i1 true)
+  call void @curve_check_scale(float 1.0, float 1.0, i1 false, float 0.0)
+  call void @curve_check_scale(float %large, float 1.0, i1 false, float 0.0)
+  call void @curve_check_scale(float %small, float 1.0, i1 false, float 0.0)
+  call void @curve_check_scale(float %large, float %large, i1 false, float 0.0)
+  call void @curve_check_scale(float %small, float %small, i1 false, float 0.0)
+  call void @curve_check_scale(float %large, float 1.0, i1 true, float 0.0)
+  %d1 = fmul float %large, 1.0625
+  %d2 = fmul float %large, 2.3125
+  %d3 = fdiv float %small, 1.625
+  call void @curve_check_scale(float %d1, float 1.0, i1 false, float 1.015625)
+  call void @curve_check_scale(float %d2, float 1.0, i1 false, float 1.21875)
+  call void @curve_check_scale(float %d3, float 1.0, i1 false, float 1.0)
   call void @p5_end()
   ret void
 }
@@ -634,8 +651,15 @@ entry:
   call void @p5_chk(i1 %split.ok)
   %split.t = load float, ptr %tp, align 4
   %split.du = load float, ptr %dup, align 4
-  %split.t.ok = fcmp oeq float %split.t, f0x3FAB60D0
+  %split.t.ok = fcmp oeq float %split.t, f0x3FAB60D3
   call void @p5_chk(i1 %split.t.ok)
+  %split.prev = call float @lml_next_float_down(float %split.t)
+  %split.at = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f { float f0xBEBD70A4, float f0x3E0F5C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float %split.t)
+  %split.before = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f { float f0xBEBD70A4, float f0x3E0F5C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float %split.prev)
+  %split.at.ok = icmp eq i32 %split.at, 1
+  %split.before.ok = icmp eq i32 %split.before, 0
+  call void @p5_chk(i1 %split.at.ok)
+  call void @p5_chk(i1 %split.before.ok)
   %split.du.ok = fcmp oeq float %split.du, f0x40060F52
   call void @p5_chk(i1 %split.du.ok)
   %split.errp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1

@@ -119,7 +119,7 @@
 %struct.SlabRes = type { i8, <8 x float> }
 ; Deferred winning hit state + lazy curve/BLP ray prep + ray copy passed by pointer to cold leaf dispatcher
 ; 0:tmax, 1:win_kind (0=none/si_done, 1=tri, 2=curve, 3=blp), 2:hit,
-; 3:win_mid, 4:win_tid, 5:win_b0, 6:win_b1, 7:win_b2,
+; 3:win_mid, 4:win_tid, 5:win_b0 (or local t for a curve), 6:win_b1, 7:win_b2,
 ; 8:win_cid (or win_shape_id for blp), 9:win_s (or win_u for blp), 10:win_v, 11:win_hw, 12:win_nhit,
 ; 13:c_rl (0.0 until lazily computed), 14:c_irl, 15:cdir, 16:ro, 17:rd,
 ; 18:winning Tri8 block (~block for alpha), 19:lane. Only read for a compact mesh.
@@ -254,6 +254,8 @@ declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+declare float @pbrt_mat4_apply_ray_offset(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+declare float @pbrt_restore_ray_parameter(float, float) nounwind memory(none)
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
@@ -281,9 +283,9 @@ declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
 declare i32 @pbrt_curve_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_curve_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
-declare i32 @pbrt_curve_intersect_hot(ptr, ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
-declare i32 @pbrt_curve_intersect_raw(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
-declare void @pbrt_curve_fill_si(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, float, float, float, %struct.Vec3f, ptr)
+declare i32 @pbrt_curve_intersect_hot(ptr, ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_curve_intersect_raw(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr, ptr)
+declare void @pbrt_curve_fill_si(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, float, float, float, float, %struct.Vec3f, ptr)
 declare i32 @pbrt_build_hlbvh(ptr, i32, ptr, ptr, ptr)
 declare ptr @pbrt_build_kdtree(ptr, i32, ptr, ptr, ptr)
 declare { float, float, i1 } @pbrt_ray_box(%struct.Bounds3f, %struct.Vec3f, %struct.Vec3f, float, i1) nounwind memory(none)
@@ -7401,7 +7403,7 @@ do_ray:
   %xf_p = call ptr @pbrt_instance_transform_at(ptr %xf_static, ptr %motion, float %ray_time, ptr %scratch)
   %m_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 0
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
-  call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
+  %offset = call float @pbrt_mat4_apply_ray_offset(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
   %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
   %rd_obj = load %struct.Vec3f, ptr %inst_d, align 16
   %tmax_obj = load float, ptr %inst_max, align 4
@@ -7433,6 +7435,10 @@ xform_hit:
   %si_sz = ptrtoint ptr %si_szp to i64
   call void @llvm.memcpy.p0.p0.i64(ptr %out_si, ptr %tmp_si, i64 %si_sz, i1 false)
 
+  %tp8 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 8
+  %local_t = load float, ptr %tp8, align 4
+  %parent_t = call float @pbrt_restore_ray_parameter(float %local_t, float %offset)
+  store float %parent_t, ptr %tp8, align 4
   %tp0 = getelementptr %struct.SurfaceInteraction, ptr %tmp_si, i64 0, i32 0
   %tp1 = getelementptr %struct.SurfaceInteraction, ptr %tmp_si, i64 0, i32 1
   %tp3 = getelementptr %struct.SurfaceInteraction, ptr %tmp_si, i64 0, i32 3
@@ -7801,6 +7807,7 @@ miss:
 define internal void @mbvh8_leaf_ext_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
+  %tmp_local = alloca float, align 4
   %tmp_t = alloca float, align 4
   %tmp_b0 = alloca float, align 4
   %tmp_b1 = alloca float, align 4
@@ -7954,11 +7961,14 @@ hc_loop:
   %hi64 = sext i32 %hi to i64
   %hcp = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
   %hctm = load float, ptr %hs_tmp_h, align 4
-  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %hctm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
+  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %hctm, ptr %tmp_t, ptr %tmp_local, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
   %hch_b = icmp ne i32 %hch, 0
   br i1 %hch_b, label %hc_accept, label %hc_next
 
 hc_accept:
+  %ht_local = load float, ptr %tmp_local, align 4
+  %ht_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  store float %ht_local, ptr %ht_local_p, align 4
   %ht = load float, ptr %tmp_t, align 4
   %hs = load float, ptr %tmp_s, align 4
   %hv = load float, ptr %tmp_v, align 4
@@ -8136,11 +8146,14 @@ g_cv:
 
 g_cv_run:
   %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
-  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
+  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %tmp_t, ptr %tmp_local, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
   %gc_b = icmp ne i32 %gc_ok, 0
   br i1 %gc_b, label %g_hit_cv, label %gen_next
 
 g_hit_cv:
+  %gct_local = load float, ptr %tmp_local, align 4
+  %gct_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  store float %gct_local, ptr %gct_local_p, align 4
   %gct = load float, ptr %tmp_t, align 4
   %gcs = load float, ptr %tmp_s, align 4
   %gcv = load float, ptr %tmp_v, align 4
@@ -8305,7 +8318,7 @@ hc_loop:
 
   %hi64 = sext i32 %hi to i64
   %hcp = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
-  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null)
   %hch_b = icmp ne i32 %hch, 0
   br i1 %hch_b, label %ret1, label %hc_cont
 
@@ -8423,7 +8436,7 @@ g_cv:
 
 g_cv_run:
   %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
-  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null)
   br label %g_chk
 
 g_chk_inst:
@@ -8588,7 +8601,9 @@ build_cv_si:
   %wcnh = load %struct.Vec3f, ptr %hs_nh_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  %wc_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  %wc_local = load float, ptr %wc_local_p, align 4
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wc_local, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -9452,7 +9467,9 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %fin_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  %wc_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  %wc_local = load float, ptr %wc_local_p, align 4
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %fin_tm, float %wc_local, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -9773,7 +9790,9 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  %wc_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  %wc_local = load float, ptr %wc_local_p, align 4
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm, float %wc_local, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -10154,7 +10173,9 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  %wc_local_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  %wc_local = load float, ptr %wc_local_p, align 4
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wc_local, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:

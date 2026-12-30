@@ -4775,7 +4775,7 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_si: 
     let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
     let xf_p = instance_transform_at(inst, ray_time, scratch)
     let m_p: usize = xf_p + layout.TRANSFORM_MATRIX
-    linalg_shims.mat4_apply_ray_tmax(xf_p + layout.TRANSFORM_INVERSE, ro, rd, tmax, inst_o, inst_d, inst_max)
+    let offset = linalg_shims.mat4_apply_ray_offset(xf_p + layout.TRANSFORM_INVERSE, ro, rd, tmax, inst_o, inst_d, inst_max)
     let ro_obj: rec.Vec3f = codec.read_vec3f(inst_o)
     let rd_obj: rec.Vec3f = codec.read_vec3f(inst_d)
     let tmax_obj: f64 = mem.load_f64(inst_max)
@@ -4794,6 +4794,8 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_si: 
         return 0
     }
     mem.copy(out_si, tmp_si, layout.SURFACE_INTERACTION_SIZE as i64 as usize)
+    let local_t = mem.load_f64(tmp_si + layout.SURFACE_INTERACTION_T)
+    mem.store_f64(out_si + layout.SURFACE_INTERACTION_T, linalg_shims.restore_ray_parameter(local_t, offset))
     let p_obj: rec.Vec3f = codec.read_vec3f(tmp_si + layout.SURFACE_INTERACTION_P)
     let pe_obj: rec.Vec3f = codec.read_vec3f(tmp_si + layout.SURFACE_INTERACTION_ERROR)
     let n_obj: rec.Vec3f = codec.read_vec3f(tmp_si + layout.SURFACE_INTERACTION_NORMAL)
@@ -5011,6 +5013,8 @@ fn masked_shape_hit(shape: usize, id: i32, textures: usize, ro: rec.Vec3f, rd: r
 
 fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize, ray_time: f64) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
+    // A curve and a triangle cannot both win; keep local t in the b0 slot.
+    let tmp_local = mem.stack(8, 8)
     let tmp_t: usize = mem.stack(8, 8)
     let tmp_b0: usize = mem.stack(8, 8)
     let tmp_b1: usize = mem.stack(8, 8)
@@ -5042,8 +5046,9 @@ fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_s
             let pf2_p: usize = hot_curves + (if hi2 < hc_last { hi2 } else { hc_last }) as i64 as usize * layout.HOT_CURVE_SIZE
             let hcp: usize = hot_curves + hi as i64 as usize * layout.HOT_CURVE_SIZE
             let hctm: f64 = mem.load_f64(hs_tmp_h)
-            let hch: i32 = curves.curve_intersect_hot(hcp, curves_h, ro, rd, hctm, tmp_t, tmp_s, tmp_v, tmp_hw, tmp_nh)
+            let hch: i32 = curves.curve_intersect_hot(hcp, curves_h, ro, rd, hctm, tmp_t, tmp_local, tmp_s, tmp_v, tmp_hw, tmp_nh)
             if hch != 0 {
+                mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0, mem.load_f64(tmp_local))
                 let ht: f64 = mem.load_f64(tmp_t)
                 let hs: f64 = mem.load_f64(tmp_s)
                 let hv: f64 = mem.load_f64(tmp_v)
@@ -5258,8 +5263,9 @@ fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_s
             } else {
                 if gmid == -2 {
                     let gcvp: usize = curves.curve_resolve(curves_2, gtid64, resolved_curve)
-                    let gc_ok: i32 = curves.curve_intersect_raw(gcvp, ro, rd, gtm, tmp_t, tmp_s, tmp_v, tmp_hw, tmp_nh)
+                    let gc_ok: i32 = curves.curve_intersect_raw(gcvp, ro, rd, gtm, tmp_t, tmp_local, tmp_s, tmp_v, tmp_hw, tmp_nh)
                     if gc_ok != 0 {
+                        mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0, mem.load_f64(tmp_local))
                         let gct: f64 = mem.load_f64(tmp_t)
                         let gcs: f64 = mem.load_f64(tmp_s)
                         let gcv: f64 = mem.load_f64(tmp_v)
@@ -5327,7 +5333,7 @@ fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tma
             let pf1_p: usize = hot_curves + (if hi1 < hc_last { hi1 } else { hc_last }) as i64 as usize * layout.HOT_CURVE_SIZE
             let hi2: i32 = hi + 2
             let pf2_p: usize = hot_curves + (if hi2 < hc_last { hi2 } else { hc_last }) as i64 as usize * layout.HOT_CURVE_SIZE
-            let hch: i32 = curves.curve_intersect_hot(hot_curves + hi as i64 as usize * layout.HOT_CURVE_SIZE, curves_h, ro, rd, tmax, 0, 0, 0, 0, 0)
+            let hch: i32 = curves.curve_intersect_hot(hot_curves + hi as i64 as usize * layout.HOT_CURVE_SIZE, curves_h, ro, rd, tmax, 0, 0, 0, 0, 0, 0)
             if hch != 0 {
                 exit_hc_loop = 0
                 break
@@ -5481,7 +5487,7 @@ fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tma
             } else {
                 if gmid == -2 {
                     let gcvp: usize = curves.curve_resolve(curves_2, gtid64, resolved_curve)
-                    let gc_ok: i32 = curves.curve_intersect_raw(gcvp, ro, rd, tmax, 0, 0, 0, 0, 0)
+                    let gc_ok: i32 = curves.curve_intersect_raw(gcvp, ro, rd, tmax, 0, 0, 0, 0, 0, 0)
                     gok = gc_ok
                     visit_g_chk = true
                 } else {
@@ -5590,12 +5596,13 @@ fn finish_hit(bvh: usize, pack: usize, hit_state: usize, ro: rec.Vec3f, rd: rec.
     if fin_wk == 2 {
         let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
         let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+        let local_t = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0)
         let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
         let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
         let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
         let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
         let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
-        curves.curve_fill_si(wcvp, wcid, ro, rd, distance, wcs, wcv, wchw, wcnh, out_si)
+        curves.curve_fill_si(wcvp, wcid, ro, rd, distance, local_t, wcs, wcv, wchw, wcnh, out_si)
         return 1
     }
     if fin_wk != 3 {
@@ -6162,12 +6169,13 @@ fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     if fin_wk == 2 {
         let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
         let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+        let local_t = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0)
         let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
         let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
         let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
         let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
         let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
-        curves.curve_fill_si(wcvp, wcid, ro, rd, fin_tm, wcs, wcv, wchw, wcnh, out_si)
+        curves.curve_fill_si(wcvp, wcid, ro, rd, fin_tm, local_t, wcs, wcv, wchw, wcnh, out_si)
         return 1
     }
     if fin_wk != 3 {
@@ -6375,12 +6383,13 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
     if fin_wk == 2 {
         let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
         let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+        let local_t = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0)
         let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
         let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
         let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
         let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
         let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
-        curves.curve_fill_si(wcvp, wcid, ro, rd, cur_tm, wcs, wcv, wchw, wcnh, out_si)
+        curves.curve_fill_si(wcvp, wcid, ro, rd, cur_tm, local_t, wcs, wcv, wchw, wcnh, out_si)
         return 1
     }
     if fin_wk != 3 {
@@ -6659,12 +6668,13 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     if fin_wk == 2 {
         let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
         let wcid: i32 = mem.load_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_CID)
+        let local_t = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0)
         let wcs: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_S)
         let wcv: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_V)
         let wchw: f64 = mem.load_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_HW)
         let wcnh: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_WIN_NHIT)
         let wcvp: usize = curves.curve_resolve(curves_fin, wcid as i64, resolved_curve)
-        curves.curve_fill_si(wcvp, wcid, ro, rd, pop_cur_tm, wcs, wcv, wchw, wcnh, out_si)
+        curves.curve_fill_si(wcvp, wcid, ro, rd, pop_cur_tm, local_t, wcs, wcv, wchw, wcnh, out_si)
         return 1
     }
     if fin_wk != 3 {

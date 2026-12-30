@@ -452,6 +452,7 @@ entry:
 ; Test 2: SAH BVH build, closest hit, occlusion, empty BVH safety
 %struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @lml_next_float_up(float) nounwind memory(none)
 @n_inst_bounds = private unnamed_addr constant [25 x i8] c"core/instance_hit_bounds\00", align 1
 @n_inst_mirror = private unnamed_addr constant [21 x i8] c"core/instance_mirror\00", align 1
@@ -467,6 +468,8 @@ define internal void @test_instance_hit_bounds(i1 %mirror) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 16
   %blas = alloca %struct.PbrtBVH, align 16
+  %nested = alloca %struct.PbrtBVH, align 16
+  %outer = alloca %struct.PbrtInstance, align 16
   %tlas = alloca %struct.PbrtBVH, align 16
   %inst = alloca %struct.PbrtInstance, align 16
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -507,17 +510,15 @@ probe:
   call void @c_check(i1 %found)
   br i1 %found, label %verify, label %free
 verify:
-  ; v4 gives t = 1 - 4 ulps at 1 and radius 6.75 ulps in both precisions.
+  ; Restoring the parent parameter must not lose the hit interval.
   %next = call float @lml_next_float_up(float 1.0)
   %ulp = fsub float %next, 1.0
-  %delta = fmul float 4.0, %ulp
-  %want_t = fsub float 1.0, %delta
   %want_e = fmul float 6.75, %ulp
   %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %ep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1, i32 2
   %t = load float, ptr %tp, align 4
   %e = load float, ptr %ep, align 4
-  %same_t = fcmp oeq float %t, %want_t
+  %same_t = fcmp oeq float %t, 1.0
   %same_e = fcmp oeq float %e, %want_e
   call void @c_check(i1 %same_t)
   call void @c_check(i1 %same_e)
@@ -525,6 +526,33 @@ verify:
   %nz = load float, ptr %np, align 4
   %oriented = fcmp oeq float %nz, 1.0
   call void @c_check(i1 %oriented)
+  %prev = call float @lml_next_float_down(float %t)
+  %at = call i32 @pbrt_bvh_intersect_p(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t)
+  %before = call i32 @pbrt_bvh_intersect_p(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float %prev)
+  %at_ok = icmp eq i32 %at, 1
+  %before_ok = icmp eq i32 %before, 0
+  call void @c_check(i1 %at_ok)
+  call void @c_check(i1 %before_ok)
+  ; Accumulate both origin offsets, including the mirrored inner instance.
+  store %struct.PbrtInstance zeroinitializer, ptr %outer, align 16
+  store ptr %tlas, ptr %outer, align 8
+  %outer_xf = getelementptr %struct.PbrtInstance, ptr %outer, i64 0, i32 1
+  call void @pbrt_xform_scale(float 1.0, float 1.0, float 1.0, ptr %outer_xf)
+  %nrc = call i32 @pbrt_bvh_build_ex(ptr %nested, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %outer, i32 1, ptr null)
+  %nested_ok = icmp ne i32 %nrc, 0
+  call void @c_check(i1 %nested_ok)
+  br i1 %nested_ok, label %next_level, label %free
+next_level:
+  %nhit = call i32 @pbrt_bvh_intersect(ptr %nested, %struct.Vec3f %ro, %struct.Vec3f %rd, float 1.0, ptr %si)
+  %present = icmp ne i32 %nhit, 0
+  call void @c_check(i1 %present)
+  %nt = load float, ptr %tp, align 4
+  %nt_ok = fcmp oeq float %nt, 1.0
+  call void @c_check(i1 %nt_ok)
+  %nbefore = call i32 @pbrt_bvh_intersect_p(ptr %nested, %struct.Vec3f %ro, %struct.Vec3f %rd, float %prev)
+  %reject = icmp eq i32 %nbefore, 0
+  call void @c_check(i1 %reject)
+  call void @pbrt_bvh_free(ptr %nested)
   br label %free
 free:
   call void @pbrt_bvh_free(ptr %tlas)

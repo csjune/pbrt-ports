@@ -799,9 +799,51 @@ pub fn xform_mul(t1: usize, t2: usize, out: usize) {
     ffi.lml_xform_mul_compensated(t1, t2, out)
 }
 
+fn project_ray_offset(d: rec.Vec3f, delta: rec.Vec3f) -> f32 {
+    let len2 = vec3_len_sq(d)
+    let projection = vec3_dot(d, delta)
+    let inf = mem.f32_from_bits(0x7f800000)
+    if len2 >= mem.f32_from_bits(0x00800000) && len2 < inf && ffi.fabs_f32(projection) < inf {
+        return projection / len2
+    }
+    // Preserve the parameter even if squaring the direction loses its length.
+    let scale = ffi.maxnum_f32(ffi.maxnum_f32(ffi.fabs_f32(d.x), ffi.fabs_f32(d.y)), ffi.fabs_f32(d.z))
+    if scale == 0.0 {
+        return 0.0
+    }
+    let q = vec3_make(d.x / scale, d.y / scale, d.z / scale)
+    return (vec3_dot(q, delta) / vec3_len_sq(q)) / scale
+}
+
+// Invert the rounded subtraction. Return the first representable parent limit
+// that still admits this local hit after the origin shift.
+pub fn restore_ray_parameter(t: f32, dt: f32) -> f32 {
+    if dt == 0.0 {
+        return t
+    }
+    let parent = t + dt
+    if parent - dt < t {
+        return ffi.lml_next_float_up(parent)
+    }
+    let prev = ffi.lml_next_float_down(parent)
+    return if prev - dt >= t { prev } else { parent }
+}
+
+fn shifted_ray_axis(lo: f32, hi: f32, shift: f32) -> f32 {
+    // Adding zero can round an interval outward and move the ray off an edge.
+    if shift == 0.0 {
+        return (lo + hi) * 0.5
+    }
+    return (ffi.lml_next_float_down(lo + shift) + ffi.lml_next_float_up(hi + shift)) * 0.5
+}
+
 // Both forward camera transforms and inverse medium transforms propagate
 // Point3fi error, then offset along the unnormalized transformed direction.
 pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize) {
+    let ignored = mat4_apply_ray_offset(mi, ro, rd, tmax, out_ro, out_rd, out_tmax)
+}
+
+pub fn mat4_apply_ray_offset(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_ro: usize, out_rd: usize, out_tmax: usize) -> f32 {
     let x: f32 = ro.x
     let y: f32 = ro.y
     let z: f32 = ro.z
@@ -932,84 +974,24 @@ pub fn mat4_apply_ray_tmax(mi: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, o
     let dz_xy: f32 = (m20 * rx_d) + dz_y
     let dz: f32 = (m22 * rz_d) + dz_xy
     let rd_m: rec.Vec3f = vec3_make(dx, dy, dz)
-    let dy2: f32 = dy * dy
-    let l01: f32 = (dx * dx) + dy2
-    let l2: f32 = (dz * dz) + l01
-    var lx_f: f32 = 0.0
-    var hx_f: f32 = 0.0
-    var ly_f: f32 = 0.0
-    var hy_f: f32 = 0.0
-    var lz_f: f32 = 0.0
-    var hz_f: f32 = 0.0
-    var tm_f: f32 = 0.0
-    if dx != 0.0 as f32 || dy != 0.0 as f32 || dz != 0.0 as f32 {
-        let wx: f32 = hx1 - lx1
-        let wy: f32 = hy1 - ly1
-        let wz: f32 = hz1 - lz1
-        let oxe: f32 = wx * 0.5 as f32
-        let oye: f32 = wy * 0.5 as f32
-        let oze: f32 = wz * 0.5 as f32
-        let adx: f32 = ffi.fabs_f32(dx)
-        let ady: f32 = ffi.fabs_f32(dy)
-        let adz: f32 = ffi.fabs_f32(dz)
-        let t1: f32 = ady * oye
-        let t01: f32 = (adx * oxe) + t1
-        let num = (adz * oze) + t01
-        let inf = mem.f32_from_bits(0x7f800000)
-        var dt: f32 = 0.0
-        if l2 >= mem.f32_from_bits(0x00800000) && l2 < inf && num < inf {
-            dt = num / l2
-        } else {
-            // Squaring a finite direction can overflow or underflow.
-            let scale = ffi.maxnum_f32(ffi.maxnum_f32(adx, ady), adz)
-            let qx = adx / scale
-            let qy = ady / scale
-            let qz = adz / scale
-            let proj = (qx * oxe + qy * oye) + qz * oze
-            let len2 = (qx * qx + qy * qy) + qz * qz
-            dt = (proj / len2) / scale
-        }
-        let ddx: f32 = dx * dt
-        let ddy: f32 = dy * dt
-        let ddz: f32 = dz * dt
-        let lx_p: f32 = lx1 + ddx
-        let hx_p: f32 = hx1 + ddx
-        let ly_p: f32 = ly1 + ddy
-        let hy_p: f32 = hy1 + ddy
-        let lz_p: f32 = lz1 + ddz
-        let hz_p: f32 = hz1 + ddz
-        let lx2: f32 = ffi.lml_next_float_down(lx_p)
-        let hx2: f32 = ffi.lml_next_float_up(hx_p)
-        let ly2: f32 = ffi.lml_next_float_down(ly_p)
-        let hy2: f32 = ffi.lml_next_float_up(hy_p)
-        let lz2: f32 = ffi.lml_next_float_down(lz_p)
-        let hz2: f32 = ffi.lml_next_float_up(hz_p)
-        let tm_new: f32 = tmax - dt
-        lx_f = lx2
-        hx_f = hx2
-        ly_f = ly2
-        hy_f = hy2
-        lz_f = lz2
-        hz_f = hz2
-        tm_f = tm_new
-    } else {
-        lx_f = lx1
-        hx_f = hx1
-        ly_f = ly1
-        hy_f = hy1
-        lz_f = lz1
-        hz_f = hz1
-        tm_f = tmax
+    let original = vec3_make((lx1 + hx1) * 0.5, (ly1 + hy1) * 0.5, (lz1 + hz1) * 0.5)
+    var ro_m = original
+    var offset: f32 = 0.0
+    if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+        let error_value = vec3_make((hx1 - lx1) * 0.5, (hy1 - ly1) * 0.5, (hz1 - lz1) * 0.5)
+        let ad = vec3_make(ffi.fabs_f32(dx), ffi.fabs_f32(dy), ffi.fabs_f32(dz))
+        let dt = project_ray_offset(ad, error_value)
+        let ox = shifted_ray_axis(lx1, hx1, dx * dt)
+        let oy = shifted_ray_axis(ly1, hy1, dy * dt)
+        let oz = shifted_ray_axis(lz1, hz1, dz * dt)
+        ro_m = vec3_make(ox, oy, oz)
+        // Use the actual displacement of the rounded interval midpoint.
+        offset = ffi.maxnum_f32(0.0, project_ray_offset(rd_m, vec3_sub(ro_m, original)))
     }
-    let sx: f32 = lx_f + hx_f
-    let sy: f32 = ly_f + hy_f
-    let sz: f32 = lz_f + hz_f
-    let ox: f32 = sx * 0.5 as f32
-    let oy: f32 = sy * 0.5 as f32
-    let ro_m: rec.Vec3f = vec3_make(ox, oy, sz * 0.5 as f32)
     codec.write_vec3f(out_ro, ro_m)
     codec.write_vec3f(out_rd, rd_m)
-    mem.store_f32(out_tmax, tm_f)
+    mem.store_f32(out_tmax, tmax - offset)
+    return offset
 }
 
 // Transform::ApplyInverse(Point3f) groups z with translation. The caller

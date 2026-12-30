@@ -1222,7 +1222,93 @@ declare float @lml_next_float_down(float) nounwind memory(none)
 
 ; Both forward camera transforms and inverse medium transforms propagate
 ; Point3fi error, then offset along the unnormalized transformed direction.
+; Project a displacement without losing the parameter when a transformed
+; direction is too small or too large to square.
+define internal float @project_ray_offset(%struct.Vec3f %d, %struct.Vec3f %delta) nounwind memory(none) alwaysinline {
+entry:
+  %l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %d)
+  %num = call float @pbrt_vec3_dot(%struct.Vec3f %d, %struct.Vec3f %delta)
+  %an = call float @llvm.fabs.f32(float %num)
+  %normal = fcmp oge float %l2, f0x00800000
+  %finite_l2 = fcmp olt float %l2, f0x7F800000
+  %finite_num = fcmp olt float %an, f0x7F800000
+  %finite = and i1 %finite_l2, %finite_num
+  %ordinary = and i1 %normal, %finite
+  br i1 %ordinary, label %direct, label %scaled
+direct:
+  %plain = fdiv float %num, %l2
+  ret float %plain
+scaled:
+  %x = extractvalue %struct.Vec3f %d, 0
+  %y = extractvalue %struct.Vec3f %d, 1
+  %z = extractvalue %struct.Vec3f %d, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %axy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %scale = call float @llvm.maxnum.f32(float %axy, float %az)
+  %empty = fcmp oeq float %scale, 0.0
+  br i1 %empty, label %zero, label %rescale
+zero:
+  ret float 0.0
+rescale:
+  %qx = fdiv float %x, %scale
+  %qy = fdiv float %y, %scale
+  %qz = fdiv float %z, %scale
+  %q = call %struct.Vec3f @pbrt_vec3_make(float %qx, float %qy, float %qz)
+  %qnum = call float @pbrt_vec3_dot(%struct.Vec3f %q, %struct.Vec3f %delta)
+  %ql2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %q)
+  %param = fdiv float %qnum, %ql2
+  %stable = fdiv float %param, %scale
+  ret float %stable
+}
+
+; Invert the rounded subtraction. Find the first parent limit that admits
+; this local hit after the origin shift.
+define dso_local float @pbrt_restore_ray_parameter(float %t, float %dt) nounwind memory(none) alwaysinline {
+entry:
+  %zero = fcmp oeq float %dt, 0.0
+  br i1 %zero, label %same, label %restore
+same:
+  ret float %t
+restore:
+  %parent = fadd float %t, %dt
+  %again = fsub float %parent, %dt
+  %below = fcmp olt float %again, %t
+  br i1 %below, label %up, label %check_prev
+up:
+  %next = call float @lml_next_float_up(float %parent)
+  ret float %next
+check_prev:
+  %prev = call float @lml_next_float_down(float %parent)
+  %back = fsub float %prev, %dt
+  %admit = fcmp oge float %back, %t
+  %answer = select i1 %admit, float %prev, float %parent
+  ret float %answer
+}
+
+; Adding zero can round an interval outward and move the ray off an edge.
+define internal float @shifted_ray_axis(float %lo, float %hi, float %shift) nounwind memory(none) alwaysinline {
+entry:
+  %zero = fcmp oeq float %shift, 0.0
+  %l = fadd float %lo, %shift
+  %h = fadd float %hi, %shift
+  %lr = call float @lml_next_float_down(float %l)
+  %hr = call float @lml_next_float_up(float %h)
+  %a = select i1 %zero, float %lo, float %lr
+  %b = select i1 %zero, float %hi, float %hr
+  %sum = fadd float %a, %b
+  %result = fmul float %sum, 0.5
+  ret float %result
+}
+
 define dso_local void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax) nounwind memory(argmem: readwrite) {
+entry:
+  %dt = call float @pbrt_mat4_apply_ray_offset(ptr %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_ro, ptr %out_rd, ptr %out_tmax)
+  ret void
+}
+
+define dso_local float @pbrt_mat4_apply_ray_offset(ptr noalias readonly captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_ro, ptr noalias captures(none) %out_rd, ptr noalias captures(none) %out_tmax) nounwind memory(argmem: readwrite) {
 entry:
   %x = extractvalue %struct.Vec3f %ro, 0
   %y = extractvalue %struct.Vec3f %ro, 1
@@ -1390,11 +1476,13 @@ after_w:
   %dz_product = fmul float %m22, %rz_d
   %dz = fadd float %dz_product, %dz_xy
   %rd_m = call %struct.Vec3f @pbrt_vec3_make(float %dx, float %dy, float %dz)
-  %dy2 = fmul float %dy, %dy
-  %l01_product = fmul float %dx, %dx
-  %l01 = fadd float %l01_product, %dy2
-  %l2_product = fmul float %dz, %dz
-  %l2 = fadd float %l2_product, %l01
+  %sx = fadd float %lx1, %hx1
+  %sy = fadd float %ly1, %hy1
+  %sz = fadd float %lz1, %hz1
+  %ox = fmul float %sx, 0.5
+  %oy = fmul float %sy, 0.5
+  %oz = fmul float %sz, 0.5
+  %original = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %oz)
   %abs_x = call float @llvm.fabs.f32(float %dx)
   %abs_y = call float @llvm.fabs.f32(float %dy)
   %abs_z = call float @llvm.fabs.f32(float %dz)
@@ -1402,7 +1490,6 @@ after_w:
   %scale = call float @llvm.maxnum.f32(float %xy_max, float %abs_z)
   %nonzero = fcmp ogt float %scale, 0.0
   br i1 %nonzero, label %project, label %done
-
 project:
   %wx = fsub float %hx1, %lx1
   %wy = fsub float %hy1, %ly1
@@ -1410,79 +1497,29 @@ project:
   %oxe = fmul float %wx, 0.5
   %oye = fmul float %wy, 0.5
   %oze = fmul float %wz, 0.5
-  %t1 = fmul float %abs_y, %oye
-  %t01_product = fmul float %abs_x, %oxe
-  %t01 = fadd float %t01_product, %t1
-  %num_product = fmul float %abs_z, %oze
-  %num = fadd float %num_product, %t01
-  %normal = fcmp oge float %l2, f0x00800000
-  %finite_l2 = fcmp olt float %l2, f0x7F800000
-  %finite_num = fcmp olt float %num, f0x7F800000
-  %finite = and i1 %finite_l2, %finite_num
-  %ordinary = and i1 %normal, %finite
-  br i1 %ordinary, label %direct, label %scaled
-direct:
-  %plain = fdiv float %num, %l2
-  br label %offset_o
-scaled:
-  ; Preserve the parameterization if squaring a finite direction loses its length.
-  %qx = fdiv float %abs_x, %scale
-  %qy = fdiv float %abs_y, %scale
-  %qz = fdiv float %abs_z, %scale
-  %xx = fmul float %qx, %qx
-  %yy = fmul float %qy, %qy
-  %zz = fmul float %qz, %qz
-  %xy = fadd float %xx, %yy
-  %ql2 = fadd float %xy, %zz
-  %qx_err = fmul float %qx, %oxe
-  %qy_err = fmul float %qy, %oye
-  %qz_err = fmul float %qz, %oze
-  %qxy = fadd float %qx_err, %qy_err
-  %qnum = fadd float %qxy, %qz_err
-  %param = fdiv float %qnum, %ql2
-  %stable = fdiv float %param, %scale
-  br label %offset_o
-offset_o:
-  %dt = phi float [ %plain, %direct ], [ %stable, %scaled ]
-
+  %err = call %struct.Vec3f @pbrt_vec3_make(float %oxe, float %oye, float %oze)
+  %ad = call %struct.Vec3f @pbrt_vec3_make(float %abs_x, float %abs_y, float %abs_z)
+  %dt = call float @project_ray_offset(%struct.Vec3f %ad, %struct.Vec3f %err)
   %ddx = fmul float %dx, %dt
   %ddy = fmul float %dy, %dt
   %ddz = fmul float %dz, %dt
-  %lx_p = fadd float %lx1, %ddx
-  %hx_p = fadd float %hx1, %ddx
-  %ly_p = fadd float %ly1, %ddy
-  %hy_p = fadd float %hy1, %ddy
-  %lz_p = fadd float %lz1, %ddz
-  %hz_p = fadd float %hz1, %ddz
-  %lx2 = call float @lml_next_float_down(float %lx_p)
-  %hx2 = call float @lml_next_float_up(float %hx_p)
-  %ly2 = call float @lml_next_float_down(float %ly_p)
-  %hy2 = call float @lml_next_float_up(float %hy_p)
-  %lz2 = call float @lml_next_float_down(float %lz_p)
-  %hz2 = call float @lml_next_float_up(float %hz_p)
-  %tm_new = fsub float %tmax, %dt
+  %x2 = call float @shifted_ray_axis(float %lx1, float %hx1, float %ddx)
+  %y2 = call float @shifted_ray_axis(float %ly1, float %hy1, float %ddy)
+  %z2 = call float @shifted_ray_axis(float %lz1, float %hz1, float %ddz)
+  %shifted = call %struct.Vec3f @pbrt_vec3_make(float %x2, float %y2, float %z2)
+  ; Use the actual displacement of the rounded interval midpoint.
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %shifted, %struct.Vec3f %original)
+  %actual = call float @project_ray_offset(%struct.Vec3f %rd_m, %struct.Vec3f %delta)
+  %positive = call float @llvm.maxnum.f32(float %actual, float 0.0)
   br label %done
-
 done:
-  %lx_f = phi float [ %lx1, %after_w ], [ %lx2, %offset_o ]
-  %hx_f = phi float [ %hx1, %after_w ], [ %hx2, %offset_o ]
-  %ly_f = phi float [ %ly1, %after_w ], [ %ly2, %offset_o ]
-  %hy_f = phi float [ %hy1, %after_w ], [ %hy2, %offset_o ]
-  %lz_f = phi float [ %lz1, %after_w ], [ %lz2, %offset_o ]
-  %hz_f = phi float [ %hz1, %after_w ], [ %hz2, %offset_o ]
-  %tm_f = phi float [ %tmax, %after_w ], [ %tm_new, %offset_o ]
-
-  %sx = fadd float %lx_f, %hx_f
-  %sy = fadd float %ly_f, %hy_f
-  %sz = fadd float %lz_f, %hz_f
-  %ox = fmul float %sx, 0.5
-  %oy = fmul float %sy, 0.5
-  %oz = fmul float %sz, 0.5
-  %ro_m = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %oz)
+  %ro_m = phi %struct.Vec3f [ %original, %after_w ], [ %shifted, %project ]
+  %offset = phi float [ 0.0, %after_w ], [ %positive, %project ]
+  %tm_f = fsub float %tmax, %offset
   store %struct.Vec3f %ro_m, ptr %out_ro, align 4
   store %struct.Vec3f %rd_m, ptr %out_rd, align 4
   store float %tm_f, ptr %out_tmax, align 4
-  ret void
+  ret float %offset
 }
 
 ; Transform::ApplyInverse(Point3f) groups z with translation. The caller

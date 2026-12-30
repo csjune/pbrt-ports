@@ -130,15 +130,16 @@ fn test_p5_shapes() {
 
 // Change the ray scale independently of the transverse plane. A distant
 // origin also tests a unit step which rounds to zero on addition.
-fn curve_check_scale(d: f64, s: f64, distant: bool) {
+fn curve_check_scale(d: f64, s: f64, distant: bool, height: f64) {
     let cv = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     mem.fill(cv, 0, layout.PBRT_CURVE_SIZE)
-    let y: f64 = if distant { 0.0 } else { 2.0 * d }
+    let local_y: f64 = if height > 0.0 { height } else { 2.0 * d }
+    let y: f64 = if distant { 0.0 } else { local_y }
     let oy: f64 = if distant { d } else { 0.0 }
     let dy: f64 = if distant { -1.0 } else { d }
     let width = s * 0.25
-    let expected: f64 = if distant { d } else { 2.0 }
+    let expected: f64 = if distant { d } else { y / d }
     let early = expected * 0.5
     let late = expected * 1.5
     let ro = rec.Vec3f { x: 0.0, y: oy, z: 0.0 }
@@ -168,6 +169,8 @@ fn curve_check_scale(d: f64, s: f64, distant: bool) {
             let wo = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
             let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
             let dv = codec.read_vec3f(si + layout.SURFACE_INTERACTION_DPDV)
+            p5_chk(curves.curve_intersect_p(cv, ro, rd, t) == 1)
+            p5_chk(curves.curve_intersect_p(cv, ro, rd, ffi.lml_next_double_down(t)) == 0)
             p5_chk(ffi.fabs_f64(t / expected - 1.0) < 1e-5)
             p5_chk(uv.x == 0.5 && uv.y == 0.5)
             p5_chk(wo.y == (if distant { 1.0 as f64 } else { -1.0 as f64 }))
@@ -182,12 +185,15 @@ fn test_p5_curve_extreme() {
     p5_begin(mem.literal("phase5/curve_extreme_scales"))
     let large = ffi.lml_ldexp(1.0, 560)
     let small = 1.0 / large
-    curve_check_scale(1.0, 1.0, false)
-    curve_check_scale(large, 1.0, false)
-    curve_check_scale(small, 1.0, false)
-    curve_check_scale(large, large, false)
-    curve_check_scale(small, small, false)
-    curve_check_scale(large, 1.0, true)
+    curve_check_scale(1.0, 1.0, false, 0.0)
+    curve_check_scale(large, 1.0, false, 0.0)
+    curve_check_scale(small, 1.0, false, 0.0)
+    curve_check_scale(large, large, false, 0.0)
+    curve_check_scale(small, small, false, 0.0)
+    curve_check_scale(large, 1.0, true, 0.0)
+    curve_check_scale(large * 1.0625, 1.0, false, 1.015625)
+    curve_check_scale(large * 2.3125, 1.0, false, 1.21875)
+    curve_check_scale(small / 1.625, 1.0, false, 1.0)
     p5_end()
 }
 
@@ -299,11 +305,15 @@ fn test_p5_curve() {
     mem.store_f64(c6, 0.25)
     mem.store_f64(c7, 0.5)
     mem.store_i32(c12, 1)
-    let split_hit: i32 = curves.curve_intersect(cv, 0, rec.Vec3f { x: -0.3700000047683716, y: 0.14000000059604645, z: -1.5 }, rec.Vec3f { x: 0.17000000178813934, y: -0.07999999821186066, z: 1.2000000476837158 }, 10.0, si)
+    let split_ro = rec.Vec3f { x: -0.3700000047683716, y: 0.14000000059604645, z: -1.5 }
+    let split_rd = rec.Vec3f { x: 0.17000000178813934, y: -0.07999999821186066, z: 1.2000000476837158 }
+    let split_hit: i32 = curves.curve_intersect(cv, 0, split_ro, split_rd, 10.0, si)
     p5_chk(split_hit == 1)
     let split_t: f64 = mem.load_f64(tp)
     let split_du: f64 = mem.load_f64(dup)
-    p5_chk(split_t == 1.3388921339349218)
+    p5_chk(split_t == 1.3388921339349225)
+    p5_chk(curves.curve_intersect_p(cv, split_ro, split_rd, split_t) == 1)
+    p5_chk(curves.curve_intersect_p(cv, split_ro, split_rd, ffi.lml_next_double_down(split_t)) == 0)
     p5_chk(split_du == 2.094685069048386)
     let split_err: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_ERROR)
     p5_chk(split_err == 0.17631377214244182)

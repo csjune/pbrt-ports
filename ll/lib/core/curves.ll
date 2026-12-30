@@ -36,7 +36,8 @@
   float 0.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 1.0, float 0.0,
   float 0.0, float 0.0, float 0.0, float 1.0], align 32
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
-declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
+declare float @pbrt_restore_ray_parameter(float, float) nounwind memory(none)
+declare float @pbrt_mat4_apply_ray_offset(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { float, float } @pbrt_hair_sincos(float) nounwind memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
@@ -162,7 +163,7 @@ entry:
 }
 
 ; Fast <4 x float> SoA ray-space box overlap check (Y-first, then X, then Z)
-define internal i1 @cp4_overlaps_ray_v4(<4 x float> %vx, <4 x float> %vy, <4 x float> %vz, float %hw, float %zmax) nounwind memory(none) alwaysinline {
+define internal i1 @cp4_overlaps_ray_v4(<4 x float> %vx, <4 x float> %vy, <4 x float> %vz, float %hw, float %ray_len, float %scale, float %tmax) nounwind memory(none) alwaysinline {
 entry:
   %nhw = fneg float %hw
   %ys1 = shufflevector <4 x float> %vy, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
@@ -205,8 +206,11 @@ chk_z:
   %mnz = extractelement <4 x float> %zmn2, i32 0
   %mxz = extractelement <4 x float> %zmx2, i32 0
   %oz0 = fcmp oge float %mxz, %nhw
-  %zlim = fadd float %zmax, %hw
-  %oz1 = fcmp ole float %mnz, %zlim
+  ; Compare the bound in the same units as the returned parameter.
+  %zmin = fsub float %mnz, %hw
+  %local = fdiv float %zmin, %ray_len
+  %near = fdiv float %local, %scale
+  %oz1 = fcmp ole float %near, %tmax
   %oz = and i1 %oz0, %oz1
   ret i1 %oz
 
@@ -740,7 +744,7 @@ define internal float @curve_lerp(float %u, float %a, float %b) nounwind memory(
   ret float %v
 }
 
-define internal i32 @curve_subdiv_hot(<4 x float> %rx, <4 x float> %ry, <4 x float> %rz, ptr readonly captures(none) %curve, %struct.Vec3f %dir, float %ray_len, float %tmax_in, float %ray_scale, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind noinline cold memory(argmem: readwrite) {
+define internal i32 @curve_subdiv_hot(<4 x float> %rx, <4 x float> %ry, <4 x float> %rz, ptr readonly captures(none) %curve, %struct.Vec3f %dir, float %ray_len, float %tmax_in, float %ray_scale, float %offset, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_local, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind noinline cold memory(argmem: readwrite) {
 entry:
   %leaf_d = alloca %struct.Vec3f, align 4
   %st_x = alloca [12 x <4 x float>], align 16
@@ -850,15 +854,14 @@ subdivide:
   %smid = fmul float %smid0, 0.5
   %wmid = call float @curve_lerp(float %smid, float %w0, float %w1)
   %dm1 = sub nuw nsw i32 %dep, 1
-  %zm_sub = fmul float %ray_len, %tmax_in
 
   %wm0 = call float @fmax_s(float %w_a, float %wmid)
   %hw0 = fmul float %wm0, 0.5
   %wm1 = call float @fmax_s(float %wmid, float %w_b)
   %hw1 = fmul float %wm1, 0.5
 
-  %ov0 = call i1 @cp4_overlaps_ray_v4(<4 x float> %lx, <4 x float> %ly, <4 x float> %lz, float %hw0, float %zm_sub)
-  %ov1 = call i1 @cp4_overlaps_ray_v4(<4 x float> %rx_s, <4 x float> %ry_s, <4 x float> %rz_s, float %hw1, float %zm_sub)
+  %ov0 = call i1 @cp4_overlaps_ray_v4(<4 x float> %lx, <4 x float> %ly, <4 x float> %lz, float %hw0, float %ray_len, float %ray_scale, float %tmax_in)
+  %ov1 = call i1 @cp4_overlaps_ray_v4(<4 x float> %rx_s, <4 x float> %ry_s, <4 x float> %rz_s, float %hw1, float %ray_len, float %ray_scale, float %tmax_in)
   br i1 %ov0, label %sub_chk_push1, label %sub_only1
 
 sub_chk_push1:
@@ -1029,9 +1032,10 @@ eval_xy:
 
 chk_z:
   %pcz = extractvalue %struct.Vec3f %pc, 2
-  %z_lim = fmul float %ray_len, %tmax_in
+  %t_hit = fdiv float %pcz, %ray_len
+  %unscaled = fdiv float %t_hit, %ray_scale
   %z_lt0 = fcmp ult float %pcz, 0.0
-  %z_gt = fcmp ugt float %pcz, %z_lim
+  %z_gt = fcmp ugt float %unscaled, %tmax_in
   %z_bad = or i1 %z_lt0, %z_gt
   br i1 %z_bad, label %pop_chk, label %got_hit
 
@@ -1039,7 +1043,6 @@ got_hit:
   br i1 %is_shadow, label %ret_one, label %record_best
 
 record_best:
-  %t_hit = fdiv float %pcz, %ray_len
   %farther = fcmp ugt float %t_hit, %tmax_cur
   %have_hit = icmp ne i32 %hit_any, 0
   %worse = and i1 %farther, %have_hit
@@ -1098,7 +1101,10 @@ loop_done:
   br i1 %got_any, label %store_hit, label %ret0
 
 store_hit:
-  %reported_t = fdiv float %tmax_pop, %ray_scale
+  ; The interaction is evaluated with the shifted, scaled local ray.
+  store float %tmax_pop, ptr %out_local, align 4
+  %local_t = fdiv float %tmax_pop, %ray_scale
+  %reported_t = call float @pbrt_restore_ray_parameter(float %local_t, float %offset)
   store float %reported_t, ptr %out_t, align 4
   store float %bs_pop, ptr %out_s, align 4
   store float %bv_pop, ptr %out_v, align 4
@@ -1145,7 +1151,7 @@ divide:
 
 ; Project the actual sub-curve (not the parent chord) with v4 LookAt.
 ; Direct callers without a transform still need the identity ray offset.
-define internal float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame) nounwind memory(argmem: readwrite) {
+define internal float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame, ptr %out_offset) nounwind memory(argmem: readwrite) {
 entry:
   %unused = alloca float, align 4
   %fbx = alloca %struct.Vec3f, align 4
@@ -1155,7 +1161,8 @@ entry:
   %identity = icmp eq ptr %xf, null
   %inv = getelementptr float, ptr %xf, i64 16
   %matrix = select i1 %identity, ptr @curve_identity, ptr %inv
-  call void @pbrt_mat4_apply_ray_tmax(ptr %matrix, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %origin, ptr %direction, ptr %unused)
+  %offset = call float @pbrt_mat4_apply_ray_offset(ptr %matrix, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %origin, ptr %direction, ptr %unused)
+  store float %offset, ptr %out_offset, align 4
   %o = load %struct.Vec3f, ptr %origin, align 4
   %raw_d = load %struct.Vec3f, ptr %direction, align 4
   ; Preserve the same ray segment when its squared length is unrepresentable.
@@ -1219,23 +1226,24 @@ project:
   ret float %scale
 }
 
-define dso_local i32 @pbrt_curve_intersect_hot(ptr readonly captures(none) %id, ptr readonly captures(none) %base, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind memory(argmem: readwrite) {
+define dso_local i32 @pbrt_curve_intersect_hot(ptr readonly captures(none) %id, ptr readonly captures(none) %base, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_local, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind memory(argmem: readwrite) {
 entry:
   %tmp = alloca %struct.PbrtCurve, align 8
   %idx = load i32, ptr %id, align 4
   %idx64 = zext i32 %idx to i64
   %curve = call ptr @pbrt_curve_resolve(ptr %base, i64 %idx64, ptr %tmp)
-  %hit = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
+  %hit = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t, ptr %out_local, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
   ret i32 %hit
 }
 
-define dso_local i32 @pbrt_curve_intersect_raw(ptr readonly captures(none) %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind memory(argmem: readwrite) {
+define dso_local i32 @pbrt_curve_intersect_raw(ptr readonly captures(none) %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_local, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind memory(argmem: readwrite) {
 entry:
+  %offset_p = alloca float, align 4
   %origin = alloca %struct.Vec3f, align 4
   %direction = alloca %struct.Vec3f, align 4
   %seg = alloca [4 x %struct.Vec3f], align 4
   %frame = alloca [32 x float], align 32
-  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
+  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame, ptr %offset_p)
   %d = load %struct.Vec3f, ptr %direction, align 4
   %len = call float @pbrt_vec3_len(%struct.Vec3f %d)
   %pw0 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 4
@@ -1287,12 +1295,12 @@ project:
   %z3 = extractvalue %struct.Vec3f %p3, 2
   %rz3 = insertelement <4 x float> %rz2, float %z3, i32 3
   %hw = fmul float %width, 0.5
-  %scaled_max = fmul float %tmax, %ray_scale
-  %z = fmul float %len, %scaled_max
-  %overlap = call i1 @cp4_overlaps_ray_v4(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, float %hw, float %z)
+  %offset = load float, ptr %offset_p, align 4
+  %limit = fsub float %tmax, %offset
+  %overlap = call i1 @cp4_overlaps_ray_v4(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, float %hw, float %len, float %ray_scale, float %limit)
   br i1 %overlap, label %trace, label %miss
 trace:
-  %hit = call i32 @curve_subdiv_hot(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, ptr %curve, %struct.Vec3f %d, float %len, float %scaled_max, float %ray_scale, ptr %out_t, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
+  %hit = call i32 @curve_subdiv_hot(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, ptr %curve, %struct.Vec3f %d, float %len, float %limit, float %ray_scale, float %offset, ptr %out_t, ptr %out_local, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
   ret i32 %hit
 miss:
   ret i32 0
@@ -1348,14 +1356,15 @@ entry:
 }
 
 ; Deferred SurfaceInteraction construction (called AT MOST ONCE per ray on final winning curve!)
-define dso_local void @pbrt_curve_fill_si(ptr readonly captures(none) %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t_hit, float %u_hit, float %v_hit, float %hw_hit, %struct.Vec3f %nhit, ptr noalias writeonly captures(none) %out_si) nounwind memory(argmem: readwrite) {
+define dso_local void @pbrt_curve_fill_si(ptr readonly captures(none) %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t_hit, float %local_t, float %u_hit, float %v_hit, float %hw_hit, %struct.Vec3f %nhit, ptr noalias writeonly captures(none) %out_si) nounwind memory(argmem: readwrite) {
 entry:
+  %offset_p = alloca float, align 4
   %origin = alloca %struct.Vec3f, align 4
   %direction = alloca %struct.Vec3f, align 4
   %seg = alloca [4 x %struct.Vec3f], align 4
   %frame = alloca [32 x float], align 32
   %parent_du = alloca %struct.Vec3f, align 4
-  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
+  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame, ptr %offset_p)
   %o = load %struct.Vec3f, ptr %origin, align 4
   %d = load %struct.Vec3f, ptr %direction, align 4
   %xp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 18
@@ -1422,8 +1431,7 @@ normal:
 
   ; Point3fi rounds both the object-space hit and the transformed
   ; interval. Identity transforms still propagate the input uncertainty.
-  %scaled_t = fmul float %t_hit, %ray_scale
-  %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %scaled_t)
+  %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %local_t)
   %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %dt)
   %radius = call %struct.Vec3f @pbrt_vec3_make(float %hw_hit, float %hw_hit, float %hw_hit)
   %obj = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %point, %struct.Vec3f %radius)
@@ -1492,6 +1500,7 @@ normal:
 
 define dso_local i32 @pbrt_curve_intersect(ptr readonly captures(none) %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias writeonly captures(none) %out_si) nounwind memory(argmem: readwrite) {
 entry:
+  %local_p = alloca float, align 4
   %t_a = alloca float, align 4
   %s_a = alloca float, align 4
   %v_a = alloca float, align 4
@@ -1506,21 +1515,22 @@ go:
   br i1 %is_sh, label %do_sh, label %do_hit
 
 do_sh:
-  %rs = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %rs = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null)
   ret i32 %rs
 
 do_hit:
-  %rh = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %t_a, ptr %s_a, ptr %v_a, ptr %hw_a, ptr %nh_a)
+  %rh = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %t_a, ptr %local_p, ptr %s_a, ptr %v_a, ptr %hw_a, ptr %nh_a)
   %ok = icmp ne i32 %rh, 0
   br i1 %ok, label %fill, label %ret0
 
 fill:
+  %local = load float, ptr %local_p, align 4
   %th = load float, ptr %t_a, align 4
   %sh = load float, ptr %s_a, align 4
   %vh = load float, ptr %v_a, align 4
   %hwh = load float, ptr %hw_a, align 4
   %nh = load %struct.Vec3f, ptr %nh_a, align 4
-  call void @pbrt_curve_fill_si(ptr %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %th, float %sh, float %vh, float %hwh, %struct.Vec3f %nh, ptr %out_si)
+  call void @pbrt_curve_fill_si(ptr %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %th, float %local, float %sh, float %vh, float %hwh, %struct.Vec3f %nh, ptr %out_si)
   ret i32 1
 
 ret0:
@@ -1533,7 +1543,7 @@ entry:
   br i1 %bad, label %ret0, label %go
 
 go:
-  %r = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %r = call i32 @pbrt_curve_intersect_raw(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null)
   ret i32 %r
 
 ret0:

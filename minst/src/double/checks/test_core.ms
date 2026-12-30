@@ -171,16 +171,32 @@ fn test_instance_hit_bounds(mirror: bool) {
             if found {
                 let next: f64 = ffi.lml_next_double_up(1.0)
                 let ulp: f64 = next - 1.0
-                let want_t: f64 = 1.0 - (4.0 * ulp)
                 let want_e: f64 = 6.75 * ulp
                 let t: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
                 let e: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_ERROR + layout.VEC3F_Z)
-                let same_t: bool = t == want_t
+                let same_t: bool = t == 1.0
                 let same_e: bool = e == want_e
                 c_check(same_t)
                 c_check(same_e)
                 let nz: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_NORMAL + layout.VEC3F_Z)
                 c_check(nz == 1.0)
+                let before = ffi.lml_next_double_down(t)
+                c_check(bvh.bvh_intersect_p(tlas, ro, rd, t) == 1)
+                c_check(bvh.bvh_intersect_p(tlas, ro, rd, before) == 0)
+                // Accumulate both origin offsets, including the mirrored inner instance.
+                let nested = mem.stack(layout.PBRT_BVH_SIZE, 16)
+                let outer = mem.stack(layout.PBRT_INSTANCE_SIZE, 16)
+                codec.write_pbrt_instance(outer, rec.zero_pbrt_instance())
+                mem.store_usize(outer, tlas)
+                linalg_shims.xform_scale(1.0, 1.0, 1.0, outer + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+                let nested_ok = bvh.bvh_build_ex(nested, 0, 0, 0, 0, 0, 0, outer, 1, 0) != 0
+                c_check(nested_ok)
+                if nested_ok {
+                    c_check(bvh.bvh_intersect(nested, ro, rd, 1.0, si) != 0)
+                    c_check(mem.load_f64(si + layout.SURFACE_INTERACTION_T) == 1.0)
+                    c_check(bvh.bvh_intersect_p(nested, ro, rd, before) == 0)
+                    bvh.bvh_free(nested)
+                }
             }
             bvh.bvh_free(tlas)
         }

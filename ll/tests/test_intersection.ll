@@ -740,6 +740,14 @@ fail:
 
 ; Two same-cell faces must remain together. Distinct treelets use upper SAH
 ; (x here), even when the high Morton bit orders them by y and the cap is 255.
+@instance_parameter_name = private unnamed_addr constant [32 x i8] c"intersection/instance_parameter\00"
+@instance_parameter_src = private unnamed_addr constant [245 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AObjectBegin \22item\22\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -2 8388612 2 -2 8388612 0 2 8388612] \22integer faceIndices\22 [17]\0AObjectEnd\0ATranslate 0 0 -8388608\0AObjectInstance \22item\22\0A\00"
+@animated_edge_name = private unnamed_addr constant [27 x i8] c"intersection/animated_edge\00"
+@animated_edge_src = private unnamed_addr constant [348 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AObjectBegin \22item\22\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -2 8388612 2 -2 8388612 0 2 8388612] \22integer faceIndices\22 [17]\0AObjectEnd\0ATranslate 0 0 -8388608\0AActiveTransform StartTime Translate -1 0 0 ActiveTransform EndTime Translate 1 0 0 ActiveTransform All\0AObjectInstance \22item\22\0A\00"
+@instance_behind_name = private unnamed_addr constant [29 x i8] c"intersection/instance_behind\00"
+@instance_behind_src = private unnamed_addr constant [327 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -2 4 2 -2 4 0 2 4] \22integer faceIndices\22 [31]\0AObjectBegin \22item\22\0AShape \22trianglemesh\22 \22point3 P\22 [-2 -2 8388613 2 -2 8388613 0 2 8388613] \22integer faceIndices\22 [17]\0AObjectEnd\0ATranslate 0 0 -8388608\0AObjectInstance \22item\22\0A\00"
+@curve_parameter_name = private unnamed_addr constant [29 x i8] c"intersection/curve_parameter\00"
+@curve_parameter_src = private unnamed_addr constant [296 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AObjectBegin \22strand\22\0AShape \22curve\22 \22string type\22 \22flat\22 \22integer splitdepth\22 0 \22float width\22 0.5 \22point3 P\22 [0 -1.5 1048580 0 -0.5 1048580 0 0.5 1048580 0 1.5 1048580]\0AObjectEnd\0ATranslate 0 0 -1048576\0AObjectInstance \22strand\22\0A\00"
 @sah_world_order_name = private unnamed_addr constant [29 x i8] c"intersection/sah_world_order\00"
 @sah_world_order_src = private unnamed_addr constant [330 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22sah\22 \22integer maxnodeprims\22 255\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-4.25 -4 4 3.75 -4 4 -0.25 4 4 -4 -4 4 4 -4 4 0 4 4 -3.75 -4 4 4.25 -4 4 0.25 4 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8] \22integer faceIndices\22 [31 41 51]\0A\00"
 @sah_prototype_order_name = private unnamed_addr constant [33 x i8] c"intersection/sah_prototype_order\00"
@@ -809,6 +817,14 @@ entry:
   call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)
   %wide_h = call i32 @hlbvh_wide()
   call void @lml_test_record(ptr @hlbvh_wide_name, i32 %wide_h)
+  %instance_parameter = call i32 @edge_scene(ptr @instance_parameter_src, i32 17)
+  call void @lml_test_record(ptr @instance_parameter_name, i32 %instance_parameter)
+  %animated_edge = call i32 @edge_scene(ptr @animated_edge_src, i32 17)
+  call void @lml_test_record(ptr @animated_edge_name, i32 %animated_edge)
+  %instance_behind = call i32 @edge_scene(ptr @instance_behind_src, i32 31)
+  call void @lml_test_record(ptr @instance_behind_name, i32 %instance_behind)
+  %curve_parameter = call i32 @edge_scene(ptr @curve_parameter_src, i32 0)
+  call void @lml_test_record(ptr @curve_parameter_name, i32 %curve_parameter)
   %sah_world_order = call i32 @edge_scene(ptr @sah_world_order_src, i32 51)
   call void @lml_test_record(ptr @sah_world_order_name, i32 %sah_world_order)
   %sah_prototype_order = call i32 @edge_scene(ptr @sah_prototype_order_src, i32 31)

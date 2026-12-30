@@ -1422,6 +1422,38 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, SparseWindowEndpoints) {
+    Bounds2f b(Point2f(0, 0), Point2f(1, 1));
+    for (int n : {3, 6, 22, 25})
+        for (bool vertical : {false, true})
+            for (int k = 0; k < n; ++k) {
+                Array2D<Float> values(vertical ? 1 : n, vertical ? n : 1);
+                for (int i = 0; i < n; ++i)
+                    values(vertical ? 0 : i, vertical ? i : 0) = i == k ? 1 : 0;
+                WindowedPiecewiseConstant2D dist(values);
+                for (Float u : {Float(0), OneMinusEpsilon, Float(1)}) {
+                    Float pdf = 0;
+                    auto p = dist.Sample({u, u}, b, &pdf);
+                    ASSERT_TRUE(bool(p));
+                    Float x = vertical ? p->y : p->x;
+                    EXPECT_EQ(std::min(int(x * n), n - 1), k);
+                    EXPECT_NEAR(pdf, n, 2e-6);
+                    EXPECT_EQ(dist.PDF(*p, b), pdf);
+                }
+            }
+
+    // The CDF can also select the wrong nonzero neighbor after rounding.
+    Array2D<Float> weights(4, 1);
+    for (int i = 0; i < 4; ++i)
+        weights(i, 0) = 2 - i % 2;
+    WindowedPiecewiseConstant2D dist(weights);
+    Float pdf;
+    auto p = dist.Sample({NextFloatDown(Float(5) / 6), .5f}, b, &pdf);
+    ASSERT_TRUE(bool(p));
+    EXPECT_EQ(int(p->x * 4), 2);
+    EXPECT_EQ(pdf, Float(4) / 3);
+}
+
 TEST(SummedArea, NonBinaryWindowEdgesExcludeBrightNeighbors) {
     for (int n : {3, 25})
         for (bool vertical : {false, true}) {

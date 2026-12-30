@@ -1182,11 +1182,11 @@ class WindowedPiecewiseConstant2D {
     PBRT_CPU_GPU
     pstd::optional<Point2f> Sample(Point2f u, Bounds2f b, Float *pdf) const {
         // Handle zero-valued function for windowed sampling
-        if (sat.Integral(b) == 0)
+        Float bInt = sat.Integral(b);
+        if (bInt == 0)
             return {};
 
         // Define lambda function _Px_ for marginal cumulative distribution
-        Float bInt = sat.Integral(b);
         auto Px = [&, this](Float x) -> Float {
             Bounds2f bx = b;
             bx.pMax.x = x;
@@ -1195,7 +1195,8 @@ class WindowedPiecewiseConstant2D {
 
         // Sample marginal windowed function in $x$
         Point2f p;
-        p.x = SampleBisection(Px, u[0], b.pMin.x, b.pMax.x, func.XSize());
+        if (!SampleBisection(Px, u[0], b.pMin.x, b.pMax.x, func.XSize(), &p.x))
+            return {};
 
         // Sample conditional windowed function in $y$
         int nx = func.XSize(), column = std::min(int(p.x * nx), nx - 1);
@@ -1209,7 +1210,8 @@ class WindowedPiecewiseConstant2D {
             return {};
 
         auto Py = [&](Float y) -> Float { return columnIntegral(y) / condIntegral; };
-        p.y = SampleBisection(Py, u[1], b.pMin.y, b.pMax.y, func.YSize());
+        if (!SampleBisection(Py, u[1], b.pMin.y, b.pMax.y, func.YSize(), &p.y))
+            return {};
 
         // Compute PDF and return point sampled from windowed function
         *pdf = Eval(p) / bInt;
@@ -1229,32 +1231,45 @@ class WindowedPiecewiseConstant2D {
   private:
     // WindowedPiecewiseConstant2D Private Methods
     template <typename CDF>
-    PBRT_CPU_GPU static Float SampleBisection(CDF P, Float u, Float min, Float max,
-                                              int n) {
-        // Apply bisection to bracket _u_
-        Float lo = min, hi = max;
-        while (pstd::ceil(n * max) - pstd::floor(n * min) > 1) {
-            DCHECK_LE(P(min), u);
-            DCHECK_GE(P(max), u);
-            Float mid = (min + max) / 2;
-            if (mid == min || mid == max)
-                break;
-            if (P(mid) > u)
-                max = mid;
-            else
-                min = mid;
+    PBRT_CPU_GPU static bool SampleBisection(CDF P, Float u, Float min, Float max,
+                                            int n, Float *sample) {
+        // Bisect at cell boundaries, not at floating-point midpoints. This
+        // brackets a single nonempty cell even at the ends of a CDF plateau.
+        int first = 0, end = n;
+        Float pMin = 0, pMax = 1;
+        while (end - first > 1) {
+            int mid = first + (end - first) / 2;
+            Float edge = Float(mid) / n;
+            if (edge <= min) {
+                first = mid;
+                continue;
+            }
+            if (edge >= max) {
+                end = mid;
+                continue;
+            }
+            Float f = P(edge);
+            if (u == 1 ? f < 1 : f <= u) {
+                first = mid;
+                min = edge;
+                pMin = f;
+            } else {
+                end = mid;
+                max = edge;
+                pMax = f;
+            }
         }
 
-        // Find sample by interpolating between _min_ and _max_
-        Float t = (u - P(min)) / (P(max) - P(min));
+        // Rounding the interpolant or multiplying it by n can change cells.
+        // Stay in the clipped cell, including for a one-ULP window.
+        Float t = (u - pMin) / (pMax - pMin);
         Float p = Clamp(Lerp(t, min, max), min, max);
-        // Rounding k/n and then multiplying by n can select a texel with
-        // no overlap. Correct both endpoints before sampling the next axis.
-        while (p > lo && hi < 1 && pstd::floor(p * n) / n >= hi)
+        while (p > min && first < n - 1 && int(p * n) > first)
             p = NextFloatDown(p);
-        while (p < hi && (pstd::floor(p * n) + 1) / n <= lo)
+        while (p < max && int(p * n) < first)
             p = NextFloatUp(p);
-        return p;
+        *sample = p;
+        return std::min(int(p * n), n - 1) == first;
     }
 
     PBRT_CPU_GPU

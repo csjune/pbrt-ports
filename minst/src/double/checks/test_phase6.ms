@@ -1444,6 +1444,7 @@ fn t_p6_cam_lights() {
     check_portal_edges()
     check_portal_neighbors()
     check_portal_grid_edges()
+    check_portal_cell_support()
     check_dim_portal()
     check_clipped_portal()
     check_portal_emission()
@@ -2712,6 +2713,58 @@ fn check_portal_grid_edges() {
     check_portal_grid(3, 2, 67108864.0, true)
     check_portal_grid(25, 14, 2251799813685248.0, false)
     check_portal_grid(25, 14, 2251799813685248.0, true)
+}
+
+// One occupied texel tests both the marginal and conditional plateau.
+// A dense 4x4 map also catches a rounded sample crossing into another
+// nonzero column, where checking only pdf > 0 would miss the error.
+fn check_portal_cells(n: i32, k: i32, dense: bool) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let rgb = mem.stack(15488, 16)
+    let sat = mem.stack(4232, 8)
+    let stride = n + 1
+    var i: i32 = 0
+    while i < stride * stride {
+        let x = i % stride
+        let y = i / stride
+        let occupied: i32 = if x > k && y > k { 1 } else { 0 }
+        let sum = if dense { (x + (x + 1) / 2) * y } else { occupied }
+        mem.store_f64(sat + i as usize * 8, sum as f64)
+        if x < n && y < n {
+            let only: i32 = if x == k && y == k { 1 } else { 0 }
+            let value = if dense { 2 - (x % 2) } else { only }
+            let w = value as f64
+            let dst = rgb + (y * n + x) as usize * 32
+            codec.write_f64x4(dst, rec.F64x4 { x: w, y: 0.0, z: 0.0, w })
+        }
+        i = i + 1
+    }
+    let frame = codec.read_portal(fixtures.unit_portal()).frame
+    codec.write_portal(data_value, rec.Portal { resolution: n, frame, rgb, summed_area_table: sat })
+    let zero = rec.zero_vec3f()
+    if dense {
+        // Transition from weight two to weight one at CDF = 5/6.
+        let edge = 5.0 as f64 / 6.0 as f64
+        let left = rec.Vec2f { x: ffi.lml_next_double_down(edge), y: 0.5 }
+        let right = rec.Vec2f { x: edge, y: 0.5 }
+        let a = portal_round_trip(data_value, 0, zero, left, true)
+        let b = portal_round_trip(data_value, 0, zero, right, true)
+        p6_check(a.radiance.x == 2.0 && b.radiance.x == 1.0)
+        return
+    }
+    let almost = ffi.lml_next_double_down(1.0)
+    let a = portal_round_trip(data_value, 0, zero, rec.zero_vec2f(), true)
+    let b = portal_round_trip(data_value, 0, zero, rec.Vec2f { x: almost, y: almost }, true)
+    let c = portal_round_trip(data_value, 0, zero, rec.Vec2f { x: 1.0, y: 1.0 }, true)
+    p6_check(a.radiance.x == 1.0 && b.radiance.x == 1.0 && c.radiance.x == 1.0)
+}
+
+fn check_portal_cell_support() {
+    check_portal_cells(3, 0, false)
+    check_portal_cells(3, 1, false)
+    check_portal_cells(6, 5, false)
+    check_portal_cells(22, 15, false)
+    check_portal_cells(4, 0, true)
 }
 
 fn check_portal_corner(u: rec.Vec2f) {

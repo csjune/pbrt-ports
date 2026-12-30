@@ -643,14 +643,18 @@ public sealed class WindowedPiecewiseConstant2D
         // Sample marginal windowed function in $x$ (zero-alloc inline bisection)
         Point2f p;
         int nx = func.XSize();
-        p.x = SampleMarginal(u[0], b.pMin.x, b.pMax.x, b.pMin.y, b.pMax.y, lMinMin, lMinMax, bInt, area, nx);
+        if (!SampleBisection(u[0], b.pMin.x, b.pMax.x, nx, bInt, -1, lMinMin, lMinMax,
+                             b.pMin.y, b.pMax.y, out p.x))
+            return null;
 
         int column = Min((int)(p.x * nx), nx - 1);
         double bottom = sat.ColumnPrefix(column, b.pMin.y);
         Float condIntegral = Max((Float)((sat.ColumnPrefix(column, b.pMax.y) - bottom) / area), 0);
         if (condIntegral == 0)
             return null;
-        p.y = SampleConditional(u[1], b.pMin.y, b.pMax.y, column, bottom, condIntegral, area, func.YSize());
+        if (!SampleBisection(u[1], b.pMin.y, b.pMax.y, func.YSize(), condIntegral, column,
+                             bottom, 0, 0, 0, out p.y))
+            return null;
 
         // Compute PDF and return point sampled from windowed function
         pdf = Eval(p) / bInt;
@@ -668,72 +672,53 @@ public sealed class WindowedPiecewiseConstant2D
     }
 
     // WindowedPiecewiseConstant2D Private Methods
-    // Scaling a rounded k/n can select a texel that does not overlap the window.
-    private static Float InWindow(Float p, Float lo, Float hi, int n)
+    // A negative column selects the marginal, otherwise use its conditional.
+    private bool SampleBisection(Float u, Float min, Float max, int n, Float integral,
+                                 int column, double bottom, double top,
+                                 Float yMin, Float yMax, out Float sample)
     {
-        while (p > lo && hi < 1 && FMath.Floor(p * n) / n >= hi)
+        // Split on grid edges to find the nonempty cell at a CDF plateau.
+        int first = 0, end = n;
+        Float pMin = 0, pMax = 1;
+        while (end - first > 1)
+        {
+            int mid = first + (end - first) / 2;
+            Float edge = (Float)mid / n;
+            if (edge <= min)
+            {
+                first = mid;
+                continue;
+            }
+            if (edge >= max)
+            {
+                end = mid;
+                continue;
+            }
+            double s = column < 0
+                ? (sat.Lookup(edge, yMax) - top) + (bottom - sat.Lookup(edge, yMin))
+                : sat.ColumnPrefix(column, edge) - bottom;
+            Float f = Max((Float)(s / sat.area), 0) / integral;
+            if (u == 1 ? f < 1 : f <= u)
+            {
+                first = mid;
+                min = edge;
+                pMin = f;
+            }
+            else
+            {
+                end = mid;
+                max = edge;
+                pMax = f;
+            }
+        }
+        Float t = (u - pMin) / (pMax - pMin);
+        Float p = Clamp(Lerp(t, min, max), min, max);
+        while (p > min && first < n - 1 && (int)(p * n) > first)
             p = NextFloatDown(p);
-        while (p < hi && (FMath.Floor(p * n) + 1) / n <= lo)
+        while (p < max && (int)(p * n) < first)
             p = NextFloatUp(p);
-        return p;
-    }
-
-    private Float SampleMarginal(Float u, Float min, Float max, Float yMin, Float yMax,
-                                 double lMinMin, double lMinMax, Float bInt, double area, int n)
-    {
-        Float lo = min, hi = max;
-        Float pMin = 0, pMax = 1;
-        while (FMath.Ceiling(n * max) - FMath.Floor(n * min) > 1)
-        {
-            DCHECK_LE(pMin, u);
-            DCHECK_GE(pMax, u);
-            Float mid = (min + max) / 2;
-            if (mid == min || mid == max)
-                break;
-            double s = (sat.Lookup(mid, yMax) - lMinMax) + (lMinMin - sat.Lookup(mid, yMin));
-            Float pMid = Max((Float)(s / area), 0) / bInt;
-            if (pMid > u)
-            {
-                max = mid;
-                pMax = pMid;
-            }
-            else
-            {
-                min = mid;
-                pMin = pMid;
-            }
-        }
-        Float t = (u - pMin) / (pMax - pMin);
-        return InWindow(Clamp(Lerp(t, min, max), min, max), lo, hi, n);
-    }
-
-    private Float SampleConditional(Float u, Float min, Float max, int column,
-                                    double bottom, Float condIntegral, double area, int n)
-    {
-        Float lo = min, hi = max;
-        Float pMin = 0, pMax = 1;
-        while (FMath.Ceiling(n * max) - FMath.Floor(n * min) > 1)
-        {
-            DCHECK_LE(pMin, u);
-            DCHECK_GE(pMax, u);
-            Float mid = (min + max) / 2;
-            if (mid == min || mid == max)
-                break;
-            double s = sat.ColumnPrefix(column, mid) - bottom;
-            Float pMid = Max((Float)(s / area), 0) / condIntegral;
-            if (pMid > u)
-            {
-                max = mid;
-                pMax = pMid;
-            }
-            else
-            {
-                min = mid;
-                pMin = pMid;
-            }
-        }
-        Float t = (u - pMin) / (pMax - pMin);
-        return InWindow(Clamp(Lerp(t, min, max), min, max), lo, hi, n);
+        sample = p;
+        return Min((int)(p * n), n - 1) == first;
     }
 
     private Float Eval(Point2f p)

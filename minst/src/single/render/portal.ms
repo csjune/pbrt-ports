@@ -137,49 +137,58 @@ fn column_mass(sat: usize, n: i64, column: i64, bottom: f64, y: f32) -> f32 {
     return ffi.maxnum_f64(value, 0.0) as f32
 }
 
-// Bisect the marginal or conditional CDF until both endpoints belong to
-// one texel. Keep the CDFs at the endpoints to invert the last segment.
-fn invert(sat: usize, n: i64, bounds: rec.F32x4, total: f32, u: f32, axis_2: i32, column: i64, bottom: f64) -> f32 {
-    let end: i32 = axis_2 + 2
-    let nf: f32 = n as u64 as f32
-    let low = vec.at_f32x4(bounds, axis_2)
-    let high = vec.at_f32x4(bounds, end)
-    var lo = low
-    var hi = high
-    var plo: f32 = 0.0
-    var phi: f32 = 1.0
-    loop {
-        let cells = ffi.ceil_f32(nf * hi) - ffi.floor_f32(nf * lo)
-        if !(cells > 1.0) { break }
-        let mid = 0.5 as f32 * (lo + hi)
-        if !(mid > lo && mid < hi) { break }
-        let integral = if axis_2 == 1 {
-            column_mass(sat, n, column, bottom, mid)
-        } else {
-            mass(sat, n, vec.with_f32x4_2(bounds, mid))
+// Bisect the cell indices, then interpolate within the selected overlap.
+// Returning -1 means no representable point maps back to that same cell.
+fn invert(sat: usize, n: i64, bounds: rec.F32x4, total: f32, u: f32, axis: i32, column: i64, bottom: f64) -> f32 {
+    let nf = n as u64 as f32
+    var a = vec.at_f32x4(bounds, axis)
+    var b = vec.at_f32x4(bounds, axis + 2)
+    var first: i64 = 0
+    var end = n
+    var pa: f32 = 0.0
+    var pb: f32 = 1.0
+    while end - first > 1 {
+        let mid = first + (end - first) / 2
+        let edge = (mid as u64 as f32) / nf
+        if edge <= a {
+            first = mid
+            continue
         }
-        let pm = integral / total
-        if pm > u {
-            hi = mid
-            phi = pm
+        if edge >= b {
+            end = mid
+            continue
+        }
+        let integral = if axis == 1 {
+            column_mass(sat, n, column, bottom, edge)
         } else {
-            lo = mid
-            plo = pm
+            mass(sat, n, vec.with_f32x4_2(bounds, edge))
+        }
+        // Select the last supported cell for the inclusive endpoint.
+        let f = integral / total
+        let right = if u == 1.0 { f < 1.0 } else { f <= u }
+        if right {
+            first = mid
+            a = edge
+            pa = f
+        } else {
+            end = mid
+            b = edge
+            pb = f
         }
     }
-    let den: f32 = phi - plo
-    let t: f32 = if den > 0.0 as f32 { (u - plo) / den } else { 0.5 as f32 }
-    let point: f32 = ((1.0 as f32 - t) * lo) + (t * hi)
-    var value = ffi.minnum_f32(ffi.maxnum_f32(point, lo), hi)
-    // Interpolation and p*n both round. Test each selected cell's
-    // endpoints against the original window in matching units.
-    // The inclusive map endpoint belongs to the last texel.
-    while value > low && high < 1.0 && ffi.floor_f32(value * nf) / nf >= high {
+    let t = if pb > pa { (u - pa) / (pb - pa) } else { 0.5 as f32 }
+    let p = (1.0 as f32 - t) * a + t * b
+    var value = ffi.minnum_f32(ffi.maxnum_f32(p, a), b)
+    // Multiplication by n can round a valid endpoint into the next cell.
+    while value > a && first < n - 1 && ((value * nf) as u64 as i64) > first {
         value = ffi.lml_next_float_down(value)
     }
-    while value < high && (ffi.floor_f32(value * nf) + 1.0 as f32) / nf <= low {
+    while value < b && ((value * nf) as u64 as i64) < first {
         value = ffi.lml_next_float_up(value)
     }
+    let index = (value * nf) as u64 as i64
+    let cell = if index < n { index } else { n - 1 }
+    if cell != first { return -1.0 }
     return value
 }
 
@@ -334,6 +343,7 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     var y: f32 = 0.0 as f32
     if sample {
         let sx = invert(sat, n, box, total, u.x, 0, 0, 0.0)
+        if !(sx >= 0.0) { return rec.zero_portal_sample() }
         let index = (sx * nf) as u64 as i64
         let column = if index < n { index } else { n - 1 }
         let bottom = column_prefix(sat, n, column, box.y)
@@ -342,6 +352,7 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
             return rec.zero_portal_sample()
         }
         let sy = invert(sat, n, box, cm, u.y, 1, column, bottom)
+        if !(sy >= 0.0) { return rec.zero_portal_sample() }
         let draw = reproject(fr, box, nf, sx, sy, full)
         dir = draw.dir.wi
         j = draw.dir.jacobian

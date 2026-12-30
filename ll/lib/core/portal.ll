@@ -22,7 +22,6 @@ declare float @pbrt_cpu_tanf(float) memory(none)
 declare float @pbrt_cpu_atan2f(float, float) memory(none)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
-declare float @llvm.ceil.f32(float)
 declare float @llvm.floor.f32(float)
 declare i32 @llvm.smin.i32(i32, i32)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
@@ -517,98 +516,112 @@ entry:
   ret float %mass
 }
 
-; Bisect the marginal or conditional CDF until both endpoints belong to
-; one texel. Keep the CDFs at the endpoints to invert the last segment.
+; Bisect the cell indices, then interpolate within the selected overlap.
+; Returning -1 means no representable point maps back to that same cell.
 define internal float @invert(ptr %sat, i64 %n, <4 x float> %bounds, float %total, float %u, i32 %axis, i64 %selected, double %bottom) nounwind memory(read) {
 entry:
-  %end = add i32 %axis, 2
+  %upper = add i32 %axis, 2
   %vertical = icmp eq i32 %axis, 1
   %nf = uitofp i64 %n to float
   %low = extractelement <4 x float> %bounds, i32 %axis
-  %high = extractelement <4 x float> %bounds, i32 %end
+  %high = extractelement <4 x float> %bounds, i32 %upper
+  %terminal = fcmp oeq float %u, 1.0
   br label %search
 search:
-  %lo = phi float [ %low, %entry ], [ %next_lo, %step ]
-  %hi = phi float [ %high, %entry ], [ %next_hi, %step ]
-  %plo = phi float [ 0.0, %entry ], [ %next_plo, %step ]
-  %phi = phi float [ 1.0, %entry ], [ %next_phi, %step ]
-  %l = fmul float %nf, %lo
-  %h = fmul float %nf, %hi
-  %a = call float @llvm.floor.f32(float %l)
-  %b = call float @llvm.ceil.f32(float %h)
-  %cells = fsub float %b, %a
-  %split = fcmp ogt float %cells, 1.0
-  %sum = fadd float %lo, %hi
-  %mid = fmul float 0.5, %sum
-  ; A final interval may straddle two texels with no float in between.
-  %gt = fcmp ogt float %mid, %lo
-  %lt = fcmp olt float %mid, %hi
-  %progress = and i1 %gt, %lt
-  %again = and i1 %split, %progress
-  br i1 %again, label %choose, label %finish
+  %first = phi i64 [ 0, %entry ], [ %next_first, %step ]
+  %end = phi i64 [ %n, %entry ], [ %next_end, %step ]
+  %a = phi float [ %low, %entry ], [ %next_a, %step ]
+  %b = phi float [ %high, %entry ], [ %next_b, %step ]
+  %pa = phi float [ 0.0, %entry ], [ %next_pa, %step ]
+  %pb = phi float [ 1.0, %entry ], [ %next_pb, %step ]
+  %count = sub i64 %end, %first
+  %more = icmp ugt i64 %count, 1
+  br i1 %more, label %split, label %finish
+split:
+  %half = lshr i64 %count, 1
+  %mid = add i64 %first, %half
+  %mf = uitofp i64 %mid to float
+  %edge = fdiv float %mf, %nf
+  %before = fcmp ole float %edge, %a
+  br i1 %before, label %step, label %upper_bound
+upper_bound:
+  %past = fcmp oge float %edge, %b
+  br i1 %past, label %step, label %choose
 choose:
   br i1 %vertical, label %conditional, label %marginal
 conditional:
-  %cy = call float @column_mass(ptr %sat, i64 %n, i64 %selected, double %bottom, float %mid)
-  br label %step
+  %cy = call float @column_mass(ptr %sat, i64 %n, i64 %selected, double %bottom, float %edge)
+  br label %cdf
 marginal:
-  %region = insertelement <4 x float> %bounds, float %mid, i32 2
+  %region = insertelement <4 x float> %bounds, float %edge, i32 2
   %cx = call float @mass(ptr %sat, i64 %n, <4 x float> %region)
+  br label %cdf
+cdf:
+  %integral = phi float [ %cy, %conditional ], [ %cx, %marginal ]
+  ; Select the last supported cell for the inclusive endpoint.
+  %f = fdiv float %integral, %total
+  %lt = fcmp olt float %f, 1.0
+  %le = fcmp ole float %f, %u
+  %right = select i1 %terminal, i1 %lt, i1 %le
+  %left_bound = select i1 %right, float %edge, float %a
+  %right_bound = select i1 %right, float %b, float %edge
+  %left_mass = select i1 %right, float %f, float %pa
+  %right_mass = select i1 %right, float %pb, float %f
   br label %step
 step:
-  %integral = phi float [ %cy, %conditional ], [ %cx, %marginal ]
-  %pm = fdiv float %integral, %total
-  %left = fcmp ogt float %pm, %u
-  %next_lo = select i1 %left, float %lo, float %mid
-  %next_hi = select i1 %left, float %mid, float %hi
-  %next_plo = select i1 %left, float %plo, float %pm
-  %next_phi = select i1 %left, float %pm, float %phi
+  %advance = phi i1 [ true, %split ], [ false, %upper_bound ], [ %right, %cdf ]
+  %next_a = phi float [ %a, %split ], [ %a, %upper_bound ], [ %left_bound, %cdf ]
+  %next_b = phi float [ %b, %split ], [ %b, %upper_bound ], [ %right_bound, %cdf ]
+  %next_pa = phi float [ %pa, %split ], [ %pa, %upper_bound ], [ %left_mass, %cdf ]
+  %next_pb = phi float [ %pb, %split ], [ %pb, %upper_bound ], [ %right_mass, %cdf ]
+  %next_first = select i1 %advance, i64 %mid, i64 %first
+  %next_end = select i1 %advance, i64 %end, i64 %mid
   br label %search
 finish:
-  %den = fsub float %phi, %plo
-  %positive = fcmp ogt float %den, 0.0
-  %num = fsub float %u, %plo
+  %positive = fcmp ogt float %pb, %pa
+  %num = fsub float %u, %pa
+  %den = fsub float %pb, %pa
   %frac = fdiv float %num, %den
   %t = select i1 %positive, float %frac, float 0.5
   %inv = fsub float 1.0, %t
-  %p0 = fmul float %inv, %lo
-  %p1 = fmul float %t, %hi
+  %p0 = fmul float %inv, %a
+  %p1 = fmul float %t, %b
   %point = fadd float %p0, %p1
-  %clo = call float @llvm.maxnum.f32(float %point, float %lo)
-  %point_in_range = call float @llvm.minnum.f32(float %clo, float %hi)
-  br label %upper
-upper:
-  ; Interpolation and the product p*n both round. Compare the selected
-  ; cell's ends to the original window in the same coordinate system.
-  %top = phi float [ %point_in_range, %finish ], [ %down, %previous ]
-  %above = fcmp ogt float %top, %low
+  %clo = call float @llvm.maxnum.f32(float %point, float %a)
+  %initial = call float @llvm.minnum.f32(float %clo, float %b)
+  %last = sub i64 %n, 1
+  %interior = icmp ult i64 %first, %last
+  br label %check_high
+check_high:
+  ; Multiplication by n can round a valid endpoint into the next cell.
+  %top = phi float [ %initial, %finish ], [ %down, %previous ]
+  %above = fcmp ogt float %top, %a
   %scaled_top = fmul float %top, %nf
-  %column = call float @llvm.floor.f32(float %scaled_top)
-  %start = fdiv float %column, %nf
-  %past = fcmp oge float %start, %high
-  ; The inclusive map endpoint belongs to the last texel.
-  %clipped = fcmp olt float %high, 1.0
-  %outside = and i1 %above, %past
-  %too_high = and i1 %clipped, %outside
-  br i1 %too_high, label %previous, label %lower
+  %column = fptoui float %scaled_top to i64
+  %overshoot = icmp ugt i64 %column, %first
+  %inside = and i1 %above, %interior
+  %too_high = and i1 %inside, %overshoot
+  br i1 %too_high, label %previous, label %check_low
 previous:
   %down = call float @lml_next_float_down(float %top)
-  br label %upper
-lower:
-  %value = phi float [ %top, %upper ], [ %up, %next ]
-  %below = fcmp olt float %value, %high
+  br label %check_high
+check_low:
+  %value = phi float [ %top, %check_high ], [ %up, %next ]
+  %below = fcmp olt float %value, %b
   %scaled = fmul float %value, %nf
-  %index = call float @llvm.floor.f32(float %scaled)
-  %last = fadd float %index, 1.0
-  %stop = fdiv float %last, %nf
-  %before = fcmp ole float %stop, %low
-  %too_low = and i1 %below, %before
+  %index = fptoui float %scaled to i64
+  %undershoot = icmp ult i64 %index, %first
+  %too_low = and i1 %below, %undershoot
   br i1 %too_low, label %next, label %done
 next:
   %up = call float @lml_next_float_up(float %value)
-  br label %lower
+  br label %check_low
 done:
-  ret float %value
+  %in_map = icmp ult i64 %index, %n
+  %cell = select i1 %in_map, i64 %index, i64 %last
+  %ok = icmp eq i64 %cell, %first
+  %result = select i1 %ok, float %value, float -1.0
+  ret float %result
 }
 
 define internal <4 x float> @window(%struct.Frame %fr, ptr %points, %struct.Vec3f %p, i1 %full) nounwind memory(read) {
@@ -942,6 +955,9 @@ draw:
   %ux = extractvalue %struct.Vec2f %u, 0
   %uy = extractvalue %struct.Vec2f %u, 1
   %sx = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %total, float %ux, i32 0, i64 0, double 0.0)
+  %ok_x = fcmp oge float %sx, 0.0
+  br i1 %ok_x, label %get_column, label %fail
+get_column:
   %scaled = fmul float %sx, %nf
   %column = fptoui float %scaled to i64
   %inside_map = icmp ult i64 %column, %n
@@ -955,6 +971,9 @@ draw:
   br i1 %good, label %conditional, label %fail
 conditional:
   %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %cm, float %uy, i32 1, i64 %cell, double %bottom)
+  %ok_y = fcmp oge float %sy, 0.0
+  br i1 %ok_y, label %get_direction, label %fail
+get_direction:
   %s = call %struct.PortalDraw @reproject(%struct.Frame %fr, <4 x float> %box, float %nf, float %sx, float %sy, i1 %full)
   %rx = extractvalue %struct.PortalDraw %s, 0, 0
   %ry = extractvalue %struct.PortalDraw %s, 0, 1
@@ -972,10 +991,10 @@ eval:
   %je = extractvalue %struct.PortalMap %e, 1
   br label %test
 test:
-  %dir = phi %struct.Vec3f [ %wi, %conditional ], [ %w, %eval ]
-  %j = phi float [ %js, %conditional ], [ %je, %eval ]
-  %x = phi float [ %rx, %conditional ], [ %ex, %eval ]
-  %y = phi float [ %ry, %conditional ], [ %ey, %eval ]
+  %dir = phi %struct.Vec3f [ %wi, %get_direction ], [ %w, %eval ]
+  %j = phi float [ %js, %get_direction ], [ %je, %eval ]
+  %x = phi float [ %rx, %get_direction ], [ %ex, %eval ]
+  %y = phi float [ %ry, %get_direction ], [ %ey, %eval ]
   %x0 = extractelement <4 x float> %box, i32 0
   %y0 = extractelement <4 x float> %box, i32 1
   %x1 = extractelement <4 x float> %box, i32 2

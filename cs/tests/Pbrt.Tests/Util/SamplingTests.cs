@@ -1504,6 +1504,38 @@ public class AliasTableTests
 
 public class SummedAreaTests
 {
+    [Fact]
+    public void SparseWindowEndpoints()
+    {
+        Bounds2f b = new(new Point2f(0, 0), new Point2f(1, 1));
+        foreach (int n in new[] { 3, 6, 22, 25 })
+            foreach (bool vertical in new[] { false, true })
+                for (int k = 0; k < n; ++k)
+                {
+                    Array2D<Float> values = new(vertical ? 1 : n, vertical ? n : 1);
+                    values[vertical ? 0 : k, vertical ? k : 0] = 1;
+                    WindowedPiecewiseConstant2D dist = new(values);
+                    foreach (Float u in new Float[] { 0, OneMinusEpsilon, 1 })
+                    {
+                        var p = dist.Sample(new Point2f(u, u), b, out Float pdf);
+                        Assert.True(p.HasValue);
+                        Float x = vertical ? p.Value.y : p.Value.x;
+                        Assert.Equal(k, Math.Min((int)(x * n), n - 1));
+                        Assert.True(Math.Abs(pdf - n) <= 2e-6);
+                        Assert.Equal(pdf, dist.PDF(p.Value, b));
+                    }
+                }
+
+        Array2D<Float> weights = new(4, 1);
+        for (int i = 0; i < 4; ++i)
+            weights[i, 0] = 2 - i % 2;
+        WindowedPiecewiseConstant2D weighted = new(weights);
+        var q = weighted.Sample(new Point2f(NextFloatDown((Float)5 / 6), .5f), b, out Float density);
+        Assert.True(q.HasValue);
+        Assert.Equal(2, (int)(q.Value.x * 4));
+        Assert.Equal((Float)4 / 3, density);
+    }
+
     [Theory]
     [InlineData(3, 1)]
     [InlineData(25, 7)]

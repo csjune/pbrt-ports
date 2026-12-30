@@ -1969,6 +1969,7 @@ test_lights:
   call void @check_portal_edges()
   call void @check_portal_neighbors()
   call void @check_portal_grid_edges()
+  call void @check_portal_cell_support()
   call void @check_dim_portal()
   call void @check_clipped_portal()
   call void @check_portal_emission()
@@ -4682,6 +4683,108 @@ entry:
   call void @check_portal_grid(i32 3, i32 2, double 67108864.0, i1 true)
   call void @check_portal_grid(i32 25, i32 14, double 2251799813685248.0, i1 false)
   call void @check_portal_grid(i32 25, i32 14, double 2251799813685248.0, i1 true)
+  ret void
+}
+
+; One occupied texel tests both the marginal and conditional plateau.
+; A dense 4x4 map also catches a rounded sample crossing into another
+; nonzero column, where checking only pdf > 0 would miss the error.
+define internal void @check_portal_cells(i32 %n, i32 %k, i1 %dense) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %texels = alloca [484 x <4 x float>], align 16
+  %sat = alloca [529 x double], align 8
+  %stride = add nuw nsw i32 %n, 1
+  %entries = mul nuw nsw i32 %stride, %stride
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %x = urem i32 %i, %stride
+  %y = udiv i32 %i, %stride
+  %after_x = icmp ugt i32 %x, %k
+  %after_y = icmp ugt i32 %y, %k
+  %occupied = and i1 %after_x, %after_y
+  %single = zext i1 %occupied to i32
+  %one = add nuw nsw i32 %x, 1
+  %pairs = lshr i32 %one, 1
+  %width = add nuw nsw i32 %x, %pairs
+  %all = mul nuw nsw i32 %width, %y
+  %sum = select i1 %dense, i32 %all, i32 %single
+  %value = uitofp i32 %sum to double
+  %prefix = getelementptr double, ptr %sat, i32 %i
+  store double %value, ptr %prefix, align 8
+  %has_x = icmp ult i32 %x, %n
+  %has_y = icmp ult i32 %y, %n
+  %inside = and i1 %has_x, %has_y
+  br i1 %inside, label %texel, label %advance
+texel:
+  %row = mul nuw nsw i32 %y, %n
+  %offset = add nuw nsw i32 %row, %x
+  %dst = getelementptr <4 x float>, ptr %texels, i32 %offset
+  %at_x = icmp eq i32 %x, %k
+  %at_y = icmp eq i32 %y, %k
+  %lit = and i1 %at_x, %at_y
+  %only = zext i1 %lit to i32
+  %odd = and i32 %x, 1
+  %alternating = sub nuw nsw i32 2, %odd
+  %intensity = select i1 %dense, i32 %alternating, i32 %only
+  %weight = uitofp i32 %intensity to float
+  %v0 = insertelement <4 x float> zeroinitializer, float %weight, i32 0
+  %v = insertelement <4 x float> %v0, float %weight, i32 3
+  store <4 x float> %v, ptr %dst, align 16
+  br label %advance
+advance:
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %entries
+  br i1 %more, label %fill, label %setup
+setup:
+  %unit = load %struct.Portal, ptr @unit_portal, align 8
+  %p0 = insertvalue %struct.Portal %unit, i32 %n, 0
+  %p1 = insertvalue %struct.Portal %p0, ptr %texels, 2
+  %portal = insertvalue %struct.Portal %p1, ptr %sat, 3
+  store %struct.Portal %portal, ptr %data, align 8
+  br i1 %dense, label %transition, label %plateau
+transition:
+  ; Transition from weight two to weight one at CDF = 5/6.
+  %edge = fdiv float 5.0, 6.0
+  %prev = call float @lml_next_float_down(float %edge)
+  %left = insertvalue %struct.Vec2f { float 0.0, float 0.5 }, float %prev, 0
+  %right = insertvalue %struct.Vec2f { float 0.0, float 0.5 }, float %edge, 0
+  %a = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f %left, i1 true)
+  %b = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f %right, i1 true)
+  %ar = extractvalue %struct.PortalSample %a, 2, 0
+  %br = extractvalue %struct.PortalSample %b, 2, 0
+  %a_ok = fcmp oeq float %ar, 2.0
+  %b_ok = fcmp oeq float %br, 1.0
+  call void @p6_check(i1 %a_ok)
+  call void @p6_check(i1 %b_ok)
+  ret void
+plateau:
+  %almost = call float @lml_next_float_down(float 1.0)
+  %u0 = insertvalue %struct.Vec2f poison, float %almost, 0
+  %u = insertvalue %struct.Vec2f %u0, float %almost, 1
+  %lo = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, i1 true)
+  %hi = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, i1 true)
+  %end = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 1.0, float 1.0 }, i1 true)
+  %lr = extractvalue %struct.PortalSample %lo, 2, 0
+  %hr = extractvalue %struct.PortalSample %hi, 2, 0
+  %er = extractvalue %struct.PortalSample %end, 2, 0
+  %lo_ok = fcmp oeq float %lr, 1.0
+  %hi_ok = fcmp oeq float %hr, 1.0
+  %end_ok = fcmp oeq float %er, 1.0
+  call void @p6_check(i1 %lo_ok)
+  call void @p6_check(i1 %hi_ok)
+  call void @p6_check(i1 %end_ok)
+  ret void
+}
+
+define internal void @check_portal_cell_support() nounwind {
+entry:
+  call void @check_portal_cells(i32 3, i32 0, i1 false)
+  call void @check_portal_cells(i32 3, i32 1, i1 false)
+  call void @check_portal_cells(i32 6, i32 5, i1 false)
+  call void @check_portal_cells(i32 22, i32 15, i1 false)
+  call void @check_portal_cells(i32 4, i32 0, i1 true)
   ret void
 }
 

@@ -3718,11 +3718,12 @@ declare %struct.MediumProps @pbrt_medium_sample_point(ptr, %struct.Vec3f, <4 x f
   i32, float, float, float, [3 x ptr], ptr, ptr
 }
 %struct.PbrtTexture47 = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
-%struct.PbrtProcTexData47 = type {
+%struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
+%struct.PbrtProcTexData = type {
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
-  %struct.SquareMatrix4
+  %struct.ImageMapping
 }
 declare void @pbrt_lex_init(ptr, ptr, i64)
 declare void @pbrt_lex_free(ptr)
@@ -3895,10 +3896,10 @@ check_main:
   %texs = load ptr, ptr %texs_p, align 8
   %t0_pd_p = getelementptr %struct.PbrtTexture47, ptr %texs, i64 0, i32 8
   %t0_pd = load ptr, ptr %t0_pd_p, align 8
-  %bv00_p = getelementptr %struct.PbrtProcTexData47, ptr %t0_pd, i64 0, i32 4, i32 0
-  %bv01_p = getelementptr %struct.PbrtProcTexData47, ptr %t0_pd, i64 0, i32 5, i32 0
-  %bv10_p = getelementptr %struct.PbrtProcTexData47, ptr %t0_pd, i64 0, i32 6, i32 0
-  %bv11_p = getelementptr %struct.PbrtProcTexData47, ptr %t0_pd, i64 0, i32 7, i32 0
+  %bv00_p = getelementptr %struct.PbrtProcTexData, ptr %t0_pd, i64 0, i32 4, i32 0
+  %bv01_p = getelementptr %struct.PbrtProcTexData, ptr %t0_pd, i64 0, i32 5, i32 0
+  %bv10_p = getelementptr %struct.PbrtProcTexData, ptr %t0_pd, i64 0, i32 6, i32 0
+  %bv11_p = getelementptr %struct.PbrtProcTexData, ptr %t0_pd, i64 0, i32 7, i32 0
   %bv00 = load float, ptr %bv00_p, align 4
   %bv01 = load float, ptr %bv01_p, align 4
   %bv10 = load float, ptr %bv10_p, align 4
@@ -4109,7 +4110,7 @@ entry:
 ; ============================================================================
 ; ISS-36: NanoVDBMedium MajorantGrid 8-corner worldToIndexF regression test
 ; ============================================================================
-%struct.PbrtNanoVDBGrid36 = type { ptr, i64, i64, i32, i32, i32, float, [9 x float], [3 x float], i64, ptr, i32, i32 }
+%struct.PbrtNanoVDBGrid = type { ptr, i64, i64, i32, i32, i32, float, [9 x float], [3 x float], i64, ptr, i32, i32 }
 @n_iss36 = private unnamed_addr constant [32 x i8] c"parity/nanovdb_majorant_8corner\00", align 1
 @s_iss36_dens = private unnamed_addr constant [8 x i8] c"density\00", align 1
 declare ptr @lml_alloc_zero(i64) nounwind
@@ -4139,7 +4140,7 @@ entry:
 ; layout-identical in both FP32 and FP64 builds.
 define internal i1 @check_iss36_case(i32 %mode) nounwind {
 entry:
-  %grid = alloca %struct.PbrtNanoVDBGrid36, align 8
+  %grid = alloca %struct.PbrtNanoVDBGrid, align 8
   %med = alloca %struct.PbrtMedium, align 32
   ; File header: 16B seg hdr + 176B metadata + 8B "density\0" = 200B
   ; Grid size: 672 (Grid) + 64 (Tree) + 64 (Root) + 32 (1 tile) + 270400 (Upper) + 33856 (Lower) + 2144 (Leaf) = 307232B

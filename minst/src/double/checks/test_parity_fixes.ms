@@ -2434,8 +2434,8 @@ fn test_parser_lexer_iss47() {
         let cam_oz: f64 = mem.load_f64(cam_oz_p)
         let ok_rcs: bool = parity_near(cam_oz, 0.0, 9.999999974752427e-7)
         let meds: usize = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
-        let m0_em: i32 = mem.load_i32(meds + layout.PBRT_MEDIUM47_IS_EMISSIVE)
-        let m0_ls: f64 = mem.load_f64(meds + layout.PBRT_MEDIUM47_LE_SCALE)
+        let m0_em: i32 = mem.load_i32(meds + layout.PBRT_MEDIUM_IS_EMISSIVE)
+        let m0_ls: f64 = mem.load_f64(meds + layout.PBRT_MEDIUM_LE_SCALE)
         let ok_m0a: bool = m0_em == 0
         let ok_m0b: bool = parity_near(m0_ls, 10.0, 9.999999974752427e-7)
         // Scalar Le is a flat spectrum. Check the sampled emission over
@@ -2452,10 +2452,10 @@ fn test_parser_lexer_iss47() {
         let ok_med: bool = (ok_med0 && (ok_m1a && ok_m1b)) && ok_m1c
         let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
         let t0_pd: usize = mem.load_usize(texs + layout.PBRT_TEXTURE47_EXTRA)
-        let bv00: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA47_C0 + layout.VEC3F_X)
-        let bv01: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA47_C1 + layout.VEC3F_X)
-        let bv10: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA47_V10 + layout.VEC3F_X)
-        let bv11: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA47_V11 + layout.VEC3F_X)
+        let bv00: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA_C0 + layout.VEC3F_X)
+        let bv01: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA_C1 + layout.VEC3F_X)
+        let bv10: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA_V10 + layout.VEC3F_X)
+        let bv11: f64 = mem.load_f64(t0_pd + layout.PBRT_PROC_TEX_DATA_V11 + layout.VEC3F_X)
         let ok_b0: bool = parity_near(bv00, 0.0, 9.999999974752427e-7)
         let ok_b1: bool = parity_near(bv01, 1.0, 9.999999974752427e-7)
         let ok_b2: bool = parity_near(bv10, 0.0, 9.999999974752427e-7)
@@ -2600,8 +2600,8 @@ fn iss36_wr_i64(base: usize, off: i64, val: i64) {
 // Builds an uncompressed single-grid NanoVDB buffer using raw i32/i64 bit patterns so it is
 // layout-identical in both FP32 and FP64 builds.
 fn check_iss36_case(mode: i32) -> bool {
-    let grid: usize = mem.stack(layout.PBRT_NANO_VDB_GRID36_SIZE, 8)
-    let med: usize = mem.stack(layout.PBRT_MEDIUM47_SIZE, 32)
+    let grid: usize = mem.stack(layout.PBRT_NANO_VDB_GRID_SIZE, 8)
+    let med: usize = mem.stack(layout.PBRT_MEDIUM_SIZE, 32)
     let buf: usize = ffi.lml_alloc_zero(307432)
     if buf == 0 {
         return false
@@ -2712,15 +2712,15 @@ fn check_iss36_case(mode: i32) -> bool {
     if rc != 1 {
         return false
     }
-    mem.fill(med, 0, layout.PBRT_MEDIUM47_SIZE as i64 as usize)
-    mem.store_i32(med + layout.PBRT_MEDIUM47_KIND, 4)
-    linalg_shims.xform_identity(med + layout.PBRT_MEDIUM47_RENDER_FROM_MEDIUM)
+    mem.fill(med, 0, layout.PBRT_MEDIUM_SIZE as i64 as usize)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 4)
+    linalg_shims.xform_identity(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM)
     let wb: rec.Bounds3f = nanovdb.nanovdb_world_bounds_f32(grid)
-    codec.write_bounds3f(med + layout.PBRT_MEDIUM47_BOUNDS, wb)
-    mem.store_f64(med + layout.PBRT_MEDIUM47_SIGMA_SCALE, 1.0)
-    mem.store_usize(med + layout.PBRT_MEDIUM47_DENSITY, grid)
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, wb)
+    mem.store_f64(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
+    mem.store_usize(med + layout.PBRT_MEDIUM_DENSITY, grid)
     media.medium_build_majorant(med)
-    let mg: usize = mem.load_usize(med + layout.PBRT_MEDIUM47_MAJORANT_GRID)
+    let mg: usize = mem.load_usize(med + layout.PBRT_MEDIUM_MAJORANT_GRID)
     if mg == 0 {
         nanovdb.nanovdb_free(grid)
         return false
@@ -4068,19 +4068,19 @@ fn iss49_check_mipmap() -> bool {
 }
 
 fn iss49_check_xform_err() -> bool {
-    let med: usize = mem.stack(layout.PBRT_MEDIUM47_SIZE, 32)
+    let med: usize = mem.stack(layout.PBRT_MEDIUM_SIZE, 32)
     let iter: usize = mem.stack(256, 16)
-    mem.fill(med, 0, layout.PBRT_MEDIUM47_SIZE as i64 as usize)
+    mem.fill(med, 0, layout.PBRT_MEDIUM_SIZE as i64 as usize)
     mem.fill(iter, 0, 256 as usize)
-    mem.store_i32(med + layout.PBRT_MEDIUM47_KIND, 3)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 3)
     let tv: rec.Vec3f = linalg_shims.vec3_make(1000000.0, -2000000.0, 3000000.0)
-    linalg_shims.xform_translate(tv, med + layout.PBRT_MEDIUM47_RENDER_FROM_MEDIUM)
+    linalg_shims.xform_translate(tv, med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM)
     let bmn: rec.Vec3f = linalg_shims.vec3_make(-1000010.0, 1999990.0, -3000010.0)
     let bmx: rec.Vec3f = linalg_shims.vec3_make(-999990.0, 2000010.0, -2999990.0)
     let b0: rec.Bounds3f = rec.Bounds3f { lo: bmn, hi: rec.zero_vec3f() }
     let b1: rec.Bounds3f = vec.with_bounds3f_1(b0, bmx)
-    codec.write_bounds3f(med + layout.PBRT_MEDIUM47_BOUNDS, b1)
-    mem.store_f64(med + layout.PBRT_MEDIUM47_SIGMA_SCALE, 1.0)
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, b1)
+    mem.store_f64(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
     let ro: rec.Vec3f = linalg_shims.vec3_make(1.0, 2.0, 3.0)
     let rd: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
     let lams: rec.F64x4 = vec.with_f64x4_0(rec.F64x4 { x: 500.0, y: 550.0, z: 600.0, w: 650.0 }, 500.0)

@@ -1043,17 +1043,6 @@ pub const PBRT_MEDIUM_SIGMA_A_TABLE: usize = 576
 pub const PBRT_MEDIUM_SIGMA_S_TABLE: usize = 584
 pub const PBRT_MEDIUM_SIZE: usize = 608
 
-pub const PBRT_MEDIUM47_KIND: usize = 0
-pub const PBRT_MEDIUM47_RENDER_FROM_MEDIUM: usize = 32
-pub const PBRT_MEDIUM47_BOUNDS: usize = 288
-pub const PBRT_MEDIUM47_LE_RGB: usize = 384
-pub const PBRT_MEDIUM47_SIGMA_SCALE: usize = 408
-pub const PBRT_MEDIUM47_LE_SCALE: usize = 416
-pub const PBRT_MEDIUM47_DENSITY: usize = 464
-pub const PBRT_MEDIUM47_MAJORANT_GRID: usize = 512
-pub const PBRT_MEDIUM47_IS_EMISSIVE: usize = 520
-pub const PBRT_MEDIUM47_SIZE: usize = 608
-
 pub const PBRT_MIP_MAP_FILTER_MODE: usize = 8
 pub const PBRT_MIP_MAP_LEVELS: usize = 16
 pub const PBRT_MIP_MAP_SIZE: usize = 24
@@ -1076,8 +1065,6 @@ pub const PBRT_NANO_VDB_GRID_BUFFER: usize = 0
 pub const PBRT_NANO_VDB_GRID_DATA_SIZE: usize = 8
 pub const PBRT_NANO_VDB_GRID_GRID_TYPE: usize = 24
 pub const PBRT_NANO_VDB_GRID_SIZE: usize = 112
-
-pub const PBRT_NANO_VDB_GRID36_SIZE: usize = 168
 
 pub const PBRT_PARAM_TYPE_KIND: usize = 0
 pub const PBRT_PARAM_NAME: usize = 8
@@ -1222,11 +1209,6 @@ pub const PBRT_PROC_TEX_DATA_P1: usize = 120
 pub const PBRT_PROC_TEX_DATA_P2: usize = 128
 pub const PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER: usize = 160
 pub const PBRT_PROC_TEX_DATA_SIZE: usize = 352
-
-pub const PBRT_PROC_TEX_DATA47_C0: usize = 16
-pub const PBRT_PROC_TEX_DATA47_C1: usize = 40
-pub const PBRT_PROC_TEX_DATA47_V10: usize = 64
-pub const PBRT_PROC_TEX_DATA47_V11: usize = 88
 
 pub const PBRT_PROTO_NAME: usize = 0
 pub const PBRT_PROTO_MESHES: usize = 8

@@ -98,22 +98,23 @@ static bool parse_csv_ints(const char *s, i32 *out, i32 expected) {
     return *p == '\0';
 }
 
-/* Parse --name <val> or --name=<val> (also accepts single -name matching pbrt-v4) */
+/* Only fold the option name. An inline value starts after the actual '='. */
 static bool match_flag(const char *arg, const char *name, const char **out_eq_val) {
-    if (arg[0] != '-') return false;
-    const char *s = arg + 1;
-    if (*s == '-') ++s;
-    usize nlen = strlen(name);
-    if (strncmp(s, name, nlen) != 0) return false;
-    if (s[nlen] == '\0') {
-        if (out_eq_val) *out_eq_val = nullptr;
-        return true;
+    if (*arg != '-') return false;
+    for (;;) {
+        while (*arg == '-' || *arg == '_') ++arg;
+        while (*name == '-' || *name == '_') ++name;
+        if (!*name) {
+            if (*arg && *arg != '=') return false;
+            *out_eq_val = *arg ? arg + 1 : nullptr;
+            return true;
+        }
+        char c = *arg;
+        if ('A' <= c && c <= 'Z') c += 'a' - 'A';
+        if (c != *name) return false;
+        ++arg;
+        ++name;
     }
-    if (s[nlen] == '=') {
-        if (out_eq_val) *out_eq_val = s + nlen + 1;
-        return true;
-    }
-    return false;
 }
 
 static bool consume_value(int argc, char **argv, int *idx, const char *eq_val,
@@ -216,7 +217,7 @@ int c_main(int argc, char **argv) {
         const char *eq = nullptr;
         const char *val = nullptr;
 
-        if (match_flag(arg, "help", &eq) || c_streq(arg, "-h")) {
+        if (match_flag(arg, "help", &eq) || match_flag(arg, "h", &eq)) {
             pbrt_usage(nullptr);
             return 0;
         } else if (match_flag(arg, "cropwindow", &eq)) {

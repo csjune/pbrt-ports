@@ -106,32 +106,32 @@ declare i32 @pbrt_film_to_image(ptr, float, ptr)
 declare void @lml_img_free(ptr)
 declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 
-@f_help = private unnamed_addr constant [7 x i8] c"--help\00", align 1
-@f_h = private unnamed_addr constant [3 x i8] c"-h\00", align 1
-@f_ver = private unnamed_addr constant [10 x i8] c"--version\00", align 1
-@f_nt = private unnamed_addr constant [11 x i8] c"--nthreads\00", align 1
-@f_spp = private unnamed_addr constant [6 x i8] c"--spp\00", align 1
-@f_out = private unnamed_addr constant [10 x i8] c"--outfile\00", align 1
-@f_compact = private unnamed_addr constant [17 x i8] c"--compact-meshes\00", align 1
-@f_no_compact = private unnamed_addr constant [20 x i8] c"--no-compact-meshes\00", align 1
-@f_wf = private unnamed_addr constant [12 x i8] c"--wavefront\00", align 1
-@f_quiet = private unnamed_addr constant [8 x i8] c"--quiet\00", align 1
-@f_stats = private unnamed_addr constant [8 x i8] c"--stats\00", align 1
-@f_seed = private unnamed_addr constant [7 x i8] c"--seed\00", align 1
-@f_pb = private unnamed_addr constant [14 x i8] c"--pixelbounds\00", align 1
-@f_cw = private unnamed_addr constant [13 x i8] c"--cropwindow\00", align 1
-@f_disp = private unnamed_addr constant [17 x i8] c"--display-server\00", align 1
-@f_dj_pix = private unnamed_addr constant [23 x i8] c"--disable-pixel-jitter\00", align 1
-@f_dj_wav = private unnamed_addr constant [28 x i8] c"--disable-wavelength-jitter\00", align 1
-@f_dtf = private unnamed_addr constant [28 x i8] c"--disable-texture-filtering\00", align 1
-@f_dit = private unnamed_addr constant [25 x i8] c"--disable-image-textures\00", align 1
-@f_fd = private unnamed_addr constant [16 x i8] c"--force-diffuse\00", align 1
-@f_quick = private unnamed_addr constant [8 x i8] c"--quick\00", align 1
-@f_des = private unnamed_addr constant [26 x i8] c"--displacement-edge-scale\00", align 1
-@f_pixel = private unnamed_addr constant [8 x i8] c"--pixel\00", align 1
-@f_fmt = private unnamed_addr constant [9 x i8] c"--format\00", align 1
-@f_upg = private unnamed_addr constant [10 x i8] c"--upgrade\00", align 1
-@f_toply = private unnamed_addr constant [8 x i8] c"--toply\00", align 1
+@f_help = private unnamed_addr constant [5 x i8] c"help\00", align 1
+@f_h = private unnamed_addr constant [2 x i8] c"h\00", align 1
+@f_ver = private unnamed_addr constant [8 x i8] c"version\00", align 1
+@f_nt = private unnamed_addr constant [9 x i8] c"nthreads\00", align 1
+@f_spp = private unnamed_addr constant [4 x i8] c"spp\00", align 1
+@f_out = private unnamed_addr constant [8 x i8] c"outfile\00", align 1
+@f_compact = private unnamed_addr constant [14 x i8] c"compactmeshes\00", align 1
+@f_no_compact = private unnamed_addr constant [16 x i8] c"nocompactmeshes\00", align 1
+@f_wf = private unnamed_addr constant [10 x i8] c"wavefront\00", align 1
+@f_quiet = private unnamed_addr constant [6 x i8] c"quiet\00", align 1
+@f_stats = private unnamed_addr constant [6 x i8] c"stats\00", align 1
+@f_seed = private unnamed_addr constant [5 x i8] c"seed\00", align 1
+@f_pb = private unnamed_addr constant [12 x i8] c"pixelbounds\00", align 1
+@f_cw = private unnamed_addr constant [11 x i8] c"cropwindow\00", align 1
+@f_disp = private unnamed_addr constant [14 x i8] c"displayserver\00", align 1
+@f_dj_pix = private unnamed_addr constant [19 x i8] c"disablepixeljitter\00", align 1
+@f_dj_wav = private unnamed_addr constant [24 x i8] c"disablewavelengthjitter\00", align 1
+@f_dtf = private unnamed_addr constant [24 x i8] c"disabletexturefiltering\00", align 1
+@f_dit = private unnamed_addr constant [21 x i8] c"disableimagetextures\00", align 1
+@f_fd = private unnamed_addr constant [13 x i8] c"forcediffuse\00", align 1
+@f_quick = private unnamed_addr constant [6 x i8] c"quick\00", align 1
+@f_des = private unnamed_addr constant [22 x i8] c"displacementedgescale\00", align 1
+@f_pixel = private unnamed_addr constant [6 x i8] c"pixel\00", align 1
+@f_fmt = private unnamed_addr constant [7 x i8] c"format\00", align 1
+@f_upg = private unnamed_addr constant [8 x i8] c"upgrade\00", align 1
+@f_toply = private unnamed_addr constant [6 x i8] c"toply\00", align 1
 @s_disp_title = private unnamed_addr constant [5 x i8] c"pbrt\00", align 1
 
 @s_banner = private unnamed_addr constant [43 x i8] c"pbrt version 4 (pbrt-ll zero-CRT LLVM IR)\0A\00", align 1
@@ -317,52 +317,51 @@ fail:
 @s_space_empty = private unnamed_addr constant [59 x i8] c"pbrt: invalid empty value for --render-coord-sys argument\0A\00", align 1
 @s_space_bad = private unnamed_addr constant [40 x i8] c": unknown rendering coordinate system.\0A\00", align 1
 
-; Accept the same case, dash and underscore variants as v4. An inline
-; value begins after the canonical spelling's length, including dashes.
-define internal ptr @render_space_option(ptr %arg) nounwind memory(read) {
+@empty_option = private unnamed_addr constant [1 x i8] zeroinitializer
+
+; Lowercase the name once, skipping '-' and '_'. Only the key is copied.
+; The caller owns a 32-byte key buffer. A longer key cannot be a pbrt flag.
+; Return the unmodified suffix after '=' or null for a separate argument.
+define internal ptr @option_key(ptr %arg, ptr %key) nounwind {
 entry:
   %first = load i8, ptr %arg, align 1
   %option = icmp eq i8 %first, 45
-  br i1 %option, label %prefix, label %other
-prefix:
-  %next = getelementptr i8, ptr %arg, i64 1
-  %second = load i8, ptr %next, align 1
-  %dash = icmp eq i8 %second, 45
-  %skip = select i1 %dash, i64 2, i64 1
-  %start = getelementptr i8, ptr %arg, i64 %skip
-  br label %scan
+  br i1 %option, label %scan, label %other
 scan:
-  %i = phi i64 [ 0, %prefix ], [ %i1, %advance ]
-  %j = phi i64 [ 0, %prefix ], [ %j1, %advance ]
-  %cursor = getelementptr i8, ptr %start, i64 %i
-  %expected_p = getelementptr i8, ptr @f_rendercoordsys, i64 %j
-  %ch = load i8, ptr %cursor, align 1
-  %expected = load i8, ptr %expected_p, align 1
-  %end = icmp eq i8 %ch, 0
-  %equals = icmp eq i8 %ch, 61
-  %stop = or i1 %end, %equals
-  br i1 %stop, label %done, label %letter
+  %p = phi ptr [ %arg, %entry ], [ %next, %advance ]
+  %n = phi i64 [ 0, %entry ], [ %length, %advance ]
+  %ch = load i8, ptr %p, align 1
+  %dst = getelementptr i8, ptr %key, i64 %n
+  %next = getelementptr i8, ptr %p, i64 1
+  switch i8 %ch, label %letter [
+    i8 0, label %done
+    i8 61, label %done
+    i8 45, label %separator
+    i8 95, label %separator
+  ]
+separator:
+  br label %advance
 letter:
-  %hyphen = icmp eq i8 %ch, 45
-  %underscore = icmp eq i8 %ch, 95
-  %separator = or i1 %hyphen, %underscore
-  %lower = or i8 %ch, 32
-  %same = icmp eq i8 %lower, %expected
-  %match = or i1 %same, %separator
-  br i1 %match, label %advance, label %other
+  %room = icmp ult i64 %n, 31
+  br i1 %room, label %emit, label %other
+emit:
+  %ascii = sub i8 %ch, 65
+  %upper = icmp ult i8 %ascii, 26
+  %folded = add i8 %ch, 32
+  %lower = select i1 %upper, i8 %folded, i8 %ch
+  store i8 %lower, ptr %dst, align 1
+  %n1 = add i64 %n, 1
+  br label %advance
 advance:
-  %i1 = add i64 %i, 1
-  %j0 = add i64 %j, 1
-  %j1 = select i1 %separator, i64 %j, i64 %j0
+  %length = phi i64 [ %n, %separator ], [ %n1, %emit ]
   br label %scan
 done:
-  %all = icmp eq i8 %expected, 0
-  %width = icmp eq i64 %i, 16
-  %boundary = or i1 %end, %width
-  %ok = and i1 %all, %boundary
-  %result = select i1 %ok, ptr %cursor, ptr null
+  store i8 0, ptr %dst, align 1
+  %inline = icmp eq i8 %ch, 61
+  %result = select i1 %inline, ptr %next, ptr null
   ret ptr %result
 other:
+  store i8 0, ptr %key, align 1
   ret ptr null
 }
 
@@ -387,6 +386,7 @@ entry:
   %do_quick = alloca i32, align 4
   %des_tmp = alloca float, align 4
   %space_slot = alloca ptr, align 8
+  %name = alloca [32 x i8], align 1
   %px_tmp = alloca [2 x i64], align 8
 
   store ptr null, ptr %space_slot, align 8
@@ -411,7 +411,7 @@ entry:
   br label %arg_loop
 
 arg_loop:
-  %i = phi i32 [ 1, %entry ], [ %i_n, %arg_next ], [ %i_space, %store_space ]
+  %i = phi i32 [ 1, %entry ], [ %i_n, %arg_next ], [ %after_value, %store_space ]
   %scene_path = phi ptr [ null, %entry ], [ %sp_n, %arg_next ], [ %scene_path, %store_space ]
   %out_ov = phi ptr [ null, %entry ], [ %ov_n, %arg_next ], [ %out_ov, %store_space ]
   %use_wf = phi i32 [ 0, %entry ], [ %wf_n, %arg_next ], [ %use_wf, %store_space ]
@@ -428,8 +428,12 @@ chk_arg:
   %ap = getelementptr ptr, ptr %argv, i64 %i64
   %arg = load ptr, ptr %ap, align 8
 
-  %eh1 = call i32 @lml_str_eq(ptr %arg, ptr @f_help)
-  %eh2 = call i32 @lml_str_eq(ptr %arg, ptr @f_h)
+  %suffix = call ptr @option_key(ptr %arg, ptr %name)
+  %separate = icmp eq ptr %suffix, null
+  ; Bare switches have no value. Do not silently consume an inline operand.
+  %flag = select i1 %separate, ptr %name, ptr @empty_option
+  %eh1 = call i32 @lml_str_eq(ptr %flag, ptr @f_help)
+  %eh2 = call i32 @lml_str_eq(ptr %flag, ptr @f_h)
   %oh = or i32 %eh1, %eh2
   %bh = icmp ne i32 %oh, 0
   br i1 %bh, label %do_help, label %c_ver
@@ -439,7 +443,7 @@ do_help:
   ret i32 0
 
 c_ver:
-  %ev = call i32 @lml_str_eq(ptr %arg, ptr @f_ver)
+  %ev = call i32 @lml_str_eq(ptr %flag, ptr @f_ver)
   %bv = icmp ne i32 %ev, 0
   br i1 %bv, label %do_ver, label %c_nt
 do_ver:
@@ -448,30 +452,27 @@ do_ver:
 
 c_nt:
   %ip1 = add i32 %i, 1
-  %has1 = icmp slt i32 %ip1, %argc
-  %space_end = call ptr @render_space_option(ptr %arg)
-  %is_space = icmp ne ptr %space_end, null
+  %has_next = icmp slt i32 %ip1, %argc
+  %read_next = and i1 %separate, %has_next
+  br i1 %read_next, label %next_value, label %option_ready
+next_value:
+  %next_arg = getelementptr ptr, ptr %argv, i32 %ip1
+  %next_string = load ptr, ptr %next_arg, align 8
+  br label %option_ready
+option_ready:
+  %supplied = phi ptr [ %suffix, %c_nt ], [ %next_string, %next_value ]
+  %has1 = icmp ne ptr %supplied, null
+  %consumed = select i1 %separate, i32 2, i32 1
+  %after_value = add i32 %i, %consumed
+  %space_match = call i32 @lml_str_eq(ptr %name, ptr @f_rendercoordsys)
+  %is_space = icmp ne i32 %space_match, 0
   br i1 %is_space, label %space_arg, label %check_threads
 space_arg:
-  %after_name = load i8, ptr %space_end, align 1
-  %has_equals = icmp eq i8 %after_name, 61
-  br i1 %has_equals, label %inline_space, label %check_space
-inline_space:
-  %inline_name = getelementptr i8, ptr %space_end, i64 1
-  br label %validate_space
-check_space:
-  br i1 %has1, label %next_space, label %missing_space
+  br i1 %has1, label %validate_space, label %missing_space
 missing_space:
   call void @pbrt_err(ptr @s_space_missing)
   ret i32 1
-next_space:
-  %name_p = getelementptr ptr, ptr %argv, i32 %ip1
-  %next_name = load ptr, ptr %name_p, align 8
-  %ip2_space = add i32 %ip1, 1
-  br label %validate_space
 validate_space:
-  %supplied = phi ptr [ %inline_name, %inline_space ], [ %next_name, %next_space ]
-  %i_space = phi i32 [ %ip1, %inline_space ], [ %ip2_space, %next_space ]
   %value_ch = load i8, ptr %supplied, align 1
   %empty = icmp eq i8 %value_ch, 0
   br i1 %empty, label %empty_space, label %store_space
@@ -482,16 +483,13 @@ store_space:
   store ptr %supplied, ptr %space_slot, align 8
   br label %arg_loop
 check_threads:
-  %ent = call i32 @lml_str_eq(ptr %arg, ptr @f_nt)
+  %ent = call i32 @lml_str_eq(ptr %name, ptr @f_nt)
   %bnt = icmp ne i32 %ent, 0
   br i1 %bnt, label %chk_nt_arg, label %c_spp
 chk_nt_arg:
   br i1 %has1, label %p_nt, label %err_args
 p_nt:
-  %ip1_64 = sext i32 %ip1 to i64
-  %vp_nt = getelementptr ptr, ptr %argv, i64 %ip1_64
-  %vs_nt = load ptr, ptr %vp_nt, align 8
-  %ok_nt = call i32 @parse_i64_strict(ptr %vs_nt, ptr %n_req)
+  %ok_nt = call i32 @parse_i64_strict(ptr %supplied, ptr %n_req)
   %nt_p_ok = icmp ne i32 %ok_nt, 0
   br i1 %nt_p_ok, label %chk_nt_rng, label %err_args
 chk_nt_rng:
@@ -501,20 +499,16 @@ chk_nt_rng:
   %nt_ok = and i1 %nt_lo, %nt_hi
   br i1 %nt_ok, label %p_nt_ok, label %err_args
 p_nt_ok:
-  %i_nt = add i32 %i, 2
   br label %arg_next
 
 c_spp:
-  %espp = call i32 @lml_str_eq(ptr %arg, ptr @f_spp)
+  %espp = call i32 @lml_str_eq(ptr %name, ptr @f_spp)
   %bspp = icmp ne i32 %espp, 0
   br i1 %bspp, label %chk_spp_arg, label %c_out
 chk_spp_arg:
   br i1 %has1, label %p_spp, label %err_args
 p_spp:
-  %ip1_s = sext i32 %ip1 to i64
-  %vp_sp = getelementptr ptr, ptr %argv, i64 %ip1_s
-  %vs_sp = load ptr, ptr %vp_sp, align 8
-  %ok_sp = call i32 @parse_i64_strict(ptr %vs_sp, ptr %spp_req)
+  %ok_sp = call i32 @parse_i64_strict(ptr %supplied, ptr %spp_req)
   %sp_p_ok = icmp ne i32 %ok_sp, 0
   br i1 %sp_p_ok, label %chk_spp_rng, label %err_args
 chk_spp_rng:
@@ -524,33 +518,25 @@ chk_spp_rng:
   %sp_ok = and i1 %sp_lo, %sp_hi
   br i1 %sp_ok, label %p_spp_ok, label %err_args
 p_spp_ok:
-  %i_sp = add i32 %i, 2
   br label %arg_next
 
 c_out:
-  %eout = call i32 @lml_str_eq(ptr %arg, ptr @f_out)
+  %eout = call i32 @lml_str_eq(ptr %name, ptr @f_out)
   %bout = icmp ne i32 %eout, 0
   br i1 %bout, label %chk_out_arg, label %c_seed
 chk_out_arg:
   br i1 %has1, label %p_out, label %err_args
 p_out:
-  %ip1_o = sext i32 %ip1 to i64
-  %vp_o = getelementptr ptr, ptr %argv, i64 %ip1_o
-  %vs_o = load ptr, ptr %vp_o, align 8
-  %i_o = add i32 %i, 2
   br label %arg_next
 
 c_seed:
-  %esd = call i32 @lml_str_eq(ptr %arg, ptr @f_seed)
+  %esd = call i32 @lml_str_eq(ptr %name, ptr @f_seed)
   %bsd = icmp ne i32 %esd, 0
   br i1 %bsd, label %chk_sd_arg, label %c_wf
 chk_sd_arg:
   br i1 %has1, label %p_seed, label %err_args
 p_seed:
-  %ip1_sd = sext i32 %ip1 to i64
-  %vp_sd = getelementptr ptr, ptr %argv, i64 %ip1_sd
-  %vs_sd = load ptr, ptr %vp_sd, align 8
-  %ok_sd = call i32 @parse_i64_strict(ptr %vs_sd, ptr %seed_req)
+  %ok_sd = call i32 @parse_i64_strict(ptr %supplied, ptr %seed_req)
   %sd_p_ok = icmp ne i32 %ok_sd, 0
   br i1 %sd_p_ok, label %chk_sd_rng, label %err_args
 chk_sd_rng:
@@ -560,16 +546,15 @@ chk_sd_rng:
   %sd_ok = and i1 %sd_lo, %sd_hi
   br i1 %sd_ok, label %p_sd_ok, label %err_args
 p_sd_ok:
-  %i_sd = add i32 %i, 2
   br label %arg_next
 
 c_wf:
-  %ewf = call i32 @lml_str_eq(ptr %arg, ptr @f_wf)
+  %ewf = call i32 @lml_str_eq(ptr %flag, ptr @f_wf)
   %bwf = icmp ne i32 %ewf, 0
   br i1 %bwf, label %p_wf, label %c_compact
 c_compact:
-  %ec = call i32 @lml_str_eq(ptr %arg, ptr @f_compact)
-  %enc = call i32 @lml_str_eq(ptr %arg, ptr @f_no_compact)
+  %ec = call i32 @lml_str_eq(ptr %flag, ptr @f_compact)
+  %enc = call i32 @lml_str_eq(ptr %flag, ptr @f_no_compact)
   %either_compact = or i32 %ec, %enc
   %bc = icmp ne i32 %either_compact, 0
   br i1 %bc, label %p_compact, label %c_qt
@@ -583,7 +568,7 @@ p_wf:
   br label %arg_next
 
 c_qt:
-  %eqt = call i32 @lml_str_eq(ptr %arg, ptr @f_quiet)
+  %eqt = call i32 @lml_str_eq(ptr %flag, ptr @f_quiet)
   %bqt = icmp ne i32 %eqt, 0
   br i1 %bqt, label %p_qt, label %c_st
 p_qt:
@@ -591,7 +576,7 @@ p_qt:
   br label %arg_next
 
 c_st:
-  %est = call i32 @lml_str_eq(ptr %arg, ptr @f_stats)
+  %est = call i32 @lml_str_eq(ptr %flag, ptr @f_stats)
   %bst = icmp ne i32 %est, 0
   br i1 %bst, label %p_st, label %c_pb
 p_st:
@@ -600,21 +585,19 @@ p_st:
 
 c_pb:
   %ip4 = add i32 %i, 4
-  %has4 = icmp slt i32 %ip4, %argc
-  %epb = call i32 @lml_str_eq(ptr %arg, ptr @f_pb)
+  %four_args = icmp slt i32 %ip4, %argc
+  %has4 = and i1 %four_args, %separate
+  %epb = call i32 @lml_str_eq(ptr %name, ptr @f_pb)
   %bpb = icmp ne i32 %epb, 0
   br i1 %bpb, label %chk_pb_arg, label %c_cw
 chk_pb_arg:
   br i1 %has1, label %chk_pb_csv, label %err_args
 chk_pb_csv:
-  %ip1_pb = sext i32 %ip1 to i64
-  %vp_pb0 = getelementptr ptr, ptr %argv, i64 %ip1_pb
-  %vs_pb0 = load ptr, ptr %vp_pb0, align 8
-  %pb_hc = call i32 @has_comma(ptr %vs_pb0)
+  %pb_hc = call i32 @has_comma(ptr %supplied)
   %pb_is_csv = icmp ne i32 %pb_hc, 0
   br i1 %pb_is_csv, label %p_pb_csv, label %chk_pb_4
 p_pb_csv:
-  %pb_cok = call i32 @parse_csv_i64_n(ptr %vs_pb0, ptr %pb_v, i32 4)
+  %pb_cok = call i32 @parse_csv_i64_n(ptr %supplied, ptr %pb_v, i32 4)
   %pb_cb = icmp ne i32 %pb_cok, 0
   br i1 %pb_cb, label %pb_csv_rng, label %err_args
 pb_csv_rng:
@@ -633,7 +616,6 @@ pb_cr_step:
   %pcrm = icmp slt i32 %pcr1, 4
   br i1 %pcrm, label %pb_cr_loop, label %pb_csv_done
 pb_csv_done:
-  %i_pb_csv = add i32 %i, 2
   br label %arg_next
 chk_pb_4:
   br i1 %has4, label %p_pb, label %err_args
@@ -665,24 +647,20 @@ pb_done:
   br label %arg_next
 
 c_cw:
-  %ecw = call i32 @lml_str_eq(ptr %arg, ptr @f_cw)
+  %ecw = call i32 @lml_str_eq(ptr %name, ptr @f_cw)
   %bcw = icmp ne i32 %ecw, 0
   br i1 %bcw, label %chk_cw_arg, label %c_disp
 chk_cw_arg:
   br i1 %has1, label %chk_cw_csv, label %err_args
 chk_cw_csv:
-  %ip1_cw = sext i32 %ip1 to i64
-  %vp_cw0 = getelementptr ptr, ptr %argv, i64 %ip1_cw
-  %vs_cw0 = load ptr, ptr %vp_cw0, align 8
-  %cw_hc = call i32 @has_comma(ptr %vs_cw0)
+  %cw_hc = call i32 @has_comma(ptr %supplied)
   %cw_is_csv = icmp ne i32 %cw_hc, 0
   br i1 %cw_is_csv, label %p_cw_csv, label %chk_cw_4
 p_cw_csv:
-  %cw_cok = call i32 @parse_csv_f32_n(ptr %vs_cw0, ptr %cw_v, i32 4)
+  %cw_cok = call i32 @parse_csv_f32_n(ptr %supplied, ptr %cw_v, i32 4)
   %cw_cb = icmp ne i32 %cw_cok, 0
   br i1 %cw_cb, label %cw_csv_done, label %err_args
 cw_csv_done:
-  %i_cw_csv = add i32 %i, 2
   br label %arg_next
 chk_cw_4:
   br i1 %has4, label %p_cw, label %err_args
@@ -708,21 +686,17 @@ cw_done:
   br label %arg_next
 
 c_disp:
-  %edisp = call i32 @lml_str_eq(ptr %arg, ptr @f_disp)
+  %edisp = call i32 @lml_str_eq(ptr %name, ptr @f_disp)
   %bdisp = icmp ne i32 %edisp, 0
   br i1 %bdisp, label %chk_disp_arg, label %c_dj_pix
 chk_disp_arg:
   br i1 %has1, label %p_disp, label %err_args
 p_disp:
-  %ip1_d = sext i32 %ip1 to i64
-  %vp_d = getelementptr ptr, ptr %argv, i64 %ip1_d
-  %vs_d = load ptr, ptr %vp_d, align 8
-  store ptr %vs_d, ptr %disp_srv, align 8
-  %i_ds = add i32 %i, 2
+  store ptr %supplied, ptr %disp_srv, align 8
   br label %arg_next
 
 c_dj_pix:
-  %edjp = call i32 @lml_str_eq(ptr %arg, ptr @f_dj_pix)
+  %edjp = call i32 @lml_str_eq(ptr %flag, ptr @f_dj_pix)
   %bdjp = icmp ne i32 %edjp, 0
   br i1 %bdjp, label %p_dj_pix, label %c_dj_wav
 p_dj_pix:
@@ -731,7 +705,7 @@ p_dj_pix:
   br label %arg_next
 
 c_dj_wav:
-  %edjw = call i32 @lml_str_eq(ptr %arg, ptr @f_dj_wav)
+  %edjw = call i32 @lml_str_eq(ptr %flag, ptr @f_dj_wav)
   %bdjw = icmp ne i32 %edjw, 0
   br i1 %bdjw, label %p_dj_wav, label %c_dtf
 p_dj_wav:
@@ -740,7 +714,7 @@ p_dj_wav:
   br label %arg_next
 
 c_dtf:
-  %edtf = call i32 @lml_str_eq(ptr %arg, ptr @f_dtf)
+  %edtf = call i32 @lml_str_eq(ptr %flag, ptr @f_dtf)
   %bdtf = icmp ne i32 %edtf, 0
   br i1 %bdtf, label %p_dtf, label %c_dit
 p_dtf:
@@ -749,7 +723,7 @@ p_dtf:
   br label %arg_next
 
 c_dit:
-  %edit = call i32 @lml_str_eq(ptr %arg, ptr @f_dit)
+  %edit = call i32 @lml_str_eq(ptr %flag, ptr @f_dit)
   %bdit = icmp ne i32 %edit, 0
   br i1 %bdit, label %p_dit, label %c_fd
 p_dit:
@@ -758,7 +732,7 @@ p_dit:
   br label %arg_next
 
 c_fd:
-  %efd = call i32 @lml_str_eq(ptr %arg, ptr @f_fd)
+  %efd = call i32 @lml_str_eq(ptr %flag, ptr @f_fd)
   %bfd = icmp ne i32 %efd, 0
   br i1 %bfd, label %p_fd, label %c_quick
 p_fd:
@@ -767,7 +741,7 @@ p_fd:
   br label %arg_next
 
 c_quick:
-  %eqk = call i32 @lml_str_eq(ptr %arg, ptr @f_quick)
+  %eqk = call i32 @lml_str_eq(ptr %flag, ptr @f_quick)
   %bqk = icmp ne i32 %eqk, 0
   br i1 %bqk, label %p_quick, label %c_des
 p_quick:
@@ -777,16 +751,13 @@ p_quick:
   br label %arg_next
 
 c_des:
-  %edes = call i32 @lml_str_eq(ptr %arg, ptr @f_des)
+  %edes = call i32 @lml_str_eq(ptr %name, ptr @f_des)
   %bdes = icmp ne i32 %edes, 0
   br i1 %bdes, label %chk_des_arg, label %c_pixel
 chk_des_arg:
   br i1 %has1, label %p_des, label %err_args
 p_des:
-  %ip1_des = sext i32 %ip1 to i64
-  %vp_des = getelementptr ptr, ptr %argv, i64 %ip1_des
-  %vs_des = load ptr, ptr %vp_des, align 8
-  %ok_des = call i32 @parse_f32_strict(ptr %vs_des, ptr %des_tmp)
+  %ok_des = call i32 @parse_f32_strict(ptr %supplied, ptr %des_tmp)
   %des_pb = icmp ne i32 %ok_des, 0
   br i1 %des_pb, label %chk_des_pos, label %err_args
 chk_des_pos:
@@ -795,20 +766,16 @@ chk_des_pos:
   br i1 %des_gt0, label %p_des_ok, label %err_args
 p_des_ok:
   call void @pbrt_set_displacement_edge_scale(float %des_v)
-  %i_des = add i32 %i, 2
   br label %arg_next
 
 c_pixel:
-  %epx = call i32 @lml_str_eq(ptr %arg, ptr @f_pixel)
+  %epx = call i32 @lml_str_eq(ptr %name, ptr @f_pixel)
   %bpx = icmp ne i32 %epx, 0
   br i1 %bpx, label %chk_px_arg, label %c_fmt
 chk_px_arg:
   br i1 %has1, label %p_pixel, label %err_args
 p_pixel:
-  %ip1_px = sext i32 %ip1 to i64
-  %vp_px = getelementptr ptr, ptr %argv, i64 %ip1_px
-  %vs_px = load ptr, ptr %vp_px, align 8
-  %ok_px = call i32 @parse_csv_i64_n(ptr %vs_px, ptr %px_tmp, i32 2)
+  %ok_px = call i32 @parse_csv_i64_n(ptr %supplied, ptr %px_tmp, i32 2)
   %px_pb = icmp ne i32 %ok_px, 0
   br i1 %px_pb, label %chk_px_rng, label %err_args
 chk_px_rng:
@@ -835,11 +802,10 @@ p_pixel_ok:
   store i64 %px_x1, ptr %pb_s1, align 8
   store i64 %px_y, ptr %pb_s2, align 8
   store i64 %px_y1, ptr %pb_s3, align 8
-  %i_px = add i32 %i, 2
   br label %arg_next
 
 c_fmt:
-  %efmt = call i32 @lml_str_eq(ptr %arg, ptr @f_fmt)
+  %efmt = call i32 @lml_str_eq(ptr %flag, ptr @f_fmt)
   %bfmt = icmp ne i32 %efmt, 0
   br i1 %bfmt, label %p_fmt, label %c_upg
 p_fmt:
@@ -848,7 +814,7 @@ p_fmt:
   br label %arg_next
 
 c_upg:
-  %eupg = call i32 @lml_str_eq(ptr %arg, ptr @f_upg)
+  %eupg = call i32 @lml_str_eq(ptr %flag, ptr @f_upg)
   %bupg = icmp ne i32 %eupg, 0
   br i1 %bupg, label %p_upg, label %c_toply
 p_upg:
@@ -857,7 +823,7 @@ p_upg:
   br label %arg_next
 
 c_toply:
-  %etpl = call i32 @lml_str_eq(ptr %arg, ptr @f_toply)
+  %etpl = call i32 @lml_str_eq(ptr %flag, ptr @f_toply)
   %btpl = icmp ne i32 %etpl, 0
   br i1 %btpl, label %p_toply, label %c_pos
 p_toply:
@@ -879,9 +845,9 @@ err_args:
   ret i32 1
 
 arg_next:
-  %i_n = phi i32 [ %i_nt, %p_nt_ok ], [ %i_sp, %p_spp_ok ], [ %i_o, %p_out ], [ %i_sd, %p_sd_ok ], [ %i_wf, %p_wf ], [ %i_compact, %p_compact ], [ %i_qt, %p_qt ], [ %i_st, %p_st ], [ %i_pb_csv, %pb_csv_done ], [ %i_pb, %pb_done ], [ %i_cw_csv, %cw_csv_done ], [ %i_cw, %cw_done ], [ %i_ds, %p_disp ], [ %i_djp, %p_dj_pix ], [ %i_djw, %p_dj_wav ], [ %i_dtf, %p_dtf ], [ %i_dit, %p_dit ], [ %i_fd, %p_fd ], [ %i_qk, %p_quick ], [ %i_des, %p_des_ok ], [ %i_px, %p_pixel_ok ], [ %i_fm, %p_fmt ], [ %i_up, %p_upg ], [ %i_tp, %p_toply ], [ %i_pos, %pos_ok ]
+  %i_n = phi i32 [ %after_value, %p_nt_ok ], [ %after_value, %p_spp_ok ], [ %after_value, %p_out ], [ %after_value, %p_sd_ok ], [ %i_wf, %p_wf ], [ %i_compact, %p_compact ], [ %i_qt, %p_qt ], [ %i_st, %p_st ], [ %after_value, %pb_csv_done ], [ %i_pb, %pb_done ], [ %after_value, %cw_csv_done ], [ %i_cw, %cw_done ], [ %after_value, %p_disp ], [ %i_djp, %p_dj_pix ], [ %i_djw, %p_dj_wav ], [ %i_dtf, %p_dtf ], [ %i_dit, %p_dit ], [ %i_fd, %p_fd ], [ %i_qk, %p_quick ], [ %after_value, %p_des_ok ], [ %after_value, %p_pixel_ok ], [ %i_fm, %p_fmt ], [ %i_up, %p_upg ], [ %i_tp, %p_toply ], [ %i_pos, %pos_ok ]
   %sp_n = phi ptr [ %scene_path, %p_nt_ok ], [ %scene_path, %p_spp_ok ], [ %scene_path, %p_out ], [ %scene_path, %p_sd_ok ], [ %scene_path, %p_wf ], [ %scene_path, %p_compact ], [ %scene_path, %p_qt ], [ %scene_path, %p_st ], [ %scene_path, %pb_csv_done ], [ %scene_path, %pb_done ], [ %scene_path, %cw_csv_done ], [ %scene_path, %cw_done ], [ %scene_path, %p_disp ], [ %scene_path, %p_dj_pix ], [ %scene_path, %p_dj_wav ], [ %scene_path, %p_dtf ], [ %scene_path, %p_dit ], [ %scene_path, %p_fd ], [ %scene_path, %p_quick ], [ %scene_path, %p_des_ok ], [ %scene_path, %p_pixel_ok ], [ %scene_path, %p_fmt ], [ %scene_path, %p_upg ], [ %scene_path, %p_toply ], [ %arg, %pos_ok ]
-  %ov_n = phi ptr [ %out_ov, %p_nt_ok ], [ %out_ov, %p_spp_ok ], [ %vs_o, %p_out ], [ %out_ov, %p_sd_ok ], [ %out_ov, %p_wf ], [ %out_ov, %p_compact ], [ %out_ov, %p_qt ], [ %out_ov, %p_st ], [ %out_ov, %pb_csv_done ], [ %out_ov, %pb_done ], [ %out_ov, %cw_csv_done ], [ %out_ov, %cw_done ], [ %out_ov, %p_disp ], [ %out_ov, %p_dj_pix ], [ %out_ov, %p_dj_wav ], [ %out_ov, %p_dtf ], [ %out_ov, %p_dit ], [ %out_ov, %p_fd ], [ %out_ov, %p_quick ], [ %out_ov, %p_des_ok ], [ %out_ov, %p_pixel_ok ], [ %out_ov, %p_fmt ], [ %out_ov, %p_upg ], [ %out_ov, %p_toply ], [ %out_ov, %pos_ok ]
+  %ov_n = phi ptr [ %out_ov, %p_nt_ok ], [ %out_ov, %p_spp_ok ], [ %supplied, %p_out ], [ %out_ov, %p_sd_ok ], [ %out_ov, %p_wf ], [ %out_ov, %p_compact ], [ %out_ov, %p_qt ], [ %out_ov, %p_st ], [ %out_ov, %pb_csv_done ], [ %out_ov, %pb_done ], [ %out_ov, %cw_csv_done ], [ %out_ov, %cw_done ], [ %out_ov, %p_disp ], [ %out_ov, %p_dj_pix ], [ %out_ov, %p_dj_wav ], [ %out_ov, %p_dtf ], [ %out_ov, %p_dit ], [ %out_ov, %p_fd ], [ %out_ov, %p_quick ], [ %out_ov, %p_des_ok ], [ %out_ov, %p_pixel_ok ], [ %out_ov, %p_fmt ], [ %out_ov, %p_upg ], [ %out_ov, %p_toply ], [ %out_ov, %pos_ok ]
   %wf_n = phi i32 [ %use_wf, %p_nt_ok ], [ %use_wf, %p_spp_ok ], [ %use_wf, %p_out ], [ %use_wf, %p_sd_ok ], [ 1, %p_wf ], [ %use_wf, %p_compact ], [ %use_wf, %p_qt ], [ %use_wf, %p_st ], [ %use_wf, %pb_csv_done ], [ %use_wf, %pb_done ], [ %use_wf, %cw_csv_done ], [ %use_wf, %cw_done ], [ %use_wf, %p_disp ], [ %use_wf, %p_dj_pix ], [ %use_wf, %p_dj_wav ], [ %use_wf, %p_dtf ], [ %use_wf, %p_dit ], [ %use_wf, %p_fd ], [ %use_wf, %p_quick ], [ %use_wf, %p_des_ok ], [ %use_wf, %p_pixel_ok ], [ %use_wf, %p_fmt ], [ %use_wf, %p_upg ], [ %use_wf, %p_toply ], [ %use_wf, %pos_ok ]
   %qt_n = phi i32 [ %quiet, %p_nt_ok ], [ %quiet, %p_spp_ok ], [ %quiet, %p_out ], [ %quiet, %p_sd_ok ], [ %quiet, %p_wf ], [ %quiet, %p_compact ], [ 1, %p_qt ], [ %quiet, %p_st ], [ %quiet, %pb_csv_done ], [ %quiet, %pb_done ], [ %quiet, %cw_csv_done ], [ %quiet, %cw_done ], [ %quiet, %p_disp ], [ %quiet, %p_dj_pix ], [ %quiet, %p_dj_wav ], [ %quiet, %p_dtf ], [ %quiet, %p_dit ], [ %quiet, %p_fd ], [ %quiet, %p_quick ], [ %quiet, %p_des_ok ], [ %quiet, %p_pixel_ok ], [ %quiet, %p_fmt ], [ %quiet, %p_upg ], [ %quiet, %p_toply ], [ %quiet, %pos_ok ]
   %st_n = phi i32 [ %show_stats, %p_nt_ok ], [ %show_stats, %p_spp_ok ], [ %show_stats, %p_out ], [ %show_stats, %p_sd_ok ], [ %show_stats, %p_wf ], [ %show_stats, %p_compact ], [ %show_stats, %p_qt ], [ 1, %p_st ], [ %show_stats, %pb_csv_done ], [ %show_stats, %pb_done ], [ %show_stats, %cw_csv_done ], [ %show_stats, %cw_done ], [ %show_stats, %p_disp ], [ %show_stats, %p_dj_pix ], [ %show_stats, %p_dj_wav ], [ %show_stats, %p_dtf ], [ %show_stats, %p_dit ], [ %show_stats, %p_fd ], [ %show_stats, %p_quick ], [ %show_stats, %p_des_ok ], [ %show_stats, %p_pixel_ok ], [ %show_stats, %p_fmt ], [ %show_stats, %p_upg ], [ %show_stats, %p_toply ], [ %show_stats, %pos_ok ]

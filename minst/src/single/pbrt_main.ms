@@ -167,37 +167,32 @@ fn usage() -> usize {
     return mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene> [<scene> ...]\n")
 }
 
-// Return the '=' or string terminator after a complete option name.
-// v4 ignores case and separators in names. For an inline value, its parser
-// uses the length of the canonical name as the offset of the '='.
-fn render_space_option(arg: usize) -> usize {
+// Fold just the option name into the caller's 32-byte buffer. Longer
+// normalized names cannot match a pbrt option. Values point into argv.
+fn option_key(arg: usize, key: usize) -> usize {
+    mem.store_u8(key, 0)
     if mem.load_u8(arg) != 45 {
         return 0
     }
-    let start = if mem.load_u8(arg + 1) == 45 { arg + 2 } else { arg + 1 }
-    let name = mem.literal("rendercoordsys")
-    var cursor = start
-    var expected = name
+    var cursor = arg
+    var n: usize = 0
     loop {
         let ch = mem.load_u8(cursor)
         if ch == 0 || ch == 61 {
-            if mem.load_u8(expected) != 0 {
-                return 0
-            }
-            if ch == 61 && cursor - start != ffi.lml_str_len(mem.literal("render-coord-sys")) as usize {
-                return 0
-            }
-            return cursor
+            mem.store_u8(key + n, 0)
+            return if ch == 61 { cursor + 1 } else { 0 }
         }
         cursor = cursor + 1
         if ch == 45 || ch == 95 {
             continue
         }
-        let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-        if lower != mem.load_u8(expected) {
+        if n >= 31 {
+            mem.store_u8(key, 0)
             return 0
         }
-        expected = expected + 1
+        let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        mem.store_u8(key + n, lower)
+        n = n + 1
     }
 }
 
@@ -236,6 +231,7 @@ pub fn entry() -> i32 {
     mem.fill(cw_v, 0, 16 as i64 as usize)
     mem.store_usize(disp_srv, 0)
     mem.store_i32(fmt_mode, 0)
+    let key = mem.stack(32, 1)
     let argc: i32 = ffi.lml_os_argc()
     let argv: usize = ffi.lml_os_argv()
     var i: i32 = 1
@@ -255,38 +251,40 @@ pub fn entry() -> i32 {
             break
         }
         let arg: usize = mem.load_usize(argv + i as i64 as usize * 8)
-        let eh1: i32 = ffi.lml_str_eq(arg, mem.literal("--help"))
-        let eh2: i32 = ffi.lml_str_eq(arg, mem.literal("-h"))
+        let suffix = option_key(arg, key)
+        let separate = suffix == 0
+        let flag: usize = if separate { key } else { mem.literal("") }
+        let eh1: i32 = ffi.lml_str_eq(flag, mem.literal("help"))
+        let eh2: i32 = ffi.lml_str_eq(flag, mem.literal("h"))
         if (eh1 | eh2) != 0 {
             exit_arg_loop = 1
             break
         }
-        let ev: i32 = ffi.lml_str_eq(arg, mem.literal("--version"))
+        let ev: i32 = ffi.lml_str_eq(flag, mem.literal("version"))
         if ev != 0 {
             exit_arg_loop = 2
             break
         }
         let ip1: i32 = i + 1
-        let has1: bool = ip1 < argc
-        let space_arg = render_space_option(arg)
-        if space_arg != 0 {
-            if mem.load_u8(space_arg) == 61 {
-                render_space_name = space_arg + 1
-                i = ip1
-            } else if has1 {
-                render_space_name = mem.load_usize(argv + ip1 as usize * 8)
-                i = ip1 + 1
-            } else {
+        let value: usize = if separate && ip1 < argc {
+            mem.load_usize(argv + ip1 as usize * 8)
+        } else { suffix }
+        let has1 = value != 0
+        let after_value: i32 = if separate { i + 2 } else { ip1 }
+        if ffi.lml_str_eq(key, mem.literal("rendercoordsys")) != 0 {
+            if !has1 {
                 args_log.err_value(mem.literal("pbrt: missing value after --render-coord-sys argument\n"))
                 return 1
             }
+            render_space_name = value
+            i = after_value
             if mem.load_u8(render_space_name) == 0 {
                 args_log.err_value(mem.literal("pbrt: invalid empty value for --render-coord-sys argument\n"))
                 return 1
             }
             continue
         }
-        let ent: i32 = ffi.lml_str_eq(arg, mem.literal("--nthreads"))
+        let ent: i32 = ffi.lml_str_eq(key, mem.literal("nthreads"))
         var i_n: i32 = 0
         var ov_n: usize = 0
         var wf_n: i32 = 0
@@ -299,8 +297,7 @@ pub fn entry() -> i32 {
                 exit_arg_loop = 3
                 break
             }
-            let vs_nt: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-            let ok_nt: i32 = parse_i64_strict(vs_nt, n_req)
+            let ok_nt: i32 = parse_i64_strict(value, n_req)
             if ok_nt == 0 {
                 exit_arg_loop = 3
                 break
@@ -311,8 +308,7 @@ pub fn entry() -> i32 {
                 exit_arg_loop = 3
                 break
             }
-            let i_nt: i32 = i + 2
-            i_n = i_nt
+            i_n = after_value
             ov_n = out_ov
             wf_n = use_wf
             qt_n = quiet
@@ -320,14 +316,13 @@ pub fn entry() -> i32 {
             hpb_n = has_pb
             hcw_n = has_cw
         } else {
-            let espp: i32 = ffi.lml_str_eq(arg, mem.literal("--spp"))
+            let espp: i32 = ffi.lml_str_eq(key, mem.literal("spp"))
             if espp != 0 {
                 if !has1 {
                     exit_arg_loop = 3
                     break
                 }
-                let vs_sp: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                let ok_sp: i32 = parse_i64_strict(vs_sp, spp_req)
+                let ok_sp: i32 = parse_i64_strict(value, spp_req)
                 if ok_sp == 0 {
                     exit_arg_loop = 3
                     break
@@ -338,8 +333,7 @@ pub fn entry() -> i32 {
                     exit_arg_loop = 3
                     break
                 }
-                let i_sp: i32 = i + 2
-                i_n = i_sp
+                i_n = after_value
                 ov_n = out_ov
                 wf_n = use_wf
                 qt_n = quiet
@@ -347,30 +341,27 @@ pub fn entry() -> i32 {
                 hpb_n = has_pb
                 hcw_n = has_cw
             } else {
-                let eout: i32 = ffi.lml_str_eq(arg, mem.literal("--outfile"))
+                let eout: i32 = ffi.lml_str_eq(key, mem.literal("outfile"))
                 if eout != 0 {
                     if !has1 {
                         exit_arg_loop = 3
                         break
                     }
-                    let vs_o: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                    let i_o: i32 = i + 2
-                    i_n = i_o
-                    ov_n = vs_o
+                    i_n = after_value
+                    ov_n = value
                     wf_n = use_wf
                     qt_n = quiet
                     st_n = show_stats
                     hpb_n = has_pb
                     hcw_n = has_cw
                 } else {
-                    let esd: i32 = ffi.lml_str_eq(arg, mem.literal("--seed"))
+                    let esd: i32 = ffi.lml_str_eq(key, mem.literal("seed"))
                     if esd != 0 {
                         if !has1 {
                             exit_arg_loop = 3
                             break
                         }
-                        let vs_sd: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                        let ok_sd: i32 = parse_i64_strict(vs_sd, seed_req)
+                        let ok_sd: i32 = parse_i64_strict(value, seed_req)
                         if ok_sd == 0 {
                             exit_arg_loop = 3
                             break
@@ -381,8 +372,7 @@ pub fn entry() -> i32 {
                             exit_arg_loop = 3
                             break
                         }
-                        let i_sd: i32 = i + 2
-                        i_n = i_sd
+                        i_n = after_value
                         ov_n = out_ov
                         wf_n = use_wf
                         qt_n = quiet
@@ -390,7 +380,7 @@ pub fn entry() -> i32 {
                         hpb_n = has_pb
                         hcw_n = has_cw
                     } else {
-                        let ewf: i32 = ffi.lml_str_eq(arg, mem.literal("--wavefront"))
+                        let ewf: i32 = ffi.lml_str_eq(flag, mem.literal("wavefront"))
                         if ewf != 0 {
                             let i_wf: i32 = i + 1
                             i_n = i_wf
@@ -401,8 +391,8 @@ pub fn entry() -> i32 {
                             hpb_n = has_pb
                             hcw_n = has_cw
                         } else {
-                            let ec: i32 = ffi.lml_str_eq(arg, mem.literal("--compact-meshes"))
-                            let enc: i32 = ffi.lml_str_eq(arg, mem.literal("--no-compact-meshes"))
+                            let ec: i32 = ffi.lml_str_eq(flag, mem.literal("compactmeshes"))
+                            let enc: i32 = ffi.lml_str_eq(flag, mem.literal("nocompactmeshes"))
                             if (ec | enc) != 0 {
                                 mem.store_u8(compact, (ec != 0) as u8)
                                 let i_compact: i32 = i + 1
@@ -414,7 +404,7 @@ pub fn entry() -> i32 {
                                 hpb_n = has_pb
                                 hcw_n = has_cw
                             } else {
-                                let eqt: i32 = ffi.lml_str_eq(arg, mem.literal("--quiet"))
+                                let eqt: i32 = ffi.lml_str_eq(flag, mem.literal("quiet"))
                                 if eqt != 0 {
                                     let i_qt: i32 = i + 1
                                     i_n = i_qt
@@ -425,7 +415,7 @@ pub fn entry() -> i32 {
                                     hpb_n = has_pb
                                     hcw_n = has_cw
                                 } else {
-                                    let est: i32 = ffi.lml_str_eq(arg, mem.literal("--stats"))
+                                    let est: i32 = ffi.lml_str_eq(flag, mem.literal("stats"))
                                     if est != 0 {
                                         let i_st: i32 = i + 1
                                         i_n = i_st
@@ -436,17 +426,16 @@ pub fn entry() -> i32 {
                                         hpb_n = has_pb
                                         hcw_n = has_cw
                                     } else {
-                                        let has4: bool = (i + 4) < argc
-                                        let epb: i32 = ffi.lml_str_eq(arg, mem.literal("--pixelbounds"))
+                                        let has4: bool = separate && (i + 4) < argc
+                                        let epb: i32 = ffi.lml_str_eq(key, mem.literal("pixelbounds"))
                                         if epb != 0 {
                                             if !has1 {
                                                 exit_arg_loop = 3
                                                 break
                                             }
-                                            let vs_pb0: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                                            let pb_hc: i32 = has_comma(vs_pb0)
+                                            let pb_hc: i32 = has_comma(value)
                                             if pb_hc != 0 {
-                                                let pb_cok: i32 = parse_csv_i64_n(vs_pb0, pb_v, 4)
+                                                let pb_cok: i32 = parse_csv_i64_n(value, pb_v, 4)
                                                 if pb_cok == 0 {
                                                     exit_arg_loop = 3
                                                     break
@@ -472,8 +461,7 @@ pub fn entry() -> i32 {
                                                     exit_arg_loop = 3
                                                     break
                                                 }
-                                                let i_pb_csv: i32 = i + 2
-                                                i_n = i_pb_csv
+                                                i_n = after_value
                                                 ov_n = out_ov
                                                 wf_n = use_wf
                                                 qt_n = quiet
@@ -523,22 +511,20 @@ pub fn entry() -> i32 {
                                                 hcw_n = has_cw
                                             }
                                         } else {
-                                            let ecw: i32 = ffi.lml_str_eq(arg, mem.literal("--cropwindow"))
+                                            let ecw: i32 = ffi.lml_str_eq(key, mem.literal("cropwindow"))
                                             if ecw != 0 {
                                                 if !has1 {
                                                     exit_arg_loop = 3
                                                     break
                                                 }
-                                                let vs_cw0: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                                                let cw_hc: i32 = has_comma(vs_cw0)
+                                                let cw_hc: i32 = has_comma(value)
                                                 if cw_hc != 0 {
-                                                    let cw_cok: i32 = parse_csv_f32_n(vs_cw0, cw_v, 4)
+                                                    let cw_cok: i32 = parse_csv_f32_n(value, cw_v, 4)
                                                     if cw_cok == 0 {
                                                         exit_arg_loop = 3
                                                         break
                                                     }
-                                                    let i_cw_csv: i32 = i + 2
-                                                    i_n = i_cw_csv
+                                                    i_n = after_value
                                                     ov_n = out_ov
                                                     wf_n = use_wf
                                                     qt_n = quiet
@@ -581,16 +567,14 @@ pub fn entry() -> i32 {
                                                     hcw_n = 1
                                                 }
                                             } else {
-                                                let edisp: i32 = ffi.lml_str_eq(arg, mem.literal("--display-server"))
+                                                let edisp: i32 = ffi.lml_str_eq(key, mem.literal("displayserver"))
                                                 if edisp != 0 {
                                                     if !has1 {
                                                         exit_arg_loop = 3
                                                         break
                                                     }
-                                                    let vs_d: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                                                    mem.store_usize(disp_srv, vs_d)
-                                                    let i_ds: i32 = i + 2
-                                                    i_n = i_ds
+                                                    mem.store_usize(disp_srv, value)
+                                                    i_n = after_value
                                                     ov_n = out_ov
                                                     wf_n = use_wf
                                                     qt_n = quiet
@@ -598,7 +582,7 @@ pub fn entry() -> i32 {
                                                     hpb_n = has_pb
                                                     hcw_n = has_cw
                                                 } else {
-                                                    let edjp: i32 = ffi.lml_str_eq(arg, mem.literal("--disable-pixel-jitter"))
+                                                    let edjp: i32 = ffi.lml_str_eq(flag, mem.literal("disablepixeljitter"))
                                                     if edjp != 0 {
                                                         mem.store_i32(dj_pix, 1)
                                                         let i_djp: i32 = i + 1
@@ -610,7 +594,7 @@ pub fn entry() -> i32 {
                                                         hpb_n = has_pb
                                                         hcw_n = has_cw
                                                     } else {
-                                                        let edjw: i32 = ffi.lml_str_eq(arg, mem.literal("--disable-wavelength-jitter"))
+                                                        let edjw: i32 = ffi.lml_str_eq(flag, mem.literal("disablewavelengthjitter"))
                                                         if edjw != 0 {
                                                             mem.store_i32(dj_wav, 1)
                                                             let i_djw: i32 = i + 1
@@ -622,7 +606,7 @@ pub fn entry() -> i32 {
                                                             hpb_n = has_pb
                                                             hcw_n = has_cw
                                                         } else {
-                                                            let edtf: i32 = ffi.lml_str_eq(arg, mem.literal("--disable-texture-filtering"))
+                                                            let edtf: i32 = ffi.lml_str_eq(flag, mem.literal("disabletexturefiltering"))
                                                             if edtf != 0 {
                                                                 mem.store_i32(no_filter, 1)
                                                                 let i_dtf: i32 = i + 1
@@ -634,7 +618,7 @@ pub fn entry() -> i32 {
                                                                 hpb_n = has_pb
                                                                 hcw_n = has_cw
                                                             } else {
-                                                                let edit: i32 = ffi.lml_str_eq(arg, mem.literal("--disable-image-textures"))
+                                                                let edit: i32 = ffi.lml_str_eq(flag, mem.literal("disableimagetextures"))
                                                                 if edit != 0 {
                                                                     image.set_disable_image_textures(1)
                                                                     let i_dit: i32 = i + 1
@@ -646,7 +630,7 @@ pub fn entry() -> i32 {
                                                                     hpb_n = has_pb
                                                                     hcw_n = has_cw
                                                                 } else {
-                                                                    let efd: i32 = ffi.lml_str_eq(arg, mem.literal("--force-diffuse"))
+                                                                    let efd: i32 = ffi.lml_str_eq(flag, mem.literal("forcediffuse"))
                                                                     if efd != 0 {
                                                                         mem.store_i32(do_fd, 1)
                                                                         let i_fd: i32 = i + 1
@@ -658,7 +642,7 @@ pub fn entry() -> i32 {
                                                                         hpb_n = has_pb
                                                                         hcw_n = has_cw
                                                                     } else {
-                                                                        let eqk: i32 = ffi.lml_str_eq(arg, mem.literal("--quick"))
+                                                                        let eqk: i32 = ffi.lml_str_eq(flag, mem.literal("quick"))
                                                                         if eqk != 0 {
                                                                             mem.store_i32(do_quick, 1)
                                                                             parser.set_quick_render(1)
@@ -671,14 +655,13 @@ pub fn entry() -> i32 {
                                                                             hpb_n = has_pb
                                                                             hcw_n = has_cw
                                                                         } else {
-                                                                            let edes: i32 = ffi.lml_str_eq(arg, mem.literal("--displacement-edge-scale"))
+                                                                            let edes: i32 = ffi.lml_str_eq(key, mem.literal("displacementedgescale"))
                                                                             if edes != 0 {
                                                                                 if !has1 {
                                                                                     exit_arg_loop = 3
                                                                                     break
                                                                                 }
-                                                                                let vs_des: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                                                                                let ok_des: i32 = parse_f32_strict(vs_des, des_tmp)
+                                                                                let ok_des: i32 = parse_f32_strict(value, des_tmp)
                                                                                 if ok_des == 0 {
                                                                                     exit_arg_loop = 3
                                                                                     break
@@ -689,8 +672,7 @@ pub fn entry() -> i32 {
                                                                                     break
                                                                                 }
                                                                                 parser.set_displacement_edge_scale(des_v)
-                                                                                let i_des: i32 = i + 2
-                                                                                i_n = i_des
+                                                                                i_n = after_value
                                                                                 ov_n = out_ov
                                                                                 wf_n = use_wf
                                                                                 qt_n = quiet
@@ -698,14 +680,13 @@ pub fn entry() -> i32 {
                                                                                 hpb_n = has_pb
                                                                                 hcw_n = has_cw
                                                                             } else {
-                                                                                let epx: i32 = ffi.lml_str_eq(arg, mem.literal("--pixel"))
+                                                                                let epx: i32 = ffi.lml_str_eq(key, mem.literal("pixel"))
                                                                                 if epx != 0 {
                                                                                     if !has1 {
                                                                                         exit_arg_loop = 3
                                                                                         break
                                                                                     }
-                                                                                    let vs_px: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
-                                                                                    let ok_px: i32 = parse_csv_i64_n(vs_px, px_tmp, 2)
+                                                                                    let ok_px: i32 = parse_csv_i64_n(value, px_tmp, 2)
                                                                                     if ok_px == 0 {
                                                                                         exit_arg_loop = 3
                                                                                         break
@@ -727,8 +708,7 @@ pub fn entry() -> i32 {
                                                                                     mem.store_i64(pb_v + 8, px_x1)
                                                                                     mem.store_i64(pb_v + 16, px_y)
                                                                                     mem.store_i64(pb_v + 24, px_y1)
-                                                                                    let i_px: i32 = i + 2
-                                                                                    i_n = i_px
+                                                                                    i_n = after_value
                                                                                     ov_n = out_ov
                                                                                     wf_n = use_wf
                                                                                     qt_n = quiet
@@ -736,7 +716,7 @@ pub fn entry() -> i32 {
                                                                                     hpb_n = 1
                                                                                     hcw_n = has_cw
                                                                                 } else {
-                                                                                    let efmt: i32 = ffi.lml_str_eq(arg, mem.literal("--format"))
+                                                                                    let efmt: i32 = ffi.lml_str_eq(flag, mem.literal("format"))
                                                                                     if efmt != 0 {
                                                                                         mem.store_i32(fmt_mode, 1)
                                                                                         let i_fm: i32 = i + 1
@@ -748,7 +728,7 @@ pub fn entry() -> i32 {
                                                                                         hpb_n = has_pb
                                                                                         hcw_n = has_cw
                                                                                     } else {
-                                                                                        let eupg: i32 = ffi.lml_str_eq(arg, mem.literal("--upgrade"))
+                                                                                        let eupg: i32 = ffi.lml_str_eq(flag, mem.literal("upgrade"))
                                                                                         if eupg != 0 {
                                                                                             mem.store_i32(fmt_mode, 2)
                                                                                             let i_up: i32 = i + 1
@@ -760,7 +740,7 @@ pub fn entry() -> i32 {
                                                                                             hpb_n = has_pb
                                                                                             hcw_n = has_cw
                                                                                         } else {
-                                                                                            let etpl: i32 = ffi.lml_str_eq(arg, mem.literal("--toply"))
+                                                                                            let etpl: i32 = ffi.lml_str_eq(flag, mem.literal("toply"))
                                                                                             if etpl != 0 {
                                                                                                 mem.store_i32(fmt_mode, 3)
                                                                                                 let i_tp: i32 = i + 1

@@ -190,6 +190,29 @@ def check_numeric_crops(run, root, fp64):
     assert r.returncode == 1 and 'pixel bounds' in r.stderr and not out.exists(), r
 
 
+def check_option_names(run, root):
+    # Only normalize the option name. Both input and output paths contain
+    # separators, upper-case letters and a second '='.
+    scene = root / 'Scene-A_B=1.pbrt'
+    scene.write_text(BASE_SCENE.format(w=12, h=8, spp=1), encoding='ascii')
+    ref = root / 'standard.pfm'
+    out = root / 'Result-B_C=2.pfm'
+    run(['--quiet', '--nthreads', '1', '--seed', '73', '--spp', '2',
+         '--pixelbounds', '2,6,1,5', '--disable-pixel-jitter',
+         '--render-coord-sys', 'world', '--outfile', str(ref), str(scene)])
+    run(['-Q_u-IeT', '-N_Threads=1', '--S_e_Ed', '73', '--S-P-P=2',
+         '--Pixel_Bounds=2,6,1,5', '--DisablePIXEL_Jitter', '--RenderCoordSys=world',
+         f'--Out_File={out}', str(scene)])
+    w, h, values = read_pfm(out)
+    assert (w, h) == (4, 4) and max(values) > 0
+    assert (w, h, values) == read_pfm(ref)
+    for arg in ('--R_enderCoordSys=World', '--RenderCoordSys=world=ignored',
+                '--Q_uietExtra', '--' + 's' * 128 + '=1'):
+        out.unlink(missing_ok=True)
+        result = run(['--quiet', '--outfile', str(out), arg, str(scene)], check=False)
+        assert result.returncode > 0 and not out.exists(), (arg, result.stderr)
+
+
 def check_render_coord_sys(run, root, fp64):
     # Translate the double-precision scene so the three frames remain
     # distinguishable after PFM rounds the result to float.
@@ -524,6 +547,8 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         check_tev_packets(result.get('packets', []), 16, 12)
 
         check_render_coord_sys(run, root, fp64)
+        if port in ('c', 'zig', 'll', 'minst', 'cs'):
+            check_option_names(run, root)
         check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):

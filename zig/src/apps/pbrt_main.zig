@@ -104,21 +104,23 @@ fn parseCsvInts(s: []const u8, out: []i32) bool {
     return idx == out.len;
 }
 
-/// Match `--name`, `-name`, `--name=val`, or `-name=val`.
+/// Fold only the option name and keep the original inline value verbatim.
 fn matchFlag(arg: []const u8, name: []const u8, out_eq: *?[]const u8) bool {
     if (arg.len < 2 or arg[0] != '-') return false;
-    var s = arg[1..];
-    if (s.len > 0 and s[0] == '-') s = s[1..];
-    if (!std.mem.startsWith(u8, s, name)) return false;
-    if (s.len == name.len) {
-        out_eq.* = null;
-        return true;
+    var i: usize = 1;
+    var j: usize = 0;
+    while (true) {
+        while (i < arg.len and (arg[i] == '-' or arg[i] == '_')) i += 1;
+        while (j < name.len and (name[j] == '-' or name[j] == '_')) j += 1;
+        if (j == name.len) {
+            if (i < arg.len and arg[i] != '=') return false;
+            out_eq.* = if (i < arg.len) arg[i + 1 ..] else null;
+            return true;
+        }
+        if (i == arg.len or std.ascii.toLower(arg[i]) != name[j]) return false;
+        i += 1;
+        j += 1;
     }
-    if (s[name.len] == '=') {
-        out_eq.* = s[name.len + 1 ..];
-        return true;
-    }
-    return false;
 }
 
 fn consumeValue(
@@ -163,7 +165,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         var eq: ?[]const u8 = null;
-        if (matchFlag(arg, "help", &eq) or std.mem.eql(u8, arg, "-h")) {
+        if (matchFlag(arg, "help", &eq) or matchFlag(arg, "h", &eq)) {
             printUsage(null);
             return 0;
         } else if (matchFlag(arg, "cropwindow", &eq)) {

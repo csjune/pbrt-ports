@@ -797,7 +797,7 @@ fn bdptRandomWalk(
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
         }
-        fc.computeDifferentials(&si, &rd, &scene.camera, samp.spp);
+        fc.computeDifferentials(&si, &rd, &scene.camera, samp.spp, scene.disable_texture_filtering);
 
         var bsdf = scene.evalBsdf(&si, swl, -1.0, true, mode, null) orelse {
             siSkipIntersection(&si, &rd, hit.t_hit);
@@ -1672,7 +1672,7 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                         siSkipIntersection(&si, &rd, hit.t_hit);
                         continue;
                     }
-                    fc.computeDifferentials(&si, &rd, &scene.camera, ctx.spp);
+                    fc.computeDifferentials(&si, &rd, &scene.camera, ctx.spp, scene.disable_texture_filtering);
                     const bsdf = scene.sampledBsdf(&si, &swl, &samp, .importance) orelse {
                         siSkipIntersection(&si, &rd, hit.t_hit);
                         continue;

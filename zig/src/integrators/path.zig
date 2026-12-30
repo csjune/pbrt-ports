@@ -72,26 +72,6 @@ inline fn rayDiffFromRay(r: Ray) RayDiff {
     };
 }
 
-/// Exact pbrt-v4 SurfaceInteraction::ComputeDifferentials respecting disableTextureFiltering.
-inline fn computeSiDiffs(
-    scene: *const sc.Scene,
-    si: *SurfaceInteraction,
-    rd: *const RayDiff,
-    spp: i32,
-    disable_tex_filt: bool,
-) void {
-    if (disable_tex_filt) {
-        si.dpdx = Vec3.zero();
-        si.dpdy = Vec3.zero();
-        si.dudx = 0.0;
-        si.dvdx = 0.0;
-        si.dudy = 0.0;
-        si.dvdy = 0.0;
-        return;
-    }
-    fc.computeDifferentials(si, rd, &scene.camera, spp);
-}
-
 /// Exact pbrt-v4 SurfaceInteraction::SkipIntersection.
 inline fn siSkipIntersection(si: *const SurfaceInteraction, rd: *RayDiff, t_hit: Float) void {
     const next_med = si.getMedium(rd.ray.d, rd.ray.medium_id);
@@ -258,7 +238,7 @@ inline fn maybeComputeSiDiffs(
         si.dvdy = 0.0;
         return;
     }
-    computeSiDiffs(scene, si, rd, rctx.spp, rctx.disable_texture_filtering);
+    fc.computeDifferentials(si, rd, &scene.camera, rctx.spp, rctx.disable_texture_filtering);
 }
 
 fn makeTileWorker(comptime li_fn: LiFn) fn (*RayTileCtx, i32, i32, i32, i32) void {
@@ -443,7 +423,8 @@ fn runRayIntegrator(
 
     const disable_pixel_jitter = scene.disable_pixel_jitter or opts.disable_pixel_jitter;
     const disable_wavelength_jitter = scene.disable_wavelength_jitter or opts.disable_wavelength_jitter;
-    const disable_texture_filtering = scene.disable_texture_filtering or opts.disable_texture_filtering;
+    // Scene options have already overridden any command-line default.
+    const disable_texture_filtering = scene.disable_texture_filtering;
     const any_mat_needs_diffs = scene.has_textures_or_bump;
     const uses_visible_surface = (scene.film.kind == .gbuffer);
     const use_ray_diffs = !disable_texture_filtering and

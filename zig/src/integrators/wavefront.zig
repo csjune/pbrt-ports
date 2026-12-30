@@ -2722,7 +2722,7 @@ pub fn integrateWavefront(
 
     const disable_pixel_jitter = scene.disable_pixel_jitter or opts.disable_pixel_jitter;
     const disable_wl_jitter = scene.disable_wavelength_jitter or opts.disable_wavelength_jitter;
-    const disable_tex_filter = scene.disable_texture_filtering or opts.disable_texture_filtering;
+    const disable_tex_filter = scene.disable_texture_filtering;
     const init_vis_surf = (scene.film.kind == .gbuffer);
 
     // Choose L2-cache-hot tile dimensions & sample batch size (v4o-class 8x8 x 4 = 256 paths):

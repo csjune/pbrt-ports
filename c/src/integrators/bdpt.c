@@ -636,7 +636,8 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             si_skip_intersection(&si, &rd, t_hit);
             continue;
         }
-        pbrt_si_compute_differentials(&si, &rd, &scene->camera, samp->spp);
+        pbrt_si_compute_differentials(&si, &rd, &scene->camera, samp->spp,
+                                       scene->disable_texture_filtering);
 
         PbrtBSDF bsdf = {};
         if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
@@ -1395,7 +1396,8 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                         si_skip_intersection(&si, &rd, t_hit);
                         continue;
                     }
-                    pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->spp);
+                    pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->spp,
+                                                   scene->disable_texture_filtering);
 
                     PbrtBSDF bsdf = {};
                     if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &samp, &bsdf, nullptr)) {

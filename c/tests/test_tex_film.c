@@ -1006,6 +1006,29 @@ static void test_film_rgb_splat_sensor_io(void) {
  * 7. Camera Tests (Perspective We/PDF_We/SampleWi, Orthographic, Spherical, Realistic)
  * ============================================================================ */
 
+static void test_differential_filter_disable(void) {
+    SurfaceInteraction si = {};
+    si.p = vec3(0, 0, 2);
+    si.n = vec3(0, 0, 1);
+    si.dpdu = vec3(1, 0, 0);
+    si.dpdv = vec3(0, 1, 0);
+    RayDiff rd = { .has_diffs = true, .rx_d = { 1, 2, 1 }, .ry_d = { 3, 4, 1 } };
+    /* Projected and approximate photon footprints both disappear. */
+    PbrtCamera cam = {};
+    cam.render_from_camera = pbrt_anim_xf_static(xf_identity());
+    cam.min_pos_diff_x = vec3(2, 4, 0);
+    cam.min_pos_diff_y = vec3(6, 8, 0);
+    for (i32 i = 0; i < 2; ++i) {
+        const RayDiff *input = i ? nullptr : &rd;
+        pbrt_si_compute_differentials(&si, input, &cam, 1, false);
+        EXPECT_TRUE(si.dudx == 2 && si.dvdx == 4 && si.dudy == 6 && si.dvdy == 8);
+        pbrt_si_compute_differentials(&si, input, &cam, 1, true);
+        EXPECT_TRUE(v3_len_sq(si.dpdx) == 0 && v3_len_sq(si.dpdy) == 0);
+        EXPECT_TRUE(si.dudx == 0 && si.dvdx == 0 && si.dudy == 0 && si.dvdy == 0);
+        EXPECT_TRUE(si.n.z == 1);
+    }
+}
+
 static void test_differential_plane(void) {
     /* v4 Dot(Normal3f, Vector3f) compensates the inner products. */
     SurfaceInteraction si = {};
@@ -1014,7 +1037,7 @@ static void test_differential_plane(void) {
     si.dpdu = vec3(-0.8f, 0.6f, 0);
     si.dpdv = vec3(0, 0, 1);
     RayDiff rd = { .has_diffs = true, .rx_d = { 0, 1, 0 }, .ry_d = { 0, 1, 0 } };
-    pbrt_si_compute_differentials(&si, &rd, nullptr, 1);
+    pbrt_si_compute_differentials(&si, &rd, nullptr, 1, false);
     EXPECT_TRUE(cf_fabs(si.dpdx.y - 1.3125f) < 5e-8f);
     EXPECT_TRUE(si.dpdy.y == si.dpdx.y);
 }
@@ -2192,6 +2215,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(film_double_accumulators);
     TEST_RUN(film_rgb_splat_sensor_io);
     TEST_RUN(differential_plane);
+    TEST_RUN(differential_filter_disable);
     TEST_RUN(camera_minimum_differentials);
     TEST_RUN(perspective_oblique_raster);
     TEST_RUN(cameras_projective_and_spherical);

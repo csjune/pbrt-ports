@@ -48,21 +48,6 @@ PBRT_INLINE RayDiff ray_diff_from_ray(Ray r) {
     return rd;
 }
 
-/* Exact pbrt-v4 SurfaceInteraction::ComputeDifferentials respecting disableTextureFiltering */
-PBRT_INLINE void compute_si_diffs(const PbrtScene *scene, SurfaceInteraction *si,
-                                  const RayDiff *rd, i32 spp, bool disable_tex_filt) {
-    if (disable_tex_filt) {
-        si->dpdx = vec3_splat(PBRT_F(0.0));
-        si->dpdy = vec3_splat(PBRT_F(0.0));
-        si->dudx = PBRT_F(0.0);
-        si->dvdx = PBRT_F(0.0);
-        si->dudy = PBRT_F(0.0);
-        si->dvdy = PBRT_F(0.0);
-        return;
-    }
-    pbrt_si_compute_differentials(si, rd, &scene->camera, spp);
-}
-
 /* Pre-analysis helpers: determine which materials need ray differentials (bit 0) or can
  * propagate specular ray differentials to subsequent hits (bit 1). The depth
  * limit bounds analysis cost only; unknown subtrees need conservative flags. */
@@ -352,7 +337,8 @@ PBRT_INLINE void maybe_compute_si_diffs(const PbrtScene *scene, const RayTileCtx
         si->dvdy = PBRT_F(0.0);
         return;
     }
-    compute_si_diffs(scene, si, rd, rctx->spp, rctx->disable_texture_filtering);
+    pbrt_si_compute_differentials(si, rd, &scene->camera, rctx->spp,
+                                   rctx->disable_texture_filtering);
 }
 
 static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) {
@@ -515,8 +501,8 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
                                     (opts && opts->disable_pixel_jitter);
     ctx.disable_wavelength_jitter = scene->disable_wavelength_jitter ||
                                     (opts && opts->disable_wavelength_jitter);
-    ctx.disable_texture_filtering = scene->disable_texture_filtering ||
-                                    (opts && opts->disable_texture_filtering);
+    /* Scene options have already overridden any command-line default. */
+    ctx.disable_texture_filtering = scene->disable_texture_filtering;
     ctx.any_mat_needs_diffs       = any_mat_needs_diffs;
     ctx.uses_visible_surface      = (scene->film.kind == PBRT_FILM_GBUFFER);
     ctx.use_ray_diffs             = !ctx.disable_texture_filtering &&

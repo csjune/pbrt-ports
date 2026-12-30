@@ -3475,8 +3475,16 @@ void pbrt_si_approximate_differentials(SurfaceInteraction *si, const PbrtCamera 
 }
 
 void pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
-                                   const PbrtCamera *cam, i32 spp) {
+                                   const PbrtCamera *cam, i32 spp,
+                                   bool disable_texture_filtering) {
     if (!si) return;
+    /* v4 disables the footprint, including the fallback for rays without
+     * differentials. Keep the normal and declared filter unchanged. */
+    if (disable_texture_filtering) {
+        si->dpdx = si->dpdy = vec3_splat(PBRT_F(0.0));
+        si->dudx = si->dvdx = si->dudy = si->dvdy = PBRT_F(0.0);
+        return;
+    }
     if (rd && rd->has_diffs && v3_dot_normal(rd->rx_d, si->n) != PBRT_F(0.0) &&
         v3_dot_normal(rd->ry_d, si->n) != PBRT_F(0.0)) {
         Float d = -v3_dot_normal(si->p, si->n);

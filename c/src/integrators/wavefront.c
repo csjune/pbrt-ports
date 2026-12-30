@@ -1935,8 +1935,7 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
                                 (opts && opts->disable_pixel_jitter);
     bool disable_wl_jitter    = scene->disable_wavelength_jitter ||
                                 (opts && opts->disable_wavelength_jitter);
-    bool disable_tex_filter   = scene->disable_texture_filtering ||
-                                (opts && opts->disable_texture_filtering);
+    bool disable_tex_filter   = scene->disable_texture_filtering;
     bool init_vis_surf        = (scene->film.kind == PBRT_FILM_GBUFFER);
 
     /*

@@ -496,7 +496,7 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
 
                 const hit = maybe_hit.?;
                 var si = hit.si;
-                fc.computeDifferentials(&si, &rd, &scene.camera, ctx.n_iterations);
+                fc.computeDifferentials(&si, &rd, &scene.camera, ctx.n_iterations, scene.disable_texture_filtering);
 
                 const bsdf = scene.sampledBsdf(&si, &swl, &sampler, .radiance) orelse {
                     null_cnt += 1;
@@ -835,7 +835,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
 
             if (depth + 1 >= max_depth) break;
 
-            fc.computeDifferentials(&si, null, &scene.camera, ctx.n_iterations);
+            fc.computeDifferentials(&si, null, &scene.camera, ctx.n_iterations, scene.disable_texture_filtering);
 
             const photon_bsdf = scene.sampledBsdf(&si, &swl, &material_sampler, .importance) orelse {
                 null_cnt += 1;

@@ -374,7 +374,8 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
                     break;
                 }
 
-                pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->n_iterations);
+                pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->n_iterations,
+                                               scene->disable_texture_filtering);
 
                 PbrtBSDF bsdf;
                 if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &sampler, &bsdf, nullptr)) {
@@ -697,7 +698,8 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
             if (depth + 1 >= max_depth)
                 break;
 
-            pbrt_si_compute_differentials(&si, nullptr, &scene->camera, ctx->n_iterations);
+            pbrt_si_compute_differentials(&si, nullptr, &scene->camera, ctx->n_iterations,
+                                           scene->disable_texture_filtering);
 
             PbrtBSDF photon_bsdf;
             if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &material_sampler, &photon_bsdf, nullptr)) {

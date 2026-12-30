@@ -4103,7 +4103,18 @@ pub fn computeDifferentials(
     rd_opt: ?*const RayDiff,
     cam_opt: ?*const Camera,
     spp: i32,
+    disable_texture_filtering: bool,
 ) void {
+    // v4 disables both projected and approximate texture footprints.
+    if (disable_texture_filtering) {
+        si.dpdx = Vec3.zero();
+        si.dpdy = Vec3.zero();
+        si.dudx = 0;
+        si.dvdx = 0;
+        si.dudy = 0;
+        si.dvdy = 0;
+        return;
+    }
     if (rd_opt) |rd| {
         if (rd.has_diffs and Vec3.dotNormal(rd.rx_d, si.n) != 0.0 and Vec3.dotNormal(rd.ry_d, si.n) != 0.0) {
             const d = -Vec3.dotNormal(si.p, si.n);
@@ -4818,9 +4829,31 @@ test "Perspective, Orthographic, and Spherical cameras: rays, differentials, We/
         si.n = Vec3.init(0.0, 0.0, -1.0);
         si.dpdu = Vec3.init(1.0, 0.0, 0.0);
         si.dpdv = Vec3.init(0.0, 1.0, 0.0);
-        computeDifferentials(&si, &rd, &pcam, 16);
+        computeDifferentials(&si, &rd, &pcam, 16, false);
         try t.expect(si.dpdx.len() > 0.0 and si.dpdy.len() > 0.0);
         try t.expect(m.cfFabs(si.dudx) > 0.0 and m.cfFabs(si.dvdy) > 0.0);
+    }
+}
+
+test "Differential filtering disabled for camera and photon rays" {
+    var si = SurfaceInteraction{};
+    si.p = Vec3.init(0, 0, 2);
+    si.n = Vec3.init(0, 0, 1);
+    si.dpdu = Vec3.init(1, 0, 0);
+    si.dpdv = Vec3.init(0, 1, 0);
+    const rd = RayDiff{ .has_diffs = true, .rx_d = Vec3.init(1, 2, 1), .ry_d = Vec3.init(3, 4, 1) };
+    const cam = Camera{
+        .render_from_camera = AnimatedTransform.static(Transform.identity()),
+        .min_pos_diff_x = Vec3.init(2, 4, 0),
+        .min_pos_diff_y = Vec3.init(6, 8, 0),
+    };
+    for ([_]?*const RayDiff{ &rd, null }) |input| {
+        computeDifferentials(&si, input, &cam, 1, false);
+        try std.testing.expect(si.dudx == 2 and si.dvdx == 4 and si.dudy == 6 and si.dvdy == 8);
+        computeDifferentials(&si, input, &cam, 1, true);
+        try std.testing.expect(si.dpdx.len() == 0 and si.dpdy.len() == 0);
+        try std.testing.expect(si.dudx == 0 and si.dvdx == 0 and si.dudy == 0 and si.dvdy == 0);
+        try std.testing.expectEqual(@as(Float, 1), si.n.z);
     }
 }
 
@@ -4831,7 +4864,7 @@ test "Differential plane uses the normal-vector dot" {
     si.dpdu = Vec3.init(-0.8, 0.6, 0);
     si.dpdv = Vec3.init(0, 0, 1);
     const rd = RayDiff{ .has_diffs = true, .rx_d = Vec3.init(0, 1, 0), .ry_d = Vec3.init(0, 1, 0) };
-    computeDifferentials(&si, &rd, null, 1);
+    computeDifferentials(&si, &rd, null, 1, false);
     try std.testing.expectApproxEqAbs(@as(Float, 1.3125), si.dpdx.y, 5e-8);
     try std.testing.expectEqual(si.dpdx.y, si.dpdy.y);
 }

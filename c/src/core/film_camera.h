@@ -462,7 +462,8 @@ void            pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, V
 void            pbrt_si_approximate_differentials(SurfaceInteraction *si, const PbrtCamera *cam,
                                                   Float spp_scale);
 void            pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
-                                              const PbrtCamera *cam, i32 spp);
+                                              const PbrtCamera *cam, i32 spp,
+                                              bool disable_texture_filtering);
 
 /* RealisticCamera lens-tracing utilities */
 bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_params, i32 *out_n_floats);

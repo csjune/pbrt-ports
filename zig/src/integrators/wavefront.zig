@@ -1550,11 +1550,6 @@ inline fn sampleMediumMode(sa: Float, ss: Float, maj: Float, u: Float) usize {
     return sampling.sampleDiscrete(&weights, u, null, null) orelse 0;
 }
 
-// Normalize the event weight before applying it to the path.
-inline fn mediumWeight(T: SampledSpectrum, sigma: SampledSpectrum, pdf: Float) SampledSpectrum {
-    return T * sigma / spec.specSplat(pdf);
-}
-
 fn mediumSampleCb(
     cb: *WfMediumSampleCbCtx,
     p: Vec3,
@@ -1601,7 +1596,7 @@ fn mediumSampleCb(
             cb.beta = spec.specZero();
             return false;
         }
-        const weight = mediumWeight(T_maj, mp.sigma_s, pr);
+        const weight = media.mediumWeight(T_maj, mp.sigma_s, pr);
         cb.beta *= weight;
         cb.r_u *= weight;
         cb.scattered = true;
@@ -1616,10 +1611,10 @@ fn mediumSampleCb(
             cb.beta = spec.specZero();
             return false;
         }
-        const weight = mediumWeight(T_maj, sigma_n, pr);
+        const weight = media.mediumWeight(T_maj, sigma_n, pr);
         cb.beta *= weight;
         cb.r_u *= weight;
-        cb.r_l *= mediumWeight(T_maj, sigma_maj, pr);
+        cb.r_l *= media.mediumWeight(T_maj, sigma_maj, pr);
         cb.u_mode = cb.rng.nextFloat();
         return specIsFiniteAndNonzero(cb.beta) and specIsFiniteAndNonzero(cb.r_u);
     }
@@ -2469,9 +2464,9 @@ fn shadowTrCb(
     }
 
     const sigma_n = spec.specClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    const weight = mediumWeight(T_maj, sigma_n, pr);
+    const weight = media.mediumWeight(T_maj, sigma_n, pr);
     cb.T_ray *= weight;
-    cb.tr_r_l *= mediumWeight(T_maj, sigma_maj, pr);
+    cb.tr_r_l *= media.mediumWeight(T_maj, sigma_maj, pr);
     cb.tr_r_u *= weight;
 
     const denom = spec.specAvg(cb.tr_r_l + cb.tr_r_u);
@@ -3308,7 +3303,7 @@ test "wavefront boundary parameters and normalized medium weights" {
     try std.testing.expectEqual(@as(usize, 1), sampleMediumMode(0, 5, maj, u));
     try std.testing.expectEqual(@as(usize, 1), sampleMediumMode(1, 3, 4, 1));
     const tiny = spec.specSplat(types.float_min);
-    const weight = mediumWeight(tiny, spec.specSplat(1), types.float_min);
+    const weight = media.mediumWeight(tiny, spec.specSplat(1), types.float_min);
     const beta = tiny * weight;
     for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
 }

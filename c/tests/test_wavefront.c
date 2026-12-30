@@ -680,7 +680,7 @@ static void test_wavefront_medium_weights(void) {
     EXPECT_TRUE(wf_sample_medium_mode(0, 5, maj, u) == 1);
     EXPECT_TRUE(wf_sample_medium_mode(1, 3, 4, 1) == 1);
     SampledSpectrum tiny = spec_splat(PBRT_MIN_NORMAL);
-    SampledSpectrum weight = wf_medium_weight(tiny, spec_splat(1), PBRT_MIN_NORMAL);
+    SampledSpectrum weight = pbrt_medium_weight(tiny, spec_splat(1), PBRT_MIN_NORMAL);
     SampledSpectrum beta = tiny * weight;
     for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
 }

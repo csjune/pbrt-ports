@@ -21,10 +21,3 @@ PBRT_INLINE i32 wf_sample_medium_mode(Float sa, Float ss, Float maj, Float u) {
     Float weights[3] = {pa, ps, cf_max(0, 1 - pa - ps)};
     return pbrt_sample_discrete(weights, 3, u, nullptr, nullptr);
 }
-
-/* Normalize the event weight before applying it to the path. Multiplying
- * the path first can underflow even when the normalized weight is one. */
-PBRT_INLINE SampledSpectrum wf_medium_weight(SampledSpectrum T, SampledSpectrum sigma,
-                                            Float pdf) {
-    return T * sigma / spec_splat(pdf);
-}

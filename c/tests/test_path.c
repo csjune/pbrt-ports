@@ -849,6 +849,16 @@ static void test_path_mis_order(void) {
     EXPECT_TRUE(pbrt_mis_emission(spec_splat(0.75), third, seven)[0] == 1.75);
 }
 
+/* 7 * ((1 / 3) * 0.75) is exact. The left-associated product differs
+ * by one ulp in both precisions. Delta lights have no scatter term. */
+static void test_volpath_mis_density(void) {
+    SampledSpectrum third = spec_splat(PBRT_F(1.0) / 3);
+    SampledSpectrum seven = spec_splat(7);
+    EXPECT_TRUE(pbrt_volpath_mis_density(seven, seven, third, 0.75, 1, true) == 1.75);
+    EXPECT_TRUE(pbrt_volpath_mis_density(spec_zero(), seven, third, 1, 0.75, false) == 1.75);
+    EXPECT_TRUE(pbrt_volpath_mis_density(seven, seven, third, 0.75, 0.75, false) == 3.5);
+}
+
 /* A pair of specular transmissions through an eta=1.33 sphere. v4's
  * (f * absCos) / pdf consumes a roulette dimension on exit. Moving the
  * division before the product rounds the second beta to exactly one. */
@@ -965,6 +975,7 @@ int c_main(int argc, char **argv) {
     if (!filter || c_streq(filter, "glass")) {
         TEST_RUN(extreme_shadow_segments);
         TEST_RUN(path_mis_order);
+        TEST_RUN(volpath_mis_density);
         TEST_RUN(glass_surface_weight);
         TEST_RUN(glass_differentials);
         TEST_RUN(glass_grazing_origin);

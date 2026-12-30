@@ -71,6 +71,17 @@ static inline SampledSpectrum pbrt_surface_weight(SampledSpectrum f, Float abs_c
     return (f * spec_splat(abs_cos)) / spec_splat(pdf);
 }
 
+/* VolPath first multiplies the path density by a scalar proposal PDF.
+ * Each resulting spectrum is then weighted by its shadow estimate. */
+static inline Float pbrt_volpath_mis_density(SampledSpectrum r_l, SampledSpectrum r_u,
+                                             SampledSpectrum r_p, Float p_l,
+                                             Float scatter_pdf, bool delta) {
+    r_l *= r_p * spec_splat(p_l);
+    if (delta) return spec_avg(r_l);
+    r_u *= r_p * spec_splat(scatter_pdf);
+    return spec_avg(r_l + r_u);
+}
+
 /* Path and SPPM apply the MIS weight first. Each product is rounded
  * separately, and SampleLd divides the resulting spectrum by the PDF. */
 static inline SampledSpectrum pbrt_mis_direct(Float weight, SampledSpectrum L,

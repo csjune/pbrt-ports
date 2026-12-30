@@ -1105,6 +1105,12 @@ pub const MediumProperties = struct {
     g: Float = 0.0,
 };
 
+/// Normalize the event before applying it to the path. The intermediate
+/// product with the path can underflow even for a unit ratio.
+pub inline fn mediumWeight(T: SampledSpectrum, sigma: SampledSpectrum, pdf: Float) SampledSpectrum {
+    return (T * sigma) / spec.specSplat(pdf);
+}
+
 const AchromaticPair = struct {
     is_achromatic: bool = false,
     sigma_a: Float = 0.0,
@@ -1796,10 +1802,10 @@ pub const NanoVdbMedium = struct {
                         break :blk spec.specClampZero(seg.sigma_maj - (sa_base * vd) - (ss_base * vd));
                     } else spec.specClampZero(seg.sigma_maj);
 
-                    const vpdf = spec.specSplat(pdf);
-                    T_ray = (T_ray * T_maj * sigma_n) / vpdf;
-                    r_l = (r_l * T_maj * seg.sigma_maj) / vpdf;
-                    r_u = (r_u * T_maj * sigma_n) / vpdf;
+                    const weight = mediumWeight(T_maj, sigma_n, pdf);
+                    T_ray *= weight;
+                    r_l *= mediumWeight(T_maj, seg.sigma_maj, pdf);
+                    r_u *= weight;
 
                     const avg_r = spec.specAvg(r_l + r_u);
                     if (!(avg_r > 0.0) or !m.cfIsfinite(avg_r) or
@@ -2015,10 +2021,10 @@ pub const NanoVdbMedium = struct {
                         io_r_l.* = r_l;
                         return .{ .status = .escaped, .T_maj = spec.specSplat(1.0) };
                     }
-                    const vpdf = spec.specSplat(pdf);
-                    beta = (beta * T_maj * sigma_n) / vpdf;
-                    r_u = (r_u * T_maj * sigma_n) / vpdf;
-                    r_l = (r_l * T_maj * seg.sigma_maj) / vpdf;
+                    const weight = mediumWeight(T_maj, sigma_n, pdf);
+                    beta *= weight;
+                    r_u *= weight;
+                    r_l *= mediumWeight(T_maj, seg.sigma_maj, pdf);
                     if (!specAllFinite(beta) or !specAllFinite(r_u) or !specAllFinite(r_l)) {
                         io_beta.* = spec.specZero();
                         io_r_u.* = r_u;

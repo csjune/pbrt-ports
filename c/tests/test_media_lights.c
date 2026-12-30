@@ -2928,9 +2928,9 @@ static bool test_shadow_cb(Vec3f p, PbrtMediumProps mp, SampledSpectrum sigma_ma
     if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) { st->T_ray = spec_zero(); return false; }
     SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
     SampledSpectrum vpdf = spec_splat(pdf);
-    st->T_ray = (st->T_ray * T_maj * sigma_n) / vpdf;
-    st->r_l   = (st->r_l * T_maj * sigma_maj) / vpdf;
-    st->r_u   = (st->r_u * T_maj * sigma_n) / vpdf;
+    st->T_ray *= (T_maj * sigma_n) / vpdf;
+    st->r_l *= (T_maj * sigma_maj) / vpdf;
+    st->r_u *= (T_maj * sigma_n) / vpdf;
     Float avg_r = spec_avg(st->r_l + st->r_u);
     if (!(avg_r > PBRT_F(0.0)) || !cf_isfinite(avg_r)) { st->T_ray = spec_zero(); return false; }
     SampledSpectrum Tr = st->T_ray / spec_splat(avg_r);
@@ -2976,9 +2976,9 @@ static bool test_vol_cb(Vec3f p, PbrtMediumProps mp, SampledSpectrum sigma_maj,
     Float pdf = T_maj[0] * sigma_n[0];
     if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) { st->beta = spec_zero(); return false; }
     SampledSpectrum vpdf = spec_splat(pdf);
-    st->beta = (st->beta * T_maj * sigma_n) / vpdf;
-    st->r_u  = (st->r_u * T_maj * sigma_n) / vpdf;
-    st->r_l  = (st->r_l * T_maj * sigma_maj) / vpdf;
+    st->beta *= (T_maj * sigma_n) / vpdf;
+    st->r_u *= (T_maj * sigma_n) / vpdf;
+    st->r_l *= (T_maj * sigma_maj) / vpdf;
     return spec_any_nonzero(st->beta) && spec_any_nonzero(st->r_u);
 }
 

@@ -538,10 +538,10 @@ fn volpathShadowTMajCb(
     }
 
     const sigma_n = spec.specClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    const vpdf = spec.specSplat(pdf);
-    st.T_ray = (st.T_ray * T_maj * sigma_n) / vpdf;
-    st.r_l = (st.r_l * T_maj * sigma_maj) / vpdf;
-    st.r_u = (st.r_u * T_maj * sigma_n) / vpdf;
+    const weight = media.mediumWeight(T_maj, sigma_n, pdf);
+    st.T_ray *= weight;
+    st.r_l *= media.mediumWeight(T_maj, sigma_maj, pdf);
+    st.r_u *= weight;
 
     const avg_r = spec.specAvg(st.r_l + st.r_u);
     if (!(avg_r > 0.0) or !math.cfIsfinite(avg_r) or
@@ -775,9 +775,7 @@ fn volpathSampleLd(
         }
     }
 
-    r_l = r_l * r_p * spec.specSplat(p_l);
-    r_u = r_u * r_p * spec.specSplat(scatter_pdf);
-    const denom = if (ls.is_delta) spec.specAvg(r_l) else spec.specAvg(r_l + r_u);
+    const denom = common.volpathMisDensity(r_l, r_u, r_p, p_l, scatter_pdf, ls.is_delta);
     if (!(denom > 0.0) or !math.cfIsfinite(denom)) {
         return spec.specZero();
     }
@@ -874,7 +872,7 @@ fn volpathTMajCb(
             st.terminated = true;
             return false;
         }
-        const weight = (T_maj * mp.sigma_s) / spec.specSplat(pdf);
+        const weight = media.mediumWeight(T_maj, mp.sigma_s, pdf);
         st.beta.* = st.beta.* * weight;
         st.r_u.* = st.r_u.* * weight;
 
@@ -928,10 +926,10 @@ fn volpathTMajCb(
             st.beta.* = spec.specZero();
             return false;
         }
-        const vpdf = spec.specSplat(pdf);
-        st.beta.* = (st.beta.* * T_maj * sigma_n) / vpdf;
-        st.r_u.* = (st.r_u.* * T_maj * sigma_n) / vpdf;
-        st.r_l.* = (st.r_l.* * T_maj * sigma_maj) / vpdf;
+        const weight = media.mediumWeight(T_maj, sigma_n, pdf);
+        st.beta.* *= weight;
+        st.r_u.* *= weight;
+        st.r_l.* *= media.mediumWeight(T_maj, sigma_maj, pdf);
         if (!specAllFinite(st.beta.*) or !specAllFinite(st.r_u.*) or !specAllFinite(st.r_l.*)) {
             st.beta.* = spec.specZero();
             return false;
@@ -1075,7 +1073,7 @@ fn volpathLi(
                             if (cur_depth >= rctx.max_depth) return L;
                             const pdf = T_maj[0] * nv_out.sigma_s[0];
                             if (!(pdf > 0.0) or !math.cfIsfinite(pdf)) return L;
-                            const weight = (T_maj * nv_out.sigma_s) / spec.specSplat(pdf);
+                            const weight = media.mediumWeight(T_maj, nv_out.sigma_s, pdf);
                             beta = beta * weight;
                             r_u = r_u * weight;
                             if (!specAllFinite(beta) or !specAllFinite(r_u)) return L;

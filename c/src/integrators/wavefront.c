@@ -1110,7 +1110,7 @@ static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
             cb->beta = spec_zero();
             return false;
         }
-        SampledSpectrum weight = wf_medium_weight(T_maj, mp.sigma_s, pr);
+        SampledSpectrum weight = pbrt_medium_weight(T_maj, mp.sigma_s, pr);
         cb->beta *= weight;
         cb->r_u *= weight;
         cb->scattered = true;
@@ -1125,10 +1125,10 @@ static bool wf_medium_sample_cb(Vec3f p, PbrtMediumProps mp,
             cb->beta = spec_zero();
             return false;
         }
-        SampledSpectrum weight = wf_medium_weight(T_maj, sigma_n, pr);
+        SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pr);
         cb->beta *= weight;
         cb->r_u *= weight;
-        cb->r_l *= wf_medium_weight(T_maj, sigma_maj, pr);
+        cb->r_l *= pbrt_medium_weight(T_maj, sigma_maj, pr);
         cb->u_mode = pbrt_rng_float(cb->rng);
         return spec_is_finite_and_nonzero(cb->beta) && spec_is_finite_and_nonzero(cb->r_u);
     }
@@ -1792,9 +1792,9 @@ static bool wf_shadow_tr_cb(Vec3f p, PbrtMediumProps mp,
     }
 
     SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    SampledSpectrum weight = wf_medium_weight(T_maj, sigma_n, pr);
+    SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pr);
     cb->T_ray *= weight;
-    cb->tr_r_l *= wf_medium_weight(T_maj, sigma_maj, pr);
+    cb->tr_r_l *= pbrt_medium_weight(T_maj, sigma_maj, pr);
     cb->tr_r_u *= weight;
 
     Float denom = spec_avg(cb->tr_r_l + cb->tr_r_u);

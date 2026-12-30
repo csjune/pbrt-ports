@@ -151,6 +151,13 @@ typedef struct PbrtMediumProps {
     Float             g;
 } PbrtMediumProps;
 
+/* Apply this normalized event weight to the path only after division.
+ * Multiplying the path first can underflow even for a unit ratio. */
+PBRT_INLINE SampledSpectrum pbrt_medium_weight(SampledSpectrum T, SampledSpectrum sigma,
+                                              Float pdf) {
+    return (T * sigma) / spec_splat(pdf);
+}
+
 /* Borrow the immutable grid and cache the scaled coefficients. Copying
  * the grid descriptor is safe when the medium store moves its elements. */
 typedef struct PbrtNvdbTracking {

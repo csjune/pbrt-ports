@@ -1269,10 +1269,10 @@ SampledSpectrum pbrt_nvdb_sample_t_maj_shadow(const PbrtMedium *m, Ray ray, Floa
                     sigma_n = spec_clamp_zero(seg.sigma_maj);
                 }
 
-                SampledSpectrum vpdf = spec_splat(pdf);
-                T_ray = (T_ray * T_maj * sigma_n) / vpdf;
-                r_l   = (r_l * T_maj * seg.sigma_maj) / vpdf;
-                r_u   = (r_u * T_maj * sigma_n) / vpdf;
+                SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pdf);
+                T_ray *= weight;
+                r_l *= pbrt_medium_weight(T_maj, seg.sigma_maj, pdf);
+                r_u *= weight;
 
                 Float avg_r = spec_avg(r_l + r_u);
                 if (!(avg_r > PBRT_F(0.0)) || !cf_isfinite(avg_r) ||
@@ -1479,10 +1479,10 @@ PbrtNvdbStepStatus pbrt_nvdb_sample_t_maj_volpath(const PbrtMedium *m, Ray ray, 
                     *out_T_maj = spec_splat(PBRT_F(1.0));
                     return PBRT_NVDB_STEP_ESCAPED;
                 }
-                SampledSpectrum vpdf = spec_splat(pdf);
-                beta = (beta * T_maj * sigma_n) / vpdf;
-                r_u  = (r_u * T_maj * sigma_n) / vpdf;
-                r_l  = (r_l * T_maj * seg.sigma_maj) / vpdf;
+                SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pdf);
+                beta *= weight;
+                r_u *= weight;
+                r_l *= pbrt_medium_weight(T_maj, seg.sigma_maj, pdf);
                 if (!nvdb_spec_all_finite(beta) || !nvdb_spec_all_finite(r_u) || !nvdb_spec_all_finite(r_l)) {
                     *io_beta = spec_zero();
                     *io_r_u = r_u;

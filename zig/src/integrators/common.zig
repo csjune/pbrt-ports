@@ -95,6 +95,23 @@ pub inline fn surfaceWeight(f: SampledSpectrum, abs_cos: Float, pdf: Float) Samp
     return (f * spec.specSplat(abs_cos)) / spec.specSplat(pdf);
 }
 
+/// Scale each VolPath proposal density before applying its shadow estimate.
+pub inline fn volpathMisDensity(r_l: SampledSpectrum, r_u: SampledSpectrum, r_p: SampledSpectrum, p_l: Float, scatter_pdf: Float, delta: bool) Float {
+    const light = r_l * (r_p * spec.specSplat(p_l));
+    if (delta) return spec.specAvg(light);
+    const scatter = r_u * (r_p * spec.specSplat(scatter_pdf));
+    return spec.specAvg(light + scatter);
+}
+
+test "VolPath conditions each proposal before applying shadow weights" {
+    const testing = @import("std").testing;
+    const third = spec.specSplat(@as(Float, 1) / 3);
+    const seven = spec.specSplat(7);
+    try testing.expectEqual(@as(Float, 1.75), volpathMisDensity(seven, seven, third, 0.75, 1, true));
+    try testing.expectEqual(@as(Float, 1.75), volpathMisDensity(spec.specZero(), seven, third, 1, 0.75, false));
+    try testing.expectEqual(@as(Float, 3.5), volpathMisDensity(seven, seven, third, 0.75, 0.75, false));
+}
+
 /// Path and SPPM apply the MIS weight before multiplying by the
 /// scattering term. Dividing the weight by the PDF first changes rounding.
 pub inline fn misDirect(weight: Float, L: SampledSpectrum, f_cos: SampledSpectrum, pdf: Float) SampledSpectrum {

@@ -632,10 +632,10 @@ static bool volpath_shadow_tmaj_cb(Vec3f p, PbrtMediumProps mp,
     }
 
     SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
-    SampledSpectrum vpdf = spec_splat(pdf);
-    st->T_ray = (st->T_ray * T_maj * sigma_n) / vpdf;
-    st->r_l   = (st->r_l * T_maj * sigma_maj) / vpdf;
-    st->r_u   = (st->r_u * T_maj * sigma_n) / vpdf;
+    SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pdf);
+    st->T_ray *= weight;
+    st->r_l *= pbrt_medium_weight(T_maj, sigma_maj, pdf);
+    st->r_u *= weight;
 
     Float avg_r = spec_avg(st->r_l + st->r_u);
     if (!(avg_r > PBRT_F(0.0)) || !cf_isfinite(avg_r) ||
@@ -830,9 +830,7 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
         }
     }
 
-    r_l = r_l * r_p * spec_splat(p_l);
-    r_u = r_u * r_p * spec_splat(scatter_pdf);
-    Float denom = ls.is_delta ? spec_avg(r_l) : spec_avg(r_l + r_u);
+    Float denom = pbrt_volpath_mis_density(r_l, r_u, r_p, p_l, scatter_pdf, ls.is_delta);
     if (!(denom > PBRT_F(0.0)) || !cf_isfinite(denom))
         return spec_zero();
     SampledSpectrum contrib = (beta * f_hat * T_ray * ls.L) / spec_splat(denom);
@@ -921,7 +919,7 @@ static bool volpath_tmaj_cb(Vec3f p, PbrtMediumProps mp,
             st->terminated = true;
             return false;
         }
-        SampledSpectrum weight = (T_maj * mp.sigma_s) / spec_splat(pdf);
+        SampledSpectrum weight = pbrt_medium_weight(T_maj, mp.sigma_s, pdf);
         *st->beta = *st->beta * weight;
         *st->r_u  = *st->r_u * weight;
 
@@ -966,10 +964,10 @@ static bool volpath_tmaj_cb(Vec3f p, PbrtMediumProps mp,
             *st->beta = spec_zero();
             return false;
         }
-        SampledSpectrum vpdf = spec_splat(pdf);
-        *st->beta = (*st->beta * T_maj * sigma_n) / vpdf;
-        *st->r_u  = (*st->r_u * T_maj * sigma_n) / vpdf;
-        *st->r_l  = (*st->r_l * T_maj * sigma_maj) / vpdf;
+        SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_n, pdf);
+        *st->beta *= weight;
+        *st->r_u *= weight;
+        *st->r_l *= pbrt_medium_weight(T_maj, sigma_maj, pdf);
         if (!spec_all_finite(*st->beta) || !spec_all_finite(*st->r_u) || !spec_all_finite(*st->r_l)) {
             *st->beta = spec_zero();
             return false;
@@ -1075,7 +1073,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                             Float pdf = T_maj[0] * sigma_s_scat[0];
                             if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf))
                                 return L;
-                            SampledSpectrum weight = (T_maj * sigma_s_scat) / spec_splat(pdf);
+                            SampledSpectrum weight = pbrt_medium_weight(T_maj, sigma_s_scat, pdf);
                             beta = beta * weight;
                             r_u  = r_u * weight;
                             if (!spec_all_finite(beta) || !spec_all_finite(r_u))

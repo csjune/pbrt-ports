@@ -114,17 +114,29 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,695 cases, 2,194 seed comparisons and 445 four-thread replays
+The suite contains 1,772 cases, 2,281 seed comparisons and 495 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
 `integrator/*` group adds random walks, light tracing, photon mapping, ambient
 occlusion, simple path tracing with independent light and BSDF sampling switches,
-and simple volume paths through scattering and emitting media. All 43 inputs
+and simple volume paths through scattering and emitting media. All 45 inputs
 must produce positive radiance. Multi-seed cases must respond to a seed change.
 The AO controls check that forcing diffuse materials preserves the hemisphere
 sample on ordinary surfaces. ACES cases also exercise D60 normalization
 and the conversion of float RGB pixels to sRGB for PFM output.
+
+The `spectrum/*` cases compare thirteen wavelength/value pairs supplied inline
+and in a file. Truncating the tail or extending the endpoint values outside the
+table must change the result. The `conductor/*` cases compare an RGB literal
+with a named constant on plain and coated metals. The `invert/*` cases compare
+a scaled, inverted image to a constant computed after inversion and clamping.
+Each check also requires a distinct result from its contrast scene.
+
+The `terminal/*` cases illuminate the camera with an emissive glass surface
+at depth zero. BK7 and F11 both select a single wavelength. A constant index
+of refraction retains all four. Path and volume tracing must preserve that
+difference even when they cannot extend the path.
 
 The two `nanovdb/*` cases read a one-leaf density ramp in volume path tracing
 and CPU wavefront mode. A scene translation cancels the file's grid offset,
@@ -178,8 +190,11 @@ still count toward the filter weight. A point light and diffuse receiver
 exercise the two strategies at depth one. Their weighted images must sum
 to the main image with the same crop, reconstruction filter and RGB space.
 
-The [portal check](../tools/check_portal_bdpt.py) uses the same MLT
-normalization for all ports. The [transport check](../tools/check_transport_cli.py)
+The [portal check](../tools/check_portal_bdpt.py) averages four seeds using
+512 samples per pixel for BDPT and 128 mutations per pixel for MLT. It checks
+the full MLT frame and a four-row band with and without per-state clamping.
+Near and far portals separately check the escaped camera endpoint.
+The [transport check](../tools/check_transport_cli.py)
 also tests an interface between the receiver and the camera. LightPath
 connections must be blocked. BDPT and MLT must transmit light through it.
 
@@ -264,8 +279,8 @@ python3 tools/check_render_parity.py "$PORT" --reference "$REF" --seed-behavior
 | Check | Cases | Independent evidence |
 |---|---:|---|
 | `--material-choices` | 24 | Each of 6,144 pixels must match one of the renderer's pure-material controls. The chosen child must agree with v4 at every pixel. Counts are checked against the expected proportions, including nested mixtures and endpoints. |
-| `--tie-choices` | 125 | Repaint both surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
-| `--texel-controls` | 365 | Check expected colors, scalar channels and material choices within each renderer. Require an alternate constant to change the output. |
+| `--tie-choices` | 133 | Repaint both surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
+| `--texel-controls` | 411 | Check colors, scalar channels, spectra, wavelength selection and material choices within each renderer. Require the contrast input to change the output. |
 | `--hit-masks` | 412 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves, PLY displacement and instanced blockers. |
 | `--seed-behavior` | 36 | Compare scene and command-line seed controls within each renderer. Across renderers, compare which images change together when the sampler or global seed changes. |
 

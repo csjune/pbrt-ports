@@ -793,6 +793,40 @@ static void test_mix_name_keys(void) {
     }
 }
 
+static void test_crop_precision_and_bounds(void) {
+    static const char film[] =
+        "\n  Film \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 8 \"float cropwindow\" [0 %s 0 1]\n"
+        "WorldBegin\n";
+    const char *above = sizeof(Float) == 4 ? "0.50000002980232238770" : "0.50000000000000005552";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quiet = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    char src[256];
+    c_snprintf(src, sizeof(src), film, above);
+    bool ok = pbrt_scene_build_string(src, strlen(src), "crop.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (ok) EXPECT_EQ_I64(scene.film.pixel_bounds.pmax.x, 9);
+    pbrt_scene_destroy(&scene);
+
+    c_snprintf(src, sizeof(src), film, "1e-100000");
+    ok = pbrt_scene_build_string(src, strlen(src), "crop.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(!ok && err.has_error);
+    EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, "crop.pbrt"));
+    EXPECT_EQ_I64(err.loc.line, 2);
+    EXPECT_EQ_I64(err.loc.column, 3);
+    EXPECT_TRUE(c_strstr(err.message, "pixel bounds") != nullptr);
+    pbrt_scene_destroy(&scene);
+
+    c_snprintf(src, sizeof(src), film, above);
+    opts.has_crop_window = true;
+    opts.crop_window = (Bounds2f){ { 0, PBRT_F(0.25) }, { 1, PBRT_F(0.25) } };
+    ok = pbrt_scene_build_string(src, strlen(src), "crop.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(!ok && err.has_error);
+    EXPECT_TRUE(c_strstr(err.message, "pixel bounds") != nullptr);
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_integrator_error_locations(void) {
     static const struct { const char *params, *msg; } cases[] = {
         {"\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive"},
@@ -1087,6 +1121,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(realistic_camera_file_loc_lifetime);
         TEST_RUN(reject_nested_object_instance);
         TEST_RUN(mix_name_keys);
+        TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(iss51_anim_curves_and_point_filter);

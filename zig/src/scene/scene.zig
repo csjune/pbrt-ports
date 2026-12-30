@@ -1242,6 +1242,7 @@ const SceneBuilder = struct {
     filter_params: ParamList = .{},
     film_name: []const u8 = "rgb",
     film_params: ParamList = .{},
+    film_loc: FileLoc = .{},
     film_cs: *const RGBColorSpace,
     camera_name: []const u8 = "perspective",
     camera_params: ParamList = .{},
@@ -2117,8 +2118,8 @@ fn cbColorSpace(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
 }
 
 fn cbFilm(user: ?*anyopaque, film_type: []const u8, params: *const ParamList, loc: FileLoc) void {
-    _ = loc;
     const b = getBuilder(user);
+    b.film_loc = b.internLoc(loc);
     b.film_name = b.arenaDup(if (film_type.len > 0) film_type else "rgb") catch return;
     b.film_cs = b.gs.color_space;
     b.film_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
@@ -4116,7 +4117,13 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         };
     }
     pb = Bounds2i.intersect(pb, full_b);
-    if (pb.area() <= 0) pb = full_b;
+    if (pb.area() <= 0) {
+        if (b.opts.crop_window != null or (b.opts.pixel_bounds == null and cr_arr != null and cr_arr.?.len == 4)) {
+            b.setError(b.film_loc, "Empty pixel bounds after applying cropwindow.", .{});
+            return error.InvalidScene;
+        }
+        pb = full_b;
+    }
     fcfg.pixel_bounds = pb;
 
     const shutter_open = b.camera_params.getOneFloat("shutteropen", 0.0);
@@ -6326,6 +6333,28 @@ test "named mix hashes preserve pair boundaries, UTF-8 and declaration order" {
             try t.expectEqual(1, found);
         }
     }
+}
+
+test "cropwindow rounds at film precision and rejects empty pixel bounds" {
+    const t = std.testing;
+    const film = "\n  Film \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 8 \"float cropwindow\" [0 ";
+    const end = " 0 1]\nWorldBegin\n";
+    const above = if (Float == f32) "0.50000002980232238770" else "0.50000000000000005552";
+    const valid = film ++ above ++ end;
+    var scene = try loadSceneString(t.allocator, valid, "crop.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    try t.expectEqual(@as(i32, 9), scene.film.pixel_bounds.pmax.x);
+
+    const invalid = film ++ "1e-100000" ++ end;
+    var perr: ParseError = .{};
+    try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, invalid, "crop.pbrt", .{}, &perr));
+    try t.expectEqualStrings("crop.pbrt", perr.filename());
+    try t.expectEqual(2, perr.line);
+    try t.expectEqual(3, perr.column);
+    try t.expect(std.mem.indexOf(u8, perr.message(), "pixel bounds") != null);
+    try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, valid, "crop.pbrt", .{
+        .crop_window = .{ .pmin = Vec2.init(0, 0.25), .pmax = Vec2.init(1, 0.25) },
+    }, &perr));
 }
 
 test "integrator budgets are checked at their source location before overrides" {

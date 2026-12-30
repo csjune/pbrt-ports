@@ -672,6 +672,7 @@ typedef struct SceneBuilder {
     PbrtParamList        filter_params;
     const char          *film_name;
     PbrtParamList        film_params;
+    PbrtFileLoc          film_loc;
     const RGBColorSpace *film_cs;
     const char          *camera_name;
     PbrtParamList        camera_params;
@@ -1129,7 +1130,7 @@ static void cb_color_space(void *user, const char *name, PbrtFileLoc loc) {
 
 static void cb_film(void *user, const char *type, const PbrtParamList *params, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
-    (void)loc;
+    b->film_loc = builder_intern_loc(b, loc);
     b->film_name = arena_strdup(&b->arena, type ? type : "rgb");
     b->film_cs   = b->gs.color_space;
     (void)clone_merged_param_list(&b->arena, nullptr, params, &b->film_params);
@@ -3250,9 +3251,6 @@ static void build_filter(const SceneBuilder *b, PbrtFilter *out) {
 }
 
 static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
-    PbrtFilter filt = {};
-    build_filter(b, &filt);
-
     const char *fname = (b->film_name && b->film_name[0]) ? b->film_name : "rgb";
     const PbrtParamList *fpl = &b->film_params;
     const RGBColorSpace *fcs = b->film_cs ? b->film_cs : pbrt_colorspace_get(PBRT_CS_SRGB);
@@ -3307,7 +3305,13 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
         };
     }
     pb = bounds2i_intersect(pb, full_b);
-    if (bounds2i_area(pb) <= 0) pb = full_b;
+    if (bounds2i_area(pb) <= 0) {
+        if (b->opts.has_crop_window || (!b->opts.has_pixel_bounds && cr_arr && n_cr == 4u)) {
+            builder_set_err(b, b->film_loc, "Empty pixel bounds after applying cropwindow.");
+            return false;
+        }
+        pb = full_b;
+    }
     fcfg.pixel_bounds = pb;
 
     Float shutter_open  = pbrt_param_get_one_float(&b->camera_params, "shutteropen", PBRT_F(0.0));
@@ -3349,6 +3353,8 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     s->out_filename = c_strdup(eff_out);
     s->color_space  = fcs;
 
+    PbrtFilter filt = {};
+    build_filter(b, &filt);
     bool film_ok = pbrt_film_init(&s->film, &fcfg, &filt);
     pbrt_filter_destroy(&filt);
     if (!film_ok) return false;

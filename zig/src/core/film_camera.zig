@@ -3789,7 +3789,9 @@ pub const Camera = struct {
             dir = 1 / (self.image_area * (c * c * c));
             importance = 1 / (self.image_area * lens_area * types.fsqr(c * c));
         } else {
-            const o = to_render.applyInvPoint(ray.o);
+            // Orthographic, spherical and realistic EvaluateRay apply the
+            // inverse matrix as a forward transform, unlike applyInvPoint.
+            const o = Transform.matApplyPoint(&to_render.m_inv, ray.o);
             const d = normalizeDirection(to_render.applyInvVec(ray.d));
             const tolerance = originTolerance(ray);
             if (@abs(o.z) > tolerance or !(self.image_area > 0)) return .{};
@@ -3880,7 +3882,7 @@ pub const Camera = struct {
 
     fn sphericalEval(self: *const Camera, ray: Ray, sample_u: Float) Evaluation {
         const to_render = self.render_from_camera.interpolate(ray.time);
-        if (to_render.applyInvPoint(ray.o).abs().maxComp() > originTolerance(ray)) return .{};
+        if (Transform.matApplyPoint(&to_render.m_inv, ray.o).abs().maxComp() > originTolerance(ray)) return .{};
         const w = normalizeDirection(to_render.applyInvVec(ray.d));
         const d = Vec3.init(w.x, w.z, w.y);
         if (d.lenSq() == 0) return .{};
@@ -3955,7 +3957,7 @@ pub const Camera = struct {
         const front = self.front;
         if (!(front.area > 0)) return .{};
         const to_render = self.render_from_camera.interpolate(ray.time);
-        var p = to_render.applyInvPoint(ray.o);
+        var p = Transform.matApplyPoint(&to_render.m_inv, ray.o);
         const w = normalizeDirection(to_render.applyInvVec(ray.d));
         const tolerance = originTolerance(ray);
         if (p.x * p.x + p.y * p.y > types.fsqr(front.aperture + tolerance)) return .{};
@@ -5211,6 +5213,27 @@ fn checkCameraRoundTrip(cam: *const Camera, s: CameraSample, pos: Float, dir: Fl
         const expected = if (scale == 0) 1 else scale * depth * depth;
         try t.expectApproxEqAbs(expected, wi.pdf, camera_tol * expected);
     }
+}
+
+test "orthographic reverse projection cancels coordinates before translation" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(80, 40);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+
+    // Camera y = (world y + world z) + 0.6.
+    var from_render = Mat4.identity();
+    from_render.m[1][2] = 1;
+    from_render.m[1][3] = 0.6;
+    from_render.m[2][3] = -4;
+    const camera_frame = AnimatedTransform.static(Transform.fromMat4(from_render).invert());
+    const screen = Bounds2.init(Vec2.init(-1, -1), Vec2.init(1, 1));
+    const cam = Camera.initOrthographic(&camera_frame, &film, 0, 1, -1, screen, 0, 4);
+    const ray = Ray.init(Vec3.init(0, -4, 4), Vec3.init(0, -1, 1), 0, -1);
+    var raster: Vec2 = undefined;
+    try t.expectEqual(@as(Float, 0.25), cam.we(ray, &raster)[0]);
+    try t.expectEqual(Vec2.init(40, 8), raster);
 }
 
 test "Reverse perspective and orthographic densities, rejection and finite-aperture differentials" {

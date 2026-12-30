@@ -3126,7 +3126,9 @@ static CameraEvaluation camera_projective_eval(const PbrtCamera *cam, Ray ray) {
         dir = 1 / (cam->image_area * (c * c * c));
         importance = 1 / (cam->image_area * lens_area * cf_sqr(c * c));
     } else {
-        Vec3f o = xf_inv_point(&to_render, ray.o);
+        // Orthographic, spherical and realistic EvaluateRay apply the
+        // inverse matrix as a forward transform, unlike ApplyInverse(p).
+        Vec3f o = mat4_apply_point(&to_render.m_inv, ray.o);
         Vec3f d = camera_normalize(xf_inv_vec(&to_render, ray.d));
         Float tolerance = camera_origin_tolerance(ray);
         if (cf_fabs(o.z) > tolerance || !(cam->image_area > 0)) return (CameraEvaluation){};
@@ -3212,7 +3214,7 @@ static Float camera_spherical_raster(const PbrtCamera *cam, Vec2f p, Float u, Ve
 
 static CameraEvaluation camera_spherical_eval(const PbrtCamera *cam, Ray ray, Float sample_u) {
     Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, ray.time);
-    if (v3_max_comp(v3_abs(xf_inv_point(&to_render, ray.o))) > camera_origin_tolerance(ray))
+    if (v3_max_comp(v3_abs(mat4_apply_point(&to_render.m_inv, ray.o))) > camera_origin_tolerance(ray))
         return (CameraEvaluation){};
     Vec3f w = camera_normalize(xf_inv_vec(&to_render, ray.d));
     Vec3f d = vec3(w.x, w.z, w.y);
@@ -3283,7 +3285,7 @@ static CameraEvaluation camera_evaluate(const PbrtCamera *cam, Ray ray, Float sa
     const PbrtFrontElement *front = &cam->front;
     if (!(front->area > 0)) return (CameraEvaluation){};
     Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, ray.time);
-    Vec3f p = xf_inv_point(&to_render, ray.o);
+    Vec3f p = mat4_apply_point(&to_render.m_inv, ray.o);
     Vec3f w = camera_normalize(xf_inv_vec(&to_render, ray.d));
     Float tolerance = camera_origin_tolerance(ray);
     if (p.x * p.x + p.y * p.y > cf_sqr(front->aperture + tolerance)) return (CameraEvaluation){};

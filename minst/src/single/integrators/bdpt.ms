@@ -184,7 +184,8 @@ fn projective_eval(cam: usize, frame: usize, bounds: rec.F32x4, ro: rec.Vec3f, r
         let projection = 1.0 as f32 / th
         raster = rec.Vec2f { x: ((mx * projection) * p.x + tx * p.z) / p.z, y: ((my * projection) * p.y + ty * p.z) / p.z }
     } else {
-        let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+        // EvaluateRay applies the inverse matrix as a forward transform.
+        let o = linalg_shims.mat4_apply_point(inverse, ro)
         let d = camera_direction(linalg_shims.mat4_apply_vec(inverse, rd))
         let tol = float_bits.gamma(32) * ffi.maxnum_f32(1.0, camera_max_abs(ro))
         let area = ffi.fabs_f32((x1 - x0) * (y1 - y0))
@@ -285,7 +286,7 @@ fn spherical_raster(p: rec.Vec2f, w: f32, h: f32, bounds: rec.F32x4, latlong: bo
 
 fn spherical_eval(cam: usize, frame: usize, bounds: rec.F32x4, ro: rec.Vec3f, rd: rec.Vec3f, u: f32) -> realistic_cam.CameraEvaluation {
     let inverse = frame + layout.TRANSFORM_INVERSE
-    let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+    let o = linalg_shims.mat4_apply_point(inverse, ro)
     if camera_max_abs(o) > float_bits.gamma(32) * ffi.maxnum_f32(1.0, camera_max_abs(ro)) {
         return no_camera_sample()
     }
@@ -347,7 +348,7 @@ fn camera_eval(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd: rec.Vec3f,
     }
     if kind >= 3 {
         let inverse = frame + layout.TRANSFORM_INVERSE
-        let o = linalg_shims.mat4_apply_inverse_point(inverse, ro)
+        let o = linalg_shims.mat4_apply_point(inverse, ro)
         let d = camera_direction(linalg_shims.mat4_apply_vec(inverse, rd))
         let tol = float_bits.gamma(32) * ffi.maxnum_f32(1.0, camera_max_abs(ro))
         return realistic_cam.camera_eval(cam, bounds, o, d, tol)

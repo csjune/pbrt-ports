@@ -1607,6 +1607,30 @@ static void check_camera_round_trip(const PbrtCamera *cam, PbrtCameraSample s, F
     }
 }
 
+static void test_orthographic_origin_cancellation(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(80, 40);
+    PbrtFilm film;
+    EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+    // Camera y = (world y + world z) + 0.6. The two coordinates cancel
+    // exactly before the translation is added.
+    Mat4 from_render = mat4_identity();
+    from_render.m[1][2] = 1;
+    from_render.m[1][3] = PBRT_F(0.6);
+    from_render.m[2][3] = -4;
+    PbrtAnimatedTransform xf = pbrt_anim_xf_static(xf_invert(xf_from_mat4(from_render)));
+    Bounds2f screen = bounds2f_make(vec2(-1, -1), vec2(1, 1));
+    PbrtCamera cam;
+    EXPECT_TRUE(pbrt_camera_init_orthographic(&cam, &xf, &film, 0, 1, -1, screen, 0, 4));
+    Ray ray = ray_make(vec3(0, -4, 4), vec3(0, -1, 1), 0, -1);
+    Vec2f raster;
+    EXPECT_TRUE(pbrt_camera_we(&cam, ray, &raster)[0] == PBRT_F(0.25));
+    EXPECT_TRUE(raster.x == 40 && raster.y == 8);
+    pbrt_camera_destroy(&cam);
+    pbrt_film_destroy(&film);
+}
+
 static void test_reverse_projective_and_spherical(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(.5f, .5f));
@@ -2026,6 +2050,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cameras_projective_and_spherical);
     TEST_RUN(film_output_colorspace);
     TEST_RUN(film_transport);
+    TEST_RUN(orthographic_origin_cancellation);
     TEST_RUN(reverse_projective_and_spherical);
     TEST_RUN(reverse_filter_support);
     TEST_RUN(reverse_masked_lens);

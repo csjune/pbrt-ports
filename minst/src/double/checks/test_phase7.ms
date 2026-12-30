@@ -1046,6 +1046,34 @@ fn test_p7_masked() {
     p7_end()
 }
 
+fn test_p7_origin() {
+    let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let filter_value = mem.stack(layout.PBRT_FILTER_SIZE, 8)
+    let raster = mem.stack(layout.VEC2F_SIZE, 8)
+    p7_begin(mem.literal("phase7/orthographic_origin"))
+    linalg_shims.xform_identity(xf)
+    // Camera y = (world y + world z) + 0.6.
+    let inverse = xf + layout.TRANSFORM_INVERSE
+    mem.store_f64(xf + 48, -1.0)
+    mem.store_f64(xf + 56, -4.6)
+    mem.store_f64(xf + 88, 4.0)
+    mem.store_f64(inverse + 48, 1.0)
+    mem.store_f64(inverse + 56, 0.6)
+    mem.store_f64(inverse + 88, -4.0)
+    codec.write_pbrt_filter(filter_value, rec.PbrtFilter { kind: 0, radius_x: 0.5, radius_y: 0.5, param_a: 0.0, param_b: 0.0 })
+    p7_chk(film_camera.film_init(film, 80, 40, 0, 0, 80, 40, mem.f64_from_bits(0x7ff0000000000000), filter_value) != 0)
+    film_camera.camera_init(cam, 1, xf, 90.0, 80, 40, 0.0, 4.0, 0.0, 1.0, -1, 1, -1.0, 1.0, -1.0, 1.0)
+    let o = linalg_shims.vec3_make(0.0, -4.0, 4.0)
+    let d = linalg_shims.vec3_make(0.0, -1.0, 1.0)
+    p7_chk(bdpt.bdpt_camera_we(cam, film, 0.0, o, d, raster) == 0.25)
+    let p = codec.read_vec2f(raster)
+    p7_chk(p.x == 40.0 && p.y == 8.0)
+    film_camera.film_free(film)
+    p7_end()
+}
+
 fn test_p7_reverse() {
     let xf = mem.stack(layout.TRANSFORM_SIZE, 32)
     let cam = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
@@ -2012,6 +2040,7 @@ pub fn test_phase7_all() {
     test_p7_gbuffer()
     test_p7_strategies()
     test_p7_masked()
+    test_p7_origin()
     test_p7_reverse()
     test_p7_seeds()
     test_p7_nested()

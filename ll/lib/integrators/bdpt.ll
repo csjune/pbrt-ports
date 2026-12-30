@@ -605,7 +605,8 @@ project:
   br label %check
 
 orthographic:
-  %o = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inverse, %struct.Vec3f %ro)
+  ; EvaluateRay applies the inverse matrix as a forward transform.
+  %o = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %inverse, %struct.Vec3f %ro)
   %v = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inverse, %struct.Vec3f %rd)
   %d = call %struct.Vec3f @camera_direction(%struct.Vec3f %v)
   %dz = extractvalue %struct.Vec3f %d, 2
@@ -842,7 +843,7 @@ fail:
 define internal %struct.CameraEvaluation @spherical_eval(ptr %cam, ptr %frame, <4 x float> %bounds, %struct.Vec3f %ro, %struct.Vec3f %rd, float %u) nounwind {
 entry:
   %inverse = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
-  %o = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inverse, %struct.Vec3f %ro)
+  %o = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %inverse, %struct.Vec3f %ro)
   %tol = call float @camera_origin_tolerance(%struct.Vec3f %ro)
   %error = call float @camera_max_abs(%struct.Vec3f %o)
   %on_lens = fcmp ole float %error, %tol
@@ -952,7 +953,7 @@ choose:
   ]
 realistic:
   %inverse = getelementptr inbounds %struct.Transform, ptr %frame, i64 0, i32 1
-  %origin = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inverse, %struct.Vec3f %ro)
+  %origin = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %inverse, %struct.Vec3f %ro)
   %local = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inverse, %struct.Vec3f %rd)
   %w = call %struct.Vec3f @camera_direction(%struct.Vec3f %local)
   %tol = call float @camera_origin_tolerance(%struct.Vec3f %ro)

@@ -2161,6 +2161,50 @@ done:
   ret void
 }
 
+@n_p7_origin = private unnamed_addr constant [27 x i8] c"phase7/orthographic_origin\00", align 1
+
+define internal void @test_p7_origin() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 32
+  %cam = alloca %struct.PbrtCamera, align 32
+  %film = alloca %struct.PbrtFilm, align 8
+  %filter = alloca %struct.PbrtFilter, align 8
+  %raster = alloca %struct.Vec2f, align 8
+  call void @p7_begin(ptr @n_p7_origin)
+  call void @pbrt_xform_identity(ptr %xf)
+  ; Camera y = (world y + world z) + 0.6.
+  %offset = fdiv float 3.0, 5.0
+  %ty = fsub float -4.0, %offset
+  %id = load %struct.Transform, ptr %xf, align 32
+  %a = insertvalue %struct.Transform %id, <4 x float> <float 0.0, float 1.0, float -1.0, float 0.0>, 0, 0, 1
+  %b = insertvalue %struct.Transform %a, <4 x float> <float 0.0, float 0.0, float 1.0, float 4.0>, 0, 0, 2
+  %c = insertvalue %struct.Transform %b, <4 x float> <float 0.0, float 1.0, float 1.0, float 0.0>, 1, 0, 1
+  %d = insertvalue %struct.Transform %c, <4 x float> <float 0.0, float 0.0, float 1.0, float -4.0>, 1, 0, 2
+  store %struct.Transform %d, ptr %xf, align 32
+  %ty_f = getelementptr %struct.Transform, ptr %xf, i64 0, i32 0, i32 0, i32 1, i32 3
+  %ty_i = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1, i32 0, i32 1, i32 3
+  store float %ty, ptr %ty_f, align 4
+  store float %offset, ptr %ty_i, align 4
+  store %struct.PbrtFilter { i32 0, float 0.5, float 0.5, float 0.0, float 0.0 }, ptr %filter, align 8
+  %ok = call i32 @pbrt_film_init(ptr %film, i32 80, i32 40, i32 0, i32 0, i32 80, i32 40, float f0x7F800000, ptr %filter)
+  %init = icmp ne i32 %ok, 0
+  call void @p7_chk(i1 %init)
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf, float 90.0, i32 80, i32 40, float 0.0, float 4.0, float 0.0, float 1.0, i32 -1, i32 1, float -1.0, float 1.0, float -1.0, float 1.0)
+  %we = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f { float 0.0, float -4.0, float 4.0 }, %struct.Vec3f { float 0.0, float -1.0, float 1.0 }, ptr %raster)
+  %p = load %struct.Vec2f, ptr %raster, align 8
+  %x = extractvalue %struct.Vec2f %p, 0
+  %y = extractvalue %struct.Vec2f %p, 1
+  %wx = fcmp oeq float %x, 40.0
+  %wy = fcmp oeq float %y, 8.0
+  %ww = fcmp oeq float %we, 0.25
+  call void @p7_chk(i1 %wx)
+  call void @p7_chk(i1 %wy)
+  call void @p7_chk(i1 %ww)
+  call void @pbrt_film_free(ptr %film)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_reverse() nounwind {
 entry:
   %xf = alloca %struct.Transform, align 32
@@ -3615,6 +3659,7 @@ entry:
   call void @test_p7_gbuffer()
   call void @test_p7_strategies()
   call void @test_p7_masked()
+  call void @test_p7_origin()
   call void @test_p7_reverse()
   call void @test_p7_seeds()
   call void @test_p7_nested()

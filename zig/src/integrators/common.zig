@@ -36,7 +36,7 @@ pub inline fn spawnRayDiff(
 ) RayDiff {
     var medium: i32 = rayi.ray.medium_id;
     if (si.medium_inside != si.medium_outside) {
-        medium = if (Vec3.dot(wi, si.n) > 0.0) si.medium_outside else si.medium_inside;
+        medium = if (Vec3.dotNormal(wi, si.n) > 0.0) si.medium_outside else si.medium_inside;
     }
     var rd = RayDiff{
         .ray = vm.spawnRay(si.p, si.p_err, si.n, si.time, wi, medium),
@@ -51,14 +51,14 @@ pub inline fn spawnRayDiff(
     var dndy = Vec3.add(Vec3.scale(si.shading.dndu, si.dudy), Vec3.scale(si.shading.dndv, si.dvdy));
     const dwodx = Vec3.sub(Vec3.neg(rayi.rx_d), si.wo);
     const dwody = Vec3.sub(Vec3.neg(rayi.ry_d), si.wo);
-    if (is_spec_trans and Vec3.dot(si.wo, n) < 0.0) {
+    if (is_spec_trans and Vec3.dotNormal(si.wo, n) < 0.0) {
         n = Vec3.neg(n);
         dndx = Vec3.neg(dndx);
         dndy = Vec3.neg(dndy);
     }
-    const wo_n = Vec3.dot(si.wo, n);
-    const dx = Vec3.dot(dwodx, n) + Vec3.dot(si.wo, dndx);
-    const dy = Vec3.dot(dwody, n) + Vec3.dot(si.wo, dndy);
+    const wo_n = Vec3.dotNormal(si.wo, n);
+    const dx = Vec3.dotNormal(dwodx, n) + Vec3.dotNormal(si.wo, dndx);
+    const dy = Vec3.dotNormal(dwody, n) + Vec3.dotNormal(si.wo, dndy);
     rd.rx_o = Vec3.add(si.p, si.dpdx);
     rd.ry_o = Vec3.add(si.p, si.dpdy);
     if (is_spec_refl) {
@@ -71,7 +71,7 @@ pub inline fn spawnRayDiff(
             Vec3.scale(Vec3.add(Vec3.scale(dndy, wo_n), Vec3.scale(n, dy)), 2.0),
         );
     } else {
-        const wi_n = Vec3.dot(wi, n);
+        const wi_n = Vec3.dotNormal(wi, n);
         if (wi_n == 0.0 or eta == 0.0) return rd;
         const mu = wo_n / eta - math.cfFabs(wi_n);
         const dmu = (1.0 / eta) + (1.0 / (eta * eta)) * wo_n / wi_n;
@@ -84,9 +84,30 @@ pub inline fn spawnRayDiff(
             Vec3.add(Vec3.scale(dndy, mu), Vec3.scale(n, dy * dmu)),
         );
     }
-    rd.has_diffs = Vec3.lenSq(rd.rx_d) <= 1e16 and Vec3.lenSq(rd.ry_d) <= 1e16 and
-        Vec3.lenSq(rd.rx_o) <= 1e16 and Vec3.lenSq(rd.ry_o) <= 1e16;
+    const max_length_squared: Float = @as(f32, 1e16);
+    rd.has_diffs = Vec3.lenSq(rd.rx_d) <= max_length_squared and Vec3.lenSq(rd.ry_d) <= max_length_squared and
+        Vec3.lenSq(rd.rx_o) <= max_length_squared and Vec3.lenSq(rd.ry_o) <= max_length_squared;
     return rd;
+}
+
+test "specular ray differentials use compensated normal derivatives" {
+    const t = @import("std").testing;
+    const n = Vec3.init(0.36, 0.48, 0.8);
+    var si = SurfaceInteraction{ .wo = n, .n = n, .dudy = -0.125, .dvdy = 0.3125 };
+    si.shading.n = n;
+    si.shading.dndu = Vec3.init(0.8, -0.6, 0);
+    si.shading.dndv = Vec3.init(0.48, 0.64, -0.6);
+    const rd = RayDiff{ .has_diffs = true, .rx_d = n.neg(), .ry_d = Vec3.init(-0.34375, -0.5625, -0.78515625) };
+    const transmitted = spawnRayDiff(&si, &rd, n.neg(), BxDFFlags.specular_transmission, 1.5);
+    const reflected = spawnRayDiff(&si, &rd, n, BxDFFlags.specular_reflection, 1);
+    try t.expect(transmitted.has_diffs and reflected.has_diffs);
+    try t.expectEqual(@as(Float, if (types.float_as_double) -0x1.6c3579be02468p-1 else -0x1.6c357ap-1), transmitted.ry_d.z);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.e63d70a3d70a5p-2 else 0x1.e63d70p-2), reflected.ry_d.z);
+    // Even a double build uses the binary32 squared-length threshold.
+    si.p.x = 100000001.0;
+    try t.expect(spawnRayDiff(&si, &rd, n, BxDFFlags.specular_reflection, 1).has_diffs);
+    si.p.x = 110000000;
+    try t.expect(!spawnRayDiff(&si, &rd, n, BxDFFlags.specular_reflection, 1).has_diffs);
 }
 
 /// Per-bounce surface weight before multiplying beta or adjoint factor.

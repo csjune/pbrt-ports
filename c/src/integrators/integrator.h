@@ -35,14 +35,14 @@ static inline RayDiff pbrt_si_spawn_ray_diff(const SurfaceInteraction *si, const
                         v3_scale(si->shading.dndv, si->dvdy));
     Vec3f dwodx = v3_sub(v3_neg(rayi->rx_d), si->wo);
     Vec3f dwody = v3_sub(v3_neg(rayi->ry_d), si->wo);
-    if (flags == PBRT_BXDF_SPECULAR_TRANS && v3_dot(si->wo, n) < PBRT_F(0.0)) {
+    if (flags == PBRT_BXDF_SPECULAR_TRANS && v3_dot_normal(si->wo, n) < PBRT_F(0.0)) {
         n = v3_neg(n);
         dndx = v3_neg(dndx);
         dndy = v3_neg(dndy);
     }
-    Float wo_n = v3_dot(si->wo, n);
-    Float dx = v3_dot(dwodx, n) + v3_dot(si->wo, dndx);
-    Float dy = v3_dot(dwody, n) + v3_dot(si->wo, dndy);
+    Float wo_n = v3_dot_normal(si->wo, n);
+    Float dx = v3_dot_normal(dwodx, n) + v3_dot_normal(si->wo, dndx);
+    Float dy = v3_dot_normal(dwody, n) + v3_dot_normal(si->wo, dndy);
     rd.rx_o = v3_add(si->p, si->dpdx);
     rd.ry_o = v3_add(si->p, si->dpdy);
     if (flags == PBRT_BXDF_SPECULAR_REFL) {
@@ -51,7 +51,7 @@ static inline RayDiff pbrt_si_spawn_ray_diff(const SurfaceInteraction *si, const
         rd.ry_d = v3_add(v3_sub(wi, dwody),
                          v3_scale(v3_add(v3_scale(dndy, wo_n), v3_scale(n, dy)), PBRT_F(2.0)));
     } else {
-        Float wi_n = v3_dot(wi, n);
+        Float wi_n = v3_dot_normal(wi, n);
         if (wi_n == PBRT_F(0.0) || eta == PBRT_F(0.0)) return rd;
         Float mu = wo_n / eta - cf_fabs(wi_n);
         Float dmu = PBRT_F(1.0) / eta + (PBRT_F(1.0) / (eta * eta)) * wo_n / wi_n;
@@ -60,8 +60,8 @@ static inline RayDiff pbrt_si_spawn_ray_diff(const SurfaceInteraction *si, const
         rd.ry_d = v3_add(v3_sub(wi, v3_scale(dwody, eta)),
                          v3_add(v3_scale(dndy, mu), v3_scale(n, dy * dmu)));
     }
-    rd.has_diffs = v3_len_sq(rd.rx_d) <= PBRT_F(1e16) && v3_len_sq(rd.ry_d) <= PBRT_F(1e16) &&
-                   v3_len_sq(rd.rx_o) <= PBRT_F(1e16) && v3_len_sq(rd.ry_o) <= PBRT_F(1e16);
+    rd.has_diffs = v3_len_sq(rd.rx_d) <= (Float)1e16f && v3_len_sq(rd.ry_d) <= (Float)1e16f &&
+                   v3_len_sq(rd.rx_o) <= (Float)1e16f && v3_len_sq(rd.ry_o) <= (Float)1e16f;
     return rd;
 }
 

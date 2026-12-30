@@ -805,6 +805,28 @@ static void test_glass_differentials(void) {
     EXPECT_TRUE(pbrt_si_spawn_ray_diff(&si, &rd, wi, PBRT_BXDF_SPECULAR_TRANS, 1).has_diffs);
     si.p.x = 110000000;
     EXPECT_TRUE(!pbrt_si_spawn_ray_diff(&si, &rd, wi, PBRT_BXDF_SPECULAR_TRANS, 1).has_diffs);
+    /* v4 uses a binary32 squared-length limit even in a double build. */
+    si.p.x = PBRT_F(100000001.0);
+    EXPECT_TRUE(pbrt_si_spawn_ray_diff(&si, &rd, wi, PBRT_BXDF_SPECULAR_TRANS, 1).has_diffs);
+
+    /* At normal incidence the rotating normal still changes the auxiliary rays.
+     * Dot(Vector3f, Normal3f) rounds differently from a vector-only dot. */
+    si.p = vec3(0, 0, 0);
+    si.wo = si.n = si.shading.n = vec3(PBRT_F(0.36), PBRT_F(0.48), PBRT_F(0.8));
+    si.shading.dndu = vec3(PBRT_F(0.8), -PBRT_F(0.6), 0);
+    si.shading.dndv = vec3(PBRT_F(0.48), PBRT_F(0.64), -PBRT_F(0.6));
+    si.dudy = -0.125f;
+    si.dvdy = 0.3125f;
+    rd.ry_d = vec3(-0.34375f, -0.5625f, -0.78515625f);
+    t = pbrt_si_spawn_ray_diff(&si, &rd, v3_neg(si.n), PBRT_BXDF_SPECULAR_TRANS, 1.5f);
+    r = pbrt_si_spawn_ray_diff(&si, &rd, si.n, PBRT_BXDF_SPECULAR_REFL, 1);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(t.has_diffs && t.ry_d.z == -0x1.6c3579be02468p-1);
+    EXPECT_TRUE(r.has_diffs && r.ry_d.z == 0x1.e63d70a3d70a5p-2);
+#else
+    EXPECT_TRUE(t.has_diffs && t.ry_d.z == -0x1.6c357ap-1f);
+    EXPECT_TRUE(r.has_diffs && r.ry_d.z == 0x1.e63d70p-2f);
+#endif
 }
 
 /* Both a very long and a very short finite shadow segment cross z=0. */

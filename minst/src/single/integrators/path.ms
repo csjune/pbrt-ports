@@ -128,7 +128,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     wa_f = 1.0 as f32
                 } else {
                     let pl_a: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, al_id)
-                    let lpdf_a: f32 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd)
+                    let lpdf_a: f32 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd, si_uv)
                     let w_a: f32 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_a * lpdf_a)
                     wa_f = w_a
                 }
@@ -505,7 +505,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                             wi_f = 1.0 as f32
                         } else {
                             let pl_i: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, ilid)
-                            let lpdf_i: f32 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1)
+                            let lpdf_i: f32 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1, rec.zero_vec2f())
                             let w_i: f32 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_i * lpdf_i)
                             wi_f = w_i
                         }

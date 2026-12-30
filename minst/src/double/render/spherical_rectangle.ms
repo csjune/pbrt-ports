@@ -92,62 +92,75 @@ pub fn patch_area_uv(data_value: usize, u: rec.Vec2f) -> rec.Vec2fF64Result {
     return rec.Vec2fF64Result { a: uv, b: pdf }
 }
 
-// A light hit supplies a render-space point, not its parameter coordinates.
-// Project P = u B + v C + uv D onto the tangent plane. For a candidate u,
-// project P-uB onto C+uD. Compare the two candidates on the actual 3D patch,
-// not just its projection; points near an edge may round outside [0,1].
-fn candidate(u0: f64, P: rec.Vec3f, B: rec.Vec3f, C: rec.Vec3f, D: rec.Vec3f) -> rec.Vec2fF64Result {
-    let u: f64 = float_bits.clampf(u0, 0.0, 1.0)
-    let ud: rec.Vec3f = linalg_shims.vec3_scale(D, u)
-    let vaxis: rec.Vec3f = linalg_shims.vec3_add(C, ud)
-    let ub: rec.Vec3f = linalg_shims.vec3_scale(B, u)
-    let off: rec.Vec3f = linalg_shims.vec3_sub(P, ub)
-    let num: f64 = linalg_shims.vec3_dot(off, vaxis)
-    let den: f64 = linalg_shims.vec3_len_sq(vaxis)
-    let v: f64 = float_bits.clampf(num / (if den == 0.0 { 1.0 } else { den }), 0.0, 1.0)
-    let vc: rec.Vec3f = linalg_shims.vec3_scale(vaxis, v)
-    let err_value: f64 = dist2(off, vc)
-    let x: rec.Vec2f = rec.Vec2f { x: u, y: 0.0 }
-    let uv: rec.Vec2f = vec.with_vec2f_1(x, v)
-    let r0: rec.Vec2fF64Result = rec.Vec2fF64Result { a: uv, b: 0.0 }
-    let r: rec.Vec2fF64Result = vec.with_vec2f_f64_result_1(r0, err_value)
-    return r
+// Recover parametric coordinates from an interaction's texture coordinates.
+// Solve the linear case on the axis with a usable denominator.
+fn patch_parameters(data_value: usize, st: rec.Vec2f) -> rec.Vec2f {
+    if mem.load_i32(data_value + layout.BILINEAR_PATCH_DATA_HAS_UV) == 0 {
+        return st
+    }
+    let a = codec.read_vec2f(data_value + layout.BILINEAR_PATCH_DATA_UV00)
+    let b = codec.read_vec2f(data_value + layout.BILINEAR_PATCH_DATA_UV10)
+    let c = codec.read_vec2f(data_value + layout.BILINEAR_PATCH_DATA_UV11)
+    let d = codec.read_vec2f(data_value + layout.BILINEAR_PATCH_DATA_UV01)
+    let ex = b.x - a.x
+    let ey = b.y - a.y
+    let fx = d.x - a.x
+    let fy = d.y - a.y
+    let gx = (a.x - b.x) + (c.x - d.x)
+    let gy = (a.y - b.y) + (c.y - d.y)
+    let hx = st.x - a.x
+    let hy = st.y - a.y
+    let k2 = float_bits.diff_of_products(gx, fy, gy, fx)
+    let k1 = float_bits.diff_of_products(ex, fy, ey, fx) + float_bits.diff_of_products(hx, gy, hy, gx)
+    let k0 = float_bits.diff_of_products(hx, ey, hy, ex)
+    if ffi.fabs_f64(k2) < 0.001 as f32 as f64 {
+        let dx = ex * k1 - gx * k0
+        let vertical = ffi.fabs_f64(dx) < 1e-5 as f32 as f64
+        let den = if vertical { ey * k1 - gy * k0 } else { dx }
+        if den == 0.0 || k1 == 0.0 {
+            return rec.zero_vec2f()
+        }
+        let num = if vertical { hy * k1 + fy * k0 } else { hx * k1 + fx * k0 }
+        return rec.Vec2f { x: num / den, y: -k0 / k1 }
+    }
+    let lo = mem.stack(8, 8)
+    let hi = mem.stack(8, 8)
+    if float_bits.quadratic(k2, k1, k0, lo, hi) == 0 {
+        return rec.zero_vec2f()
+    }
+    let v0 = mem.load_f64(lo)
+    let u0 = (hx - fx * v0) / (ex + gx * v0)
+    if u0 >= 0.0 && u0 <= 1.0 && v0 >= 0.0 && v0 <= 1.0 {
+        return rec.Vec2f { x: u0, y: v0 }
+    }
+    let v1 = mem.load_f64(hi)
+    return rec.Vec2f { x: (hx - fx * v1) / (ex + gx * v1), y: v1 }
 }
 
-// Compute the reciprocal area PDF: |dP/du x dP/dv| / p(u,v).
-// Use the same position-based evaluation for sampled and queried endpoints.
-pub fn patch_area_measure(data_value: usize, P: rec.Vec3f, n: rec.Vec3f, B: rec.Vec3f, C: rec.Vec3f, D: rec.Vec3f, j: f64) -> f64 {
-    let weights: usize = mem.stack(32, 8)
-    let warp: bool = patch_weights(data_value, weights)
-    if !warp {
-        return j
-    }
-    let bc: rec.Vec3f = linalg_shims.vec3_cross(B, C)
-    let pd: rec.Vec3f = linalg_shims.vec3_cross(P, D)
-    let bd: rec.Vec3f = linalg_shims.vec3_cross(B, D)
-    let pc: rec.Vec3f = linalg_shims.vec3_cross(P, C)
-    let a: f64 = linalg_shims.vec3_dot(n, bd)
-    let delta: rec.Vec3f = linalg_shims.vec3_sub(bc, pd)
-    let b: f64 = linalg_shims.vec3_dot(n, delta)
-    let k: f64 = linalg_shims.vec3_dot(n, pc)
-    let four_a: f64 = a * 4.0
-    let disc: f64 = float_bits.diff_of_products(b, b, four_a, -k)
-    let root: f64 = ffi.lml_safe_sqrt_f64(disc)
-    let signed: f64 = ffi.copysign_f64(root, b)
-    let q: f64 = (b + signed) * 0.5
-    let c0: rec.Vec2fF64Result = candidate(k / (if q == 0.0 { 1.0 } else { q }), P, B, C, D)
-    let t0: rec.Vec2f = c0.a
-    var uv: rec.Vec2f = rec.zero_vec2f()
-    if a == 0.0 {
-        uv = t0
-    } else {
-        let c1: rec.Vec2fF64Result = candidate(-q / a, P, B, C, D)
-        let best: rec.Vec2f = if c1.b < c0.b { c1.a } else { t0 }
-        uv = best
-    }
-    let pdf: f64 = sampling.bilinear_pdf(uv, weights)
-    let positive: bool = pdf > 0.0
-    return if positive { j / pdf } else { 0.0 }
+fn patch_lerp(t: f64, a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
+    let left = linalg_shims.vec3_scale(a, 1.0 as f64 - t)
+    let right = linalg_shims.vec3_scale(b, t)
+    return linalg_shims.vec3_add(left, right)
+}
+
+// Use the same proposal density and Jacobian as the forward sampler.
+pub fn patch_area_pdf(data_value: usize, st: rec.Vec2f) -> f64 {
+    let uv = patch_parameters(data_value, st)
+    let weights = mem.stack(32, 8)
+    let warp = patch_weights(data_value, weights)
+    let pdf: f64 = if warp { sampling.bilinear_pdf(uv, weights) } else { 1.0 }
+    let p00 = codec.read_vec3f(data_value)
+    let p01 = codec.read_vec3f(data_value + layout.BILINEAR_PATCH_DATA_P01)
+    let p10 = codec.read_vec3f(data_value + layout.BILINEAR_PATCH_DATA_P10)
+    let p11 = codec.read_vec3f(data_value + layout.BILINEAR_PATCH_DATA_P11)
+    let pu0 = patch_lerp(uv.y, p00, p01)
+    let pu1 = patch_lerp(uv.y, p10, p11)
+    let pv0 = patch_lerp(uv.x, p00, p10)
+    let pv1 = patch_lerp(uv.x, p01, p11)
+    let du = linalg_shims.vec3_sub(pu1, pu0)
+    let dv = linalg_shims.vec3_sub(pv1, pv0)
+    let jac = linalg_shims.vec3_len(linalg_shims.vec3_cross(du, dv))
+    return if jac > 0.0 { pdf / jac } else { 0.0 as f64 }
 }
 
 fn rect_angles(a: rec.Vec3f, b: rec.Vec3f, c: rec.Vec3f, d: rec.Vec3f) -> rec.RectAngles {

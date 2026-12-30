@@ -604,15 +604,17 @@ pub fn light_area_l(light: usize, n: rec.Vec3f, uv: rec.Vec2f, w: rec.Vec3f, lam
     return res
 }
 
-// Inverse area density, common to SampleLi / PDF_Li and SampleLe / PDF_Le.
-pub fn area_measure(light: usize, p: rec.Vec3f, n: rec.Vec3f) -> f32 {
-    let area: f32 = mem.load_f32(light + layout.PBRT_LIGHT_P0)
-    let sh: usize = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
-    if sh == 0 {
-        return area
+// Evaluate the reverse density using the interaction's stored coordinates.
+pub fn area_pdf(light: usize, st: rec.Vec2f) -> f32 {
+    let area = mem.load_f32(light + layout.PBRT_LIGHT_P0)
+    if !(area > 0.0) {
+        return 0.0 as f32
     }
-    let j: f32 = shapes.shape_emitter_measure(sh, p, n, area)
-    return j
+    let shape = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    if shape == 0 {
+        return 1.0 as f32 / area
+    }
+    return shapes.shape_emitter_pdf(shape, st, area)
 }
 
 pub fn sample_area_pdf(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f32, pt_a: usize, pn_a: usize, err_value: usize, out_uv: usize) -> f32 {
@@ -1090,13 +1092,13 @@ pub fn light_infinite_origin_pdf(light: usize, origin: rec.Vec3f, wi: rec.Vec3f)
         let q: rec.PortalSample = portal_get(light, origin, rec.zero_vec2f(), wi, false, false, true)
         return q.pdf
     }
-    let r: f32 = light_pdf_li(light, origin, rec.zero_vec3f(), rec.zero_vec3f(), wi, 0)
+    let r: f32 = light_pdf_li(light, origin, rec.zero_vec3f(), rec.zero_vec3f(), wi, 0, rec.zero_vec2f())
     return r
 }
 
 // Known hit, so the face comes from the SurfaceInteraction, not a new ray.
 // A face is a light. Only the integrator multiplies by its light PMF.
-pub fn path_area_pdf(light: usize, meshes: usize, face: i32, ref_p: rec.Vec3f, ref_n: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec.Vec3f, wi: rec.Vec3f) -> f32 {
+pub fn path_area_pdf(light: usize, meshes: usize, face: i32, ref_p: rec.Vec3f, ref_n: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec.Vec3f, wi: rec.Vec3f, hit_uv: rec.Vec2f) -> f32 {
     let mid: i32 = mem.load_i32(light + layout.PBRT_LIGHT_MESH_ID)
     let shape: usize = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
     let no_shape: bool = shape == 0
@@ -1125,11 +1127,11 @@ pub fn path_area_pdf(light: usize, meshes: usize, face: i32, ref_p: rec.Vec3f, r
             }
         }
     }
-    let fallback: f32 = light_pdf_li(light, ref_p, hit_p, hit_n, wi, 1)
+    let fallback: f32 = light_pdf_li(light, ref_p, hit_p, hit_n, wi, 1, hit_uv)
     return fallback
 }
 
-pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec.Vec3f, wi: rec.Vec3f, allow_inc: i32) -> f32 {
+pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec.Vec3f, wi: rec.Vec3f, allow_inc: i32, hit_uv: rec.Vec2f) -> f32 {
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
     let f12: usize = light + layout.PBRT_LIGHT_FULL_DISTRIBUTION
     let f13: usize = light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION
@@ -1143,11 +1145,10 @@ pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec
                     return cone
                 }
             }
-            let tot_a: f32 = area_measure(light, hit_p, hit_n)
+            let inv_area = area_pdf(light, hit_uv)
             let dv: rec.Vec3f = linalg_shims.vec3_sub(hit_p, ref_p)
             let d2: f32 = linalg_shims.vec3_len_sq(dv)
             let ac = linalg_shims.abs_dot_normal(wi, hit_n)
-            let inv_area = 1.0 as f32 / tot_a
             // BilinearPatch::PDF multiplies by the inverse Jacobian.
             let patch = shape != 0 && mem.load_i32(shape) == 3
             let pdf = if patch { inv_area * (d2 / ac) } else { inv_area / (ac / d2) }

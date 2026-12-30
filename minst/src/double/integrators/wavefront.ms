@@ -817,7 +817,7 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
                         den = den0
                     } else {
                         let pl: f64 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, ilid)
-                        let lpdf: f64 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1)
+                        let lpdf: f64 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1, rec.zero_vec2f())
                         let vpl: rec.F64x4 = wf_splat4(pl * lpdf)
                         let den1: f64 = spectrum.spec_avg(vec.fadd_f64x4(ru, vec.fmul_f64x4(rl, vpl)))
                         den = den1
@@ -1000,7 +1000,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                     let local_prev_ns: rec.Vec3f = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS)
                     let local_prev_n_al: rec.Vec3f = codec.read_vec3f(pn_p)
                     let pla: f64 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n_al, al_id)
-                    let lpdfa: f64 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd)
+                    let lpdfa: f64 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd, si_uv)
                     let vpla: rec.F64x4 = wf_splat4(pla * lpdfa)
                     let den_a1: f64 = spectrum.spec_avg(vec.fadd_f64x4(ru, vec.fmul_f64x4(rl, vpla)))
                     den_a = den_a1

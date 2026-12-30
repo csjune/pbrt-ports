@@ -949,7 +949,7 @@ fn t_p6_cam_lights() {
     let spt: rec.LightLiSample = lights.light_sample_li(lt, 0, zero, fwd, ul, 0.5, lams, 0)
     let wi_pt: rec.Vec3f = spt.wi
     let pdf_pt: f64 = spt.pdf
-    let pdf_chk: f64 = lights.light_pdf_li(lt, zero, zero, fwd, wi_pt, 0)
+    let pdf_chk: f64 = lights.light_pdf_li(lt, zero, zero, fwd, wi_pt, 0, rec.zero_vec2f())
     let le_pt: rec.F64x4 = lights.light_le_ray(lt, zero, wi_pt, lams)
     let avg_le: f64 = spectrum.spec_avg(le_pt)
     let miss_d: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.125)
@@ -977,7 +977,7 @@ fn t_p6_cam_lights() {
     p6_check(kpt6)
     check_grazing_portal()
     check_clipped_portal()
-    let outpdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, miss_d, 0)
+    let outpdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, miss_d, 0, rec.zero_vec2f())
     p6_check(outpdf == 0.0)
     let origin_in: f64 = lights.light_infinite_origin_pdf(lt, zero, wi_pt)
     let origin_out: f64 = lights.light_infinite_origin_pdf(lt, zero, miss_d)
@@ -995,7 +995,7 @@ fn t_p6_cam_lights() {
     p6_check(nonzero)
     p6_check(larger)
     p6_check(same_mass)
-    let backpdf: f64 = lights.light_pdf_li(lt, bk_o, zero, fwd, fwd, 0)
+    let backpdf: f64 = lights.light_pdf_li(lt, bk_o, zero, fwd, fwd, 0, rec.zero_vec2f())
     p6_check(backpdf == 0.0)
     var pt_i: i32 = 0
     loop {
@@ -1011,7 +1011,7 @@ fn t_p6_cam_lights() {
         let pt_uv: rec.Vec2f = vec.with_vec2f_1(pt_uv0, pt_v)
         let pt_li: rec.LightLiSample = lights.light_sample_li(lt, 0, zero, fwd, pt_uv, 0.5, lams, 1)
         let pt_sampled: f64 = pt_li.pdf
-        let pt_pdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, pt_li.wi, 1)
+        let pt_pdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, pt_li.wi, 1, rec.zero_vec2f())
         let pt_nonzero: bool = pt_sampled > 0.0
         let pt_match: bool = p6_near(pt_pdf, pt_sampled, 6.103515625e-5)
         p6_check(pt_nonzero && pt_match)

@@ -1081,7 +1081,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                 } else {
                     let pl_a: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, al_id)
                     let light_meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
-                    let lpdf_a: f32 = lights.path_area_pdf(alt, light_meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd)
+                    let lpdf_a: f32 = lights.path_area_pdf(alt, light_meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd, si_uv)
                     let vpla: rec.F32x4 = splat4(pl_a * lpdf_a)
                     let den_am: f32 = spectrum.spec_avg(vec.fadd_f32x4(ru_post, vec.fmul_f32x4(rl_post, vpla)))
                     den_a = den_am
@@ -1469,7 +1469,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                             den_i = den_inm
                         } else {
                             let pl_i: f32 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, ilid)
-                            let lpdf_i: f32 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1)
+                            let lpdf_i: f32 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1, rec.zero_vec2f())
                             let vpli: rec.F32x4 = splat4(pl_i * lpdf_i)
                             let den_im: f32 = spectrum.spec_avg(vec.fadd_f32x4(ru_post, vec.fmul_f32x4(rl_post, vpli)))
                             den_i = den_im

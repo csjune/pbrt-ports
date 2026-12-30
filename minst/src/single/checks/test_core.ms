@@ -2516,8 +2516,8 @@ fn check_projected(light: usize, mesh: usize, ns: rec.Vec3f, x: f32, z: f32, fwd
     c_check(xok)
     c_check(zok)
     c_check(normal)
-    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, ns, pt, n, wi)
-    let wrong: f32 = lights.path_area_pdf(light, mesh, 1, p, ns, pt, n, wi)
+    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, ns, pt, n, wi, rec.zero_vec2f())
+    let wrong: f32 = lights.path_area_pdf(light, mesh, 1, p, ns, pt, n, wi, rec.zero_vec2f())
     c_check(wrong == 0.0 as f32)
     check_abs_error(px, x, 3e-5 as f32)
     check_abs_error(pz, z, 3e-5 as f32)
@@ -2532,7 +2532,7 @@ fn check_triangle_fallback(light: usize, mesh: usize, p: rec.Vec3f) {
     let s: rec.LightLiSample = lights.path_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25 as f32, y: 0.75 as f32 }, 0.125 as f32, rec.F32x4 { x: 460.0 as f32, y: 510.0 as f32, z: 550.0 as f32, w: 610.0 as f32 })
     let ref: rec.LightLiSample = lights.light_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25 as f32, y: 0.75 as f32 }, 0.125 as f32, rec.F32x4 { x: 460.0 as f32, y: 510.0 as f32, z: 550.0 as f32, w: 610.0 as f32 }, 1)
     let pdf: f32 = s.pdf
-    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, n, s.point, n, s.wi)
+    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, n, s.point, n, s.wi, rec.zero_vec2f())
     let positive: bool = pdf > 0.0 as f32
     let finite: bool = pdf < mem.f32_from_bits(0x7f800000)
     let same: bool = pdf == ref.pdf
@@ -2797,7 +2797,7 @@ fn check_patch(light: usize, height: f32, ns: rec.Vec3f, x: f32, z: f32, forward
     let b: rec.LightLiSample = lights.bdpt_sample_li(light, 0, p, ns, rec.Vec2f { x: 0.1875 as f32, y: 0.75 as f32 }, 0.625 as f32, rec.F32x4 { x: 460.0 as f32, y: 510.0 as f32, z: 550.0 as f32, w: 610.0 as f32 }, nl, err_value)
     let pt: rec.Vec3f = s.point
     let bn: rec.Vec3f = codec.read_vec3f(nl)
-    let rev: f32 = lights.path_area_pdf(light, 0, 0, p, ns, pt, bn, s.wi)
+    let rev: f32 = lights.path_area_pdf(light, 0, 0, p, ns, pt, bn, s.wi, rec.zero_vec2f())
     check_abs_error(bn.y, -1.0 as f32, 1e-6 as f32)
     check_abs_error(pt.x, x, 3e-5 as f32)
     check_abs_error(pt.z, z, 3e-5 as f32)

@@ -1936,32 +1936,11 @@ pub fn shape_sample_emitter_pdf(shape: usize, u: rec.Vec2f, out_p: usize, out_n:
     return 0
 }
 
-// v4 reports object Area() on quadrics, including scaled ones (discouraged
-// by v4). A warped bilinear patch has a position-dependent area density.
-pub fn shape_emitter_measure(shape: usize, p: rec.Vec3f, n: rec.Vec3f, area: f32) -> f32 {
-    let kind: i32 = mem.load_i32(shape)
-    if kind != 3 {
-        return area
+// Quadrics use the object-space area. Patch density is local to the hit.
+pub fn shape_emitter_pdf(shape: usize, st: rec.Vec2f, area: f32) -> f32 {
+    if mem.load_i32(shape) != 3 {
+        return 1.0 as f32 / area
     }
-    let data_value: usize = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
-    let p00: rec.Vec3f = codec.read_vec3f(data_value)
-    let p01: rec.Vec3f = codec.read_vec3f(data_value + layout.VEC3F_SIZE)
-    let p10: rec.Vec3f = codec.read_vec3f(data_value + 2 as usize * layout.VEC3F_SIZE)
-    let p11: rec.Vec3f = codec.read_vec3f(data_value + 3 as usize * layout.VEC3F_SIZE)
-    let B: rec.Vec3f = linalg_shims.vec3_sub(p10, p00)
-    let C: rec.Vec3f = linalg_shims.vec3_sub(p01, p00)
-    let E: rec.Vec3f = linalg_shims.vec3_sub(p11, p01)
-    let D: rec.Vec3f = linalg_shims.vec3_sub(E, B)
-    let P: rec.Vec3f = linalg_shims.vec3_sub(p, p00)
-    let A: rec.Vec3f = linalg_shims.vec3_cross(B, C)
-    let U: rec.Vec3f = linalg_shims.vec3_cross(B, D)
-    let H: rec.Vec3f = linalg_shims.vec3_cross(P, D)
-    let K: rec.Vec3f = linalg_shims.vec3_cross(P, C)
-    let delta: rec.Vec3f = linalg_shims.vec3_sub(A, H)
-    let base: f32 = linalg_shims.vec3_len_sq(delta)
-    let uk: f32 = linalg_shims.vec3_dot(U, K)
-    let j2: f32 = ffi.fmuladd_f32(4.0 as f32, uk, base)
-    let j: f32 = ffi.lml_safe_sqrtf(j2)
-    let measure: f32 = spherical_rectangle.patch_area_measure(data_value, P, n, B, C, D, j)
-    return measure
+    let data_value = mem.load_usize(shape + layout.PBRT_SHAPE_EXTRA)
+    return spherical_rectangle.patch_area_pdf(data_value, st)
 }

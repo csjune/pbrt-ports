@@ -469,7 +469,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                             } else {
                                 let pl_a: f64 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, al_id)
                                 let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
-                                let lpdf_a: f64 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd)
+                                let lpdf_a: f64 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, rd, si_uv)
                                 let w_a: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_a * lpdf_a)
                                 wa_f = w_a
                             }
@@ -641,7 +641,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                                         wi_f = 1.0
                                     } else {
                                         let pl_i: f64 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n, ilid)
-                                        let lpdf_i: f64 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1)
+                                        let lpdf_i: f64 = lights.light_pdf_li(ilt, local_prev_p, local_prev_p, local_prev_n, rd, 1, rec.zero_vec2f())
                                         let w_i: f64 = sampling.power_heuristic(1, local_prev_pdf, 1, pl_i * lpdf_i)
                                         wi_f = w_i
                                     }

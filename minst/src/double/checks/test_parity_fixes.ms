@@ -65,8 +65,8 @@ fn test_fix1_and_fix4() {
     let dir_up: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
     let s_u0: rec.LightLiSample = lights.light_sample_li(ul, 0, rec.zero_vec3f(), dir_up, u2, 0.5, lams, 0)
     let s_u1: rec.LightLiSample = lights.light_sample_li(ul, 0, rec.zero_vec3f(), dir_up, u2, 0.5, lams, 1)
-    let updf0: f64 = lights.light_pdf_li(ul, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, dir_up, 0)
-    let updf1: f64 = lights.light_pdf_li(ul, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, dir_up, 1)
+    let updf0: f64 = lights.light_pdf_li(ul, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, dir_up, 0, rec.zero_vec2f())
+    let updf1: f64 = lights.light_pdf_li(ul, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, dir_up, 1, rec.zero_vec2f())
     let f1_a: bool = s_u0.valid == 1
     let f1_b: bool = s_u1.valid == 0
     let f1_c: bool = updf0 > 0.0
@@ -92,13 +92,13 @@ fn test_fix1_and_fix4() {
     light_setup.light_preprocess(il, 0, wb)
     let s_i1: rec.LightLiSample = lights.light_sample_li(il, 0, rec.zero_vec3f(), dir_up, u2, 0.5, lams, 1)
     let wi_br: rec.Vec3f = s_i1.wi
-    let pdf_br0: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_br, 0)
-    let pdf_br1: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_br, 1)
+    let pdf_br0: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_br, 0, rec.zero_vec2f())
+    let pdf_br1: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_br, 1, rec.zero_vec2f())
     let uv_dim0: rec.Vec2f = rec.Vec2f { x: 0.75, y: 0.0 }
     let uv_dim: rec.Vec2f = vec.with_vec2f_1(uv_dim0, 0.75)
     let wi_dim: rec.Vec3f = env_map.equal_area_square_to_sphere(uv_dim)
-    let pdf_dm0: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_dim, 0)
-    let pdf_dm1: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_dim, 1)
+    let pdf_dm0: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_dim, 0, rec.zero_vec2f())
+    let pdf_dm1: f64 = lights.light_pdf_li(il, rec.zero_vec3f(), rec.zero_vec3f(), dir_up, wi_dim, 1, rec.zero_vec2f())
     let f1_e: bool = s_i1.valid == 1
     let f1_f: bool = s_i1.pdf > 0.0
     let f1_g: bool = pdf_br1 > pdf_br0
@@ -1330,7 +1330,7 @@ fn test_fp_env() {
         let lam: rec.F64x4 = sw.lambda
         let s: rec.LightLiSample = lights.light_sample_li(lt, 0, rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.125, y: 0.25 }, 0.5, lam, 0)
         let pdf: f64 = s.pdf
-        let query: f64 = lights.light_pdf_li(lt, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), s.wi, 0)
+        let query: f64 = lights.light_pdf_li(lt, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), s.wi, 0, rec.zero_vec2f())
         let match_value: bool = pdf == query
         let density: bool = approx_f(pdf, 0.053051646798849106, 1.0000000116860974e-7)
         let rgb: rec.Vec3f = linalg_shims.vec3_make(1.000244140625, 1.000244140625, 1.000244140625)
@@ -1383,13 +1383,13 @@ fn check_fp_area(lights_2: usize, idx: i64, area_pdf: f64, uv: rec.Vec2f) -> boo
     let p: rec.Vec3f = s.point
     let n: rec.Vec3f = s.normal
     let pos: f64 = s.position_pdf
-    bdpt.light_pdf_le(lt, p, n, s.direction, 1, pp, pd)
+    bdpt.light_pdf_le(lt, p, n, s.direction, 1, pp, pd, s.uv)
     let qp: f64 = mem.load_f64(pp)
     let qd: f64 = mem.load_f64(pd)
     let ref: rec.Vec3f = linalg_shims.vec3_add(p, n)
     let li: rec.LightLiSample = lights.light_sample_li(lt, 0, ref, n, uv, 0.5, lam, 0)
     let pdf: f64 = li.pdf
-    let pdf2: f64 = lights.light_pdf_li(lt, ref, p, n, li.wi, 0)
+    let pdf2: f64 = lights.light_pdf_li(lt, ref, p, n, li.wi, 0, s.uv)
     let a: bool = approx_f(pos, area_pdf, 1.9999999949504854e-6)
     let b: bool = approx_f(s.direction_pdf, qd, 1.9999999949504854e-6)
     let c: bool = approx_f(pdf, if idx == 2 { 1.1879487037658691 } else { area_pdf }, 7.999999979801942e-6)

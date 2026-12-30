@@ -833,7 +833,7 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
     return 0
 }
 
-pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_n: i32, out_pdf_pos: usize, out_pdf_dir: usize) {
+pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_n: i32, out_pdf_pos: usize, out_pdf_dir: usize, hit_uv: rec.Vec2f) {
     var visit_p_sky: bool = false
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
     let f5: usize = light + layout.PBRT_LIGHT_DIRECTION
@@ -873,11 +873,10 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
             return
         }
         3 => {
-            let tot_a: f32 = lights.area_measure(light, p, n)
+            let pp_a = lights.area_pdf(light, hit_uv)
             let ts_raw: i32 = mem.load_i32(f9)
             let ts_a: i32 = ts_raw & 1
-            if tot_a > 0.0 as f32 {
-                let pp_a: f32 = 1.0 as f32 / tot_a
+            if pp_a > 0.0 as f32 {
                 let dn_a: f32 = linalg_shims.dot_normal(d, n)
                 let adn_a: f32 = ffi.fabs_f32(dn_a)
                 let is_ts: bool = ts_a != 0
@@ -1314,7 +1313,7 @@ fn vertex_pdf_light(sc: usize, cur: usize, next: usize) -> f32 {
         }
         let ng: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
         let os: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_ON_SURFACE)
-        light_pdf_le(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, cp, ng, w, os, pp, pd)
+        light_pdf_le(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, cp, ng, w, os, pp, pd, codec.read_vec2f(cur + layout.BDPT_VERTEX_UV))
         let pdir: f32 = mem.load_f32(pd)
         let pdf_fin: f32 = pdir * inv_d2
         pdf0 = pdf_fin
@@ -1355,7 +1354,7 @@ fn vertex_pdf_light_origin(sc: usize, power_ls: usize, cur: usize, next: usize) 
     }
     let ng: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
     let os: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_ON_SURFACE)
-    light_pdf_le(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, cp, ng, w, os, pp, pd)
+    light_pdf_le(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, cp, ng, w, os, pp, pd, codec.read_vec2f(cur + layout.BDPT_VERTEX_UV))
     let ppos: f32 = mem.load_f32(pp)
     let pmf: f32 = lights.light_sampler_pmf(power_ls, rec.zero_vec3f(), rec.zero_vec3f(), lid)
     return ppos * pmf

@@ -2558,8 +2558,8 @@ fn check_projected(light: usize, mesh: usize, ns: rec.Vec3f, x: f64, z: f64, fwd
     c_check(xok)
     c_check(zok)
     c_check(normal)
-    let query: f64 = lights.path_area_pdf(light, mesh, 0, p, ns, pt, n, wi)
-    let wrong: f64 = lights.path_area_pdf(light, mesh, 1, p, ns, pt, n, wi)
+    let query: f64 = lights.path_area_pdf(light, mesh, 0, p, ns, pt, n, wi, rec.zero_vec2f())
+    let wrong: f64 = lights.path_area_pdf(light, mesh, 1, p, ns, pt, n, wi, rec.zero_vec2f())
     c_check(wrong == 0.0)
     check_abs_error(px, x, 2.9999999242136255e-5)
     check_abs_error(pz, z, 2.9999999242136255e-5)
@@ -2574,7 +2574,7 @@ fn check_triangle_fallback(light: usize, mesh: usize, p: rec.Vec3f) {
     let s: rec.LightLiSample = lights.path_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25, y: 0.75 }, 0.125, rec.F64x4 { x: 460.0, y: 510.0, z: 550.0, w: 610.0 })
     let ref: rec.LightLiSample = lights.light_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25, y: 0.75 }, 0.125, rec.F64x4 { x: 460.0, y: 510.0, z: 550.0, w: 610.0 }, 1)
     let pdf: f64 = s.pdf
-    let query: f64 = lights.path_area_pdf(light, mesh, 0, p, n, s.point, n, s.wi)
+    let query: f64 = lights.path_area_pdf(light, mesh, 0, p, n, s.point, n, s.wi, rec.zero_vec2f())
     let positive: bool = pdf > 0.0
     let finite: bool = pdf < mem.f64_from_bits(0x7ff0000000000000)
     let same: bool = core_near(pdf, ref.pdf, 1e-5)
@@ -2841,7 +2841,7 @@ fn check_patch(light: usize, height: f64, ns: rec.Vec3f, x: f64, z: f64, forward
     let b: rec.LightLiSample = lights.bdpt_sample_li(light, 0, p, ns, rec.Vec2f { x: 0.1875, y: 0.75 }, 0.625, rec.F64x4 { x: 460.0, y: 510.0, z: 550.0, w: 610.0 }, nl, err_value)
     let pt: rec.Vec3f = s.point
     let bn: rec.Vec3f = codec.read_vec3f(nl)
-    let rev: f64 = lights.path_area_pdf(light, 0, 0, p, ns, pt, bn, s.wi)
+    let rev: f64 = lights.path_area_pdf(light, 0, 0, p, ns, pt, bn, s.wi, rec.zero_vec2f())
     check_abs_error(bn.y, -1.0, 9.999999974752427e-7)
     check_abs_error(pt.x, x, 2.9999999242136255e-5)
     check_abs_error(pt.z, z, 2.9999999242136255e-5)

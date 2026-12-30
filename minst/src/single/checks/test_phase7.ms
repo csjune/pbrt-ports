@@ -398,7 +398,7 @@ fn test_p7_unit() {
     let avg_le: f32 = spectrum.spec_avg(le_L)
     p7_chk(avg_le > 0.0 as f32)
     let le_pd: f32 = mem.load_f32(les + layout.LIGHT_LE_SAMPLE_DIRECTION_PDF)
-    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir, rec.zero_vec2f())
     let pd_l: f32 = mem.load_f32(pdf_dir)
     let adpl: f32 = ffi.fabs_f32(le_pd - pd_l)
     p7_chk(adpl < 1e-5 as f32)
@@ -410,12 +410,12 @@ fn test_p7_unit() {
     mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 4)
     p7_chk(bdpt.light_sample_le(lt, 0, u, u, 0.5, swl.lambda, les) != 0)
     p7_chk(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == disk_density)
-    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir, rec.zero_vec2f())
     p7_chk(mem.load_f32(pdf_pos) == disk_density)
     mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 2)
     p7_chk(bdpt.light_sample_le(lt, 0, u, u, 0.5, swl.lambda, les) != 0)
     p7_chk(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == disk_density)
-    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir, rec.zero_vec2f())
     p7_chk(mem.load_f32(pdf_pos) == 1.0 as f32 / (pi * r_small * r_small))
     check_light_radius(lt, -80)
     check_light_radius(lt, 80)
@@ -813,7 +813,7 @@ fn check_emitter(text: usize, exponent: i32) {
             let center = rec.Vec2f { x: 0.5, y: 0.5 }
             let li = lights.path_sample_li(lt, meshes, receiver, rec.zero_vec3f(), center, 0.5, swl.lambda)
             p7_chk(li.pdf == reference)
-            let area_pdf = lights.path_area_pdf(lt, meshes, 0, receiver, rec.zero_vec3f(), position, normal, normal)
+            let area_pdf = lights.path_area_pdf(lt, meshes, 0, receiver, rec.zero_vec3f(), position, normal, normal, rec.zero_vec2f())
             p7_chk(area_pdf == reference)
         }
         let p = rec.Vec2f { x: 1.5, y: 0.5 }

@@ -315,8 +315,8 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     } else {
                         is_prep = false
                     }
-                    if do_nee {
-                        let nee_prep: usize = if is_prep { prep_bsdf } else { 0 }
+                    let nee_prep: usize = if is_prep { prep_bsdf } else { 0 }
+                    if bxdf.bsdf_should_sample_direct(do_nee, nee_prep) {
                         let ctx_p: rec.Vec3f = bxdf.direct_light_origin(si, nee_prep, mk_chk)
                         let u_ls: f32 = film_camera.sampler_get_1d(samp)
                         let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)

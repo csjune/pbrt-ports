@@ -2229,6 +2229,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     let sd2: rec.BSDFSample = vec.with_bsdfsample_2(sd1, pdf_d)
                     let sd3: rec.BSDFSample = vec.with_bsdfsample_3(sd2, 1)
                     let sd4: rec.BSDFSample = vec.with_bsdfsample_4(sd3, 1.0 as f32)
+                    if spectrum.spec_is_black(f_d) != 0 { return rec.zero_bsdfsample() }
                     bs = sd4
                 }
             }
@@ -3452,6 +3453,7 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
             let sd2: rec.BSDFSample = vec.with_bsdfsample_2(sd1, pdf_d)
             let sd3: rec.BSDFSample = vec.with_bsdfsample_3(sd2, 1)
             let sd4: rec.BSDFSample = vec.with_bsdfsample_4(sd3, 1.0 as f32)
+            if spectrum.spec_is_black(f_d) != 0 { return rec.zero_bsdfsample() }
             return sd4
         }
         3 => {
@@ -3547,11 +3549,7 @@ pub fn bsdf_refl_trans(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, 
         if bsdf_prepare(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, uvd, wo, lams, 0, prep) == 0 {
             return 0
         }
-        let r = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
-        let reflection = (spectrum.spec_is_black(r) == 0) as i32
-        if kind == 0 { return reflection }
-        let t = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
-        return reflection | (if spectrum.spec_is_black(t) == 0 { 2 } else { 0 })
+        return prepared_diffuse_sides(prep, kind)
     }
     match kind {
         2 => {
@@ -3565,4 +3563,24 @@ pub fn bsdf_refl_trans(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, 
             return 1
         }
     }
+}
+
+fn prepared_diffuse_sides(prep: usize, kind: i32) -> i32 {
+    let r = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+    let reflection = (spectrum.spec_is_black(r) == 0) as i32
+    if kind == 0 { return reflection }
+    let t = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+    return reflection | (if spectrum.spec_is_black(t) == 0 { 2 } else { 0 })
+}
+
+// Path and VolPath first exclude delta lobes. A diffuse material can also
+// have no scattering lobes at the sampled wavelengths. In that case v4
+// skips SampleLd, then draws only the continuation BSDF dimensions.
+pub fn bsdf_should_sample_direct(eligible: bool, prep: usize) -> bool {
+    if !eligible || prep == 0 { return eligible }
+    let kind = mem.load_i32(prep + layout.PBRT_PREPARED_BSDF_KIND)
+    if kind == 0 || kind == 3 {
+        return prepared_diffuse_sides(prep, kind) != 0
+    }
+    return true
 }

@@ -1257,7 +1257,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                         is_prep = false
                     }
                     let prep_arg: usize = if is_prep { prep_bsdf } else { 0 }
-                    if run_nee {
+                    if bxdf.bsdf_should_sample_direct(run_nee, prep_arg) {
                         let Ld_s: rec.F32x4 = volpath_sample_ld_ex(sc, si, uv_diffs, rec.zero_vec3f(), rec.zero_vec3f(), -1, 0.0 as f32, lams, samp, beta_post, ru_post, has_iface, is_sss as i32, do_reg, tile_acc_d, tile_acc_t, tile_acc_med, prep_arg, ray0.time)
                         let L_nee: rec.F32x4 = vec.fadd_f32x4(L_after_al, Ld_s)
                         L_after_nee = L_nee

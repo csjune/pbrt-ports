@@ -921,6 +921,67 @@ entry:
   ret void
 }
 
+@n_diffuse_flags = private unnamed_addr constant [28 x i8] c"core/diffuse_sampling_flags\00"
+
+declare i1 @pbrt_bsdf_should_sample_direct(i1, ptr)
+
+define internal void @test_diffuse_sampling_flags() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 16
+  %prep = alloca %struct.PbrtPreparedBSDF, align 16
+  call void @c_begin(ptr @n_diffuse_flags)
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %dp = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %mat, <4 x float> zeroinitializer)
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> zeroinitializer, i32 0, ptr %prep)
+  %ok = icmp ne i32 %ready, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %check, label %end
+check:
+  %raw = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mat, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, float 0.5, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> zeroinitializer, i32 0, i32 0)
+  %cached = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep, %struct.Vec3f %n, %struct.Vec3f %dp, float 0.5, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> zeroinitializer, i32 0)
+  %rf = extractvalue %struct.BSDFSample %raw, 3
+  %cf = extractvalue %struct.BSDFSample %cached, 3
+  %flags = or i32 %rf, %cf
+  %none = icmp eq i32 %flags, 0
+  call void @c_check(i1 %none)
+  %rp = extractvalue %struct.BSDFSample %raw, 2
+  %cp = extractvalue %struct.BSDFSample %cached, 2
+  %rzero = fcmp oeq float %rp, 0.0
+  %czero = fcmp oeq float %cp, 0.0
+  call void @c_check(i1 %rzero)
+  call void @c_check(i1 %czero)
+  ; Both spectra empty suppress the direct-light dimensions. Either
+  ; spectrum alone can be sufficient, even with one nonzero wavelength.
+  %direct = call i1 @pbrt_bsdf_should_sample_direct(i1 true, ptr %prep)
+  %skip = xor i1 %direct, true
+  call void @c_check(i1 %skip)
+  %r = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %t = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
+  %dim = insertelement <4 x float> zeroinitializer, float 0.25, i32 3
+  store <4 x float> %dim, ptr %r, align 16
+  %refl = call i1 @pbrt_bsdf_should_sample_direct(i1 true, ptr %prep)
+  call void @c_check(i1 %refl)
+  %disabled = call i1 @pbrt_bsdf_should_sample_direct(i1 false, ptr %prep)
+  %no_lights = xor i1 %disabled, true
+  call void @c_check(i1 %no_lights)
+  store i32 3, ptr %prep, align 4
+  store <4 x float> zeroinitializer, ptr %r, align 16
+  store <4 x float> zeroinitializer, ptr %t, align 16
+  %dark = call i1 @pbrt_bsdf_should_sample_direct(i1 true, ptr %prep)
+  %empty = xor i1 %dark, true
+  call void @c_check(i1 %empty)
+  store <4 x float> %dim, ptr %t, align 16
+  %trans = call i1 @pbrt_bsdf_should_sample_direct(i1 true, ptr %prep)
+  call void @c_check(i1 %trans)
+  %unprepared = call i1 @pbrt_bsdf_should_sample_direct(i1 true, ptr null)
+  call void @c_check(i1 %unprepared)
+  br label %end
+end:
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_bsdf_all6() nounwind {
 entry:
   %mats = alloca [6 x %struct.PbrtMaterial], align 16
@@ -7864,6 +7925,7 @@ entry:
   call void @test_instance_hit_bounds(i1 false, float 2.0)
   call void @test_bvh_workers()
   call void @test_compact_meshes()
+  call void @test_diffuse_sampling_flags()
   call void @test_bsdf_all6()
   call void @test_samplers()
   call void @test_film_filter()

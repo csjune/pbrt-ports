@@ -408,6 +408,42 @@ fn check_sppm_policy(mats: usize, n: rec.Vec3f, wo: rec.Vec3f, lams: rec.F32x4) 
     c_end()
 }
 
+fn test_diffuse_sampling_flags() {
+    c_begin(mem.literal("core/diffuse_sampling_flags"))
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 16)
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
+    let n = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let dp = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let u = rec.Vec2f { x: 0.5, y: 0.5 }
+    let black = rec.zero_f32x4()
+    bxdf.diffuse_spectrum(mat, black)
+    let ready = bxdf.bsdf_prepare(mat, 0, 0, rec.zero_vec3f(), 0, n, dp, rec.zero_vec2f(), rec.zero_texture_diffs(), n, black, 0, prep)
+    c_check(ready != 0)
+    if ready != 0 {
+        let raw = bxdf.bsdf_sample_diff_reg(mat, 0, 0, rec.zero_vec3f(), 0, n, dp, rec.zero_vec2f(), rec.zero_texture_diffs(), n, 0.5, u, black, 0, 0)
+        let cached = bxdf.bsdf_prepared_sample(prep, n, dp, 0.5, u, black, 0)
+        c_check(raw.flags == 0 && cached.flags == 0)
+        c_check(raw.pdf == 0.0 && cached.pdf == 0.0)
+        // Both spectra empty suppress the direct-light dimensions. Either
+        // spectrum alone can be sufficient, even with one nonzero wavelength.
+        c_check(!bxdf.bsdf_should_sample_direct(true, prep))
+        let r = prep + layout.PBRT_PREPARED_BSDF_SPEC0
+        let t = prep + layout.PBRT_PREPARED_BSDF_SPEC1
+        let dim = rec.F32x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.25 }
+        codec.write_f32x4(r, dim)
+        c_check(bxdf.bsdf_should_sample_direct(true, prep))
+        c_check(!bxdf.bsdf_should_sample_direct(false, prep))
+        mem.store_i32(prep + layout.PBRT_PREPARED_BSDF_KIND, 3)
+        codec.write_f32x4(r, black)
+        codec.write_f32x4(t, black)
+        c_check(!bxdf.bsdf_should_sample_direct(true, prep))
+        codec.write_f32x4(t, dim)
+        c_check(bxdf.bsdf_should_sample_direct(true, prep))
+        c_check(bxdf.bsdf_should_sample_direct(true, 0))
+    }
+    c_end()
+}
+
 fn test_bsdf_all6() {
     let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 6) as i64)
     c_begin(mem.literal("core/bsdf_6_materials"))
@@ -4906,6 +4942,7 @@ pub fn test_core_all() {
     test_instance_hit_bounds(false, 2.0)
     test_bvh_workers()
     test_compact_meshes()
+    test_diffuse_sampling_flags()
     test_bsdf_all6()
     test_samplers()
     test_film_filter()

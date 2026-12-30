@@ -5293,7 +5293,9 @@ s_diff:
   %sd2 = insertvalue %struct.BSDFSample %sd1, float %pdf_d, 2
   %sd3 = insertvalue %struct.BSDFSample %sd2, i32 1, 3
   %sd4 = insertvalue %struct.BSDFSample %sd3, float 1.0, 4
-  br label %to_world
+  %black_d = call i32 @pbrt_spec_is_black(<4 x float> %f_d)
+  %scatter_d = icmp eq i32 %black_d, 0
+  br i1 %scatter_d, label %to_world, label %s_empty
 
 s_cond:
   %sc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
@@ -6341,7 +6343,10 @@ ps_diff:
   %sd2 = insertvalue %struct.BSDFSample %sd1, float %pdf_d, 2
   %sd3 = insertvalue %struct.BSDFSample %sd2, i32 1, 3
   %sd4 = insertvalue %struct.BSDFSample %sd3, float 1.0, 4
-  ret %struct.BSDFSample %sd4
+  %black_d = call i32 @pbrt_spec_is_black(<4 x float> %f_d)
+  %scatter_d = icmp eq i32 %black_d, 0
+  %sample_d = select i1 %scatter_d, %struct.BSDFSample %sd4, %struct.BSDFSample zeroinitializer
+  ret %struct.BSDFSample %sample_d
 
 ps_dtrans:
   %dt_wo_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 5
@@ -6511,6 +6516,12 @@ diffuse:
 unset:
   ret i32 0
 prepared:
+  %sides = call i32 @prepared_diffuse_sides(ptr %prep, i32 %kind)
+  ret i32 %sides
+}
+
+define internal i32 @prepared_diffuse_sides(ptr %prep, i32 %kind) nounwind alwaysinline {
+entry:
   %rp = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
   %r = load <4 x float>, ptr %rp, align 16
   %black_r = call i32 @pbrt_spec_is_black(<4 x float> %r)
@@ -6528,4 +6539,26 @@ transmission:
   %tf = select i1 %has_t, i32 2, i32 0
   %rt = or i32 %rf, %tf
   ret i32 %rt
+}
+
+; Path and VolPath first exclude delta lobes. A diffuse material can also
+; have no scattering lobes at the sampled wavelengths. In that case v4
+; skips SampleLd, then draws only the continuation BSDF dimensions.
+define dso_local i1 @pbrt_bsdf_should_sample_direct(i1 %eligible, ptr %prep) nounwind {
+entry:
+  %prepared = icmp ne ptr %prep, null
+  %inspect = and i1 %eligible, %prepared
+  br i1 %inspect, label %check, label %unchanged
+check:
+  %kind = load i32, ptr %prep, align 4
+  switch i32 %kind, label %unchanged [
+    i32 0, label %diffuse
+    i32 3, label %diffuse
+  ]
+diffuse:
+  %sides = call i32 @prepared_diffuse_sides(ptr %prep, i32 %kind)
+  %scatter = icmp ne i32 %sides, 0
+  ret i1 %scatter
+unchanged:
+  ret i1 %eligible
 }

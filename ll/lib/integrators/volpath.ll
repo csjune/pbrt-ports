@@ -204,6 +204,7 @@ declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, 
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
+declare i1 @pbrt_bsdf_should_sample_direct(i1, ptr)
 declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
 declare <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
 declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -2107,7 +2108,8 @@ do_prep_bsdf:
 after_prep_bsdf:
   %is_prep = phi i1 [ false, %after_delta_chk ], [ %prep_ok, %do_prep_bsdf ]
   %prep_arg = select i1 %is_prep, ptr %prep_bsdf, ptr null
-  br i1 %run_nee, label %call_nee, label %after_nee
+  %sample_direct = call i1 @pbrt_bsdf_should_sample_direct(i1 %run_nee, ptr %prep_arg)
+  br i1 %sample_direct, label %call_nee, label %after_nee
 call_nee:
   %nee_mode = zext i1 %is_sss to i32
   %Ld_s = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %si, %struct.TextureDiffs %uv_diffs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 -1, float 0.0, <4 x float> %lams, ptr %samp, <4 x float> %beta_post, <4 x float> %ru_post, i32 %has_iface, i32 %nee_mode, i32 %do_reg, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %prep_arg, float %diff_time)

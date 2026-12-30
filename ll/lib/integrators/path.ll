@@ -128,6 +128,7 @@ declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare void @pbrt_bsdf_prepared_set_wo(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: readwrite)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
+declare i1 @pbrt_bsdf_should_sample_direct(i1, ptr)
 declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
 declare <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
 declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -652,10 +653,11 @@ do_prep_bsdf:
   br label %after_prep_bsdf
 after_prep_bsdf:
   %is_prep = phi i1 [ false, %after_delta_chk ], [ %prep_ok, %do_prep_bsdf ]
-  br i1 %do_nee, label %nee_sample, label %after_nee
+  %nee_prep = select i1 %is_prep, ptr %prep_bsdf, ptr null
+  %sample_direct = call i1 @pbrt_bsdf_should_sample_direct(i1 %do_nee, ptr %nee_prep)
+  br i1 %sample_direct, label %nee_sample, label %after_nee
 
 nee_sample:
-  %nee_prep = select i1 %is_prep, ptr %prep_bsdf, ptr null
   %ctx_p = call %struct.Vec3f @pbrt_direct_light_origin(ptr %si, ptr %nee_prep, i32 %active_mk_chk)
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)

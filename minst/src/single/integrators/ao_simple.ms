@@ -45,7 +45,7 @@ fn splat4(v: f32) -> rec.F32x4 {
     return b
 }
 
-fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> rec.F32x4 {
+fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il: usize, scale: f32) -> rec.F32x4 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let lams: rec.F32x4 = swl.lambda
     let ro0: rec.Vec3f = ray0.origin
@@ -123,14 +123,16 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> 
     if !(cos_t > 0.0 as f32) {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
-    let cs: usize = spectrum.colorspace_srgb()
-    let il: usize = mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT)
-    let vil: rec.F32x4 = spectrum.densely_sampled_eval4(il, lams)
-    let vw: rec.F32x4 = splat4((cos_t / (3.1415927 as f32 * pdf)) * 0.00935831 as f32)
-    return vec.fmul_f32x4(vil, vw)
+    let illuminant = spectrum.densely_sampled_eval4(il, lams)
+    let scaled = vec.fmul_f32x4(splat4(scale), illuminant)
+    let weighted = vec.fmul_f32x4(scaled, splat4(cos_t))
+    return vec.fdiv_f32x4(weighted, splat4(3.1415927 as f32 * pdf))
 }
 
-fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, sc: usize) {
+fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
+    let sc = mem.load_usize(ctx)
+    let il = mem.load_usize(ctx + 8)
+    let scale = mem.load_f32(ctx + 16)
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     let w_cam_a: usize = mem.stack(4, 4)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
@@ -192,7 +194,7 @@ fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, sc: usize) {
                 let w_cam: f32 = mem.load_f32(w_cam_a)
                 var L: rec.F32x4 = rec.zero_f32x4()
                 if w_cam > 0.0 as f32 {
-                    let L0: rec.F32x4 = ao_li(sc, ray, swl, samp)
+                    let L0: rec.F32x4 = ao_li(sc, ray, swl, samp, il, scale)
                     let vw_cam: rec.F32x4 = splat4(w_cam)
                     let L_scaled: rec.F32x4 = vec.fmul_f32x4(L0, vw_cam)
                     L = L_scaled
@@ -228,8 +230,15 @@ pub fn render_ao_film(sc: usize) -> f32 {
     let y0: i32 = mem.load_i32(film + layout.PBRT_FILM_Y0)
     let x1: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
+    // Compute the normalization of the output color space once per render.
+    let cs = spectrum.rgb_source_space(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE)
+    let scale = 1.0 as f32 / spectrum.colorspace_illuminant_photometric(cs)
+    let ctx = mem.stack(24, 8)
+    mem.store_usize(ctx, sc)
+    mem.store_usize(ctx + 8, mem.load_usize(cs + layout.RGB_COLOR_SPACE_ILLUMINANT))
+    mem.store_f32(ctx + 16, scale)
     let t0: i64 = ffi.lml_time_monotonic_ns()
-    ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(ao_tile_worker), sc)
+    ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(ao_tile_worker), ctx)
     let t1: i64 = ffi.lml_time_monotonic_ns()
     let sec: f32 = ((t1 - t0) as f64 / 1000000000.0) as f32
     image.exr_set_default_render_time_sec(sec)

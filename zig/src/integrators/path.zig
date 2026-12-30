@@ -2001,7 +2001,7 @@ fn aoLi(
         }
 
         // True geometric normal (not shading normal), matching pbrt-v4 AOIntegrator
-        const n = si.n.norm().faceForward(rd.ray.d.neg());
+        const n = si.n.faceForward(rd.ray.d.neg());
         const u = sampler.get2D();
         var wi_local: Vec3 = undefined;
         var pdf: Float = undefined;
@@ -2023,7 +2023,9 @@ fn aoLi(
             const cos_w = Vec3.dot(wi, n);
             if (cos_w <= 0.0) return spec.specZero();
             const ill = spec.illuminantSample(rctx.ao_space, swl);
-            return ill * spec.specSplat(rctx.ao_illum_scale * cos_w / (types.pi * pdf));
+            // Keep v4's rounding at each spectral product and the final division.
+            return (spec.specSplat(rctx.ao_illum_scale) * ill * spec.specSplat(cos_w)) /
+                spec.specSplat(types.pi * pdf);
         }
         return spec.specZero();
     }

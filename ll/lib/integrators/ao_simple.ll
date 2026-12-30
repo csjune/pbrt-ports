@@ -119,6 +119,7 @@ declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWa
 declare i32 @pbrt_spec_is_black(<4 x float>) memory(none)
 declare <4 x float> @pbrt_densely_sampled_eval4(ptr readonly captures(none), <4 x float>) memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(read)
+declare float @pbrt_colorspace_illuminant_photometric(ptr) nounwind memory(read)
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
@@ -209,7 +210,9 @@ entry:
 ;    extra_float > 0 -> maxDist, else +Inf (default)
 ; ============================================================================
 
-define dso_local <4 x float> @pbrt_ao_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
+%struct.AOContext = type { ptr, ptr, float }
+
+define internal <4 x float> @ao_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %il, float %scale) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
@@ -308,25 +311,29 @@ unocc:
   br i1 %pos_c, label %eval_illum, label %ret0
 
 eval_illum:
-  %cs = call ptr @pbrt_colorspace_srgb()
-  %il_p = getelementptr inbounds %struct.RGBColorSpace, ptr %cs, i64 0, i32 6
-  %il = load ptr, ptr %il_p, align 8
   %vil = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)
 
   ; illumScale * illuminant(lambda) * dot(wi, n) / (pi * pdf)
   %pi_pdf = fmul float f0x40490FDB, %pdf
-  %w0 = fdiv float %cos_t, %pi_pdf
-  %w = fmul float %w0, f0x3C195399 ; 1 / CIE_Y_integral (106.856895)
-  %vw = call <4 x float> @splat4(float %w)
-  %res = fmul <4 x float> %vil, %vw
+  %gain = call <4 x float> @splat4(float %scale)
+  %cosine = call <4 x float> @splat4(float %cos_t)
+  %divisor = call <4 x float> @splat4(float %pi_pdf)
+  %scaled = fmul <4 x float> %gain, %vil
+  %weighted = fmul <4 x float> %scaled, %cosine
+  %res = fdiv <4 x float> %weighted, %divisor
   ret <4 x float> %res
 
 ret0:
   ret <4 x float> zeroinitializer
 }
 
-define internal void @ao_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %sc) nounwind {
+define internal void @ao_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %ctx) nounwind {
 entry:
+  %ilp = getelementptr %struct.AOContext, ptr %ctx, i64 0, i32 1
+  %scalep = getelementptr %struct.AOContext, ptr %ctx, i64 0, i32 2
+  %sc = load ptr, ptr %ctx, align 8
+  %il = load ptr, ptr %ilp, align 8
+  %scale = load float, ptr %scalep, align 4
   %samp = alloca %struct.PbrtSampler, align 8
   %w_cam_a = alloca float, align 4
   %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
@@ -417,7 +424,7 @@ s_step:
   %w_cam_ok = fcmp ogt float %w_cam, 0.0
   br i1 %w_cam_ok, label %s_trace, label %s_eval_done
 s_trace:
-  %L0 = call <4 x float> @pbrt_ao_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp)
+  %L0 = call <4 x float> @ao_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, ptr %il, float %scale)
   %vw_cam = call <4 x float> @splat4(float %w_cam)
   %L_scaled = fmul <4 x float> %L0, %vw_cam
   br label %s_eval_done
@@ -458,8 +465,24 @@ entry:
   %y0 = load i32, ptr %y0p, align 4
   %x1 = load i32, ptr %x1p, align 4
   %y1 = load i32, ptr %y1p, align 4
+  ; Compute the normalization of the output color space once per render.
+  %ctx = alloca %struct.AOContext, align 8
+  %csp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  %output_cs = load ptr, ptr %csp, align 8
+  %default_cs = call ptr @pbrt_colorspace_srgb()
+  %unset = icmp eq ptr %output_cs, null
+  %cs = select i1 %unset, ptr %default_cs, ptr %output_cs
+  %il_p = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 6
+  %il = load ptr, ptr %il_p, align 8
+  %phot = call float @pbrt_colorspace_illuminant_photometric(ptr %cs)
+  %scale = fdiv float 1.0, %phot
+  %ilp = getelementptr %struct.AOContext, ptr %ctx, i64 0, i32 1
+  %scalep = getelementptr %struct.AOContext, ptr %ctx, i64 0, i32 2
+  store ptr %sc, ptr %ctx, align 8
+  store ptr %il, ptr %ilp, align 8
+  store float %scale, ptr %scalep, align 4
   %t0 = call i64 @lml_time_monotonic_ns()
-  call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @ao_tile_worker, ptr %sc)
+  call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @ao_tile_worker, ptr %ctx)
   %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double

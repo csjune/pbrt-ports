@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'nanovdb': 2, 'integrator': 35, 'photon-grid': 12, 'preview': 4,
+                'media': 112, 'nanovdb': 2, 'integrator': 39, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
@@ -187,6 +187,16 @@ class CaseTests(unittest.TestCase):
                 if c.probabilities:
                     self.assertEqual(sum(c.probabilities), 1)
                     self.assertTrue(c.replay)
+
+    def test_ao_uses_the_film_illuminant(self):
+        bank = {c.name: c for c in cases() if c.name.startswith('integrator/ao/')}
+        for cosine in ('true', 'false'):
+            for distance in ('0.25', '8'):
+                name = f'integrator/ao/{cosine}/{distance}'
+                aces = bank[name + '/aces']
+                self.assertEqual(aces.text, 'ColorSpace "aces2065-1"\n' + bank[name].text)
+                self.assertTrue(aces.replay)
+                self.assertIn(aces.seeds[0], bank[name].seeds)
 
     def test_photon_boundaries_and_materials(self):
         bank = [c for c in cases() if c.name.startswith('integrator/sppm/')]

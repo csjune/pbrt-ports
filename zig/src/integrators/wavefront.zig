@@ -29,6 +29,7 @@ const math = @import("../sys/math.zig");
 const thread = @import("../sys/thread.zig");
 const nanovdb = @import("../codec/nanovdb.zig");
 const vm = @import("../core/vecmath.zig");
+const Transform = @import("../core/transform.zig").Transform;
 const spec = @import("../core/spectrum.zig");
 const sampling = @import("../core/sampling.zig");
 const bxdf = @import("../core/bxdf.zig");
@@ -1145,9 +1146,9 @@ fn stageGenCameraRays(
     const empty_ctx = LightSampleContext{};
     const z3 = Vec3.zero();
     const cam = &scene.camera;
-    const need_lens = (cam.kind == .realistic) or
-        ((cam.kind == .perspective or cam.kind == .orthographic) and cam.lens_radius > 0.0);
-    const need_time = (cam.shutter_open != cam.shutter_close);
+    // GenerateCameraRays applies even the identity motion transform.
+    // Its ray error bound advances origins away from the lens.
+    const moving_from_camera = Transform.identity();
 
     var batch_count: i32 = 0;
     var y = y0;
@@ -1169,33 +1170,7 @@ fn stageGenCameraRays(
                 if (ctx.disable_wl_jitter) lu = 0.5;
                 var swl = scene.film.sampleWavelengths(lu);
 
-                var cs = fc.CameraSample{};
-                if (ctx.disable_pixel_jitter) {
-                    cs.p_film = Vec2.init(@as(Float, @floatFromInt(x)) + 0.5, @as(Float, @floatFromInt(y)) + 0.5);
-                    cs.p_lens = Vec2.init(0.5, 0.5);
-                    cs.time = 0.5;
-                    cs.filter_weight = 1.0;
-                } else {
-                    const u_pix = st.sampler.getPixel2D();
-                    const fs = scene.film.filter.sample(u_pix);
-                    cs.p_film = Vec2.init(
-                        @as(Float, @floatFromInt(x)) + 0.5 + fs.p.x,
-                        @as(Float, @floatFromInt(y)) + 0.5 + fs.p.y,
-                    );
-                    cs.filter_weight = fs.weight;
-                    if (need_lens or !ctx.sampler_dim_indexed) {
-                        cs.p_lens = st.sampler.get2D();
-                    } else {
-                        cs.p_lens = Vec2.init(0.5, 0.5);
-                        st.sampler.dimension += 2;
-                    }
-                    if (need_time or !ctx.sampler_dim_indexed) {
-                        cs.time = st.sampler.get1D();
-                    } else {
-                        cs.time = 0.5;
-                        st.sampler.dimension += 1;
-                    }
-                }
+                const cs = fc.getCameraSample(&scene.film.filter, &st.sampler, p_pixel, ctx.disable_pixel_jitter);
 
                 st.pixels.p_pixel[idx] = p_pixel;
                 st.pixels.sample_idx[idx] = s;
@@ -1217,7 +1192,7 @@ fn stageGenCameraRays(
                         rayQPush(
                             cam_q,
                             st.cap,
-                            rd.ray,
+                            moving_from_camera.applyRay(rd.ray),
                             0,
                             @intCast(idx),
                             one,
@@ -1244,7 +1219,7 @@ fn stageGenCameraRays(
                         rayQPush(
                             cam_q,
                             st.cap,
-                            ray,
+                            moving_from_camera.applyRay(ray),
                             0,
                             @intCast(idx),
                             one,
@@ -1930,11 +1905,8 @@ fn stageSampleMedium(
                                 const sh_r_u = r_u * spec.specSplat(phase_pdf);
                                 const sh_r_l = r_u * spec.specSplat(light_pdf);
                                 const Ld = beta * spec.specSplat(ph) * ls.L;
-                                const pt = if (ls.n_light.lenSq() > 0.0)
-                                    vm.offsetRayOrigin(ls.p_light, ls.p_light_err, ls.n_light, p.sub(ls.p_light))
-                                else
-                                    ls.p_light;
-                                const sh_ray = Ray.init(p, pt.sub(p), time, med_id);
+                                // A medium vertex uses the sampled endpoint without a surface offset.
+                                const sh_ray = Ray.init(p, ls.p_light.sub(p), time, med_id);
                                 shadowQPush(
                                     &st.shadow_q,
                                     st.cap,
@@ -1961,7 +1933,7 @@ fn stageSampleMedium(
             continue;
         }
 
-        var next_beta = beta; // exact HG sampling => p / pdf == 1
+        var next_beta = beta * spec.specSplat(phase_pdf) / spec.specSplat(phase_pdf);
         const next_r_u = r_u;
         const next_r_l = r_u / spec.specSplat(phase_pdf);
 
@@ -2575,7 +2547,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
             if (!occluded) {
                 const denom = spec.specAvg(sq.r_u[idx] + sq.r_l[idx]);
                 if (denom > 0.0 and math.cfIsfinite(denom)) {
-                    const contrib = sq.Ld[idx] / spec.specSplat(denom);
+                    const contrib = sq.Ld[idx] * spec.specSplat(1.0 / denom);
                     if (specIsFiniteAndNonzero(contrib)) {
                         st.pixels.L[pidx] = st.pixels.L[pidx] + contrib;
                     }
@@ -3339,6 +3311,36 @@ test "wavefront boundary parameters and normalized medium weights" {
     const weight = mediumWeight(tiny, spec.specSplat(1), types.float_min);
     const beta = tiny * weight;
     for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
+}
+
+test "wavefront camera sample preserves medium hashes and time before lens" {
+    const t = std.testing;
+    var filter = try fc.Filter.initGaussian(t.allocator, Vec2.init(1.5, 1.5), 0.5);
+    defer filter.deinit(t.allocator);
+    var sampler = try sampling.Sampler.init(t.allocator, .sobol, 32, Point2i.init(24, 16), .fast_owen, 11);
+    defer sampler.deinit(t.allocator);
+    // media/scatter, first sample whose rounded ray changes the medium seed.
+    const pixel = Point2i.init(4, 0);
+    const index: i32 = if (Float == f32) 7 else 29;
+    sampler.startPixel(pixel, index, 0);
+    _ = sampler.get1D();
+    const fs = filter.sample(sampler.getPixel2D());
+    const time = sampler.get1D();
+    const lens = sampler.get2D();
+    const next = sampler.get1D();
+    const px = (4.0 + fs.p.x) + 0.5;
+    try t.expect(px != 4.5 + fs.p.x);
+    for ([_]bool{ false, true }) |off| {
+        sampler.startPixel(pixel, index, 0);
+        _ = sampler.get1D();
+        const cs = fc.getCameraSample(&filter, &sampler, pixel, off);
+        try t.expectEqual(if (off) @as(Float, 4.5) else px, cs.p_film.x);
+        try t.expectEqual(if (off) @as(Float, 0.5) else fs.p.y + 0.5, cs.p_film.y);
+        try t.expectEqual(if (off) @as(Float, 0.5) else time, cs.time);
+        try t.expectEqual(if (off) Vec2.init(0.5, 0.5) else lens, cs.p_lens);
+        try t.expectEqual(if (off) @as(Float, 1) else fs.weight, cs.filter_weight);
+        try t.expectEqual(next, sampler.get1D());
+    }
 }
 
 test "medium samples distinguish paths even when the ray is fixed" {

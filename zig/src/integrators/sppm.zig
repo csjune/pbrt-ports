@@ -440,28 +440,8 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
         while (px < tx1) : (px += 1) {
             sampler.startPixel(Point2i.init(px, py), iter, 0);
 
-            // GetCameraSample consumes all dimensions even when jitter is off.
-            const u_pix = sampler.getPixel2D();
-            const fs_s = scene.film.filter.sample(u_pix);
-            _ = sampler.get1D();
-            const lens_s = sampler.get2D();
-            var cs = fc.CameraSample{
-                .p_film = Vec2.init(
-                    @as(Float, @floatFromInt(px)) + fs_s.p.x + 0.5,
-                    @as(Float, @floatFromInt(py)) + fs_s.p.y + 0.5,
-                ),
-                .time = ctx.time_sample,
-                .p_lens = lens_s,
-                .filter_weight = fs_s.weight,
-            };
-            if (ctx.disable_pixel_jitter) {
-                cs.p_film = Vec2.init(
-                    @as(Float, @floatFromInt(px)) + 0.5,
-                    @as(Float, @floatFromInt(py)) + 0.5,
-                );
-                cs.p_lens = Vec2.init(0.5, 0.5);
-                cs.filter_weight = 1.0;
-            }
+            var cs = fc.getCameraSample(&scene.film.filter, &sampler, Point2i.init(px, py), ctx.disable_pixel_jitter);
+            cs.time = ctx.time_sample;
 
             var swl = ctx.pass_swl;
             var rd = RayDiff{};

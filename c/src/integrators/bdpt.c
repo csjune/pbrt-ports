@@ -1059,24 +1059,6 @@ typedef struct BDPTTileCtx {
     _Atomic i64             samples_completed;
 } BDPTTileCtx;
 
-static PbrtCameraSample bdpt_camera_sample(const PbrtFilm *film, PbrtSampler *samp, Point2i pixel,
-                                            bool disable_pixel_jitter) {
-    // Preserve sampler dimensions even when the sampled values are overridden.
-    PbrtFilterSample fs = pbrt_filter_sample(&film->filter, pbrt_sampler_get_pixel_2d(samp));
-    PbrtCameraSample cs;
-    cs.p_film = vec2((Float)pixel.x + fs.p.x + PBRT_F(0.5), (Float)pixel.y + fs.p.y + PBRT_F(0.5));
-    cs.time = pbrt_sampler_get_1d(samp);
-    cs.p_lens = pbrt_sampler_get_2d(samp);
-    cs.filter_weight = fs.weight;
-    if (disable_pixel_jitter) {
-        cs.p_film = vec2((Float)pixel.x + PBRT_F(0.5), (Float)pixel.y + PBRT_F(0.5));
-        cs.time = PBRT_F(0.5);
-        cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-        cs.filter_weight = 1;
-    }
-    return cs;
-}
-
 static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) {
     (void)tid;
     BDPTTileCtx *ctx   = (BDPTTileCtx *)raw;
@@ -1120,7 +1102,7 @@ static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw)
                 if (ctx->disable_wavelength_jitter) lu = PBRT_F(0.5);
                 SampledWavelengths swl = pbrt_film_sample_wavelengths(&scene->film, lu);
 
-                PbrtCameraSample cs = bdpt_camera_sample(&scene->film, &samp, p_pixel, ctx->disable_pixel_jitter);
+                PbrtCameraSample cs = pbrt_get_camera_sample(&scene->film.filter, &samp, p_pixel, ctx->disable_pixel_jitter);
                 RayDiff rd = {};
                 Float pdf_dir;
                 Float cam_w = pbrt_camera_generate_ray_diff_pdf(&scene->camera, cs, &swl, &rd, &pdf_dir);
@@ -1323,7 +1305,7 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                     Float u = pbrt_sampler_get_1d(&samp);
                     if (ctx->disable_wavelength_jitter) u = PBRT_F(0.5);
                     SampledWavelengths lambda = pbrt_film_sample_wavelengths(&scene->film, u);
-                    PbrtCameraSample cs = bdpt_camera_sample(&scene->film, &samp, p_pixel, ctx->disable_pixel_jitter);
+                    PbrtCameraSample cs = pbrt_get_camera_sample(&scene->film.filter, &samp, p_pixel, ctx->disable_pixel_jitter);
                     SampledSpectrum sky = spec_zero();
                     RayDiff ray = {};
                     Float weight = pbrt_camera_generate_ray(&scene->camera, cs, &lambda, &ray.ray);

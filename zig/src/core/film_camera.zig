@@ -2595,6 +2595,28 @@ pub const CameraSample = struct {
     filter_weight: Float = 1.0,
 };
 
+/// Keep GetCameraSample's dimensions and addition order. Even a one-bit
+/// change in p_film can change the ray hash for volume scattering.
+pub fn getCameraSample(filter: *const Filter, samp: *sampling.Sampler, pixel: Point2i, disable_pixel_jitter: bool) CameraSample {
+    // Preserve sampler dimensions even when sampled values are overridden.
+    const filt = filter.sample(samp.getPixel2D());
+    const time = samp.get1D();
+    const lens = samp.get2D();
+    const x: Float = @floatFromInt(pixel.x);
+    const y: Float = @floatFromInt(pixel.y);
+    return if (disable_pixel_jitter) .{
+        .p_film = Vec2.init(x + 0.5, y + 0.5),
+        .time = 0.5,
+        .p_lens = Vec2.init(0.5, 0.5),
+        .filter_weight = 1,
+    } else .{
+        .p_film = Vec2.init(x + filt.p.x + 0.5, y + filt.p.y + 0.5),
+        .time = time,
+        .p_lens = lens,
+        .filter_weight = filt.weight,
+    };
+}
+
 pub const CameraWiSample = struct {
     Wi: SampledSpectrum = spec.specZero(),
     wi: Vec3 = .{},

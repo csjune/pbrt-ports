@@ -326,28 +326,7 @@ fn makeTileWorker(comptime li_fn: LiFn) fn (*RayTileCtx, i32, i32, i32, i32) voi
                         if (no_wl_jit) lu = 0.5;
                         var swl = film.sampleWavelengths(lu);
 
-                        const u_pix = sampler.getPixel2D();
-                        const fs = filter.sample(u_pix);
-                        const cam_time = sampler.get1D();
-                        const cam_lens = sampler.get2D();
-                        var cs = fc.CameraSample{
-                            .p_film = Vec2.init(
-                                @as(Float, @floatFromInt(px)) + fs.p.x + 0.5,
-                                @as(Float, @floatFromInt(py)) + fs.p.y + 0.5,
-                            ),
-                            .p_lens = cam_lens,
-                            .time = cam_time,
-                            .filter_weight = fs.weight,
-                        };
-                        if (no_pix_jit) {
-                            cs.p_film = Vec2.init(
-                                @as(Float, @floatFromInt(px)) + 0.5,
-                                @as(Float, @floatFromInt(py)) + 0.5,
-                            );
-                            cs.time = 0.5;
-                            cs.p_lens = Vec2.init(0.5, 0.5);
-                            cs.filter_weight = 1.0;
-                        }
+                        const cs = fc.getCameraSample(filter, &sampler, p_pix, no_pix_jit);
 
                         var rd: RayDiff = .{};
                         var cam_w: Float = 0.0;

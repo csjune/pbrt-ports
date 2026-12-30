@@ -829,11 +829,9 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
     const SampledSpectrum one = spec_splat(PBRT_F(1.0));
     const PbrtLightSampleCtx empty_ctx = {};
     const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
-    const PbrtCamera *cam = &scene->camera;
-    const bool need_lens = (cam->kind == PBRT_CAM_REALISTIC) ||
-                           ((cam->kind == PBRT_CAM_PERSPECTIVE || cam->kind == PBRT_CAM_ORTHOGRAPHIC) &&
-                            cam->lens_radius > PBRT_F(0.0));
-    const bool need_time = (cam->shutter_open != cam->shutter_close);
+    /* GenerateCameraRays applies even the identity motion transform:
+     * its ray error bound advances origins away from the lens. */
+    const Transform moving_from_camera = xf_identity();
 
     i32 batch_count = 0;
     for (i32 y = y0; y < y1; ++y) {
@@ -849,30 +847,8 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                 if (ctx->disable_wl_jitter) lu = PBRT_F(0.5);
                 SampledWavelengths swl = pbrt_film_sample_wavelengths(&scene->film, lu);
 
-                PbrtCameraSample cs = {};
-                if (ctx->disable_pixel_jitter) {
-                    cs.p_film = vec2((Float)x + PBRT_F(0.5), (Float)y + PBRT_F(0.5));
-                    cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-                    cs.time   = PBRT_F(0.5);
-                    cs.filter_weight = PBRT_F(1.0);
-                } else {
-                    Vec2f u_pix = pbrt_sampler_get_pixel_2d(&st->sampler);
-                    PbrtFilterSample fs = pbrt_filter_sample(&scene->film.filter, u_pix);
-                    cs.p_film = vec2((Float)x + PBRT_F(0.5) + fs.p.x, (Float)y + PBRT_F(0.5) + fs.p.y);
-                    cs.filter_weight = fs.weight;
-                    if (need_lens || !ctx->sampler_dim_indexed) {
-                        cs.p_lens = pbrt_sampler_get_2d(&st->sampler);
-                    } else {
-                        cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-                        st->sampler.dimension += 2;
-                    }
-                    if (need_time || !ctx->sampler_dim_indexed) {
-                        cs.time = pbrt_sampler_get_1d(&st->sampler);
-                    } else {
-                        cs.time = PBRT_F(0.5);
-                        ++st->sampler.dimension;
-                    }
-                }
+                PbrtCameraSample cs = pbrt_get_camera_sample(&scene->film.filter, &st->sampler,
+                                                             p_pixel, ctx->disable_pixel_jitter);
 
                 st->pixels.p_pixel[idx]       = p_pixel;
                 st->pixels.sample_idx[idx]    = s;
@@ -891,7 +867,7 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                         st->pixels.cam_weight[idx] = w_cam;
                         if (rd.has_diffs) ray_diff_scale(&rd, ctx->spp_diff_scale);
                         u8 flags = rd.has_diffs ? WF_FLAG_HAS_DIFFS : 0u;
-                        wf_ray_q_push(cam_q, st->cap, rd.ray, 0, (u32)idx,
+                        wf_ray_q_push(cam_q, st->cap, xf_ray(&moving_from_camera, rd.ray), 0, (u32)idx,
                                       one, one, one, swl, PBRT_F(1.0), flags, empty_ctx,
                                       rd.rx_o, rd.rx_d, rd.ry_o, rd.ry_d);
                     } else {
@@ -903,7 +879,7 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                     st->pixels.swl[idx] = swl;
                     if (w_cam > PBRT_F(0.0) && cf_isfinite(w_cam)) {
                         st->pixels.cam_weight[idx] = w_cam;
-                        wf_ray_q_push(cam_q, st->cap, ray, 0, (u32)idx,
+                        wf_ray_q_push(cam_q, st->cap, xf_ray(&moving_from_camera, ray), 0, (u32)idx,
                                       one, one, one, swl, PBRT_F(1.0), 0u, empty_ctx,
                                       z3, z3, z3, z3);
                     } else {
@@ -1366,11 +1342,9 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                         SampledSpectrum sh_r_u = r_u * spec_splat(phase_pdf);
                         SampledSpectrum sh_r_l = r_u * spec_splat(light_pdf);
                         SampledSpectrum Ld     = beta * spec_splat(ph) * ls.L;
-                        Vec3f pt = (v3_len_sq(ls.n_light) > PBRT_F(0.0))
-                                   ? pbrt_offset_ray_origin(ls.p_light, ls.p_light_err,
-                                                            ls.n_light, v3_sub(p, ls.p_light))
-                                   : ls.p_light;
-                        Ray sh_ray = ray_make(p, v3_sub(pt, p), time, med_id);
+                        /* A medium vertex has no surface offset. The light sample
+                         * itself fixes both the ray endpoint and its shadow RNG. */
+                        Ray sh_ray = ray_make(p, v3_sub(ls.p_light, p), time, med_id);
                         wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray,
                                          PBRT_F(1.0) - PBRT_SHADOW_EPS, pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }
@@ -1384,7 +1358,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         if (!(phase_pdf > PBRT_F(0.0)) || !cf_isfinite(phase_pdf))
             continue;
 
-        SampledSpectrum next_beta = beta; /* exact HG sampling => p / pdf == 1 */
+        SampledSpectrum next_beta = beta * spec_splat(phase_pdf) / spec_splat(phase_pdf);
         SampledSpectrum next_r_u  = r_u;
         SampledSpectrum next_r_l  = r_u / spec_splat(phase_pdf);
 
@@ -1883,7 +1857,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             if (!occluded) {
                 Float denom = spec_avg(sq->r_u[i] + sq->r_l[i]);
                 if (denom > PBRT_F(0.0) && cf_isfinite(denom)) {
-                    SampledSpectrum contrib = sq->Ld[i] / spec_splat(denom);
+                    SampledSpectrum contrib = sq->Ld[i] * spec_splat(PBRT_F(1.0) / denom);
                     if (spec_is_finite_and_nonzero(contrib))
                         st->pixels.L[pidx] = st->pixels.L[pidx] + contrib;
                 }

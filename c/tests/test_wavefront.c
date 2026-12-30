@@ -685,6 +685,38 @@ static void test_wavefront_medium_weights(void) {
     for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
 }
 
+static void test_wavefront_camera_sample(void) {
+    PbrtFilter filter = {};
+    pbrt_filter_init_gaussian(&filter, vec2(1.5, 1.5), PBRT_F(0.5));
+    PbrtSampler sampler;
+    pbrt_sampler_init(&sampler, PBRT_SAMPLER_SOBOL, 32, pt2i(24, 16), PBRT_RAND_FAST_OWEN, 11);
+    /* media/scatter, first sample whose rounded ray changes the medium seed. */
+    Point2i pixel = pt2i(4, 0);
+    i32 index = sizeof(Float) == 4 ? 7 : 29;
+    pbrt_sampler_start_pixel(&sampler, pixel, index, 0);
+    (void)pbrt_sampler_get_1d(&sampler);
+    PbrtFilterSample fs = pbrt_filter_sample(&filter, pbrt_sampler_get_pixel_2d(&sampler));
+    Float time = pbrt_sampler_get_1d(&sampler);
+    Vec2f lens = pbrt_sampler_get_2d(&sampler);
+    Float next = pbrt_sampler_get_1d(&sampler);
+    Float px = (PBRT_F(4.0) + fs.p.x) + PBRT_F(0.5);
+    EXPECT_TRUE(px != PBRT_F(4.5) + fs.p.x);
+    for (i32 off = 0; off < 2; ++off) {
+        pbrt_sampler_start_pixel(&sampler, pixel, index, 0);
+        (void)pbrt_sampler_get_1d(&sampler);
+        PbrtCameraSample cs = pbrt_get_camera_sample(&filter, &sampler, pixel, off != 0);
+        EXPECT_TRUE(cs.p_film.x == (off ? PBRT_F(4.5) : px));
+        EXPECT_TRUE(cs.p_film.y == (off ? PBRT_F(0.5) : fs.p.y + PBRT_F(0.5)));
+        EXPECT_TRUE(cs.time == (off ? PBRT_F(0.5) : time));
+        EXPECT_TRUE(cs.p_lens.x == (off ? PBRT_F(0.5) : lens.x));
+        EXPECT_TRUE(cs.p_lens.y == (off ? PBRT_F(0.5) : lens.y));
+        EXPECT_TRUE(cs.filter_weight == (off ? PBRT_F(1.0) : fs.weight));
+        EXPECT_TRUE(pbrt_sampler_get_1d(&sampler) == next);
+    }
+    pbrt_sampler_destroy(&sampler);
+    pbrt_filter_destroy(&filter);
+}
+
 static void test_wavefront_seeds(void) {
     Point2i pixel = {5, 7};
     u64 path = wf_medium_path_seed(pixel, 3, 1, 11);
@@ -1015,6 +1047,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-D C23 CPU Tiled Wavefront Integrator Test Suite (%d threads) ===\n",
              sys_parallel_nthreads());
 
+    if (!filter || c_streq(filter, "camera_sample"))
+        TEST_RUN(wavefront_camera_sample);
     if (!filter || c_streq(filter, "seeds"))
         TEST_RUN(wavefront_seeds);
     if (!filter || c_streq(filter, "medium_weights"))

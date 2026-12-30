@@ -1290,26 +1290,6 @@ const BdptTileCtx = struct {
     samples_completed: std.atomic.Value(i64) = .init(0),
 };
 
-fn bdptCameraSample(film: *const fc.Film, samp: *sampling.Sampler, pixel: Point2i, disable_pixel_jitter: bool) fc.CameraSample {
-    // Preserve sampler dimensions even when sampled values are overridden.
-    const filt = film.filter.sample(samp.getPixel2D());
-    const time = samp.get1D();
-    const lens = samp.get2D();
-    const x: Float = @floatFromInt(pixel.x);
-    const y: Float = @floatFromInt(pixel.y);
-    return if (disable_pixel_jitter) .{
-        .p_film = Vec2.init(x + 0.5, y + 0.5),
-        .time = 0.5,
-        .p_lens = Vec2.init(0.5, 0.5),
-        .filter_weight = 1,
-    } else .{
-        .p_film = Vec2.init(x + filt.p.x + 0.5, y + filt.p.y + 0.5),
-        .time = time,
-        .p_lens = lens,
-        .filter_weight = filt.weight,
-    };
-}
-
 fn bdptTileWorker(ctx: *BdptTileCtx, x0: i32, y0: i32, x1: i32, y1: i32) void {
     const scene = ctx.scene;
     const alloc = scene.allocator;
@@ -1352,7 +1332,7 @@ fn bdptTileWorker(ctx: *BdptTileCtx, x0: i32, y0: i32, x1: i32, y1: i32) void {
                 if (ctx.disable_wavelength_jitter) lu = 0.5;
                 var swl = scene.film.sampleWavelengths(lu);
 
-                const cs = bdptCameraSample(scene.film, &samp, p_pixel, ctx.disable_pixel_jitter);
+                const cs = fc.getCameraSample(&scene.film.filter, &samp, p_pixel, ctx.disable_pixel_jitter);
                 var rd = RayDiff{};
                 var pdf_dir: Float = 0;
                 const cam_w = scene.camera.generateRayDifferentialPdf(cs, &swl, &rd, &pdf_dir);
@@ -1567,7 +1547,7 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                 if (scene.infinite_lights.len != 0) {
                     const u = samp.get1D();
                     var lambda = scene.film.sampleWavelengths(if (ctx.disable_wavelength_jitter) 0.5 else u);
-                    const cs = bdptCameraSample(scene.film, &samp, p_pixel, ctx.disable_pixel_jitter);
+                    const cs = fc.getCameraSample(&scene.film.filter, &samp, p_pixel, ctx.disable_pixel_jitter);
                     var sky = spec.specZero();
                     var ray = RayDiff{};
                     const weight = scene.camera.generateRay(cs, &lambda, &ray.ray);

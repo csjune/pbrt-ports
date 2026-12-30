@@ -325,20 +325,9 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
         for (i32 px = tx0; px < tx1; ++px) {
             pbrt_sampler_start_pixel(&sampler, pt2i(px, py), iter, 0);
 
-            PbrtCameraSample cs;
-            // GetCameraSample consumes all dimensions even when jitter is off.
-            Vec2f u_pix = pbrt_sampler_get_pixel_2d(&sampler);
-            PbrtFilterSample fs = pbrt_filter_sample(&scene->film.filter, u_pix);
-            cs.p_film = vec2((Float)px + fs.p.x + PBRT_F(0.5), (Float)py + fs.p.y + PBRT_F(0.5));
-            (void)pbrt_sampler_get_1d(&sampler);
+            PbrtCameraSample cs = pbrt_get_camera_sample(&scene->film.filter, &sampler,
+                                                         pt2i(px, py), ctx->disable_pixel_jitter);
             cs.time = ctx->time_sample;
-            cs.p_lens = pbrt_sampler_get_2d(&sampler);
-            cs.filter_weight = fs.weight;
-            if (ctx->disable_pixel_jitter) {
-                cs.p_film = vec2((Float)px + PBRT_F(0.5), (Float)py + PBRT_F(0.5));
-                cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-                cs.filter_weight = PBRT_F(1.0);
-            }
 
             SampledWavelengths swl = ctx->pass_swl;
             RayDiff rd = {};

@@ -424,19 +424,7 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
                 if (no_wl_jit) lu = PBRT_F(0.5);
                 SampledWavelengths swl = pbrt_film_sample_wavelengths(film_ro, lu);
 
-                Vec2f u_pix = pbrt_sampler_get_pixel_2d(sampler);
-                PbrtFilterSample fs = pbrt_filter_sample(filter, u_pix);
-                PbrtCameraSample cs;
-                cs.p_film = vec2((Float)px + fs.p.x + PBRT_F(0.5), (Float)py + fs.p.y + PBRT_F(0.5));
-                cs.time = pbrt_sampler_get_1d(sampler);
-                cs.p_lens = pbrt_sampler_get_2d(sampler);
-                cs.filter_weight = fs.weight;
-                if (no_pix_jit) {
-                    cs.p_film = vec2((Float)px + PBRT_F(0.5), (Float)py + PBRT_F(0.5));
-                    cs.time = PBRT_F(0.5);
-                    cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-                    cs.filter_weight = PBRT_F(1.0);
-                }
+                PbrtCameraSample cs = pbrt_get_camera_sample(filter, sampler, p_pix, no_pix_jit);
 
                 RayDiff rd;
                 Float cam_w;

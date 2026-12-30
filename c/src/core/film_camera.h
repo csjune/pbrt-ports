@@ -277,6 +277,26 @@ typedef struct PbrtCameraSample {
     Float   filter_weight;
 } PbrtCameraSample;
 
+/* Keep GetCameraSample's dimensions and addition order. Even a one-bit
+ * change in p_film can change the ray hash for volume scattering. */
+PBRT_INLINE PbrtCameraSample pbrt_get_camera_sample(const PbrtFilter *filter, PbrtSampler *samp,
+                                                    Point2i pixel, bool disable_pixel_jitter) {
+    // Preserve sampler dimensions even when the sampled values are overridden.
+    PbrtFilterSample fs = pbrt_filter_sample(filter, pbrt_sampler_get_pixel_2d(samp));
+    PbrtCameraSample cs;
+    cs.p_film = vec2((Float)pixel.x + fs.p.x + PBRT_F(0.5), (Float)pixel.y + fs.p.y + PBRT_F(0.5));
+    cs.time = pbrt_sampler_get_1d(samp);
+    cs.p_lens = pbrt_sampler_get_2d(samp);
+    cs.filter_weight = fs.weight;
+    if (disable_pixel_jitter) {
+        cs.p_film = vec2((Float)pixel.x + PBRT_F(0.5), (Float)pixel.y + PBRT_F(0.5));
+        cs.time = PBRT_F(0.5);
+        cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
+        cs.filter_weight = 1;
+    }
+    return cs;
+}
+
 typedef struct PbrtCameraWiSample {
     SampledSpectrum Wi;
     Vec3f           wi;

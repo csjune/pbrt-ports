@@ -339,16 +339,17 @@ Float pbrt_spec_param_to_photometric(const PbrtSpecParam *sp) {
 
 Vec3f pbrt_spec_param_to_xyz(const PbrtSpecParam *sp) {
     if (!sp) return vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
-    f64 sx = 0.0, sy = 0.0, sz = 0.0;
+    /* Match SpectrumToXYZ's sequential inner products and final division. */
+    Float sx = 0, sy = 0, sz = 0;
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         Float lam = PBRT_LAMBDA_MIN + (Float)k;
-        f64 v = (f64)pbrt_spec_param_eval(sp, lam);
-        sx += v * (f64)g_spec_CIE_X[k];
-        sy += v * (f64)g_spec_CIE_Y[k];
-        sz += v * (f64)g_spec_CIE_Z[k];
+        Float v = pbrt_spec_param_eval(sp, lam);
+        sx += v * g_spec_CIE_X[k];
+        sy += v * g_spec_CIE_Y[k];
+        sz += v * g_spec_CIE_Z[k];
     }
-    f64 inv = 1.0 / (f64)PBRT_CIE_Y_INTEGRAL;
-    return vec3((Float)(sx * inv), (Float)(sy * inv), (Float)(sz * inv));
+    return vec3(sx / PBRT_CIE_Y_INTEGRAL, sy / PBRT_CIE_Y_INTEGRAL,
+                sz / PBRT_CIE_Y_INTEGRAL);
 }
 
 /* ============================================================================

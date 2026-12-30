@@ -1107,6 +1107,22 @@ static Vec3f synth_quadrant_img(i32 x, i32 y, i32 w, i32 h) {
     return vec3(PBRT_F(0.2), PBRT_F(0.2), PBRT_F(0.2));
 }
 
+static void test_portal_blackbody_xyz(void) {
+    /* Portal lights without an image convert L to a 1x1 RGB image via
+       SpectrumToXYZ. Preserve the active precision throughout its dot products. */
+    PbrtSpecParam bb = pbrt_spec_param_blackbody(6500);
+    Vec3f xyz = pbrt_spec_param_to_xyz(&bb);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(xyz.x == 0.85823464075970168);
+    EXPECT_TRUE(xyz.y == 0.8858886572052953);
+    EXPECT_TRUE(xyz.z == 0.99324117800511458);
+#else
+    EXPECT_TRUE(xyz.x == 0.85823440551757812f);
+    EXPECT_TRUE(xyz.y == 0.88588869571685791f);
+    EXPECT_TRUE(xyz.z == 0.99324113130569458f);
+#endif
+}
+
 static void test_image_light_normalization(void) {
     // The same two-sided sphere and 13 x 7 sRGB map as the v4 power fixture.
     // The non-square raster also distinguishes float screen fractions from
@@ -3367,6 +3383,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(ratio_tracking_535_guards);
 
     TEST_RUN(point_distant_spot_lights);
+    TEST_RUN(portal_blackbody_xyz);
     TEST_RUN(image_light_normalization);
     TEST_RUN(byte_light_radiance);
     TEST_RUN(point_light_scale_order);

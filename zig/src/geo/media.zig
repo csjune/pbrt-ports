@@ -437,18 +437,18 @@ pub const SpecParam = struct {
     }
 
     pub fn toXyz(self: *const SpecParam) Vec3 {
-        var sx: f64 = 0.0;
-        var sy: f64 = 0.0;
-        var sz: f64 = 0.0;
+        // Match SpectrumToXYZ's sequential inner products and final division.
+        var sx: Float = 0;
+        var sy: Float = 0;
+        var sz: Float = 0;
         for (0..spec.n_cie_samples) |k| {
             const lam = spec.lambda_min + @as(Float, @floatFromInt(k));
-            const v: f64 = @floatCast(self.eval(lam));
-            sx += v * @as(f64, @floatCast(spec_data.spec_CIE_X[k]));
-            sy += v * @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
-            sz += v * @as(f64, @floatCast(spec_data.spec_CIE_Z[k]));
+            const v = self.eval(lam);
+            sx += v * spec_data.spec_CIE_X[k];
+            sy += v * spec_data.spec_CIE_Y[k];
+            sz += v * spec_data.spec_CIE_Z[k];
         }
-        const inv: f64 = 1.0 / @as(f64, @floatCast(spec.cie_y_integral));
-        return Vec3.init(@floatCast(sx * inv), @floatCast(sy * inv), @floatCast(sz * inv));
+        return Vec3.init(sx / spec.cie_y_integral, sy / spec.cie_y_integral, sz / spec.cie_y_integral);
     }
 
     pub fn isAchromatic(self: *const SpecParam) ?Float {
@@ -3298,6 +3298,15 @@ test "HGPhaseFunction normalization, symmetry, and sampling consistency" {
         // Note: in pbrt-v4 HG convention, Dot(wo, wi) = -cos(scatter_angle), so E[Dot(wo, wi)] = -g
         try t.expectApproxEqAbs(@as(f64, @floatCast(-g)), mean_cos, 0.03);
     }
+}
+
+test "portal blackbody XYZ uses renderer precision before conversion to a 1x1 image" {
+    const xyz = SpecParam.blackbody(6500).toXyz();
+    const expected = if (Float == f64)
+        Vec3.init(0.85823464075970168, 0.8858886572052953, 0.99324117800511458)
+    else
+        Vec3.init(0.85823440551757812, 0.88588869571685791, 0.99324113130569458);
+    try std.testing.expectEqual(expected, xyz);
 }
 
 test "SpecParam all kinds, scaled, tabulated, photometric, XYZ & scattering presets" {

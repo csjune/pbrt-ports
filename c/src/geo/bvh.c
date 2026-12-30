@@ -3,6 +3,7 @@
  * Zero-CRT freestanding C23 matching pbrt-v4 / v4o / pbrt-ll parity and SIMD throughput.
  */
 #include "geo/bvh.h"
+#include "geo/primitive_order.h"
 #include "sys/math.h"
 #include "sys/mem.h"
 #include "sys/thread.h"
@@ -589,7 +590,49 @@ typedef struct BVH2Node {
 static_assert(sizeof(BVH2Node) == 40, "BVH2Node must be 40 bytes");
 #endif
 
+typedef struct {
+    PbrtAccelMethod method;
+    PrimitiveKey *keys;
+} BVHSplit;
+
+static u32 split_centroids(BVHBuildPrim *prims, u32 n, i32 dim, Float lo, Float hi,
+                           const BVHSplit *split) {
+    if (split->method == PBRT_ACCEL_MIDDLE) {
+        const Float middle = (lo + hi) / 2;
+        u32 i = 0, j = n;
+        for (;;) {
+            while (i < j && prim_center(&prims[i], dim) < middle) ++i;
+            while (i < j && !(prim_center(&prims[j - 1], dim) < middle)) --j;
+            if (i == j) break;
+            BVHBuildPrim temp = prims[i];
+            prims[i++] = prims[--j];
+            prims[j] = temp;
+        }
+        if (i && i != n) return i;
+    }
+    PrimitiveKey *keys = split->keys;
+    for (u32 i = 0; i < n; ++i)
+        keys[i] = (PrimitiveKey){ .value = prim_center(&prims[i], dim), .index = i };
+    key_select(keys, n, n / 2);
+    // Apply the permutation in cycles using the scratch indices as marks.
+    for (u32 i = 0; i < n; ++i) {
+        if (keys[i].index == i) continue;
+        BVHBuildPrim tmp = prims[i];
+        u32 j = i;
+        while (keys[j].index != i) {
+            u32 from = keys[j].index;
+            prims[j] = prims[from];
+            keys[j].index = j;
+            j = from;
+        }
+        prims[j] = tmp;
+        keys[j].index = j;
+    }
+    return n / 2;
+}
+
 static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u32 sah_leaf_max,
+                          const BVHSplit *split,
                           SimdBox b_in, SimdBox c2_in, BVH2Node *nodes, u32 *node_cnt) {
     i32 my_idx = (i32)(*node_cnt)++;
     BVH2Node *node = &nodes[my_idx];
@@ -615,14 +658,15 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         node->n_prims = n;
         return my_idx;
     }
-    if (depth >= 64) {
-        u32 mid = start + (n >> 1);
+    if (split || depth >= 64) {
+        u32 mid = start + (split ? split_centroids(bprims + start, n, dim, c2min, c2max, split)
+                                 : (n >> 1));
         SimdBox lb, lc2, rb, rc2;
         compute_range_bounds(bprims, start, mid, &lb, &lc2);
         compute_range_bounds(bprims, mid, end, &rb, &rc2);
         node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
+        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, split, lb, lc2, nodes, node_cnt);
+        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, split, rb, rc2, nodes, node_cnt);
         nodes[my_idx].c0 = c0;
         nodes[my_idx].c1 = c1;
         return my_idx;
@@ -641,8 +685,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         simd_box_accum(&lb, &lc2, &bprims[start]);
         simd_box_accum(&rb, &rc2, &bprims[start + 1]);
         node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, start + 1, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, start + 1, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
+        i32 c0 = bvh2_build_rec(bprims, start, start + 1, depth + 1, sah_leaf_max, split, lb, lc2, nodes, node_cnt);
+        i32 c1 = bvh2_build_rec(bprims, start + 1, end, depth + 1, sah_leaf_max, split, rb, rc2, nodes, node_cnt);
         nodes[my_idx].c0 = c0;
         nodes[my_idx].c1 = c1;
         return my_idx;
@@ -714,8 +758,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     }
 
     node->is_leaf = 0u;
-    i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
-    i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
+    i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, split, lb, lc2, nodes, node_cnt);
+    i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, split, rb, rc2, nodes, node_cnt);
     nodes[my_idx].c0 = c0;
     nodes[my_idx].c1 = c1;
     return my_idx;
@@ -936,7 +980,7 @@ static void bvh2_par_worker(i64 start, i64 end, i32 tid, void *vctx) {
         BVH2Task *tk = &ctx->tasks[t];
         u32 local_cnt = tk->node_slice_base;
         i32 sub_root = bvh2_build_rec(ctx->bprims, tk->start, tk->end, tk->depth,
-                                      ctx->sah_leaf_max, tk->box, tk->c2box,
+                                      ctx->sah_leaf_max, nullptr, tk->box, tk->c2box,
                                       ctx->nodes, &local_cnt);
         if (tk->child_slot == 0)
             ctx->nodes[tk->parent_node].c0 = sub_root;
@@ -953,7 +997,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
 
     if (nthreads <= 1 || n_prims < 8192u) {
         u32 cnt = 0;
-        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, root_b, root_c2, nodes, &cnt);
+        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, nullptr, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
@@ -1085,7 +1129,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
 
     if (top_nodes == 0) {
         u32 cnt = 0;
-        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, root_b, root_c2, nodes, &cnt);
+        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, nullptr, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
@@ -1994,7 +2038,8 @@ static void compact_order_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
 }
 
 static void alloc_cwbvh8_arrays(PbrtBVH *out_bvh, const CWCounts *totals) {
-    out_bvh->nodes = (PbrtCWBVH8Node *)bvh_alloc(totals->n_nodes, sizeof(PbrtCWBVH8Node), 64);
+    if (totals->n_nodes)
+        out_bvh->nodes = bvh_alloc(totals->n_nodes, sizeof(PbrtCWBVH8Node), 64);
     if (totals->n_tri8_blocks > 0) {
         out_bvh->tri8_verts = (PbrtTri8 *)bvh_alloc(totals->n_tri8_blocks, sizeof(PbrtTri8), alignof(PbrtTri8));
         out_bvh->tri8_order = bvh_alloc(totals->n_tri8_blocks, sizeof(u32), 16);
@@ -2029,6 +2074,150 @@ static void alloc_cwbvh8_arrays(PbrtBVH *out_bvh, const CWCounts *totals) {
     }
 }
 
+/* A kd node has adjacent lower child and an explicit upper child. Leaves
+ * keep primitive indices in the order produced by the bound-edge sweep. */
+typedef struct PbrtKdNode {
+    Float split;
+    u32 index, count;
+    i32 axis;  // -1 for a leaf
+} PbrtKdNode;
+
+typedef struct {
+    Bounds3f bounds;
+    u32 first, count, depth, bad_splits, upper_parent;
+} KdBuildTask;
+
+static void kd_set_component(Vec3f *v, i32 axis, Float value) {
+    if (axis == 0) v->x = value;
+    else if (axis == 1) v->y = value;
+    else v->z = value;
+}
+
+static i32 kd_choose_plane(const PbrtAccelOptions *opt, const BVHBuildPrim *prims,
+                           const u32 *ids, KdBuildTask *job, PrimitiveKey *edges, u32 *offset) {
+    Bounds3f bounds = job->bounds;
+    u32 n = job->count;
+    Float total_area = bounds3f_surface_area(bounds);
+    if (n <= opt->max_node_prims || !(total_area > 0)) return -1;
+    Float inverse_area = 1 / total_area;
+    Vec3f d = bounds3f_diagonal(bounds);
+    i32 axis = bounds3f_max_dim(bounds);
+    const Float leaf_cost = (Float)opt->isect_cost * (Float)n;
+    for (i32 retry = 0; retry < 3; ++retry, axis = (axis + 1) % 3) {
+        for (u32 i = 0; i < n; ++i) {
+            u32 p = ids[i];
+            edges[2 * i] = (PrimitiveKey){ prims[p].pmin[axis], p, false };
+            edges[2 * i + 1] = (PrimitiveKey){ prims[p].pmax[axis], p, true };
+        }
+        key_sort(edges, 2 * n);
+        Float lo = v3_comp(bounds.pmin, axis), hi = v3_comp(bounds.pmax, axis);
+        Float a = v3_comp(d, (axis + 1) % 3), b = v3_comp(d, (axis + 2) % 3);
+        Float best = PBRT_INF;
+        u32 below = 0, above = n;
+        for (u32 i = 0; i < 2 * n; ++i) {
+            if (edges[i].end) --above;
+            Float t = edges[i].value;
+            if (t > lo && t < hi) {
+                Float pl = 2 * (a * b + (t - lo) * (a + b)) * inverse_area;
+                Float pr = 2 * (a * b + (hi - t) * (a + b)) * inverse_area;
+                Float bonus = (!below || !above) ? opt->empty_bonus : 0;
+                Float cost = (Float)opt->traversal_cost + (Float)opt->isect_cost * (1 - bonus) *
+                             (pl * (Float)below + pr * (Float)above);
+                if (cost < best) {
+                    best = cost;
+                    *offset = i;
+                }
+            }
+            if (!edges[i].end) ++below;
+        }
+        if (best == PBRT_INF) continue;
+        if (best > leaf_cost) ++job->bad_splits;
+        if ((best > 4 * leaf_cost && n < 16) || job->bad_splits == 3) return -1;
+        return axis;
+    }
+    return -1;
+}
+
+static void kd_build(PbrtBVHBuilder *b, PbrtBVH *tree, const BVHBuildPrim *prims) {
+    u32 n = b->n_prims;
+    const PbrtAccelOptions *opt = &b->options;
+    SimdBox box, centers;
+    compute_range_bounds(prims, 0, n, &box, &centers);
+    tree->world_bounds = simd_box_to_bounds3f(box);
+    u32 *ids = bvh_alloc(n, sizeof(u32), 16);
+    for (u32 i = 0; i < n; ++i) ids[i] = i;
+    // Pack each curve and instance once. Spatial splits can reference
+    // a primitive from both children but share this geometry and metadata.
+    BVH2Node leaf = { .bounds = tree->world_bounds, .first_prim = 0, .n_prims = n,
+                      .subtree_prims = n, .is_leaf = 1, .kind = NODE_KIND_GENERIC };
+    CWCounts counts = {}, cur = {};
+    count_cw_leaf(&leaf, 0, ids, b, &counts);
+    alloc_cwbvh8_arrays(tree, &counts);
+    u32 index;
+    u8 kind, meta;
+    emit_cw_leaf(&leaf, 0, ids, b, tree, &cur, &index, &kind, &meta);
+    tree->n_generic_prims = cur.n_generic_prims;
+    tree->n_hot_curves = cur.n_hot_curves;
+    tree->n_curve_ribbons = cur.n_curve_ribbons;
+    tree->n_hot_instances = cur.n_hot_instances;
+    tree->n_anim_xforms = cur.n_anim_xforms;
+    tree->n_multi_leaves = cur.n_multi_leaves;
+    tree->has_hot_curves = cur.n_hot_curves != 0;
+
+    // Work and scratch grow with the visited tree, not a user-supplied
+    // maxdepth. The next lower child consumes the tail of the index stack.
+    u32 max_depth = opt->max_depth > 0 ? (u32)opt->max_depth
+        : (u32)(8.5f + 1.3f * (Float)(31 - __builtin_clz(n)));
+    PrimitiveKey *edges = bvh_alloc(2 * (usize)n, sizeof(PrimitiveKey), 16);
+    u32 id_cap = n, node_cap = 0, pending_cap = 0, count = 0, stored = 0, stored_cap = 0;
+    KdBuildTask *pending = nullptr;
+    BVH_VEC_GROW(pending, count, pending_cap, 1, KdBuildTask);
+    pending[count++] = (KdBuildTask){ tree->world_bounds, 0, n, 0, 0, UINT32_MAX };
+    while (count) {
+        KdBuildTask job = pending[--count];
+        BVH_VEC_GROW(tree->kd_nodes, tree->n_nodes, node_cap, 1, PbrtKdNode);
+        u32 idx = tree->n_nodes++;
+        if (job.upper_parent != UINT32_MAX) tree->kd_nodes[job.upper_parent].index = idx;
+        if (job.depth > tree->kd_depth) tree->kd_depth = job.depth;
+        u32 off = 0;
+        i32 axis = job.depth >= max_depth ? -1 :
+            kd_choose_plane(opt, prims, ids + job.first, &job, edges, &off);
+        if (axis < 0) {
+            tree->kd_nodes[idx] = (PbrtKdNode){ .axis = -1, .index = stored, .count = job.count };
+            if (job.count) {
+                BVH_VEC_GROW(tree->kd_indices, stored, stored_cap, job.count, u32);
+                memcpy(tree->kd_indices + stored, ids + job.first, (usize)job.count * sizeof(u32));
+                stored += job.count;
+            }
+            continue;
+        }
+        Float t = edges[off].value;
+        tree->kd_nodes[idx] = (PbrtKdNode){ .split = t, .axis = axis };
+        KdBuildTask upper = job, lower = job;
+        upper.depth = lower.depth = job.depth + 1;
+        upper.upper_parent = idx;
+        lower.upper_parent = UINT32_MAX;
+        kd_set_component(&upper.bounds.pmin, axis, t);
+        kd_set_component(&lower.bounds.pmax, axis, t);
+        u32 end = job.first;
+        BVH_VEC_GROW(ids, end, id_cap, 2 * job.count, u32);
+        for (u32 i = off + 1; i < 2 * job.count; ++i)
+            if (edges[i].end) ids[end++] = edges[i].index;
+        upper.count = end - upper.first;
+        lower.first = end;
+        for (u32 i = 0; i < off; ++i)
+            if (!edges[i].end) ids[end++] = edges[i].index;
+        lower.count = end - lower.first;
+        BVH_VEC_GROW(pending, count, pending_cap, 2, KdBuildTask);
+        pending[count++] = upper;
+        pending[count++] = lower;
+    }
+    sys_free(pending);
+    sys_free(edges);
+    sys_free(ids);
+}
+
+
 static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     memset(out_bvh, 0, sizeof(*out_bvh));
     out_bvh->world_bounds = bounds3f_empty();
@@ -2045,7 +2234,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         bvh_fatal("BVH node index overflow\n");
 
     /* Match the reference leaf size, including mixed primitive leaves. */
-    const u32 sah_leaf_max = 4u;
+    const u32 sah_leaf_max = b->options.max_node_prims ? b->options.max_node_prims : 4u;
 
     /* 1. Compute per-primitive bounds in parallel */
     BVHBuildPrim *bprims = (BVHBuildPrim *)bvh_alloc(n_prims, sizeof(BVHBuildPrim), 64);
@@ -2055,10 +2244,26 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     else
         fill_bprims_worker(0, (i64)n_prims, 0, &fctx);
 
+    if (b->options.method == PBRT_ACCEL_KDTREE) {
+        kd_build(b, out_bvh, bprims);
+        sys_free(bprims);
+        goto transfer;
+    }
+
     /* 2. Build SAH BVH2 (parallel top-level binning/partitioning + parallel subtrees) */
     BVH2Node *bvh2_nodes = (BVH2Node *)bvh_alloc(max_bvh2_nodes, sizeof(BVH2Node), 16);
     u32 bvh2_cnt = 0;
-    i32 root_idx = build_bvh2_parallel(bprims, n_prims, sah_leaf_max, bvh2_nodes, &bvh2_cnt);
+    i32 root_idx;
+    if (b->options.method == PBRT_ACCEL_EQUAL || b->options.method == PBRT_ACCEL_MIDDLE) {
+        SimdBox root_b, root_c;
+        compute_range_bounds(bprims, 0, n_prims, &root_b, &root_c);
+        BVHSplit split = { b->options.method, bvh_alloc(n_prims, sizeof(PrimitiveKey), 16) };
+        root_idx = bvh2_build_rec(bprims, 0, n_prims, 0, sah_leaf_max, &split,
+                                   root_b, root_c, bvh2_nodes, &bvh2_cnt);
+        sys_free(split.keys);
+    } else {
+        root_idx = build_bvh2_parallel(bprims, n_prims, sah_leaf_max, bvh2_nodes, &bvh2_cnt);
+    }
     out_bvh->world_bounds = bvh2_nodes[root_idx].bounds;
 
     /* Compact 32B BVHBuildPrim[] -> 4B prim_order[] and release bprims BEFORE classify/emit */
@@ -2251,6 +2456,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     sys_free(bvh2_nodes);
     sys_free(prim_order);
 
+transfer:
     /* Transfer (zero-copy when consume) or copy shape-group & referenced geometry tables */
     if (consume) {
         out_bvh->curve_xforms = b->curve_xforms;
@@ -2318,6 +2524,8 @@ Bounds3f pbrt_bvh_bounds(const PbrtBVH *bvh) {
 void pbrt_bvh_destroy(PbrtBVH *bvh) {
     if (!bvh) return;
     sys_free(bvh->nodes);
+    sys_free(bvh->kd_nodes);
+    sys_free(bvh->kd_indices);
     sys_free(bvh->tri8_verts);
     sys_free(bvh->tri8_meta);
     sys_free(bvh->tri8_order);
@@ -3360,12 +3568,8 @@ static u64 packet_leaves(u32 *bits, u32 octant, u32 *lane) {
     return a | (b << shift);
 }
 
-/* Conservative quantization can admit a triangle on the wrong side of a
- * slab, or a second leaf whose near plane is the current hit. The initial
- * upper endpoint is inclusive. Subsequent leaf entries are strictly nearer. */
-PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initial) {
-    Float lo = 0, hi = initial ? pbrt_next_float_up(t_max) : t_max;
-    const Float limit = hi;
+PBRT_INLINE bool clip_ray_bounds(Bounds3f box, Ray ray, Float *near_out, Float *far_out) {
+    Float lo = *near_out, hi = *far_out;
     for (i32 k = 0; k < 3; ++k) {
         Float o = v3_comp(ray.o, k), d = v3_comp(ray.d, k);
         Float mn = v3_comp(box.pmin, k), mx = v3_comp(box.pmax, k);
@@ -3381,7 +3585,84 @@ PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initia
         if (tf < hi) hi = tf;
         if (lo > hi) return false;
     }
-    return lo < limit && hi > 0;
+    *near_out = lo;
+    *far_out = hi;
+    return true;
+}
+
+typedef struct {
+    u32 node;
+    Float near, far;
+} KdVisit;
+
+PBRT_NOINLINE static bool kd_intersect(const PbrtBVH *tree, Ray ray, Float limit,
+                                      PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
+                                      bool any, SurfaceInteraction *out_si, Float *out_t) {
+    Float lo = 0, hi = limit;
+    if (!clip_ray_bounds(tree->world_bounds, ray, &lo, &hi)) return false;
+    KdVisit local[64];
+    KdVisit *stack = tree->kd_depth <= 64 ? local : bvh_alloc(tree->kd_depth, sizeof(KdVisit), 16);
+    u32 count = 0, idx = 0;
+    bool hit = false;
+    SurfaceInteraction result;
+    for (;;) {
+        const PbrtKdNode *node = tree->kd_nodes + idx;
+        if (node->axis >= 0) {
+            Float o = v3_comp(ray.o, node->axis), d = v3_comp(ray.d, node->axis);
+            bool lower = o < node->split || (o == node->split && d <= 0);
+            u32 first = lower ? idx + 1 : node->index;
+            u32 second = lower ? node->index : idx + 1;
+            idx = first;
+            if (d == 0) {
+                if (o == node->split) stack[count++] = (KdVisit){ second, lo, hi };
+                continue;
+            }
+            Float plane = slab_distance(node->split - o, d, 1 / d);
+            if (plane > hi || plane <= 0) continue;
+            if (plane < lo) {
+                idx = second;
+                continue;
+            }
+            stack[count++] = (KdVisit){ second, plane, hi };
+            hi = plane;
+            continue;
+        }
+        for (u32 i = 0; i < node->count; ++i) {
+            u32 id = tree->kd_indices[node->index + i];
+            SurfaceInteraction candidate;
+            if (intersect_generic_prim(tree, tree->generic_refs[id], ray, &limit, alpha_fn,
+                                       alpha_ctx, alpha_u, any, any ? nullptr : &candidate)) {
+                hit = true;
+                if (any) break;
+                result = candidate;
+            }
+        }
+        if (any && hit) break;
+        // Coplanar siblings have overlapping intervals. A skipped branch
+        // can still be followed by another one containing a nearer surface.
+        while (count && limit < stack[count - 1].near) --count;
+        if (!count) break;
+        KdVisit next = stack[--count];
+        idx = next.node;
+        lo = next.near;
+        hi = next.far;
+    }
+    if (stack != local) sys_free(stack);
+    if (hit && !any) {
+        if (out_si) *out_si = result;
+        if (out_t) *out_t = limit;
+    }
+    return hit;
+}
+
+
+/* Conservative quantization can admit a triangle on the wrong side of a
+ * slab, or a second leaf whose near plane is the current hit. The initial
+ * upper endpoint is inclusive. Subsequent leaf entries are strictly nearer. */
+PBRT_INLINE bool binary_leaf_hit(Bounds3f box, Ray ray, Float t_max, bool initial) {
+    Float lo = 0, hi = initial ? pbrt_next_float_up(t_max) : t_max;
+    const Float limit = hi;
+    return clip_ray_bounds(box, ray, &lo, &hi) && lo < limit && hi > 0;
 }
 
 PBRT_INLINE Bounds3f triangle_leaf_bounds(const PbrtTri8 *blk, u32 group) {
@@ -3565,6 +3846,8 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
         v3_has_nan(ray.o) || v3_has_nan(ray.d) || (ray.d.x == 0 && ray.d.y == 0 && ray.d.z == 0))
         return false;
 
+    if (PBRT_UNLIKELY(bvh->kd_nodes))
+        return kd_intersect(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u, false, out_si, out_t_hit);
     if (PBRT_UNLIKELY(bvh->root_leaf_only)) {
         return bvh_intersect_leaf_only_root(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u,
                                             out_si, out_t_hit);
@@ -3835,6 +4118,8 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, Float t_max,
         v3_has_nan(ray.o) || v3_has_nan(ray.d) || (ray.d.x == 0 && ray.d.y == 0 && ray.d.z == 0))
         return false;
 
+    if (PBRT_UNLIKELY(bvh->kd_nodes))
+        return kd_intersect(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u, true, nullptr, nullptr);
     if (PBRT_UNLIKELY(bvh->root_leaf_only)) {
         return bvh_intersect_p_leaf_only_root(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u);
     }

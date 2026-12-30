@@ -1393,6 +1393,44 @@ static void test_cwbvh8_coincident_order(void) {
     }
 }
 
+static PbrtAccelOptions accel_options(PbrtAccelMethod method) {
+    return (PbrtAccelOptions){ .method = method, .max_node_prims = method == PBRT_ACCEL_SAH ? 4 : 1,
+        .isect_cost = 5, .traversal_cost = 1, .empty_bonus = PBRT_F(0.5), .max_depth = -1 };
+}
+
+static void test_shared_edge_order(void) {
+    Vec3f p[27];
+    i32 index[27], faces[9];
+    for (i32 i = 0; i < 9; ++i) {
+        Float x = i < 2 ? 0 : (Float)(i + 2);
+        p[3 * i] = vec3(x - 1, -1, 4);
+        p[3 * i + 1] = vec3(x + 1, i == 1 ? 1 : -1, 4);
+        p[3 * i + 2] = vec3(i == 0 ? 1 : i == 1 ? -1 : x, 1, 4);
+        faces[i] = i;
+        for (i32 j = 0; j < 3; ++j) index[3 * i + j] = 3 * i + j;
+    }
+    const Ray r = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+    for (i32 n = 4; n <= 9; n += 5) {
+        PbrtTriangleMesh mesh = { .n_verts = 3 * n, .n_tris = n, .p = p,
+                                  .indices = index, .face_indices = faces };
+        PbrtBVHBuilder bb;
+        pbrt_bvh_builder_init(&bb);
+        bb.options = accel_options(n == 4 ? PBRT_ACCEL_EQUAL : PBRT_ACCEL_KDTREE);
+        pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
+        PbrtBVH tree;
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &tree));
+        SurfaceInteraction si = {};
+        Float t = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tree, r, PBRT_INF, nullptr, nullptr, 0, &si, &t));
+        EXPECT_EQ_I64(si.face_index, 0);
+        EXPECT_TRUE(t == 4);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tree, r, PBRT_INF, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&tree, r, 3, nullptr, nullptr, 0));
+        pbrt_bvh_destroy(&tree);
+        pbrt_bvh_builder_destroy(&bb);
+    }
+}
+
 static void test_cwbvh8_partition_ties(void) {
     // Serial Hoare swaps the two misplaced triangles. Each coincident
     // centroid group is one leaf, even if its size exceeds 16 bits.
@@ -1452,7 +1490,7 @@ static void test_cwbvh8_worker_order(void) {
     pbrt_trimesh_destroy(&mesh);
 }
 
-static void test_cwbvh8_vs_bruteforce(void) {
+static void check_cwbvh8_vs_bruteforce(PbrtAccelMethod method) {
     /* Build diverse mixed scene: opaque sphere mesh + 3 alpha grids + BLP + analytic + curves */
     PbrtTriangleMesh sph_mesh = {};
     make_octa_sphere_trimesh(vec3(-PBRT_F(2.5), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(1.4), 2, &sph_mesh); /* 128 tris */
@@ -1517,13 +1555,19 @@ static void test_cwbvh8_vs_bruteforce(void) {
     pbrt_bvh_builder_add_disk(&b,    &an_disk,            32, -1, -1, -1, -1);
     pbrt_bvh_builder_add_curves(&b,  segs, n_segs,        40, -1, -1, -1, -1);
 
+    b.options = accel_options(method);
     PbrtBVH bvh = {};
     EXPECT_TRUE(pbrt_bvh_build(&b, &bvh));
     EXPECT_TRUE(bvh.n_nodes > 0);
-    EXPECT_TRUE(bvh.n_tri8_blocks > 0);
-    EXPECT_TRUE(bvh.n_alpha_blocks > 0);
     EXPECT_TRUE(bvh.n_hot_curves == 8);
-    EXPECT_TRUE(bvh.n_hot_blps == 2);
+    if (method == PBRT_ACCEL_KDTREE) {
+        EXPECT_TRUE(bvh.kd_nodes && bvh.kd_depth > 0);
+        EXPECT_EQ_I64(bvh.n_generic_prims, b.n_prims);
+    } else if (method == PBRT_ACCEL_SAH) {
+        EXPECT_TRUE(bvh.n_tri8_blocks > 0);
+        EXPECT_TRUE(bvh.n_alpha_blocks > 0);
+        EXPECT_TRUE(bvh.n_hot_blps == 2);
+    }
 
     /* Trace 2,000 rays (including 100 exact axis-aligned rays) with fixed alpha_u = 0.42f */
     PbrtRNG rng = pbrt_rng_make(555, 999);
@@ -1611,8 +1655,8 @@ static void test_cwbvh8_vs_bruteforce(void) {
         }
     }
 
-    c_printf("    CWBVH8 vs BF (2500 rays): hits=%d (tri=%d alpha=%d blp=%d an=%d curve=%d) mismatches=%d\n",
-             total_hits, hit_opaque_tri, hit_alpha_tri, hit_blp, hit_analytic, hit_curve, mismatches);
+    c_printf("    Accelerator %d vs BF (2500 rays): hits=%d (tri=%d alpha=%d blp=%d an=%d curve=%d) mismatches=%d\n",
+             (int)method, total_hits, hit_opaque_tri, hit_alpha_tri, hit_blp, hit_analytic, hit_curve, mismatches);
     EXPECT_EQ_I64(mismatches, 0);
     EXPECT_TRUE(hit_opaque_tri > 200);
     EXPECT_TRUE(hit_alpha_tri > 100);
@@ -1626,6 +1670,13 @@ static void test_cwbvh8_vs_bruteforce(void) {
     pbrt_trimesh_destroy(&alpha_grid_checker);
     pbrt_trimesh_destroy(&alpha_grid_grad);
     pbrt_trimesh_destroy(&alpha_grid_zero);
+}
+
+static void test_cwbvh8_vs_bruteforce(void) {
+    check_cwbvh8_vs_bruteforce(PBRT_ACCEL_SAH);
+    check_cwbvh8_vs_bruteforce(PBRT_ACCEL_MIDDLE);
+    check_cwbvh8_vs_bruteforce(PBRT_ACCEL_EQUAL);
+    check_cwbvh8_vs_bruteforce(PBRT_ACCEL_KDTREE);
 }
 
 /* ============================================================================
@@ -1669,7 +1720,7 @@ static void test_instance_point_bounds(void) {
     pbrt_bvh_destroy(&blas);
 }
 
-static void test_tlas_blas_instancing(void) {
+static void check_tlas_blas_instancing(PbrtAccelMethod method) {
     /* 1 BLAS: Loop-subdivided unit cube (48 tris) */
     PbrtTriangleMesh cube = {};
     make_box_trimesh(vec3(-PBRT_F(0.5), -PBRT_F(0.5), -PBRT_F(0.5)), vec3(PBRT_F(0.5), PBRT_F(0.5), PBRT_F(0.5)), &cube);
@@ -1711,6 +1762,7 @@ static void test_tlas_blas_instancing(void) {
     pbrt_bvh_builder_init(&tb);
     for (i32 i = 0; i < 5; ++i)
         pbrt_bvh_builder_add_instance(&tb, &insts[i]);
+    tb.options = accel_options(method);
     PbrtBVH tlas = {};
     EXPECT_TRUE(pbrt_bvh_build(&tb, &tlas));
     EXPECT_EQ_I64(tlas.n_hot_instances, 5);
@@ -1852,6 +1904,11 @@ static void test_tlas_blas_instancing(void) {
         pbrt_bvh_destroy(&bm);
         pbrt_bvh_builder_destroy(&mb);
     }
+}
+
+static void test_tlas_blas_instancing(void) {
+    check_tlas_blas_instancing(PBRT_ACCEL_SAH);
+    check_tlas_blas_instancing(PBRT_ACCEL_KDTREE);
 }
 
 /* ============================================================================
@@ -2212,7 +2269,7 @@ static void test_fp64_high_offset_precision(void) {
 }
 #endif
 
-static void test_cwbvh8_subnormal_slabs(void) {
+static void check_cwbvh8_subnormal_slabs(PbrtAccelMethod method) {
     // A nonzero direction whose reciprocal overflows crosses x=0 at t=1.
 #ifdef PBRT_FLOAT_AS_DOUBLE
     const Float delta = 0x1p-1026;
@@ -2225,6 +2282,7 @@ static void test_cwbvh8_subnormal_slabs(void) {
     PbrtBVHBuilder bb;
     pbrt_bvh_builder_init(&bb);
     pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
+    bb.options = accel_options(method);
     PbrtBVH bvh;
     EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
     const struct { i32 origin, direction; bool hits; } cases[] = {
@@ -2242,6 +2300,11 @@ static void test_cwbvh8_subnormal_slabs(void) {
     }
     pbrt_bvh_destroy(&bvh);
     pbrt_bvh_builder_destroy(&bb);
+}
+
+static void test_cwbvh8_subnormal_slabs(void) {
+    check_cwbvh8_subnormal_slabs(PBRT_ACCEL_SAH);
+    check_cwbvh8_subnormal_slabs(PBRT_ACCEL_KDTREE);
 }
 
 static void test_cwbvh8_slab_cancellation(void) {
@@ -2331,6 +2394,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
     TEST_RUN(cwbvh8_coincident_order);
+    TEST_RUN(shared_edge_order);
     TEST_RUN(cwbvh8_partition_ties);
     TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);

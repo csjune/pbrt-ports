@@ -204,6 +204,9 @@ static_assert(sizeof(PbrtHotInstance) == 256, "PbrtHotInstance must be 256 bytes
 
 struct PbrtBVH {
     PbrtCWBVH8Node *nodes;
+    struct PbrtKdNode *kd_nodes;
+    u32 *kd_indices;
+    u32 kd_depth;
     u32             n_nodes;
     Bounds3f        world_bounds;
 
@@ -266,7 +269,23 @@ struct PbrtBVH {
     bool root_leaf_only;
 };
 
+typedef enum {
+    PBRT_ACCEL_SAH,
+    PBRT_ACCEL_MIDDLE,
+    PBRT_ACCEL_EQUAL,
+    PBRT_ACCEL_KDTREE,
+} PbrtAccelMethod;
+
+typedef struct {
+    PbrtAccelMethod method;
+    u32 max_node_prims;
+    i32 isect_cost, traversal_cost, max_depth;
+    Float empty_bonus;
+} PbrtAccelOptions;
+
 typedef struct PbrtBVHBuilder {
+    PbrtAccelOptions options;
+
     PbrtShapeGroup               *groups;
     u32                           n_groups, cap_groups;
 

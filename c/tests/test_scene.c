@@ -258,6 +258,43 @@ static void test_ply_extreme_edges(void) {
     sys_unlink(mesh_path);
 }
 
+static void test_accelerator_choice(void) {
+    const char *options[] = {
+        "\"bvh\" \"string splitmethod\" \"equal\" \"integer maxnodeprims\" 1",
+        "\"bvh\" \"string splitmethod\" \"middle\"",
+        "\"kdtree\" \"integer maxprims\" 1 \"integer maxdepth\" 1",
+        "\"kdtree\" \"integer maxprims\" 4",
+    };
+    for (i32 i = 0; i < 4; ++i) {
+        char src[1024];
+        c_snprintf(src, sizeof(src),
+            "Accelerator %s\nWorldBegin\n"
+            "Shape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 1 1 4]\n"
+            "Shape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 1 4 -1 1 4]\n"
+            "Translate 4 0 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4]\n"
+            "Translate 1 0 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4]\n",
+            options[i]);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        opts.compact_meshes = true;
+        bool built = pbrt_scene_build_string(src, strlen(src), "accelerator.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(built);
+        if (!built) continue;
+        EXPECT_TRUE((scene.bvh->kd_nodes != nullptr) == (i >= 2));
+        if (i == 2) EXPECT_EQ_I64(scene.bvh->kd_depth, 1);
+        if (i == 3) EXPECT_EQ_I64(scene.bvh->kd_depth, 0);
+        const Ray r = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+        SurfaceInteraction si = {};
+        Float t = 0;
+        EXPECT_TRUE(pbrt_scene_intersect(&scene, r, PBRT_INF, 0, &si, &t));
+        EXPECT_TRUE(t == 4);
+        EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, r, 3, 0));
+        EXPECT_TRUE(pbrt_scene_intersect_p(&scene, r, PBRT_INF, 0));
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_inline_normal_weights(void) {
     // As for PLY meshes, use the inverse transpose before interpolation,
     // but only normalize the interpolated normal. Halfway between (0,0,2)
@@ -1312,6 +1349,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
         TEST_RUN(ply_extreme_edges);
+        TEST_RUN(accelerator_choice);
         TEST_RUN(inline_normal_weights);
         TEST_RUN(ptex_texture_scene);
         TEST_RUN(realistic_camera_file_loc_lifetime);

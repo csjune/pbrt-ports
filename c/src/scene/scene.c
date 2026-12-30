@@ -690,6 +690,7 @@ typedef struct SceneBuilder {
     const char          *cam_medium_name;
     PbrtFileLoc          cam_loc;
     bool                 has_camera;
+    PbrtAccelOptions     accelerator;
     const char          *sampler_name;
     PbrtParamList        sampler_params;
     const char          *integrator_name;
@@ -1139,6 +1140,30 @@ static void cb_sampler(void *user, const char *name, const PbrtParamList *params
     (void)loc;
     b->sampler_name = arena_strdup(&b->arena, name ? name : "zsobol");
     (void)clone_merged_param_list(&b->arena, nullptr, params, &b->sampler_params);
+}
+
+static void cb_accelerator(void *user, const char *name, const PbrtParamList *params, PbrtFileLoc loc) {
+    SceneBuilder *b = (SceneBuilder *)user;
+    (void)loc;
+    if (c_streq(name, "kdtree")) {
+        i32 n = pbrt_param_get_one_int(params, "maxprims", 1);
+        b->accelerator = (PbrtAccelOptions){
+            .method = PBRT_ACCEL_KDTREE,
+            .max_node_prims = n > 0 ? (u32)n : 1u,
+            .isect_cost = pbrt_param_get_one_int(params, "intersectcost", 5),
+            .traversal_cost = pbrt_param_get_one_int(params, "traversalcost", 1),
+            .max_depth = pbrt_param_get_one_int(params, "maxdepth", -1),
+            .empty_bonus = pbrt_param_get_one_float(params, "emptybonus", PBRT_F(0.5)),
+        };
+    } else {
+        const char *sm = pbrt_param_get_one_string(params, "splitmethod", "sah");
+        i32 n = pbrt_param_get_one_int(params, "maxnodeprims", 4);
+        b->accelerator = (PbrtAccelOptions){
+            .method = c_streq(sm, "equal") ? PBRT_ACCEL_EQUAL :
+                      c_streq(sm, "middle") ? PBRT_ACCEL_MIDDLE : PBRT_ACCEL_SAH,
+            .max_node_prims = n > 0 ? (u32)(n < 255 ? n : 255) : 4u,
+        };
+    }
 }
 
 static void cb_integrator(void *user, const char *name, const PbrtParamList *params, PbrtFileLoc loc) {
@@ -2079,6 +2104,7 @@ static void setup_parser_target(PbrtParserTarget *t, SceneBuilder *b) {
     t->on_film                = cb_film;
     t->on_camera              = cb_camera;
     t->on_sampler             = cb_sampler;
+    t->on_accelerator         = cb_accelerator;
     t->on_integrator          = cb_integrator;
     t->on_pixel_filter        = cb_pixel_filter;
     t->on_world_begin         = cb_world_begin;
@@ -4531,6 +4557,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     /* 2. Materialize all world shapes + area lights into TLAS builder. */
     PbrtBVHBuilder tlas_b;
     pbrt_bvh_builder_init(&tlas_b);
+    tlas_b.options = b->accelerator;
     i64 n_world_shapes_saved = (i64)b->n_world_shapes;
     for (i32 i = 0; i < b->n_world_shapes; ++i) {
         materialize_shape(b, s, &b->world_shapes[i], &tlas_b, &ms, &lv, false);

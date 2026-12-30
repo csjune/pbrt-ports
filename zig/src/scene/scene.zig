@@ -3328,7 +3328,7 @@ fn buildOneFloatTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const Pe
         const t1 = try getFloatTexParam(b, ts, pl, "tex1", 0.0, true, pt.loc);
         const t2 = try getFloatTexParam(b, ts, pl, "tex2", 1.0, true, pt.loc);
         var dir = pl.getOneVector3("dir", Vec3.init(0.0, 1.0, 0.0));
-        dir = pt.render_from_tex.applyVec(dir).norm();
+        dir = pt.render_from_tex.applyVec(dir);
         return ts.addFloatDirectionMix(alloc, t1, t2, dir);
     }
     if (std.mem.eql(u8, tn, "bilerp")) {
@@ -3372,7 +3372,7 @@ fn buildOneFloatTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const Pe
         const oct = pl.getOneInt("octaves", 8);
         const omega = pl.getOneFloat("roughness", 0.5);
         const sc = pl.getOneFloat("scale", 1.0);
-        const variation = pl.getOneFloat("variation", 0.2);
+        const variation = pl.getOneFloat("variation", @as(f32, 0.2));
         return ts.addFloatMarble(alloc, buildMap3D(&pt.render_from_tex), oct, omega, sc, variation);
     }
     if (std.mem.eql(u8, tn, "imagemap")) {
@@ -3422,7 +3422,7 @@ fn buildOneSpecTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const Pen
         const t1 = try getSpecTexParam(b, ts, pl, "tex1", stype, cs, 0.0, true, pt.loc);
         const t2 = try getSpecTexParam(b, ts, pl, "tex2", stype, cs, 1.0, true, pt.loc);
         var dir = pl.getOneVector3("dir", Vec3.init(0.0, 1.0, 0.0));
-        dir = pt.render_from_tex.applyVec(dir).norm();
+        dir = pt.render_from_tex.applyVec(dir);
         return ts.addSpecDirectionMix(alloc, t1, t2, dir);
     }
     if (std.mem.eql(u8, tn, "bilerp")) {
@@ -3466,7 +3466,7 @@ fn buildOneSpecTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const Pen
         const oct = pl.getOneInt("octaves", 8);
         const omega = pl.getOneFloat("roughness", 0.5);
         const sc = pl.getOneFloat("scale", 1.0);
-        const variation = pl.getOneFloat("variation", 0.2);
+        const variation = pl.getOneFloat("variation", @as(f32, 0.2));
         return ts.addSpecMarble(alloc, buildMap3D(&pt.render_from_tex), oct, omega, sc, variation);
     }
     if (std.mem.eql(u8, tn, "imagemap")) {

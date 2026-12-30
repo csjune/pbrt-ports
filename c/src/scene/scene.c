@@ -2643,7 +2643,7 @@ static i32 build_one_float_tex(const SceneBuilder *b, PbrtTextureStore *ts, cons
         i32 t1 = get_float_tex_param(b, ts, pl, "tex1", PBRT_F(0.0), true, pt->loc);
         i32 t2 = get_float_tex_param(b, ts, pl, "tex2", PBRT_F(1.0), true, pt->loc);
         Vec3f dir = pbrt_param_get_one_vector3(pl, "dir", vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)));
-        dir = v3_norm(xf_vec(&pt->render_from_tex, dir));
+        dir = xf_vec(&pt->render_from_tex, dir);
         return pbrt_tex_add_float_directionmix(ts, t1, t2, dir);
     }
     if (c_streq(tn, "bilerp")) {
@@ -2687,7 +2687,7 @@ static i32 build_one_float_tex(const SceneBuilder *b, PbrtTextureStore *ts, cons
         i32 oct   = pbrt_param_get_one_int(pl, "octaves", 8);
         Float omega = pbrt_param_get_one_float(pl, "roughness", PBRT_F(0.5));
         Float sc    = pbrt_param_get_one_float(pl, "scale", PBRT_F(1.0));
-        Float var   = pbrt_param_get_one_float(pl, "variation", PBRT_F(0.2));
+        Float var   = pbrt_param_get_one_float(pl, "variation", 0.2f);
         return pbrt_tex_add_float_marble(ts, build_map3d(&pt->render_from_tex), oct, omega, sc, var);
     }
     if (c_streq(tn, "imagemap")) {
@@ -2738,7 +2738,7 @@ static i32 build_one_spec_tex(const SceneBuilder *b, PbrtTextureStore *ts, const
         i32 t1 = get_spec_tex_param(b, ts, pl, "tex1", stype, cs, PBRT_F(0.0), true, pt->loc);
         i32 t2 = get_spec_tex_param(b, ts, pl, "tex2", stype, cs, PBRT_F(1.0), true, pt->loc);
         Vec3f dir = pbrt_param_get_one_vector3(pl, "dir", vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)));
-        dir = v3_norm(xf_vec(&pt->render_from_tex, dir));
+        dir = xf_vec(&pt->render_from_tex, dir);
         return pbrt_tex_add_spec_directionmix(ts, t1, t2, dir);
     }
     if (c_streq(tn, "bilerp")) {
@@ -2782,7 +2782,7 @@ static i32 build_one_spec_tex(const SceneBuilder *b, PbrtTextureStore *ts, const
         i32 oct   = pbrt_param_get_one_int(pl, "octaves", 8);
         Float omega = pbrt_param_get_one_float(pl, "roughness", PBRT_F(0.5));
         Float sc    = pbrt_param_get_one_float(pl, "scale", PBRT_F(1.0));
-        Float var   = pbrt_param_get_one_float(pl, "variation", PBRT_F(0.2));
+        Float var   = pbrt_param_get_one_float(pl, "variation", 0.2f);
         return pbrt_tex_add_spec_marble(ts, build_map3d(&pt->render_from_tex), oct, omega, sc, var);
     }
     if (c_streq(tn, "imagemap")) {

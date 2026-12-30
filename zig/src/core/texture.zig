@@ -719,9 +719,9 @@ pub inline fn wrinkled(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octave
 }
 
 const marble_colors = [9]Vec3{
-    Vec3.init(0.58, 0.58, 0.60), Vec3.init(0.58, 0.58, 0.60), Vec3.init(0.58, 0.58, 0.60),
-    Vec3.init(0.50, 0.50, 0.50), Vec3.init(0.60, 0.59, 0.58), Vec3.init(0.58, 0.58, 0.60),
-    Vec3.init(0.58, 0.58, 0.60), Vec3.init(0.20, 0.20, 0.33), Vec3.init(0.58, 0.58, 0.60),
+    Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)), Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)), Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)),
+    Vec3.init(@as(f32, 0.50), @as(f32, 0.50), @as(f32, 0.50)), Vec3.init(@as(f32, 0.60), @as(f32, 0.59), @as(f32, 0.58)), Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)),
+    Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)), Vec3.init(@as(f32, 0.20), @as(f32, 0.20), @as(f32, 0.33)), Vec3.init(@as(f32, 0.58), @as(f32, 0.58), @as(f32, 0.60)),
 };
 
 pub fn marbleRgb(p_in: Vec3, dpdx: Vec3, dpdy: Vec3, octaves: i32, omega: Float, scale: Float, variation: Float) Vec3 {
@@ -2752,8 +2752,8 @@ pub const TextureStore = struct {
             .bilerp => |bl| {
                 const c2 = bl.map2d.eval(ctx);
                 return (1.0 - c2.st.x) * (1.0 - c2.st.y) * bl.v00 +
-                    (1.0 - c2.st.x) * c2.st.y * bl.v01 +
                     c2.st.x * (1.0 - c2.st.y) * bl.v10 +
+                    (1.0 - c2.st.x) * c2.st.y * bl.v01 +
                     c2.st.x * c2.st.y * bl.v11;
             },
             .checkerboard => |ck| {
@@ -2845,8 +2845,8 @@ pub const TextureStore = struct {
                 const s10 = self.evalSpectrum(bl.t10, ctx, swl);
                 const s11 = self.evalSpectrum(bl.t11, ctx, swl);
                 return s00 * spec.specSplat((1.0 - c2.st.x) * (1.0 - c2.st.y)) +
-                    s01 * spec.specSplat((1.0 - c2.st.x) * c2.st.y) +
                     s10 * spec.specSplat(c2.st.x * (1.0 - c2.st.y)) +
+                    s01 * spec.specSplat((1.0 - c2.st.x) * c2.st.y) +
                     s11 * spec.specSplat(c2.st.x * c2.st.y);
             },
             .checkerboard => |ck| {
@@ -2970,11 +2970,13 @@ fn evalCheckerWeight(
 fn insidePolkaDot(st: Vec2) bool {
     const s_cell = m.cfFloor(st.x + 0.5);
     const t_cell = m.cfFloor(st.y + 0.5);
-    if (noise3(Vec3.init(s_cell + 0.5, t_cell + 0.5, 0.5)) > 0.0) {
-        const radius: Float = 0.35;
+    const sf: f32 = @floatCast(s_cell);
+    const tf: f32 = @floatCast(t_cell);
+    if (noise3(Vec3.init(sf + 0.5, tf + 0.5, 0.5)) > 0.0) {
+        const radius: Float = @as(f32, 0.35);
         const max_shift: Float = 0.5 - radius;
-        const s_center = s_cell + max_shift * noise3(Vec3.init(s_cell + 1.5, t_cell + 2.8, 0.5));
-        const t_center = t_cell + max_shift * noise3(Vec3.init(s_cell + 4.5, t_cell + 9.8, 0.5));
+        const s_center = sf + max_shift * noise3(Vec3.init(sf + 1.5, tf + 2.8, 0.5));
+        const t_center = tf + max_shift * noise3(Vec3.init(sf + 4.5, tf + 9.8, 0.5));
         const d = Vec2.init(st.x - s_center, st.y - t_center);
         if (d.lenSq() < radius * radius) return true;
     }

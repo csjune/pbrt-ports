@@ -2077,11 +2077,11 @@ static Float eval_checker_weight(bool is_3d, PbrtCheckerAA aa, const PbrtTexMapp
 static bool inside_polka_dot(Vec2f st) {
     Float s_cell = cf_floor(st.x + PBRT_F(0.5));
     Float t_cell = cf_floor(st.y + PBRT_F(0.5));
-    if (pbrt_noise3(vec3(s_cell + PBRT_F(0.5), t_cell + PBRT_F(0.5), PBRT_F(0.5))) > PBRT_F(0.0)) {
-        constexpr Float radius = PBRT_F(0.35);
+    if (pbrt_noise3(vec3((float)s_cell + 0.5f, (float)t_cell + 0.5f, PBRT_F(0.5))) > PBRT_F(0.0)) {
+        constexpr Float radius = 0.35f;
         constexpr Float max_shift = PBRT_F(0.5) - radius;
-        Float s_center = s_cell + max_shift * pbrt_noise3(vec3(s_cell + PBRT_F(1.5), t_cell + PBRT_F(2.8), PBRT_F(0.5)));
-        Float t_center = t_cell + max_shift * pbrt_noise3(vec3(s_cell + PBRT_F(4.5), t_cell + PBRT_F(9.8), PBRT_F(0.5)));
+        Float s_center = s_cell + max_shift * pbrt_noise3(vec3((float)s_cell + 1.5f, (float)t_cell + 2.8f, PBRT_F(0.5)));
+        Float t_center = t_cell + max_shift * pbrt_noise3(vec3((float)s_cell + 4.5f, (float)t_cell + 9.8f, PBRT_F(0.5)));
         Vec2f d = vec2(st.x - s_center, st.y - t_center);
         if (v2_len_sq(d) < radius * radius) return true;
     }
@@ -2091,9 +2091,9 @@ static bool inside_polka_dot(Vec2f st) {
 static Vec3f eval_marble_rgb(const PbrtTexMapping3D *map3d, i32 octaves, Float omega,
                              Float scale, Float variation, const PbrtTexEvalCtx *ctx) {
     static const Vec3f colors[9] = {
-        { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) }, { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) }, { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) },
-        { PBRT_F(0.50), PBRT_F(0.50), PBRT_F(0.50) }, { PBRT_F(0.60), PBRT_F(0.59), PBRT_F(0.58) }, { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) },
-        { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) }, { PBRT_F(0.20), PBRT_F(0.20), PBRT_F(0.33) }, { PBRT_F(0.58), PBRT_F(0.58), PBRT_F(0.60) }
+        { 0.58f, 0.58f, 0.60f }, { 0.58f, 0.58f, 0.60f }, { 0.58f, 0.58f, 0.60f },
+        { 0.50f, 0.50f, 0.50f }, { 0.60f, 0.59f, 0.58f }, { 0.58f, 0.58f, 0.60f },
+        { 0.58f, 0.58f, 0.60f }, { 0.20f, 0.20f, 0.33f }, { 0.58f, 0.58f, 0.60f }
     };
     Vec3f p, dpdx, dpdy;
     pbrt_map3d_eval(map3d, ctx, &p, &dpdx, &dpdy);
@@ -2159,8 +2159,8 @@ Float pbrt_tex_eval_float(const PbrtTextureStore *store, i32 tex_id, const PbrtT
         Vec2f st, dx, dy;
         pbrt_map2d_eval(&t->bilerp.map2d, ctx, &st, &dx, &dy);
         return (PBRT_F(1.0) - st.x) * (PBRT_F(1.0) - st.y) * t->bilerp.v00 +
-               (PBRT_F(1.0) - st.x) * st.y * t->bilerp.v01 +
                st.x * (PBRT_F(1.0) - st.y) * t->bilerp.v10 +
+               (PBRT_F(1.0) - st.x) * st.y * t->bilerp.v01 +
                st.x * st.y * t->bilerp.v11;
     }
     case PBRT_TEX_CHECKERBOARD: {
@@ -2267,8 +2267,8 @@ SampledSpectrum pbrt_tex_eval_spectrum(const PbrtTextureStore *store, i32 tex_id
         SampledSpectrum s10 = pbrt_tex_eval_spectrum(store, t->bilerp.t10, ctx, swl);
         SampledSpectrum s11 = pbrt_tex_eval_spectrum(store, t->bilerp.t11, ctx, swl);
         return s00 * ((PBRT_F(1.0) - st.x) * (PBRT_F(1.0) - st.y)) +
-               s01 * ((PBRT_F(1.0) - st.x) * st.y) +
                s10 * (st.x * (PBRT_F(1.0) - st.y)) +
+               s01 * ((PBRT_F(1.0) - st.x) * st.y) +
                s11 * (st.x * st.y);
     }
     case PBRT_TEX_CHECKERBOARD: {

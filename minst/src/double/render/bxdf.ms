@@ -312,7 +312,7 @@ pub fn material_bake(mp: usize, textures: usize, n_tex: i32) {
             let bn22: f64 = bn11 * bn11
             let hs0: f64 = 0.26499998569488525 * bn
             let hs1: f64 = hs0 + (1.194000005722046 * bn2)
-            let sv_h: f64 = 0.6266570686577501 * (hs1 + (5.372000217437744 * bn22))
+            let sv_h: f64 = 0.6266570687294006 * (hs1 + (5.372000217437744 * bn22))
             let extents: rec.F64F64Result = hair_cdf_limits(sv_h)
             let cdf_min: f64 = extents.a
             let cdf_max: f64 = extents.b
@@ -637,7 +637,7 @@ fn hair_setup(mp: usize, eum: f64, phe: f64, alpha_deg: f64, bm_in: f64, bn_in: 
     let bn22: f64 = bn11 * bn11
     let s0: f64 = 0.26499998569488525 * bn
     let s1: f64 = s0 + (1.194000005722046 * bn2)
-    mem.store_f64(out_s, 0.6266570686577501 * (s1 + (5.372000217437744 * bn22)))
+    mem.store_f64(out_s, 0.6266570687294006 * (s1 + (5.372000217437744 * bn22)))
     let sa0: f64 = ffi.lml_sin(alpha_deg * 0.017453292519943295)
     let sa02: f64 = sa0 * sa0
     let ca0: f64 = ffi.lml_safe_sqrt_f64(1.0 - sa02)

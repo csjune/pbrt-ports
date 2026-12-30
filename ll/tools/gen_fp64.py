@@ -251,7 +251,7 @@ LIB_HEX_CONST_MAP: dict[str, str] = {
     "f0x4008CCCCC0000000": "f0x4008CCCCCCCCCCCD",  # 3.1
     "f0x3FE45F3060000000": "f0x3FE45F306DC9C883",  # 2/Pi
     "f0x403921FB60000000": "f0x403921FB54442D18",  # 8*Pi
-    "f0x3FE40D9320000000": "f0x3FE40D931FF62705",  # sqrt(Pi/8)
+    # HairBxDF uses the FP32 literal 0.626657069f even in a double build.
     "f0x3FF0F876C0000000": "f0x3FF0F876CCDF6CDA",  # 3*sqrt(2)/4
     "f0x3FCB367A00000000": "f0x3FCB367A0F9096BC",  # 0.2126
     "f0x3FE6E2EB20000000": "f0x3FE6E2EB1C432CA5",  # 0.7152
@@ -1502,9 +1502,26 @@ done:
   ret double %avg
 }
 """ + s
-    s = must_replace(s, "%tail.wz, f0x3FD19E5100000000", "%tail.wz, f0x3FD1A56A1DF42621", "test_phase5.ll v4 hair wz")
-    s = must_replace(s, "%tail.f, f0x3F464E7E20000000", "%tail.f, f0x3F465B1BD9591840", "test_phase5.ll v4 hair f")
-    s = must_replace(s, "%tail.pdf, f0x3F32C3A720000000", "%tail.pdf, f0x3F32D5D5C5510632", "test_phase5.ll v4 hair pdf")
+    # HairBxDF inputs are promoted from the single-precision fixture, then
+    # clamped by the material in native precision. Keep v4's FP64 results.
+    for old, reference in (
+        ("f0x40708511C0000000", "f0x407078D25F25B0F8"),
+        ("f0x406A6E82E0000000", "f0x406A5AEA386CA280"),
+        ("f0x4025C9FE60000000", "f0x4025C9FDFB21AA86"),
+        ("f0x40216E6520000000", "f0x40216E64CD4354D1"),
+        ("f0x401AA42440000000", "f0x401AA423AD102D9E"),
+        ("f0x4015501D00000000", "f0x4015501C8FC75ED4"),
+        ("f0x4005A46F40000000", "f0x4005A46F3166E14A"),
+        ("f0x4001505900000000", "f0x40015058F8A66412"),
+        ("f0x3FF36FD1A0000000", "f0x3FF36FD1D0C91D96"),
+        ("f0x3FEF194F80000000", "f0x3FEF194FBC3B5010"),
+        ("f0x3FD19E5100000000", "f0x3FD1A56A1DDF76C3"),
+        ("f0x3F464EB5A0000000", "f0x3F465B535089860C"),
+        ("f0x3F32C3D5E0000000", "f0x3F32D6048055AC3A"),
+        ("f0xBFDC718F60000000", "f0xBFDC718F615C9C2E"),
+        ("f0xBFEAB51DC0000000", "f0xBFEAB51DB5B860E8"),
+    ):
+        s = must_replace(s, old, reference, "test_phase5.ll hair reference")
     s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A00000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44A", "test_phase5.ll v4 curve t")
     s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
     # CPU v4 Point3fi intervals after the compensated cofactor inverse.
@@ -1517,8 +1534,8 @@ done:
         s,
         """  %fok = fcmp olt double %af, f0x3EC0C6F7A0000000
   %pok = fcmp olt double %ap, f0x3EC0C6F7A0000000""",
-        """  %fok = fcmp olt double %af, 5.0e-3
-  %pok = fcmp olt double %ap, 5.0e-3""",
+        """  %fok = fcmp olt double %af, 1.0e-12
+  %pok = fcmp olt double %ap, 1.0e-12""",
         "test_phase5.ll hair_bxdf tol",
     )
     # CPU v4 FP64 reference pixels for the same point and triangle lights.

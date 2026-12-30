@@ -751,11 +751,11 @@ entry:
   %out = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float f0x3F19999A, float f0x3F4CCCCD)
   %in = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float f0xBF19999A, float f0xBF4CCCCD)
   store float f0x3C23D70A, ptr %m7, align 4
-  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x43842A2E, float f0x435376B1)
+  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x4384288E, float f0x43537417)
   store float f0x3E4CCCCD, ptr %m7, align 4
-  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x412E543D, float f0x410B7697)
+  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x412E4FF3, float f0x410B7329)
   store float f0x3E99999A, ptr %m7, align 4
-  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x40D51C59, float f0x40AA7D14)
+  call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x40D52122, float f0x40AA80E8)
   store float f0x3F19999A, ptr %m7, align 4
   call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x402D237A, float f0x400A82C8)
   store float f0x3F800000, ptr %m7, align 4
@@ -781,13 +781,13 @@ entry:
   %tail.wz.abs = call float @llvm.fabs.f32(float %tail.wz.error)
   %tail.wz.ok = fcmp olt float %tail.wz.abs, f0x3649539C
   call void @p5_chk(i1 %tail.wz.ok)
-  %tail.f.error = fsub float %tail.f, f0x3A3273F1
+  %tail.f.error = fsub float %tail.f, f0x3A3275AD
   %tail.f.abs = call float @llvm.fabs.f32(float %tail.f.error)
-  %tail.f.ok = fcmp olt float %tail.f.abs, f0x33920765
+  %tail.f.ok = fcmp olt float %tail.f.abs, f0x3089705F
   call void @p5_chk(i1 %tail.f.ok)
-  %tail.pdf.error = fsub float %tail.pdf, f0x39961D39
+  %tail.pdf.error = fsub float %tail.pdf, f0x39961EAF
   %tail.pdf.abs = call float @llvm.fabs.f32(float %tail.pdf.error)
-  %tail.pdf.ok = fcmp olt float %tail.pdf.abs, f0x32F5AC11
+  %tail.pdf.ok = fcmp olt float %tail.pdf.abs, f0x3009705F
   call void @p5_chk(i1 %tail.pdf.ok)
 
   ; v4 CPU, h = 27/32. Rounding asin too early moves the sampled azimuth.

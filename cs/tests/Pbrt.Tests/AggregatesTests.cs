@@ -280,7 +280,7 @@ public class AggregatesTests
 
             // Transformed: same as intersecting the ray in primitive space
             Float tMax = Infinity;
-            Ray rp = renderFromPrimitive.ApplyInverse(r, ref tMax);
+            Ray rp = renderFromPrimitive.ApplyInverse(r, ref tMax, out Float offset);
             ShapeIntersection? si = tp.Intersect(r);
             ShapeIntersection? sip = bvh.Intersect(rp, tMax);
             Assert.Equal(sip.HasValue, si.HasValue);
@@ -288,7 +288,11 @@ public class AggregatesTests
             if (si.HasValue)
             {
                 ++nHits;
-                Assert.Equal(sip!.Value.tHit, si.Value.tHit);
+                // The parent t is the first limit that includes the local hit
+                // after advancing the origin into primitive space.
+                Float localT = sip!.Value.tHit;
+                Assert.True(si.Value.tHit - offset >= localT);
+                Assert.True(NextFloatDown(si.Value.tHit) - offset < localT);
                 Point3f p = renderFromPrimitive.Apply(sip.Value.intr.p());
                 Assert.True(Distance(p, si.Value.intr.p()) < 1e-3f);
             }

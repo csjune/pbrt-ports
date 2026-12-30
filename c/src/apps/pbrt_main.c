@@ -148,12 +148,12 @@ static const char *integrator_kind_name(PbrtIntegratorKind k, bool wf) {
     return "volpath";
 }
 
-static void dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
+static bool dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
                                 PbrtRenderStats *stats) {
     memset(stats, 0, sizeof(*stats));
     if (scene->use_wavefront || opts->use_wavefront) {
         pbrt_integrate_wavefront(scene, opts, stats);
-        return;
+        return true;
     }
     switch (scene->integrator.kind) {
     case PBRT_INTEGRATOR_VOLPATH:
@@ -181,14 +181,14 @@ static void dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
         pbrt_integrate_simple_path(scene, opts, stats);
         break;
     case PBRT_INTEGRATOR_SIMPLE_VOLPATH:
-        pbrt_integrate_simple_volpath(scene, opts, stats);
-        break;
+        return pbrt_integrate_simple_volpath(scene, opts, stats);
     case PBRT_INTEGRATOR_FUNCTION: // Handles its own report and preview before dispatch.
         break;
     case PBRT_INTEGRATOR_RANDOM_WALK:
         pbrt_integrate_random_walk(scene, opts, stats);
         break;
     }
+    return true;
 }
 
 int c_main(int argc, char **argv) {
@@ -484,7 +484,11 @@ int c_main(int argc, char **argv) {
 
     PbrtRenderStats stats;
     f64 t_render_start = sys_time_sec();
-    dispatch_integrator(&scene, &opts, &stats);
+    if (!dispatch_integrator(&scene, &opts, &stats)) {
+        pbrt_scene_destroy(&scene);
+        sys_parallel_cleanup();
+        return 1;
+    }
     f64 t_render_elapsed = sys_time_sec() - t_render_start;
     if (stats.render_time_sec <= 0.0)
         stats.render_time_sec = t_render_elapsed;

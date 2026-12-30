@@ -122,7 +122,7 @@
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 ; 192-byte (3 cache lines, zero false sharing) per-worker persistent NanoVDB accessor state across tiles!
 %struct.VolpathWorkerAcc = type { %struct.PbrtNanoVDBAccessor, %struct.PbrtNanoVDBAccessor, i32, [44 x i8] }
-%struct.VolpathRenderCtx = type { ptr, i32, float, %struct.PbrtCamMinDiff, ptr }
+%struct.VolpathRenderCtx = type { ptr, i32, float, %struct.PbrtCamMinDiff, ptr, i32 }
 ; Outlined BSSRDF step result: 0:L_out, 1:beta_sw, 2:ru_sss, 3:rl_sw, 4:sw_wi, 5:ok
 %struct.VolpathSssOut = type { <4 x float>, <4 x float>, <4 x float>, <4 x float>, %struct.Vec3f, i32 }
 
@@ -196,6 +196,9 @@ declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
+declare i32 @pbrt_resolve_mix_material_diff(ptr, i32, i32, ptr, ptr, %struct.TextureDiffs)
+declare i32 @pbrt_light_is_delta(ptr)
+declare void @pbrt_err(ptr)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
@@ -1036,6 +1039,117 @@ ret_fail_sss:
 ; Volumetric Path Radiance Estimator: @pbrt_volpath_li
 ; ============================================================================
 
+@simplevol_light_error = private unnamed_addr constant [77 x i8] c"pbrt: SimpleVolPathIntegrator only supports area and infinite light sources\0A\00", align 1
+@simplevol_surface_error = private unnamed_addr constant [67 x i8] c"pbrt: SimpleVolPathIntegrator doesn't support surface scattering.\0A\00", align 1
+
+define dso_local i1 @pbrt_simplevol_supported_lights(ptr %sc) nounwind {
+entry:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %lights = load ptr, ptr %lp, align 8
+  %count = load i32, ptr %np, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %test ]
+  %more = icmp slt i32 %i, %count
+  br i1 %more, label %test, label %ok
+test:
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i32 %i
+  %delta = call i32 @pbrt_light_is_delta(ptr %light)
+  %bad = icmp ne i32 %delta, 0
+  %next = add nuw nsw i32 %i, 1
+  br i1 %bad, label %unsupported, label %loop
+unsupported:
+  ret i1 false
+ok:
+  ret i1 true
+}
+
+; A null material passes through (0). A BSDF with no valid sample, including
+; black diffuse on an emitter, terminates normally (1). Scattering fails (-1).
+define dso_local i32 @pbrt_simplevol_surface(ptr %sc, ptr %si, ptr %samp, <4 x float> %lams, %struct.TextureDiffs %uv_diffs) nounwind {
+entry:
+  %replacement = alloca %struct.PbrtMaterial, align 32
+  %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %nmats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %mat = load i32, ptr %mat_p, align 4
+  %mats = load ptr, ptr %mats_p, align 8
+  %n_mats = load i32, ptr %nmats_p, align 4
+  %has_mat = icmp ult i32 %mat, %n_mats
+  %allocated = icmp ne ptr %mats, null
+  %available = and i1 %has_mat, %allocated
+  br i1 %available, label %resolve, label %boundary
+resolve:
+  %textures = load ptr, ptr %texs_p, align 8
+  %mat_id = call i32 @pbrt_resolve_mix_material_diff(ptr %mats, i32 %n_mats, i32 %mat, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs)
+  %valid = icmp ult i32 %mat_id, %n_mats
+  br i1 %valid, label %check, label %boundary
+check:
+  store i32 %mat_id, ptr %mat_p, align 4
+  %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %mat_id
+  %kind = load i32, ptr %mp, align 4
+  %interface = icmp eq i32 %kind, 6
+  br i1 %interface, label %boundary, label %check_bump
+boundary:
+  ret i32 0
+check_bump:
+  %flags_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
+  %flags = load i32, ptr %flags_p, align 4
+  %bump = and i32 %flags, -16
+  %has_bump = icmp ne i32 %bump, 0
+  br i1 %has_bump, label %do_bump, label %after_bump
+do_bump:
+  call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs)
+  br label %after_bump
+after_bump:
+  %force = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
+  br i1 %force, label %replace_bsdf, label %sample
+replace_bsdf:
+  call void @pbrt_prepare_diffuse(ptr %replacement, ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, ptr %samp)
+  br label %sample
+sample:
+  %active_mats = phi ptr [ %mats, %after_bump ], [ %replacement, %replace_bsdf ]
+  %active_id = phi i32 [ %mat_id, %after_bump ], [ 0, %replace_bsdf ]
+  %active_kind = phi i32 [ %kind, %after_bump ], [ 0, %replace_bsdf ]
+  %wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %ns_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %du_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
+  %wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %ns = load %struct.Vec3f, ptr %ns_p, align 4
+  %du = load %struct.Vec3f, ptr %du_p, align 4
+  %uc = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %subsurface = icmp eq i32 %active_kind, 10
+  br i1 %subsurface, label %dielectric, label %ordinary
+dielectric:
+  %lam0 = extractelement <4 x float> %lams, i32 0
+  %glass = call %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr %mp, %struct.Vec3f %ns, %struct.Vec3f %du, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, i32 0, float %lam0, i32 0)
+  br label %finish
+ordinary:
+  %uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %face_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
+  %position = load %struct.Vec3f, ptr %si, align 4
+  %uv = load %struct.Vec2f, ptr %uv_p, align 4
+  %face = load i32, ptr %face_p, align 4
+  %ordinary_bs = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %active_mats, i32 %active_id, ptr %textures, %struct.Vec3f %position, i32 %face, %struct.Vec3f %ns, %struct.Vec3f %du, %struct.Vec2f %uv, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 0, i32 0)
+  br label %finish
+finish:
+  %bs = phi %struct.BSDFSample [ %glass, %dielectric ], [ %ordinary_bs, %ordinary ]
+  %f = extractvalue %struct.BSDFSample %bs, 0
+  %pdf = extractvalue %struct.BSDFSample %bs, 2
+  %event = extractvalue %struct.BSDFSample %bs, 3
+  %event_ok = icmp ne i32 %event, 0
+  %pdf_ok = fcmp ogt float %pdf, 0.0
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %f)
+  %nonzero = icmp eq i32 %black, 0
+  %sampled = and i1 %event_ok, %pdf_ok
+  %scattering = and i1 %sampled, %nonzero
+  %action = select i1 %scattering, i32 -1, i32 1
+  ret i32 %action
+}
+
 ; SimpleVolPath samples a single wavelength with analog delta tracking.
 ; An event is a pass (0), a new ray (1), or termination with emission (2).
 %struct.SimpleVolEvent = type { i32, %struct.Vec3f, %struct.Vec3f, <4 x float> }
@@ -1137,7 +1251,7 @@ pass:
   ret %struct.SimpleVolEvent zeroinitializer
 }
 
-define internal <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl, ptr %samp, ptr %acc_d, ptr %acc_t, ptr %acc_id) nounwind {
+define internal <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl, ptr %samp, ptr %acc_d, ptr %acc_t, ptr %acc_id, ptr %ray_diff, ptr %cam_md, float %scale, ptr %failed) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 32
   call void @pbrt_swl_terminate_secondary_ptr(ptr %swl)
@@ -1147,9 +1261,8 @@ entry:
   %time = extractvalue %struct.Ray %ray0, 2
   %med0 = extractvalue %struct.Ray %ray0, 3
   %md_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
-  %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
-  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
-  %nmats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %has_diffs = icmp ne ptr %ray_diff, null
+  %camera = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
   %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
   %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
@@ -1244,25 +1357,32 @@ area:
   br label %material
 material:
   %surface_L = phi <4 x float> [ %L, %on_hit ], [ %lit, %area ]
-  %mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
-  %mat = load i32, ptr %mat_p, align 4
-  %mats = load ptr, ptr %mats_p, align 8
-  %n_mats = load i32, ptr %nmats_p, align 4
-  %has_mat = icmp ult i32 %mat, %n_mats
-  br i1 %has_mat, label %resolve, label %boundary
-resolve:
-  %texs = load ptr, ptr %texs_p, align 8
-  %resolved = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat, ptr %texs, ptr %si)
-  %has_bsdf = icmp ult i32 %resolved, %n_mats
-  br i1 %has_bsdf, label %check, label %boundary
-check:
-  %mid = zext i32 %resolved to i64
-  %mat_ptr = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %mid
-  %kind = load i32, ptr %mat_ptr, align 4
-  %interface = icmp eq i32 %kind, 6
-  br i1 %interface, label %boundary, label %finish
+  br i1 %has_diffs, label %project, label %sample
+project:
+  %pair = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %ray_diff)
+  %uv0 = extractvalue { %struct.TextureDiffs, i1 } %pair, 0
+  %ok = extractvalue { %struct.TextureDiffs, i1 } %pair, 1
+  br i1 %ok, label %sample, label %approximate
+approximate:
+  %uv1 = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %camera, ptr %cam_md, float %scale, ptr %si, float %time)
+  br label %sample
+sample:
+  %diffs = phi %struct.TextureDiffs [ zeroinitializer, %material ], [ %uv0, %project ], [ %uv1, %approximate ]
+  %action = call i32 @pbrt_simplevol_surface(ptr %sc, ptr %si, ptr %samp, <4 x float> %lams, %struct.TextureDiffs %diffs)
+  switch i32 %action, label %finish [
+    i32 -1, label %fail
+    i32 0, label %skip
+  ]
+fail:
+  store atomic i32 1, ptr %failed monotonic, align 4
+  br label %finish
 finish:
   ret <4 x float> %surface_L
+skip:
+  br i1 %has_diffs, label %skip_diffs, label %boundary
+skip_diffs:
+  call void @pbrt_skip_ray_diffs(ptr %si, ptr %ray_diff)
+  br label %boundary
 boundary:
   call void @pbrt_si_inherit_medium(ptr %si, i32 %med)
   %ray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
@@ -1271,7 +1391,7 @@ boundary:
   br label %bounce
 }
 
-define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible) nounwind {
+define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible, ptr captures(none) %failed) nounwind {
 entry:
   %diff_time = extractvalue %struct.Ray %ray0, 2
   %replacement = alloca %struct.PbrtMaterial, align 32
@@ -1339,7 +1459,16 @@ entry:
   %simple = icmp eq i32 %ik_v, 3
   br i1 %simple, label %simplevol, label %bounce_loop
 simplevol:
-  %simple_L = call <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl_p, ptr %samp, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  %have_md = icmp ne ptr %cam_md, null
+  %diff_ready = and i1 %have_md, %enable_diffs
+  %want_diffs = and i1 %diff_ready, %scene_tex
+  br i1 %want_diffs, label %simple_diffs, label %simple_start
+simple_diffs:
+  call void @pbrt_camera_ray_diffs(ptr %cam_li, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %ray_diff)
+  br label %simple_start
+simple_start:
+  %simple_rd = phi ptr [ null, %simplevol ], [ %ray_diff, %simple_diffs ]
+  %simple_L = call <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl_p, ptr %samp, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %simple_rd, ptr %cam_md, float %diff_scale, ptr %failed)
   ret <4 x float> %simple_L
 
 bounce_loop:
@@ -2148,7 +2277,9 @@ entry:
   store %struct.SampledWavelengths %swl, ptr %swl_a, align 16
   store i32 -1, ptr %acc_med, align 4
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
-  %r = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray0, ptr %swl_a, ptr %samp, i32 %hi, ptr %acc_d, ptr %acc_t, ptr %acc_med, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, float 0.0, ptr null, ptr null)
+  %failed = alloca i32, align 4
+  store i32 0, ptr %failed, align 4
+  %r = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray0, ptr %swl_a, ptr %samp, i32 %hi, ptr %acc_d, ptr %acc_t, ptr %acc_med, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, float 0.0, ptr null, ptr null, ptr %failed)
   ret <4 x float> %r
 }
 
@@ -2156,7 +2287,7 @@ entry:
 ; Parallel Tile Render Loop: @pbrt_render_volpath
 ; ============================================================================
 
-define internal void @volpath_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr readonly captures(none) %vctx) nounwind {
+define internal void @volpath_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i32 %tid, ptr captures(none) %vctx) nounwind {
 entry:
   %samp = alloca %struct.PbrtSampler, align 8
   %vis_storage = alloca %struct.Visible, align 16
@@ -2175,6 +2306,10 @@ entry:
   %has_iface = load i32, ptr %hi_p, align 4
   %diff_scale = load float, ptr %ds_p, align 4
   %wa_base = load ptr, ptr %wa_p, align 8
+  %failed = getelementptr inbounds %struct.VolpathRenderCtx, ptr %vctx, i64 0, i32 5
+  %integrator_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %integrator = load i32, ptr %integrator_p, align 4
+  %simple = icmp eq i32 %integrator, 3
 
   %has_wa = icmp ne ptr %wa_base, null
   %tid_ok = icmp ult i32 %tid, 128
@@ -2274,7 +2409,13 @@ s_loop:
   %acc = phi <4 x double> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
   %cell_p = phi ptr [ null, %x_prep ], [ %pix_cell, %x_load_pix ], [ %cell_p, %s_join ]
   %sdone = icmp sge i32 %si_idx, %spp
-  br i1 %sdone, label %x_flush, label %s_step
+  br i1 %sdone, label %x_flush, label %check_simple
+check_simple:
+  br i1 %simple, label %check_cancelled, label %s_step
+check_cancelled:
+  %status = load atomic i32, ptr %failed monotonic, align 4
+  %cancelled = icmp ne i32 %status, 0
+  br i1 %cancelled, label %done, label %s_step
 
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %si_idx, i32 0)
@@ -2303,7 +2444,7 @@ s_step:
   br i1 %w_cam_ok, label %s_trace, label %s_eval_done
 
 s_trace:
-  %L0 = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray, ptr %swl_a, ptr %samp, i32 %has_iface, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %u_lens, float %u_time, float %diff_scale, ptr %cam_md, ptr %visible)
+  %L0 = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray, ptr %swl_a, ptr %samp, i32 %has_iface, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %u_lens, float %u_time, float %diff_scale, ptr %cam_md, ptr %visible, ptr %failed)
   %vw_cam = call <4 x float> @splat4(float %w_cam)
   %L_scaled = fmul <4 x float> %L0, %vw_cam
   br label %s_eval_done
@@ -2347,10 +2488,23 @@ done:
   ret void
 }
 
-define dso_local void @pbrt_render_volpath_film(ptr %sc) nounwind {
-entry:
+define internal i1 @volpath_render_checked(ptr %sc) nounwind {
+start:
   %ctx = alloca %struct.VolpathRenderCtx, align 8
   %worker_accs = alloca [128 x %struct.VolpathWorkerAcc], align 64
+  %ip = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
+  %ik = load i32, ptr %ip, align 4
+  %simple = icmp eq i32 %ik, 3
+  br i1 %simple, label %check_lights, label %entry
+check_lights:
+  %supported = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  br i1 %supported, label %entry, label %bad_light
+bad_light:
+  call void @pbrt_err(ptr @simplevol_light_error)
+  ret i1 false
+entry:
+  %failed = getelementptr %struct.VolpathRenderCtx, ptr %ctx, i64 0, i32 5
+  store i32 0, ptr %failed, align 4
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %x0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 2
   %y0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 3
@@ -2400,13 +2554,30 @@ no_wa:
 
 run_tiles:
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @volpath_tile_worker, ptr %ctx)
+  %status = load atomic i32, ptr %failed monotonic, align 4
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %done, label %bad_surface
+bad_surface:
+  call void @pbrt_err(ptr @simplevol_surface_error)
+  ret i1 false
+done:
+  ret i1 true
+}
+
+define dso_local void @pbrt_render_volpath_film(ptr %sc) nounwind {
+entry:
+  %ok = call i1 @volpath_render_checked(ptr %sc)
   ret void
 }
 
 define dso_local i32 @pbrt_render_volpath(ptr %sc, ptr %out_override) nounwind {
 entry:
   %t0 = call i64 @lml_time_monotonic_ns()
-  call void @pbrt_render_volpath_film(ptr %sc)
+  %ok = call i1 @volpath_render_checked(ptr %sc)
+  br i1 %ok, label %write, label %fail
+fail:
+  ret i32 0
+write:
   %t1 = call i64 @lml_time_monotonic_ns()
   %dt_ns = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt_ns to double

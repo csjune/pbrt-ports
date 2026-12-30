@@ -4,7 +4,7 @@
  * Tests:
  *   1. Synthetic Cornell box cross-integrator parity:
  *      Path == VolPath == SimplePath == RandomWalk mean RGB within < 1.5%,
- *      SimpleVolPath & AO finite/accurate (cos_sample=true vs false),
+ *      SimpleVolPath rejects scattering surfaces, AO finite/accurate (cos_sample=true vs false),
  *      GBufferFilm VisibleSurface population, 0 NaNs/Infs.
  *   2. #557 multi-infinite-light (2 ImageInfiniteLights with non-zero compensated PDF)
  *      + participating medium test: verifies VolPath light transport linearity
@@ -225,12 +225,12 @@ static void test_cornell_cross_integrator_parity(void) {
     pbrt_integrate_random_walk(&scene, &opts_rw, &st_rw);
     FilmSummary s_rw = summarize_film(&scene.film, st_rw.splat_scale);
 
-    /* 5. SimpleVolPath (sees direct ceiling emission, 0 NaNs/Infs) */
+    /* 5. The Cornell walls return valid scattering samples. */
     PbrtSceneOptions opts_fast = opts;
-    opts_fast.spp_override = 32;
+    opts_fast.spp_override = 1;
     pbrt_film_reset(&scene.film);
-    pbrt_integrate_simple_volpath(&scene, &opts_fast, &st_svp);
-    FilmSummary s_svp = summarize_film(&scene.film, st_svp.splat_scale);
+    EXPECT_TRUE(!pbrt_integrate_simple_volpath(&scene, &opts_fast, &st_svp));
+    EXPECT_EQ_I64(st_svp.samples_completed, 0);
 
     /* 6. AO (cos_sample=true vs cos_sample=false) */
     scene.integrator.cos_sample = true;
@@ -261,9 +261,6 @@ static void test_cornell_cross_integrator_parity(void) {
     c_printf("    Cornell RandomWalk mean=(%.4f, %.4f, %.4f) diff_vs_vp=%.3f%% (%.3fs)\n",
              (f64)s_rw.mean_rgb.x, (f64)s_rw.mean_rgb.y, (f64)s_rw.mean_rgb.z,
              (f64)(d_rw_vp * 100.0f), st_rw.render_time_sec);
-    c_printf("    Cornell SimpleVP   mean=(%.4f, %.4f, %.4f) max=(%.3f, %.3f, %.3f)\n",
-             (f64)s_svp.mean_rgb.x, (f64)s_svp.mean_rgb.y, (f64)s_svp.mean_rgb.z,
-             (f64)s_svp.max_rgb.x, (f64)s_svp.max_rgb.y, (f64)s_svp.max_rgb.z);
     c_printf("    Cornell AO cos/uni mean1=(%.4f, %.4f, %.4f) mean2=(%.4f, %.4f, %.4f) diff=%.3f%%\n",
              (f64)s_ao1.mean_rgb.x, (f64)s_ao1.mean_rgb.y, (f64)s_ao1.mean_rgb.z,
              (f64)s_ao2.mean_rgb.x, (f64)s_ao2.mean_rgb.y, (f64)s_ao2.mean_rgb.z,
@@ -273,7 +270,6 @@ static void test_cornell_cross_integrator_parity(void) {
     EXPECT_EQ_I64(s_pt.nan_count + s_pt.inf_count, 0);
     EXPECT_EQ_I64(s_sp.nan_count + s_sp.inf_count, 0);
     EXPECT_EQ_I64(s_rw.nan_count + s_rw.inf_count, 0);
-    EXPECT_EQ_I64(s_svp.nan_count + s_svp.inf_count, 0);
     EXPECT_EQ_I64(s_ao1.nan_count + s_ao1.inf_count, 0);
     EXPECT_EQ_I64(s_ao2.nan_count + s_ao2.inf_count, 0);
 
@@ -281,7 +277,6 @@ static void test_cornell_cross_integrator_parity(void) {
     EXPECT_TRUE(d_pt_vp < 0.015f);
     EXPECT_TRUE(d_sp_vp < 0.015f);
     EXPECT_TRUE(d_rw_vp < 0.015f);
-    EXPECT_TRUE(s_svp.max_rgb.x > 1.0f);
     EXPECT_TRUE(s_ao1.mean_rgb.x > 0.1f && s_ao1.mean_rgb.x < 1.0f);
     EXPECT_TRUE(d_ao < 0.015f);
     EXPECT_TRUE(st_vp.total_rays > 0 && st_vp.samples_completed == 32 * 32 * 256);
@@ -536,7 +531,7 @@ static void test_535_zero_sigma_and_sparse_media(void) {
         PbrtSceneOptions opts_svp = opts;
         opts_svp.spp_override = 256;
         pbrt_film_reset(&sc.film);
-        pbrt_integrate_simple_volpath(&sc, &opts_svp, &st_svp);
+        EXPECT_TRUE(pbrt_integrate_simple_volpath(&sc, &opts_svp, &st_svp));
         FilmSummary s_svp = summarize_film(&sc.film, st_svp.splat_scale);
 
         f32 d_vs = rel_diff_rgb(s_vp.mean_rgb, s_svp.mean_rgb);

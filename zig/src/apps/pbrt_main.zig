@@ -441,6 +441,14 @@ pub fn main(init: std.process.Init) !u8 {
     const t_render_start = thread.monotonicSeconds();
     integ.dispatch(&scene, &opts, &stats) catch |err| switch (err) {
         error.UnsupportedSpectralFilm => return 1,
+        error.UnsupportedSimpleVolPathLight => {
+            fs.writeStderr("pbrt: SimpleVolPathIntegrator only supports area and infinite light sources\n");
+            return 1;
+        },
+        error.UnsupportedSurfaceScattering => {
+            fs.writeStderr("pbrt: SimpleVolPathIntegrator doesn't support surface scattering.\n");
+            return 1;
+        },
         else => {
             writeErrFmt("pbrt: rendering failed: {s}\n", .{@errorName(err)});
             return 1;

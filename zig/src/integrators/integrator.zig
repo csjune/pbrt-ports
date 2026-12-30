@@ -33,7 +33,7 @@ pub fn kindName(k: sc.IntegratorKind, wf: bool) []const u8 {
     };
 }
 
-pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *RenderStats) SppmError!void {
+pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *RenderStats) (SppmError || path.SimpleVolPathError)!void {
     out_stats.* = .{};
     if (scene.use_wavefront or opts.use_wavefront) {
         wavefront.integrateWavefront(scene, opts, out_stats);
@@ -48,7 +48,7 @@ pub fn dispatch(scene: *sc.Scene, opts: *const sc.SceneOverrides, out_stats: *Re
         .sppm => try sppm.integrateSppm(scene, opts, out_stats),
         .ao => path.integrateAO(scene, opts, out_stats),
         .simplepath => path.integrateSimplePath(scene, opts, out_stats),
-        .simplevolpath => path.integrateSimpleVolPath(scene, opts, out_stats),
+        .simplevolpath => try path.integrateSimpleVolPath(scene, opts, out_stats),
         .randomwalk => path.integrateRandomWalk(scene, opts, out_stats),
         .function => {}, // The CLI handles report and preview output separately.
     }

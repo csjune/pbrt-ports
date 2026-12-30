@@ -706,6 +706,7 @@ setup:
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   call void @pbrt_sampler_init(ptr %samp, i32 1, i32 4096, i32 11)
   call void @check_simplevol_tracking(ptr %sc, ptr %samp, <4 x float> %lams)
+  call void @check_simplevol_surface(<4 x float> %lams)
   %above = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 7.0)
   %below = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 0.0, float -4.0)
   %inside = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 21
@@ -2579,6 +2580,63 @@ check:
 done:
   call void @pbrt_scene_free(ptr %sc)
   call void @p7_end()
+  ret void
+}
+
+declare i1 @pbrt_simplevol_supported_lights(ptr)
+declare i32 @pbrt_simplevol_surface(ptr, ptr, ptr, <4 x float>, %struct.TextureDiffs)
+
+; No render is needed to exercise the light preflight and BSDF decisions.
+define internal void @check_simplevol_surface(<4 x float> %lams) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %samp = alloca %struct.PbrtSampler, align 32
+  %mat = alloca %struct.PbrtMaterial, align 32
+  %light = alloca %struct.PbrtLight, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  store %struct.PbrtScene zeroinitializer, ptr %sc, align 32
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 32
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 32
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %nl = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  store ptr %light, ptr %lp, align 8
+  store i32 1, ptr %nl, align 4
+  %point = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  %reject_point = xor i1 %point, true
+  call void @p7_chk(i1 %reject_point)
+  store i32 3, ptr %light, align 4
+  %area = call i1 @pbrt_simplevol_supported_lights(ptr %sc)
+  call void @p7_chk(i1 %area)
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %nm = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %tex = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  %color = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 4
+  store ptr %mat, ptr %mp, align 8
+  store i32 1, ptr %nm, align 4
+  store i32 -1, ptr %tex, align 4
+  %wo = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %ng = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %ns = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %du = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %wo, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %ng, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %ns, align 4
+  store %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, ptr %du, align 4
+  call void @pbrt_sampler_init(ptr %samp, i32 1, i32 4, i32 11)
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  store i32 6, ptr %mat, align 4
+  %pass = call i32 @pbrt_simplevol_surface(ptr %sc, ptr %si, ptr %samp, <4 x float> %lams, %struct.TextureDiffs zeroinitializer)
+  %pass_ok = icmp eq i32 %pass, 0
+  call void @p7_chk(i1 %pass_ok)
+  store i32 0, ptr %mat, align 4
+  %black = call i32 @pbrt_simplevol_surface(ptr %sc, ptr %si, ptr %samp, <4 x float> %lams, %struct.TextureDiffs zeroinitializer)
+  %stop = icmp eq i32 %black, 1
+  call void @p7_chk(i1 %stop)
+  store %struct.Vec3f { float 0.5, float 0.5, float 0.5 }, ptr %color, align 4
+  %gray = call i32 @pbrt_simplevol_surface(ptr %sc, ptr %si, ptr %samp, <4 x float> %lams, %struct.TextureDiffs zeroinitializer)
+  %reject_gray = icmp eq i32 %gray, -1
+  call void @p7_chk(i1 %reject_gray)
   ret void
 }
 

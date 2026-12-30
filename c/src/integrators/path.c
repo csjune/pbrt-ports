@@ -343,6 +343,8 @@ struct RayTileCtx {
     /* SimplePath options */
     bool                sp_sample_lights;
     bool                sp_sample_bsdf;
+    /* SimpleVolPath workers signal an unsupported BSDF to the caller. */
+    atomic_bool        *surface_scattering;
     /* Aggregated ray counter (updated once per tile) */
     alignas(64) _Atomic i64 total_rays;
 };
@@ -412,6 +414,9 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
             if (fast_rgb) pixel = pbrt_tile_pixel_load(dst);
 
             for (i32 s = 0; s < spp; ++s) {
+                if (ctx->surface_scattering &&
+                    atomic_load_explicit(ctx->surface_scattering, memory_order_relaxed))
+                    return;
                 pbrt_sampler_start_pixel(sampler, p_pix, s, 0);
 
                 Float lu = pbrt_sampler_get_1d(sampler);
@@ -462,7 +467,7 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
 }
 
 static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
-                               PbrtLiFn li_fn, bool init_ao,
+                               PbrtLiFn li_fn, bool init_ao, atomic_bool *surface_scattering,
                                PbrtRenderStats *out_stats) {
     f64 t0 = sys_time_sec();
     if (!scene) {
@@ -524,6 +529,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     ctx.thread_samplers           = thread_samplers;
     ctx.thread_nvdb               = thread_nvdb;
     ctx.li_fn                     = li_fn;
+    ctx.surface_scattering        = surface_scattering;
     ctx.mat_needs_diffs           = mat_needs_diffs;
     ctx.n_mats                    = n_mats;
     ctx.spp                       = spp;
@@ -1297,7 +1303,7 @@ void pbrt_integrate_volpath(PbrtScene *scene, const PbrtSceneOptions *opts,
                             PbrtRenderStats *out_stats) {
     /* Even in vacuum VolPath uses balance MIS and reserves uRR after the
      * first surface bounce. Path uses power MIS and conditional roulette. */
-    run_ray_integrator(scene, opts, volpath_li, false, out_stats);
+    run_ray_integrator(scene, opts, volpath_li, false, nullptr, out_stats);
 }
 
 /* ============================================================================
@@ -1498,7 +1504,7 @@ static SampledSpectrum path_li(const PbrtScene *scene,
 
 void pbrt_integrate_path(PbrtScene *scene, const PbrtSceneOptions *opts,
                          PbrtRenderStats *out_stats) {
-    run_ray_integrator(scene, opts, path_li, false, out_stats);
+    run_ray_integrator(scene, opts, path_li, false, nullptr, out_stats);
 }
 
 /* ============================================================================
@@ -1625,7 +1631,7 @@ static SampledSpectrum simple_path_li(const PbrtScene *scene,
 
 void pbrt_integrate_simple_path(PbrtScene *scene, const PbrtSceneOptions *opts,
                                 PbrtRenderStats *out_stats) {
-    run_ray_integrator(scene, opts, simple_path_li, false, out_stats);
+    run_ray_integrator(scene, opts, simple_path_li, false, nullptr, out_stats);
 }
 
 /* ============================================================================
@@ -1663,14 +1669,11 @@ static bool simple_volpath_tmaj_cb(Vec3f p, PbrtMediumProps mp,
         return false;
     }
 
+    /* If the rounded target reaches the total, a zero-weight null event
+     * must not hide the last nonzero interval. */
     Float um = st->u_mode * p_sum;
-    i32 mode;
-    if (um < p_absorb)
-        mode = 0;
-    else if (um < p_absorb + p_scatter)
-        mode = 1;
-    else
-        mode = 2;
+    i32 mode = um < p_absorb ? 0 : um < p_absorb + p_scatter ? 1 :
+               p_null > 0 ? 2 : p_scatter > 0 ? 1 : 0;
 
     if (mode == 0) {
         *st->L = *st->L + spec_splat(*st->beta) * mp.Le;
@@ -1681,7 +1684,8 @@ static bool simple_volpath_tmaj_cb(Vec3f p, PbrtMediumProps mp,
             st->terminated = true;
             return false;
         }
-        Vec2f u_ph = vec2(pbrt_rng_float(st->rng), pbrt_rng_float(st->rng));
+        Float ux = pbrt_rng_float(st->rng);
+        Vec2f u_ph = vec2(ux, pbrt_rng_float(st->rng));
         Vec3f wo = v3_neg(st->rd->ray.d);
         Float ph_pdf = PBRT_F(0.0);
         Vec3f wi = pbrt_sample_hg(wo, mp.g, u_ph, &ph_pdf);
@@ -1774,7 +1778,13 @@ static SampledSpectrum simple_volpath_li(const PbrtScene *scene,
         if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             si_skip_intersection(&si, &rd, t_hit);
         } else {
-            /* SimpleVolPath only integrates media & directly visible emission (no surface bounce) */
+            /* A black emitter can have a BSDF without a valid scattering sample. */
+            Float uc = pbrt_sampler_get_1d(sampler);
+            Vec2f u = pbrt_sampler_get_2d(sampler);
+            BSDFSample bs = pbrt_bsdf_sample_f(&bsdf, v3_neg(rd.ray.d), uc, u,
+                                               PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, swl);
+            if (bs.valid)
+                atomic_store_explicit(rctx->surface_scattering, true, memory_order_relaxed);
             break;
         }
     }
@@ -1782,9 +1792,24 @@ static SampledSpectrum simple_volpath_li(const PbrtScene *scene,
     return L;
 }
 
-void pbrt_integrate_simple_volpath(PbrtScene *scene, const PbrtSceneOptions *opts,
+bool pbrt_integrate_simple_volpath(PbrtScene *scene, const PbrtSceneOptions *opts,
                                    PbrtRenderStats *out_stats) {
-    run_ray_integrator(scene, opts, simple_volpath_li, false, out_stats);
+    if (out_stats) *out_stats = (PbrtRenderStats){};
+    if (!scene) return false;
+    for (i32 i = 0; i < scene->n_lights; ++i) {
+        if (pbrt_light_type_is_delta(scene->lights[i].type)) {
+            c_eprintf("pbrt: SimpleVolPathIntegrator only supports area and infinite light sources\n");
+            return false;
+        }
+    }
+    atomic_bool surface_scattering = false;
+    run_ray_integrator(scene, opts, simple_volpath_li, false, &surface_scattering, out_stats);
+    if (atomic_load_explicit(&surface_scattering, memory_order_relaxed)) {
+        if (out_stats) *out_stats = (PbrtRenderStats){};
+        c_eprintf("pbrt: SimpleVolPathIntegrator doesn't support surface scattering.\n");
+        return false;
+    }
+    return true;
 }
 
 /* ============================================================================
@@ -1858,7 +1883,7 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
 
 void pbrt_integrate_ao(PbrtScene *scene, const PbrtSceneOptions *opts,
                        PbrtRenderStats *out_stats) {
-    run_ray_integrator(scene, opts, ao_li, true, out_stats);
+    run_ray_integrator(scene, opts, ao_li, true, nullptr, out_stats);
 }
 
 /* ============================================================================
@@ -1935,5 +1960,5 @@ static SampledSpectrum random_walk_li(const PbrtScene *scene,
 
 void pbrt_integrate_random_walk(PbrtScene *scene, const PbrtSceneOptions *opts,
                                 PbrtRenderStats *out_stats) {
-    run_ray_integrator(scene, opts, random_walk_li, false, out_stats);
+    run_ray_integrator(scene, opts, random_walk_li, false, nullptr, out_stats);
 }

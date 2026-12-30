@@ -31,6 +31,59 @@ Shape "sphere" "float radius" 0.8
 '''
 
 
+def check_simplevolpath(exe, root):
+    header = '''Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+Camera "perspective" "float fov" 24
+Sampler "independent" "integer pixelsamples" 4
+Integrator "simplevolpath" "integer maxdepth" 0
+WorldBegin
+LightSource "infinite" "rgb L" [1 1 1]
+'''
+    src, dst = root / 'scene.pbrt', root / 'out.pfm'
+    sphere = 'Translate 0 0 3\nShape "sphere" "float radius" 2\n'
+    black = 'Material "diffuse" "rgb reflectance" [0 0 0]\n'
+    white = 'Material "diffuse" "rgb reflectance" [1 1 1]\n'
+    mix = '''MakeNamedMaterial "black" "string type" "diffuse" "rgb reflectance" [0 0 0]
+MakeNamedMaterial "white" "string type" "diffuse" "rgb reflectance" [1 1 1]
+Material "mix" "string materials" ["black" "white"] "float amount" '''
+    light_error = b'only supports area and infinite light sources'
+    surface_error = b"doesn't support surface scattering"
+    for name, body, message in (
+        ('point', 'LightSource "point"\n', light_error),
+        ('distant', 'LightSource "distant"\n', light_error),
+        ('diffuse', white + sphere, surface_error),
+        ('mix', mix + '1\n' + sphere, surface_error),
+        ('glass', 'Material "dielectric"\n' + sphere, surface_error),
+    ):
+        src.write_text(header + body, encoding='ascii')
+        for threads, prior in ((1, None), (2, b'previous image')):
+            dst.unlink(missing_ok=True)
+            if prior is not None:
+                dst.write_bytes(prior)
+            result = subprocess.run([*command(exe), '--nthreads', str(threads), '--outfile', dst, src],
+                                    cwd=root, capture_output=True, timeout=30)
+            assert result.returncode > 0, (name, result.returncode, result.stderr)
+            assert message in b' '.join(result.stderr.split()), (name, result.stderr)
+            if prior is None:
+                assert not dst.exists(), (name, 'created an image after SimpleVolPath failed')
+            else:
+                assert dst.read_bytes() == prior, (name, 'overwrote an image after SimpleVolPath failed')
+
+    def image(body, *, allow_black=False):
+        src.write_text(header + body, encoding='ascii')
+        return render(exe, root, 2, width=4, height=4, allow_black=allow_black)
+
+    # Reject scattering only when a real BSDF sample is obtained. A missed
+    # scatterer and a transparent boundary leave the environment visible.
+    empty = image('')
+    assert image(white + 'Translate 9 0 0\n' + sphere) == empty
+    assert image('Material "interface"\n' + sphere) == empty
+    for mat in (black, mix + '0\n'):
+        data = image(mat + sphere, allow_black=True)
+        assert all(x == 0 for x in struct.unpack('<48f', data)), 'black BSDF leaked environment light'
+    image('AreaLightSource "diffuse" "rgb L" [2 2 2] "bool twosided" true\n' + black + sphere)
+
+
 def check_texture_coordinates(exe, root, fp64=False, legacy_math=False):
     # Independent of the camera translation: moving the 3D texture by one
     # cell swaps its colors. The transform belongs to Texture, not Shape.
@@ -327,6 +380,7 @@ Shape "trianglemesh" "point3 P" [-2 -2 2  -2 2 2  2 2 2  2 -2 2] "integer indice
 
 
 def check(exe, root, fp64=False, legacy_math=False):
+    check_simplevolpath(exe, root)
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)
     check_subpath_filtering(exe, root)

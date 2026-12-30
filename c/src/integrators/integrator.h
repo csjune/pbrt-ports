@@ -130,7 +130,8 @@ u8 pbrt_path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextureS
 void pbrt_integrate_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_simple_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
-void pbrt_integrate_simple_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+/* A false result means the film is incomplete and must not be written. */
+bool pbrt_integrate_simple_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_ao(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_random_walk(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 

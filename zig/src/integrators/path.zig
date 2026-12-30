@@ -221,6 +221,8 @@ const RayTileCtx = struct {
     // SimplePath options
     sp_sample_lights: bool,
     sp_sample_bsdf: bool,
+    // SimpleVolPath reports unsupported BSDF samples after all workers join.
+    surface_scattering: ?*std.atomic.Value(bool),
     // Aggregated ray counter (updated once per tile)
     total_rays: std.atomic.Value(i64) align(64) = .init(0),
 };
@@ -311,6 +313,7 @@ fn makeTileWorker(comptime li_fn: LiFn) fn (*RayTileCtx, i32, i32, i32, i32) voi
 
                     var s: i32 = 0;
                     while (s < spp) : (s += 1) {
+                        if (li_fn == simpleVolpathLi and ctx.surface_scattering.?.load(.monotonic)) return;
                         sampler.startPixel(p_pix, s, 0);
 
                         var lu = sampler.get1D();
@@ -383,6 +386,7 @@ fn runRayIntegrator(
     opts: *const sc.SceneOverrides,
     comptime li_fn: LiFn,
     comptime init_ao: bool,
+    surface_scattering: ?*std.atomic.Value(bool),
     out_stats: ?*common.RenderStats,
 ) void {
     const t0 = thread.monotonicSeconds();
@@ -479,6 +483,7 @@ fn runRayIntegrator(
         .ao_max_dist = scene.integrator.ao_max_dist,
         .sp_sample_lights = scene.integrator.sample_lights,
         .sp_sample_bsdf = scene.integrator.sample_bsdf,
+        .surface_scattering = surface_scattering,
         .total_rays = .init(0),
     };
 
@@ -1373,7 +1378,7 @@ pub fn integrateVolPath(
 ) void {
     // Even in vacuum VolPath uses balance MIS and reserves u_rr after the
     // first surface bounce. Path uses power MIS and conditional roulette.
-    runRayIntegrator(scene, opts, volpathLi, false, out_stats);
+    runRayIntegrator(scene, opts, volpathLi, false, null, out_stats);
 }
 
 // ============================================================================
@@ -1601,7 +1606,7 @@ pub fn integratePath(
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
 ) void {
-    runRayIntegrator(scene, opts, pathLi, false, out_stats);
+    runRayIntegrator(scene, opts, pathLi, false, null, out_stats);
 }
 
 // ============================================================================
@@ -1763,7 +1768,7 @@ pub fn integrateSimplePath(
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
 ) void {
-    runRayIntegrator(scene, opts, simplePathLi, false, out_stats);
+    runRayIntegrator(scene, opts, simplePathLi, false, null, out_stats);
 }
 
 // ============================================================================
@@ -1809,8 +1814,12 @@ fn simpleVolpathTMajCb(
         0
     else if (um < p_absorb + p_scatter)
         1
+    else if (p_null > 0.0)
+        2
+    else if (p_scatter > 0.0)
+        1
     else
-        2;
+        0;
 
     if (mode == 0) {
         st.L.* = st.L.* + spec.specSplat(st.beta.*) * mp.Le;
@@ -1920,23 +1929,36 @@ fn simpleVolpathLi(
         }
 
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
-        if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
-            siSkipIntersection(&si, &rd, t_hit);
-        } else {
-            // SimpleVolPath only integrates media & directly visible emission (no surface bounce)
+        if (scene.sampledBsdf(&si, swl, sampler, .radiance)) |bsdf| {
+            // A black emitter can have a BSDF without a valid scattering sample.
+            const uc = sampler.get1D();
+            const u = sampler.get2D();
+            const bs = bsdf.sampleFSwl(rd.ray.d.neg(), uc, u, .radiance, BxDFReflTransFlags.all, swl);
+            if (bs.valid) rctx.surface_scattering.?.store(true, .monotonic);
             break;
         }
+        siSkipIntersection(&si, &rd, t_hit);
     }
 
     return L;
 }
 
+pub const SimpleVolPathError = error{ UnsupportedSimpleVolPathLight, UnsupportedSurfaceScattering };
+
 pub fn integrateSimpleVolPath(
     scene: *sc.Scene,
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
-) void {
-    runRayIntegrator(scene, opts, simpleVolpathLi, false, out_stats);
+) SimpleVolPathError!void {
+    errdefer if (out_stats) |stats| {
+        stats.* = .{};
+    };
+    for (scene.lights) |*light| {
+        if (light.isDelta()) return error.UnsupportedSimpleVolPathLight;
+    }
+    var surface_scattering = std.atomic.Value(bool).init(false);
+    runRayIntegrator(scene, opts, simpleVolpathLi, false, &surface_scattering, out_stats);
+    if (surface_scattering.load(.monotonic)) return error.UnsupportedSurfaceScattering;
 }
 
 // ============================================================================
@@ -2012,7 +2034,7 @@ pub fn integrateAO(
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
 ) void {
-    runRayIntegrator(scene, opts, aoLi, true, out_stats);
+    runRayIntegrator(scene, opts, aoLi, true, null, out_stats);
 }
 
 // ============================================================================
@@ -2129,7 +2151,7 @@ pub fn integrateRandomWalk(
     opts: *const sc.SceneOverrides,
     out_stats: ?*common.RenderStats,
 ) void {
-    runRayIntegrator(scene, opts, randomWalkLi, false, out_stats);
+    runRayIntegrator(scene, opts, randomWalkLi, false, null, out_stats);
 }
 
 // ============================================================================
@@ -2385,12 +2407,11 @@ test "Participating media & emissive volume: VolPath and SimpleVolPath" {
     try t.expect(st_vp.total_rays > 0);
     _ = try verifyFilmFinitePositive(scene.film, st_vp.splat_scale);
 
-    // 2. SimpleVolPath with terminateSecondary + delta tracking + emissive volume
+    // 2. The point light makes this scene invalid for SimpleVolPath.
     scene.film.reset();
     var st_svp = common.RenderStats{};
-    integrateSimpleVolPath(&scene, &opts, &st_svp);
-    try t.expect(st_svp.total_rays > 0);
-    _ = try verifyFilmFinitePositive(scene.film, st_svp.splat_scale);
+    try t.expectError(error.UnsupportedSimpleVolPathLight, integrateSimpleVolPath(&scene, &opts, &st_svp));
+    try t.expectEqual(@as(i64, 0), st_svp.samples_completed);
 }
 
 test "GBufferFilm, SpectralFilm, TabulatedBSSRDF subsurface, MixMaterial & spp_override" {
@@ -2539,7 +2560,6 @@ test "NanoVdbMedium VolPath fast paths (sampleTMajVolpath + sampleTMajShadow + e
         \\Integrator "volpath" "integer maxdepth" [ 4 ]
         \\WorldBegin
         \\    MakeNamedMedium "nvdb_vol" "string type" "homogeneous" "rgb sigma_a" [ 0.1 0.1 0.1 ] "rgb sigma_s" [ 0.1 0.1 0.1 ]
-        \\    LightSource "point" "point3 from" [ 2.0 2.0 -1.5 ] "rgb I" [ 30 30 30 ]
         \\    LightSource "infinite" "rgb L" [ 0.2 0.25 0.3 ]
         \\    AttributeBegin
         \\        MediumInterface "nvdb_vol" ""
@@ -2585,7 +2605,7 @@ test "NanoVdbMedium VolPath fast paths (sampleTMajVolpath + sampleTMajShadow + e
 
     scene.film.reset();
     var st_svp = common.RenderStats{};
-    integrateSimpleVolPath(&scene, &opts, &st_svp);
+    try integrateSimpleVolPath(&scene, &opts, &st_svp);
     try t.expect(st_svp.total_rays > 0);
     _ = try verifyFilmFinitePositive(scene.film, st_svp.splat_scale);
 }

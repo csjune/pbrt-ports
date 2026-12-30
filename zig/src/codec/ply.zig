@@ -157,7 +157,11 @@ fn plyAsciiTok(buf: []const u8, pos_p: *usize) ?[]const u8 {
 fn plyReadScalarF64(buf: []const u8, pos_p: *usize, fmt: PlyFormat, tid: PlyScalarType) ?f64 {
     if (fmt == .ascii) {
         const tok = plyAsciiTok(buf, pos_p) orelse return null;
-        return std.fmt.parseFloat(f64, tok) catch null;
+        const v = std.fmt.parseFloat(f64, tok) catch return null;
+        // ASCII float properties have the same precision as binary floats.
+        if (tid == .t_f32 and @abs(v) <= std.math.floatMax(f32))
+            return @as(f32, @floatCast(v));
+        return v;
     }
     const p = pos_p.*;
     const rem = buf.len - p;
@@ -2338,6 +2342,31 @@ test "PLY write/read round-trip with tris, BLP quads, face_indices (#556), trian
     try t.expectEqual(@as(i32, 0), dec.n_quads);
     try t.expectEqual(@as(i32, 3), dec.n_tris);
     try t.expectEqualSlices(i32, &[_]i32{ 10, 20, 20 }, dec.tri_face_indices.?);
+}
+
+test "PLY ASCII vertex precision follows the declared property type" {
+    const t = std.testing;
+    const ply =
+        \\ply
+        \\format ascii 1.0
+        \\element vertex 3
+        \\property float x
+        \\property float32 y
+        \\property double z
+        \\element face 1
+        \\property list uchar int vertex_indices
+        \\end_header
+        \\2.6 0.3 2.6
+        \\0 1 0
+        \\1 0 0
+        \\3 0 1 2
+        \\
+    ;
+    var m = try readMem(t.allocator, ply);
+    defer m.deinit(t.allocator);
+    try t.expectEqual(@as(Float, @as(f32, 2.6)), m.p[0]);
+    try t.expectEqual(@as(Float, @as(f32, 0.3)), m.p[1]);
+    try t.expectEqual(@as(Float, 2.6), m.p[2]);
 }
 
 test "PLY ASCII reader with texture_s/texture_t and face_indices" {

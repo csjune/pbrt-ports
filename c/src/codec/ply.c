@@ -242,6 +242,10 @@ static bool ply_read_scalar_f64(const u8 *buf, usize len, usize *pos_p,
         f64 v = c_strtod(tok, &end);
         if (!end || *end != '\0')
             return false;
+        // Match binary float properties even when the render uses doubles.
+        // Leave values outside the declared range to the existing conversion.
+        if (tid == PLY_T_F32 && c_fabs(v) <= 0x1.fffffep127)
+            v = (f32)v;
         *out_val = v;
         return true;
     }

@@ -60,6 +60,31 @@ static void bbuf_free(ByteBuf *b)               { sys_free(b->data); b->data = n
 // 1. PLY ASCII Mixed Tri + Pentagon + Quad + #556 face_indices
 // ============================================================================
 
+static void test_ply_ascii_precision(void) {
+    const char *path = "build/test_tmp/c23_test_ascii_precision.ply";
+    const char *ply =
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 3\n"
+        "property float x\n"
+        "property float32 y\n"
+        "property double z\n"
+        "element face 1\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+        "2.6 0.3 2.6\n"
+        "0 1 0\n"
+        "1 0 0\n"
+        "3 0 1 2\n";
+    EXPECT_TRUE(sys_write_entire_file(path, ply, strlen(ply)));
+    CTriQuadMesh m = {};
+    EXPECT_TRUE(c_ply_read(path, &m));
+    EXPECT_TRUE(m.p[0] == 2.6f);
+    EXPECT_TRUE(m.p[1] == 0.3f);
+    EXPECT_TRUE(m.p[2] == PBRT_F(2.6));
+    c_triquad_free(&m);
+}
+
 static void test_ply_ascii_mixed_556(void) {
     const char *path = "build/test_tmp/c23_test_ascii_556.ply";
     const char *ply =
@@ -982,6 +1007,7 @@ int c_main(int argc, char **argv) {
     test_ensure_tmp_dir();
     (void)argc; (void)argv;     f64 t0 = sys_time_sec();
     c_printf("=== c23 Zero-CRT PLY & NanoVDB Codec Tests ===\n");
+    TEST_RUN(ply_ascii_precision);
     TEST_RUN(ply_ascii_mixed_556);
     TEST_RUN(ply_binary_le_and_be);
     TEST_RUN(ply_convert_normals_roundtrip);

@@ -664,8 +664,12 @@ public sealed partial class Transform : IEquatable<Transform>
         return quat;
     }
 
-    public void Decompose(out Vector3f T, out SquareMatrix4 R, out SquareMatrix4 S)
+    public void Decompose(out Vector3f T, out SquareMatrix4 R, out SquareMatrix4 S) =>
+        CHECK(TryDecompose(out T, out R, out S));
+
+    internal bool TryDecompose(out Vector3f T, out SquareMatrix4 R, out SquareMatrix4 S)
     {
+        S = default;
         // Extract translation _T_ from transformation matrix
         T = new Vector3f(m[0, 3], m[1, 3], m[2, 3]);
 
@@ -682,7 +686,8 @@ public sealed partial class Transform : IEquatable<Transform>
         do
         {
             // Compute next matrix _Rnext_ in series
-            SquareMatrix4 Rit = InvertOrExit(Transpose(R));
+            if (Inverse(Transpose(R)) is not SquareMatrix4 Rit)
+                return false;
             SquareMatrix4 Rnext = (R + Rit) / 2;
 
             // Compute norm of difference between _R_ and _Rnext_
@@ -700,7 +705,10 @@ public sealed partial class Transform : IEquatable<Transform>
         // XXX TODO FIXME deal with flip...
 
         // Compute scale _S_ using rotation and original matrix
-        S = InvertOrExit(R) * M;
+        if (Inverse(R) is not SquareMatrix4 invR)
+            return false;
+        S = invR * M;
+        return true;
     }
 
     public override string ToString() => $"[ m: {m} mInv: {mInv} ]";

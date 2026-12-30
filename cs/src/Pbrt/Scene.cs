@@ -66,6 +66,7 @@ public class TransformedSceneEntity : SceneEntity
 public sealed class CameraSceneEntity : SceneEntity
 {
     public CameraTransform cameraTransform = new();
+    internal bool invalidTransform;
     public string medium = "";
 
     // CameraSceneEntity Public Methods
@@ -458,6 +459,8 @@ public sealed class BasicScene
         if (exposureTime <= 0)
             ErrorExit(camera.loc, "The specified camera shutter times imply that the shutter " +
                                   "does not open.  A black image will result.");
+        if (camera.invalidTransform)
+            ErrorExit(camera.loc, "Invalid camera transform.");
 
         filterEntity = filter;
         filmEntity = film;
@@ -2143,17 +2146,20 @@ public sealed class BasicSceneBuilder : ParserTarget
         if (!VERIFY_OPTIONS("Camera", loc))
             return;
 
-        TransformSet cameraFromWorld = graphicsState.ctm;
         TransformSet worldFromCamera = TransformSet.Inverse(graphicsState.ctm);
-        namedCoordinateSystems["camera"] = TransformSet.Inverse(cameraFromWorld);
+        namedCoordinateSystems["camera"] = worldFromCamera;
 
-        CameraTransform cameraTransform = new(new AnimatedTransform(
-            worldFromCamera[0], graphicsState.transformStartTime, worldFromCamera[1],
-            graphicsState.transformEndTime));
-        renderFromWorld = cameraTransform.RenderFromWorld();
+        // Pre-world media use the current rendering space. Set it for valid
+        // cameras now but report an invalid transform only for the final one.
+        CameraTransform? cameraTransform = CameraTransform.TryCreate(
+            worldFromCamera, graphicsState.transformStartTime, graphicsState.transformEndTime);
+        renderFromWorld = cameraTransform?.RenderFromWorld() ?? identityTransform;
         worldFromRender = Inverse(renderFromWorld);
 
-        camera = new CameraSceneEntity(name, dict, loc, cameraTransform, graphicsState.currentOutsideMedium);
+        camera = new CameraSceneEntity(name, dict, loc, cameraTransform ?? new(), graphicsState.currentOutsideMedium)
+        {
+            invalidTransform = cameraTransform == null
+        };
     }
 
     public override void AttributeBegin(FileLoc loc)
@@ -2631,8 +2637,20 @@ public sealed class BasicSceneBuilder : ParserTarget
     public override void ConcatTransform(Float[] tr, FileLoc loc) =>
         graphicsState.ConcatActiveTransforms(Transpose(new Transform(new SquareMatrix4(tr))));
 
-    public override void Rotate(Float angle, Float dx, Float dy, Float dz, FileLoc loc) =>
-        graphicsState.ConcatActiveTransforms(Util.Rotate(angle, new Vector3f(dx, dy, dz)));
+    // Do not normalize a zero vector or report a provisional camera error.
+    // A singular matrix remains invalid through concatenation and named
+    // coordinate systems. Identity or Transform can replace either endpoint.
+    private void InvalidateCameraTransform() =>
+        graphicsState.SetActiveTransforms(new Transform(SquareMatrix4.Zero(), SquareMatrix4.Zero()));
+
+    public override void Rotate(Float angle, Float dx, Float dy, Float dz, FileLoc loc)
+    {
+        Vector3f axis = new(dx, dy, dz);
+        if (currentBlock == BlockState.OptionsBlock && LengthSquared(axis) == 0)
+            InvalidateCameraTransform();
+        else
+            graphicsState.ConcatActiveTransforms(Util.Rotate(angle, axis));
+    }
 
     public override void Scale(Float sx, Float sy, Float sz, FileLoc loc) =>
         graphicsState.ConcatActiveTransforms(Util.Scale(sx, sy, sz));
@@ -2640,8 +2658,22 @@ public sealed class BasicSceneBuilder : ParserTarget
     public override void LookAt(Float ex, Float ey, Float ez, Float lx, Float ly, Float lz, Float ux, Float uy,
                                 Float uz, FileLoc loc)
     {
-        Transform lookAt = Util.LookAt(new Point3f(ex, ey, ez), new Point3f(lx, ly, lz), new Vector3f(ux, uy, uz));
-        graphicsState.ConcatActiveTransforms(lookAt);
+        static bool CanNormalize(Vector3f v)
+        {
+            Float len2 = LengthSquared(v);
+            return len2 > 0 && Float.IsFinite(len2);
+        }
+
+        Point3f eye = new(ex, ey, ez), look = new(lx, ly, lz);
+        Vector3f up = new(ux, uy, uz);
+        if (currentBlock == BlockState.OptionsBlock &&
+            (!CanNormalize(look - eye) || !CanNormalize(up) ||
+             // Separately normalized multiples can round to nonparallel vectors.
+             LengthSquared(CrossForDirection(up, look - eye)) == 0 ||
+             !CanNormalize(Cross(Normalize(up), Normalize(look - eye)))))
+            InvalidateCameraTransform();
+        else
+            graphicsState.ConcatActiveTransforms(Util.LookAt(eye, look, up));
     }
 
     public override void ActiveTransformAll(FileLoc loc) => graphicsState.activeTransformBits = AllTransformsBits;

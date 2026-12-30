@@ -217,6 +217,14 @@ public struct SquareMatrix4 : IEquatable<SquareMatrix4>
     // SquareMatrix Public Methods
     public static SquareMatrix4 Zero() => default;
 
+    internal readonly bool IsFinite()
+    {
+        for (int i = 0; i < N * N; ++i)
+            if (!Float.IsFinite(m[i]))
+                return false;
+        return true;
+    }
+
     public SquareMatrix4()
     {
         m[0] = m[5] = m[10] = m[15] = 1;

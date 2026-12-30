@@ -22,8 +22,42 @@ public sealed class CameraTransform
     // CameraTransform Public Methods
     public CameraTransform() { }
 
-    public CameraTransform(AnimatedTransform worldFromCamera)
+    // Check both endpoints, including the inverse actually accumulated
+    // by the parser. A fresh inverse can differ from that stored matrix.
+    private static bool ValidEndpoint(Transform worldFromCamera)
     {
+        ref readonly SquareMatrix4 m = ref worldFromCamera.GetMatrix();
+        ref readonly SquareMatrix4 ctm = ref worldFromCamera.GetInverseMatrix();
+        if (!m.IsFinite() || !ctm.IsFinite() || Inverse(ctm) is not SquareMatrix4 inverse ||
+            !inverse.IsFinite() || m[3, 3] == 0)
+            return false;
+        for (int i = 0; i < 3; ++i)
+            if (!Float.IsFinite(m[i, 3] / m[3, 3]))
+                return false;
+        return true;
+    }
+
+    private static bool CanAnimate(Transform a, Transform b)
+    {
+        static bool CanDecompose(Transform t) =>
+            t.TryDecompose(out _, out SquareMatrix4 r, out SquareMatrix4 s) && r.IsFinite() && s.IsFinite();
+        return a == b || (CanDecompose(a) && CanDecompose(b));
+    }
+
+    internal static CameraTransform? TryCreate(TransformSet worldFromCamera, Float startTime, Float endTime)
+    {
+        Transform a = worldFromCamera[0], b = worldFromCamera[1];
+        if (!ValidEndpoint(a) || !ValidEndpoint(b) || !CanAnimate(a, b))
+            return null;
+        CameraTransform result = new(new AnimatedTransform(a, startTime, b, endTime), true, out bool valid);
+        return valid ? result : null;
+    }
+
+    public CameraTransform(AnimatedTransform worldFromCamera) : this(worldFromCamera, false, out _) { }
+
+    private CameraTransform(AnimatedTransform worldFromCamera, bool validate, out bool valid)
+    {
+        valid = true;
         switch (Options.renderingSpace)
         {
             case RenderingCoordinateSystem.Camera:
@@ -56,6 +90,13 @@ public sealed class CameraTransform
         Transform renderFromWorld = Inverse(worldFromRender);
         Transform rfc0 = renderFromWorld * worldFromCamera.startTransform;
         Transform rfc1 = renderFromWorld * worldFromCamera.endTransform;
+        if (validate && (!rfc0.GetMatrix().IsFinite() || !rfc1.GetMatrix().IsFinite() ||
+                         !rfc0.GetInverseMatrix().IsFinite() || !rfc1.GetInverseMatrix().IsFinite() ||
+                         !CanAnimate(rfc0, rfc1)))
+        {
+            valid = false;
+            return;
+        }
         renderFromCamera = new AnimatedTransform(rfc0, worldFromCamera.startTime, rfc1, worldFromCamera.endTime);
         renderFromCameraIsIdentity = !renderFromCamera.IsAnimated() && renderFromCamera.startTransform.IsIdentity();
     }

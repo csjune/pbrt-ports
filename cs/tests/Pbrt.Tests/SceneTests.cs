@@ -663,6 +663,104 @@ public class SceneTests
         }
     }
 
+    [Theory]
+    [InlineData("Scale 1 0 1")]
+    [InlineData("Rotate 19 1 2 3 Scale 1 0 1 Rotate 37 2 3 4")]
+    [InlineData("Rotate 32 0 0 0")]
+    [InlineData("Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0]")]
+    [InlineData("Scale 0 1 1 CoordinateSystem \"broken\" Identity CoordSysTransform \"broken\"")]
+    [InlineData("ActiveTransform StartTime Scale 0 1 1 ActiveTransform All")]
+    [InlineData("ActiveTransform EndTime Scale 1 0 1 ActiveTransform All")]
+    [InlineData("Transform [1 0 0 0  0 0 0 0  0 0 1 0  0 0 0 1]")]
+    [InlineData("ActiveTransform StartTime Transform [0 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All")]
+    [InlineData("ActiveTransform EndTime Transform [-1 0 0 1  0 1 0 0  0 0 1 0  1 0 0 0] ActiveTransform All")]
+    [InlineData("LookAt 0 0 0  0 0 0  0 1 0")]
+    [InlineData("LookAt 0 0 0  0 0 1  0 0 0")]
+    [InlineData("LookAt 0 0 0  0 0 1  0 0 2")]
+    [InlineData("LookAt 0 0 0  1 2 3  3 6 9")]
+    public void FinalCameraTransform(string transform)
+    {
+        string bad = $"Camera \"perspective\"\n{transform}\n  Camera \"orthographic\"\n";
+        FatalErrorException ex = Assert.Throws<FatalErrorException>(() => Parse(bad + "WorldBegin"));
+        Assert.Contains(":3:2:", ex.Message);
+        Assert.Contains("camera transform", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        BasicScene replaced = Parse(bad + "Identity Camera \"perspective\" WorldBegin");
+        Assert.Equal("perspective", replaced.cameraEntity.name);
+        Assert.True(replaced.cameraEntity.cameraTransform.CameraFromWorld(0).IsIdentity());
+        Assert.True(replaced.cameraEntity.cameraTransform.CameraFromWorld(1).IsIdentity());
+    }
+
+    [Fact]
+    public void NonfiniteCameraTransform()
+    {
+        string huge = sizeof(Float) == 4 ? "1e30" : "1e200";
+        string tiny = sizeof(Float) == 4 ? "1e-30" : "1e-200";
+        // Check normalization, both accumulated matrices, and division
+        // of the world-space camera origin by its homogeneous w.
+        string[] transforms = [
+            $"LookAt 0 0 0 {huge} 0 0 0 1 0",
+            $"Scale {huge} 1 1 Scale {huge} 1 1",
+            $"Scale {tiny} 1 1 Scale {tiny} 1 1",
+            $"Transform [{tiny} 0 0 {tiny}  0 1 0 0  0 0 1 0  {huge} 0 0 0]"
+        ];
+        foreach (string transform in transforms)
+        {
+            string bad = transform + " Camera \"perspective\" ";
+            FatalErrorException ex = Assert.Throws<FatalErrorException>(() => Parse(bad + "WorldBegin"));
+            Assert.Contains("camera transform", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Parse(bad + "Identity Camera \"perspective\" WorldBegin");
+        }
+    }
+
+    [Fact]
+    public void LargestFiniteCameraScale()
+    {
+        // The stored world-to-camera scale is finite even though taking
+        // another reciprocal of the rounded inverse can overflow.
+        string max = Float.MaxValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        BasicScene scene = Parse($"Scale {max} 1 1 Camera \"perspective\" WorldBegin");
+        Assert.Equal(Float.MaxValue, scene.cameraEntity.cameraTransform.CameraFromWorld(0).GetMatrix()[0, 0]);
+    }
+
+    [Fact]
+    public void CameraTransformFromInclude()
+    {
+        string dir = Directory.CreateTempSubdirectory("pbrt-camera").FullName;
+        try
+        {
+            string main = Path.Combine(dir, "main.pbrt");
+            File.WriteAllText(main, "Camera \"perspective\"\nInclude \"camera.pbrt\"\nWorldBegin\n");
+            File.WriteAllText(Path.Combine(dir, "camera.pbrt"),
+                              "ActiveTransform EndTime\nScale 0 1 1\n  Camera \"perspective\"\n");
+            FatalErrorException ex = Assert.Throws<FatalErrorException>(() =>
+                ParseFiles(new BasicSceneBuilder(new BasicScene()), [main]));
+            Assert.Contains("camera.pbrt:3:2:", ex.Message);
+            Assert.Contains("camera transform", ex.Message, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Fact]
+    public void CameraTransformValidationOrder()
+    {
+        const string invalid = "Scale 1 0 1 Camera \"realistic\" ";
+        FatalErrorException shutter = Assert.Throws<FatalErrorException>(() =>
+            Parse(invalid + "\"float shutterclose\" 0 WorldBegin"));
+        Assert.Contains("shutter", shutter.Message);
+        FatalErrorException transform = Assert.Throws<FatalErrorException>(() => Parse(invalid + "WorldBegin"));
+        Assert.Contains("camera transform", transform.Message, StringComparison.OrdinalIgnoreCase);
+
+        // A projective transform with a finite camera origin is valid.
+        Parse("Transform [1 0 0 .25  0 1 0 0  0 0 1 0  0 0 0 1] Camera \"perspective\" WorldBegin");
+        Parse("Scale -1 1 1 ActiveTransform EndTime Translate 2 0 0 Camera \"perspective\" WorldBegin");
+        Parse("ActiveTransform EndTime Scale 1 0 1 Camera \"perspective\" Identity " +
+              "ActiveTransform All Camera \"perspective\" WorldBegin");
+    }
+
     [Fact]
     public void CameraTransforms()
     {

@@ -145,7 +145,6 @@ LML_MAP: dict[str, str] = {
     "lml_halton_scrambled_radical_inverse": "lml_halton_scrambled_radical_inverse_f64",
     "lml_halton_scrambled_radical_inverse_preinitialized": "lml_halton_scrambled_radical_inverse_preinitialized_f64",
     "lml_get_pmj02bn_sample": "lml_get_pmj02bn_sample_f64",
-    "lml_bluenoise_unorm_f32": "lml_bluenoise_unorm_f64",
     # color & imgproc & nanovdb
     "lml_img_bilerp_channel_f32": "lml_img_bilerp_channel_f64",
     "lml_img_bilerp_rgb_f32": "lml_img_bilerp_rgb_f64",
@@ -553,6 +552,39 @@ entry:
             flags=re.M,
         )
     return s
+
+
+def patch_function_ll(text: str) -> str:
+    # v4 accumulates the preview in Float but stores a binary32 image
+    # before encoding. The subtract in BlueNoise() - .5f also stays FP32.
+    s = must_replace(
+        generic_transform(text),
+        "  %byte = call i8 @quantize(double %value, i32 %x, i32 %y)",
+        """  %image_f32 = fptrunc double %value to float
+  %image_f64 = fpext float %image_f32 to double
+  %byte = call i8 @quantize(double %image_f64, i32 %x, i32 %y)""",
+        "function.ll float image",
+    )
+    return must_replace(
+        s,
+        "  %dither = fsub double %noise, 0.5",
+        """  %noise_f32 = fptrunc double %noise to float
+  %dither_f32 = fsub float %noise_f32, 0.5
+  %dither = fpext float %dither_f32 to double""",
+        "function.ll float dither",
+    )
+
+
+def patch_sampling_ll(text: str) -> str:
+    return must_replace(
+        generic_transform(text),
+        """  %bn_value = uitofp i16 %texel to double
+  %bn_result = fdiv double %bn_value, 65535.0""",
+        """  %bn_value = uitofp i16 %texel to float
+  %bn_f32 = fdiv float %bn_value, 65535.0
+  %bn_result = fpext float %bn_f32 to double""",
+        "sampling.ll v4 BlueNoise",
+    )
 
 
 def patch_test_math_ll(text: str) -> str:
@@ -1688,7 +1720,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         "test_parity_fixes.ll check_aces_env f32 pixels",
     )
     s = must_replace(s, "  %is_ok = call i1 @approx_f(double %is, double f0x3FEFA59980000000, double f0x3EE4F8B580000000)", "  %is_ok = call i1 @approx_f(double %is, double 1.003892383218, double 5.0e-3)", "test_parity_fixes.ll fix3b is")
-    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double f0x3FEF4A8140000000, double f0x3E9421F600000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.97784483787519227, double 1.0e-9)", "test_parity_fixes.ll fix3b ig")
+    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double f0x3FEF4A7FC0000000, double f0x3E7AD7F2A0000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.97784413788536118, double 1.0e-13)", "test_parity_fixes.ll fix3b ig")
     for v, ref, out in [
         ("%v0", "f0x3FAC52C700000000", "%ok_v0"),
         ("%v2", "f0x3FB09A48A0000000", "%ok_v2"),
@@ -2002,7 +2034,7 @@ def patch_test_main_ll(text: str) -> str:
   %struct.Vec3f, %struct.Vec3f
 }}
 %struct.PbrtCamera = type {{
-  i32, %struct.Transform, double, double,
+  {{ i32, i32, ptr }}, %struct.Transform, double, double,
   double, double, double, double,
   double, double, double, double,
   i32, i32, i32, %struct.Vec3f
@@ -3167,70 +3199,8 @@ def patch_accel_extra_ll(text: str) -> str:
     return s
 
 
-def patch_linalg_shims_ll(text: str) -> str:
-    # The generic FP64 cross compensates both products. Each component of
-    # the CPU cross instead uses the renderer's DifferenceOfProducts below.
-    s = generic_transform(text)
-    s = must_replace(
-        s,
-        "declare %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f, %struct.Vec3f)",
-        "declare double @pbrt_diff_of_products(double, double, double, double) nounwind memory(none)",
-        "linalg_shims.ll FP64 cross dependency",
-    )
-    return must_replace(
-        s,
-        "  %r = call %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f %a, %struct.Vec3f %b)",
-        """  %ax = extractvalue %struct.Vec3f %a, 0
-  %ay = extractvalue %struct.Vec3f %a, 1
-  %az = extractvalue %struct.Vec3f %a, 2
-  %bx = extractvalue %struct.Vec3f %b, 0
-  %by = extractvalue %struct.Vec3f %b, 1
-  %bz = extractvalue %struct.Vec3f %b, 2
-  %x = call double @pbrt_diff_of_products(double %ay, double %bz, double %az, double %by)
-  %y = call double @pbrt_diff_of_products(double %az, double %bx, double %ax, double %bz)
-  %z = call double @pbrt_diff_of_products(double %ax, double %by, double %ay, double %bx)
-  %r = call %struct.Vec3f @pbrt_vec3_make(double %x, double %y, double %z)""",
-        "linalg_shims.ll FP64 cross",
-    )
-
-
 def patch_float_bits_ll(text: str) -> str:
     s = generic_transform(text)
-    # Preserve the two explicit CPU FMA roundings, not a double-double
-    # sum or difference. A single ULP in a tangent can change the layered BSDF seed.
-    s = must_replace(
-        s,
-        "declare double @lml_sum_of_products_f64(double, double, double, double) memory(none)",
-        "",
-        "float_bits.ll FP64 sum dependency",
-    )
-    s = must_replace(
-        s,
-        "  %r = call double @lml_sum_of_products_f64(double %a, double %b, double %c, double %d)",
-        """  %cd = fmul double %c, %d
-  %neg_cd = fneg double %cd
-  %value = call double @llvm.fma.f64(double %a, double %b, double %cd)
-  %error = call double @llvm.fma.f64(double %c, double %d, double %neg_cd)
-  %r = fadd double %value, %error""",
-        "float_bits.ll FP64 sum",
-    )
-    s = must_replace(
-        s,
-        "declare double @lml_diff_of_products_compensated(double, double, double, double) memory(none)",
-        "declare double @llvm.fma.f64(double, double, double)",
-        "float_bits.ll FP64 difference dependency",
-    )
-    s = must_replace(
-        s,
-        "  %r = call double @lml_diff_of_products_compensated(double %a, double %b, double %c, double %d)",
-        """  %cd = fmul double %c, %d
-  %neg_cd = fneg double %cd
-  %value = call double @llvm.fma.f64(double %a, double %b, double %neg_cd)
-  %neg_c = fneg double %c
-  %error = call double @llvm.fma.f64(double %neg_c, double %d, double %cd)
-  %r = fadd double %value, %error""",
-        "float_bits.ll FP64 difference",
-    )
     s = must_replace(
         s,
         "  %ne = fmul double %nf, f0x3E70000000000000",
@@ -4022,6 +3992,22 @@ def patch_film_exr_ll(text: str) -> str:
         "film_exr.ll single wire store",
     )
     return s
+
+
+def patch_texture_ll(text: str) -> str:
+    # The rational approximations use fixed f32 coefficients and arithmetic.
+    fixed, marker, renderer = text.partition("; Renderer precision\n")
+    if not marker:
+        raise ValueError("texture.ll precision boundary missing")
+    body = generic_transform(renderer)
+    body = must_replace(
+        body, "  %gain = call double @srgb_gain(double %root)",
+        "  %root32 = fptrunc double %root to float\n"
+        "  %gain32 = call float @srgb_gain(float %root32)\n"
+        "  %gain = fpext float %gain32 to double",
+        "texture.ll sRGB gain",
+    )
+    return fixed + marker + body
 
 
 def patch_ewa_ll(text: str) -> str:
@@ -5537,7 +5523,9 @@ def verify_generated_ir(out_proj: Path) -> None:
             if rel not in ("lib/io/display.ll", "tests/test_runtime.ll"):
                 # The fixed-width CPU suite exercises both FMA widths.
                 intr = bad_intrin_re.search(code)
-                if intr and not (rel == "tests/test_cpu_math.ll" and intr[0] == "@llvm.fma.f32"):
+                # The sRGB gain function in texture.ll uses a fixed f32 minimax fit.
+                if intr and not (rel in {"tests/test_cpu_math.ll", "lib/io/texture.ll"}
+                                 and intr[0] == "@llvm.fma.f32"):
                     issues.append(f"{rel}:{i}: leftover .f32 intrinsic: {code.strip()}")
             if re.search(r"\b(?:load|store)\s+%struct\.", code):
                 is_bxdf_packed = rel == "lib/core/bxdf.ll" and "store %struct.Vec3f %first, ptr %v, align 4" in code
@@ -5616,7 +5604,6 @@ def main() -> None:
         "lib/scene/number.ll": lambda t: t,
         "tests/test_number.ll": lambda t: t,
         "lib/math/float_bits.ll": patch_float_bits_ll,
-        "lib/math/linalg_shims.ll": patch_linalg_shims_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,
         "lib/math/scattering.ll": patch_scattering_ll,
         "lib/core/curves.ll": patch_curves_ll,
@@ -5635,6 +5622,7 @@ def main() -> None:
         "lib/integrators/bdpt.ll": patch_bdpt_ll,
         "lib/integrators/mlt.ll": patch_mlt_ll,
         "lib/integrators/sppm.ll": patch_005_ll,
+        "lib/integrators/function.ll": patch_function_ll,
         "lib/integrators/volpath.ll": patch_005_ll,
         "lib/integrators/wavefront.ll": patch_005_ll,
         "lib/io/display.ll": lambda t: t,  # Fixed-f32 wire protocol, zero Float API args
@@ -5645,9 +5633,11 @@ def main() -> None:
         "lib/os/os_macos.ll": lambda t: t,
         "lib/io/film_exr.ll": patch_film_exr_ll,
         "lib/io/image.ll": patch_image_ll,
+        "lib/io/texture.ll": patch_texture_ll,
         "lib/io/ewa.ll": patch_ewa_ll,
         "lib/io/ptex.ll": patch_ptex_ll,
         "lib/io/nanovdb.ll": patch_nanovdb_ll,
+        "lib/math/sampling.ll": patch_sampling_ll,
         "lib/scene/parser.ll": patch_parser_ll,
         "lib/scene/scene.ll": patch_scene_ll,
         "tests/test_runtime.ll": lambda t: t,  # Tests lml-std f64 and f32 libm directly; zero pbrt_* Float APIs

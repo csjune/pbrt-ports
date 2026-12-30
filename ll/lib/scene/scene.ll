@@ -48,7 +48,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -84,7 +84,7 @@
 ; (0:instances, 1:n_instances, 2:cap_instances, 3:protos (PbrtProto**), 4:n_protos, 5:cap_protos,
 ;  6:proto_ht (i32* open-addressing table: 0=empty, >0=proto_idx+1), 7:proto_ht_cap (power of 2))
 ; Keep the full layout in parser.ll, volpath.ll and wavefront.ll, including the hash table.
-%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 
 ; PbrtScene layout:
 ; 0:camera, 1:film, 2:sampler_kind, 3:spp, 4:integrator_kind, 5:max_depth,
@@ -100,7 +100,7 @@
 ; 32:seed, 33:use_wavefront, 34:extra_int, 35:extra_float,
 ; 36:images, 37:n_images, 38:cap_images,
 ; 39:inf_light_ids, 40:n_inf_lights, 41:accel_kind, 42:accel_aux,
-; 43:mlt_chains or sppm_digit_permutations_seed, 44:mlt_large_step_probability,
+; 43:mlt_chains, sppm_digit_permutations_seed or function ID, 44:mlt_large_step_probability,
 ; 45:randomization, 46:grid width, 47:disable stratified jitter,
 ; 48:disabled jitter mask (pixel=1, wavelength=2), 49:BDPT/MLT regularize
 %struct.PbrtScene = type {
@@ -688,6 +688,17 @@ ok:
   ret ptr %aux
 ret_null:
   ret ptr null
+}
+
+; Function options are scene-owned. The parse arena resets after each
+; directive, and the diagnostic report has a different path from the film.
+define dso_local ptr @pbrt_scene_function_strings(ptr %sc) nounwind {
+entry:
+  %aux = call ptr @ensure_scene_aux(ptr %sc)
+  %ok = icmp ne ptr %aux, null
+  %slot = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 9
+  %result = select i1 %ok, ptr %slot, ptr null
+  ret ptr %result
 }
 
 ; One scene owns the immutable emission tables. Area-light expansion and
@@ -1369,7 +1380,11 @@ sync_cam:
   %is_zero_sw = and i1 %z01, %z23
   %use_def_sw = or i1 %is_def_sw, %is_zero_sw
   %has_sw = select i1 %use_def_sw, i32 0, i32 1
+  ; A changed film size rebuilds only the raster projection.
+  %motion_slot = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0, i32 2
+  %saved_motion = load ptr, ptr %motion_slot, align 8
   call void @pbrt_camera_init(ptr %cam, i32 %ck, ptr %cxf_p, float %cfov, i32 %w, i32 %h, float %clr, float %cfd, float %cs0, float %cs1, i32 %cm, i32 %has_sw, float %osw0, float %osw1, float %osw2, float %osw3)
+  store ptr %saved_motion, ptr %motion_slot, align 8
   store %struct.Vec3f %oorig, ptr %corig_p, align 4
   br label %build_bvh
 
@@ -1722,6 +1737,10 @@ declare void @pbrt_realistic_lens_release(i32)
 
 define dso_local void @pbrt_scene_free(ptr %sc) nounwind {
 entry:
+  %motion_p = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 0, i32 2
+  %motion = load ptr, ptr %motion_p, align 8
+  call void @lml_free(ptr %motion)
+  store ptr null, ptr %motion_p, align 8
   %camera_kind = load i32, ptr %sc, align 4
   %lens_id = sub i32 %camera_kind, 3
   call void @pbrt_realistic_lens_release(i32 %lens_id)
@@ -1997,6 +2016,15 @@ emit_free:
   call void @lml_free(ptr %table)
   br label %emit_loop
 free_aux:
+  %fn_name_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 9, i64 0
+  %fn_out_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 9, i64 1
+  %fn_image_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 9, i64 2
+  %fn_name = load ptr, ptr %fn_name_p, align 8
+  %fn_out = load ptr, ptr %fn_out_p, align 8
+  %fn_image = load ptr, ptr %fn_image_p, align 8
+  call void @lml_free(ptr %fn_name)
+  call void @lml_free(ptr %fn_out)
+  call void @lml_free(ptr %fn_image)
   call void @lml_free(ptr %aux_f)
   store ptr null, ptr %aux_fp, align 8
   br label %free_misc

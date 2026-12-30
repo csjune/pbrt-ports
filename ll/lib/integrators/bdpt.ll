@@ -40,7 +40,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -183,7 +183,7 @@ declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
-declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr) memory(read)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 declare i32 @pbrt_resolve_mix_material_diff(ptr, i32, i32, ptr, ptr, %struct.TextureDiffs)
 declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
@@ -211,6 +211,7 @@ declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 %struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }
 declare %struct.CameraSample @pbrt_scene_camera_sample(ptr, ptr, ptr)
+declare ptr @pbrt_camera_transform_at(ptr, float, ptr)
 declare i1 @pbrt_force_diffuse_enabled(ptr) memory(argmem: read)
 declare <4 x float> @pbrt_bsdf_rho_sample(ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f)
 declare void @pbrt_bsdf_diffuse_spectrum(ptr, <4 x float>)
@@ -932,7 +933,8 @@ entry:
 
 define dso_local float @pbrt_bdpt_camera_we_time(ptr %cam, ptr %film, float %time, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %out_praster) nounwind {
 entry:
-  %frame = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %scratch = alloca %struct.Transform, align 32
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
   %v = call %struct.CameraEvaluation @camera_eval(ptr %cam, ptr %film, ptr %frame, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0)
   %record = icmp ne ptr %out_praster, null
   br i1 %record, label %raster, label %done
@@ -953,7 +955,8 @@ entry:
 
 define dso_local void @pbrt_bdpt_camera_pdf_we_time(ptr %cam, ptr %film, float %time, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %out_pdf_pos, ptr %out_pdf_dir) nounwind {
 entry:
-  %frame = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %scratch = alloca %struct.Transform, align 32
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
   %v = call %struct.CameraEvaluation @camera_eval(ptr %cam, ptr %film, ptr %frame, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0)
   %pos = extractvalue %struct.CameraEvaluation %v, 1
   %dir = extractvalue %struct.CameraEvaluation %v, 2
@@ -970,12 +973,13 @@ entry:
 
 define dso_local i32 @pbrt_bdpt_camera_sample_wi_time(ptr %cam, ptr %film, float %time, %struct.Vec3f %ref_p, %struct.Vec2f %u, ptr %out_sample) nounwind {
 entry:
+  %scratch = alloca %struct.Transform, align 32
   %cam_ok = icmp ne ptr %cam, null
   %film_ok = icmp ne ptr %film, null
   %valid = and i1 %cam_ok, %film_ok
   br i1 %valid, label %camera, label %fail
 camera:
-  %frame = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
   %inverse = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
   %radius_p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 8
   %focus_p = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 9
@@ -1094,6 +1098,17 @@ define dso_local i32 @pbrt_light_is_delta(ptr %light) nounwind memory(read) {
 entry:
   %kp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
   %k = load i32, ptr %kp, align 4
+  ; Constant zero-alpha area emitters remain usable for illumination, but
+  ; v4 classifies them as delta-position lights for camera visibility and MIS.
+  %area = icmp eq i32 %k, 3
+  br i1 %area, label %alpha, label %ordinary
+alpha:
+  %flags_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %flags = load i32, ptr %flags_p, align 4
+  %shift = lshr i32 %flags, 1
+  %hidden = and i32 %shift, 1
+  ret i32 %hidden
+ordinary:
   %k0 = icmp eq i32 %k, 0 ; Point
   %k1 = icmp eq i32 %k, 1 ; Spot
   %k2 = icmp eq i32 %k, 2 ; Distant
@@ -2719,7 +2734,7 @@ project:
   %success = extractvalue { %struct.TextureDiffs, i1 } %proj, 1
   br i1 %success, label %material, label %approximate
 approximate:
-  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %cam_md, float %diff_scale, ptr %si)
+  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %cam_md, float %diff_scale, ptr %si, float %time)
   br label %material
 material:
   %uvd = phi %struct.TextureDiffs [ zeroinitializer, %on_hit ], [ %uv_proj, %project ], [ %uv_approx, %approximate ]

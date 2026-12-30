@@ -31,7 +31,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -997,8 +997,284 @@ done:
   %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
 }
 
+@p_motion = private unnamed_addr constant [21 x i8] c"build/p7_motion.pbrt\00"
+@n_motion = private unnamed_addr constant [32 x i8] c"phase7/camera_motion_and_spaces\00"
+@s_motion = private unnamed_addr constant [401 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0ATransformTimes 2 6\0AActiveTransform EndTime\0ATranslate -4 0 0\0AActiveTransform All\0ACoordinateSystem \22scan\22\0AIdentity\0ACoordSysTransform \22scan\22\0ACamera \22perspective\22 \22float fov\22 45 \22float shutteropen\22 1 \22float shutterclose\22 7\0AIdentity\0ACoordinateSystem \22scan\22\0ATransformTimes 20 30\0AOption \22rendercoordsys\22 \22world\22\0AWorldBegin\0ALightSource \22infinite\22\0A\00"
+@s_named_motion = private unnamed_addr constant [212 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0AActiveTransform EndTime\0ATranslate -4 0 0\0AActiveTransform All\0ACamera \22perspective\22\0AIdentity\0ACoordSysTransform \22camera\22\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+@s_static_motion = private unnamed_addr constant [185 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0AActiveTransform EndTime\0ATranslate -4 0 0\0AActiveTransform All\0ACamera \22perspective\22\0AIdentity\0ACamera \22perspective\22\0AWorldBegin\0A\00"
+
+declare i32 @pbrt_parse_scene_in_space(ptr, ptr, i32)
+declare i32 @pbrt_bdpt_camera_sample_wi_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec2f, ptr)
+declare void @pbrt_bdpt_camera_pdf_we_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
+declare float @pbrt_bdpt_camera_we_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec3f, ptr)
+
+define internal i1 @motion_load(ptr %sc, ptr %text, i32 %mode) nounwind {
+entry:
+  call void @pbrt_scene_init(ptr %sc)
+  %saved = call i32 @test_write_scene(ptr @p_motion, ptr %text)
+  %parsed = call i32 @pbrt_parse_scene_in_space(ptr @p_motion, ptr %sc, i32 %mode)
+  %removed = call i32 @lml_fs_remove(ptr @p_motion)
+  %read = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %read)
+  ret i1 %read
+}
+
+define internal void @motion_close(float %actual, float %expect) nounwind {
+entry:
+  %d = fsub float %actual, %expect
+  %err = call float @llvm.fabs.f32(float %d)
+  %near = fcmp olt float %err, f0x3727C5AC
+  call void @p7_chk(i1 %near)
+  ret void
+}
+
+; Each reverse query must use the same transformed camera as its primary ray.
+define internal void @motion_sample(ptr %cam, ptr %film, float %u, float %t, float %x) nounwind {
+entry:
+  %sample = alloca %struct.BDPTCameraWiSample, align 32
+  %pos = alloca float, align 8
+  %dir = alloca float, align 8
+  %raster = alloca %struct.Vec2f, align 8
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f { float 16.0, float 12.0 }, %struct.Vec2f zeroinitializer, float %u)
+  %time = extractvalue %struct.Ray %ray, 2
+  %o = extractvalue %struct.Ray %ray, 0
+  %d = extractvalue %struct.Ray %ray, 1
+  %ox = extractvalue %struct.Vec3f %o, 0
+  call void @motion_close(float %time, float %t)
+  call void @motion_close(float %ox, float %x)
+  %target = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float %x, 0
+  %sampled = call i32 @pbrt_bdpt_camera_sample_wi_time(ptr %cam, ptr %film, float %t, %struct.Vec3f %target, %struct.Vec2f zeroinitializer, ptr %sample)
+  %got = icmp ne i32 %sampled, 0
+  call void @p7_chk(i1 %got)
+  br i1 %got, label %check, label %done
+check:
+  %s = load %struct.BDPTCameraWiSample, ptr %sample, align 8
+  %lx = extractvalue %struct.BDPTCameraWiSample %s, 4, 0
+  %sx = extractvalue %struct.BDPTCameraWiSample %s, 3, 0
+  %sd = extractvalue %struct.BDPTCameraWiSample %s, 6
+  call void @motion_close(float %lx, float %x)
+  call void @motion_close(float %sx, float 16.0)
+  %we = call float @pbrt_bdpt_camera_we_time(ptr %cam, ptr %film, float %time, %struct.Vec3f %o, %struct.Vec3f %d, ptr %raster)
+  %accepted = fcmp ogt float %we, 0.0
+  call void @p7_chk(i1 %accepted)
+  %rx = load float, ptr %raster, align 4
+  call void @motion_close(float %rx, float 16.0)
+  call void @pbrt_bdpt_camera_pdf_we_time(ptr %cam, ptr %film, float %time, %struct.Vec3f %o, %struct.Vec3f %d, ptr %pos, ptr %dir)
+  %pd = load float, ptr %dir, align 4
+  %positive = fcmp ogt float %pd, 0.0
+  call void @p7_chk(i1 %positive)
+  call void @motion_close(float %pd, float %sd)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @test_p7_motion() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %visible = alloca %struct.Visible, align 32
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %slot = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 0, i32 2
+  %origin = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 15
+  %flags = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %vx = getelementptr %struct.Visible, ptr %visible, i64 0, i32 1, i32 0
+  call void @p7_begin(ptr @n_motion)
+  %loaded = call i1 @motion_load(ptr %sc, ptr @s_motion, i32 0)
+  br i1 %loaded, label %moving, label %release
+moving:
+  %motion = load ptr, ptr %slot, align 8
+  %exists = icmp ne ptr %motion, null
+  call void @p7_chk(i1 %exists)
+  %world_x = load float, ptr %origin, align 4
+  call void @motion_close(float %world_x, float 2.0)
+  call void @motion_sample(ptr %sc, ptr %film, float 0.0, float 1.0, float -2.0)
+  call void @motion_sample(ptr %sc, ptr %film, float 0.5, float 4.0, float 0.0)
+  call void @motion_sample(ptr %sc, ptr %film, float 0.75, float 5.5, float 1.5)
+  call void @motion_sample(ptr %sc, ptr %film, float 1.0, float 7.0, float 2.0)
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 32
+  store %struct.Vec3f { float 1.5, float 0.0, float 1.0 }, ptr %si, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %sc, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 5.5)
+  %camera_x = load float, ptr %vx, align 4
+  call void @motion_close(float %camera_x, float 0.0)
+  store i32 512, ptr %flags, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %sc, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 5.5)
+  %fixed_x = load float, ptr %vx, align 4
+  call void @motion_close(float %fixed_x, float 3.5)
+  ; Scene finalization must preserve the motion even on reallocation.
+  call void @pbrt_film_free(ptr %film)
+  %status = call i32 @pbrt_scene_finalize(ptr %sc)
+  %complete = icmp ne i32 %status, 0
+  call void @p7_chk(i1 %complete)
+  %after = load ptr, ptr %slot, align 8
+  %retained = icmp eq ptr %motion, %after
+  call void @p7_chk(i1 %retained)
+  br label %release
+release:
+  call void @pbrt_scene_free(ptr %sc)
+  %world = call i1 @motion_load(ptr %sc, ptr @s_motion, i32 1)
+  br i1 %world, label %world_mode, label %next
+world_mode:
+  call void @motion_sample(ptr %sc, ptr %film, float 0.5, float 4.0, float 2.0)
+  br label %next
+next:
+  call void @pbrt_scene_free(ptr %sc)
+  %named = call i1 @motion_load(ptr %sc, ptr @s_named_motion, i32 0)
+  br i1 %named, label %inverted, label %replacement
+inverted:
+  call void @motion_sample(ptr %sc, ptr %film, float 1.0, float 1.0, float -2.0)
+  br label %replacement
+replacement:
+  call void @pbrt_scene_free(ptr %sc)
+  %static = call i1 @motion_load(ptr %sc, ptr @s_static_motion, i32 0)
+  %replaced = load ptr, ptr %slot, align 8
+  %released = icmp eq ptr %replaced, null
+  call void @p7_chk(i1 %released)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
+@n_rotation = private unnamed_addr constant [35 x i8] c"phase7/animated_rotation_and_shear\00"
+declare i1 @pbrt_camera_frame(ptr, ptr, float, float, i32, ptr, ptr)
+declare ptr @pbrt_camera_transform_at(ptr, float, ptr)
+declare void @pbrt_xform_scale(float, float, float, ptr)
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
+declare i32 @pbrt_mat4_invert(ptr, ptr)
+declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
+
+define internal void @motion_point(%struct.Vec3f %v, float %x, float %y, float %z) nounwind {
+entry:
+  %a = extractvalue %struct.Vec3f %v, 0
+  %b = extractvalue %struct.Vec3f %v, 1
+  %c = extractvalue %struct.Vec3f %v, 2
+  call void @motion_close(float %a, float %x)
+  call void @motion_close(float %b, float %y)
+  call void @motion_close(float %c, float %z)
+  ret void
+}
+
+define internal void @test_p7_rotation() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %a = alloca %struct.Transform, align 32
+  %b = alloca %struct.Transform, align 32
+  %frame = alloca %struct.Transform, align 32
+  %scratch = alloca %struct.Transform, align 32
+  call void @p7_begin(ptr @n_rotation)
+  call void @pbrt_scene_init(ptr %sc)
+  %slot = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 0, i32 2
+  ; Choose the 20 degree arc across the 180 degree boundary.
+  call void @pbrt_xform_rotate_deg(float 170.0, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %a)
+  call void @pbrt_xform_rotate_deg(float -170.0, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %b)
+  %short = call i1 @pbrt_camera_frame(ptr %a, ptr %b, float -1.0, float 1.0, i32 1, ptr %frame, ptr %slot)
+  call void @p7_chk(i1 %short)
+  %mid = call ptr @pbrt_camera_transform_at(ptr %sc, float 0.0, ptr %scratch)
+  %back = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mid, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  call void @motion_point(%struct.Vec3f %back, float 0.0, float 0.0, float -1.0)
+  ; Exact half turn exercises the largest-diagonal quaternion branch.
+  call void @pbrt_xform_identity(ptr %a)
+  call void @pbrt_xform_scale(float -1.0, float 1.0, float -1.0, ptr %b)
+  %half = call i1 @pbrt_camera_frame(ptr %a, ptr %b, float 0.0, float 1.0, i32 1, ptr %frame, ptr %slot)
+  call void @p7_chk(i1 %half)
+  %rot = call ptr @pbrt_camera_transform_at(ptr %sc, float 0.5, ptr %scratch)
+  %rot_inv = getelementptr %struct.Transform, ptr %rot, i64 0, i32 1
+  %right = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %rot, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %original = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %rot_inv, %struct.Vec3f %right)
+  call void @motion_point(%struct.Vec3f %right, float 1.0, float 0.0, float 0.0)
+  call void @motion_point(%struct.Vec3f %original, float 0.0, float 0.0, float 1.0)
+  ; Symmetric positive definite scale/shear has identity polar rotation.
+  call void @pbrt_xform_scale(float 1.5, float 2.0, float 0.5, ptr %b)
+  %r1 = getelementptr %struct.SquareMatrix4, ptr %b, i64 0, i32 0, i32 1
+  store <4 x float> <float 1.5, float 0.25, float 0.0, float 8.0>, ptr %b, align 16
+  store <4 x float> <float 0.25, float 2.0, float 0.0, float 0.0>, ptr %r1, align 16
+  %b_inv = getelementptr %struct.Transform, ptr %b, i64 0, i32 1
+  %invert = call i32 @pbrt_mat4_invert(ptr %b, ptr %b_inv)
+  %valid = icmp ne i32 %invert, 0
+  call void @p7_chk(i1 %valid)
+  %shear = call i1 @pbrt_camera_frame(ptr %a, ptr %b, float 1.0, float 5.0, i32 1, ptr %frame, ptr %slot)
+  call void @p7_chk(i1 %shear)
+  %xf = call ptr @pbrt_camera_transform_at(ptr %sc, float 2.0, ptr %scratch)
+  %inv = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %mapped = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f { float 2.0, float 1.0, float -1.0 })
+  %restored = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inv, %struct.Vec3f %mapped)
+  call void @motion_point(%struct.Vec3f %mapped, float 4.3125, float 1.375, float -0.875)
+  call void @motion_point(%struct.Vec3f %restored, float 2.0, float 1.0, float -1.0)
+  ; A failed decomposition must not discard the previous owned motion.
+  %old = load ptr, ptr %slot, align 8
+  %r2 = getelementptr %struct.SquareMatrix4, ptr %b, i64 0, i32 0, i32 2
+  store <4 x float> zeroinitializer, ptr %r2, align 16
+  %bad = call i1 @pbrt_camera_frame(ptr %a, ptr %b, float 1.0, float 5.0, i32 1, ptr %frame, ptr %slot)
+  %rejected = xor i1 %bad, true
+  call void @p7_chk(i1 %rejected)
+  %after = load ptr, ptr %slot, align 8
+  %unchanged = icmp eq ptr %after, %old
+  call void @p7_chk(i1 %unchanged)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
+@n_hidden = private unnamed_addr constant [28 x i8] c"phase7/invisible_area_light\00"
+@p_hidden = private unnamed_addr constant [21 x i8] c"build/p7_hidden.pbrt\00"
+@s_hidden = private unnamed_addr constant [322 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22orthographic\22\0AIntegrator \22lightpath\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1.75 1 -1 1.75 1 1 1.75 -1 1 1.75] \22integer indices\22 [0 2 1 0 3 2] \22float alpha\22 0\0A\00"
+declare i32 @pbrt_light_is_delta(ptr)
+
+define internal void @test_p7_hidden() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %les = alloca %struct.LightLeSample, align 32
+  call void @p7_begin(ptr @n_hidden)
+  call void @pbrt_scene_init(ptr %sc)
+  %saved = call i32 @test_write_scene(ptr @p_hidden, ptr @s_hidden)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_hidden, ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_hidden)
+  %read = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %read)
+  br i1 %read, label %setup, label %done
+setup:
+  %result = call i32 @pbrt_scene_finalize(ptr %sc)
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %count_p, align 4
+  %valid = icmp ne i32 %result, 0
+  %exists = icmp sgt i32 %count, 0
+  %ok = and i1 %valid, %exists
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %check, label %done
+check:
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %lt = load ptr, ptr %lights_p, align 8
+  %meshes = load ptr, ptr %meshes_p, align 8
+  ; Invisible at t=1 but still able to illuminate the next vertex.
+  %delta = call i32 @pbrt_light_is_delta(ptr %lt)
+  %hidden = icmp ne i32 %delta, 0
+  call void @p7_chk(i1 %hidden)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %le = call i32 @pbrt_light_sample_le(ptr %lt, ptr %meshes, %struct.Vec2f { float 0.25, float 0.75 }, %struct.Vec2f { float 0.25, float 0.75 }, float 0.5, <4 x float> %lams, ptr %les)
+  %sampled = icmp ne i32 %le, 0
+  call void @p7_chk(i1 %sampled)
+  %pp = getelementptr %struct.LightLeSample, ptr %les, i64 0, i32 4
+  %pos = load float, ptr %pp, align 4
+  %positive = fcmp ogt float %pos, 0.0
+  call void @p7_chk(i1 %positive)
+  %flags = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 9
+  store i32 1, ptr %flags, align 4
+  %delta2 = call i32 @pbrt_light_is_delta(ptr %lt)
+  %visible = icmp eq i32 %delta2, 0
+  call void @p7_chk(i1 %visible)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 @n_p7_gbuffer = private unnamed_addr constant [36 x i8] c"phase7/gbuffer_inverse_cancellation\00"
-declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>)
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>, float)
 
 define internal void @test_p7_gbuffer() nounwind {
 entry:
@@ -1019,7 +1295,7 @@ entry:
   store <4 x float> <float 0.0, float 1.0, float -1.0, float -1.0>, ptr %forward, align 16
   store <4 x float> <float 0.0, float 1.0, float 1.0, float 1.0>, ptr %inverse, align 16
   store %struct.Vec3f { float 0.0, float -9007199254740992.0, float 9007199254740992.0 }, ptr %si, align 4
-  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer)
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 0.0)
   %y_p = getelementptr %struct.Visible, ptr %visible, i64 0, i32 1, i32 1
   %y = load float, ptr %y_p, align 4
   %inverse_ok = fcmp oeq float %y, 0.0
@@ -1029,7 +1305,7 @@ entry:
   %origin = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 15
   store %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %origin, align 4
   store %struct.Vec3f { float 0.0, float 2.0, float 3.0 }, ptr %si, align 4
-  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer)
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr null, i32 -1, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 0.0)
   %world_y = load float, ptr %y_p, align 4
   %world_ok = fcmp oeq float %world_y, 3.0
   call void @p7_chk(i1 %world_ok)
@@ -2501,6 +2777,9 @@ entry:
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_unit()
+  call void @test_p7_rotation()
+  call void @test_p7_motion()
+  call void @test_p7_hidden()
   call void @test_p7_gbuffer()
   call void @test_p7_strategies()
   call void @test_p7_masked()

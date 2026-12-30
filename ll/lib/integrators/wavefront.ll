@@ -62,7 +62,7 @@
 %struct.PbrtProto = type {
   ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
 }
-%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.Visible = type { i32, [13 x float], <4 x float> }
@@ -72,7 +72,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -137,7 +137,8 @@
   float, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f,
-  %struct.PbrtSampler, %struct.Visible, %struct.Vec3f, float
+  %struct.PbrtSampler, %struct.Visible, %struct.Vec3f, float,
+  float ; 19: shutter time of the primary ray
 }
 %struct.WfRayItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.WfHitItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32, i32, %struct.SurfaceInteraction }
@@ -172,8 +173,8 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 
 declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
-declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr)
-declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr, float)
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>, float)
 declare void @pbrt_gbuffer_add(ptr, ptr, i32, i32, ptr, <4 x float>, %struct.SampledWavelengths, float, float, float)
 declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
@@ -216,7 +217,7 @@ declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
-declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr) memory(read)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 
 declare %struct.Vec3f @pbrt_light_context_normal(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare { i32, float } @pbrt_light_sampler_sample_remapped(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -356,6 +357,9 @@ x_step:
   %w_cam_ok = fcmp ogt float %w_cam, 0.0
   %ro = extractvalue %struct.Ray %ray, 0
   %rd = extractvalue %struct.Ray %ray, 1
+  %diff_time = extractvalue %struct.Ray %ray, 2
+  %time_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  store float %diff_time, ptr %time_slot, align 4
   %rmed = extractvalue %struct.Ray %ray, 3
 
   %s0 = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 0
@@ -1509,10 +1513,12 @@ wf_after_term_sec:
   %ht_layer = icmp ne i32 %layer_flags, 0
   %ht_all = or i1 %ht012, %ht_layer
   %has_tex = or i1 %ht_all, %has_bmp0
+  %time_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  %diff_time = load float, ptr %time_slot, align 4
   %want_uvd = and i1 %has_tex, %has_wf_diffs
   br i1 %want_uvd, label %wf_calc_uvd, label %wf_after_uvd
 wf_calc_uvd:
-  %uvd_w = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si)
+  %uvd_w = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %wf_after_uvd
 wf_after_uvd:
   %uv_diffs = phi %struct.TextureDiffs [ zeroinitializer, %wf_after_term_sec ], [ %uvd_w, %wf_calc_uvd ]
@@ -1532,8 +1538,8 @@ after_bump:
   br i1 %capture, label %record_visible, label %shade_surface
 record_visible:
   %vis = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 16
-  call void @pbrt_si_position_diffs(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, ptr %vis_origins)
-  call void @pbrt_visible_capture(ptr %vis, ptr %film_g, ptr %cam_wf, ptr %si, ptr %vis_origins, i1 true, ptr %mats, i32 %mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams)
+  call void @pbrt_si_position_diffs(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, ptr %vis_origins, float %diff_time)
+  call void @pbrt_visible_capture(ptr %vis, ptr %film_g, ptr %cam_wf, ptr %si, ptr %vis_origins, i1 true, ptr %mats, i32 %mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %diff_time)
   br label %shade_surface
 shade_surface:
   %depth1 = add nsw i32 %depth, 1

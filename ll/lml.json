@@ -18,6 +18,8 @@
     "tests/test_math.ll",
     "tests/test_cpu_math.ll",
     "tests/test_number.ll",
+    "tests/test_texture.ll",
+    "tests/test_function.ll",
     "tests/test_io.ll",
     "tests/test_io_ext.ll",
     "tests/test_core.ll",

@@ -49,7 +49,7 @@
 ; 8:lens_radius, 9:focal_distance, 10:shutter_open, 11:shutter_close,
 ; 12:res_x, 13:res_y, 14:medium_id, 15:render origin in world coordinates
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -469,6 +469,9 @@ declare void @pbrt_halton_lut_init()
 declare float @pbrt_halton_scrambled_radical_inverse(i32, i64, i32)
 declare float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32, i64, i32)
 declare %struct.Vec2f @pbrt_get_pmj02bn_sample(i32, i32)
+declare %struct.Vec2f @pbrt_pmj_pixel(i32, i32, i32, i32)
+declare float @pbrt_pmj_rotate(float, i32, i32, i32)
+declare float @pbrt_bluenoise_unorm_f32(i32, i32, i32)
 
 ; ============================================================================
 ; Pixel Filters (Box, Triangle, Gaussian, Mitchell, LanczosSinc)
@@ -2992,8 +2995,12 @@ fail:
 ; Camera (Perspective, Orthographic, Spherical) matching pbrt-v4
 ; ============================================================================
 
+declare ptr @pbrt_camera_transform_at(ptr, float, ptr)
+
 define dso_local void @pbrt_camera_init(ptr %cam, i32 %kind, ptr %render_from_cam, float %fov_deg, i32 %res_x, i32 %res_y, float %lens_r, float %focal_d, float %shutter0, float %shutter1, i32 %med_id, i32 %has_sw, float %sw0, float %sw1, float %sw2, float %sw3) nounwind {
 entry:
+  %motion = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0, i32 2
+  store ptr null, ptr %motion, align 8
   %f0 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 2
@@ -3189,7 +3196,7 @@ entry:
   %rd_out = alloca %struct.Vec3f, align 16
   %unused_limit = alloca float, align 8
   %f0 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0
-  %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %scratch = alloca %struct.Transform, align 32
   %f3 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 3
   %f4 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 4
   %f5 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 5
@@ -3225,12 +3232,12 @@ entry:
   %ny = fdiv float %py, %ryf
   %time = call float @pbrt_camera_sample_time(ptr %cam, float %u_time)
 
+  %f1 = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
   %is_real = icmp sge i32 %kind, 3
   br i1 %is_real, label %k_real, label %k_std
 k_real:
   %lid = sub i32 %kind, 3
-  %lens_frame = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1
-  %r_real = call %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %lens_frame, i32 %lid, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr %out_pdf_dir)
+  %r_real = call %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %f1, i32 %lid, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr %out_pdf_dir)
   ret %struct.Ray %r_real
 k_std:
   %has_ow_std = icmp ne ptr %out_weight, null
@@ -3655,7 +3662,15 @@ chk_halton:
 
 chk_sobol:
   %is_sobol = icmp eq i32 %kind, 3
-  br i1 %is_sobol, label %sobol_start, label %chk_independent
+  br i1 %is_sobol, label %sobol_start, label %chk_pmj
+chk_pmj:
+  %pmj_start = icmp eq i32 %kind, 5
+  br i1 %pmj_start, label %reserve_pixel_dims, label %chk_independent
+reserve_pixel_dims:
+  %pmj_low = icmp slt i32 %dim, 2
+  %pmj_dim = select i1 %pmj_low, i32 2, i32 %dim
+  store i32 %pmj_dim, ptr %f5, align 4
+  br label %done
 
 chk_independent:
   %indep = icmp eq i32 %kind, 1
@@ -4188,11 +4203,16 @@ k_pmj:
   %seed_m = load i32, ptr %f2, align 4
   %px_m = load i32, ptr %f6, align 4
   %py_m = load i32, ptr %f7, align 4
-  %ex_m0 = shl i32 %py_m, 16
-  %ex_m = xor i32 %ex_m0, %px_m
-  %set_m = call i32 @dim_seed(i32 %seed_m, i32 %dim, i32 %ex_m)
-  %v2_m = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 %set_m, i32 %sidx_m)
-  %u_m = extractvalue %struct.Vec2f %v2_m, 0
+  %spp_m = load i32, ptr %f1, align 4
+  %hash_m = call i64 @pixel_dim_hash(i32 %px_m, i32 %py_m, i32 %dim, i32 %seed_m)
+  %key_m = trunc i64 %hash_m to i32
+  %stratum_m = call i32 @lml_permutation_element(i32 %sidx_m, i32 %spp_m, i32 %key_m)
+  %offset_m = call float @pbrt_bluenoise_unorm_f32(i32 %dim, i32 %px_m, i32 %py_m)
+  %sf_m = uitofp i32 %stratum_m to float
+  %nf_m = uitofp i32 %spp_m to float
+  %num_m = fadd float %sf_m, %offset_m
+  %raw_m = fdiv float %num_m, %nf_m
+  %u_m = call float @llvm.minnum.f32(float %raw_m, float f0x3F7FFFFF)
   ret float %u_m
 
 k_strat:
@@ -4297,11 +4317,26 @@ pmj_2d:
   %seed_m = load i32, ptr %f2, align 4
   %px_m = load i32, ptr %f6, align 4
   %py_m = load i32, ptr %f7, align 4
-  %ex_m0 = shl i32 %py_m, 16
-  %ex_m = xor i32 %ex_m0, %px_m
-  %set_m = call i32 @dim_seed(i32 %seed_m, i32 %dim_m, i32 %ex_m)
-  %res_m = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 %set_m, i32 %sidx_m)
-  ret %struct.Vec2f %res_m
+  %set_m = lshr i32 %dim_m, 1
+  %reuse_m = icmp uge i32 %set_m, 5
+  br i1 %reuse_m, label %pmj_permute, label %pmj_point
+pmj_permute:
+  %spp_m = load i32, ptr %f1, align 4
+  %hash_m = call i64 @pixel_dim_hash(i32 %px_m, i32 %py_m, i32 %dim_m, i32 %seed_m)
+  %key_m = trunc i64 %hash_m to i32
+  %permuted_m = call i32 @lml_permutation_element(i32 %sidx_m, i32 %spp_m, i32 %key_m)
+  br label %pmj_point
+pmj_point:
+  %idx_m = phi i32 [ %sidx_m, %pmj_2d ], [ %permuted_m, %pmj_permute ]
+  %res_m = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 %set_m, i32 %idx_m)
+  %pmj_ux = extractvalue %struct.Vec2f %res_m, 0
+  %pmj_uy = extractvalue %struct.Vec2f %res_m, 1
+  %dim_my = add i32 %dim_m, 1
+  %rx_m = call float @pbrt_pmj_rotate(float %pmj_ux, i32 %dim_m, i32 %px_m, i32 %py_m)
+  %ry_m = call float @pbrt_pmj_rotate(float %pmj_uy, i32 %dim_my, i32 %px_m, i32 %py_m)
+  %point_m0 = insertvalue %struct.Vec2f poison, float %rx_m, 0
+  %point_m = insertvalue %struct.Vec2f %point_m0, float %ry_m, 1
+  ret %struct.Vec2f %point_m
 chk_strat:
   %is_strat = icmp eq i32 %kind, 6
   br i1 %is_strat, label %strat_2d, label %check_padded
@@ -4393,6 +4428,20 @@ define dso_local %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp) nounwind {
 entry:
   %f0 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 0
   %kind = load i32, ptr %f0, align 4
+  %is_m = icmp eq i32 %kind, 5
+  br i1 %is_m, label %pmj_pix, label %check_halton
+pmj_pix:
+  %mp1 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 1
+  %mp6 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 6
+  %mp7 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 7
+  %mp8 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 8
+  %mspp = load i32, ptr %mp1, align 4
+  %mx = load i32, ptr %mp6, align 4
+  %my = load i32, ptr %mp7, align 4
+  %mi = load i32, ptr %mp8, align 4
+  %pmj = call %struct.Vec2f @pbrt_pmj_pixel(i32 %mspp, i32 %mx, i32 %my, i32 %mi)
+  ret %struct.Vec2f %pmj
+check_halton:
   %is_h = icmp eq i32 %kind, 2
   br i1 %is_h, label %halton_pix, label %check_sobol
 check_sobol:
@@ -4455,7 +4504,10 @@ entry:
 ; Precompute camera minimum position/direction differentials matching pbrt-v4 CameraBase::FindMinimumDifferentials
 define dso_local void @pbrt_camera_find_min_diffs(ptr captures(none) %cam, ptr captures(none) %out_md) nounwind memory(read, argmem: readwrite) {
 entry:
-  %f1_mi = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
+  %scratch = alloca %struct.Transform, align 32
+  %mid = call float @pbrt_camera_sample_time(ptr %cam, float 0.5)
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %mid, ptr %scratch)
+  %f1_mi = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
   %f12 = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 12
   %f13 = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 13
   %rx_i = load i32, ptr %f12, align 4
@@ -4805,10 +4857,11 @@ ret0:
 declare %struct.Frame @pbrt_rotate_from_to_rows(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 
 ; Approximate UV and render-space position differentials matching v4 CameraBase::Approximate_dp_dxy
-define internal %struct.TextureDiffs @si_approx(ptr captures(none) %cam, ptr captures(none) %md, float %diff_scale, ptr captures(none) %si, ptr captures(none) %outputs) nounwind {
+define internal %struct.TextureDiffs @si_approx(ptr captures(none) %cam, ptr captures(none) %md, float %diff_scale, ptr captures(none) %si, ptr captures(none) %outputs, float %time) nounwind {
 entry:
-  %m_wfc = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 0
-  %mi_cfw = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
+  %scratch = alloca %struct.Transform, align 32
+  %m_wfc = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
+  %mi_cfw = getelementptr %struct.Transform, ptr %m_wfc, i64 0, i32 1
   %p = load %struct.Vec3f, ptr %si, align 4
   %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %n = load %struct.Vec3f, ptr %np, align 4
@@ -4912,19 +4965,19 @@ ret0:
   ret %struct.TextureDiffs zeroinitializer
 }
 
-define dso_local %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si) nounwind memory(read) {
+define dso_local %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si, float %time) nounwind memory(read) {
 entry:
-  %r = call %struct.TextureDiffs @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr null)
+  %r = call %struct.TextureDiffs @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr null, float %time)
   ret %struct.TextureDiffs %r
 }
 
-define dso_local void @pbrt_si_position_diffs(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins) nounwind {
+define dso_local void @pbrt_si_position_diffs(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins, float %time) nounwind {
 entry:
   %p = load %struct.Vec3f, ptr %si, align 4
   %yp = getelementptr %struct.Vec3f, ptr %origins, i64 1
   store %struct.Vec3f %p, ptr %origins, align 4
   store %struct.Vec3f %p, ptr %yp, align 4
-  %ignore = call %struct.TextureDiffs @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins)
+  %ignore = call %struct.TextureDiffs @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins, float %time)
   ret void
 }
 

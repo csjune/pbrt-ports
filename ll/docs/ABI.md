@@ -225,7 +225,7 @@ BVH builds never take ownership of vertex arrays.
 same full type, even when they only read fields 3 and 4.
 
 ```llvm
-%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 ```
 
 Fields 0–2 hold the instance array, count and capacity; 3–5 do the same
@@ -234,7 +234,9 @@ capacity. Field 8 owns the scene's linked list of immutable `PbrtEmission`
 tables (next, blackbody temperature in K or `-1` for named/piecewise-linear
 spectra, CIE Y integral, visible peak, 471 FP32
 samples at 360–830 nm). Free these after all lights; split mesh lights and
-attribute scopes borrow the tables. Truncating the type breaks `lml decls`
+attribute scopes borrow the tables. Field 9 holds three scene-owned strings
+for the function integrator, in order of function name, report filename and
+preview filename. The last two may be null. Truncating the type breaks `lml decls`
 and `lml doc` across modules.
 
 ### Phase 6 Core Tagged-Union IDs (`lib/core/`, `lib/scene/`)
@@ -299,7 +301,10 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
   - `@pbrt_light_infinite_origin_pdf(light, origin, wi)` is for BDPT's `InfiniteLightDensity`, **not** a replacement for the direct-light PDF. For a portal it evaluates the projected texel for any forward direction with the *reference window* normalization. Ray radiance and the PDF paired with `SampleLi` still reject directions outside that window. The escaped endpoint for `Vertex::Le` is `ray(1)`.
 - **Pixel filter** (`PbrtFilter`): kind, x/y radius and two parameters. Gaussian evaluation includes the normalized density and its edge subtraction. Gaussian, Mitchell and windowed sinc use a signed 2D midpoint table sampled by a marginal y CDF followed by the conditional x CDF. Compute the absolute-mass CDFs sequentially in FP32 and keep the signed `f / (pdf_x * pdf_y)` per cell. The existing 16 process-lifetime cache slots publish immutable tables (`int(32 * radius)` per axis, clamped to 1–4096; if the product exceeds 1,048,576 cells each axis is capped at 256); a cache miss with all slots occupied still uses the uniform fallback. Film coordinates use `(integer pixel + offset) + 0.5`.
 - **Camera** (`PbrtCamera.kind`): `0=Perspective`, `1=Orthographic`, `2=Spherical` (`fov >= 0` -> `equalarea`, `fov < 0` -> `equirectangular`), `>=3=Realistic` (`lens_id = kind - 3`; `@pbrt_realistic_lens_rear_z(lens_id)` exposes thick-lens autofocused rear distance).
-  - Default CPU CameraWorld: field 1 stores `renderFromCamera`, field 15 stores the world position of the render origin. `pbrt_camera_init` zeroes this origin for standalone cameras. Parsed cameras set it for world-space GBuffer output. Apply `renderFromWorld` at each declaration (including media and textures); apply `worldFromRender` on the right of instance transforms, not on ordinary geometry or portal points.
+  - Field 0 uses the header `{ i32 kind, i32 reserved, ptr motion }` in the 16 bytes before field 1. Field 1 stores the initial `renderFromCamera` transform. Field 15 stores the world position of the render origin. Standalone `pbrt_camera_init` clears both the motion pointer and this origin. The parser transfers ownership of the selected camera motion to the scene. Film resizing preserves that pointer and scene cleanup frees it.
+  - `@pbrt_parse_scene_in_space(path, scene, mode)` takes the initial space as `0=CameraWorld`, `1=World`, or `2=Camera`. `@pbrt_parse_scene_file` uses CameraWorld. A Camera declaration captures both transform endpoints, their times, the outside medium and the active render space. Coordinate systems also retain both endpoints. Apply `renderFromWorld` at each declaration including media and textures. Apply `worldFromRender` on the right of instance transforms.
+  - The optional `%struct.CameraMotion` holds an immutable `%struct.AnimatedTransform` and the fixed `worldFromRender` frame. `@pbrt_camera_transform_at(cam, time, scratch)` returns a borrowed inline transform or a transform interpolated into the caller's scratch storage. Time is in scene seconds. The three BDPT camera queries with a `_time` suffix take it as argument 3. The wrappers use time zero.
+  - The last argument to `@pbrt_si_texture_diffs_approx`, `@pbrt_si_position_diffs` and `@pbrt_visible_capture` is the primary ray time. Wavefront stores that time in field 19 of `%struct.WfPathState`. Camera-space GBuffer samples use the instantaneous transform. World-space GBuffer samples use the fixed frame.
   - `@pbrt_bdpt_camera_we`, `@pbrt_bdpt_camera_pdf_we` and `@pbrt_bdpt_camera_sample_wi` take borrowed camera and film pointers as the first two arguments. Perspective importance and its PDF both use inclusive, per-axis sample bounds `[cropMin - radius + 0.5, cropMax + radius - 0.5]`, not the full-resolution pixel rectangle.
 - **Film** (`PbrtFilm`): field 8 bits 0–2 encode kind (`0=RGB`, `1=GBuffer`, `2=Spectral`); bit 3 opts out of HALF EXR output (`savefp16=false`), bits 4–8 hold the sensor ID, bit 9 requests world-space GBuffer data, bit 10 marks an invalid coordinate system and bit 11 marks pixels already accumulated in the output RGB space (SPPM). A zero-initialized film defaults to HALF EXR output.
   - Fields 9/10 own full-resolution RGBW (4 doubles per pixel) and optional splats (3 atomic doubles per pixel). Weighted contributions are formed in `float` first. Field 11 is the filter. Field 12 is `%struct.FilmOptions = { float, ptr, i32, float, float }`: white-balance temperature in K, borrowed output RGB color space, bucket count, minimum and maximum wavelength in nm. Preserve this field and the flags across crop changes.
@@ -323,6 +328,7 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
 | `7` | `bdpt` | `@pbrt_render_bdpt` | Field 34 bit 0 selects strategy images and bit 1 selects weight images. Either caps depth at five. |
 | `8` | `mlt` | `@pbrt_render_mlt` | `extra_int = bootstrapsamples`; `extra_float = sigma` (default `0.01`); scene fields 43–44 are `chains` (`i32`, default `1000`) and `largestepprobability` (`float`, default `0.3`); `mutationsperpixel` (default `100`) applied to `scene.spp` at `WorldBegin` (independent of `Sampler`, overridden by `--spp`) |
 | `9` | `sppm` | `@pbrt_render_sppm` | `extra_int = photonsperiteration` (default: cropped pixel count); scene field 43 is the digit-permutation seed; `extra_float = radius` (parser default `1.0`; `<=0` = auto for programmatic callers) |
+| `10` | `function` | `@pbrt_render_function` | Field 34 is `skipbad` (default 1). Field 43 selects step (0), diagonal (1), disk (2), checkerboard (3), rotatedcheckerboard (4) or gaussian (5). The sampler must differ from plain Sobol. |
 
 `PbrtParseCtx` field 77 owns the selected integrator location until final validation. Fields 78–81 retain the final camera’s resolved lens path, aperture path or shape, stop diameter and focus distance until the film diagonal is known. Only the last directive supplies the scene budget. SPPM requires a finite positive radius. MLT requires nonnegative depth and positive bootstrap, chain and mutation counts.
 

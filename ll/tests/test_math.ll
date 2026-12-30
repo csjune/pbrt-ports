@@ -694,6 +694,12 @@ entry:
   %pmj_i = zext i1 %pmj_ok to i32
   call void @lml_test_assert_true(i32 %pmj_i, ptr @m_ok)
 
+  ; Texel 27712 distinguishes FP32 division from a rounded reciprocal.
+  %bn_exact = call float @pbrt_bluenoise_unorm_f32(i32 0, i32 0, i32 74)
+  %bn_equal = fcmp oeq float %bn_exact, f0x3ED880D9
+  %bn_check = zext i1 %bn_equal to i32
+  call void @lml_test_assert_true(i32 %bn_check, ptr @m_ok)
+
   ; BlueNoise sample in [0, 1]
   %bn = call float @pbrt_bluenoise_unorm_f32(i32 0, i32 13, i32 29)
   %bn0 = fcmp oge float %bn, 0.0

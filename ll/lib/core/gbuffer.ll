@@ -28,7 +28,7 @@
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -70,6 +70,9 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare ptr @pbrt_camera_transform_at(ptr, float, ptr)
+declare ptr @pbrt_camera_world_frame(ptr) memory(read)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
 declare void @pbrt_mat4_transpose(ptr, ptr)
@@ -121,8 +124,9 @@ finish:
 }
 
 ; Ray differential origins already lie in the tangent plane after projection.
-define dso_local void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr %diff, i1 %projected, ptr %mats, i32 %id, ptr %textures, %struct.TextureDiffs %uvd, <4 x float> %lams) nounwind {
+define dso_local void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr %diff, i1 %projected, ptr %mats, i32 %id, ptr %textures, %struct.TextureDiffs %uvd, <4 x float> %lams, float %time) nounwind {
 entry:
+  %scratch = alloca %struct.Transform, align 32
   %normal_mat = alloca %struct.SquareMatrix4, align 16
   %s = load %struct.SurfaceInteraction, ptr %si, align 4
   %p = extractvalue %struct.SurfaceInteraction %s, 0
@@ -152,14 +156,27 @@ frame:
   %world = icmp ne i32 %world_flag, 0
   br i1 %world, label %to_world, label %camera
 to_world:
+  %wfr = call ptr @pbrt_camera_world_frame(ptr %cam)
+  %known = icmp ne ptr %wfr, null
+  br i1 %known, label %full_world, label %translated
+full_world:
+  %world_inv = getelementptr %struct.Transform, ptr %wfr, i64 0, i32 1
+  call void @pbrt_mat4_transpose(ptr %world_inv, ptr %normal_mat)
+  %full_p = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %wfr, %struct.Vec3f %p)
+  %full_n = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %normal_mat, %struct.Vec3f %n0)
+  %full_ns = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %normal_mat, %struct.Vec3f %ns0)
+  %full_x = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %wfr, %struct.Vec3f %dx)
+  %full_y = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %wfr, %struct.Vec3f %dy)
+  br label %save
+translated:
   ; CameraWorld is a translation: only the position changes.
   %op = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 15
   %origin = load %struct.Vec3f, ptr %op, align 4
   %wp = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %origin)
   br label %save
 camera:
-  %forward = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 0
-  %inv = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
+  %forward = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
+  %inv = getelementptr %struct.Transform, ptr %forward, i64 0, i32 1
   call void @pbrt_mat4_transpose(ptr %forward, ptr %normal_mat)
   %cp = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %inv, %struct.Vec3f %p)
   %cn = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %normal_mat, %struct.Vec3f %n0)
@@ -168,11 +185,11 @@ camera:
   %cy = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %inv, %struct.Vec3f %dy)
   br label %save
 save:
-  %pos = phi %struct.Vec3f [ %wp, %to_world ], [ %cp, %camera ]
-  %normal = phi %struct.Vec3f [ %n0, %to_world ], [ %cn, %camera ]
-  %shading = phi %struct.Vec3f [ %ns0, %to_world ], [ %cns, %camera ]
-  %x = phi %struct.Vec3f [ %dx, %to_world ], [ %cx, %camera ]
-  %y = phi %struct.Vec3f [ %dy, %to_world ], [ %cy, %camera ]
+  %pos = phi %struct.Vec3f [ %wp, %translated ], [ %full_p, %full_world ], [ %cp, %camera ]
+  %normal = phi %struct.Vec3f [ %n0, %translated ], [ %full_n, %full_world ], [ %cn, %camera ]
+  %shading = phi %struct.Vec3f [ %ns0, %translated ], [ %full_ns, %full_world ], [ %cns, %camera ]
+  %x = phi %struct.Vec3f [ %dx, %translated ], [ %full_x, %full_world ], [ %cx, %camera ]
+  %y = phi %struct.Vec3f [ %dy, %translated ], [ %full_y, %full_world ], [ %cy, %camera ]
   %dzdx = extractvalue %struct.Vec3f %x, 2
   %dzdy = extractvalue %struct.Vec3f %y, 2
   store i32 1, ptr %visible, align 4

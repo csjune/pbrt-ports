@@ -19,6 +19,7 @@
   },
   "sources": [
     "image.ll",
+    "texture.ll",
     "ewa.ll"
   ]
 }

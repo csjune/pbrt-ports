@@ -35,7 +35,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -145,7 +145,7 @@ declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
-declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr) memory(read)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
@@ -484,6 +484,7 @@ entry:
 
 define internal <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %ray_diff, ptr %cam_md, float %scale) nounwind {
 entry:
+  %diff_time = extractvalue %struct.Ray %ray0, 2
   %replacement = alloca %struct.PbrtMaterial, align 32
   %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -647,7 +648,7 @@ fallback:
   %has_approx = icmp ne ptr %cam_md, null
   br i1 %has_approx, label %approximate, label %surface
 approximate:
-  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %scale, ptr %si)
+  %uv_approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %scale, ptr %si, float %diff_time)
   br label %surface
 surface:
   %uvd = phi %struct.TextureDiffs [ %uv_proj, %project ], [ %uv_approx, %approximate ], [ zeroinitializer, %fallback ]
@@ -1404,6 +1405,7 @@ entry:
 ; ============================================================================
 
 declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
+declare i32 @pbrt_light_is_delta(ptr)
 declare i32 @pbrt_scene_has_interface(ptr)
 declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare float @pbrt_camera_sample_time(ptr, float)
@@ -1601,7 +1603,10 @@ direct_vis_chk:
   %has_n = icmp ne i32 %le_hn, 0
   %lkind = load i32, ptr %lt, align 4
   %area = icmp eq i32 %lkind, 3
-  %direct_area = and i1 %area, %has_n
+  %delta = call i32 @pbrt_light_is_delta(ptr %lt)
+  %visible_area = icmp eq i32 %delta, 0
+  %surface_light = and i1 %area, %has_n
+  %direct_area = and i1 %surface_light, %visible_area
   br i1 %direct_area, label %direct_vis, label %start_trace
 
 direct_vis:
@@ -1704,7 +1709,7 @@ on_hit:
   %mat_id0 = load i32, ptr %si_mat_p, align 4
   %si_tri = load i32, ptr %si_tri_p, align 4
 
-  %uvd = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %cam_md, float %scale, ptr %si)
+  %uvd = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %cam_md, float %scale, ptr %si, float %path_time)
   %mok0 = icmp ne ptr %mats, null
   %mok1 = icmp sge i32 %mat_id0, 0
   %mok2 = icmp slt i32 %mat_id0, %n_mats

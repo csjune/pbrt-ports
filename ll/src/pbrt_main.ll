@@ -18,7 +18,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -78,7 +78,8 @@ declare void @pbrt_stat_print()
 
 declare void @pbrt_colorspace_init_builtins()
 declare void @pbrt_scene_init(ptr)
-declare i32 @pbrt_parse_scene_file(ptr, ptr)
+declare i32 @pbrt_parse_scene_in_space(ptr, ptr, i32)
+declare i32 @pbrt_render_space_for_name(ptr)
 declare i1 @pbrt_force_diffuse_enabled(ptr)
 declare i32 @pbrt_scene_finalize(ptr)
 declare void @pbrt_scene_compact_meshes(ptr)
@@ -99,6 +100,7 @@ declare i32 @pbrt_render_randomwalk(ptr, ptr)
 declare i32 @pbrt_render_bdpt(ptr, ptr)
 declare i32 @pbrt_render_mlt(ptr, ptr)
 declare i32 @pbrt_render_sppm(ptr, ptr)
+declare i32 @pbrt_render_function(ptr, ptr)
 declare i32 @pbrt_scene_format_stdout(ptr, i32)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
 declare void @lml_img_free(ptr)
@@ -133,7 +135,7 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_disp_title = private unnamed_addr constant [5 x i8] c"pbrt\00", align 1
 
 @s_banner = private unnamed_addr constant [43 x i8] c"pbrt version 4 (pbrt-ll zero-CRT LLVM IR)\0A\00", align 1
-@s_usage = private unnamed_addr constant [440 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\0A\00", align 1
+@s_usage = private unnamed_addr constant [488 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\0A\00", align 1
 @s_compact_on = private unnamed_addr constant [28 x i8] c"Mesh compaction option: on\0A\00", align 1
 @s_compact_off = private unnamed_addr constant [29 x i8] c"Mesh compaction option: off\0A\00", align 1
 @s_err_parse = private unnamed_addr constant [33 x i8] c"pbrt: failed to read scene file\0A\00", align 1
@@ -310,6 +312,60 @@ fail:
   ret i32 0
 }
 
+@f_rendercoordsys = private unnamed_addr constant [15 x i8] c"rendercoordsys\00", align 1
+@s_space_missing = private unnamed_addr constant [55 x i8] c"pbrt: missing value after --render-coord-sys argument\0A\00", align 1
+@s_space_empty = private unnamed_addr constant [59 x i8] c"pbrt: invalid empty value for --render-coord-sys argument\0A\00", align 1
+@s_space_bad = private unnamed_addr constant [40 x i8] c": unknown rendering coordinate system.\0A\00", align 1
+
+; Accept the same case, dash and underscore variants as v4. An inline
+; value begins after the canonical spelling's length, including dashes.
+define internal ptr @render_space_option(ptr %arg) nounwind memory(read) {
+entry:
+  %first = load i8, ptr %arg, align 1
+  %option = icmp eq i8 %first, 45
+  br i1 %option, label %prefix, label %other
+prefix:
+  %next = getelementptr i8, ptr %arg, i64 1
+  %second = load i8, ptr %next, align 1
+  %dash = icmp eq i8 %second, 45
+  %skip = select i1 %dash, i64 2, i64 1
+  %start = getelementptr i8, ptr %arg, i64 %skip
+  br label %scan
+scan:
+  %i = phi i64 [ 0, %prefix ], [ %i1, %advance ]
+  %j = phi i64 [ 0, %prefix ], [ %j1, %advance ]
+  %cursor = getelementptr i8, ptr %start, i64 %i
+  %expected_p = getelementptr i8, ptr @f_rendercoordsys, i64 %j
+  %ch = load i8, ptr %cursor, align 1
+  %expected = load i8, ptr %expected_p, align 1
+  %end = icmp eq i8 %ch, 0
+  %equals = icmp eq i8 %ch, 61
+  %stop = or i1 %end, %equals
+  br i1 %stop, label %done, label %letter
+letter:
+  %hyphen = icmp eq i8 %ch, 45
+  %underscore = icmp eq i8 %ch, 95
+  %separator = or i1 %hyphen, %underscore
+  %lower = or i8 %ch, 32
+  %same = icmp eq i8 %lower, %expected
+  %match = or i1 %same, %separator
+  br i1 %match, label %advance, label %other
+advance:
+  %i1 = add i64 %i, 1
+  %j0 = add i64 %j, 1
+  %j1 = select i1 %separator, i64 %j, i64 %j0
+  br label %scan
+done:
+  %all = icmp eq i8 %expected, 0
+  %width = icmp eq i64 %i, 16
+  %boundary = or i1 %end, %width
+  %ok = and i1 %all, %boundary
+  %result = select i1 %ok, ptr %cursor, ptr null
+  ret ptr %result
+other:
+  ret ptr null
+}
+
 define dso_local i32 @pbrt_entry() nounwind {
 entry:
   %scene = alloca %struct.PbrtScene, align 16
@@ -330,8 +386,10 @@ entry:
   %do_fd = alloca i32, align 4
   %do_quick = alloca i32, align 4
   %des_tmp = alloca float, align 4
+  %space_slot = alloca ptr, align 8
   %px_tmp = alloca [2 x i64], align 8
 
+  store ptr null, ptr %space_slot, align 8
   store i1 true, ptr %compact, align 1
   store i32 0, ptr %dj_pix, align 4
   store i32 0, ptr %dj_wav, align 4
@@ -353,14 +411,14 @@ entry:
   br label %arg_loop
 
 arg_loop:
-  %i = phi i32 [ 1, %entry ], [ %i_n, %arg_next ]
-  %scene_path = phi ptr [ null, %entry ], [ %sp_n, %arg_next ]
-  %out_ov = phi ptr [ null, %entry ], [ %ov_n, %arg_next ]
-  %use_wf = phi i32 [ 0, %entry ], [ %wf_n, %arg_next ]
-  %quiet = phi i32 [ 0, %entry ], [ %qt_n, %arg_next ]
-  %show_stats = phi i32 [ 0, %entry ], [ %st_n, %arg_next ]
-  %has_pb = phi i32 [ 0, %entry ], [ %hpb_n, %arg_next ]
-  %has_cw = phi i32 [ 0, %entry ], [ %hcw_n, %arg_next ]
+  %i = phi i32 [ 1, %entry ], [ %i_n, %arg_next ], [ %i_space, %store_space ]
+  %scene_path = phi ptr [ null, %entry ], [ %sp_n, %arg_next ], [ %scene_path, %store_space ]
+  %out_ov = phi ptr [ null, %entry ], [ %ov_n, %arg_next ], [ %out_ov, %store_space ]
+  %use_wf = phi i32 [ 0, %entry ], [ %wf_n, %arg_next ], [ %use_wf, %store_space ]
+  %quiet = phi i32 [ 0, %entry ], [ %qt_n, %arg_next ], [ %quiet, %store_space ]
+  %show_stats = phi i32 [ 0, %entry ], [ %st_n, %arg_next ], [ %show_stats, %store_space ]
+  %has_pb = phi i32 [ 0, %entry ], [ %hpb_n, %arg_next ], [ %has_pb, %store_space ]
+  %has_cw = phi i32 [ 0, %entry ], [ %hcw_n, %arg_next ], [ %has_cw, %store_space ]
 
   %done = icmp sge i32 %i, %argc
   br i1 %done, label %run_main, label %chk_arg
@@ -391,6 +449,39 @@ do_ver:
 c_nt:
   %ip1 = add i32 %i, 1
   %has1 = icmp slt i32 %ip1, %argc
+  %space_end = call ptr @render_space_option(ptr %arg)
+  %is_space = icmp ne ptr %space_end, null
+  br i1 %is_space, label %space_arg, label %check_threads
+space_arg:
+  %after_name = load i8, ptr %space_end, align 1
+  %has_equals = icmp eq i8 %after_name, 61
+  br i1 %has_equals, label %inline_space, label %check_space
+inline_space:
+  %inline_name = getelementptr i8, ptr %space_end, i64 1
+  br label %validate_space
+check_space:
+  br i1 %has1, label %next_space, label %missing_space
+missing_space:
+  call void @pbrt_err(ptr @s_space_missing)
+  ret i32 1
+next_space:
+  %name_p = getelementptr ptr, ptr %argv, i32 %ip1
+  %next_name = load ptr, ptr %name_p, align 8
+  %ip2_space = add i32 %ip1, 1
+  br label %validate_space
+validate_space:
+  %supplied = phi ptr [ %inline_name, %inline_space ], [ %next_name, %next_space ]
+  %i_space = phi i32 [ %ip1, %inline_space ], [ %ip2_space, %next_space ]
+  %value_ch = load i8, ptr %supplied, align 1
+  %empty = icmp eq i8 %value_ch, 0
+  br i1 %empty, label %empty_space, label %store_space
+empty_space:
+  call void @pbrt_err(ptr @s_space_empty)
+  ret i32 1
+store_space:
+  store ptr %supplied, ptr %space_slot, align 8
+  br label %arg_loop
+check_threads:
   %ent = call i32 @lml_str_eq(ptr %arg, ptr @f_nt)
   %bnt = icmp ne i32 %ent, 0
   br i1 %bnt, label %chk_nt_arg, label %c_spp
@@ -799,6 +890,19 @@ arg_next:
   br label %arg_loop
 
 run_main:
+  %space_name = load ptr, ptr %space_slot, align 8
+  %space_set = icmp ne ptr %space_name, null
+  br i1 %space_set, label %parse_space, label %start
+parse_space:
+  %mode = call i32 @pbrt_render_space_for_name(ptr %space_name)
+  %valid_space = icmp sge i32 %mode, 0
+  br i1 %valid_space, label %start, label %unknown_space
+unknown_space:
+  call void @pbrt_err(ptr %space_name)
+  call void @pbrt_err(ptr @s_space_bad)
+  ret i32 1
+start:
+  %render_space = phi i32 [ 0, %run_main ], [ %mode, %parse_space ]
   call void @pbrt_set_quiet(i32 %quiet)
   %nr64 = load i64, ptr %n_req, align 8
   %nr32 = trunc i64 %nr64 to i32
@@ -865,7 +969,7 @@ run_scene:
   %options = or i32 %dj_add, %tf_fd
   %sc_djm = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
   store i32 %options, ptr %sc_djm, align 4
-  %pok_s = call i32 @pbrt_parse_scene_file(ptr %scene_path, ptr %scene)
+  %pok_s = call i32 @pbrt_parse_scene_in_space(ptr %scene_path, ptr %scene, i32 %render_space)
   %ok_parse = icmp ne i32 %pok_s, 0
   br i1 %ok_parse, label %apply_ov, label %err_parse
 
@@ -1083,7 +1187,13 @@ chk_ik:
     i32 7, label %call_bdpt
     i32 8, label %call_mlt
     i32 9, label %check_sppm
+    i32 10, label %call_function
   ]
+call_function:
+  ; This diagnostic integrator writes a text report and an optional preview.
+  %function_result = call i32 @pbrt_render_function(ptr %scene, ptr %out_ov)
+  %function_ok = icmp ne i32 %function_result, 0
+  br label %finish_render
 call_vp:
   %wok_vp = call i32 @pbrt_render_volpath(ptr %scene, ptr %out_ov)
   br label %after_render
@@ -1124,10 +1234,10 @@ call_path:
   br label %after_render
 after_render:
   %wok = phi i32 [ %wok_wf, %call_wf ], [ %wok_vp, %call_vp ], [ %wok_sp, %call_sp ], [ %wok_ao, %call_ao ], [ %wok_lp, %call_lp ], [ %wok_rw, %call_rw ], [ %wok_bdpt, %call_bdpt ], [ %wok_mlt, %call_mlt ], [ %wok_sppm, %call_sppm ], [ %wok_p, %call_path ]
-  %ok_w = icmp ne i32 %wok, 0
+  %image_ok = icmp ne i32 %wok, 0
   %ds_p = load ptr, ptr %disp_srv, align 8
   %has_ds = icmp ne ptr %ds_p, null
-  %do_ds = and i1 %ok_w, %has_ds
+  %do_ds = and i1 %image_ok, %has_ds
   br i1 %do_ds, label %send_disp, label %finish_render
 
 send_disp:
@@ -1147,6 +1257,7 @@ do_disp_tx:
   br label %finish_render
 
 finish_render:
+  %ok_w = phi i1 [ %image_ok, %after_render ], [ %image_ok, %send_disp ], [ %image_ok, %do_disp_tx ], [ %function_ok, %call_function ]
   %do_st = icmp ne i32 %show_stats, 0
   br i1 %do_st, label %print_stats, label %cleanup_render
 print_stats:

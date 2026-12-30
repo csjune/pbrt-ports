@@ -8,7 +8,7 @@
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -1448,9 +1448,12 @@ entry:
   ret %struct.Vec2f %out
 }
 
+declare ptr @pbrt_camera_transform_at(ptr, float, ptr)
+
 define dso_local %struct.Ray @pbrt_realistic_generate_ray_weighted(ptr %cam, i32 %lens_id, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight) nounwind {
 entry:
-  %frame = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  %scratch = alloca %struct.Transform, align 32
+  %frame = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
   %r = call %struct.Ray @pbrt_realistic_generate_ray_pdf(ptr %cam, ptr %frame, i32 %lens_id, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %time, i32 %med_id, ptr %out_weight, ptr null)
   ret %struct.Ray %r
 }

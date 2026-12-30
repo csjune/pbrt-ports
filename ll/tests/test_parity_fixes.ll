@@ -26,7 +26,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -540,7 +540,7 @@ entry:
   %nm23 = and i1 %nm_1, %nm_2
   %nm_ok = and i1 %nm01, %nm23
 
-  ; 2. Filter integrals: Box(0.5,0.5)=1.0, Triangle(2,2)=16.0, Mitchell(2,2)=1.0, Gaussian(1.5,1.5,0.5)>0, Lanczos(3,3,3)>0
+  ; 2. Filter integrals: Box(0.5,0.5)=1.0, Triangle(2,2)=16.0, Mitchell(2,2)=1.0, Gaussian(2.5,2.5,0.75)>0, Lanczos(3,3,3)>0
   %fk = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 0
   %frx = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 1
   %fry = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 2
@@ -579,7 +579,7 @@ entry:
   store float 0.0, ptr %fpb, align 4
   %ig = call float @pbrt_filter_integral(ptr %flt)
   ; v4 GaussianFilter::Integral at radius 2.5, sigma .75 (normalized Gaussian).
-  %ig_ok = call i1 @approx_f(float %ig, float f0x3F7A540A, float f0x34A10FB0)
+  %ig_ok = call i1 @approx_f(float %ig, float f0x3F7A53FE, float f0x33D6BF95)
 
   %fi0 = and i1 %ib_ok, %it_ok
   %fi1 = and i1 %im_ok, %is_ok

@@ -15,7 +15,7 @@ declare %struct.Vec3f @lml_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @lml_vec3_neg(%struct.Vec3f)
-declare %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory(none)
 declare void @lml_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr, ptr)
 declare float @pbrt_cpu_safe_asinf(float) nounwind memory(none)
 declare %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f)
@@ -91,7 +91,16 @@ define dso_local float @pbrt_vec3_abs_dot(%struct.Vec3f %a, %struct.Vec3f %b) no
 }
 
 define dso_local %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
-  %r = call %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f %a, %struct.Vec3f %b)
+  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %by = extractvalue %struct.Vec3f %b, 1
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %x = call float @pbrt_diff_of_products(float %ay, float %bz, float %az, float %by)
+  %y = call float @pbrt_diff_of_products(float %az, float %bx, float %ax, float %bz)
+  %z = call float @pbrt_diff_of_products(float %ax, float %by, float %ay, float %bx)
+  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
   ret %struct.Vec3f %r
 }
 

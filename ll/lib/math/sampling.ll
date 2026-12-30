@@ -558,12 +558,141 @@ entry:
   ret %struct.Vec2f %result
 }
 
-declare float @lml_bluenoise_unorm_f32(ptr, i32, i32, i32) nounwind
+declare i16 @lml_bluenoise_texel_u16(ptr, i32, i32, i32) nounwind memory(read)
 
 define dso_local float @pbrt_bluenoise_unorm_f32(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) alwaysinline {
 entry:
-  %result = call float @lml_bluenoise_unorm_f32(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %px, i32 %py)
-  ret float %result
+  ; The table stores [texture][x][y], while the generic lookup uses row-major
+  ; [texture][y][x]. PBRT divides by 65535.f in binary32 in both builds.
+  %texel = call i16 @lml_bluenoise_texel_u16(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %py, i32 %px)
+  %bn_value = uitofp i16 %texel to float
+  %bn_result = fdiv float %bn_value, 65535.0
+  ret float %bn_result
+}
+
+; PMJ02BN set zero is divided into a periodic tile of equal-sized bins.
+; Store source indices in table order. Eight levels cover up to 16384 spp.
+; Larger budgets use the original point order directly.
+@pmj_order = internal global [8 x [65536 x i16]] zeroinitializer, align 64
+@pmj_state = internal global [8 x i32] zeroinitializer, align 32
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
+
+define internal void @pmj_build_order(ptr %order, i32 %side, i32 %capacity) nounwind {
+entry:
+  %counts = alloca [16384 x i16], align 16
+  %single = icmp eq i32 %capacity, 1
+  %scale = uitofp i32 %side to float
+  br i1 %single, label %loop, label %clear
+clear:
+  %cells = mul nuw nsw i32 %side, %side
+  %bytes32 = shl nuw nsw i32 %cells, 1
+  %bytes = zext i32 %bytes32 to i64
+  call void @llvm.memset.p0.i64(ptr %counts, i8 0, i64 %bytes, i1 false)
+  br label %loop
+loop:
+  %index = phi i32 [ 0, %entry ], [ 0, %clear ], [ %next, %store ]
+  %p = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 0, i32 %index)
+  %u = extractvalue %struct.Vec2f %p, 0
+  %v = extractvalue %struct.Vec2f %p, 1
+  %xf = fmul float %u, %scale
+  %yf = fmul float %v, %scale
+  %x = fptoui float %xf to i32
+  %y = fptoui float %yf to i32
+  %row = mul nuw nsw i32 %y, %side
+  %cell = add nuw nsw i32 %row, %x
+  br i1 %single, label %store, label %rank
+rank:
+  %countp = getelementptr i16, ptr %counts, i32 %cell
+  %count = load i16, ptr %countp, align 2
+  %inc = add nuw i16 %count, 1
+  store i16 %inc, ptr %countp, align 2
+  %pos = zext i16 %count to i32
+  %base = mul nuw nsw i32 %cell, %capacity
+  %ranked = add nuw nsw i32 %base, %pos
+  br label %store
+store:
+  %slot = phi i32 [ %cell, %loop ], [ %ranked, %rank ]
+  %addr = getelementptr i16, ptr %order, i32 %slot
+  %source = trunc i32 %index to i16
+  store i16 %source, ptr %addr, align 2
+  %next = add nuw nsw i32 %index, 1
+  %end = icmp eq i32 %next, 65536
+  br i1 %end, label %done, label %loop
+done:
+  ret void
+}
+
+define dso_local %struct.Vec2f @pbrt_pmj_pixel(i32 %spp, i32 %x, i32 %y, i32 %index) nounwind {
+entry:
+  %large = icmp ugt i32 %spp, 16384
+  br i1 %large, label %direct, label %prepare
+direct:
+  %point = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 0, i32 %index)
+  ret %struct.Vec2f %point
+prepare:
+  %last = sub i32 %spp, 1
+  %clz = call i32 @llvm.ctlz.i32(i32 %last, i1 false)
+  %bits = sub nuw nsw i32 33, %clz
+  %level = lshr i32 %bits, 1
+  %side = lshr i32 256, %level
+  %twice = shl i32 %level, 1
+  %capacity = shl i32 1, %twice
+  %state = getelementptr [8 x i32], ptr @pmj_state, i64 0, i32 %level
+  %order = getelementptr [8 x [65536 x i16]], ptr @pmj_order, i64 0, i32 %level
+  %st = load atomic i32, ptr %state acquire, align 4
+  %ready = icmp eq i32 %st, 2
+  br i1 %ready, label %lookup, label %claim
+claim:
+  %pair = cmpxchg ptr %state, i32 0, i32 1 acq_rel acquire
+  %won = extractvalue { i32, i1 } %pair, 1
+  br i1 %won, label %build, label %wait
+build:
+  call void @pmj_build_order(ptr %order, i32 %side, i32 %capacity)
+  store atomic i32 2, ptr %state release, align 4
+  br label %lookup
+wait:
+  call void @lml_thread_yield()
+  %st2 = load atomic i32, ptr %state acquire, align 4
+  %ready2 = icmp eq i32 %st2, 2
+  br i1 %ready2, label %lookup, label %wait
+lookup:
+  %mask = sub i32 %side, 1
+  %px = and i32 %x, %mask
+  %py = and i32 %y, %mask
+  %yoff = mul i32 %py, %side
+  %bin = add i32 %yoff, %px
+  %base = mul i32 %bin, %capacity
+  %imask = sub i32 %capacity, 1
+  %rank = and i32 %index, %imask
+  %slot = add i32 %base, %rank
+  %addr = getelementptr i16, ptr %order, i32 %slot
+  %source = load i16, ptr %addr, align 2
+  %idx = zext i16 %source to i32
+  %p = call %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 0, i32 %idx)
+  %u = extractvalue %struct.Vec2f %p, 0
+  %v = extractvalue %struct.Vec2f %p, 1
+  %scale = uitofp i32 %side to float
+  %xf = uitofp i32 %px to float
+  %yf = uitofp i32 %py to float
+  %sx = fmul float %u, %scale
+  %sy = fmul float %v, %scale
+  %rx = fsub float %sx, %xf
+  %ry = fsub float %sy, %yf
+  %out0 = insertvalue %struct.Vec2f poison, float %rx, 0
+  %out = insertvalue %struct.Vec2f %out0, float %ry, 1
+  ret %struct.Vec2f %out
+}
+
+define dso_local float @pbrt_pmj_rotate(float %v, i32 %dim, i32 %x, i32 %y) nounwind memory(read) {
+entry:
+  %offset = call float @pbrt_bluenoise_unorm_f32(i32 %dim, i32 %x, i32 %y)
+  %sum = fadd float %v, %offset
+  %wrap = fcmp oge float %sum, 1.0
+  %minus = fsub float %sum, 1.0
+  %value = select i1 %wrap, float %minus, float %sum
+  %out = call float @llvm.minnum.f32(float %value, float f0x3F7FFFFF)
+  ret float %out
 }
 
 declare i64 @lml_encode_morton2(i32, i32) nounwind

@@ -57,7 +57,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -121,7 +121,7 @@
 %struct.PbrtProto = type {
   ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
 }
-%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 ; Must match lib/scene/lexer.ll exactly
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 ; Deferred unique MIPMap entry: (0:path, 1:wrap, 2:fmode, 3:max_aniso, 4:mm, 5:used, 6:decode_ok, 7:is_linear)
@@ -134,7 +134,7 @@
 ; Deferred geometric displacement entry: (0:proto (null=scene), 1:mesh_idx, 2:disp_tid, 3:edge_length, 4:has_ctm, 5:ctm)
 %struct.DeferredDisp = type { ptr, i32, i32, float, i32, %struct.Transform }
 ; Named coordinate system entry (CoordinateSystem / CoordSysTransform)
-%struct.NamedCoordSys = type { ptr, %struct.Transform }
+%struct.NamedCoordSys = type { ptr, %struct.Transform, %struct.Transform }
 ; Parallel worker contexts
 %struct.PlyJobCtx = type { ptr, ptr }
 %struct.TexJobCtx = type { ptr, ptr }
@@ -178,7 +178,8 @@
   %struct.FilmOptions, i32, %struct.Vec3f, float,
   i32, %struct.Transform, [64 x %struct.Transform], [64 x i32], float, float, float,
   ptr, ; 77: source location of the selected Integrator
-  ptr, ptr, float, float ; 78-81: selected lens path, aperture, diameter, focus
+  ptr, ptr, float, float, ; 78-81: selected lens path, aperture, diameter, focus
+  ptr ; 82: pending camera transform over shutter interval
 }
 
 declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
@@ -242,6 +243,7 @@ declare void @pbrt_film_set_whitebalance(ptr, float)
 declare i32 @pbrt_film_lookup_sensor_id(ptr)
 declare void @pbrt_film_set_sensor_id(ptr, i32)
 declare void @pbrt_film_free(ptr)
+declare i1 @pbrt_camera_frame(ptr, ptr, float, float, i32, ptr, ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 
 declare i32 @pbrt_image_init(ptr, i32, i32, i32, i32, i32)
@@ -3434,49 +3436,7 @@ entry:
   ret ptr %st
 }
 
-declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
-
-; v4 accumulates each scene matrix product with FMA in column order.
-; The rounded matrix determines both the vertices and the next CTM.
-define internal void @scene_matrix_product(ptr %a, ptr %b, ptr %out) nounwind {
-entry:
-  br label %row
-row:
-  %i = phi i64 [ 0, %entry ], [ %inext, %store ]
-  %ap = getelementptr <4 x float>, ptr %a, i64 %i
-  %arow = load <4 x float>, ptr %ap, align 16
-  br label %column
-column:
-  %k = phi i64 [ 0, %row ], [ %knext, %column ]
-  %acc = phi <4 x float> [ zeroinitializer, %row ], [ %sum, %column ]
-  %aik = extractelement <4 x float> %arow, i64 %k
-  %v = insertelement <4 x float> poison, float %aik, i32 0
-  %scale = shufflevector <4 x float> %v, <4 x float> poison, <4 x i32> zeroinitializer
-  %bp = getelementptr <4 x float>, ptr %b, i64 %k
-  %brow = load <4 x float>, ptr %bp, align 16
-  %sum = call <4 x float> @llvm.fma.v4f32(<4 x float> %scale, <4 x float> %brow, <4 x float> %acc)
-  %knext = add nuw i64 %k, 1
-  %done = icmp eq i64 %knext, 4
-  br i1 %done, label %store, label %column
-store:
-  %dst = getelementptr <4 x float>, ptr %out, i64 %i
-  store <4 x float> %sum, ptr %dst, align 16
-  %inext = add nuw i64 %i, 1
-  %last = icmp eq i64 %inext, 4
-  br i1 %last, label %exit, label %row
-exit:
-  ret void
-}
-
-define internal void @scene_compose(ptr %a, ptr %b, ptr %out) nounwind {
-entry:
-  %ai = getelementptr %struct.Transform, ptr %a, i64 0, i32 1
-  %bi = getelementptr %struct.Transform, ptr %b, i64 0, i32 1
-  %oi = getelementptr %struct.Transform, ptr %out, i64 0, i32 1
-  call void @scene_matrix_product(ptr %a, ptr %b, ptr %out)
-  call void @scene_matrix_product(ptr %bi, ptr %ai, ptr %oi)
-  ret void
-}
+declare void @pbrt_scene_compose(ptr, ptr, ptr)
 
 define internal void @ctm_concat(ptr %ctx, ptr %t) nounwind {
 entry:
@@ -3489,7 +3449,7 @@ entry:
   br i1 %do_s, label %upd_s, label %chk_e
 upd_s:
   %ctm = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 0
-  call void @scene_compose(ptr %ctm, ptr %t, ptr %tmp)
+  call void @pbrt_scene_compose(ptr %ctm, ptr %t, ptr %tmp)
   call void @llvm.memcpy.p0.p0.i64(ptr %ctm, ptr %tmp, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   br label %chk_e
 chk_e:
@@ -3498,7 +3458,7 @@ chk_e:
   br i1 %do_e, label %upd_e, label %done
 upd_e:
   %ctm_e = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 13
-  call void @scene_compose(ptr %ctm_e, ptr %t, ptr %tmp)
+  call void @pbrt_scene_compose(ptr %ctm_e, ptr %t, ptr %tmp)
   call void @llvm.memcpy.p0.p0.i64(ptr %ctm_e, ptr %tmp, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   br label %done
 done:
@@ -4355,6 +4315,42 @@ set_cw:
   ret void
 }
 
+; Freeze the named camera, transform times, and render-space frame at Camera.
+; The scene takes ownership only when the final camera is committed.
+define internal void @snapshot_render_space(ptr %ctx, ptr %state, ptr %start) nounwind {
+entry:
+  %finish = alloca %struct.Transform, align 32
+  %end = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 13
+  %ctm = load %struct.Transform, ptr %end, align 16
+  %matrix = extractvalue %struct.Transform %ctm, 0
+  %inverse = extractvalue %struct.Transform %ctm, 1
+  %a = insertvalue %struct.Transform poison, %struct.SquareMatrix4 %inverse, 0
+  %b = insertvalue %struct.Transform %a, %struct.SquareMatrix4 %matrix, 1
+  store %struct.Transform %b, ptr %finish, align 16
+  call void @coordsys_set(ptr %ctx, ptr @k_camera_cs, ptr %start, ptr %finish)
+  %t0p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 74
+  %t1p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 75
+  %mp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 70
+  %frame = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
+  %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 82
+  %t0 = load float, ptr %t0p, align 4
+  %t1 = load float, ptr %t1p, align 4
+  %mode = load i32, ptr %mp, align 4
+  %ok = call i1 @pbrt_camera_frame(ptr %start, ptr %finish, float %t0, float %t1, i32 %mode, ptr %frame, ptr %slot)
+  br i1 %ok, label %store, label %fallback
+store:
+  %target = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 68
+  %origin = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %frame, %struct.Vec3f zeroinitializer)
+  store %struct.Vec3f %origin, ptr %target, align 4
+  ret void
+fallback:
+  %old = load ptr, ptr %slot, align 8
+  call void @lml_free(ptr %old)
+  store ptr null, ptr %slot, align 8
+  call void @update_render_space(ptr %ctx)
+  ret void
+}
+
 define internal %struct.Vec3f @render_origin(ptr captures(none) %ctx) nounwind memory(argmem: read) {
 entry:
   %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 68
@@ -4372,7 +4368,7 @@ entry:
   %rfw_i = getelementptr %struct.Transform, ptr %rfw, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %rfw_m, ptr %wfr_i, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
   call void @llvm.memcpy.p0.p0.i64(ptr %rfw_i, ptr %wfr_m, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
-  call void @scene_compose(ptr %rfw, ptr %world_from_local, ptr %out)
+  call void @pbrt_scene_compose(ptr %rfw, ptr %world_from_local, ptr %out)
   ret void
 }
 
@@ -4402,7 +4398,7 @@ entry:
   %base = alloca %struct.Transform, align 16
   call void @render_object_transform(ptr %ctx, ptr %world_from_instance, ptr %base)
   %wfr_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
-  call void @scene_compose(ptr %base, ptr %wfr_p, ptr %out)
+  call void @pbrt_scene_compose(ptr %base, ptr %wfr_p, ptr %out)
   ret void
 }
 
@@ -4699,9 +4695,15 @@ film_ok:
   %f_sid_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 62
   %f_sid_v = load i32, ptr %f_sid_p, align 4
   call void @pbrt_film_set_sensor_id(ptr %sc_film, i32 %f_sid_v)
-  call void @update_render_space(ptr %ctx)
+  %cam_motion_slot = getelementptr %struct.PbrtCamera, ptr %sc_cam, i64 0, i32 0, i32 2
+  %old_motion = load ptr, ptr %cam_motion_slot, align 8
+  call void @lml_free(ptr %old_motion)
   call void @render_transform(ptr %ctx, ptr %cwfc, ptr %render_from_camera)
   call void @pbrt_camera_init(ptr %sc_cam, i32 %ck, ptr %render_from_camera, float %cfov, i32 %w, i32 %h, float %clr, float %cfd, float %cs0, float %cs1, i32 %cm, i32 %chsw, float %csw0, float %csw1, float %csw2, float %csw3)
+  %motion_slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 82
+  %motion = load ptr, ptr %motion_slot, align 8
+  store ptr %motion, ptr %cam_motion_slot, align 8
+  store ptr null, ptr %motion_slot, align 8
   %world_origin = call %struct.Vec3f @render_origin(ptr %ctx)
   %cam_origin = getelementptr %struct.PbrtCamera, ptr %sc_cam, i64 0, i32 15
   store %struct.Vec3f %world_origin, ptr %cam_origin, align 4
@@ -8639,6 +8641,56 @@ declare void @lml_fmt_i64(ptr, i64)
 @err_int_large_step = private unnamed_addr constant [46 x i8] c"MLT largestepprobability must lie in [0, 1].\0A\00"
 @err_int_radius = private unnamed_addr constant [42 x i8] c"SPPM radius must be finite and positive.\0A\00"
 
+@k_step = private unnamed_addr constant [5 x i8] c"step\00"
+@k_rotatedcheckerboard = private unnamed_addr constant [20 x i8] c"rotatedcheckerboard\00"
+@k_function = private unnamed_addr constant [9 x i8] c"function\00"
+@k_imagefilename = private unnamed_addr constant [14 x i8] c"imagefilename\00"
+@k_skipbad = private unnamed_addr constant [8 x i8] c"skipbad\00"
+@err_int_function = private unnamed_addr constant [43 x i8] c": function for FunctionIntegrator unknown\0A\00"
+@err_int_sobol = private unnamed_addr constant [86 x i8] c"\22sobol\22 sampler should be replaced with \22paddedsobol\22 for the \22function\22 integrator.\0A\00"
+@function_names = private constant [6 x ptr] [ ptr @k_step, ptr @k_diagonal, ptr @k_disk, ptr @k_checkerboard, ptr @k_rotatedcheckerboard, ptr @k_gaussian ]
+
+declare ptr @pbrt_scene_function_strings(ptr)
+
+; Replacing a directive must release its previous parameters. Missing optional
+; paths are represented by null, distinct from an explicit empty filename.
+define internal i1 @set_function_text(ptr %slot, ptr %value) nounwind {
+entry:
+  %old = load ptr, ptr %slot, align 8
+  call void @lml_free(ptr %old)
+  %empty = icmp eq ptr %value, null
+  br i1 %empty, label %clear, label %copy
+clear:
+  store ptr null, ptr %slot, align 8
+  ret i1 true
+copy:
+  %text = call ptr @pbrt_strdup(ptr %value)
+  store ptr %text, ptr %slot, align 8
+  %ok = icmp ne ptr %text, null
+  ret i1 %ok
+}
+
+define internal i1 @keep_function_options(ptr %sc, ptr %pl) nounwind {
+entry:
+  %strings = call ptr @pbrt_scene_function_strings(ptr %sc)
+  %oom = icmp eq ptr %strings, null
+  br i1 %oom, label %fail, label %save
+save:
+  %name = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_function, ptr @k_step)
+  %out = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_filename, ptr null)
+  %image = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_imagefilename, ptr null)
+  %out_p = getelementptr ptr, ptr %strings, i64 1
+  %image_p = getelementptr ptr, ptr %strings, i64 2
+  %ok_n = call i1 @set_function_text(ptr %strings, ptr %name)
+  %ok_o = call i1 @set_function_text(ptr %out_p, ptr %out)
+  %ok_i = call i1 @set_function_text(ptr %image_p, ptr %image)
+  %both = and i1 %ok_n, %ok_o
+  %all = and i1 %both, %ok_i
+  ret i1 %all
+fail:
+  ret i1 false
+}
+
 ; The token has been consumed, leaving the position just after "Integrator".
 ; Keep a prefix owned by the parse context even after a nested Include returns.
 define internal i1 @keep_integrator_location(ptr %ctx, ptr %path, ptr %lex) nounwind {
@@ -8716,7 +8768,37 @@ entry:
   switch i32 %kind, label %ok [
     i32 8, label %mlt
     i32 9, label %sppm
+    i32 10, label %function
   ]
+function:
+  %strings = call ptr @pbrt_scene_function_strings(ptr %sc)
+  %name = load ptr, ptr %strings, align 8
+  br label %match
+match:
+  %id = phi i32 [ 0, %function ], [ %next_id, %advance ]
+  %slot = getelementptr [6 x ptr], ptr @function_names, i64 0, i32 %id
+  %candidate = load ptr, ptr %slot, align 8
+  %equal = call i32 @lml_str_eq(ptr %candidate, ptr %name)
+  %matched = icmp ne i32 %equal, 0
+  br i1 %matched, label %check_sampler, label %advance
+advance:
+  %next_id = add nuw nsw i32 %id, 1
+  %end = icmp eq i32 %next_id, 6
+  br i1 %end, label %unknown, label %match
+unknown:
+  %bad_function = call i32 @integrator_error(ptr %ctx, ptr %name)
+  call void @pbrt_err(ptr @err_int_function)
+  ret i32 %bad_function
+check_sampler:
+  %id_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  store i32 %id, ptr %id_p, align 4
+  %sampler_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 2
+  %sampler = load i32, ptr %sampler_p, align 4
+  %sobol = icmp eq i32 %sampler, 3
+  br i1 %sobol, label %unsupported, label %ok
+unsupported:
+  %bad_sampler = call i32 @integrator_error(ptr %ctx, ptr @err_int_sobol)
+  ret i32 %bad_sampler
 sppm:
   %rp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
   %radius = load float, ptr %rp, align 4
@@ -9072,21 +9154,12 @@ option_rcs:
   %rcs_null = icmp eq ptr %rcs_val, null
   br i1 %rcs_null, label %rcs_bad, label %rcs_cmp
 rcs_cmp:
-  %rcs_cw = call i32 @lml_str_eq(ptr %rcs_val, ptr @k_cs_cameraworld)
-  %rcs_w = call i32 @lml_str_eq(ptr %rcs_val, ptr @k_world_cs)
-  %rcs_c = call i32 @lml_str_eq(ptr %rcs_val, ptr @k_camera_cs)
-  %rcs_bcw = icmp ne i32 %rcs_cw, 0
-  %rcs_bw = icmp ne i32 %rcs_w, 0
-  %rcs_bc = icmp ne i32 %rcs_c, 0
-  %rcs_ok0 = or i1 %rcs_bcw, %rcs_bw
-  %rcs_ok = or i1 %rcs_ok0, %rcs_bc
+  %rcs_mode = call i32 @pbrt_render_space_for_name(ptr %rcs_val)
+  %rcs_ok = icmp sge i32 %rcs_mode, 0
   br i1 %rcs_ok, label %rcs_store, label %rcs_bad
 rcs_store:
-  %rcs_m0 = select i1 %rcs_bw, i32 1, i32 0
-  %rcs_mode = select i1 %rcs_bc, i32 2, i32 %rcs_m0
   %rcs_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 70
   store i32 %rcs_mode, ptr %rcs_p, align 4
-  call void @update_render_space(ptr %ctx)
   br label %reset_arena
 rcs_bad:
   call void @pbrt_err(ptr @opt_rcs_err)
@@ -9347,16 +9420,16 @@ do_coordsys:
   %cs_nm1 = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   %st_cs1 = call ptr @cur_state(ptr %ctx)
   %ctm_cs1 = getelementptr %struct.PbrtGfxState, ptr %st_cs1, i64 0, i32 0
-  call void @coordsys_set(ptr %ctx, ptr %cs_nm1, ptr %ctm_cs1)
+  %ctm_cs1_e = getelementptr %struct.PbrtGfxState, ptr %st_cs1, i64 0, i32 13
+  call void @coordsys_set(ptr %ctx, ptr %cs_nm1, ptr %ctm_cs1, ptr %ctm_cs1_e)
   br label %reset_arena
 
 do_coordsysxf:
   %cs_nm2 = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   %st_cs2 = call ptr @cur_state(ptr %ctx)
   %ctm_cs2 = getelementptr %struct.PbrtGfxState, ptr %st_cs2, i64 0, i32 0
-  call void @coordsys_apply(ptr %ctx, ptr %cs_nm2, ptr %ctm_cs2)
   %ctm_cs2_e = getelementptr %struct.PbrtGfxState, ptr %st_cs2, i64 0, i32 13
-  call void @llvm.memcpy.p0.p0.i64(ptr %ctm_cs2_e, ptr %ctm_cs2, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  call void @coordsys_apply(ptr %ctx, ptr %cs_nm2, ptr %ctm_cs2, ptr %ctm_cs2_e)
   br label %reset_arena
 
 do_rev:
@@ -9453,6 +9526,7 @@ wb_cont:
   %bits_wb_p = getelementptr %struct.PbrtGfxState, ptr %st_wb, i64 0, i32 12
   call void @pbrt_xform_identity(ptr %ctm_wb)
   call void @pbrt_xform_identity(ptr %ctm_wb_e)
+  call void @coordsys_set(ptr %ctx, ptr @k_world_cs, ptr %ctm_wb, ptr %ctm_wb_e)
   store i32 3, ptr %bits_wb_p, align 4
   br label %tok_loop
 
@@ -9476,7 +9550,7 @@ do_cam:
   %wi_dst = getelementptr %struct.Transform, ptr %cwfc, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %wm_dst, ptr %ci_src, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
   call void @llvm.memcpy.p0.p0.i64(ptr %wi_dst, ptr %cm_src, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
-  call void @update_render_space(ptr %ctx)
+  call void @snapshot_render_space(ptr %ctx, ptr %st_cam, ptr %cwfc)
 
   %is_ortho = call i32 @lml_str_eq(ptr %cam_t, ptr @k_orthographic)
   %is_sph = call i32 @lml_str_eq(ptr %cam_t, ptr @k_spherical)
@@ -9677,7 +9751,10 @@ read_int:
   %ik7 = select i1 %brw, i32 6, i32 %ik6
   %ik8 = select i1 %bbd, i32 7, i32 %ik7
   %ik9 = select i1 %bml, i32 8, i32 %ik8
-  %ik10 = select i1 %bpm, i32 9, i32 %ik9
+  %ik_pm = select i1 %bpm, i32 9, i32 %ik9
+  %is_fn = call i32 @lml_str_eq(ptr %it_s, ptr @k_function)
+  %bfn = icmp ne i32 %is_fn, 0
+  %ik10 = select i1 %bfn, i32 10, i32 %ik_pm
   %sc_ik = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 4
   %sc_md = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
   %sc_ls = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 6
@@ -9702,7 +9779,13 @@ read_int:
     i32 7, label %int_p_bdpt
     i32 8, label %int_p_mlt
     i32 9, label %int_p_sppm
+    i32 10, label %int_p_function
   ]
+int_p_function:
+  %skipbad = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_skipbad, i32 1)
+  store i32 %skipbad, ptr %sc_ei, align 4
+  %fn_saved = call i1 @keep_function_options(ptr %sc, ptr %pl)
+  br i1 %fn_saved, label %int_chk_ls, label %cleanup_fail
 int_p_path:
   store i32 %reg_i, ptr %sc_ei, align 4
   br label %int_chk_ls
@@ -10312,7 +10395,27 @@ ret_fail:
 ; Public Entrypoint: @pbrt_parse_scene_file
 ; ============================================================================
 
+define dso_local i32 @pbrt_render_space_for_name(ptr %name) nounwind {
+entry:
+  %cw = call i32 @lml_str_eq(ptr %name, ptr @k_cs_cameraworld)
+  %w = call i32 @lml_str_eq(ptr %name, ptr @k_world_cs)
+  %c = call i32 @lml_str_eq(ptr %name, ptr @k_camera_cs)
+  %camera_world = icmp ne i32 %cw, 0
+  %world = icmp ne i32 %w, 0
+  %camera = icmp ne i32 %c, 0
+  %zero = select i1 %camera_world, i32 0, i32 -1
+  %one = select i1 %world, i32 1, i32 %zero
+  %result = select i1 %camera, i32 2, i32 %one
+  ret i32 %result
+}
+
 define dso_local i32 @pbrt_parse_scene_file(ptr %path, ptr %scene) nounwind {
+entry:
+  %result = call i32 @pbrt_parse_scene_in_space(ptr %path, ptr %scene, i32 0)
+  ret i32 %result
+}
+
+define dso_local i32 @pbrt_parse_scene_in_space(ptr %path, ptr %scene, i32 %initial_space) nounwind {
 entry:
   %ctx = alloca %struct.PbrtParseCtx, align 16
   %szp = getelementptr %struct.PbrtParseCtx, ptr null, i64 1
@@ -10349,6 +10452,8 @@ after_init_cs:
   store float -1.0, ptr %ap0_p, align 4
   store i32 -1, ptr %im0, align 4
   store i32 -1, ptr %om0, align 4
+  %space_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 70
+  store i32 %initial_space, ptr %space_p, align 4
   %wfr0_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
   %xft0_i = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 74
   %xft1_i = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 75
@@ -10416,6 +10521,9 @@ late_commit:
 post_parse:
   %final_ok = phi i32 [ %ok, %parse_done ], [ %lc_ok, %late_commit ]
   call void @clear_lens_paths(ptr %ctx)
+  %pending = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 82
+  %motion = load ptr, ptr %pending, align 8
+  call void @lml_free(ptr %motion)
   %fin_good = icmp ne i32 %final_ok, 0
   br i1 %fin_good, label %run_deferred, label %free_tables
 
@@ -10457,7 +10565,7 @@ free_tables:
   ret i32 %parsed
 }
 
-define internal void @coordsys_set(ptr %ctx, ptr %name, ptr %xf) nounwind {
+define internal void @coordsys_set(ptr %ctx, ptr %name, ptr %xf, ptr %end) nounwind {
 entry:
   %is_null = icmp eq ptr %name, null
   br i1 %is_null, label %done, label %search_init
@@ -10482,6 +10590,8 @@ chk:
 overwrite:
   %exf = getelementptr %struct.NamedCoordSys, ptr %ep, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %exf, ptr %xf, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  %exf_e = getelementptr %struct.NamedCoordSys, ptr %ep, i64 0, i32 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %exf_e, ptr %end, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   ret void
 next:
   %i1 = add i32 %i, 1
@@ -10522,6 +10632,8 @@ store_new:
   store ptr %dup, ptr %nep, align 8
   %nxf = getelementptr %struct.NamedCoordSys, ptr %nep, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %nxf, ptr %xf, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  %nxf_e = getelementptr %struct.NamedCoordSys, ptr %nep, i64 0, i32 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %nxf_e, ptr %end, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   %n1 = add i32 %n, 1
   store i32 %n1, ptr %n_p, align 4
   br label %done
@@ -10529,7 +10641,7 @@ done:
   ret void
 }
 
-define internal void @coordsys_apply(ptr %ctx, ptr %name, ptr %dst_ctm) nounwind {
+define internal void @coordsys_apply(ptr %ctx, ptr %name, ptr %dst_ctm, ptr %dst_end) nounwind {
 entry:
   %is_null = icmp eq ptr %name, null
   br i1 %is_null, label %done, label %search_init
@@ -10553,6 +10665,8 @@ chk:
 copy_hit:
   %exf = getelementptr %struct.NamedCoordSys, ptr %ep, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %dst_ctm, ptr %exf, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  %exf_e = getelementptr %struct.NamedCoordSys, ptr %ep, i64 0, i32 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst_end, ptr %exf_e, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   ret void
 next:
   %i1 = add i32 %i, 1
@@ -10564,6 +10678,7 @@ chk_builtin:
 use_cam:
   %cwfc = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 17
   call void @llvm.memcpy.p0.p0.i64(ptr %dst_ctm, ptr %cwfc, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst_end, ptr %cwfc, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   ret void
 chk_world:
   %is_w = call i32 @lml_str_eq(ptr %name, ptr @k_world_cs)
@@ -10571,6 +10686,7 @@ chk_world:
   br i1 %bw, label %use_world, label %done
 use_world:
   call void @pbrt_xform_identity(ptr %dst_ctm)
+  call void @pbrt_xform_identity(ptr %dst_end)
   br label %done
 done:
   ret void

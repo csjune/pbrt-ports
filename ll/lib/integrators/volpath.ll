@@ -54,7 +54,7 @@
 %struct.PbrtProto = type {
   ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
 }
-%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }
+%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.Visible = type { i32, [13 x float], <4 x float> }
@@ -64,7 +64,7 @@
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -153,8 +153,8 @@ declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 
 declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
-declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr)
-declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr, float)
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, %struct.TextureDiffs, <4 x float>, float)
 declare void @pbrt_gbuffer_add(ptr, ptr, i32, i32, ptr, <4 x float>, %struct.SampledWavelengths, float, float, float)
 declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
@@ -209,7 +209,7 @@ declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, fl
 declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
-declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr) memory(read)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
@@ -1015,6 +1015,7 @@ ret_fail_sss:
 
 define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible) nounwind {
 entry:
+  %diff_time = extractvalue %struct.Ray %ray0, 2
   %replacement = alloca %struct.PbrtMaterial, align 32
   %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %ray_diff = alloca %struct.PbrtRayDiff, align 4
@@ -1653,7 +1654,7 @@ uvd_approx:
   %approx = and i1 %want_uvd, %has_md
   br i1 %approx, label %uvd_approx_go, label %after_uvd
 uvd_approx_go:
-  %uvd_a = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si)
+  %uvd_a = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, float %diff_time)
   br label %after_uvd
 after_uvd:
   %uv_diffs = phi %struct.TextureDiffs [ %uvd_p, %project_diffs ], [ zeroinitializer, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
@@ -1684,12 +1685,12 @@ record_visible:
   %fallback = and i1 %no_projection, %approx_vis
   br i1 %fallback, label %approx_position, label %save_visible
 approx_position:
-  call void @pbrt_si_position_diffs(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, ptr %ray_diff)
+  call void @pbrt_si_position_diffs(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, ptr %ray_diff, float %diff_time)
   br label %save_visible
 save_visible:
   %have_dp = or i1 %can_carry, %fallback
   %vis_film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  call void @pbrt_visible_capture(ptr %visible, ptr %vis_film, ptr %cam_li, ptr %si, ptr %ray_diff, i1 %have_dp, ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams)
+  call void @pbrt_visible_capture(ptr %visible, ptr %vis_film, ptr %cam_li, ptr %si, ptr %ray_diff, i1 %have_dp, ptr %active_mats, i32 %active_mat_id, ptr %textures, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %diff_time)
   br i1 %hit_max, label %ret_al_done, label %shade_surface
 shade_surface:
   %depth_surf = add nuw nsw i32 %depth, 1

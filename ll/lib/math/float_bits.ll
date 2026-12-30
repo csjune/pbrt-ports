@@ -4,8 +4,7 @@
 %struct.Interval = type { float, float }
 
 declare float @lml_fclamp(float, float, float) memory(none)
-declare float @lml_diff_of_products_compensated(float, float, float, float) memory(none)
-declare float @lml_sum_of_products_compensated(float, float, float, float) memory(none)
+declare float @llvm.fma.f32(float, float, float)
 declare float @pbrt_cpu_safe_asinf(float) memory(none)
 declare float @pbrt_cpu_safe_acosf(float) memory(none)
 declare i32 @lml_quadratic_compensated(float, float, float, ptr captures(none), ptr captures(none))
@@ -87,16 +86,26 @@ entry:
 }
 
 ; ============================================================================
-; Forwarding Shims to lml/math & lml/core
+; CPU v4 rounds the first product with the already rounded second product,
+; then adds only the error of the second product.
 ; ============================================================================
 
 define dso_local float @pbrt_diff_of_products(float %a, float %b, float %c, float %d) nounwind memory(none) alwaysinline {
-  %r = call float @lml_diff_of_products_compensated(float %a, float %b, float %c, float %d)
+  %cd = fmul float %c, %d
+  %neg_cd = fneg float %cd
+  %value = call float @llvm.fma.f32(float %a, float %b, float %neg_cd)
+  %neg_c = fneg float %c
+  %error = call float @llvm.fma.f32(float %neg_c, float %d, float %cd)
+  %r = fadd float %value, %error
   ret float %r
 }
 
 define dso_local float @pbrt_sum_of_products(float %a, float %b, float %c, float %d) nounwind memory(none) alwaysinline {
-  %r = call float @lml_sum_of_products_compensated(float %a, float %b, float %c, float %d)
+  %cd = fmul float %c, %d
+  %neg_cd = fneg float %cd
+  %value = call float @llvm.fma.f32(float %a, float %b, float %cd)
+  %error = call float @llvm.fma.f32(float %c, float %d, float %neg_cd)
+  %r = fadd float %value, %error
   ret float %r
 }
 

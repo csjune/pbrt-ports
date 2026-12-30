@@ -65,7 +65,7 @@ declare %struct.ImageCoordinates @pbrt_image_coordinates(ptr captures(none), %st
   %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
-  i32, %struct.Transform, float, float,
+  { i32, i32, ptr }, %struct.Transform, float, float,
   float, float, float, float,
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
@@ -183,7 +183,7 @@ declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(ar
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
 declare <4 x float> @pbrt_si_uv_diffs_from_dp(ptr, %struct.Vec3f, %struct.Vec3f)
-declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr)
+declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
@@ -2686,6 +2686,92 @@ declare void @pbrt_sampler_init_config(ptr, i32, i32, i32, i32, i32, i32)
 ]
 @sampler_cases_name = private unnamed_addr constant [27 x i8] c"core/sampler_randomization\00"
 
+; v4 PMJ02BN pixel, scalar and pair samples, seed 7. Pixel reads must not
+; advance the dimension. Non-power-of-four requests retain the first points
+; in each bin of the next power-of-four table.
+@n_pmj = private constant [16 x i8] c"core/pmj_pixels\00"
+
+define internal void @check_pmj(i32 %spp, i32 %x, i32 %y, i32 %idx, i32 %dim,
+                                [5 x float] %single, [5 x double] %wide) nounwind {
+entry:
+  %s = alloca %struct.PbrtSampler, align 8
+  %end = getelementptr float, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  %dbl = icmp eq i64 %size, 8
+  call void @pbrt_sampler_init(ptr %s, i32 5, i32 %spp, i32 7)
+  call void @pbrt_sampler_start_pixel(ptr %s, i32 %x, i32 %y, i32 %idx, i32 %dim)
+  %pixel = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %s)
+  %a0 = extractvalue %struct.Vec2f %pixel, 0
+  %a1 = extractvalue %struct.Vec2f %pixel, 1
+  %a2 = call float @pbrt_sampler_get_1d(ptr %s)
+  %pair = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %s)
+  %a3 = extractvalue %struct.Vec2f %pair, 0
+  %a4 = extractvalue %struct.Vec2f %pair, 1
+  %again = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %s)
+  %px = extractvalue %struct.Vec2f %again, 0
+  %py = extractvalue %struct.Vec2f %again, 1
+  %samex = fcmp oeq float %px, %a0
+  %samey = fcmp oeq float %py, %a1
+  %same = and i1 %samex, %samey
+  call void @c_check(i1 %same)
+  %s0 = extractvalue [5 x float] %single, 0
+  %d0 = extractvalue [5 x double] %wide, 0
+  %f0 = fptrunc double %d0 to float
+  %want0 = select i1 %dbl, float %f0, float %s0
+  %ok0 = fcmp oeq float %a0, %want0
+  call void @c_check(i1 %ok0)
+  %s1 = extractvalue [5 x float] %single, 1
+  %d1 = extractvalue [5 x double] %wide, 1
+  %f1 = fptrunc double %d1 to float
+  %want1 = select i1 %dbl, float %f1, float %s1
+  %ok1 = fcmp oeq float %a1, %want1
+  call void @c_check(i1 %ok1)
+  %s2 = extractvalue [5 x float] %single, 2
+  %d2 = extractvalue [5 x double] %wide, 2
+  %f2 = fptrunc double %d2 to float
+  %want2 = select i1 %dbl, float %f2, float %s2
+  %ok2 = fcmp oeq float %a2, %want2
+  call void @c_check(i1 %ok2)
+  %s3 = extractvalue [5 x float] %single, 3
+  %d3 = extractvalue [5 x double] %wide, 3
+  %f3 = fptrunc double %d3 to float
+  %want3 = select i1 %dbl, float %f3, float %s3
+  %ok3 = fcmp oeq float %a3, %want3
+  call void @c_check(i1 %ok3)
+  %s4 = extractvalue [5 x float] %single, 4
+  %d4 = extractvalue [5 x double] %wide, 4
+  %f4 = fptrunc double %d4 to float
+  %want4 = select i1 %dbl, float %f4, float %s4
+  %ok4 = fcmp oeq float %a4, %want4
+  call void @c_check(i1 %ok4)
+  ret void
+}
+
+define internal void @test_pmj_pixels() nounwind {
+entry:
+  call void @c_begin(ptr @n_pmj)
+  call void @check_pmj(i32 1, i32 13, i32 29, i32 0, i32 0,
+      [5 x float] [ float f0x3EFA7980, float f0x3F130C60, float f0x3EE268E2, float f0x3F0F0C74, float f0x3F3FAA3F ],
+      [5 x double] [ double f0x3FDF4F2E40000000, double f0x3FE2618D80000000, double f0x3FDC4D1C40000000, double f0x3FE1E18E80000000, double f0x3FE7F547EF000000 ])
+  call void @check_pmj(i32 3, i32 422, i32 156, i32 2, i32 6,
+      [5 x float] [ float f0x3F1EAB40, float f0x3E141280, float f0x3F2A7F00, float f0x3DF891F0, float f0x3F11EF37 ],
+      [5 x double] [ double f0x3FE3D565F0000000, double f0x3FC28253C0000000, double f0x3FE54FDFF5555555, double f0x3FBF123DB7000000, double f0x3FE23DE6D6E00000 ])
+  call void @check_pmj(i32 5, i32 13, i32 29, i32 0, i32 0,
+      [5 x float] [ float f0x3F400BF0, float f0x3F143340, float f0x3DB520B5, float f0x3F0F0C74, float f0x3F3FAA3F ],
+      [5 x double] [ double f0x3FE8017E30000000, double f0x3FE2866830000000, double f0x3FB6A4169999999A, double f0x3FE1E18E80000000, double f0x3FE7F547EF000000 ])
+  call void @check_pmj(i32 17, i32 530, i32 612, i32 2, i32 11,
+      [5 x float] [ float f0x3EB1F2C0, float f0x3E904730, float f0x3F7963CB, float f0x3F4C6932, float f0x3F623E99 ],
+      [5 x double] [ double f0x3FD63E5B28000000, double f0x3FD208E6A0000000, double f0x3FEF2C7987878788, double f0x3FE98D2639400000, double f0x3FEC47D322800000 ])
+  call void @check_pmj(i32 4096, i32 90, i32 556, i32 168, i32 7,
+      [5 x float] [ float f0x3ECDBDC0, float f0x3F03C8EE, float f0x3F040CC4, float f0x3E743C70, float f0x3EFBCF07 ],
+      [5 x double] [ double f0x3FD9B7B7D7000000, double f0x3FE0791DB5800000, double f0x3FE0819879980000, double f0x3FCE878E43000000, double f0x3FDF79E0E2400000 ])
+  call void @check_pmj(i32 65536, i32 6, i32 628, i32 9243, i32 6,
+      [5 x float] [ float f0x3F090954, float f0x3F2088A2, float f0x3F4F2CB8, float f0x3F02DD86, float f0x3F419488 ],
+      [5 x double] [ double f0x3FE1212A88E00000, double f0x3FE411143A000000, double f0x3FE9E596FF170000, double f0x3FE05BB0BE200000, double f0x3FE8329101A00000 ])
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_sampler_modes() nounwind {
 entry:
   %samp = alloca %struct.PbrtSampler, align 8
@@ -3041,7 +3127,7 @@ mix_checked:
   call void @c_check(i1 %kd_p0)
   call void @c_check(i1 %kd_p1)
 
-  %uvd_a_foot = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si)
+  %uvd_a_foot = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si, float 0.0)
   %uvd_a = extractvalue %struct.TextureDiffs %uvd_a_foot, 0
   %dudx_a = extractelement <4 x float> %uvd_a, i32 0
   %dvdx_a = extractelement <4 x float> %uvd_a, i32 1
@@ -3074,7 +3160,7 @@ mix_checked:
   ; Reference CameraBase::Approximate_dp_dxy for P=(1,.5,2),
   ; dpdu=(2,0,0), dpdv=(0,2,0). Rotation about the viewing axis matters.
   store %struct.Vec3f { float 1.0, float 0.5, float 2.0 }, ptr %si, align 4
-  %oblique_foot = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si)
+  %oblique_foot = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si, float 0.0)
   %oblique = extractvalue %struct.TextureDiffs %oblique_foot, 0
   %ob0 = extractelement <4 x float> %oblique, i32 0
   %ob0_delta = fsub float %ob0, f0x3C449DA7
@@ -3102,7 +3188,7 @@ mix_checked:
   ; Contracting the frame dots leaves a spurious texture footprint.
   store %struct.PbrtCamMinDiff zeroinitializer, ptr %md, align 4
   store %struct.Vec3f {float 13.0, float 9.0, float 12.0}, ptr %si, align 4
-  %no_spread = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si)
+  %no_spread = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si, float 0.0)
   %no_uv = extractvalue %struct.TextureDiffs %no_spread, 0
   %no_uv_eq = fcmp oeq <4 x float> %no_uv, zeroinitializer
   %no_uv_bits = bitcast <4 x i1> %no_uv_eq to i4
@@ -5830,6 +5916,7 @@ entry:
   call void @test_triangle_incident()
   call void @test_rng_restart()
   call void @test_v4_sampler_sequences()
+  call void @test_pmj_pixels()
   call void @test_volpath_rng()
   call void @test_shadow_dimensions()
   call void @test_sobol_sampler_simd8()

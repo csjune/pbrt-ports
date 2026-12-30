@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LML = os.environ.get('LML', 'lml')
 TARGETS = ['linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64']
 # All four users must describe the full prototype and emission storage, not just the prefix.
-SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }'
+SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }'
 
 
 # Optional contraction is allowed only in independently reviewed kernels.
@@ -35,9 +35,10 @@ OPTIONAL = {
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
     'cpu_math.ll': {'pm_fma': {'0'}},
+    'texture.ll': {'srgb_gain': {f'{prefix}{i}' for prefix in ('p', 'q') for i in range(5)}},
     'cpu_helpers.ll': {'pbrt_cpu_erfinv': {'radicand', 'denominator'} |
                        {f'{prefix}{i}' for prefix in ('m', 't') for i in range(8)}},
-    'parser.ll': {'scene_matrix_product': {'sum'}},
+    'animated.ll': {'scene_matrix_product': {'sum'}},
     'lights.ll': {'pbrt_equal_area_sphere_to_square': {'p6', 'p5', 'p4', 'p3', 'p2', 'phi0'}},
     'bssrdf.ll': {
         'pbrt_sample_catmull_rom_2d': {'F_3', 'F_2', 'F_1', 'Fhat', 'f_2', 'f_1', 'fhat_l'},
@@ -61,10 +62,9 @@ def required_sites(fp64):
         'invert_color_matrix': {'det'},
         'pbrt_rgb_poly4_eval': {'t0', 'x'}, 'pbrt_rgb_sigmoid_poly_sample4': {'t0', 'x'},
     }
-    if fp64:
-        sites['float_bits.ll'] = {f'pbrt_{op}_of_products': {'value', 'error'}
-                                  for op in ('sum', 'diff')}
-    else:
+    sites['float_bits.ll'] = {f'pbrt_{op}_of_products': {'value', 'error'}
+                              for op in ('sum', 'diff')}
+    if not fp64:
         sites['media.ll'] = {'nvdb_world_to_index_vec3r': {'rx0', 'rx', 'ry0', 'ry', 'rz0', 'rz'}}
         sites['mlt.ll'] = {'pbrt_mlt_erf_inv': {'r'} | {f'tail{i}' for i in range(8)} |
                                           {f'middle{i}' for i in range(9)}}

@@ -105,6 +105,8 @@ PBRT_INLINE Float pbrt_spherical_triangle_area(Vec3f a, Vec3f b, Vec3f c) {
 
 Float       pbrt_spherical_quad_area(Vec3f a, Vec3f b, Vec3f c, Vec3f d);
 Float pbrt_triangle_cosine_warp(const Vec3f v[3], Vec3f p, Vec3f ns, Vec2f *u, bool sample);
+void pbrt_blp_round_point(Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+                          Vec3f *point, Vec3f *error);
 void pbrt_triangle_sample_point(Vec3f p0, Vec3f p1, Vec3f p2, Vec3f b,
                                 Vec3f *point, Vec3f *error);
 Vec3f     pbrt_sample_spherical_triangle(const Vec3f v[3], Vec3f p, Vec2f u, Float *out_pdf);

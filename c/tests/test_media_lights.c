@@ -1836,6 +1836,40 @@ static void test_triangle_medium_vertex(void) {
 #endif
 }
 
+// v4 SampleLi/PDF_Li. The rectangle samples solid angle directly, while the
+// warped patch normal and endpoint error come through an area interaction.
+static void test_patch_light_rounding(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float pdf[] = { 0x1.051a470f191a0p+2, 0x1.86e84529dffbfp+2, 0x1.dad2064bd8cfep+2 };
+    const Float nx[] = { 0, 0x1.38255b9fe8b4p-11, 0x1.0eb03cc4450dp-2 };
+    const Float err_y[] = { 0, 0x1.cp-47, 0x1.cp-47 };
+#else
+    const Float pdf[] = { 0x1.051a7ap+2f, 0x1.86e846p+2f, 0x1.dad1fcp+2f };
+    const Float nx[] = { 0, 0x1.382aa0p-11f, 0x1.0eb044p-2f };
+    const Float err_y[] = { 0, 0x1.bp-18f, 0x1.cp-18f };
+#endif
+    const Vec3f p[] = { vec3(-3.625, 0, -2), vec3(-4, 0, -4), vec3(-3.875, 0, -0.625) };
+    const Vec2f u[] = { vec2(219.5, 194.5), vec2(0.5, 0.5), vec2(73.5, 236.5) };
+    for (int i = 0; i < 3; ++i) {
+        PbrtLightShape shape = pbrt_lshape_blp(
+            vec3(-2, 4, -1), vec3(1, 4, -1), vec3(-2, 4, 1),
+            vec3(1, i ? PBRT_F(4.9) : 4, 1), nullptr, nullptr, 0, false);
+        PbrtLight light;
+        pbrt_light_init_diffuse_area(&light, xf_identity(), shape, pbrt_spec_param_const(1),
+                                     nullptr, false, nullptr, 1, true, -1, false, -1);
+        Vec3f n = v3_norm(vec3(i == 2 ? 0 : -1, 2, -1));
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(p[i], vec3(0, 0, 0), n, n, 0);
+        PbrtLightLiSample s = pbrt_light_sample_li(&light, ctx, vec2(u[i].x / 257, u[i].y / 257),
+                                                   &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(s.valid);
+        EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, s.wi, false) == pdf[i]);
+        EXPECT_TRUE(s.n_light.x == nx[i]);
+        EXPECT_TRUE(s.p_light_err.y == err_y[i]);
+        pbrt_light_destroy(&light);
+    }
+}
+
 static void test_diffuse_area_lights(void) {
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
@@ -3109,6 +3143,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);
+    TEST_RUN(patch_light_rounding);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);
     TEST_RUN(light_samplers);

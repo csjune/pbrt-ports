@@ -892,6 +892,8 @@ static LShapeHit lshape_intersect_blp(const PbrtLightShape *sh, Ray ray) {
         st = v2_lerp(best_u, v2_lerp(best_v, sh->blp.uv[0], sh->blp.uv[2]),
                              v2_lerp(best_v, sh->blp.uv[1], sh->blp.uv[3]));
     }
+    Vec3f p_err;
+    pbrt_blp_round_point(p00, p10, p01, p11, &p, &p_err);
     out.p = p;
     out.n = n;
     out.uv = st;
@@ -1076,10 +1078,11 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
         Vec3f p = v3_lerp(uv.x, pu0, pu1);
         Vec3f dpdu = v3_sub(pu1, pu0);
         Vec3f dpdv = v3_sub(v3_lerp(uv.x, p01, p11), v3_lerp(uv.x, p00, p10));
-        Float cr_len = v3_len(v3_cross(dpdu, dpdv));
+        Vec3f cr = v3_cross(dpdu, dpdv);
+        Float cr_len = v3_len(cr);
         if (cr_len <= PBRT_F(0.0)) return ss;
 
-        Vec3f n = v3_scale(v3_cross(dpdu, dpdv), PBRT_F(1.0) / cr_len);
+        Vec3f n = v3_div(cr, cr_len);
         if (sh->blp.has_n) {
             Vec3f ns = v3_lerp(uv.x, v3_lerp(uv.y, sh->blp.n[0], sh->blp.n[2]),
                                      v3_lerp(uv.y, sh->blp.n[1], sh->blp.n[3]));
@@ -1092,9 +1095,8 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
             st = v2_lerp(uv.x, v2_lerp(uv.y, sh->blp.uv[0], sh->blp.uv[2]),
                                v2_lerp(uv.y, sh->blp.uv[1], sh->blp.uv[3]));
         }
-        Vec3f p_abs = v3_add(v3_add(v3_abs(p00), v3_abs(p01)), v3_add(v3_abs(p10), v3_abs(p11)));
         ss.p = p;
-        ss.p_err = v3_scale(p_abs, pbrt_gamma(6));
+        pbrt_blp_round_point(p00, p10, p01, p11, &ss.p, &ss.p_err);
         ss.n = n;
         ss.uv = st;
         ss.pdf = pdf / cr_len;
@@ -1283,9 +1285,9 @@ static LShapeSample lshape_sample_from_ctx(const PbrtLightShape *sh,
             st = v2_lerp(uv.x, v2_lerp(uv.y, sh->blp.uv[0], sh->blp.uv[2]),
                                v2_lerp(uv.y, sh->blp.uv[1], sh->blp.uv[3]));
         }
-        Vec3f p_abs = v3_add(v3_add(v3_abs(p00), v3_abs(p01)), v3_add(v3_abs(p10), v3_abs(p11)));
+        // v4's spherical rectangle sample has no position interval.
         ss.p = p;
-        ss.p_err = v3_scale(p_abs, pbrt_gamma(6));
+        ss.p_err = vec3(0, 0, 0);
         ss.n = n;
         ss.uv = st;
         ss.pdf = pdf;

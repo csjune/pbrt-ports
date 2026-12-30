@@ -530,7 +530,7 @@ pub fn invertSphericalRectangleSample(p_ref: Vec3, s: Vec3, ex: Vec3, ey: Vec3, 
     const b1 = n2.z;
     const b0sq = b0 * b0;
     const solid_angle: Float = @floatCast(@as(f64, @floatCast(g0)) + @as(f64, @floatCast(g1)) +
-        @as(f64, @floatCast(g2)) + @as(f64, @floatCast(g3)) - 2.0 * types.pi_d);
+        @as(f64, @floatCast(g2)) + @as(f64, @floatCast(g3)) - 2.0 * @as(f64, types.pi));
     if (solid_angle < 1e-3) {
         const pq = p_rect.sub(s);
         return Vec2.init(Vec3.dot(pq, ex) / ex.lenSq(), Vec3.dot(pq, ey) / ey.lenSq());
@@ -1172,6 +1172,13 @@ pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3
     if (!(t > delta_t or (t > 0 and @min(p0z, p1z, p2z) > delta_z))) return null;
 
     return .{ .b0 = b0, .b1 = b1, .b2 = b2, .t = t };
+}
+
+// Both the sampled point and error come from the rounded Point3fi.
+pub fn blpRoundPoint(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3, point: *Vec3) Vec3 {
+    var err = p00.abs().add(p01.abs()).add(p10.abs()).add(p11.abs()).scale(vm.gamma(6));
+    roundHitBounds(point, &err);
+    return err;
 }
 
 pub fn triangleSamplePoint(p0: Vec3, p1: Vec3, p2: Vec3, b: Vec3, point: *Vec3, err: *Vec3) void {
@@ -2004,7 +2011,7 @@ pub fn blpInteractionFromHit(
 
     const pu0 = Vec3.lerp(uv.y, p00, p01);
     const pu1 = Vec3.lerp(uv.y, p10, p11);
-    const p = Vec3.lerp(uv.x, pu0, pu1);
+    var p = Vec3.lerp(uv.x, pu0, pu1);
     var dpdu = pu1.sub(pu0);
     var dpdv = Vec3.lerp(uv.x, p01, p11).sub(Vec3.lerp(uv.x, p00, p10));
 
@@ -2052,8 +2059,7 @@ pub fn blpInteractionFromHit(
     dndu = dnds;
     dndv = dndt;
 
-    const p_abs_sum = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
-    const p_err = p_abs_sum.scale(vm.gamma(6));
+    const p_err = blpRoundPoint(p00, p10, p01, p11, &p);
 
     const face_index: i32 = if (mesh.face_indices) |fi| fi[@intCast(patch_idx)] else 0;
     const flip_normal = mesh.reverse_orientation != mesh.transform_swaps_handedness;
@@ -2192,9 +2198,8 @@ pub fn blpSample(mesh: *const BilinearPatchMesh, patch_idx: i32, u: Vec2) ShapeS
         n = n.neg();
     }
 
-    const p_abs_sum = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
     ss.p = p;
-    ss.p_err = p_abs_sum.scale(vm.gamma(6));
+    ss.p_err = blpRoundPoint(p00, p10, p01, p11, &ss.p);
     ss.n = n;
     ss.uv = st;
     ss.pdf = pdf / cr_len;
@@ -2310,7 +2315,8 @@ pub fn blpSampleFromCtx(mesh: *const BilinearPatchMesh, patch_idx: i32, ctx: *co
 
     return .{
         .p = p,
-        .p_err = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs())).scale(vm.gamma(6)),
+        // v4's spherical rectangle sample has no position interval.
+        .p_err = Vec3.zero(),
         .n = n,
         .uv = st,
         .time = ctx.time,

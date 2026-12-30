@@ -1084,6 +1084,7 @@ pub const LightShape = struct {
             st = Vec2.lerp(best_u, Vec2.lerp(best_v, b.uv[0], b.uv[2]), Vec2.lerp(best_v, b.uv[1], b.uv[3]));
         }
         out.p = p;
+        _ = shapes.blpRoundPoint(b.p00, b.p10, b.p01, b.p11, &out.p);
         out.n = n;
         out.uv = st;
         out.t = best_t;
@@ -1304,7 +1305,7 @@ pub const LightShape = struct {
                 const cr_len = cr.len();
                 if (cr_len <= 0.0) return ss;
 
-                var n = cr.scale(1.0 / cr_len);
+                var n = cr.div(cr_len);
                 if (b.has_n) {
                     const ns = Vec3.lerp(uv.x, Vec3.lerp(uv.y, b.n[0], b.n[2]), Vec3.lerp(uv.y, b.n[1], b.n[3]));
                     n = n.faceForward(ns);
@@ -1315,9 +1316,8 @@ pub const LightShape = struct {
                 if (b.has_uv) {
                     st = Vec2.lerp(uv.x, Vec2.lerp(uv.y, b.uv[0], b.uv[2]), Vec2.lerp(uv.y, b.uv[1], b.uv[3]));
                 }
-                const p_abs = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
                 ss.p = p;
-                ss.p_err = p_abs.scale(vm.gamma(6));
+                ss.p_err = shapes.blpRoundPoint(p00, p10, p01, p11, &ss.p);
                 ss.n = n;
                 ss.uv = st;
                 ss.pdf = pdf_uv / cr_len;
@@ -1538,9 +1538,9 @@ pub const LightShape = struct {
                 if (b.has_uv) {
                     st = Vec2.lerp(uv.x, Vec2.lerp(uv.y, b.uv[0], b.uv[2]), Vec2.lerp(uv.y, b.uv[1], b.uv[3]));
                 }
-                const p_abs = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
+                // v4's spherical rectangle sample has no position interval.
                 ss.p = p;
-                ss.p_err = p_abs.scale(vm.gamma(6));
+                ss.p_err = Vec3.zero();
                 ss.n = n;
                 ss.uv = st;
                 ss.pdf = pdf_val;
@@ -4655,6 +4655,35 @@ test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
     }
     try t.expectEqual(@as(Float, 0.0), wpc.pdf(Vec2.init(0.05, 0.05), win));
     try t.expect(wpc.windowDensity(Vec2.init(0.05, 0.05), win) > 0.0);
+}
+
+test "patch light rounding for rectangular and warped emitters" {
+    // v4 PDF_Li, sampled normal.x and endpoint error.y. Only the area
+    // sampler constructs a Point3fi from all four control points.
+    const expected: [3][3]Float = if (Float == f64) .{
+        .{ 0x1.051a470f191a0p+2, 0, 0 },
+        .{ 0x1.86e84529dffbfp+2, 0x1.38255b9fe8b4p-11, 0x1.cp-47 },
+        .{ 0x1.dad2064bd8cfep+2, 0x1.0eb03cc4450dp-2, 0x1.cp-47 },
+    } else .{
+        .{ 0x1.051a7ap+2, 0, 0 },
+        .{ 0x1.86e846p+2, 0x1.382aa0p-11, 0x1.bp-18 },
+        .{ 0x1.dad1fcp+2, 0x1.0eb044p-2, 0x1.cp-18 },
+    };
+    const p = [_]Vec3{ Vec3.init(-3.625, 0, -2), Vec3.init(-4, 0, -4), Vec3.init(-3.875, 0, -0.625) };
+    const u = [_]Vec2{ Vec2.init(219.5, 194.5), Vec2.init(0.5, 0.5), Vec2.init(73.5, 236.5) };
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    for (expected, 0..) |row, i| {
+        const shape = LightShape.blp(Vec3.init(-2, 4, -1), Vec3.init(1, 4, -1), Vec3.init(-2, 4, 1), Vec3.init(1, if (i == 0) 4 else 4.9, 1), null, null, 0, false);
+        var light = try Light.initDiffuseArea(std.testing.allocator, Transform.identity(), shape, SpecParam.constant(1), null, false, null, 1, true, -1, false, -1);
+        defer light.deinit(std.testing.allocator);
+        const n = Vec3.init(if (i == 2) 0 else -1, 2, -1).norm();
+        const ctx = LightSampleContext.surface(p[i], Vec3.zero(), n, n, 0);
+        const s = light.sampleLi(ctx, Vec2.init(u[i].x / 257, u[i].y / 257), &swl, false, null, null);
+        try std.testing.expect(s.valid);
+        try std.testing.expectEqual(row[0], light.pdfLi(ctx, s.wi, false));
+        try std.testing.expectEqual(row[1], s.n_light.x);
+        try std.testing.expectEqual(row[2], s.p_light_err.y);
+    }
 }
 
 test "triangle fallback divides by the rounded solid angle Jacobian" {

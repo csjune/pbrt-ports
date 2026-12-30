@@ -299,7 +299,7 @@ Vec2f pbrt_invert_spherical_rectangle_sample(Vec3f p_ref, Vec3f s, Vec3f ex, Vec
     Float g3 = pbrt_angle_between(v3_neg(n3), n0);
 
     Float b0 = n0.z, b1 = n2.z, b0sq = b0 * b0;
-    Float solid_angle = (Float)((f64)g0 + (f64)g1 + (f64)g2 + (f64)g3 - 2.0 * PBRT_PI_D);
+    Float solid_angle = (Float)((f64)g0 + (f64)g1 + (f64)g2 + (f64)g3 - 2.0 * (f64)PBRT_PI);
     if (solid_angle < PBRT_F(1e-3)) {
         Vec3f pq = v3_sub(p_rect, s);
         return vec2(v3_dot(pq, ex) / v3_len_sq(ex), v3_dot(pq, ey) / v3_len_sq(ey));
@@ -797,6 +797,14 @@ void pbrt_round_hit_bounds(Vec3f *p, Vec3f *error) {
     PbrtInterval z = iv_from_err(p->z, error->z);
     *p = vec3(iv_mid(x), iv_mid(y), iv_mid(z));
     *error = v3_scale(vec3(x.hi - x.lo, y.hi - y.lo, z.hi - z.lo), PBRT_F(0.5));
+}
+
+// Both the sampled point and the error come from the rounded Point3fi.
+void pbrt_blp_round_point(Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+                          Vec3f *point, Vec3f *error) {
+    Vec3f sum = v3_add(v3_add(v3_add(v3_abs(p00), v3_abs(p01)), v3_abs(p10)), v3_abs(p11));
+    *error = v3_scale(sum, pbrt_gamma(6));
+    pbrt_round_hit_bounds(point, error);
 }
 
 void pbrt_triangle_sample_point(Vec3f p0, Vec3f p1, Vec3f p2, Vec3f b,
@@ -1381,9 +1389,8 @@ void pbrt_blp_interaction_from_hit(const PbrtBilinearPatchMesh *mesh, i32 patch_
     dndu = dnds;
     dndv = dndt;
 
-    Vec3f p_abs_sum = v3_add(v3_add(v3_abs(p00), v3_abs(p01)),
-                             v3_add(v3_abs(p10), v3_abs(p11)));
-    Vec3f p_err = v3_scale(p_abs_sum, pbrt_gamma(6));
+    Vec3f p_err;
+    pbrt_blp_round_point(p00, p10, p01, p11, &p, &p_err);
 
     i32 face_index = mesh->face_indices ? mesh->face_indices[patch_idx] : 0;
     bool flip_normal = mesh->reverse_orientation ^ mesh->transform_swaps_handedness;
@@ -1475,10 +1482,8 @@ PbrtShapeSample pbrt_blp_sample(const PbrtBilinearPatchMesh *mesh, i32 patch_idx
         n = v3_neg(n);
     }
 
-    Vec3f p_abs_sum = v3_add(v3_add(v3_abs(p00), v3_abs(p01)),
-                             v3_add(v3_abs(p10), v3_abs(p11)));
     ss.p = p;
-    ss.p_err = v3_scale(p_abs_sum, pbrt_gamma(6));
+    pbrt_blp_round_point(p00, p10, p01, p11, &ss.p, &ss.p_err);
     ss.n = n;
     ss.uv = st;
     ss.pdf = pdf / cr_len;
@@ -1584,8 +1589,8 @@ PbrtShapeSample pbrt_blp_sample_from_ctx(const PbrtBilinearPatchMesh *mesh, i32 
 
     PbrtShapeSample ss = {0};
     ss.p = p;
-    ss.p_err = v3_scale(v3_add(v3_add(v3_abs(p00), v3_abs(p01)),
-                               v3_add(v3_abs(p10), v3_abs(p11))), pbrt_gamma(6));
+    // Spherical rectangle sampling builds the interaction from an exact point.
+    ss.p_err = vec3(0, 0, 0);
     ss.n = n;
     ss.uv = st;
     ss.time = ctx->time;
@@ -1811,7 +1816,6 @@ bool pbrt_sphere_intersect(const PbrtSphere *s, Ray ray, Float t_max,
                            PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                            i32 alpha_tex_id, Float alpha_u,
                            SurfaceInteraction *out_si, Float *out_t_hit) {
-    bool alpha = alpha_tex_id >= 0 && alpha_fn;
     QuadricHit hit;
     if (!sphere_basic_intersect(s, ray, t_max, &hit)) return false;
     Float traveled = 0;

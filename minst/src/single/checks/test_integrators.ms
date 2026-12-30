@@ -43,16 +43,30 @@ fn event_intervals() -> bool {
 fn delta_lights() -> bool {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let light = mem.stack(layout.PBRT_LIGHT_SIZE, 16)
+    mem.fill(sc, 0, layout.PBRT_SCENE_SIZE)
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
     mem.store_usize(sc + layout.PBRT_SCENE_LIGHTS, light)
     mem.store_i32(sc + layout.PBRT_SCENE_N_LIGHTS, 1)
     var kind: i32 = 0
-    while kind < 8 {
+    // Area lights and all infinite variants, including portals, are supported.
+    while kind < 9 {
         mem.store_i32(light + layout.PBRT_LIGHT_KIND, kind)
-        let supported: bool = kind >= 3 && kind <= 5
+        let supported = (kind >= 3 && kind <= 5) || kind == 8
         if simplevol.supported_lights(sc) != supported {
             return false
         }
         kind = kind + 1
+    }
+    // An ordinary area light is supported with either sidedness (bit 0).
+    // Constant zero alpha (bit 1) makes it a delta-position light in v4.
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 3)
+    var flags: i32 = 1
+    while flags <= 3 {
+        mem.store_i32(light + layout.PBRT_LIGHT_FLAGS, flags)
+        if simplevol.supported_lights(sc) != (flags == 1) {
+            return false
+        }
+        flags = flags + 1
     }
     return true
 }

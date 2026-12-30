@@ -747,8 +747,9 @@ fn ensureWholemilkBaked() void {
     g_wholemilk_lock.lock();
     defer g_wholemilk_lock.unlock();
     if (g_wholemilk_ready.load(.monotonic) != 0) return;
-    const sa = bakeUnboundedSrgb(Vec3.init(0.0011, 0.0024, 0.014));
-    const ss = bakeUnboundedSrgb(Vec3.init(2.55, 3.21, 3.77));
+    // v4's unnamed defaults use float literals in both precisions.
+    const sa = bakeUnboundedSrgb(Vec3.init(@as(f32, 0.0011), @as(f32, 0.0024), @as(f32, 0.014)));
+    const ss = bakeUnboundedSrgb(Vec3.init(@as(f32, 2.55), @as(f32, 3.21), @as(f32, 3.77)));
     g_wholemilk_sa_poly = sa.poly;
     g_wholemilk_sa_scale = sa.scale;
     g_wholemilk_ss_poly = ss.poly;
@@ -817,8 +818,8 @@ fn evalSubsurfaceSigmas(
     // Fallback: pre-baked pbrt-v4 default Wholemilk (0.0011, 0.0024, 0.014) & (2.55, 3.21, 3.77) * scale
     ensureWholemilkBaked();
     return .{
-        .sigma_a = spec.specClampZero(g_wholemilk_sa_poly.sample(swl) * spec.specSplat(g_wholemilk_sa_scale * sc)),
-        .sigma_s = spec.specClampZero(g_wholemilk_ss_poly.sample(swl) * spec.specSplat(g_wholemilk_ss_scale * sc)),
+        .sigma_a = spec.specClampZero(g_wholemilk_sa_poly.sample(swl) * spec.specSplat(g_wholemilk_sa_scale) * spec.specSplat(sc)),
+        .sigma_s = spec.specClampZero(g_wholemilk_ss_poly.sample(swl) * spec.specSplat(g_wholemilk_ss_scale) * spec.specSplat(sc)),
     };
 }
 
@@ -2232,7 +2233,7 @@ test "Subsurface (preset, diffuse+mfp, explicit sigma, default Wholemilk) + BSSR
     const m_preset = try ms.addSubsurfacePreset(alloc, "Skin1", 1.0, 1.33, -1, -1, true);
     const m_diff = try ms.addSubsurfaceDiffuse(alloc, t_refl, t_mfp, 1.0, 0.2, 1.33, -1, -1, true);
     const m_sig = try ms.addSubsurfaceSigma(alloc, t_sa, t_ss, 2.0, 0.0, 1.33, -1, -1, true);
-    const m_fallback = try ms.addSubsurfaceSigma(alloc, -1, -1, 1.0, 0.0, 1.33, -1, -1, true);
+    const m_fallback = try ms.addSubsurfaceSigma(alloc, -1, -1, 3.0, 0.0, 1.33, -1, -1, true);
 
     try t.expect(ms.hasSubsurface(m_preset));
     try t.expect(ms.hasSubsurface(m_diff));
@@ -2267,6 +2268,17 @@ test "Subsurface (preset, diffuse+mfp, explicit sigma, default Wholemilk) + BSSR
     // Fallback Wholemilk
     const bss_fb = ms.getBssrdf(&ts, m_fallback, &si, &swl).?;
     try t.expect(bss_fb.sigma_t[0] > 0.0 and bss_fb.evalSr(0.05)[0] > 0.0);
+    const srgb = spec.getColorSpace(.srgb);
+    const a = Vec3.init(@as(f32, 0.0011), @as(f32, 0.0024), @as(f32, 0.014));
+    const s = Vec3.init(@as(f32, 2.55), @as(f32, 3.21), @as(f32, 3.77));
+    for (0..8) |i| {
+        swl = spec.sampleVisibleWavelengths(@as(Float, @floatFromInt(i)) / 8);
+        const bss = ms.getBssrdf(&ts, m_fallback, &si, &swl).?;
+        const sa = spec.rgbUnboundedSample(srgb, a, &swl) * spec.specSplat(3);
+        const ss = spec.rgbUnboundedSample(srgb, s, &swl) * spec.specSplat(3);
+        try t.expectEqual(sa + ss, bss.sigma_t);
+        try t.expectEqual(ss / (sa + ss), bss.rho);
+    }
 }
 
 test "Hair (all absorption modes & bake), Measured (owned & borrowed), Named lookup" {

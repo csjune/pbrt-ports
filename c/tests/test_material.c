@@ -804,6 +804,21 @@ static void test_subsurface(void) {
     EXPECT_NEAR_F32(bssrdf.sigma_t[0], PBRT_F(10.0), PBRT_F(1e-4));
     EXPECT_NEAR_F32(bssrdf.rho[0], PBRT_F(0.95), PBRT_F(1e-4));
 
+    /* v4's unnamed material has binary32 RGB defaults even in a double
+     * build. Evaluate the unbounded spectra before applying the scale. */
+    i32 fallback = pbrt_mat_add_subsurface_sigma(&ms, -1, -1, 3, 0, PBRT_SUBSURFACE_DEFAULT_ETA, -1, -1, true);
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    for (int i = 0; i < 8; ++i) {
+        swl = pbrt_swl_sample_visible((Float)i / 8);
+        EXPECT_TRUE(pbrt_material_get_bssrdf(&ms, &ts, fallback, &si, &swl, &bssrdf));
+        SampledSpectrum a = pbrt_rgb_unbounded_sample(srgb, vec3(0.0011f, 0.0024f, 0.014f), &swl) * 3;
+        SampledSpectrum s = pbrt_rgb_unbounded_sample(srgb, vec3(2.55f, 3.21f, 3.77f), &swl) * 3;
+        for (int j = 0; j < 4; ++j) {
+            EXPECT_TRUE(bssrdf.sigma_t[j] == a[j] + s[j]);
+            EXPECT_TRUE(bssrdf.rho[j] == s[j] / (a[j] + s[j]));
+        }
+    }
+
     pbrt_mat_store_destroy(&ms);
     pbrt_tex_store_destroy(&ts);
 }

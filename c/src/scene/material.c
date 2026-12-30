@@ -166,8 +166,9 @@ static void ensure_wholemilk_baked(void) {
     i32 expected = 0;
     if (atomic_compare_exchange_strong_explicit(&g_wholemilk_baked, &expected, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
-        bake_unbounded_srgb(vec3(PBRT_F(0.0011), PBRT_F(0.0024), PBRT_F(0.014)), &g_wholemilk_sa_poly, &g_wholemilk_sa_scale);
-        bake_unbounded_srgb(vec3(PBRT_F(2.55), PBRT_F(3.21), PBRT_F(3.77)), &g_wholemilk_ss_poly, &g_wholemilk_ss_scale);
+        /* v4's unnamed defaults use float literals in both precisions. */
+        bake_unbounded_srgb(vec3(0.0011f, 0.0024f, 0.014f), &g_wholemilk_sa_poly, &g_wholemilk_sa_scale);
+        bake_unbounded_srgb(vec3(2.55f, 3.21f, 3.77f), &g_wholemilk_ss_poly, &g_wholemilk_ss_scale);
         atomic_store_explicit(&g_wholemilk_baked, 2, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_wholemilk_baked, memory_order_acquire) != 2) {}
@@ -228,9 +229,9 @@ static void eval_subsurface_sigmas(const PbrtMaterial *m, const PbrtTextureStore
     /* Fallback: pre-baked pbrt-v4 default Wholemilk (0.0011, 0.0024, 0.014) & (2.55, 3.21, 3.77) * scale */
     ensure_wholemilk_baked();
     *out_sigma_a = spec_clamp_zero(
-        pbrt_sigmoid_poly_sample(g_wholemilk_sa_poly, swl) * (g_wholemilk_sa_scale * sc));
+        pbrt_sigmoid_poly_sample(g_wholemilk_sa_poly, swl) * g_wholemilk_sa_scale * sc);
     *out_sigma_s = spec_clamp_zero(
-        pbrt_sigmoid_poly_sample(g_wholemilk_ss_poly, swl) * (g_wholemilk_ss_scale * sc));
+        pbrt_sigmoid_poly_sample(g_wholemilk_ss_poly, swl) * g_wholemilk_ss_scale * sc);
 }
 
 static void destroy_material_resources(PbrtMaterial *m) {

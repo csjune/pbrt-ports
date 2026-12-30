@@ -2614,10 +2614,30 @@ fn check_origin_side(si: usize, prep: usize, kind: i32, expected: f32) {
     check_abs_error(o.y, expected, 0.0 as f32)
 }
 
+// (0.75 * 0.625) / 9 differs by one ulp from (0.75 / 9) * 0.625.
+fn check_delta_attenuation(kind: i32) {
+    let lt = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    let source = mem.stack(layout.PBRT_EMISSION_SIZE, 16)
+    mem.fill(lt, 0, layout.PBRT_LIGHT_SIZE)
+    mem.fill(source, 0, layout.PBRT_EMISSION_SIZE)
+    mem.store_f32(source + layout.PBRT_EMISSION_VALUES, 0.625)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, kind)
+    mem.store_f32(lt + layout.PBRT_LIGHT_SCALE, 0.75)
+    codec.write_vec3f(lt + layout.PBRT_LIGHT_DIRECTION, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    mem.store_i32(lt + layout.PBRT_LIGHT_SPECTRUM_KIND, 2)
+    mem.store_usize(lt + layout.PBRT_LIGHT_SPECTRUM_TABLE, source)
+    let p = linalg_shims.vec3_make(0.0, 0.0, 3.0)
+    let li = lights.path_sample_li(lt, 0, p, rec.zero_vec3f(), rec.zero_vec2f(), 0.5, lights.splat4(360.0))
+    c_check(li.radiance.x == 0.46875 as f32 / 9.0 as f32)
+}
+
 fn test_light_origin() {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
     c_begin(mem.literal("core/light_origin"))
+    check_delta_attenuation(0)
+    check_delta_attenuation(1)
+    check_delta_attenuation(7)
     codec.write_surface_interaction(si, rec.zero_surface_interaction())
     codec.write_pbrt_prepared_bsdf(prep, rec.zero_pbrt_prepared_bsdf())
     let wo: usize = si + layout.SURFACE_INTERACTION_WO

@@ -2574,8 +2574,9 @@ spr_img:
   %no_ipr = icmp eq ptr %img_pr, null
   br i1 %no_ipr, label %fail, label %spr_emit
 spr_emit:
-  %sc_pr = fdiv float %scale, %d2_pr
-  %L_pr = call <4 x float> @image_le_uv(ptr %img_pr, ptr null, i1 false, float %sc_pr, %struct.Vec2f %uv_pr, <4 x float> %lams)
+  %I_pr = call <4 x float> @image_le_uv(ptr %img_pr, ptr null, i1 false, float %scale, %struct.Vec2f %uv_pr, <4 x float> %lams)
+  %vd2_pr = call <4 x float> @splat4(float %d2_pr)
+  %L_pr = fdiv <4 x float> %I_pr, %vd2_pr
   %rpr0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_pr, 0
   %rpr1 = insertvalue %struct.LightLiSample %rpr0, %struct.Vec3f %wi_pr, 1
   %rpr2 = insertvalue %struct.LightLiSample %rpr1, float 1.0, 2
@@ -2648,10 +2649,12 @@ sgn_const:
 sgn_emit:
   %gmult = phi float [ %gv_r, %sgn_rgb ], [ %gv_g, %sgn_gray ], [ 1.0, %sgn_const ]
   %spec_gn = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
-  %sc_gn0 = fmul float %scale, %gmult
-  %sc_gn = fdiv float %sc_gn0, %d2_gn
-  %vsc_gn = call <4 x float> @splat4(float %sc_gn)
-  %L_gn = fmul <4 x float> %spec_gn, %vsc_gn
+  %vsc_gn = call <4 x float> @splat4(float %scale)
+  %vg_gn = call <4 x float> @splat4(float %gmult)
+  %base_gn = fmul <4 x float> %vsc_gn, %spec_gn
+  %I_gn = fmul <4 x float> %base_gn, %vg_gn
+  %vd2_gn = call <4 x float> @splat4(float %d2_gn)
+  %L_gn = fdiv <4 x float> %I_gn, %vd2_gn
   %rgn0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_gn, 0
   %rgn1 = insertvalue %struct.LightLiSample %rgn0, %struct.Vec3f %wi_gn, 1
   %rgn2 = insertvalue %struct.LightLiSample %rgn1, float 1.0, 2
@@ -2673,9 +2676,11 @@ s_point:
 sp_ok:
   %wi_p = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_p)
   %spec_p = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
-  %sc_p = fdiv float %scale, %d2_p
-  %vsc_p = call <4 x float> @splat4(float %sc_p)
-  %L_p = fmul <4 x float> %spec_p, %vsc_p
+  ; CPU v4 rounds emitted intensity before inverse-square attenuation.
+  %vsc_p = call <4 x float> @splat4(float %scale)
+  %I_p = fmul <4 x float> %vsc_p, %spec_p
+  %vd2_p = call <4 x float> @splat4(float %d2_p)
+  %L_p = fdiv <4 x float> %I_p, %vd2_p
   %rp0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_p, 0
   %rp1 = insertvalue %struct.LightLiSample %rp0, %struct.Vec3f %wi_p, 1
   %rp2 = insertvalue %struct.LightLiSample %rp1, float 1.0, 2
@@ -2714,9 +2719,10 @@ ss_fall:
   %fall = select i1 %in_core, float 1.0, float %sm_f
   %spec_s = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %sf0 = fmul float %scale, %fall
-  %sf = fdiv float %sf0, %d2_s
-  %vsf = call <4 x float> @splat4(float %sf)
-  %L_s = fmul <4 x float> %spec_s, %vsf
+  %vsf = call <4 x float> @splat4(float %sf0)
+  %I_s = fmul <4 x float> %vsf, %spec_s
+  %vd2_s = call <4 x float> @splat4(float %d2_s)
+  %L_s = fdiv <4 x float> %I_s, %vd2_s
   %rs0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_s, 0
   %rs1 = insertvalue %struct.LightLiSample %rs0, %struct.Vec3f %wi_s, 1
   %rs2 = insertvalue %struct.LightLiSample %rs1, float 1.0, 2

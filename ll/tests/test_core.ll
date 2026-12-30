@@ -4218,11 +4218,44 @@ entry:
   ret void
 }
 
+; Point, spot and constant goniometric emission: (0.75 * 0.625) / 9
+; differs by one ulp from (0.75 / 9) * 0.625 in both precisions.
+define internal void @check_delta_attenuation(i32 %kind) nounwind {
+entry:
+  %light = alloca %struct.PbrtLight, align 32
+  %source = alloca %struct.PbrtEmission, align 16
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  store %struct.PbrtEmission zeroinitializer, ptr %source, align 16
+  %sample = getelementptr %struct.PbrtEmission, ptr %source, i32 0, i32 4, i32 0
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 3
+  %axis = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 5
+  %mode = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 17
+  %data = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 18
+  %nz = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  store float 0.625, ptr %sample, align 4
+  store i32 %kind, ptr %light, align 4
+  store float 0.75, ptr %scale, align 4
+  store %struct.Vec3f %nz, ptr %axis, align 4
+  store i32 2, ptr %mode, align 4
+  store ptr %source, ptr %data, align 8
+  %p = insertvalue %struct.Vec3f zeroinitializer, float 3.0, 2
+  %li = call %struct.LightLiSample @pbrt_path_sample_li(ptr %light, ptr null, %struct.Vec3f %p, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.5, <4 x float> <float 360.0, float 360.0, float 360.0, float 360.0>)
+  %radiance = extractvalue %struct.LightLiSample %li, 0
+  %first = extractelement <4 x float> %radiance, i32 0
+  %expected = fdiv float 0.46875, 9.0
+  %correct = fcmp oeq float %first, %expected
+  call void @c_check(i1 %correct)
+  ret void
+}
+
 define internal void @test_light_origin() nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %prep = alloca %struct.PbrtPreparedBSDF, align 16
   call void @c_begin(ptr @n_light_side)
+  call void @check_delta_attenuation(i32 0)
+  call void @check_delta_attenuation(i32 1)
+  call void @check_delta_attenuation(i32 7)
   store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 16
   store %struct.PbrtPreparedBSDF zeroinitializer, ptr %prep, align 16
   %err = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1

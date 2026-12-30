@@ -801,8 +801,9 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             }
             let wi_p: rec.Vec3f = linalg_shims.vec3_normalize(dv_p)
             let spec_p: rec.F64x4 = light_eval_illum4(light, rgb, lams)
-            let vsc_p: rec.F64x4 = splat4(scale / d2_p)
-            let rp0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fmul_f64x4(spec_p, vsc_p))
+            // CPU v4 rounds intensity before inverse-square attenuation.
+            let intensity = vec.fmul_f64x4(splat4(scale), spec_p)
+            let rp0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fdiv_f64x4(intensity, splat4(d2_p)))
             let rp1: rec.LightLiSample = vec.with_light_li_sample_1(rp0, wi_p)
             let rp2: rec.LightLiSample = vec.with_light_li_sample_2(rp1, 1.0)
             let rp3: rec.LightLiSample = vec.with_light_li_sample_3(rp2, pos_p)
@@ -834,8 +835,8 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             let d2_f: f64 = d0_f * d0_f
             let fall: f64 = if in_core { 1.0 } else { d2_f * (3.0 - (2.0 * d0_f)) }
             let spec_s: rec.F64x4 = light_eval_illum4(light, rgb, lams)
-            let vsf: rec.F64x4 = splat4((scale * fall) / d2_s)
-            let rs0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fmul_f64x4(spec_s, vsf))
+            let intensity = vec.fmul_f64x4(splat4(fall * scale), spec_s)
+            let rs0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fdiv_f64x4(intensity, splat4(d2_s)))
             let rs1: rec.LightLiSample = vec.with_light_li_sample_1(rs0, wi_s)
             let rs2: rec.LightLiSample = vec.with_light_li_sample_2(rs1, 1.0)
             let rs3: rec.LightLiSample = vec.with_light_li_sample_3(rs2, pos_s)
@@ -999,7 +1000,8 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             if img_pr == 0 {
                 return rec.zero_light_li_sample()
             }
-            let L_pr: rec.F64x4 = image_le_uv(img_pr, 0, false, scale / d2_pr, uv_pr, lams)
+            let intensity = image_le_uv(img_pr, 0, false, scale, uv_pr, lams)
+            let L_pr = vec.fdiv_f64x4(intensity, splat4(d2_pr))
             let rpr0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), L_pr)
             let rpr1: rec.LightLiSample = vec.with_light_li_sample_1(rpr0, wi_pr)
             let rpr2: rec.LightLiSample = vec.with_light_li_sample_2(rpr1, 1.0)
@@ -1059,8 +1061,9 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
                 gmult = 1.0
             }
             let spec_gn: rec.F64x4 = light_eval_illum4(light, rgb, lams)
-            let vsc_gn: rec.F64x4 = splat4((scale * gmult) / d2_gn)
-            let rgn0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fmul_f64x4(spec_gn, vsc_gn))
+            let base = vec.fmul_f64x4(splat4(scale), spec_gn)
+            let intensity = vec.fmul_f64x4(base, splat4(gmult))
+            let rgn0: rec.LightLiSample = vec.with_light_li_sample_0(rec.zero_light_li_sample(), vec.fdiv_f64x4(intensity, splat4(d2_gn)))
             let rgn1: rec.LightLiSample = vec.with_light_li_sample_1(rgn0, wi_gn)
             let rgn2: rec.LightLiSample = vec.with_light_li_sample_2(rgn1, 1.0)
             let rgn3: rec.LightLiSample = vec.with_light_li_sample_3(rgn2, pos_gn)

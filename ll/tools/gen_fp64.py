@@ -3808,7 +3808,35 @@ def patch_gbuffer_ll(text: str) -> str:
 
 
 def patch_portal_ll(text: str) -> str:
-    return bridge_lml_img_get_channel(generic_transform(text))
+    s = bridge_lml_img_get_channel(generic_transform(text))
+    # v4 uses (x + 0.5f) / width, then stores the resampled image in
+    # binary32. Only geometric operations and CDF weights use Float.
+    start = s.index("define internal <4 x double> @resample(")
+    end = s.index("\n}", start)
+    body = s[start:end]
+    a = body.index("  %xf = uitofp")
+    b = body.index("  %rd = call", a)
+    centers = """  %nf = fptrunc double %n to float
+  %xf = uitofp i64 %x to float
+  %yf = uitofp i64 %y to float
+  %cx = fadd float %xf, 0.5
+  %cy = fadd float %yf, 0.5
+  %uf = fdiv float %cx, %nf
+  %vf = fdiv float %cy, %nf
+  %u = fpext float %uf to double
+  %v = fpext float %vf to double
+"""
+    body = body[:a] + centers + body[b:]
+    for channel in "rgb":
+        name = f"%{channel}"
+        anchor = f"  {name} = call double @bilerp("
+        a = body.index(anchor)
+        b = body.index("\n", a)
+        sample = body[a:b].replace(name + " =", name + "_raw =")
+        body = (body[:a] + sample
+                + f"\n  {name}_f = fptrunc double {name}_raw to float"
+                + f"\n  {name} = fpext float {name}_f to double" + body[b:])
+    return s[:start] + body + s[end:]
 
 
 def patch_bdpt_ll(text: str) -> str:

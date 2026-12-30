@@ -60,8 +60,7 @@ fn axis(x: f32, z: f32) -> f32 {
 }
 
 fn project(fr: rec.Frame, d: rec.Vec3f) -> rec.PortalMap {
-    let wn: rec.Vec3f = linalg_shims.vec3_normalize(d)
-    let w: rec.Vec3f = linalg_shims.frame_to_local(fr, wn)
+    let w: rec.Vec3f = linalg_shims.frame_to_local(fr, d)
     let z: f32 = w.z
     if !(z > 0.0 as f32) {
         return rec.zero_portal_map()
@@ -95,98 +94,77 @@ fn prefix(sat: usize, n: i64, x: f64, y: f64) -> f64 {
     let yf: f64 = iy as u64 as f64
     let fx: f64 = x - xf
     let fy: f64 = y - yf
-    let ab: f64 = b - a
-    let cd: f64 = d - c
-    let t: f64 = fx * ab
-    let u: f64 = fx * cd
-    let lo: f64 = a + t
-    return lo + (fy * ((c + u) - lo))
+    let lx: f64 = 1.0 - fx
+    let ly: f64 = 1.0 - fy
+    return ((((lx * ly) * a) + ((lx * fy) * c)) + ((fx * ly) * b)) + ((fx * fy) * d)
 }
 
-// Bounds are in grid units, in the order x0,y0,x1,y1.
-fn mass(sat: usize, n: i64, b: rec.F64x4) -> f64 {
-    let x0: f64 = b.x
-    let y0: f64 = b.y
-    let x1: f64 = b.z
-    let y1: f64 = b.w
+// The CDF and search bounds use normalized renderer coordinates. Interpolate
+// and difference the prefix sums in double before converting the integral.
+fn mass(sat: usize, n: i64, b: rec.F32x4) -> f32 {
+    let nf: f64 = n as u64 as f64
+    let x0: f64 = b.x as f64 * nf
+    let y0: f64 = b.y as f64 * nf
+    let x1: f64 = b.z as f64 * nf
+    let y1: f64 = b.w as f64 * nf
     let a: f64 = prefix(sat, n, x0, y0)
     let c: f64 = prefix(sat, n, x0, y1)
     let d: f64 = prefix(sat, n, x1, y1)
     let e: f64 = prefix(sat, n, x1, y0)
-    let hi: f64 = d - c
-    return hi - (e - a)
+    let value: f64 = ((d - c) + (a - e)) / (nf * nf)
+    return ffi.maxnum_f64(value, 0.0) as f32
 }
 
-// Invert the clipped marginal (axis=0) or conditional (axis=1) CDF.
-// Bisect at integer texel edges, then invert the final linear segment.
-// Residual mass is carried with the bracket; zero-mass cells are skipped.
-fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f32, axis_2: i32) -> f64 {
+// Bisect the marginal or conditional CDF until both endpoints belong to
+// one texel. Keep the CDFs at the endpoints to invert the last segment.
+fn invert(sat: usize, n: i64, bounds: rec.F32x4, total: f32, u: f32, axis_2: i32) -> f32 {
     let end: i32 = axis_2 + 2
-    let low: f64 = vec.at_f64x4(bounds, axis_2 as i32)
-    let high: f64 = vec.at_f64x4(bounds, end as i32)
-    if n == 1 {
-        let lo: f32 = low as f32
-        let hi: f32 = high as f32
-        let left_term: f32 = (1.0 as f32 - u) * lo
-        let clo: f32 = ffi.maxnum_f32(left_term + (u * hi), lo)
-        let clamped: f32 = ffi.minnum_f32(clo, hi)
-        let coord: f64 = clamped as f64
-        if !(coord >= 1.0) {
-            return coord
-        }
-    }
-    let target: f64 = u as f64 * total
-    var a: f64 = low
-    var b: f64 = high
-    var ma: f64 = 0.0
-    var mb: f64 = total
+    let nf: f32 = n as u64 as f32
+    var lo: f32 = vec.at_f32x4(bounds, axis_2)
+    var hi: f32 = vec.at_f32x4(bounds, end)
+    var plo: f32 = 0.0 as f32
+    var phi: f32 = 1.0 as f32
+    var i: i32 = 0
     loop {
-        let ia: i64 = a as u64 as i64
-        let mid: i64 = (((ia + b as u64 as i64) + 1) as u64 >> 1 as u64) as i64
-        let midf: f64 = mid as u64 as f64
-        let above: bool = midf > a
-        if !(above && (midf < b)) {
+        let cells: f32 = ffi.ceil_f32(nf * hi) - ffi.floor_f32(nf * lo)
+        if !(i < 64 && (cells > 1.0 as f32)) {
             break
         }
-        let region: rec.F64x4 = vec.replace_f64x4(bounds, midf, end as i32)
-        let m: f64 = mass(sat, n, region)
-        let left: bool = m > target
-        let a1: f64 = if left { a } else { midf }
-        let b1: f64 = if left { midf } else { b }
-        let ma1: f64 = if left { ma } else { m }
-        let mb1: f64 = if left { m } else { mb }
-        a = a1
-        b = b1
-        ma = ma1
-        mb = mb1
+        let mid: f32 = 0.5 as f32 * (lo + hi)
+        let region: rec.F32x4 = vec.replace_f32x4(bounds, mid, end)
+        let pm: f32 = mass(sat, n, region) / total
+        if pm > u {
+            hi = mid
+            phi = pm
+        } else {
+            lo = mid
+            plo = pm
+        }
+        i = i + 1
     }
-    let offset: f64 = target - ma
-    let range: f64 = mb - ma
-    let width: f64 = b - a
-    return a + (width * (offset / range))
+    let den: f32 = phi - plo
+    let t: f32 = if den > 0.0 as f32 { (u - plo) / den } else { 0.5 as f32 }
+    let point: f32 = ((1.0 as f32 - t) * lo) + (t * hi)
+    return ffi.minnum_f32(ffi.maxnum_f32(point, lo), hi)
 }
 
-fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, n: f64, full: bool) -> rec.F64x4 {
+fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, full: bool) -> rec.F32x4 {
     if full {
-        let r0: rec.F64x4 = vec.with_f64x4_2(rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, n)
-        let r: rec.F64x4 = vec.with_f64x4_3(r0, n)
-        return r
+        return rec.F32x4 { x: 0.0, y: 0.0, z: 1.0, w: 1.0 }
     }
     let a: rec.Vec3f = codec.read_vec3f(points)
     let c: rec.Vec3f = codec.read_vec3f(points + 2 as usize * layout.VEC3F_SIZE)
     let pa: rec.Vec3f = linalg_shims.vec3_sub(a, p)
     let pc: rec.Vec3f = linalg_shims.vec3_sub(c, p)
-    let qa: rec.PortalMap = project(fr, pa)
-    let qc: rec.PortalMap = project(fr, pc)
+    let qa: rec.PortalMap = project(fr, linalg_shims.vec3_normalize(pa))
+    let qc: rec.PortalMap = project(fr, linalg_shims.vec3_normalize(pc))
     let front0: bool = qa.jacobian > 0.0 as f32
     let front: bool = front0 && (qc.jacobian > 0.0 as f32)
     let b0: rec.F32x4 = rec.F32x4 { x: qa.uv.x, y: 0.0, z: 0.0, w: 0.0 }
     let b1: rec.F32x4 = vec.with_f32x4_1(b0, qa.uv.y)
     let b2: rec.F32x4 = vec.with_f32x4_2(b1, qc.uv.x)
     let b3: rec.F32x4 = vec.with_f32x4_3(b2, qc.uv.y)
-    let nd: rec.F64x4 = rec.F64x4 { x: n, y: 0.0, z: 0.0, w: 0.0 }
-    let nv: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(nd, rec.zero_f64x4())
-    let out: rec.F64x4 = if front { vec.fmul_f64x4(vec.fpext_f32x4_to_f64x4(b3), nv) } else { rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+    let out: rec.F32x4 = if front { b3 } else { rec.zero_f32x4() }
     return out
 }
 
@@ -200,53 +178,52 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     let rec_value: rec.Portal = codec.read_portal(data_value)
     let size: i32 = rec_value.resolution
     let n: i64 = size as u32 as i64
-    let nf: f64 = n as u64 as f64
+    let nf: f32 = n as u64 as f32
     let fr: rec.Frame = rec_value.frame
     let tex: usize = rec_value.rgb
     let sat: usize = rec_value.summed_area_table
-    let box: rec.F64x4 = window(fr, points, p, nf, full)
-    let total: f64 = mass(sat, n, box)
-    if !(total > 0.0) {
+    let box: rec.F32x4 = window(fr, points, p, full)
+    let total: f32 = mass(sat, n, box)
+    if !(total > 0.0 as f32) {
         return rec.zero_portal_sample()
     }
     var dir: rec.Vec3f = rec.zero_vec3f()
-    var j: f32 = 0.0
-    var x: f64 = 0.0
-    var y: f64 = 0.0
+    var j: f32 = 0.0 as f32
+    var x: f32 = 0.0 as f32
+    var y: f32 = 0.0 as f32
     if sample {
-        let uy: f32 = u.y
-        let sx: f64 = invert(sat, n, box, total, u.x, 0)
-        let sxgood: bool = sx >= 0.0
-        if !(sxgood && (sx < nf)) {
+        let sx: f32 = invert(sat, n, box, total, u.x, 0)
+        let scaled: f32 = sx * nf
+        var lo: f32 = ffi.floor_f32(scaled) / nf
+        var hi: f32 = ffi.ceil_f32(scaled) / nf
+        if lo == hi {
+            let step: f32 = 1.0 as f32 / nf
+            if hi < 1.0 as f32 {
+                hi = ffi.minnum_f32(1.0 as f32, hi + step)
+            } else {
+                lo = ffi.maxnum_f32(0.0 as f32, lo - step)
+            }
+        }
+        let b0: rec.F32x4 = vec.with_f32x4_0(box, lo)
+        let bc: rec.F32x4 = vec.with_f32x4_2(b0, hi)
+        let cm: f32 = mass(sat, n, bc)
+        if !(cm > 0.0 as f32) {
             return rec.zero_portal_sample()
         }
-        let lo: f64 = sx as u64 as i64 as u64 as f64
-        let hi: f64 = lo + 1.0
-        let b0: rec.F64x4 = vec.with_f64x4_0(box, lo)
-        let bc: rec.F64x4 = vec.with_f64x4_2(b0, hi)
-        let cm: f64 = mass(sat, n, bc)
-        if !(cm > 0.0) {
-            return rec.zero_portal_sample()
-        }
-        let sy: f64 = invert(sat, n, bc, cm, uy, 1)
-        let uc: f64 = sx / nf
-        let vc: f64 = sy / nf
-        let d: rec.PortalDir = direction(fr, uc as f32, vc as f32)
-        let wi: rec.Vec3f = d.wi
-        let js: f32 = d.jacobian
-        dir = wi
-        j = js
+        let sy: f32 = invert(sat, n, bc, cm, u.y, 1)
+        let d: rec.PortalDir = direction(fr, sx, sy)
+        dir = d.wi
+        j = d.jacobian
         x = sx
         y = sy
     } else {
-        let e: rec.PortalMap = project(fr, w)
-        let je: f32 = e.jacobian
-        let px: f64 = e.uv.x as f64 * nf
-        let py: f64 = e.uv.y as f64 * nf
+        // PDF_Li takes the supplied direction, while PDF_Le takes a ray.
+        let wi: rec.Vec3f = if full { linalg_shims.vec3_normalize(w) } else { w }
+        let e: rec.PortalMap = project(fr, wi)
         dir = w
-        j = je
-        x = px
-        y = py
+        j = e.jacobian
+        x = e.uv.x
+        y = e.uv.y
     }
     let a: bool = x >= box.x
     let b: bool = y >= box.y
@@ -258,14 +235,14 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     if !((inside || origin_pdf) && front) {
         return rec.zero_portal_sample()
     }
-    let ix: i32 = x as u32 as i32
-    let iy: i32 = y as u32 as i32
+    let ix: i32 = (x * nf) as u32 as i32
+    let iy: i32 = (y * nf) as u32 as i32
     let end: i32 = size - 1
     let tx: i32 = ffi.smin_i32(ix, end)
     let ty: i32 = ffi.smin_i32(iy, end)
     let ptex: usize = tex + ((ty as u32 as i64 * n) + tx as u32 as i64) as usize * 16
     let rgbw: rec.F32x4 = codec.read_f32x4(ptex)
-    let pdf: f32 = (rgbw.w / (total / (nf * nf)) as f32) / j
+    let pdf: f32 = (rgbw.w / total) / j
     let pdfok: f32 = if pdf < mem.f32_from_bits(0x7f800000) { pdf } else { 0.0 as f32 }
     let rc: f32 = ffi.maxnum_f32(rgbw.x, 0.0 as f32)
     let gc: f32 = ffi.maxnum_f32(rgbw.y, 0.0 as f32)

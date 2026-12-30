@@ -55,12 +55,11 @@ fn bilerp(img: usize, ch: i32, x: f64, y: f64) -> f64 {
 }
 
 fn resample(image: usize, inv: usize, fr: rec.Frame, n: f64, x: i64, y: i64) -> rec.F64x4 {
-    let xf: f64 = x as u64 as f64
-    let yf: f64 = y as u64 as f64
-    let cx: f64 = xf + 0.5
-    let cy: f64 = yf + 0.5
-    let u: f64 = cx / n
-    let rd: rec.PortalDir = portal.direction(fr, u, cy / n)
+    // The image grid uses float centers and stores RGB texels as floats.
+    let nf: f32 = n as f32
+    let u: f32 = (x as u64 as f32 + 0.5 as f32) / nf
+    let v: f32 = (y as u64 as f32 + 0.5 as f32) / nf
+    let rd: rec.PortalDir = portal.direction(fr, u as f64, v as f64)
     let local: rec.Vec3f = linalg_shims.mat4_apply_vec(inv, rd.wi)
     let unit: rec.Vec3f = linalg_shims.vec3_normalize(local)
     let uv: rec.Vec2f = lights.equal_area_sphere_to_square(unit)
@@ -68,9 +67,9 @@ fn resample(image: usize, inv: usize, fr: rec.Frame, n: f64, x: i64, y: i64) -> 
     let sy: f64 = uv.y * n
     let px: f64 = sx - 0.5
     let py: f64 = sy - 0.5
-    let r: f64 = bilerp(image, 0, px, py)
-    let g: f64 = bilerp(image, 1, px, py)
-    let b: f64 = bilerp(image, 2, px, py)
+    let r: f64 = bilerp(image, 0, px, py) as f32 as f64
+    let g: f64 = bilerp(image, 1, px, py) as f32 as f64
+    let b: f64 = bilerp(image, 2, px, py) as f32 as f64
     let weight: f64 = ffi.maxnum_f64((((r + g) + b) / 3.0) * rd.jacobian, 0.0)
     let p: rec.F64x4 = rec.F64x4 { x: r, y: 0.0, z: 0.0, w: 0.0 }
     let q: rec.F64x4 = vec.with_f64x4_1(p, g)

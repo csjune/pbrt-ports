@@ -1158,7 +1158,9 @@ fn t_p6_cam_lights() {
     let pdf_chk: f32 = lights.light_pdf_li(lt, zero, zero, fwd, wi_pt, 0, rec.zero_vec2f())
     let le_pt: rec.F32x4 = lights.light_le_ray(lt, zero, wi_pt, lams)
     let avg_le: f32 = spectrum.spec_avg(le_pt)
-    let miss_d: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.125 as f32)
+    // PDF_Li and InfiniteLightDensity take a unit direction, not a ray.
+    let miss_ray = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.125 as f32)
+    let miss_d = linalg_shims.vec3_normalize(miss_ray)
     let le_miss: rec.F32x4 = lights.light_le_ray(lt, zero, miss_d, lams)
     let avg_lem: f32 = spectrum.spec_avg(le_miss)
     let bk_o: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 8.0 as f32)
@@ -1182,6 +1184,7 @@ fn t_p6_cam_lights() {
     p6_check(kpt5)
     p6_check(kpt6)
     check_grazing_portal()
+    check_dim_portal()
     check_clipped_portal()
     let outpdf: f32 = lights.light_pdf_li(lt, zero, zero, fwd, miss_d, 0, rec.zero_vec2f())
     p6_check(outpdf == 0.0 as f32)
@@ -2075,6 +2078,41 @@ pub fn test_phase6_all() {
     t_p6_blackbody_emission()
     t_p6_e2e()
     t_p6_hot_blp()
+}
+
+// The visible [1/2,3/4] x [1/4,3/4] window contains only the dim column.
+// Its density is 8 even when the hidden column is 2^26 times brighter.
+fn check_dim_portal() {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(48, 8)
+    let rgb = mem.stack(64, 16)
+    let sat = mem.stack(72, 8)
+    mem.fill(sat, 0, 72 as usize)
+    mem.store_f64(sat + 32, 67108864.0)
+    mem.store_f64(sat + 40, 67108865.0)
+    mem.store_f64(sat + 56, 134217728.0)
+    mem.store_f64(sat + 64, 134217730.0)
+    let bright = rec.F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 67108864.0 }
+    let dim = rec.F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    codec.write_f32x4(rgb, bright)
+    codec.write_f32x4(rgb + 16, dim)
+    codec.write_f32x4(rgb + 32, bright)
+    codec.write_f32x4(rgb + 48, dim)
+    let frame = codec.read_portal(fixtures.unit_portal()).frame
+    codec.write_portal(data_value, rec.Portal { resolution: 2, frame: frame, rgb: rgb, summed_area_table: sat })
+    codec.write_vec3f(quad, rec.Vec3f { x: 0.0, y: -1.0, z: 1.0 })
+    codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: -1.0, z: 1.0 })
+    codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 })
+    codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 0.0, y: 1.0, z: 1.0 })
+    let s = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.Vec2f { x: 0.5, y: 0.5 }, rec.zero_vec3f(), true, false, false)
+    p6_check(p6_near(s.direction.x, 0.38268343 as f32, 2.0e-6 as f32))
+    p6_check(p6_near(s.pdf, 0.87735407 as f32, 2.0e-6 as f32))
+    // Preserve the supplied incident direction, including its rounding.
+    let w = rec.Vec3f { x: 0.0, y: 0.0, z: 0.9999997615814208984375 }
+    let q = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.zero_vec2f(), w, false, false, false)
+    let pi: f32 = 3.1415927 as f32
+    let jac = (pi * pi) / w.z
+    p6_check(q.pdf == 8.0 as f32 / jac)
 }
 
 fn check_clipped_portal() {

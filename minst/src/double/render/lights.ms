@@ -589,7 +589,7 @@ pub fn light_le_ray(light: usize, ray_o: rec.Vec3f, ray_d: rec.Vec3f, lams: rec.
         let r: rec.F64x4 = light_le(light, ray_d, lams)
         return r
     }
-    let sample: rec.PortalSample = portal_get(light, ray_o, rec.zero_vec2f(), ray_d, false, false, false)
+    let sample: rec.PortalSample = portal_get(light, ray_o, rec.zero_vec2f(), linalg_shims.vec3_normalize(ray_d), false, false, false)
     let l: rec.F64x4 = portal_radiance(light, sample, lams)
     return l
 }

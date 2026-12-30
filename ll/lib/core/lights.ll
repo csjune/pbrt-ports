@@ -2464,7 +2464,8 @@ entry:
   %portal = icmp eq i32 %kind, 8
   br i1 %portal, label %window, label %std_le
 window:
-  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ray_o, %struct.Vec2f zeroinitializer, %struct.Vec3f %ray_d, i1 false, i1 false, i1 false)
+  %portal_dir = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ray_d)
+  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ray_o, %struct.Vec2f zeroinitializer, %struct.Vec3f %portal_dir, i1 false, i1 false, i1 false)
   %l = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %sample, <4 x float> %lams)
   ret <4 x float> %l
 std_le:

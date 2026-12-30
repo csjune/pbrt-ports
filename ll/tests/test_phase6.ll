@@ -1820,7 +1820,9 @@ test_lights:
   %le_pt = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %wi_pt, <4 x float> %lams)
   %avg_le = call float @pbrt_spec_avg(<4 x float> %le_pt)
   ; Ray missing portal quad must return 0 Le, and ray from behind portal (z=8) must return 0 Le
-  %miss_d = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.125)
+  ; PDF_Li and InfiniteLightDensity take a unit direction, not a ray.
+  %miss_ray = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.125)
+  %miss_d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %miss_ray)
   %le_miss = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %miss_d, <4 x float> %lams)
   %avg_lem = call float @pbrt_spec_avg(<4 x float> %le_miss)
   %bk_o = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 8.0)
@@ -1846,6 +1848,7 @@ test_lights:
   call void @p6_check(i1 %kpt6)
 
   call void @check_grazing_portal()
+  call void @check_dim_portal()
   call void @check_clipped_portal()
 
   ; Check the same clipped distribution away from the center of the portal.
@@ -3550,6 +3553,48 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
   %struct.Vec3f { float -1.0, float 1.0, float 1.0 },
   %struct.Vec3f { float 1.0, float 1.0, float 1.0 },
   %struct.Vec3f { float 1.0, float -1.0, float 1.0 } ]
+
+; The left column is 2^26 times brighter than the right one. The visible
+; region [1/2,3/4] x [1/4,3/4] contains only the dim column, with density 8.
+@dim_texels = private constant [4 x <4 x float>] [
+  <4 x float> <float 1.0, float 1.0, float 1.0, float 67108864.0>,
+  <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>,
+  <4 x float> <float 1.0, float 1.0, float 1.0, float 67108864.0>,
+  <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0> ]
+@dim_sat = private constant [9 x double] [
+  double 0.0, double 0.0, double 0.0,
+  double 0.0, double 67108864.0, double 67108865.0,
+  double 0.0, double 134217728.0, double 134217730.0 ]
+@dim_portal = private constant %struct.Portal { i32 2, %struct.Frame {
+    %struct.Vec3f {float 1.0, float 0.0, float 0.0},
+    %struct.Vec3f {float 0.0, float 1.0, float 0.0},
+    %struct.Vec3f {float 0.0, float 0.0, float 1.0} }, ptr @dim_texels, ptr @dim_sat }
+@dim_quad = private constant [4 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float -1.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float -1.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float 1.0, float 1.0 },
+  %struct.Vec3f { float 0.0, float 1.0, float 1.0 } ]
+
+define internal void @check_dim_portal() nounwind {
+entry:
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.Vec3f zeroinitializer, i1 true, i1 false, i1 false)
+  %x = extractvalue %struct.PortalSample %s, 0, 0
+  %pdf = extractvalue %struct.PortalSample %s, 1
+  %x_ok = call i1 @p6_near(float %x, float f0x3EC3EF15, float f0x360637BD)
+  %pdf_ok = call i1 @p6_near(float %pdf, float f0x3F609A47, float f0x360637BD)
+  call void @p6_check(i1 %x_ok)
+  call void @p6_check(i1 %pdf_ok)
+  ; Preserve the supplied incident direction, including its rounding.
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f {float 0.0, float 0.0, float 0.9999997615814208984375}, i1 false, i1 false, i1 false)
+  %eval = extractvalue %struct.PortalSample %q, 1
+  %pi = fadd float f0x40490FDB, 0.0
+  %pi2 = fmul float %pi, %pi
+  %jac = fdiv float %pi2, 0.9999997615814208984375
+  %expected = fdiv float 8.0, %jac
+  %agree = fcmp oeq float %eval, %expected
+  call void @p6_check(i1 %agree)
+  ret void
+}
 
 define internal void @check_clipped_portal() nounwind {
 entry:

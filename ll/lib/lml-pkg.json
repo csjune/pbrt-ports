@@ -30,6 +30,7 @@
     "io/film_exr.ll",
     "core/ray_interaction.ll",
     "core/shapes.ll",
+    "core/intersection.ll",
     "core/spherical_triangle.ll",
     "core/spherical_rectangle.ll",
     "core/shapes_ext.ll",

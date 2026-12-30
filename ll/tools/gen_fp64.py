@@ -4600,6 +4600,38 @@ def patch_parser_ll(text: str) -> str:
     return dedup_declares(s)
 
 
+def patch_test_intersection_ll(text: str) -> str:
+    # Exercise both reciprocal overflow and the scaled projection in binary64.
+    text = must_replace(text, "f0x00080000", "f0x0001000000000000", "test_intersection.ll delta")
+    for exp in ("40", "-40"):
+        text = must_replace(text, "@projected(i32 " + exp + ")",
+                            "@projected(i32 " + exp.replace("40", "280") + ")",
+                            "test_intersection.ll extreme width")
+    return generic_transform(text)
+
+
+def patch_intersection_ll(text: str) -> str:
+    # Precision-dependent geometry range and the binary decomposition.
+    for small, large in (("30800000", "39D0000000000000"),  # 2^-30 -> 2^-98
+                         ("4E800000", "4610000000000000"),  # 2^30 -> 2^98
+                         ("00800000", "0010000000000000")):
+        text = must_replace(text, "f0x" + small, "f0x" + large, "intersection.ll geometry range")
+    start = text.index("define dso_local float @pbrt_geometry_scale(")
+    end = text.index("; Align the two products", start)
+    bits = text[start:end]
+    for small, large in (("to i32", "to i64"), ("and i32", "and i64"),
+                         ("or i32 %fraction", "or i64 %fraction"),
+                         ("bitcast i32", "bitcast i64"),
+                         ("-2139095041", "-9218868437227405313"),
+                         ("2139095040", "9218868437227405312"),
+                         ("1056964608", "4602678819172646912"),
+                         ("%shifted = lshr i32 %exp_bits, 23",
+                          "%wide = lshr i64 %exp_bits, 52\n  %shifted = trunc i64 %wide to i32"),
+                         ("i32 190, i32 126", "i32 1086, i32 1022")):
+        bits = must_replace(bits, small, large, "intersection.ll binary decomposition")
+    return generic_transform(text[:start] + bits + text[end:])
+
+
 def patch_bvh_ll(text: str) -> str:
     s = generic_transform(text)
     s = must_replace(
@@ -5702,6 +5734,7 @@ def main() -> None:
         "lib/core/accel_extra.ll": patch_accel_extra_ll,
         "lib/core/bssrdf.ll": lambda t: patch_bssrdf_ll(t).replace("f0x3FA99999A0000000", "f0x3FA999999999999A"),
         "lib/core/bvh.ll": patch_bvh_ll,
+        "lib/core/intersection.ll": patch_intersection_ll,
         "lib/core/bxdf.ll": patch_bxdf_ll,
         "lib/core/film_camera.ll": patch_film_camera_ll,
         "lib/core/gbuffer.ll": patch_gbuffer_ll,

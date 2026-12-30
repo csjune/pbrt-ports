@@ -296,8 +296,8 @@ fn hlbvh_wide() -> bool {
     }
     if accel_extra.build_hlbvh(prims, 3, nodes, ordered, 0) != 5 { return false }
     return mem.load_u8(nodes + layout.LINEAR_BVH_NODE_AXIS) == 0 &&
-        mem.load_u8(nodes + 2 * layout.LINEAR_BVH_NODE_SIZE + layout.LINEAR_BVH_NODE_AXIS) == 0 &&
-        mem.load_f32(nodes + 3 * layout.LINEAR_BVH_NODE_SIZE) == middle
+    mem.load_u8(nodes + 2 * layout.LINEAR_BVH_NODE_SIZE + layout.LINEAR_BVH_NODE_AXIS) == 0 &&
+    mem.load_f32(nodes + 3 * layout.LINEAR_BVH_NODE_SIZE) == middle
 }
 
 fn partition(workers: i32, policy: i32) -> bool {
@@ -372,8 +372,8 @@ fn fixture_scene(source: usize, face: i32, owner: i32) -> bool {
                 good = check_ray(tree, rec.zero_vec3f(), ray, 4.0 as f32, face)
             } else {
                 good = bvh.bvh_intersect(tree, rec.zero_vec3f(), ray, 100.0, si) != 0 &&
-                    mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL) == owner &&
-                    mem.load_f32(si + layout.SURFACE_INTERACTION_T) == 2.0
+                mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL) == owner &&
+                mem.load_f32(si + layout.SURFACE_INTERACTION_T) == 2.0
             }
         }
         wave = wave + 1

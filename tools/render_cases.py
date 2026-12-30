@@ -531,6 +531,18 @@ AttributeEnd'''
             text = text.replace('WorldBegin', 'WorldBegin\n' + lookup)
             yield Case(f'pattern/{name}/{mode}', text, (59,), WAVE if wave else ())
 
+    # The facet points along -Z while its smooth shading frame is tilted.
+    # DirectionMix should choose the second reflectance and first roughness.
+    smooth = '''Texture "r" "spectrum" "directionmix" "vector3 dir" [0 1 0]
+    "rgb tex1" [0.85 0.05 0.15] "rgb tex2" [0.05 0.8 0.25]
+Texture "alpha" "float" "directionmix" "vector3 dir" [0 0 1]
+    "float tex1" 0.25 "float tex2" 0.75
+Material "coateddiffuse" "texture reflectance" "r" "texture roughness" "alpha"'''
+    mesh = '''Shape "trianglemesh" "point3 P" [-1 -0.7 0   0 1.5 0   1 -0.7 0]
+    "normal N" [0 0.6 -0.8   0 0.6 -0.8   0 0.6 -0.8] "integer indices" [0 1 2]'''
+    text = room(smooth).replace('Shape "sphere" "float radius" 0.8', mesh)
+    yield Case('pattern/direction/smooth', text, (59,))
+
 
 def moving():
     # Exercise animated primitives directly and through a separately transformed instance.

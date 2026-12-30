@@ -30,7 +30,7 @@ class CaseTests(unittest.TestCase):
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
-                'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
+                'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
                 'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})

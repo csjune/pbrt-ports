@@ -153,7 +153,7 @@ SampledSpectrum pbrt_blackbody_sample(Float T, bool normalize, const SampledWave
     return pbrt_blackbody_cached(T, normalize, swl, &cache);
 }
 
-/* Exact PiecewiseLinearSpectrum::FromInterleaved endpoint clamping */
+/* Interpolate scaled knots, clamping queries to the supplied data. */
 static Float eval_scaled_pairs(const Float *pairs, i32 n_floats, Float lambda_nm, Float scale) {
     if (!pairs || n_floats < 2) return PBRT_F(0.0);
     i32 n = n_floats / 2;
@@ -170,6 +170,24 @@ static Float eval_scaled_pairs(const Float *pairs, i32 n_floats, Float lambda_nm
     Float l0 = pairs[2 * lo], l1 = pairs[2 * (lo + 1)];
     Float t = (l1 > l0) ? ((lambda_nm - l0) / (l1 - l0)) : PBRT_F(0.0);
     return cf_lerp(t, pairs[2 * lo + 1] * scale, pairs[2 * (lo + 1) + 1] * scale);
+}
+
+// FromInterleaved pads only the missing ends of the visible range. Even
+// identical endpoint values round at each of the two products in Lerp.
+static Float eval_interleaved(const Float *pairs, i32 nf, Float lambda, Float scale) {
+    if (!pairs || nf < 2) return 0;
+    if (lambda < pairs[0]) {
+        if (pairs[0] <= PBRT_LAMBDA_MIN || lambda < 359) return 0;
+        Float v = pairs[1] * scale;
+        return cf_lerp((lambda - 359) / (pairs[0] - 359), v, v);
+    }
+    Float last = pairs[nf - 2];
+    if (lambda > last) {
+        if (last >= PBRT_LAMBDA_MAX || lambda > 831) return 0;
+        Float v = pairs[nf - 1] * scale;
+        return cf_lerp((lambda - last) / (831 - last), v, v);
+    }
+    return eval_scaled_pairs(pairs, nf, lambda, scale);
 }
 
 Float pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm) {
@@ -195,7 +213,7 @@ static void ensure_named_norm_scales(void) {
                 Float ip = PBRT_F(0.0);
                 for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
                     Float lam = PBRT_LAMBDA_MIN + (Float)k;
-                    Float v = pbrt_eval_pairs_clamped(pairs, nf, lam);
+                    Float v = eval_interleaved(pairs, nf, lam, 1);
                     ip += v * g_spec_CIE_Y[k];
                 }
                 g_named_norm_scales[id] = (ip > PBRT_F(0.0)) ? PBRT_CIE_Y_INTEGRAL / ip : PBRT_F(1.0);
@@ -211,7 +229,7 @@ static void ensure_named_norm_scales(void) {
                 if (tbl) {
                     Float sc = g_named_norm_scales[id];
                     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k)
-                        tbl[k] = eval_scaled_pairs(pairs, nf, PBRT_LAMBDA_MIN + (Float)k, sc);
+                        tbl[k] = eval_interleaved(pairs, nf, PBRT_LAMBDA_MIN + (Float)k, sc);
                     g_named_dense[id] = tbl;
                 }
             }
@@ -240,8 +258,8 @@ PBRT_INLINE Float named_eval_ready(i32 id, Float lambda_nm) {
         if (hint != nullptr) {
             const Float *pairs = g_named_spectra[id].data;
             i32 n = g_named_spectra[id].num_floats / 2;
-            if (lambda_nm <= pairs[0]) return pairs[1] * g_named_norm_scales[id];
-            if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * g_named_norm_scales[id];
+            if (lambda_nm < pairs[0] || lambda_nm > pairs[2 * (n - 1)])
+                return eval_interleaved(pairs, 2 * n, lambda_nm, g_named_norm_scales[id]);
             i32 lo = (i32)hint[(i32)(lambda_nm - PBRT_LAMBDA_MIN)];
             while (lo + 1 < n - 1 && pairs[2 * (lo + 1)] <= lambda_nm) ++lo;
             Float l0 = pairs[2 * lo], l1 = pairs[2 * (lo + 1)];
@@ -250,7 +268,7 @@ PBRT_INLINE Float named_eval_ready(i32 id, Float lambda_nm) {
             return cf_lerp(t, pairs[2 * lo + 1] * sc, pairs[2 * (lo + 1) + 1] * sc);
         }
     }
-    return eval_scaled_pairs(g_named_spectra[id].data, g_named_spectra[id].num_floats,
+    return eval_interleaved(g_named_spectra[id].data, g_named_spectra[id].num_floats,
                              lambda_nm, id < 128 ? g_named_norm_scales[id] : PBRT_F(1.0));
 }
 
@@ -693,17 +711,6 @@ static const Float g_swatches[24][36] = {
       PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.032),PBRT_F(0.033) }
 };
 
-// FromInterleaved pads the visible range with copies at 359 and 831 nm.
-// Interpolating equal endpoints still incurs the two rounded products.
-static Float sensor_response(const Float *pairs, i32 nf, Float lambda) {
-    if (lambda < pairs[0])
-        return cf_lerp((lambda - 359) / (pairs[0] - 359), pairs[1], pairs[1]);
-    if (lambda > pairs[nf - 2])
-        return cf_lerp((lambda - pairs[nf - 2]) / (831 - pairs[nf - 2]),
-                       pairs[nf - 1], pairs[nf - 1]);
-    return pbrt_eval_pairs_clamped(pairs, nf, lambda);
-}
-
 static Float eval_swatch(i32 swatch, i32 k) {
     const Float *row = g_swatches[swatch];
     if (k < 20) return cf_lerp((Float)(k + 1) / 21, row[0], row[0]);
@@ -764,9 +771,9 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
 
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         Float lam = PBRT_LAMBDA_MIN + (Float)k;
-        s->r_lut[k] = sensor_response(rp, nfr, lam);
-        s->g_lut[k] = sensor_response(gp, nfg, lam);
-        s->b_lut[k] = sensor_response(bp, nfb, lam);
+        s->r_lut[k] = eval_interleaved(rp, nfr, lam, 1);
+        s->g_lut[k] = eval_interleaved(gp, nfg, lam, 1);
+        s->b_lut[k] = eval_interleaved(bp, nfb, lam, 1);
     }
 
     Float temp = (wb_temp > PBRT_F(0.0)) ? wb_temp : PBRT_F(6500.0);

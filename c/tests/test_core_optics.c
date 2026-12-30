@@ -958,6 +958,31 @@ static void test_dielectric_critical_angle(void) {
 #endif
 }
 
+static void test_named_spectrum_padding(void) {
+    // v4 glass-F11 starts at 370 nm. The last two wavelengths are from Kroken.
+    i32 id = pbrt_find_named_spectrum_id("glass-F11");
+    SampledWavelengths probe = {.lambda = {PBRT_F(360.0625), PBRT_F(362.875),
+                                         PBRT_F(362.7199222754738), PBRT_F(360.5873754567746)}};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float ref[] = {0x1.deb9bc99378f6p+0, 0x1.deb9bc99378f6p+0,
+                         0x1.deb9bc99378f6p+0, 0x1.deb9bc99378f6p+0};
+    const Float f2 = 0x1.42f368cf24f3ap-6;
+#else
+    const Float ref[] = {0x1.deb9bep+0f, 0x1.deb9bap+0f, 0x1.deb9bcp+0f, 0x1.deb9bcp+0f};
+    const Float f2 = 0x1.42f37cp-6f;
+#endif
+    SampledSpectrum sampled = pbrt_named_spectrum_sample(id, &probe);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(pbrt_named_spectrum_eval(id, probe.lambda[i]) == ref[i]);
+        EXPECT_TRUE(sampled[i] == ref[i]);
+    }
+    EXPECT_TRUE(pbrt_named_spectrum_eval(id, 358) == 0);
+    // The far endpoint of this normalized illuminant is 780 nm.
+    id = pbrt_find_named_spectrum_id("stdillum-F2");
+    EXPECT_TRUE(pbrt_named_spectrum_eval(id, PBRT_F(782.6875)) == f2);
+    EXPECT_TRUE(pbrt_named_spectrum_eval(id, 832) == 0);
+}
+
 static void test_dielectric_bk7_and_regularize(void) {
     i32 bk7_id = pbrt_find_named_spectrum_id("glass-BK7");
     EXPECT_TRUE(bk7_id >= 0);
@@ -2075,6 +2100,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(frame_dielectric_conductor_parity);
     TEST_RUN(glass_transmission_probability);
     TEST_RUN(dielectric_critical_angle);
+    TEST_RUN(named_spectrum_padding);
     TEST_RUN(dielectric_bk7_and_regularize);
     TEST_RUN(coated_conductor_walk);
     TEST_RUN(conductor_rounding);

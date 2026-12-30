@@ -284,6 +284,24 @@ fn evalScaledPairs(pairs: []const Float, lambda_nm: Float, scale: Float) Float {
     return types.flerp(t, pairs[2 * lo + 1] * scale, pairs[2 * (lo + 1) + 1] * scale);
 }
 
+// FromInterleaved pads only the missing ends of the visible range. Even
+// identical endpoint values round at each of the two products in Lerp.
+fn evalInterleaved(pairs: []const Float, lambda_nm: Float, scale: Float) Float {
+    if (pairs.len < 2) return 0;
+    if (lambda_nm < pairs[0]) {
+        if (pairs[0] <= lambda_min or lambda_nm < 359) return 0;
+        const v = pairs[1] * scale;
+        return types.flerp((lambda_nm - 359) / (pairs[0] - 359), v, v);
+    }
+    const last = pairs[pairs.len - 2];
+    if (lambda_nm > last) {
+        if (last >= lambda_max or lambda_nm > 831) return 0;
+        const v = pairs[pairs.len - 1] * scale;
+        return types.flerp((lambda_nm - last) / (831 - last), v, v);
+    }
+    return evalScaledPairs(pairs, lambda_nm, scale);
+}
+
 var g_named_lock: thread.SpinLock = .{};
 var g_named_ready: std.atomic.Value(u32) = .init(0);
 var g_named_norm_scales: [128]Float = @splat(1.0);
@@ -305,7 +323,7 @@ fn ensureNamedNormScales() void {
             var ip: Float = 0.0;
             for (0..n_cie_samples) |k| {
                 const lam = lambda_min + @as(Float, @floatFromInt(k));
-                ip += evalPairsClamped(entry.data, lam) * spec_data.spec_CIE_Y[k];
+                ip += evalInterleaved(entry.data, lam, 1) * spec_data.spec_CIE_Y[k];
             }
             g_named_norm_scales[id] = if (ip > 0.0) cie_y_integral / ip else 1.0;
         } else {
@@ -318,7 +336,7 @@ fn ensureNamedNormScales() void {
         if (entry.normalize) {
             const sc = g_named_norm_scales[id];
             for (0..n_cie_samples) |k| {
-                g_named_dense_buf[id][k] = evalScaledPairs(entry.data, lambda_min + @as(Float, @floatFromInt(k)), sc);
+                g_named_dense_buf[id][k] = evalInterleaved(entry.data, lambda_min + @as(Float, @floatFromInt(k)), sc);
             }
             g_named_has_dense[id] = true;
         }
@@ -340,8 +358,8 @@ inline fn namedEvalReady(id: usize, lambda_nm: Float) Float {
         if (g_named_has_hint[id]) {
             const pairs = spec_data.named_spectra[id].data;
             const n = pairs.len / 2;
-            if (lambda_nm <= pairs[0]) return pairs[1] * g_named_norm_scales[id];
-            if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * g_named_norm_scales[id];
+            if (lambda_nm < pairs[0] or lambda_nm > pairs[2 * (n - 1)])
+                return evalInterleaved(pairs, lambda_nm, g_named_norm_scales[id]);
             var lo: usize = g_named_hint_buf[id][@intFromFloat(lambda_nm - lambda_min)];
             while (lo + 1 < n - 1 and pairs[2 * (lo + 1)] <= lambda_nm) lo += 1;
             const l0 = pairs[2 * lo];
@@ -351,7 +369,7 @@ inline fn namedEvalReady(id: usize, lambda_nm: Float) Float {
             return types.flerp(t, pairs[2 * lo + 1] * sc, pairs[2 * (lo + 1) + 1] * sc);
         }
     }
-    return evalScaledPairs(spec_data.named_spectra[id].data, lambda_nm, if (id < 128) g_named_norm_scales[id] else 1.0);
+    return evalInterleaved(spec_data.named_spectra[id].data, lambda_nm, if (id < 128) g_named_norm_scales[id] else 1.0);
 }
 
 pub fn namedSpectrumEval(id: i32, lambda_nm: Float) Float {
@@ -798,17 +816,6 @@ const swatches = [24][36]Float{
     .{ 0.031, 0.032, 0.032, 0.033, 0.033, 0.033, 0.033, 0.033, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.033 },
 };
 
-// FromInterleaved extends the end values to 359 and 831 nm. Even
-// equal endpoints are interpolated, with a rounding at each product.
-fn sensorResponse(pairs: []const Float, lambda_nm: Float) Float {
-    if (lambda_nm < pairs[0])
-        return types.flerp((lambda_nm - 359) / (pairs[0] - 359), pairs[1], pairs[1]);
-    const last = pairs[pairs.len - 2];
-    if (lambda_nm > last)
-        return types.flerp((lambda_nm - last) / (831 - last), pairs[pairs.len - 1], pairs[pairs.len - 1]);
-    return evalPairsClamped(pairs, lambda_nm);
-}
-
 fn evalSwatch(sw: usize, k: usize) Float {
     const row = &swatches[sw];
     if (k < 20) return types.flerp(@as(Float, @floatFromInt(k + 1)) / 21, row[0], row[0]);
@@ -857,9 +864,9 @@ pub const PixelSensor = struct {
         const be = spec_data.findNamedSpectrum(desc.b) orelse return null;
         for (0..n_cie_samples) |k| {
             const lam = lambda_min + @as(Float, @floatFromInt(k));
-            s.r_lut[k] = sensorResponse(re.data, lam);
-            s.g_lut[k] = sensorResponse(ge.data, lam);
-            s.b_lut[k] = sensorResponse(be.data, lam);
+            s.r_lut[k] = evalInterleaved(re.data, lam, 1);
+            s.g_lut[k] = evalInterleaved(ge.data, lam, 1);
+            s.b_lut[k] = evalInterleaved(be.data, lam, 1);
         }
 
         const temp = if (wb_temp > 0.0) wb_temp else 6500.0;
@@ -979,6 +986,30 @@ test "CPU sRGB floor interpolation and sigmoid before roulette" {
     const samples = poly.sample(&swl);
     inline for (0..4) |i| try std.testing.expectEqual(poly.eval(swl.lambda[i]), samples[i]);
     if (Float == f32) try std.testing.expectEqual(@as(Float, 0.69918745756), samples[0]);
+}
+
+test "named spectrum padding interpolates scaled equal endpoints" {
+    // v4 glass-F11 starts at 370 nm. The last two wavelengths are from Kroken.
+    const id = spec_data.findNamedSpectrumId("glass-F11").?;
+    const probe = SampledWavelengths{
+        .lambda = .{ 360.0625, 362.875, 362.7199222754738, 360.5873754567746 },
+        .pdf = specSplat(1),
+    };
+    const ref: [4]Float = if (Float == f32)
+        .{ 0x1.deb9bep+0, 0x1.deb9bap+0, 0x1.deb9bcp+0, 0x1.deb9bcp+0 }
+    else
+        @splat(0x1.deb9bc99378f6p+0);
+    const sampled = namedSpectrumSample(id, &probe);
+    inline for (0..4) |i| {
+        try std.testing.expectEqual(ref[i], namedSpectrumEval(id, probe.lambda[i]));
+        try std.testing.expectEqual(ref[i], sampled[i]);
+    }
+    try std.testing.expectEqual(@as(Float, 0), namedSpectrumEval(id, 358));
+    // The far endpoint of this normalized illuminant is 780 nm.
+    const f2 = spec_data.findNamedSpectrumId("stdillum-F2").?;
+    const expected: Float = if (Float == f32) 0x1.42f37cp-6 else 0x1.42f368cf24f3ap-6;
+    try std.testing.expectEqual(expected, namedSpectrumEval(f2, 782.6875));
+    try std.testing.expectEqual(@as(Float, 0), namedSpectrumEval(f2, 832));
 }
 
 test "dispersive BK7 uses original knots at fractional wavelengths" {

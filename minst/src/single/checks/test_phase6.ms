@@ -639,6 +639,66 @@ fn t_p6_patterns() {
     p6_end()
 }
 
+// The same UV drives direct BSDF calls, prepared samples and the delta
+// classification used by direct-light sampling.
+fn t_p6_rough_glass() {
+    p6_begin(mem.literal("phase6/rough_glass"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    let pdf = mem.stack(4, 4)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/rough-glass.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let nt = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    let parsed = status != 0 && nm == 4 && nt == 1
+    p6_check(parsed)
+    if parsed {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        let p = rec.zero_vec3f()
+        let uv = rec.Vec2f { x: 1.0, y: 0.0 }
+        let d = rec.zero_texture_diffs()
+        let wl = rec.F32x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+        var i: usize = 1
+        while i < 4 {
+            bxdf.material_bake(mats + i * layout.PBRT_MATERIAL_SIZE, texs, nt)
+            i = i + 1
+        }
+        p6_check(bxdf.mat_is_pure_delta_at(mats, nm, 1, 0, texs, p, 0, z, rec.zero_vec2f(), d, wl) == 1)
+        p6_check(bxdf.mat_is_pure_delta_at(mats, nm, 1, 0, texs, p, 0, z, uv, d, wl) == 0)
+        p6_check(bxdf.mat_is_pure_delta_at(mats, nm, 3, 0, texs, p, 0, z, uv, d, wl) == 1)
+        let valid = bxdf.bsdf_prepare(mats, 1, texs, p, 0, z, x, uv, d, z, wl, 0, prep)
+        p6_check(valid != 0)
+        let slopes = prep + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0
+        if valid != 0 {
+            let tr = codec.read_trowbridge_reitz(slopes)
+            p6_check(tr.alpha_x == 0.5 as f32 && tr.alpha_y == 0.5 as f32)
+            let f = bxdf.bsdf_f_and_pdf_diff_reg(mats, 1, texs, p, 0, z, x, uv, d, z, z, wl, 0, 0, pdf)
+            let direct = mem.load_f32(pdf)
+            let pre = bxdf.bsdf_prepared_f_and_pdf(prep, z, z, wl, 0, pdf)
+            p6_check(f.x > 0.0 as f32 && f.x == pre.x)
+            p6_check(direct > 0.0 as f32 && direct == mem.load_f32(pdf))
+            let other = bxdf.bsdf_pdf_diff_reg(mats, 1, texs, p, 0, z, x, uv, d, z, z, wl, 0)
+            p6_check(other == direct)
+            let sample = rec.Vec2f { x: 0.25, y: 0.5 }
+            let a = bxdf.bsdf_sample_diff_reg(mats, 1, texs, p, 0, z, x, uv, d, z, 0.5 as f32, sample, wl, 0, 0)
+            let b = bxdf.bsdf_prepared_sample(prep, z, x, 0.5 as f32, sample, wl, 0)
+            p6_check(a.pdf > 0.0 as f32 && a.pdf == b.pdf && a.flags == b.flags)
+        }
+        let anisotropic = bxdf.bsdf_prepare(mats, 2, texs, p, 0, z, x, uv, d, z, wl, 0, prep)
+        p6_check(anisotropic != 0)
+        if anisotropic != 0 {
+            let tr = codec.read_trowbridge_reitz(slopes)
+            p6_check(tr.alpha_x == 0.25 as f32 && tr.alpha_y == 0.375 as f32)
+            p6_check(mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0) > 1.5 as f32)
+        }
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_tex() {
     let texs: usize = mem.stack(768, 8)
     let pdata: usize = mem.stack(1760, 16)
@@ -1909,6 +1969,7 @@ pub fn test_phase6_all() {
     t_p6_image_scale()
     t_p6_tex()
     t_p6_patterns()
+    t_p6_rough_glass()
     t_p6_cam_lights()
     t_p6_nvdb_med()
     t_p6_disp_fmt()

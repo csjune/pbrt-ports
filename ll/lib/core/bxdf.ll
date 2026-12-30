@@ -470,7 +470,11 @@ bk_diel:
   %ee0 = insertelement <4 x float> zeroinitializer, float %eax, i32 0
   %ee1 = insertelement <4 x float> %ee0, float %eay, i32 1
   store <4 x float> %ee1, ptr %bep, align 4
-  %bf_e = or i32 %disp_bits, 8
+  %e_flags_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %e_flags = load i32, ptr %e_flags_p, align 4
+  %e_static = icmp eq i32 %e_flags, 0
+  %e_tr_bit = select i1 %e_static, i32 8, i32 0
+  %bf_e = or i32 %disp_bits, %e_tr_bit
   store i32 %bf_e, ptr %bfp, align 4
   ret void
 
@@ -3849,7 +3853,11 @@ chk_diel:
   %e1_raw = fcmp oeq float %eta_e, 1.0
   %e1 = and i1 %e1_raw, %no_sp_e
   %reg_e = icmp ne i32 %reg, 0
-  br i1 %reg_e, label %chk_diel_reg, label %chk_diel_raw
+  %eflags_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %eflags = load i32, ptr %eflags_p, align 4
+  %dynamic_e = icmp ne i32 %eflags, 0
+  %varying_e = or i1 %dynamic_e, %reg_e
+  br i1 %varying_e, label %chk_diel_reg, label %chk_diel_raw
 chk_diel_reg:
   %re_r = zext i1 %e1 to i32
   ret i32 %re_r
@@ -3889,8 +3897,8 @@ check:
   %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i
   %kind = load i32, ptr %mp, align 4
   switch i32 %kind, label %no [
-    i32 1, label %metal
-    i32 2, label %other
+    i32 1, label %surface
+    i32 2, label %glass
     i32 8, label %thin
     i32 9, label %other
   ]
@@ -3901,10 +3909,20 @@ thin:
 other:
   %fallback = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg)
   ret i32 %fallback
-metal:
+glass:
+  %fp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %flags = load i32, ptr %fp, align 4
+  %static = icmp eq i32 %flags, 0
+  br i1 %static, label %other, label %varying
+varying:
+  ; Eta one is delta even on a rough dielectric.
+  %delta = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg)
+  %matched = icmp ne i32 %delta, 0
+  br i1 %matched, label %thin, label %surface
+surface:
   %bp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %bf = load i32, ptr %bp, align 4
-  %raw = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %raw = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %raw, i32 %reg)
   %smooth = call i1 @tr_is_smooth(%struct.TrowbridgeReitz %tr)
   %d = zext i1 %smooth to i32
@@ -4179,9 +4197,9 @@ dyn:
   ret %struct.TrowbridgeReitz %r
 }
 
-; Layer 0 is the bare conductor or the coating. Layer 1 is the metal
+; Layer 0 is a bare surface or the coating. Layer 1 is the metal
 ; under a coating. All slopes use the same footprint as the rest of the BSDF.
-define internal %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr captures(none) %mp, i32 %bflags, i32 %layer, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind alwaysinline {
+define internal %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr captures(none) %mp, i32 %bflags, i32 %layer, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind alwaysinline {
 entry:
   %hb = and i32 %bflags, 8
   %is_b = icmp ne i32 %hb, 0
@@ -4210,9 +4228,10 @@ dyn:
   %use_axes = icmp ne i32 %has_axes, 0
   br i1 %use_axes, label %axes, label %iso
 iso:
-  ; Unbaked, manually constructed conductors store U and V in fields 7/8.
+  ; Bare conductors and dielectrics store scalar U and V in fields 7/8.
   %kind = load i32, ptr %mp, align 4
-  %bare = icmp eq i32 %kind, 1
+  %surface_id = sub i32 %kind, 1
+  %bare = icmp ult i32 %surface_id, 2
   br i1 %bare, label %plain, label %coated
 plain:
   %aniso = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %bflags)
@@ -4554,7 +4573,7 @@ m_diff_ret:
 m_cond:
   %c_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %c_bf = load i32, ptr %c_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %c_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %c_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %c_b1 = and i32 %c_bf, 1
   %c_is_b = icmp ne i32 %c_b1, 0
@@ -4598,7 +4617,7 @@ m_diel:
   %e_bf = load i32, ptr %e_bfp, align 4
   %e_lam0 = extractelement <4 x float> %lams, i32 0
   %e_eta = call float @mat_load_eta_lam(ptr %mp, float %e_lam0)
-  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %e_bf)
+  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %e_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_e = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_e0, i32 %reg)
   br i1 %want_pdf, label %m_diel_fp, label %m_diel_f
 m_diel_fp:
@@ -4716,8 +4735,8 @@ m_ccond:
   %cc_g = extractvalue %struct.Vec2f %cc_options, 1
   %cc_lam0 = extractelement <4 x float> %lams, i32 0
   %cc_eta = call float @mat_load_eta_lam(ptr %mp, float %cc_lam0)
-  %tr_cc_t0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %cc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_cc_b0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %cc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cc_t0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %cc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cc_b0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %cc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cc_t = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cc_t0, i32 %reg)
   %tr_cc_b = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cc_b0, i32 %reg)
   %cc_b1 = and i32 %cc_bf, 1
@@ -4948,7 +4967,7 @@ p_diff:
 p_cond:
   %pc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %pc_bf = load i32, ptr %pc_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %pc = call float @conductor_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_c)
   ret float %pc
@@ -4958,7 +4977,7 @@ p_diel:
   %pe_bf = load i32, ptr %pe_bfp, align 4
   %pe_lam0 = extractelement <4 x float> %lams, i32 0
   %pe_eta = call float @mat_load_eta_lam(ptr %mp, float %pe_lam0)
-  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %pe_bf)
+  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pe_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_e = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_e0, i32 %reg)
   %pe = call float @dielectric_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_e, float %pe_eta)
   ret float %pe
@@ -5044,8 +5063,8 @@ p_ccond:
   %pcc_bf = load i32, ptr %pcc_bfp, align 4
   %pcc_lam0 = extractelement <4 x float> %lams, i32 0
   %pcc_eta = call float @mat_load_eta_lam(ptr %mp, float %pcc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pcc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pcc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pcc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %pcc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %pcc = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cct, float %pcc_eta, i32 1, %struct.TrowbridgeReitz %tr_ccb, ptr %mp)
@@ -5260,7 +5279,7 @@ s_diff:
 s_cond:
   %sc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %sc_bf = load i32, ptr %sc_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %sc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %sc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %sc_b1 = and i32 %sc_bf, 1
   %sc_is_b = icmp ne i32 %sc_b1, 0
@@ -5299,7 +5318,7 @@ s_diel:
   %se_bf = load i32, ptr %se_bfp, align 4
   %se_lam0 = extractelement <4 x float> %lams, i32 0
   %se_eta = call float @mat_load_eta_lam(ptr %mp, float %se_lam0)
-  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %se_bf)
+  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %se_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_e = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_e0, i32 %reg)
   %se_s = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_e, float %se_eta, i32 %mode, i32 3)
   br label %to_world
@@ -5449,8 +5468,8 @@ s_ccond:
   %scc_g = extractvalue %struct.Vec2f %scc_options, 1
   %scc_lam0 = extractelement <4 x float> %lams, i32 0
   %scc_eta = call float @mat_load_eta_lam(ptr %mp, float %scc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %scc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %scc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %scc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %scc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %scc_b1 = and i32 %scc_bf, 1
@@ -5952,7 +5971,7 @@ build_frame:
   ]
 
 p_cond:
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %c_b1 = and i32 %bf, 1
   %c_is_b = icmp ne i32 %c_b1, 0
@@ -5994,7 +6013,7 @@ p_cond_st:
 p_diel:
   %e_lam0 = extractelement <4 x float> %lams, i32 0
   %e_eta = call float @mat_load_eta_lam(ptr %mp, float %e_lam0)
-  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %bf)
+  %tr_e0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_e = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_e0, i32 %reg)
   %e_f0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 2
   %e_tr_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 6
@@ -6038,8 +6057,8 @@ p_ccond:
   store float %cc_g, ptr %cc_g_p, align 4
   %cc_lam0 = extractelement <4 x float> %lams, i32 0
   %cc_eta = call float @mat_load_eta_lam(ptr %mp, float %cc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %cc_b1 = and i32 %bf, 1

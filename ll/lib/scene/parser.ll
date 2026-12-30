@@ -3717,6 +3717,23 @@ entry:
   ret i1 %use_axes
 }
 
+; Bare conductors and dielectrics use the same two roughness axes. Keep
+; the IDs alongside the scalar defaults so that a UV hit can resolve them.
+define internal void @parse_surface_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr captures(none) %mat) nounwind {
+entry:
+  %f7 = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 7
+  %f8 = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 8
+  %c_axes = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0
+  %c_flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 25
+  %c_diff = call i1 @parse_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr @k_roughness, ptr @k_uroughness, ptr @k_vroughness, float 0.0, ptr %f7, ptr %c_axes, i1 false)
+  %c_rv_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0, i32 2
+  %c_rv = load float, ptr %c_rv_p, align 4
+  store float %c_rv, ptr %f8, align 4
+  %c_axes_flag = zext i1 %c_diff to i32
+  store i32 %c_axes_flag, ptr %c_flags, align 4
+  ret void
+}
+
 define internal i32 @build_material(ptr %ctx, ptr %type_str, ptr %pl) nounwind {
 entry:
   %mat = alloca %struct.PbrtMaterial, align 8
@@ -3905,14 +3922,7 @@ m_cond_st:
   %ck = phi %struct.Vec3f [ %ck_ref, %m_cond_ref ], [ %ck_ek, %m_cond_ek ]
   store %struct.Vec3f %ce, ptr %f4, align 4
   store %struct.Vec3f %ck, ptr %f5, align 4
-  %c_axes = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0
-  %c_flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 25
-  %c_diff = call i1 @parse_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr @k_roughness, ptr @k_uroughness, ptr @k_vroughness, float 0.0, ptr %f7, ptr %c_axes, i1 false)
-  %c_rv_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0, i32 2
-  %c_rv = load float, ptr %c_rv_p, align 4
-  store float %c_rv, ptr %f8, align 4
-  %c_axes_flag = zext i1 %c_diff to i32
-  store i32 %c_axes_flag, ptr %c_flags, align 4
+  call void @parse_surface_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr %mat)
   br label %finish
 
 chk_diel:
@@ -3923,11 +3933,7 @@ chk_diel:
 m_diel:
   store i32 2, ptr %f0, align 4
   %eta_e = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 1.5)
-  %re0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_roughness, float 0.0)
-  %reu = call float @pbrt_pl_get_float(ptr %pl, ptr @k_uroughness, float %re0)
-  %rev = call float @pbrt_pl_get_float(ptr %pl, ptr @k_vroughness, float %re0)
-  store float %reu, ptr %f7, align 4
-  store float %rev, ptr %f8, align 4
+  call void @parse_surface_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr %mat)
   store float %eta_e, ptr %f9, align 4
   call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat, i32 1)
   br label %finish

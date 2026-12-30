@@ -2084,6 +2084,17 @@ fn parse_roughness(pl: usize, table: usize, count: i32, iso: usize, u: usize, v:
     return textured || (layered && !(ru == rv))
 }
 
+// Layer 0 holds the IDs and fallback values of the two bare-surface
+// roughness axes. A nonzero flag defers evaluation until a hit is known.
+fn parse_surface_roughness(pl: usize, nt_arr: usize, nt_cnt: i32, mat: usize) {
+    let f7 = mat + layout.PBRT_MATERIAL_ROUGHNESS_U
+    let f8 = mat + layout.PBRT_MATERIAL_ROUGHNESS_V
+    let c_diff: bool = parse_roughness(pl, nt_arr, nt_cnt, mem.literal("roughness"), mem.literal("uroughness"), mem.literal("vroughness"), 0.0 as f32, f7, mat + layout.PBRT_MATERIAL_LAYER_PARAMS, false)
+    let c_rv: f32 = mem.load_f32(mat + layout.PBRT_MATERIAL_LAYER_PARAMS + 8)
+    mem.store_f32(f8, c_rv)
+    mem.store_i32(mat + layout.PBRT_MATERIAL_LAYER_FLAGS, c_diff as i32)
+}
+
 fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
     let mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
     let nm_tex: usize = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
@@ -2232,20 +2243,13 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
             }
             codec.write_vec3f(f4, ce)
             codec.write_vec3f(f5, ck)
-            let c_diff: bool = parse_roughness(pl, nt_arr, nt_cnt, mem.literal("roughness"), mem.literal("uroughness"), mem.literal("vroughness"), 0.0 as f32, f7, mat + layout.PBRT_MATERIAL_LAYER_PARAMS, false)
-            let c_rv: f32 = mem.load_f32(mat + layout.PBRT_MATERIAL_LAYER_PARAMS + 8)
-            mem.store_f32(f8, c_rv)
-            mem.store_i32(mat + layout.PBRT_MATERIAL_LAYER_FLAGS, c_diff as i32)
+            parse_surface_roughness(pl, nt_arr, nt_cnt, mat)
         } else {
             let is_e: i32 = ffi.lml_str_eq(type_str, mem.literal("dielectric"))
             if is_e != 0 {
                 mem.store_i32(f0, 2)
                 let eta_e: f32 = lexer.pl_get_float(pl, mem.literal("eta"), 1.5 as f32)
-                let re0: f32 = lexer.pl_get_float(pl, mem.literal("roughness"), 0.0 as f32)
-                let reu: f32 = lexer.pl_get_float(pl, mem.literal("uroughness"), re0)
-                let rev: f32 = lexer.pl_get_float(pl, mem.literal("vroughness"), re0)
-                mem.store_f32(f7, reu)
-                mem.store_f32(f8, rev)
+                parse_surface_roughness(pl, nt_arr, nt_cnt, mat)
                 mem.store_f32(f9, eta_e)
                 parser_pack_spectral_eta(pl, mem.literal("eta"), mat, 1)
             } else {

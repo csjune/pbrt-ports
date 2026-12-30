@@ -151,7 +151,9 @@ pub fn material_bake(mp: usize, textures: usize, n_tex: i32) {
             let ee0: rec.F64x4 = vec.with_f64x4_0(rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, tr_e.alpha_x)
             let ee1: rec.F64x4 = vec.with_f64x4_1(ee0, tr_e.alpha_y)
             codec.write_f64x4(bep, ee1)
-            mem.store_i32(bfp, disp_bits | 8)
+            let flags = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
+            let baked = if flags == 0 { 8 } else { 0 }
+            mem.store_i32(bfp, disp_bits | baked)
             return
         }
         3 => {
@@ -1209,7 +1211,8 @@ fn mat_is_pure_delta_rec(mats: usize, n_mats: i32, mat_id: i32, reg: i32, depth:
             let rm_e: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS)
             let no_sp_e: bool = (rm_e & 65280) == 0
             let e1: bool = (eta_e == 1.0) && no_sp_e
-            if reg != 0 {
+            let axes = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
+            if reg != 0 || axes != 0 {
                 return e1 as i32
             }
             let ru_e: f64 = mem.load_f64(mp + layout.PBRT_MATERIAL_ROUGHNESS_U)
@@ -1248,9 +1251,9 @@ pub fn coating_class(mp: usize, kind: i32, reg: i32, textures: usize, p: rec.Vec
         if spectrum.spec_is_black(base) == 0 { return 2 }
         top = mat_load_tr0_cdiff(mp, flags, textures, p, face_idx, uv, footprint, ns)
     } else {
-        let bottom = mat_load_conductor_layer(mp, flags, 1, textures, p, face_idx, uv, footprint, ns)
+        let bottom = mat_load_roughness_layer(mp, flags, 1, textures, p, face_idx, uv, footprint, ns)
         if !materials.tr_is_smooth(maybe_reg_tr(bottom, reg)) { return 1 }
-        top = mat_load_conductor_layer(mp, flags, 0, textures, p, face_idx, uv, footprint, ns)
+        top = mat_load_roughness_layer(mp, flags, 0, textures, p, face_idx, uv, footprint, ns)
     }
     let eta = mat_load_eta_lam(mp, lams.x)
     return if eta == 1.0 as f64 || materials.tr_is_smooth(maybe_reg_tr(top, reg)) { 0 } else { 1 }
@@ -1273,14 +1276,21 @@ pub fn mat_is_pure_delta_at(mats: usize, n_mats: i32, mat_id: i32, reg: i32, tex
     match kind {
         1 => {
             let bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-            let raw: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+            let raw: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
             let tr: rec.TrowbridgeReitz = maybe_reg_tr(raw, reg)
             let smooth: bool = materials.tr_is_smooth(tr)
             return smooth as i32
         }
         2 => {
-            fallback = mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
-            return fallback
+            let axes = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
+            let matched = mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
+            if axes == 0 || matched != 0 {
+                return matched
+            }
+            let bf = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
+            let raw = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+            let tr = maybe_reg_tr(raw, reg)
+            return materials.tr_is_smooth(tr) as i32
         }
         9 => {
             fallback = mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
@@ -1487,9 +1497,9 @@ fn mat_load_tr0_aniso(mp: usize, bflags: i32) -> rec.TrowbridgeReitz {
     return r
 }
 
-// Layer 0 is the bare conductor or the coating. Layer 1 is the metal
+// Layer 0 is a bare surface or the coating. Layer 1 is the metal
 // under a coating. All slopes use the same footprint as the rest of the BSDF.
-fn mat_load_conductor_layer(mp: usize, bflags: i32, layer: i32, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f) -> rec.TrowbridgeReitz {
+fn mat_load_roughness_layer(mp: usize, bflags: i32, layer: i32, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f) -> rec.TrowbridgeReitz {
     let is_b: bool = (bflags & 8) != 0
     let bottom: bool = layer == 1
     if is_b {
@@ -1510,7 +1520,7 @@ fn mat_load_conductor_layer(mp: usize, bflags: i32, layer: i32, textures: usize,
         return slopes
     }
     let kind: i32 = mem.load_i32(mp)
-    if kind == 1 {
+    if kind == 1 || kind == 2 {
         let aniso: rec.TrowbridgeReitz = mat_load_tr0_aniso(mp, bflags)
         return aniso
     }
@@ -1707,7 +1717,7 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                 match kind {
                     1 => {
                         let c_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                        let tr_c0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, c_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                        let tr_c0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, c_bf, 0, textures, p, face_idx, uv, footprint, ns)
                         let tr_c: rec.TrowbridgeReitz = maybe_reg_tr(tr_c0, reg)
                         var eta_c: rec.F64x4 = rec.zero_f64x4()
                         var k_c: rec.F64x4 = rec.zero_f64x4()
@@ -1743,7 +1753,7 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                     2 => {
                         let e_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                         let e_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                        let tr_e0: rec.TrowbridgeReitz = mat_load_tr0_aniso(mp, e_bf)
+                        let tr_e0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, e_bf, 0, textures, p, face_idx, uv, footprint, ns)
                         let tr_e: rec.TrowbridgeReitz = maybe_reg_tr(tr_e0, reg)
                         if want_pdf {
                             let fe_fp: rec.F64x4 = materials.dielectric_f_and_pdf_mode(wo, wi, tr_e, e_eta, mode, 3, out_pdf)
@@ -1771,8 +1781,8 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                         let cc_th: f64 = cc_options.x
                         let cc_g: f64 = cc_options.y
                         let cc_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                        let tr_cc_t0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, cc_bf, 0, textures, p, face_idx, uv, footprint, ns)
-                        let tr_cc_b0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, cc_bf, 1, textures, p, face_idx, uv, footprint, ns)
+                        let tr_cc_t0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, cc_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                        let tr_cc_b0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, cc_bf, 1, textures, p, face_idx, uv, footprint, ns)
                         let tr_cc_t: rec.TrowbridgeReitz = maybe_reg_tr(tr_cc_t0, reg)
                         let tr_cc_b: rec.TrowbridgeReitz = maybe_reg_tr(tr_cc_b0, reg)
                         var eta_cc: rec.F64x4 = rec.zero_f64x4()
@@ -1992,7 +2002,7 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
             match kind {
                 1 => {
                     let pc_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let tr_c0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, pc_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    let tr_c0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pc_bf, 0, textures, p, face_idx, uv, footprint, ns)
                     let tr_c: rec.TrowbridgeReitz = maybe_reg_tr(tr_c0, reg)
                     let pc: f64 = materials.conductor_pdf(wo, wi, tr_c)
                     return pc
@@ -2000,7 +2010,7 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
                 2 => {
                     let pe_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let pe_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_e0: rec.TrowbridgeReitz = mat_load_tr0_aniso(mp, pe_bf)
+                    let tr_e0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pe_bf, 0, textures, p, face_idx, uv, footprint, ns)
                     let tr_e: rec.TrowbridgeReitz = maybe_reg_tr(tr_e0, reg)
                     let pe: f64 = materials.dielectric_pdf(wo, wi, tr_e, pe_eta)
                     return pe
@@ -2016,8 +2026,8 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
                 5 => {
                     let pcc_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let pcc_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_cct0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, pcc_bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    let tr_ccb0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, pcc_bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    let tr_cct0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pcc_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    let tr_ccb0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, pcc_bf, 1, textures, p, face_idx, uv, footprint, ns)
                     let tr_cct: rec.TrowbridgeReitz = maybe_reg_tr(tr_cct0, reg)
                     let tr_ccb: rec.TrowbridgeReitz = maybe_reg_tr(tr_ccb0, reg)
                     let pcc: f64 = materials.coated_pdf(wo, wi, tr_cct, pcc_eta, 1, tr_ccb, mp)
@@ -2162,7 +2172,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
             match kind {
                 1 => {
                     let sc_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let tr_c0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, sc_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    let tr_c0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, sc_bf, 0, textures, p, face_idx, uv, footprint, ns)
                     let tr_c: rec.TrowbridgeReitz = maybe_reg_tr(tr_c0, reg)
                     var eta_c: rec.F64x4 = rec.zero_f64x4()
                     var k_c: rec.F64x4 = rec.zero_f64x4()
@@ -2194,7 +2204,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                 2 => {
                     let se_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let se_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_e0: rec.TrowbridgeReitz = mat_load_tr0_aniso(mp, se_bf)
+                    let tr_e0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, se_bf, 0, textures, p, face_idx, uv, footprint, ns)
                     let tr_e: rec.TrowbridgeReitz = maybe_reg_tr(tr_e0, reg)
                     let se_s: rec.BSDFSample = materials.dielectric_sample_flags(wo, uc, u, tr_e, se_eta, mode, 3)
                     bs = se_s
@@ -2320,8 +2330,8 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     let scc_th: f64 = scc_options.x
                     let scc_g: f64 = scc_options.y
                     let scc_eta: f64 = mat_load_eta_lam(mp, lams.x)
-                    let tr_cct0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, scc_bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    let tr_ccb0: rec.TrowbridgeReitz = mat_load_conductor_layer(mp, scc_bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    let tr_cct0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, scc_bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    let tr_ccb0: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, scc_bf, 1, textures, p, face_idx, uv, footprint, ns)
                     let tr_cct: rec.TrowbridgeReitz = maybe_reg_tr(tr_cct0, reg)
                     let tr_ccb: rec.TrowbridgeReitz = maybe_reg_tr(tr_ccb0, reg)
                     var eta_cc: rec.F64x4 = rec.zero_f64x4()
@@ -2672,7 +2682,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_PDF, wo_pdf)
             match kind {
                 1 => {
-                    tr_c0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_c0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_c = maybe_reg_tr(tr_c0, reg)
                     if (bf & 1) != 0 {
                         c_pe = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
@@ -2703,7 +2713,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                 }
                 2 => {
                     e_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_e0 = mat_load_tr0_aniso(mp, bf)
+                    tr_e0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_e = maybe_reg_tr(tr_e0, reg)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_F0, e_eta)
                     codec.write_trowbridge_reitz(out + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0, tr_e)
@@ -2731,8 +2741,8 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     mem.store_usize(out + layout.PBRT_PREPARED_BSDF_MATERIAL, mp)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_COATING_G, cc_options.y)
                     cc_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_cct0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    tr_ccb0 = mat_load_conductor_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    tr_cct0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_ccb0 = mat_load_roughness_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
                     tr_cct = maybe_reg_tr(tr_cct0, reg)
                     tr_ccb = maybe_reg_tr(tr_ccb0, reg)
                     if (bf & 1) != 0 {
@@ -2813,7 +2823,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_PDF, wo_pdf)
             match kind {
                 1 => {
-                    tr_c0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_c0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_c = maybe_reg_tr(tr_c0, reg)
                     if (bf & 1) != 0 {
                         c_pe = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
@@ -2844,7 +2854,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                 }
                 2 => {
                     e_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_e0 = mat_load_tr0_aniso(mp, bf)
+                    tr_e0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_e = maybe_reg_tr(tr_e0, reg)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_F0, e_eta)
                     codec.write_trowbridge_reitz(out + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0, tr_e)
@@ -2872,8 +2882,8 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     mem.store_usize(out + layout.PBRT_PREPARED_BSDF_MATERIAL, mp)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_COATING_G, cc_options.y)
                     cc_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_cct0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    tr_ccb0 = mat_load_conductor_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    tr_cct0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_ccb0 = mat_load_roughness_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
                     tr_cct = maybe_reg_tr(tr_cct0, reg)
                     tr_ccb = maybe_reg_tr(tr_ccb0, reg)
                     if (bf & 1) != 0 {
@@ -2954,7 +2964,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_PDF, wo_pdf)
             match kind {
                 1 => {
-                    tr_c0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_c0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_c = maybe_reg_tr(tr_c0, reg)
                     if (bf & 1) != 0 {
                         c_pe = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
@@ -2985,7 +2995,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                 }
                 2 => {
                     e_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_e0 = mat_load_tr0_aniso(mp, bf)
+                    tr_e0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_e = maybe_reg_tr(tr_e0, reg)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_F0, e_eta)
                     codec.write_trowbridge_reitz(out + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0, tr_e)
@@ -3013,8 +3023,8 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     mem.store_usize(out + layout.PBRT_PREPARED_BSDF_MATERIAL, mp)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_COATING_G, cc_options.y)
                     cc_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_cct0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    tr_ccb0 = mat_load_conductor_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    tr_cct0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_ccb0 = mat_load_roughness_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
                     tr_cct = maybe_reg_tr(tr_cct0, reg)
                     tr_ccb = maybe_reg_tr(tr_ccb0, reg)
                     if (bf & 1) != 0 {
@@ -3095,7 +3105,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_PDF, wo_pdf)
             match kind {
                 1 => {
-                    tr_c0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_c0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_c = maybe_reg_tr(tr_c0, reg)
                     if (bf & 1) != 0 {
                         c_pe = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
@@ -3126,7 +3136,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                 }
                 2 => {
                     e_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_e0 = mat_load_tr0_aniso(mp, bf)
+                    tr_e0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_e = maybe_reg_tr(tr_e0, reg)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_F0, e_eta)
                     codec.write_trowbridge_reitz(out + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0, tr_e)
@@ -3154,8 +3164,8 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     mem.store_usize(out + layout.PBRT_PREPARED_BSDF_MATERIAL, mp)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_COATING_G, cc_options.y)
                     cc_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_cct0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    tr_ccb0 = mat_load_conductor_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    tr_cct0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_ccb0 = mat_load_roughness_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
                     tr_cct = maybe_reg_tr(tr_cct0, reg)
                     tr_ccb = maybe_reg_tr(tr_ccb0, reg)
                     if (bf & 1) != 0 {
@@ -3236,7 +3246,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_PDF, wo_pdf)
             match kind {
                 1 => {
-                    tr_c0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_c0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_c = maybe_reg_tr(tr_c0, reg)
                     if (bf & 1) != 0 {
                         c_pe = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
@@ -3267,7 +3277,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                 }
                 2 => {
                     e_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_e0 = mat_load_tr0_aniso(mp, bf)
+                    tr_e0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
                     tr_e = maybe_reg_tr(tr_e0, reg)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_F0, e_eta)
                     codec.write_trowbridge_reitz(out + layout.PBRT_PREPARED_BSDF_DISTRIBUTION0, tr_e)
@@ -3295,8 +3305,8 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     mem.store_usize(out + layout.PBRT_PREPARED_BSDF_MATERIAL, mp)
                     mem.store_f64(out + layout.PBRT_PREPARED_BSDF_COATING_G, cc_options.y)
                     cc_eta = mat_load_eta_lam(mp, lams.x)
-                    tr_cct0 = mat_load_conductor_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-                    tr_ccb0 = mat_load_conductor_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
+                    tr_cct0 = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+                    tr_ccb0 = mat_load_roughness_layer(mp, bf, 1, textures, p, face_idx, uv, footprint, ns)
                     tr_cct = maybe_reg_tr(tr_cct0, reg)
                     tr_ccb = maybe_reg_tr(tr_ccb0, reg)
                     if (bf & 1) != 0 {

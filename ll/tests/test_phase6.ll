@@ -2169,6 +2169,129 @@ declare float @pbrt_named_spectrum_eval(i32, float) memory(read)
 @p6_cu_k = private unnamed_addr constant [11 x i8] c"metal-Cu-k\00"
 
 ; Check mixed RGB/named, default Cu and a coating with explicit Ag eta.
+@t_glass_map = private unnamed_addr constant [19 x i8] c"phase6/rough_glass\00"
+@s_glass_map = private unnamed_addr constant [28 x i8] c"tests/data/rough-glass.pbrt\00"
+
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
+declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
+declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
+declare <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
+declare %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
+
+; The same UV drives direct BSDF calls, prepared samples and the delta
+; classification used by direct-light sampling.
+define internal void @t_p6_rough_glass() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  %pdf = alloca float, align 8
+  call void @p6_begin(ptr @t_glass_map)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_glass_map, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %ntp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nt = load i32, ptr %ntp, align 4
+  %nm = load i32, ptr %nmp, align 4
+  %one = icmp eq i32 %nt, 1
+  %four = icmp eq i32 %nm, 4
+  %enough = and i1 %one, %four
+  %parsed = and i1 %ok, %enough
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %setup, label %done
+setup:
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %texs = load ptr, ptr %tp, align 8
+  %mats = load ptr, ptr %mp, align 8
+  %m1 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1
+  %m2 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
+  %m3 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 3
+  call void @pbrt_material_bake(ptr %m1, ptr %texs, i32 %nt)
+  call void @pbrt_material_bake(ptr %m2, ptr %texs, i32 %nt)
+  call void @pbrt_material_bake(ptr %m3, ptr %texs, i32 %nt)
+  %x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %uv = insertvalue %struct.Vec2f zeroinitializer, float 1.0, 0
+  %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
+  %left = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
+  %right = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer)
+  %matched = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer)
+  %smooth = icmp eq i32 %left, 1
+  %rough = icmp eq i32 %right, 0
+  %transparent = icmp eq i32 %matched, 1
+  call void @p6_check(i1 %smooth)
+  call void @p6_check(i1 %rough)
+  call void @p6_check(i1 %transparent)
+  %slopes = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 6
+  %r = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 1, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
+  %valid = icmp ne i32 %r, 0
+  call void @p6_check(i1 %valid)
+  br i1 %valid, label %inspect, label %next
+inspect:
+  %tr = load %struct.TrowbridgeReitz, ptr %slopes, align 4
+  %ax = extractvalue %struct.TrowbridgeReitz %tr, 0
+  %ay = extractvalue %struct.TrowbridgeReitz %tr, 1
+  %valid_x = fcmp oeq float %ax, 0.5
+  %valid_y = fcmp oeq float %ay, 0.5
+  call void @p6_check(i1 %valid_x)
+  call void @p6_check(i1 %valid_y)
+  %f = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 1, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl, i32 0, i32 0, ptr %pdf)
+  %direct = load float, ptr %pdf, align 4
+  %pre = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %pdf)
+  %cached = load float, ptr %pdf, align 4
+  %fx = extractelement <4 x float> %f, i32 0
+  %px = extractelement <4 x float> %pre, i32 0
+  %nonzero = fcmp ogt float %fx, 0.0
+  %reflectance = fcmp oeq float %fx, %px
+  %positive = fcmp ogt float %direct, 0.0
+  %density = fcmp oeq float %direct, %cached
+  %other = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 1, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, %struct.Vec3f %z, <4 x float> %wl, i32 0)
+  %independent = fcmp oeq float %direct, %other
+  call void @p6_check(i1 %nonzero)
+  call void @p6_check(i1 %reflectance)
+  call void @p6_check(i1 %positive)
+  call void @p6_check(i1 %density)
+  call void @p6_check(i1 %independent)
+  %sample = insertvalue %struct.Vec2f {float 0.25, float 0.0}, float 0.5, 1
+  %a = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 1, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, float 0.5, %struct.Vec2f %sample, <4 x float> %wl, i32 0, i32 0)
+  %b = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep, %struct.Vec3f %z, %struct.Vec3f %x, float 0.5, %struct.Vec2f %sample, <4 x float> %wl, i32 0)
+  %ap = extractvalue %struct.BSDFSample %a, 2
+  %bp = extractvalue %struct.BSDFSample %b, 2
+  %af = extractvalue %struct.BSDFSample %a, 3
+  %bf = extractvalue %struct.BSDFSample %b, 3
+  %sampled = fcmp ogt float %ap, 0.0
+  %same_pdf = fcmp oeq float %ap, %bp
+  %same_flags = icmp eq i32 %af, %bf
+  call void @p6_check(i1 %sampled)
+  call void @p6_check(i1 %same_pdf)
+  call void @p6_check(i1 %same_flags)
+  br label %next
+next:
+  %r2 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 2, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
+  %anisotropic = icmp ne i32 %r2, 0
+  call void @p6_check(i1 %anisotropic)
+  br i1 %anisotropic, label %axes, label %done
+axes:
+  %tr2 = load %struct.TrowbridgeReitz, ptr %slopes, align 4
+  %au = extractvalue %struct.TrowbridgeReitz %tr2, 0
+  %av = extractvalue %struct.TrowbridgeReitz %tr2, 1
+  %eta_p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 2
+  %eta = load float, ptr %eta_p, align 4
+  %valid_u = fcmp oeq float %au, 0.25
+  %valid_v = fcmp oeq float %av, 0.375
+  %dispersive = fcmp ogt float %eta, 1.5
+  call void @p6_check(i1 %valid_u)
+  call void @p6_check(i1 %valid_v)
+  call void @p6_check(i1 %dispersive)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @p6_check_conductor(ptr %mats, i32 %index, ptr %eta_name, float %interface) nounwind {
 entry:
   %prep = alloca %struct.PbrtPreparedBSDF, align 16
@@ -3152,6 +3275,7 @@ entry:
   call void @t_p6_image_scale()
   call void @t_p6_tex()
   call void @t_p6_patterns()
+  call void @t_p6_rough_glass()
   call void @t_p6_cam_lights()
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()

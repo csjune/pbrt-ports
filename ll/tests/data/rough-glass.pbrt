@@ -1,0 +1,8 @@
+WorldBegin
+Texture "ramp" "float" "bilerp"
+    "float v00" 0 "float v01" 0 "float v10" 0.25 "float v11" 0.25
+Material "dielectric" "texture roughness" "ramp"
+Material "dielectric" "spectrum eta" [400 1.6 700 1.5]
+    "texture roughness" "ramp" "float vroughness" 0.375 "bool remaproughness" false
+Material "dielectric" "float eta" 1 "texture roughness" "ramp"
+Shape "sphere"

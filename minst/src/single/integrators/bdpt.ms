@@ -10,6 +10,7 @@ use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
+use numeric.scattering
 use numeric.spectrum
 use render.bvh
 use render.bxdf
@@ -19,6 +20,7 @@ use render.film_camera
 use render.light_setup
 use render.lights
 use render.materials
+use render.media
 use render.realistic_cam
 use render.ray_interaction
 use runtime.args_log
@@ -765,8 +767,8 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
                 gmult = 1.0 as f32
             }
             let spec_gn: rec.F32x4 = lights.light_eval_illum4(light, rgb, lams)
-            let vsc_gn: rec.F32x4 = splat4(scale * gmult)
-            let L_gn: rec.F32x4 = vec.fmul_f32x4(spec_gn, vsc_gn)
+            let base_gn = vec.fmul_f32x4(splat4(scale), spec_gn)
+            let L_gn = vec.fmul_f32x4(base_gn, splat4(gmult))
             out_L = L_gn
             out_p = pos_gn
             out_d = dir_gn
@@ -1096,6 +1098,9 @@ pub fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F32x4) -> bool {
             let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mid, regularize, tex, pos, face, ns, uv, footprint, lams)
             return is_d == 0
         }
+        3 => {
+            return true
+        }
         _ => {
             return false
         }
@@ -1179,6 +1184,10 @@ fn vertex_f(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode: i32) -> rec
     }
     let wi: rec.Vec3f = linalg_shims.vec3_normalize(dv)
     let t: i32 = mem.load_i32(v + layout.BDPT_VERTEX_KIND)
+    if t == 3 {
+        let wo_phase = codec.read_vec3f(v + layout.BDPT_VERTEX_WO)
+        return splat4(scattering.hg_p(linalg_shims.vec3_dot(wo_phase, wi), mem.load_f32(v + layout.BDPT_VERTEX_PHASE_G)))
+    }
     if t != 2 {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
@@ -1384,6 +1393,10 @@ fn vertex_pdf(sc: usize, cur: usize, prev: usize, next: usize, lams: rec.F32x4) 
         return 0.0 as f32
     }
     let wp: rec.Vec3f = linalg_shims.vec3_normalize(wp0)
+    if t == 3 {
+        let pdf = scattering.hg_p(linalg_shims.vec3_dot(wp, wn), mem.load_f32(cur + layout.BDPT_VERTEX_PHASE_G))
+        return vertex_convert_density(cur, pdf, next)
+    }
     let ns: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_SHADING_NORMAL)
     let dpdu: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_DPDU)
     let uv: rec.Vec2f = codec.read_vec2f(cur + layout.BDPT_VERTEX_UV)
@@ -1493,51 +1506,193 @@ fn shadow_occluded(sc: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
     return r
 }
 
-// Robust two-endpoint shadow ray visibility test between two BDPT vertices (precomputed has_iface)
-fn bdpt_unoccluded_ex(sc: usize, v0: usize, v1: usize, has_iface: i32) -> bool {
-    let e0_p: usize = v0 + layout.BDPT_VERTEX_POSITION_ERROR
-    let n0_p: usize = v0 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL
-    let e1_p: usize = v1 + layout.BDPT_VERTEX_POSITION_ERROR
-    let n1_p: usize = v1 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL
-    let s1_p: usize = v1 + layout.BDPT_VERTEX_ON_SURFACE
-    let p0: rec.Vec3f = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION)
-    let p1: rec.Vec3f = codec.read_vec3f(v1 + layout.BDPT_VERTEX_POSITION)
-    let d01: rec.Vec3f = linalg_shims.vec3_sub(p1, p0)
-    let d10: rec.Vec3f = linalg_shims.vec3_neg(d01)
-    let s0: i32 = mem.load_i32(v0 + layout.BDPT_VERTEX_ON_SURFACE)
-    var ro: rec.Vec3f = rec.zero_vec3f()
-    if s0 != 0 {
-        let e0: rec.Vec3f = codec.read_vec3f(e0_p)
-        let n0: rec.Vec3f = codec.read_vec3f(n0_p)
-        let o0: rec.Vec3f = ray_interaction.offset_ray_origin(p0, e0, n0, d01)
-        ro = o0
-    } else {
-        ro = p0
+// A surface without a medium transition inherits the ray medium, including
+// when both sides of an explicit MediumInterface name the same medium.
+fn inherit_medium(si: usize, medium: i32) {
+    let inside = si + layout.SURFACE_INTERACTION_INSIDE
+    let outside = si + layout.SURFACE_INTERACTION_OUTSIDE
+    if mem.load_i32(inside) == mem.load_i32(outside) {
+        mem.store_i32(inside, medium)
+        mem.store_i32(outside, medium)
     }
-    let s1: i32 = mem.load_i32(s1_p)
-    var rt: rec.Vec3f = rec.zero_vec3f()
-    if s1 != 0 {
-        let e1: rec.Vec3f = codec.read_vec3f(e1_p)
-        let n1: rec.Vec3f = codec.read_vec3f(n1_p)
-        let o1: rec.Vec3f = ray_interaction.offset_ray_origin(p1, e1, n1, d10)
-        rt = o1
-    } else {
-        rt = p1
-    }
-    let rd: rec.Vec3f = linalg_shims.vec3_sub(rt, ro)
-    let no_if: bool = has_iface == 0
-    var occl: i32 = 0
-    if no_if {
-        let occ_b: i32 = bvh.bvh_intersect_p(sc + layout.PBRT_SCENE_BVH, ro, rd, ray_interaction.shadow_t_max())
-        occl = occ_b
-        return occl == 0
-    }
-    let occ_s: i32 = bdpt_shadow_occluded_slow(sc, ro, rd, ray_interaction.shadow_t_max())
-    occl = occ_s
-    return occl == 0
 }
 
-fn bdpt_g_ex(sc: usize, v0: usize, v1: usize, has_iface: i32) -> f32 {
+fn set_vertex_medium(v: usize, medium: i32) {
+    mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_INSIDE, medium)
+    mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_OUTSIDE, medium)
+}
+
+fn seed_tracking_rng(rng: usize, samp_ctx: usize, fn_1d: usize) {
+    let seq = ffi.sample_f32(fn_1d, samp_ctx)
+    let offset = ffi.sample_f32(fn_1d, samp_ctx)
+    sampling.seed_medium_rng(rng, seq, offset)
+}
+
+fn majorant_attenuation(sigma: rec.F32x4, distance: f32) -> rec.F32x4 {
+    let dt = if distance < 3.4028235e38 as f32 { distance } else { 3.4028235e38 as f32 }
+    return spectrum.fast_exp4(vec.fmul_f32x4(sigma, splat4(-dt)))
+}
+
+// SampleT_maj without emission. For a walk, sample modes on the sampler
+// stream and return -1 for termination, 1 for scattering or 0 for escape
+// from this segment. A shadow uses only null events and accumulates an
+// additional spectral weight, normalized once after the last boundary.
+fn track_segment(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, lams: rec.F32x4, rng: usize, u0: f32, weight: usize, inv_weight: usize, samp_ctx: usize, fn_1d: usize, point: usize) -> i32 {
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
+    let cache = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
+    let acc_d = mem.stack(layout.PBRT_NANO_VDB_ACCESSOR_SIZE, 8)
+    let acc_t = mem.stack(layout.PBRT_NANO_VDB_ACCESSOR_SIZE, 8)
+    let ray = media.normalize_majorant_ray(rd, limit)
+    media.medium_nvdb_accs_init(med, acc_d, acc_t)
+    media.medium_iter_init_cached(med, ro, ray.d, ray.t_max, lams, iter, cache, 0)
+    let shadow = inv_weight != 0
+    let one = splat4(1.0)
+    var tm = one
+    var beta = codec.read_f32x4(weight)
+    var inv = one
+    if shadow {
+        inv = codec.read_f32x4(inv_weight)
+    }
+    var u = u0
+    loop {
+        let seg = media.medium_iter_next(iter)
+        if seg.valid == 0 {
+            break
+        }
+        let maj = seg.sigma_maj
+        var t = seg.t_min
+        if maj.x > 0.0 as f32 {
+            loop {
+                let next = t + sampling.sample_exponential(u, maj.x)
+                u = film_camera.rng_uniform_f32(rng)
+                if !(next < seg.t_max) {
+                    break
+                }
+                tm = vec.fmul_f32x4(tm, majorant_attenuation(maj, next - t))
+                let mp = media.medium_sample_point_ray(med, ro, ray.d, next, lams, acc_d, acc_t, cache)
+                var scatter = false
+                if !shadow {
+                    let mode = media.medium_event_mode(mp.sigma_a.x, mp.sigma_s.x, maj.x, ffi.sample_f32(fn_1d, samp_ctx))
+                    if mode == 0 {
+                        return -1
+                    }
+                    scatter = mode == 1
+                }
+                var sigma = mp.sigma_s
+                if !scatter {
+                    sigma = spectrum.spec_clamp_zero(vec.fsub_f32x4(vec.fsub_f32x4(maj, mp.sigma_a), mp.sigma_s))
+                }
+                let pdf = tm.x * (if shadow { maj.x } else { sigma.x })
+                if !(pdf > 0.0 as f32) {
+                    return -1
+                }
+                let den = splat4(pdf)
+                beta = vec.fmul_f32x4(beta, vec.fdiv_f32x4(vec.fmul_f32x4(tm, sigma), den))
+                if scatter {
+                    codec.write_f32x4(weight, beta)
+                    codec.write_vec3f(point, ray_interaction.ray_at(ro, ray.d, next))
+                    return 1
+                }
+                if shadow {
+                    inv = vec.fmul_f32x4(inv, vec.fdiv_f32x4(vec.fmul_f32x4(tm, maj), den))
+                }
+                if spectrum.spec_is_black(beta) != 0 || spectrum.spec_is_black(inv) != 0 {
+                    return -1
+                }
+                t = next
+                tm = one
+            }
+        }
+        tm = vec.fmul_f32x4(tm, majorant_attenuation(maj, seg.t_max - t))
+    }
+    if !(tm.x > 0.0 as f32) {
+        return -1
+    }
+    let tail = vec.fdiv_f32x4(tm, splat4(tm.x))
+    beta = vec.fmul_f32x4(beta, tail)
+    if spectrum.spec_is_black(beta) != 0 {
+        return -1
+    }
+    codec.write_f32x4(weight, beta)
+    if shadow {
+        inv = vec.fmul_f32x4(inv, tail)
+        if spectrum.spec_is_black(inv) != 0 {
+            return -1
+        }
+        codec.write_f32x4(inv_weight, inv)
+    }
+    return 0
+}
+
+pub fn bdpt_transmittance(sc: usize, v0: usize, v1: usize, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, has_iface: i32) -> rec.F32x4 {
+    let p0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION)
+    let e0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION_ERROR)
+    let n0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
+    let p1 = codec.read_vec3f(v1 + layout.BDPT_VERTEX_POSITION)
+    let e1 = codec.read_vec3f(v1 + layout.BDPT_VERTEX_POSITION_ERROR)
+    let n1 = codec.read_vec3f(v1 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
+    var ro = ray_interaction.offset_ray_origin(p0, e0, n0, linalg_shims.vec3_sub(p1, p0))
+    var rd = ray_interaction.shadow_direction(ro, p1, e1, n1)
+    let one = splat4(1.0)
+    if rd.x == 0.0 as f32 && rd.y == 0.0 as f32 && rd.z == 0.0 as f32 {
+        return one
+    }
+    let inside = mem.load_i32(v0 + layout.BDPT_VERTEX_MEDIUM_INSIDE)
+    let outside = mem.load_i32(v0 + layout.BDPT_VERTEX_MEDIUM_OUTSIDE)
+    var medium = if linalg_shims.dot_normal(rd, n0) > 0.0 as f32 { outside } else { inside }
+    let tree = sc + layout.PBRT_SCENE_BVH
+    let nmedia = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+    let tmax = ray_interaction.shadow_t_max()
+    if has_iface == 0 && (medium < 0 || medium >= nmedia) {
+        if bvh.bvh_intersect_p(tree, ro, rd, tmax) != 0 {
+            return rec.zero_f32x4()
+        }
+        return one
+    }
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let rng = mem.stack(layout.PBRT_RNG_SIZE, 8)
+    let tr = mem.stack(32, 32)
+    let inv = mem.stack(32, 32)
+    let bound = mem.stack(8, 8)
+    codec.write_f32x4(tr, one)
+    codec.write_f32x4(inv, one)
+    var seeded = false
+    loop {
+        let hit = bvh.bvh_intersect(tree, ro, rd, tmax, si)
+        var end = tmax
+        if hit != 0 {
+            let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+            let id = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+            if id < 0 || id >= mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS) || mats == 0 || mem.load_i32(mats + id as usize * layout.PBRT_MATERIAL_SIZE) != 6 {
+                return rec.zero_f32x4()
+            }
+            end = mem.load_f32(si + layout.SURFACE_INTERACTION_T)
+        }
+        if medium >= 0 && medium < nmedia {
+            if !seeded {
+                seed_tracking_rng(rng, samp_ctx, fn_1d)
+                seeded = true
+            }
+            let med = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA) + medium as usize * layout.PBRT_MEDIUM_SIZE
+            let delta = linalg_shims.vec3_sub(ray_interaction.ray_at(ro, rd, end), ro)
+            let u = film_camera.rng_uniform_f32(rng)
+            if track_segment(med, ro, delta, 1.0, lams, rng, u, tr, inv, samp_ctx, fn_1d, 0) < 0 {
+                return rec.zero_f32x4()
+            }
+        }
+        if hit == 0 {
+            break
+        }
+        inherit_medium(si, medium)
+        let ray = ray_interaction.spawn_ray_to_interaction(si, p1, e1, n1, bound)
+        ro = ray.origin
+        rd = ray.direction
+        medium = ray.medium
+    }
+    return vec.fdiv_f32x4(codec.read_f32x4(tr), splat4(spectrum.spec_avg(codec.read_f32x4(inv))))
+}
+
+fn bdpt_geometry(v0: usize, v1: usize) -> f32 {
     let p0: rec.Vec3f = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION)
     let p1: rec.Vec3f = codec.read_vec3f(v1 + layout.BDPT_VERTEX_POSITION)
     let d: rec.Vec3f = linalg_shims.vec3_sub(p0, p1)
@@ -1568,12 +1723,7 @@ fn bdpt_g_ex(sc: usize, v0: usize, v1: usize, has_iface: i32) -> f32 {
     } else {
         gf = ga
     }
-    if !(gf > 0.0 as f32) {
-        return 0.0 as f32
-    }
-    let vis: bool = bdpt_unoccluded_ex(sc, v0, v1, has_iface)
-    let r: f32 = if vis { gf } else { 0.0 as f32 }
-    return r
+    return gf
 }
 
 // Trace bounces starting at path[1..max_verts-1]; path[0] is already initialized.
@@ -1594,6 +1744,11 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
     // Eye and light subpaths share a shutter sample. Keep it on each
     // vertex for later reverse PDFs and lens connections.
     let path_time = mem.load_f32(path + layout.BDPT_VERTEX_TIME)
+    let rng = mem.stack(layout.PBRT_RNG_SIZE, 8)
+    let weight = mem.stack(32, 32)
+    let point = mem.stack(layout.VEC3F_SIZE, 8)
+    let phase_wi = mem.stack(layout.VEC3F_SIZE, 8)
+    var medium = mem.load_i32(path + layout.BDPT_VERTEX_MEDIUM_INSIDE)
     let starts_live: bool = ray_diff != 0
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
     var live: bool = starts_live
@@ -1612,6 +1767,56 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             break
         }
         let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), si)
+        if medium >= 0 && medium < mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA) {
+            let med = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA) + medium as usize * layout.PBRT_MEDIUM_SIZE
+            let limit = if hit == 0 { mem.f32_from_bits(0x7f800000) } else { mem.load_f32(si + layout.SURFACE_INTERACTION_T) }
+            seed_tracking_rng(rng, samp_ctx, fn_1d)
+            let u = ffi.sample_f32(fn_1d, samp_ctx)
+            codec.write_f32x4(weight, beta)
+            let status = track_segment(med, ro, rd, limit, lams, rng, u, weight, 0, samp_ctx, fn_1d, point)
+            if status < 0 {
+                return idx
+            }
+            beta = codec.read_f32x4(weight)
+            if status == 1 {
+                let vertex = path + idx as usize * layout.BDPT_VERTEX_SIZE
+                let previous = vertex - layout.BDPT_VERTEX_SIZE
+                let p = codec.read_vec3f(point)
+                let wo = linalg_shims.vec3_neg(rd)
+                let g = mem.load_f32(med + layout.PBRT_MEDIUM_G)
+                mem.fill(vertex, 0, layout.BDPT_VERTEX_SIZE)
+                mem.store_i32(vertex + layout.BDPT_VERTEX_KIND, 3)
+                mem.store_i32(vertex + layout.BDPT_VERTEX_MATERIAL_ID, -1)
+                mem.store_i32(vertex + layout.BDPT_VERTEX_LIGHT_ID, -1)
+                mem.store_f32(vertex + layout.BDPT_VERTEX_TIME, path_time)
+                mem.store_f32(vertex + layout.BDPT_VERTEX_PHASE_G, g)
+                set_vertex_medium(vertex, medium)
+                codec.write_f32x4(vertex + layout.BDPT_VERTEX_BETA, beta)
+                codec.write_vec3f(vertex + layout.BDPT_VERTEX_POSITION, p)
+                codec.write_vec3f(vertex + layout.BDPT_VERTEX_WO, wo)
+                mem.store_f32(vertex + layout.BDPT_VERTEX_PDF_FORWARD, vertex_convert_density(previous, pdf_fwd, vertex))
+                idx = idx + 1
+                if idx >= max_verts {
+                    return idx
+                }
+                let phase_sample = ffi.sample_vec2f(fn_2d, samp_ctx)
+                let pdf = scattering.hg_sample(wo, g, phase_sample, phase_wi)
+                if !(pdf > 0.0 as f32) {
+                    return idx
+                }
+                mem.store_f32(previous + layout.BDPT_VERTEX_PDF_REVERSE, vertex_convert_density(vertex, pdf, previous))
+                // The HG phase value equals its sampling PDF.
+                pdf_fwd = pdf
+                ro = p
+                rd = codec.read_vec3f(phase_wi)
+                regularize = walk_reg
+                live = false
+                continue
+            }
+        }
+        if hit != 0 {
+            inherit_medium(si, medium)
+        }
         if hit == 0 {
             exit_loop = 1
             break
@@ -1683,6 +1888,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
                         ray_interaction.skip_ray_diffs(si, ray_diff)
                     }
                     let iray: rec.Ray = ray_interaction.spawn_ray(si, rd)
+                    medium = iray.medium
                     let iro: rec.Vec3f = iray.origin
                     ro = iro
                     continue
@@ -1714,6 +1920,8 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
         let prev: usize = path + im1 as usize * layout.BDPT_VERTEX_SIZE
         let v1: usize = v + layout.BDPT_VERTEX_DELTA
         mem.store_i32(v + layout.BDPT_VERTEX_KIND, 2)
+        mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_INSIDE, mem.load_i32(si + layout.SURFACE_INTERACTION_INSIDE))
+        mem.store_i32(v + layout.BDPT_VERTEX_MEDIUM_OUTSIDE, mem.load_i32(si + layout.SURFACE_INTERACTION_OUTSIDE))
         mem.store_f32(v + layout.BDPT_VERTEX_TIME, path_time)
         mem.store_i32(v1, 0)
         codec.write_f32x4(v + layout.BDPT_VERTEX_BETA, beta)
@@ -1812,6 +2020,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
         let pr_conv: f32 = vertex_convert_density(v, pdf_rev_use, prev)
         mem.store_f32(prev + layout.BDPT_VERTEX_PDF_REVERSE, pr_conv)
         let nray: rec.Ray = ray_interaction.spawn_ray(si, bs_wi)
+        medium = nray.medium
         let nro: rec.Vec3f = nray.origin
         let nrd: rec.Vec3f = nray.direction
         live = keep
@@ -1835,6 +2044,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             let e_pos: rec.Vec3f = linalg_shims.vec3_add(ro, rd)
             let e_n: rec.Vec3f = linalg_shims.vec3_neg(rd)
             mem.store_i32(ve + layout.BDPT_VERTEX_KIND, 1)
+            set_vertex_medium(ve, medium)
             mem.store_f32(ve + layout.BDPT_VERTEX_TIME, path_time)
             codec.write_f32x4(ve + layout.BDPT_VERTEX_BETA, beta)
             mem.store_f32(ve + layout.BDPT_VERTEX_PDF_FORWARD, pdf_fwd)
@@ -1888,6 +2098,7 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F32x4, samp_c
     let ro: rec.Vec3f = ray.origin
     let one4: rec.F32x4 = splat4(1.0 as f32)
     mem.store_i32(path + layout.BDPT_VERTEX_KIND, 0)
+    set_vertex_medium(path, ray.medium)
     mem.store_f32(path + layout.BDPT_VERTEX_TIME, ray.time)
     codec.write_f32x4(path + layout.BDPT_VERTEX_BETA, one4)
     codec.write_vec3f(path + layout.BDPT_VERTEX_POSITION, ro)
@@ -1980,6 +2191,7 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f32, lams: rec.
     let le_uv: rec.Vec2f = codec.read_vec2f(les + layout.LIGHT_LE_SAMPLE_UV)
     let v3: usize = path + layout.BDPT_VERTEX_PDF_FORWARD
     mem.store_i32(path + layout.BDPT_VERTEX_KIND, 1)
+    set_vertex_medium(path, if is_inf_l != 0 { -1 } else { mem.load_i32(lt + layout.PBRT_LIGHT_MEDIUM_ID) })
     mem.store_f32(path + layout.BDPT_VERTEX_TIME, time)
     codec.write_f32x4(path + layout.BDPT_VERTEX_BETA, le_L)
     mem.store_f32(v3, pl_pos)
@@ -2301,6 +2513,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             mem.store_f32(sampled + layout.BDPT_VERTEX_ORTHO_AREA, camera_area(cam))
             let c_beta: rec.F32x4 = splat4(cs_Wi / cs_pdf)
             mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 0)
+            set_vertex_medium(sampled, mem.load_i32(cam + layout.PBRT_CAMERA_MEDIUM_ID))
             mem.store_f32(sampled + layout.BDPT_VERTEX_TIME, mem.load_f32(qs_1 + layout.BDPT_VERTEX_TIME))
             codec.write_f32x4(sampled + layout.BDPT_VERTEX_BETA, c_beta)
             codec.write_vec3f(sampled + layout.BDPT_VERTEX_POSITION, cs_pl)
@@ -2330,12 +2543,9 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             if t1_blk != 0 {
                 return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
             }
-            let v_t1: bool = bdpt_unoccluded_ex(sc, qs_1, sampled, has_iface)
-            if !v_t1 {
-                return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-            }
+            let tr_t1 = bdpt_transmittance(sc, qs_1, sampled, lams, samp_ctx, fn_1d, has_iface)
             let vcsc: rec.F32x4 = splat4(splat_sc)
-            let L_t1: rec.F32x4 = vec.fmul_f32x4(lt1_2, vcsc)
+            let L_t1: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(lt1_2, tr_t1), vcsc)
             L_raw = L_t1
         } else {
             if s == 1 {
@@ -2385,6 +2595,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 let vid1: rec.F32x4 = splat4(1.0 as f32 / (ls1_pdf * p_l1))
                 let l_beta1: rec.F32x4 = vec.fmul_f32x4(ls1_L, vid1)
                 mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 1)
+                set_vertex_medium(sampled, if is_inf1 != 0 { -1 } else { mem.load_i32(lt1 + layout.PBRT_LIGHT_MEDIUM_ID) })
                 mem.store_f32(sampled + layout.BDPT_VERTEX_TIME, mem.load_f32(cam_verts + layout.BDPT_VERTEX_TIME))
                 codec.write_f32x4(sampled + layout.BDPT_VERTEX_BETA, l_beta1)
                 codec.write_vec3f(sampled + layout.BDPT_VERTEX_POSITION, ls1_pl)
@@ -2414,11 +2625,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 if s1_blk != 0 {
                     return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
                 }
-                let v_s1: bool = bdpt_unoccluded_ex(sc, pt_1, sampled, has_iface)
-                if !v_s1 {
-                    return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-                }
-                L_raw = L_s1
+                let tr_s1 = bdpt_transmittance(sc, pt_1, sampled, lams, samp_ctx, fn_1d, has_iface)
+                L_raw = vec.fmul_f32x4(L_s1, tr_s1)
             } else {
                 let sm1_g: i32 = s - 1
                 let tm1_g: i32 = t - 1
@@ -2442,7 +2650,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 if g_blk != 0 {
                     return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
                 }
-                let gv: f32 = bdpt_g_ex(sc, qs_g, pt_g, has_iface)
+                let gv: f32 = bdpt_geometry(qs_g, pt_g)
                 if !(gv > 0.0 as f32) {
                     return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
                 }
@@ -2462,7 +2670,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 } else {
                     gv_fin = gv
                 }
-                let vgv: rec.F32x4 = splat4(gv_fin)
+                let tr_g = bdpt_transmittance(sc, qs_g, pt_g, lams, samp_ctx, fn_1d, has_iface)
+                let vgv = vec.fmul_f32x4(splat4(gv_fin), tr_g)
                 let L_gen: rec.F32x4 = vec.fmul_f32x4(lg2, vgv)
                 L_raw = L_gen
             }

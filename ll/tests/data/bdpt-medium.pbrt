@@ -1,0 +1,10 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+MakeNamedMedium "absorber" "string type" "homogeneous"
+    "spectrum sigma_a" [360 0.2 830 0.2] "spectrum sigma_s" [360 0 830 0]
+MakeNamedMedium "scatterer" "string type" "homogeneous" "float g" 0.25
+    "spectrum sigma_a" [360 0 830 0] "spectrum sigma_s" [360 0.25 830 0.25]
+Camera "perspective"
+WorldBegin
+Material "interface"
+MediumInterface "" "absorber"
+Shape "disk" "float height" 2 "float radius" 1

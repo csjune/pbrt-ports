@@ -242,6 +242,72 @@ fn check_light_radius(lt: usize, exponent: i32) {
     p7_chk(mem.load_f32(lt + layout.PBRT_LIGHT_P0) == 5.0 as f32 * d)
 }
 
+// Trace single segments, without connecting a path to the film. Both
+// absorbing intervals have length five, one starting behind an interface.
+fn test_p7_medium() {
+    p7_begin(mem.literal("phase7/bdpt_medium_tracking"))
+    rgb2spec_init.colorspace_init_builtins()
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_file(mem.literal("tests/data/bdpt-medium.pbrt"), sc) != 0
+    let ready = parsed && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA) == 2
+    p7_chk(ready)
+    if ready {
+        let samp = mem.stack(layout.PBRT_SAMPLER_SIZE, 32)
+        let ms = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
+        let path = mem.stack(416, 32) // 2 * BDPT_VERTEX_SIZE
+        let next = path + layout.BDPT_VERTEX_SIZE
+        mem.fill(path, 0, 2 * layout.BDPT_VERTEX_SIZE)
+        let lams = spectrum.swl_sample_visible(0.5).lambda
+        let get1 = mem.function(film_camera.sampler_get_1d)
+        film_camera.sampler_init(samp, 1, 4096, 11)
+        let above = rec.Vec3f { x: 0.0, y: 0.0, z: 7.0 }
+        let below = rec.Vec3f { x: 3.0, y: 0.0, z: -4.0 }
+        mem.store_i32(path + layout.BDPT_VERTEX_MEDIUM_INSIDE, -1)
+        mem.store_i32(path + layout.BDPT_VERTEX_MEDIUM_OUTSIDE, -1)
+        codec.write_vec3f(next + layout.BDPT_VERTEX_POSITION, below)
+        mlt.mlt_sampler_init(ms, 42, 11, 0.01, 0.3, 3)
+        mlt.mlt_sampler_start_stream(ms, 2)
+        let mlt1 = mem.function(mlt.mlt_sampler_get_1d)
+        let clear = bdpt.bdpt_transmittance(sc, path, next, lams, ms, mlt1, 0)
+        p7_chk(clear.x == 1.0 as f32 && mem.load_i32(ms + layout.MLT_SAMPLER_SAMPLE_IDX) == 0)
+        codec.write_vec3f(next + layout.BDPT_VERTEX_POSITION, above)
+        bdpt.bdpt_transmittance(sc, path, next, lams, ms, mlt1, 1)
+        p7_chk(mem.load_i32(ms + layout.MLT_SAMPLER_SAMPLE_IDX) == 2)
+        mlt.mlt_sampler_free(ms)
+        var whole: i32 = 0
+        var split: i32 = 0
+        var i: i32 = 0
+        while i < 4096 {
+            film_camera.sampler_start_pixel(samp, 0, 0, i, 0)
+            mem.store_i32(path + layout.BDPT_VERTEX_MEDIUM_INSIDE, 0)
+            codec.write_vec3f(next + layout.BDPT_VERTEX_POSITION, below)
+            let direct = bdpt.bdpt_transmittance(sc, path, next, lams, samp, get1, 0)
+            whole = whole + (direct.x == 1.0 as f32) as i32
+            mem.store_i32(path + layout.BDPT_VERTEX_MEDIUM_INSIDE, -1)
+            codec.write_vec3f(next + layout.BDPT_VERTEX_POSITION, above)
+            let boundary = bdpt.bdpt_transmittance(sc, path, next, lams, samp, get1, 1)
+            split = split + (boundary.x == 1.0 as f32) as i32
+            i = i + 1
+        }
+        p7_chk(whole > 1350 && whole < 1660 && split > 1350 && split < 1660)
+
+        // An infinite, purely scattering segment always creates a phase
+        // vertex. Stopping at that vertex must not consume a phase sample.
+        film_camera.sampler_start_pixel(samp, 0, 0, 0, 0)
+        let dir = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+        let ray = rec.Ray { origin: rec.zero_vec3f(), direction: dir, time: 0.375, medium: 1 }
+        let n = bdpt.bdpt_gen_camera_subpath_cached(sc, ray, lams, samp, get1, mem.function(film_camera.sampler_get_2d), 2, path, 0, 1.0, 0, 1.0)
+        p7_chk(n == 2 && mem.load_i32(samp + layout.PBRT_SAMPLER_DIMENSION) == 4)
+        p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_KIND) == 3 && bdpt.vertex_is_connectible(sc, next, lams))
+        p7_chk(mem.load_f32(next + layout.BDPT_VERTEX_PHASE_G) == 0.25 as f32 && mem.load_f32(next + layout.BDPT_VERTEX_TIME) == 0.375 as f32)
+        p7_chk(mem.load_i32(next + layout.BDPT_VERTEX_MEDIUM_OUTSIDE) == 1 && codec.read_vec3f(next + layout.BDPT_VERTEX_POSITION).z < 0.0 as f32)
+        p7_chk(mem.load_f32(next + layout.BDPT_VERTEX_PDF_FORWARD) > 0.0 as f32 && codec.read_f32x4(next + layout.BDPT_VERTEX_BETA).x == 1.0 as f32)
+    }
+    scene.scene_free(sc)
+    p7_end()
+}
+
 fn test_p7_unit() {
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 16)
@@ -1775,6 +1841,7 @@ fn test_p7_sppm_iso_scaling() {
 pub fn test_phase7_all() {
     test_p7_budget()
     test_p7_hero()
+    test_p7_medium()
     test_p7_unit()
     test_p7_trajectory()
     test_p7_mis_order()

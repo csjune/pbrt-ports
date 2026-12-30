@@ -49,7 +49,10 @@ pub const BDPT_VERTEX_IS_INFINITE: usize = 252
 pub const BDPT_VERTEX_REGULARIZE: usize = 256
 pub const BDPT_VERTEX_TRIANGLE: usize = 260
 pub const BDPT_VERTEX_TEXTURE_DIFFERENTIALS: usize = 288
-pub const BDPT_VERTEX_SIZE: usize = 384
+pub const BDPT_VERTEX_MEDIUM_INSIDE: usize = 384
+pub const BDPT_VERTEX_MEDIUM_OUTSIDE: usize = 388
+pub const BDPT_VERTEX_PHASE_G: usize = 392
+pub const BDPT_VERTEX_SIZE: usize = 416
 
 pub const BFS_LEVEL_CTX_CHUNK_START: usize = 0
 pub const BFS_LEVEL_CTX_CUR_TRIS: usize = 8

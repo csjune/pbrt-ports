@@ -234,17 +234,7 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth, int sa
                 return;
             }
 
-            Material material = w.material;
-
-            const MixMaterial *mix = material.CastOrNullptr<MixMaterial>();
-            while (mix) {
-                SurfaceInteraction intr(w.pi, w.uv, w.wo, w.dpdus, w.dpdvs, w.dndus,
-                                        w.dndvs, ray.time, false /* flip normal */);
-                intr.faceIndex = w.faceIndex;
-                MaterialEvalContext ctx(intr);
-                material = mix->ChooseMaterial(BasicTextureEvaluator(), ctx);
-                mix = material.CastOrNullptr<MixMaterial>();
-            }
+            Material material = nextRayQueue->mixFilter.Resolve(w);
 
             if (!material) {
                 Interaction intr(w.pi, w.n, ray.time);

@@ -474,20 +474,7 @@ public sealed partial class WavefrontPathIntegrator
                 continue;
             }
 
-            Material? material = w.material;
-            while (material is MixMaterial mix)
-            {
-                if (mix.HasConstAmount)
-                    material = mix.ChooseMaterialConst(new Point3f(w.pi), w.wo);
-                else
-                {
-                    SurfaceInteraction intr = new(w.pi, w.uv, w.wo, w.dpdus, w.dpdvs, w.dndus, w.dndvs, ray.time,
-                                                  false)
-                    { faceIndex = w.faceIndex };
-                    MaterialEvalContext mctx = new(in intr);
-                    material = mix.ChooseMaterial(new BasicTextureEvaluator(), in mctx);
-                }
-            }
+            Material? material = new WavefrontMixFilter(camera, samplesPerPixel).Resolve(in w);
 
             if (material == null)
             {
@@ -1090,7 +1077,7 @@ public sealed partial class WavefrontPathIntegrator
                         r_u = r.r_u, r_l = r.r_l, pixelIndex = r.pixelIndex, prevIntrCtx = r.prevIntrCtx,
                         specularBounce = r.specularBounce, anyNonSpecularBounces = r.anyNonSpecularBounces,
                         etaScale = r.etaScale, areaLight = intr.areaLight, pi = intr.pi, n = intr.n,
-                        dpdu = intr.dpdu, dpdv = intr.dpdv, wo = -r.ray.d, uv = intr.uv, material = intr.material,
+                        dpdu = intr.dpdu, dpdv = intr.dpdv, wo = intr.wo, uv = intr.uv, material = intr.material,
                         ns = intr.shading.n, dpdus = intr.shading.dpdu, dpdvs = intr.shading.dpdv,
                         dndus = intr.shading.dndu, dndvs = intr.shading.dndv, faceIndex = intr.faceIndex,
                         mediumInterface = mi
@@ -1098,17 +1085,7 @@ public sealed partial class WavefrontPathIntegrator
                     continue;
                 }
 
-                Material? material = intr.material;
-                while (material is MixMaterial mix)
-                {
-                    if (mix.HasConstAmount)
-                        material = mix.ChooseMaterialConst(intr.p(), intr.wo);
-                    else
-                    {
-                        MaterialEvalContext mctx = new(in intr);
-                        material = mix.ChooseMaterial(new BasicTextureEvaluator(), in mctx);
-                    }
-                }
+                Material? material = new WavefrontMixFilter(camera, samplesPerPixel).Resolve(in intr);
 
                 if (material == null)
                 {

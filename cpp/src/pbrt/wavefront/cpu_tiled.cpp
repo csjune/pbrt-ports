@@ -142,11 +142,8 @@ class CPUTiledRunner {
           protoSampler(protoSampler),
           hasInfiniteLights(!wf.infiniteLights->empty()),
           hasNullMaterial(prim ? prim.HasNullMaterial() : false),
-          disableTexFilter(GetOptions().disableTextureFiltering),
-          disableWlJitter(GetOptions().disableWavelengthJitter),
-          sppScale(GetOptions().disablePixelJitter
-                       ? Float(1)
-                       : ComputeRayDiffScale(wf.samplesPerPixel)) {
+          mixFilter(wf.camera, wf.samplesPerPixel),
+          disableWlJitter(GetOptions().disableWavelengthJitter) {
         for (unsigned int tag = 0; tag < Material::NumTags(); ++tag) {
             bool hasBasic = wf.haveBasicEvalMaterial[tag];
             bool hasUniv = wf.haveUniversalEvalMaterial[tag];
@@ -478,16 +475,7 @@ class CPUTiledRunner {
                 continue;
             }
 
-            Material material = w.material;
-            const MixMaterial *mix = material.CastOrNullptr<MixMaterial>();
-            while (mix) {
-                SurfaceInteraction intr(w.pi, w.uv, w.wo, w.dpdus, w.dpdvs, w.dndus,
-                                        w.dndvs, ray.time, false);
-                intr.faceIndex = w.faceIndex;
-                MaterialEvalContext ctx(intr);
-                material = mix->ChooseMaterial(BasicTextureEvaluator(), ctx);
-                mix = material.CastOrNullptr<MixMaterial>();
-            }
+            Material material = mixFilter.Resolve(w);
 
             if (!material) {
                 Interaction intr(w.pi, w.n, ray.time);
@@ -595,29 +583,13 @@ class CPUTiledRunner {
             const bool needsDiffs = w.material->NeedsDifferentials();
             Vector3f dpdx{}, dpdy{};
             Float dudx = 0, dudy = 0, dvdx = 0, dvdy = 0;
-            if (!disableTexFilter &&
+            if (mixFilter.sppScale > 0 &&
                 (needsDiffs || (w.depth == 0 && wf.initializeVisibleSurface))) {
-                Approximate_dp_dxy_Scaled(wf.camera, Point3f(w.pi), w.n, w.time, sppScale,
+                Approximate_dp_dxy_Scaled(wf.camera, Point3f(w.pi), w.n, w.time, mixFilter.sppScale,
                                           &dpdx, &dpdy);
                 if (needsDiffs) {
-                    Vector3f dpdu = w.dpdu, dpdv = w.dpdv;
-                    Float ata00 = Dot(dpdu, dpdu), ata01 = Dot(dpdu, dpdv);
-                    Float ata11 = Dot(dpdv, dpdv);
-                    Float invDet = 1 / DifferenceOfProducts(ata00, ata11, ata01, ata01);
-                    invDet = IsFinite(invDet) ? invDet : 0.f;
-
-                    Float atb0x = Dot(dpdu, dpdx), atb1x = Dot(dpdv, dpdx);
-                    Float atb0y = Dot(dpdu, dpdy), atb1y = Dot(dpdv, dpdy);
-
-                    dudx = DifferenceOfProducts(ata11, atb0x, ata01, atb1x) * invDet;
-                    dvdx = DifferenceOfProducts(ata00, atb1x, ata01, atb0x) * invDet;
-                    dudy = DifferenceOfProducts(ata11, atb0y, ata01, atb1y) * invDet;
-                    dvdy = DifferenceOfProducts(ata00, atb1y, ata01, atb0y) * invDet;
-
-                    dudx = IsFinite(dudx) ? Clamp(dudx, -1e8f, 1e8f) : 0.f;
-                    dvdx = IsFinite(dvdx) ? Clamp(dvdx, -1e8f, 1e8f) : 0.f;
-                    dudy = IsFinite(dudy) ? Clamp(dudy, -1e8f, 1e8f) : 0.f;
-                    dvdy = IsFinite(dvdy) ? Clamp(dvdy, -1e8f, 1e8f) : 0.f;
+                    WavefrontUVDifferentials(w.dpdu, w.dpdv, dpdx, dpdy, dudx, dudy,
+                                             dvdx, dvdy);
                 }
             }
 
@@ -1215,7 +1187,7 @@ class CPUTiledRunner {
                         intr.n,
                         intr.dpdu,
                         intr.dpdv,
-                        -r.ray.d,
+                        intr.wo,
                         intr.uv,
                         intr.material,
                         intr.shading.n,
@@ -1228,13 +1200,7 @@ class CPUTiledRunner {
                     continue;
                 }
 
-                Material material = intr.material;
-                const MixMaterial *mix = material.CastOrNullptr<MixMaterial>();
-                while (mix) {
-                    MaterialEvalContext ctx(intr);
-                    material = mix->ChooseMaterial(BasicTextureEvaluator(), ctx);
-                    mix = material.CastOrNullptr<MixMaterial>();
-                }
+                Material material = mixFilter.Resolve(intr);
 
                 if (!material) {
                     Ray newRay = intr.SpawnRay(r.ray.d);
@@ -1312,9 +1278,8 @@ class CPUTiledRunner {
     ConcreteSampler protoSampler;
     bool hasInfiniteLights;
     bool hasNullMaterial;
-    bool disableTexFilter;
+    WavefrontMixFilter mixFilter;
     bool disableWlJitter;
-    Float sppScale;
     pstd::array<uint8_t, Material::NumTags()> materialQueueMode;
 };
 

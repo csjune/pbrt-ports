@@ -8,6 +8,7 @@
 #include <pbrt/pbrt.h>
 
 #include <pbrt/base/sampler.h>
+#include <pbrt/cameras.h>
 #include <pbrt/film.h>
 #include <pbrt/lightsamplers.h>
 #include <pbrt/materials.h>
@@ -360,10 +361,100 @@ struct MaterialEvalWorkItem {
 
 #include "wavefront_workitems_soa.h"
 
+// A mix amount is a texture too. Use the geometric tangent frame for the
+// footprint both here and when evaluating the selected material.
+PBRT_CPU_GPU inline void WavefrontUVDifferentials(
+    Vector3f dpdu, Vector3f dpdv, Vector3f dpdx, Vector3f dpdy, Float &dudx,
+    Float &dudy, Float &dvdx, Float &dvdy) {
+    // Estimate screen-space change in $(u,v)$
+    // Compute $\transpose{\XFORM{A}} \XFORM{A}$ and its determinant
+    Float ata00 = Dot(dpdu, dpdu), ata01 = Dot(dpdu, dpdv);
+    Float ata11 = Dot(dpdv, dpdv);
+    Float invDet = 1 / DifferenceOfProducts(ata00, ata11, ata01, ata01);
+    invDet = IsFinite(invDet) ? invDet : 0.f;
+
+    // Compute $\transpose{\XFORM{A}} \VEC{b}$ for $x$ and $y$
+    Float atb0x = Dot(dpdu, dpdx), atb1x = Dot(dpdv, dpdx);
+    Float atb0y = Dot(dpdu, dpdy), atb1y = Dot(dpdv, dpdy);
+
+    // Compute $u$ and $v$ derivatives with respect to $x$ and $y$
+    dudx = DifferenceOfProducts(ata11, atb0x, ata01, atb1x) * invDet;
+    dvdx = DifferenceOfProducts(ata00, atb1x, ata01, atb0x) * invDet;
+    dudy = DifferenceOfProducts(ata11, atb0y, ata01, atb1y) * invDet;
+    dvdy = DifferenceOfProducts(ata00, atb1y, ata01, atb0y) * invDet;
+
+    // Clamp derivatives of $u$ and $v$ to reasonable values
+    dudx = IsFinite(dudx) ? Clamp(dudx, -1e8f, 1e8f) : 0.f;
+    dvdx = IsFinite(dvdx) ? Clamp(dvdx, -1e8f, 1e8f) : 0.f;
+    dudy = IsFinite(dudy) ? Clamp(dudy, -1e8f, 1e8f) : 0.f;
+    dvdy = IsFinite(dvdy) ? Clamp(dvdy, -1e8f, 1e8f) : 0.f;
+}
+
+// Per queue (or tiled runner), not per ray. OptiX closest-hit programs do
+// not link the renderer's options, so compute the scale on the host.
+struct WavefrontMixFilter {
+    WavefrontMixFilter() = default;
+    WavefrontMixFilter(Camera camera, int samplesPerPixel) : camera(camera) {
+        if (!GetOptions().disableTextureFiltering)
+            sppScale = GetOptions().disablePixelJitter
+                           ? Float(1)
+                           : ComputeRayDiffScale(samplesPerPixel);
+    }
+
+    PBRT_CPU_GPU
+    Material Resolve(const SurfaceInteraction &si) const {
+        if (!si.material.Is<MixMaterial>())
+            return si.material;
+        return Resolve(si.material, MaterialEvalContext(si), si.dpdu, si.dpdv, si.time);
+    }
+
+    PBRT_CPU_GPU
+    Material Resolve(const MediumSampleWorkItem &w) const {
+        if (!w.material.Is<MixMaterial>())
+            return w.material;
+        MaterialEvalContext ctx;
+        ctx.p = Point3f(w.pi);
+        ctx.n = w.n;
+        ctx.wo = w.wo;
+        ctx.uv = w.uv;
+        ctx.ns = w.ns;
+        ctx.dpdus = w.dpdus;
+        ctx.faceIndex = w.faceIndex;
+        return Resolve(w.material, ctx, w.dpdu, w.dpdv, w.ray.time);
+    }
+
+    Camera camera;
+    Float sppScale = 0;
+    Transform movingFromCamera;
+
+  private:
+    PBRT_CPU_GPU
+    Material Resolve(Material material, MaterialEvalContext ctx, Vector3f dpdu,
+                     Vector3f dpdv, Float time) const {
+        ctx.dpdx = ctx.dpdy = Vector3f(0, 0, 0);
+        ctx.dudx = ctx.dudy = ctx.dvdx = ctx.dvdy = 0;
+        bool needFootprint = sppScale > 0;
+        while (const MixMaterial *mix = material.CastOrNullptr<MixMaterial>()) {
+            if (needFootprint && mix->AmountNeedsDifferentials()) {
+                Point3f p = movingFromCamera.ApplyInverse(ctx.p);
+                Normal3f n = movingFromCamera.ApplyInverse(ctx.n);
+                Approximate_dp_dxy_Scaled(camera, p, n, time, sppScale, &ctx.dpdx,
+                                          &ctx.dpdy);
+                WavefrontUVDifferentials(dpdu, dpdv, ctx.dpdx, ctx.dpdy, ctx.dudx,
+                                         ctx.dudy, ctx.dvdx, ctx.dvdy);
+                needFootprint = false;
+            }
+            material = mix->ChooseMaterial(BasicTextureEvaluator(), ctx);
+        }
+        return material;
+    }
+};
+
 // RayQueue Definition
 class RayQueue : public WorkQueue<RayWorkItem> {
   public:
     using WorkQueue::WorkQueue;
+    WavefrontMixFilter mixFilter;
     // RayQueue Public Methods
     PBRT_CPU_GPU
     int PushCameraRay(const Ray &ray, const SampledWavelengths &lambda, int pixelIndex);

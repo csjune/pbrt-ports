@@ -199,23 +199,14 @@ public static partial class Util
                 r_l = r.r_l, pixelIndex = r.pixelIndex, prevIntrCtx = r.prevIntrCtx,
                 specularBounce = r.specularBounce, anyNonSpecularBounces = r.anyNonSpecularBounces,
                 etaScale = r.etaScale, areaLight = intr.areaLight, pi = intr.pi, n = intr.n, dpdu = intr.dpdu,
-                dpdv = intr.dpdv, wo = -r.ray.d, uv = intr.uv, material = intr.material, ns = intr.shading.n,
+                dpdv = intr.dpdv, wo = intr.wo, uv = intr.uv, material = intr.material, ns = intr.shading.n,
                 dpdus = intr.shading.dpdu, dpdvs = intr.shading.dpdv, dndus = intr.shading.dndu,
                 dndvs = intr.shading.dndv, faceIndex = intr.faceIndex, mediumInterface = mediumInterface
             });
             return;
         }
 
-        // FIXME: this is all basically duplicate code w/medium.cpp
-        Material? material = intr.material;
-
-        MixMaterial? mix = material as MixMaterial;
-        while (mix != null)
-        {
-            MaterialEvalContext ctx = new(intr);
-            material = mix.ChooseMaterial(new BasicTextureEvaluator(), ctx);
-            mix = material as MixMaterial;
-        }
+        Material? material = nextRayQueue.mixFilter.Resolve(in intr);
 
         if (material == null)
         {

@@ -38,6 +38,7 @@ constexpr i32 WF_MAX_BATCH_CAP  = 4096;
 enum : u8 {
     WF_FLAG_SPECULAR     = 1u << 0,
     WF_FLAG_ANY_NON_SPEC = 1u << 1,
+    WF_FLAG_MIX_RESOLVED = 1u << 2, /* local to the material queue */
 };
 
 PBRT_INLINE u64 wf_sampler_capture_state(const PbrtSampler *s) {
@@ -264,7 +265,6 @@ typedef struct WfRenderCtx {
     bool                    regularize;
     bool                    disable_pixel_jitter;
     bool                    disable_wl_jitter;
-    bool                    disable_tex_filter;
     bool                    has_media;
     bool                    has_interface;
     bool                    has_subsurface;
@@ -556,27 +556,6 @@ PBRT_INLINE void wf_shadow_q_push(WfShadowRayQueue *q, i32 cap, Ray ray, Float t
     q->swl[i]       = swl;
 }
 
-PBRT_INLINE PbrtMaterialKind wf_resolve_material(const PbrtScene *scene, SurfaceInteraction *si) {
-    if (PBRT_UNLIKELY(scene->force_diffuse)) {
-        i32 mid = pbrt_material_resolve_mix(&scene->materials, &scene->textures,
-                                            si->material_id, si, -PBRT_F(1.0));
-        si->material_id = mid;
-        return pbrt_material_is_transparent(&scene->materials, mid)
-               ? PBRT_MAT_NONE
-               : PBRT_MAT_DIFFUSE;
-    }
-    const PbrtMaterial *m = pbrt_mat_store_get(&scene->materials, si->material_id);
-    if (PBRT_UNLIKELY(m && m->kind == PBRT_MAT_MIX)) {
-        i32 mid = pbrt_material_resolve_mix(&scene->materials, &scene->textures,
-                                            si->material_id, si, -PBRT_F(1.0));
-        si->material_id = mid;
-        m = pbrt_mat_store_get(&scene->materials, mid);
-    }
-    if (PBRT_UNLIKELY(!m || m->kind == PBRT_MAT_NONE || m->kind == PBRT_MAT_MIX))
-        return PBRT_MAT_NONE;
-    return m->kind;
-}
-
 /* Shared routing for a surface hit (used by both Stage 2 Intersect & Stage 3 Unscattered Medium) */
 static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState *st,
                                  WfRayQueue *next_rays, Ray ray, SurfaceInteraction *si,
@@ -585,8 +564,11 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
                                  SampledWavelengths swl, Float eta_scale, u8 flags,
                                  PbrtLightSampleCtx prev_ctx) {
     const PbrtScene *scene = ctx->scene;
+    /* Hash the mix with the intersection's wo, before restoring the
+     * medium queue's direction for emission and BSDF evaluation. */
+    i32 original = si->material_id;
+    PbrtMaterialKind mk = wf_resolve_material(scene, si, ctx->spp_diff_scale);
     if (ctx->has_media) wf_prepare_surface_hit(si, ray);
-    PbrtMaterialKind mk = wf_resolve_material(scene, si);
 
     /* Transparent "interface" boundary: skip without incrementing depth! */
     if (mk == PBRT_MAT_NONE) {
@@ -608,6 +590,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
     if (depth >= ctx->max_depth && !(depth == 0 && ctx->init_vis_surf))
         return;
 
+    if (si->material_id != original) flags |= WF_FLAG_MIX_RESOLVED;
     wf_mat_q_push(&st->mat_q, st->cap, mk, si, depth, pixel_idx,
                   beta, r_u, swl, eta_scale, flags);
 }
@@ -705,7 +688,8 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
                 continue;
             }
 
-            PbrtMaterialKind mk = wf_resolve_material(scene, si);
+            i32 original = si->material_id;
+            PbrtMaterialKind mk = wf_resolve_material(scene, si, ctx->spp_diff_scale);
             i32 depth = cur_rays->depth[i];
             u32 pidx = cur_rays->pixel_idx[i];
             u8 flags = cur_rays->flags[i];
@@ -734,6 +718,7 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
             if (PBRT_LIKELY(slot < st->cap)) {
                 u8 k = (u8)mk;
                 mq->mat_kind[slot]  = k;
+                if (si->material_id != original) flags |= WF_FLAG_MIX_RESOLVED;
                 mq->flags[slot]     = flags;
                 mq->depth[slot]     = depth;
                 mq->pixel_idx[slot] = pidx;
@@ -1244,7 +1229,7 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
         bool any_non_spec = (flags & WF_FLAG_ANY_NON_SPEC) != 0u;
 
         /* 1. Texture & GBuffer differentials (only when needed) */
-        bool need_diffs = !ctx->disable_tex_filter &&
+        bool need_diffs = ctx->spp_diff_scale > 0 && !(flags & WF_FLAG_MIX_RESOLVED) &&
                           ((ctx->init_vis_surf && depth == 0) ||
                            (si->material_id >= 0 &&
                             si->material_id < scene->materials.n_materials &&
@@ -1586,7 +1571,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             bool hit = pbrt_scene_intersect(scene, ray, t_max, PBRT_ALPHA_U_HASH, &si, &t_hit);
 
             if (hit) {
-                PbrtMaterialKind mk = wf_resolve_material(scene, &si);
+                PbrtMaterialKind mk = wf_resolve_material(scene, &si, 0);
                 if (mk != PBRT_MAT_NONE) {
                     T_ray = spec_zero();
                     break;
@@ -1997,13 +1982,11 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
         .n_tiles_x            = n_tiles_x,
         .n_tiles_y            = n_tiles_y,
         .pixel_bounds         = pb,
-        .spp_diff_scale       = disable_pixel_jitter
-                                ? PBRT_F(1.0)
+        .spp_diff_scale       = disable_tex_filter ? 0 : disable_pixel_jitter ? PBRT_F(1.0)
                                 : cf_max(PBRT_F(0.125), PBRT_F(1.0) / cf_sqrt((Float)spp)),
         .regularize           = scene->integrator.regularize,
         .disable_pixel_jitter = disable_pixel_jitter,
         .disable_wl_jitter    = disable_wl_jitter,
-        .disable_tex_filter   = disable_tex_filter,
         .has_media            = has_media,
         .has_interface        = has_interface,
         .has_subsurface       = has_subsurface,

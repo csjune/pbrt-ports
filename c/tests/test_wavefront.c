@@ -769,6 +769,49 @@ static void test_signed_filter_batch(void) {
     EXPECT_TRUE(pixel.rgb_sum[0] == 0 && pixel.rgb_sum[1] == -1 && pixel.rgb_sum[2] == 3);
 }
 
+static void test_wavefront_mix_footprint(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+        "Camera \"orthographic\"\n"
+        "WorldBegin\n"
+        "Texture \"mask\" \"float\" \"checkerboard\" \"float tex1\" 0 \"float tex2\" 4\n"
+        "MakeNamedMaterial \"empty\" \"string type\" \"interface\"\n"
+        "MakeNamedMaterial \"solid\" \"string type\" \"diffuse\"\n"
+        "MakeNamedMaterial \"inner\" \"string type\" \"mix\" \"string materials\" [\"empty\" \"solid\"] \"texture amount\" \"mask\"\n"
+        "Material \"mix\" \"string materials\" [\"empty\" \"inner\"] \"float amount\" 1\n"
+        "Shape \"disk\"\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    bool parsed = pbrt_scene_build_string(src, sizeof(src) - 1, "mix.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(parsed);
+    if (!parsed) return;
+
+    /* Point sampling selects the interface; the filtered checker selects
+     * diffuse. Neither the outer constant nor the shading frame sets the footprint. */
+    i32 outer = scene.materials.n_materials - 1;
+    SurfaceInteraction si = {};
+    si.p = vec3(0, 0, 2);
+    si.wo = vec3(0, 0, -1);
+    si.n = vec3(0, 0, 1);
+    si.dpdu = vec3(.0625f, 0, 0);
+    si.dpdv = vec3(0, .0625f, 0);
+    si.uv = vec2(.25f, .25f);
+    si.shading.n = vec3(1, 0, 0);
+    si.shading.dpdu = vec3(0, 128, 0);
+    si.shading.dpdv = vec3(0, 0, 128);
+    for (int force = 0; force < 2; ++force) {
+        scene.force_diffuse = force != 0;
+        si.material_id = outer;
+        EXPECT_EQ_I64(wf_resolve_material(&scene, &si, .5f), PBRT_MAT_DIFFUSE);
+        EXPECT_TRUE(si.dudx == 2 && si.dvdy == -2);
+        si.material_id = outer;
+        EXPECT_EQ_I64(wf_resolve_material(&scene, &si, 0), PBRT_MAT_NONE);
+        EXPECT_TRUE(si.dudx == 0 && si.dvdy == 0);
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_wavefront_camera_footprint(void) {
     const char src[] =
         "Film \"rgb\" \"integer xresolution\" 24 \"integer yresolution\" 16\n"
@@ -1170,6 +1213,8 @@ int c_main(int argc, char **argv) {
         TEST_RUN(subsurface_dimensions);
     if (!filter || c_streq(filter, "signed_batch"))
         TEST_RUN(signed_filter_batch);
+    if (!filter || c_streq(filter, "mix_footprint"))
+        TEST_RUN(wavefront_mix_footprint);
     if (!filter || c_streq(filter, "camera_sample")) {
         TEST_RUN(wavefront_camera_footprint);
         TEST_RUN(wavefront_camera_sample);

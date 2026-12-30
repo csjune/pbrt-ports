@@ -381,6 +381,7 @@ public sealed partial class WavefrontPathIntegrator
                     // Reset queues before tracing rays
                     RayQueue nextQueue = NextRayQueue(wavefrontDepth);
                     nextQueue.Reset();
+                    nextQueue.mixFilter = new WavefrontMixFilter(camera, samplesPerPixel, cameraMotion);
                     shadowRayQueue.Reset();
                     // Reset queues before tracing next batch of rays
                     mediumSampleQueue?.Reset();

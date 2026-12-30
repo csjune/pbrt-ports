@@ -341,9 +341,62 @@ public static partial class Util
         });
 }
 
+// Mix amounts need the same camera footprint as a selected material. For
+// unscattered medium hits reconstruct the geometric, not the shading, frame.
+internal readonly struct WavefrontMixFilter(Camera camera, int samplesPerPixel, Transform? motion = null)
+{
+    internal Material? Resolve(in SurfaceInteraction si) =>
+        si.material is MixMaterial ? ResolveMix(si) : si.material;
+
+    internal Material? Resolve(in MediumSampleWorkItem w)
+    {
+        if (w.material is not MixMaterial)
+            return w.material;
+        return ResolveMix(new SurfaceInteraction
+        {
+            material = w.material, pi = w.pi, time = w.ray.time, wo = w.wo, n = w.n, uv = w.uv,
+            dpdu = w.dpdu, dpdv = w.dpdv, faceIndex = w.faceIndex,
+            shading = new() { n = w.ns, dpdu = w.dpdus, dpdv = w.dpdvs, dndu = w.dndus, dndv = w.dndvs }
+        });
+    }
+
+    private Material? ResolveMix(SurfaceInteraction si)
+    {
+        Material? material = si.material;
+        bool computed = false;
+        while (material is MixMaterial mix)
+        {
+            if (mix.HasConstAmount)
+            {
+                material = mix.ChooseMaterialConst(si.p(), si.wo);
+                continue;
+            }
+            if (!computed)
+            {
+                Point3fi pi = si.pi;
+                Normal3f n = si.n;
+                if (motion != null)
+                {
+                    si.pi = new Point3fi(motion.ApplyInverse(si.p()));
+                    si.n = motion.ApplyInverse(n);
+                }
+                si.ComputeDifferentials(default, camera, samplesPerPixel);
+                si.pi = pi;
+                si.n = n;
+                computed = true;
+            }
+            MaterialEvalContext ctx = new(in si);
+            material = mix.ChooseMaterial(new BasicTextureEvaluator(), in ctx);
+        }
+        return material;
+    }
+}
+
 // RayQueue Definition
 public sealed class RayQueue(int n) : WorkQueue<RayWorkItem>(n)
 {
+    internal WavefrontMixFilter mixFilter;
+
     // RayQueue Public Methods
     public int PushCameraRay(in Ray ray, in SampledWavelengths lambda, int pixelIndex)
     {

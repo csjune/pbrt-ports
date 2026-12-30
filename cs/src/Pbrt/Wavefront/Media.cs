@@ -205,22 +205,7 @@ public sealed partial class WavefrontPathIntegrator
                     continue;
                 }
 
-                Material? material = w.material;
-                while (material is MixMaterial mix)
-                {
-                    if (mix.HasConstAmount)
-                        material = mix.ChooseMaterialConst(new Point3f(w.pi), w.wo);
-                    else
-                    {
-                        SurfaceInteraction intr = new(w.pi, w.uv, w.wo, w.dpdus, w.dpdvs, w.dndus, w.dndvs, ray.time,
-                                                      false /* flip normal */)
-                        {
-                            faceIndex = w.faceIndex
-                        };
-                        MaterialEvalContext ctx = new(intr);
-                        material = mix.ChooseMaterial(new BasicTextureEvaluator(), ctx);
-                    }
-                }
+                Material? material = nextRayQueue.mixFilter.Resolve(in w);
 
                 if (material == null)
                 {

@@ -72,6 +72,7 @@ const wf_max_batch_cap: i32 = 4096;
 
 const wf_flag_specular: u8 = 1 << 0;
 const wf_flag_any_non_spec: u8 = 1 << 1;
+const wf_flag_mix_resolved: u8 = 1 << 2; // local to the material queue
 
 const WfRaySamples = struct {
     direct_uc: Float = 0.0,
@@ -393,7 +394,6 @@ const WfRenderCtx = struct {
     regularize: bool,
     disable_pixel_jitter: bool,
     disable_wl_jitter: bool,
-    disable_tex_filter: bool,
     has_media: bool,
     has_interface: bool,
     has_subsurface: bool,
@@ -774,19 +774,28 @@ inline fn shadowQPush(
     q.swl[idx] = swl;
 }
 
-inline fn resolveMaterial(scene: *const sc.Scene, si: *SurfaceInteraction) MaterialKind {
-    if (scene.force_diffuse) {
-        @branchHint(.unlikely);
-        const mid = scene.materials.resolveMix(&scene.textures, si.material_id, si, -1.0);
-        si.material_id = mid;
-        return if (scene.materials.isTransparent(mid)) .none else .diffuse;
-    }
+// The geometric footprint filters every nested amount and the selected
+// child. A zero scale disables filtering, including on shadow queries.
+inline fn resolveMaterial(scene: *const sc.Scene, si: *SurfaceInteraction, diff_scale: Float) MaterialKind {
     var m = scene.materials.get(si.material_id);
     if (m != null and m.?.kind() == .mix) {
         @branchHint(.unlikely);
-        const mid = scene.materials.resolveMix(&scene.textures, si.material_id, si, -1.0);
-        si.material_id = mid;
-        m = scene.materials.get(mid);
+        if (diff_scale > 0) {
+            fc.approximateDifferentials(si, &scene.camera, diff_scale);
+        } else {
+            si.dpdx = Vec3.zero();
+            si.dpdy = Vec3.zero();
+            si.dudx = 0;
+            si.dudy = 0;
+            si.dvdx = 0;
+            si.dvdy = 0;
+        }
+        si.material_id = scene.materials.resolveMix(&scene.textures, si.material_id, si, -1.0);
+        m = scene.materials.get(si.material_id);
+    }
+    if (scene.force_diffuse) {
+        @branchHint(.unlikely);
+        return if (scene.materials.isTransparent(si.material_id)) .none else .diffuse;
     }
     if (m == null) {
         @branchHint(.unlikely);
@@ -828,9 +837,10 @@ fn routeSurfaceHit(
     prev_ctx: LightSampleContext,
 ) void {
     const scene = ctx.scene;
-    if (ctx.has_media) prepareSurfaceHit(si, ray);
+    // Hash with the intersection's wo before restoring the medium direction.
     const orig_mat_id = si.material_id;
-    const mk = resolveMaterial(scene, si);
+    const mk = resolveMaterial(scene, si, ctx.spp_diff_scale);
+    if (ctx.has_media) prepareSurfaceHit(si, ray);
 
     // Transparent "interface" boundary: skip without incrementing depth!
     if (mk == .none) {
@@ -891,7 +901,7 @@ fn routeSurfaceHit(
         r_u,
         swl,
         eta_scale,
-        flags,
+        if (si.material_id != orig_mat_id) flags | wf_flag_mix_resolved else flags,
     );
 }
 
@@ -1039,7 +1049,7 @@ fn stageIntersect(
             si.* = hit_info.si;
 
             const orig_mat_id = si.material_id;
-            const mk = resolveMaterial(scene, si);
+            const mk = resolveMaterial(scene, si, ctx.spp_diff_scale);
             const depth = cur_rays.depth[idx];
             const pidx = cur_rays.pixel_idx[idx];
             const flags = cur_rays.flags[idx];
@@ -1093,7 +1103,7 @@ fn stageIntersect(
                 @branchHint(.likely);
                 const k: u8 = @backingInt(mk);
                 mq.mat_kind[slot_u] = k;
-                mq.flags[slot_u] = flags;
+                mq.flags[slot_u] = if (si.material_id != orig_mat_id) flags | wf_flag_mix_resolved else flags;
                 if (mq.orig_mat_id.len > 0) {
                     mq.orig_mat_id[slot_u] = orig_mat_id;
                 }
@@ -1784,7 +1794,7 @@ fn evalMaterialBucket(
         const any_non_spec = (flags & wf_flag_any_non_spec) != 0;
 
         // Wavefront uses the camera's minimum footprint at every vertex.
-        const need_diffs = !ctx.disable_tex_filter and
+        const need_diffs = ctx.spp_diff_scale > 0 and (flags & wf_flag_mix_resolved) == 0 and
             ((ctx.init_vis_surf and depth == 0) or
                 (scene.materialDiffFlags(si.material_id) & sc.mat_diff_flag_needs_diffs) != 0);
         if (need_diffs) fc.approximateDifferentials(si, &scene.camera, ctx.spp_diff_scale);
@@ -2189,7 +2199,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
             var hit_si = SurfaceInteraction{};
             if (hit_opt) |h| {
                 hit_si = h.si;
-                const mk = resolveMaterial(scene, &hit_si);
+                const mk = resolveMaterial(scene, &hit_si, 0);
                 if (mk != .none) {
                     T_ray = spec.specZero();
                     break;
@@ -2758,14 +2768,15 @@ pub fn integrateWavefront(
         .n_tiles_x = n_tiles_x,
         .n_tiles_y = n_tiles_y,
         .pixel_bounds = pb,
-        .spp_diff_scale = if (disable_pixel_jitter)
+        .spp_diff_scale = if (disable_tex_filter)
+            0
+        else if (disable_pixel_jitter)
             1.0
         else
             types.fmax(0.125, 1.0 / math.cfSqrt(@as(Float, @floatFromInt(spp)))),
         .regularize = scene.integrator.regularize,
         .disable_pixel_jitter = disable_pixel_jitter,
         .disable_wl_jitter = disable_wl_jitter,
-        .disable_tex_filter = disable_tex_filter,
         .has_media = has_media,
         .has_interface = has_interface,
         .has_subsurface = has_subsurface,
@@ -2940,6 +2951,44 @@ test "wavefront signed filter batches retain RGB and add in sample order" {
     pixel.add(bright, -1);
     pixel.storeExclusive(&dst);
     try t.expectEqual([3]f64{ 0, -1, 3 }, fc.FilmTilePixel.load(&dst).rgb_sum);
+}
+
+test "wavefront nested mix filters before choosing an interface or scattering child" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+        \\Camera "orthographic"
+        \\WorldBegin
+        \\Texture "mask" "float" "checkerboard" "float tex1" 0 "float tex2" 4
+        \\MakeNamedMaterial "empty" "string type" "interface"
+        \\MakeNamedMaterial "solid" "string type" "diffuse"
+        \\MakeNamedMaterial "inner" "string type" "mix" "string materials" ["empty" "solid"] "texture amount" "mask"
+        \\Material "mix" "string materials" ["empty" "inner"] "float amount" 1
+        \\Shape "disk"
+    ;
+    var scene = try sc.loadSceneString(t.allocator, src, "mix.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    const outer: i32 = @intCast(scene.materials.materials.items.len - 1);
+    var si = SurfaceInteraction{
+        .p = Vec3.init(0, 0, 2),
+        .wo = Vec3.init(0, 0, -1),
+        .n = Vec3.init(0, 0, 1),
+        .dpdu = Vec3.init(0.0625, 0, 0),
+        .dpdv = Vec3.init(0, 0.0625, 0),
+        .uv = Vec2.init(0.25, 0.25),
+    };
+    si.shading.n = Vec3.init(1, 0, 0);
+    si.shading.dpdu = Vec3.init(0, 128, 0);
+    si.shading.dpdv = Vec3.init(0, 0, 128);
+    for ([_]bool{ false, true }) |force| {
+        scene.force_diffuse = force;
+        si.material_id = outer;
+        try t.expectEqual(MaterialKind.diffuse, resolveMaterial(&scene, &si, 0.5));
+        try t.expect(si.dudx == 2 and si.dvdy == -2);
+        si.material_id = outer;
+        try t.expectEqual(MaterialKind.none, resolveMaterial(&scene, &si, 0));
+        try t.expect(si.dudx == 0 and si.dvdy == 0);
+    }
 }
 
 test "wavefront camera footprint uses the minimum differentials scaled by sample count" {

@@ -1,6 +1,32 @@
 #pragma once
 #include "core/sampling.h"
 #include "core/spectrum.h"
+#include "scene/scene.h"
+
+/* The same geometric footprint filters every nested amount and the selected
+ * child. A zero scale disables filtering, including on shadow queries. */
+PBRT_INLINE PbrtMaterialKind wf_resolve_material(const PbrtScene *scene, SurfaceInteraction *si,
+                                                  Float diff_scale) {
+    const PbrtMaterial *m = pbrt_mat_store_get(&scene->materials, si->material_id);
+    if (PBRT_UNLIKELY(m && m->kind == PBRT_MAT_MIX)) {
+        if (diff_scale > 0)
+            pbrt_si_approximate_differentials(si, &scene->camera, diff_scale);
+        else {
+            si->dpdx = si->dpdy = vec3_splat(0);
+            si->dudx = si->dudy = si->dvdx = si->dvdy = 0;
+        }
+        si->material_id = pbrt_material_resolve_mix(&scene->materials, &scene->textures,
+                                                    si->material_id, si, -PBRT_F(1.0));
+        m = pbrt_mat_store_get(&scene->materials, si->material_id);
+    }
+    if (PBRT_UNLIKELY(scene->force_diffuse))
+        return pbrt_material_is_transparent(&scene->materials, si->material_id)
+                   ? PBRT_MAT_NONE : PBRT_MAT_DIFFUSE;
+    if (PBRT_UNLIKELY(!m || m->kind == PBRT_MAT_NONE || m->kind == PBRT_MAT_MIX))
+        return PBRT_MAT_NONE;
+    return m->kind;
+}
+
 
 /* The medium queue keeps the original ray direction for emission MIS
  * and material evaluation. Surface intersections can renormalize wo. */

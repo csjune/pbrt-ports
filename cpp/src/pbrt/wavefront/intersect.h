@@ -74,7 +74,7 @@ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
                                                      intr.n,
                                                      intr.dpdu,
                                                      intr.dpdv,
-                                                     -r.ray.d,
+                                                     intr.wo,
                                                      intr.uv,
                                                      intr.material,
                                                      intr.shading.n,
@@ -87,15 +87,7 @@ inline PBRT_CPU_GPU void EnqueueWorkAfterIntersection(
         return;
     }
 
-    // FIXME: this is all basically duplicate code w/medium.cpp
-    Material material = intr.material;
-
-    const MixMaterial *mix = material.CastOrNullptr<MixMaterial>();
-    while (mix) {
-        MaterialEvalContext ctx(intr);
-        material = mix->ChooseMaterial(BasicTextureEvaluator(), ctx);
-        mix = material.CastOrNullptr<MixMaterial>();
-    }
+    Material material = nextRayQueue->mixFilter.Resolve(intr);
 
     if (!material) {
         PBRT_DBG("Enqueuing into medium transition queue: pixel index %d \n",

@@ -6,7 +6,11 @@
 
 #include <pbrt/pbrt.h>
 
+#include <pbrt/cameras.h>
+#include <pbrt/filters.h>
 #include <pbrt/media.h>
+#include <pbrt/util/colorspace.h>
+#include <pbrt/util/file.h>
 #include <pbrt/util/memory.h>
 #include <pbrt/wavefront/intersect.h>
 #include <pbrt/wavefront/workitems.h>
@@ -35,6 +39,78 @@ TEST(MaterialEvalWorkItem, CarriesPositionDifferentialsAndGeometricNormal) {
     };
     check(bump);
     check(material);
+}
+
+TEST(WavefrontMixFilter, NestedImageAmountUsesGeometricFootprint) {
+    BoxFilter filter(Vector2f(.5f, .5f));
+    PixelSensor sensor(RGBColorSpace::sRGB, nullptr, 1, {});
+    Point2i res(8, 8);
+    RGBFilm film(FilmBaseParameters(res, Bounds2i(Point2i(0, 0), res), &filter, 35,
+                                    &sensor, "test.exr"), RGBColorSpace::sRGB);
+    CameraBaseParameters base;
+    base.film = &film;
+    base.cameraTransform = CameraTransform(AnimatedTransform(Transform()));
+    OrthographicCamera camera(base, Bounds2f(Point2f(-1, -1), Point2f(1, 1)), 0, 4);
+
+    // At this UV the base texel is black, while the coarsest mip is almost
+    // white. Scaling by two makes the filtered choice independent of the hash.
+    Image image(PixelFormat::Float, Point2i(4, 4), {"R", "G", "B"});
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            for (int c = 0; c < 3; ++c)
+                image.SetChannel(Point2i(x, y), c, (x || y) ? 1 : 0);
+    const char *path = "wavefront-mix.pfm";
+    ASSERT_TRUE(image.Write(path));
+    UVMapping mapping;
+    FloatImageTexture amount(&mapping, path, {FilterFunction::Trilinear},
+                             WrapMode::Repeat, 2, false, ColorEncoding::Linear, {});
+    EXPECT_TRUE(RemoveFile(path));
+
+    DiffuseMaterial diffuse(nullptr, nullptr, nullptr);
+    Material leaves[2] = {nullptr, &diffuse};
+    MixMaterial inner(leaves, &amount, 1, 2);
+    FloatConstantTexture one(1);
+    Material branches[2] = {nullptr, &inner};
+    MixMaterial outer(branches, &one, 3, 4);
+
+    SurfaceInteraction si;
+    si.material = &outer;
+    si.pi = Point3fi(Point3f(0, 0, 2));
+    si.uv = Point2f(.125f, .875f);
+    si.wo = Vector3f(0, 0, -1);
+    si.n = Normal3f(0, 0, 1);
+    si.dpdu = Vector3f(.125f, 0, 0);
+    si.dpdv = Vector3f(0, .125f, 0);
+    si.shading.n = Normal3f(1, 0, 0);
+    si.shading.dpdu = Vector3f(0, 128, 0);
+    si.shading.dpdv = Vector3f(0, 0, 128);
+    si.time = .25f;
+    MediumSampleWorkItem w{};
+    w.material = si.material;
+    w.pi = si.pi;
+    w.n = si.n;
+    w.dpdu = si.dpdu;
+    w.dpdv = si.dpdv;
+    w.ns = si.shading.n;
+    w.dpdus = si.shading.dpdu;
+    w.dpdvs = si.shading.dpdv;
+    w.wo = si.wo;
+    w.uv = si.uv;
+    w.ray.time = si.time;
+
+    bool saved = Options->disableTextureFiltering;
+    for (bool disabled : {false, true}) {
+        Options->disableTextureFiltering = disabled;
+        WavefrontMixFilter mixFilter(&camera, 4);
+        si.ComputeDifferentials(RayDifferential(), &camera, 4);
+        Material reference = inner.ChooseMaterial(UniversalTextureEvaluator(), si);
+        EXPECT_EQ(!disabled, reference.Is<DiffuseMaterial>());
+        // Only the geometric data should reach the mix, not stale derivatives.
+        si.dudx = si.dvdy = disabled ? 1 : 0;
+        EXPECT_EQ(reference, mixFilter.Resolve(si));
+        EXPECT_EQ(reference, mixFilter.Resolve(w));
+    }
+    Options->disableTextureFiltering = saved;
 }
 
 TEST(MediumSampleQueue, PushRayWorkItemPreservesDepth) {

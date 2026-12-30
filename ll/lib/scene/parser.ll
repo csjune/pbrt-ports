@@ -446,44 +446,96 @@ none:
   ret ptr null
 }
 
-define internal i1 @attach_material_curve(ptr %mat, ptr captures(none) %param, i32 %channel) nounwind {
+%struct.PbrtSpectrumRef = type { ptr, i32, i32, ptr }
+; Each texture owns an immutable, separately allocated curve. A material
+; keeps only a list node referring to that curve, even after array growth.
+define internal i1 @attach_material_curve(ptr captures(none) %ctx, ptr %mat, ptr captures(none) %param, i32 %channel) nounwind {
 entry:
   %head = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 26
   %next = load ptr, ptr %head, align 8
-  %node = call ptr @new_spectrum_curve(ptr %param, i32 %channel, ptr %next)
-  %ok = icmp ne ptr %node, null
-  %selected = select i1 %ok, ptr %node, ptr %next
+  %missing = icmp eq ptr %param, null
+  br i1 %missing, label %none, label %check
+check:
+  %kind = load i32, ptr %param, align 4
+  %texture = icmp eq i32 %kind, 7
+  %texturable = icmp ne ptr %ctx, null
+  %lookup = and i1 %texture, %texturable
+  br i1 %lookup, label %find, label %direct
+find:
+  %namep = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 5
+  %name = load ptr, ptr %namep, align 8
+  %tablep = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 6
+  %countp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 7
+  %table = load ptr, ptr %tablep, align 8
+  %count = load i32, ptr %countp, align 4
+  %id = call i32 @name_table_find(ptr %table, i32 %count, ptr %name)
+  %sc = load ptr, ptr %ctx, align 8
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %n = load i32, ptr %np, align 4
+  %found = icmp ult i32 %id, %n
+  br i1 %found, label %inspect, label %none
+inspect:
+  %texp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %texs = load ptr, ptr %texp, align 8
+  %tex = getelementptr %struct.PbrtTexture, ptr %texs, i32 %id
+  %tex_kind = load i32, ptr %tex, align 4
+  %constant = icmp eq i32 %tex_kind, 13
+  %extra = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 8
+  %curve = load ptr, ptr %extra, align 8
+  %has_curve = icmp ne ptr %curve, null
+  %valid = and i1 %constant, %has_curve
+  br i1 %valid, label %ref, label %none
+ref:
+  %end = getelementptr %struct.PbrtSpectrumRef, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  %node = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
+  %allocated = icmp ne ptr %node, null
+  br i1 %allocated, label %link, label %none
+link:
+  %slotp = getelementptr %struct.PbrtSpectrumRef, ptr %node, i64 0, i32 1
+  %targetp = getelementptr %struct.PbrtSpectrumRef, ptr %node, i64 0, i32 3
+  store ptr %next, ptr %node, align 8
+  store i32 %channel, ptr %slotp, align 4
+  ; Zero count identifies a borrowed constant texture.
+  store ptr %curve, ptr %targetp, align 8
+  br label %save
+direct:
+  %owned = call ptr @new_spectrum_curve(ptr %param, i32 %channel, ptr %next)
+  %ok = icmp ne ptr %owned, null
+  br i1 %ok, label %save, label %none
+save:
+  %selected = phi ptr [ %node, %link ], [ %owned, %direct ]
   store ptr %selected, ptr %head, align 8
-  ret i1 %ok
+  ret i1 true
+none:
+  ret i1 false
 }
 
 ; Conductors use -2-id only for built-in eta/k tables. A user curve
 ; lives exclusively in its own material channel, outside the ID namespace.
 ; Negative tags cannot be mistaken for texture indices. Missing parameters
 ; use the corresponding copper curve independently; explicit RGB stays RGB.
-define internal i32 @conductor_curve(ptr captures(none) %param, ptr %fallback, ptr %mat, i32 %channel) nounwind {
+define internal i32 @conductor_curve(ptr captures(none) %ctx, ptr captures(none) %param, ptr %fallback, ptr %mat, i32 %channel) nounwind {
 entry:
   %missing = icmp eq ptr %param, null
   br i1 %missing, label %lookup, label %check
 check:
   %kind = load i32, ptr %param, align 4
   %spectral = icmp eq i32 %kind, 8
-  br i1 %spectral, label %spectrum, label %other
+  br i1 %spectral, label %spectrum, label %user
 spectrum:
   %p = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 5
   %name = load ptr, ptr %p, align 8
   %named = icmp ne ptr %name, null
   br i1 %named, label %lookup, label %user
 user:
-  call i1 @attach_material_curve(ptr %mat, ptr %param, i32 %channel)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %param, i32 %channel)
   ret i32 -1
 lookup:
   %key = phi ptr [ %fallback, %entry ], [ %name, %spectrum ]
   %id = call i32 @pbrt_find_named_spectrum_id(ptr %key)
   %tag = sub i32 -2, %id
   ret i32 %tag
-other:
-  ret i32 -1
 }
 
 ; Bit 8 signals dispersion to the integrators. The curve owns its full
@@ -491,7 +543,7 @@ other:
 define internal void @parser_pack_spectral_eta(ptr %pl, ptr %key, ptr %mat) nounwind {
 entry:
   %p = call ptr @pbrt_pl_find(ptr %pl, ptr %key)
-  %added = call i1 @attach_material_curve(ptr %mat, ptr %p, i32 2)
+  %added = call i1 @attach_material_curve(ptr null, ptr %mat, ptr %p, i32 2)
   br i1 %added, label %mark, label %done
 mark:
   %flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
@@ -3961,8 +4013,8 @@ m_cond_ref:
   %ck_ref = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %c_ref_v)
   br label %m_cond_st
 m_cond_ek:
-  %curve_eta = call i32 @conductor_curve(ptr %c_p_eta, ptr @k_cu_eta, ptr %mat, i32 0)
-  %curve_k = call i32 @conductor_curve(ptr %c_p_k, ptr @k_cu_k, ptr %mat, i32 1)
+  %curve_eta = call i32 @conductor_curve(ptr %ctx, ptr %c_p_eta, ptr @k_cu_eta, ptr %mat, i32 0)
+  %curve_k = call i32 @conductor_curve(ptr %ctx, ptr %c_p_k, ptr @k_cu_k, ptr %mat, i32 1)
   store i32 %curve_eta, ptr %f2, align 4
   store i32 %curve_k, ptr %f3, align 4
   store i32 -1, ptr %f1, align 4
@@ -4030,7 +4082,7 @@ m_cd:
   %cd_r_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %rgb_cs)
   store ptr %cd_r_cs, ptr %rgb0_slot, align 8
   %cd_a_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_albedo)
-  call i1 @attach_material_curve(ptr %mat, ptr %cd_a_curve, i32 3)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %cd_a_curve, i32 3)
   %cd_a = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_albedo, %struct.Vec3f %blk)
   %cd_a_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_albedo, ptr %rgb_cs)
   store ptr %cd_a_cs, ptr %rgb2_slot, align 8
@@ -4103,8 +4155,8 @@ m_cc_ref:
 m_cc_ek:
   %cc_pe = select i1 %cc_ne1, ptr %cc_pe0, ptr %cc_pe1
   %cc_pk = select i1 %cc_nk1, ptr %cc_pk0, ptr %cc_pk1
-  %cc_curve_eta = call i32 @conductor_curve(ptr %cc_pe, ptr @k_cu_eta, ptr %mat, i32 0)
-  %cc_curve_k = call i32 @conductor_curve(ptr %cc_pk, ptr @k_cu_k, ptr %mat, i32 1)
+  %cc_curve_eta = call i32 @conductor_curve(ptr %ctx, ptr %cc_pe, ptr @k_cu_eta, ptr %mat, i32 0)
+  %cc_curve_k = call i32 @conductor_curve(ptr %ctx, ptr %cc_pk, ptr @k_cu_k, ptr %mat, i32 1)
   store i32 %cc_curve_eta, ptr %f2, align 4
   store i32 %cc_curve_k, ptr %f3, align 4
   store i32 -1, ptr %f1, align 4
@@ -4123,7 +4175,7 @@ m_cc_st:
   %cce = phi %struct.Vec3f [ %cce_r, %m_cc_ref ], [ %cce_e, %m_cc_ek ]
   %cck = phi %struct.Vec3f [ %cck_r, %m_cc_ref ], [ %cck_e, %m_cc_ek ]
   %cca_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_albedo)
-  call i1 @attach_material_curve(ptr %mat, ptr %cca_curve, i32 3)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %cca_curve, i32 3)
   %cca = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_albedo, %struct.Vec3f %blk)
   %cca_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_albedo, ptr %rgb_cs)
   store ptr %cca_cs, ptr %rgb2_slot, align 8
@@ -4216,7 +4268,7 @@ m_hair:
   br i1 %h_has_sa, label %m_hair_sa, label %m_hair_chk_col
 
 m_hair_sa:
-  call i1 @attach_material_curve(ptr %mat, ptr %h_p_sa, i32 1)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %h_p_sa, i32 1)
   %h_sa = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %blk)
   %h_sa_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_a, ptr %rgb_cs)
   store ptr %h_sa_cs, ptr %rgb1_slot, align 8
@@ -4237,7 +4289,7 @@ m_hair_chk_col:
 m_hair_col:
   %h_col_k = select i1 %h_has_ref, ptr @k_reflectance, ptr @k_color
   %h_col_curve = call ptr @pbrt_pl_find(ptr %pl, ptr %h_col_k)
-  call i1 @attach_material_curve(ptr %mat, ptr %h_col_curve, i32 1)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %h_col_curve, i32 1)
   %h_col = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr %h_col_k, %struct.Vec3f %grey)
   %h_col_cs = call ptr @literal_rgb_space(ptr %pl, ptr %h_col_k, ptr %rgb_cs)
   store ptr %h_col_cs, ptr %rgb1_slot, align 8
@@ -4360,11 +4412,11 @@ sss_chk_sig:
   %has_sig = or i1 %has_sa, %has_ss
   br i1 %has_sig, label %sss_rd_sig, label %sss_chk_ref
 sss_rd_sig:
-  call i1 @attach_material_curve(ptr %mat, ptr %p_sa, i32 0)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %p_sa, i32 0)
   %sa_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %sss_def_sa)
   %sa_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_a, ptr %rgb_cs)
   store ptr %sa_pl0_cs, ptr %rgb0_slot, align 8
-  call i1 @attach_material_curve(ptr %mat, ptr %p_ss, i32 1)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %p_ss, i32 1)
   %ss_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %sss_def_ss)
   %ss_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_s, ptr %rgb_cs)
   store ptr %ss_pl0_cs, ptr %rgb1_slot, align 8
@@ -4382,7 +4434,7 @@ sss_rd_ref:
   store ptr %rf_pl_cs, ptr %rgb0_slot, align 8
   %sss_one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
   %mfp_pl0_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_mfp)
-  call i1 @attach_material_curve(ptr %mat, ptr %mfp_pl0_curve, i32 1)
+  call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %mfp_pl0_curve, i32 1)
   %mfp_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_mfp, %struct.Vec3f %sss_one)
   %mfp_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_mfp, ptr %rgb_cs)
   store ptr %mfp_pl0_cs, ptr %rgb1_slot, align 8

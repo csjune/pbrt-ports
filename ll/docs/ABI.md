@@ -297,7 +297,10 @@ conductor eta and k, or subsurface absorption and scattering. Channel 1
 also holds hair absorption or reflectance, or subsurface mean free path,
 depending on material mode. Channels 2 and 3 hold interface eta and
 coating albedo. A negative count encodes a built-in ID as -1-id and needs
-no trailing pairs. Bit 8 of field 12 signals a spectrally varying dielectric
+no trailing pairs. A zero count denotes a 24-byte reference node with a
+pointer at byte 16 to the immutable curve owned by a constant texture.
+Only the texture releases that curve. Each material releases its own nodes.
+Bit 8 of field 12 signals a spectrally varying dielectric
 eta. The full built-in ID or the original user table lives in channel 2.
 User tables return zero immediately outside their original endpoints.
 Zero eta falls back to one.

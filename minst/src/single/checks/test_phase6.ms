@@ -838,7 +838,7 @@ fn t_p6_material_spectra() {
     scene.scene_init(sc)
     let status = parser.parse_scene_file(mem.literal("tests/data/spectrum/materials.pbrt"), sc)
     let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
-    let parsed = status != 0 && nm == 9
+    let parsed = status != 0 && nm == 17
     p6_check(parsed)
     if parsed {
         let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -848,12 +848,15 @@ fn t_p6_material_spectra() {
         let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
         let uv = rec.Vec2f { x: 0.5, y: 0.5 }
         let wl = rec.F32x4 { x: 449.5, y: 465.5, z: 635.0, w: 650.5 }
-        var i: i32 = 1
-        while i < nm {
-            let mat = mats + i as usize * layout.PBRT_MATERIAL_SIZE
+        // The second group uses named constant textures. The fifth entry
+        // tests a conductor in that group and bilinear interpolation in the first.
+        var index: i32 = 1
+        while index < nm {
+            let i = if index > 8 { index - 8 } else { index }
+            let mat = mats + index as usize * layout.PBRT_MATERIAL_SIZE
             bxdf.material_bake(mat, texs, nt)
             if i < 6 || i == 8 {
-                let ready = bxdf.bsdf_prepare(mats, i, texs, rec.zero_vec3f(), 0, z, x, uv, rec.zero_texture_diffs(), z, wl, 0, prep)
+                let ready = bxdf.bsdf_prepare(mats, index, texs, rec.zero_vec3f(), 0, z, x, uv, rec.zero_texture_diffs(), z, wl, 0, prep)
                 p6_check(ready != 0)
                 if ready != 0 {
                     var slot = layout.PBRT_PREPARED_BSDF_SPEC0
@@ -868,10 +871,16 @@ fn t_p6_material_spectra() {
                         let inf = mem.f32_from_bits(0x7f800000)
                         let expected_z = if i == 8 { inf } else { 0.006370970513671637 as f32 }
                         p6_check(v.x == inf && v.y == 0.027745340019464493 as f32 && v.z == expected_z && v.w == inf)
-                    } else if i == 5 {
+                    } else if index == 5 {
                         p6_check(v.x == 0.125 && v.y == 0.3125 && v.z == 0.4375 && v.w == 0.125)
                     } else {
                         p6_check(v.x == 0.0 && v.y == 0.375 && v.z == 0.625 && v.w == 0.0)
+                    }
+                    if index == 10 || index == 13 {
+                        let eta = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+                        let k = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+                        p6_check(eta.x == v.x && eta.y == v.y && eta.z == v.z && eta.w == v.w)
+                        p6_check(k.x == v.x && k.y == v.y && k.z == v.z && k.w == v.w)
                     }
                 }
             } else {
@@ -887,7 +896,7 @@ fn t_p6_material_spectra() {
                     p6_check(r.x == 0.0 && r.y == 0.9371296763420105 as f32 && r.z == 0.9860551357269287 as f32 && r.w == 0.0)
                 }
             }
-            i = i + 1
+            index = index + 1
         }
     }
     scene.scene_free(sc)

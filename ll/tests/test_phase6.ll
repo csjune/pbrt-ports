@@ -2627,7 +2627,7 @@ entry:
   %ok = icmp ne i32 %status, 0
   %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
   %nm = load i32, ptr %nmp, align 4
-  %m_ok = icmp eq i32 %nm, 9
+  %m_ok = icmp eq i32 %nm, 17
   %parsed = and i1 %ok, %m_ok
   call void @p6_check(i1 %parsed)
   br i1 %parsed, label %sample, label %done
@@ -2643,14 +2643,19 @@ sample:
   %wl = fadd <4 x float> zeroinitializer, <float 449.5, float 465.5, float 635.0, float 650.5>
   br label %loop
 loop:
-  %i = phi i32 [ 1, %sample ], [ %next, %advance ]
-  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %i
+  ; The second group uses named constant textures. The fifth entry
+  ; tests a conductor in that group and bilinear interpolation in the first.
+  %index = phi i32 [ 1, %sample ], [ %next, %advance ]
+  %shared = icmp sgt i32 %index, 8
+  %local = sub i32 %index, 8
+  %i = select i1 %shared, i32 %local, i32 %index
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %index
   call void @pbrt_material_bake(ptr %mat, ptr %textures, i32 %nt)
   %relative = sub i32 %i, 6
   %subsurface = icmp ult i32 %relative, 2
   br i1 %subsurface, label %sss, label %surface
 surface:
-  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %i, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f { float 0.5, float 0.5 }, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %index, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f { float 0.5, float 0.5 }, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
   %ready_ok = icmp ne i32 %ready, 0
   call void @p6_check(i1 %ready_ok)
   br i1 %ready_ok, label %check, label %advance
@@ -2676,11 +2681,23 @@ hair:
   call void @p6_check(i1 %hair_ok)
   br label %advance
 check_spectrum:
-  %bilerp = icmp eq i32 %i, 5
+  %bilerp = icmp eq i32 %index, 5
   %expected = select i1 %bilerp, <4 x float> <float 0.125, float 0.3125, float 0.4375, float 0.125>, <4 x float> <float 0.0, float 0.375, float 0.625, float 0.0>
   %cmp = fcmp oeq <4 x float> %v, %expected
   %match = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
   call void @p6_check(i1 %match)
+  %coated = icmp eq i32 %index, 10
+  %bare = icmp eq i32 %index, 13
+  %metal = or i1 %coated, %bare
+  br i1 %metal, label %conductor, label %advance
+conductor:
+  %eta = load <4 x float>, ptr %v0p, align 16
+  %k = load <4 x float>, ptr %v1p, align 16
+  %eta_cmp = fcmp oeq <4 x float> %eta, %expected
+  %k_cmp = fcmp oeq <4 x float> %k, %expected
+  %both = and <4 x i1> %eta_cmp, %k_cmp
+  %metal_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
+  call void @p6_check(i1 %metal_ok)
   br label %advance
 sss:
   %table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
@@ -2699,7 +2716,7 @@ sss:
   call void @p6_check(i1 %rho_ok)
   br label %advance
 advance:
-  %next = add i32 %i, 1
+  %next = add i32 %index, 1
   %more = icmp slt i32 %next, %nm
   br i1 %more, label %loop, label %done
 done:

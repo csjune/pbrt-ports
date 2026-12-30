@@ -13,3 +13,19 @@ Material "subsurface" "spectrum sigma_a" "samples.spd" "spectrum sigma_s" [360 1
 Material "subsurface" "spectrum reflectance" "samples.spd"
     "spectrum mfp" [360 1 465.5 1 635 2 830 2]
 Material "hair" "spectrum color" [465.5 0.375 465.75 0.375]
+
+# Reuse the same table through a named constant texture. Retain separate
+# channels even when a material references a single texture several times.
+Texture "shared" "spectrum" "constant" "spectrum value" "samples.spd"
+Texture "ones" "spectrum" "constant" "spectrum value" [360 1 830 1]
+Texture "mfp" "spectrum" "constant" "spectrum value" [360 1 465.5 1 635 2 830 2]
+Texture "line" "spectrum" "constant" "spectrum value" [465.5 0.375 465.75 0.375]
+Material "coateddiffuse" "texture albedo" "shared"
+Material "coatedconductor" "texture albedo" "shared" "float interface.eta" 1
+    "texture conductor.eta" "shared" "texture conductor.k" "shared"
+Material "hair" "texture sigma_a" "shared"
+Material "hair" "texture reflectance" "shared"
+Material "conductor" "texture eta" "shared" "texture k" "shared"
+Material "subsurface" "texture sigma_a" "shared" "texture sigma_s" "ones"
+Material "subsurface" "texture reflectance" "shared" "texture mfp" "mfp"
+Material "hair" "texture color" "line"

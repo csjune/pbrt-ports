@@ -91,9 +91,38 @@ fn new_spectrum_curve(param: usize, channel: i32, next: usize) -> usize {
     return node
 }
 
-fn attach_material_curve(mat: usize, param: usize, channel: i32) -> bool {
+// A constant texture owns an immutable, separately allocated curve. Keep
+// only a list node that survives growth of both texture and material arrays.
+fn attach_material_curve(ctx: usize, mat: usize, param: usize, channel: i32) -> bool {
+    if param == 0 {
+        return false
+    }
     let head = mat + layout.PBRT_MATERIAL_SPECTRA
-    let node = new_spectrum_curve(param, channel, mem.load_usize(head))
+    let next = mem.load_usize(head)
+    var node: usize = 0
+    if ctx != 0 && mem.load_i32(param + layout.PBRT_PARAM_TYPE_KIND) == 7 {
+        let table = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES)
+        let count = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_TEXTURES)
+        let id = name_table_find(table, count, mem.load_usize(param + layout.PBRT_PARAM_SVAL))
+        let sc = mem.load_usize(ctx)
+        if id < 0 || id >= mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES) {
+            return false
+        }
+        let tex = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES) + id as usize * layout.PBRT_TEXTURE_SIZE
+        let curve = mem.load_usize(tex + layout.PBRT_TEXTURE_EXTRA)
+        if mem.load_i32(tex + layout.PBRT_TEXTURE_KIND) != 13 || curve == 0 {
+            return false
+        }
+        node = ffi.lml_alloc_zero_with_hugepage_hint((layout.PBRT_CURVE_PAIRS + 8) as i64)
+        if node != 0 {
+            // A zero count identifies the borrowed constant texture.
+            mem.store_usize(node, next)
+            mem.store_i32(node + layout.PBRT_CURVE_CHANNEL, channel)
+            mem.store_usize(node + layout.PBRT_CURVE_PAIRS, curve)
+        }
+    } else {
+        node = new_spectrum_curve(param, channel, next)
+    }
     if node != 0 {
         mem.store_usize(head, node)
     }
@@ -104,18 +133,15 @@ fn attach_material_curve(mat: usize, param: usize, channel: i32) -> bool {
 // in its own material channel and cannot collide with a built-in ID.
 // Negative tags cannot be mistaken for texture indices. Missing parameters
 // use the corresponding copper curve independently; explicit RGB stays RGB.
-fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i32 {
+fn conductor_curve(ctx: usize, param: usize, fallback: usize, mat: usize, channel: i32) -> i32 {
     var key: usize = 0
     if param == 0 {
         key = fallback
     } else {
         let kind: i32 = mem.load_i32(param)
-        if kind != 8 {
-            return -1
-        }
         let name: usize = mem.load_usize(param + layout.PBRT_PARAM_SVAL)
-        if name == 0 {
-            attach_material_curve(mat, param, channel)
+        if kind != 8 || name == 0 {
+            attach_material_curve(ctx, mat, param, channel)
             return -1
         }
         key = name
@@ -126,7 +152,7 @@ fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i
 
 // Bit 8 signals dispersion. The curve owns its full count or named ID.
 fn parser_pack_spectral_eta(pl: usize, key: usize, mat: usize) {
-    if attach_material_curve(mat, lexer.pl_find(pl, key), 2) {
+    if attach_material_curve(0, mat, lexer.pl_find(pl, key), 2) {
         let flags = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
         mem.store_i32(flags, (mem.load_i32(flags) & 1) | 256)
     }
@@ -2235,8 +2261,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                 ce = ce_ref
                 ck = ck_ref
             } else {
-                let curve_eta: i32 = conductor_curve(c_p_eta, mem.literal("metal-Cu-eta"), mat, 0)
-                let curve_k: i32 = conductor_curve(c_p_k, mem.literal("metal-Cu-k"), mat, 1)
+                let curve_eta: i32 = conductor_curve(ctx, c_p_eta, mem.literal("metal-Cu-eta"), mat, 0)
+                let curve_k: i32 = conductor_curve(ctx, c_p_k, mem.literal("metal-Cu-k"), mat, 1)
                 mem.store_i32(f2, curve_eta)
                 mem.store_i32(f3, curve_k)
                 mem.store_i32(f1, -1)
@@ -2289,7 +2315,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                         let cd_r: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("reflectance"), grey)
                         let cd_r_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
                         mem.store_usize(rgb0_slot, cd_r_cs)
-                        attach_material_curve(mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
+                        attach_material_curve(ctx, mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
                         let cd_a: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("albedo"), blk)
                         let cd_a_cs: usize = literal_rgb_space(pl, mem.literal("albedo"), rgb_cs)
                         mem.store_usize(rgb2_slot, cd_a_cs)
@@ -2355,8 +2381,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                             } else {
                                 let cc_pe: usize = if cc_ne1 { cc_pe0 } else { cc_pe1 }
                                 let cc_pk: usize = if cc_nk1 { cc_pk0 } else { cc_pk1 }
-                                let cc_curve_eta: i32 = conductor_curve(cc_pe, mem.literal("metal-Cu-eta"), mat, 0)
-                                let cc_curve_k: i32 = conductor_curve(cc_pk, mem.literal("metal-Cu-k"), mat, 1)
+                                let cc_curve_eta: i32 = conductor_curve(ctx, cc_pe, mem.literal("metal-Cu-eta"), mat, 0)
+                                let cc_curve_k: i32 = conductor_curve(ctx, cc_pk, mem.literal("metal-Cu-k"), mat, 1)
                                 mem.store_i32(f2, cc_curve_eta)
                                 mem.store_i32(f3, cc_curve_k)
                                 mem.store_i32(f1, -1)
@@ -2373,7 +2399,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                 cce = cce_e
                                 cck = cck_e
                             }
-                            attach_material_curve(mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
+                            attach_material_curve(ctx, mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
                             let cca: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("albedo"), blk)
                             let cca_cs: usize = literal_rgb_space(pl, mem.literal("albedo"), rgb_cs)
                             mem.store_usize(rgb2_slot, cca_cs)
@@ -2418,7 +2444,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                             mem.store_f32(f9, eh)
                                             let h_p_sa: usize = lexer.pl_find(pl, mem.literal("sigma_a"))
                                             if h_p_sa != 0 {
-                                                attach_material_curve(mat, h_p_sa, 1)
+                                                attach_material_curve(ctx, mat, h_p_sa, 1)
                                                 let h_sa: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), blk)
                                                 let h_sa_cs: usize = literal_rgb_space(pl, mem.literal("sigma_a"), rgb_cs)
                                                 mem.store_usize(rgb1_slot, h_sa_cs)
@@ -2432,7 +2458,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                 let h_has_ref: bool = h_p_ref != 0
                                                 if h_has_ref || (h_p_col != 0) {
                                                     let h_col_k: usize = if h_has_ref { mem.literal("reflectance") } else { mem.literal("color") }
-                                                    attach_material_curve(mat, lexer.pl_find(pl, h_col_k), 1)
+                                                    attach_material_curve(ctx, mat, lexer.pl_find(pl, h_col_k), 1)
                                                     let h_col: rec.Vec3f = lexer.pl_get_vec3(pl, h_col_k, grey)
                                                     let h_col_cs: usize = literal_rgb_space(pl, h_col_k, rgb_cs)
                                                     mem.store_usize(rgb1_slot, h_col_cs)
@@ -2524,11 +2550,11 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                             let p_ss: usize = lexer.pl_find(pl, mem.literal("sigma_s"))
                                                             let has_sa: bool = p_sa != 0
                                                             if has_sa || (p_ss != 0) {
-                                                                attach_material_curve(mat, p_sa, 0)
+                                                                attach_material_curve(ctx, mat, p_sa, 0)
                                                                 let sa_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), sss_def_sa)
                                                                 let sa_pl0_cs: usize = literal_rgb_space(pl, mem.literal("sigma_a"), rgb_cs)
                                                                 mem.store_usize(rgb0_slot, sa_pl0_cs)
-                                                                attach_material_curve(mat, p_ss, 1)
+                                                                attach_material_curve(ctx, mat, p_ss, 1)
                                                                 let ss_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), sss_def_ss)
                                                                 let ss_pl0_cs: usize = literal_rgb_space(pl, mem.literal("sigma_s"), rgb_cs)
                                                                 mem.store_usize(rgb1_slot, ss_pl0_cs)
@@ -2544,7 +2570,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                                     let rf_pl_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
                                                                     mem.store_usize(rgb0_slot, rf_pl_cs)
                                                                     let sss_one: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 1.0 as f32, 1.0 as f32)
-                                                                    attach_material_curve(mat, lexer.pl_find(pl, mem.literal("mfp")), 1)
+                                                                    attach_material_curve(ctx, mat, lexer.pl_find(pl, mem.literal("mfp")), 1)
                                                                     let mfp_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("mfp"), sss_one)
                                                                     let mfp_pl0_cs: usize = literal_rgb_space(pl, mem.literal("mfp"), rgb_cs)
                                                                     mem.store_usize(rgb1_slot, mfp_pl0_cs)

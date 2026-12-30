@@ -4122,7 +4122,16 @@ check:
   %slot = load i32, ptr %slotp, align 4
   %match = icmp eq i32 %channel, %slot
   %next = load ptr, ptr %cur, align 8
-  br i1 %match, label %done, label %loop
+  br i1 %match, label %resolve, label %loop
+resolve:
+  %np = getelementptr %struct.PbrtSpectrumCurve, ptr %cur, i64 0, i32 2
+  %n = load i32, ptr %np, align 4
+  %ref = icmp eq i32 %n, 0
+  br i1 %ref, label %borrow, label %done
+borrow:
+  %targetp = getelementptr %struct.PbrtSpectrumCurve, ptr %cur, i64 0, i32 3
+  %target = load ptr, ptr %targetp, align 8
+  ret ptr %target
 done:
   ret ptr %cur
 }

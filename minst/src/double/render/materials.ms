@@ -1636,6 +1636,9 @@ pub fn material_curve(mp: usize, channel: i32) -> usize {
     var cur = mem.load_usize(mp + layout.PBRT_MATERIAL_SPECTRA)
     while cur != 0 {
         if mem.load_i32(cur + layout.PBRT_CURVE_CHANNEL) == channel {
+            if mem.load_i32(cur + layout.PBRT_CURVE_COUNT) == 0 {
+                return mem.load_usize(cur + layout.PBRT_CURVE_PAIRS)
+            }
             return cur
         }
         cur = mem.load_usize(cur)

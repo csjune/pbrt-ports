@@ -4086,6 +4086,7 @@ inline fn evalCwbvh8NodeFast(
 const InstRayResult = struct {
     obj_ray: Ray,
     tmax_obj: Float,
+    dt: Float,
     xf: Transform,
 };
 
@@ -4101,8 +4102,9 @@ inline fn transformHotInstanceRay(
     else
         inst.render_from_obj;
     var tmax_tmp = cur_tmax;
-    const obj_ray = xf.applyInvRayTMax(r, &tmax_tmp);
-    return .{ .obj_ray = obj_ray, .tmax_obj = tmax_tmp, .xf = xf };
+    var dt: Float = undefined;
+    const obj_ray = xf.applyInvRayOffset(r, &tmax_tmp, &dt);
+    return .{ .obj_ray = obj_ray, .tmax_obj = tmax_tmp, .dt = dt, .xf = xf };
 }
 
 inline fn applyGroupMeta(si: *SurfaceInteraction, g: *const ShapeGroup, local_prim: u32) void {
@@ -4273,8 +4275,9 @@ fn intersectGenericPrim(
                 return inst.blas.intersectP(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u);
             }
             const inst_hit = inst.blas.intersect(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u) orelse return false;
-            if (!(inst_hit.t_hit <= cur_tmax.*)) return false;
-            cur_tmax.* = inst_hit.t_hit;
+            const t_world = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
+            if (!(t_world <= cur_tmax.*)) return false;
+            cur_tmax.* = t_world;
             const osi = out_si.?;
             osi.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
             shapes.roundHitBounds(&osi.p, &osi.p_err);
@@ -4478,8 +4481,9 @@ fn bvhLeafExtClosest(
                 const ir = transformHotInstanceRay(bvh.anim_xforms, inst, ray.*, cur_tmax.*);
                 if (!(ir.tmax_obj > 0.0)) continue;
                 if (inst.blas.intersect(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u)) |inst_hit| {
-                    if (inst_hit.t_hit <= cur_tmax.*) {
-                        cur_tmax.* = inst_hit.t_hit;
+                    const t_world = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
+                    if (t_world <= cur_tmax.*) {
+                        cur_tmax.* = t_world;
                         hit.kind = .materialized;
                         out_si.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
                         shapes.roundHitBounds(&out_si.p, &out_si.p_err);
@@ -6528,6 +6532,53 @@ test "HotBLP, HotCurve (cylinder & ribbon), Sphere, Cylinder, Disk mixed leaves"
     }
 }
 
+test "instance restores parent parameter at shutter endpoints and interior" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    // The far instance is hit locally at t=2 but belongs behind the t=4 face.
+    const z: Float = if (types.float_as_double) 0x1p52 else 0x1p23;
+    var far_p = [_]Vec3{ Vec3.init(-2, -2, z), Vec3.init(2, -2, z), Vec3.init(0, 2, z) };
+    var near_p = [_]Vec3{ Vec3.init(-2, -2, 1), Vec3.init(2, -2, 1), Vec3.init(0, 2, 1) };
+    var idx = [_]i32{ 0, 1, 2 };
+    var face = TriangleMesh{ .p = &far_p, .indices = &idx, .n_verts = 3, .n_tris = 1 };
+    var front = TriangleMesh{ .p = &near_p, .indices = &idx, .n_verts = 3, .n_tris = 1 };
+    var bb = BVHBuilder.init();
+    _ = try bb.addTrimesh(alloc, &face, 17, -1, -1, -1, -1);
+    var blas = try bb.buildConsume(alloc);
+    defer blas.deinit(alloc);
+    for (0..4) |i| {
+        const inst = BVHInstance{
+            .blas = &blas,
+            .render_from_obj = Transform.translate(Vec3.init(0, 0, -z)),
+            .anim_render_from_obj = AnimatedTransform.make(
+                Transform.translate(Vec3.init(-1, 0, -z)),
+                0,
+                Transform.translate(Vec3.init(1, 0, -z)),
+                1,
+            ),
+            .is_animated = i & 1 != 0,
+        };
+        var tb = BVHBuilder.init();
+        _ = try tb.addInstance(alloc, &inst);
+        if (i >= 2) _ = try tb.addTrimesh(alloc, &front, 31, -1, -1, -1, -1);
+        var tlas = try tb.buildConsume(alloc);
+        defer tlas.deinit(alloc);
+        for ([_]Float{ 0, 0.5, 1 }) |time| {
+            // At the shutter endpoints the ray touches a triangle edge.
+            const ray = Ray.init(Vec3.init(0, 0, 5), Vec3.init(0, 0, -1), time, -1);
+            const hit = tlas.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(if (i >= 2) @as(Float, 4) else 5, hit.t_hit);
+            try t.expectEqual(if (i >= 2) @as(i32, 31) else 17, hit.si.material_id);
+            try t.expectEqual(if (i >= 2) @as(Float, 1) else 0, hit.si.p.z);
+            const before = vm.nextFloatDown(hit.t_hit);
+            try t.expect(tlas.intersectP(ray, hit.t_hit, null, null, 0));
+            try t.expect(tlas.intersect(ray, hit.t_hit, null, null, 0) != null);
+            try t.expect(!tlas.intersectP(ray, before, null, null, 0));
+            try t.expect(tlas.intersect(ray, before, null, null, 0) == null);
+        }
+    }
+}
+
 test "instance rays and hits round point bounds even at identity" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -6553,10 +6604,22 @@ test "instance rays and hits round point bounds even at identity" {
         defer tlas.deinit(alloc);
         const ray = Ray.init(Vec3.init(0.25, 0.25, 2 + z), Vec3.init(0, 0, -1), 0, -1);
         const hit = tlas.intersect(ray, 8, null, null, 0) orelse return error.TestUnexpectedResult;
-        try t.expectEqual(1 - (if (z == 0) @as(Float, 1) else 1.5) * unit, hit.t_hit);
+        try t.expectEqual(@as(Float, 1), hit.t_hit);
+        try t.expect(tlas.intersectP(ray, hit.t_hit, null, null, 0));
+        try t.expect(!tlas.intersectP(ray, vm.nextFloatDown(hit.t_hit), null, null, 0));
         try t.expectEqual((if (z == 0) @as(Float, 1.6875) else 2.375) * unit, hit.si.p_err.z);
         try t.expect(tlas.intersectP(ray, 8, null, null, 0));
         try t.expect(!tlas.intersectP(ray, 0.5, null, null, 0));
+
+        // A second level must restore both offsets exactly once.
+        var outer = BVHBuilder.init();
+        _ = try outer.addInstance(alloc, &.{ .blas = &tlas, .render_from_obj = Transform.identity() });
+        var nested = try outer.buildConsume(alloc);
+        defer nested.deinit(alloc);
+        const second = nested.intersect(ray, 8, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(Float, 1), second.t_hit);
+        try t.expect(nested.intersectP(ray, second.t_hit, null, null, 0));
+        try t.expect(!nested.intersectP(ray, vm.nextFloatDown(second.t_hit), null, null, 0));
     }
 }
 

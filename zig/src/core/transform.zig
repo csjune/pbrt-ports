@@ -300,19 +300,45 @@ pub const Transform = struct {
     }
 
     pub inline fn applyRay(t: *const Transform, r: Ray) Ray {
-        return applyRayMatrix(&t.m, r, null);
+        return applyRayMatrix(&t.m, r, null, null);
     }
 
     pub inline fn applyInvRay(t: *const Transform, r: Ray) Ray {
-        return applyRayMatrix(&t.m_inv, r, null);
+        return applyRayMatrix(&t.m_inv, r, null, null);
     }
 
     pub inline fn applyInvRayTMax(t: *const Transform, r: Ray, t_max: ?*Float) Ray {
-        return applyRayMatrix(&t.m_inv, r, t_max);
+        return applyRayMatrix(&t.m_inv, r, t_max, null);
+    }
+
+    pub inline fn applyInvRayOffset(t: *const Transform, r: Ray, t_max: *Float, offset: *Float) Ray {
+        return applyRayMatrix(&t.m_inv, r, t_max, offset);
+    }
+
+    fn projectRayOffset(d: Vec3, delta: Vec3) Float {
+        const l2 = d.lenSq();
+        const projection = d.dot(delta);
+        if (l2 >= std.math.floatMin(Float) and !m.cfIsinf(l2) and !m.cfIsinf(projection))
+            return projection / l2;
+        // Preserve the parameter if squaring the direction overflows or underflows.
+        const s = d.abs().maxComp();
+        if (s == 0) return 0;
+        const q = d.div(s);
+        return (q.dot(delta) / q.lenSq()) / s;
+    }
+
+    // Invert the rounded subtraction. Choose the first representable parent
+    // limit that still admits this local hit after the origin shift.
+    pub inline fn restoreRayParameter(t: Float, dt: Float) Float {
+        if (dt == 0) return t;
+        const parent = t + dt;
+        if (parent - dt < t) return vm.nextFloatUp(parent);
+        const prev = vm.nextFloatDown(parent);
+        return if (prev - dt >= t) prev else parent;
     }
 
     // Both forward and inverse transforms offset the Point3fi origin.
-    fn applyRayMatrix(mat: *const Mat4, r: Ray, t_max: ?*Float) Ray {
+    fn applyRayMatrix(mat: *const Mat4, r: Ray, t_max: ?*Float, offset: ?*Float) Ray {
         const x = r.o.x;
         const y = r.o.y;
         const z = r.o.z;
@@ -355,33 +381,26 @@ pub const Transform = struct {
             hz = vm.nextFloatUp(if (c0 > c1) c0 else c1);
         }
         const d = matApplyVec(mat, r.d);
-        const l2 = d.lenSq();
+        var o = Vec3.init((lx + hx) * 0.5, (ly + hy) * 0.5, (lz + hz) * 0.5);
+        var dt: Float = 0;
         if (d.x != 0 or d.y != 0 or d.z != 0) {
-            const ox_e = (hx - lx) * 0.5;
-            const oy_e = (hy - ly) * 0.5;
-            const oz_e = (hz - lz) * 0.5;
-            const err = Vec3.init(ox_e, oy_e, oz_e);
-            const projection = d.abs().dot(err);
-            const dt = if (l2 >= std.math.floatMin(Float) and !m.cfIsinf(l2) and !m.cfIsinf(projection))
-                projection / l2
-            else blk: {
-                // Preserve the ray parameter when the squared length overflows or underflows.
-                const s = d.abs().maxComp();
-                const q = d.div(s);
-                break :blk (q.abs().dot(err) / q.lenSq()) / s;
-            };
-            const ddx = d.x * dt;
-            const ddy = d.y * dt;
-            const ddz = d.z * dt;
-            lx = vm.nextFloatDown(lx + ddx);
-            hx = vm.nextFloatUp(hx + ddx);
-            ly = vm.nextFloatDown(ly + ddy);
-            hy = vm.nextFloatUp(hy + ddy);
-            lz = vm.nextFloatDown(lz + ddz);
-            hz = vm.nextFloatUp(hz + ddz);
-            if (t_max) |tm| tm.* -= dt;
+            const err = Vec3.init(hx - lx, hy - ly, hz - lz).scale(0.5);
+            const shift = d.scale(projectRayOffset(d.abs(), err));
+            const original = o;
+            // Adding an exact zero can round a parallel ray off a shared edge.
+            if (shift.x != 0)
+                o.x = (vm.nextFloatDown(lx + shift.x) + vm.nextFloatUp(hx + shift.x)) * 0.5;
+            if (shift.y != 0)
+                o.y = (vm.nextFloatDown(ly + shift.y) + vm.nextFloatUp(hy + shift.y)) * 0.5;
+            if (shift.z != 0)
+                o.z = (vm.nextFloatDown(lz + shift.z) + vm.nextFloatUp(hz + shift.z)) * 0.5;
+            if (t_max != null or offset != null) {
+                // Project the actual displacement after interval rounding.
+                dt = @max(0, projectRayOffset(d, o.sub(original)));
+                if (t_max) |tm| tm.* -= dt;
+            }
         }
-        const o = Vec3{ .x = (lx + hx) * 0.5, .y = (ly + hy) * 0.5, .z = (lz + hz) * 0.5 };
+        if (offset) |p| p.* = dt;
         return .{ .o = o, .d = d, .time = r.time, .medium_id = r.medium_id };
     }
 

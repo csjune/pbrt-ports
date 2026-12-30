@@ -3298,13 +3298,15 @@ pub const HotCurve = struct {
         alpha_u: Float,
         out_hit: ?*CurveHit,
     ) bool {
-        var ray = xf.applyInvRay(orig_ray);
+        var dt: Float = undefined;
+        var limit = t_max;
+        var ray = xf.applyInvRayOffset(orig_ray, &limit, &dt);
         const scale = scaleRay(&ray);
         if (scale == 0) return false;
         const len = ray.d.len();
         const width = types.fmax(self.width[0], self.width[1]);
-        if (!(len > 0 and width > 0 and t_max > 0)) return false;
-        const max_z = len * (t_max * scale);
+        if (!(len > 0 and width > 0 and limit > 0)) return false;
+        const max_z = len * (limit * scale);
         // Each of the ten levels has at most one pending right sibling.
         var stack: [11]CurveSegment = undefined;
         var n: usize = 1;
@@ -3358,13 +3360,14 @@ pub const HotCurve = struct {
             const d2 = pc.x * pc.x + pc.y * pc.y;
             const plane_width = hit_w / plane_scale;
             if (!(plane_width > 0) or d2 > plane_width * plane_width * 0.25 or pc.z < 0 or pc.z > max_z) continue;
-            const t = (pc.z / len) / scale;
-            if (found and t > out_hit.?.t) continue;
+            const local_t = pc.z / len;
+            if (found and local_t > out_hit.?.local_t) continue;
+            const t = Transform.restoreRayParameter(local_t / scale, dt);
             const dv = m.cfSqrt(d2) / plane_width;
             const v = 0.5 + (if (dp.x * -pc.y + pc.x * dp.y > 0) dv else -dv);
             if (alpha_tex_id >= 0 and alpha_fn != null and !alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, orig_ray, t, alpha_u)) continue;
             const hit = out_hit orelse return true;
-            hit.* = .{ .t = t, .u = u, .v = v, .hit_width = hit_w, .n_hit = normal };
+            hit.* = .{ .t = t, .local_t = local_t, .u = u, .v = v, .hit_width = hit_w, .n_hit = normal };
             found = true;
         }
         return found;
@@ -3395,7 +3398,7 @@ pub const HotCurve = struct {
         var si: SurfaceInteraction = undefined;
         // Read back Point3fi in object space and again in rendering space
         // before offsetting any secondary rays.
-        var p = ray.at(hit.t * scale);
+        var p = ray.at(hit.local_t);
         var err = Vec3.splat(hit.hit_width);
         roundHitBounds(&p, &err);
         siInitGeom(&si, p, err, Vec2.init(hit.u, hit.v), ray.d.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip, 0);
@@ -3412,7 +3415,8 @@ comptime {
 }
 
 pub const CurveHit = struct {
-    t: Float = 0,
+    t: Float = 0, // Caller ray, used to order hits
+    local_t: Float = 0, // Shifted, rescaled ray, used to evaluate the hit
     u: Float = 0, // Parent parameter
     v: Float = 0, // Transverse parameter in [0, 1]
     hit_width: Float = 0,
@@ -4786,6 +4790,18 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     try t.expectApproxEqAbs(@as(Float, 1), center.n.z, tol);
     try t.expectApproxEqAbs(@as(Float, types.pi), center.dpdu.y, tol);
     try t.expectEqual(@as(Float, -2), center.dpdv.x);
+}
+
+test "curve restores parent parameter but evaluates the shifted ray" {
+    const t = std.testing;
+    const cp = [4]Vec3{ Vec3.init(-3, 0, 1), Vec3.init(-1, 0, 1), Vec3.init(1, 0, 1), Vec3.init(3, 0, 1) };
+    const curve = Curve.init(cp, 0.25, 0.25, .flat, null, 0, 1, 0, false, false);
+    const ray = Ray.init(Vec3.init(0, 0, 2), Vec3.init(0, 0, -1), 0, -1);
+    const hit = curve.intersect(ray, types.inf, null, null, -1, 0) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(Float, 1), hit.t_hit);
+    try t.expectEqual(@as(Float, 1), hit.intr.p.z);
+    try t.expect(curve.intersectP(ray, hit.t_hit, null, null, -1, 0));
+    try t.expect(!curve.intersectP(ray, vm.nextFloatDown(hit.t_hit), null, null, -1, 0));
 }
 
 test "extreme curve ray directions, transverse control points and distant origins" {

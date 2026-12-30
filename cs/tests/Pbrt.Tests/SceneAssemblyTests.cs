@@ -64,6 +64,45 @@ public class SceneAssemblyTests
         Assert.Equal(expectedCount, count);
     }
 
+    // The camera may be helping the scheduler while waiting for its medium.
+    // If it picks up a light job, that job must not wait for the camera.
+    [Theory]
+    [InlineData("distant")]
+    [InlineData("infinite")]
+    public void LightSetupDoesNotWaitForCamera(string light)
+    {
+        // Leave jobs queued until the caller takes one. The light is the
+        // newest job and can finish while the camera is still unconstructed.
+        using ThreadPool pool = new(4);
+        pool.Disable();
+        ThreadPool? saved = ParallelJob.threadPool;
+        ParallelJob.threadPool = pool;
+        try
+        {
+            BasicScene scene = new();
+            ParseString(new BasicSceneBuilder(scene), $$"""
+                MakeNamedMedium "fog" "string type" "homogeneous"
+                MediumInterface "fog" "fog"
+                Camera "perspective" "float fov" 36
+                WorldBegin
+                MediumInterface "" ""
+                LightSource "{{light}}"
+                """);
+            ParsedParameter fov = Assert.Single(scene.cameraEntity.parameters.GetParameterVector());
+            Assert.False(fov.lookedUp);
+            Assert.Single(scene.CreateLights(scene.CreateTextures(), []));
+            Assert.False(fov.lookedUp);
+            Assert.Same(scene.cameraEntity.cameraTransform, scene.GetCamera().GetCameraTransform());
+            Assert.True(fov.lookedUp);
+            Assert.Single(scene.CreateMedia());
+            Assert.NotNull(scene.GetSampler());
+        }
+        finally
+        {
+            ParallelJob.threadPool = saved;
+        }
+    }
+
     [Fact]
     public void NestedImportJoinsOnlyItsParent()
     {

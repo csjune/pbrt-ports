@@ -1794,9 +1794,13 @@ public sealed class BasicScene
                 Warning(light.loc, "Animated lights aren't supported. Using the start transform.");
             lights.Add(light);
 
+            // A camera waiting for its medium may run this job itself.
+            // Use the transform already passed to Camera.Create so a light
+            // never waits for that camera to finish.
+            CameraTransform cameraTransform = cameraEntity.cameraTransform;
             lightJobs.Add(RunAsync(() =>
                 Light.Create(light.name, light.parameters, light.renderFromObject.startTransform,
-                             GetCamera().GetCameraTransform(), lightMedium, light.loc)));
+                             cameraTransform, lightMedium, light.loc)));
         }
     }
 

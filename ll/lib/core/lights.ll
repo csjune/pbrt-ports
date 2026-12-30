@@ -132,6 +132,8 @@ declare float @pbrt_safe_acosf(float) nounwind memory(none)
 declare float @pbrt_cpu_cosf(float) nounwind memory(none)
 declare float @lml_next_float_down(float) nounwind memory(none)
 
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
@@ -2247,9 +2249,9 @@ entry:
   %f9 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
   %ts_raw = load i32, ptr %f9, align 4
   %ts = and i32 %ts_raw, 1
-  %dn = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %w)
+  %dn = call float @pbrt_dot_normal(%struct.Vec3f %w, %struct.Vec3f %n)
   %is_ts = icmp ne i32 %ts, 0
-  %front = fcmp ogt float %dn, 0.0
+  %front = fcmp oge float %dn, 0.0
   %ok = or i1 %is_ts, %front
   br i1 %ok, label %emit, label %ret0
 emit:
@@ -2722,7 +2724,7 @@ sa_dist:
 sa_eval:
   %wi_a = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %dv_a)
   %nwi_a = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_a)
-  %cos_l = call float @pbrt_vec3_dot(%struct.Vec3f %nl_a, %struct.Vec3f %nwi_a)
+  %cos_l = call float @pbrt_dot_normal(%struct.Vec3f %nwi_a, %struct.Vec3f %nl_a)
   %ts_b0 = and i32 %ts, 1
   %is_ts = icmp ne i32 %ts_b0, 0
   %abs_cl = call float @llvm.fabs.f32(float %cos_l)
@@ -2739,10 +2741,16 @@ sa_normal:
   br label %sa_density
 sa_density:
   ; Convert only the fallback area sample; the projected PDF is already per sr.
-  %den_a = fmul float %tot_area, %abs_cl
-  %area_pdf = fdiv float %d2_a, %den_a
+  %jacobian_a = fdiv float %abs_cl, %d2_a
+  %inv_area = fdiv float 1.0, %tot_area
+  %area_pdf = fdiv float %inv_area, %jacobian_a
   %projected = fcmp ogt float %dir_pdf, 0.0
   %pdf_a = select i1 %projected, float %dir_pdf, float %area_pdf
+  %pdf_pos_a = fcmp ogt float %pdf_a, 0.0
+  %pdf_fin_a = fcmp olt float %pdf_a, f0x7F800000
+  %pdf_ok_a = and i1 %pdf_pos_a, %pdf_fin_a
+  br i1 %pdf_ok_a, label %area_radiance, label %fail
+area_radiance:
   %uv_val_a = load %struct.Vec2f, ptr %uv_a, align 4
   %L_a = call <4 x float> @area_eval_emission(ptr %light, %struct.Vec2f %uv_val_a, <4 x float> %lams)
   %la0 = extractelement <4 x float> %L_a, i32 0
@@ -2909,21 +2917,30 @@ p_area:
   %has_shape = icmp ne ptr %shape, null
   br i1 %has_shape, label %p_cone, label %p_surface
 p_cone:
+  %shape_kind = load i32, ptr %shape, align 4
+  %is_patch = icmp eq i32 %shape_kind, 3
   %cone = call float @pbrt_sphere_cone(ptr %shape, %struct.Vec3f %ref_p, %struct.Vec2f zeroinitializer, ptr null, ptr null, ptr null, ptr null)
   %outside = fcmp ogt float %cone, 0.0
   br i1 %outside, label %p_outside, label %p_surface
 p_outside:
   ret float %cone
 p_surface:
+  %patch = phi i1 [ false, %p_area ], [ %is_patch, %p_cone ]
   %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n)
   %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %hit_p, %struct.Vec3f %ref_p)
   %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv)
-  %nwi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi)
-  %ac = call float @pbrt_vec3_abs_dot(%struct.Vec3f %hit_n, %struct.Vec3f %nwi)
-  %den = fmul float %tot_a, %ac
-  %z = fcmp ole float %den, 0.0
-  %p_a = fdiv float %d2, %den
-  %r_a = select i1 %z, float 0.0, float %p_a
+  %ac = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %hit_n)
+  %jacobian = fdiv float %ac, %d2
+  %inv_area = fdiv float 1.0, %tot_a
+  %standard_pdf = fdiv float %inv_area, %jacobian
+  ; BilinearPatch::PDF multiplies by the inverse Jacobian.
+  %ratio = fdiv float %d2, %ac
+  %patch_pdf = fmul float %inv_area, %ratio
+  %p_a = select i1 %patch, float %patch_pdf, float %standard_pdf
+  %pdf_positive = fcmp ogt float %p_a, 0.0
+  %pdf_finite = fcmp olt float %p_a, f0x7F800000
+  %pdf_ok = and i1 %pdf_positive, %pdf_finite
+  %r_a = select i1 %pdf_ok, float %p_a, float 0.0
   ret float %r_a
 p_unif:
   %inc_u = icmp ne i32 %allow_inc, 0
@@ -4184,12 +4201,23 @@ entry:
   ; Account for cos(max(0, theta_i - theta_b)) at surfaces (|n| > 0)
   br i1 %has_n, label %do_norm, label %after_norm
 do_norm:
-  %ci0 = fmul <2 x float> %wix, %nx2
-  %ci1.mul = fmul <2 x float> %wiy, %ny2
-  %ci1 = fadd <2 x float> %ci0, %ci1.mul
-  %ci_raw.mul = fmul <2 x float> %wiz, %nz2
-  %ci_raw = fadd <2 x float> %ci1, %ci_raw.mul
-  %ci_abs = call <2 x float> @llvm.fabs.v2f32(<2 x float> %ci_raw)
+  ; Each child uses the compensated Normal3 dot, including its residual.
+  %nx_0 = extractelement <2 x float> %nx2, i32 0
+  %ny_0 = extractelement <2 x float> %ny2, i32 0
+  %nz_0 = extractelement <2 x float> %nz2, i32 0
+  %n_0 = call %struct.Vec3f @pbrt_vec3_make(float %nx_0, float %ny_0, float %nz_0)
+  %wix_0 = extractelement <2 x float> %wix, i32 0
+  %wiy_0 = extractelement <2 x float> %wiy, i32 0
+  %wiz_0 = extractelement <2 x float> %wiz, i32 0
+  %wi_0 = call %struct.Vec3f @pbrt_vec3_make(float %wix_0, float %wiy_0, float %wiz_0)
+  %abs_0 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_0, %struct.Vec3f %n_0)
+  %wix_1 = extractelement <2 x float> %wix, i32 1
+  %wiy_1 = extractelement <2 x float> %wiy, i32 1
+  %wiz_1 = extractelement <2 x float> %wiz, i32 1
+  %wi_1 = call %struct.Vec3f @pbrt_vec3_make(float %wix_1, float %wiy_1, float %wiz_1)
+  %abs_1 = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_1, %struct.Vec3f %n_0)
+  %abs_low = insertelement <2 x float> poison, float %abs_0, i32 0
+  %ci_abs = insertelement <2 x float> %abs_low, float %abs_1, i32 1
   %ci = call <2 x float> @llvm.minnum.v2f32(<2 x float> %ci_abs, <2 x float> <float 1.0, float 1.0>)
   %ci2 = fmul <2 x float> %ci, %ci
   %si2 = fsub <2 x float> <float 1.0, float 1.0>, %ci2

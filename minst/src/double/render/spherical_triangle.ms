@@ -232,8 +232,8 @@ pub fn tri_spherical(mesh: usize, face: i32, p: rec.Vec3f, ns: rec.Vec3f, u: rec
     let dot2: f64 = linalg_shims.vec3_dot(b, c)
     let half: f64 = ffi.lml_atan2(det, ((1.0 + dot0) + dot1) + dot2)
     let omega: f64 = ffi.fabs_f64(2.0 * half)
-    let large: bool = omega >= 0.0003000000142492354
-    if !(large && (omega <= 6.21999979019165)) {
+    let large: bool = omega >= 0.0003
+    if !(large && (omega <= 6.22)) {
         return rec.zero_vec3f_f64_result()
     }
     let ab: rec.Vec3f = linalg_shims.vec3_cross(a, b)

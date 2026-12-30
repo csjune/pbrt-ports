@@ -877,7 +877,7 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
             let ts_a: i32 = ts_raw & 1
             if tot_a > 0.0 as f32 {
                 let pp_a: f32 = 1.0 as f32 / tot_a
-                let dn_a: f32 = linalg_shims.vec3_dot(n, d)
+                let dn_a: f32 = linalg_shims.dot_normal(d, n)
                 let adn_a: f32 = ffi.fabs_f32(dn_a)
                 let is_ts: bool = ts_a != 0
                 let cos_eff: f32 = if is_ts { adn_a } else { dn_a }

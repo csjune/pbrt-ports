@@ -586,9 +586,9 @@ fn area_eval_emission(light: usize, uv: rec.Vec2f, lams: rec.F64x4) -> rec.F64x4
 pub fn light_area_l(light: usize, n: rec.Vec3f, uv: rec.Vec2f, w: rec.Vec3f, lams: rec.F64x4) -> rec.F64x4 {
     let ts_raw: i32 = mem.load_i32(light + layout.PBRT_LIGHT_FLAGS)
     let ts: i32 = ts_raw & 1
-    let dn: f64 = linalg_shims.vec3_dot(n, w)
+    let dn: f64 = linalg_shims.dot_normal(w, n)
     let is_ts: bool = ts != 0
-    if !(is_ts || (dn > 0.0)) {
+    if !(is_ts || (dn >= 0.0)) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
     let res: rec.F64x4 = area_eval_emission(light, uv, lams)
@@ -863,7 +863,7 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
             }
             let wi_a: rec.Vec3f = linalg_shims.shading_normalize(dv_a)
             let nwi_a: rec.Vec3f = linalg_shims.vec3_neg(wi_a)
-            let cos_l: f64 = linalg_shims.vec3_dot(nl_a, nwi_a)
+            let cos_l: f64 = linalg_shims.dot_normal(nwi_a, nl_a)
             let is_ts: bool = (ts & 1) != 0
             let abs_cl: f64 = ffi.fabs_f64(cos_l)
             if (if is_ts { abs_cl } else { cos_l }) <= 0.0 {
@@ -874,8 +874,11 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
                 codec.write_vec3f(out_err, pe_a)
                 codec.write_vec3f(out_n, nl_a)
             }
-            let area_pdf: f64 = d2_a / (tot_area * abs_cl)
+            let area_pdf: f64 = (1.0 as f64 / tot_area) / (abs_cl / d2_a)
             let pdf_a: f64 = if dir_pdf > 0.0 { dir_pdf } else { area_pdf }
+            if !(pdf_a > 0.0 && pdf_a < mem.f64_from_bits(0x7ff0000000000000)) {
+                return rec.zero_light_li_sample()
+            }
             let uv_val_a: rec.Vec2f = codec.read_vec2f(uv_a)
             let L_a: rec.F64x4 = area_eval_emission(light, uv_val_a, lams)
             let nz0: bool = L_a.x < 0.0 || L_a.x > 0.0
@@ -1128,11 +1131,12 @@ pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec
             let tot_a: f64 = area_measure(light, hit_p, hit_n)
             let dv: rec.Vec3f = linalg_shims.vec3_sub(hit_p, ref_p)
             let d2: f64 = linalg_shims.vec3_len_sq(dv)
-            let nwi: rec.Vec3f = linalg_shims.vec3_neg(wi)
-            let ac: f64 = linalg_shims.vec3_abs_dot(hit_n, nwi)
-            let den: f64 = tot_a * ac
-            let z: bool = den <= 0.0
-            return if z { 0.0 } else { d2 / den }
+            let ac = linalg_shims.abs_dot_normal(wi, hit_n)
+            let inv_area = 1.0 as f64 / tot_a
+            // BilinearPatch::PDF multiplies by the inverse Jacobian.
+            let patch = shape != 0 && mem.load_i32(shape) == 3
+            let pdf = if patch { inv_area * (d2 / ac) } else { inv_area / (ac / d2) }
+            return if pdf > 0.0 && pdf < mem.f64_from_bits(0x7ff0000000000000) { pdf } else { 0.0 as f64 }
         }
         4 => {
             return if allow_inc != 0 { 0.0 } else { 0.07957747154594767 }
@@ -2130,9 +2134,14 @@ fn lbvh_pair_imp2(pair: usize, px2: rec.F64x2, py2: rec.F64x2, pz2: rec.F64x2, n
     let cp: rec.F64x2 = vec.select_f64x2(gt_b, rec.F64x2 { x: 1.0, y: 1.0 }, vec.fadd_f64x2(cpc0, vec.fmul_f64x2(sin_x, sb)))
     var cpi: rec.F64x2 = rec.zero_f64x2()
     if has_n {
-        let ci0: rec.F64x2 = vec.fmul_f64x2(wix, nx2)
-        let ci1: rec.F64x2 = vec.fadd_f64x2(ci0, vec.fmul_f64x2(wiy, ny2))
-        let ci_abs: rec.F64x2 = ffi.fabs_v2f64(vec.fadd_f64x2(ci1, vec.fmul_f64x2(wiz, nz2)))
+        // The receiver normal is shared by both children.
+        let normal = linalg_shims.vec3_make(nx2.x, ny2.x, nz2.x)
+        let first = linalg_shims.vec3_make(wix.x, wiy.x, wiz.x)
+        let second = linalg_shims.vec3_make(wix.y, wiy.y, wiz.y)
+        let ci_abs = rec.F64x2 {
+            x: linalg_shims.abs_dot_normal(first, normal),
+            y: linalg_shims.abs_dot_normal(second, normal)
+        }
         let ci: rec.F64x2 = ffi.minnum_v2f64(ci_abs, rec.F64x2 { x: 1.0, y: 1.0 })
         let si2_p: rec.F64x2 = ffi.maxnum_v2f64(vec.fsub_f64x2(rec.F64x2 { x: 1.0, y: 1.0 }, vec.fmul_f64x2(ci, ci)), rec.F64x2 { x: 0.0, y: 0.0 })
         let si: rec.F64x2 = ffi.sqrt_v2f64(si2_p)

@@ -74,6 +74,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   [2 x { i32, i32, float }], i32
 }
 %struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, float }
+%struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
 %struct.MLTSampler = type {
   %struct.PbrtRNG, float, float, i32,
@@ -141,6 +142,8 @@ declare i32 @pbrt_mat_is_delta(ptr, i32)
 declare float @pbrt_bdpt_camera_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr)
 declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
+declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
+declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
 declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
 declare float @pbrt_mlt_erf_inv(float) nounwind memory(none)
@@ -1534,6 +1537,22 @@ density:
   %inverse = fdiv float 1.0, %expected
   %pdf_ok = fcmp oeq float %pdf, %inverse
   call void @p7_chk(i1 %pdf_ok)
+  %tiny = icmp slt i32 %exponent, 0
+  br i1 %tiny, label %fallback, label %trace
+fallback:
+  ; The Jacobian for this tiny triangle rounds differently from d^2 / area.
+  %receiver = insertvalue %struct.Vec3f zeroinitializer, float -221.0, 2
+  %position = insertvalue %struct.Vec3f zeroinitializer, float 2.0, 2
+  %normal = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %jacobian = fdiv float 1.0, 49729.0
+  %reference = fdiv float %inverse, %jacobian
+  %li = call %struct.LightLiSample @pbrt_path_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %receiver, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.5, float 0.5 }, float 0.5, <4 x float> %lams)
+  %li_pdf = extractvalue %struct.LightLiSample %li, 2
+  %forward = fcmp oeq float %li_pdf, %reference
+  call void @p7_chk(i1 %forward)
+  %area_pdf = call float @pbrt_path_area_pdf(ptr %lt, ptr %meshes, i32 0, %struct.Vec3f %receiver, %struct.Vec3f zeroinitializer, %struct.Vec3f %position, %struct.Vec3f %normal, %struct.Vec3f %normal)
+  %reverse = fcmp oeq float %area_pdf, %reference
+  call void @p7_chk(i1 %reverse)
   br label %trace
 trace:
   %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0

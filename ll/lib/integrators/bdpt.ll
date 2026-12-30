@@ -141,6 +141,7 @@ declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
@@ -1660,7 +1661,7 @@ p_area:
   br i1 %za, label %ret0, label %pa_ok
 pa_ok:
   %pp_a = fdiv float 1.0, %tot_a
-  %dn_a = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %d)
+  %dn_a = call float @pbrt_dot_normal(%struct.Vec3f %d, %struct.Vec3f %n)
   %adn_a = call float @llvm.fabs.f32(float %dn_a)
   %is_ts = icmp ne i32 %ts_a, 0
   %cos_eff = select i1 %is_ts, float %adn_a, float %dn_a

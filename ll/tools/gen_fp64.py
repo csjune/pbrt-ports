@@ -3596,6 +3596,15 @@ entry:
     return s
 
 
+def patch_spherical_triangle_ll(text: str) -> str:
+    # The spherical-area bounds are native Float constants. Only the
+    # near-vertex inverse guard in sampling.cpp is an explicit float.
+    s = must_replace(generic_transform(text), "%omega, f0x3F33A92A40000000", "%omega, f0x3F33A92A30553261",
+                     "triangle min spherical area")
+    return must_replace(s, "%omega, f0x4018E147A0000000", "%omega, f0x4018E147AE147AE1",
+                        "triangle max spherical area")
+
+
 def patch_lights_ll(text: str) -> str:
     s = generic_transform(text)
     s = bridge_lml_img_get_channel(s)
@@ -5327,6 +5336,7 @@ def main() -> None:
         "lib/core/bxdf.ll": patch_bxdf_ll,
         "lib/core/film_camera.ll": patch_film_camera_ll,
         "lib/core/gbuffer.ll": patch_gbuffer_ll,
+        "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,
         "lib/core/lights.ll": patch_lights_ll,
         "lib/core/media.ll": patch_media_ll,
         "lib/core/portal.ll": patch_portal_ll,

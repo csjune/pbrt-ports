@@ -721,6 +721,19 @@ fn check_emitter(text: usize, exponent: i32) {
         if sampled {
             p7_chk(mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == 1.0 as f64 / expected)
         }
+        if exponent < 0 {
+            // The Jacobian rounds differently from distance squared / area.
+            let receiver = rec.Vec3f { x: 0.0, y: 0.0, z: -221.0 }
+            let position = rec.Vec3f { x: 0.0, y: 0.0, z: 2.0 }
+            let normal = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+            let jacobian = 1.0 as f64 / 49729.0
+            let reference = (1.0 as f64 / expected) / jacobian
+            let center = rec.Vec2f { x: 0.5, y: 0.5 }
+            let li = lights.path_sample_li(lt, meshes, receiver, rec.zero_vec3f(), center, 0.5, swl.lambda)
+            p7_chk(li.pdf == reference)
+            let area_pdf = lights.path_area_pdf(lt, meshes, 0, receiver, rec.zero_vec3f(), position, normal, normal)
+            p7_chk(area_pdf == reference)
+        }
         let p = rec.Vec2f { x: 1.5, y: 0.5 }
         let ray = film_camera.camera_generate_ray(sc + layout.PBRT_SCENE_CAMERA, p, rec.zero_vec2f(), 0.5)
         let found = bvh.bvh_intersect(sc + layout.PBRT_SCENE_BVH, ray.origin, ray.direction, 8.0, si) != 0

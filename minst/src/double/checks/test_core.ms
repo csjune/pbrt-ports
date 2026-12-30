@@ -1954,6 +1954,12 @@ fn test_conductor_walk() {
 }
 
 // Regression 3 (D3-H2): CoatedDiffuse with thickness = 0.0 must still reach diffuse substrate
+fn check_surface_delta(mat: usize, lams: rec.F64x4, expected: i32) {
+    let n = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let actual = bxdf.mat_is_pure_delta_at(mat, 1, 0, 0, 0, rec.zero_vec3f(), 0, n, rec.zero_vec2f(), rec.zero_texture_diffs(), lams)
+    c_check(actual == expected)
+}
+
 fn test_reg_coated_thick0() {
     let mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 16)
     c_begin(mem.literal("core/reg_coated_thick0"))
@@ -2020,6 +2026,32 @@ fn test_reg_coated_thick0() {
         nval = nval1
     }
     c_check(nval1 > 0)
+
+    // A smooth coat can still scatter diffusely through its substrate or albedo.
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.0)
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_V, 0.0)
+    check_surface_delta(mat, lams, 0)
+    codec.write_vec3f(mat + layout.PBRT_MATERIAL_RGB0, rec.zero_vec3f())
+    check_surface_delta(mat, lams, 1)
+    codec.write_vec3f(mat + layout.PBRT_MATERIAL_RGB2, refl)
+    check_surface_delta(mat, lams, 0)
+    codec.write_vec3f(mat + layout.PBRT_MATERIAL_RGB2, rec.zero_vec3f())
+    mem.store_i32(mat + layout.PBRT_MATERIAL_KIND, 5)
+    check_surface_delta(mat, lams, 1)
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_V, 0.25)
+    check_surface_delta(mat, lams, 0)
+    // Subsurface materials use a dielectric interface.
+    mem.store_i32(mat + layout.PBRT_MATERIAL_KIND, 10)
+    check_surface_delta(mat, lams, 0)
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_V, 0.0)
+    check_surface_delta(mat, lams, 1)
+    // Inline eta pairs (4 floats, spectrum tag 89) match only at 470 nm.
+    mem.store_i32(mat + layout.PBRT_MATERIAL_KIND, 2)
+    mem.store_f64(mat + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.25)
+    mem.store_i32(mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS, (4 << 16) | (89 << 8))
+    codec.write_f64x4(mat + layout.PBRT_MATERIAL_BAKED0, rec.F64x4 { x: 470.0, y: 1.0, z: 650.0, w: 1.5 })
+    check_surface_delta(mat, vec.with_f64x4_0(lams, 470.0), 1)
+    check_surface_delta(mat, vec.with_f64x4_0(lams, 650.0), 0)
     c_end()
 }
 

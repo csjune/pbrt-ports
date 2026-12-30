@@ -215,7 +215,7 @@ declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f
 declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
 declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 
-declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
@@ -1923,7 +1923,7 @@ shade_surface:
   %hl0 = icmp sgt i32 %n_lights, 0
   %hl1 = icmp ne ptr %lights, null
   %hl = and i1 %hl0, %hl1
-  %isd_i = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs)
+  %isd_i = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs, <4 x float> %lams)
   %notd = icmp eq i32 %isd_i, 0
   %rnee = and i1 %hl, %notd
   br i1 %rnee, label %nee_sample, label %do_bsdf

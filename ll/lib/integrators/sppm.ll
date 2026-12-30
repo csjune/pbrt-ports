@@ -175,7 +175,7 @@ declare <4 x float> @pbrt_bsdf_f_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 declare i32 @pbrt_coating_class(ptr, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
-declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
@@ -348,7 +348,7 @@ coating:
 glossy:
   br i1 %last, label %check_delta, label %skip
 check_delta:
-  %delta = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %count, i32 %id, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
+  %delta = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %count, i32 %id, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, <4 x float> %lams)
   %non_delta = icmp eq i32 %delta, 0
   ret i1 %non_delta
 skip:

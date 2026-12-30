@@ -2613,7 +2613,7 @@ accept:
 
 ; Exercise both fallback axes, a constant override of a texture, and a texture
 ; override of a constant. A named float texture may have ID zero.
-declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 
 ; Different declarations of a shared image must keep their own mappings.
 @n_image_coords = private unnamed_addr constant [23 x i8] c"core/image_coordinates\00"
@@ -2821,8 +2821,8 @@ prepare:
   %matches = fcmp olt float %abs, f0x36800000
   call void @c_check(i1 %positive)
   call void @c_check(i1 %matches)
-  %rough = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
-  %mirror = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 4, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
+  %rough = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, <4 x float> %lams)
+  %mirror = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 4, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, <4 x float> %lams)
   %glossy_ok = icmp eq i32 %rough, 0
   %mirror_ok = icmp eq i32 %mirror, 1
   call void @c_check(i1 %glossy_ok)
@@ -2895,6 +2895,14 @@ entry:
 }
 
 ; Regression 3 (D3-H2): CoatedDiffuse with thickness = 0.0 must still reach diffuse substrate
+define internal void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 %expected) nounwind {
+entry:
+  %actual = call i32 @pbrt_mat_is_pure_delta_at(ptr %mat, i32 1, i32 0, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, <4 x float> %lams)
+  %equal = icmp eq i32 %actual, %expected
+  call void @c_check(i1 %equal)
+  ret void
+}
+
 define internal void @test_reg_coated_thick0() nounwind {
 entry:
   %mat = alloca %struct.PbrtMaterial, align 16
@@ -2986,6 +2994,35 @@ sloop:
 sdone:
   %s_ok = icmp sgt i32 %nval1, 0
   call void @c_check(i1 %s_ok)
+  ; A smooth coat can still scatter diffusely through its substrate or albedo.
+  store float 0.0, ptr %f7, align 4
+  store float 0.0, ptr %f8, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
+  store %struct.Vec3f zeroinitializer, ptr %f4, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 1)
+  %f6 = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 6
+  store %struct.Vec3f %refl, ptr %f6, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
+  store %struct.Vec3f zeroinitializer, ptr %f6, align 4
+  store i32 5, ptr %f0, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 1)
+  store float 0.25, ptr %f8, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
+  ; Subsurface materials use a dielectric interface.
+  store i32 10, ptr %f0, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
+  store float 0.0, ptr %f8, align 4
+  call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 1)
+  ; Inline eta pairs (4 floats, spectrum tag 89) match only at 470 nm.
+  store i32 2, ptr %f0, align 4
+  store float 0.25, ptr %f7, align 4
+  store i32 284928, ptr %f12, align 4
+  %eta_pairs = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 13
+  store <4 x float> <float 470.0, float 1.0, float 650.0, float 1.5>, ptr %eta_pairs, align 4
+  %blue = insertelement <4 x float> %lams, float 470.0, i32 0
+  %red = insertelement <4 x float> %lams, float 650.0, i32 0
+  call void @check_surface_delta(ptr %mat, <4 x float> %blue, i32 1)
+  call void @check_surface_delta(ptr %mat, <4 x float> %red, i32 0)
   call void @c_end()
   ret void
 }

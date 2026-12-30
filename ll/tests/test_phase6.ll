@@ -2239,7 +2239,7 @@ done:
 @t_glass_map = private unnamed_addr constant [19 x i8] c"phase6/rough_glass\00"
 @s_glass_map = private unnamed_addr constant [28 x i8] c"tests/data/rough-glass.pbrt\00"
 
-declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
@@ -2282,9 +2282,9 @@ setup:
   %z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %uv = insertvalue %struct.Vec2f zeroinitializer, float 1.0, 0
   %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
-  %left = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
-  %right = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer)
-  %matched = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer)
+  %left = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, <4 x float> %wl)
+  %right = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 1, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, <4 x float> %wl)
+  %matched = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %texs, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, <4 x float> %wl)
   %smooth = icmp eq i32 %left, 1
   %rough = icmp eq i32 %right, 0
   %transparent = icmp eq i32 %matched, 1

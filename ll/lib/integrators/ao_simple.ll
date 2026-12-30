@@ -128,7 +128,7 @@ declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
 declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
-declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, <4 x float>)
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare <4 x float> @pbrt_bsdf_f_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
@@ -1919,7 +1919,7 @@ use_material:
   %active_mat_id = phi i32 [ %mat_id, %lp_after_bump ], [ 0, %force_matte ]
   %u_c = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %depth_next = add nuw nsw i32 %depth, 1
-  %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %active_mats, i32 %n_mats, i32 %active_mat_id, i32 0, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd)
+  %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %active_mats, i32 %n_mats, i32 %active_mat_id, i32 0, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, <4 x float> %lams)
   %not_d = icmp eq i32 %is_d, 0
   br i1 %not_d, label %try_cam, label %sample_next
 

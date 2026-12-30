@@ -1276,41 +1276,29 @@ pub fn mat_is_pure_delta_at(mats: usize, n_mats: i32, mat_id: i32, reg: i32, tex
         return 0
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = surface_kind(mem.load_i32(mp))
+    let kind = mem.load_i32(mp)
     if kind == 4 || kind == 5 {
         return (coating_class(mp, kind, reg, textures, p, face_idx, ns, uv, footprint, lams) == 0) as i32
     }
-    var fallback: i32 = 0
-    match kind {
-        1 => {
-            let bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-            let raw: rec.TrowbridgeReitz = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-            let tr: rec.TrowbridgeReitz = maybe_reg_tr(raw, reg)
-            let smooth: bool = materials.tr_is_smooth(tr)
-            return smooth as i32
-        }
-        2 => {
-            let axes = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
-            let matched = mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
-            if axes == 0 || matched != 0 {
-                return matched
-            }
-            let bf = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-            let raw = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
-            let tr = maybe_reg_tr(raw, reg)
-            return materials.tr_is_smooth(tr) as i32
-        }
-        9 => {
-            fallback = mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
-            return fallback
-        }
-        8 => {
-            return 1
-        }
-        _ => {
-            return 0
-        }
+    if kind == 10 {
+        return dielectric_is_smooth_reg(mp, reg)
     }
+    if kind == 8 {
+        return 1
+    }
+    if kind == 9 {
+        return mat_is_pure_delta_reg(mats, n_mats, mat_id, reg)
+    }
+    if kind != 1 && kind != 2 {
+        return 0
+    }
+    // Match the refractive index used by the BSDF for this wavelength.
+    if kind == 2 && mat_load_eta_lam(mp, lams.x) == 1.0 as f32 {
+        return 1
+    }
+    let bf = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
+    let raw = mat_load_roughness_layer(mp, bf, 0, textures, p, face_idx, uv, footprint, ns)
+    return materials.tr_is_smooth(maybe_reg_tr(raw, reg)) as i32
 }
 
 pub fn mat_is_pure_delta_reg(mats: usize, n_mats: i32, mat_id: i32, reg: i32) -> i32 {

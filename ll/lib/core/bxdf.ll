@@ -3831,6 +3831,7 @@ go:
   switch i32 %kind, label %ret0 [
     i32 1, label %chk_cond
     i32 2, label %chk_diel
+    i32 10, label %chk_diel
     i32 8, label %ret1
     i32 9, label %chk_mix
   ]
@@ -3942,7 +3943,7 @@ diffuse:
 ; Decide whether to draw a direct-light sample using the same roughness
 ; and footprint that will be used for scattering. In particular, a texture
 ; can alternate between mirror and glossy regions of a single conductor.
-define dso_local i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint) nounwind alwaysinline {
+define dso_local i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, <4 x float> %lams) nounwind alwaysinline {
 entry:
   %valid = icmp ult i32 %mat_id, %n_mats
   %present = icmp ne ptr %mats, null
@@ -3955,6 +3956,9 @@ check:
   switch i32 %kind, label %no [
     i32 1, label %surface
     i32 2, label %glass
+    i32 4, label %coating
+    i32 5, label %coating
+    i32 10, label %subsurface
     i32 8, label %thin
     i32 9, label %other
   ]
@@ -3965,15 +3969,19 @@ thin:
 other:
   %fallback = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg)
   ret i32 %fallback
+coating:
+  %class = call i32 @pbrt_coating_class(ptr %mp, i32 %kind, i32 %reg, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, <4 x float> %lams)
+  %specular = icmp eq i32 %class, 0
+  %coat_delta = zext i1 %specular to i32
+  ret i32 %coat_delta
+subsurface:
+  %sss_delta = call i32 @pbrt_dielectric_is_smooth_reg(ptr %mp, i32 %reg)
+  ret i32 %sss_delta
 glass:
-  %fp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
-  %flags = load i32, ptr %fp, align 4
-  %static = icmp eq i32 %flags, 0
-  br i1 %static, label %other, label %varying
-varying:
-  ; Eta one is delta even on a rough dielectric.
-  %delta = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg)
-  %matched = icmp ne i32 %delta, 0
+  ; Match the refractive index used by the BSDF for this wavelength.
+  %lambda = extractelement <4 x float> %lams, i32 0
+  %eta = call float @mat_load_eta_lam(ptr %mp, float %lambda)
+  %matched = fcmp oeq float %eta, 1.0
   br i1 %matched, label %thin, label %surface
 surface:
   %bp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 17

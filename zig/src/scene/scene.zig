@@ -1296,7 +1296,6 @@ const SceneBuilder = struct {
     cam_t1: Float = 1.0,
     cam_medium_name: ?[]const u8 = null,
     cam_loc: FileLoc = .{},
-    has_camera: bool = false,
     camera_transform_failed: bool = false,
     sampler_name: []const u8 = "zsobol",
     sampler_params: ParamList = .{},
@@ -1748,11 +1747,6 @@ const SceneBuilder = struct {
     }
 
     fn computeRenderXform(self: *SceneBuilder) void {
-        if (!self.has_camera) {
-            self.cam_world_from_cam = .{ Transform.identity(), Transform.identity() };
-            self.cam_t0 = 0.0;
-            self.cam_t1 = 1.0;
-        }
         const wfc = AnimatedTransform.make(
             self.cam_world_from_cam[0],
             self.cam_t0,
@@ -2231,14 +2225,13 @@ fn cbCamera(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: 
     b.cam_t1 = b.gs.xform_end_time;
     b.cam_medium_name = b.gs.current_outside_med;
     b.cam_loc = b.internLoc(loc);
-    b.has_camera = true;
     b.camera_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+    // Camera captures the current frame. Later options affect only a new Camera.
     b.computeRenderXform();
 }
 
 fn cbWorldBegin(user: ?*anyopaque, loc: FileLoc) void {
     const b = getBuilder(user);
-    b.computeRenderXform();
     b.gs.ctm = .{ Transform.identity(), Transform.identity() };
     b.gs.active_xform_bits = 3;
     b.saveCoordSys("world", b.gs.ctm) catch |err| {
@@ -5914,7 +5907,6 @@ fn finalizeBuilderIntoScene(
     };
     errdefer s.deinit();
 
-    b.computeRenderXform();
     s.render_from_world = b.render_from_world;
     s.world_from_render = b.world_from_render;
     s.disable_pixel_jitter = b.disable_pixel_jitter;
@@ -6641,6 +6633,31 @@ test "MLT promotes v4 float defaults and retains explicit precision" {
         const large: Float = if (i == 0) @as(f32, 0.3) else 0.3;
         try t.expectEqual(sigma, scene.integrator.mlt_sigma);
         try t.expectEqual(large, scene.integrator.mlt_large_step_prob);
+    }
+}
+
+test "camera declaration captures the render frame before later options" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, Float, Float }{
+        .{ "Camera \"perspective\" Option \"rendercoordsys\" \"world\"", -1, 3 },
+        .{ "Option \"rendercoordsys\" \"world\" Camera \"perspective\"", 1, 0 },
+        .{ "Camera \"perspective\" Option \"rendercoordsys\" \"cameraworld\" " ++
+            "Camera \"orthographic\" Option \"rendercoordsys\" \"world\"", 1, -3 },
+        .{ "", 1, 0 },
+    };
+    for (cases) |case| {
+        var buf: [512]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf,
+            \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            \\Translate 3 0 0 Scale -1 1 1
+            \\{s}
+            \\WorldBegin
+        , .{case[0]});
+        var perr: ParseError = .{};
+        var scene = try loadSceneString(t.allocator, src, "frame.pbrt", .{ .quiet = true, .render_coord_sys = .camera }, &perr);
+        defer scene.deinit();
+        try t.expectEqual(case[1], scene.render_from_world.m.m[0][0]);
+        try t.expectEqual(case[2], scene.render_from_world.m.m[0][3]);
     }
 }
 

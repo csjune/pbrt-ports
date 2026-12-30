@@ -692,7 +692,6 @@ typedef struct SceneBuilder {
     Float                  cam_t0, cam_t1;
     const char          *cam_medium_name;
     PbrtFileLoc          cam_loc;
-    bool                 has_camera;
     bool                 camera_transform_failed;
     PbrtAccelOptions     accelerator;
     const char          *sampler_name;
@@ -1046,12 +1045,6 @@ static void builder_pop_state(SceneBuilder *b, char expected_kind, PbrtFileLoc l
 }
 
 static void builder_compute_render_xform(SceneBuilder *b) {
-    if (!b->has_camera) {
-        b->cam_world_from_cam[0] = xf_identity();
-        b->cam_world_from_cam[1] = xf_identity();
-        b->cam_t0 = PBRT_F(0.0);
-        b->cam_t1 = PBRT_F(1.0);
-    }
     PbrtAnimatedTransform wfc = pbrt_anim_xf_make(
         b->cam_world_from_cam[0], b->cam_t0, b->cam_world_from_cam[1], b->cam_t1);
     // Keep validation with the declaration. A later Camera can replace
@@ -1209,15 +1202,14 @@ static void cb_camera(void *user, const char *name, const PbrtParamList *params,
     b->cam_t1                = b->gs.xform_end_time;
     b->cam_medium_name       = b->gs.current_outside_med;
     b->cam_loc               = builder_intern_loc(b, loc);
-    b->has_camera            = true;
     (void)clone_merged_param_list(&b->arena, nullptr, params, &b->camera_params);
+    // Camera captures the current frame. Later options affect only a new Camera.
     builder_compute_render_xform(b);
 }
 
 static void cb_world_begin(void *user, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
     (void)loc;
-    builder_compute_render_xform(b);
     b->gs.ctm[0] = xf_identity();
     b->gs.ctm[1] = xf_identity();
     b->gs.active_xform_bits = 3u;
@@ -4756,6 +4748,10 @@ static void builder_init(SceneBuilder *b, const char *root_dir, const PbrtSceneO
 
     b->render_from_world = xf_identity();
     b->world_from_render = xf_identity();
+    b->cam_world_from_cam[0] = xf_identity();
+    b->cam_world_from_cam[1] = xf_identity();
+    b->cam_t0 = PBRT_F(0.0);
+    b->cam_t1 = PBRT_F(1.0);
     b->active_proto      = -1;
 
     b->gs.ctm[0]            = xf_identity();
@@ -4902,7 +4898,6 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
     pbrt_mat_store_init(&s->materials);
     pbrt_medium_store_init(&s->media);
 
-    builder_compute_render_xform(b);
     s->render_from_world         = b->render_from_world;
     s->world_from_render         = b->world_from_render;
     s->disable_pixel_jitter      = b->disable_pixel_jitter;

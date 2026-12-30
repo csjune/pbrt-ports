@@ -1294,6 +1294,32 @@ static void test_mlt_float_defaults(void) {
     }
 }
 
+static void test_camera_render_frame(void) {
+    static const struct { const char *directives; Float sx, tx; } cases[] = {
+        { "Camera \"perspective\" Option \"rendercoordsys\" \"world\"", -1, 3 },
+        { "Option \"rendercoordsys\" \"world\" Camera \"perspective\"", 1, 0 },
+        { "Camera \"perspective\" Option \"rendercoordsys\" \"cameraworld\" "
+          "Camera \"orthographic\" Option \"rendercoordsys\" \"world\"", 1, -3 },
+        { "", 1, 0 },
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[512];
+        c_snprintf(src, sizeof(src),
+            "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+            "Translate 3 0 0 Scale -1 1 1\n%s\nWorldBegin\n", cases[i].directives);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.render_coord_sys = PBRT_RENDER_CS_CAMERA;
+        PbrtParseError err = {};
+        bool built = pbrt_scene_build_string(src, strlen(src), "frame.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(built);
+        if (!built) continue;
+        EXPECT_TRUE(scene.render_from_world.m.m[0][0] == cases[i].sx);
+        EXPECT_TRUE(scene.render_from_world.m.m[0][3] == cases[i].tx);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_final_camera_validation(void) {
     static const struct { const char *transform, *params, *message; } cases[] = {
         { "", "\"perspective\" \"float shutteropen\" 2 \"float shutterclose\" 2", "shutterclose" },
@@ -1747,6 +1773,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(medium_emission);
         TEST_RUN(scene_seed_precedence);
         TEST_RUN(mlt_float_defaults);
+        TEST_RUN(camera_render_frame);
         TEST_RUN(final_camera_validation);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);

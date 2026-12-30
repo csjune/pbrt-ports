@@ -1198,6 +1198,79 @@ entry:
   ret void
 }
 
+declare i32 @pbrt_bssrdf_probe_sample(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr)
+@c_limit_name = private unnamed_addr constant [24 x i8] c"core/bssrdf_probe_limit\00"
+@c_limit_file = private unnamed_addr constant [33 x i8] c"tests/data/subsurface-probe.pbrt\00"
+
+; The probe radius is sampled at 0.999f. In a double build 0.999 falls
+; strictly inside it, so only the first probe consumes a reservoir sample.
+define internal void @test_bssrdf_probe_limit() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %pi = alloca %struct.SurfaceInteraction, align 32
+  %beta = alloca <4 x float>, align 32
+  %ru = alloca <4 x float>, align 32
+  %sam = alloca %struct.PbrtSampler, align 8
+  call void @c_begin(ptr @c_limit_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %p = call i32 @pbrt_parse_scene_file(ptr @c_limit_file, ptr %sc)
+  %parsed = icmp ne i32 %p, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %f, 0
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %intersect, label %end
+intersect:
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, float 2.0, ptr %si)
+  %ok = icmp ne i32 %hit, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %material, label %end
+material:
+  %idp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %id = load i32, ptr %idp, align 4
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %n = load i32, ptr %np, align 4
+  %valid = icmp ult i32 %id, %n
+  call void @c_check(i1 %valid)
+  br i1 %valid, label %probe, label %end
+probe:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mp, align 8
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %id
+  %etap = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 9
+  %eta = load float, ptr %etap, align 4
+  %default_eta = fcmp oeq float %eta, f0x3FAA3D71
+  call void @c_check(i1 %default_eta)
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %tex = load ptr, ptr %tp, align 8
+  call void @pbrt_sampler_init(ptr %sam, i32 3, i32 8, i32 7)
+  call void @pbrt_sampler_set_resolution(ptr %sam, i32 4, i32 4)
+  call void @pbrt_sampler_start_pixel(ptr %sam, i32 1, i32 1, i32 0, i32 2)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %inside = insertvalue %struct.Vec2f zeroinitializer, float f0x3F7FBE76, 0
+  %limit = insertvalue %struct.Vec2f zeroinitializer, float f0x3F7FBE77, 0
+  %a = call i32 @pbrt_bssrdf_probe_sample(ptr %bvh, ptr %mat, i32 %id, ptr %tex, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, float 0.75, %struct.Vec2f %inside, ptr %sam, ptr %pi, ptr %beta, ptr %ru)
+  %b = call i32 @pbrt_bssrdf_probe_sample(ptr %bvh, ptr %mat, i32 %id, ptr %tex, ptr %si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, float 0.75, %struct.Vec2f %limit, ptr %sam, ptr %pi, ptr %beta, ptr %ru)
+  %accepted = icmp ne i32 %a, 0
+  %rejected = icmp eq i32 %b, 0
+  call void @c_check(i1 %accepted)
+  call void @c_check(i1 %rejected)
+  %dim = getelementptr %struct.PbrtSampler, ptr %sam, i64 0, i32 5
+  %d = load i32, ptr %dim, align 4
+  %once = icmp eq i32 %d, 3
+  call void @c_check(i1 %once)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 declare float @pbrt_bssrdf_intersect_one(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 @c_probe_name = private unnamed_addr constant [22 x i8] c"core/bssrdf_reservoir\00"
 @c_probe_expected = private constant [16 x i32] [i32 12, i32 264, i32 126, i32 207, i32 12, i32 292, i32 102, i32 299, i32 136, i32 24, i32 65, i32 296, i32 259, i32 109, i32 0, i32 239]
@@ -5889,6 +5962,7 @@ entry:
   call void @test_reg_deep_bvh()
   call void @test_sw_tangent()
   call void @test_sw_normalization()
+  call void @test_bssrdf_probe_limit()
   call void @test_bssrdf_reservoir()
   call void @test_mbvh8_stack_growth()
   call void @test_reg_lightbvh_depth32()

@@ -926,6 +926,9 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E40000000",
                      "%shadow_limit = fcmp oeq double %stm, f0x3FEFFF2E48E90000",
                      "test_core.ll CPU shadow endpoint")
+    s = must_replace(s, "%inside = insertvalue %struct.Vec2f zeroinitializer, double f0x3FEFF7CEC0000000, 0",
+                     "%inside = insertvalue %struct.Vec2f zeroinitializer, double 0.999, 0",
+                     "test_core.ll BSSRDF interior radius")
     # The four built-in color spaces have their own double-precision primaries.
     s = must_replace(s, "call void @check_illuminant(i32 1, double f0x4058953660000000, double f0x40593027C0000000, double f0x4068588420000000)",
                      "call void @check_illuminant(i32 1, double f0x405895384DBE1531, double f0x40593025A4F0AE01, double f0x406858836BB2DF2A)",
@@ -3271,6 +3274,8 @@ def measured_float_boundaries(s: str) -> str:
 
 def patch_bssrdf_ll(text: str) -> str:
     s = measured_float_boundaries(generic_transform(text))
+    s = must_replace(s, "double %rho0, double f0x3FEFF7CED916872B)",
+                     "double %rho0, double f0x3FEFF7CEE0000000)", "BSSRDF radius quantile")
     # PiecewiseLinear2D stores both weights in float. Sample computes the
     # width in Float, while Evaluate/Invert subtract two float knots.
     lo = s.index("define dso_local %struct.ParamWeight @pbrt_measured_param_weights(")
@@ -4560,6 +4565,8 @@ def patch_scene_ll(text: str) -> str:
 
 def patch_parser_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "ptr @k_eta, double f0x3FF547AE147AE148)",
+                     "ptr @k_eta, double f0x3FF547AE20000000)", "subsurface default eta")
     # CPU v4 promotes the float MLT defaults even in a double build.
     s = must_replace(s, "ptr @k_sigma, double f0x3F847AE147AE147B)",
                      "ptr @k_sigma, double f0x3F847AE140000000)", "MLT default sigma")

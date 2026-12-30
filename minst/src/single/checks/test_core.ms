@@ -728,6 +728,47 @@ fn test_sw_normalization() {
 
 // v4 CPU WeightedReservoirSampler with 300 equally weighted candidates.
 // Re-trace through the BVH so an early exit or skipped candidate also fails.
+// 0.999 is strictly inside the binary32 quantile in a double build.
+// The probe exactly at the limit must not consume a reservoir sample.
+fn test_bssrdf_probe_limit() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let pi = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let beta = mem.stack(32, 32)
+    let ru = mem.stack(32, 32)
+    let sam = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    c_begin(mem.literal("core/bssrdf_probe_limit"))
+    scene.scene_init(sc)
+    let ready = parser.parse_scene_file(mem.literal("tests/data/subsurface-probe.pbrt"), sc) != 0 && scene.scene_finalize(sc) != 0
+    c_check(ready)
+    if ready {
+        let tree = sc + layout.PBRT_SCENE_BVH
+        let hit = bvh.bvh_intersect(tree, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }, rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }, 2.0, si)
+        c_check(hit != 0)
+        if hit != 0 {
+            let id = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+            let valid = id >= 0 && id < mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+            c_check(valid)
+            if valid {
+                let mat = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS) + id as usize * layout.PBRT_MATERIAL_SIZE
+                c_check(mem.load_f32(mat + layout.PBRT_MATERIAL_ETA) == 1.33 as f32)
+                let tex = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+                film_camera.sampler_init(sam, 3, 8, 7)
+                film_camera.sampler_set_resolution(sam, 4, 4)
+                film_camera.sampler_start_pixel(sam, 1, 1, 0, 2)
+                let swl = spectrum.swl_sample_visible(0.5)
+                let inside = rec.Vec2f { x: mem.f32_from_bits(0x3f7fbe76), y: 0.0 }
+                let limit = rec.Vec2f { x: 0.999 as f32, y: 0.0 }
+                c_check(bssrdf.bssrdf_probe_sample(tree, mat, id, tex, si, rec.zero_texture_diffs(), swl.lambda, 0.75, inside, sam, pi, beta, ru) != 0)
+                c_check(bssrdf.bssrdf_probe_sample(tree, mat, id, tex, si, rec.zero_texture_diffs(), swl.lambda, 0.75, limit, sam, pi, beta, ru) == 0)
+                c_check(mem.load_i32(sam + layout.PBRT_SAMPLER_DIMENSION) == 3)
+            }
+        }
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 fn test_bssrdf_reservoir() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let bvh_2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
@@ -3811,6 +3852,7 @@ pub fn test_core_all() {
     test_reg_deep_bvh()
     test_sw_tangent()
     test_sw_normalization()
+    test_bssrdf_probe_limit()
     test_bssrdf_reservoir()
     test_mbvh8_stack_growth()
     test_reg_lightbvh_depth32()

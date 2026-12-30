@@ -1,0 +1,5 @@
+Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+WorldBegin
+Material "subsurface" "rgb sigma_a" [0.25 0.25 0.25] "rgb sigma_s" [0.75 0.75 0.75]
+Shape "trianglemesh" "integer indices" [0 1 2]
+    "point3 P" [-64 -64 0 64 -64 0 0 64 0]

@@ -236,7 +236,10 @@ static void test_uniform_grid_medium(void) {
      * where temp = 32.0 => T = (32 - 1)*100 = 3100 K (exact SampledGrid voxel-center mapping) */
     Vec3f p_hot_world = xf_point(&xf, vec3(PBRT_F(0.875), PBRT_F(0.875), PBRT_F(0.875)));
     PbrtMediumProps mp_hot = pbrt_medium_sample_point(&m, p_hot_world, &swl);
-    SampledSpectrum ref_bb = spec_splat(PBRT_F(3.0)) * pbrt_blackbody_sample(PBRT_F(3100.0), true, &swl);
+    /* The default emission multiplier is a one-voxel grid, zero outside its bounds. */
+    Float weight = PBRT_F(1.5) - PBRT_F(7.5) / PBRT_F(8.0);
+    SampledSpectrum ref_bb = spec_splat(PBRT_F(3.0) * weight * weight * weight) *
+                             pbrt_blackbody_sample(PBRT_F(3100.0), true, &swl);
     for (i32 c = 0; c < 4; ++c)
         EXPECT_NEAR_F32(mp_hot.Le[c], ref_bb[c], PBRT_F(1e-3) * ref_bb[c] + PBRT_F(1e-5));
 

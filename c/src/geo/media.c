@@ -537,11 +537,11 @@ PBRT_INLINE Float grid_f32_at(const Float *vals, i32 nx, i32 ny, i32 nz, i32 x, 
 static Float grid_f32_lookup(const Float *vals, i32 nx, i32 ny, i32 nz, Vec3f p) {
     if (!vals || nx <= 0 || ny <= 0 || nz <= 0)
         return PBRT_F(0.0);
-    Float sx = cf_fma(p.x, (Float)nx, -PBRT_F(0.5));
-    Float sy = cf_fma(p.y, (Float)ny, -PBRT_F(0.5));
-    Float sz = cf_fma(p.z, (Float)nz, -PBRT_F(0.5));
+    Float sx = p.x * (Float)nx - PBRT_F(0.5);
+    Float sy = p.y * (Float)ny - PBRT_F(0.5);
+    Float sz = p.z * (Float)nz - PBRT_F(0.5);
     Float fx = cf_floor(sx), fy = cf_floor(sy), fz = cf_floor(sz);
-    if (cf_isnan(fx) || cf_isnan(fy) || cf_isnan(fz))
+    if (!cf_isfinite(fx) || !cf_isfinite(fy) || !cf_isfinite(fz))
         return PBRT_F(0.0);
     Float dx = sx - fx, dy = sy - fy, dz = sz - fz;
     i32 ix = (i32)cf_clamp(fx, -PBRT_F(2.0), (Float)nx + PBRT_F(1.0));
@@ -612,35 +612,38 @@ PBRT_INLINE SampledSpectrum baked_voxel_sample(const PbrtBakedRGBVoxel *v,
 }
 
 PBRT_INLINE SampledSpectrum grid_rgb_at(const PbrtBakedRGBVoxel *vals, i32 nx, i32 ny, i32 nz,
-                                        i32 x, i32 y, i32 z, const SampledWavelengths *swl) {
+                                        i32 x, i32 y, i32 z, const SampledWavelengths *swl,
+                                        const SampledSpectrum *illuminant) {
     if (!vals || x < 0 || x >= nx || y < 0 || y >= ny || z < 0 || z >= nz)
         return spec_zero();
-    return baked_voxel_sample(&vals[((usize)z * (usize)ny + (usize)y) * (usize)nx + (usize)x], swl);
+    SampledSpectrum v = baked_voxel_sample(&vals[((usize)z * (usize)ny + (usize)y) * (usize)nx + (usize)x], swl);
+    return illuminant ? v * *illuminant : v;
 }
 
 static SampledSpectrum grid_rgb_lookup(const PbrtBakedRGBVoxel *vals, i32 nx, i32 ny, i32 nz,
-                                       Vec3f p, const SampledWavelengths *swl) {
+                                       Vec3f p, const SampledWavelengths *swl,
+                                        const SampledSpectrum *illuminant) {
     if (!vals || nx <= 0 || ny <= 0 || nz <= 0)
         return spec_zero();
-    Float sx = cf_fma(p.x, (Float)nx, -PBRT_F(0.5));
-    Float sy = cf_fma(p.y, (Float)ny, -PBRT_F(0.5));
-    Float sz = cf_fma(p.z, (Float)nz, -PBRT_F(0.5));
+    Float sx = p.x * (Float)nx - PBRT_F(0.5);
+    Float sy = p.y * (Float)ny - PBRT_F(0.5);
+    Float sz = p.z * (Float)nz - PBRT_F(0.5);
     Float fx = cf_floor(sx), fy = cf_floor(sy), fz = cf_floor(sz);
-    if (cf_isnan(fx) || cf_isnan(fy) || cf_isnan(fz))
+    if (!cf_isfinite(fx) || !cf_isfinite(fy) || !cf_isfinite(fz))
         return spec_zero();
     Float dx = sx - fx, dy = sy - fy, dz = sz - fz;
     i32 ix = (i32)cf_clamp(fx, -PBRT_F(2.0), (Float)nx + PBRT_F(1.0));
     i32 iy = (i32)cf_clamp(fy, -PBRT_F(2.0), (Float)ny + PBRT_F(1.0));
     i32 iz = (i32)cf_clamp(fz, -PBRT_F(2.0), (Float)nz + PBRT_F(1.0));
 
-    SampledSpectrum d00 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy, iz, swl),
-                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy, iz, swl));
-    SampledSpectrum d10 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy + 1, iz, swl),
-                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy + 1, iz, swl));
-    SampledSpectrum d01 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy, iz + 1, swl),
-                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy, iz + 1, swl));
-    SampledSpectrum d11 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy + 1, iz + 1, swl),
-                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy + 1, iz + 1, swl));
+    SampledSpectrum d00 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy, iz, swl, illuminant),
+                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy, iz, swl, illuminant));
+    SampledSpectrum d10 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy + 1, iz, swl, illuminant),
+                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy + 1, iz, swl, illuminant));
+    SampledSpectrum d01 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy, iz + 1, swl, illuminant),
+                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy, iz + 1, swl, illuminant));
+    SampledSpectrum d11 = spec_lerp(dx, grid_rgb_at(vals, nx, ny, nz, ix, iy + 1, iz + 1, swl, illuminant),
+                                        grid_rgb_at(vals, nx, ny, nz, ix + 1, iy + 1, iz + 1, swl, illuminant));
     return spec_lerp(dz, spec_lerp(dy, d00, d10), spec_lerp(dy, d01, d11));
 }
 
@@ -864,7 +867,8 @@ void pbrt_medium_init_uniform_grid(PbrtMedium *m, Transform render_from_medium, 
     if (le_scale_grid && le_nx > 0 && le_ny > 0 && le_nz > 0) {
         usize nle = (usize)le_nx * (usize)le_ny * (usize)le_nz;
         m->le_scale_grid = (Float *)sys_alloc(nle * sizeof(Float));
-        memcpy(m->le_scale_grid, le_scale_grid, nle * sizeof(Float));
+        /* GridMedium normalizes each voxel before trilinear filtering. */
+        for (usize i = 0; i < nle; ++i) m->le_scale_grid[i] = le_scale_grid[i] * le_scale;
         m->le_nx = le_nx;
         m->le_ny = le_ny;
         m->le_nz = le_nz;
@@ -1063,8 +1067,8 @@ PbrtMediumProps pbrt_medium_sample_point(const PbrtMedium *m, Vec3f p,
 
         if (m->is_emissive) {
             Float scale = m->le_scale_grid
-                            ? grid_f32_lookup(m->le_scale_grid, m->le_nx, m->le_ny, m->le_nz, po) * m->le_scale
-                            : m->le_scale;
+                            ? grid_f32_lookup(m->le_scale_grid, m->le_nx, m->le_ny, m->le_nz, po)
+                            : grid_f32_lookup(&m->le_scale, 1, 1, 1, po);
             if (scale > PBRT_F(0.0)) {
                 if (m->temperature_grid) {
                     Float temp = grid_f32_lookup(m->temperature_grid, m->nx, m->ny, m->nz, po);
@@ -1103,15 +1107,16 @@ PbrtMediumProps pbrt_medium_sample_point(const PbrtMedium *m, Vec3f p,
         Vec3f po = bounds3f_offset(m->bounds, pm);
         SampledSpectrum sc = spec_splat(m->sigma_scale);
         out.sigma_a = sc * (m->rgb_sigma_a
-                                ? grid_rgb_lookup(m->rgb_sigma_a, m->nx, m->ny, m->nz, po, swl)
+                                ? grid_rgb_lookup(m->rgb_sigma_a, m->nx, m->ny, m->nz, po, swl, nullptr)
                                 : spec_splat(PBRT_F(1.0)));
         out.sigma_s = sc * (m->rgb_sigma_s
-                                ? grid_rgb_lookup(m->rgb_sigma_s, m->nx, m->ny, m->nz, po, swl)
+                                ? grid_rgb_lookup(m->rgb_sigma_s, m->nx, m->ny, m->nz, po, swl, nullptr)
                                 : spec_splat(PBRT_F(1.0)));
         if (m->rgb_le && m->le_scale > PBRT_F(0.0)) {
             const RGBColorSpace *cs = m->rgb_cs ? m->rgb_cs : pbrt_colorspace_get(PBRT_CS_SRGB);
-            SampledSpectrum raw = grid_rgb_lookup(m->rgb_le, m->nx, m->ny, m->nz, po, swl);
-            out.Le = spec_splat(m->le_scale) * raw * pbrt_illuminant_sample(cs, swl);
+            SampledSpectrum illuminant = pbrt_illuminant_sample(cs, swl);
+            out.Le = spec_splat(m->le_scale) *
+                     grid_rgb_lookup(m->rgb_le, m->nx, m->ny, m->nz, po, swl, &illuminant);
         }
         return out;
     }

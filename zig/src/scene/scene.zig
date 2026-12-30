@@ -3850,14 +3850,14 @@ fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
             errdefer ss.deinit(alloc);
 
             var le = media.SpecParam.constant(0.0);
-            var le_norm: Float = 0.0;
+            var le_norm: Float = 1.0;
             if (try extractSpecParam(b, pl, "Le", .illuminant, cs, pm.loc)) |ex| {
                 le = ex.param;
                 le_norm = ex.extra_scale;
                 if (le.maxValue() <= 0.0) {
                     le.deinit(alloc);
                     le = media.SpecParam.constant(0.0);
-                    le_norm = 0.0;
+                    le_norm = 1.0;
                 } else {
                     const phot = le.toPhotometric();
                     if (phot > 0.0) le_norm /= phot;
@@ -6395,6 +6395,52 @@ test "cropwindow rounds at film precision and rejects empty pixel bounds" {
     try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, valid, "crop.pbrt", .{
         .crop_window = .{ .pmin = Vec2.init(0, 0.25), .pmax = Vec2.init(1, 0.25) },
     }, &perr));
+}
+
+test "medium emission uses filtered temperatures and per-voxel light spectra" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+        \\WorldBegin
+        \\MakeNamedMedium "thermal" "string type" "uniformgrid"
+        \\    "integer nx" 2 "integer ny" 1 "integer nz" 1
+        \\    "float density" [0.3125 0.9375] "float temperature" [2400 3600] "float temperaturecutoff" 100
+        \\MakeNamedMedium "thermal-scaled" "string type" "uniformgrid"
+        \\    "integer nx" 2 "integer ny" 1 "integer nz" 1
+        \\    "float density" [0.3125 0.9375] "float temperature" [2400 3600] "float temperatureoffset" 100
+        \\    "float Lescale" [2 6]
+        \\MakeNamedMedium "rgb" "string type" "rgbgrid"
+        \\    "integer nx" 2 "integer ny" 1 "integer nz" 1
+        \\    "rgb sigma_a" [0.1875 0.25 0.3125 0.1875 0.25 0.3125]
+        \\    "rgb Le" [0.875 0.3125 0.1875 0.125 0.5 0.9375] "float Lescale" 3
+        \\MakeNamedMedium "uniform-scaled" "string type" "uniformgrid"
+        \\    "integer nx" 2 "integer ny" 1 "integer nz" 1
+        \\    "float density" [0.3125 0.9375] "rgb sigma_a" [0.1875 0.25 0.3125] "float scale" 1.8125
+        \\    "rgb Le" [0.875 0.3125 0.1875] "float Lescale" [3 7]
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(t.allocator, src, "emission.pbrt", .{ .quiet = true }, &perr);
+    defer scene.deinit();
+    try t.expectEqual(@as(usize, 4), scene.media.items.items.len);
+
+    // v4 SamplePoint at the first cell center, between voxels and near a boundary.
+    const swl = spec.SampledWavelengths{ .lambda = .{ 477.5, 595, 712.5, 830 } };
+    const x = [_]Float{ 0.25, 0.5, 0.40625, 3.0 / 129.0 };
+    const expected = if (Float == f64) [_]spec.SampledSpectrum{
+        .{ 0.027901373614518395, 0.12344733980615044, 0.28391065032247048, 0.45884964432622044 },
+        .{ 0.70215124337073087, 1.8193032563134437, 2.9246056690866169, 3.6593330565946816 },
+        .{ 1.4063800848504449, 1.2936269483746097, 2.3351994128271327, 2.1777221678139496 },
+        .{ 0.0039475855698687182, 0.0077956491185807398, 0.017002927438308675, 0.016089580571453231 },
+    } else [_]spec.SampledSpectrum{
+        .{ 0.0279014073, 0.123447344, 0.283910751, 0.45884943 },
+        .{ 0.702151418, 1.81930315, 2.92460561, 3.65933132 },
+        .{ 1.40638113, 1.29362833, 2.33520007, 2.17772245 },
+        .{ 0.00394759234, 0.00779566215, 0.0170029402, 0.0160895903 },
+    };
+    for (scene.media.items.items, x, expected) |*med, px, le| {
+        const mp = med.samplePoint(Vec3.init(px, 0.5, 0.5), &swl);
+        try t.expectEqual(le, mp.Le);
+    }
 }
 
 test "MLT promotes v4 float defaults and retains explicit precision" {

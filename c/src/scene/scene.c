@@ -3117,7 +3117,7 @@ static void build_all_media(SceneBuilder *b, PbrtScene *s) {
             if (!has_le || pbrt_spec_param_max_value(&le) <= PBRT_F(0.0)) {
                 pbrt_spec_param_destroy(&le);
                 le = pbrt_spec_param_const(PBRT_F(0.0));
-                le_norm = PBRT_F(0.0);
+                le_norm = PBRT_F(1.0);
             } else {
                 Float phot = pbrt_spec_param_to_photometric(&le);
                 if (phot > PBRT_F(0.0)) le_norm /= phot;

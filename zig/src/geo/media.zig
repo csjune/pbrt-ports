@@ -825,13 +825,13 @@ inline fn gridFloatAt(vals: []const Float, nx: i32, ny: i32, nz: i32, x: i32, y:
 fn gridFloatLookup(vals: []const Float, nx: i32, ny: i32, nz: i32, p: Vec3) Float {
     if (vals.len == 0 or nx <= 0 or ny <= 0 or nz <= 0)
         return 0.0;
-    const sx = m.cfFma(p.x, @as(Float, @floatFromInt(nx)), -0.5);
-    const sy = m.cfFma(p.y, @as(Float, @floatFromInt(ny)), -0.5);
-    const sz = m.cfFma(p.z, @as(Float, @floatFromInt(nz)), -0.5);
+    const sx = p.x * @as(Float, @floatFromInt(nx)) - 0.5;
+    const sy = p.y * @as(Float, @floatFromInt(ny)) - 0.5;
+    const sz = p.z * @as(Float, @floatFromInt(nz)) - 0.5;
     const fx = m.cfFloor(sx);
     const fy = m.cfFloor(sy);
     const fz = m.cfFloor(sz);
-    if (m.cfIsnan(fx) or m.cfIsnan(fy) or m.cfIsnan(fz))
+    if (!m.cfIsfinite(fx) or !m.cfIsfinite(fy) or !m.cfIsfinite(fz))
         return 0.0;
     const dx = sx - fx;
     const dy = sy - fy;
@@ -921,24 +921,25 @@ inline fn bakedVoxelSample(v: *const BakedRGBVoxel, swl: *const SampledWavelengt
     };
 }
 
-inline fn gridRgbAt(vals: []const BakedRGBVoxel, nx: i32, ny: i32, nz: i32, x: i32, y: i32, z: i32, swl: *const SampledWavelengths) SampledSpectrum {
+inline fn gridRgbAt(vals: []const BakedRGBVoxel, nx: i32, ny: i32, nz: i32, x: i32, y: i32, z: i32, swl: *const SampledWavelengths, illuminant: ?SampledSpectrum) SampledSpectrum {
     if (vals.len == 0 or x < 0 or x >= nx or y < 0 or y >= ny or z < 0 or z >= nz)
         return spec.specZero();
     const idx = (@as(usize, @intCast(z)) * @as(usize, @intCast(ny)) + @as(usize, @intCast(y))) *
         @as(usize, @intCast(nx)) + @as(usize, @intCast(x));
-    return bakedVoxelSample(&vals[idx], swl);
+    const v = bakedVoxelSample(&vals[idx], swl);
+    return if (illuminant) |il| v * il else v;
 }
 
-fn gridRgbLookup(vals: []const BakedRGBVoxel, nx: i32, ny: i32, nz: i32, p: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+fn gridRgbLookup(vals: []const BakedRGBVoxel, nx: i32, ny: i32, nz: i32, p: Vec3, swl: *const SampledWavelengths, illuminant: ?SampledSpectrum) SampledSpectrum {
     if (vals.len == 0 or nx <= 0 or ny <= 0 or nz <= 0)
         return spec.specZero();
-    const sx = m.cfFma(p.x, @as(Float, @floatFromInt(nx)), -0.5);
-    const sy = m.cfFma(p.y, @as(Float, @floatFromInt(ny)), -0.5);
-    const sz = m.cfFma(p.z, @as(Float, @floatFromInt(nz)), -0.5);
+    const sx = p.x * @as(Float, @floatFromInt(nx)) - 0.5;
+    const sy = p.y * @as(Float, @floatFromInt(ny)) - 0.5;
+    const sz = p.z * @as(Float, @floatFromInt(nz)) - 0.5;
     const fx = m.cfFloor(sx);
     const fy = m.cfFloor(sy);
     const fz = m.cfFloor(sz);
-    if (m.cfIsnan(fx) or m.cfIsnan(fy) or m.cfIsnan(fz))
+    if (!m.cfIsfinite(fx) or !m.cfIsfinite(fy) or !m.cfIsfinite(fz))
         return spec.specZero();
     const dx = sx - fx;
     const dy = sy - fy;
@@ -947,10 +948,10 @@ fn gridRgbLookup(vals: []const BakedRGBVoxel, nx: i32, ny: i32, nz: i32, p: Vec3
     const iy: i32 = @intFromFloat(types.fclamp(fy, -2.0, @as(Float, @floatFromInt(ny)) + 1.0));
     const iz: i32 = @intFromFloat(types.fclamp(fz, -2.0, @as(Float, @floatFromInt(nz)) + 1.0));
 
-    const d00 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy, iz, swl), gridRgbAt(vals, nx, ny, nz, ix + 1, iy, iz, swl));
-    const d10 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy + 1, iz, swl), gridRgbAt(vals, nx, ny, nz, ix + 1, iy + 1, iz, swl));
-    const d01 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy, iz + 1, swl), gridRgbAt(vals, nx, ny, nz, ix + 1, iy, iz + 1, swl));
-    const d11 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy + 1, iz + 1, swl), gridRgbAt(vals, nx, ny, nz, ix + 1, iy + 1, iz + 1, swl));
+    const d00 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy, iz, swl, illuminant), gridRgbAt(vals, nx, ny, nz, ix + 1, iy, iz, swl, illuminant));
+    const d10 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy + 1, iz, swl, illuminant), gridRgbAt(vals, nx, ny, nz, ix + 1, iy + 1, iz, swl, illuminant));
+    const d01 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy, iz + 1, swl, illuminant), gridRgbAt(vals, nx, ny, nz, ix + 1, iy, iz + 1, swl, illuminant));
+    const d11 = spec.specLerp(dx, gridRgbAt(vals, nx, ny, nz, ix, iy + 1, iz + 1, swl, illuminant), gridRgbAt(vals, nx, ny, nz, ix + 1, iy + 1, iz + 1, swl, illuminant));
     return spec.specLerp(dz, spec.specLerp(dy, d00, d10), spec.specLerp(dy, d01, d11));
 }
 
@@ -1291,7 +1292,8 @@ pub const UniformGridMedium = struct {
                 le_scale_grid = try allocator.alloc(Float, nle);
                 @memset(le_scale_grid, 0.0);
                 const ncopy = @min(lsrc.len, nle);
-                @memcpy(le_scale_grid[0..ncopy], lsrc[0..ncopy]);
+                // GridMedium normalizes each voxel before trilinear filtering.
+                for (le_scale_grid[0..ncopy], lsrc[0..ncopy]) |*dst, v| dst.* = v * params.le_scale;
                 le_nx = params.le_nx;
                 le_ny = params.le_ny;
                 le_nz = params.le_nz;
@@ -1374,9 +1376,9 @@ pub const UniformGridMedium = struct {
 
         if (self.is_emissive) {
             const scale = if (self.le_scale_grid.len > 0)
-                gridFloatLookup(self.le_scale_grid, self.le_nx, self.le_ny, self.le_nz, po) * self.le_scale
+                gridFloatLookup(self.le_scale_grid, self.le_nx, self.le_ny, self.le_nz, po)
             else
-                self.le_scale;
+                gridFloatLookup(&.{self.le_scale}, 1, 1, 1, po);
             if (scale > 0.0) {
                 if (self.temperature_grid.len > 0) {
                     var temp = gridFloatLookup(self.temperature_grid, self.nx, self.ny, self.nz, po);
@@ -2288,11 +2290,11 @@ pub const RGBGridMedium = struct {
         const sc = spec.specSplat(self.sigma_scale);
         var out = MediumProperties{
             .sigma_a = sc * (if (self.rgb_sigma_a.len > 0)
-                gridRgbLookup(self.rgb_sigma_a, self.nx, self.ny, self.nz, po, swl)
+                gridRgbLookup(self.rgb_sigma_a, self.nx, self.ny, self.nz, po, swl, null)
             else
                 spec.specSplat(1.0)),
             .sigma_s = sc * (if (self.rgb_sigma_s.len > 0)
-                gridRgbLookup(self.rgb_sigma_s, self.nx, self.ny, self.nz, po, swl)
+                gridRgbLookup(self.rgb_sigma_s, self.nx, self.ny, self.nz, po, swl, null)
             else
                 spec.specSplat(1.0)),
             .Le = spec.specZero(),
@@ -2300,8 +2302,8 @@ pub const RGBGridMedium = struct {
         };
         if (self.rgb_le.len > 0 and self.le_scale > 0.0) {
             const cs = self.rgb_cs orelse spec.getColorSpace(.srgb);
-            const raw = gridRgbLookup(self.rgb_le, self.nx, self.ny, self.nz, po, swl);
-            out.Le = spec.specSplat(self.le_scale) * raw * spec.illuminantSample(cs, swl);
+            const illuminant = spec.illuminantSample(cs, swl);
+            out.Le = spec.specSplat(self.le_scale) * gridRgbLookup(self.rgb_le, self.nx, self.ny, self.nz, po, swl, illuminant);
         }
         return out;
     }

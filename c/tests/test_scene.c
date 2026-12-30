@@ -930,6 +930,56 @@ static void test_crop_precision_and_bounds(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_medium_emission(void) {
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
+        "WorldBegin\n"
+        "MakeNamedMedium \"thermal\" \"string type\" \"uniformgrid\"\n"
+        "    \"integer nx\" 2 \"integer ny\" 1 \"integer nz\" 1\n"
+        "    \"float density\" [0.3125 0.9375] \"float temperature\" [2400 3600] \"float temperaturecutoff\" 100\n"
+        "MakeNamedMedium \"thermal-scaled\" \"string type\" \"uniformgrid\"\n"
+        "    \"integer nx\" 2 \"integer ny\" 1 \"integer nz\" 1\n"
+        "    \"float density\" [0.3125 0.9375] \"float temperature\" [2400 3600] \"float temperatureoffset\" 100\n"
+        "    \"float Lescale\" [2 6]\n"
+        "MakeNamedMedium \"rgb\" \"string type\" \"rgbgrid\"\n"
+        "    \"integer nx\" 2 \"integer ny\" 1 \"integer nz\" 1\n"
+        "    \"rgb sigma_a\" [0.1875 0.25 0.3125 0.1875 0.25 0.3125]\n"
+        "    \"rgb Le\" [0.875 0.3125 0.1875 0.125 0.5 0.9375] \"float Lescale\" 3\n"
+        "MakeNamedMedium \"uniform-scaled\" \"string type\" \"uniformgrid\"\n"
+        "    \"integer nx\" 2 \"integer ny\" 1 \"integer nz\" 1\n"
+        "    \"float density\" [0.3125 0.9375] \"rgb sigma_a\" [0.1875 0.25 0.3125] \"float scale\" 1.8125\n"
+        "    \"rgb Le\" [0.875 0.3125 0.1875] \"float Lescale\" [3 7]\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = {.quiet = true};
+    EXPECT_TRUE(pbrt_scene_build_string(src, strlen(src), "emission.pbrt", &opts, &scene, &err));
+    EXPECT_EQ_I64(scene.media.count, 4);
+
+    /* v4 SamplePoint, including one-cell emission falloff, temperature cutoff,
+     * per-voxel illuminant and normalization before filtering. */
+    const SampledWavelengths swl = {.lambda = {477.5, 595, 712.5, 830}};
+    const Float x[] = {0.25, 0.5, 0.40625, PBRT_F(3.0) / 129};
+    const SampledSpectrum expected[] = {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        { 0.027901373614518395, 0.12344733980615044, 0.28391065032247048, 0.45884964432622044 },
+        { 0.70215124337073087, 1.8193032563134437, 2.9246056690866169, 3.6593330565946816 },
+        { 1.4063800848504449, 1.2936269483746097, 2.3351994128271327, 2.1777221678139496 },
+        { 0.0039475855698687182, 0.0077956491185807398, 0.017002927438308675, 0.016089580571453231 },
+#else
+        { 0.0279014073, 0.123447344, 0.283910751, 0.45884943 },
+        { 0.702151418, 1.81930315, 2.92460561, 3.65933132 },
+        { 1.40638113, 1.29362833, 2.33520007, 2.17772245 },
+        { 0.00394759234, 0.00779566215, 0.0170029402, 0.0160895903 },
+#endif
+    };
+    for (i32 j = 0; j < 4 && j < scene.media.count; ++j) {
+        Vec3f p = vec3(x[j], PBRT_F(0.5), PBRT_F(0.5));
+        PbrtMediumProps mp = pbrt_medium_sample_point(&scene.media.items[j], p, &swl);
+        for (i32 k = 0; k < 4; ++k) EXPECT_TRUE(mp.Le[k] == expected[j][k]);
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_mlt_float_defaults(void) {
     const char *cases[] = {
         "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\"\nWorldBegin\n",
@@ -1269,6 +1319,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(mix_name_keys);
         TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(mipmap_cache_precision);
+        TEST_RUN(medium_emission);
         TEST_RUN(mlt_float_defaults);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);

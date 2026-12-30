@@ -547,8 +547,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         check_tev_packets(result.get('packets', []), 16, 12)
 
         check_render_coord_sys(run, root, fp64)
-        if port in ('c', 'zig', 'll', 'minst', 'cs'):
-            check_option_names(run, root)
+        check_option_names(run, root)
         check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):

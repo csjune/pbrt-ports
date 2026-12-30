@@ -91,15 +91,6 @@ bool initArg(const std::string &str, pstd::optional<T> *ptr) {
     return false;
 }
 
-inline bool matchPrefix(const std::string &str, const std::string &prefix) {
-    if (prefix.size() > str.size())
-        return false;
-    for (size_t i = 0; i < prefix.size(); ++i)
-        if (prefix[i] != str[i])
-            return false;
-    return true;
-}
-
 template <typename T>
 bool enable(T ptr) {
     return false;
@@ -122,15 +113,19 @@ bool ParseArg(Iter *iter, Iter end, const std::string &name, T out,
     else
         arg = arg.substr(1);
 
-    if (matchPrefix(normalizeArg(arg), normalizeArg(name + '='))) {
-        // --arg=value
-        std::string value = arg.substr(name.size() + 1);
+    // Normalization can change the length of the option name. Only the first
+    // '=' in the original spelling separates the name from its value.
+    size_t equals = arg.find('=');
+    if (normalizeArg(arg.substr(0, equals)) != normalizeArg(name))
+        return false;
+    if (equals != std::string::npos) {
+        std::string value = arg.substr(equals + 1);
         if (!initArg(value, out)) {
             onError(StringPrintf("invalid value \"%s\" for --%s argument", value, name));
             return false;
         }
         return true;
-    } else if (normalizeArg(arg) == normalizeArg(name)) {
+    } else {
         // --arg <value>, except for bool arguments, which are set to true
         // without expecting another argument.
         if (enable(out))
@@ -146,8 +141,7 @@ bool ParseArg(Iter *iter, Iter end, const std::string &name, T out,
             return false;
         }
         return true;
-    } else
-        return false;
+    }
 }
 
 // Command-line Argument Utility Functions

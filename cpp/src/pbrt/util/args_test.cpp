@@ -163,6 +163,30 @@ TEST(Args, ErrorBogusBool) {
     EXPECT_TRUE(errCalled);
 }
 
+TEST(Args, NormalizedInlineValues) {
+    std::vector<std::string> args{"-N_Threads=4", "--RenderCoordSys=Camera-World_A",
+                                  "--out_file=Photo-A_B=2.exr", "--out-file==raw.exr"};
+    auto iter = args.begin();
+    bool failed = false;
+    auto onError = [&](const std::string &) { failed = true; };
+    int nthreads = 0;
+    std::string value;
+    EXPECT_FALSE(ParseArg(&iter, args.end(), "nthread", &nthreads, onError));
+    EXPECT_TRUE(ParseArg(&iter, args.end(), "nthreads", &nthreads, onError));
+    EXPECT_EQ(4, nthreads);
+    ++iter;
+    EXPECT_TRUE(ParseArg(&iter, args.end(), "render-coord-sys", &value, onError));
+    EXPECT_EQ("Camera-World_A", value);
+    ++iter;
+    EXPECT_TRUE(ParseArg(&iter, args.end(), "outfile", &value, onError));
+    EXPECT_EQ("Photo-A_B=2.exr", value);
+    ++iter;
+    EXPECT_TRUE(ParseArg(&iter, args.end(), "outfile", &value, onError));
+    EXPECT_EQ("=raw.exr", value);
+    EXPECT_FALSE(failed);
+    EXPECT_TRUE(++iter == args.end());
+}
+
 TEST(Args, Normalization) {
     auto expectNoError = [](const std::string &s) { ASSERT_FALSE(true); };
 

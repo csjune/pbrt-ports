@@ -7,7 +7,6 @@ use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
-use numeric.scattering
 use numeric.spectrum
 use render.env_map
 use render.film_camera
@@ -1277,13 +1276,11 @@ fn lb_dir_cone_union(a: rec.DirectionCone, b: rec.DirectionCone) -> rec.Directio
         let wrl2: f64 = linalg_shims.vec3_len_sq(wr)
         if wrl2 > 0.0 {
             let tr: f64 = to - ta
-            let wrl: f64 = ffi.sqrt_f64(wrl2)
-            let u: rec.Vec3f = linalg_shims.vec3_scale(wr, 1.0 / wrl)
-            let vp: rec.Vec3f = linalg_shims.vec3_cross(u, wa)
-            let tr_sc_pair: rec.F64F64Result = scattering.sincos(tr)
-            let w0: rec.Vec3f = linalg_shims.vec3_scale(wa, tr_sc_pair.b)
-            let w1: rec.Vec3f = linalg_shims.vec3_scale(vp, tr_sc_pair.a)
-            let w_raw: rec.Vec3f = linalg_shims.vec3_add(w0, w1)
+            // Match Rotate(Degrees(tr), wr) before quantizing the light direction.
+            let degrees: f64 = (180.0 / 3.141592653589793) * tr
+            let rot: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+            linalg_shims.xform_rotate_deg(degrees, wr, rot)
+            let w_raw: rec.Vec3f = linalg_shims.mat4_apply_vec(rot, wa)
             let w_fin: rec.Vec3f = lb_norm_or_z(w_raw)
             let co0: f64 = ffi.lml_cos(to)
             let co: f64 = float_bits.clampf(co0, -1.0, 1.0)
@@ -1319,9 +1316,10 @@ fn lb_union(a: rec.LightBounds, b: rec.LightBounds) -> rec.LightBounds {
     if !(pb > 0.0) {
         return a
     }
-    let ca0: rec.DirectionCone = rec.DirectionCone { axis: a.direction, cos_theta: 0.0 }
+    // DirectionCone and LightBounds each normalize their input axes.
+    let ca0: rec.DirectionCone = rec.DirectionCone { axis: lb_norm_or_z(a.direction), cos_theta: 0.0 }
     let ca: rec.DirectionCone = vec.with_direction_cone_1(ca0, a.cos_theta_o)
-    let cb0: rec.DirectionCone = rec.DirectionCone { axis: b.direction, cos_theta: 0.0 }
+    let cb0: rec.DirectionCone = rec.DirectionCone { axis: lb_norm_or_z(b.direction), cos_theta: 0.0 }
     let cb: rec.DirectionCone = vec.with_direction_cone_1(cb0, b.cos_theta_o)
     let cone: rec.DirectionCone = lb_dir_cone_union(ca, cb)
     let bu: rec.Bounds3f = linalg_shims.bounds3_union_box(a.bounds, b.bounds)
@@ -1329,7 +1327,7 @@ fn lb_union(a: rec.LightBounds, b: rec.LightBounds) -> rec.LightBounds {
     let ce: f64 = ffi.minnum_f64(a.cos_theta_e, b.cos_theta_e)
     let ts: i32 = a.two_sided | b.two_sided
     let r0: rec.LightBounds = vec.with_light_bounds_0(rec.zero_light_bounds(), bu)
-    let r1: rec.LightBounds = vec.with_light_bounds_1(r0, cone.axis)
+    let r1: rec.LightBounds = vec.with_light_bounds_1(r0, lb_norm_or_z(cone.axis))
     let r2: rec.LightBounds = vec.with_light_bounds_2(r1, phi)
     let r3: rec.LightBounds = vec.with_light_bounds_3(r2, cone.cos_theta)
     let r4: rec.LightBounds = vec.with_light_bounds_4(r3, ce)

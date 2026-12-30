@@ -127,7 +127,7 @@ declare %struct.Vec3f @pbrt_octahedral_decode(i32) nounwind memory(none)
 
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
-declare { float, float } @pbrt_sincos(float) nounwind memory(none)
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr) nounwind
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
 declare float @pbrt_cpu_cosf(float) nounwind memory(none)
@@ -3303,6 +3303,7 @@ done:
 ; Exact pbrt-v4 DirectionCone::Union
 define internal %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %a, %struct.DirectionCone %b) nounwind memory(none) {
 entry:
+  %rot = alloca %struct.Transform, align 32
   %ca = extractvalue %struct.DirectionCone %a, 1
   %cb = extractvalue %struct.DirectionCone %b, 1
   %a_emp = fcmp oeq float %ca, f0x7F800000
@@ -3341,19 +3342,13 @@ rot_axis:
   %wr_z = fcmp ule float %wrl2, 0.0
   br i1 %wr_z, label %ret_sphere, label %do_rot
 do_rot:
-  ; Rodrigues rotation of unit vector wa around unit axis u = normalize(wa x wb) by theta_r = to - ta
-  ; Since dot(u, wa) == 0: w = wa * cos(theta_r) + (u x wa) * sin(theta_r)
+  ; Preserve Rotate(Degrees(theta_r), wr) and the matrix-vector product.
+  ; A shorter Rodrigues expression can change the packed light direction.
   %tr = fsub float %to, %ta
-  %wrl = call float @llvm.sqrt.f32(float %wrl2)
-  %inv_wrl = fdiv float 1.0, %wrl
-  %u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wr, float %inv_wrl)
-  %vp = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %u, %struct.Vec3f %wa)
-  %tr_sc_pair = call { float, float } @pbrt_sincos(float %tr)
-  %cr = extractvalue { float, float } %tr_sc_pair, 1
-  %sr = extractvalue { float, float } %tr_sc_pair, 0
-  %w0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wa, float %cr)
-  %w1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %vp, float %sr)
-  %w_raw = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %w0, %struct.Vec3f %w1)
+  %to_deg = fdiv float 180.0, f0x40490FDB
+  %degrees = fmul float %to_deg, %tr
+  call void @pbrt_xform_rotate_deg(float %degrees, %struct.Vec3f %wr, ptr %rot)
+  %w_raw = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %rot, %struct.Vec3f %wa)
   %w_fin = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w_raw)
   %co0 = call float @pbrt_cpu_cosf(float %to)
   %co = call float @pbrt_clampf(float %co0, float -1.0, float 1.0)
@@ -3404,12 +3399,16 @@ do_union:
   %cob = extractvalue %struct.LightBounds %b, 3
   %ceb = extractvalue %struct.LightBounds %b, 4
   %tsb = extractvalue %struct.LightBounds %b, 5
-  %ca0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %wa, 0
+  ; Both DirectionCone inputs and the resulting LightBounds normalize their axes.
+  %na = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %wa)
+  %nb = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %wb)
+  %ca0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %na, 0
   %ca = insertvalue %struct.DirectionCone %ca0, float %coa, 1
-  %cb0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %wb, 0
+  %cb0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %nb, 0
   %cb = insertvalue %struct.DirectionCone %cb0, float %cob, 1
   %cone = call %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %ca, %struct.DirectionCone %cb)
-  %cw = extractvalue %struct.DirectionCone %cone, 0
+  %axis = extractvalue %struct.DirectionCone %cone, 0
+  %cw = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %axis)
   %cco = extractvalue %struct.DirectionCone %cone, 1
   %bu = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %ba, %struct.Bounds3f %bb)
   %phi = fadd float %pa, %pb

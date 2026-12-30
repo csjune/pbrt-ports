@@ -1970,6 +1970,7 @@ test_lights:
   call void @check_portal_neighbors()
   call void @check_portal_grid_edges()
   call void @check_portal_cell_support()
+  call void @check_portal_strips()
   call void @check_dim_portal()
   call void @check_clipped_portal()
   call void @check_portal_emission()
@@ -4564,12 +4565,8 @@ entry:
   ret void
 }
 
-define internal void @check_portal_grid(i32 %n, i32 %k, double %bright, i1 %vertical) nounwind {
+define internal void @init_portal_grid(ptr %data, ptr %texels, ptr %sat, i32 %n, i32 %k, double %bright, i1 %vertical) nounwind {
 entry:
-  %data = alloca %struct.Portal, align 8
-  %quad = alloca [4 x %struct.Vec3f], align 16
-  %texels = alloca [625 x <4 x float>], align 16
-  %sat = alloca [676 x double], align 8
   %stride = add nuw nsw i32 %n, 1
   %entries = mul nuw nsw i32 %stride, %stride
   %delta = fsub double %bright, 1.0
@@ -4614,6 +4611,120 @@ setup:
   %p1 = insertvalue %struct.Portal %p0, ptr %texels, 2
   %portal = insertvalue %struct.Portal %p1, ptr %sat, 3
   store %struct.Portal %portal, ptr %data, align 8
+  ret void
+}
+
+; Slivers adjacent to an intense neighbor and a narrow window straddling
+; two cells of weights 2 and 1. Test both marginal and conditional CDFs.
+define internal void @check_portal_strip(i32 %n, i1 %vertical, i1 %square) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  %texels = alloca [100 x <4 x float>], align 16
+  %sat = alloca [121 x double], align 8
+  %split = icmp eq i32 %n, 10
+  %k = select i1 %split, i32 8, i32 0
+  %bright = select i1 %split, double 2.0, double 1099511627776.0
+  call void @init_portal_grid(ptr %data, ptr %texels, ptr %sat, i32 %n, i32 %k, double %bright, i1 %vertical)
+  %pi = fadd float f0x40490FDB, 0.0
+  %half = fmul float %pi, 0.5
+  %n1 = add nuw nsw i32 %k, 1
+  %kf = uitofp i32 %n1 to float
+  %nf = uitofp i32 %n to float
+  %edge = fdiv float %kf, %nf
+  %down = call float @lml_next_float_down(float %edge)
+  %low = select i1 %split, float %down, float %edge
+  %next = call float @lml_next_float_up(float %edge)
+  ; The first FP32 step above 1/3 projects back to 1/3. In FP64 use
+  ; exactly one step, so multiplying both ends by three gives 1.
+  %thirds = icmp eq i32 %n, 3
+  %scaled = fmul float %next, 3.0
+  %same = fcmp ogt float %scaled, 1.0
+  %extra = and i1 %thirds, %same
+  %second = or i1 %split, %extra
+  %next2 = call float @lml_next_float_up(float %next)
+  %high = select i1 %second, float %next2, float %next
+  %ra = fmul float %low, %pi
+  %rb = fmul float %high, %pi
+  %aa = fsub float %ra, %half
+  %ab = fsub float %rb, %half
+  %a = call float @pbrt_cpu_tanf(float %aa)
+  %b = call float @pbrt_cpu_tanf(float %ab)
+  %horizontal = xor i1 %vertical, true
+  %usex = or i1 %horizontal, %square
+  %usey = or i1 %vertical, %square
+  %x0 = select i1 %usex, float %a, float -1.0
+  %x1 = select i1 %usex, float %b, float 1.0
+  %y0 = select i1 %usey, float %a, float -1.0
+  %y1 = select i1 %usey, float %b, float 1.0
+  %start = insertvalue %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float %x0, 0
+  %c0 = insertvalue %struct.Vec3f %start, float %y0, 1
+  %c1 = insertvalue %struct.Vec3f %c0, float %y1, 1
+  %c2 = insertvalue %struct.Vec3f %c1, float %x1, 0
+  %c3 = insertvalue %struct.Vec3f %c2, float %y0, 1
+  %q1 = getelementptr %struct.Vec3f, ptr %quad, i32 1
+  %q2 = getelementptr %struct.Vec3f, ptr %quad, i32 2
+  %q3 = getelementptr %struct.Vec3f, ptr %quad, i32 3
+  store %struct.Vec3f %c0, ptr %quad, align 4
+  store %struct.Vec3f %c1, ptr %q1, align 4
+  store %struct.Vec3f %c2, ptr %q2, align 4
+  store %struct.Vec3f %c3, ptr %q3, align 4
+  %uv = select i1 %vertical, %struct.Vec2f { float 0.5, float 0.875 }, %struct.Vec2f { float 0.875, float 0.5 }
+  %s = call %struct.PortalSample @portal_round_trip(ptr %data, ptr %quad, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, i1 false)
+  %r = extractvalue %struct.PortalSample %s, 2, 0
+  %unit = fcmp oeq float %r, 1.0
+  call void @p6_check(i1 %unit)
+  %v = insertvalue %struct.Vec3f { float 0.0, float -1.0, float 1.0 }, float %a, 0
+  %corner = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v)
+  %cx = extractvalue %struct.Vec3f %corner, 0
+  %cz = extractvalue %struct.Vec3f %corner, 2
+  %angle = call float @pbrt_cpu_atan2f(float %cx, float %cz)
+  %shift = fadd float %angle, %half
+  %left = fdiv float %shift, %pi
+  %width = fsub float %high, %edge
+  %u = fsub float %edge, %left
+  %weighted = fmul float %u, 2.0
+  %overlap = select i1 %split, float %weighted, float 0.0
+  %other = select i1 %square, float %width, float 0.5
+  %sum = fadd float %width, %overlap
+  %expected = fmul float %sum, %other
+  %wz = extractvalue %struct.PortalSample %s, 0, 2
+  %pdf = extractvalue %struct.PortalSample %s, 1
+  %pi2 = fmul float %pi, %pi
+  %prod = fmul float %pdf, %expected
+  %scale = fmul float %prod, %pi2
+  %density = fmul float %scale, %wz
+  %eps = call float @pbrt_gamma(i32 32)
+  %correct = call i1 @p6_near(float %density, float 1.0, float %eps)
+  call void @p6_check(i1 %correct)
+  ; Identical corners make an empty window even at a cell boundary.
+  store %struct.Vec3f %c0, ptr %q2, align 4
+  %empty = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %quad, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer, i1 true, i1 false)
+  %empty_pdf = extractvalue %struct.PortalSample %empty, 1
+  %zero = fcmp oeq float %empty_pdf, 0.0
+  call void @p6_check(i1 %zero)
+  ret void
+}
+
+define internal void @check_portal_strips() nounwind {
+entry:
+  call void @check_portal_strip(i32 2, i1 false, i1 false)
+  call void @check_portal_strip(i32 2, i1 true, i1 false)
+  call void @check_portal_strip(i32 2, i1 false, i1 true)
+  call void @check_portal_strip(i32 3, i1 false, i1 false)
+  call void @check_portal_strip(i32 3, i1 true, i1 false)
+  call void @check_portal_strip(i32 10, i1 false, i1 false)
+  call void @check_portal_strip(i32 10, i1 true, i1 false)
+  ret void
+}
+
+define internal void @check_portal_grid(i32 %n, i32 %k, double %bright, i1 %vertical) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  %texels = alloca [625 x <4 x float>], align 16
+  %sat = alloca [676 x double], align 8
+  call void @init_portal_grid(ptr %data, ptr %texels, ptr %sat, i32 %n, i32 %k, double %bright, i1 %vertical)
   %pi = fadd float f0x40490FDB, 0.0
   %pi2 = fmul float %pi, %pi
   %half = fmul float %pi, 0.5
@@ -4632,7 +4743,7 @@ setup:
   %eps = call float @pbrt_gamma(i32 32)
   br label %draw
 draw:
-  %u = phi float [ 0.125, %setup ], [ %updated, %draw ]
+  %u = phi float [ 0.125, %entry ], [ %updated, %draw ]
   %ux = select i1 %vertical, float 0.5, float %u
   %uy = select i1 %vertical, float %u, float 0.5
   %uv0 = insertvalue %struct.Vec2f poison, float %ux, 0

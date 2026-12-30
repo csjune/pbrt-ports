@@ -447,8 +447,160 @@ done:
   ret double %q
 }
 
-; The CDF and search bounds use normalized renderer coordinates. Interpolate
-; and difference the prefix sums in double before converting the integral.
+; Inclusive first and last cells and their fractional widths.
+%struct.PortalSpan = type { i64, i64, double, double }
+
+define internal float @boundary(i64 %i, i64 %n) nounwind memory(none) {
+entry:
+  %index = uitofp i64 %i to float
+  %nf = uitofp i64 %n to float
+  %edge = fdiv float %index, %nf
+  ret float %edge
+}
+
+define internal i1 @thin(float %lo, float %hi, i64 %n, double %a, double %b) nounwind memory(none) {
+entry:
+  %width = fsub double %b, %a
+  %wide = fcmp ogt double %width, 2.0
+  br i1 %wide, label %full, label %test
+full:
+  ret i1 false
+test:
+  ; k is the first grid boundary at or above the clipped low end.
+  %i = fptoui double %a to i64
+  %edge = call float @boundary(i64 %i, i64 %n)
+  %past = fcmp ogt float %lo, %edge
+  %add = zext i1 %past to i64
+  %k = add i64 %i, %add
+  %last = icmp uge i64 %k, %n
+  %j = add i64 %k, 1
+  %end = call float @boundary(i64 %j, i64 %n)
+  %before = fcmp olt float %hi, %end
+  %partial = or i1 %last, %before
+  ret i1 %partial
+}
+
+; A rounded k/n is the start of k and the end of k-1. Compare the
+; original coordinate so that p*n rounding cannot change the overlap.
+define internal i64 @span_cell(float %p, double %grid, i64 %n, i1 %upper) nounwind memory(none) {
+entry:
+  %index = fptoui double %grid to i64
+  %inside = icmp ult i64 %index, %n
+  %last = sub i64 %n, 1
+  %i = select i1 %inside, i64 %index, i64 %last
+  %prev = sub i64 %i, 1
+  %next = add i64 %i, 1
+  %start = call float @boundary(i64 %i, i64 %n)
+  %end = call float @boundary(i64 %next, i64 %n)
+  %le = fcmp ole float %p, %start
+  %lt = fcmp olt float %p, %start
+  %gt = fcmp ogt float %p, %end
+  %ge = fcmp oge float %p, %end
+  %under = select i1 %upper, i1 %le, i1 %lt
+  %over = select i1 %upper, i1 %gt, i1 %ge
+  %has_prev = icmp ugt i64 %i, 0
+  %has_next = icmp ult i64 %i, %last
+  %left = and i1 %has_prev, %under
+  %right = and i1 %has_next, %over
+  %hi = select i1 %right, i64 %next, i64 %i
+  %cell = select i1 %left, i64 %prev, i64 %hi
+  ret i64 %cell
+}
+
+define internal %struct.PortalSpan @cells(float %lo, float %hi, i64 %n, double %a, double %b) nounwind memory(none) {
+entry:
+  %i = call i64 @span_cell(float %lo, double %a, i64 %n, i1 false)
+  %j = call i64 @span_cell(float %hi, double %b, i64 %n, i1 true)
+  %i1 = add i64 %i, 1
+  %j1 = add i64 %j, 1
+  %left = call float @boundary(i64 %i, i64 %n)
+  %right = call float @boundary(i64 %j1, i64 %n)
+  %cut_left = fcmp ogt float %lo, %left
+  %cut_right = fcmp olt float %hi, %right
+  %nf = uitofp i64 %n to double
+  %low = fpext float %lo to double
+  %high = fpext float %hi to double
+  %single = icmp eq i64 %i, %j
+  br i1 %single, label %one, label %many
+one:
+  ; Distinct endpoints can have identical grid coordinates. Subtract
+  ; before scaling and give completely covered cells exactly unit width.
+  %cut = or i1 %cut_left, %cut_right
+  %gap = fsub double %high, %low
+  %length = fmul double %gap, %nf
+  %width = select i1 %cut, double %length, double 1.0
+  br label %done
+many:
+  %start = call float @boundary(i64 %i1, i64 %n)
+  %end = call float @boundary(i64 %j, i64 %n)
+  %sd = fpext float %start to double
+  %ed = fpext float %end to double
+  %w0 = fsub double %sd, %low
+  %w1 = fsub double %high, %ed
+  %l0 = fmul double %w0, %nf
+  %l1 = fmul double %w1, %nf
+  %left_width = select i1 %cut_left, double %l0, double 1.0
+  %right_width = select i1 %cut_right, double %l1, double 1.0
+  br label %done
+done:
+  %first = phi double [ %width, %one ], [ %left_width, %many ]
+  %last = phi double [ 0.0, %one ], [ %right_width, %many ]
+  %s0 = insertvalue %struct.PortalSpan poison, i64 %i, 0
+  %s1 = insertvalue %struct.PortalSpan %s0, i64 %j, 1
+  %s2 = insertvalue %struct.PortalSpan %s1, double %first, 2
+  %s = insertvalue %struct.PortalSpan %s2, double %last, 3
+  ret %struct.PortalSpan %s
+}
+
+define internal double @strip_prefix(ptr %sat, i64 %n, i64 %x0, i64 %x1, i64 %y) nounwind memory(read) {
+entry:
+  %stride = add i64 %n, 1
+  %index = mul i64 %y, %stride
+  %row = getelementptr double, ptr %sat, i64 %index
+  %p0 = getelementptr double, ptr %row, i64 %x0
+  %p1 = getelementptr double, ptr %row, i64 %x1
+  %a = load double, ptr %p0, align 8
+  %b = load double, ptr %p1, align 8
+  %v = fsub double %b, %a
+  ret double %v
+}
+
+define internal double @strip(ptr %sat, i64 %n, i64 %x0, i64 %x1, %struct.PortalSpan %y) nounwind memory(read) {
+entry:
+  %i = extractvalue %struct.PortalSpan %y, 0
+  %j = extractvalue %struct.PortalSpan %y, 1
+  %first = extractvalue %struct.PortalSpan %y, 2
+  %last = extractvalue %struct.PortalSpan %y, 3
+  %i1 = add i64 %i, 1
+  %a = call double @strip_prefix(ptr %sat, i64 %n, i64 %x0, i64 %x1, i64 %i)
+  %b = call double @strip_prefix(ptr %sat, i64 %n, i64 %x0, i64 %x1, i64 %i1)
+  %delta = fsub double %b, %a
+  %lo = fmul double %first, %delta
+  %more = icmp ugt i64 %j, %i
+  br i1 %more, label %many, label %one
+one:
+  ret double %lo
+many:
+  %middle = icmp ugt i64 %j, %i1
+  br i1 %middle, label %body, label %tail
+body:
+  %mid = call double @strip_prefix(ptr %sat, i64 %n, i64 %x0, i64 %x1, i64 %j)
+  %diff = fsub double %mid, %b
+  %add = fadd double %lo, %diff
+  br label %tail
+tail:
+  %c = phi double [ %mid, %body ], [ %b, %many ]
+  %sum = phi double [ %add, %body ], [ %lo, %many ]
+  %j1 = add i64 %j, 1
+  %d = call double @strip_prefix(ptr %sat, i64 %n, i64 %x0, i64 %x1, i64 %j1)
+  %gap = fsub double %d, %c
+  %hi = fmul double %last, %gap
+  %total = fadd double %sum, %hi
+  ret double %total
+}
+
+; An interpolated prefix can lose a one-ULP overlap. When either axis
+; contains no whole cell, take integer differences before weighting.
 define internal float @mass(ptr %sat, i64 %n, <4 x float> %b) nounwind memory(read) {
 entry:
   %nf = uitofp i64 %n to double
@@ -456,17 +608,61 @@ entry:
   %v0 = extractelement <4 x float> %b, i32 1
   %u1 = extractelement <4 x float> %b, i32 2
   %v1 = extractelement <4 x float> %b, i32 3
+  %width = fcmp olt float %u0, %u1
+  %height = fcmp olt float %v0, %v1
+  %sized = icmp sgt i64 %n, 0
+  %nonempty = and i1 %width, %height
+  %valid = and i1 %sized, %nonempty
+  br i1 %valid, label %scale, label %empty
+empty:
+  ret float 0.0
+scale:
   %x0 = call double @grid_coordinate(float %u0, i64 %n)
   %y0 = call double @grid_coordinate(float %v0, i64 %n)
   %x1 = call double @grid_coordinate(float %u1, i64 %n)
   %y1 = call double @grid_coordinate(float %v1, i64 %n)
+  %thin_x = call i1 @thin(float %u0, float %u1, i64 %n, double %x0, double %x1)
+  br i1 %thin_x, label %narrow, label %test_y
+test_y:
+  %thin_y = call i1 @thin(float %v0, float %v1, i64 %n, double %y0, double %y1)
+  br i1 %thin_y, label %narrow, label %normal
+narrow:
+  %x = call %struct.PortalSpan @cells(float %u0, float %u1, i64 %n, double %x0, double %x1)
+  %y = call %struct.PortalSpan @cells(float %v0, float %v1, i64 %n, double %y0, double %y1)
+  %i = extractvalue %struct.PortalSpan %x, 0
+  %j = extractvalue %struct.PortalSpan %x, 1
+  %first = extractvalue %struct.PortalSpan %x, 2
+  %last = extractvalue %struct.PortalSpan %x, 3
+  %i1 = add i64 %i, 1
+  %initial = call double @strip(ptr %sat, i64 %n, i64 %i, i64 %i1, %struct.PortalSpan %y)
+  %left = fmul double %first, %initial
+  %middle = icmp ugt i64 %j, %i1
+  br i1 %middle, label %body, label %tail
+body:
+  %mid = call double @strip(ptr %sat, i64 %n, i64 %i1, i64 %j, %struct.PortalSpan %y)
+  %add = fadd double %left, %mid
+  br label %tail
+tail:
+  %partial = phi double [ %add, %body ], [ %left, %narrow ]
+  %more = icmp ugt i64 %j, %i
+  br i1 %more, label %right, label %finish
+right:
+  %j1 = add i64 %j, 1
+  %final = call double @strip(ptr %sat, i64 %n, i64 %j, i64 %j1, %struct.PortalSpan %y)
+  %weighted = fmul double %last, %final
+  %total = fadd double %partial, %weighted
+  br label %finish
+normal:
   %a = call double @prefix(ptr %sat, i64 %n, double %x0, double %y0)
   %c = call double @prefix(ptr %sat, i64 %n, double %x0, double %y1)
   %d = call double @prefix(ptr %sat, i64 %n, double %x1, double %y1)
   %e = call double @prefix(ptr %sat, i64 %n, double %x1, double %y0)
   %hi = fsub double %d, %c
   %lo = fsub double %a, %e
-  %sum = fadd double %hi, %lo
+  %diff = fadd double %hi, %lo
+  br label %finish
+finish:
+  %sum = phi double [ %diff, %normal ], [ %total, %right ], [ %partial, %tail ]
   %area = fmul double %nf, %nf
   %integral = fdiv double %sum, %area
   %value = fptrunc double %integral to float
@@ -476,9 +672,8 @@ entry:
 
 ; Subtract the two integer boundaries before interpolating in y. Rounded
 ; k/n coordinates would let a bright neighboring column affect this CDF.
-define internal double @column_prefix(ptr %sat, i64 %n, i64 %column, float %y) nounwind memory(read) {
+define internal double @column_prefix(ptr %sat, i64 %n, i64 %column, double %row) nounwind memory(read) {
 entry:
-  %row = call double @grid_coordinate(float %y, i64 %n)
   %j = fptoui double %row to i64
   %jf = uitofp i64 %j to double
   %dy = fsub double %row, %jf
@@ -504,10 +699,27 @@ entry:
   ret double %sum
 }
 
-define internal float @column_mass(ptr %sat, i64 %n, i64 %column, double %bottom, float %y) nounwind memory(read) {
+define internal float @column_mass(ptr %sat, i64 %n, i64 %column, float %lo, float %hi, double %base, double %bottom) nounwind memory(read) {
 entry:
-  %top = call double @column_prefix(ptr %sat, i64 %n, i64 %column, float %y)
-  %sum = fsub double %top, %bottom
+  %valid = fcmp olt float %lo, %hi
+  br i1 %valid, label %scale, label %empty
+empty:
+  ret float 0.0
+scale:
+  %row = call double @grid_coordinate(float %hi, i64 %n)
+  %thin = call i1 @thin(float %lo, float %hi, i64 %n, double %base, double %row)
+  br i1 %thin, label %narrow, label %normal
+narrow:
+  %y = call %struct.PortalSpan @cells(float %lo, float %hi, i64 %n, double %base, double %row)
+  %end = add i64 %column, 1
+  %sliver = call double @strip(ptr %sat, i64 %n, i64 %column, i64 %end, %struct.PortalSpan %y)
+  br label %finish
+normal:
+  %top = call double @column_prefix(ptr %sat, i64 %n, i64 %column, double %row)
+  %diff = fsub double %top, %bottom
+  br label %finish
+finish:
+  %sum = phi double [ %sliver, %narrow ], [ %diff, %normal ]
   %nf = uitofp i64 %n to double
   %area = fmul double %nf, %nf
   %integral = fdiv double %sum, %area
@@ -518,7 +730,7 @@ entry:
 
 ; Bisect the cell indices, then interpolate within the selected overlap.
 ; Returning -1 means no representable point maps back to that same cell.
-define internal float @invert(ptr %sat, i64 %n, <4 x float> %bounds, float %total, float %u, i32 %axis, i64 %selected, double %bottom) nounwind memory(read) {
+define internal float @invert(ptr %sat, i64 %n, <4 x float> %bounds, float %total, float %u, i32 %axis, i64 %selected, double %base, double %bottom) nounwind memory(read) {
 entry:
   %upper = add i32 %axis, 2
   %vertical = icmp eq i32 %axis, 1
@@ -550,7 +762,7 @@ upper_bound:
 choose:
   br i1 %vertical, label %conditional, label %marginal
 conditional:
-  %cy = call float @column_mass(ptr %sat, i64 %n, i64 %selected, double %bottom, float %edge)
+  %cy = call float @column_mass(ptr %sat, i64 %n, i64 %selected, float %low, float %edge, double %base, double %bottom)
   br label %cdf
 marginal:
   %region = insertelement <4 x float> %bounds, float %edge, i32 2
@@ -954,7 +1166,7 @@ choose:
 draw:
   %ux = extractvalue %struct.Vec2f %u, 0
   %uy = extractvalue %struct.Vec2f %u, 1
-  %sx = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %total, float %ux, i32 0, i64 0, double 0.0)
+  %sx = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %total, float %ux, i32 0, i64 0, double 0.0, double 0.0)
   %ok_x = fcmp oge float %sx, 0.0
   br i1 %ok_x, label %get_column, label %fail
 get_column:
@@ -965,12 +1177,13 @@ get_column:
   %cell = select i1 %inside_map, i64 %column, i64 %last
   %min_y = extractelement <4 x float> %box, i32 1
   %max_y = extractelement <4 x float> %box, i32 3
-  %bottom = call double @column_prefix(ptr %sat, i64 %n, i64 %cell, float %min_y)
-  %cm = call float @column_mass(ptr %sat, i64 %n, i64 %cell, double %bottom, float %max_y)
+  %base = call double @grid_coordinate(float %min_y, i64 %n)
+  %bottom = call double @column_prefix(ptr %sat, i64 %n, i64 %cell, double %base)
+  %cm = call float @column_mass(ptr %sat, i64 %n, i64 %cell, float %min_y, float %max_y, double %base, double %bottom)
   %good = fcmp ogt float %cm, 0.0
   br i1 %good, label %conditional, label %fail
 conditional:
-  %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %cm, float %uy, i32 1, i64 %cell, double %bottom)
+  %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %cm, float %uy, i32 1, i64 %cell, double %base, double %bottom)
   %ok_y = fcmp oge float %sy, 0.0
   br i1 %ok_y, label %get_direction, label %fail
 get_direction:

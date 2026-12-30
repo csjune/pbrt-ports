@@ -1445,6 +1445,7 @@ fn t_p6_cam_lights() {
     check_portal_neighbors()
     check_portal_grid_edges()
     check_portal_cell_support()
+    check_portal_strips()
     check_dim_portal()
     check_clipped_portal()
     check_portal_emission()
@@ -2659,11 +2660,7 @@ fn portal_grid_quad(quad: usize, high: f64, vertical: bool) {
     codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x, y: -1.0, z: 1.0 })
 }
 
-fn check_portal_grid(n: i32, k: i32, bright: f64, vertical: bool) {
-    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
-    let quad = mem.stack(96, 16)
-    let rgb = mem.stack(20000, 16)
-    let sat = mem.stack(5408, 8)
+fn init_portal_grid(data_value: usize, rgb: usize, sat: usize, n: i32, k: i32, bright: f64, vertical: bool) {
     let stride = n + 1
     var i: i32 = 0
     while i < stride * stride {
@@ -2682,6 +2679,71 @@ fn check_portal_grid(n: i32, k: i32, bright: f64, vertical: bool) {
     }
     let frame = codec.read_portal(fixtures.unit_portal()).frame
     codec.write_portal(data_value, rec.Portal { resolution: n, frame, rgb, summed_area_table: sat })
+}
+
+// Slivers adjacent to an intense neighbor and a narrow window straddling
+// two cells of weights 2 and 1. Exercise both marginal and conditional CDFs.
+fn check_portal_strip(n: i32, vertical: bool, square: bool) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(96, 16)
+    let rgb = mem.stack(3200, 16)
+    let sat = mem.stack(968, 8)
+    let split = n == 10
+    let k: i32 = if split { 8 } else { 0 }
+    let bright = if split { 2.0 as f64 } else { 1099511627776.0 as f64 }
+    init_portal_grid(data_value, rgb, sat, n, k, bright, vertical)
+    let pi: f64 = 3.14159265358979323846
+    let half = pi * 0.5 as f64
+    let edge = ((k + 1) as f64) / (n as f64)
+    let low = if split { ffi.lml_next_double_down(edge) } else { edge }
+    let next = ffi.lml_next_double_up(edge)
+    // The first FP32 step above 1/3 projects back to 1/3. In FP64 use
+    // exactly one step, so multiplying both ends by three gives 1.
+    let second = split || (n == 3 && next * 3.0 as f64 > 1.0)
+    let high = if second { ffi.lml_next_double_up(next) } else { next }
+    let a = ffi.lml_tan(low * pi - half)
+    let b = ffi.lml_tan(high * pi - half)
+    let x0 = if vertical && !square { -1.0 as f64 } else { a }
+    let x1 = if vertical && !square { 1.0 as f64 } else { b }
+    let y0 = if !vertical && !square { -1.0 as f64 } else { a }
+    let y1 = if !vertical && !square { 1.0 as f64 } else { b }
+    codec.write_vec3f(quad, rec.Vec3f { x: x0, y: y0, z: 1.0 })
+    codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: x0, y: y1, z: 1.0 })
+    codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: x1, y: y1, z: 1.0 })
+    codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: x1, y: y0, z: 1.0 })
+    let uv = if vertical { rec.Vec2f { x: 0.5, y: 0.875 } } else { rec.Vec2f { x: 0.875, y: 0.5 } }
+    let s = portal_round_trip(data_value, quad, rec.zero_vec3f(), uv, false)
+    p6_check(s.radiance.x == 1.0)
+    let w = s.direction
+    let corner = linalg_shims.vec3_normalize(rec.Vec3f { x: a, y: -1.0, z: 1.0 })
+    let left = (ffi.lml_atan2(corner.x, corner.z) + half) / pi
+    let width = high - edge
+    let overlap = if split { (edge - left) * 2.0 as f64 } else { 0.0 as f64 }
+    let other = if square { width } else { 0.5 as f64 }
+    let expected = (width + overlap) * other
+    p6_check(p6_near(s.pdf * expected * (pi * pi) * w.z, 1.0, float_bits.gamma(32)))
+    // Identical corners make an empty window even at a cell boundary.
+    codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, codec.read_vec3f(quad))
+    let empty = portal.portal_query(data_value, quad, rec.zero_vec3f(), uv, rec.zero_vec3f(), true, false)
+    p6_check(empty.pdf == 0.0)
+}
+
+fn check_portal_strips() {
+    check_portal_strip(2, false, false)
+    check_portal_strip(2, true, false)
+    check_portal_strip(2, false, true)
+    check_portal_strip(3, false, false)
+    check_portal_strip(3, true, false)
+    check_portal_strip(10, false, false)
+    check_portal_strip(10, true, false)
+}
+
+fn check_portal_grid(n: i32, k: i32, bright: f64, vertical: bool) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let quad = mem.stack(96, 16)
+    let rgb = mem.stack(20000, 16)
+    let sat = mem.stack(5408, 8)
+    init_portal_grid(data_value, rgb, sat, n, k, bright, vertical)
     let pi: f64 = 3.14159265358979323846
     let high = (k as f64) / (n as f64)
     portal_grid_quad(quad, high, vertical)

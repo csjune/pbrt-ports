@@ -102,26 +102,105 @@ fn grid_coordinate(p: f64, n: i64) -> f64 {
     return q
 }
 
-// The CDF and search bounds use normalized renderer coordinates. Interpolate
-// and difference the prefix sums in double before converting the integral.
+// Inclusive first and last cells and their fractional widths.
+type PortalSpan {
+    a: i64,
+    b: i64,
+    first: f64,
+    last: f64,
+}
+
+fn boundary(i: i64, n: i64) -> f64 {
+    return (i as u64 as f64) / (n as u64 as f64)
+}
+
+fn thin(lo: f64, hi: f64, n: i64, a: f64, b: f64) -> bool {
+    if b - a > 2.0 { return false }
+    // k is the first grid boundary at or above the clipped low end.
+    var k = a as u64 as i64
+    if lo > boundary(k, n) { k = k + 1 }
+    return k >= n || hi < boundary(k + 1, n)
+}
+
+fn cells(lo: f64, hi: f64, n: i64, a: f64, b: f64) -> PortalSpan {
+    let nf = n as u64 as f64
+    var i = a as u64 as i64
+    var j = b as u64 as i64
+    if i >= n { i = n - 1 }
+    if j >= n { j = n - 1 }
+    if i > 0 && lo < boundary(i, n) {
+        i = i - 1
+    } else if i < n - 1 && lo >= boundary(i + 1, n) {
+        i = i + 1
+    }
+    if j > 0 && hi <= boundary(j, n) {
+        j = j - 1
+    } else if j < n - 1 && hi > boundary(j + 1, n) {
+        j = j + 1
+    }
+    let cut_left = lo > boundary(i, n)
+    let cut_right = hi < boundary(j + 1, n)
+    // Distinct endpoints can have identical grid coordinates. Subtract
+    // before scaling and give completely covered cells exactly unit width.
+    if i == j {
+        let width = if cut_left || cut_right { (hi - lo) * nf } else { 1.0 as f64 }
+        return PortalSpan { a: i, b: j, first: width, last: 0.0 }
+    }
+    let first = if cut_left { (boundary(i + 1, n) - lo) * nf } else { 1.0 as f64 }
+    let last = if cut_right { (hi - boundary(j, n)) * nf } else { 1.0 as f64 }
+    return PortalSpan { a: i, b: j, first, last }
+}
+
+fn strip_prefix(sat: usize, n: i64, x0: i64, x1: i64, y: i64) -> f64 {
+    let row = sat + (y * (n + 1)) as usize * 8
+    return mem.load_f64(row + x1 as usize * 8) - mem.load_f64(row + x0 as usize * 8)
+}
+
+fn strip(sat: usize, n: i64, x0: i64, x1: i64, y: PortalSpan) -> f64 {
+    let a = strip_prefix(sat, n, x0, x1, y.a)
+    let b = strip_prefix(sat, n, x0, x1, y.a + 1)
+    var sum = y.first * (b - a)
+    if y.b > y.a {
+        var c = b
+        if y.b > y.a + 1 {
+            c = strip_prefix(sat, n, x0, x1, y.b)
+            sum = sum + (c - b)
+        }
+        let d = strip_prefix(sat, n, x0, x1, y.b + 1)
+        sum = sum + y.last * (d - c)
+    }
+    return sum
+}
+
+// An interpolated prefix can lose a one-ULP overlap. When either axis
+// contains no whole cell, take integer differences before weighting.
 fn mass(sat: usize, n: i64, b: rec.F64x4) -> f64 {
-    let nf: f64 = n as u64 as f64
+    if n <= 0 || !(b.x < b.z && b.y < b.w) { return 0.0 }
+    let nf = n as u64 as f64
     let x0 = grid_coordinate(b.x, n)
     let y0 = grid_coordinate(b.y, n)
     let x1 = grid_coordinate(b.z, n)
     let y1 = grid_coordinate(b.w, n)
-    let a: f64 = prefix(sat, n, x0, y0)
-    let c: f64 = prefix(sat, n, x0, y1)
-    let d: f64 = prefix(sat, n, x1, y1)
-    let e: f64 = prefix(sat, n, x1, y0)
-    let value: f64 = ((d - c) + (a - e)) / (nf * nf)
-    return ffi.maxnum_f64(value, 0.0)
+    var sum: f64 = 0.0
+    if thin(b.x, b.z, n, x0, x1) || thin(b.y, b.w, n, y0, y1) {
+        let x = cells(b.x, b.z, n, x0, x1)
+        let y = cells(b.y, b.w, n, y0, y1)
+        sum = x.first * strip(sat, n, x.a, x.a + 1, y)
+        if x.b > x.a + 1 { sum = sum + strip(sat, n, x.a + 1, x.b, y) }
+        if x.b > x.a { sum = sum + x.last * strip(sat, n, x.b, x.b + 1, y) }
+    } else {
+        let a = prefix(sat, n, x0, y0)
+        let c = prefix(sat, n, x0, y1)
+        let d = prefix(sat, n, x1, y1)
+        let e = prefix(sat, n, x1, y0)
+        sum = (d - c) + (a - e)
+    }
+    return ffi.maxnum_f64(sum / (nf * nf), 0.0)
 }
 
 // Subtract the two integer boundaries before interpolating in y. Rounded
 // k/n coordinates would let a bright neighboring column affect this CDF.
-fn column_prefix(sat: usize, n: i64, column: i64, y: f64) -> f64 {
-    let row = grid_coordinate(y, n)
+fn column_prefix(sat: usize, n: i64, column: i64, row: f64) -> f64 {
     let j = row as u64 as i64
     let dy = row - (j as u64 as f64)
     let stride = n + 1
@@ -132,15 +211,22 @@ fn column_prefix(sat: usize, n: i64, column: i64, y: f64) -> f64 {
     return (1.0 - dy) * a + dy * b
 }
 
-fn column_mass(sat: usize, n: i64, column: i64, bottom: f64, y: f64) -> f64 {
+fn column_mass(sat: usize, n: i64, column: i64, lo: f64, hi: f64, base: f64, bottom: f64) -> f64 {
+    if !(lo < hi) { return 0.0 }
     let nf = n as u64 as f64
-    let value = (column_prefix(sat, n, column, y) - bottom) / (nf * nf)
+    let row = grid_coordinate(hi, n)
+    let integral = if thin(lo, hi, n, base, row) {
+        strip(sat, n, column, column + 1, cells(lo, hi, n, base, row))
+    } else {
+        column_prefix(sat, n, column, row) - bottom
+    }
+    let value = integral / (nf * nf)
     return ffi.maxnum_f64(value, 0.0)
 }
 
 // Bisect the cell indices, then interpolate within the selected overlap.
 // Returning -1 means no representable point maps back to that same cell.
-fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis: i32, column: i64, bottom: f64) -> f64 {
+fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis: i32, column: i64, base: f64, bottom: f64) -> f64 {
     let nf = n as u64 as f64
     var a = vec.at_f64x4(bounds, axis)
     var b = vec.at_f64x4(bounds, axis + 2)
@@ -160,7 +246,7 @@ fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis: i32, 
             continue
         }
         let integral = if axis == 1 {
-            column_mass(sat, n, column, bottom, edge)
+            column_mass(sat, n, column, bounds.y, edge, base, bottom)
         } else {
             mass(sat, n, vec.with_f64x4_2(bounds, edge))
         }
@@ -343,16 +429,17 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     var x: f64 = 0.0
     var y: f64 = 0.0
     if sample {
-        let sx = invert(sat, n, box, total, u.x, 0, 0, 0.0)
+        let sx = invert(sat, n, box, total, u.x, 0, 0, 0.0, 0.0)
         if !(sx >= 0.0) { return rec.zero_portal_sample() }
         let index = (sx * nf) as u64 as i64
         let column = if index < n { index } else { n - 1 }
-        let bottom = column_prefix(sat, n, column, box.y)
-        let cm = column_mass(sat, n, column, bottom, box.w)
+        let base = grid_coordinate(box.y, n)
+        let bottom = column_prefix(sat, n, column, base)
+        let cm = column_mass(sat, n, column, box.y, box.w, base, bottom)
         if !(cm > 0.0 as f64) {
             return rec.zero_portal_sample()
         }
-        let sy = invert(sat, n, box, cm, u.y, 1, column, bottom)
+        let sy = invert(sat, n, box, cm, u.y, 1, column, base, bottom)
         if !(sy >= 0.0) { return rec.zero_portal_sample() }
         let draw = reproject(fr, box, nf, sx, sy, full)
         dir = draw.dir.wi

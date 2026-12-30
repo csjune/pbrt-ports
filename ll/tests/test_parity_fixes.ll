@@ -6340,7 +6340,9 @@ entry:
   %lsz_p = getelementptr %struct.PbrtLight, ptr null, i64 3
   %lsz = ptrtoint ptr %lsz_p to i64
   call void @llvm.memset.p0.i64(ptr %lts, i8 0, i64 %lsz, i1 false)
-  call void @llvm.memset.p0.i64(ptr %ls, i8 0, i64 128, i1 false)
+  %sampler_end = getelementptr %struct.PbrtLightSampler, ptr null, i64 1
+  %sampler_bytes = ptrtoint ptr %sampler_end to i64
+  call void @llvm.memset.p0.i64(ptr %ls, i8 0, i64 %sampler_bytes, i1 false)
   %huge = fdiv float f0x7F7FFFFF, 65536.0
   %wb_min = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float -1.0)
   %wb_max = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)

@@ -428,7 +428,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
                             let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
                             let nlf: f64 = n_lights as f64
                             let lid: i32 = ao_safe_fptosi_clamped(u_ls * nlf, 0.0, (n_lights - 1) as f64)
-                            let p_l: f64 = 1.0 / nlf
+                            let p_l: f64 = lights.uniform_light_pmf(n_lights)
                             let ls: rec.LightLiSample = lights.bdpt_sample_li(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, si_p, si_ns, u_l2, 0.0, lams, light_n, light_err)
                             let ls_L: rec.F64x4 = ls.radiance
                             let ls_wi: rec.Vec3f = ls.wi

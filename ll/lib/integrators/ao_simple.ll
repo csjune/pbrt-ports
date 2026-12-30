@@ -149,6 +149,7 @@ declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
+declare float @pbrt_uniform_light_pmf(i32) nounwind memory(none)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
 declare { i32, float } @pbrt_light_sampler_sample_remapped(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -816,7 +817,7 @@ nee_samp:
   %nlm1f = sitofp i32 %nlm1 to float
   %uf = fmul float %u_ls, %nlf
   %lid = call i32 @ao_safe_fptosi_clamped(float %uf, float 0.0, float %nlm1f)
-  %p_l = fdiv float 1.0, %nlf
+  %p_l = call float @pbrt_uniform_light_pmf(i32 %n_lights)
   %l64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %l64
   ; SampleLi needs the full environment PDF and the incident (solid-angle)

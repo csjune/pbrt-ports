@@ -1244,6 +1244,15 @@ fn check_directional_pmf() {
     c_check(mem.load_f32(pmf) == expected)
     c_check(lights.light_sampler_pmf(ls, receiver, n, 1) == expected)
     light_setup.light_sampler_free(ls)
+
+    // UniformLightSampler computes 1.f / count before promotion.
+    light_setup.light_sampler_init(ls, 0, array, 3, 0)
+    let uid = lights.light_sampler_sample(ls, receiver, n, 0.5, pmf)
+    let us = mem.load_f32(pmf)
+    c_check(uid == 1)
+    c_check(us == mem.f32_from_bits(0x3eaaaaab) as f32)
+    c_check(lights.light_sampler_pmf(ls, receiver, n, 1) == us)
+    light_setup.light_sampler_free(ls)
 }
 
 fn test_light_tree_probes() {

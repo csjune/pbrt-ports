@@ -1983,6 +1983,19 @@ sample:
   call void @c_check(i1 %reference)
   call void @c_check(i1 %matching)
   call void @pbrt_light_sampler_free(ptr %ls)
+
+  ; UniformLightSampler computes 1.f / count before promotion.
+  call void @pbrt_light_sampler_init(ptr %ls, i32 0, ptr %lights, i32 3, ptr null)
+  %uid = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, float 0.5, ptr %pmf)
+  %us = load float, ptr %pmf, align 4
+  %up = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 1)
+  %uid_ok = icmp eq i32 %uid, 1
+  %us_ok = fcmp oeq float %us, f0x3EAAAAAB
+  %up_ok = fcmp oeq float %up, %us
+  call void @c_check(i1 %uid_ok)
+  call void @c_check(i1 %us_ok)
+  call void @c_check(i1 %up_ok)
+  call void @pbrt_light_sampler_free(ptr %ls)
   ret void
 }
 

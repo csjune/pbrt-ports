@@ -5091,6 +5091,14 @@ free_rest:
   ret void
 }
 
+; UniformLightSampler and the infinite-light PMF use a binary32 numerator.
+define dso_local float @pbrt_uniform_light_pmf(i32 %count) alwaysinline nounwind memory(none) {
+entry:
+  %uniform_count = sitofp i32 %count to float
+  %uniform_share = fdiv float 1.0, %uniform_count
+  ret float %uniform_share
+}
+
 ; Sample one light index given receiving position p and shading normal n ((0,0,0) for media);
 ; writes PMF into *out_pmf; returns -1 if no light has nonzero importance.
 define dso_local i32 @pbrt_light_sampler_sample(ptr noalias captures(none) %ls, %struct.Vec3f %p, %struct.Vec3f %n, float %u_in, ptr noalias captures(none) %out_pmf) nounwind {
@@ -5135,7 +5143,7 @@ k_unif:
   %uf = fmul float %u_in, %nlf
   %nlm1 = sub i32 %nl, 1
   %idx = call i32 @safe_fptosi_clamped(float %uf, i32 %nlm1)
-  %pmf_u = fdiv float 1.0, %nlf
+  %pmf_u = call float @pbrt_uniform_light_pmf(i32 %nl)
   store float %pmf_u, ptr %out_pmf, align 4
   %ui = sitofp i32 %idx to float
   %rem_u = fsub float %uf, %ui
@@ -5195,9 +5203,7 @@ bvh_inf_ok:
   %ii64 = sext i32 %ii to i64
   %lp_i = getelementptr inbounds i32, ptr %inf_arr, i64 %ii64
   %lid_i = load i32, ptr %lp_i, align 4
-  %pmf_bvh = fdiv float 1.0, %tot_top_f
-  %pmf_ex = fdiv float %p_inf, %n_inf_f
-  %pmf_i = select i1 %is_ex, float %pmf_ex, float %pmf_bvh
+  %pmf_i = fdiv float %p_inf, %n_inf_f
   store float %pmf_i, ptr %out_pmf, align 4
   %inf_idx = sitofp i32 %ii to float
   %rem_inf = fsub float %ii_f, %inf_idx
@@ -5384,8 +5390,7 @@ disp:
   ]
 
 p_unif:
-  %nlf = sitofp i32 %nl to float
-  %ru = fdiv float 1.0, %nlf
+  %ru = call float @pbrt_uniform_light_pmf(i32 %nl)
   ret float %ru
 
 p_pow:
@@ -5424,7 +5429,7 @@ p_bvh_chk:
   ]
 
 pb_inf:
-  %pmf_i = fdiv float 1.0, %tot_top_f
+  %pmf_i = call float @pbrt_uniform_light_pmf(i32 %tot_top)
   ret float %pmf_i
 
 pb_tree:

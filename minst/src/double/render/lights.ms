@@ -2439,6 +2439,11 @@ pub fn area_image_phi_from_sum(light: usize, img: usize, sum: rec.F64x4) -> rec.
     return vec.fmul_f64x4(L, m)
 }
 
+// UniformLightSampler and the infinite-light PMF use a binary32 numerator.
+pub fn uniform_light_pmf(count: i32) -> f64 {
+    return (1.0 as f32 / count as f32) as f64
+}
+
 // writes PMF into *out_pmf; returns -1 if no light has nonzero importance.
 pub fn light_sampler_sample(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in: f64, out_pmf: usize) -> i32 {
     let pick: rec.I32F64Result = light_sampler_sample_remapped(ls, p, n, u_in, out_pmf)
@@ -2481,7 +2486,6 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
         var ii_f: f64 = 0.0
         var ii: i32 = 0
         var lid_i: i32 = 0
-        var pmf_bvh: f64 = 0.0
         var rem_inf: f64 = 0.0
         var p_tree: f64 = 0.0
         var u_t: f64 = 0.0
@@ -2578,8 +2582,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                             ii_f = u_inf * n_inf_f
                             ii = safe_fptosi_clamped(ii_f, n_inf - 1)
                             lid_i = mem.load_i32(inf_arr + ii as i64 as usize * 4)
-                            pmf_bvh = 1.0 / tot_top_f
-                            mem.store_f64(out_pmf, if is_ex { p_inf / n_inf_f } else { pmf_bvh })
+                            mem.store_f64(out_pmf, p_inf / n_inf_f)
                             rem_inf = ii_f - ii as f64
                             id = lid_i
                             fraction = rem_inf
@@ -2725,8 +2728,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                             ii_f = u_inf * n_inf_f
                             ii = safe_fptosi_clamped(ii_f, n_inf - 1)
                             lid_i = mem.load_i32(inf_arr + ii as i64 as usize * 4)
-                            pmf_bvh = 1.0 / tot_top_f
-                            mem.store_f64(out_pmf, if is_ex { p_inf / n_inf_f } else { pmf_bvh })
+                            mem.store_f64(out_pmf, p_inf / n_inf_f)
                             rem_inf = ii_f - ii as f64
                             id = lid_i
                             fraction = rem_inf
@@ -2852,7 +2854,7 @@ pub fn light_sampler_sample_remapped(ls: usize, p: rec.Vec3f, n: rec.Vec3f, u_in
                 let nlf: f64 = nl as f64
                 let uf: f64 = u_in * nlf
                 let idx: i32 = safe_fptosi_clamped(uf, nl - 1)
-                mem.store_f64(out_pmf, 1.0 / nlf)
+                mem.store_f64(out_pmf, uniform_light_pmf(nl))
                 let rem_u: f64 = uf - idx as f64
                 id = idx
                 fraction = rem_u
@@ -3059,7 +3061,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     return if exit_walk == 0 { 0.0 } else { pmf_n }
                 }
                 1 => {
-                    return 1.0 / tot_top_f
+                    return uniform_light_pmf(tot_top)
                 }
                 _ => {
                     return 0.0
@@ -3169,7 +3171,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     return if exit_walk == 0 { 0.0 } else { pmf_n }
                 }
                 1 => {
-                    return 1.0 / tot_top_f
+                    return uniform_light_pmf(tot_top)
                 }
                 _ => {
                     return 0.0
@@ -3177,7 +3179,7 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
             }
         }
         _ => {
-            return 1.0 / nl as f64
+            return uniform_light_pmf(nl)
         }
     }
 }

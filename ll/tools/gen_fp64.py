@@ -3663,6 +3663,16 @@ def patch_spherical_triangle_ll(text: str) -> str:
 
 def patch_lights_ll(text: str) -> str:
     s = generic_transform(text)
+    # UniformLightSampler uses 1.f / count even in a double-precision build.
+    s = must_replace(
+        s,
+        """  %uniform_count = sitofp i32 %count to double
+  %uniform_share = fdiv double 1.0, %uniform_count""",
+        """  %uniform_count = sitofp i32 %count to float
+  %uniform32 = fdiv float 1.0, %uniform_count
+  %uniform_share = fpext float %uniform32 to double""",
+        "lights.ll uniform probability",
+    )
     s = must_replace(s, "%normal = fcmp oge double %r, f0x3C00000000000000",
                      "%normal = fcmp oge double %r, f0x2000000000000000",
                      "sqrt of minimum normal radius")

@@ -245,7 +245,9 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
-                                             'spectrum': ('spectrum', 'Spectrum')}.get(group, ('texel', 'Texture'))
+                                             'spectrum': ('spectrum', 'Spectrum'),
+                                             'conductor': ('reflectance', 'Reflectance'),
+                                             'invert': ('inversion', 'Inversion')}.get(group, ('texel', 'Texture'))
                             stage = f'{label} {subject} control'
                             check(stage, frame(exe, scene=case.control), image)
                             stage = f'{label} {subject} contrast'

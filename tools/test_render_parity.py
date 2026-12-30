@@ -28,7 +28,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
                 'media': 114, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 72,
-                'texture': 147, 'spectrum': 22,
+                'texture': 147, 'spectrum': 22, 'invert': 8, 'conductor': 8,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 28,
@@ -172,6 +172,19 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'Scale {scale} {scale} 1', c.text)
                     self.assertIn(f'"float edgelength" {scale}', c.text)
                     self.assertEqual(c.contrast, c.control.replace('"float edgelength" 1', '"float edgelength" 2'))
+                elif c.name.startswith(('conductor/', 'invert/')):
+                    self.assertTrue(c.replay)
+                    self.assertEqual('--wavefront' in c.flags, c.name.endswith('/wavefront'))
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    self.assertIn('"constant"', c.control)
+                    if c.name.startswith('conductor/'):
+                        self.assertIn('"rgb reflectance"', c.text)
+                        self.assertIn('"texture reflectance" "r"', c.control)
+                    else:
+                        self.assertEqual(set(dict(c.files)), {'input.png'})
+                        self.assertIn('"bool invert" true', c.text)
+                        self.assertEqual(c.text.replace('"bool invert" true', '"bool invert" false'),
+                                         c.contrast)
                 elif c.name.startswith('mix/filtered/'):
                     self.assertEqual(set(dict(c.files)), {'mask.png', 'solid.png'})
                     self.assertIn(f'Integrator "{c.name.split("/")[-1]}"', c.text)

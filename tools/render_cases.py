@@ -1179,6 +1179,43 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "mask"''')
                    contrast=masked(mask.replace('4096', '1')))
 
 
+def material_inputs():
+    """Exercise literal and texture paths with independent controls."""
+    for wave in (False, True):
+        flags = WAVE if wave else ()
+        mode = 'wavefront' if wave else 'path'
+        for name, metal, color in (
+                ('copper', 'conductor', '0.9 0.45 0.12'),
+                ('white', 'conductor', '1 1 1'),
+                ('dark', 'coatedconductor', '0.04 0.04 0.04'),
+                ('tint', 'coatedconductor', '0.2 0.75 0.4')):
+            rough = ('"float roughness" 0.25' if metal == 'conductor' else
+                     '"float interface.roughness" 0.125 "float conductor.roughness" 0.25')
+            base = f'Material "{metal}" {rough}'
+            constant = f'Texture "r" "spectrum" "constant" "rgb value" [{color}]'
+            yield Case(f'conductor/{name}/{mode}', room(f'{base} "rgb reflectance" [{color}]'),
+                       flags=flags, replay=True,
+                       control=room(f'{constant}\n{base} "texture reflectance" "r"'),
+                       contrast=room(f'{base} "rgb reflectance" [0.2 0.1 0.7]'))
+
+        for name, kind, pixel, scale, expected in (
+                ('roughness', 'float', b'\xff', '0.75', '"constant" "float value" 0.25'),
+                ('gray', 'spectrum', b'\xff', '0.75', '"constant" "rgb value" [0.25 0.25 0.25]'),
+                ('tint', 'spectrum', b'\xff\0\xff', '0.75', '"constant" "rgb value" [0.25 1 0.25]'),
+                ('clamped', 'spectrum', b'\xff\0\xff', '2', '"constant" "rgb value" [0 1 0]')):
+            def mapped(spec):
+                material = ('Material "conductor" "texture roughness" "r"' if kind == 'float' else
+                            'Material "diffuse" "texture reflectance" "r"')
+                return room(f'Texture "r" "{kind}" {spec}\n{material}')
+
+            image = ('"imagemap" "string filename" "input.png" "string encoding" "linear" '
+                     f'"string filter" "point" "float scale" {scale}')
+            files = (('input.png', png(1, 1, len(pixel), b'\0' + pixel)),)
+            yield Case(f'invert/{name}/{mode}', mapped(image + ' "bool invert" true'),
+                       flags=flags, replay=True, files=files, control=mapped(expected),
+                       contrast=mapped(image + ' "bool invert" false'))
+
+
 def scalar_textures(fp64):
     """Check the channel with single-channel controls rendered by each program."""
     def tile(*values, bits=8, **options):
@@ -2012,6 +2049,7 @@ def cases(fp64=False):
     yield from edges()
     yield from displacements(fp64)
     yield from mixtures()
+    yield from material_inputs()
     yield from media()
     yield from custom_spectra()
     yield from nanovdb(fp64)

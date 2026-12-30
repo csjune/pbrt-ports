@@ -407,8 +407,8 @@ fn runRayIntegrator(
     var owns_temp_proto = false;
     defer if (owns_temp_proto) temp_proto.deinit(scene.allocator);
 
-    if (spp != scene.sampler.spp) {
-        const seed: i32 = if (opts.seed != 0) opts.seed else scene.sampler.seed;
+    const seed = scene.samplerSeed(opts);
+    if (spp != scene.sampler.spp or seed != scene.sampler.seed) {
         if (scene.sampler.kind == .stratified) {
             var d: i32 = @intFromFloat(math.cfSqrt(@floatFromInt(spp)));
             if (d < 1) d = 1;

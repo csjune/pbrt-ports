@@ -1183,7 +1183,7 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
     if ((vis_strat || vis_wt) && max_depth > 5)
         max_depth = 5;
 
-    i32 seed = (opts && opts->seed != 0) ? opts->seed : scene->sampler.seed;
+    i32 seed = pbrt_scene_sampler_seed(scene, opts);
 
     /* BDPT uses PowerLightSampler (context-less light sampling matching pbrt-v4) */
     PbrtLightSampler power_ls = {};
@@ -1452,7 +1452,7 @@ void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts,
     i32 spp = (opts && opts->spp_override > 0) ? opts->spp_override : scene->sampler.spp;
     if (spp < 1) spp = 1;
     i32 max_depth = scene->integrator.max_depth >= 0 ? scene->integrator.max_depth : 5;
-    i32 seed = (opts && opts->seed != 0) ? opts->seed : scene->sampler.seed;
+    i32 seed = pbrt_scene_sampler_seed(scene, opts);
 
     if (scene->n_lights <= 0) {
         if (out_stats) {
@@ -1967,7 +1967,7 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
                     scene->integrator.large_step_prob <= PBRT_F(1.0))
                        ? scene->integrator.large_step_prob
                        : 0.3f;
-    i32 seed = (opts && opts->seed != 0) ? opts->seed : scene->integrator.seed;
+    i32 seed = pbrt_scene_render_seed(scene, opts);
     bool regularize = scene->integrator.regularize;
     bool disable_wl = (opts && opts->disable_wavelength_jitter) ||
                       scene->disable_wavelength_jitter;

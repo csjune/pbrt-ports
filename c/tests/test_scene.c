@@ -1062,6 +1062,33 @@ static void test_medium_emission(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_scene_seed_precedence(void) {
+    const char *cases[] = {
+        "Sampler \"independent\"\nWorldBegin\n",
+        "Option \"seed\" 0\nSampler \"independent\" \"integer seed\" 719\nWorldBegin\n",
+        "Sampler \"independent\" \"integer seed\" 0\nOption \"seed\" 311\nWorldBegin\n",
+        "Sampler \"independent\"\nOption \"seed\" 0\nWorldBegin\n",
+        "Sampler \"independent\" \"integer seed\" -1\nWorldBegin\n",
+    };
+    const i32 render[] = {91, 0, 311, 0, 91}, camera[] = {91, 719, 0, 0, -1};
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.seed = 91;
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(cases[i], strlen(cases[i]), "seed.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(ok);
+        if (ok) {
+            EXPECT_TRUE(pbrt_scene_render_seed(&scene, &opts) == render[i]);
+            EXPECT_TRUE(pbrt_scene_sampler_seed(&scene, &opts) == camera[i]);
+            opts.seed = 37;
+            EXPECT_TRUE(pbrt_scene_render_seed(&scene, &opts) == (i == 0 || i == 4 ? 37 : render[i]));
+            EXPECT_TRUE(pbrt_scene_sampler_seed(&scene, &opts) == (i == 0 ? 37 : camera[i]));
+        }
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_mlt_float_defaults(void) {
     const char *cases[] = {
         "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"mlt\"\nWorldBegin\n",
@@ -1457,6 +1484,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(mipmap_cache_precision);
         TEST_RUN(medium_emission);
+        TEST_RUN(scene_seed_precedence);
         TEST_RUN(mlt_float_defaults);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);

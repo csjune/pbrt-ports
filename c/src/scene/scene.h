@@ -156,6 +156,8 @@ typedef struct PbrtScene {
     bool                    disable_texture_filtering;
     bool                    force_diffuse;
     bool                    use_wavefront;
+    bool                    has_option_seed;
+    bool                    has_sampler_seed;
 
     /* Shared asset storage owned by scene & freed in pbrt_scene_destroy */
     CImage                 *owned_light_images;
@@ -170,6 +172,19 @@ typedef struct PbrtScene {
     i64                     n_shapes;
     i64                     n_instances;
 } PbrtScene;
+
+/* Runtime overrides may vary between renders of a parsed scene. Explicit
+ * scene seeds, including zero, take precedence over the CLI default. */
+PBRT_INLINE i32 pbrt_scene_render_seed(const PbrtScene *scene, const PbrtSceneOptions *opts) {
+    if (!scene->has_option_seed && opts && opts->seed != 0) return opts->seed;
+    return (i32)scene->materials.render_seed;
+}
+
+PBRT_INLINE i32 pbrt_scene_sampler_seed(const PbrtScene *scene, const PbrtSceneOptions *opts) {
+    if (!scene->has_sampler_seed && !scene->has_option_seed && opts && opts->seed != 0)
+        return opts->seed;
+    return scene->sampler.seed;
+}
 
 /* ============================================================================
  * 3. Scene Lifecycle & Integrator Query Helpers

@@ -277,6 +277,8 @@ pub const Scene = struct {
     disable_texture_filtering: bool = false,
     disable_image_textures: bool = false,
     force_diffuse: bool = false,
+    has_option_seed: bool = false,
+    has_sampler_seed: bool = false,
     use_wavefront: bool = false,
     compact_meshes: bool = false,
     quick: bool = false,
@@ -300,6 +302,18 @@ pub const Scene = struct {
     bvh_time_sec: f64 = 0.0,
     n_shapes: i64 = 0,
     n_instances: i64 = 0,
+
+    // Keep explicit zero seeds distinct from absent options, even when
+    // callers supply new defaults for subsequent renders of this scene.
+    pub fn renderSeed(self: *const Scene, opts: *const SceneOverrides) i32 {
+        if (!self.has_option_seed and opts.seed != 0) return opts.seed;
+        return @bitCast(self.materials.render_seed);
+    }
+
+    pub fn samplerSeed(self: *const Scene, opts: *const SceneOverrides) i32 {
+        if (!self.has_sampler_seed and !self.has_option_seed and opts.seed != 0) return opts.seed;
+        return self.sampler.seed;
+    }
 
     pub fn deinit(self: *Scene) void {
         const alloc = self.allocator;
@@ -1236,6 +1250,7 @@ const SceneBuilder = struct {
     force_diffuse: bool = false,
     use_wavefront: bool = false,
     seed: i32 = 0,
+    has_option_seed: bool = false,
 
     // Coordinate system & GraphicsState stack
     gs: GraphicsState,
@@ -2112,7 +2127,10 @@ fn cbOption(user: ?*anyopaque, name: []const u8, value: []const u8, loc: FileLoc
             b.warn(loc, "unknown rendercoordsys \"{s}\"", .{unq});
         }
     } else if (fs.asciiEqlIgnoreCase(name, "seed")) {
-        if (lexer.parseI32(unq)) |sv| b.seed = sv;
+        if (lexer.parseI32(unq)) |sv| {
+            b.seed = sv;
+            b.has_option_seed = true;
+        }
     } else if (fs.asciiEqlIgnoreCase(name, "forcediffuse")) {
         b.force_diffuse = fs.asciiEqlIgnoreCase(unq, "true");
     } else if (fs.asciiEqlIgnoreCase(name, "wavefront")) {
@@ -4194,6 +4212,8 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         .fast_owen;
 
     s.materials.render_seed = @bitCast(b.seed);
+    s.has_option_seed = b.has_option_seed;
+    s.has_sampler_seed = spl.findTyped("seed", .integer) != null;
     const samp_seed = spl.getOneInt("seed", b.seed);
     if (std.mem.eql(u8, sname, "stratified")) {
         var xs = spl.getOneInt("xsamples", 4);
@@ -6474,6 +6494,29 @@ test "medium emission uses filtered temperatures and per-voxel light spectra" {
     for (scene.media.items.items, x, expected) |*med, px, le| {
         const mp = med.samplePoint(Vec3.init(px, 0.5, 0.5), &swl);
         try t.expectEqual(le, mp.Le);
+    }
+}
+
+test "scene seed precedence preserves explicit zero for each stream" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        "Sampler \"independent\"\nWorldBegin\n",
+        "Option \"seed\" 0\nSampler \"independent\" \"integer seed\" 719\nWorldBegin\n",
+        "Sampler \"independent\" \"integer seed\" 0\nOption \"seed\" 311\nWorldBegin\n",
+        "Sampler \"independent\"\nOption \"seed\" 0\nWorldBegin\n",
+        "Sampler \"independent\" \"integer seed\" -1\nWorldBegin\n",
+    };
+    const render = [_]i32{ 91, 0, 311, 0, 91 };
+    const camera = [_]i32{ 91, 719, 0, 0, -1 };
+    for (cases, 0..) |text, i| {
+        var opts = SceneOverrides{ .seed = 91 };
+        var scene = try loadSceneString(t.allocator, text, "seed.pbrt", opts, null);
+        defer scene.deinit();
+        try t.expectEqual(render[i], scene.renderSeed(&opts));
+        try t.expectEqual(camera[i], scene.samplerSeed(&opts));
+        opts.seed = 37;
+        try t.expectEqual(if (i == 0 or i == 4) @as(i32, 37) else render[i], scene.renderSeed(&opts));
+        try t.expectEqual(if (i == 0) @as(i32, 37) else camera[i], scene.samplerSeed(&opts));
     }
 }
 

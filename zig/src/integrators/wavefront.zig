@@ -2694,8 +2694,8 @@ pub fn integrateWavefront(
     var temp_proto = sampling.Sampler{};
     var owns_temp_proto = false;
     var proto_sampler: *const sampling.Sampler = &scene.sampler;
-    if (spp != scene.sampler.spp) {
-        const seed: i32 = if (opts.seed != 0) opts.seed else scene.sampler.seed;
+    const seed = scene.samplerSeed(opts);
+    if (spp != scene.sampler.spp or seed != scene.sampler.seed) {
         if (scene.sampler.kind == .stratified) {
             var d: i32 = @intFromFloat(math.cfSqrt(@as(Float, @floatFromInt(spp))));
             if (d < 1) d = 1;
@@ -2781,7 +2781,7 @@ pub fn integrateWavefront(
         .workers = workers,
         .epoch = epoch,
         .spp = spp,
-        .render_seed = opts.seed,
+        .render_seed = scene.renderSeed(opts),
         .max_depth = max_depth,
         .tile_w = tile_w,
         .tile_h = tile_h,

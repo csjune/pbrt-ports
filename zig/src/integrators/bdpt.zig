@@ -1414,7 +1414,7 @@ pub fn integrateBdpt(
     const vis_wt = scene.integrator.bdpt_visualizeweights;
     if ((vis_strat or vis_wt) and max_depth > 5) max_depth = 5;
 
-    const seed: i32 = if (opts.seed != 0) opts.seed else scene.sampler.seed;
+    const seed: i32 = scene.samplerSeed(opts);
 
     // BDPT uses PowerLightSampler (context-less light sampling matching pbrt-v4)
     var power_ls = lights.LightSampler.init(alloc, .power, scene.lights) catch return;
@@ -1704,7 +1704,7 @@ pub fn integrateLightPath(
         scene.integrator.max_depth
     else
         5;
-    const seed: i32 = if (opts.seed != 0) opts.seed else scene.sampler.seed;
+    const seed: i32 = scene.samplerSeed(opts);
 
     const inv_spp: Float = 1.0 / @as(Float, @floatFromInt(spp));
     if (scene.lights.len == 0) {
@@ -2329,7 +2329,7 @@ pub fn integrateMlt(
         scene.integrator.mlt_large_step_prob
     else
         @as(f32, 0.3);
-    const seed: i32 = if (opts.seed != 0) opts.seed else scene.integrator.seed;
+    const seed: i32 = scene.renderSeed(opts);
     const regularize = scene.integrator.regularize or scene.integrator.bdpt_regularize;
     const disable_wl = opts.disable_wavelength_jitter or scene.disable_wavelength_jitter;
 

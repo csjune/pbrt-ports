@@ -497,12 +497,12 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     i32 nthreads = sys_parallel_nthreads();
     if (nthreads < 1) nthreads = 1;
 
-    /* If runtime spp differs from scene->sampler.spp, construct a temporary prototype sampler */
+    /* If runtime spp or the seed differs from the parsed sampler, construct a temporary prototype sampler */
     PbrtSampler temp_proto = {};
     const PbrtSampler *proto = &scene->sampler;
     bool owns_temp_proto = false;
-    if (spp != scene->sampler.spp) {
-        i32 seed = (opts && opts->seed != 0) ? opts->seed : scene->sampler.seed;
+    i32 seed = pbrt_scene_sampler_seed(scene, opts);
+    if (spp != scene->sampler.spp || seed != scene->sampler.seed) {
         if (scene->sampler.kind == PBRT_SAMPLER_STRATIFIED) {
             i32 d = (i32)cf_sqrt((Float)spp);
             while (d > 1 && (spp % d) != 0) --d;

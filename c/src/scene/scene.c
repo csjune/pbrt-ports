@@ -662,6 +662,7 @@ typedef struct SceneBuilder {
     bool             force_diffuse;
     bool             use_wavefront;
     i32              seed;
+    bool             has_option_seed;
 
     /* Coordinate system & GraphicsState stack */
     GraphicsState    gs;
@@ -1107,7 +1108,10 @@ static void cb_option(void *user, const char *name, const char *value, PbrtFileL
         else builder_warn(b, loc, "unknown rendercoordsys \"%s\"", unq);
     } else if (ascii_streq_ci(name, "seed")) {
         i32 sv = 0;
-        if (pbrt_lex_parse_i32(unq, strlen(unq), &sv)) b->seed = sv;
+        if (pbrt_lex_parse_i32(unq, strlen(unq), &sv)) {
+            b->seed = sv;
+            b->has_option_seed = true;
+        }
     } else if (ascii_streq_ci(name, "forcediffuse")) {
         b->force_diffuse = ascii_streq_ci(unq, "true");
     } else if (ascii_streq_ci(name, "wavefront")) {
@@ -3386,6 +3390,8 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     else                                       rstrat = PBRT_RAND_FAST_OWEN;
 
     s->materials.render_seed = (u32)b->seed;
+    s->has_option_seed = b->has_option_seed;
+    s->has_sampler_seed = pbrt_param_find_typed(spl, "seed", PBRT_PARAM_INTEGER) != nullptr;
     i32 samp_seed = pbrt_param_get_one_int(spl, "seed", b->seed);
     if (c_streq(sname, "stratified")) {
         i32 xs = pbrt_param_get_one_int(spl, "xsamples", 4);

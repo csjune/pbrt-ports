@@ -509,7 +509,7 @@ static bool ctx_check_include_cycle(ParseCtx *ctx, const char *canon, u64 dev, u
                                     const char *display_path, PbrtFileLoc loc) {
     for (u32 i = 0; i < ctx->depth; ++i) {
         const IncludeFrame *f = &ctx->stack[i];
-        if (f->canon_path && canon && c_streq(f->canon_path, canon)) {
+        if ((!ino || !f->ino) && f->canon_path && canon && c_streq(f->canon_path, canon)) {
             ctx_set_err(ctx, loc, "%s: recursive Include of file", display_path);
             return false;
         }
@@ -1151,6 +1151,7 @@ static bool handle_include_or_import(ParseCtx *ctx, bool is_import, PbrtFileLoc 
                               ? ctx->stack[ctx->depth - 1].dir
                               : ".";
 
+#if defined(_WIN32)
     char *joined = c_path_join(cur_dir, raw_fn);
     char *norm   = c_path_normalize(joined);
     sys_free(joined);
@@ -1167,6 +1168,13 @@ static bool handle_include_or_import(ParseCtx *ctx, bool is_import, PbrtFileLoc 
         }
     }
 
+#else
+    char *norm = c_resolve_scene_path(ctx->root_dir, cur_dir, raw_fn);
+#endif
+    if (!norm) {
+        ctx_set_err(ctx, loc, "out of memory");
+        return false;
+    }
     if (is_import && ctx->target->on_import) {
         ctx->target->on_import(ctx->target->user, raw_fn, norm, loc);
         sys_free(norm);

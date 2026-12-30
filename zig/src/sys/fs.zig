@@ -110,6 +110,30 @@ pub fn fileExists(path: []const u8) bool {
     return true;
 }
 
+/// Search the scene directory and cwd before the older per-file fallback.
+/// Preserve '..' for the operating system, as it may follow a symlink.
+pub fn resolveScenePath(allocator: std.mem.Allocator, root: []const u8, local: []const u8, raw: []const u8) std.mem.Allocator.Error![]u8 {
+    if (raw.len == 0 or std.fs.path.isAbsolute(raw)) return allocator.dupe(u8, raw);
+    const base = if (root.len == 0) "." else root;
+    const in_cwd = std.mem.eql(u8, base, ".");
+    const path = if (in_cwd) try allocator.dupe(u8, raw) else try std.fs.path.join(allocator, &.{ base, raw });
+    if (fileExists(path)) return path;
+    if (!in_cwd and fileExists(raw)) {
+        allocator.free(path);
+        return allocator.dupe(u8, raw);
+    }
+    if (local.len > 0 and !std.mem.eql(u8, local, base) and !std.mem.eql(u8, local, ".")) {
+        errdefer allocator.free(path);
+        const candidate = try std.fs.path.join(allocator, &.{ local, raw });
+        if (fileExists(candidate)) {
+            allocator.free(path);
+            return candidate;
+        }
+        allocator.free(candidate);
+    }
+    return path;
+}
+
 /// Resolve `rel_path` relative to `base_file`'s directory (if `rel_path` is not absolute).
 /// Caller owns returned slice.
 pub fn resolveRelativePath(allocator: std.mem.Allocator, base_file: []const u8, rel_path: []const u8) ![]u8 {

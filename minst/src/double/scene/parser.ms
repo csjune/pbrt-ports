@@ -2134,7 +2134,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
         let nm_c0: u8 = mem.load_u8(nm_fn)
         if nm_c0 != 0 {
             let nm_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-            let nm_full: usize = scene.path_join_alloc(nm_cd, nm_fn)
+            let nm_full: usize = resolve_input(nm_cd, nm_fn)
             if nm_full != 0 {
                 var visit_nm_mk_tex: bool = false
                 let nm_cached: usize = mip_cache_find(ctx, nm_full, 2, 1, 8.0, 3)
@@ -2561,7 +2561,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                             var ms_id: i32 = 0
                                                             if ms_fn != 0 {
                                                                 let ms_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                                                                let ms_full: usize = scene.path_join_alloc(ms_cd, ms_fn)
+                                                                let ms_full: usize = resolve_input(ms_cd, ms_fn)
                                                                 let ms_id0: i32 = bssrdf.measured_bsdf_load(ms_full)
                                                                 ffi.lml_free(ms_full)
                                                                 ms_id = ms_id0
@@ -2801,7 +2801,7 @@ fn read_camera_parameters(ctx: usize, name: usize, pl: usize) {
             mem.store_usize(error, mem.literal("Realistic camera requires a lensfile.\n"))
         } else {
             let directory = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-            let full = scene.path_join_alloc(directory, file)
+            let full = resolve_input(directory, file)
             if full == 0 {
                 mem.store_usize(error, mem.literal("Could not resolve realistic camera lensfile.\n"))
             }
@@ -2813,7 +2813,7 @@ fn read_camera_parameters(ctx: usize, name: usize, pl: usize) {
                 mem.store_usize(aperture_path, ffi.lml_strdup(mask))
             } else {
                 let directory = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                mem.store_usize(aperture_path, scene.path_join_alloc(directory, mask))
+                mem.store_usize(aperture_path, resolve_input(directory, mask))
             }
         }
         mem.store_f64(ctx + layout.PBRT_PARSE_CTX_APERTURE_DIAMETER, lexer.pl_get_float(pl, mem.literal("aperturediameter"), 1.0))
@@ -3328,7 +3328,7 @@ fn parse_area_light_source(ctx: usize, pl: usize) -> bool {
                 return false
             }
             let cdir: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-            let full: usize = scene.path_join_alloc(cdir, al_fn)
+            let full: usize = resolve_input(cdir, al_fn)
             if full == 0 {
                 return false
             }
@@ -4049,7 +4049,7 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
                 return
             }
             let cdir: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-            let full: usize = scene.path_join_alloc(cdir, fn_value)
+            let full: usize = resolve_input(cdir, fn_value)
             if full == 0 {
                 return
             }
@@ -4769,7 +4769,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                     let fn_nv: usize = lexer.pl_get_str(pl, mem.literal("filename"), 0)
                     if fn_nv != 0 {
                         let nv_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                        let nv_full: usize = scene.path_join_alloc(nv_cd, fn_nv)
+                        let nv_full: usize = resolve_input(nv_cd, fn_nv)
                         if nv_full != 0 {
                             let nv_gn: usize = lexer.pl_get_str(pl, mem.literal("gridname"), mem.literal("density"))
                             let nv_tn: usize = lexer.pl_get_str(pl, mem.literal("temperaturename"), mem.literal("temperature"))
@@ -5117,7 +5117,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         return true
                     }
                     let pr_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                    let pr_full: usize = scene.path_join_alloc(pr_cd, fn_pr)
+                    let pr_full: usize = resolve_input(pr_cd, fn_pr)
                     if pr_full == 0 {
                         return true
                     }
@@ -5218,7 +5218,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     }
                     if fn_gn != 0 {
                         let gn_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                        let gn_full: usize = scene.path_join_alloc(gn_cd, fn_gn)
+                        let gn_full: usize = resolve_input(gn_cd, fn_gn)
                         if gn_full != 0 {
                             let img_gn: usize = ffi.lml_alloc_zero(40)
                             if img_gn == 0 {
@@ -5297,7 +5297,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     var ptl_f: usize = 0
                     if fn_inf != 0 {
                         let cdir: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                        let full: usize = scene.path_join_alloc(cdir, fn_inf)
+                        let full: usize = resolve_input(cdir, fn_inf)
                         if full == 0 {
                             return true
                         }
@@ -5548,7 +5548,7 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
             visit_do_const = true
         } else {
             let cdir: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-            let full: usize = scene.path_join_alloc(cdir, fn_value)
+            let full: usize = resolve_input(cdir, fn_value)
             if full == 0 {
                 visit_do_const = true
             } else {
@@ -5668,7 +5668,7 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                 visit_do_const = true
             } else {
                 let ptx_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                let ptx_full: usize = scene.path_join_alloc(ptx_cd, fn_ptx)
+                let ptx_full: usize = resolve_input(ptx_cd, fn_ptx)
                 if ptx_full == 0 {
                     visit_do_const = true
                 } else {
@@ -5827,9 +5827,21 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
     name_table_put(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES, ctx + layout.PBRT_PARSE_CTX_N_TEXTURES, ctx + layout.PBRT_PARSE_CTX_CAP_TEXTURES, tname, tid)
 }
 
-// Lexically normalize path (collapse "//", "/./", leading "./", and "seg/../")
-// so recursive Include cycle detection catches equivalent paths.
+// Search the scene directory before cwd, preserving symlinks and '..'.
+// Keep the original Windows handling for drive-qualified paths.
+fn resolve_input(dir: usize, raw: usize) -> usize {
+    let path = scene.path_join_alloc(dir, raw)
+    if path != 0 && ffi.lml_fs_exists(path) == 0 && ffi.lml_path_is_absolute(mem.literal("C:/")) == 0 {
+        if ffi.lml_fs_exists(raw) != 0 {
+            ffi.lml_free(path)
+            return ffi.lml_strdup(raw)
+        }
+    }
+    return path
+}
+
 fn normalize_path(p: usize) -> usize {
+    let info: usize = mem.stack(24, 8)
     let len32: i32 = ffi.lml_str_len(p)
     let len_value: i64 = len32 as i64
     let out: usize = ffi.lml_alloc_zero_with_hugepage_hint(len_value + 2)
@@ -5914,6 +5926,14 @@ fn normalize_path(p: usize) -> usize {
                             }
                         } else {
                             visit_do_pop = true
+                        }
+                        // A link redirects '..' to the parent of its target.
+                        if visit_do_pop && ffi.lml_path_is_absolute(mem.literal("C:/")) == 0 {
+                            mem.store_u8(out + olen as usize, 0)
+                            if ffi.lml_fs_stat(out, 0, info, 0) != 1 || mem.load_i32(info) != 2 {
+                                visit_append_seg = true
+                                visit_do_pop = false
+                            }
                         }
                         if visit_do_pop {
                             let trim_sl: bool = local_prev_s > min_len
@@ -6930,7 +6950,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     break
                                 }
                                 let root_dir: usize = mem.load_usize(cdir_p)
-                                let inc_root: usize = scene.path_join_alloc(root_dir, inc_fn)
+                                let inc_root: usize = resolve_input(root_dir, inc_fn)
                                 if inc_root == 0 {
                                     exit_tok_loop = 2
                                     break

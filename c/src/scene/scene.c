@@ -289,6 +289,13 @@ static bool append_attr_params(SysArena *a, PbrtParamList *dst, const PbrtParamL
  * Avoids redundant stat/open probes when loc.filename shares root_dir (zero fallback possible). */
 static char *resolve_asset_path(const char *root_dir, PbrtFileLoc loc, const char *raw) {
     if (!raw || raw[0] == '\0') return nullptr;
+#if !defined(_WIN32)
+    char *dir = loc.filename && loc.filename[0] && loc.filename[0] != '<'
+                    ? c_path_dirname(loc.filename) : nullptr;
+    char *path = c_resolve_scene_path(root_dir, dir, raw);
+    sys_free(dir);
+    return path;
+#else
     if (raw[0] == '/') return c_path_normalize(raw);
 
     const char *base = (root_dir && root_dir[0]) ? root_dir : ".";
@@ -319,6 +326,7 @@ static char *resolve_asset_path(const char *root_dir, PbrtFileLoc loc, const cha
         sys_free(fdir);
     }
     return n1;
+#endif
 }
 
 static bool path_is_exr(const char *path) {
@@ -4625,7 +4633,11 @@ PbrtSceneOptions pbrt_scene_options_default(void) {
 static void builder_init(SceneBuilder *b, const char *root_dir, const PbrtSceneOptions *opts) {
     memset(b, 0, sizeof(*b));
     sys_arena_init(&b->arena, 256u * 1024u);
+#if defined(_WIN32)
     b->root_dir = (root_dir && root_dir[0]) ? c_path_normalize(root_dir) : c_strdup(".");
+#else
+    b->root_dir = c_strdup((root_dir && root_dir[0]) ? root_dir : ".");
+#endif
     b->opts     = opts ? *opts : pbrt_scene_options_default();
     if (!(b->opts.displacement_edge_scale > PBRT_F(0.0)))
         b->opts.displacement_edge_scale = PBRT_F(1.0);

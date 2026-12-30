@@ -702,7 +702,7 @@ const ParseCtx = struct {
         for (self.stack[0..self.depth]) |*f| {
             if (f.canon_path) |fcp| {
                 if (canon) |cp| {
-                    if (std.mem.eql(u8, fcp, cp)) {
+                    if ((fid.ino == 0 or f.ino == 0) and std.mem.eql(u8, fcp, cp)) {
                         self.setErr(loc, "{s}: recursive Include of file", .{display_path});
                         return false;
                     }
@@ -1304,13 +1304,16 @@ fn handleIncludeOrImport(ctx: *ParseCtx, is_import: bool, loc: FileLoc) bool {
     else
         ".";
 
-    var norm = resolveAndNormalize(ctx.allocator, cur_dir, raw_fn) catch {
+    var norm = (if (builtin.os.tag == .windows)
+        resolveAndNormalize(ctx.allocator, cur_dir, raw_fn)
+    else
+        fs.resolveScenePath(ctx.allocator, ctx.root_dir, cur_dir, raw_fn)) catch {
         ctx.setErr(loc, "out of memory", .{});
         return false;
     };
     defer ctx.allocator.free(norm);
 
-    if (!fs.fileExists(norm) and ctx.root_dir.len > 0 and !std.mem.eql(u8, cur_dir, ctx.root_dir)) {
+    if (builtin.os.tag == .windows and !fs.fileExists(norm) and ctx.root_dir.len > 0 and !std.mem.eql(u8, cur_dir, ctx.root_dir)) {
         if (resolveAndNormalize(ctx.allocator, ctx.root_dir, raw_fn)) |n2| {
             if (fs.fileExists(n2)) {
                 ctx.allocator.free(norm);

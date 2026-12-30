@@ -17,6 +17,7 @@
 //     `intersect`, `intersectAlpha`, `intersectP`, `intersectPAlpha`, `intersectTr`,
 //     `trVisibility`, `trVisibilityOffset`, `evalBsdf`, `getBssrdf`, `sampleBssrdfSp`, `evalAlbedo`
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../sys/types.zig");
 const m = @import("../sys/math.zig");
 const mem = @import("../sys/mem.zig");
@@ -784,12 +785,20 @@ fn pathDirnameAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     }
     const dir = std.fs.path.dirname(path) orelse return allocator.dupe(u8, ".");
     if (dir.len == 0) return allocator.dupe(u8, ".");
+    if (builtin.os.tag != .windows) return allocator.dupe(u8, dir);
     return fs.normalizePath(allocator, dir);
 }
 
 /// Resolve relative asset path against root scene dir (pbrt-v4 convention) with fallback to loc dir.
 fn resolveAssetPath(allocator: std.mem.Allocator, root_dir: []const u8, loc: FileLoc, raw: []const u8) ![]u8 {
     if (raw.len == 0) return allocator.dupe(u8, "");
+    if (builtin.os.tag != .windows) {
+        const local = if (loc.filename.len > 0 and loc.filename[0] != '<')
+            std.fs.path.dirname(loc.filename) orelse "."
+        else
+            ".";
+        return fs.resolveScenePath(allocator, root_dir, local, raw);
+    }
     if (std.fs.path.isAbsolute(raw)) {
         return fs.normalizePath(allocator, raw);
     }
@@ -1310,7 +1319,9 @@ const SceneBuilder = struct {
         var opts = opts_in;
         if (!(opts.displacement_edge_scale > 0.0)) opts.displacement_edge_scale = 1.0;
 
-        const rdir = if (root_dir.len > 0)
+        const rdir = if (builtin.os.tag != .windows)
+            try allocator.dupe(u8, if (root_dir.len > 0) root_dir else ".")
+        else if (root_dir.len > 0)
             try fs.normalizePath(allocator, root_dir)
         else
             try allocator.dupe(u8, ".");

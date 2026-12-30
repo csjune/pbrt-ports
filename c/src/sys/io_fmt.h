@@ -10,6 +10,10 @@ bool  sys_write_all(i32 fd, const void *buf, usize len);
 void  sys_munmap_file(u8 *ptr, usize size, bool is_mmap);
 bool  sys_write_entire_file(const char *path, const void *data, usize size);
 bool  sys_file_exists(const char *path);
+#if !defined(_WIN32)
+// Caller owns the result. Do not remove '..' before the OS follows symlinks.
+char *c_resolve_scene_path(const char *root, const char *local, const char *raw);
+#endif
 i64   sys_file_size(const char *path);
 
 // Formatting (freestanding vsnprintf / snprintf / printf / eprintf)

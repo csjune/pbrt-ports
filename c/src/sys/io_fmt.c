@@ -27,6 +27,39 @@ bool sys_file_exists(const char *path) {
 }
 #endif
 
+#if !defined(_WIN32)
+static bool scene_path_exists(const char *path) {
+#if defined(__linux__)
+    return sys_faccessat(AT_FDCWD, path, F_OK) == 0;
+#else
+    u64 dev, ino;
+    return sys_file_id(path, &dev, &ino);
+#endif
+}
+
+char *c_resolve_scene_path(const char *root, const char *local, const char *raw) {
+    if (raw[0] == '/' || !raw[0]) return c_strdup(raw);
+    const char *base = root && *root ? root : ".";
+    char *path = c_path_join(base, raw);
+    if (!path || scene_path_exists(path)) return path;
+    // v4 searches the scene directory and then cwd. Retain the old
+    // including-file fallback only if neither has the requested file.
+    if (!c_streq(base, ".") && scene_path_exists(raw)) {
+        sys_free(path);
+        return c_strdup(raw);
+    }
+    if (local && !c_streq(local, base) && !c_streq(local, ".")) {
+        char *other = c_path_join(local, raw);
+        if (other && scene_path_exists(other)) {
+            sys_free(path);
+            return other;
+        }
+        sys_free(other);
+    }
+    return path;
+}
+#endif
+
 i64 sys_file_size(const char *path) {
     i32 fd = sys_open_ro(path);
     if (fd < 0)

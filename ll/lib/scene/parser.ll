@@ -190,6 +190,9 @@ declare i32 @lml_str_len(ptr captures(none)) nounwind memory(read)
 declare void @pbrt_err(ptr)
 declare void @pbrt_warn(ptr)
 declare i32 @lml_fs_exists(ptr)
+declare i32 @lml_fs_stat(ptr, i32, ptr, ptr)
+declare i32 @lml_path_is_absolute(ptr)
+@drive_path = private constant [4 x i8] c"C:/\00"
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare void @pbrt_ensure_io_hooks()
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
@@ -3740,7 +3743,7 @@ chk_nm_ne:
 load_nm:
   %nm_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %nm_cd = load ptr, ptr %nm_cdp, align 8
-  %nm_full = call ptr @pbrt_path_join_alloc(ptr %nm_cd, ptr %nm_fn)
+  %nm_full = call ptr @resolve_input(ptr %nm_cd, ptr %nm_fn)
   %nm_f_ok = icmp ne ptr %nm_full, null
   br i1 %nm_f_ok, label %nm_lookup, label %st_f17
 nm_lookup:
@@ -4305,7 +4308,7 @@ m_meas:
 ms_join:
   %ms_cd_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %ms_cd = load ptr, ptr %ms_cd_p, align 8
-  %ms_full = call ptr @pbrt_path_join_alloc(ptr %ms_cd, ptr %ms_fn)
+  %ms_full = call ptr @resolve_input(ptr %ms_cd, ptr %ms_fn)
   %ms_id0 = call i32 @pbrt_measured_bsdf_load(ptr %ms_full)
   call void @lml_free(ptr %ms_full)
   br label %ms_store
@@ -4442,7 +4445,7 @@ check_lens:
   %text = icmp ne i8 %first, 0
   br i1 %text, label %join, label %aperture
 join:
-  %file = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %lens)
+  %file = call ptr @resolve_input(ptr %dir, ptr %lens)
   store ptr %file, ptr %lp, align 8
   br label %aperture
 aperture:
@@ -4462,7 +4465,7 @@ shape:
   store ptr %copy, ptr %mp, align 8
   br label %done
 image:
-  %path = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %mask)
+  %path = call ptr @resolve_input(ptr %dir, ptr %mask)
   store ptr %path, ptr %mp, align 8
   br label %done
 done:
@@ -5178,7 +5181,7 @@ has_file:
 join_path:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %al_fn)
+  %full = call ptr @resolve_input(ptr %cdir, ptr %al_fn)
   %no_full = icmp eq ptr %full, null
   br i1 %no_full, label %ret_fail, label %alloc_img
 alloc_img:
@@ -6145,7 +6148,7 @@ do_ply:
 read_ply:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn)
+  %full = call ptr @resolve_input(ptr %cdir, ptr %fn)
   %no_full = icmp eq ptr %full, null
   br i1 %no_full, label %done, label %ply_chk_defer
 
@@ -7186,7 +7189,7 @@ do_nvdb:
 nv_load:
   %nv_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %nv_cd = load ptr, ptr %nv_cdp, align 8
-  %nv_full = call ptr @pbrt_path_join_alloc(ptr %nv_cd, ptr %fn_nv)
+  %nv_full = call ptr @resolve_input(ptr %nv_cd, ptr %fn_nv)
   %nv_fn_null = icmp eq ptr %nv_full, null
   br i1 %nv_fn_null, label %nv_chk_le, label %nv_alloc_dg
 nv_alloc_dg:
@@ -7507,7 +7510,7 @@ pr_got_fn:
 pr_load:
   %pr_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %pr_cd = load ptr, ptr %pr_cdp, align 8
-  %pr_full = call ptr @pbrt_path_join_alloc(ptr %pr_cd, ptr %fn_pr)
+  %pr_full = call ptr @resolve_input(ptr %pr_cd, ptr %fn_pr)
   %pr_fn_n = icmp eq ptr %pr_full, null
   br i1 %pr_fn_n, label %done, label %pr_alloc
 pr_alloc:
@@ -7658,7 +7661,7 @@ gn_got_fn:
 gn_load:
   %gn_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %gn_cd = load ptr, ptr %gn_cdp, align 8
-  %gn_full = call ptr @pbrt_path_join_alloc(ptr %gn_cd, ptr %fn_gn)
+  %gn_full = call ptr @resolve_input(ptr %gn_cd, ptr %fn_gn)
   %gn_fn_n = icmp eq ptr %gn_full, null
   br i1 %gn_fn_n, label %gn_add, label %gn_alloc
 gn_alloc:
@@ -7760,7 +7763,7 @@ do_inf:
 do_img_inf:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn_inf)
+  %full = call ptr @resolve_input(ptr %cdir, ptr %fn_inf)
   %inf_fn_n = icmp eq ptr %full, null
   br i1 %inf_fn_n, label %done, label %inf_alloc
 inf_alloc:
@@ -8085,7 +8088,7 @@ do_ptex:
 load_ptex:
   %ptx_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %ptx_cd = load ptr, ptr %ptx_cdp, align 8
-  %ptx_full = call ptr @pbrt_path_join_alloc(ptr %ptx_cd, ptr %fn_ptx)
+  %ptx_full = call ptr @resolve_input(ptr %ptx_cd, ptr %fn_ptx)
   %ptx_fn_n = icmp eq ptr %ptx_full, null
   br i1 %ptx_fn_n, label %do_const, label %ptex_alloc
 ptex_alloc:
@@ -8272,7 +8275,7 @@ do_im:
 load_im:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn)
+  %full = call ptr @resolve_input(ptr %cdir, ptr %fn)
   %im_fn_n = icmp eq ptr %full, null
   br i1 %im_fn_n, label %do_const, label %im_parse_opts
 
@@ -8434,10 +8437,35 @@ reg_tex:
 ; Recursive File Stream Parser
 ; ============================================================================
 
-; Lexically normalize path (collapse "//", "/./", leading "./", and "seg/../")
-; so recursive Include cycle detection catches equivalent paths.
+; Try the scene directory before cwd, without collapsing links or '..'.
+; Drive-qualified paths use the existing Windows search rules.
+define internal ptr @resolve_input(ptr %dir, ptr %raw) nounwind {
+entry:
+  %path = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %raw)
+  %valid = icmp ne ptr %path, null
+  br i1 %valid, label %probe, label %done
+probe:
+  %exists = call i32 @lml_fs_exists(ptr %path)
+  %native_drive = call i32 @lml_path_is_absolute(ptr @drive_path)
+  %keep = or i32 %exists, %native_drive
+  %found = icmp ne i32 %keep, 0
+  br i1 %found, label %done, label %fallback
+fallback:
+  %cwd = call i32 @lml_fs_exists(ptr %raw)
+  %second = icmp ne i32 %cwd, 0
+  br i1 %second, label %use_raw, label %done
+use_raw:
+  call void @lml_free(ptr %path)
+  %dup = call ptr @pbrt_strdup(ptr %raw)
+  ret ptr %dup
+done:
+  ret ptr %path
+}
+
+; Normalize for recursive Include checks, preserving '..' after a symlink.
 define internal ptr @normalize_path(ptr %p) nounwind {
 entry:
+  %info = alloca { i32, i32, i64, i64 }, align 8
   %len32 = call i32 @lml_str_len(ptr %p)
   %len = sext i32 %len32 to i64
   %alloc_sz = add i64 %len, 2
@@ -8533,6 +8561,20 @@ chk_prev_dd:
   %prev_is_dd = and i1 %pdd0, %pdd1
   br i1 %prev_is_dd, label %append_seg, label %do_pop
 do_pop:
+  %win = call i32 @lml_path_is_absolute(ptr @drive_path)
+  %native = icmp ne i32 %win, 0
+  br i1 %native, label %pop, label %check_link
+check_link:
+  %tail = getelementptr i8, ptr %out, i64 %olen
+  store i8 0, ptr %tail, align 1
+  %rc = call i32 @lml_fs_stat(ptr %out, i32 0, ptr %info, ptr null)
+  %known = icmp eq i32 %rc, 1
+  br i1 %known, label %kind, label %append_seg
+kind:
+  %type = load i32, ptr %info, align 8
+  %directory = icmp eq i32 %type, 2
+  br i1 %directory, label %pop, label %append_seg
+pop:
   %trim_sl = icmp sgt i64 %prev_s, %min_len
   %pop_m1 = sub i64 %prev_s, 1
   %olen_pop = select i1 %trim_sl, i64 %pop_m1, i64 %prev_s
@@ -8566,7 +8608,7 @@ seg_skip:
   br label %seg_done
 
 seg_done:
-  %olen_n = phi i64 [ %olen, %seg_skip ], [ %olen_pop, %do_pop ], [ %olen_app, %do_copy_seg ]
+  %olen_n = phi i64 [ %olen, %seg_skip ], [ %olen_pop, %pop ], [ %olen_app, %do_copy_seg ]
   br label %seg_loop
 
 finish:
@@ -9963,7 +10005,7 @@ do_inc:
 run_inc:
   ; Resolve relative to top-level scene root dir first (pbrt-v4 ResolveFilename), then fallback to cur_file_dir
   %root_dir = load ptr, ptr %cdir_p, align 8
-  %inc_root = call ptr @pbrt_path_join_alloc(ptr %root_dir, ptr %inc_fn)
+  %inc_root = call ptr @resolve_input(ptr %root_dir, ptr %inc_fn)
   %inc_r_ok = icmp ne ptr %inc_root, null
   br i1 %inc_r_ok, label %chk_inc_root, label %inc_fail_fn
 inc_fail_fn:

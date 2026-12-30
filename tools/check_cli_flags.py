@@ -378,6 +378,10 @@ def check_include_links(exe, root):
     (scene / 'sky.pbrt').write_text(sky, encoding='ascii')
     (scene / 'light.pbrt').write_text(other, encoding='ascii')
     (assets / 'light.pbrt').write_text('Include "sky.pbrt"\n', encoding='ascii')
+    # The nested Include must still prefer the top-level scene directory.
+    (assets / 'sky.pbrt').write_text(other, encoding='ascii')
+    # Its lexical spelling matches the open file, but this is a distinct file.
+    (assets / 'entry.pbrt').write_text(sky, encoding='ascii')
     (assets / 'sky.pbrt.gz').write_bytes(gzip.compress(sky.encode('ascii')))
     (root / 'fallback.pbrt').write_text(sky, encoding='ascii')
     src = scene / 'entry.pbrt'
@@ -399,7 +403,8 @@ def check_include_links(exe, root):
     direct = render(sky)
     assert all(math.isfinite(v) for v in direct[2]) and sum(direct[2][::3]) > 0
     for directive in ('Include "link Ω/../light.pbrt"', 'Import "link Ω/../light.pbrt"',
-                      'Include "alias"', 'Include "fallback.pbrt"'):
+                      'Include "link Ω/../entry.pbrt"', 'Import "link Ω/../entry.pbrt"',
+                      'Include "alias"', 'Include "fallback.pbrt"', 'Import "fallback.pbrt"'):
         assert render(directive) == direct, directive
     render('Include "missing.pbrt"', fail=True)
 
@@ -426,7 +431,7 @@ def run_cli_checks(exe, port, *, fp64=False):
 
         check_camera_medium(run, root)
         check_shadow_medium(run, root, bidirectional=port in ('v4o', 'cpp', 'cs'))
-        if port in ('cpp', 'cs') and sys.platform in ('linux', 'darwin'):
+        if port in ('cpp', 'cs', 'c', 'zig', 'll', 'minst') and sys.platform in ('linux', 'darwin'):
             check_include_links(exe, root)
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
@@ -498,14 +503,12 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         _, _, vm = read_pfm(out_m)
         _, _, vfd = read_pfm(out_fd)
         assert vm != vfd, '--force-diffuse did not change mirror conductor render'
-        if port in ('v4o', 'cpp', 'cs'):
-            out_fd.unlink()
-            result = run(['--quiet', '--nthreads', '1', '--wavefront', '--force-diffuse',
-                          '--outfile', str(out_fd), str(mir)], check=False)
-            assert result.returncode == 1, result
-            assert 'wavefront' in result.stderr and '--force-diffuse' in result.stderr
-            assert not out_fd.exists(), 'Rejected wavefront flags produced an image'
-
+        out_fd.unlink()
+        result = run(['--quiet', '--nthreads', '1', '--wavefront', '--force-diffuse',
+                      '--outfile', str(out_fd), str(mir)], check=False)
+        assert result.returncode == 1, result
+        assert 'wavefront' in result.stderr and '--force-diffuse' in result.stderr
+        assert not out_fd.exists(), 'Rejected wavefront flags produced an image'
         # Unknown flag must fail
         p_unk = run(['--nonexistent-flag-xyz', str(small)], check=False)
         assert p_unk.returncode != 0, 'unknown flag should exit non-zero'
@@ -523,8 +526,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
         if port in ('minst', 'v4o', 'cpp', 'cs'):
             check_render_coord_sys(run, root, fp64)
-        if port in ('v4o', 'cpp', 'cs'):
-            check_numeric_crops(run, root, fp64)
+        check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):
             # --render-coord-sys valid and invalid

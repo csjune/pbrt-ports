@@ -213,6 +213,37 @@ def check_option_names(run, root):
         assert result.returncode > 0 and not out.exists(), (arg, result.stderr)
 
 
+def check_boolean_options(run, root):
+    scene = root / 'boolean.pbrt'
+    scene.write_text(BASE_SCENE.format(w=12, h=8, spp=2), encoding='ascii')
+    out = root / 'boolean.pfm'
+    common = ['--quiet', '--nthreads', '1', '--seed', '73', '--outfile', str(out)]
+
+    def render(*flags):
+        out.unlink(missing_ok=True)
+        run([*common, *flags, str(scene)])
+        return read_pfm(out)
+
+    # Check the actual pixels. A parser that accepts but ignores the suffix
+    # would otherwise pass on both spellings of the switch.
+    jittered = render()
+    centered = render('--disable-pixel-jitter')
+    assert jittered != centered
+    assert render('-DisablePIXEL_Jitter=Tr_U-e') == centered
+    assert render('--disable-pixel-jitter', '--DisablePIXEL_Jitter=FaLse') == jittered
+    assert render('--quick', '--quick=f-AL_se', '--quiet=false', '--quiet=true',
+                  '--disable-wavelength-jitter=false', '--disable-texture-filtering=false',
+                  '--disable-image-textures=false', '--stats=false', '--wavefront=false',
+                  '--force-diffuse=false', '--format=false', '--upgrade=false',
+                  '--toply=false') == jittered
+
+    for arg in ('--DisablePIXEL_Jitter=true=ignored', '--quiet=', '--quick=0',
+                '--wavefront=yes', '--format=1', '--force-diffuse=false!'):
+        out.unlink(missing_ok=True)
+        result = run([*common, arg, str(scene)], check=False)
+        assert result.returncode > 0 and not out.exists(), (arg, result.stderr)
+
+
 def check_render_coord_sys(run, root, fp64):
     # Translate the double-precision scene so the three frames remain
     # distinguishable after PFM rounds the result to float.
@@ -548,6 +579,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
         check_render_coord_sys(run, root, fp64)
         check_option_names(run, root)
+        check_boolean_options(run, root)
         check_numeric_crops(run, root, fp64)
 
         if port in ('c', 'zig'):
@@ -564,6 +596,9 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
             ):
                 p_w = run(['--quiet'] + args + ['--outfile', str(out), str(small)], check=True)
                 assert 'warning: option' in p_w.stderr, f'missing warning for {args}: {p_w.stderr!r}'
+            for flag in ('--pixelstats', '--log-utilization', '--write-partial-images'):
+                bad = run([flag + '=true=ignored', '--help'], check=False)
+                assert bad.returncode > 0 and 'invalid' in bad.stderr.lower(), (flag, bad.stderr)
 
 
 def main():

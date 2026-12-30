@@ -166,11 +166,11 @@ fn usage() -> usize {
     return mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene> [<scene> ...]\n")
 }
 
-// Fold just the option name into the caller's 32-byte buffer. Longer
-// normalized names cannot match a pbrt option. Values point into argv.
-fn option_key(arg: usize, key: usize) -> usize {
+// Normalize one v4 token into 32 bytes. Longer tokens cannot match an
+// option name or boolean. Return the original suffix after the first '='.
+fn normalize_arg(arg: usize, key: usize, value: bool) -> usize {
     mem.store_u8(key, 0)
-    if mem.load_u8(arg) != 45 {
+    if !value && mem.load_u8(arg) != 45 {
         return 0
     }
     var cursor = arg
@@ -195,6 +195,25 @@ fn option_key(arg: usize, key: usize) -> usize {
     }
 }
 
+// A bare boolean never consumes the next argument. An inline operand
+// must be a complete true/false token without another '='.
+fn parse_switch(suffix: usize) -> i32 {
+    if suffix == 0 {
+        return 1
+    }
+    let token = mem.stack(32, 1)
+    if normalize_arg(suffix, token, true) != 0 {
+        return -1
+    }
+    if ffi.lml_str_eq(token, mem.literal("true")) != 0 {
+        return 1
+    }
+    if ffi.lml_str_eq(token, mem.literal("false")) != 0 {
+        return 0
+    }
+    return -1
+}
+
 pub fn entry() -> i32 {
     let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let flt_copy: usize = mem.stack(layout.PBRT_FILTER_SIZE, 8)
@@ -206,7 +225,13 @@ pub fn entry() -> i32 {
     let buf: usize = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
     let disp_img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     let disp_srv: usize = mem.stack(8, 8)
-    let fmt_mode: usize = mem.stack(4, 4)
+    let wf_opt = mem.stack(4, 4)
+    let quiet_opt = mem.stack(4, 4)
+    let stats_opt = mem.stack(4, 4)
+    let no_images = mem.stack(4, 4)
+    let fmt_at = mem.stack(4, 4)
+    let upg_at = mem.stack(4, 4)
+    let ply_at = mem.stack(4, 4)
     let compact: usize = mem.stack(1, 1)
     let dj_pix: usize = mem.stack(4, 4)
     let dj_wav: usize = mem.stack(4, 4)
@@ -229,7 +254,13 @@ pub fn entry() -> i32 {
     mem.fill(pb_v, 0, 32 as usize)
     mem.fill(cw_v, 0, 32 as i64 as usize)
     mem.store_usize(disp_srv, 0)
-    mem.store_i32(fmt_mode, 0)
+    mem.store_i32(wf_opt, 0)
+    mem.store_i32(quiet_opt, 0)
+    mem.store_i32(stats_opt, 0)
+    mem.store_i32(no_images, 0)
+    mem.store_i32(fmt_at, 0)
+    mem.store_i32(upg_at, 0)
+    mem.store_i32(ply_at, 0)
     let key = mem.stack(32, 1)
     let argc: i32 = ffi.lml_os_argc()
     let argv: usize = ffi.lml_os_argv()
@@ -238,9 +269,6 @@ pub fn entry() -> i32 {
     var scene_paths: [usize] = []
     var render_space_name: usize = 0
     var out_ov: usize = 0
-    var use_wf: i32 = 0
-    var quiet: i32 = 0
-    var show_stats: i32 = 0
     var has_pb: i32 = 0
     var has_cw: i32 = 0
     var exit_arg_loop: i32 = 0
@@ -250,8 +278,9 @@ pub fn entry() -> i32 {
             break
         }
         let arg: usize = mem.load_usize(argv + i as i64 as usize * 8)
-        let suffix = option_key(arg, key)
+        let suffix = normalize_arg(arg, key, false)
         let separate = suffix == 0
+        // Help, version and compact-mesh extensions only take bare switches.
         let flag: usize = if separate { key } else { mem.literal("") }
         let eh1: i32 = ffi.lml_str_eq(flag, mem.literal("help"))
         let eh2: i32 = ffi.lml_str_eq(flag, mem.literal("h"))
@@ -284,13 +313,12 @@ pub fn entry() -> i32 {
             continue
         }
         let ent: i32 = ffi.lml_str_eq(key, mem.literal("nthreads"))
-        var i_n: i32 = 0
-        var ov_n: usize = 0
-        var wf_n: i32 = 0
-        var qt_n: i32 = 0
-        var st_n: i32 = 0
-        var hpb_n: i32 = 0
-        var hcw_n: i32 = 0
+        var switch_dest: usize = 0
+        var switch_on: i32 = 1
+        var i_n = ip1
+        var ov_n = out_ov
+        var hpb_n = has_pb
+        var hcw_n = has_cw
         if ent != 0 {
             if !has1 {
                 exit_arg_loop = 3
@@ -308,12 +336,6 @@ pub fn entry() -> i32 {
                 break
             }
             i_n = after_value
-            ov_n = out_ov
-            wf_n = use_wf
-            qt_n = quiet
-            st_n = show_stats
-            hpb_n = has_pb
-            hcw_n = has_cw
         } else {
             let espp: i32 = ffi.lml_str_eq(key, mem.literal("spp"))
             if espp != 0 {
@@ -333,12 +355,6 @@ pub fn entry() -> i32 {
                     break
                 }
                 i_n = after_value
-                ov_n = out_ov
-                wf_n = use_wf
-                qt_n = quiet
-                st_n = show_stats
-                hpb_n = has_pb
-                hcw_n = has_cw
             } else {
                 let eout: i32 = ffi.lml_str_eq(key, mem.literal("outfile"))
                 if eout != 0 {
@@ -348,11 +364,6 @@ pub fn entry() -> i32 {
                     }
                     i_n = after_value
                     ov_n = value
-                    wf_n = use_wf
-                    qt_n = quiet
-                    st_n = show_stats
-                    hpb_n = has_pb
-                    hcw_n = has_cw
                 } else {
                     let esd: i32 = ffi.lml_str_eq(key, mem.literal("seed"))
                     if esd != 0 {
@@ -372,23 +383,10 @@ pub fn entry() -> i32 {
                             break
                         }
                         i_n = after_value
-                        ov_n = out_ov
-                        wf_n = use_wf
-                        qt_n = quiet
-                        st_n = show_stats
-                        hpb_n = has_pb
-                        hcw_n = has_cw
                     } else {
-                        let ewf: i32 = ffi.lml_str_eq(flag, mem.literal("wavefront"))
+                        let ewf: i32 = ffi.lml_str_eq(key, mem.literal("wavefront"))
                         if ewf != 0 {
-                            let i_wf: i32 = i + 1
-                            i_n = i_wf
-                            ov_n = out_ov
-                            wf_n = 1
-                            qt_n = quiet
-                            st_n = show_stats
-                            hpb_n = has_pb
-                            hcw_n = has_cw
+                            switch_dest = wf_opt
                         } else {
                             let ec: i32 = ffi.lml_str_eq(flag, mem.literal("compactmeshes"))
                             let enc: i32 = ffi.lml_str_eq(flag, mem.literal("nocompactmeshes"))
@@ -396,34 +394,14 @@ pub fn entry() -> i32 {
                                 mem.store_u8(compact, (ec != 0) as u8)
                                 let i_compact: i32 = i + 1
                                 i_n = i_compact
-                                ov_n = out_ov
-                                wf_n = use_wf
-                                qt_n = quiet
-                                st_n = show_stats
-                                hpb_n = has_pb
-                                hcw_n = has_cw
                             } else {
-                                let eqt: i32 = ffi.lml_str_eq(flag, mem.literal("quiet"))
+                                let eqt: i32 = ffi.lml_str_eq(key, mem.literal("quiet"))
                                 if eqt != 0 {
-                                    let i_qt: i32 = i + 1
-                                    i_n = i_qt
-                                    ov_n = out_ov
-                                    wf_n = use_wf
-                                    qt_n = 1
-                                    st_n = show_stats
-                                    hpb_n = has_pb
-                                    hcw_n = has_cw
+                                    switch_dest = quiet_opt
                                 } else {
-                                    let est: i32 = ffi.lml_str_eq(flag, mem.literal("stats"))
+                                    let est: i32 = ffi.lml_str_eq(key, mem.literal("stats"))
                                     if est != 0 {
-                                        let i_st: i32 = i + 1
-                                        i_n = i_st
-                                        ov_n = out_ov
-                                        wf_n = use_wf
-                                        qt_n = quiet
-                                        st_n = 1
-                                        hpb_n = has_pb
-                                        hcw_n = has_cw
+                                        switch_dest = stats_opt
                                     } else {
                                         let has4: bool = separate && (i + 4) < argc
                                         let epb: i32 = ffi.lml_str_eq(key, mem.literal("pixelbounds"))
@@ -461,12 +439,7 @@ pub fn entry() -> i32 {
                                                     break
                                                 }
                                                 i_n = after_value
-                                                ov_n = out_ov
-                                                wf_n = use_wf
-                                                qt_n = quiet
-                                                st_n = show_stats
                                                 hpb_n = 1
-                                                hcw_n = has_cw
                                             } else {
                                                 if !has4 {
                                                     exit_arg_loop = 3
@@ -502,12 +475,7 @@ pub fn entry() -> i32 {
                                                 }
                                                 let i_pb: i32 = i + 5
                                                 i_n = i_pb
-                                                ov_n = out_ov
-                                                wf_n = use_wf
-                                                qt_n = quiet
-                                                st_n = show_stats
                                                 hpb_n = 1
-                                                hcw_n = has_cw
                                             }
                                         } else {
                                             let ecw: i32 = ffi.lml_str_eq(key, mem.literal("cropwindow"))
@@ -524,11 +492,6 @@ pub fn entry() -> i32 {
                                                         break
                                                     }
                                                     i_n = after_value
-                                                    ov_n = out_ov
-                                                    wf_n = use_wf
-                                                    qt_n = quiet
-                                                    st_n = show_stats
-                                                    hpb_n = has_pb
                                                     hcw_n = 1
                                                 } else {
                                                     if !has4 {
@@ -558,11 +521,6 @@ pub fn entry() -> i32 {
                                                     }
                                                     let i_cw: i32 = i + 5
                                                     i_n = i_cw
-                                                    ov_n = out_ov
-                                                    wf_n = use_wf
-                                                    qt_n = quiet
-                                                    st_n = show_stats
-                                                    hpb_n = has_pb
                                                     hcw_n = 1
                                                 }
                                             } else {
@@ -574,85 +532,30 @@ pub fn entry() -> i32 {
                                                     }
                                                     mem.store_usize(disp_srv, value)
                                                     i_n = after_value
-                                                    ov_n = out_ov
-                                                    wf_n = use_wf
-                                                    qt_n = quiet
-                                                    st_n = show_stats
-                                                    hpb_n = has_pb
-                                                    hcw_n = has_cw
                                                 } else {
-                                                    let edjp: i32 = ffi.lml_str_eq(flag, mem.literal("disablepixeljitter"))
+                                                    let edjp: i32 = ffi.lml_str_eq(key, mem.literal("disablepixeljitter"))
                                                     if edjp != 0 {
-                                                        mem.store_i32(dj_pix, 1)
-                                                        let i_djp: i32 = i + 1
-                                                        i_n = i_djp
-                                                        ov_n = out_ov
-                                                        wf_n = use_wf
-                                                        qt_n = quiet
-                                                        st_n = show_stats
-                                                        hpb_n = has_pb
-                                                        hcw_n = has_cw
+                                                        switch_dest = dj_pix
                                                     } else {
-                                                        let edjw: i32 = ffi.lml_str_eq(flag, mem.literal("disablewavelengthjitter"))
+                                                        let edjw: i32 = ffi.lml_str_eq(key, mem.literal("disablewavelengthjitter"))
                                                         if edjw != 0 {
-                                                            mem.store_i32(dj_wav, 1)
-                                                            let i_djw: i32 = i + 1
-                                                            i_n = i_djw
-                                                            ov_n = out_ov
-                                                            wf_n = use_wf
-                                                            qt_n = quiet
-                                                            st_n = show_stats
-                                                            hpb_n = has_pb
-                                                            hcw_n = has_cw
+                                                            switch_dest = dj_wav
                                                         } else {
-                                                            let edtf: i32 = ffi.lml_str_eq(flag, mem.literal("disabletexturefiltering"))
+                                                            let edtf: i32 = ffi.lml_str_eq(key, mem.literal("disabletexturefiltering"))
                                                             if edtf != 0 {
-                                                                mem.store_i32(no_filter, 1)
-                                                                let i_dtf: i32 = i + 1
-                                                                i_n = i_dtf
-                                                                ov_n = out_ov
-                                                                wf_n = use_wf
-                                                                qt_n = quiet
-                                                                st_n = show_stats
-                                                                hpb_n = has_pb
-                                                                hcw_n = has_cw
+                                                                switch_dest = no_filter
                                                             } else {
-                                                                let edit: i32 = ffi.lml_str_eq(flag, mem.literal("disableimagetextures"))
+                                                                let edit: i32 = ffi.lml_str_eq(key, mem.literal("disableimagetextures"))
                                                                 if edit != 0 {
-                                                                    image.set_disable_image_textures(1)
-                                                                    let i_dit: i32 = i + 1
-                                                                    i_n = i_dit
-                                                                    ov_n = out_ov
-                                                                    wf_n = use_wf
-                                                                    qt_n = quiet
-                                                                    st_n = show_stats
-                                                                    hpb_n = has_pb
-                                                                    hcw_n = has_cw
+                                                                    switch_dest = no_images
                                                                 } else {
-                                                                    let efd: i32 = ffi.lml_str_eq(flag, mem.literal("forcediffuse"))
+                                                                    let efd: i32 = ffi.lml_str_eq(key, mem.literal("forcediffuse"))
                                                                     if efd != 0 {
-                                                                        mem.store_i32(do_fd, 1)
-                                                                        let i_fd: i32 = i + 1
-                                                                        i_n = i_fd
-                                                                        ov_n = out_ov
-                                                                        wf_n = use_wf
-                                                                        qt_n = quiet
-                                                                        st_n = show_stats
-                                                                        hpb_n = has_pb
-                                                                        hcw_n = has_cw
+                                                                        switch_dest = do_fd
                                                                     } else {
-                                                                        let eqk: i32 = ffi.lml_str_eq(flag, mem.literal("quick"))
+                                                                        let eqk: i32 = ffi.lml_str_eq(key, mem.literal("quick"))
                                                                         if eqk != 0 {
-                                                                            mem.store_i32(do_quick, 1)
-                                                                            parser.set_quick_render(1)
-                                                                            let i_qk: i32 = i + 1
-                                                                            i_n = i_qk
-                                                                            ov_n = out_ov
-                                                                            wf_n = use_wf
-                                                                            qt_n = quiet
-                                                                            st_n = show_stats
-                                                                            hpb_n = has_pb
-                                                                            hcw_n = has_cw
+                                                                            switch_dest = do_quick
                                                                         } else {
                                                                             let edes: i32 = ffi.lml_str_eq(key, mem.literal("displacementedgescale"))
                                                                             if edes != 0 {
@@ -672,12 +575,6 @@ pub fn entry() -> i32 {
                                                                                 }
                                                                                 parser.set_displacement_edge_scale(des_v)
                                                                                 i_n = after_value
-                                                                                ov_n = out_ov
-                                                                                wf_n = use_wf
-                                                                                qt_n = quiet
-                                                                                st_n = show_stats
-                                                                                hpb_n = has_pb
-                                                                                hcw_n = has_cw
                                                                             } else {
                                                                                 let epx: i32 = ffi.lml_str_eq(key, mem.literal("pixel"))
                                                                                 if epx != 0 {
@@ -708,48 +605,22 @@ pub fn entry() -> i32 {
                                                                                     mem.store_i64(pb_v + 16, px_y)
                                                                                     mem.store_i64(pb_v + 24, px_y1)
                                                                                     i_n = after_value
-                                                                                    ov_n = out_ov
-                                                                                    wf_n = use_wf
-                                                                                    qt_n = quiet
-                                                                                    st_n = show_stats
                                                                                     hpb_n = 1
-                                                                                    hcw_n = has_cw
                                                                                 } else {
-                                                                                    let efmt: i32 = ffi.lml_str_eq(flag, mem.literal("format"))
+                                                                                    let efmt: i32 = ffi.lml_str_eq(key, mem.literal("format"))
                                                                                     if efmt != 0 {
-                                                                                        mem.store_i32(fmt_mode, 1)
-                                                                                        let i_fm: i32 = i + 1
-                                                                                        i_n = i_fm
-                                                                                        ov_n = out_ov
-                                                                                        wf_n = use_wf
-                                                                                        qt_n = quiet
-                                                                                        st_n = show_stats
-                                                                                        hpb_n = has_pb
-                                                                                        hcw_n = has_cw
+                                                                                        switch_dest = fmt_at
+                                                                                        switch_on = i
                                                                                     } else {
-                                                                                        let eupg: i32 = ffi.lml_str_eq(flag, mem.literal("upgrade"))
+                                                                                        let eupg: i32 = ffi.lml_str_eq(key, mem.literal("upgrade"))
                                                                                         if eupg != 0 {
-                                                                                            mem.store_i32(fmt_mode, 2)
-                                                                                            let i_up: i32 = i + 1
-                                                                                            i_n = i_up
-                                                                                            ov_n = out_ov
-                                                                                            wf_n = use_wf
-                                                                                            qt_n = quiet
-                                                                                            st_n = show_stats
-                                                                                            hpb_n = has_pb
-                                                                                            hcw_n = has_cw
+                                                                                            switch_dest = upg_at
+                                                                                            switch_on = i
                                                                                         } else {
-                                                                                            let etpl: i32 = ffi.lml_str_eq(flag, mem.literal("toply"))
+                                                                                            let etpl: i32 = ffi.lml_str_eq(key, mem.literal("toply"))
                                                                                             if etpl != 0 {
-                                                                                                mem.store_i32(fmt_mode, 3)
-                                                                                                let i_tp: i32 = i + 1
-                                                                                                i_n = i_tp
-                                                                                                ov_n = out_ov
-                                                                                                wf_n = use_wf
-                                                                                                qt_n = quiet
-                                                                                                st_n = show_stats
-                                                                                                hpb_n = has_pb
-                                                                                                hcw_n = has_cw
+                                                                                                switch_dest = ply_at
+                                                                                                switch_on = i
                                                                                             } else {
                                                                                                 let c0: u8 = mem.load_u8(arg)
                                                                                                 if c0 == 45 {
@@ -759,12 +630,6 @@ pub fn entry() -> i32 {
                                                                                                 let i_pos: i32 = i + 1
                                                                                                 i_n = i_pos
                                                                                                 scene_paths.push(arg)
-                                                                                                ov_n = out_ov
-                                                                                                wf_n = use_wf
-                                                                                                qt_n = quiet
-                                                                                                st_n = show_stats
-                                                                                                hpb_n = has_pb
-                                                                                                hcw_n = has_cw
                                                                                             }
                                                                                         }
                                                                                     }
@@ -787,11 +652,18 @@ pub fn entry() -> i32 {
                 }
             }
         }
+        if switch_dest != 0 {
+            let enabled = parse_switch(suffix)
+            if enabled < 0 {
+                args_log.err_value(mem.literal("pbrt: invalid value for "))
+                args_log.err_value(arg)
+                args_log.err_value(mem.literal(" (expected true or false)\n"))
+                return 1
+            }
+            mem.store_i32(switch_dest, if enabled != 0 { switch_on } else { 0 })
+        }
         i = i_n
         out_ov = ov_n
-        use_wf = wf_n
-        quiet = qt_n
-        show_stats = st_n
         has_pb = hpb_n
         has_cw = hcw_n
     }
@@ -806,7 +678,8 @@ pub fn entry() -> i32 {
                     return 1
                 }
             }
-            args_log.set_quiet(quiet)
+            let show_stats = mem.load_i32(stats_opt)
+            args_log.set_quiet(mem.load_i32(quiet_opt))
             let nr64: i64 = mem.load_i64(n_req)
             ffi.lml_parallel_init(nr64 as i32)
             image.ensure_io_hooks()
@@ -824,8 +697,12 @@ pub fn entry() -> i32 {
                 ffi.lml_parallel_cleanup()
                 return 0
             }
-            let fm_v: i32 = mem.load_i32(fmt_mode)
-            if fm_v != 0 {
+            // Preserve the last enabled format when another is disabled.
+            let fmt_pos = mem.load_i32(fmt_at)
+            let upg_pos = mem.load_i32(upg_at)
+            let ply_pos = mem.load_i32(ply_at)
+            if fmt_pos != 0 || upg_pos != 0 || ply_pos != 0 {
+                let fm_v: i32 = if ply_pos > fmt_pos && ply_pos > upg_pos { 3 } else if upg_pos > fmt_pos { 2 } else { 1 }
                 let fmt_ok: i32 = format_upgrade.scene_format_stdout(scene_paths, fm_v)
                 ffi.lml_parallel_cleanup()
                 if fmt_ok != 0 {
@@ -834,6 +711,9 @@ pub fn entry() -> i32 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
                 return 1
             }
+            let use_wf = mem.load_i32(wf_opt)
+            image.set_disable_image_textures(mem.load_i32(no_images))
+            parser.set_quick_render(mem.load_i32(do_quick))
             rgb2spec_init.colorspace_init_builtins()
             scene.scene_init(scene_2)
             let sd64: i64 = mem.load_i64(seed_req)

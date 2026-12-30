@@ -1212,6 +1212,59 @@ static void test_worldend_include_error_loc(void) {
     (void)sys_rmdir(dir);
 }
 
+/* Object motion and primitive motion must be interpolated separately.
+   Halfway through [2,4], x = 2 * 1 = 2, not (0 + 6) / 2 = 3. */
+static void test_nested_animated_shape(void) {
+    const char *src =
+        "Option \"rendercoordsys\" \"world\"\n"
+        "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+        "TransformTimes 2 4\n"
+        "Camera \"perspective\"\n"
+        "WorldBegin\n"
+        "ObjectBegin \"carrier\"\n"
+        "AttributeBegin\n"
+        "Translate -2 0 0\n"
+        "Shape \"sphere\" \"float radius\" 0.125\n"
+        "AttributeEnd\n"
+        "ActiveTransform EndTime\n"
+        "Translate 2 0 0\n"
+        "ActiveTransform All\n"
+        "Shape \"sphere\" \"float radius\" 0.125\n"
+        "ObjectEnd\n"
+        "AttributeBegin\n"
+        "ActiveTransform EndTime\n"
+        "Translate 0 2 0\n"
+        "Scale 3 1 1\n"
+        "ActiveTransform All\n"
+        "ObjectInstance \"carrier\"\n"
+        "AttributeEnd\n"
+        "Translate 0 -5 0\n"
+        "ObjectInstance \"carrier\"\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    EXPECT_TRUE(pbrt_scene_build_string(src, strlen(src), "nested.pbrt", &opts, &scene, &err));
+    const struct { Float x, y, time; bool hit; } probes[] = {
+        { 0, 0, 0, true },
+        { 2, 1, 3, true },
+        { 3, 1, 3, false },
+        { 0, 1, 3, false },
+        { 6, 2, 5, true },
+        { -4, 1, 3, true },
+        { 1, -5, 3, true },
+        { 0, -5, 3, false },
+    };
+    for (usize i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
+        Ray ray = { vec3(probes[i].x, probes[i].y, -5), vec3(0, 0, 1), probes[i].time, -1 };
+        SurfaceInteraction si;
+        Float th = 0;
+        EXPECT_TRUE(pbrt_scene_intersect(&scene, ray, 10, 0, &si, &th) == probes[i].hit);
+        EXPECT_TRUE(pbrt_scene_intersect_p(&scene, ray, 10, 0) == probes[i].hit);
+        EXPECT_TRUE(!pbrt_scene_intersect_p(&scene, ray, 4, 0));
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_iss51_anim_curves_and_point_filter(void) {
     /* 1. Animated world sphere: translates from (0,0,0) at t=0 to (2,0,0) at t=1 */
     const char *anim_src =
@@ -1407,6 +1460,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(mlt_float_defaults);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
+        TEST_RUN(nested_animated_shape);
         TEST_RUN(iss51_anim_curves_and_point_filter);
         TEST_RUN(iss37_illuminance_and_area_illuminant);
     }

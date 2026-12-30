@@ -1174,6 +1174,7 @@ const PendingShape = struct {
 const PendingProto = struct {
     name: ?[]const u8 = null,
     shapes: std.ArrayList(PendingShape) = .empty,
+    children: std.ArrayList(PendingInstance) = .empty,
     blas: ?*bvh.BVH = null,
 };
 
@@ -1440,6 +1441,7 @@ const SceneBuilder = struct {
         self.pending_curves.deinit(alloc);
         for (self.protos.items) |*pr| {
             freeUnclaimedShapes(alloc, &pr.shapes);
+            pr.children.deinit(alloc);
         }
         self.protos.deinit(alloc);
         self.instances.deinit(alloc);
@@ -2055,21 +2057,21 @@ const SceneBuilder = struct {
         try list.append(self.allocator, sh);
     }
 
-    fn pushAnonProtoInstance(
-        self: *SceneBuilder,
-        sh: PendingShape,
-        is_animated: bool,
-        xf_static: Transform,
-        anim_xf: AnimatedTransform,
-    ) !void {
+    fn pushAnimatedShape(self: *SceneBuilder, sh: PendingShape, start: Transform) !void {
+        // Interpolate the moving primitive and its enclosing instance
+        // independently. Keep the nested transform in the parent BLAS.
         const pid: i32 = @intCast(self.protos.items.len);
         try self.protos.append(self.allocator, .{ .name = null });
         try self.protos.items[@intCast(pid)].shapes.append(self.allocator, sh);
-        try self.instances.append(self.allocator, .{
+        const destination = if (self.active_proto >= 0)
+            &self.protos.items[@intCast(self.active_proto)].children
+        else
+            &self.instances;
+        try destination.append(self.allocator, .{
             .proto_idx = pid,
-            .render_from_obj = xf_static,
-            .anim_render_from_obj = anim_xf,
-            .is_animated = is_animated,
+            .render_from_obj = start,
+            .anim_render_from_obj = AnimatedTransform.make(start, self.gs.xform_start_time, self.renderFromObj(1), self.gs.xform_end_time),
+            .is_animated = true,
         });
     }
 };
@@ -2500,11 +2502,10 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         break :blk &merged_storage;
     } else params;
 
-    const is_anim_world = (b.active_proto < 0) and b.gsIsAnimated();
+    const animated = b.gsIsAnimated();
     // v4 stores the prototype in render space, like a top-level shape.
     const world_xf = b.renderFromObj(0);
-    const wrap_in_proto = is_anim_world;
-    const xf = if (wrap_in_proto) Transform.identity() else world_xf;
+    const xf = if (animated) Transform.identity() else world_xf;
     const rev = b.gs.reverse_orientation;
 
     var area_idx: i32 = -1;
@@ -2512,7 +2513,7 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
         if (al_name.len > 0) {
             if (b.active_proto >= 0) {
                 b.warn(loc, "area lights inside ObjectBegin are ignored (matching pbrt-v4)", .{});
-            } else if (is_anim_world) {
+            } else if (animated) {
                 b.warn(loc, "area lights on animated shapes are ignored", .{});
             } else {
                 const afn = b.gs.area_light_params.getOneString("filename", "");
@@ -2636,12 +2637,8 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
             .loc = b.internLoc(loc),
             .render_from_obj = xf,
         };
-        if (wrap_in_proto) {
-            const axf = if (is_anim_world)
-                AnimatedTransform.make(b.renderFromObj(0), b.gs.xform_start_time, b.renderFromObj(1), b.gs.xform_end_time)
-            else
-                AnimatedTransform{};
-            b.pushAnonProtoInstance(sh, is_anim_world, world_xf, axf) catch |err| {
+        if (animated) {
+            b.pushAnimatedShape(sh, world_xf) catch |err| {
                 b.setError(loc, "out of memory pushing shape instance ({s})", .{@errorName(err)});
             };
         } else {
@@ -5393,6 +5390,29 @@ fn parseKdTreeOptions(pl: *const ParamList) bvh.KdTreeOptions {
     };
 }
 
+fn addInstances(b: *SceneBuilder, builder: *bvh.BVHBuilder, instances: []const PendingInstance) !i64 {
+    var valid_instances: i64 = 0;
+    for (instances) |*pi| {
+        if (pi.proto_idx < 0 or @as(usize, @intCast(pi.proto_idx)) >= b.protos.items.len) continue;
+        const blas = b.protos.items[@intCast(pi.proto_idx)].blas orelse continue;
+        if (blas.isEmpty()) continue;
+        const inst = bvh.BVHInstance{
+            .blas = blas,
+            .render_from_obj = pi.render_from_obj,
+            .anim_render_from_obj = pi.anim_render_from_obj,
+            .material_override = -1,
+            .area_light_override = -1,
+            .medium_inside = -1,
+            .medium_outside = -1,
+            .has_medium_override = false,
+            .is_animated = pi.is_animated,
+        };
+        _ = try builder.addInstance(b.allocator, &inst);
+        valid_instances += 1;
+    }
+    return valid_instances;
+}
+
 fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
     const alloc = b.allocator;
 
@@ -5425,7 +5445,10 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
 
     // 1. Prototype BLAS builds (giant serially with full inner parallelism; small in parallel)
     var blas_bvh_sec: f64 = 0.0;
-    if (b.protos.items.len > 0) {
+    // Object definitions with animated shapes depend on the leaf BLASes.
+    var needs_parent_pass = false;
+    for ([_]bool{ false, true }) |parent_pass| {
+        if (parent_pass and !needs_parent_pass) break;
         var small_jobs: std.ArrayList(BlasBuildJob) = .empty;
         defer {
             for (small_jobs.items) |*j| {
@@ -5439,7 +5462,9 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
         }
 
         for (b.protos.items, 0..) |*pr, p_idx| {
-            if (pr.shapes.items.len == 0) continue;
+            const has_children = pr.children.items.len > 0;
+            if (has_children) needs_parent_pass = true;
+            if (has_children != parent_pass or (!has_children and pr.shapes.items.len == 0)) continue;
 
             var is_giant = false;
             var est_prims: u64 = 0;
@@ -5481,6 +5506,7 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
                 for (pr.shapes.items) |*sh| {
                     try materializeShape(b, s, sh, &gb, &ms, null, true);
                 }
+                _ = try addInstances(b, &gb, pr.children.items);
                 SceneBuilder.freeUnclaimedShapes(alloc, &pr.shapes);
 
                 if (gb.prim_refs.items.len > 0) {
@@ -5504,6 +5530,7 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
                 for (pr.shapes.items) |*sh| {
                     try materializeShape(b, s, sh, &job.builder, &ms, null, true);
                 }
+                _ = try addInstances(b, &job.builder, pr.children.items);
                 SceneBuilder.freeUnclaimedShapes(alloc, &pr.shapes);
                 try small_jobs.append(alloc, job);
             }
@@ -5562,25 +5589,7 @@ fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
     }
 
     // 3. Add all ObjectInstances referencing non-empty BLASes to TLAS
-    var valid_instances: i64 = 0;
-    for (b.instances.items) |*pi| {
-        if (pi.proto_idx < 0 or @as(usize, @intCast(pi.proto_idx)) >= b.protos.items.len) continue;
-        const blas = b.protos.items[@intCast(pi.proto_idx)].blas orelse continue;
-        if (blas.isEmpty()) continue;
-        const inst = bvh.BVHInstance{
-            .blas = blas,
-            .render_from_obj = pi.render_from_obj,
-            .anim_render_from_obj = pi.anim_render_from_obj,
-            .material_override = -1,
-            .area_light_override = -1,
-            .medium_inside = -1,
-            .medium_outside = -1,
-            .has_medium_override = false,
-            .is_animated = pi.is_animated,
-        };
-        _ = try tlas_b.addInstance(alloc, &inst);
-        valid_instances += 1;
-    }
+    const valid_instances = try addInstances(b, &tlas_b, b.instances.items);
 
     // Free temporary parse buffers immediately BEFORE TLAS build to minimize peak RSS
     SceneBuilder.freeUnclaimedShapes(alloc, &b.world_shapes);
@@ -6509,6 +6518,57 @@ test "integrator budgets are checked at their source location before overrides" 
         try t.expectEqual(2, perr.line);
         try t.expectEqual(3, perr.column);
         try t.expect(std.mem.indexOf(u8, perr.message(), c[1]) != null);
+    }
+}
+
+test "Scene nested animated shape and moving instance interpolate separately" {
+    const t = std.testing;
+    const text =
+        \\Option "rendercoordsys" "world"
+        \\Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+        \\TransformTimes 2 4
+        \\Camera "perspective"
+        \\WorldBegin
+        \\ObjectBegin "carrier"
+        \\AttributeBegin
+        \\Translate -2 0 0
+        \\Shape "sphere" "float radius" 0.125
+        \\AttributeEnd
+        \\ActiveTransform EndTime
+        \\Translate 2 0 0
+        \\ActiveTransform All
+        \\Shape "sphere" "float radius" 0.125
+        \\ObjectEnd
+        \\AttributeBegin
+        \\ActiveTransform EndTime
+        \\Translate 0 2 0
+        \\Scale 3 1 1
+        \\ActiveTransform All
+        \\ObjectInstance "carrier"
+        \\AttributeEnd
+        \\Translate 0 -5 0
+        \\ObjectInstance "carrier"
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(t.allocator, text, "nested.pbrt", .{ .quiet = true }, &perr);
+    defer scene.deinit();
+
+    // Halfway through [2,4], x = 2 * 1 = 2, not (0 + 6) / 2 = 3.
+    const probes = [_]struct { Float, Float, Float, bool }{
+        .{ 0, 0, 0, true },
+        .{ 2, 1, 3, true },
+        .{ 3, 1, 3, false },
+        .{ 0, 1, 3, false },
+        .{ 6, 2, 5, true },
+        .{ -4, 1, 3, true },
+        .{ 1, -5, 3, true },
+        .{ 0, -5, 3, false },
+    };
+    for (probes) |probe| {
+        const ray = Ray.init(Vec3.init(probe[0], probe[1], -5), Vec3.init(0, 0, 1), probe[2], -1);
+        try t.expectEqual(probe[3], scene.intersect(ray, 10) != null);
+        try t.expectEqual(probe[3], scene.intersectP(ray, 10));
+        try t.expect(!scene.intersectP(ray, 4));
     }
 }
 

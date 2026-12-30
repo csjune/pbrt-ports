@@ -601,6 +601,8 @@ typedef struct PendingProto {
     PendingShape *shapes;
     i32           n_shapes;
     i32           cap_shapes;
+    struct PendingInstance *children;
+    i32           n_children, cap_children;
     PbrtBVH      *blas;
 } PendingProto;
 
@@ -1831,9 +1833,9 @@ static bool push_pending_shape(SceneBuilder *b, PendingShape sh) {
     return true;
 }
 
-static bool push_anon_proto_instance(SceneBuilder *b, PendingShape sh,
-                                     bool is_animated, Transform xf_static,
-                                     PbrtAnimatedTransform anim_xf) {
+static bool push_animated_shape(SceneBuilder *b, PendingShape sh, Transform start) {
+    /* A moving primitive needs its own transform even if an enclosing
+       ObjectInstance also moves. Do not combine the two interpolations. */
     SCENE_VEC_GROW(b->protos, b->n_protos, b->cap_protos, 1, PendingProto);
     i32 pid = b->n_protos++;
     b->protos[pid] = (PendingProto){ .name = nullptr };
@@ -1841,13 +1843,21 @@ static bool push_anon_proto_instance(SceneBuilder *b, PendingShape sh,
     SCENE_VEC_GROW(pr->shapes, pr->n_shapes, pr->cap_shapes, 1, PendingShape);
     pr->shapes[pr->n_shapes++] = sh;
 
-    SCENE_VEC_GROW(b->instances, b->n_instances, b->cap_instances, 1, PendingInstance);
-    b->instances[b->n_instances++] = (PendingInstance){
+    PendingInstance instance = {
         .proto_idx            = pid,
-        .render_from_obj      = xf_static,
-        .anim_render_from_obj = anim_xf,
-        .is_animated          = is_animated,
+        .render_from_obj      = start,
+        .anim_render_from_obj = pbrt_anim_xf_make(start, b->gs.xform_start_time,
+                                                  builder_render_from_obj(b, 1), b->gs.xform_end_time),
+        .is_animated          = true,
     };
+    if (b->active_proto >= 0) {
+        PendingProto *parent = &b->protos[b->active_proto];
+        SCENE_VEC_GROW(parent->children, parent->n_children, parent->cap_children, 1, PendingInstance);
+        parent->children[parent->n_children++] = instance;
+    } else {
+        SCENE_VEC_GROW(b->instances, b->n_instances, b->cap_instances, 1, PendingInstance);
+        b->instances[b->n_instances++] = instance;
+    }
     return true;
 }
 
@@ -1864,18 +1874,17 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
         pl = &merged_storage;
     }
 
-    const bool is_anim_world = (b->active_proto < 0) && builder_gs_is_animated(b);
+    const bool animated = builder_gs_is_animated(b);
     /* v4 stores the prototype in render space, just like a top-level shape. */
     Transform world_xf = builder_render_from_obj(b, 0);
-    const bool wrap_in_proto = is_anim_world;
-    Transform xf = wrap_in_proto ? xf_identity() : world_xf;
+    Transform xf = animated ? xf_identity() : world_xf;
     bool rev = b->gs.reverse_orientation;
 
     i32 area_idx = -1;
     if (b->gs.area_light_name && b->gs.area_light_name[0]) {
         if (b->active_proto >= 0) {
             builder_warn(b, loc, "area lights inside ObjectBegin are ignored (matching pbrt-v4)");
-        } else if (is_anim_world) {
+        } else if (animated) {
             builder_warn(b, loc, "area lights on animated shapes are ignored");
         } else {
             if (b->n_area_lights >= b->cap_area_lights) {
@@ -2016,13 +2025,9 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
         builder_warn(b, loc, "unknown Shape type \"%s\"", name);
     }
     if (pushed) {
-        if (wrap_in_proto) {
-            PbrtAnimatedTransform axf = {};
-            if (is_anim_world) {
-                axf = pbrt_anim_xf_make(builder_render_from_obj(b, 0), b->gs.xform_start_time,
-                                        builder_render_from_obj(b, 1), b->gs.xform_end_time);
-            }
-            (void)push_anon_proto_instance(b, sh, is_anim_world, world_xf, axf);
+        if (animated) {
+            if (!push_animated_shape(b, sh, world_xf))
+                builder_set_err(b, loc, "out of memory adding animated shape");
         } else {
             (void)push_pending_shape(b, sh);
         }
@@ -4450,6 +4455,30 @@ static void release_packed_positions(const PbrtBVH *bvh) {
     sys_free(keep);
 }
 
+static i64 add_instances(const SceneBuilder *b, PbrtBVHBuilder *builder,
+                         const PendingInstance *instances, i32 n_instances) {
+    i64 valid_instances = 0;
+    for (i32 i = 0; i < n_instances; ++i) {
+        const PendingInstance *pi = &instances[i];
+        if (pi->proto_idx < 0 || pi->proto_idx >= b->n_protos) continue;
+        const PbrtBVH *blas = b->protos[pi->proto_idx].blas;
+        if (!blas || blas->n_nodes == 0u) continue;
+        PbrtBVHInstance inst = {
+            .blas                 = blas,
+            .render_from_obj      = pi->render_from_obj,
+            .anim_render_from_obj = pi->anim_render_from_obj,
+            .material_override    = -1,
+            .area_light_override  = -1,
+            .medium_inside        = -1,
+            .medium_outside       = -1,
+            .has_medium_override  = false,
+            .is_animated          = pi->is_animated,
+        };
+        if (pbrt_bvh_builder_add_instance(builder, &inst) != UINT32_MAX) ++valid_instances;
+    }
+    return valid_instances;
+}
+
 static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     MeshStoreVec ms = {};
     LightVec     lv = {};
@@ -4464,15 +4493,26 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     f64 blas_bvh_sec = 0.0;
     if (b->n_protos > 0) {
         s->blas_list = (PbrtBVH **)sys_alloc((usize)b->n_protos * sizeof(PbrtBVH *));
+        if (!s->blas_list) return false;
         s->n_blas = 0;
+    }
 
+    /* Build leaf prototypes first. Only definitions with animated shapes
+       depend on these BLASes and require a second pass. */
+    i32 levels = b->n_protos > 0 ? 1 : 0;
+    for (i32 level = 0; level < levels; ++level) {
         i32 n_small_jobs = 0;
         BlasBuildJob *small_jobs = (BlasBuildJob *)sys_alloc_zero((usize)b->n_protos * sizeof(BlasBuildJob));
         if (!small_jobs) return false;
 
         for (i32 p = 0; p < b->n_protos; ++p) {
             PendingProto *pr = &b->protos[p];
-            if (pr->n_shapes <= 0) continue;
+            if (pr->n_children > 0) {
+                if (level == 0) {
+                    levels = 2;
+                    continue;
+                }
+            } else if (level != 0 || pr->n_shapes <= 0) continue;
 
             bool is_giant = false;
             u64 est_prims = 0;
@@ -4506,6 +4546,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
                 pbrt_bvh_builder_init(&gb);
                 for (i32 k = 0; k < pr->n_shapes; ++k)
                     materialize_shape(b, s, &pr->shapes[k], &gb, &ms, nullptr, true);
+                add_instances(b, &gb, pr->children, pr->n_children);
                 free_unclaimed_shapes(pr->shapes, pr->n_shapes);
                 pr->shapes = nullptr; pr->n_shapes = pr->cap_shapes = 0;
 
@@ -4531,6 +4572,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
                 pbrt_bvh_builder_init(&j->builder);
                 for (i32 k = 0; k < pr->n_shapes; ++k)
                     materialize_shape(b, s, &pr->shapes[k], &j->builder, &ms, nullptr, true);
+                add_instances(b, &j->builder, pr->children, pr->n_children);
                 free_unclaimed_shapes(pr->shapes, pr->n_shapes);
                 pr->shapes = nullptr; pr->n_shapes = pr->cap_shapes = 0;
             }
@@ -4564,26 +4606,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     }
 
     /* 3. Add all ObjectInstances referencing non-empty BLASes to TLAS. */
-    i64 valid_instances = 0;
-    for (i32 i = 0; i < b->n_instances; ++i) {
-        const PendingInstance *pi = &b->instances[i];
-        if (pi->proto_idx < 0 || pi->proto_idx >= b->n_protos) continue;
-        const PbrtBVH *blas = b->protos[pi->proto_idx].blas;
-        if (!blas || blas->n_nodes == 0u) continue;
-        PbrtBVHInstance inst = {
-            .blas                 = blas,
-            .render_from_obj      = pi->render_from_obj,
-            .anim_render_from_obj = pi->anim_render_from_obj,
-            .material_override    = -1,
-            .area_light_override  = -1,
-            .medium_inside        = -1,
-            .medium_outside       = -1,
-            .has_medium_override  = false,
-            .is_animated          = pi->is_animated,
-        };
-        (void)pbrt_bvh_builder_add_instance(&tlas_b, &inst);
-        ++valid_instances;
-    }
+    i64 valid_instances = add_instances(b, &tlas_b, b->instances, b->n_instances);
 
     /* Free temporary geometry/parse buffers immediately BEFORE TLAS build to minimize peak RSS */
     free_unclaimed_shapes(b->world_shapes, b->n_world_shapes);
@@ -4787,8 +4810,10 @@ static void builder_destroy(SceneBuilder *b) {
     sys_free(b->area_lights);
     free_unclaimed_shapes(b->world_shapes, b->n_world_shapes);
     sys_free(b->pending_curves);
-    for (i32 i = 0; i < b->n_protos; ++i)
+    for (i32 i = 0; i < b->n_protos; ++i) {
         free_unclaimed_shapes(b->protos[i].shapes, b->protos[i].n_shapes);
+        sys_free(b->protos[i].children);
+    }
     sys_free(b->protos);
     sys_free(b->instances);
 

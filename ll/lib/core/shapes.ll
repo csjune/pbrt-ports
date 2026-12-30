@@ -85,6 +85,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
@@ -991,14 +992,19 @@ done_deriv:
 smooth_tangent:
   ; Triangle::InteractionFromIntersection builds the shading frame once
   ; (before any instance transform), not in the bump map or the BSDF.
-  %ts = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %ns, %struct.Vec3f %dpdu)
+  ; An exponent-scaled cross is suitable only for directions. The
+  ; magnitudes of these vectors matter for bump and normal mapping.
+  %ts = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ns, %struct.Vec3f %dpdu)
   %ts2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ts)
   %valid_ts = fcmp ogt float %ts2, 0.0
   br i1 %valid_ts, label %smooth_ss, label %smooth_basis
 smooth_ss:
-  %ss = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %ts, %struct.Vec3f %ns)
-  store %struct.Vec3f %ss, ptr %shdu_p, align 4
-  store %struct.Vec3f %ts, ptr %shdv_p, align 4
+  %ss = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ts, %struct.Vec3f %ns)
+  %tangents = call { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f %ss, %struct.Vec3f %ts)
+  %shdu = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 0
+  %shdv = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 1
+  store %struct.Vec3f %shdu, ptr %shdu_p, align 4
+  store %struct.Vec3f %shdv, ptr %shdv_p, align 4
   br label %normal_deltas
 smooth_basis:
   call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %ns, ptr %shdu_p, ptr %shdv_p)
@@ -1019,7 +1025,7 @@ degenerate_uv:
   ; v4 falls back to a frame in normal space if the UVs collapse.
   %dn20 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dn02)
   %dn10 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %n1_in, %struct.Vec3f %n0_in)
-  %dn = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %dn20, %struct.Vec3f %dn10)
+  %dn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dn20, %struct.Vec3f %dn10)
   %dn2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dn)
   %varying = fcmp ogt float %dn2, 0.0
   br i1 %varying, label %normal_frame, label %flat

@@ -239,6 +239,36 @@ static void make_octa_sphere_trimesh(Vec3f center, Float radius, i32 levels,
  * 1. Watertight Shared-Edge Triangle Test + Spherical Triangle Sampling
  * ============================================================================ */
 
+static void check_triangle_tangents(Float width, Float z, Float expected) {
+    Vec3f p[] = {{0, 0, 0}, {width, 0, z}, {0, 1, 0}};
+    Vec3f n[] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    i32 indices[] = {0, 1, 2};
+    PbrtTriangleMesh mesh = {.p = p, .n = n, .indices = indices, .n_verts = 3, .n_tris = 1};
+    PbrtTriHit hit = {PBRT_F(0.5), PBRT_F(0.25), PBRT_F(0.25), 1};
+    SurfaceInteraction si;
+    pbrt_triangle_interaction_from_hit(&mesh, 0, hit, 0, vec3(0, 0, 1), &si);
+    EXPECT_TRUE(si.dpdu.x == width && si.dpdu.z == z);
+    EXPECT_TRUE(si.shading.dpdu.x == expected && si.shading.dpdv.y == expected);
+}
+
+static void test_triangle_shading_tangents(void) {
+    /* v4 Triangle::InteractionFromIntersection. A tiny Z component must
+     * not change the length of the two shading tangents. */
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float tiny = 0x1p-600;
+    check_triangle_tangents(100000001, 0, 100000001); /* Below sqrt(1e16f). */
+    check_triangle_tangents(100002128, 0, 0x1.00016504e7706p+0);
+    check_triangle_tangents(0x1p600, 0, 0x1.442e4fb67195fp+15);
+#else
+    const Float tiny = 0x1p-100f;
+    check_triangle_tangents(100000000, 0, 100000000);
+    check_triangle_tangents(100002128, 0, 0x1.000166p+0f);
+    check_triangle_tangents(0x1p100f, 0, 0x1.357c2ap+20f);
+#endif
+    check_triangle_tangents(7, tiny, 7);
+    check_triangle_tangents(tiny, 0, 1); /* Squared bitangent length underflows. */
+}
+
 static void test_triangle_collapsed_uv_normal_derivatives(void) {
     Vec3f p[] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
     Vec3f n[] = {{0, 0, 1}, {0, 1, 0}, {1, 0, 0}};
@@ -2633,6 +2663,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(fp64_high_offset_precision);
 #endif
     TEST_RUN(bvh_allocation_guards);
+    TEST_RUN(triangle_shading_tangents);
     TEST_RUN(triangle_collapsed_uv_normal_derivatives);
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);

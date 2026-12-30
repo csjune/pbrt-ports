@@ -702,14 +702,9 @@ pub fn siSetShadingGeometry(
         si.shading.n = si.shading.n.faceForward(si.n);
     }
 
-    si.shading.dpdu = dpdus;
-    si.shading.dpdv = dpdvs;
+    si.setShadingTangents(dpdus, dpdvs);
     si.shading.dndu = dndus;
     si.shading.dndv = dndvs;
-    while (si.shading.dpdu.lenSq() > 1e16 or si.shading.dpdv.lenSq() > 1e16) {
-        si.shading.dpdu = si.shading.dpdu.scale(1e-8);
-        si.shading.dpdv = si.shading.dpdv.scale(1e-8);
-    }
 }
 
 // ============================================================================
@@ -4459,6 +4454,34 @@ test "CPU spherical triangle sample with a tilted shading normal" {
     } else {
         try t.expectEqual(Vec3.init(-0.73696643506126902, 2.4000000953674316, 4.7080295148667943), ss.p);
         try t.expectEqual(@as(Float, 6.177418952262923), ss.pdf);
+    }
+}
+
+fn checkTriangleTangents(width: Float, z: Float, expected: Float) !void {
+    var pts = [_]Vec3{ Vec3.zero(), Vec3.init(width, 0, z), Vec3.init(0, 1, 0) };
+    var normals: [3]Vec3 = @splat(Vec3.init(0, 0, 1));
+    var indices = [_]i32{ 0, 1, 2 };
+    const mesh = TriangleMesh{ .p = &pts, .n = &normals, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+    const hit = TriHit{ .b0 = 0.5, .b1 = 0.25, .b2 = 0.25, .t = 1 };
+    const si = triangleInteractionFromHit(&mesh, 0, hit, 0, Vec3.init(0, 0, 1));
+    try std.testing.expectEqual(width, si.dpdu.x);
+    try std.testing.expectEqual(z, si.dpdu.z);
+    try std.testing.expectEqual(expected, si.shading.dpdu.x);
+    try std.testing.expectEqual(expected, si.shading.dpdv.y);
+}
+
+test "Triangle shading tangents retain v4 scale" {
+    const tiny: Float = if (types.float_as_double) 0x1p-600 else 0x1p-100;
+    try checkTriangleTangents(7, tiny, 7);
+    try checkTriangleTangents(tiny, 0, 1);
+    if (types.float_as_double) {
+        try checkTriangleTangents(100000001, 0, 100000001); // Below sqrt(1e16f).
+        try checkTriangleTangents(100002128, 0, 0x1.00016504e7706p+0);
+        try checkTriangleTangents(0x1p600, 0, 0x1.442e4fb67195fp+15);
+    } else {
+        try checkTriangleTangents(100000000, 0, 100000000);
+        try checkTriangleTangents(100002128, 0, 0x1.000166p+0);
+        try checkTriangleTangents(0x1p100, 0, 0x1.357c2ap+20);
     }
 }
 

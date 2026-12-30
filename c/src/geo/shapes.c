@@ -447,14 +447,9 @@ void pbrt_si_set_shading_geometry(SurfaceInteraction *si, Vec3f ns,
     else
         si->shading.n = v3_face_forward(si->shading.n, si->n);
 
-    si->shading.dpdu = dpdus;
-    si->shading.dpdv = dpdvs;
+    si_set_shading_tangents(si, dpdus, dpdvs);
     si->shading.dndu = dndus;
     si->shading.dndv = dndvs;
-    while (v3_len_sq(si->shading.dpdu) > PBRT_F(1e16) || v3_len_sq(si->shading.dpdv) > PBRT_F(1e16)) {
-        si->shading.dpdu = v3_scale(si->shading.dpdu, PBRT_F(1e-8));
-        si->shading.dpdv = v3_scale(si->shading.dpdv, PBRT_F(1e-8));
-    }
 }
 
 /* ============================================================================

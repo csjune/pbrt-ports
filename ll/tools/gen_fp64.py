@@ -952,6 +952,15 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # v4 triangle tangent probes use 2^-600 and 2^600 in FP64.
+    s = must_replace(s, "double 7.0, double f0x39B0000000000000, double 7.0",
+                     "double 7.0, double f0x1A70000000000000, double 7.0", "tiny tangent component")
+    s = must_replace(s, "@check_triangle_tangents(double f0x39B0000000000000",
+                     "@check_triangle_tangents(double f0x1A70000000000000", "tangent underflow")
+    s = must_replace(s, "double 100002128.0, double 0.0, double f0x3FF0001660000000",
+                     "double 100002128.0, double 0.0, double f0x3FF00016504E7706", "tangent division")
+    s = must_replace(s, "double f0x4630000000000000, double 0.0, double f0x413357C2A0000000",
+                     "double f0x6570000000000000, double 0.0, double f0x40E442E4FB67195F", "tangent overflow")
     s = must_replace(s, "%tr_z_ok = fcmp oeq double %tr_z, f0xBFE6C357A0000000",
                      "%tr_z_ok = fcmp oeq double %tr_z, f0xBFE6C3579BE02468",
                      "test_core.ll specular differential")
@@ -5831,10 +5840,10 @@ def main() -> None:
                 out_txt = patch_test_generic(txt)
             else:
                 out_txt = generic_transform(txt)
-            if rel == "lib/core/ray_interaction.ll":
-                # SurfaceInteraction::SpawnRay compares against 1e16f even in FP64.
+            if rel in {"lib/core/ray_interaction.ll", "lib/math/linalg_shims.ll"}:
+                # SpawnRay and SetShadingGeometry compare against 1e16f even in FP64.
                 out_txt = must_replace(out_txt, "f0x4341C37937E08000", "f0x4341C37940000000",
-                                       "ray_interaction.ll differential limit")
+                                       f"{rel} differential limit")
             # Shadow rays use 1 - Float(1e-4f). Keep the separate 0.9999
             # reflectance clamp in the material and scene modules unchanged.
             if rel in {"lib/core/ray_interaction.ll", "lib/integrators/ao_simple.ll",

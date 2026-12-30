@@ -633,12 +633,14 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     let f15: usize = out_si + layout.SURFACE_INTERACTION_DNDU
     let f16: usize = out_si + layout.SURFACE_INTERACTION_DNDV
     if has_n {
-        let ts: rec.Vec3f = intersection.cross_for_direction(ns, dpdu)
+        // Bump and normal mapping need the magnitude of each tangent.
+        let ts: rec.Vec3f = linalg_shims.vec3_cross(ns, dpdu)
         let ts2: f32 = linalg_shims.vec3_len_sq(ts)
         if ts2 > 0.0 as f32 {
-            let ss: rec.Vec3f = intersection.cross_for_direction(ts, ns)
-            codec.write_vec3f(shdu_p, ss)
-            codec.write_vec3f(shdv_p, ts)
+            let ss: rec.Vec3f = linalg_shims.vec3_cross(ts, ns)
+            let tangents = linalg_shims.shading_tangents(ss, ts)
+            codec.write_vec3f(shdu_p, tangents.a)
+            codec.write_vec3f(shdv_p, tangents.b)
         } else {
             linalg_shims.orthonormal_basis_from_unit_vector(ns, shdu_p, shdv_p)
         }
@@ -654,7 +656,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
         }
         let dn20: rec.Vec3f = linalg_shims.vec3_neg(dn02)
         let dn10: rec.Vec3f = linalg_shims.vec3_sub(n1_in, n0_in)
-        let dn: rec.Vec3f = intersection.cross_for_direction(dn20, dn10)
+        let dn: rec.Vec3f = linalg_shims.vec3_cross(dn20, dn10)
         let dn2: f32 = linalg_shims.vec3_len_sq(dn)
         if dn2 > 0.0 as f32 {
             linalg_shims.orthonormal_basis_from_unit_vector(dn, f15, f16)

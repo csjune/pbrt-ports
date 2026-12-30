@@ -314,8 +314,9 @@ pub fn apply_bump_map_diff(mats: usize, n_mats: i32, textures: usize, si: usize,
     let ff_ref: rec.Vec3f = if n_l2 > 0.0 { n } else { ns }
     let ns_new: rec.Vec3f = linalg_shims.vec3_face_forward(ns_unit, ff_ref)
     codec.write_vec3f(f4, ns_new)
-    codec.write_vec3f(f5, dpdus)
-    codec.write_vec3f(f6, dpdvs)
+    let tangents = linalg_shims.shading_tangents(dpdus, dpdvs)
+    codec.write_vec3f(f5, tangents.a)
+    codec.write_vec3f(f6, tangents.b)
 }
 
 pub fn spec_splat(x: f64) -> rec.F64x4 {

@@ -624,8 +624,9 @@ pub fn bilinear_fill_si(shape: usize, shape_id: i32, rd: rec.Vec3f, t: f32, u: f
             let ts: rec.Vec3f = linalg_shims.frame_to_local(rotation, dpdv)
             n = ng_face
             ns = ns1
-            shdu = ss
-            shdv = ts
+            let tangents = linalg_shims.shading_tangents(ss, ts)
+            shdu = tangents.a
+            shdv = tangents.b
             dn_u = dnu
             dn_v = dnv
         } else {

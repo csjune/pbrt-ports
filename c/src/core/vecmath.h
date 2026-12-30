@@ -1235,6 +1235,19 @@ PBRT_INLINE Frame frame_from_shading(Vec3f dpdu, Vec3f ns) {
     return v3_len_sq(f.y) > PBRT_F(0.0) ? f : frame_from_z(ns);
 }
 
+/* SetShadingGeometry compares against the float literal even in FP64.
+ * A finite double needs at most 38 divisions. Bound the loop in case
+ * the input itself is infinite, but allow a finite length to overflow
+ * when squared. Keep the geometric derivatives unchanged. */
+PBRT_INLINE void si_set_shading_tangents(SurfaceInteraction *si, Vec3f du, Vec3f dv) {
+    for (int i = 0; i < 38 && (v3_len_sq(du) > 1e16f || v3_len_sq(dv) > 1e16f); ++i) {
+        du = v3_div(du, 1e8f);
+        dv = v3_div(dv, 1e8f);
+    }
+    si->shading.dpdu = du;
+    si->shading.dpdv = dv;
+}
+
 PBRT_INLINE Frame si_shading_frame(const SurfaceInteraction *si) {
     Vec3f ns = si->shading.n;
     Float ns_l2 = v3_len_sq(ns);

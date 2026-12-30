@@ -309,6 +309,55 @@ entry:
   ret void
 }
 
+@n_tangents = private constant [31 x i8] c"core/triangle_shading_tangents\00"
+@tangent_normals = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 },
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 },
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 }
+]
+
+define internal void @check_triangle_tangents(float %width, float %z, float %expected) nounwind {
+entry:
+  %points = alloca [3 x %struct.Vec3f], align 16
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %p1 = getelementptr %struct.Vec3f, ptr %points, i64 1
+  %p2 = getelementptr %struct.Vec3f, ptr %points, i64 2
+  %a = insertvalue %struct.Vec3f zeroinitializer, float %width, 0
+  %b = insertvalue %struct.Vec3f %a, float %z, 2
+  store %struct.Vec3f zeroinitializer, ptr %points, align 4
+  store %struct.Vec3f %b, ptr %p1, align 4
+  store %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %p2, align 4
+  %m0 = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr @tangent_normals, ptr null, ptr @triangle_light_idx, i32 0, i32 0, i32 0, i32 -1, i32 -1, i32 0 }, ptr %points, 2
+  store %struct.PbrtTriMesh %m0, ptr %mesh, align 16
+  call void @pbrt_tri_fill_si(ptr %mesh, i32 0, i32 0, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, float 1.0, float 0.5, float 0.25, float 0.25, ptr %si)
+  %geo = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 5
+  %du = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17, i32 0
+  %dv = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 18, i32 1
+  %geometry = load %struct.Vec3f, ptr %geo, align 4
+  %ss = load float, ptr %du, align 4
+  %ts = load float, ptr %dv, align 4
+  call void @chk_vec3_eq(%struct.Vec3f %geometry, %struct.Vec3f %b)
+  call void @chk_f32_eq(float %ss, float %expected)
+  call void @chk_f32_eq(float %ts, float %expected)
+  ret void
+}
+
+; v4 Triangle::InteractionFromIntersection, including squared lengths
+; that overflow or underflow and the 1e16f boundary in double precision.
+define internal void @test_triangle_shading_tangents() nounwind {
+entry:
+  call void @c_begin(ptr @n_tangents)
+  %boundary = fadd float 100000000.0, 1.0
+  call void @check_triangle_tangents(float 7.0, float f0x0D800000, float 7.0)
+  call void @check_triangle_tangents(float f0x0D800000, float 0.0, float 1.0)
+  call void @check_triangle_tangents(float %boundary, float 0.0, float %boundary)
+  call void @check_triangle_tangents(float 100002128.0, float 0.0, float f0x3F8000B3)
+  call void @check_triangle_tangents(float f0x71800000, float 0.0, float f0x499ABE15)
+  call void @c_end()
+  ret void
+}
+
 ; Test 1: Watertight triangle + y=0 zero-plane grazing shadow ray non-self-intersection
 define internal void @test_tri_zero_plane() nounwind {
 entry:
@@ -5632,6 +5681,39 @@ entry:
   ret float %u
 }
 
+@n_uv_derivative = private unnamed_addr constant [24 x i8] c"core/flat_uv_derivative\00"
+@uv_flat = private constant [6 x float] zeroinitializer
+@uv_normals = private constant [9 x float] [
+  float 0.0, float 0.0, float 1.0,
+  float 0.0, float 0.125, float 1.0,
+  float f0x0D800000, float 0.0, float -1.0
+]
+@uv_flat_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr @uv_normals, ptr @uv_flat, ptr @tri_i, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }
+
+; With constant UVs, v4 passes the full cross product to CoordinateSystem.
+; The 2^-100 component exercises geometry scaling. Cross.x must stay 1/4.
+define internal void @test_flat_uv_derivative() nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  call void @c_begin(ptr @n_uv_derivative)
+  call void @pbrt_tri_fill_si(ptr @uv_flat_mesh, i32 0, i32 0, %struct.Vec3f { float 0.0, float -1.0, float 0.0 }, float 1.0, float 0.5, float 0.25, float 0.25, ptr %si)
+  %du = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 15
+  %dv = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 16
+  %dnu = load %struct.Vec3f, ptr %du, align 4
+  %dnv = load %struct.Vec3f, ptr %dv, align 4
+  %ux = extractvalue %struct.Vec3f %dnu, 0
+  %uz = extractvalue %struct.Vec3f %dnu, 2
+  %vy = extractvalue %struct.Vec3f %dnv, 1
+  %ok_x = fcmp oeq float %ux, 0.9375
+  %ok_z = fcmp oeq float %uz, -0.25
+  %ok_y = fcmp oeq float %vy, 1.0
+  call void @c_check(i1 %ok_x)
+  call void @c_check(i1 %ok_z)
+  call void @c_check(i1 %ok_y)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_uv_order() nounwind {
 entry:
   %p = alloca %struct.Vec3f, align 8
@@ -7732,6 +7814,7 @@ axial:
 define dso_local void @test_core_all() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  call void @test_triangle_shading_tangents()
   call void @test_tri_zero_plane()
   call void @test_bvh()
   call void @test_instance_normal_sign()
@@ -7784,6 +7867,7 @@ entry:
   call void @test_ggx_cutoffs()
   call void @test_measured_knots()
   call void @test_measured_brdf()
+  call void @test_flat_uv_derivative()
   call void @test_uv_order()
   call void @test_triangle_medium_vertex()
   call void @test_light_origin()

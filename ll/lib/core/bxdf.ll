@@ -75,6 +75,7 @@ declare float @lml_safe_sqrtf(float)
 declare float @pbrt_spec_avg(<4 x float>)
 declare <4 x float> @pbrt_spec_safe_div(<4 x float>, <4 x float>)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
@@ -1126,8 +1127,11 @@ store_bump:
   %ff_ref = select i1 %has_n, %struct.Vec3f %n, %struct.Vec3f %ns
   %ns_new = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %ns_unit, %struct.Vec3f %ff_ref)
   store %struct.Vec3f %ns_new, ptr %f4, align 4
-  store %struct.Vec3f %dpdus, ptr %f5, align 4
-  store %struct.Vec3f %dpdvs, ptr %f6, align 4
+  %tangents = call { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f %dpdus, %struct.Vec3f %dpdvs)
+  %shdu = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 0
+  %shdv = extractvalue { %struct.Vec3f, %struct.Vec3f } %tangents, 1
+  store %struct.Vec3f %shdu, ptr %f5, align 4
+  store %struct.Vec3f %shdv, ptr %f6, align 4
   ret void
 done:
   ret void

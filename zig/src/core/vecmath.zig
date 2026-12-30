@@ -1380,6 +1380,20 @@ pub const SurfaceInteraction = struct {
         return boundaryMedium(si.n, w, si.medium_inside, si.medium_outside);
     }
 
+    // SetShadingGeometry keeps the f32 threshold in FP64. Even the
+    // largest finite double needs at most 38 divisions. The bound also
+    // terminates on infinite inputs when the squared length overflows.
+    pub inline fn setShadingTangents(si: *SurfaceInteraction, du: Vec3, dv: Vec3) void {
+        const limit: Float = @as(f32, 1e16);
+        si.shading.dpdu = du;
+        si.shading.dpdv = dv;
+        var i: u32 = 0;
+        while (i < 38 and (si.shading.dpdu.lenSq() > limit or si.shading.dpdv.lenSq() > limit)) : (i += 1) {
+            si.shading.dpdu = si.shading.dpdu.div(1e8);
+            si.shading.dpdv = si.shading.dpdv.div(1e8);
+        }
+    }
+
     pub inline fn shadingFrame(si: *const SurfaceInteraction) Frame {
         var ns = si.shading.n;
         var ns_l2 = ns.lenSq();

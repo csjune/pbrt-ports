@@ -2388,8 +2388,7 @@ void pbrt_bump_map(const PbrtTextureStore *store, i32 bump_tex_id, SurfaceIntera
         new_n = v3_div(new_n, cf_sqrt(n_len2));
         if (v3_dot_normal(new_n, si->n) < PBRT_F(0.0)) new_n = v3_neg(new_n);
         si->shading.n = new_n;
-        si->shading.dpdu = dpdu;
-        si->shading.dpdv = dpdv;
+        si_set_shading_tangents(si, dpdu, dpdv);
     }
 }
 
@@ -2412,6 +2411,5 @@ void pbrt_normal_map(const PbrtMIPMap *normal_map, SurfaceInteraction *si) {
     Vec3f n = v3_norm(v3_cross(du, dv));
     if (v3_len_sq(n) == PBRT_F(0.0)) return;
     si->shading.n = v3_dot_normal(n, si->n) < PBRT_F(0.0) ? v3_neg(n) : n;
-    si->shading.dpdu = du;
-    si->shading.dpdv = dv;
+    si_set_shading_tangents(si, du, dv);
 }

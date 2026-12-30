@@ -3026,8 +3026,7 @@ pub fn bumpMap(store: *const TextureStore, bump_tex_id: i32, si: *SurfaceInterac
         new_n = new_n.div(m.cfSqrt(n_len2));
         if (Vec3.dotNormal(new_n, si.n) < 0.0) new_n = new_n.neg();
         si.shading.n = new_n;
-        si.shading.dpdu = dpdu;
-        si.shading.dpdv = dpdv;
+        si.setShadingTangents(dpdu, dpdv);
     }
 }
 
@@ -3047,8 +3046,7 @@ pub fn normalMap(normal_map: *const MIPMap, si: *SurfaceInteraction) void {
     const n = Vec3.cross(du, dv).norm();
     if (n.lenSq() == 0.0) return;
     si.shading.n = if (Vec3.dotNormal(n, si.n) < 0.0) n.neg() else n;
-    si.shading.dpdu = du;
-    si.shading.dpdv = dv;
+    si.setShadingTangents(du, dv);
 }
 
 // ============================================================================

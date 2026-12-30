@@ -50,6 +50,42 @@ fn c_end() {
     ffi.lml_test_record(n, ok_value)
 }
 
+fn check_triangle_tangents(width: f32, z: f32, expected: f32) {
+    let positions: usize = mem.stack(36, 16)
+    let normals: usize = mem.stack(36, 16)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let b: rec.Vec3f = rec.Vec3f { x: width, y: 0.0 as f32, z: z }
+    codec.write_vec3f(positions, rec.zero_vec3f())
+    codec.write_vec3f(positions + 12, b)
+    codec.write_vec3f(positions + 24, rec.Vec3f { x: 0.0 as f32, y: 1.0 as f32, z: 0.0 as f32 })
+    let normal: rec.Vec3f = rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: 1.0 as f32 }
+    codec.write_vec3f(normals, normal)
+    codec.write_vec3f(normals + 12, normal)
+    codec.write_vec3f(normals + 24, normal)
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: positions, normals: normals, uv: 0, indices: fixtures.triangle_light_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
+    let rd: rec.Vec3f = rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: -1.0 as f32 }
+    shapes.tri_fill_si(mesh, 0, 0, rd, 1.0 as f32, 0.5 as f32, 0.25 as f32, 0.25 as f32, si)
+    chk_vec3_eq(codec.read_vec3f(si + layout.SURFACE_INTERACTION_DPDU), b)
+    let ss: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+    let ts: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDV)
+    c_check(ss.x == expected && ts.y == expected)
+}
+
+// v4 Triangle::InteractionFromIntersection, including squared lengths
+// that overflow or underflow and the 1e16f boundary in double precision.
+fn test_triangle_shading_tangents() {
+    c_begin(mem.literal("core/triangle_shading_tangents"))
+    let tiny: f32 = mem.f32_from_bits(0x0d800000)
+    let boundary: f32 = 100000000.0 as f32 + 1.0 as f32
+    check_triangle_tangents(7.0 as f32, tiny, 7.0 as f32)
+    check_triangle_tangents(tiny, 0.0 as f32, 1.0 as f32)
+    check_triangle_tangents(boundary, 0.0 as f32, boundary)
+    check_triangle_tangents(100002128.0 as f32, 0.0 as f32, mem.f32_from_bits(0x3f8000b3))
+    check_triangle_tangents(mem.f32_from_bits(0x71800000), 0.0 as f32, mem.f32_from_bits(0x499abe15))
+    c_end()
+}
+
 // Test 1: Watertight triangle + y=0 zero-plane grazing shadow ray non-self-intersection
 fn test_tri_zero_plane() {
     let P: usize = mem.stack(48, 16)
@@ -3364,6 +3400,26 @@ fn uv_reference(a: f32, b: f32, c: f32) -> f32 {
     return (p + q) + r
 }
 
+// With constant UVs, v4 passes the full cross product to CoordinateSystem.
+// The 2^-100 component exercises geometry scaling. Cross.x must stay 1/4.
+fn test_flat_uv_derivative() {
+    c_begin(mem.literal("core/flat_uv_derivative"))
+    let mesh = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let uv = mem.stack(24, 16)
+    let n = mem.stack(36, 16)
+    mem.fill(uv, 0, 24)
+    codec.write_vec3f(n, linalg_shims.vec3_make(0.0, 0.0, 1.0))
+    codec.write_vec3f(n + layout.VEC3F_SIZE, linalg_shims.vec3_make(0.0, 0.125, 1.0))
+    codec.write_vec3f(n + 2 as usize * layout.VEC3F_SIZE, linalg_shims.vec3_make(mem.f32_from_bits(0x0d800000), 0.0, -1.0))
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.tri_p(), normals: n, uv, indices: fixtures.tri_i(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
+    shapes.tri_fill_si(mesh, 0, 0, linalg_shims.vec3_make(0.0, -1.0, 0.0), 1.0, 0.5, 0.25, 0.25, si)
+    let du = codec.read_vec3f(si + layout.SURFACE_INTERACTION_DNDU)
+    let dv = codec.read_vec3f(si + layout.SURFACE_INTERACTION_DNDV)
+    c_check(du.x == 0.9375 && du.z == -0.25 && dv.y == 1.0)
+    c_end()
+}
+
 fn test_uv_order() {
     let p: usize = mem.stack(layout.VEC3F_SIZE, 8)
     let n: usize = mem.stack(layout.VEC3F_SIZE, 8)
@@ -4816,6 +4872,7 @@ fn test_mbvh8_slab_cancellation() {
 
 pub fn test_core_all() {
     rgb2spec_init.colorspace_init_builtins()
+    test_triangle_shading_tangents()
     test_tri_zero_plane()
     test_bvh()
     test_instance_normal_sign()
@@ -4869,6 +4926,7 @@ pub fn test_core_all() {
     test_ggx_cutoffs()
     test_measured_knots()
     test_measured_brdf()
+    test_flat_uv_derivative()
     test_uv_order()
     test_triangle_medium_vertex()
     test_light_origin()

@@ -109,6 +109,48 @@ define dso_local float @pbrt_vec3_len_sq(%struct.Vec3f %a) nounwind memory(none)
   ret float %r
 }
 
+; SurfaceInteraction::SetShadingGeometry scales the two tangents together.
+; A squared length can overflow even when every component is finite. The
+; largest finite double takes at most 38 divisions, so an infinite input
+; cannot cause an endless loop.
+define dso_local { %struct.Vec3f, %struct.Vec3f } @pbrt_shading_tangents(%struct.Vec3f %u, %struct.Vec3f %v) nounwind memory(none) {
+entry:
+  br label %check
+check:
+  %du = phi %struct.Vec3f [ %u, %entry ], [ %su, %divide ]
+  %dv = phi %struct.Vec3f [ %v, %entry ], [ %sv, %divide ]
+  %i = phi i32 [ 0, %entry ], [ %next, %divide ]
+  %lu = call float @pbrt_vec3_len_sq(%struct.Vec3f %du)
+  %lv = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv)
+  %large_u = fcmp ogt float %lu, f0x5A0E1BCA ; 1e16f
+  %large_v = fcmp ogt float %lv, f0x5A0E1BCA
+  %large = or i1 %large_u, %large_v
+  %remaining = icmp ult i32 %i, 38
+  %repeat = and i1 %large, %remaining
+  br i1 %repeat, label %divide, label %done
+divide:
+  %ux = extractvalue %struct.Vec3f %du, 0
+  %uy = extractvalue %struct.Vec3f %du, 1
+  %uz = extractvalue %struct.Vec3f %du, 2
+  %vx = extractvalue %struct.Vec3f %dv, 0
+  %vy = extractvalue %struct.Vec3f %dv, 1
+  %vz = extractvalue %struct.Vec3f %dv, 2
+  %sx = fdiv float %ux, 100000000.0
+  %sy = fdiv float %uy, 100000000.0
+  %sz = fdiv float %uz, 100000000.0
+  %tx = fdiv float %vx, 100000000.0
+  %ty = fdiv float %vy, 100000000.0
+  %tz = fdiv float %vz, 100000000.0
+  %su = call %struct.Vec3f @pbrt_vec3_make(float %sx, float %sy, float %sz)
+  %sv = call %struct.Vec3f @pbrt_vec3_make(float %tx, float %ty, float %tz)
+  %next = add nuw nsw i32 %i, 1
+  br label %check
+done:
+  %pair = insertvalue { %struct.Vec3f, %struct.Vec3f } poison, %struct.Vec3f %du, 0
+  %result = insertvalue { %struct.Vec3f, %struct.Vec3f } %pair, %struct.Vec3f %dv, 1
+  ret { %struct.Vec3f, %struct.Vec3f } %result
+}
+
 define dso_local float @pbrt_vec3_len(%struct.Vec3f %a) nounwind memory(none) alwaysinline {
   %sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %a)
   %r = call float @llvm.sqrt.f32(float %sq)

@@ -86,6 +86,23 @@ pub fn vec3_len_sq(a: rec.Vec3f) -> f64 {
     return r
 }
 
+// SetShadingGeometry scales both tangents together. The largest finite
+// double needs at most 38 divisions. This also bounds infinite inputs
+// without rejecting finite tangents whose squared lengths overflow.
+pub fn shading_tangents(u: rec.Vec3f, v: rec.Vec3f) -> rec.Vec3fVec3fResult {
+    let limit: f64 = 1e16 as f32 as f64
+    let divisor: f64 = 1e8 as f64
+    var du: rec.Vec3f = u
+    var dv: rec.Vec3f = v
+    var i: i32 = 0
+    while i < 38 && (vec3_len_sq(du) > limit || vec3_len_sq(dv) > limit) {
+        du = vec3_make(du.x / divisor, du.y / divisor, du.z / divisor)
+        dv = vec3_make(dv.x / divisor, dv.y / divisor, dv.z / divisor)
+        i = i + 1
+    }
+    return rec.Vec3fVec3fResult { a: du, b: dv }
+}
+
 pub fn vec3_len(a: rec.Vec3f) -> f64 {
     let sq: f64 = vec3_len_sq(a)
     let r: f64 = ffi.sqrt_f64(sq)

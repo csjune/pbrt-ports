@@ -465,10 +465,15 @@ class DiffuseAreaLight : public LightBase {
     std::string ToString() const;
 
     PBRT_CPU_GPU
+    bool IsBackfacing(Normal3f n, Vector3f w) const {
+        return !twoSided && Dot(n, w) < 0;
+    }
+
+    PBRT_CPU_GPU
     SampledSpectrum L(Point3f p, Normal3f n, Point2f uv, Vector3f w,
                       const SampledWavelengths &lambda) const {
         // Check for zero emitted radiance from point on area light
-        if (!twoSided && Dot(n, w) < 0)
+        if (IsBackfacing(n, w))
             return SampledSpectrum(0.f);
         if (AlphaMasked(Interaction(p, uv)))
             return SampledSpectrum(0.f);
@@ -511,7 +516,7 @@ class DiffuseAreaLight : public LightBase {
     PBRT_CPU_GPU
     SampledSpectrum LNoAlpha(Point3f p, Normal3f n, Point2f uv, Vector3f w,
                              const SampledWavelengths &lambda) const {
-        if (!twoSided && Dot(n, w) < 0)
+        if (IsBackfacing(n, w))
             return SampledSpectrum(0.f);
         if (image) {
             uv[1] = 1 - uv[1];

@@ -222,6 +222,29 @@ static void check_portal_mis(PbrtLight *lights, i32 count, Vec3f wi, bool two, b
     pbrt_light_sampler_destroy(&sampler);
 }
 
+static void test_direct_area_support(void) {
+    PbrtLight light;
+    PbrtLightShape disk = pbrt_lshape_disk(xf_identity(), 0, 1, 0, 360, false);
+    pbrt_light_init_diffuse_area(&light, xf_identity(), disk, pbrt_spec_param_const(1),
+                                 nullptr, false, nullptr, 1, false, -1, false, -1);
+    // The surface interval straddles the disk. SampleLi sees its front.
+    Vec3f n = vec3(0, 0, 1), p = vec3(0, 0, -0x1p-10f);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(p, vec3(0, 0, 0x1p-9f), n, n, 0);
+    pbrt_light_ctx_offset(&ctx, n);
+    SampledWavelengths swl = pbrt_swl_sample_visible(.5f);
+    PbrtLightLiSample ls = pbrt_light_sample_li(&light, ctx, vec2(.25f, .5f), &swl,
+                                                false, nullptr, nullptr);
+    EXPECT_TRUE(ctx.p.z > 0 && ls.valid && ls.pdf > 0 && ls.L[0] > 0);
+    EXPECT_TRUE(pbrt_bdpt_area_backface(&light, p, &ls));
+    EXPECT_TRUE(!pbrt_bdpt_area_backface(&light, ctx.p, &ls));
+    EXPECT_TRUE(!pbrt_bdpt_area_backface(&light, vec3(0, 0, 0), &ls));
+    light.two_sided = true;
+    EXPECT_TRUE(!pbrt_bdpt_area_backface(&light, p, &ls));
+    pbrt_light_destroy(&light);
+    PbrtLight point = {.kind = PBRT_LIGHT_POINT};
+    EXPECT_TRUE(!pbrt_bdpt_area_backface(&point, p, &ls));
+}
+
 static void test_portal_mis(void) {
     f32 texel[] = {1, 1, 1};
     CImage image = {.width = 1, .height = 1, .n_channels = 3,
@@ -783,6 +806,7 @@ static void test_media_interface_infinite_dispersive(void) {
 int c_main(int argc, char **argv) {
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
     TEST_RUN(portal_mis);
+    TEST_RUN(direct_area_support);
     TEST_RUN(portal_first_scatter);
     TEST_RUN(mlt_bootstrap_sum);
     TEST_RUN(mlt_raster_and_budget);

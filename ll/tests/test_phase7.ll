@@ -161,6 +161,7 @@ declare i32 @pbrt_mat_is_delta(ptr, i32)
 declare float @pbrt_bdpt_camera_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr)
 declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
+declare i1 @pbrt_bdpt_direct_sample_valid(ptr, ptr, %struct.LightLiSample, %struct.Vec3f)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
 declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
@@ -1259,6 +1260,36 @@ entry:
   %vstill = fcmp oeq float %vcamz, 0.0
   %vvalid = and i1 %vshift, %vstill
   call void @p7_chk(i1 %vvalid)
+  ; The offset above lies above z=1/16 but the connection ends at z=0.
+  ; A valid sample toward -Z therefore sees the emitter's back face.
+  store i32 2, ptr %vertex, align 4
+  %side_flags = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 9
+  store i32 3, ptr %lf0, align 4
+  store i32 0, ptr %side_flags, align 4
+  %fwd_n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %rev_n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %li0 = insertvalue %struct.LightLiSample zeroinitializer, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, 0
+  %li1 = insertvalue %struct.LightLiSample %li0, %struct.Vec3f %rev_n, 1
+  %li2 = insertvalue %struct.LightLiSample %li1, float 0.5, 2
+  %li3 = insertvalue %struct.LightLiSample %li2, %struct.Vec3f { float 0.0, float 0.0, float 0.0625 }, 3
+  %li = insertvalue %struct.LightLiSample %li3, i32 1, 5
+  %wrong_side = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li, %struct.Vec3f %fwd_n)
+  %reject_back = xor i1 %wrong_side, true
+  call void @p7_chk(i1 %reject_back)
+  %front_side = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li, %struct.Vec3f %rev_n)
+  call void @p7_chk(i1 %front_side)
+  %grazing_side = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li, %struct.Vec3f %up)
+  call void @p7_chk(i1 %grazing_side)
+  store i32 1, ptr %side_flags, align 4
+  %two_sides = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li, %struct.Vec3f %fwd_n)
+  call void @p7_chk(i1 %two_sides)
+  store i32 0, ptr %side_flags, align 4
+  store i32 0, ptr %lf0, align 4
+  %point_ok = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li, %struct.Vec3f %fwd_n)
+  call void @p7_chk(i1 %point_ok)
+  %invalid = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt, ptr %vertex, %struct.LightLiSample %li3, %struct.Vec3f %fwd_n)
+  %reject_invalid = xor i1 %invalid, true
+  call void @p7_chk(i1 %reject_invalid)
   ; mat[1] = Conductor(ru=0.0005, remap=0) -> delta=1
   %m1 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 1
   %m1_k = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 0

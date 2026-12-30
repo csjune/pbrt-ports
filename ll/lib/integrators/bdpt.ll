@@ -2060,6 +2060,43 @@ ret_f:
   ret i1 false
 }
 
+; SampleLi may see an offset origin. Check emission toward the actual
+; camera-path vertex before tracing a shadow segment or computing MIS.
+define dso_local i1 @pbrt_bdpt_direct_sample_valid(ptr %light, ptr %pt, %struct.LightLiSample %sample, %struct.Vec3f %n) nounwind memory(read) alwaysinline {
+entry:
+  %valid = extractvalue %struct.LightLiSample %sample, 5
+  %pdf = extractvalue %struct.LightLiSample %sample, 2
+  %L = extractvalue %struct.LightLiSample %sample, 0
+  %ok = icmp ne i32 %valid, 0
+  %positive = fcmp ogt float %pdf, 0.0
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %L)
+  %nonzero = icmp eq i32 %black, 0
+  %sampled = and i1 %ok, %positive
+  %usable = and i1 %sampled, %nonzero
+  br i1 %usable, label %kind, label %done
+kind:
+  %k = load i32, ptr %light, align 4
+  %area = icmp eq i32 %k, 3
+  br i1 %area, label %sides, label %done
+sides:
+  %fp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %flags = load i32, ptr %fp, align 4
+  %two = and i32 %flags, 1
+  %one_sided = icmp eq i32 %two, 0
+  br i1 %one_sided, label %check, label %done
+check:
+  %pp = getelementptr %struct.BDPTVertex, ptr %pt, i64 0, i32 7
+  %receiver = load %struct.Vec3f, ptr %pp, align 4
+  %emitter = extractvalue %struct.LightLiSample %sample, 3
+  %w = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %receiver, %struct.Vec3f %emitter)
+  %dot = call float @pbrt_dot_normal(%struct.Vec3f %w, %struct.Vec3f %n)
+  %back = fcmp olt float %dot, 0.0
+  %accept = xor i1 %back, true
+  ret i1 %accept
+done:
+  ret i1 %usable
+}
+
 ; CPU ConnectBDPT, s=1. Only SampleLi sees the offset. Vertex fields 5..8
 ; are the SurfaceInteraction prefix (p, error, wo, ng) read by the shared
 ; direct-light helper. The walk already resolved Mix and bump mapping.
@@ -4303,19 +4340,13 @@ s1_samp_go:
   %ls1_wi = extractvalue %struct.LightLiSample %ls1, 1
   %ls1_pdf = extractvalue %struct.LightLiSample %ls1, 2
   %ls1_pl = extractvalue %struct.LightLiSample %ls1, 3
-  %ls1_v = extractvalue %struct.LightLiSample %ls1, 5
-  %v1_ok = icmp ne i32 %ls1_v, 0
-  %p1_ok = fcmp ogt float %ls1_pdf, 0.0
-  %lblk1 = call i32 @pbrt_spec_is_black(<4 x float> %ls1_L)
-  %nlblk1 = icmp eq i32 %lblk1, 0
-  %s1_g0 = and i1 %v1_ok, %p1_ok
-  %s1_g = and i1 %s1_g0, %nlblk1
+  %nl1 = load %struct.Vec3f, ptr %nl_a, align 4
+  %s1_g = call i1 @pbrt_bdpt_direct_sample_valid(ptr %lt1, ptr %pt_1, %struct.LightLiSample %ls1, %struct.Vec3f %nl1)
   br i1 %s1_g, label %s1_eval, label %ret_zero
 s1_eval:
   %sz_vp_s1 = getelementptr %struct.BDPTVertex, ptr null, i64 1
   %sz_v_s1 = ptrtoint ptr %sz_vp_s1 to i64
   call void @llvm.memset.p0.i64(ptr align 16 %sampled, i8 0, i64 %sz_v_s1, i1 false)
-  %nl1 = load %struct.Vec3f, ptr %nl_a, align 4
   %kind1 = load i32, ptr %lt1, align 4
   %area1 = icmp eq i32 %kind1, 3
   %hn1 = zext i1 %area1 to i32

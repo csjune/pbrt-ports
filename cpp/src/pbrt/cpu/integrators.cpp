@@ -3186,6 +3186,14 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                 LightSampleContext ctx = BDPTLightContext(pt, pt.GetInteraction().wo);
                 pstd::optional<LightLiSample> lightWeight =
                     light.SampleLi(ctx, sampler.Get2D(), lambda);
+                // The shadow-ray offset can cross the emitter's tangent plane.
+                // Test emission along the actual edge used by pt.f() and MIS.
+                if (lightWeight && light.Is<DiffuseAreaLight>()) {
+                    const Interaction &source = lightWeight->pLight;
+                    if (light.Cast<DiffuseAreaLight>()->IsBackfacing(
+                            source.n, pt.p() - source.p()))
+                        lightWeight.reset();
+                }
                 if (lightWeight && lightWeight->L && lightWeight->pdf > 0) {
                     EndpointInteraction ei(light, lightWeight->pLight);
                     sampled = Vertex::CreateLight(

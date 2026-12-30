@@ -633,6 +633,30 @@ fn test_p7_unit() {
     mem.store_i32(vertex, 0)
     let vcam: rec.Vec3f = bdpt.bdpt_light_origin(scene_2, vertex, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
     p7_chk(vshift && (vcam.z == 0.0 as f32))
+    // The offset above lies above z=1/16 but the connection ends at z=0.
+    // A valid sample toward -Z therefore sees the emitter's back face.
+    mem.store_i32(vertex, 2)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 3)
+    mem.store_i32(lt + layout.PBRT_LIGHT_FLAGS, 0)
+    let fwd_n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let rev_n = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+    let li = rec.LightLiSample {
+        radiance: rec.F32x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        wi: rev_n,
+        pdf: 0.5,
+        point: rec.Vec3f { x: 0.0, y: 0.0, z: 0.0625 },
+        is_delta: 0,
+        valid: 1,
+    }
+    p7_chk(!bdpt.direct_sample_valid(lt, vertex, li, fwd_n))
+    p7_chk(bdpt.direct_sample_valid(lt, vertex, li, rev_n))
+    p7_chk(bdpt.direct_sample_valid(lt, vertex, li, up))
+    mem.store_i32(lt + layout.PBRT_LIGHT_FLAGS, 1)
+    p7_chk(bdpt.direct_sample_valid(lt, vertex, li, fwd_n))
+    mem.store_i32(lt + layout.PBRT_LIGHT_FLAGS, 0)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 0)
+    p7_chk(bdpt.direct_sample_valid(lt, vertex, li, fwd_n))
+    p7_chk(!bdpt.direct_sample_valid(lt, vertex, rec.zero_light_li_sample(), fwd_n))
     let m1: usize = mats + layout.PBRT_MATERIAL_SIZE
     mem.store_i32(m1 + layout.PBRT_MATERIAL_KIND, 1)
     mem.store_f32(m1 + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.0005 as f32)

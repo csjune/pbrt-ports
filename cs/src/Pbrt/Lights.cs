@@ -964,6 +964,8 @@ public sealed class DiffuseAreaLight : LightBase
             : LightType.Area;
 
     // DiffuseAreaLight Method Definitions
+    internal bool IsTwoSided => twoSided;
+
     public DiffuseAreaLight(Transform renderFromLight, in MediumInterface mediumInterface, Spectrum? Le,
                             Float scale, Shape shape, FloatTexture? alpha, Image im,
                             RGBColorSpace? imageColorSpace, bool twoSided)

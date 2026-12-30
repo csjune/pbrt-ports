@@ -973,6 +973,12 @@ fn bdptG(
     return tr * spec.specSplat(g);
 }
 
+// SampleLi sees an offset receiver. Check emission toward the actual endpoint.
+fn areaBackface(light: *const lights.Light, receiver: Vec3, ls: *const lights.LightLiSample) bool {
+    return light.* == .diffuse_area and !light.diffuse_area.two_sided and
+        Vec3.dotNormal(receiver.sub(ls.p_light), ls.n_light) < 0;
+}
+
 fn bdptLightContext(v: *const BdptVertex, wo_camera: Vec3) lights.LightSampleContext {
     if (!vertexIsOnSurface(v)) return lights.LightSampleContext.point(v.p, v.time);
     var ctx = lights.LightSampleContext.surface(v.p, v.p_err, v.ng, v.ns, v.time);
@@ -1252,6 +1258,7 @@ fn connectBdpt(
                         @ptrCast(@constCast(&scene.textures)),
                     );
                     if (ls.valid and specValidNonzero(ls.L) and ls.pdf > 0.0) {
+                        if (areaBackface(light, pt.p, &ls)) return spec.specZero();
                         direct = .{ .ctx = lctx, .wi = ls.wi, .pdf = ls.pdf };
                         sampled = vertexCreateLightLi(
                             light,
@@ -2646,6 +2653,29 @@ fn checkPortalMis(sources: []lights.Light, wi: Vec3, two: bool, transmit: bool) 
             try std.testing.expect(actual == baseline and baseline > 0 and baseline < 1);
         }
     }
+}
+
+test "bdpt direct area connection uses the original receiver" {
+    const alloc = std.testing.allocator;
+    const id = lights.Transform.identity();
+    const disk = lights.LightShape.disk(id, 0, 1, 0, 360, false);
+    var light = try lights.Light.initDiffuseArea(alloc, id, disk, lights.SpecParam.constant(1), null, false, null, 1, false, -1, false, -1);
+    defer light.deinit(alloc);
+    // The surface interval straddles the disk. SampleLi sees its front.
+    const n = Vec3.init(0, 0, 1);
+    const p = Vec3.init(0, 0, -0x1p-10);
+    var ctx = lights.LightSampleContext.surface(p, Vec3.init(0, 0, 0x1p-9), n, n, 0);
+    ctx.offset(n);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const ls = light.sampleLi(ctx, Vec2.init(0.25, 0.5), &swl, false, null, null);
+    try std.testing.expect(ctx.p.z > 0 and ls.valid and ls.pdf > 0 and ls.L[0] > 0);
+    try std.testing.expect(areaBackface(&light, p, &ls));
+    try std.testing.expect(!areaBackface(&light, ctx.p, &ls));
+    try std.testing.expect(!areaBackface(&light, Vec3.zero(), &ls));
+    light.diffuse_area.two_sided = true;
+    try std.testing.expect(!areaBackface(&light, p, &ls));
+    const point = lights.Light.initPoint(id, lights.SpecParam.constant(1), 1, -1);
+    try std.testing.expect(!areaBackface(&point, p, &ls));
 }
 
 test "bdpt portal MIS uses the direct window only for s=1" {

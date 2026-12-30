@@ -1069,6 +1069,20 @@ fn vertex_is_delta_light(sc: usize, v: usize) -> bool {
     return dl != 0
 }
 
+// SampleLi may see an offset origin. Check emission toward the actual
+// camera-path vertex before tracing a shadow segment or computing MIS.
+pub fn direct_sample_valid(light: usize, pt: usize, sample: rec.LightLiSample, n: rec.Vec3f) -> bool {
+    if sample.valid == 0 || !(sample.pdf > 0.0) || spectrum.spec_is_black(sample.radiance) != 0 {
+        return false
+    }
+    if mem.load_i32(light) == 3 && (mem.load_i32(light + layout.PBRT_LIGHT_FLAGS) & 1) == 0 {
+        let receiver = codec.read_vec3f(pt + layout.BDPT_VERTEX_POSITION)
+        let w = linalg_shims.vec3_sub(receiver, sample.point)
+        return !(linalg_shims.dot_normal(w, n) < 0.0)
+    }
+    return true
+}
+
 // CPU ConnectBDPT, s=1. Only SampleLi sees the offset. Vertex fields 5..8
 // are the SurfaceInteraction prefix (p, error, wo, ng) read by the shared
 // direct-light helper. The walk already resolved Mix and bump mapping.
@@ -2587,15 +2601,11 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 let ls1_wi: rec.Vec3f = ls1.wi
                 let ls1_pdf: f64 = ls1.pdf
                 let ls1_pl: rec.Vec3f = ls1.point
-                let v1_ok: bool = ls1.valid != 0
-                let p1_ok: bool = ls1_pdf > 0.0
-                let lblk1: i32 = spectrum.spec_is_black(ls1_L)
-                let nlblk1: bool = lblk1 == 0
-                if !((v1_ok && p1_ok) && nlblk1) {
+                let nl1 = codec.read_vec3f(nl_a)
+                if !direct_sample_valid(lt1, pt_1, ls1, nl1) {
                     return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                 }
                 mem.fill(sampled, 0, layout.BDPT_VERTEX_SIZE as i64 as usize)
-                let nl1: rec.Vec3f = codec.read_vec3f(nl_a)
                 let kind1: i32 = mem.load_i32(lt1)
                 let is_inf1: i32 = light_is_infinite(lt1)
                 let perr1: rec.Vec3f = codec.read_vec3f(err_a)

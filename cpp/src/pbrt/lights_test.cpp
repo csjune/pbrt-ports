@@ -60,6 +60,28 @@ TEST(DiffuseAreaLight, EmissionDensityMatchesSupportedHemisphere) {
     }
 }
 
+TEST(DiffuseAreaLight, OffsetCannotExposeBackOfEmitter) {
+    Transform identity;
+    TriangleMesh mesh(identity, false, {0, 1, 2},
+                      {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}}, {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(tris.size(), 1u);
+    ConstantSpectrum one(1);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    Point3f receiver(3, 1, -1.f / 1024), offset(3, 1, 1.f / 1024);
+    for (bool twoSided : {false, true}) {
+        DiffuseAreaLight light(identity, {}, &one, 1, tris[0], nullptr, {}, nullptr,
+                               twoSided);
+        auto ls = light.SampleLi(LightSampleContext(offset, {}, {}), {.25f, .5f},
+                                 lambda, false);
+        ASSERT_TRUE(ls && ls->L && ls->pdf > 0);
+        const Interaction &p = ls->pLight;
+        EXPECT_FALSE(light.IsBackfacing(p.n, -ls->wi));
+        EXPECT_EQ(light.IsBackfacing(p.n, receiver - p.p()), !twoSided);
+        EXPECT_FALSE(light.IsBackfacing(p.n, Vector3f(1, 0, 0)));
+    }
+}
+
 TEST(PortalLight, SampledEdgesKeepTheirSupport) {
     Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
     for (int c = 0; c < 3; ++c)

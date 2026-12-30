@@ -49,6 +49,13 @@ i32 pbrt_bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler *
                                 i32 max_depth, Float time,
                                 PbrtBDPTVertex *path, bool regularize, i64 *ray_count);
 
+/* SampleLi sees an offset receiver. Check emission toward the actual endpoint. */
+PBRT_INLINE bool pbrt_bdpt_area_backface(const PbrtLight *light, Vec3f receiver,
+                                         const PbrtLightLiSample *ls) {
+    return light->kind == PBRT_LIGHT_DIFFUSE_AREA && !light->two_sided &&
+           v3_dot_normal(v3_sub(receiver, ls->p_light), ls->n_light) < 0;
+}
+
 /* Preserve the direction and PDF returned by SampleLi for s == 1. */
 typedef struct PbrtBDPTDirectSample {
     PbrtLightSampleCtx ctx;

@@ -990,7 +990,10 @@ public static class Bdpt
 
                     LightSampleContext ctx = BDPTLightContext(pt, pt.GetInteraction().wo);
                     if (light.TrySampleLi(in ctx, sampler.Get2D(), in lambda, false, out LightLiSample lw) &&
-                        lw.L.IsNonZero() && lw.pdf > 0)
+                        lw.L.IsNonZero() && lw.pdf > 0 &&
+                        // The offset sampling context may lie on the other side of the emitter.
+                        !(light is DiffuseAreaLight { IsTwoSided: false } &&
+                          Dot(lw.pLight.n, pt.p() - lw.pLight.p()) < 0))
                     {
                         EndpointInteraction ei = new(light, lw.pLight);
                         sampled = Vertex.CreateLight(ei, lw.L / (lw.pdf * p_l), 0);

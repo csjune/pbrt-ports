@@ -843,6 +843,57 @@ public class IntegratorsTests
     }
 
     [Fact]
+    public void BdptDirectConnectionUsesActualEmitterSideBeforeTracking()
+    {
+        Camera camera = MediumTestCamera();
+        Transform id = new();
+        Disk disk = new(id, id, false, 0, 1, 0, 360);
+        ConstantSpectrum white = new(1), zero = new(0);
+        HomogeneousMedium clear = new(zero, zero, 1, zero, 0, 0);
+        DiffuseAreaLight single = new(id, default, white, 1, disk, null, new Image(), null, false);
+        DiffuseAreaLight both = new(id, default, white, 1, disk, null, new Image(), null, true);
+        const Float dz = 1f / 1024;
+
+        void Check(Light light, Float z, bool connects)
+        {
+            // Offsetting the tilted receiver puts the sampling point above the disk
+            // even when the true endpoint lies on or below its plane.
+            Point3fi p = new(new Point3f(-1, 0, z), new Vector3f(0, 0, 4 * dz));
+            SurfaceInteraction si = new(p, default, new Vector3f(1, 0, 1), new Vector3f(0, 1, 0),
+                                        new Vector3f(-1, 0, 1), default, default, 0, false) { medium = clear };
+            Assert.True(si.OffsetRayOrigin(si.wo).z > 0);
+            SampledSpectrum one = new(1);
+            BSDF bsdf = new(si.n, si.dpdu, new DiffuseBxDF(one));
+            Interaction lens = new(si.p() + si.wo, 0, (Medium?)null);
+            Vertex eye = Vertex.CreateCamera(camera, lens, one);
+            Vertex receiver = Vertex.CreateSurface(si, bsdf, one, 1, eye);
+            DebugMLTSampler replay = DebugMLTSampler.Create(["0.5", "0.5", "0.5", "0.125", "0.25"], 1);
+            BDPTIntegrator bdpt = new(camera, replay, null, [light], 2, false, false);
+            SampledWavelengths lambda = SampledWavelengths.SampleVisible(.5f);
+            SampledSpectrum L = Bdpt.ConnectBDPT(bdpt, ref lambda, [default], [eye, receiver], 1, 2,
+                new UniformLightSampler([light]), camera, replay, out _, out Float weight);
+            if (connects)
+            {
+                Assert.True(L[0] > 0);
+                Assert.True(weight > 0);
+            }
+            else
+            {
+                Assert.Equal(default(SampledSpectrum), L);
+                Assert.Equal(0, weight);
+            }
+            // The clear medium uses two extra dimensions only if Tr is called.
+            Assert.Equal(connects ? 5 : 3, replay.GetNextIndex());
+        }
+
+        Check(single, -dz, false);
+        Check(single, 0, true);
+        Check(single, dz, true);
+        Check(both, -dz, true);
+        Check(new PointLight(id, default, white, 1), -dz, true);
+    }
+
+    [Fact]
     public void BdptConnectionSeedsOnlyOnceAndOnlyInMedia()
     {
         Camera camera = MediumTestCamera();

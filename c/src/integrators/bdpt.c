@@ -993,6 +993,8 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                                                             pbrt_tex_eval_alpha,
                                                             (void *)&scene->textures);
                 if (ls.valid && spec_valid_nonzero(ls.L) && ls.pdf > PBRT_F(0.0)) {
+                    if (pbrt_bdpt_area_backface(&scene->lights[lid], pt->p, &ls))
+                        return spec_zero();
                     direct = (PbrtBDPTDirectSample){ctx, ls.wi, ls.pdf};
                     sampled = vertex_create_light_li(&scene->lights[lid], lid, &ls, pt->time,
                                                      ls.L / spec_splat(ls.pdf * p_l));

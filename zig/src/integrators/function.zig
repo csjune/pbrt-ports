@@ -218,9 +218,9 @@ fn writePreview(alloc: std.mem.Allocator, function: Function, path: []const u8, 
             const i: usize = @intCast(y * width + x);
             const value: f32 = @floatCast(total / 256);
             if (png) {
-                const dither: f32 = @floatCast(sampling.blueNoise(0, vm.Point2i.init(x, y)) - 0.5);
-                const encoded: f32 = @floatCast(spec.encodeSrgb(value));
-                image.pixels_u8.?[i] = @intFromFloat(@min((255 * encoded + dither) + 0.5, 255));
+                const dither = @as(f32, @floatCast(sampling.blueNoise(0, vm.Point2i.init(x, y)))) - 0.5;
+                const q = 255 * spec.encodeSrgb(value) + dither;
+                image.pixels_u8.?[i] = if (value <= 0) 0 else if (value >= 1) 255 else @intFromFloat(std.math.clamp(@round(q), 0, 255));
             } else image.pixels_f32.?[i] = value;
         }
     }

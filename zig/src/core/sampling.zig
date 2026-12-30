@@ -1434,7 +1434,8 @@ pub fn blueNoise(texture_index: i32, p: Point2i) Float {
     const x: usize = @intCast(vm.modI32(p.x, bluenoise_res));
     const y: usize = @intCast(vm.modI32(p.y, bluenoise_res));
     const idx = (t * @as(usize, bluenoise_res) + x) * @as(usize, bluenoise_res) + y;
-    return @as(Float, @floatFromInt(luts.bluenoiseTextures()[idx])) / 65535.0;
+    // BlueNoise() returns a binary32 value even in v4 double builds.
+    return @as(f32, @floatFromInt(luts.bluenoiseTextures()[idx])) / 65535.0;
 }
 
 // ============================================================================
@@ -2185,6 +2186,11 @@ pub const Sampler = struct {
         };
     }
 };
+
+test "PMJ02BN blue noise is decoded in binary32 for both precisions" {
+    try std.testing.expect(blueNoise(0, Point2i.init(0, 0)) == 0x1.a5f1a6p-1);
+    try std.testing.expect(blueNoise(48, Point2i.init(128, 129)) == 0x1.886188p-2);
+}
 
 test "independent draws and stratified jitter resume at the requested dimension" {
     const pixel = Point2i{ .x = 13, .y = 9 };

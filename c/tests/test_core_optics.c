@@ -600,6 +600,9 @@ static void test_pcg_pixel_streams(void) {
 }
 
 static void test_samplers(void) {
+    /* v4 BlueNoise returns float in both precisions, even for FP64 PMJ02BN. */
+    EXPECT_TRUE(pbrt_blue_noise(0, pt2i(0, 0)) == 0x1.a5f1a6p-1f);
+    EXPECT_TRUE(pbrt_blue_noise(48, pt2i(128, 129)) == 0x1.886188p-2f);
     Point2i res = pt2i(1920, 1080);
 
     /* HaltonSampler: MaxHaltonResolution = 128 -> baseScales = (128, 243) */

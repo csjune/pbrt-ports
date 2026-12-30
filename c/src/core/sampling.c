@@ -1110,7 +1110,8 @@ Float pbrt_blue_noise(i32 texture_index, Point2i p) {
     i32 x = pbrt_mod(p.x, PBRT_BLUENOISE_RES);
     i32 y = pbrt_mod(p.y, PBRT_BLUENOISE_RES);
     usize idx = ((usize)t * PBRT_BLUENOISE_RES + (usize)x) * PBRT_BLUENOISE_RES + (usize)y;
-    return (Float)g_bluenoise_textures[idx] / PBRT_F(65535.0);
+    /* BlueNoise() returns a binary32 value even in v4 double builds. */
+    return (f32)g_bluenoise_textures[idx] / 65535.0f;
 }
 
 /* ============================================================================

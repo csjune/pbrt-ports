@@ -250,10 +250,10 @@ static bool write_preview(const PbrtFunction *fn, const char *path, i32 width, i
             usize i = (usize)y * (usize)width + (usize)x;
             f32 value = (f32)(sum / 256);
             if (png) {
-                f32 dither = (f32)(pbrt_blue_noise(0, pt2i(x, y)) - PBRT_F(0.5));
-                f32 encoded = (f32)pbrt_encode_srgb(value);
-                i32 q = (i32)((255 * encoded + dither) + 0.5f);
-                image.pixels_u8[i] = (u8)i32_clamp(q, 0, 255);
+                f32 dither = (f32)pbrt_blue_noise(0, pt2i(x, y)) - 0.5f;
+                Float q = 255 * pbrt_encode_srgb(value) + dither;
+                image.pixels_u8[i] = value <= 0 ? 0 : value >= 1 ? 255 :
+                    (u8)i32_clamp((i32)c_floor((f64)q + 0.5), 0, 255);
             } else image.pixels_f32[i] = value;
         }
     }

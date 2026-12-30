@@ -35,6 +35,7 @@ OPTIONAL = {
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
     'cpu_math.ll': {'pm_fma': {'0'}},
+    'texture_io.ll': {'pack16': {f'{prefix}{i}' for prefix in ('p', 'q') for i in range(4)}},
     'texture.ll': {'srgb_gain': {f'{prefix}{i}' for prefix in ('p', 'q') for i in range(5)}},
     'cpu_helpers.ll': {'pbrt_cpu_erfinv': {'radicand', 'denominator'} |
                        {f'{prefix}{i}' for prefix in ('m', 't') for i in range(8)}},

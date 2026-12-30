@@ -20,6 +20,7 @@
   "sources": [
     "image.ll",
     "texture.ll",
+    "texture_io.ll",
     "ewa.ll"
   ]
 }

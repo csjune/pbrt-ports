@@ -125,7 +125,7 @@
 ; Must match lib/scene/lexer.ll exactly
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 ; Deferred unique MIPMap entry: (0:path, 1:wrap, 2:fmode, 3:max_aniso, 4:mm, 5:used, 6:decode_ok, 7:is_linear)
-%struct.MipCacheEntry = type { ptr, i32, i32, float, ptr, i32, i32, i32 }
+%struct.MipCacheEntry = type { ptr, i32, i32, float, ptr, i32, i32, i32, float }
 ; lml-ext/ply: arrays for vertices, triangle indices, bilinear indices and
 ; optional face IDs (triangle IDs followed by quad IDs).
 %struct.LmlPlyTriQuadMesh = type { i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, ptr }
@@ -249,7 +249,9 @@ declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, flo
 declare i32 @pbrt_image_init(ptr, i32, i32, i32, i32, i32)
 declare void @pbrt_image_set_channel(ptr, i32, i32, i32, float)
 declare i32 @pbrt_image_read(ptr, ptr)
-declare i32 @pbrt_image_read_ex(ptr, ptr, i32)
+declare i32 @pbrt_texture_read(ptr, ptr, i32, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr) nounwind memory(read)
+declare i64 @pbrt_number_bits(ptr, i64, i1, i1)
 declare i32 @pbrt_image_read_rgb(ptr, ptr, i32)
 declare float @pbrt_image_get_channel(ptr noalias captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare i32 @pbrt_image_has_nonfinite(ptr readonly captures(none)) nounwind memory(read)
@@ -265,7 +267,7 @@ declare float @pbrt_spectrum_pairs_to_y(ptr readonly captures(none), i32) nounwi
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare i32 @lml_parse_f32(ptr, ptr, ptr)
 declare void @lml_img_free(ptr)
-declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
+declare i32 @pbrt_mipmap_init_ex(ptr, ptr, i32, i32, float, float, i1)
 declare i32 @pbrt_normalmap_take(ptr, ptr)
 declare i32 @pbrt_ply_read(ptr, ptr)
 declare i32 @lml_ply_triquad_read_file(ptr, ptr)
@@ -665,8 +667,6 @@ done:
 @k_float = private unnamed_addr constant [6 x i8] c"float\00", align 1
 @k_encoding = private unnamed_addr constant [9 x i8] c"encoding\00", align 1
 @k_linear = private unnamed_addr constant [7 x i8] c"linear\00", align 1
-@k_gamma1 = private unnamed_addr constant [8 x i8] c"gamma 1\00", align 1
-@k_gamma10 = private unnamed_addr constant [10 x i8] c"gamma 1.0\00", align 1
 @k_coordinatesystem = private unnamed_addr constant [17 x i8] c"coordinatesystem\00"
 @k_camera_cs = private unnamed_addr constant [7 x i8] c"camera\00", align 1
 @k_world_cs = private unnamed_addr constant [6 x i8] c"world\00", align 1
@@ -1076,7 +1076,42 @@ done:
 ; MIPMap Deduplication Cache (O(1) Open-Addressing FNV-1a Hash Index) & Helpers
 ; ============================================================================
 
-define internal i32 @mip_cache_hash(ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin) nounwind memory(read) alwaysinline {
+; The encoding spelling is "gamma <value>". Parse as binary64 once, then
+; narrow only in FP32, matching the other CPU renderers.
+define dso_local float @pbrt_texture_gamma(ptr captures(address_is_null) %text) nounwind {
+entry:
+  %exists = icmp ne ptr %text, null
+  br i1 %exists, label %length, label %none
+length:
+  %n = call i32 @lml_str_len(ptr %text)
+  %long = icmp sgt i32 %n, 6
+  br i1 %long, label %prefix, label %none
+prefix:
+  %p4 = getelementptr i8, ptr %text, i64 4
+  %first = load i32, ptr %text, align 1
+  %word = or i32 %first, 32
+  %rest = load i16, ptr %p4, align 1
+  %a = icmp eq i32 %word, 1835884903
+  %b = icmp eq i16 %rest, 8289
+  %tag = and i1 %a, %b
+  br i1 %tag, label %parse, label %none
+parse:
+  %data = getelementptr i8, ptr %text, i64 6
+  %count = sub i32 %n, 6
+  %len = zext i32 %count to i64
+  %bits = call i64 @pbrt_number_bits(ptr %data, i64 %len, i1 false, i1 true)
+  %value = bitcast i64 %bits to double
+  %gamma = fptrunc double %value to float
+  %positive = fcmp ogt float %gamma, 0.0
+  %finite = fcmp olt float %gamma, f0x7F800000
+  %valid = and i1 %positive, %finite
+  %result = select i1 %valid, float %gamma, float 0.0
+  ret float %result
+none:
+  ret float 0.0
+}
+
+define internal i32 @mip_cache_hash(ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin, float %gamma) nounwind memory(read) alwaysinline {
 entry:
   %h0 = call i32 @fnv1a_32(ptr %path)
   %az = fcmp oeq float %max_an, 0.0
@@ -1089,7 +1124,10 @@ entry:
   %x3 = xor i32 %h2, %ab
   %h3 = mul i32 %x3, 16777619
   %x4 = xor i32 %h3, %is_lin
-  %h4 = mul i32 %x4, 16777619
+  %hash = mul i32 %x4, 16777619
+  %gb = bitcast float %gamma to i32
+  %x5 = xor i32 %hash, %gb
+  %h4 = mul i32 %x5, 16777619
   %sh = lshr i32 %h4, 16
   %hf = xor i32 %h4, %sh
   ret i32 %hf
@@ -1115,7 +1153,7 @@ put:
   ret void
 }
 
-define internal ptr @mip_cache_find(ptr captures(none) %ctx, ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin) nounwind memory(read) {
+define internal ptr @mip_cache_find(ptr captures(none) %ctx, ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin, float %gamma) nounwind memory(read) {
 entry:
   %bad_p = icmp eq ptr %path, null
   br i1 %bad_p, label %nf, label %ld
@@ -1141,7 +1179,7 @@ chk_ht:
 
 ht_init:
   %mask = sub i32 %hcap, 1
-  %h = call i32 @mip_cache_hash(ptr %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin)
+  %h = call i32 @mip_cache_hash(ptr %path, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin, float %gamma)
   %pos0 = and i32 %h, %mask
   br label %ht_loop
 
@@ -1168,7 +1206,11 @@ ht_chk:
   %ok_w = icmp eq i32 %ew, %wrap
   %ok_f = icmp eq i32 %ef, %fmode
   %ok_a = fcmp oeq float %ea, %max_an
-  %ok_l = icmp eq i32 %el, %is_lin
+  %egp = getelementptr %struct.MipCacheEntry, ptr %ep, i64 0, i32 8
+  %eg = load float, ptr %egp, align 4
+  %ok_gamma = fcmp oeq float %eg, %gamma
+  %ok_flag = icmp eq i32 %el, %is_lin
+  %ok_l = and i1 %ok_gamma, %ok_flag
   %ok_wf = and i1 %ok_w, %ok_f
   %ok_al = and i1 %ok_a, %ok_l
   %ok_sc = and i1 %ok_wf, %ok_al
@@ -1210,7 +1252,11 @@ lin_chk:
   %lok_w = icmp eq i32 %lew, %wrap
   %lok_f = icmp eq i32 %lef, %fmode
   %lok_a = fcmp oeq float %lea, %max_an
-  %lok_l = icmp eq i32 %lel, %is_lin
+  %legp = getelementptr %struct.MipCacheEntry, ptr %lep, i64 0, i32 8
+  %leg = load float, ptr %legp, align 4
+  %lok_gamma = fcmp oeq float %leg, %gamma
+  %lok_flag = icmp eq i32 %lel, %is_lin
+  %lok_l = and i1 %lok_gamma, %lok_flag
   %lok_wf = and i1 %lok_w, %lok_f
   %lok_al = and i1 %lok_a, %lok_l
   %lok_sc = and i1 %lok_wf, %lok_al
@@ -1235,7 +1281,7 @@ nf:
   ret ptr null
 }
 
-define internal i32 @mip_cache_put(ptr captures(none) %ctx, ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, ptr %mm, i32 %is_lin) nounwind {
+define internal i32 @mip_cache_put(ptr captures(none) %ctx, ptr captures(none) %path, i32 %wrap, i32 %fmode, float %max_an, ptr %mm, i32 %is_lin, float %gamma) nounwind {
 entry:
   %b0 = icmp eq ptr %path, null
   %b1 = icmp eq ptr %mm, null
@@ -1305,6 +1351,8 @@ st_ent:
   store i32 0, ptr %d5, align 4
   store i32 0, ptr %d6, align 4
   store i32 %is_lin, ptr %d7, align 4
+  %d8 = getelementptr %struct.MipCacheEntry, ptr %dst, i64 0, i32 8
+  store float %gamma, ptr %d8, align 4
   %cnt1 = add nuw nsw i32 %cnt, 1
   store i32 %cnt1, ptr %np, align 4
 
@@ -1361,7 +1409,9 @@ ht_rehash_step:
   %r_f = load i32, ptr %r2p, align 4
   %r_a = load float, ptr %r3p, align 4
   %r_l = load i32, ptr %r7p, align 4
-  %rh = call i32 @mip_cache_hash(ptr %r_path, i32 %r_w, i32 %r_f, float %r_a, i32 %r_l)
+  %r8p = getelementptr %struct.MipCacheEntry, ptr %re, i64 0, i32 8
+  %r_g = load float, ptr %r8p, align 4
+  %rh = call i32 @mip_cache_hash(ptr %r_path, i32 %r_w, i32 %r_f, float %r_a, i32 %r_l, float %r_g)
   %ri_p1 = add nuw nsw i32 %ri, 1
   call void @mip_ht_insert_one(ptr %nht, i32 %nmask, i32 %rh, i32 %ri_p1)
   br label %ht_rehash_next
@@ -1376,7 +1426,7 @@ ht_commit:
 
 ht_ins:
   %hmask = sub i32 %hcap, 1
-  %hh = call i32 @mip_cache_hash(ptr %dup, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin)
+  %hh = call i32 @mip_cache_hash(ptr %dup, i32 %wrap, i32 %fmode, float %max_an, i32 %is_lin, float %gamma)
   call void @mip_ht_insert_one(ptr %ht, i32 %hmask, i32 %hh, i32 %cnt1)
   br label %ret_ok
 
@@ -1890,6 +1940,7 @@ done:
 
 define internal void @decode_tex_worker(i64 %start, i64 %end, i32 %tid, ptr %job) nounwind {
 entry:
+  %options = alloca [16 x i8], align 8
   %img = alloca %struct.PbrtImage, align 8
   %ent_p = getelementptr %struct.TexJobCtx, ptr %job, i64 0, i32 0
   %ids_p = getelementptr %struct.TexJobCtx, ptr %job, i64 0, i32 1
@@ -1922,25 +1973,33 @@ step:
   %flags = load i32, ptr %el_p, align 4
   %is_lin = and i32 %flags, 1
   call void @llvm.memset.p0.i64(ptr %img, i8 0, i64 %isz, i1 false)
-  %iok = call i32 @pbrt_image_read_ex(ptr %path, ptr %img, i32 %is_lin)
+  %gamma.p = getelementptr %struct.MipCacheEntry, ptr %e, i64 0, i32 8
+  %requested = load float, ptr %gamma.p, align 4
+  %alpha.p = getelementptr i8, ptr %options, i64 8
+  store float %requested, ptr %options, align 4
+  store i32 0, ptr %alpha.p, align 4
+  %iok = call i32 @pbrt_texture_read(ptr %path, ptr %img, i32 %is_lin, ptr %options)
   %ok_i = icmp ne i32 %iok, 0
   br i1 %ok_i, label %build_mm, label %next
 build_mm:
-  %lin_b = icmp ne i32 %is_lin, 0
-  br i1 %lin_b, label %set_lin, label %conv_cs
-set_lin:
-  %enc_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 4
-  store i32 0, ptr %enc_p, align 4 ; Force Linear encoding (e.g. normal maps or encoding=linear)
   %is_normal = icmp eq i32 %flags, 3
-  br i1 %is_normal, label %take_normal, label %do_mm
+  br i1 %is_normal, label %take_normal, label %color
 take_normal:
+  %enc_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 4
+  store i32 0, ptr %enc_p, align 4
   %taken = call i32 @pbrt_normalmap_take(ptr %mm, ptr %img)
   br label %release
+color:
+  %lin_b = icmp ne i32 %is_lin, 0
+  br i1 %lin_b, label %do_mm, label %conv_cs
 conv_cs:
   call void @pbrt_image_convert_to_srgb(ptr %img)
   br label %do_mm
 do_mm:
-  %mok = call i32 @pbrt_mipmap_init(ptr %mm, ptr %img, i32 %wrap, i32 %fmode, float %max_an)
+  %gamma = load float, ptr %options, align 4
+  %keep = load i32, ptr %alpha.p, align 4
+  %keep_alpha = icmp ne i32 %keep, 0
+  %mok = call i32 @pbrt_mipmap_init_ex(ptr %mm, ptr %img, i32 %wrap, i32 %fmode, float %max_an, float %gamma, i1 %keep_alpha)
   br label %release
 release:
   %built = phi i32 [ %mok, %do_mm ], [ %taken, %take_normal ]
@@ -3709,7 +3768,7 @@ load_nm:
 nm_lookup:
   ; Cache flags: linear decode (1) plus native normal-map grid (2).
   ; The same file may also be used as a filtered linear imagemap.
-  %nm_cached = call ptr @mip_cache_find(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, i32 3)
+  %nm_cached = call ptr @mip_cache_find(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, i32 3, float 0.0)
   %nm_hit = icmp ne ptr %nm_cached, null
   br i1 %nm_hit, label %nm_use_cache, label %nm_new_mm
 nm_use_cache:
@@ -3723,7 +3782,7 @@ nm_oom:
   call void @lml_free(ptr %nm_full)
   br label %st_f17
 nm_put:
-  %nm_put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, ptr %nm_mm_new, i32 3)
+  %nm_put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, ptr %nm_mm_new, i32 3, float 0.0)
   call void @lml_free(ptr %nm_full)
   %nm_put_g = icmp ne i32 %nm_put_ok, 0
   br i1 %nm_put_g, label %nm_mk_tex, label %nm_put_fail
@@ -8323,24 +8382,21 @@ flt_done:
   %im_fb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_value, %struct.Vec3f %one_t)
   store %struct.Vec3f %im_fb, ptr %f2, align 4
 
-  ; Parse optional "string encoding" ("linear" / "gamma 1" / "gamma 1.0")
+  ; Keep custom gamma in the deferred image cache key.
   %enc_s = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_encoding, ptr null)
   %has_enc = icmp ne ptr %enc_s, null
   br i1 %has_enc, label %chk_enc_lin, label %enc_done
 chk_enc_lin:
-  %e_lin = call i32 @lml_str_eq(ptr %enc_s, ptr @k_linear)
-  %e_g1 = call i32 @lml_str_eq(ptr %enc_s, ptr @k_gamma1)
-  %e_g10 = call i32 @lml_str_eq(ptr %enc_s, ptr @k_gamma10)
-  %e_01 = or i32 %e_lin, %e_g1
-  %e_all = or i32 %e_01, %e_g10
-  %e_is_lin = icmp ne i32 %e_all, 0
+  %e_lin = call i32 @lml_str_eq_ascii_icase(ptr %enc_s, ptr @k_linear)
+  %e_is_lin = icmp ne i32 %e_lin, 0
   %e_lin_i = zext i1 %e_is_lin to i32
   br label %enc_done
 enc_done:
   %mip_flags = phi i32 [ 0, %flt_done ], [ %e_lin_i, %chk_enc_lin ]
+  %mip_gamma = call float @pbrt_texture_gamma(ptr %enc_s)
 
   ; Check MIPMap deduplication cache before queueing deferred image decode
-  %cached_mm = call ptr @mip_cache_find(ptr %ctx, ptr %full, i32 %wrap, i32 %fmode, float %max_an, i32 %mip_flags)
+  %cached_mm = call ptr @mip_cache_find(ptr %ctx, ptr %full, i32 %wrap, i32 %fmode, float %max_an, i32 %mip_flags, float %mip_gamma)
   %cache_hit = icmp ne ptr %cached_mm, null
   br i1 %cache_hit, label %im_cache_hit, label %load_im_go
 
@@ -8361,7 +8417,7 @@ im_oom:
   call void @lml_free(ptr %full)
   br label %do_const
 im_enqueue:
-  %put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %full, i32 %wrap, i32 %fmode, float %max_an, ptr %mm, i32 %mip_flags)
+  %put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %full, i32 %wrap, i32 %fmode, float %max_an, ptr %mm, i32 %mip_flags, float %mip_gamma)
   call void @lml_free(ptr %full)
   %put_good = icmp ne i32 %put_ok, 0
   br i1 %put_good, label %mm_store, label %im_put_fail

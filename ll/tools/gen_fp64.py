@@ -4053,6 +4053,21 @@ def patch_texture_ll(text: str) -> str:
     return fixed + marker + _replace_texture_table(body, "byte_srgb", srgb)
 
 
+def patch_texture_io_ll(text: str) -> str:
+    # Raw storage and the PNG sRGB fit use fixed-width f32 arithmetic.
+    fixed, marker, renderer = text.partition("; Renderer precision\n")
+    if not marker:
+        raise ValueError("texture_io.ll precision boundary missing")
+    body = generic_transform(renderer)
+    body = must_replace(
+        body, "  %h = call i16 @pack16(double %x, i1 %srgb)",
+        "  %x32 = fptrunc double %x to float\n"
+        "  %h = call i16 @pack16(float %x32, i1 %srgb)",
+        "texture_io.ll half storage",
+    )
+    return fixed + marker + body
+
+
 def patch_ewa_ll(text: str) -> str:
     # Round each exponential at the target precision, independent of host libm.
     from decimal import Decimal, localcontext
@@ -4509,6 +4524,13 @@ def patch_parser_ll(text: str) -> str:
         "  %ab0 = bitcast double %max_an to i32",
         "  %ab64 = bitcast double %max_an to i64\n  %ab_hi = lshr i64 %ab64, 32\n  %ab_fold = xor i64 %ab64, %ab_hi\n  %ab0 = trunc i64 %ab_fold to i32",
         "parser.ll max_an hash",
+    )
+    s = must_replace(
+        s,
+        "  %gb = bitcast double %gamma to i32",
+        "  %gb64 = bitcast double %gamma to i64\n  %gb_hi = lshr i64 %gb64, 32\n"
+        "  %gb_fold = xor i64 %gb64, %gb_hi\n  %gb = trunc i64 %gb_fold to i32",
+        "parser.ll gamma hash",
     )
     # 2. bl_face_f lane (line 4995)
     s = must_replace(
@@ -5548,7 +5570,7 @@ def verify_generated_ir(out_proj: Path) -> None:
                 # The fixed-width CPU suite exercises both FMA widths.
                 intr = bad_intrin_re.search(code)
                 # The sRGB gain function in texture.ll uses a fixed f32 minimax fit.
-                if intr and not (rel in {"tests/test_cpu_math.ll", "lib/io/texture.ll"}
+                if intr and not (rel in {"tests/test_cpu_math.ll", "lib/io/texture.ll", "lib/io/texture_io.ll"}
                                  and intr[0] == "@llvm.fma.f32"):
                     issues.append(f"{rel}:{i}: leftover .f32 intrinsic: {code.strip()}")
             if re.search(r"\b(?:load|store)\s+%struct\.", code):
@@ -5659,6 +5681,7 @@ def main() -> None:
         "lib/io/film_exr.ll": patch_film_exr_ll,
         "lib/io/image.ll": patch_image_ll,
         "lib/io/texture.ll": patch_texture_ll,
+        "lib/io/texture_io.ll": patch_texture_io_ll,
         "lib/io/ewa.ll": patch_ewa_ll,
         "lib/io/ptex.ll": patch_ptex_ll,
         "lib/io/nanovdb.ll": patch_nanovdb_ll,

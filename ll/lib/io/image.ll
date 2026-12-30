@@ -29,6 +29,7 @@ declare void @lml_img_free(ptr)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare i32 @lml_img_decode(ptr, i64, ptr)
 declare i32 @lml_img_decode_with_flags(ptr, i64, ptr, i32)
+declare i32 @pbrt_texture_decode(ptr, i64, ptr, i32, ptr, ptr)
 declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 
 ; lml-ext/exr
@@ -498,6 +499,19 @@ entry:
 ; in the optional format tag for imgtool without reopening the file.
 define dso_local i32 @pbrt_image_read_meta_ex(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear) nounwind {
 entry:
+  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr null)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_texture_read(ptr %path, ptr %out_img, i32 %force_linear, ptr %options) nounwind {
+entry:
+  %raw = alloca %struct.LmlExrMetadata, align 8
+  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options)
+  ret i32 %r
+}
+
+define internal i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options) nounwind {
+entry:
   %flen = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
   %o_null = icmp eq ptr %out_img, null
@@ -550,7 +564,7 @@ do_img:
   %tag = zext i1 %srgb to i32
   %tagp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 1
   store i32 %tag, ptr %tagp, align 4
-  %r_img = call i32 @lml_img_decode_with_flags(ptr %buf, i64 %len, ptr %out_img, i32 %force_linear)
+  %r_img = call i32 @pbrt_texture_decode(ptr %buf, i64 %len, ptr %out_img, i32 %force_linear, ptr %options, ptr %path)
   call void @lml_free(ptr %buf)
   ret i32 %r_img
 fail_free:

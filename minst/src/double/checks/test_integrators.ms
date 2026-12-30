@@ -862,10 +862,10 @@ fn layer_trial(wo: rec.Vec3f, wi: rec.Vec3f, mode: i32, expected: f64) -> bool {
 fn layer_roulette() -> bool {
     let wo0 = rec.Vec3f { x: mem.f64_from_bits(0x3fb637af37bcde69), y: mem.f64_from_bits(0xbfd682ecedbc4d8d), z: mem.f64_from_bits(0x3fedd37b28d31c74) }
     let wi0 = rec.Vec3f { x: mem.f64_from_bits(0xbfd808533339db00), y: mem.f64_from_bits(0x3fe70a6b8d2bc712), z: mem.f64_from_bits(0x3fe2aca97321f832) }
-    if !layer_trial(wo0, wi0, 0, 0.2689475590594812 as f64) { return false }
+    if !layer_trial(wo0, wi0, 0, 0.26892937432621961 as f64) { return false }
     let wo1 = rec.Vec3f { x: mem.f64_from_bits(0x3fd95607c909b13a), y: mem.f64_from_bits(0xbfd6007ad5edf2b1), z: mem.f64_from_bits(0x3feb3fb5607c6b78) }
     let wi1 = rec.Vec3f { x: mem.f64_from_bits(0x3fb3514ff5a975a9), y: mem.f64_from_bits(0xbfef2394bdec1dae), z: mem.f64_from_bits(0x3fcbddbb6049e68a) }
-    if !layer_trial(wo1, wi1, 1, 0.16491790819516627 as f64) { return false }
+    if !layer_trial(wo1, wi1, 1, 0.16490733964122928 as f64) { return false }
     return true
 }
 

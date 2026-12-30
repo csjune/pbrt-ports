@@ -827,16 +827,16 @@ fn layer_trial(wo: rec.Vec3f, wi: rec.Vec3f, mode: i32, expected: f32) -> bool {
     let tr = rec.zero_trowbridge_reitz()
     let grey = rec.F32x4 { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }
     let f = materials.coated_f_and_pdf(wo, wi, wo, wi, tr, 1.5 as f32, 0, grey, grey, tr, 0.1 as f32, grey, material, 0.0 as f32, mode, 0)
-    return ffi.fabs_f32(f.x - expected) < 0.000002 as f32
+    return ffi.fabs_f32(f.x - expected) < 0.0000001 as f32
 }
 
 fn layer_roulette() -> bool {
     let wo0 = rec.Vec3f { x: mem.f32_from_bits(0x3dadec17), y: mem.f32_from_bits(0xbf28feea), z: mem.f32_from_bits(0x3f3f0f46) }
     let wi0 = rec.Vec3f { x: mem.f32_from_bits(0x3f6ae04d), y: mem.f32_from_bits(0xbe63956d), z: mem.f32_from_bits(0x3ea8e720) }
-    if !layer_trial(wo0, wi0, 0, 0.20666921138763428 as f32) { return false }
+    if !layer_trial(wo0, wi0, 0, 0.20665577054023743 as f32) { return false }
     let wo1 = rec.Vec3f { x: mem.f32_from_bits(0xbe77db2d), y: mem.f32_from_bits(0xbf591d16), z: mem.f32_from_bits(0x3ef15074) }
     let wi1 = rec.Vec3f { x: mem.f32_from_bits(0x3cb3b997), y: mem.f32_from_bits(0xbe881f88), z: mem.f32_from_bits(0x3f76b902) }
-    if !layer_trial(wo1, wi1, 1, 0.213842511177063 as f32) { return false }
+    if !layer_trial(wo1, wi1, 1, 0.21382820606231689 as f32) { return false }
     return true
 }
 

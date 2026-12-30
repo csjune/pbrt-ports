@@ -31,6 +31,16 @@ fn splat4(v: f64) -> rec.F64x4 {
     return b
 }
 
+// Round each path density times its proposal PDF before weighting by the shadow estimate.
+pub fn volpath_mis_density(r_l: rec.F64x4, r_u: rec.F64x4, r_p: rec.F64x4, p_l: f64, scatter_pdf: f64, delta: bool) -> f64 {
+    let light = vec.fmul_f64x4(r_l, vec.fmul_f64x4(r_p, splat4(p_l)))
+    if delta {
+        return spectrum.spec_avg(light)
+    }
+    let scatter = vec.fmul_f64x4(r_u, vec.fmul_f64x4(r_p, splat4(scatter_pdf)))
+    return spectrum.spec_avg(vec.fadd_f64x4(light, scatter))
+}
+
 fn spec4_is_achrom(v: rec.F64x4) -> bool {
     let v0: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(v, rec.zero_f64x4())
     return vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(v, v0)) == 15
@@ -574,12 +584,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
     } else {
         scat_pdf_fin = scat_pdf
     }
-    let vpl: rec.F64x4 = splat4(p_light)
-    let vsp: rec.F64x4 = splat4(scat_pdf_fin)
-    let rl_fin: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(rl_fin0, r_p), vpl)
-    let rl_sum: rec.F64x4 = vec.fadd_f64x4(rl_fin, vec.fmul_f64x4(vec.fmul_f64x4(ru_fin0, r_p), vsp))
-    let mis_vec: rec.F64x4 = if is_dl { rl_fin } else { rl_sum }
-    let denom: f64 = spectrum.spec_avg(mis_vec)
+    let denom: f64 = volpath_mis_density(rl_fin0, ru_fin0, r_p, p_light, scat_pdf_fin, is_dl)
     if !(denom > 0.0) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }

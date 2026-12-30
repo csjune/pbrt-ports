@@ -241,6 +241,25 @@ entry:
   ret <4 x float> %b
 }
 
+; Round each path density times its proposal PDF before weighting by the shadow estimate.
+define float @pbrt_volpath_mis_density(<4 x float> %r_l, <4 x float> %r_u, <4 x float> %r_p, float %p_l, float %scatter_pdf, i1 %delta) nounwind alwaysinline {
+entry:
+  %vpl = call <4 x float> @splat4(float %p_l)
+  %pl = fmul <4 x float> %r_p, %vpl
+  %light = fmul <4 x float> %r_l, %pl
+  br i1 %delta, label %done, label %scatter
+scatter:
+  %vsp = call <4 x float> @splat4(float %scatter_pdf)
+  %ps = fmul <4 x float> %r_p, %vsp
+  %phase = fmul <4 x float> %r_u, %ps
+  %both = fadd <4 x float> %light, %phase
+  br label %done
+done:
+  %mis = phi <4 x float> [ %light, %entry ], [ %both, %scatter ]
+  %avg = call float @pbrt_spec_avg(<4 x float> %mis)
+  ret float %avg
+}
+
 define internal i1 @spec4_is_achrom(<4 x float> %v) nounwind memory(none) alwaysinline {
 entry:
   %v0 = shufflevector <4 x float> %v, <4 x float> poison, <4 x i32> zeroinitializer
@@ -858,16 +877,7 @@ tr_eval_pdf_unprep:
   br label %tr_mis_go
 tr_mis_go:
   %scat_pdf_fin = phi float [ %scat_pdf, %tr_done ], [ %sp_fb_p, %tr_eval_pdf_prep ], [ %sp_fb, %tr_eval_pdf_unprep ]
-  %vpl = call <4 x float> @splat4(float %p_light)
-  %vsp = call <4 x float> @splat4(float %scat_pdf_fin)
-  %rl_p0 = fmul <4 x float> %rl_fin0, %r_p
-  %rl_fin = fmul <4 x float> %rl_p0, %vpl
-  %ru_p0 = fmul <4 x float> %ru_fin0, %r_p
-  %ru_fin = fmul <4 x float> %ru_p0, %vsp
-
-  %rl_sum = fadd <4 x float> %rl_fin, %ru_fin
-  %mis_vec = select i1 %is_dl, <4 x float> %rl_fin, <4 x float> %rl_sum
-  %denom = call float @pbrt_spec_avg(<4 x float> %mis_vec)
+  %denom = call float @pbrt_volpath_mis_density(<4 x float> %rl_fin0, <4 x float> %ru_fin0, <4 x float> %r_p, float %p_light, float %scat_pdf_fin, i1 %is_dl)
   %dz = fcmp ule float %denom, 0.0
   br i1 %dz, label %ret0, label %emit_ld
 

@@ -9,6 +9,7 @@ use integrators.bdpt
 use integrators.mlt
 use integrators.path
 use integrators.sppm
+use integrators.volpath
 use integrators.wavefront
 use numeric.animated
 use numeric.lanes as vec
@@ -711,6 +712,10 @@ fn test_p7_mis_order() {
     p7_chk(path.mis_direct(1.0, seven, one, 3.0).x == 7.0 as f64 / 3.0 as f64)
     p7_chk(path.mis_emission(beta, 0.75, seven).x == 1.75)
     p7_chk(path.mis_emission(beta2, third, seven).x == 1.75)
+    // Only lane zero is nonzero. Its weighted contribution is 7 * ((1/3) * 0.75).
+    p7_chk(volpath.volpath_mis_density(seven, seven, beta, 0.75, 1.0, true) == 0.4375)
+    p7_chk(volpath.volpath_mis_density(rec.zero_f64x4(), seven, beta, 1.0, 0.75, false) == 0.4375)
+    p7_chk(volpath.volpath_mis_density(seven, seven, beta, 0.75, 0.75, false) == 0.875)
     p7_end()
 }
 

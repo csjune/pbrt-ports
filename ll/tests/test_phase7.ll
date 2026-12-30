@@ -1496,6 +1496,7 @@ entry:
 }
 
 declare <4 x float> @pbrt_mis_direct(float, <4 x float>, <4 x float>, float) nounwind memory(none)
+declare float @pbrt_volpath_mis_density(<4 x float>, <4 x float>, <4 x float>, float, float, i1) nounwind
 declare <4 x float> @pbrt_mis_emission(<4 x float>, float, <4 x float>) nounwind memory(none)
 
 @n_mis_order = private unnamed_addr constant [22 x i8] c"phase7/path_mis_order\00"
@@ -1527,6 +1528,16 @@ entry:
   call void @p7_chk(i1 %b)
   call void @p7_chk(i1 %c)
   call void @p7_chk(i1 %d)
+  ; Only lane zero is nonzero. Its weighted contribution is 7 * ((1/3) * 0.75).
+  %light = call float @pbrt_volpath_mis_density(<4 x float> %seven, <4 x float> %seven, <4 x float> %beta, float 0.75, float 1.0, i1 true)
+  %scatter = call float @pbrt_volpath_mis_density(<4 x float> zeroinitializer, <4 x float> %seven, <4 x float> %beta, float 1.0, float 0.75, i1 false)
+  %both = call float @pbrt_volpath_mis_density(<4 x float> %seven, <4 x float> %seven, <4 x float> %beta, float 0.75, float 0.75, i1 false)
+  %e = fcmp oeq float %light, 0.4375
+  %fok = fcmp oeq float %scatter, 0.4375
+  %g = fcmp oeq float %both, 0.875
+  call void @p7_chk(i1 %e)
+  call void @p7_chk(i1 %fok)
+  call void @p7_chk(i1 %g)
   call void @p7_end()
   ret void
 }

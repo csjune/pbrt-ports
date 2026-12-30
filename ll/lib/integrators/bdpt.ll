@@ -247,6 +247,7 @@ declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x f
 declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1) memory(read)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f) memory(read)
 declare float @pbrt_light_infinite_origin_pdf(ptr, %struct.Vec3f, %struct.Vec3f) memory(read)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
@@ -1775,8 +1776,15 @@ ret0:
 
 define internal float @infinite_light_density(ptr %sc, ptr %power_ls, %struct.Vec3f %w_into_scene) nounwind {
 entry:
-  ; Emission densities are independent of the camera position.
   %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w_into_scene)
+  %sum = call float @infinite_mixture(ptr %sc, ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky, i1 true, i32 -1, float 0.0)
+  ret float %sum
+}
+
+; Emission samples the whole image. Direct lighting conditions on the receiver.
+; Reuse the selected SampleLi density to avoid a lossy UV round trip.
+define internal float @infinite_mixture(ptr %sc, ptr %power_ls, %struct.Vec3f %ref, %struct.Vec3f %sky, i1 %emission, i32 %selected, float %sample_pdf) nounwind {
+entry:
   %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
   %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
   %inf_ids_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 39
@@ -1807,13 +1815,24 @@ step:
 step_eval:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
-  %lpdf = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky)
+  br i1 %emission, label %emit, label %direct
+emit:
+  %e = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f %sky)
+  br label %weigh
+direct:
+  %chosen = icmp eq i32 %lid, %selected
+  br i1 %chosen, label %weigh, label %query
+query:
+  %d = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky, i32 0, %struct.Vec2f zeroinitializer)
+  br label %weigh
+weigh:
+  %lpdf = phi float [ %e, %emit ], [ %sample_pdf, %direct ], [ %d, %query ]
   %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %term = fmul float %lpdf, %pmf
   %sum_a = fadd float %sum, %term
   br label %step_next
 step_next:
-  %sum1 = phi float [ %sum, %step ], [ %sum_a, %step_eval ]
+  %sum1 = phi float [ %sum, %step ], [ %sum_a, %weigh ]
   %i1 = add i32 %i, 1
   br label %loop
 ret_sum:
@@ -3647,7 +3666,122 @@ entry:
   ret float %r
 }
 
-define internal float @bdpt_mis_weight(ptr readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr captures(none) %light_verts, ptr captures(none) %cam_verts, ptr captures(none) %sampled, i32 %s, i32 %t, <4 x float> %lams, float %camera_pdf, float %splat_sc) nounwind {
+; A distant light is marked infinite too, but has a delta direction.
+define internal i1 @portal_endpoint(ptr %sc, ptr %endpoint) nounwind memory(read) {
+entry:
+  %flag = getelementptr %struct.BDPTVertex, ptr %endpoint, i64 0, i32 17
+  %value = load i32, ptr %flag, align 4
+  %infinite = icmp ne i32 %value, 0
+  br i1 %infinite, label %check_delta, label %no
+check_delta:
+  %delta = call i1 @vertex_is_delta_light(ptr %sc, ptr %endpoint)
+  br i1 %delta, label %no, label %setup
+setup:
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %inf_ids_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 39
+  %n_inf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 40
+  %lights = load ptr, ptr %lights_p, align 8
+  %n = load i32, ptr %nlights_p, align 4
+  %ids = load ptr, ptr %inf_ids_p, align 8
+  %count = load i32, ptr %n_inf_p, align 4
+  %has_lights = icmp ne ptr %lights, null
+  %has_ids = icmp ne ptr %ids, null
+  %ready = and i1 %has_lights, %has_ids
+  br i1 %ready, label %loop, label %no
+loop:
+  %i = phi i32 [ 0, %setup ], [ %next, %advance ]
+  %more = icmp slt i32 %i, %count
+  br i1 %more, label %read, label %no
+read:
+  %idx = zext i32 %i to i64
+  %idp = getelementptr i32, ptr %ids, i64 %idx
+  %id = load i32, ptr %idp, align 4
+  %valid = icmp ult i32 %id, %n
+  br i1 %valid, label %kind, label %advance
+kind:
+  %lid = zext i32 %id to i64
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid
+  %k = load i32, ptr %light, align 4
+  %portal = icmp eq i32 %k, 8
+  br i1 %portal, label %yes, label %advance
+advance:
+  %next = add i32 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+; Only the s=1 technique uses D. Keep E in the chain of probability ratios.
+define internal float @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf) nounwind {
+entry:
+  %temp = alloca %struct.BDPTVertex, align 32
+  %s1 = icmp eq i32 %s, 1
+  br i1 %s1, label %current, label %alternative
+current:
+  %active = fcmp oge float %direct_pdf, 0.0
+  br i1 %active, label %check_pdf, label %none
+check_pdf:
+  %valid = fcmp ogt float %direct_pdf, 0.0
+  br i1 %valid, label %selected, label %zero
+selected:
+  %pfp = getelementptr %struct.BDPTVertex, ptr %sampled, i64 0, i32 5
+  %pf = load float, ptr %pfp, align 4
+  %pdf = call float @remap0(float %pf)
+  %inverse = fdiv float %pdf, %direct_pdf
+  ret float %inverse
+alternative:
+  %s0 = icmp eq i32 %s, 0
+  %endpoint = select i1 %s0, ptr %pt, ptr %light_verts
+  %needed = call i1 @portal_endpoint(ptr %sc, ptr %endpoint)
+  br i1 %needed, label %choose, label %none
+choose:
+  br i1 %s0, label %escape, label %emit
+escape:
+  %ngp = getelementptr %struct.BDPTVertex, ptr %pt, i64 0, i32 10
+  %ng = load %struct.Vec3f, ptr %ngp, align 4
+  %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %ng)
+  %reverse = getelementptr %struct.BDPTVertex, ptr %pt, i64 0, i32 6
+  br label %evaluate
+emit:
+  %first = getelementptr %struct.BDPTVertex, ptr %light_verts, i64 1
+  %second = getelementptr %struct.BDPTVertex, ptr %light_verts, i64 2
+  %s2 = icmp eq i32 %s, 2
+  %next = select i1 %s2, ptr %pt, ptr %second
+  %wop = getelementptr %struct.BDPTVertex, ptr %first, i64 0, i32 9
+  %wo = load %struct.Vec3f, ptr %wop, align 4
+  %forward = getelementptr %struct.BDPTVertex, ptr %light_verts, i64 0, i32 5
+  ; Reconstruct the camera-facing side for the receiver offset. Preserve
+  ; the light subpath and its original direction to the sampled sky.
+  %pp = getelementptr %struct.BDPTVertex, ptr %first, i64 0, i32 7
+  %qp = getelementptr %struct.BDPTVertex, ptr %next, i64 0, i32 7
+  %p = load %struct.Vec3f, ptr %pp, align 4
+  %q = load %struct.Vec3f, ptr %qp, align 4
+  %toward = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q, %struct.Vec3f %p)
+  %size = ptrtoint ptr getelementptr (%struct.BDPTVertex, ptr null, i64 1) to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %temp, ptr %first, i64 %size, i1 false)
+  %temp_wo = getelementptr %struct.BDPTVertex, ptr %temp, i64 0, i32 9
+  store %struct.Vec3f %toward, ptr %temp_wo, align 4
+  br label %evaluate
+evaluate:
+  %receiver = phi ptr [ %ptm, %escape ], [ %temp, %emit ]
+  %wi = phi %struct.Vec3f [ %sky, %escape ], [ %wo, %emit ]
+  %address = phi ptr [ %reverse, %escape ], [ %forward, %emit ]
+  %raw = load float, ptr %address, align 4
+  %e = call float @remap0(float %raw)
+  %ref = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %sc, ptr %receiver, <4 x float> %lams)
+  %d = call float @infinite_mixture(ptr %sc, ptr %power_ls, %struct.Vec3f %ref, %struct.Vec3f %wi, i1 false, i32 -1, float 0.0)
+  %ratio = fdiv float %d, %e
+  ret float %ratio
+none:
+  ret float 1.0
+zero:
+  ret float 0.0
+}
+
+define hidden float @pbrt_bdpt_mis_weight(ptr readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr captures(none) %light_verts, ptr captures(none) %cam_verts, ptr captures(none) %sampled, i32 %s, i32 %t, <4 x float> %lams, float %camera_pdf, float %splat_sc, float %direct_pdf) nounwind {
 entry:
   %st = add nsw i32 %s, %t
   %is2 = icmp eq i32 %st, 2
@@ -3769,6 +3903,10 @@ upd_qsm_pr:
 after_qsm_pr:
   %saved_qsm_pr = phi float [ 0.0, %after_qs_pr ], [ %bak_qsm_pr, %upd_qsm_pr ]
 
+  %ratio = call float @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf)
+  %nonzero = fcmp ogt float %ratio, 0.0
+  %s0 = icmp eq i32 %s, 0
+
   ; Camera subpath loop: for i = t-1 down to 1 (only runs when t >= 2, so is_t1 is always false)
   br label %cam_loop
 cam_loop:
@@ -3800,8 +3938,14 @@ cam_step:
   %nd0 = icmp eq i32 %cv_d, 0
   %nd1 = icmp eq i32 %cvm_d, 0
   %both_nd = and i1 %nd0, %nd1
-  %sum_ca = fadd float %sum_c, %ri_c2
-  %sum_c1 = select i1 %both_nd, float %sum_ca, float %sum_c
+  %at_end = icmp eq i32 %ci, %tm1
+  %direct_c = and i1 %s0, %at_end
+  %weighted_c = fmul float %ri_c2, %ratio
+  %term_c = select i1 %direct_c, float %weighted_c, float %ri_c2
+  %valid_c = select i1 %direct_c, i1 %nonzero, i1 true
+  %add_c = and i1 %both_nd, %valid_c
+  %sum_ca = fadd float %sum_c, %term_c
+  %sum_c1 = select i1 %add_c, float %sum_ca, float %sum_c
   %ci_next = sub nsw i32 %ci, 1
   br label %cam_loop
 
@@ -3843,19 +3987,28 @@ dl_join:
   %lnd0 = icmp eq i32 %lv_d, 0
   %lnd1 = xor i1 %dl_prev_b, true
   %lboth = and i1 %lnd0, %lnd1
-  %sum_la = fadd float %sum_l, %ri_l1
-  %sum_l1 = select i1 %lboth, float %sum_la, float %sum_l
+  %direct_l = icmp eq i32 %li, 1
+  %weighted_l = fmul float %ri_l1, %ratio
+  %term_l = select i1 %direct_l, float %weighted_l, float %ri_l1
+  %valid_l = select i1 %direct_l, i1 %nonzero, i1 true
+  %add_l = and i1 %lboth, %valid_l
+  %sum_la = fadd float %sum_l, %term_l
+  %sum_l1 = select i1 %add_l, float %sum_la, float %sum_l
   %li_next = sub nsw i32 %li, 1
   br label %light_loop
 
 finish_sum:
-  %sum_t1 = fmul float %sum_l, %splat_sc
-  %sum_fin = select i1 %is_t1, float %sum_t1, float %sum_l
+  %weighted_s1 = fmul float %sum_l, %ratio
+  %corrected = select i1 %is_s1, float %weighted_s1, float %sum_l
+  %sum_t1 = fmul float %corrected, %splat_sc
+  %sum_fin = select i1 %is_t1, float %sum_t1, float %corrected
   %one_p = fadd float 1.0, %sum_fin
   %w_raw = fdiv float 1.0, %one_p
   ; Guard NaN/Inf -> 0
   %sw = fsub float %w_raw, %w_raw
-  %w_ok = fcmp oeq float %sw, 0.0
+  %finite = fcmp oeq float %sw, 0.0
+  %possible = select i1 %is_s1, i1 %nonzero, i1 true
+  %w_ok = and i1 %finite, %possible
   %w_fin = select i1 %w_ok, float %w_raw, float 0.0
 
   ; Restore mutated pdf_rev/delta fields in reverse order
@@ -4189,6 +4342,14 @@ s1_vis_chk:
 s1_vis:
   %tr_s1 = call <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %pt_1, ptr %sampled, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, i32 %has_iface)
   %attenuated_s1 = fmul <4 x float> %L_s1, %tr_s1
+  %has_portal = call i1 @portal_endpoint(ptr %sc, ptr %sampled)
+  br i1 %has_portal, label %s1_pdf, label %s1_finish
+s1_pdf:
+  %sample_mixture = call float @infinite_mixture(ptr %sc, ptr %power_ls, %struct.Vec3f %pt1_p, %struct.Vec3f %ls1_wi, i1 false, i32 %lid1, float %ls1_pdf)
+  br label %s1_finish
+s1_finish:
+  ; Negative means the sampled strategy needs no portal correction.
+  %direct = phi float [ %sample_mixture, %s1_pdf ], [ -1.0, %s1_vis ]
   br label %do_mis
 
 ; --- General case: s >= 2 and t >= 2 ---
@@ -4258,13 +4419,14 @@ gen_mul:
 
 ; --- Apply MISWeight ---
 do_mis:
-  %L_raw = phi <4 x float> [ %L_s0, %s0_eval ], [ %L_t1, %t1_crop ], [ %attenuated_s1, %s1_vis ], [ %L_gen, %gen_mul ]
-  %camera_pdf = phi float [ 0.0, %s0_eval ], [ %pdf_dir, %t1_crop ], [ 0.0, %s1_vis ], [ 0.0, %gen_mul ]
+  %L_raw = phi <4 x float> [ %L_s0, %s0_eval ], [ %L_t1, %t1_crop ], [ %attenuated_s1, %s1_finish ], [ %L_gen, %gen_mul ]
+  %camera_pdf = phi float [ 0.0, %s0_eval ], [ %pdf_dir, %t1_crop ], [ 0.0, %s1_finish ], [ 0.0, %gen_mul ]
+  %direct_pdf = phi float [ -1.0, %s0_eval ], [ -1.0, %t1_crop ], [ %direct, %s1_finish ], [ -1.0, %gen_mul ]
   %r_blk = call i32 @pbrt_spec_is_black(<4 x float> %L_raw)
   %r_nb = icmp eq i32 %r_blk, 0
   br i1 %r_nb, label %eval_mis, label %ret_zero
 eval_mis:
-  %mw = call float @bdpt_mis_weight(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %cam_verts, ptr %sampled, i32 %s, i32 %t, <4 x float> %lams, float %camera_pdf, float %splat_sc)
+  %mw = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %cam_verts, ptr %sampled, i32 %s, i32 %t, <4 x float> %lams, float %camera_pdf, float %splat_sc, float %direct_pdf)
   %save_weight = icmp ne ptr %out_mis, null
   br i1 %save_weight, label %save_mis, label %apply_mis
 save_mis:

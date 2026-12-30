@@ -100,6 +100,15 @@
 }
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
 %struct.PowerAlias = type { ptr, ptr, ptr, double }
+%struct.VertexDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.BDPTVertex = type {
+  i32, i32, float, float, <4 x float>, float, float,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec2f,
+  i32, i32, i32, i32, i32, i32, %struct.VertexDiffs,
+  i32, i32, float
+}
+
 %struct.PbrtLightSampler = type {
   i32, i32, ptr, %struct.PowerAlias,
   ptr, i32, ptr, i32, ptr, ptr, ptr
@@ -4035,6 +4044,131 @@ entry:
   ret void
 }
 
+declare hidden float @pbrt_bdpt_mis_weight(ptr, ptr, ptr, ptr, ptr, i32, i32, <4 x float>, float, float, float)
+
+; Camera, two isotropic medium vertices Y and X, then an escaped ray.
+; All squared distances are one except |camera - Y|^2 = 1/4. Compare all
+; four MIS strategies to their independent path densities, including the
+; endpoint outside the window (D=0) and a second, uniform environment light.
+define internal void @check_portal_mis(ptr %portal_light, i1 %centered, i1 %mixed) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %ls = alloca %struct.PbrtLightSampler, align 16
+  %lights = alloca [2 x %struct.PbrtLight], align 32
+  %ids = alloca [2 x i32], align 4
+  %cam = alloca [7 x %struct.BDPTVertex], align 32
+  store %struct.PbrtScene zeroinitializer, ptr %sc, align 32
+  store %struct.PbrtLightSampler zeroinitializer, ptr %ls, align 16
+  store [2 x i32] [i32 0, i32 1], ptr %ids, align 4
+  %portal = load %struct.PbrtLight, ptr %portal_light, align 16
+  store %struct.PbrtLight %portal, ptr %lights, align 32
+  %uniform = getelementptr %struct.PbrtLight, ptr %lights, i64 1
+  store %struct.PbrtLight zeroinitializer, ptr %uniform, align 16
+  store i32 4, ptr %uniform, align 4
+  %count = select i1 %mixed, i32 2, i32 1
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %ids_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 39
+  %ninf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 40
+  %nls_p = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 1
+  store ptr %lights, ptr %lights_p, align 8
+  store i32 %count, ptr %count_p, align 4
+  store ptr %ids, ptr %ids_p, align 8
+  store i32 %count, ptr %ninf_p, align 4
+  store i32 %count, ptr %nls_p, align 4
+  %pi = fadd float f0x40490FDB, 0.0
+  %pi2 = fmul float %pi, %pi
+  %h = fdiv float 1.0, %pi
+  %b = fdiv float 0.25, %pi
+  %emission = fdiv float 1.0, %pi2
+  %front = fdiv float 4.0, %pi2
+  %direct = select i1 %centered, float %front, float 0.0
+  %both_e = fadd float %emission, %b
+  %both_d = fadd float %direct, %b
+  %avg_e = fmul float 0.5, %both_e
+  %avg_d = fmul float 0.5, %both_d
+  %e = select i1 %mixed, float %avg_e, float %emission
+  %d = select i1 %mixed, float %avg_d, float %direct
+  %k = fadd float 2.0, 0.0
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %nz = insertvalue %struct.Vec3f zeroinitializer, float -1.0, 2
+  %cp = insertvalue %struct.Vec3f zeroinitializer, float 0.5, 2
+  %lid = sub i32 %count, 1
+  %cy = getelementptr %struct.BDPTVertex, ptr %cam, i64 1
+  %cx = getelementptr %struct.BDPTVertex, ptr %cam, i64 2
+  %ce = getelementptr %struct.BDPTVertex, ptr %cam, i64 3
+  %le = getelementptr %struct.BDPTVertex, ptr %cam, i64 4
+  %lx = getelementptr %struct.BDPTVertex, ptr %cam, i64 5
+  %ly = getelementptr %struct.BDPTVertex, ptr %cam, i64 6
+  %camera = insertvalue %struct.BDPTVertex zeroinitializer, %struct.Vec3f %cp, 7
+  store %struct.BDPTVertex %camera, ptr %cam, align 32
+  %medium = insertvalue %struct.BDPTVertex zeroinitializer, i32 3, 0
+  %y0 = insertvalue %struct.BDPTVertex %medium, %struct.Vec3f %z, 7
+  %y1 = insertvalue %struct.BDPTVertex %y0, float %b, 6
+  %y_camera = insertvalue %struct.BDPTVertex %y1, float 1.0, 5
+  %y_light = insertvalue %struct.BDPTVertex %y1, float %b, 5
+  store %struct.BDPTVertex %y_camera, ptr %cy, align 16
+  store %struct.BDPTVertex %y_light, ptr %ly, align 16
+  %x0 = insertvalue %struct.BDPTVertex %medium, %struct.Vec3f %z, 9
+  %x_camera = insertvalue %struct.BDPTVertex %x0, float %b, 5
+  %x_light = insertvalue %struct.BDPTVertex %x0, float %h, 5
+  store %struct.BDPTVertex %x_camera, ptr %cx, align 16
+  store %struct.BDPTVertex %x_light, ptr %lx, align 16
+  %endpoint = insertvalue %struct.BDPTVertex zeroinitializer, i32 1, 0
+  %e0 = insertvalue %struct.BDPTVertex %endpoint, %struct.Vec3f %z, 7
+  %e1 = insertvalue %struct.BDPTVertex %e0, %struct.Vec3f %nz, 10
+  %e2 = insertvalue %struct.BDPTVertex %e1, i32 1, 17
+  %escape = insertvalue %struct.BDPTVertex %e2, i32 -2, 15
+  %e_camera = insertvalue %struct.BDPTVertex %escape, float %b, 5
+  store %struct.BDPTVertex %e_camera, ptr %ce, align 16
+  %sample = insertvalue %struct.BDPTVertex %e2, i32 %lid, 15
+  %forward = insertvalue %struct.BDPTVertex %sample, float %e, 5
+  %e_light = insertvalue %struct.BDPTVertex %forward, float %b, 6
+  store %struct.BDPTVertex %e_light, ptr %le, align 16
+
+  %w0 = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr null, i32 0, i32 4, <4 x float> zeroinitializer, float 0.0, float %k, float -1.0)
+  %w1 = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr %le, i32 1, i32 3, <4 x float> zeroinitializer, float 0.0, float %k, float %d)
+  %w2 = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr null, i32 2, i32 2, <4 x float> zeroinitializer, float 0.0, float %k, float -1.0)
+  %w3 = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr %cam, i32 3, i32 1, <4 x float> zeroinitializer, float 0.25, float %k, float -1.0)
+  %p0 = fmul float %b, %b
+  %p1 = fmul float %d, %b
+  %p2 = fmul float %e, %h
+  %p3_raw = fmul float %p2, %b
+  %p3 = fdiv float %p3_raw, %k
+  %p01 = fadd float %p0, %p1
+  %p012 = fadd float %p01, %p2
+  %total = fadd float %p012, %p3
+  %next = call float @lml_next_float_up(float 1.0)
+  %ulp = fsub float %next, 1.0
+  %eps = fmul float 8.0, %ulp
+  %a0 = fdiv float %p0, %total
+  %ok0 = call i1 @p6_near(float %w0, float %a0, float %eps)
+  call void @p6_check(i1 %ok0)
+  %a1 = fdiv float %p1, %total
+  %ok1 = call i1 @p6_near(float %w1, float %a1, float %eps)
+  call void @p6_check(i1 %ok1)
+  %a2 = fdiv float %p2, %total
+  %ok2 = call i1 @p6_near(float %w2, float %a2, float %eps)
+  call void @p6_check(i1 %ok2)
+  %a3 = fdiv float %p3, %total
+  %ok3 = call i1 @p6_near(float %w3, float %a3, float %eps)
+  call void @p6_check(i1 %ok3)
+  %w01 = fadd float %w0, %w1
+  %w012 = fadd float %w01, %w2
+  %sum = fadd float %w012, %w3
+  %sum_ok = call i1 @p6_near(float %sum, float 1.0, float %eps)
+  call void @p6_check(i1 %sum_ok)
+  %le_rev = getelementptr %struct.BDPTVertex, ptr %le, i64 0, i32 6
+  %ce_rev = getelementptr %struct.BDPTVertex, ptr %ce, i64 0, i32 6
+  %lr = load float, ptr %le_rev, align 4
+  %cr = load float, ptr %ce_rev, align 4
+  %lr_ok = fcmp oeq float %lr, %b
+  %cr_ok = fcmp oeq float %cr, 0.0
+  call void @p6_check(i1 %lr_ok)
+  call void @p6_check(i1 %cr_ok)
+  ret void
+}
+
 define internal void @check_portal_emission() nounwind {
 entry:
   %light = alloca %struct.PbrtLight, align 16
@@ -4087,6 +4221,8 @@ check:
   call void @p6_check(i1 %off_ok)
   call void @p6_check(i1 %positive)
   %first = fcmp oeq float %x, 0.0
+  call void @check_portal_mis(ptr %light, i1 %first, i1 false)
+  call void @check_portal_mis(ptr %light, i1 %first, i1 true)
   br i1 %first, label %shift, label %done
 done:
   ret void

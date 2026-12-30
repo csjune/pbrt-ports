@@ -903,9 +903,12 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
 }
 
 fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f) -> f64 {
-    // Emission densities are independent of the camera position.
-    let ref = rec.zero_vec3f()
-    let sky: rec.Vec3f = linalg_shims.vec3_neg(w_into_scene)
+    return infinite_mixture(sc, power_ls, rec.zero_vec3f(), linalg_shims.vec3_neg(w_into_scene), true, -1, 0.0)
+}
+
+// Emission samples the entire image. Direct light samples condition on ref.
+// Use the actual selected density so that a UV round trip cannot lose it.
+fn infinite_mixture(sc: usize, power_ls: usize, ref: rec.Vec3f, sky: rec.Vec3f, emission: bool, selected: i32, sample_pdf: f64) -> f64 {
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     let inf_ids: usize = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
@@ -921,7 +924,13 @@ fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f) -
         let lok0: bool = lid >= 0
         var sum1: f64 = 0.0
         if lok0 && (lid < n_lights) {
-            let lpdf: f64 = lights.light_infinite_origin_pdf(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, ref, sky)
+            let light = lights_2 + lid as usize * layout.PBRT_LIGHT_SIZE
+            var lpdf = sample_pdf
+            if emission {
+                lpdf = lights.light_infinite_origin_pdf(light, ref, sky)
+            } else if lid != selected {
+                lpdf = lights.light_pdf_li(light, ref, rec.zero_vec3f(), rec.zero_vec3f(), sky, 0, rec.zero_vec2f())
+            }
             let pmf: f64 = lights.light_sampler_pmf(power_ls, rec.zero_vec3f(), rec.zero_vec3f(), lid)
             let sum_a: f64 = sum + (lpdf * pmf)
             sum1 = sum_a
@@ -2179,7 +2188,58 @@ fn remap0(f: f64) -> f64 {
     return if (f < 0.0 || f > 0.0) { f } else { 1.0 }
 }
 
-fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F64x4, splat_sc: f64, camera_pdf: f64) -> f64 {
+// A distant light is also marked infinite, but has a delta direction.
+fn portal_endpoint(sc: usize, endpoint: usize) -> bool {
+    if mem.load_i32(endpoint + layout.BDPT_VERTEX_IS_INFINITE) == 0 || vertex_is_delta_light(sc, endpoint) {
+        return false
+    }
+    let ids = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
+    let base = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+    if ids == 0 || base == 0 { return false }
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS)
+    let n = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    var i: i32 = 0
+    while i < count {
+        let id = mem.load_i32(ids + i as usize * 4)
+        if id >= 0 && id < n && mem.load_i32(base + id as usize * layout.PBRT_LIGHT_SIZE) == 8 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Only the s=1 technique uses the direct density D. All other strategies
+// keep the original emission density E in the chain of probability ratios.
+fn portal_ratio(sc: usize, power_ls: usize, light_verts: usize, pt: usize, ptm: usize, s: i32, lams: rec.F64x4) -> f64 {
+    let endpoint = if s == 0 { pt } else { light_verts }
+    if !portal_endpoint(sc, endpoint) { return 1.0 }
+    var receiver = ptm
+    var wi = rec.zero_vec3f()
+    var emission: f64 = 0.0
+    if s == 0 {
+        wi = linalg_shims.vec3_neg(codec.read_vec3f(pt + layout.BDPT_VERTEX_GEOMETRIC_NORMAL))
+        emission = mem.load_f64(pt + layout.BDPT_VERTEX_PDF_REVERSE)
+    } else {
+        let first = light_verts + layout.BDPT_VERTEX_SIZE
+        let next = if s == 2 { pt } else { first + layout.BDPT_VERTEX_SIZE }
+        wi = codec.read_vec3f(first + layout.BDPT_VERTEX_WO)
+        emission = mem.load_f64(light_verts + layout.BDPT_VERTEX_PDF_FORWARD)
+        // Reconstruct the camera-facing side for the direct-light offset
+        // without changing the outgoing direction in the sampled light path.
+        let p = codec.read_vec3f(first + layout.BDPT_VERTEX_POSITION)
+        let q = codec.read_vec3f(next + layout.BDPT_VERTEX_POSITION)
+        let temp = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+        mem.copy(temp, first, layout.BDPT_VERTEX_SIZE)
+        codec.write_vec3f(temp + layout.BDPT_VERTEX_WO, linalg_shims.vec3_sub(q, p))
+        receiver = temp
+    }
+    let ref = bdpt_light_origin(sc, receiver, lams)
+    let direct = infinite_mixture(sc, power_ls, ref, wi, false, -1, 0.0)
+    return direct / remap0(emission)
+}
+
+pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F64x4, splat_sc: f64, camera_pdf: f64, direct_pdf: f64) -> f64 {
     if (s + t) == 2 {
         return 1.0
     }
@@ -2273,6 +2333,15 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
     } else {
         saved_qsm_pr = 0.0
     }
+    var ratio: f64 = 1.0
+    if is_s1 {
+        if direct_pdf >= 0.0 {
+            let emission = remap0(mem.load_f64(sampled + layout.BDPT_VERTEX_PDF_FORWARD))
+            ratio = if direct_pdf > 0.0 { emission / direct_pdf } else { 0.0 as f64 }
+        }
+    } else {
+        ratio = portal_ratio(sc, power_ls, light_verts, pt, ptm, s, lams)
+    }
     var ci: i32 = tm1
     var ri_c: f64 = 1.0
     var sum_c: f64 = 0.0
@@ -2300,7 +2369,9 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
         let ri_c2 = if ci == 1 { ri_c1 / splat_sc } else { ri_c1 }
         let nd0: bool = cv_d == 0
         let both_nd: bool = nd0 && (cvm_d == 0)
-        let sum_c1: f64 = if both_nd { sum_c + ri_c2 } else { sum_c }
+        let direct_alt = s == 0 && ci == tm1
+        let term = if direct_alt { ri_c2 * ratio } else { ri_c2 }
+        let sum_c1: f64 = if both_nd && (!direct_alt || ratio > 0.0) { sum_c + term } else { sum_c }
         let ci_next: i32 = ci - 1
         ci = ci_next
         ri_c = ri_c2
@@ -2327,14 +2398,18 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
         }
         let lnd0: bool = lv_d == 0
         let lboth: bool = lnd0 && !dl_prev_b
-        let sum_l1: f64 = if lboth { sum_l + ri_l1 } else { sum_l }
+        let direct_alt = li == 1
+        let term = if direct_alt { ri_l1 * ratio } else { ri_l1 }
+        let sum_l1: f64 = if lboth && (!direct_alt || ratio > 0.0) { sum_l + term } else { sum_l }
         let li_next: i32 = li - 1
         li = li_next
         ri_l = ri_l1
         sum_l = sum_l1
     }
-    let w_raw: f64 = 1.0 / (1.0 + (if is_t1 { sum_l * splat_sc } else { sum_l }))
-    let w_fin: f64 = if (w_raw - w_raw) == 0.0 { w_raw } else { 0.0 }
+    let corrected = if is_s1 { sum_l * ratio } else { sum_l }
+    let sum_fin = if is_t1 { corrected * splat_sc } else { corrected }
+    let w_raw: f64 = 1.0 / (1.0 + sum_fin)
+    let w_fin: f64 = if (w_raw - w_raw) == 0.0 && (!is_s1 || ratio > 0.0) { w_raw } else { 0.0 }
     if has_qsm {
         mem.store_f64(qsm + layout.BDPT_VERTEX_PDF_REVERSE, saved_qsm_pr)
     }
@@ -2359,6 +2434,8 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
 
 fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp_ctx: usize, fn_1d: usize, fn_2d: usize, out_praster: usize, out_has_praster: usize, has_iface: i32, splat_sc: f64, out_mis: usize) -> rec.F64x4 {
     var camera_pdf: f64 = 0.0
+    // Negative means that the sampled strategy needs no portal correction.
+    var direct_pdf: f64 = -1.0
     let sampled: usize = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
     let cs: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
     let p_l_a: usize = mem.stack(8, 8)
@@ -2539,6 +2616,9 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 }
                 let tr_s1 = bdpt_transmittance(sc, pt_1, sampled, lams, samp_ctx, fn_1d, has_iface)
                 L_raw = vec.fmul_f64x4(L_s1, tr_s1)
+                if portal_endpoint(sc, sampled) {
+                    direct_pdf = infinite_mixture(sc, power_ls, pt1_p, ls1_wi, false, lid1, ls1_pdf)
+                }
             } else {
                 let sm1_g: i32 = s - 1
                 let tm1_g: i32 = t - 1
@@ -2593,7 +2673,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
     if r_blk != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let mw: f64 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, splat_sc, camera_pdf)
+    let mw: f64 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, splat_sc, camera_pdf, direct_pdf)
     if out_mis != 0 {
         mem.store_f64(out_mis, mw)
     }

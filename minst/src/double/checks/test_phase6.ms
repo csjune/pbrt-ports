@@ -2361,6 +2361,88 @@ fn check_dim_portal() {
     p6_check(q.pdf == 8.0 as f64 / jac)
 }
 
+// Camera, two isotropic medium vertices Y and X, then an escaped ray.
+// All squared distances are one except |camera - Y|^2 = 1/4. Compare all
+// four MIS strategies to their independent path densities, including the
+// endpoint outside the window (D=0) and a second, uniform environment light.
+fn check_portal_mis(portal_light: usize, centered: bool, mixed: bool) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let ls = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 16)
+    let lights_data = mem.stack(1024, 32) // 2 * PBRT_LIGHT_SIZE
+    let ids = mem.stack(8, 4)
+    let cam = mem.stack(2912, 32) // 7 * BDPT_VERTEX_SIZE
+    let sz = layout.BDPT_VERTEX_SIZE
+    mem.fill(sc, 0, layout.PBRT_SCENE_SIZE)
+    mem.fill(ls, 0, layout.PBRT_LIGHT_SAMPLER_SIZE)
+    mem.copy(lights_data, portal_light, layout.PBRT_LIGHT_SIZE)
+    mem.fill(lights_data + layout.PBRT_LIGHT_SIZE, 0, layout.PBRT_LIGHT_SIZE)
+    mem.store_i32(lights_data + layout.PBRT_LIGHT_SIZE, 4)
+    mem.store_i32(ids, 0)
+    mem.store_i32(ids + 4, 1)
+    let count: i32 = if mixed { 2 } else { 1 }
+    mem.store_usize(sc + layout.PBRT_SCENE_LIGHTS, lights_data)
+    mem.store_i32(sc + layout.PBRT_SCENE_N_LIGHTS, count)
+    mem.store_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS, ids)
+    mem.store_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS, count)
+    mem.store_i32(ls + layout.PBRT_LIGHT_SAMPLER_N_LIGHTS, count)
+    let pi: f64 = 3.14159265358979323846
+    let h: f64 = 1.0 as f64 / pi
+    let b: f64 = 0.25 as f64 / pi
+    let emission: f64 = 1.0 as f64 / (pi * pi)
+    let direct: f64 = if centered { 4.0 as f64 * emission } else { 0.0 as f64 }
+    let e: f64 = if mixed { 0.5 as f64 * (emission + b) } else { emission }
+    let d: f64 = if mixed { 0.5 as f64 * (direct + b) } else { direct }
+    let k: f64 = 2.0
+    let z = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let cy = cam + sz
+    let cx = cy + sz
+    let ce = cx + sz
+    let le = ce + sz
+    let lx = le + sz
+    let ly = lx + sz
+    mem.fill(cam, 0, 7 * sz)
+    codec.write_vec3f(cam + layout.BDPT_VERTEX_POSITION, linalg_shims.vec3_make(0.0, 0.0, 0.5))
+    mem.store_i32(cy, 3)
+    codec.write_vec3f(cy + layout.BDPT_VERTEX_POSITION, z)
+    mem.store_f64(cy + layout.BDPT_VERTEX_PDF_FORWARD, 1.0)
+    mem.store_f64(cy + layout.BDPT_VERTEX_PDF_REVERSE, b)
+    mem.store_i32(cx, 3)
+    codec.write_vec3f(cx + layout.BDPT_VERTEX_WO, z)
+    mem.store_f64(cx + layout.BDPT_VERTEX_PDF_FORWARD, b)
+    mem.store_i32(ce, 1)
+    codec.write_vec3f(ce + layout.BDPT_VERTEX_POSITION, z)
+    codec.write_vec3f(ce + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, linalg_shims.vec3_neg(z))
+    mem.store_i32(ce + layout.BDPT_VERTEX_LIGHT_ID, -2)
+    mem.store_i32(ce + layout.BDPT_VERTEX_IS_INFINITE, 1)
+    mem.store_f64(ce + layout.BDPT_VERTEX_PDF_FORWARD, b)
+    mem.copy(le, ce, sz)
+    mem.store_i32(le + layout.BDPT_VERTEX_LIGHT_ID, count - 1)
+    mem.store_f64(le + layout.BDPT_VERTEX_PDF_FORWARD, e)
+    mem.store_f64(le + layout.BDPT_VERTEX_PDF_REVERSE, b)
+    mem.copy(lx, cx, sz)
+    mem.store_f64(lx + layout.BDPT_VERTEX_PDF_FORWARD, h)
+    mem.copy(ly, cy, sz)
+    mem.store_f64(ly + layout.BDPT_VERTEX_PDF_FORWARD, b)
+    let lams = rec.zero_f64x4()
+    let w0 = bdpt.bdpt_mis_weight(sc, ls, le, cam, 0, 0, 4, lams, k, 0.0, -1.0)
+    let w1 = bdpt.bdpt_mis_weight(sc, ls, le, cam, le, 1, 3, lams, k, 0.0, d)
+    let w2 = bdpt.bdpt_mis_weight(sc, ls, le, cam, 0, 2, 2, lams, k, 0.0, -1.0)
+    let w3 = bdpt.bdpt_mis_weight(sc, ls, le, cam, cam, 3, 1, lams, k, 0.25, -1.0)
+    let p0 = b * b
+    let p1 = d * b
+    let p2 = e * h
+    let p3 = p2 * b / k
+    let total = p0 + p1 + p2 + p3
+    let eps: f64 = 1.7763568394002505e-15
+    p6_check(p6_near(w0, p0 / total, eps))
+    p6_check(p6_near(w1, p1 / total, eps))
+    p6_check(p6_near(w2, p2 / total, eps))
+    p6_check(p6_near(w3, p3 / total, eps))
+    p6_check(p6_near(w0 + w1 + w2 + w3, 1.0 as f64, eps))
+    p6_check(mem.load_f64(le + layout.BDPT_VERTEX_PDF_REVERSE) == b)
+    p6_check(mem.load_f64(ce + layout.BDPT_VERTEX_PDF_REVERSE) == 0.0)
+}
+
 fn check_portal_emission() {
     let light = mem.stack(layout.PBRT_LIGHT_SIZE, 16)
     let quad = mem.stack(96, 16)
@@ -2393,6 +2475,8 @@ fn check_portal_emission() {
         p6_check(lights.light_infinite_origin_pdf(light, zero, center) == 1.0 as f64 / pi2)
         p6_check(emitted > 0.0)
         p6_check(lights.light_infinite_origin_pdf(light, zero, miss) == emitted)
+        check_portal_mis(light, x == 0.0, false)
+        check_portal_mis(light, x == 0.0, true)
         if x != 0.0 {
             break
         }

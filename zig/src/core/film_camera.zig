@@ -4944,3 +4944,272 @@ test "Camera minimum differentials, crop window EXR dataWindow, wide Mitchell, a
         try t.expectApproxEqAbs(@as(Float, 1.0), rd.ray.d.len(), 1e-5);
     }
 }
+
+test "Spectral clamping, strategy film calibration, splat edges and SPPM output space" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const p = Point2i.init(3, 2);
+    const cfg = FilmConfig{
+        .kind = .spectral,
+        .full_resolution = Point2i.init(8, 6),
+        .pixel_bounds = Bounds2i.init(p, Point2i.init(6, 4)),
+        .n_buckets = 1,
+        .lambda_min = 400,
+        .lambda_max = 700,
+        .max_component_value = 4,
+        .sensor_name = "nikon_d850",
+        .whitebalance = 3200,
+        .write_fp16 = false,
+    };
+    var film = try Film.init(alloc, &cfg, &box);
+    defer film.deinit(alloc);
+    var debug = try Film.initMatchingRgb(alloc, &film);
+    defer debug.deinit(alloc);
+    try t.expect(debug.kind == .rgb and debug.width == 3 and debug.height == 2);
+    try t.expect(!debug.write_fp16 and debug.filter.kind == .box);
+    try t.expect(debug.max_component_value == 4 and debug.full_resolution.x == 8);
+    var w = film.sampleWavelengths(0.25);
+    w.terminateSecondary();
+    for ([_]Float{ 2, 8 }, [_]Float{ 2, 4 }) |primary, expected| {
+        // #315 Inactive components must not influence either clamping path.
+        const L = SampledSpectrum{ primary, 1024, 1024, 1024 };
+        for ([_]*Film{ &film, &debug }) |f| {
+            f.addSample(p, L, &w, null, 1);
+            f.addSplat(Vec2.init(3.5, 2.5), L, &w);
+        }
+        try t.expectEqual(@as(f64, 4), types.u64ToF64(film.bucket_weights[0].load(.monotonic)));
+        try t.expectEqual(@as(f64, 4 * expected * spec.cie_y_integral), types.u64ToF64(film.bucket_sums[0].load(.monotonic)));
+        try t.expectApproxEqAbs(@as(f64, expected * 300), types.u64ToF64(film.bucket_splats[0].load(.monotonic)), 0.0002);
+        try t.expectEqual(film.getPixelRgb(p, 1), debug.getPixelRgb(p, 1));
+        film.reset();
+        debug.reset();
+    }
+    w = film.sampleWavelengths(0.25);
+    const active = SampledSpectrum{ 2, 8, 0, 0 };
+    film.addSample(p, active, &w, null, 1);
+    try t.expectEqual(5 * @as(f64, spec.cie_y_integral), types.u64ToF64(film.bucket_sums[0].load(.monotonic)));
+
+    // A box-filter boundary belongs to the pixel to its right and below.
+    debug.addSplat(Vec2.init(4, 3), active, &w);
+    for (debug.rgb_pixels, 0..) |*pixel, i|
+        try t.expectEqual(i == 4, types.u64ToF64(pixel.splat_rgb[1].load(.monotonic)) > 0);
+    debug.rgb_pixels[0].rgb_sum[1].store(types.f64ToU64(4), .monotonic);
+    debug.rgb_pixels[0].weight_sum.store(types.f64ToU64(2), .monotonic);
+    debug.pixels_in_output_space = true;
+    try t.expectEqual(Vec3.init(0, 2, 0), debug.getPixelRgb(p, 1));
+    debug.reset();
+    try t.expect(!debug.pixels_in_output_space);
+}
+
+test "GBuffer inverse transform groups z with translation before cancellation" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var cfg = FilmConfig.default(1, 1);
+    cfg.kind = .gbuffer;
+    var shear = Transform.identity();
+    shear.m.m[1][2] = 1;
+    shear.m.m[1][3] = 1;
+    shear.m_inv.m[1][2] = -1;
+    shear.m_inv.m[1][3] = -1;
+    const far_z: Float = if (Float == f32) 0x1p24 else 0x1p53;
+    const hit = VisibleSurface{ .set = true, .p = Vec3.init(0, -far_z, far_z) };
+    for ([_]bool{ false, true }) |inverse| {
+        cfg.apply_inverse = inverse;
+        cfg.output_from_render = AnimatedTransform.static(if (inverse) shear.invert() else shear);
+        var film = try Film.init(t.allocator, &cfg, &box);
+        defer film.deinit(t.allocator);
+        const w = film.sampleWavelengths(0.25);
+        film.addSample(Point2i.init(0, 0), spec.specSplat(1), &w, &hit, 1);
+        try t.expectEqual(@as(Float, if (inverse) 0 else 1), film.gbuf_pixels[0].p_sum.y);
+    }
+}
+
+const camera_tol: Float = if (Float == f32) 0x1p-15 else 0x1p-44;
+
+fn checkCameraRejection(cam: *const Camera, ray: Ray) !void {
+    const pdf = cam.pdfWe(ray);
+    try std.testing.expect(pdf.pdf_pos == 0 and pdf.pdf_dir == 0 and cam.we(ray, null)[0] == 0);
+}
+
+fn checkCameraRoundTrip(cam: *const Camera, s: CameraSample, pos: Float, dir: Float, we: Float, scale: Float) !void {
+    const t = std.testing;
+    var ray: Ray = .{};
+    try t.expect(cam.generateRay(s, null, &ray) == 1);
+    try t.expectEqual(cam.sampleTime(s.time), ray.time);
+    const pdf = cam.pdfWe(ray);
+    try t.expectApproxEqAbs(pos, pdf.pdf_pos, camera_tol * pos);
+    try t.expectApproxEqAbs(dir, pdf.pdf_dir, camera_tol * dir);
+    var raster: Vec2 = .{};
+    try t.expectApproxEqAbs(we, cam.we(ray, &raster)[0], camera_tol * we);
+    try t.expect(raster.sub(s.p_film).len() < camera_tol * 80);
+    for ([_]Float{ 2, 11 }) |depth| {
+        const wi = cam.sampleWi(ray.at(depth), .{}, ray.time, s.p_lens) orelse return error.ExpectedWi;
+        try t.expect(wi.time == ray.time and wi.medium_id == cam.medium_id);
+        try t.expect(wi.wi.add(ray.d).len() < camera_tol);
+        try t.expect(wi.p_raster.sub(s.p_film).len() < camera_tol * 80);
+        try t.expectApproxEqAbs(we, wi.Wi[0], camera_tol * we);
+        try t.expectApproxEqAbs(dir, wi.pdf_dir, camera_tol * dir);
+        const expected = if (scale == 0) 1 else scale * depth * depth;
+        try t.expectApproxEqAbs(expected, wi.pdf, camera_tol * expected);
+    }
+}
+
+test "Reverse perspective and orthographic densities, rejection and finite-aperture differentials" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(80, 40);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    const id = AnimatedTransform.static(Transform.identity());
+    const screen = Bounds2.init(Vec2.init(-1, -2), Vec2.init(3, 1));
+    var ray: Ray = .{};
+    for ([_]bool{ false, true }) |lens| {
+        const s = CameraSample{ .p_film = Vec2.init(76, 19), .p_lens = Vec2.init(0.125, 0.5), .time = 0.25 };
+        const off = Bounds2.init(Vec2.init(if (lens) -1 else 0, -1), Vec2.init(if (lens) 1 else 2, 1));
+        const cam = Camera.initPerspective(&id, &film, 0.125, 0.625, 7, if (lens) 30 else 90, off, if (lens) 1 else 0, 1);
+        try t.expect(cam.generateRay(s, null, &ray) == 1);
+        const area: Float = if (lens) 4 * types.fsqr(m.cfTan(vm.radians(15))) else 4;
+        const c = ray.d.z;
+        const pos: Float = if (lens) types.inv_pi else 1;
+        const dir = 1 / (area * c * c * c);
+        try checkCameraRoundTrip(&cam, s, pos, dir, pos * dir / c, pos / c);
+        try checkCameraRejection(&cam, Ray.init(.{}, Vec3.init(0, 0, -1), 0, -1));
+        try checkCameraRejection(&cam, Ray.init(.{}, Vec3.init(4, 0, 1).norm(), 0, -1));
+    }
+
+    const s = CameraSample{ .p_film = Vec2.init(60, 20), .p_lens = Vec2.init(0.75, 0.5), .time = 0.25 };
+    const parallel = Camera.initOrthographic(&id, &film, 0.125, 0.625, 7, screen, 0, 4);
+    try checkCameraRoundTrip(&parallel, s, 1.0 / 12.0, 1, 1.0 / 12.0, 0);
+    try checkCameraRejection(&parallel, Ray.init(.{}, Vec3.init(0.01, 0, 1).norm(), 0, -1));
+    try t.expect(parallel.sampleWi(Vec3.init(0, 0, -1), .{}, 0, s.p_lens) == null);
+
+    const finite = Camera.initOrthographic(&id, &film, 0.125, 0.625, 7, screen, 0.25, 4);
+    const c = Vec3.init(2 - 0.125, -0.5, 4).norm().z;
+    const pos = 16 * types.inv_pi;
+    const dir = 16 / (12 * c * c * c);
+    try checkCameraRoundTrip(&finite, s, pos, dir, pos * dir / c, pos / c);
+    var rd: RayDiff = .{};
+    try t.expect(finite.generateRayDifferential(s, null, &rd) == 1 and rd.has_diffs);
+    for ([_]bool{ false, true }) |y| {
+        var neighbor = s;
+        neighbor.p_film = s.p_film.add(if (y) Vec2.init(0, 1) else Vec2.init(1, 0));
+        try t.expect(finite.generateRay(neighbor, null, &ray) == 1);
+        try t.expect(ray.o.sub(if (y) rd.ry_o else rd.rx_o).len() < camera_tol);
+        try t.expect(ray.d.sub(if (y) rd.ry_d else rd.rx_d).len() < camera_tol);
+    }
+    try checkCameraRejection(&finite, Ray.init(Vec3.init(0.5, 0, 0), Vec3.init(0, 0, 1), 0, -1));
+}
+
+test "Spherical densities at poles and all sixteen preimages of a one-pixel wide filter" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const cfg = FilmConfig.default(80, 40);
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    const id = AnimatedTransform.static(Transform.identity());
+    for ([_]SphericalMapping{ .equirectangular, .equal_area }) |mapping| {
+        const cam = Camera.initSpherical(&id, &film, 0.125, 0.625, 7, mapping);
+        for ([_]Vec2{ Vec2.init(7.25, 13.75), Vec2.init(50.125, 33.25), Vec2.init(15.5, 0.0001), Vec2.init(40, 20) }) |p| {
+            const s = CameraSample{ .p_film = p, .p_lens = Vec2.init(0.5, 0.5), .time = 0.25 };
+            const pdf = if (mapping == .equal_area) types.inv_4pi else 1 / (2 * types.fsqr(types.pi) * m.cfSin(types.pi * (p.y / 40)));
+            try checkCameraRoundTrip(&cam, s, 1, pdf, pdf, 1);
+        }
+        for ([_]Float{ -1, 1 }) |y| {
+            const pole = Ray.init(.{}, Vec3.init(0, y, 0), 0, -1);
+            if (mapping == .equal_area) try t.expectEqual(types.inv_4pi, cam.we(pole, null)[0]) else try checkCameraRejection(&cam, pole);
+        }
+        try checkCameraRejection(&cam, Ray.init(Vec3.init(1, 0, 0), Vec3.init(0, 0, 1), 0, -1));
+    }
+    const wide = Filter.initBox(Vec2.init(2, 2));
+    const single_cfg = FilmConfig.default(1, 1);
+    var single = try Film.init(t.allocator, &single_cfg, &wide);
+    defer single.deinit(t.allocator);
+    const cam = Camera.initSpherical(&id, &single, 0.125, 0.625, 7, .equal_area);
+    var primary: Ray = .{};
+    try t.expect(cam.generateRay(.{ .p_film = Vec2.init(-1.25, -1.125) }, null, &primary) == 1);
+    try t.expectEqual(16 * types.inv_4pi, cam.we(primary, null)[0]);
+    var seen: [16]Vec2 = undefined;
+    for (&seen, 0..) |*p, i| {
+        const u = Vec2.init((@as(Float, @floatFromInt(i)) + 0.5) / 16, 0);
+        const wi = cam.sampleWi(primary.at(3), .{}, primary.time, u) orelse return error.ExpectedWi;
+        for (seen[0..i]) |q| try t.expect(q.sub(wi.p_raster).len() > camera_tol);
+        p.* = wi.p_raster;
+        var other: Ray = .{};
+        try t.expect(cam.generateRay(.{ .p_film = p.* }, null, &other) == 1);
+        try t.expect(other.d.sub(primary.d).len() < camera_tol);
+    }
+}
+
+test "Crop support tracks moving cameras throughout the shutter interval" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(2, 2));
+    var cfg = FilmConfig.default(80, 40);
+    cfg.pixel_bounds = Bounds2i.init(Point2i.init(20, 10), Point2i.init(60, 30));
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    const moving = AnimatedTransform.make(
+        Transform.compose(Transform.translate(Vec3.init(-1, 2, 3)), Transform.rotateY(15)),
+        0,
+        Transform.compose(Transform.translate(Vec3.init(3, 1, -1)), Transform.rotateY(-35)),
+        1,
+    );
+    const screen = Bounds2.init(Vec2.init(-1, -2), Vec2.init(3, 1));
+    const cameras = [_]Camera{
+        Camera.initPerspective(&moving, &film, 0.125, 0.625, 7, 90, screen, 0.5, 4),
+        Camera.initOrthographic(&moving, &film, 0.125, 0.625, 7, screen, 0, 4),
+        Camera.initOrthographic(&moving, &film, 0.125, 0.625, 7, screen, 0.5, 4),
+        Camera.initSpherical(&moving, &film, 0.125, 0.625, 7, .equirectangular),
+        Camera.initSpherical(&moving, &film, 0.125, 0.625, 7, .equal_area),
+    };
+    for (&cameras) |*cam| {
+        var ray: Ray = .{};
+        var s = CameraSample{ .p_film = Vec2.init(19, 9), .p_lens = Vec2.init(0.25, 0.75), .time = 0.25 };
+        try t.expect(cam.generateRay(s, null, &ray) == 1);
+        try t.expect(ray.time == 0.25);
+        const wi = cam.sampleWi(ray.at(5), .{}, ray.time, s.p_lens) orelse return error.ExpectedWi;
+        try t.expect(wi.time == ray.time and wi.p_raster.sub(s.p_film).len() < camera_tol * 80);
+        s.p_film = Vec2.init(17, 7);
+        try t.expect(cam.generateRay(s, null, &ray) == 1);
+        try checkCameraRejection(cam, ray);
+        try t.expect(cam.sampleWi(ray.at(5), .{}, ray.time, s.p_lens) == null);
+    }
+}
+
+test "Realistic curved lens matches front cap area, cached density and square stop" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var cfg = FilmConfig.default(80, 40);
+    cfg.pixel_bounds = Bounds2i.init(Point2i.init(16, 8), Point2i.init(64, 32));
+    var film = try Film.init(t.allocator, &cfg, &box);
+    defer film.deinit(t.allocator);
+    const id = AnimatedTransform.static(Transform.identity());
+    const lens = [_]Float{ 50, 5, 1.5, 20, -50, 2, 1, 20, 0, 45, 0, 16 };
+    var cam = try Camera.initRealistic(t.allocator, &id, &film, 0.125, 0.625, 7, &lens, 2, 16, "square");
+    defer cam.deinit(t.allocator);
+    const r: Float = 0.05;
+    const a: Float = 0.01;
+    const area = 2 * types.pi * r * (r - m.cfSqrt(r * r - a * a));
+    const we = @as(Float, @as(f32, @floatCast(types.pi))) / (types.fsqr(film.diagonal_m) * 2 / 5);
+    const s = CameraSample{ .p_film = Vec2.init(53, 13), .p_lens = Vec2.init(0.52, 0.68), .time = 0.75 };
+    var rd: RayDiff = .{};
+    var cached: Float = 0;
+    const weight = cam.generateRayDifferentialPdf(s, null, &rd, &cached);
+    try t.expect(weight > 0 and cached > 0);
+    var raster: Vec2 = .{};
+    try t.expectApproxEqAbs(we, cam.we(rd.ray, &raster)[0], camera_tol * we);
+    try t.expect(raster.sub(s.p_film).len() < camera_tol * 80);
+    const pdf = cam.pdfWe(rd.ray);
+    try t.expectApproxEqAbs(1 / area, pdf.pdf_pos, camera_tol / area);
+    try t.expectApproxEqAbs(cached, pdf.pdf_dir, camera_tol * cached);
+    const o = rd.ray.o;
+    const n = Vec3.init(o.x, o.y, m.cfSqrt(r * r - o.x * o.x - o.y * o.y)).div(r);
+    try t.expectApproxEqAbs(weight, we * n.dot(rd.ray.d) / (pdf.pdf_pos * pdf.pdf_dir), camera_tol * weight);
+    try checkCameraRejection(&cam, Ray.init(o, rd.ray.d.neg(), rd.ray.time, 7));
+    try checkCameraRejection(&cam, Ray.init(rd.ray.at(1), rd.ray.d, rd.ray.time, 7));
+    const target = Vec3.init(-0.12, -0.12, 2);
+    const wi = cam.sampleWi(target, .{}, 0.25, Vec2.init(0.75, 0.75)) orelse return error.ExpectedWi;
+    try t.expectApproxEqAbs(we, wi.Wi[0], camera_tol * we);
+    try t.expect(wi.pdf_dir > 0);
+    try t.expect(cam.sampleWi(target, .{}, 0.25, Vec2.init(0.85, 0.85)) == null);
+}

@@ -2467,103 +2467,6 @@ ret:
   ret void
 }
 
-; Tag Material "interface" (kind == 6) / null-material spheres with bit 1 of swaps_handedness
-; so shapes.ll skips atan2f, acosf, dpdu/dpdv, and normalize(p_s) during traversal.
-define internal void @wf_tag_shape_arr(ptr %shapes, i32 %n_shapes, ptr %mats, i32 %n_mats) nounwind {
-entry:
-  %s_null = icmp eq ptr %shapes, null
-  %s_empty = icmp sle i32 %n_shapes, 0
-  %skip = or i1 %s_null, %s_empty
-  br i1 %skip, label %done, label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i1, %next ]
-  %i64 = sext i32 %i to i64
-  %sh = getelementptr %struct.PbrtShape, ptr %shapes, i64 %i64
-  %kp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 0
-  %kind = load i32, ptr %kp, align 4
-  %is_sph = icmp eq i32 %kind, 0
-  br i1 %is_sph, label %chk_al, label %next
-chk_al:
-  %alp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 10
-  %al_id = load i32, ptr %alp, align 4
-  %no_al = icmp slt i32 %al_id, 0
-  br i1 %no_al, label %chk_mat, label %next
-chk_mat:
-  %mp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 9
-  %mat_id = load i32, ptr %mp, align 4
-  %no_mat = icmp slt i32 %mat_id, 0
-  br i1 %no_mat, label %set_tag, label %chk_mat_kind
-chk_mat_kind:
-  %m_ok0 = icmp ne ptr %mats, null
-  %m_ok1 = icmp slt i32 %mat_id, %n_mats
-  %m_ok = and i1 %m_ok0, %m_ok1
-  br i1 %m_ok, label %ld_mk, label %next
-ld_mk:
-  %m64 = sext i32 %mat_id to i64
-  %matp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64
-  %mk = load i32, ptr %matp, align 4
-  %is_if = icmp eq i32 %mk, 6
-  br i1 %is_if, label %set_tag, label %next
-set_tag:
-  %swp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 12
-  %sw = load i32, ptr %swp, align 4
-  %sw_tagged = or i32 %sw, 2
-  store i32 %sw_tagged, ptr %swp, align 4
-  br label %next
-next:
-  %i1 = add i32 %i, 1
-  %more = icmp slt i32 %i1, %n_shapes
-  br i1 %more, label %loop, label %done
-done:
-  ret void
-}
-
-define internal void @wf_tag_interface_shapes(ptr %sc) nounwind {
-entry:
-  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
-  %nmats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
-  %shs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 29
-  %nshs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
-  %aux_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 42
-  %mats = load ptr, ptr %mats_p, align 8
-  %n_mats = load i32, ptr %nmats_p, align 4
-  %shs = load ptr, ptr %shs_p, align 8
-  %n_shs = load i32, ptr %nshs_p, align 4
-  call void @wf_tag_shape_arr(ptr %shs, i32 %n_shs, ptr %mats, i32 %n_mats)
-  %aux = load ptr, ptr %aux_p, align 8
-  %has_aux = icmp ne ptr %aux, null
-  br i1 %has_aux, label %chk_protos, label %done
-chk_protos:
-  %prs_p = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 3
-  %nprs_p = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 4
-  %prs = load ptr, ptr %prs_p, align 8
-  %n_prs = load i32, ptr %nprs_p, align 4
-  %pr_ok0 = icmp ne ptr %prs, null
-  %pr_ok1 = icmp sgt i32 %n_prs, 0
-  %pr_ok = and i1 %pr_ok0, %pr_ok1
-  br i1 %pr_ok, label %pr_loop, label %done
-pr_loop:
-  %pi = phi i32 [ 0, %chk_protos ], [ %pi1, %pr_next ]
-  %pi64 = sext i32 %pi to i64
-  %slot = getelementptr ptr, ptr %prs, i64 %pi64
-  %pr = load ptr, ptr %slot, align 8
-  %has_pr = icmp ne ptr %pr, null
-  br i1 %has_pr, label %pr_tag, label %pr_next
-pr_tag:
-  %psh_p = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 4
-  %pnsh_p = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 5
-  %psh = load ptr, ptr %psh_p, align 8
-  %pnsh = load i32, ptr %pnsh_p, align 4
-  call void @wf_tag_shape_arr(ptr %psh, i32 %pnsh, ptr %mats, i32 %n_mats)
-  br label %pr_next
-pr_next:
-  %pi1 = add i32 %pi, 1
-  %pmore = icmp slt i32 %pi1, %n_prs
-  br i1 %pmore, label %pr_loop, label %done
-done:
-  ret void
-}
-
 ; ============================================================================
 ; Stage 7: UpdateFilm (Splat completed batch directly to Film pixels)
 ; ============================================================================
@@ -2894,7 +2797,6 @@ launch:
   %nty = sdiv i32 %fh_p, 8
   %total_tiles = mul i32 %ntx, %nty
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
-  call void @wf_tag_interface_shapes(ptr %sc)
 
   %c0 = getelementptr %struct.WfPoolCtx, ptr %ctx, i64 0, i32 0
   %c1 = getelementptr %struct.WfPoolCtx, ptr %ctx, i64 0, i32 1

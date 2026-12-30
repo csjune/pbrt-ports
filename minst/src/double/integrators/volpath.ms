@@ -89,79 +89,6 @@ fn safe_exp_neg_dt(sig: rec.F64x4, dt_in: f64) -> rec.F64x4 {
     return res
 }
 
-// Tag Material "interface" (kind == 6) / null-material spheres with bit 1 of swaps_handedness
-fn volpath_tag_shape_arr(shapes: usize, n_shapes: i32, mats: usize, n_mats: i32) {
-    let s_null: bool = shapes == 0
-    if s_null || (n_shapes <= 0) {
-        return
-    }
-    var i: i32 = 0
-    loop {
-        let sh: usize = shapes + i as i64 as usize * layout.PBRT_SHAPE_SIZE
-        let kind: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_KIND)
-        if kind == 0 {
-            let al_id: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_AREA_LIGHT_ID)
-            if al_id < 0 {
-                var visit_set_tag: bool = false
-                let mat_id: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_MAT_ID)
-                if mat_id < 0 {
-                    visit_set_tag = true
-                } else {
-                    let m_ok0: bool = mats != 0
-                    if m_ok0 && (mat_id < n_mats) {
-                        let mk: i32 = mem.load_i32(mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE)
-                        if mk == 6 {
-                            visit_set_tag = true
-                        }
-                    }
-                }
-                if visit_set_tag {
-                    let swp: usize = sh + layout.PBRT_SHAPE_SWAPS_HANDEDNESS
-                    let sw: i32 = mem.load_i32(swp)
-                    mem.store_i32(swp, sw | 2)
-                }
-            }
-        }
-        let i1: i32 = i + 1
-        if !(i1 < n_shapes) {
-            break
-        }
-        i = i1
-    }
-}
-
-fn volpath_tag_interface_shapes(sc: usize) {
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
-    let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
-    let shs: usize = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
-    let n_shs: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
-    volpath_tag_shape_arr(shs, n_shs, mats, n_mats)
-    let aux: usize = mem.load_usize(sc + layout.PBRT_SCENE_ACCEL_AUX)
-    if aux == 0 {
-        return
-    }
-    let prs: usize = mem.load_usize(aux + layout.PBRT_SCENE_AUX_PROTOTYPES)
-    let n_prs: i32 = mem.load_i32(aux + layout.PBRT_SCENE_AUX_N_PROTOTYPES)
-    let pr_ok0: bool = prs != 0
-    if !(pr_ok0 && (n_prs > 0)) {
-        return
-    }
-    var pi: i32 = 0
-    loop {
-        let pr: usize = mem.load_usize(prs + pi as i64 as usize * 8)
-        if pr != 0 {
-            let psh: usize = mem.load_usize(pr + layout.PBRT_PROTO_SHAPES)
-            let pnsh: i32 = mem.load_i32(pr + layout.PBRT_PROTO_N_SHAPES)
-            volpath_tag_shape_arr(psh, pnsh, mats, n_mats)
-        }
-        let pi1: i32 = pi + 1
-        if !(pi1 < n_prs) {
-            break
-        }
-        pi = pi1
-    }
-}
-
 fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_med: rec.Vec3f, wo_med: rec.Vec3f, med_id: i32, g_med: f64, lams: rec.F64x4, samp: usize, beta: rec.F64x4, r_p: rec.F64x4, has_iface: i32, bsdf_mode: i32, do_reg: i32, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize, prep_bsdf: usize, ray_time: f64) -> rec.F64x4 {
     let p_l_a: usize = mem.stack(8, 8)
     let sp_a: usize = mem.stack(8, 8)
@@ -1676,7 +1603,6 @@ pub fn render_volpath_film(sc: usize) -> bool {
     let x1: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
     let hi: i32 = bdpt.scene_has_interface(sc)
-    volpath_tag_interface_shapes(sc)
     let spp_r: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let nmed_r: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
     let ds_sampled: f64 = film_camera.camera_diff_scale(spp_r)

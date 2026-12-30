@@ -1443,58 +1443,8 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
     var v_fin: f64 = 0.0
     match kind {
         0 => {
-            let mat_s0: i32 = mem.load_i32(mp)
-            let al_s0: i32 = mem.load_i32(alp)
-            let sw_s0: i32 = mem.load_i32(swp)
-            let no_al_s: bool = al_s0 < 0
-            let if_sw_b: bool = (sw_s0 & 2) != 0
-            if (if_sw_b || (mat_s0 < 0)) && no_al_s {
-                let hsi: i32 = sphere_basic_intersect(shape, ro, rd, tmax, t_a, p_a, 0)
-                if hsi == 0 {
-                    return 0
-                }
-                let p_si: rec.Vec3f = codec.read_vec3f(p_a)
-                let g5_i: f64 = float_bits.gamma(5)
-                let apx_i: f64 = ffi.fabs_f64(p_si.x)
-                let apy_i: f64 = ffi.fabs_f64(p_si.y)
-                let apz_i: f64 = ffi.fabs_f64(p_si.z)
-                let ex_i: f64 = g5_i * apx_i
-                let ey_i: f64 = g5_i * apy_i
-                let pe_si: rec.Vec3f = linalg_shims.vec3_make(ex_i, ey_i, g5_i * apz_i)
-                let t_si: f64 = mem.load_f64(t_a)
-                let rev_i: i32 = mem.load_i32(rvp)
-                let in_med_i: i32 = mem.load_i32(imp)
-                let out_med_i: i32 = mem.load_i32(omp)
-                let do_flip_i: bool = ((rev_i ^ sw_s0) & 1) != 0
-                let nn_si: rec.Vec3f = linalg_shims.vec3_neg(p_si)
-                let n_obj_i: rec.Vec3f = if do_flip_i { nn_si } else { p_si }
-                let obj_i: rec.Vec3fVec3fResult = linalg_shims.point_bounds(p_si, pe_si)
-                let render_i: rec.Vec3fVec3fResult = transform_hit_bounds(m, obj_i.a, obj_i.b)
-                let n_w0_i: rec.Vec3f = mat4_apply_normal_inline(xfp + layout.TRANSFORM_INVERSE, n_obj_i)
-                let n_w_i: rec.Vec3f = intersection.normalize_interaction_direction(n_w0_i)
-                let wo0_i: rec.Vec3f = linalg_shims.vec3_neg(rd)
-                let wo_i: rec.Vec3f = intersection.normalize_interaction_direction(wo0_i)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, render_i.a)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_ERROR, render_i.b)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_WO, wo_i)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_NORMAL, n_w_i)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_SHADING_NORMAL, n_w_i)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DPDU, rec.zero_vec3f())
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DPDV, rec.zero_vec3f())
-                codec.write_vec2f(out_si + layout.SURFACE_INTERACTION_UV, rec.zero_vec2f())
-                mem.store_f64(out_si + layout.SURFACE_INTERACTION_T, t_si)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_MATERIAL, mat_s0)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_LIGHT, al_s0)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_MESH, -1)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_FACE, shape_id)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_INSIDE, in_med_i)
-                mem.store_i32(out_si + layout.SURFACE_INTERACTION_OUTSIDE, out_med_i)
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DNDU, rec.zero_vec3f())
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_DNDV, rec.zero_vec3f())
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_SHADING_DPDU, rec.zero_vec3f())
-                codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_SHADING_DPDV, rec.zero_vec3f())
-                return 1
-            }
+            // The tangent frame also determines the ray offset at a medium
+            // boundary. A radial normal can round to a different origin.
             let hs: i32 = sphere_basic_intersect(shape, ro, rd, tmax, t_a, p_a, phi_a)
             if hs == 0 {
                 return 0

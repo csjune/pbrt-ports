@@ -281,6 +281,27 @@ entry:
   %as_ok = fcmp olt float %adas, 0.125
   call void @p5_chk(i1 %as_ok)
 
+  ; A camera ray from bunny-cloud. A radial approximation of the interface
+  ; normal changes the y offset from just above 1.5 ULP to just below it.
+  %center = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -120.0, float -50.0)
+  call void @pbrt_xform_translate(%struct.Vec3f %center, ptr %f1)
+  store float 45.0, ptr %f2, align 4
+  store float -45.0, ptr %f3, align 4
+  store float 45.0, ptr %f4, align 4
+  %oblique = call %struct.Vec3f @pbrt_vec3_make(float f0xBD7F8761, float f0xBF7EECFB, float f0xBD89217E)
+  %iface_hit = call i32 @pbrt_shape_intersect(ptr %sh, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f %oblique, float 200.0, ptr %si)
+  %iface_ok = icmp eq i32 %iface_hit, 1
+  call void @p5_chk(i1 %iface_ok)
+  %iface_nyp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3, i32 1
+  %iface_ny = load float, ptr %iface_nyp, align 4
+  %normal_ok = fcmp oeq float %iface_ny, f0x3E8BEAB8
+  call void @p5_chk(i1 %normal_ok)
+  %iface_ray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %oblique)
+  %iface_y = extractvalue %struct.Ray %iface_ray, 0, 1
+  %origin_ok = fcmp oeq float %iface_y, f0xC2D767C1
+  call void @p5_chk(i1 %origin_ok)
+  call void @pbrt_xform_identity(ptr %f1)
+
   ; --- Disk radius=3, height=1, inner_r=0.5 ---
   store i32 1, ptr %f0, align 4
   store float 3.0, ptr %f2, align 4 ; p0: radius

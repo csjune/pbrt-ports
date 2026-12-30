@@ -1666,6 +1666,10 @@ entry_unused:""",
 
 def patch_test_phase5_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%iface_ny, f0x3FD17D5700000000", "%iface_ny, f0x3FD17D57851D0376",
+                     "test_phase5.ll oblique sphere interface iface_ny")
+    s = must_replace(s, "%iface_y, f0xC05AECF820000000", "%iface_y, f0xC05AECF79D99E667",
+                     "test_phase5.ll oblique sphere interface iface_y")
     s = must_replace(s, "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 80)",
                      "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 560)", "extreme curve scale")
     s = """declare double @llvm.fabs.f64(double) nounwind memory(none)

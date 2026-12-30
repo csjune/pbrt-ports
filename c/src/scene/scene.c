@@ -5112,20 +5112,14 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
     PbrtRNG tracking_rng;
 
     Vec3f cur_o  = pbrt_offset_ray_origin(p0, err0, n0, v3_sub(p1, p0));
+    i32 cur_med = med0;
+    SampledSpectrum tr = spec_splat(PBRT_F(1.0)), inv_w = spec_splat(PBRT_F(1.0));
+    const Float t_max = PBRT_F(1.0) - PBRT_SHADOW_EPS;
+
     Vec3f target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(cur_o, p1));
-    i32 cur_med  = med0;
-    SampledSpectrum tr = spec_splat(PBRT_F(1.0));
-
     for (i32 step = 0; step < 1024; ++step) {
-        Vec3f seg = v3_sub(target, cur_o);
-        Float dist2 = v3_len_sq(seg);
-        if (!(dist2 > PBRT_F(0.0)) || !cf_isfinite(dist2)) break;
-
-        Float dist  = cf_sqrt(dist2);
-        Vec3f dir = v3_scale(seg, PBRT_F(1.0) / dist);
-        Float t_max = dist * (PBRT_F(1.0) - PBRT_SHADOW_EPS);
-        if (!(t_max > PBRT_F(0.0))) break;
-
+        Vec3f dir = v3_sub(target, cur_o);
+        if (dir.x == 0 && dir.y == 0 && dir.z == 0) break;
         Ray ray = ray_make(cur_o, dir, time, cur_med);
         SurfaceInteraction si;
         Float t_hit = t_max;
@@ -5136,7 +5130,7 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
             return spec_zero();
 
         if (cur_med >= 0 && swl && (rng || get_1d)) {
-            Float seg_t = hit ? t_hit : dist;
+            Float seg_t = hit ? t_hit : t_max;
             const PbrtMedium *med = pbrt_medium_store_get_const(&s->media, cur_med);
             if (med && seg_t > PBRT_F(0.0)) {
                 if (!rng) {
@@ -5145,19 +5139,22 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
                     tracking_rng = pbrt_rng_from_samples(seq, offset);
                     rng = &tracking_rng;
                 }
-                tr = tr * pbrt_medium_tr_ratio(med, ray, seg_t, rng, swl);
+                // Match the rounded exit point of the unnormalized shadow ray.
+                ray.d = v3_sub(ray_at(ray, seg_t), cur_o);
+                if (!pbrt_medium_accumulate_tr(med, ray, rng, swl, &tr, &inv_w))
+                    return spec_zero();
             }
-            if (spec_is_zero(tr)) return spec_zero();
         }
-
         if (!hit) break;
 
-        cur_med = (v3_dot_normal(dir, si.n) > PBRT_F(0.0)) ? si.medium_outside : si.medium_inside;
-        cur_o   = pbrt_offset_ray_origin(si.p, si.p_err, si.n, dir);
+        cur_o = pbrt_offset_ray_origin(si.p, si.p_err, si.n, v3_sub(p1, si.p));
         if (v3_dot(v3_sub(target, cur_o), dir) <= PBRT_F(0.0)) break;
+        target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(cur_o, p1));
+        cur_med = v3_dot_normal(v3_sub(target, cur_o), si.n) > 0 ? si.medium_outside : si.medium_inside;
     }
 
-    return tr;
+    Float avg = spec_avg(inv_w);
+    return avg > 0 ? tr / spec_splat(avg) : spec_zero();
 }
 
 SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,

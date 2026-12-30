@@ -1882,10 +1882,15 @@ static bool ratio_track_cb(Vec3f p, PbrtMediumProps mp,
 
     SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
     SampledSpectrum vpdf = spec_splat(pdf);
-    st->Tr = (st->Tr * T_maj * sigma_n) / vpdf;
-    st->inv_w = (st->inv_w * T_maj * sigma_maj) / vpdf;
+    st->Tr *= T_maj * sigma_n / vpdf;
+    st->inv_w *= T_maj * sigma_maj / vpdf;
 
-    /* Russian roulette matching pbrt-v4 */
+    // An Integrator::Tr connection has one seed and no roulette.
+    if (!st->rng)
+        return !spec_is_zero(st->Tr) && !spec_is_zero(st->inv_w) &&
+               nvdb_spec_all_finite(st->Tr) && nvdb_spec_all_finite(st->inv_w);
+
+    /* Standalone segment estimator with Russian roulette. */
     Float w_avg = spec_avg(st->inv_w);
     if (!(w_avg > PBRT_F(0.0)) || spec_is_zero(st->Tr) || spec_has_nan(st->Tr) || spec_has_nan(st->inv_w)) {
         st->Tr = spec_zero();
@@ -1903,22 +1908,35 @@ static bool ratio_track_cb(Vec3f p, PbrtMediumProps mp,
     return true;
 }
 
+static bool ratio_track_segment(const PbrtMedium *m, Ray ray, Float t_max, PbrtRNG *rng,
+                                const SampledWavelengths *swl, RatioTrackCtx *st) {
+    Float u0 = pbrt_rng_float(rng);
+    SampledSpectrum tail = pbrt_sample_t_maj(m, ray, t_max, u0, rng, swl, ratio_track_cb, st);
+    if (!(tail[0] > PBRT_F(0.0))) return false;
+    SampledSpectrum weight = tail / spec_splat(tail[0]);
+    st->Tr *= weight;
+    st->inv_w *= weight;
+    return !spec_is_zero(st->Tr) && !spec_is_zero(st->inv_w) &&
+           nvdb_spec_all_finite(st->Tr) && nvdb_spec_all_finite(st->inv_w);
+}
+
+bool pbrt_medium_accumulate_tr(const PbrtMedium *m, Ray ray, PbrtRNG *rng,
+                               const SampledWavelengths *swl, SampledSpectrum *tr,
+                               SampledSpectrum *inv_w) {
+    RatioTrackCtx st = { *tr, *inv_w, nullptr };
+    if (!ratio_track_segment(m, ray, PBRT_F(1.0), rng, swl, &st)) return false;
+    *tr = st.Tr;
+    *inv_w = st.inv_w;
+    return true;
+}
+
 SampledSpectrum pbrt_medium_tr_ratio(const PbrtMedium *m, Ray ray, Float t_max,
                                      PbrtRNG *rng, const SampledWavelengths *swl) {
     if (!m || !rng || !swl) return spec_splat(PBRT_F(1.0));
     RatioTrackCtx st = { spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)), rng };
-    Float u0 = pbrt_rng_float(rng);
-    SampledSpectrum T_rem = pbrt_sample_t_maj(m, ray, t_max, u0, rng, swl, ratio_track_cb, &st);
-    if (!(T_rem[0] > PBRT_F(0.0))) {
-        st.Tr = spec_zero();
-    } else {
-        SampledSpectrum vt0 = spec_splat(T_rem[0]);
-        st.Tr = (st.Tr * T_rem) / vt0;
-        st.inv_w = (st.inv_w * T_rem) / vt0;
-    }
+    if (!ratio_track_segment(m, ray, t_max, rng, swl, &st)) return spec_zero();
     Float w_avg = spec_avg(st.inv_w);
-    if (!(w_avg > PBRT_F(0.0)) || spec_has_nan(st.Tr))
-        return spec_zero();
+    if (!(w_avg > PBRT_F(0.0))) return spec_zero();
     return st.Tr / spec_splat(w_avg);
 }
 

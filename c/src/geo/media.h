@@ -298,6 +298,12 @@ PbrtNvdbStepStatus pbrt_nvdb_sample_t_maj_volpath(const PbrtMedium *m, Ray ray, 
                                                   SampledSpectrum *out_sigma_s,
                                                   Float *out_g);
 
+// Update a BDPT/MLT connection on ray[0,1]. Divide by avg(inv_w) only
+// after the last segment. False means the entire contribution is zero.
+bool pbrt_medium_accumulate_tr(const PbrtMedium *m, Ray ray, PbrtRNG *rng,
+                               const SampledWavelengths *swl, SampledSpectrum *tr,
+                               SampledSpectrum *inv_w);
+
 /* #535-safe ratio-tracking transmittance estimator over [0, t_max] (with Russian roulette). */
 SampledSpectrum pbrt_medium_tr_ratio(const PbrtMedium *m, Ray ray, Float t_max,
                                      PbrtRNG *rng, const SampledWavelengths *swl);

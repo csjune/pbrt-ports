@@ -433,6 +433,38 @@ static Float tracking_next(void *ctx) {
     return pbrt_rng_float(&s->rng);
 }
 
+/* With zero extinction at 400 nm there are no random collisions. The
+   three other wavelengths expose any per-segment PDF normalization. */
+static void test_connection_transmittance(void) {
+    const char *src =
+        "MakeNamedMedium \"a\" \"string type\" \"homogeneous\" \"spectrum sigma_a\" [400 0 500 0.25 600 0.5 700 1] \"rgb sigma_s\" [0 0 0]\n"
+        "MakeNamedMedium \"b\" \"string type\" \"homogeneous\" \"spectrum sigma_a\" [400 0 500 0.25 600 0.5 700 1] \"rgb sigma_s\" [0 0 0]\n"
+        "WorldBegin\n"
+        "Material \"interface\"\n"
+        "MediumInterface \"a\" \"b\"\n"
+        "Shape \"disk\" \"float height\" [1]\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "connection.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    Vec3f zero = vec3(0, 0, 0);
+    SampledWavelengths swl = { .lambda = {400, 500, 600, 700}, .pdf = {1, 1, 1, 1} };
+    TrackingSampler tracking = {0, pbrt_rng_make(13, 37)};
+    SampledSpectrum tr = pbrt_scene_tr_visibility_sampled(
+        &scene, zero, zero, zero, 0, vec3(0, 0, 2), zero, zero, 0, &swl,
+        tracking_next, &tracking, PBRT_F(0.5));
+    EXPECT_EQ_I64(tracking.calls, 2);
+    SampledSpectrum sigma = {0, PBRT_F(0.25), PBRT_F(0.5), 1};
+    SampledSpectrum ref = pbrt_fast_exp4(-sigma) *
+                          pbrt_fast_exp4(sigma * spec_splat(PBRT_SHADOW_EPS - 1));
+    ref /= spec_splat(spec_avg(ref));
+    for (i32 i = 0; i < 4; ++i)
+        EXPECT_NEAR_F32(tr[i], ref[i], PBRT_F(2e-6));
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_synthetic_cornell_and_queries(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
@@ -1345,6 +1377,7 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(connection_transmittance);
         TEST_RUN(camera_matrix_order);
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);

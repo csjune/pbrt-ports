@@ -2674,7 +2674,7 @@ fn sampleTMajGeneric(
 const RatioTrackCtx = struct {
     Tr: SampledSpectrum,
     inv_w: SampledSpectrum,
-    rng: *PbrtRNG,
+    rng: ?*PbrtRNG,
 };
 
 fn ratioTrackCb(
@@ -2694,10 +2694,15 @@ fn ratioTrackCb(
 
     const sigma_n = spec.specClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
     const vpdf = spec.specSplat(pdf);
-    st.Tr = (st.Tr * T_maj * sigma_n) / vpdf;
-    st.inv_w = (st.inv_w * T_maj * sigma_maj) / vpdf;
+    st.Tr *= T_maj * sigma_n / vpdf;
+    st.inv_w *= T_maj * sigma_maj / vpdf;
 
-    // Russian roulette matching pbrt-v4
+    // An Integrator::Tr connection has one seed and no roulette.
+    if (st.rng == null)
+        return !spec.specIsZero(st.Tr) and !spec.specIsZero(st.inv_w) and
+            specAllFinite(st.Tr) and specAllFinite(st.inv_w);
+
+    // Standalone segment estimator with Russian roulette.
     const w_avg = spec.specAvg(st.inv_w);
     if (!(w_avg > 0.0) or spec.specIsZero(st.Tr) or spec.specHasNan(st.Tr) or spec.specHasNan(st.inv_w)) {
         st.Tr = spec.specZero();
@@ -2706,12 +2711,47 @@ fn ratioTrackCb(
     const est = st.Tr / spec.specSplat(w_avg);
     if (spec.specMaxComp(est) < 0.05) {
         const q: Float = 0.75;
-        if (st.rng.nextFloat() < q) {
+        if (st.rng.?.nextFloat() < q) {
             st.Tr = spec.specZero();
             return false;
         }
         st.Tr = st.Tr / spec.specSplat(1.0 - q);
     }
+    return true;
+}
+
+fn ratioTrackSegment(
+    med: *const Medium,
+    ray: Ray,
+    t_max: Float,
+    rng: *PbrtRNG,
+    swl: *const SampledWavelengths,
+    st: *RatioTrackCtx,
+) bool {
+    const u_init = rng.nextFloat();
+    const tail = sampleTMaj(med, ray, t_max, u_init, rng, swl, st, ratioTrackCb);
+    if (!(tail[0] > 0.0)) return false;
+    const weight = tail / spec.specSplat(tail[0]);
+    st.Tr *= weight;
+    st.inv_w *= weight;
+    return !spec.specIsZero(st.Tr) and !spec.specIsZero(st.inv_w) and
+        specAllFinite(st.Tr) and specAllFinite(st.inv_w);
+}
+
+/// Update a BDPT/MLT connection on ray[0,1]. Divide by avg(inv_w) only
+/// after the last segment. False means the entire contribution is zero.
+pub fn accumulateTr(
+    med: *const Medium,
+    ray: Ray,
+    rng: *PbrtRNG,
+    swl: *const SampledWavelengths,
+    tr: *SampledSpectrum,
+    inv_w: *SampledSpectrum,
+) bool {
+    var st = RatioTrackCtx{ .Tr = tr.*, .inv_w = inv_w.*, .rng = null };
+    if (!ratioTrackSegment(med, ray, 1.0, rng, swl, &st)) return false;
+    tr.* = st.Tr;
+    inv_w.* = st.inv_w;
     return true;
 }
 
@@ -2728,17 +2768,9 @@ pub fn mediumTrRatio(
         .inv_w = spec.specSplat(1.0),
         .rng = rng,
     };
-    const u_init = rng.nextFloat();
-    const T_rem = sampleTMaj(med, ray, t_max, u_init, rng, swl, &st, ratioTrackCb);
-    if (!(T_rem[0] > 0.0)) {
-        st.Tr = spec.specZero();
-    } else {
-        const vt0 = spec.specSplat(T_rem[0]);
-        st.Tr = (st.Tr * T_rem) / vt0;
-        st.inv_w = (st.inv_w * T_rem) / vt0;
-    }
+    if (!ratioTrackSegment(med, ray, t_max, rng, swl, &st)) return spec.specZero();
     const w_avg = spec.specAvg(st.inv_w);
-    if (!(w_avg > 0.0) or spec.specHasNan(st.Tr))
+    if (!(w_avg > 0.0))
         return spec.specZero();
     return st.Tr / spec.specSplat(w_avg);
 }

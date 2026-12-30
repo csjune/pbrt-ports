@@ -599,22 +599,17 @@ pub const Scene = struct {
     ) SampledSpectrum {
         var tracking_rng: ?PbrtRNG = null;
         var cur_o = vm.offsetRayOrigin(p0, err0, n0, p1.sub(p0));
-        const target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
+        var target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
         var cur_med = med0;
         var tr = spec.specSplat(1.0);
+        var inv_w = spec.specSplat(1.0);
+        const t_max = 1.0 - types.shadow_eps;
 
-        var step: u32 = 0;
+        var step: i32 = 0;
         while (step < (1 << 20)) : (step += 1) {
-            const seg = target.sub(cur_o);
-            const dist2 = seg.lenSq();
-            if (!(dist2 > 0.0) or !m.cfIsfinite(dist2)) break;
-
-            const dist = m.cfSqrt(dist2);
-            const dir = seg.scale(1.0 / dist);
-            const t_max = dist * (1.0 - types.shadow_eps);
-            if (!(t_max > 0.0)) break;
-
-            const ray = Ray.init(cur_o, dir, time, cur_med);
+            const dir = target.sub(cur_o);
+            if (dir.x == 0 and dir.y == 0 and dir.z == 0) break;
+            var ray = Ray.init(cur_o, dir, time, cur_med);
             const maybe_hit = self.accel.intersect(
                 ray,
                 t_max,
@@ -627,31 +622,31 @@ pub const Scene = struct {
                 if (!self.materials.isTransparent(h.si.material_id)) return spec.specZero();
             }
 
-            if (cur_med >= 0) {
-                const seg_t = if (maybe_hit) |h| h.t_hit else dist;
+            if (self.media.getConst(cur_med)) |med| {
                 // Preserve caller-provided streams. BDPT and MLT use one
                 // sampler seed for the entire connection, only if needed.
-                if (seg_t > 0.0 and m.cfIsfinite(seg_t) and self.media.getConst(cur_med) != null) {
-                    const rng = if (@TypeOf(source) == *PbrtRNG) source else blk: {
-                        if (tracking_rng == null) tracking_rng = PbrtRNG.fromSampler(source);
-                        break :blk &tracking_rng.?;
-                    };
-                    self.accumulateMediumTr(cur_med, ray, seg_t, rng, swl, &tr);
-                }
-                if (spec.specIsZero(tr)) return spec.specZero();
+                const rng = if (@TypeOf(source) == *PbrtRNG) source else blk: {
+                    if (tracking_rng == null) tracking_rng = PbrtRNG.fromSampler(source);
+                    break :blk &tracking_rng.?;
+                };
+                // Match the rounded exit point of the unnormalized shadow ray.
+                const seg_t = if (maybe_hit) |h| h.t_hit else t_max;
+                ray.d = ray.at(seg_t).sub(cur_o);
+                if (!media.accumulateTr(med, ray, rng, swl, &tr, &inv_w)) return spec.specZero();
             }
 
             const info = maybe_hit orelse break;
-
-            cur_med = if (Vec3.dotNormal(dir, info.si.n) > 0.0)
+            cur_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, p1.sub(info.si.p));
+            if (Vec3.dot(target.sub(cur_o), dir) <= 0.0) break;
+            target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
+            cur_med = if (Vec3.dotNormal(target.sub(cur_o), info.si.n) > 0.0)
                 info.si.medium_outside
             else
                 info.si.medium_inside;
-            cur_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, dir);
-            if (Vec3.dot(target.sub(cur_o), dir) <= 0.0) break;
         }
 
-        return tr;
+        const avg = spec.specAvg(inv_w);
+        return if (avg > 0.0) tr / spec.specSplat(avg) else spec.specZero();
     }
 
     /// Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
@@ -6121,6 +6116,29 @@ const test_scene_full =
     \\AttributeEnd
     \\
 ;
+
+test "connection transmittance normalizes once across media and clips the endpoint" {
+    // At 400 nm no collision is possible. Other channels still attenuate.
+    const src =
+        \\MakeNamedMedium "a" "string type" "homogeneous" "spectrum sigma_a" [400 0 500 0.25 600 0.5 700 1] "rgb sigma_s" [0 0 0]
+        \\MakeNamedMedium "b" "string type" "homogeneous" "spectrum sigma_a" [400 0 500 0.25 600 0.5 700 1] "rgb sigma_s" [0 0 0]
+        \\WorldBegin
+        \\Material "interface"
+        \\MediumInterface "a" "b"
+        \\Shape "disk" "float height" [1]
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(std.testing.allocator, src, "connection.pbrt", SceneOverrides.default(), &perr);
+    defer scene.deinit();
+    const zero = Vec3.init(0, 0, 0);
+    const swl = SampledWavelengths{ .lambda = .{ 400, 500, 600, 700 } };
+    var rng = PbrtRNG.init(13, 37);
+    const tr = scene.trVisibilityOffset(zero, zero, zero, 0, Vec3.init(0, 0, 2), zero, zero, 0, &swl, &rng, shapes.alpha_u_hash);
+    const sigma = SampledSpectrum{ 0, 0.25, 0.5, 1 };
+    var ref = vm.fastExp4(-sigma) * vm.fastExp4(sigma * spec.specSplat(types.shadow_eps - 1));
+    ref /= spec.specSplat(spec.specAvg(ref));
+    inline for (0..4) |i| try std.testing.expectApproxEqAbs(ref[i], tr[i], 2e-6);
+}
 
 test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vertex Drop & zero leaks" {
     const t = std.testing;

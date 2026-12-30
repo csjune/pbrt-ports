@@ -2014,6 +2014,32 @@ fn test_image_coordinates() {
     c_end()
 }
 
+fn test_conductor_reflectance() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    c_begin(mem.literal("core/conductor_reflectance"))
+    scene.scene_init(sc)
+    parser.parse_scene_file(mem.literal("tests/data/conductor-reflectance.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    c_check(nm == 9)
+    if nm == 9 {
+        let tex = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let n = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
+        let lams = rec.F32x4 { x: 430.0 as f32, y: 520.0 as f32, z: 610.0 as f32, w: 680.0 as f32 }
+        // Each literal must produce the same spectral k as a named constant.
+        var i: i32 = 1
+        while i < nm {
+            let a = bxdf.bsdf_f(mats, i, tex, n, rec.zero_vec2f(), n, n, lams)
+            let b = bxdf.bsdf_f(mats, i + 1, tex, n, rec.zero_vec2f(), n, n, lams)
+            c_check(b.x > 0.0 as f32)
+            chk_spec4_eq(a, b)
+            i = i + 2
+        }
+    }
+    scene.scene_free(sc)
+    c_end()
+}
+
 fn test_coated_conductor_roughness() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
@@ -4641,6 +4667,7 @@ pub fn test_core_all() {
     test_illuminant_conversion()
     test_conductor_walk()
     test_layered_streams()
+    test_conductor_reflectance()
     test_coated_conductor_roughness()
     test_image_coordinates()
     test_reg_coated_thick0()

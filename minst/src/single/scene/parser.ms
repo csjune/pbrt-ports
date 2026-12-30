@@ -2055,20 +2055,18 @@ fn parse_matrix16(lex: usize, out_xf: usize) {
     linalg_shims.mat4_transpose(inverse, out_xf + layout.TRANSFORM_INVERSE)
 }
 
-fn cond_refl_to_k1(r_in: f32) -> f32 {
-    let r: f32 = float_bits.clampf(r_in, 0.0 as f32, 0.9999 as f32)
-    let omr: f32 = 1.0 as f32 - r
-    let sr: f32 = ffi.sqrt_f32(r)
-    let somr: f32 = ffi.sqrt_f32(omr)
-    return (2.0 as f32 * sr) / somr
-}
-
-fn cond_refl_to_k(rgb: rec.Vec3f) -> rec.Vec3f {
-    let kx: f32 = cond_refl_to_k1(rgb.x)
-    let ky: f32 = cond_refl_to_k1(rgb.y)
-    let kz: f32 = cond_refl_to_k1(rgb.z)
-    let v: rec.Vec3f = linalg_shims.vec3_make(kx, ky, kz)
-    return v
+// The nonlinear conversion from reflectance to k operates on the sampled
+// albedo spectrum, including when the reflectance is an RGB literal.
+fn conductor_reflectance_texture(sc: usize, pl: usize, space: usize, existing: i32, grey: rec.Vec3f) -> i32 {
+    if existing >= 0 {
+        return existing
+    }
+    let tex = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
+    mem.fill(tex, 0, layout.PBRT_TEXTURE_SIZE)
+    let name = mem.literal("reflectance")
+    codec.write_vec3f(tex + layout.PBRT_TEXTURE_VALUE, lexer.pl_get_vec3(pl, name, grey))
+    mem.store_usize(tex + layout.PBRT_TEXTURE_RGB_SPACE, literal_rgb_space(pl, name, space))
+    return scene.scene_add_texture(sc, tex)
 }
 
 // A per-axis literal overrides a shared texture too. Resolve its key before
@@ -2253,13 +2251,9 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
             var ce: rec.Vec3f = rec.zero_vec3f()
             var ck: rec.Vec3f = rec.zero_vec3f()
             if c_no_ek && (c_p_ref != 0) {
-                let c_ref_v: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("reflectance"), grey)
-                let c_ref_v_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
-                mem.store_usize(rgb1_slot, c_ref_v_cs)
-                let ce_ref: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 1.0 as f32, 1.0 as f32)
-                let ck_ref: rec.Vec3f = cond_refl_to_k(c_ref_v)
-                ce = ce_ref
-                ck = ck_ref
+                let reflection = conductor_reflectance_texture(sc, pl, rgb_cs, tid_r, grey)
+                mem.store_i32(f1, reflection)
+                ce = linalg_shims.vec3_make(1.0, 1.0, 1.0)
             } else {
                 let curve_eta: i32 = conductor_curve(ctx, c_p_eta, mem.literal("metal-Cu-eta"), mat, 0)
                 let curve_k: i32 = conductor_curve(ctx, c_p_k, mem.literal("metal-Cu-k"), mat, 1)
@@ -2371,13 +2365,9 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                             var cce: rec.Vec3f = rec.zero_vec3f()
                             var cck: rec.Vec3f = rec.zero_vec3f()
                             if cc_no_ek && (cc_pr != 0) {
-                                let cc_ref_v: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("reflectance"), grey)
-                                let cc_ref_v_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
-                                mem.store_usize(rgb1_slot, cc_ref_v_cs)
-                                let cce_r: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 1.0 as f32, 1.0 as f32)
-                                let cck_r: rec.Vec3f = cond_refl_to_k(cc_ref_v)
-                                cce = cce_r
-                                cck = cck_r
+                                let reflection = conductor_reflectance_texture(sc, pl, rgb_cs, tid_r, grey)
+                                mem.store_i32(f1, reflection)
+                                cce = linalg_shims.vec3_make(1.0, 1.0, 1.0)
                             } else {
                                 let cc_pe: usize = if cc_ne1 { cc_pe0 } else { cc_pe1 }
                                 let cc_pk: usize = if cc_nk1 { cc_pk0 } else { cc_pk1 }

@@ -2989,6 +2989,50 @@ done:
   ret void
 }
 
+@n_conductor_reflectance = private unnamed_addr constant [27 x i8] c"core/conductor_reflectance\00"
+@k_conductor_reflectance = private unnamed_addr constant [38 x i8] c"tests/data/conductor-reflectance.pbrt\00"
+
+define internal void @test_conductor_reflectance() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @c_begin(ptr @n_conductor_reflectance)
+  call void @pbrt_scene_init(ptr %sc)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @k_conductor_reflectance, ptr %sc)
+  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nm = load i32, ptr %nm_p, align 4
+  %valid = icmp eq i32 %nm, 9
+  call void @c_check(i1 %valid)
+  br i1 %valid, label %setup, label %done
+
+setup:
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mat_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %tex = load ptr, ptr %tex_p, align 8
+  %mats = load ptr, ptr %mat_p, align 8
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %lams = fadd <4 x float> zeroinitializer, <float 430.0, float 520.0, float 610.0, float 680.0>
+  br label %compare
+
+compare:
+  ; Each literal must produce the same spectral k as a named constant.
+  %i = phi i32 [ 1, %setup ], [ %next, %compare ]
+  %j = add nuw nsw i32 %i, 1
+  %a = call <4 x float> @pbrt_bsdf_f(ptr %mats, i32 %i, ptr %tex, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %n, <4 x float> %lams)
+  %b = call <4 x float> @pbrt_bsdf_f(ptr %mats, i32 %j, ptr %tex, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %n, <4 x float> %lams)
+  %first = extractelement <4 x float> %b, i32 0
+  %pos = fcmp ogt float %first, 0.0
+  call void @c_check(i1 %pos)
+  call void @chk_spec4_eq(<4 x float> %a, <4 x float> %b)
+  %next = add nuw nsw i32 %i, 2
+  %more = icmp slt i32 %next, %nm
+  br i1 %more, label %compare, label %done
+
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_coated_conductor_roughness() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -7328,6 +7372,7 @@ entry:
   call void @test_illuminant_conversion()
   call void @test_conductor_walk()
   call void @test_layered_streams()
+  call void @test_conductor_reflectance()
   call void @test_coated_conductor_roughness()
   call void @test_image_coordinates()
   call void @test_reg_coated_thick0()

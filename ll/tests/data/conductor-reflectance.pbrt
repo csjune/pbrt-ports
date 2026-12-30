@@ -1,0 +1,13 @@
+WorldBegin
+Texture "copper" "spectrum" "constant" "rgb value" [0.9 0.45 0.12]
+Texture "gray" "spectrum" "constant" "rgb value" [0.04 0.04 0.04]
+Texture "silver" "spectrum" "constant" "rgb value" [1 1 1]
+Texture "tint" "spectrum" "constant" "rgb value" [0.2 0.75 0.4]
+Material "conductor" "rgb reflectance" [0.9 0.45 0.12] "float roughness" 0.25
+Material "conductor" "texture reflectance" "copper" "float roughness" 0.25
+Material "coatedconductor" "rgb reflectance" [0.04 0.04 0.04] "float interface.roughness" 0.125 "float conductor.roughness" 0.25
+Material "coatedconductor" "texture reflectance" "gray" "float interface.roughness" 0.125 "float conductor.roughness" 0.25
+Material "conductor" "rgb reflectance" [1 1 1] "float roughness" 0.25
+Material "conductor" "texture reflectance" "silver" "float roughness" 0.25
+Material "coatedconductor" "rgb reflectance" [0.2 0.75 0.4] "float interface.roughness" 0.125 "float conductor.roughness" 0.25
+Material "coatedconductor" "texture reflectance" "tint" "float interface.roughness" 0.125 "float conductor.roughness" 0.25

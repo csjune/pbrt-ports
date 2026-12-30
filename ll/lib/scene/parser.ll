@@ -3742,27 +3742,25 @@ inv_done:
 ; Material Builder (shared by Material & MakeNamedMaterial)
 ; ============================================================================
 
-define internal float @cond_refl_to_k1(float %r_in) nounwind memory(none) alwaysinline {
+; Convert reflectance to k only after sampling its albedo spectrum. A literal
+; RGB reflectance must take the same path as a named constant texture.
+define internal i32 @conductor_reflectance_texture(ptr %sc, ptr %pl, ptr %space, i32 %existing, %struct.Vec3f %grey) nounwind {
 entry:
-  %r = call float @pbrt_clampf(float %r_in, float 0.0, float f0x3F7FF972) ; [0, 0.9999]
-  %omr = fsub float 1.0, %r
-  %sr = call float @llvm.sqrt.f32(float %r)
-  %somr = call float @llvm.sqrt.f32(float %omr)
-  %num = fmul float 2.0, %sr
-  %k = fdiv float %num, %somr
-  ret float %k
-}
-
-define internal %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %rgb) nounwind memory(none) alwaysinline {
-entry:
-  %rx = extractvalue %struct.Vec3f %rgb, 0
-  %ry = extractvalue %struct.Vec3f %rgb, 1
-  %rz = extractvalue %struct.Vec3f %rgb, 2
-  %kx = call float @cond_refl_to_k1(float %rx)
-  %ky = call float @cond_refl_to_k1(float %ry)
-  %kz = call float @cond_refl_to_k1(float %rz)
-  %v = call %struct.Vec3f @pbrt_vec3_make(float %kx, float %ky, float %kz)
-  ret %struct.Vec3f %v
+  %tex = alloca %struct.PbrtTexture, align 8
+  %found = icmp sge i32 %existing, 0
+  br i1 %found, label %reuse, label %add
+reuse:
+  ret i32 %existing
+add:
+  store %struct.PbrtTexture zeroinitializer, ptr %tex, align 8
+  %rgb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_reflectance, %struct.Vec3f %grey)
+  %cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %space)
+  %value = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 2
+  %input_space = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 9
+  store %struct.Vec3f %rgb, ptr %value, align 4
+  store ptr %cs, ptr %input_space, align 8
+  %id = call i32 @pbrt_scene_add_texture(ptr %sc, ptr %tex)
+  ret i32 %id
 }
 
 ; A per-axis literal overrides a shared texture too. Resolve its key before
@@ -4007,11 +4005,8 @@ m_cond:
   %c_use_ref = and i1 %c_no_ek, %c_has_ref
   br i1 %c_use_ref, label %m_cond_ref, label %m_cond_ek
 m_cond_ref:
-  %c_ref_v = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_reflectance, %struct.Vec3f %grey)
-  %c_ref_v_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %rgb_cs)
-  store ptr %c_ref_v_cs, ptr %rgb1_slot, align 8
-  %ce_ref = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
-  %ck_ref = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %c_ref_v)
+  %cond_refl = call i32 @conductor_reflectance_texture(ptr %sc, ptr %pl, ptr %rgb_cs, i32 %tid_r, %struct.Vec3f %grey)
+  store i32 %cond_refl, ptr %f1, align 4
   br label %m_cond_st
 m_cond_ek:
   %curve_eta = call i32 @conductor_curve(ptr %ctx, ptr %c_p_eta, ptr @k_cu_eta, ptr %mat, i32 0)
@@ -4027,8 +4022,8 @@ m_cond_ek:
   store ptr %ck_ek_cs, ptr %rgb1_slot, align 8
   br label %m_cond_st
 m_cond_st:
-  %ce = phi %struct.Vec3f [ %ce_ref, %m_cond_ref ], [ %ce_ek, %m_cond_ek ]
-  %ck = phi %struct.Vec3f [ %ck_ref, %m_cond_ref ], [ %ck_ek, %m_cond_ek ]
+  %ce = phi %struct.Vec3f [ { float 1.0, float 1.0, float 1.0 }, %m_cond_ref ], [ %ce_ek, %m_cond_ek ]
+  %ck = phi %struct.Vec3f [ zeroinitializer, %m_cond_ref ], [ %ck_ek, %m_cond_ek ]
   store %struct.Vec3f %ce, ptr %f4, align 4
   store %struct.Vec3f %ck, ptr %f5, align 4
   call void @parse_surface_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr %mat)
@@ -4147,11 +4142,8 @@ m_cc:
   %cc_use_ref = and i1 %cc_no_ek, %cc_has_r
   br i1 %cc_use_ref, label %m_cc_ref, label %m_cc_ek
 m_cc_ref:
-  %cc_ref_v = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_reflectance, %struct.Vec3f %grey)
-  %cc_ref_v_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %rgb_cs)
-  store ptr %cc_ref_v_cs, ptr %rgb1_slot, align 8
-  %cce_r = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
-  %cck_r = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %cc_ref_v)
+  %cc_refl = call i32 @conductor_reflectance_texture(ptr %sc, ptr %pl, ptr %rgb_cs, i32 %tid_r, %struct.Vec3f %grey)
+  store i32 %cc_refl, ptr %f1, align 4
   br label %m_cc_st
 m_cc_ek:
   %cc_pe = select i1 %cc_ne1, ptr %cc_pe0, ptr %cc_pe1
@@ -4173,8 +4165,8 @@ m_cc_ek:
   store ptr %cck_e_cs, ptr %rgb1_slot, align 8
   br label %m_cc_st
 m_cc_st:
-  %cce = phi %struct.Vec3f [ %cce_r, %m_cc_ref ], [ %cce_e, %m_cc_ek ]
-  %cck = phi %struct.Vec3f [ %cck_r, %m_cc_ref ], [ %cck_e, %m_cc_ek ]
+  %cce = phi %struct.Vec3f [ { float 1.0, float 1.0, float 1.0 }, %m_cc_ref ], [ %cce_e, %m_cc_ek ]
+  %cck = phi %struct.Vec3f [ zeroinitializer, %m_cc_ref ], [ %cck_e, %m_cc_ek ]
   %cca_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_albedo)
   call i1 @attach_material_curve(ptr %ctx, ptr %mat, ptr %cca_curve, i32 3)
   %cca = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_albedo, %struct.Vec3f %blk)

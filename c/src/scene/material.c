@@ -968,10 +968,9 @@ bool pbrt_material_eval_bsdf(const PbrtMaterialStore *store,
                              m->coated_conductor.conductor_eta_tex,
                              m->coated_conductor.conductor_k_tex,
                              m->coated_conductor.reflectance_tex, &ce, &ck);
-        /* Relative complex IOR inside dielectric coating (v4/src/pbrt/materials.cpp:375-376) */
-        Float inv_ieta = PBRT_F(1.0) / ieta;
-        ce = ce * inv_ieta;
-        ck = ck * inv_ieta;
+        // Divide each channel directly, as in CoatedConductorMaterial::GetBxDF.
+        ce /= spec_splat(ieta);
+        ck /= spec_splat(ieta);
 
         TrowbridgeReitz cond_tr = m->coated_conductor.baked_cond_tr_valid
                                   ? m->coated_conductor.baked_cond_tr

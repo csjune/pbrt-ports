@@ -567,9 +567,9 @@ static void test_coated_diffuse_and_conductor(void) {
     }
     EXPECT_TRUE(cd_valid > 0);
 
-    /* CoatedConductor: explicit eta=3.0, k=4.5 under ieta=1.5 -> relative (2.0, 3.0) */
-    i32 ts_ce = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(3.0)));
-    i32 ts_ck = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(4.5)));
+    // Both ratios distinguish division from multiplying by a rounded reciprocal.
+    i32 ts_ce = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(0.625)));
+    i32 ts_ck = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(5.0)));
     i32 tf_cr = pbrt_tex_add_float_constant(&ts, PBRT_F(0.16)); /* alpha = 0.4 */
     i32 m_cc = pbrt_mat_add_coated_conductor(&ms, tf_check, tf_check, pbrt_spec_constant(PBRT_F(1.5)),
                                              tf_cr, tf_cr, ts_ce, ts_ck, -1,
@@ -581,8 +581,10 @@ static void test_coated_diffuse_and_conductor(void) {
     EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.top_eta, PBRT_F(1.5), PBRT_F(1e-6));
     EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.top_tr.alpha_x, PBRT_F(0.6), PBRT_F(1e-5));
     EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.bottom_tr.alpha_x, PBRT_F(0.4), PBRT_F(1e-5));
-    EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.bottom_r_or_eta[0], PBRT_F(2.0), PBRT_F(1e-5));
-    EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.bottom_k[0], PBRT_F(3.0), PBRT_F(1e-5));
+    for (i32 lane = 0; lane < 4; ++lane) {
+        EXPECT_TRUE(bsdf_cc.bxdf.layered.bottom_r_or_eta[lane] == PBRT_F(0.625) / PBRT_F(1.5));
+        EXPECT_TRUE(bsdf_cc.bxdf.layered.bottom_k[lane] == PBRT_F(5.0) / PBRT_F(1.5));
+    }
     EXPECT_NEAR_F32(bsdf_cc.bxdf.layered.thickness, PBRT_F(0.01), PBRT_F(1e-6));
 
     /* CoatedConductor via reflectance remap (R=0.64 -> eta=1, k=8/3, divided by ieta=2.0 -> 0.5, 4/3) */

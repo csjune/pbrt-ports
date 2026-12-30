@@ -1619,10 +1619,9 @@ pub const MaterialStore = struct {
                     cc.conductor_k_tex,
                     cc.reflectance_tex,
                 );
-                // Relative complex IOR inside dielectric coating (v4/src/pbrt/materials.cpp:375-376)
-                const inv_ieta = spec.specSplat(1.0 / ieta);
-                const ce = ek.eta * inv_ieta;
-                const ck = ek.k * inv_ieta;
+                // Divide each channel directly, as in CoatedConductorMaterial::GetBxDF.
+                const ce = ek.eta / spec.specSplat(ieta);
+                const ck = ek.k / spec.specSplat(ieta);
 
                 const cond_tr = if (cc.baked_cond_tr_valid)
                     cc.baked_cond_tr
@@ -2132,8 +2131,9 @@ test "CoatedDiffuse & CoatedConductor relative IOR division, render_seed, and fA
     const t_thick = try ts.addFloatConstant(alloc, 0.25);
     const t_alb = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(0.2));
     const t_g = try ts.addFloatConstant(alloc, 0.3);
-    const t_ceta = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(0.3));
-    const t_ck = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(3.0));
+    // Both ratios distinguish division from multiplying by a rounded reciprocal.
+    const t_ceta = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(0.625));
+    const t_ck = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(5.0));
 
     const m_cd = try ms.addCoatedDiffuse(
         alloc,
@@ -2195,8 +2195,8 @@ test "CoatedDiffuse & CoatedConductor relative IOR division, render_seed, and fA
     const bsdf_cc = ms.evalBsdf(&ts, m_cc, &si, &swl, -1.0, true, .radiance, null).?;
     try t.expectEqual(@as(u32, 0x12345678), bsdf_cc.bxdf.coated_conductor.seed);
     inline for (0..4) |lane| {
-        try t.expectApproxEqAbs(@as(Float, 0.3 / 1.5), bsdf_cc.bxdf.coated_conductor.bottom_r_or_eta[lane], tol);
-        try t.expectApproxEqAbs(@as(Float, 3.0 / 1.5), bsdf_cc.bxdf.coated_conductor.bottom_k[lane], tol);
+        try t.expectEqual(@as(Float, 0.625 / 1.5), bsdf_cc.bxdf.coated_conductor.bottom_r_or_eta[lane]);
+        try t.expectEqual(@as(Float, 5.0 / 1.5), bsdf_cc.bxdf.coated_conductor.bottom_k[lane]);
     }
     var cc_valid_count: usize = 0;
     for (0..rho_uc_samples.len) |idx| {

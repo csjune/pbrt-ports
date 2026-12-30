@@ -1158,6 +1158,225 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_m
     return 0;
 }
 
+/* HLBVH: stable Morton ordering, independent 18-bit treelets and a
+ * 12-bucket SAH hierarchy over their roots. Emit the same binary nodes
+ * as the ordinary builder so classification and traversal stay shared. */
+typedef struct {
+    u32 code, index;
+} MortonPrim;
+
+typedef struct {
+    u32 start, end, base;
+} MortonTreelet;
+
+typedef struct {
+    BVHBuildPrim *prims;
+    MortonPrim *morton;
+    BVH2Node *nodes;
+    MortonTreelet *trees;
+    i32 *roots;
+    u32 max_prims;
+} MortonBuild;
+
+static u32 morton_axis(Float x, Float lo, Float hi) {
+    if (!(hi > lo)) return 0;
+    if (!c_isfinite(hi - lo)) {
+        lo *= PBRT_F(0.5);
+        hi *= PBRT_F(0.5);
+        x *= PBRT_F(0.5);
+    }
+    Float grid = PBRT_F(1024.0) * ((x - lo) / (hi - lo));
+    if (!(grid > 0)) return 0;
+    return grid >= 1023 ? 1023u : (u32)grid;
+}
+
+static MortonPrim *morton_order(BVHBuildPrim *prims, u32 n) {
+    SimdBox bounds, c;
+    compute_range_bounds(prims, 0, n, &bounds, &c);
+    MortonPrim *a = bvh_alloc(n, sizeof(*a), 16);
+    MortonPrim *b = bvh_alloc(n, sizeof(*b), 16);
+    for (u32 i = 0; i < n; ++i) {
+        u32 xyz[3];
+        for (i32 k = 0; k < 3; ++k)
+            xyz[k] = morton_axis(prim_center(&prims[i], k), c.bmin[k], c.bmax[k]);
+        a[i] = (MortonPrim){pbrt_encode_morton3(xyz[0], xyz[1], xyz[2]), i};
+    }
+    // Stable passes keep coincident primitives in declaration order.
+    for (u32 shift = 0; shift < 30; shift += 6) {
+        u32 offset[64] = {};
+        for (u32 i = 0; i < n; ++i) ++offset[(a[i].code >> shift) & 63];
+        u32 base = 0;
+        for (u32 k = 0; k < 64; ++k) {
+            u32 size = offset[k];
+            offset[k] = base;
+            base += size;
+        }
+        for (u32 i = 0; i < n; ++i) b[offset[(a[i].code >> shift) & 63]++] = a[i];
+        MortonPrim *tmp = a;
+        a = b;
+        b = tmp;
+    }
+    sys_free(b);
+    // Apply cycles in place instead of allocating a second array of bounds.
+    for (u32 i = 0; i < n; ++i) {
+        if (a[i].index == i) continue;
+        BVHBuildPrim tmp = prims[i];
+        u32 j = i;
+        while (a[j].index != i) {
+            u32 from = a[j].index;
+            prims[j] = prims[from];
+            a[j].index = j;
+            j = from;
+        }
+        prims[j] = tmp;
+        a[j].index = j;
+    }
+    return a;
+}
+
+static i32 morton_emit(const MortonBuild *b, u32 start, u32 end, i32 bit, u32 *cursor) {
+    i32 root = (i32)(*cursor)++;
+    BVH2Node *node = &b->nodes[root];
+    const u32 diff = b->morton[start].code ^ b->morton[end - 1].code;
+    while (bit >= 0 && !(diff & (1u << bit))) --bit;
+    if (bit < 0 || end - start < b->max_prims) {
+        SimdBox bounds, centers;
+        compute_range_bounds(b->prims, start, end, &bounds, &centers);
+        node->bounds = simd_box_to_bounds3f(bounds);
+        node->is_leaf = 1;
+        node->first_prim = start;
+        node->n_prims = end - start;
+        return root;
+    }
+    u32 lo = start, hi = end - 1;
+    while (hi - lo > 1) {
+        u32 mid = lo + (hi - lo) / 2;
+        if (b->morton[mid].code & (1u << bit)) hi = mid;
+        else lo = mid;
+    }
+    node->is_leaf = 0;
+    node->axis = (u8)(bit % 3);
+    node->c0 = morton_emit(b, start, hi, bit - 1, cursor);
+    node->c1 = morton_emit(b, hi, end, bit - 1, cursor);
+    node->bounds = bounds3f_union(b->nodes[node->c0].bounds, b->nodes[node->c1].bounds);
+    return root;
+}
+
+static void morton_treelets(i64 start, i64 end, i32 tid, void *data) {
+    (void)tid;
+    MortonBuild *b = data;
+    for (i64 i = start; i < end; ++i) {
+        MortonTreelet t = b->trees[i];
+        b->roots[i] = morton_emit(b, t.start, t.end, 17, &t.base);
+    }
+}
+
+static Vec3f treelet_center(Bounds3f box) {
+    return v3_add(v3_scale(box.pmin, PBRT_F(0.5)), v3_scale(box.pmax, PBRT_F(0.5)));
+}
+
+static u32 treelet_bucket(Bounds3f box, i32 axis, Float lo, Float extent) {
+    Float x = v3_comp(treelet_center(box), axis);
+    Float b = bucket_coord(x, lo, extent);
+    return b <= 0 ? 0u : b >= 11 ? 11u : (u32)b;
+}
+
+static i32 morton_upper(BVH2Node *nodes, i32 *roots, u32 n, i32 depth, u32 *cursor) {
+    if (n == 1) return roots[0];
+    Bounds3f bounds = bounds3f_empty(), centers = bounds3f_empty();
+    for (u32 i = 0; i < n; ++i) {
+        Bounds3f box = nodes[roots[i]].bounds;
+        bounds = bounds3f_union(bounds, box);
+        centers = bounds3f_union_pt(centers, treelet_center(box));
+    }
+    i32 axis = bounds3f_max_dim(centers);
+    Float lo = v3_comp(centers.pmin, axis), extent = v3_comp(centers.pmax, axis) - lo;
+    Float area = bounds3f_surface_area(bounds);
+    u32 mid = n / 2;
+    if (depth < 64 && extent > 0 && c_isfinite(extent) && area > 0 && c_isfinite(area)) {
+        Bounds3f boxes[12];
+        u32 counts[12] = {};
+        for (i32 i = 0; i < 12; ++i) boxes[i] = bounds3f_empty();
+        for (u32 i = 0; i < n; ++i) {
+            Bounds3f box = nodes[roots[i]].bounds;
+            u32 bin = treelet_bucket(box, axis, lo, extent);
+            boxes[bin] = bounds3f_union(boxes[bin], box);
+            ++counts[bin];
+        }
+        Float cost[11];
+        Bounds3f box = bounds3f_empty();
+        u32 count = 0;
+        for (i32 i = 0; i < 11; ++i) {
+            box = bounds3f_union(box, boxes[i]);
+            count += counts[i];
+            cost[i] = (Float)count * bounds3f_surface_area(box);
+        }
+        box = bounds3f_empty();
+        count = 0;
+        for (i32 i = 11; i > 0; --i) {
+            box = bounds3f_union(box, boxes[i]);
+            count += counts[i];
+            cost[i - 1] += (Float)count * bounds3f_surface_area(box);
+        }
+        Float best = PBRT_INF;
+        i32 split = -1;
+        for (i32 i = 0; i < 11; ++i) {
+            Float value = PBRT_F(0.125) + cost[i] / area;
+            if (value < best) {
+                best = value;
+                split = i;
+            }
+        }
+        if (split >= 0) {
+            u32 i = 0, j = n;
+            for (;;) {
+                while (i < j && treelet_bucket(nodes[roots[i]].bounds, axis, lo, extent) <= (u32)split) ++i;
+                while (i < j && treelet_bucket(nodes[roots[j - 1]].bounds, axis, lo, extent) > (u32)split) --j;
+                if (i == j) break;
+                i32 tmp = roots[i];
+                roots[i++] = roots[--j];
+                roots[j] = tmp;
+            }
+            if (i && i < n) mid = i;
+        }
+    }
+    i32 root = (i32)(*cursor)++;
+    BVH2Node *node = &nodes[root];
+    node->is_leaf = 0;
+    node->axis = (u8)axis;
+    node->bounds = bounds;
+    node->c0 = morton_upper(nodes, roots, mid, depth + 1, cursor);
+    node->c1 = morton_upper(nodes, roots + mid, n - mid, depth + 1, cursor);
+    return root;
+}
+
+static i32 build_hlbvh(BVHBuildPrim *prims, u32 n, u32 max_prims, BVH2Node *nodes) {
+    MortonPrim *morton = morton_order(prims, n);
+    const u32 max_trees = n < 4096 ? n : 4096;
+    MortonTreelet *trees = bvh_alloc(max_trees, sizeof(*trees), 16);
+    i32 *roots = bvh_alloc(max_trees, sizeof(*roots), 16);
+    // Top 12 bits select one of at most 4096 disjoint treelets. Each
+    // subtree needs at most 2*count-1 slots, leaving space for its parent.
+    u32 count = 0, cursor = 0, start = 0;
+    for (u32 end = 1; end <= n; ++end) {
+        if (end == n || (morton[start].code >> 18) != (morton[end].code >> 18)) {
+            trees[count++] = (MortonTreelet){start, end, cursor};
+            cursor += 2 * (end - start) - 1;
+            start = end;
+        }
+    }
+    MortonBuild build = {prims, morton, nodes, trees, roots, max_prims};
+    if (n >= BVH2_PAR_THRESH && count > 1 && sys_parallel_nthreads() > 1)
+        sys_parallel_for(0, count, 1, morton_treelets, &build);
+    else
+        morton_treelets(0, count, 0, &build);
+    sys_free(trees);
+    sys_free(morton);
+    i32 root = morton_upper(nodes, roots, count, 0, &cursor);
+    sys_free(roots);
+    return root;
+}
+
 /* ============================================================================
  * 4. BVH2 Classification & Collapse to 128-Byte Quantized CWBVH8
  * ============================================================================ */
@@ -2250,11 +2469,13 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         goto transfer;
     }
 
-    /* 2. Build SAH BVH2 (parallel top-level binning/partitioning + parallel subtrees) */
+    /* 2. Build a binary hierarchy with the requested split method. */
     BVH2Node *bvh2_nodes = (BVH2Node *)bvh_alloc(max_bvh2_nodes, sizeof(BVH2Node), 16);
     u32 bvh2_cnt = 0;
     i32 root_idx;
-    if (b->options.method == PBRT_ACCEL_EQUAL || b->options.method == PBRT_ACCEL_MIDDLE) {
+    if (b->options.method == PBRT_ACCEL_HLBVH) {
+        root_idx = build_hlbvh(bprims, n_prims, sah_leaf_max, bvh2_nodes);
+    } else if (b->options.method == PBRT_ACCEL_EQUAL || b->options.method == PBRT_ACCEL_MIDDLE) {
         SimdBox root_b, root_c;
         compute_range_bounds(bprims, 0, n_prims, &root_b, &root_c);
         BVHSplit split = { b->options.method, bvh_alloc(n_prims, sizeof(PrimitiveKey), 16) };

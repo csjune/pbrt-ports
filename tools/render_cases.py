@@ -1623,6 +1623,17 @@ Integrator "path" "integer maxdepth" 0
                 yield Case(f'tie/edge/{label}/{path}/{order}', header + pair + off_axis,
                            flags=opts, size=(1, 1), replay=True)
 
+    # The off-axis face pushes both overlapping centroids into the same
+    # 10-bit cell. The final hit in that stable Morton run depends on order.
+    h = base + 'Accelerator "bvh" "string splitmethod" "hlbvh" "integer maxnodeprims" 1\nWorldBegin\n'
+    red = emitter('1 0 0', '-1 -1 4 1 -1 4 0 1 4')
+    green = emitter('0 1 0', '-0.75 -1 4 1.25 -1 4 0.25 1 4')
+    distant = emitter('1 0 0', '-1 -1 4 1 -1 4 0 1 4', 2048)
+    for order, pair in (('ab', red + green), ('ba', green + red)):
+        for path, opts in (('cpu', flags), ('wavefront', flags + WAVE)):
+            yield Case(f'tie/hlbvh/cell/{path}/{order}', h + pair + distant,
+                       flags=opts, size=(1, 1), replay=True)
+
 
 def imported_instances():
     # Import inside an object uses the active instance's geometry list.

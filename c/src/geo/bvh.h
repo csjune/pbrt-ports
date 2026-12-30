@@ -274,6 +274,7 @@ typedef enum {
     PBRT_ACCEL_MIDDLE,
     PBRT_ACCEL_EQUAL,
     PBRT_ACCEL_KDTREE,
+    PBRT_ACCEL_HLBVH,
 } PbrtAccelMethod;
 
 typedef struct {

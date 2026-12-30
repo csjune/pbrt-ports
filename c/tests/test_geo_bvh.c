@@ -1499,18 +1499,21 @@ static void test_cwbvh8_partition_ties(void) {
     PbrtBVHBuilder bb;
     pbrt_bvh_builder_init(&bb);
     pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
-    for (i32 workers = 1; workers <= 4; workers += 3) {
-        sys_parallel_init(workers);
-        PbrtBVH bvh;
-        EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
-        for (i32 side = 0; side < 2; ++side) {
-            Ray r = ray_make(vec3(10 * side, 0, 0), vec3(0, 0, 1), 0, -1);
-            SurfaceInteraction si = {};
-            Float t = 0;
-            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, PBRT_INF, nullptr, nullptr, 0, &si, &t));
-            EXPECT_EQ_I64(si.face_index, 1 - side);
+    for (i32 j = 0; j < 2; ++j) {
+        bb.options = accel_options(j ? PBRT_ACCEL_HLBVH : PBRT_ACCEL_SAH);
+        for (i32 workers = 1; workers <= 4; workers += 3) {
+            sys_parallel_init(workers);
+            PbrtBVH bvh;
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+            for (i32 side = 0; side < 2; ++side) {
+                Ray r = ray_make(vec3(10 * side, 0, 0), vec3(0, 0, 1), 0, -1);
+                SurfaceInteraction si = {};
+                Float t = 0;
+                EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, PBRT_INF, nullptr, nullptr, 0, &si, &t));
+                EXPECT_EQ_I64(si.face_index, j ? n - 1 - side : 1 - side);
+            }
+            pbrt_bvh_destroy(&bvh);
         }
-        pbrt_bvh_destroy(&bvh);
     }
     sys_parallel_cleanup();
     pbrt_bvh_builder_destroy(&bb);
@@ -1727,6 +1730,7 @@ static void test_cwbvh8_vs_bruteforce(void) {
     check_cwbvh8_vs_bruteforce(PBRT_ACCEL_SAH);
     check_cwbvh8_vs_bruteforce(PBRT_ACCEL_MIDDLE);
     check_cwbvh8_vs_bruteforce(PBRT_ACCEL_EQUAL);
+    check_cwbvh8_vs_bruteforce(PBRT_ACCEL_HLBVH);
     check_cwbvh8_vs_bruteforce(PBRT_ACCEL_KDTREE);
 }
 
@@ -1958,6 +1962,7 @@ static void check_tlas_blas_instancing(PbrtAccelMethod method) {
 }
 
 static void test_tlas_blas_instancing(void) {
+    check_tlas_blas_instancing(PBRT_ACCEL_HLBVH);
     check_tlas_blas_instancing(PBRT_ACCEL_SAH);
     check_tlas_blas_instancing(PBRT_ACCEL_KDTREE);
 }

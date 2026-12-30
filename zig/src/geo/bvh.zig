@@ -1873,7 +1873,7 @@ fn emitLbvhRec(
     nodes: []BVH2Node,
     next_node: *u32,
 ) u32 {
-    if (bit_index < 0 or count <= leaf_stop) {
+    if (bit_index < 0 or count < leaf_stop) {
         const idx = next_node.*;
         next_node.* += 1;
         var box = Bounds3.empty();
@@ -1925,8 +1925,14 @@ fn emitLbvhRec(
     return my_idx;
 }
 
+fn treeletBucket(box: Bounds3, dim: i32, lo: Float, extent: Float) usize {
+    const x = box.pmin.comp(dim) * 0.5 + box.pmax.comp(dim) * 0.5;
+    return binIndexClamp(bucketCoord(x, lo, extent), 12);
+}
+
 fn buildUpperSah(
     treelet_roots: []u32,
+    depth: usize,
     start: usize,
     end: usize,
     nodes: []BVH2Node,
@@ -1940,7 +1946,7 @@ fn buildUpperSah(
     for (start..end) |idx| {
         const b = nodes[treelet_roots[idx]].bounds;
         bounds = bounds.unionBox(b);
-        centroid_bounds = centroid_bounds.unionPt(b.pmin.add(b.pmax).scale(0.5));
+        centroid_bounds = centroid_bounds.unionPt(b.pmin.scale(0.5).add(b.pmax.scale(0.5)));
     }
 
     const dim: i32 = centroid_bounds.maxDim();
@@ -1948,15 +1954,15 @@ fn buildUpperSah(
     const c_max = centroid_bounds.pmax.comp(dim);
     var mid: usize = start + (n_nodes >> 1);
 
-    if (c_max > c_min and n_nodes > 2) {
+    const extent = c_max - c_min;
+    const area = bounds.surfaceArea();
+    if (depth < 64 and extent > 0 and m.isfinite(extent) and area > 0 and m.isfinite(area)) {
         const n_buckets: usize = 12;
         var bk_bounds: [n_buckets]Bounds3 = @splat(Bounds3.empty());
         var bk_count: [n_buckets]u32 = @splat(0);
-        const inv_ext = @as(Float, @floatFromInt(n_buckets)) / (c_max - c_min);
         for (start..end) |idx| {
             const b = nodes[treelet_roots[idx]].bounds;
-            const c = 0.5 * (b.pmin.comp(dim) + b.pmax.comp(dim));
-            const bi = binIndexClamp((c - c_min) * inv_ext, n_buckets);
+            const bi = treeletBucket(b, dim, c_min, extent);
             bk_bounds[bi] = bk_bounds[bi].unionBox(b);
             bk_count[bi] += 1;
         }
@@ -1977,33 +1983,34 @@ fn buildUpperSah(
             cur_c += bk_count[kr];
             cost[kr - 1] += @as(Float, @floatFromInt(cur_c)) * cur_b.surfaceArea();
         }
-        var best_split: usize = 0;
-        for (1..n_buckets - 1) |k| {
-            if (cost[k] < cost[best_split]) best_split = k;
-        }
-
-        const thresh: Float = @floatFromInt(best_split + 1);
-        var lo = start;
-        var hi = end;
-        while (lo < hi) {
-            const b = nodes[treelet_roots[lo]].bounds;
-            const c = 0.5 * (b.pmin.comp(dim) + b.pmax.comp(dim));
-            if ((c - c_min) * inv_ext < thresh) {
-                lo += 1;
-            } else {
-                hi -= 1;
-                const tmp = treelet_roots[lo];
-                treelet_roots[lo] = treelet_roots[hi];
-                treelet_roots[hi] = tmp;
+        var best_cost: Float = types.inf;
+        var best_split: ?usize = null;
+        for (cost, 0..) |partial, k| {
+            const value = 0.125 + partial / area;
+            if (value < best_cost) {
+                best_split = k;
+                best_cost = value;
             }
         }
-        if (lo > start and lo < end) mid = lo;
+        if (best_split) |split| {
+            var lo = start;
+            var hi = end;
+            while (lo < hi) {
+                while (lo < hi and treeletBucket(nodes[treelet_roots[lo]].bounds, dim, c_min, extent) <= split) lo += 1;
+                while (lo < hi and treeletBucket(nodes[treelet_roots[hi - 1]].bounds, dim, c_min, extent) > split) hi -= 1;
+                if (lo == hi) break;
+                hi -= 1;
+                std.mem.swap(u32, &treelet_roots[lo], &treelet_roots[hi]);
+                lo += 1;
+            }
+            if (lo > start and lo < end) mid = lo;
+        }
     }
 
     const my_idx = next_node.*;
     next_node.* += 1;
-    const left_c = buildUpperSah(treelet_roots, start, mid, nodes, next_node);
-    const right_c = buildUpperSah(treelet_roots, mid, end, nodes, next_node);
+    const left_c = buildUpperSah(treelet_roots, depth + 1, start, mid, nodes, next_node);
+    const right_c = buildUpperSah(treelet_roots, depth + 1, mid, end, nodes, next_node);
     nodes[my_idx] = .{
         .bounds = bounds,
         .a = left_c,
@@ -2012,6 +2019,15 @@ fn buildUpperSah(
         .is_leaf = false,
     };
     return my_idx;
+}
+
+fn mortonAxis(x: Float, lo: Float, hi: Float) u32 {
+    if (!(hi > lo)) return 0;
+    const offset = if (m.isfinite(hi - lo))
+        (x - lo) / (hi - lo)
+    else
+        (x * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5);
+    return @intCast(binIndexClamp(offset * 1024.0, 1024));
 }
 
 fn buildBvh2Hlbvh(
@@ -2024,49 +2040,41 @@ fn buildBvh2Hlbvh(
 ) !u32 {
     const np: usize = @intCast(n_prims);
     var c_bounds = Bounds3.empty();
-    for (0..np) |idx| {
-        const bp = &bprims[idx];
-        const c = Vec3.init(
-            0.5 * (bp.pmin[0] + bp.pmax[0]),
-            0.5 * (bp.pmin[1] + bp.pmax[1]),
-            0.5 * (bp.pmin[2] + bp.pmax[2]),
-        );
-        c_bounds = c_bounds.unionPt(c);
+    for (bprims[0..np]) |*bp| {
+        c_bounds = c_bounds.unionPt(Vec3.init(primCenter(bp, 0), primCenter(bp, 1), primCenter(bp, 2)));
     }
 
     const morton_prims = try allocator.alloc(MortonPrim, np);
     defer allocator.free(morton_prims);
-
-    const morton_scale: Float = 1024.0;
-    for (0..np) |idx| {
-        const bp = &bprims[idx];
-        const c = Vec3.init(
-            0.5 * (bp.pmin[0] + bp.pmax[0]),
-            0.5 * (bp.pmin[1] + bp.pmax[1]),
-            0.5 * (bp.pmin[2] + bp.pmax[2]),
-        );
-        const off = c_bounds.offset(c).scale(morton_scale);
-        const mx: u32 = @intFromFloat(types.fclamp(off.x, 0.0, 1023.0));
-        const my: u32 = @intFromFloat(types.fclamp(off.y, 0.0, 1023.0));
-        const mz: u32 = @intFromFloat(types.fclamp(off.z, 0.0, 1023.0));
+    for (bprims[0..np], 0..) |*bp, idx| {
+        const mx = mortonAxis(primCenter(bp, 0), c_bounds.pmin.x, c_bounds.pmax.x);
+        const my = mortonAxis(primCenter(bp, 1), c_bounds.pmin.y, c_bounds.pmax.y);
+        const mz = mortonAxis(primCenter(bp, 2), c_bounds.pmin.z, c_bounds.pmax.z);
         morton_prims[idx] = .{
             .prim_idx_in_bprims = @intCast(idx),
             .morton_code = vm.encodeMorton3(mx, my, mz),
         };
     }
-
     try radixSortMorton(allocator, morton_prims);
 
-    // Reorder bprims into Morton order + extract flat code array
-    const reordered = try allocator.alloc(BVHBuildPrim, np);
-    defer allocator.free(reordered);
+    // Apply the stable permutation in place. Only the codes are needed by
+    // the treelet workers once the bounds are in Morton order.
     const codes = try allocator.alloc(u32, np);
     defer allocator.free(codes);
-    for (0..np) |idx| {
-        reordered[idx] = bprims[morton_prims[idx].prim_idx_in_bprims];
-        codes[idx] = morton_prims[idx].morton_code;
+    for (morton_prims, 0..) |mp, idx| {
+        codes[idx] = mp.morton_code;
+        if (mp.prim_idx_in_bprims == idx) continue;
+        const tmp = bprims[idx];
+        var j = idx;
+        while (morton_prims[j].prim_idx_in_bprims != idx) {
+            const from = morton_prims[j].prim_idx_in_bprims;
+            bprims[j] = bprims[from];
+            morton_prims[j].prim_idx_in_bprims = @intCast(j);
+            j = from;
+        }
+        bprims[j] = tmp;
+        morton_prims[j].prim_idx_in_bprims = @intCast(j);
     }
-    @memcpy(bprims[0..np], reordered);
 
     // Find treelets sharing top 12 Morton bits
     const Treelet = struct {
@@ -2131,7 +2139,7 @@ fn buildBvh2Hlbvh(
     defer allocator.free(roots);
     for (treelets.items, 0..) |tr, idx| roots[idx] = tr.root;
 
-    const root_idx = buildUpperSah(roots, 0, roots.len, nodes, &node_cursor);
+    const root_idx = buildUpperSah(roots, 0, 0, roots.len, nodes, &node_cursor);
     out_node_cnt.* = node_cursor;
     return root_idx;
 }
@@ -6129,12 +6137,14 @@ test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {
     defer thread.setNumThreads(workers);
     for ([_]usize{ 1, 4 }) |count| {
         thread.setNumThreads(count);
-        var bvh = try builder.build(alloc);
-        defer bvh.deinit(alloc);
-        for (0..2) |side| {
-            const ray = Ray.init(Vec3.init(@floatFromInt(10 * side), 0, 0), Vec3.init(0, 0, 1), 0, -1);
-            const hit = bvh.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
-            try t.expectEqual(@as(i32, @intCast(1 - side)), hit.si.face_index);
+        for ([_]SplitMethod{ .sah, .hlbvh }) |method| {
+            var bvh = try builder.buildWithOptions(alloc, .{ .split_method = method });
+            defer bvh.deinit(alloc);
+            for (0..2) |side| {
+                const ray = Ray.init(Vec3.init(@floatFromInt(10 * side), 0, 0), Vec3.init(0, 0, 1), 0, -1);
+                const hit = bvh.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+                try t.expectEqual(@as(i32, @intCast(if (method == .hlbvh) n - 1 - side else 1 - side)), hit.si.face_index);
+            }
         }
     }
 }

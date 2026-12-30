@@ -33,7 +33,7 @@ class CaseTests(unittest.TestCase):
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
                 'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 5,
-                'tie': 125, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
+                'tie': 129, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
                 self.assertTrue(c.seeds and all(c.size), c.name)
                 self.assertEqual(c.text.count('WorldBegin'), 1, c.name)

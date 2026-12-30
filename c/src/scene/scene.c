@@ -1166,7 +1166,8 @@ static void cb_accelerator(void *user, const char *name, const PbrtParamList *pa
         i32 n = pbrt_param_get_one_int(params, "maxnodeprims", 4);
         b->accelerator = (PbrtAccelOptions){
             .method = c_streq(sm, "equal") ? PBRT_ACCEL_EQUAL :
-                      c_streq(sm, "middle") ? PBRT_ACCEL_MIDDLE : PBRT_ACCEL_SAH,
+                      c_streq(sm, "middle") ? PBRT_ACCEL_MIDDLE :
+                      c_streq(sm, "hlbvh") ? PBRT_ACCEL_HLBVH : PBRT_ACCEL_SAH,
             .max_node_prims = n > 0 ? (u32)(n < 255 ? n : 255) : 4u,
         };
     }

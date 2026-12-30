@@ -258,6 +258,37 @@ static void test_ply_extreme_edges(void) {
     sys_unlink(mesh_path);
 }
 
+static void test_hlbvh_morton_order(void) {
+    // The far triangle puts both visible centroids in the same Morton cell.
+    // SAH sorts them by x, whereas HLBVH must preserve their input order.
+    const char *methods[] = {"hlbvh", "sah"};
+    for (i32 i = 0; i < 2; ++i) {
+        char src[768];
+        c_snprintf(src, sizeof(src),
+            "Accelerator \"bvh\" \"string splitmethod\" \"%s\" \"integer maxnodeprims\" 1\n"
+            "WorldBegin\n"
+            "Shape \"trianglemesh\" \"point3 P\" ["
+            "-1 -1 4 1 -1 4 0 1 4 "
+            "-0.75 -1 4 1.25 -1 4 0.25 1 4 "
+            "2047 -1 4 2049 -1 4 2048 1 4] "
+            "\"integer indices\" [0 1 2 3 4 5 6 7 8] "
+            "\"integer faceIndices\" [31 41 51]\n", methods[i]);
+        PbrtScene scene = {};
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        PbrtParseError err = {};
+        bool built = pbrt_scene_build_string(src, strlen(src), "morton.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(built);
+        if (!built) continue;
+        SurfaceInteraction si = {};
+        Float t = 0;
+        Ray ray = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+        EXPECT_TRUE(pbrt_scene_intersect(&scene, ray, PBRT_INF, 0, &si, &t));
+        EXPECT_EQ_I64(si.face_index, i == 0 ? 41 : 31);
+        EXPECT_TRUE(t == 4);
+        pbrt_scene_destroy(&scene);
+    }
+}
+
 static void test_accelerator_choice(void) {
     const char *options[] = {
         "\"bvh\" \"string splitmethod\" \"equal\" \"integer maxnodeprims\" 1",
@@ -1605,6 +1636,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
         TEST_RUN(ply_extreme_edges);
+        TEST_RUN(hlbvh_morton_order);
         TEST_RUN(accelerator_choice);
         TEST_RUN(inline_normal_weights);
         TEST_RUN(transformed_patterns);

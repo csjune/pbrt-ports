@@ -295,28 +295,10 @@ pub fn triangleCosineWarp(v: [3]Vec3, p: Vec3, ns: Vec3, u: *Vec2, do_sample: bo
     return 4.0 * (val + x * y * c) / (b + b + a + c);
 }
 
-/// FP32 asin for half a chord (at most sqrt(1/2)) using fdlibm half-angle reduction
-/// without FP contraction (strict IEEE-754 in Zig).
-fn triangleAsin(x: Float) Float {
-    if (types.float_as_double) return m.asin(x);
-    const t: f32 = if (x < 0.5) x * x else (1.0 - x) * 0.5;
-    var r: f32 = 0x1.596d28p-5;
-    r = 0x1.8c283cp-6 + t * r;
-    r = 0x1.747e4ap-5 + t * r;
-    r = 0x1.3301e4p-4 + t * r;
-    r = t * (0x1.5555c8p-3 + t * r);
-    if (x < 0.5) return x + x * r;
-    const root: f32 = m.sqrtf(t);
-    const high: f32 = types.u32ToF32(types.f32ToU32(root) & 0xfffff000);
-    const low: f32 = (t - high * high) / (root + high);
-    const corr: f32 = 2.0 * root * r - (-0x1.777a5cp-25 - 2.0 * low);
-    return types.pi_over_4 - (corr - (types.pi_over_4 - 2.0 * high));
-}
-
 fn triangleAngle(a: Vec3, b: Vec3) Float {
     const obtuse = triangleDot(a, b) < 0.0;
     const d = if (obtuse) a.add(b) else b.sub(a);
-    const theta = 2.0 * triangleAsin(0.5 * m.cfSqrt(triangleDot(d, d)));
+    const theta = 2.0 * m.cfSafeAsin(0.5 * m.cfSqrt(triangleDot(d, d)));
     return if (obtuse) types.pi - theta else theta;
 }
 
@@ -4439,6 +4421,28 @@ test "CPU spherical triangle sample at a fog vertex" {
     } else {
         try t.expectApproxEqAbs(@as(Float, 0.57985), b.x, 1e-5);
         try t.expectApproxEqAbs(@as(Float, 10.040656), pdf, 1e-4);
+    }
+}
+
+test "CPU spherical triangle sample with a tilted shading normal" {
+    const t = std.testing;
+    // The fixture stores binary32 positions even when Float is binary64.
+    var pts = [_]Vec3{ Vec3.init(-2, @as(f32, 2.4), 4), Vec3.init(1, @as(f32, 2.4), 4), Vec3.init(1, @as(f32, 2.4), 6) };
+    var indices = [_]i32{ 0, 1, 2 };
+    const mesh = TriangleMesh{ .p = &pts, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+    const ctx = ShapeSampleContext{
+        .p = Vec3.init(@as(f32, -0.219585404), @as(f32, -0.485771805), @as(f32, 5.14683676)),
+        .ns = Vec3.init(@as(f32, -0.89948076), @as(f32, 0.392784745), @as(f32, -0.191453934)),
+    };
+    const u = Vec2.init(@as(f32, 0.561192632), @as(f32, 0.788225651));
+    const ss = triangleSampleFromCtx(&mesh, 0, &ctx, u);
+    try t.expect(ss.valid);
+    if (Float == f32) {
+        try t.expectEqual(Vec3.init(-0.736964107, 2.4000001, 4.7080307), ss.p);
+        try t.expectEqual(@as(Float, 6.17742157), ss.pdf);
+    } else {
+        try t.expectEqual(Vec3.init(-0.73696643506126902, 2.4000000953674316, 4.7080295148667943), ss.p);
+        try t.expectEqual(@as(Float, 6.177418952262923), ss.pdf);
     }
 }
 

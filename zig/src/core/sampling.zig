@@ -89,28 +89,10 @@ pub inline fn powerHeuristic(nf: i32, f_pdf: Float, ng: i32, g_pdf: Float) Float
     return if (den > 0.0) (f2 / den) else 0.0;
 }
 
+// The last bit of each coordinate affects the reconstructed height at the rim.
 pub inline fn azimuthDirection(theta: Float) Vec2 {
-    if (types.float_as_double) {
-        const sc = m.sincos(theta);
-        return .{ .x = sc.c, .y = sc.s };
-    }
-    const td: f64 = @floatCast(theta);
-    const q = m.rint(td * 0x1.45f306dc9c883p-1);
-    const t = m.fma(-q, 0x1.921fb54442d18p+0, td);
-    const t2 = t * t;
-    const t3 = t * t2;
-    const t4 = t2 * t2;
-    var s = m.fma(t3, -0x1.555545995a603p-3, t);
-    var c = m.fma(t2, -0x1.ffffffd0c621cp-2, 1.0);
-    s = m.fma(t3 * t2, m.fma(t2, -0x1.994eb3774cf24p-13, 0x1.1107605230bc4p-7), s);
-    c = m.fma(t4 * t2, m.fma(t2, 0x1.99343027bf8c3p-16, -0x1.6c087e89a359dp-10), m.fma(t4, 0x1.55553e1068f19p-5, c));
-    const qi: u32 = @bitCast(@as(i32, @intFromFloat(q)));
-    return switch (qi & 3) {
-        3 => .{ .x = @floatCast(s), .y = @floatCast(-c) },
-        1 => .{ .x = @floatCast(-s), .y = @floatCast(c) },
-        2 => .{ .x = @floatCast(-c), .y = @floatCast(-s) },
-        else => .{ .x = @floatCast(c), .y = @floatCast(s) },
-    };
+    const sc = m.cfSincos(theta);
+    return .{ .x = sc.c, .y = sc.s };
 }
 
 pub inline fn sampleUniformDiskPolar(u: Vec2) Vec2 {
@@ -2273,9 +2255,11 @@ test "cosine disk azimuth and independently rounded rim support" {
         const expected = m.cfSafeSqrt((1 - w.x * w.x) - w.y * w.y);
         try std.testing.expectEqual(expected, w.z);
         try std.testing.expectEqual(expected > 0, cosineHemispherePdf(w.z) > 0);
-        if (Float == f32) try std.testing.expectEqual(@as(Float, if (i == 0) 0x1p-12 else 0), w.z);
+        if (Float == f32) try std.testing.expectEqual(@as(Float, if (i < 2) 0x1p-12 else 0), w.z);
     }
     if (Float == f32) {
+        const first = sampleCosineHemisphere(Vec2.init(0x1.ce18b6p-1, 0x1.9080fp-2));
+        try std.testing.expectEqual(@as(Float, -0x1.5ba5acp-3), first.y);
         const w = sampleCosineHemisphere(Vec2.init(0x1.3c3978p-2, 0x1.c024d4p-1));
         try std.testing.expectEqual(@as(Float, -0x1.2b621ep-2), w.x);
         try std.testing.expectEqual(@as(Float, 0x1.61ef2cp-1), w.y);

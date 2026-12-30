@@ -81,31 +81,11 @@ PBRT_INLINE Float pbrt_power_heuristic(i32 nf, Float f_pdf, i32 ng, Float g_pdf)
     return den > PBRT_F(0.0) ? (f2 / den) : PBRT_F(0.0);
 }
 
-// Azimuths here lie within one turn. Match the CPU reference's
-// single-precision libm rounding, including the residual at the disk rim.
-// Coefficients: Arm optimized-routines math/sincosf_data.c (MIT, see
-// c/LICENSES/Arm-optimized-routines.txt). No large-angle reducer is needed.
+// The last bit of each coordinate affects the reconstructed height at the rim.
 PBRT_INLINE Vec2f pbrt_azimuth_direction(Float theta) {
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    f64 s, c;
-    c_sincos(theta, &s, &c);
+    Float s, c;
+    cf_sincos(theta, &s, &c);
     return (Vec2f){ c, s };
-#else
-    f64 q = c_rint((f64)theta * 0x1.45f306dc9c883p-1);
-    f64 t = c_fma(-q, 0x1.921fb54442d18p+0, (f64)theta);
-    f64 t2 = t * t, t3 = t * t2, t4 = t2 * t2;
-    f64 s = c_fma(t3, -0x1.555545995a603p-3, t);
-    f64 c = c_fma(t2, -0x1.ffffffd0c621cp-2, 1.0);
-    s = c_fma(t3 * t2, c_fma(t2, -0x1.994eb3774cf24p-13, 0x1.1107605230bc4p-7), s);
-    c = c_fma(t4 * t2, c_fma(t2, 0x1.99343027bf8c3p-16, -0x1.6c087e89a359dp-10),
-              c_fma(t4, 0x1.55553e1068f19p-5, c));
-    switch ((u32)(i32)q & 3u) {
-    case  3: return (Vec2f){ (Float)s, (Float)-c };
-    case  1: return (Vec2f){ (Float)-s, (Float)c };
-    case  2: return (Vec2f){ (Float)-c, (Float)-s };
-    default: return (Vec2f){ (Float)c, (Float)s };
-    }
-#endif
 }
 
 PBRT_INLINE Vec2f pbrt_sample_uniform_disk_polar(Vec2f u) {

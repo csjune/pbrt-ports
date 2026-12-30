@@ -95,33 +95,10 @@ Float pbrt_triangle_cosine_warp(const Vec3f v[3], Vec3f p, Vec3f ns, Vec2f *u, b
     return 4 * (val + x * y * c) / (b + b + a + c);
 }
 
-/* FP32 asin for half a chord (at most sqrt(1/2)). Use the fdlibm
- * half-angle reduction and the CPU libm polynomial, without contraction.
- * See LICENSES/fdlibm.txt. No changes to the general-purpose c_asinf. */
-#ifdef PBRT_FLOAT_AS_DOUBLE
-static Float triangle_asin(Float x) { return c_asin(x); }
-#else
-static f32 triangle_asin(f32 x) {
-#pragma clang fp contract(off)
-    f32 t = x < 0.5f ? x * x : (1.0f - x) * 0.5f;
-    f32 r = 0x1.596d28p-5f;
-    r = 0x1.8c283cp-6f + t * r;
-    r = 0x1.747e4ap-5f + t * r;
-    r = 0x1.3301e4p-4f + t * r;
-    r = t * (0x1.5555c8p-3f + t * r);
-    if (x < 0.5f) return x + x * r;
-    f32 root = c_sqrtf(t);
-    f32 high = u32_to_f32(f32_to_u32(root) & 0xfffff000u);
-    f32 low = (t - high * high) / (root + high);
-    f32 corr = 2.0f * root * r - (-0x1.777a5cp-25f - 2.0f * low);
-    return PBRT_PI_OVER_4 - (corr - (PBRT_PI_OVER_4 - 2.0f * high));
-}
-#endif
-
 static Float triangle_angle(Vec3f a, Vec3f b) {
     bool obtuse = triangle_dot(a, b) < PBRT_F(0.0);
     Vec3f d = obtuse ? v3_add(a, b) : v3_sub(b, a);
-    Float theta = PBRT_F(2.0) * triangle_asin(PBRT_F(0.5) * cf_sqrt(triangle_dot(d, d)));
+    Float theta = PBRT_F(2.0) * cf_safe_asin(PBRT_F(0.5) * cf_sqrt(triangle_dot(d, d)));
     return obtuse ? PBRT_PI - theta : theta;
 }
 

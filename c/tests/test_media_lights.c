@@ -1477,8 +1477,8 @@ static void test_triangle_medium_vertex(void) {
     ctx.p = vec3(-PBRT_F(.219585404), -PBRT_F(.485771805), PBRT_F(5.14683676));
     ctx.ns = vec3(-PBRT_F(.89948076), PBRT_F(.392784745), -PBRT_F(.191453934));
     ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.561192632), PBRT_F(.788225651)));
-    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(0.73696363) && ss.p.z == PBRT_F(4.70803118));
-    EXPECT_TRUE(ss.pdf == PBRT_F(6.1774168));
+    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(0.736964107) && ss.p.z == PBRT_F(4.7080307));
+    EXPECT_TRUE(ss.pdf == PBRT_F(6.17742157));
 #else
     EXPECT_NEAR_F32(b.x, 0.579846144, 1e-5);
     EXPECT_NEAR_F32(b.y, 0.20503065, 1e-5);

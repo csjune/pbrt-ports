@@ -3,3 +3,8 @@ Camera "perspective"
 WorldBegin
 Include "nested/surfaces.pbrt"
 LightSource "point" "spectrum I" "samples.spd"
+MakeNamedMedium "mist" "string type" "homogeneous" "float scale" 2
+    "spectrum sigma_a" [482 0.125 635 0.375] "spectrum sigma_s" "samples.spd"
+MakeNamedMedium "grid" "string type" "uniformgrid" "float scale" 2
+    "integer nx" 1 "integer ny" 1 "integer nz" 1 "float density" 1
+    "spectrum sigma_a" [482 0.125 635 0.375] "spectrum sigma_s" "samples.spd"

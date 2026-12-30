@@ -7217,6 +7217,7 @@ homo_use_pre:
   store ptr null, ptr %rgb1_slot, align 8
   br label %homo_got_sig
 homo_no_pre:
+  call void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med)
   %sa_h0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_h0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)
   br label %homo_got_sig
@@ -7230,6 +7231,7 @@ homo_got_sig:
 
 do_ug:
   store i32 1, ptr %f0, align 4
+  call void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med)
   %sa_u = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_u = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)
   store %struct.Vec3f %sa_u, ptr %f3, align 4
@@ -7438,6 +7440,7 @@ rg_build:
 
 do_cl:
   store i32 3, ptr %f0, align 4
+  call void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med)
   %sa_c = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_c = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)
   store %struct.Vec3f %sa_c, ptr %f3, align 4
@@ -7452,6 +7455,7 @@ do_cl:
 
 do_nvdb:
   store i32 4, ptr %f0, align 4
+  call void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med)
   %sa_nv = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_nv = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)
   %le_nv = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_Le, %struct.Vec3f %zero)
@@ -7558,22 +7562,21 @@ entry:
   ret float %result
 }
 
-; Resolve fixed sources at declaration time. A portal with no image instead
-; converts its spectrum to a single RGB texel, as in InfiniteLight::Create.
-define internal i1 @parse_emission(ptr %sc, ptr %pl, ptr %name, ptr %cs, float %scale, ptr %rgbp, ptr %scalep, ptr %source, ptr %tag) nounwind {
+; DenselySampledSpectrum tabulates the original input at 360..830 nm.
+; Only light and emission callers apply photometric normalization.
+define internal ptr @parse_dense_spectrum(ptr %sc, ptr %p) nounwind {
 entry:
   %sp_nf = alloca i32, align 4
   %sp_norm = alloca i32, align 4
-  %p = call ptr @pbrt_pl_find(ptr %pl, ptr %name)
   %present = icmp ne ptr %p, null
-  br i1 %present, label %check, label %rgb
+  br i1 %present, label %check, label %fail
 check:
   %kind = load i32, ptr %p, align 4
   %bb = icmp eq i32 %kind, 9
   br i1 %bb, label %blackbody, label %check_spec
 check_spec:
   %sp = icmp eq i32 %kind, 8
-  br i1 %sp, label %spectrum, label %rgb
+  br i1 %sp, label %spectrum, label %fail
 blackbody:
   %np = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 2
   %fp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 3
@@ -7586,8 +7589,7 @@ blackbody:
 temperature:
   %t = load float, ptr %values, align 4
   %table_bb = call ptr @pbrt_scene_blackbody(ptr %sc, float %t)
-  %valid_bb = icmp ne ptr %table_bb, null
-  br i1 %valid_bb, label %normalize, label %fail
+  ret ptr %table_bb
 spectrum:
   %ssp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 5
   %sval = load ptr, ptr %ssp, align 8
@@ -7609,8 +7611,7 @@ spectrum_named_tab:
   %norm_flag = load i32, ptr %sp_norm, align 4
   %named_mode = add i32 %norm_flag, 1
   %table_nm = call ptr @pbrt_scene_emission_pairs(ptr %sc, ptr %npairs, i32 %nf, i32 %named_mode)
-  %valid_nm = icmp ne ptr %table_nm, null
-  br i1 %valid_nm, label %normalize, label %fail
+  ret ptr %table_nm
 spectrum_inline:
   %snp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 2
   %sfp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 3
@@ -7641,10 +7642,51 @@ spectrum_check_step:
   br i1 %inc_ok, label %spectrum_check_inc, label %fail
 spectrum_inline_tab:
   %table_in = call ptr @pbrt_scene_emission_pairs(ptr %sc, ptr %svals, i32 %sn, i32 0)
-  %valid_in = icmp ne ptr %table_in, null
-  br i1 %valid_in, label %normalize, label %fail
+  ret ptr %table_in
+fail:
+  ret ptr null
+}
+
+define internal ptr @medium_spectrum_values(ptr %sc, ptr %pl, ptr %name) nounwind {
+entry:
+  %p = call ptr @pbrt_pl_find(ptr %pl, ptr %name)
+  %table = call ptr @parse_dense_spectrum(ptr %sc, ptr %p)
+  %ok = icmp ne ptr %table, null
+  %values = getelementptr %struct.PbrtEmission, ptr %table, i64 0, i32 4
+  %result = select i1 %ok, ptr %values, ptr null
+  ret ptr %result
+}
+
+; Scene lifetime, as for Le. RGB grid voxels and measured presets are separate.
+define internal void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med) nounwind {
+entry:
+  %sa = call ptr @medium_spectrum_values(ptr %sc, ptr %pl, ptr @k_sigma_a)
+  %ss = call ptr @medium_spectrum_values(ptr %sc, ptr %pl, ptr @k_sigma_s)
+  %ap = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 26
+  %sp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 27
+  store ptr %sa, ptr %ap, align 8
+  store ptr %ss, ptr %sp, align 8
+  ret void
+}
+
+; Resolve fixed sources at declaration time. A portal with no image instead
+; converts its spectrum to a single RGB texel, as in InfiniteLight::Create.
+define internal i1 @parse_emission(ptr %sc, ptr %pl, ptr %name, ptr %cs, float %scale, ptr %rgbp, ptr %scalep, ptr %source, ptr %tag) nounwind {
+entry:
+  %p = call ptr @pbrt_pl_find(ptr %pl, ptr %name)
+  %present = icmp ne ptr %p, null
+  br i1 %present, label %check, label %rgb
+check:
+  %kind = load i32, ptr %p, align 4
+  %bb = icmp eq i32 %kind, 9
+  %sp = icmp eq i32 %kind, 8
+  %dense = or i1 %bb, %sp
+  br i1 %dense, label %sample, label %rgb
+sample:
+  %table = call ptr @parse_dense_spectrum(ptr %sc, ptr %p)
+  %ok = icmp ne ptr %table, null
+  br i1 %ok, label %normalize, label %fail
 normalize:
-  %table = phi ptr [ %table_bb, %temperature ], [ %table_nm, %spectrum_named_tab ], [ %table_in, %spectrum_inline_tab ]
   %yp = getelementptr %struct.PbrtEmission, ptr %table, i64 0, i32 2
   %y = load float, ptr %yp, align 4
   %nonzero = fcmp ogt float %y, 0.0

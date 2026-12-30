@@ -2451,6 +2451,64 @@ done:
 @t_custom = private unnamed_addr constant [22 x i8] c"phase6/custom_spectra\00", align 1
 @s_custom = private unnamed_addr constant [31 x i8] c"tests/data/spectrum/scene.pbrt\00", align 1
 
+%struct.MedRayCache = type {
+  i32, i32, float, float,
+  <4 x float>, <4 x float>, <4 x float>, <4 x float>,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float
+}
+
+declare void @pbrt_medium_bake(ptr)
+declare void @pbrt_medium_iter_init_cached(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, i32)
+declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, ptr, ptr)
+
+; Two lanes round onto the exact endpoints of sigma_a. Verify the same
+; non-RGB extinction before and after baking and in the per-ray cache.
+define internal void @p6_check_medium_curve(ptr %med) nounwind {
+entry:
+  %iter = alloca %struct.MajorantIter, align 32
+  %cache = alloca %struct.MedRayCache, align 32
+  %p = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
+  %d = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %wl = fadd <4 x float> zeroinitializer, <float 449.25, float 482.125, float 635.125, float 651.0>
+  br label %sample
+sample:
+  %baked = phi i1 [ false, %entry ], [ true, %bake ]
+  %props = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p, <4 x float> %wl)
+  %a = extractvalue %struct.MediumProps %props, 0
+  %s = extractvalue %struct.MediumProps %props, 1
+  %sum = fadd <4 x float> %a, %s
+  %ac = fcmp oeq <4 x float> %a, <float 0.0, float 0.25, float 0.75, float 0.0>
+  %sc = fcmp oeq <4 x float> %s, <float 0.0, float 1.0, float 1.25, float 0.0>
+  %same = and <4 x i1> %ac, %sc
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  call void @p6_check(i1 %ok)
+  %shadow = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.0, <4 x float> %wl, ptr null, ptr null)
+  %shadow_c = fcmp oeq <4 x float> %shadow, %sum
+  %shadow_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %shadow_c)
+  call void @p6_check(i1 %shadow_ok)
+  call void @pbrt_medium_iter_init_cached(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.25, <4 x float> %wl, ptr %iter, ptr %cache, i32 0)
+  %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %maj = extractvalue %struct.MajorantSeg %seg, 2
+  %maj_c = fcmp oeq <4 x float> %maj, %sum
+  %maj_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %maj_c)
+  call void @p6_check(i1 %maj_ok)
+  %ray = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.0, <4 x float> %wl, ptr null, ptr null, ptr %cache)
+  %ca = extractvalue %struct.MediumProps %ray, 0
+  %cs = extractvalue %struct.MediumProps %ray, 1
+  %ca_ok = fcmp oeq <4 x float> %ca, %a
+  %cs_ok = fcmp oeq <4 x float> %cs, %s
+  %cached = and <4 x i1> %ca_ok, %cs_ok
+  %cache_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cached)
+  call void @p6_check(i1 %cache_ok)
+  br i1 %baked, label %done, label %bake
+bake:
+  call void @pbrt_medium_bake(ptr %med)
+  br label %sample
+done:
+  ret void
+}
+
 declare float @pbrt_mat_eval_eta(ptr, float) nounwind memory(read)
 
 ; Read the actual prepared spectra. The third lane is beyond the original
@@ -2529,6 +2587,17 @@ emitter:
   %lcmp = fcmp oeq <4 x float> %s, <float 0.0, float 0.5, float 0.625, float 0.0>
   %lmatch = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %lcmp)
   call void @p6_check(i1 %lmatch)
+  %mednp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %nmed = load i32, ptr %mednp, align 4
+  %med_ok = icmp eq i32 %nmed, 2
+  call void @p6_check(i1 %med_ok)
+  br i1 %med_ok, label %media, label %done
+media:
+  %medp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %mist = load ptr, ptr %medp, align 8
+  %grid = getelementptr %struct.PbrtMedium, ptr %mist, i64 1
+  call void @p6_check_medium_curve(ptr %mist)
+  call void @p6_check_medium_curve(ptr %grid)
   br label %done
 done:
   call void @pbrt_scene_free(ptr %sc)

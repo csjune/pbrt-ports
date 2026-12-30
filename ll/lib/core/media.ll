@@ -1705,7 +1705,13 @@ bake_nv:
   %nv_ss_ach = call i1 @poly4_is_const_achrom(<4 x float> %ss_p)
   %nv_ssc_ok = fcmp ogt float %nv_ssc, 0.0
   %nv_dg_ok = icmp ne ptr %nv_dg, null
-  %nv_a0 = and i1 %nv_sa_ach, %nv_ss_ach
+  %nv_rgb_ach = and i1 %nv_sa_ach, %nv_ss_ach
+  %nv_sa = call ptr @medium_coefficient_table(ptr %med, i1 false)
+  %nv_ss = call ptr @medium_coefficient_table(ptr %med, i1 true)
+  %nv_sa_rgb = icmp eq ptr %nv_sa, null
+  %nv_ss_rgb = icmp eq ptr %nv_ss, null
+  %nv_rgb = and i1 %nv_sa_rgb, %nv_ss_rgb
+  %nv_a0 = and i1 %nv_rgb_ach, %nv_rgb
   %nv_a1 = and i1 %nv_ssc_ok, %nv_dg_ok
   %nv_a = and i1 %nv_a0, %nv_a1
   br i1 %nv_a, label %bake_nv_grid, label %set_magic
@@ -1864,8 +1870,26 @@ free_raw:
 ; point samples and transmittance, with or without a precomputed polynomial.
 declare <4 x float> @pbrt_tabulated_nm(<4 x float>) memory(none)
 
-define internal <4 x float> @medium_dense_poly(<4 x float> %poly, <4 x float> %lams) nounwind memory(none) {
+; Absorption and scattering use the same table for point queries, shadow
+; transmittance, majorants and the optional per-ray cache.
+define internal ptr @medium_coefficient_table(ptr captures(none) %med, i1 %scattering) nounwind memory(argmem: read) alwaysinline {
 entry:
+  %ap = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 26
+  %sp = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 27
+  %slot = select i1 %scattering, ptr %sp, ptr %ap
+  %table = load ptr, ptr %slot, align 8
+  ret ptr %table
+}
+
+define internal <4 x float> @medium_dense_poly(ptr %med, i1 %scattering, <4 x float> %poly, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %table = call ptr @medium_coefficient_table(ptr %med, i1 %scattering)
+  %has_table = icmp ne ptr %table, null
+  br i1 %has_table, label %lookup, label %rgb
+lookup:
+  %sample = call <4 x float> @pbrt_densely_sampled_eval4(ptr %table, <4 x float> %lams)
+  ret <4 x float> %sample
+rgb:
   %nm = call <4 x float> @pbrt_tabulated_nm(<4 x float> %lams)
   %valid = fcmp ogt <4 x float> %nm, zeroinitializer
   %v = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %poly, <4 x float> %nm)
@@ -1873,10 +1897,10 @@ entry:
   ret <4 x float> %r
 }
 
-define internal <4 x float> @medium_dense_rgb(ptr %space, %struct.Vec3f %rgb, <4 x float> %lams) nounwind memory(read) {
+define internal <4 x float> @medium_dense_rgb(ptr %med, i1 %scattering, ptr %space, %struct.Vec3f %rgb, <4 x float> %lams) nounwind memory(read) {
 entry:
   %poly = call <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr %space, %struct.Vec3f %rgb)
-  %r = call <4 x float> @medium_dense_poly(<4 x float> %poly, <4 x float> %lams)
+  %r = call <4 x float> @medium_dense_poly(ptr %med, i1 %scattering, <4 x float> %poly, <4 x float> %lams)
   ret <4 x float> %r
 }
 
@@ -1951,8 +1975,8 @@ nv_s_baked:
   %bn3 = getelementptr %struct.MedBaked, ptr %bp_nv, i64 0, i32 3
   %pn_sa = load <4 x float>, ptr %bn2, align 16
   %pn_ss = load <4 x float>, ptr %bn3, align 16
-  %sa_nb = call <4 x float> @medium_dense_poly(<4 x float> %pn_sa, <4 x float> %lams)
-  %ss_nb = call <4 x float> @medium_dense_poly(<4 x float> %pn_ss, <4 x float> %lams)
+  %sa_nb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pn_sa, <4 x float> %lams)
+  %ss_nb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pn_ss, <4 x float> %lams)
   %sa_nbs = fmul <4 x float> %sa_nb, %vdnv
   %ss_nbs = fmul <4 x float> %ss_nb, %vdnv
   br label %nv_got_s
@@ -1962,8 +1986,8 @@ nv_s_dyn:
   %f4 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
   %sa_rgb = load %struct.Vec3f, ptr %f3, align 4
   %ss_rgb = load %struct.Vec3f, ptr %f4, align 4
-  %sa_nv0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
-  %ss_nv0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
+  %sa_nv0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
+  %ss_nv0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
   %sa_nds = fmul <4 x float> %sa_nv0, %vdnv
   %ss_nds = fmul <4 x float> %ss_nv0, %vdnv
   br label %nv_got_s
@@ -2228,8 +2252,8 @@ nv_s_baked:
   %bn3 = getelementptr %struct.MedBaked, ptr %bp_nv, i64 0, i32 3
   %pn_sa = load <4 x float>, ptr %bn2, align 16
   %pn_ss = load <4 x float>, ptr %bn3, align 16
-  %sa_nb = call <4 x float> @medium_dense_poly(<4 x float> %pn_sa, <4 x float> %lams)
-  %ss_nb = call <4 x float> @medium_dense_poly(<4 x float> %pn_ss, <4 x float> %lams)
+  %sa_nb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pn_sa, <4 x float> %lams)
+  %ss_nb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pn_ss, <4 x float> %lams)
   %sa_nbs = fmul <4 x float> %sa_nb, %vdnv
   %ss_nbs = fmul <4 x float> %ss_nb, %vdnv
   %st_nb = fadd <4 x float> %sa_nbs, %ss_nbs
@@ -2240,8 +2264,8 @@ nv_s_dyn:
   %f4_nv = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
   %sa_rgb_nv = load %struct.Vec3f, ptr %f3_nv, align 4
   %ss_rgb_nv = load %struct.Vec3f, ptr %f4_nv, align 4
-  %sa_nv0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_nv, <4 x float> %lams)
-  %ss_nv0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_nv, <4 x float> %lams)
+  %sa_nv0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_nv, <4 x float> %lams)
+  %ss_nv0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_nv, <4 x float> %lams)
   %sa_nds = fmul <4 x float> %sa_nv0, %vdnv
   %ss_nds = fmul <4 x float> %ss_nv0, %vdnv
   %st_nd = fadd <4 x float> %sa_nds, %ss_nds
@@ -2271,8 +2295,8 @@ homo_baked:
   %bh3 = getelementptr %struct.MedBaked, ptr %bp_h, i64 0, i32 3
   %ph_sa = load <4 x float>, ptr %bh2, align 16
   %ph_ss = load <4 x float>, ptr %bh3, align 16
-  %sa_hb = call <4 x float> @medium_dense_poly(<4 x float> %ph_sa, <4 x float> %lams)
-  %ss_hb = call <4 x float> @medium_dense_poly(<4 x float> %ph_ss, <4 x float> %lams)
+  %sa_hb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %ph_sa, <4 x float> %lams)
+  %ss_hb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %ph_ss, <4 x float> %lams)
   %sa_hbs = fmul <4 x float> %sa_hb, %vs_h
   %ss_hbs = fmul <4 x float> %ss_hb, %vs_h
   %st_hb = fadd <4 x float> %sa_hbs, %ss_hbs
@@ -2282,8 +2306,8 @@ homo_dyn:
   %f4_h = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
   %sa_rgb_h = load %struct.Vec3f, ptr %f3_h, align 4
   %ss_rgb_h = load %struct.Vec3f, ptr %f4_h, align 4
-  %sa_hd = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_h, <4 x float> %lams)
-  %ss_hd = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_h, <4 x float> %lams)
+  %sa_hd = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_h, <4 x float> %lams)
+  %ss_hd = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_h, <4 x float> %lams)
   %sa_hds = fmul <4 x float> %sa_hd, %vs_h
   %ss_hds = fmul <4 x float> %ss_hd, %vs_h
   %st_hd = fadd <4 x float> %sa_hds, %ss_hds
@@ -2317,8 +2341,8 @@ ug_s_baked:
   %bu3 = getelementptr %struct.MedBaked, ptr %bp_u, i64 0, i32 3
   %pu_sa = load <4 x float>, ptr %bu2, align 16
   %pu_ss = load <4 x float>, ptr %bu3, align 16
-  %sa_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_sa, <4 x float> %lams)
-  %ss_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_ss, <4 x float> %lams)
+  %sa_ub = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pu_sa, <4 x float> %lams)
+  %ss_ub = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pu_ss, <4 x float> %lams)
   %sa_ubs_base = fmul <4 x float> %sa_ub, %vs_u
   %sa_ubs = fmul <4 x float> %sa_ubs_base, %vd_u
   %ss_ubs_base = fmul <4 x float> %ss_ub, %vs_u
@@ -2330,8 +2354,8 @@ ug_s_dyn:
   %f4_u = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
   %sa_rgb_u = load %struct.Vec3f, ptr %f3_u, align 4
   %ss_rgb_u = load %struct.Vec3f, ptr %f4_u, align 4
-  %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_u, <4 x float> %lams)
-  %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_u, <4 x float> %lams)
+  %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_u, <4 x float> %lams)
+  %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_u, <4 x float> %lams)
   %sa_uds_base = fmul <4 x float> %sa_u0, %vs_u
   %sa_uds = fmul <4 x float> %sa_uds_base, %vd_u
   %ss_uds_base = fmul <4 x float> %ss_u0, %vs_u
@@ -2417,8 +2441,8 @@ cloud_baked:
   %bc3 = getelementptr %struct.MedBaked, ptr %bp_c, i64 0, i32 3
   %pc_sa = load <4 x float>, ptr %bc2, align 16
   %pc_ss = load <4 x float>, ptr %bc3, align 16
-  %sa_cb = call <4 x float> @medium_dense_poly(<4 x float> %pc_sa, <4 x float> %lams)
-  %ss_cb = call <4 x float> @medium_dense_poly(<4 x float> %pc_ss, <4 x float> %lams)
+  %sa_cb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pc_sa, <4 x float> %lams)
+  %ss_cb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pc_ss, <4 x float> %lams)
   %sa_cbs = fmul <4 x float> %sa_cb, %vdc
   %ss_cbs = fmul <4 x float> %ss_cb, %vdc
   %st_cb = fadd <4 x float> %sa_cbs, %ss_cbs
@@ -2428,8 +2452,8 @@ cloud_dyn:
   %f4_c = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
   %sa_rgb_c = load %struct.Vec3f, ptr %f3_c, align 4
   %ss_rgb_c = load %struct.Vec3f, ptr %f4_c, align 4
-  %sa_c0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_c, <4 x float> %lams)
-  %ss_c0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_c, <4 x float> %lams)
+  %sa_c0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_c, <4 x float> %lams)
+  %ss_c0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_c, <4 x float> %lams)
   %sa_cds = fmul <4 x float> %sa_c0, %vdc
   %ss_cds = fmul <4 x float> %ss_c0, %vdc
   %st_cd = fadd <4 x float> %sa_cds, %ss_cds
@@ -2505,12 +2529,12 @@ homo_baked:
   %bh3 = getelementptr %struct.MedBaked, ptr %bp_h, i64 0, i32 3
   %ph_sa = load <4 x float>, ptr %bh2, align 16
   %ph_ss = load <4 x float>, ptr %bh3, align 16
-  %sa_hb = call <4 x float> @medium_dense_poly(<4 x float> %ph_sa, <4 x float> %lams)
-  %ss_hb = call <4 x float> @medium_dense_poly(<4 x float> %ph_ss, <4 x float> %lams)
+  %sa_hb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %ph_sa, <4 x float> %lams)
+  %ss_hb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %ph_ss, <4 x float> %lams)
   br label %homo_got
 homo_dyn:
-  %sa_hd = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
-  %ss_hd = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
+  %sa_hd = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
+  %ss_hd = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
   br label %homo_got
 homo_got:
   %sa_h0 = phi <4 x float> [ %sa_hb, %homo_baked ], [ %sa_hd, %homo_dyn ]
@@ -2585,16 +2609,16 @@ ug_s_baked:
   %bu3 = getelementptr %struct.MedBaked, ptr %bp_u, i64 0, i32 3
   %pu_sa = load <4 x float>, ptr %bu2, align 16
   %pu_ss = load <4 x float>, ptr %bu3, align 16
-  %sa_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_sa, <4 x float> %lams)
-  %ss_ub = call <4 x float> @medium_dense_poly(<4 x float> %pu_ss, <4 x float> %lams)
+  %sa_ub = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pu_sa, <4 x float> %lams)
+  %ss_ub = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pu_ss, <4 x float> %lams)
   %sa_ubs_base = fmul <4 x float> %sa_ub, %vs_u
   %sa_ubs = fmul <4 x float> %sa_ubs_base, %vd_u
   %ss_ubs_base = fmul <4 x float> %ss_ub, %vs_u
   %ss_ubs = fmul <4 x float> %ss_ubs_base, %vd_u
   br label %ug_got_s
 ug_s_dyn:
-  %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
-  %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
+  %sa_u0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
+  %ss_u0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
   %sa_uds_base = fmul <4 x float> %sa_u0, %vs_u
   %sa_uds = fmul <4 x float> %sa_uds_base, %vd_u
   %ss_uds_base = fmul <4 x float> %ss_u0, %vs_u
@@ -2780,14 +2804,14 @@ cloud_baked:
   %bc3 = getelementptr %struct.MedBaked, ptr %bp_c, i64 0, i32 3
   %pc_sa = load <4 x float>, ptr %bc2, align 16
   %pc_ss = load <4 x float>, ptr %bc3, align 16
-  %sa_cb = call <4 x float> @medium_dense_poly(<4 x float> %pc_sa, <4 x float> %lams)
-  %ss_cb = call <4 x float> @medium_dense_poly(<4 x float> %pc_ss, <4 x float> %lams)
+  %sa_cb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pc_sa, <4 x float> %lams)
+  %ss_cb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pc_ss, <4 x float> %lams)
   %sa_cbs = fmul <4 x float> %sa_cb, %vdc
   %ss_cbs = fmul <4 x float> %ss_cb, %vdc
   br label %cloud_ret
 cloud_dyn:
-  %sa_c0 = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
-  %ss_c0 = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
+  %sa_c0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb, <4 x float> %lams)
+  %ss_c0 = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb, <4 x float> %lams)
   %sa_cds = fmul <4 x float> %sa_c0, %vdc
   %ss_cds = fmul <4 x float> %ss_c0, %vdc
   br label %cloud_ret
@@ -2994,14 +3018,14 @@ ih_baked:
   %bih3 = getelementptr %struct.MedBaked, ptr %bp_ih, i64 0, i32 3
   %pih_sa = load <4 x float>, ptr %bih2, align 16
   %pih_ss = load <4 x float>, ptr %bih3, align 16
-  %sa_ihb = call <4 x float> @medium_dense_poly(<4 x float> %pih_sa, <4 x float> %lams)
-  %ss_ihb = call <4 x float> @medium_dense_poly(<4 x float> %pih_ss, <4 x float> %lams)
+  %sa_ihb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pih_sa, <4 x float> %lams)
+  %ss_ihb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pih_ss, <4 x float> %lams)
   br label %ih_got
 ih_dyn:
   %sa_rgb_h = load %struct.Vec3f, ptr %f3, align 4
   %ss_rgb_h = load %struct.Vec3f, ptr %f4, align 4
-  %sa_ihd = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_h, <4 x float> %lams)
-  %ss_ihd = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_h, <4 x float> %lams)
+  %sa_ihd = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_h, <4 x float> %lams)
+  %ss_ihd = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_h, <4 x float> %lams)
   br label %ih_got
 ih_got:
   %sa_h = phi <4 x float> [ %sa_ihb, %ih_baked ], [ %sa_ihd, %ih_dyn ]
@@ -3049,14 +3073,14 @@ ic_baked:
   %bic3 = getelementptr %struct.MedBaked, ptr %bp_ic, i64 0, i32 3
   %pic_sa = load <4 x float>, ptr %bic2, align 16
   %pic_ss = load <4 x float>, ptr %bic3, align 16
-  %sa_icb = call <4 x float> @medium_dense_poly(<4 x float> %pic_sa, <4 x float> %lams)
-  %ss_icb = call <4 x float> @medium_dense_poly(<4 x float> %pic_ss, <4 x float> %lams)
+  %sa_icb = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %pic_sa, <4 x float> %lams)
+  %ss_icb = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %pic_ss, <4 x float> %lams)
   br label %ic_got
 ic_dyn:
   %sa_rgb_c = load %struct.Vec3f, ptr %f3, align 4
   %ss_rgb_c = load %struct.Vec3f, ptr %f4, align 4
-  %sa_icd = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_c, <4 x float> %lams)
-  %ss_icd = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_c, <4 x float> %lams)
+  %sa_icd = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_c, <4 x float> %lams)
+  %ss_icd = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_c, <4 x float> %lams)
   br label %ic_got
 ic_got:
   %sa_c = phi <4 x float> [ %sa_icb, %ic_baked ], [ %sa_icd, %ic_dyn ]
@@ -3091,14 +3115,14 @@ iu_baked:
   %biu3 = getelementptr %struct.MedBaked, ptr %bp_iu, i64 0, i32 3
   %piu_sa = load <4 x float>, ptr %biu2, align 16
   %piu_ss = load <4 x float>, ptr %biu3, align 16
-  %sa_iub = call <4 x float> @medium_dense_poly(<4 x float> %piu_sa, <4 x float> %lams)
-  %ss_iub = call <4 x float> @medium_dense_poly(<4 x float> %piu_ss, <4 x float> %lams)
+  %sa_iub = call <4 x float> @medium_dense_poly(ptr %med, i1 false, <4 x float> %piu_sa, <4 x float> %lams)
+  %ss_iub = call <4 x float> @medium_dense_poly(ptr %med, i1 true, <4 x float> %piu_ss, <4 x float> %lams)
   br label %iu_got
 iu_dyn:
   %sa_rgb_u = load %struct.Vec3f, ptr %f3, align 4
   %ss_rgb_u = load %struct.Vec3f, ptr %f4, align 4
-  %sa_iud = call <4 x float> @medium_dense_rgb(ptr %space_sa, %struct.Vec3f %sa_rgb_u, <4 x float> %lams)
-  %ss_iud = call <4 x float> @medium_dense_rgb(ptr %space_ss, %struct.Vec3f %ss_rgb_u, <4 x float> %lams)
+  %sa_iud = call <4 x float> @medium_dense_rgb(ptr %med, i1 false, ptr %space_sa, %struct.Vec3f %sa_rgb_u, <4 x float> %lams)
+  %ss_iud = call <4 x float> @medium_dense_rgb(ptr %med, i1 true, ptr %space_ss, %struct.Vec3f %ss_rgb_u, <4 x float> %lams)
   br label %iu_got
 iu_got:
   %sa_u = phi <4 x float> [ %sa_iub, %iu_baked ], [ %sa_iud, %iu_dyn ]

@@ -735,6 +735,38 @@ fn t_p6_named_padding() {
     p6_end()
 }
 
+// Both endpoints of sigma_a are selected by rounding to the 1 nm grid.
+// Check point, shadow, majorant and cached lookups on both sides of baking.
+fn p6_check_medium_curve(med: usize) {
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
+    let cache = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
+    let p = rec.Vec3f { x: 0.5, y: 0.5, z: 0.5 }
+    let d = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let wl = rec.F64x4 { x: 449.25, y: 482.125, z: 635.125, w: 651.0 }
+    let expected_a = rec.F64x4 { x: 0.0, y: 0.25, z: 0.75, w: 0.0 }
+    let expected_s = rec.F64x4 { x: 0.0, y: 1.0, z: 1.25, w: 0.0 }
+    var baked = false
+    loop {
+        let props = media.medium_sample_point(med, p, wl)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(props.sigma_a, expected_a)))
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(props.sigma_s, expected_s)))
+        let sum = vec.fadd_f64x4(props.sigma_a, props.sigma_s)
+        let shadow = media.medium_sample_sigma_t_ray(med, p, d, 0.0, wl, 0, 0)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(shadow, sum)))
+        media.medium_iter_init_cached(med, p, d, 0.25, wl, iter, cache, 0)
+        let seg = media.medium_iter_next(iter)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(seg.sigma_maj, sum)))
+        let ray = media.medium_sample_point_ray(med, p, d, 0.0, wl, 0, 0, cache)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(ray.sigma_a, props.sigma_a)))
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(ray.sigma_s, props.sigma_s)))
+        if baked {
+            break
+        }
+        media.medium_bake(med)
+        baked = true
+    }
+}
+
 // Check actual prepared samples on both sides of the interval and
 // beyond the original six-pair limit. Include and file storage are gone.
 fn t_p6_custom_spectra() {
@@ -778,6 +810,13 @@ fn t_p6_custom_spectra() {
         let dense_wl = rec.F64x4 { x: 449.0, y: 482.0, z: 635.0, w: 651.0 }
         let s = lights.light_eval_illum4(light, rec.zero_vec3f(), dense_wl)
         p6_check(s.x == 0.0 && s.y == 0.5 && s.z == 0.625 && s.w == 0.0)
+        let nmed = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+        p6_check(nmed == 2)
+        if nmed == 2 {
+            let mist = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
+            p6_check_medium_curve(mist)
+            p6_check_medium_curve(mist + layout.PBRT_MEDIUM_SIZE)
+        }
     }
     scene.scene_free(sc)
     p6_end()

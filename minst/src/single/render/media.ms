@@ -1058,7 +1058,8 @@ pub fn medium_bake(med: usize) {
             let nv_ss_ach: bool = poly4_is_const_achrom(ss_p)
             let nv_ssc_ok: bool = nv_ssc > 0.0 as f32
             let nv_dg_ok: bool = nv_dg != 0
-            let nv_a0: bool = nv_sa_ach && nv_ss_ach
+            let nv_rgb = mem.load_usize(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE) == 0 && mem.load_usize(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE) == 0
+            let nv_a0: bool = nv_rgb && nv_sa_ach && nv_ss_ach
             if nv_a0 && (nv_ssc_ok && nv_dg_ok) {
                 let nv_data: usize = mem.load_usize(nv_dg + layout.PBRT_NANO_VDB_GRID_BUFFER)
                 let nv_gt: i32 = mem.load_i32(nv_dg + layout.PBRT_NANO_VDB_GRID_GRID_TYPE)
@@ -1127,7 +1128,12 @@ pub fn medium_free(med: usize) {
     ffi.lml_free(p20)
 }
 
-fn medium_dense_poly(poly: rec.F32x4, lams: rec.F32x4) -> rec.F32x4 {
+// The same data feeds point, shadow, majorant and per-ray cache queries.
+fn medium_dense_poly(slot: usize, poly: rec.F32x4, lams: rec.F32x4) -> rec.F32x4 {
+    let table = mem.load_usize(slot)
+    if table != 0 {
+        return spectrum.densely_sampled_eval4(table, lams)
+    }
     let nm: rec.F32x4 = spectrum.tabulated_nm(lams)
     let valid: rec.Flagx4 = vec.ogt_f32x4_to_flagx4(nm, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
     let v: rec.F32x4 = spectrum.rgb_poly4_eval(poly, nm)
@@ -1135,9 +1141,9 @@ fn medium_dense_poly(poly: rec.F32x4, lams: rec.F32x4) -> rec.F32x4 {
     return r
 }
 
-fn medium_dense_rgb(space: usize, rgb: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
+fn medium_dense_rgb(slot: usize, space: usize, rgb: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
     let poly: rec.F32x4 = spectrum.rgb_unbounded_bake_in_space(space, rgb)
-    let r: rec.F32x4 = medium_dense_poly(poly, lams)
+    let r: rec.F32x4 = medium_dense_poly(slot, poly, lams)
     return r
 }
 
@@ -1179,8 +1185,8 @@ fn sample_nvdb_impl(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc_d: usize, a
             if hb_nv {
                 let pn_sa: rec.F32x4 = codec.read_f32x4(bp_nv + layout.MED_BAKED_SIGMA_A)
                 let pn_ss: rec.F32x4 = codec.read_f32x4(bp_nv + layout.MED_BAKED_SIGMA_S)
-                let sa_nb: rec.F32x4 = medium_dense_poly(pn_sa, lams)
-                let ss_nb: rec.F32x4 = medium_dense_poly(pn_ss, lams)
+                let sa_nb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pn_sa, lams)
+                let ss_nb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pn_ss, lams)
                 let sa_nbs: rec.F32x4 = vec.fmul_f32x4(sa_nb, vdnv)
                 let ss_nbs: rec.F32x4 = vec.fmul_f32x4(ss_nb, vdnv)
                 sa_nv = sa_nbs
@@ -1188,8 +1194,8 @@ fn sample_nvdb_impl(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc_d: usize, a
             } else {
                 let sa_rgb: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
                 let ss_rgb: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
-                let sa_nv0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb, lams)
-                let ss_nv0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb, lams)
+                let sa_nv0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb, lams)
+                let ss_nv0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb, lams)
                 let sa_nds: rec.F32x4 = vec.fmul_f32x4(sa_nv0, vdnv)
                 let ss_nds: rec.F32x4 = vec.fmul_f32x4(ss_nv0, vdnv)
                 sa_nv = sa_nds
@@ -1384,15 +1390,15 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
         if bp_nv != 0 {
             let pn_sa: rec.F32x4 = codec.read_f32x4(bp_nv + layout.MED_BAKED_SIGMA_A)
             let pn_ss: rec.F32x4 = codec.read_f32x4(bp_nv + layout.MED_BAKED_SIGMA_S)
-            let sa_nb: rec.F32x4 = medium_dense_poly(pn_sa, lams)
-            let ss_nb: rec.F32x4 = medium_dense_poly(pn_ss, lams)
+            let sa_nb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pn_sa, lams)
+            let ss_nb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pn_ss, lams)
             let sa_nbs: rec.F32x4 = vec.fmul_f32x4(sa_nb, vdnv)
             return vec.fadd_f32x4(sa_nbs, vec.fmul_f32x4(ss_nb, vdnv))
         }
         let sa_rgb_nv: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
         let ss_rgb_nv: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
-        let sa_nv0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_nv, lams)
-        let ss_nv0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_nv, lams)
+        let sa_nv0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_nv, lams)
+        let ss_nv0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_nv, lams)
         let sa_nds: rec.F32x4 = vec.fmul_f32x4(sa_nv0, vdnv)
         return vec.fadd_f32x4(sa_nds, vec.fmul_f32x4(ss_nv0, vdnv))
     }
@@ -1419,15 +1425,15 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
             if bp_u != 0 {
                 let pu_sa: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_A)
                 let pu_ss: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_S)
-                let sa_ub: rec.F32x4 = medium_dense_poly(pu_sa, lams)
-                let ss_ub: rec.F32x4 = medium_dense_poly(pu_ss, lams)
+                let sa_ub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pu_sa, lams)
+                let ss_ub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pu_ss, lams)
                 let sa_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_ub, vs_u), vd_u)
                 return vec.fadd_f32x4(sa_ubs, vec.fmul_f32x4(vec.fmul_f32x4(ss_ub, vs_u), vd_u))
             }
             let sa_rgb_u: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
             let ss_rgb_u: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
-            let sa_u0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_u, lams)
-            let ss_u0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_u, lams)
+            let sa_u0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_u, lams)
+            let ss_u0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_u, lams)
             let sa_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_u0, vs_u), vd_u)
             return vec.fadd_f32x4(sa_uds, vec.fmul_f32x4(vec.fmul_f32x4(ss_u0, vs_u), vd_u))
         }
@@ -1495,15 +1501,15 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
             if bp_c != 0 {
                 let pc_sa: rec.F32x4 = codec.read_f32x4(bp_c + layout.MED_BAKED_SIGMA_A)
                 let pc_ss: rec.F32x4 = codec.read_f32x4(bp_c + layout.MED_BAKED_SIGMA_S)
-                let sa_cb: rec.F32x4 = medium_dense_poly(pc_sa, lams)
-                let ss_cb: rec.F32x4 = medium_dense_poly(pc_ss, lams)
+                let sa_cb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pc_sa, lams)
+                let ss_cb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pc_ss, lams)
                 let sa_cbs: rec.F32x4 = vec.fmul_f32x4(sa_cb, vdc)
                 return vec.fadd_f32x4(sa_cbs, vec.fmul_f32x4(ss_cb, vdc))
             }
             let sa_rgb_c: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
             let ss_rgb_c: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
-            let sa_c0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_c, lams)
-            let ss_c0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_c, lams)
+            let sa_c0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_c, lams)
+            let ss_c0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_c, lams)
             let sa_cds: rec.F32x4 = vec.fmul_f32x4(sa_c0, vdc)
             return vec.fadd_f32x4(sa_cds, vec.fmul_f32x4(ss_c0, vdc))
         }
@@ -1513,15 +1519,15 @@ fn medium_sample_sigma_t_cached(med: usize, p_w: rec.Vec3f, lams: rec.F32x4, acc
             if bp_h != 0 {
                 let ph_sa: rec.F32x4 = codec.read_f32x4(bp_h + layout.MED_BAKED_SIGMA_A)
                 let ph_ss: rec.F32x4 = codec.read_f32x4(bp_h + layout.MED_BAKED_SIGMA_S)
-                let sa_hb: rec.F32x4 = medium_dense_poly(ph_sa, lams)
-                let ss_hb: rec.F32x4 = medium_dense_poly(ph_ss, lams)
+                let sa_hb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, ph_sa, lams)
+                let ss_hb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, ph_ss, lams)
                 let sa_hbs: rec.F32x4 = vec.fmul_f32x4(sa_hb, vs_h)
                 return vec.fadd_f32x4(sa_hbs, vec.fmul_f32x4(ss_hb, vs_h))
             }
             let sa_rgb_h: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB)
             let ss_rgb_h: rec.Vec3f = codec.read_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB)
-            let sa_hd: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_h, lams)
-            let ss_hd: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_h, lams)
+            let sa_hd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_h, lams)
+            let ss_hd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_h, lams)
             let sa_hds: rec.F32x4 = vec.fmul_f32x4(sa_hd, vs_h)
             return vec.fadd_f32x4(sa_hds, vec.fmul_f32x4(ss_hd, vs_h))
         }
@@ -1578,15 +1584,15 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
                 if hb_u {
                     let pu_sa: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_A)
                     let pu_ss: rec.F32x4 = codec.read_f32x4(bp_u + layout.MED_BAKED_SIGMA_S)
-                    let sa_ub: rec.F32x4 = medium_dense_poly(pu_sa, lams)
-                    let ss_ub: rec.F32x4 = medium_dense_poly(pu_ss, lams)
+                    let sa_ub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pu_sa, lams)
+                    let ss_ub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pu_ss, lams)
                     let sa_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_ub, vs_u), vd_u)
                     let ss_ubs: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(ss_ub, vs_u), vd_u)
                     sa_u = sa_ubs
                     ss_u = ss_ubs
                 } else {
-                    let sa_u0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb, lams)
-                    let ss_u0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb, lams)
+                    let sa_u0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb, lams)
+                    let ss_u0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb, lams)
                     let sa_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(sa_u0, vs_u), vd_u)
                     let ss_uds: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(ss_u0, vs_u), vd_u)
                     sa_u = sa_uds
@@ -1754,15 +1760,15 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
                 if bp_c != 0 {
                     let pc_sa: rec.F32x4 = codec.read_f32x4(bp_c + layout.MED_BAKED_SIGMA_A)
                     let pc_ss: rec.F32x4 = codec.read_f32x4(bp_c + layout.MED_BAKED_SIGMA_S)
-                    let sa_cb: rec.F32x4 = medium_dense_poly(pc_sa, lams)
-                    let ss_cb: rec.F32x4 = medium_dense_poly(pc_ss, lams)
+                    let sa_cb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pc_sa, lams)
+                    let ss_cb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pc_ss, lams)
                     let sa_cbs: rec.F32x4 = vec.fmul_f32x4(sa_cb, vdc)
                     let ss_cbs: rec.F32x4 = vec.fmul_f32x4(ss_cb, vdc)
                     sa_c = sa_cbs
                     ss_c = ss_cbs
                 } else {
-                    let sa_c0: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb, lams)
-                    let ss_c0: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb, lams)
+                    let sa_c0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb, lams)
+                    let ss_c0: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb, lams)
                     let sa_cds: rec.F32x4 = vec.fmul_f32x4(sa_c0, vdc)
                     let ss_cds: rec.F32x4 = vec.fmul_f32x4(ss_c0, vdc)
                     sa_c = sa_cds
@@ -1787,13 +1793,13 @@ pub fn medium_sample_point(med: usize, p_w: rec.Vec3f, lams: rec.F32x4) -> rec.M
             if hb_h {
                 let ph_sa: rec.F32x4 = codec.read_f32x4(bp_h + layout.MED_BAKED_SIGMA_A)
                 let ph_ss: rec.F32x4 = codec.read_f32x4(bp_h + layout.MED_BAKED_SIGMA_S)
-                let sa_hb: rec.F32x4 = medium_dense_poly(ph_sa, lams)
-                let ss_hb: rec.F32x4 = medium_dense_poly(ph_ss, lams)
+                let sa_hb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, ph_sa, lams)
+                let ss_hb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, ph_ss, lams)
                 sa_h0 = sa_hb
                 ss_h0 = ss_hb
             } else {
-                let sa_hd: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb, lams)
-                let ss_hd: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb, lams)
+                let sa_hd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb, lams)
+                let ss_hd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb, lams)
                 sa_h0 = sa_hd
                 ss_h0 = ss_hd
             }
@@ -1954,15 +1960,15 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
         if bp_ih != 0 {
             let pih_sa: rec.F32x4 = codec.read_f32x4(bp_ih + layout.MED_BAKED_SIGMA_A)
             let pih_ss: rec.F32x4 = codec.read_f32x4(bp_ih + layout.MED_BAKED_SIGMA_S)
-            let sa_ihb: rec.F32x4 = medium_dense_poly(pih_sa, lams)
-            let ss_ihb: rec.F32x4 = medium_dense_poly(pih_ss, lams)
+            let sa_ihb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pih_sa, lams)
+            let ss_ihb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pih_ss, lams)
             sa_h = sa_ihb
             ss_h = ss_ihb
         } else {
             let sa_rgb_h: rec.Vec3f = codec.read_vec3f(f3)
             let ss_rgb_h: rec.Vec3f = codec.read_vec3f(f4)
-            let sa_ihd: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_h, lams)
-            let ss_ihd: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_h, lams)
+            let sa_ihd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_h, lams)
+            let ss_ihd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_h, lams)
             sa_h = sa_ihd
             ss_h = ss_ihd
         }
@@ -1993,15 +1999,15 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
             if bp_ic != 0 {
                 let pic_sa: rec.F32x4 = codec.read_f32x4(bp_ic + layout.MED_BAKED_SIGMA_A)
                 let pic_ss: rec.F32x4 = codec.read_f32x4(bp_ic + layout.MED_BAKED_SIGMA_S)
-                let sa_icb: rec.F32x4 = medium_dense_poly(pic_sa, lams)
-                let ss_icb: rec.F32x4 = medium_dense_poly(pic_ss, lams)
+                let sa_icb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, pic_sa, lams)
+                let ss_icb: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, pic_ss, lams)
                 sa_c = sa_icb
                 ss_c = ss_icb
             } else {
                 let sa_rgb_c: rec.Vec3f = codec.read_vec3f(f3)
                 let ss_rgb_c: rec.Vec3f = codec.read_vec3f(f4)
-                let sa_icd: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_c, lams)
-                let ss_icd: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_c, lams)
+                let sa_icd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_c, lams)
+                let ss_icd: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_c, lams)
                 sa_c = sa_icd
                 ss_c = ss_icd
             }
@@ -2031,15 +2037,15 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, la
                 if bp_iu != 0 {
                     let piu_sa: rec.F32x4 = codec.read_f32x4(bp_iu + layout.MED_BAKED_SIGMA_A)
                     let piu_ss: rec.F32x4 = codec.read_f32x4(bp_iu + layout.MED_BAKED_SIGMA_S)
-                    let sa_iub: rec.F32x4 = medium_dense_poly(piu_sa, lams)
-                    let ss_iub: rec.F32x4 = medium_dense_poly(piu_ss, lams)
+                    let sa_iub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, piu_sa, lams)
+                    let ss_iub: rec.F32x4 = medium_dense_poly(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, piu_ss, lams)
                     sa_u = sa_iub
                     ss_u = ss_iub
                 } else {
                     let sa_rgb_u: rec.Vec3f = codec.read_vec3f(f3)
                     let ss_rgb_u: rec.Vec3f = codec.read_vec3f(f4)
-                    let sa_iud: rec.F32x4 = medium_dense_rgb(space_sa, sa_rgb_u, lams)
-                    let ss_iud: rec.F32x4 = medium_dense_rgb(space_ss, ss_rgb_u, lams)
+                    let sa_iud: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, space_sa, sa_rgb_u, lams)
+                    let ss_iud: rec.F32x4 = medium_dense_rgb(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, space_ss, ss_rgb_u, lams)
                     sa_u = sa_iud
                     ss_u = ss_iud
                 }

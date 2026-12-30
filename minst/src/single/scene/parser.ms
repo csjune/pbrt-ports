@@ -4722,6 +4722,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
     let bcl: bool = is_cl != 0
     if bug {
         mem.store_i32(f0, 1)
+        parse_medium_coefficients(sc, pl, med)
         let sa_u: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
         let ss_u: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)
         codec.write_vec3f(f3, sa_u)
@@ -4854,6 +4855,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
         } else {
             if bcl {
                 mem.store_i32(f0, 3)
+                parse_medium_coefficients(sc, pl, med)
                 let sa_c: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
                 let ss_c: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)
                 codec.write_vec3f(f3, sa_c)
@@ -4868,6 +4870,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                 let is_nv: i32 = ffi.lml_str_eq(mtype, mem.literal("nanovdb"))
                 if is_nv != 0 {
                     mem.store_i32(f0, 4)
+                    parse_medium_coefficients(sc, pl, med)
                     let sa_nv: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
                     let ss_nv: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)
                     let le_nv: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("Le"), zero)
@@ -4943,6 +4946,7 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
                         visit_homo_no_pre = true
                     }
                     if visit_homo_no_pre {
+                        parse_medium_coefficients(sc, pl, med)
                         let sa_h0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
                         let ss_h0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)
                         sa_h = sa_h0
@@ -4970,93 +4974,78 @@ fn light_illuminant_scale(cs: usize, scale: f32) -> f32 {
     return if phot > 0.0 as f32 { scale / phot } else { scale }
 }
 
-fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f32, rgbp: usize, scalep: usize, source: usize, tag: usize) -> bool {
-    let sp_nf: usize = mem.stack(4, 4)
-    let sp_norm: usize = mem.stack(4, 4)
-    let p: usize = lexer.pl_find(pl, name)
-    if p != 0 {
-        var visit_normalize: bool = false
-        let kind: i32 = mem.load_i32(p)
-        var table: usize = 0
-        if kind == 9 {
-            let n: i32 = mem.load_i32(p + layout.PBRT_PARAM_COUNT)
-            let values: usize = mem.load_usize(p + layout.PBRT_PARAM_FVALS)
-            let enough: bool = n > 0
-            if !(enough && (values != 0)) {
-                return false
-            }
-            let t: f32 = mem.load_f32(values)
-            let table_bb: usize = scene.scene_blackbody(sc, t)
-            if table_bb == 0 {
-                return false
-            }
-            table = table_bb
-            visit_normalize = true
-        } else {
-            if kind == 8 {
-                let sval: usize = mem.load_usize(p + layout.PBRT_PARAM_SVAL)
-                if sval != 0 {
-                    mem.store_i32(sp_nf, 0)
-                    mem.store_i32(sp_norm, 0)
-                    let npairs: usize = spectrum_data.find_named_spectrum(sval, sp_nf, sp_norm)
-                    let nf: i32 = mem.load_i32(sp_nf)
-                    let nm_nn: bool = npairs != 0
-                    let nm_ge2: bool = nf >= 2
-                    let nm_even: bool = (nf & 1) == 0
-                    if !((nm_nn && nm_ge2) && nm_even) {
-                        return false
-                    }
-                    let mode = mem.load_i32(sp_norm) + 1
-                    let table_nm: usize = scene.scene_emission_pairs(sc, npairs, nf, mode)
-                    if table_nm == 0 {
-                        return false
-                    }
-                    table = table_nm
-                    visit_normalize = true
-                } else {
-                    let sn: i32 = mem.load_i32(p + layout.PBRT_PARAM_COUNT)
-                    let svals: usize = mem.load_usize(p + layout.PBRT_PARAM_FVALS)
-                    let in_nn: bool = svals != 0
-                    let in_ge2: bool = sn >= 2
-                    let in_even: bool = (sn & 1) == 0
-                    if !((in_nn && in_ge2) && in_even) {
-                        return false
-                    }
-                    let l0: f32 = mem.load_f32(svals)
-                    if l0 != l0 {
-                        return false
-                    }
-                    var idx: i32 = 2
-                    var local_prev_l: f32 = l0
-                    var exit_spectrum_check_inc: i32 = 0
-                    loop {
-                        if idx >= sn {
-                            exit_spectrum_check_inc = 0
-                            break
-                        }
-                        let cur_l: f32 = mem.load_f32(svals + idx as u32 as i64 as usize * 4)
-                        let inc_ok: bool = cur_l > local_prev_l
-                        let idx_next: i32 = idx + 2
-                        if !inc_ok {
-                            exit_spectrum_check_inc = 1
-                            break
-                        }
-                        idx = idx_next
-                        local_prev_l = cur_l
-                    }
-                    if exit_spectrum_check_inc != 0 {
-                        return false
-                    }
-                    let table_in: usize = scene.scene_emission_pairs(sc, svals, sn, 0)
-                    if table_in == 0 {
-                        return false
-                    }
-                    table = table_in
-                    visit_normalize = true
-                }
-            }
+// Sample the original input on the visible 1 nm grid. Only light and Le
+// callers apply photometric normalization to the resulting table.
+fn parse_dense_spectrum(sc: usize, p: usize) -> usize {
+    if p == 0 {
+        return 0
+    }
+    let kind = mem.load_i32(p)
+    let n = mem.load_i32(p + layout.PBRT_PARAM_COUNT)
+    let values = mem.load_usize(p + layout.PBRT_PARAM_FVALS)
+    if kind == 9 {
+        if n <= 0 || values == 0 {
+            return 0
         }
-        if visit_normalize {
+        return scene.scene_blackbody(sc, mem.load_f32(values))
+    }
+    if kind != 8 {
+        return 0
+    }
+    let name = mem.load_usize(p + layout.PBRT_PARAM_SVAL)
+    if name != 0 {
+        let nf = mem.stack(4, 4)
+        let norm = mem.stack(4, 4)
+        mem.store_i32(nf, 0)
+        mem.store_i32(norm, 0)
+        let pairs = spectrum_data.find_named_spectrum(name, nf, norm)
+        let count = mem.load_i32(nf)
+        if pairs == 0 || count < 2 || (count & 1) != 0 {
+            return 0
+        }
+        return scene.scene_emission_pairs(sc, pairs, count, mem.load_i32(norm) + 1)
+    }
+    if values == 0 || n < 2 || (n & 1) != 0 {
+        return 0
+    }
+    var prev = mem.load_f32(values)
+    if prev != prev {
+        return 0
+    }
+    var i: i32 = 2
+    while i < n {
+        let lambda = mem.load_f32(values + i as usize * 4)
+        if !(lambda > prev) {
+            return 0
+        }
+        prev = lambda
+        i = i + 2
+    }
+    return scene.scene_emission_pairs(sc, values, n, 0)
+}
+
+fn medium_spectrum_values(sc: usize, pl: usize, name: usize) -> usize {
+    let table = parse_dense_spectrum(sc, lexer.pl_find(pl, name))
+    return if table != 0 { table + layout.PBRT_EMISSION_VALUES } else { 0 }
+}
+
+// RGB grid voxels and measured presets use their own data instead.
+fn parse_medium_coefficients(sc: usize, pl: usize, med: usize) {
+    let sa = medium_spectrum_values(sc, pl, mem.literal("sigma_a"))
+    let ss = medium_spectrum_values(sc, pl, mem.literal("sigma_s"))
+    mem.store_usize(med + layout.PBRT_MEDIUM_SIGMA_A_TABLE, sa)
+    mem.store_usize(med + layout.PBRT_MEDIUM_SIGMA_S_TABLE, ss)
+}
+
+fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f32, rgbp: usize, scalep: usize, source: usize, tag: usize) -> bool {
+    let p = lexer.pl_find(pl, name)
+    if p != 0 {
+        let kind = mem.load_i32(p)
+        if kind == 8 || kind == 9 {
+            let table = parse_dense_spectrum(sc, p)
+            if table == 0 {
+                return false
+            }
             let y: f32 = mem.load_f32(table + layout.PBRT_EMISSION_LUMINANCE)
             let nonzero: bool = y > 0.0 as f32
             let effective: f32 = if nonzero { scale / y } else { 0.0 as f32 }

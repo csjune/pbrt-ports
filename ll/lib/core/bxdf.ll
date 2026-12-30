@@ -3883,6 +3883,52 @@ chk_mix:
   ret i32 %both
 }
 
+; LayeredBxDF flags: diffuse when the medium or diffuse base scatters,
+; otherwise glossy if either interface is rough, or specular for smooth
+; interfaces. Use the same filtered material parameters as BSDF sampling.
+define dso_local i32 @pbrt_coating_class(ptr %mp, i32 %kind, i32 %reg, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, <4 x float> %lams) nounwind {
+entry:
+  %fp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
+  %flags = load i32, ptr %fp, align 4
+  %albedo = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %flags, <4 x float> %lams)
+  %black = call i32 @pbrt_spec_is_black(<4 x float> %albedo)
+  %scatters = icmp eq i32 %black, 0
+  br i1 %scatters, label %diffuse, label %substrate
+substrate:
+  %cd = icmp eq i32 %kind, 4
+  br i1 %cd, label %base, label %conductor
+base:
+  %r = call <4 x float> @mat_eval_albedo_r0(ptr %mp, i32 %flags, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %base_black = call i32 @pbrt_spec_is_black(<4 x float> %r)
+  %reflects = icmp eq i32 %base_black, 0
+  br i1 %reflects, label %diffuse, label %coat_diffuse
+coat_diffuse:
+  %top_cd = call %struct.TrowbridgeReitz @mat_load_tr0_cdiff(ptr %mp, i32 %flags, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  br label %coat
+conductor:
+  %bottom = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %flags, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %b = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %bottom, i32 %reg)
+  %bottom_smooth = call i1 @tr_is_smooth(%struct.TrowbridgeReitz %b)
+  br i1 %bottom_smooth, label %coat_conductor, label %glossy
+coat_conductor:
+  %top_cc = call %struct.TrowbridgeReitz @mat_load_roughness_layer(ptr %mp, i32 %flags, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  br label %coat
+coat:
+  %top = phi %struct.TrowbridgeReitz [ %top_cd, %coat_diffuse ], [ %top_cc, %coat_conductor ]
+  %tr = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %top, i32 %reg)
+  %top_smooth = call i1 @tr_is_smooth(%struct.TrowbridgeReitz %tr)
+  %lambda = extractelement <4 x float> %lams, i32 0
+  %eta = call float @mat_load_eta_lam(ptr %mp, float %lambda)
+  %matched = fcmp oeq float %eta, 1.0
+  %specular = or i1 %top_smooth, %matched
+  %class = select i1 %specular, i32 0, i32 1
+  ret i32 %class
+glossy:
+  ret i32 1
+diffuse:
+  ret i32 2
+}
+
 ; Decide whether to draw a direct-light sample using the same roughness
 ; and footprint that will be used for scattering. In particular, a texture
 ; can alternate between mirror and glossy regions of a single conductor.
@@ -6683,7 +6729,7 @@ s_empty:
 }
 
 ; Reflection (1) and transmission (2) support for SimplePath's uniform
-; proposal. DiffuseTransmission flags depend on the actual filtered spectra,
+; proposal. Diffuse flags depend on the actual filtered spectra,
 ; not the material tag or the RGB weights used to sample a lobe.
 define dso_local i32 @pbrt_bsdf_refl_trans(ptr %mats, i32 %mat_id, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, <4 x float> %lams) nounwind {
 entry:
@@ -6693,7 +6739,8 @@ entry:
   %kind = load i32, ptr %mp, align 4
   switch i32 %kind, label %reflect [
     i32 2, label %dielectric
-    i32 3, label %diffuse_transmission
+    i32 0, label %diffuse
+    i32 3, label %diffuse
     i32 8, label %thin
     i32 10, label %dielectric
   ]
@@ -6707,7 +6754,7 @@ dielectric:
   %matched = fcmp oeq float %eta, 1.0
   %flags = select i1 %matched, i32 2, i32 3
   ret i32 %flags
-diffuse_transmission:
+diffuse:
   %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)
   %ok = icmp ne i32 %ready, 0
   br i1 %ok, label %prepared, label %unset
@@ -6715,14 +6762,19 @@ unset:
   ret i32 0
 prepared:
   %rp = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
-  %tp = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
   %r = load <4 x float>, ptr %rp, align 16
-  %t = load <4 x float>, ptr %tp, align 16
   %black_r = call i32 @pbrt_spec_is_black(<4 x float> %r)
-  %black_t = call i32 @pbrt_spec_is_black(<4 x float> %t)
   %has_r = icmp eq i32 %black_r, 0
-  %has_t = icmp eq i32 %black_t, 0
   %rf = zext i1 %has_r to i32
+  %opaque = icmp eq i32 %kind, 0
+  br i1 %opaque, label %reflection, label %transmission
+reflection:
+  ret i32 %rf
+transmission:
+  %tp = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
+  %t = load <4 x float>, ptr %tp, align 16
+  %black_t = call i32 @pbrt_spec_is_black(<4 x float> %t)
+  %has_t = icmp eq i32 %black_t, 0
   %tf = select i1 %has_t, i32 2, i32 0
   %rt = or i32 %rf, %tf
   ret i32 %rt

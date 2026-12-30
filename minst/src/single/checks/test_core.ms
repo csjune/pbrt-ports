@@ -6,6 +6,7 @@ use checks.scene_files
 use formats.image_io
 use integrators.bdpt
 use integrators.path
+use integrators.sppm
 use integrators.volpath
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -261,6 +262,50 @@ fn test_bvh() {
 }
 
 // Test 3: All 6 Phase 4 BSDFs (Diffuse, Conductor, Dielectric, DiffTrans, CoatedDiffuse, CoatedConductor)
+// Reuse the six unbaked materials below. A rough interface waits until
+// the last vertex, a scattering layer is visible immediately, and a black
+// replacement or a smooth mirror never creates a visible point.
+fn check_sppm_policy(mats: usize, n: rec.Vec3f, wo: rec.Vec3f, lams: rec.F32x4) {
+    c_begin(mem.literal("core/sppm_camera_policy"))
+    c_check(sppm.roulette_probability(0.96875) == 13421773.0 as f32 / 268435456.0 as f32)
+    c_check(sppm.roulette_probability(0.875) == 0.125 as f32)
+    c_check(sppm.ray_scale(256, false) == 0.0625 as f32)
+    c_check(sppm.ray_scale(256, true) == 1.0 as f32)
+
+    // Even a missing light consumes the same 1D and 2D samples.
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let a = mem.stack(layout.PBRT_SAMPLER_SIZE, 16)
+    let b = mem.stack(layout.PBRT_SAMPLER_SIZE, 16)
+    mem.fill(sc, 0, layout.PBRT_SCENE_SIZE)
+    film_camera.sampler_init(a, 1, 8, 9)
+    film_camera.sampler_init(b, 1, 8, 9)
+    film_camera.sampler_start_pixel(a, 2, 3, 5, 0)
+    film_camera.sampler_start_pixel(b, 2, 3, 5, 0)
+    let zero = rec.zero_texture_diffs()
+    sppm.sppm_sample_ld(sc, 0, mats, 0, lams, a, zero, 0.5)
+    let actual = film_camera.sampler_get_1d(a)
+    film_camera.sampler_get_1d(b)
+    film_camera.sampler_get_2d(b)
+    c_check(actual == film_camera.sampler_get_1d(b))
+    let dp = rec.Vec3f { x: 1.0 as f32, y: 0.0, z: 0.0 }
+    let p = rec.zero_vec3f()
+    let uv = rec.zero_vec2f()
+    c_check(sppm.visible(mats, 6, 0, 0, p, 0, n, dp, uv, zero, wo, lams, false))
+    c_check(!sppm.visible(mats, 6, 1, 0, p, 0, n, dp, uv, zero, wo, lams, false))
+    c_check(sppm.visible(mats, 6, 1, 0, p, 0, n, dp, uv, zero, wo, lams, true))
+    c_check(sppm.visible(mats, 6, 2, 0, p, 0, n, dp, uv, zero, wo, lams, true))
+    c_check(sppm.visible(mats, 6, 3, 0, p, 0, n, dp, uv, zero, wo, lams, false))
+    c_check(sppm.visible(mats, 6, 4, 0, p, 0, n, dp, uv, zero, wo, lams, false))
+    c_check(sppm.visible(mats, 6, 5, 0, p, 0, n, dp, uv, zero, wo, lams, false))
+    let metal = mats + layout.PBRT_MATERIAL_SIZE
+    mem.store_f32(metal + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.0)
+    mem.store_f32(metal + layout.PBRT_MATERIAL_ROUGHNESS_V, 0.0)
+    c_check(!sppm.visible(mats, 6, 1, 0, p, 0, n, dp, uv, zero, wo, lams, true))
+    bxdf.diffuse_spectrum(mats, rec.zero_f32x4())
+    c_check(!sppm.visible(mats, 6, 0, 0, p, 0, n, dp, uv, zero, wo, lams, true))
+    c_end()
+}
+
 fn test_bsdf_all6() {
     let mats: usize = mem.stack(1296, 16)
     c_begin(mem.literal("core/bsdf_6_materials"))
@@ -336,6 +381,7 @@ fn test_bsdf_all6() {
         k = k1
     }
     c_end()
+    check_sppm_policy(mats, ns, wo, lams)
 }
 
 // Test 4: All 7 samplers + ZSobol base-4 decorrelation check

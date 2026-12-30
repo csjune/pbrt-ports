@@ -216,7 +216,36 @@ fn sppm_halton_sample(dim: i32, idx: i64, seed: i32) -> f32 {
     return u
 }
 
-fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x4, samp: usize, uvd: rec.TextureDiffs, ray_time: f32) -> rec.F32x4 {
+// A black diffuse patch has no scattering flags and must not change
+// the photon grid. A glossy patch is visible only at the last bounce.
+pub fn visible(mats: usize, count: i32, id: i32, textures: usize, p: rec.Vec3f, face: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo: rec.Vec3f, lams: rec.F32x4, last: bool) -> bool {
+    let mp = mats + id as usize * layout.PBRT_MATERIAL_SIZE
+    let kind = bxdf.surface_kind(mem.load_i32(mp))
+    if kind == 0 || kind == 3 {
+        return bxdf.bsdf_refl_trans(mats, id, textures, p, face, ns, dpdu, uv, footprint, wo, lams) != 0
+    }
+    if kind == 4 || kind == 5 {
+        let cls = bxdf.coating_class(mp, kind, 0, textures, p, face, ns, uv, footprint, lams)
+        return cls == 2 || (cls == 1 && last)
+    }
+    return last && bxdf.mat_is_pure_delta_at(mats, count, id, 0, textures, p, face, ns, uv, footprint, lams) == 0
+}
+
+// v4 promotes a binary32 .05f floor in both precision modes.
+pub fn roulette_probability(max_rr: f32) -> f32 {
+    let floor = (0.05 as f32)
+    let q = 1.0 as f32 - max_rr
+    return if q > floor { q } else { floor }
+}
+
+// Actual ray differentials use 1/sqrt(iterations), without the camera
+// approximation's 1/8 floor.
+pub fn ray_scale(iterations: i32, disabled: bool) -> f32 {
+    if disabled { return 1.0 as f32 }
+    return (1.0 as f64 / ffi.sqrt_f64(iterations as f64)) as f32
+}
+
+pub fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x4, samp: usize, uvd: rec.TextureDiffs, ray_time: f32) -> rec.F32x4 {
     let p_l_a: usize = mem.stack(4, 4)
     let stmax_a: usize = mem.stack(4, 4)
     let light_n = mem.stack(layout.VEC3F_SIZE, 4)
@@ -226,6 +255,9 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x
     let nm_p: usize = sc + layout.PBRT_SCENE_N_MATERIALS
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let lsamp: usize = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+    // Keep the dimension sequence even if no light contributes.
+    let u_ls: f32 = film_camera.sampler_get_1d(samp)
+    let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let nol0: bool = n_lights <= 0
@@ -257,8 +289,6 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x
         let error = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
         ctx_p = ray_interaction.offset_ray_origin(si_p, error, si_n, direction)
     }
-    let u_ls: f32 = film_camera.sampler_get_1d(samp)
-    let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
     let pick: rec.I32F32Result = lights.light_sampler_sample_remapped(lsamp, ctx_p, ls_n, u_ls, p_l_a)
     let lid: i32 = pick.a
     let p_l: f32 = mem.load_f32(p_l_a)
@@ -333,9 +363,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
     let projected = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
     let projection = vctx + layout.SPPM_CTX_PROJECTION
     let stored_diffs = mem.load_usize(vctx + layout.SPPM_CTX_VP_DIFFS)
-    // v4 scales SPPM camera rays by 1/sqrt(iterations) without clamping.
-    // Its camera fallback still uses the clamped sample footprint.
-    let scale = if scene.scene_jitter_disabled(sc, 1) { 1.0 as f32 } else { (1.0 as f64 / ffi.sqrt_f64(spp as f64)) as f32 }
+    let scale = ray_scale(spp, scene.scene_jitter_disabled(sc, 1))
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
     let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
@@ -496,7 +524,6 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         break
                     }
                     let mp_d: usize = mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE
-                    var mk_d: i32 = bxdf.surface_kind(mem.load_i32(mp_d))
                     let f17_d: i32 = mem.load_i32(mp_d + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let hb_d: bool = (f17_d & - 16) != 0
                     if hb_d {
@@ -506,8 +533,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     let depth_next: i32 = depth + 1
-                    var visible_diffuse = false
-                    var visible_glossy = false
+                    var make_vp = false
                     if force {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
                         diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
@@ -518,27 +544,18 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         let reflectance = codec.read_f32x4(forced + layout.PBRT_MATERIAL_BAKED0)
                         let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
                         codec.write_f32x4(rho + (row + (px - bx0) as i64) as usize * 16, reflectance)
-                        visible_diffuse = spectrum.spec_is_black(reflectance) == 0
+                        make_vp = spectrum.spec_is_black(reflectance) == 0
                         mats = forced
                         mat_id = 0
-                        mk_d = 0
-                    } else if mk_d == 0 || mk_d == 3 {
-                        // A black diffuse patch has no scattering flags and
-                        // must not change the progressive photon grid.
-                        visible_diffuse = bxdf.bsdf_refl_trans(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, lams) != 0
-                    } else if mk_d == 4 || mk_d == 5 {
-                        let kind = bxdf.coating_class(mp_d, mk_d, 0, textures, si_p, si_tri, si_ns, si_uv, uvd, lams)
-                        visible_diffuse = kind == 2
-                        visible_glossy = kind == 1 && depth_next == max_depth
-                    } else if depth_next == max_depth {
-                        visible_glossy = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd, lams) == 0
+                    } else {
+                        make_vp = visible(mats, n_mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, lams, depth_next == max_depth)
                     }
                     // The light and its position are sampled even for a delta
                     // interface. Its zero BSDF contribution is discarded later.
                     let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd, ray0.time)
                     sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), vctx, camera_swl)
                     var have_vp_next: i32 = 0
-                    if visible_diffuse || visible_glossy {
+                    if make_vp {
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_VALID, 1)
                         codec.write_vec3f(pix + layout.SPPM_PIXEL_VP_P, si_p)
                         codec.write_vec3f(pix + layout.SPPM_PIXEL_VP_WO, si_wo)
@@ -591,8 +608,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let mrr: f32 = spec4_max(vec.fmul_f32x4(beta_up, ves))
                     var beta_next: rec.F32x4 = rec.zero_f32x4()
                     if mrr < 1.0 as f32 {
-                        let q0: f32 = 1.0 as f32 - mrr
-                        let q: f32 = if q0 > 0.05 as f32 { q0 } else { 0.05 as f32 }
+                        let q = roulette_probability(mrr)
                         let urr: f32 = film_camera.sampler_get_1d(samp)
                         if !(urr >= q) {
                             exit_bounce = 1

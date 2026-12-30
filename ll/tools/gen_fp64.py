@@ -5413,6 +5413,15 @@ def patch_scattering_ll(text: str) -> str:
     return keep_float_literals(s, "pbrt_hg_sample", 1e-3)
 
 
+def patch_sppm_ll(text: str) -> str:
+    # SPPM's camera roulette uses std::max<Float>(.05f, 1 - max_rr).
+    out = generic_transform(text)
+    for inst in ("%q_gt = fcmp ogt double %q0,", "%q = select i1 %q_gt, double %q0, double"):
+        out = must_replace(out, f"{inst} f0x3FA999999999999A", f"{inst} f0x3FA99999A0000000",
+                           "SPPM camera roulette floor")
+    return out
+
+
 def patch_005_ll(text: str) -> str:
     return generic_transform(text).replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
 
@@ -5556,7 +5565,7 @@ def main() -> None:
         "lib/core/shapes_ext.ll": patch_shapes_ext_ll,
         "lib/integrators/bdpt.ll": patch_bdpt_ll,
         "lib/integrators/mlt.ll": patch_mlt_ll,
-        "lib/integrators/sppm.ll": patch_005_ll,
+        "lib/integrators/sppm.ll": patch_sppm_ll,
         "lib/integrators/function.ll": patch_function_ll,
         "lib/integrators/volpath.ll": patch_005_ll,
         "lib/integrators/wavefront.ll": patch_005_ll,

@@ -682,6 +682,80 @@ entry:
 }
 
 ; Test 3: All 6 Phase 4 BSDFs (Diffuse, Conductor, Dielectric, DiffTrans, CoatedDiffuse, CoatedConductor)
+@sppm_policy_name = private unnamed_addr constant [24 x i8] c"core/sppm_camera_policy\00"
+declare i1 @pbrt_sppm_visible(ptr, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i1)
+declare float @pbrt_sppm_ray_scale(i32, i1)
+declare float @pbrt_sppm_roulette_probability(float)
+declare <4 x float> @pbrt_sppm_sample_ld(ptr, ptr, ptr, i32, <4 x float>, ptr, %struct.TextureDiffs, float)
+declare void @pbrt_bsdf_diffuse_spectrum(ptr, <4 x float>)
+
+; Reuse the six unbaked materials below. A rough interface waits until
+; the last vertex, a scattering layer is visible immediately, and a black
+; replacement or a smooth mirror never creates a visible point.
+define internal void @check_sppm_policy(ptr %mats, %struct.Vec3f %n, %struct.Vec3f %wo, <4 x float> %lams) nounwind {
+entry:
+  %scene = alloca %struct.PbrtScene, align 32
+  %a = alloca %struct.PbrtSampler, align 16
+  %b = alloca %struct.PbrtSampler, align 16
+  call void @c_begin(ptr @sppm_policy_name)
+  %floor = call float @pbrt_sppm_roulette_probability(float 0.96875)
+  %expected = fdiv float 13421773.0, 268435456.0
+  %low = fcmp oeq float %floor, %expected
+  call void @c_check(i1 %low)
+  %fraction = call float @pbrt_sppm_roulette_probability(float 0.875)
+  %high = fcmp oeq float %fraction, 0.125
+  call void @c_check(i1 %high)
+  %scale = call float @pbrt_sppm_ray_scale(i32 256, i1 false)
+  %fine = fcmp oeq float %scale, 0.0625
+  call void @c_check(i1 %fine)
+  %fixed = call float @pbrt_sppm_ray_scale(i32 256, i1 true)
+  %unit = fcmp oeq float %fixed, 1.0
+  call void @c_check(i1 %unit)
+
+  ; Even a missing light consumes the same 1D and 2D samples.
+  store %struct.PbrtScene zeroinitializer, ptr %scene, align 32
+  call void @pbrt_sampler_init(ptr %a, i32 1, i32 8, i32 9)
+  call void @pbrt_sampler_init(ptr %b, i32 1, i32 8, i32 9)
+  call void @pbrt_sampler_start_pixel(ptr %a, i32 2, i32 3, i32 5, i32 0)
+  call void @pbrt_sampler_start_pixel(ptr %b, i32 2, i32 3, i32 5, i32 0)
+  %dark = call <4 x float> @pbrt_sppm_sample_ld(ptr %scene, ptr null, ptr %mats, i32 0, <4 x float> %lams, ptr %a, %struct.TextureDiffs zeroinitializer, float 0.5)
+  %actual = call float @pbrt_sampler_get_1d(ptr %a)
+  %pick = call float @pbrt_sampler_get_1d(ptr %b)
+  %position = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %b)
+  %next = call float @pbrt_sampler_get_1d(ptr %b)
+  %aligned = fcmp oeq float %actual, %next
+  call void @c_check(i1 %aligned)
+  %dp = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %diffuse = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 false)
+  call void @c_check(i1 %diffuse)
+  %rough = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 1, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 false)
+  %no_rough = xor i1 %rough, true
+  call void @c_check(i1 %no_rough)
+  %metal = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 1, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 true)
+  call void @c_check(i1 %metal)
+  %glass = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 2, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 true)
+  call void @c_check(i1 %glass)
+  %transmitted = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 3, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 false)
+  call void @c_check(i1 %transmitted)
+  %coated = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 4, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 false)
+  call void @c_check(i1 %coated)
+  %layer = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 5, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 false)
+  call void @c_check(i1 %layer)
+  %u = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1, i32 7
+  %v = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1, i32 8
+  store float 0.0, ptr %u, align 4
+  store float 0.0, ptr %v, align 4
+  %mirror = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 1, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 true)
+  %no_mirror = xor i1 %mirror, true
+  call void @c_check(i1 %no_mirror)
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %mats, <4 x float> zeroinitializer)
+  %black = call i1 @pbrt_sppm_visible(ptr %mats, i32 6, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %dp, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i1 true)
+  %no_black = xor i1 %black, true
+  call void @c_check(i1 %no_black)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_bsdf_all6() nounwind {
 entry:
   %mats = alloca [6 x %struct.PbrtMaterial], align 16
@@ -794,6 +868,7 @@ t_next:
 
 done:
   call void @c_end()
+  call void @check_sppm_policy(ptr %mats, %struct.Vec3f %ns, %struct.Vec3f %wo, <4 x float> %lams)
   ret void
 }
 

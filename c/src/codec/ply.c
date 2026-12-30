@@ -1705,6 +1705,8 @@ static bool disp_shortens(const Float *pe0, const Float *pe1, Float dmax,
     return dist_fn(pe0, mid, ctx) < dmax && dist_fn(mid, pe1, ctx) < dmax;
 }
 
+static constexpr i32 DISP_MAX_DEPTH = 32;
+
 static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
                             CDisplaceDistFn dist_fn, void *ctx, Float max_dist,
                             i32 v0, i32 v1, i32 v2, i32 depth) {
@@ -1713,7 +1715,7 @@ static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
         Float d12 = dist_fn(bm->p + (usize)v1 * 3, bm->p + (usize)v2 * 3, ctx);
         Float d20 = dist_fn(bm->p + (usize)v2 * 3, bm->p + (usize)v0 * 3, ctx);
 
-        if (depth >= 32 || max_dist <= PBRT_F(0.0) || !cf_isfinite(max_dist) ||
+        if (depth >= DISP_MAX_DEPTH || max_dist <= PBRT_F(0.0) || !cf_isfinite(max_dist) ||
             !cf_isfinite(d01) || !cf_isfinite(d12) || !cf_isfinite(d20) ||
             (d01 < max_dist && d12 < max_dist && d20 < max_dist)) {
             if (!i32vec_push3(&bm->tris, v0, v1, v2))
@@ -1760,6 +1762,43 @@ static void disp_refine_dfs(DispBuildMesh *bm, EdgeSplitMap *emap,
     }
 }
 
+// A level keeps the recursive order among its own triangles. Replay its
+// split decisions to interleave leaves at different depths before summing
+// adjacent face normals. The depth limit also bounds the traversal stack.
+typedef struct {
+    bool *split;
+    usize next_node, next_face;
+} BfsOrder;
+
+static usize bfs_emit_leaves(BfsOrder *level, const DispBuildMesh *bm, i32 *tris, i32 *faces, usize dst) {
+    if (level->split[level->next_node++]) {
+        dst = bfs_emit_leaves(level + 1, bm, tris, faces, dst);
+        return bfs_emit_leaves(level + 1, bm, tris, faces, dst);
+    }
+    usize src = level->next_face++;
+    memcpy(tris + 3 * dst, bm->tris.data + 3 * src, 3 * sizeof(i32));
+    if (faces) faces[dst] = bm->tfi.data[src];
+    return dst + 1;
+}
+
+static bool bfs_order_leaves(BfsOrder *levels, DispBuildMesh *bm, usize roots) {
+    i32 *tris = sys_alloc(bm->tris.len * sizeof(i32));
+    i32 *faces = bm->has_fi ? sys_alloc(bm->tfi.len * sizeof(i32)) : nullptr;
+    if (!tris || (bm->has_fi && !faces)) {
+        sys_free(tris);
+        sys_free(faces);
+        return false;
+    }
+    usize dst = 0;
+    for (usize i = 0; i < roots; ++i)
+        dst = bfs_emit_leaves(levels, bm, tris, faces, dst);
+    sys_free(bm->tris.data);
+    sys_free(bm->tfi.data);
+    bm->tris = (I32Vec){tris, bm->tris.len, bm->tris.len};
+    bm->tfi = (I32Vec){faces, bm->tfi.len, bm->tfi.len};
+    return true;
+}
+
 // Parallel BFS data structures (matching v4o/src/pbrt/util/mesh.h)
 typedef struct {
     i32 e0, e1, e2;
@@ -1793,6 +1832,7 @@ typedef struct {
     const i32      *cur_tris;
     const i32      *cur_fi;
     const Float    *pts;
+    bool           *split_flags;
     BfsSplitTri    *splits;
     usize          *chunk_done;
     usize          *chunk_split;
@@ -1831,6 +1871,7 @@ static void bfs_classify_worker(i64 cs, i64 ce, i32 tid, void *raw) {
             i32 v0 = c->cur_tris[3 * i + 0];
             i32 v1 = c->cur_tris[3 * i + 1];
             i32 v2 = c->cur_tris[3 * i + 2];
+            c->split_flags[i] = false;
             if (c->force_stop) {
                 c->splits[i] = (BfsSplitTri){-1, 0, 0};
                 ++nd;
@@ -1862,6 +1903,7 @@ static void bfs_classify_worker(i64 cs, i64 ce, i32 tid, void *raw) {
                     c->splits[i] = (BfsSplitTri){-1, 0, 0};
                     ++nd;
                 } else {
+                    c->split_flags[i] = true;
                     c->splits[i] = (BfsSplitTri){e0, e1, e2};
                     ++ns;
                 }
@@ -2095,10 +2137,11 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
         bm.oom = true;
     }
 
+    BfsOrder levels[DISP_MAX_DEPTH + 1] = {};
+    bool mixed_depths = false;
     if (!bm.oom) {
-        // Refinement order determines the order of the final face-normal sums.
-        // Use the same level order for large meshes even with a single worker.
-        if (est_tris < 8192.0 || max_dist <= PBRT_F(0.0) || !cf_isfinite(max_dist)) {
+        if (est_tris < 8192.0 || max_dist <= PBRT_F(0.0) || !cf_isfinite(max_dist) ||
+            sys_parallel_nthreads() <= 1) {
             for (usize i = 0; i < n_old_tris && !bm.oom; ++i) {
                 disp_refine_dfs(&bm, &emap, dist_fn, ctx, max_dist,
                                 old_tris[3 * i + 0], old_tris[3 * i + 1], old_tris[3 * i + 2], 0);
@@ -2134,7 +2177,12 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
             i32 level = 0;
             while (cur_tris.len > 0 && !bm.oom) {
                 usize n_cur = cur_tris.len / 3;
-                bool force_stop = (level >= 32);
+                BfsOrder *order = &levels[level];
+                order->split = sys_alloc(n_cur * sizeof(bool));
+                if (!order->split) { bm.oom = true; break; }
+                order->next_face = bm.tris.len / 3;
+                mixed_depths = order->next_face != 0;
+                bool force_stop = (level >= DISP_MAX_DEPTH);
 
                 if (n_cur < 4096) {
                     // Advance small ramp-up levels serially so tiny meshes quickly reach parallel width
@@ -2144,6 +2192,7 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
                     for (usize i = 0; i < n_cur; ++i) {
                         i32 v0 = ct[3 * i + 0], v1 = ct[3 * i + 1], v2 = ct[3 * i + 2];
                         Float d01 = PBRT_F(0.0), d12 = PBRT_F(0.0), d20 = PBRT_F(0.0);
+                        order->split[i] = false;
                         bool done_tri = force_stop;
                         if (!done_tri) {
                             d01 = dist_fn(bm.p + (usize)v0 * 3, bm.p + (usize)v1 * 3, ctx);
@@ -2179,6 +2228,7 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
                             }
                             continue;
                         }
+                        order->split[i] = true;
                         i32 vmid = -1;
                         bool inserted = false;
                         if (!emap_find_or_insert(&emap, e0, e1, (i32)bm.v_len, &vmid, &inserted)) {
@@ -2234,6 +2284,7 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
                 lctx.cur_tris        = cur_tris.data;
                 lctx.cur_fi          = has_fi ? cur_fi.data : nullptr;
                 lctx.pts             = bm.p;
+                lctx.split_flags     = order->split;
                 lctx.splits          = splits;
                 lctx.chunk_done      = chunk_done;
                 lctx.chunk_split     = chunk_split;
@@ -2359,6 +2410,11 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
     sys_free(old_tris);
     sys_free(old_fi);
     emap_free(&emap);
+
+    if (!bm.oom && mixed_depths)
+        bm.oom = !bfs_order_leaves(levels, &bm, n_old_tris);
+    for (usize i = 0; i < ARRAY_LEN(levels); ++i)
+        sys_free(levels[i].split);
 
     if (bm.oom) {
         sys_free(bm.p);

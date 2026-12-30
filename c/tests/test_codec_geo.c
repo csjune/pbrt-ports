@@ -384,6 +384,11 @@ static void test_ply_displacement_order(void) {
     // corner attributes, not the allocation-dependent vertex indices.
     bool same = a.n_tris > 8192 && a.n_tris == b.n_tris && a.n_verts == b.n_verts &&
                 memcmp(a.tri_face_indices, b.tri_face_indices, (usize)a.n_tris * sizeof(i32)) == 0;
+    // Recursive subdivision emits every descendant of face 7 before face 42.
+    // A breadth-first traversal can agree across worker counts and still fail this.
+    for (i32 i = 1; same && i < a.n_tris; ++i)
+        same = a.tri_face_indices[i - 1] <= a.tri_face_indices[i];
+    EXPECT_TRUE(a.n_tris > 0 && a.tri_face_indices[0] == 7 && a.tri_face_indices[a.n_tris - 1] == 42);
     for (i32 i = 0; same && i < 3 * a.n_tris; ++i) {
         i32 ia = a.tri_indices[i], ib = b.tri_indices[i];
         same = memcmp(a.p + 3 * ia, b.p + 3 * ib, 3 * sizeof(Float)) == 0 &&

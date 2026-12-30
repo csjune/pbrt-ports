@@ -1520,6 +1520,8 @@ fn dispShortens(pe0: *const [3]Float, pe1: *const [3]Float, dmax: Float, dist_fn
     return dist_fn(pe0, &mid, ctx) < dmax and dist_fn(&mid, pe1, ctx) < dmax;
 }
 
+const max_displacement_depth = 32;
+
 fn dispRefineDfs(
     bm: *DispBuildMesh,
     emap: *EdgeSplitMap,
@@ -1540,7 +1542,7 @@ fn dispRefineDfs(
         const d12 = dist_fn(bm.p.items[@as(usize, @intCast(v1)) * 3 ..][0..3], bm.p.items[@as(usize, @intCast(v2)) * 3 ..][0..3], ctx);
         const d20 = dist_fn(bm.p.items[@as(usize, @intCast(v2)) * 3 ..][0..3], bm.p.items[@as(usize, @intCast(v0)) * 3 ..][0..3], ctx);
 
-        if (depth >= 32 or max_dist <= 0.0 or !math.cfIsfinite(max_dist) or
+        if (depth >= max_displacement_depth or max_dist <= 0.0 or !math.cfIsfinite(max_dist) or
             !math.cfIsfinite(d01) or !math.cfIsfinite(d12) or !math.cfIsfinite(d20) or
             (d01 < max_dist and d12 < max_dist and d20 < max_dist))
         {
@@ -1596,6 +1598,42 @@ fn dispRefineDfs(
     }
 }
 
+// Each level is in recursive order. Interleave leaves from different
+// levels before the final sum of adjacent face normals.
+const BfsOrder = struct {
+    split: []bool = &.{},
+    next_node: usize = 0,
+    next_face: usize = 0,
+
+    fn emit(levels: []BfsOrder, bm: *const DispBuildMesh, tris: []i32, faces: []i32, dst: usize) usize {
+        const level = &levels[0];
+        const node = level.next_node;
+        level.next_node += 1;
+        if (level.split[node]) {
+            const next = emit(levels[1..], bm, tris, faces, dst);
+            return emit(levels[1..], bm, tris, faces, next);
+        }
+        const src = level.next_face;
+        level.next_face += 1;
+        @memcpy(tris[3 * dst ..][0..3], bm.tris.items[3 * src ..][0..3]);
+        if (bm.has_fi) faces[dst] = bm.tfi.items[src];
+        return dst + 1;
+    }
+
+    fn orderLeaves(levels: []BfsOrder, bm: *DispBuildMesh, roots: usize) !void {
+        const allocator = bm.allocator;
+        const tris = try allocator.alloc(i32, bm.tris.items.len);
+        errdefer allocator.free(tris);
+        const faces = try allocator.alloc(i32, bm.tfi.items.len);
+        var dst: usize = 0;
+        for (0..roots) |_| dst = emit(levels, bm, tris, faces, dst);
+        bm.tris.deinit(allocator);
+        bm.tfi.deinit(allocator);
+        bm.tris = .fromOwnedSlice(tris);
+        bm.tfi = .fromOwnedSlice(faces);
+    }
+};
+
 // Parallel BFS data structures (matching v4o/src/pbrt/util/mesh.h)
 const BfsSplitTri = struct {
     e0: i32,
@@ -1615,6 +1653,7 @@ const BfsLevelCtx = struct {
     cur_tris: []const i32,
     cur_fi: ?[]const i32,
     pts: []const Float,
+    split_flags: []bool,
     splits: []BfsSplitTri,
     chunk_done: []usize,
     chunk_split: []usize,
@@ -1653,6 +1692,7 @@ fn bfsClassifyWorker(c: *BfsLevelCtx, cs: usize, ce: usize) void {
             const v0 = c.cur_tris[3 * idx + 0];
             const v1 = c.cur_tris[3 * idx + 1];
             const v2 = c.cur_tris[3 * idx + 2];
+            c.split_flags[idx] = false;
             if (c.force_stop) {
                 c.splits[idx] = .{ .e0 = -1, .e1 = 0, .e2 = 0 };
                 nd += 1;
@@ -1705,6 +1745,7 @@ fn bfsClassifyWorker(c: *BfsLevelCtx, cs: usize, ce: usize) void {
                     c.splits[idx] = .{ .e0 = -1, .e1 = 0, .e2 = 0 };
                     nd += 1;
                 } else {
+                    c.split_flags[idx] = true;
                     c.splits[idx] = .{ .e0 = e0, .e1 = e1, .e2 = e2 };
                     ns += 1;
                 }
@@ -1930,7 +1971,10 @@ pub fn displace(
     try bm.tris.ensureTotalCapacity(allocator, reserve_tris * 3);
     if (has_fi) try bm.tfi.ensureTotalCapacity(allocator, reserve_tris);
 
-    if (est_tris < 8192.0 or max_dist <= 0.0 or !math.cfIsfinite(max_dist)) {
+    var levels: [max_displacement_depth + 1]BfsOrder = @splat(.{});
+    defer for (&levels) |*level| allocator.free(level.split);
+    var mixed_depths = false;
+    if (est_tris < 8192.0 or max_dist <= 0.0 or !math.cfIsfinite(max_dist) or thread.getNumThreads() <= 1) {
         for (0..n_old_tris) |idx| {
             try dispRefineDfs(
                 &bm,
@@ -1979,10 +2023,14 @@ pub fn displace(
         var split_slots: []usize = &.{};
         defer if (split_slots.len > 0) allocator.free(split_slots);
 
-        var level: i32 = 0;
+        var level: usize = 0;
         while (cur_tris.items.len > 0) {
             const n_cur = cur_tris.items.len / 3;
-            const force_stop = level >= 32;
+            const order = &levels[level];
+            order.split = try allocator.alloc(bool, n_cur);
+            order.next_face = bm.tris.items.len / 3;
+            mixed_depths = order.next_face != 0;
+            const force_stop = level >= max_displacement_depth;
 
             if (n_cur < 4096) {
                 // Advance small ramp-up levels serially so tiny meshes quickly reach parallel width
@@ -1996,6 +2044,7 @@ pub fn displace(
                     var d01: Float = 0.0;
                     var d12: Float = 0.0;
                     var d20: Float = 0.0;
+                    order.split[idx] = false;
                     var done_tri = force_stop;
                     if (!done_tri) {
                         d01 = dist_fn(bm.p.items[@as(usize, @intCast(v0)) * 3 ..][0..3], bm.p.items[@as(usize, @intCast(v1)) * 3 ..][0..3], ctx);
@@ -2045,6 +2094,7 @@ pub fn displace(
                         if (has_fi) try bm.tfi.append(allocator, cur_fi.items[idx]);
                         continue;
                     }
+                    order.split[idx] = true;
                     const res = try emap.findOrInsert(allocator, e0, e1, @intCast(bm.v_len));
                     const vmid = if (res.inserted) try bm.addMidpoint(e0, e1) else res.val;
                     try next_tris.appendSlice(allocator, &[_]i32{ e0, vmid, e2, vmid, e1, e2 });
@@ -2076,6 +2126,7 @@ pub fn displace(
 
             if (n_cur > splits.len) {
                 if (splits.len > 0) allocator.free(splits);
+                splits = &.{};
                 splits = try allocator.alloc(BfsSplitTri, n_cur);
             }
 
@@ -2085,6 +2136,7 @@ pub fn displace(
                 .cur_tris = cur_tris.items,
                 .cur_fi = if (has_fi) cur_fi.items else null,
                 .pts = bm.p.items,
+                .split_flags = order.split,
                 .splits = splits[0..n_cur],
                 .chunk_done = chunk_done[0..n_chunks],
                 .chunk_split = chunk_split[0..n_chunks],
@@ -2130,6 +2182,7 @@ pub fn displace(
             try emap.ensureCapacity(allocator, total_split);
             if (n_cur > split_slots.len) {
                 if (split_slots.len > 0) allocator.free(split_slots);
+                split_slots = &.{};
                 split_slots = try allocator.alloc(usize, n_cur);
             }
             lctx.split_slots = split_slots[0..n_cur];
@@ -2173,6 +2226,10 @@ pub fn displace(
             level += 1;
         }
     }
+
+    // Release the edge map before allocating the reordered leaves.
+    emap.deinit(allocator);
+    if (mixed_depths) try BfsOrder.orderLeaves(&levels, &bm, n_old_tris);
 
     var out = ctypes.TriQuadMesh{
         .n_verts = @intCast(bm.v_len),
@@ -2315,6 +2372,52 @@ test "PLY ASCII reader with texture_s/texture_t and face_indices" {
     try t.expectEqual(@as(i32, 1), m.n_quads);
     try t.expectEqualSlices(i32, &[_]i32{ 0, 1, 3, 2 }, m.quad_indices);
     try t.expectEqualSlices(i32, &[_]i32{77}, m.quad_face_indices.?);
+}
+
+test "PLY displacement preserves recursive face and normal order" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var p = [_]Float{ 0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 1, 0 };
+    var uv = [_]Float{ 0, 0, 1, 0, 1, 1, 0, 0.1 };
+    var tris = [_]i32{ 0, 1, 2, 0, 2, 3 };
+    var faces = [_]i32{ 7, 42 };
+    const base = ctypes.TriQuadMesh{
+        .p = &p,
+        .uv = &uv,
+        .n_verts = 4,
+        .n_tris = 2,
+        .tri_indices = &tris,
+        .tri_face_indices = &faces,
+    };
+    const bump = struct {
+        fn eval(pts: []Float, _: ?[]const Float, uvs: ?[]const Float, n: i32, _: ?*anyopaque) void {
+            for (0..@intCast(n)) |i| pts[3 * i + 2] += 0.5 * uvs.?[2 * i] * uvs.?[2 * i + 1];
+        }
+    }.eval;
+    const saved = thread.getNumThreads();
+    defer thread.setNumThreads(saved);
+    defer thread.deinitPool();
+    thread.setNumThreads(1);
+    var a = try displace(alloc, &base, null, 0.12, bump, null);
+    defer a.deinit(alloc);
+    thread.setNumThreads(4);
+    var b = try displace(alloc, &base, null, 0.12, bump, null);
+    defer b.deinit(alloc);
+    try t.expect(a.n_tris > 8192);
+    try t.expectEqual(a.n_tris, b.n_tris);
+    try t.expectEqual(a.n_verts, b.n_verts);
+    const ids = a.tri_face_indices.?;
+    try t.expectEqualSlices(i32, ids, b.tri_face_indices.?);
+    try t.expect(ids[0] == 7 and ids[ids.len - 1] == 42);
+    for (1..ids.len) |i| try t.expect(ids[i - 1] <= ids[i]);
+    // The same midpoint can receive different vertex indices in parallel.
+    for (a.tri_indices, b.tri_indices) |ai, bi| {
+        const i: usize = @intCast(ai);
+        const j: usize = @intCast(bi);
+        try t.expectEqualSlices(Float, a.p[3 * i ..][0..3], b.p[3 * j ..][0..3]);
+        try t.expectEqualSlices(Float, a.n.?[3 * i ..][0..3], b.n.?[3 * j ..][0..3]);
+        try t.expectEqualSlices(Float, a.uv.?[2 * i ..][0..2], b.uv.?[2 * j ..][0..2]);
+    }
 }
 
 test "PLY displace serial DFS and parallel BFS refinement with face_indices" {

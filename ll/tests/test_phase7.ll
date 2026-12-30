@@ -1481,6 +1481,102 @@ entry:
   ret void
 }
 
+@n_emitter = private unnamed_addr constant [28 x i8] c"phase7/emitter_extreme_area\00"
+@p_emitter = private unnamed_addr constant [22 x i8] c"build/p7_emitter.pbrt\00"
+@s_tiny_emitter = private unnamed_addr constant [437 x i8] c"Film \22rgb\22 \22integer xresolution\22 3 \22integer yresolution\22 1\0APixelFilter \22box\22\0ACamera \22orthographic\22 \22float screenwindow\22 [-3 3 -1 1]\0AIntegrator \22path\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-9.09494701772928238e-13 -9.09494701772928238e-13 2 9.09494701772928238e-13 -9.09494701772928238e-13 2 0 9.09494701772928238e-13 2]\0A\00"
+@s_large_emitter = private unnamed_addr constant [437 x i8] c"Film \22rgb\22 \22integer xresolution\22 3 \22integer yresolution\22 1\0APixelFilter \22box\22\0ACamera \22orthographic\22 \22float screenwindow\22 [-3 3 -1 1]\0AIntegrator \22path\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22integer indices\22 [2 1 0] \22point3 P\22 [-1.09951162777600000e+12 -1.09951162777600000e+12 2 1.09951162777600000e+12 -1.09951162777600000e+12 2 0 1.09951162777600000e+12 2]\0A\00"
+
+declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
+
+; A center ray must see the same emitter even when squaring the cross
+; product would underflow or overflow. Both the area and its inverse fit.
+define internal void @check_emitter(ptr %text, i32 %exponent) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %les = alloca %struct.LightLeSample, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  call void @pbrt_scene_init(ptr %sc)
+  %saved = call i32 @test_write_scene(ptr @p_emitter, ptr %text)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_emitter, ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_emitter)
+  %read = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %read)
+  br i1 %read, label %setup, label %done
+setup:
+  %result = call i32 @pbrt_scene_finalize(ptr %sc)
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %count = load i32, ptr %count_p, align 4
+  %valid = icmp ne i32 %result, 0
+  %exists = icmp eq i32 %count, 1
+  %ok = and i1 %valid, %exists
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %check, label %done
+check:
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %meshes_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %lt = load ptr, ptr %lights_p, align 8
+  %meshes = load ptr, ptr %meshes_p, align 8
+  %expected = call float @pbrt_cpu_ldexpf(float 2.0, i32 %exponent)
+  %area_p = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
+  %area = load float, ptr %area_p, align 4
+  %area_ok = fcmp oeq float %area, %expected
+  call void @p7_chk(i1 %area_ok)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %le = call i32 @pbrt_light_sample_le(ptr %lt, ptr %meshes, %struct.Vec2f { float 0.25, float 0.75 }, %struct.Vec2f { float 0.125, float 0.75 }, float 0.5, <4 x float> %lams, ptr %les)
+  %sampled = icmp ne i32 %le, 0
+  call void @p7_chk(i1 %sampled)
+  br i1 %sampled, label %density, label %trace
+density:
+  %pp = getelementptr %struct.LightLeSample, ptr %les, i64 0, i32 4
+  %pdf = load float, ptr %pp, align 4
+  %inverse = fdiv float 1.0, %expected
+  %pdf_ok = fcmp oeq float %pdf, %inverse
+  call void @p7_chk(i1 %pdf_ok)
+  br label %trace
+trace:
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f { float 1.5, float 0.5 }, %struct.Vec2f zeroinitializer, float 0.5)
+  %ro = extractvalue %struct.Ray %ray, 0
+  %rd = extractvalue %struct.Ray %ray, 1
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 8.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  call void @p7_chk(i1 %found)
+  br i1 %found, label %evaluate, label %done
+evaluate:
+  %lid_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
+  %lid = load i32, ptr %lid_p, align 4
+  %correct_light = icmp eq i32 %lid, 0
+  call void @p7_chk(i1 %correct_light)
+  %n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %n = load %struct.Vec3f, ptr %n_p, align 4
+  %wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %uv = load %struct.Vec2f, ptr %uv_p, align 4
+  %Le = call <4 x float> @pbrt_light_area_l(ptr %lt, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %wo, <4 x float> %lams)
+  %avg = call float @pbrt_spec_avg(<4 x float> %Le)
+  %positive = fcmp ogt float %avg, 0.0
+  %bounded = fcmp olt float %avg, 10.0
+  %lit = and i1 %positive, %bounded
+  call void @p7_chk(i1 %lit)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_emitter() nounwind {
+entry:
+  call void @p7_begin(ptr @n_emitter)
+  call void @check_emitter(ptr @s_tiny_emitter, i32 -80)
+  call void @check_emitter(ptr @s_large_emitter, i32 80)
+  call void @p7_end()
+  ret void
+}
+
 @n_hidden = private unnamed_addr constant [28 x i8] c"phase7/invisible_area_light\00"
 @p_hidden = private unnamed_addr constant [21 x i8] c"build/p7_hidden.pbrt\00"
 @s_hidden = private unnamed_addr constant [322 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22orthographic\22\0AIntegrator \22lightpath\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1.75 1 -1 1.75 1 1 1.75 -1 1 1.75] \22integer indices\22 [0 2 1 0 3 2] \22float alpha\22 0\0A\00"
@@ -3047,6 +3143,7 @@ entry:
   call void @test_p7_balance()
   call void @test_p7_motion()
   call void @test_p7_ply_edges()
+  call void @test_p7_emitter()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()
   call void @test_p7_strategies()

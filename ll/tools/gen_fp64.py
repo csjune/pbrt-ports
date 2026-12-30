@@ -1674,6 +1674,14 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Tiny and large emitter edges use powers of two in the native precision.
+    for before, after in (
+        ("9.09494701772928238e-13", "5.14755758946802892e-85"),
+        ("@s_tiny_emitter, i32 -80", "@s_tiny_emitter, i32 -560"),
+        ("1.09951162777600000e+12", "1.94266889222572907e+84"),
+        ("@s_large_emitter, i32 80", "@s_large_emitter, i32 560"),
+    ):
+        s = must_replace(s, before, after, "extreme emitter scale " + before)
     # Same-width spellings keep the byte counts of the PLY fixtures intact.
     for before, after in (
         ("e+024", "e+170"),

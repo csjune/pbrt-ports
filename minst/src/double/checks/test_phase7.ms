@@ -15,6 +15,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
+use render.bvh
 use render.lights
 use render.gbuffer
 use render.film_aux
@@ -691,6 +692,55 @@ fn test_p7_ply_edges() {
     edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nTranslate 4503599627370496 0 0\nScale 1 1e-9 1\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1\n"), 1, 3)
     edge_counts(mem.literal("Option \"displacementedgescale\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nScale 1.17e18 3e16 1\nShape \"plymesh\" \"string filename\" \"p7_edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1.1703845521878697e18\n"), 1, 3)
     ffi.lml_fs_remove(path)
+    p7_end()
+}
+
+// Both the area and its inverse fit even when squaring the cross
+// product would underflow or overflow in the native precision.
+fn check_emitter(text: usize, exponent: i32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let les = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let file = mem.literal("build/p7_emitter.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(file, text)
+    let parsed = parser.parse_scene_file(file, sc) != 0
+    ffi.lml_fs_remove(file)
+    let ready = parsed && scene.scene_finalize(sc) != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 1
+    p7_chk(ready)
+    if ready {
+        let lt = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let meshes = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        let expected = ffi.lml_ldexp(2.0, exponent)
+        p7_chk(mem.load_f64(lt + layout.PBRT_LIGHT_P0) == expected)
+        let u = rec.Vec2f { x: 0.25, y: 0.75 }
+        let v = rec.Vec2f { x: 0.125, y: 0.75 }
+        let swl = spectrum.swl_sample_visible(0.5)
+        let sampled = bdpt.light_sample_le(lt, meshes, u, v, 0.5, swl.lambda, les) != 0
+        p7_chk(sampled)
+        if sampled {
+            p7_chk(mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == 1.0 as f64 / expected)
+        }
+        let p = rec.Vec2f { x: 1.5, y: 0.5 }
+        let ray = film_camera.camera_generate_ray(sc + layout.PBRT_SCENE_CAMERA, p, rec.zero_vec2f(), 0.5)
+        let found = bvh.bvh_intersect(sc + layout.PBRT_SCENE_BVH, ray.origin, ray.direction, 8.0, si) != 0
+        p7_chk(found)
+        if found {
+            p7_chk(mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT) == 0)
+            let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+            let wo = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+            let uv = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+            let avg = spectrum.spec_avg(lights.light_area_l(lt, n, uv, wo, swl.lambda))
+            p7_chk(avg > 0.0 && avg < 10.0)
+        }
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_emitter() {
+    p7_begin(mem.literal("phase7/emitter_extreme_area"))
+    check_emitter(mem.literal("Film \"rgb\" \"integer xresolution\" 3 \"integer yresolution\" 1\nPixelFilter \"box\"\nCamera \"orthographic\" \"float screenwindow\" [-3 3 -1 1]\nIntegrator \"path\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-5.14755758946802892e-85 -5.14755758946802892e-85 2 5.14755758946802892e-85 -5.14755758946802892e-85 2 0 5.14755758946802892e-85 2]\n"), -560)
+    check_emitter(mem.literal("Film \"rgb\" \"integer xresolution\" 3 \"integer yresolution\" 1\nPixelFilter \"box\"\nCamera \"orthographic\" \"float screenwindow\" [-3 3 -1 1]\nIntegrator \"path\" \"integer maxdepth\" 0\nWorldBegin\nAreaLightSource \"diffuse\" \"bool twosided\" true \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [2 1 0] \"point3 P\" [-1.94266889222572907e+84 -1.94266889222572907e+84 2 1.94266889222572907e+84 -1.94266889222572907e+84 2 0 1.94266889222572907e+84 2]\n"), 560)
     p7_end()
 }
 
@@ -1711,6 +1761,7 @@ pub fn test_phase7_all() {
     test_p7_mis_order()
     test_p7_balance()
     test_p7_ply_edges()
+    test_p7_emitter()
     test_p7_hidden()
     test_p7_gbuffer()
     test_p7_strategies()

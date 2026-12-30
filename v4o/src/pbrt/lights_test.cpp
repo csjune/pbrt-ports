@@ -6,7 +6,9 @@
 
 #include <pbrt/pbrt.h>
 
+#include <pbrt/cpu/integrators.h>
 #include <pbrt/lights.h>
+#include <pbrt/lightsamplers.h>
 #include <pbrt/cameras.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/scene.h>
@@ -25,6 +27,46 @@
 #include <memory>
 
 using namespace pbrt;
+
+TEST(PortalLight, DirectAndEmissionDensitiesUseDifferentWindows) {
+    Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    for (int c = 0; c < 3; ++c)
+        image.SetChannel({0, 0}, c, 1);
+    PortalImageInfiniteLight portal(
+        Transform(), std::move(image), RGBColorSpace::sRGB, 1, "unit",
+        {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}}, {});
+    Bounds3f scene({-2, -2, -2}, {2, 2, 2});
+    portal.Preprocess(scene);
+    LightSampleContext origin(Point3f(0, 0, 0), {}, {}), shifted(Point3f(-2, 0, 0), {}, {});
+    Vector3f axis(0, 0, 1), outside = Normalize(Vector3f(2, 0, 1));
+
+    // Only one quarter of the map is visible from the origin.
+    EXPECT_NEAR(portal.PDF_Li(origin, axis, false), 4 / Sqr(Pi), 1e-7);
+    EXPECT_EQ(portal.PDF_Li(origin, outside, false), 0);
+    EXPECT_EQ(portal.PDF_Li(origin, outside, true), 0);
+    EXPECT_GT(portal.PDF_Li(shifted, outside, false), 0);
+    EXPECT_EQ(portal.PDF_Li(shifted, axis, false), 0);
+
+    // The light subpath samples the entire map independently of the receiver.
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    auto le = portal.SampleLe({.5f, .5f}, {.5f, .5f}, lambda, 0);
+    ASSERT_TRUE(bool(le));
+    EXPECT_NEAR(le->pdfDir, 1 / Sqr(Pi), 1e-7);
+    std::vector<Light> lights{&portal};
+    UniformLightSampler single(lights, Allocator());
+    EXPECT_EQ(InfiniteLightDensity(lights, &single, le->ray.d), le->pdfDir);
+
+    ConstantSpectrum white(1);
+    UniformInfiniteLight sky(Transform(), &white, 1);
+    sky.Preprocess(scene);
+    lights.push_back(&sky);
+    UniformLightSampler both(lights, Allocator());
+    Float pdfPos, pdfDir;
+    portal.PDF_Le(Ray(Point3f(0, 0, 0), -outside), &pdfPos, &pdfDir);
+    EXPECT_GT(pdfDir, 0);
+    EXPECT_EQ(InfiniteLightDensity(lights, &both, -outside),
+              (pdfDir + UniformSpherePDF()) / 2);
+}
 
 TEST(Scene, LightSetupDoesNotWaitForCamera) {
     // Only one thread may take jobs from the queue. The others wait at

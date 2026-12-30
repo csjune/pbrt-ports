@@ -1851,7 +1851,7 @@ test_lights:
   %le_pt = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %wi_pt, <4 x float> %lams)
   %avg_le = call float @pbrt_spec_avg(<4 x float> %le_pt)
   ; Ray missing portal quad must return 0 Le, and ray from behind portal (z=8) must return 0 Le
-  ; PDF_Li and InfiniteLightDensity take a unit direction, not a ray.
+  ; PDF_Li uses the supplied unit direction without renormalizing.
   %miss_ray = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.125)
   %miss_d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %miss_ray)
   %le_miss = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %miss_d, <4 x float> %lams)
@@ -1881,31 +1881,27 @@ test_lights:
   call void @check_grazing_portal()
   call void @check_dim_portal()
   call void @check_clipped_portal()
+  call void @check_portal_emission()
 
   ; Check the same clipped distribution away from the center of the portal.
   %outpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %miss_d, i32 0, %struct.Vec2f zeroinitializer)
   %outside = fcmp oeq float %outpdf, 0.0
   call void @p6_check(i1 %outside)
 
-  ; BDPT origin density has the same normalization inside and outside the
-  ; visible window. Neither the full-map emission PDF nor zero is correct.
+  ; BDPT uses the full-map emission proposal for both sampled directions.
   %origin_in = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %wi_pt)
   %origin_out = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %miss_d)
   %origin_back = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %n_z)
   %full_in = call float @pbrt_portal_emission_pdf(ptr %lt, %struct.Vec3f %wi_pt)
   %full_out = call float @pbrt_portal_emission_pdf(ptr %lt, %struct.Vec3f %miss_d)
-  %same_in = fcmp oeq float %origin_in, %pdf_chk
+  %same_in = fcmp oeq float %origin_in, %full_in
+  %same_out = fcmp oeq float %origin_out, %full_out
   %zero_back = fcmp oeq float %origin_back, 0.0
   %nonzero = fcmp ogt float %full_out, 0.0
-  %larger = fcmp ogt float %origin_out, %full_out
-  %in_ratio = fdiv float %full_in, %origin_in
-  %out_ratio = fdiv float %full_out, %origin_out
-  %same_mass = call i1 @p6_near(float %in_ratio, float %out_ratio, float f0x358637BD)
   call void @p6_check(i1 %same_in)
+  call void @p6_check(i1 %same_out)
   call void @p6_check(i1 %zero_back)
   call void @p6_check(i1 %nonzero)
-  call void @p6_check(i1 %larger)
-  call void @p6_check(i1 %same_mass)
   %backpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %bk_o, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %fwd, i32 0, %struct.Vec2f zeroinitializer)
   %noclip = fcmp oeq float %backpdf, 0.0
   call void @p6_check(i1 %noclip)
@@ -3808,7 +3804,7 @@ entry:
     %struct.Vec3f {float 1.0, float 0.0, float 0.0},
     %struct.Vec3f {float 0.0, float 1.0, float 0.0},
     %struct.Vec3f {float 0.0, float 0.0, float 1.0} }, ptr @uniform_texel, ptr @uniform_sat }
-declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1, i1) nounwind memory(read)
+declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1) nounwind memory(read)
 
 ; A one-texel portal viewed through the exact [1/4, 3/4] angular window.
 ; v4 samples each axis with (1-u)*lo + u*hi before converting to radians.
@@ -3841,7 +3837,7 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 
 define internal void @check_dim_portal() nounwind {
 entry:
-  %s = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.Vec3f zeroinitializer, i1 true, i1 false, i1 false)
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.Vec3f zeroinitializer, i1 true, i1 false)
   %x = extractvalue %struct.PortalSample %s, 0, 0
   %pdf = extractvalue %struct.PortalSample %s, 1
   %x_ok = call i1 @p6_near(float %x, float f0x3EC3EF15, float f0x360637BD)
@@ -3849,7 +3845,7 @@ entry:
   call void @p6_check(i1 %x_ok)
   call void @p6_check(i1 %pdf_ok)
   ; Preserve the supplied incident direction, including its rounding.
-  %q = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f {float 0.0, float 0.0, float 0.9999997615814208984375}, i1 false, i1 false, i1 false)
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @dim_portal, ptr @dim_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f {float 0.0, float 0.0, float 0.9999997615814208984375}, i1 false, i1 false)
   %eval = extractvalue %struct.PortalSample %q, 1
   %pi = fadd float f0x40490FDB, 0.0
   %pi2 = fmul float %pi, %pi
@@ -3860,15 +3856,72 @@ entry:
   ret void
 }
 
+define internal void @check_portal_emission() nounwind {
+entry:
+  %light = alloca %struct.PbrtLight, align 16
+  %quad = alloca [4 x %struct.Vec3f], align 16
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 16
+  store i32 8, ptr %light, align 4
+  %data = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 12
+  %pts = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 13
+  store ptr @unit_portal, ptr %data, align 8
+  store ptr %quad, ptr %pts, align 8
+  %center = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %miss = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f { float 2.0, float 0.0, float 1.0 })
+  %pi = fadd float f0x40490FDB, 0.0
+  %pi2 = fmul float %pi, %pi
+  %one = fdiv float 1.0, %pi2
+  %four = fdiv float 4.0, %pi2
+  br label %shift
+shift:
+  %x = phi float [ 0.0, %entry ], [ 8.0, %check ]
+  %pos = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  br label %corner
+corner:
+  %i = phi i64 [ 0, %shift ], [ %next, %corner ]
+  %a = getelementptr %struct.Vec3f, ptr @clipped_quad, i64 %i
+  %b = getelementptr %struct.Vec3f, ptr %quad, i64 %i
+  %v = load %struct.Vec3f, ptr %a, align 4
+  %vx = extractvalue %struct.Vec3f %v, 0
+  %dx = fadd float %vx, %x
+  %moved = insertvalue %struct.Vec3f %v, float %dx, 0
+  store %struct.Vec3f %moved, ptr %b, align 4
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, 4
+  br i1 %more, label %corner, label %check
+check:
+  ; The frontal window covers 1/4 of the map. Translation hides the portal
+  ; from the origin without changing the distribution of emitted directions.
+  %direct = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %pos, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %center, i32 0, %struct.Vec2f zeroinitializer)
+  %outside = call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %pos, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %miss, i32 0, %struct.Vec2f zeroinitializer)
+  %front = call float @pbrt_light_infinite_origin_pdf(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec3f %center)
+  %off = call float @pbrt_light_infinite_origin_pdf(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec3f %miss)
+  %pdf = call float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %miss)
+  %direct_ok = fcmp oeq float %direct, %four
+  %outside_ok = fcmp oeq float %outside, 0.0
+  %front_ok = fcmp oeq float %front, %one
+  %off_ok = fcmp oeq float %off, %pdf
+  %positive = fcmp ogt float %pdf, 0.0
+  call void @p6_check(i1 %direct_ok)
+  call void @p6_check(i1 %outside_ok)
+  call void @p6_check(i1 %front_ok)
+  call void @p6_check(i1 %off_ok)
+  call void @p6_check(i1 %positive)
+  %first = fcmp oeq float %x, 0.0
+  br i1 %first, label %shift, label %done
+done:
+  ret void
+}
+
 define internal void @check_clipped_portal() nounwind {
 entry:
-  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f { float f0x3F4F5E97, float f0x3F4A9993 }, %struct.Vec3f zeroinitializer, i1 true, i1 false, i1 false)
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f { float f0x3F4F5E97, float f0x3F4A9993 }, %struct.Vec3f zeroinitializer, i1 true, i1 false)
   %w = extractvalue %struct.PortalSample %s, 0
   %x = extractvalue %struct.Vec3f %w, 0
   %y = extractvalue %struct.Vec3f %w, 1
   %z = extractvalue %struct.Vec3f %w, 2
   %pdf = extractvalue %struct.PortalSample %s, 1
-  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 false, i1 false)
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 false)
   %eval = extractvalue %struct.PortalSample %q, 1
   %x_ok = call i1 @p6_near(float %x, float f0x3EDBB079, float f0x33800000)
   %y_ok = call i1 @p6_near(float %y, float f0x3ECC6056, float f0x33800000)
@@ -3885,11 +3938,11 @@ entry:
 
 define internal void @check_grazing_portal() nounwind {
 entry:
-  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f {float f0x3F7FF980, float f0x3F31BD6E}, %struct.Vec3f zeroinitializer, i1 true, i1 true, i1 false)
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f {float f0x3F7FF980, float f0x3F31BD6E}, %struct.Vec3f zeroinitializer, i1 true, i1 true)
   %w = extractvalue %struct.PortalSample %s, 0
   %x = extractvalue %struct.Vec3f %w, 0
   %pdf = extractvalue %struct.PortalSample %s, 1
-  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 true, i1 false)
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 true)
   %eval = extractvalue %struct.PortalSample %q, 1
   %dir_ok = fcmp oeq float %x, f0x3F7FFFFF
   %ref_ok = call i1 @p6_near(float %pdf, float 264.81640625, float 0.001953125)

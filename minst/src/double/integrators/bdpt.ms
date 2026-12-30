@@ -800,14 +800,25 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
 }
 
 pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_n: i32, out_pdf_pos: usize, out_pdf_dir: usize, hit_uv: rec.Vec2f) {
-    var visit_p_sky: bool = false
     let f1: usize = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
     let f6: usize = light + layout.PBRT_LIGHT_P0
     let f7: usize = light + layout.PBRT_LIGHT_P1
     let f9: usize = light + layout.PBRT_LIGHT_FLAGS
     let f12: usize = light + layout.PBRT_LIGHT_FULL_DISTRIBUTION
     let kind: i32 = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
-    var dir_pdf: f64 = 0.0
+    if kind == 4 || kind == 5 || kind == 8 {
+        let dir_pdf = lights.light_infinite_origin_pdf(light, rec.zero_vec3f(), linalg_shims.vec3_neg(d))
+        if kind == 8 && !(dir_pdf > 0.0) {
+            mem.store_f64(out_pdf_pos, 0.0)
+            mem.store_f64(out_pdf_dir, 0.0)
+            return
+        }
+        let rad_u0: f64 = mem.load_f64(f6)
+        let rad_u: f64 = if rad_u0 > 0.0 { rad_u0 } else { 1.0 }
+        mem.store_f64(out_pdf_pos, 1.0 / (3.141592653589793 * (rad_u * rad_u)))
+        mem.store_f64(out_pdf_dir, dir_pdf)
+        return
+    }
     match kind {
         0 => {
             mem.store_f64(out_pdf_pos, 0.0)
@@ -869,29 +880,6 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
                 return
             }
         }
-        4 => {
-            dir_pdf = 0.07957747154594767
-            visit_p_sky = true
-        }
-        5 => {
-            let rad_i0: f64 = mem.load_f64(f6)
-            let rad_i: f64 = if rad_i0 > 0.0 { rad_i0 } else { 1.0 }
-            let pc2_i: usize = mem.load_usize(f12)
-            let pp_i: f64 = 1.0 / (3.141592653589793 * (rad_i * rad_i))
-            if pc2_i == 0 {
-                mem.store_f64(out_pdf_pos, pp_i)
-                mem.store_f64(out_pdf_dir, 0.0)
-                return
-            }
-            let wl_i0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
-            let wl_i: rec.Vec3f = linalg_shims.vec3_neg(wl_i0)
-            let uv_i: rec.Vec2f = lights.equal_area_sphere_to_square(wl_i)
-            let mp_i: f64 = lights.pc2d_pdf(pc2_i, uv_i)
-            let pd_i: f64 = mp_i / 12.566370614359172
-            mem.store_f64(out_pdf_pos, pp_i)
-            mem.store_f64(out_pdf_dir, pd_i)
-            return
-        }
         6 => {
             let wl_p0: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_INVERSE, d)
             let wl_p: rec.Vec3f = linalg_shims.vec3_normalize(wl_p0)
@@ -907,32 +895,16 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
             mem.store_f64(out_pdf_dir, pdf)
             return
         }
-        8 => {
-            let sky: rec.Vec3f = linalg_shims.vec3_neg(d)
-            let pd_sky: f64 = lights.portal_emission_pdf(light, sky)
-            if pd_sky > 0.0 {
-                dir_pdf = pd_sky
-                visit_p_sky = true
-            }
-        }
         _ => {
         }
-    }
-    if visit_p_sky {
-        let rad_u0: f64 = mem.load_f64(f6)
-        let rad_u: f64 = if rad_u0 > 0.0 { rad_u0 } else { 1.0 }
-        mem.store_f64(out_pdf_pos, 1.0 / (3.141592653589793 * (rad_u * rad_u)))
-        mem.store_f64(out_pdf_dir, dir_pdf)
-        return
     }
     mem.store_f64(out_pdf_pos, 0.0)
     mem.store_f64(out_pdf_dir, 0.0)
 }
 
-fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f, time: f64) -> f64 {
-    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
-    let xf = animated.transform_at(sc + layout.PBRT_SCENE_CAMERA, time, frame)
-    let ref: rec.Vec3f = linalg_shims.mat4_apply_point(xf, rec.zero_vec3f())
+fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f) -> f64 {
+    // Emission densities are independent of the camera position.
+    let ref = rec.zero_vec3f()
     let sky: rec.Vec3f = linalg_shims.vec3_neg(w_into_scene)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -1296,7 +1268,7 @@ fn vertex_pdf_light_origin(sc: usize, power_ls: usize, cur: usize, next: usize) 
     let w: rec.Vec3f = linalg_shims.vec3_normalize(w0)
     let is_inf_i: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_IS_INFINITE)
     if is_inf_i != 0 {
-        let r_inf: f64 = infinite_light_density(sc, power_ls, w, mem.load_f64(cur + layout.BDPT_VERTEX_TIME))
+        let r_inf: f64 = infinite_light_density(sc, power_ls, w)
         return r_inf
     }
     let lid: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_LIGHT_ID)
@@ -2188,7 +2160,7 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f64, lams: rec.
         }
         mem.store_f64(p1_pf, pf_i1_f)
     }
-    let inf_d: f64 = infinite_light_density(sc, power_ls, le_d, time)
+    let inf_d: f64 = infinite_light_density(sc, power_ls, le_d)
     mem.store_f64(v3, inf_d)
     return nv
 }

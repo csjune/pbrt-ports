@@ -549,7 +549,7 @@ pub fn light_le(light: usize, ray_d: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
     }
     let is_img5: bool = kind == 5
     if kind == 8 {
-        let sample: rec.PortalSample = portal_get(light, rec.zero_vec3f(), rec.zero_vec2f(), ray_d, false, true, false)
+        let sample: rec.PortalSample = portal_get(light, rec.zero_vec3f(), rec.zero_vec2f(), ray_d, false, true)
         let pl: rec.F32x4 = portal_radiance(light, sample, lams)
         return pl
     }
@@ -566,10 +566,10 @@ pub fn light_le(light: usize, ray_d: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
     return res_i
 }
 
-fn portal_get(light: usize, ref: rec.Vec3f, u: rec.Vec2f, w: rec.Vec3f, draw: bool, full: bool, origin_pdf: bool) -> rec.PortalSample {
+fn portal_get(light: usize, ref: rec.Vec3f, u: rec.Vec2f, w: rec.Vec3f, draw: bool, full: bool) -> rec.PortalSample {
     let data_value: usize = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
     let points: usize = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
-    let q: rec.PortalSample = portal.portal_query(data_value, points, ref, u, w, draw, full, origin_pdf)
+    let q: rec.PortalSample = portal.portal_query(data_value, points, ref, u, w, draw, full)
     return q
 }
 
@@ -587,13 +587,13 @@ pub fn light_le_ray(light: usize, ray_o: rec.Vec3f, ray_d: rec.Vec3f, lams: rec.
         let r: rec.F32x4 = light_le(light, ray_d, lams)
         return r
     }
-    let sample: rec.PortalSample = portal_get(light, ray_o, rec.zero_vec2f(), linalg_shims.vec3_normalize(ray_d), false, false, false)
+    let sample: rec.PortalSample = portal_get(light, ray_o, rec.zero_vec2f(), linalg_shims.vec3_normalize(ray_d), false, false)
     let l: rec.F32x4 = portal_radiance(light, sample, lams)
     return l
 }
 
 pub fn portal_emission_pdf(light: usize, wi: rec.Vec3f) -> f32 {
-    let q: rec.PortalSample = portal_get(light, rec.zero_vec3f(), rec.zero_vec2f(), wi, false, true, false)
+    let q: rec.PortalSample = portal_get(light, rec.zero_vec3f(), rec.zero_vec2f(), wi, false, true)
     return q.pdf
 }
 
@@ -607,7 +607,7 @@ fn infinite_light_point(ref: rec.Vec3f, wi: rec.Vec3f, radius: f32) -> rec.Vec3f
 }
 
 pub fn portal_sample(light: usize, ref: rec.Vec3f, u: rec.Vec2f, lams: rec.F32x4, full: bool) -> rec.LightLiSample {
-    let q: rec.PortalSample = portal_get(light, ref, u, rec.zero_vec3f(), true, full, false)
+    let q: rec.PortalSample = portal_get(light, ref, u, rec.zero_vec3f(), true, full)
     let pdf: f32 = q.pdf
     if !(pdf > 0.0 as f32) {
         return rec.zero_light_li_sample()
@@ -1082,16 +1082,23 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
     }
 }
 
-// MIS only. A light subpath may have been emitted outside the origin's
-// visible window. Keep the direct-light PDF and ray visibility clipped.
+// BDPT and MLT use the direction density of PDF_Le for every infinite light.
+// wi points to the light, opposite to the emitted ray. The origin is unused.
 pub fn light_infinite_origin_pdf(light: usize, origin: rec.Vec3f, wi: rec.Vec3f) -> f32 {
-    let kind: i32 = mem.load_i32(light)
-    if kind == 8 {
-        let q: rec.PortalSample = portal_get(light, origin, rec.zero_vec2f(), wi, false, false, true)
-        return q.pdf
+    let kind = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
+    match kind {
+        4 => { return 0.07957747154594767 }
+        5 => {
+            let dist = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+            if dist == 0 { return 0.0 }
+            let inverse = light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT + layout.TRANSFORM_INVERSE
+            let local = linalg_shims.mat4_apply_vec(inverse, linalg_shims.vec3_neg(wi))
+            let uv = equal_area_sphere_to_square(linalg_shims.vec3_neg(local))
+            return pc2d_pdf(dist, uv) / 12.566370614359172
+        }
+        8 => { return portal_emission_pdf(light, wi) }
+        _ => { return 0.0 }
     }
-    let r: f32 = light_pdf_li(light, origin, rec.zero_vec3f(), rec.zero_vec3f(), wi, 0, rec.zero_vec2f())
-    return r
 }
 
 // The emitter stores the triangle index. A Ptex face ID may span several triangles.
@@ -1171,7 +1178,7 @@ pub fn light_pdf_li(light: usize, ref_p: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec
             return mp / 12.566371 as f32
         }
         8 => {
-            let ptl_sample: rec.PortalSample = portal_get(light, ref_p, rec.zero_vec2f(), wi, false, false, false)
+            let ptl_sample: rec.PortalSample = portal_get(light, ref_p, rec.zero_vec2f(), wi, false, false)
             return ptl_sample.pdf
         }
         _ => {

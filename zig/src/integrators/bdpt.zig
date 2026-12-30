@@ -8,7 +8,7 @@
 //   - mmp/pbrt-v4#385: Veach CorrectShadingNormal at all 5 TransportMode.importance sites
 //   - mmp/pbrt-v4#347 + #552: Crop-window splatScale in connectBdpt (t==1) and misWeight
 //   - Escaped infinite light endpoint at ray(1) (portal origin visibility parity)
-//   - Portal unclipped infinite density via light.infiniteOriginPdf(origin, wi)
+//   - Portal emission density from the full map via light.infiniteOriginPdf(origin, wi)
 //   - allow_incomplete_pdf = false everywhere for bidirectional PDF consistency
 //   - Transparent "interface" boundary traversal, participating media delta/ratio tracking,
 //     BSDF regularization, visualize_strategies / visualize_weights EXR output, and MLT

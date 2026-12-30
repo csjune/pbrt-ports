@@ -1507,6 +1507,7 @@ static void test_uniform_infinite_light(void) {
     EXPECT_TRUE(ls_full.valid);
     EXPECT_NEAR_F32(ls_full.pdf, PBRT_INV_4PI, PBRT_F(1e-6));
     EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, ls_full.wi, false), ls_full.pdf, PBRT_F(1e-6));
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx.p, ls_full.wi) == ls_full.pdf);
 
     /* SampleLe / PDF_Le_inf consistency: L / (pdf_pos * pdf_dir) == 4 * pi^2 * R^2 * L */
     PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.4), PBRT_F(0.6)), vec2(PBRT_F(0.2), PBRT_F(0.8)), &swl, PBRT_F(0.0), nullptr, nullptr);
@@ -1588,6 +1589,7 @@ static void test_image_infinite_pdf_direction(void) {
     Float pos, dir;
     pbrt_light_pdf_le_inf(&l, ray_make(ctx.p, v3_neg(wi), 0, -1), &pos, &dir);
     EXPECT_TRUE(dir == expected);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx.p, wi) == expected);
     pbrt_light_destroy(&l);
 }
 
@@ -1750,6 +1752,45 @@ static void test_portal_window_precision(void) {
     pbrt_light_destroy(&l);
 }
 
+static void test_portal_emission_density(void) {
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    Vec3f center = vec3(0, 0, 1), miss = v3_norm(vec3(2, 0, 1));
+    Vec3f zero = vec3(0, 0, 0);
+    for (i32 x = 0; x <= 8; x += 8) {
+        Vec3f corners[] = {vec3(x - 1, -1, 1), vec3(x - 1, 1, 1),
+                          vec3(x + 1, 1, 1), vec3(x + 1, -1, 1)};
+        PbrtLight l;
+        bool ready = pbrt_light_init_portal_infinite(&l, xf_identity(), &image,
+                                                    pbrt_colorspace_get(PBRT_CS_SRGB), 1, corners);
+        EXPECT_TRUE(ready);
+        if (!ready) return;
+        pbrt_light_preprocess(&l, (Bounds3f){vec3(-1, -1, -1), vec3(1, 1, 1)});
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(x, 0, 0), 0);
+
+        /* SampleLi covers one quarter of the unit square. SampleLe uses all
+           of it, even when translating the portal hides it from the origin. */
+        Float pi2 = PBRT_PI * PBRT_PI;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        /* Interpolating and differencing the four prefixes rounds 4/pi² down one ULP. */
+        Float direct = 0.40528473456935105;
+#else
+        Float direct = 4 / pi2;
+#endif
+        EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, center, false) == direct);
+        EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, miss, false) == 0);
+        if (x) EXPECT_TRUE(pbrt_light_pdf_li(&l, pbrt_light_ctx_point(zero, 0), center, false) == 0);
+        Float emitted = 0;
+        pbrt_light_pdf_le_inf(&l, ray_make(zero, v3_neg(miss), 0, -1), nullptr, &emitted);
+        EXPECT_TRUE(emitted > 0);
+        EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, zero, center) == 1 / pi2);
+        EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, zero, miss) == emitted);
+        EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx.p, miss) == emitted);
+        pbrt_light_destroy(&l);
+    }
+}
+
 static void test_portal_image_infinite_light(void) {
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.38));
@@ -1786,21 +1827,20 @@ static void test_portal_image_infinite_light(void) {
     EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, dir_miss, true), PBRT_F(0.0), PBRT_F(1e-6));
     EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, dir_away, true), PBRT_F(0.0), PBRT_F(1e-6));
 
-    /* MIS uses the same window integral for every forward direction,
-     * even when SampleLi from that window could not have sampled it. */
+    /* A light subpath chooses an emission direction from the whole map. */
     Vec3f center = v3_neg(dir_away);
     Float inside = pbrt_light_pdf_li(&l, ctx, center, false);
     Float outside = pbrt_light_infinite_origin_pdf(&l, p_in, dir_miss);
     EXPECT_TRUE(inside > 0 && outside > 0);
-    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, p_in, center) == inside);
     EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, dir_miss, false) == 0);
     EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, p_in, dir_away) == 0);
-    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx_back.p, center) == 0);
     Float full_in, full_out;
     pbrt_light_pdf_le_inf(&l, ray_make(p_in, v3_neg(center), 0, -1), nullptr, &full_in);
     pbrt_light_pdf_le_inf(&l, ray_make(p_in, v3_neg(dir_miss), 0, -1), nullptr, &full_out);
     EXPECT_TRUE(full_in > 0 && full_in < inside && full_out > 0);
-    EXPECT_NEAR_F32(outside * full_in, inside * full_out, PBRT_F(1e-5) * inside * full_out);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, p_in, center) == full_in);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx_back.p, center) == full_in);
+    EXPECT_TRUE(outside == full_out);
 
     /* Exact analytical solid angle of portal from p_in */
     Float expected_omega = pbrt_spherical_quad_area(
@@ -3396,6 +3436,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_infinite_pdf_direction);
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_window_precision);
+    TEST_RUN(portal_emission_density);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);
     TEST_RUN(curved_area_light_rounding);

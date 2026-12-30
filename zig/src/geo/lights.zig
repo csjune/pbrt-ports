@@ -343,8 +343,8 @@ pub const WindowedPiecewiseConstant2D = struct {
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
 
-    /// v4 WindowedPiecewiseConstant2D::PDF evaluates the numerator at p;
-    /// b controls the normalization, not the lookup (used by BDPT InfiniteLightDensity).
+    /// Evaluate the raw image density normalized by the integral of b.
+    /// Use pdf() for a proposal restricted to the support of b.
     pub fn windowDensity(self: *const WindowedPiecewiseConstant2D, p: Vec2, b: Bounds2) Float {
         if (self.func.len == 0) return 0.0;
         const func_int = self.sat.integral(b);
@@ -3113,26 +3113,18 @@ pub const PortalImageInfiniteLight = struct {
         return out;
     }
 
-    fn directionPdf(self: *const PortalImageInfiniteLight, ref: Vec3, wi: Vec3, bdpt_origin: bool) Float {
+    pub fn pdfLi(self: *const PortalImageInfiniteLight, ctx: LightSampleContext, wi: Vec3) Float {
         // PDF_Li receives a unit vector. Preserve it for the projected Jacobian.
         const mapped = self.imageFromRender(wi) orelse return 0.0;
         if (!(mapped.duv_dw > 0.0)) return 0.0;
-        const b = self.imageBounds(ref) orelse return 0.0;
-        const dens = if (bdpt_origin)
-            self.portal_distrib.windowDensity(mapped.uv, b)
-        else
-            self.portal_distrib.pdf(mapped.uv, b);
-        return dens / mapped.duv_dw;
+        const b = self.imageBounds(ctx.p) orelse return 0.0;
+        return self.portal_distrib.pdf(mapped.uv, b) / mapped.duv_dw;
     }
 
-    pub fn pdfLi(self: *const PortalImageInfiniteLight, ctx: LightSampleContext, wi: Vec3) Float {
-        return self.directionPdf(ctx.p, wi, false);
-    }
-
-    /// BDPT MIS only: InfiniteLightDensity can query a direction emitted from the full map
-    /// but outside the origin's window. Do not clip it like a direct SampleLi proposal.
-    pub fn infiniteOriginPdf(self: *const PortalImageInfiniteLight, origin: Vec3, wi: Vec3) Float {
-        return self.directionPdf(origin, wi, true);
+    /// A portal emits from the full map. The emitted ray points into
+    /// the scene, opposite to the direction towards the light.
+    pub fn infiniteOriginPdf(self: *const PortalImageInfiniteLight, _: Vec3, wi: Vec3) Float {
+        return self.pdfLeInf(Ray.init(Vec3.zero(), wi.neg(), 0, -1)).pdf_dir;
     }
 
     pub fn sampleLe(self: *const PortalImageInfiniteLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
@@ -3674,10 +3666,10 @@ pub const Light = union(LightKind) {
         };
     }
 
-    /// BDPT MIS only: not the PDF of the window-limited SampleLi proposal.
+    /// BDPT/MLT emission density. wi points towards the light.
     pub fn infiniteOriginPdf(self: *const Light, origin: Vec3, wi: Vec3) Float {
         return switch (self.*) {
-            .portal_image_infinite => |*l| l.infiniteOriginPdf(origin, wi),
+            .uniform_infinite, .image_infinite, .portal_image_infinite => self.pdfLeInf(Ray.init(Vec3.zero(), wi.neg(), 0, -1)).pdf_dir,
             else => self.pdfLi(LightSampleContext.point(origin, 0.0), wi, false),
         };
     }
@@ -4852,6 +4844,39 @@ test "Portal window keeps dim columns and evaluates the incident Jacobian" {
     }
 }
 
+test "portal emission density is independent of the direct sampling window" {
+    const t = std.testing;
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const center = Vec3.init(0, 0, 1);
+    const miss = Vec3.init(2, 0, 1).norm();
+    const zero = Vec3.zero();
+    for ([_]Float{ 0, 8 }) |x| {
+        const corners = [4]Vec3{
+            Vec3.init(x - 1, -1, 1), Vec3.init(x - 1, 1, 1),
+            Vec3.init(x + 1, 1, 1),  Vec3.init(x + 1, -1, 1),
+        };
+        var light = try Light.initPortalImageInfinite(t.allocator, Transform.identity(), &image, null, 1, corners);
+        defer light.deinit(t.allocator);
+        light.preprocess(Bounds3.init(Vec3.init(-1, -1, -1), Vec3.init(1, 1, 1)));
+        const ctx = LightSampleContext.point(Vec3.init(x, 0, 0), 0);
+
+        // SampleLi covers one quarter of the unit square. SampleLe uses all
+        // of it, even when translating the portal hides it from the origin.
+        const pi2: Float = types.pi * types.pi;
+        // Differencing the four interpolated prefixes rounds 4/pi² down one ULP in FP64.
+        const direct: Float = if (Float == f64) 0.40528473456935105 else 4 / pi2;
+        try t.expectEqual(direct, light.pdfLi(ctx, center, false));
+        try t.expectEqual(@as(Float, 0), light.pdfLi(ctx, miss, false));
+        if (x != 0) try t.expectEqual(@as(Float, 0), light.pdfLi(LightSampleContext.point(zero, 0), center, false));
+        const emitted = light.pdfLeInf(Ray.init(zero, miss.neg(), 0, -1)).pdf_dir;
+        try t.expect(emitted > 0);
+        try t.expectEqual(1 / pi2, light.infiniteOriginPdf(zero, center));
+        try t.expectEqual(emitted, light.infiniteOriginPdf(zero, miss));
+        try t.expectEqual(emitted, light.infiniteOriginPdf(ctx.p, miss));
+    }
+}
+
 test "image infinite PDFs use the transformed direction without renormalizing" {
     // At the north pole both coordinates round to 0.5. Normalizing again
     // would move the lookup into the black texel to its left.
@@ -4875,6 +4900,7 @@ test "image infinite PDFs use the transformed direction without renormalizing" {
     try std.testing.expectEqual(expected, light.pdfLi(ctx, wi, true));
     const emitted = Ray.init(Vec3.zero(), wi.neg(), 0, -1);
     try std.testing.expectEqual(expected, light.pdfLeInf(emitted).pdf_dir);
+    try std.testing.expectEqual(expected, light.infiniteOriginPdf(Vec3.zero(), wi));
 }
 
 test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInfinite lights" {
@@ -4894,6 +4920,7 @@ test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInf
     try t.expect(uinf_li.valid);
     try t.expectApproxEqAbs(@as(Float, 3.0), uinf_li.L[0], 1e-5);
     try t.expectApproxEqAbs(samp.uniformSpherePdf(), uinf.pdfLi(ctx, uinf_li.wi, false), 1e-6);
+    try t.expectEqual(uinf_li.pdf, uinf.infiniteOriginPdf(ctx.p, uinf_li.wi));
     try t.expectApproxEqAbs(@as(Float, 3.0), uinf.le(Ray.init(Vec3.zero(), Vec3.init(0, 1, 0), 0.0, -1), &swl)[0], 1e-5);
     // 4 * pi^2 * R^2 * 3, where R^2 = 12
     try t.expectApproxEqRel(@as(Float, 4.0 * types.pi * types.pi * 12.0 * 3.0), uinf.phi(&swl)[0], 1e-4);
@@ -4971,21 +4998,21 @@ test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInf
         const le_ray = pinf.le(Ray.init(ctx_front.p, li.wi, 0.0, -1), &swl);
         try t.expectApproxEqRel(li.L[0], le_ray[0], 1e-4);
     }
-    // Direction outside portal window (but still in forward hemisphere -z):
-    // pdfLi == 0, le == 0, while BDPT infiniteOriginPdf > 0 with exact ratio to pdfLeInf!
+    // Only the full-map emission proposal can choose this direction.
     const center_dir = Vec3.init(0.0, 0.0, -1.0);
     const outside_dir = Vec3.init(0.95, 0.0, -0.3122499).norm();
     const inside_pdf = pinf.pdfLi(ctx_front, center_dir, false);
     const outside_orig = pinf.infiniteOriginPdf(ctx_front.p, outside_dir);
     try t.expect(inside_pdf > 0.0 and outside_orig > 0.0);
-    try t.expectEqual(inside_pdf, pinf.infiniteOriginPdf(ctx_front.p, center_dir));
     try t.expectEqual(@as(Float, 0.0), pinf.pdfLi(ctx_front, outside_dir, false));
     try t.expect(spec.specIsZero(pinf.le(Ray.init(ctx_front.p, outside_dir, 0.0, -1), &swl)));
     try t.expectEqual(@as(Float, 0.0), pinf.infiniteOriginPdf(ctx_front.p, Vec3.init(0, 0, 1)));
     const full_in = pinf.pdfLeInf(Ray.init(ctx_front.p, center_dir.neg(), 0.0, -1)).pdf_dir;
     const full_out = pinf.pdfLeInf(Ray.init(ctx_front.p, outside_dir.neg(), 0.0, -1)).pdf_dir;
     try t.expect(full_in > 0.0 and full_in < inside_pdf and full_out > 0.0);
-    try t.expectApproxEqRel(outside_orig * full_in, inside_pdf * full_out, 1e-5);
+    try t.expectEqual(full_in, pinf.infiniteOriginPdf(ctx_front.p, center_dir));
+    try t.expectEqual(full_in, pinf.infiniteOriginPdf(ctx.p, center_dir));
+    try t.expectEqual(full_out, outside_orig);
 
     const p_le = pinf.sampleLe(Vec2.init(0.3, 0.7), Vec2.init(0.4, 0.6), &swl, 0.0, null, null);
     try t.expect(p_le.valid);

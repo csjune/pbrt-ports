@@ -540,10 +540,9 @@ clip:
   ret <4 x float> %out
 }
 
-; SampleLe/PDF_Le use the full map; SampleLi/PDF_Li and ray Le are clipped.
-; Only BDPT's InfiniteLightDensity evaluates a forward direction outside
-; the reference window while still normalizing by the window integral.
-define dso_local %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %points, %struct.Vec3f %p, %struct.Vec2f %u, %struct.Vec3f %w, i1 %sample, i1 %full, i1 %origin_pdf) nounwind memory(read) {
+; SampleLe, PDF_Le and BDPT emission use the full map.
+; SampleLi, PDF_Li and ray Le are clipped to the window.
+define dso_local %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %points, %struct.Vec3f %p, %struct.Vec2f %u, %struct.Vec3f %w, i1 %sample, i1 %full) nounwind memory(read) {
 entry:
   %missing = icmp eq ptr %data, null
   br i1 %missing, label %fail, label %start
@@ -622,8 +621,7 @@ test:
   %cf = and i1 %c, %f
   %inside = and i1 %ab, %cf
   %front = fcmp ogt float %j, 0.0
-  %supported = or i1 %inside, %origin_pdf
-  %accept = and i1 %supported, %front
+  %accept = and i1 %inside, %front
   br i1 %accept, label %lookup, label %fail
 lookup:
   %txf = fmul float %x, %nf

@@ -374,7 +374,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
 Float pbrt_light_pdf_li(const PbrtLight *l, PbrtLightSampleCtx ctx, Vec3f wi,
                       bool allow_incomplete_pdf);
 
-/* BDPT MIS only: not the PDF of the window-limited SampleLi proposal. */
+/* BDPT/MLT emission density. wi points towards the light, opposite to the emitted ray. */
 Float pbrt_light_infinite_origin_pdf(const PbrtLight *l, Vec3f origin, Vec3f wi);
 
 PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,

@@ -244,7 +244,6 @@ declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
 
 declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare float @pbrt_portal_emission_pdf(ptr, %struct.Vec3f) memory(read)
 declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1) memory(read)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
@@ -1633,11 +1632,11 @@ entry:
     i32 1, label %p_spot
     i32 2, label %p_distant
     i32 3, label %p_area
-    i32 4, label %p_unif_inf
-    i32 5, label %p_img_inf
+    i32 4, label %p_infinite
+    i32 5, label %p_infinite
     i32 6, label %p_proj
     i32 7, label %p_gonio
-    i32 8, label %p_portal
+    i32 8, label %p_infinite
   ]
 
 p_proj:
@@ -1746,15 +1745,14 @@ pa_ok:
   store float %pd_a, ptr %out_pdf_dir, align 4
   ret void
 
-p_portal:
+p_infinite:
   %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %d)
-  %pd_sky = call float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %sky)
-  %pt_ok = fcmp ogt float %pd_sky, 0.0
-  br i1 %pt_ok, label %p_sky, label %ret0
-p_unif_inf:
-  br label %p_sky
+  %dir_pdf = call float @pbrt_light_infinite_origin_pdf(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky)
+  %portal = icmp eq i32 %kind, 8
+  %empty = fcmp ule float %dir_pdf, 0.0
+  %outside = and i1 %portal, %empty
+  br i1 %outside, label %ret0, label %p_sky
 p_sky:
-  %dir_pdf = phi float [ %pd_sky, %p_portal ], [ f0x3DA2F983, %p_unif_inf ]
   %rad_u0 = load float, ptr %f6, align 4
   %rad_u_ok = fcmp ogt float %rad_u0, 0.0
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
@@ -1763,31 +1761,6 @@ p_sky:
   %pp_u = fdiv float 1.0, %pr2_u
   store float %pp_u, ptr %out_pdf_pos, align 4
   store float %dir_pdf, ptr %out_pdf_dir, align 4
-  ret void
-
-p_img_inf:
-  %rad_i0 = load float, ptr %f6, align 4
-  %rad_i_ok = fcmp ogt float %rad_i0, 0.0
-  %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
-  %pc2_i = load ptr, ptr %f12, align 8
-  %r2_i = fmul float %rad_i, %rad_i
-  %pr2_i = fmul float f0x40490FDB, %r2_i
-  %pp_i = fdiv float 1.0, %pr2_i
-  %has_p = icmp ne ptr %pc2_i, null
-  br i1 %has_p, label %pi_ok, label %pi_z
-pi_ok:
-  %mi_i = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %wl_i0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_i, %struct.Vec3f %d)
-  %wl_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wl_i0)
-  %uv_i = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_i)
-  %mp_i = call float @pbrt_pc2d_pdf(ptr %pc2_i, %struct.Vec2f %uv_i)
-  %pd_i = fdiv float %mp_i, f0x41490FDB
-  store float %pp_i, ptr %out_pdf_pos, align 4
-  store float %pd_i, ptr %out_pdf_dir, align 4
-  ret void
-pi_z:
-  store float %pp_i, ptr %out_pdf_pos, align 4
-  store float 0.0, ptr %out_pdf_dir, align 4
   ret void
 
 ret0:
@@ -1802,10 +1775,7 @@ ret0:
 
 define internal float @infinite_light_density(ptr %sc, ptr %power_ls, %struct.Vec3f %w_into_scene) nounwind {
 entry:
-  ; v4's InfiniteLightDensity uses PDF_Li(Interaction(), -w), not
-  ; PDF_Le(ray). Its CameraWorld origin is the camera in our world space.
-  %xf = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 1, i32 0
-  %ref = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f zeroinitializer)
+  ; Emission densities are independent of the camera position.
   %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w_into_scene)
   %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
   %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
@@ -1837,7 +1807,7 @@ step:
 step_eval:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
-  %lpdf = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f %sky)
+  %lpdf = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky)
   %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %term = fmul float %lpdf, %pmf
   %sum_a = fadd float %sum, %term

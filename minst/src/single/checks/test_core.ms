@@ -1591,6 +1591,10 @@ fn check_infinite_pdf() {
     bdpt.light_pdf_le(light, zero, zero, ray, 0, pos, dir, rec.zero_vec2f())
     c_check(full > 0.0 && comp == full)
     c_check(mem.load_f32(dir) == full)
+    c_check(lights.light_infinite_origin_pdf(light, zero, wi) == full)
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 4)
+    let uncompensated = lights.light_pdf_li(light, zero, zero, zero, wi, 0, rec.zero_vec2f())
+    c_check(lights.light_infinite_origin_pdf(light, zero, wi) == uncompensated)
     lights.pc2d_free(dist)
 }
 

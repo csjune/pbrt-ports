@@ -36,7 +36,7 @@
 
 %struct.PortalSample = type { %struct.Vec3f, float, %struct.Vec3f }
 declare ptr @pbrt_portal_init(ptr, ptr, ptr)
-declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1, i1) memory(read)
+declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1) memory(read)
 
 ; Light kinds:
 ;   0=Point, 1=Spot, 2=Distant, 3=DiffuseArea, 4=UniformInfinite,
@@ -2365,7 +2365,7 @@ chk_img:
   %is_img8 = icmp eq i32 %kind, 8
   br i1 %is_img8, label %portal, label %other
 portal:
-  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %ray_d, i1 false, i1 true, i1 false)
+  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %ray_d, i1 false, i1 true)
   %pl = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %sample, <4 x float> %lams)
   ret <4 x float> %pl
 other:
@@ -2387,13 +2387,13 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
-define internal %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full, i1 %origin_pdf) nounwind memory(read) {
+define internal %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full) nounwind memory(read) {
 entry:
   %f12 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
   %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
   %data = load ptr, ptr %f12, align 8
   %points = load ptr, ptr %f13, align 8
-  %q = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %points, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full, i1 %origin_pdf)
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %points, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full)
   ret %struct.PortalSample %q
 }
 
@@ -2417,7 +2417,7 @@ entry:
   br i1 %portal, label %window, label %std_le
 window:
   %portal_dir = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ray_d)
-  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ray_o, %struct.Vec2f zeroinitializer, %struct.Vec3f %portal_dir, i1 false, i1 false, i1 false)
+  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ray_o, %struct.Vec2f zeroinitializer, %struct.Vec3f %portal_dir, i1 false, i1 false)
   %l = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %sample, <4 x float> %lams)
   ret <4 x float> %l
 std_le:
@@ -2427,7 +2427,7 @@ std_le:
 
 define dso_local float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %wi) nounwind memory(read) {
 entry:
-  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 true, i1 false)
+  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 true)
   %pdf = extractvalue %struct.PortalSample %q, 1
   ret float %pdf
 }
@@ -2454,7 +2454,7 @@ entry:
 
 define dso_local %struct.LightLiSample @pbrt_portal_sample(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, <4 x float> %lams, i1 %full) nounwind memory(read) {
 entry:
-  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f zeroinitializer, i1 true, i1 %full, i1 false)
+  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f zeroinitializer, i1 true, i1 %full)
   %pdf = extractvalue %struct.PortalSample %q, 1
   %ok = fcmp ogt float %pdf, 0.0
   br i1 %ok, label %emit, label %fail
@@ -3046,20 +3046,37 @@ fail:
   ret %struct.LightLiSample zeroinitializer
 }
 
-; MIS only. A light subpath may have been emitted outside the origin's
-; visible window. Keep the direct-light PDF and ray visibility clipped.
+; BDPT and MLT use the direction density of PDF_Le for every infinite light.
+; wi points to the light, opposite to the emitted ray. The origin is unused.
 define dso_local float @pbrt_light_infinite_origin_pdf(ptr %light, %struct.Vec3f %origin, %struct.Vec3f %wi) nounwind memory(read) {
 entry:
   %kind = load i32, ptr %light, align 4
-  %portal = icmp eq i32 %kind, 8
-  br i1 %portal, label %window, label %regular
-window:
-  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %origin, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 false, i1 true)
-  %pdf = extractvalue %struct.PortalSample %q, 1
+  switch i32 %kind, label %zero [
+    i32 4, label %uniform
+    i32 5, label %image
+    i32 8, label %portal
+  ]
+uniform:
+  ret float f0x3DA2F983
+image:
+  %slot = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 12
+  %map = load ptr, ptr %slot, align 8
+  %valid = icmp ne ptr %map, null
+  br i1 %valid, label %lookup, label %zero
+lookup:
+  %mi = getelementptr %struct.PbrtLight, ptr %light, i32 0, i32 1, i32 1
+  %d = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi)
+  %local = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %d)
+  %wl = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %local)
+  %uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl)
+  %density = call float @pbrt_pc2d_pdf(ptr %map, %struct.Vec2f %uv)
+  %pdf = fdiv float %density, f0x41490FDB
   ret float %pdf
-regular:
-  %r = tail call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %origin, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0, %struct.Vec2f zeroinitializer)
-  ret float %r
+portal:
+  %emission = tail call float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %wi)
+  ret float %emission
+zero:
+  ret float 0.0
 }
 
 ; The emitter stores the triangle index. A Ptex face ID may span several triangles.
@@ -3135,7 +3152,7 @@ entry:
     i32 8, label %p_portal
   ]
 p_portal:
-  %ptl_sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref_p, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 false, i1 false)
+  %ptl_sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref_p, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 false)
   %ptl_pdf = extractvalue %struct.PortalSample %ptl_sample, 1
   ret float %ptl_pdf
 p_area:

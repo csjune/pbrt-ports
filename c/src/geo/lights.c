@@ -311,19 +311,13 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
     return true;
 }
 
-/* v4 WindowedPiecewiseConstant2D::PDF evaluates the numerator at p;
- * b controls the normalization, not the lookup. */
-static Float wpc2d_window_density(const PbrtWindowedPC2D *w, Vec2f p, Bounds2f b) {
+Float pbrt_wpc2d_pdf(const PbrtWindowedPC2D *w, Vec2f p, Bounds2f b) {
     if (!w || !w->func) return PBRT_F(0.0);
+    if (p.x < b.pmin.x || p.x > b.pmax.x || p.y < b.pmin.y || p.y > b.pmax.y)
+        return PBRT_F(0.0);
     Float func_int = pbrt_sat_integral(&w->sat, b);
     if (!(func_int > PBRT_F(0.0))) return PBRT_F(0.0);
     return wpc2d_eval(w, p) / func_int;
-}
-
-Float pbrt_wpc2d_pdf(const PbrtWindowedPC2D *w, Vec2f p, Bounds2f b) {
-    if (p.x < b.pmin.x || p.x > b.pmax.x || p.y < b.pmin.y || p.y > b.pmax.y)
-        return PBRT_F(0.0);
-    return wpc2d_window_density(w, p, b);
 }
 
 /* ============================================================================
@@ -2282,7 +2276,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
     return out;
 }
 
-static Float portal_direction_pdf(const PbrtLight *l, Vec3f ref, Vec3f wi, bool bdpt_origin) {
+static Float portal_direction_pdf(const PbrtLight *l, Vec3f ref, Vec3f wi) {
     Float duv_dw;
     Vec2f uv;
     Bounds2f b;
@@ -2291,15 +2285,17 @@ static Float portal_direction_pdf(const PbrtLight *l, Vec3f ref, Vec3f wi, bool 
     if (!portal_image_from_render(l, wi, &uv, &duv_dw) || !(duv_dw > PBRT_F(0.0)) ||
         !portal_image_bounds(l, ref, &b))
         return PBRT_F(0.0);
-    const PbrtWindowedPC2D *dist = &l->portal_distrib;
-    return (bdpt_origin ? wpc2d_window_density(dist, uv, b) : pbrt_wpc2d_pdf(dist, uv, b)) / duv_dw;
+    return pbrt_wpc2d_pdf(&l->portal_distrib, uv, b) / duv_dw;
 }
 
 Float pbrt_light_infinite_origin_pdf(const PbrtLight *l, Vec3f origin, Vec3f wi) {
-    /* InfiniteLightDensity can query a direction emitted from the full map
-     * but outside the origin's window. Do not clip it like a direct sample. */
-    if (l && l->kind == PBRT_LIGHT_PORTAL_IMAGE_INFINITE)
-        return portal_direction_pdf(l, origin, wi, true);
+    /* All infinite lights emit from the full map. The emitted ray points
+     * into the scene, opposite to the direction towards the light. */
+    if (l && l->type == PBRT_LTYPE_INFINITE) {
+        Float pdf_dir;
+        pbrt_light_pdf_le_inf(l, ray_make(vec3(0, 0, 0), v3_neg(wi), 0, -1), nullptr, &pdf_dir);
+        return pdf_dir;
+    }
     return pbrt_light_pdf_li(l, pbrt_light_ctx_point(origin, PBRT_F(0.0)), wi, false);
 }
 
@@ -2327,7 +2323,7 @@ Float pbrt_light_pdf_li(const PbrtLight *l, PbrtLightSampleCtx ctx, Vec3f wi,
     }
 
     case PBRT_LIGHT_PORTAL_IMAGE_INFINITE:
-        return portal_direction_pdf(l, ctx.p, wi, false);
+        return portal_direction_pdf(l, ctx.p, wi);
 
     case PBRT_LIGHT_DIFFUSE_AREA:
         return lshape_pdf_from_ctx(&l->shape, ctx, wi);

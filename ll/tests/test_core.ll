@@ -2359,6 +2359,14 @@ ready:
   call void @c_check(i1 %positive)
   call void @c_check(i1 %same)
   call void @c_check(i1 %reverse)
+  %image = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi)
+  %image_ok = fcmp oeq float %image, %f
+  call void @c_check(i1 %image_ok)
+  store i32 4, ptr %lt, align 4
+  %uniform = call float @pbrt_light_infinite_origin_pdf(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi)
+  %uncompensated = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0, %struct.Vec2f zeroinitializer)
+  %uniform_ok = fcmp oeq float %uniform, %uncompensated
+  call void @c_check(i1 %uniform_ok)
   call void @pbrt_pc2d_free(ptr %dist)
   br label %done
 done:
@@ -4572,6 +4580,7 @@ declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f) nounwind memory(read)
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 
 declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
+declare float @pbrt_light_infinite_origin_pdf(ptr, %struct.Vec3f, %struct.Vec3f) memory(read)
 @c_emap_name = private unnamed_addr constant [21 x i8] c"core/mapped_emitters\00"
 @c_emap_path = private unnamed_addr constant [29 x i8] c"tests/data/mapped-beams.pbrt\00"
 

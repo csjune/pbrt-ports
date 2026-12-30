@@ -1194,6 +1194,8 @@ class WindowedPiecewiseConstant2D {
 
     PBRT_CPU_GPU
     Float PDF(Point2f p, const Bounds2f &b) const {
+        if (!Inside(p, b))
+            return 0;
         Float funcInt = sat.Integral(b);
         if (funcInt == 0)
             return 0;

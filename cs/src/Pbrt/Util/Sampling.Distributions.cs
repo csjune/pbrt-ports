@@ -648,6 +648,8 @@ public sealed class WindowedPiecewiseConstant2D
 
     public Float PDF(Point2f p, Bounds2f b)
     {
+        if (!Inside(p, b))
+            return 0;
         Float funcInt = sat.Integral(b);
         if (funcInt == 0)
             return 0;

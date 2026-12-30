@@ -168,10 +168,9 @@ fn window(fr: rec.Frame, points: usize, p: rec.Vec3f, full: bool) -> rec.F32x4 {
     return out
 }
 
-// SampleLe/PDF_Le use the full map; SampleLi/PDF_Li and ray Le are clipped.
-// Only BDPT's InfiniteLightDensity evaluates a forward direction outside
-// the reference window while still normalizing by the window integral.
-pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f, w: rec.Vec3f, sample: bool, full: bool, origin_pdf: bool) -> rec.PortalSample {
+// SampleLe, PDF_Le and BDPT emission use the full map.
+// SampleLi, PDF_Li and ray Le are clipped to the window.
+pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f, w: rec.Vec3f, sample: bool, full: bool) -> rec.PortalSample {
     if data_value == 0 {
         return rec.zero_portal_sample()
     }
@@ -232,7 +231,7 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     let ab: bool = a && b
     let inside: bool = ab && (c && f)
     let front: bool = j > 0.0 as f32
-    if !((inside || origin_pdf) && front) {
+    if !(inside && front) {
         return rec.zero_portal_sample()
     }
     let ix: i32 = (x * nf) as u32 as i32

@@ -207,6 +207,40 @@ public class LightParityTests
     }
 
     [Fact]
+    public void PortalDirectAndEmissionDensitiesUseDifferentWindows()
+    {
+        PortalImageInfiniteLight portal = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",
+            [new(-1, -1, 1), new(-1, 1, 1), new(1, 1, 1), new(1, -1, 1)]);
+        Bounds3f scene = new(new Point3f(-2, -2, -2), new Point3f(2, 2, 2));
+        portal.Preprocess(scene);
+        LightSampleContext shifted = new(new Point3f(-2, 0, 0), default, default);
+        Vector3f axis = new(0, 0, 1), outside = Normalize(new Vector3f(2, 0, 1));
+
+        // Only one quarter of the map is visible from the origin.
+        Assert.True(FMath.Abs(portal.PDF_Li(default, axis, false) - 4 / Sqr(Pi)) < 1e-7f);
+        Assert.Equal(0, portal.PDF_Li(default, outside, false));
+        Assert.Equal(0, portal.PDF_Li(default, outside, true));
+        Assert.True(portal.PDF_Li(shifted, outside, false) > 0);
+        Assert.Equal(0, portal.PDF_Li(shifted, axis, false));
+
+        // The light subpath samples the entire map independently of the receiver.
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        var le = portal.SampleLe(new(.5f, .5f), new(.5f, .5f), ref lambda, 0);
+        Assert.True(le.HasValue);
+        Assert.True(FMath.Abs(le.Value.pdfDir - 1 / Sqr(Pi)) < 1e-7f);
+        List<Light> lights = [portal];
+        Assert.Equal(le.Value.pdfDir, Bdpt.InfiniteLightDensity(lights, new UniformLightSampler([portal]), le.Value.ray.d));
+
+        UniformInfiniteLight sky = new(new Transform(), new ConstantSpectrum(1), 1);
+        sky.Preprocess(scene);
+        lights.Add(sky);
+        portal.PDF_Le(new Ray(default, -outside), out _, out Float pdfDir);
+        Assert.True(pdfDir > 0);
+        Assert.Equal((pdfDir + UniformSpherePDF()) / 2,
+            Bdpt.InfiniteLightDensity(lights, new UniformLightSampler([portal, sky]), -outside));
+    }
+
+    [Fact]
     public void PortalSlopesAndDensity()
     {
         PortalImageInfiniteLight light = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",

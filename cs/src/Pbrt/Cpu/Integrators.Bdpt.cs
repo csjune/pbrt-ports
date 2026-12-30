@@ -820,8 +820,14 @@ public static class Bdpt
     public static Float InfiniteLightDensity(List<Light> infiniteLights, LightSampler lightSampler, Vector3f w)
     {
         Float pdf = 0;
+        // SampleLe draws directions over the full map. A portal's SampleLi
+        // instead restricts the map to the window visible from the receiver.
+        Ray ray = new(default, w);
         foreach (Light light in infiniteLights)
-            pdf += light.PDF_Li(new LightSampleContext(new Interaction()), -w) * lightSampler.PMF(light);
+        {
+            light.PDF_Le(ray, out _, out Float pdfDir);
+            pdf += pdfDir * lightSampler.PMF(light);
+        }
         return pdf;
     }
 

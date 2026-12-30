@@ -1303,7 +1303,7 @@ fn t_p6_cam_lights() {
     let pdf_chk: f32 = lights.light_pdf_li(lt, zero, zero, fwd, wi_pt, 0, rec.zero_vec2f())
     let le_pt: rec.F32x4 = lights.light_le_ray(lt, zero, wi_pt, lams)
     let avg_le: f32 = spectrum.spec_avg(le_pt)
-    // PDF_Li and InfiniteLightDensity take a unit direction, not a ray.
+    // PDF_Li uses the supplied unit direction without renormalizing.
     let miss_ray = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.125 as f32)
     let miss_d = linalg_shims.vec3_normalize(miss_ray)
     let le_miss: rec.F32x4 = lights.light_le_ray(lt, zero, miss_d, lams)
@@ -1331,6 +1331,7 @@ fn t_p6_cam_lights() {
     check_grazing_portal()
     check_dim_portal()
     check_clipped_portal()
+    check_portal_emission()
     let outpdf: f32 = lights.light_pdf_li(lt, zero, zero, fwd, miss_d, 0, rec.zero_vec2f())
     p6_check(outpdf == 0.0 as f32)
     let origin_in: f32 = lights.light_infinite_origin_pdf(lt, zero, wi_pt)
@@ -1338,17 +1339,10 @@ fn t_p6_cam_lights() {
     let origin_back: f32 = lights.light_infinite_origin_pdf(lt, zero, n_z)
     let full_in: f32 = lights.portal_emission_pdf(lt, wi_pt)
     let full_out: f32 = lights.portal_emission_pdf(lt, miss_d)
-    let same_in: bool = origin_in == pdf_chk
-    let zero_back: bool = origin_back == 0.0 as f32
-    let nonzero: bool = full_out > 0.0 as f32
-    let larger: bool = origin_out > full_out
-    let in_ratio: f32 = full_in / origin_in
-    let same_mass: bool = p6_near(in_ratio, full_out / origin_out, 1e-6 as f32)
-    p6_check(same_in)
-    p6_check(zero_back)
-    p6_check(nonzero)
-    p6_check(larger)
-    p6_check(same_mass)
+    p6_check(origin_in == full_in)
+    p6_check(origin_out == full_out)
+    p6_check(origin_back == 0.0)
+    p6_check(full_out > 0.0)
     let backpdf: f32 = lights.light_pdf_li(lt, bk_o, zero, fwd, fwd, 0, rec.zero_vec2f())
     p6_check(backpdf == 0.0 as f32)
     var pt_i: i32 = 0
@@ -2251,22 +2245,61 @@ fn check_dim_portal() {
     codec.write_vec3f(quad + layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: -1.0, z: 1.0 })
     codec.write_vec3f(quad + 2 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 })
     codec.write_vec3f(quad + 3 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 0.0, y: 1.0, z: 1.0 })
-    let s = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.Vec2f { x: 0.5, y: 0.5 }, rec.zero_vec3f(), true, false, false)
+    let s = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.Vec2f { x: 0.5, y: 0.5 }, rec.zero_vec3f(), true, false)
     p6_check(p6_near(s.direction.x, 0.38268343 as f32, 2.0e-6 as f32))
     p6_check(p6_near(s.pdf, 0.87735407 as f32, 2.0e-6 as f32))
     // Preserve the supplied incident direction, including its rounding.
     let w = rec.Vec3f { x: 0.0, y: 0.0, z: 0.9999997615814208984375 }
-    let q = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.zero_vec2f(), w, false, false, false)
+    let q = portal.portal_query(data_value, quad, rec.zero_vec3f(), rec.zero_vec2f(), w, false, false)
     let pi: f32 = 3.1415927 as f32
     let jac = (pi * pi) / w.z
     p6_check(q.pdf == 8.0 as f32 / jac)
 }
 
+fn check_portal_emission() {
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 16)
+    let quad = mem.stack(48, 16)
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
+    mem.store_i32(light, 8)
+    mem.store_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION, fixtures.unit_portal())
+    mem.store_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, quad)
+    let zero = rec.zero_vec3f()
+    let center = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let miss = linalg_shims.vec3_normalize(linalg_shims.vec3_make(2.0, 0.0, 1.0))
+    let pi: f32 = 3.14159265358979323846
+    let pi2 = pi * pi
+    var x: f32 = 0.0
+    loop {
+        let pos = linalg_shims.vec3_make(x, 0.0, 0.0)
+        var i: usize = 0
+        while i < 4 {
+            let offset = i * layout.VEC3F_SIZE
+            let v = codec.read_vec3f(fixtures.clipped_quad() + offset)
+            codec.write_vec3f(quad + offset, linalg_shims.vec3_add(v, pos))
+            i = i + 1
+        }
+        // The frontal window covers 1/4 of the map. Translating the portal
+        // away from the origin does not change the emission distribution.
+        let direct = lights.light_pdf_li(light, pos, zero, zero, center, 0, rec.zero_vec2f())
+        let outside = lights.light_pdf_li(light, pos, zero, zero, miss, 0, rec.zero_vec2f())
+        let emitted = lights.portal_emission_pdf(light, miss)
+        p6_check(direct == 4.0 as f32 / pi2)
+        p6_check(outside == 0.0)
+        p6_check(lights.light_infinite_origin_pdf(light, zero, center) == 1.0 as f32 / pi2)
+        p6_check(emitted > 0.0)
+        p6_check(lights.light_infinite_origin_pdf(light, zero, miss) == emitted)
+        if x != 0.0 {
+            break
+        }
+        x = 8.0
+    }
+}
+
 fn check_clipped_portal() {
-    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.Vec2f { x: 0.8100371 as f32, y: 0.79140586 as f32 }, rec.zero_vec3f(), true, false, false)
+    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.Vec2f { x: 0.8100371 as f32, y: 0.79140586 as f32 }, rec.zero_vec3f(), true, false)
     let w: rec.Vec3f = s.direction
     let pdf: f32 = s.pdf
-    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.zero_vec2f(), w, false, false, false)
+    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.zero_vec2f(), w, false, false)
     let x_ok: bool = p6_near(w.x, 0.42908075 as f32, 5.9604645e-8 as f32)
     let y_ok: bool = p6_near(w.y, 0.39917249 as f32, 5.9604645e-8 as f32)
     let z_ok: bool = p6_near(w.z, 0.8102784 as f32, 5.9604645e-8 as f32)
@@ -2280,10 +2313,10 @@ fn check_clipped_portal() {
 }
 
 fn check_grazing_portal() {
-    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.Vec2f { x: 0.9999008 as f32, y: 0.6942967 as f32 }, rec.zero_vec3f(), true, true, false)
+    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.Vec2f { x: 0.9999008 as f32, y: 0.6942967 as f32 }, rec.zero_vec3f(), true, true)
     let w: rec.Vec3f = s.direction
     let pdf: f32 = s.pdf
-    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.zero_vec2f(), w, false, true, false)
+    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.zero_vec2f(), w, false, true)
     let dir_ok: bool = w.x == 0.99999994 as f32
     let ref_ok: bool = p6_near(pdf, 264.8164 as f32, 0.001953125 as f32)
     let consistent: bool = pdf == q.pdf

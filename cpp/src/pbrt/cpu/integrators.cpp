@@ -2199,9 +2199,6 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                             Float splatScale, pstd::optional<Point2f> *pRaster,
                             Float *misWeightPtr = nullptr);
 
-Float InfiniteLightDensity(const std::vector<Light> &infiniteLights,
-                           LightSampler lightSampler, Vector3f w);
-
 // VertexType Definition
 enum class VertexType { Camera, Light, Surface, Medium };
 
@@ -2944,8 +2941,14 @@ Float MISWeight(const Integrator &integrator, Float splatScale, Vertex *lightVer
 Float InfiniteLightDensity(const std::vector<Light> &infiniteLights,
                            LightSampler lightSampler, Vector3f w) {
     Float pdf = 0;
-    for (const auto &light : infiniteLights)
-        pdf += light.PDF_Li(Interaction(), -w) * lightSampler.PMF(light);
+    // SampleLe draws directions over the full map. A portal's SampleLi
+    // instead restricts the map to the window visible from the receiver.
+    Ray ray(Point3f(0, 0, 0), w);
+    for (const auto &light : infiniteLights) {
+        Float pdfPos, pdfDir;
+        light.PDF_Le(ray, &pdfPos, &pdfDir);
+        pdf += pdfDir * lightSampler.PMF(light);
+    }
     return pdf;
 }
 

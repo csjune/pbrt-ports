@@ -367,6 +367,9 @@ class LightPathIntegrator : public ImageTileIntegrator {
     PowerLightSampler lightSampler;
 };
 
+Float InfiniteLightDensity(const std::vector<Light> &infiniteLights,
+                           LightSampler lightSampler, Vector3f w);
+
 // BDPTIntegrator Definition
 struct Vertex;
 class BDPTIntegrator : public RayIntegrator {

@@ -2012,14 +2012,17 @@ def patch_test_phase7_ll(text: str) -> str:
         ("%z, f0xBFDA554B00000000", "%z, f0xC01241A3F03E4910"),
     ):
         s = must_replace(s, before, after, "test_phase7.ll BDPT medium " + before)
-    # Match the double-precision CPU v4 portal measurements.
+    # Match the double-precision CPU v4 MLT and portal measurements.
     for before, after in (
+        ("%smg, double f0x3FC05EEC60000000", "%smg, double f0x3FC077BFC2AAAAAB"),
+        ("%dmg, double f0x3FD95309E0000000", "%dmg, double f0x3FD94ACB1C71C71C"),
+        ("%pmg, double f0x3FD0056A20000000", "%pmg, double f0x3FD024B50CC00000"),
         ("%tpg, double f0x3FF386E2C0000000", "%tpg, double f0x3FF39569A147AE14"),
         ("%tbg, double f0x3FF3768680000000", "%tbg, double f0x3FF3886EA51EB852"),
         ("%tmg, double f0x3FF367BD20000000", "%tmg, double f0x3FF36BC708F5C28F"),
         ("%tsg, double f0x3FF4771E00000000", "%tsg, double f0x3FF33C3FC3928F5C"),
     ):
-        s = must_replace(s, before, after, "test_phase7.ll portal G " + before)
+        s = must_replace(s, before, after, "test_phase7.ll light G " + before)
     # Rear distances after a rejected near hit are recomputed in binary64.
     s = must_replace(s, "double f0x400FF49380000000)", "double f0x400FF493D86E8160)",
                      "test_phase7.ll alpha sphere distance")

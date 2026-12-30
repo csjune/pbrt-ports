@@ -1852,7 +1852,8 @@ fn test_p7_crop_spot_dist() {
     let spg: f64 = sp.y
     let os_l: bool = rel_close(sl.y, spg, 0.10000000149011612)
     let os_b: bool = rel_close(sb.y, spg, 0.10000000149011612)
-    let os_m: bool = rel_close(sm.y, 0.15179799497127533, 0.05000000074505806)
+    // CPU v4 MLT spot, seed 0, 128 mutations/pixel, continuous sample bounds.
+    let os_m: bool = rel_close(sm.y, 0.1286544514199098, 0.00048828125)
     let os_s: bool = rel_close(ss.y, spg, 0.10000000149011612)
     p7_chk(os_l)
     p7_chk(os_b)
@@ -1866,7 +1867,8 @@ fn test_p7_crop_spot_dist() {
     let dpg: f64 = dp.y
     let od_l: bool = rel_close(dl.y, dpg, 0.10000000149011612)
     let od_b: bool = rel_close(db.y, dpg, 0.10000000149011612)
-    let od_m: bool = rel_close(dm.y, 0.447037011384964, 0.05000000074505806)
+    // CPU v4 MLT distant, seed 0, 128 mutations/pixel, continuous sample bounds.
+    let od_m: bool = rel_close(dm.y, 0.3951900270250108, 0.00048828125)
     let od_s: bool = rel_close(ds.y, dpg, 0.10000000149011612)
     p7_chk(od_l)
     p7_chk(od_b)
@@ -2010,7 +2012,8 @@ fn test_p7_phase6_lights_dof() {
     let ppg: f64 = pp.y
     let op_l: bool = rel_close(pl.y, ppg, 0.10000000149011612)
     let op_b: bool = rel_close(pb.y, ppg, 0.10000000149011612)
-    let op_m: bool = rel_close(pm.y, 0.294512003660202, 0.05000000074505806)
+    // CPU v4 MLT projection, seed 0, 128 mutations/pixel, continuous sample bounds.
+    let op_m: bool = rel_close(pm.y, 0.2522404312621802, 0.00048828125)
     let op_s: bool = rel_close(ps.y, ppg, 0.10000000149011612)
     p7_chk(op_l)
     p7_chk(op_b)

@@ -3618,10 +3618,8 @@ entry:
   %ssg = extractvalue %struct.Vec3f %ss, 1
   %os_l = call i1 @rel_close(float %slg, float %spg, float f0x3DCCCCCD)
   %os_b = call i1 @rel_close(float %sbg, float %spg, float f0x3DCCCCCD)
-  ; v4 MLT, spot, 128 mutations/pixel, seed 0: mean G = 0.151798.
-  ; The expanded SampleBounds mutation count makes tiny filtered frames
-  ; differ from Path even in v4. Compare the same estimator (5%).
-  %os_m = call i1 @rel_close(float %smg, float f0x3E1B70EF, float f0x3D4CCCCD)
+  ; CPU v4 MLT spot, seed 0, 128 mutations/pixel, continuous sample bounds.
+  %os_m = call i1 @rel_close(float %smg, float f0x3E02F763, float 0.00048828125)
   %os_s = call i1 @rel_close(float %ssg, float %spg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %os_l)
   call void @p7_chk(i1 %os_b)
@@ -3641,10 +3639,8 @@ entry:
   %dsg = extractvalue %struct.Vec3f %ds, 1
   %od_l = call i1 @rel_close(float %dlg, float %dpg, float f0x3DCCCCCD)
   %od_b = call i1 @rel_close(float %dbg, float %dpg, float f0x3DCCCCCD)
-  ; v4 MLT, distant, 128 mutations/pixel, seed 0: mean G = 0.447037.
-  ; The expanded SampleBounds mutation count makes tiny filtered frames
-  ; differ from Path even in v4. Compare the same estimator (5%).
-  %od_m = call i1 @rel_close(float %dmg, float f0x3EE4E209, float f0x3D4CCCCD)
+  ; CPU v4 MLT distant, seed 0, 128 mutations/pixel, continuous sample bounds.
+  %od_m = call i1 @rel_close(float %dmg, float f0x3ECA984F, float 0.00048828125)
   %od_s = call i1 @rel_close(float %dsg, float %dpg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %od_l)
   call void @p7_chk(i1 %od_b)
@@ -3853,10 +3849,8 @@ entry:
   %psg = extractvalue %struct.Vec3f %ps, 1
   %op_l = call i1 @rel_close(float %plg, float %ppg, float f0x3DCCCCCD)
   %op_b = call i1 @rel_close(float %pbg, float %ppg, float f0x3DCCCCCD)
-  ; v4 MLT, projection, 128 mutations/pixel, seed 0: mean G = 0.294512.
-  ; The expanded SampleBounds mutation count makes tiny filtered frames
-  ; differ from Path even in v4. Compare the same estimator (5%).
-  %op_m = call i1 @rel_close(float %pmg, float f0x3E96CA47, float f0x3D4CCCCD)
+  ; CPU v4 MLT projection, seed 0, 128 mutations/pixel, continuous sample bounds.
+  %op_m = call i1 @rel_close(float %pmg, float f0x3E802B51, float 0.00048828125)
   %op_s = call i1 @rel_close(float %psg, float %ppg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %op_l)
   call void @p7_chk(i1 %op_b)

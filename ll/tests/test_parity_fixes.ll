@@ -3709,13 +3709,13 @@ entry:
 }
 %struct.MediumProps = type { <4 x float>, <4 x float>, <4 x float>, float }
 declare %struct.MediumProps @pbrt_medium_sample_point(ptr, %struct.Vec3f, <4 x float>) nounwind
-%struct.PbrtMedium47 = type {
+%struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float,
   i32, i32, i32,
   ptr, ptr, ptr, ptr, ptr, ptr, ptr,
-  i32, float, float, float, [3 x ptr]
+  i32, float, float, float, [3 x ptr], ptr, ptr
 }
 %struct.PbrtTexture47 = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtProcTexData47 = type {
@@ -3866,16 +3866,16 @@ check_main:
   ; Media checks: 4 homogeneous media (0:m_zero, 1:m_flt, 2:m_wm, 3:m_esp)
   %meds_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
   %meds = load ptr, ptr %meds_p, align 8
-  %m0_em_p = getelementptr %struct.PbrtMedium47, ptr %meds, i64 0, i32 21
-  %m0_ls_p = getelementptr %struct.PbrtMedium47, ptr %meds, i64 0, i32 7
+  %m0_em_p = getelementptr %struct.PbrtMedium, ptr %meds, i64 0, i32 21
+  %m0_ls_p = getelementptr %struct.PbrtMedium, ptr %meds, i64 0, i32 7
   %m0_em = load i32, ptr %m0_em_p, align 4
   %m0_ls = load float, ptr %m0_ls_p, align 4
   %ok_m0a = icmp eq i32 %m0_em, 0
   %ok_m0b = call i1 @__iss47_near(float %m0_ls, float 10.0, float f0x358637BD)
   ; Scalar Le is a flat spectrum, not an RGB illuminant. Check the sampled
   ; emission at both ends of the visible range after photometric normalization.
-  %m1 = getelementptr %struct.PbrtMedium47, ptr %meds, i64 1
-  %m1_em_p = getelementptr %struct.PbrtMedium47, ptr %m1, i64 0, i32 21
+  %m1 = getelementptr %struct.PbrtMedium, ptr %meds, i64 1
+  %m1_em_p = getelementptr %struct.PbrtMedium, ptr %m1, i64 0, i32 21
   %m1_em = load i32, ptr %m1_em_p, align 4
   %m1_props = call %struct.MediumProps @pbrt_medium_sample_point(ptr %m1, %struct.Vec3f zeroinitializer, <4 x float> <float 360.0, float 470.0, float 625.0, float 830.0>)
   %m1_le = extractvalue %struct.MediumProps %m1_props, 2
@@ -4140,7 +4140,7 @@ entry:
 define internal i1 @check_iss36_case(i32 %mode) nounwind {
 entry:
   %grid = alloca %struct.PbrtNanoVDBGrid36, align 8
-  %med = alloca %struct.PbrtMedium47, align 8
+  %med = alloca %struct.PbrtMedium, align 32
   ; File header: 16B seg hdr + 176B metadata + 8B "density\0" = 200B
   ; Grid size: 672 (Grid) + 64 (Tree) + 64 (Root) + 32 (1 tile) + 270400 (Upper) + 33856 (Lower) + 2144 (Leaf) = 307232B
   ; Total file size: 200 + 307232 = 307432B
@@ -4289,15 +4289,15 @@ init_tree:
   br i1 %rd_ok, label %build, label %fail_early
 
 build:
-  %mszp = getelementptr %struct.PbrtMedium47, ptr null, i64 1
+  %mszp = getelementptr %struct.PbrtMedium, ptr null, i64 1
   %msz = ptrtoint ptr %mszp to i64
   call void @llvm.memset.p0.i64(ptr %med, i8 0, i64 %msz, i1 false)
-  %m_k = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 0
-  %m_xf = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 1
-  %m_b = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 2
-  %m_sc = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 6
-  %m_dg = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 14
-  %m_mg = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 20
+  %m_k = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
+  %m_xf = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1
+  %m_b = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 2
+  %m_sc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
+  %m_dg = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
+  %m_mg = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 20
   store i32 4, ptr %m_k, align 4
   call void @pbrt_xform_identity(ptr %m_xf)
   %wb = call %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr %grid)
@@ -6453,24 +6453,24 @@ check:
 
 define internal i1 @iss49_check_xform_err() nounwind {
 entry:
-  %med = alloca %struct.PbrtMedium47, align 8
+  %med = alloca %struct.PbrtMedium, align 32
   %iter = alloca [32 x i64], align 16
-  %mszp = getelementptr %struct.PbrtMedium47, ptr null, i64 1
+  %mszp = getelementptr %struct.PbrtMedium, ptr null, i64 1
   %msz = ptrtoint ptr %mszp to i64
   call void @llvm.memset.p0.i64(ptr %med, i8 0, i64 %msz, i1 false)
   call void @llvm.memset.p0.i64(ptr %iter, i8 0, i64 256, i1 false)
-  %mk = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 0
+  %mk = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
   store i32 3, ptr %mk, align 4 ; Cloud -> runs xf_inv_ray_tmax + bounds_intersect_t
-  %mxf = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 1
+  %mxf = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1
   %tv = call %struct.Vec3f @pbrt_vec3_make(float 1000000.0, float -2000000.0, float 3000000.0)
   call void @pbrt_xform_translate(%struct.Vec3f %tv, ptr %mxf)
-  %mb = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 2
+  %mb = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 2
   %bmn = call %struct.Vec3f @pbrt_vec3_make(float -1000010.0, float 1999990.0, float -3000010.0)
   %bmx = call %struct.Vec3f @pbrt_vec3_make(float -999990.0, float 2000010.0, float -2999990.0)
   %b0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %bmn, 0
   %b1 = insertvalue %struct.Bounds3f %b0, %struct.Vec3f %bmx, 1
   store %struct.Bounds3f %b1, ptr %mb, align 4
-  %msc = getelementptr %struct.PbrtMedium47, ptr %med, i64 0, i32 6
+  %msc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
   store float 1.0, ptr %msc, align 4
   %ro = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 2.0, float 3.0)
   %rd = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)

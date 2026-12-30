@@ -507,7 +507,7 @@ PbrtLightShape pbrt_lshape_triangle(Vec3f p0, Vec3f p1, Vec3f p2,
     sh.kind = PBRT_LSHAPE_TRIANGLE;
     sh.reverse_orientation = reverse_orientation;
     sh.face_index = face_index;
-    sh.area = PBRT_F(0.5) * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    sh.area = pbrt_triangle_area_from_vertices(p0, p1, p2);
     sh.tri.p0 = p0;
     sh.tri.p1 = p1;
     sh.tri.p2 = p2;
@@ -753,57 +753,12 @@ PbrtDirCone pbrt_lshape_normal_bounds(const PbrtLightShape *sh) {
 static LShapeHit lshape_intersect_tri(const PbrtLightShape *sh, Ray ray) {
     LShapeHit out = {};
     Vec3f p0 = sh->tri.p0, p1 = sh->tri.p1, p2 = sh->tri.p2;
-    if (v3_len_sq(v3_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
-        return out;
-
-    Vec3f p0t = v3_sub(p0, ray.o);
-    Vec3f p1t = v3_sub(p1, ray.o);
-    Vec3f p2t = v3_sub(p2, ray.o);
-
-    i32 kz = v3_max_dim(v3_abs(ray.d));
-    i32 kx = (kz + 1 == 3) ? 0 : (kz + 1);
-    i32 ky = (kx + 1 == 3) ? 0 : (kx + 1);
-    Float dz = v3_comp(ray.d, kz);
-    if (dz == PBRT_F(0.0)) return out;
-    if (dz < PBRT_F(0.0)) { i32 tmp = kx; kx = ky; ky = tmp; }
-
-    Float sx = -v3_comp(ray.d, kx) / dz;
-    Float sy = -v3_comp(ray.d, ky) / dz;
-    Float sz = PBRT_F(1.0) / dz;
-
-    Float p0x = cf_fma(sx, v3_comp(p0t, kz), v3_comp(p0t, kx));
-    Float p0y = cf_fma(sy, v3_comp(p0t, kz), v3_comp(p0t, ky));
-    Float p1x = cf_fma(sx, v3_comp(p1t, kz), v3_comp(p1t, kx));
-    Float p1y = cf_fma(sy, v3_comp(p1t, kz), v3_comp(p1t, ky));
-    Float p2x = cf_fma(sx, v3_comp(p2t, kz), v3_comp(p2t, kx));
-    Float p2y = cf_fma(sy, v3_comp(p2t, kz), v3_comp(p2t, ky));
-
-    Float e0 = pbrt_diff_of_products(p1x, p2y, p1y, p2x);
-    Float e1 = pbrt_diff_of_products(p2x, p0y, p2y, p0x);
-    Float e2 = pbrt_diff_of_products(p0x, p1y, p0y, p1x);
-    if (e0 == PBRT_F(0.0) || e1 == PBRT_F(0.0) || e2 == PBRT_F(0.0)) {
-        e0 = (Float)((f64)p1x * (f64)p2y - (f64)p1y * (f64)p2x);
-        e1 = (Float)((f64)p2x * (f64)p0y - (f64)p2y * (f64)p0x);
-        e2 = (Float)((f64)p0x * (f64)p1y - (f64)p0y * (f64)p1x);
-    }
-    if ((e0 < PBRT_F(0.0) || e1 < PBRT_F(0.0) || e2 < PBRT_F(0.0)) && (e0 > PBRT_F(0.0) || e1 > PBRT_F(0.0) || e2 > PBRT_F(0.0)))
-        return out;
-    Float det = e0 + e1 + e2;
-    if (det == PBRT_F(0.0)) return out;
-
-    Float p0z = sz * v3_comp(p0t, kz);
-    Float p1z = sz * v3_comp(p1t, kz);
-    Float p2z = sz * v3_comp(p2t, kz);
-    Float t_scaled = cf_fma(e2, p2z, cf_fma(e1, p1z, e0 * p0z));
-    if ((det < PBRT_F(0.0) && t_scaled >= PBRT_F(0.0)) || (det > PBRT_F(0.0) && t_scaled <= PBRT_F(0.0)))
-        return out;
-
-    Float inv_det = PBRT_F(1.0) / det;
-    Float b0 = e0 * inv_det, b1 = e1 * inv_det, b2 = e2 * inv_det;
-    Float t = t_scaled * inv_det;
+    PbrtTriHit hit;
+    if (!pbrt_intersect_triangle_raw(ray, PBRT_INF, p0, p1, p2, &hit)) return out;
+    Float b0 = hit.b0, b1 = hit.b1, b2 = hit.b2, t = hit.t;
     if (!(t > PBRT_F(0.0)) || !cf_isfinite(t)) return out;
 
-    Vec3f n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    Vec3f n = v3_norm(v3_direction_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
     if (sh->tri.has_n) {
         Vec3f ns = v3_add(v3_add(v3_scale(sh->tri.n0, b0), v3_scale(sh->tri.n1, b1)),
                           v3_scale(sh->tri.n2, b2));
@@ -990,7 +945,7 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
         Vec3f b = pbrt_sample_uniform_triangle(u);
         Vec3f p0 = sh->tri.p0, p1 = sh->tri.p1, p2 = sh->tri.p2;
         pbrt_triangle_sample_point(p0, p1, p2, b, &ss.p, &ss.p_err);
-        Vec3f n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+        Vec3f n = v3_norm(v3_direction_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
         if (sh->tri.has_n) {
             Vec3f ns = v3_add(v3_add(v3_scale(sh->tri.n0, b.x), v3_scale(sh->tri.n1, b.y)),
                               v3_scale(sh->tri.n2, b.z));
@@ -1181,7 +1136,7 @@ static LShapeSample lshape_sample_from_ctx(const PbrtLightShape *sh,
         pdf *= tri_pdf;
 
         pbrt_triangle_sample_point(p0, p1, p2, b, &ss.p, &ss.p_err);
-        Vec3f n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+        Vec3f n = v3_norm(v3_direction_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
         if (sh->tri.has_n) {
             Vec3f ns = v3_add(v3_add(v3_scale(sh->tri.n0, b.x), v3_scale(sh->tri.n1, b.y)),
                               v3_scale(sh->tri.n2, b.z));

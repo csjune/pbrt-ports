@@ -642,10 +642,17 @@ Bounds3f pbrt_triangle_bounds(const PbrtTriangleMesh *mesh, i32 tri_idx) {
     return bounds3f_union_pt(bounds3f_make(mesh->p[v[0]], mesh->p[v[1]]), mesh->p[v[2]]);
 }
 
+Float pbrt_triangle_area_from_vertices(Vec3f p0, Vec3f p1, Vec3f p2) {
+    i32 exponent;
+    Vec3f n = v3_scaled_cross(v3_sub(p1, p0), v3_sub(p2, p0), &exponent);
+    Float area = PBRT_F(0.5) * v3_len(n);
+    return exponent ? cf_ldexp(area, exponent) : area;
+}
+
 Float pbrt_triangle_area(const PbrtTriangleMesh *mesh, i32 tri_idx) {
     const i32 *v = &mesh->indices[3 * tri_idx];
     Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-    return PBRT_F(0.5) * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    return pbrt_triangle_area_from_vertices(p0, p1, p2);
 }
 
 Float pbrt_triangle_solid_angle(const PbrtTriangleMesh *mesh, i32 tri_idx, Vec3f p) {
@@ -656,9 +663,39 @@ Float pbrt_triangle_solid_angle(const PbrtTriangleMesh *mesh, i32 tri_idx, Vec3f
                                         v3_norm(v3_sub(p2, p)));
 }
 
+/* A distant ray origin can erase the local coordinates before the
+ * shear cancels it. Preserve the residual of both translations here. */
+static Float triangle_project_residual(Vec3f p, Vec3f o, i32 k, i32 kz, Float dx, Float dz) {
+    Float a = v3_comp(p, k), b = -v3_comp(o, k);
+    Float x = a + b, xd = x - a, xe = (a - (x - xd)) + (b - xd);
+    Float c = v3_comp(p, kz), d = -v3_comp(o, kz);
+    Float z = c + d, zd = z - c, ze = (c - (z - zd)) + (d - zd);
+    return (pbrt_diff_of_products(x, dz, z, dx) + pbrt_diff_of_products(xe, dz, ze, dx)) / dz;
+}
+
+static inline void triangle_project_axis(Ray ray, Vec3f p0, Vec3f p1, Vec3f p2, i32 k, i32 kz,
+                                         Float *a, Float *b, Float *c) {
+    Float m = cf_max(cf_fabs(*a), cf_max(cf_fabs(*b), cf_fabs(*c)));
+    if (PBRT_UNLIKELY(m == 0 && v3_comp(ray.d, k) != 0 && cf_isfinite(v3_comp(ray.d, kz)))) {
+        i32 e = pbrt_binary_exponent(v3_comp(ray.d, kz));
+        Float dz = cf_ldexp(v3_comp(ray.d, kz), -e);
+        Float dx = cf_ldexp(v3_comp(ray.d, k), -e);
+        *a = triangle_project_residual(p0, ray.o, k, kz, dx, dz);
+        *b = triangle_project_residual(p1, ray.o, k, kz, dx, dz);
+        *c = triangle_project_residual(p2, ray.o, k, kz, dx, dz);
+        m = cf_max(cf_fabs(*a), cf_max(cf_fabs(*b), cf_fabs(*c)));
+    }
+    Float scale = pbrt_geometry_scale(m);
+    if (PBRT_UNLIKELY(scale != 1)) {
+        *a /= scale;
+        *b /= scale;
+        *c /= scale;
+    }
+}
+
 bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f p2,
                                  PbrtTriHit *out_hit) {
-    if (v3_len_sq(v3_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
+    if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
         return false;
     if (!(t_max > PBRT_F(0.0)))
         return false;
@@ -689,6 +726,9 @@ bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f
     Float p2x  = v3_comp(p2t, kx) + sx * p2z0;
     Float p2y  = v3_comp(p2t, ky) + sy * p2z0;
 
+    triangle_project_axis(ray, p0, p1, p2, kx, kz, &p0x, &p1x, &p2x);
+    triangle_project_axis(ray, p0, p1, p2, ky, kz, &p0y, &p1y, &p2y);
+
     Float e0 = pbrt_diff_of_products(p1x, p2y, p1y, p2x);
     Float e1 = pbrt_diff_of_products(p2x, p0y, p2y, p0x);
     Float e2 = pbrt_diff_of_products(p0x, p1y, p0y, p1x);
@@ -710,7 +750,7 @@ bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f
     Float p0z = sz * p0z0;
     Float p1z = sz * p1z0;
     Float p2z = sz * p2z0;
-    Float t_scaled = cf_fma(e2, p2z, cf_fma(e1, p1z, e0 * p0z));
+    Float t_scaled = e0 * p0z + e1 * p1z + e2 * p2z;
     if (det < PBRT_F(0.0)) {
         if (t_scaled >= PBRT_F(0.0) || t_scaled < t_max * det) return false;
     } else {
@@ -734,7 +774,9 @@ bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f
     Float max_e   = cf_max(cf_fabs(e0), cf_max(cf_fabs(e1), cf_fabs(e2)));
     Float delta_t = PBRT_F(3.0) * (pbrt_gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e)
                 * cf_fabs(inv_det);
-    if (!(t > delta_t))
+    /* Even when the projected error bound is large, a convex combination
+     * of three strictly positive axial depths remains in front. */
+    if (!(t > delta_t || (t > 0 && cf_min(p0z, cf_min(p1z, p2z)) > delta_z)))
         return false;
 
     if (out_hit) {
@@ -809,8 +851,8 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
                     pbrt_diff_of_products(duv02.x, dp12.y, duv12.x, dp02.y) * inv_det,
                     pbrt_diff_of_products(duv02.x, dp12.z, duv12.x, dp02.z) * inv_det);
     }
-    if (degen_uv || v3_len_sq(v3_cross(dpdu, dpdv)) == PBRT_F(0.0)) {
-        Vec3f ng = v3_cross(v3_sub(p2, p0), v3_sub(p1, p0));
+    if (degen_uv || v3_len_sq(v3_direction_cross(dpdu, dpdv)) == PBRT_F(0.0)) {
+        Vec3f ng = v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0));
         if (v3_len_sq(ng) == PBRT_F(0.0)) {
             f64 ax = (f64)p2.x - (f64)p0.x, ay = (f64)p2.y - (f64)p0.y, az = (f64)p2.z - (f64)p0.z;
             f64 bx = (f64)p1.x - (f64)p0.x, by = (f64)p1.y - (f64)p0.y, bz = (f64)p1.z - (f64)p0.z;
@@ -838,7 +880,7 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
                       time, flip_normal, face_index);
 
     /* Exact v4 geometric normal override from Cross(dp02, dp12) */
-    Vec3f gn = v3_norm(v3_cross(dp02, dp12));
+    Vec3f gn = v3_interaction_norm(v3_direction_cross(dp02, dp12));
     if (flip_normal) gn = v3_neg(gn);
     out_si->n = out_si->shading.n = gn;
 
@@ -918,13 +960,13 @@ PbrtShapeSample pbrt_triangle_sample(const PbrtTriangleMesh *mesh, i32 tri_idx, 
     PbrtShapeSample ss = {0};
     const i32 *v = &mesh->indices[3 * tri_idx];
     Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-    Float area = PBRT_F(0.5) * v3_len(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    Float area = pbrt_triangle_area_from_vertices(p0, p1, p2);
     if (!(area > PBRT_F(0.0))) return ss;
 
     Vec3f b = pbrt_sample_uniform_triangle(u);
     pbrt_triangle_sample_point(p0, p1, p2, b, &ss.p, &ss.p_err);
 
-    Vec3f n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    Vec3f n = v3_norm(v3_direction_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
     if (mesh->n) {
         Vec3f ns = v3_add(v3_add(v3_scale(mesh->n[v[0]], b.x),
                                  v3_scale(mesh->n[v[1]], b.y)),
@@ -989,7 +1031,7 @@ PbrtShapeSample pbrt_triangle_sample_from_ctx(const PbrtTriangleMesh *mesh, i32 
 
     PbrtShapeSample ss = {0};
     pbrt_triangle_sample_point(p0, p1, p2, b, &ss.p, &ss.p_err);
-    Vec3f n = v3_norm(v3_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
+    Vec3f n = v3_norm(v3_direction_cross(v3_sub(p1, p0), v3_sub(p2, p0)));
     if (mesh->n) {
         Vec3f ns = v3_add(v3_add(v3_scale(mesh->n[v[0]], b.x),
                                  v3_scale(mesh->n[v[1]], b.y)),

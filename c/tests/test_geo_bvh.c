@@ -387,6 +387,41 @@ static Float alpha_second_root(void *ctx, i32 id, Vec2f uv, i32 face) {
     return uv.x > PBRT_F(0.5) ? PBRT_F(1.0) : PBRT_F(0.0);
 }
 
+static void test_projected_triangle_scales(void) {
+    const i32 power = sizeof(Float) == 4 ? 40 : 280;
+    for (i32 sign = -1; sign <= 1; sign += 2) {
+        Float s = cf_ldexp(1, power * sign);
+        Vec3f vertices[] = { vec3(-s, -s, 2), vec3(s, -s, 2), vec3(0, s, 2) };
+        i32 indices[] = { 0, 1, 2 };
+        PbrtTriangleMesh mesh = { .p = vertices, .indices = indices, .n_verts = 3, .n_tris = 1 };
+        Float area = cf_ldexp(2, 2 * power * sign);
+        EXPECT_TRUE(pbrt_triangle_area(&mesh, 0) == area);
+        PbrtShapeSample sample = pbrt_triangle_sample(&mesh, 0, vec2(.25, .5));
+        EXPECT_TRUE(sample.valid && sample.pdf == 1 / area && sample.n.z == 1);
+
+        PbrtBVHBuilder builder;
+        pbrt_bvh_builder_init(&builder);
+        pbrt_bvh_builder_add_trimesh(&builder, &mesh, 7, -1, -1, -1, -1);
+        PbrtBVH bvh;
+        EXPECT_TRUE(pbrt_bvh_build(&builder, &bvh));
+        // The second ray loses all x residuals during the initial shear.
+        for (i32 offset = 0; offset <= 1; ++offset) {
+            Ray r = ray_make(vec3(-offset, 0, 0), vec3(offset * PBRT_F(0.5), 0, 1), 0, -1);
+            SurfaceInteraction si = {};
+            Float t = 0;
+            EXPECT_TRUE(pbrt_triangle_intersect(&mesh, 0, r, 2, &si, &t));
+            EXPECT_TRUE(t == 2 && si.n.z == 1);
+            EXPECT_TRUE(!pbrt_triangle_intersect_p(&mesh, 0, r, 1));
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, 3, nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(t == 2 && si.n.z == 1 && si.material_id == 7);
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, r, 3, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, r, 1, nullptr, nullptr, 0));
+        }
+        pbrt_bvh_destroy(&bvh);
+        pbrt_bvh_builder_destroy(&builder);
+    }
+}
+
 static void test_extreme_surface_frames(void) {
     const i32 limit = sizeof(Float) == 4 ? 62 : 510;
     for (i32 sign = -1; sign <= 1; sign += 2) {
@@ -2106,6 +2141,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
     TEST_RUN(bilinear_shadow_scale);
+    TEST_RUN(projected_triangle_scales);
     TEST_RUN(extreme_surface_frames);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);

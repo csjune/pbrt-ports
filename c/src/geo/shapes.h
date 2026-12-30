@@ -142,6 +142,7 @@ bool pbrt_trimesh_from_triquad(const CTriQuadMesh *tq, const Transform *render_f
                                bool reverse_orientation, PbrtTriangleMesh *out_mesh);
 
 Bounds3f pbrt_triangle_bounds(const PbrtTriangleMesh *mesh, i32 tri_idx);
+Float pbrt_triangle_area_from_vertices(Vec3f p0, Vec3f p1, Vec3f p2);
 Float      pbrt_triangle_area(const PbrtTriangleMesh *mesh, i32 tri_idx);
 Float      pbrt_triangle_solid_angle(const PbrtTriangleMesh *mesh, i32 tri_idx, Vec3f p);
 

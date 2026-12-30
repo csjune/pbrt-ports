@@ -2743,7 +2743,7 @@ fn emitCwLeaf(
                 const p0 = mesh.p[@intCast(mesh.indices[base + 0])];
                 const p1 = mesh.p[@intCast(mesh.indices[base + 1])];
                 const p2 = mesh.p[@intCast(mesh.indices[base + 2])];
-                if (Vec3.cross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
+                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
 
                 const blk = &bvh.tri8_verts[cur_blk];
                 blk.p0[0][lane] = p0.x;
@@ -2810,7 +2810,7 @@ fn emitCwLeaf(
                 const p0 = mesh.p[v0];
                 const p1 = mesh.p[v1];
                 const p2 = mesh.p[v2];
-                if (Vec3.cross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
+                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
 
                 const blk = &bvh.alpha_verts[cur_blk];
                 blk.p0[0][lane] = p0.x;
@@ -3534,7 +3534,13 @@ inline fn testTri8Edges(
     const e1 = v8DiffOfProd(p2tx, p0ty, p2ty, p0tx);
     const e2 = v8DiffOfProd(p0tx, p1ty, p0ty, p1tx);
 
-    out_e0.* = e0;
+    // Flag lanes for the scalar edge fallback before the sign test. There
+    // we can recover collapsed projections and scale each axis separately.
+    const mx = v8Max(v8Abs(p0tx), v8Max(v8Abs(p1tx), v8Abs(p2tx)));
+    const my = v8Max(v8Abs(p0ty), v8Max(v8Abs(p1ty), v8Abs(p2ty)));
+    const scaled = (v8Min(mx, my) < v8Splat(1 / vm.geometry_limit)) |
+        (v8Max(mx, my) > v8Splat(vm.geometry_limit));
+    out_e0.* = @select(Float, scaled, v8Splat(0), e0);
     out_e1.* = e1;
     out_e2.* = e2;
 
@@ -3542,7 +3548,7 @@ inline fn testTri8Edges(
     const min_e = v8Min(e0, v8Min(e1, e2));
     const max_e = v8Max(e0, v8Max(e1, e2));
     const valid_mask: u32 = (@as(u32, 1) << @intCast(count)) - 1;
-    return v8Movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
+    return v8Movemask(scaled | (min_e >= vzero) | (max_e <= vzero)) & valid_mask;
 }
 
 inline fn tri8LaneCheckDt(
@@ -3577,7 +3583,7 @@ inline fn tri8LaneCheckDt(
     const delta_e = 2.0 * (vm.gamma(2) * max_xt * max_yt + delta_y * max_xt + delta_x * max_yt);
     const max_e = types.fmax(m.cfFabs(e0_l), types.fmax(m.cfFabs(e1_l), m.cfFabs(e2_l)));
     const delta_t = 3.0 * (vm.gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e) * m.cfFabs(inv_det);
-    return t > delta_t;
+    return t > delta_t or (t > 0 and @min(p0z, p1z, p2z) > delta_z);
 }
 
 fn tri8ClosestFallback(
@@ -3648,7 +3654,7 @@ fn tri8ClosestTail(
     const p0tz = (@as(Float8, blk.p0[rp.kz]) - voz) * vsz;
     const p1tz = (@as(Float8, blk.p1[rp.kz]) - voz) * vsz;
     const p2tz = (@as(Float8, blk.p2[rp.kz]) - voz) * vsz;
-    const t_scaled = v8Fma(e2, p2tz, v8Fma(e1, p1tz, e0 * p0tz));
+    const t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     const tmax_det = v8Splat(cur_tmax.*) * det;
     const det_pos = det > vzero;
@@ -3711,7 +3717,7 @@ inline fn tri8AnyDtMask(
     const p0tz = p0z_raw * vsz;
     const p1tz = p1z_raw * vsz;
     const p2tz = p2z_raw * vsz;
-    const t_scaled = v8Fma(e2, p2tz, v8Fma(e1, p1tz, e0 * p0tz));
+    const t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     const tmax_det = v8Splat(t_max) * det;
     const det_pos = det > vzero;
@@ -3749,7 +3755,8 @@ inline fn tri8AnyDtMask(
     const delta_t = v8Splat(3.0) * ((vg3 * max_e * max_zt + delta_e * max_zt) + delta_z * max_e) * v8Abs(inv_det);
     if (out_inv_det) |oid| oid.* = inv_det;
     if (out_t) |ot| ot.* = t;
-    return cand_mask & v8Movemask(t > delta_t);
+    const min_z = v8Min(p0tz, v8Min(p1tz, p2tz));
+    return cand_mask & v8Movemask((t > delta_t) | ((t > vzero) & (min_z > delta_z)));
 }
 
 fn tri8AnyTail(
@@ -3840,7 +3847,7 @@ fn alphaTri8ClosestTail(
     const p0tz = (@as(Float8, blk.p0[rp.kz]) - voz) * vsz;
     const p1tz = (@as(Float8, blk.p1[rp.kz]) - voz) * vsz;
     const p2tz = (@as(Float8, blk.p2[rp.kz]) - voz) * vsz;
-    const t_scaled = v8Fma(e2, p2tz, v8Fma(e1, p1tz, e0 * p0tz));
+    const t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     const tmax_det = v8Splat(cur_tmax.*) * det;
     const det_pos = det > vzero;
@@ -6048,6 +6055,37 @@ test "SAH/Middle/Equal/HLBVH CWBVH8 + SIMD8 Tri8 vs brute-force reference and Kd
         }
     }
     try t.expect(total_hits > 250);
+}
+
+test "projected triangles retain extreme areas, hit distance and shadow visibility" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const power: i32 = if (types.float_as_double) 280 else 40;
+    for ([_]i32{ -power, power }) |e| {
+        const s = m.cfLdexp(1, e);
+        var vertices = [_]Vec3{ Vec3.init(-s, -s, 2), Vec3.init(s, -s, 2), Vec3.init(0, s, 2) };
+        var indices = [_]i32{ 0, 1, 2 };
+        var mesh = TriangleMesh{ .p = &vertices, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+        const area = m.cfLdexp(2, 2 * e);
+        try t.expectEqual(area, shapes.triangleArea(&mesh, 0));
+        const sample = shapes.triangleSample(&mesh, 0, Vec2.init(0.25, 0.5));
+        try t.expect(sample.valid and sample.pdf == 1 / area and sample.n.z == 1);
+        var builder = BVHBuilder.init();
+        _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+        var bvh = try builder.buildConsume(alloc);
+        defer bvh.deinit(alloc);
+        // The oblique ray loses all x residuals during the initial shear.
+        for ([_]Float{ 0, 1 }) |offset| {
+            const ray = Ray.init(Vec3.init(-offset, 0, 0), Vec3.init(0.5 * offset, 0, 1), 0, -1);
+            const hit = shapes.triangleIntersect(&mesh, 0, ray, 2) orelse return error.TestUnexpectedResult;
+            try t.expect(hit.t_hit == 2 and hit.intr.n.z == 1);
+            try t.expect(!shapes.triangleIntersectP(&mesh, 0, ray, 1));
+            const fast = bvh.intersect(ray, 3, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expect(fast.t_hit == 2 and fast.si.n.z == 1 and fast.si.material_id == 7);
+            try t.expect(bvh.intersectP(ray, 3, null, null, 0));
+            try t.expect(!bvh.intersectP(ray, 1, null, null, 0));
+        }
+    }
 }
 
 test "Vertex Drop consistency after dropping TriangleMesh positions" {

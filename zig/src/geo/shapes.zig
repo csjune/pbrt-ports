@@ -1002,7 +1002,7 @@ pub fn triangleNormalBounds(mesh: *const TriangleMesh, tri_idx: i32) DirectionCo
     const p0 = mesh.p[v0];
     const p1 = mesh.p[v1];
     const p2 = mesh.p[v2];
-    var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+    var n = Vec3.directionCross(p1.sub(p0), p2.sub(p0)).norm();
     if (mesh.n) |normals| {
         const ns = normals[v0].add(normals[v1]).add(normals[v2]);
         if (ns.lenSq() > 0.0) n = n.faceForward(ns);
@@ -1012,12 +1012,19 @@ pub fn triangleNormalBounds(mesh: *const TriangleMesh, tri_idx: i32) DirectionCo
     return DirectionCone.fromDir(n);
 }
 
+pub fn triangleAreaFromVertices(p0: Vec3, p1: Vec3, p2: Vec3) Float {
+    var exponent: i32 = undefined;
+    const normal = Vec3.scaledCross(p1.sub(p0), p2.sub(p0), &exponent);
+    const area = 0.5 * normal.len();
+    return if (exponent == 0) area else m.cfLdexp(area, exponent);
+}
+
 pub fn triangleArea(mesh: *const TriangleMesh, tri_idx: i32) Float {
     const base: usize = @intCast(tri_idx * 3);
     const p0 = mesh.p[@intCast(mesh.indices[base + 0])];
     const p1 = mesh.p[@intCast(mesh.indices[base + 1])];
     const p2 = mesh.p[@intCast(mesh.indices[base + 2])];
-    return 0.5 * Vec3.cross(p1.sub(p0), p2.sub(p0)).len();
+    return triangleAreaFromVertices(p0, p1, p2);
 }
 
 pub fn triangleSolidAngle(mesh: *const TriangleMesh, tri_idx: i32, p: Vec3) Float {
@@ -1032,8 +1039,41 @@ pub fn triangleSolidAngle(mesh: *const TriangleMesh, tri_idx: i32, p: Vec3) Floa
     );
 }
 
+// Recover the local coordinates lost when translation rounds all three
+// vertices to the same position before the ray shear cancels that offset.
+fn triangleProjectResidual(p: Vec3, o: Vec3, k: i32, kz: i32, dx: Float, dz: Float) Float {
+    const a = p.comp(k);
+    const b = -o.comp(k);
+    const x = a + b;
+    const xd = x - a;
+    const xe = (a - (x - xd)) + (b - xd);
+    const c = p.comp(kz);
+    const d = -o.comp(kz);
+    const z = c + d;
+    const zd = z - c;
+    const ze = (c - (z - zd)) + (d - zd);
+    return (vm.diffOfProducts(x, dz, z, dx) + vm.diffOfProducts(xe, dz, ze, dx)) / dz;
+}
+
+inline fn triangleProjectAxis(ray: Ray, p0: Vec3, p1: Vec3, p2: Vec3, k: i32, kz: i32, values: Vec3) Vec3 {
+    var v = values;
+    var extent = v.abs().maxComp();
+    if (extent == 0 and ray.d.comp(k) != 0 and m.cfIsfinite(ray.d.comp(kz))) {
+        const z = std.math.frexp(ray.d.comp(kz));
+        const dx = m.cfLdexp(ray.d.comp(k), -z.exponent);
+        v = Vec3.init(
+            triangleProjectResidual(p0, ray.o, k, kz, dx, z.significand),
+            triangleProjectResidual(p1, ray.o, k, kz, dx, z.significand),
+            triangleProjectResidual(p2, ray.o, k, kz, dx, z.significand),
+        );
+        extent = v.abs().maxComp();
+    }
+    const scale = vm.geometryScale(extent);
+    return if (scale == 1) v else Vec3.init(v.x / scale, v.y / scale, v.z / scale);
+}
+
 pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3) ?TriHit {
-    if (Vec3.cross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) return null;
+    if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) return null;
     if (!(t_max > 0.0)) return null;
 
     const p0t = p0.sub(ray.o);
@@ -1056,12 +1096,22 @@ pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3
     const p0z0 = p0t.comp(kz);
     const p1z0 = p1t.comp(kz);
     const p2z0 = p2t.comp(kz);
-    const p0x = p0t.comp(kx) + sx * p0z0;
-    const p0y = p0t.comp(ky) + sy * p0z0;
-    const p1x = p1t.comp(kx) + sx * p1z0;
-    const p1y = p1t.comp(ky) + sy * p1z0;
-    const p2x = p2t.comp(kx) + sx * p2z0;
-    const p2y = p2t.comp(ky) + sy * p2z0;
+    const x = triangleProjectAxis(ray, p0, p1, p2, kx, kz, Vec3.init(
+        p0t.comp(kx) + sx * p0z0,
+        p1t.comp(kx) + sx * p1z0,
+        p2t.comp(kx) + sx * p2z0,
+    ));
+    const y = triangleProjectAxis(ray, p0, p1, p2, ky, kz, Vec3.init(
+        p0t.comp(ky) + sy * p0z0,
+        p1t.comp(ky) + sy * p1z0,
+        p2t.comp(ky) + sy * p2z0,
+    ));
+    const p0x = x.x;
+    const p1x = x.y;
+    const p2x = x.z;
+    const p0y = y.x;
+    const p1y = y.y;
+    const p2y = y.z;
 
     var e0 = vm.diffOfProducts(p1x, p2y, p1y, p2x);
     var e1 = vm.diffOfProducts(p2x, p0y, p2y, p0x);
@@ -1085,7 +1135,7 @@ pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3
     const p0z = sz * p0z0;
     const p1z = sz * p1z0;
     const p2z = sz * p2z0;
-    const t_scaled = m.cfFma(e2, p2z, m.cfFma(e1, p1z, e0 * p0z));
+    const t_scaled = e0 * p0z + e1 * p1z + e2 * p2z;
     if (det < 0.0) {
         if (t_scaled >= 0.0 or t_scaled < t_max * det) return null;
     } else {
@@ -1108,7 +1158,8 @@ pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3
     const delta_e = 2.0 * (vm.gamma(2) * max_xt * max_yt + delta_y * max_xt + delta_x * max_yt);
     const max_e = types.fmax(m.cfFabs(e0), types.fmax(m.cfFabs(e1), m.cfFabs(e2)));
     const delta_t = 3.0 * (vm.gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e) * m.cfFabs(inv_det);
-    if (!(t > delta_t)) return null;
+    // A positive lower bound on all three axial depths also suffices.
+    if (!(t > delta_t or (t > 0 and @min(p0z, p1z, p2z) > delta_z))) return null;
 
     return .{ .b0 = b0, .b1 = b1, .b2 = b2, .t = t };
 }
@@ -1166,8 +1217,8 @@ pub fn triangleInteractionFromVertices(
             vm.diffOfProducts(duv02.x, dp12.z, duv12.x, dp02.z) * inv_det,
         );
     }
-    if (degen_uv or Vec3.cross(dpdu, dpdv).lenSq() == 0.0) {
-        var ng = Vec3.cross(p2.sub(p0), p1.sub(p0));
+    if (degen_uv or Vec3.directionCross(dpdu, dpdv).lenSq() == 0.0) {
+        var ng = Vec3.directionCross(p2.sub(p0), p1.sub(p0));
         if (ng.lenSq() == 0.0) {
             const ax: f64 = @as(f64, @floatCast(p2.x)) - @as(f64, @floatCast(p0.x));
             const ay: f64 = @as(f64, @floatCast(p2.y)) - @as(f64, @floatCast(p0.y));
@@ -1205,7 +1256,7 @@ pub fn triangleInteractionFromVertices(
     siInitGeom(&out_si, p_hit, p_err, uv_hit, wo, dpdu, dpdv, Vec3.zero(), Vec3.zero(), time, flip_normal, face_index);
 
     // Exact v4 geometric normal override from Cross(dp02, dp12)
-    var gn = Vec3.cross(dp02, dp12).norm();
+    var gn = Vec3.directionCross(dp02, dp12).interactionNorm();
     if (flip_normal) gn = gn.neg();
     out_si.n = gn;
     out_si.shading.n = gn;
@@ -1348,13 +1399,13 @@ pub fn triangleSample(mesh: *const TriangleMesh, tri_idx: i32, u: Vec2) ShapeSam
     const p0 = mesh.p[v0];
     const p1 = mesh.p[v1];
     const p2 = mesh.p[v2];
-    const area = 0.5 * Vec3.cross(p1.sub(p0), p2.sub(p0)).len();
+    const area = triangleAreaFromVertices(p0, p1, p2);
     if (!(area > 0.0)) return ss;
 
     const b = samp.sampleUniformTriangle(u);
     triangleSamplePoint(p0, p1, p2, b, &ss.p, &ss.p_err);
 
-    var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+    var n = Vec3.directionCross(p1.sub(p0), p2.sub(p0)).norm();
     if (mesh.n) |normals| {
         const ns = normals[v0].scale(b.x).add(normals[v1].scale(b.y)).add(normals[v2].scale(b.z));
         if (ns.lenSq() > 0.0) n = n.faceForward(ns);
@@ -1427,7 +1478,7 @@ pub fn triangleSampleFromCtx(mesh: *const TriangleMesh, tri_idx: i32, ctx: *cons
 
     var ss = ShapeSample{};
     triangleSamplePoint(p0, p1, p2, b, &ss.p, &ss.p_err);
-    var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+    var n = Vec3.directionCross(p1.sub(p0), p2.sub(p0)).norm();
     if (mesh.n) |normals| {
         const ns = normals[v0].scale(b.x).add(normals[v1].scale(b.y)).add(normals[v2].scale(b.z));
         if (ns.lenSq() > 0.0) n = n.faceForward(ns);

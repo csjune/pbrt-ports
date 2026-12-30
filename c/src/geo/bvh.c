@@ -1593,7 +1593,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             const PbrtTriangleMesh *mesh = builder->trimeshes[g->shape_id];
             const i32 *v = &mesh->indices[3u * ref->prim_id];
             Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-            if (v3_len_sq(v3_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
+            if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
                 continue;
 
             PbrtTri8 *blk = &bvh->tri8_verts[cur_blk];
@@ -1650,7 +1650,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
             const PbrtTriangleMesh *mesh = builder->trimeshes[g->shape_id];
             const i32 *v = &mesh->indices[3u * ref->prim_id];
             Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-            if (v3_len_sq(v3_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
+            if (v3_len_sq(v3_direction_cross(v3_sub(p2, p0), v3_sub(p1, p0))) == PBRT_F(0.0))
                 continue;
 
             PbrtTri8 *blk = &bvh->alpha_verts[cur_blk];
@@ -2450,7 +2450,14 @@ PBRT_INLINE u32 test_tri8_edges(const PbrtTri8 *blk, i32 count, const RayTriPrec
     Float8 e1 = v8_diff_of_prod(p2tx, p0ty, p2ty, p0tx);
     Float8 e2 = v8_diff_of_prod(p0tx, p1ty, p0ty, p1tx);
 
-    *out_e0 = e0;
+    /* Mark affected lanes as edge cases before rejecting by sign. The
+     * existing scalar edge path recovers collapsed projections and scales
+     * each transverse axis independently, including alpha and shadow rays. */
+    Float8 mx = v8_max(v8_abs(p0tx), v8_max(v8_abs(p1tx), v8_abs(p2tx)));
+    Float8 my = v8_max(v8_abs(p0ty), v8_max(v8_abs(p1ty), v8_abs(p2ty)));
+    FloatMask8 scaled = (v8_min(mx, my) < v8_splat(1 / PBRT_GEOMETRY_LIMIT)) |
+                        (v8_max(mx, my) > v8_splat(PBRT_GEOMETRY_LIMIT));
+    *out_e0 = scaled ? v8_splat(0) : e0;
     *out_e1 = e1;
     *out_e2 = e2;
 
@@ -2458,7 +2465,7 @@ PBRT_INLINE u32 test_tri8_edges(const PbrtTri8 *blk, i32 count, const RayTriPrec
     Float8 min_e = v8_min(e0, v8_min(e1, e2));
     Float8 max_e = v8_max(e0, v8_max(e1, e2));
     u32 valid_mask = (1u << count) - 1u;
-    return v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
+    return v8_movemask(scaled | (min_e >= vzero) | (max_e <= vzero)) & valid_mask;
 }
 
 PBRT_INLINE bool tri8_lane_check_dt(const PbrtTri8 *blk, const RayTriPrecomp *rp, i32 lane,
@@ -2486,7 +2493,7 @@ PBRT_INLINE bool tri8_lane_check_dt(const PbrtTri8 *blk, const RayTriPrecomp *rp
     Float max_e   = cf_max(cf_fabs(e0_l), cf_max(cf_fabs(e1_l), cf_fabs(e2_l)));
     Float delta_t = PBRT_F(3.0) * (pbrt_gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e)
                 * cf_fabs(inv_det);
-    return t > delta_t;
+    return t > delta_t || (t > 0 && cf_min(p0z, cf_min(p1z, p2z)) > delta_z);
 }
 
 PBRT_NOINLINE PBRT_COLD static void tri8_closest_fallback(
@@ -2542,7 +2549,7 @@ PBRT_NOINLINE static void tri8_closest_tail(
     Float8 p0tz = (blk->p0[rp->kz] - voz) * vsz;
     Float8 p1tz = (blk->p1[rp->kz] - voz) * vsz;
     Float8 p2tz = (blk->p2[rp->kz] - voz) * vsz;
-    Float8 t_scaled = v8_fma(e2, p2tz, v8_fma(e1, p1tz, e0 * p0tz));
+    Float8 t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     Float8 tmax_det = v8_splat(*cur_tmax) * det;
     FloatMask8 det_pos = (det > vzero);
@@ -2587,7 +2594,7 @@ PBRT_INLINE u32 tri8_any_dt_mask(
     Float8 p0tz = p0z_raw * vsz;
     Float8 p1tz = p1z_raw * vsz;
     Float8 p2tz = p2z_raw * vsz;
-    Float8 t_scaled = v8_fma(e2, p2tz, v8_fma(e1, p1tz, e0 * p0tz));
+    Float8 t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     Float8 tmax_det = v8_splat(t_max) * det;
     FloatMask8 det_pos = (det > vzero);
@@ -2622,7 +2629,8 @@ PBRT_INLINE u32 tri8_any_dt_mask(
     Float8 delta_t = v8_splat(PBRT_F(3.0)) * ((vg3 * max_e * max_zt + delta_e * max_zt) + delta_z * max_e) * v8_abs(inv_det);
     if (out_inv_det) *out_inv_det = inv_det;
     if (out_t) *out_t = t;
-    return cand_mask & v8_movemask(t > delta_t);
+    Float8 min_z = v8_min(p0tz, v8_min(p1tz, p2tz));
+    return cand_mask & v8_movemask((t > delta_t) | ((t > vzero) & (min_z > delta_z)));
 }
 
 PBRT_NOINLINE static bool tri8_any_tail(
@@ -2688,7 +2696,7 @@ PBRT_NOINLINE static void alpha_tri8_closest_tail(
     Float8 p0tz = (blk->p0[rp->kz] - voz) * vsz;
     Float8 p1tz = (blk->p1[rp->kz] - voz) * vsz;
     Float8 p2tz = (blk->p2[rp->kz] - voz) * vsz;
-    Float8 t_scaled = v8_fma(e2, p2tz, v8_fma(e1, p1tz, e0 * p0tz));
+    Float8 t_scaled = e0 * p0tz + e1 * p1tz + e2 * p2tz;
 
     Float8 tmax_det = v8_splat(*cur_tmax) * det;
     FloatMask8 det_pos = (det > vzero);

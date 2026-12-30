@@ -675,7 +675,7 @@ pub const LightShape = struct {
         return .{
             .reverse_orientation = reverse_orientation,
             .face_index = face_index,
-            .area = 0.5 * Vec3.cross(p1.sub(p0), p2.sub(p0)).len(),
+            .area = shapes.triangleAreaFromVertices(p0, p1, p2),
             .data = .{ .triangle = tri },
         };
     }
@@ -951,63 +951,14 @@ pub const LightShape = struct {
         const p0 = t.p0;
         const p1 = t.p1;
         const p2 = t.p2;
-        if (Vec3.cross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) return out;
-
-        const p0t = p0.sub(ray.o);
-        const p1t = p1.sub(ray.o);
-        const p2t = p2.sub(ray.o);
-
-        const kz = ray.d.abs().maxDim();
-        var kx: i32 = if (kz + 1 == 3) 0 else (kz + 1);
-        var ky: i32 = if (kx + 1 == 3) 0 else (kx + 1);
-        const dz = ray.d.comp(kz);
-        if (dz == 0.0) return out;
-        if (dz < 0.0) {
-            const tmp = kx;
-            kx = ky;
-            ky = tmp;
-        }
-
-        const sx = -ray.d.comp(kx) / dz;
-        const sy = -ray.d.comp(ky) / dz;
-        const sz = 1.0 / dz;
-
-        const p0x = m.cfFma(sx, p0t.comp(kz), p0t.comp(kx));
-        const p0y = m.cfFma(sy, p0t.comp(kz), p0t.comp(ky));
-        const p1x = m.cfFma(sx, p1t.comp(kz), p1t.comp(kx));
-        const p1y = m.cfFma(sy, p1t.comp(kz), p1t.comp(ky));
-        const p2x = m.cfFma(sx, p2t.comp(kz), p2t.comp(kx));
-        const p2y = m.cfFma(sy, p2t.comp(kz), p2t.comp(ky));
-
-        var e0 = vm.diffOfProducts(p1x, p2y, p1y, p2x);
-        var e1 = vm.diffOfProducts(p2x, p0y, p2y, p0x);
-        var e2 = vm.diffOfProducts(p0x, p1y, p0y, p1x);
-        if (e0 == 0.0 or e1 == 0.0 or e2 == 0.0) {
-            e0 = @floatCast(@as(f64, @floatCast(p1x)) * @as(f64, @floatCast(p2y)) -
-                @as(f64, @floatCast(p1y)) * @as(f64, @floatCast(p2x)));
-            e1 = @floatCast(@as(f64, @floatCast(p2x)) * @as(f64, @floatCast(p0y)) -
-                @as(f64, @floatCast(p2y)) * @as(f64, @floatCast(p0x)));
-            e2 = @floatCast(@as(f64, @floatCast(p0x)) * @as(f64, @floatCast(p1y)) -
-                @as(f64, @floatCast(p0y)) * @as(f64, @floatCast(p1x)));
-        }
-        if ((e0 < 0.0 or e1 < 0.0 or e2 < 0.0) and (e0 > 0.0 or e1 > 0.0 or e2 > 0.0)) return out;
-        const det = e0 + e1 + e2;
-        if (det == 0.0) return out;
-
-        const p0z = sz * p0t.comp(kz);
-        const p1z = sz * p1t.comp(kz);
-        const p2z = sz * p2t.comp(kz);
-        const t_scaled = m.cfFma(e2, p2z, m.cfFma(e1, p1z, e0 * p0z));
-        if ((det < 0.0 and t_scaled >= 0.0) or (det > 0.0 and t_scaled <= 0.0)) return out;
-
-        const inv_det = 1.0 / det;
-        const b0 = e0 * inv_det;
-        const b1 = e1 * inv_det;
-        const b2 = e2 * inv_det;
-        const t_hit = t_scaled * inv_det;
+        const hit = shapes.intersectTriangleRaw(ray, types.inf, p0, p1, p2) orelse return out;
+        const b0 = hit.b0;
+        const b1 = hit.b1;
+        const b2 = hit.b2;
+        const t_hit = hit.t;
         if (!(t_hit > 0.0) or !m.cfIsfinite(t_hit)) return out;
 
-        var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+        var n = Vec3.directionCross(p1.sub(p0), p2.sub(p0)).norm();
         if (t.has_n) {
             const ns = t.n0.scale(b0).add(t.n1.scale(b1)).add(t.n2.scale(b2));
             n = n.faceForward(ns);
@@ -1444,7 +1395,7 @@ pub const LightShape = struct {
                 pdf_val *= tri_pdf;
 
                 shapes.triangleSamplePoint(p0, p1, p2, bary, &ss.p, &ss.p_err);
-                var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+                var n = Vec3.directionCross(p1.sub(p0), p2.sub(p0)).norm();
                 if (t.has_n) {
                     const ns = t.n0.scale(bary.x).add(t.n1.scale(bary.y)).add(t.n2.scale(bary.z));
                     n = n.faceForward(ns);

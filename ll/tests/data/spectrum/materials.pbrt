@@ -1,0 +1,14 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+Material "coateddiffuse" "spectrum albedo" "samples.spd"
+Material "coatedconductor" "spectrum albedo" [450 0.25 465.5 0.375 635 0.625 650 0.75]
+Material "hair" "spectrum sigma_a" "samples.spd"
+Material "hair" "spectrum reflectance" "samples.spd"
+Texture "weights" "spectrum" "bilerp"
+    "spectrum v00" "samples.spd" "spectrum v01" [360 0 830 0]
+    "spectrum v10" [360 0.5 830 0.5] "spectrum v11" "samples.spd"
+Material "diffuse" "texture reflectance" "weights"
+Material "subsurface" "spectrum sigma_a" "samples.spd" "spectrum sigma_s" [360 1 830 1]
+Material "subsurface" "spectrum reflectance" "samples.spd"
+    "spectrum mfp" [360 1 465.5 1 635 2 830 2]

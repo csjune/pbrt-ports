@@ -146,10 +146,10 @@ declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f)
 declare <4 x float> @pbrt_rgb_to_albedo_spec4(%struct.Vec3f, <4 x float>)
 declare ptr @pbrt_material_rgb_space(ptr, ptr, i32, i32) nounwind memory(argmem: read)
-declare <4 x float> @pbrt_albedo_in_space(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
+declare <4 x float> @pbrt_material_curve_or(ptr, i32, <4 x float>, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_unbounded_in_space(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
-declare %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr, i32, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f)
+declare <4 x float> @pbrt_texture_albedo(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32, <4 x float>) nounwind
 declare float @pbrt_spec_avg(<4 x float>)
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
@@ -1979,9 +1979,8 @@ rmfp_r_dy:
   %rm_f4p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 4
   %tex_r = load i32, ptr %f1p, align 4
   %rm_c0 = load %struct.Vec3f, ptr %rm_f4p, align 4
-  %refl_rgb = call %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %textures, i32 %tex_r, %struct.Vec3f %rm_c0, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %rd_rm_dy_space = call ptr @pbrt_material_rgb_space(ptr %mat, ptr %textures, i32 %tex_r, i32 0)
-  %rd_rm_dy = call <4 x float> @pbrt_albedo_in_space(ptr %rd_rm_dy_space, %struct.Vec3f %refl_rgb, <4 x float> %lams)
+  %rd_rm_dy = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %tex_r, ptr %rd_rm_dy_space, %struct.Vec3f %rm_c0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
   br label %rmfp_chk_b1
 rmfp_chk_b1:
   %rd_rm = phi <4 x float> [ %rd_rm_bk, %rmfp_r_bk ], [ %rd_rm_dy, %rmfp_r_dy ]
@@ -2000,7 +1999,8 @@ rmfp_m_dy:
 rmfp_eval:
   %mfp_v = phi <4 x float> [ %mfp_bk, %rmfp_m_bk ], [ %mfp_dy, %rmfp_m_dy ]
   %rd_cl = call <4 x float> @bss_clamp_nan4(<4 x float> %rd_rm, <4 x float> zeroinitializer, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
-  %mfp_scaled = fmul <4 x float> %scale_v, %mfp_v
+  %mfp_value = call <4 x float> @pbrt_material_curve_or(ptr %mat, i32 1, <4 x float> %lams, <4 x float> %mfp_v)
+  %mfp_scaled = fmul <4 x float> %scale_v, %mfp_value
   %mfp_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %mfp_scaled, <4 x float> zeroinitializer)
   call void @pbrt_subsurface_from_diffuse(ptr %tbl, <4 x float> %rd_cl, <4 x float> %mfp_cl, ptr %sa_tmp, ptr %ss_tmp)
   %sa_r = load <4 x float>, ptr %sa_tmp, align 16
@@ -2049,9 +2049,11 @@ sig_ss_dy:
   br label %sig_eval
 sig_eval:
   %ss_v = phi <4 x float> [ %ss_bk, %sig_ss_bk ], [ %ss_dy, %sig_ss_dy ]
-  %sa_scaled = fmul <4 x float> %scale_v, %sa_v
+  %sa_value = call <4 x float> @pbrt_material_curve_or(ptr %mat, i32 0, <4 x float> %lams, <4 x float> %sa_v)
+  %sa_scaled = fmul <4 x float> %scale_v, %sa_value
   %sa_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %sa_scaled, <4 x float> zeroinitializer)
-  %ss_scaled = fmul <4 x float> %scale_v, %ss_v
+  %ss_value = call <4 x float> @pbrt_material_curve_or(ptr %mat, i32 1, <4 x float> %lams, <4 x float> %ss_v)
+  %ss_scaled = fmul <4 x float> %scale_v, %ss_value
   %ss_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %ss_scaled, <4 x float> zeroinitializer)
   %st_s = fadd <4 x float> %sa_cl, %ss_cl
   %st_ok0 = fcmp ogt <4 x float> %st_s, zeroinitializer

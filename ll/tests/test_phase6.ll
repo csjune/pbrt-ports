@@ -2612,6 +2612,97 @@ done:
   ret void
 }
 
+@t_material_curves = private unnamed_addr constant [24 x i8] c"phase6/material_spectra\00", align 1
+@s_material_curves = private unnamed_addr constant [35 x i8] c"tests/data/spectrum/materials.pbrt\00", align 1
+
+define internal void @t_p6_material_spectra() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  %sigma = alloca <4 x float>, align 32
+  %rho = alloca <4 x float>, align 32
+  call void @p6_begin(ptr @t_material_curves)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_material_curves, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nm = load i32, ptr %nmp, align 4
+  %m_ok = icmp eq i32 %nm, 8
+  %parsed = and i1 %ok, %m_ok
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %sample, label %done
+sample:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mp, align 8
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %textures = load ptr, ptr %tp, align 8
+  %ntp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nt = load i32, ptr %ntp, align 4
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %x = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %wl = fadd <4 x float> zeroinitializer, <float 449.5, float 465.5, float 635.0, float 650.5>
+  br label %loop
+loop:
+  %i = phi i32 [ 1, %sample ], [ %next, %advance ]
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %i
+  call void @pbrt_material_bake(ptr %mat, ptr %textures, i32 %nt)
+  %subsurface = icmp sge i32 %i, 6
+  br i1 %subsurface, label %sss, label %surface
+surface:
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %i, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f { float 0.5, float 0.5 }, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, i32 0, ptr %prep)
+  %ready_ok = icmp ne i32 %ready, 0
+  call void @p6_check(i1 %ready_ok)
+  br i1 %ready_ok, label %check, label %advance
+check:
+  %v0p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %v1p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
+  %v2p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 10
+  %cd = icmp eq i32 %i, 1
+  %cc = icmp eq i32 %i, 2
+  %slot0 = select i1 %cd, ptr %v1p, ptr %v0p
+  %slot = select i1 %cc, ptr %v2p, ptr %slot0
+  %v = load <4 x float>, ptr %slot, align 16
+  %color = icmp eq i32 %i, 4
+  br i1 %color, label %hair, label %check_spectrum
+hair:
+  ; HairBxDF::SigmaAFromReflectance at the four wavelengths above.
+  %hair_match = fcmp oeq <4 x float> %v, <float f0x7F800000, float f0x3CE34A32, float f0x3BD0C393, float f0x7F800000>
+  %hair_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %hair_match)
+  call void @p6_check(i1 %hair_ok)
+  br label %advance
+check_spectrum:
+  %bilerp = icmp eq i32 %i, 5
+  %expected = select i1 %bilerp, <4 x float> <float 0.125, float 0.3125, float 0.4375, float 0.125>, <4 x float> <float 0.0, float 0.375, float 0.625, float 0.0>
+  %cmp = fcmp oeq <4 x float> %v, %expected
+  %match = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
+  call void @p6_check(i1 %match)
+  br label %advance
+sss:
+  %table = call ptr @pbrt_bssrdf_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> %wl, ptr %sigma, ptr %rho, ptr null)
+  %table_ok = icmp ne ptr %table, null
+  call void @p6_check(i1 %table_ok)
+  %st = load <4 x float>, ptr %sigma, align 32
+  %direct = icmp eq i32 %i, 6
+  %sum = select i1 %direct, <4 x float> <float 1.0, float 1.375, float 1.625, float 1.0>, <4 x float> <float 1.0, float 1.0, float 0.5, float 0.5>
+  %stcmp = fcmp oeq <4 x float> %st, %sum
+  %stok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %stcmp)
+  call void @p6_check(i1 %stok)
+  %r = load <4 x float>, ptr %rho, align 32
+  %want_rho = select i1 %direct, <4 x float> <float 1.0, float f0x3F3A2E8C, float f0x3F1D89D9, float 1.0>, <4 x float> <float 0.0, float f0x3F6FE7BB, float f0x3F7C6E1C, float 0.0>
+  %rho_match = fcmp oeq <4 x float> %r, %want_rho
+  %rho_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %rho_match)
+  call void @p6_check(i1 %rho_ok)
+  br label %advance
+advance:
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %nm
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_rough_glass() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3779,6 +3870,7 @@ entry:
   call void @t_p6_patterns()
   call void @t_p6_named_padding()
   call void @t_p6_custom_spectra()
+  call void @t_p6_material_spectra()
   call void @t_p6_rough_glass()
   call void @t_p6_transmission()
   call void @t_p6_cam_lights()

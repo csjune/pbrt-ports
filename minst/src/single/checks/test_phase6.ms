@@ -829,6 +829,70 @@ fn t_p6_custom_spectra() {
     p6_end()
 }
 
+fn t_p6_material_spectra() {
+    p6_begin(mem.literal("phase6/material_spectra"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    let sigma = mem.stack(16, 32)
+    let rho = mem.stack(16, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/spectrum/materials.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let parsed = status != 0 && nm == 8
+    p6_check(parsed)
+    if parsed {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let nt = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+        let wl = rec.F32x4 { x: 449.5, y: 465.5, z: 635.0, w: 650.5 }
+        var i: i32 = 1
+        while i < nm {
+            let mat = mats + i as usize * layout.PBRT_MATERIAL_SIZE
+            bxdf.material_bake(mat, texs, nt)
+            if i < 6 {
+                let ready = bxdf.bsdf_prepare(mats, i, texs, rec.zero_vec3f(), 0, z, x, uv, rec.zero_texture_diffs(), z, wl, 0, prep)
+                p6_check(ready != 0)
+                if ready != 0 {
+                    var slot = layout.PBRT_PREPARED_BSDF_SPEC0
+                    if i == 1 {
+                        slot = layout.PBRT_PREPARED_BSDF_SPEC1
+                    } else if i == 2 {
+                        slot = layout.PBRT_PREPARED_BSDF_SPEC2
+                    }
+                    let v = codec.read_f32x4(prep + slot)
+                    if i == 4 {
+                        // Zero reflectance outside the support gives infinite absorption.
+                        let inf = mem.f32_from_bits(0x7f800000)
+                        p6_check(v.x == inf && v.y == 0.027745340019464493 as f32 && v.z == 0.006370970513671637 as f32 && v.w == inf)
+                    } else if i == 5 {
+                        p6_check(v.x == 0.125 && v.y == 0.3125 && v.z == 0.4375 && v.w == 0.125)
+                    } else {
+                        p6_check(v.x == 0.0 && v.y == 0.375 && v.z == 0.625 && v.w == 0.0)
+                    }
+                }
+            } else {
+                let table = bssrdf.bss_eval_tabulated_params(mat, texs, rec.zero_vec3f(), 0, rec.zero_vec2f(), rec.zero_texture_diffs(), z, wl, sigma, rho, 0)
+                p6_check(table != 0)
+                let st = codec.read_f32x4(sigma)
+                let r = codec.read_f32x4(rho)
+                if i == 6 {
+                    p6_check(st.x == 1.0 && st.y == 1.375 && st.z == 1.625 && st.w == 1.0)
+                    p6_check(r.x == 1.0 && r.y == 0.7272727489471436 as f32 && r.z == 0.6153846383094788 as f32 && r.w == 1.0)
+                } else {
+                    p6_check(st.x == 1.0 && st.y == 1.0 && st.z == 0.5 && st.w == 0.5)
+                    p6_check(r.x == 0.0 && r.y == 0.9371296763420105 as f32 && r.z == 0.9860551357269287 as f32 && r.w == 0.0)
+                }
+            }
+            i = i + 1
+        }
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_rough_glass() {
     p6_begin(mem.literal("phase6/rough_glass"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -2206,6 +2270,7 @@ pub fn test_phase6_all() {
     t_p6_patterns()
     t_p6_named_padding()
     t_p6_custom_spectra()
+    t_p6_material_spectra()
     t_p6_rough_glass()
     t_p6_transmission()
     t_p6_cam_lights()

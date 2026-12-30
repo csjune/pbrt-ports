@@ -2295,6 +2295,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                         let cd_r: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("reflectance"), grey)
                         let cd_r_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
                         mem.store_usize(rgb0_slot, cd_r_cs)
+                        attach_material_curve(mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
                         let cd_a: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("albedo"), blk)
                         let cd_a_cs: usize = literal_rgb_space(pl, mem.literal("albedo"), rgb_cs)
                         mem.store_usize(rgb2_slot, cd_a_cs)
@@ -2378,6 +2379,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                 cce = cce_e
                                 cck = cck_e
                             }
+                            attach_material_curve(mat, lexer.pl_find(pl, mem.literal("albedo")), 3)
                             let cca: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("albedo"), blk)
                             let cca_cs: usize = literal_rgb_space(pl, mem.literal("albedo"), rgb_cs)
                             mem.store_usize(rgb2_slot, cca_cs)
@@ -2422,6 +2424,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                             mem.store_f64(f9, eh)
                                             let h_p_sa: usize = lexer.pl_find(pl, mem.literal("sigma_a"))
                                             if h_p_sa != 0 {
+                                                attach_material_curve(mat, h_p_sa, 1)
                                                 let h_sa: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), blk)
                                                 let h_sa_cs: usize = literal_rgb_space(pl, mem.literal("sigma_a"), rgb_cs)
                                                 mem.store_usize(rgb1_slot, h_sa_cs)
@@ -2435,6 +2438,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                 let h_has_ref: bool = h_p_ref != 0
                                                 if h_has_ref || (h_p_col != 0) {
                                                     let h_col_k: usize = if h_has_ref { mem.literal("reflectance") } else { mem.literal("color") }
+                                                    attach_material_curve(mat, lexer.pl_find(pl, h_col_k), 1)
                                                     let h_col: rec.Vec3f = lexer.pl_get_vec3(pl, h_col_k, grey)
                                                     let h_col_cs: usize = literal_rgb_space(pl, h_col_k, rgb_cs)
                                                     mem.store_usize(rgb1_slot, h_col_cs)
@@ -2525,9 +2529,11 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                             let p_ss: usize = lexer.pl_find(pl, mem.literal("sigma_s"))
                                                             let has_sa: bool = p_sa != 0
                                                             if has_sa || (p_ss != 0) {
+                                                                attach_material_curve(mat, p_sa, 0)
                                                                 let sa_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), sss_def_sa)
                                                                 let sa_pl0_cs: usize = literal_rgb_space(pl, mem.literal("sigma_a"), rgb_cs)
                                                                 mem.store_usize(rgb0_slot, sa_pl0_cs)
+                                                                attach_material_curve(mat, p_ss, 1)
                                                                 let ss_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), sss_def_ss)
                                                                 let ss_pl0_cs: usize = literal_rgb_space(pl, mem.literal("sigma_s"), rgb_cs)
                                                                 mem.store_usize(rgb1_slot, ss_pl0_cs)
@@ -2543,6 +2549,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                                     let rf_pl_cs: usize = literal_rgb_space(pl, mem.literal("reflectance"), rgb_cs)
                                                                     mem.store_usize(rgb0_slot, rf_pl_cs)
                                                                     let sss_one: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
+                                                                    attach_material_curve(mat, lexer.pl_find(pl, mem.literal("mfp")), 1)
                                                                     let mfp_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("mfp"), sss_one)
                                                                     let mfp_pl0_cs: usize = literal_rgb_space(pl, mem.literal("mfp"), rgb_cs)
                                                                     mem.store_usize(rgb1_slot, mfp_pl0_cs)
@@ -5878,6 +5885,11 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                     var fom: f64 = 0.0
                     match pk {
                         2 => {
+                            // Bilerp stores one optional spectrum texture per corner.
+                            mem.store_i32(pd0, spectrum_texture(sc, pl, mem.literal("v00"), -1))
+                            mem.store_i32(pd1, spectrum_texture(sc, pl, mem.literal("v01"), -1))
+                            mem.store_i32(pd2, spectrum_texture(sc, pl, mem.literal("v10"), -1))
+                            mem.store_i32(pd3, spectrum_texture(sc, pl, mem.literal("v11"), -1))
                             let bv00: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v00"), zero_t)
                             let bv01: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v01"), one_t)
                             let bv10: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v10"), zero_t)

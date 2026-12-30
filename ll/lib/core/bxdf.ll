@@ -3013,7 +3013,8 @@ sa_dir:
   %f5p_d = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
   %f5_d = load %struct.Vec3f, ptr %f5p_d, align 4
   %sa_d_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr null, i32 -1, i32 1)
-  %sa_d = call <4 x float> @pbrt_unbounded_in_space(ptr %sa_d_space, %struct.Vec3f %f5_d, <4 x float> %lams)
+  %sa_d_rgb = call <4 x float> @pbrt_unbounded_in_space(ptr %sa_d_space, %struct.Vec3f %f5_d, <4 x float> %lams)
+  %sa_d = call <4 x float> @hair_source(ptr %mp, <4 x float> %lams, <4 x float> %sa_d_rgb)
   store <4 x float> %sa_d, ptr %out_sa, align 16
   ret void
 chk_col:
@@ -3023,7 +3024,8 @@ sa_col:
   %f5p_c = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
   %f5_c = load %struct.Vec3f, ptr %f5p_c, align 4
   %c_spec_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr null, i32 -1, i32 1)
-  %c_spec = call <4 x float> @pbrt_albedo_in_space(ptr %c_spec_space, %struct.Vec3f %f5_c, <4 x float> %lams)
+  %c_spec_rgb = call <4 x float> @pbrt_albedo_in_space(ptr %c_spec_space, %struct.Vec3f %f5_c, <4 x float> %lams)
+  %c_spec = call <4 x float> @hair_source(ptr %mp, <4 x float> %lams, <4 x float> %c_spec_rgb)
   %sa_c = call <4 x float> @hair_sigma_a_from_reflectance(<4 x float> %c_spec, float %bn)
   store <4 x float> %sa_c, ptr %out_sa, align 16
   ret void
@@ -3257,7 +3259,8 @@ load_baked:
 baked_calc_sa:
   %b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
   %sa_poly = load <4 x float>, ptr %b0p, align 4
-  %sa_raw = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
+  %sa_raw_rgb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
+  %sa_raw = call <4 x float> @hair_source(ptr %mp, <4 x float> %lams, <4 x float> %sa_raw_rgb)
   %bden = extractelement <4 x float> %he, i32 3
   %hrf3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %is_refl_b = load i32, ptr %hrf3p, align 4
@@ -3459,7 +3462,8 @@ load_baked:
 baked_calc_sa:
   %b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
   %sa_poly = load <4 x float>, ptr %b0p, align 4
-  %sa_raw = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
+  %sa_raw_rgb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
+  %sa_raw = call <4 x float> @hair_source(ptr %mp, <4 x float> %lams, <4 x float> %sa_raw_rgb)
   %bden = extractelement <4 x float> %he, i32 3
   %hrf3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %is_refl_b = load i32, ptr %hrf3p, align 4
@@ -4119,6 +4123,28 @@ done:
   ret ptr %cur
 }
 
+; Channels 0 and 1 correspond to the two material inputs. Their meaning
+; follows the material type. An absent table preserves the existing RGB path.
+define dso_local <4 x float> @pbrt_material_curve_or(ptr captures(none) %mp, i32 %channel, <4 x float> %lams, <4 x float> %fallback) nounwind memory(read) {
+entry:
+  %curve = call ptr @material_curve(ptr %mp, i32 %channel)
+  %have = icmp ne ptr %curve, null
+  br i1 %have, label %sample, label %rgb
+sample:
+  %value = call <4 x float> @pbrt_curve_sample(ptr %curve, <4 x float> %lams)
+  ret <4 x float> %value
+rgb:
+  ret <4 x float> %fallback
+}
+
+; Absorption and the color passed to SigmaAFromReflectance are nonnegative.
+define internal <4 x float> @hair_source(ptr captures(none) %mp, <4 x float> %lams, <4 x float> %fallback) nounwind memory(read) {
+entry:
+  %raw = call <4 x float> @pbrt_material_curve_or(ptr %mp, i32 1, <4 x float> %lams, <4 x float> %fallback)
+  %result = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %raw, <4 x float> zeroinitializer)
+  ret <4 x float> %result
+}
+
 define internal float @mat_eval_spectral_eta(ptr captures(none) %mp, float %lam0) nounwind memory(read) noinline cold {
 entry:
   %curve = call ptr @material_curve(ptr %mp, i32 2)
@@ -4415,6 +4441,15 @@ sample:
 
 define internal <4 x float> @mat_eval_albedo_r2(ptr captures(none) %mp, i32 %bflags, <4 x float> %lams) nounwind memory(read) alwaysinline {
 entry:
+  %curve = call ptr @material_curve(ptr %mp, i32 3)
+  %tabulated = icmp ne ptr %curve, null
+  br i1 %tabulated, label %sample, label %rgb
+sample:
+  %value = call <4 x float> @pbrt_curve_sample(ptr %curve, <4 x float> %lams)
+  %positive = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %value, <4 x float> zeroinitializer)
+  %bounded = call <4 x float> @llvm.minnum.v4f32(<4 x float> %positive, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
+  ret <4 x float> %bounded
+rgb:
   %hb = and i32 %bflags, 4
   %is_b = icmp ne i32 %hb, 0
   br i1 %is_b, label %bk, label %dyn
@@ -5893,7 +5928,8 @@ p_hair_sa:
   %hb0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
   %hbep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
   %h_poly = load <4 x float>, ptr %hb0p, align 4
-  %h_sa_raw = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %h_poly, <4 x float> %lams)
+  %h_sa_raw_rgb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %h_poly, <4 x float> %lams)
+  %h_sa_raw = call <4 x float> @hair_source(ptr %mp, <4 x float> %lams, <4 x float> %h_sa_raw_rgb)
   %hf3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %h_is_refl_b = load i32, ptr %hf3p, align 4
   %h_is_refl = icmp ne i32 %h_is_refl_b, 0

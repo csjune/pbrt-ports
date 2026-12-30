@@ -4029,6 +4029,8 @@ m_cd:
   %cd_r = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_reflectance, %struct.Vec3f %grey)
   %cd_r_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %rgb_cs)
   store ptr %cd_r_cs, ptr %rgb0_slot, align 8
+  %cd_a_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_albedo)
+  call i1 @attach_material_curve(ptr %mat, ptr %cd_a_curve, i32 3)
   %cd_a = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_albedo, %struct.Vec3f %blk)
   %cd_a_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_albedo, ptr %rgb_cs)
   store ptr %cd_a_cs, ptr %rgb2_slot, align 8
@@ -4120,6 +4122,8 @@ m_cc_ek:
 m_cc_st:
   %cce = phi %struct.Vec3f [ %cce_r, %m_cc_ref ], [ %cce_e, %m_cc_ek ]
   %cck = phi %struct.Vec3f [ %cck_r, %m_cc_ref ], [ %cck_e, %m_cc_ek ]
+  %cca_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_albedo)
+  call i1 @attach_material_curve(ptr %mat, ptr %cca_curve, i32 3)
   %cca = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_albedo, %struct.Vec3f %blk)
   %cca_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_albedo, ptr %rgb_cs)
   store ptr %cca_cs, ptr %rgb2_slot, align 8
@@ -4212,6 +4216,7 @@ m_hair:
   br i1 %h_has_sa, label %m_hair_sa, label %m_hair_chk_col
 
 m_hair_sa:
+  call i1 @attach_material_curve(ptr %mat, ptr %h_p_sa, i32 1)
   %h_sa = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %blk)
   %h_sa_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_a, ptr %rgb_cs)
   store ptr %h_sa_cs, ptr %rgb1_slot, align 8
@@ -4231,6 +4236,8 @@ m_hair_chk_col:
 
 m_hair_col:
   %h_col_k = select i1 %h_has_ref, ptr @k_reflectance, ptr @k_color
+  %h_col_curve = call ptr @pbrt_pl_find(ptr %pl, ptr %h_col_k)
+  call i1 @attach_material_curve(ptr %mat, ptr %h_col_curve, i32 1)
   %h_col = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr %h_col_k, %struct.Vec3f %grey)
   %h_col_cs = call ptr @literal_rgb_space(ptr %pl, ptr %h_col_k, ptr %rgb_cs)
   store ptr %h_col_cs, ptr %rgb1_slot, align 8
@@ -4353,9 +4360,11 @@ sss_chk_sig:
   %has_sig = or i1 %has_sa, %has_ss
   br i1 %has_sig, label %sss_rd_sig, label %sss_chk_ref
 sss_rd_sig:
+  call i1 @attach_material_curve(ptr %mat, ptr %p_sa, i32 0)
   %sa_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %sss_def_sa)
   %sa_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_a, ptr %rgb_cs)
   store ptr %sa_pl0_cs, ptr %rgb0_slot, align 8
+  call i1 @attach_material_curve(ptr %mat, ptr %p_ss, i32 1)
   %ss_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %sss_def_ss)
   %ss_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_sigma_s, ptr %rgb_cs)
   store ptr %ss_pl0_cs, ptr %rgb1_slot, align 8
@@ -4372,6 +4381,8 @@ sss_rd_ref:
   %rf_pl_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_reflectance, ptr %rgb_cs)
   store ptr %rf_pl_cs, ptr %rgb0_slot, align 8
   %sss_one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %mfp_pl0_curve = call ptr @pbrt_pl_find(ptr %pl, ptr @k_mfp)
+  call i1 @attach_material_curve(ptr %mat, ptr %mfp_pl0_curve, i32 1)
   %mfp_pl0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_mfp, %struct.Vec3f %sss_one)
   %mfp_pl0_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_mfp, ptr %rgb_cs)
   store ptr %mfp_pl0_cs, ptr %rgb1_slot, align 8
@@ -8625,6 +8636,15 @@ proc_fields:
   ]
 
 pt_bilerp:
+  ; Bilerp uses the four integer slots for spectra in v00, v01, v10, v11 order.
+  %curve00 = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_v00, i32 -1)
+  store i32 %curve00, ptr %pd0, align 4
+  %curve01 = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_v01, i32 -1)
+  store i32 %curve01, ptr %pd1, align 4
+  %curve10 = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_v10, i32 -1)
+  store i32 %curve10, ptr %pd2, align 4
+  %curve11 = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_v11, i32 -1)
+  store i32 %curve11, ptr %pd3, align 4
   %bv00 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_v00, %struct.Vec3f %zero_t)
   %bv01 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_v01, %struct.Vec3f %one_t)
   %bv10 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_v10, %struct.Vec3f %zero_t)

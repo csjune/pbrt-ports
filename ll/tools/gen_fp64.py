@@ -1783,6 +1783,21 @@ def patch_test_phase6_ll(text: str) -> str:
     ):
         s = must_replace(s, promoted, expected, "test_phase6.ll named spectrum padding")
 
+    # Native v4 hair absorption and BSSRDF rho for spectrum/materials.pbrt.
+    start = s.index("define internal void @t_p6_material_spectra()")
+    end = s.index("\n}", start)
+    probes = s[start:end]
+    for promoted, expected in (
+        ("f0x3F9C694640000000", "f0x3F9C694644F8D356"),
+        ("f0x3F7A187260000000", "f0x3F7A1872A026912D"),
+        ("f0x3FE745D180000000", "f0x3FE745D1745D1746"),
+        ("f0x3FE3B13B20000000", "f0x3FE3B13B13B13B14"),
+        ("f0x3FEDFCF760000000", "f0x3FEDFCF463A7D161"),
+        ("f0x3FEF8DC380000000", "f0x3FEF8DC2DC053683"),
+    ):
+        probes = must_replace(probes, promoted, expected, "test_phase6.ll material spectra")
+    s = s[:start] + probes + s[end:]
+
     # Independent FP64 values for the transformed texture probes.
     patterns = iter((
         "f0x3FDB9C84EF4784D2",  # direction-float

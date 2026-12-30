@@ -291,9 +291,12 @@ already converted to sRGB, and decoded linear sRGB image data do not. A named
 texture overrides the material literal's space when evaluating that input.
 
 Material field 26 points to a nullable list of scene-owned spectral curves.
-Each node stores a next pointer, an i32 channel (0 for conductor eta, 1 for k,
-2 for interface eta), an i32 float count and the interleaved wavelength/value
-pairs at byte 16. A negative count encodes a built-in ID as -1-id and needs
+Each node stores a next pointer, an i32 channel, an i32 float count and
+the interleaved wavelength/value pairs at byte 16. Channels 0 and 1 hold
+conductor eta and k, or subsurface absorption and scattering. Channel 1
+also holds hair absorption or reflectance, or subsurface mean free path,
+depending on material mode. Channels 2 and 3 hold interface eta and
+coating albedo. A negative count encodes a built-in ID as -1-id and needs
 no trailing pairs. Bit 8 of field 12 signals a spectrally varying dielectric
 eta. The full built-in ID or the original user table lives in channel 2.
 User tables return zero immediately outside their original endpoints.
@@ -332,6 +335,9 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
   For baked hair, field 16 lane 3 stores the `SigmaAFromReflectance` denominator (not its reciprocal). Re-bake materials when changing renderer versions.
   - Conductors (1) and coated conductors (5) store named eta/k curves in `f2`/`f3` as `-2-id`. A value of `-1` selects the corresponding curve from field 26 when present, with RGB as a fallback. A missing channel defaults independently to copper unless reflectance was supplied. Named and user curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.
 - **Texture** (`PbrtTexture.kind`): `0=Constant`, `1=ImageMap`, `2=Bilerp`, `3=Checkerboard`, `4=Scale`, `5=Mix`, `6=Fbm`, `7=Wrinkled`, `8=Windy`, `9=Marble`, `10=Dots`, `11=DirectionMix` (`extra_ptr -> %struct.PbrtProcTexData`, 144B including the 64B texture-from-render matrix for 3D mappings), `12=Ptex` (`extra_ptr -> %struct.PbrtPtex`, 112B), `13=ConstantSpectrum` (`extra_ptr` owns one `PbrtSpectrumCurve` node).
+  For Bilerp, integer slots 0 through 3 of the procedure record contain
+  optional spectrum texture IDs in v00, v01, v10, v11 order. A value of
+  -1 selects the corresponding RGB literal.
 - **Medium** (`PbrtMedium.kind`): `0=Homogeneous`, `1=UniformGrid`, `2=RGBGrid`, `3=Cloud`, `4=NanoVDB` (`f14=density_grid_ptr, f15=temp_grid_ptr, f20=64x64x64 majorant`).
   Uniform grids own field 16 when it holds per-voxel normalized emission scales.
   Field 19 holds owned RGB emission voxels for RGBGrid and can point to

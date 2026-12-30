@@ -576,6 +576,12 @@ fn hair_sigma_a_from_reflectance(c: rec.F64x4, bn_in: f64) -> rec.F64x4 {
 }
 
 // Compute HairBxDF v[4], s, sin2k[3], cos2k[3], sigma_a(lams)
+// Both absorption and the color used by SigmaAFromReflectance are nonnegative.
+fn hair_source(mp: usize, lams: rec.F64x4, fallback: rec.F64x4) -> rec.F64x4 {
+    let raw = materials.material_curve_or(mp, 1, lams, fallback)
+    return ffi.maxnum_v4f64(raw, rec.zero_f64x4())
+}
+
 fn hair_setup(mp: usize, eum: f64, phe: f64, alpha_deg: f64, bm_in: f64, bn_in: f64, lams: rec.F64x4, v4: usize, out_s: usize, sin2k: usize, cos2k: usize, out_sa: usize) {
     let bm: f64 = float_bits.clampf(bm_in, 0.01, 1.0)
     let bn: f64 = float_bits.clampf(bn_in, 0.01, 1.0)
@@ -619,14 +625,14 @@ fn hair_setup(mp: usize, eum: f64, phe: f64, alpha_deg: f64, bm_in: f64, bn_in: 
         if hmode == 1 {
             let f5_d: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
             let sa_d_space: usize = materials.material_rgb_space(mp, 0, -1, 1)
-            let sa_d: rec.F64x4 = materials.unbounded_in_space(sa_d_space, f5_d, lams)
+            let sa_d: rec.F64x4 = hair_source(mp, lams, materials.unbounded_in_space(sa_d_space, f5_d, lams))
             codec.write_f64x4(out_sa, sa_d)
             return
         }
         if hmode == 2 {
             let f5_c: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
             let c_spec_space: usize = materials.material_rgb_space(mp, 0, -1, 1)
-            let c_spec: rec.F64x4 = materials.albedo_in_space(c_spec_space, f5_c, lams)
+            let c_spec: rec.F64x4 = hair_source(mp, lams, materials.albedo_in_space(c_spec_space, f5_c, lams))
             let sa_c: rec.F64x4 = hair_sigma_a_from_reflectance(c_spec, bn)
             codec.write_f64x4(out_sa, sa_c)
             return
@@ -742,7 +748,7 @@ fn hair_eval_core(mp: usize, bflags: i32, wo: rec.Vec3f, wi: rec.Vec3f, h: f64, 
             sa_bk = pre_sa
         } else {
             let sa_poly: rec.F64x4 = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-            let sa_raw: rec.F64x4 = spectrum.rgb_poly4_eval(sa_poly, lams)
+            let sa_raw: rec.F64x4 = hair_source(mp, lams, spectrum.rgb_poly4_eval(sa_poly, lams))
             let bden: f64 = he.w
             let is_refl_b: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
             if is_refl_b != 0 {
@@ -914,7 +920,7 @@ fn hair_sample(mp: usize, bflags: i32, wo: rec.Vec3f, uc_in: f64, u: rec.Vec2f, 
             sa_bk = pre_sa
         } else {
             let sa_poly: rec.F64x4 = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-            let sa_raw: rec.F64x4 = spectrum.rgb_poly4_eval(sa_poly, lams)
+            let sa_raw: rec.F64x4 = hair_source(mp, lams, spectrum.rgb_poly4_eval(sa_poly, lams))
             let bden: f64 = he.w
             let is_refl_b: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
             if is_refl_b != 0 {
@@ -2606,7 +2612,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     }
                     hbep = mp + layout.PBRT_MATERIAL_BAKED3
                     h_poly = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-                    h_sa_raw = spectrum.rgb_poly4_eval(h_poly, lams)
+                    h_sa_raw = hair_source(mp, lams, spectrum.rgb_poly4_eval(h_poly, lams))
                     h_is_refl_b = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
                     if h_is_refl_b != 0 {
                         h_ev = codec.read_f64x4(hbep)
@@ -2747,7 +2753,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     }
                     hbep = mp + layout.PBRT_MATERIAL_BAKED3
                     h_poly = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-                    h_sa_raw = spectrum.rgb_poly4_eval(h_poly, lams)
+                    h_sa_raw = hair_source(mp, lams, spectrum.rgb_poly4_eval(h_poly, lams))
                     h_is_refl_b = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
                     if h_is_refl_b != 0 {
                         h_ev = codec.read_f64x4(hbep)
@@ -2888,7 +2894,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     }
                     hbep = mp + layout.PBRT_MATERIAL_BAKED3
                     h_poly = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-                    h_sa_raw = spectrum.rgb_poly4_eval(h_poly, lams)
+                    h_sa_raw = hair_source(mp, lams, spectrum.rgb_poly4_eval(h_poly, lams))
                     h_is_refl_b = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
                     if h_is_refl_b != 0 {
                         h_ev = codec.read_f64x4(hbep)
@@ -3029,7 +3035,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     }
                     hbep = mp + layout.PBRT_MATERIAL_BAKED3
                     h_poly = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-                    h_sa_raw = spectrum.rgb_poly4_eval(h_poly, lams)
+                    h_sa_raw = hair_source(mp, lams, spectrum.rgb_poly4_eval(h_poly, lams))
                     h_is_refl_b = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
                     if h_is_refl_b != 0 {
                         h_ev = codec.read_f64x4(hbep)
@@ -3170,7 +3176,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
                     }
                     hbep = mp + layout.PBRT_MATERIAL_BAKED3
                     h_poly = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
-                    h_sa_raw = spectrum.rgb_poly4_eval(h_poly, lams)
+                    h_sa_raw = hair_source(mp, lams, spectrum.rgb_poly4_eval(h_poly, lams))
                     h_is_refl_b = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
                     if h_is_refl_b != 0 {
                         h_ev = codec.read_f64x4(hbep)

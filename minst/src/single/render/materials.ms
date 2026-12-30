@@ -1624,6 +1624,11 @@ pub fn hair_value(ap4: usize, mp4: rec.F32x4, np4: rec.F32x4, wiz: f32) -> rec.F
 }
 
 pub fn mat_eval_albedo_r2(mp: usize, bflags: i32, lams: rec.F32x4) -> rec.F32x4 {
+    let curve = material_curve(mp, 3)
+    if curve != 0 {
+        let low = ffi.maxnum_v4f32(spectrum.curve_sample(curve, lams), rec.zero_f32x4())
+        return ffi.minnum_v4f32(low, spec_splat(1.0))
+    }
     if (bflags & 4) != 0 {
         let poly: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED2)
         let sb: rec.F32x4 = spectrum.rgb_poly4_eval(poly, lams)
@@ -1646,6 +1651,15 @@ pub fn material_curve(mp: usize, channel: i32) -> usize {
         cur = mem.load_usize(cur)
     }
     return 0
+}
+
+// Channels 0 and 1 are the two type-specific material inputs.
+pub fn material_curve_or(mp: usize, channel: i32, lams: rec.F32x4, fallback: rec.F32x4) -> rec.F32x4 {
+    let curve = material_curve(mp, channel)
+    if curve == 0 {
+        return fallback
+    }
+    return spectrum.curve_sample(curve, lams)
 }
 
 pub fn conductor_optical_constant(mp: usize, channel: i32, lams: rec.F32x4) -> rec.F32x4 {

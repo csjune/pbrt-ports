@@ -13,6 +13,7 @@ use render.bvh
 use render.film_camera
 use render.materials
 use render.ray_interaction
+use render.texture_albedo
 use std.native as mem
 use tables.storage as data
 
@@ -1139,7 +1140,7 @@ pub fn subsurface_from_diffuse(tbl: usize, rho_eff: rec.F32x4, mfp: rec.F32x4, o
 // Evaluate exact TabulatedBSSRDF parameters (table, sigma_t, rho, optional rhoEff) for SubsurfaceMaterial
 // Mode 0 (f3 == 0): sigma_a/sigma_s directly (or preset * scale)
 // Mode 1 (f3 == 1): reflectance/mfp via SubsurfaceFromDiffuse (InvertCatmullRom)
-fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f, lams: rec.F32x4, out_sigma_t: usize, out_rho: usize, out_rho_eff: usize) -> usize {
+pub fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f, lams: rec.F32x4, out_sigma_t: usize, out_rho: usize, out_rho_eff: usize) -> usize {
     let sa_tmp: usize = mem.stack(16, 16)
     let ss_tmp: usize = mem.stack(16, 16)
     let mode: i32 = mem.load_i32(mat + layout.PBRT_MATERIAL_TEXTURE2)
@@ -1170,9 +1171,8 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
         } else {
             let tex_r: i32 = mem.load_i32(mat + layout.PBRT_MATERIAL_TEXTURE0)
             let rm_c0: rec.Vec3f = codec.read_vec3f(mat + layout.PBRT_MATERIAL_RGB0)
-            let refl_rgb: rec.Vec3f = materials.eval_texture_rgb_full(textures, tex_r, rm_c0, p, face_idx, uv, footprint, ns)
             let rd_rm_dy_space: usize = materials.material_rgb_space(mat, textures, tex_r, 0)
-            let rd_rm_dy: rec.F32x4 = materials.albedo_in_space(rd_rm_dy_space, refl_rgb, lams)
+            let rd_rm_dy: rec.F32x4 = texture_albedo.texture_albedo(textures, tex_r, rd_rm_dy_space, rm_c0, p, ns, uv, footprint, face_idx, lams)
             rd_rm = rd_rm_dy
         }
         var mfp_v: rec.F32x4 = rec.zero_f32x4()
@@ -1187,7 +1187,7 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
             mfp_v = mfp_dy
         }
         let rd_cl: rec.F32x4 = bss_clamp_nan4(rd_rm, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.F32x4 { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32, w: 1.0 as f32 })
-        let mfp_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, mfp_v), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
+        let mfp_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, materials.material_curve_or(mat, 1, lams, mfp_v)), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
         subsurface_from_diffuse(tbl, rd_cl, mfp_cl, sa_tmp, ss_tmp)
         let sa_r: rec.F32x4 = codec.read_f32x4(sa_tmp)
         let ss_r: rec.F32x4 = codec.read_f32x4(ss_tmp)
@@ -1227,8 +1227,8 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
         let ss_dy: rec.F32x4 = materials.unbounded_in_space(ss_dy_space, sg_c1, lams)
         ss_v = ss_dy
     }
-    let sa_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, sa_v), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
-    let ss_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, ss_v), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
+    let sa_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, materials.material_curve_or(mat, 0, lams, sa_v)), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
+    let ss_cl: rec.F32x4 = ffi.maxnum_v4f32(vec.fmul_f32x4(scale, materials.material_curve_or(mat, 1, lams, ss_v)), rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
     let st_s: rec.F32x4 = vec.fadd_f32x4(sa_cl, ss_cl)
     let st_ok0: rec.Flagx4 = vec.ogt_f32x4_to_flagx4(st_s, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
     let st_ok1: rec.Flagx4 = vec.olt_f32x4_to_flagx4(st_s, rec.F32x4 { x: mem.f32_from_bits(0x7f800000), y: mem.f32_from_bits(0x7f800000), z: mem.f32_from_bits(0x7f800000), w: mem.f32_from_bits(0x7f800000) })

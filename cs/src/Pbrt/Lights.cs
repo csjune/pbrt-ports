@@ -1146,7 +1146,8 @@ public sealed class DiffuseAreaLight : LightBase
     {
         CHECK(intr.n != new Normal3f(0, 0, 0));
         pdfPos = shape.PDF(intr);
-        pdfDir = twoSided ? (CosineHemispherePDF(AbsDot(intr.n, w)) / 2) : CosineHemispherePDF(Dot(intr.n, w));
+        pdfDir = twoSided ? CosineHemispherePDF(AbsDot(intr.n, w)) / 2
+                          : CosineHemispherePDF(FMath.Max(0, Dot(intr.n, w)));
     }
 
     public override LightBounds? Bounds()

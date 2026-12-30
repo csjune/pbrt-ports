@@ -663,6 +663,24 @@ entry:
   ret void
 }
 
+; BDPT can query directions on either side of the emitter, including grazing rays.
+define internal void @check_area_emission_pdf(ptr %lt, i32 %flags, %struct.Vec3f %w, float %expected) nounwind {
+entry:
+  %pp = alloca float, align 4
+  %pd = alloca float, align 4
+  %flags_p = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 9
+  store i32 %flags, ptr %flags_p, align 4
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %w, i32 1, ptr %pp, ptr %pd, %struct.Vec2f zeroinitializer)
+  %pos = load float, ptr %pp, align 4
+  %dir = load float, ptr %pd, align 4
+  %pos_ok = fcmp oeq float %pos, 0.25
+  %dir_ok = fcmp oeq float %dir, %expected
+  call void @p7_chk(i1 %pos_ok)
+  call void @p7_chk(i1 %dir_ok)
+  ret void
+}
+
 define internal void @check_light_radius(ptr %lt, i32 %exponent) nounwind {
 entry:
   %d = call float @pbrt_cpu_ldexpf(float 1.0, i32 %exponent)
@@ -1147,6 +1165,26 @@ entry:
 
   call void @check_light_radius(ptr %lt, i32 -80)
   call void @check_light_radius(ptr %lt, i32 80)
+
+  ; A triangle of area four has the same position PDF on both sides.
+  store i32 3, ptr %lf0, align 4
+  store float 4.0, ptr %lr, align 4
+  %back = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float 0.0)
+  %tangent = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %near_raw = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -0.0009765625, float 0.0)
+  %near_back = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %near_raw)
+  %half_pdf = fmul float f0x3EA2F983, 0.5
+  %back_y = extractvalue %struct.Vec3f %near_back, 1
+  %near_pdf = fmul float %back_y, %half_pdf
+  %near_pos = fneg float %near_pdf
+  call void @check_area_emission_pdf(ptr %lt, i32 0, %struct.Vec3f %up, float f0x3EA2F983)
+  call void @check_area_emission_pdf(ptr %lt, i32 0, %struct.Vec3f %tangent, float 0.0)
+  call void @check_area_emission_pdf(ptr %lt, i32 0, %struct.Vec3f %near_back, float 0.0)
+  call void @check_area_emission_pdf(ptr %lt, i32 0, %struct.Vec3f %back, float 0.0)
+  call void @check_area_emission_pdf(ptr %lt, i32 1, %struct.Vec3f %up, float %half_pdf)
+  call void @check_area_emission_pdf(ptr %lt, i32 1, %struct.Vec3f %tangent, float 0.0)
+  call void @check_area_emission_pdf(ptr %lt, i32 1, %struct.Vec3f %near_back, float %near_pos)
+  call void @check_area_emission_pdf(ptr %lt, i32 1, %struct.Vec3f %back, float %half_pdf)
 
   ; CPU v4 ErfInv(2u-1): seed 1, chain 1, proposal 1555, primary dimension 5.
   ; Check mutation rounding independently of the BDPT light origin.

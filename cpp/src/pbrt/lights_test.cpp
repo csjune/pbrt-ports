@@ -28,6 +28,38 @@
 
 using namespace pbrt;
 
+TEST(DiffuseAreaLight, EmissionDensityMatchesSupportedHemisphere) {
+    Transform identity;
+    TriangleMesh mesh(identity, false, {0, 1, 2},
+                      {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}}, {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(tris.size(), 1u);
+    ConstantSpectrum one(1);
+    Interaction intr(Point3f(.5f, .5f, 0), Normal3f(0, 0, 1), 0, nullptr);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    for (bool twoSided : {false, true}) {
+        DiffuseAreaLight light(identity, {}, &one, 1, tris[0], nullptr, {}, nullptr,
+                               twoSided);
+        // The reverse connection in BDPT may be just behind a one-sided emitter.
+        for (Float z : {1.f, .5f, 0.f, -1.f / 1024, -1.f}) {
+            Vector3f w(std::sqrt(1 - z * z), 0, z);
+            Float pos, dir;
+            light.PDF_Le(intr, w, &pos, &dir);
+            EXPECT_EQ(pos, .5f);
+            Float expected = twoSided ? std::abs(z) * InvPi / 2 : (z > 0 ? z * InvPi : 0);
+            EXPECT_EQ(dir, expected);
+        }
+        for (Float u : {.25f, .75f}) {
+            auto le = light.SampleLe({.25f, .5f}, {u, .625f}, lambda, 0);
+            ASSERT_TRUE(le && le->intr);
+            Float pos, dir;
+            light.PDF_Le(*le->intr, le->ray.d, &pos, &dir);
+            EXPECT_EQ(pos, le->pdfPos);
+            EXPECT_EQ(dir, le->pdfDir);
+        }
+    }
+}
+
 TEST(PortalLight, SampledEdgesKeepTheirSupport) {
     Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
     for (int c = 0; c < 3; ++c)

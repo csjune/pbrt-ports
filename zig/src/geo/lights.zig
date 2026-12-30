@@ -5597,6 +5597,24 @@ test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInf
     try t.expect(pinf.phi(&swl)[0] > 0.0);
 }
 
+test "DiffuseAreaLight PDF_Le keeps position density on the back side" {
+    const alloc = std.testing.allocator;
+    const shape = LightShape.triangle(Vec3.zero(), Vec3.init(2, 0, 0), Vec3.init(0, 2, 0), null, null, 0, false);
+    const n = Vec3.init(0, 0, 1);
+    const dirs = [_]Vec3{ n, Vec3.init(1, 0, 0), n.neg() };
+    for ([_]bool{ false, true }) |two_sided| {
+        var light = try Light.initDiffuseArea(alloc, Transform.identity(), shape, SpecParam.constant(1), null, false, null, 1, two_sided, -1, false, -1);
+        defer light.deinit(alloc);
+        const half = types.inv_pi * 0.5;
+        const expected = if (two_sided) [_]Float{ half, 0, half } else [_]Float{ types.inv_pi, 0, 0 };
+        for (dirs, expected) |w, density| {
+            const pdf = light.pdfLePos(Vec3.init(0.5, 0.5, 0), n, Vec2.init(0.25, 0.25), w);
+            try std.testing.expectEqual(@as(Float, 0.5), pdf.pdf_pos);
+            try std.testing.expectEqual(density, pdf.pdf_dir);
+        }
+    }
+}
+
 test "DiffuseAreaLight: Triangle, Textured BLP, Sphere, Disk, Cylinder, alpha & two_sided" {
     const t = std.testing;
     const alloc = t.allocator;

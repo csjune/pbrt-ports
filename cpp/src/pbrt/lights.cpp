@@ -858,7 +858,7 @@ PBRT_CPU_GPU void DiffuseAreaLight::PDF_Le(const Interaction &intr, Vector3f w, 
     CHECK_NE(intr.n, Normal3f(0, 0, 0));
     *pdfPos = shape.PDF(intr);
     *pdfDir = twoSided ? (CosineHemispherePDF(AbsDot(intr.n, w)) / 2)
-                       : CosineHemispherePDF(Dot(intr.n, w));
+                       : CosineHemispherePDF(std::max<Float>(0, Dot(intr.n, w)));
 }
 
 std::string DiffuseAreaLight::ToString() const {

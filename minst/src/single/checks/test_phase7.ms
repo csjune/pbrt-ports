@@ -321,6 +321,17 @@ fn test_p7_hero() {
     p7_end()
 }
 
+// BDPT can query directions on either side of the emitter, including grazing rays.
+fn check_area_emission_pdf(lt: usize, flags: i32, w: rec.Vec3f, expected: f32) {
+    let pp = mem.stack(4, 4)
+    let pd = mem.stack(4, 4)
+    mem.store_i32(lt + layout.PBRT_LIGHT_FLAGS, flags)
+    let n = rec.Vec3f { x: 0.0, y: 1.0, z: 0.0 }
+    bdpt.light_pdf_le(lt, rec.zero_vec3f(), n, w, 1, pp, pd, rec.zero_vec2f())
+    p7_chk(mem.load_f32(pp) == 0.25)
+    p7_chk(mem.load_f32(pd) == expected)
+}
+
 fn check_light_radius(lt: usize, exponent: i32) {
     let d = ffi.lml_ldexpf(1.0, exponent)
     let lo = rec.Vec3f { x: -3.0 as f32 * d, y: -4.0 as f32 * d, z: 0.0 }
@@ -562,6 +573,22 @@ fn test_p7_unit() {
     p7_chk(mem.load_f32(pdf_pos) == 1.0 as f32 / (pi * r_small * r_small))
     check_light_radius(lt, -80)
     check_light_radius(lt, 80)
+    // A triangle of area four has the same position PDF on both sides.
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 3)
+    mem.store_f32(lt + layout.PBRT_LIGHT_P0, 4.0)
+    let back = rec.Vec3f { x: 0.0, y: -1.0, z: 0.0 }
+    let tangent = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let near_back = linalg_shims.vec3_normalize(rec.Vec3f { x: 1.0, y: -0.0009765625, z: 0.0 })
+    let inv_pi = 1.0 as f32 / pi
+    let half_pdf = inv_pi * 0.5 as f32
+    check_area_emission_pdf(lt, 0, up, inv_pi)
+    check_area_emission_pdf(lt, 0, tangent, 0.0)
+    check_area_emission_pdf(lt, 0, near_back, 0.0)
+    check_area_emission_pdf(lt, 0, back, 0.0)
+    check_area_emission_pdf(lt, 1, up, half_pdf)
+    check_area_emission_pdf(lt, 1, tangent, 0.0)
+    check_area_emission_pdf(lt, 1, near_back, -near_back.y * half_pdf)
+    check_area_emission_pdf(lt, 1, back, half_pdf)
     let inv: f32 = mlt.mlt_erf_inv(-0.7553954 as f32)
     p7_chk(inv == -0.82275724 as f32)
     mlt.mlt_sampler_init(ms, 42, 1, 0.01 as f32, 0.0 as f32, 3)

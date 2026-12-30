@@ -2544,6 +2544,27 @@ static void test_patch_light_rounding(void) {
     }
 }
 
+static void test_area_emission_pdf(void) {
+    PbrtLightShape shape = pbrt_lshape_triangle(vec3(0, 0, 0), vec3(2, 0, 0), vec3(0, 2, 0),
+                                                nullptr, nullptr, 0, false);
+    Vec3f n = vec3(0, 0, 1);
+    Vec3f dirs[] = { n, vec3(1, 0, 0), v3_neg(n) };
+    const Float half = PBRT_INV_PI * PBRT_F(0.5);
+    const Float expected[][3] = { { PBRT_INV_PI, 0, 0 }, { half, 0, half } };
+    for (int two_sided = 0; two_sided < 2; ++two_sided) {
+        PbrtLight light;
+        pbrt_light_init_diffuse_area(&light, xf_identity(), shape, pbrt_spec_param_const(1),
+                                     nullptr, false, nullptr, 1, two_sided, -1, false, -1);
+        for (int i = 0; i < 3; ++i) {
+            Float pos, dir;
+            pbrt_light_pdf_le_pos(&light, vec3(0.5, 0.5, 0), n, vec2(0.25, 0.25), dirs[i], &pos, &dir);
+            EXPECT_TRUE(pos == PBRT_F(0.5));
+            EXPECT_TRUE(dir == expected[two_sided][i]);
+        }
+        pbrt_light_destroy(&light);
+    }
+}
+
 static void test_diffuse_area_lights(void) {
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
     const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
@@ -3931,6 +3952,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_medium_vertex);
     TEST_RUN(curved_area_light_rounding);
     TEST_RUN(patch_light_rounding);
+    TEST_RUN(area_emission_pdf);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);
     TEST_RUN(light_tree_single_leaf);

@@ -57,6 +57,27 @@ public class LightParityTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AreaEmissionDensityRespectsSidedness(bool twoSided)
+    {
+        Transform id = new();
+        Sphere sphere = new(id, id, false, 1, -1, 1, 360);
+        DiffuseAreaLight light = new(id, default, new ConstantSpectrum(1), 1, sphere,
+                                     null, new Image(), null, twoSided);
+        Interaction intr = new(new Point3fi(new Point3f(0, 0, 1)), new Normal3f(0, 0, 1));
+        // Near a grazing connection, BDPT can query the back of a one-sided emitter.
+        foreach (Float z in new Float[] { 1, .5f, 0, -1f / 1024, -1 })
+        {
+            Vector3f w = new(FMath.Sqrt(1 - z * z), 0, z);
+            light.PDF_Le(intr, w, out Float pos, out Float dir);
+            Assert.Equal(1 / sphere.Area(), pos);
+            Float expected = twoSided ? FMath.Abs(z) * InvPi / 2 : z > 0 ? z * InvPi : 0;
+            Assert.Equal(expected, dir);
+        }
+    }
+
     [Fact]
     public void AreaImagePowerAccumulatesChannelsInOrder()
     {

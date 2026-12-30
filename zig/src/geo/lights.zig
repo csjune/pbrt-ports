@@ -277,6 +277,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         var iter: i32 = 0;
         while (iter < 64 and (m.cfCeil(nxf * hi) - m.cfFloor(nxf * lo) > 1.0)) : (iter += 1) {
             const mid = 0.5 * (lo + hi);
+            if (mid == lo or mid == hi) break;
             var bx = b;
             bx.pmax.x = mid;
             const pm = sat.integral(bx) / b_int;
@@ -300,6 +301,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         var iter: i32 = 0;
         while (iter < 64 and (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0)) : (iter += 1) {
             const mid = 0.5 * (lo + hi);
+            if (mid == lo or mid == hi) break;
             var by = b_cond;
             by.pmax.y = mid;
             const pm = sat.integral(by) / cond_int;
@@ -316,6 +318,15 @@ pub const WindowedPiecewiseConstant2D = struct {
         return types.fclamp(types.flerp(t, lo, hi), lo, hi);
     }
 
+    // An endpoint can round into the adjacent cell even when p < hi or p > lo.
+    // Use the same cell division as the conditional distribution.
+    fn keepInWindow(value: Float, lo: Float, hi: Float, n: Float) Float {
+        var p = value;
+        while (p > lo and hi < 1 and m.cfFloor(p * n) / n >= hi) p = vm.nextFloatDown(p);
+        while (p < hi and (m.cfFloor(p * n) + 1) / n <= lo) p = vm.nextFloatUp(p);
+        return p;
+    }
+
     pub fn sample(self: *const WindowedPiecewiseConstant2D, u: Vec2, b: Bounds2) ?WindowedPC2DSample {
         if (self.func.len == 0) return null;
         const b_int = self.sat.integral(b);
@@ -323,11 +334,12 @@ pub const WindowedPiecewiseConstant2D = struct {
 
         var p: Vec2 = .{};
         p.x = sampleBisectX(&self.sat, b, b_int, u.x, self.nx);
+        p.x = keepInWindow(p.x, b.pmin.x, b.pmax.x, @floatFromInt(self.nx));
 
         const nxf: Float = @floatFromInt(self.nx);
         const inv_nx = 1.0 / nxf;
         // Compute each edge directly to avoid rounding into an adjacent column.
-        var cx0 = m.cfFloor(p.x * nxf) / nxf;
+        var cx0 = @min(m.cfFloor(p.x * nxf), nxf - 1) / nxf;
         var cx1 = m.cfCeil(p.x * nxf) / nxf;
         if (cx0 == cx1) {
             if (cx1 < 1.0) cx1 = types.fmin(1.0, cx1 + inv_nx) else cx0 = types.fmax(0.0, cx0 - inv_nx);
@@ -340,6 +352,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         if (!(cond_int > 0.0)) return null;
 
         p.y = sampleBisectY(&self.sat, b_cond, cond_int, u.y, self.ny);
+        p.y = keepInWindow(p.y, b.pmin.y, b.pmax.y, @floatFromInt(self.ny));
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
 
@@ -3035,10 +3048,16 @@ pub const PortalImageInfiniteLight = struct {
         self.scene_radius = bs.radius;
     }
 
+    // For a unit w this avoids cancellation in (1 - x²)(1 - y²) / z.
+    fn jacobian(w: Vec3) Float {
+        const xy = w.x * w.y;
+        return (types.pi * types.pi) * (w.z + xy * xy / w.z);
+    }
+
     pub fn imageFromRender(self: *const PortalImageInfiniteLight, w_render: Vec3) ?PortalImageMap {
         const w = self.portal_frame.toLocal(w_render);
         if (w.z <= 0.0) return null;
-        const duv_dw = (types.pi * types.pi) * (1.0 - w.x * w.x) * (1.0 - w.y * w.y) / w.z;
+        const duv_dw = jacobian(w);
         const alpha = m.cfAtan2(w.x, w.z);
         const beta = m.cfAtan2(w.y, w.z);
         return .{
@@ -3053,17 +3072,101 @@ pub const PortalImageInfiniteLight = struct {
     pub fn renderFromImage(self: *const PortalImageInfiniteLight, uv: Vec2) PortalRenderDir {
         const alpha = -types.pi_over_2 + uv.x * types.pi;
         const beta = -types.pi_over_2 + uv.y * types.pi;
-        const x = m.cfTan(alpha);
-        const y = m.cfTan(beta);
+        // The FP32 half-pi constant rounds above the pole, FP64 just below.
+        const end = if (Float == f32) vm.nextFloatDown(types.pi_over_2) else types.pi_over_2;
+        const x = m.cfTan(types.fclamp(alpha, -end, end));
+        const y = m.cfTan(types.fclamp(beta, -end, end));
         const w = Vec3.init(x, y, 1.0).norm();
-        const duv_dw = if (w.z > 0.0)
-            ((types.pi * types.pi) * (1.0 - w.x * w.x) * (1.0 - w.y * w.y) / w.z)
-        else
-            0.0;
+        const duv_dw = if (w.z > 0.0) jacobian(w) else 0.0;
         return .{
             .w = self.portal_frame.fromLocal(w),
             .duv_dw = duv_dw,
         };
+    }
+
+    // A sampled direction must project back into the window and the same texel.
+    // PDF_Li uses wi directly, while Le and PDF_Le normalize their ray.
+    fn nearEdge(p: Float, lo: Float, hi: Float, n: Float, err: Float) bool {
+        const t = p * n;
+        const f = t - m.cfFloor(t);
+        return @min(p - lo, hi - p) <= err or @min(f, 1 - f) <= err * n;
+    }
+
+    fn axisMiss(p: Float, a: Float, b: Float, lo: Float, hi: Float, n: Float) i32 {
+        const cell = @min(m.cfFloor(p * n), n - 1);
+        const q = @min(a, b);
+        const r = @max(a, b);
+        if (q < lo or q * n < cell) return -1;
+        if (r > hi or (cell < n - 1 and r * n >= cell + 1)) return 1;
+        return 0;
+    }
+
+    fn retryAxis(p: Float, a: Float, b: Float, lo: Float, hi: Float, n: Float, miss: i32, pole: Float, k: usize) Float {
+        const cell = @min(m.cfFloor(p * n), n - 1);
+        var center = 0.5 * (@max(lo, cell / n) + @min(hi, (cell + 1) / n));
+        // The midpoint of a one-ULP overlap can round into the adjacent texel.
+        while (center > p and m.cfFloor(center * n) > cell) center = vm.nextFloatDown(center);
+        while (center < p and m.cfFloor(center * n) < cell) center = vm.nextFloatUp(center);
+        // At a pole, rounding the dominant component of a rotated direction can
+        // erase the other coordinate. Move inward only after a failed projection.
+        if (p < pole and p < center) return @min(center, pole);
+        if (p > 1 - pole and p > center) return @max(center, 1 - pole);
+        if (miss == 0) return p;
+        if (k == 6) {
+            const mid = 0.5 * (lo + hi);
+            return if (m.cfFloor(mid * n) == cell) mid else center;
+        }
+        if (k >= 7) {
+            var neighbor = if (k == 7) lo else hi;
+            if (m.cfFloor(neighbor * n) != cell)
+                neighbor = if (k == 7) vm.nextFloatDown(center) else vm.nextFloatUp(center);
+            return if (neighbor >= lo and neighbor <= hi and m.cfFloor(neighbor * n) == cell) neighbor else center;
+        }
+        const q = if (miss < 0) @min(a, b) else @max(a, b);
+        const corrected = p + (p - q);
+        return if (miss < 0) @min(center, vm.nextFloatUp(corrected)) else @max(center, vm.nextFloatDown(corrected));
+    }
+
+    fn reproject(self: *const PortalImageInfiniteLight, b: Bounds2, sampled: *WindowedPC2DSample, rd: *PortalRenderDir, emitted: bool) bool {
+        const nx: Float = @floatFromInt(self.image.width);
+        const ny: Float = @floatFromInt(self.image.height);
+        const err = vm.gamma(8) + Vec3.absDot(self.portal_frame.x, self.portal_frame.y);
+        const z = Vec3.dot(self.portal_frame.z, rd.w);
+        const uv = &sampled.p;
+        if (z > 0 and !nearEdge(uv.x, b.pmin.x, b.pmax.x, nx, err / z) and
+            !nearEdge(uv.y, b.pmin.y, b.pmax.y, ny, err / z)) return true;
+
+        // After six residual steps, try the midpoint and both ends of a narrow
+        // overlap, without changing the selected texel or its probability.
+        var k: usize = 0;
+        while (k <= 9) : (k += 1) {
+            const direct = self.imageFromRender(rd.w);
+            const len = rd.w.len();
+            const ray = if (len == 1) direct else self.imageFromRender(rd.w.div(len));
+            const valid = direct != null and ray != null;
+            const a = if (direct) |d| d.uv else uv.*;
+            const r = if (ray) |d| d.uv else uv.*;
+            const mx = axisMiss(uv.x, a.x, r.x, b.pmin.x, b.pmax.x, nx);
+            const my = axisMiss(uv.y, a.y, r.y, b.pmin.y, b.pmax.y, ny);
+            if (valid and mx == 0 and my == 0) {
+                if (k != 0) rd.duv_dw = if (emitted) ray.?.duv_dw else direct.?.duv_dw;
+                return true;
+            }
+            if (k == 9) break;
+            const px = if (valid and my == 0) 0 else err * ny;
+            const py = if (valid and mx == 0) 0 else err * nx;
+            const next = Vec2.init(
+                retryAxis(uv.x, a.x, r.x, b.pmin.x, b.pmax.x, nx, mx, px, k),
+                retryAxis(uv.y, a.y, r.y, b.pmin.y, b.pmax.y, ny, my, py, k),
+            );
+            if (next.x == uv.x and next.y == uv.y) {
+                if (k < 6) k = 5;
+                continue;
+            }
+            uv.* = next;
+            rd.* = self.renderFromImage(next);
+        }
+        return false;
     }
 
     pub fn imageBounds(self: *const PortalImageInfiniteLight, p: Vec3) ?Bounds2 {
@@ -3100,8 +3203,9 @@ pub const PortalImageInfiniteLight = struct {
     ) LightLiSample {
         var out = LightLiSample{};
         const b = self.imageBounds(ctx.p) orelse return out;
-        const sampled = self.portal_distrib.sample(u, b) orelse return out;
-        const rd = self.renderFromImage(sampled.p);
+        var sampled = self.portal_distrib.sample(u, b) orelse return out;
+        var rd = self.renderFromImage(sampled.p);
+        if (!self.reproject(b, &sampled, &rd, false)) return out;
         if (!(rd.duv_dw > 0.0)) return out;
         const pdf_val = sampled.pdf / rd.duv_dw;
         if (!(pdf_val > 0.0) or !m.cfIsfinite(pdf_val)) return out;
@@ -3130,8 +3234,9 @@ pub const PortalImageInfiniteLight = struct {
     pub fn sampleLe(self: *const PortalImageInfiniteLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
         var out = LightLeSample{};
         const full = Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) };
-        const sampled = self.portal_distrib.sample(u_pos, full) orelse return out;
-        const rd = self.renderFromImage(sampled.p);
+        var sampled = self.portal_distrib.sample(u_pos, full) orelse return out;
+        var rd = self.renderFromImage(sampled.p);
+        if (!self.reproject(full, &sampled, &rd, true)) return out;
         if (!(rd.duv_dw > 0.0)) return out;
         const w = rd.w.neg();
         const wf = Frame.fromZ(w.neg());
@@ -4839,9 +4944,97 @@ test "Portal window keeps dim columns and evaluates the incident Jacobian" {
     try t.expectApproxEqAbs(@as(Float, 4), density, 1e-6);
     for (1..17) |i| {
         const wi = Vec3.init(@as(Float, @floatFromInt(i)) / 32, 0.25, -1).norm();
-        const jac = (types.pi * types.pi) * (1 - wi.y * wi.y) * (1 - wi.x * wi.x) / -wi.z;
+        const xy = wi.x * wi.y;
+        const jac = (types.pi * types.pi) * (-wi.z + xy * xy / -wi.z);
         try t.expectEqual(density / jac, light.pdfLi(ctx, wi));
     }
+}
+
+test "portal window endpoints stay in the selected texel" {
+    // A rounded k/n can index a black cell just outside either end of the window.
+    const cases = [_][2]i32{ .{ 11, 5 }, .{ 11, 9 }, .{ 23, 7 }, .{ 23, 15 }, .{ 47, 24 } };
+    for (cases) |pair| {
+        const n = pair[0];
+        const k = pair[1];
+        const nf: Float = @floatFromInt(n);
+        const kf: Float = @floatFromInt(k);
+        for ([_]bool{ false, true }) |lower| {
+            var values: [47]Float = undefined;
+            const row = values[0..@intCast(n)];
+            for (row, 0..) |*v, i| v.* = if ((i >= @as(usize, @intCast(k))) == lower) 1 else 0;
+            const lo = (if (lower) kf else kf - 0.25) / nf;
+            const hi = (if (lower) kf + 0.25 else kf) / nf;
+            const u: Float = if (lower) 0 else types.one_minus_eps;
+            for ([_]bool{ false, true }) |y| {
+                var dist = try WindowedPiecewiseConstant2D.init(std.testing.allocator, row, if (y) 1 else n, if (y) n else 1);
+                defer dist.deinit(std.testing.allocator);
+                const b = if (y) Bounds2.init(Vec2.init(0, lo), Vec2.init(1, hi)) else Bounds2.init(Vec2.init(lo, 0), Vec2.init(hi, 1));
+                const sample = dist.sample(if (y) Vec2.init(0.5, u) else Vec2.init(u, 0.5), b).?;
+                const cell: i32 = @intFromFloat((if (y) sample.p.y else sample.p.x) * nf);
+                try std.testing.expectEqual(if (lower) k else k - 1, cell);
+                try std.testing.expect(sample.pdf > 0);
+                try std.testing.expectEqual(sample.pdf, dist.pdf(sample.p, b));
+            }
+        }
+    }
+}
+
+test "portal samples reproject inside their window and keep positive grazing PDFs" {
+    const t = std.testing;
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const corners = [4]Vec3{ Vec3.init(-1, -1, 1), Vec3.init(-1, 1, 1), Vec3.init(1, 1, 1), Vec3.init(1, -1, 1) };
+    var light = try PortalImageInfiniteLight.init(t.allocator, Transform.identity(), &image, null, 1, corners);
+    defer light.deinit(t.allocator);
+    light.preprocess(Bounds3.init(Vec3.init(-2, -2, -2), Vec3.init(2, 2, 2)));
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    const ctx = LightSampleContext.point(Vec3.init(0, -1, -0.5), 0);
+    const li = light.sampleLi(ctx, Vec2.init(0, 5.0 / 16.0), &swl);
+    try t.expect(li.valid and li.pdf > 0 and li.L[0] > 0);
+    try t.expectEqual(li.pdf, light.pdfLi(ctx, li.wi));
+    try t.expectEqual(li.L[0], light.le(Ray.init(ctx.p, li.wi, 0, -1), &swl)[0]);
+    const outside = Vec3.init(-2, 1, 1).norm();
+    try t.expectEqual(@as(Float, 0), light.pdfLi(ctx, outside));
+    try t.expectEqual(spec.specZero(), light.le(Ray.init(ctx.p, outside, 0, -1), &swl));
+
+    // At grazing angles the unit x component can round to exactly one.
+    const grazing = Vec3.init(1, 0, if (Float == f32) 0x1p-15 else 0x1p-30).norm();
+    const dir = light.pdfLeInf(Ray.init(Vec3.zero(), grazing.neg(), 0, -1)).pdf_dir;
+    try t.expectApproxEqAbs(@as(Float, 1), dir * (types.pi * types.pi) * grazing.z, vm.gamma(8));
+
+    for ([_]Vec2{ Vec2.init(0, 0), Vec2.init(0, 0.5), Vec2.init(types.one_minus_eps, 0.5), Vec2.init(0, 1), Vec2.init(1, 0) }) |u| {
+        const emitted = light.sampleLe(u, Vec2.init(0.5, 0.5), &swl, 0);
+        try t.expect(emitted.valid and emitted.pdf_dir > 0);
+        try t.expect(if (u.x == 0) emitted.ray.d.x > 0 else emitted.ray.d.x < 0);
+        if (u.x == 1 or u.y == 1) try t.expectEqual(emitted.ray.d.x, -emitted.ray.d.y);
+        try t.expectApproxEqAbs(emitted.pdf_dir, light.pdfLeInf(emitted.ray).pdf_dir, vm.gamma(16) * emitted.pdf_dir);
+    }
+}
+
+test "portal narrow window keeps the sampled column" {
+    // A rounded midpoint at u=1/4 is in the next column. A valid sample
+    // from the narrow overlap must retain the first column's probability.
+    var pixels: [4 * 4 * 3]f32 = @splat(1);
+    const image = Image{ .width = 4, .height = 4, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &pixels };
+    const lo = if (Float == f32) vm.nextFloatDown(vm.nextFloatDown(-1)) else vm.nextFloatDown(-1);
+    const hi = if (Float == f32) -1 else vm.nextFloatUp(-1);
+    const corners = [4]Vec3{ Vec3.init(lo, -1, 1), Vec3.init(lo, 1, 1), Vec3.init(hi, 1, 1), Vec3.init(hi, -1, 1) };
+    var light = try PortalImageInfiniteLight.init(std.testing.allocator, Transform.identity(), &image, null, 1, corners);
+    defer light.deinit(std.testing.allocator);
+    const ctx = LightSampleContext.point(Vec3.zero(), 0);
+    const swl = spec.sampleVisibleWavelengths(0.25);
+    var valid: usize = 0;
+    for (0..128) |i| {
+        const u = Vec2.init(0, @as(Float, @floatFromInt(i)) / 128);
+        const li = light.sampleLi(ctx, u, &swl);
+        if (!li.valid) continue;
+        valid += 1;
+        const mapped = light.imageFromRender(li.wi).?;
+        try std.testing.expect(mapped.uv.x < 0.25);
+        try std.testing.expect(li.pdf > 0);
+        try std.testing.expectEqual(li.pdf, light.pdfLi(ctx, li.wi));
+    }
+    try std.testing.expect(valid > 0);
 }
 
 test "portal emission density is independent of the direct sampling window" {

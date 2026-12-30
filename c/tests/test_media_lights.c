@@ -1746,10 +1746,110 @@ static void test_portal_window_precision(void) {
     EXPECT_NEAR_F32(density, 4, PBRT_F(1e-6));
     for (i32 i = 1; i <= 16; ++i) {
         Vec3f wi = v3_norm(vec3((Float)i / 32, 0.25, -1));
-        Float jac = (PBRT_PI * PBRT_PI) * (1 - wi.y * wi.y) * (1 - wi.x * wi.x) / -wi.z;
+        Float xy = wi.x * wi.y;
+        Float jac = (PBRT_PI * PBRT_PI) * (-wi.z + xy * xy / -wi.z);
         EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, wi, false) == density / jac);
     }
     pbrt_light_destroy(&l);
+}
+
+static void test_portal_window_endpoints(void) {
+    // A rounded k/n can index a black cell just outside either end of the window.
+    const i32 cases[][2] = {{11, 5}, {11, 9}, {23, 7}, {23, 15}, {47, 24}};
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        i32 n = cases[i][0], k = cases[i][1];
+        for (i32 lower = 0; lower <= 1; ++lower) {
+            Float values[47];
+            for (i32 j = 0; j < n; ++j) values[j] = lower ? j >= k : j < k;
+            Float lo = (k - (lower ? 0 : PBRT_F(0.25))) / n;
+            Float hi = (k + (lower ? PBRT_F(0.25) : 0)) / n;
+            Float u = lower ? 0 : PBRT_ONE_MINUS_EPS;
+            for (i32 y = 0; y <= 1; ++y) {
+                PbrtWindowedPC2D dist;
+                pbrt_wpc2d_init(&dist, values, y ? 1 : n, y ? n : 1);
+                Bounds2f b = y ? bounds2f_make(vec2(0, lo), vec2(1, hi))
+                               : bounds2f_make(vec2(lo, 0), vec2(hi, 1));
+                Vec2f p = {};
+                Float pdf = 0;
+                EXPECT_TRUE(pbrt_wpc2d_sample(&dist, y ? vec2(.5f, u) : vec2(u, .5f), b, &p, &pdf));
+                EXPECT_TRUE((i32)((y ? p.y : p.x) * n) == (lower ? k : k - 1));
+                EXPECT_TRUE(pdf > 0 && pdf == pbrt_wpc2d_pdf(&dist, p, b));
+                pbrt_wpc2d_destroy(&dist);
+            }
+        }
+    }
+}
+
+static void test_portal_sample_edges(void) {
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    Vec3f corners[] = {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}};
+    PbrtLight light;
+    bool ready = pbrt_light_init_portal_infinite(&light, xf_identity(), &image,
+                                                pbrt_colorspace_get(PBRT_CS_SRGB), 1, corners);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    pbrt_light_preprocess(&light, (Bounds3f){vec3(-2, -2, -2), vec3(2, 2, 2)});
+    SampledWavelengths swl = make_fixed_swl(.25f);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, -1, -.5f), 0);
+    PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, vec2(0, 5.f / 16), &swl,
+                                               false, nullptr, nullptr);
+    EXPECT_TRUE(li.valid && li.pdf > 0 && li.L[0] > 0);
+    EXPECT_TRUE(li.pdf == pbrt_light_pdf_li(&light, ctx, li.wi, false));
+    EXPECT_TRUE(pbrt_light_le(&light, ray_make(ctx.p, li.wi, 0, -1), &swl)[0] == li.L[0]);
+    Vec3f outside = v3_norm(vec3(-2, 1, 1));
+    EXPECT_TRUE(pbrt_light_pdf_li(&light, ctx, outside, false) == 0);
+    EXPECT_TRUE(spec_is_zero(pbrt_light_le(&light, ray_make(ctx.p, outside, 0, -1), &swl)));
+
+    // At grazing angles the unit x component can round to exactly one.
+    Vec3f zero = vec3(0, 0, 0);
+    Vec3f grazing = v3_norm(vec3(1, 0, sizeof(Float) == 4 ? 0x1p-15f : 0x1p-30f));
+    Float dir = 0;
+    pbrt_light_pdf_le_inf(&light, ray_make(zero, v3_neg(grazing), 0, -1), nullptr, &dir);
+    EXPECT_NEAR_F64(dir * (PBRT_PI * PBRT_PI) * grazing.z, 1, pbrt_gamma(8));
+
+    Vec2f u[] = {{0, 0}, {0, .5f}, {PBRT_ONE_MINUS_EPS, .5f}, {0, 1}, {1, 0}};
+    for (usize i = 0; i < sizeof(u) / sizeof(u[0]); ++i) {
+        PbrtLightLeSample le = pbrt_light_sample_le(&light, u[i], vec2(.5f, .5f), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_dir > 0 && le.ray.d.x * (u[i].x == 0 ? 1 : -1) > 0);
+        if (u[i].x == 1 || u[i].y == 1) EXPECT_TRUE(le.ray.d.x == -le.ray.d.y);
+        pbrt_light_pdf_le_inf(&light, le.ray, nullptr, &dir);
+        EXPECT_NEAR_F64(le.pdf_dir, dir, pbrt_gamma(16) * le.pdf_dir);
+    }
+    pbrt_light_destroy(&light);
+}
+
+static void test_portal_narrow_window(void) {
+    // A rounded midpoint at u=1/4 is in the next column. A valid sample
+    // from the narrow overlap must retain the first column's probability.
+    f32 pixels[4 * 4 * 3];
+    for (i32 i = 0; i < 4 * 4 * 3; ++i) pixels[i] = 1;
+    CImage image = {.width = 4, .height = 4, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels};
+    Float lo = pbrt_next_float_down(-1), hi = -1;
+    if (sizeof(Float) == 4) lo = pbrt_next_float_down(lo);
+    else hi = pbrt_next_float_up(hi);
+    Vec3f corners[] = {{lo, -1, 1}, {lo, 1, 1}, {hi, 1, 1}, {hi, -1, 1}};
+    PbrtLight light;
+    bool ready = pbrt_light_init_portal_infinite(&light, xf_identity(), &image,
+                                                pbrt_colorspace_get(PBRT_CS_SRGB), 1, corners);
+    EXPECT_TRUE(ready);
+    if (!ready) return;
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), 0);
+    SampledWavelengths swl = make_fixed_swl(.25f);
+    i32 valid = 0;
+    for (i32 i = 0; i < 128; ++i) {
+        Vec2f u = vec2(0, (Float)i / 128);
+        PbrtLightLiSample li = pbrt_light_sample_li(&light, ctx, u, &swl, false, nullptr, nullptr);
+        if (!li.valid) continue;
+        ++valid;
+        Float x = (cf_atan2(li.wi.x, li.wi.z) + PBRT_PI_OVER_2) / PBRT_PI;
+        EXPECT_TRUE(x < PBRT_F(0.25));
+        EXPECT_TRUE(li.pdf > 0 && li.pdf == pbrt_light_pdf_li(&light, ctx, li.wi, false));
+    }
+    EXPECT_TRUE(valid > 0);
+    pbrt_light_destroy(&light);
 }
 
 static void test_portal_emission_density(void) {
@@ -1873,7 +1973,7 @@ static void test_portal_image_infinite_light(void) {
         sum_inv_pdf += 1.0 / (f64)ls.pdf;
         sum_L_over_pdf += (f64)(ls.L[0] / ls.pdf);
     }
-    EXPECT_TRUE(n_portal_edge < N / 100);
+    EXPECT_TRUE(n_portal_edge == 0);
     EXPECT_NEAR_F64(sum_inv_pdf / (f64)N, (f64)expected_omega, 0.025 * (f64)expected_omega);
 
     /* Cross-check irradiance integral with uniform sphere rejection sampling */
@@ -3436,6 +3536,9 @@ int c_main(int argc, char **argv) {
     TEST_RUN(image_infinite_pdf_direction);
     TEST_RUN(image_infinite_light_real_exr);
     TEST_RUN(portal_window_precision);
+    TEST_RUN(portal_window_endpoints);
+    TEST_RUN(portal_sample_edges);
+    TEST_RUN(portal_narrow_window);
     TEST_RUN(portal_emission_density);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);

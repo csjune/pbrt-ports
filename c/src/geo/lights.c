@@ -248,6 +248,7 @@ static Float wpc2d_sample_bisect_x(const PbrtSummedAreaTable *sat, Bounds2f b, F
     Float lo = b.pmin.x, hi = b.pmax.x;
     for (i32 iter = 0; iter < 64 && (cf_ceil((Float)nx * hi) - cf_floor((Float)nx * lo) > PBRT_F(1.0)); ++iter) {
         Float mid = PBRT_F(0.5) * (lo + hi);
+        if (mid == lo || mid == hi) break;
         Bounds2f bx = b;
         bx.pmax.x = mid;
         Float pm = pbrt_sat_integral(sat, bx) / b_int;
@@ -268,6 +269,7 @@ static Float wpc2d_sample_bisect_y(const PbrtSummedAreaTable *sat, Bounds2f b_co
     Float lo = b_cond.pmin.y, hi = b_cond.pmax.y;
     for (i32 iter = 0; iter < 64 && (cf_ceil((Float)ny * hi) - cf_floor((Float)ny * lo) > PBRT_F(1.0)); ++iter) {
         Float mid = PBRT_F(0.5) * (lo + hi);
+        if (mid == lo || mid == hi) break;
         Bounds2f by = b_cond;
         by.pmax.y = mid;
         Float pm = pbrt_sat_integral(sat, by) / cond_int;
@@ -283,6 +285,14 @@ static Float wpc2d_sample_bisect_y(const PbrtSummedAreaTable *sat, Bounds2f b_co
     return cf_clamp(cf_lerp(t, lo, hi), lo, hi);
 }
 
+/* An endpoint can round into the adjacent cell even when p < hi or p > lo.
+   Use the same cell division as the conditional distribution. */
+static Float wpc2d_keep_in_window(Float p, Float lo, Float hi, Float n) {
+    while (p > lo && hi < 1 && cf_floor(p * n) / n >= hi) p = pbrt_next_float_down(p);
+    while (p < hi && (cf_floor(p * n) + 1) / n <= lo) p = pbrt_next_float_up(p);
+    return p;
+}
+
 bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
                        Vec2f *out_p, Float *out_pdf) {
     if (!w || !w->func) return false;
@@ -291,11 +301,12 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
 
     Vec2f p;
     p.x = wpc2d_sample_bisect_x(&w->sat, b, b_int, u.x, w->nx);
+    p.x = wpc2d_keep_in_window(p.x, b.pmin.x, b.pmax.x, (Float)w->nx);
 
     Float inv_nx = PBRT_F(1.0) / (Float)w->nx;
     // Divide each cell edge directly. Multiplying by a rounded reciprocal
     // can include the next column when the map width is not a power of two.
-    Float cx0 = cf_floor(p.x * (Float)w->nx) / (Float)w->nx;
+    Float cx0 = cf_min(cf_floor(p.x * (Float)w->nx), w->nx - 1) / (Float)w->nx;
     Float cx1 = cf_ceil(p.x * (Float)w->nx) / (Float)w->nx;
     if (cx0 == cx1) {
         if (cx1 < PBRT_F(1.0)) cx1 = cf_min(PBRT_F(1.0), cx1 + inv_nx);
@@ -306,6 +317,7 @@ bool pbrt_wpc2d_sample(const PbrtWindowedPC2D *w, Vec2f u, Bounds2f b,
     if (!(cond_int > PBRT_F(0.0))) return false;
 
     p.y = wpc2d_sample_bisect_y(&w->sat, b_cond, cond_int, u.y, w->ny);
+    p.y = wpc2d_keep_in_window(p.y, b.pmin.y, b.pmax.y, (Float)w->ny);
     if (out_p) *out_p = p;
     if (out_pdf) *out_pdf = wpc2d_eval(w, p) / b_int;
     return true;
@@ -1610,12 +1622,18 @@ PBRT_INLINE Float clb_importance(const PbrtCompactLightBounds *cb, Vec3f p, Vec3
  * 5. Portal Helper Functions (Exact pbrt-v4)
  * ============================================================================ */
 
+// For a unit w this avoids cancellation in (1 - x²)(1 - y²) / z.
+static Float portal_jacobian(Vec3f w) {
+    Float xy = w.x * w.y;
+    return (PBRT_PI * PBRT_PI) * (w.z + xy * xy / w.z);
+}
+
 static bool portal_image_from_render(const PbrtLight *l, Vec3f w_render,
                                      Vec2f *out_uv, Float *out_duv_dw) {
     Vec3f w = frame_to_local(l->portal_frame, w_render);
     if (w.z <= PBRT_F(0.0)) return false;
     if (out_duv_dw)
-        *out_duv_dw = (PBRT_PI * PBRT_PI) * (PBRT_F(1.0) - w.x * w.x) * (PBRT_F(1.0) - w.y * w.y) / w.z;
+        *out_duv_dw = portal_jacobian(w);
     Float alpha = cf_atan2(w.x, w.z);
     Float beta  = cf_atan2(w.y, w.z);
     if (out_uv) {
@@ -1628,10 +1646,12 @@ static bool portal_image_from_render(const PbrtLight *l, Vec3f w_render,
 static Vec3f portal_render_from_image(const PbrtLight *l, Vec2f uv, Float *out_duv_dw) {
     Float alpha = -PBRT_PI_OVER_2 + uv.x * PBRT_PI;
     Float beta  = -PBRT_PI_OVER_2 + uv.y * PBRT_PI;
-    Float x = cf_tan(alpha), y = cf_tan(beta);
+    // The FP32 half-pi constant rounds above the pole, FP64 just below.
+    Float end = sizeof(Float) == 4 ? pbrt_next_float_down(PBRT_PI_OVER_2) : PBRT_PI_OVER_2;
+    Float x = cf_tan(cf_clamp(alpha, -end, end)), y = cf_tan(cf_clamp(beta, -end, end));
     Vec3f w = v3_norm(vec3(x, y, PBRT_F(1.0)));
     if (out_duv_dw)
-        *out_duv_dw = (w.z > PBRT_F(0.0)) ? ((PBRT_PI * PBRT_PI) * (PBRT_F(1.0) - w.x * w.x) * (PBRT_F(1.0) - w.y * w.y) / w.z) : PBRT_F(0.0);
+        *out_duv_dw = (w.z > PBRT_F(0.0)) ? portal_jacobian(w) : PBRT_F(0.0);
     return frame_from_local(l->portal_frame, w);
 }
 
@@ -1644,6 +1664,92 @@ static bool portal_image_bounds(const PbrtLight *l, Vec3f p, Bounds2f *out_b) {
     *out_b = bounds2f_make(p0, p1);
     return true;
 }
+
+/* A sampled direction must project back into the window and the same texel.
+   PDF_Li uses wi directly, while Le and PDF_Le normalize their ray. */
+static bool portal_near_edge(Float p, Float lo, Float hi, i32 n, Float error) {
+    Float t = p * n, f = t - cf_floor(t);
+    return cf_min(p - lo, hi - p) <= error || cf_min(f, 1 - f) <= error * n;
+}
+
+static i32 portal_miss(Float p, Float a, Float b, Float lo, Float hi, i32 n) {
+    Float cell = cf_min(cf_floor(p * n), n - 1);
+    Float q = cf_min(a, b), r = cf_max(a, b);
+    if (q < lo || q * n < cell) return -1;
+    if (r > hi || (cell < n - 1 && r * n >= cell + 1)) return 1;
+    return 0;
+}
+
+static Float portal_retry(Float p, Float a, Float b, Float lo, Float hi, i32 n,
+                          i32 miss, Float pole, i32 k) {
+    Float cell = cf_min(cf_floor(p * n), n - 1);
+    Float center = PBRT_F(0.5) * (cf_max(lo, cell / n) + cf_min(hi, (cell + 1) / n));
+    // The midpoint of a one-ULP overlap can round into the adjacent texel.
+    while (center > p && cf_floor(center * n) > cell) center = pbrt_next_float_down(center);
+    while (center < p && cf_floor(center * n) < cell) center = pbrt_next_float_up(center);
+    // At a pole, rounding the dominant component of a rotated direction can
+    // erase the other coordinate. Move inward only after a failed projection.
+    if (p < pole && p < center) return cf_min(center, pole);
+    if (p > 1 - pole && p > center) return cf_max(center, 1 - pole);
+    if (!miss) return p;
+    if (k == 6) {
+        Float mid = PBRT_F(0.5) * (lo + hi);
+        return cf_floor(mid * n) == cell ? mid : center;
+    }
+    if (k >= 7) {
+        Float neighbor = k == 7 ? lo : hi;
+        if (cf_floor(neighbor * n) != cell)
+            neighbor = k == 7 ? pbrt_next_float_down(center) : pbrt_next_float_up(center);
+        return neighbor >= lo && neighbor <= hi && cf_floor(neighbor * n) == cell ? neighbor : center;
+    }
+    Float q = miss < 0 ? cf_min(a, b) : cf_max(a, b);
+    Float corrected = p + (p - q);
+    return miss < 0 ? cf_min(center, pbrt_next_float_up(corrected))
+                    : cf_max(center, pbrt_next_float_down(corrected));
+}
+
+static bool portal_reproject(const PbrtLight *l, Bounds2f b, Vec2f *uv, Vec3f *wi,
+                             Float *jac, bool emitted) {
+    const i32 nx = l->image.width, ny = l->image.height;
+    Float error = pbrt_gamma(8) + cf_fabs(v3_dot(l->portal_frame.x, l->portal_frame.y));
+    Float z = v3_dot(l->portal_frame.z, *wi);
+    if (z > 0 && !portal_near_edge(uv->x, b.pmin.x, b.pmax.x, nx, error / z) &&
+                 !portal_near_edge(uv->y, b.pmin.y, b.pmax.y, ny, error / z))
+        return true;
+
+    // After six residual steps, try the midpoint and both ends of a narrow
+    // overlap, without changing the selected texel or its probability.
+    for (i32 k = 0; k <= 9; ++k) {
+        Vec2f a = *uv, r = *uv;
+        Float direct_jac = 0, ray_jac = 0;
+        bool valid = portal_image_from_render(l, *wi, &a, &direct_jac);
+        Float len = v3_len(*wi);
+        if (len == 1) {
+            r = a;
+            ray_jac = direct_jac;
+        } else
+            valid &= portal_image_from_render(l, v3_div(*wi, len), &r, &ray_jac);
+        i32 mx = portal_miss(uv->x, a.x, r.x, b.pmin.x, b.pmax.x, nx);
+        i32 my = portal_miss(uv->y, a.y, r.y, b.pmin.y, b.pmax.y, ny);
+        if (valid && !mx && !my) {
+            if (k) *jac = emitted ? ray_jac : direct_jac;
+            return true;
+        }
+        if (k == 9) break;
+        Float px = valid && !my ? 0 : error * ny;
+        Float py = valid && !mx ? 0 : error * nx;
+        Vec2f next = vec2(portal_retry(uv->x, a.x, r.x, b.pmin.x, b.pmax.x, nx, mx, px, k),
+                          portal_retry(uv->y, a.y, r.y, b.pmin.y, b.pmax.y, ny, my, py, k));
+        if (next.x == uv->x && next.y == uv->y) {
+            if (k < 6) k = 5;
+            continue;
+        }
+        *uv = next;
+        *wi = portal_render_from_image(l, *uv, jac);
+    }
+    return false;
+}
+
 
 static Float portal_area(const PbrtLight *l) {
     return v3_len(v3_sub(l->portal[1], l->portal[0])) *
@@ -2238,6 +2344,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
             return out;
         Float duv_dw = PBRT_F(0.0);
         Vec3f wi = portal_render_from_image(l, uv, &duv_dw);
+        if (!portal_reproject(l, b, &uv, &wi, &duv_dw, false)) return out;
         if (!(duv_dw > PBRT_F(0.0))) return out;
         Float pdf = map_pdf / duv_dw;
         if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) return out;
@@ -2477,7 +2584,9 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         if (!pbrt_wpc2d_sample(&l->portal_distrib, u1, full, &uv, &map_pdf))
             return out;
         Float duv_dw = PBRT_F(0.0);
-        Vec3f w = v3_neg(portal_render_from_image(l, uv, &duv_dw));
+        Vec3f to_light = portal_render_from_image(l, uv, &duv_dw);
+        if (!portal_reproject(l, full, &uv, &to_light, &duv_dw, true)) return out;
+        Vec3f w = v3_neg(to_light);
         if (!(duv_dw > PBRT_F(0.0))) return out;
         Frame wf = frame_from_z(v3_neg(w));
         Vec2f cd = pbrt_sample_uniform_disk_concentric(u2);

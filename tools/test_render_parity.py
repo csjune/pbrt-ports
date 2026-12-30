@@ -56,6 +56,9 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual(len(table), 26)
                     self.assertEqual([table[0], table[-2]], ['450', '650'])
                     self.assertIn('465.5', table)
+                    if c.name.startswith('spectrum/metal-'):
+                        self.assertIn('"spectrum eta"', c.text)
+                        self.assertIn('"spectrum k"', c.text)
                     if c.name.endswith('/bounds'):
                         file_scene, inline = c.text, c.control
                         other = ['360', table[1], *table, '830', table[-1]]

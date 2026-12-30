@@ -173,8 +173,8 @@ def custom_spectra():
     fog = medium_scene(scatter, POINT).replace('{integrator}', 'Integrator "volpath" "integer maxdepth" 3')
     templates = {
         'glass': room('Material "dielectric" "spectrum eta" {spd}'),
-        'metal-eta': room('Material "conductor" "spectrum eta" {spd} "float k" 2'),
-        'metal-k': room('Material "conductor" "float eta" 0.8 "spectrum k" {spd}'),
+        'metal-eta': room('Material "conductor" "spectrum eta" {spd} "spectrum k" "metal-Ag-k"'),
+        'metal-k': room('Material "conductor" "spectrum eta" "metal-Ag-eta" "spectrum k" {spd}'),
         'diffuse': room('Material "diffuse" "spectrum reflectance" {spd}'),
         'texture': room('Texture "patch" "spectrum" "constant" "spectrum value" {spd}\n'
                         '    Material "diffuse" "texture reflectance" "patch"'),

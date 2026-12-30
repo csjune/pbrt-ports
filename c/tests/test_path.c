@@ -548,25 +548,30 @@ static void test_535_zero_sigma_and_sparse_media(void) {
 
     /* 3c: Real NanoVDB sparse volume (bunny-cloud) crop smoke test -> 0 NaNs */
     char nvdb_scene[512];
-    if (test_scene_path(nvdb_scene, sizeof(nvdb_scene), "bunny-cloud/bunny-cloud.pbrt") &&
-        sys_file_exists(nvdb_scene)) {
+    if (test_scene_asset(nvdb_scene, sizeof(nvdb_scene), "bunny-cloud/bunny-cloud.pbrt")) {
         PbrtSceneOptions nopts = pbrt_scene_options_default();
         nopts.quiet = true;
         nopts.spp_override = 2;
         nopts.has_crop_window = true;
         nopts.crop_window = (Bounds2f){ { 0.42f, 0.42f }, { 0.58f, 0.58f } };
         PbrtScene nsc = {};
-        if (pbrt_scene_build_file(nvdb_scene, &nopts, &nsc, &err)) {
-            PbrtRenderStats nst = {};
-            pbrt_integrate_volpath(&nsc, &nopts, &nst);
-            FilmSummary ns = summarize_film(&nsc.film, nst.splat_scale);
-            c_printf("    #535 NanoVDB bunny-cloud crop mean=(%.4f, %.4f, %.4f) nans=%lld infs=%lld (%.3fs)\n",
-                     (f64)ns.mean_rgb.x, (f64)ns.mean_rgb.y, (f64)ns.mean_rgb.z,
-                     (long long)ns.nan_count, (long long)ns.inf_count, nst.render_time_sec);
-            EXPECT_EQ_I64(ns.nan_count + ns.inf_count, 0);
-            EXPECT_TRUE(ns.mean_rgb.x > 0.01f);
-            pbrt_scene_destroy(&nsc);
+        ok = pbrt_scene_build_file(nvdb_scene, &nopts, &nsc, &err);
+        EXPECT_TRUE(ok);
+        if (!ok) {
+            c_eprintf("    [bunny-cloud] build failed: %s (%s:%u:%u)\n", err.message,
+                      err.loc.filename ? err.loc.filename : nvdb_scene, err.loc.line, err.loc.column);
+            return;
         }
+        PbrtRenderStats nst = {};
+        pbrt_integrate_volpath(&nsc, &nopts, &nst);
+        FilmSummary ns = summarize_film(&nsc.film, nst.splat_scale);
+        c_printf("    #535 NanoVDB bunny-cloud crop mean=(%.4f, %.4f, %.4f) nans=%lld infs=%lld (%.3fs)\n",
+                 (f64)ns.mean_rgb.x, (f64)ns.mean_rgb.y, (f64)ns.mean_rgb.z,
+                 (long long)ns.nan_count, (long long)ns.inf_count, nst.render_time_sec);
+        EXPECT_EQ_I64(nst.samples_completed, ns.n_pixels * nopts.spp_override);
+        EXPECT_EQ_I64(ns.nan_count + ns.inf_count, 0);
+        EXPECT_TRUE(ns.mean_rgb.x > 0.01f);
+        pbrt_scene_destroy(&nsc);
     }
 }
 

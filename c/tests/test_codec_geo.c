@@ -557,8 +557,7 @@ static void test_ply_displace_fp64_precision(void) {
 
 static void test_ply_real_files(void) {
     char bistro_ply[512];
-    if (test_scene_path(bistro_ply, sizeof(bistro_ply), "bistro/geometry/mesh_00010.ply") &&
-        sys_file_exists(bistro_ply)) {
+    if (test_scene_asset(bistro_ply, sizeof(bistro_ply), "bistro/geometry/mesh_00010.ply")) {
         CTriQuadMesh m = {};
         EXPECT_TRUE(c_ply_read(bistro_ply, &m));
         EXPECT_TRUE(m.n_verts > 0 && (m.n_tris > 0 || m.n_quads > 0));
@@ -569,8 +568,7 @@ static void test_ply_real_files(void) {
 
 #ifndef STUB_GZIP
     char ganesha_gz[512];
-    if (test_scene_path(ganesha_gz, sizeof(ganesha_gz), "ganesha/geometry/ganesha.ply.gz") &&
-        sys_file_exists(ganesha_gz)) {
+    if (test_scene_asset(ganesha_gz, sizeof(ganesha_gz), "ganesha/geometry/ganesha.ply.gz")) {
         f64 t0 = sys_time_sec();
         CTriQuadMesh m = {};
         EXPECT_TRUE(c_ply_read(ganesha_gz, &m));
@@ -902,10 +900,6 @@ static void test_nanovdb_majorant_8corner(void) {
 
 #ifndef STUB_GZIP
 static void verify_real_nvdb(const char *label, const char *path, const char *grid_name, bool build_maj) {
-    if (!sys_file_exists(path)) {
-        c_printf("    [SKIP] missing %s\n", path);
-        return;
-    }
     f64 t0 = sys_time_sec();
     CNanoVdbGrid *g = c_nanovdb_load(path, grid_name);
     f64 t_load = sys_time_sec() - t0;
@@ -983,9 +977,9 @@ static void verify_real_nvdb(const char *label, const char *path, const char *gr
 
 static void test_nanovdb_real_production(void) {
     char bunny_path[512], wdas_path[512], fire_path[512];
-    bool has_bunny = test_scene_path(bunny_path, sizeof(bunny_path), "bunny-cloud/bunny_cloud.nvdb");
-    bool has_wdas  = test_scene_path(wdas_path, sizeof(wdas_path), "disney-cloud/wdas_cloud_quarter.nvdb");
-    bool has_fire  = test_scene_path(fire_path, sizeof(fire_path), "explosion/fire.nvdb");
+    bool has_bunny = test_scene_asset(bunny_path, sizeof(bunny_path), "bunny-cloud/bunny_cloud.nvdb");
+    bool has_wdas  = test_scene_asset(wdas_path, sizeof(wdas_path), "disney-cloud/wdas_cloud_quarter.nvdb");
+    bool has_fire  = test_scene_asset(fire_path, sizeof(fire_path), "explosion/fire.nvdb");
     if (!has_bunny && !has_wdas && !has_fire)
         return;
     sys_parallel_init(0);

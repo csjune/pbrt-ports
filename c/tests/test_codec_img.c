@@ -400,7 +400,7 @@ static void test_png_real_scenes(void) {
     };
     char path[512];
     for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
-        if (!test_scene_path(path, sizeof(path), cases[i].rel) || !sys_file_exists(path))
+        if (!test_scene_asset(path, sizeof(path), cases[i].rel))
             continue;
         CImage img = {};
         EXPECT_TRUE(c_image_read(path, CIMG_ENC_AUTO, 0.0f, &img));
@@ -806,7 +806,7 @@ static void test_exr_real_scenes(void) {
 
     char path[512];
     for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
-        if (!test_scene_path(path, sizeof(path), cases[i].rel) || !sys_file_exists(path))
+        if (!test_scene_asset(path, sizeof(path), cases[i].rel))
             continue;
         CImage img = {};
         f64 t0 = sys_time_sec();

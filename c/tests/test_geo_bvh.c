@@ -2403,10 +2403,6 @@ static void test_bvh_probe_bssrdf(void) {
 
 static void bench_real_ply_mesh(const char *label, const char *path,
                                 i32 n_verify_rays, i32 n_bench_rays) {
-    if (!sys_file_exists(path)) {
-        c_printf("    [SKIP] missing %s\n", path);
-        return;
-    }
     f64 t0 = sys_time_sec();
     CTriQuadMesh tq = {};
     EXPECT_TRUE(c_ply_read(path, &tq));
@@ -2528,9 +2524,9 @@ static void bench_real_ply_mesh(const char *label, const char *path,
 
 static void test_real_mesh_smoke_and_speed(void) {
     char bistro_path[512], ganesha_path[512];
-    bool has_bistro  = test_scene_path(bistro_path, sizeof(bistro_path),
+    bool has_bistro  = test_scene_asset(bistro_path, sizeof(bistro_path),
                                        "bistro/geometry/mesh_00010.ply");
-    bool has_ganesha = test_scene_path(ganesha_path, sizeof(ganesha_path),
+    bool has_ganesha = test_scene_asset(ganesha_path, sizeof(ganesha_path),
                                        "ganesha/geometry/ganesha.ply.gz");
     if (!has_bistro && !has_ganesha)
         return;

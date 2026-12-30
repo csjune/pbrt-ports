@@ -409,8 +409,7 @@ static void test_procedural_and_real_textures(void) {
 
     /* Real EXR & PNG textures from pbrt-v4-scenes if present on disk */
     char exr_path[512], png_path[512];
-    if (test_scene_path(exr_path, sizeof(exr_path), "barcelona-pavilion/textures/sky.exr") &&
-        sys_file_exists(exr_path)) {
+    if (test_scene_asset(exr_path, sizeof(exr_path), "barcelona-pavilion/textures/sky.exr")) {
         PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
         opt.encoding = CIMG_ENC_LINEAR;
         i32 mm_exr = pbrt_tex_store_load_mipmap(&store, exr_path, opt);
@@ -420,8 +419,7 @@ static void test_procedural_and_real_textures(void) {
         SampledSpectrum sky = pbrt_tex_eval_spectrum(&store, stex, &ctx, &swl);
         EXPECT_TRUE(!spec_has_nan(sky) && spec_max_comp(sky) > PBRT_F(0.0));
     }
-    if (test_scene_path(png_path, sizeof(png_path), "barcelona-pavilion/textures/Mies-BCN_M01.png") &&
-        sys_file_exists(png_path)) {
+    if (test_scene_asset(png_path, sizeof(png_path), "barcelona-pavilion/textures/Mies-BCN_M01.png")) {
         PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
         opt.encoding = CIMG_ENC_AUTO;
         i32 mm_png = pbrt_tex_store_load_mipmap(&store, png_path, opt);
@@ -2020,8 +2018,7 @@ static void test_realistic_camera(void) {
 
     /* 2. Real lens .dat from pbrt-v4-scenes: dgauss.50mm.dat */
     char dgauss_path[512];
-    if (test_scene_path(dgauss_path, sizeof(dgauss_path), "lenses/dgauss.50mm.dat") &&
-        sys_file_exists(dgauss_path)) {
+    if (test_scene_asset(dgauss_path, sizeof(dgauss_path), "lenses/dgauss.50mm.dat")) {
         PbrtCamera dcam;
         EXPECT_TRUE(pbrt_camera_init_realistic_from_file(&dcam, &id_xf, &film, PBRT_F(0.0), PBRT_F(1.0), -1,
                                                          dgauss_path, PBRT_F(5.0), PBRT_F(20.0)));

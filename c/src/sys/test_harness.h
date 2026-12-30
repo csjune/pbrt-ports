@@ -51,6 +51,21 @@ static inline bool test_scene_path(char *buf, usize cap, const char *rel) {
     return true;
 }
 
+/* Optional scene inputs must be visible in the log even when a test
+ * also has synthetic cases or other assets that can still run. */
+static inline bool test_scene_asset(char *buf, usize cap, const char *rel) {
+    if (test_scene_path(buf, cap, rel)) {
+        if (sys_file_exists(buf))
+            return true;
+    } else if (test_scenes_dir()) {
+        c_eprintf("    FAIL asset path too long: %s\n", rel);
+        g_cur_failed = true;
+        return false;
+    }
+    c_printf("    [SKIP] missing %s\n", rel);
+    return false;
+}
+
 #define TEST_RUN(name)                                             \
     do {                                                           \
         g_cur_failed = false;                                      \

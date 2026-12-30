@@ -757,7 +757,13 @@ public sealed class ExhaustiveLightSampler : LightSampler
 
     public override bool TrySample(in LightSampleContext ctx, Float u, out SampledLight sampled)
     {
-        Float pInfinite = (Float)infiniteLights.Count / (Float)(infiniteLights.Count + (lightBounds.Count > 0 ? 1 : 0));
+        int groups = infiniteLights.Count + (lightBounds.Count > 0 ? 1 : 0);
+        if (groups == 0)
+        {
+            sampled = default;
+            return false;
+        }
+        Float pInfinite = (Float)infiniteLights.Count / groups;
 
         // Note: shared with BVH light sampler...
         if (u < pInfinite)
@@ -811,9 +817,10 @@ public sealed class ExhaustiveLightSampler : LightSampler
             if (ReferenceEquals(light, boundedLights[i]))
                 lightImportance = importance;
         }
-        // (pbrt computes this in double.)
-        Float pdf = (Float)(lightImportance / importanceSum * (1.0 - pInfinite));
-        return pdf;
+        // A zero-weight reservoir has no sample, even if the infinite group is active.
+        if (!(importanceSum > 0))
+            return 0;
+        return (Float)(lightImportance / importanceSum * (1.0 - pInfinite));
     }
 
     public override bool TrySample(Float u, out SampledLight sampled)

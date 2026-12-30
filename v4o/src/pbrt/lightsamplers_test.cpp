@@ -149,6 +149,30 @@ TEST(BVHLightSampling, InfiniteGroupPMFMatchesSample) {
     EXPECT_EQ(other->p, exhaustive.PMF(ctx, other->light));
 }
 
+TEST(ExhaustiveLightSampling, ZeroImportanceHasZeroPMF) {
+    ConstantSpectrum white(1);
+    PointLight black(Transform(), MediumInterface(), &white, 0);
+    DistantLight sun(Transform(), &white, 1);
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 2)), Normal3f(), Normal3f());
+    std::vector<Light> lights;
+    ExhaustiveLightSampler empty(lights, Allocator());
+    EXPECT_FALSE(bool(empty.Sample(ctx, 0)));
+    lights.push_back(&black);
+    ExhaustiveLightSampler dark(lights, Allocator());
+    EXPECT_FALSE(bool(dark.Sample(ctx, 0)));
+    EXPECT_EQ(Float(0), dark.PMF(ctx, &black));
+
+    // The unbounded group can still be sampled when the finite group is dark.
+    lights.push_back(&sun);
+    ExhaustiveLightSampler mixed(lights, Allocator());
+    EXPECT_FALSE(bool(mixed.Sample(ctx, Float(0.75))));
+    EXPECT_EQ(Float(0), mixed.PMF(ctx, &black));
+    auto sample = mixed.Sample(ctx, Float(0.25));
+    ASSERT_TRUE(bool(sample));
+    EXPECT_EQ(Float(0.5), sample->p);
+    EXPECT_EQ(sample->p, mixed.PMF(ctx, &sun));
+}
+
 TEST(BVHLightSampling, RejectedRootHasZeroPMF) {
     ConstantSpectrum white(1);
     PointLight point(Transform(), MediumInterface(), &white, 1);

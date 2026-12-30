@@ -279,6 +279,8 @@ ExhaustiveLightSampler::ExhaustiveLightSampler(pstd::span<const Light> lights,
 
 PBRT_CPU_GPU pstd::optional<SampledLight> ExhaustiveLightSampler::Sample(const LightSampleContext &ctx,
                                                             Float u) const {
+    if (infiniteLights.empty() && lightBounds.empty())
+        return {};
     Float pInfinite = Float(infiniteLights.size()) /
                       Float(infiniteLights.size() + (!lightBounds.empty() ? 1 : 0));
 
@@ -321,8 +323,10 @@ PBRT_CPU_GPU Float ExhaustiveLightSampler::PMF(const LightSampleContext &ctx, Li
         if (light == boundedLights[i])
             lightImportance = importance;
     }
-    Float pdf = lightImportance / importanceSum * (1. - pInfinite);
-    return pdf;
+    // A zero-weight reservoir has no sample, even if the infinite group is active.
+    if (!(importanceSum > 0))
+        return 0;
+    return lightImportance / importanceSum * (1. - pInfinite);
 }
 
 std::string ExhaustiveLightSampler::ToString() const {

@@ -135,6 +135,27 @@ public class LightSamplersTests
     }
 
     [Fact]
+    public void ExhaustiveZeroImportanceHasZeroPMF()
+    {
+        ConstantSpectrum white = new(1);
+        PointLight black = new(new Transform(), default, white, 0);
+        DistantLight sun = new(new Transform(), white, 1);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 2)), default, default);
+        ExhaustiveLightSampler empty = new([]);
+        Assert.False(empty.TrySample(ctx, 0, out _));
+        ExhaustiveLightSampler dark = new([black]);
+        Assert.False(dark.TrySample(ctx, 0, out _));
+        Assert.Equal((Float)0, dark.PMF(ctx, black));
+
+        ExhaustiveLightSampler mixed = new([black, sun]);
+        Assert.False(mixed.TrySample(ctx, 0.75f, out _));
+        Assert.Equal((Float)0, mixed.PMF(ctx, black));
+        Assert.True(mixed.TrySample(ctx, 0.25f, out SampledLight sample));
+        Assert.Equal((Float)0.5, sample.p);
+        Assert.Equal(sample.p, mixed.PMF(ctx, sun));
+    }
+
+    [Fact]
     public void RejectedRootHasZeroPMF()
     {
         PointLight point = new(new Transform(), default, new ConstantSpectrum(1), 1);

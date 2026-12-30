@@ -1014,6 +1014,10 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
           lml lint
           lml test
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python tools/gen_fp64.py build-double/project
+            (cd build-double/project && lml lint && lml test)
+          fi
           lml build
           for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
             (cd "apps/$app" && lml lint && lml build)

@@ -842,9 +842,9 @@ inline fn mipLevel(n_levels: i32, width: Float) Float {
 }
 
 fn sincFloat(x_in: Float) Float {
-    const x = m.cfFabs(x_in);
-    if (x < 1e-5) return 1.0;
-    return m.cfSin(types.pi * x) / (types.pi * x);
+    const x = x_in * types.pi;
+    if (1.0 - x * x == 1.0) return 1.0;
+    return m.cfSin(x) / x;
 }
 
 fn windowedSinc(x: Float, radius: Float, tau: Float) Float {
@@ -860,10 +860,10 @@ const ResampleWeight = struct {
 fn computeResampleWeights(allocator: std.mem.Allocator, old_res: i32, new_res: i32) ![]ResampleWeight {
     const wt = try allocator.alloc(ResampleWeight, @intCast(new_res));
     const filter_width: Float = 2.0;
-    const old_f: Float = @floatFromInt(old_res);
-    const new_f: Float = @floatFromInt(new_res);
+    const old_f: f32 = @floatFromInt(old_res);
+    const new_f: f32 = @floatFromInt(new_res);
     for (0..@as(usize, @intCast(new_res))) |idx| {
-        const center = (@as(Float, @floatFromInt(idx)) + 0.5) * old_f / new_f;
+        const center: Float = (@as(f32, @floatFromInt(idx)) + 0.5) * old_f / new_f;
         const ft: i32 = @intFromFloat(m.cfFloor((center - filter_width) + 0.5));
         wt[idx].first_texel = ft;
         var sum: Float = 0.0;
@@ -1000,10 +1000,10 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                     } else {
                         for (0..dnc) |k| {
                             const ki: i32 = @intCast(k);
-                            const v0 = if (ki == ach) (@as(Float, @floatFromInt(s0[k])) / 255.0) else lut[s0[k]];
-                            const v1 = if (ki == ach) (@as(Float, @floatFromInt(s1[k])) / 255.0) else lut[s1[k]];
-                            const v2 = if (ki == ach) (@as(Float, @floatFromInt(s2[k])) / 255.0) else lut[s2[k]];
-                            const v3 = if (ki == ach) (@as(Float, @floatFromInt(s3[k])) / 255.0) else lut[s3[k]];
+                            const v0 = if (ki == ach) (@as(f32, @floatFromInt(s0[k])) / 255.0) else lut[s0[k]];
+                            const v1 = if (ki == ach) (@as(f32, @floatFromInt(s1[k])) / 255.0) else lut[s1[k]];
+                            const v2 = if (ki == ach) (@as(f32, @floatFromInt(s2[k])) / 255.0) else lut[s2[k]];
+                            const v3 = if (ki == ach) (@as(f32, @floatFromInt(s3[k])) / 255.0) else lut[s3[k]];
                             dst[k] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
                         }
                     }
@@ -1016,7 +1016,7 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                         const w = rw.weight[j];
                         for (0..dnc) |k| {
                             const ki: i32 = @intCast(k);
-                            dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
+                            dst[k] += w * (if (ki == ach) (@as(f32, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
                         }
                     }
                 }
@@ -1090,7 +1090,7 @@ fn mipResampleXRows(c: *const MipResampleXCtx, y0: usize, y1: usize) void {
                     const sp = src_u8[off..];
                     for (0..dnc) |k| {
                         const ki: i32 = @intCast(k);
-                        dst[k] += w * (if (ki == ach) (@as(Float, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
+                        dst[k] += w * (if (ki == ach) (@as(f32, @floatFromInt(sp[k])) / 255.0) else lut[sp[k]]);
                     }
                 } else {
                     const sp = c.src.?[off..];
@@ -1145,8 +1145,8 @@ fn mipResampleYRows(c: *const MipResampleYCtx, y0: usize, y1: usize) void {
             const w2 = wts[2];
             const w3 = wts[3];
             for (0..row_floats) |idx| {
-                const v = w0 * r0[idx] + w1 * r1[idx] + w2 * r2[idx] + w3 * r3[idx];
-                drow[idx] = if (v > 0.0) v else 0.0;
+                const v = w0 * @as(f32, @floatCast(r0[idx])) + w1 * @as(f32, @floatCast(r1[idx])) + w2 * @as(f32, @floatCast(r2[idx])) + w3 * @as(f32, @floatCast(r3[idx]));
+                drow[idx] = if (v > 0.0) @as(f32, @floatCast(v)) else 0.0;
             }
         }
         return;
@@ -1162,10 +1162,10 @@ fn mipResampleYRows(c: *const MipResampleYCtx, y0: usize, y1: usize) void {
                 if (!wrapCoord2D(&ox, &oy, w, sh, c.wrap_x, c.wrap_y)) continue;
                 const src = c.src[(@as(usize, @intCast(oy)) * w_u + @as(usize, @intCast(ox))) * nc ..];
                 const wgt = c.weights[y].weight[j];
-                for (0..nc) |k| dst[k] += wgt * src[k];
+                for (0..nc) |k| dst[k] += wgt * @as(f32, @floatCast(src[k]));
             }
             for (0..nc) |k| {
-                if (dst[k] < 0.0) dst[k] = 0.0;
+                dst[k] = if (dst[k] > 0.0) @as(f32, @floatCast(dst[k])) else 0.0;
             }
         }
     }
@@ -1394,7 +1394,7 @@ pub const MIPMap = struct {
     }
 
     pub fn initFromFile(allocator: std.mem.Allocator, path: []const u8, opt: MIPMapOptions) !MIPMap {
-        var img = try codec.readImageCompact(allocator, path, opt.encoding, @floatCast(opt.gamma));
+        var img = try codec.readImageCompact(allocator, path, opt.encoding, opt.gamma);
         defer img.deinit(allocator);
         return initFromImageConsume(allocator, &img, opt);
     }
@@ -1544,24 +1544,23 @@ pub const MIPMap = struct {
         errdefer if (resampled_f32) |b| allocator.free(b);
 
         if (w0 != img.width or h0 != img.height) {
-            const is_oct = (opt.wrap_x == .octahedral and opt.wrap_y == .octahedral);
-            const do_x = (w0 != img.width) or is_oct or (img.n_channels != nc);
-            const do_y = (h0 != img.height) or is_oct;
-
-            var tmp: ?[]Float = null;
-            errdefer if (tmp) |b| allocator.free(b);
-
-            if (do_x) {
+            // FloatResizeUp runs both passes, storing the inputs and outputs of
+            // each pass as f32 even when only one dimension needs enlargement.
+            const tmp = try allocator.alloc(Float, w0_u * @as(usize, @intCast(img.height)) * nc_u);
+            defer allocator.free(tmp);
+            {
+                var resize_lut: [256]Float = undefined;
+                if (lv0_src_u8 != null) {
+                    for (mm.u8_lut, 0..) |v, i| resize_lut[i] = @as(f32, @floatCast(v));
+                }
                 const s_weights = try computeResampleWeights(allocator, img.width, w0);
                 defer allocator.free(s_weights);
-                const tmp_buf = try allocator.alloc(Float, w0_u * @as(usize, @intCast(img.height)) * nc_u);
-                tmp = tmp_buf;
                 const rx_ctx = MipResampleXCtx{
                     .src = img_pixels_float,
                     .src_u8 = lv0_src_u8,
-                    .u8_lut = &mm.u8_lut,
+                    .u8_lut = &resize_lut,
                     .alpha_ch = alpha_ch,
-                    .dst = tmp_buf,
+                    .dst = tmp,
                     .weights = s_weights,
                     .src_w = img.width,
                     .src_h = img.height,
@@ -1578,23 +1577,13 @@ pub const MIPMap = struct {
                 }
             }
 
-            if (do_y) {
+            {
                 const t_weights = try computeResampleWeights(allocator, img.height, h0);
                 defer allocator.free(t_weights);
-                if (!do_x and lv0_src_u8 != null) {
-                    // Vertical-only resize still needs linear pixels before filtering.
-                    const count = w0_u * @as(usize, @intCast(img.height)) * nc_u;
-                    const tmp_buf = try allocator.alloc(Float, count);
-                    const su8 = lv0_src_u8.?;
-                    for (0..count) |idx| {
-                        tmp_buf[idx] = mipDecodeU8(su8[idx], @intCast(idx % nc_u), alpha_ch, &mm.u8_lut);
-                    }
-                    tmp = tmp_buf;
-                }
                 const resamp = try allocator.alloc(Float, w0_u * h0_u * nc_u);
                 resampled_f32 = resamp;
                 const ry_ctx = MipResampleYCtx{
-                    .src = tmp orelse img_pixels_float.?,
+                    .src = tmp,
                     .dst = resamp,
                     .weights = t_weights,
                     .w = w0,
@@ -1609,22 +1598,7 @@ pub const MIPMap = struct {
                 } else {
                     mipResampleYRows(&ry_ctx, 0, h0_u);
                 }
-                if (tmp) |b| {
-                    allocator.free(b);
-                    tmp = null;
-                }
                 lv0_src_f32 = resamp;
-                lv0_src_u8 = null;
-                lv0_src_nc = nc;
-            } else {
-                // Only X resampled: clamp negative Lanczos ringing before reduction.
-                const tmp_buf = tmp.?;
-                for (tmp_buf) |*v| {
-                    if (v.* < 0.0) v.* = 0.0;
-                }
-                resampled_f32 = tmp_buf;
-                tmp = null;
-                lv0_src_f32 = tmp_buf;
                 lv0_src_u8 = null;
                 lv0_src_nc = nc;
             }
@@ -3738,6 +3712,33 @@ test "sRGB displacement decodes bytes, interpolates and encodes the next mip" {
     // same side of the byte boundary in both precisions.
     try std.testing.expectEqual(@as(u8, 138), mm.levels[1].data.u8[0]);
     try std.testing.expectEqual(@as(Float, 0x1.d828981b3f4bap-3), v);
+}
+
+test "MIPMap applies both f32 resampling passes when one axis is power of two" {
+    const alloc = std.testing.allocator;
+    var values = [_]f32{ 0.25, 0.75, 0.5, 1, 0, 0.125 };
+    var opt = MIPMapOptions.default();
+    opt.wrap_x = .repeat;
+    opt.wrap_y = .repeat;
+    opt.filter_mode = .point;
+    for (0..2) |vertical| {
+        const image = codec.Image{
+            .width = if (vertical == 0) 3 else 2,
+            .height = if (vertical == 0) 2 else 3,
+            .n_channels = 1,
+            .fmt = .float,
+            .pixels_f32 = &values,
+        };
+        var mm = try MIPMap.initFromImage(alloc, &image, opt);
+        defer mm.deinit(alloc);
+        const zero = Vec2.init(0, 0);
+        const v = mm.lookupFloat(Vec2.init(0.125, 0.125), zero, zero);
+        const bits: [2]types.FloatBits = if (Float == f64)
+            .{ 0x3fcf0f76c0000000, 0x3fcac6e960000000 }
+        else
+            .{ 0x3e787bb3, 0x3e563749 };
+        try std.testing.expectEqual(bits[vertical], @as(types.FloatBits, @bitCast(v)));
+    }
 }
 
 test "MIPMap parallel NPOT U8/F32 paths, X-only/Y-only resize, gamma/linear U8, channels & Ptex store" {

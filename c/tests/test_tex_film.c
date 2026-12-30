@@ -231,6 +231,28 @@ static void test_mipmap_level0_normal_unblurred(void) {
     sys_free(img.pixels_f32);
 }
 
+static void test_mipmap_resize_one_axis(void) {
+    /* Both f32 filter passes are required even when one size is unchanged. */
+    f32 pixels[] = { 0.25f, 0.75f, 0.5f, 1.f, 0.f, 0.125f };
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.filter_mode = PBRT_FILTER_POINT;
+    opt.wrap_x = opt.wrap_y = PBRT_WRAP_REPEAT;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const FloatBits bits[] = { 0x3fcf0f76c0000000, 0x3fcac6e960000000 };
+#else
+    const FloatBits bits[] = { 0x3e787bb3, 0x3e563749 };
+#endif
+    for (int vertical = 0; vertical < 2; ++vertical) {
+        CImage img = { .width = vertical ? 2 : 3, .height = vertical ? 3 : 2,
+                       .n_channels = 1, .fmt = CIMG_FMT_FLOAT, .pixels_f32 = pixels };
+        PbrtMIPMap mm;
+        EXPECT_TRUE(pbrt_mipmap_init_from_image(&mm, &img, opt));
+        Float value = pbrt_mipmap_lookup_float(&mm, vec2(0.125, 0.125), vec2(0, 0), vec2(0, 0));
+        EXPECT_TRUE(Float_to_bits(value) == bits[vertical]);
+        pbrt_mipmap_destroy(&mm);
+    }
+}
+
 static void test_bilerp_cpu_rounding(void) {
     union { u32 u; f32 f; } v0 = { .u = 0x3f7b74c6u }, v1 = { .u = 0x3f7b74c6u },
                             v2 = { .u = 0x3f3ce7b5u }, v3 = { .u = 0x3f391a26u },
@@ -1895,6 +1917,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(disable_image_textures);
     TEST_RUN(iss51_point_filter_and_motion_bounds);
+    TEST_RUN(mipmap_resize_one_axis);
     TEST_RUN(bilerp_cpu_rounding);
     TEST_RUN(image_mapping_derivatives);
     TEST_RUN(procedural_and_real_textures);

@@ -940,7 +940,7 @@ bool c_hdr_read_mem(const u8 *data, usize len, CImage *out) {
 // Unified Auto-Dispatcher: c_image_read / c_image_write
 // ============================================================================
 
-static bool image_read_impl(const char *path, CImgEncoding enc, f32 gamma, bool compact, CImage *out) {
+static bool image_read_impl(const char *path, CImgEncoding enc, Float gamma, bool compact, CImage *out) {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -997,7 +997,7 @@ bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
     return image_read_impl(path, enc, gamma, false, out);
 }
 
-bool c_image_read_compact(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
+bool c_image_read_compact(const char *path, CImgEncoding enc, Float gamma, CImage *out) {
     return image_read_impl(path, enc, gamma, true, out);
 }
 

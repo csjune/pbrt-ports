@@ -74,12 +74,12 @@ void c_image_free(CImage *img);
 // Auto-dispatch by extension / magic bytes (PNG, EXR, PFM, QOI, TGA, HDR)
 bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
 // The MIPMap reader retains PNG source texels as U8 or linear Half values.
-bool c_image_read_compact(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
+bool c_image_read_compact(const char *path, CImgEncoding enc, Float gamma, CImage *out);
 bool c_image_write(const char *path, const CImage *img);
 
 // Format-specific readers & writers
 bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
-bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
+bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, Float gamma, CImage *out);
 bool c_png_write(const char *path, const CImage *img);
 bool c_pfm_read_mem(const u8 *data, usize len, CImage *out);
 bool c_pfm_write(const char *path, const CImage *img);

@@ -88,12 +88,6 @@ PBRT_INLINE void write_be32(u8 *p, u32 v) {
     p[3] = (u8)(v & 0xFFu);
 }
 
-PBRT_INLINE f32 srgb_to_linear_f32(f32 x) {
-    if (x <= 0.04045f)
-        return x * (1.0f / 12.92f);
-    return c_powf((x + 0.055f) * (1.0f / 1.055f), 2.4f);
-}
-
 PBRT_INLINE u8 linear_to_srgb_u8(f32 x) {
     if (x <= 0.0f || c_isnanf(x))
         return 0;
@@ -469,13 +463,23 @@ static bool png_unfilter_row_into(u8 *dst, const u8 *src, const u8 *prev,
     }
 }
 
-PBRT_INLINE f32 decode_color_u16(u16 v, CImgEncoding enc, f32 gamma) {
-    f32 x = (f32)v * (1.0f / 65535.0f);
-    if (enc == CIMG_ENC_LINEAR)
-        return x;
-    if (enc == CIMG_ENC_GAMMA)
-        return x <= 0.0f ? 0.0f : c_powf(x, gamma);
-    return srgb_to_linear_f32(x);
+// Match the renderer's single-precision minimax sRGB curve before narrowing
+// a 16-bit channel to half. Gamma decoding uses renderer precision.
+PBRT_INLINE f32 decode_color_u16(u16 v, CImgEncoding enc, Float gamma) {
+    Float u = (Float)v / PBRT_F(65535.0);
+    if (enc == CIMG_ENC_LINEAR) return (f32)u;
+    if (enc == CIMG_ENC_GAMMA) return v ? (f32)cf_pow(u, gamma) : 0.f;
+    f32 x = (f32)u;
+    if (x <= 0.04045f) return x * (1.f / 12.92f);
+    f32 p = c_fmaf(x, -36.04572663838034f, -47.46726633009393f);
+    p = c_fmaf(x, p, -11.199318357635072f);
+    p = c_fmaf(x, p, -0.7386328024653209f);
+    p = c_fmaf(x, p, -0.0163933279112946f);
+    f32 q = x - 18.225745396846637f;
+    q = c_fmaf(x, q, -59.096406619244426f);
+    q = c_fmaf(x, q, -19.140923959601675f);
+    q = c_fmaf(x, q, -0.004261480793199332f);
+    return p / q * x;
 }
 
 static bool png_decode_pass(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
@@ -484,11 +488,10 @@ static bool png_decode_pass(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
                             const u8 palette[256][3], u32 palette_len,
                             bool has_trns, const u8 trns_alpha[256],
                             u16 trns_gray, u16 trns_r, u16 trns_g, u16 trns_b,
-                            CImgEncoding enc, f32 gamma,
+                            CImgEncoding enc, Float gamma,
                             const f32 color_lut8[256],
                             i32 full_w, i32 out_ch, f32 *dst_f32) {
     constexpr f32 INV255   = 1.0f / 255.0f;
-    constexpr f32 INV65535 = 1.0f / 65535.0f;
 
     for (i32 py = 0; py < ph; ++py) {
         const u8 *row = src + (usize)py * src_row_stride + 1;
@@ -580,7 +583,7 @@ static bool png_decode_pass(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
                     u16 g = read_be16(s + 0), a = read_be16(s + 2);
                     f32 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
                     dp[0] = decode_color_u16(g, enc, gamma);
-                    dp[1] = (f32)a * INV65535;
+                    dp[1] = (f32)a / 65535.0f;
                 }
             } else if (color_type == 6) {
                 for (i32 px = 0; px < pw; ++px) {
@@ -591,7 +594,7 @@ static bool png_decode_pass(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
                     dp[0] = decode_color_u16(r, enc, gamma);
                     dp[1] = decode_color_u16(g, enc, gamma);
                     dp[2] = decode_color_u16(b, enc, gamma);
-                    dp[3] = (f32)a * INV65535;
+                    dp[3] = (f32)a / 65535.0f;
                 }
             }
         } else {
@@ -694,7 +697,7 @@ static bool png_decode_pass_u8(const u8 *src, usize src_row_stride, i32 pw, i32 
     return true;
 }
 
-static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 gamma,
+static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, Float gamma,
                               bool keep_u8, CImage *out) {
     if (!out)
         return false;
@@ -1077,7 +1080,7 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
     return png_read_mem_impl(data, len, enc, gamma, false, out);
 }
 
-bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, Float gamma, CImage *out) {
     return png_read_mem_impl(data, len, enc, gamma, true, out);
 }
 

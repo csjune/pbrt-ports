@@ -1,6 +1,7 @@
 // zig/src/codec/codec.zig — Unified Zero-CRT codec hub (deflate/gzip, PNG/EXR/PFM/QOI/TGA/HDR, Ptex, PLY, NanoVDB).
 // Mirrors c/src/codec/codec.h and the auto-dispatch c_image_read / c_image_read_compact / c_image_write in c/src/codec/img_pfm.c.
 const std = @import("std");
+const Float = @import("../sys/types.zig").Float;
 const fs = @import("../sys/fs.zig");
 
 pub const types = @import("types.zig");
@@ -37,7 +38,7 @@ fn readImageImpl(
     allocator: std.mem.Allocator,
     path: []const u8,
     enc: types.ImgEncoding,
-    gamma: f32,
+    gamma: Float,
     comptime compact: bool,
 ) !types.Image {
     var mapped = try fs.MappedFile.open(allocator, path);
@@ -53,11 +54,11 @@ fn readImageImpl(
         return if (compact)
             img_png.readMemU8(allocator, data, enc, gamma)
         else
-            img_png.readMem(allocator, data, enc, gamma);
+            img_png.readMem(allocator, data, enc, @floatCast(gamma));
     } else if (data.len >= 4 and data[0] == 0x76 and data[1] == 0x2F and data[2] == 0x31 and data[3] == 0x01) {
         return img_exr.readMem(allocator, data);
     } else if (data.len >= 4 and std.mem.eql(u8, data[0..4], "qoif")) {
-        return img_pfm.readQoiMemImpl(allocator, data, enc, gamma, compact);
+        return img_pfm.readQoiMemImpl(allocator, data, enc, @floatCast(gamma), compact);
     } else if (data.len >= 3 and data[0] == 'P' and (data[1] == 'F' or data[1] == 'f') and isWs(data[2])) {
         return img_pfm.readPfmMem(allocator, data);
     } else if ((data.len >= 10 and std.mem.eql(u8, data[0..10], "#?RADIANCE")) or
@@ -65,23 +66,23 @@ fn readImageImpl(
     {
         return img_pfm.readHdrMem(allocator, data);
     } else if (fs.endsWithIgnoreCase(path, ".tga")) {
-        return img_pfm.readTgaMemImpl(allocator, data, enc, gamma, compact);
+        return img_pfm.readTgaMemImpl(allocator, data, enc, @floatCast(gamma), compact);
     } else if (fs.endsWithIgnoreCase(path, ".png")) {
         return if (compact)
             img_png.readMemU8(allocator, data, enc, gamma)
         else
-            img_png.readMem(allocator, data, enc, gamma);
+            img_png.readMem(allocator, data, enc, @floatCast(gamma));
     } else if (fs.endsWithIgnoreCase(path, ".exr")) {
         return img_exr.readMem(allocator, data);
     } else if (fs.endsWithIgnoreCase(path, ".pfm")) {
         return img_pfm.readPfmMem(allocator, data);
     } else if (fs.endsWithIgnoreCase(path, ".qoi")) {
-        return img_pfm.readQoiMemImpl(allocator, data, enc, gamma, compact);
+        return img_pfm.readQoiMemImpl(allocator, data, enc, @floatCast(gamma), compact);
     } else if (fs.endsWithIgnoreCase(path, ".hdr") or fs.endsWithIgnoreCase(path, ".pic")) {
         return img_pfm.readHdrMem(allocator, data);
     } else {
         // Last resort: try TGA
-        return img_pfm.readTgaMemImpl(allocator, data, enc, gamma, compact);
+        return img_pfm.readTgaMemImpl(allocator, data, enc, @floatCast(gamma), compact);
     }
 }
 
@@ -91,7 +92,7 @@ pub fn readImage(allocator: std.mem.Allocator, path: []const u8, enc: types.ImgE
 }
 
 /// Compact image reader for MIPMap loading: keeps 8-bit PNGs in pixels_u8 (zero f32 expansion).
-pub fn readImageCompact(allocator: std.mem.Allocator, path: []const u8, enc: types.ImgEncoding, gamma: f32) !types.Image {
+pub fn readImageCompact(allocator: std.mem.Allocator, path: []const u8, enc: types.ImgEncoding, gamma: Float) !types.Image {
     return readImageImpl(allocator, path, enc, gamma, true);
 }
 

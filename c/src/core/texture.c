@@ -478,9 +478,9 @@ PBRT_INLINE Float mip_level(i32 n_levels, Float width) {
 }
 
 static Float sinc_f32(Float x) {
-    x = cf_fabs(x);
-    if (x < PBRT_F(1e-5)) return PBRT_F(1.0);
-    return cf_sin(PBRT_PI * x) / (PBRT_PI * x);
+    x *= PBRT_PI;
+    if (PBRT_F(1.0) - x * x == PBRT_F(1.0)) return PBRT_F(1.0);
+    return cf_sin(x) / x;
 }
 
 static Float windowed_sinc(Float x, Float radius, Float tau) {
@@ -498,7 +498,7 @@ static ResampleWeight *compute_resample_weights(i32 old_res, i32 new_res) {
     if (!wt) return nullptr;
     constexpr Float filter_width = PBRT_F(2.0);
     for (i32 i = 0; i < new_res; ++i) {
-        Float center = ((Float)i + PBRT_F(0.5)) * (Float)old_res / (Float)new_res;
+        Float center = ((f32)i + 0.5f) * (f32)old_res / (f32)new_res;
         wt[i].first_texel = (i32)cf_floor((center - filter_width) + PBRT_F(0.5));
         Float sum = PBRT_F(0.0);
         for (i32 j = 0; j < 4; ++j) {
@@ -629,10 +629,10 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                         dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
                     } else {
                         for (i32 k = 0; k < dnc; ++k) {
-                            Float v0 = (k == ach) ? ((Float)s0[k] / PBRT_F(255.0)) : lut[s0[k]];
-                            Float v1 = (k == ach) ? ((Float)s1[k] / PBRT_F(255.0)) : lut[s1[k]];
-                            Float v2 = (k == ach) ? ((Float)s2[k] / PBRT_F(255.0)) : lut[s2[k]];
-                            Float v3 = (k == ach) ? ((Float)s3[k] / PBRT_F(255.0)) : lut[s3[k]];
+                            Float v0 = (k == ach) ? ((f32)s0[k] / 255.0f) : lut[s0[k]];
+                            Float v1 = (k == ach) ? ((f32)s1[k] / 255.0f) : lut[s1[k]];
+                            Float v2 = (k == ach) ? ((f32)s2[k] / 255.0f) : lut[s2[k]];
+                            Float v3 = (k == ach) ? ((f32)s3[k] / 255.0f) : lut[s3[k]];
                             dst[k] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
                         }
                     }
@@ -644,7 +644,7 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                         const u8 *sp = srow + (usize)ox * (usize)snc;
                         Float w = rw->weight[j];
                         for (i32 k = 0; k < dnc; ++k)
-                            dst[k] += w * ((k == ach) ? ((Float)sp[k] / PBRT_F(255.0)) : lut[sp[k]]);
+                            dst[k] += w * ((k == ach) ? ((f32)sp[k] / 255.0f) : lut[sp[k]]);
                     }
                 }
             }
@@ -711,7 +711,7 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                 if (c->src_u8) {
                     const u8 *sp = c->src_u8 + off;
                     for (i32 k = 0; k < dnc; ++k)
-                        dst[k] += w * ((k == ach) ? ((Float)sp[k] / PBRT_F(255.0)) : lut[sp[k]]);
+                        dst[k] += w * ((k == ach) ? ((f32)sp[k] / 255.0f) : lut[sp[k]]);
                 } else {
                     const Float *sp = c->src + off;
                     for (i32 k = 0; k < dnc; ++k) dst[k] += w * sp[k];
@@ -755,8 +755,8 @@ static void mip_resample_y_rows(i64 y0, i64 y1, i32 tid, void *raw) {
             Float *restrict drow = c->dst + (usize)y * row_floats;
             Float w0 = wts[0], w1 = wts[1], w2 = wts[2], w3 = wts[3];
             for (usize i = 0; i < row_floats; ++i) {
-                Float v = w0 * r0[i] + w1 * r1[i] + w2 * r2[i] + w3 * r3[i];
-                drow[i] = v > PBRT_F(0.0) ? v : PBRT_F(0.0);
+                Float v = w0 * (f32)r0[i] + w1 * (f32)r1[i] + w2 * (f32)r2[i] + w3 * (f32)r3[i];
+                drow[i] = v > PBRT_F(0.0) ? (f32)v : 0.f;
             }
         }
         return;
@@ -773,10 +773,10 @@ static void mip_resample_y_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                     continue;
                 const Float *src = &c->src[((usize)oy * (usize)w + (usize)ox) * (usize)nc];
                 Float wgt = c->weights[y].weight[j];
-                for (i32 k = 0; k < nc; ++k) dst[k] += wgt * src[k];
+                for (i32 k = 0; k < nc; ++k) dst[k] += wgt * (f32)src[k];
             }
             for (i32 k = 0; k < nc; ++k)
-                if (dst[k] < PBRT_F(0.0)) dst[k] = PBRT_F(0.0);
+                dst[k] = dst[k] > PBRT_F(0.0) ? (f32)dst[k] : 0.f;
         }
     }
 }
@@ -1006,12 +1006,13 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
     void *level0_ptr = nullptr;
 
     if (w0 != img->width || h0 != img->height) {
-        const bool is_oct = (opt.wrap_x == PBRT_WRAP_OCTAHEDRAL && opt.wrap_y == PBRT_WRAP_OCTAHEDRAL);
-        const bool do_x = (w0 != img->width) || is_oct || (img->n_channels != nc);
-        const bool do_y = (h0 != img->height) || is_oct;
-
-        Float *tmp = nullptr;
-        if (do_x) {
+        /* FloatResizeUp runs both passes, even when one axis already has
+         * the target resolution. It stores the source and each pass as f32. */
+        Float *tmp;
+        {
+            Float resize_lut[256];
+            if (lv0_src_u8)
+                for (i32 i = 0; i < 256; ++i) resize_lut[i] = (f32)mm->u8_lut[i];
             ResampleWeight *s_weights = compute_resample_weights(img->width, w0);
             tmp = (Float *)sys_alloc((usize)w0 * (usize)img->height * (usize)nc * sizeof(Float));
             if (!s_weights || !tmp) {
@@ -1021,7 +1022,7 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
                 return false;
             }
             MipResampleXCtx rx_ctx = {
-                img_pixels_float, lv0_src_u8, mm->u8_lut, (i32)mm->alpha_ch,
+                img_pixels_float, lv0_src_u8, resize_lut, (i32)mm->alpha_ch,
                 tmp, s_weights, img->width, img->height, w0,
                 img->n_channels, nc, opt.wrap_x, opt.wrap_y
             };
@@ -1032,24 +1033,12 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
             sys_free(s_weights);
         }
 
-        if (do_y) {
+        {
             ResampleWeight *t_weights = compute_resample_weights(img->height, h0);
             if (!t_weights) {
                 sys_free(tmp);
                 sys_free(img_float_conv);
                 return false;
-            }
-            if (!do_x && lv0_src_u8) {
-                // A vertical-only resize still needs linear pixels before filtering.
-                usize count = (usize)w0 * img->height * nc;
-                tmp = sys_alloc(count * sizeof(Float));
-                if (!tmp) {
-                    sys_free(t_weights);
-                    sys_free(img_float_conv);
-                    return false;
-                }
-                for (usize i = 0; i < count; ++i)
-                    tmp[i] = mip_decode_u8(lv0_src_u8[i], (i32)(i % nc), mm->alpha_ch, mm->u8_lut);
             }
             resampled_f32 = (Float *)sys_alloc((usize)w0 * (usize)h0 * (usize)nc * sizeof(Float));
             if (!resampled_f32) {
@@ -1059,7 +1048,7 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
                 return false;
             }
             MipResampleYCtx ry_ctx = {
-                tmp ? tmp : img_pixels_float, resampled_f32, t_weights,
+                tmp, resampled_f32, t_weights,
                 w0, img->height, h0, nc, opt.wrap_x, opt.wrap_y
             };
             if (h0 >= 64 && sys_parallel_nthreads() > 1)
@@ -1068,15 +1057,6 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
                 mip_resample_y_rows(0, h0, 0, &ry_ctx);
             sys_free(t_weights);
             sys_free(tmp);
-            lv0_src_f32 = resampled_f32;
-            lv0_src_u8  = nullptr;
-            lv0_src_nc  = nc;
-        } else {
-            /* Only X resampled: clamp negative Lanczos ringing before reduction. */
-            usize total = (usize)w0 * (usize)h0 * (usize)nc;
-            for (usize i = 0; i < total; ++i)
-                if (tmp[i] < PBRT_F(0.0)) tmp[i] = PBRT_F(0.0);
-            resampled_f32 = tmp;
             lv0_src_f32 = resampled_f32;
             lv0_src_u8  = nullptr;
             lv0_src_nc  = nc;

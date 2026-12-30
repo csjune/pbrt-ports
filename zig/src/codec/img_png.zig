@@ -94,11 +94,6 @@ inline fn writeBe32(p: []u8, v: u32) void {
     std.mem.writeInt(u32, p[0..4], v, .big);
 }
 
-inline fn srgbToLinearF32(x: f32) f32 {
-    if (x <= 0.04045) return x * (1.0 / 12.92);
-    return math.powf((x + 0.055) * (1.0 / 1.055), 2.4);
-}
-
 inline fn linearToSrgbU8(x: f32) u8 {
     if (x <= 0.0 or math.isnanf(x)) return 0;
     if (x >= 1.0) return 255;
@@ -532,11 +527,22 @@ fn pngUnfilterRowInto(dst: []u8, src: []const u8, prev_opt: ?[]const u8, bpp: us
     }
 }
 
-inline fn decodeColorU16(v: u16, enc: ctypes.ImgEncoding, gamma: f32) f32 {
-    const x: f32 = @as(f32, @floatFromInt(v)) * (1.0 / 65535.0);
-    if (enc == .linear) return x;
-    if (enc == .gamma) return if (x <= 0.0) 0.0 else math.powf(x, gamma);
-    return srgbToLinearF32(x);
+// Use the renderer's f32 minimax approximation before rounding to half.
+inline fn decodeColorU16(v: u16, enc: ctypes.ImgEncoding, gamma: sys_types.Float) f32 {
+    const u = @as(sys_types.Float, @floatFromInt(v)) / 65535.0;
+    if (enc == .linear) return @floatCast(u);
+    if (enc == .gamma) return if (v == 0) 0.0 else @floatCast(math.cfPow(u, gamma));
+    const x: f32 = @floatCast(u);
+    if (x <= 0.04045) return x * (1.0 / @as(f32, 12.92));
+    var p = @mulAdd(f32, x, -36.04572663838034, -47.46726633009393);
+    p = @mulAdd(f32, x, p, -11.199318357635072);
+    p = @mulAdd(f32, x, p, -0.7386328024653209);
+    p = @mulAdd(f32, x, p, -0.0163933279112946);
+    var q = x - 18.225745396846637;
+    q = @mulAdd(f32, x, q, -59.096406619244426);
+    q = @mulAdd(f32, x, q, -19.140923959601675);
+    q = @mulAdd(f32, x, q, -0.004261480793199332);
+    return p / q * x;
 }
 
 const PassParams = struct {
@@ -565,12 +571,11 @@ fn pngDecodePassF32(
     src_row_stride: usize,
     p: PassParams,
     enc: ctypes.ImgEncoding,
-    gamma: f32,
+    gamma: sys_types.Float,
     color_lut8: *const [256]f32,
     dst_f32: []f32,
 ) bool {
     const inv255: f32 = 1.0 / 255.0;
-    const inv65535: f32 = 1.0 / 65535.0;
     const full_w: usize = @intCast(p.full_w);
     const out_ch: usize = @intCast(p.out_ch);
 
@@ -677,7 +682,7 @@ fn pngDecodePassF32(
                     const dx: usize = @intCast(p.x_start + px * p.x_step);
                     const dp = dst_row[dx * out_ch ..];
                     dp[0] = decodeColorU16(g, enc, gamma);
-                    dp[1] = @as(f32, @floatFromInt(a)) * inv65535;
+                    dp[1] = @as(f32, @floatFromInt(a)) / 65535.0;
                 }
             } else if (p.color_type == 6) {
                 var px: i32 = 0;
@@ -692,7 +697,7 @@ fn pngDecodePassF32(
                     dp[0] = decodeColorU16(r, enc, gamma);
                     dp[1] = decodeColorU16(g, enc, gamma);
                     dp[2] = decodeColorU16(b, enc, gamma);
-                    dp[3] = @as(f32, @floatFromInt(a)) * inv65535;
+                    dp[3] = @as(f32, @floatFromInt(a)) / 65535.0;
                 }
             }
         } else {
@@ -833,7 +838,7 @@ fn readMemImpl(
     allocator: std.mem.Allocator,
     data: []const u8,
     enc: ctypes.ImgEncoding,
-    gamma: f32,
+    gamma: sys_types.Float,
     keep_u8: bool,
 ) !ctypes.Image {
     if (data.len < 33) return error.InvalidPng;
@@ -1037,7 +1042,7 @@ fn readMemImpl(
             for (0..256) |idx| color_lut8[idx] = @as(f32, @floatFromInt(idx)) * (1.0 / 255.0);
         } else if (enc == .gamma) {
             color_lut8[0] = 0.0;
-            for (1..255) |idx| color_lut8[idx] = math.powf(@as(f32, @floatFromInt(idx)) * (1.0 / 255.0), gamma);
+            for (1..255) |idx| color_lut8[idx] = math.powf(@as(f32, @floatFromInt(idx)) * (1.0 / 255.0), @floatCast(gamma));
             color_lut8[255] = 1.0;
         } else {
             color_lut8 = srgb_u8_to_linear;
@@ -1168,7 +1173,7 @@ fn readMemImpl(
         .source_nonopaque_alpha = source_nonopaque_alpha,
         .alpha_linear = has_alpha,
         .u8_encoding = if (enc == .auto) .srgb else enc,
-        .u8_gamma = gamma,
+        .u8_gamma = @floatCast(gamma),
         .pixels_f32 = pixels_f32,
         .pixels_u8 = pixels_u8,
         .data_x0 = 0,
@@ -1184,7 +1189,7 @@ pub fn readMem(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEn
     return readMemImpl(allocator, data, enc, gamma, false);
 }
 
-pub fn readMemU8(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: f32) !ctypes.Image {
+pub fn readMemU8(allocator: std.mem.Allocator, data: []const u8, enc: ctypes.ImgEncoding, gamma: sys_types.Float) !ctypes.Image {
     return readMemImpl(allocator, data, enc, gamma, true);
 }
 
@@ -1439,7 +1444,7 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 1.0 }, texture.pixels_f32.?);
 
     // Source alpha 65534 rounds to one as a Half. The channel remains active.
-    const ya = try deflate.zlibCompress(alloc, &.{ 0, 0x19, 0x19, 0xff, 0xfe }, 6);
+    const ya = try deflate.zlibCompress(alloc, &.{ 0, 0x0f, 0xbd, 0xff, 0xfe }, 6);
     defer alloc.free(ya);
     png_buf.shrinkRetainingCapacity(8);
     var ya_hdr = hdr16;
@@ -1450,4 +1455,8 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     var near = try readMemU8(alloc, png_buf.items, .linear, 1.0);
     defer near.deinit(alloc);
     try std.testing.expect(near.source_nonopaque_alpha and near.pixels_f32.?[1] == 1);
+    // The f32 minimax sRGB curve puts 4029 on the low side of a half-ULP tie.
+    var srgb = try readMemU8(alloc, png_buf.items, .srgb, 1.0);
+    defer srgb.deinit(alloc);
+    try std.testing.expectEqual(@as(f32, 0.005046844482421875), srgb.pixels_f32.?[0]);
 }

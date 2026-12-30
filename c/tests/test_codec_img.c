@@ -228,10 +228,14 @@ static void test_png_synthetic_and_encodings(void) {
     sys_free(png);
 
     // Source alpha 65534 rounds to one in binary16. Keep its original meaning.
-    u8 raw_ya16[] = {0, 0x19, 0x19, 0xff, 0xfe};
+    u8 raw_ya16[] = {0, 0x0f, 0xbd, 0xff, 0xfe};
     png = build_test_png(1, 1, 16, 4, 0, raw_ya16, sizeof(raw_ya16), nullptr, 0, nullptr, 0, &plen);
     EXPECT_TRUE(c_png_read_mem_u8(png, plen, CIMG_ENC_LINEAR, 0.0f, &img));
     EXPECT_TRUE(img.source_nonopaque_alpha && img.pixels_f32[1] == 1.f);
+    c_image_free(&img);
+    // The f32 minimax sRGB curve puts 4029 on the low side of a half-ULP tie.
+    EXPECT_TRUE(c_png_read_mem_u8(png, plen, CIMG_ENC_SRGB, 0.f, &img));
+    EXPECT_TRUE(img.pixels_f32[0] == 0.005046844482421875f);
     c_image_free(&img);
     sys_free(png);
 

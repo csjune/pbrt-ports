@@ -2807,7 +2807,7 @@ const StreamImgMipCtx = struct {
 
 fn streamImgMipOne(idx: usize, c: *const StreamImgMipCtx) void {
     const ent = &c.raw_imgs[idx];
-    const img_res = codec.readImageCompact(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma));
+    const img_res = codec.readImageCompact(c.allocator, ent.path, ent.enc, ent.gamma);
     ent.img = img_res catch {
         ent.loaded = false;
         if (!c.quiet) {

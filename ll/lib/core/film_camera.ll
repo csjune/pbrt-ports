@@ -97,7 +97,7 @@ declare ptr @lml_alloc_zero(i64)
 declare float @pbrt_cpu_erff(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_lerp(float, float, float)
-declare float @lml_safe_sqrtf(float)
+declare float @pbrt_sample_linear(float, float, float) nounwind memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
@@ -1248,6 +1248,25 @@ bdone:
   ret { float, i64 } %b
 }
 
+; SampleTent remaps a half interval, then samples its linear density.
+define internal float @filter_sample_tent(float %u, float %r) nounwind memory(none) alwaysinline {
+entry:
+  %left = fcmp olt float %u, 0.5
+  br i1 %left, label %rise, label %fall
+rise:
+  %u0 = fmul float %u, 2.0
+  %x0 = call float @pbrt_sample_linear(float %u0, float 0.0, float 1.0)
+  %dx = fmul float %r, %x0
+  %a = fsub float %dx, %r
+  ret float %a
+fall:
+  %off = fsub float %u, 0.5
+  %u1 = fmul float %off, 2.0
+  %x1 = call float @pbrt_sample_linear(float %u1, float 1.0, float 0.0)
+  %b = fmul float %r, %x1
+  ret float %b
+}
+
 ; Importance sample pixel filter offset p in [-rx,rx]x[-ry,ry]; stores weight into *out_w
 define dso_local %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u, ptr %out_w) nounwind {
 entry:
@@ -1270,39 +1289,17 @@ entry:
     i32 4, label %s_tab
   ]
 s_box:
-  %bx0.mul = fmul float 2.0, %ux
-  %bx0 = fadd float -1.0, %bx0.mul
-  %by0.mul = fmul float 2.0, %uy
-  %by0 = fadd float -1.0, %by0.mul
-  %bx = fmul float %bx0, %rx
-  %by = fmul float %by0, %ry
+  %nrx = fneg float %rx
+  %nry = fneg float %ry
+  %bx = call float @filter_lerp(float %ux, float %nrx, float %rx)
+  %by = call float @filter_lerp(float %uy, float %nry, float %ry)
   store float 1.0, ptr %out_w, align 4
   %bp0 = insertvalue %struct.Vec2f undef, float %bx, 0
   %bp1 = insertvalue %struct.Vec2f %bp0, float %by, 1
   ret %struct.Vec2f %bp1
 s_tri:
-  ; Exact analytic tent inverse CDF
-  %lx = fcmp olt float %ux, 0.5
-  %tx_a0 = fmul float 2.0, %ux
-  %tx_a1 = call float @lml_safe_sqrtf(float %tx_a0)
-  %tx_a = fsub float %tx_a1, 1.0
-  %tx_b0 = fsub float 1.0, %ux
-  %tx_b1 = fmul float 2.0, %tx_b0
-  %tx_b2 = call float @lml_safe_sqrtf(float %tx_b1)
-  %tx_b = fsub float 1.0, %tx_b2
-  %tx_u = select i1 %lx, float %tx_a, float %tx_b
-  %tx = fmul float %tx_u, %rx
-
-  %ly = fcmp olt float %uy, 0.5
-  %ty_a0 = fmul float 2.0, %uy
-  %ty_a1 = call float @lml_safe_sqrtf(float %ty_a0)
-  %ty_a = fsub float %ty_a1, 1.0
-  %ty_b0 = fsub float 1.0, %uy
-  %ty_b1 = fmul float 2.0, %ty_b0
-  %ty_b2 = call float @lml_safe_sqrtf(float %ty_b1)
-  %ty_b = fsub float 1.0, %ty_b2
-  %ty_u = select i1 %ly, float %ty_a, float %ty_b
-  %ty = fmul float %ty_u, %ry
+  %tx = call float @filter_sample_tent(float %ux, float %rx)
+  %ty = call float @filter_sample_tent(float %uy, float %ry)
   store float 1.0, ptr %out_w, align 4
   %tp0 = insertvalue %struct.Vec2f undef, float %tx, 0
   %tp1 = insertvalue %struct.Vec2f %tp0, float %ty, 1

@@ -4875,6 +4875,29 @@ define internal void @test_filter_table() nounwind {
 entry:
   %flt = alloca %struct.PbrtFilter, align 4
   call void @c_begin(ptr @n_filter_table)
+  ; Preserve CPU rounding in analytic filters before the camera ray is hashed.
+  %weight = alloca float, align 4
+  %ux = fdiv float 1.0, 24.0
+  %uy = fsub float 1.0, %ux
+  %u0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %u = insertvalue %struct.Vec2f %u0, float %uy, 1
+  store %struct.PbrtFilter { i32 0, float 0.5, float 1.125, float 0.0, float 0.0 }, ptr %flt, align 4
+  %box = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u, ptr %weight)
+  %box_x = extractvalue %struct.Vec2f %box, 0
+  %box_y = extractvalue %struct.Vec2f %box, 1
+  %bx_ok = fcmp oeq float %box_x, f0xBEEAAAAA
+  %by_ok = fcmp oeq float %box_y, 1.03125
+  call void @c_check(i1 %bx_ok)
+  call void @c_check(i1 %by_ok)
+  store i32 1, ptr %flt, align 4
+  %tent = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u, ptr %weight)
+  %tent_x = extractvalue %struct.Vec2f %tent, 0
+  %tent_y = extractvalue %struct.Vec2f %tent, 1
+  %tx_ok = fcmp oeq float %tent_x, f0xBEB61962
+  %ty_ok = fcmp oeq float %tent_y, f0x3F4CDC8E
+  call void @c_check(i1 %tx_ok)
+  call void @c_check(i1 %ty_ok)
+
   call void @pbrt_filter_init_default(ptr %flt)
   %center = call float @pbrt_filter_eval(ptr %flt, %struct.Vec2f zeroinitializer)
   %area = call float @pbrt_filter_integral(ptr %flt)

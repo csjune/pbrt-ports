@@ -1031,7 +1031,15 @@ def patch_test_core_ll(text: str) -> str:
     s = must_replace(s, "%spline_p = fcmp oeq double %p, f0x3FD1DE1420000000",
                      "%spline_p = fcmp oeq double %p, f0x3FD1DE14100F237F", "FP64 spline p")
 
-    # Gaussian samples from a native Float=double CPU reference, not promoted FP32.
+    # Use native Float=double CPU references for analytic and tabulated filters.
+    for axis, single, double in (
+        ("box_x", "f0xBFDD555540000000", "f0xBFDD555555555556"),
+        ("tent_x", "f0xBFD6C32C40000000", "f0xBFD6C32C5D37E672"),
+        ("tent_y", "f0x3FE99B91C0000000", "f0x3FE99B91E8DEE342"),
+    ):
+        s = must_replace(s, f"fcmp oeq double %{axis}, {single}",
+                         f"fcmp oeq double %{axis}, {double}",
+                         f"test_core.ll analytic filter {axis}")
     for axis, single, double in (
         ("x", "f0xBFD0ECBA00000000", "f0xBFD0ECBA4C8C71BA"),
         ("y", "f0x3FE0704280000000", "f0x3FE07042BF89F200"),

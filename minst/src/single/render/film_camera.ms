@@ -577,6 +577,15 @@ fn filter_pc1d_sample(cdf: usize, n: i32, r: f32, u: f32) -> rec.F32I64Result {
     return b
 }
 
+// SampleTent remaps a half interval, then samples its linear density.
+fn filter_sample_tent(u: f32, r: f32) -> f32 {
+    if u < 0.5 {
+        let x = sampling.sample_linear(u * 2.0, 0.0, 1.0)
+        return -r + r * x
+    }
+    return r * sampling.sample_linear((u - 0.5) * 2.0, 1.0, 0.0)
+}
+
 // Importance sample pixel filter offset p in [-rx,rx]x[-ry,ry]; stores weight into *out_w
 pub fn filter_sample(flt: usize, u: rec.Vec2f, out_w: usize) -> rec.Vec2f {
     let f4: usize = flt + layout.PBRT_FILTER_PARAM_B
@@ -588,28 +597,16 @@ pub fn filter_sample(flt: usize, u: rec.Vec2f, out_w: usize) -> rec.Vec2f {
     let uy: f32 = u.y
     match kind {
         0 => {
-            let bx0: f32 = -1.0 as f32 + (2.0 as f32 * ux)
-            let by0: f32 = -1.0 as f32 + (2.0 as f32 * uy)
-            let bx: f32 = bx0 * rx
-            let by: f32 = by0 * ry
+            let bx = filter_lerp(ux, -rx, rx)
+            let by = filter_lerp(uy, -ry, ry)
             mem.store_f32(out_w, 1.0 as f32)
             let bp0: rec.Vec2f = rec.Vec2f { x: bx, y: 0.0 }
             let bp1: rec.Vec2f = vec.with_vec2f_1(bp0, by)
             return bp1
         }
         1 => {
-            let lx: bool = ux < 0.5 as f32
-            let tx_a1: f32 = ffi.lml_safe_sqrtf(2.0 as f32 * ux)
-            let tx_a: f32 = tx_a1 - 1.0 as f32
-            let tx_b2: f32 = ffi.lml_safe_sqrtf(2.0 as f32 * (1.0 as f32 - ux))
-            let tx_u: f32 = if lx { tx_a } else { 1.0 as f32 - tx_b2 }
-            let tx: f32 = tx_u * rx
-            let ly: bool = uy < 0.5 as f32
-            let ty_a1: f32 = ffi.lml_safe_sqrtf(2.0 as f32 * uy)
-            let ty_a: f32 = ty_a1 - 1.0 as f32
-            let ty_b2: f32 = ffi.lml_safe_sqrtf(2.0 as f32 * (1.0 as f32 - uy))
-            let ty_u: f32 = if ly { ty_a } else { 1.0 as f32 - ty_b2 }
-            let ty: f32 = ty_u * ry
+            let tx = filter_sample_tent(ux, rx)
+            let ty = filter_sample_tent(uy, ry)
             mem.store_f32(out_w, 1.0 as f32)
             let tp0: rec.Vec2f = rec.Vec2f { x: tx, y: 0.0 }
             let tp1: rec.Vec2f = vec.with_vec2f_1(tp0, ty)

@@ -577,6 +577,15 @@ fn filter_pc1d_sample(cdf: usize, n: i32, r: f64, u: f64) -> rec.F64I64Result {
     return b
 }
 
+// SampleTent remaps a half interval, then samples its linear density.
+fn filter_sample_tent(u: f64, r: f64) -> f64 {
+    if u < 0.5 {
+        let x = sampling.sample_linear(u * 2.0, 0.0, 1.0)
+        return -r + r * x
+    }
+    return r * sampling.sample_linear((u - 0.5) * 2.0, 1.0, 0.0)
+}
+
 // Importance sample pixel filter offset p in [-rx,rx]x[-ry,ry]; stores weight into *out_w
 pub fn filter_sample(flt: usize, u: rec.Vec2f, out_w: usize) -> rec.Vec2f {
     let f4: usize = flt + layout.PBRT_FILTER_PARAM_B
@@ -588,26 +597,16 @@ pub fn filter_sample(flt: usize, u: rec.Vec2f, out_w: usize) -> rec.Vec2f {
     let uy: f64 = u.y
     match kind {
         0 => {
-            let bx0: f64 = -1.0 + (2.0 * ux)
-            let by0: f64 = -1.0 + (2.0 * uy)
-            let bx: f64 = bx0 * rx
-            let by: f64 = by0 * ry
+            let bx = filter_lerp(ux, -rx, rx)
+            let by = filter_lerp(uy, -ry, ry)
             mem.store_f64(out_w, 1.0)
             let bp0: rec.Vec2f = rec.Vec2f { x: bx, y: 0.0 }
             let bp1: rec.Vec2f = vec.with_vec2f_1(bp0, by)
             return bp1
         }
         1 => {
-            let lx: bool = ux < 0.5
-            let tx_a1: f64 = ffi.lml_safe_sqrt_f64(2.0 * ux)
-            let tx_a: f64 = tx_a1 - 1.0
-            let tx_b2: f64 = ffi.lml_safe_sqrt_f64(2.0 * (1.0 - ux))
-            let tx: f64 = (if lx { tx_a } else { 1.0 - tx_b2 }) * rx
-            let ly: bool = uy < 0.5
-            let ty_a1: f64 = ffi.lml_safe_sqrt_f64(2.0 * uy)
-            let ty_a: f64 = ty_a1 - 1.0
-            let ty_b2: f64 = ffi.lml_safe_sqrt_f64(2.0 * (1.0 - uy))
-            let ty: f64 = (if ly { ty_a } else { 1.0 - ty_b2 }) * ry
+            let tx = filter_sample_tent(ux, rx)
+            let ty = filter_sample_tent(uy, ry)
             mem.store_f64(out_w, 1.0)
             let tp0: rec.Vec2f = rec.Vec2f { x: tx, y: 0.0 }
             let tp1: rec.Vec2f = vec.with_vec2f_1(tp0, ty)

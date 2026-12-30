@@ -3007,6 +3007,19 @@ fn check_filter_record(filter_value: rec.PbrtFilter, u: rec.Vec2f, x: f32, y: f3
 fn test_filter_table() {
     let flt: usize = mem.stack(layout.PBRT_FILTER_SIZE, 4)
     c_begin(mem.literal("core/v4_filter_sampler"))
+    // Preserve CPU rounding in analytic filters before the camera ray is hashed.
+    let weight = mem.stack(8, 8)
+    let ux = 1.0 as f32 / 24.0
+    let u = rec.Vec2f { x: ux, y: 1.0 as f32 - ux }
+    codec.write_pbrt_filter(flt, rec.PbrtFilter { kind: 0, radius_x: 0.5, radius_y: 1.125, param_a: 0.0, param_b: 0.0 })
+    let box = film_camera.filter_sample(flt, u, weight)
+    c_check(box.x == mem.f32_from_bits(0xbeeaaaaa))
+    c_check(box.y == 1.03125)
+    mem.store_i32(flt + layout.PBRT_FILTER_KIND, 1)
+    let tent = film_camera.filter_sample(flt, u, weight)
+    c_check(tent.x == mem.f32_from_bits(0xbeb61962))
+    c_check(tent.y == mem.f32_from_bits(0x3f4cdc8e))
+
     film_camera.filter_init_default(flt)
     let center: f32 = film_camera.filter_eval(flt, rec.zero_vec2f())
     let area: f32 = film_camera.filter_integral(flt)

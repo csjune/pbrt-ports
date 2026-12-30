@@ -31,7 +31,7 @@ class CaseTests(unittest.TestCase):
                 'texture': 147, 'spectrum': 22,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
-                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
+                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 26,
                 'edge': 12, 'slab': 72, 'instance': 36, 'instance-depth': 2, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
@@ -172,6 +172,11 @@ class CaseTests(unittest.TestCase):
                     self.assertIn(f'Scale {scale} {scale} 1', c.text)
                     self.assertIn(f'"float edgelength" {scale}', c.text)
                     self.assertEqual(c.contrast, c.control.replace('"float edgelength" 1', '"float edgelength" 2'))
+                elif c.name.startswith('mix/filtered/'):
+                    self.assertEqual(set(dict(c.files)), {'mask.png'})
+                    self.assertIn(f'Integrator "{c.name.split("/")[-1]}"', c.text)
+                    self.assertIn('"constant" "float value" 0.5', c.control)
+                    self.assertEqual(c.text.replace('"trilinear"', '"point"'), c.contrast)
                 elif c.contrast:
                     self.assertTrue(c.name.startswith('texel/'))
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)
@@ -307,7 +312,7 @@ class CaseTests(unittest.TestCase):
 
     def test_pattern_matching(self):
         chosen = select(cases(), ['mix/*', 'mix/amount/*'])
-        self.assertEqual(len(chosen), 24)
+        self.assertEqual(len(chosen), 26)
         with self.assertRaisesRegex(ValueError, 'typo'):
             select(cases(), ['mix/*', 'typo'])
         with self.assertRaises(ValueError):

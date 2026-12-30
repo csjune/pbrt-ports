@@ -2003,6 +2003,66 @@ fn test_sphere_wo_norm() {
 
 // The edge is shorter than the limit in object space, but adding the
 // translation rounds the render-space endpoint up past that limit.
+// The first face yields 16384 leaves in v4. The second has mixed depths
+// and must follow all of them even when its shallower leaves finish first.
+fn check_disp_order(threads: i32, mapped: bool) -> bool {
+    let m = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tex = mem.stack(16, 8)
+    let indices = ffi.lml_alloc(32)
+    let points = ffi.lml_alloc(96)
+    let uv = ffi.lml_alloc_zero(64)
+    codec.write_pbrt_tri_mesh(m, rec.zero_pbrt_tri_mesh())
+    codec.write_byte_array16(tex, rec.zero_byte_array16())
+    codec.write_i32_array3(indices, rec.I32Array3 { item0: 0, item1: 1, item2: 2 })
+    codec.write_i32_array3(indices + 12, rec.I32Array3 { item0: 0, item1: 2, item2: 3 })
+    mem.store_i32(indices + 24, 7)
+    mem.store_i32(indices + 28, 42)
+    codec.write_vec3f(points, rec.zero_vec3f())
+    codec.write_vec3f(points + layout.VEC3F_SIZE, rec.Vec3f { x: 10.0, y: 0.0, z: 0.0 })
+    codec.write_vec3f(points + 2 * layout.VEC3F_SIZE, rec.Vec3f { x: 10.0, y: 10.0, z: 0.0 })
+    codec.write_vec3f(points + 3 * layout.VEC3F_SIZE, rec.Vec3f { x: 0.0, y: 1.0, z: 0.0 })
+    mem.store_i32(m + layout.PBRT_TRI_MESH_N_VERTS, 4)
+    mem.store_i32(m + layout.PBRT_TRI_MESH_N_TRIS, 2)
+    mem.store_usize(m + layout.PBRT_TRI_MESH_POSITIONS, points)
+    mem.store_usize(m + layout.PBRT_TRI_MESH_UV, uv)
+    mem.store_usize(m + layout.PBRT_TRI_MESH_INDICES, indices)
+    mem.store_i32(m + layout.PBRT_TRI_MESH_ORDER, if mapped { -2147483647 } else { 1 })
+    ffi.lml_parallel_init(threads)
+    let rc = shapes_ext.displace_mesh_refine(m, 0, tex, 1, 0, 0.125)
+    ffi.lml_parallel_cleanup()
+    let nt = mem.load_i32(m + layout.PBRT_TRI_MESH_N_TRIS)
+    let nv = mem.load_i32(m + layout.PBRT_TRI_MESH_N_VERTS)
+    let po = mem.load_usize(m + layout.PBRT_TRI_MESH_POSITIONS)
+    let io = mem.load_usize(m + layout.PBRT_TRI_MESH_INDICES)
+    var valid = rc == 1 && nt == 19216 && nv == 9809
+    if valid {
+        let a = mem.load_i32(io) as usize
+        let b = mem.load_i32(io + 16384 * 12) as usize
+        let xa = codec.read_vec3f(po + a * layout.VEC3F_SIZE).x
+        let xb = codec.read_vec3f(po + b * layout.VEC3F_SIZE).x
+        valid = xa == 7.96875 && xb == 0.3125
+        var i: i32 = 0
+        while valid && i < nt {
+            let original: i32 = if i < 16384 { 7 } else { 42 }
+            let expected: i32 = if mapped { original } else { 0 }
+            valid = shapes_ext.tri_face_index(m, i) == expected
+            i += 1
+        }
+    }
+    ffi.lml_free(po)
+    ffi.lml_free(mem.load_usize(m + layout.PBRT_TRI_MESH_NORMALS))
+    ffi.lml_free(mem.load_usize(m + layout.PBRT_TRI_MESH_UV))
+    ffi.lml_free(io)
+    return valid
+}
+
+fn test_disp_order() {
+    let serial = check_disp_order(1, true)
+    let parallel = check_disp_order(4, true)
+    let plain = check_disp_order(4, false)
+    ffi.lml_test_record(mem.literal("parity/disp_leaf_order"), (serial && parallel && plain) as i32)
+}
+
 fn test_disp_offset_edge() {
     let m: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
@@ -2199,6 +2259,7 @@ pub fn test_parity_fixes_all() {
     test_fp_geometry()
     test_film_double()
     test_film_storage()
+    test_disp_order()
     test_disp_offset_edge()
     test_disp_extreme_edges()
     test_iss51_iss52_parity()

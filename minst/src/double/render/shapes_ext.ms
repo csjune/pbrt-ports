@@ -1424,6 +1424,7 @@ fn bfs_classify_worker(cs: i64, ce: i64, tid: i32, c: usize) {
     let ch_st: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_CHUNK_START)
     let cur_t: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_CUR_TRIS)
     let pts: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_PTS)
+    let flags = mem.load_usize(c + layout.BFS_LEVEL_CTX_SPLIT_FLAGS)
     let splits: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_SPLITS)
     let ch_done: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_CHUNK_DONE)
     let ch_split: usize = mem.load_usize(c + layout.BFS_LEVEL_CTX_CHUNK_SPLIT)
@@ -1481,6 +1482,7 @@ fn bfs_classify_worker(cs: i64, ce: i64, tid: i32, c: usize) {
                     let a: i32 = if pick01 { v0 } else { va0 }
                     let b: i32 = if pick01 { v1 } else { vb0 }
                     let cv: i32 = if pick01 { v2 } else { vc0 }
+                    mem.store_u8(flags + i as usize, 1)
                     mem.store_i32(ssp + layout.BFS_SPLIT_TRI_FIRST, a)
                     mem.store_i32(ssp + layout.BFS_SPLIT_TRI_SECOND, b)
                     mem.store_i32(ssp + layout.BFS_SPLIT_TRI_CORNER, cv)
@@ -1793,10 +1795,101 @@ fn bfs_emit_children_worker(cs: i64, ce: i64, tid: i32, c: usize) {
     }
 }
 
+// Each level retains recursive order. Interleave leaves from different
+// levels before summing adjacent normals. Both paths stop at depth 32.
+fn disp_emit_leaves(level: usize, src: usize, dst: usize, out: usize) -> usize {
+    let flags = mem.load_usize(level + layout.DISP_ORDER_SPLIT)
+    let node = mem.load_usize(level + layout.DISP_ORDER_NEXT_NODE)
+    mem.store_usize(level + layout.DISP_ORDER_NEXT_NODE, node + 1)
+    if mem.load_u8(flags + node) != 0 {
+        let child = level + layout.DISP_ORDER_SIZE
+        let left = disp_emit_leaves(child, src, dst, out)
+        return disp_emit_leaves(child, src, dst, left)
+    }
+    let face = mem.load_usize(level + layout.DISP_ORDER_NEXT_FACE)
+    mem.store_usize(level + layout.DISP_ORDER_NEXT_FACE, face + 1)
+    mem.copy(dst + out * 12, src + face * 12, 12)
+    return out + 1
+}
+
+fn disp_free_order(levels: usize, ends: usize) {
+    ffi.lml_free(ends)
+    var i: usize = 0
+    while i < 33 {
+        let flags = mem.load_usize(levels + i * layout.DISP_ORDER_SIZE + layout.DISP_ORDER_SPLIT)
+        if flags == 0 {
+            break
+        }
+        ffi.lml_free(flags)
+        i += 1
+    }
+}
+
+// After the vertex triples, store the original face ID of each child.
+// DFS records root endpoints while splitting. BFS computes them on replay.
+fn disp_finish_order(mesh: usize, levels: usize, ends: usize, src: usize, nt: i32) -> usize {
+    let bfs = mem.load_usize(levels + layout.DISP_ORDER_SPLIT) != 0
+    let mapped = ends != 0
+    if nt <= 0 {
+        return src
+    }
+    if !mapped {
+        var mixed = false
+        var i: usize = 0
+        while i < 33 {
+            if mem.load_usize(levels + i * layout.DISP_ORDER_SIZE + layout.DISP_ORDER_NEXT_FACE) != 0 {
+                mixed = true
+                break
+            }
+            i += 1
+        }
+        if !mixed {
+            return src
+        }
+    }
+    let stride: i64 = if mapped { 16 } else { 12 }
+    let ordered = ffi.lml_alloc(nt as i64 * stride)
+    if ordered == 0 {
+        return 0
+    }
+    let nv = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS) as u32
+    let roots = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+    let indices = mem.load_usize(mesh + layout.PBRT_TRI_MESH_INDICES)
+    let ids = ordered + nt as usize * 12
+    if !bfs {
+        mem.copy(ordered, src, nt as usize * 12)
+    }
+    var root: i32 = 0
+    var first: usize = 0
+    while root < roots {
+        var stop = first
+        if bfs {
+            let tri = indices + root as usize * 12
+            if mem.load_i32(tri) as u32 < nv && mem.load_i32(tri + 4) as u32 < nv && mem.load_i32(tri + 8) as u32 < nv {
+                stop = disp_emit_leaves(levels, src, ordered, first)
+            }
+        } else {
+            stop = mem.load_i32(ends + root as usize * 4) as usize
+        }
+        if mapped && first < stop {
+            let id = tri_face_index(mesh, root)
+            var j = first
+            while j < stop {
+                mem.store_i32(ids + j * 4, id)
+                j += 1
+            }
+        }
+        first = stop
+        root += 1
+    }
+    ffi.lml_free(src)
+    return ordered
+}
+
 // Level-synchronous parallel BFS refinement operating directly on DispState.
 // Preserves old_I untouched for OOM rollback; frees all BFS scratch buffers before returning.
 // Returns 1 on success (st->nt, st->I, st->nv, st->P/N/UV updated), 0 on OOM.
-fn disp_refine_bfs(st: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usize, max_dist: f64) -> i32 {
+fn disp_refine_bfs(st: usize, levels: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usize, max_dist: f64) -> i32 {
     let lctx: usize = mem.stack(layout.BFS_LEVEL_CTX_SIZE, 8)
     let chunk_start: usize = mem.stack(2056, 16)
     let chunk_done: usize = mem.stack(2048, 16)
@@ -1878,6 +1971,14 @@ fn disp_refine_bfs(st: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usi
             exit_level_loop = 0
             break
         }
+        let flags = ffi.lml_alloc_zero(cur_n)
+        if flags == 0 {
+            exit_level_loop = 1
+            break
+        }
+        let record = levels + level as usize * layout.DISP_ORDER_SIZE
+        mem.store_usize(record + layout.DISP_ORDER_SPLIT, flags)
+        mem.store_usize(record + layout.DISP_ORDER_NEXT_FACE, mem.load_i32(sf6) as usize)
         let fstop: bool = level >= 32
         if !(cur_n < 4096) {
             let nt4: i64 = (nthreads << 2) as i64
@@ -1912,6 +2013,7 @@ fn disp_refine_bfs(st: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usi
             let P_lvl: usize = mem.load_usize(sf0)
             mem.store_usize(lctx + layout.BFS_LEVEL_CTX_CUR_TRIS, cur_t)
             mem.store_usize(lctx + layout.BFS_LEVEL_CTX_PTS, P_lvl)
+            mem.store_usize(lctx + layout.BFS_LEVEL_CTX_SPLIT_FLAGS, flags)
             mem.store_usize(lctx + layout.BFS_LEVEL_CTX_SPLITS, splits_cur)
             mem.store_i32(lctx + layout.BFS_LEVEL_CTX_FORCE_STOP, fstop as i32)
             ffi.lml_parallel_for(0, n_chunks, 1, mem.function(bfs_classify_worker), lctx)
@@ -2249,6 +2351,7 @@ fn disp_refine_bfs(st: usize, old_I: usize, orig_nv: i32, orig_nt: i32, ctm: usi
                     nt_s_n = nt_s
                     nv_s_n = nv_sc
                     hc_s_n = hc_sc
+                    mem.store_u8(flags + ri as usize, 1)
                     nn_s_n = nn_s2
                 } else {
                     visit_ser_emit_leaf = true
@@ -3155,13 +3258,19 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
     mem.store_i64(st + layout.DISP_STATE_HT_CAP, ht_cap0)
     mem.store_i64(st + layout.DISP_STATE_HT_CNT, 0)
     mem.store_i32(st + layout.DISP_STATE_OOM_FLAG, 0)
+    let levels = mem.stack(layout.DISP_ORDER_TABLE_SIZE, 8)
+    mem.fill(levels, 0, layout.DISP_ORDER_TABLE_SIZE)
+    let mapped = tri_has_faces(mesh)
+    let ends: usize = if mapped { ffi.lml_alloc(orig_nt as i64 * 4) } else { 0 }
     let nth_r: i32 = ffi.lml_parallel_num_threads()
     let mt_r: bool = nth_r > 1
     var P_fin: usize = 0
     var I_fin: usize = 0
     var nt_fin: i32 = 0
-    if mt_r && (est_tris >= 8192.0) {
-        let bfs_ok: i32 = disp_refine_bfs(st, old_I, orig_nv, orig_nt, ctm, edge_length)
+    if mapped && ends == 0 {
+        visit_refine_oom = true
+    } else if mt_r && (est_tris >= 8192.0) {
+        let bfs_ok: i32 = disp_refine_bfs(st, levels, old_I, orig_nv, orig_nt, ctm, edge_length)
         if bfs_ok != 0 {
             let P_bfs: usize = mem.load_usize(sf0)
             let I_bfs: usize = mem.load_usize(sf5)
@@ -3322,6 +3431,9 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
                 nt_tri_end = nt_tri
                 tc_tri_end = tc_tri
             }
+            if mapped {
+                mem.store_i32(ends + ti as usize * 4, nt_tri_end)
+            }
             let ti1: i64 = ti + 1
             ti = ti1
             P_tri = P_tri_end
@@ -3333,6 +3445,15 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
             visit_refine_oom = true
         }
     }
+    if !visit_refine_oom {
+        ffi.lml_free(mem.load_usize(sf8))
+        mem.store_usize(sf8, 0)
+        I_fin = disp_finish_order(mesh, levels, ends, I_fin, nt_fin)
+        if I_fin == 0 {
+            visit_refine_oom = true
+        }
+    }
+    disp_free_order(levels, ends)
     if visit_refine_oom {
         let ok_ht: usize = mem.load_usize(sf8)
         let ok_oi: usize = mem.load_usize(sf5)
@@ -3346,8 +3467,6 @@ pub fn displace_mesh_refine(mesh: usize, ctm: usize, textures: usize, n_textures
         mem.store_usize(mf4, ok_U)
         return 0
     }
-    let fin_ht: usize = mem.load_usize(sf8)
-    ffi.lml_free(fin_ht)
     ffi.lml_free(old_I)
     let fin_N: usize = mem.load_usize(sf1)
     let fin_U: usize = mem.load_usize(sf2)

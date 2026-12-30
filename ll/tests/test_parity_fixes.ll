@@ -3211,6 +3211,100 @@ declare i32 @pbrt_displace_mesh_refine(ptr, ptr, ptr, i32, i32, float)
 declare ptr @lml_alloc(i64)
 declare void @lml_free(ptr)
 
+@t_disp_order = private unnamed_addr constant [23 x i8] c"parity/disp_leaf_order\00"
+declare void @lml_parallel_init(i32)
+declare void @lml_parallel_cleanup()
+declare i32 @pbrt_tri_face_index(ptr, i32) nounwind
+
+; v4 subdivides the first face into 16384 leaves and the second into 2832.
+; The latter has mixed depths and finishes first under breadth-first traversal.
+define internal i1 @check_disp_order(i32 %threads, i1 %mapped) nounwind {
+entry:
+  %m = alloca %struct.PbrtTriMesh, align 8
+  %tex = alloca [16 x i8], align 8
+  store %struct.PbrtTriMesh zeroinitializer, ptr %m, align 8
+  store [16 x i8] zeroinitializer, ptr %tex, align 8
+  %idx = call ptr @lml_alloc(i64 32)
+  %p = call ptr @lml_alloc(i64 96)
+  %uv = call ptr @lml_alloc_zero(i64 64)
+  store [8 x i32] [i32 0, i32 1, i32 2, i32 0, i32 2, i32 3, i32 7, i32 42], ptr %idx, align 4
+  store [4 x %struct.Vec3f] [%struct.Vec3f zeroinitializer,
+    %struct.Vec3f {float 10.0, float 0.0, float 0.0},
+    %struct.Vec3f {float 10.0, float 10.0, float 0.0},
+    %struct.Vec3f {float 0.0, float 1.0, float 0.0}], ptr %p, align 4
+  %ntp = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 1
+  %pp = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 2
+  %np = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 3
+  %up = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 4
+  %ip = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 5
+  %op = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 11
+  %order = select i1 %mapped, i32 -2147483647, i32 1
+  store i32 4, ptr %m, align 4
+  store i32 2, ptr %ntp, align 4
+  store ptr %p, ptr %pp, align 8
+  store ptr %uv, ptr %up, align 8
+  store ptr %idx, ptr %ip, align 8
+  store i32 %order, ptr %op, align 4
+  call void @lml_parallel_init(i32 %threads)
+  %rc = call i32 @pbrt_displace_mesh_refine(ptr %m, ptr null, ptr %tex, i32 1, i32 0, float 0.125)
+  call void @lml_parallel_cleanup()
+  %nt = load i32, ptr %ntp, align 4
+  %nv = load i32, ptr %m, align 4
+  %po = load ptr, ptr %pp, align 8
+  %no = load ptr, ptr %np, align 8
+  %uo = load ptr, ptr %up, align 8
+  %io = load ptr, ptr %ip, align 8
+  %success = icmp eq i32 %rc, 1
+  %faces = icmp eq i32 %nt, 19216
+  %verts = icmp eq i32 %nv, 9809
+  %counts = and i1 %faces, %verts
+  %valid = and i1 %counts, %success
+  br i1 %valid, label %corners, label %free
+corners:
+  %first_b = getelementptr [3 x i32], ptr %io, i64 16384
+  %ia = load i32, ptr %io, align 4
+  %ib = load i32, ptr %first_b, align 4
+  %pa = getelementptr %struct.Vec3f, ptr %po, i32 %ia
+  %pb = getelementptr %struct.Vec3f, ptr %po, i32 %ib
+  %xa = load float, ptr %pa, align 4
+  %xb = load float, ptr %pb, align 4
+  %ok_a = fcmp oeq float %xa, 7.96875
+  %ok_b = fcmp oeq float %xb, 0.3125
+  %positions = and i1 %ok_a, %ok_b
+  br i1 %positions, label %check, label %free
+check:
+  %i = phi i32 [ 0, %corners ], [ %next, %advance ]
+  %id = call i32 @pbrt_tri_face_index(ptr %m, i32 %i)
+  %a = icmp slt i32 %i, 16384
+  %src = select i1 %a, i32 7, i32 42
+  %expected = select i1 %mapped, i32 %src, i32 0
+  %ok = icmp eq i32 %id, %expected
+  br i1 %ok, label %advance, label %free
+advance:
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %nt
+  br i1 %more, label %check, label %free
+free:
+  %pass = phi i1 [ false, %entry ], [ false, %corners ], [ false, %check ], [ true, %advance ]
+  call void @lml_free(ptr %po)
+  call void @lml_free(ptr %no)
+  call void @lml_free(ptr %uo)
+  call void @lml_free(ptr %io)
+  ret i1 %pass
+}
+
+define internal void @test_disp_order() nounwind {
+entry:
+  %dfs = call i1 @check_disp_order(i32 1, i1 true)
+  %bfs = call i1 @check_disp_order(i32 4, i1 true)
+  %plain = call i1 @check_disp_order(i32 4, i1 false)
+  %mapped = and i1 %dfs, %bfs
+  %all = and i1 %mapped, %plain
+  %pass = zext i1 %all to i32
+  call void @lml_test_record(ptr @t_disp_order, i32 %pass)
+  ret void
+}
+
 @t_disp_offset = private unnamed_addr constant [24 x i8] c"parity/disp_offset_edge\00"
 declare float @lml_next_float_down(float) nounwind memory(none)
 
@@ -3447,6 +3541,7 @@ entry:
   call void @test_fp_geometry()
   call void @test_film_double()
   call void @test_film_storage()
+  call void @test_disp_order()
   call void @test_disp_offset_edge()
   call void @test_disp_extreme_edges()
   call void @test_iss51_iss52_parity()

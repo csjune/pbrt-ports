@@ -62,6 +62,7 @@
 %struct.DispXformCtx = type { ptr, ptr, ptr, i1 }
 %struct.DispAccumCtx = type { ptr, ptr, ptr, i32, ptr }
 ; Parallel BFS displacement refinement structs (modeled on v4o/c level-synchronous BFS)
+%struct.DispOrder = type { ptr, i64, i64 } ; split flags, next node, next leaf
 %struct.BfsSplitTri = type { i32, i32, i32 }
 %struct.BfsNewEdge = type { i32, i32, i32 }
 %struct.BfsNewEdgeVec = type { ptr, i64, i64 }
@@ -71,16 +72,19 @@
 ; 9:out_tris(i32*), 10:done_off(i64*),
 ; 11:ht(DispEdgeSlot*), 12:ht_mask(i64), 13:split_slots(i32*), 14:chunk_new_edges(BfsNewEdgeVec*), 15:oom_flag(i32),
 ; 16:p_data(Vec3f*), 17:n_data(Vec3f*), 18:uv_data(Vec2f*), 19:base_vert(i64), 20:new_vert_off(i64*),
-; 21:next_tris(i32*), 22:split_off(i64*)
+; 21:next_tris(i32*), 22:split_off(i64*), 23:split_flags(i8*)
 %struct.BfsLevelCtx = type {
   ptr, ptr, ptr, ptr,
   ptr, ptr, ptr, i32, float,
   ptr, ptr,
   ptr, i64, ptr, ptr, i32,
   ptr, ptr, ptr, i64, ptr,
-  ptr, ptr
+  ptr, ptr, ptr
 }
 
+declare i1 @pbrt_tri_has_faces(ptr) nounwind
+declare i32 @pbrt_tri_face_index(ptr, i32) nounwind
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare ptr @lml_alloc(i64)
 declare ptr @lml_alloc_zero(i64)
 declare ptr @lml_realloc(ptr, i64)
@@ -2097,6 +2101,8 @@ entry:
   %ch_st = load ptr, ptr %p0, align 8
   %cur_t = load ptr, ptr %p1, align 8
   %pts = load ptr, ptr %p2, align 8
+  %flagp = getelementptr %struct.BfsLevelCtx, ptr %c, i64 0, i32 23
+  %flags = load ptr, ptr %flagp, align 8
   %splits = load ptr, ptr %p3, align 8
   %ch_done = load ptr, ptr %p4, align 8
   %ch_split = load ptr, ptr %p5, align 8
@@ -2170,6 +2176,8 @@ mark_done:
   br label %tri_next
 
 mark_split:
+  %flag = getelementptr i8, ptr %flags, i64 %i
+  store i8 1, ptr %flag, align 1
   %pick01 = icmp eq i32 %edge_index, 0
   %pick12 = icmp eq i32 %edge_index, 1
   %va0 = select i1 %pick12, i32 %v1, i32 %v2
@@ -2631,10 +2639,160 @@ ret_v:
   ret void
 }
 
+; Triangles within a breadth-first level retain recursive order. Replay the
+; split flags before summing normals so leaves at mixed depths do as well.
+; Depth is limited to 32 in both refinement paths.
+define internal i64 @disp_emit_leaves(ptr %level, ptr %src, ptr %dst, i64 %out) nounwind {
+entry:
+  %flags = load ptr, ptr %level, align 8
+  %np = getelementptr %struct.DispOrder, ptr %level, i64 0, i32 1
+  %n = load i64, ptr %np, align 8
+  %n1 = add i64 %n, 1
+  store i64 %n1, ptr %np, align 8
+  %flagp = getelementptr i8, ptr %flags, i64 %n
+  %flag = load i8, ptr %flagp, align 1
+  %split = icmp ne i8 %flag, 0
+  br i1 %split, label %children, label %leaf
+
+children:
+  %child = getelementptr %struct.DispOrder, ptr %level, i64 1
+  %left = call i64 @disp_emit_leaves(ptr %child, ptr %src, ptr %dst, i64 %out)
+  %right = tail call i64 @disp_emit_leaves(ptr %child, ptr %src, ptr %dst, i64 %left)
+  ret i64 %right
+
+leaf:
+  %fp = getelementptr %struct.DispOrder, ptr %level, i64 0, i32 2
+  %f = load i64, ptr %fp, align 8
+  %next = add i64 %f, 1
+  store i64 %next, ptr %fp, align 8
+  %sp = getelementptr [3 x i32], ptr %src, i64 %f
+  %dp = getelementptr [3 x i32], ptr %dst, i64 %out
+  %tri = load [3 x i32], ptr %sp, align 4
+  store [3 x i32] %tri, ptr %dp, align 4
+  %out1 = add i64 %out, 1
+  ret i64 %out1
+}
+
+define internal void @disp_free_order(ptr %levels, ptr %ends) nounwind {
+entry:
+  call void @lml_free(ptr %ends)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %free ]
+  %level = getelementptr %struct.DispOrder, ptr %levels, i64 %i
+  %flags = load ptr, ptr %level, align 8
+  %empty = icmp eq ptr %flags, null
+  br i1 %empty, label %done, label %free
+free:
+  call void @lml_free(ptr %flags)
+  %next = add i64 %i, 1
+  %last = icmp eq i64 %next, 33
+  br i1 %last, label %done, label %loop
+done:
+  ret void
+}
+
+; The optional face indices follow the vertex triples in one allocation.
+; A DFS records the end of each original face's descendants. A BFS obtains
+; those ranges during ordered emission. Skipped invalid roots have no leaves.
+define internal ptr @disp_finish_order(ptr %mesh, ptr %levels, ptr %ends, ptr %src, i32 %nt) nounwind {
+entry:
+  %flags = load ptr, ptr %levels, align 8
+  %bfs = icmp ne ptr %flags, null
+  %mapped = icmp ne ptr %ends, null
+  %nonempty = icmp sgt i32 %nt, 0
+  br i1 %nonempty, label %check, label %unchanged
+
+check:
+  br i1 %mapped, label %alloc, label %scan
+scan:
+  %i = phi i64 [ 0, %check ], [ %next, %scan_next ]
+  %offset_p = getelementptr %struct.DispOrder, ptr %levels, i64 %i, i32 2
+  %offset = load i64, ptr %offset_p, align 8
+  %mixed = icmp ne i64 %offset, 0
+  br i1 %mixed, label %alloc, label %scan_next
+scan_next:
+  %next = add i64 %i, 1
+  %last = icmp eq i64 %next, 33
+  br i1 %last, label %unchanged, label %scan
+unchanged:
+  ret ptr %src
+
+alloc:
+  %count = zext i32 %nt to i64
+  %stride = select i1 %mapped, i64 16, i64 12
+  %bytes = mul i64 %count, %stride
+  %ordered = call ptr @lml_alloc(i64 %bytes)
+  %failed = icmp eq ptr %ordered, null
+  br i1 %failed, label %oom, label %setup
+oom:
+  ret ptr null
+setup:
+  %nvp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
+  %ntp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %ip = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
+  %nv = load i32, ptr %nvp, align 4
+  %roots = load i32, ptr %ntp, align 4
+  %idx = load ptr, ptr %ip, align 8
+  %face_ids = getelementptr [3 x i32], ptr %ordered, i64 %count
+  br i1 %bfs, label %root, label %copy
+copy:
+  %nbytes = mul i64 %count, 12
+  call void @llvm.memcpy.p0.p0.i64(ptr %ordered, ptr %src, i64 %nbytes, i1 false)
+  br label %root
+
+root:
+  %r = phi i32 [ 0, %setup ], [ 0, %copy ], [ %r1, %advance ]
+  %start = phi i64 [ 0, %setup ], [ 0, %copy ], [ %end, %advance ]
+  br i1 %bfs, label %validate, label %linear
+validate:
+  %trp = getelementptr [3 x i32], ptr %idx, i32 %r
+  %tri = load [3 x i32], ptr %trp, align 4
+  %a = extractvalue [3 x i32] %tri, 0
+  %b = extractvalue [3 x i32] %tri, 1
+  %c = extractvalue [3 x i32] %tri, 2
+  %va = icmp ult i32 %a, %nv
+  %vb = icmp ult i32 %b, %nv
+  %vc = icmp ult i32 %c, %nv
+  %vab = and i1 %va, %vb
+  %valid = and i1 %vab, %vc
+  br i1 %valid, label %emit, label %range
+emit:
+  %out = call i64 @disp_emit_leaves(ptr %levels, ptr %src, ptr %ordered, i64 %start)
+  br label %range
+linear:
+  %ep = getelementptr i32, ptr %ends, i32 %r
+  %linear_end = load i32, ptr %ep, align 4
+  %linear_end64 = zext i32 %linear_end to i64
+  br label %range
+range:
+  %end = phi i64 [ %start, %validate ], [ %out, %emit ], [ %linear_end64, %linear ]
+  %has_leaves = icmp ugt i64 %end, %start
+  %write = and i1 %mapped, %has_leaves
+  br i1 %write, label %map, label %advance
+map:
+  %id = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %r)
+  br label %fill
+fill:
+  %j = phi i64 [ %start, %map ], [ %j1, %fill ]
+  %idp = getelementptr i32, ptr %face_ids, i64 %j
+  store i32 %id, ptr %idp, align 4
+  %j1 = add i64 %j, 1
+  %more = icmp ult i64 %j1, %end
+  br i1 %more, label %fill, label %advance
+advance:
+  %r1 = add i32 %r, 1
+  %again = icmp slt i32 %r1, %roots
+  br i1 %again, label %root, label %done
+done:
+  call void @lml_free(ptr %src)
+  ret ptr %ordered
+}
+
 ; Level-synchronous parallel BFS refinement operating directly on DispState.
 ; Preserves old_I untouched for OOM rollback; frees all BFS scratch buffers before returning.
 ; Returns 1 on success (st->nt, st->I, st->nv, st->P/N/UV updated), 0 on OOM.
-define internal i32 @disp_refine_bfs(ptr captures(none) %st, ptr readonly captures(none) %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %max_dist) nounwind {
+define internal i32 @disp_refine_bfs(ptr captures(none) %st, ptr %levels, ptr readonly captures(none) %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %max_dist) nounwind {
 entry:
   %lctx = alloca %struct.BfsLevelCtx, align 8
   %chunk_start = alloca [257 x i64], align 16
@@ -2741,6 +2899,16 @@ level_loop:
   br i1 %has_cur, label %level_go, label %bfs_ok
 
 level_go:
+  %record = getelementptr %struct.DispOrder, ptr %levels, i32 %level
+  %flags = call ptr @lml_alloc_zero(i64 %cur_n)
+  %no_flags = icmp eq ptr %flags, null
+  br i1 %no_flags, label %bfs_fail, label %save_level
+save_level:
+  store ptr %flags, ptr %record, align 8
+  %prior = load i32, ptr %sf6, align 4
+  %prior64 = zext i32 %prior to i64
+  %first = getelementptr %struct.DispOrder, ptr %record, i64 0, i32 2
+  store i64 %prior64, ptr %first, align 8
   %fstop = icmp sge i32 %level, 32
   %is_small = icmp slt i64 %cur_n, 4096
   br i1 %is_small, label %ser_level, label %par_level
@@ -2966,6 +3134,8 @@ ser_emit_ch:
   %svmid = phi i32 [ %svmid_h, %ser_ht_hit ], [ %svmid_i, %ser_st_n ]
   %nv_sc = phi i64 [ %nv_s, %ser_ht_hit ], [ %nv_s1, %ser_st_n ]
   %hc_sc = phi i64 [ %hc_s, %ser_ht_hit ], [ %hc_s1, %ser_st_n ]
+  %flag = getelementptr i8, ptr %flags, i64 %ri
+  store i8 1, ptr %flag, align 1
   %nc0 = mul nuw nsw i64 %nn_s, 3
   %nc1 = add nuw nsw i64 %nc0, 1
   %nc2 = add nuw nsw i64 %nc0, 2
@@ -3047,6 +3217,8 @@ step1_classify:
   %P_lvl = load ptr, ptr %sf0, align 8
   %lc1 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 1
   %lc2 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 2
+  %lc23 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 23
+  store ptr %flags, ptr %lc23, align 8
   %lc3 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 3
   %lc7 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 7
   store ptr %cur_t, ptr %lc1, align 8
@@ -4266,6 +4438,7 @@ done:
 ;          0 = OOM (original mesh valid; caller only runs apply_ctm).
 define dso_local i32 @pbrt_displace_mesh_refine(ptr %mesh, ptr %ctm, ptr %textures, i32 %n_textures, i32 %disp_tid, float %edge_length) nounwind {
 entry:
+  %levels = alloca [33 x %struct.DispOrder], align 8
   %st = alloca %struct.DispState, align 8
   %stk = alloca [256 x [4 x i32]], align 16
 
@@ -4466,6 +4639,22 @@ init_state:
   store i64 0, ptr %sf10, align 8
   store i32 0, ptr %sf11, align 4
 
+  store [33 x %struct.DispOrder] zeroinitializer, ptr %levels, align 8
+  %mapped = call i1 @pbrt_tri_has_faces(ptr %mesh)
+  br i1 %mapped, label %alloc_ends, label %unmapped
+alloc_ends:
+  %root_count = zext i32 %orig_nt to i64
+  %ends_bytes = shl i64 %root_count, 2
+  %ends_raw = call ptr @lml_alloc(i64 %ends_bytes)
+  br label %choose
+unmapped:
+  br label %choose
+choose:
+  %ends = phi ptr [ %ends_raw, %alloc_ends ], [ null, %unmapped ]
+  %no_ends = icmp eq ptr %ends, null
+  %missing_ends = and i1 %mapped, %no_ends
+  br i1 %missing_ends, label %refine_oom, label %choose_method
+choose_method:
   ; Use level-synchronous parallel BFS when est_tris >= 8192 and >1 thread available
   %nth_r = call i32 @lml_parallel_num_threads()
   %mt_r = icmp sgt i32 %nth_r, 1
@@ -4474,7 +4663,7 @@ init_state:
   br i1 %use_bfs, label %run_bfs, label %run_dfs
 
 run_bfs:
-  %bfs_ok = call i32 @disp_refine_bfs(ptr %st, ptr %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %edge_length)
+  %bfs_ok = call i32 @disp_refine_bfs(ptr %st, ptr %levels, ptr %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %edge_length)
   %bfs_good = icmp ne i32 %bfs_ok, 0
   br i1 %bfs_good, label %bfs_done_ld, label %refine_oom
 
@@ -4489,11 +4678,11 @@ run_dfs:
   br label %tri_loop
 
 tri_loop:
-  %ti = phi i64 [ 0, %run_dfs ], [ %ti1, %tri_next ]
-  %P_tri = phi ptr [ %init_P, %run_dfs ], [ %P_tri_end, %tri_next ]
-  %I_tri = phi ptr [ %out_I0, %run_dfs ], [ %I_tri_end, %tri_next ]
-  %nt_tri = phi i32 [ 0, %run_dfs ], [ %nt_tri_end, %tri_next ]
-  %tc_tri = phi i32 [ %tcap0, %run_dfs ], [ %tc_tri_end, %tri_next ]
+  %ti = phi i64 [ 0, %run_dfs ], [ %ti1, %tri_advance ]
+  %P_tri = phi ptr [ %init_P, %run_dfs ], [ %P_tri_end, %tri_advance ]
+  %I_tri = phi ptr [ %out_I0, %run_dfs ], [ %I_tri_end, %tri_advance ]
+  %nt_tri = phi i32 [ 0, %run_dfs ], [ %nt_tri_end, %tri_advance ]
+  %tc_tri = phi i32 [ %tcap0, %run_dfs ], [ %tc_tri_end, %tri_advance ]
   %ti_done = icmp sge i64 %ti, %old_nt64
   br i1 %ti_done, label %refine_done, label %tri_seed
 
@@ -4646,10 +4835,17 @@ tri_next:
   %I_tri_end = phi ptr [ %I_tri, %tri_seed ], [ %I_cur, %dfs_loop ]
   %nt_tri_end = phi i32 [ %nt_tri, %tri_seed ], [ %nt_cur, %dfs_loop ]
   %tc_tri_end = phi i32 [ %tc_tri, %tri_seed ], [ %tc_cur, %dfs_loop ]
+  br i1 %mapped, label %record_end, label %tri_advance
+record_end:
+  %endp = getelementptr i32, ptr %ends, i64 %ti
+  store i32 %nt_tri_end, ptr %endp, align 4
+  br label %tri_advance
+tri_advance:
   %ti1 = add nuw nsw i64 %ti, 1
   br label %tri_loop
 
 refine_oom:
+  call void @disp_free_order(ptr %levels, ptr %ends)
   %ok_ht = load ptr, ptr %sf8, align 8
   %ok_oi = load ptr, ptr %sf5, align 8
   %ok_P = load ptr, ptr %sf0, align 8
@@ -4670,6 +4866,12 @@ refine_done:
   ; Free edge-split hash map & old index buffer immediately to drop peak RAM
   %fin_ht = load ptr, ptr %sf8, align 8
   call void @lml_free(ptr %fin_ht)
+  store ptr null, ptr %sf8, align 8
+  %ordered = call ptr @disp_finish_order(ptr %mesh, ptr %levels, ptr %ends, ptr %I_fin, i32 %nt_fin)
+  %no_order = icmp eq ptr %ordered, null
+  br i1 %no_order, label %refine_oom, label %ordered_done
+ordered_done:
+  call void @disp_free_order(ptr %levels, ptr %ends)
   call void @lml_free(ptr %old_I)
 
   %fin_N = load ptr, ptr %sf1, align 8
@@ -4681,7 +4883,7 @@ refine_done:
   store ptr %P_fin, ptr %mf2, align 8
   store ptr %fin_N, ptr %mf3, align 8
   store ptr %fin_U, ptr %mf4, align 8
-  store ptr %I_fin, ptr %mf5, align 8
+  store ptr %ordered, ptr %mf5, align 8
   ret i32 1
 }
 

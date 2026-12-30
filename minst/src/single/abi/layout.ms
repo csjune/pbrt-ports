@@ -87,7 +87,14 @@ pub const BFS_LEVEL_CTX_BASE_VERT: usize = 144
 pub const BFS_LEVEL_CTX_NEW_VERT_OFF: usize = 152
 pub const BFS_LEVEL_CTX_NEXT_TRIS: usize = 160
 pub const BFS_LEVEL_CTX_SPLIT_OFF: usize = 168
-pub const BFS_LEVEL_CTX_SIZE: usize = 176
+pub const BFS_LEVEL_CTX_SPLIT_FLAGS: usize = 176
+pub const BFS_LEVEL_CTX_SIZE: usize = 184
+
+pub const DISP_ORDER_SPLIT: usize = 0
+pub const DISP_ORDER_NEXT_NODE: usize = 8
+pub const DISP_ORDER_NEXT_FACE: usize = 16
+pub const DISP_ORDER_SIZE: usize = 24
+pub const DISP_ORDER_TABLE_SIZE: usize = 792
 
 pub const BFS_NEW_EDGE_FIRST: usize = 0
 pub const BFS_NEW_EDGE_SECOND: usize = 4

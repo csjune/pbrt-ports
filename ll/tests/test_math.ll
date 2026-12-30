@@ -148,6 +148,7 @@ declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
 declare float @pbrt_spec_avg(<4 x float>) nounwind memory(none)
 declare float @pbrt_sample_visible_wavelength(float)
 declare float @pbrt_visible_wavelength_pdf(float)
+declare %struct.SampledWavelengths @pbrt_swl_terminate_secondary(%struct.SampledWavelengths)
 declare %struct.Vec3f @pbrt_swl_to_xyz(<4 x float>, %struct.SampledWavelengths)
 declare <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly, <4 x float>)
 declare %struct.RGBSigmoidPoly @pbrt_rgb2spec_eval(ptr, %struct.Vec3f)
@@ -2343,6 +2344,36 @@ done:
   ret void
 }
 
+; CPU v4 SampledSpectrum::ToXYZ references with exact binary inputs.
+; PDF weights are in units of 1/1024. A split keeps only the first wavelength.
+define internal void @check_swl_xyz(<4 x float> %lambda, <4 x float> %weights, <4 x float> %radiance, i1 %split, %struct.Vec3f %expected) nounwind {
+entry:
+  %pdf = fdiv <4 x float> %weights, splat (float 1024.0)
+  %s0 = insertvalue %struct.SampledWavelengths poison, <4 x float> %lambda, 0
+  %s1 = insertvalue %struct.SampledWavelengths %s0, <4 x float> %pdf, 1
+  br i1 %split, label %terminate, label %evaluate
+terminate:
+  %hero = call %struct.SampledWavelengths @pbrt_swl_terminate_secondary(%struct.SampledWavelengths %s1)
+  br label %evaluate
+evaluate:
+  %swl = phi %struct.SampledWavelengths [ %s1, %entry ], [ %hero, %terminate ]
+  %actual = call %struct.Vec3f @pbrt_swl_to_xyz(<4 x float> %radiance, %struct.SampledWavelengths %swl)
+  %x = extractvalue %struct.Vec3f %actual, 0
+  %ref_x = extractvalue %struct.Vec3f %expected, 0
+  %ok_x = fcmp oeq float %x, %ref_x
+  %y = extractvalue %struct.Vec3f %actual, 1
+  %ref_y = extractvalue %struct.Vec3f %expected, 1
+  %ok_y = fcmp oeq float %y, %ref_y
+  %z = extractvalue %struct.Vec3f %actual, 2
+  %ref_z = extractvalue %struct.Vec3f %expected, 2
+  %ok_z = fcmp oeq float %z, %ref_z
+  %xy = and i1 %ok_x, %ok_y
+  %xyz = and i1 %xy, %ok_z
+  %match = zext i1 %xyz to i32
+  call void @lml_test_assert_true(i32 %match, ptr null)
+  ret void
+}
+
 define internal void @t_spectrum_order() nounwind {
 entry:
   %pairs = alloca [4 x float], align 16
@@ -2351,6 +2382,24 @@ entry:
   call void @lml_test_end()
   call void @lml_test_begin(ptr @n_xyz_order)
   call void @check_swl_order(i1 false)
+  call void @check_swl_xyz(<4 x float> <float 361.0, float 465.5, float 521.125, float 829.5>,
+      <4 x float> <float 3.0, float 3.0, float 3.0, float 3.0>, <4 x float> <float 0.3125, float 0.125, float 0.875, float 0.75>,
+      i1 false, %struct.Vec3f { float f0x3D97D3B4, float f0x3F043A18, float f0x3E4C76B3 })
+  call void @check_swl_xyz(<4 x float> <float 401.375, float 503.75, float 612.75, float 719.0>,
+      <4 x float> <float 1.0, float 3.0, float 5.0, float 7.0>, <4 x float> <float 0.375, float 0.25, float 0.8125, float 0.5625>,
+      i1 false, %struct.Vec3f { float f0x3EC8677B, float f0x3E84EC57, float f0x3DE49FBB })
+  call void @check_swl_xyz(<4 x float> <float 449.5, float 465.5, float 635.0, float 650.5>,
+      <4 x float> <float 0.0, float 3.0, float 0.0, float 7.0>, <4 x float> <float 99.0, float 0.125, float 137.0, float 0.5625>,
+      i1 false, %struct.Vec3f { float f0x3D9B82C0, float f0x3CDF03BC, float f0x3E17E82B })
+  call void @check_swl_xyz(<4 x float> <float 510.25, float 555.5, float 619.75, float 770.0>,
+      <4 x float> <float 7.0, float 3.0, float 1.0, float 9.0>, <4 x float> <float 0.875, float 42.0, float 295.0, float 165.0>,
+      i1 true, %struct.Vec3f { float f0x3C36851A, float f0x3F1A3F1C, float f0x3E420CD2 })
+  call void @check_swl_xyz(<4 x float> <float 359.0, float 360.0, float 830.0, float 831.0>,
+      <4 x float> <float 11.0, float 3.0, float 7.0, float 9.0>, <4 x float> <float 0.125, float 0.875, float 0.625, float 0.375>,
+      i1 false, %struct.Vec3f { float f0x38BEEA72, float f0x363E29F4, float f0x39DE0B2F })
+  call void @check_swl_xyz(<4 x float> <float 410.0, float 490.0, float 525.0, float 660.0>,
+      <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, <4 x float> <float 0.625, float 0.75, float 0.875, float 1.0>,
+      i1 false, %struct.Vec3f { float 0.0, float 0.0, float 0.0 })
   call void @lml_test_end()
   call void @lml_test_begin(ptr @n_y_order)
   br label %curve

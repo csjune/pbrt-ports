@@ -998,6 +998,41 @@ test "CPU sRGB floor interpolation and sigmoid before roulette" {
     if (Float == f32) try std.testing.expectEqual(@as(Float, 0.69918745756), samples[0]);
 }
 
+test "sampled XYZ matches CPU v4 at distinct wavelengths and PDFs" {
+    // Inputs are exact binary values. PDF weights are in units of 1/1024.
+    const cases = [_]struct { Float4, Float4, SampledSpectrum, bool }{
+        .{ .{ 361, 465.5, 521.125, 829.5 }, .{ 3, 3, 3, 3 }, .{ 0.3125, 0.125, 0.875, 0.75 }, false },
+        .{ .{ 401.375, 503.75, 612.75, 719 }, .{ 1, 3, 5, 7 }, .{ 0.375, 0.25, 0.8125, 0.5625 }, false },
+        .{ .{ 449.5, 465.5, 635, 650.5 }, .{ 0, 3, 0, 7 }, .{ 99, 0.125, 137, 0.5625 }, false },
+        .{ .{ 510.25, 555.5, 619.75, 770 }, .{ 7, 3, 1, 9 }, .{ 0.875, 42, 295, 165 }, true },
+        .{ .{ 359, 360, 830, 831 }, .{ 11, 3, 7, 9 }, .{ 0.125, 0.875, 0.625, 0.375 }, false },
+        .{ .{ 410, 490, 525, 660 }, .{ 0, 0, 0, 0 }, .{ 0.625, 0.75, 0.875, 1 }, false },
+    };
+    const reference = if (Float == f32) [cases.len][3]Float{
+        .{ 0x1.2fa768p-4, 0x1.08743p-1, 0x1.98ed66p-3 },
+        .{ 0x1.90cef6p-2, 0x1.09d8aep-2, 0x1.c93f76p-4 },
+        .{ 0x1.37058p-4, 0x1.be0778p-6, 0x1.2fd056p-3 },
+        .{ 0x1.6d0a34p-7, 0x1.347e38p-1, 0x1.8419a4p-3 },
+        .{ 0x1.7dd4e4p-14, 0x1.7c53e8p-19, 0x1.bc165ep-12 },
+        .{ 0, 0, 0 },
+    } else [cases.len][3]Float{
+        .{ 0x1.2fa767a5026b4p-4, 0x1.087430ec2dc02p-1, 0x1.98ed672f41512p-3 },
+        .{ 0x1.90cef89702f4p-2, 0x1.09d8aeb3017acp-2, 0x1.c93f7579cba0bp-4 },
+        .{ 0x1.37057dec88656p-4, 0x1.be077787315cbp-6, 0x1.2fd054f00443ap-3 },
+        .{ 0x1.6d0a3501ad2b9p-7, 0x1.347e37a25cedp-1, 0x1.8419a5c641669p-3 },
+        .{ 0x1.7dd4e43c650d8p-14, 0x1.7c53ea77e347cp-19, 0x1.bc165d1ce0584p-12 },
+        .{ 0, 0, 0 },
+    };
+    for (cases, reference) |t, want| {
+        var swl = SampledWavelengths{ .lambda = t[0], .pdf = t[1] * specSplat(0.0009765625) };
+        if (t[3]) swl.terminateSecondary();
+        const xyz = swlToXyz(t[2], &swl);
+        try std.testing.expectEqual(want[0], xyz.x);
+        try std.testing.expectEqual(want[1], xyz.y);
+        try std.testing.expectEqual(want[2], xyz.z);
+    }
+}
+
 test "named spectrum padding interpolates scaled equal endpoints" {
     // v4 glass-F11 starts at 370 nm. The last two wavelengths are from Kroken.
     const id = spec_data.findNamedSpectrumId("glass-F11").?;

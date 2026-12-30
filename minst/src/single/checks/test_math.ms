@@ -1381,6 +1381,19 @@ fn check_swl_order(sensor: bool) {
     }
 }
 
+// CPU v4 SampledSpectrum::ToXYZ references with exact binary inputs.
+// PDF weights are in units of 1/1024. A split keeps only the first wavelength.
+fn check_swl_xyz(lambda: rec.F32x4, weights: rec.F32x4, radiance: rec.F32x4, split: bool, expected: rec.Vec3f) {
+    let pdf = vec.fdiv_f32x4(weights, materials.spec_splat(1024.0))
+    var swl = rec.SampledWavelengths { lambda, density: pdf }
+    if split {
+        swl = spectrum.swl_terminate_secondary(swl)
+    }
+    let actual = spectrum.swl_to_xyz(radiance, swl)
+    let match_xyz = actual.x == expected.x && actual.y == expected.y && actual.z == expected.z
+    lml_test_assert_true(match_xyz as i32, 0)
+}
+
 fn t_spectrum_order() {
     let pairs: usize = mem.stack(16, 16)
     lml_test_begin(mem.literal("math/lut_order"))
@@ -1388,6 +1401,48 @@ fn t_spectrum_order() {
     lml_test_end()
     lml_test_begin(mem.literal("math/xyz_order"))
     check_swl_order(false)
+    check_swl_xyz(
+        rec.F32x4 { x: 361.0, y: 465.5, z: 521.125, w: 829.5 },
+        rec.F32x4 { x: 3.0, y: 3.0, z: 3.0, w: 3.0 },
+        rec.F32x4 { x: 0.3125, y: 0.125, z: 0.875, w: 0.75 },
+        false,
+        rec.Vec3f { x: mem.f32_from_bits(0x3d97d3b4), y: mem.f32_from_bits(0x3f043a18), z: mem.f32_from_bits(0x3e4c76b3) }
+    )
+    check_swl_xyz(
+        rec.F32x4 { x: 401.375, y: 503.75, z: 612.75, w: 719.0 },
+        rec.F32x4 { x: 1.0, y: 3.0, z: 5.0, w: 7.0 },
+        rec.F32x4 { x: 0.375, y: 0.25, z: 0.8125, w: 0.5625 },
+        false,
+        rec.Vec3f { x: mem.f32_from_bits(0x3ec8677b), y: mem.f32_from_bits(0x3e84ec57), z: mem.f32_from_bits(0x3de49fbb) }
+    )
+    check_swl_xyz(
+        rec.F32x4 { x: 449.5, y: 465.5, z: 635.0, w: 650.5 },
+        rec.F32x4 { x: 0.0, y: 3.0, z: 0.0, w: 7.0 },
+        rec.F32x4 { x: 99.0, y: 0.125, z: 137.0, w: 0.5625 },
+        false,
+        rec.Vec3f { x: mem.f32_from_bits(0x3d9b82c0), y: mem.f32_from_bits(0x3cdf03bc), z: mem.f32_from_bits(0x3e17e82b) }
+    )
+    check_swl_xyz(
+        rec.F32x4 { x: 510.25, y: 555.5, z: 619.75, w: 770.0 },
+        rec.F32x4 { x: 7.0, y: 3.0, z: 1.0, w: 9.0 },
+        rec.F32x4 { x: 0.875, y: 42.0, z: 295.0, w: 165.0 },
+        true,
+        rec.Vec3f { x: mem.f32_from_bits(0x3c36851a), y: mem.f32_from_bits(0x3f1a3f1c), z: mem.f32_from_bits(0x3e420cd2) }
+    )
+    check_swl_xyz(
+        rec.F32x4 { x: 359.0, y: 360.0, z: 830.0, w: 831.0 },
+        rec.F32x4 { x: 11.0, y: 3.0, z: 7.0, w: 9.0 },
+        rec.F32x4 { x: 0.125, y: 0.875, z: 0.625, w: 0.375 },
+        false,
+        rec.Vec3f { x: mem.f32_from_bits(0x38beea72), y: mem.f32_from_bits(0x363e29f4), z: mem.f32_from_bits(0x39de0b2f) }
+    )
+    check_swl_xyz(
+        rec.F32x4 { x: 410.0, y: 490.0, z: 525.0, w: 660.0 },
+        rec.F32x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        rec.F32x4 { x: 0.625, y: 0.75, z: 0.875, w: 1.0 },
+        false,
+        rec.Vec3f { x: 0.0, y: 0.0, z: 0.0 }
+    )
     lml_test_end()
     lml_test_begin(mem.literal("math/y_order"))
     var n: i32 = 1

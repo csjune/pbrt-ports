@@ -603,6 +603,25 @@ def patch_test_math_ll(text: str) -> str:
     s = "declare double @llvm.fabs.f64(double) nounwind memory(none)\n" + s
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(s, "%edge_noise, f0xBFDA531B40000000", "%edge_noise, f0xBFDA5319FFDB349B", "test_math.ll v4 noise")
+    # Independent CPU v4 ToXYZ results for distinct wavelengths and PDFs.
+    for promoted, expected in (
+        ("f0x3FB2FA7680000000", "f0x3FB2FA767A5026B4"),
+        ("f0x3FE0874300000000", "f0x3FE087430EC2DC02"),
+        ("f0x3FC98ED660000000", "f0x3FC98ED672F41512"),
+        ("f0x3FD90CEF60000000", "f0x3FD90CEF89702F40"),
+        ("f0x3FD09D8AE0000000", "f0x3FD09D8AEB3017AC"),
+        ("f0x3FBC93F760000000", "f0x3FBC93F7579CBA0B"),
+        ("f0x3FB3705800000000", "f0x3FB37057DEC88656"),
+        ("f0x3F9BE07780000000", "f0x3F9BE077787315CB"),
+        ("f0x3FC2FD0560000000", "f0x3FC2FD054F00443A"),
+        ("f0x3F86D0A340000000", "f0x3F86D0A3501AD2B9"),
+        ("f0x3FE347E380000000", "f0x3FE347E37A25CED0"),
+        ("f0x3FC8419A40000000", "f0x3FC8419A5C641669"),
+        ("f0x3F17DD4E40000000", "f0x3F17DD4E43C650D8"),
+        ("f0x3EC7C53E80000000", "f0x3EC7C53EA77E347C"),
+        ("f0x3F3BC165E0000000", "f0x3F3BC165D1CE0584"),
+    ):
+        s = must_replace(s, promoted, expected, "test_math.ll sampled XYZ")
     # At (1/3)^2 - (1/3)(2/3), v4 rounds the FMA residual separately.
     # Rounding the exact product difference once would end in ...71c.
     s = must_replace(

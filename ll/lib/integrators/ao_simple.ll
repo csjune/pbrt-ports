@@ -685,14 +685,15 @@ ret_inf:
 
 on_hit:
   %si_p = load %struct.Vec3f, ptr %si, align 4
-  %si_wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %si_uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %si_mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
   %si_al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
   %si_tri_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
 
-  %si_wo = load %struct.Vec3f, ptr %si_wo_p, align 4
+  ; v4 SimplePath uses -ray.d for emission and both BSDF strategies.
+  ; Transforming the hit can round the direction a second time.
+  %si_wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %si_n = load %struct.Vec3f, ptr %si_n_p, align 4
   %si_uv = load %struct.Vec2f, ptr %si_uv_p, align 4
   %mat_id0 = load i32, ptr %si_mat_p, align 4

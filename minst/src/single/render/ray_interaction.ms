@@ -164,9 +164,9 @@ fn specular_direction(rd: rec.Vec3f, wo: rec.Vec3f, wi: rec.Vec3f, n: rec.Vec3f,
     let dn: rec.Vec3f = linalg_shims.vec3_add(nu, nv)
     let neg_rd: rec.Vec3f = linalg_shims.vec3_neg(rd)
     let dwo: rec.Vec3f = linalg_shims.vec3_sub(neg_rd, wo)
-    let cos_o: f32 = linalg_shims.vec3_dot(wo, n)
-    let a: f32 = linalg_shims.vec3_dot(dwo, n)
-    let b: f32 = linalg_shims.vec3_dot(wo, dn)
+    let cos_o: f32 = linalg_shims.dot_normal(wo, n)
+    let a: f32 = linalg_shims.dot_normal(dwo, n)
+    let b: f32 = linalg_shims.dot_normal(wo, dn)
     let dcos: f32 = a + b
     if !transmit {
         let base_r: rec.Vec3f = linalg_shims.vec3_sub(wi, dwo)
@@ -184,7 +184,7 @@ fn specular_direction(rd: rec.Vec3f, wo: rec.Vec3f, wi: rec.Vec3f, n: rec.Vec3f,
     let dnt: rec.Vec3f = if back { ndn } else { dn }
     let dcos_t: f32 = if back { -dcos } else { dcos }
     let co: f32 = ffi.fabs_f32(cos_o)
-    let ci: f32 = linalg_shims.vec3_dot(wi, nt)
+    let ci: f32 = linalg_shims.dot_normal(wi, nt)
     let abs_ci: f32 = ffi.fabs_f32(ci)
     let mu: f32 = (co / eta) - abs_ci
     let inv_eta: f32 = 1.0 as f32 / eta

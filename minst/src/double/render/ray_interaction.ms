@@ -161,9 +161,9 @@ fn specular_direction(rd: rec.Vec3f, wo: rec.Vec3f, wi: rec.Vec3f, n: rec.Vec3f,
     let dn: rec.Vec3f = linalg_shims.vec3_add(nu, nv)
     let neg_rd: rec.Vec3f = linalg_shims.vec3_neg(rd)
     let dwo: rec.Vec3f = linalg_shims.vec3_sub(neg_rd, wo)
-    let cos_o: f64 = linalg_shims.vec3_dot(wo, n)
-    let a: f64 = linalg_shims.vec3_dot(dwo, n)
-    let b: f64 = linalg_shims.vec3_dot(wo, dn)
+    let cos_o: f64 = linalg_shims.dot_normal(wo, n)
+    let a: f64 = linalg_shims.dot_normal(dwo, n)
+    let b: f64 = linalg_shims.dot_normal(wo, dn)
     let dcos: f64 = a + b
     if !transmit {
         let base_r: rec.Vec3f = linalg_shims.vec3_sub(wi, dwo)
@@ -181,7 +181,7 @@ fn specular_direction(rd: rec.Vec3f, wo: rec.Vec3f, wi: rec.Vec3f, n: rec.Vec3f,
     let dnt: rec.Vec3f = if back { ndn } else { dn }
     let dcos_t: f64 = if back { -dcos } else { dcos }
     let co: f64 = ffi.fabs_f64(cos_o)
-    let ci: f64 = linalg_shims.vec3_dot(wi, nt)
+    let ci: f64 = linalg_shims.dot_normal(wi, nt)
     let abs_ci: f64 = ffi.fabs_f64(ci)
     let mu: f64 = (co / eta) - abs_ci
     let inv_eta: f64 = 1.0 / eta
@@ -215,10 +215,12 @@ pub fn specular_ray_diffs(si: usize, diff: usize, uv: rec.F64x4, wi: rec.Vec3f, 
     let y2: f64 = linalg_shims.vec3_len_sq(y)
     let ox2: f64 = linalg_shims.vec3_len_sq(r.rx_origin)
     let oy2: f64 = linalg_shims.vec3_len_sq(r.ry_origin)
-    let x_ok: bool = x2 <= 1e+16
-    let y_ok: bool = y2 <= 1e+16
-    let ox_ok: bool = ox2 <= 1e+16
-    let oy_ok: bool = oy2 <= 1e+16
+    // v4 promotes the binary32 length limit.
+    let limit: f64 = 1e16 as f32 as f64
+    let x_ok: bool = x2 <= limit
+    let y_ok: bool = y2 <= limit
+    let ox_ok: bool = ox2 <= limit
+    let oy_ok: bool = oy2 <= limit
     let dirs_ok: bool = x_ok && y_ok
     let ok_value: bool = dirs_ok && (ox_ok && oy_ok)
     codec.write_vec3f(diff + layout.PBRT_RAY_DIFF_RX_DIRECTION, x)

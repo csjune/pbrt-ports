@@ -21,7 +21,6 @@ declare float @lml_next_float_down(float)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 
 ; Ray::operator()(t) rounds the displacement before adding the origin.
 ; This point feeds both medium lookups and the shadow-ray RNG.
@@ -245,9 +244,9 @@ entry:
   %dn = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %nu, %struct.Vec3f %nv)
   %neg_rd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %dwo = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %neg_rd, %struct.Vec3f %wo)
-  %cos_o = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %n)
-  %a = call float @pbrt_vec3_dot(%struct.Vec3f %dwo, %struct.Vec3f %n)
-  %b = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %dn)
+  %cos_o = call float @pbrt_dot_normal(%struct.Vec3f %wo, %struct.Vec3f %n)
+  %a = call float @pbrt_dot_normal(%struct.Vec3f %dwo, %struct.Vec3f %n)
+  %b = call float @pbrt_dot_normal(%struct.Vec3f %wo, %struct.Vec3f %dn)
   %dcos = fadd float %a, %b
   br i1 %transmit, label %refract, label %reflect
 reflect:
@@ -269,7 +268,7 @@ refract:
   %ndcos = fneg float %dcos
   %dcos_t = select i1 %back, float %ndcos, float %dcos
   %co = call float @llvm.fabs.f32(float %cos_o)
-  %ci = call float @pbrt_vec3_dot(%struct.Vec3f %wi, %struct.Vec3f %nt)
+  %ci = call float @pbrt_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %nt)
   %abs_ci = call float @llvm.fabs.f32(float %ci)
   %co_eta = fdiv float %co, %eta
   %mu = fsub float %co_eta, %abs_ci

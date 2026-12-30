@@ -2060,6 +2060,27 @@ fn test_specular_differentials() {
     codec.write_pbrt_ray_diff(diff, large)
     let huge: bool = ray_interaction.specular_ray_diffs(si, diff, uv, z, 5, 1.0)
     c_check(!((diffuse || grazing.flag) || huge))
+
+    // A tilted normal distinguishes the compensated normal dot from a vector dot.
+    let oblique = linalg_shims.vec3_make(0.36, 0.48, 0.8)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, oblique)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL, oblique)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_DNDU, linalg_shims.vec3_make(0.8, -0.6, 0.0))
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_DNDV, linalg_shims.vec3_make(0.48, 0.64, -0.6))
+    let angled = rec.F64x4 { x: 0.125, y: -0.09375, z: -0.125, w: 0.3125 }
+    let incident = linalg_shims.vec3_make(-0.34375, -0.5625, -0.78515625)
+    let rays = vec.with_pbrt_ray_diff_3(start, incident)
+    codec.write_pbrt_ray_diff(diff, rays)
+    let trans_ok = ray_interaction.specular_ray_diffs(si, diff, angled, linalg_shims.vec3_neg(oblique), 6, 1.5)
+    let transmitted = codec.read_pbrt_ray_diff(diff)
+    c_check(trans_ok && transmitted.ry_direction.z == -0.711345486111111)
+    codec.write_pbrt_ray_diff(diff, rays)
+    let refl_ok = ray_interaction.specular_ray_diffs(si, diff, angled, oblique, 5, 1.0)
+    let reflected = codec.read_pbrt_ray_diff(diff)
+    c_check(refl_ok && reflected.ry_direction.z == 0.47484375000000006)
+    let boundary = vec.with_pbrt_ray_diff_1_1(rays, 100000001.0)
+    codec.write_pbrt_ray_diff(diff, boundary)
+    c_check(ray_interaction.specular_ray_diffs(si, diff, angled, oblique, 5, 1.0))
     c_end()
 }
 

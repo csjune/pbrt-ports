@@ -923,6 +923,12 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%tr_z_ok = fcmp oeq double %tr_z, f0xBFE6C357A0000000",
+                     "%tr_z_ok = fcmp oeq double %tr_z, f0xBFE6C3579BE02468",
+                     "test_core.ll specular differential")
+    s = must_replace(s, "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D700000000",
+                     "%re_z_ok = fcmp oeq double %re_z, f0x3FDE63D70A3D70A5",
+                     "test_core.ll specular differential")
     s = must_replace(s, "%reference = fcmp oeq double %sampled, f0x3FCD545900000000",
                      "%reference = fcmp oeq double %sampled, f0x3FCD544F161961AA",
                      "test_core.ll oblique receiver probability")
@@ -5552,6 +5558,10 @@ def main() -> None:
                 out_txt = patch_test_generic(txt)
             else:
                 out_txt = generic_transform(txt)
+            if rel == "lib/core/ray_interaction.ll":
+                # SurfaceInteraction::SpawnRay compares against 1e16f even in FP64.
+                out_txt = must_replace(out_txt, "f0x4341C37937E08000", "f0x4341C37940000000",
+                                       "ray_interaction.ll differential limit")
             # Shadow rays use 1 - Float(1e-4f). Keep the separate 0.9999
             # reflectance clamp in the material and scene modules unchanged.
             if rel in {"lib/core/ray_interaction.ll", "lib/integrators/ao_simple.ll",

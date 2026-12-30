@@ -3200,6 +3200,42 @@ entry:
   %bad = or i1 %bad0, %huge
   %rejected = xor i1 %bad, true
   call void @c_check(i1 %rejected)
+
+  ; Use rational components so each build rounds at its native precision.
+  %nx = fdiv float 9.0, 25.0
+  %ny = fdiv float 12.0, 25.0
+  %nz0 = fdiv float 4.0, 5.0
+  %ny0 = fdiv float -3.0, 5.0
+  %ny1 = fdiv float 16.0, 25.0
+  %tilt = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz0)
+  %nxn = fneg float %nx
+  %nyn = fneg float %ny
+  %nzn = fneg float %nz0
+  %down = call %struct.Vec3f @pbrt_vec3_make(float %nxn, float %nyn, float %nzn)
+  %du0 = call %struct.Vec3f @pbrt_vec3_make(float %nz0, float %ny0, float 0.0)
+  %dv0 = call %struct.Vec3f @pbrt_vec3_make(float %ny, float %ny1, float %ny0)
+  %ob0 = insertvalue %struct.SurfaceInteraction %surface, %struct.Vec3f %tilt, 2
+  %ob1 = insertvalue %struct.SurfaceInteraction %ob0, %struct.Vec3f %tilt, 4
+  %ob2 = insertvalue %struct.SurfaceInteraction %ob1, %struct.Vec3f %du0, 15
+  %ob3 = insertvalue %struct.SurfaceInteraction %ob2, %struct.Vec3f %dv0, 16
+  store %struct.SurfaceInteraction %ob3, ptr %si, align 4
+  %angled = insertvalue %struct.PbrtRayDiff %start, %struct.Vec3f {float -0.34375, float -0.5625, float -0.78515625}, 3
+  store %struct.PbrtRayDiff %angled, ptr %diff, align 4
+  %au = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> <float 0.125, float -0.09375, float -0.125, float 0.3125>, %struct.Vec3f %down, i32 6, float 1.5)
+  %tr_diff = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %tr_z = extractvalue %struct.PbrtRayDiff %tr_diff, 3, 2
+  %tr_z_ok = fcmp oeq float %tr_z, f0xBF361ABD
+  %tr_ok = and i1 %au, %tr_z_ok
+  call void @c_check(i1 %tr_ok)
+  %edge_origin = sitofp i32 100000001 to float
+  %near_limit = insertvalue %struct.PbrtRayDiff %angled, float %edge_origin, 1, 1
+  store %struct.PbrtRayDiff %near_limit, ptr %diff, align 4
+  %ar = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> <float 0.125, float -0.09375, float -0.125, float 0.3125>, %struct.Vec3f %tilt, i32 5, float 1.0)
+  %refl_diff = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %re_z = extractvalue %struct.PbrtRayDiff %refl_diff, 3, 2
+  %re_z_ok = fcmp oeq float %re_z, f0x3EF31EB8
+  %re_ok = and i1 %ar, %re_z_ok
+  call void @c_check(i1 %re_ok)
   call void @c_end()
   ret void
 }

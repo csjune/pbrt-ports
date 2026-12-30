@@ -77,13 +77,18 @@ entry:
   ret %struct.Vec3f %r
 }
 
-; Field 3 on the image scale node requests inversion after filtering
-; and multiplication. An ordinary Scale node leaves the field zero.
-define internal i1 @scale_inverts(ptr %d) nounwind alwaysinline memory(argmem: read) {
+; Only the parser's image wrapper sets bit 1. Bit 0 requests inversion.
+define internal i32 @scale_options(ptr %d) nounwind alwaysinline memory(argmem: read) {
 entry:
   %ptr = getelementptr %struct.PbrtProcTexData, ptr %d, i64 0, i32 3
   %v = load i32, ptr %ptr, align 4
-  %invert = icmp ne i32 %v, 0
+  ret i32 %v
+}
+
+define internal i1 @scale_inverts(ptr %d) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %options = call i32 @scale_options(ptr %d)
+  %invert = trunc i32 %options to i1
   ret i1 %invert
 }
 
@@ -1043,30 +1048,21 @@ direction:
 scale:
   %factor = extractvalue %struct.Vec3f %b0, 0
   %k = call float @eval_child_float(ptr %texs, i32 %b, float %factor, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
-  %invert = call i1 @scale_inverts(ptr %d)
+  %options = call i32 @scale_options(ptr %d)
+  %invert = trunc i32 %options to i1
   %zero_scale = fcmp oeq float %k, 0.0
   %black = select i1 %invert, i1 false, i1 %zero_scale
   br i1 %black, label %zero, label %check_image
 check_image:
-  ; The parser represents the multiplier on an imagemap as a Scale node.
-  ; SpectrumScaledTexture::Create also folds a separate constant into the
-  ; image. Both apply it to RGB before clamping and spectral conversion.
+  ; Only an imagemap's own scale acts before clamping and conversion.
+  ; Every explicit product multiplies the completed spectrum.
+  %bit = and i32 %options, 2
+  %own = icmp ne i32 %bit, 0
   %has_child = icmp ult i32 %a, %tid
-  br i1 %has_child, label %check_kind, label %mul
-check_kind:
-  %child_ptr = getelementptr %struct.PbrtTexture, ptr %texs, i32 %a
-  %child_kind = load i32, ptr %child_ptr, align 4
-  %is_image = icmp eq i32 %child_kind, 1
-  br i1 %is_image, label %check_factor, label %mul
-check_factor:
-  %has_factor = icmp ult i32 %b, %tid
-  br i1 %has_factor, label %factor_kind, label %scale_rgb
-factor_kind:
-  %factor_ptr = getelementptr %struct.PbrtTexture, ptr %texs, i32 %b
-  %factor_type = load i32, ptr %factor_ptr, align 4
-  %constant = icmp eq i32 %factor_type, 0
-  br i1 %constant, label %scale_rgb, label %mul
+  %internal = and i1 %own, %has_child
+  br i1 %internal, label %scale_rgb, label %mul
 scale_rgb:
+  %child_ptr = getelementptr %struct.PbrtTexture, ptr %texs, i32 %a
   %image_slot = getelementptr %struct.PbrtTexture, ptr %child_ptr, i64 0, i32 9
   %image_space = call ptr @pbrt_rgb_source_space(ptr %image_slot)
   %raw = call %struct.Vec3f @proc_tex_eval_rec(ptr %texs, i32 %a, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)

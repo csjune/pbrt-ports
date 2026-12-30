@@ -5844,7 +5844,9 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_A, inner_tid)
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_B, -1)
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_C, -1)
-                            mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, invert)
+                            // Bit 1 marks an image operation, bit 0 requests inversion.
+                            let options: i32 = if invert != 0 { 3 } else { 2 }
+                            mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, options)
                             codec.write_vec3f(sc_pd + layout.PBRT_PROC_TEX_DATA_C0, one_t)
                             let sc_v3: rec.Vec3f = linalg_shims.vec3_make(im_sc, im_sc, im_sc)
                             codec.write_vec3f(sc_pd + layout.PBRT_PROC_TEX_DATA_C1, sc_v3)

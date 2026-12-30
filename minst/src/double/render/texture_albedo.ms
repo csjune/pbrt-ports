@@ -77,27 +77,14 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
                         if k == 0.0 && !invert {
                             return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                         }
-                        if a as u32 < tid as u32 {
-                            let child_ptr: usize = texs + a as usize * layout.PBRT_TEXTURE_SIZE
-                            let child_kind: i32 = mem.load_i32(child_ptr)
-                            if child_kind == 1 {
-                                var visit_scale_rgb: bool = false
-                                if b as u32 < tid as u32 {
-                                    let factor_type: i32 = mem.load_i32(texs + b as usize * layout.PBRT_TEXTURE_SIZE)
-                                    if factor_type == 0 {
-                                        visit_scale_rgb = true
-                                    }
-                                } else {
-                                    visit_scale_rgb = true
-                                }
-                                if visit_scale_rgb {
-                                    let image_space: usize = spectrum.rgb_source_space(child_ptr + layout.PBRT_TEXTURE_RGB_SPACE)
-                                    let raw: rec.Vec3f = procedural.proc_tex_eval_rec(texs, a, p, n, uv, footprint, face_idx)
-                                    let scaled_rgb = procedural.finish_scale(linalg_shims.vec3_scale(raw, k), invert)
-                                    let image_spec: rec.F64x4 = materials.albedo_in_space(image_space, scaled_rgb, lams)
-                                    return image_spec
-                                }
-                            }
+                        // An explicit scale multiplies the completed spectrum. Only
+                        // the image's own options act on filtered RGB.
+                        if procedural.image_scale(d) && a as u32 < tid as u32 {
+                            let child_ptr = texs + a as usize * layout.PBRT_TEXTURE_SIZE
+                            let image_space = spectrum.rgb_source_space(child_ptr + layout.PBRT_TEXTURE_RGB_SPACE)
+                            let raw = procedural.proc_tex_eval_rec(texs, a, p, n, uv, footprint, face_idx)
+                            let scaled_rgb = procedural.finish_scale(linalg_shims.vec3_scale(raw, k), invert)
+                            return materials.albedo_in_space(image_space, scaled_rgb, lams)
                         }
                         let base: rec.F64x4 = child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
                         let k0: rec.F64x4 = rec.F64x4 { x: k, y: 0.0, z: 0.0, w: 0.0 }

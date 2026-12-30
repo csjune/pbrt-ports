@@ -589,7 +589,7 @@ fn t_p6_image_scale() {
         let wl: rec.F32x4 = vec.fadd_f32x4(rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.F32x4 { x: 420.0 as f32, y: 510.0 as f32, z: 610.0 as f32, w: 700.0 as f32 })
         let red: rec.F32x4 = materials.albedo_in_space(cs, rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }, wl)
         let img: rec.F32x4 = texture_albedo.texture_albedo(tex, 2, cs, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.5 as f32, y: 0.5 as f32 }, rec.zero_texture_diffs(), 0, wl)
-        p6_check(vec.pack_flagx4(vec.oeq_f32x4_to_flagx4(img, red)) == 15)
+        p6_check(vec.pack_flagx4(vec.oeq_f32x4_to_flagx4(img, vec.fadd_f32x4(red, red))) == 15)
         codec.write_pbrt_texture(tex, rec.PbrtTexture { kind: 0, flags: 0, value: rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }, u_scale: 1.0 as f32, v_scale: 1.0 as f32, u_offset: 0.0 as f32, v_offset: 0.0 as f32, mip_map: 0, extra: 0, rgb_space: 0 })
         mem.store_i32(b, 1)
         let dyn: rec.F32x4 = texture_albedo.texture_albedo(tex, 2, cs, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.5 as f32, y: 0.5 as f32 }, rec.zero_texture_diffs(), 0, wl)
@@ -600,6 +600,13 @@ fn t_p6_image_scale() {
     p6_end()
 }
 
+fn check_image_product(texs: usize, id: i32, cs: usize, wl: rec.F32x4, expected: rec.F32x4) {
+    let p = rec.zero_vec3f()
+    let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+    let s = texture_albedo.texture_albedo(texs, id, cs, p, p, p, uv, rec.zero_texture_diffs(), 0, wl)
+    p6_check(vec.pack_flagx4(vec.oeq_f32x4_to_flagx4(s, expected)) == 15)
+}
+
 // Independent v4 references for a bilinear sample of the four center texels.
 fn t_p6_image_invert() {
     p6_begin(mem.literal("phase6/image_invert"))
@@ -607,7 +614,7 @@ fn t_p6_image_invert() {
     scene.scene_init(sc)
     let status = parser.parse_scene_file(mem.literal("tests/data/image-invert.pbrt"), sc)
     let count = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
-    let parsed = status != 0 && count == 14
+    let parsed = status != 0 && count == 32
     p6_check(parsed)
     if parsed {
         let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
@@ -634,6 +641,27 @@ fn t_p6_image_invert() {
         p6_check(color.w == mem.f32_from_bits(0x3F666CEC))
         let white = texture_albedo.texture_albedo(texs, 12, cs, p, p, p, uv, d, 0, wl)
         p6_check(white.x == 1.0 && white.y == 1.0 && white.z == 1.0 && white.w == 1.0)
+        // The image's own multiplier produces white. Every separate product
+        // multiplies the original spectrum after conversion.
+        let base = texture_albedo.texture_albedo(texs, 14, cs, p, p, p, uv, d, 0, wl)
+        let double_base = vec.fadd_f32x4(base, base)
+        let double_color = vec.fadd_f32x4(color, color)
+        check_image_product(texs, 16, cs, wl, white)
+        check_image_product(texs, 19, cs, wl, double_base)
+        check_image_product(texs, 20, cs, wl, double_base)
+        check_image_product(texs, 21, cs, wl, double_base)
+        check_image_product(texs, 22, cs, wl, rec.zero_f32x4())
+        check_image_product(texs, 23, cs, wl, double_color)
+        check_image_product(texs, 30, cs, wl, rec.zero_f32x4())
+        let half = procedural.proc_tex_eval_float_diff(texs, 4, p, p, uv, d, 0)
+        // Scalar products 24 through 27 use both operand orders.
+        var i: i32 = 24
+        while i < 28 {
+            p6_check(procedural.proc_tex_eval_float_diff(texs, i, p, p, uv, d, 0) == half + half)
+            i = i + 1
+        }
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 28, p, p, uv, d, 0) == 0.0)
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 31, p, p, uv, d, 0) == 0.0)
     }
     scene.scene_free(sc)
     p6_end()

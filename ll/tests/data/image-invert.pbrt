@@ -10,3 +10,23 @@ Texture "negative" "float" "imagemap" "string filename" "tex8.png" "string encod
 Texture "color" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 1.5 "bool invert" true
 Texture "white" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 0 "bool invert" true
 Texture "blend" "float" "mix" "texture tex1" "opposite" "texture tex2" "half" "float amount" 0.5
+
+# At (0.5,0.5), all three channels exceed 0.5. An image-local scale of two
+# clamps the albedo to white. An outer product doubles the sampled spectrum.
+Texture "base" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear"
+Texture "inside" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 2
+Texture "two" "float" "constant" "float value" 2
+Texture "varying" "float" "bilerp" "float v00" 0 "float v01" 2 "float v10" 2 "float v11" 4
+Texture "literal" "spectrum" "scale" "texture tex" "base" "float scale" 2
+Texture "named" "spectrum" "scale" "texture tex" "base" "texture scale" "two"
+Texture "dynamic" "spectrum" "scale" "texture tex" "base" "texture scale" "varying"
+Texture "black" "spectrum" "scale" "texture tex" "color" "float scale" 0
+Texture "outer" "spectrum" "scale" "texture tex" "color" "float scale" 2
+Texture "right" "float" "scale" "texture tex" "half" "float scale" 2
+Texture "left" "float" "scale" "float tex" 2 "texture scale" "half"
+Texture "dynamic-right" "float" "scale" "texture tex" "half" "texture scale" "varying"
+Texture "dynamic-left" "float" "scale" "texture tex" "varying" "texture scale" "half"
+Texture "off" "float" "scale" "texture tex" "half" "float scale" 0
+Texture "zero" "float" "bilerp" "float v00" -1 "float v01" 1 "float v10" -1 "float v11" 1
+Texture "dynamic-black" "spectrum" "scale" "texture tex" "color" "texture scale" "zero"
+Texture "dynamic-off" "float" "scale" "texture tex" "half" "texture scale" "zero"

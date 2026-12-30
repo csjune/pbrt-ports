@@ -1146,8 +1146,7 @@ entry:
   call void @p6_check(i1 %ok)
   br i1 %ok, label %sample, label %done
 sample:
-  ; The parser wraps a scaled image as Scale(image, 2). Red is already
-  ; saturated, so the reconstructed albedo must be identical to red.
+  ; An external product can exceed one, even for a saturated red input.
   %factor = getelementptr %struct.PbrtTexture, ptr %tex, i64 1
   %scale = getelementptr %struct.PbrtTexture, ptr %tex, i64 2
   store %struct.PbrtTexture {i32 1, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %tex, align 8
@@ -1166,7 +1165,8 @@ sample:
   %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
   %red = call <4 x float> @pbrt_albedo_in_space(ptr %cs, %struct.Vec3f {float 1.0, float 0.0, float 0.0}, <4 x float> %wl)
   %img = call <4 x float> @pbrt_texture_albedo(ptr %tex, i32 2, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
-  %same = fcmp oeq <4 x float> %img, %red
+  %twice = fadd <4 x float> %red, %red
+  %same = fcmp oeq <4 x float> %img, %twice
   %bits = bitcast <4 x i1> %same to i4
   %match = icmp eq i4 %bits, -1
   call void @p6_check(i1 %match)
@@ -1175,7 +1175,6 @@ sample:
   store %struct.PbrtTexture {i32 0, i32 0, %struct.Vec3f {float 1.0, float 0.0, float 0.0}, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %tex, align 8
   store i32 1, ptr %b, align 4
   %dyn = call <4 x float> @pbrt_texture_albedo(ptr %tex, i32 2, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
-  %twice = fadd <4 x float> %red, %red
   %dyn_eq = fcmp oeq <4 x float> %dyn, %twice
   %dyn_bits = bitcast <4 x i1> %dyn_eq to i4
   %dyn_ok = icmp eq i4 %dyn_bits, -1
@@ -1217,6 +1216,17 @@ declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Ve
 
 ; CPU v4 FloatImageTexture and SpectrumImageTexture at the center of
 ; tex8.png. This is a bilinear average across four distinct texels.
+define internal void @check_image_product(ptr %texs, i32 %id, ptr %cs, <4 x float> %wl, <4 x float> %expected) nounwind {
+entry:
+  %uv = insertvalue %struct.Vec2f {float 0.5, float 0.0}, float 0.5, 1
+  %s = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 %id, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %eq = fcmp oeq <4 x float> %s, %expected
+  %bits = bitcast <4 x i1> %eq to i4
+  %ok = icmp eq i4 %bits, -1
+  call void @p6_check(i1 %ok)
+  ret void
+}
+
 define internal void @t_p6_image_invert() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -1226,7 +1236,7 @@ entry:
   %ok = icmp ne i32 %status, 0
   %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
   %count = load i32, ptr %np, align 4
-  %enough = icmp eq i32 %count, 14
+  %enough = icmp eq i32 %count, 32
   %parsed = and i1 %ok, %enough
   call void @p6_check(i1 %parsed)
   br i1 %parsed, label %probe, label %done
@@ -1283,6 +1293,36 @@ probe:
   %white_bits = bitcast <4 x i1> %white_eq to i4
   %white_ok = icmp eq i4 %white_bits, -1
   call void @p6_check(i1 %white_ok)
+  ; The image's own multiplier produces white. Every separate product
+  ; multiplies the original spectrum after conversion.
+  %base = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 14, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %double_base = fadd <4 x float> %base, %base
+  %double_color = fadd <4 x float> %color, %color
+  call void @check_image_product(ptr %texs, i32 16, ptr %cs, <4 x float> %wl, <4 x float> %white)
+  call void @check_image_product(ptr %texs, i32 19, ptr %cs, <4 x float> %wl, <4 x float> %double_base)
+  call void @check_image_product(ptr %texs, i32 20, ptr %cs, <4 x float> %wl, <4 x float> %double_base)
+  call void @check_image_product(ptr %texs, i32 21, ptr %cs, <4 x float> %wl, <4 x float> %double_base)
+  call void @check_image_product(ptr %texs, i32 22, ptr %cs, <4 x float> %wl, <4 x float> zeroinitializer)
+  call void @check_image_product(ptr %texs, i32 23, ptr %cs, <4 x float> %wl, <4 x float> %double_color)
+  call void @check_image_product(ptr %texs, i32 30, ptr %cs, <4 x float> %wl, <4 x float> zeroinitializer)
+  %double_half = fadd float %half, %half
+  br label %scales
+scales:
+  ; Scalar products 24 through 27 use both operand orders.
+  %idx = phi i32 [ 24, %probe ], [ %next, %scales ]
+  %value = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 %idx, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %same = fcmp oeq float %value, %double_half
+  call void @p6_check(i1 %same)
+  %next = add nuw nsw i32 %idx, 1
+  %more = icmp ult i32 %next, 28
+  br i1 %more, label %scales, label %zeros
+zeros:
+  %fixed0 = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 28, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %dynamic0 = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 31, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %fixed_ok = fcmp oeq float %fixed0, 0.0
+  %dynamic_ok = fcmp oeq float %dynamic0, 0.0
+  call void @p6_check(i1 %fixed_ok)
+  call void @p6_check(i1 %dynamic_ok)
   br label %done
 done:
   call void @pbrt_scene_free(ptr %sc)

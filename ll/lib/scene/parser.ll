@@ -8990,7 +8990,10 @@ im_fill_scale:
   store i32 %inner_tid, ptr %sp0, align 4
   store i32 -1, ptr %sp1, align 4
   store i32 -1, ptr %sp2, align 4
-  store i32 %im_inv, ptr %sp3, align 4
+  ; Mark the image's own RGB operation (bit 1) and optional inversion (bit 0).
+  ; An explicit scale texture leaves this field zero.
+  %im_options = select i1 %im_inverted, i32 3, i32 2
+  store i32 %im_options, ptr %sp3, align 4
   store %struct.Vec3f %one_t, ptr %sp4, align 4
   %sc_v3 = call %struct.Vec3f @pbrt_vec3_make(float %im_sc, float %im_sc, float %im_sc)
   store %struct.Vec3f %sc_v3, ptr %sp5, align 4

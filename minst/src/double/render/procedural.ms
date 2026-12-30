@@ -24,10 +24,13 @@ fn v3_mul(a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
     return r
 }
 
-// Field 3 on the image scale node requests inversion after filtering
-// and multiplication. An ordinary Scale node leaves the field zero.
+// Only the parser's image wrapper sets bit 1. Bit 0 requests inversion.
+pub fn image_scale(d: usize) -> bool {
+    return (mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM) & 2) != 0
+}
+
 pub fn scale_inverts(d: usize) -> bool {
-    return mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM) != 0
+    return (mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM) & 1) != 0
 }
 
 fn invert_channel(value: f64) -> f64 {

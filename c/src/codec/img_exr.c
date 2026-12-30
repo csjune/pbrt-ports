@@ -110,6 +110,7 @@ typedef struct {
     f32        chroma[8]; // rx, ry, gx, gy, bx, by, wx, wy
     f32        render_time_sec;
     i32        spp;
+    CImgCameraMetadata camera_metadata;
 } ExrHeader;
 
 PBRT_INLINE i32 exr_pt_bytes(i32 pt) {
@@ -1694,6 +1695,14 @@ static bool exr_parse_one_header(const u8 *data, usize len, usize *pos_p, ExrHea
             hdr->render_time_sec = rd_f32(aval);
         } else if (c_streq(aname, "samplesPerPixel") && c_streq(atype, "int") && asize == 4) {
             hdr->spp = rd_i32(aval);
+        } else if (c_streq(atype, "m44f") && asize == 64) {
+            if (c_streq(aname, "worldToCamera")) {
+                memcpy(hdr->camera_metadata.world_to_camera, aval, 64);
+                hdr->camera_metadata.has_view = true;
+            } else if (c_streq(aname, "worldToNDC")) {
+                memcpy(hdr->camera_metadata.world_to_ndc, aval, 64);
+                hdr->camera_metadata.has_projection = true;
+            }
         }
     }
 }
@@ -2288,6 +2297,7 @@ bool c_exr_read_mem(const u8 *data, usize len, CImage *out) {
     out->full_h          = hdr.has_disp ? (hdr.disp_max_y - hdr.disp_min_y + 1) : height;
     out->render_time_sec = hdr.render_time_sec;
     out->spp             = hdr.spp;
+    out->camera_metadata = hdr.camera_metadata;
     return true;
 
 fail_planes:
@@ -2550,6 +2560,10 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
         eb_push_attr(&ob, "renderTimeSeconds", "float", &img->render_time_sec, 4);
     if (img->spp > 0)
         eb_push_attr(&ob, "samplesPerPixel", "int", &img->spp, 4);
+    if (img->camera_metadata.has_view)
+        eb_push_attr(&ob, "worldToCamera", "m44f", img->camera_metadata.world_to_camera, 64);
+    if (img->camera_metadata.has_projection)
+        eb_push_attr(&ob, "worldToNDC", "m44f", img->camera_metadata.world_to_ndc, 64);
 
     // End of header
     eb_push_u8(&ob, 0);

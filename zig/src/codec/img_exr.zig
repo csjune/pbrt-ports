@@ -148,6 +148,7 @@ const ExrHeader = struct {
     chroma: [8]f32 = @splat(0.0), // rx, ry, gx, gy, bx, by, wx, wy
     render_time_sec: f32 = 0.0,
     spp: i32 = 0,
+    camera_metadata: ctypes.CameraMetadata = .{},
 };
 
 inline fn exrPtBytes(pt: i32) usize {
@@ -1810,6 +1811,12 @@ fn exrParseOneHeader(data: []const u8, pos_p: *usize, hdr: *ExrHeader, store: bo
             hdr.render_time_sec = rdF32(aval[0..4]);
         } else if (std.mem.eql(u8, aname, "samplesPerPixel") and std.mem.eql(u8, atype, "int") and asize == 4) {
             hdr.spp = rdI32(aval[0..4]);
+        } else if (std.mem.eql(u8, atype, "m44f") and asize == 64) {
+            if (std.mem.eql(u8, aname, "worldToCamera")) {
+                hdr.camera_metadata.world_to_camera = readM44f(aval);
+            } else if (std.mem.eql(u8, aname, "worldToNDC")) {
+                hdr.camera_metadata.world_to_ndc = readM44f(aval);
+            }
         }
     }
 }
@@ -2426,6 +2433,7 @@ pub fn readMem(allocator: std.mem.Allocator, data: []const u8) !ctypes.Image {
         .full_h = if (hdr.has_disp) (hdr.disp_max_y - hdr.disp_min_y + 1) else height,
         .render_time_sec = hdr.render_time_sec,
         .spp = hdr.spp,
+        .camera_metadata = hdr.camera_metadata,
     };
 }
 
@@ -2447,6 +2455,23 @@ fn ebPushI32(list: *std.ArrayList(u8), allocator: std.mem.Allocator, v: i32) !vo
     var buf: [4]u8 = undefined;
     wrI32(&buf, v);
     try list.appendSlice(allocator, &buf);
+}
+
+fn readM44f(bytes: []const u8) [16]f32 {
+    var values: [16]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = rdF32(bytes[i * 4 ..]);
+    return values;
+}
+
+fn appendM44f(list: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, values: *const [16]f32) !void {
+    var bytes: [64]u8 = undefined;
+    for (values, 0..) |value, i| wrF32(bytes[i * 4 ..][0..4], value);
+    try ebPushAttr(list, allocator, name, "m44f", &bytes);
+}
+
+pub fn appendCameraMetadata(list: *std.ArrayList(u8), allocator: std.mem.Allocator, camera: *const ctypes.CameraMetadata) !void {
+    if (camera.world_to_camera) |*view| try appendM44f(list, allocator, "worldToCamera", view);
+    if (camera.world_to_ndc) |*projection| try appendM44f(list, allocator, "worldToNDC", projection);
 }
 
 fn ebPushAttr(list: *std.ArrayList(u8), allocator: std.mem.Allocator, name: []const u8, atype: []const u8, val: []const u8) !void {
@@ -2725,6 +2750,8 @@ pub fn writeMemChromaticities(
         wrI32(&spp_b, img.spp);
         try ebPushAttr(&ob, allocator, "samplesPerPixel", "int", &spp_b);
     }
+
+    try appendCameraMetadata(&ob, allocator, &img.camera_metadata);
 
     // End of header
     try ob.append(allocator, 0);

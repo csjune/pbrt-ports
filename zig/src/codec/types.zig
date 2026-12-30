@@ -23,6 +23,12 @@ pub const ImgColorSpace = enum(u8) {
     aces2065_1 = 3,
 };
 
+/// OpenEXR m44f attributes are row-major binary32 values in both builds.
+pub const CameraMetadata = struct {
+    world_to_camera: ?[16]f32 = null,
+    world_to_ndc: ?[16]f32 = null,
+};
+
 pub const Image = struct {
     width: i32 = 0,
     height: i32 = 0,
@@ -45,6 +51,7 @@ pub const Image = struct {
     full_h: i32 = 0,
     render_time_sec: f32 = 0.0,
     spp: i32 = 0,
+    camera_metadata: CameraMetadata = .{},
 
     pub fn deinit(self: *Image, allocator: std.mem.Allocator) void {
         if (self.pixels_f32) |p| allocator.free(p);

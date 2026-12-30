@@ -49,6 +49,13 @@ typedef enum : u8 {
     CIMG_CS_ACES2065_1 = 3,
 } CImgColorSpace;
 
+// OpenEXR m44f attributes are row-major binary32 values in both builds.
+typedef struct {
+    bool has_view, has_projection;
+    f32 world_to_camera[16];
+    f32 world_to_ndc[16];
+} CImgCameraMetadata;
+
 typedef struct {
     i32            width;
     i32            height;
@@ -67,6 +74,7 @@ typedef struct {
     i32            full_w, full_h;
     f32            render_time_sec;
     i32            spp;
+    CImgCameraMetadata camera_metadata;
 } CImage;
 
 void c_image_free(CImage *img);

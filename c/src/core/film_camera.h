@@ -244,6 +244,7 @@ typedef struct PbrtFilm {
     bool                  write_fp16;
     Float                   render_time_sec;
     i32                   spp;
+    CImgCameraMetadata    camera_metadata;
     /* Storage for RGB / GBuffer / Spectral */
     i32                   width;
     i32                   height;
@@ -388,6 +389,8 @@ typedef struct PbrtCamera {
     i32                   n_exit_pupil_bins;
     Float                   focal_length_approx;
 } PbrtCamera;
+
+CImgCameraMetadata pbrt_camera_metadata(const PbrtCamera *cam, const Transform *render_from_world);
 
 Bounds2f pbrt_camera_default_screen_window(Point2i full_res, Float frame_aspect_ratio);
 

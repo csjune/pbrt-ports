@@ -5939,6 +5939,7 @@ fn finalizeBuilderIntoScene(
         if (out_err) |oe| oe.setError(b.cam_loc, "failed to initialize camera ({s})", .{@errorName(err)});
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
+    s.film.camera_metadata = s.camera.metadata(s.render_from_world);
     buildGeometryAndLights(b, &s) catch |err| {
         if (out_err) |oe| oe.setError(.{}, "failed to build scene geometry / accelerator ({s})", .{@errorName(err)});
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;

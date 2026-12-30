@@ -1400,6 +1400,7 @@ pub const Film = struct {
     write_fp16: bool = true,
     render_time_sec: Float = 0.0,
     spp: i32 = 0,
+    camera_metadata: codec.types.CameraMetadata = .{},
     // Storage for RGB / GBuffer / Spectral
     width: i32 = 0,
     height: i32 = 0,
@@ -2005,6 +2006,7 @@ pub const Film = struct {
             .full_h = self.full_resolution.y,
             .render_time_sec = @floatCast(self.render_time_sec),
             .spp = self.spp,
+            .camera_metadata = self.camera_metadata,
         };
     }
 
@@ -2083,20 +2085,7 @@ pub const Film = struct {
                     for (0..25) |c| slab[c * npix + idx] = vals[c];
                 }
             }
-            return encodeMultichannelExr(
-                allocator,
-                self.width,
-                self.height,
-                self.pixel_bounds,
-                self.full_resolution,
-                self.colorspace.id,
-                self.write_fp16,
-                self.render_time_sec,
-                self.spp,
-                false,
-                &gbuf_names,
-                &planes,
-            );
+            return encodeMultichannelExr(allocator, self, &gbuf_names, &planes);
         }
 
         if (self.kind == .spectral) {
@@ -2162,20 +2151,7 @@ pub const Film = struct {
                     }
                 }
             }
-            return encodeMultichannelExr(
-                allocator,
-                self.width,
-                self.height,
-                self.pixel_bounds,
-                self.full_resolution,
-                self.colorspace.id,
-                self.write_fp16,
-                self.render_time_sec,
-                self.spp,
-                true,
-                names,
-                planes,
-            );
+            return encodeMultichannelExr(allocator, self, names, planes);
         }
 
         // Standard RGB EXR
@@ -2310,18 +2286,16 @@ fn mcDeinterleavePredict(src: []const u8, dst: []u8) void {
 
 fn encodeMultichannelExr(
     allocator: std.mem.Allocator,
-    w_i32: i32,
-    h_i32: i32,
-    pixel_bounds: Bounds2i,
-    full_res: Point2i,
-    cs_id: ColorSpaceId,
-    write_half: bool,
-    render_time_sec: Float,
-    spp: i32,
-    spectral: bool,
+    film: *const Film,
     ch_names: []const []const u8,
     planes: []const []const Float,
 ) ![]u8 {
+    const w_i32 = film.width;
+    const h_i32 = film.height;
+    const pixel_bounds = film.pixel_bounds;
+    const full_res = film.full_resolution;
+    const cs_id = film.colorspace.id;
+    const write_half = film.write_fp16;
     const n_ch = ch_names.len;
     const w: usize = @intCast(w_i32);
     const h: usize = @intCast(h_i32);
@@ -2409,16 +2383,17 @@ fn encodeMultichannelExr(
         }
         try mcPushAttr(&ob, allocator, "chromaticities", "chromaticities", &chr_b);
     }
-    if (render_time_sec > 0.0) {
-        std.mem.writeInt(u32, &f32_b, types.f32ToU32(@floatCast(render_time_sec)), .little);
+    if (film.render_time_sec > 0.0) {
+        std.mem.writeInt(u32, &f32_b, types.f32ToU32(@floatCast(film.render_time_sec)), .little);
         try mcPushAttr(&ob, allocator, "renderTimeSeconds", "float", &f32_b);
     }
-    if (spp > 0) {
+    if (film.spp > 0) {
         var spp_b: [4]u8 = undefined;
-        std.mem.writeInt(i32, &spp_b, spp, .little);
+        std.mem.writeInt(i32, &spp_b, film.spp, .little);
         try mcPushAttr(&ob, allocator, "samplesPerPixel", "int", &spp_b);
     }
-    if (spectral) {
+    try codec.img_exr.appendCameraMetadata(&ob, allocator, &film.camera_metadata);
+    if (film.kind == .spectral) {
         try mcPushAttr(&ob, allocator, "spectralLayoutVersion", "string", "1.0");
         try mcPushAttr(&ob, allocator, "emissiveUnits", "string", "W.m^-2.sr^-1");
     }
@@ -2793,6 +2768,32 @@ pub const Camera = struct {
     elements: []LensElement = &.{},
     exit_pupil_bounds: []Bounds2 = &.{},
     focal_length_approx: Float = 0.0,
+
+    fn m44f(matrix: Mat4) [16]f32 {
+        var values: [16]f32 = undefined;
+        for (0..4) |r| {
+            for (0..4) |c| values[4 * r + c] = @floatCast(matrix.m[r][c]);
+        }
+        return values;
+    }
+
+    pub fn metadata(self: *const Camera, render_from_world: Transform) codec.types.CameraMetadata {
+        // The fixed render frame may differ from the camera at shutter open.
+        const frame = self.render_from_camera.interpolate(self.shutter_open);
+        const view = xf.sceneMatrixProduct(frame.m_inv, render_from_world.m);
+        var result: codec.types.CameraMetadata = .{ .world_to_camera = m44f(view) };
+        if (self.kind == .perspective or self.kind == .orthographic) {
+            const bias: Mat4 = .{ .m = .{
+                .{ 0.5, 0, 0, 0.5 },
+                .{ 0, 0.5, 0, 0.5 },
+                .{ 0, 0, 0.5, 0.5 },
+                .{ 0, 0, 0, 1 },
+            } };
+            const projection = xf.sceneMatrixProduct(bias, self.screen_from_camera.m);
+            result.world_to_ndc = m44f(xf.sceneMatrixProduct(projection, view));
+        }
+        return result;
+    }
 
     fn initBase(
         kind: CameraKind,
@@ -5363,6 +5364,48 @@ test "Spherical densities at poles and all sixteen preimages of a one-pixel wide
         var other: Ray = .{};
         try t.expect(cam.generateRay(.{ .p_film = p.* }, null, &other) == 1);
         try t.expect(other.d.sub(primary.d).len() < camera_tol);
+    }
+}
+
+test "shutter-open camera matrices survive RGB and auxiliary EXR encoding" {
+    const t = std.testing;
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var cfg = FilmConfig.default(2, 1);
+    const screen = Bounds2.init(Vec2.init(-1, -1), Vec2.init(1, 1));
+    const render_from_world = Transform.translate(Vec3.init(-2, 0, 4));
+    const motion = AnimatedTransform.make(
+        Transform.translate(Vec3.init(-2, 0, 0)),
+        2,
+        Transform.translate(Vec3.init(2, 0, 0)),
+        6,
+    );
+    // At shutter open (3), the camera is at x = -1 in the fixed render frame.
+    const view = [16]f32{ 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1 };
+    const ndc = [16]f32{ 0.5, 0, 0, 0, 0, 0.5, 0, 0.5, 0, 0, 0.5, 2.5, 0, 0, 0, 1 };
+    for ([_]FilmKind{ .rgb, .gbuffer, .spectral }) |kind| {
+        cfg.kind = kind;
+        var film = try Film.init(t.allocator, &cfg, &box);
+        defer film.deinit(t.allocator);
+        try t.expect(film.camera_metadata.world_to_camera == null and film.camera_metadata.world_to_ndc == null);
+        const ortho = Camera.initOrthographic(&motion, &film, 3, 5, -1, screen, 0, 4);
+        const perspective = Camera.initPerspective(&motion, &film, 3, 5, -1, 90, screen, 0, 4);
+        const projection = perspective.metadata(render_from_world).world_to_ndc.?;
+        try t.expect(projection[14] == 1 and projection[15] == 4);
+        const spherical = Camera.initSpherical(&motion, &film, 3, 5, -1, .equal_area);
+        for ([_]*const Camera{ &ortho, &spherical }) |cam| {
+            film.camera_metadata = cam.metadata(render_from_world);
+            const bytes = try film.writeMultichannelExrMem(t.allocator, 1);
+            defer t.allocator.free(bytes);
+            var decoded = try codec.img_exr.readMem(t.allocator, bytes);
+            defer decoded.deinit(t.allocator);
+            const meta = decoded.camera_metadata;
+            try t.expectEqual(view, meta.world_to_camera.?);
+            if (cam.kind == .orthographic) {
+                try t.expectEqual(ndc, meta.world_to_ndc.?);
+            } else {
+                try t.expect(meta.world_to_ndc == null);
+            }
+        }
     }
 }
 

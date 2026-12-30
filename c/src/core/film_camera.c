@@ -1746,10 +1746,14 @@ static void mc_exr_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
     }
 }
 
-static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixel_bounds,
-                                   Point2i full_res, PbrtColorSpaceId cs_id, bool write_half,
-                                   Float render_time_sec, i32 spp,
-                                   bool spectral, i32 n_ch, const char *const *ch_names, const Float *const *planes) {
+static bool write_multichannel_exr(const char *path, const PbrtFilm *film,
+                                   i32 n_ch, const char *const *ch_names,
+                                   const Float *const *planes) {
+    i32 w = film->width, h = film->height;
+    Bounds2i pixel_bounds = film->pixel_bounds;
+    Point2i full_res = film->full_resolution;
+    PbrtColorSpaceId cs_id = film->colorspace->id;
+    bool write_half = film->write_fp16;
     /* OpenEXR requires channels sorted lexicographically by name */
     i32 *order = (i32 *)sys_alloc((usize)n_ch * sizeof(i32));
     if (!order) return false;
@@ -1814,14 +1818,18 @@ static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixe
                        (f32)cs->b.x, (f32)cs->b.y, (f32)cs->w.x, (f32)cs->w.y };
         mc_push_attr(&ob, "chromaticities", "chromaticities", chr, 32);
     }
-    if (render_time_sec > PBRT_F(0.0)) {
-        f32 rt_f32 = (f32)render_time_sec;
+    if (film->render_time_sec > PBRT_F(0.0)) {
+        f32 rt_f32 = (f32)film->render_time_sec;
         mc_push_attr(&ob, "renderTimeSeconds", "float", &rt_f32, 4);
     }
-    if (spp > 0)
-        mc_push_attr(&ob, "samplesPerPixel", "int", &spp, 4);
+    if (film->spp > 0)
+        mc_push_attr(&ob, "samplesPerPixel", "int", &film->spp, 4);
+    if (film->camera_metadata.has_view)
+        mc_push_attr(&ob, "worldToCamera", "m44f", film->camera_metadata.world_to_camera, 64);
+    if (film->camera_metadata.has_projection)
+        mc_push_attr(&ob, "worldToNDC", "m44f", film->camera_metadata.world_to_ndc, 64);
 
-    if (spectral) {
+    if (film->kind == PBRT_FILM_SPECTRAL) {
         mc_push_attr(&ob, "spectralLayoutVersion", "string", "1.0", 3);
         mc_push_attr(&ob, "emissiveUnits", "string", "W.m^-2.sr^-1", 12);
     }
@@ -1965,10 +1973,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
                     slab[(usize)c * npix + idx] = vals[c];
             }
         }
-        bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
-                                         film->full_resolution, film->colorspace->id,
-                                         film->write_fp16, film->render_time_sec, film->spp,
-                                         false, 25, gbuf_names, planes);
+        bool ok = write_multichannel_exr(path, film, 25, gbuf_names, planes);
         sys_free(slab);
         return ok;
     }
@@ -2028,10 +2033,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, Float splat_s
                 }
             }
         }
-        bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
-                                         film->full_resolution, film->colorspace->id,
-                                         film->write_fp16, film->render_time_sec, film->spp,
-                                         true, n_ch, names, planes);
+        bool ok = write_multichannel_exr(path, film, n_ch, names, planes);
         sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
         return ok;
     }
@@ -2085,7 +2087,8 @@ static bool write_rgb_image(const PbrtFilm *film, const char *path, Float splat_
         .full_w = film->full_resolution.x,
         .full_h = film->full_resolution.y,
         .render_time_sec = film->render_time_sec,
-        .spp = film->spp
+        .spp = film->spp,
+        .camera_metadata = film->camera_metadata
     };
 
     bool ok;
@@ -2114,6 +2117,28 @@ Bounds2f pbrt_camera_default_screen_window(Point2i full_res, Float frame_aspect_
     if (frame > PBRT_F(1.0))
         return (Bounds2f){ vec2(-frame, -PBRT_F(1.0)), vec2(frame, PBRT_F(1.0)) };
     return (Bounds2f){ vec2(-PBRT_F(1.0), -PBRT_F(1.0) / frame), vec2(PBRT_F(1.0), PBRT_F(1.0) / frame) };
+}
+
+static void store_m44f(f32 out[16], Mat4 m) {
+    for (i32 r = 0; r < 4; ++r)
+        for (i32 c = 0; c < 4; ++c)
+            out[4 * r + c] = (f32)m.m[r][c];
+}
+
+CImgCameraMetadata pbrt_camera_metadata(const PbrtCamera *cam, const Transform *render_from_world) {
+    // The fixed render frame may differ from the camera at shutter open.
+    Transform xf = pbrt_anim_xf_interpolate(&cam->render_from_camera, cam->shutter_open);
+    Mat4 view = scene_matrix_product(xf.m_inv, render_from_world->m);
+    CImgCameraMetadata metadata = { .has_view = true };
+    store_m44f(metadata.world_to_camera, view);
+    if (cam->kind == PBRT_CAM_PERSPECTIVE || cam->kind == PBRT_CAM_ORTHOGRAPHIC) {
+        Mat4 bias = {{{ 0.5, 0, 0, 0.5 }, { 0, 0.5, 0, 0.5 },
+                      { 0, 0, 0.5, 0.5 }, { 0, 0, 0, 1 }}};
+        Mat4 projection = scene_matrix_product(bias, cam->screen_from_camera.m);
+        store_m44f(metadata.world_to_ndc, scene_matrix_product(projection, view));
+        metadata.has_projection = true;
+    }
+    return metadata;
 }
 
 static void camera_init_base(PbrtCamera *cam, PbrtCameraKind kind,

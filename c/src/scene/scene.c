@@ -4889,6 +4889,8 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
         goto fail;
     }
 
+    s->film.camera_metadata = pbrt_camera_metadata(&s->camera, &s->render_from_world);
+
     if (!build_geometry_and_lights(b, s)) {
         builder_set_err(b, (PbrtFileLoc){}, "failed to build scene geometry / BVH");
         goto fail;

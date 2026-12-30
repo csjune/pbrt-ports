@@ -1684,6 +1684,53 @@ static void check_camera_round_trip(const PbrtCamera *cam, PbrtCameraSample s, F
     }
 }
 
+static void test_shutter_camera_metadata(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(2, 1);
+    Bounds2f screen = bounds2f_make(vec2(-1, -1), vec2(1, 1));
+    Transform render_from_world = xf_translate(vec3(-2, 0, 4));
+    PbrtAnimatedTransform motion = pbrt_anim_xf_make(xf_translate(vec3(-2, 0, 0)), 2,
+                                                      xf_translate(vec3(2, 0, 0)), 6);
+    // At shutter open (3), the camera is at x = -1 in the fixed render frame.
+    const f32 view[16] = { 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1 };
+    const f32 ndc[16] = { .5f, 0, 0, 0, 0, .5f, 0, .5f, 0, 0, .5f, 2.5f, 0, 0, 0, 1 };
+    const char *path = "build/test_tmp/test_camera_metadata.exr";
+    const PbrtFilmKind kinds[] = { PBRT_FILM_RGB, PBRT_FILM_GBUFFER, PBRT_FILM_SPECTRAL };
+    for (usize k = 0; k < 3; ++k) {
+        PbrtFilm film;
+        cfg.kind = kinds[k];
+        EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+        EXPECT_TRUE(!film.camera_metadata.has_view && !film.camera_metadata.has_projection);
+        PbrtCamera cam;
+        EXPECT_TRUE(pbrt_camera_init_orthographic(&cam, &motion, &film, 3, 5, -1, screen, 0, 4));
+        film.camera_metadata = pbrt_camera_metadata(&cam, &render_from_world);
+        EXPECT_TRUE(pbrt_film_write_image(&film, path, 1));
+        CImage out = {0};
+        EXPECT_TRUE(c_image_read(path, CIMG_ENC_LINEAR, 0, &out));
+        EXPECT_TRUE(out.camera_metadata.has_view && out.camera_metadata.has_projection);
+        for (i32 i = 0; i < 16; ++i) {
+            EXPECT_TRUE(out.camera_metadata.world_to_camera[i] == view[i]);
+            EXPECT_TRUE(out.camera_metadata.world_to_ndc[i] == ndc[i]);
+        }
+        c_image_free(&out);
+        EXPECT_TRUE(pbrt_camera_init_perspective(&cam, &motion, &film, 3, 5, -1, 90, screen, 0, 4));
+        CImgCameraMetadata perspective = pbrt_camera_metadata(&cam, &render_from_world);
+        EXPECT_TRUE(perspective.has_projection && perspective.world_to_ndc[14] == 1 &&
+                    perspective.world_to_ndc[15] == 4);
+
+        EXPECT_TRUE(pbrt_camera_init_spherical(&cam, &motion, &film, 3, 5, -1, PBRT_SPHERICAL_EQUAL_AREA));
+        film.camera_metadata = pbrt_camera_metadata(&cam, &render_from_world);
+        EXPECT_TRUE(pbrt_film_write_image(&film, path, 1));
+        EXPECT_TRUE(c_image_read(path, CIMG_ENC_LINEAR, 0, &out));
+        EXPECT_TRUE(out.camera_metadata.has_view && !out.camera_metadata.has_projection);
+        EXPECT_TRUE(out.camera_metadata.world_to_camera[3] == -1);
+        c_image_free(&out);
+        pbrt_film_destroy(&film);
+    }
+    (void)sys_unlink(path);
+}
+
 static void test_orthographic_origin_cancellation(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(.5f, .5f));
@@ -2128,6 +2175,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(sensor_calibration);
     TEST_RUN(film_output_colorspace);
     TEST_RUN(film_transport);
+    TEST_RUN(shutter_camera_metadata);
     TEST_RUN(orthographic_origin_cancellation);
     TEST_RUN(reverse_projective_and_spherical);
     TEST_RUN(reverse_filter_support);

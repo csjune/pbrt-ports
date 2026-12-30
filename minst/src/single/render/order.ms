@@ -7,6 +7,7 @@ use std.native as mem
 // Equal events compare equivalent. Their relative order comes from the
 // same median-of-three partition used to select BVH primitives.
 pub const EDGE_SIZE: usize = 2 * 4
+
 pub const EDGE_TAG: usize = 4
 
 // Mesh, shape and curve workers fill separate contiguous ranges. Merge them

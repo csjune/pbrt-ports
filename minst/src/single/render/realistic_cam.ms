@@ -52,9 +52,9 @@ pub fn realistic_lens_release(id: i32) {
 
 pub fn builtin_aperture(name: usize) -> bool {
     return ffi.lml_str_eq(name, mem.literal("gaussian")) != 0 ||
-        ffi.lml_str_eq(name, mem.literal("square")) != 0 ||
-        ffi.lml_str_eq(name, mem.literal("pentagon")) != 0 ||
-        ffi.lml_str_eq(name, mem.literal("star")) != 0
+    ffi.lml_str_eq(name, mem.literal("square")) != 0 ||
+    ffi.lml_str_eq(name, mem.literal("pentagon")) != 0 ||
+    ffi.lml_str_eq(name, mem.literal("star")) != 0
 }
 
 fn aperture_polygon(vertices: usize, star: bool) -> i32 {
@@ -81,7 +81,7 @@ fn aperture_polygon(vertices: usize, star: bool) -> i32 {
 
 fn aperture_shape(x: f32, y: f32, gaussian: bool, vertices: usize, n: i32) -> f32 {
     if gaussian {
-        return ffi.maxnum_f32(0.0, ffi.lml_expf(-(x * x + y * y)) - ffi.lml_expf(-1.0))
+        return ffi.maxnum_f32(0.0, ffi.lml_expf(- (x * x + y * y)) - ffi.lml_expf(-1.0))
     }
     if n == 0 {
         return if ffi.fabs_f32(x) < 0.5 && ffi.fabs_f32(y) < 0.5 { 4.0 } else { 0.0 }
@@ -418,7 +418,7 @@ fn lens_intersect_sphere(R: f32, zCenter: f32, ro: rec.Vec3f, rd: rec.Vec3f, out
 // Trace in camera space (+z towards the scene). From the scene a sampled
 // front cap already supplies its intersection and must not be hit twice.
 fn trace_lenses(stk: usize, ro_in: rec.Vec3f, rd_in: rec.Vec3f, from_film: bool, front_z: f32,
-                front_normal: usize, bound: bool, out_ro: usize, out_rd: usize) -> f32 {
+    front_normal: usize, bound: bool, out_ro: usize, out_rd: usize) -> f32 {
     let t_hit = mem.stack(4, 4)
     let normal = mem.stack(layout.VEC3F_SIZE, 8)
     let wt = mem.stack(layout.VEC3F_SIZE, 8)

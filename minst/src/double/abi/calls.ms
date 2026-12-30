@@ -223,7 +223,9 @@ pub extern fn lml_frexpf(arg0: f32, arg1: ptr) -> f32
 pub extern fn lml_fs_close(arg0: i64) -> i32
 
 pub extern fn lml_fs_exists(arg0: ptr) -> i32
+
 pub extern fn lml_fs_stat(path: ptr, follow: i32, info: ptr, os_error: ptr) -> i32
+
 pub extern fn lml_path_is_absolute(path: ptr) -> i32
 
 pub extern fn lml_fs_mkdir_p(arg0: ptr, arg1: i32) -> i32
@@ -275,6 +277,7 @@ pub extern fn lml_img_decode_with_flags(arg0: ptr, arg1: i64, arg2: ptr, arg3: i
 pub extern fn lml_img_encode(arg0: ptr, arg1: i32, arg2: ptr, arg3: ptr) -> i32
 
 pub extern fn lml_img_clone(arg0: ptr, arg1: ptr) -> i32
+
 pub extern fn lml_img_free(arg0: ptr)
 
 pub extern fn lml_img_get_channel(arg0: ptr, arg1: i32, arg2: i32, arg3: i32, arg4: i32) -> f32

@@ -38,7 +38,7 @@ fn fraction(x: f32) -> Fraction {
     let mantissa: f32 = mem.f32_from_bits((raw & 0x807fffff) | 0x3f000000)
     let bias: i32 = if tiny { 190 } else { 126 }
     let e: i32 = ((raw & 0x7f800000) >> 23) as i32 - bias
-    return Fraction { m: mantissa, e: e }
+    return Fraction { m: mantissa, e }
 }
 
 // Scale each product independently before subtracting it. This preserves
@@ -55,7 +55,7 @@ fn scaled_det(a: f32, b: f32, c: f32, d: f32) -> Fraction {
     let rhs: f32 = ffi.lml_ldexpf(fc.m, right - common)
     let result: Fraction = fraction(float_bits.diff_of_products(lhs, fb.m, rhs, fd.m))
     let e: i32 = if result.m == 0.0 as f32 { -8192 } else { common + result.e }
-    return Fraction { m: result.m, e: e }
+    return Fraction { m: result.m, e }
 }
 
 pub fn scaled_cross(a: rec.Vec3f, b: rec.Vec3f, exponent: usize) -> rec.Vec3f {

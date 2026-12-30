@@ -272,7 +272,7 @@ fn treelet_bucket(bounds: rec.Bounds3f, axis: i32, low: f32, extent: f32) -> i32
 // Partition from both ends. Reordering an equal-cost group changes which
 // coincident face wins when the ray enters multiple children at the same t.
 fn partition_treelets(roots: usize, start: i32, end: i32, axis: i32, low: f32, extent: f32, cut: i32) -> i32 {
-    let temp = mem.stack(6 * 4 + 8, 8)  // Bounds3f and two indices
+    let temp = mem.stack(6 * 4 + 8, 8) // Bounds3f and two indices
     var left = start
     var right = end
     while left < right {
@@ -567,7 +567,7 @@ fn kd_cut(box: rec.Bounds3f, axis: i32, bounds: usize, ids: usize, n: i32, edges
         below = below + 1 - ending
         i = i + 1
     }
-    return KdCut { offset: offset, cost: best }
+    return KdCut { offset, cost: best }
 }
 
 fn kd_leaf(kd: usize, index: i32, ids: usize, n: i32) -> i32 {

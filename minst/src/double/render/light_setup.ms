@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use formats.image_io
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -93,10 +94,10 @@ fn pc2d_pack_rows(packed: usize, weights: usize, ipix: usize, img: usize, nu64: 
                 loop {
                     let idxs: i64 = ros + ixs
                     let ixs32: i32 = ixs as i32
-                    let crs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 0, 3)
-                    let cgs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 1, 3)
-                    let cbs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 2, 3)
-                    pc2d_store_packed_px(packed, weights, idxs, crs_f32_ as f64, cgs_f32_ as f64, cbs_f32_ as f64)
+                    let crs: f64 = image_io.image_get_channel(img, ixs32, iys32, 0, 3)
+                    let cgs: f64 = image_io.image_get_channel(img, ixs32, iys32, 1, 3)
+                    let cbs: f64 = image_io.image_get_channel(img, ixs32, iys32, 2, 3)
+                    pc2d_store_packed_px(packed, weights, idxs, crs, cgs, cbs)
                     let ixs_n: i64 = ixs + 1
                     if !(ixs_n < nu64) {
                         break

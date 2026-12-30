@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use integrators.diffuse
 use formats.image
+use formats.image_io
 use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
@@ -460,12 +461,9 @@ fn bdpt_img_le_uv(img: usize, scale: f64, uv: rec.Vec2f, lams: rec.F64x4) -> rec
     let hm1: i32 = h - 1
     let ix: i32 = bdpt_safe_fptosi_clamped(xfl, wm1)
     let iy: i32 = bdpt_safe_fptosi_clamped(yfl, hm1)
-    let r0_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 0, 3)
-    let r0: f64 = r0_f32_ as f64
-    let g0_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 1, 3)
-    let g0: f64 = g0_f32_ as f64
-    let b0_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 2, 3)
-    let b0: f64 = b0_f32_ as f64
+    let r0: f64 = image_io.image_get_channel(img, ix, iy, 0, 3)
+    let g0: f64 = image_io.image_get_channel(img, ix, iy, 1, 3)
+    let b0: f64 = image_io.image_get_channel(img, ix, iy, 2, 3)
     let r_p: bool = r0 > 0.0
     let g_p: bool = g0 > 0.0
     let b_p: bool = b0 > 0.0
@@ -744,12 +742,11 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
                     let hgm1: i32 = hg - 1
                     let ixg: i32 = bdpt_safe_fptosi_clamped(xgf, wgm1)
                     let iyg: i32 = bdpt_safe_fptosi_clamped(ygf, hgm1)
-                    let gv0_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 0, 3)
-                    let gv0: f64 = gv0_f32_ as f64
+                    let gv0: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 0, 3)
                     if cg >= 3 {
-                        let gv1_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 1, 3)
-                        let gv2_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 2, 3)
-                        let gv_avg: f64 = ((gv0 + gv1_f32_ as f64) + gv2_f32_ as f64) * 0.3333333333333333
+                        let gv1: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 1, 3)
+                        let gv2: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 2, 3)
+                        let gv_avg: f64 = ((gv0 + gv1) + gv2) * 0.3333333333333333
                         let gv_r: f64 = if gv_avg > 0.0 { gv_avg } else { 0.0 }
                         gmult = gv_r
                     } else {
@@ -2545,7 +2542,7 @@ pub fn strategy_films(sc: usize) -> usize {
     let source = sc + layout.PBRT_SCENE_FILM
     let width = mem.load_i32(source + layout.PBRT_FILM_WIDTH)
     let height = mem.load_i32(source + layout.PBRT_FILM_HEIGHT)
-    let output_flags = mem.load_i32(source + layout.PBRT_FILM_FLAGS) & -2056
+    let output_flags = mem.load_i32(source + layout.PBRT_FILM_FLAGS) & - 2056
     var depth: i32 = 0
     while depth <= max_depth {
         var s: i32 = 0
@@ -2762,7 +2759,7 @@ fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
                     ray_diff = bdpt_camera_diffs(sc, ray, p_film, u_lens, u_time, diff_scale, rd_storage)
                 }
                 let L = bdpt_li_ex(sc, power_ls, ray, swl, samp, has_iface, splat_sc, cam_verts, light_verts, cmd_p, diff_scale,
-                                   ray_diff, mem.load_f64(cached), w_cam, strategies, px, py, fw)
+                    ray_diff, mem.load_f64(cached), w_cam, strategies, px, py, fw)
                 film_aux.spectral_sample(film, px, py, L, swl, fw)
                 let acc_next: rec.F64x4 = film_camera.film_accum_sample(acc_rgbw, sensor_lut, L, swl, fw, ir, mc)
                 let s1: i32 = s + 1

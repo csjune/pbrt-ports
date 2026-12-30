@@ -757,7 +757,7 @@ pub fn image_read_rgb(path: usize, out_img: usize, reject_nonfinite: i32) -> i32
                 visit_do_img = true
             }
             if visit_do_img {
-                let r_img: i32 = ffi.lml_img_decode_with_flags(buf, len_value, out_img, 0)
+                let r_img: i32 = texture_io.decode(buf, len_value, out_img, 0, 0, path)
                 ffi.lml_free(buf)
                 if r_img == 0 {
                     return 0

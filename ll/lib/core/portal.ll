@@ -11,7 +11,7 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 
 declare ptr @lml_alloc_zero(i64)
-declare float @lml_img_get_channel(ptr, i32, i32, i32, i32) memory(read)
+declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32) memory(read)
 declare float @pbrt_sum_of_products(float, float, float, float) memory(none)
 declare float @llvm.sqrt.f32(float)
 declare float @pbrt_cpu_tanf(float) memory(none)
@@ -145,7 +145,7 @@ entry:
   %xf = sub i32 %m, %xa
   %xr = select i1 %yo, i32 %xf, i32 %xa
   ; Clamp also covers 1 x 1 maps.
-  %v = call float @lml_img_get_channel(ptr %img, i32 %xr, i32 %yr, i32 %ch, i32 1)
+  %v = call float @pbrt_image_get_channel(ptr %img, i32 %xr, i32 %yr, i32 %ch, i32 1)
   ret float %v
 }
 

@@ -161,7 +161,7 @@ declare i32 @pbrt_pc1d_init(ptr, ptr, i32, float, float)
 declare void @pbrt_pc1d_free(ptr)
 declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
 
-declare float @lml_img_get_channel(ptr captures(none), i32, i32, i32, i32) nounwind memory(read)
+declare float @pbrt_image_get_channel(ptr captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none), float, float, i32) nounwind memory(read)
 declare float @pbrt_tri_area(ptr captures(none), i32) nounwind memory(read)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
@@ -579,9 +579,9 @@ slow_x:
   %ixs = phi i64 [ 0, %slow_y ], [ %ixs_n, %slow_x ]
   %idxs = add nuw nsw i64 %ros, %ixs
   %ixs32 = trunc i64 %ixs to i32
-  %crs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
-  %cgs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 1, i32 3)
-  %cbs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 2, i32 3)
+  %crs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
+  %cgs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 1, i32 3)
+  %cbs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 2, i32 3)
   call void @pc2d_store_packed_px(ptr %packed, ptr %weights, i64 %idxs, float %crs, float %cgs, float %cbs)
   %ixs_n = add nuw nsw i64 %ixs, 1
   %xs_more = icmp slt i64 %ixs_n, %nu64
@@ -1317,9 +1317,9 @@ slow_x:
   %rms = phi float [ 0.0, %slow_y ], [ %rms_n, %slow_x ]
   %idxs = add nuw nsw i64 %ros, %ixs
   %ixs32 = trunc i64 %ixs to i32
-  %crs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
-  %cgs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 1, i32 3)
-  %cbs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 2, i32 3)
+  %crs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
+  %cgs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 1, i32 3)
+  %cbs = call float @pbrt_image_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 2, i32 3)
   %crps = call float @fmax_z(float %crs, float 0.0)
   %cgps = call float @fmax_z(float %cgs, float 0.0)
   %cbps = call float @fmax_z(float %cbs, float 0.0)
@@ -2045,9 +2045,9 @@ fast_ld32:
   %bf = load float, ptr %fp2, align 4
   br label %got_rgb
 slow_ld:
-  %rs = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 0, i32 3)
-  %gs = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 1, i32 3)
-  %bs = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 2, i32 3)
+  %rs = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 0, i32 3)
+  %gs = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 1, i32 3)
+  %bs = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 2, i32 3)
   br label %got_rgb
 got_rgb:
   %r0 = phi float [ %rh, %fast_ld16 ], [ %rf, %fast_ld32 ], [ %rs, %slow_ld ]
@@ -2594,12 +2594,12 @@ sgn_lu_ok:
   %iyg = call i32 @safe_fptosi_clamped(float %ygf, i32 %hgm1)
   %cgp = getelementptr %struct.PbrtImage, ptr %img_gn, i64 0, i32 2
   %cg = load i32, ptr %cgp, align 4
-  %gv0 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
+  %gv0 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
   %gn_rgb = icmp sge i32 %cg, 3
   br i1 %gn_rgb, label %sgn_rgb, label %sgn_gray
 sgn_rgb:
-  %gv1 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
-  %gv2 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
+  %gv1 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
+  %gv2 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
   %gvs0 = fadd float %gv0, %gv1
   %gvs1 = fadd float %gvs0, %gv2
   %gv_avg = fmul float %gvs1, f0x3EAAAAAB ; / 3.0 matching pbrt-v4 RGB Average()
@@ -3484,11 +3484,11 @@ y_loop:
 x_loop:
   %x = phi i32 [ 0, %y_loop ], [ %x1, %x_loop ]
   %sum_x0 = phi float [ %sum_y, %y_loop ], [ %sum_x, %x_loop ]
-  %c0 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  %c0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
   %s0 = fadd float %sum_x0, %c0
-  %c1 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
+  %c1 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
   %s1 = fadd float %s0, %c1
-  %c2 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
+  %c2 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
   %sum_x = fadd float %s1, %c2
   %x1 = add i32 %x, 1
   %x_more = icmp slt i32 %x1, %w
@@ -3616,9 +3616,9 @@ proj_yloop:
 proj_xloop:
   %px = phi i32 [ 0, %proj_yloop ], [ %px1, %proj_xloop ]
   %psum_x0 = phi float [ %psum_y, %proj_yloop ], [ %psum_x, %proj_xloop ]
-  %pr_r = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 0, i32 0)
-  %pr_g = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 1, i32 0)
-  %pr_b = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 2, i32 0)
+  %pr_r = call float @pbrt_image_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 0, i32 0)
+  %pr_g = call float @pbrt_image_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 1, i32 0)
+  %pr_b = call float @pbrt_image_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 2, i32 0)
   %gb = call float @fmax_z(float %pr_g, float %pr_b)
   %pr_max = call float @fmax_z(float %pr_r, float %gb)
   %psum_x = fadd float %psum_x0, %pr_max
@@ -3670,7 +3670,7 @@ gonio_yloop:
 gonio_xloop:
   %gx = phi i32 [ 0, %gonio_yloop ], [ %gx1, %gonio_xloop ]
   %gsum_x0 = phi float [ %gsum_y, %gonio_yloop ], [ %gsum_x, %gonio_xloop ]
-  %gv = call float @lml_img_get_channel(ptr %img_gn, i32 %gx, i32 %gy, i32 0, i32 0)
+  %gv = call float @pbrt_image_get_channel(ptr %img_gn, i32 %gx, i32 %gy, i32 0, i32 0)
   %gsum_x = fadd float %gsum_x0, %gv
   %gx1 = add nuw nsw i32 %gx, 1
   %gxm = icmp slt i32 %gx1, %gn_w
@@ -4363,9 +4363,9 @@ pack:
   %bp = extractelement <4 x float> %texel, i32 2
   br label %spectrum
 raw:
-  %rr = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 0)
-  %gr = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 0)
-  %br = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 0)
+  %rr = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 0)
+  %gr = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 0)
+  %br = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 0)
   br label %spectrum
 spectrum:
   %r0 = phi float [ %rp, %pack ], [ %rr, %raw ]
@@ -4450,7 +4450,7 @@ pixel:
   %x = phi i32 [ 0, %size ], [ %xnext, %pixel ]
   %y = phi i32 [ 0, %size ], [ %ynext, %pixel ]
   %acc = phi float [ 0.0, %size ], [ %sum, %pixel ]
-  %g = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 0)
+  %g = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 0)
   %sum = fadd float %acc, %g
   %xn = add nuw nsw i32 %x, 1
   %endrow = icmp eq i32 %xn, %w
@@ -4492,9 +4492,9 @@ y_loop:
 x_loop:
   %x = phi i32 [ 0, %y_loop ], [ %x1, %x_loop ]
   %sum_x0 = phi <4 x float> [ %sum_y, %y_loop ], [ %sum_x, %x_loop ]
-  %r0 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
-  %g0 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
-  %b0 = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
+  %r0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  %g0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
+  %b0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
   %r = call float @fmax_z(float %r0, float 0.0)
   %g = call float @fmax_z(float %g0, float 0.0)
   %b = call float @fmax_z(float %b0, float 0.0)

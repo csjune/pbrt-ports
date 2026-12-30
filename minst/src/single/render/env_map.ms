@@ -1,6 +1,7 @@
 use abi.calls as ffi
 use abi.layout
 use abi.records as rec
+use formats.image_io
 use numeric.linalg_shims
 use numeric.scattering
 use std.native as mem
@@ -137,9 +138,9 @@ pub fn env_prep_rows(darr: usize, ipix: usize, img: usize, row_sums: usize, row_
                 loop {
                     let idxs: i64 = ros + ixs
                     let ixs32: i32 = ixs as i32
-                    let crs: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 0, 3)
-                    let cgs: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 1, 3)
-                    let cbs: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 2, 3)
+                    let crs: f32 = image_io.image_get_channel(img, ixs32, iys32, 0, 3)
+                    let cgs: f32 = image_io.image_get_channel(img, ixs32, iys32, 1, 3)
+                    let cbs: f32 = image_io.image_get_channel(img, ixs32, iys32, 2, 3)
                     let crps: f32 = fmax_z(crs, 0.0 as f32)
                     let cgps: f32 = fmax_z(cgs, 0.0 as f32)
                     let cbps: f32 = fmax_z(cbs, 0.0 as f32)

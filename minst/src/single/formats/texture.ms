@@ -65,11 +65,21 @@ pub fn channel(img: usize, x: i32, y: i32, c: i32, wrap: i32, table: usize) -> f
     let nc: i32 = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
     let px: usize = mem.load_usize(img + layout.LML_IMAGE_PIXELS)
     if (c < 0) || (c >= nc) || (w < 1) || (h < 1) || (px == 0) { return 0.0 as f32 }
+    // Octahedral environment maps use the same transfer function as textures.
+    var ix: i32 = x
+    var iy: i32 = y
     if wrap == 3 {
-        return ffi.lml_img_get_channel(img, x, y, c, wrap) as f32
+        if x < 0 || x >= w || y < 0 || y >= h {
+            let xp = mem.stack(4, 4)
+            let yp = mem.stack(4, 4)
+            if ffi.lml_img_remap_coords(x, y, w, h, wrap, xp, yp) == 0 { return 0.0 as f32 }
+            ix = mem.load_i32(xp)
+            iy = mem.load_i32(yp)
+        }
+    } else {
+        ix = remap(x, w, wrap)
+        iy = remap(y, h, wrap)
     }
-    let ix: i32 = remap(x, w, wrap)
-    let iy: i32 = remap(y, h, wrap)
     if (ix < 0) || (iy < 0) { return 0.0 as f32 }
     let offset: usize = (iy as usize * w as usize + ix as usize) * nc as usize + c as usize
     let fmt: i32 = mem.load_i32(img + layout.LML_IMAGE_FORMAT)

@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use formats.image_io
 use numeric.lanes as vec
 use numeric.linalg_shims
 use render.lights
@@ -22,7 +23,7 @@ fn portal_tap(img: usize, x: i32, y: i32, ch: i32) -> f32 {
     let yh: bool = ya >= n
     let yo: bool = yl || yh
     let yr: i32 = if yh { m } else { if yl { 1 } else { ya } }
-    let v: f32 = ffi.lml_img_get_channel(img, if yo { m - xa } else { xa }, yr, ch, 1)
+    let v: f32 = image_io.image_get_channel(img, if yo { m - xa } else { xa }, yr, ch, 1)
     return v
 }
 

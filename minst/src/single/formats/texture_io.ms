@@ -214,6 +214,11 @@ fn write_png16(raw: usize, length: usize, img: usize, color: i32, interlaced: bo
                         mem.store_i16(dst + c * 2, channel16(src + c * 2, linear, gamma))
                         c = c + 1
                     }
+                    if gray && nc >= 3 {
+                        let value = mem.load_i16(dst)
+                        mem.store_i16(dst + 2, value)
+                        mem.store_i16(dst + 4, value)
+                    }
                     if alpha {
                         let a: usize = src + nch * 2
                         if be16(a) != 65535 { mem.store_i32(options + 8, 1) }
@@ -300,16 +305,21 @@ pub fn decode(buf: usize, len: i64, img: usize, force_linear: i32, options: usiz
     let qoi: bool = kind == 1718185841
     let linear: i32 = if qoi && options != 0 { 0 } else { force_linear }
     let status: i32 = ffi.lml_img_decode_with_flags(buf, len, img, linear)
-    if status == 0 || options == 0 { return status }
-    if qoi { mem.store_f32(options, 0.0 as f32) }
+    if status == 0 { return status }
+    if qoi && options != 0 { mem.store_f32(options, 0.0 as f32) }
     if kind == 1196314761 && len >= 33 {
         if mem.load_u8(buf + 24) == 16 {
-            if !png16(buf, len as usize, img, linear != 0, options) {
+            // Image lights have no texture options but still need the original
+            // 16-bit source channels for the renderer's transfer function.
+            let defaults = mem.stack(16, 8)
+            mem.fill(defaults, 0, 16)
+            let params = if options == 0 { defaults } else { options }
+            if !png16(buf, len as usize, img, linear != 0, params) {
                 ffi.lml_img_free(img)
                 return 0
             }
         }
-        if (mem.load_u8(buf + 25) & 3) == 0 { compact_gray(img) }
+        if options != 0 && (mem.load_u8(buf + 25) & 3) == 0 { compact_gray(img) }
     }
     return status
 }

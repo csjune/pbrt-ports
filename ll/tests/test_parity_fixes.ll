@@ -1488,25 +1488,21 @@ declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
 @fp_roots = private unnamed_addr constant [29 x i8] c"parity/v4_sorted_patch_roots\00"
 @fp_cdf2 = private unnamed_addr constant [26 x i8] c"parity/v4_conditional_cdf\00"
 
-; Reference values from v4 (Float = float), not a second port. Allow
-; small differences in logf and Fresnel in the two 100-sample integrals.
+; Exact CPU v4 values, including the 100-stratum diffusion integrals.
 define internal void @test_v4_beam() nounwind {
 entry:
   %exp = call float @pbrt_fast_exp(float 1.0)
   %bb0 = call float @pbrt_blackbody(float 550.0, float 2700.0)
   %bb1 = call float @pbrt_blackbody(float 550.0, float 6500.0)
-  %eb = bitcast float %exp to i32
-  %b0 = bitcast float %bb0 to i32
-  %b1 = bitcast float %bb1 to i32
-  %x = icmp eq i32 %eb, 1076753541
-  %y = icmp eq i32 %b0, 1376296082
-  %z = icmp eq i32 %b1, 1444718355
+  %x = fcmp oeq float %exp, f0x402DF854
+  %y = fcmp oeq float %bb0, f0x52089BBF
+  %z = fcmp oeq float %bb1, f0x561CA9A1
   %xy = and i1 %x, %y
   %xyz = and i1 %xy, %z
   %ms = call float @pbrt_beam_diffusion_ms(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
   %ss = call float @pbrt_beam_diffusion_ss(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
-  %m = call i1 @approx_f(float %ms, float f0x3C595089, float f0x34A10FB0)
-  %s = call i1 @approx_f(float %ss, float f0x3BC1F1D6, float f0x33D6BF95)
+  %m = fcmp oeq float %ms, f0x3C5950E4
+  %s = fcmp oeq float %ss, f0x3BC1F08A
   %both = and i1 %m, %s
   %fm1 = call float @pbrt_fresnel_moment1(float f0x3F4CCCCD)
   %fm2 = call float @pbrt_fresnel_moment2(float 1.5)
@@ -1525,6 +1521,83 @@ entry:
   %all = and i1 %xyz, %beam
   %ok = zext i1 %all to i32
   call void @lml_test_record(ptr @fp_beam, i32 %ok)
+  ret void
+}
+
+declare <4 x float> @pbrt_image_infinite_le_uv(ptr, ptr, %struct.Vec2f, <4 x float>) nounwind memory(read)
+@fp_sky_linear = private unnamed_addr constant [22 x i8] c"parity/v4_sky_linear8\00"
+@fp_sky_srgb = private unnamed_addr constant [20 x i8] c"parity/v4_sky_srgb8\00"
+
+; #322. The raw byte image and the preprocessed map must both produce
+; v4's RGBIlluminantSpectrum at SampleUniform(.25), before any film encoding.
+define internal void @sky_u8_case(ptr %name, i32 %encoding, <4 x float> %expected) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %light = alloca %struct.PbrtLight, align 32
+  %init = call i32 @lml_img_init(ptr %img, i32 1, i32 1, i32 3, i32 0, i32 %encoding)
+  %ready = icmp ne i32 %init, 0
+  br i1 %ready, label %check, label %done
+check:
+  %pp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 6
+  %r = load ptr, ptr %pp, align 8
+  %g = getelementptr i8, ptr %r, i32 1
+  %b = getelementptr i8, ptr %r, i32 2
+  store i8 17, ptr %r, align 1
+  store i8 98, ptr %g, align 1
+  store i8 143, ptr %b, align 1
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  %xf = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 1
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %aux = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %full = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  store i32 5, ptr %light, align 4
+  call void @pbrt_xform_identity(ptr %xf)
+  store float 1.0, ptr %scale, align 4
+  store ptr %img, ptr %aux, align 8
+  %raw = call <4 x float> @pbrt_image_infinite_le_uv(ptr %light, ptr null, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> <float 477.5, float 595.0, float 712.5, float 830.0>)
+  call void @pbrt_light_preprocess(ptr %light, ptr null, %struct.Bounds3f { %struct.Vec3f {float -1.0, float -1.0, float -1.0}, %struct.Vec3f {float 1.0, float 1.0, float 1.0} })
+  %map = load ptr, ptr %full, align 8
+  %packed = call <4 x float> @pbrt_image_infinite_le_uv(ptr %light, ptr %map, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> <float 477.5, float 595.0, float 712.5, float 830.0>)
+  %a = fcmp oeq <4 x float> %raw, %expected
+  %b_ok = fcmp oeq <4 x float> %packed, %expected
+  %both = and <4 x i1> %a, %b_ok
+  %lanes = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
+  %has_map = icmp ne ptr %map, null
+  %pass = and i1 %lanes, %has_map
+  call void @pbrt_light_free(ptr %light)
+  call void @lml_img_free(ptr %img)
+  br label %done
+done:
+  %ok = phi i1 [ false, %entry ], [ %pass, %check ]
+  %rc = zext i1 %ok to i32
+  call void @lml_test_record(ptr %name, i32 %rc)
+  ret void
+}
+
+define internal void @test_sky_u8() nounwind {
+entry:
+  %width = ptrtoint ptr getelementptr (float, ptr null, i64 1) to i64
+  %wide = icmp eq i64 %width, 8
+  %linear0 = fptrunc double f0x3FE3F0E918D3EA94 to float
+  %linearv0 = insertelement <4 x float> poison, float %linear0, i32 0
+  %linear1 = fptrunc double f0x3FC7C01CD199F353 to float
+  %linearv1 = insertelement <4 x float> %linearv0, float %linear1, i32 1
+  %linear2 = fptrunc double f0x3F99B56F675FFB8D to float
+  %linearv2 = insertelement <4 x float> %linearv1, float %linear2, i32 2
+  %linear3 = fptrunc double f0x3F7567245712EA20 to float
+  %linearv3 = insertelement <4 x float> %linearv2, float %linear3, i32 3
+  %linear = select i1 %wide, <4 x float> %linearv3, <4 x float> <float f0x3F1F8752, float f0x3E3E00FC, float f0x3CCDAB7B, float f0x3BAB390E>
+  call void @sky_u8_case(ptr @fp_sky_linear, i32 0, <4 x float> %linear)
+  %srgb0 = fptrunc double f0x3FD1415D3B072BFA to float
+  %srgbv0 = insertelement <4 x float> poison, float %srgb0, i32 0
+  %srgb1 = fptrunc double f0x3FA9AA29BBDFC008 to float
+  %srgbv1 = insertelement <4 x float> %srgbv0, float %srgb1, i32 1
+  %srgb2 = fptrunc double f0x3F7EAB905295FE41 to float
+  %srgbv2 = insertelement <4 x float> %srgbv1, float %srgb2, i32 2
+  %srgb3 = fptrunc double f0x3F5DD4B5CD441489 to float
+  %srgbv3 = insertelement <4 x float> %srgbv2, float %srgb3, i32 3
+  %srgb = select i1 %wide, <4 x float> %srgbv3, <4 x float> <float f0x3E8A0AEA, float f0x3D4D514B, float f0x3BF55C7B, float f0x3AEEA5C8>
+  call void @sky_u8_case(ptr @fp_sky_srgb, i32 1, <4 x float> %srgb)
   ret void
 }
 
@@ -3339,6 +3412,7 @@ entry:
   call void @test_exp_rounding()
   call void @test_fp_math()
   call void @test_v4_beam()
+  call void @test_sky_u8()
   call void @test_blp_shadow()
   call void @test_v4_roots()
   call void @test_v4_cdf()

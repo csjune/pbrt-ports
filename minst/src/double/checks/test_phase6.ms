@@ -1273,6 +1273,28 @@ fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f64) 
     p6_check(e.x == (base / interface))
 }
 
+// Normalize with the color space's illuminant before applying power or
+// illuminance. Covers default white, explicit RGB and an area light.
+fn t_p6_light_scale() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    p6_begin(mem.literal("phase6/photometric_light_scale"))
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/light-scale.pbrt"), sc)
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 6
+    p6_check(parsed)
+    if parsed {
+        let scales = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS) + layout.PBRT_LIGHT_SCALE
+        p6_check(mem.load_f64(scales + 0 as usize * layout.PBRT_LIGHT_SIZE) == 0.06550817333780838)
+        p6_check(mem.load_f64(scales + 1 as usize * layout.PBRT_LIGHT_SIZE) == 0.009358310476829768)
+        p6_check(mem.load_f64(scales + 2 as usize * layout.PBRT_LIGHT_SIZE) == 0.4795936815831138)
+        p6_check(mem.load_f64(scales + 3 as usize * layout.PBRT_LIGHT_SIZE) == 0.11989842039577844)
+        p6_check(mem.load_f64(scales + 4 as usize * layout.PBRT_LIGHT_SIZE) == 1.5066879867695928)
+        p6_check(mem.load_f64(scales + 5 as usize * layout.PBRT_LIGHT_SIZE) == 2.106559508225138)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 // Integer-nm BlackbodySpectrum and SpectrumToPhotometric from the reference.
 fn t_p6_blackbody_emission() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -1297,22 +1319,16 @@ fn t_p6_blackbody_emission() {
         p6_check(shared)
         p6_check(point_shared)
         let scale: f64 = mem.load_f64(lights_2 + layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SCALE)
-        let scaled: bool = p6_near(scale, 100.0 / 20.588289260864258, 0.001)
-        p6_check(scaled)
+        p6_check(scale == (100.0 / 20.586419951417536))
         let point_sp: usize = lights_2 + 3 as usize * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SCALE
         let point_s: f64 = mem.load_f64(point_sp)
-        let half_ok: bool = p6_near(point_s, scale * 0.5, 0.001)
-        p6_check(half_ok)
+        p6_check(point_s == (scale * 0.5))
         let v2500: rec.F64x4 = lights.light_eval_illum4(lights_2 + layout.PBRT_LIGHT_SIZE, rec.zero_vec3f(), rec.F64x4 { x: 359.5, y: 449.25, z: 600.5, w: 830.0 })
-        let d2500_: rec.F64x4 = vec.fsub_f64x4(v2500, rec.F64x4 { x: 0.005617980379611254, y: 0.04427259787917137, z: 0.2635239064693451, w: 0.7372847199440002 })
-        let a2500_: rec.F64x4 = ffi.fabs_v4f64(d2500_)
-        let cmp2500: rec.Flagx4 = vec.ole_f64x4_to_flagx4(a2500_, rec.F64x4 { x: 0.0001, y: 0.0001, z: 0.0001, w: 0.0001 })
+        let cmp2500: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(v2500, rec.F64x4 { x: 0.005617969350545818, y: 0.04426424945514397, z: 0.2635147939437895, w: 0.7372174426935888 })
         let ok2500: bool = vec.and_all(cmp2500)
         p6_check(ok2500)
         let v6500: rec.F64x4 = lights.light_eval_illum4(lights_2 + 4 as usize * layout.PBRT_LIGHT_SIZE, rec.zero_vec3f(), rec.F64x4 { x: 359.5, y: 449.25, z: 600.5, w: 830.0 })
-        let d6500_: rec.F64x4 = vec.fsub_f64x4(v6500, rec.F64x4 { x: 0.887471079826355, y: 0.9998621940612793, z: 0.8246215581893921, w: 0.475026398897171 })
-        let a6500_: rec.F64x4 = ffi.fabs_v4f64(d6500_)
-        let cmp6500: rec.Flagx4 = vec.ole_f64x4_to_flagx4(a6500_, rec.F64x4 { x: 0.0001, y: 0.0001, z: 0.0001, w: 0.0001 })
+        let cmp6500: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(v6500, rec.F64x4 { x: 0.8874422498598729, y: 0.9998777570962702, z: 0.8245227323096018, w: 0.4750144070698393 })
         let ok6500: bool = vec.and_all(cmp6500)
         p6_check(ok6500)
     }
@@ -1461,8 +1477,8 @@ fn t_p6_e2e() {
 fn check_blp_error_bounds(bvh_2: usize, warped: usize, saddle: usize) {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let rd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -2.0)
-    let near: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000003)
-    let far: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000006)
+    let near: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000001)
+    let far: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000002)
     let self_value: i32 = shapes.shape_intersect_p(warped, near, rd, 1.0)
     let shadow: i32 = bvh.bvh_intersect_p(bvh_2, near, rd, 1.0)
     let closest: i32 = bvh.bvh_intersect(bvh_2, near, rd, 1.0, si)
@@ -1790,6 +1806,7 @@ pub fn test_phase6_all() {
     t_p6_disp_fmt()
     t_p6_multiple_inputs()
     t_p6_rgb_spaces()
+    t_p6_light_scale()
     t_p6_blackbody_emission()
     t_p6_e2e()
     t_p6_hot_blp()

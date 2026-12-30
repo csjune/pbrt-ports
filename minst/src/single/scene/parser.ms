@@ -4895,6 +4895,12 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
 
 // Resolve fixed sources at declaration time. A portal with no image instead
 // converts its spectrum to a single RGB texel, as in InfiniteLight::Create.
+// Normalize by the color space's illuminant before applying power or illuminance.
+fn light_illuminant_scale(cs: usize, scale: f32) -> f32 {
+    let phot = spectrum.colorspace_illuminant_photometric(cs)
+    return if phot > 0.0 as f32 { scale / phot } else { scale }
+}
+
 fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f32, rgbp: usize, scalep: usize, source: usize, tag: usize) -> bool {
     let sp_nf: usize = mem.stack(4, 4)
     let sp_norm: usize = mem.stack(4, 4)
@@ -4994,7 +5000,7 @@ fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f32, rgbp
     let one: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 1.0 as f32, 1.0 as f32)
     let v: rec.Vec3f = lexer.pl_get_vec3(pl, name, one)
     let space: usize = literal_rgb_space(pl, name, cs)
-    mem.store_f32(scalep, scale * 0.00935831 as f32)
+    mem.store_f32(scalep, light_illuminant_scale(space, scale))
     codec.write_vec3f(rgbp, v)
     mem.store_usize(source, space)
     mem.store_i32(tag, 0)
@@ -5030,8 +5036,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
     let zero: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
     let z1: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
     let sc_in: f32 = lexer.pl_get_float(pl, mem.literal("scale"), 1.0 as f32)
-    let scale_eff: f32 = sc_in * 0.00935831 as f32
-    mem.store_f32(f3, scale_eff)
     let is_pt: i32 = ffi.lml_str_eq(ltype, mem.literal("point"))
     var sc_I: f32 = 0.0
     var key: usize = 0
@@ -5043,7 +5047,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
         codec.write_vec3f(f4, pos_pt)
         let pt_pwr: f32 = lexer.pl_get_float(pl, mem.literal("power"), -1.0 as f32)
         let pt_hp: bool = pt_pwr > 0.0 as f32
-        let pt_sc_f: f32 = if pt_hp { sc_in * (pt_pwr * 0.07957747 as f32) } else { sc_in }
+        let pt_sc_f: f32 = if pt_hp { pt_pwr / 12.566370614359172 as f32 } else { 1.0 as f32 }
         sc_I = pt_sc_f
         visit_add_I = true
     } else {
@@ -5058,7 +5062,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             let dir_sp: rec.Vec3f = linalg_shims.vec3_normalize(dv_sp)
             let ca_deg: f32 = lexer.pl_get_float(pl, mem.literal("coneangle"), 30.0 as f32)
             let cd_deg: f32 = lexer.pl_get_float(pl, mem.literal("conedeltaangle"), 5.0 as f32)
-            let cf_deg: f32 = ca_deg - cd_deg
+            let cf_deg = ffi.maxnum_f32(0.0 as f32, ca_deg - cd_deg)
             let ca_rad: f32 = ca_deg * 0.017453292 as f32
             let cf_rad: f32 = cf_deg * 0.017453292 as f32
             let cos_tot: f32 = ffi.lml_cosf(ca_rad)
@@ -5072,7 +5076,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             let sp_t0: f32 = 1.0 as f32 - cos_fal
             let sp_ke: f32 = 6.2831855 as f32 * (sp_t0 + (0.5 as f32 * (cos_fal - cos_tot)))
             let sp_do: bool = sp_hp && (sp_ke > 0.0 as f32)
-            let sp_sc_f: f32 = if sp_do { sc_in * (sp_pwr / sp_ke) } else { sc_in }
+            let sp_sc_f: f32 = if sp_do { sp_pwr / sp_ke } else { 1.0 as f32 }
             sc_I = sp_sc_f
             visit_add_I = true
         } else {
@@ -5090,7 +5094,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                 codec.write_vec3f(f4, wi_d)
                 let di_ev: f32 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0 as f32)
                 let di_he: bool = di_ev > 0.0 as f32
-                let di_sc_f: f32 = if di_he { sc_in * di_ev } else { sc_in }
+                let di_sc_f: f32 = if di_he { di_ev } else { 1.0 as f32 }
                 sc_L = di_sc_f
                 visit_add_L = true
             } else {
@@ -5126,6 +5130,9 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     scene.scene_add_image(sc, img_pr)
                     let fov_pr: f32 = lexer.pl_get_float(pl, mem.literal("fov"), 90.0 as f32)
                     let thf_pr: f32 = ffi.lml_tanf(fov_pr * 0.008726646 as f32)
+                    let pr_csid: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_COLOR_SPACE)
+                    let pr_cs: usize = spectrum.colorspace_for_image(pr_csid)
+                    let scale_eff = light_illuminant_scale(pr_cs, sc_in)
                     let pr_w: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_WIDTH)
                     let pr_h: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_HEIGHT)
                     let pr_wf: f32 = pr_w as f32
@@ -5136,8 +5143,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     let pr_wh_ok: bool = pr_hpos && (pr_pwr > 0.0 as f32)
                     var pr_sc_fin: f32 = 0.0
                     if pr_wh_ok && (pr_w > 0) {
-                        let pr_csid: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_COLOR_SPACE)
-                        let pr_cs: usize = spectrum.colorspace_for_image(pr_csid)
                         let pr_ly0p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 12
                         let pr_ly1p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 16
                         let pr_ly2p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 20
@@ -5265,18 +5270,18 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                 gny = gny1
                                 gn_sy = gn_sx
                             }
-                            let gn_ke: f32 = 12.566371 as f32 * (gn_sy / (gn_wf * gn_hf))
+                            let gn_ke: f32 = 12.566370614359172 as f32 * gn_sy / (gn_wf * gn_hf)
                             let gn_ke_ok: bool = gn_ke > 0.0 as f32
-                            let gn_sc_id: f32 = if gn_ke_ok { sc_in * (gn_pwr / gn_ke) } else { sc_in }
+                            let gn_sc_id: f32 = if gn_ke_ok { gn_pwr / gn_ke } else { 1.0 as f32 }
                             gn_sc_f = gn_sc_id
                         } else {
-                            let gn_sc_c: f32 = sc_in * (gn_pwr * 0.07957747 as f32)
+                            let gn_sc_c: f32 = gn_pwr / 12.566370614359172 as f32
                             gn_sc_f = gn_sc_c
                         }
                         sc_I = gn_sc_f
                         visit_add_I = true
                     } else {
-                        sc_I = sc_in
+                        sc_I = 1.0 as f32
                         visit_add_I = true
                     }
                 } else {
@@ -5308,14 +5313,16 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         scene.scene_add_image(sc, img_p)
                         codec.write_vec3f(f2, one)
                         mem.store_usize(f11, img_p)
+                        let ie_csid: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_COLOR_SPACE)
+                        let ie_cs: usize = spectrum.colorspace_for_image(ie_csid)
+                        let scale_eff = light_illuminant_scale(ie_cs, sc_in)
+                        mem.store_f32(f3, scale_eff)
                         let inf_ev: f32 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0 as f32)
                         if inf_ev > 0.0 as f32 {
                             let ie_w: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_WIDTH)
                             let ie_h: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_HEIGHT)
                             let ie_wf: f32 = ie_w as f32
                             let ie_hf: f32 = ie_h as f32
-                            let ie_csid: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_COLOR_SPACE)
-                            let ie_cs: usize = spectrum.colorspace_for_image(ie_csid)
                             let ie_ly0p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 12
                             let ie_ly1p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 16
                             let ie_ly2p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 20
@@ -5371,7 +5378,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         var visit_unif_std: bool = false
                         let ui_ev: f32 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0 as f32)
                         let ui_he: bool = ui_ev > 0.0 as f32
-                        let ui_sc_f: f32 = if ui_he { sc_in * (ui_ev * 0.31830987 as f32) } else { sc_in }
+                        let ui_sc_f: f32 = if ui_he { ui_ev / 3.141592653589793 as f32 } else { 1.0 as f32 }
                         let ptl_f_ui: usize = lexer.pl_get_floats(pl, mem.literal("portal"), arr_cnt)
                         let ptl_c_ui: i32 = mem.load_i32(arr_cnt)
                         let has_ptl_ui: bool = ptl_f_ui != 0
@@ -5390,7 +5397,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                     image.image_set_channel(img_up, 0, 0, 2, L_ptl.z)
                                     scene.scene_add_image(sc, img_up)
                                     codec.write_vec3f(f2, L_ptl)
-                                    mem.store_f32(f3, ui_sc_f * 0.00935831 as f32)
+                                    mem.store_f32(f3, light_illuminant_scale(L_ptl_cs, sc_in) * ui_sc_f)
                                     mem.store_usize(f11, img_up)
                                     ptl_f = ptl_f_ui
                                     visit_set_ptl = true
@@ -5448,10 +5455,11 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
         key = mem.literal("I")
         sc_fix = sc_I
     }
-    let ready: bool = parse_emission(sc, pl, key, rgb_cs, sc_fix, f2, f3, input_space, lt + layout.PBRT_LIGHT_SPECTRUM_KIND)
+    let ready: bool = parse_emission(sc, pl, key, rgb_cs, sc_in, f2, f3, input_space, lt + layout.PBRT_LIGHT_SPECTRUM_KIND)
     if !ready {
         return false
     }
+    mem.store_f32(f3, mem.load_f32(f3) * sc_fix)
     let lid: i32 = scene.scene_add_light(sc, lt)
     return lid >= 0
 }

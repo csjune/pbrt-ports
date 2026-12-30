@@ -1,0 +1,12 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Camera "perspective"
+WorldBegin
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [1 1 1] "float scale" 7
+    Shape "disk"
+AttributeEnd
+LightSource "infinite"
+LightSource "infinite" "rgb L" [1 1 1] "float scale" 7 "float illuminance" 23
+LightSource "point" "float scale" 7 "float power" 23
+LightSource "distant" "float scale" 7 "float illuminance" 23
+LightSource "spot" "float scale" 7 "float power" 23

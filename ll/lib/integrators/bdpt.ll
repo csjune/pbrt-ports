@@ -174,7 +174,7 @@ declare <4 x float> @pbrt_image_illuminant(ptr captures(none), %struct.Vec3f, <4
 declare <4 x float> @pbrt_light_eval_illum4(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare %struct.Vec3f @pbrt_eval_texture_rgb(ptr, i32, %struct.Vec3f, %struct.Vec2f)
 declare float @pbrt_tr_roughness_to_alpha(float)
-declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
+declare float @pbrt_image_get_channel(ptr, i32, i32, i32, i32)
 declare i32 @pbrt_mat_is_pure_delta(ptr, i32, i32)
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
@@ -1163,9 +1163,9 @@ eval:
   %hm1 = sub i32 %h, 1
   %ix = call i32 @bdpt_safe_fptosi_clamped(float %xfl, i32 %wm1)
   %iy = call i32 @bdpt_safe_fptosi_clamped(float %yfl, i32 %hm1)
-  %r0 = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 0, i32 3)
-  %g0 = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 1, i32 3)
-  %b0 = call float @lml_img_get_channel(ptr %img, i32 %ix, i32 %iy, i32 2, i32 3)
+  %r0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 0, i32 3)
+  %g0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 1, i32 3)
+  %b0 = call float @pbrt_image_get_channel(ptr %img, i32 %ix, i32 %iy, i32 2, i32 3)
   %r_p = fcmp ogt float %r0, 0.0
   %g_p = fcmp ogt float %g0, 0.0
   %b_p = fcmp ogt float %b0, 0.0
@@ -1305,12 +1305,12 @@ lgn_lu_ok:
   %hgm1 = sub i32 %hg, 1
   %ixg = call i32 @bdpt_safe_fptosi_clamped(float %xgf, i32 %wgm1)
   %iyg = call i32 @bdpt_safe_fptosi_clamped(float %ygf, i32 %hgm1)
-  %gv0 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
+  %gv0 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 0, i32 3)
   %gn_rgb = icmp sge i32 %cg, 3
   br i1 %gn_rgb, label %lgn_rgb, label %lgn_gray
 lgn_rgb:
-  %gv1 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
-  %gv2 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
+  %gv1 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 1, i32 3)
+  %gv2 = call float @pbrt_image_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
   %gvs0 = fadd float %gv0, %gv1
   %gvs1 = fadd float %gvs0, %gv2
   %gv_avg = fmul float %gvs1, f0x3EAAAAAB

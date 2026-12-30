@@ -2125,6 +2125,52 @@ done:
   ret void
 }
 
+@t_light_scale = private unnamed_addr constant [31 x i8] c"phase6/photometric_light_scale\00"
+@s_scale_file = private unnamed_addr constant [28 x i8] c"tests/data/light-scale.pbrt\00"
+@scale_ref = private constant [6 x float] [
+  float f0x3D86292B,
+  float f0x3C19539F,
+  float f0x3EF58D56,
+  float f0x3DF58D56,
+  float f0x3FC0DB2E,
+  float f0x4006D1E1 ]
+
+; Match v4's illuminant-specific photometric normalization before applying
+; power or illuminance. Includes default white, explicit RGB and an area light.
+define internal void @t_p6_light_scale() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @p6_begin(ptr @t_light_scale)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_scale_file, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %n = load i32, ptr %np, align 4
+  %count_ok = icmp eq i32 %n, 6
+  %parsed = and i1 %ok, %count_ok
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %inspect, label %done
+inspect:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %lights = load ptr, ptr %lp, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %inspect ], [ %next, %loop ]
+  %sp = getelementptr %struct.PbrtLight, ptr %lights, i64 %i, i32 3
+  %rp = getelementptr float, ptr @scale_ref, i64 %i
+  %scale = load float, ptr %sp, align 4
+  %ref = load float, ptr %rp, align 4
+  %same = fcmp oeq float %scale, %ref
+  call void @p6_check(i1 %same)
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 6
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_bb_emission = private unnamed_addr constant [31 x i8] c"phase6/blackbody_light_spectra\00"
 @s_bb_file = private unnamed_addr constant [33 x i8] c"tests/data/blackbody-lights.pbrt\00"
 
@@ -2161,7 +2207,7 @@ inspect:
   call void @p6_check(i1 %point_shared)
   %sp = getelementptr %struct.PbrtLight, ptr %lights, i64 1, i32 3
   %scale = load float, ptr %sp, align 4
-  %ref = fdiv float 100.0, f0x41A4B4D1
+  %ref = fdiv float 100.0, f0x41A4B0FB
   %scaled = fcmp oeq float %scale, %ref
   call void @p6_check(i1 %scaled)
   %point_sp = getelementptr %struct.PbrtLight, ptr %lights, i64 3, i32 3
@@ -2171,12 +2217,12 @@ inspect:
   call void @p6_check(i1 %half_ok)
   %l2500 = getelementptr %struct.PbrtLight, ptr %lights, i64 1
   %v2500 = call <4 x float> @pbrt_light_eval_illum4(ptr %l2500, %struct.Vec3f zeroinitializer, <4 x float> <float 359.5, float 449.25, float 600.5, float 830.0>)
-  %cmp2500 = fcmp oeq <4 x float> %v2500, <float f0x3BB81709, float f0x3D35572F, float f0x3E86EC9B, float f0x3F3CBEB1>
+  %cmp2500 = fcmp oeq <4 x float> %v2500, <float f0x3BB816F7, float f0x3D354E72, float f0x3E86EB6D, float f0x3F3CBA47>
   %ok2500 = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp2500)
   call void @p6_check(i1 %ok2500)
   %l6500 = getelementptr %struct.PbrtLight, ptr %lights, i64 4
   %v6500 = call <4 x float> @pbrt_light_eval_illum4(ptr %l6500, %struct.Vec3f zeroinitializer, <4 x float> <float 359.5, float 449.25, float 600.5, float 830.0>)
-  %cmp6500 = fcmp oeq <4 x float> %v6500, <float f0x3F63314E, float f0x3F7FF6F8, float f0x3F531A66, float f0x3EF336A9>
+  %cmp6500 = fcmp oeq <4 x float> %v6500, <float f0x3F632F64, float f0x3F7FF805, float f0x3F5313EB, float f0x3EF33516>
   %ok6500 = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp6500)
   call void @p6_check(i1 %ok6500)
   br label %done
@@ -2423,11 +2469,11 @@ entry:
 define internal void @check_blp_error_bounds(ptr %bvh, ptr %warped, ptr %saddle) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
-  ; The center is at z=1/8. With |d|=2 the v4 t threshold is
-  ; gamma(30) * (z + 2 + 4), between 21/2^21 and 24/2^21.
+  ; The center is at z=1/8. The distance bound gamma(30) * (z + 4)
+  ; lies between 6/2^20 and 10/2^20, regardless of the direction length.
   %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -2.0)
-  %near = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.12502002716064453125)
-  %far = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.12502288818359375)
+  %near = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float f0x3E000180)
+  %far = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float f0x3E000280)
   %self = call i32 @pbrt_shape_intersect_p(ptr %warped, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0)
   %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0)
   %closest = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0, ptr %si)
@@ -2937,6 +2983,7 @@ entry:
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()
   call void @t_p6_rgb_spaces()
+  call void @t_p6_light_scale()
   call void @t_p6_blackbody_emission()
   call void @t_p6_e2e()
   call void @t_p6_hot_blp()

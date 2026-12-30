@@ -1,6 +1,7 @@
 use abi.calls as ffi
 use abi.layout
 use abi.records as rec
+use formats.image_io
 use numeric.linalg_shims
 use numeric.scattering
 use std.native as mem
@@ -135,12 +136,12 @@ pub fn env_prep_rows(darr: usize, ipix: usize, img: usize, row_sums: usize, row_
                 loop {
                     let idxs: i64 = ros + ixs
                     let ixs32: i32 = ixs as i32
-                    let crs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 0, 3)
-                    let cgs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 1, 3)
-                    let cbs_f32_: f32 = ffi.lml_img_get_channel(img, ixs32, iys32, 2, 3)
-                    let crps: f64 = fmax_z(crs_f32_ as f64, 0.0)
-                    let cgps: f64 = fmax_z(cgs_f32_ as f64, 0.0)
-                    let cbps: f64 = fmax_z(cbs_f32_ as f64, 0.0)
+                    let crs: f64 = image_io.image_get_channel(img, ixs32, iys32, 0, 3)
+                    let cgs: f64 = image_io.image_get_channel(img, ixs32, iys32, 1, 3)
+                    let cbs: f64 = image_io.image_get_channel(img, ixs32, iys32, 2, 3)
+                    let crps: f64 = fmax_z(crs, 0.0)
+                    let cgps: f64 = fmax_z(cgs, 0.0)
+                    let cbps: f64 = fmax_z(cbs, 0.0)
                     let m0_s: f64 = fmax_z(crps, cgps)
                     let m1_s: f64 = fmax_z(m0_s, cbps)
                     rms_n = fmax_z(rms, m1_s)

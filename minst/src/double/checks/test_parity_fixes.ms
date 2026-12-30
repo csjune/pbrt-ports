@@ -841,22 +841,19 @@ fn test_fix11_halton_dp_and_filtersamp() {
     ffi.lml_test_record(mem.literal("parity/fix11_halton_dp_filtersamp"), ((qa && (q2 && q3)) && ok_mwl) as i32)
 }
 
-// Reference values from v4 (Float = float), not a second port. Allow
-// small differences in logf and Fresnel in the two 100-sample integrals.
+// Exact CPU v4 values, including the 100-stratum diffusion integrals.
 fn test_v4_beam() {
     let exp: f64 = spectrum.fast_exp(1.0)
     let bb0: f64 = spectrum.blackbody(550.0, 2700.0)
     let bb1: f64 = spectrum.blackbody(550.0, 6500.0)
-    let x: bool = approx_f(exp, 2.7180492877960205, 1e-12)
-    let b0_r_: f64 = bb0 / mem.f32_from_bits(1376296082 as u32) as f64
-    let b1_r_: f64 = bb1 / mem.f32_from_bits(1444718355 as u32) as f64
-    let y: bool = approx_f(b0_r_, 1.0, 0.0001)
-    let z: bool = approx_f(b1_r_, 1.0, 0.0001)
+    let x: bool = exp == 2.718281828459045
+    let y: bool = bb0 == 146682073494.77704
+    let z: bool = bb1 == 43063098399790.15
     let xyz: bool = (x && y) && z
     let ms: f64 = bssrdf.beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5)
     let ss: f64 = bssrdf.beam_diffusion_ss(0.75, 0.25, 0.0, 1.5, 0.5)
-    let m: bool = approx_f(ms, 0.013263005438435211, 1e-11)
-    let s: bool = approx_f(ss, 0.005918721668422222, 1e-6)
+    let m: bool = ms == 0.013263091660379393
+    let s: bool = ss == 0.005918566633356979
     let both: bool = m && s
     let fm1: f64 = bssrdf.fresnel_moment1(0.800000011920929)
     let fm2: f64 = bssrdf.fresnel_moment2(1.5)
@@ -867,6 +864,47 @@ fn test_v4_beam() {
     let fm1_hi_ok: bool = fm1_hi == 0.29829687499999824
     let fm_lo: bool = fm1_ok && (fm2_lo == 0.009560415176080663)
     ffi.lml_test_record(mem.literal("parity/v4_planck_and_diffusion"), (xyz && ((fm_lo && (fm1_hi_ok && fm2_ok)) && both)) as i32)
+}
+
+// #322. The byte image and the preprocessed map must both produce
+// v4's RGBIlluminantSpectrum at SampleUniform(.25).
+fn sky_u8_case(encoding: i32, expected: rec.F64x4) -> bool {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    if ffi.lml_img_init(img, 1, 1, 3, 0, encoding) == 0 {
+        return false
+    }
+    let rgb = mem.load_usize(img + layout.PBRT_IMAGE_PIXELS)
+    mem.store_u8(rgb, 17)
+    mem.store_u8(rgb + 1, 98)
+    mem.store_u8(rgb + 2, 143)
+    codec.write_pbrt_light(light, rec.zero_pbrt_light())
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 5)
+    linalg_shims.xform_identity(light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
+    mem.store_f64(light + layout.PBRT_LIGHT_SCALE, 1.0)
+    mem.store_usize(light + layout.PBRT_LIGHT_AUX, img)
+    let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+    let wavelengths = rec.F64x4 { x: 477.5, y: 595.0, z: 712.5, w: 830.0 }
+    let raw = lights.image_infinite_le_uv(light, 0, uv, wavelengths)
+    let wb = rec.Bounds3f {
+        lo: rec.Vec3f { x: -1.0, y: -1.0, z: -1.0 },
+        hi: rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 }
+    }
+    light_setup.light_preprocess(light, 0, wb)
+    let full = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+    let packed = lights.image_infinite_le_uv(light, full, uv, wavelengths)
+    let a = vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(raw, expected))
+    let b = vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(packed, expected))
+    lights.light_free(light)
+    ffi.lml_img_free(img)
+    return full != 0 && a == 15 && b == 15
+}
+
+fn test_sky_u8() {
+    let linear = rec.F64x4 { x: 0.6231580243032391, y: 0.18555031046335077, z: 0.025106182751183637, w: 0.005225316957132381 }
+    ffi.lml_test_record(mem.literal("parity/v4_sky_linear8"), sky_u8_case(0, linear) as i32)
+    let srgb = rec.F64x4 { x: 0.26961451305822914, y: 0.05012636583694535, z: 0.007487834701691621, w: 0.0018207335861586702 }
+    ffi.lml_test_record(mem.literal("parity/v4_sky_srgb8"), sky_u8_case(1, srgb) as i32)
 }
 
 // Scale the scene and direction independently, preserving the open endpoint
@@ -2132,6 +2170,7 @@ pub fn test_parity_fixes_all() {
     test_exp_rounding()
     test_fp_math()
     test_v4_beam()
+    test_sky_u8()
     test_blp_shadow()
     test_v4_roots()
     test_v4_cdf()
@@ -4131,9 +4170,7 @@ fn test_concat_transform_rounding() {
 
 fn test_fp64_iss46() {
     let bb: f64 = spectrum.blackbody(500.0, 5778.0)
-    let ref: f64 = 26375659975606.957 + 0.0
-    let adiff: f64 = ffi.fabs_f64(bb - ref)
-    let ok_bb: bool = (adiff / ref) < 1e-12
+    let ok_bb: bool = bb == 26375654181861.074
     let m: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let pts: usize = mem.stack(72, 8)
     let idx: usize = mem.stack(12, 4)

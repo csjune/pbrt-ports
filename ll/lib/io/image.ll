@@ -28,7 +28,6 @@ declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare i32 @lml_img_decode(ptr, i64, ptr)
-declare i32 @lml_img_decode_with_flags(ptr, i64, ptr, i32)
 declare i32 @pbrt_texture_decode(ptr, i64, ptr, i32, ptr, ptr)
 declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 
@@ -958,7 +957,7 @@ png_ct:
   %bad_ct = or i1 %is_gray, %is_ga
   br i1 %bad_ct, label %fail_free, label %do_img
 do_img:
-  %r_img = call i32 @lml_img_decode_with_flags(ptr %buf, i64 %len, ptr %out_img, i32 0)
+  %r_img = call i32 @pbrt_texture_decode(ptr %buf, i64 %len, ptr %out_img, i32 0, ptr null, ptr %path)
   call void @lml_free(ptr %buf)
   %img_ok = icmp ne i32 %r_img, 0
   br i1 %img_ok, label %img_meta, label %fail

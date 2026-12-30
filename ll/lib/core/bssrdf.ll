@@ -1204,6 +1204,7 @@ ret_x:
 ; ============================================================================
 
 declare float @pbrt_fast_exp(float) nounwind memory(none)
+declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
 declare float @pbrt_hg_p(float, float) nounwind memory(none)
 
 define internal float @bss_beam_diffusion_ms_fast(float %sigma_s, float %sigma_a, float %g, float %f1, float %f2, float %cPhi, float %cE, float %r, ptr captures(none) %exp_samps) nounwind memory(argmem: read) {
@@ -1373,9 +1374,7 @@ init:
   %kf = sitofp i32 %k to float
   %kh = fadd float %kf, 0.5
   %u = fdiv float %kh, 100.0
-  %omu = fsub float 1.0, %u
-  %l = call float @pbrt_cpu_logf(float %omu)
-  %nl = fneg float %l
+  %nl = call float @pbrt_sample_exponential(float %u, float 1.0)
   %k64 = sext i32 %k to i64
   %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
   store float %nl, ptr %pe, align 4
@@ -1404,9 +1403,7 @@ init:
   %kf = sitofp i32 %k to float
   %kh = fadd float %kf, 0.5
   %u = fdiv float %kh, 100.0
-  %omu = fsub float 1.0, %u
-  %l = call float @pbrt_cpu_logf(float %omu)
-  %nl = fneg float %l
+  %nl = call float @pbrt_sample_exponential(float %u, float 1.0)
   %k64 = sext i32 %k to i64
   %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
   store float %nl, ptr %pe, align 4
@@ -1477,9 +1474,7 @@ exp_loop:
   %ekf = sitofp i32 %ek to float
   %ekh = fadd float %ekf, 0.5
   %eu = fdiv float %ekh, 100.0
-  %eomu = fsub float 1.0, %eu
-  %el = call float @pbrt_cpu_logf(float %eomu)
-  %enl = fneg float %el
+  %enl = call float @pbrt_sample_exponential(float %eu, float 1.0)
   %ek64 = sext i32 %ek to i64
   %pek = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %ek64
   store float %enl, ptr %pek, align 4

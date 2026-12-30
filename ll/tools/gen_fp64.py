@@ -1596,27 +1596,38 @@ def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(s, "  %k_sz64 = icmp eq i64 %hsz, 64", "  %k_sz64 = icmp uge i64 %hsz, 64", "test_phase6.ll HotBLP sizeof")
-    s = must_replace(s, "  %scaled = fcmp oeq double %scale, %ref", "  %scaled = call i1 @p6_near(double %scale, double %ref, double 1.0e-3)", "test_phase6.ll bb scaled")
-    s = must_replace(s, "  %half_ok = fcmp oeq double %point_s, %half", "  %half_ok = call i1 @p6_near(double %point_s, double %half, double 1.0e-3)", "test_phase6.ll bb half")
+    # Exact CPU v4 scales from the sRGB illuminant and light parameters.
+    for promoted, expected in (
+        ("f0x3F832A73E0000000", "f0x3F832A732B8CE5FA"),
+        ("f0x3FDEB1AAC0000000", "f0x3FDEB1A9B271222E"),
+        ("f0x3FBEB1AAC0000000", "f0x3FBEB1A9B271222E"),
+        ("f0x3FF81B65C0000000", "f0x3FF81B64DCC73945"),
+        ("f0x4000DA3C20000000", "f0x4000DA3BDF173D0D"),
+        ("f0x3FB0C52560000000", "f0x3FB0C524C61B493B"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll photometric light scale")
+
+    # CPU v4 blackbody photometric integral and spectrum at 360/449/601/830 nm.
+    for promoted, expected in (
+        ("f0x4034961F60000000", "f0x4034961F9E310F6B"),
+        ("f0x3F7702DEE0000000", "f0x3F7702DE2A16A103"),
+        ("f0x3FA6A9CE40000000", "f0x3FA6A9CDBF956AA2"),
+        ("f0x3FD0DD6DA0000000", "f0x3FD0DD6D27800C5E"),
+        ("f0x3FE79748E0000000", "f0x3FE7974908CD1C69"),
+        ("f0x3FEC65EC80000000", "f0x3FEC65ED4A0793FC"),
+        ("f0x3FEFFF00A0000000", "f0x3FEFFEFFA3573DF4"),
+        ("f0x3FEA627D60000000", "f0x3FEA627D7F428174"),
+        ("f0x3FDE66A2C0000000", "f0x3FDE66A2D3DF9A45"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll blackbody Float")
+
     s = must_replace(
         s,
-        "  %cmp2500 = fcmp oeq <4 x double> %v2500, <double f0x3F7702E120000000, double f0x3FA6AAE5E0000000, double f0x3FD0DD9360000000, double f0x3FE797D620000000>",
-        "  %d2500_ = fsub <4 x double> %v2500, <double f0x3F7702E120000000, double f0x3FA6AAE5E0000000, double f0x3FD0DD9360000000, double f0x3FE797D620000000>\n  %a2500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d2500_)\n  %cmp2500 = fcmp ole <4 x double> %a2500_, splat (double 1.0e-4)",
-        "test_phase6.ll bb 2500",
-    )
-    s = must_replace(
-        s,
-        "  %cmp6500 = fcmp oeq <4 x double> %v6500, <double f0x3FEC6629C0000000, double f0x3FEFFEDF00000000, double f0x3FEA634CC0000000, double f0x3FDE66D520000000>",
-        "  %d6500_ = fsub <4 x double> %v6500, <double f0x3FEC6629C0000000, double f0x3FEFFEDF00000000, double f0x3FEA634CC0000000, double f0x3FDE66D520000000>\n  %a6500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d6500_)\n  %cmp6500 = fcmp ole <4 x double> %a6500_, splat (double 1.0e-4)",
-        "test_phase6.ll bb 6500",
-    )
-    s = must_replace(
-        s,
-        """  %near = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12502002716064453125)
-  %far = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12502288818359375)""",
-        """  ; |rd.z|=2 so t=(z-0.125)/2; gamma(30)*6.125 = 2.04e-14 -> dz threshold = 4.08e-14
-  %near = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12500000000003)
-  %far = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12500000000006)""",
+        """  %near = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double f0x3FC0003000000000)
+  %far = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double f0x3FC0005000000000)""",
+        """  ; gamma(30) * 4.125 is about 1.37e-14 in scene units.
+  %near = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12500000000001)
+  %far = call %struct.Vec3f @pbrt_vec3_make(double 0.0, double 0.0, double 0.12500000000002)""",
         "test_phase6.ll blp_error_bounds near/far FP64",
     )
     s = must_replace(
@@ -1794,34 +1805,16 @@ def patch_test_parity_fixes_ll(text: str) -> str:
   %exact = fcmp ole <4 x double> %ea_, splat (double 1.0e-6)""",
         "test_parity_fixes.ll spectral_sqrt_and_blackbody",
     )
-    s = must_replace(
-        s,
-        """  %x = icmp eq i32 %eb, 1076753541
-  %y = icmp eq i32 %b0, 1376296082
-  %z = icmp eq i32 %b1, 1444718355""",
-        """  %b0_ef_ = bitcast i32 1376296082 to float
-  %b0_ed_ = fpext float %b0_ef_ to double
-  %b1_ef_ = bitcast i32 1444718355 to float
-  %b1_ed_ = fpext float %b1_ef_ to double
-  %x = call i1 @approx_f(double %exp, double 2.7180492877960205, double 1.0e-12)
-  %b0_r_ = fdiv double %bb0, %b0_ed_
-  %b1_r_ = fdiv double %bb1, %b1_ed_
-  %y = call i1 @approx_f(double %b0_r_, double 1.0, double 1.0e-4)
-  %z = call i1 @approx_f(double %b1_r_, double 1.0, double 1.0e-4)""",
-        "test_parity_fixes.ll v4_planck_and_diffusion",
-    )
-    s = must_replace(
-        s,
-        "  %m = call i1 @approx_f(double %ms, double f0x3F8B2A1120000000, double f0x3E9421F600000000)",
-        "  %m = call i1 @approx_f(double %ms, double 0.013263005438435211, double 1.0e-11)",
-        "test_parity_fixes.ll v4_planck_and_diffusion ms",
-    )
-    s = must_replace(
-        s,
-        "  %s = call i1 @approx_f(double %ss, double f0x3F783E3AC0000000, double f0x3E7AD7F2A0000000)",
-        "  %s = call i1 @approx_f(double %ss, double f0x3F783E3AC0000000, double 1.0e-6)",
-        "test_parity_fixes.ll v4_planck_and_diffusion ss",
-    )
+    # Exact v4 FP64 exp(1), Planck radiance and the two beam integrals.
+    for promoted, expected in (
+        ("f0x4005BF0A80000000", "f0x4005BF0A8B145769"),
+        ("f0x42411377E0000000", "f0x4241137768CB6376"),
+        ("f0x42C3953420000000", "f0x42C39534576E1713"),
+        ("f0x3F8B2A1C80000000", "f0x3F8B29AE0766C4AF"),
+        ("f0x3F783E1140000000", "f0x3F783E11221249F1"),
+    ):
+        s = must_replace(s, promoted, expected, "test_parity_fixes.ll blackbody and beam")
+
     # Exact CPU v4 Fresnel moments, with the same dyadic test inputs.
     for name, promoted, expected in [
         ("fm1", "3F9B16E920000000", "3F9B16E235E40C50"),
@@ -1889,13 +1882,9 @@ declare i32 @pbrt_tri_intersect_p(ptr readonly captures(none), i32, %struct.Vec3
 
 define internal void @test_fp64_iss46() nounwind {
 entry:
-  ; 1. Exact FP64 Planck blackbody(500nm, 5778K) within 1e-12 relative error
+  ; 1. CPU v4 blackbody(500nm, 5778K) with binary32 physical constants
   %bb = call double @pbrt_blackbody(double 500.0, double 5778.0)
-  %ref = fadd double f0x42B7FD0FD7F3B6F5, 0.0
-  %diff = fsub double %bb, %ref
-  %adiff = call double @llvm.fabs.f64(double %diff)
-  %rel = fdiv double %adiff, %ref
-  %ok_bb = fcmp olt double %rel, 1.0e-12
+  %ok_bb = fcmp oeq double %bb, f0x42B7FD0F7F8BE513
 
   ; 2. Compensated edge tie must NOT be overwritten by uncompensated fmul+fsub.
   ;    p0 = (0, 1, 0), p1 = (1, 1 + 2^-27, 0), p2 = (-1 - 2^-27, -1 - 2^-26, 0).
@@ -2975,15 +2964,12 @@ def patch_spectrum_ll(text: str) -> str:
         raise RuntimeError("gen_fp64: could not locate @g_spec_CIE_XYZ in spectrum.ll")
     joined = joined[: cie_m.start()] + _build_v4_cie_xyz_ir() + joined[cie_m.end() :]
 
-    # 1b. Upgrade Planck / Wien. CPU visible sampling and PDF explicitly
-    # use float literals even for a double-precision Float.
-    for old_hex, new_hex in (
-        ("f0x41B1DE7840000000", "f0x41B1DE784A000000"),  # c = 299792458.0
-        ("f0x390B860BC0000000", "f0x390B860BB596A559"),  # h = 6.62606957e-34
-        ("f0x3B30B0E6A0000000", "f0x3B30B0E6ACCDCC7E"),  # kb = 1.3806488e-23
-        ("f0x3F67BD1180000000", "f0x3F67BD118CD3093D"),  # Wien = 2.8977721e-3
-    ):
-        joined = joined.replace(old_hex, new_hex)
+    # Planck and Wien use float literals in v4, including 1e-9f, even
+    # for a double Float. Keep their binary32 values in the FP64 formulas.
+    lo = joined.index("define dso_local double @pbrt_blackbody(")
+    hi = joined.index("\n}", joined.index("@pbrt_blackbody_normalized4(", lo))
+    planck = joined[lo:hi].replace("f0x3E112E0BE826D695", "f0x3E112E0BE0000000")
+    joined = joined[:lo] + planck + joined[hi:]
 
     # 2. Upgrade @g_srgb_rgb_from_xyz_fb to true FP64 + align 8
     joined = must_replace(

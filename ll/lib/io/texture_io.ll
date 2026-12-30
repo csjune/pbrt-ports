@@ -550,7 +550,17 @@ channel:
   store i16 %half, ptr %dp, align 2
   %cn = add i64 %c, 1
   %cmore = icmp ult i64 %cn, %nch
-  br i1 %cmore, label %channel, label %opacity
+  br i1 %cmore, label %channel, label %layout
+layout:
+  %multi = icmp uge i64 %nc, 3
+  %copy = and i1 %gray, %multi
+  br i1 %copy, label %replicate, label %opacity
+replicate:
+  %green = getelementptr i16, ptr %dst, i64 1
+  %blue = getelementptr i16, ptr %dst, i64 2
+  store i16 %half, ptr %green, align 2
+  store i16 %half, ptr %blue, align 2
+  br label %opacity
 opacity:
   br i1 %alpha, label %read.a, label %end.pixel
 read.a:
@@ -663,6 +673,7 @@ fail:
 ; QOI carries its own transfer, while TGA follows the sRGB loader.
 define dso_local i32 @pbrt_texture_decode(ptr %buf, i64 %len, ptr %img, i32 %force, ptr %options, ptr %path) nounwind {
 entry:
+  %defaults = alloca [2 x i64], align 8
   %exists = icmp ne ptr %options, null
   %size = icmp sge i64 %len, 4
   br i1 %size, label %extension, label %fail
@@ -691,10 +702,9 @@ codec:
   %mode = select i1 %native, i32 0, i32 %force
   %r = call i32 @lml_img_decode_with_flags(ptr %buf, i64 %len, ptr %img, i32 %mode)
   %success = icmp ne i32 %r, 0
-  %check = and i1 %success, %exists
-  br i1 %check, label %metadata, label %done
+  br i1 %success, label %metadata, label %done
 metadata:
-  br i1 %qoi, label %clear, label %check.png
+  br i1 %native, label %clear, label %check.png
 clear:
   store float 0.0, ptr %options, align 4
   br label %done
@@ -712,12 +722,16 @@ decode.png:
   br i1 %wide, label %source, label %layout
 source:
   %linear = icmp ne i32 %force, 0
-  %ok = call i1 @png16(ptr %buf, i64 %len, ptr %img, i8 %color, i1 %linear, ptr %options)
+  ; Image lights use the original PNG samples even without texture options.
+  store [2 x i64] zeroinitializer, ptr %defaults, align 8
+  %params = select i1 %exists, ptr %options, ptr %defaults
+  %ok = call i1 @png16(ptr %buf, i64 %len, ptr %img, i8 %color, i1 %linear, ptr %params)
   br i1 %ok, label %layout, label %release
 layout:
   %base = and i8 %color, 3
   %gray = icmp eq i8 %base, 0
-  br i1 %gray, label %compact, label %done
+  %pack = and i1 %gray, %exists
+  br i1 %pack, label %compact, label %done
 compact:
   call void @compact_gray(ptr %img)
   br label %done

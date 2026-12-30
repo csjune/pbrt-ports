@@ -450,12 +450,9 @@ fn image_le_uv(img: usize, packed: usize, oct: bool, scale: f64, uv: rec.Vec2f, 
             visit_slow_ld = true
         }
         if visit_slow_ld {
-            let rs_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 0, 3)
-            let rs: f64 = rs_f32_ as f64
-            let gs_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 1, 3)
-            let gs: f64 = gs_f32_ as f64
-            let bs_f32_: f32 = ffi.lml_img_get_channel(img, ix, iy, 2, 3)
-            let bs: f64 = bs_f32_ as f64
+            let rs: f64 = image_io.image_get_channel(img, ix, iy, 0, 3)
+            let gs: f64 = image_io.image_get_channel(img, ix, iy, 1, 3)
+            let bs: f64 = image_io.image_get_channel(img, ix, iy, 2, 3)
             r0 = rs
             g0 = gs
             b0 = bs
@@ -1029,12 +1026,11 @@ fn sample_li(light: usize, meshes: usize, ref_p: rec.Vec3f, ref_n: rec.Vec3f, u:
                     let ixg: i32 = safe_fptosi_clamped(xgf, wgm1)
                     let iyg: i32 = safe_fptosi_clamped(ygf, hgm1)
                     let cg: i32 = mem.load_i32(img_gn + layout.PBRT_IMAGE_CHANNELS)
-                    let gv0_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 0, 3)
-                    let gv0: f64 = gv0_f32_ as f64
+                    let gv0: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 0, 3)
                     if cg >= 3 {
-                        let gv1_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 1, 3)
-                        let gv2_f32_: f32 = ffi.lml_img_get_channel(img_gn, ixg, iyg, 2, 3)
-                        let gv_avg: f64 = ((gv0 + gv1_f32_ as f64) + gv2_f32_ as f64) * 0.3333333333333333
+                        let gv1: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 1, 3)
+                        let gv2: f64 = image_io.image_get_channel(img_gn, ixg, iyg, 2, 3)
+                        let gv_avg: f64 = ((gv0 + gv1) + gv2) * 0.3333333333333333
                         let gv_r: f64 = ffi.maxnum_f64(gv_avg, 0.0)
                         gmult = gv_r
                     } else {
@@ -1519,12 +1515,12 @@ fn area_image_avg_channel(img: usize) -> f64 {
         var sum_x0: f64 = sum_y
         var sum_x: f64 = 0.0
         loop {
-            let c0_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 0, 1)
-            let s0: f64 = sum_x0 + c0_f32_ as f64
-            let c1_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 1, 1)
-            let s1: f64 = s0 + c1_f32_ as f64
-            let c2_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 2, 1)
-            sum_x = s1 + c2_f32_ as f64
+            let c0: f64 = image_io.image_get_channel(img, x, y, 0, 1)
+            let s0: f64 = sum_x0 + c0
+            let c1: f64 = image_io.image_get_channel(img, x, y, 1, 1)
+            let s1: f64 = s0 + c1
+            let c2: f64 = image_io.image_get_channel(img, x, y, 2, 1)
+            sum_x = s1 + c2
             let x1: i32 = x + 1
             if !(x1 < w) {
                 break
@@ -1750,11 +1746,11 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
                         var psum_x0: f64 = psum_y
                         var psum_x: f64 = 0.0
                         loop {
-                            let pr_r_f32_: f32 = ffi.lml_img_get_channel(img_pr, px, py, 0, 0)
-                            let pr_g_f32_: f32 = ffi.lml_img_get_channel(img_pr, px, py, 1, 0)
-                            let pr_b_f32_: f32 = ffi.lml_img_get_channel(img_pr, px, py, 2, 0)
-                            let gb: f64 = env_map.fmax_z(pr_g_f32_ as f64, pr_b_f32_ as f64)
-                            let pr_max: f64 = env_map.fmax_z(pr_r_f32_ as f64, gb)
+                            let pr_r: f64 = image_io.image_get_channel(img_pr, px, py, 0, 0)
+                            let pr_g: f64 = image_io.image_get_channel(img_pr, px, py, 1, 0)
+                            let pr_b: f64 = image_io.image_get_channel(img_pr, px, py, 2, 0)
+                            let gb: f64 = env_map.fmax_z(pr_g, pr_b)
+                            let pr_max: f64 = env_map.fmax_z(pr_r, gb)
                             psum_x = psum_x0 + pr_max
                             let px1: i32 = px + 1
                             if !(px1 < pr_w) {
@@ -1807,8 +1803,8 @@ pub fn lbvh_compute_light_bounds(light: usize, meshes: usize, out_lb: usize, cac
                         var gsum_x0: f64 = gsum_y
                         var gsum_x: f64 = 0.0
                         loop {
-                            let gv_f32_: f32 = ffi.lml_img_get_channel(img_gn, gx, gy, 0, 0)
-                            gsum_x = gsum_x0 + gv_f32_ as f64
+                            let gv: f64 = image_io.image_get_channel(img_gn, gx, gy, 0, 0)
+                            gsum_x = gsum_x0 + gv
                             let gx1: i32 = gx + 1
                             if !(gx1 < gn_w) {
                                 break
@@ -2272,12 +2268,9 @@ pub fn image_phi(img: usize, packed: usize, lambda: rec.F64x4, scale: f64, p0: f
             g0 = gp
             b0 = bp
         } else {
-            let rr_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 0, 0)
-            let rr: f64 = rr_f32_ as f64
-            let gr_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 1, 0)
-            let gr: f64 = gr_f32_ as f64
-            let br_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 2, 0)
-            let br: f64 = br_f32_ as f64
+            let rr: f64 = image_io.image_get_channel(img, x, y, 0, 0)
+            let gr: f64 = image_io.image_get_channel(img, x, y, 1, 0)
+            let br: f64 = image_io.image_get_channel(img, x, y, 2, 0)
             r0 = rr
             g0 = gr
             b0 = br
@@ -2352,8 +2345,8 @@ pub fn gonio_phi(img: usize, I: rec.F64x4) -> rec.F64x4 {
     var acc: f64 = 0.0
     var sum: f64 = 0.0
     loop {
-        let g_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 0, 0)
-        sum = acc + g_f32_ as f64
+        let g: f64 = image_io.image_get_channel(img, x, y, 0, 0)
+        sum = acc + g
         let xn: i32 = x + 1
         let endrow: bool = xn == w
         let xnext: i32 = if endrow { 0 } else { xn }
@@ -2386,12 +2379,12 @@ pub fn area_image_phi_sum(img: usize, lambda: rec.F64x4) -> rec.F64x4 {
         var sum_x0: rec.F64x4 = sum_y
         var sum_x: rec.F64x4 = rec.zero_f64x4()
         loop {
-            let r0_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 0, 1)
-            let g0_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 1, 1)
-            let b0_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 2, 1)
-            let r: f64 = env_map.fmax_z(r0_f32_ as f64, 0.0)
-            let g: f64 = env_map.fmax_z(g0_f32_ as f64, 0.0)
-            let b: f64 = env_map.fmax_z(b0_f32_ as f64, 0.0)
+            let r0: f64 = image_io.image_get_channel(img, x, y, 0, 1)
+            let g0: f64 = image_io.image_get_channel(img, x, y, 1, 1)
+            let b0: f64 = image_io.image_get_channel(img, x, y, 2, 1)
+            let r: f64 = env_map.fmax_z(r0, 0.0)
+            let g: f64 = env_map.fmax_z(g0, 0.0)
+            let b: f64 = env_map.fmax_z(b0, 0.0)
             let rgb: rec.Vec3f = linalg_shims.vec3_make(r, g, b)
             let s: rec.F64x4 = image_illuminant(img, rgb, lambda)
             sum_x = vec.fadd_f64x4(sum_x0, s)

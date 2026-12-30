@@ -38,25 +38,33 @@ pub fn fast_exp4(x: rec.F64x4) -> rec.F64x4 {
     return ffi.lml_exp4(x)
 }
 
+// v4 declares these constants with an f suffix even in a double build.
+// Round the literals once to binary32 and evaluate Planck's law in binary64.
+const nm: f64 = 9.999999717180685e-10
+const planck_h: f64 = 6.6260697193982645e-34
+const speed_of_light: f64 = 299792448.0
+const boltzmann: f64 = 1.3806487368718915e-23
+const wien: f64 = 0.002897772006690502
+
 pub fn blackbody(lambda_nm: f64, T: f64) -> f64 {
     let bad_t: bool = !(T > 0.0)
     if bad_t || !(lambda_nm > 0.0) {
         return 0.0
     }
-    let l: f64 = lambda_nm * 1e-09
+    let l: f64 = lambda_nm * nm
     let l2: f64 = l * l
     let l5: f64 = (l2 * l2) * l
-    let hc: f64 = 6.62606957e-34 * 299792458.0
-    let ex: f64 = ffi.lml_exp(hc / ((l * 1.3806488e-23) * T))
+    let hc: f64 = planck_h * speed_of_light
+    let ex: f64 = ffi.lml_exp(hc / ((l * boltzmann) * T))
     let den: f64 = l5 * (ex - 1.0)
-    return if !(den > 0.0) { 0.0 } else { ((2.0 * hc) * 299792458.0) / den }
+    return if !(den > 0.0) { 0.0 } else { ((2.0 * hc) * speed_of_light) / den }
 }
 
 pub fn blackbody_normalized(lambda_nm: f64, T: f64) -> f64 {
     if !(T > 0.0) {
         return 0.0
     }
-    let peak: f64 = blackbody((0.0028977721 / T) * 1000000000.0, T)
+    let peak: f64 = blackbody((wien / T) * 1000000000.0, T)
     if !(peak > 0.0) {
         return 0.0
     }
@@ -70,20 +78,20 @@ pub fn blackbody_normalized4(lams: rec.F64x4, T: f64) -> rec.F64x4 {
     if !(T > 0.0) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
-    let peak: f64 = blackbody((0.0028977721 / T) * 1000000000.0, T)
+    let peak: f64 = blackbody((wien / T) * 1000000000.0, T)
     if !(peak > 0.0) {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
     let scale: f64 = 1.0 / peak
-    let l: rec.F64x4 = vec.fmul_f64x4(lams, rec.F64x4 { x: 1e-9, y: 1e-9, z: 1e-9, w: 1e-9 })
+    let l: rec.F64x4 = vec.fmul_f64x4(lams, rec.F64x4 { x: nm, y: nm, z: nm, w: nm })
     let l2: rec.F64x4 = vec.fmul_f64x4(l, l)
     let l5: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(l2, l2), l)
-    let hc: f64 = 6.62606957e-34 * 299792458.0
+    let hc: f64 = planck_h * speed_of_light
     let hc0: rec.F64x4 = rec.F64x4 { x: hc, y: 0.0, z: 0.0, w: 0.0 }
     let vhc: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(hc0, rec.zero_f64x4())
     let t0: rec.F64x4 = rec.F64x4 { x: T, y: 0.0, z: 0.0, w: 0.0 }
     let vt: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(t0, rec.zero_f64x4())
-    let lkb: rec.F64x4 = vec.fmul_f64x4(l, rec.F64x4 { x: 1.3806488e-23, y: 1.3806488e-23, z: 1.3806488e-23, w: 1.3806488e-23 })
+    let lkb: rec.F64x4 = vec.fmul_f64x4(l, rec.F64x4 { x: boltzmann, y: boltzmann, z: boltzmann, w: boltzmann })
     let lkbT: rec.F64x4 = vec.fmul_f64x4(lkb, vt)
     let good_l: rec.Flagx4 = vec.ogt_f64x4_to_flagx4(lams, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let safe_lkbT: rec.F64x4 = vec.select_f64x4(good_l, lkbT, rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })
@@ -92,7 +100,7 @@ pub fn blackbody_normalized4(lams: rec.F64x4, T: f64) -> rec.F64x4 {
     let good_d: rec.Flagx4 = vec.ogt_f64x4_to_flagx4(den, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let good: rec.Flagx4 = vec.and_flagx4(good_l, good_d)
     let safe_den: rec.F64x4 = vec.select_f64x4(good, den, rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })
-    let n0: rec.F64x4 = rec.F64x4 { x: ((2.0 * hc) * 299792458.0), y: 0.0, z: 0.0, w: 0.0 }
+    let n0: rec.F64x4 = rec.F64x4 { x: ((2.0 * hc) * speed_of_light), y: 0.0, z: 0.0, w: 0.0 }
     let vnum2: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(n0, rec.zero_f64x4())
     let val: rec.F64x4 = vec.select_f64x4(good, vec.fdiv_f64x4(vnum2, safe_den), rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let s0: rec.F64x4 = rec.F64x4 { x: scale, y: 0.0, z: 0.0, w: 0.0 }

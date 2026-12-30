@@ -4905,6 +4905,12 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
 
 // Resolve fixed sources at declaration time. A portal with no image instead
 // converts its spectrum to a single RGB texel, as in InfiniteLight::Create.
+// Normalize by the color space's illuminant before applying power or illuminance.
+fn light_illuminant_scale(cs: usize, scale: f64) -> f64 {
+    let phot = spectrum.colorspace_illuminant_photometric(cs)
+    return if phot > 0.0 { scale / phot } else { scale }
+}
+
 fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f64, rgbp: usize, scalep: usize, source: usize, tag: usize) -> bool {
     let sp_nf: usize = mem.stack(4, 4)
     let sp_norm: usize = mem.stack(4, 4)
@@ -5003,7 +5009,7 @@ fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f64, rgbp
     let one: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
     let v: rec.Vec3f = lexer.pl_get_vec3(pl, name, one)
     let space: usize = literal_rgb_space(pl, name, cs)
-    mem.store_f64(scalep, scale * 0.009358310476829782)
+    mem.store_f64(scalep, light_illuminant_scale(space, scale))
     codec.write_vec3f(rgbp, v)
     mem.store_usize(source, space)
     mem.store_i32(tag, 0)
@@ -5039,8 +5045,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
     let zero: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
     let z1: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
     let sc_in: f64 = lexer.pl_get_float(pl, mem.literal("scale"), 1.0)
-    let scale_eff: f64 = sc_in * 0.009358310476829782
-    mem.store_f64(f3, scale_eff)
     let is_pt: i32 = ffi.lml_str_eq(ltype, mem.literal("point"))
     var sc_I: f64 = 0.0
     var key: usize = 0
@@ -5052,7 +5056,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
         codec.write_vec3f(f4, pos_pt)
         let pt_pwr: f64 = lexer.pl_get_float(pl, mem.literal("power"), -1.0)
         let pt_hp: bool = pt_pwr > 0.0
-        let pt_sc_f: f64 = if pt_hp { sc_in * (pt_pwr * 0.07957747154594767) } else { sc_in }
+        let pt_sc_f: f64 = if pt_hp { pt_pwr / 12.566370614359172 } else { 1.0 }
         sc_I = pt_sc_f
         visit_add_I = true
     } else {
@@ -5067,7 +5071,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             let dir_sp: rec.Vec3f = linalg_shims.vec3_normalize(dv_sp)
             let ca_deg: f64 = lexer.pl_get_float(pl, mem.literal("coneangle"), 30.0)
             let cd_deg: f64 = lexer.pl_get_float(pl, mem.literal("conedeltaangle"), 5.0)
-            let cf_deg: f64 = ca_deg - cd_deg
+            let cf_deg = ffi.maxnum_f64(0.0, ca_deg - cd_deg)
             let ca_rad: f64 = ca_deg * 0.017453292519943295
             let cf_rad: f64 = cf_deg * 0.017453292519943295
             let cos_tot: f64 = ffi.lml_cos(ca_rad)
@@ -5081,7 +5085,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             let sp_t0: f64 = 1.0 - cos_fal
             let sp_ke: f64 = 6.283185307179586 * (sp_t0 + (0.5 * (cos_fal - cos_tot)))
             let sp_do: bool = sp_hp && (sp_ke > 0.0)
-            let sp_sc_f: f64 = if sp_do { sc_in * (sp_pwr / sp_ke) } else { sc_in }
+            let sp_sc_f: f64 = if sp_do { sp_pwr / sp_ke } else { 1.0 }
             sc_I = sp_sc_f
             visit_add_I = true
         } else {
@@ -5099,7 +5103,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                 codec.write_vec3f(f4, wi_d)
                 let di_ev: f64 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0)
                 let di_he: bool = di_ev > 0.0
-                let di_sc_f: f64 = if di_he { sc_in * di_ev } else { sc_in }
+                let di_sc_f: f64 = if di_he { di_ev } else { 1.0 }
                 sc_L = di_sc_f
                 visit_add_L = true
             } else {
@@ -5135,6 +5139,9 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     scene.scene_add_image(sc, img_pr)
                     let fov_pr: f64 = lexer.pl_get_float(pl, mem.literal("fov"), 90.0)
                     let thf_pr: f64 = ffi.lml_tan(fov_pr * 0.008726646259971648)
+                    let pr_csid: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_COLOR_SPACE)
+                    let pr_cs: usize = spectrum.colorspace_for_image(pr_csid)
+                    let scale_eff = light_illuminant_scale(pr_cs, sc_in)
                     let pr_w: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_WIDTH)
                     let pr_h: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_HEIGHT)
                     let pr_wf: f64 = pr_w as f64
@@ -5145,8 +5152,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     let pr_wh_ok: bool = pr_hpos && (pr_pwr > 0.0)
                     var pr_sc_fin: f64 = 0.0
                     if pr_wh_ok && (pr_w > 0) {
-                        let pr_csid: i32 = mem.load_i32(img_pr + layout.PBRT_IMAGE_COLOR_SPACE)
-                        let pr_cs: usize = spectrum.colorspace_for_image(pr_csid)
                         let pr_ly0p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 24
                         let pr_ly1p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 32
                         let pr_ly2p: usize = pr_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 40
@@ -5272,18 +5277,18 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                 gny = gny1
                                 gn_sy = gn_sx
                             }
-                            let gn_ke: f64 = 12.566370614359172 * (gn_sy / (gn_wf * gn_hf))
+                            let gn_ke: f64 = 12.566370614359172 * gn_sy / (gn_wf * gn_hf)
                             let gn_ke_ok: bool = gn_ke > 0.0
-                            let gn_sc_id: f64 = if gn_ke_ok { sc_in * (gn_pwr / gn_ke) } else { sc_in }
+                            let gn_sc_id: f64 = if gn_ke_ok { gn_pwr / gn_ke } else { 1.0 }
                             gn_sc_f = gn_sc_id
                         } else {
-                            let gn_sc_c: f64 = sc_in * (gn_pwr * 0.07957747154594767)
+                            let gn_sc_c: f64 = gn_pwr / 12.566370614359172
                             gn_sc_f = gn_sc_c
                         }
                         sc_I = gn_sc_f
                         visit_add_I = true
                     } else {
-                        sc_I = sc_in
+                        sc_I = 1.0
                         visit_add_I = true
                     }
                 } else {
@@ -5315,14 +5320,16 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         scene.scene_add_image(sc, img_p)
                         codec.write_vec3f(f2, one)
                         mem.store_usize(f11, img_p)
+                        let ie_csid: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_COLOR_SPACE)
+                        let ie_cs: usize = spectrum.colorspace_for_image(ie_csid)
+                        let scale_eff = light_illuminant_scale(ie_cs, sc_in)
+                        mem.store_f64(f3, scale_eff)
                         let inf_ev: f64 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0)
                         if inf_ev > 0.0 {
                             let ie_w: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_WIDTH)
                             let ie_h: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_HEIGHT)
                             let ie_wf: f64 = ie_w as f64
                             let ie_hf: f64 = ie_h as f64
-                            let ie_csid: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_COLOR_SPACE)
-                            let ie_cs: usize = spectrum.colorspace_for_image(ie_csid)
                             let ie_ly0p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 24
                             let ie_ly1p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 32
                             let ie_ly2p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 40
@@ -5378,7 +5385,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         var visit_unif_std: bool = false
                         let ui_ev: f64 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0)
                         let ui_he: bool = ui_ev > 0.0
-                        let ui_sc_f: f64 = if ui_he { sc_in * (ui_ev * 0.3183098861837907) } else { sc_in }
+                        let ui_sc_f: f64 = if ui_he { ui_ev / 3.141592653589793 } else { 1.0 }
                         let ptl_f_ui: usize = lexer.pl_get_floats(pl, mem.literal("portal"), arr_cnt)
                         let ptl_c_ui: i32 = mem.load_i32(arr_cnt)
                         let has_ptl_ui: bool = ptl_f_ui != 0
@@ -5397,7 +5404,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                     image.image_set_channel(img_up, 0, 0, 2, L_ptl.z)
                                     scene.scene_add_image(sc, img_up)
                                     codec.write_vec3f(f2, L_ptl)
-                                    mem.store_f64(f3, ui_sc_f * 0.009358310476829782)
+                                    mem.store_f64(f3, light_illuminant_scale(L_ptl_cs, sc_in) * ui_sc_f)
                                     mem.store_usize(f11, img_up)
                                     ptl_f = ptl_f_ui
                                     visit_set_ptl = true
@@ -5455,10 +5462,11 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
         key = mem.literal("I")
         sc_fix = sc_I
     }
-    let ready: bool = parse_emission(sc, pl, key, rgb_cs, sc_fix, f2, f3, input_space, lt + layout.PBRT_LIGHT_SPECTRUM_KIND)
+    let ready: bool = parse_emission(sc, pl, key, rgb_cs, sc_in, f2, f3, input_space, lt + layout.PBRT_LIGHT_SPECTRUM_KIND)
     if !ready {
         return false
     }
+    mem.store_f64(f3, mem.load_f64(f3) * sc_fix)
     let lid: i32 = scene.scene_add_light(sc, lt)
     return lid >= 0
 }

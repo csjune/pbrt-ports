@@ -837,23 +837,19 @@ fn test_fix11_halton_dp_and_filtersamp() {
     ffi.lml_test_record(mem.literal("parity/fix11_halton_dp_filtersamp"), ((qa && (q2 && q3)) && ok_mwl) as i32)
 }
 
-// Reference values from v4 (Float = float), not a second port. Allow
-// small differences in logf and Fresnel in the two 100-sample integrals.
+// Exact CPU v4 values, including the 100-stratum diffusion integrals.
 fn test_v4_beam() {
     let exp: f32 = spectrum.fast_exp(1.0 as f32)
     let bb0: f32 = spectrum.blackbody(550.0 as f32, 2700.0 as f32)
     let bb1: f32 = spectrum.blackbody(550.0 as f32, 6500.0 as f32)
-    let eb: i32 = mem.f32_bits(exp) as i32
-    let b0: i32 = mem.f32_bits(bb0) as i32
-    let b1: i32 = mem.f32_bits(bb1) as i32
-    let x: bool = eb == 1076753541
-    let y: bool = b0 == 1376296082
-    let z: bool = b1 == 1444718355
+    let x: bool = exp == 2.7182817459106445 as f32
+    let y: bool = bb0 == 146682134528.0 as f32
+    let z: bool = bb1 == 43063091134464.0 as f32
     let xyz: bool = (x && y) && z
     let ms: f32 = bssrdf.beam_diffusion_ms(0.75 as f32, 0.25 as f32, 0.0 as f32, 1.5 as f32, 0.5 as f32)
     let ss: f32 = bssrdf.beam_diffusion_ss(0.75 as f32, 0.25 as f32, 0.0 as f32, 1.5 as f32, 0.5 as f32)
-    let m: bool = approx_f(ms, 0.01326383 as f32, 3e-7 as f32)
-    let s: bool = approx_f(ss, 0.0059187217 as f32, 1e-7 as f32)
+    let m: bool = ms == 0.013263914734125137 as f32
+    let s: bool = ss == 0.005918567068874836 as f32
     let both: bool = m && s
     let fm1: f32 = bssrdf.fresnel_moment1(0.8 as f32)
     let fm2: f32 = bssrdf.fresnel_moment2(1.5 as f32)
@@ -864,6 +860,47 @@ fn test_v4_beam() {
     let fm1_hi_ok: bool = fm1_hi == 0.298297 as f32
     let fm_lo: bool = fm1_ok && (fm2_lo == 0.009560404 as f32)
     ffi.lml_test_record(mem.literal("parity/v4_planck_and_diffusion"), (xyz && ((fm_lo && (fm1_hi_ok && fm2_ok)) && both)) as i32)
+}
+
+// #322. The byte image and the preprocessed map must both produce
+// v4's RGBIlluminantSpectrum at SampleUniform(.25).
+fn sky_u8_case(encoding: i32, expected: rec.F32x4) -> bool {
+    let img = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    if ffi.lml_img_init(img, 1, 1, 3, 0, encoding) == 0 {
+        return false
+    }
+    let rgb = mem.load_usize(img + layout.PBRT_IMAGE_PIXELS)
+    mem.store_u8(rgb, 17)
+    mem.store_u8(rgb + 1, 98)
+    mem.store_u8(rgb + 2, 143)
+    codec.write_pbrt_light(light, rec.zero_pbrt_light())
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 5)
+    linalg_shims.xform_identity(light + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
+    mem.store_f32(light + layout.PBRT_LIGHT_SCALE, 1.0)
+    mem.store_usize(light + layout.PBRT_LIGHT_AUX, img)
+    let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+    let wavelengths = rec.F32x4 { x: 477.5, y: 595.0, z: 712.5, w: 830.0 }
+    let raw = lights.image_infinite_le_uv(light, 0, uv, wavelengths)
+    let wb = rec.Bounds3f {
+        lo: rec.Vec3f { x: -1.0, y: -1.0, z: -1.0 },
+        hi: rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 }
+    }
+    light_setup.light_preprocess(light, 0, wb)
+    let full = mem.load_usize(light + layout.PBRT_LIGHT_FULL_DISTRIBUTION)
+    let packed = lights.image_infinite_le_uv(light, full, uv, wavelengths)
+    let a = vec.pack_flagx4(vec.oeq_f32x4_to_flagx4(raw, expected))
+    let b = vec.pack_flagx4(vec.oeq_f32x4_to_flagx4(packed, expected))
+    lights.light_free(light)
+    ffi.lml_img_free(img)
+    return full != 0 && a == 15 && b == 15
+}
+
+fn test_sky_u8() {
+    let linear = rec.F32x4 { x: 0.6231585741043091, y: 0.18555063009262085, z: 0.02510618232190609, w: 0.005225307308137417 }
+    ffi.lml_test_record(mem.literal("parity/v4_sky_linear8"), sky_u8_case(0, linear) as i32)
+    let srgb = rec.F32x4 { x: 0.2696145176887512, y: 0.05012635514140129, z: 0.007487831171602011, w: 0.0018207365646958351 }
+    ffi.lml_test_record(mem.literal("parity/v4_sky_srgb8"), sky_u8_case(1, srgb) as i32)
 }
 
 // Scale the scene and direction independently, preserving the open endpoint
@@ -2123,6 +2160,7 @@ pub fn test_parity_fixes_all() {
     test_exp_rounding()
     test_fp_math()
     test_v4_beam()
+    test_sky_u8()
     test_blp_shadow()
     test_v4_roots()
     test_v4_cdf()

@@ -4038,7 +4038,16 @@ pub const Camera = struct {
     // ---------------- ApproximateDpDxy & ComputeDifferentials ----------------
 
     pub fn approximateDpDxy(self: *const Camera, p: Vec3, n: Vec3, time: Float, spp: i32) DpDxy {
+        const spp_scale: Float = if (spp > 1)
+            types.fmax(0.125, 1.0 / m.cfSqrt(@floatFromInt(spp)))
+        else
+            1.0;
+        return self.approximateDpDxyScaled(p, n, time, spp_scale);
+    }
+
+    fn approximateDpDxyScaled(self: *const Camera, p: Vec3, n: Vec3, time: Float, spp_scale: Float) DpDxy {
         const p_cam = self.render_from_camera.applyInvPoint(p, time);
+        if (p_cam.lenSq() == 0) return .{};
         const down_z = Transform.rotateFromTo(p_cam.norm(), Vec3.init(0.0, 0.0, 1.0));
         const p_dz = down_z.applyPoint(p_cam);
         const n_cam = self.render_from_camera.applyInvNormal(n, time);
@@ -4058,17 +4067,19 @@ pub const Camera = struct {
         const px = x_o.add(x_d.scale(tx));
         const py = y_o.add(y_d.scale(ty));
 
-        const spp_scale: Float = if (spp > 1)
-            types.fmax(0.125, 1.0 / m.cfSqrt(@floatFromInt(spp)))
-        else
-            1.0;
-
         return .{
             .dpdx = self.render_from_camera.applyVec(down_z.applyInvVec(px.sub(p_dz)), time).scale(spp_scale),
             .dpdy = self.render_from_camera.applyVec(down_z.applyInvVec(py.sub(p_dz)), time).scale(spp_scale),
         };
     }
 };
+
+pub fn approximateDifferentials(si: *SurfaceInteraction, cam: *const Camera, spp_scale: Float) void {
+    const dp = cam.approximateDpDxyScaled(si.p, si.n, si.time, spp_scale);
+    si.dpdx = dp.dpdx;
+    si.dpdy = dp.dpdy;
+    computeUvDifferentials(si);
+}
 
 pub fn computeDifferentials(
     si: *SurfaceInteraction,
@@ -4101,7 +4112,10 @@ pub fn computeDifferentials(
         si.dpdx = Vec3.zero();
         si.dpdy = Vec3.zero();
     }
+    computeUvDifferentials(si);
+}
 
+fn computeUvDifferentials(si: *SurfaceInteraction) void {
     const ata00 = Vec3.dot(si.dpdu, si.dpdu);
     const ata01 = Vec3.dot(si.dpdu, si.dpdv);
     const ata11 = Vec3.dot(si.dpdv, si.dpdv);

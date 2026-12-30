@@ -38,7 +38,6 @@ constexpr i32 WF_MAX_BATCH_CAP  = 4096;
 enum : u8 {
     WF_FLAG_SPECULAR     = 1u << 0,
     WF_FLAG_ANY_NON_SPEC = 1u << 1,
-    WF_FLAG_HAS_DIFFS    = 1u << 2,
 };
 
 typedef struct WfRaySamples {
@@ -163,10 +162,6 @@ typedef struct WfRayQueue {
     Float                *eta_scale;
     u8                 *flags;
     PbrtLightSampleCtx *prev_intr_ctx;
-    Vec3f              *rx_o; /* nullptr unless use_ray_diffs */
-    Vec3f              *rx_d;
-    Vec3f              *ry_o;
-    Vec3f              *ry_d;
 } WfRayQueue;
 
 typedef struct WfEscapedRayQueue {
@@ -216,10 +211,6 @@ typedef struct WfMediumSampleQueue {
     Float                *eta_scale;
     PbrtLightSampleCtx *prev_intr_ctx;
     SurfaceInteraction *si;
-    Vec3f              *rx_o;
-    Vec3f              *rx_d;
-    Vec3f              *ry_o;
-    Vec3f              *ry_d;
 } WfMediumSampleQueue;
 
 typedef struct WfMediumScatterQueue {
@@ -250,10 +241,6 @@ typedef struct WfMaterialEvalQueue {
     SampledSpectrum    *r_u;
     SampledWavelengths *swl;
     Float                *eta_scale;
-    Vec3f              *rx_o;
-    Vec3f              *rx_d;
-    Vec3f              *ry_o;
-    Vec3f              *ry_d;
 } WfMaterialEvalQueue;
 
 typedef struct WfSubsurfaceScatterQueue {
@@ -331,7 +318,6 @@ typedef struct WfRenderCtx {
     bool                    has_infinite_lights;
     bool                    has_area_lights;
     bool                    init_vis_surf;
-    bool                    use_ray_diffs;
     bool                    sampler_dim_indexed;
 } WfRenderCtx;
 
@@ -380,12 +366,6 @@ static void wf_bind_state_arrays(PbrtTileWavefrontState *st, const WfRenderCtx *
         WF_CARVE(base_opt, off, rq->eta_scale,     cap, Float);
         WF_CARVE(base_opt, off, rq->flags,         cap, u8);
         WF_CARVE(base_opt, off, rq->prev_intr_ctx, cap, PbrtLightSampleCtx);
-        if (ctx->use_ray_diffs) {
-            WF_CARVE(base_opt, off, rq->rx_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, rq->rx_d, cap, Vec3f);
-            WF_CARVE(base_opt, off, rq->ry_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, rq->ry_d, cap, Vec3f);
-        }
     }
 
     /* 3. EscapedRayQueue */
@@ -438,12 +418,6 @@ static void wf_bind_state_arrays(PbrtTileWavefrontState *st, const WfRenderCtx *
         WF_CARVE(base_opt, off, mq->eta_scale,     cap, Float);
         WF_CARVE(base_opt, off, mq->prev_intr_ctx, cap, PbrtLightSampleCtx);
         WF_CARVE(base_opt, off, mq->si,            cap, SurfaceInteraction);
-        if (ctx->use_ray_diffs) {
-            WF_CARVE(base_opt, off, mq->rx_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, mq->rx_d, cap, Vec3f);
-            WF_CARVE(base_opt, off, mq->ry_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, mq->ry_d, cap, Vec3f);
-        }
 
         WfMediumScatterQueue *sq = &st->med_scatter_q;
         WF_CARVE(base_opt, off, sq->p,         cap, Vec3f);
@@ -472,12 +446,6 @@ static void wf_bind_state_arrays(PbrtTileWavefrontState *st, const WfRenderCtx *
         WF_CARVE(base_opt, off, me->r_u,       cap, SampledSpectrum);
         WF_CARVE(base_opt, off, me->swl,       cap, SampledWavelengths);
         WF_CARVE(base_opt, off, me->eta_scale, cap, Float);
-        if (ctx->use_ray_diffs) {
-            WF_CARVE(base_opt, off, me->rx_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, me->rx_d, cap, Vec3f);
-            WF_CARVE(base_opt, off, me->ry_o, cap, Vec3f);
-            WF_CARVE(base_opt, off, me->ry_d, cap, Vec3f);
-        }
     }
 
     /* 7. SubsurfaceScatterQueue */
@@ -538,118 +506,13 @@ static void wf_state_destroy(PbrtTileWavefrontState *st) {
 }
 
 /* ============================================================================
- * 4. Scene Pre-Analysis (Differential Needs & Fast-Path Flags)
- * ============================================================================ */
-
-static bool wf_float_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 depth) {
-    if (!ts || id < 0 || id >= ts->n_float || depth > 16) return false;
-    const PbrtFloatTex *t = &ts->float_texs[id];
-    switch (t->kind) {
-    case PBRT_TEX_CONSTANT:
-        return false;
-    case PBRT_TEX_SCALE:
-        return wf_float_tex_needs_diffs(ts, t->scale.tex_a, depth + 1) ||
-               wf_float_tex_needs_diffs(ts, t->scale.tex_b, depth + 1);
-    case PBRT_TEX_MIX:
-        return wf_float_tex_needs_diffs(ts, t->mix.tex1, depth + 1) ||
-               wf_float_tex_needs_diffs(ts, t->mix.tex2, depth + 1) ||
-               wf_float_tex_needs_diffs(ts, t->mix.amount, depth + 1);
-    case PBRT_TEX_DIRECTION_MIX:
-        return wf_float_tex_needs_diffs(ts, t->dir_mix.tex1, depth + 1) ||
-               wf_float_tex_needs_diffs(ts, t->dir_mix.tex2, depth + 1);
-    default:
-        return true;
-    }
-}
-
-static bool wf_spec_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 depth) {
-    if (!ts || id < 0 || id >= ts->n_spec || depth > 16) return false;
-    const PbrtSpecTex *t = &ts->spec_texs[id];
-    switch (t->kind) {
-    case PBRT_TEX_CONSTANT:
-        return false;
-    case PBRT_TEX_SCALE:
-        return wf_float_tex_needs_diffs(ts, t->scale.scale_float_id, depth + 1) ||
-               wf_spec_tex_needs_diffs(ts, t->scale.spec_tex_id, depth + 1);
-    case PBRT_TEX_MIX:
-        return wf_spec_tex_needs_diffs(ts, t->mix.tex1, depth + 1) ||
-               wf_spec_tex_needs_diffs(ts, t->mix.tex2, depth + 1) ||
-               wf_float_tex_needs_diffs(ts, t->mix.amount, depth + 1);
-    case PBRT_TEX_DIRECTION_MIX:
-        return wf_spec_tex_needs_diffs(ts, t->dir_mix.tex1, depth + 1) ||
-               wf_spec_tex_needs_diffs(ts, t->dir_mix.tex2, depth + 1);
-    default:
-        return true;
-    }
-}
-
-static bool wf_material_needs_diffs(const PbrtTextureStore *ts, const PbrtMaterial *m) {
-    if (!m || m->kind == PBRT_MAT_NONE || m->kind == PBRT_MAT_MIX) return false;
-    if (m->normal_map_id >= 0 || m->bump_tex_id >= 0 || m->displacement_tex_id >= 0)
-        return true;
-    switch (m->kind) {
-    case PBRT_MAT_DIFFUSE:
-        return wf_spec_tex_needs_diffs(ts, m->diffuse.reflectance_tex, 0);
-    case PBRT_MAT_DIFFUSE_TRANSMISSION:
-        return wf_spec_tex_needs_diffs(ts, m->diffuse_trans.reflectance_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->diffuse_trans.transmittance_tex, 0);
-    case PBRT_MAT_CONDUCTOR:
-        return wf_spec_tex_needs_diffs(ts, m->conductor.eta_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->conductor.k_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->conductor.reflectance_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->conductor.uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->conductor.vroughness_tex, 0);
-    case PBRT_MAT_DIELECTRIC:
-        return wf_float_tex_needs_diffs(ts, m->dielectric.uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->dielectric.vroughness_tex, 0);
-    case PBRT_MAT_COATED_DIFFUSE:
-        return wf_spec_tex_needs_diffs(ts, m->coated_diffuse.reflectance_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_diffuse.uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_diffuse.vroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_diffuse.thickness_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->coated_diffuse.albedo_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_diffuse.g_tex, 0);
-    case PBRT_MAT_COATED_CONDUCTOR:
-        return wf_float_tex_needs_diffs(ts, m->coated_conductor.interface_uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_conductor.interface_vroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_conductor.conductor_uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_conductor.conductor_vroughness_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->coated_conductor.conductor_eta_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->coated_conductor.conductor_k_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->coated_conductor.reflectance_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_conductor.thickness_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->coated_conductor.albedo_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->coated_conductor.g_tex, 0);
-    case PBRT_MAT_HAIR:
-        return wf_spec_tex_needs_diffs(ts, m->hair.sigma_a_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->hair.color_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.eumelanin_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.pheomelanin_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.eta_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.beta_m_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.beta_n_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->hair.alpha_tex, 0);
-    case PBRT_MAT_SUBSURFACE:
-        return wf_float_tex_needs_diffs(ts, m->subsurface.uroughness_tex, 0) ||
-               wf_float_tex_needs_diffs(ts, m->subsurface.vroughness_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->subsurface.reflectance_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->subsurface.mfp_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->subsurface.sigma_a_tex, 0) ||
-               wf_spec_tex_needs_diffs(ts, m->subsurface.sigma_s_tex, 0);
-    default:
-        return false;
-    }
-}
-
-/* ============================================================================
  * 5. Inline SoA Queue Push Helpers
  * ============================================================================ */
 
 PBRT_INLINE void wf_ray_q_push(WfRayQueue *q, i32 cap, Ray ray, i32 depth, u32 pixel_idx,
                                SampledSpectrum beta, SampledSpectrum r_u, SampledSpectrum r_l,
                                SampledWavelengths swl, Float eta_scale, u8 flags,
-                               PbrtLightSampleCtx prev_ctx,
-                               Vec3f rx_o, Vec3f rx_d, Vec3f ry_o, Vec3f ry_d) {
+                               PbrtLightSampleCtx prev_ctx) {
     if (PBRT_UNLIKELY(q->count >= cap)) return;
     i32 i = q->count++;
     q->ray[i]           = ray;
@@ -662,12 +525,6 @@ PBRT_INLINE void wf_ray_q_push(WfRayQueue *q, i32 cap, Ray ray, i32 depth, u32 p
     q->eta_scale[i]     = eta_scale;
     q->flags[i]         = flags;
     q->prev_intr_ctx[i] = prev_ctx;
-    if (q->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-        q->rx_o[i] = rx_o;
-        q->rx_d[i] = rx_d;
-        q->ry_o[i] = ry_o;
-        q->ry_d[i] = ry_d;
-    }
 }
 
 PBRT_INLINE void wf_escaped_q_push(WfEscapedRayQueue *q, i32 cap, Vec3f ro, Vec3f rd, Float time,
@@ -715,8 +572,7 @@ PBRT_INLINE void wf_area_q_push(WfHitAreaLightQueue *q, i32 cap, i32 area_light_
 PBRT_INLINE void wf_mat_q_push(WfMaterialEvalQueue *q, i32 cap, PbrtMaterialKind kind,
                                const SurfaceInteraction *si, i32 depth, u32 pixel_idx,
                                SampledSpectrum beta, SampledSpectrum r_u,
-                               SampledWavelengths swl, Float eta_scale, u8 flags,
-                               Vec3f rx_o, Vec3f rx_d, Vec3f ry_o, Vec3f ry_d) {
+                               SampledWavelengths swl, Float eta_scale, u8 flags) {
     if (PBRT_UNLIKELY(q->count >= cap)) return;
     i32 i = q->count++;
     u8 k = (u8)kind;
@@ -730,12 +586,6 @@ PBRT_INLINE void wf_mat_q_push(WfMaterialEvalQueue *q, i32 cap, PbrtMaterialKind
     q->swl[i]       = swl;
     q->eta_scale[i] = eta_scale;
     ++q->kind_counts[k];
-    if (q->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-        q->rx_o[i] = rx_o;
-        q->rx_d[i] = rx_d;
-        q->ry_o[i] = ry_o;
-        q->ry_d[i] = ry_d;
-    }
 }
 
 PBRT_INLINE void wf_shadow_q_push(WfShadowRayQueue *q, i32 cap, Ray ray, Float t_max, u32 pixel_idx, i32 depth,
@@ -780,8 +630,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
                                  i32 depth, u32 pixel_idx, SampledSpectrum beta,
                                  SampledSpectrum r_u, SampledSpectrum r_l,
                                  SampledWavelengths swl, Float eta_scale, u8 flags,
-                                 PbrtLightSampleCtx prev_ctx,
-                                 Vec3f rx_o, Vec3f rx_d, Vec3f ry_o, Vec3f ry_d) {
+                                 PbrtLightSampleCtx prev_ctx) {
     const PbrtScene *scene = ctx->scene;
     /* Exact v4 EnqueueWorkAfterIntersection: non-transition surfaces inherit ray.medium_id */
     if (ctx->has_media && si->medium_inside == si->medium_outside) {
@@ -795,8 +644,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
         i32 next_med = (v3_dot_normal(ray.d, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
         Ray cont = pbrt_spawn_ray(si->p, si->p_err, si->n, ray.time, ray.d, next_med);
         wf_ray_q_push(next_rays, st->cap, cont, depth, pixel_idx,
-                      beta, r_u, r_l, swl, eta_scale, flags, prev_ctx,
-                      rx_o, rx_d, ry_o, ry_d);
+                      beta, r_u, r_l, swl, eta_scale, flags, prev_ctx);
         return;
     }
 
@@ -812,8 +660,7 @@ static void wf_route_surface_hit(const WfRenderCtx *ctx, PbrtTileWavefrontState 
         return;
 
     wf_mat_q_push(&st->mat_q, st->cap, mk, si, depth, pixel_idx,
-                  beta, r_u, swl, eta_scale, flags,
-                  rx_o, rx_d, ry_o, ry_d);
+                  beta, r_u, swl, eta_scale, flags);
 }
 
 /* ============================================================================
@@ -828,7 +675,6 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
 
     const SampledSpectrum one = spec_splat(PBRT_F(1.0));
     const PbrtLightSampleCtx empty_ctx = {};
-    const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
     /* GenerateCameraRays applies even the identity motion transform:
      * its ray error bound advances origins away from the lens. */
     const Transform moving_from_camera = xf_identity();
@@ -859,32 +705,15 @@ static i32 wf_stage_gen_camera_rays(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                     memset(&st->pixels.vis_surf[idx], 0, sizeof(PbrtVisibleSurface));
                 }
 
-                if (ctx->use_ray_diffs) {
-                    RayDiff rd = {};
-                    Float w_cam = pbrt_camera_generate_ray_diff(&scene->camera, cs, &swl, &rd);
-                    st->pixels.swl[idx] = swl;
-                    if (w_cam > PBRT_F(0.0) && cf_isfinite(w_cam)) {
-                        st->pixels.cam_weight[idx] = w_cam;
-                        if (rd.has_diffs) ray_diff_scale(&rd, ctx->spp_diff_scale);
-                        u8 flags = rd.has_diffs ? WF_FLAG_HAS_DIFFS : 0u;
-                        wf_ray_q_push(cam_q, st->cap, xf_ray(&moving_from_camera, rd.ray), 0, (u32)idx,
-                                      one, one, one, swl, PBRT_F(1.0), flags, empty_ctx,
-                                      rd.rx_o, rd.rx_d, rd.ry_o, rd.ry_d);
-                    } else {
-                        st->pixels.cam_weight[idx] = PBRT_F(0.0);
-                    }
+                Ray ray = {};
+                Float w_cam = pbrt_camera_generate_ray(&scene->camera, cs, &swl, &ray);
+                st->pixels.swl[idx] = swl;
+                if (w_cam > PBRT_F(0.0) && cf_isfinite(w_cam)) {
+                    st->pixels.cam_weight[idx] = w_cam;
+                    wf_ray_q_push(cam_q, st->cap, xf_ray(&moving_from_camera, ray), 0, (u32)idx,
+                                  one, one, one, swl, PBRT_F(1.0), 0u, empty_ctx);
                 } else {
-                    Ray ray = {};
-                    Float w_cam = pbrt_camera_generate_ray(&scene->camera, cs, &swl, &ray);
-                    st->pixels.swl[idx] = swl;
-                    if (w_cam > PBRT_F(0.0) && cf_isfinite(w_cam)) {
-                        st->pixels.cam_weight[idx] = w_cam;
-                        wf_ray_q_push(cam_q, st->cap, xf_ray(&moving_from_camera, ray), 0, (u32)idx,
-                                      one, one, one, swl, PBRT_F(1.0), 0u, empty_ctx,
-                                      z3, z3, z3, z3);
-                    } else {
-                        st->pixels.cam_weight[idx] = PBRT_F(0.0);
-                    }
+                    st->pixels.cam_weight[idx] = PBRT_F(0.0);
                 }
             }
         }
@@ -903,7 +732,6 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
                                const WfRayQueue *cur_rays, WfRayQueue *next_rays) {
     const PbrtScene *scene = ctx->scene;
     const i32 n = cur_rays->count;
-    const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
 
     /* Fast zero-copy path when scene has no participating media */
     if (!ctx->has_media) {
@@ -936,15 +764,10 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
             if (PBRT_UNLIKELY(mk == PBRT_MAT_NONE)) {
                 i32 next_med = (v3_dot_normal(ray.d, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
                 Ray cont = pbrt_spawn_ray(si->p, si->p_err, si->n, ray.time, ray.d, next_med);
-                Vec3f rx_o = z3, rx_d = z3, ry_o = z3, ry_d = z3;
-                if (cur_rays->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-                    rx_o = cur_rays->rx_o[i]; rx_d = cur_rays->rx_d[i];
-                    ry_o = cur_rays->ry_o[i]; ry_d = cur_rays->ry_d[i];
-                }
                 wf_ray_q_push(next_rays, st->cap, cont, depth, pidx,
                               cur_rays->beta[i], cur_rays->r_u[i], cur_rays->r_l[i],
                               cur_rays->swl[i], cur_rays->eta_scale[i], flags,
-                              cur_rays->prev_intr_ctx[i], rx_o, rx_d, ry_o, ry_d);
+                              cur_rays->prev_intr_ctx[i]);
                 continue;
             }
 
@@ -969,12 +792,6 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
                 mq->r_u[slot]       = cur_rays->r_u[i];
                 mq->swl[slot]       = cur_rays->swl[i];
                 mq->eta_scale[slot] = cur_rays->eta_scale[i];
-                if (mq->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-                    mq->rx_o[slot] = cur_rays->rx_o[i];
-                    mq->rx_d[slot] = cur_rays->rx_d[i];
-                    mq->ry_o[slot] = cur_rays->ry_o[i];
-                    mq->ry_d[slot] = cur_rays->ry_d[i];
-                }
                 ++mq->kind_counts[k];
                 mq->count = slot + 1;
             }
@@ -998,14 +815,6 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
         u8 flags = cur_rays->flags[i];
         PbrtLightSampleCtx prev_ctx = cur_rays->prev_intr_ctx[i];
 
-        Vec3f rx_o = z3, rx_d = z3, ry_o = z3, ry_d = z3;
-        if (cur_rays->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-            rx_o = cur_rays->rx_o[i];
-            rx_d = cur_rays->rx_d[i];
-            ry_o = cur_rays->ry_o[i];
-            ry_d = cur_rays->ry_d[i];
-        }
-
         if (ray.medium_id >= 0) {
             /* #572/#574: preserve depth, prev_intr_ctx, flags, eta_scale, has_hit, si, t_hit */
             WfMediumSampleQueue *mq = &st->med_sample_q;
@@ -1024,12 +833,6 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
                 mq->eta_scale[mi]     = eta_scale;
                 mq->prev_intr_ctx[mi] = prev_ctx;
                 if (hit) mq->si[mi] = si;
-                if (mq->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-                    mq->rx_o[mi] = rx_o;
-                    mq->rx_d[mi] = rx_d;
-                    mq->ry_o[mi] = ry_o;
-                    mq->ry_d[mi] = ry_d;
-                }
             }
             continue;
         }
@@ -1044,8 +847,7 @@ static void wf_stage_intersect(const WfRenderCtx *ctx, PbrtTileWavefrontState *s
         }
 
         wf_route_surface_hit(ctx, st, next_rays, ray, &si, depth, pidx,
-                             beta, r_u, r_l, swl, eta_scale, flags, prev_ctx,
-                             rx_o, rx_d, ry_o, ry_d);
+                             beta, r_u, r_l, swl, eta_scale, flags, prev_ctx);
     }
 }
 
@@ -1140,7 +942,6 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
     WfMediumSampleQueue *mq = &st->med_sample_q;
     WfMediumScatterQueue *scq = &st->med_scatter_q;
     const i32 n = mq->count;
-    const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
 
     for (i32 i = 0; i < n; ++i) {
         Ray ray = mq->ray[i];
@@ -1219,7 +1020,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                     .u_mode    = u_mode,
                     .depth     = depth,
                     .max_depth = ctx->max_depth,
-                    .scatter_p = z3,
+                    .scatter_p = {0},
                     .scatter_g = PBRT_F(0.0),
                     .scattered = false,
                 };
@@ -1277,17 +1078,9 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             continue;
         }
 
-        Vec3f rx_o = z3, rx_d = z3, ry_o = z3, ry_d = z3;
-        if (mq->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-            rx_o = mq->rx_o[i];
-            rx_d = mq->rx_d[i];
-            ry_o = mq->ry_o[i];
-            ry_d = mq->ry_d[i];
-        }
         SurfaceInteraction si = mq->si[i];
         wf_route_surface_hit(ctx, st, next_rays, ray, &si, depth, pidx,
-                             beta, r_u, r_l, swl, eta_scale, flags, prev_ctx,
-                             rx_o, rx_d, ry_o, ry_d);
+                             beta, r_u, r_l, swl, eta_scale, flags, prev_ctx);
     }
     mq->count = 0;
 
@@ -1377,7 +1170,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         Ray scat_ray = ray_make(p, wi, time, med_id);
         wf_ray_q_push(next_rays, st->cap, scat_ray, depth + 1, pidx,
                       next_beta, next_r_u, next_r_l, swl, eta_scale,
-                      WF_FLAG_ANY_NON_SPEC, lctx, z3, z3, z3, z3);
+                      WF_FLAG_ANY_NON_SPEC, lctx);
     }
     scq->count = 0;
 }
@@ -1514,7 +1307,6 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                                     WfRayQueue *next_rays, u32 beg, u32 end) {
     const PbrtScene *scene = ctx->scene;
     WfMaterialEvalQueue *mq = &st->mat_q;
-    const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
 
     for (u32 ord = beg; ord < end; ++ord) {
         i32 i = (i32)mq->order[ord];
@@ -1533,22 +1325,9 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                           ((ctx->init_vis_surf && depth == 0) ||
                            (si->material_id >= 0 &&
                             si->material_id < scene->materials.n_materials &&
-                            ctx->mat_needs_diffs[si->material_id] != 0u));
-        if (need_diffs) {
-            if (mq->rx_o && (flags & WF_FLAG_HAS_DIFFS)) {
-                RayDiff rd = {
-                    .ray       = ray_make(si->p, v3_neg(si->wo), si->time, -1),
-                    .has_diffs = true,
-                    .rx_o      = mq->rx_o[i],
-                    .rx_d      = mq->rx_d[i],
-                    .ry_o      = mq->ry_o[i],
-                    .ry_d      = mq->ry_d[i],
-                };
-                pbrt_si_compute_differentials(si, &rd, &scene->camera, ctx->spp);
-            } else {
-                pbrt_si_compute_differentials(si, nullptr, &scene->camera, ctx->spp);
-            }
-        }
+                            (!ctx->mat_needs_diffs || ctx->mat_needs_diffs[si->material_id] != 0u)));
+        if (need_diffs)
+            pbrt_si_approximate_differentials(si, &scene->camera, ctx->spp_diff_scale);
 
         /* 2. Evaluate concrete BSDF (defers TabulatedBSSRDF eval until transmission occurs) */
         PbrtBSDF bsdf;
@@ -1670,7 +1449,7 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
                     PbrtLightSampleCtx next_ctx = pbrt_light_ctx_from_si(si);
                     wf_ray_q_push(next_rays, st->cap, next_ray, depth + 1, pidx,
                                   next_beta, next_r_u, next_r_l, swl, next_eta,
-                                  next_flags, next_ctx, z3, z3, z3, z3);
+                                  next_flags, next_ctx);
                 }
             }
         }
@@ -1963,7 +1742,6 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
     const i32 n = ssq->count;
     if (n == 0) return;
 
-    const Vec3f z3 = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
     st->total_rays += n;
 
     for (i32 i = 0; i < n; ++i) {
@@ -2076,7 +1854,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                                           bs.wi, next_med);
                 wf_ray_q_push(next_rays, st->cap, cont, depth + 1, pidx,
                               next_beta, next_r_u, next_r_l, swl, eta_scale,
-                              WF_FLAG_ANY_NON_SPEC, exit_ctx, z3, z3, z3, z3);
+                              WF_FLAG_ANY_NON_SPEC, exit_ctx);
             }
         }
     }
@@ -2259,7 +2037,6 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
     bool has_media = (scene->media.count > 0);
     bool has_interface = false;
     bool has_subsurface = false;
-    bool any_mat_needs_diffs = false;
 
     i32 n_mats = scene->materials.n_materials;
     u8 *mat_needs_diffs = (n_mats > 0) ? (u8 *)sys_alloc_zero((usize)n_mats) : nullptr;
@@ -2269,11 +2046,8 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
             has_interface = true;
         if (m->has_subsurface || m->kind == PBRT_MAT_SUBSURFACE)
             has_subsurface = true;
-        if (!scene->force_diffuse && mat_needs_diffs &&
-            wf_material_needs_diffs(&scene->textures, m)) {
-            mat_needs_diffs[i] = 1u;
-            any_mat_needs_diffs = true;
-        }
+        if (mat_needs_diffs)
+            mat_needs_diffs[i] = pbrt_path_material_diff_flags(&scene->materials, &scene->textures, i) & 1u;
     }
 
     bool has_area_lights = false;
@@ -2291,7 +2065,6 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
     bool disable_tex_filter   = scene->disable_texture_filtering ||
                                 (opts && opts->disable_texture_filtering);
     bool init_vis_surf        = (scene->film.kind == PBRT_FILM_GBUFFER);
-    bool use_ray_diffs        = !disable_tex_filter && (any_mat_needs_diffs || init_vis_surf);
 
     /*
      * Choose L2-cache-hot tile dimensions & sample batch size (v4o-class 8x8 x 4 = 256 paths):
@@ -2349,7 +2122,6 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
         .has_infinite_lights  = (scene->n_infinite_lights > 0),
         .has_area_lights      = has_area_lights,
         .init_vis_surf        = init_vis_surf,
-        .use_ray_diffs        = use_ray_diffs,
         .sampler_dim_indexed  = sampler_dim_indexed,
     };
 

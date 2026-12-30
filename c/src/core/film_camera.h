@@ -423,6 +423,8 @@ bool            pbrt_camera_sample_wi(const PbrtCamera *cam, Vec3f p_ref, Vec3f 
 
 void            pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
                                                Float time, i32 spp, Vec3f *dpdx, Vec3f *dpdy);
+void            pbrt_si_approximate_differentials(SurfaceInteraction *si, const PbrtCamera *cam,
+                                                  Float spp_scale);
 void            pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
                                               const PbrtCamera *cam, i32 spp);
 

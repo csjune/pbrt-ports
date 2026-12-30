@@ -178,9 +178,9 @@ Transform pbrt_transform_rotate_from_to(Vec3f from, Vec3f to) {
     from = v3_norm(from);
     to = v3_norm(to);
     Vec3f refl;
-    if (cf_fabs(from.x) < PBRT_F(0.72) && cf_fabs(to.x) < PBRT_F(0.72))
+    if (cf_fabs(from.x) < 0.72f && cf_fabs(to.x) < 0.72f)
         refl = vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0));
-    else if (cf_fabs(from.y) < PBRT_F(0.72) && cf_fabs(to.y) < PBRT_F(0.72))
+    else if (cf_fabs(from.y) < 0.72f && cf_fabs(to.y) < 0.72f)
         refl = vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0));
     else
         refl = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
@@ -3384,10 +3384,14 @@ bool pbrt_camera_sample_wi(const PbrtCamera *cam, Vec3f p_ref, Vec3f n_ref,
 
 /* ---------------- Approximate_dp_dxy & ComputeDifferentials ---------------- */
 
-void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
-                                    Float time, i32 spp, Vec3f *dpdx, Vec3f *dpdy) {
+static void camera_approximate_dp_dxy_scaled(const PbrtCamera *cam, Vec3f p, Vec3f n,
+                                             Float time, Float spp_scale, Vec3f *dpdx, Vec3f *dpdy) {
     if (!cam || !dpdx || !dpdy) return;
     Vec3f p_cam = pbrt_anim_xf_inv_point(&cam->render_from_camera, p, time);
+    if (v3_len_sq(p_cam) == 0) {
+        *dpdx = *dpdy = vec3(0, 0, 0);
+        return;
+    }
     // pbrt_transform_rotate_from_to normalizes its inputs.
     Transform down_z = pbrt_transform_rotate_from_to(p_cam, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
     Vec3f p_dz = xf_point(&down_z, p_cam);
@@ -3408,13 +3412,26 @@ void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
     Vec3f px = v3_add(x_o, v3_scale(x_d, tx));
     Vec3f py = v3_add(y_o, v3_scale(y_d, ty));
 
-    Float spp_scale = (spp > 1) ? cf_max(PBRT_F(0.125), PBRT_F(1.0) / cf_sqrt((Float)spp)) : PBRT_F(1.0);
     *dpdx = v3_scale(pbrt_anim_xf_vec(&cam->render_from_camera,
                                       xf_inv_vec(&down_z, v3_sub(px, p_dz)), time),
                      spp_scale);
     *dpdy = v3_scale(pbrt_anim_xf_vec(&cam->render_from_camera,
                                       xf_inv_vec(&down_z, v3_sub(py, p_dz)), time),
                      spp_scale);
+}
+
+void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
+                                    Float time, i32 spp, Vec3f *dpdx, Vec3f *dpdy) {
+    Float scale = spp > 1 ? cf_max(PBRT_F(0.125), PBRT_F(1.0) / cf_sqrt((Float)spp)) : PBRT_F(1.0);
+    camera_approximate_dp_dxy_scaled(cam, p, n, time, scale, dpdx, dpdy);
+}
+
+static void compute_uv_differentials(SurfaceInteraction *si);
+
+void pbrt_si_approximate_differentials(SurfaceInteraction *si, const PbrtCamera *cam,
+                                       Float spp_scale) {
+    camera_approximate_dp_dxy_scaled(cam, si->p, si->n, si->time, spp_scale, &si->dpdx, &si->dpdy);
+    compute_uv_differentials(si);
 }
 
 void pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
@@ -3434,7 +3451,10 @@ void pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
     } else {
         si->dpdx = si->dpdy = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
     }
+    compute_uv_differentials(si);
+}
 
+static void compute_uv_differentials(SurfaceInteraction *si) {
     Float ata00 = v3_dot(si->dpdu, si->dpdu);
     Float ata01 = v3_dot(si->dpdu, si->dpdv);
     Float ata11 = v3_dot(si->dpdv, si->dpdv);

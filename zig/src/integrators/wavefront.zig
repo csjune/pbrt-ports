@@ -15,7 +15,7 @@
 //          delta-tracking fast path + generic sampleTMaj, HG phase NEE & scatter)
 //       5. MaterialEvalQueue (counting-sorted/bucketed by MaterialKind for coherent
 //          instruction cache & branch prediction; interface pass-through without incrementing
-//          depth; BSDF.regularize(); NEE; BSDF bounce + RR; specular ray-diff propagation)
+//          depth; BSDF.regularize(); NEE; BSDF bounce + RR)
 //       6. SubsurfaceScatterQueue (exact 100x64 TabulatedBSSRDF probe sampling + hero-wavelength
 //          4-channel r_u MIS + reservoir PDF separation + exit NEE + Sw NormalizedFresnel)
 //       7. ShadowRayQueue (fast opaque accel.intersectP when !has_media && !has_interface,
@@ -49,12 +49,10 @@ const Vec3 = vm.Vec3;
 const Point2i = vm.Point2i;
 const Bounds2i = vm.Bounds2i;
 const Ray = vm.Ray;
-const RayDiff = vm.RayDiff;
 const SurfaceInteraction = vm.SurfaceInteraction;
 const PbrtRNG = vm.PbrtRNG;
 const SampledSpectrum = spec.SampledSpectrum;
 const SampledWavelengths = spec.SampledWavelengths;
-const BxDFFlags = bxdf.BxDFFlags;
 const BxDFReflTransFlags = bxdf.BxDFReflTransFlags;
 const MaterialKind = mat_mod.MaterialKind;
 const TabulatedBSSRDF = bssrdf_mod.TabulatedBSSRDF;
@@ -74,7 +72,6 @@ const wf_max_batch_cap: i32 = 4096;
 
 const wf_flag_specular: u8 = 1 << 0;
 const wf_flag_any_non_spec: u8 = 1 << 1;
-const wf_flag_has_diffs: u8 = 1 << 2;
 
 const WfRaySamples = struct {
     direct_uc: Float = 0.0,
@@ -259,10 +256,6 @@ const WfRayQueue = struct {
     eta_scale: []Float = &.{},
     flags: []u8 = &.{},
     prev_intr_ctx: []LightSampleContext = &.{},
-    rx_o: []Vec3 = &.{}, // empty unless use_ray_diffs
-    rx_d: []Vec3 = &.{},
-    ry_o: []Vec3 = &.{},
-    ry_d: []Vec3 = &.{},
 };
 
 const WfEscapedRayQueue = struct {
@@ -312,10 +305,6 @@ const WfMediumSampleQueue = struct {
     eta_scale: []Float = &.{},
     prev_intr_ctx: []LightSampleContext = &.{},
     si: []SurfaceInteraction = &.{},
-    rx_o: []Vec3 = &.{},
-    rx_d: []Vec3 = &.{},
-    ry_o: []Vec3 = &.{},
-    ry_d: []Vec3 = &.{},
 };
 
 const WfMediumScatterQueue = struct {
@@ -347,10 +336,6 @@ const WfMaterialEvalQueue = struct {
     r_u: []SampledSpectrum = &.{},
     swl: []SampledWavelengths = &.{},
     eta_scale: []Float = &.{},
-    rx_o: []Vec3 = &.{},
-    rx_d: []Vec3 = &.{},
-    ry_o: []Vec3 = &.{},
-    ry_d: []Vec3 = &.{},
 };
 
 const WfSubsurfaceScatterQueue = struct {
@@ -407,7 +392,6 @@ const TileWavefrontState = struct {
 const WfRenderCtx = struct {
     scene: *sc.Scene,
     workers: []TileWavefrontState,
-    mat_diff_flags: []const u8,
     epoch: u64,
     next_worker_id: std.atomic.Value(usize) = .init(0),
     spp: i32,
@@ -430,8 +414,6 @@ const WfRenderCtx = struct {
     has_infinite_lights: bool,
     has_area_lights: bool,
     init_vis_surf: bool,
-    any_mat_needs_diffs: bool,
-    use_ray_diffs: bool,
     sampler_dim_indexed: bool,
 };
 
@@ -488,12 +470,6 @@ fn bindStateArrays(
         rq.eta_scale = slabCarve(Float, base_opt, off, cap);
         rq.flags = slabCarve(u8, base_opt, off, cap);
         rq.prev_intr_ctx = slabCarve(LightSampleContext, base_opt, off, cap);
-        if (ctx.use_ray_diffs) {
-            rq.rx_o = slabCarve(Vec3, base_opt, off, cap);
-            rq.rx_d = slabCarve(Vec3, base_opt, off, cap);
-            rq.ry_o = slabCarve(Vec3, base_opt, off, cap);
-            rq.ry_d = slabCarve(Vec3, base_opt, off, cap);
-        }
     }
 
     // 3. EscapedRayQueue
@@ -546,12 +522,6 @@ fn bindStateArrays(
         mq.eta_scale = slabCarve(Float, base_opt, off, cap);
         mq.prev_intr_ctx = slabCarve(LightSampleContext, base_opt, off, cap);
         mq.si = slabCarve(SurfaceInteraction, base_opt, off, cap);
-        if (ctx.use_ray_diffs) {
-            mq.rx_o = slabCarve(Vec3, base_opt, off, cap);
-            mq.rx_d = slabCarve(Vec3, base_opt, off, cap);
-            mq.ry_o = slabCarve(Vec3, base_opt, off, cap);
-            mq.ry_d = slabCarve(Vec3, base_opt, off, cap);
-        }
 
         const sq = &st.med_scatter_q;
         sq.p = slabCarve(Vec3, base_opt, off, cap);
@@ -583,12 +553,6 @@ fn bindStateArrays(
         me.r_u = slabCarve(SampledSpectrum, base_opt, off, cap);
         me.swl = slabCarve(SampledWavelengths, base_opt, off, cap);
         me.eta_scale = slabCarve(Float, base_opt, off, cap);
-        if (ctx.use_ray_diffs) {
-            me.rx_o = slabCarve(Vec3, base_opt, off, cap);
-            me.rx_d = slabCarve(Vec3, base_opt, off, cap);
-            me.ry_o = slabCarve(Vec3, base_opt, off, cap);
-            me.ry_d = slabCarve(Vec3, base_opt, off, cap);
-        }
     }
 
     // 7. SubsurfaceScatterQueue
@@ -653,152 +617,6 @@ fn stateDeinit(allocator: std.mem.Allocator, st: *TileWavefrontState) void {
 }
 
 // ============================================================================
-// 4. Scene Pre-Analysis (Differential Needs & Fast-Path Flags)
-// ============================================================================
-
-fn floatTexNeedsDiffs(ts: *const tex.TextureStore, id: i32, depth: i32) bool {
-    if (id < 0 or depth > 16) return false;
-    const idx: usize = @intCast(id);
-    if (idx >= ts.float_texs.items.len) return false;
-    return switch (ts.float_texs.items[idx]) {
-        .constant => false,
-        .scale => |s| floatTexNeedsDiffs(ts, s.tex_a, depth + 1) or
-            floatTexNeedsDiffs(ts, s.tex_b, depth + 1),
-        .mix => |mx| floatTexNeedsDiffs(ts, mx.tex1, depth + 1) or
-            floatTexNeedsDiffs(ts, mx.tex2, depth + 1) or
-            floatTexNeedsDiffs(ts, mx.amount, depth + 1),
-        .direction_mix => |dm| floatTexNeedsDiffs(ts, dm.tex1, depth + 1) or
-            floatTexNeedsDiffs(ts, dm.tex2, depth + 1),
-        else => true,
-    };
-}
-
-fn specTexNeedsDiffs(ts: *const tex.TextureStore, id: i32, depth: i32) bool {
-    if (id < 0 or depth > 16) return false;
-    const idx: usize = @intCast(id);
-    if (idx >= ts.spec_texs.items.len) return false;
-    return switch (ts.spec_texs.items[idx]) {
-        .constant => false,
-        .scale => |s| floatTexNeedsDiffs(ts, s.scale_float_id, depth + 1) or
-            specTexNeedsDiffs(ts, s.spec_tex_id, depth + 1),
-        .mix => |mx| specTexNeedsDiffs(ts, mx.tex1, depth + 1) or
-            specTexNeedsDiffs(ts, mx.tex2, depth + 1) or
-            floatTexNeedsDiffs(ts, mx.amount, depth + 1),
-        .direction_mix => |dm| specTexNeedsDiffs(ts, dm.tex1, depth + 1) or
-            specTexNeedsDiffs(ts, dm.tex2, depth + 1),
-        else => true,
-    };
-}
-
-fn materialDiffFlags(ms: *const mat_mod.MaterialStore, ts: *const tex.TextureStore, mat_id: i32, depth: i32) u8 {
-    const m = ms.get(mat_id) orelse return 0;
-    if (depth > 16) return sc.mat_diff_flag_needs_diffs | sc.mat_diff_flag_specular_prop;
-    if (m.data == .none) return 0;
-    if (m.data == .mix) {
-        const mx = m.data.mix;
-        var fl: u8 = if (floatTexNeedsDiffs(ts, mx.amount_tex, 0)) sc.mat_diff_flag_needs_diffs else 0;
-        fl |= materialDiffFlags(ms, ts, mx.mat_id[0], depth + 1);
-        fl |= materialDiffFlags(ms, ts, mx.mat_id[1], depth + 1);
-        return fl;
-    }
-
-    var fl: u8 = 0;
-    if (m.normal_map_id >= 0 or m.bump_tex_id >= 0 or m.displacement_tex_id >= 0) {
-        fl |= sc.mat_diff_flag_needs_diffs;
-    }
-
-    switch (m.data) {
-        .diffuse => |d| {
-            if (specTexNeedsDiffs(ts, d.reflectance_tex, 0)) fl |= sc.mat_diff_flag_needs_diffs;
-        },
-        .diffuse_transmission => |dt| {
-            if (specTexNeedsDiffs(ts, dt.reflectance_tex, 0) or
-                specTexNeedsDiffs(ts, dt.transmittance_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-        },
-        .conductor => |c| {
-            if (specTexNeedsDiffs(ts, c.eta_tex, 0) or
-                specTexNeedsDiffs(ts, c.k_tex, 0) or
-                specTexNeedsDiffs(ts, c.reflectance_tex, 0) or
-                floatTexNeedsDiffs(ts, c.uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, c.vroughness_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-            if (!c.baked_tr_valid or c.baked_tr.isSmooth()) fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .dielectric => |d| {
-            if (floatTexNeedsDiffs(ts, d.uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, d.vroughness_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-            if (!d.baked_tr_valid or d.baked_tr.isSmooth()) fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .thin_dielectric => {
-            fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .coated_diffuse => |cd| {
-            if (specTexNeedsDiffs(ts, cd.reflectance_tex, 0) or
-                floatTexNeedsDiffs(ts, cd.uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, cd.vroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, cd.thickness_tex, 0) or
-                specTexNeedsDiffs(ts, cd.albedo_tex, 0) or
-                floatTexNeedsDiffs(ts, cd.g_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-            if (!cd.baked_tr_valid or cd.baked_tr.isSmooth()) fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .coated_conductor => |cc| {
-            if (floatTexNeedsDiffs(ts, cc.interface_uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, cc.interface_vroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, cc.conductor_uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, cc.conductor_vroughness_tex, 0) or
-                specTexNeedsDiffs(ts, cc.conductor_eta_tex, 0) or
-                specTexNeedsDiffs(ts, cc.conductor_k_tex, 0) or
-                specTexNeedsDiffs(ts, cc.reflectance_tex, 0) or
-                floatTexNeedsDiffs(ts, cc.thickness_tex, 0) or
-                specTexNeedsDiffs(ts, cc.albedo_tex, 0) or
-                floatTexNeedsDiffs(ts, cc.g_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-            if (!cc.baked_if_tr_valid or cc.baked_if_tr.isSmooth()) fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .hair => |h| {
-            if (specTexNeedsDiffs(ts, h.sigma_a_tex, 0) or
-                specTexNeedsDiffs(ts, h.color_tex, 0) or
-                floatTexNeedsDiffs(ts, h.eumelanin_tex, 0) or
-                floatTexNeedsDiffs(ts, h.pheomelanin_tex, 0) or
-                floatTexNeedsDiffs(ts, h.eta_tex, 0) or
-                floatTexNeedsDiffs(ts, h.beta_m_tex, 0) or
-                floatTexNeedsDiffs(ts, h.beta_n_tex, 0) or
-                floatTexNeedsDiffs(ts, h.alpha_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-        },
-        .subsurface => |sub| {
-            if (floatTexNeedsDiffs(ts, sub.uroughness_tex, 0) or
-                floatTexNeedsDiffs(ts, sub.vroughness_tex, 0) or
-                specTexNeedsDiffs(ts, sub.reflectance_tex, 0) or
-                specTexNeedsDiffs(ts, sub.mfp_tex, 0) or
-                specTexNeedsDiffs(ts, sub.sigma_a_tex, 0) or
-                specTexNeedsDiffs(ts, sub.sigma_s_tex, 0))
-            {
-                fl |= sc.mat_diff_flag_needs_diffs;
-            }
-            if (!sub.baked_tr_valid or sub.baked_tr.isSmooth()) fl |= sc.mat_diff_flag_specular_prop;
-        },
-        .measured, .none, .mix => {},
-    }
-    return fl;
-}
-
-// ============================================================================
 // 5. Inline SoA Queue Push Helpers & Shared Surface Routing
 // ============================================================================
 
@@ -815,10 +633,6 @@ inline fn rayQPush(
     eta_scale: Float,
     flags: u8,
     prev_ctx: LightSampleContext,
-    rx_o: Vec3,
-    rx_d: Vec3,
-    ry_o: Vec3,
-    ry_d: Vec3,
 ) void {
     if (q.count >= cap) {
         @branchHint(.unlikely);
@@ -836,12 +650,6 @@ inline fn rayQPush(
     q.eta_scale[idx] = eta_scale;
     q.flags[idx] = flags;
     q.prev_intr_ctx[idx] = prev_ctx;
-    if (q.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-        q.rx_o[idx] = rx_o;
-        q.rx_d[idx] = rx_d;
-        q.ry_o[idx] = ry_o;
-        q.ry_d[idx] = ry_d;
-    }
 }
 
 inline fn escapedQPush(
@@ -929,10 +737,6 @@ inline fn matQPush(
     swl: SampledWavelengths,
     eta_scale: Float,
     flags: u8,
-    rx_o: Vec3,
-    rx_d: Vec3,
-    ry_o: Vec3,
-    ry_d: Vec3,
 ) void {
     if (q.count >= cap) {
         @branchHint(.unlikely);
@@ -954,12 +758,6 @@ inline fn matQPush(
     q.swl[idx] = swl;
     q.eta_scale[idx] = eta_scale;
     q.kind_counts[k] += 1;
-    if (q.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-        q.rx_o[idx] = rx_o;
-        q.rx_d[idx] = rx_d;
-        q.ry_o[idx] = ry_o;
-        q.ry_d[idx] = ry_d;
-    }
 }
 
 inline fn shadowQPush(
@@ -1022,7 +820,6 @@ fn routeSurfaceHit(
     st: *TileWavefrontState,
     next_rays: *WfRayQueue,
     ray: Ray,
-    t_hit: Float,
     si: *SurfaceInteraction,
     depth: i32,
     pixel_idx: u32,
@@ -1033,10 +830,6 @@ fn routeSurfaceHit(
     eta_scale: Float,
     flags: u8,
     prev_ctx: LightSampleContext,
-    rx_o: Vec3,
-    rx_d: Vec3,
-    ry_o: Vec3,
-    ry_d: Vec3,
 ) void {
     const scene = ctx.scene;
     // Exact v4 EnqueueWorkAfterIntersection: non-transition surfaces inherit ray.medium_id.
@@ -1051,12 +844,6 @@ fn routeSurfaceHit(
     if (mk == .none) {
         const next_med: i32 = if (Vec3.dotNormal(ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
         const cont = vm.spawnRay(si.p, si.p_err, si.n, ray.time, ray.d, next_med);
-        var n_rx_o = rx_o;
-        var n_ry_o = ry_o;
-        if ((flags & wf_flag_has_diffs) != 0 and math.cfIsfinite(t_hit)) {
-            n_rx_o = rx_o.add(rx_d.scale(t_hit));
-            n_ry_o = ry_o.add(ry_d.scale(t_hit));
-        }
         rayQPush(
             next_rays,
             st.cap,
@@ -1070,10 +857,6 @@ fn routeSurfaceHit(
             eta_scale,
             flags,
             prev_ctx,
-            n_rx_o,
-            rx_d,
-            n_ry_o,
-            ry_d,
         );
         return;
     }
@@ -1117,10 +900,6 @@ fn routeSurfaceHit(
         swl,
         eta_scale,
         flags,
-        rx_o,
-        rx_d,
-        ry_o,
-        ry_d,
     );
 }
 
@@ -1144,7 +923,6 @@ fn stageGenCameraRays(
 
     const one = spec.specSplat(1.0);
     const empty_ctx = LightSampleContext{};
-    const z3 = Vec3.zero();
     const cam = &scene.camera;
     // GenerateCameraRays applies even the identity motion transform.
     // Its ray error bound advances origins away from the lens.
@@ -1181,62 +959,27 @@ fn stageGenCameraRays(
                     st.pixels.vis_surf[idx] = .{};
                 }
 
-                if (ctx.use_ray_diffs) {
-                    var rd = RayDiff{};
-                    const w_cam = cam.generateRayDifferential(cs, &swl, &rd);
-                    st.pixels.swl[idx] = swl;
-                    if (w_cam > 0.0 and math.cfIsfinite(w_cam)) {
-                        st.pixels.cam_weight[idx] = w_cam;
-                        if (rd.has_diffs) rd.scaleDifferentials(ctx.spp_diff_scale);
-                        const flags: u8 = if (rd.has_diffs) wf_flag_has_diffs else 0;
-                        rayQPush(
-                            cam_q,
-                            st.cap,
-                            moving_from_camera.applyRay(rd.ray),
-                            0,
-                            @intCast(idx),
-                            one,
-                            one,
-                            one,
-                            swl,
-                            1.0,
-                            flags,
-                            empty_ctx,
-                            rd.rx_o,
-                            rd.rx_d,
-                            rd.ry_o,
-                            rd.ry_d,
-                        );
-                    } else {
-                        st.pixels.cam_weight[idx] = 0.0;
-                    }
+                var ray = Ray{};
+                const w_cam = cam.generateRay(cs, &swl, &ray);
+                st.pixels.swl[idx] = swl;
+                if (w_cam > 0.0 and math.cfIsfinite(w_cam)) {
+                    st.pixels.cam_weight[idx] = w_cam;
+                    rayQPush(
+                        cam_q,
+                        st.cap,
+                        moving_from_camera.applyRay(ray),
+                        0,
+                        @intCast(idx),
+                        one,
+                        one,
+                        one,
+                        swl,
+                        1.0,
+                        0,
+                        empty_ctx,
+                    );
                 } else {
-                    var ray = Ray{};
-                    const w_cam = cam.generateRay(cs, &swl, &ray);
-                    st.pixels.swl[idx] = swl;
-                    if (w_cam > 0.0 and math.cfIsfinite(w_cam)) {
-                        st.pixels.cam_weight[idx] = w_cam;
-                        rayQPush(
-                            cam_q,
-                            st.cap,
-                            moving_from_camera.applyRay(ray),
-                            0,
-                            @intCast(idx),
-                            one,
-                            one,
-                            one,
-                            swl,
-                            1.0,
-                            0,
-                            empty_ctx,
-                            z3,
-                            z3,
-                            z3,
-                            z3,
-                        );
-                    } else {
-                        st.pixels.cam_weight[idx] = 0.0;
-                    }
+                    st.pixels.cam_weight[idx] = 0.0;
                 }
             }
         }
@@ -1259,7 +1002,6 @@ fn stageIntersect(
 ) void {
     const scene = ctx.scene;
     const n: usize = @intCast(cur_rays.count);
-    const z3 = Vec3.zero();
     const alpha_ctx: ?*anyopaque = @ptrCast(@constCast(&scene.textures));
 
     // Fast zero-copy path when scene has no participating media.
@@ -1314,22 +1056,6 @@ fn stageIntersect(
                 @branchHint(.unlikely);
                 const next_med: i32 = if (Vec3.dotNormal(ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
                 const cont = vm.spawnRay(si.p, si.p_err, si.n, ray.time, ray.d, next_med);
-                var rx_o = z3;
-                var rx_d = z3;
-                var ry_o = z3;
-                var ry_d = z3;
-                if (cur_rays.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-                    rx_d = cur_rays.rx_d[idx];
-                    ry_d = cur_rays.ry_d[idx];
-                    rx_o = if (math.cfIsfinite(hit_info.t_hit))
-                        cur_rays.rx_o[idx].add(rx_d.scale(hit_info.t_hit))
-                    else
-                        cur_rays.rx_o[idx];
-                    ry_o = if (math.cfIsfinite(hit_info.t_hit))
-                        cur_rays.ry_o[idx].add(ry_d.scale(hit_info.t_hit))
-                    else
-                        cur_rays.ry_o[idx];
-                }
                 rayQPush(
                     next_rays,
                     st.cap,
@@ -1343,10 +1069,6 @@ fn stageIntersect(
                     cur_rays.eta_scale[idx],
                     flags,
                     cur_rays.prev_intr_ctx[idx],
-                    rx_o,
-                    rx_d,
-                    ry_o,
-                    ry_d,
                 );
                 continue;
             }
@@ -1389,12 +1111,6 @@ fn stageIntersect(
                 mq.r_u[slot_u] = cur_rays.r_u[idx];
                 mq.swl[slot_u] = cur_rays.swl[idx];
                 mq.eta_scale[slot_u] = cur_rays.eta_scale[idx];
-                if (mq.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-                    mq.rx_o[slot_u] = cur_rays.rx_o[idx];
-                    mq.rx_d[slot_u] = cur_rays.rx_d[idx];
-                    mq.ry_o[slot_u] = cur_rays.ry_o[idx];
-                    mq.ry_d[slot_u] = cur_rays.ry_d[idx];
-                }
                 mq.kind_counts[k] += 1;
                 mq.count = slot + 1;
             }
@@ -1422,17 +1138,6 @@ fn stageIntersect(
         const flags = cur_rays.flags[idx];
         const prev_ctx = cur_rays.prev_intr_ctx[idx];
 
-        var rx_o = z3;
-        var rx_d = z3;
-        var ry_o = z3;
-        var ry_d = z3;
-        if (cur_rays.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-            rx_o = cur_rays.rx_o[idx];
-            rx_d = cur_rays.rx_d[idx];
-            ry_o = cur_rays.ry_o[idx];
-            ry_d = cur_rays.ry_d[idx];
-        }
-
         if (ray.medium_id >= 0) {
             // #572/#574: preserve depth, prev_intr_ctx, flags, eta_scale, has_hit, si, t_hit
             const mq = &st.med_sample_q;
@@ -1453,12 +1158,6 @@ fn stageIntersect(
                 mq.eta_scale[mi] = eta_scale;
                 mq.prev_intr_ctx[mi] = prev_ctx;
                 if (hit_opt) |h| mq.si[mi] = h.si;
-                if (mq.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-                    mq.rx_o[mi] = rx_o;
-                    mq.rx_d[mi] = rx_d;
-                    mq.ry_o[mi] = ry_o;
-                    mq.ry_d[mi] = ry_d;
-                }
             }
             continue;
         }
@@ -1491,7 +1190,6 @@ fn stageIntersect(
             st,
             next_rays,
             ray,
-            hit_info.t_hit,
             &si,
             depth,
             pidx,
@@ -1502,10 +1200,6 @@ fn stageIntersect(
             eta_scale,
             flags,
             prev_ctx,
-            rx_o,
-            rx_d,
-            ry_o,
-            ry_d,
         );
     }
 }
@@ -1629,7 +1323,6 @@ fn stageSampleMedium(
     const mq = &st.med_sample_q;
     const scq = &st.med_scatter_q;
     const n: usize = @intCast(mq.count);
-    const z3 = Vec3.zero();
 
     for (0..n) |idx| {
         const ray = mq.ray[idx];
@@ -1731,7 +1424,7 @@ fn stageSampleMedium(
                     .u_mode = u_mode,
                     .depth = depth,
                     .max_depth = ctx.max_depth,
-                    .scatter_p = z3,
+                    .scatter_p = Vec3.zero(),
                     .scatter_g = 0.0,
                     .scattered = false,
                 };
@@ -1806,23 +1499,12 @@ fn stageSampleMedium(
             continue;
         }
 
-        var rx_o = z3;
-        var rx_d = z3;
-        var ry_o = z3;
-        var ry_d = z3;
-        if (mq.rx_o.len > 0 and (flags & wf_flag_has_diffs) != 0) {
-            rx_o = mq.rx_o[idx];
-            rx_d = mq.rx_d[idx];
-            ry_o = mq.ry_o[idx];
-            ry_d = mq.ry_d[idx];
-        }
         var si = mq.si[idx];
         routeSurfaceHit(
             ctx,
             st,
             next_rays,
             ray,
-            t_hit,
             &si,
             depth,
             pidx,
@@ -1833,10 +1515,6 @@ fn stageSampleMedium(
             eta_scale,
             flags,
             prev_ctx,
-            rx_o,
-            rx_d,
-            ry_o,
-            ry_d,
         );
     }
     mq.count = 0;
@@ -1958,10 +1636,6 @@ fn stageSampleMedium(
             eta_scale,
             wf_flag_any_non_spec,
             lctx,
-            z3,
-            z3,
-            z3,
-            z3,
         );
     }
     scq.count = 0;
@@ -2098,7 +1772,6 @@ fn evalMaterialBucket(
 ) void {
     const scene = ctx.scene;
     const mq = &st.mat_q;
-    const z3 = Vec3.zero();
     const alpha_ctx: ?*anyopaque = @ptrCast(@constCast(&scene.textures));
 
     var ord = beg;
@@ -2114,37 +1787,11 @@ fn evalMaterialBucket(
         const flags = mq.flags[idx];
         const any_non_spec = (flags & wf_flag_any_non_spec) != 0;
 
-        // 1. Texture, GBuffer, & specular-propagation differentials (only when needed)
-        const mdf: u8 = if (si.material_id >= 0 and @as(usize, @intCast(si.material_id)) < ctx.mat_diff_flags.len)
-            ctx.mat_diff_flags[@intCast(si.material_id)]
-        else
-            0;
-        const has_in_diffs = (mq.rx_o.len > 0) and ((flags & wf_flag_has_diffs) != 0);
+        // Wavefront uses the camera's minimum footprint at every vertex.
         const need_diffs = !ctx.disable_tex_filter and
             ((ctx.init_vis_surf and depth == 0) or
-                ((mdf & sc.mat_diff_flag_needs_diffs) != 0) or
-                (has_in_diffs and ((mdf & sc.mat_diff_flag_specular_prop) != 0) and ctx.any_mat_needs_diffs));
-
-        const in_med: i32 = if (ctx.has_media) blk: {
-            if (si.medium_inside == si.medium_outside) break :blk si.medium_inside;
-            break :blk if (Vec3.dotNormal(si.wo, si.n) > 0.0) si.medium_outside else si.medium_inside;
-        } else -1;
-        const in_rd = RayDiff{
-            .ray = Ray.init(si.p, si.wo.neg(), si.time, in_med),
-            .has_diffs = has_in_diffs,
-            .rx_o = if (has_in_diffs) mq.rx_o[idx] else z3,
-            .rx_d = if (has_in_diffs) mq.rx_d[idx] else z3,
-            .ry_o = if (has_in_diffs) mq.ry_o[idx] else z3,
-            .ry_d = if (has_in_diffs) mq.ry_d[idx] else z3,
-        };
-
-        if (need_diffs) {
-            if (has_in_diffs) {
-                fc.computeDifferentials(si, &in_rd, &scene.camera, ctx.spp);
-            } else {
-                fc.computeDifferentials(si, null, &scene.camera, ctx.spp);
-            }
-        }
+                (scene.materialDiffFlags(si.material_id) & sc.mat_diff_flag_needs_diffs) != 0);
+        if (need_diffs) fc.approximateDifferentials(si, &scene.camera, ctx.spp_diff_scale);
 
         // 2. Evaluate concrete BSDF (defers TabulatedBSSRDF eval until transmission occurs)
         var bsdf = scene.evalBsdf(si, &swl, -1.0, true, .radiance, null) orelse continue;
@@ -2262,39 +1909,15 @@ fn evalMaterialBucket(
                         }
                     }
                 } else {
-                    const is_spec_prop = ctx.use_ray_diffs and has_in_diffs and
-                        (bs.flags.eql(BxDFFlags.specular_reflection) or
-                            bs.flags.eql(BxDFFlags.specular_transmission));
-                    var next_ray: Ray = undefined;
-                    var out_rx_o = z3;
-                    var out_rx_d = z3;
-                    var out_ry_o = z3;
-                    var out_ry_d = z3;
-                    var diff_flag: u8 = 0;
-
-                    if (is_spec_prop) {
-                        const next_rd = common.spawnRayDiff(si, &in_rd, bs.wi, bs.flags, bs.eta);
-                        next_ray = next_rd.ray;
-                        if (!ctx.has_media) next_ray.medium_id = -1;
-                        if (next_rd.has_diffs) {
-                            out_rx_o = next_rd.rx_o;
-                            out_rx_d = next_rd.rx_d;
-                            out_ry_o = next_rd.ry_o;
-                            out_ry_d = next_rd.ry_d;
-                            diff_flag = wf_flag_has_diffs;
-                        }
-                    } else {
-                        const next_med: i32 = if (ctx.has_media)
-                            (if (Vec3.dotNormal(bs.wi, si.n) > 0.0) si.medium_outside else si.medium_inside)
-                        else
-                            -1;
-                        next_ray = vm.spawnRay(si.p, si.p_err, si.n, si.time, bs.wi, next_med);
-                    }
+                    const next_med: i32 = if (ctx.has_media)
+                        (if (Vec3.dotNormal(bs.wi, si.n) > 0.0) si.medium_outside else si.medium_inside)
+                    else
+                        -1;
+                    const next_ray = vm.spawnRay(si.p, si.p_err, si.n, si.time, bs.wi, next_med);
 
                     const is_spec = bs.flags.isSpecular();
                     const next_flags: u8 = (if (is_spec) wf_flag_specular else 0) |
-                        (if (!is_spec or any_non_spec) wf_flag_any_non_spec else 0) |
-                        diff_flag;
+                        (if (!is_spec or any_non_spec) wf_flag_any_non_spec else 0);
                     const next_ctx = LightSampleContext.fromSi(si);
                     rayQPush(
                         next_rays,
@@ -2309,10 +1932,6 @@ fn evalMaterialBucket(
                         next_eta,
                         next_flags,
                         next_ctx,
-                        out_rx_o,
-                        out_rx_d,
-                        out_ry_o,
-                        out_ry_d,
                     );
                 }
             }
@@ -2676,7 +2295,6 @@ fn stageSubsurface(
     const n: usize = @intCast(ssq.count);
     if (n == 0) return;
 
-    const z3 = Vec3.zero();
     const alpha_ctx: ?*anyopaque = @ptrCast(@constCast(&scene.textures));
     st.total_rays += ssq.count;
 
@@ -2843,10 +2461,6 @@ fn stageSubsurface(
                     eta_scale,
                     wf_flag_any_non_spec,
                     exit_ctx,
-                    z3,
-                    z3,
-                    z3,
-                    z3,
                 );
             }
         }
@@ -3113,31 +2727,14 @@ pub fn integrateWavefront(
     }
     defer if (owns_temp_proto) temp_proto.deinit(alloc);
 
-    // Analyze scene features & per-material differential requirements once.
+    // Analyze scene features once. The scene already stores material differential flags.
     const has_media = (scene.media.len() > 0);
     var has_interface = false;
     var has_subsurface = false;
-    var any_mat_needs_diffs = false;
 
-    const n_mats = scene.materials.count();
-    const mat_diff_flags: []u8 = if (n_mats > 0)
-        (alloc.alloc(u8, n_mats) catch return)
-    else
-        &.{};
-    defer if (mat_diff_flags.len > 0) alloc.free(mat_diff_flags);
-    if (mat_diff_flags.len > 0) @memset(mat_diff_flags, 0);
-
-    for (0..n_mats) |idx| {
-        const m = &scene.materials.materials.items[idx];
+    for (scene.materials.materials.items) |*m| {
         if (m.kind() == .none) has_interface = true;
         if (m.has_subsurface or m.kind() == .subsurface) has_subsurface = true;
-        if (!scene.force_diffuse and mat_diff_flags.len > 0) {
-            const fl = materialDiffFlags(&scene.materials, &scene.textures, @intCast(idx), 0);
-            mat_diff_flags[idx] = fl;
-            if ((fl & sc.mat_diff_flag_needs_diffs) != 0) {
-                any_mat_needs_diffs = true;
-            }
-        }
     }
 
     var has_area_lights = false;
@@ -3152,7 +2749,6 @@ pub fn integrateWavefront(
     const disable_wl_jitter = scene.disable_wavelength_jitter or opts.disable_wavelength_jitter;
     const disable_tex_filter = scene.disable_texture_filtering or opts.disable_texture_filtering;
     const init_vis_surf = (scene.film.kind == .gbuffer);
-    const use_ray_diffs = !disable_tex_filter and (any_mat_needs_diffs or init_vis_surf);
 
     // Choose L2-cache-hot tile dimensions & sample batch size (v4o-class 8x8 x 4 = 256 paths):
     //   - 8x8 tiles (64 px) x up to 4 samples/batch = 256 active paths (~320 KB SoA slab):
@@ -3187,7 +2783,6 @@ pub fn integrateWavefront(
     var ctx = WfRenderCtx{
         .scene = scene,
         .workers = workers,
-        .mat_diff_flags = mat_diff_flags,
         .epoch = epoch,
         .spp = spp,
         .render_seed = opts.seed,
@@ -3212,8 +2807,6 @@ pub fn integrateWavefront(
         .has_infinite_lights = (scene.infinite_lights.len > 0),
         .has_area_lights = has_area_lights,
         .init_vis_surf = init_vis_surf,
-        .any_mat_needs_diffs = any_mat_needs_diffs,
-        .use_ray_diffs = use_ray_diffs,
         .sampler_dim_indexed = sampler_dim_indexed,
     };
 
@@ -3306,6 +2899,41 @@ test "wavefront boundary parameters and normalized medium weights" {
     const weight = media.mediumWeight(tiny, spec.specSplat(1), types.float_min);
     const beta = tiny * weight;
     for (0..4) |i| try std.testing.expectEqual(types.float_min, beta[i]);
+}
+
+test "wavefront camera footprint uses the minimum differentials scaled by sample count" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 24 "integer yresolution" 16
+        \\LookAt 0 1.6 -5 0 0.95 0.5 0 1 0
+        \\Camera "perspective" "float fov" 36
+        \\WorldBegin
+    ;
+    var scene = try sc.loadSceneString(t.allocator, src, "footprint.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    // v4 CameraBase::Approximate_dp_dxy at four samples per pixel.
+    var si = SurfaceInteraction{
+        .p = Vec3.init(-210.625, -157, -305),
+        .n = Vec3.init(0.125, -0.5, 1),
+        .dpdu = Vec3.init(1, 0, 0),
+        .dpdv = Vec3.init(0, 1, 0),
+        .time = 0.5,
+    };
+    fc.approximateDifferentials(&si, &scene.camera, 0.5);
+    try t.expectEqual(if (Float == f32) -8.353791236877441 else -8.353792184900572, si.dpdx.x);
+    try t.expectEqual(if (Float == f32) -8.46401596069336 else -8.463990137591065, si.dpdy.y);
+    try t.expectEqual(si.dpdx.x, si.dudx);
+    try t.expectEqual(si.dpdy.y, si.dvdy);
+    const dx = si.dudx;
+    const dy = si.dvdy;
+    fc.approximateDifferentials(&si, &scene.camera, 1);
+    try t.expectEqual(2 * dx, si.dudx);
+    try t.expectEqual(2 * dy, si.dvdy);
+    scene.camera.render_from_camera = @import("../core/transform.zig").AnimatedTransform.static(Transform.identity());
+    si.p = Vec3.zero();
+    fc.approximateDifferentials(&si, &scene.camera, 1);
+    try t.expectEqual(Vec3.zero(), si.dpdx);
+    try t.expectEqual(Vec3.zero(), si.dpdy);
 }
 
 test "wavefront camera sample preserves medium hashes and time before lens" {

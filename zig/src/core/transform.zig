@@ -145,9 +145,9 @@ pub const Transform = struct {
     }
 
     pub fn rotateFromTo(from: Vec3, to: Vec3) Transform {
-        const refl: Vec3 = if (m.cfFabs(from.x) < 0.72 and m.cfFabs(to.x) < 0.72)
+        const refl: Vec3 = if (m.cfFabs(from.x) < @as(f32, 0.72) and m.cfFabs(to.x) < @as(f32, 0.72))
             Vec3.init(1, 0, 0)
-        else if (m.cfFabs(from.y) < 0.72 and m.cfFabs(to.y) < 0.72)
+        else if (m.cfFabs(from.y) < @as(f32, 0.72) and m.cfFabs(to.y) < @as(f32, 0.72))
             Vec3.init(0, 1, 0)
         else
             Vec3.init(0, 0, 1);

@@ -685,6 +685,41 @@ static void test_wavefront_medium_weights(void) {
     for (i32 i = 0; i < 4; ++i) EXPECT_TRUE(beta[i] == PBRT_MIN_NORMAL);
 }
 
+static void test_wavefront_camera_footprint(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 24 \"integer yresolution\" 16\n"
+        "LookAt 0 1.6 -5 0 0.95 0.5 0 1 0\nCamera \"perspective\" \"float fov\" 36\nWorldBegin\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    bool parsed = pbrt_scene_build_string(src, sizeof(src) - 1, "footprint.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(parsed);
+    if (!parsed) return;
+
+    // v4 CameraBase::Approximate_dp_dxy at four samples per pixel.
+    SurfaceInteraction si = {};
+    si.p = vec3(-210.625f, -157, -305);
+    si.n = vec3(.125f, -.5f, 1);
+    si.dpdu = vec3(1, 0, 0);
+    si.dpdv = vec3(0, 1, 0);
+    si.time = 0.5f;
+    pbrt_si_approximate_differentials(&si, &scene.camera, 0.5f);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(si.dpdx.x == -8.353792184900572 && si.dpdy.y == -8.463990137591065);
+#else
+    EXPECT_TRUE(si.dpdx.x == -8.353791236877441f && si.dpdy.y == -8.46401596069336f);
+#endif
+    EXPECT_TRUE(si.dudx == si.dpdx.x && si.dvdy == si.dpdy.y);
+    Float dx = si.dudx, dy = si.dvdy;
+    pbrt_si_approximate_differentials(&si, &scene.camera, 1);
+    EXPECT_TRUE(si.dudx == 2 * dx && si.dvdy == 2 * dy);
+    scene.camera.render_from_camera = pbrt_anim_xf_static(xf_identity());
+    si.p = vec3(0, 0, 0);
+    pbrt_si_approximate_differentials(&si, &scene.camera, 1);
+    EXPECT_TRUE(v3_len_sq(si.dpdx) == 0 && v3_len_sq(si.dpdy) == 0);
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_wavefront_camera_sample(void) {
     PbrtFilter filter = {};
     pbrt_filter_init_gaussian(&filter, vec2(1.5, 1.5), PBRT_F(0.5));
@@ -1047,8 +1082,10 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-D C23 CPU Tiled Wavefront Integrator Test Suite (%d threads) ===\n",
              sys_parallel_nthreads());
 
-    if (!filter || c_streq(filter, "camera_sample"))
+    if (!filter || c_streq(filter, "camera_sample")) {
+        TEST_RUN(wavefront_camera_footprint);
         TEST_RUN(wavefront_camera_sample);
+    }
     if (!filter || c_streq(filter, "seeds"))
         TEST_RUN(wavefront_seeds);
     if (!filter || c_streq(filter, "medium_weights"))

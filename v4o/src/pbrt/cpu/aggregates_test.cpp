@@ -270,6 +270,19 @@ TEST(BVHAggregate, InstanceParentParameter) {
     }
 }
 
+TEST(Curve, NonUnitRayEndpoint) {
+    Transform id;
+    Point3f cp[] = {{-1, 0, 0}, {-.4f, .35f, .3f}, {.4f, -.2f, -.1f}, {1, 0, .2f}};
+    CurveCommon common({cp, 4}, .25f, .08f, CurveType::Cylinder, {}, &id, &id, false);
+    Curve segment(&common, .25f, .5f);
+    Ray ray({-.37f, .14f, -1.5f}, {.17f, -.08f, 1.2f});
+    auto hit = segment.Intersect(ray, Infinity);
+    ASSERT_TRUE(bool(hit));
+    EXPECT_TRUE(segment.IntersectP(ray, hit->tHit));
+    EXPECT_TRUE(bool(segment.Intersect(ray, hit->tHit)));
+    EXPECT_FALSE(segment.IntersectP(ray, NextFloatDown(hit->tHit)));
+}
+
 TEST(Curve, ScaledRayEndpoint) {
     Transform id;
 #ifdef PBRT_FLOAT_AS_DOUBLE

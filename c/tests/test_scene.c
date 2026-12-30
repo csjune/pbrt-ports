@@ -442,7 +442,9 @@ static void test_connection_transmittance(void) {
         "WorldBegin\n"
         "Material \"interface\"\n"
         "MediumInterface \"a\" \"b\"\n"
-        "Shape \"disk\" \"float height\" [1]\n";
+        "Shape \"disk\" \"float height\" [1]\n"
+        "MediumInterface \"\" \"\"\n"
+        "Shape \"disk\" \"float height\" [2]\n";
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
     PbrtParseError err = {};
@@ -462,6 +464,17 @@ static void test_connection_transmittance(void) {
     ref /= spec_splat(spec_avg(ref));
     for (i32 i = 0; i < 4; ++i)
         EXPECT_NEAR_F32(tr[i], ref[i], PBRT_F(2e-6));
+    /* The disk at z=2 is transparent and has no medium transition. */
+    Vec3f from = vec3(0, 0, PBRT_F(1.5)), to = vec3(0, 0, PBRT_F(2.5));
+    tr = pbrt_scene_tr_visibility_sampled(&scene, from, zero, zero, 1, to, zero, zero, 0,
+                                           &swl, tracking_next, &tracking, PBRT_F(0.5));
+    EXPECT_EQ_I64(tracking.calls, 4);
+    EXPECT_NEAR_F32(tr[3] / tr[0], cf_exp(PBRT_F(-1.0) + PBRT_SHADOW_EPS / 2), PBRT_F(2e-6));
+    Ray ray = ray_make(from, vec3(0, 0, 1), 0, 1);
+    bool hit = pbrt_scene_intersect_tr(&scene, ray, 1, &swl, &tracking.rng, PBRT_F(0.5),
+                                       nullptr, nullptr, &tr);
+    EXPECT_TRUE(!hit);
+    EXPECT_NEAR_F32(tr[3] / tr[0], cf_exp(PBRT_F(-1.0)), PBRT_F(2e-6));
     pbrt_scene_destroy(&scene);
 }
 

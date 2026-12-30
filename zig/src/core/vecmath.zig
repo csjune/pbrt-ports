@@ -1355,6 +1355,13 @@ pub const SurfaceInteraction = struct {
     shape_id: u32 = 0,
     prim_id: u32 = 0,
 
+    /// Equal medium IDs mark a surface without a transition. The incoming
+    /// medium can still differ from both IDs.
+    pub inline fn getMedium(si: *const SurfaceInteraction, w: Vec3, ray_medium_id: i32) i32 {
+        if (si.medium_inside == si.medium_outside) return ray_medium_id;
+        return if (Vec3.dotNormal(w, si.n) > 0.0) si.medium_outside else si.medium_inside;
+    }
+
     pub inline fn shadingFrame(si: *const SurfaceInteraction) Frame {
         var ns = si.shading.n;
         var ns_l2 = ns.lenSq();

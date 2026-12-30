@@ -543,10 +543,7 @@ pub const Scene = struct {
                 }
             }
 
-            const next_med = if (Vec3.dotNormal(ray.d, info.si.n) > 0.0)
-                info.si.medium_outside
-            else
-                info.si.medium_inside;
+            const next_med = info.si.getMedium(ray.d, ray.medium_id);
             const next_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, ray.d);
             ray = Ray.init(next_o, ray.d, ray.time, next_med);
         }
@@ -639,10 +636,7 @@ pub const Scene = struct {
             cur_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, p1.sub(info.si.p));
             if (Vec3.dot(target.sub(cur_o), dir) <= 0.0) break;
             target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
-            cur_med = if (Vec3.dotNormal(target.sub(cur_o), info.si.n) > 0.0)
-                info.si.medium_outside
-            else
-                info.si.medium_inside;
+            cur_med = info.si.getMedium(target.sub(cur_o), cur_med);
         }
 
         const avg = spec.specAvg(inv_w);
@@ -6126,6 +6120,8 @@ test "connection transmittance normalizes once across media and clips the endpoi
         \\Material "interface"
         \\MediumInterface "a" "b"
         \\Shape "disk" "float height" [1]
+        \\MediumInterface "" ""
+        \\Shape "disk" "float height" [2]
     ;
     var perr: ParseError = .{};
     var scene = try loadSceneString(std.testing.allocator, src, "connection.pbrt", SceneOverrides.default(), &perr);
@@ -6138,6 +6134,17 @@ test "connection transmittance normalizes once across media and clips the endpoi
     var ref = vm.fastExp4(-sigma) * vm.fastExp4(sigma * spec.specSplat(types.shadow_eps - 1));
     ref /= spec.specSplat(spec.specAvg(ref));
     inline for (0..4) |i| try std.testing.expectApproxEqAbs(ref[i], tr[i], 2e-6);
+
+    // The disk at z=2 is transparent and has no medium transition.
+    const from = Vec3.init(0, 0, 1.5);
+    const to = Vec3.init(0, 0, 2.5);
+    const through = scene.trVisibilityOffset(from, zero, zero, 1, to, zero, zero, 0, &swl, &rng, shapes.alpha_u_hash);
+    try std.testing.expectApproxEqAbs(m.cfExp(-1.0 + types.shadow_eps / 2), through[3] / through[0], 2e-6);
+    const ray = Ray.init(from, Vec3.init(0, 0, 1), 0, 1);
+    const result = scene.intersectTr(ray, 1, shapes.alpha_u_hash, &rng, &swl);
+    try std.testing.expect(result.hit == null);
+    try std.testing.expectEqual(@as(i32, 1), result.ray_medium_id);
+    try std.testing.expectApproxEqAbs(m.cfExp(-1.0), result.tr[3] / result.tr[0], 2e-6);
 }
 
 test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vertex Drop & zero leaks" {

@@ -118,15 +118,8 @@ fn bdptCropSplatScale(film: *const fc.Film) Float {
     return cameraSplatScale(film, @floatFromInt(film.pixel_bounds.area()));
 }
 
-inline fn siGetMedium(si: *const SurfaceInteraction, ray_med: i32, w: Vec3) i32 {
-    if (si.medium_inside != si.medium_outside) {
-        return if (Vec3.dotNormal(w, si.n) > 0.0) si.medium_outside else si.medium_inside;
-    }
-    return ray_med;
-}
-
 fn siSkipIntersection(si: *const SurfaceInteraction, rd: *RayDiff, t_hit: Float) void {
-    const next_med = siGetMedium(si, rd.ray.medium_id, rd.ray.d);
+    const next_med = si.getMedium(rd.ray.d, rd.ray.medium_id);
     const next_o = vm.offsetRayOrigin(si.p, si.p_err, si.n, rd.ray.d);
     rd.ray = Ray.init(next_o, rd.ray.d, rd.ray.time, next_med);
     if (rd.has_diffs) {

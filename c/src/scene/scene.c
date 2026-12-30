@@ -5093,7 +5093,7 @@ bool pbrt_scene_intersect_tr(const PbrtScene *s, Ray ray, Float t_max,
             }
         }
 
-        i32 next_med = (v3_dot_normal(ray.d, si.n) > PBRT_F(0.0)) ? si.medium_outside : si.medium_inside;
+        i32 next_med = si_get_medium(&si, ray.d, ray.medium_id);
         Vec3f next_o = pbrt_offset_ray_origin(si.p, si.p_err, si.n, ray.d);
         ray = ray_make(next_o, ray.d, ray.time, next_med);
     }
@@ -5150,7 +5150,7 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
         cur_o = pbrt_offset_ray_origin(si.p, si.p_err, si.n, v3_sub(p1, si.p));
         if (v3_dot(v3_sub(target, cur_o), dir) <= PBRT_F(0.0)) break;
         target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(cur_o, p1));
-        cur_med = v3_dot_normal(v3_sub(target, cur_o), si.n) > 0 ? si.medium_outside : si.medium_inside;
+        cur_med = si_get_medium(&si, v3_sub(target, cur_o), cur_med);
     }
 
     Float avg = spec_avg(inv_w);

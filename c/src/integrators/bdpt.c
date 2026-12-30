@@ -73,14 +73,8 @@ static Float bdpt_crop_splat_scale(const PbrtFilm *film) {
     return camera_splat_scale(film, (Float)bounds2i_area(film->pixel_bounds));
 }
 
-PBRT_INLINE i32 si_get_medium(const SurfaceInteraction *si, i32 ray_med, Vec3f w) {
-    if (si->medium_inside != si->medium_outside)
-        return (v3_dot_normal(w, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
-    return ray_med;
-}
-
 static void si_skip_intersection(const SurfaceInteraction *si, RayDiff *rd, Float t_hit) {
-    i32 next_med = si_get_medium(si, rd->ray.medium_id, rd->ray.d);
+    i32 next_med = si_get_medium(si, rd->ray.d, rd->ray.medium_id);
     Vec3f next_o = pbrt_offset_ray_origin(si->p, si->p_err, si->n, rd->ray.d);
     rd->ray = ray_make(next_o, rd->ray.d, rd->ray.time, next_med);
     if (rd->has_diffs) {

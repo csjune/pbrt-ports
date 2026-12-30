@@ -1205,6 +1205,14 @@ typedef struct SurfaceInteraction {
     u32   prim_id;
 } SurfaceInteraction;
 
+/* Equal medium IDs mark a surface without a transition. The incoming
+ * medium can still differ from both IDs. */
+PBRT_INLINE i32 si_get_medium(const SurfaceInteraction *si, Vec3f w, i32 ray_medium_id) {
+    if (si->medium_inside != si->medium_outside)
+        return (v3_dot_normal(w, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
+    return ray_medium_id;
+}
+
 /* BSDF::BSDF takes the shading normal as supplied. The shape or normal
  * map has already constructed dpdu; reprojecting it changes the bits of
  * RenderToLocal(wo) used to seed the layered material walk. */

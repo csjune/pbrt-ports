@@ -61,14 +61,6 @@ inline fn specIsValidRadiance(s: SampledSpectrum) bool {
     return specAllFinite(s) and !spec.specHasNan(s);
 }
 
-/// Exact pbrt-v4 SurfaceInteraction::GetMedium(w) with IsMediumTransition() semantics.
-inline fn siGetMedium(si: *const SurfaceInteraction, w: Vec3, ray_medium_id: i32) i32 {
-    if (si.medium_inside != si.medium_outside) {
-        return if (Vec3.dotNormal(w, si.n) > 0.0) si.medium_outside else si.medium_inside;
-    }
-    return ray_medium_id;
-}
-
 inline fn rayDiffFromRay(r: Ray) RayDiff {
     return .{
         .ray = r,
@@ -102,7 +94,7 @@ inline fn computeSiDiffs(
 
 /// Exact pbrt-v4 SurfaceInteraction::SkipIntersection.
 inline fn siSkipIntersection(si: *const SurfaceInteraction, rd: *RayDiff, t_hit: Float) void {
-    const next_med = siGetMedium(si, rd.ray.d, rd.ray.medium_id);
+    const next_med = si.getMedium(rd.ray.d, rd.ray.medium_id);
     rd.ray = vm.spawnRay(si.p, si.p_err, si.n, rd.ray.time, rd.ray.d, next_med);
     if (rd.has_diffs) {
         rd.rx_o = rd.rx_o.add(rd.rx_d.scale(t_hit));
@@ -656,7 +648,7 @@ fn volpathSampleLd(
         pt = vm.offsetRayOrigin(ls.p_light, ls.p_light_err, ls.n_light, pf.sub(ls.p_light));
         d0 = pt.sub(pf);
         time = si.time;
-        cur_med = siGetMedium(si, d0, ray_medium_id);
+        cur_med = si.getMedium(d0, ray_medium_id);
     } else {
         pf = med_p;
         pt = vm.offsetRayOrigin(ls.p_light, ls.p_light_err, ls.n_light, pf.sub(ls.p_light));
@@ -770,7 +762,7 @@ fn volpathSampleLd(
             const npf = vm.offsetRayOrigin(hit.si.p, hit.si.p_err, hit.si.n, ls.p_light.sub(hit.si.p));
             const npt = vm.offsetRayOrigin(ls.p_light, ls.p_light_err, ls.n_light, npf.sub(ls.p_light));
             const nd = npt.sub(npf);
-            const nmed = siGetMedium(&hit.si, nd, light_ray.medium_id);
+            const nmed = hit.si.getMedium(nd, light_ray.medium_id);
             light_ray = Ray.init(npf, nd, hit.si.time, nmed);
         }
     }
@@ -1354,7 +1346,7 @@ fn volpathLi(
                 pi.n,
                 pi.time,
                 bs_sw.wi,
-                siGetMedium(&pi, bs_sw.wi, in_med),
+                pi.getMedium(bs_sw.wi, in_med),
             ));
         }
 
@@ -1729,7 +1721,7 @@ fn simplePathLi(
                 si.n,
                 si.time,
                 bs.wi,
-                siGetMedium(&si, bs.wi, rd.ray.medium_id),
+                si.getMedium(bs.wi, rd.ray.medium_id),
             ));
         } else {
             var pdf: Float = undefined;
@@ -1757,7 +1749,7 @@ fn simplePathLi(
                 si.n,
                 si.time,
                 wi,
-                siGetMedium(&si, wi, rd.ray.medium_id),
+                si.getMedium(wi, rd.ray.medium_id),
             ));
         }
 
@@ -2092,7 +2084,7 @@ fn randomWalkLi(
             si.n,
             si.time,
             wp,
-            siGetMedium(&si, wp, rd.ray.medium_id),
+            si.getMedium(wp, rd.ray.medium_id),
         ));
     }
 

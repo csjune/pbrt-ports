@@ -55,13 +55,6 @@ PBRT_INLINE bool spec_is_valid_radiance(SampledSpectrum s) {
     return spec_all_finite(s) && !spec_has_nan(s);
 }
 
-/* Exact pbrt-v4 SurfaceInteraction::GetMedium(w) with IsMediumTransition() semantics */
-PBRT_INLINE i32 si_get_medium(const SurfaceInteraction *si, Vec3f w, i32 ray_medium_id) {
-    if (si->medium_inside != si->medium_outside)
-        return (v3_dot_normal(w, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
-    return ray_medium_id;
-}
-
 PBRT_INLINE RayDiff ray_diff_from_ray(Ray r) {
     RayDiff rd;
     rd.ray = r;

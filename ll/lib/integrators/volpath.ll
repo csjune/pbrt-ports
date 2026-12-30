@@ -1002,6 +1002,241 @@ ret_fail_sss:
 ; Volumetric Path Radiance Estimator: @pbrt_volpath_li
 ; ============================================================================
 
+; SimpleVolPath samples a single wavelength with analog delta tracking.
+; An event is a pass (0), a new ray (1), or termination with emission (2).
+%struct.SimpleVolEvent = type { i32, %struct.Vec3f, %struct.Vec3f, <4 x float> }
+
+define dso_local %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 %id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t_max, <4 x float> %lams, ptr %samp, i1 %can_scatter, ptr %acc_d, ptr %acc_t, ptr %acc_id) nounwind {
+entry:
+  %rng = alloca %struct.PbrtRNG, align 8
+  %iter = alloca %struct.MajorantIter, align 32
+  %cache = alloca %struct.MedRayCache, align 32
+  %wi_p = alloca %struct.Vec3f, align 8
+  %list_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %list = load ptr, ptr %list_p, align 8
+  %index = zext i32 %id to i64
+  %med = getelementptr %struct.PbrtMedium, ptr %list, i64 %index
+  %previous = load i32, ptr %acc_id, align 4
+  %ready = icmp eq i32 %previous, %id
+  br i1 %ready, label %init, label %reset
+reset:
+  call void @pbrt_medium_nvdb_accs_init(ptr %med, ptr %acc_d, ptr %acc_t)
+  store i32 %id, ptr %acc_id, align 4
+  br label %init
+init:
+  %seed0 = call float @pbrt_sampler_get_1d(ptr %samp)
+  %seed1 = call float @pbrt_sampler_get_1d(ptr %samp)
+  call void @pbrt_seed_medium_rng(ptr %rng, float %seed0, float %seed1)
+  %u0 = call float @pbrt_sampler_get_1d(ptr %samp)
+  %um0 = call float @pbrt_sampler_get_1d(ptr %samp)
+  %ray = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f %rd, float %t_max)
+  %unit = extractvalue { %struct.Vec3f, float } %ray, 0
+  %limit = extractvalue { %struct.Vec3f, float } %ray, 1
+  call void @pbrt_medium_iter_init_cached(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %unit, float %limit, <4 x float> %lams, ptr %iter, ptr %cache, i32 1)
+  br label %advance
+advance:
+  %u_seg = phi float [ %u0, %init ], [ %u_seg, %check ], [ %u_next, %sample ]
+  %mode_seg = phi float [ %um0, %init ], [ %mode_seg, %check ], [ %um, %sample ]
+  %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %valid = extractvalue %struct.MajorantSeg %seg, 3
+  %more = icmp ne i32 %valid, 0
+  br i1 %more, label %check, label %pass
+check:
+  %start = extractvalue %struct.MajorantSeg %seg, 0
+  %end = extractvalue %struct.MajorantSeg %seg, 1
+  %sigma_maj = extractvalue %struct.MajorantSeg %seg, 2
+  %maj = extractelement <4 x float> %sigma_maj, i32 0
+  %positive = fcmp ogt float %maj, 0.0
+  br i1 %positive, label %sample, label %advance
+sample:
+  %t0 = phi float [ %start, %check ], [ %t, %null_event ]
+  %u = phi float [ %u_seg, %check ], [ %u_next, %null_event ]
+  %um = phi float [ %mode_seg, %check ], [ %um_next, %null_event ]
+  %dt = call float @pbrt_sample_exponential(float %u, float %maj)
+  %t = fadd float %t0, %dt
+  ; SampleT_maj advances its RNG before checking the segment endpoint.
+  %u_next = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %inside = fcmp olt float %t, %end
+  br i1 %inside, label %event, label %advance
+event:
+  %mp = call %struct.MediumProps @pbrt_medium_sample_point_ray(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %unit, float %t, <4 x float> %lams, ptr %acc_d, ptr %acc_t, ptr %cache)
+  %sigma_a = extractvalue %struct.MediumProps %mp, 0
+  %sigma_s = extractvalue %struct.MediumProps %mp, 1
+  %sa = extractelement <4 x float> %sigma_a, i32 0
+  %ss = extractelement <4 x float> %sigma_s, i32 0
+  %mode = call i32 @pbrt_medium_event_mode(float %sa, float %ss, float %maj, float %um)
+  switch i32 %mode, label %null_event [
+    i32 0, label %absorb
+    i32 1, label %scatter
+  ]
+null_event:
+  %um_next = call float @pbrt_rng_uniform_f32(ptr %rng)
+  br label %sample
+absorb:
+  %le = extractvalue %struct.MediumProps %mp, 2
+  %absorbed = insertvalue %struct.SimpleVolEvent { i32 2, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, <4 x float> zeroinitializer }, <4 x float> %le, 3
+  ret %struct.SimpleVolEvent %absorbed
+scatter:
+  br i1 %can_scatter, label %phase, label %stop
+phase:
+  ; HG samples its own density. The phase/PDF ratio is one.
+  %ux = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %uy = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %uv0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %uv = insertvalue %struct.Vec2f %uv0, float %uy, 1
+  %wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  %g = extractvalue %struct.MediumProps %mp, 3
+  %pdf = call float @pbrt_hg_sample(%struct.Vec3f %wo, float %g, %struct.Vec2f %uv, ptr %wi_p)
+  %ok = fcmp ogt float %pdf, 0.0
+  br i1 %ok, label %resume, label %stop
+resume:
+  %p = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %ro, %struct.Vec3f %unit, float %t)
+  %wi = load %struct.Vec3f, ptr %wi_p, align 4
+  %ev0 = insertvalue %struct.SimpleVolEvent zeroinitializer, i32 1, 0
+  %ev1 = insertvalue %struct.SimpleVolEvent %ev0, %struct.Vec3f %p, 1
+  %ev = insertvalue %struct.SimpleVolEvent %ev1, %struct.Vec3f %wi, 2
+  ret %struct.SimpleVolEvent %ev
+stop:
+  %terminal = insertvalue %struct.SimpleVolEvent zeroinitializer, i32 2, 0
+  ret %struct.SimpleVolEvent %terminal
+pass:
+  ret %struct.SimpleVolEvent zeroinitializer
+}
+
+define internal <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl, ptr %samp, ptr %acc_d, ptr %acc_t, ptr %acc_id) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  call void @pbrt_swl_terminate_secondary_ptr(ptr %swl)
+  %lams = load <4 x float>, ptr %swl, align 16
+  %ro0 = extractvalue %struct.Ray %ray0, 0
+  %rd0 = extractvalue %struct.Ray %ray0, 1
+  %time = extractvalue %struct.Ray %ray0, 2
+  %med0 = extractvalue %struct.Ray %ray0, 3
+  %md_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
+  %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %nmats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %nmedia_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %max_depth = load i32, ptr %md_p, align 4
+  %lights = load ptr, ptr %lights_p, align 8
+  %n_lights = load i32, ptr %nlights_p, align 4
+  %n_media = load i32, ptr %nmedia_p, align 4
+  br label %bounce
+bounce:
+  %ro = phi %struct.Vec3f [ %ro0, %entry ], [ %pt, %scatter ], [ %next_o, %boundary ]
+  %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %wi, %scatter ], [ %rd, %boundary ]
+  %med = phi i32 [ %med0, %entry ], [ %med, %scatter ], [ %next_med, %boundary ]
+  %depth = phi i32 [ 0, %entry ], [ %next_depth, %scatter ], [ %depth, %boundary ]
+  %L = phi <4 x float> [ zeroinitializer, %entry ], [ %L, %scatter ], [ %surface_L, %boundary ]
+  %len = call float @pbrt_medium_direction_size(%struct.Vec3f %rd)
+  %valid = fcmp ogt float %len, 0.0
+  br i1 %valid, label %trace, label %done
+done:
+  ret <4 x float> %L
+trace:
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %time)
+  %surface = icmp ne i32 %hit, 0
+  %in_medium = icmp ult i32 %med, %n_media
+  br i1 %in_medium, label %track, label %pass
+track:
+  %t_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %t_p, align 4
+  %limit = select i1 %surface, float %t, float f0x7F800000
+  %below_limit = icmp slt i32 %depth, %max_depth
+  %ev = call %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, <4 x float> %lams, ptr %samp, i1 %below_limit, ptr %acc_d, ptr %acc_t, ptr %acc_id)
+  %status = extractvalue %struct.SimpleVolEvent %ev, 0
+  switch i32 %status, label %pass [
+    i32 1, label %scatter
+    i32 2, label %terminal
+  ]
+scatter:
+  %pt = extractvalue %struct.SimpleVolEvent %ev, 1
+  %wi = extractvalue %struct.SimpleVolEvent %ev, 2
+  %next_depth = add i32 %depth, 1
+  br label %bounce
+terminal:
+  %le = extractvalue %struct.SimpleVolEvent %ev, 3
+  %result = fadd <4 x float> %L, %le
+  ret <4 x float> %result
+pass:
+  br i1 %surface, label %on_hit, label %escape
+escape:
+  %ids_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 39
+  %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 40
+  %ids = load ptr, ptr %ids_p, align 8
+  %count = load i32, ptr %count_p, align 4
+  br label %inf_loop
+inf_loop:
+  %i = phi i32 [ 0, %escape ], [ %i1, %inf_next ]
+  %total = phi <4 x float> [ %L, %escape ], [ %new_total, %inf_next ]
+  %more = icmp slt i32 %i, %count
+  br i1 %more, label %inf_body, label %inf_done
+inf_body:
+  %i64 = zext i32 %i to i64
+  %id_p = getelementptr i32, ptr %ids, i64 %i64
+  %id = load i32, ptr %id_p, align 4
+  %valid_id = icmp ult i32 %id, %n_lights
+  br i1 %valid_id, label %inf_eval, label %inf_next
+inf_eval:
+  %id64 = zext i32 %id to i64
+  %light = getelementptr %struct.PbrtLight, ptr %lights, i64 %id64
+  %inf_le = call <4 x float> @pbrt_light_le_ray(ptr %light, %struct.Vec3f %ro, %struct.Vec3f %rd, <4 x float> %lams)
+  %sum = fadd <4 x float> %total, %inf_le
+  br label %inf_next
+inf_next:
+  %new_total = phi <4 x float> [ %total, %inf_body ], [ %sum, %inf_eval ]
+  %i1 = add i32 %i, 1
+  br label %inf_loop
+inf_done:
+  ret <4 x float> %total
+on_hit:
+  %al_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
+  %al = load i32, ptr %al_p, align 4
+  %emitter = icmp ult i32 %al, %n_lights
+  br i1 %emitter, label %area, label %material
+area:
+  %al64 = zext i32 %al to i64
+  %area_light = getelementptr %struct.PbrtLight, ptr %lights, i64 %al64
+  %n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %uv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %n = load %struct.Vec3f, ptr %n_p, align 4
+  %uv = load %struct.Vec2f, ptr %uv_p, align 4
+  %wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  %area_le = call <4 x float> @pbrt_light_area_l(ptr %area_light, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.Vec3f %wo, <4 x float> %lams)
+  %lit = fadd <4 x float> %L, %area_le
+  br label %material
+material:
+  %surface_L = phi <4 x float> [ %L, %on_hit ], [ %lit, %area ]
+  %mat_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %mat = load i32, ptr %mat_p, align 4
+  %mats = load ptr, ptr %mats_p, align 8
+  %n_mats = load i32, ptr %nmats_p, align 4
+  %has_mat = icmp ult i32 %mat, %n_mats
+  br i1 %has_mat, label %resolve, label %boundary
+resolve:
+  %texs = load ptr, ptr %texs_p, align 8
+  %resolved = call i32 @pbrt_resolve_mix_material(ptr %mats, i32 %n_mats, i32 %mat, ptr %texs, ptr %si)
+  %has_bsdf = icmp ult i32 %resolved, %n_mats
+  br i1 %has_bsdf, label %check, label %boundary
+check:
+  %mid = zext i32 %resolved to i64
+  %mat_ptr = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %mid
+  %kind = load i32, ptr %mat_ptr, align 4
+  %interface = icmp eq i32 %kind, 6
+  br i1 %interface, label %boundary, label %finish
+finish:
+  ret <4 x float> %surface_L
+boundary:
+  call void @pbrt_si_inherit_medium(ptr %si, i32 %med)
+  %ray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
+  %next_o = extractvalue %struct.Ray %ray, 0
+  %next_med = extractvalue %struct.Ray %ray, 3
+  br label %bounce
+}
+
 define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible) nounwind {
 entry:
   %diff_time = extractvalue %struct.Ray %ray0, 2
@@ -1067,7 +1302,11 @@ entry:
   %vis_active = icmp ne ptr %visible, null
   %need_dp = or i1 %scene_tex, %vis_active
   %enable_diffs = and i1 %has_diffs_cfg, %need_dp
-  br label %bounce_loop
+  %simple = icmp eq i32 %ik_v, 3
+  br i1 %simple, label %simplevol, label %bounce_loop
+simplevol:
+  %simple_L = call <4 x float> @simplevol_li(ptr %sc, %struct.Ray %ray0, ptr %swl_p, ptr %samp, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  ret <4 x float> %simple_L
 
 bounce_loop:
   %live_diff = phi i1 [ %enable_diffs, %entry ], [ %live_diff, %iface_pass ], [ %keep_diff, %diff_next ], [ false, %med_scatter_next ]

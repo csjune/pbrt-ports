@@ -167,6 +167,12 @@ declare float @pbrt_mlt_erf_inv(float) nounwind memory(none)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
+%struct.SimpleVolEvent = type { i32, %struct.Vec3f, %struct.Vec3f, <4 x float> }
+declare %struct.SimpleVolEvent @pbrt_simplevol_track(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr, i1, ptr, ptr, ptr)
+declare void @pbrt_seed_medium_rng(ptr, float, float)
+declare float @pbrt_rng_uniform_f32(ptr)
+declare float @pbrt_sample_exponential(float, float)
+declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 declare <4 x float> @pbrt_bdpt_transmittance(ptr, ptr, ptr, <4 x float>, ptr, ptr, i32)
 declare i32 @pbrt_bdpt_gen_camera_subpath(ptr, %struct.Ray, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, ptr, float)
@@ -584,6 +590,68 @@ entry:
 ; have length five, one starting beyond an interface.
 @p7_medium_name = private unnamed_addr constant [28 x i8] c"phase7/bdpt_medium_tracking\00", align 1
 @p7_medium_file = private unnamed_addr constant [28 x i8] c"tests/data/bdpt-medium.pbrt\00", align 1
+; Check delta tracking without rendering. Only the first four random draws belong
+; to the path sampler. Phase sampling continues on the medium RNG after its first
+; distance update, even if the underlying medium is homogeneous.
+define internal void @check_simplevol_tracking(ptr %sc, ptr %samp, <4 x float> %lams) nounwind {
+entry:
+  %last = alloca i32, align 4
+  %rng = alloca %struct.PbrtRNG, align 8
+  %wi = alloca %struct.Vec3f, align 8
+  store i32 -1, ptr %last, align 4
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %wo = call %struct.Vec3f @pbrt_vec3_make(float -0.0, float -0.0, float -1.0)
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  %a = call float @pbrt_sampler_get_1d(ptr %samp)
+  %b = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u = call float @pbrt_sampler_get_1d(ptr %samp)
+  %mode = call float @pbrt_sampler_get_1d(ptr %samp)
+  %next = call float @pbrt_sampler_get_1d(ptr %samp)
+  %t = call float @pbrt_sample_exponential(float %u, float 0.25)
+  call void @pbrt_seed_medium_rng(ptr %rng, float %a, float %b)
+  %skip = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %x = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %y = call float @pbrt_rng_uniform_f32(ptr %rng)
+  %uv0 = insertvalue %struct.Vec2f poison, float %x, 0
+  %uv = insertvalue %struct.Vec2f %uv0, float %y, 1
+  %pdf = call float @pbrt_hg_sample(%struct.Vec3f %wo, float 0.25, %struct.Vec2f %uv, ptr %wi)
+  %ref = load %struct.Vec3f, ptr %wi, align 4
+  %ref_x = extractvalue %struct.Vec3f %ref, 0
+  %ref_z = extractvalue %struct.Vec3f %ref, 2
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  %hit = call %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 1, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float f0x7F800000, <4 x float> %lams, ptr %samp, i1 true, ptr null, ptr null, ptr %last)
+  %status = extractvalue %struct.SimpleVolEvent %hit, 0
+  %scattered = icmp eq i32 %status, 1
+  call void @p7_chk(i1 %scattered)
+  %z = extractvalue %struct.SimpleVolEvent %hit, 1, 2
+  %at_t = fcmp oeq float %z, %t
+  call void @p7_chk(i1 %at_t)
+  %wi_x = extractvalue %struct.SimpleVolEvent %hit, 2, 0
+  %wi_z = extractvalue %struct.SimpleVolEvent %hit, 2, 2
+  %x_ok = fcmp oeq float %wi_x, %ref_x
+  %z_ok = fcmp oeq float %wi_z, %ref_z
+  %phase = and i1 %x_ok, %z_ok
+  call void @p7_chk(i1 %phase)
+  %after = call float @pbrt_sampler_get_1d(ptr %samp)
+  %consumed = fcmp oeq float %after, %next
+  call void @p7_chk(i1 %consumed)
+  ; The surface wins a tie with the sampled distance.
+  call void @pbrt_sampler_start_pixel(ptr %samp, i32 0, i32 0, i32 0, i32 0)
+  %tie = call %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 1, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float %t, <4 x float> %lams, ptr %samp, i1 true, ptr null, ptr null, ptr %last)
+  %tie_mode = extractvalue %struct.SimpleVolEvent %tie, 0
+  %passed = icmp eq i32 %tie_mode, 0
+  call void @p7_chk(i1 %passed)
+  %stop = call %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 1, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float f0x7F800000, <4 x float> %lams, ptr %samp, i1 false, ptr null, ptr null, ptr %last)
+  %stop_mode = extractvalue %struct.SimpleVolEvent %stop, 0
+  %limited = icmp eq i32 %stop_mode, 2
+  call void @p7_chk(i1 %limited)
+  %abs = call %struct.SimpleVolEvent @pbrt_simplevol_track(ptr %sc, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float f0x7F800000, <4 x float> %lams, ptr %samp, i1 true, ptr null, ptr null, ptr %last)
+  %abs_mode = extractvalue %struct.SimpleVolEvent %abs, 0
+  %absorbed = icmp eq i32 %abs_mode, 2
+  call void @p7_chk(i1 %absorbed)
+  ret void
+}
+
 define internal void @test_p7_medium() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -614,6 +682,7 @@ setup:
   %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   call void @pbrt_sampler_init(ptr %samp, i32 1, i32 4096, i32 11)
+  call void @check_simplevol_tracking(ptr %sc, ptr %samp, <4 x float> %lams)
   %above = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 7.0)
   %below = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 0.0, float -4.0)
   %inside = getelementptr %struct.BDPTVertex, ptr %path, i64 0, i32 21

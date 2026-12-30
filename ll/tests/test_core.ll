@@ -2121,11 +2121,11 @@ entry:
 ; Three equally bright point lights and CPU v4 light-tree probabilities.
 define internal void @check_directional_pmf() nounwind {
 entry:
-  %lights = alloca [3 x %struct.PbrtLight], align 32
+  %lights = alloca [6 x %struct.PbrtLight], align 32
   %source = alloca %struct.PbrtEmission, align 16
   %ls = alloca %struct.PbrtLightSampler, align 16
   %pmf = alloca float, align 4
-  store [3 x %struct.PbrtLight] zeroinitializer, ptr %lights, align 32
+  store [6 x %struct.PbrtLight] zeroinitializer, ptr %lights, align 32
   store %struct.PbrtEmission zeroinitializer, ptr %source, align 16
   %peak = getelementptr %struct.PbrtEmission, ptr %source, i64 0, i32 3
   store float 1.0, ptr %peak, align 4
@@ -2195,6 +2195,37 @@ sample:
   %excluded = fcmp oeq float %rejected, 0.0
   call void @c_check(i1 %excluded)
   call void @pbrt_light_sampler_free(ptr %ls)
+
+  ; BVH and exhaustive sampling divide the mass of the unbounded group
+  ; among five distant lights. A single reciprocal rounds differently.
+  %point = load %struct.PbrtLight, ptr %lights, align 32
+  br label %distant
+distant:
+  %di = phi i32 [ 1, %sample ], [ %di1, %distant ]
+  %dlight = getelementptr %struct.PbrtLight, ptr %lights, i32 %di
+  store %struct.PbrtLight %point, ptr %dlight, align 4
+  store i32 2, ptr %dlight, align 4
+  %di1 = add i32 %di, 1
+  %dm = icmp slt i32 %di1, 6
+  br i1 %dm, label %distant, label %mixed
+mixed:
+  %kind = phi i32 [ 2, %distant ], [ 3, %mixed ]
+  call void @pbrt_light_sampler_init(ptr %ls, i32 %kind, ptr %lights, i32 6, ptr null)
+  %index = call i32 @pbrt_light_sampler_sample(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, float 0.25, ptr %pmf)
+  %index_ok = icmp eq i32 %index, 2
+  call void @c_check(i1 %index_ok)
+  %group = fdiv float 5.0, 6.0
+  %expected = fdiv float %group, 5.0
+  %sampled = load float, ptr %pmf, align 4
+  %mass_ok = fcmp oeq float %sampled, %expected
+  call void @c_check(i1 %mass_ok)
+  %reverse = call float @pbrt_light_sampler_pmf(ptr %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 %index)
+  %reverse_ok = fcmp oeq float %sampled, %reverse
+  call void @c_check(i1 %reverse_ok)
+  call void @pbrt_light_sampler_free(ptr %ls)
+  %again = icmp eq i32 %kind, 2
+  br i1 %again, label %mixed, label %done
+done:
   ret void
 }
 

@@ -114,6 +114,27 @@ public class LightSamplersTests
     }
 
     [Fact]
+    public void InfiniteGroupPMFMatchesSample()
+    {
+        // Five distant lights and one finite group expose both FP32 rounding
+        // and an accidental single-precision reciprocal in FP64.
+        ConstantSpectrum white = new(1);
+        Light[] lights = new Light[6];
+        lights[0] = new PointLight(new Transform(), default, white, 1);
+        for (int i = 1; i < lights.Length; ++i)
+            lights[i] = new DistantLight(new Transform(), white, 1);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 2)), default, default);
+        LightSampler[] samplers = [new BVHLightSampler(lights), new ExhaustiveLightSampler(lights)];
+        foreach (LightSampler sampler in samplers)
+        {
+            Assert.True(sampler.TrySample(ctx, 0.25f, out SampledLight sample));
+            Assert.Same(lights[2], sample.light);
+            Assert.Equal(((Float)5 / 6) / 5, sample.p);
+            Assert.Equal(sample.p, sampler.PMF(ctx, sample.light));
+        }
+    }
+
+    [Fact]
     public void RejectedRootHasZeroPMF()
     {
         PointLight point = new(new Transform(), default, new ConstantSpectrum(1), 1);

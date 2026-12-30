@@ -129,8 +129,9 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
         buildBVH(bvhLights, 0, bvhLights.size(), 0, 0);
     Float denom = Float(infiniteLights.size() + (nodes.empty() ? 0 : 1));
     pInfinite = (denom > 0) ? (Float(infiniteLights.size()) / denom) : Float(0);
-    // The separate PMF query uses a float reciprocal even in v4 FP64.
-    infiniteLightPMF = denom > 0 ? 1.f / float(denom) : 0.f;
+    // Use the same two divisions for sampling and PMF queries. A single
+    // reciprocal rounds differently for five distant lights and one BVH.
+    infiniteLightPMF = infiniteLights.empty() ? 0 : pInfinite / infiniteLights.size();
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
     !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
     siblings.reserve(nodes.size() / 2);
@@ -305,8 +306,12 @@ PBRT_CPU_GPU pstd::optional<SampledLight> ExhaustiveLightSampler::Sample(const L
 }
 
 PBRT_CPU_GPU Float ExhaustiveLightSampler::PMF(const LightSampleContext &ctx, Light light) const {
+    if (infiniteLights.empty() && lightBounds.empty())
+        return 0;
+    Float pInfinite = Float(infiniteLights.size()) /
+                      Float(infiniteLights.size() + (!lightBounds.empty() ? 1 : 0));
     if (!lightToBoundedIndex.HasKey(light))
-        return 1.f / (infiniteLights.size() + (!lightBounds.empty() ? 1 : 0));
+        return infiniteLights.empty() ? 0 : pInfinite / infiniteLights.size();
 
     Float importanceSum = 0;
     Float lightImportance = 0;
@@ -316,8 +321,6 @@ PBRT_CPU_GPU Float ExhaustiveLightSampler::PMF(const LightSampleContext &ctx, Li
         if (light == boundedLights[i])
             lightImportance = importance;
     }
-    Float pInfinite = Float(infiniteLights.size()) /
-                      Float(infiniteLights.size() + (!lightBounds.empty() ? 1 : 0));
     Float pdf = lightImportance / importanceSum * (1. - pInfinite);
     return pdf;
 }

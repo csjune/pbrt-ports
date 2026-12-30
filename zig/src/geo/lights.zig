@@ -4239,10 +4239,11 @@ pub const BVHLightSampler = struct {
         const has_bvh = self.nodes.len > 0;
         const denom: Float = @floatFromInt(n_inf + @as(usize, if (has_bvh) 1 else 0));
         if (denom <= 0.0) return 0.0;
-        if (state == 2) return uniformLightPmf(@intCast(n_inf + @intFromBool(has_bvh)));
+        const n_inf_f: Float = @floatFromInt(n_inf);
+        const p_inf = n_inf_f / denom;
+        if (state == 2) return p_inf / n_inf_f;
 
         var bit_trail = self.light_bit_trails[uidx];
-        const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
         var pmf_val: Float = 1.0 - p_inf;
         var node_idx: usize = 0;
         const has_normal = lightHasReceiverNormal(ctx.ns);
@@ -4396,12 +4397,13 @@ pub const ExhaustiveLightSampler = struct {
         const ni = self.infinite_lights.len;
         const denom: Float = @floatFromInt(ni + @as(usize, if (self.bounded.len > 0) 1 else 0));
         if (denom <= 0.0) return 0.0;
-        if (self.light_state[@intCast(light_idx)] == 2) return uniformLightPmf(@intCast(ni + @intFromBool(self.bounded.len > 0)));
+        const ni_f: Float = @floatFromInt(ni);
+        const p_inf = ni_f / denom;
+        if (self.light_state[@intCast(light_idx)] == 2) return p_inf / ni_f;
         var idx_mut = light_idx;
         const q = self.exhaustiveProbability(ctx, &idx_mut, null);
         // v4 uses a double literal in the PMF (but not in Sample).
-        const ni_over_denom: Float = @as(Float, @floatFromInt(ni)) / denom;
-        return @floatCast(@as(f64, @floatCast(q)) * (1.0 - @as(f64, @floatCast(ni_over_denom))));
+        return @floatCast(@as(f64, @floatCast(q)) * (1.0 - @as(f64, @floatCast(p_inf))));
     }
 };
 
@@ -5148,6 +5150,26 @@ test "Light tree excludes a zero-power neighbor and a rejected root from the PMF
     const surface = LightSampleContext.surface(p, Vec3.zero(), n, n, 0);
     try std.testing.expect(ls.sample(surface, 0.5) == null);
     try std.testing.expectEqual(0, ls.pmf(surface, 0));
+}
+
+test "infinite group PMF matches both divisions in the sample" {
+    const alloc = std.testing.allocator;
+    var store = LightStore.init();
+    defer store.deinit(alloc);
+    _ = try store.add(alloc, Light.initPoint(Transform.identity(), SpecParam.constant(1), 1, -1));
+    for (0..5) |_| {
+        _ = try store.add(alloc, Light.initDistant(Transform.identity(), SpecParam.constant(1), 1));
+    }
+    const ctx = LightSampleContext.surface(Vec3.init(0, 0, 2), Vec3.zero(), Vec3.zero(), Vec3.zero(), 0);
+    for ([_]LightSamplerKind{ .bvh, .exhaustive }) |kind| {
+        var sampler = try LightSampler.init(alloc, kind, store.slice());
+        defer sampler.deinit(alloc);
+        const selected = sampler.sample(ctx, 0.25).?;
+        try std.testing.expectEqual(2, selected.light_idx);
+        const p_infinite: Float = 5.0 / 6.0;
+        try std.testing.expectEqual(p_infinite / 5, selected.pmf);
+        try std.testing.expectEqual(selected.pmf, sampler.pmf(ctx, selected.light_idx));
+    }
 }
 
 test "uniform light probability is rounded before promotion" {

@@ -2970,7 +2970,8 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     return if exit_walk == 0 { 0.0 } else { pmf_n }
                 }
                 1 => {
-                    return uniform_light_pmf(tot_top)
+                    let infinite_count = n_inf as f64
+                    return (infinite_count / tot_top_f) / infinite_count
                 }
                 _ => {
                     return 0.0
@@ -3061,7 +3062,8 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
                     return if exit_walk == 0 { 0.0 } else { pmf_n }
                 }
                 1 => {
-                    return uniform_light_pmf(tot_top)
+                    let infinite_count = n_inf as f64
+                    return (infinite_count / tot_top_f) / infinite_count
                 }
                 _ => {
                     return 0.0

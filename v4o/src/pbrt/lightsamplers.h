@@ -388,10 +388,7 @@ class BVHLightSampler {
             u /= pInfinite;
             int index =
                 std::min<int>(u * infiniteLights.size(), infiniteLights.size() - 1);
-            // v4 normalizes the infinite-light branch in two steps. A
-            // single reciprocal rounds differently for five distant lights.
-            Float pmf = pInfinite / infiniteLights.size();
-            return SampledLight{infiniteLights[index], pmf};
+            return SampledLight{infiniteLights[index], infiniteLightPMF};
 
         } else {
             // Traverse light BVH to sample light

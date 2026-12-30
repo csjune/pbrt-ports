@@ -330,7 +330,6 @@ public sealed class BVHLightSampler : LightSampler
     private readonly Float pInfinite;
     private readonly Float oneMinusPInfinite;
     private readonly Float infiniteLightPMF;
-    private readonly Float infinitePMFReturn;
 
     // BVHLightSampler Method Definitions
     public BVHLightSampler(ReadOnlySpan<Light> lights)
@@ -378,7 +377,6 @@ public sealed class BVHLightSampler : LightSampler
         pInfinite = totalGroups > 0 ? (Float)nInf / (Float)totalGroups : 0;
         oneMinusPInfinite = 1 - pInfinite;
         infiniteLightPMF = nInf > 0 ? pInfinite / nInf : 0;
-        infinitePMFReturn = totalGroups > 0 ? 1f / totalGroups : 0;
 
         // Precompute decoded sibling constants for all interior nodes (exact upstream importance).
         if (nodes.Length > 1)
@@ -511,7 +509,7 @@ public sealed class BVHLightSampler : LightSampler
     // A bounded light with zero power also has no bit trail. Only unbounded
     // lights receive a share of the infinite-light group.
     private Float MissingTrailProbability(Light light) =>
-        light.Type() is LightType.Infinite or LightType.DeltaDirection ? infinitePMFReturn : 0;
+        light.Type() is LightType.Infinite or LightType.DeltaDirection ? infiniteLightPMF : 0;
 
     public override Float PMF(in LightSampleContext ctx, Light light)
     {
@@ -797,8 +795,12 @@ public sealed class ExhaustiveLightSampler : LightSampler
 
     public override Float PMF(in LightSampleContext ctx, Light light)
     {
+        int groups = infiniteLights.Count + (lightBounds.Count > 0 ? 1 : 0);
+        if (groups == 0)
+            return 0;
+        Float pInfinite = (Float)infiniteLights.Count / groups;
         if (!lightToBoundedIndex.ContainsKey(light))
-            return 1f / (infiniteLights.Count + (lightBounds.Count > 0 ? 1 : 0));
+            return infiniteLights.Count > 0 ? pInfinite / infiniteLights.Count : 0;
 
         Float importanceSum = 0;
         Float lightImportance = 0;
@@ -809,7 +811,6 @@ public sealed class ExhaustiveLightSampler : LightSampler
             if (ReferenceEquals(light, boundedLights[i]))
                 lightImportance = importance;
         }
-        Float pInfinite = (Float)infiniteLights.Count / (Float)(infiniteLights.Count + (lightBounds.Count > 0 ? 1 : 0));
         // (pbrt computes this in double.)
         Float pdf = (Float)(lightImportance / importanceSum * (1.0 - pInfinite));
         return pdf;

@@ -2425,6 +2425,28 @@ static void test_light_tree_single_leaf(void) {
     for (i32 i = 0; i < 2; ++i) pbrt_light_destroy(&lights[i]);
 }
 
+/* Five distant lights and one bounded group expose single-reciprocal
+ * rounding in FP32 and premature conversion to float in FP64. */
+static void test_infinite_group_pmf(void) {
+    PbrtLight lights[6];
+    pbrt_light_init_point(lights, xf_identity(), pbrt_spec_param_const(1), 1, -1);
+    for (i32 i = 1; i < 6; ++i)
+        pbrt_light_init_distant(lights + i, xf_identity(), pbrt_spec_param_const(1), 1);
+    const PbrtLightSamplerKind kinds[] = { PBRT_LSAMPLER_BVH, PBRT_LSAMPLER_EXHAUSTIVE };
+    PbrtLightSampleCtx ctx = { .p = vec3(0, 0, 2) };
+    for (i32 i = 0; i < 2; ++i) {
+        PbrtLightSampler ls;
+        pbrt_light_sampler_init(&ls, kinds[i], lights, 6);
+        i32 selected = -1;
+        Float pdf = 0;
+        EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, PBRT_F(0.25), &selected, &pdf));
+        EXPECT_TRUE(selected == 2 && pdf == (PBRT_F(5.0) / 6) / 5);
+        EXPECT_TRUE(pbrt_light_sampler_pmf(&ls, ctx, selected) == pdf);
+        pbrt_light_sampler_destroy(&ls);
+    }
+    for (i32 i = 0; i < 6; ++i) pbrt_light_destroy(lights + i);
+}
+
 static void test_light_samplers(void) {
     constexpr i32 N_LIGHTS = 22;
     PbrtLight lights[N_LIGHTS];
@@ -3333,6 +3355,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_tree_directional_pdf);
     TEST_RUN(light_tree_single_leaf);
+    TEST_RUN(infinite_group_pmf);
     TEST_RUN(light_samplers);
     TEST_RUN(light_tree_intervals);
     TEST_RUN(deep_light_trails);

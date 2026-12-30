@@ -5635,7 +5635,10 @@ p_bvh_chk:
   ]
 
 pb_inf:
-  %pmf_i = call float @pbrt_uniform_light_pmf(i32 %tot_top)
+  ; Match the two roundings in the unbounded branch of Sample.
+  %infinite_count = sitofp i32 %n_inf to float
+  %infinite_mass = fdiv float %infinite_count, %tot_top_f
+  %pmf_i = fdiv float %infinite_mass, %infinite_count
   ret float %pmf_i
 
 pb_tree:

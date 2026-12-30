@@ -3205,11 +3205,12 @@ Float pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx,
     if (ls->kind == PBRT_LSAMPLER_EXHAUSTIVE) {
         i32 ni = ls->n_infinite_lights;
         Float denom = (Float)(ni + (ls->n_lights > ni ? 1 : 0));
+        Float p_inf = (Float)ni / denom;
         if (ls->light_bvh_state[light_idx] == 2)
-            return pbrt_uniform_light_pmf(ni + (ls->n_lights > ni));
+            return p_inf / (Float)ni;
         Float q = exhaustive_probability(ls, ctx, &light_idx, nullptr);
         /* v4 uses a double literal in the PMF (but not in Sample). */
-        return (Float)(q * (1.0 - (Float)ni / denom));
+        return (Float)(q * (1.0 - p_inf));
     }
     if (ls->kind != PBRT_LSAMPLER_BVH)
         return pbrt_light_sampler_pmf_no_ctx(ls, light_idx);
@@ -3218,11 +3219,11 @@ Float pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx,
     if (state == 0) return PBRT_F(0.0);
     Float denom = (Float)(ls->n_infinite_lights + (ls->n_nodes > 0 ? 1 : 0));
     if (denom <= PBRT_F(0.0)) return PBRT_F(0.0);
+    Float p_inf = (Float)ls->n_infinite_lights / denom;
     if (state == 2)
-        return pbrt_uniform_light_pmf(ls->n_infinite_lights + (ls->n_nodes > 0));
+        return p_inf / (Float)ls->n_infinite_lights;
 
     u64 bit_trail = ls->light_bit_trails[light_idx];
-    Float p_inf = (Float)ls->n_infinite_lights / denom;
     Float pmf = PBRT_F(1.0) - p_inf;
     i32 node_idx = 0;
 

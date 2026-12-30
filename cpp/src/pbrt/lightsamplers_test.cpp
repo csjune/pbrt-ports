@@ -149,6 +149,30 @@ TEST(BVHLightSampling, ZeroPowerIsNotInfinite) {
     EXPECT_EQ(Float(0.5), mixed.PMF(ctx, &sun));
 }
 
+TEST(BVHLightSampling, InfiniteGroupPMFMatchesSample) {
+    // Five distant lights and one finite group expose both FP32 rounding
+    // and an accidental single-precision reciprocal in FP64.
+    ConstantSpectrum white(1);
+    PointLight point(Transform(), MediumInterface(), &white, 1);
+    DistantLight a(Transform(), &white, 1), b(Transform(), &white, 1);
+    DistantLight c(Transform(), &white, 1), d(Transform(), &white, 1);
+    DistantLight e(Transform(), &white, 1);
+    std::vector<Light> lights{&point, &a, &b, &c, &d, &e};
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 2)), Normal3f(), Normal3f());
+    BVHLightSampler bvh(lights, Allocator());
+    ExhaustiveLightSampler exhaustive(lights, Allocator());
+    auto sample = bvh.Sample(ctx, Float(0.25));
+    ASSERT_TRUE(bool(sample));
+    EXPECT_EQ(&b, sample->light.Cast<DistantLight>());
+    EXPECT_EQ((Float(5) / 6) / 5, sample->p);
+    EXPECT_EQ(sample->p, bvh.PMF(ctx, sample->light));
+    auto other = exhaustive.Sample(ctx, Float(0.25));
+    ASSERT_TRUE(bool(other));
+    EXPECT_EQ(&b, other->light.Cast<DistantLight>());
+    EXPECT_EQ(sample->p, other->p);
+    EXPECT_EQ(other->p, exhaustive.PMF(ctx, other->light));
+}
+
 TEST(BVHLightSampling, RejectedRootHasZeroPMF) {
     ConstantSpectrum white(1);
     PointLight point(Transform(), MediumInterface(), &white, 1);

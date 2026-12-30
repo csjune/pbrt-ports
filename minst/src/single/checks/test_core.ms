@@ -1438,8 +1438,8 @@ fn check_receiver_pmf(ls: usize, receiver: rec.Vec3f, n: rec.Vec3f, expected_id:
 
 // CPU v4's three-point light tree, with surface and medium receivers.
 fn check_directional_pmf() {
-    let count = 3 * layout.PBRT_LIGHT_SIZE
-    let array = mem.stack(864, 32) // 3 * PBRT_LIGHT_SIZE
+    let count = 6 * layout.PBRT_LIGHT_SIZE
+    let array = mem.stack(1728, 32) // 6 * PBRT_LIGHT_SIZE
     let source = mem.stack(layout.PBRT_EMISSION_SIZE, 16)
     let ls = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 16)
     let pmf = mem.stack(4, 4)
@@ -1492,6 +1492,27 @@ fn check_directional_pmf() {
     c_check(lights.light_sampler_sample(ls, a, n, 0.5, pmf) == -1)
     c_check(lights.light_sampler_pmf(ls, a, n, 0) == 0.0)
     light_setup.light_sampler_free(ls)
+
+    // Five distant lights and one bounded group expose both FP32 and FP64 rounding.
+    i = 1
+    while i < 6 {
+        let distant = array + i as usize * layout.PBRT_LIGHT_SIZE
+        mem.copy(distant, array, layout.PBRT_LIGHT_SIZE)
+        mem.store_i32(distant + layout.PBRT_LIGHT_KIND, 2)
+        i = i + 1
+    }
+    var kind: i32 = 2
+    while kind <= 3 {
+        light_setup.light_sampler_init(ls, kind, array, 6, 0)
+        let selected = lights.light_sampler_sample(ls, receiver, n, 0.25, pmf)
+        let group: f32 = 5.0 as f32 / 6.0 as f32
+        let sampled = mem.load_f32(pmf)
+        c_check(selected == 2)
+        c_check(sampled == group / 5.0 as f32)
+        c_check(lights.light_sampler_pmf(ls, receiver, n, selected) == sampled)
+        light_setup.light_sampler_free(ls)
+        kind = kind + 1
+    }
 }
 
 fn test_light_tree_probes() {

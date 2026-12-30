@@ -974,7 +974,50 @@ pub fn render_randomwalk(sc: usize, out_override: usize) -> i32 {
     return ok_value
 }
 
-fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usize, projection: usize) {
+// The visible sky is a filtered camera sample. Restart the sampler before
+// tracing the independent light path so its dimensions stay unchanged.
+fn lightpath_environment(sc: usize, px: i32, py: i32, samp: usize) {
+    let film = sc + layout.PBRT_SCENE_FILM
+    let u = film_camera.sampler_get_1d(samp)
+    let swl = film_aux.film_wavelengths(film, if scene.scene_jitter_disabled(sc, 2) { 0.5 as f32 } else { u })
+    let cs = scene.scene_camera_sample(sc, samp, film + layout.PBRT_FILM_PIXEL_FILTER)
+    let pf = rec.Vec2f { x: (px as f32 + cs.offset.x) + 0.5 as f32, y: (py as f32 + cs.offset.y) + 0.5 as f32 }
+    let weight = mem.stack(4, 4)
+    let ray = film_camera.camera_generate_ray_weighted(sc + layout.PBRT_SCENE_CAMERA, pf, cs.lens, cs.time, weight)
+    let w = mem.load_f32(weight)
+    var sky = rec.zero_f32x4()
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    var ro = ray.origin
+    while w > 0.0 as f32 {
+        if bvh.bvh_intersect(sc + layout.PBRT_SCENE_BVH, ro, ray.direction, mem.f32_from_bits(0x7f800000), si) == 0 {
+            let list = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
+            let lights_ptr = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+            let count = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+            var i: i32 = 0
+            while i < mem.load_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS) {
+                let id = mem.load_i32(list + i as usize * 4)
+                if id >= 0 && id < count {
+                    let le = lights.light_le_ray(lights_ptr + id as usize * layout.PBRT_LIGHT_SIZE, ro, ray.direction, swl.lambda)
+                    sky = vec.fadd_f32x4(sky, vec.fmul_f32x4(splat4(w), le))
+                }
+                i = i + 1
+            }
+            break
+        }
+        let mid = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
+        if mid < 0 || mid >= mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS) {
+            break
+        }
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        if mem.load_i32(mats + mid as usize * layout.PBRT_MATERIAL_SIZE) != 6 {
+            break
+        }
+        ro = ray_interaction.spawn_ray(si, ray.direction).origin
+    }
+    film_camera.film_add_sample(film, px, py, sky, swl, cs.weight)
+}
+
+fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usize, projection: usize, has_iface: i32) {
     let p_l_a: usize = mem.stack(4, 4)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 16)
     let cs: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
@@ -1040,37 +1083,25 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
     }
     let perr: rec.Vec3f = codec.read_vec3f(les + layout.LIGHT_LE_SAMPLE_POSITION_ERROR)
     let has_n: bool = le_hn != 0
-    if has_n {
-        let u_c0: rec.Vec2f = film_camera.sampler_get_2d(samp)
-        let ok_c0: i32 = bdpt.bdpt_camera_sample_wi(cam, film, path_time, le_p, u_c0, cs)
-        if ok_c0 != 0 {
-            let c0_wi: f32 = mem.load_f32(cs)
-            let c0_dir: rec.Vec3f = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_WI)
-            let c0_pdf: f32 = mem.load_f32(cs + layout.BDPT_CAMERA_WI_SAMPLE_PDF)
-            let c0_pr: rec.Vec2f = codec.read_vec2f(cs + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
-            let c0_pl: rec.Vec3f = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_LENS)
-            if c0_pdf > 0.0 as f32 {
-                let nc0_dir: rec.Vec3f = linalg_shims.vec3_neg(c0_dir)
-                let pdf_li: f32 = lights.light_pdf_li(lt, c0_pl, le_p, le_n, nc0_dir, 0)
-                if pdf_li > 0.0 as f32 {
-                    let le_uv: rec.Vec2f = codec.read_vec2f(les + layout.LIGHT_LE_SAMPLE_UV)
-                    let Le_dv: rec.F32x4 = lights.light_area_l(lt, le_n, le_uv, c0_dir, lams)
-                    let dv_blk: i32 = spectrum.spec_is_black(Le_dv)
-                    if dv_blk == 0 {
-                        let dv_o: rec.Vec3f = ray_interaction.offset_ray_origin(le_p, perr, le_n, c0_dir)
-                        let dv_d: rec.Vec3f = linalg_shims.vec3_sub(c0_pl, dv_o)
-                        let dv_occ: i32 = bvh.bvh_intersect_p(bvh_2, dv_o, dv_d, 0.9999 as f32)
-                        if dv_occ == 0 {
-                            let diff_dv: rec.Vec3f = linalg_shims.vec3_sub(c0_pl, le_p)
-                            let d2_dv: f32 = linalg_shims.vec3_len_sq(diff_dv)
-                            let num_dv: f32 = (d2_dv * c0_wi) * crop_scale
-                            let den_dv: f32 = (p_l * pdf_li) * c0_pdf
-                            if den_dv > 0.0 as f32 {
-                                let vsc_dv: rec.F32x4 = splat4(num_dv / den_dv)
-                                film_camera.film_add_splat_f(film, c0_pr, vec.fmul_f32x4(Le_dv, vsc_dv), swl)
-                            }
-                        }
-                    }
+    if has_n && mem.load_i32(lt) == 3 {
+        let u_c0 = film_camera.sampler_get_2d(samp)
+        if bdpt.bdpt_camera_sample_wi(cam, film, path_time, le_p, u_c0, cs) != 0 {
+            let c0_wi = mem.load_f32(cs)
+            let c0_dir = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_WI)
+            let c0_pdf = mem.load_f32(cs + layout.BDPT_CAMERA_WI_SAMPLE_PDF)
+            let c0_pr = codec.read_vec2f(cs + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
+            let c0_pl = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_LENS)
+            let cosine = linalg_shims.abs_dot_normal(le_n, c0_dir)
+            if c0_pdf > 0.0 as f32 && cosine > 0.0 as f32 {
+                let le_uv = codec.read_vec2f(les + layout.LIGHT_LE_SAMPLE_UV)
+                let Le_dv = lights.light_area_l(lt, le_n, le_uv, c0_dir, lams)
+                let dv_o = ray_interaction.offset_ray_origin(le_p, perr, le_n, c0_dir)
+                let dv_d = linalg_shims.vec3_sub(c0_pl, dv_o)
+                if spectrum.spec_is_black(Le_dv) == 0 && bdpt.shadow_occluded_ex(sc, dv_o, dv_d, 0.9999 as f32, has_iface) == 0 {
+                    // The emitted point came from SampleLe, so use its area density.
+                    let numerator = vec.fmul_f32x4(vec.fmul_f32x4(Le_dv, splat4(cosine)), splat4(c0_wi))
+                    let L = vec.fdiv_f32x4(numerator, splat4(p_l * le_pp * c0_pdf))
+                    film_camera.film_add_splat_f(film, c0_pr, vec.fmul_f32x4(L, splat4(crop_scale)), swl)
                 }
             }
         }
@@ -1090,8 +1121,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
     if !(den_i > 0.0 as f32) {
         return
     }
-    let vbsc_i: rec.F32x4 = splat4(acos / den_i)
-    let beta0: rec.F32x4 = vec.fmul_f32x4(le_L, vbsc_i)
+    let beta0 = vec.fdiv_f32x4(vec.fmul_f32x4(le_L, splat4(acos)), splat4(den_i))
     var depth: i32 = 0
     var beta: rec.F32x4 = beta0
     var ro: rec.Vec3f = ro_init
@@ -1175,13 +1205,14 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
                                 let f_c: rec.F32x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, c_dir, lams, 1)
                                 let csn_c: f32 = ao_correct_shading_normal(si_wo, c_dir, si_n, si_ns)
                                 let cos_c: f32 = linalg_shims.abs_dot_normal(c_dir, si_ns)
-                                let vwc: rec.F32x4 = splat4((((cos_c * csn_c) * c_wi) * crop_scale) / c_pdf)
-                                let L_c: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(beta, f_c), vwc)
+                                let projected = vec.fmul_f32x4(vec.fmul_f32x4(beta, f_c), splat4(cos_c))
+                                let sensor = vec.fmul_f32x4(vec.fmul_f32x4(projected, splat4(csn_c)), splat4(c_wi))
+                                let L_c = vec.fmul_f32x4(vec.fdiv_f32x4(sensor, splat4(c_pdf)), splat4(crop_scale))
                                 let c_blk: i32 = spectrum.spec_is_black(L_c)
                                 if c_blk == 0 {
                                     let sray: rec.Ray = ray_interaction.spawn_ray_to(si, c_pl, stmax_a)
                                     let stmax: f32 = mem.load_f32(stmax_a)
-                                    let occ: i32 = bvh.bvh_intersect_p(bvh_2, sray.origin, sray.direction, stmax)
+                                    let occ: i32 = bdpt.shadow_occluded_ex(sc, sray.origin, sray.direction, stmax, has_iface)
                                     if occ == 0 {
                                         film_camera.film_add_splat_f(film, c_pr, L_c, swl)
                                     }
@@ -1231,6 +1262,8 @@ fn lightpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usi
     let sc: usize = mem.load_usize(vctx + layout.LIGHT_PATH_CTX_SCENE)
     let power_ls: usize = mem.load_usize(vctx + layout.LIGHT_PATH_CTX_POWER_SAMPLER)
     let crop_sc: f32 = mem.load_f32(vctx + layout.LIGHT_PATH_CTX_CROP_SCALE)
+    let has_iface = mem.load_i32(vctx + layout.LIGHT_PATH_CTX_HAS_INTERFACE)
+    let has_sky = mem.load_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS) > 0
     let sk: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let seed: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SEED)
@@ -1245,7 +1278,11 @@ fn lightpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usi
             var s: i32 = 0
             while !(s >= spp) {
                 film_camera.sampler_start_pixel(samp, px, py, s, 0)
-                lightpath_eval_sample(sc, power_ls, crop_sc, samp, vctx + layout.LIGHT_PATH_CTX_PROJECTION)
+                if has_sky {
+                    lightpath_environment(sc, px, py, samp)
+                    film_camera.sampler_start_pixel(samp, px, py, s, 0)
+                }
+                lightpath_eval_sample(sc, power_ls, crop_sc, samp, vctx + layout.LIGHT_PATH_CTX_PROJECTION, has_iface)
                 let s1: i32 = s + 1
                 s = s1
             }
@@ -1280,6 +1317,7 @@ pub fn render_lightpath_film(sc: usize) -> f32 {
     let ca_ok: bool = ca > 0.0 as f32
     let crop_sc: f32 = if ca_ok { fa / ca } else { 1.0 as f32 }
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_SCENE, sc)
+    mem.store_i32(ctx + layout.LIGHT_PATH_CTX_HAS_INTERFACE, bdpt.scene_has_interface(sc))
     footprint.init(sc, ctx + layout.LIGHT_PATH_CTX_PROJECTION)
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_POWER_SAMPLER, power_ls)
     mem.store_f32(ctx + layout.LIGHT_PATH_CTX_CROP_SCALE, crop_sc)

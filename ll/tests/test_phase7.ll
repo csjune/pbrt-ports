@@ -4,7 +4,7 @@
 
 %struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTVertex = type {
-  i32, i32, <4 x float>, float, float,
+  i32, i32, float, float, <4 x float>, float, float,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec2f,
   i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
@@ -687,9 +687,9 @@ entry:
   store ptr %mats, ptr %sp_m, align 8
   store i32 5, ptr %sp_n, align 4
   store %struct.BDPTVertex zeroinitializer, ptr %vertex, align 32
-  %verr = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 6
-  %vwo = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 7
-  %vng = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 8
+  %verr = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 8
+  %vwo = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 9
+  %vng = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 10
   store %struct.Vec3f { float 0.0, float 0.0, float 0.125 }, ptr %verr, align 4
   store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vwo, align 4
   store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vng, align 4
@@ -972,6 +972,112 @@ raster:
   call void @p7_chk(i1 %ok_ry)
   br label %done
 done:
+  ret void
+}
+
+@n_p7_strategies = private unnamed_addr constant [33 x i8] c"phase7/strategy_film_and_density\00"
+declare ptr @pbrt_bdpt_strategy_films(ptr)
+declare void @pbrt_bdpt_finish_strategies(ptr, ptr, float, i1)
+declare float @pbrt_bdpt_vertex_convert_density(ptr, float, ptr)
+
+define internal void @test_p7_strategies() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %camera = alloca %struct.BDPTVertex, align 32
+  %hit = alloca %struct.BDPTVertex, align 32
+  call void @p7_begin(ptr @n_p7_strategies)
+  store %struct.PbrtScene zeroinitializer, ptr %sc, align 32
+  store %struct.BDPTVertex zeroinitializer, ptr %camera, align 32
+  store %struct.BDPTVertex zeroinitializer, ptr %hit, align 32
+  %area = getelementptr %struct.BDPTVertex, ptr %camera, i64 0, i32 3
+  %pos = getelementptr %struct.BDPTVertex, ptr %hit, i64 0, i32 7
+  %normal = getelementptr %struct.BDPTVertex, ptr %hit, i64 0, i32 10
+  %surface = getelementptr %struct.BDPTVertex, ptr %hit, i64 0, i32 16
+  %infinite = getelementptr %struct.BDPTVertex, ptr %hit, i64 0, i32 17
+  store float 12.0, ptr %area, align 4
+  store i32 1, ptr %surface, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, ptr %normal, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 2.0 }, ptr %pos, align 4
+  %pdf0 = call float @pbrt_bdpt_vertex_convert_density(ptr %camera, float 6.0, ptr %hit)
+  %correct0 = fcmp oeq float %pdf0, 0.5
+  call void @p7_chk(i1 %correct0)
+  store %struct.Vec3f { float 0.0, float 0.0, float 8.0 }, ptr %pos, align 4
+  %pdf1 = call float @pbrt_bdpt_vertex_convert_density(ptr %camera, float 6.0, ptr %hit)
+  %correct1 = fcmp oeq float %pdf1, 0.5
+  call void @p7_chk(i1 %correct1)
+  store float 0.0, ptr %area, align 4
+  %pdf2 = call float @pbrt_bdpt_vertex_convert_density(ptr %camera, float 6.0, ptr %hit)
+  %correct2 = fcmp oeq float %pdf2, 0.09375
+  call void @p7_chk(i1 %correct2)
+  store i32 1, ptr %infinite, align 4
+  %pdf3 = call float @pbrt_bdpt_vertex_convert_density(ptr %camera, float 6.0, ptr %hit)
+  %correct3 = fcmp oeq float %pdf3, 6.0
+  call void @p7_chk(i1 %correct3)
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %depth = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
+  %flags = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %init = call i32 @pbrt_film_init(ptr %film, i32 8, i32 4, i32 2, i32 1, i32 6, i32 3, float 3.0, ptr null)
+  %ok = icmp ne i32 %init, 0
+  call void @p7_chk(i1 %ok)
+  %ir = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 6
+  %options = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %wb = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 0
+  store float 0.25, ptr %ir, align 4
+  store i32 27, ptr %options, align 4
+  store float 4200.0, ptr %wb, align 4
+  store i32 2, ptr %depth, align 4
+  %none = call ptr @pbrt_bdpt_strategy_films(ptr %sc)
+  %disabled = icmp eq ptr %none, null
+  call void @p7_chk(i1 %disabled)
+  store i32 2, ptr %flags, align 4
+  %films = call ptr @pbrt_bdpt_strategy_films(ptr %sc)
+  %enabled = icmp ne ptr %films, null
+  call void @p7_chk(i1 %enabled)
+  br i1 %enabled, label %verify, label %done
+verify:
+  %a_x0_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 2
+  %a_x0 = load i32, ptr %a_x0_p, align 4
+  %check_x0 = icmp eq i32 %a_x0, 2
+  call void @p7_chk(i1 %check_x0)
+  %a_y1_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 5
+  %a_y1 = load i32, ptr %a_y1_p, align 4
+  %check_y1 = icmp eq i32 %a_y1, 3
+  call void @p7_chk(i1 %check_y1)
+  %a_ir_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 6
+  %a_ir = load float, ptr %a_ir_p, align 4
+  %check_ir = fcmp oeq float %a_ir, 0.25
+  call void @p7_chk(i1 %check_ir)
+  %a_max_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 7
+  %a_max = load float, ptr %a_max_p, align 4
+  %check_max = fcmp oeq float %a_max, 3.0
+  call void @p7_chk(i1 %check_max)
+  %a_options_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 8
+  %a_options = load i32, ptr %a_options_p, align 4
+  %check_options = icmp eq i32 %a_options, 24
+  call void @p7_chk(i1 %check_options)
+  %a_wb_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 12, i32 0
+  %a_wb = load float, ptr %a_wb_p, align 4
+  %check_wb = fcmp oeq float %a_wb, 4200.0
+  call void @p7_chk(i1 %check_wb)
+  %orig_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
+  %a_pixels_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 9
+  %a_splat_p = getelementptr %struct.PbrtFilm, ptr %films, i64 4, i32 10
+  %b_splat_p = getelementptr %struct.PbrtFilm, ptr %films, i64 5, i32 10
+  %orig = load ptr, ptr %orig_p, align 8
+  %a_pixels = load ptr, ptr %a_pixels_p, align 8
+  %a_splat = load ptr, ptr %a_splat_p, align 8
+  %b_splat = load ptr, ptr %b_splat_p, align 8
+  %own = icmp ne ptr %orig, %a_pixels
+  %a_ok = icmp eq ptr %a_splat, null
+  %b_ok = icmp ne ptr %b_splat, null
+  call void @p7_chk(i1 %own)
+  call void @p7_chk(i1 %a_ok)
+  call void @p7_chk(i1 %b_ok)
+  call void @pbrt_bdpt_finish_strategies(ptr %sc, ptr %films, float 1.0, i1 false)
+  br label %done
+done:
+  call void @pbrt_film_free(ptr %film)
+  call void @p7_end()
   ret void
 }
 
@@ -2333,6 +2439,7 @@ entry:
   call void @test_p7_budget()
   call void @test_p7_hero()
   call void @test_p7_unit()
+  call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_reverse()
   call void @test_p7_camera_bounds()

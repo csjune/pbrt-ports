@@ -3166,6 +3166,16 @@ entry:
   ret %struct.Ray %r
 }
 
+define dso_local float @pbrt_camera_sample_time(ptr %cam, float %u_time) nounwind memory(read) alwaysinline {
+entry:
+  %f10 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 10
+  %f11 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 11
+  %sh0 = load float, ptr %f10, align 4
+  %sh1 = load float, ptr %f11, align 4
+  %time = call float @pbrt_lerp(float %u_time, float %sh0, float %sh1)
+  ret float %time
+}
+
 define dso_local %struct.Ray @pbrt_camera_generate_ray_pdf(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, ptr %out_weight, ptr %out_pdf_dir) nounwind {
 entry:
   store float 0.0, ptr %out_pdf_dir, align 4
@@ -3187,8 +3197,6 @@ entry:
   %f7 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 7
   %f8 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 8
   %f9 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 9
-  %f10 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 10
-  %f11 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 11
   %f12 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 12
   %f13 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 13
   %f14 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 14
@@ -3201,8 +3209,6 @@ entry:
   %sy1 = load float, ptr %f7, align 4
   %lens_r = load float, ptr %f8, align 4
   %focal_d = load float, ptr %f9, align 4
-  %sh0 = load float, ptr %f10, align 4
-  %sh1 = load float, ptr %f11, align 4
   %rx = load i32, ptr %f12, align 4
   %ry = load i32, ptr %f13, align 4
   %med_id = load i32, ptr %f14, align 4
@@ -3217,7 +3223,7 @@ entry:
   %ryf = sitofp i32 %ryc to float
   %nx = fdiv float %px, %rxf
   %ny = fdiv float %py, %ryf
-  %time = call float @pbrt_lerp(float %u_time, float %sh0, float %sh1)
+  %time = call float @pbrt_camera_sample_time(ptr %cam, float %u_time)
 
   %is_real = icmp sge i32 %kind, 3
   br i1 %is_real, label %k_real, label %k_std

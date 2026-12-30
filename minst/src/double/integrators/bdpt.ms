@@ -30,7 +30,7 @@ fn splat4(v: f64) -> rec.F64x4 {
     return b
 }
 
-fn bdpt_compute_splat_scale(sc: usize, continuous: bool) -> rec.F64F64Result {
+fn bdpt_compute_splat_scale(sc: usize, continuous: bool) -> f64 {
     let film: usize = sc + layout.PBRT_SCENE_FILM
     let fw: i32 = mem.load_i32(film)
     let fh: i32 = mem.load_i32(film + layout.PBRT_FILM_HEIGHT)
@@ -48,11 +48,7 @@ fn bdpt_compute_splat_scale(sc: usize, continuous: bool) -> rec.F64F64Result {
     }
     let ca_ok: bool = ca > 0.0
     let splat_sc: f64 = if ca_ok { fa / ca } else { 1.0 }
-    let inv_ok: bool = splat_sc > 0.0
-    let inv_splat_sc: f64 = if inv_ok { 1.0 / splat_sc } else { 1.0 }
-    let r0: rec.F64F64Result = rec.F64F64Result { a: splat_sc, b: 0.0 }
-    let r1: rec.F64F64Result = vec.with_f64_f64_result_1(r0, inv_splat_sc)
-    return r1
+    return splat_sc
 }
 
 // NaN/Inf-safe clamped fptosi -> [0, max_v] (D3-H17)
@@ -2485,8 +2481,8 @@ fn bdpt_connect_direct(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts:
 }
 
 pub fn bdpt_connect_ex(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: usize, cam_verts: usize, s: i32, t: i32, samp_ctx: usize, fn_1d: usize, fn_2d: usize, out_praster: usize, out_has_praster: usize, has_iface: i32) -> rec.F64x4 {
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 8)
-    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp_ctx, fn_1d, fn_2d, out_praster, out_has_praster, has_iface, ss.a, 0)
+    let splat_scale = bdpt_compute_splat_scale(sc, mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 8)
+    let r: rec.F64x4 = bdpt_connect_core(sc, power_ls, lams, light_verts, cam_verts, s, t, samp_ctx, fn_1d, fn_2d, out_praster, out_has_praster, has_iface, splat_scale, 0)
     return r
 }
 
@@ -2693,8 +2689,8 @@ fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let paths: rec.AddrAddrAddrResult = bdpt_paths(local_paths, max_depth)
     let hi: i32 = scene_has_interface(sc)
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, false)
-    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, hi, ss.a, paths.a, paths.b, min_diffs, ds, 0, 0.0, 1.0, 0, 0, 0, 1.0)
+    let splat_scale = bdpt_compute_splat_scale(sc, false)
+    let r: rec.F64x4 = bdpt_li_ex(sc, power_ls, ray, swl, samp, hi, splat_scale, paths.a, paths.b, min_diffs, ds, 0, 0.0, 1.0, 0, 0, 0, 1.0)
     ffi.lml_free(paths.c)
     return r
 }
@@ -2823,14 +2819,13 @@ pub fn render_bdpt_film(sc: usize) -> f64 {
     mem.fill(power_ls, 0, layout.PBRT_LIGHT_SAMPLER_SIZE as i64 as usize)
     light_setup.light_sampler_init(power_ls, 1, lights_2, n_lights, meshes)
     let has_iface: i32 = scene_has_interface(sc)
-    let ss: rec.F64F64Result = bdpt_compute_splat_scale(sc, false)
+    let splat_scale = bdpt_compute_splat_scale(sc, false)
     let strategies = strategy_films(sc)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_STRATEGIES, strategies)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_SCENE, sc)
     mem.store_usize(ctx + layout.BDPT_RENDER_CTX_POWER_SAMPLER, power_ls)
     mem.store_i32(ctx + layout.BDPT_RENDER_CTX_HAS_INTERFACE, has_iface)
-    mem.store_f64(ctx + layout.BDPT_RENDER_CTX_SPLAT_SCALE, ss.a)
-    mem.store_f64(ctx + layout.BDPT_RENDER_CTX_INVERSE_SPLAT_SCALE, ss.b)
+    mem.store_f64(ctx + layout.BDPT_RENDER_CTX_SPLAT_SCALE, splat_scale)
     let spp_d: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let ds_sampled: f64 = film_camera.camera_diff_scale(spp_d)
     let fixed_pixel: bool = scene.scene_jitter_disabled(sc, 1)

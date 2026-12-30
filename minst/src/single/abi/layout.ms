@@ -33,10 +33,9 @@ pub const BDPT_RENDER_CTX_SCENE: usize = 0
 pub const BDPT_RENDER_CTX_POWER_SAMPLER: usize = 8
 pub const BDPT_RENDER_CTX_HAS_INTERFACE: usize = 16
 pub const BDPT_RENDER_CTX_SPLAT_SCALE: usize = 20
-pub const BDPT_RENDER_CTX_INVERSE_SPLAT_SCALE: usize = 24
-pub const BDPT_RENDER_CTX_DIFFERENTIAL_SCALE: usize = 28
-pub const BDPT_RENDER_CTX_CAMERA_DIFFERENTIALS: usize = 32
-pub const BDPT_RENDER_CTX_STRATEGIES: usize = 80
+pub const BDPT_RENDER_CTX_STRATEGIES: usize = 24
+pub const BDPT_RENDER_CTX_DIFFERENTIAL_SCALE: usize = 32
+pub const BDPT_RENDER_CTX_CAMERA_DIFFERENTIALS: usize = 36
 pub const BDPT_RENDER_CTX_SIZE: usize = 88
 
 pub const BDPT_VERTEX_KIND: usize = 0
@@ -497,7 +496,8 @@ pub const LIGHT_PATH_CTX_SCENE: usize = 0
 pub const LIGHT_PATH_CTX_POWER_SAMPLER: usize = 8
 pub const LIGHT_PATH_CTX_CROP_SCALE: usize = 16
 pub const LIGHT_PATH_CTX_PROJECTION: usize = 24
-pub const LIGHT_PATH_CTX_SIZE: usize = 88
+pub const LIGHT_PATH_CTX_HAS_INTERFACE: usize = 88
+pub const LIGHT_PATH_CTX_SIZE: usize = 96
 
 pub const LIGHT_SIBLING_PAIR_CX: usize = 0
 pub const LIGHT_SIBLING_PAIR_CY: usize = 8

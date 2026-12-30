@@ -540,6 +540,52 @@ fn check_reverse(cam: usize, film: usize, ref: rec.Vec3f, position: f32, directi
     }
 }
 
+fn test_p7_strategies() {
+    p7_begin(mem.literal("phase7/strategy_film_and_density"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let camera = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+    let hit = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+    mem.fill(sc, 0, layout.PBRT_SCENE_SIZE)
+    mem.fill(camera, 0, layout.BDPT_VERTEX_SIZE)
+    mem.fill(hit, 0, layout.BDPT_VERTEX_SIZE)
+    mem.store_f32(camera + layout.BDPT_VERTEX_ORTHO_AREA, 12.0)
+    mem.store_i32(hit + layout.BDPT_VERTEX_ON_SURFACE, 1)
+    codec.write_vec3f(hit + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, linalg_shims.vec3_make(0.0, 0.0, -1.0))
+    codec.write_vec3f(hit + layout.BDPT_VERTEX_POSITION, linalg_shims.vec3_make(0.0, 0.0, 2.0))
+    p7_chk(bdpt.vertex_convert_density(camera, 6.0, hit) == 0.5)
+    codec.write_vec3f(hit + layout.BDPT_VERTEX_POSITION, linalg_shims.vec3_make(0.0, 0.0, 8.0))
+    p7_chk(bdpt.vertex_convert_density(camera, 6.0, hit) == 0.5)
+    mem.store_f32(camera + layout.BDPT_VERTEX_ORTHO_AREA, 0.0)
+    p7_chk(bdpt.vertex_convert_density(camera, 6.0, hit) == 0.09375)
+    mem.store_i32(hit + layout.BDPT_VERTEX_IS_INFINITE, 1)
+    p7_chk(bdpt.vertex_convert_density(camera, 6.0, hit) == 6.0)
+
+    let film = sc + layout.PBRT_SCENE_FILM
+    p7_chk(film_camera.film_init(film, 8, 4, 2, 1, 6, 3, 3.0, 0) != 0)
+    mem.store_f32(film + layout.PBRT_FILM_IMAGING_RATIO, 0.25)
+    mem.store_i32(film + layout.PBRT_FILM_FLAGS, 27)
+    mem.store_f32(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE, 4200.0)
+    mem.store_i32(sc + layout.PBRT_SCENE_MAX_DEPTH, 2)
+    p7_chk(bdpt.strategy_films(sc) == 0)
+    mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, 2)
+    let strategies = bdpt.strategy_films(sc)
+    p7_chk(strategies != 0)
+    if strategies != 0 {
+        let a = strategies + bdpt.strategy_index(1, 2) * layout.PBRT_FILM_SIZE
+        let b = strategies + bdpt.strategy_index(2, 1) * layout.PBRT_FILM_SIZE
+        p7_chk(mem.load_i32(a + layout.PBRT_FILM_X0) == 2 && mem.load_i32(a + layout.PBRT_FILM_Y1) == 3)
+        p7_chk(mem.load_i32(a + layout.PBRT_FILM_FLAGS) == 24)
+        p7_chk(mem.load_f32(a + layout.PBRT_FILM_IMAGING_RATIO) == 0.25)
+        p7_chk(mem.load_f32(a + layout.PBRT_FILM_MAX_COMPONENT) == 3.0)
+        p7_chk(mem.load_f32(a + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE) == 4200.0)
+        p7_chk(mem.load_usize(a + layout.PBRT_FILM_PIXELS) != mem.load_usize(film + layout.PBRT_FILM_PIXELS))
+        p7_chk(mem.load_usize(a + layout.PBRT_FILM_SPLATS) == 0 && mem.load_usize(b + layout.PBRT_FILM_SPLATS) != 0)
+        bdpt.finish_strategies(sc, strategies, 1.0, false)
+    }
+    film_camera.film_free(film)
+    p7_end()
+}
+
 fn test_p7_masked() {
     p7_begin(mem.literal("phase7/realistic_masked_transport"))
     let file = mem.literal("build/p7_masked.dat")
@@ -1451,6 +1497,7 @@ pub fn test_phase7_all() {
     test_p7_budget()
     test_p7_hero()
     test_p7_unit()
+    test_p7_strategies()
     test_p7_masked()
     test_p7_reverse()
     test_p7_camera_bounds()

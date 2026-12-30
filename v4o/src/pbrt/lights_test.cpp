@@ -9,6 +9,7 @@
 #include <pbrt/lights.h>
 #include <pbrt/cameras.h>
 #include <pbrt/paramdict.h>
+#include <pbrt/scene.h>
 #include <pbrt/shapes.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/color.h>
@@ -24,6 +25,45 @@
 #include <memory>
 
 using namespace pbrt;
+
+TEST(Scene, LightSetupDoesNotWaitForCamera) {
+    // Only one thread may take jobs from the queue. The others wait at
+    // ForEachThread's exit barrier until it has finished assembling the scene.
+    Barrier ready(RunningThreads());
+    ForEachThread([&] {
+        if (!ready.Block())
+            return;
+        BasicScene scene;
+        BasicSceneBuilder builder(&scene);
+        ParsedParameter type(FileLoc{}), fov(FileLoc{});
+        type.type = "string";
+        type.name = "type";
+        type.AddString("homogeneous");
+        builder.MakeNamedMedium("fog", {&type}, {});
+        builder.MediumInterface("fog", "fog", {});
+        fov.type = "float";
+        fov.name = "fov";
+        fov.AddFloat(36);
+        builder.Camera("perspective", {&fov}, {});
+        builder.WorldBegin({});
+        builder.MediumInterface("", "", {});
+        builder.LightSource("distant", {}, {});
+        builder.LightSource("infinite", {}, {});
+        builder.EndOfFiles();
+
+        // The newest jobs (lights) can finish without running the camera job.
+        // With a single thread RunAsync executes everything immediately.
+        std::map<int, pstd::vector<Light> *> areaLights;
+        auto lights = scene.CreateLights({}, &areaLights);
+        EXPECT_EQ(lights.size(), 2);
+        if (RunningThreads() > 1)
+            EXPECT_FALSE(fov.lookedUp);
+        EXPECT_TRUE(bool(scene.GetCamera()));
+        EXPECT_TRUE(fov.lookedUp);
+        EXPECT_TRUE(bool(scene.GetSampler()));
+        EXPECT_EQ(scene.CreateMedia().size(), 1);
+    });
+}
 
 #ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(DiffuseAreaLight, TriangleIncidentDirectionAndAreaFallback) {

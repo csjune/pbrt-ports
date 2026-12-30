@@ -352,6 +352,7 @@ class BasicScene {
     AsyncJob<Sampler> *samplerJob = nullptr;
     mutable ThreadLocal<Allocator> threadAllocators;
     Camera camera;
+    CameraTransform cameraTransform;
     Film film;
     std::mutex cameraJobMutex;
     AsyncJob<Camera> *cameraJob = nullptr;

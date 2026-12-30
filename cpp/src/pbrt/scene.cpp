@@ -779,6 +779,7 @@ void BasicScene::SetOptions(SceneEntity filter, SceneEntity film,
     filmColorSpace = film.parameters.ColorSpace();
     integrator = integ;
     accelerator = accel;
+    cameraTransform = camera.cameraTransform;
 
     // Immediately create filter and film
     LOG_VERBOSE("Starting to create filter and film");
@@ -1067,10 +1068,12 @@ void BasicScene::AddLight(LightSceneEntity light) {
         Warning(&light.loc,
                 "Animated lights aren't supported. Using the start transform.");
 
+    // The camera can pick up this job while waiting for its medium. Use
+    // the transform from SetOptions without waiting on that same camera.
     auto create = [this, light, lightMedium]() {
         return Light::Create(light.name, light.parameters,
                              light.renderFromObject.startTransform,
-                             GetCamera().GetCameraTransform(), lightMedium, &light.loc,
+                             cameraTransform, lightMedium, &light.loc,
                              threadAllocators.Get());
     };
     lightJobs.push_back(RunAsync(create));

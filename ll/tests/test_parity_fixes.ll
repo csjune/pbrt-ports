@@ -3475,6 +3475,8 @@ entry:
   %struct.Vec3f, %struct.Vec3f, float, float,
   i32, i32, i32, i32, i32, i32, ptr
 }
+%struct.MediumProps = type { <4 x float>, <4 x float>, <4 x float>, float }
+declare %struct.MediumProps @pbrt_medium_sample_point(ptr, %struct.Vec3f, <4 x float>) nounwind
 %struct.PbrtMedium47 = type {
   i32, %struct.Transform, %struct.Bounds3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -3638,15 +3640,19 @@ check_main:
   %m0_ls = load float, ptr %m0_ls_p, align 4
   %ok_m0a = icmp eq i32 %m0_em, 0
   %ok_m0b = call i1 @__iss47_near(float %m0_ls, float 10.0, float f0x358637BD)
-  %m1_em_p = getelementptr %struct.PbrtMedium47, ptr %meds, i64 1, i32 21
-  %m1_le_p = getelementptr %struct.PbrtMedium47, ptr %meds, i64 1, i32 5, i32 0
-  %m1_ls_p = getelementptr %struct.PbrtMedium47, ptr %meds, i64 1, i32 7
+  ; Scalar Le is a flat spectrum, not an RGB illuminant. Check the sampled
+  ; emission at both ends of the visible range after photometric normalization.
+  %m1 = getelementptr %struct.PbrtMedium47, ptr %meds, i64 1
+  %m1_em_p = getelementptr %struct.PbrtMedium47, ptr %m1, i64 0, i32 21
   %m1_em = load i32, ptr %m1_em_p, align 4
-  %m1_le = load float, ptr %m1_le_p, align 4
-  %m1_ls = load float, ptr %m1_ls_p, align 4
+  %m1_props = call %struct.MediumProps @pbrt_medium_sample_point(ptr %m1, %struct.Vec3f zeroinitializer, <4 x float> <float 360.0, float 470.0, float 625.0, float 830.0>)
+  %m1_le = extractvalue %struct.MediumProps %m1_props, 2
+  %m1_le0 = extractelement <4 x float> %m1_le, i32 0
+  %m1_flat = shufflevector <4 x float> %m1_le, <4 x float> poison, <4 x i32> zeroinitializer
+  %m1_same = fcmp oeq <4 x float> %m1_le, %m1_flat
   %ok_m1a = icmp eq i32 %m1_em, 1
-  %ok_m1b = call i1 @__iss47_near(float %m1_le, float 1.0, float f0x358637BD)
-  %ok_m1c = call i1 @__iss47_near(float %m1_ls, float f0x3DBFA880, float f0x358637BD)
+  %ok_m1b = call i1 @__iss47_near(float %m1_le0, float f0x3DBFA880, float f0x358637BD)
+  %ok_m1c = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %m1_same)
   %ok_med0 = and i1 %ok_m0a, %ok_m0b
   %ok_med1 = and i1 %ok_m1a, %ok_m1b
   %ok_med2 = and i1 %ok_med0, %ok_med1

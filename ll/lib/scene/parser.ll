@@ -7476,7 +7476,11 @@ rgb:
   %rg = call float @llvm.maxnum.f32(float %r, float %g)
   %max = call float @llvm.maxnum.f32(float %rg, float %b)
   %any = fcmp ogt float %max, 0.0
-  br i1 %any, label %enable, label %done
+  br i1 %any, label %enable, label %black
+black:
+  ; A black spectrum has no photometric normalization.
+  store float %scale, ptr %scalep, align 4
+  br label %done
 enable:
   store i32 1, ptr %emit, align 4
   br label %done

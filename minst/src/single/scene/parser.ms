@@ -5003,6 +5003,9 @@ fn parse_medium_emission(sc: usize, pl: usize, cs: usize, med: usize, scale: f32
             let rgb = codec.read_vec3f(rgbp)
             if rgb.x > 0.0 as f32 || rgb.y > 0.0 as f32 || rgb.z > 0.0 as f32 {
                 mem.store_i32(emission, 1)
+            } else {
+                // A black spectrum has no photometric normalization.
+                mem.store_f32(scalep, scale)
             }
             return
         }

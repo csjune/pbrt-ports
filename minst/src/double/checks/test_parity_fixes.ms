@@ -2303,13 +2303,16 @@ fn test_parser_lexer_iss47() {
         let m0_ls: f64 = mem.load_f64(meds + layout.PBRT_MEDIUM47_LE_SCALE)
         let ok_m0a: bool = m0_em == 0
         let ok_m0b: bool = parity_near(m0_ls, 10.0, 9.999999974752427e-7)
-        let m1_le_p: usize = meds + layout.PBRT_MEDIUM47_SIZE + layout.PBRT_MEDIUM47_LE_RGB + layout.VEC3F_X
-        let m1_em: i32 = mem.load_i32(meds + layout.PBRT_MEDIUM47_SIZE + layout.PBRT_MEDIUM47_IS_EMISSIVE)
-        let m1_le: f64 = mem.load_f64(m1_le_p)
-        let m1_ls: f64 = mem.load_f64(meds + layout.PBRT_MEDIUM47_SIZE + layout.PBRT_MEDIUM47_LE_SCALE)
+        // Scalar Le is a flat spectrum. Check the sampled emission over
+        // the visible range after photometric normalization.
+        let m1 = meds + layout.PBRT_MEDIUM_SIZE
+        let m1_em = mem.load_i32(m1 + layout.PBRT_MEDIUM_IS_EMISSIVE)
+        let wavelengths = rec.F64x4 { x: 360.0, y: 470.0, z: 625.0, w: 830.0 }
+        let m1_props = media.medium_sample_point(m1, rec.zero_vec3f(), wavelengths)
+        let m1_le = m1_props.le
         let ok_m1a: bool = m1_em == 1
-        let ok_m1b: bool = parity_near(m1_le, 1.0, 9.999999974752427e-7)
-        let ok_m1c: bool = parity_near(m1_ls, 0.0935831069946289, 9.999999974752427e-7)
+        let ok_m1b: bool = parity_near(m1_le.x, 0.09358311 as f64, 1e-6 as f64)
+        let ok_m1c: bool = m1_le.x == m1_le.y && m1_le.x == m1_le.z && m1_le.x == m1_le.w
         let ok_med0: bool = ok_m0a && ok_m0b
         let ok_med: bool = (ok_med0 && (ok_m1a && ok_m1b)) && ok_m1c
         let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)

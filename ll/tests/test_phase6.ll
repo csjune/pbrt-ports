@@ -47,11 +47,12 @@
   ptr, ptr, ptr, ptr, i32,
   ptr, ptr, i32
 }
+%struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.PbrtProcTexData = type {
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
-  %struct.SquareMatrix4                            ; 12: textureFromRender for 3D mappings
+  %struct.ImageMapping                             ; 12: textureFromRender, planar axes and mapping kind
 }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMaterial = type {
@@ -1124,6 +1125,83 @@ sample:
   call void @pbrt_mipmap_free(ptr %mm)
   br label %done
 done:
+  call void @p6_end()
+  ret void
+}
+
+@t_patterns = private unnamed_addr constant [28 x i8] c"phase6/transformed_patterns\00"
+@s_patterns = private unnamed_addr constant [29 x i8] c"tests/data/pattern-grid.pbrt\00"
+; v4 CPU Evaluate at the same point, normal, UV and screen footprint.
+@pattern_values = private unnamed_addr constant [17 x float] [
+  float f0x3EDCE427, ; direction-float
+  float f0xC136F230, ; bilerp-uv-float
+  float f0xC0DA6B33, ; bilerp-planar-float
+  float f0x3F5A70C1, ; bilerp-spherical-float
+  float f0xBFC2554B, ; bilerp-cylindrical-float
+  float f0x3D8F5C29, ; dots-planar-float
+  float f0x3D8F5C29, ; dots-uv-float
+  float f0x3ED63B16, ; checkerboard-planar-float
+  float f0x3E11A260, ; checkerboard-cylindrical-float
+  float f0x3D8F5C29, ; checkerboard-spherical-float
+  float f0x3E11A260, ; checker3-float
+  float f0x3EFAFA07, ; wrinkled
+  float f0xBE90BAB8, ; fbm
+  float f0x3FC00000, ; mix
+  float f0x3F56BFCA, ; marble
+  float f0x3EF69C27, ; direction-spectrum
+  float f0x4096D050 ; bilerp-planar-spectrum
+]
+
+declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32)
+
+define internal void @t_p6_patterns() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_patterns)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_patterns, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %count = load i32, ptr %np, align 4
+  %enough = icmp eq i32 %count, 17
+  %parsed = and i1 %ok, %enough
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %setup, label %done
+setup:
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %texs = load ptr, ptr %tp, align 8
+  %cs = call ptr @pbrt_colorspace_for_image(i32 1)
+  %p = call %struct.Vec3f @pbrt_vec3_make(float -1.5, float -0.875, float -1.75)
+  %nx = fdiv float 3.0, 5.0
+  %nz = fdiv float 4.0, 5.0
+  %n = call %struct.Vec3f @pbrt_vec3_make(float %nx, float 0.0, float %nz)
+  %uv = insertvalue %struct.Vec2f { float 0.4375, float 0.0 }, float -0.4375, 1
+  %d0 = insertvalue %struct.TextureDiffs poison, <4 x float> <float 0.015625, float -0.0078125, float 0.03125, float 0.015625>, 0
+  %d1 = insertvalue %struct.TextureDiffs %d0, %struct.Vec3f {float 0.015625, float 0.015625, float -0.0078125}, 1
+  %d = insertvalue %struct.TextureDiffs %d1, %struct.Vec3f {float 0.015625, float -0.03125, float 0.015625}, 2
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %setup ], [ %next, %check ]
+  %is_float = icmp ult i32 %i, 14
+  br i1 %is_float, label %scalar, label %spectrum
+scalar:
+  %f = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 %i, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %d, i32 0)
+  br label %check
+spectrum:
+  %v = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 %i, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %d, i32 0, <4 x float> <float 420.0, float 510.0, float 610.0, float 700.0>)
+  %blue = extractelement <4 x float> %v, i32 0
+  br label %check
+check:
+  %value = phi float [ %f, %scalar ], [ %blue, %spectrum ]
+  %ep = getelementptr [17 x float], ptr @pattern_values, i64 0, i32 %i
+  %expected = load float, ptr %ep, align 4
+  %equal = fcmp oeq float %value, %expected
+  call void @p6_check(i1 %equal)
+  %next = add nuw i32 %i, 1
+  %more = icmp ult i32 %next, 17
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
   call void @p6_end()
   ret void
 }
@@ -3073,6 +3151,7 @@ entry:
   call void @t_p6_mats()
   call void @t_p6_image_scale()
   call void @t_p6_tex()
+  call void @t_p6_patterns()
   call void @t_p6_cam_lights()
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()

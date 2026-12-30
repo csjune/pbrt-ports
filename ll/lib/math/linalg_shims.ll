@@ -40,7 +40,8 @@ declare i32 @lml_mat4_invert_compensated(ptr, ptr)
 declare void @lml_xform_identity(ptr)
 declare void @lml_xform_translate(%struct.Vec3f, ptr)
 declare void @lml_xform_scale(float, float, float, ptr)
-declare void @lml_xform_rotate_deg_f32(float, %struct.Vec3f, ptr)
+declare float @pbrt_cpu_sinf(float) nounwind memory(none)
+declare float @pbrt_cpu_cosf(float) nounwind memory(none)
 declare void @lml_xform_mul_compensated(ptr, ptr, ptr)
 declare %struct.Vec3f @lml_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_mat4_apply_vec(ptr, %struct.Vec3f)
@@ -1114,8 +1115,64 @@ define dso_local void @pbrt_xform_scale(float %sx, float %sy, float %sz, ptr %ou
   ret void
 }
 
-define dso_local void @pbrt_xform_rotate_deg(float %theta_deg, %struct.Vec3f %axis, ptr %out) nounwind alwaysinline {
-  call void @lml_xform_rotate_deg_f32(float %theta_deg, %struct.Vec3f %axis, ptr %out)
+define dso_local void @pbrt_xform_rotate_deg(float %theta_deg, %struct.Vec3f %axis, ptr captures(none) %out) nounwind {
+entry:
+  ; Rotate computes each diagonal as a^2 + (1 - a^2) * cos(theta).
+  %rad = fdiv float f0x40490FDB, 180.0
+  %angle = fmul float %rad, %theta_deg
+  %s = call float @pbrt_cpu_sinf(float %angle)
+  %c = call float @pbrt_cpu_cosf(float %angle)
+  %a = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %axis)
+  %d = fsub float 1.0, %c
+  %x = extractvalue %struct.Vec3f %a, 0
+  %xx = fmul float %x, %x
+  %invx = fsub float 1.0, %xx
+  %cmx = fmul float %invx, %c
+  %dx = fadd float %xx, %cmx
+  %xs = fmul float %x, %s
+  %y = extractvalue %struct.Vec3f %a, 1
+  %yy = fmul float %y, %y
+  %invy = fsub float 1.0, %yy
+  %cmy = fmul float %invy, %c
+  %dy = fadd float %yy, %cmy
+  %ys = fmul float %y, %s
+  %z = extractvalue %struct.Vec3f %a, 2
+  %zz = fmul float %z, %z
+  %invz = fsub float 1.0, %zz
+  %cmz = fmul float %invz, %c
+  %dz = fadd float %zz, %cmz
+  %zs = fmul float %z, %s
+  %xy = fmul float %x, %y
+  %dxy = fmul float %xy, %d
+  %mxy = fsub float %dxy, %zs
+  %myx = fadd float %dxy, %zs
+  %yz = fmul float %y, %z
+  %dyz = fmul float %yz, %d
+  %myz = fsub float %dyz, %xs
+  %mzy = fadd float %dyz, %xs
+  %zx = fmul float %z, %x
+  %dzx = fmul float %zx, %d
+  %mzx = fsub float %dzx, %ys
+  %mxz = fadd float %dzx, %ys
+  %r00 = insertelement <4 x float> zeroinitializer, float %dx, i32 0
+  %r01 = insertelement <4 x float> %r00, float %mxy, i32 1
+  %r02 = insertelement <4 x float> %r01, float %mxz, i32 2
+  %p0 = getelementptr <4 x float>, ptr %out, i64 0
+  store <4 x float> %r02, ptr %p0, align 4
+  %r10 = insertelement <4 x float> zeroinitializer, float %myx, i32 0
+  %r11 = insertelement <4 x float> %r10, float %dy, i32 1
+  %r12 = insertelement <4 x float> %r11, float %myz, i32 2
+  %p1 = getelementptr <4 x float>, ptr %out, i64 1
+  store <4 x float> %r12, ptr %p1, align 4
+  %r20 = insertelement <4 x float> zeroinitializer, float %mzx, i32 0
+  %r21 = insertelement <4 x float> %r20, float %mzy, i32 1
+  %r22 = insertelement <4 x float> %r21, float %dz, i32 2
+  %p2 = getelementptr <4 x float>, ptr %out, i64 2
+  store <4 x float> %r22, ptr %p2, align 4
+  %p3 = getelementptr <4 x float>, ptr %out, i64 3
+  store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %p3, align 4
+  %inv = getelementptr %struct.SquareMatrix4, ptr %out, i64 1
+  call void @pbrt_mat4_transpose(ptr %out, ptr %inv)
   ret void
 }
 

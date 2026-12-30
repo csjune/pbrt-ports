@@ -5082,6 +5082,26 @@ fn parse_medium_emission(sc: usize, pl: usize, cs: usize, med: usize, scale: f32
     }
 }
 
+// SpotLight::Create uses the inverse of the rounded direction frame.
+// A transposed frame changes the intensity in the penumbra.
+fn spot_transform(ctm: usize, origin: rec.Vec3f, target: rec.Vec3f, out: usize) {
+    let orient = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let shift = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let local = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let d = linalg_shims.vec3_normalize(linalg_shims.vec3_sub(target, origin))
+    let dir = if linalg_shims.vec3_len_sq(d) > 0.0 { d } else { linalg_shims.vec3_make(0.0, 0.0, 1.0) }
+    let basis = linalg_shims.frame_from_unit_z(dir)
+    linalg_shims.xform_identity(orient)
+    let inv = orient + layout.TRANSFORM_INVERSE
+    codec.write_vec3f(inv, basis.x)
+    codec.write_vec3f(inv + 16, basis.y)
+    codec.write_vec3f(inv + 32, basis.z)
+    linalg_shims.mat4_invert(inv, orient)
+    linalg_shims.xform_translate(origin, shift)
+    animated.compose(shift, orient, local)
+    animated.compose(ctm, local, out)
+}
+
 fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
     var visit_add_I: bool = false
     let ctm: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
@@ -5131,10 +5151,10 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
             mem.store_i32(f0, 1)
             let fr_sp: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("from"), zero)
             let to_sp: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("to"), z1)
-            let pw_fr: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, fr_sp)
-            let pw_to: rec.Vec3f = linalg_shims.mat4_apply_point(ctm_m, to_sp)
-            let dv_sp: rec.Vec3f = linalg_shims.vec3_sub(pw_to, pw_fr)
-            let dir_sp: rec.Vec3f = linalg_shims.vec3_normalize(dv_sp)
+            let spot = lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT
+            spot_transform(ctm, fr_sp, to_sp, spot)
+            let pw_fr = linalg_shims.mat4_apply_point(spot, zero)
+            let dir_sp = linalg_shims.vec3_normalize(linalg_shims.mat4_apply_vec(spot, z1))
             let ca_deg: f32 = lexer.pl_get_float(pl, mem.literal("coneangle"), 30.0 as f32)
             let cd_deg: f32 = lexer.pl_get_float(pl, mem.literal("conedeltaangle"), 5.0 as f32)
             let cf_deg = ffi.maxnum_f32(0.0 as f32, ca_deg - cd_deg)
@@ -5557,7 +5577,7 @@ fn parse_tex_or_rgb2(ctx: usize, pl: usize, n1: usize, n2: usize, def: rec.Vec3f
 
 // Each image declaration owns its mapping. Only the decoded MIPMap is shared.
 // UV mappings use the scale and offset in the texture itself, with no allocation.
-fn parse_image_mapping(ctx: usize, pl: usize, state: usize, render_from_texture: usize) -> usize {
+fn mapping_kind(pl: usize) -> i32 {
     let name: usize = lexer.pl_get_str(pl, mem.literal("mapping"), 0)
     if name == 0 {
         return 0
@@ -5568,6 +5588,24 @@ fn parse_image_mapping(ctx: usize, pl: usize, state: usize, render_from_texture:
     let c: bool = cyl != 0
     let p: bool = pln != 0
     let kind: i32 = if p { 3 } else { if c { 2 } else { sph } }
+    return kind
+}
+
+// Both image and procedural mappings use a textureFromRender matrix followed
+// by the two planar vectors and the coordinate system selector.
+fn init_mapping(pl: usize, m: usize, kind: i32) {
+    mem.store_i32(m + layout.IMAGE_MAPPING_KIND, kind)
+    if kind != 3 {
+        return
+    }
+    let vs: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v1"), rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 })
+    let vt: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v2"), rec.Vec3f { x: 0.0 as f32, y: 1.0 as f32, z: 0.0 as f32 })
+    codec.write_vec3f(m + layout.IMAGE_MAPPING_OFFSET_U, vs)
+    codec.write_vec3f(m + layout.IMAGE_MAPPING_OFFSET_V, vt)
+}
+
+fn parse_image_mapping(ctx: usize, pl: usize, state: usize, render_from_texture: usize) -> usize {
+    let kind: i32 = mapping_kind(pl)
     if kind == 0 {
         return 0
     }
@@ -5577,14 +5615,7 @@ fn parse_image_mapping(ctx: usize, pl: usize, state: usize, render_from_texture:
     }
     render_object_transform(ctx, state + layout.PBRT_GFX_STATE_TRANSFORM, render_from_texture)
     mem.copy(m, render_from_texture + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
-    mem.store_i32(m + layout.IMAGE_MAPPING_KIND, kind)
-    if !p {
-        return m
-    }
-    let vs: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v1"), rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 })
-    let vt: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("v2"), rec.Vec3f { x: 0.0 as f32, y: 1.0 as f32, z: 0.0 as f32 })
-    codec.write_vec3f(m + layout.IMAGE_MAPPING_OFFSET_U, vs)
-    codec.write_vec3f(m + layout.IMAGE_MAPPING_OFFSET_V, vt)
+    init_mapping(pl, m, kind)
     return m
 }
 
@@ -5793,6 +5824,9 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                 } else {
                     render_object_transform(ctx, rgb_state + layout.PBRT_GFX_STATE_TRANSFORM, render_from_texture)
                     mem.copy(pd + layout.PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER, render_from_texture + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
+                    if bbil || bchk || bdot {
+                        init_mapping(pl, pd + layout.PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER, mapping_kind(pl))
+                    }
                     let pd0: usize = pd + layout.PBRT_PROC_TEX_DATA_TEX_A
                     let pd1: usize = pd + layout.PBRT_PROC_TEX_DATA_TEX_B
                     let pd2: usize = pd + layout.PBRT_PROC_TEX_DATA_TEX_C

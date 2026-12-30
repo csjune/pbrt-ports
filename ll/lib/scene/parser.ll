@@ -115,7 +115,7 @@
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
-  %struct.SquareMatrix4                            ; 12: textureFromRender for 3D mappings
+  %struct.ImageMapping                             ; 12: textureFromRender, planar axes and mapping kind
 }
 ; Must match lib/scene/scene.ll exactly
 %struct.PbrtProto = type {
@@ -7583,6 +7583,37 @@ done:
   ret void
 }
 
+; SpotLight::Create composes Translate(from) with the inverse of the
+; rounded direction frame. A transposed frame changes the penumbra.
+declare float @pbrt_vec3_len_sq(%struct.Vec3f)
+define internal void @spot_transform(ptr %ctm, %struct.Vec3f %from, %struct.Vec3f %to, ptr %out) nounwind {
+entry:
+  %orient = alloca %struct.Transform, align 32
+  %shift = alloca %struct.Transform, align 32
+  %local = alloca %struct.Transform, align 32
+  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %to, %struct.Vec3f %from)
+  %d = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv)
+  %len2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %d)
+  %valid = fcmp ogt float %len2, 0.0
+  %dir = select i1 %valid, %struct.Vec3f %d, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }
+  %basis = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %dir)
+  %x = extractvalue %struct.Frame %basis, 0
+  %y = extractvalue %struct.Frame %basis, 1
+  %z = extractvalue %struct.Frame %basis, 2
+  call void @pbrt_xform_identity(ptr %orient)
+  %inv = getelementptr %struct.Transform, ptr %orient, i64 0, i32 1
+  %row1 = getelementptr <4 x float>, ptr %inv, i64 1
+  %row2 = getelementptr <4 x float>, ptr %inv, i64 2
+  store %struct.Vec3f %x, ptr %inv, align 4
+  store %struct.Vec3f %y, ptr %row1, align 4
+  store %struct.Vec3f %z, ptr %row2, align 4
+  %ok = call i32 @pbrt_mat4_invert(ptr %inv, ptr %orient)
+  call void @pbrt_xform_translate(%struct.Vec3f %from, ptr %shift)
+  call void @pbrt_scene_compose(ptr %shift, ptr %orient, ptr %local)
+  call void @pbrt_scene_compose(ptr %ctm, ptr %local, ptr %out)
+  ret void
+}
+
 define internal i1 @handle_light(ptr %ctx, ptr %ltype, ptr %pl) nounwind {
 entry:
   %ctm = alloca %struct.Transform, align 16
@@ -7649,10 +7680,10 @@ do_spot:
   store i32 1, ptr %f0, align 4
   %fr_sp = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_from, %struct.Vec3f %zero)
   %to_sp = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_to, %struct.Vec3f %z1)
-  %pw_fr = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %fr_sp)
-  %pw_to = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %to_sp)
-  %dv_sp = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pw_to, %struct.Vec3f %pw_fr)
-  %dir_sp = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_sp)
+  call void @spot_transform(ptr %ctm, %struct.Vec3f %fr_sp, %struct.Vec3f %to_sp, ptr %f1)
+  %pw_fr = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %f1, %struct.Vec3f %zero)
+  %axis_sp = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %f1, %struct.Vec3f %z1)
+  %dir_sp = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %axis_sp)
   %ca_deg = call float @pbrt_pl_get_float(ptr %pl, ptr @k_coneangle, float 30.0)
   %cd_deg = call float @pbrt_pl_get_float(ptr %pl, ptr @k_conedelta, float 5.0)
   %cf_start = fsub float %ca_deg, %cd_deg
@@ -8205,7 +8236,7 @@ entry:
 
 ; Each image declaration owns its mapping. Only the decoded MIPMap is shared.
 ; UV mappings use the scale and offset in the texture itself, with no allocation.
-define internal ptr @parse_image_mapping(ptr %ctx, ptr %pl, ptr %state, ptr %render_from_texture) nounwind {
+define internal i32 @mapping_kind(ptr %pl) nounwind {
 entry:
   %name = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_mapping, ptr null)
   %specified = icmp ne ptr %name, null
@@ -8218,17 +8249,14 @@ identify:
   %p = icmp ne i32 %pln, 0
   %type = select i1 %c, i32 2, i32 %sph
   %kind = select i1 %p, i32 3, i32 %type
-  %mapped = icmp ne i32 %kind, 0
-  br i1 %mapped, label %allocate, label %uv
-allocate:
-  %m = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.ImageMapping, ptr null, i32 1) to i64))
-  %oom = icmp eq ptr %m, null
-  br i1 %oom, label %uv, label %init
-init:
-  %world_from_texture = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 0
-  call void @render_object_transform(ptr %ctx, ptr %world_from_texture, ptr %render_from_texture)
-  %inverse = getelementptr %struct.Transform, ptr %render_from_texture, i64 0, i32 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %m, ptr %inverse, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
+  ret i32 %kind
+uv:
+  ret i32 0
+}
+
+define internal void @init_mapping(ptr %pl, ptr captures(none) %m, i32 %kind) nounwind {
+entry:
+  %p = icmp eq i32 %kind, 3
   %tag = getelementptr %struct.ImageMapping, ptr %m, i64 0, i32 3
   store i32 %kind, ptr %tag, align 4
   br i1 %p, label %planar, label %done
@@ -8241,6 +8269,24 @@ planar:
   store %struct.Vec3f %vt, ptr %tp, align 4
   br label %done
 done:
+  ret void
+}
+
+define internal ptr @parse_image_mapping(ptr %ctx, ptr %pl, ptr %state, ptr %render_from_texture) nounwind {
+entry:
+  %kind = call i32 @mapping_kind(ptr %pl)
+  %mapped = icmp ne i32 %kind, 0
+  br i1 %mapped, label %allocate, label %uv
+allocate:
+  %m = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.ImageMapping, ptr null, i32 1) to i64))
+  %oom = icmp eq ptr %m, null
+  br i1 %oom, label %uv, label %init
+init:
+  %world_from_texture = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 0
+  call void @render_object_transform(ptr %ctx, ptr %world_from_texture, ptr %render_from_texture)
+  %inverse = getelementptr %struct.Transform, ptr %render_from_texture, i64 0, i32 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %m, ptr %inverse, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
+  call void @init_mapping(ptr %pl, ptr %m, i32 %kind)
   ret ptr %m
 uv:
   ret ptr null
@@ -8369,6 +8415,14 @@ proc_init:
   call void @render_object_transform(ptr %ctx, ptr %world_from_texture, ptr %render_from_texture)
   %texture_inverse = getelementptr %struct.Transform, ptr %render_from_texture, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %texture_from_render, ptr %texture_inverse, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
+  %has_grid = or i1 %bbil, %bchk
+  %has_2d = or i1 %has_grid, %bdot
+  br i1 %has_2d, label %proc_mapping, label %proc_fields
+proc_mapping:
+  %map_kind = call i32 @mapping_kind(ptr %pl)
+  call void @init_mapping(ptr %pl, ptr %texture_from_render, i32 %map_kind)
+  br label %proc_fields
+proc_fields:
   %pd0 = getelementptr %struct.PbrtProcTexData, ptr %pd, i64 0, i32 0
   %pd1 = getelementptr %struct.PbrtProcTexData, ptr %pd, i64 0, i32 1
   %pd2 = getelementptr %struct.PbrtProcTexData, ptr %pd, i64 0, i32 2

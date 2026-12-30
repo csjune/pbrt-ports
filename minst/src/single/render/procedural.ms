@@ -8,7 +8,6 @@ use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use std.native as mem
-use tables.storage as data
 
 fn v3_avg(v: rec.Vec3f) -> f32 {
     let r: f32 = v.x
@@ -59,10 +58,22 @@ fn eval_scaled_uv(tp: usize, uv: rec.Vec2f) -> rec.Vec2f {
     return r1
 }
 
-// The same image footprint is used for direct, nested and displaced lookups.
-// v4 reflects the coordinate with respect to the image origin after mapping.
+// Keep the image-origin reflection outside the shared mapping. Procedural
+// textures consume the unwrapped coordinates and the same screen derivatives.
 pub fn image_coordinates(tp: usize, p: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs) -> rec.ImageCoordinates {
     let mapping: usize = mem.load_usize(tp + layout.PBRT_TEXTURE_EXTRA)
+    let c = mapped_coordinates(tp, mapping, p, uv, footprint)
+    return vec.with_image_coordinates_1(c, 1.0 as f32 - c.v)
+}
+
+pub fn proc_coordinates(tp: usize, d: usize, p: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs) -> rec.ImageCoordinates {
+    let m = d + layout.PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER
+    let kind = mem.load_i32(m + layout.IMAGE_MAPPING_KIND)
+    let mapping: usize = if kind == 0 { 0 } else { m }
+    return mapped_coordinates(tp, mapping, p, uv, footprint)
+}
+
+fn mapped_coordinates(tp: usize, mapping: usize, p: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs) -> rec.ImageCoordinates {
     var s: f32 = 0.0
     var t0: f32 = 0.0
     var dsdx: f32 = 0.0
@@ -160,14 +171,7 @@ pub fn image_coordinates(tp: usize, p: rec.Vec3f, uv: rec.Vec2f, footprint: rec.
         dsdy = ay
         dtdy = by
     }
-    let t: f32 = 1.0 as f32 - t0
-    let c0: rec.ImageCoordinates = vec.with_image_coordinates_0(rec.zero_image_coordinates(), s)
-    let c1: rec.ImageCoordinates = vec.with_image_coordinates_1(c0, t)
-    let c2: rec.ImageCoordinates = vec.with_image_coordinates_2(c1, dsdx)
-    let c3: rec.ImageCoordinates = vec.with_image_coordinates_3(c2, dtdx)
-    let c4: rec.ImageCoordinates = vec.with_image_coordinates_4(c3, dsdy)
-    let c5: rec.ImageCoordinates = vec.with_image_coordinates_5(c4, dtdy)
-    return c5
+    return rec.ImageCoordinates { u: s, v: t0, dudx: dsdx, dvdx: dtdx, dudy: dsdy, dvdy: dtdy }
 }
 
 fn safe_fptosi_nonneg(x: f32) -> i32 {
@@ -298,6 +302,62 @@ fn checker_axis(x: f32, dx: f32, dy: f32) -> f32 {
     return sum / (r * r)
 }
 
+pub fn bilerp_weights(c: rec.ImageCoordinates) -> rec.F32x4 {
+    let a = 1.0 as f32 - c.u
+    let b = 1.0 as f32 - c.v
+    return rec.F32x4 { x: a * b, y: c.u * b, z: a * c.v, w: c.u * c.v }
+}
+
+pub fn direction_weight(d: usize, n: rec.Vec3f) -> f32 {
+    let dir = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V10)
+    return linalg_shims.abs_dot_normal(dir, n)
+}
+
+// v4 forms its noise arguments from integer cells and binary32 offsets.
+pub fn inside_dot(c: rec.ImageCoordinates) -> bool {
+    let u = ffi.floor_f32(c.u + 0.5 as f32)
+    let v = ffi.floor_f32(c.v + 0.5 as f32)
+    let x = u as f32
+    let y = v as f32
+    let present = linalg_shims.perlin_noise3((x + 0.5 as f32) as f32, (y + 0.5 as f32) as f32, 0.5 as f32)
+    if !(present > 0.0 as f32) {
+        return false
+    }
+    let radius = (0.35 as f32)
+    let shift = 0.5 as f32 - radius
+    let dx = linalg_shims.perlin_noise3((x + 1.5 as f32) as f32, (y + 2.8 as f32) as f32, 0.5 as f32)
+    let dy = linalg_shims.perlin_noise3((x + 4.5 as f32) as f32, (y + 9.8 as f32) as f32, 0.5 as f32)
+    let du = c.u - (u + shift * dx)
+    let dv = c.v - (v + shift * dy)
+    return du * du + dv * dv < radius * radius
+}
+
+fn marble_control(i: i32) -> rec.Vec3f {
+    match i {
+        3 => { return linalg_shims.vec3_make((0.5 as f32), (0.5 as f32), (0.5 as f32)) }
+        4 => { return linalg_shims.vec3_make((0.6 as f32), (0.59 as f32), (0.58 as f32)) }
+        7 => { return linalg_shims.vec3_make((0.2 as f32), (0.2 as f32), (0.33 as f32)) }
+        _ => { return linalg_shims.vec3_make((0.58 as f32), (0.58 as f32), (0.6 as f32)) }
+    }
+}
+
+// Evaluate one of six overlapping cubic Bezier segments by de Casteljau.
+fn marble_color(sm: f32) -> rec.Vec3f {
+    let t = (0.5 as f32 + 0.5 as f32 * sm) * 6.0 as f32
+    let i = clamp_nan(ffi.floor_f32(t), 0.0 as f32, 5.0 as f32) as i32
+    let f = t - i as f32
+    let a = marble_control(i)
+    let b = marble_control(i + 1)
+    let c = marble_control(i + 2)
+    let e = marble_control(i + 3)
+    let ab = v3_lerp_t(f, a, b)
+    let bc = v3_lerp_t(f, b, c)
+    let ce = v3_lerp_t(f, c, e)
+    let abc = v3_lerp_t(f, ab, bc)
+    let bce = v3_lerp_t(f, bc, ce)
+    return linalg_shims.vec3_scale(v3_lerp_t(f, abc, bce), 1.5 as f32)
+}
+
 pub fn checker_weight(tp: usize, d: usize, p: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs) -> f32 {
     let dim: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM)
     if dim == 3 {
@@ -310,16 +370,9 @@ pub fn checker_weight(tp: usize, d: usize, p: rec.Vec3f, uv: rec.Vec2f, footprin
         let fz: f32 = checker_axis(pt.z, dtx.z, dty.z)
         return 0.5 as f32 - (((0.5 as f32 * fx) * fy) * fz)
     }
-    let coord: rec.Vec2f = eval_scaled_uv(tp, uv)
-    let us: f32 = mem.load_f32(tp + layout.PBRT_TEXTURE_U_SCALE)
-    let vs: f32 = mem.load_f32(tp + layout.PBRT_TEXTURE_V_SCALE)
-    let duv: rec.F32x4 = footprint.uv
-    let sx: f32 = duv.x * us
-    let sy: f32 = duv.z * us
-    let tx: f32 = duv.y * vs
-    let ty: f32 = duv.w * vs
-    let fs: f32 = checker_axis(coord.x, sx, sy)
-    let ft: f32 = checker_axis(coord.y, tx, ty)
+    let coord = proc_coordinates(tp, d, p, uv, footprint)
+    let fs = checker_axis(coord.u, coord.dudx, coord.dudy)
+    let ft = checker_axis(coord.v, coord.dvdx, coord.dvdy)
     return 0.5 as f32 - ((fs * ft) * 0.5 as f32)
 }
 
@@ -375,22 +428,18 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                 } else {
                     match kind {
                         2 => {
-                            let bl_uv: rec.Vec2f = eval_scaled_uv(tp, uv)
-                            let bl_su: f32 = bl_uv.x
-                            let bl_sv: f32 = bl_uv.y
-                            let bfu: f32 = ffi.floor_f32(bl_su)
-                            let bfv: f32 = ffi.floor_f32(bl_sv)
-                            let fu0: f32 = bl_su - bfu
-                            let fv0: f32 = bl_sv - bfv
-                            let fu: f32 = clamp_nan(fu0, 0.0 as f32, 1.0 as f32)
-                            let fv: f32 = clamp_nan(fv0, 0.0 as f32, 1.0 as f32)
+                            let coord = proc_coordinates(tp, d, p, uv, footprint)
+                            let w = bilerp_weights(coord)
                             let bl_c0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
                             let bl_c1: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
                             let bl_c2: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V10)
                             let bl_c3: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V11)
-                            let bl0: rec.Vec3f = v3_lerp_t(fu, bl_c0, bl_c2)
-                            let bl1: rec.Vec3f = v3_lerp_t(fu, bl_c1, bl_c3)
-                            let blr: rec.Vec3f = v3_lerp_t(fv, bl0, bl1)
+                            let a = linalg_shims.vec3_scale(bl_c0, w.x)
+                            let b = linalg_shims.vec3_scale(bl_c2, w.y)
+                            let c = linalg_shims.vec3_scale(bl_c1, w.z)
+                            let e = linalg_shims.vec3_scale(bl_c3, w.w)
+                            let ab = linalg_shims.vec3_add(a, b)
+                            let blr = linalg_shims.vec3_add(linalg_shims.vec3_add(ab, c), e)
                             return blr
                         }
                         3 => {
@@ -432,8 +481,7 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                             let mx_f0: f32 = mem.load_f32(d + layout.PBRT_PROC_TEX_DATA_P0)
                             let ma: rec.Vec3f = eval_child_rgb(texs, mx_ta, mx_c0, p, n, uv, footprint, face_idx, tid)
                             let mb: rec.Vec3f = eval_child_rgb(texs, mx_tb, mx_c1, p, n, uv, footprint, face_idx, tid)
-                            let amt0: f32 = eval_child_float(texs, mx_tc, mx_f0, p, n, uv, footprint, face_idx, tid)
-                            let amt: f32 = clamp_nan(amt0, 0.0 as f32, 1.0 as f32)
+                            let amt: f32 = eval_child_float(texs, mx_tc, mx_f0, p, n, uv, footprint, face_idx, tid)
                             let mr: rec.Vec3f = v3_lerp_t(amt, ma, mb)
                             return mr
                         }
@@ -472,47 +520,15 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                             let pm: rec.Vec3f = linalg_shims.vec3_scale(mapped_do_marble, mb_f1)
                             let fm: f32 = proc_fractal(d, footprint, mb_f1, pm, mb_i3, mb_f0, false)
                             let sm: f32 = ffi.lml_sinf(pm.y + (mb_f2 * fm))
-                            let ts: f32 = clamp_nan((0.5 as f32 * (1.0 as f32 + sm)) * 8.0 as f32, 0.0 as f32, 8.0 as f32)
-                            let tf0: f32 = ffi.floor_f32(ts)
-                            let tf: f32 = clamp_nan(tf0, 0.0 as f32, 7.0 as f32)
-                            let ti: i32 = tf as i32
-                            let frac: f32 = clamp_nan(ts - ti as f32, 0.0 as f32, 1.0 as f32)
-                            let ti_n: i32 = ti + 1
-                            let o0: i32 = ti * 3
-                            let o1: i32 = ti_n * 3
-                            let a0p: usize = data.marble_c() + o0 as u32 as i64 as usize * 4
-                            let b0p: usize = data.marble_c() + o1 as u32 as i64 as usize * 4
-                            let ar: f32 = mem.load_f32(a0p)
-                            let ag: f32 = mem.load_f32(a0p + 4)
-                            let ab: f32 = mem.load_f32(a0p + 8)
-                            let br_v: f32 = mem.load_f32(b0p)
-                            let bg: f32 = mem.load_f32(b0p + 4)
-                            let bb: f32 = mem.load_f32(b0p + 8)
-                            let mr_r: f32 = float_bits.lerp(frac, ar, br_v)
-                            let mg_r: f32 = float_bits.lerp(frac, ag, bg)
-                            let mb_r: f32 = float_bits.lerp(frac, ab, bb)
-                            let m_res: rec.Vec3f = linalg_shims.vec3_make(mr_r, mg_r, mb_r)
+                            let m_res = marble_color(sm)
                             return m_res
                         }
                         10 => {
-                            let dt_uv: rec.Vec2f = eval_scaled_uv(tp, uv)
-                            let dt_su: f32 = dt_uv.x
-                            let dt_sv: f32 = dt_uv.y
-                            let duf: f32 = ffi.floor_f32(dt_su)
-                            let dvf: f32 = ffi.floor_f32(dt_sv)
-                            let cell_u: f32 = duf + 0.5 as f32
-                            let cell_v: f32 = dvf + 0.5 as f32
-                            let n_has: f32 = linalg_shims.perlin_noise3(cell_u, cell_v, 0.5 as f32)
-                            if n_has > 0.0 as f32 {
-                                let dx_d: f32 = dt_su - cell_u
-                                let dy_d: f32 = dt_sv - cell_v
-                                let dx2: f32 = dx_d * dx_d
-                                if (dx2 + (dy_d * dy_d)) < 0.125 as f32 {
-                                    let di_ta: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_A)
-                                    let di_c0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
-                                    let di_r: rec.Vec3f = eval_child_rgb(texs, di_ta, di_c0, p, n, uv, footprint, face_idx, tid)
-                                    return di_r
-                                }
+                            let st = proc_coordinates(tp, d, p, uv, footprint)
+                            if inside_dot(st) {
+                                let di_ta = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_A)
+                                let di_c0 = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
+                                return eval_child_rgb(texs, di_ta, di_c0, p, n, uv, footprint, face_idx, tid)
                             }
                             let do_tb: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_B)
                             let do_c1: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
@@ -524,10 +540,7 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                             let dm_tb: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_B)
                             let dm_c0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
                             let dm_c1: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
-                            let dm_c2: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V10)
-                            let d_dot: f32 = linalg_shims.vec3_dot(n, dm_c2)
-                            let d_abs: f32 = ffi.fabs_f32(d_dot)
-                            let d_cl: f32 = clamp_nan(d_abs, 0.0 as f32, 1.0 as f32)
+                            let d_cl = direction_weight(d, n)
                             let da_r: rec.Vec3f = eval_child_rgb(texs, dm_ta, dm_c0, p, n, uv, footprint, face_idx, tid)
                             let db_r: rec.Vec3f = eval_child_rgb(texs, dm_tb, dm_c1, p, n, uv, footprint, face_idx, tid)
                             let dm_r: rec.Vec3f = v3_lerp_t(d_cl, db_r, da_r)
@@ -644,8 +657,7 @@ fn proc_tex_eval_float_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv
                     }
                     let tc: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_C)
                     let p0: f32 = mem.load_f32(d + layout.PBRT_PROC_TEX_DATA_P0)
-                    let amt0: f32 = eval_child_float(texs, tc, p0, p, n, uv, footprint, face_idx, tid)
-                    let amt: f32 = clamp_nan(amt0, 0.0 as f32, 1.0 as f32)
+                    let amt: f32 = eval_child_float(texs, tc, p0, p, n, uv, footprint, face_idx, tid)
                     let mr: f32 = float_bits.lerp(amt, t0, t1)
                     return mr
                 }

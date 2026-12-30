@@ -1671,6 +1671,32 @@ check_red:
 
 def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
+    # Independent FP64 values for the transformed texture probes.
+    patterns = iter((
+        "f0x3FDB9C84EF4784D2",  # direction-float
+        "f0xC026DE45E353F7CE",  # bilerp-uv-float
+        "f0xC01B4D664BFF6B16",  # bilerp-planar-float
+        "f0x3FEB4E182609ECB1",  # bilerp-spherical-float
+        "f0xBFF84AA997E5E845",  # bilerp-cylindrical-float
+        "f0x3FB1EB851EB851EC",  # dots-planar-float
+        "f0x3FB1EB851EB851EC",  # dots-uv-float
+        "f0x3FDAC7586FC254E8",  # checkerboard-planar-float
+        "f0x3FC233E5FF07D838",  # checkerboard-cylindrical-float
+        "f0x3FB1EB851EB851EC",  # checkerboard-spherical-float
+        "f0x3FC233E5FF07D838",  # checker3-float
+        "f0x3FDF5F410540FA9D",  # wrinkled
+        "f0xBFD217573EFEBDE1",  # fbm
+        "f0x3FF8000000000000",  # mix
+        "f0x3FEAD7F7B3782945",  # marble
+        "f0x3FDED38496E34850",  # direction-spectrum
+        "f0x4012DA09A346F704",  # bilerp-planar-spectrum
+    ))
+    start = s.index("@pattern_values = ")
+    end = s.index("\n]", start)
+    values = re.sub(r"f0x[0-9A-F]+", lambda _: next(patterns), s[start:end])
+    if next(patterns, None) is not None:
+        raise RuntimeError("gen_fp64: missing transformed texture reference")
+    s = s[:start] + values + s[end:]
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(s, "  %k_sz64 = icmp eq i64 %hsz, 64", "  %k_sz64 = icmp uge i64 %hsz, 64", "test_phase6.ll HotBLP sizeof")
     s = must_replace(s, "%shift = fcmp oeq double %z, f0x3E64000000000000",
@@ -3645,6 +3671,24 @@ def keep_float_literals(s: str, function: str, *values: float) -> str:
     return s[:start] + body + s[end:]
 
 
+def patch_textures_proc_ll(text: str) -> str:
+    s = generic_transform(text)
+    s = keep_float_literals(s, "proc_fractal", 1.99, 0.3, 0.7)
+    # The partial turbulence octave uses 0.2, the residual octaves use 0.2f.
+    s = must_replace(s, "%mean = fmul double %o, f0x3FC999999999999A",
+                     "%mean = fmul double %o, f0x3FC99999A0000000", "turbulence tail")
+    s = keep_float_literals(s, "proc_tex_eval_rec", 0.1)
+    s = keep_float_literals(s, "marble_control", 0.6, 0.2)
+    # v4 computes each integer-cell noise argument in float, then widens it.
+    return must_replace(
+        s, "  %value = fadd double %cell, %offset",
+        """  %c = fptrunc double %cell to float
+  %d = fptrunc double %offset to float
+  %sum = fadd float %c, %d
+  %value = fpext float %sum to double""", "polka dot cell offset"
+    )
+
+
 def patch_bxdf_ll(text: str) -> str:
     s = generic_transform(text)
     s = keep_float_literals(s, "tr_is_smooth", 1e-3)
@@ -4724,6 +4768,8 @@ def patch_scene_ll(text: str) -> str:
 
 def patch_parser_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "ptr @k_variation, double f0x3FC999999999999A)",
+                     "ptr @k_variation, double f0x3FC99999A0000000)", "marble default variation")
     s = must_replace(s, "ptr @k_eta, double f0x3FF547AE147AE148)",
                      "ptr @k_eta, double f0x3FF547AE20000000)", "subsurface default eta")
     # CPU v4 promotes the float MLT defaults even in a double build.
@@ -5426,6 +5472,7 @@ def main() -> None:
         "lib/core/bssrdf.ll": lambda t: patch_bssrdf_ll(t).replace("f0x3FA99999A0000000", "f0x3FA999999999999A"),
         "lib/core/bvh.ll": patch_bvh_ll,
         "lib/core/intersection.ll": patch_intersection_ll,
+        "lib/core/textures_proc.ll": patch_textures_proc_ll,
         "lib/core/bxdf.ll": patch_bxdf_ll,
         "lib/core/animated.ll": patch_animated_ll,
         "lib/core/film_camera.ll": patch_film_camera_ll,

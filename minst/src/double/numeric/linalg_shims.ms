@@ -750,7 +750,33 @@ pub fn xform_scale(sx: f64, sy: f64, sz: f64, out: usize) {
 }
 
 pub fn xform_rotate_deg(theta_deg: f64, axis: rec.Vec3f, out: usize) {
-    ffi.lml_xform_rotate_deg_f64(theta_deg, axis, out)
+    // Match the scalar Rotate construction, including the diagonal expression.
+    let angle = (3.14159265358979323846 as f64 / 180.0 as f64) * theta_deg
+    let s = ffi.lml_sin(angle)
+    let c = ffi.lml_cos(angle)
+    let a = shading_normalize(axis)
+    let d = 1.0 as f64 - c
+    let xx = a.x * a.x
+    let yy = a.y * a.y
+    let zz = a.z * a.z
+    let xy = a.x * a.y * d
+    let xz = a.x * a.z * d
+    let yz = a.y * a.z * d
+    let xs = a.x * s
+    let ys = a.y * s
+    let zs = a.z * s
+    let dx = xx + (1.0 as f64 - xx) * c
+    let dy = yy + (1.0 as f64 - yy) * c
+    let dz = zz + (1.0 as f64 - zz) * c
+    let r0 = rec.F64x4 { x: dx, y: xy - zs, z: xz + ys, w: 0.0 }
+    let r1 = rec.F64x4 { x: xy + zs, y: dy, z: yz - xs, w: 0.0 }
+    let r2 = rec.F64x4 { x: xz - ys, y: yz + xs, z: dz, w: 0.0 }
+    let r3 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    codec.write_f64x4(out, r0)
+    codec.write_f64x4(out + 32, r1)
+    codec.write_f64x4(out + 64, r2)
+    codec.write_f64x4(out + 96, r3)
+    mat4_transpose(out, out + layout.TRANSFORM_INVERSE)
 }
 
 pub fn xform_mul(t1: usize, t2: usize, out: usize) {

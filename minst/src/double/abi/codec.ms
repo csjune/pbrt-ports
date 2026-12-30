@@ -1110,7 +1110,7 @@ pub fn write_pbrt_prepared_bsdf(address: usize, value: rec.PbrtPreparedBSDF) {
 }
 
 pub fn read_pbrt_proc_tex_data(address: usize) -> rec.PbrtProcTexData {
-    return rec.PbrtProcTexData { tex_a: mem.load_i32(address), tex_b: mem.load_i32(address + 4), tex_c: mem.load_i32(address + 8), octaves_or_dim: mem.load_i32(address + 12), c0: read_vec3f(address + 16), c1: read_vec3f(address + 40), v10: read_vec3f(address + 64), v11: read_vec3f(address + 88), p0: mem.load_f64(address + 112), p1: mem.load_f64(address + 120), p2: mem.load_f64(address + 128), p3: mem.load_f64(address + 136), texture_from_render: read_square_matrix4(address + 160) }
+    return rec.PbrtProcTexData { tex_a: mem.load_i32(address), tex_b: mem.load_i32(address + 4), tex_c: mem.load_i32(address + 8), octaves_or_dim: mem.load_i32(address + 12), c0: read_vec3f(address + 16), c1: read_vec3f(address + 40), v10: read_vec3f(address + 64), v11: read_vec3f(address + 88), p0: mem.load_f64(address + 112), p1: mem.load_f64(address + 120), p2: mem.load_f64(address + 128), p3: mem.load_f64(address + 136), texture_from_render: read_square_matrix4(address + 160), mapping_u: read_vec3f(address + 288), mapping_v: read_vec3f(address + 312), mapping_kind: mem.load_i32(address + 336) }
 }
 
 pub fn write_pbrt_proc_tex_data(address: usize, value: rec.PbrtProcTexData) {
@@ -1127,6 +1127,9 @@ pub fn write_pbrt_proc_tex_data(address: usize, value: rec.PbrtProcTexData) {
     mem.store_f64(address + 128, value.p2)
     mem.store_f64(address + 136, value.p3)
     write_square_matrix4(address + 160, value.texture_from_render)
+    write_vec3f(address + 288, value.mapping_u)
+    write_vec3f(address + 312, value.mapping_v)
+    mem.store_i32(address + 336, value.mapping_kind)
 }
 
 pub fn read_pbrt_ray_diff(address: usize) -> rec.PbrtRayDiff {

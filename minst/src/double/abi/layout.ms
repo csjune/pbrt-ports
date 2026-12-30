@@ -1206,7 +1206,7 @@ pub const PBRT_PROC_TEX_DATA_P0: usize = 112
 pub const PBRT_PROC_TEX_DATA_P1: usize = 120
 pub const PBRT_PROC_TEX_DATA_P2: usize = 128
 pub const PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER: usize = 160
-pub const PBRT_PROC_TEX_DATA_SIZE: usize = 288
+pub const PBRT_PROC_TEX_DATA_SIZE: usize = 352
 
 pub const PBRT_PROC_TEX_DATA47_C0: usize = 16
 pub const PBRT_PROC_TEX_DATA47_C1: usize = 40

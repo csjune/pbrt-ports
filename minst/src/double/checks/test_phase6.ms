@@ -586,14 +586,66 @@ fn t_p6_image_scale() {
     p6_end()
 }
 
+// v4 CPU Evaluate at a fixed point. The first 14 declarations are
+// scalar textures and the final three are sampled at 420 nm.
+fn pattern_value(texs: usize, i: i32) -> f64 {
+    let p = rec.Vec3f { x: -1.5, y: -0.875, z: -1.75 }
+    let n = rec.Vec3f { x: 0.6, y: 0.0, z: 0.8 }
+    let uv = rec.Vec2f { x: 0.4375, y: -0.4375 }
+    let d = rec.TextureDiffs {
+        uv: rec.F64x4 { x: 0.015625, y: -0.0078125, z: 0.03125, w: 0.015625 },
+        dpdx: rec.Vec3f { x: 0.015625, y: 0.015625, z: -0.0078125 },
+        dpdy: rec.Vec3f { x: 0.015625, y: -0.03125, z: 0.015625 }
+    }
+    if i < 14 {
+        return procedural.proc_tex_eval_float_diff(texs, i, p, n, uv, d, 0)
+    }
+    let wl = rec.F64x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+    let cs = spectrum.colorspace_srgb()
+    let f = texture_albedo.texture_albedo(texs, i, cs, rec.zero_vec3f(), p, n, uv, d, 0, wl)
+    return f.x
+}
+
+fn t_p6_patterns() {
+    p6_begin(mem.literal("phase6/transformed_patterns"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/pattern-grid.pbrt"), sc)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    let parsed = status != 0 && count == 17
+    p6_check(parsed)
+    if parsed {
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        p6_check(pattern_value(texs, 0) == mem.f64_from_bits(0x3FDB9C84EF4784D2)) // direction-float
+        p6_check(pattern_value(texs, 1) == mem.f64_from_bits(0xC026DE45E353F7CE)) // bilerp-uv-float
+        p6_check(pattern_value(texs, 2) == mem.f64_from_bits(0xC01B4D664BFF6B16)) // bilerp-planar-float
+        p6_check(pattern_value(texs, 3) == mem.f64_from_bits(0x3FEB4E182609ECB1)) // bilerp-spherical-float
+        p6_check(pattern_value(texs, 4) == mem.f64_from_bits(0xBFF84AA997E5E845)) // bilerp-cylindrical-float
+        p6_check(pattern_value(texs, 5) == mem.f64_from_bits(0x3FB1EB851EB851EC)) // dots-planar-float
+        p6_check(pattern_value(texs, 6) == mem.f64_from_bits(0x3FB1EB851EB851EC)) // dots-uv-float
+        p6_check(pattern_value(texs, 7) == mem.f64_from_bits(0x3FDAC7586FC254E8)) // checkerboard-planar-float
+        p6_check(pattern_value(texs, 8) == mem.f64_from_bits(0x3FC233E5FF07D838)) // checkerboard-cylindrical-float
+        p6_check(pattern_value(texs, 9) == mem.f64_from_bits(0x3FB1EB851EB851EC)) // checkerboard-spherical-float
+        p6_check(pattern_value(texs, 10) == mem.f64_from_bits(0x3FC233E5FF07D838)) // checker3-float
+        p6_check(pattern_value(texs, 11) == mem.f64_from_bits(0x3FDF5F410540FA9D)) // wrinkled
+        p6_check(pattern_value(texs, 12) == mem.f64_from_bits(0xBFD217573EFEBDE1)) // fbm
+        p6_check(pattern_value(texs, 13) == mem.f64_from_bits(0x3FF8000000000000)) // mix
+        p6_check(pattern_value(texs, 14) == mem.f64_from_bits(0x3FEAD7F7B3782945)) // marble
+        p6_check(pattern_value(texs, 15) == mem.f64_from_bits(0x3FDED38496E34850)) // direction-spectrum
+        p6_check(pattern_value(texs, 16) == mem.f64_from_bits(0x4012DA09A346F704)) // bilerp-planar-spectrum
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_tex() {
     let texs: usize = mem.stack(1056, 8)
-    let pdata: usize = mem.stack(2880, 32)
+    let pdata: usize = mem.stack(3520, 32)
     let ptex_2: usize = mem.stack(layout.PBRT_PTEX_SIZE, 8)
     let dm_mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
     p6_begin(mem.literal("phase6/textures_proc_and_ptex"))
     mem.fill(texs, 0, 1056 as i64 as usize)
-    mem.fill(pdata, 0, 2880 as i64 as usize)
+    mem.fill(pdata, 0, 10 as usize * layout.PBRT_PROC_TEX_DATA_SIZE)
     let c00: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
     let c11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
     let cred: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
@@ -1855,6 +1907,7 @@ pub fn test_phase6_all() {
     t_p6_mats()
     t_p6_image_scale()
     t_p6_tex()
+    t_p6_patterns()
     t_p6_cam_lights()
     t_p6_nvdb_med()
     t_p6_disp_fmt()

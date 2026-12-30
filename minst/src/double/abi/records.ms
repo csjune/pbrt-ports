@@ -1406,10 +1406,13 @@ pub type PbrtProcTexData {
     pub p2: f64
     pub p3: f64
     pub texture_from_render: SquareMatrix4
+    pub mapping_u: Vec3f
+    pub mapping_v: Vec3f
+    pub mapping_kind: i32
 }
 
 pub fn zero_pbrt_proc_tex_data() -> PbrtProcTexData {
-    return PbrtProcTexData { tex_a: 0, tex_b: 0, tex_c: 0, octaves_or_dim: 0, c0: zero_vec3f(), c1: zero_vec3f(), v10: zero_vec3f(), v11: zero_vec3f(), p0: 0.0, p1: 0.0, p2: 0.0, p3: 0.0, texture_from_render: zero_square_matrix4() }
+    return PbrtProcTexData { tex_a: 0, tex_b: 0, tex_c: 0, octaves_or_dim: 0, c0: zero_vec3f(), c1: zero_vec3f(), v10: zero_vec3f(), v11: zero_vec3f(), p0: 0.0, p1: 0.0, p2: 0.0, p3: 0.0, texture_from_render: zero_square_matrix4(), mapping_u: zero_vec3f(), mapping_v: zero_vec3f(), mapping_kind: 0 }
 }
 
 pub type PbrtRayDiff {

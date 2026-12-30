@@ -21,13 +21,17 @@ fn child_albedo(texs: usize, parent: i32, id: i32, space: usize, fallback: rec.V
     return r
 }
 
+fn weighted(c: rec.F64x4, w: f64) -> rec.F64x4 {
+    return vec.fmul_f64x4(c, rec.F64x4 { x: w, y: w, z: w, w: w })
+}
+
 pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, p: rec.Vec3f, n: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, face_idx: i32, lams: rec.F64x4) -> rec.F64x4 {
     let have: bool = texs != 0
     var color: rec.Vec3f = rec.zero_vec3f()
     if have && (tid >= 0) {
         let tp: usize = texs + tid as usize * layout.PBRT_TEXTURE_SIZE
         let kind: i32 = mem.load_i32(tp)
-        if (kind - 3) as u32 <= 2 as u32 {
+        if (kind - 2) as u32 <= 3 as u32 || kind == 10 || kind == 11 {
             let d: usize = mem.load_usize(tp + layout.PBRT_TEXTURE_EXTRA)
             if d != 0 {
                 let a: i32 = mem.load_i32(d)
@@ -36,6 +40,32 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
                 let b0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
                 var w: f64 = 0.0
                 match kind {
+                    2 => {
+                        let coord = procedural.proc_coordinates(tp, d, p, uv, footprint)
+                        let weights = procedural.bilerp_weights(coord)
+                        let v10 = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V10)
+                        let v11 = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_V11)
+                        let s00 = weighted(materials.albedo_in_space(space, a0, lams), weights.x)
+                        let s10 = weighted(materials.albedo_in_space(space, v10, lams), weights.y)
+                        let s01 = weighted(materials.albedo_in_space(space, b0, lams), weights.z)
+                        let s11 = weighted(materials.albedo_in_space(space, v11, lams), weights.w)
+                        let top = vec.fadd_f64x4(s00, s10)
+                        return vec.fadd_f64x4(vec.fadd_f64x4(top, s01), s11)
+                    }
+                    10 => {
+                        let st = procedural.proc_coordinates(tp, d, p, uv, footprint)
+                        if procedural.inside_dot(st) {
+                            return child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
+                        }
+                        return child_albedo(texs, tid, b, space, b0, p, n, uv, footprint, face_idx, lams)
+                    }
+                    11 => {
+                        let amount = procedural.direction_weight(d, n)
+                        let va = child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
+                        let vb = child_albedo(texs, tid, b, space, b0, p, n, uv, footprint, face_idx, lams)
+                        let first = weighted(va, amount)
+                        return vec.fadd_f64x4(first, weighted(vb, 1.0 as f64 - amount))
+                    }
                     4 => {
                         let k: f64 = procedural.eval_child_float(texs, b, b0.x, p, n, uv, footprint, face_idx, tid)
                         if k == 0.0 {
@@ -97,6 +127,9 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
             }
         }
         let rgb: rec.Vec3f = procedural.proc_tex_eval_rec(texs, tid, p, n, uv, footprint, face_idx)
+        if kind == 9 {
+            return materials.albedo_in_space(spectrum.colorspace_srgb(), rgb, lams)
+        }
         color = rgb
     } else {
         color = fallback

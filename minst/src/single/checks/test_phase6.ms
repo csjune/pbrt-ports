@@ -587,14 +587,66 @@ fn t_p6_image_scale() {
     p6_end()
 }
 
+// v4 CPU Evaluate at a fixed point. The first 14 declarations are
+// scalar textures and the final three are sampled at 420 nm.
+fn pattern_value(texs: usize, i: i32) -> f32 {
+    let p = rec.Vec3f { x: -1.5, y: -0.875, z: -1.75 }
+    let n = rec.Vec3f { x: 0.6, y: 0.0, z: 0.8 }
+    let uv = rec.Vec2f { x: 0.4375, y: -0.4375 }
+    let d = rec.TextureDiffs {
+        uv: rec.F32x4 { x: 0.015625, y: -0.0078125, z: 0.03125, w: 0.015625 },
+        dpdx: rec.Vec3f { x: 0.015625, y: 0.015625, z: -0.0078125 },
+        dpdy: rec.Vec3f { x: 0.015625, y: -0.03125, z: 0.015625 }
+    }
+    if i < 14 {
+        return procedural.proc_tex_eval_float_diff(texs, i, p, n, uv, d, 0)
+    }
+    let wl = rec.F32x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+    let cs = spectrum.colorspace_srgb()
+    let f = texture_albedo.texture_albedo(texs, i, cs, rec.zero_vec3f(), p, n, uv, d, 0, wl)
+    return f.x
+}
+
+fn t_p6_patterns() {
+    p6_begin(mem.literal("phase6/transformed_patterns"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/pattern-grid.pbrt"), sc)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    let parsed = status != 0 && count == 17
+    p6_check(parsed)
+    if parsed {
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        p6_check(pattern_value(texs, 0) == mem.f32_from_bits(0x3EDCE427)) // direction-float
+        p6_check(pattern_value(texs, 1) == mem.f32_from_bits(0xC136F230)) // bilerp-uv-float
+        p6_check(pattern_value(texs, 2) == mem.f32_from_bits(0xC0DA6B33)) // bilerp-planar-float
+        p6_check(pattern_value(texs, 3) == mem.f32_from_bits(0x3F5A70C1)) // bilerp-spherical-float
+        p6_check(pattern_value(texs, 4) == mem.f32_from_bits(0xBFC2554B)) // bilerp-cylindrical-float
+        p6_check(pattern_value(texs, 5) == mem.f32_from_bits(0x3D8F5C29)) // dots-planar-float
+        p6_check(pattern_value(texs, 6) == mem.f32_from_bits(0x3D8F5C29)) // dots-uv-float
+        p6_check(pattern_value(texs, 7) == mem.f32_from_bits(0x3ED63B16)) // checkerboard-planar-float
+        p6_check(pattern_value(texs, 8) == mem.f32_from_bits(0x3E11A260)) // checkerboard-cylindrical-float
+        p6_check(pattern_value(texs, 9) == mem.f32_from_bits(0x3D8F5C29)) // checkerboard-spherical-float
+        p6_check(pattern_value(texs, 10) == mem.f32_from_bits(0x3E11A260)) // checker3-float
+        p6_check(pattern_value(texs, 11) == mem.f32_from_bits(0x3EFAFA07)) // wrinkled
+        p6_check(pattern_value(texs, 12) == mem.f32_from_bits(0xBE90BAB8)) // fbm
+        p6_check(pattern_value(texs, 13) == mem.f32_from_bits(0x3FC00000)) // mix
+        p6_check(pattern_value(texs, 14) == mem.f32_from_bits(0x3F56BFCA)) // marble
+        p6_check(pattern_value(texs, 15) == mem.f32_from_bits(0x3EF69C27)) // direction-spectrum
+        p6_check(pattern_value(texs, 16) == mem.f32_from_bits(0x4096D050)) // bilerp-planar-spectrum
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_tex() {
     let texs: usize = mem.stack(768, 8)
-    let pdata: usize = mem.stack(1440, 16)
+    let pdata: usize = mem.stack(1760, 16)
     let ptex_2: usize = mem.stack(layout.PBRT_PTEX_SIZE, 8)
     let dm_mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
     p6_begin(mem.literal("phase6/textures_proc_and_ptex"))
     mem.fill(texs, 0, 768 as i64 as usize)
-    mem.fill(pdata, 0, 1440 as i64 as usize)
+    mem.fill(pdata, 0, 10 as usize * layout.PBRT_PROC_TEX_DATA_SIZE)
     let c00: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 0.0 as f32)
     let c11: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 1.0 as f32, 1.0 as f32)
     let cred: rec.Vec3f = linalg_shims.vec3_make(1.0 as f32, 0.0 as f32, 0.0 as f32)
@@ -1856,6 +1908,7 @@ pub fn test_phase6_all() {
     t_p6_mats()
     t_p6_image_scale()
     t_p6_tex()
+    t_p6_patterns()
     t_p6_cam_lights()
     t_p6_nvdb_med()
     t_p6_disp_fmt()

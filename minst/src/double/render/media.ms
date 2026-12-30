@@ -175,7 +175,8 @@ fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f
     let dy_nz: bool = dy < 0.0 || dy > 0.0
     let dz_nz: bool = dz < 0.0 || dz > 0.0
     let d_nz: bool = (dx_nz || dy_nz) || dz_nz
-    if !((vok_all && tm_ok) && d_nz) {
+    // An all-parallel cloud ray stays in the closed box if its origin is inside.
+    if !(vok_all && tm_ok && (cloud || d_nz)) {
         return 0
     }
     let vdz = vec.oeq_f64x4_to_flagx4(vd, rec.zero_f64x4())

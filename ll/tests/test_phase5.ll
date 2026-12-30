@@ -1141,6 +1141,8 @@ entry:
   ret void
 }
 
+@n_p5_stationary = private unnamed_addr constant [28 x i8] c"phase5/cloud_stationary_ray\00"
+declare { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f, float) nounwind memory(none)
 @n_p5_closed = private unnamed_addr constant [30 x i8] c"phase5/cloud_closed_intervals\00"
 @n_p5_overflow = private unnamed_addr constant [28 x i8] c"phase5/medium_slab_overflow\00"
 declare float @lml_next_float_up(float) nounwind memory(none)
@@ -1234,8 +1236,41 @@ entry:
   call void @p5_chk(i1 %homogeneous)
   call void @p5_end()
 
-  call void @p5_begin(ptr @n_p5_overflow)
+  call void @p5_begin(ptr @n_p5_stationary)
   store i32 3, ptr %med, align 4
+  %center = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %center, %struct.Vec3f zeroinitializer, float 3.0, <4 x float> %lams, ptr %iter)
+  %still = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vs = extractvalue %struct.MajorantSeg %still, 3
+  %los = extractvalue %struct.MajorantSeg %still, 0
+  %his = extractvalue %struct.MajorantSeg %still, 1
+  %valids = icmp eq i32 %vs, 1
+  %starts = fcmp oeq float %los, 0.0
+  %ends = fcmp oeq float %his, 3.0
+  call void @p5_chk(i1 %valids)
+  call void @p5_chk(i1 %starts)
+  call void @p5_chk(i1 %ends)
+
+  ; The sampler normalizes the same ray to a single point on the face.
+  %mr = call { %struct.Vec3f, float } @pbrt_normalize_majorant_ray(%struct.Vec3f zeroinitializer, float 3.0)
+  %rd = extractvalue { %struct.Vec3f, float } %mr, 0
+  %tmax = extractvalue { %struct.Vec3f, float } %mr, 1
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %face, %struct.Vec3f %rd, float %tmax, <4 x float> %lams, ptr %iter)
+  %normalized = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vn = extractvalue %struct.MajorantSeg %normalized, 3
+  %hin = extractvalue %struct.MajorantSeg %normalized, 1
+  %validn = icmp eq i32 %vn, 1
+  %endn = fcmp oeq float %hin, 0.0
+  call void @p5_chk(i1 %validn)
+  call void @p5_chk(i1 %endn)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %out, %struct.Vec3f %rd, float 3.0, <4 x float> %lams, ptr %iter)
+  %outside = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vo = extractvalue %struct.MajorantSeg %outside, 3
+  %gone = icmp eq i32 %vo, 0
+  call void @p5_chk(i1 %gone)
+  call void @p5_end()
+
+  call void @p5_begin(ptr @n_p5_overflow)
   ; On the face, a nonzero subnormal direction gives 0/d = 0.
   %tiny = call float @lml_next_float_up(float 0.0)
   %grazing = call %struct.Vec3f @pbrt_vec3_make(float %tiny, float 0.0, float 1.0)

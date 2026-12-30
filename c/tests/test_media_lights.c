@@ -637,17 +637,107 @@ static void test_majorant_extreme_directions(void) {
     EXPECT_TRUE(xf_inv_point(&xf, vec3(PBRT_F(0.5), 0, 1)).x == PBRT_F(0.5));
 }
 
-typedef struct NvdbFirstEvent {
+typedef struct MediumFirstEvent {
     Vec3f p;
     PbrtMediumProps props;
     Float majorant;
-} NvdbFirstEvent;
+} MediumFirstEvent;
 
-static bool nvdb_capture_event(Vec3f p, PbrtMediumProps props, SampledSpectrum majorant,
+static bool medium_capture_event(Vec3f p, PbrtMediumProps props, SampledSpectrum majorant,
                                SampledSpectrum tr, void *raw) {
     (void)tr;
-    *(NvdbFirstEvent *)raw = (NvdbFirstEvent){p, props, majorant[0]};
+    *(MediumFirstEvent *)raw = (MediumFirstEvent){p, props, majorant[0]};
     return false;
+}
+
+static void test_cloud_medium(void) {
+    /* v4 DNoise(.5,.5,.5) and CloudMedium::SamplePoint for default,
+     * unperturbed and custom clouds at (.375,.625,.125). */
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Vec3f gradient = {-0x1.06b44f11ec8f2p+0, 0x1.74bc171dd0a13p-1, 0x1.5b12c37b6774bp-2};
+    const Float density[] = {0x1.8319e30fc3ee8p-2, 0x1.66643c2ed68b7p-2, 0x1.3cb403489e4f8p-2};
+    const Float start = 0x1.ffffffffffff4p-1;
+    const Float tiny = 0x1p-1074;
+#else
+    const Vec3f gradient = {-0x1.06b458p+0f, 0x1.74bc1ep-1f, 0x1.5b12c8p-2f};
+    const Float density[] = {0x1.831b66p-2f, 0x1.66643ap-2f, 0x1.3cb25p-2f};
+    const Float start = 0x1.ffffe8p-1f;
+    const Float tiny = 0x1p-149f;
+#endif
+    Vec3f dn = pbrt_dnoise3(vec3(0.5f, 0.5f, 0.5f));
+    EXPECT_TRUE(dn.x == gradient.x && dn.y == gradient.y && dn.z == gradient.z);
+    Transform tr = xf_compose(xf_translate(vec3(-3, 4, 2)), xf_scale(2, 0.5f, 4));
+    Bounds3f bounds = bounds3f_make(vec3(0, 0, 0), vec3(1, 1, 1));
+    PbrtMedium m;
+    pbrt_medium_init_cloud(&m, tr, bounds, pbrt_spec_param_const(1), pbrt_spec_param_const(2),
+                           -0.375f, 1, 1, 5);
+    SampledWavelengths swl = make_fixed_swl(0.5f);
+    Vec3f p = xf_point(&tr, vec3(0.375f, 0.625f, 0.125f));
+    PbrtMediumProps mp = pbrt_medium_sample_point(&m, p, &swl);
+    EXPECT_TRUE(!pbrt_medium_is_emissive(&m) && mp.g == -0.375f);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(mp.sigma_a[i] == density[0] && mp.sigma_s[i] == 2 * density[0]);
+        EXPECT_TRUE(mp.Le[i] == 0);
+    }
+    m.cloud_wispiness = 0;
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, p, &swl).sigma_a[0] == density[1]);
+    m.cloud_wispiness = -1;
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, p, &swl).sigma_a[0] == density[1]);
+    m.cloud_density = 1.75f;
+    m.cloud_wispiness = 0.625f;
+    m.cloud_frequency = 3.25f;
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, p, &swl).sigma_a[0] == density[2]);
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, xf_point(&tr, vec3(0, 0, 0)), &swl).sigma_a[0] == 1);
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, xf_point(&tr, vec3(1, 1, 1)), &swl).sigma_a[0] == 0);
+
+    Ray ray = {p, vec3(0, 0, 1), 0, 0};
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 7, 99);
+    MediumFirstEvent event = {};
+    pbrt_sample_t_maj(&m, ray, 1, 0, &rng, &swl, medium_capture_event, &event);
+    EXPECT_TRUE(event.majorant == 3 && event.props.sigma_a[0] == density[2]);
+    EXPECT_TRUE(event.props.sigma_s[0] == 2 * density[2] && event.props.g == -0.375f);
+    m.cloud_density = 0;
+    EXPECT_TRUE(pbrt_medium_sample_point(&m, xf_point(&tr, vec3(0, 0.25f, 0)), &swl).sigma_a[0] == 0.5f);
+
+    /* The clipped majorant is independent of the point density. */
+    PbrtRayMajIter it;
+    PbrtRayMajSeg seg = {};
+    ray = (Ray){vec3(-5, 4.125f, 4.5f), vec3(2, 0, 0), 0, 0};
+    pbrt_medium_sample_ray(&m, ray, 3, &swl, &it);
+    EXPECT_TRUE(!it.is_dda && pbrt_ray_maj_next(&it, &seg));
+    EXPECT_TRUE(seg.t_min == start && seg.t_max == 2 && seg.sigma_maj[0] == 3);
+    EXPECT_TRUE(!pbrt_ray_maj_next(&it, &seg));
+    pbrt_medium_sample_ray(&m, ray, 0.5f, &swl, &it);
+    EXPECT_TRUE(!pbrt_ray_maj_next(&it, &seg));
+    ray.o.y = 5;
+    pbrt_medium_sample_ray(&m, ray, 3, &swl, &it);
+    EXPECT_TRUE(!pbrt_ray_maj_next(&it, &seg));
+
+    m.render_from_medium = xf_identity();
+    ray = (Ray){vec3(0, 0.5f, 0.5f), vec3(tiny, 0, 1), 0, 0};
+    pbrt_medium_sample_ray(&m, ray, 1, &swl, &it);
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg) && seg.t_min == 0 && seg.t_max > 0);
+
+    /* An outward ray on a closed face still draws once, with no collision. */
+    ray.d = vec3(-1, 0, 0);
+    pbrt_medium_sample_ray(&m, ray, 1, &swl, &it);
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg) && seg.t_min == 0 && seg.t_max == 0);
+    EXPECT_TRUE(!pbrt_ray_maj_next(&it, &seg));
+    PbrtRNG expected = rng;
+    (void)pbrt_rng_float(&expected);
+    event = (MediumFirstEvent){};
+    SampledSpectrum trans = pbrt_sample_t_maj(&m, ray, 1, 0, &rng, &swl, medium_capture_event, &event);
+    EXPECT_TRUE(rng.state == expected.state && trans[0] == 1 && event.majorant == 0);
+
+    ray.o = vec3(0.5f, 0.5f, 0.5f);
+    ray.d = vec3(0, 0, 0);
+    pbrt_medium_sample_ray(&m, ray, 3, &swl, &it);
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg) && seg.t_min == 0 && seg.t_max == 3);
+    (void)pbrt_rng_float(&expected);
+    trans = pbrt_sample_t_maj(&m, ray, 3, 0, &rng, &swl, medium_capture_event, &event);
+    EXPECT_TRUE(rng.state == expected.state && trans[0] == 1 && event.majorant == 0);
+    pbrt_medium_destroy(&m);
 }
 
 static CNanoVdbGrid *make_medium_grid(f64 scale, f64 tx, f32 offset, f32 slope, bool peak) {
@@ -692,8 +782,8 @@ static void test_nvdb_translated_maps(void) {
         EXPECT_TRUE(mp.sigma_a[0] == d && spec_is_zero(mp.Le - le));
         Ray ray = ray_make(p, vec3(1, 0, 0), 0, 0);
         PbrtRNG rng = pbrt_rng_make(1, 2);
-        NvdbFirstEvent event = {};
-        (void)pbrt_sample_t_maj(&m, ray, PBRT_F(0.001), 0, &rng, &swl, nvdb_capture_event, &event);
+        MediumFirstEvent event = {};
+        (void)pbrt_sample_t_maj(&m, ray, PBRT_F(0.001), 0, &rng, &swl, medium_capture_event, &event);
         EXPECT_TRUE(event.p.x == p.x && event.props.sigma_s[0] == d);
         EXPECT_TRUE(spec_is_zero(event.props.Le - le));
         EXPECT_TRUE(event.majorant >= 2 * d);
@@ -731,9 +821,9 @@ static void test_nvdb_cell_boundaries(void) {
         Vec3f p = vec3(cell/2, ((Float)y + PBRT_F(0.5)) * cell, cell/2);
         EXPECT_TRUE(pbrt_medium_sample_point(&m, p, &swl).sigma_a[0] == 0);
         PbrtRNG actual = pbrt_rng_make(1, 2), expected = actual;
-        NvdbFirstEvent event = {};
+        MediumFirstEvent event = {};
         Ray ray = ray_make(p, vec3(1, 0, 0), 0, 0);
-        (void)pbrt_sample_t_maj(&m, ray, cell/4, PBRT_F(0.001), &actual, &swl, nvdb_capture_event, &event);
+        (void)pbrt_sample_t_maj(&m, ray, cell/4, PBRT_F(0.001), &actual, &swl, medium_capture_event, &event);
         if (y == 39) (void)pbrt_rng_float(&expected);
         EXPECT_TRUE(actual.state == expected.state);
         EXPECT_TRUE(event.majorant == (y == 39 ? 6 : 0));
@@ -3718,6 +3808,7 @@ int c_main(int argc, char **argv) {
 
     TEST_RUN(fog_spectra);
     TEST_RUN(homogeneous_medium);
+    TEST_RUN(cloud_medium);
     TEST_RUN(uniform_grid_medium);
     TEST_RUN(grid_boundary_and_ray_inverse);
     TEST_RUN(emitter_normal_cones);

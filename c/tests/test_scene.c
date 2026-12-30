@@ -1266,6 +1266,70 @@ static void test_crop_precision_and_bounds(void) {
     pbrt_scene_destroy(&scene);
 }
 
+static void test_medium_cloud(void) {
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
+        "MakeNamedMedium \"sky\" \"string type\" \"cloud\"\n"
+        "MediumInterface \"\" \"sky\"\n"
+        "Camera \"perspective\"\n"
+        "WorldBegin\n"
+        "AttributeBegin\n"
+        "    Translate -3 4 2\n"
+        "    Scale 2 0.5 4\n"
+        "    MakeNamedMedium \"bank\" \"string type\" \"cloud\"\n"
+        "        \"point3 p0\" [2 2 2] \"point3 p1\" [-1 -1 -1]\n"
+        "        \"float density\" 1.75 \"float wispiness\" 0.625 \"float frequency\" 3.25\n"
+        "        \"spectrum sigma_a\" [400 0.125 500 0.5 600 1 700 1.25]\n"
+        "        \"rgb sigma_s\" [0.25 0.75 1.5] \"float g\" -0.375\n"
+        "        \"float scale\" 0 \"rgb Le\" [1 1 1]\n"
+        "AttributeEnd\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = {.quiet = true};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "cloud.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.camera.medium_id, 0);
+    EXPECT_EQ_I64(scene.media.count, 2);
+    if (scene.media.count != 2) {
+        pbrt_scene_destroy(&scene);
+        return;
+    }
+    const PbrtMedium *sky = &scene.media.items[0], *bank = &scene.media.items[1];
+    EXPECT_TRUE(sky->kind == PBRT_MEDIUM_CLOUD && bank->kind == PBRT_MEDIUM_CLOUD);
+    EXPECT_TRUE(sky->bounds.pmin.x == 0 && sky->bounds.pmax.z == 1);
+    EXPECT_TRUE(bank->bounds.pmin.y == -1 && bank->bounds.pmax.y == 2);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float d0 = 0x1.68c0e3aba6f27p-4, d1 = 0x1.3cb403489e4f8p-2;
+#else
+    const Float d0 = 0x1.68b8fep-4f, d1 = 0x1.3cb25p-2f;
+#endif
+    const SampledWavelengths swl = {.lambda = {400, 500, 600, 700}};
+    PbrtMediumProps def = pbrt_medium_sample_point(sky, vec3(0.5f, 0.5f, 0.5f), &swl);
+    EXPECT_TRUE(def.sigma_a[0] == d0 && def.sigma_s[0] == d0 && def.g == 0);
+
+    /* Local (.375,.625,.125). The bounds clip rays without renormalizing
+     * the density coordinates. v4 ignores scale and Le for clouds. */
+    Vec3f p = vec3(-2.25f, 4.3125f, 2.5f);
+    PbrtMediumProps mp = pbrt_medium_sample_point(bank, p, &swl);
+    EXPECT_TRUE(mp.g == -0.375f && !pbrt_medium_is_emissive(bank));
+    SampledSpectrum sa = {0.125f, 0.5f, 1, 1.25f};
+    PbrtSpecParam rgb = pbrt_spec_param_rgb_unbounded(pbrt_colorspace_get(PBRT_CS_SRGB),
+                                                       vec3(0.25f, 0.75f, 1.5f));
+    SampledSpectrum ss = pbrt_spec_param_sample_tabulated(&rgb, &swl);
+    Ray ray = {p, vec3(1, 0, 0), 0, 1};
+    PbrtRayMajIter it;
+    PbrtRayMajSeg seg = {};
+    pbrt_medium_sample_ray(bank, ray, 1, &swl, &it);
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg));
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(mp.sigma_a[i] == sa[i] * d1 && mp.sigma_s[i] == ss[i] * d1);
+        EXPECT_TRUE(mp.Le[i] == 0 && seg.sigma_maj[i] == sa[i] + ss[i]);
+    }
+    pbrt_spec_param_destroy(&rgb);
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_medium_emission(void) {
     const char *src =
         "Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\n"
@@ -1839,6 +1903,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(mix_name_keys);
         TEST_RUN(crop_precision_and_bounds);
         TEST_RUN(mipmap_cache_precision);
+        TEST_RUN(medium_cloud);
         TEST_RUN(medium_emission);
         TEST_RUN(scene_seed_precedence);
         TEST_RUN(mlt_float_defaults);

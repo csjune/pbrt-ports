@@ -1,5 +1,5 @@
 /*
- * geo/media.h — Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid),
+ * geo/media.h — Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid, Cloud),
  * 3D DDA MajorantGrid, Ratio/Delta Tracking (SampleT_maj with #535 NaN/zero guards),
  * and Lightweight Self-Contained Spectrum Descriptors (PbrtSpecParam).
  *
@@ -128,14 +128,15 @@ void pbrt_homo_maj_iter_init(PbrtRayMajIter *it, Float t_min, Float t_max,
 bool pbrt_ray_maj_next(PbrtRayMajIter *it, PbrtRayMajSeg *out_seg);
 
 /* ============================================================================
- * 3. Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid)
+ * 3. Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid, Cloud)
  * ============================================================================ */
 
 typedef enum PbrtMediumKind : u8 {
     PBRT_MEDIUM_HOMOGENEOUS = 0,
     PBRT_MEDIUM_UNIFORM_GRID,
     PBRT_MEDIUM_NANOVDB,
-    PBRT_MEDIUM_RGB_GRID
+    PBRT_MEDIUM_RGB_GRID,
+    PBRT_MEDIUM_CLOUD
 } PbrtMediumKind;
 
 /* Pre-baked RGBUnbounded voxel for RGBGridMedium (avoids 9.4 MiB LUT on hot path) */
@@ -207,6 +208,9 @@ typedef struct PbrtMedium {
     PbrtBakedRGBVoxel   *rgb_sigma_a;    /* optional nx * ny * nz */
     PbrtBakedRGBVoxel   *rgb_sigma_s;    /* optional nx * ny * nz */
     PbrtBakedRGBVoxel   *rgb_le;         /* optional nx * ny * nz */
+
+    /* Procedural cloud parameters in medium space. */
+    Float            cloud_density, cloud_wispiness, cloud_frequency;
 } PbrtMedium;
 
 /* Measured subsurface scattering preset lookup (47 pbrt-v4 presets) */
@@ -216,6 +220,10 @@ bool pbrt_medium_get_scattering_preset(const char *name, PbrtSpecParam *out_sigm
 /* Constructors & Destructor */
 void pbrt_medium_init_homogeneous(PbrtMedium *m, PbrtSpecParam sigma_a, PbrtSpecParam sigma_s,
                                   Float sigma_scale, PbrtSpecParam Le, Float le_scale, Float g);
+
+void pbrt_medium_init_cloud(PbrtMedium *m, Transform render_from_medium, Bounds3f bounds,
+                            PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, Float g,
+                            Float density, Float wispiness, Float frequency);
 
 /* Copies input grid arrays into owned buffers and builds MajorantGrid.
  * Optional pointers (temperature, le_scale_grid) may be nullptr.
@@ -329,7 +337,7 @@ typedef struct PbrtTrackingHit {
 /* The collision point also seeds direct lighting. Divide each component,
  * rescaling first only if a finite direction lost its length when squared. */
 PBRT_INLINE PbrtTrackingRay pbrt_tracking_ray(Ray r, Float t_max) {
-    if (!(t_max > 0)) return (PbrtTrackingRay){};
+    if (!(t_max >= 0)) return (PbrtTrackingRay){};
     Float len2 = v3_len_sq(r.d), scale = 1;
     if (len2 < PBRT_MIN_NORMAL || cf_isinf(len2)) {
         scale = v3_max_comp(v3_abs(r.d));

@@ -10,7 +10,7 @@
 //   - Phase 2 Parallel Materializer: CameraTransform (camera_world/world/camera), deduplicated
 //     parallel loading of streaming MIPMaps, Ptex, NanoVDB, measured .bsdf, and PLY meshes,
 //     parallel BFS displacement (`ply.displace`), all 13 float + 13 spectrum textures,
-//     all 13 materials, all 4 media, all 9 lights + 4 light samplers, all 4 cameras, 3 films,
+//     all 13 materials, all 5 media, all 9 lights + 4 light samplers, all 4 cameras, 3 films,
 //     5 filters, 7 samplers, 10 integrators, CWBVH8 & KdTree accelerators, Vertex Drop
 //     (`compact_meshes`), pure-interface flagging, and ray-differential skip pre-analysis
 //   - Runtime Scene Query API for all CPU/Wavefront integrators:
@@ -3788,7 +3788,7 @@ fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
 }
 
 // ============================================================================
-// 8. Phase 2: Build All 4 Participating Media
+// 8. Phase 2: Build Participating Media
 // ============================================================================
 
 fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
@@ -3836,6 +3836,27 @@ fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
             const scale = pl.getOneFloat("scale", 1.0);
             const g = pl.getOneFloat("g", 0.0);
             med_opt = media.Medium.initHomogeneous(sa, ss, scale, le, le_scale, g);
+        } else if (std.mem.eql(u8, pm.type_name, "cloud")) {
+            var sa = if (try extractSpecParam(b, pl, "sigma_a", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1);
+            errdefer sa.deinit(alloc);
+            const ss = if (try extractSpecParam(b, pl, "sigma_s", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1);
+            // CloudMedium has no separate extinction scale or emission.
+            med_opt = media.Medium.initCloud(.{
+                .render_from_medium = rfm,
+                .bounds = Bounds3.init(pl.getOnePoint3("p0", Vec3.zero()), pl.getOnePoint3("p1", Vec3.splat(1))),
+                .sigma_a = sa,
+                .sigma_s = ss,
+                .g = pl.getOneFloat("g", 0),
+                .density = pl.getOneFloat("density", 1),
+                .wispiness = pl.getOneFloat("wispiness", 1),
+                .frequency = pl.getOneFloat("frequency", 5),
+            });
         } else if (std.mem.eql(u8, pm.type_name, "uniformgrid")) {
             var nx = pl.getOneInt("nx", 1);
             var ny = pl.getOneInt("ny", 1);
@@ -6542,6 +6563,58 @@ test "cropwindow rounds at film precision and rejects empty pixel bounds" {
     try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, valid, "crop.pbrt", .{
         .crop_window = .{ .pmin = Vec2.init(0, 0.25), .pmax = Vec2.init(1, 0.25) },
     }, &perr));
+}
+
+test "CloudMedium parsing keeps the camera link and ignores unrelated scale and Le" {
+    const t = std.testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 4 "integer yresolution" 4
+        \\MakeNamedMedium "sky" "string type" "cloud"
+        \\MediumInterface "" "sky"
+        \\Camera "perspective"
+        \\WorldBegin
+        \\AttributeBegin
+        \\    Translate -3 4 2
+        \\    Scale 2 0.5 4
+        \\    MakeNamedMedium "bank" "string type" "cloud"
+        \\        "point3 p0" [2 2 2] "point3 p1" [-1 -1 -1]
+        \\        "float density" 1.75 "float wispiness" 0.625 "float frequency" 3.25
+        \\        "spectrum sigma_a" [400 0.125 500 0.5 600 1 700 1.25]
+        \\        "rgb sigma_s" [0.25 0.75 1.5] "float g" -0.375
+        \\        "float scale" 0 "rgb Le" [1 1 1]
+        \\AttributeEnd
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(t.allocator, src, "cloud.pbrt", .{ .quiet = true }, &perr);
+    defer scene.deinit();
+    try t.expectEqual(@as(i32, 0), scene.camera.medium_id);
+    try t.expectEqual(@as(usize, 2), scene.media.items.items.len);
+    const sky = &scene.media.items.items[0];
+    const bank = &scene.media.items.items[1];
+    try t.expect(sky.* == .cloud and bank.* == .cloud);
+    try t.expect(sky.cloud.bounds.pmin.x == 0 and sky.cloud.bounds.pmax.z == 1);
+    try t.expect(bank.cloud.bounds.pmin.y == -1 and bank.cloud.bounds.pmax.y == 2);
+    const d0: Float = if (Float == f64) 0x1.68c0e3aba6f27p-4 else 0x1.68b8fep-4;
+    const d1: Float = if (Float == f64) 0x1.3cb403489e4f8p-2 else 0x1.3cb25p-2;
+    const swl = spec.SampledWavelengths{ .lambda = .{ 400, 500, 600, 700 } };
+    const def = sky.samplePoint(Vec3.splat(0.5), &swl);
+    try t.expect(def.sigma_a[0] == d0 and def.sigma_s[0] == d0 and def.g == 0);
+
+    // Local (.375,.625,.125). The bounds clip rays without renormalizing
+    // the density coordinates. v4 ignores scale and Le for clouds.
+    const p = Vec3.init(-2.25, 4.3125, 2.5);
+    const mp = bank.samplePoint(p, &swl);
+    try t.expect(mp.g == -0.375 and !bank.isEmissive());
+    const sa = spec.SampledSpectrum{ 0.125, 0.5, 1, 1.25 };
+    var rgb = media.SpecParam.rgbUnbounded(spec.getColorSpace(.srgb), Vec3.init(0.25, 0.75, 1.5));
+    defer rgb.deinit(t.allocator);
+    const ss = rgb.sampleTabulated(&swl);
+    var it = bank.sampleRay(Ray.init(p, Vec3.init(1, 0, 0), 0, 1), 1, &swl);
+    const seg = it.next().?;
+    try t.expectEqual(sa * spec.specSplat(d1), mp.sigma_a);
+    try t.expectEqual(ss * spec.specSplat(d1), mp.sigma_s);
+    try t.expectEqual(spec.specZero(), mp.Le);
+    try t.expectEqual(sa + ss, seg.sigma_maj);
 }
 
 test "medium emission uses filtered temperatures and per-voxel light spectra" {

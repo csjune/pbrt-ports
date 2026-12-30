@@ -1,4 +1,4 @@
-// zig/src/geo/media.zig — Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid),
+// zig/src/geo/media.zig — Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid, Cloud),
 // 3D DDA MajorantGrid, HGPhaseFunction, MediumInterface, Ratio/Delta Tracking (#535 safe),
 // Fused Achromatic NanoVDB Fast Paths, and Lightweight Spectral Descriptors (SpecParam).
 //
@@ -9,6 +9,7 @@ const m = @import("../sys/math.zig");
 const vm = @import("../core/vecmath.zig");
 const xf = @import("../core/transform.zig");
 const spec = @import("../core/spectrum.zig");
+const texture = @import("../core/texture.zig");
 const sampling = @import("../core/sampling.zig");
 const spec_data = @import("../data/spectrum_data.zig");
 const nanovdb = @import("../codec/nanovdb.zig");
@@ -593,11 +594,15 @@ pub const RayBoundsT = struct {
 
 /// Safe NaN/zero-direction ray-AABB slab intersection clipped to [0, ray_tmax].
 pub fn boundsIntersectT(b: Bounds3, ro: Vec3, rd: Vec3, ray_tmax: Float) ?RayBoundsT {
+    return mediumBoundsIntersect(b, ro, rd, ray_tmax, false);
+}
+
+fn mediumBoundsIntersect(b: Bounds3, ro: Vec3, rd: Vec3, ray_tmax: Float, closed: bool) ?RayBoundsT {
     if (!m.cfIsfinite(ro.x) or !m.cfIsfinite(ro.y) or !m.cfIsfinite(ro.z) or
         !m.cfIsfinite(rd.x) or !m.cfIsfinite(rd.y) or !m.cfIsfinite(rd.z) or
-        !(ray_tmax > 0.0) or
+        !(ray_tmax >= 0.0) or
         !(b.pmin.x <= b.pmax.x and b.pmin.y <= b.pmax.y and b.pmin.z <= b.pmax.z) or
-        (rd.x == 0.0 and rd.y == 0.0 and rd.z == 0.0))
+        (!closed and rd.x == 0.0 and rd.y == 0.0 and rd.z == 0.0))
     {
         return null;
     }
@@ -617,8 +622,9 @@ pub fn boundsIntersectT(b: Bounds3, ro: Vec3, rd: Vec3, ray_tmax: Float) ?RayBou
             continue;
         }
         const inv_d = 1.0 / d[a];
-        var t_near = (p0[a] - o[a]) * inv_d;
-        var t_far = (p1[a] - o[a]) * inv_d;
+        // A nonzero subnormal direction may overflow its reciprocal.
+        var t_near = if (m.cfIsinf(inv_d)) (p0[a] - o[a]) / d[a] else (p0[a] - o[a]) * inv_d;
+        var t_far = if (m.cfIsinf(inv_d)) (p1[a] - o[a]) / d[a] else (p1[a] - o[a]) * inv_d;
         if (m.cfIsnan(t_near) or m.cfIsnan(t_far)) return null;
         if (t_near > t_far) {
             const tmp = t_near;
@@ -631,7 +637,7 @@ pub fn boundsIntersectT(b: Bounds3, ro: Vec3, rd: Vec3, ray_tmax: Float) ?RayBou
         if (t_far < t1) t1 = t_far;
         if (t0 > t1) return null;
     }
-    if (!(t0 < t1) or !m.cfIsfinite(t0)) return null;
+    if ((!closed and !(t0 < t1)) or !m.cfIsfinite(t0)) return null;
     return .{ .t0 = t0, .t1 = t1 };
 }
 
@@ -657,7 +663,7 @@ pub const HomogeneousMajorantIterator = struct {
     }
 
     pub inline fn next(self: *HomogeneousMajorantIterator) ?RayMajorantSegment {
-        if (self.called or !(self.t_min < self.t_max)) return null;
+        if (self.called or !(self.t_min <= self.t_max)) return null;
         self.called = true;
         return .{
             .t_min = self.t_min,
@@ -1099,6 +1105,7 @@ pub const MediumKind = enum(u8) {
     uniform_grid,
     nanovdb,
     rgb_grid,
+    cloud,
 };
 
 pub const MediumProperties = struct {
@@ -1203,6 +1210,66 @@ pub const HomogeneousMedium = struct {
         const sa = self.sigma_a.sampleTabulated(swl) * sc;
         const ss = self.sigma_s.sampleTabulated(swl) * sc;
         return HomogeneousMajorantIterator.init(0.0, t_max, sa + ss);
+    }
+};
+
+/// A cloud uses a single constant majorant inside its transformed bounds.
+pub const CloudMedium = struct {
+    render_from_medium: Transform = Transform.identity(),
+    bounds: Bounds3 = Bounds3.init(Vec3.zero(), Vec3.splat(1)),
+    sigma_a: SpecParam = SpecParam.constant(1),
+    sigma_s: SpecParam = SpecParam.constant(1),
+    g: Float = 0,
+    density: Float = 1,
+    wispiness: Float = 1,
+    frequency: Float = 5,
+
+    pub fn deinit(self: *CloudMedium, allocator: std.mem.Allocator) void {
+        self.sigma_a.deinit(allocator);
+        self.sigma_s.deinit(allocator);
+        self.* = .{};
+    }
+
+    fn densityAt(self: *const CloudMedium, p: Vec3) Float {
+        var pp = p.scale(self.frequency);
+        if (self.wispiness > 0) {
+            var weight: Float = @as(f32, 0.05) * self.wispiness;
+            var frequency: Float = 10;
+            for (0..2) |_| {
+                pp = pp.add(texture.dnoise3(pp.scale(frequency)).scale(weight));
+                weight *= 0.5;
+                frequency *= @as(f32, 1.99);
+            }
+        }
+        var d: Float = 0;
+        var weight: Float = 0.5;
+        var frequency: Float = 1;
+        for (0..5) |_| {
+            d += weight * texture.noise3(pp.scale(frequency));
+            weight *= 0.5;
+            frequency *= @as(f32, 1.99);
+        }
+        // Altitude is the actual medium-space height, not a bounds offset.
+        d = types.fclamp((1 - p.y) * 4.5 * self.density * d, 0, 1);
+        return types.fclamp(d + 2 * types.fmax(0, 0.5 - p.y), 0, 1);
+    }
+
+    pub fn samplePoint(self: *const CloudMedium, p: Vec3, swl: *const SampledWavelengths) MediumProperties {
+        const d = spec.specSplat(self.densityAt(self.render_from_medium.applyInvPoint(p)));
+        return .{
+            .sigma_a = d * self.sigma_a.sampleTabulated(swl),
+            .sigma_s = d * self.sigma_s.sampleTabulated(swl),
+            .g = self.g,
+        };
+    }
+
+    pub fn sampleRay(self: *const CloudMedium, ray: Ray, t_max_in: Float, swl: *const SampledWavelengths) RayMajorantIterator {
+        var t_max = t_max_in;
+        const ray_m = self.render_from_medium.applyInvRayTMax(ray, &t_max);
+        const hit = mediumBoundsIntersect(self.bounds, ray_m.o, ray_m.d, t_max, true) orelse return RayMajorantIterator.empty();
+        const sigma_t = self.sigma_a.sampleTabulated(swl) + self.sigma_s.sampleTabulated(swl);
+        // A hit exactly at tMax still consumes a draw in SampleT_maj.
+        return .{ .homogeneous = .{ .t_min = hit.t0, .t_max = hit.t1, .sigma_maj = sigma_t, .called = false } };
     }
 };
 
@@ -1431,7 +1498,7 @@ pub const TrackingRay = struct {
     inv_length: Float = 0.0,
 
     pub inline fn init(r: Ray, t_max: Float) TrackingRay {
-        if (!(t_max > 0)) return .{};
+        if (!(t_max >= 0)) return .{};
         var d = r.d;
         var len2 = d.lenSq();
         var scale: Float = 1;
@@ -2326,12 +2393,13 @@ pub const RGBGridMedium = struct {
     }
 };
 
-/// Polymorphic Participating Medium (tagged union of all 4 medium types).
+/// Polymorphic Participating Medium (tagged union of all 5 medium types).
 pub const Medium = union(MediumKind) {
     homogeneous: HomogeneousMedium,
     uniform_grid: UniformGridMedium,
     nanovdb: NanoVdbMedium,
     rgb_grid: RGBGridMedium,
+    cloud: CloudMedium,
 
     pub fn initHomogeneous(
         sigma_a: SpecParam,
@@ -2342,6 +2410,13 @@ pub const Medium = union(MediumKind) {
         g: Float,
     ) Medium {
         return .{ .homogeneous = HomogeneousMedium.init(sigma_a, sigma_s, sigma_scale, Le, le_scale, g) };
+    }
+
+    pub fn initCloud(params: CloudMedium) Medium {
+        var cloud = params;
+        cloud.sigma_a.bake();
+        cloud.sigma_s.bake();
+        return .{ .cloud = cloud };
     }
 
     pub fn initUniformGrid(allocator: std.mem.Allocator, params: UniformGridMedium.InitParams) !Medium {
@@ -2386,6 +2461,7 @@ pub const Medium = union(MediumKind) {
             .uniform_grid => |*u| u.deinit(allocator),
             .nanovdb => |*n| n.deinit(allocator),
             .rgb_grid => |*r| r.deinit(allocator),
+            .cloud => |*c| c.deinit(allocator),
         }
     }
 
@@ -2395,6 +2471,7 @@ pub const Medium = union(MediumKind) {
             .uniform_grid => |*u| u.isEmissive(),
             .nanovdb => |*n| n.isEmissive(),
             .rgb_grid => |*r| r.isEmissive(),
+            .cloud => false,
         };
     }
 
@@ -2404,6 +2481,7 @@ pub const Medium = union(MediumKind) {
             .uniform_grid => |*u| u.samplePoint(p, swl),
             .nanovdb => |*n| n.samplePoint(p, swl),
             .rgb_grid => |*r| r.samplePoint(p, swl),
+            .cloud => |*c| c.samplePoint(p, swl),
         };
     }
 
@@ -2413,6 +2491,7 @@ pub const Medium = union(MediumKind) {
             .uniform_grid => |*u| u.sampleRay(ray, t_max, swl),
             .nanovdb => |*n| n.sampleRay(ray, t_max, swl),
             .rgb_grid => |*r| r.sampleRay(ray, t_max, swl),
+            .cloud => |*c| c.sampleRay(ray, t_max, swl),
         };
     }
 
@@ -2572,8 +2651,12 @@ fn sampleTMajGeneric(
 ) SampledSpectrum {
     // SampleT_maj's rounded collision position seeds the direct-light RNG.
     const normalized = TrackingRay.init(ray_in, t_max_in);
-    if (!(normalized.t_max > 0))
-        return spec.specSplat(1.0);
+    if (!(normalized.t_max > 0)) {
+        // A stationary point in a cloud has a closed zero-length interval.
+        if (med.* != .cloud or !(t_max_in >= 0) or !m.cfIsfinite(ray_in.d.x) or
+            !m.cfIsfinite(ray_in.d.y) or !m.cfIsfinite(ray_in.d.z))
+            return spec.specSplat(1.0);
+    }
 
     var t_max = normalized.t_max;
     var ray = ray_in;
@@ -3109,6 +3192,97 @@ const TestEvent = struct {
         return false;
     }
 };
+
+test "CloudMedium noise, transformed support and ratio tracking" {
+    const t = std.testing;
+    // v4 DNoise(.5,.5,.5) and SamplePoint for default, unperturbed and
+    // custom clouds at (.375,.625,.125).
+    const gradient = if (Float == f64)
+        Vec3.init(-0x1.06b44f11ec8f2p+0, 0x1.74bc171dd0a13p-1, 0x1.5b12c37b6774bp-2)
+    else
+        Vec3.init(-0x1.06b458p+0, 0x1.74bc1ep-1, 0x1.5b12c8p-2);
+    const density = if (Float == f64)
+        [_]Float{ 0x1.8319e30fc3ee8p-2, 0x1.66643c2ed68b7p-2, 0x1.3cb403489e4f8p-2 }
+    else
+        [_]Float{ 0x1.831b66p-2, 0x1.66643ap-2, 0x1.3cb25p-2 };
+    const start: Float = if (Float == f64) 0x1.ffffffffffff4p-1 else 0x1.ffffe8p-1;
+    const tiny: Float = if (Float == f64) 0x1p-1074 else 0x1p-149;
+    try t.expectEqual(gradient, texture.dnoise3(Vec3.splat(0.5)));
+    const tr = Transform.compose(Transform.translate(Vec3.init(-3, 4, 2)), Transform.scale(2, 0.5, 4));
+    var med = Medium.initCloud(.{
+        .render_from_medium = tr,
+        .sigma_s = SpecParam.constant(2),
+        .g = -0.375,
+    });
+    defer med.deinit(t.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const p = tr.applyPoint(Vec3.init(0.375, 0.625, 0.125));
+    const mp = med.samplePoint(p, &swl);
+    try t.expect(!med.isEmissive() and mp.g == -0.375);
+    try t.expectEqual(spec.specSplat(density[0]), mp.sigma_a);
+    try t.expectEqual(spec.specSplat(2 * density[0]), mp.sigma_s);
+    try t.expectEqual(spec.specZero(), mp.Le);
+    med.cloud.wispiness = 0;
+    try t.expectEqual(density[1], med.samplePoint(p, &swl).sigma_a[0]);
+    med.cloud.wispiness = -1;
+    try t.expectEqual(density[1], med.samplePoint(p, &swl).sigma_a[0]);
+    med.cloud.density = 1.75;
+    med.cloud.wispiness = 0.625;
+    med.cloud.frequency = 3.25;
+    try t.expectEqual(density[2], med.samplePoint(p, &swl).sigma_a[0]);
+    try t.expectEqual(@as(Float, 1), med.samplePoint(tr.applyPoint(Vec3.zero()), &swl).sigma_a[0]);
+    try t.expectEqual(@as(Float, 0), med.samplePoint(tr.applyPoint(Vec3.splat(1)), &swl).sigma_a[0]);
+
+    var ray = Ray.init(p, Vec3.init(0, 0, 1), 0, 0);
+    var rng = PbrtRNG.init(7, 99);
+    var event = TestEvent{};
+    _ = sampleTMaj(&med, ray, 1, 0, &rng, &swl, &event, TestEvent.capture);
+    try t.expect(event.majorant == 3 and event.props.sigma_a[0] == density[2]);
+    try t.expect(event.props.sigma_s[0] == 2 * density[2] and event.props.g == -0.375);
+    med.cloud.density = 0;
+    try t.expectEqual(@as(Float, 0.5), med.samplePoint(tr.applyPoint(Vec3.init(0, 0.25, 0)), &swl).sigma_a[0]);
+
+    // The clipped majorant is independent of the point density.
+    ray = Ray.init(Vec3.init(-5, 4.125, 4.5), Vec3.init(2, 0, 0), 0, 0);
+    var it = med.sampleRay(ray, 3, &swl);
+    try t.expect(it == .homogeneous);
+    const seg = it.next().?;
+    try t.expectEqual(start, seg.t_min);
+    try t.expect(seg.t_max == 2 and seg.sigma_maj[0] == 3);
+    try t.expect(it.next() == null);
+    it = med.sampleRay(ray, 0.5, &swl);
+    try t.expect(it.next() == null);
+    ray.o.y = 5;
+    it = med.sampleRay(ray, 3, &swl);
+    try t.expect(it.next() == null);
+
+    med.cloud.render_from_medium = Transform.identity();
+    ray = Ray.init(Vec3.init(0, 0.5, 0.5), Vec3.init(tiny, 0, 1), 0, 0);
+    it = med.sampleRay(ray, 1, &swl);
+    const face = it.next().?;
+    try t.expect(face.t_min == 0 and face.t_max > 0);
+
+    // An outward ray on a closed face still draws once, with no collision.
+    ray.d = Vec3.init(-1, 0, 0);
+    it = med.sampleRay(ray, 1, &swl);
+    const edge = it.next().?;
+    try t.expect(edge.t_min == 0 and edge.t_max == 0);
+    try t.expect(it.next() == null);
+    var expected = rng;
+    _ = expected.nextFloat();
+    event = .{};
+    const trans = sampleTMaj(&med, ray, 1, 0, &rng, &swl, &event, TestEvent.capture);
+    try t.expect(rng.state == expected.state and trans[0] == 1 and event.majorant == 0);
+
+    ray.o = Vec3.splat(0.5);
+    ray.d = Vec3.zero();
+    it = med.sampleRay(ray, 3, &swl);
+    const stationary = it.next().?;
+    try t.expect(stationary.t_min == 0 and stationary.t_max == 3);
+    _ = expected.nextFloat();
+    const still = sampleTMaj(&med, ray, 3, 0, &rng, &swl, &event, TestEvent.capture);
+    try t.expect(rng.state == expected.state and still[0] == 1 and event.majorant == 0);
+}
 
 test "SampleT_maj preserves physical length for extreme finite directions" {
     const t = std.testing;

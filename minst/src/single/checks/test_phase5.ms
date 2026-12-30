@@ -653,8 +653,23 @@ fn test_p5_cloud_intervals() {
     p5_chk(media.medium_iter_next(iter).valid == 0)
     p5_end()
 
-    p5_begin(mem.literal("phase5/medium_slab_overflow"))
+    p5_begin(mem.literal("phase5/cloud_stationary_ray"))
     mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 3)
+    let center = rec.Vec3f { x: 0.5, y: 0.5, z: 0.5 }
+    media.medium_iter_init(med, center, rec.zero_vec3f(), 3.0, lams, iter)
+    let still = media.medium_iter_next(iter)
+    p5_chk(still.valid == 1 && still.t_min == 0.0 && still.t_max == 3.0)
+
+    // The sampler normalizes the same ray to a single point on the face.
+    let mr = media.normalize_majorant_ray(rec.zero_vec3f(), 3.0)
+    media.medium_iter_init(med, face, mr.d, mr.t_max, lams, iter)
+    let normalized = media.medium_iter_next(iter)
+    p5_chk(normalized.valid == 1 && normalized.t_min == 0.0 && normalized.t_max == 0.0)
+    media.medium_iter_init(med, outward, mr.d, 3.0, lams, iter)
+    p5_chk(media.medium_iter_next(iter).valid == 0)
+    p5_end()
+
+    p5_begin(mem.literal("phase5/medium_slab_overflow"))
     // A nonzero subnormal direction gives 0/d = 0 and d/d = 1.
     let tiny = ffi.lml_next_float_up(0.0)
     let grazing = rec.Vec3f { x: tiny, y: 0.0, z: 1.0 }

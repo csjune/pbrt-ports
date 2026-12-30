@@ -400,7 +400,9 @@ entry:
   %d_nz0 = or i1 %dx_nz, %dy_nz
   %d_nz = or i1 %d_nz0, %dz_nz
   %ok0 = and i1 %vok_all, %tm_ok
-  %ok = and i1 %ok0, %d_nz
+  ; An all-parallel cloud ray stays in the closed box if its origin is inside.
+  %dir_ok = or i1 %cloud, %d_nz
+  %ok = and i1 %ok0, %dir_ok
   br i1 %ok, label %slab, label %miss
 
 slab:

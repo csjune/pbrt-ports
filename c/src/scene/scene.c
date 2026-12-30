@@ -4,7 +4,7 @@
  *
  * Implements full PBRT-v4 scene semantics matching pbrt-v4 & pbrt-ll parity across
  * all 19 benchmark scenes (CameraWorld precision shift, all 13 textures & 13 materials,
- * all 9 lights + LightBVH, all 4 media, all shapes + parallel BFS Displace + curves +
+ * all 9 lights + LightBVH, all 5 media, all shapes + parallel BFS Displace + curves +
  * LoopSubdiv + TLAS/BLAS instancing, deduplicated parallel asset preloading).
  */
 #include "scene/scene.h"
@@ -3080,7 +3080,7 @@ static void build_all_materials(SceneBuilder *b, PbrtScene *s) {
 }
 
 /* ============================================================================
- * 10. Phase 2: Build All 4 Media
+ * 10. Phase 2: Build Participating Media
  * ============================================================================ */
 
 static void build_all_media(SceneBuilder *b, PbrtScene *s) {
@@ -3128,6 +3128,21 @@ static void build_all_media(SceneBuilder *b, PbrtScene *s) {
             Float scale = pbrt_param_get_one_float(pl, "scale", PBRT_F(1.0));
             Float g     = pbrt_param_get_one_float(pl, "g", PBRT_F(0.0));
             pbrt_medium_init_homogeneous(&med, sa, ss, scale, le, le_scale, g);
+            ok = true;
+        } else if (c_streq(pm->type_name, "cloud")) {
+            PbrtSpecParam sa, ss;
+            if (!extract_spec_param(b, pl, "sigma_a", PBRT_RGB_SPEC_UNBOUNDED, cs, pm->loc, &sa, nullptr))
+                sa = pbrt_spec_param_const(1);
+            if (!extract_spec_param(b, pl, "sigma_s", PBRT_RGB_SPEC_UNBOUNDED, cs, pm->loc, &ss, nullptr))
+                ss = pbrt_spec_param_const(1);
+            Vec3f p0 = pbrt_param_get_one_point3(pl, "p0", vec3(0, 0, 0));
+            Vec3f p1 = pbrt_param_get_one_point3(pl, "p1", vec3(1, 1, 1));
+            /* CloudMedium has no separate extinction scale or emission. */
+            pbrt_medium_init_cloud(&med, rfm, bounds3f_make(p0, p1), sa, ss,
+                                   pbrt_param_get_one_float(pl, "g", 0),
+                                   pbrt_param_get_one_float(pl, "density", 1),
+                                   pbrt_param_get_one_float(pl, "wispiness", 1),
+                                   pbrt_param_get_one_float(pl, "frequency", 5));
             ok = true;
         } else if (c_streq(pm->type_name, "uniformgrid")) {
             i32 nx = pbrt_param_get_one_int(pl, "nx", 1);

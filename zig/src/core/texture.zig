@@ -648,13 +648,13 @@ pub fn noise3(p: Vec3) Float {
 }
 
 pub fn dnoise3(p: Vec3) Vec3 {
-    const delta: Float = 0.01;
+    // DNoise uses the rounded float step even in double-precision builds.
+    const delta: Float = @as(f32, 0.01);
     const n = noise3(p);
     const nx = noise3(Vec3.init(p.x + delta, p.y, p.z));
     const ny = noise3(Vec3.init(p.x, p.y + delta, p.z));
     const nz = noise3(Vec3.init(p.x, p.y, p.z + delta));
-    const inv: Float = 1.0 / delta;
-    return Vec3.init((nx - n) * inv, (ny - n) * inv, (nz - n) * inv);
+    return Vec3.init((nx - n) / delta, (ny - n) / delta, (nz - n) / delta);
 }
 
 // v4 Log2 multiplies the rounded natural logarithm by 1/log(2).

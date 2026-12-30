@@ -4,6 +4,7 @@
  * Zero-CRT freestanding C23 matching pbrt-v4 & pbrt-ll parity.
  */
 #include "geo/media.h"
+#include "core/texture.h"
 #include "data/tables.h"
 
 /* ============================================================================
@@ -372,13 +373,13 @@ void pbrt_majorant_grid_destroy(PbrtMajorantGrid *g) {
     g->res[0] = g->res[1] = g->res[2] = 0;
 }
 
-bool pbrt_bounds_intersect_t(Bounds3f b, Vec3f ro, Vec3f rd, Float ray_tmax,
-                             Float *out_t0, Float *out_t1) {
+static bool medium_bounds_intersect(Bounds3f b, Vec3f ro, Vec3f rd, Float ray_tmax,
+                                    bool closed, Float *out_t0, Float *out_t1) {
     if (!cf_isfinite(ro.x) || !cf_isfinite(ro.y) || !cf_isfinite(ro.z) ||
         !cf_isfinite(rd.x) || !cf_isfinite(rd.y) || !cf_isfinite(rd.z) ||
-        !(ray_tmax > PBRT_F(0.0)) ||
+        !(ray_tmax >= PBRT_F(0.0)) ||
         !(b.pmin.x <= b.pmax.x && b.pmin.y <= b.pmax.y && b.pmin.z <= b.pmax.z) ||
-        (rd.x == PBRT_F(0.0) && rd.y == PBRT_F(0.0) && rd.z == PBRT_F(0.0))) {
+        (!closed && rd.x == PBRT_F(0.0) && rd.y == PBRT_F(0.0) && rd.z == PBRT_F(0.0))) {
         return false;
     }
 
@@ -396,8 +397,9 @@ bool pbrt_bounds_intersect_t(Bounds3f b, Vec3f ro, Vec3f rd, Float ray_tmax,
             continue;
         }
         Float inv_d = PBRT_F(1.0) / d[a];
-        Float t_near = (p0[a] - o[a]) * inv_d;
-        Float t_far  = (p1[a] - o[a]) * inv_d;
+        /* A nonzero subnormal direction may overflow its reciprocal. */
+        Float t_near = cf_isinf(inv_d) ? (p0[a] - o[a]) / d[a] : (p0[a] - o[a]) * inv_d;
+        Float t_far  = cf_isinf(inv_d) ? (p1[a] - o[a]) / d[a] : (p1[a] - o[a]) * inv_d;
         if (cf_isnan(t_near) || cf_isnan(t_far))
             return false;
         if (t_near > t_far) {
@@ -412,11 +414,16 @@ bool pbrt_bounds_intersect_t(Bounds3f b, Vec3f ro, Vec3f rd, Float ray_tmax,
         if (t0 > t1)
             return false;
     }
-    if (!(t0 < t1) || !cf_isfinite(t0))
+    if ((!closed && !(t0 < t1)) || !cf_isfinite(t0))
         return false;
     if (out_t0) *out_t0 = t0;
     if (out_t1) *out_t1 = t1;
     return true;
+}
+
+bool pbrt_bounds_intersect_t(Bounds3f b, Vec3f ro, Vec3f rd, Float ray_tmax,
+                             Float *out_t0, Float *out_t1) {
+    return medium_bounds_intersect(b, ro, rd, ray_tmax, false, out_t0, out_t1);
 }
 
 void pbrt_homo_maj_iter_init(PbrtRayMajIter *it, Float t_min, Float t_max,
@@ -491,7 +498,7 @@ void pbrt_dda_maj_iter_init(PbrtRayMajIter *it, Ray ray, Float t_min, Float t_ma
 bool pbrt_ray_maj_next(PbrtRayMajIter *it, PbrtRayMajSeg *out_seg) {
     if (!it || !out_seg) return false;
     if (!it->is_dda) {
-        if (it->called || !(it->t_min < it->t_max))
+        if (it->called || !(it->t_min <= it->t_max))
             return false;
         it->called = true;
         out_seg->t_min = it->t_min;
@@ -834,6 +841,18 @@ void pbrt_medium_init_homogeneous(PbrtMedium *m, PbrtSpecParam sigma_a, PbrtSpec
     m->is_emissive = (le_scale > PBRT_F(0.0)) && (pbrt_spec_param_max_value(&m->Le) > PBRT_F(0.0));
 }
 
+void pbrt_medium_init_cloud(PbrtMedium *m, Transform render_from_medium, Bounds3f bounds,
+                            PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, Float g,
+                            Float density, Float wispiness, Float frequency) {
+    pbrt_medium_init_homogeneous(m, sigma_a, sigma_s, 1, pbrt_spec_param_const(0), 0, g);
+    m->kind = PBRT_MEDIUM_CLOUD;
+    m->render_from_medium = render_from_medium;
+    m->bounds = bounds;
+    m->cloud_density = density;
+    m->cloud_wispiness = wispiness;
+    m->cloud_frequency = frequency;
+}
+
 void pbrt_medium_init_uniform_grid(PbrtMedium *m, Transform render_from_medium, Bounds3f bounds,
                                    PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, Float sigma_scale,
                                    Float g, i32 nx, i32 ny, i32 nz, const Float *density,
@@ -1046,6 +1065,28 @@ void pbrt_medium_destroy(PbrtMedium *m) {
  * 6. Medium Queries: SamplePoint, SampleRay, SampleT_maj (#535 Safe)
  * ============================================================================ */
 
+/* v4 CloudMedium uses the actual medium-space height, not the normalized
+ * position in the bounds. The altitude term is added after density scaling. */
+static Float cloud_density(const PbrtMedium *m, Vec3f p) {
+    Vec3f pp = v3_scale(p, m->cloud_frequency);
+    if (m->cloud_wispiness > 0) {
+        Float weight = 0.05f * m->cloud_wispiness, frequency = 10;
+        for (i32 i = 0; i < 2; ++i) {
+            pp = v3_add(pp, v3_scale(pbrt_dnoise3(v3_scale(pp, frequency)), weight));
+            weight *= 0.5f;
+            frequency *= 1.99f;
+        }
+    }
+    Float d = 0, weight = 0.5f, frequency = 1;
+    for (i32 i = 0; i < 5; ++i) {
+        d += weight * pbrt_noise3(v3_scale(pp, frequency));
+        weight *= 0.5f;
+        frequency *= 1.99f;
+    }
+    d = cf_clamp((1 - p.y) * 4.5f * m->cloud_density * d, 0, 1);
+    return cf_clamp(d + 2 * cf_max(0, 0.5f - p.y), 0, 1);
+}
+
 PbrtMediumProps pbrt_medium_sample_point(const PbrtMedium *m, Vec3f p,
                                          const SampledWavelengths *swl) {
     PbrtMediumProps out = { spec_zero(), spec_zero(), spec_zero(), PBRT_F(0.0) };
@@ -1053,8 +1094,10 @@ PbrtMediumProps pbrt_medium_sample_point(const PbrtMedium *m, Vec3f p,
     out.g = m->g;
 
     switch (m->kind) {
-    case PBRT_MEDIUM_HOMOGENEOUS: {
-        SampledSpectrum sc = spec_splat(m->sigma_scale);
+    case PBRT_MEDIUM_HOMOGENEOUS:
+    case PBRT_MEDIUM_CLOUD: {
+        SampledSpectrum sc = spec_splat(m->kind == PBRT_MEDIUM_CLOUD
+            ? cloud_density(m, xf_inv_point(&m->render_from_medium, p)) : m->sigma_scale);
         out.sigma_a = pbrt_spec_param_sample_tabulated(&m->sigma_a, swl) * sc;
         out.sigma_s = pbrt_spec_param_sample_tabulated(&m->sigma_s, swl) * sc;
         if (m->is_emissive)
@@ -1146,18 +1189,25 @@ void pbrt_medium_sample_ray(const PbrtMedium *m, Ray ray, Float t_max,
         return;
     }
 
+    case PBRT_MEDIUM_CLOUD:
     case PBRT_MEDIUM_UNIFORM_GRID:
     case PBRT_MEDIUM_NANOVDB: {
         Ray ray_m = xf_inv_ray_tmax(&m->render_from_medium, ray, &t_max);
         Float t0 = PBRT_F(0.0), t1 = PBRT_F(0.0);
-        if (!pbrt_bounds_intersect_t(m->bounds, ray_m.o, ray_m.d, t_max, &t0, &t1)) {
+        bool cloud = m->kind == PBRT_MEDIUM_CLOUD;
+        if (!medium_bounds_intersect(m->bounds, ray_m.o, ray_m.d, t_max, cloud, &t0, &t1)) {
             pbrt_homo_maj_iter_init(out_iter, PBRT_INF, -PBRT_INF, spec_zero());
             return;
         }
         SampledSpectrum sc = spec_splat(m->sigma_scale);
         SampledSpectrum sa = pbrt_spec_param_sample_tabulated(&m->sigma_a, swl) * sc;
         SampledSpectrum ss = pbrt_spec_param_sample_tabulated(&m->sigma_s, swl) * sc;
-        pbrt_dda_maj_iter_init(out_iter, ray_m, t0, t1, &m->majorant_grid, sa + ss);
+        /* Cloud density is bounded by one. Even a hit exactly at tMax
+         * yields a segment and consumes a draw in SampleT_maj. */
+        if (cloud)
+            *out_iter = (PbrtRayMajIter){.t_min = t0, .t_max = t1, .sigma_t = sa + ss};
+        else
+            pbrt_dda_maj_iter_init(out_iter, ray_m, t0, t1, &m->majorant_grid, sa + ss);
         return;
     }
 
@@ -1527,8 +1577,12 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, Float t_max,
 
     // SampleT_maj's rounded collision position seeds the direct-light RNG.
     PbrtTrackingRay normalized = pbrt_tracking_ray(ray, t_max);
-    if (!(normalized.t_max > 0))
-        return spec_splat(PBRT_F(1.0));
+    if (!(normalized.t_max > 0)) {
+        /* A stationary point in a cloud has a closed zero-length interval. */
+        if (m->kind != PBRT_MEDIUM_CLOUD || !(t_max >= 0) || !cf_isfinite(ray.d.x) ||
+            !cf_isfinite(ray.d.y) || !cf_isfinite(ray.d.z))
+            return spec_splat(PBRT_F(1.0));
+    }
 
     t_max = normalized.t_max;
     ray.d = normalized.d;

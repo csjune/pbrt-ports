@@ -367,6 +367,7 @@ Float pbrt_noise3(Vec3f p) {
     Float x = cf_fmod(p.x, (Float)(1 << 30));
     Float y = cf_fmod(p.y, (Float)(1 << 30));
     Float z = cf_fmod(p.z, (Float)(1 << 30));
+    if (!cf_isfinite(x) || !cf_isfinite(y) || !cf_isfinite(z)) return 0;
     Float fx = cf_floor(x), fy = cf_floor(y), fz = cf_floor(z);
     i32 ix = (i32)fx, iy = (i32)fy, iz = (i32)fz;
     Float dx = x - fx, dy = y - fy, dz = z - fz;
@@ -395,13 +396,13 @@ Float pbrt_noise3(Vec3f p) {
 }
 
 Vec3f pbrt_dnoise3(Vec3f p) {
-    constexpr Float delta = PBRT_F(0.01);
+    /* DNoise uses the rounded float step even in double-precision builds. */
+    constexpr Float delta = 0.01f;
     Float n = pbrt_noise3(p);
     Float nx = pbrt_noise3(vec3(p.x + delta, p.y, p.z));
     Float ny = pbrt_noise3(vec3(p.x, p.y + delta, p.z));
     Float nz = pbrt_noise3(vec3(p.x, p.y, p.z + delta));
-    Float inv = PBRT_F(1.0) / delta;
-    return vec3((nx - n) * inv, (ny - n) * inv, (nz - n) * inv);
+    return vec3((nx - n) / delta, (ny - n) / delta, (nz - n) / delta);
 }
 
 /* v4 Log2 multiplies the rounded natural logarithm by 1/log(2). */

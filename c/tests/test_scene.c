@@ -450,11 +450,24 @@ static void test_oblique_disk_and_spot(void) {
         PbrtLightLiSample disk = pbrt_light_sample_li(&scene.lights[1 - spot_index], ctx, u, &swl, false, nullptr, nullptr);
         EXPECT_TRUE(spot.valid && disk.valid);
         Float reverse_pdf = pbrt_light_pdf_li(&scene.lights[1 - spot_index], ctx, disk.wi, false);
+        /* Sample the penumbra. Evaluation uses the ray transformed back
+           to light space and can differ from the sampled PDF by one ULP. */
+        Vec2f pos = vec2(PBRT_F(62.5) / 257, PBRT_F(238.5) / 259);
+        PbrtLightLeSample le = pbrt_light_sample_le(&scene.lights[spot_index], pos,
+            vec2(PBRT_F(247.5) / 256, 0), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid);
+        Float pdf_pos, pdf_dir;
+        pbrt_light_pdf_le_inf(&scene.lights[spot_index], le.ray, &pdf_pos, &pdf_dir);
+        EXPECT_TRUE(le.pdf_pos == 1 && pdf_pos == 0);
 #ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(le.ray.d.x == 0x1.b45000ad02a7dp-2);
+        EXPECT_TRUE(le.pdf_dir == 0x1.f265147efbf77p+0 && pdf_dir == 0x1.f265147efbf78p+0);
         EXPECT_TRUE(spot.L[0] == 0x1.025eb2003b43ep-8);
         EXPECT_TRUE(disk.p_light_err.x == 0x1.8p-52);
         EXPECT_TRUE(reverse_pdf == 0x1.6d69e4069b500p+13);
 #else
+        EXPECT_TRUE(le.ray.d.x == 0x1.b45p-2f);
+        EXPECT_TRUE(le.pdf_dir == 0x1.f26532p+0f && pdf_dir == 0x1.f26534p+0f);
         EXPECT_TRUE(spot.L[0] == 0x1.025e9cp-8f);
         EXPECT_TRUE(disk.p_light_err.x == 0x1.8p-23f);
         EXPECT_TRUE(reverse_pdf == 0x1.6d69e4p+13f);

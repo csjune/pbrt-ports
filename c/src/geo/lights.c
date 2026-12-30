@@ -126,10 +126,10 @@ Float pbrt_sample_smoothstep(Float u, Float a, Float b) {
     Float x0 = a, x1 = b;
     Float fx0 = -u;
     Float fx1 = PBRT_F(1.0) - u;
-    if (cf_fabs(fx0) < PBRT_F(1e-6)) return x0;
-    if (cf_fabs(fx1) < PBRT_F(1e-6)) return x1;
+    if (cf_fabs(fx0) < 1e-6f) return x0;
+    if (cf_fabs(fx1) < 1e-6f) return x1;
     bool start_neg = fx0 < PBRT_F(0.0);
-    Float x_mid = x0 + (x1 - x0) * (-fx0 / (fx1 - fx0));
+    Float x_mid = x0 + (x1 - x0) * -fx0 / (fx1 - fx0);
     for (i32 iter = 0; iter < 64; ++iter) {
         if (!(x0 < x_mid && x_mid < x1))
             x_mid = PBRT_F(0.5) * (x0 + x1);
@@ -140,7 +140,7 @@ Float pbrt_sample_smoothstep(Float u, Float a, Float b) {
         Float dfx = pbrt_smoothstep_pdf(x_mid, a, b);
         if (start_neg == (fx < PBRT_F(0.0))) x0 = x_mid;
         else                          x1 = x_mid;
-        if ((x1 - x0) < PBRT_F(1e-6) || cf_fabs(fx) < PBRT_F(1e-6))
+        if ((x1 - x0) < 1e-6f || cf_fabs(fx) < 1e-6f)
             return x_mid;
         x_mid = (dfx != PBRT_F(0.0)) ? (x_mid - fx / dfx) : (PBRT_F(0.5) * (x0 + x1));
     }
@@ -2425,12 +2425,11 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
             Float phi = u1.y * PBRT_F(2.0) * PBRT_PI;
             wl = pbrt_spherical_direction(st, ct, phi);
             pdf_dir = pbrt_smoothstep_pdf(ct, l->cos_total_width, l->cos_falloff_start) *
-                      sec_pdf * PBRT_INV_2PI;
+                      sec_pdf / (PBRT_F(2.0) * PBRT_PI);
         }
         if (!(pdf_dir > PBRT_F(0.0))) return out;
         Ray r_local = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), wl, time, l->medium_id);
         Ray r_world = xf_ray(&l->render_from_light, r_local);
-        r_world.d = v3_norm(r_world.d);
         out.L = spot_eval_i(l, wl, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2621,14 +2620,14 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
     case PBRT_LIGHT_SPOT: {
         Float p[2] = { PBRT_F(1.0) - l->cos_falloff_start, (l->cos_falloff_start - l->cos_total_width) * PBRT_F(0.5) };
         Float psum = p[0] + p[1];
-        Float ct = v3_norm(xf_inv_vec(&l->render_from_light, ray.d)).z;
+        Float ct = xf_inv_vec(&l->render_from_light, ray.d).z;
         ppos = PBRT_F(0.0);
         if (psum > PBRT_F(0.0)) {
             if (ct >= l->cos_falloff_start)
-                pdir = pbrt_uniform_cone_pdf(l->cos_falloff_start) * (p[0] / psum);
+                pdir = pbrt_uniform_cone_pdf(l->cos_falloff_start) * p[0] / psum;
             else
                 pdir = pbrt_smoothstep_pdf(ct, l->cos_total_width, l->cos_falloff_start) *
-                       (p[1] / psum) * PBRT_INV_2PI;
+                       p[1] / (psum * (PBRT_F(2.0) * PBRT_PI));
         }
         break;
     }

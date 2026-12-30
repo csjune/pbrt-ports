@@ -6169,6 +6169,17 @@ test "oblique disk reverse PDF and spot penumbra match the CPU" {
     try std.testing.expectEqual(@as(Float, if (dp) 0x1.025eb2003b43ep-8 else 0x1.025e9cp-8), spot_li.L[0]);
     try std.testing.expectEqual(@as(Float, if (dp) 0x1.8p-52 else 0x1.8p-23), disk_li.p_light_err.x);
     try std.testing.expectEqual(@as(Float, if (dp) 0x1.6d69e4069b500p+13 else 0x1.6d69e4p+13), pdf);
+
+    // Evaluating a sampled ray transformed back into the light frame
+    // can differ by one ULP from the forward penumbra density.
+    const pos = Vec2.init(62.5 / 257.0, 238.5 / 259.0);
+    const le = scene.lights[spot_index].sampleLe(pos, Vec2.init(247.5 / 256.0, 0), &swl, 0, null, null);
+    try std.testing.expect(le.valid);
+    const rev = scene.lights[spot_index].pdfLeInf(le.ray);
+    try std.testing.expect(le.pdf_pos == 1 and rev.pdf_pos == 0);
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.b45000ad02a7dp-2 else 0x1.b45p-2), le.ray.d.x);
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.f265147efbf77p+0 else 0x1.f26532p+0), le.pdf_dir);
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.f265147efbf78p+0 else 0x1.f26534p+0), rev.pdf_dir);
 }
 
 test "connection transmittance normalizes once across media and clips the endpoint" {

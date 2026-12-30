@@ -132,14 +132,15 @@ pub fn smoothStepPdf(x: Float, a: Float, b: Float) Float {
 
 pub fn sampleSmoothStep(u: Float, a: Float, b: Float) Float {
     if (!(a < b)) return a;
+    const tol: Float = @as(f32, 1e-6);
     var x0 = a;
     var x1 = b;
     const fx0 = -u;
     const fx1 = 1.0 - u;
-    if (m.cfFabs(fx0) < 1e-6) return x0;
-    if (m.cfFabs(fx1) < 1e-6) return x1;
+    if (m.cfFabs(fx0) < tol) return x0;
+    if (m.cfFabs(fx1) < tol) return x1;
     const start_neg = fx0 < 0.0;
-    var x_mid = x0 + (x1 - x0) * (-fx0 / (fx1 - fx0));
+    var x_mid = x0 + (x1 - x0) * -fx0 / (fx1 - fx0);
     for (0..64) |_| {
         if (!(x0 < x_mid and x_mid < x1)) {
             x_mid = 0.5 * (x0 + x1);
@@ -154,7 +155,7 @@ pub fn sampleSmoothStep(u: Float, a: Float, b: Float) Float {
         } else {
             x1 = x_mid;
         }
-        if ((x1 - x0) < 1e-6 or m.cfFabs(fx) < 1e-6) {
+        if ((x1 - x0) < tol or m.cfFabs(fx) < tol) {
             return x_mid;
         }
         x_mid = if (dfx != 0.0) (x_mid - fx / dfx) else (0.5 * (x0 + x1));
@@ -2300,12 +2301,11 @@ pub const SpotLight = struct {
             const phi_a = u_pos.y * 2.0 * types.pi;
             wl = vm.sphericalDirection(st, ct, phi_a);
             pdf_dir = smoothStepPdf(ct, self.cos_total_width, self.cos_falloff_start) *
-                sec_pdf * types.inv_2pi;
+                sec_pdf / (2.0 * types.pi);
         }
         if (!(pdf_dir > 0.0)) return out;
         const r_local = Ray.init(Vec3.zero(), wl, time, self.medium_id);
-        var r_world = self.render_from_light.applyRay(r_local);
-        r_world.d = r_world.d.norm();
+        const r_world = self.render_from_light.applyRay(r_local);
         out.L = self.evalI(wl, swl);
         out.ray = r_world;
         out.p_light = r_world.o;
@@ -2321,14 +2321,14 @@ pub const SpotLight = struct {
             (self.cos_falloff_start - self.cos_total_width) * 0.5,
         };
         const psum = p[0] + p[1];
-        const ct = self.render_from_light.applyInvVec(ray.d).norm().z;
+        const ct = self.render_from_light.applyInvVec(ray.d).z;
         var pdir: Float = 0.0;
         if (psum > 0.0) {
             if (ct >= self.cos_falloff_start) {
-                pdir = samp.uniformConePdf(self.cos_falloff_start) * (p[0] / psum);
+                pdir = samp.uniformConePdf(self.cos_falloff_start) * p[0] / psum;
             } else {
                 pdir = smoothStepPdf(ct, self.cos_total_width, self.cos_falloff_start) *
-                    (p[1] / psum) * types.inv_2pi;
+                    p[1] / (psum * (2.0 * types.pi));
             }
         }
         return .{ .pdf_pos = 0.0, .pdf_dir = pdir };

@@ -1773,6 +1773,16 @@ check_red:
 
 def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
+    # Independent FP64 probes for glass-F11 and normalized stdillum-F2.
+    for promoted, expected in (
+        ("f0x3FFDEB9BE0000000", "f0x3FFDEB9BC99378F6"),
+        ("f0x3F942F37C0000000", "f0x3F942F368CF24F3A"),
+        ("f0x4076AB84C0000000", "f0x4076AB84CD384D26"),
+        ("f0x3FFDEB9BC0000000", "f0x3FFDEB9BC99378F6"),
+        ("f0x3F942F37E0000000", "f0x3F942F368CF24F3B"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll named spectrum padding")
+
     # Independent FP64 values for the transformed texture probes.
     patterns = iter((
         "f0x3FDB9C84EF4784D2",  # direction-float

@@ -1827,7 +1827,7 @@ norm:
   ret %struct.Vec2f %r1
 }
 
-; Named illuminants and camera responses extend the first and last knots to 359 and 831 nm.
+; FromInterleaved pads a named spectrum only where it misses the visible range.
 ; The padded end values are interpolated even though their values agree.
 define dso_local float @pbrt_scaled_interleaved_eval(ptr %pairs, i32 %nfloats, float %lam, float %scale) nounwind memory(read) {
 entry:
@@ -1840,6 +1840,11 @@ range:
   %low = fcmp olt float %lam, %first
   br i1 %low, label %before, label %check_last
 before:
+  %extend_lo = fcmp ogt float %first, 360.0
+  %within_lo = fcmp oge float %lam, 359.0
+  %pad_lo = and i1 %extend_lo, %within_lo
+  br i1 %pad_lo, label %low_pad, label %ret0
+low_pad:
   %lo = getelementptr float, ptr %pairs, i64 1
   %raw0 = load float, ptr %lo, align 4
   %v0 = fmul float %raw0, %scale
@@ -1855,6 +1860,11 @@ check_last:
   %high = fcmp ogt float %lam, %last
   br i1 %high, label %after, label %interior
 after:
+  %extend_hi = fcmp olt float %last, 830.0
+  %within_hi = fcmp ole float %lam, 831.0
+  %pad_hi = and i1 %extend_hi, %within_hi
+  br i1 %pad_hi, label %high_pad, label %ret0
+high_pad:
   %hi = getelementptr float, ptr %p, i64 1
   %raw1 = load float, ptr %hi, align 4
   %v1 = fmul float %raw1, %scale
@@ -1870,14 +1880,20 @@ ret0:
   ret float 0.0
 }
 
-; Normalize the knots before interpolating, as in PiecewiseLinearSpectrum::FromInterleaved.
-; The caller supplies 471 entries for the densely sampled illuminant.
-define dso_local %struct.Vec3f @pbrt_illuminant_xyz(ptr %pairs, i32 %nfloats, i32 %do_norm, ptr %illum471) nounwind {
+declare void @pbrt_init_named_spectrum_scales() nounwind
+
+; Normalize the knots before interpolation, including the padded ends.
+define dso_local float @pbrt_interleaved_scale(ptr %pairs, i32 %nfloats, i32 %do_norm) nounwind memory(read) {
 entry:
+  %need = icmp ne i32 %do_norm, 0
+  br i1 %need, label %measure, label %unit
+unit:
+  ret float 1.0
+measure:
   br label %y_loop
 y_loop:
-  %yi = phi i32 [ 0, %entry ], [ %yi1, %y_loop ]
-  %ysum = phi float [ 0.0, %entry ], [ %ysum1, %y_loop ]
+  %yi = phi i32 [ 0, %measure ], [ %yi1, %y_loop ]
+  %ysum = phi float [ 0.0, %measure ], [ %ysum1, %y_loop ]
   %lam_i = add i32 %yi, 360
   %lam_f = sitofp i32 %lam_i to float
   %val = call float @pbrt_scaled_interleaved_eval(ptr %pairs, i32 %nfloats, float %lam_f, float 1.0)
@@ -1890,11 +1906,16 @@ y_loop:
   %ymore = icmp slt i32 %yi1, 471
   br i1 %ymore, label %y_loop, label %scale_illum
 scale_illum:
-  %need_n0 = icmp ne i32 %do_norm, 0
   %ysum_pos = fcmp ogt float %ysum1, 0.0
-  %need_n = and i1 %need_n0, %ysum_pos
   %scale_n = fdiv float f0x42D5B6BB, %ysum1 ; CIE_Y_integral / sum(I * CIE_Y)
-  %sc = select i1 %need_n, float %scale_n, float 1.0
+  %result = select i1 %ysum_pos, float %scale_n, float 1.0
+  ret float %result
+}
+
+; The caller supplies 471 entries for the densely sampled illuminant.
+define dso_local %struct.Vec3f @pbrt_illuminant_xyz(ptr %pairs, i32 %nfloats, i32 %do_norm, ptr %illum471) nounwind {
+scale_illum:
+  %sc = call float @pbrt_interleaved_scale(ptr %pairs, i32 %nfloats, i32 %do_norm)
   br label %xyz_loop
 xyz_loop:
   %xi = phi i32 [ 0, %scale_illum ], [ %xi1, %xyz_loop ]
@@ -2006,6 +2027,7 @@ ret_fail:
 
 define dso_local void @pbrt_colorspace_init_std(ptr %srgb_bin, ptr %dcip3_bin, ptr %rec2020_bin, ptr %aces_bin) nounwind {
 entry:
+  call void @pbrt_init_named_spectrum_scales()
   ; sRGB: r=(0.64,0.33), g=(0.30,0.60), b=(0.15,0.06), D65
   %sr_r = insertvalue %struct.Vec2f { float f0x3F23D70A, float undef }, float f0x3EA8F5C3, 1
   %sr_g = insertvalue %struct.Vec2f { float f0x3E99999A, float undef }, float f0x3F19999A, 1

@@ -1362,7 +1362,7 @@ fn mat_load_eta(mp: usize) -> f64 {
 fn mat_eval_spectral_eta(mp: usize, sp_id: i32, f12: i32, lam0: f64) -> f64 {
     var v: f64 = 0.0
     if sp_id <= 88 {
-        let v_nm: f64 = spectrum_data.named_spectrum_eval(sp_id - 1, lam0)
+        let v_nm: f64 = spectrum.named_spectrum_eval(sp_id - 1, lam0)
         v = v_nm
     } else {
         if sp_id == 89 {

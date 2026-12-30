@@ -59,7 +59,7 @@ pub fn find_named_spectrum_id(name: usize) -> i32 {
     return if exit_loop == 0 { i as i32 } else { -1 }
 }
 
-// Piecewise-linear spectrum evaluation with clamped endpoints (matches v4 PiecewiseLinearSpectrum::FromInterleaved)
+// Piecewise-linear spectrum evaluation with clamped endpoints
 pub fn eval_spectrum_pairs_clamped(pairs: usize, nfloats: i32, lam: f64) -> f64 {
     let bad0: bool = pairs == 0
     let n: i32 = nfloats / 2
@@ -107,16 +107,4 @@ pub fn eval_spectrum_pairs_clamped(pairs: usize, nfloats: i32, lam: f64) -> f64 
     }
     let vl: f64 = mem.load_f64(lnp + 8)
     return vl
-}
-
-pub fn named_spectrum_eval(id: i32, lam: f64) -> f64 {
-    let lo: bool = id < 0
-    if lo || (id >= 88) {
-        return 0.0
-    }
-    let ep: usize = data.named_spectra() + id as u32 as i64 as usize * layout.PBRT_NAMED_SPEC_ENTRY_SIZE
-    let data_value: usize = mem.load_usize(ep + layout.PBRT_NAMED_SPEC_ENTRY_VALUES)
-    let cnt: i32 = mem.load_i32(ep + layout.PBRT_NAMED_SPEC_ENTRY_COUNT)
-    let r: f64 = eval_spectrum_pairs_clamped(data_value, cnt, lam)
-    return r
 }

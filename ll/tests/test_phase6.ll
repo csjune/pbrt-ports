@@ -2385,6 +2385,69 @@ entry:
   ret void
 }
 
+@t_padding = private unnamed_addr constant [30 x i8] c"phase6/named_spectrum_padding\00"
+@s_padding = private unnamed_addr constant [31 x i8] c"tests/data/named-spectrum.pbrt\00"
+@p6_f11 = private unnamed_addr constant [10 x i8] c"glass-F11\00"
+@p6_f2 = private unnamed_addr constant [12 x i8] c"stdillum-F2\00"
+
+; Reference v4 glass at the padded short end and a normalized F2 illuminant
+; at the long end. Exercise both direct lookups and the parsed material/light.
+define internal void @t_p6_named_padding() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_padding)
+  %id = call i32 @pbrt_find_named_spectrum_id(ptr @p6_f11)
+  %eta = call float @pbrt_named_spectrum_eval(i32 %id, float 360.0625)
+  %glass = fcmp oeq float %eta, f0x3FEF5CDF
+  call void @p6_check(i1 %glass)
+  %lo = call float @pbrt_named_spectrum_eval(i32 %id, float 358.0)
+  %below = fcmp oeq float %lo, 0.0
+  call void @p6_check(i1 %below)
+  %ill = call i32 @pbrt_find_named_spectrum_id(ptr @p6_f2)
+  %value = call float @pbrt_named_spectrum_eval(i32 %ill, float 782.6875)
+  %f2 = fcmp oeq float %value, f0x3CA179BE
+  call void @p6_check(i1 %f2)
+  %hi = call float @pbrt_named_spectrum_eval(i32 %ill, float 832.0)
+  %above = fcmp oeq float %hi, 0.0
+  call void @p6_check(i1 %above)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_padding, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %nm = load i32, ptr %nmp, align 4
+  %nl = load i32, ptr %nlp, align 4
+  %m_ok = icmp eq i32 %nm, 2
+  %l_ok = icmp eq i32 %nl, 1
+  %counts = and i1 %m_ok, %l_ok
+  %parsed = and i1 %ok, %counts
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %sample, label %done
+sample:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mp, align 8
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 1
+  call void @pbrt_material_bake(ptr %mat, ptr null, i32 0)
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %x = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  ; Actual hero wavelength from Kroken.
+  %bs = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 1, ptr null, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.Vec3f %z, float 0.75, %struct.Vec2f zeroinitializer, <4 x float> <float f0x43B55C26, float 480.0, float 530.0, float 680.0>)
+  %actual = extractvalue %struct.BSDFSample %bs, 4
+  %eta_ok = fcmp oeq float %actual, f0x3FEF5CDE
+  call void @p6_check(i1 %eta_ok)
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %light = load ptr, ptr %lp, align 8
+  %s = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f zeroinitializer, <4 x float> <float 360.0, float 475.0, float 550.0, float 782.0>)
+  %last = extractelement <4 x float> %s, i32 3
+  %light_ok = fcmp oeq float %last, f0x3CA179BF
+  call void @p6_check(i1 %light_ok)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_rough_glass() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3550,6 +3613,7 @@ entry:
   call void @t_p6_image_scale()
   call void @t_p6_tex()
   call void @t_p6_patterns()
+  call void @t_p6_named_padding()
   call void @t_p6_rough_glass()
   call void @t_p6_transmission()
   call void @t_p6_cam_lights()

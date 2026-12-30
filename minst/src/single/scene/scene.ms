@@ -21,7 +21,6 @@ use render.media
 use runtime.args_log
 use render.realistic_cam
 use std.native as mem
-use tables.spectrum_data
 use tables.storage as data
 
 pub fn strdup(s: usize) -> usize {
@@ -496,8 +495,8 @@ pub fn scene_blackbody(sc: usize, temperature: f32) -> usize {
 
 // Tabulate interleaved (lambda, value) pairs at 360..830 nm into an immutable
 // scene-owned PbrtEmission table (key = -1.0 so blackbody cache ignores it).
-// clamped .= 0 extends endpoints (named spectra); clamped == 0 returns 0 outside.
-pub fn scene_emission_pairs(sc: usize, pairs: usize, nfloats: i32, clamped: i32) -> usize {
+// Mode 0 uses the supplied knots, 1 extends named spectra, 2 also normalizes named illuminants.
+pub fn scene_emission_pairs(sc: usize, pairs: usize, nfloats: i32, mode: i32) -> usize {
     let bad_p: bool = pairs == 0
     let bad_n: bool = nfloats < 2
     let bad_odd: bool = (nfloats & 1) != 0
@@ -512,7 +511,9 @@ pub fn scene_emission_pairs(sc: usize, pairs: usize, nfloats: i32, clamped: i32)
     let head: usize = mem.load_usize(headp)
     let table: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.PBRT_EMISSION_SIZE as i64)
     let oom: bool = table == 0
-    let use_clamped: bool = clamped != 0
+    let use_clamped: bool = mode != 0
+    let do_norm: i32 = if mode == 2 { 1 } else { 0 }
+    let scale = spectrum.interleaved_scale(pairs, nfloats, do_norm)
     if oom {
         return 0
     }
@@ -525,7 +526,7 @@ pub fn scene_emission_pairs(sc: usize, pairs: usize, nfloats: i32, clamped: i32)
         let lambda: f32 = (i + 360) as u64 as f32
         var v: f32 = 0.0
         if use_clamped {
-            let vc: f32 = spectrum_data.eval_spectrum_pairs_clamped(pairs, nfloats, lambda)
+            let vc: f32 = spectrum.scaled_interleaved_eval(pairs, nfloats, lambda, scale)
             v = vc
         } else {
             let vz: f32 = spectrum.piecewise_linear_eval(pairs, nfloats, lambda)

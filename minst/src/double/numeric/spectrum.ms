@@ -886,7 +886,7 @@ pub fn daylight_xy(temp_k: f64) -> rec.Vec2f {
     return r1
 }
 
-// Named illuminants and camera spectra extend their first and last knots to 359 and 831 nm.
+// FromInterleaved pads a named spectrum only where it misses the visible range.
 // Equal endpoints still round during interpolation.
 pub fn scaled_interleaved_eval(pairs: usize, nfloats: i32, lam: f64, scale: f64) -> f64 {
     if pairs == 0 || nfloats < 2 {
@@ -894,20 +894,29 @@ pub fn scaled_interleaved_eval(pairs: usize, nfloats: i32, lam: f64, scale: f64)
     }
     let first = mem.load_f64(pairs)
     if lam < first {
+        if first <= 360.0 || lam < 359.0 {
+            return 0.0
+        }
         let v = mem.load_f64(pairs + 8) * scale
         return float_bits.lerp((lam - 359.0) / (first - 359.0), v, v)
     }
     let end = pairs + (nfloats - 2) as usize * 8
     let last = mem.load_f64(end)
     if lam > last {
+        if last >= 830.0 || lam > 831.0 {
+            return 0.0
+        }
         let v = mem.load_f64(end + 8) * scale
         return float_bits.lerp((lam - last) / (831.0 - last), v, v)
     }
     return scaled_piecewise_eval(pairs, nfloats, lam, scale)
 }
 
-// Normalize the knots before interpolating. illum471 stores the resulting 360..830 nm samples.
-pub fn illuminant_xyz(pairs: usize, nfloats: i32, do_norm: i32, illum471: usize) -> rec.Vec3f {
+// Normalize the knots before interpolation, including the padded ends.
+pub fn interleaved_scale(pairs: usize, nfloats: i32, do_norm: i32) -> f64 {
+    if do_norm == 0 {
+        return 1.0
+    }
     var yi: i32 = 0
     var ysum: f64 = 0.0
     var ysum1: f64 = 0.0
@@ -923,9 +932,44 @@ pub fn illuminant_xyz(pairs: usize, nfloats: i32, do_norm: i32, illum471: usize)
         yi = yi1
         ysum = ysum1
     }
-    let need_n0: bool = do_norm != 0
-    let need_n: bool = need_n0 && (ysum1 > 0.0)
-    let sc: f64 = if need_n { 106.856895 / ysum1 } else { 1.0 }
+    return if ysum1 > 0.0 { 106.856895 as f64 / ysum1 } else { 1.0 }
+}
+
+fn named_scales() -> usize {
+    return mem.static_zero(704, 8)
+}
+
+// Cache per-illuminant scales once, before worker threads start.
+fn init_named_spectrum_scales() {
+    var id: usize = 0
+    while id < 88 {
+        let ep = data.named_spectra() + id * layout.PBRT_NAMED_SPEC_ENTRY_SIZE
+        let pairs = mem.load_usize(ep + layout.PBRT_NAMED_SPEC_ENTRY_VALUES)
+        let count = mem.load_i32(ep + layout.PBRT_NAMED_SPEC_ENTRY_COUNT)
+        let norm = mem.load_i32(ep + layout.PBRT_NAMED_SPEC_ENTRY_NORMALIZATION)
+        mem.store_f64(named_scales() + id * 8, interleaved_scale(pairs, count, norm))
+        id = id + 1
+    }
+}
+
+pub fn named_spectrum_eval(id: i32, lam: f64) -> f64 {
+    if id < 0 || id >= 88 {
+        return 0.0
+    }
+    let ep = data.named_spectra() + id as usize * layout.PBRT_NAMED_SPEC_ENTRY_SIZE
+    let pairs = mem.load_usize(ep + layout.PBRT_NAMED_SPEC_ENTRY_VALUES)
+    let count = mem.load_i32(ep + layout.PBRT_NAMED_SPEC_ENTRY_COUNT)
+    var scale = mem.load_f64(named_scales() + id as usize * 8)
+    if scale == 0.0 {
+        let norm = mem.load_i32(ep + layout.PBRT_NAMED_SPEC_ENTRY_NORMALIZATION)
+        scale = interleaved_scale(pairs, count, norm)
+    }
+    return scaled_interleaved_eval(pairs, count, lam, scale)
+}
+
+// illum471 stores the resulting 360..830 nm samples.
+pub fn illuminant_xyz(pairs: usize, nfloats: i32, do_norm: i32, illum471: usize) -> rec.Vec3f {
+    let sc = interleaved_scale(pairs, nfloats, do_norm)
     var xi: i32 = 0
     var wx: f64 = 0.0
     var wy: f64 = 0.0
@@ -1017,6 +1061,7 @@ fn colorspace_init(cs: usize, r_xy: rec.Vec2f, g_xy: rec.Vec2f, b_xy: rec.Vec2f,
 }
 
 pub fn colorspace_init_std(srgb_bin: usize, dcip3_bin: usize, rec2020_bin: usize, aces_bin: usize) {
+    init_named_spectrum_scales()
     let sr_r: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.64, y: 0.0 }, 0.33)
     let sr_g: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.3, y: 0.0 }, 0.6)
     let sr_b: rec.Vec2f = vec.with_vec2f_1(rec.Vec2f { x: 0.15, y: 0.0 }, 0.06)

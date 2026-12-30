@@ -704,6 +704,38 @@ fn t_p6_transmission() {
     p6_end()
 }
 
+// v4 extended endpoints, including a Kroken hero wavelength through a parsed dielectric.
+fn t_p6_named_padding() {
+    p6_begin(mem.literal("phase6/named_spectrum_padding"))
+    let id = spectrum_data.find_named_spectrum_id(mem.literal("glass-F11"))
+    p6_check(spectrum.named_spectrum_eval(id, 360.0625) == 1.8700217008590698 as f32)
+    p6_check(spectrum.named_spectrum_eval(id, 358.0) == 0.0)
+    let ill = spectrum_data.find_named_spectrum_id(mem.literal("stdillum-F2"))
+    p6_check(spectrum.named_spectrum_eval(ill, 782.6875) == 0.019711371511220932 as f32)
+    p6_check(spectrum.named_spectrum_eval(ill, 832.0) == 0.0)
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/named-spectrum.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let nl = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    let parsed = status != 0 && nm == 2 && nl == 1
+    p6_check(parsed)
+    if parsed {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        bxdf.material_bake(mats + layout.PBRT_MATERIAL_SIZE, 0, 0)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        let wl = rec.F32x4 { x: 362.7199222754738, y: 480.0, z: 530.0, w: 680.0 }
+        let bs = bxdf.bsdf_sample_ex(mats, 1, 0, z, x, rec.zero_vec2f(), z, 0.75, rec.zero_vec2f(), wl)
+        p6_check(bs.eta == 1.8700215816497803 as f32)
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let illum = lights.light_eval_illum4(light, rec.zero_vec3f(), rec.F32x4 { x: 360.0, y: 475.0, z: 550.0, w: 782.0 })
+        p6_check(illum.w == 0.01971137337386608 as f32)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_rough_glass() {
     p6_begin(mem.literal("phase6/rough_glass"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -1490,14 +1522,14 @@ fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f32) 
     }
     let k: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
     let kid: i32 = spectrum_data.find_named_spectrum_id(mem.literal("metal-Cu-k"))
-    let raw: f32 = spectrum_data.named_spectrum_eval(kid, 550.5 as f32)
+    let raw: f32 = spectrum.named_spectrum_eval(kid, 550.5 as f32)
     p6_check(k.z == (raw / interface))
     if eta_name == 0 {
         return
     }
     let e: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
     let eid: i32 = spectrum_data.find_named_spectrum_id(eta_name)
-    let base: f32 = spectrum_data.named_spectrum_eval(eid, 410.25 as f32)
+    let base: f32 = spectrum.named_spectrum_eval(eid, 410.25 as f32)
     p6_check(e.x == (base / interface))
 }
 
@@ -2085,6 +2117,7 @@ pub fn test_phase6_all() {
     t_p6_image_scale()
     t_p6_tex()
     t_p6_patterns()
+    t_p6_named_padding()
     t_p6_rough_glass()
     t_p6_transmission()
     t_p6_cam_lights()

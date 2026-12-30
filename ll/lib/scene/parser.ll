@@ -7533,7 +7533,9 @@ spectrum_named:
   %nm_ok = and i1 %nm_ok0, %nm_even
   br i1 %nm_ok, label %spectrum_named_tab, label %fail
 spectrum_named_tab:
-  %table_nm = call ptr @pbrt_scene_emission_pairs(ptr %sc, ptr %npairs, i32 %nf, i32 1)
+  %norm_flag = load i32, ptr %sp_norm, align 4
+  %named_mode = add i32 %norm_flag, 1
+  %table_nm = call ptr @pbrt_scene_emission_pairs(ptr %sc, ptr %npairs, i32 %nf, i32 %named_mode)
   %valid_nm = icmp ne ptr %table_nm, null
   br i1 %valid_nm, label %normalize, label %fail
 spectrum_inline:

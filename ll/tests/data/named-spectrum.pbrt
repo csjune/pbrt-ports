@@ -1,0 +1,6 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+LightSource "point" "spectrum I" "stdillum-F2"
+Material "dielectric" "spectrum eta" "glass-F11"
+Shape "sphere"

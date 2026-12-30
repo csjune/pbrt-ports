@@ -12,7 +12,6 @@ use numeric.spectrum
 use render.film_camera
 use render.procedural
 use std.native as mem
-use tables.spectrum_data
 
 pub fn clamp_nan_b(v: f64, lo: f64, hi: f64) -> f64 {
     let v1: f64 = if v >= lo { v } else { lo }
@@ -1640,10 +1639,10 @@ pub fn conductor_optical_constant(mp: usize, channel: i32, lams: rec.F64x4) -> r
         return s
     }
     let id: i32 = -2 - tag
-    let v0: f64 = spectrum_data.named_spectrum_eval(id, lams.x)
-    let v1: f64 = spectrum_data.named_spectrum_eval(id, lams.y)
-    let v2: f64 = spectrum_data.named_spectrum_eval(id, lams.z)
-    let v3: f64 = spectrum_data.named_spectrum_eval(id, lams.w)
+    let v0: f64 = spectrum.named_spectrum_eval(id, lams.x)
+    let v1: f64 = spectrum.named_spectrum_eval(id, lams.y)
+    let v2: f64 = spectrum.named_spectrum_eval(id, lams.z)
+    let v3: f64 = spectrum.named_spectrum_eval(id, lams.w)
     let a: rec.F64x4 = rec.F64x4 { x: v0, y: 0.0, z: 0.0, w: 0.0 }
     let b: rec.F64x4 = vec.with_f64x4_1(a, v1)
     let c: rec.F64x4 = vec.with_f64x4_2(b, v2)

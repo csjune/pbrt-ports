@@ -159,7 +159,7 @@ not_found:
   ret i32 -1
 }}
 
-; Piecewise-linear spectrum evaluation with clamped endpoints (matches v4 PiecewiseLinearSpectrum::FromInterleaved)
+; Piecewise-linear spectrum evaluation with clamped endpoints
 define dso_local {ty} @pbrt_eval_spectrum_pairs_clamped(ptr %pairs, i32 %nfloats, {ty} %lam) nounwind memory(read) {{
 entry:
   %bad0 = icmp eq ptr %pairs, null
@@ -223,6 +223,34 @@ ret0:
   ret {ty} 0.0
 }}
 
+declare {ty} @pbrt_scaled_interleaved_eval(ptr, i32, {ty}, {ty}) nounwind memory(read)
+declare {ty} @pbrt_interleaved_scale(ptr, i32, i32) nounwind memory(read)
+
+; Set up the per-illuminant scale once, before worker threads start.
+@named_scales = internal global [{len(named)} x {ty}] zeroinitializer, align {al}
+
+define dso_local void @pbrt_init_named_spectrum_scales() nounwind {{
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %ep = getelementptr inbounds [{len(named)} x %struct.PbrtNamedSpecEntry], ptr @g_named_spectra, i64 0, i64 %i
+  %dp = getelementptr inbounds %struct.PbrtNamedSpecEntry, ptr %ep, i64 0, i32 1
+  %cp = getelementptr inbounds %struct.PbrtNamedSpecEntry, ptr %ep, i64 0, i32 2
+  %np = getelementptr inbounds %struct.PbrtNamedSpecEntry, ptr %ep, i64 0, i32 3
+  %data = load ptr, ptr %dp, align 8
+  %cnt = load i32, ptr %cp, align 4
+  %norm = load i32, ptr %np, align 4
+  %scale = call {ty} @pbrt_interleaved_scale(ptr %data, i32 %cnt, i32 %norm)
+  %sp = getelementptr inbounds [{len(named)} x {ty}], ptr @named_scales, i64 0, i64 %i
+  store {ty} %scale, ptr %sp, align {al}
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, {len(named)}
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}}
+
 define dso_local {ty} @pbrt_named_spectrum_eval(i32 %id, {ty} %lam) nounwind memory(read) {{
 entry:
   %lo = icmp slt i32 %id, 0
@@ -236,7 +264,19 @@ eval:
   %cp = getelementptr inbounds %struct.PbrtNamedSpecEntry, ptr %ep, i64 0, i32 2
   %data = load ptr, ptr %dp, align 8
   %cnt = load i32, ptr %cp, align 4
-  %r = call {ty} @pbrt_eval_spectrum_pairs_clamped(ptr %data, i32 %cnt, {ty} %lam)
+  %sp = getelementptr inbounds [{len(named)} x {ty}], ptr @named_scales, i64 0, i64 %i64
+  %cached = load {ty}, ptr %sp, align {al}
+  %ready = fcmp ogt {ty} %cached, 0.0
+  br i1 %ready, label %sample, label %uncached
+uncached:
+  ; Named lookups are valid even before color-space initialization.
+  %np = getelementptr inbounds %struct.PbrtNamedSpecEntry, ptr %ep, i64 0, i32 3
+  %norm = load i32, ptr %np, align 4
+  %value = call {ty} @pbrt_interleaved_scale(ptr %data, i32 %cnt, i32 %norm)
+  br label %sample
+sample:
+  %scale = phi {ty} [ %cached, %eval ], [ %value, %uncached ]
+  %r = call {ty} @pbrt_scaled_interleaved_eval(ptr %data, i32 %cnt, {ty} %lam, {ty} %scale)
   ret {ty} %r
 ret0:
   ret {ty} 0.0

@@ -802,7 +802,8 @@ entry:
 @g_spec_CIE_Y = external constant [471 x float]
 declare float @pbrt_blackbody_normalized(float, float) nounwind memory(none)
 declare float @pbrt_piecewise_linear_eval(ptr readonly captures(none), i32, float) nounwind memory(read)
-declare float @pbrt_eval_spectrum_pairs_clamped(ptr, i32, float) nounwind memory(read)
+declare float @pbrt_scaled_interleaved_eval(ptr, i32, float, float) nounwind memory(read)
+declare float @pbrt_interleaved_scale(ptr, i32, i32) nounwind memory(read)
 
 define dso_local ptr @pbrt_scene_blackbody(ptr %sc, float %temperature) nounwind {
 entry:
@@ -869,8 +870,8 @@ fail:
 
 ; Tabulate interleaved (lambda, value) pairs at 360..830 nm into an immutable
 ; scene-owned PbrtEmission table (key = -1.0 so blackbody cache ignores it).
-; clamped != 0 extends endpoints (named spectra); clamped == 0 returns 0 outside.
-define dso_local ptr @pbrt_scene_emission_pairs(ptr %sc, ptr readonly captures(none) %pairs, i32 %nfloats, i32 %clamped) nounwind {
+; mode 0 uses the supplied knots, 1 extends named spectra, 2 also normalizes named illuminants.
+define dso_local ptr @pbrt_scene_emission_pairs(ptr %sc, ptr readonly captures(none) %pairs, i32 %nfloats, i32 %mode) nounwind {
 entry:
   %bad_p = icmp eq ptr %pairs, null
   %bad_n = icmp slt i32 %nfloats, 2
@@ -890,7 +891,10 @@ create:
   %size = ptrtoint ptr %sizep to i64
   %table = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
   %oom = icmp eq ptr %table, null
-  %use_clamped = icmp ne i32 %clamped, 0
+  %use_clamped = icmp ne i32 %mode, 0
+  %normalized = icmp eq i32 %mode, 2
+  %do_norm = zext i1 %normalized to i32
+  %scale = call float @pbrt_interleaved_scale(ptr %pairs, i32 %nfloats, i32 %do_norm)
   br i1 %oom, label %fail, label %sample
 sample:
   %i = phi i64 [ 0, %create ], [ %inc, %eval_done ]
@@ -900,7 +904,7 @@ sample:
   %lambda = uitofp i64 %nm to float
   br i1 %use_clamped, label %eval_clamped, label %eval_zero
 eval_clamped:
-  %vc = call float @pbrt_eval_spectrum_pairs_clamped(ptr %pairs, i32 %nfloats, float %lambda)
+  %vc = call float @pbrt_scaled_interleaved_eval(ptr %pairs, i32 %nfloats, float %lambda, float %scale)
   br label %eval_done
 eval_zero:
   %vz = call float @pbrt_piecewise_linear_eval(ptr %pairs, i32 %nfloats, float %lambda)

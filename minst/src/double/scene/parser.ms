@@ -4988,7 +4988,8 @@ fn parse_emission(sc: usize, pl: usize, name: usize, cs: usize, scale: f64, rgbp
                     if !((nm_nn && nm_ge2) && nm_even) {
                         return false
                     }
-                    let table_nm: usize = scene.scene_emission_pairs(sc, npairs, nf, 1)
+                    let mode = mem.load_i32(sp_norm) + 1
+                    let table_nm: usize = scene.scene_emission_pairs(sc, npairs, nf, mode)
                     if table_nm == 0 {
                         return false
                     }

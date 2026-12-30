@@ -827,7 +827,7 @@ chk_f7:
   %bk7_d = fsub float %e_400, %e_700
   %bk7_2 = fcmp ogt float %bk7_d, f0x3C23D70A ; normal dispersion > 0.01
 
-  ; mats[2] = inline [400 1.6 700 1.4]: clamp at 360 -> 1.6, 550 -> 1.5, 800 -> 1.4
+  ; [400 1.6 700 1.4] has zero support outside its endpoints. Eta then falls back to one.
   %m2 = getelementptr %struct.PbrtMaterial, ptr %mats, i64 2
   %m2_f12p = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 12
   %m2_f12 = load i32, ptr %m2_f12p, align 4
@@ -836,9 +836,9 @@ chk_f7:
   %ie_360 = call float @pbrt_mat_eval_eta(ptr %m2, float 360.0)
   %ie_550 = call float @pbrt_mat_eval_eta(ptr %m2, float 550.0)
   %ie_800 = call float @pbrt_mat_eval_eta(ptr %m2, float 800.0)
-  %inl_0 = call i1 @approx_f(float %ie_360, float f0x3FCCCCCD, float f0x38D1B717)
+  %inl_0 = fcmp oeq float %ie_360, 1.0
   %inl_1 = call i1 @approx_f(float %ie_550, float 1.5, float f0x38D1B717)
-  %inl_2 = call i1 @approx_f(float %ie_800, float f0x3FB33333, float f0x38D1B717)
+  %inl_2 = fcmp oeq float %ie_800, 1.0
 
   ; TerminateSecondary() + idempotency + unbiased hero-only pbrt_swl_to_xyz
   %swl0 = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float f0x3EBD70A4)

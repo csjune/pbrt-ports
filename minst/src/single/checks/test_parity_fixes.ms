@@ -465,9 +465,9 @@ fn test_fix7() {
     let ie_360: f32 = bxdf.mat_eval_eta(m2, 360.0 as f32)
     let ie_550: f32 = bxdf.mat_eval_eta(m2, 550.0 as f32)
     let ie_800: f32 = bxdf.mat_eval_eta(m2, 800.0 as f32)
-    let inl_0: bool = approx_f(ie_360, 1.6 as f32, 0.0001 as f32)
+    let inl_0: bool = ie_360 == 1.0
     let inl_1: bool = approx_f(ie_550, 1.5 as f32, 0.0001 as f32)
-    let inl_2: bool = approx_f(ie_800, 1.4 as f32, 0.0001 as f32)
+    let inl_2: bool = ie_800 == 1.0
     let swl0: rec.SampledWavelengths = spectrum.swl_sample_visible(0.37 as f32)
     let swl1: rec.SampledWavelengths = spectrum.swl_terminate_secondary(swl0)
     codec.write_sampled_wavelengths(swl_p, swl1)

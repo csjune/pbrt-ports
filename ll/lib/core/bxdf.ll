@@ -341,8 +341,9 @@ ret_dyn:
   ret i1 false
 }
 
-; Named conductor optical constants must not be baked as RGB polynomials.
-define internal i1 @conductor_has_curve(ptr captures(none) %mp) nounwind memory(argmem: read) {
+; Keep both optical constants spectral when either is a table. A coating
+; can have a separate interface eta in channel 2, which does not count.
+define internal i1 @conductor_has_curve(ptr captures(none) %mp) nounwind memory(read) {
 entry:
   %ep = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
   %kp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
@@ -350,7 +351,16 @@ entry:
   %k = load i32, ptr %kp, align 4
   %e = icmp slt i32 %eta, -1
   %a = icmp slt i32 %k, -1
-  %any = or i1 %e, %a
+  %named = or i1 %e, %a
+  br i1 %named, label %yes, label %user
+yes:
+  ret i1 true
+user:
+  %eta_table = call ptr @material_curve(ptr %mp, i32 0)
+  %k_table = call ptr @material_curve(ptr %mp, i32 1)
+  %has_eta = icmp ne ptr %eta_table, null
+  %has_k = icmp ne ptr %k_table, null
+  %any = or i1 %has_eta, %has_k
   ret i1 %any
 }
 
@@ -4109,27 +4119,10 @@ done:
   ret ptr %cur
 }
 
-define internal float @mat_eval_spectral_eta(ptr captures(none) %mp, i32 %sp_id, float %lam0) nounwind memory(read) noinline cold {
+define internal float @mat_eval_spectral_eta(ptr captures(none) %mp, float %lam0) nounwind memory(read) noinline cold {
 entry:
-  %is_named = icmp sle i32 %sp_id, 88
-  br i1 %is_named, label %do_named, label %chk_inl
-do_named:
-  %ns_id = sub nsw i32 %sp_id, 1
-  %v_nm = call float @pbrt_named_spectrum_eval(i32 %ns_id, float %lam0)
-  br label %finish
-chk_inl:
-  %is_inl = icmp eq i32 %sp_id, 89
-  br i1 %is_inl, label %do_inl, label %fb
-do_inl:
   %curve = call ptr @material_curve(ptr %mp, i32 2)
-  %v_in = call float @pbrt_curve_eval(ptr %curve, float %lam0)
-  br label %finish
-fb:
-  %etap = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 9
-  %v_fb = load float, ptr %etap, align 4
-  br label %finish
-finish:
-  %v = phi float [ %v_nm, %do_named ], [ %v_in, %do_inl ], [ %v_fb, %fb ]
+  %v = call float @pbrt_curve_eval(ptr %curve, float %lam0)
   %ok0 = fcmp ogt float %v, 0.0
   %ok1 = fcmp olt float %v, f0x7F800000
   %ok = and i1 %ok0, %ok1
@@ -4141,13 +4134,12 @@ define internal float @mat_load_eta_lam(ptr captures(none) %mp, float %lam0) nou
 entry:
   %rmp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 12
   %f12 = load i32, ptr %rmp, align 4
-  %sp_sh = lshr i32 %f12, 8
-  %sp_id = and i32 %sp_sh, 255
-  %is_sp0 = icmp ne i32 %sp_id, 0
+  %dispersion = and i32 %f12, 256
+  %is_sp0 = icmp ne i32 %dispersion, 0
   %is_sp = call i1 @llvm.expect.i1(i1 %is_sp0, i1 false)
   br i1 %is_sp, label %do_spec, label %do_const
 do_spec:
-  %es = call float @mat_eval_spectral_eta(ptr %mp, i32 %sp_id, float %lam0)
+  %es = call float @mat_eval_spectral_eta(ptr %mp, float %lam0)
   ret float %es
 do_const:
   %ec = call float @mat_load_eta(ptr %mp)
@@ -4469,15 +4461,15 @@ entry:
   %kp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %tagp = select i1 %is_eta, ptr %ep, ptr %kp
   %tag = load i32, ptr %tagp, align 4
-  %is_user = icmp eq i32 %tag, -90
-  br i1 %is_user, label %user, label %check_named
-user:
+  %named = icmp slt i32 %tag, -1
+  br i1 %named, label %curve, label %check_user
+check_user:
   %table = call ptr @material_curve(ptr %mp, i32 %channel)
+  %is_user = icmp ne ptr %table, null
+  br i1 %is_user, label %user, label %rgb
+user:
   %sample = call <4 x float> @pbrt_curve_sample(ptr %table, <4 x float> %lams)
   ret <4 x float> %sample
-check_named:
-  %named = icmp slt i32 %tag, -1
-  br i1 %named, label %curve, label %rgb
 curve:
   %id = sub i32 -2, %tag
   %l0 = extractelement <4 x float> %lams, i32 0

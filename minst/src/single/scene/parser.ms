@@ -100,7 +100,8 @@ fn attach_material_curve(mat: usize, param: usize, channel: i32) -> bool {
     return node != 0
 }
 
-// Conductors carry named eta/k tables as -2-id or user curves as -90.
+// Reserve -2-id for named conductor tables. A user curve lives only
+// in its own material channel and cannot collide with a built-in ID.
 // Negative tags cannot be mistaken for texture indices. Missing parameters
 // use the corresponding copper curve independently; explicit RGB stays RGB.
 fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i32 {
@@ -114,7 +115,8 @@ fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i
         }
         let name: usize = mem.load_usize(param + layout.PBRT_PARAM_SVAL)
         if name == 0 {
-            return if attach_material_curve(mat, param, channel) { -90 } else { -1 }
+            attach_material_curve(mat, param, channel)
+            return -1
         }
         key = name
     }
@@ -122,36 +124,12 @@ fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i
     return -2 - id
 }
 
-// f12 bit 0 is remaproughness, bits 8..15 hold 0 for a constant,
-// 1..88 for a built-in ID + 1, or 89 for a scene-owned user curve.
+// Bit 8 signals dispersion. The curve owns its full count or named ID.
 fn parser_pack_spectral_eta(pl: usize, key: usize, mat: usize) {
-    let p: usize = lexer.pl_find(pl, key)
-    if p == 0 {
-        return
+    if attach_material_curve(mat, lexer.pl_find(pl, key), 2) {
+        let flags = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
+        mem.store_i32(flags, (mem.load_i32(flags) & 1) | 256)
     }
-    let k: i32 = mem.load_i32(p + layout.PBRT_PARAM_TYPE_KIND)
-    if k != 8 {
-        return
-    }
-    let sval: usize = mem.load_usize(p + layout.PBRT_PARAM_SVAL)
-    if sval != 0 {
-        let ns_id: i32 = spectrum_data.find_named_spectrum_id(sval)
-        if !(ns_id >= 0) {
-            return
-        }
-        let sh_id: i32 = (ns_id + 1) << 8
-        let f12p_n: usize = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
-        let old12_n: i32 = mem.load_i32(f12p_n)
-        mem.store_i32(f12p_n, (old12_n & 1) | sh_id)
-        return
-    }
-    if !attach_material_curve(mat, p, 2) {
-        return
-    }
-    let id89_sh: i32 = 89 << 8
-    let f12p_i: usize = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
-    let old12_i: i32 = mem.load_i32(f12p_i)
-    mem.store_i32(f12p_i, (old12_i & 1) | id89_sh)
 }
 
 fn fnv1a_32(s: usize) -> i32 {

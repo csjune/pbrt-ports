@@ -3220,6 +3220,7 @@ entry:
 
 define internal void @test_reg_coated_thick0() nounwind {
 entry:
+  %eta_curve = alloca { ptr, i32, i32, [4 x float] }, align 16
   %mat = alloca %struct.PbrtMaterial, align 16
   call void @c_begin(ptr @n_c9)
   %mszp = getelementptr %struct.PbrtMaterial, ptr null, i64 1
@@ -3328,12 +3329,13 @@ sdone:
   call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
   store float 0.0, ptr %f8, align 4
   call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 1)
-  ; Inline eta pairs (4 floats, spectrum tag 89) match only at 470 nm.
+  ; In the tabulated range only 470 nm has a unit eta.
   store i32 2, ptr %f0, align 4
   store float 0.25, ptr %f7, align 4
-  store i32 284928, ptr %f12, align 4
-  %eta_pairs = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 13
-  store <4 x float> <float 470.0, float 1.0, float 650.0, float 1.5>, ptr %eta_pairs, align 4
+  store i32 256, ptr %f12, align 4
+  %eta_ptr = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 26
+  store ptr %eta_curve, ptr %eta_ptr, align 8
+  store { ptr, i32, i32, [4 x float] } { ptr null, i32 2, i32 4, [4 x float] [float 470.0, float 1.0, float 650.0, float 1.5] }, ptr %eta_curve, align 16
   %blue = insertelement <4 x float> %lams, float 470.0, i32 0
   %red = insertelement <4 x float> %lams, float 650.0, i32 0
   call void @check_surface_delta(ptr %mat, <4 x float> %blue, i32 1)

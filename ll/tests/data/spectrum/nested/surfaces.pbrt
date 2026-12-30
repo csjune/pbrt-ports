@@ -5,3 +5,5 @@ Material "conductor" "spectrum eta" "metal-Ag-eta" "spectrum k" [450 0.25 465.5 
 Material "diffuse" "spectrum reflectance" [450 0.25 465.5 0.375 482 0.5 500 0.25 515 0.125 534.5 0.25 550 0.5 570 0.75 590 0.625 612 0.375 620 0.5 635 0.625 650 0.75]
 Texture "swatch" "spectrum" "constant" "spectrum value" "samples.spd"
 Material "diffuse" "texture reflectance" "swatch"
+Material "coatedconductor" "spectrum interface.eta" "glass"
+    "spectrum conductor.eta" "samples.spd" "spectrum conductor.k" [360 2 830 2]

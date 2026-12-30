@@ -457,7 +457,8 @@ entry:
   ret i1 %ok
 }
 
-; For conductors only, f2/f3 carry a named eta/k table as -2-id or a user curve as -90.
+; Conductors use -2-id only for built-in eta/k tables. A user curve
+; lives exclusively in its own material channel, outside the ID namespace.
 ; Negative tags cannot be mistaken for texture indices. Missing parameters
 ; use the corresponding copper curve independently; explicit RGB stays RGB.
 define internal i32 @conductor_curve(ptr captures(none) %param, ptr %fallback, ptr %mat, i32 %channel) nounwind {
@@ -474,9 +475,8 @@ spectrum:
   %named = icmp ne ptr %name, null
   br i1 %named, label %lookup, label %user
 user:
-  %added = call i1 @attach_material_curve(ptr %mat, ptr %param, i32 %channel)
-  %user_tag = select i1 %added, i32 -90, i32 -1
-  ret i32 %user_tag
+  call i1 @attach_material_curve(ptr %mat, ptr %param, i32 %channel)
+  ret i32 -1
 lookup:
   %key = phi ptr [ %fallback, %entry ], [ %name, %spectrum ]
   %id = call i32 @pbrt_find_named_spectrum_id(ptr %key)
@@ -486,46 +486,19 @@ other:
   ret i32 -1
 }
 
-; f12 bit 0 is remaproughness. Bits 8..15 are 0 for a constant,
-; 1..88 for a built-in ID + 1, or 89 for a scene-owned user curve.
+; Bit 8 signals dispersion to the integrators. The curve owns its full
+; signed table count or named ID, so these bits never truncate an ID.
 define internal void @parser_pack_spectral_eta(ptr %pl, ptr %key, ptr %mat) nounwind {
 entry:
   %p = call ptr @pbrt_pl_find(ptr %pl, ptr %key)
-  %is_n = icmp eq ptr %p, null
-  br i1 %is_n, label %done, label %chk_kind
-chk_kind:
-  %kp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 0
-  %k = load i32, ptr %kp, align 4
-  %is_spec = icmp eq i32 %k, 8
-  br i1 %is_spec, label %chk_str, label %done
-chk_str:
-  %sp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 5
-  %sval = load ptr, ptr %sp, align 8
-  %has_s = icmp ne ptr %sval, null
-  br i1 %has_s, label %do_named, label %chk_inline
-do_named:
-  %ns_id = call i32 @pbrt_find_named_spectrum_id(ptr %sval)
-  %ok_ns = icmp sge i32 %ns_id, 0
-  br i1 %ok_ns, label %st_named, label %done
-st_named:
-  %id_p1 = add i32 %ns_id, 1
-  %sh_id = shl i32 %id_p1, 8
-  %f12p_n = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
-  %old12_n = load i32, ptr %f12p_n, align 4
-  %rm_only_n = and i32 %old12_n, 1
-  %new12_n = or i32 %rm_only_n, %sh_id
-  store i32 %new12_n, ptr %f12p_n, align 4
-  br label %done
-chk_inline:
   %added = call i1 @attach_material_curve(ptr %mat, ptr %p, i32 2)
-  br i1 %added, label %pack_inl, label %done
-pack_inl:
-  %id89_sh = shl i32 89, 8
-  %f12p_i = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
-  %old12_i = load i32, ptr %f12p_i, align 4
-  %rm_only_i = and i32 %old12_i, 1
-  %new12_i = or i32 %rm_only_i, %id89_sh
-  store i32 %new12_i, ptr %f12p_i, align 4
+  br i1 %added, label %mark, label %done
+mark:
+  %flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
+  %old = load i32, ptr %flags, align 4
+  %remap = and i32 %old, 1
+  %spectral = or i32 %remap, 256
+  store i32 %spectral, ptr %flags, align 4
   br label %done
 done:
   ret void

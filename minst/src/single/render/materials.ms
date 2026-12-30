@@ -1652,10 +1652,11 @@ pub fn conductor_optical_constant(mp: usize, channel: i32, lams: rec.F32x4) -> r
     let is_eta: bool = channel == 0
     let tagp: usize = if is_eta { mp + layout.PBRT_MATERIAL_TEXTURE1 } else { mp + layout.PBRT_MATERIAL_TEXTURE2 }
     let tag: i32 = mem.load_i32(tagp)
-    if tag == -90 {
-        return spectrum.curve_sample(material_curve(mp, channel), lams)
-    }
-    if !(tag < -1) {
+    if tag >= -1 {
+        let table = material_curve(mp, channel)
+        if table != 0 {
+            return spectrum.curve_sample(table, lams)
+        }
         let rp: usize = if is_eta { mp + layout.PBRT_MATERIAL_RGB0 } else { mp + layout.PBRT_MATERIAL_RGB1 }
         let value: rec.Vec3f = codec.read_vec3f(rp)
         let cs: usize = material_rgb_space(mp, 0, -1, channel)

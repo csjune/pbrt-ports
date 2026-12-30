@@ -64,12 +64,12 @@ fn mat_const_tex_float(textures: usize, n_tex: i32, tid: i32, fallback: f32, out
     return true
 }
 
-// Named conductor optical constants must not be baked as RGB polynomials.
+// Preserve named and user optical constants. The coating interface
+// lives in a separate channel and does not affect this decision.
 fn conductor_has_curve(mp: usize) -> bool {
     let eta: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
     let k: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
-    let e: bool = eta < -1
-    return e || (k < -1)
+    return eta < -1 || k < -1 || materials.material_curve(mp, 0) != 0 || materials.material_curve(mp, 1) != 0
 }
 
 // Pre-bake constant material spectra, remapped TR alphas, and Hair setup once at scene finalize
@@ -1365,20 +1365,8 @@ fn mat_load_eta(mp: usize) -> f32 {
     return eta
 }
 
-fn mat_eval_spectral_eta(mp: usize, sp_id: i32, lam0: f32) -> f32 {
-    var v: f32 = 0.0
-    if sp_id <= 88 {
-        let v_nm: f32 = spectrum.named_spectrum_eval(sp_id - 1, lam0)
-        v = v_nm
-    } else {
-        if sp_id == 89 {
-            let v_in: f32 = spectrum.curve_eval(materials.material_curve(mp, 2), lam0)
-            v = v_in
-        } else {
-            let v_fb: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_ETA)
-            v = v_fb
-        }
-    }
+fn mat_eval_spectral_eta(mp: usize, lam0: f32) -> f32 {
+    let v = spectrum.curve_eval(materials.material_curve(mp, 2), lam0)
     let ok0: bool = v > 0.0 as f32
     let res: f32 = if ok0 && (v < mem.f32_from_bits(0x7f800000)) { v } else { 1.0 as f32 }
     return res
@@ -1386,10 +1374,9 @@ fn mat_eval_spectral_eta(mp: usize, sp_id: i32, lam0: f32) -> f32 {
 
 fn mat_load_eta_lam(mp: usize, lam0: f32) -> f32 {
     let f12: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS)
-    let sp_id: i32 = (f12 as u32 >> 8 as u32) as i32 & 255
-    let is_sp: bool = sp_id != 0
+    let is_sp = (f12 & 256) != 0
     if is_sp {
-        let es: f32 = mat_eval_spectral_eta(mp, sp_id, lam0)
+        let es: f32 = mat_eval_spectral_eta(mp, lam0)
         return es
     }
     let ec: f32 = mat_load_eta(mp)

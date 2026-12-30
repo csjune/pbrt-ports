@@ -778,7 +778,7 @@ fn t_p6_custom_spectra() {
     let status = parser.parse_scene_file(mem.literal("tests/data/spectrum/scene.pbrt"), sc)
     let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let nl = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
-    let parsed = status != 0 && nm == 7 && nl == 1
+    let parsed = status != 0 && nm == 8 && nl == 1
     p6_check(parsed)
     if parsed {
         let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -803,6 +803,12 @@ fn t_p6_custom_spectra() {
                     let slot = if i == 4 { layout.PBRT_PREPARED_BSDF_SPEC1 } else { layout.PBRT_PREPARED_BSDF_SPEC0 }
                     let v = codec.read_f32x4(prep + slot)
                     p6_check(v.x == 0.0 && v.y == 0.375 && v.z == 0.625 && v.w == 0.0)
+                    if i == 7 {
+                        // The coating and conductor own three independent curves.
+                        p6_check(bxdf.mat_eval_eta(mat, 635.0) == 1.625)
+                        let k = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+                        p6_check(k.x == 2.0 && k.y == 2.0 && k.z == 2.0 && k.w == 2.0)
+                    }
                 }
             }
             i = i + 1

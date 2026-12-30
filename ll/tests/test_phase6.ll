@@ -2525,7 +2525,7 @@ entry:
   %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
   %nm = load i32, ptr %nmp, align 4
   %nl = load i32, ptr %nlp, align 4
-  %m_ok = icmp eq i32 %nm, 7
+  %m_ok = icmp eq i32 %nm, 8
   %l_ok = icmp eq i32 %nl, 1
   %counts = and i1 %m_ok, %l_ok
   %parsed = and i1 %ok, %counts
@@ -2575,6 +2575,17 @@ check:
   %cmp = fcmp oeq <4 x float> %v, <float 0.0, float 0.375, float 0.625, float 0.0>
   %match = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
   call void @p6_check(i1 %match)
+  %coated = icmp eq i32 %i, 7
+  br i1 %coated, label %coating, label %advance
+coating:
+  ; All three independently owned curves must survive material baking.
+  %interface_eta = call float @pbrt_mat_eval_eta(ptr %mat, float 635.0)
+  %interface_ok = fcmp oeq float %interface_eta, 1.625
+  call void @p6_check(i1 %interface_ok)
+  %k = load <4 x float>, ptr %v1p, align 16
+  %k_cmp = fcmp oeq <4 x float> %k, <float 2.0, float 2.0, float 2.0, float 2.0>
+  %k_ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %k_cmp)
+  call void @p6_check(i1 %k_ok)
   br label %advance
 advance:
   %next = add i32 %i, 1

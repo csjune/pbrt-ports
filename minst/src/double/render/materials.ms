@@ -514,12 +514,12 @@ fn dielectric_lobe(wo: rec.Vec3f, wi: rec.Vec3f, wm: rec.Vec3f, tr: rec.Trowbrid
         return rec.zero_f64_f64_result()
     }
     let T: f64 = 1.0 - R
-    let lobe: i32 = if reflect { 1 } else { 2 }
-    let weight: f64 = if reflect { R } else { T }
-    let rt: i32 = rt_flags & 3
-    let enabled: bool = (rt & lobe) != 0
-    let valid: bool = enabled && (weight > 0.0)
-    let prob: f64 = if valid { if rt == 3 { weight } else { 1.0 } } else { 0.0 }
+    // DielectricBxDF normalizes after multiplying the microfacet density.
+    // A single allowed lobe still needs both rounded operations.
+    let r_weight: f64 = if (rt_flags & 1) != 0 { R } else { 0.0 as f64 }
+    let t_weight: f64 = if (rt_flags & 2) != 0 { T } else { 0.0 as f64 }
+    let sum_weights = r_weight + t_weight
+    let total = if sum_weights > 0.0 as f64 { sum_weights } else { 1.0 as f64 }
     let D: f64 = scattering.tr_d(tr, wm)
     let G: f64 = scattering.tr_g(tr, wo, wi)
     let density: f64 = scattering.tr_d_wm(tr, wo, wm)
@@ -533,7 +533,8 @@ fn dielectric_lobe(wo: rec.Vec3f, wi: rec.Vec3f, wm: rec.Vec3f, tr: rec.Trowbrid
         }
         let fr: f64 = ((D * G) * R) / cosines
         let jac_r: f64 = 4.0 * abs_o
-        let pr: f64 = (density / (if jac_r > 0.0 { jac_r } else { 1.0 })) * prob
+        let safe_r: f64 = if jac_r > 0.0 { jac_r } else { 1.0 }
+        let pr: f64 = ((density / safe_r) * r_weight) / total
         f = fr
         pdf = pr
     } else {
@@ -545,7 +546,7 @@ fn dielectric_lobe(wo: rec.Vec3f, wi: rec.Vec3f, wm: rec.Vec3f, tr: rec.Trowbrid
             return rec.zero_f64_f64_result()
         }
         let abs_i: f64 = ffi.fabs_f64(di)
-        let pt: f64 = (density * (abs_i / denom)) * prob
+        let pt: f64 = ((density * (abs_i / denom)) * t_weight) / total
         let j: f64 = ffi.fabs_f64((di * do) / den)
         let importance: f64 = ((T * D) * G) * j
         let radiance: f64 = importance / (ep * ep)

@@ -1482,16 +1482,17 @@ zero:
 eval:
   ; Restrict sampling probabilities, not the underlying BSDF value.
   %T = fsub float 1.0, %R
-  %lobe = select i1 %reflect, i32 1, i32 2
-  %weight = select i1 %reflect, float %R, float %T
-  %rt = and i32 %rt_flags, 3
-  %allowed = and i32 %rt, %lobe
-  %enabled = icmp ne i32 %allowed, 0
-  %nonzero = fcmp ogt float %weight, 0.0
-  %valid = and i1 %enabled, %nonzero
-  %both = icmp eq i32 %rt, 3
-  %probability = select i1 %both, float %weight, float 1.0
-  %prob = select i1 %valid, float %probability, float 0.0
+  ; DielectricBxDF normalizes after multiplying the microfacet density.
+  ; A single allowed lobe still needs both rounded operations.
+  %r_flag = and i32 %rt_flags, 1
+  %t_flag = and i32 %rt_flags, 2
+  %r_allowed = icmp ne i32 %r_flag, 0
+  %t_allowed = icmp ne i32 %t_flag, 0
+  %r_weight = select i1 %r_allowed, float %R, float 0.0
+  %t_weight = select i1 %t_allowed, float %T, float 0.0
+  %sum_weights = fadd float %r_weight, %t_weight
+  %any = fcmp ogt float %sum_weights, 0.0
+  %total = select i1 %any, float %sum_weights, float 1.0
   %D = call float @pbrt_tr_d(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wm)
   %G = call float @pbrt_tr_g(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wi)
   %density = call float @pbrt_tr_d_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wm)
@@ -1510,7 +1511,8 @@ refl_value:
   %finite_r = fcmp ogt float %jac_r, 0.0
   %safe_r = select i1 %finite_r, float %jac_r, float 1.0
   %refl_density = fdiv float %density, %safe_r
-  %pr = fmul float %refl_density, %prob
+  %r_selected = fmul float %refl_density, %r_weight
+  %pr = fdiv float %r_selected, %total
   br label %finish
 transmission:
   ; Don't multiply through by eta: the rounding of the squared sum is
@@ -1530,7 +1532,8 @@ trans_value:
   %abs_i = call float @llvm.fabs.f32(float %di)
   %jac_t = fdiv float %abs_i, %denom
   %trans_density = fmul float %density, %jac_t
-  %pt = fmul float %trans_density, %prob
+  %t_selected = fmul float %trans_density, %t_weight
+  %pt = fdiv float %t_selected, %total
   %prod = fmul float %di, %do
   %j0 = fdiv float %prod, %den
   %j = call float @llvm.fabs.f32(float %j0)
@@ -1938,8 +1941,34 @@ diff:
   ret %struct.BSDFSample %r4
 }
 
-; Fused Coated f + optional pdf (when out_pdf != null, reuses flipped wo/wi, fused top dielectric f+pdf,
-; and deterministic smooth-top bottom_pdf; rough-top uses independent RNG stream to preserve zero-bias MIS!)
+; Keep the product and quotient in the same order as LayeredBxDF::f.
+; Regrouping the terms before applying them to the spectrum changes MIS
+; contributions and can alter a subsequent roulette decision.
+define internal <4 x float> @layer_weight(<4 x float> %value, float %cosine, float %pdf) nounwind memory(none) alwaysinline {
+entry:
+  %c = call <4 x float> @spec_splat(float %cosine)
+  %p = call <4 x float> @spec_splat(float %pdf)
+  %weighted = fmul <4 x float> %value, %c
+  %result = fdiv <4 x float> %weighted, %p
+  ret <4 x float> %result
+}
+
+define internal <4 x float> @layer_connection(<4 x float> %beta, <4 x float> %scatter, float %factor, float %weight, float %attenuation, <4 x float> %incoming, float %pdf) nounwind memory(none) alwaysinline {
+entry:
+  %f = call <4 x float> @spec_splat(float %factor)
+  %w = call <4 x float> @spec_splat(float %weight)
+  %t = call <4 x float> @spec_splat(float %attenuation)
+  %p = call <4 x float> @spec_splat(float %pdf)
+  %s = fmul <4 x float> %beta, %scatter
+  %scattered = fmul <4 x float> %s, %f
+  %weighted = fmul <4 x float> %scattered, %w
+  %attenuated = fmul <4 x float> %weighted, %t
+  %contribution = fmul <4 x float> %attenuated, %incoming
+  %result = fdiv <4 x float> %contribution, %p
+  ret <4 x float> %result
+}
+
+; The optional PDF has its own deterministic RNG stream.
 define internal <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo_in, %struct.Vec3f %wi_in, %struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, float %thickness, <4 x float> %albedo, ptr %mp, float %g, ptr %out_pdf) nounwind {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
@@ -2040,19 +2069,13 @@ samp_wis:
 walk_init:
   ; beta = wos.f * |wos.wi.z| / wos.pdf
   %awos_z = call float @llvm.fabs.f32(float %wos_wiz)
-  %b_sc = fdiv float %awos_z, %wos_pdf
-  %vb_sc = call <4 x float> @spec_splat(float %b_sc)
-  %beta0 = fmul <4 x float> %wos_f, %vb_sc
+  %beta0 = call <4 x float> @layer_weight(<4 x float> %wos_f, float %awos_z, float %wos_pdf)
 
   %alb_blk = call i32 @pbrt_spec_is_black(<4 x float> %albedo)
   %has_alb = icmp eq i32 %alb_blk, 0
 
-  ; Precompute -wis.wi and wis.f / wis.pdf
   %nwis_wi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wis_wi)
   %awis_z = call float @llvm.fabs.f32(float %wis_wiz)
-  %inv_wisp = fdiv float 1.0, %wis_pdf
-  %v_iwisp = call <4 x float> @spec_splat(float %inv_wisp)
-  %wis_f_over_p = fmul <4 x float> %wis_f, %v_iwisp
   br label %loop
 
 loop:
@@ -2086,9 +2109,8 @@ rr_surv:
   %omq_bad = fcmp ule float %omq, 0.0
   br i1 %omq_bad, label %walk_done, label %rr_surv_ok
 rr_surv_ok:
-  %iomq = fdiv float 1.0, %omq
-  %viomq = call <4 x float> @spec_splat(float %iomq)
-  %beta_rr = fmul <4 x float> %beta, %viomq
+  %vomq = call <4 x float> @spec_splat(float %omq)
+  %beta_rr = fdiv <4 x float> %beta, %vomq
   br label %media_step
 
 media_step:
@@ -2132,12 +2154,7 @@ med_vol_evt:
   %wt_m = select i1 %top_spec, float 1.0, float %wt_m_mis
   %dz_ex = fsub float %zp, %thickness
   %tr_ex = call float @layer_tr(float %dz_ex, float %wis_wiz)
-  %sc_m0 = fmul float %ph_p, %wt_m
-  %sc_m = fmul float %sc_m0, %tr_ex
-  %vsc_m = call <4 x float> @spec_splat(float %sc_m)
-  %cm0 = fmul <4 x float> %beta_m0, %albedo
-  %cm1 = fmul <4 x float> %cm0, %vsc_m
-  %cm2 = fmul <4 x float> %cm1, %wis_f_over_p
+  %cm2 = call <4 x float> @layer_connection(<4 x float> %beta_m0, <4 x float> %albedo, float %ph_p, float %wt_m, float %tr_ex, <4 x float> %wis_f, float %wis_pdf)
   %f_m1 = fadd <4 x float> %f_acc, %cm2
 
   ; Sample HG phase function
@@ -2154,7 +2171,8 @@ med_vol_evt:
   br i1 %ps_ok, label %med_scat_ok, label %med_cont
 
 med_scat_ok:
-  %beta_ms = fmul <4 x float> %beta_m0, %albedo
+  %ms_weight = call <4 x float> @layer_weight(<4 x float> %albedo, float %ps_pdf, float %ps_pdf)
+  %beta_ms = fmul <4 x float> %beta_m0, %ms_weight
   ; Check exit NEE along ps_wi toward exitZ = thickness (w.z > 0)
   %head_up = fcmp ogt float %ps_wiz, 0.0
   %not_ts = xor i1 %top_spec, true
@@ -2220,10 +2238,8 @@ top_refl:
 
 top_refl_ok:
   %atr_z = call float @llvm.fabs.f32(float %tr_wz)
-  %tr_sc = fdiv float %atr_z, %tr_pdf
-  %vtr_sc = call <4 x float> @spec_splat(float %tr_sc)
-  %btr0 = fmul <4 x float> %beta_if, %tr_f
-  %beta_tr = fmul <4 x float> %btr0, %vtr_sc
+  %tr_weight = call <4 x float> @layer_weight(<4 x float> %tr_f, float %atr_z, float %tr_pdf)
+  %beta_tr = fmul <4 x float> %beta_if, %tr_weight
   br label %loop
 
 bot_scat:
@@ -2237,12 +2253,7 @@ bot_nee1:
   %wt_b1_m = call float @pbrt_power_heuristic(i32 1, float %wis_pdf, i32 1, float %bpdf1)
   %wt_b1 = select i1 %top_spec, float 1.0, float %wt_b1_m
   %tr_b1 = call float @layer_tr(float %thickness, float %wis_wiz)
-  %sc_b1_0 = fmul float %awis_z, %wt_b1
-  %sc_b1 = fmul float %sc_b1_0, %tr_b1
-  %vsc_b1 = call <4 x float> @spec_splat(float %sc_b1)
-  %cb0 = fmul <4 x float> %beta_if, %bf1
-  %cb1 = fmul <4 x float> %cb0, %vsc_b1
-  %cb2 = fmul <4 x float> %cb1, %wis_f_over_p
+  %cb2 = call <4 x float> @layer_connection(<4 x float> %beta_if, <4 x float> %bf1, float %awis_z, float %wt_b1, float %tr_b1, <4 x float> %wis_f, float %wis_pdf)
   %f_b1 = fadd <4 x float> %f_acc, %cb2
   br label %bot_samp
 
@@ -2268,10 +2279,8 @@ bot_samp:
 
 bot_samp_ok:
   %abr_z = call float @llvm.fabs.f32(float %br_wz)
-  %br_sc = fdiv float %abr_z, %br_pdf
-  %vbr_sc = call <4 x float> @spec_splat(float %br_sc)
-  %bbr0 = fmul <4 x float> %beta_if, %br_f
-  %beta_br = fmul <4 x float> %bbr0, %vbr_sc
+  %br_weight = call <4 x float> @layer_weight(<4 x float> %br_f, float %abr_z, float %br_pdf)
+  %beta_br = fmul <4 x float> %beta_if, %br_weight
   br i1 %top_spec, label %bot_next, label %bot_nee2
 
 bot_nee2:

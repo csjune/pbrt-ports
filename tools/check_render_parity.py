@@ -245,6 +245,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
+                                             'cloud': ('cloud bounds', 'Cloud extinction'),
                                              'mix': ('mix footprint', 'Mix mask filtering'),
                                              'outer-scale': ('outer multiplier', 'Texture scaling'),
                                              'spectrum': ('spectrum', 'Spectrum'),
@@ -316,7 +317,7 @@ def main():
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
             bank = (c for c in bank if c.contrast and
-                    not c.name.startswith(('photon-grid/', 'displacement/', 'nanovdb/', *SHUTTER_CASES)))
+                    not c.name.startswith(('photon-grid/', 'displacement/', 'nanovdb/', 'cloud/', *SHUTTER_CASES)))
         elif args.mode == 'hits':
             bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/',
                                                           'shadow/', 'oblique/', 'emitter/')) or

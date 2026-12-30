@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 114, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
+                'media': 114, 'nanovdb': 2, 'cloud': 15, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 72,
                 'texture': 147, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'outer-scale': 10,
@@ -119,6 +119,17 @@ class CaseTests(unittest.TestCase):
                         else:
                             self.assertIn('"float eta" 1', c.control)
                             self.assertEqual(c.contrast, c.control.replace('"integer maxdepth" 2', '"integer maxdepth" 1'))
+                elif c.name.startswith('cloud/'):
+                    kind, mode = c.name.split('/')[1:]
+                    self.assertEqual('--wavefront' in c.flags, mode == 'wavefront')
+                    self.assertEqual(c.replay, mode != 'mlt')
+                    self.assertEqual('"spectrum sigma_a"' in c.text, kind == 'spectral')
+                    self.assertEqual('"float wispiness" 0 ' in c.text, kind == 'smooth')
+                    self.assertEqual(c.control.replace('"point3 p0" [0 0 0] "point3 p1" [1 1 1]',
+                                                       '"point3 p0" [1 0 1] "point3 p1" [0 1 0] "float scale" 0'),
+                                     c.text)
+                    self.assertEqual(c.text.replace('MediumInterface "fog" "fog"',
+                                                    'MediumInterface "" ""'), c.contrast)
                 elif c.name.startswith('nanovdb/'):
                     self.assertTrue(c.replay)
                     self.assertEqual('--wavefront' in c.flags, c.name.endswith('/wavefront'))

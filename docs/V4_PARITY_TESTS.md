@@ -114,7 +114,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,787 cases, 2,296 seed comparisons and 510 four-thread replays
+The suite contains 1,802 cases, 2,311 seed comparisons and 522 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -125,6 +125,11 @@ must produce positive radiance. Multi-seed cases must respond to a seed change.
 The AO controls check that forcing diffuse materials preserves the hemisphere
 sample on ordinary surfaces. ACES cases also exercise D60 normalization
 and the conversion of float RGB pixels to sRGB for PFM output.
+
+The `cloud/*` cases use transformed procedural clouds with default, smooth and
+spectral coefficients. Simple volume, volume, wavefront, BDPT and MLT paths
+must agree with an ordered box without the unused scale parameter. Removing
+the medium from the camera must change the image.
 
 The `spectrum/*` cases compare thirteen wavelength/value pairs supplied inline
 and in a file. Truncating the tail or extending the endpoint values outside the

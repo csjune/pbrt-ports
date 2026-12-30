@@ -164,6 +164,43 @@ AttributeEnd"""
         yield Case(f'media/phase-filter/{name}', text, (11, 13), replay=True)
 
 
+def clouds():
+    # Put the camera outside the box and give the environment a finite scene
+    # bound without introducing a scattering surface for simplevolpath.
+    for kind, parameters in (
+            ('default', ''),
+            ('smooth', '"float wispiness" 0 "rgb sigma_a" [0.1 0.25 0.4] "rgb sigma_s" [0.3 0.2 0.1]'),
+            ('spectral', '"float density" 1.75 "float wispiness" 0.625 "float frequency" 3.25 '
+                         '"float g" 0.25 "spectrum sigma_a" [440 0.25 640 0.75] '
+                         '"spectrum sigma_s" [400 0.5 710 0.75]')):
+        for mode in ('simplevolpath', 'volpath', 'wavefront', 'bdpt', 'mlt'):
+            integrator = '"volpath"' if mode == 'wavefront' else f'"{mode}"'
+            if mode == 'mlt':
+                integrator += ' "integer bootstrapsamples" 1024 "integer chains" 16 "integer mutationsperpixel" 32'
+            ordered = '"point3 p0" [0 0 0] "point3 p1" [1 1 1]'
+            reversed_axes = '"point3 p0" [1 0 1] "point3 p1" [0 1 0]'
+            text = f'''Film "rgb" "bool savefp16" false "integer xresolution" 16 "integer yresolution" 12
+Translate -2 -1 -2
+Scale 4 2 3
+MakeNamedMedium "fog" "string type" "cloud" {parameters} {reversed_axes} "float scale" 0
+Identity
+LookAt 0 0 -4  0 0 0  0 1 0
+MediumInterface "fog" "fog"
+Camera "perspective" "float fov" 30
+Sampler "halton" "integer pixelsamples" 8
+Integrator {integrator} "integer maxdepth" 3
+WorldBegin
+LightSource "infinite" "rgb L" [0.45 0.63 0.8]
+Material "interface"
+Translate 6 0 0
+Shape "sphere" "float radius" 1
+'''
+            control = text.replace(reversed_axes + ' "float scale" 0', ordered)
+            vacuum = text.replace('MediumInterface "fog" "fog"', 'MediumInterface "" ""')
+            yield Case(f'cloud/{kind}/{mode}', text, (5,), WAVE if mode == 'wavefront' else (),
+                       (16, 12), replay=mode != 'mlt', control=control, contrast=vacuum)
+
+
 def custom_spectra():
     # Nonuniform knots, including half wavelengths. The tail goes beyond both
     # the six-pair inline shortcut and the end of the visible green band.
@@ -2117,6 +2154,7 @@ def cases(fp64=False):
     yield from material_inputs()
     yield from terminal_glass()
     yield from media()
+    yield from clouds()
     yield from custom_spectra()
     yield from nanovdb(fp64)
     yield from integrators()

@@ -1217,6 +1217,42 @@ entry:
   ret void
 }
 
+@s_trajectory = private unnamed_addr constant [319 x i8] c"Film \22rgb\22 \22integer xresolution\22 32 \22integer yresolution\22 24\0ATransformTimes 1 3\0AActiveTransform StartTime\0ALookAt 0 1.6 -5 0 0.95 0.5 0 1 0\0AActiveTransform EndTime\0ALookAt -1 2.1 -4.3 0.1 0.95 0.6 0 1 0\0AActiveTransform All\0ACamera \22perspective\22 \22float fov\22 36 \22float shutteropen\22 1.2 \22float shutterclose\22 2.75\0AWorldBegin\0A\00"
+@n_trajectory = private unnamed_addr constant [25 x i8] c"phase7/camera_trajectory\00"
+
+; Direct CPU v4 samples of the moving LookAt pair in the camera parity scenes.
+define internal void @check_trajectory(i32 %mode, float %time, float %direction, float %translation) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %scratch = alloca %struct.Transform, align 32
+  %parsed = call i1 @motion_load(ptr %sc, ptr @s_trajectory, i32 %mode)
+  br i1 %parsed, label %check, label %done
+check:
+  %frame = call ptr @pbrt_camera_transform_at(ptr %sc, float %time, ptr %scratch)
+  %dx = getelementptr %struct.Transform, ptr %frame, i64 0, i32 0, i32 0, i32 0, i32 2
+  %tx = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1, i32 0, i32 0, i32 3
+  %d = load float, ptr %dx, align 4
+  %t = load float, ptr %tx, align 4
+  %same_d = fcmp oeq float %d, %direction
+  %same_t = fcmp oeq float %t, %translation
+  call void @p7_chk(i1 %same_d)
+  call void @p7_chk(i1 %same_t)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+define internal void @test_p7_trajectory() nounwind {
+entry:
+  call void @p7_begin(ptr @n_trajectory)
+  call void @check_trajectory(i32 0, float 2.0, float f0x3DDD5521, float f0x2F42AC78)
+  call void @check_trajectory(i32 1, float 2.0, float f0x3DDD5521, float f0xBC22C083)
+  call void @check_trajectory(i32 2, float 2.75, float f0x3DA6603C, float f0x3ED65C76)
+  call void @p7_end()
+  ret void
+}
+
 @n_hidden = private unnamed_addr constant [28 x i8] c"phase7/invisible_area_light\00"
 @p_hidden = private unnamed_addr constant [21 x i8] c"build/p7_hidden.pbrt\00"
 @s_hidden = private unnamed_addr constant [322 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22orthographic\22\0AIntegrator \22lightpath\22 \22integer maxdepth\22 0\0AWorldBegin\0AAreaLightSource \22diffuse\22 \22bool twosided\22 true \22rgb L\22 [1 1 1]\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1.75 1 -1 1.75 1 1 1.75 -1 1 1.75] \22integer indices\22 [0 2 1 0 3 2] \22float alpha\22 0\0A\00"
@@ -2778,6 +2814,7 @@ entry:
   call void @test_p7_hero()
   call void @test_p7_unit()
   call void @test_p7_rotation()
+  call void @test_p7_trajectory()
   call void @test_p7_motion()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()

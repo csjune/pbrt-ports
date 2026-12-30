@@ -52,7 +52,8 @@ REQUIRED = {
     'bvh.ll': {'quantize_axis': {'s_top_f', 'q0_fma', 'q1_fma'},
                'tri8_edge': {'diff', 'err'}},
     'shapes_ext.ll': {'blp_det': {'det'}, 'blp_dop4': {'p1', 'err'}},
-    'linalg_shims.ll': {'pbrt_dot_normal': {'err', 'sum', 'd'}},
+    'linalg_shims.ll': {'pbrt_dot_normal': {'err', 'sum', 'd'},
+                        'matrix_add_product': {'prod_err'}, 'inverse3_cpu': {'det'}},
 }
 
 

@@ -44,7 +44,16 @@ pub fn vec3_abs_dot(a: rec.Vec3f, b: rec.Vec3f) -> f32 {
 }
 
 pub fn vec3_cross(a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
-    let r: rec.Vec3f = ffi.lml_vec3_cross_compensated(a, b)
+    let ax: f32 = a.x
+    let ay: f32 = a.y
+    let az: f32 = a.z
+    let bx: f32 = b.x
+    let by: f32 = b.y
+    let bz: f32 = b.z
+    let x: f32 = float_bits.diff_of_products(ay, bz, az, by)
+    let y: f32 = float_bits.diff_of_products(az, bx, ax, bz)
+    let z: f32 = float_bits.diff_of_products(ax, by, ay, bx)
+    let r: rec.Vec3f = vec3_make(x, y, z)
     return r
 }
 
@@ -316,7 +325,146 @@ pub fn mat3_mul_vec3(m: usize, v: rec.Vec3f) -> rec.Vec3f {
     return vec3_make(shading_dot(r0, v), shading_dot(r1, v), shading_dot(r2, v))
 }
 
+// Keep v4's right-to-left product and summation compensation.
+type MatrixProduct {
+    value: f32
+    error: f32
+}
+
+fn matrix_add_product(a: f32, b: f32, tail: MatrixProduct) -> MatrixProduct {
+    let ab = a * b
+    let product_error = ffi.fma_f32(a, b, -ab)
+    let sum = ab + tail.value
+    let delta = sum - ab
+    let sum_error = (ab - (sum - delta)) + (tail.value - delta)
+    return MatrixProduct { value: sum, error: product_error + (tail.error + sum_error) }
+}
+
+fn matrix_dot3(a0: f32, b0: f32, a1: f32, b1: f32, a2: f32, b2: f32) -> f32 {
+    let p2 = matrix_add_product(a2, b2, MatrixProduct { value: 0.0, error: 0.0 })
+    let p1 = matrix_add_product(a1, b1, p2)
+    let p0 = matrix_add_product(a0, b0, p1)
+    return p0.value + p0.error
+}
+
+fn matrix_dot6(a0: f32, b0: f32, a1: f32, b1: f32, a2: f32, b2: f32, a3: f32, b3: f32, a4: f32, b4: f32, a5: f32, b5: f32) -> f32 {
+    let p5 = matrix_add_product(a5, b5, MatrixProduct { value: 0.0, error: 0.0 })
+    let p4 = matrix_add_product(a4, b4, p5)
+    let p3 = matrix_add_product(a3, b3, p4)
+    let p2 = matrix_add_product(a2, b2, p3)
+    let p1 = matrix_add_product(a1, b1, p2)
+    let p0 = matrix_add_product(a0, b0, p1)
+    return p0.value + p0.error
+}
+
+fn inverse3_cpu(m: usize, out: usize) -> bool {
+    let candidate = mem.stack(36, 16)
+    let m00 = mem.load_f32(m + 0)
+    let m01 = mem.load_f32(m + 4)
+    let m02 = mem.load_f32(m + 8)
+    let m10 = mem.load_f32(m + 12)
+    let m11 = mem.load_f32(m + 16)
+    let m12 = mem.load_f32(m + 20)
+    let m20 = mem.load_f32(m + 24)
+    let m21 = mem.load_f32(m + 28)
+    let m22 = mem.load_f32(m + 32)
+    let minor12 = float_bits.diff_of_products(m11, m22, m12, m21)
+    let minor02 = float_bits.diff_of_products(m10, m22, m12, m20)
+    let minor01 = float_bits.diff_of_products(m10, m21, m11, m20)
+    let minor = float_bits.diff_of_products(m00, minor12, m01, minor02)
+    let determinant = ffi.fma_f32(m02, minor01, minor)
+    let inf = mem.f32_from_bits(0x7f800000)
+    if determinant == 0.0 || !(ffi.fabs_f32(determinant) < inf) {
+        return false
+    }
+    let inverse = 1.0 as f32 / determinant
+    mem.store_f32(candidate + 0, inverse * float_bits.diff_of_products(m11, m22, m12, m21))
+    mem.store_f32(candidate + 4, inverse * float_bits.diff_of_products(m21, m02, m22, m01))
+    mem.store_f32(candidate + 8, inverse * float_bits.diff_of_products(m01, m12, m02, m11))
+    mem.store_f32(candidate + 12, inverse * float_bits.diff_of_products(m12, m20, m10, m22))
+    mem.store_f32(candidate + 16, inverse * float_bits.diff_of_products(m22, m00, m20, m02))
+    mem.store_f32(candidate + 20, inverse * float_bits.diff_of_products(m02, m10, m00, m12))
+    mem.store_f32(candidate + 24, inverse * float_bits.diff_of_products(m10, m21, m11, m20))
+    mem.store_f32(candidate + 28, inverse * float_bits.diff_of_products(m20, m01, m21, m00))
+    mem.store_f32(candidate + 32, inverse * float_bits.diff_of_products(m00, m11, m01, m10))
+    var i: usize = 0
+    while i < 9 {
+        if !(ffi.fabs_f32(mem.load_f32(candidate + i * 4)) < inf) {
+            return false
+        }
+        i = i + 1
+    }
+    mem.copy(out, candidate, 36)
+    return true
+}
+
+fn inverse4_cpu(m: usize, out: usize) -> bool {
+    let candidate = mem.stack(64, 16)
+    let m00 = mem.load_f32(m + 0)
+    let m01 = mem.load_f32(m + 4)
+    let m02 = mem.load_f32(m + 8)
+    let m03 = mem.load_f32(m + 12)
+    let m10 = mem.load_f32(m + 16)
+    let m11 = mem.load_f32(m + 20)
+    let m12 = mem.load_f32(m + 24)
+    let m13 = mem.load_f32(m + 28)
+    let m20 = mem.load_f32(m + 32)
+    let m21 = mem.load_f32(m + 36)
+    let m22 = mem.load_f32(m + 40)
+    let m23 = mem.load_f32(m + 44)
+    let m30 = mem.load_f32(m + 48)
+    let m31 = mem.load_f32(m + 52)
+    let m32 = mem.load_f32(m + 56)
+    let m33 = mem.load_f32(m + 60)
+    let s0 = float_bits.diff_of_products(m00, m11, m10, m01)
+    let s1 = float_bits.diff_of_products(m00, m12, m10, m02)
+    let s2 = float_bits.diff_of_products(m00, m13, m10, m03)
+    let s3 = float_bits.diff_of_products(m01, m12, m11, m02)
+    let s4 = float_bits.diff_of_products(m01, m13, m11, m03)
+    let s5 = float_bits.diff_of_products(m02, m13, m12, m03)
+    let c0 = float_bits.diff_of_products(m20, m31, m30, m21)
+    let c1 = float_bits.diff_of_products(m20, m32, m30, m22)
+    let c2 = float_bits.diff_of_products(m20, m33, m30, m23)
+    let c3 = float_bits.diff_of_products(m21, m32, m31, m22)
+    let c4 = float_bits.diff_of_products(m21, m33, m31, m23)
+    let c5 = float_bits.diff_of_products(m22, m33, m32, m23)
+    let determinant = matrix_dot6(s0, c5, -s1, c4, s2, c3, s3, c2, s5, c0, -s4, c1)
+    let inf = mem.f32_from_bits(0x7f800000)
+    if determinant == 0.0 || !(ffi.fabs_f32(determinant) < inf) {
+        return false
+    }
+    let inverse = 1.0 as f32 / determinant
+    mem.store_f32(candidate + 0, inverse * matrix_dot3(m11, c5, m13, c3, -m12, c4))
+    mem.store_f32(candidate + 4, inverse * matrix_dot3(-m01, c5, m02, c4, -m03, c3))
+    mem.store_f32(candidate + 8, inverse * matrix_dot3(m31, s5, m33, s3, -m32, s4))
+    mem.store_f32(candidate + 12, inverse * matrix_dot3(-m21, s5, m22, s4, -m23, s3))
+    mem.store_f32(candidate + 16, inverse * matrix_dot3(-m10, c5, m12, c2, -m13, c1))
+    mem.store_f32(candidate + 20, inverse * matrix_dot3(m00, c5, m03, c1, -m02, c2))
+    mem.store_f32(candidate + 24, inverse * matrix_dot3(-m30, s5, m32, s2, -m33, s1))
+    mem.store_f32(candidate + 28, inverse * matrix_dot3(m20, s5, m23, s1, -m22, s2))
+    mem.store_f32(candidate + 32, inverse * matrix_dot3(m10, c4, m13, c0, -m11, c2))
+    mem.store_f32(candidate + 36, inverse * matrix_dot3(-m00, c4, m01, c2, -m03, c0))
+    mem.store_f32(candidate + 40, inverse * matrix_dot3(m30, s4, m33, s0, -m31, s2))
+    mem.store_f32(candidate + 44, inverse * matrix_dot3(-m20, s4, m21, s2, -m23, s0))
+    mem.store_f32(candidate + 48, inverse * matrix_dot3(-m10, c3, m11, c1, -m12, c0))
+    mem.store_f32(candidate + 52, inverse * matrix_dot3(m00, c3, m02, c0, -m01, c1))
+    mem.store_f32(candidate + 56, inverse * matrix_dot3(-m30, s3, m31, s1, -m32, s0))
+    mem.store_f32(candidate + 60, inverse * matrix_dot3(m20, s3, m22, s0, -m21, s1))
+    var i: usize = 0
+    while i < 16 {
+        if !(ffi.fabs_f32(mem.load_f32(candidate + i * 4)) < inf) {
+            return false
+        }
+        i = i + 1
+    }
+    mem.copy(out, candidate, 64)
+    return true
+}
+
 pub fn mat3_invert(m: usize, out: usize) -> i32 {
+    if inverse3_cpu(m, out) {
+        return 1
+    }
     let r: i32 = ffi.lml_mat3_invert_compensated(m, out)
     return r
 }
@@ -339,6 +487,9 @@ pub fn mat4_mul(a: usize, b: usize, out: usize) {
 // For B = D M, M^-1 = B^-1 D, so scale the result's columns. If a scale
 // would lose bits or exceed the representable range, use the original solve.
 pub fn mat4_invert(m: usize, out: usize) -> i32 {
+    if inverse4_cpu(m, out) {
+        return 1
+    }
     let tx: f32 = mem.load_f32(m + 12)
     let ty: f32 = mem.load_f32(m + 28)
     let tz: f32 = mem.load_f32(m + 44)
@@ -784,9 +935,7 @@ pub fn xform_look_at(pos: rec.Vec3f, look: rec.Vec3f, up: rec.Vec3f, out: usize)
     let r23: rec.F32x4 = vec.with_f32x4_3(r22, pos2)
     codec.write_f32x4(world + 32, r23)
     codec.write_f32x4(world + 48, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 1.0 as f32 })
-    let translation: f32 = translation_extent(pos0, pos1, pos2)
-    let extent: f32 = ffi.maxnum_f32(translation, 1.0 as f32)
-    let ok_value: i32 = invert_balanced(world, out, extent)
+    let ok_value = mat4_invert(world, out)
     if ok_value != 0 {
         return
     }

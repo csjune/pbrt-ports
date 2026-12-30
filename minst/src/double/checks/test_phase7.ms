@@ -10,6 +10,7 @@ use integrators.mlt
 use integrators.path
 use integrators.sppm
 use integrators.wavefront
+use numeric.animated
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -554,6 +555,32 @@ fn check_reverse(cam: usize, film: usize, ref: rec.Vec3f, position: f64, directi
         p7_chk(rel_close(raster.x, x, eps))
         p7_chk(rel_close(raster.y, y, eps))
     }
+}
+
+// Direct CPU v4 samples of the moving LookAt pair in the camera parity scenes.
+fn check_trajectory(mode: i32, time: f64, direction: f64, translation: f64) {
+    let path = mem.literal("build/p7_trajectory.pbrt")
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
+    scene.scene_init(sc)
+    scene_files.write_text(path, mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nTransformTimes 1 3\nActiveTransform StartTime\nLookAt 0 1.6 -5 0 0.95 0.5 0 1 0\nActiveTransform EndTime\nLookAt -1 2.1 -4.3 0.1 0.95 0.6 0 1 0\nActiveTransform All\nCamera \"perspective\" \"float fov\" 36 \"float shutteropen\" 1.2 \"float shutterclose\" 2.75\nWorldBegin\n"))
+    let parsed = parser.parse_scene_in_space(path, sc, mode) != 0
+    ffi.lml_fs_remove(path)
+    p7_chk(parsed)
+    if parsed {
+        let frame = animated.transform_at(sc + layout.PBRT_SCENE_CAMERA, time, scratch)
+        p7_chk(mem.load_f64(frame + 16) == direction)
+        p7_chk(mem.load_f64(frame + layout.TRANSFORM_INVERSE + 24) == translation)
+    }
+    scene.scene_free(sc)
+}
+
+fn test_p7_trajectory() {
+    p7_begin(mem.literal("phase7/camera_trajectory"))
+    check_trajectory(0, 2.0, 0.10807253116945663, 4.8934050418925365e-17)
+    check_trajectory(1, 2.0, 0.10807253116945663, -0.009933577963054963)
+    check_trajectory(2, 2.75, 0.08123823374049227, 0.41867422907585006)
+    p7_end()
 }
 
 fn test_p7_hidden() {
@@ -1569,6 +1596,7 @@ pub fn test_phase7_all() {
     test_p7_budget()
     test_p7_hero()
     test_p7_unit()
+    test_p7_trajectory()
     test_p7_hidden()
     test_p7_gbuffer()
     test_p7_strategies()

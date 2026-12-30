@@ -47,13 +47,18 @@ fn div_then_next_down(a: f32, b: f32) -> f32 {
 }
 
 pub fn diff_of_products(a: f32, b: f32, c: f32, d: f32) -> f32 {
-    let r: f32 = ffi.lml_diff_of_products_compensated(a, b, c, d)
-    return r
+    let cd: f32 = c * d
+    let value: f32 = ffi.fma_f32(a, b, -cd)
+    let error: f32 = ffi.fma_f32(-c, d, cd)
+    return value + error
 }
 
 pub fn sum_of_products(a: f32, b: f32, c: f32, d: f32) -> f32 {
-    let r: f32 = ffi.lml_sum_of_products_compensated(a, b, c, d)
-    return r
+    let cd: f32 = c * d
+    let neg_cd: f32 = -cd
+    let value: f32 = ffi.fma_f32(a, b, cd)
+    let error: f32 = ffi.fma_f32(c, d, neg_cd)
+    return value + error
 }
 
 pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {

@@ -1627,6 +1627,13 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Camera trajectory coordinates use native double samples from CPU v4.
+    s = must_replace(s, "double f0x3FBBAAA420000000, double f0x3DE8558F00000000",
+                     "double f0x3FBBAAA432F80073, double f0x3C8C35642813FE97", "camera trajectory 0")
+    s = must_replace(s, "double f0x3FBBAAA420000000, double f0xBF84581060000000",
+                     "double f0x3FBBAAA432F80073, double f0xBF84580E43DE630D", "camera trajectory 1")
+    s = must_replace(s, "double f0x3FB4CC0780000000, double f0x3FDACB8EC0000000",
+                     "double f0x3FB4CC076519A7E4, double f0x3FDACB8EFE63C330", "camera trajectory 2")
     # CPU v4 uses a different inverse-erf algorithm for double.
     s = must_replace(s, "%inv_ok = fcmp oeq double %inv, f0xBFEA540700000000",
                      "%inv_ok = fcmp oeq double %inv, f0xBFEA54071D0B3C4E", "MLT ErfInv")

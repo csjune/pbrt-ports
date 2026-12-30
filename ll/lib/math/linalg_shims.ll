@@ -467,7 +467,260 @@ define dso_local %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %m, %struct.Vec3f %v) nou
   ret %struct.Vec3f %r
 }
 
-define dso_local i32 @pbrt_mat3_invert(ptr %m, ptr %out) nounwind alwaysinline {
+; Compensate products and additions from the last pair toward the first.
+; A different summation order changes the camera's inverse and the BSDF frame.
+%struct.Product = type { float, float }
+
+define internal %struct.Product @matrix_add_product(float %a, float %b, %struct.Product %tail) nounwind memory(none) alwaysinline {
+entry:
+  %ab = fmul float %a, %b
+  %neg = fneg float %ab
+  %prod_err = call float @llvm.fma.f32(float %a, float %b, float %neg)
+  %value = extractvalue %struct.Product %tail, 0
+  %error = extractvalue %struct.Product %tail, 1
+  %sum = fadd float %ab, %value
+  %delta = fsub float %sum, %ab
+  %recovered = fsub float %sum, %delta
+  %left = fsub float %ab, %recovered
+  %right = fsub float %value, %delta
+  %sum_err = fadd float %left, %right
+  %tail_err = fadd float %error, %sum_err
+  %total_err = fadd float %prod_err, %tail_err
+  %r0 = insertvalue %struct.Product poison, float %sum, 0
+  %r = insertvalue %struct.Product %r0, float %total_err, 1
+  ret %struct.Product %r
+}
+
+define internal float @matrix_dot3(float %a0, float %b0, float %a1, float %b1, float %a2, float %b2) nounwind memory(none) {
+entry:
+  %p2 = call %struct.Product @matrix_add_product(float %a2, float %b2, %struct.Product zeroinitializer)
+  %p1 = call %struct.Product @matrix_add_product(float %a1, float %b1, %struct.Product %p2)
+  %p0 = call %struct.Product @matrix_add_product(float %a0, float %b0, %struct.Product %p1)
+  %value = extractvalue %struct.Product %p0, 0
+  %error = extractvalue %struct.Product %p0, 1
+  %result = fadd float %value, %error
+  ret float %result
+}
+
+define internal float @matrix_dot6(float %a0, float %b0, float %a1, float %b1, float %a2, float %b2, float %a3, float %b3, float %a4, float %b4, float %a5, float %b5) nounwind memory(none) {
+entry:
+  %p5 = call %struct.Product @matrix_add_product(float %a5, float %b5, %struct.Product zeroinitializer)
+  %p4 = call %struct.Product @matrix_add_product(float %a4, float %b4, %struct.Product %p5)
+  %p3 = call %struct.Product @matrix_add_product(float %a3, float %b3, %struct.Product %p4)
+  %p2 = call %struct.Product @matrix_add_product(float %a2, float %b2, %struct.Product %p3)
+  %p1 = call %struct.Product @matrix_add_product(float %a1, float %b1, %struct.Product %p2)
+  %p0 = call %struct.Product @matrix_add_product(float %a0, float %b0, %struct.Product %p1)
+  %value = extractvalue %struct.Product %p0, 0
+  %error = extractvalue %struct.Product %p0, 1
+  %result = fadd float %value, %error
+  ret float %result
+}
+
+define internal i1 @inverse3_cpu(ptr %m, ptr %out) nounwind {
+entry:
+  %candidate = alloca [9 x float], align 16
+  %matrix = load [9 x float], ptr %m, align 4
+  %m00 = extractvalue [9 x float] %matrix, 0
+  %m01 = extractvalue [9 x float] %matrix, 1
+  %m02 = extractvalue [9 x float] %matrix, 2
+  %m10 = extractvalue [9 x float] %matrix, 3
+  %m11 = extractvalue [9 x float] %matrix, 4
+  %m12 = extractvalue [9 x float] %matrix, 5
+  %m20 = extractvalue [9 x float] %matrix, 6
+  %m21 = extractvalue [9 x float] %matrix, 7
+  %m22 = extractvalue [9 x float] %matrix, 8
+  %minor12 = call float @pbrt_diff_of_products(float %m11, float %m22, float %m12, float %m21)
+  %minor02 = call float @pbrt_diff_of_products(float %m10, float %m22, float %m12, float %m20)
+  %minor01 = call float @pbrt_diff_of_products(float %m10, float %m21, float %m11, float %m20)
+  %minor = call float @pbrt_diff_of_products(float %m00, float %minor12, float %m01, float %minor02)
+  %det = call float @llvm.fma.f32(float %m02, float %minor01, float %minor)
+  %nonzero = fcmp one float %det, 0.0
+  %absdet = call float @llvm.fabs.f32(float %det)
+  %finite = fcmp olt float %absdet, f0x7F800000
+  %valid = and i1 %finite, %nonzero
+  br i1 %valid, label %solve, label %fail
+solve:
+  %inv = fdiv float 1.0, %det
+  %cof0 = call float @pbrt_diff_of_products(float %m11, float %m22, float %m12, float %m21)
+  %r0 = fmul float %inv, %cof0
+  %cof1 = call float @pbrt_diff_of_products(float %m21, float %m02, float %m22, float %m01)
+  %r1 = fmul float %inv, %cof1
+  %cof2 = call float @pbrt_diff_of_products(float %m01, float %m12, float %m02, float %m11)
+  %r2 = fmul float %inv, %cof2
+  %cof3 = call float @pbrt_diff_of_products(float %m12, float %m20, float %m10, float %m22)
+  %r3 = fmul float %inv, %cof3
+  %cof4 = call float @pbrt_diff_of_products(float %m22, float %m00, float %m20, float %m02)
+  %r4 = fmul float %inv, %cof4
+  %cof5 = call float @pbrt_diff_of_products(float %m02, float %m10, float %m00, float %m12)
+  %r5 = fmul float %inv, %cof5
+  %cof6 = call float @pbrt_diff_of_products(float %m10, float %m21, float %m11, float %m20)
+  %r6 = fmul float %inv, %cof6
+  %cof7 = call float @pbrt_diff_of_products(float %m20, float %m01, float %m21, float %m00)
+  %r7 = fmul float %inv, %cof7
+  %cof8 = call float @pbrt_diff_of_products(float %m00, float %m11, float %m01, float %m10)
+  %r8 = fmul float %inv, %cof8
+  %res0 = insertvalue [9 x float] poison, float %r0, 0
+  %res1 = insertvalue [9 x float] %res0, float %r1, 1
+  %res2 = insertvalue [9 x float] %res1, float %r2, 2
+  %res3 = insertvalue [9 x float] %res2, float %r3, 3
+  %res4 = insertvalue [9 x float] %res3, float %r4, 4
+  %res5 = insertvalue [9 x float] %res4, float %r5, 5
+  %res6 = insertvalue [9 x float] %res5, float %r6, 6
+  %res7 = insertvalue [9 x float] %res6, float %r7, 7
+  %res8 = insertvalue [9 x float] %res7, float %r8, 8
+  store [9 x float] %res8, ptr %candidate, align 16
+  br label %check
+check:
+  %index = phi i32 [ 0, %solve ], [ %next, %advance ]
+  %p = getelementptr float, ptr %candidate, i32 %index
+  %x = load float, ptr %p, align 4
+  %abs = call float @llvm.fabs.f32(float %x)
+  %ok = fcmp olt float %abs, f0x7F800000
+  br i1 %ok, label %advance, label %fail
+advance:
+  %next = add i32 %index, 1
+  %done = icmp eq i32 %next, 9
+  br i1 %done, label %save, label %check
+save:
+  store [9 x float] %res8, ptr %out, align 4
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+define internal i1 @inverse4_cpu(ptr %m, ptr %out) nounwind {
+entry:
+  %candidate = alloca [16 x float], align 16
+  %matrix = load [16 x float], ptr %m, align 4
+  %m00 = extractvalue [16 x float] %matrix, 0
+  %m01 = extractvalue [16 x float] %matrix, 1
+  %m02 = extractvalue [16 x float] %matrix, 2
+  %m03 = extractvalue [16 x float] %matrix, 3
+  %m10 = extractvalue [16 x float] %matrix, 4
+  %m11 = extractvalue [16 x float] %matrix, 5
+  %m12 = extractvalue [16 x float] %matrix, 6
+  %m13 = extractvalue [16 x float] %matrix, 7
+  %m20 = extractvalue [16 x float] %matrix, 8
+  %m21 = extractvalue [16 x float] %matrix, 9
+  %m22 = extractvalue [16 x float] %matrix, 10
+  %m23 = extractvalue [16 x float] %matrix, 11
+  %m30 = extractvalue [16 x float] %matrix, 12
+  %m31 = extractvalue [16 x float] %matrix, 13
+  %m32 = extractvalue [16 x float] %matrix, 14
+  %m33 = extractvalue [16 x float] %matrix, 15
+  %s0 = call float @pbrt_diff_of_products(float %m00, float %m11, float %m10, float %m01)
+  %s1 = call float @pbrt_diff_of_products(float %m00, float %m12, float %m10, float %m02)
+  %s2 = call float @pbrt_diff_of_products(float %m00, float %m13, float %m10, float %m03)
+  %s3 = call float @pbrt_diff_of_products(float %m01, float %m12, float %m11, float %m02)
+  %s4 = call float @pbrt_diff_of_products(float %m01, float %m13, float %m11, float %m03)
+  %s5 = call float @pbrt_diff_of_products(float %m02, float %m13, float %m12, float %m03)
+  %c0 = call float @pbrt_diff_of_products(float %m20, float %m31, float %m30, float %m21)
+  %c1 = call float @pbrt_diff_of_products(float %m20, float %m32, float %m30, float %m22)
+  %c2 = call float @pbrt_diff_of_products(float %m20, float %m33, float %m30, float %m23)
+  %c3 = call float @pbrt_diff_of_products(float %m21, float %m32, float %m31, float %m22)
+  %c4 = call float @pbrt_diff_of_products(float %m21, float %m33, float %m31, float %m23)
+  %c5 = call float @pbrt_diff_of_products(float %m22, float %m33, float %m32, float %m23)
+  %neg_s1 = fneg float %s1
+  %neg_s4 = fneg float %s4
+  %det = call float @matrix_dot6(float %s0, float %c5, float %neg_s1, float %c4, float %s2, float %c3, float %s3, float %c2, float %s5, float %c0, float %neg_s4, float %c1)
+  %nonzero = fcmp one float %det, 0.0
+  %absdet = call float @llvm.fabs.f32(float %det)
+  %finite = fcmp olt float %absdet, f0x7F800000
+  %valid = and i1 %finite, %nonzero
+  br i1 %valid, label %solve, label %fail
+solve:
+  %inv = fdiv float 1.0, %det
+  %neg_m12 = fneg float %m12
+  %cof0 = call float @matrix_dot3(float %m11, float %c5, float %m13, float %c3, float %neg_m12, float %c4)
+  %r0 = fmul float %inv, %cof0
+  %neg_m01 = fneg float %m01
+  %neg_m03 = fneg float %m03
+  %cof1 = call float @matrix_dot3(float %neg_m01, float %c5, float %m02, float %c4, float %neg_m03, float %c3)
+  %r1 = fmul float %inv, %cof1
+  %neg_m32 = fneg float %m32
+  %cof2 = call float @matrix_dot3(float %m31, float %s5, float %m33, float %s3, float %neg_m32, float %s4)
+  %r2 = fmul float %inv, %cof2
+  %neg_m21 = fneg float %m21
+  %neg_m23 = fneg float %m23
+  %cof3 = call float @matrix_dot3(float %neg_m21, float %s5, float %m22, float %s4, float %neg_m23, float %s3)
+  %r3 = fmul float %inv, %cof3
+  %neg_m10 = fneg float %m10
+  %neg_m13 = fneg float %m13
+  %cof4 = call float @matrix_dot3(float %neg_m10, float %c5, float %m12, float %c2, float %neg_m13, float %c1)
+  %r4 = fmul float %inv, %cof4
+  %neg_m02 = fneg float %m02
+  %cof5 = call float @matrix_dot3(float %m00, float %c5, float %m03, float %c1, float %neg_m02, float %c2)
+  %r5 = fmul float %inv, %cof5
+  %neg_m30 = fneg float %m30
+  %neg_m33 = fneg float %m33
+  %cof6 = call float @matrix_dot3(float %neg_m30, float %s5, float %m32, float %s2, float %neg_m33, float %s1)
+  %r6 = fmul float %inv, %cof6
+  %neg_m22 = fneg float %m22
+  %cof7 = call float @matrix_dot3(float %m20, float %s5, float %m23, float %s1, float %neg_m22, float %s2)
+  %r7 = fmul float %inv, %cof7
+  %neg_m11 = fneg float %m11
+  %cof8 = call float @matrix_dot3(float %m10, float %c4, float %m13, float %c0, float %neg_m11, float %c2)
+  %r8 = fmul float %inv, %cof8
+  %neg_m00 = fneg float %m00
+  %cof9 = call float @matrix_dot3(float %neg_m00, float %c4, float %m01, float %c2, float %neg_m03, float %c0)
+  %r9 = fmul float %inv, %cof9
+  %neg_m31 = fneg float %m31
+  %cof10 = call float @matrix_dot3(float %m30, float %s4, float %m33, float %s0, float %neg_m31, float %s2)
+  %r10 = fmul float %inv, %cof10
+  %neg_m20 = fneg float %m20
+  %cof11 = call float @matrix_dot3(float %neg_m20, float %s4, float %m21, float %s2, float %neg_m23, float %s0)
+  %r11 = fmul float %inv, %cof11
+  %cof12 = call float @matrix_dot3(float %neg_m10, float %c3, float %m11, float %c1, float %neg_m12, float %c0)
+  %r12 = fmul float %inv, %cof12
+  %cof13 = call float @matrix_dot3(float %m00, float %c3, float %m02, float %c0, float %neg_m01, float %c1)
+  %r13 = fmul float %inv, %cof13
+  %cof14 = call float @matrix_dot3(float %neg_m30, float %s3, float %m31, float %s1, float %neg_m32, float %s0)
+  %r14 = fmul float %inv, %cof14
+  %cof15 = call float @matrix_dot3(float %m20, float %s3, float %m22, float %s0, float %neg_m21, float %s1)
+  %r15 = fmul float %inv, %cof15
+  %res0 = insertvalue [16 x float] poison, float %r0, 0
+  %res1 = insertvalue [16 x float] %res0, float %r1, 1
+  %res2 = insertvalue [16 x float] %res1, float %r2, 2
+  %res3 = insertvalue [16 x float] %res2, float %r3, 3
+  %res4 = insertvalue [16 x float] %res3, float %r4, 4
+  %res5 = insertvalue [16 x float] %res4, float %r5, 5
+  %res6 = insertvalue [16 x float] %res5, float %r6, 6
+  %res7 = insertvalue [16 x float] %res6, float %r7, 7
+  %res8 = insertvalue [16 x float] %res7, float %r8, 8
+  %res9 = insertvalue [16 x float] %res8, float %r9, 9
+  %res10 = insertvalue [16 x float] %res9, float %r10, 10
+  %res11 = insertvalue [16 x float] %res10, float %r11, 11
+  %res12 = insertvalue [16 x float] %res11, float %r12, 12
+  %res13 = insertvalue [16 x float] %res12, float %r13, 13
+  %res14 = insertvalue [16 x float] %res13, float %r14, 14
+  %res15 = insertvalue [16 x float] %res14, float %r15, 15
+  store [16 x float] %res15, ptr %candidate, align 16
+  br label %check
+check:
+  %index = phi i32 [ 0, %solve ], [ %next, %advance ]
+  %p = getelementptr float, ptr %candidate, i32 %index
+  %x = load float, ptr %p, align 4
+  %abs = call float @llvm.fabs.f32(float %x)
+  %ok = fcmp olt float %abs, f0x7F800000
+  br i1 %ok, label %advance, label %fail
+advance:
+  %next = add i32 %index, 1
+  %done = icmp eq i32 %next, 16
+  br i1 %done, label %save, label %check
+save:
+  store [16 x float] %res15, ptr %out, align 4
+  ret i1 true
+fail:
+  ret i1 false
+}
+
+define dso_local i32 @pbrt_mat3_invert(ptr %m, ptr %out) nounwind {
+entry:
+  %ok = call i1 @inverse3_cpu(ptr %m, ptr %out)
+  br i1 %ok, label %done, label %fallback
+done:
+  ret i32 1
+fallback:
   %r = call i32 @lml_mat3_invert_compensated(ptr %m, ptr %out)
   ret i32 %r
 }
@@ -498,6 +751,12 @@ declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 ; For B = D M, M^-1 = B^-1 D, so scale the result's columns. If a scale
 ; would lose bits or exceed the representable range, use the original solve.
 define dso_local i32 @pbrt_mat4_invert(ptr %m, ptr %out) nounwind {
+entry:
+  %ok = call i1 @inverse4_cpu(ptr %m, ptr %out)
+  br i1 %ok, label %done, label %fallback
+done:
+  ret i32 1
+fallback:
   ; Render-space affine transforms carry translation in the last column.
   ; Use the whole translation as the lower bound on each spatial row's
   ; magnitude. Independent scales here can amplify rounding in a rotated
@@ -1061,11 +1320,7 @@ entry:
   store <4 x float> %r23, ptr %row2, align 16
   %row3 = getelementptr float, ptr %world, i64 12
   store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %row3, align 16
-  ; A LookAt frame has unit axes. Give all three the same scale so
-  ; moving the origin cannot change the rotation via the residual check.
-  %translation = call float @translation_extent(float %pos0, float %pos1, float %pos2)
-  %extent = call float @llvm.maxnum.f32(float %translation, float 1.0)
-  %ok = call i32 @invert_balanced(ptr %world, ptr %out, float %extent)
+  %ok = call i32 @pbrt_mat4_invert(ptr %world, ptr %out)
   %singular = icmp eq i32 %ok, 0
   br i1 %singular, label %fallback, label %done
 fallback:

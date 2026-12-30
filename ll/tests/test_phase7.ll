@@ -37,6 +37,10 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   float, float, float, float,
   i32, i32, i32, %struct.Vec3f
 }
+%struct.PbrtShape = type {
+  i32, %struct.Transform, float, float, float, float, float, float,
+  ptr, i32, i32, i32, i32, i32, i32
+}
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
@@ -125,6 +129,7 @@ declare void @lml_img_free(ptr)
 
 ; Reference PathIntegrator + Phase 7 Integrators
 declare float @pbrt_render_path_film(ptr)
+declare float @pbrt_wavefront_area_pdf(ptr, ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare i32 @pbrt_wavefront_dimensions_per_bounce(ptr)
 declare <4 x float> @pbrt_wavefront_survive_roulette(<4 x float>, <4 x float>, float, i1, float)
 declare void @pbrt_wavefront_prepare_surface(ptr, %struct.Vec3f, i32)
@@ -2401,6 +2406,37 @@ entry:
   %inner = extractvalue %struct.Ray %back, 3
   %back_ok = icmp eq i32 %inner, 3
   call void @p7_chk(i1 %back_ok)
+
+  ; An intervening boundary displaced the recorded hit. The inverse PDF
+  ; uses the ray launched by the previous scattering event. A disk of
+  ; radius 2 and azimuth span 2 has area 4, at squared distance 4.
+  %disk = alloca %struct.PbrtShape, align 32
+  %light = alloca %struct.PbrtLight, align 32
+  store %struct.PbrtShape zeroinitializer, ptr %disk, align 32
+  store %struct.PbrtLight zeroinitializer, ptr %light, align 32
+  %xf = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 1
+  %radius = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 2
+  %height = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 3
+  %span = getelementptr %struct.PbrtShape, ptr %disk, i64 0, i32 5
+  %area = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %shape = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  store i32 1, ptr %disk, align 4
+  call void @pbrt_xform_identity(ptr %xf)
+  store float 2.0, ptr %radius, align 4
+  store float 2.0, ptr %height, align 4
+  store float 2.0, ptr %span, align 4
+  store i32 3, ptr %light, align 4
+  store float 4.0, ptr %area, align 4
+  store ptr %disk, ptr %shape, align 8
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 32
+  store %struct.Vec3f { float 1.5, float 0.0, float 2.0 }, ptr %si, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %n, align 4
+  %pdf = call float @pbrt_wavefront_area_pdf(ptr %light, ptr null, ptr %si, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 1.0, float 0.0, float 0.125 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %miss_pdf = call float @pbrt_wavefront_area_pdf(ptr %light, ptr null, ptr %si, %struct.Vec3f { float 3.0, float 0.0, float 0.0 }, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 3.0, float 0.0, float 0.125 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 })
+  %pdf_ok = fcmp oeq float %pdf, 1.0
+  %miss_ok = fcmp oeq float %miss_pdf, 0.0
+  call void @p7_chk(i1 %pdf_ok)
+  call void @p7_chk(i1 %miss_ok)
 
   ; Dividing 7 by 3 and multiplying by its rounded reciprocal differ by
   ; one ULP in both precisions. The opaque and tracked paths use each.

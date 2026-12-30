@@ -19,6 +19,7 @@ use render.lights
 use render.materials
 use render.media
 use render.ray_interaction
+use render.shapes
 use scene.scene
 use std.native as mem
 
@@ -134,6 +135,28 @@ pub fn survive_roulette(beta: rec.F64x4, ru: rec.F64x4, eta_scale: f64, enabled:
     return vec.fdiv_f64x4(beta, wf_splat4(1.0 as f64 - q))
 }
 
+// Disk::PDF and Cylinder::PDF intersect the light with -si.wo. In vacuum
+// normalization can change that direction, and a null surface can shift
+// the traced ray. Keep the launch origin across transparent boundaries.
+pub fn area_pdf(light: usize, meshes: usize, si: usize, p: rec.Vec3f, ns: rec.Vec3f, origin: rec.Vec3f, wi: rec.Vec3f) -> f64 {
+    let shape = mem.load_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION)
+    var sample = si
+    if shape != 0 {
+        let kind = mem.load_i32(shape + layout.PBRT_SHAPE_KIND)
+        if kind == 1 || kind == 2 {
+            sample = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+            if shapes.shape_intersect(shape, -1, origin, wi, mem.f64_from_bits(0x7ff0000000000000), sample) == 0 {
+                return 0.0 as f64
+            }
+        }
+    }
+    let hit_p = codec.read_vec3f(sample + layout.SURFACE_INTERACTION_P)
+    let hit_n = codec.read_vec3f(sample + layout.SURFACE_INTERACTION_NORMAL)
+    let uv = codec.read_vec2f(sample + layout.SURFACE_INTERACTION_UV)
+    let face = mem.load_i32(sample + layout.SURFACE_INTERACTION_FACE)
+    return lights.path_area_pdf(light, meshes, face, p, ns, hit_p, hit_n, wi, uv)
+}
+
 fn enqueue_surface(st: usize, pid: i32, depth: i32, si: usize, ctx_n: rec.Vec3f, wi: rec.Vec3f, beta: rec.F64x4, ru: rec.F64x4, rl: rec.F64x4, eta_scale: f64, flags: i32, queue: usize, count: usize) {
     codec.write_f64x4(st + layout.WF_PATH_STATE_BETA, beta)
     codec.write_f64x4(st + layout.WF_PATH_STATE_RU, ru)
@@ -146,6 +169,7 @@ fn enqueue_surface(st: usize, pid: i32, depth: i32, si: usize, ctx_n: rec.Vec3f,
     codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS, codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL))
     codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_N, ctx_n)
     let ray = ray_interaction.spawn_ray(si, wi)
+    codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_ORIGIN, ray.origin)
     let index = mem.load_i32(count)
     mem.store_i32(count, index + 1)
     let item = queue + index as usize * layout.WF_RAY_ITEM_SIZE
@@ -742,6 +766,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i
                         mem.store_i32(dp_p, d1_f)
                         mem.store_i32(nc_p, 0)
                         codec.write_vec3f(pp_p, mpt)
+                        codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_ORIGIN, mpt)
                         codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS, rec.zero_vec3f())
                         codec.write_vec3f(pn_p, rec.zero_vec3f())
                         let nn: i32 = mem.load_i32(n_next_p)
@@ -1003,7 +1028,8 @@ fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: 
                     let local_prev_ns: rec.Vec3f = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS)
                     let local_prev_n_al: rec.Vec3f = codec.read_vec3f(pn_p)
                     let pla: f64 = lights.light_sampler_pmf(lsamp, local_prev_p, local_prev_n_al, al_id)
-                    let lpdfa: f64 = lights.path_area_pdf(alt, meshes, si_tri, local_prev_p, local_prev_ns, si_p, si_n, linalg_shims.vec3_neg(si_wo), si_uv)
+                    let origin = codec.read_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_ORIGIN)
+                    let lpdfa = area_pdf(alt, meshes, si, local_prev_p, local_prev_ns, origin, linalg_shims.vec3_neg(si_wo))
                     let vpla: rec.F64x4 = wf_splat4(pla * lpdfa)
                     let den_a1: f64 = spectrum.spec_avg(vec.fadd_f64x4(ru, vec.fmul_f64x4(rl, vpla)))
                     den_a = den_a1

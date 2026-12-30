@@ -1919,7 +1919,8 @@ pub const WF_PATH_STATE_SAMPLER: usize = 168
 pub const WF_PATH_STATE_VISIBLE: usize = 800
 pub const WF_PATH_STATE_PREVIOUS_NS: usize = 880
 pub const WF_PATH_STATE_CAMERA_WEIGHT: usize = 892
-pub const WF_PATH_STATE_SIZE: usize = 896
+pub const WF_PATH_STATE_PREVIOUS_ORIGIN: usize = 896
+pub const WF_PATH_STATE_SIZE: usize = 912
 
 pub const WF_POOL_CTX_SCENE: usize = 0
 pub const WF_POOL_CTX_HAS_INTERFACE: usize = 8

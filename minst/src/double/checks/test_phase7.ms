@@ -1206,6 +1206,32 @@ fn test_p7_wavefront() {
     mem.store_i32(si + layout.SURFACE_INTERACTION_INSIDE, 3)
     p7_chk(wavefront.shadow_continue(si, rec.zero_vec3f(), 7).medium == 3)
 
+    // An intervening boundary displaced the recorded hit. The inverse PDF
+    // uses the ray launched by the previous scattering event. A disk of
+    // radius 2 and azimuth span 2 has area 4, at squared distance 4.
+    let disk = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
+    let light = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    mem.fill(disk, 0, layout.PBRT_SHAPE_SIZE)
+    mem.fill(light, 0, layout.PBRT_LIGHT_SIZE)
+    mem.store_i32(disk + layout.PBRT_SHAPE_KIND, 1)
+    linalg_shims.xform_identity(disk + layout.PBRT_SHAPE_RENDER_FROM_OBJECT)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P0, 2.0)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P1, 2.0)
+    mem.store_f64(disk + layout.PBRT_SHAPE_P3, 2.0)
+    mem.store_i32(light + layout.PBRT_LIGHT_KIND, 3)
+    mem.store_f64(light + layout.PBRT_LIGHT_P0, 4.0)
+    mem.store_usize(light + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, disk)
+    mem.fill(si, 0, layout.SURFACE_INTERACTION_SIZE)
+    let wi = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_P, linalg_shims.vec3_make(1.5, 0.0, 2.0))
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_NORMAL, wi)
+    let p = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let origin = linalg_shims.vec3_make(1.0, 0.0, 0.125)
+    let outside_p = linalg_shims.vec3_make(3.0, 0.0, 0.0)
+    let outside_o = linalg_shims.vec3_make(3.0, 0.0, 0.125)
+    p7_chk(wavefront.area_pdf(light, 0, si, p, rec.zero_vec3f(), origin, wi) == 1.0)
+    p7_chk(wavefront.area_pdf(light, 0, si, outside_p, rec.zero_vec3f(), outside_o, wi) == 0.0)
+
     // Division and multiplication by the reciprocal differ by one ULP.
     let one = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
     let num = rec.F64x4 { x: 7.0, y: 7.0, z: 7.0, w: 7.0 }

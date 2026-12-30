@@ -138,7 +138,8 @@
   %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f,
   %struct.PbrtSampler, %struct.Visible, %struct.Vec3f, float,
-  float ; 19: shutter time of the primary ray
+  float, ; 19: shutter time of the primary ray
+  %struct.Vec3f ; 20: previous scattering ray origin, unchanged at null boundaries
 }
 %struct.WfRayItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.WfHitItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32, i32, %struct.SurfaceInteraction }
@@ -229,6 +230,7 @@ declare %struct.Vec3f @pbrt_light_context_normal(ptr captures(none), %struct.Vec
 declare { i32, float } @pbrt_light_sampler_sample_remapped(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
+declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -1068,6 +1070,8 @@ med_enqueue:
   store i32 %d1_f, ptr %dp_p, align 4
   store i32 0, ptr %nc_p, align 4
   store %struct.Vec3f %mpt, ptr %pp_p, align 4
+  %prev_o_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  store %struct.Vec3f %mpt, ptr %prev_o_slot, align 4
   %pns_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 17
   store %struct.Vec3f zeroinitializer, ptr %pns_p, align 4
   store %struct.Vec3f zeroinitializer, ptr %pn_p, align 4
@@ -1329,6 +1333,41 @@ entry:
   ret void
 }
 
+; Disk::PDF and Cylinder::PDF intersect the light with -si.wo. In vacuum
+; normalization can change that direction, and a null surface can shift
+; the traced ray. Keep the launch origin across transparent boundaries.
+define dso_local float @pbrt_wavefront_area_pdf(ptr %light, ptr %meshes, ptr %si, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %origin, %struct.Vec3f %wi) nounwind {
+entry:
+  %hit = alloca %struct.SurfaceInteraction, align 32
+  %sh_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %shape = load ptr, ptr %sh_p, align 8
+  %mesh = icmp eq ptr %shape, null
+  br i1 %mesh, label %eval, label %kind
+kind:
+  %tag = load i32, ptr %shape, align 4
+  %disk = icmp eq i32 %tag, 1
+  %cylinder = icmp eq i32 %tag, 2
+  %query = or i1 %disk, %cylinder
+  br i1 %query, label %intersect, label %eval
+intersect:
+  %ok = call i32 @pbrt_shape_intersect(ptr %shape, i32 -1, %struct.Vec3f %origin, %struct.Vec3f %wi, float f0x7F800000, ptr %hit)
+  %miss = icmp eq i32 %ok, 0
+  br i1 %miss, label %zero, label %eval
+zero:
+  ret float 0.0
+eval:
+  %sample = phi ptr [ %si, %entry ], [ %si, %kind ], [ %hit, %intersect ]
+  %np = getelementptr %struct.SurfaceInteraction, ptr %sample, i64 0, i32 3
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %sample, i64 0, i32 7
+  %fp = getelementptr %struct.SurfaceInteraction, ptr %sample, i64 0, i32 12
+  %hp = load %struct.Vec3f, ptr %sample, align 4
+  %hn = load %struct.Vec3f, ptr %np, align 4
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %face = load i32, ptr %fp, align 4
+  %pdf = call float @pbrt_path_area_pdf(ptr %light, ptr %meshes, i32 %face, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %hp, %struct.Vec3f %hn, %struct.Vec3f %wi, %struct.Vec2f %uv)
+  ret float %pdf
+}
+
 define internal void @wf_enqueue_surface(ptr %st, i32 %pid, i32 %depth, ptr %si, %struct.Vec3f %ls_n, %struct.Vec3f %bs_wi, <4 x float> %beta_fin, <4 x float> %ru, <4 x float> %rl_new, float %es_new, i32 %sp_new, ptr %next_q, ptr %n_next_p) nounwind {
 entry:
   %b_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 5
@@ -1358,6 +1397,8 @@ entry:
 
   %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %bs_wi)
   %nro = extractvalue %struct.Ray %nray, 0
+  %prev_o_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  store %struct.Vec3f %nro, ptr %prev_o_slot, align 4
   %nrd = extractvalue %struct.Ray %nray, 1
   %nmed = extractvalue %struct.Ray %nray, 3
 
@@ -1744,7 +1785,9 @@ al_mis:
   %prev_n_al = load %struct.Vec3f, ptr %pn_p, align 4
   %pla = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n_al, i32 %al_id)
   %area_wi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %si_wo)
-  %lpdfa = call float @pbrt_path_area_pdf(ptr %alt, ptr %meshes, i32 %si_tri, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %area_wi, %struct.Vec2f %si_uv)
+  %prev_o_slot = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 20
+  %prev_o = load %struct.Vec3f, ptr %prev_o_slot, align 4
+  %lpdfa = call float @pbrt_wavefront_area_pdf(ptr %alt, ptr %meshes, ptr %si, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %prev_o, %struct.Vec3f %area_wi)
   %pdfla = fmul float %pla, %lpdfa
   %vpla = call <4 x float> @wf_splat4(float %pdfla)
   %rla = fmul <4 x float> %rl, %vpla

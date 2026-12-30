@@ -48,7 +48,7 @@ declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
   i32, i32, ptr, %struct.PowerAlias,
   ptr, i32, ptr, i32, ptr, ptr, ptr
 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 %struct.PbrtScene = type {
   %struct.PbrtCamera, %struct.PbrtFilm,
   i32, i32, i32, i32, i32, ptr, ptr,

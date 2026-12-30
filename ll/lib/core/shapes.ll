@@ -19,7 +19,7 @@
 ; 4:UV (float* 2*nv or null), 5:indices (i32* 3*nt),
 ; 6:mat_id, 7:base area light ID (-1 if none), 8:reverse_orient (bit 0) | ((alpha_tex_id + 1) << 1),
 ; 9:inside_med_id (-1 if vacuum), 10:outside_med_id (-1 if vacuum)
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 ; Analytic shape: 0:kind (0=Sphere, 1=Disk, 2=Cylinder, 3=BilinearPatch),
 ; 1:renderFromObject (Transform), 2..7:p0..p5, 8:extra_ptr,
 ; 9:mat_id, 10:area_light_id, 11:reverse_orient, 12:swaps_handedness,

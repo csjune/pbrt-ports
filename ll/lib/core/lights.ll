@@ -13,7 +13,7 @@
   i32, %struct.Transform, float, float, float, float, float, float,
   ptr, i32, i32, i32, i32, i32, i32
 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 
 ; PiecewiseConstant2D (internal layout, dynamically sized via GEP):
 ; 0:nu, 1:nv, 2:inv_nu, 3:inv_nv,

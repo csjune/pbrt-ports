@@ -42,7 +42,7 @@
 }
 
 ; Must match lib/scene/scene.ll & parser.ll
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 
 ; 16-byte aligned open-addressed edge-split hash table slot (4 slots/CL; val == 0 means empty)
 %struct.DispEdgeSlot = type { i64, i32, i32 }

@@ -42,7 +42,7 @@
 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMaterial = type {

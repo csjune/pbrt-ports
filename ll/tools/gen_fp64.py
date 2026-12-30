@@ -2226,7 +2226,7 @@ def patch_test_main_ll(text: str) -> str:
 %struct.RGBSigmoidPoly = type {{ double, double, double }}
 %struct.Ray = type {{ %struct.Vec3f, %struct.Vec3f, double, i32 }}
 %struct.PbrtRNG = type {{ i64, i64 }}
-%struct.PbrtTriMesh = type {{ i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }}
+%struct.PbrtTriMesh = type {{ i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }}
 %struct.SurfaceInteraction = type {{
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
@@ -2557,7 +2557,7 @@ entry:
   store %struct.Vec3f {{ double  1.0, double -1.0, double 1000000.0002 }}, ptr %p4, align 8
   store %struct.Vec3f {{ double  0.0, double  1.0, double 1000000.0002 }}, ptr %p5, align 8
   store [6 x i32] [i32 0, i32 1, i32 2, i32 3, i32 4, i32 5], ptr %idx, align 4
-  %m0 = insertvalue %struct.PbrtTriMesh {{ i32 6, i32 2, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }}, ptr %pos, 2
+  %m0 = insertvalue %struct.PbrtTriMesh {{ i32 6, i32 2, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }}, ptr %pos, 2
   %m1 = insertvalue %struct.PbrtTriMesh %m0, ptr %idx, 5
   store %struct.PbrtTriMesh %m1, ptr %mesh, align 8
   %h0 = call i32 @pbrt_tri_intersect(ptr %mesh, i32 0, i32 0, %struct.Vec3f {{ double 0.0, double 0.0, double 999999.0 }}, %struct.Vec3f {{ double 0.0, double 0.0, double 1.0 }}, double 10.0, ptr %si0)
@@ -2916,7 +2916,7 @@ mip_done:
   %ok_eav = fcmp olt double %ea_av, 1.0e-14
   %ok_ea = and i1 %ok_eau, %ok_eav
   ; Build MBVH8 over the high-offset cube at x=1e7 (exercises MBVH8Node 64-bit lane-3 & TriRayPrep align 64)
-  %bm0 = insertvalue %struct.PbrtTriMesh {{ i32 8, i32 12, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }}, ptr @g_fp64_cube_v, 2
+  %bm0 = insertvalue %struct.PbrtTriMesh {{ i32 8, i32 12, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }}, ptr @g_fp64_cube_v, 2
   %bm1 = insertvalue %struct.PbrtTriMesh %bm0, ptr @g_fp64_cube_i, 5
   store %struct.PbrtTriMesh %bm1, ptr %mesh, align 8
   %bvh_rc = call i32 @pbrt_bvh_build(ptr %bvh_hi, ptr %mesh, i32 1)

@@ -9,7 +9,7 @@
   float, i32, i32, i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f
 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 
 declare i32 @pbrt_bvh_build(ptr, ptr, i32)
@@ -26,7 +26,7 @@ declare void @lml_test_record(ptr, i32)
   float 1.0, float 2.0, float 0.0,
   float 0.0, float 2.0, float 1.0
 ], align 8
-@slab = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @slab_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, align 8
+@slab = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @slab_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, align 8
 @flat_name = private unnamed_addr constant [22 x i8] c"intersection/tie_flat\00"
 @flat_points = private constant [18 x float] [
   float -3.0, float -1.0, float 4.0,
@@ -36,7 +36,7 @@ declare void @lml_test_record(ptr, i32)
   float 3.0, float -1.0, float 4.0,
   float 0.0, float 2.0, float 4.0
 ], align 8
-@flat = private constant %struct.PbrtTriMesh { i32 6, i32 2, ptr @flat_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, align 8
+@flat = private constant %struct.PbrtTriMesh { i32 6, i32 2, ptr @flat_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, align 8
 @slope_name = private unnamed_addr constant [23 x i8] c"intersection/tie_slope\00"
 @slope_points = private constant [18 x float] [
   float -3.0, float -1.0, float 2.5,
@@ -46,7 +46,7 @@ declare void @lml_test_record(ptr, i32)
   float 3.0, float -1.0, float 5.5,
   float 0.0, float 2.0, float 4.0
 ], align 8
-@slope = private constant %struct.PbrtTriMesh { i32 6, i32 2, ptr @slope_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, align 8
+@slope = private constant %struct.PbrtTriMesh { i32 6, i32 2, ptr @slope_points, ptr null, ptr null, ptr @indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, align 8
 
 define internal i1 @check_ray(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t, i32 %face) nounwind {
 entry:
@@ -143,7 +143,7 @@ query:
   float 0.0, float 5.0, float -1.0, float -8.0, float 5.0, float 0.0, float 0.0, float 5.0, float 1.0,
   float 0.0, float 7.0, float -1.0, float -8.0, float 7.0, float 0.0, float 0.0, float 7.0, float 1.0
 ], align 8
-@siblings = private constant %struct.PbrtTriMesh { i32 12, i32 4, ptr @sibling_points, ptr null, ptr null, ptr @sibling_indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, align 8
+@siblings = private constant %struct.PbrtTriMesh { i32 12, i32 4, ptr @sibling_points, ptr null, ptr null, ptr @sibling_indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, align 8
 
 ; A far pending child cannot hide a closer coplanar sibling.
 define internal i32 @kd_siblings() nounwind {
@@ -417,7 +417,7 @@ fill:
   %more = icmp ult i32 %next, 65539
   br i1 %more, label %fill, label %build
 build:
-  %m = insertvalue %struct.PbrtTriMesh { i32 6, i32 65539, ptr @partition_points, ptr null, ptr null, ptr null, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %ind, 5
+  %m = insertvalue %struct.PbrtTriMesh { i32 6, i32 65539, ptr @partition_points, ptr null, ptr null, ptr null, i32 7, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %ind, 5
   store %struct.PbrtTriMesh %m, ptr %mesh, align 8
   call void @lml_parallel_init(i32 %workers)
   %built = call i32 @pbrt_bvh_build(ptr %tree, ptr %mesh, i32 1)

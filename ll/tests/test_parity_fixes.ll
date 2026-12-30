@@ -80,7 +80,7 @@
   i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
   i64, i64, [64 x i64]
 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 
 declare void @lml_test_record(ptr, i32)
 declare i32 @lml_fs_remove(ptr)
@@ -1096,7 +1096,7 @@ entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %points = alloca [3 x %struct.Vec3f], align 8
   %si = alloca %struct.SurfaceInteraction, align 8
-  %m = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr @gn_indices, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %points, 2
+  %m = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr @gn_indices, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %points, 2
   store %struct.PbrtTriMesh %m, ptr %mesh, align 8
 
   ; Tilted emitter in camera-relative coordinates. v4 z = 0x1.f838bep-1

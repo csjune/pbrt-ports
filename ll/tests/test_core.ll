@@ -16,7 +16,7 @@
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtProto = type {
   ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
@@ -471,7 +471,7 @@ entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %name = select i1 %mirror, ptr @n_inst_mirror, ptr @n_inst_bounds
   call void @c_begin(ptr %name)
-  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @inst_coords, ptr null, ptr null, ptr @inst_idx, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %mesh, align 8
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @inst_coords, ptr null, ptr null, ptr @inst_idx, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %mesh, align 8
   %brc = call i32 @pbrt_bvh_build(ptr %blas, ptr %mesh, i32 1)
   %built = icmp ne i32 %brc, 0
   call void @c_check(i1 %built)
@@ -1402,7 +1402,7 @@ layers:
   %more = icmp ult i32 %next, 300
   br i1 %more, label %layers, label %build
 build:
-  %m = insertvalue %struct.PbrtTriMesh { i32 900, i32 300, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %pos, 2
+  %m = insertvalue %struct.PbrtTriMesh { i32 900, i32 300, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %pos, 2
   %tri = insertvalue %struct.PbrtTriMesh %m, ptr %idx, 5
   store %struct.PbrtTriMesh %tri, ptr %mesh, align 8
   %rc = call i32 @pbrt_bvh_build(ptr %bvh, ptr %mesh, i32 1)
@@ -1476,7 +1476,7 @@ free:
   store %struct.Vec3f %hv0, ptr %hpa, align 4
   store %struct.Vec3f %hv1, ptr %hpb, align 4
   store %struct.Vec3f %hv2, ptr %hpc, align 4
-  %hm0 = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %pos, 2
+  %hm0 = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %pos, 2
   %hm1 = insertvalue %struct.PbrtTriMesh %hm0, ptr %idx, 5
   store %struct.PbrtTriMesh %hm1, ptr %mesh, align 8
   %hrc = call i32 @pbrt_bvh_build(ptr %bvh, ptr %mesh, i32 1)
@@ -1552,7 +1552,7 @@ indices:
   br i1 %next, label %indices, label %build
 
 build:
-  %m = insertvalue %struct.PbrtTriMesh { i32 49152, i32 65536, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %p, 2
+  %m = insertvalue %struct.PbrtTriMesh { i32 49152, i32 65536, ptr null, ptr null, ptr null, ptr null, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %p, 2
   %mi = insertvalue %struct.PbrtTriMesh %m, ptr %ind, 5
   store %struct.PbrtTriMesh %mi, ptr %mesh, align 8
   store %struct.PbrtBVH zeroinitializer, ptr %one, align 8
@@ -1990,7 +1990,7 @@ entry:
   %mesh = alloca %struct.PbrtTriMesh, align 16
   %lights = alloca [2 x %struct.PbrtLight], align 16
   %ls = alloca %struct.PbrtLightSampler, align 8
-  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @triangle_light_pts, ptr null, ptr null, ptr @triangle_light_idx, i32 0, i32 0, i32 0, i32 0, i32 0 }, ptr %mesh, align 16
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @triangle_light_pts, ptr null, ptr null, ptr @triangle_light_idx, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0 }, ptr %mesh, align 16
   %l0 = insertvalue %struct.PbrtLight zeroinitializer, i32 3, 0
   %l1 = insertvalue %struct.PbrtLight %l0, %struct.Vec3f { float 1.0, float 1.0, float 1.0 }, 2
   %l2 = insertvalue %struct.PbrtLight %l1, float 1.0, 3
@@ -4343,10 +4343,10 @@ done:
 @n_tri_medium = private unnamed_addr constant [19 x i8] c"core/tri_medium_fp\00"
 @tri_p = private constant [9 x float] [float -2.0, float f0x4019999A, float 4.0, float 1.0, float f0x4019999A, float 4.0, float 1.0, float f0x4019999A, float 6.0]
 @tri_i = private constant [3 x i32] [i32 0, i32 1, i32 2]
-@tri_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
+@tri_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0 }
 
 @wide_tri_p = private constant [9 x float] [float -2.0, float f0x4019999A, float 4.0, float 1.0, float f0x4019999A, float 6.0, float -2.0, float f0x4019999A, float 6.0]
-@wide_tri = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @wide_tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
+@wide_tri = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @wide_tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0 }
 
 declare { %struct.Vec3f, float } @pbrt_tri_spherical(ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1) nounwind memory(read)
 
@@ -4520,7 +4520,7 @@ done:
 
 @n_uv_order = private unnamed_addr constant [14 x i8] c"core/uv_order\00"
 @uv_order_data = private constant [6 x float] [float -2.0, float 0.0, float 1.125, float 0.0, float 0.75, float 1.0]
-@uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
+@uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0 }
 
 define internal float @uv_reference(float %a, float %b, float %c) noinline nounwind memory(none) {
 entry:
@@ -4871,7 +4871,7 @@ entry:
   %light = alloca %struct.PbrtLight, align 16
   %mesh = alloca %struct.PbrtTriMesh, align 8
   call void @c_begin(ptr @n_spherical_tri)
-  store %struct.PbrtTriMesh { i32 4, i32 2, ptr @tri_pos, ptr null, ptr null, ptr @tri_idx, i32 0, i32 0, i32 0, i32 -1, i32 -1 }, ptr %mesh, align 8
+  store %struct.PbrtTriMesh { i32 4, i32 2, ptr @tri_pos, ptr null, ptr null, ptr @tri_idx, i32 0, i32 0, i32 0, i32 -1, i32 -1, i32 0 }, ptr %mesh, align 8
   store %struct.PbrtLight zeroinitializer, ptr %light, align 16
   %ts = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
   store i32 3, ptr %light, align 4
@@ -6370,7 +6370,7 @@ entry:
   store i32 0, ptr %i0p, align 4
   store i32 1, ptr %i1p, align 4
   store i32 2, ptr %i2p, align 4
-  %m0 = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr null, i32 0, i32 0, i32 0, i32 -1, i32 -1 }, ptr %verts, 2
+  %m0 = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr null, i32 0, i32 0, i32 0, i32 -1, i32 -1, i32 0 }, ptr %verts, 2
   %m1 = insertvalue %struct.PbrtTriMesh %m0, ptr %idx, 5
   store %struct.PbrtTriMesh %m1, ptr %mesh, align 8
   store %struct.PbrtLight zeroinitializer, ptr %light, align 16

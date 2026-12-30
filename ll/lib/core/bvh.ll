@@ -18,7 +18,7 @@
   %struct.Vec3f, %struct.Vec3f, ; shading dndu, dndv
   %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
 }
-%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32, i32 }
 %struct.PbrtShape = type {
   i32, %struct.Transform,
   float, float, float, float, float, float,

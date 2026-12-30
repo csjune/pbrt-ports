@@ -441,7 +441,7 @@ fn test_p7_unit() {
     let ms: usize = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
     let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let vertex: usize = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
-    let mats: usize = mem.stack(1800, 16)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 5) as i64)
     p7_begin(mem.literal("phase7/cam_we_light_le_mlt_unit"))
     rgb2spec_init.colorspace_init_builtins()
     let pos: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
@@ -555,7 +555,6 @@ fn test_p7_unit() {
     let x0_rest: f64 = mem.load_f64(xarr)
     p7_chk(x0_rest == v0_a)
     mlt.mlt_sampler_free(ms)
-    mem.fill(mats, 0, 1800 as i64 as usize)
     codec.write_pbrt_scene(scene_2, rec.zero_pbrt_scene())
     mem.store_usize(scene_2 + layout.PBRT_SCENE_MATERIALS, mats)
     mem.store_i32(scene_2 + layout.PBRT_SCENE_N_MATERIALS, 5)
@@ -606,6 +605,7 @@ fn test_p7_unit() {
     p7_chk(cm3)
     p7_chk(cm4)
     p7_end()
+    ffi.lml_free(mats)
 }
 
 // Exercise both directions of camera sampling at the same raster location.

@@ -352,10 +352,9 @@ fn test_fix3() {
 }
 
 fn test_fix6() {
-    let mats: usize = mem.stack(432, 16)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 2) as i64)
     let pdf_a: usize = mem.stack(4, 4)
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
-    mem.fill(mats, 0, 432 as i64 as usize)
     let tr0: rec.TrowbridgeReitz = scattering.tr_regularize(rec.zero_trowbridge_reitz())
     let r0x: bool = approx_f(tr0.alpha_x, 0.1 as f32, 0.0001 as f32)
     let r0y: bool = approx_f(tr0.alpha_y, 0.1 as f32, 0.0001 as f32)
@@ -425,6 +424,7 @@ fn test_fix6() {
     let gh: bool = g && h
     let abcd: bool = ab && cd
     ffi.lml_test_record(mem.literal("parity/fix6_bsdf_regularize"), (abcd && (ef && gh)) as i32)
+    ffi.lml_free(mats)
 }
 
 fn test_fix7() {

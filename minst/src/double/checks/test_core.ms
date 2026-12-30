@@ -337,9 +337,8 @@ fn check_sppm_policy(mats: usize, n: rec.Vec3f, wo: rec.Vec3f, lams: rec.F64x4) 
 }
 
 fn test_bsdf_all6() {
-    let mats: usize = mem.stack(2160, 16)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 6) as i64)
     c_begin(mem.literal("core/bsdf_6_materials"))
-    mem.fill(mats, 0, 2160 as i64 as usize)
     let r_col: rec.Vec3f = linalg_shims.vec3_make(0.75, 0.25, 0.125)
     let t_col: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.5, 0.5)
     let a_col: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.25, 0.25)
@@ -412,6 +411,7 @@ fn test_bsdf_all6() {
     }
     c_end()
     check_sppm_policy(mats, ns, wo, lams)
+    ffi.lml_free(mats)
 }
 
 // Test 4: All 7 samplers + ZSobol base-4 decorrelation check
@@ -2675,7 +2675,7 @@ fn test_reg_accuracy_parity() {
     let flt: usize = mem.stack(layout.PBRT_FILTER_SIZE, 8)
     let film: usize = mem.stack(layout.PBRT_FILM_SIZE, 8)
     let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
-    let mats: usize = mem.stack(1080, 8)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 3) as i64)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
@@ -2712,7 +2712,6 @@ fn test_reg_accuracy_parity() {
         }
         film_camera.film_free(film)
     }
-    mem.fill(mats, 0, 1080 as i64 as usize)
     let m2: usize = mats + 2 as usize * layout.PBRT_MATERIAL_SIZE
     let m2_amt: usize = m2 + layout.PBRT_MATERIAL_ROUGHNESS_U
     mem.store_i32(m2 + layout.PBRT_MATERIAL_KIND, 9)
@@ -2850,6 +2849,7 @@ fn test_reg_accuracy_parity() {
     let small_ok: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(small_uv, rec.F64x4 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 })
     c_check(vec.pack_flagx4(small_ok) == 15)
     c_end()
+    ffi.lml_free(mats)
 }
 
 // Regression 6: Empty file, INT_MIN/overflow/bare +/-, large int->float, bool mismatch, Include cycle
@@ -4080,12 +4080,11 @@ fn test_glass_transport() {
 }
 
 fn test_prepared_bsdf_parity() {
-    let mats: usize = mem.stack(3240, 16)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 9) as i64)
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
     let p_ref: usize = mem.stack(8, 8)
     let p_got: usize = mem.stack(8, 8)
     c_begin(mem.literal("core/prepared_bsdf_bitexact"))
-    mem.fill(mats, 0, 3240 as i64 as usize)
     var ii: i32 = 0
     loop {
         let mp0: usize = mats + ii as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
@@ -4272,6 +4271,7 @@ fn test_prepared_bsdf_parity() {
         reg = reg1
     }
     c_end()
+    ffi.lml_free(mats)
 }
 
 // Test 15: Exact Full-Importance LightBVH (PMF sum == 1.0, surface normal, directional cone, twoSided, spot, 1-leaf cull)
@@ -4599,12 +4599,11 @@ fn chk_f32_bits(got: f64, want: f64) {
 }
 
 fn test_coating_dielectric_conductor_parity() {
-    let mats: usize = mem.stack(1080, 16)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 3) as i64)
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
     let p_fp: usize = mem.stack(8, 8)
     let p_cfp: usize = mem.stack(8, 8)
     c_begin(fixtures.n_c16())
-    mem.fill(mats, 0, 1080 as i64 as usize)
     mem.store_i32(mats + layout.PBRT_MATERIAL_KIND, 4)
     mem.store_i32(mats + layout.PBRT_MATERIAL_TEXTURE0, -1)
     mem.store_i32(mats + layout.PBRT_MATERIAL_TEXTURE1, -1)
@@ -4705,6 +4704,7 @@ fn test_coating_dielectric_conductor_parity() {
     let cfp: f64 = mem.load_f64(p_cfp)
     chk_f32_bits(cfp, 1.4732123418070842e-5)
     c_end()
+    ffi.lml_free(mats)
 }
 
 fn test_area_light_cpu_norm() {

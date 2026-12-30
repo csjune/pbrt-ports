@@ -406,7 +406,7 @@ fn t_p6_shapes() {
 fn t_p6_mats() {
     let sa: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let ss: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let mats: usize = mem.stack(1080, 8)
+    let mats: usize = ffi.lml_alloc_zero((layout.PBRT_MATERIAL_SIZE * 5) as i64)
     let mtex: usize = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
     p6_begin(mem.literal("phase6/materials_mix_sss_measured"))
     let ok_sk: i32 = bssrdf.measured_sss_preset(mem.literal("Skin1"), sa, ss)
@@ -428,7 +428,6 @@ fn t_p6_mats() {
     let kb2: bool = bsr > 0.0 as f32
     p6_check(kb1)
     p6_check(kb2)
-    mem.fill(mats, 0, 1080 as i64 as usize)
     let m1: usize = mats + layout.PBRT_MATERIAL_SIZE
     let m2: usize = mats + 2 as usize * layout.PBRT_MATERIAL_SIZE
     let m3: usize = mats + 3 as usize * layout.PBRT_MATERIAL_SIZE
@@ -564,6 +563,7 @@ fn t_p6_mats() {
     p6_check(kcy1)
     p6_check(kcy2)
     p6_end()
+    ffi.lml_free(mats)
 }
 
 fn t_p6_image_scale() {

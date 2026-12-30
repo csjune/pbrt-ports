@@ -12,8 +12,12 @@ fn build(tree: usize, mesh: usize, points: usize, indices: usize, count: i32) ->
         mem.store_i32(indices + i as usize * 4, i)
         i = i + 1
     }
+    return build_indexed(tree, mesh, points, indices, 3 * count, count)
+}
+
+fn build_indexed(tree: usize, mesh: usize, points: usize, indices: usize, nverts: i32, count: i32) -> bool {
     mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
-    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, 3 * count)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, nverts)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, count)
     mem.store_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS, points)
     mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, indices)
@@ -154,7 +158,74 @@ fn many(count: i32, same: bool) -> bool {
     return left && right
 }
 
+// The squared length underflows, but the ray reaches the triangle at t=2.
+fn tiny_direction() -> bool {
+    let points: usize = mem.stack(9 * 8, 16)
+    let indices: usize = mem.stack(12, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let z: f64 = 0.0
+    let one: f64 = 1.0
+    let d: f64 = ffi.lml_ldexp(one, -550)
+    point(points, 0, -one, -one, d + d)
+    point(points, 1, one, -one, d + d)
+    point(points, 2, z, one, d + d)
+    if !build(tree, mesh, points, indices, 1) { return false }
+    let ro: rec.Vec3f = vec.vec3_make(z, z, z)
+    let seen: bool = check_ray(tree, ro, vec.vec3_make(z, z, d), 2.0 as f64, 0)
+    let zero: bool = check_ray(tree, ro, ro, 2.0 as f64, -1)
+    bvh.bvh_free(tree)
+    return seen && zero
+}
+
+// The two misplaced triangles trade places in a global Hoare partition.
+// The larger centroid group has 65537 faces belonging to one binary leaf.
+fn partition(workers: i32) -> bool {
+    let count: i32 = 65539
+    let points: usize = mem.stack(18 * 8, 16)
+    let indices: usize = ffi.lml_alloc(count as i64 * 12)
+    if indices == 0 { return false }
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let z: f64 = 0.0
+    let one: f64 = 1.0
+    let t: f64 = 4.0
+    let x: f64 = 10.0
+    point(points, 0, -one, -one, t)
+    point(points, 1, one, -one, t)
+    point(points, 2, z, one, t)
+    point(points, 3, x - one, -one, t)
+    point(points, 4, x + one, -one, t)
+    point(points, 5, x, one, t)
+    var i: i32 = 0
+    while i < count {
+        let v: i32 = if i == 1 || i + 1 == count { 0 } else { 3 }
+        let base: usize = indices + i as usize * 12
+        mem.store_i32(base, v)
+        mem.store_i32(base + 4, v + 1)
+        mem.store_i32(base + 8, v + 2)
+        i = i + 1
+    }
+    ffi.lml_parallel_init(workers)
+    let built: bool = build_indexed(tree, mesh, points, indices, 6, count)
+    ffi.lml_parallel_cleanup()
+    var passed: bool = false
+    if built {
+        let rd: rec.Vec3f = vec.vec3_make(z, z, one)
+        let a: bool = check_ray(tree, vec.vec3_make(z, z, z), rd, t, 1)
+        let b: bool = check_ray(tree, vec.vec3_make(x, z, z), rd, t, 0)
+        let c: bool = check_ray(tree, vec.vec3_make(x + one, z, z), vec.vec3_make(-0.25 as f64, z, one), t, 0)
+        passed = a && b && c
+        bvh.bvh_free(tree)
+    }
+    ffi.lml_free(indices)
+    return passed
+}
+
 pub fn test_intersection() {
+    ffi.lml_test_record(mem.literal("intersection/tiny_direction"), tiny_direction() as i32)
+    ffi.lml_test_record(mem.literal("intersection/partition_serial"), partition(1) as i32)
+    ffi.lml_test_record(mem.literal("intersection/partition_parallel"), partition(4) as i32)
     ffi.lml_test_record(mem.literal("intersection/oblique_small"), projected(-280) as i32)
     ffi.lml_test_record(mem.literal("intersection/oblique_large"), projected(280) as i32)
     ffi.lml_test_record(mem.literal("intersection/wide_order"), (many(16, false) && many(128, false)) as i32)

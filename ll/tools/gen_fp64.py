@@ -4625,6 +4625,7 @@ def patch_parser_ll(text: str) -> str:
 def patch_test_intersection_ll(text: str) -> str:
     # Exercise both reciprocal overflow and the scaled projection in binary64.
     text = must_replace(text, "f0x00080000", "f0x0001000000000000", "test_intersection.ll delta")
+    text = must_replace(text, "float 1.0, i32 -80)", "float 1.0, i32 -550)", "test_intersection.ll tiny direction")
     for exp in ("40", "-40"):
         text = must_replace(text, "@projected(i32 " + exp + ")",
                             "@projected(i32 " + exp.replace("40", "280") + ")",

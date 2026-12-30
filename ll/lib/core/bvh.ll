@@ -59,7 +59,7 @@
 ;   0: origin       [3 x float]          (bytes  0..11)
 ;   1: valid_mask_f i32                  (bytes 12..15: 0x3F800000 | valid_mask -> normal float, low byte = mask)
 ;   2: scale        [3 x float]          (bytes 16..27)
-;   3: pad0         i32                  (bytes 28..31: always 0 -> +0.0f)
+;   3: pad0         i32                  (bytes 28..31: pre-order split code)
 ;   4: qx           [2 x <8 x i8>]       (bytes 32..47: [0]=qmin_x @32, [1]=qmax_x @40)
 ;   5: qy           [2 x <8 x i8>]       (bytes 48..63: [0]=qmin_y @48, [1]=qmax_y @56)
 ; CL1 (64B, bytes 64..127):
@@ -68,11 +68,12 @@
 ;   8: child_meta   [8 x i16]            (bytes 112..127, unsigned u16)
 ; child_meta (zext i16 to i32):
 ;   0=empty, 1=interior MBVH8Node[child_idx],
-;   2..16383=pure-opaque Tri8 leaf ((meta-1) tris at tri8_verts[child_idx..]),
-;   16384..32767=alpha-enabled Tri8 leaf ((meta-16383) tris at alpha_verts[child_idx..]),
-;   32768..40959=generic leaf ((meta-32768) prims at prims[child_idx..]),
-;   40960..49151=HotBLP leaf ((meta-40960) contiguous 64B HotBLPs at hot_blps[child_idx..]),
-;   49152..65535=HotCurve leaf ((meta-49152) contiguous curve IDs at hot_curves[child_idx..])
+;   2..9=single opaque packet (meta-1 triangles),
+;   16384..16391=single alpha packet (meta-16383 triangles),
+;   16383/32767=multi-packet opaque/alpha leaf,
+;   32768/40960/49152=generic/HotBLP/HotCurve leaf.
+; The last two classes index the compact LinearBVHNode tail for exact
+; binary bounds and a full count. Inline nonzero counts remain readable.
 %struct.MBVH8Node = type {
   [3 x float],
   i32,
@@ -146,16 +147,6 @@
 ; 448-byte (7 cache lines) 16B-aligned SoA per-slice 12-bucket reduction output (zero false sharing, zero vmaskmovps!)
 %struct.TopBucketSlice = type { [12 x <4 x float>], [12 x <4 x float>], [12 x i32], [4 x i32] }
 %struct.TopBucketCtx = type { ptr, i32, i32, i32, i32, float, float, ptr }
-; 128-byte (2-CL) exact per-slice SIMD left/right bounds reduction output (zero false sharing!)
-; 0:lbmn, 1:lbmx, 2:lc2mn, 3:lc2mx, 4:rbmn, 5:rbmx, 6:rc2mn, 7:rc2mx
-%struct.TopPartOut = type { <4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float>, <4 x float> }
-; 0:bprims, 1:chunk_start (i32*), 2:left_cnt (i32*), 3:dim, 4:split_thresh2, 5:p_outs (TopPartOut*)
-%struct.TopHoareCtx = type { ptr, ptr, ptr, i32, float, ptr }
-; Misplaced contiguous range for O(1)-scratch parallel in-place Hoare block partition
-%struct.SwapRange = type { i32, i32 }
-; Disjoint AVX2 swap job: swap bprims[a .. a+len) <-> bprims[b .. b+len)
-%struct.SwapJob = type { i32, i32, i32 }
-%struct.TopSwapCtx = type { ptr, ptr }
 ; Flat parallel split of medium top-frontier nodes (1 node per worker, in-place, zero inner barriers!)
 ; 0:bprims, 1:top_nodes, 2:med_ids (i32*), 3:med_ok (i32*), 4:base_id
 %struct.TopMedCtx = type { ptr, ptr, ptr, ptr, i32 }
@@ -264,7 +255,6 @@ declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
 declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_tri_intersect_p(ptr, i32, %struct.Vec3f, %struct.Vec3f, float)
@@ -733,6 +723,26 @@ done_store:
 ; Recursive 12-bucket SAH builder directly emitting DFS pre-order LinearBVHNode array!
 ; Receives exact (bmin, bmax, c2min, c2max) from parent partition (zero bounds_loop!),
 ; zeroes lane 3 before all FP ops (zero denormal vsubps assists!), and applies the leaf cost after SAH partition selection.
+; Interior nodes keep a zero count and a split axis. Leaves use that
+; otherwise spare axis and pad for the upper bits of a 31-bit count.
+define internal i32 @leaf_count(ptr readonly captures(none) %address) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %small = load i16, ptr %address, align 2
+  %lo = zext i16 %small to i32
+  %extended = icmp slt i16 %small, 0
+  br i1 %extended, label %large, label %compact, !prof !0
+compact:
+  ret i32 %lo
+large:
+  %p = getelementptr i16, ptr %address, i64 1
+  %word = load i16, ptr %p, align 2
+  %hi = zext i16 %word to i32
+  %upper = shl i32 %hi, 15
+  %lower = and i32 %lo, 32767
+  %full = or i32 %lower, %upper
+  ret i32 %full
+}
+
 define internal i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %end, i32 %depth, i32 %leaf_stop, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p) nounwind {
 entry:
   %bk_min = alloca [12 x <4 x float>], align 16
@@ -761,9 +771,7 @@ entry:
 
   %le_leaf = icmp sle i32 %n_prims, %leaf_stop
   %deep_cap = icmp sge i32 %depth, 126
-  %small_deep = icmp sle i32 %n_prims, 8190
-  %force_leaf = and i1 %deep_cap, %small_deep
-  %mk_leaf0 = or i1 %le_leaf, %force_leaf
+  %mk_leaf0 = or i1 %le_leaf, %deep_cap
   br i1 %mk_leaf0, label %make_leaf, label %chk_axis
 
 chk_axis:
@@ -772,12 +780,7 @@ chk_axis:
   %c2max = call float @v4_axis(<4 x float> %c2max_in, i32 %dim)
   %c2ext = fsub float %c2max, %c2min
   %degen = fcmp ule float %c2ext, 0.0
-  br i1 %degen, label %chk_degen_sz, label %chk_depth_bal
-
-chk_degen_sz:
-  ; D3-C6: If > 255 coincident primitives, split by equal counts so no leaf ever overflows i16!
-  %fits_leaf = icmp sle i32 %n_prims, 255
-  br i1 %fits_leaf, label %make_leaf, label %equal_split
+  br i1 %degen, label %make_leaf, label %chk_depth_bal
 
 chk_depth_bal:
   ; D3-C1: Switch to balanced equal-counts splits at depth >= 64 so tree depth never exceeds 96 (< 128 stack)!
@@ -1054,11 +1057,15 @@ leaf_done:
   store i32 %oi1, ptr %ord_cnt_p, align 4
   %lo_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 1
   %lc_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 2
-  %la_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 3
   store i32 %first_ord, ptr %lo_p, align 4
-  %np16 = trunc i32 %n_prims to i16
-  store i16 %np16, ptr %lc_p, align 2
-  store i8 0, ptr %la_p, align 1
+  %extended = icmp ugt i32 %n_prims, 32767
+  %lower = and i32 %n_prims, 32767
+  %mark = or i32 %lower, 32768
+  %upper = and i32 %n_prims, -32768
+  %shifted = shl i32 %upper, 1
+  %large = or i32 %shifted, %mark
+  %count = select i1 %extended, i32 %large, i32 %n_prims
+  store i32 %count, ptr %lc_p, align 4
   ret i32 %my_idx
 }
 
@@ -1393,125 +1400,6 @@ done:
   ret void
 }
 
-; Pass 1 of O(1)-scratch in-place parallel Hoare block partition: each chunk c partitions
-; bprims[chunk_start[c]..chunk_start[c+1]) in-place and computes both child SIMD bounds!
-define internal void @top_par_hoare_worker(i64 %c_lo, i64 %c_hi, i32 %tid, ptr %ctx) nounwind {
-entry:
-  %p0 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 0
-  %p1 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 1
-  %p2 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 2
-  %p3 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 3
-  %p4 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 4
-  %p5 = getelementptr %struct.TopHoareCtx, ptr %ctx, i64 0, i32 5
-  %bprims = load ptr, ptr %p0, align 8
-  %cstart = load ptr, ptr %p1, align 8
-  %lcnts = load ptr, ptr %p2, align 8
-  %dim = load i32, ptr %p3, align 4
-  %thresh2 = load float, ptr %p4, align 4
-  %pouts = load ptr, ptr %p5, align 8
-  %inf_p = call <4 x float> @v4_inf_pos()
-  %inf_n = call <4 x float> @v4_inf_neg()
-  %empty = icmp sge i64 %c_lo, %c_hi
-  br i1 %empty, label %done, label %loop
-
-loop:
-  %c = phi i64 [ %c_lo, %entry ], [ %c1, %next ]
-  %c1 = add i64 %c, 1
-  %sp = getelementptr i32, ptr %cstart, i64 %c
-  %ep = getelementptr i32, ptr %cstart, i64 %c1
-  %cs = load i32, ptr %sp, align 4
-  %ce = load i32, ptr %ep, align 4
-  %op = getelementptr %struct.TopPartOut, ptr %pouts, i64 %c
-  %op0 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 0
-  %op1 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 1
-  %op2 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 2
-  %op3 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 3
-  %op4 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 4
-  %op5 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 5
-  %op6 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 6
-  %op7 = getelementptr %struct.TopPartOut, ptr %op, i64 0, i32 7
-  %lcp = getelementptr i32, ptr %lcnts, i64 %c
-  %has = icmp slt i32 %cs, %ce
-  br i1 %has, label %do_part, label %store_empty
-
-do_part:
-  %mc = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %cs, i32 %ce, i32 %dim, float %thresh2, ptr %op0, ptr %op1, ptr %op2, ptr %op3, ptr %op4, ptr %op5, ptr %op6, ptr %op7)
-  %lc = sub i32 %mc, %cs
-  store i32 %lc, ptr %lcp, align 4
-  br label %next
-
-store_empty:
-  store i32 0, ptr %lcp, align 4
-  store <4 x float> %inf_p, ptr %op0, align 16
-  store <4 x float> %inf_n, ptr %op1, align 16
-  store <4 x float> %inf_p, ptr %op2, align 16
-  store <4 x float> %inf_n, ptr %op3, align 16
-  store <4 x float> %inf_p, ptr %op4, align 16
-  store <4 x float> %inf_n, ptr %op5, align 16
-  store <4 x float> %inf_p, ptr %op6, align 16
-  store <4 x float> %inf_n, ptr %op7, align 16
-  br label %next
-
-next:
-  %more = icmp slt i64 %c1, %c_hi
-  br i1 %more, label %loop, label %done
-
-done:
-  ret void
-}
-
-; Pass 2 of O(1)-scratch in-place parallel Hoare block partition: AVX2 32B disjoint range swaps!
-define internal void @top_par_swap_worker(i64 %j_lo, i64 %j_hi, i32 %tid, ptr %ctx) nounwind {
-entry:
-  %p0 = getelementptr %struct.TopSwapCtx, ptr %ctx, i64 0, i32 0
-  %p1 = getelementptr %struct.TopSwapCtx, ptr %ctx, i64 0, i32 1
-  %bprims = load ptr, ptr %p0, align 8
-  %jobs = load ptr, ptr %p1, align 8
-  %empty = icmp sge i64 %j_lo, %j_hi
-  br i1 %empty, label %done, label %jloop
-
-jloop:
-  %ji = phi i64 [ %j_lo, %entry ], [ %ji1, %jnext ]
-  %jp = getelementptr inbounds %struct.SwapJob, ptr %jobs, i64 %ji
-  %ap = getelementptr inbounds %struct.SwapJob, ptr %jp, i64 0, i32 0
-  %bp = getelementptr inbounds %struct.SwapJob, ptr %jp, i64 0, i32 1
-  %lp = getelementptr inbounds %struct.SwapJob, ptr %jp, i64 0, i32 2
-  %a32 = load i32, ptr %ap, align 4
-  %b32 = load i32, ptr %bp, align 4
-  %len32 = load i32, ptr %lp, align 4
-  %has = icmp sgt i32 %len32, 0
-  br i1 %has, label %sloop_pre, label %jnext
-
-sloop_pre:
-  %a64 = sext i32 %a32 to i64
-  %b64 = sext i32 %b32 to i64
-  %len64 = sext i32 %len32 to i64
-  %pa0 = getelementptr inbounds %struct.BVHBuildPrim, ptr %bprims, i64 %a64
-  %pb0 = getelementptr inbounds %struct.BVHBuildPrim, ptr %bprims, i64 %b64
-  br label %sloop
-
-sloop:
-  %k = phi i64 [ 0, %sloop_pre ], [ %k1, %sloop ]
-  %pa = getelementptr inbounds %struct.BVHBuildPrim, ptr %pa0, i64 %k
-  %pb = getelementptr inbounds %struct.BVHBuildPrim, ptr %pb0, i64 %k
-  %va = load <8 x float>, ptr %pa, align 32
-  %vb = load <8 x float>, ptr %pb, align 32
-  store <8 x float> %vb, ptr %pa, align 32
-  store <8 x float> %va, ptr %pb, align 32
-  %k1 = add nuw nsw i64 %k, 1
-  %smore = icmp slt i64 %k1, %len64
-  br i1 %smore, label %sloop, label %jnext
-
-jnext:
-  %ji1 = add i64 %ji, 1
-  %jmore = icmp slt i64 %ji1, %j_hi
-  br i1 %jmore, label %jloop, label %done
-
-done:
-  ret void
-}
-
-; Serial in-place top-node split (tiny ~1 KiB stack, called concurrently across medium frontier nodes!)
 define internal i32 @bvh_top_split_ser(ptr %bprims, i32 %start, i32 %end, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %out_dim, ptr %out_mid, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx) nounwind {
 entry:
   %bk_min = alloca [12 x <4 x float>], align 16
@@ -1527,11 +1415,7 @@ entry:
   %c2max = call float @v4_axis(<4 x float> %c2max_in, i32 %dim)
   %c2ext = fsub float %c2max, %c2min
   %degen = fcmp ule float %c2ext, 0.0
-  br i1 %degen, label %chk_degen, label %init_b_pre
-
-chk_degen:
-  %fits_l = icmp sle i32 %n_prims, 255
-  br i1 %fits_l, label %ret_nosplit, label %ret_eq
+  br i1 %degen, label %ret_nosplit, label %init_b_pre
 
 ret_nosplit:
   ret i32 0
@@ -1796,9 +1680,8 @@ done:
   ret void
 }
 
-; Split a huge top-tree node bprims[start..end) IN-PLACE (zero scratch buffer, zero copy-back!):
-;   - 64-slice parallel SoA bucket reduction (dynamic work-stealing across hybrid P+E cores!)
-;   - O(1)-scratch 128-chunk in-place parallel Hoare block partition + AVX2 32B disjoint range swaps!
+; Bin in parallel, then partition the complete range in Hoare order.
+; Independent chunk swaps can change the last face in a coincident leaf.
 define internal i32 @bvh_top_split_par(ptr %bprims, i32 %start, i32 %end, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %out_dim, ptr %out_mid, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx) nounwind {
 entry:
   %bk_min = alloca [12 x <4 x float>], align 16
@@ -1807,14 +1690,6 @@ entry:
   %costs = alloca [11 x float], align 4
   %k_outs = alloca [64 x %struct.TopBucketSlice], align 64
   %k_ctx = alloca %struct.TopBucketCtx, align 8
-  %chunk_start = alloca [129 x i32], align 16
-  %left_cnt = alloca [128 x i32], align 16
-  %p_outs = alloca [128 x %struct.TopPartOut], align 64
-  %hp_ctx = alloca %struct.TopHoareCtx, align 8
-  %misR = alloca [128 x %struct.SwapRange], align 8
-  %misL = alloca [128 x %struct.SwapRange], align 8
-  %jobs = alloca [512 x %struct.SwapJob], align 8
-  %sw_ctx = alloca %struct.TopSwapCtx, align 8
 
   %n_prims = sub i32 %end, %start
   %inf_p = call <4 x float> @v4_inf_pos()
@@ -1824,11 +1699,7 @@ entry:
   %c2max = call float @v4_axis(<4 x float> %c2max_in, i32 %dim)
   %c2ext = fsub float %c2max, %c2min
   %degen = fcmp ule float %c2ext, 0.0
-  br i1 %degen, label %chk_degen, label %par_bk
-
-chk_degen:
-  %fits_l = icmp sle i32 %n_prims, 255
-  br i1 %fits_l, label %ret_nosplit, label %ret_eq
+  br i1 %degen, label %ret_nosplit, label %par_bk
 
 ret_nosplit:
   ret i32 0
@@ -1973,239 +1844,15 @@ par_part_setup:
   %st_off = fmul float %thresh, %bk_step
   %split_thresh2 = fadd float %c2min, %st_off
 
-  ; n_chunks = clamp(n_prims / 16384, 16, 128)
-  %nc_lo = icmp slt i32 %nsl_raw, 16
-  %nc_a = select i1 %nc_lo, i32 16, i32 %nsl_raw
-  %nc_hi = icmp sgt i32 %nc_a, 128
-  %n_chunks = select i1 %nc_hi, i32 128, i32 %nc_a
-  %nc64 = sext i32 %n_chunks to i64
-  %np64 = sext i32 %n_prims to i64
-  %st64 = sext i32 %start to i64
-  br label %cs_loop
+  %mid = call i32 @hoare_partition_bprims_bounds(ptr %bprims, i32 %start, i32 %end, i32 %dim, float %split_thresh2, ptr %out_lbmn, ptr %out_lbmx, ptr %out_lc2mn, ptr %out_lc2mx, ptr %out_rbmn, ptr %out_rbmx, ptr %out_rc2mn, ptr %out_rc2mx)
+  %bad_l = icmp eq i32 %mid, %start
+  %bad_r = icmp eq i32 %mid, %end
+  %bad_m = or i1 %bad_l, %bad_r
+  br i1 %bad_m, label %ret_eq, label %part_ok
 
-cs_loop:
-  %ci = phi i64 [ 0, %par_part_setup ], [ %ci1, %cs_loop ]
-  %cp = mul i64 %np64, %ci
-  %co = sdiv i64 %cp, %nc64
-  %cv64 = add i64 %st64, %co
-  %cv = trunc i64 %cv64 to i32
-  %csp = getelementptr [129 x i32], ptr %chunk_start, i64 0, i64 %ci
-  store i32 %cv, ptr %csp, align 4
-  %ci1 = add i64 %ci, 1
-  %cmore = icmp sle i64 %ci1, %nc64
-  br i1 %cmore, label %cs_loop, label %par_hoare_run
-
-par_hoare_run:
-  %hp0 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 0
-  %hp1 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 1
-  %hp2 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 2
-  %hp3 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 3
-  %hp4 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 4
-  %hp5 = getelementptr %struct.TopHoareCtx, ptr %hp_ctx, i64 0, i32 5
-  store ptr %bprims, ptr %hp0, align 8
-  store ptr %chunk_start, ptr %hp1, align 8
-  store ptr %left_cnt, ptr %hp2, align 8
-  store i32 %dim, ptr %hp3, align 4
-  store float %split_thresh2, ptr %hp4, align 4
-  store ptr %p_outs, ptr %hp5, align 8
-  call void @lml_parallel_for(i64 0, i64 %nc64, i64 1, ptr @top_par_hoare_worker, ptr %hp_ctx)
-  br label %par_hoare_red
-
-par_hoare_red:
-  %pr_i = phi i64 [ 0, %par_hoare_run ], [ %pr_i1, %par_hoare_red ]
-  %tot_l = phi i32 [ 0, %par_hoare_run ], [ %tot_l1, %par_hoare_red ]
-  %pr_lbmn = phi <4 x float> [ %inf_p, %par_hoare_run ], [ %pr_lbmn1, %par_hoare_red ]
-  %pr_lbmx = phi <4 x float> [ %inf_n, %par_hoare_run ], [ %pr_lbmx1, %par_hoare_red ]
-  %pr_lc2mn = phi <4 x float> [ %inf_p, %par_hoare_run ], [ %pr_lc2mn1, %par_hoare_red ]
-  %pr_lc2mx = phi <4 x float> [ %inf_n, %par_hoare_run ], [ %pr_lc2mx1, %par_hoare_red ]
-  %pr_rbmn = phi <4 x float> [ %inf_p, %par_hoare_run ], [ %pr_rbmn1, %par_hoare_red ]
-  %pr_rbmx = phi <4 x float> [ %inf_n, %par_hoare_run ], [ %pr_rbmx1, %par_hoare_red ]
-  %pr_rc2mn = phi <4 x float> [ %inf_p, %par_hoare_run ], [ %pr_rc2mn1, %par_hoare_red ]
-  %pr_rc2mx = phi <4 x float> [ %inf_n, %par_hoare_run ], [ %pr_rc2mx1, %par_hoare_red ]
-  %lcp_r = getelementptr [128 x i32], ptr %left_cnt, i64 0, i64 %pr_i
-  %lc_v = load i32, ptr %lcp_r, align 4
-  %tot_l1 = add i32 %tot_l, %lc_v
-  %pr_p = getelementptr [128 x %struct.TopPartOut], ptr %p_outs, i64 0, i64 %pr_i
-  %pr_p0 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 0
-  %pr_p1 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 1
-  %pr_p2 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 2
-  %pr_p3 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 3
-  %pr_p4 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 4
-  %pr_p5 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 5
-  %pr_p6 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 6
-  %pr_p7 = getelementptr %struct.TopPartOut, ptr %pr_p, i64 0, i32 7
-  %pr_v0 = load <4 x float>, ptr %pr_p0, align 16
-  %pr_v1 = load <4 x float>, ptr %pr_p1, align 16
-  %pr_v2 = load <4 x float>, ptr %pr_p2, align 16
-  %pr_v3 = load <4 x float>, ptr %pr_p3, align 16
-  %pr_v4 = load <4 x float>, ptr %pr_p4, align 16
-  %pr_v5 = load <4 x float>, ptr %pr_p5, align 16
-  %pr_v6 = load <4 x float>, ptr %pr_p6, align 16
-  %pr_v7 = load <4 x float>, ptr %pr_p7, align 16
-  %pr_lbmn1 = call <4 x float> @vmin4(<4 x float> %pr_lbmn, <4 x float> %pr_v0)
-  %pr_lbmx1 = call <4 x float> @vmax4(<4 x float> %pr_lbmx, <4 x float> %pr_v1)
-  %pr_lc2mn1 = call <4 x float> @vmin4(<4 x float> %pr_lc2mn, <4 x float> %pr_v2)
-  %pr_lc2mx1 = call <4 x float> @vmax4(<4 x float> %pr_lc2mx, <4 x float> %pr_v3)
-  %pr_rbmn1 = call <4 x float> @vmin4(<4 x float> %pr_rbmn, <4 x float> %pr_v4)
-  %pr_rbmx1 = call <4 x float> @vmax4(<4 x float> %pr_rbmx, <4 x float> %pr_v5)
-  %pr_rc2mn1 = call <4 x float> @vmin4(<4 x float> %pr_rc2mn, <4 x float> %pr_v6)
-  %pr_rc2mx1 = call <4 x float> @vmax4(<4 x float> %pr_rc2mx, <4 x float> %pr_v7)
-  %pr_i1 = add i64 %pr_i, 1
-  %pr_m = icmp slt i64 %pr_i1, %nc64
-  br i1 %pr_m, label %par_hoare_red, label %par_hoare_chk
-
-par_hoare_chk:
-  %par_mid = add i32 %start, %tot_l1
-  %p_bad_l = icmp eq i32 %par_mid, %start
-  %p_bad_r = icmp eq i32 %par_mid, %end
-  %p_bad = or i1 %p_bad_l, %p_bad_r
-  br i1 %p_bad, label %ret_eq, label %build_mis_init
-
-build_mis_init:
-  store <4 x float> %pr_lbmn1, ptr %out_lbmn, align 16
-  store <4 x float> %pr_lbmx1, ptr %out_lbmx, align 16
-  store <4 x float> %pr_lc2mn1, ptr %out_lc2mn, align 16
-  store <4 x float> %pr_lc2mx1, ptr %out_lc2mx, align 16
-  store <4 x float> %pr_rbmn1, ptr %out_rbmn, align 16
-  store <4 x float> %pr_rbmx1, ptr %out_rbmx, align 16
-  store <4 x float> %pr_rc2mn1, ptr %out_rc2mn, align 16
-  store <4 x float> %pr_rc2mx1, ptr %out_rc2mx, align 16
-  br label %mis_loop
-
-mis_loop:
-  %mc_i = phi i64 [ 0, %build_mis_init ], [ %mc_i1, %mis_next ]
-  %n_misR = phi i64 [ 0, %build_mis_init ], [ %n_misR_n, %mis_next ]
-  %n_misL = phi i64 [ 0, %build_mis_init ], [ %n_misL_n, %mis_next ]
-  %tot_mis = phi i32 [ 0, %build_mis_init ], [ %tot_mis_n, %mis_next ]
-  %mc_i1 = add i64 %mc_i, 1
-  %mcs_p = getelementptr [129 x i32], ptr %chunk_start, i64 0, i64 %mc_i
-  %mce_p = getelementptr [129 x i32], ptr %chunk_start, i64 0, i64 %mc_i1
-  %mlc_p = getelementptr [128 x i32], ptr %left_cnt, i64 0, i64 %mc_i
-  %mcs = load i32, ptr %mcs_p, align 4
-  %mce = load i32, ptr %mce_p, align 4
-  %mlc = load i32, ptr %mlc_p, align 4
-  %mm = add i32 %mcs, %mlc
-  ; Check right elements left of par_mid: [mm, min(mce, par_mid))
-  %ce_lt_m = icmp slt i32 %mce, %par_mid
-  %rEnd = select i1 %ce_lt_m, i32 %mce, i32 %par_mid
-  %has_r = icmp sgt i32 %rEnd, %mm
-  br i1 %has_r, label %add_misR, label %chk_misL
-
-add_misR:
-  %rLen = sub i32 %rEnd, %mm
-  %mr_p = getelementptr [128 x %struct.SwapRange], ptr %misR, i64 0, i64 %n_misR
-  %mr_s = getelementptr %struct.SwapRange, ptr %mr_p, i64 0, i32 0
-  %mr_l = getelementptr %struct.SwapRange, ptr %mr_p, i64 0, i32 1
-  store i32 %mm, ptr %mr_s, align 4
-  store i32 %rLen, ptr %mr_l, align 4
-  %n_misR1 = add i64 %n_misR, 1
-  %tot_mis1 = add i32 %tot_mis, %rLen
-  br label %chk_misL
-
-chk_misL:
-  %n_misR_n = phi i64 [ %n_misR, %mis_loop ], [ %n_misR1, %add_misR ]
-  %tot_mis_n = phi i32 [ %tot_mis, %mis_loop ], [ %tot_mis1, %add_misR ]
-  ; Check left elements right of par_mid: [max(mcs, par_mid), mm)
-  %cs_gt_m = icmp sgt i32 %mcs, %par_mid
-  %lStart = select i1 %cs_gt_m, i32 %mcs, i32 %par_mid
-  %has_l = icmp sgt i32 %mm, %lStart
-  br i1 %has_l, label %add_misL, label %mis_next
-
-add_misL:
-  %lLen = sub i32 %mm, %lStart
-  %ml_p = getelementptr [128 x %struct.SwapRange], ptr %misL, i64 0, i64 %n_misL
-  %ml_s = getelementptr %struct.SwapRange, ptr %ml_p, i64 0, i32 0
-  %ml_l = getelementptr %struct.SwapRange, ptr %ml_p, i64 0, i32 1
-  store i32 %lStart, ptr %ml_s, align 4
-  store i32 %lLen, ptr %ml_l, align 4
-  %n_misL1 = add i64 %n_misL, 1
-  br label %mis_next
-
-mis_next:
-  %n_misL_n = phi i64 [ %n_misL, %chk_misL ], [ %n_misL1, %add_misL ]
-  %mc_more = icmp slt i64 %mc_i1, %nc64
-  br i1 %mc_more, label %mis_loop, label %pair_init
-
-pair_init:
-  %any_mis = icmp sgt i32 %tot_mis_n, 0
-  br i1 %any_mis, label %pair_setup, label %part_done
-
-pair_setup:
-  ; kMaxJob = max(32768, tot_mis / 64) guarantees n_jobs <= 128 + 128 + 64 = 320 < 512!
-  %kmj0 = ashr i32 %tot_mis_n, 6
-  %kmj_lo = icmp slt i32 %kmj0, 32768
-  %kMaxJob = select i1 %kmj_lo, i32 32768, i32 %kmj0
-  br label %pair_loop
-
-pair_loop:
-  %ir = phi i64 [ 0, %pair_setup ], [ %ir_n, %pair_step ]
-  %il = phi i64 [ 0, %pair_setup ], [ %il_n, %pair_step ]
-  %rOff = phi i32 [ 0, %pair_setup ], [ %rOff_n, %pair_step ]
-  %lOff = phi i32 [ 0, %pair_setup ], [ %lOff_n, %pair_step ]
-  %n_jobs = phi i64 [ 0, %pair_setup ], [ %n_jobs1, %pair_step ]
-  %ok_r = icmp slt i64 %ir, %n_misR_n
-  %ok_l = icmp slt i64 %il, %n_misL_n
-  %ok_rl = and i1 %ok_r, %ok_l
-  br i1 %ok_rl, label %pair_step, label %run_swaps
-
-pair_step:
-  %pr_e = getelementptr [128 x %struct.SwapRange], ptr %misR, i64 0, i64 %ir
-  %pl_e = getelementptr [128 x %struct.SwapRange], ptr %misL, i64 0, i64 %il
-  %pr_s_p = getelementptr %struct.SwapRange, ptr %pr_e, i64 0, i32 0
-  %pr_l_p = getelementptr %struct.SwapRange, ptr %pr_e, i64 0, i32 1
-  %pl_s_p = getelementptr %struct.SwapRange, ptr %pl_e, i64 0, i32 0
-  %pl_l_p = getelementptr %struct.SwapRange, ptr %pl_e, i64 0, i32 1
-  %rBase = load i32, ptr %pr_s_p, align 4
-  %rTot = load i32, ptr %pr_l_p, align 4
-  %lBase = load i32, ptr %pl_s_p, align 4
-  %lTot = load i32, ptr %pl_l_p, align 4
-  %rRem = sub i32 %rTot, %rOff
-  %lRem = sub i32 %lTot, %lOff
-  %r_lt_l = icmp slt i32 %rRem, %lRem
-  %m0 = select i1 %r_lt_l, i32 %rRem, i32 %lRem
-  %m_lt_k = icmp slt i32 %m0, %kMaxJob
-  %take = select i1 %m_lt_k, i32 %m0, i32 %kMaxJob
-  %ja = add i32 %rBase, %rOff
-  %jb = add i32 %lBase, %lOff
-  %jp_w = getelementptr [512 x %struct.SwapJob], ptr %jobs, i64 0, i64 %n_jobs
-  %jp_a = getelementptr %struct.SwapJob, ptr %jp_w, i64 0, i32 0
-  %jp_b = getelementptr %struct.SwapJob, ptr %jp_w, i64 0, i32 1
-  %jp_l = getelementptr %struct.SwapJob, ptr %jp_w, i64 0, i32 2
-  store i32 %ja, ptr %jp_a, align 4
-  store i32 %jb, ptr %jp_b, align 4
-  store i32 %take, ptr %jp_l, align 4
-  %n_jobs1 = add i64 %n_jobs, 1
-  %rOff1 = add i32 %rOff, %take
-  %rDone = icmp eq i32 %rOff1, %rTot
-  %ir1 = add i64 %ir, 1
-  %ir_n = select i1 %rDone, i64 %ir1, i64 %ir
-  %rOff_n = select i1 %rDone, i32 0, i32 %rOff1
-  %lOff1 = add i32 %lOff, %take
-  %lDone = icmp eq i32 %lOff1, %lTot
-  %il1 = add i64 %il, 1
-  %il_n = select i1 %lDone, i64 %il1, i64 %il
-  %lOff_n = select i1 %lDone, i32 0, i32 %lOff1
-  br label %pair_loop
-
-run_swaps:
-  %sw0 = getelementptr %struct.TopSwapCtx, ptr %sw_ctx, i64 0, i32 0
-  %sw1 = getelementptr %struct.TopSwapCtx, ptr %sw_ctx, i64 0, i32 1
-  store ptr %bprims, ptr %sw0, align 8
-  store ptr %jobs, ptr %sw1, align 8
-  %gt1_j = icmp sgt i64 %n_jobs, 1
-  br i1 %gt1_j, label %sw_par, label %sw_ser
-
-sw_par:
-  call void @lml_parallel_for(i64 0, i64 %n_jobs, i64 1, ptr @top_par_swap_worker, ptr %sw_ctx)
-  br label %part_done
-
-sw_ser:
-  call void @top_par_swap_worker(i64 0, i64 %n_jobs, i32 0, ptr %sw_ctx)
-  br label %part_done
-
-part_done:
+part_ok:
   store i32 %dim, ptr %out_dim, align 4
-  store i32 %par_mid, ptr %out_mid, align 4
+  store i32 %mid, ptr %out_mid, align 4
   ret i32 1
 }
 
@@ -2704,11 +2351,8 @@ choose_build:
   ; Do not stop early for pure triangles: SAH orders coincident hits
   ; before the final Tri8 collapse. Preserve the worker context layout.
   %big_bvh = icmp sge i32 %pii, 32768
-  ; Use the same partition order at every worker count. Chunk swaps can
-  ; permute equidistant faces, so choosing the builder based on %has_mt
-  ; would make scene intersections depend on the size of the thread pool.
-  ; lml_parallel_for executes each range locally on a single worker.
-  br i1 %big_bvh, label %run_par, label %run_ser
+  %parallel = and i1 %big_bvh, %has_mt
+  br i1 %parallel, label %run_par, label %run_ser
 
 run_ser:
   call void @compute_bounds_v4(ptr %bprims, i32 0, i32 %pii, ptr %root_bmn_a, ptr %root_bmx_a, ptr %root_c2mn_a, ptr %root_c2mx_a)
@@ -3385,8 +3029,7 @@ pop_node:
   %bn64 = sext i32 %bn_idx to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %bn64
   %np_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %is_leaf = icmp sgt i32 %np, 0
   br i1 %is_leaf, label %do_leaf, label %push_children
 
@@ -3628,8 +3271,7 @@ entry:
   %fp_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 1
   %np_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 2
   %fp = load i32, ptr %fp_p, align 4
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %first_hc = load i32, ptr %hc_cnt_p, align 4
   store i32 %first_hc, ptr %out_first_hc, align 4
   %next_hc = add i32 %first_hc, %np
@@ -3679,8 +3321,7 @@ pop_node:
   %bn64 = sext i32 %bn_idx to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %bn64
   %np_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %is_leaf = icmp sgt i32 %np, 0
   br i1 %is_leaf, label %do_leaf, label %push_children
 
@@ -3845,8 +3486,7 @@ entry:
   %b64 = sext i32 %bin_idx to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %b64
   %np_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %sip = getelementptr i32, ptr %sub_info, i64 %b64
   %si_v = load i32, ptr %sip, align 4
   %all_tri_r = and i32 %si_v, 1073741824
@@ -4147,6 +3787,144 @@ entry:
 }
 
 ; Recursive greedy surface-area 8-way collapse of binary SAH BVH into 128B CWBVH8 + 288B Tri8Verts + AlphaLane + HotCurve + HotBLP
+; A packet of up to eight triangles rebuilds its exact bounds directly.
+; Multi-packet and non-triangle leaves retain one LinearBVHNode each in
+; a compact tail after the fixed MBVH8Pack header.
+%struct.LeafRange = type { i32, i32 }
+
+define internal i64 @record_bytes(ptr readonly captures(none) %nodes, ptr readonly captures(none) %info, i64 %size) nounwind memory(argmem: read) {
+entry:
+  br label %scan
+scan:
+  %i = phi i64 [ 0, %entry ], [ %next, %scan ]
+  %total = phi i64 [ 0, %entry ], [ %updated, %scan ]
+  %p = getelementptr i32, ptr %info, i64 %i
+  %tag = load i32, ptr %p, align 4
+  %tri = and i32 %tag, 1073741824
+  %other = icmp eq i32 %tri, 0
+  %n = and i32 %tag, 134217727
+  %multi = icmp ugt i32 %n, 8
+  %needs_box = or i1 %other, %multi
+  %cp = getelementptr %struct.LinearBVHNode, ptr %nodes, i64 %i, i32 2
+  %count = load i16, ptr %cp, align 2
+  %leaf = icmp ne i16 %count, 0
+  %retain = and i1 %needs_box, %leaf
+  %one = zext i1 %retain to i64
+  %updated = add i64 %total, %one
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %size
+  br i1 %more, label %scan, label %done
+done:
+  %bytes = ptrtoint ptr getelementptr (%struct.LinearBVHNode, ptr null, i64 1) to i64
+  %result = mul i64 %updated, %bytes
+  ret i64 %result
+}
+
+; Each binary frontier leaf belongs to just one worker. Reuse its offset
+; for the packed index until the records are gathered.
+define internal %struct.LeafRange @mark_record(ptr captures(none) %node, i32 %id, i32 %first, i32 %meta, i32 %n, i1 %tri, i1 %alpha) nounwind alwaysinline memory(argmem: write) {
+entry:
+  %other = xor i1 %tri, true
+  %multi = icmp ugt i32 %n, 8
+  %needs_box = or i1 %other, %multi
+  %leaf = icmp ne i32 %n, 0
+  %mark = and i1 %needs_box, %leaf
+  br i1 %mark, label %retain, label %inline
+inline:
+  %a = insertvalue %struct.LeafRange poison, i32 %first, 0
+  %b = insertvalue %struct.LeafRange %a, i32 %meta, 1
+  ret %struct.LeafRange %b
+retain:
+  %offset = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 1
+  store i32 %first, ptr %offset, align 4
+  %packet = select i1 %alpha, i32 32767, i32 16383
+  %kind = select i1 %tri, i32 %packet, i32 %meta
+  %c = insertvalue %struct.LeafRange poison, i32 %id, 0
+  %d = insertvalue %struct.LeafRange %c, i32 %kind, 1
+  ret %struct.LeafRange %d
+}
+
+define internal void @gather_records(ptr noalias captures(none) %pack, ptr noalias readonly captures(none) %nodes, ptr noalias captures(none) %wide, i32 %count) nounwind memory(argmem: readwrite) {
+entry:
+  %tail = getelementptr %struct.MBVH8Pack, ptr %pack, i64 1
+  br label %node
+node:
+  %i = phi i32 [ 0, %entry ], [ %next, %advance ]
+  %start = phi i32 [ 0, %entry ], [ %end, %advance ]
+  %base = getelementptr %struct.MBVH8Node, ptr %wide, i32 %i
+  %maskp = getelementptr %struct.MBVH8Node, ptr %base, i64 0, i32 1
+  %valid = load i8, ptr %maskp, align 1
+  br label %lane
+lane:
+  %j = phi i32 [ 0, %node ], [ %j1, %update ]
+  %cursor = phi i32 [ %start, %node ], [ %end, %update ]
+  %mask = phi i8 [ %valid, %node ], [ %rest, %update ]
+  %meta = getelementptr %struct.MBVH8Node, ptr %base, i64 0, i32 8, i32 %j
+  %tag = load i16, ptr %meta, align 2
+  %opaque = icmp eq i16 %tag, 16383
+  %other = icmp uge i16 %tag, 32767
+  %keep = or i1 %opaque, %other
+  br i1 %keep, label %copy, label %update
+copy:
+  %slot = getelementptr %struct.MBVH8Node, ptr %base, i64 0, i32 7, i32 %j
+  %id = load i32, ptr %slot, align 4
+  %from = getelementptr %struct.LinearBVHNode, ptr %nodes, i32 %id
+  %to = getelementptr %struct.LinearBVHNode, ptr %tail, i32 %cursor
+  %item = load %struct.LinearBVHNode, ptr %from, align 4
+  store %struct.LinearBVHNode %item, ptr %to, align 4
+  store i32 %cursor, ptr %slot, align 4
+  %cursor1 = add i32 %cursor, 1
+  br label %update
+update:
+  %end = phi i32 [ %cursor, %lane ], [ %cursor1, %copy ]
+  %j1 = add i32 %j, 1
+  %rest = lshr i8 %mask, 1
+  %again = icmp ne i8 %rest, 0
+  br i1 %again, label %lane, label %advance
+advance:
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %node, label %done
+done:
+  ret void
+}
+
+; The two packet classes use reserved end tags. For other classes, the
+; base tag without an inline count points to the exact binary record.
+define internal %struct.LeafRange @leaf_range(ptr readonly captures(none) %pack, i32 %index, i32 %tag, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, i1 %initial) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %opaque = icmp eq i32 %tag, 16383
+  %alpha = icmp eq i32 %tag, 32767
+  %multi = or i1 %opaque, %alpha
+  %other = icmp uge i32 %tag, 32768
+  %inline_n = and i32 %tag, 8191
+  %zero = icmp eq i32 %inline_n, 0
+  %exact = and i1 %zero, %other
+  %lookup = or i1 %exact, %multi
+  br i1 %lookup, label %bounds, label %inline
+inline:
+  %has_alpha = icmp uge i32 %tag, 16384
+  %base = select i1 %has_alpha, i32 16383, i32 1
+  %lanes = sub i32 %tag, %base
+  %size = select i1 %other, i32 %inline_n, i32 %lanes
+  %a = insertvalue %struct.LeafRange poison, i32 %index, 0
+  %b = insertvalue %struct.LeafRange %a, i32 %size, 1
+  ret %struct.LeafRange %b
+bounds:
+  %tail = getelementptr %struct.MBVH8Pack, ptr %pack, i64 1
+  %node = getelementptr %struct.LinearBVHNode, ptr %tail, i32 %index
+  %box = load %struct.Bounds3f, ptr %node, align 4
+  %hit = call i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, i1 %initial)
+  %fp = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 1
+  %cp = getelementptr %struct.LinearBVHNode, ptr %node, i64 0, i32 2
+  %first = load i32, ptr %fp, align 4
+  %n = call i32 @leaf_count(ptr %cp)
+  %accepted = select i1 %hit, i32 %n, i32 0
+  %c = insertvalue %struct.LeafRange poison, i32 %first, 0
+  %d = insertvalue %struct.LeafRange %c, i32 %accepted, 1
+  ret %struct.LeafRange %d
+}
+
 define internal i32 @mbvh8_collapse_rec(i32 %bin_idx, ptr %bin_nodes, ptr %sub_info, ptr %prims, ptr %meshes, ptr %curves, ptr %shapes, i32 %has_tex, ptr %mbvh_nodes, ptr %mbvh_cnt_p, ptr %tri8_verts, ptr %tri8_base, ptr %tri8_prims, ptr %tri8_cnt_p, ptr %tri8_tri_cnt_p, ptr %alpha_verts, ptr %alpha_base, ptr %alpha_lanes, ptr %alpha_cnt_p, ptr %alpha_tri_cnt_p, ptr %hot_curves, ptr %hc_cnt_p, ptr %hot_blps, ptr %blp_cnt_p) nounwind {
 entry:
   %c_bin = alloca [8 x i32], align 4
@@ -4199,8 +3977,7 @@ fill_slot:
   %vmaxZ1 = insertelement <8 x float> %vmaxZ, float %bz1, i32 %fi
 
   %fnp_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 2
-  %fnp16 = load i16, ptr %fnp_p, align 2
-  %fnp = zext i16 %fnp16 to i32
+  %fnp = call i32 @leaf_count(ptr %fnp_p)
   %fsip = getelementptr i32, ptr %sub_info, i64 %fcb64
   %fsi = load i32, ptr %fsip, align 4
   %fat = and i32 %fsi, 1073741824
@@ -4240,7 +4017,6 @@ chk_blp_slot:
 slot_blp:
   %n_blp_p = call i32 @pack_subtree_blps(i32 %fcb, ptr %bin_nodes, ptr %prims, ptr %shapes, i32 %has_tex, ptr %hot_blps, ptr %blp_cnt_p, ptr %first_blp_a)
   %fblp = load i32, ptr %first_blp_a, align 4
-  %blpmeta = add i32 40960, %n_blp_p
   br label %slot_store
 
 chk_leaf_type:
@@ -4253,13 +4029,11 @@ chk_hc_leaf:
 slot_hc:
   %n_hc_p = call i32 @pack_leaf_curves(i32 %fcb, ptr %bin_nodes, ptr %prims, ptr %curves, ptr %hot_curves, ptr %hc_cnt_p, ptr %first_hc_a)
   %fhc = load i32, ptr %first_hc_a, align 4
-  %hcmeta = add i32 49152, %n_hc_p
   br label %slot_store
 
 slot_gen:
   %fg_off_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 1
   %fg_off = load i32, ptr %fg_off_p, align 4
-  %gmeta = add i32 32768, %fnp
   br label %slot_store
 
 slot_int:
@@ -4267,8 +4041,11 @@ slot_int:
   br label %slot_store
 
 slot_store:
-  %c_idx = phi i32 [ %fblk_o, %slot_tri8_opaque ], [ %fblk_a, %slot_tri8_alpha ], [ %fblp, %slot_blp ], [ %fhc, %slot_hc ], [ %fg_off, %slot_gen ], [ %cid, %slot_int ]
-  %c_meta = phi i32 [ %tmeta_o, %slot_tri8_opaque ], [ %tmeta_a, %slot_tri8_alpha ], [ %blpmeta, %slot_blp ], [ %hcmeta, %slot_hc ], [ %gmeta, %slot_gen ], [ 1, %slot_int ]
+  %slot_id = phi i32 [ %fblk_o, %slot_tri8_opaque ], [ %fblk_a, %slot_tri8_alpha ], [ %fblp, %slot_blp ], [ %fhc, %slot_hc ], [ %fg_off, %slot_gen ], [ %cid, %slot_int ]
+  %slot_tag = phi i32 [ %tmeta_o, %slot_tri8_opaque ], [ %tmeta_a, %slot_tri8_alpha ], [ 40960, %slot_blp ], [ 49152, %slot_hc ], [ 32768, %slot_gen ], [ 1, %slot_int ]
+  %marked = call %struct.LeafRange @mark_record(ptr %fnode, i32 %fcb, i32 %slot_id, i32 %slot_tag, i32 %fnp, i1 %f_all_tri, i1 %f_has_alpha)
+  %c_idx = extractvalue %struct.LeafRange %marked, 0
+  %c_meta = extractvalue %struct.LeafRange %marked, 1
   %cidx_p = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %fi64
   %cmeta_p = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %fi64
   store i32 %c_idx, ptr %cidx_p, align 4
@@ -4310,8 +4087,7 @@ c_slot:
   %fcb64 = sext i32 %fcb to i64
   %fnode = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %fcb64
   %fnp_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 2
-  %fnp16 = load i16, ptr %fnp_p, align 2
-  %fnp = zext i16 %fnp16 to i32
+  %fnp = call i32 @leaf_count(ptr %fnp_p)
   %fsip = getelementptr i32, ptr %sub_info, i64 %fcb64
   %fsi = load i32, ptr %fsip, align 4
   %fat = and i32 %fsi, 1073741824
@@ -4385,9 +4161,8 @@ ret_void:
   ret void
 }
 
-; Combine two children's sub_info values at binary interior node %i (children %i+1 and %sec).
-; Evaluates pure-BLP subtree collapse (<= 4 patches & (sa_p == 0 || sa_c >= 0.85 * sa_p)) matching c/src/geo/bvh.c.
-define internal i32 @combine_sub_info(i32 %i, i32 %sec, ptr %bin_nodes, i32 %lv, i32 %rv) nounwind alwaysinline {
+; Keep the original binary boundary between adjacent patch leaves.
+define internal i32 @combine_sub_info(i32 %lv, i32 %rv) nounwind alwaysinline memory(none) {
 entry:
   %both = and i32 %lv, %rv
   %flags_all = and i32 %both, -805306368 ; bits 31 (all_curve), 30 (all_tri), 28 (all_blp) (AND)
@@ -4398,46 +4173,15 @@ entry:
   %sc0 = add i32 %lc, %rc
   %sc_cap = icmp sgt i32 %sc0, 134217727
   %sc = select i1 %sc_cap, i32 134217727, i32 %sc0
-  %ab_bit = and i32 %flags_all, 268435456
-  %is_ab = icmp ne i32 %ab_bit, 0
-  %le4 = icmp sle i32 %sc, 4
-  %try_coll = and i1 %is_ab, %le4
-  br i1 %try_coll, label %chk_blp_sa, label %fin
-
-chk_blp_sa:
-  %i64 = sext i32 %i to i64
-  %lidx = add i32 %i, 1
-  %l64 = sext i32 %lidx to i64
-  %r64 = sext i32 %sec to i64
-  %pnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %i64
-  %lnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %l64
-  %rnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %r64
-  %pbox = load %struct.Bounds3f, ptr %pnp, align 4
-  %lbox = load %struct.Bounds3f, ptr %lnp, align 4
-  %rbox = load %struct.Bounds3f, ptr %rnp, align 4
-  %sa_p = call float @box_sa(%struct.Bounds3f %pbox)
-  %sa_l = call float @box_sa(%struct.Bounds3f %lbox)
-  %sa_r = call float @box_sa(%struct.Bounds3f %rbox)
-  %sa_c = fadd float %sa_l, %sa_r
-  %sa_p_z = fcmp oeq float %sa_p, 0.0
-  %sa_lim = fmul float f0x3F59999A, %sa_p ; 0.85f * sa_p
-  %sa_ge = fcmp oge float %sa_c, %sa_lim
-  %do_coll = or i1 %sa_p_z, %sa_ge
-  %cbit = select i1 %do_coll, i32 134217728, i32 0
-  br label %fin
-
-fin:
-  %blp_coll = phi i32 [ 0, %entry ], [ %cbit, %chk_blp_sa ]
   %f0 = or i32 %flags_all, %flag_alpha
-  %f1 = or i32 %f0, %blp_coll
-  %res = or i32 %f1, %sc
+  %res = or i32 %f0, %sc
   ret i32 %res
 }
 
 ; Bottom-up sub_info pass over contiguous DFS subtree range [start, end)
 ; Encodes: bit 31 = all_curve (AND), bit 30 = all_tri (AND, includes alpha!),
 ;          bit 29 = has_alpha (OR, when has_tex != 0), bit 28 = all_blp (AND),
-;          bit 27 = blp_collapse (pure-BLP leaf or <=4-patch subtree with sa_c >= 0.85*sa_p),
+;          bit 27 = blp_collapse (a single pure-BLP leaf),
 ;          bits 0..26 = prim_count (clamped to 134217727)
 define internal void @sub_info_range(i32 %start, i32 %end, ptr %bin_nodes, ptr %sub_info, ptr %prims, ptr %meshes, ptr %shapes, i32 %has_tex) nounwind {
 entry:
@@ -4455,8 +4199,7 @@ sub_step:
   %i64 = sext i32 %i to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %i64
   %np_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %is_leaf = icmp sgt i32 %np, 0
   br i1 %is_leaf, label %sub_leaf, label %sub_int
 
@@ -4536,7 +4279,9 @@ sub_leaf_done:
   %l1 = or i32 %l0, %ab_fin
   %l2 = or i32 %l1, %blp_coll_l
   %l3 = or i32 %l2, %ha
-  %linfo = or i32 %l3, %np
+  %ordinary = or i32 %l3, %np
+  %too_large = icmp ugt i32 %np, 134217727
+  %linfo = select i1 %too_large, i32 134217727, i32 %ordinary
   br label %sub_next
 
 sub_int:
@@ -4549,7 +4294,7 @@ sub_int:
   %rp = getelementptr i32, ptr %sub_info, i64 %r64
   %lv = load i32, ptr %lp, align 4
   %rv = load i32, ptr %rp, align 4
-  %iinfo = call i32 @combine_sub_info(i32 %i, i32 %sec, ptr %bin_nodes, i32 %lv, i32 %rv)
+  %iinfo = call i32 @combine_sub_info(i32 %lv, i32 %rv)
   br label %sub_next
 
 sub_next:
@@ -4637,8 +4382,7 @@ loop:
   %fcb64 = sext i32 %fcb to i64
   %fnode = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %fcb64
   %fnp_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 2
-  %fnp16 = load i16, ptr %fnp_p, align 2
-  %fnp = zext i16 %fnp16 to i32
+  %fnp = call i32 @leaf_count(ptr %fnp_p)
   %fsip = getelementptr i32, ptr %sub_info, i64 %fcb64
   %fsi = load i32, ptr %fsip, align 4
   %fat = and i32 %fsi, 1073741824
@@ -4830,8 +4574,7 @@ loop:
   %fcb64 = sext i32 %fcb to i64
   %fnode = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %fcb64
   %fnp_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 2
-  %fnp16 = load i16, ptr %fnp_p, align 2
-  %fnp = zext i16 %fnp16 to i32
+  %fnp = call i32 @leaf_count(ptr %fnp_p)
   %fsip = getelementptr i32, ptr %sub_info, i64 %fcb64
   %fsi = load i32, ptr %fsip, align 4
   %fat = and i32 %fsi, 1073741824
@@ -4871,7 +4614,6 @@ w_chk_blp:
 w_blp:
   %nblp = call i32 @pack_subtree_blps(i32 %fcb, ptr %bin_nodes, ptr %prims, ptr %shapes, i32 %has_tex, ptr %fin_blp, ptr %cur_b, ptr %first_blp)
   %fblp_i = load i32, ptr %first_blp, align 4
-  %blpmeta = add i32 40960, %nblp
   br label %store_res
 
 w_chk_leaf:
@@ -4884,13 +4626,11 @@ w_chk_hc:
 w_hc:
   %nhc = call i32 @pack_leaf_curves(i32 %fcb, ptr %bin_nodes, ptr %prims, ptr %curves, ptr %fin_hc, ptr %cur_h, ptr %first_h)
   %fh_i = load i32, ptr %first_h, align 4
-  %hcmeta = add i32 49152, %nhc
   br label %store_res
 
 w_gen:
   %fg_off_p = getelementptr %struct.LinearBVHNode, ptr %fnode, i64 0, i32 1
   %fg_off = load i32, ptr %fg_off_p, align 4
-  %gmeta = add i32 32768, %fnp
   br label %store_res
 
 w_int:
@@ -4898,8 +4638,11 @@ w_int:
   br label %store_res
 
 store_res:
-  %ri = phi i32 [ %fb_o, %w_tri8_opaque ], [ %fb_a, %w_tri8_alpha ], [ %fblp_i, %w_blp ], [ %fh_i, %w_hc ], [ %fg_off, %w_gen ], [ %cid, %w_int ]
-  %rm = phi i32 [ %tmeta_o, %w_tri8_opaque ], [ %tmeta_a, %w_tri8_alpha ], [ %blpmeta, %w_blp ], [ %hcmeta, %w_hc ], [ %gmeta, %w_gen ], [ 1, %w_int ]
+  %slot_id = phi i32 [ %fb_o, %w_tri8_opaque ], [ %fb_a, %w_tri8_alpha ], [ %fblp_i, %w_blp ], [ %fh_i, %w_hc ], [ %fg_off, %w_gen ], [ %cid, %w_int ]
+  %slot_tag = phi i32 [ %tmeta_o, %w_tri8_opaque ], [ %tmeta_a, %w_tri8_alpha ], [ 40960, %w_blp ], [ 49152, %w_hc ], [ 32768, %w_gen ], [ 1, %w_int ]
+  %marked = call %struct.LeafRange @mark_record(ptr %fnode, i32 %fcb, i32 %slot_id, i32 %slot_tag, i32 %fnp, i1 %f_all_tri, i1 %f_has_alpha)
+  %ri = extractvalue %struct.LeafRange %marked, 0
+  %rm = extractvalue %struct.LeafRange %marked, 1
   %rip = getelementptr i32, ptr %res_idx, i64 %f
   %rmp = getelementptr i32, ptr %res_meta, i64 %f
   store i32 %ri, ptr %rip, align 4
@@ -5096,7 +4839,7 @@ si_top_step:
   %trp = getelementptr i32, ptr %sub_info, i64 %tr64
   %tlv = load i32, ptr %tlp, align 4
   %trv = load i32, ptr %trp, align 4
-  %tinfo = call i32 @combine_sub_info(i32 %tidx, i32 %tsec, ptr %bin_nodes, i32 %tlv, i32 %trv)
+  %tinfo = call i32 @combine_sub_info(i32 %tlv, i32 %trv)
   %tdstp = getelementptr i32, ptr %sub_info, i64 %tidx64
   store i32 %tinfo, ptr %tdstp, align 4
   %tii_prev = sub i32 %tii, 1
@@ -5429,7 +5172,9 @@ alloc_pack:
   %n_top_m_fin = phi i32 [ 0, %ser_count ], [ %n_top_m, %pfx_loop ]
 
   %pack_sz_p = getelementptr %struct.MBVH8Pack, ptr null, i64 1
-  %pack_sz = ptrtoint ptr %pack_sz_p to i64
+  %header = ptrtoint ptr %pack_sz_p to i64
+  %extra = call i64 @record_bytes(ptr %bin_nodes, ptr %sub_info, i64 %nc64)
+  %pack_sz = add i64 %header, %extra
   %pack = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pack_sz)
   %pk_null = icmp eq ptr %pack, null
   br i1 %pk_null, label %fail_sub, label %alloc_fin_mbvh
@@ -5922,6 +5667,13 @@ store_pack:
   %cap_all = or i32 %cap_012, %cap_b3
   store i32 %cap_all, ptr %pk22, align 4
 
+  %gather = icmp ne i64 %extra, 0
+  br i1 %gather, label %capture, label %install
+capture:
+  call void @gather_records(ptr %pack, ptr %bin_nodes, ptr %fin_mbvh, i32 %n_mbvh)
+  br label %install
+
+install:
   ; Free temporary binary SAH nodes and install MBVH8Pack (tagged by negative n_nodes)
   call void @lml_free(ptr %bin_nodes)
   %neg_nm = sub i32 0, %n_mbvh
@@ -6047,7 +5799,7 @@ entry:
 }
 
 ; Cold exact axis-aligned / huge-inv_d 128B CWBVH8 slab test (invoked ONLY when any |inv_d| >= 1e18 or NaN)
-define internal %struct.SlabRes @mbvh8_slab_test_aa_cold(ptr noalias readonly captures(none) %node, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax) nounwind memory(argmem: read) noinline cold {
+define internal %struct.SlabRes @mbvh8_slab_test_aa_cold(ptr noalias readonly captures(none) %node, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax) nounwind memory(argmem: read) noinline cold {
 entry:
   %nan_ro = fcmp uno <4 x float> %ro4, %ro4
   %nan_id = fcmp uno <4 x float> %inv_d4, %inv_d4
@@ -6109,6 +5861,22 @@ aa_x0:
   %bx_mn = fsub <8 x float> %bx_mn0, %vebx
   %bx_mx = fadd <8 x float> %bx_mx0, %vebx
   %vrox = call <8 x float> @splat8(float %rox)
+  ; A nonzero subnormal can cross the slab even when its reciprocal overflows.
+  %rdx = extractvalue %struct.Vec3f %rd, 0
+  %zero_x = fcmp oeq float %rdx, 0.0
+  br i1 %zero_x, label %aa_x_parallel, label %aa_x_tiny
+
+aa_x_tiny:
+  %vxd = call <8 x float> @splat8(float %rdx)
+  %dx_mn = fsub <8 x float> %bx_mn, %vrox
+  %dx_mx = fsub <8 x float> %bx_mx, %vrox
+  %ax_q = fdiv <8 x float> %dx_mn, %vxd
+  %bx_q = fdiv <8 x float> %dx_mx, %vxd
+  %tx0_q = call <8 x float> @vmin8(<8 x float> %ax_q, <8 x float> %bx_q)
+  %tx1_q = call <8 x float> @vmax8(<8 x float> %ax_q, <8 x float> %bx_q)
+  br label %aa_y
+
+aa_x_parallel:
   %xg0 = fcmp oge <8 x float> %vrox, %bx_mn
   %xl0 = fcmp ole <8 x float> %vrox, %bx_mx
   %xin = and <8 x i1> %xg0, %xl0
@@ -6137,8 +5905,8 @@ aa_xnz:
   br label %aa_y
 
 aa_y:
-  %tx0 = phi <8 x float> [ %tx0_z, %aa_x0 ], [ %tx0_n, %aa_xnz ]
-  %tx1 = phi <8 x float> [ %tx1_z, %aa_x0 ], [ %tx1_n, %aa_xnz ]
+  %tx0 = phi <8 x float> [ %tx0_q, %aa_x_tiny ], [ %tx0_z, %aa_x_parallel ], [ %tx0_n, %aa_xnz ]
+  %tx1 = phi <8 x float> [ %tx1_q, %aa_x_tiny ], [ %tx1_z, %aa_x_parallel ], [ %tx1_n, %aa_xnz ]
   %t0_x = call <8 x float> @vmax8(<8 x float> %tx0, <8 x float> zeroinitializer)
 
   ; --- Y axis ---
@@ -6170,6 +5938,22 @@ aa_y0:
   %by_mn = fsub <8 x float> %by_mn0, %veby
   %by_mx = fadd <8 x float> %by_mx0, %veby
   %vroy = call <8 x float> @splat8(float %roy)
+  ; A nonzero subnormal can cross the slab even when its reciprocal overflows.
+  %rdy = extractvalue %struct.Vec3f %rd, 1
+  %zero_y = fcmp oeq float %rdy, 0.0
+  br i1 %zero_y, label %aa_y_parallel, label %aa_y_tiny
+
+aa_y_tiny:
+  %vyd = call <8 x float> @splat8(float %rdy)
+  %dy_mn = fsub <8 x float> %by_mn, %vroy
+  %dy_mx = fsub <8 x float> %by_mx, %vroy
+  %ay_q = fdiv <8 x float> %dy_mn, %vyd
+  %by_q = fdiv <8 x float> %dy_mx, %vyd
+  %ty0_q = call <8 x float> @vmin8(<8 x float> %ay_q, <8 x float> %by_q)
+  %ty1_q = call <8 x float> @vmax8(<8 x float> %ay_q, <8 x float> %by_q)
+  br label %aa_z
+
+aa_y_parallel:
   %yg0 = fcmp oge <8 x float> %vroy, %by_mn
   %yl0 = fcmp ole <8 x float> %vroy, %by_mx
   %yin = and <8 x i1> %yg0, %yl0
@@ -6198,8 +5982,8 @@ aa_ynz:
   br label %aa_z
 
 aa_z:
-  %ty0 = phi <8 x float> [ %ty0_z, %aa_y0 ], [ %ty0_n, %aa_ynz ]
-  %ty1 = phi <8 x float> [ %ty1_z, %aa_y0 ], [ %ty1_n, %aa_ynz ]
+  %ty0 = phi <8 x float> [ %ty0_q, %aa_y_tiny ], [ %ty0_z, %aa_y_parallel ], [ %ty0_n, %aa_ynz ]
+  %ty1 = phi <8 x float> [ %ty1_q, %aa_y_tiny ], [ %ty1_z, %aa_y_parallel ], [ %ty1_n, %aa_ynz ]
   %t0_xy = call <8 x float> @vmax8(<8 x float> %ty0, <8 x float> %t0_x)
   %t1_xy = call <8 x float> @vmin8(<8 x float> %ty1, <8 x float> %tx1)
 
@@ -6232,6 +6016,22 @@ aa_z0:
   %bz_mn = fsub <8 x float> %bz_mn0, %vebz
   %bz_mx = fadd <8 x float> %bz_mx0, %vebz
   %vroz = call <8 x float> @splat8(float %roz)
+  ; A nonzero subnormal can cross the slab even when its reciprocal overflows.
+  %rdz = extractvalue %struct.Vec3f %rd, 2
+  %zero_z = fcmp oeq float %rdz, 0.0
+  br i1 %zero_z, label %aa_z_parallel, label %aa_z_tiny
+
+aa_z_tiny:
+  %vzd = call <8 x float> @splat8(float %rdz)
+  %dz_mn = fsub <8 x float> %bz_mn, %vroz
+  %dz_mx = fsub <8 x float> %bz_mx, %vroz
+  %az_q = fdiv <8 x float> %dz_mn, %vzd
+  %bz_q = fdiv <8 x float> %dz_mx, %vzd
+  %tz0_q = call <8 x float> @vmin8(<8 x float> %az_q, <8 x float> %bz_q)
+  %tz1_q = call <8 x float> @vmax8(<8 x float> %az_q, <8 x float> %bz_q)
+  br label %aa_done
+
+aa_z_parallel:
   %zg0 = fcmp oge <8 x float> %vroz, %bz_mn
   %zl0 = fcmp ole <8 x float> %vroz, %bz_mx
   %zin = and <8 x i1> %zg0, %zl0
@@ -6260,8 +6060,8 @@ aa_znz:
   br label %aa_done
 
 aa_done:
-  %tz0 = phi <8 x float> [ %tz0_z, %aa_z0 ], [ %tz0_n, %aa_znz ]
-  %tz1 = phi <8 x float> [ %tz1_z, %aa_z0 ], [ %tz1_n, %aa_znz ]
+  %tz0 = phi <8 x float> [ %tz0_q, %aa_z_tiny ], [ %tz0_z, %aa_z_parallel ], [ %tz0_n, %aa_znz ]
+  %tz1 = phi <8 x float> [ %tz1_q, %aa_z_tiny ], [ %tz1_z, %aa_z_parallel ], [ %tz1_n, %aa_znz ]
   %t0_f = call <8 x float> @vmax8(<8 x float> %tz0, <8 x float> %t0_xy)
   %t1_raw = call <8 x float> @vmin8(<8 x float> %tz1, <8 x float> %t1_xy)
   %t1_pad = fmul <8 x float> %t1_raw, %v_pad
@@ -6275,12 +6075,12 @@ aa_done:
 }
 
 ; Fast 128B origin+scale CWBVH8 AVX2 slab test (ZERO exp decode, ZERO offset GPRs, direct [node+imm8] loads!)
-define internal %struct.SlabRes @mbvh8_slab_test(ptr noalias readonly captures(none) %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax) nounwind memory(argmem: read) alwaysinline {
+define internal %struct.SlabRes @mbvh8_slab_test(ptr noalias readonly captures(none) %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax) nounwind memory(argmem: read) alwaysinline {
 entry:
   br i1 %is_aa, label %aa_path, label %fma_path, !prof !0
 
 aa_path:
-  %aa_r = call %struct.SlabRes @mbvh8_slab_test_aa_cold(ptr %node, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %aa_r = call %struct.SlabRes @mbvh8_slab_test_aa_cold(ptr %node, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   ret %struct.SlabRes %aa_r
 
 fma_path:
@@ -6387,9 +6187,9 @@ fma_path:
 }
 
 ; Specialized shadow 128B CWBVH8 slab test (returns ONLY i8 mask, zero t0_arr stack traffic!)
-define internal i8 @mbvh8_slab_test_p(ptr noalias readonly captures(none) %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax) nounwind memory(argmem: read) alwaysinline {
+define internal i8 @mbvh8_slab_test_p(ptr noalias readonly captures(none) %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %node, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   %mask = extractvalue %struct.SlabRes %sr, 0
   ret i8 %mask
 }
@@ -7713,7 +7513,7 @@ ret_false:
   ret i1 false
 }
 
-define internal void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
+define internal void @mbvh8_leaf_ext_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t = alloca float, align 4
@@ -7733,6 +7533,19 @@ entry:
   %ro = load %struct.Vec3f, ptr %hs_rop, align 4
   %rd = load %struct.Vec3f, ptr %hs_rdp, align 4
 
+  %leaf_tmp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 0
+  %leaf_hitp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
+  %leaf_tm = load float, ptr %leaf_tmp, align 4
+  %leaf_hit = load i32, ptr %leaf_hitp, align 4
+  %leaf_first = icmp eq i32 %leaf_hit, 0
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %leaf_index, i32 %cur_meta, %struct.Vec3f %ro, %struct.Vec3f %rd, float %leaf_tm, i1 %leaf_first)
+  %cur_idx = extractvalue %struct.LeafRange %range, 0
+  %leaf_n = extractvalue %struct.LeafRange %range, 1
+  %empty = icmp eq i32 %leaf_n, 0
+  br i1 %empty, label %outside, label %inside
+outside:
+  ret void
+inside:
   %is_hc = icmp sge i32 %cur_meta, 49152
   br i1 %is_hc, label %do_hc_leaf, label %chk_blp_leaf
 
@@ -7749,8 +7562,7 @@ do_blp_leaf:
   %f7_b = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
   %shapes_b = load ptr, ptr %f7_b, align 8
   %has_tex_b = icmp ne ptr %textures_b, null
-  %n_blp = sub i32 %cur_meta, 40960
-  %blp_end = add i32 %cur_idx, %n_blp
+  %blp_end = add i32 %cur_idx, %leaf_n
   %blp_last = sub i32 %blp_end, 1
   %hs_tmp_b = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 0
   %hs_wk_b = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 1
@@ -7833,8 +7645,7 @@ do_hc_leaf:
   br label %hc_start
 
 hc_start:
-  %n_hc = sub i32 %cur_meta, 49152
-  %hc_end = add i32 %cur_idx, %n_hc
+  %hc_end = add i32 %cur_idx, %leaf_n
   %hc_last = sub i32 %hc_end, 1
   %hs_tmp_h = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 0
   br label %hc_loop
@@ -7906,8 +7717,7 @@ do_gen_leaf:
   %meshes = load ptr, ptr %f4, align 8
   %shapes = load ptr, ptr %f7, align 8
   %curves = load ptr, ptr %f9, align 8
-  %gnp = sub i32 %cur_meta, 32768
-  %gend = add i32 %cur_idx, %gnp
+  %gend = add i32 %cur_idx, %leaf_n
   %hs_tmp_g = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 0
   %hs_wk_g = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 1
   %hs_hit_g = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
@@ -8100,7 +7910,7 @@ done:
 }
 
 ; Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-define internal i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
+define internal i32 @mbvh8_leaf_ext_p_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t2 = alloca [2 x float], align 4
@@ -8111,6 +7921,14 @@ entry:
   %cp_rdp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 4
   %ro = load %struct.Vec3f, ptr %cp_rop, align 4
   %rd = load %struct.Vec3f, ptr %cp_rdp, align 4
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %leaf_index, i32 %cur_meta, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 true)
+  %cur_idx = extractvalue %struct.LeafRange %range, 0
+  %leaf_n = extractvalue %struct.LeafRange %range, 1
+  %empty = icmp eq i32 %leaf_n, 0
+  br i1 %empty, label %outside, label %inside
+outside:
+  ret i32 0
+inside:
   %is_hc = icmp sge i32 %cur_meta, 49152
   br i1 %is_hc, label %do_hc_leaf, label %chk_blp_leaf
 
@@ -8126,8 +7944,7 @@ do_blp_leaf:
   %f7_b = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
   %shapes_b = load ptr, ptr %f7_b, align 8
   %has_tex_b = icmp ne ptr %textures_b, null
-  %n_blp = sub i32 %cur_meta, 40960
-  %blp_end = add i32 %cur_idx, %n_blp
+  %blp_end = add i32 %cur_idx, %leaf_n
   %blp_last = sub i32 %blp_end, 1
   br label %blp_loop
 
@@ -8182,8 +7999,7 @@ do_hc_leaf:
   br label %hc_start
 
 hc_start:
-  %n_hc = sub i32 %cur_meta, 49152
-  %hc_end = add i32 %cur_idx, %n_hc
+  %hc_end = add i32 %cur_idx, %leaf_n
   %hc_last = sub i32 %hc_end, 1
   br label %hc_loop
 
@@ -8227,8 +8043,7 @@ do_gen_leaf:
   %meshes = load ptr, ptr %f4, align 8
   %shapes = load ptr, ptr %f7, align 8
   %curves = load ptr, ptr %f9, align 8
-  %gnp = sub i32 %cur_meta, 32768
-  %gend = add i32 %cur_idx, %gnp
+  %gend = add i32 %cur_idx, %leaf_n
   br label %gen_loop
 
 gen_loop:
@@ -8468,14 +8283,10 @@ entry:
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
   %pk5 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 5
-  %pk12 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 12
   %pk15 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 15
-  %pk20 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 20
   %mbvh_nodes = load ptr, ptr %pk1, align 8
   %tri8_verts = load ptr, ptr %pk5, align 8
-  %hot_curves = load ptr, ptr %pk12, align 8
   %alpha_verts = load ptr, ptr %pk15, align 8
-  %hot_blps = load ptr, ptr %pk20, align 8
 
 
   %rox = extractvalue %struct.Vec3f %ro, 0
@@ -8563,11 +8374,11 @@ prep_slab:
   br label %dispatch
 
 dispatch:
-  %cur_idx = phi i32 [ 0, %prep_slab ], [ %next_idx, %visit_next ], [ %pop_idx, %pop_ok ], [ %pop_idx, %pf_pop_hc ], [ %pop_idx, %pf_pop_blp ]
-  %cur_meta = phi i32 [ 1, %prep_slab ], [ %next_meta, %visit_next ], [ %pop_meta, %pop_ok ], [ %pop_meta, %pf_pop_hc ], [ %pop_meta, %pf_pop_blp ]
-  %sp = phi i64 [ 0, %prep_slab ], [ %sp_after, %visit_next ], [ %sp_popped, %pop_ok ], [ %sp_popped, %pf_pop_hc ], [ %sp_popped, %pf_pop_blp ]
-  %cur_tm = phi float [ %tmax_in, %prep_slab ], [ %cur_tm, %visit_next ], [ %pop_cur_tm, %pop_ok ], [ %pop_cur_tm, %pf_pop_hc ], [ %pop_cur_tm, %pf_pop_blp ]
-  %hs_ray_init = phi i1 [ false, %prep_slab ], [ %hs_ray_init, %visit_next ], [ %pop_ray_init, %pop_ok ], [ %pop_ray_init, %pf_pop_hc ], [ %pop_ray_init, %pf_pop_blp ]
+  %cur_idx = phi i32 [ 0, %prep_slab ], [ %next_idx, %visit_next ], [ %pop_idx, %pop_ok ]
+  %cur_meta = phi i32 [ 1, %prep_slab ], [ %next_meta, %visit_next ], [ %pop_meta, %pop_ok ]
+  %sp = phi i64 [ 0, %prep_slab ], [ %sp_after, %visit_next ], [ %sp_popped, %pop_ok ]
+  %cur_tm = phi float [ %tmax_in, %prep_slab ], [ %cur_tm, %visit_next ], [ %pop_cur_tm, %pop_ok ]
+  %hs_ray_init = phi i1 [ false, %prep_slab ], [ %hs_ray_init, %visit_next ], [ %pop_ray_init, %pop_ok ]
 
   %is_int = icmp eq i32 %cur_meta, 1
   br i1 %is_int, label %do_int, label %chk_t8_leaf
@@ -8575,7 +8386,7 @@ dispatch:
 do_int:
   %cur64 = sext i32 %cur_idx to i64
   %mnode = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cur64
-  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %cur_tm)
+  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %cur_tm)
   %mask = extractvalue %struct.SlabRes %sr, 0
   %slab_t0 = extractvalue %struct.SlabRes %sr, 1
   %no_hits = icmp eq i8 %mask, 0
@@ -8640,8 +8451,11 @@ do_t8:
   %ky_u = zext nneg i32 %ky_t8 to i64
   %kz_u = zext nneg i32 %kz_t8 to i64
   %is_alpha = icmp sge i32 %cur_meta, 16384
-  %meta_sub = select i1 %is_alpha, i32 16383, i32 1
-  %n_tris = sub nsw i32 %cur_meta, %meta_sub
+  %already = load i32, ptr %hs_ht_p, align 4
+  %initial_leaf = icmp eq i32 %already, 0
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %cur_idx, i32 %cur_meta, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm, i1 %initial_leaf)
+  %first_packet = extractvalue %struct.LeafRange %range, 0
+  %n_tris = extractvalue %struct.LeafRange %range, 1
   %verts_arr = select i1 %is_alpha, ptr %alpha_verts, ptr %tri8_verts
   %t8_ray_init_f = or i1 %hs_ray_init, %is_alpha
   %not_ri_t8 = xor i1 %hs_ray_init, true
@@ -8655,7 +8469,7 @@ init_hs_t8:
   br label %t8_loop
 
 t8_loop:
-  %bi = phi i32 [ %cur_idx, %do_t8 ], [ %cur_idx, %init_hs_t8 ], [ %bi1, %run_t8 ]
+  %bi = phi i32 [ %first_packet, %do_t8 ], [ %first_packet, %init_hs_t8 ], [ %bi1, %run_t8 ]
   %rem = phi i32 [ %n_tris, %do_t8 ], [ %n_tris, %init_hs_t8 ], [ %rem_n, %run_t8 ]
   %t8_tm = phi float [ %cur_tm, %do_t8 ], [ %cur_tm, %init_hs_t8 ], [ %t8_tm_n, %run_t8 ]
   %has_next = icmp sgt i32 %rem, 8
@@ -8718,24 +8532,6 @@ pop_ok:
   %pop_mp = getelementptr inbounds %struct.MBVH8StackEntry, ptr %pop_ent, i64 0, i32 1
   %pop_idx = load i32, ptr %pop_ip, align 4
   %pop_meta = load i32, ptr %pop_mp, align 4
-  ; Prefetch hot_curves[first_idx] or hot_blps[first_idx] on HotCurve / HotBLP leaf pop!
-  %pop_is_ext = icmp sge i32 %pop_meta, 40960
-  br i1 %pop_is_ext, label %pf_pop_ext, label %dispatch, !prof !0
-
-pf_pop_ext:
-  %pop_is_hc = icmp sge i32 %pop_meta, 49152
-  br i1 %pop_is_hc, label %pf_pop_hc, label %pf_pop_blp
-
-pf_pop_hc:
-  %phc64 = sext i32 %pop_idx to i64
-  %phcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %phc64
-  call void @llvm.prefetch.p0(ptr %phcp, i32 0, i32 3, i32 1)
-  br label %dispatch
-
-pf_pop_blp:
-  %pblp64 = sext i32 %pop_idx to i64
-  %pblpp = getelementptr inbounds %struct.HotBLP, ptr %hot_blps, i64 %pblp64
-  call void @llvm.prefetch.p0(ptr %pblpp, i32 0, i32 3, i32 1)
   br label %dispatch
 
 finish:
@@ -8809,14 +8605,10 @@ entry:
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
   %pk5 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 5
-  %pk12 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 12
   %pk15 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 15
-  %pk20 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 20
   %mbvh_nodes = load ptr, ptr %pk1, align 8
   %tri8_verts = load ptr, ptr %pk5, align 8
-  %hot_curves = load ptr, ptr %pk12, align 8
   %alpha_verts = load ptr, ptr %pk15, align 8
-  %hot_blps = load ptr, ptr %pk20, align 8
 
 
   %rox = extractvalue %struct.Vec3f %ro, 0
@@ -8898,10 +8690,10 @@ prep_slab:
   br label %dispatch
 
 dispatch:
-  %cur_idx = phi i32 [ 0, %prep_slab ], [ %next_idx, %visit_next ], [ %pop_idx, %do_pop ], [ %pop_idx, %pf_pop_hc ], [ %pop_idx, %pf_pop_blp ]
-  %cur_meta = phi i32 [ 1, %prep_slab ], [ %next_meta, %visit_next ], [ %pop_meta, %do_pop ], [ %pop_meta, %pf_pop_hc ], [ %pop_meta, %pf_pop_blp ]
-  %sp = phi i64 [ 0, %prep_slab ], [ %sp_after, %visit_next ], [ %sp_popped, %do_pop ], [ %sp_popped, %pf_pop_hc ], [ %sp_popped, %pf_pop_blp ]
-  %cv_init = phi i1 [ false, %prep_slab ], [ %cv_init, %visit_next ], [ %pop_cv_init, %do_pop ], [ %pop_cv_init, %pf_pop_hc ], [ %pop_cv_init, %pf_pop_blp ]
+  %cur_idx = phi i32 [ 0, %prep_slab ], [ %next_idx, %visit_next ], [ %pop_idx, %do_pop ]
+  %cur_meta = phi i32 [ 1, %prep_slab ], [ %next_meta, %visit_next ], [ %pop_meta, %do_pop ]
+  %sp = phi i64 [ 0, %prep_slab ], [ %sp_after, %visit_next ], [ %sp_popped, %do_pop ]
+  %cv_init = phi i1 [ false, %prep_slab ], [ %cv_init, %visit_next ], [ %pop_cv_init, %do_pop ]
 
   %is_int = icmp eq i32 %cur_meta, 1
   br i1 %is_int, label %do_int, label %chk_t8_leaf
@@ -8909,7 +8701,7 @@ dispatch:
 do_int:
   %cur64 = sext i32 %cur_idx to i64
   %mnode = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cur64
-  %mask = call i8 @mbvh8_slab_test_p(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %mask = call i8 @mbvh8_slab_test_p(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   %no_hits = icmp eq i8 %mask, 0
   br i1 %no_hits, label %pop, label %has_hits
 
@@ -8968,8 +8760,9 @@ do_t8:
   %ky_u = zext nneg i32 %ky_t8 to i64
   %kz_u = zext nneg i32 %kz_t8 to i64
   %is_alpha = icmp sge i32 %cur_meta, 16384
-  %meta_sub = select i1 %is_alpha, i32 16383, i32 1
-  %n_tris = sub nsw i32 %cur_meta, %meta_sub
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %cur_idx, i32 %cur_meta, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 true)
+  %first_packet = extractvalue %struct.LeafRange %range, 0
+  %n_tris = extractvalue %struct.LeafRange %range, 1
   %verts_arr = select i1 %is_alpha, ptr %alpha_verts, ptr %tri8_verts
   %t8_cv_init_f = or i1 %cv_init, %is_alpha
   %not_ci_t8 = xor i1 %cv_init, true
@@ -8983,7 +8776,7 @@ init_cv_t8:
   br label %t8_loop
 
 t8_loop:
-  %bi = phi i32 [ %cur_idx, %do_t8 ], [ %cur_idx, %init_cv_t8 ], [ %bi1, %t8_cont ]
+  %bi = phi i32 [ %first_packet, %do_t8 ], [ %first_packet, %init_cv_t8 ], [ %bi1, %t8_cont ]
   %rem = phi i32 [ %n_tris, %do_t8 ], [ %n_tris, %init_cv_t8 ], [ %rem_n, %t8_cont ]
   %has_next = icmp sgt i32 %rem, 8
   %sh_cnt = select i1 %has_next, i32 8, i32 %rem
@@ -9039,23 +8832,6 @@ do_pop:
   %pm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %pop_ent, i64 0, i32 1
   %pop_idx = load i32, ptr %pi_p, align 4
   %pop_meta = load i32, ptr %pm_p, align 4
-  %pop_is_ext = icmp sge i32 %pop_meta, 40960
-  br i1 %pop_is_ext, label %pf_pop_ext, label %dispatch, !prof !0
-
-pf_pop_ext:
-  %pop_is_hc = icmp sge i32 %pop_meta, 49152
-  br i1 %pop_is_hc, label %pf_pop_hc, label %pf_pop_blp
-
-pf_pop_hc:
-  %phc64 = sext i32 %pop_idx to i64
-  %phcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %phc64
-  call void @llvm.prefetch.p0(ptr %phcp, i32 0, i32 3, i32 1)
-  br label %dispatch
-
-pf_pop_blp:
-  %pblp64 = sext i32 %pop_idx to i64
-  %pblpp = getelementptr inbounds %struct.HotBLP, ptr %hot_blps, i64 %pblp64
-  call void @llvm.prefetch.p0(ptr %pblpp, i32 0, i32 3, i32 1)
   br label %dispatch
 
 ret1:
@@ -9117,7 +8893,7 @@ entry:
   %ro4_2 = insertelement <4 x float> %ro4_1, float %roz, i32 2
   %ro4 = insertelement <4 x float> %ro4_2, float 0.0, i32 3
 
-  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax_in)
+  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax_in)
   %mask = extractvalue %struct.SlabRes %sr, 0
   %slab_t0 = extractvalue %struct.SlabRes %sr, 1
   %no_hits = icmp eq i8 %mask, 0
@@ -9254,7 +9030,7 @@ entry:
   %ro4_2 = insertelement <4 x float> %ro4_1, float %roz, i32 2
   %ro4 = insertelement <4 x float> %ro4_2, float 0.0, i32 3
 
-  %mask = call i8 @mbvh8_slab_test_p(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %mask = call i8 @mbvh8_slab_test_p(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   %no_hits = icmp eq i8 %mask, 0
   br i1 %no_hits, label %ret0, label %prep_cv
 
@@ -9334,7 +9110,7 @@ entry:
   %ro4_2 = insertelement <4 x float> %ro4_1, float %roz, i32 2
   %ro4 = insertelement <4 x float> %ro4_2, float 0.0, i32 3
 
-  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax_in)
+  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax_in)
   %mask = extractvalue %struct.SlabRes %sr, 0
   %slab_t0 = extractvalue %struct.SlabRes %sr, 1
   %no_hits = icmp eq i8 %mask, 0
@@ -9428,8 +9204,11 @@ visit_leaf:
 
 do_t8:
   %is_alpha = icmp sge i32 %cm, 16384
-  %meta_sub = select i1 %is_alpha, i32 16383, i32 1
-  %n_tris = sub nsw i32 %cm, %meta_sub
+  %already = load i32, ptr %hs_ht_p, align 4
+  %initial_leaf = icmp eq i32 %already, 0
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %ci, i32 %cm, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm, i1 %initial_leaf)
+  %first_packet = extractvalue %struct.LeafRange %range, 0
+  %n_tris = extractvalue %struct.LeafRange %range, 1
   %verts_arr = select i1 %is_alpha, ptr %alpha_verts, ptr %tri8_verts
   %t8_ri_f = or i1 %hs_ray_init, %is_alpha
   %not_ri = xor i1 %hs_ray_init, true
@@ -9443,7 +9222,7 @@ init_hs_t8:
   br label %t8_loop
 
 t8_loop:
-  %bi = phi i32 [ %ci, %do_t8 ], [ %ci, %init_hs_t8 ], [ %bi1, %t8_loop ]
+  %bi = phi i32 [ %first_packet, %do_t8 ], [ %first_packet, %init_hs_t8 ], [ %bi1, %t8_loop ]
   %rem = phi i32 [ %n_tris, %do_t8 ], [ %n_tris, %init_hs_t8 ], [ %rem_n, %t8_loop ]
   %t8_tm = phi float [ %cur_tm, %do_t8 ], [ %cur_tm, %init_hs_t8 ], [ %t8_tm_n, %t8_loop ]
   %has_next = icmp sgt i32 %rem, 8
@@ -9573,7 +9352,7 @@ entry:
   %ro4_2 = insertelement <4 x float> %ro4_1, float %roz, i32 2
   %ro4 = insertelement <4 x float> %ro4_2, float 0.0, i32 3
 
-  %mask = call i8 @mbvh8_slab_test_p(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %mask = call i8 @mbvh8_slab_test_p(ptr %mbvh_nodes, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   %no_hits = icmp eq i8 %mask, 0
   br i1 %no_hits, label %ret0, label %prep_tri
 
@@ -9647,8 +9426,9 @@ loop:
 
 do_t8:
   %is_alpha = icmp sge i32 %cm, 16384
-  %meta_sub = select i1 %is_alpha, i32 16383, i32 1
-  %n_tris = sub nsw i32 %cm, %meta_sub
+  %range = call %struct.LeafRange @leaf_range(ptr %pack, i32 %ci, i32 %cm, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 true)
+  %first_packet = extractvalue %struct.LeafRange %range, 0
+  %n_tris = extractvalue %struct.LeafRange %range, 1
   %verts_arr = select i1 %is_alpha, ptr %alpha_verts, ptr %tri8_verts
   %t8_ci_f = or i1 %cv_init, %is_alpha
   %not_ci = xor i1 %cv_init, true
@@ -9662,7 +9442,7 @@ init_cv_t8:
   br label %t8_loop
 
 t8_loop:
-  %bi = phi i32 [ %ci, %do_t8 ], [ %ci, %init_cv_t8 ], [ %bi1, %t8_cont ]
+  %bi = phi i32 [ %first_packet, %do_t8 ], [ %first_packet, %init_cv_t8 ], [ %bi1, %t8_cont ]
   %rem = phi i32 [ %n_tris, %do_t8 ], [ %n_tris, %init_cv_t8 ], [ %rem_n, %t8_cont ]
   %has_next = icmp sgt i32 %rem, 8
   %sh_cnt = select i1 %has_next, i32 8, i32 %rem
@@ -9719,11 +9499,7 @@ entry:
   store i64 128, ptr %cap_p, align 8
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
-  %pk12 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 12
-  %pk20 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 20
   %mbvh_nodes = load ptr, ptr %pk1, align 8
-  %hot_curves = load ptr, ptr %pk12, align 8
-  %hot_blps = load ptr, ptr %pk20, align 8
 
   %rox = extractvalue %struct.Vec3f %ro, 0
   %roy = extractvalue %struct.Vec3f %ro, 1
@@ -9767,11 +9543,11 @@ entry:
   br label %dispatch
 
 dispatch:
-  %cur_idx = phi i32 [ 0, %entry ], [ %next_idx, %visit_next ], [ %pop_idx, %pop_ok ], [ %pop_idx, %pf_pop_hc ], [ %pop_idx, %pf_pop_blp ]
-  %cur_meta = phi i32 [ 1, %entry ], [ %next_meta, %visit_next ], [ %pop_meta, %pop_ok ], [ %pop_meta, %pf_pop_hc ], [ %pop_meta, %pf_pop_blp ]
-  %sp = phi i64 [ 0, %entry ], [ %sp_after, %visit_next ], [ %sp_popped, %pop_ok ], [ %sp_popped, %pf_pop_hc ], [ %sp_popped, %pf_pop_blp ]
-  %cur_tm = phi float [ %tmax_in, %entry ], [ %cur_tm, %visit_next ], [ %pop_cur_tm, %pop_ok ], [ %pop_cur_tm, %pf_pop_hc ], [ %pop_cur_tm, %pf_pop_blp ]
-  %hs_ray_init = phi i1 [ false, %entry ], [ %hs_ray_init, %visit_next ], [ %pop_ray_init, %pop_ok ], [ %pop_ray_init, %pf_pop_hc ], [ %pop_ray_init, %pf_pop_blp ]
+  %cur_idx = phi i32 [ 0, %entry ], [ %next_idx, %visit_next ], [ %pop_idx, %pop_ok ]
+  %cur_meta = phi i32 [ 1, %entry ], [ %next_meta, %visit_next ], [ %pop_meta, %pop_ok ]
+  %sp = phi i64 [ 0, %entry ], [ %sp_after, %visit_next ], [ %sp_popped, %pop_ok ]
+  %cur_tm = phi float [ %tmax_in, %entry ], [ %cur_tm, %visit_next ], [ %pop_cur_tm, %pop_ok ]
+  %hs_ray_init = phi i1 [ false, %entry ], [ %hs_ray_init, %visit_next ], [ %pop_ray_init, %pop_ok ]
 
   %is_int = icmp eq i32 %cur_meta, 1
   br i1 %is_int, label %do_int, label %do_ext_leaf
@@ -9779,7 +9555,7 @@ dispatch:
 do_int:
   %cur64 = sext i32 %cur_idx to i64
   %mnode = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cur64
-  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %cur_tm)
+  %sr = call %struct.SlabRes @mbvh8_slab_test(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %cur_tm)
   %mask = extractvalue %struct.SlabRes %sr, 0
   %slab_t0 = extractvalue %struct.SlabRes %sr, 1
   %no_hits = icmp eq i8 %mask, 0
@@ -9865,23 +9641,6 @@ pop_ok:
   %pop_mp = getelementptr inbounds %struct.MBVH8StackEntry, ptr %pop_ent, i64 0, i32 1
   %pop_idx = load i32, ptr %pop_ip, align 4
   %pop_meta = load i32, ptr %pop_mp, align 4
-  %pop_is_ext = icmp sge i32 %pop_meta, 40960
-  br i1 %pop_is_ext, label %pf_pop_ext, label %dispatch, !prof !0
-
-pf_pop_ext:
-  %pop_is_hc = icmp sge i32 %pop_meta, 49152
-  br i1 %pop_is_hc, label %pf_pop_hc, label %pf_pop_blp
-
-pf_pop_hc:
-  %phc64 = sext i32 %pop_idx to i64
-  %phcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %phc64
-  call void @llvm.prefetch.p0(ptr %phcp, i32 0, i32 3, i32 1)
-  br label %dispatch
-
-pf_pop_blp:
-  %pblp64 = sext i32 %pop_idx to i64
-  %pblpp = getelementptr inbounds %struct.HotBLP, ptr %hot_blps, i64 %pblp64
-  call void @llvm.prefetch.p0(ptr %pblpp, i32 0, i32 3, i32 1)
   br label %dispatch
 
 finish:
@@ -9946,11 +9705,7 @@ entry:
   store i64 128, ptr %cap_p, align 8
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
-  %pk12 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 12
-  %pk20 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 20
   %mbvh_nodes = load ptr, ptr %pk1, align 8
-  %hot_curves = load ptr, ptr %pk12, align 8
-  %hot_blps = load ptr, ptr %pk20, align 8
 
   %rox = extractvalue %struct.Vec3f %ro, 0
   %roy = extractvalue %struct.Vec3f %ro, 1
@@ -9989,10 +9744,10 @@ entry:
   br label %dispatch
 
 dispatch:
-  %cur_idx = phi i32 [ 0, %entry ], [ %next_idx, %visit_next ], [ %pop_idx, %do_pop ], [ %pop_idx, %pf_pop_hc ], [ %pop_idx, %pf_pop_blp ]
-  %cur_meta = phi i32 [ 1, %entry ], [ %next_meta, %visit_next ], [ %pop_meta, %do_pop ], [ %pop_meta, %pf_pop_hc ], [ %pop_meta, %pf_pop_blp ]
-  %sp = phi i64 [ 0, %entry ], [ %sp_after, %visit_next ], [ %sp_popped, %do_pop ], [ %sp_popped, %pf_pop_hc ], [ %sp_popped, %pf_pop_blp ]
-  %cv_init = phi i1 [ false, %entry ], [ %cv_init, %visit_next ], [ %pop_cv_init, %do_pop ], [ %pop_cv_init, %pf_pop_hc ], [ %pop_cv_init, %pf_pop_blp ]
+  %cur_idx = phi i32 [ 0, %entry ], [ %next_idx, %visit_next ], [ %pop_idx, %do_pop ]
+  %cur_meta = phi i32 [ 1, %entry ], [ %next_meta, %visit_next ], [ %pop_meta, %do_pop ]
+  %sp = phi i64 [ 0, %entry ], [ %sp_after, %visit_next ], [ %sp_popped, %do_pop ]
+  %cv_init = phi i1 [ false, %entry ], [ %cv_init, %visit_next ], [ %pop_cv_init, %do_pop ]
 
   %is_int = icmp eq i32 %cur_meta, 1
   br i1 %is_int, label %do_int, label %do_ext_leaf
@@ -10000,7 +9755,7 @@ dispatch:
 do_int:
   %cur64 = sext i32 %cur_idx to i64
   %mnode = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cur64
-  %mask = call i8 @mbvh8_slab_test_p(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, float %tmax)
+  %mask = call i8 @mbvh8_slab_test_p(ptr %mnode, i1 %is_aa, <4 x float> %ro4, <4 x float> %inv_d4, %struct.Vec3f %rd, float %tmax)
   %no_hits = icmp eq i8 %mask, 0
   br i1 %no_hits, label %pop, label %has_hits
 
@@ -10072,23 +9827,6 @@ do_pop:
   %pm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %pop_ent, i64 0, i32 1
   %pop_idx = load i32, ptr %pi_p, align 4
   %pop_meta = load i32, ptr %pm_p, align 4
-  %pop_is_ext = icmp sge i32 %pop_meta, 40960
-  br i1 %pop_is_ext, label %pf_pop_ext, label %dispatch, !prof !0
-
-pf_pop_ext:
-  %pop_is_hc = icmp sge i32 %pop_meta, 49152
-  br i1 %pop_is_hc, label %pf_pop_hc, label %pf_pop_blp
-
-pf_pop_hc:
-  %phc64 = sext i32 %pop_idx to i64
-  %phcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %phc64
-  call void @llvm.prefetch.p0(ptr %phcp, i32 0, i32 3, i32 1)
-  br label %dispatch
-
-pf_pop_blp:
-  %pblp64 = sext i32 %pop_idx to i64
-  %pblpp = getelementptr inbounds %struct.HotBLP, ptr %hot_blps, i64 %pblp64
-  call void @llvm.prefetch.p0(ptr %pblpp, i32 0, i32 3, i32 1)
   br label %dispatch
 
 ret1:
@@ -10186,23 +9924,7 @@ entry:
   %meshes = load ptr, ptr %f4, align 8
   %shapes = load ptr, ptr %f7, align 8
   %curves = load ptr, ptr %f9, align 8
-  %dx = extractvalue %struct.Vec3f %rd, 0
-  %dy = extractvalue %struct.Vec3f %rd, 1
-  %dz = extractvalue %struct.Vec3f %rd, 2
-  %idx = fdiv float 1.0, %dx
-  %idy = fdiv float 1.0, %dy
-  %idz = fdiv float 1.0, %dz
-  %inv_d = call %struct.Vec3f @pbrt_vec3_make(float %idx, float %idy, float %idz)
-  %nx = fcmp olt float %idx, 0.0
-  %ny = fcmp olt float %idy, 0.0
-  %nz = fcmp olt float %idz, 0.0
-  %b0 = zext i1 %nx to i32
-  %b10 = zext i1 %ny to i32
-  %b20 = zext i1 %nz to i32
-  %b1 = shl i32 %b10, 1
-  %b2 = shl i32 %b20, 2
-  %m01 = or i32 %b0, %b1
-  %neg_mask = or i32 %m01, %b2
+  %neg_mask = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
   br label %trav_loop
 
 trav_loop:
@@ -10213,14 +9935,14 @@ trav_loop:
 
   %cur64 = sext i32 %cur to i64
   %node_p = getelementptr %struct.LinearBVHNode, ptr %nodes, i64 %cur64
-  %box_hit = call i32 @pbrt_bounds3_intersects_ray(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
-  %bh = icmp ne i32 %box_hit, 0
+  %initial = icmp eq i32 %hit, 0
+  %box = load %struct.Bounds3f, ptr %node_p, align 4
+  %bh = call i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 %initial)
   br i1 %bh, label %chk_node, label %pop
 
 chk_node:
   %np_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %is_leaf = icmp sgt i32 %np, 0
   br i1 %is_leaf, label %do_leaf, label %do_interior
 
@@ -10330,23 +10052,7 @@ entry:
   %meshes = load ptr, ptr %f4, align 8
   %shapes = load ptr, ptr %f7, align 8
   %curves = load ptr, ptr %f9, align 8
-  %dx = extractvalue %struct.Vec3f %rd, 0
-  %dy = extractvalue %struct.Vec3f %rd, 1
-  %dz = extractvalue %struct.Vec3f %rd, 2
-  %idx = fdiv float 1.0, %dx
-  %idy = fdiv float 1.0, %dy
-  %idz = fdiv float 1.0, %dz
-  %inv_d = call %struct.Vec3f @pbrt_vec3_make(float %idx, float %idy, float %idz)
-  %nx = fcmp olt float %idx, 0.0
-  %ny = fcmp olt float %idy, 0.0
-  %nz = fcmp olt float %idz, 0.0
-  %b0 = zext i1 %nx to i32
-  %b10 = zext i1 %ny to i32
-  %b20 = zext i1 %nz to i32
-  %b1 = shl i32 %b10, 1
-  %b2 = shl i32 %b20, 2
-  %m01 = or i32 %b0, %b1
-  %neg_mask = or i32 %m01, %b2
+  %neg_mask = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
   br label %trav_loop
 
 trav_loop:
@@ -10354,14 +10060,13 @@ trav_loop:
   %sp = phi i32 [ 0, %entry ], [ %sp_n, %next_node ]
   %cur64 = sext i32 %cur to i64
   %node_p = getelementptr %struct.LinearBVHNode, ptr %nodes, i64 %cur64
-  %box_hit = call i32 @pbrt_bounds3_intersects_ray(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
-  %bh = icmp ne i32 %box_hit, 0
+  %box = load %struct.Bounds3f, ptr %node_p, align 4
+  %bh = call i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 true)
   br i1 %bh, label %chk_node, label %pop
 
 chk_node:
   %np_p = getelementptr %struct.LinearBVHNode, ptr %node_p, i64 0, i32 2
-  %np16 = load i16, ptr %np_p, align 2
-  %np = zext i16 %np16 to i32
+  %np = call i32 @leaf_count(ptr %np_p)
   %is_leaf = icmp sgt i32 %np, 0
   br i1 %is_leaf, label %do_leaf, label %do_interior
 
@@ -10452,26 +10157,46 @@ ret0:
 ; Public BVH Traversal Entrypoints (CWBVH8 fast path + outlined binary / KdTree)
 ; ============================================================================
 
+; Squaring a nonzero direction can underflow. Check the components directly.
+define internal i1 @bad_ray(%struct.Vec3f %ro, %struct.Vec3f %rd, float %limit) nounwind alwaysinline memory(none) {
+entry:
+  %bad_limit = fcmp ule float %limit, 0.0
+  %rox = extractvalue %struct.Vec3f %ro, 0
+  %arox = call float @llvm.fabs.f32(float %rox)
+  %bad_rox = fcmp uge float %arox, f0x7F800000
+  %any_rox = or i1 %bad_rox, %bad_limit
+  %roy = extractvalue %struct.Vec3f %ro, 1
+  %aroy = call float @llvm.fabs.f32(float %roy)
+  %bad_roy = fcmp uge float %aroy, f0x7F800000
+  %any_roy = or i1 %bad_roy, %any_rox
+  %roz = extractvalue %struct.Vec3f %ro, 2
+  %aroz = call float @llvm.fabs.f32(float %roz)
+  %bad_roz = fcmp uge float %aroz, f0x7F800000
+  %any_roz = or i1 %bad_roz, %any_roy
+  %rdx = extractvalue %struct.Vec3f %rd, 0
+  %ardx = call float @llvm.fabs.f32(float %rdx)
+  %bad_rdx = fcmp uge float %ardx, f0x7F800000
+  %any_rdx = or i1 %bad_rdx, %any_roz
+  %rdy = extractvalue %struct.Vec3f %rd, 1
+  %ardy = call float @llvm.fabs.f32(float %rdy)
+  %bad_rdy = fcmp uge float %ardy, f0x7F800000
+  %any_rdy = or i1 %bad_rdy, %any_rdx
+  %rdz = extractvalue %struct.Vec3f %rd, 2
+  %ardz = call float @llvm.fabs.f32(float %rdz)
+  %bad_rdz = fcmp uge float %ardz, f0x7F800000
+  %any_rdz = or i1 %bad_rdz, %any_rdy
+  %zx = fcmp oeq float %rdx, 0.0
+  %zy = fcmp oeq float %rdy, 0.0
+  %zz = fcmp oeq float %rdz, 0.0
+  %zxy = and i1 %zx, %zy
+  %zero = and i1 %zxy, %zz
+  %bad = or i1 %zero, %any_rdz
+  ret i1 %bad
+}
+
 define dso_local i32 @pbrt_bvh_intersect(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind {
 entry:
-  %rx_z = extractvalue %struct.Vec3f %rd, 0
-  %ry_z = extractvalue %struct.Vec3f %rd, 1
-  %rz_z = extractvalue %struct.Vec3f %rd, 2
-  %rl0 = fmul float %rx_z, %rx_z
-  %rl1 = fmul float %ry_z, %ry_z
-  %rl2 = fmul float %rz_z, %rz_z
-  %rl01 = fadd float %rl0, %rl1
-  %rlsq = fadd float %rl01, %rl2
-  %rd_bad = fcmp ule float %rlsq, 0.0
-  %rox_z = extractvalue %struct.Vec3f %ro, 0
-  %roy_z = extractvalue %struct.Vec3f %ro, 1
-  %roz_z = extractvalue %struct.Vec3f %ro, 2
-  %ros0 = fadd float %rox_z, %roy_z
-  %ros = fadd float %ros0, %roz_z
-  %ro_nan = fcmp uno float %ros, 0.0
-  %tm_bad = fcmp ule float %tmax_in, 0.0
-  %rb0 = or i1 %rd_bad, %ro_nan
-  %ray_bad = or i1 %rb0, %tm_bad
+  %ray_bad = call i1 @bad_ray(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in)
   br i1 %ray_bad, label %ret_miss, label %bvh_start, !prof !0
 
 bvh_start:
@@ -10514,24 +10239,7 @@ ret_miss:
 
 define dso_local i32 @pbrt_bvh_intersect_p(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
 entry:
-  %rx_zp = extractvalue %struct.Vec3f %rd, 0
-  %ry_zp = extractvalue %struct.Vec3f %rd, 1
-  %rz_zp = extractvalue %struct.Vec3f %rd, 2
-  %rl0p = fmul float %rx_zp, %rx_zp
-  %rl1p = fmul float %ry_zp, %ry_zp
-  %rl2p = fmul float %rz_zp, %rz_zp
-  %rl01p = fadd float %rl0p, %rl1p
-  %rlsqp = fadd float %rl01p, %rl2p
-  %rd_badp = fcmp ule float %rlsqp, 0.0
-  %rox_zp = extractvalue %struct.Vec3f %ro, 0
-  %roy_zp = extractvalue %struct.Vec3f %ro, 1
-  %roz_zp = extractvalue %struct.Vec3f %ro, 2
-  %ros0p = fadd float %rox_zp, %roy_zp
-  %rosp = fadd float %ros0p, %roz_zp
-  %ro_nanp = fcmp uno float %rosp, 0.0
-  %tm_badp = fcmp ule float %tmax, 0.0
-  %rbp0 = or i1 %rd_badp, %ro_nanp
-  %ray_badp = or i1 %rbp0, %tm_badp
+  %ray_badp = call i1 @bad_ray(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   br i1 %ray_badp, label %ret0, label %bvh_start_p, !prof !0
 
 bvh_start_p:

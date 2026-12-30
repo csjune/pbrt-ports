@@ -301,8 +301,114 @@ query:
 @wide_order_name = private unnamed_addr constant [24 x i8] c"intersection/wide_order\00"
 @shared_leaf_name = private unnamed_addr constant [25 x i8] c"intersection/shared_leaf\00"
 
+@tiny_direction_name = private unnamed_addr constant [28 x i8] c"intersection/tiny_direction\00"
+@partition_serial_name = private unnamed_addr constant [30 x i8] c"intersection/partition_serial\00"
+@partition_parallel_name = private unnamed_addr constant [32 x i8] c"intersection/partition_parallel\00"
+
+; Tiny nonzero directions may have a vanishing squared magnitude.
+define internal i32 @tiny_direction() nounwind {
+entry:
+  %points = alloca [3 x %struct.Vec3f], align 16
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %tree = alloca %struct.PbrtBVH, align 16
+  %d = call float @pbrt_cpu_ldexpf(float 1.0, i32 -80)
+  %h = fadd float %d, %d
+  %a = insertvalue %struct.Vec3f { float -1.0, float -1.0, float 0.0 }, float %h, 2
+  %b = insertvalue %struct.Vec3f { float 1.0, float -1.0, float 0.0 }, float %h, 2
+  %c = insertvalue %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, float %h, 2
+  %bp = getelementptr %struct.Vec3f, ptr %points, i32 1
+  %cp = getelementptr %struct.Vec3f, ptr %points, i32 2
+  store %struct.Vec3f %a, ptr %points, align 4
+  store %struct.Vec3f %b, ptr %bp, align 4
+  store %struct.Vec3f %c, ptr %cp, align 4
+  %template = load %struct.PbrtTriMesh, ptr @slab, align 8
+  %m = insertvalue %struct.PbrtTriMesh %template, ptr %points, 2
+  store %struct.PbrtTriMesh %m, ptr %mesh, align 8
+  %built = call i32 @pbrt_bvh_build(ptr %tree, ptr %mesh, i32 1)
+  %success = icmp ne i32 %built, 0
+  br i1 %success, label %query, label %fail
+fail:
+  ret i32 0
+query:
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float %d, 2
+  %hit = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float 2.0, i32 0)
+  %zero = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, float 2.0, i32 -1)
+  call void @pbrt_bvh_free(ptr %tree)
+  %both = and i1 %hit, %zero
+  %result = zext i1 %both to i32
+  ret i32 %result
+}
+
+declare ptr @lml_alloc(i64)
+declare void @lml_free(ptr)
+declare void @lml_parallel_init(i32)
+declare void @lml_parallel_cleanup()
+@partition_points = private constant [18 x float] [
+  float -1.0, float -1.0, float 4.0,
+  float 1.0, float -1.0, float 4.0,
+  float 0.0, float 1.0, float 4.0,
+  float 9.0, float -1.0, float 4.0,
+  float 11.0, float -1.0, float 4.0,
+  float 10.0, float 1.0, float 4.0
+], align 8
+
+; Serial Hoare swaps the first and last triangle. The resulting right-hand
+; leaf holds 65537 faces. Traversing in either direction ends on face zero.
+define internal i32 @partition(i32 %workers) nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %tree = alloca %struct.PbrtBVH, align 16
+  %ind = call ptr @lml_alloc(i64 786468)
+  %valid = icmp ne ptr %ind, null
+  br i1 %valid, label %fill, label %fail
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %one = icmp eq i32 %i, 1
+  %last = icmp eq i32 %i, 65538
+  %first = or i1 %one, %last
+  %v = select i1 %first, i32 0, i32 3
+  %v1 = add i32 %v, 1
+  %v2 = add i32 %v, 2
+  %at = getelementptr [3 x i32], ptr %ind, i32 %i
+  %at1 = getelementptr i32, ptr %at, i32 1
+  %at2 = getelementptr i32, ptr %at, i32 2
+  store i32 %v, ptr %at, align 4
+  store i32 %v1, ptr %at1, align 4
+  store i32 %v2, ptr %at2, align 4
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 65539
+  br i1 %more, label %fill, label %build
+build:
+  %m = insertvalue %struct.PbrtTriMesh { i32 6, i32 65539, ptr @partition_points, ptr null, ptr null, ptr null, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %ind, 5
+  store %struct.PbrtTriMesh %m, ptr %mesh, align 8
+  call void @lml_parallel_init(i32 %workers)
+  %built = call i32 @pbrt_bvh_build(ptr %tree, ptr %mesh, i32 1)
+  call void @lml_parallel_cleanup()
+  %success = icmp ne i32 %built, 0
+  br i1 %success, label %query, label %fail
+fail:
+  call void @lml_free(ptr %ind)
+  ret i32 0
+query:
+  %a = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 1)
+  %b = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 10.0, float 0.0, float 0.0 }, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, float 4.0, i32 0)
+  %c = call i1 @check_ray(ptr %tree, %struct.Vec3f { float 11.0, float 0.0, float 0.0 }, %struct.Vec3f { float -0.25, float 0.0, float 1.0 }, float 4.0, i32 0)
+  call void @pbrt_bvh_free(ptr %tree)
+  call void @lml_free(ptr %ind)
+  %both = and i1 %a, %b
+  %all = and i1 %both, %c
+  %result = zext i1 %all to i32
+  ret i32 %result
+}
+
 define void @test_intersection() nounwind {
 entry:
+  %tiny = call i32 @tiny_direction()
+  call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)
+  %serial = call i32 @partition(i32 1)
+  call void @lml_test_record(ptr @partition_serial_name, i32 %serial)
+  %par = call i32 @partition(i32 4)
+  call void @lml_test_record(ptr @partition_parallel_name, i32 %par)
   %small = call i32 @projected(i32 -40)
   call void @lml_test_record(ptr @oblique_small_name, i32 %small)
   %large = call i32 @projected(i32 40)

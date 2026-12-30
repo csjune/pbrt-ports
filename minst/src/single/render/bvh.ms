@@ -425,6 +425,15 @@ fn hoare_partition_bprims_bounds(bprims: usize, start: i32, end: i32, dim: i32, 
 // Recursive 12-bucket SAH builder directly emitting DFS pre-order LinearBVHNode array.
 // Receives exact (bmin, bmax, c2min, c2max) from parent partition (zero bounds_loop.),
 // zeroes lane 3 before all FP ops (zero denormal vsubps assists.), and applies the leaf cost after SAH partition selection.
+// Interior nodes keep a zero count and a split axis. Leaves use that
+// otherwise spare axis and pad for the upper bits of a 31-bit count.
+fn leaf_count(address: usize) -> i32 {
+    let lo: i32 = mem.load_i16(address) as u16 as i32
+    if lo < 32768 { return lo }
+    let hi: i32 = mem.load_i16(address + 2) as u16 as i32
+    return (lo & 32767) | (hi << 15)
+}
+
 fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32, bmin_in: rec.F32x4, bmax_in: rec.F32x4, c2min_in: rec.F32x4, c2max_in: rec.F32x4, nodes: usize, node_cnt_p: usize, ordered: usize, ord_cnt_p: usize) -> i32 {
     let bk_min: usize = mem.stack(192, 16)
     let bk_max: usize = mem.stack(192, 16)
@@ -446,7 +455,7 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
     codec.write_bounds3f(node_p + layout.LINEAR_BVH_NODE_BOUNDS, box_n)
     let le_leaf: bool = n_prims <= leaf_stop
     let deep_cap: bool = depth >= 126
-    if !(le_leaf || (deep_cap && (n_prims <= 8190))) {
+    if !(le_leaf || deep_cap) {
         var visit_equal_split: bool = false
         var visit_build_children: bool = false
         let dim: i32 = v4_max_dim(c2min_in, c2max_in)
@@ -454,11 +463,7 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
         let c2max: f32 = v4_axis(c2max_in, dim)
         let c2ext: f32 = c2max - c2min
         var mid_f: i32 = 0
-        if !(c2ext > 0.0 as f32) {
-            if !(n_prims <= 255) {
-                visit_equal_split = true
-            }
-        } else {
+        if c2ext > 0.0 as f32 {
             if depth >= 64 {
                 visit_equal_split = true
             } else {
@@ -698,8 +703,8 @@ fn bvh_build_rec(bprims: usize, start: i32, end: i32, depth: i32, leaf_stop: i32
     }
     mem.store_i32(ord_cnt_p, oi1)
     mem.store_i32(node_p + layout.LINEAR_BVH_NODE_OFFSET, first_ord)
-    mem.store_i16(node_p + layout.LINEAR_BVH_NODE_COUNT, n_prims as i16)
-    mem.store_u8(node_p + layout.LINEAR_BVH_NODE_AXIS, 0)
+    let compact: i32 = if n_prims <= 32767 { n_prims } else { (n_prims & 32767) | 32768 | ((n_prims >> 15) << 16) }
+    mem.store_i32(node_p + layout.LINEAR_BVH_NODE_COUNT, compact)
     return my_idx
 }
 
@@ -956,95 +961,6 @@ fn top_bucket_worker(s_lo: i64, s_hi: i64, tid: i32, ctx: usize) {
     }
 }
 
-// Pass 1 of O(1)-scratch in-place parallel Hoare block partition: each chunk c partitions
-// bprims[chunk_start[c]..chunk_start[c+1]) in-place and computes both child SIMD bounds.
-fn top_par_hoare_worker(c_lo: i64, c_hi: i64, tid: i32, ctx: usize) {
-    let bprims: usize = mem.load_usize(ctx + layout.TOP_HOARE_CTX_BPRIMS)
-    let cstart: usize = mem.load_usize(ctx + layout.TOP_HOARE_CTX_CHUNK_START)
-    let lcnts: usize = mem.load_usize(ctx + layout.TOP_HOARE_CTX_LEFT_CNT)
-    let dim: i32 = mem.load_i32(ctx + layout.TOP_HOARE_CTX_DIM)
-    let thresh2: f32 = mem.load_f32(ctx + layout.TOP_HOARE_CTX_SPLIT_THRESH2)
-    let pouts: usize = mem.load_usize(ctx + layout.TOP_HOARE_CTX_P_OUTS)
-    let inf_p: rec.F32x4 = v4_inf_pos()
-    let inf_n: rec.F32x4 = v4_inf_neg()
-    if c_lo >= c_hi {
-        return
-    }
-    var c: i64 = c_lo
-    loop {
-        let c1: i64 = c + 1
-        let cs: i32 = mem.load_i32(cstart + c as usize * 4)
-        let ce: i32 = mem.load_i32(cstart + c1 as usize * 4)
-        let op: usize = pouts + c as usize * layout.TOP_PART_OUT_SIZE
-        let op0: usize = op + layout.TOP_PART_OUT_LBMN
-        let op1: usize = op + layout.TOP_PART_OUT_LBMX
-        let op2: usize = op + layout.TOP_PART_OUT_LC2MN
-        let op3: usize = op + layout.TOP_PART_OUT_LC2MX
-        let op4: usize = op + layout.TOP_PART_OUT_RBMN
-        let op5: usize = op + layout.TOP_PART_OUT_RBMX
-        let op6: usize = op + layout.TOP_PART_OUT_RC2MN
-        let op7: usize = op + layout.TOP_PART_OUT_RC2MX
-        let lcp: usize = lcnts + c as usize * 4
-        if cs < ce {
-            let mc: i32 = hoare_partition_bprims_bounds(bprims, cs, ce, dim, thresh2, op0, op1, op2, op3, op4, op5, op6, op7)
-            mem.store_i32(lcp, mc - cs)
-        } else {
-            mem.store_i32(lcp, 0)
-            codec.write_f32x4(op0, inf_p)
-            codec.write_f32x4(op1, inf_n)
-            codec.write_f32x4(op2, inf_p)
-            codec.write_f32x4(op3, inf_n)
-            codec.write_f32x4(op4, inf_p)
-            codec.write_f32x4(op5, inf_n)
-            codec.write_f32x4(op6, inf_p)
-            codec.write_f32x4(op7, inf_n)
-        }
-        if !(c1 < c_hi) {
-            break
-        }
-        c = c1
-    }
-}
-
-fn top_par_swap_worker(j_lo: i64, j_hi: i64, tid: i32, ctx: usize) {
-    let bprims: usize = mem.load_usize(ctx + layout.TOP_SWAP_CTX_PRIMS)
-    let jobs: usize = mem.load_usize(ctx + layout.TOP_SWAP_CTX_JOBS)
-    if j_lo >= j_hi {
-        return
-    }
-    var ji: i64 = j_lo
-    loop {
-        let jp: usize = jobs + ji as usize * layout.SWAP_JOB_SIZE
-        let a32: i32 = mem.load_i32(jp + layout.SWAP_JOB_FIRST)
-        let b32: i32 = mem.load_i32(jp + layout.SWAP_JOB_SECOND)
-        let len32: i32 = mem.load_i32(jp + layout.SWAP_JOB_COUNT)
-        if len32 > 0 {
-            let len64: i64 = len32 as i64
-            let pa0: usize = bprims + a32 as i64 as usize * layout.BVH_BUILD_PRIM_SIZE
-            let pb0: usize = bprims + b32 as i64 as usize * layout.BVH_BUILD_PRIM_SIZE
-            var k: i64 = 0
-            loop {
-                let pa: usize = pa0 + k as usize * layout.BVH_BUILD_PRIM_SIZE
-                let pb: usize = pb0 + k as usize * layout.BVH_BUILD_PRIM_SIZE
-                let va: rec.F32x8 = codec.read_f32x8(pa)
-                let vb: rec.F32x8 = codec.read_f32x8(pb)
-                codec.write_f32x8(pa, vb)
-                codec.write_f32x8(pb, va)
-                let k1: i64 = k + 1
-                if !(k1 < len64) {
-                    break
-                }
-                k = k1
-            }
-        }
-        let ji1: i64 = ji + 1
-        if !(ji1 < j_hi) {
-            break
-        }
-        ji = ji1
-    }
-}
-
 fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bmax_in: rec.F32x4, c2min_in: rec.F32x4, c2max_in: rec.F32x4, out_dim: usize, out_mid: usize, out_lbmn: usize, out_lbmx: usize, out_lc2mn: usize, out_lc2mx: usize, out_rbmn: usize, out_rbmx: usize, out_rc2mn: usize, out_rc2mx: usize) -> i32 {
     let bk_min: usize = mem.stack(192, 16)
     let bk_max: usize = mem.stack(192, 16)
@@ -1058,9 +974,7 @@ fn bvh_top_split_ser(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bm
     let c2max: f32 = v4_axis(c2max_in, dim)
     let c2ext: f32 = c2max - c2min
     if !(c2ext > 0.0 as f32) {
-        if n_prims <= 255 {
-            return 0
-        }
+        return 0
     } else {
         let inv_ext: f32 = 12.0 as f32 / c2ext
         let dim64: i64 = dim as u32 as i64
@@ -1259,6 +1173,8 @@ fn top_med_split_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
     }
 }
 
+// Bin in parallel, then partition the complete range in Hoare order.
+// Independent chunk swaps can change the last face in a coincident leaf.
 fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bmax_in: rec.F32x4, c2min_in: rec.F32x4, c2max_in: rec.F32x4, out_dim: usize, out_mid: usize, out_lbmn: usize, out_lbmx: usize, out_lc2mn: usize, out_lc2mx: usize, out_rbmn: usize, out_rbmx: usize, out_rc2mn: usize, out_rc2mx: usize) -> i32 {
     let bk_min: usize = mem.stack(192, 16)
     let bk_max: usize = mem.stack(192, 16)
@@ -1266,14 +1182,6 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bm
     let costs: usize = mem.stack(44, 4)
     let k_outs: usize = mem.stack(28672, 64)
     let k_ctx: usize = mem.stack(layout.TOP_BUCKET_CTX_SIZE, 8)
-    let chunk_start: usize = mem.stack(516, 16)
-    let left_cnt: usize = mem.stack(512, 16)
-    let p_outs: usize = mem.stack(16384, 64)
-    let hp_ctx: usize = mem.stack(layout.TOP_HOARE_CTX_SIZE, 8)
-    let misR: usize = mem.stack(1024, 8)
-    let misL: usize = mem.stack(1024, 8)
-    let jobs: usize = mem.stack(6144, 8)
-    let sw_ctx: usize = mem.stack(layout.TOP_SWAP_CTX_SIZE, 8)
     let n_prims: i32 = end - start
     let inf_p: rec.F32x4 = v4_inf_pos()
     let inf_n: rec.F32x4 = v4_inf_neg()
@@ -1282,9 +1190,7 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bm
     let c2max: f32 = v4_axis(c2max_in, dim)
     let c2ext: f32 = c2max - c2min
     if !(c2ext > 0.0 as f32) {
-        if n_prims <= 255 {
-            return 0
-        }
+        return 0
     } else {
         let inv_ext: f32 = 12.0 as f32 / c2ext
         let nsl_raw: i32 = n_prims >> 14
@@ -1408,192 +1314,11 @@ fn bvh_top_split_par(bprims: usize, start: i32, end: i32, bmin_in: rec.F32x4, bm
             best_split = best_s_loop
         }
         let best_s_n: i32 = if sa_total > 0.0 as f32 { best_s_loop } else { 10 }
-        let split_thresh2: f32 = c2min + ((best_s_n + 1) as f32 * (c2ext / 12.0 as f32))
-        let nc_a: i32 = if nsl_raw < 16 { 16 } else { nsl_raw }
-        let nc64: i64 = (if nc_a > 128 { 128 } else { nc_a }) as i64
-        let np64: i64 = n_prims as i64
-        let st64: i64 = start as i64
-        var ci: i64 = 0
-        loop {
-            mem.store_i32(chunk_start + ci as usize * 4, (st64 + ((np64 * ci) / nc64)) as i32)
-            let ci1: i64 = ci + 1
-            if !(ci1 <= nc64) {
-                break
-            }
-            ci = ci1
-        }
-        mem.store_usize(hp_ctx + layout.TOP_HOARE_CTX_BPRIMS, bprims)
-        mem.store_usize(hp_ctx + layout.TOP_HOARE_CTX_CHUNK_START, chunk_start)
-        mem.store_usize(hp_ctx + layout.TOP_HOARE_CTX_LEFT_CNT, left_cnt)
-        mem.store_i32(hp_ctx + layout.TOP_HOARE_CTX_DIM, dim)
-        mem.store_f32(hp_ctx + layout.TOP_HOARE_CTX_SPLIT_THRESH2, split_thresh2)
-        mem.store_usize(hp_ctx + layout.TOP_HOARE_CTX_P_OUTS, p_outs)
-        ffi.lml_parallel_for(0, nc64, 1, mem.function(top_par_hoare_worker), hp_ctx)
-        var pr_i: i64 = 0
-        var tot_l: i32 = 0
-        var pr_lbmn: rec.F32x4 = inf_p
-        var pr_lbmx: rec.F32x4 = inf_n
-        var pr_lc2mn: rec.F32x4 = inf_p
-        var pr_lc2mx: rec.F32x4 = inf_n
-        var pr_rbmn: rec.F32x4 = inf_p
-        var pr_rbmx: rec.F32x4 = inf_n
-        var pr_rc2mn: rec.F32x4 = inf_p
-        var pr_rc2mx: rec.F32x4 = inf_n
-        var tot_l1: i32 = 0
-        var pr_lbmn1: rec.F32x4 = rec.zero_f32x4()
-        var pr_lbmx1: rec.F32x4 = rec.zero_f32x4()
-        var pr_lc2mn1: rec.F32x4 = rec.zero_f32x4()
-        var pr_lc2mx1: rec.F32x4 = rec.zero_f32x4()
-        var pr_rbmn1: rec.F32x4 = rec.zero_f32x4()
-        var pr_rbmx1: rec.F32x4 = rec.zero_f32x4()
-        var pr_rc2mn1: rec.F32x4 = rec.zero_f32x4()
-        var pr_rc2mx1: rec.F32x4 = rec.zero_f32x4()
-        loop {
-            let lc_v: i32 = mem.load_i32(left_cnt + pr_i as usize * 4)
-            tot_l1 = tot_l + lc_v
-            let pr_p: usize = p_outs + pr_i as usize * layout.TOP_PART_OUT_SIZE
-            let pr_v0: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_LBMN)
-            let pr_v1: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_LBMX)
-            let pr_v2: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_LC2MN)
-            let pr_v3: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_LC2MX)
-            let pr_v4: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_RBMN)
-            let pr_v5: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_RBMX)
-            let pr_v6: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_RC2MN)
-            let pr_v7: rec.F32x4 = codec.read_f32x4(pr_p + layout.TOP_PART_OUT_RC2MX)
-            pr_lbmn1 = vmin4(pr_lbmn, pr_v0)
-            pr_lbmx1 = vmax4(pr_lbmx, pr_v1)
-            pr_lc2mn1 = vmin4(pr_lc2mn, pr_v2)
-            pr_lc2mx1 = vmax4(pr_lc2mx, pr_v3)
-            pr_rbmn1 = vmin4(pr_rbmn, pr_v4)
-            pr_rbmx1 = vmax4(pr_rbmx, pr_v5)
-            pr_rc2mn1 = vmin4(pr_rc2mn, pr_v6)
-            pr_rc2mx1 = vmax4(pr_rc2mx, pr_v7)
-            let pr_i1: i64 = pr_i + 1
-            if !(pr_i1 < nc64) {
-                break
-            }
-            pr_i = pr_i1
-            tot_l = tot_l1
-            pr_lbmn = pr_lbmn1
-            pr_lbmx = pr_lbmx1
-            pr_lc2mn = pr_lc2mn1
-            pr_lc2mx = pr_lc2mx1
-            pr_rbmn = pr_rbmn1
-            pr_rbmx = pr_rbmx1
-            pr_rc2mn = pr_rc2mn1
-            pr_rc2mx = pr_rc2mx1
-        }
-        let par_mid: i32 = start + tot_l1
-        let p_bad_l: bool = par_mid == start
-        if !(p_bad_l || (par_mid == end)) {
-            codec.write_f32x4(out_lbmn, pr_lbmn1)
-            codec.write_f32x4(out_lbmx, pr_lbmx1)
-            codec.write_f32x4(out_lc2mn, pr_lc2mn1)
-            codec.write_f32x4(out_lc2mx, pr_lc2mx1)
-            codec.write_f32x4(out_rbmn, pr_rbmn1)
-            codec.write_f32x4(out_rbmx, pr_rbmx1)
-            codec.write_f32x4(out_rc2mn, pr_rc2mn1)
-            codec.write_f32x4(out_rc2mx, pr_rc2mx1)
-            var mc_i: i64 = 0
-            var n_misR: i64 = 0
-            var n_misL: i64 = 0
-            var tot_mis: i32 = 0
-            var n_misR_n: i64 = 0
-            var tot_mis_n: i32 = 0
-            var n_misL_n: i64 = 0
-            loop {
-                let mc_i1: i64 = mc_i + 1
-                let mcs: i32 = mem.load_i32(chunk_start + mc_i as usize * 4)
-                let mce: i32 = mem.load_i32(chunk_start + mc_i1 as usize * 4)
-                let mlc: i32 = mem.load_i32(left_cnt + mc_i as usize * 4)
-                let mm: i32 = mcs + mlc
-                let rEnd: i32 = if mce < par_mid { mce } else { par_mid }
-                if rEnd > mm {
-                    let rLen: i32 = rEnd - mm
-                    let mr_p: usize = misR + n_misR as usize * layout.SWAP_RANGE_SIZE
-                    mem.store_i32(mr_p + layout.SWAP_RANGE_START, mm)
-                    mem.store_i32(mr_p + layout.SWAP_RANGE_LENGTH, rLen)
-                    let n_misR1: i64 = n_misR + 1
-                    let tot_mis1: i32 = tot_mis + rLen
-                    n_misR_n = n_misR1
-                    tot_mis_n = tot_mis1
-                } else {
-                    n_misR_n = n_misR
-                    tot_mis_n = tot_mis
-                }
-                let lStart: i32 = if mcs > par_mid { mcs } else { par_mid }
-                if mm > lStart {
-                    let lLen: i32 = mm - lStart
-                    let ml_p: usize = misL + n_misL as usize * layout.SWAP_RANGE_SIZE
-                    mem.store_i32(ml_p + layout.SWAP_RANGE_START, lStart)
-                    mem.store_i32(ml_p + layout.SWAP_RANGE_LENGTH, lLen)
-                    let n_misL1: i64 = n_misL + 1
-                    n_misL_n = n_misL1
-                } else {
-                    n_misL_n = n_misL
-                }
-                if !(mc_i1 < nc64) {
-                    break
-                }
-                mc_i = mc_i1
-                n_misR = n_misR_n
-                n_misL = n_misL_n
-                tot_mis = tot_mis_n
-            }
-            if tot_mis_n > 0 {
-                let kmj0: i32 = tot_mis_n >> 6
-                let kMaxJob: i32 = if kmj0 < 32768 { 32768 } else { kmj0 }
-                var ir: i64 = 0
-                var il: i64 = 0
-                var rOff: i32 = 0
-                var lOff: i32 = 0
-                var n_jobs: i64 = 0
-                loop {
-                    let ok_r: bool = ir < n_misR_n
-                    if !(ok_r && (il < n_misL_n)) {
-                        break
-                    }
-                    let pr_e: usize = misR + ir as usize * layout.SWAP_RANGE_SIZE
-                    let pl_e: usize = misL + il as usize * layout.SWAP_RANGE_SIZE
-                    let rBase: i32 = mem.load_i32(pr_e + layout.SWAP_RANGE_START)
-                    let rTot: i32 = mem.load_i32(pr_e + layout.SWAP_RANGE_LENGTH)
-                    let lBase: i32 = mem.load_i32(pl_e + layout.SWAP_RANGE_START)
-                    let lTot: i32 = mem.load_i32(pl_e + layout.SWAP_RANGE_LENGTH)
-                    let rRem: i32 = rTot - rOff
-                    let lRem: i32 = lTot - lOff
-                    let m0: i32 = if rRem < lRem { rRem } else { lRem }
-                    let take_value: i32 = if m0 < kMaxJob { m0 } else { kMaxJob }
-                    let ja: i32 = rBase + rOff
-                    let jb: i32 = lBase + lOff
-                    let jp_w: usize = jobs + n_jobs as usize * layout.SWAP_JOB_SIZE
-                    mem.store_i32(jp_w + layout.SWAP_JOB_FIRST, ja)
-                    mem.store_i32(jp_w + layout.SWAP_JOB_SECOND, jb)
-                    mem.store_i32(jp_w + layout.SWAP_JOB_COUNT, take_value)
-                    let n_jobs1: i64 = n_jobs + 1
-                    let rOff1: i32 = rOff + take_value
-                    let rDone: bool = rOff1 == rTot
-                    let ir_n: i64 = if rDone { ir + 1 } else { ir }
-                    let rOff_n: i32 = if rDone { 0 } else { rOff1 }
-                    let lOff1: i32 = lOff + take_value
-                    let lDone: bool = lOff1 == lTot
-                    let il_n: i64 = if lDone { il + 1 } else { il }
-                    let lOff_n: i32 = if lDone { 0 } else { lOff1 }
-                    ir = ir_n
-                    il = il_n
-                    rOff = rOff_n
-                    lOff = lOff_n
-                    n_jobs = n_jobs1
-                }
-                mem.store_usize(sw_ctx + layout.TOP_SWAP_CTX_PRIMS, bprims)
-                mem.store_usize(sw_ctx + layout.TOP_SWAP_CTX_JOBS, jobs)
-                if n_jobs > 1 {
-                    ffi.lml_parallel_for(0, n_jobs, 1, mem.function(top_par_swap_worker), sw_ctx)
-                } else {
-                    top_par_swap_worker(0, n_jobs, 0, sw_ctx)
-                }
-            }
+        let mid: i32 = hoare_partition_bprims_bounds(bprims, start, end, dim, c2min + ((best_s_n + 1) as f32 * (c2ext / 12.0 as f32)), out_lbmn, out_lbmx, out_lc2mn, out_lc2mx, out_rbmn, out_rbmx, out_rc2mn, out_rc2mx)
+        let bad_l: bool = mid == start
+        if !(bad_l || (mid == end)) {
             mem.store_i32(out_dim, dim)
-            mem.store_i32(out_mid, par_mid)
+            mem.store_i32(out_mid, mid)
             return 1
         }
     }
@@ -1906,7 +1631,7 @@ pub fn bvh_build_ex(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usize, n
                     var visit_run_ser: bool = false
                     var nodes_fin: usize = 0
                     var nc: i32 = 0
-                    if pii >= 32768 {
+                    if pii >= 32768 && has_mt {
                         let nsl_r_raw: i32 = pii >> 14
                         let nsl_r_a: i32 = if nsl_r_raw < 16 { 16 } else { nsl_r_raw }
                         let nsl_r: i32 = if nsl_r_a > 64 { 64 } else { nsl_r_a }
@@ -2365,8 +2090,7 @@ fn pack_subtree_tris(bin_root: i32, is_alpha_leaf: bool, bin_nodes: usize, prims
         let spm1: i32 = sp - 1
         let bn_idx: i32 = mem.load_i32(stk + spm1 as i64 as usize * 4)
         let bnp: usize = bin_nodes + bn_idx as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
-        let np16: i16 = mem.load_i16(bnp + layout.LINEAR_BVH_NODE_COUNT)
-        let np: i32 = np16 as u16 as i32
+        let np: i32 = leaf_count(bnp + layout.LINEAR_BVH_NODE_COUNT)
         var sp_n: i32 = 0
         var lane_n: i32 = 0
         if np > 0 {
@@ -2524,8 +2248,7 @@ fn pack_subtree_tris(bin_root: i32, is_alpha_leaf: bool, bin_nodes: usize, prims
 fn pack_leaf_curves(bin_idx: i32, bin_nodes: usize, prims: usize, curves_2: usize, hot_curves: usize, hc_cnt_p: usize, out_first_hc: usize) -> i32 {
     let bnp: usize = bin_nodes + bin_idx as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
     let fp: i32 = mem.load_i32(bnp + layout.LINEAR_BVH_NODE_OFFSET)
-    let np16: i16 = mem.load_i16(bnp + layout.LINEAR_BVH_NODE_COUNT)
-    let np: i32 = np16 as u16 as i32
+    let np: i32 = leaf_count(bnp + layout.LINEAR_BVH_NODE_COUNT)
     let first_hc: i32 = mem.load_i32(hc_cnt_p)
     mem.store_i32(out_first_hc, first_hc)
     mem.store_i32(hc_cnt_p, first_hc + np)
@@ -2559,8 +2282,7 @@ fn pack_subtree_blps(bin_root: i32, bin_nodes: usize, prims: usize, shapes_2: us
         let sp64: i64 = spm1 as i64
         let bn_idx: i32 = mem.load_i32(stk + sp64 as usize * 4)
         let bnp: usize = bin_nodes + bn_idx as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
-        let np16: i16 = mem.load_i16(bnp + layout.LINEAR_BVH_NODE_COUNT)
-        let np: i32 = np16 as u16 as i32
+        let np: i32 = leaf_count(bnp + layout.LINEAR_BVH_NODE_COUNT)
         var sp_n: i32 = 0
         var cur_b_n: i32 = 0
         if np > 0 {
@@ -2830,6 +2552,68 @@ fn mbvh8_quantize_store(mnode: usize, n_c: i32, tree: u32, vminX: rec.F32x8, vma
     mem.store_i32(mnode + layout.MBVH8_NODE_PAD0, tree as i32)
 }
 
+// Ordinary triangle packets reconstruct their bounds directly. For a
+// multi-packet leaf or a non-triangle leaf retain the exact binary slab,
+// first packed element and full count in a compact tail after MBVH8Pack.
+fn record_bytes(nodes: usize, info: usize, count: i32) -> i64 {
+    var bytes: i64 = 0
+    var i: usize = 0
+    while i < count as usize {
+        let tag: i32 = mem.load_i32(info + i * 4)
+        if (tag & 1073741824) == 0 || (tag & 134217727) > 8 {
+            if mem.load_i16(nodes + i * layout.LINEAR_BVH_NODE_SIZE + layout.LINEAR_BVH_NODE_COUNT) != 0 {
+                bytes = bytes + layout.LINEAR_BVH_NODE_SIZE as i64
+            }
+        }
+        i = i + 1
+    }
+    return bytes
+}
+
+fn gather_records(pack: usize, nodes: usize, wide: usize, count: i32) {
+    var next: usize = 0
+    var i: usize = 0
+    while i < count as usize {
+        let node: usize = wide + i * layout.MBVH8_NODE_SIZE
+        let valid: u8 = mem.load_u8(node + layout.MBVH8_NODE_VALID_MASK_F)
+        var j: usize = 0
+        while j < 8 && (valid as i32 >> j as i32) != 0 {
+            let tag: i32 = mem.load_i16(node + layout.MBVH8_NODE_CHILD_META + j * 2) as u16 as i32
+            if tag == 16383 || tag >= 32767 {
+                let slot: usize = node + layout.MBVH8_NODE_CHILD_IDX + j * 4
+                let source: usize = nodes + mem.load_i32(slot) as usize * layout.LINEAR_BVH_NODE_SIZE
+                mem.copy(pack + layout.MBVH8_PACK_SIZE + next * layout.LINEAR_BVH_NODE_SIZE, source, layout.LINEAR_BVH_NODE_SIZE)
+                mem.store_i32(slot, next as i32)
+                next = next + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+type LeafRange {
+    first: i32,
+    count: i32,
+}
+
+// 16383 and 32767 are multi-packet markers. In the other leaf classes,
+// the class tag without an inline count denotes an exact binary record.
+fn leaf_range(pack: usize, index: i32, tag: i32, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, state: usize) -> LeafRange {
+    if tag < 32768 {
+        if tag != 16383 && tag != 32767 {
+            return LeafRange { first: index, count: tag - (if tag >= 16384 { 16383 } else { 1 }) }
+        }
+    } else {
+        if (tag & 8191) != 0 { return LeafRange { first: index, count: tag & 8191 } }
+    }
+    let node: usize = pack + layout.MBVH8_PACK_SIZE + index as usize * layout.LINEAR_BVH_NODE_SIZE
+    let first: i32 = mem.load_i32(node + layout.LINEAR_BVH_NODE_OFFSET)
+    let initial: bool = state == 0 || mem.load_i32(state + layout.MBVH8_HIT_STATE_HIT) == 0
+    let accept: bool = intersection.leaf_hit(codec.read_bounds3f(node), ro, rd, limit, initial)
+    return LeafRange { first: first, count: if accept { leaf_count(node + layout.LINEAR_BVH_NODE_COUNT) } else { 0 } }
+}
+
 fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: usize, meshes: usize, curves_2: usize, shapes_2: usize, has_tex: i32, mbvh_nodes: usize, mbvh_cnt_p: usize, tri8_verts: usize, tri8_base: usize, tri8_prims: usize, tri8_cnt_p: usize, tri8_tri_cnt_p: usize, alpha_verts: usize, alpha_base: usize, alpha_lanes: usize, alpha_cnt_p: usize, alpha_tri_cnt_p: usize, hot_curves: usize, hc_cnt_p: usize, hot_blps: usize, blp_cnt_p: usize) -> i32 {
     let c_bin: usize = mem.stack(32, 4)
     let first_blk_a: usize = mem.stack(4, 4)
@@ -2862,8 +2646,7 @@ fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: us
         let vmaxY1: rec.F32x8 = vec.replace_f32x8(vmaxY, fbmax.y, fi as i32)
         let vminZ1: rec.F32x8 = vec.replace_f32x8(vminZ, fbmin.z, fi as i32)
         let vmaxZ1: rec.F32x8 = vec.replace_f32x8(vmaxZ, fbmax.z, fi as i32)
-        let fnp16: i16 = mem.load_i16(fnode + layout.LINEAR_BVH_NODE_COUNT)
-        let fnp: i32 = fnp16 as u16 as i32
+        let fnp: i32 = leaf_count(fnode + layout.LINEAR_BVH_NODE_COUNT)
         let fsi: i32 = mem.load_i32(sub_info + fcb64 as usize * 4)
         let fat: i32 = fsi & 1073741824
         let fac: i32 = fsi & - 2147483648
@@ -2893,22 +2676,22 @@ fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: us
             }
         } else {
             if f_blp_coll && has_blp_buf {
-                let n_blp_p: i32 = pack_subtree_blps(fcb, bin_nodes, prims, shapes_2, has_tex, hot_blps, blp_cnt_p, first_blp_a)
+                pack_subtree_blps(fcb, bin_nodes, prims, shapes_2, has_tex, hot_blps, blp_cnt_p, first_blp_a)
                 let fblp: i32 = mem.load_i32(first_blp_a)
-                let blpmeta: i32 = 40960 + n_blp_p
+                let blpmeta: i32 = 40960
                 c_idx = fblp
                 c_meta = blpmeta
             } else {
                 if f_is_leaf {
                     if f_all_cv && has_hc_buf {
-                        let n_hc_p: i32 = pack_leaf_curves(fcb, bin_nodes, prims, curves_2, hot_curves, hc_cnt_p, first_hc_a)
+                        pack_leaf_curves(fcb, bin_nodes, prims, curves_2, hot_curves, hc_cnt_p, first_hc_a)
                         let fhc: i32 = mem.load_i32(first_hc_a)
-                        let hcmeta: i32 = 49152 + n_hc_p
+                        let hcmeta: i32 = 49152
                         c_idx = fhc
                         c_meta = hcmeta
                     } else {
                         let fg_off: i32 = mem.load_i32(fnode + layout.LINEAR_BVH_NODE_OFFSET)
-                        let gmeta: i32 = 32768 + fnp
+                        let gmeta: i32 = 32768
                         c_idx = fg_off
                         c_meta = gmeta
                     }
@@ -2918,6 +2701,13 @@ fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: us
                     c_meta = 1
                 }
             }
+        }
+        if f_is_leaf && (!f_all_tri || fnp > 8) {
+            // A frontier leaf belongs to a single worker. Reuse its offset
+            // for the packed location until the records are gathered.
+            mem.store_i32(fnode + layout.LINEAR_BVH_NODE_OFFSET, c_idx)
+            c_idx = fcb
+            if f_all_tri { c_meta = if f_has_alpha { 32767 } else { 16383 } }
         }
         mem.store_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + fi64 as usize * 4, c_idx)
         mem.store_i16(mnode + layout.MBVH8_NODE_CHILD_META + fi64 as usize * 2, c_meta as i16)
@@ -2946,8 +2736,7 @@ fn mbvh8_count_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, mbvh_cnt_p: 
         let fcb: i32 = mem.load_i32(c_bin + fi as i64 as usize * 4)
         let fcb64: i64 = fcb as i64
         let fnp_p: usize = (bin_nodes + fcb64 as usize * layout.LINEAR_BVH_NODE_SIZE) + layout.LINEAR_BVH_NODE_COUNT
-        let fnp16: i16 = mem.load_i16(fnp_p)
-        let fnp: i32 = fnp16 as u16 as i32
+        let fnp: i32 = leaf_count(fnp_p)
         let fsi: i32 = mem.load_i32(sub_info + fcb64 as usize * 4)
         let fat: i32 = fsi & 1073741824
         let fac: i32 = fsi & - 2147483648
@@ -2993,37 +2782,18 @@ fn mbvh8_count_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, mbvh_cnt_p: 
 }
 
 // Combine two children's sub_info values at binary interior node i (children i+1 and sec).
-// Evaluates pure-BLP subtree collapse (<= 4 patches & (sa_p == 0 || sa_c >= 0.85 * sa_p)) matching c/src/geo/bvh.c.
-fn combine_sub_info(i: i32, sec: i32, bin_nodes: usize, lv: i32, rv: i32) -> i32 {
+fn combine_sub_info(lv: i32, rv: i32) -> i32 {
     let flags_all: i32 = (lv & rv) & - 805306368
     let flag_alpha: i32 = (lv | rv) & 536870912
-    let lc: i32 = lv & 134217727
-    let sc0: i32 = lc + (rv & 134217727)
+    let sc0: i32 = (lv & 134217727) + (rv & 134217727)
     let sc: i32 = if sc0 > 134217727 { 134217727 } else { sc0 }
-    let is_ab: bool = (flags_all & 268435456) != 0
-    var blp_coll: i32 = 0
-    if !(is_ab && (sc <= 4)) {
-        blp_coll = 0
-        return ((flags_all | flag_alpha) | blp_coll) | sc
-    }
-    let lnp: usize = bin_nodes + (i + 1) as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
-    let pbox: rec.Bounds3f = codec.read_bounds3f(bin_nodes + i as i64 as usize * layout.LINEAR_BVH_NODE_SIZE)
-    let lbox: rec.Bounds3f = codec.read_bounds3f(lnp)
-    let rbox: rec.Bounds3f = codec.read_bounds3f(bin_nodes + sec as i64 as usize * layout.LINEAR_BVH_NODE_SIZE)
-    let sa_p: f32 = box_sa(pbox)
-    let sa_l: f32 = box_sa(lbox)
-    let sa_r: f32 = box_sa(rbox)
-    let sa_c: f32 = sa_l + sa_r
-    let sa_p_z: bool = sa_p == 0.0 as f32
-    let cbit: i32 = if sa_p_z || (sa_c >= (0.85 as f32 * sa_p)) { 134217728 } else { 0 }
-    blp_coll = cbit
-    return ((flags_all | flag_alpha) | blp_coll) | sc
+    return flags_all | flag_alpha | sc
 }
 
 // Bottom-up sub_info pass over contiguous DFS subtree range [start, end)
 // Encodes: bit 31 = all_curve (AND), bit 30 = all_tri (AND, includes alpha.),
 // bit 29 = has_alpha (OR, when has_tex .= 0), bit 28 = all_blp (AND),
-// bit 27 = blp_collapse (pure-BLP leaf or <=4-patch subtree with sa_c >= 0.85*sa_p),
+// bit 27 = blp_collapse (a single pure-BLP leaf),
 // bits 0..26 = prim_count (clamped to 134217727)
 fn sub_info_range(start: i32, end: i32, bin_nodes: usize, sub_info: usize, prims: usize, meshes: usize, shapes_2: usize, has_tex: i32) {
     let ht_b: bool = has_tex != 0
@@ -3033,8 +2803,7 @@ fn sub_info_range(start: i32, end: i32, bin_nodes: usize, sub_info: usize, prims
     while !(i < start) {
         let i64_value: i64 = i as i64
         let bnp: usize = bin_nodes + i64_value as usize * layout.LINEAR_BVH_NODE_SIZE
-        let np16: i16 = mem.load_i16(bnp + layout.LINEAR_BVH_NODE_COUNT)
-        let np: i32 = np16 as u16 as i32
+        let np: i32 = leaf_count(bnp + layout.LINEAR_BVH_NODE_COUNT)
         var val: i32 = 0
         if np > 0 {
             let fp: i32 = mem.load_i32(bnp + layout.LINEAR_BVH_NODE_OFFSET)
@@ -3090,12 +2859,12 @@ fn sub_info_range(start: i32, end: i32, bin_nodes: usize, sub_info: usize, prims
             let ab_fin: i32 = if np <= 8191 { ab } else { 0 }
             let blp_coll_l: i32 = if ab_fin != 0 { 134217728 } else { 0 }
             let linfo: i32 = ((((at | ac) | ab_fin) | blp_coll_l) | ha) | np
-            val = linfo
+            val = if np > 134217727 { 134217727 } else { linfo }
         } else {
             let sec: i32 = mem.load_i32(bnp + layout.LINEAR_BVH_NODE_OFFSET)
             let lv: i32 = mem.load_i32(sub_info + (i + 1) as i64 as usize * 4)
             let rv: i32 = mem.load_i32(sub_info + sec as i64 as usize * 4)
-            let iinfo: i32 = combine_sub_info(i, sec, bin_nodes, lv, rv)
+            let iinfo: i32 = combine_sub_info(lv, rv)
             val = iinfo
         }
         mem.store_i32(sub_info + i64_value as usize * 4, val)
@@ -3156,8 +2925,7 @@ fn mbvh8_count_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
         let fcb: i32 = mem.load_i32(fp)
         let fcb64: i64 = fcb as i64
         let fnp_p: usize = (bin_nodes + fcb64 as usize * layout.LINEAR_BVH_NODE_SIZE) + layout.LINEAR_BVH_NODE_COUNT
-        let fnp16: i16 = mem.load_i16(fnp_p)
-        let fnp: i32 = fnp16 as u16 as i32
+        let fnp: i32 = leaf_count(fnp_p)
         let fsi: i32 = mem.load_i32(sub_info + fcb64 as usize * 4)
         let fat: i32 = fsi & 1073741824
         let fac: i32 = fsi & - 2147483648
@@ -3314,8 +3082,7 @@ fn mbvh8_collapse_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
         mem.store_i32(cur_b, bb)
         let fcb64: i64 = fcb as i64
         let fnode: usize = bin_nodes + fcb64 as usize * layout.LINEAR_BVH_NODE_SIZE
-        let fnp16: i16 = mem.load_i16(fnode + layout.LINEAR_BVH_NODE_COUNT)
-        let fnp: i32 = fnp16 as u16 as i32
+        let fnp: i32 = leaf_count(fnode + layout.LINEAR_BVH_NODE_COUNT)
         let fsi: i32 = mem.load_i32(sub_info + fcb64 as usize * 4)
         let fat: i32 = fsi & 1073741824
         let fac: i32 = fsi & - 2147483648
@@ -3345,22 +3112,22 @@ fn mbvh8_collapse_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
             }
         } else {
             if f_blp_coll && has_blp_buf {
-                let nblp: i32 = pack_subtree_blps(fcb, bin_nodes, prims, shapes_2, has_tex, fin_blp, cur_b, first_blp)
+                pack_subtree_blps(fcb, bin_nodes, prims, shapes_2, has_tex, fin_blp, cur_b, first_blp)
                 let fblp_i: i32 = mem.load_i32(first_blp)
-                let blpmeta: i32 = 40960 + nblp
+                let blpmeta: i32 = 40960
                 ri = fblp_i
                 rm = blpmeta
             } else {
                 if f_is_leaf {
                     if f_all_cv && has_hc_buf {
-                        let nhc: i32 = pack_leaf_curves(fcb, bin_nodes, prims, curves_2, fin_hc, cur_h, first_h)
+                        pack_leaf_curves(fcb, bin_nodes, prims, curves_2, fin_hc, cur_h, first_h)
                         let fh_i: i32 = mem.load_i32(first_h)
-                        let hcmeta: i32 = 49152 + nhc
+                        let hcmeta: i32 = 49152
                         ri = fh_i
                         rm = hcmeta
                     } else {
                         let fg_off: i32 = mem.load_i32(fnode + layout.LINEAR_BVH_NODE_OFFSET)
-                        let gmeta: i32 = 32768 + fnp
+                        let gmeta: i32 = 32768
                         ri = fg_off
                         rm = gmeta
                     }
@@ -3370,6 +3137,13 @@ fn mbvh8_collapse_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
                     rm = 1
                 }
             }
+        }
+        if f_is_leaf && (!f_all_tri || fnp > 8) {
+            // A frontier leaf belongs to a single worker. Reuse its offset
+            // for the packed location until the records are gathered.
+            mem.store_i32(fnode + layout.LINEAR_BVH_NODE_OFFSET, ri)
+            ri = fcb
+            if f_all_tri { rm = if f_has_alpha { 32767 } else { 16383 } }
         }
         mem.store_i32(res_idx + f as usize * 4, ri)
         mem.store_i32(res_meta + f as usize * 4, rm)
@@ -3488,7 +3262,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
             let tsec: i32 = mem.load_i32(tsec_p)
             let tlv: i32 = mem.load_i32(sub_info + (tidx + 1) as i64 as usize * 4)
             let trv: i32 = mem.load_i32(sub_info + tsec as i64 as usize * 4)
-            let tinfo: i32 = combine_sub_info(tidx, tsec, bin_nodes, tlv, trv)
+            let tinfo: i32 = combine_sub_info(tlv, trv)
             mem.store_i32(sub_info + tidx64 as usize * 4, tinfo)
             let tii_prev: i32 = tii - 1
             tii = tii_prev
@@ -3772,7 +3546,8 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
         n_ft_fin = 0
         n_top_m_fin = 0
     }
-    let pack: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.MBVH8_PACK_SIZE as i64)
+    let extra: i64 = record_bytes(bin_nodes, sub_info, nc)
+    let pack: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.MBVH8_PACK_SIZE as i64 + extra)
     if pack != 0 {
         let fin_mbvh: usize = alloc_aligned64(n_mbvh as i64 * layout.MBVH8_NODE_SIZE as i64, raw_m_fin)
         if fin_mbvh != 0 {
@@ -4096,6 +3871,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
                         let cap_012: i32 = (cap_b0 | cap_b1) | cap_b2
                         let cap_b3: i32 = if (n_tri8t + n_alphat) as u32 as i64 == n_mesh_tris { 8 } else { 0 }
                         mem.store_i32(pack + layout.MBVH8_PACK_CAP_FLAGS, cap_012 | cap_b3)
+                        if extra != 0 { gather_records(pack, bin_nodes, fin_mbvh, n_mbvh) }
                         ffi.lml_free(bin_nodes)
                         let neg_nm: i32 = 0 - n_mbvh
                         mem.store_usize(f0, pack)
@@ -4179,7 +3955,12 @@ fn vmax8(a: rec.F32x8, b: rec.F32x8) -> rec.F32x8 {
     return r
 }
 
-fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax: f32) -> rec.SlabRes {
+// Divide only when a nonzero subnormal has no finite reciprocal.
+fn slab_quotient(v: rec.F32x8, d: f32) -> rec.F32x8 {
+    return rec.F32x8 { lane0: v.lane0 / d, lane1: v.lane1 / d, lane2: v.lane2 / d, lane3: v.lane3 / d, lane4: v.lane4 / d, lane5: v.lane5 / d, lane6: v.lane6 / d, lane7: v.lane7 / d }
+}
+
+fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, rd: rec.Vec3f, tmax: f32) -> rec.SlabRes {
     let nan_ro: rec.Flagx4 = vec.uno_f32x4_to_flagx4(ro4, ro4)
     let nan_id: rec.Flagx4 = vec.uno_f32x4_to_flagx4(inv_d4, inv_d4)
     let nan_tm: bool = tmax != tmax || tmax != tmax
@@ -4220,12 +4001,19 @@ fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax:
         let bx_mn: rec.F32x8 = vec.fsub_f32x8(bx_mn0, vebx)
         let bx_mx: rec.F32x8 = vec.fadd_f32x8(bx_mx0, vebx)
         let vrox: rec.F32x8 = splat8(rox)
-        let xg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vrox, bx_mn)
-        let xin: rec.Flagx8 = vec.and_flagx8(xg0, vec.ole_f32x8_to_flagx8(vrox, bx_mx))
-        let tx0_z: rec.F32x8 = vec.select_f32x8(xin, ninf, pinf)
-        let tx1_z: rec.F32x8 = vec.select_f32x8(xin, pinf, ninf)
-        tx0 = tx0_z
-        tx1 = tx1_z
+        if rd.x == 0.0 as f32 {
+            let xg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vrox, bx_mn)
+            let xin: rec.Flagx8 = vec.and_flagx8(xg0, vec.ole_f32x8_to_flagx8(vrox, bx_mx))
+            let tx0_z: rec.F32x8 = vec.select_f32x8(xin, ninf, pinf)
+            let tx1_z: rec.F32x8 = vec.select_f32x8(xin, pinf, ninf)
+            tx0 = tx0_z
+            tx1 = tx1_z
+        } else {
+            let a: rec.F32x8 = slab_quotient(vec.fsub_f32x8(bx_mn, vrox), rd.x)
+            let b: rec.F32x8 = slab_quotient(vec.fsub_f32x8(bx_mx, vrox), rd.x)
+            tx0 = vmin8(a, b)
+            tx1 = vmax8(a, b)
+        }
     } else {
         let fx_idx: i64 = nx_idx ^ 1
         let qxn_b: rec.Bytex8 = codec.read_bytex8(node + layout.MBVH8_NODE_QX + nx_idx as usize * 8)
@@ -4270,12 +4058,19 @@ fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax:
         let by_mn: rec.F32x8 = vec.fsub_f32x8(by_mn0, veby)
         let by_mx: rec.F32x8 = vec.fadd_f32x8(by_mx0, veby)
         let vroy: rec.F32x8 = splat8(roy)
-        let yg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vroy, by_mn)
-        let yin: rec.Flagx8 = vec.and_flagx8(yg0, vec.ole_f32x8_to_flagx8(vroy, by_mx))
-        let ty0_z: rec.F32x8 = vec.select_f32x8(yin, ninf, pinf)
-        let ty1_z: rec.F32x8 = vec.select_f32x8(yin, pinf, ninf)
-        ty0 = ty0_z
-        ty1 = ty1_z
+        if rd.y == 0.0 as f32 {
+            let yg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vroy, by_mn)
+            let yin: rec.Flagx8 = vec.and_flagx8(yg0, vec.ole_f32x8_to_flagx8(vroy, by_mx))
+            let ty0_z: rec.F32x8 = vec.select_f32x8(yin, ninf, pinf)
+            let ty1_z: rec.F32x8 = vec.select_f32x8(yin, pinf, ninf)
+            ty0 = ty0_z
+            ty1 = ty1_z
+        } else {
+            let a: rec.F32x8 = slab_quotient(vec.fsub_f32x8(by_mn, vroy), rd.y)
+            let b: rec.F32x8 = slab_quotient(vec.fsub_f32x8(by_mx, vroy), rd.y)
+            ty0 = vmin8(a, b)
+            ty1 = vmax8(a, b)
+        }
     } else {
         let fy_idx: i64 = ny_idx ^ 1
         let qyn_b: rec.Bytex8 = codec.read_bytex8(node + layout.MBVH8_NODE_QY + ny_idx as usize * 8)
@@ -4321,12 +4116,19 @@ fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax:
         let bz_mn: rec.F32x8 = vec.fsub_f32x8(bz_mn0, vebz)
         let bz_mx: rec.F32x8 = vec.fadd_f32x8(bz_mx0, vebz)
         let vroz: rec.F32x8 = splat8(roz)
-        let zg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vroz, bz_mn)
-        let zin: rec.Flagx8 = vec.and_flagx8(zg0, vec.ole_f32x8_to_flagx8(vroz, bz_mx))
-        let tz0_z: rec.F32x8 = vec.select_f32x8(zin, ninf, pinf)
-        let tz1_z: rec.F32x8 = vec.select_f32x8(zin, pinf, ninf)
-        tz0 = tz0_z
-        tz1 = tz1_z
+        if rd.z == 0.0 as f32 {
+            let zg0: rec.Flagx8 = vec.oge_f32x8_to_flagx8(vroz, bz_mn)
+            let zin: rec.Flagx8 = vec.and_flagx8(zg0, vec.ole_f32x8_to_flagx8(vroz, bz_mx))
+            let tz0_z: rec.F32x8 = vec.select_f32x8(zin, ninf, pinf)
+            let tz1_z: rec.F32x8 = vec.select_f32x8(zin, pinf, ninf)
+            tz0 = tz0_z
+            tz1 = tz1_z
+        } else {
+            let a: rec.F32x8 = slab_quotient(vec.fsub_f32x8(bz_mn, vroz), rd.z)
+            let b: rec.F32x8 = slab_quotient(vec.fsub_f32x8(bz_mx, vroz), rd.z)
+            tz0 = vmin8(a, b)
+            tz1 = vmax8(a, b)
+        }
     } else {
         let fz_idx: i64 = nz_idx ^ 1
         let qzn_b: rec.Bytex8 = codec.read_bytex8(node + layout.MBVH8_NODE_QZ + nz_idx as usize * 8)
@@ -4354,9 +4156,9 @@ fn mbvh8_slab_test_aa_cold(node: usize, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax:
     return r1
 }
 
-fn mbvh8_slab_test(node: usize, is_aa: bool, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax: f32) -> rec.SlabRes {
+fn mbvh8_slab_test(node: usize, is_aa: bool, ro4: rec.F32x4, inv_d4: rec.F32x4, rd: rec.Vec3f, tmax: f32) -> rec.SlabRes {
     if is_aa {
-        let aa_r: rec.SlabRes = mbvh8_slab_test_aa_cold(node, ro4, inv_d4, tmax)
+        let aa_r: rec.SlabRes = mbvh8_slab_test_aa_cold(node, ro4, inv_d4, rd, tmax)
         return aa_r
     }
     let orig4: rec.F32x4 = codec.read_f32x4(node)
@@ -4425,8 +4227,8 @@ fn mbvh8_slab_test(node: usize, is_aa: bool, ro4: rec.F32x4, inv_d4: rec.F32x4, 
     return r1
 }
 
-fn mbvh8_slab_test_p(node: usize, is_aa: bool, ro4: rec.F32x4, inv_d4: rec.F32x4, tmax: f32) -> u8 {
-    let sr: rec.SlabRes = mbvh8_slab_test(node, is_aa, ro4, inv_d4, tmax)
+fn mbvh8_slab_test_p(node: usize, is_aa: bool, ro4: rec.F32x4, inv_d4: rec.F32x4, rd: rec.Vec3f, tmax: f32) -> u8 {
+    let sr: rec.SlabRes = mbvh8_slab_test(node, is_aa, ro4, inv_d4, rd, tmax)
     return sr.mask
 }
 
@@ -5110,7 +4912,7 @@ fn eval_blp_alpha(hbp: usize, shapes_2: usize, textures: usize, ro: rec.Vec3f, r
     return !(u_h > a)
 }
 
-fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize) {
+fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t: usize = mem.stack(4, 4)
     let tmp_b0: usize = mem.stack(4, 4)
@@ -5126,10 +4928,13 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit
     let tmp_hbp: usize = mem.stack(layout.HOT_BLP_SIZE, 4)
     let ro: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_RO)
     let rd: rec.Vec3f = codec.read_vec3f(hit_state + layout.MBVH8_HIT_STATE_RD)
+    let leaf: LeafRange = leaf_range(pack, index, cur_meta, ro, rd, mem.load_f32(hit_state + layout.MBVH8_HIT_STATE_TMAX), hit_state)
+    if leaf.count == 0 { return }
+    let cur_idx: i32 = leaf.first
     if cur_meta >= 49152 {
         let hot_curves: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_CURVES)
         let curves_h: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-        let hc_end: i32 = cur_idx + (cur_meta - 49152)
+        let hc_end: i32 = cur_idx + leaf.count
         let hc_last: i32 = hc_end - 1
         let hs_tmp_h: usize = hit_state + layout.MBVH8_HIT_STATE_TMAX
         var hi: i32 = cur_idx
@@ -5169,7 +4974,7 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit
         let textures_b: usize = mem.load_usize(pack + layout.MBVH8_PACK_TEXTURES)
         let shapes_b: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
         let has_tex_b: bool = textures_b != 0
-        let blp_end: i32 = cur_idx + (cur_meta - 40960)
+        let blp_end: i32 = cur_idx + leaf.count
         let blp_last: i32 = blp_end - 1
         let hs_tmp_b: usize = hit_state + layout.MBVH8_HIT_STATE_TMAX
         let hs_wk_b: usize = hit_state + layout.MBVH8_HIT_STATE_WIN_KIND
@@ -5250,7 +5055,7 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit
     let meshes: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
     let shapes_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
     let curves_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-    let gend: i32 = cur_idx + (cur_meta - 32768)
+    let gend: i32 = cur_idx + leaf.count
     let hs_tmp_g: usize = hit_state + layout.MBVH8_HIT_STATE_TMAX
     let hs_wk_g: usize = hit_state + layout.MBVH8_HIT_STATE_WIN_KIND
     let hs_hit_g: usize = hit_state + layout.MBVH8_HIT_STATE_HIT
@@ -5402,7 +5207,7 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit
 }
 
 // Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, tmax: f32, cv_prep: usize) -> i32 {
+fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tmax: f32, cv_prep: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t2: usize = mem.stack(8, 4)
     let tmp_u2: usize = mem.stack(8, 4)
@@ -5410,10 +5215,13 @@ fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, t
     let tmp_hbp: usize = mem.stack(layout.HOT_BLP_SIZE, 4)
     let ro: rec.Vec3f = codec.read_vec3f(cv_prep + layout.CURVE_RAY_PREP_ORIGIN)
     let rd: rec.Vec3f = codec.read_vec3f(cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION)
+    let leaf: LeafRange = leaf_range(pack, index, cur_meta, ro, rd, tmax, 0)
+    if leaf.count == 0 { return 0 }
+    let cur_idx: i32 = leaf.first
     if cur_meta >= 49152 {
         let hot_curves: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_CURVES)
         let curves_h: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-        let hc_end: i32 = cur_idx + (cur_meta - 49152)
+        let hc_end: i32 = cur_idx + leaf.count
         let hc_last: i32 = hc_end - 1
         var hi: i32 = cur_idx
         var exit_hc_loop: i32 = 0
@@ -5441,7 +5249,7 @@ fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, t
         let textures_b: usize = mem.load_usize(pack + layout.MBVH8_PACK_TEXTURES)
         let shapes_b: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
         let has_tex_b: bool = textures_b != 0
-        let blp_end: i32 = cur_idx + (cur_meta - 40960)
+        let blp_end: i32 = cur_idx + leaf.count
         let blp_last: i32 = blp_end - 1
         var bi: i32 = cur_idx
         var exit_blp_loop: i32 = 0
@@ -5497,7 +5305,7 @@ fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, t
     let meshes: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
     let shapes_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
     let curves_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-    let gend: i32 = cur_idx + (cur_meta - 32768)
+    let gend: i32 = cur_idx + leaf.count
     var gi: i32 = cur_idx
     var exit_gen_loop: i32 = 0
     loop {
@@ -5763,7 +5571,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
         var pop_ray_init: bool = false
         if cur_meta == 1 {
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
-            let sr: rec.SlabRes = mbvh8_slab_test(mnode, is_aa, ro4, inv_d4, cur_tm)
+            let sr: rec.SlabRes = mbvh8_slab_test(mnode, is_aa, ro4, inv_d4, rd, cur_tm)
             let mask: u8 = sr.mask
             let slab_t0: rec.F32x8 = sr.t_near
             if mask != 0 {
@@ -5811,7 +5619,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
                 let ky_u: i64 = ky_t8 as u32 as i64
                 let kz_u: i64 = kz_t8 as u32 as i64
                 let is_alpha: bool = cur_meta >= 16384
-                let n_tris: i32 = cur_meta - (if is_alpha { 16383 } else { 1 })
+                let leaf: LeafRange = leaf_range(pack, cur_idx, cur_meta, ro, rd, cur_tm, hit_state)
                 let verts_arr: usize = if is_alpha { alpha_verts } else { tri8_verts }
                 let t8_ray_init_f: bool = hs_ray_init || is_alpha
                 var bi: i32 = 0
@@ -5821,12 +5629,12 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
                     mem.store_f32(hs_rl_p, 0.0 as f32)
                     codec.write_vec3f(hs_ro_p, ro)
                     codec.write_vec3f(hs_rd_p, rd)
-                    bi = cur_idx
-                    rem = n_tris
+                    bi = leaf.first
+                    rem = leaf.count
                     t8_tm = cur_tm
                 } else {
-                    bi = cur_idx
-                    rem = n_tris
+                    bi = leaf.first
+                    rem = leaf.count
                     t8_tm = cur_tm
                 }
                 loop {
@@ -5994,7 +5802,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
         var pop_cv_init: bool = false
         if cur_meta == 1 {
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
-            let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, tmax)
+            let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, rd, tmax)
             if mask != 0 {
                 var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
                 if order > 255 {
@@ -6037,7 +5845,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                 let ky_u: i64 = ky_t8 as u32 as i64
                 let kz_u: i64 = kz_t8 as u32 as i64
                 let is_alpha: bool = cur_meta >= 16384
-                let n_tris: i32 = cur_meta - (if is_alpha { 16383 } else { 1 })
+                let leaf: LeafRange = leaf_range(pack, cur_idx, cur_meta, ro, rd, tmax, 0)
                 let verts_arr: usize = if is_alpha { alpha_verts } else { tri8_verts }
                 let t8_cv_init_f: bool = cv_init || is_alpha
                 var bi: i32 = 0
@@ -6046,11 +5854,11 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                     mem.store_f32(cv_rl_p, 0.0 as f32)
                     codec.write_vec3f(cv_ro_p, ro)
                     codec.write_vec3f(cv_rd_p, rd)
-                    bi = cur_idx
-                    rem = n_tris
+                    bi = leaf.first
+                    rem = leaf.count
                 } else {
-                    bi = cur_idx
-                    rem = n_tris
+                    bi = leaf.first
+                    rem = leaf.count
                 }
                 var exit_t8_loop: i32 = 0
                 loop {
@@ -6124,7 +5932,7 @@ fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     let ro4_1: rec.F32x4 = vec.with_f32x4_1(ro4_0, ro.y)
     let ro4_2: rec.F32x4 = vec.with_f32x4_2(ro4_1, ro.z)
     let ro4: rec.F32x4 = vec.with_f32x4_3(ro4_2, 0.0 as f32)
-    let sr: rec.SlabRes = mbvh8_slab_test(mbvh_nodes, is_aa, ro4, inv_d4, tmax_in)
+    let sr: rec.SlabRes = mbvh8_slab_test(mbvh_nodes, is_aa, ro4, inv_d4, rd, tmax_in)
     let mask: u8 = sr.mask
     let slab_t0: rec.F32x8 = sr.t_near
     if mask == 0 {
@@ -6196,7 +6004,7 @@ fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd:
     let ro4_1: rec.F32x4 = vec.with_f32x4_1(ro4_0, ro.y)
     let ro4_2: rec.F32x4 = vec.with_f32x4_2(ro4_1, ro.z)
     let ro4: rec.F32x4 = vec.with_f32x4_3(ro4_2, 0.0 as f32)
-    let mask: u8 = mbvh8_slab_test_p(mbvh_nodes, is_aa, ro4, inv_d4, tmax)
+    let mask: u8 = mbvh8_slab_test_p(mbvh_nodes, is_aa, ro4, inv_d4, rd, tmax)
     if mask == 0 {
         return 0
     }
@@ -6251,7 +6059,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
     let ro4_1: rec.F32x4 = vec.with_f32x4_1(ro4_0, ro.y)
     let ro4_2: rec.F32x4 = vec.with_f32x4_2(ro4_1, ro.z)
     let ro4: rec.F32x4 = vec.with_f32x4_3(ro4_2, 0.0 as f32)
-    let sr: rec.SlabRes = mbvh8_slab_test(mbvh_nodes, is_aa, ro4, inv_d4, tmax_in)
+    let sr: rec.SlabRes = mbvh8_slab_test(mbvh_nodes, is_aa, ro4, inv_d4, rd, tmax_in)
     let mask: u8 = sr.mask
     let slab_t0: rec.F32x8 = sr.t_near
     if mask == 0 {
@@ -6324,7 +6132,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
             next_ri = true
         } else {
             let is_alpha: bool = cm >= 16384
-            let n_tris: i32 = cm - (if is_alpha { 16383 } else { 1 })
+            let leaf: LeafRange = leaf_range(pack, ci, cm, ro, rd, cur_tm, hit_state)
             let verts_arr: usize = if is_alpha { alpha_verts } else { tri8_verts }
             let t8_ri_f: bool = hs_ray_init || is_alpha
             var bi: i32 = 0
@@ -6334,12 +6142,12 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
                 mem.store_f32(hs_rl_p, 0.0 as f32)
                 codec.write_vec3f(hs_ro_p, ro)
                 codec.write_vec3f(hs_rd_p, rd)
-                bi = ci
-                rem = n_tris
+                bi = leaf.first
+                rem = leaf.count
                 t8_tm = cur_tm
             } else {
-                bi = ci
-                rem = n_tris
+                bi = leaf.first
+                rem = leaf.count
                 t8_tm = cur_tm
             }
             loop {
@@ -6412,7 +6220,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     let ro4_1: rec.F32x4 = vec.with_f32x4_1(ro4_0, ro.y)
     let ro4_2: rec.F32x4 = vec.with_f32x4_2(ro4_1, ro.z)
     let ro4: rec.F32x4 = vec.with_f32x4_3(ro4_2, 0.0 as f32)
-    let mask: u8 = mbvh8_slab_test_p(mbvh_nodes, is_aa, ro4, inv_d4, tmax)
+    let mask: u8 = mbvh8_slab_test_p(mbvh_nodes, is_aa, ro4, inv_d4, rd, tmax)
     if mask == 0 {
         return 0
     }
@@ -6477,7 +6285,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
             cv_init_n = true
         } else {
             let is_alpha: bool = cm >= 16384
-            let n_tris: i32 = cm - (if is_alpha { 16383 } else { 1 })
+            let leaf: LeafRange = leaf_range(pack, ci, cm, ro, rd, tmax, 0)
             let verts_arr: usize = if is_alpha { alpha_verts } else { tri8_verts }
             let t8_ci_f: bool = cv_init || is_alpha
             var bi: i32 = 0
@@ -6486,11 +6294,11 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
                 mem.store_f32(cv_rl_p, 0.0 as f32)
                 codec.write_vec3f(cv_ro_p, ro)
                 codec.write_vec3f(cv_rd_p, rd)
-                bi = ci
-                rem = n_tris
+                bi = leaf.first
+                rem = leaf.count
             } else {
-                bi = ci
-                rem = n_tris
+                bi = leaf.first
+                rem = leaf.count
             }
             var exit_t8_loop: i32 = 0
             loop {
@@ -6575,7 +6383,7 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
         var pop_ray_init: bool = false
         if cur_meta == 1 {
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
-            let sr: rec.SlabRes = mbvh8_slab_test(mnode, is_aa, ro4, inv_d4, cur_tm)
+            let sr: rec.SlabRes = mbvh8_slab_test(mnode, is_aa, ro4, inv_d4, rd, cur_tm)
             let mask: u8 = sr.mask
             let slab_t0: rec.F32x8 = sr.t_near
             if mask != 0 {
@@ -6712,7 +6520,7 @@ fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f
         var pop_cv_init: bool = false
         if cur_meta == 1 {
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
-            let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, tmax)
+            let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, rd, tmax)
             if mask != 0 {
                 var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
                 if order > 255 {
@@ -6816,16 +6624,7 @@ fn bvh_bin_intersect_cold(bvh: usize, nodes: usize, ro: rec.Vec3f, rd: rec.Vec3f
     let meshes: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
     let shapes_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
     let curves_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-    let idx: f32 = 1.0 as f32 / rd.x
-    let idy: f32 = 1.0 as f32 / rd.y
-    let idz: f32 = 1.0 as f32 / rd.z
-    let inv_d: rec.Vec3f = linalg_shims.vec3_make(idx, idy, idz)
-    let nx: bool = idx < 0.0 as f32
-    let ny: bool = idy < 0.0 as f32
-    let nz: bool = idz < 0.0 as f32
-    let b1: i32 = ny as i32 << 1
-    let b2: i32 = nz as i32 << 2
-    let neg_mask: i32 = (nx as i32 | b1) | b2
+    let neg_mask: i32 = intersection.octant(rd) as i32
     var cur: i32 = 0
     var sp: i32 = 0
     var tmax: f32 = tmax_in
@@ -6834,15 +6633,14 @@ fn bvh_bin_intersect_cold(bvh: usize, nodes: usize, ro: rec.Vec3f, rd: rec.Vec3f
     loop {
         var visit_pop: bool = false
         let node_p: usize = nodes + cur as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
-        let box_hit: i32 = linalg_shims.bounds3_intersects_ray(node_p, ro, inv_d, tmax, neg_mask)
+        let box_hit: bool = intersection.leaf_hit(codec.read_bounds3f(node_p), ro, rd, tmax, hit == 0)
         var ptmax: f32 = 0.0
         var cur_n: i32 = 0
         var sp_n: i32 = 0
         var tmax_n: f32 = 0.0
         var hit_n: i32 = 0
-        if box_hit != 0 {
-            let np16: i16 = mem.load_i16(node_p + layout.LINEAR_BVH_NODE_COUNT)
-            let np: i32 = np16 as u16 as i32
+        if box_hit {
+            let np: i32 = leaf_count(node_p + layout.LINEAR_BVH_NODE_COUNT)
             if np > 0 {
                 let first_p: i32 = mem.load_i32(node_p + layout.LINEAR_BVH_NODE_OFFSET)
                 let end_p: i32 = first_p + np
@@ -6942,28 +6740,18 @@ fn bvh_bin_intersect_p_cold(bvh: usize, nodes: usize, ro: rec.Vec3f, rd: rec.Vec
     let meshes: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
     let shapes_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_SHAPES)
     let curves_2: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
-    let idx: f32 = 1.0 as f32 / rd.x
-    let idy: f32 = 1.0 as f32 / rd.y
-    let idz: f32 = 1.0 as f32 / rd.z
-    let inv_d: rec.Vec3f = linalg_shims.vec3_make(idx, idy, idz)
-    let nx: bool = idx < 0.0 as f32
-    let ny: bool = idy < 0.0 as f32
-    let nz: bool = idz < 0.0 as f32
-    let b1: i32 = ny as i32 << 1
-    let b2: i32 = nz as i32 << 2
-    let neg_mask: i32 = (nx as i32 | b1) | b2
+    let neg_mask: i32 = intersection.octant(rd) as i32
     var cur: i32 = 0
     var sp: i32 = 0
     var exit_trav_loop: i32 = 0
     loop {
         var visit_pop: bool = false
         let node_p: usize = nodes + cur as i64 as usize * layout.LINEAR_BVH_NODE_SIZE
-        let box_hit: i32 = linalg_shims.bounds3_intersects_ray(node_p, ro, inv_d, tmax, neg_mask)
+        let box_hit: bool = intersection.leaf_hit(codec.read_bounds3f(node_p), ro, rd, tmax, true)
         var cur_n: i32 = 0
         var sp_n: i32 = 0
-        if box_hit != 0 {
-            let np16: i16 = mem.load_i16(node_p + layout.LINEAR_BVH_NODE_COUNT)
-            let np: i32 = np16 as u16 as i32
+        if box_hit {
+            let np: i32 = leaf_count(node_p + layout.LINEAR_BVH_NODE_COUNT)
             if np > 0 {
                 let first_p: i32 = mem.load_i32(node_p + layout.LINEAR_BVH_NODE_OFFSET)
                 let end_p: i32 = first_p + np
@@ -7042,17 +6830,17 @@ fn bvh_bin_intersect_p_cold(bvh: usize, nodes: usize, ro: rec.Vec3f, rd: rec.Vec
     return (exit_trav_loop == 0) as i32
 }
 
+// Squaring a nonzero direction can underflow. Check the components directly.
+fn bad_ray(ro: rec.Vec3f, rd: rec.Vec3f, limit: f32) -> bool {
+    let zero: f32 = 0.0
+    let inf: f32 = mem.f32_from_bits(0x7f800000)
+    let valid_origin: bool = ffi.fabs_f32(ro.x) < inf && ffi.fabs_f32(ro.y) < inf && ffi.fabs_f32(ro.z) < inf
+    let valid_direction: bool = ffi.fabs_f32(rd.x) < inf && ffi.fabs_f32(rd.y) < inf && ffi.fabs_f32(rd.z) < inf
+    return !(valid_origin && valid_direction && limit > zero) || (rd.x == zero && rd.y == zero && rd.z == zero)
+}
+
 pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
-    let rx_z: f32 = rd.x
-    let ry_z: f32 = rd.y
-    let rz_z: f32 = rd.z
-    let rl0: f32 = rx_z * rx_z
-    let rl1: f32 = ry_z * ry_z
-    let rl2: f32 = rz_z * rz_z
-    let rd_bad: bool = !(((rl0 + rl1) + rl2) > 0.0 as f32)
-    let ro_nan: bool = ((ro.x + ro.y) + ro.z) != ((ro.x + ro.y) + ro.z) || 0.0 as f32 != 0.0 as f32
-    let tm_bad: bool = !(tmax_in > 0.0 as f32)
-    if (rd_bad || ro_nan) || tm_bad {
+    if bad_ray(ro, rd, tmax_in) {
         return 0
     }
     let nodes: usize = mem.load_usize(bvh + layout.PBRT_BVH_NODES)
@@ -7076,16 +6864,7 @@ pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out
 }
 
 pub fn bvh_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
-    let rx_zp: f32 = rd.x
-    let ry_zp: f32 = rd.y
-    let rz_zp: f32 = rd.z
-    let rl0p: f32 = rx_zp * rx_zp
-    let rl1p: f32 = ry_zp * ry_zp
-    let rl2p: f32 = rz_zp * rz_zp
-    let rd_badp: bool = !(((rl0p + rl1p) + rl2p) > 0.0 as f32)
-    let ro_nanp: bool = ((ro.x + ro.y) + ro.z) != ((ro.x + ro.y) + ro.z) || 0.0 as f32 != 0.0 as f32
-    let tm_badp: bool = !(tmax > 0.0 as f32)
-    if (rd_badp || ro_nanp) || tm_badp {
+    if bad_ray(ro, rd, tmax) {
         return 0
     }
     let nodes: usize = mem.load_usize(bvh + layout.PBRT_BVH_NODES)

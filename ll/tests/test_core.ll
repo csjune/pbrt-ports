@@ -6383,9 +6383,33 @@ entry:
   %po_pr = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %lams)
   call void @chk_f32_bits(float %po_pr, float f0x3EDFB099)
 
-  ; 2. Rough Dielectric Sample_f separate-Z dotWoWm (transmission & reflection)
   %id_n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %id_t = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+
+  ; v4, one oblique coated diffuse direction. Single-lobe Fresnel weighting
+  ; changes the PDF here. Transport mode also changes the roulette decision.
+  %coat_w = call %struct.Vec3f @pbrt_vec3_make(float f0x3EB851EC, float f0xBF4CCCCD, float f0x3EF5C28F)
+  %coat_fr = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %coat_w, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0, i32 0, ptr %p_fp)
+  %coat_rad = extractelement <4 x float> %coat_fr, i32 0
+  %coat_pdf = load float, ptr %p_fp, align 4
+  %coat_ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %coat_w, <4 x float> %lams, i32 0, ptr %prep)
+  %coat_valid = icmp eq i32 %coat_ready, 1
+  call void @c_check(i1 %coat_valid)
+  %coat_fi = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %coat_w, <4 x float> %lams, i32 1, ptr %p_fp)
+  %coat_imp = extractelement <4 x float> %coat_fi, i32 0
+  %coat_imp_pdf = load float, ptr %p_fp, align 4
+  call void @chk_f32_bits(float %coat_imp_pdf, float %coat_pdf)
+  %coat_bs = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep, %struct.Vec3f %id_n, %struct.Vec3f %id_t, float 0.125, %struct.Vec2f { float 0.5, float 0.375 }, <4 x float> %lams, i32 1)
+  %coat_spectrum = extractvalue %struct.BSDFSample %coat_bs, 0
+  %coat_sample_f = extractelement <4 x float> %coat_spectrum, i32 0
+  %coat_sample_pdf = extractvalue %struct.BSDFSample %coat_bs, 2
+  call void @chk_f32_bits(float %coat_rad, float f0x3D67D3BE)
+  call void @chk_f32_bits(float %coat_pdf, float f0x3E89C3CF)
+  call void @chk_f32_bits(float %coat_imp, float f0x3D67D3C0)
+  call void @chk_f32_bits(float %coat_sample_f, float f0x3AF47BF7)
+  call void @chk_f32_bits(float %coat_sample_pdf, float f0x3AB1994B)
+
+  ; 2. Rough dielectric reflection and transmission
   %dwo = call %struct.Vec3f @pbrt_vec3_make(float f0xBF3C6BBE, float f0xBE206654, float f0x3F28994E)
   %du0 = insertvalue %struct.Vec2f undef, float f0x3DD5A1A4, 0
   %du = insertvalue %struct.Vec2f %du0, float f0x3F525FED, 1

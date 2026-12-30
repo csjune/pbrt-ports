@@ -1422,6 +1422,20 @@ entry_unused:""",
   call void @chk_f32_bits(double %po_pr, double %p_cd0)""",
         "test_core.ll coating_diel_cond_parity cd",
     )
+    # v4 uses a different layer walk with FP64 uniform samples.
+    for name, promoted, expected in (
+        ("coat_rad", "f0x3FACFA77C0000000", "f0x3FB0BB613605690C"),
+        ("coat_pdf", "f0x3FD13879E0000000", "f0x3FCB2B3E2EB049CA"),
+        ("coat_imp", "f0x3FACFA7800000000", "f0x3FB0BB613605690B"),
+        ("coat_sample_f", "f0x3F5E8F7EE0000000", "f0x3FE21B7342C1024C"),
+        ("coat_sample_pdf", "f0x3F56332960000000", "f0x3FCE643DB5DA3011"),
+    ):
+        s = must_replace(
+            s,
+            f"@chk_f32_bits(double %{name}, double {promoted})",
+            f"@chk_f32_bits(double %{name}, double {expected})",
+            f"test_core.ll coated diffuse {name}",
+        )
     # v4_sampler_sequences: k==0 (IndependentSampler) uses 64-bit RNG::Uniform<double>()
     s = must_replace(
         s,

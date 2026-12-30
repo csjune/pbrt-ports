@@ -1969,13 +1969,14 @@ entry:
 }
 
 ; The optional PDF has its own deterministic RNG stream.
-define internal <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo_in, %struct.Vec3f %wi_in, %struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, float %thickness, <4 x float> %albedo, ptr %mp, float %g, ptr %out_pdf) nounwind {
+define internal <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo_in, %struct.Vec3f %wi_in, %struct.Vec3f %wo_pdf_in, %struct.Vec3f %wi_pdf_in, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, float %thickness, <4 x float> %albedo, ptr %mp, float %g, i32 %mode, ptr %out_pdf) nounwind {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %ps_wi_a = alloca %struct.Vec3f, align 4
   %ex_pdf_a = alloca float, align 4
   %bpdf_a = alloca float, align 4
 
+  %reverse_mode = sub i32 1, %mode
   %want_pdf = icmp ne ptr %out_pdf, null
   ; twoSided = true: flip wo & wi if wo.z < 0
   %woz0 = extractvalue %struct.Vec3f %wo_in, 2
@@ -2015,7 +2016,7 @@ eval:
   %max_depth = load i32, ptr %depth_p, align 4
   ; One RNG stream across all walks, one ordered accumulator. As in v4,
   ; an invalid transmission contributes no walk, not a new trial.
-  %top = call <4 x float> @dielectric_f_mode(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0)
+  %top = call <4 x float> @dielectric_f_mode(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode)
   %ns4 = call <4 x float> @spec_splat(float %nsamples)
   %initial = fmul <4 x float> %ns4, %top
   call void @layer_rng(ptr %rng, ptr %mp, %struct.Vec3f %wo, %struct.Vec3f %wi)
@@ -2030,7 +2031,7 @@ one_sample:
   %u0y = call float @pbrt_rng_uniform_f32(ptr %rng)
   %u0a = insertvalue %struct.Vec2f poison, float %u0x, 0
   %u0 = insertvalue %struct.Vec2f %u0a, float %u0y, 1
-  %wos = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wo, float %uc0, %struct.Vec2f %u0, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0, i32 2)
+  %wos = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wo, float %uc0, %struct.Vec2f %u0, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode, i32 2)
   %wos_f = extractvalue %struct.BSDFSample %wos, 0
   %wos_wi = extractvalue %struct.BSDFSample %wos, 1
   %wos_pdf = extractvalue %struct.BSDFSample %wos, 2
@@ -2053,7 +2054,7 @@ samp_wis:
   %u1y = call float @pbrt_rng_uniform_f32(ptr %rng)
   %u1a = insertvalue %struct.Vec2f poison, float %u1x, 0
   %u1 = insertvalue %struct.Vec2f %u1a, float %u1y, 1
-  %wis = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wi, float %uc1, %struct.Vec2f %u1, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 1, i32 2)
+  %wis = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wi, float %uc1, %struct.Vec2f %u1, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %reverse_mode, i32 2)
   %wis_f = extractvalue %struct.BSDFSample %wis, 0
   %wis_wi = extractvalue %struct.BSDFSample %wis, 1
   %wis_pdf = extractvalue %struct.BSDFSample %wis, 2
@@ -2181,7 +2182,7 @@ med_scat_ok:
 
 med_ex_nee:
   %nps_wi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %ps_wi)
-  %fex_m = call <4 x float> @dielectric_f_mode(%struct.Vec3f %nps_wi, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0)
+  %fex_m = call <4 x float> @dielectric_f_mode(%struct.Vec3f %nps_wi, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode)
   %fex_blk = call i32 @pbrt_spec_is_black(<4 x float> %fex_m)
   %fex_ok = icmp eq i32 %fex_blk, 0
   br i1 %fex_ok, label %med_ex_add, label %med_cont
@@ -2223,7 +2224,7 @@ top_refl:
   %uty = call float @pbrt_rng_uniform_f32(ptr %rng)
   %uta = insertvalue %struct.Vec2f poison, float %utx, 0
   %ut = insertvalue %struct.Vec2f %uta, float %uty, 1
-  %bs_tr = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %nw_if, float %uc_tr, %struct.Vec2f %ut, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0, i32 1)
+  %bs_tr = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %nw_if, float %uc_tr, %struct.Vec2f %ut, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode, i32 1)
   %tr_f = extractvalue %struct.BSDFSample %bs_tr, 0
   %w_tr = extractvalue %struct.BSDFSample %bs_tr, 1
   %tr_pdf = extractvalue %struct.BSDFSample %bs_tr, 2
@@ -2285,7 +2286,7 @@ bot_samp_ok:
 
 bot_nee2:
   %nw_br = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w_br)
-  %fex_b = call <4 x float> @dielectric_f_mode(%struct.Vec3f %nw_br, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0)
+  %fex_b = call <4 x float> @dielectric_f_mode(%struct.Vec3f %nw_br, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode)
   %fexb_blk = call i32 @pbrt_spec_is_black(<4 x float> %fex_b)
   %fexb_ok = icmp eq i32 %fexb_blk, 0
   br i1 %fexb_ok, label %bot_nee2_add, label %bot_next
@@ -2449,7 +2450,7 @@ average:
   ret float %res
 }
 
-define internal %struct.BSDFSample @coated_sample(%struct.Vec3f %wo_in, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, float %thickness, <4 x float> %albedo, ptr %mp, float %g) nounwind {
+define internal %struct.BSDFSample @coated_sample(%struct.Vec3f %wo_in, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %is_cond, <4 x float> %base_a, <4 x float> %base_b, %struct.TrowbridgeReitz %tr_bot, float %thickness, <4 x float> %albedo, ptr %mp, float %g, i32 %mode) nounwind {
 entry:
   %rng = alloca %struct.PbrtRNG, align 8
   %ps_wi_a = alloca %struct.Vec3f, align 4
@@ -2460,7 +2461,7 @@ entry:
   %wo = select i1 %flip, %struct.Vec3f %nwo, %struct.Vec3f %wo_in
 
   ; Sample entrance interface (top dielectric)
-  %bs0 = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0, i32 3)
+  %bs0 = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode, i32 3)
   %f0 = extractvalue %struct.BSDFSample %bs0, 0
   %w0 = extractvalue %struct.BSDFSample %bs0, 1
   %p0 = extractvalue %struct.BSDFSample %bs0, 2
@@ -2625,7 +2626,7 @@ samp_bot:
   br label %if_done
 
 samp_top:
-  %bs_t = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %nw_if, float %uc_if, %struct.Vec2f %ui, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 0, i32 3)
+  %bs_t = call %struct.BSDFSample @dielectric_sample_flags(%struct.Vec3f %nw_if, float %uc_if, %struct.Vec2f %ui, %struct.TrowbridgeReitz %tr_top, float %eta_top, i32 %mode, i32 3)
   br label %if_done
 
 if_done:
@@ -4783,7 +4784,7 @@ m_cdiff:
   %alb_cd = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %cd_bf, <4 x float> %lams)
   %cd_wo_p = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wo(%struct.Frame %fr, %struct.Vec3f %wo_w)
   %cd_wi_p = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wi(%struct.Frame %fr, %struct.Vec3f %wi_w)
-  %fcd = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cd_wo_p, %struct.Vec3f %cd_wi_p, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %mp, float %cd_g, ptr %out_pdf)
+  %fcd = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cd_wo_p, %struct.Vec3f %cd_wi_p, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %mp, float %cd_g, i32 %mode, ptr %out_pdf)
   ret <4 x float> %fcd
 
 m_ccond:
@@ -4837,7 +4838,7 @@ cc_go:
   %alb_cc = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %cc_bf, <4 x float> %lams)
   %cc_wo_p = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wo(%struct.Frame %fr, %struct.Vec3f %wo_w)
   %cc_wi_p = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wi(%struct.Frame %fr, %struct.Vec3f %wi_w)
-  %fcc = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cc_wo_p, %struct.Vec3f %cc_wi_p, %struct.TrowbridgeReitz %tr_cc_t, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_cc_b, float %cc_th, <4 x float> %alb_cc, ptr %mp, float %cc_g, ptr %out_pdf)
+  %fcc = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cc_wo_p, %struct.Vec3f %cc_wi_p, %struct.TrowbridgeReitz %tr_cc_t, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_cc_b, float %cc_th, <4 x float> %alb_cc, ptr %mp, float %cc_g, i32 %mode, ptr %out_pdf)
   ret <4 x float> %fcc
 
 ret0:
@@ -5516,7 +5517,7 @@ s_cdiff:
   %tr_cd = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cd0, i32 %reg)
   %sr_cd = call <4 x float> @mat_eval_albedo_r0(ptr %mp, i32 %scd_bf, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
   %alb_cd = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %scd_bf, <4 x float> %lams)
-  %scd_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cd, float %scd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %scd_th, <4 x float> %alb_cd, ptr %mp, float %scd_g)
+  %scd_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cd, float %scd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %scd_th, <4 x float> %alb_cd, ptr %mp, float %scd_g, i32 %mode)
   br label %to_world
 
 s_ccond:
@@ -5568,7 +5569,7 @@ scc_go:
   %eta_cc = phi <4 x float> [ %eta_cc_sb, %scc_bk ], [ %eta_cc_sd, %scc_dyn_div ]
   %k_cc = phi <4 x float> [ %k_cc_sb, %scc_bk ], [ %k_cc_sd, %scc_dyn_div ]
   %alb_cc = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %scc_bf, <4 x float> %lams)
-  %scc_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cct, float %scc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %scc_th, <4 x float> %alb_cc, ptr %mp, float %scc_g)
+  %scc_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cct, float %scc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %scc_th, <4 x float> %alb_cc, ptr %mp, float %scc_g, i32 %mode)
   br label %to_world
 
 to_world:
@@ -6357,7 +6358,7 @@ pf_cdiff:
   %cd_wop_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 13
   %cd_wo_pdf = load %struct.Vec3f, ptr %cd_wop_p, align 4
   %cd_wi_pdf = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wi(%struct.Frame %fr, %struct.Vec3f %wi_w)
-  %fcd = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cd_wo_pdf, %struct.Vec3f %cd_wi_pdf, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %cd_mp, float %cd_g, ptr %out_pdf)
+  %fcd = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cd_wo_pdf, %struct.Vec3f %cd_wi_pdf, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %cd_mp, float %cd_g, i32 %mode, ptr %out_pdf)
   ret <4 x float> %fcd
 
 pf_ccond:
@@ -6382,7 +6383,7 @@ pf_ccond:
   %cc_wop_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 13
   %cc_wo_pdf = load %struct.Vec3f, ptr %cc_wop_p, align 4
   %cc_wi_pdf = call %struct.Vec3f @pbrt_bsdf_to_local_pdf_wi(%struct.Frame %fr, %struct.Vec3f %wi_w)
-  %fcc = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cc_wo_pdf, %struct.Vec3f %cc_wi_pdf, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %cc_th, <4 x float> %alb_cc, ptr %cc_mp, float %cc_g, ptr %out_pdf)
+  %fcc = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %cc_wo_pdf, %struct.Vec3f %cc_wi_pdf, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %cc_th, <4 x float> %alb_cc, ptr %cc_mp, float %cc_g, i32 %mode, ptr %out_pdf)
   ret <4 x float> %fcc
 
 pf_hair:
@@ -6674,7 +6675,7 @@ ps_cdiff:
   %cd_mp = load ptr, ptr %cd_mp_p, align 8
   %cd_g_p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 12
   %cd_g = load float, ptr %cd_g_p, align 4
-  %scd_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %cd_mp, float %cd_g)
+  %scd_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cd, float %cd_eta, i32 0, <4 x float> %sr_cd, <4 x float> zeroinitializer, %struct.TrowbridgeReitz zeroinitializer, float %cd_th, <4 x float> %alb_cd, ptr %cd_mp, float %cd_g, i32 %mode)
   br label %to_world
 
 ps_ccond:
@@ -6696,7 +6697,7 @@ ps_ccond:
   %cc_mp = load ptr, ptr %cc_mp_p, align 8
   %cc_g_p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 12
   %cc_g = load float, ptr %cc_g_p, align 4
-  %scc_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %cc_th, <4 x float> %alb_cc, ptr %cc_mp, float %cc_g)
+  %scc_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cct, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %cc_th, <4 x float> %alb_cc, ptr %cc_mp, float %cc_g, i32 %mode)
   br label %to_world
 
 ps_hair:

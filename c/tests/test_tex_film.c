@@ -1350,22 +1350,41 @@ static void test_rgb_image_scalar_and_scale(void) {
         EXPECT_TRUE(pbrt_tex_eval_float(&store, tex, &ctx) == sum / 3);
     }
 
-    // An external constant multiplier must behave like the image's own
-    // scale, including albedo clamping. Do not change the shared source.
+    // An outer scale acts after an image's own scale, inversion and
+    // spectrum conversion. A constant and a bilerp with equal corners agree.
     PbrtTexEvalCtx point = {.uv = vec2(PBRT_F(0.25), PBRT_F(0.25))};
     SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.31));
     PbrtTexMapping2D uv = pbrt_map2d_uv(1, 1, 0, 0);
-    i32 src = pbrt_tex_add_spec_imagemap(&store, uv, id, PBRT_RGB_SPEC_ALBEDO, 1, false);
-    i32 twice = pbrt_tex_add_spec_imagemap(&store, uv, id, PBRT_RGB_SPEC_ALBEDO, 2, false);
-    i32 sc = pbrt_tex_add_float_constant(&store, 2);
-    SampledSpectrum orig = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
-    i32 scaled = pbrt_tex_add_spec_scale(&store, sc, src);
-    SampledSpectrum actual = pbrt_tex_eval_spectrum(&store, scaled, &point, &swl);
-    SampledSpectrum expected = pbrt_tex_eval_spectrum(&store, twice, &point, &swl);
-    SampledSpectrum again = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
-    for (i32 c = 0; c < 4; ++c) {
-        EXPECT_TRUE(actual[c] == expected[c]);
-        EXPECT_TRUE(orig[c] == again[c]);
+    i32 image = pbrt_tex_add_float_imagemap(&store, uv, id, PBRT_TEX_CH_AUTO, PBRT_F(1.5), true);
+    Float scalar = pbrt_tex_eval_float(&store, image, &point);
+    const Float factors[] = {0, 2, PBRT_F(-0.5)};
+    const PbrtRGBSpecType types[] = {
+        PBRT_RGB_SPEC_ALBEDO, PBRT_RGB_SPEC_UNBOUNDED, PBRT_RGB_SPEC_ILLUMINANT};
+    for (i32 i = 0; i < 3; ++i) {
+        Float k = factors[i];
+        i32 fixed = pbrt_tex_add_float_constant(&store, k);
+        i32 varying = pbrt_tex_add_float_bilerp(&store, uv, k, k, k, k);
+        for (i32 j = 0; j < 2; ++j) {
+            i32 factor = j == 0 ? fixed : varying;
+            i32 left = pbrt_tex_add_float_scale(&store, factor, image);
+            i32 right = pbrt_tex_add_float_scale(&store, image, factor);
+            EXPECT_TRUE(pbrt_tex_eval_float(&store, left, &point) == scalar * k);
+            EXPECT_TRUE(pbrt_tex_eval_float(&store, right, &point) == scalar * k);
+        }
+        for (i32 j = 0; j < 3; ++j) {
+            i32 src = pbrt_tex_add_spec_imagemap(&store, uv, id, types[j], PBRT_F(1.5), j != 0);
+            SampledSpectrum orig = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
+            i32 outer = pbrt_tex_add_spec_scale(&store, fixed, src);
+            i32 dynamic = pbrt_tex_add_spec_scale(&store, varying, src);
+            SampledSpectrum a = pbrt_tex_eval_spectrum(&store, outer, &point, &swl);
+            SampledSpectrum b = pbrt_tex_eval_spectrum(&store, dynamic, &point, &swl);
+            SampledSpectrum again = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
+            for (i32 c = 0; c < 4; ++c) {
+                EXPECT_TRUE(a[c] == orig[c] * k);
+                EXPECT_TRUE(b[c] == orig[c] * k);
+                EXPECT_TRUE(again[c] == orig[c]);
+            }
+        }
     }
     pbrt_tex_store_destroy(&store);
 }

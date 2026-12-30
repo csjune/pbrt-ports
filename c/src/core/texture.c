@@ -1929,16 +1929,7 @@ i32 pbrt_tex_add_spec_constant(PbrtTextureStore *s, PbrtSpectrum spec) {
 }
 
 i32 pbrt_tex_add_spec_scale(PbrtTextureStore *s, i32 scale_float_id, i32 spec_tex_id) {
-    // SpectrumScaledTexture::Create folds a constant into a copy of the
-    // image. Scaling filtered RGB must precede nonlinear spectral conversion.
-    if (scale_float_id >= 0 && scale_float_id < s->n_float &&
-        spec_tex_id >= 0 && spec_tex_id < s->n_spec &&
-        s->float_texs[scale_float_id].kind == PBRT_TEX_CONSTANT &&
-        s->spec_texs[spec_tex_id].kind == PBRT_TEX_IMAGEMAP) {
-        PbrtSpecTex image = s->spec_texs[spec_tex_id];
-        image.imagemap.scale *= s->float_texs[scale_float_id].constant;
-        return push_spec_tex(s, image);
-    }
+    // Keep the product outside the image's inversion and RGB conversion.
     PbrtSpecTex t = { .kind = PBRT_TEX_SCALE, .scale = { scale_float_id, spec_tex_id } };
     return push_spec_tex(s, t);
 }

@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <pbrt/pbrt.h>
+#include <pbrt/paramdict.h>
+#include <pbrt/textures.h>
 
 #include <pbrt/util/color.h>
 #include <pbrt/util/colorspace.h>
@@ -1082,6 +1084,94 @@ TEST(MIPMap, ScalarTextureBilinearOrder) {
                    u * v * im.GetChannel({1, 1}, c);
         EXPECT_EQ(mip.Filter<Float>(st, {0.3125f, 0}, {0, 0.1f}), sum / 3);
     }
+}
+
+TEST(ImageTexture, ScaleAfterImageEvaluation) {
+    std::string path = inTestDir("scale-after-image.exr");
+    ASSERT_FALSE(FileExists(path));
+    Image source(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    source.SetChannels({0, 0}, {1, 0, 0});
+    ASSERT_TRUE(source.Write(path));
+
+    Allocator alloc;
+    UVMapping uv;
+    TextureMapping2D map(&uv);
+    MIPMapFilterOptions opts;
+    opts.filter = FilterFunction::Point;
+    FloatImageTexture image(map, path, opts, WrapMode::Clamp, 1.5f, true,
+                            ColorEncoding::Linear, alloc);
+    EXPECT_TRUE(RemoveFile(path));
+
+    ParsedParameter tex(FileLoc{}), scale(FileLoc{});
+    tex.type = scale.type = "texture";
+    tex.name = "tex";
+    scale.name = "scale";
+    tex.AddString("base");
+    scale.AddString("factor");
+    ParameterDictionary dict({&tex, &scale}, RGBColorSpace::sRGB);
+    NamedTextures named;
+    TextureParameterDictionary params(&dict, &named);
+    Transform identity;
+    auto product = [&](FloatTexture a, FloatTexture b) {
+        named.floatTextures["base"] = a;
+        named.floatTextures["factor"] = b;
+        return FloatScaledTexture::Create(identity, params, nullptr, alloc);
+    };
+    BasicTextureEvaluator basic;
+    TextureEvalContext ctx{};
+    ctx.uv = Point2f(.5f, .5f);
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    Float original = image.Evaluate(ctx);
+    EXPECT_EQ(original, .5f);
+
+    for (Float k : {Float(0), Float(2), Float(-.5f)}) {
+        FloatConstantTexture factor(k);
+        FloatBilerpTexture varying(map, k, k, k, k);
+        FloatTexture result = product(&image, &factor);
+        FloatTexture reversed = product(&factor, &image);
+        EXPECT_EQ(result.Evaluate(ctx), original * k);
+        EXPECT_EQ(reversed.Evaluate(ctx), original * k);
+        EXPECT_EQ(product(&image, &varying).Evaluate(ctx), original * k);
+        EXPECT_EQ(product(&varying, &image).Evaluate(ctx), original * k);
+        ASSERT_TRUE(basic.CanEvaluate({result, reversed}, {}));
+        EXPECT_EQ(basic(result, ctx), original * k);
+        EXPECT_EQ(basic(reversed, ctx), original * k);
+
+        for (auto type : {SpectrumType::Albedo, SpectrumType::Unbounded,
+                          SpectrumType::Illuminant}) {
+            // All views share one MIPMap, including the inverted scalar above.
+            SpectrumImageTexture color(map, path, opts, WrapMode::Clamp, 1.5f,
+                                       type != SpectrumType::Albedo,
+                                       ColorEncoding::Linear, type, alloc);
+            named.albedoSpectrumTextures["base"] = &color;
+            named.unboundedSpectrumTextures["base"] = &color;
+            named.illuminantSpectrumTextures["base"] = &color;
+            named.floatTextures["factor"] = &factor;
+            auto fixed = SpectrumScaledTexture::Create(identity, params, type, nullptr, alloc);
+            named.floatTextures["factor"] = &varying;
+            auto dynamic = SpectrumScaledTexture::Create(identity, params, type, nullptr, alloc);
+            auto expected = color.Evaluate(ctx, lambda) * k;
+            ASSERT_TRUE(basic.CanEvaluate({}, {fixed}));
+            EXPECT_FALSE(basic.CanEvaluate({}, {dynamic}));
+            auto a = fixed.Evaluate(ctx, lambda);
+            auto b = dynamic.Evaluate(ctx, lambda);
+            auto c = basic(fixed, ctx, lambda);
+            for (int i = 0; i < NSpectrumSamples; ++i) {
+                EXPECT_EQ(a[i], expected[i]);
+                EXPECT_EQ(b[i], expected[i]);
+                EXPECT_EQ(c[i], expected[i]);
+            }
+        }
+    }
+
+    FloatConstantTexture a(.1f), b(3.f), c(.7f), one(1);
+    FloatTexture nested = product(&c, product(product(&image, &a), &b));
+    ASSERT_TRUE(basic.CanEvaluate({nested}, {}));
+    EXPECT_EQ(basic(nested, ctx), original * Float(.1f) * 3 * Float(.7f));
+    EXPECT_EQ(nested.Evaluate(ctx), basic(nested, ctx));
+    EXPECT_TRUE(product(&one, &image) == FloatTexture(&image));
+    EXPECT_TRUE(product(&image, &one) == FloatTexture(&image));
+    EXPECT_EQ(image.Evaluate(ctx), original);
 }
 
 TEST(ImageIO, TextureAlphaAndExplicitChannels) {

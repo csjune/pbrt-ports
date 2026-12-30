@@ -2630,18 +2630,7 @@ pub const TextureStore = struct {
     }
 
     pub fn addSpecScale(self: *TextureStore, allocator: std.mem.Allocator, scale_float_id: i32, spec_tex_id: i32) !i32 {
-        // Fold a constant into a copy of the image before converting
-        // filtered RGB to a spectrum, as in SpectrumScaledTexture::Create.
-        if (scale_float_id >= 0 and scale_float_id < self.float_texs.items.len and
-            spec_tex_id >= 0 and spec_tex_id < self.spec_texs.items.len)
-        {
-            const factor = self.float_texs.items[@intCast(scale_float_id)];
-            var image = self.spec_texs.items[@intCast(spec_tex_id)];
-            if (factor == .constant and image == .imagemap) {
-                image.imagemap.scale *= factor.constant;
-                return self.pushSpecTex(allocator, image);
-            }
-        }
+        // Keep the product outside the image's inversion and RGB conversion.
         return self.pushSpecTex(allocator, .{ .scale = .{ .scale_float_id = scale_float_id, .spec_tex_id = spec_tex_id } });
     }
 
@@ -3649,7 +3638,7 @@ test "MIPMap gamma, oblique EWA taps and trilinear interpolation match CPU round
     }
 }
 
-test "RGB image channels are filtered before scalar averaging or albedo scaling" {
+test "RGB image channels are filtered before averaging, inversion and outer scaling" {
     const alloc = std.testing.allocator;
     var pixels = [_]u8{ 11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162 };
     const image = codec.Image{ .width = 2, .height = 2, .n_channels = 3, .fmt = .u8, .pixels_u8 = &pixels };
@@ -3682,17 +3671,32 @@ test "RGB image channels are filtered before scalar averaging or albedo scaling"
         try std.testing.expectEqual(sum / 3, store.evalFloat(tex, &ctx));
     }
 
-    // A constant scale belongs to the image, before albedo conversion.
+    // Equal bilerp corners provide the same multiplier through a varying texture.
     const point = TexEvalContext{ .uv = Vec2.init(0.25, 0.25) };
     const swl = spec.sampleVisibleWavelengths(0.31);
     const uv = TexMapping2D.uv(1, 1, 0, 0);
-    const src = try store.addSpecImageMap(alloc, uv, id, .albedo, 1, false);
-    const twice = try store.addSpecImageMap(alloc, uv, id, .albedo, 2, false);
-    const sc = try store.addFloatConstant(alloc, 2);
-    const original = store.evalSpectrum(src, &point, &swl);
-    const scaled = try store.addSpecScale(alloc, sc, src);
-    try std.testing.expectEqual(store.evalSpectrum(twice, &point, &swl), store.evalSpectrum(scaled, &point, &swl));
-    try std.testing.expectEqual(original, store.evalSpectrum(src, &point, &swl));
+    const inverted = try store.addFloatImageMap(alloc, uv, id, .auto, 1.5, true);
+    const scalar = store.evalFloat(inverted, &point);
+    for ([_]Float{ 0, 2, -0.5 }) |k| {
+        const fixed = try store.addFloatConstant(alloc, k);
+        const varying = try store.addFloatBilerp(alloc, uv, k, k, k, k);
+        for ([_]i32{ fixed, varying }) |factor| {
+            const left = try store.addFloatScale(alloc, factor, inverted);
+            const right = try store.addFloatScale(alloc, inverted, factor);
+            try std.testing.expectEqual(scalar * k, store.evalFloat(left, &point));
+            try std.testing.expectEqual(scalar * k, store.evalFloat(right, &point));
+        }
+        for ([_]RgbSpecType{ .albedo, .unbounded, .illuminant }) |kind| {
+            const src = try store.addSpecImageMap(alloc, uv, id, kind, 1.5, kind != .albedo);
+            const original = store.evalSpectrum(src, &point, &swl);
+            const outer = try store.addSpecScale(alloc, fixed, src);
+            const dynamic = try store.addSpecScale(alloc, varying, src);
+            const expected = original * spec.specSplat(k);
+            try std.testing.expectEqual(expected, store.evalSpectrum(outer, &point, &swl));
+            try std.testing.expectEqual(expected, store.evalSpectrum(dynamic, &point, &swl));
+            try std.testing.expectEqual(original, store.evalSpectrum(src, &point, &swl));
+        }
+    }
 }
 
 test "sRGB displacement decodes bytes, interpolates and encodes the next mip" {

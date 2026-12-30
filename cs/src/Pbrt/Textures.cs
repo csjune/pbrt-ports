@@ -661,7 +661,7 @@ public sealed class FloatImageTexture : FloatTexture
     private readonly UVMapping? uvMapping;
     private readonly bool isIdentityUV;
     private readonly string filename;
-    private Float scale;
+    private readonly Float scale;
     private readonly bool invert;
     private readonly MIPMap mipmap;
 
@@ -676,11 +676,6 @@ public sealed class FloatImageTexture : FloatTexture
         this.invert = invert;
         mipmap = ImageTextureBase.GetMIPMap(filename, filterOptions, wm, encoding);
     }
-
-    // A copy, like pbrt's copy constructor.
-    public FloatImageTexture Clone() => (FloatImageTexture)MemberwiseClone();
-
-    public void MultiplyScale(Float s) => scale *= s;
 
     public override Float Evaluate(in TextureEvalContext ctx)
     {
@@ -733,7 +728,7 @@ public sealed class SpectrumImageTexture : SpectrumTexture
     private readonly UVMapping? uvMapping;
     private readonly bool isIdentityUV;
     private readonly string filename;
-    private Float scale;
+    private readonly Float scale;
     private readonly bool invert;
     private readonly MIPMap mipmap;
 
@@ -754,11 +749,6 @@ public sealed class SpectrumImageTexture : SpectrumTexture
         mipmap = ImageTextureBase.GetMIPMap(filename, filterOptions, wrapMode, encoding);
         this.spectrumType = spectrumType;
     }
-
-    // A copy, like pbrt's copy constructor.
-    public SpectrumImageTexture Clone() => (SpectrumImageTexture)MemberwiseClone();
-
-    public void MultiplyScale(Float s) => scale *= s;
 
     public override SampledSpectrum Evaluate(in TextureEvalContext ctx, in SampledWavelengths lambda)
     {
@@ -1145,6 +1135,9 @@ public sealed class SpectrumPtexTexture(string filename, ColorEncoding encoding,
 // FloatScaledTexture Definition
 public sealed class FloatScaledTexture(FloatTexture tex, FloatTexture scale) : FloatTexture
 {
+    internal bool IsBasic => scale is FloatConstantTexture &&
+        tex is FloatConstantTexture or FloatImageTexture or FloatScaledTexture { IsBasic: true };
+
     // FloatScaledTexture Public Methods
     public static FloatTexture Create(Transform renderFromTexture, TextureParameterDictionary parameters,
                                       FileLoc? loc)
@@ -1152,24 +1145,15 @@ public sealed class FloatScaledTexture(FloatTexture tex, FloatTexture scale) : F
         FloatTexture tex = parameters.GetFloatTexture("tex", 1f);
         FloatTexture scale = parameters.GetFloatTexture("scale", 1f);
 
-        for (int i = 0; i < 2; ++i)
+        // Preserve the image's scale, inversion and spectral conversion.
+        if (scale is FloatConstantTexture factor && factor.Evaluate(default) == 1)
+            return tex;
+        if (tex is FloatConstantTexture value)
         {
-            if (scale is FloatConstantTexture cscale)
-            {
-                Float cs = cscale.Evaluate(new TextureEvalContext());
-                if (cs == 1)
-                    return tex;
-                else if (tex is FloatImageTexture image)
-                {
-                    FloatImageTexture imageCopy = image.Clone();
-                    imageCopy.MultiplyScale(cs);
-                    return imageCopy;
-                }
-            }
+            if (value.Evaluate(default) == 1)
+                return scale;
             (tex, scale) = (scale, tex);
         }
-
-        (tex, scale) = (scale, tex);
         return new FloatScaledTexture(tex, scale);
     }
 
@@ -1187,6 +1171,9 @@ public sealed class FloatScaledTexture(FloatTexture tex, FloatTexture scale) : F
 // SpectrumScaledTexture Definition
 public sealed class SpectrumScaledTexture(SpectrumTexture tex, FloatTexture scale) : SpectrumTexture
 {
+    internal bool IsBasic => scale is FloatConstantTexture &&
+        tex is SpectrumConstantTexture or SpectrumImageTexture or SpectrumScaledTexture { IsBasic: true };
+
     public override SampledSpectrum Evaluate(in TextureEvalContext ctx, in SampledWavelengths lambda)
     {
         Float sc = scale.Evaluate(ctx);
@@ -1202,19 +1189,9 @@ public sealed class SpectrumScaledTexture(SpectrumTexture tex, FloatTexture scal
         SpectrumTexture tex = parameters.GetSpectrumTexture("tex", one, spectrumType)!;
         FloatTexture scale = parameters.GetFloatTexture("scale", 1f);
 
-        if (scale is FloatConstantTexture cscale)
-        {
-            Float cs = cscale.Evaluate(new TextureEvalContext());
-            if (cs == 1)
-                return tex;
-            else if (tex is SpectrumImageTexture image)
-            {
-                SpectrumImageTexture imageCopy = image.Clone();
-                imageCopy.MultiplyScale(cs);
-                return imageCopy;
-            }
-        }
-
+        // Preserve the image's scale, inversion and spectral conversion.
+        if (scale is FloatConstantTexture factor && factor.Evaluate(default) == 1)
+            return tex;
         return new SpectrumScaledTexture(tex, scale);
     }
 
@@ -1387,12 +1364,12 @@ public readonly struct BasicTextureEvaluator : ITextureEvaluator
     {
         // Return _false_ if any _FloatTexture_s cannot be evaluated
         foreach (FloatTexture? f in ftex)
-            if (f != null && f is not FloatConstantTexture && f is not FloatImageTexture)
+            if (f is not (null or FloatConstantTexture or FloatImageTexture or FloatScaledTexture { IsBasic: true }))
                 return false;
 
         // Return _false_ if any _SpectrumTexture_s cannot be evaluated
         foreach (SpectrumTexture? s in stex)
-            if (s != null && s is not SpectrumConstantTexture && s is not SpectrumImageTexture)
+            if (s is not (null or SpectrumConstantTexture or SpectrumImageTexture or SpectrumScaledTexture { IsBasic: true }))
                 return false;
 
         return true;
@@ -1404,6 +1381,8 @@ public readonly struct BasicTextureEvaluator : ITextureEvaluator
             return c.Evaluate(ctx);
         else if (tex is FloatImageTexture i)
             return i.Evaluate(ctx);
+        else if (tex is FloatScaledTexture { IsBasic: true } product)
+            return product.Evaluate(ctx);
         else
         {
             if (tex != null)
@@ -1419,6 +1398,8 @@ public readonly struct BasicTextureEvaluator : ITextureEvaluator
             return c.Evaluate(ctx, lambda);
         else if (tex is SpectrumImageTexture i)
             return i.Evaluate(ctx, lambda);
+        else if (tex is SpectrumScaledTexture { IsBasic: true } product)
+            return product.Evaluate(ctx, lambda);
         else
         {
             if (tex != null)

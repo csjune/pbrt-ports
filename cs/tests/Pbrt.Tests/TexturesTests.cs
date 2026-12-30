@@ -121,6 +121,81 @@ public class TexturesTests
     }
 
     [Fact]
+    public void ScaleAfterImageEvaluation()
+    {
+        string file = ImageTests.InTestDir("scale-after-image.exr");
+        Image source = new(PixelFormat.Float, new Point2i(1, 1), ["R", "G", "B"]);
+        source.SetChannel(default, 0, 1);
+        UVMapping uv = new();
+        MIPMapFilterOptions options = new() { filter = FilterFunction.Point };
+        TextureEvalContext ctx = new() { uv = new Point2f(.5f, .5f) };
+        SampledWavelengths lambda = SampledWavelengths.SampleUniform(.25f);
+        Transform transform = new();
+        NamedTextures named = new();
+        BasicTextureEvaluator basic = new();
+        TextureParameterDictionary Parameters() =>
+            Dict(named, S("texture", "tex", "base"), S("texture", "scale", "factor"));
+        FloatTexture Product(FloatTexture a, FloatTexture b)
+        {
+            named.floatTextures["base"] = a;
+            named.floatTextures["factor"] = b;
+            return FloatScaledTexture.Create(transform, Parameters(), null);
+        }
+
+        try
+        {
+            Assert.True(source.Write(file));
+            FloatImageTexture image = new(uv, file, options, WrapMode.Clamp, 1.5f, true, ColorEncoding.Linear);
+            Float original = image.Evaluate(ctx);
+            Assert.Equal(.5f, original);
+            foreach (Float k in new Float[] { 0, 2, -.5f })
+            {
+                FloatConstantTexture factor = new(k);
+                FloatBilerpTexture varying = new(uv, k, k, k, k);
+                FloatTexture result = Product(image, factor);
+                FloatTexture reversed = Product(factor, image);
+                Assert.Equal(original * k, result.Evaluate(ctx));
+                Assert.Equal(original * k, reversed.Evaluate(ctx));
+                Assert.Equal(original * k, Product(image, varying).Evaluate(ctx));
+                Assert.Equal(original * k, Product(varying, image).Evaluate(ctx));
+                Assert.True(basic.CanEvaluate([result, reversed], []));
+                Assert.Equal(original * k, basic.Evaluate(result, ctx));
+                Assert.Equal(original * k, basic.Evaluate(reversed, ctx));
+
+                foreach (SpectrumType type in new[] { SpectrumType.Albedo, SpectrumType.Unbounded, SpectrumType.Illuminant })
+                {
+                    SpectrumImageTexture color = new(uv, file, options, WrapMode.Clamp, 1.5f,
+                                                      type != SpectrumType.Albedo, ColorEncoding.Linear, type);
+                    named.albedoSpectrumTextures["base"] = color;
+                    named.unboundedSpectrumTextures["base"] = color;
+                    named.illuminantSpectrumTextures["base"] = color;
+                    named.floatTextures["factor"] = factor;
+                    SpectrumTexture constant = SpectrumScaledTexture.Create(transform, Parameters(), type, null);
+                    named.floatTextures["factor"] = varying;
+                    SpectrumTexture variable = SpectrumScaledTexture.Create(transform, Parameters(), type, null);
+                    SampledSpectrum expected = color.Evaluate(ctx, lambda) * k;
+                    Assert.True(basic.CanEvaluate([], [constant]));
+                    Assert.False(basic.CanEvaluate([], [variable]));
+                    Assert.Equal(expected, constant.Evaluate(ctx, lambda));
+                    Assert.Equal(expected, variable.Evaluate(ctx, lambda));
+                    Assert.Equal(expected, basic.Evaluate(constant, ctx, lambda));
+                }
+            }
+
+            FloatTexture nested = Product(new FloatConstantTexture(.7f),
+                Product(Product(image, new FloatConstantTexture(.1f)), new FloatConstantTexture(3)));
+            Assert.True(basic.CanEvaluate([nested], []));
+            Assert.Equal(original * .1f * 3 * .7f, basic.Evaluate(nested, ctx));
+            Assert.Equal(nested.Evaluate(ctx), basic.Evaluate(nested, ctx));
+            Assert.Equal(original, image.Evaluate(ctx));
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [Fact]
     public void MixAndDirectionMix()
     {
         NamedTextures named = new();

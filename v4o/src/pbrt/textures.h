@@ -540,8 +540,6 @@ class ImageTextureBase {
         textureCache.clear();
     }
 
-    void MultiplyScale(Float s) { scale *= s; }
-
   protected:
     // ImageTextureBase Protected Members
     TextureMapping2D mapping;
@@ -669,8 +667,6 @@ class GPUSpectrumImageTexture {
 
     std::string ToString() const;
 
-    void MultiplyScale(Float s) { scale *= s; }
-
     TextureMapping2D mapping;
     std::string filename;
     cudaTextureObject_t texObj;
@@ -711,8 +707,6 @@ class GPUFloatImageTexture {
                                         const FileLoc *loc, Allocator alloc);
 
     std::string ToString() const;
-
-    void MultiplyScale(Float s) { scale *= s; }
 
     TextureMapping2D mapping;
     std::string filename;
@@ -1035,6 +1029,7 @@ class FloatScaledTexture {
     std::string ToString() const;
 
   private:
+    friend class BasicTextureEvaluator;
     FloatTexture tex, scale;
 };
 
@@ -1060,6 +1055,7 @@ class SpectrumScaledTexture {
     std::string ToString() const;
 
   private:
+    friend class BasicTextureEvaluator;
     SpectrumTexture tex;
     FloatTexture scale;
 };
@@ -1163,22 +1159,69 @@ class BasicTextureEvaluator {
     bool CanEvaluate(std::initializer_list<FloatTexture> ftex,
                      std::initializer_list<SpectrumTexture> stex) const {
         // Return _false_ if any _FloatTexture_s cannot be evaluated
-        for (FloatTexture f : ftex)
+        for (FloatTexture f : ftex) {
+            f = Base<FloatScaledTexture>(f);
             if (f && !f.Is<FloatConstantTexture>() && !f.Is<FloatImageTexture>() &&
                 !f.Is<GPUFloatPtexTexture>() && !f.Is<GPUFloatImageTexture>())
                 return false;
+        }
 
         // Return _false_ if any _SpectrumTexture_s cannot be evaluated
-        for (SpectrumTexture s : stex)
+        for (SpectrumTexture s : stex) {
+            s = Base<SpectrumScaledTexture>(s);
             if (s && !s.Is<SpectrumConstantTexture>() && !s.Is<SpectrumImageTexture>() &&
                 !s.Is<GPUSpectrumPtexTexture>() && !s.Is<GPUSpectrumImageTexture>())
                 return false;
+        }
 
         return true;
     }
 
     PBRT_CPU_GPU
     Float operator()(FloatTexture tex, const TextureEvalContext &ctx) const {
+        FloatTexture base = Base<FloatScaledTexture>(tex);
+        return ApplyScales<FloatScaledTexture>(tex, base, EvaluateBase(base, ctx));
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum operator()(SpectrumTexture tex, const TextureEvalContext &ctx,
+                               const SampledWavelengths &lambda) const {
+        SpectrumTexture base = Base<SpectrumScaledTexture>(tex);
+        return ApplyScales<SpectrumScaledTexture>(tex, base, EvaluateBase(base, ctx, lambda));
+    }
+
+  private:
+    // OptiX alpha evaluation cannot call the recursive texture dispatcher.
+    // Walk constant scale nodes to the base, leaving varying ones unsupported.
+    template <typename Scaled, typename Texture>
+    PBRT_CPU_GPU static Texture Base(Texture t) {
+        while (t && t.template Is<Scaled>()) {
+            auto node = t.template Cast<Scaled>();
+            if (!node->scale.template Is<FloatConstantTexture>())
+                break;
+            t = node->tex;
+        }
+        return t;
+    }
+
+    // Preserve the original rounding at each multiply. A nested chain is
+    // revisited from its root to avoid a call stack or a fixed depth limit.
+    template <typename Scaled, typename Texture, typename Value>
+    PBRT_CPU_GPU static Value ApplyScales(Texture root, Texture base, Value value) {
+        while (root != base) {
+            Texture parent = root;
+            while (parent.template Cast<Scaled>()->tex != base)
+                parent = parent.template Cast<Scaled>()->tex;
+            FloatTexture factor = parent.template Cast<Scaled>()->scale;
+            Float k = factor.Cast<FloatConstantTexture>()->Evaluate({});
+            value = k == 0 ? Value(0.f) : value * k;
+            base = parent;
+        }
+        return value;
+    }
+
+    PBRT_CPU_GPU
+    Float EvaluateBase(FloatTexture tex, const TextureEvalContext &ctx) const {
         if (tex.Is<FloatConstantTexture>())
             return tex.Cast<FloatConstantTexture>()->Value();
         else if (tex.Is<FloatImageTexture>())
@@ -1195,7 +1238,7 @@ class BasicTextureEvaluator {
     }
 
     PBRT_CPU_GPU
-    SampledSpectrum operator()(SpectrumTexture tex, const TextureEvalContext &ctx,
+    SampledSpectrum EvaluateBase(SpectrumTexture tex, const TextureEvalContext &ctx,
                                const SampledWavelengths &lambda) const {
         if (tex.Is<SpectrumConstantTexture>())
             return tex.Cast<SpectrumConstantTexture>()->Value().Sample(lambda);

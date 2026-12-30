@@ -998,32 +998,16 @@ FloatTexture FloatScaledTexture::Create(const Transform &renderFromTexture,
     FloatTexture tex = parameters.GetFloatTexture("tex", 1.f, alloc);
     FloatTexture scale = parameters.GetFloatTexture("scale", 1.f, alloc);
 
-    for (int i = 0; i < 2; ++i) {
-        if (FloatConstantTexture *cscale = scale.CastOrNullptr<FloatConstantTexture>()) {
-            Float cs = cscale->Evaluate({});
-            if (cs == 1) {
-                return tex;
-            } else if (FloatImageTexture *image =
-                           tex.CastOrNullptr<FloatImageTexture>()) {
-                FloatImageTexture *imageCopy =
-                    alloc.new_object<FloatImageTexture>(*image);
-                imageCopy->MultiplyScale(cs);
-                return imageCopy;
-            }
-#if defined(PBRT_BUILD_GPU_RENDERER)
-            else if (GPUFloatImageTexture *gimage =
-                         tex.CastOrNullptr<GPUFloatImageTexture>()) {
-                GPUFloatImageTexture *gimageCopy =
-                    alloc.new_object<GPUFloatImageTexture>(*gimage);
-                gimageCopy->MultiplyScale(cs);
-                return gimageCopy;
-            }
-#endif
-        }
+    // Keep the constant on the scale side so zero can skip evaluation.
+    // Image scaling and inversion are part of the operand's own evaluation.
+    if (scale.Is<FloatConstantTexture>() &&
+        scale.Cast<FloatConstantTexture>()->Evaluate({}) == 1)
+        return tex;
+    if (tex.Is<FloatConstantTexture>()) {
+        if (tex.Cast<FloatConstantTexture>()->Evaluate({}) == 1)
+            return scale;
         std::swap(tex, scale);
     }
-
-    std::swap(tex, scale);
     return alloc.new_object<FloatScaledTexture>(tex, scale);
 }
 
@@ -1034,28 +1018,11 @@ SpectrumTexture SpectrumScaledTexture::Create(
     SpectrumTexture tex = parameters.GetSpectrumTexture("tex", one, spectrumType, alloc);
     FloatTexture scale = parameters.GetFloatTexture("scale", 1.f, alloc);
 
-    if (FloatConstantTexture *cscale = scale.CastOrNullptr<FloatConstantTexture>()) {
-        Float cs = cscale->Evaluate({});
-        if (cs == 1) {
-            return tex;
-        } else if (SpectrumImageTexture *image =
-                       tex.CastOrNullptr<SpectrumImageTexture>()) {
-            SpectrumImageTexture *imageCopy =
-                alloc.new_object<SpectrumImageTexture>(*image);
-            imageCopy->MultiplyScale(cs);
-            return imageCopy;
-        }
-#if defined(PBRT_BUILD_GPU_RENDERER)
-        else if (GPUSpectrumImageTexture *gimage =
-                     tex.CastOrNullptr<GPUSpectrumImageTexture>()) {
-            GPUSpectrumImageTexture *gimageCopy =
-                alloc.new_object<GPUSpectrumImageTexture>(*gimage);
-            gimageCopy->MultiplyScale(cs);
-            return gimageCopy;
-        }
-#endif
-    }
-
+    // An outer multiplier acts on the completed spectrum, after RGB clamping
+    // and spectral conversion, whether the multiplier is constant or varying.
+    if (scale.Is<FloatConstantTexture>() &&
+        scale.Cast<FloatConstantTexture>()->Evaluate({}) == 1)
+        return tex;
     return alloc.new_object<SpectrumScaledTexture>(tex, scale);
 }
 

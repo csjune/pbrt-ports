@@ -301,8 +301,7 @@ pub fn imgtool_cmd_whitebalance(argc: i32, argv: usize) -> i32 {
     let nbuf: usize = mem.stack(128, 1)
     let nf: usize = mem.stack(4, 4)
     let norm: usize = mem.stack(4, 4)
-    let wb_m: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
-    let t_m: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
+    let illum471 = mem.stack(1884, 4)
     let cc_m: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
     let tmp_cs: usize = mem.stack(layout.RGB_COLOR_SPACE_SIZE, 8)
     let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
@@ -411,7 +410,7 @@ pub fn imgtool_cmd_whitebalance(argc: i32, argv: usize) -> i32 {
                     let pairs: usize = spectrum_data.find_named_spectrum(nbuf, nf, norm)
                     if pairs != 0 {
                         let nfv: i32 = mem.load_i32(nf)
-                        let xyz: rec.Vec3f = skymodel.imgtool_piecewise_to_xyz(pairs, nfv)
+                        let xyz: rec.Vec3f = spectrum.illuminant_xyz(pairs, nfv, mem.load_i32(norm), illum471)
                         let X: f32 = xyz.x
                         let Y: f32 = xyz.y
                         let s: f32 = (X + Y) + xyz.z
@@ -432,7 +431,7 @@ pub fn imgtool_cmd_whitebalance(argc: i32, argv: usize) -> i32 {
                 }
             } else {
                 if has_t {
-                    let dxy: rec.Vec2f = skymodel.imgtool_daylight_xy(tv)
+                    let dxy: rec.Vec2f = spectrum.daylight_xy(tv)
                     let sx_t: f32 = dxy.x
                     let sy_t: f32 = dxy.y
                     sx = sx_t
@@ -463,11 +462,7 @@ pub fn imgtool_cmd_whitebalance(argc: i32, argv: usize) -> i32 {
                 }
             }
             let cs: usize = img_ops.imgtool_meta_to_colorspace(meta, tmp_cs)
-            let tx: f32 = mem.load_f32(cs + layout.RGB_COLOR_SPACE_WHITE + layout.VEC2F_X)
-            let ty: f32 = mem.load_f32(cs + layout.RGB_COLOR_SPACE_WHITE + layout.VEC2F_Y)
-            img_ops.imgtool_white_balance_mat(sx, sy, tx, ty, wb_m)
-            linalg_shims.mat3_mul(wb_m, cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB, t_m)
-            linalg_shims.mat3_mul(cs + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, t_m, cc_m)
+            img_ops.imgtool_white_balance_rgb(sx, sy, cs, cc_m)
             let w: i32 = mem.load_i32(img + layout.PBRT_IMAGE_WIDTH)
             let h: i32 = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
             var y: i32 = 0

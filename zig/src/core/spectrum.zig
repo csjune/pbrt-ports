@@ -446,6 +446,33 @@ pub const RGBColorSpace = struct {
     rgb2spec_blob: []const u8,
 };
 
+fn illuminantXyz(comptime daylight: bool, id: i32, temperature: Float) Vec3 {
+    var wx: Float = 0.0;
+    var wy: Float = 0.0;
+    var wz: Float = 0.0;
+    for (0..n_cie_samples) |k| {
+        const lam = lambda_min + @as(Float, @floatFromInt(k));
+        const iv = if (daylight) cieDSpectrum(temperature, lam) else namedSpectrumEval(id, lam);
+        wx += iv * spec_data.spec_CIE_X[k];
+        wy += iv * spec_data.spec_CIE_Y[k];
+        wz += iv * spec_data.spec_CIE_Z[k];
+    }
+    return Vec3.init(wx / cie_y_integral, wy / cie_y_integral, wz / cie_y_integral);
+}
+
+pub fn daylightXyz(temperature: Float) Vec3 {
+    return illuminantXyz(true, -1, temperature);
+}
+
+pub fn namedSpectrumXyz(id: i32) Vec3 {
+    return illuminantXyz(false, id, 0);
+}
+
+pub fn whiteBalanceRgb(src_white_xy: Vec2, cs: *const RGBColorSpace) Mat3 {
+    const wb = whiteBalanceMat(src_white_xy, cs.w);
+    return Mat3.mul(Mat3.mul(cs.rgb_from_xyz, wb), cs.xyz_from_rgb);
+}
+
 var g_cs_lock: thread.SpinLock = .{};
 var g_cs_ready: std.atomic.Value(u32) = .init(0);
 var g_colorspaces: [4]RGBColorSpace = undefined;
@@ -468,17 +495,7 @@ fn initSingleColorSpace(
     cs.illuminant_id = spec_data.findNamedSpectrumId(illum_name) orelse -1;
     cs.rgb2spec_blob = blob;
 
-    var wx: Float = 0.0;
-    var wy: Float = 0.0;
-    var wz: Float = 0.0;
-    for (0..n_cie_samples) |k| {
-        const lam = lambda_min + @as(Float, @floatFromInt(k));
-        const iv = namedSpectrumEval(cs.illuminant_id, lam);
-        wx += iv * spec_data.spec_CIE_X[k];
-        wy += iv * spec_data.spec_CIE_Y[k];
-        wz += iv * spec_data.spec_CIE_Z[k];
-    }
-    const W = Vec3.init(wx / cie_y_integral, wy / cie_y_integral, wz / cie_y_integral);
+    const W = namedSpectrumXyz(cs.illuminant_id);
     cs.w = xyzToXy(W);
 
     const R = xyToXyz(r, 1.0);
@@ -500,15 +517,25 @@ fn initSingleColorSpace(
     cs.rgb_from_xyz = cs.xyz_from_rgb.inverse() orelse Mat3.identity();
 }
 
+/// imgtool passes an empty blob to avoid embedding unused RGB-to-spectrum tables.
+pub fn initStandardColorSpace(cs: *RGBColorSpace, id: ColorSpaceId, blob: []const u8) void {
+    switch (id) {
+        .srgb => initSingleColorSpace(cs, id, "srgb", Vec2.init(0.64, 0.33), Vec2.init(0.30, 0.60), Vec2.init(0.15, 0.06), "stdillum-D65", blob),
+        .dci_p3 => initSingleColorSpace(cs, id, "dci-p3", Vec2.init(0.68, 0.32), Vec2.init(0.265, 0.690), Vec2.init(0.15, 0.06), "stdillum-D65", blob),
+        .rec2020 => initSingleColorSpace(cs, id, "rec2020", Vec2.init(0.708, 0.292), Vec2.init(0.170, 0.797), Vec2.init(0.131, 0.046), "stdillum-D65", blob),
+        .aces2065_1 => initSingleColorSpace(cs, id, "aces2065-1", Vec2.init(0.7347, 0.2653), Vec2.init(0.0, 1.0), Vec2.init(0.0001, -0.077), "illum-acesD60", blob),
+    }
+}
+
 fn ensureColorSpaces() void {
     if (g_cs_ready.load(.acquire) != 0) return;
     g_cs_lock.lock();
     defer g_cs_lock.unlock();
     if (g_cs_ready.load(.monotonic) != 0) return;
-    initSingleColorSpace(&g_colorspaces[0], .srgb, "srgb", Vec2.init(0.64, 0.33), Vec2.init(0.30, 0.60), Vec2.init(0.15, 0.06), "stdillum-D65", luts.rgb2spec_srgb);
-    initSingleColorSpace(&g_colorspaces[1], .dci_p3, "dci-p3", Vec2.init(0.68, 0.32), Vec2.init(0.265, 0.690), Vec2.init(0.15, 0.06), "stdillum-D65", luts.rgb2spec_dci_p3);
-    initSingleColorSpace(&g_colorspaces[2], .rec2020, "rec2020", Vec2.init(0.708, 0.292), Vec2.init(0.170, 0.797), Vec2.init(0.131, 0.046), "stdillum-D65", luts.rgb2spec_rec2020);
-    initSingleColorSpace(&g_colorspaces[3], .aces2065_1, "aces2065-1", Vec2.init(0.7347, 0.2653), Vec2.init(0.0, 1.0), Vec2.init(0.0001, -0.077), "illum-acesD60", luts.rgb2spec_aces2065_1);
+    initStandardColorSpace(&g_colorspaces[0], .srgb, luts.rgb2spec_srgb);
+    initStandardColorSpace(&g_colorspaces[1], .dci_p3, luts.rgb2spec_dci_p3);
+    initStandardColorSpace(&g_colorspaces[2], .rec2020, luts.rgb2spec_rec2020);
+    initStandardColorSpace(&g_colorspaces[3], .aces2065_1, luts.rgb2spec_aces2065_1);
     g_cs_ready.store(1, .release);
 }
 
@@ -816,17 +843,7 @@ pub const PixelSensor = struct {
             s.g_lut = spec_data.spec_CIE_Y;
             s.b_lut = spec_data.spec_CIE_Z;
             if (wb_temp > 0.0) {
-                var wx: Float = 0.0;
-                var wy: Float = 0.0;
-                var wz: Float = 0.0;
-                for (0..n_cie_samples) |k| {
-                    const lam = lambda_min + @as(Float, @floatFromInt(k));
-                    const d = cieDSpectrum(wb_temp, lam);
-                    wx += d * spec_data.spec_CIE_X[k];
-                    wy += d * spec_data.spec_CIE_Y[k];
-                    wz += d * spec_data.spec_CIE_Z[k];
-                }
-                const src_xyz = Vec3.init(wx / cie_y_integral, wy / cie_y_integral, wz / cie_y_integral);
+                const src_xyz = daylightXyz(wb_temp);
                 s.xyz_from_sensor_rgb = whiteBalanceMat(xyzToXy(src_xyz), out_cs.w);
             } else {
                 s.xyz_from_sensor_rgb = Mat3.identity();
@@ -979,6 +996,30 @@ test "dispersive BK7 uses original knots at fractional wavelengths" {
     inline for (ref, 0..) |eta, i| {
         try std.testing.expectEqual(eta, namedSpectrumEval(id, probe.lambda[i]));
         try std.testing.expectEqual(eta, sampled[i]);
+    }
+}
+
+test "imgtool white balance in RGB coordinates" {
+    const Case = struct {
+        space: ColorSpaceId,
+        kelvin: Float = 0,
+        illuminant: ?[]const u8 = null,
+        index: usize,
+        expected: Float,
+    };
+    const cases = [_]Case{
+        .{ .space = .srgb, .kelvin = 3997, .index = 0, .expected = if (Float == f32) 0x1.bd0f140000000p-1 else 0x1.bd0f0ab09ab4fp-1 },
+        .{ .space = .aces2065_1, .kelvin = 3998, .index = 5, .expected = if (Float == f32) 0x1.dc49580000000p-5 else 0x1.dc48b31f97965p-5 },
+        .{ .space = .dci_p3, .kelvin = 6500, .index = 4, .expected = if (Float == f32) 0x1.fffef80000000p-1 else 0x1.ffff12621c501p-1 },
+        .{ .space = .rec2020, .illuminant = "stdillum-A", .index = 6, .expected = if (Float == f32) 0x1.e4ace00000000p-7 else 0x1.e4acb89b2171dp-7 },
+        .{ .space = .srgb, .illuminant = "stdillum-F12", .index = 1, .expected = if (Float == f32) -0x1.ab48760000000p-2 else -0x1.ab4953c87dffdp-2 },
+    };
+    for (cases) |case| {
+        var cs: RGBColorSpace = undefined;
+        initStandardColorSpace(&cs, case.space, &.{});
+        const xyz = if (case.illuminant) |name| namedSpectrumXyz(spec_data.findNamedSpectrumId(name).?) else daylightXyz(case.kelvin);
+        const matrix = whiteBalanceRgb(xyzToXy(xyz), &cs);
+        try std.testing.expectEqual(case.expected, matrix.m[case.index / 3][case.index % 3]);
     }
 }
 

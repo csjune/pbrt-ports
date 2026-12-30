@@ -57,7 +57,6 @@ declare float @lml_safe_sqrtf(float)
 declare float @lml_srgb_to_linear(float)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
-declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 
 declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr)
@@ -78,7 +77,8 @@ declare i32 @imgtool_image_clone(ptr, ptr)
 declare i32 @imgtool_image_crop(ptr, ptr, i32, i32, i32, i32)
 declare float @imgtool_bilerp_repeat_clamp(ptr, float, float, i32)
 declare float @imgtool_image_diff_metric(ptr, ptr, i32, ptr, ptr)
-declare void @imgtool_white_balance_mat(float, float, float, float, ptr)
+declare void @imgtool_white_balance_rgb(float, float, ptr, ptr)
+declare %struct.Vec3f @pbrt_illuminant_xyz(ptr, i32, i32, ptr)
 declare i32 @imgtool_matching_filenames(ptr, ptr)
 declare void @imgtool_fmt_f64_general(ptr, double, i32)
 declare i32 @imgtool_arg_str(i32, ptr, ptr, ptr, ptr)
@@ -95,7 +95,7 @@ declare void @imgtool_wrap_equal_area_square(float, float, ptr, ptr)
 declare float @imgtool_spherical_theta(%struct.Vec3f)
 declare float @imgtool_spherical_phi(%struct.Vec3f)
 declare %struct.Vec3f @imgtool_piecewise_to_xyz(ptr, i32)
-declare %struct.Vec2f @imgtool_daylight_xy(float)
+declare %struct.Vec2f @pbrt_daylight_xy(float)
 
 @g_viridis_rgb = external constant [768 x float]
 
@@ -468,8 +468,7 @@ entry:
   %nbuf = alloca [128 x i8], align 1
   %nf = alloca i32, align 4
   %norm = alloca i32, align 4
-  %wb_m = alloca %struct.SquareMatrix3, align 4
-  %t_m = alloca %struct.SquareMatrix3, align 4
+  %illum471 = alloca [471 x float], align 4
   %cc_m = alloca %struct.SquareMatrix3, align 4
   %tmp_cs = alloca %struct.RGBColorSpace, align 8
   %img = alloca %struct.PbrtImage, align 8
@@ -616,7 +615,8 @@ bad_il:
   ret i32 1
 eval_il:
   %nfv = load i32, ptr %nf, align 4
-  %xyz = call %struct.Vec3f @imgtool_piecewise_to_xyz(ptr %pairs, i32 %nfv)
+  %normalize = load i32, ptr %norm, align 4
+  %xyz = call %struct.Vec3f @pbrt_illuminant_xyz(ptr %pairs, i32 %nfv, i32 %normalize, ptr %illum471)
   %X = extractvalue %struct.Vec3f %xyz, 0
   %Y = extractvalue %struct.Vec3f %xyz, 1
   %Z = extractvalue %struct.Vec3f %xyz, 2
@@ -629,7 +629,7 @@ eval_il:
 chk_t:
   br i1 %has_t, label %from_temp, label %from_prim
 from_temp:
-  %dxy = call %struct.Vec2f @imgtool_daylight_xy(float %tv)
+  %dxy = call %struct.Vec2f @pbrt_daylight_xy(float %tv)
   %sx_t = extractvalue %struct.Vec2f %dxy, 0
   %sy_t = extractvalue %struct.Vec2f %dxy, 1
   br label %apply_wb
@@ -659,16 +659,7 @@ apply_wb:
   %sx = phi float [ %sx_il, %eval_il ], [ %sx_t, %from_temp ], [ %sx_p, %ld_xy ]
   %sy = phi float [ %sy_il, %eval_il ], [ %sy_t, %from_temp ], [ %sy_p, %ld_xy ]
   %cs = call ptr @imgtool_meta_to_colorspace(ptr %meta, ptr %tmp_cs)
-  %pwx = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 3, i32 0
-  %pwy = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 3, i32 1
-  %tx = load float, ptr %pwx, align 4
-  %ty = load float, ptr %pwy, align 4
-  call void @imgtool_white_balance_mat(float %sx, float %sy, float %tx, float %ty, ptr %wb_m)
-  %xfr = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 4
-  %rfx = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 5
-  call void @pbrt_mat3_mul(ptr %wb_m, ptr %xfr, ptr %t_m)
-  call void @pbrt_mat3_mul(ptr %rfx, ptr %t_m, ptr %cc_m)
-
+  call void @imgtool_white_balance_rgb(float %sx, float %sy, ptr %cs, ptr %cc_m)
   %wp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 0
   %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
   %w = load i32, ptr %wp, align 4

@@ -3430,7 +3430,46 @@ ret:
         "spectrum.ll rgb2spec data float loads",
     )
 
-    return dedup_declares(joined + "\n")
+    s = dedup_declares(joined + "\n")
+    s = must_replace(
+        s,
+        """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
+  double f0x3FECA4A8C0000000, double f0x3FD10CB2A0000000, double f0xBFC4A8C160000000,
+  double f0xBFE801A360000000, double f0x3FFB6A7F00000000, double f0x3FA2CA57A0000000,
+  double f0x3FA3EAB360000000, double f0xBFB1893740000000, double f0x3FF0793DE0000000
+], align 4
+
+@g_wb_xyz_from_lms = private unnamed_addr constant [9 x double] [
+  double f0x3FEF957260000000, double f0xBFC2D2AA60000000, double f0x3FC479AAE0000000,
+  double f0x3FDBAAE2A0000000, double f0x3FE09667C0000000, double f0x3FA93CB240000000,
+  double f0xBF81777960000000, double f0x3FA4807D60000000, double f0x3FEEFDD880000000
+], align 4""",
+        """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
+  double 0.8951,  double 0.2664,  double -0.1614,
+  double -0.7502, double 1.7135,  double 0.0367,
+  double 0.0389,  double -0.0685, double 1.0296
+], align 8
+
+@g_wb_xyz_from_lms = private unnamed_addr constant [9 x double] [
+  double 0.986993,    double -0.147054, double 0.159963,
+  double 0.432305,    double 0.51836,   double 0.0492912,
+  double -0.00852866, double 0.0400428, double 0.968487
+], align 8""",
+        "spectrum.ll Bradford matrices",
+    )
+    # Spectra::D promotes its f32 literals and products in a double build.
+    # Undo the generic conversion of 0.03 in this function only.
+    start = s.index("define dso_local void @pbrt_build_daylight(")
+    end = s.index("\n}", start)
+    daylight = must_replace(s[start:end], "f0x3F9EB851EB851EB8", "f0x3F9EB851E0000000",
+                            "spectrum.ll Spectra::D coefficient")
+    s = s[:start] + daylight + s[end:]
+    for old_hex, new_hex in (
+        ("f0x3FD403B7E0000000", "f0x3FD403B7B00515E9"),  # D65 x = 0.3127269
+        ("f0x3FD50EB760000000", "f0x3FD50EB752E80461"),  # D65 y = 0.3290232
+    ):
+        s = s.replace(old_hex, new_hex)
+    return s
 
 
 def patch_curves_ll(text: str) -> str:
@@ -4223,22 +4262,10 @@ entry:
     if not sw_m:
         raise RuntimeError("gen_fp64: could not locate @g_cc_swatches in film_camera.ll")
     s = s[: sw_m.start()] + _build_v4_swatches_ir() + s[sw_m.end() :]
-    # 6. Upgrade Bradford & fallback sRGB matrices to true FP64 + align 8
+    # 6. Upgrade the standalone sRGB fallback matrices to FP64.
     s = must_replace(
         s,
-        """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
-  double f0x3FECA4A8C0000000, double f0x3FD10CB2A0000000, double f0xBFC4A8C160000000,
-  double f0xBFE801A360000000, double f0x3FFB6A7F00000000, double f0x3FA2CA57A0000000,
-  double f0x3FA3EAB360000000, double f0xBFB1893740000000, double f0x3FF0793DE0000000
-], align 4
-
-@g_wb_xyz_from_lms = private unnamed_addr constant [9 x double] [
-  double f0x3FEF957260000000, double f0xBFC2D2AA60000000, double f0x3FC479AAE0000000,
-  double f0x3FDBAAE2A0000000, double f0x3FE09667C0000000, double f0x3FA93CB240000000,
-  double f0xBF81777960000000, double f0x3FA4807D60000000, double f0x3FEEFDD880000000
-], align 4
-
-; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
+        """; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
 @g_wb_srgb_xfr_fb = private unnamed_addr constant [9 x double] [
   double f0x3FDA65B500000000, double f0x3FD6E285A0000000, double f0x3FC71890E0000000,
   double f0x3FCB38E2A0000000, double f0x3FE6E285A0000000, double f0x3FB27A0D80000000,
@@ -4250,19 +4277,7 @@ entry:
   double f0xBFEF043BC0000000, double f0x3FFE042560000000, double f0x3FA546D5A0000000,
   double f0x3FAC7D4EC0000000, double f0xBFCA1D8820000000, double f0x3FF0EA66C0000000
 ], align 4""",
-        """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
-  double 0.8951,  double 0.2664,  double -0.1614,
-  double -0.7502, double 1.7135,  double 0.0367,
-  double 0.0389,  double -0.0685, double 1.0296
-], align 8
-
-@g_wb_xyz_from_lms = private unnamed_addr constant [9 x double] [
-  double 0.986993,    double -0.147054, double 0.159963,
-  double 0.432305,    double 0.51836,   double 0.0492912,
-  double -0.00852866, double 0.0400428, double 0.968487
-], align 8
-
-; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
+        """; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
 @g_wb_srgb_xfr_fb = private unnamed_addr constant [9 x double] [
   double f0x3FDA65B4F641DB50, double f0x3FD6E285A7CF2143, double f0x3FC71890E706E9FC,
   double f0x3FCB38E29DF3EA2A, double f0x3FE6E285A7CF2143, double f0x3FB27A0D859F2196,
@@ -4274,15 +4289,8 @@ entry:
   double f0xBFEF043BB56AFED9, double f0x3FFE042569E7F0B2, double f0x3FA546D59A68D72C,
   double f0x3FAC7D4EB273D8E9, double f0xBFCA1D882394DC27, double f0x3FF0EA66B9F4C8C9
 ], align 8""",
-        "film_camera.ll bradford and srgb fallback matrices",
+        "film_camera.ll srgb fallback matrices",
     )
-    # Spectra::D promotes its f32 literals and products in a double build.
-    # Undo the generic conversion of 0.03 in this function only.
-    start = s.index("define internal void @film_build_d_illum(")
-    end = s.index("\n}", start)
-    daylight = must_replace(s[start:end], "f0x3F9EB851EB851EB8", "f0x3F9EB851E0000000",
-                            "film_camera.ll Spectra::D coefficient")
-    s = s[:start] + daylight + s[end:]
     for old_hex, new_hex in (
         ("f0x3FD403B7E0000000", "f0x3FD403B7B00515E9"),  # D65 x = 0.3127269
         ("f0x3FD50EB760000000", "f0x3FD50EB752E80461"),  # D65 y = 0.3290232

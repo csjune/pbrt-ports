@@ -562,8 +562,13 @@ pub fn imgtool_image_diff_metric(img: usize, ref: usize, metric: i32, out_err_im
     return mem.f32_from_bits(0x7fc00000)
 }
 
-pub fn imgtool_white_balance_mat(sx: f32, sy: f32, tx: f32, ty: f32, out_m: usize) {
-    ffi.lml_color_white_balance_matrix(sx, sy, tx, ty, out_m)
+pub fn imgtool_white_balance_rgb(sx: f32, sy: f32, cs: usize, out: usize) {
+    let wb = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
+    let tmp = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
+    let target = codec.read_vec2f(cs + layout.RGB_COLOR_SPACE_WHITE)
+    spectrum.white_balance_mat(rec.Vec2f { x: sx, y: sy }, target, wb)
+    linalg_shims.mat3_mul(cs + layout.RGB_COLOR_SPACE_RGB_FROM_XYZ, wb, tmp)
+    linalg_shims.mat3_mul(tmp, cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB, out)
 }
 
 pub fn imgtool_convert_cs_mat(src_cs: usize, dst_cs: usize, out_m: usize) {

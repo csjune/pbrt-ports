@@ -102,7 +102,8 @@ declare void @pbrt_err(ptr)
 ; EXR / PNG Header Metadata Peek & Chromaticities Writer
 ; ============================================================================
 
-declare void @lml_color_white_balance_matrix(float, float, float, float, ptr) nounwind
+declare void @pbrt_white_balance_mat(%struct.Vec2f, %struct.Vec2f, ptr) nounwind
+declare void @pbrt_mat3_mul(ptr, ptr, ptr) nounwind
 declare void @lml_color_rgb_conversion_matrix(ptr, ptr, ptr) nounwind
 declare i1 @lml_color_chroma_close(float, float) nounwind memory(none)
 
@@ -928,9 +929,19 @@ ret_v:
 ; Bradford WhiteBalance & ColorSpace Conversion Matrices
 ; ============================================================================
 
-define dso_local void @imgtool_white_balance_mat(float %sx, float %sy, float %tx, float %ty, ptr %out_m) nounwind alwaysinline {
+define dso_local void @imgtool_white_balance_rgb(float %sx, float %sy, ptr %cs, ptr %out) nounwind {
 entry:
-  call void @lml_color_white_balance_matrix(float %sx, float %sy, float %tx, float %ty, ptr %out_m)
+  %wb_m = alloca %struct.SquareMatrix3, align 4
+  %t_m = alloca %struct.SquareMatrix3, align 4
+  %s0 = insertvalue %struct.Vec2f poison, float %sx, 0
+  %src = insertvalue %struct.Vec2f %s0, float %sy, 1
+  %wp = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 3
+  %target = load %struct.Vec2f, ptr %wp, align 4
+  call void @pbrt_white_balance_mat(%struct.Vec2f %src, %struct.Vec2f %target, ptr %wb_m)
+  %xfr = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 4
+  %rfx = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 5
+  call void @pbrt_mat3_mul(ptr %rfx, ptr %wb_m, ptr %t_m)
+  call void @pbrt_mat3_mul(ptr %t_m, ptr %xfr, ptr %out)
   ret void
 }
 

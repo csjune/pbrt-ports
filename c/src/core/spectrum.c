@@ -307,6 +307,30 @@ Float pbrt_cie_d_spectrum(Float temperature, Float lambda_nm) {
  * RGBColorSpace & 64^3 RGBToSpectrumTable (#embed)
  * ============================================================================ */
 
+static Vec3f illuminant_xyz(i32 id, Float temperature, bool daylight) {
+    /* SpectrumToXYZ accumulates in the active precision, not always double. */
+    Float wx = PBRT_F(0.0), wy = PBRT_F(0.0), wz = PBRT_F(0.0);
+    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
+        Float lam = PBRT_LAMBDA_MIN + (Float)k;
+        Float iv = daylight ? pbrt_cie_d_spectrum(temperature, lam)
+                            : pbrt_named_spectrum_eval(id, lam);
+        wx += iv * g_spec_CIE_X[k];
+        wy += iv * g_spec_CIE_Y[k];
+        wz += iv * g_spec_CIE_Z[k];
+    }
+    return vec3(wx / PBRT_CIE_Y_INTEGRAL,
+                wy / PBRT_CIE_Y_INTEGRAL,
+                wz / PBRT_CIE_Y_INTEGRAL);
+}
+
+Vec3f pbrt_daylight_xyz(Float temperature) {
+    return illuminant_xyz(-1, temperature, true);
+}
+
+Vec3f pbrt_named_spectrum_xyz(i32 id) {
+    return illuminant_xyz(id, 0, false);
+}
+
 static SysSpinlock   g_cs_lock = {0};
 static atomic_int    g_cs_ready = 0;
 static RGBColorSpace g_colorspaces[4];
@@ -322,18 +346,7 @@ static void init_single_colorspace(RGBColorSpace *cs, PbrtColorSpaceId id, const
     cs->illuminant_id = pbrt_find_named_spectrum_id(illum_name);
     cs->rgb2spec_blob = blob;
 
-    /* Integrate illuminant against CIE X/Y/Z over [360..830]nm */
-    Float wx = PBRT_F(0.0), wy = PBRT_F(0.0), wz = PBRT_F(0.0);
-    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-        Float lam = PBRT_LAMBDA_MIN + (Float)k;
-        Float iv = pbrt_named_spectrum_eval(cs->illuminant_id, lam);
-        wx += iv * g_spec_CIE_X[k];
-        wy += iv * g_spec_CIE_Y[k];
-        wz += iv * g_spec_CIE_Z[k];
-    }
-    Vec3f W = { wx / PBRT_CIE_Y_INTEGRAL,
-                wy / PBRT_CIE_Y_INTEGRAL,
-                wz / PBRT_CIE_Y_INTEGRAL };
+    Vec3f W = pbrt_named_spectrum_xyz(cs->illuminant_id);
     cs->w = pbrt_xyz_to_xy(W);
 
     Vec3f R = pbrt_xy_to_xyz(r, PBRT_F(1.0));
@@ -357,22 +370,40 @@ static void init_single_colorspace(RGBColorSpace *cs, PbrtColorSpaceId id, const
     mat3_inverse(cs->xyz_from_rgb, &cs->rgb_from_xyz);
 }
 
+void pbrt_colorspace_init_standard(RGBColorSpace *cs, PbrtColorSpaceId id, const u8 *blob) {
+    switch (id) {
+    default:
+    case PBRT_CS_SRGB:
+        init_single_colorspace(cs, PBRT_CS_SRGB, "srgb",
+                               vec2(PBRT_F(0.64), PBRT_F(0.33)), vec2(PBRT_F(0.30), PBRT_F(0.60)), vec2(PBRT_F(0.15), PBRT_F(0.06)),
+                               "stdillum-D65", blob);
+        break;
+    case PBRT_CS_DCI_P3:
+        init_single_colorspace(cs, PBRT_CS_DCI_P3, "dci-p3",
+                               vec2(PBRT_F(0.68), PBRT_F(0.32)), vec2(PBRT_F(0.265), PBRT_F(0.690)), vec2(PBRT_F(0.15), PBRT_F(0.06)),
+                               "stdillum-D65", blob);
+        break;
+    case PBRT_CS_REC2020:
+        init_single_colorspace(cs, PBRT_CS_REC2020, "rec2020",
+                               vec2(PBRT_F(0.708), PBRT_F(0.292)), vec2(PBRT_F(0.170), PBRT_F(0.797)), vec2(PBRT_F(0.131), PBRT_F(0.046)),
+                               "stdillum-D65", blob);
+        break;
+    case PBRT_CS_ACES2065_1:
+        init_single_colorspace(cs, PBRT_CS_ACES2065_1, "aces2065-1",
+                               vec2(PBRT_F(0.7347), PBRT_F(0.2653)), vec2(PBRT_F(0.0), PBRT_F(1.0)), vec2(PBRT_F(0.0001), -PBRT_F(0.077)),
+                               "illum-acesD60", blob);
+        break;
+    }
+}
+
 static void ensure_colorspaces(void) {
     if (atomic_load_explicit(&g_cs_ready, memory_order_acquire)) return;
     sys_spin_lock(&g_cs_lock);
     if (!atomic_load_explicit(&g_cs_ready, memory_order_relaxed)) {
-        init_single_colorspace(&g_colorspaces[PBRT_CS_SRGB], PBRT_CS_SRGB, "srgb",
-                               vec2(PBRT_F(0.64), PBRT_F(0.33)), vec2(PBRT_F(0.30), PBRT_F(0.60)), vec2(PBRT_F(0.15), PBRT_F(0.06)),
-                               "stdillum-D65", g_rgb2spec_srgb);
-        init_single_colorspace(&g_colorspaces[PBRT_CS_DCI_P3], PBRT_CS_DCI_P3, "dci-p3",
-                               vec2(PBRT_F(0.68), PBRT_F(0.32)), vec2(PBRT_F(0.265), PBRT_F(0.690)), vec2(PBRT_F(0.15), PBRT_F(0.06)),
-                               "stdillum-D65", g_rgb2spec_dci_p3);
-        init_single_colorspace(&g_colorspaces[PBRT_CS_REC2020], PBRT_CS_REC2020, "rec2020",
-                               vec2(PBRT_F(0.708), PBRT_F(0.292)), vec2(PBRT_F(0.170), PBRT_F(0.797)), vec2(PBRT_F(0.131), PBRT_F(0.046)),
-                               "stdillum-D65", g_rgb2spec_rec2020);
-        init_single_colorspace(&g_colorspaces[PBRT_CS_ACES2065_1], PBRT_CS_ACES2065_1, "aces2065-1",
-                               vec2(PBRT_F(0.7347), PBRT_F(0.2653)), vec2(PBRT_F(0.0), PBRT_F(1.0)), vec2(PBRT_F(0.0001), -PBRT_F(0.077)),
-                               "illum-acesD60", g_rgb2spec_aces2065_1);
+        pbrt_colorspace_init_standard(&g_colorspaces[PBRT_CS_SRGB], PBRT_CS_SRGB, g_rgb2spec_srgb);
+        pbrt_colorspace_init_standard(&g_colorspaces[PBRT_CS_DCI_P3], PBRT_CS_DCI_P3, g_rgb2spec_dci_p3);
+        pbrt_colorspace_init_standard(&g_colorspaces[PBRT_CS_REC2020], PBRT_CS_REC2020, g_rgb2spec_rec2020);
+        pbrt_colorspace_init_standard(&g_colorspaces[PBRT_CS_ACES2065_1], PBRT_CS_ACES2065_1, g_rgb2spec_aces2065_1);
         atomic_store_explicit(&g_cs_ready, 1, memory_order_release);
     }
     sys_spin_unlock(&g_cs_lock);
@@ -715,17 +746,7 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         memcpy(s->b_lut, g_spec_CIE_Z, sizeof(s->b_lut));
 
         if (wb_temp > PBRT_F(0.0)) {
-            Float wx = PBRT_F(0.0), wy = PBRT_F(0.0), wz = PBRT_F(0.0);
-            for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-                Float lam = PBRT_LAMBDA_MIN + (Float)k;
-                Float d = pbrt_cie_d_spectrum(wb_temp, lam);
-                wx += d * g_spec_CIE_X[k];
-                wy += d * g_spec_CIE_Y[k];
-                wz += d * g_spec_CIE_Z[k];
-            }
-            Vec3f src_xyz = { wx / PBRT_CIE_Y_INTEGRAL,
-                              wy / PBRT_CIE_Y_INTEGRAL,
-                              wz / PBRT_CIE_Y_INTEGRAL };
+            Vec3f src_xyz = pbrt_daylight_xyz(wb_temp);
             s->xyz_from_sensor_rgb = pbrt_white_balance_mat(pbrt_xyz_to_xy(src_xyz), out_cs->w);
         } else {
             s->xyz_from_sensor_rgb = mat3_identity();

@@ -404,34 +404,13 @@ static void img_cs_build_from_primaries(RGBColorSpace *cs, PbrtColorSpaceId id, 
         cs->rgb_from_xyz = mat3_identity();
 }
 
-static void img_cs_init_named(RGBColorSpace *cs, PbrtColorSpaceId id, const char *name,
-                              Vec2f r, Vec2f g, Vec2f b, const char *illum_name) {
-    i32 iid = pbrt_find_named_spectrum_id(illum_name);
-    f64 wx = 0.0, wy = 0.0, wz = 0.0;
-    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-        f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-        f64 iv = (f64)pbrt_named_spectrum_eval(iid, lam);
-        wx += iv * (f64)g_spec_CIE_X[k];
-        wy += iv * (f64)g_spec_CIE_Y[k];
-        wz += iv * (f64)g_spec_CIE_Z[k];
-    }
-    Vec3f W = { (Float)(wx / PBRT_CIE_Y_INTEGRAL),
-                (Float)(wy / PBRT_CIE_Y_INTEGRAL),
-                (Float)(wz / PBRT_CIE_Y_INTEGRAL) };
-    img_cs_build_from_primaries(cs, id, name, r, g, b, pbrt_xyz_to_xy(W));
-    cs->illuminant_id = iid;
-}
-
 static void img_ensure_colorspaces(void) {
     if (g_img_cs_ready) return;
-    img_cs_init_named(&g_img_cs[PBRT_CS_SRGB], PBRT_CS_SRGB, "sRGB",
-                      vec2(PBRT_F(0.64), PBRT_F(0.33)), vec2(PBRT_F(0.30), PBRT_F(0.60)), vec2(PBRT_F(0.15), PBRT_F(0.06)), "stdillum-D65");
-    img_cs_init_named(&g_img_cs[PBRT_CS_DCI_P3], PBRT_CS_DCI_P3, "DCI-P3",
-                      vec2(PBRT_F(0.68), PBRT_F(0.32)), vec2(PBRT_F(0.265), PBRT_F(0.690)), vec2(PBRT_F(0.15), PBRT_F(0.06)), "stdillum-D65");
-    img_cs_init_named(&g_img_cs[PBRT_CS_REC2020], PBRT_CS_REC2020, "rec2020",
-                      vec2(PBRT_F(0.708), PBRT_F(0.292)), vec2(PBRT_F(0.170), PBRT_F(0.797)), vec2(PBRT_F(0.131), PBRT_F(0.046)), "stdillum-D65");
-    img_cs_init_named(&g_img_cs[PBRT_CS_ACES2065_1], PBRT_CS_ACES2065_1, "ACES",
-                      vec2(PBRT_F(0.7347), PBRT_F(0.2653)), vec2(PBRT_F(0.0), PBRT_F(1.0)), vec2(PBRT_F(0.0001), PBRT_F(-0.077)), "illum-acesD60");
+    static const char *const names[] = {"sRGB", "DCI-P3", "rec2020", "ACES"};
+    for (i32 i = 0; i < 4; ++i) {
+        pbrt_colorspace_init_standard(&g_img_cs[i], (PbrtColorSpaceId)i, nullptr);
+        g_img_cs[i].name = names[i];
+    }
     g_img_cs_ready = true;
 }
 
@@ -513,34 +492,6 @@ static i32 img_find_named_spectrum_ci(const char *name) {
             return i;
     }
     return -1;
-}
-
-static Vec3f img_named_spectrum_to_xyz(i32 spec_id) {
-    f64 sx = 0.0, sy = 0.0, sz = 0.0;
-    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-        f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-        f64 v = (f64)pbrt_named_spectrum_eval(spec_id, lam);
-        sx += v * (f64)g_spec_CIE_X[k];
-        sy += v * (f64)g_spec_CIE_Y[k];
-        sz += v * (f64)g_spec_CIE_Z[k];
-    }
-    return vec3((Float)(sx / PBRT_CIE_Y_INTEGRAL),
-                (Float)(sy / PBRT_CIE_Y_INTEGRAL),
-                (Float)(sz / PBRT_CIE_Y_INTEGRAL));
-}
-
-static Vec3f img_daylight_d_to_xyz(f32 temperature) {
-    f64 sx = 0.0, sy = 0.0, sz = 0.0;
-    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-        f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-        f64 v = (f64)pbrt_cie_d_spectrum(temperature, lam);
-        sx += v * (f64)g_spec_CIE_X[k];
-        sy += v * (f64)g_spec_CIE_Y[k];
-        sz += v * (f64)g_spec_CIE_Z[k];
-    }
-    return vec3((Float)(sx / PBRT_CIE_Y_INTEGRAL),
-                (Float)(sy / PBRT_CIE_Y_INTEGRAL),
-                (Float)(sz / PBRT_CIE_Y_INTEGRAL));
 }
 
 // Exact pbrt-v4 PiecewiseLinearSpectrum::operator()(lambda) (returns 0 outside [lam[0], lam[n-1]]!)
@@ -9591,15 +9542,14 @@ static int cmd_whitebalance(i32 argc, char **argv) {
             imgdoc_free(&doc);
             return 1;
         }
-        src_white = pbrt_xyz_to_xy(img_named_spectrum_to_xyz(sid));
+        src_white = pbrt_xyz_to_xy(pbrt_named_spectrum_xyz(sid));
     } else if (temperature > 0.0f) {
-        src_white = pbrt_xyz_to_xy(img_daylight_d_to_xyz(temperature));
+        src_white = pbrt_xyz_to_xy(pbrt_daylight_xyz(temperature));
     } else {
         src_white = vec2(xy[0], xy[1]);
     }
 
-    Mat3 wb = pbrt_white_balance_mat(src_white, cs.w);
-    Mat3 cc = mat3_mul(cs.rgb_from_xyz, mat3_mul(wb, cs.xyz_from_rgb));
+    Mat3 cc = pbrt_white_balance_rgb(src_white, &cs);
 
     usize npix = (usize)doc.img.width * (usize)doc.img.height;
     i32 nc = doc.img.n_channels;

@@ -688,22 +688,12 @@ fn imgMatchingFilenames(allocator: std.mem.Allocator, base_prefix: []const u8, o
 // 4. Lightweight ColorSpace Registry & Spectral Math (no 38MB rgb2spec blobs!)
 // ============================================================================
 
-const ImgCS = struct {
-    id: ImgColorSpace = .srgb,
-    name: []const u8 = "sRGB",
-    r: Vec2 = Vec2.init(0, 0),
-    g: Vec2 = Vec2.init(0, 0),
-    b: Vec2 = Vec2.init(0, 0),
-    w: Vec2 = Vec2.init(0, 0),
-    xyz_from_rgb: Mat3 = Mat3.identity(),
-    rgb_from_xyz: Mat3 = Mat3.identity(),
-    illuminant_id: i32 = -1,
-};
+const ImgCS = spectrum.RGBColorSpace;
 
 var g_img_cs_ready: bool = false;
 var g_img_cs: [4]ImgCS = undefined;
 
-fn imgCsBuildFromPrimaries(cs: *ImgCS, id: ImgColorSpace, name: []const u8, r: Vec2, g: Vec2, b: Vec2, w: Vec2) void {
+fn imgCsBuildFromPrimaries(cs: *ImgCS, id: spectrum.ColorSpaceId, name: []const u8, r: Vec2, g: Vec2, b: Vec2, w: Vec2) void {
     cs.id = id;
     cs.name = name;
     cs.r = r;
@@ -711,6 +701,7 @@ fn imgCsBuildFromPrimaries(cs: *ImgCS, id: ImgColorSpace, name: []const u8, r: V
     cs.b = b;
     cs.w = w;
     cs.illuminant_id = -1;
+    cs.rgb2spec_blob = &.{};
 
     const W = spectrum.xyToXyz(w, 1.0);
     const R = spectrum.xyToXyz(r, 1.0);
@@ -737,30 +728,13 @@ fn imgCsBuildFromPrimaries(cs: *ImgCS, id: ImgColorSpace, name: []const u8, r: V
     cs.rgb_from_xyz = cs.xyz_from_rgb.inverse() orelse Mat3.identity();
 }
 
-fn imgCsInitNamed(cs: *ImgCS, id: ImgColorSpace, name: []const u8, r: Vec2, g: Vec2, b: Vec2, illum_name: []const u8) void {
-    const iid = spec_data.findNamedSpectrumId(illum_name) orelse -1;
-    var wx: f64 = 0.0;
-    var wy: f64 = 0.0;
-    var wz: f64 = 0.0;
-    for (0..spectrum.n_cie_samples) |k| {
-        const lam: Float = spectrum.lambda_min + @as(Float, @floatFromInt(k));
-        const iv: f64 = @floatCast(spectrum.namedSpectrumEval(iid, lam));
-        wx += iv * @as(f64, @floatCast(spec_data.spec_CIE_X[k]));
-        wy += iv * @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
-        wz += iv * @as(f64, @floatCast(spec_data.spec_CIE_Z[k]));
-    }
-    const y_int: f64 = @floatCast(spectrum.cie_y_integral);
-    const W = Vec3.init(@floatCast(wx / y_int), @floatCast(wy / y_int), @floatCast(wz / y_int));
-    imgCsBuildFromPrimaries(cs, id, name, r, g, b, spectrum.xyzToXy(W));
-    cs.illuminant_id = iid;
-}
-
 fn imgEnsureColorSpaces() void {
     if (g_img_cs_ready) return;
-    imgCsInitNamed(&g_img_cs[0], .srgb, "sRGB", Vec2.init(0.64, 0.33), Vec2.init(0.30, 0.60), Vec2.init(0.15, 0.06), "stdillum-D65");
-    imgCsInitNamed(&g_img_cs[1], .dci_p3, "DCI-P3", Vec2.init(0.68, 0.32), Vec2.init(0.265, 0.690), Vec2.init(0.15, 0.06), "stdillum-D65");
-    imgCsInitNamed(&g_img_cs[2], .rec2020, "rec2020", Vec2.init(0.708, 0.292), Vec2.init(0.170, 0.797), Vec2.init(0.131, 0.046), "stdillum-D65");
-    imgCsInitNamed(&g_img_cs[3], .aces2065_1, "ACES", Vec2.init(0.7347, 0.2653), Vec2.init(0.0, 1.0), Vec2.init(0.0001, -0.077), "illum-acesD60");
+    const names = [_][]const u8{ "sRGB", "DCI-P3", "rec2020", "ACES" };
+    for (&g_img_cs, names, 0..) |*cs, name, i| {
+        spectrum.initStandardColorSpace(cs, @enumFromInt(i), &.{});
+        cs.name = name;
+    }
     g_img_cs_ready = true;
 }
 
@@ -841,36 +815,6 @@ fn imgFindNamedSpectrumCi(name: []const u8) i32 {
         if (imgStreqCi(name, entry.name)) return @intCast(idx);
     }
     return -1;
-}
-
-fn imgNamedSpectrumToXyz(spec_id: i32) Vec3 {
-    var sx: f64 = 0.0;
-    var sy: f64 = 0.0;
-    var sz: f64 = 0.0;
-    for (0..spectrum.n_cie_samples) |k| {
-        const lam: Float = spectrum.lambda_min + @as(Float, @floatFromInt(k));
-        const v: f64 = @floatCast(spectrum.namedSpectrumEval(spec_id, lam));
-        sx += v * @as(f64, @floatCast(spec_data.spec_CIE_X[k]));
-        sy += v * @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
-        sz += v * @as(f64, @floatCast(spec_data.spec_CIE_Z[k]));
-    }
-    const y_int: f64 = @floatCast(spectrum.cie_y_integral);
-    return Vec3.init(@floatCast(sx / y_int), @floatCast(sy / y_int), @floatCast(sz / y_int));
-}
-
-fn imgDaylightDToXyz(temperature: f32) Vec3 {
-    var sx: f64 = 0.0;
-    var sy: f64 = 0.0;
-    var sz: f64 = 0.0;
-    for (0..spectrum.n_cie_samples) |k| {
-        const lam: Float = spectrum.lambda_min + @as(Float, @floatFromInt(k));
-        const v: f64 = @floatCast(spectrum.cieDSpectrum(toFloat(temperature), lam));
-        sx += v * @as(f64, @floatCast(spec_data.spec_CIE_X[k]));
-        sy += v * @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
-        sz += v * @as(f64, @floatCast(spec_data.spec_CIE_Z[k]));
-    }
-    const y_int: f64 = @floatCast(spectrum.cie_y_integral);
-    return Vec3.init(@floatCast(sx / y_int), @floatCast(sy / y_int), @floatCast(sz / y_int));
 }
 
 /// Exact pbrt-v4 PiecewiseLinearSpectrum::operator()(lambda) (returns 0 outside [lam[0], lam[n-1]]).
@@ -4539,15 +4483,14 @@ fn cmdWhitebalance(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
             eprint("imgtool whitebalance: illuminant \"{s}\" unknown.\n", .{sname});
             return 1;
         }
-        src_white = spectrum.xyzToXy(imgNamedSpectrumToXyz(sid));
+        src_white = spectrum.xyzToXy(spectrum.namedSpectrumXyz(sid));
     } else if (temperature > 0.0) {
-        src_white = spectrum.xyzToXy(imgDaylightDToXyz(temperature));
+        src_white = spectrum.xyzToXy(spectrum.daylightXyz(toFloat(temperature)));
     } else {
         src_white = Vec2.init(toFloat(xy[0]), toFloat(xy[1]));
     }
 
-    const wb = spectrum.whiteBalanceMat(src_white, cs.w);
-    const cc = Mat3.mul(cs.rgb_from_xyz, Mat3.mul(wb, cs.xyz_from_rgb));
+    const cc = spectrum.whiteBalanceRgb(src_white, &cs);
 
     const npix: usize = @intCast(@as(i64, doc.img.width) * @as(i64, doc.img.height));
     const nc: usize = @intCast(doc.img.n_channels);

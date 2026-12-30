@@ -6,6 +6,7 @@ use numeric.linalg_shims
 use numeric.spectrum
 use std.native as mem
 use tables.fixtures
+use tables.spectrum_data
 use tools.imgtool.cmd_core
 use tools.imgtool.cmd_extra
 use tools.imgtool.cmd_more
@@ -163,14 +164,42 @@ fn t_sky_ea() {
     let sun_hi: bool = r_sun > r_sky
     t_check(s_pos)
     t_check(sun_hi)
-    let d65: rec.Vec2f = skymodel.imgtool_daylight_xy(6500.0 as f32)
+    let d65: rec.Vec2f = spectrum.daylight_xy(6500.0 as f32)
     let k_d65x: bool = near_f(d65.x, 0.3127 as f32, 0.002 as f32)
     let k_d65y: bool = near_f(d65.y, 0.329 as f32, 0.002 as f32)
     t_check(k_d65x)
     t_check(k_d65y)
-    let d30: rec.Vec2f = skymodel.imgtool_daylight_xy(3000.0 as f32)
+    let d30: rec.Vec2f = spectrum.daylight_xy(3000.0 as f32)
     let k_d30: bool = near_f(d30.x, 0.4369 as f32, 0.005 as f32)
     t_check(k_d30)
+    t_end()
+}
+
+fn check_wb_rgb(name: usize, illuminant: usize, temperature: f32, index: usize, expected: f32) {
+    let m = mem.stack(layout.SQUARE_MATRIX3_SIZE, 4)
+    var xy: rec.Vec2f = rec.zero_vec2f()
+    if illuminant == 0 {
+        xy = spectrum.daylight_xy(temperature)
+    } else {
+        let nf = mem.stack(4, 4)
+        let norm = mem.stack(4, 4)
+        let illum471 = mem.stack(1884, 4)
+        let pairs = spectrum_data.find_named_spectrum(illuminant, nf, norm)
+        let xyz = spectrum.illuminant_xyz(pairs, mem.load_i32(nf), mem.load_i32(norm), illum471)
+        let sum = xyz.x + xyz.y + xyz.z
+        xy = rec.Vec2f { x: xyz.x / sum, y: xyz.y / sum }
+    }
+    img_ops.imgtool_white_balance_rgb(xy.x, xy.y, spectrum.colorspace_get_named(name), m)
+    t_check(mem.load_f32(m + index * 4) == expected)
+}
+
+fn t_white_balance() {
+    t_begin(mem.literal("imgtool/white_balance_rgb"))
+    check_wb_rgb(mem.literal("srgb"), 0, 3997.0, 0, mem.f32_from_bits(0x3f5e878a))
+    check_wb_rgb(mem.literal("aces2065-1"), 0, 3998.0, 5, mem.f32_from_bits(0x3d6e24ac))
+    check_wb_rgb(mem.literal("dci-p3"), 0, 6500.0, 4, mem.f32_from_bits(0x3f7fff7c))
+    check_wb_rgb(mem.literal("rec2020"), mem.literal("stdillum-A"), 0.0, 6, mem.f32_from_bits(0x3c725670))
+    check_wb_rgb(mem.literal("srgb"), mem.literal("stdillum-F12"), 0.0, 1, mem.f32_from_bits(0xbed5a43b))
     t_end()
 }
 
@@ -215,7 +244,7 @@ fn t_ops() {
     t_check(gv_ok)
     ffi.lml_img_free(dst)
     ffi.lml_img_free(src)
-    img_ops.imgtool_white_balance_mat(0.3127 as f32, 0.329 as f32, 0.3127 as f32, 0.329 as f32, m)
+    spectrum.white_balance_mat(rec.Vec2f { x: 0.3127 as f32, y: 0.329 as f32 }, rec.Vec2f { x: 0.3127 as f32, y: 0.329 as f32 }, m)
     let m0: f32 = mem.load_f32(m)
     let m1: f32 = mem.load_f32(m + 4)
     let m4: f32 = mem.load_f32(m + 16)
@@ -288,7 +317,7 @@ fn t_edge_cases() {
     t_check(bc44)
     t_check(bc14)
     t_check(bc04)
-    let d100: rec.Vec2f = skymodel.imgtool_daylight_xy(100.0 as f32)
+    let d100: rec.Vec2f = spectrum.daylight_xy(100.0 as f32)
     let dx100: f32 = d100.x
     let dy100: f32 = d100.y
     let x100_a: bool = dx100 > 0.0 as f32
@@ -299,7 +328,7 @@ fn t_edge_cases() {
     t_check(x100_b)
     t_check(y100_a)
     t_check(y100_b)
-    img_ops.imgtool_white_balance_mat(0.3125 as f32, 0.0 as f32, 0.3125 as f32, 0.328125 as f32, m)
+    spectrum.white_balance_mat(rec.Vec2f { x: 0.3125 as f32, y: 0.0 as f32 }, rec.Vec2f { x: 0.3125 as f32, y: 0.328125 as f32 }, m)
     let wb_m0: f32 = mem.load_f32(m)
     t_check(wb_m0 == wb_m0 && 0.0 as f32 == 0.0 as f32)
     let ci_ok: i32 = img_ops.imgtool_parse_csv_i32s(mem.literal("1,2"), iv, 2)
@@ -1160,6 +1189,7 @@ pub fn entry() -> i32 {
     t_flip()
     t_metrics()
     t_sky_ea()
+    t_white_balance()
     t_ops()
     t_edge_cases()
     t_hdr()

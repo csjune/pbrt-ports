@@ -114,9 +114,31 @@ static void test_colorspace_and_spectral(void) {
     EXPECT_TRUE(img_cs_find_strict("dci-p3", &cid) != nullptr && cid == CIMG_CS_DCI_P3);
 
     // CIE D65 daylight chromaticity ≈ (0.3127, 0.3290)
-    Vec2f d65_xy = pbrt_xyz_to_xy(img_daylight_d_to_xyz(6500.0f));
+    Vec2f d65_xy = pbrt_xyz_to_xy(pbrt_daylight_xyz(6500.0f));
     EXPECT_NEAR_F32(d65_xy.x, 0.3127f, 0.002f);
     EXPECT_NEAR_F32(d65_xy.y, 0.3290f, 0.002f);
+
+    // v4 RGBFromXYZ * WhiteBalance * XYZFromRGB, including the CCT branch.
+    const struct {
+        const RGBColorSpace *cs;
+        Float kelvin;
+        const char *illuminant;
+        i32 row, col;
+        Float expected;
+    } cases[] = {
+        { srgb, 3997, nullptr, 0, 0, sizeof(Float) == 4 ? 0x1.bd0f140000000p-1f : 0x1.bd0f0ab09ab4fp-1 },
+        { aces, 3998, nullptr, 1, 2, sizeof(Float) == 4 ? 0x1.dc49580000000p-5f : 0x1.dc48b31f97965p-5 },
+        { p3, 6500, nullptr, 1, 1, sizeof(Float) == 4 ? 0x1.fffef80000000p-1f : 0x1.ffff12621c501p-1 },
+        { rec, 0, "stdillum-A", 2, 0, sizeof(Float) == 4 ? 0x1.e4ace00000000p-7f : 0x1.e4acb89b2171dp-7 },
+        { srgb, 0, "stdillum-F12", 0, 1, sizeof(Float) == 4 ? -0x1.ab48760000000p-2f : -0x1.ab4953c87dffdp-2 },
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        Vec3f xyz = cases[i].illuminant
+                         ? pbrt_named_spectrum_xyz(img_find_named_spectrum_ci(cases[i].illuminant))
+                         : pbrt_daylight_xyz(cases[i].kelvin);
+        Mat3 m = pbrt_white_balance_rgb(pbrt_xyz_to_xy(xyz), cases[i].cs);
+        EXPECT_TRUE(m.m[cases[i].row][cases[i].col] == cases[i].expected);
+    }
 
     // Bradford identity for same white point
     Mat3 id = pbrt_white_balance_mat(srgb->w, srgb->w);

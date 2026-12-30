@@ -746,26 +746,6 @@ pub fn film_set_imaging_ratio(film: usize, ratio: f64) {
     mem.store_f64(film + layout.PBRT_FILM_IMAGING_RATIO, ratio)
 }
 
-// Camera spectra extend their first and last knots to 359 and 831 nm.
-// Equal endpoints still round during interpolation.
-fn film_eval_pairs(pairs: usize, nfloats: i32, lam: f64) -> f64 {
-    if pairs == 0 || nfloats < 2 {
-        return 0.0
-    }
-    let first = mem.load_f64(pairs)
-    if lam < first {
-        let v = mem.load_f64(pairs + 8)
-        return float_bits.lerp((lam - 359.0) / (first - 359.0), v, v)
-    }
-    let end = pairs + (nfloats - 2) as usize * 8
-    let last = mem.load_f64(end)
-    if lam > last {
-        let v = mem.load_f64(end + 8)
-        return float_bits.lerp((lam - last) / (831.0 - last), v, v)
-    }
-    return spectrum.piecewise_linear_eval(pairs, nfloats, lam)
-}
-
 fn film_swatch(row: usize, k: i32) -> f64 {
     if k < 20 {
         let v = mem.load_f64(row)
@@ -778,52 +758,6 @@ fn film_swatch(row: usize, k: i32) -> f64 {
     let p = row + ((k - 20) / 10) as usize * 8
     let t = ((k - 20) % 10) as f64 / 10.0
     return float_bits.lerp(t, mem.load_f64(p), mem.load_f64(p + 8))
-}
-
-fn film_eval_xy(xs: usize, ys: usize, n: i32, lam: f64) -> f64 {
-    if n <= 0 {
-        return 0.0
-    }
-    let l0: f64 = mem.load_f64(xs)
-    let nm1: i32 = n - 1
-    let nm1_64: i64 = nm1 as i64
-    let ln: f64 = mem.load_f64(xs + nm1_64 as usize * 8)
-    let lt0: bool = lam < l0
-    if lt0 || (lam > ln) {
-        return 0.0
-    }
-    var i: i32 = 0
-    var exit_loop: i32 = 0
-    var i64_value: i64 = 0
-    var la: f64 = 0.0
-    var lb: f64 = 0.0
-    loop {
-        if i >= nm1 {
-            exit_loop = 0
-            break
-        }
-        i64_value = i as i64
-        let x0p: usize = xs + i64_value as usize * 8
-        la = mem.load_f64(x0p)
-        lb = mem.load_f64(x0p + 8)
-        if lam <= lb {
-            exit_loop = 1
-            break
-        }
-        let i1: i32 = i + 1
-        i = i1
-    }
-    if exit_loop == 0 {
-        let yl: f64 = mem.load_f64(ys + nm1_64 as usize * 8)
-        return yl
-    }
-    let y0p: usize = ys + i64_value as usize * 8
-    let va: f64 = mem.load_f64(y0p)
-    let vb: f64 = mem.load_f64(y0p + 8)
-    let den: f64 = lb - la
-    let zden: bool = den <= 0.0
-    let res: f64 = float_bits.lerp(if zden { 0.0 } else { (lam - la) / den }, va, vb)
-    return res
 }
 
 fn film_ensure_sensor_lut(sid: i32) -> usize {
@@ -857,9 +791,9 @@ fn film_ensure_sensor_lut(sid: i32) -> usize {
             var k: i32 = 0
             loop {
                 let lam_f: f64 = (k + 360) as f64
-                let vr: f64 = film_eval_pairs(rp, nfr, lam_f)
-                let vg: f64 = film_eval_pairs(gp, nfg, lam_f)
-                let vb: f64 = film_eval_pairs(bp, nfb, lam_f)
+                let vr: f64 = spectrum.scaled_interleaved_eval(rp, nfr, lam_f, 1.0)
+                let vg: f64 = spectrum.scaled_interleaved_eval(gp, nfg, lam_f, 1.0)
+                let vb: f64 = spectrum.scaled_interleaved_eval(bp, nfb, lam_f, 1.0)
                 let v0: rec.F64x4 = vec.with_f64x4_0(rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, vr)
                 let v1: rec.F64x4 = vec.with_f64x4_1(v0, vg)
                 let v2: rec.F64x4 = vec.with_f64x4_2(v1, vb)
@@ -947,125 +881,6 @@ pub fn film_set_whitebalance(film: usize, wb_temp: f64) {
     mem.store_f64(film + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_WHITE_BALANCE, wb)
 }
 
-fn film_xy_to_xyz(x: f64, y: f64) -> rec.Vec3f {
-    if y == 0.0 {
-        let rz: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
-        return rz
-    }
-    let X: f64 = x / y
-    let r: rec.Vec3f = linalg_shims.vec3_make(X, 1.0, (1.0 - x - y) / y)
-    return r
-}
-
-// Populate [471 x float] with Spectra::D(temp_k) over 360..830nm matching v4/src/pbrt/util/spectrum.cpp
-fn film_build_d_illum(temp_k: f64, out471: usize) {
-    let svals: usize = mem.stack(856, 8)
-    // Spectra::D starts with f32 literals and coefficient products.
-    let cct: f64 = (temp_k * 1.4388 as f32 as f64) / 1.438 as f32 as f64
-    if cct < 4000.0 {
-        var bi: i32 = 0
-        loop {
-            let bv: f64 = spectrum.blackbody_normalized((bi + 360) as f64, cct)
-            mem.store_f64(out471 + bi as u32 as i64 as usize * 8, bv)
-            let bi1: i32 = bi + 1
-            if !(bi1 < 471) {
-                break
-            }
-            bi = bi1
-        }
-        return
-    }
-    let t_sq: f64 = cct * cct
-    let t_cube: f64 = t_sq * cct
-    let le7k: bool = cct <= 7000.0
-    let c3: f64 = if le7k { -4607000000.0 as f32 as f64 } else { -2006400100.0 as f32 as f64 }
-    let c2: f64 = if le7k { 2967800.0 as f32 as f64 } else { 1901800.0 as f32 as f64 }
-    let c1: f64 = if le7k { 99.11 as f32 as f64 } else { 247.48001 as f32 as f64 }
-    let c0: f64 = if le7k { 0.244063 as f32 as f64 } else { 0.23704 as f32 as f64 }
-    let x3: f64 = c3 / t_cube
-    let x2: f64 = c2 / t_sq
-    let x1: f64 = c1 / cct
-    let x: f64 = ((x3 + x2) + x1) + c0
-    let mx2: f64 = (-3.0 * x) * x
-    let y: f64 = (mx2 + (2.87 as f32 as f64 * x)) - 0.275 as f32 as f64
-    let ma: f64 = 0.0241 as f32 as f64 + (0.2562 as f32 as f64 * x)
-    let M: f64 = ma + (-0.7341 as f32 as f64 * y)
-    let m1a: f64 = -1.3515 as f32 as f64 + (-1.7703 as f32 as f64 * x)
-    let M1: f64 = (m1a + (5.9114 as f32 as f64 * y)) / M
-    let m2a: f64 = 0.03 as f32 as f64 + (-31.4424 as f32 as f64 * x)
-    let M2: f64 = (m2a + (30.0717 as f32 as f64 * y)) / M
-    var si: i32 = 0
-    var di: i32 = 0
-    loop {
-        let si64: i64 = si as u32 as i64
-        let v0s: f64 = mem.load_f64(data.spec_cie_s0() + si64 as usize * 8)
-        let v1s: f64 = mem.load_f64(data.spec_cie_s1() + si64 as usize * 8)
-        let v2s: f64 = mem.load_f64(data.spec_cie_s2() + si64 as usize * 8)
-        let t1: f64 = v0s + (v1s * M1)
-        let sv: f64 = (t1 + (v2s * M2)) * 0.01
-        mem.store_f64(svals + si64 as usize * 8, sv)
-        let si1: i32 = si + 1
-        if si1 < 107 {
-            si = si1
-            continue
-        }
-        di = 0
-        break
-    }
-    loop {
-        let dv: f64 = film_eval_xy(data.spec_cie_s_lambda(), svals, 107, (di + 360) as f64)
-        mem.store_f64(out471 + di as u32 as i64 as usize * 8, dv)
-        let di1: i32 = di + 1
-        if !(di1 < 471) {
-            break
-        }
-        di = di1
-    }
-}
-
-// Compute CIE xy chromaticity of Spectra::D(temp_k)
-fn film_d_illum_xy(temp_k: f64) -> rec.Vec2f {
-    let d_ill: usize = mem.stack(3768, 8)
-    film_build_d_illum(temp_k, d_ill)
-    var i: i32 = 0
-    var sx: f64 = 0.0
-    var sy: f64 = 0.0
-    var sz: f64 = 0.0
-    var sx1: f64 = 0.0
-    var sy1: f64 = 0.0
-    var sz1: f64 = 0.0
-    loop {
-        let i64_value: i64 = i as u32 as i64
-        let v: f64 = mem.load_f64(d_ill + i64_value as usize * 8)
-        let cx: f64 = mem.load_f64(data.spec_cie_x() + i64_value as usize * 8)
-        let cy: f64 = mem.load_f64(data.spec_cie_y() + i64_value as usize * 8)
-        let cz: f64 = mem.load_f64(data.spec_cie_z() + i64_value as usize * 8)
-        sx1 = sx + (v * cx)
-        sy1 = sy + (v * cy)
-        sz1 = sz + (v * cz)
-        let i1: i32 = i + 1
-        if !(i1 < 471) {
-            break
-        }
-        i = i1
-        sx = sx1
-        sy = sy1
-        sz = sz1
-    }
-    let x = sx1 / 106.856895
-    let y = sy1 / 106.856895
-    let z = sz1 / 106.856895
-    let sum: f64 = (x + y) + z
-    let pos: bool = sum > 0.0
-    let rx: f64 = x / sum
-    let ry: f64 = y / sum
-    let fx: f64 = if pos { rx } else { 0.3127269 }
-    let fy: f64 = if pos { ry } else { 0.3290232 }
-    let r0: rec.Vec2f = rec.Vec2f { x: fx, y: 0.0 }
-    let r1: rec.Vec2f = vec.with_vec2f_1(r0, fy)
-    return r1
-}
-
 // Compute 3x3 XYZFromSensorRGB for named camera sensor (sid in 1..17) via 24 ColorChecker swatches least squares
 fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, output_illum: usize, out_xyz_from_sensor: usize) -> i32 {
     let d_ill: usize = mem.stack(3768, 8)
@@ -1074,7 +889,7 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, output_illum: usize
     let atai: usize = mem.stack(72, 8)
     let mt: usize = mem.stack(72, 8)
     let slut: usize = film_ensure_sensor_lut(sid)
-    film_build_d_illum(if wb_temp > 0.0 { wb_temp } else { 6500.0 }, d_ill)
+    spectrum.build_daylight(if wb_temp > 0.0 { wb_temp } else { 6500.0 }, d_ill)
     if output_illum == 0 {
         return 0
     }
@@ -1278,8 +1093,6 @@ fn film_compute_named_sensor_xyz_mat(sid: i32, wb_temp: f64, output_illum: usize
 
 // Compute final 3x3 outputRGBFromSensorRGB = outputColorSpace.RGBFromXYZ * XYZFromSensorRGB
 fn film_compute_out_rgb_from_sensor(sid: i32, wb_temp: f64, output_cs: usize, out_mat: usize) {
-    let diag: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 8)
-    let tmp1: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 8)
     let xyz_from_sens: usize = mem.stack(layout.SQUARE_MATRIX3_SIZE, 8)
     let srgb: usize = spectrum.colorspace_srgb()
     let cs: usize = if output_cs != 0 { output_cs } else { srgb }
@@ -1315,29 +1128,8 @@ fn film_compute_out_rgb_from_sensor(sid: i32, wb_temp: f64, output_cs: usize, ou
             codec.write_square_matrix3(out_mat, rfx_v)
             return
         }
-        let src_xy: rec.Vec2f = film_d_illum_xy(wb_temp)
-        let sxyz: rec.Vec3f = film_xy_to_xyz(src_xy.x, src_xy.y)
-        let txyz: rec.Vec3f = film_xy_to_xyz(tx, ty)
-        let slms: rec.Vec3f = linalg_shims.mat3_mul_vec3(data.wb_lms_from_xyz(), sxyz)
-        let tlms: rec.Vec3f = linalg_shims.mat3_mul_vec3(data.wb_lms_from_xyz(), txyz)
-        let s0: f64 = slms.x
-        let s1: f64 = slms.y
-        let s2: f64 = slms.z
-        let z0: bool = s0 == 0.0
-        let z1: bool = s1 == 0.0
-        let z2: bool = s2 == 0.0
-        let q0: f64 = tlms.x / s0
-        let q1: f64 = tlms.y / s1
-        let q2: f64 = tlms.z / s2
-        let d0: f64 = if z0 { 1.0 } else { q0 }
-        let d1: f64 = if z1 { 1.0 } else { q1 }
-        let d2: f64 = if z2 { 1.0 } else { q2 }
-        codec.write_f64_array9(diag, rec.zero_f64_array9())
-        mem.store_f64(diag, d0)
-        mem.store_f64(diag + 32, d1)
-        mem.store_f64(diag + 64, d2)
-        linalg_shims.mat3_mul(data.wb_xyz_from_lms(), diag, tmp1)
-        linalg_shims.mat3_mul(tmp1, data.wb_lms_from_xyz(), xyz_from_sens)
+        let src_xy = spectrum.daylight_xy(wb_temp)
+        spectrum.white_balance_mat(src_xy, rec.Vec2f { x: tx, y: ty }, xyz_from_sens)
     }
     linalg_shims.mat3_mul(rfx, xyz_from_sens, out_mat)
 }

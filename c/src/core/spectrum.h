@@ -146,6 +146,8 @@ Float             pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Floa
 Float             pbrt_named_spectrum_eval(i32 id, Float lambda_nm);
 SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl);
 Float             pbrt_cie_d_spectrum(Float temperature, Float lambda_nm);
+Vec3f             pbrt_daylight_xyz(Float temperature);
+Vec3f             pbrt_named_spectrum_xyz(i32 id);
 
 /* ============================================================================
  * RGBSigmoidPolynomial, RGBToSpectrumTable (#embed) & RGBColorSpace
@@ -172,6 +174,8 @@ typedef struct RGBColorSpace {
     const u8        *rgb2spec_blob;
 } RGBColorSpace;
 
+/* imgtool does not need the RGB-to-spectrum table for its transforms. */
+void pbrt_colorspace_init_standard(RGBColorSpace *cs, PbrtColorSpaceId id, const u8 *blob);
 const RGBColorSpace *pbrt_colorspace_get(PbrtColorSpaceId id);
 const RGBColorSpace *pbrt_colorspace_find(const char *name);
 
@@ -229,6 +233,10 @@ PBRT_INLINE Vec3f pbrt_xy_to_xyz(Vec2f xy, Float Y) {
 }
 
 Mat3 pbrt_white_balance_mat(Vec2f src_white_xy, Vec2f dst_white_xy);
+PBRT_INLINE Mat3 pbrt_white_balance_rgb(Vec2f src_white_xy, const RGBColorSpace *cs) {
+    Mat3 wb = pbrt_white_balance_mat(src_white_xy, cs->w);
+    return mat3_mul(mat3_mul(cs->rgb_from_xyz, wb), cs->xyz_from_rgb);
+}
 
 PBRT_INLINE Float pbrt_linear_to_srgb(Float v) {
     if (v <= PBRT_F(0.0031308)) return PBRT_F(12.92) * v;

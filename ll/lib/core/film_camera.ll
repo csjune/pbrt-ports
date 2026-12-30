@@ -97,7 +97,7 @@ declare ptr @lml_alloc_zero(i64)
 declare float @pbrt_cpu_erff(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_lerp(float, float, float)
-declare float @pbrt_piecewise_linear_eval(ptr, i32, float) nounwind memory(read)
+declare float @pbrt_scaled_interleaved_eval(ptr, i32, float, float) nounwind memory(read)
 declare float @pbrt_sample_linear(float, float, float) nounwind memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
@@ -125,16 +125,14 @@ declare i32 @lml_str_eq(ptr, ptr) nounwind memory(read)
 declare ptr @pbrt_spectrum_cie_xyz_lut() nounwind memory(none)
 declare %struct.Vec3f @pbrt_swl_to_lut4(ptr noalias captures(none), <4 x float>, %struct.SampledWavelengths) nounwind memory(read)
 declare %struct.Vec3f @pbrt_swl_to_xyz_unscaled(<4 x float>, %struct.SampledWavelengths) nounwind memory(read)
-declare float @pbrt_blackbody_normalized(float, float)
+declare void @pbrt_build_daylight(float, ptr) nounwind
+declare %struct.Vec2f @pbrt_daylight_xy(float) nounwind
+declare void @pbrt_white_balance_mat(%struct.Vec2f, %struct.Vec2f, ptr) nounwind
 declare ptr @pbrt_colorspace_srgb() nounwind memory(read)
 declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr) nounwind
 @g_spec_CIE_X = external constant [471 x float]
 @g_spec_CIE_Y = external constant [471 x float]
 @g_spec_CIE_Z = external constant [471 x float]
-@g_spec_CIE_S_lambda = external constant [107 x float]
-@g_spec_CIE_S0 = external constant [107 x float]
-@g_spec_CIE_S1 = external constant [107 x float]
-@g_spec_CIE_S2 = external constant [107 x float]
 %struct.PbrtSensorDesc = type { ptr, ptr, ptr, ptr }
 @g_sn_0_n = private unnamed_addr constant [15 x i8] c"canon_eos_100d\00", align 1
 @g_sn_0_r = private unnamed_addr constant [17 x i8] c"canon_eos_100d_r\00", align 1
@@ -420,19 +418,6 @@ declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr) nounwind
   ]
 ], align 4
 
-
-; Bradford chromatic adaptation matrices matching pbrt-v4 util/color.h
-@g_wb_lms_from_xyz = private unnamed_addr constant [9 x float] [
-  float f0x3F652546, float f0x3E886595, float f0xBE25460B,
-  float f0xBF400D1B, float f0x3FDB53F8, float f0x3D1652BD,
-  float f0x3D1F559B, float f0xBD8C49BA, float f0x3F83C9EF
-], align 4
-
-@g_wb_xyz_from_lms = private unnamed_addr constant [9 x float] [
-  float f0x3F7CAB93, float f0xBE169553, float f0x3E23CD57,
-  float f0x3EDD5715, float f0x3F04B33E, float f0x3D49E592,
-  float f0xBC0BBBCB, float f0x3D2403EB, float f0x3F77EEC4
-], align 4
 
 ; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
 @g_wb_srgb_xfr_fb = private unnamed_addr constant [9 x float] [
@@ -1520,47 +1505,6 @@ done:
 ;   bits 4..8:  sensor_id (0=cie1931, 1..17=named camera sensors)
 ; White balance is a separate Float (FilmOptions), not part of the flags.
 
-; Camera responses and ColorChecker swatches both use FromInterleaved.
-; The padded end values are interpolated even though their values agree.
-define internal float @film_eval_pairs(ptr %pairs, i32 %nfloats, float %lam) nounwind memory(read) {
-entry:
-  %bad0 = icmp eq ptr %pairs, null
-  %bad1 = icmp slt i32 %nfloats, 2
-  %bad = or i1 %bad0, %bad1
-  br i1 %bad, label %ret0, label %range
-range:
-  %first = load float, ptr %pairs, align 4
-  %low = fcmp olt float %lam, %first
-  br i1 %low, label %before, label %check_last
-before:
-  %lo = getelementptr float, ptr %pairs, i64 1
-  %v0 = load float, ptr %lo, align 4
-  %n0 = fsub float %lam, 359.0
-  %d0 = fsub float %first, 359.0
-  %t0 = fdiv float %n0, %d0
-  %r0 = call float @pbrt_lerp(float %t0, float %v0, float %v0)
-  ret float %r0
-check_last:
-  %i = sub i32 %nfloats, 2
-  %p = getelementptr float, ptr %pairs, i32 %i
-  %last = load float, ptr %p, align 4
-  %high = fcmp ogt float %lam, %last
-  br i1 %high, label %after, label %interior
-after:
-  %hi = getelementptr float, ptr %p, i64 1
-  %v1 = load float, ptr %hi, align 4
-  %n1 = fsub float %lam, %last
-  %d1 = fsub float 831.0, %last
-  %t1 = fdiv float %n1, %d1
-  %r1 = call float @pbrt_lerp(float %t1, float %v1, float %v1)
-  ret float %r1
-interior:
-  %v = call float @pbrt_piecewise_linear_eval(ptr %pairs, i32 %nfloats, float %lam)
-  ret float %v
-ret0:
-  ret float 0.0
-}
-
 define internal float @film_swatch(ptr %row, i32 %k) nounwind memory(read) {
 entry:
   %before = icmp slt i32 %k, 20
@@ -1587,55 +1531,6 @@ entry:
   %t = fdiv float %nf, %d
   %v = call float @pbrt_lerp(float %t, float %v0, float %v1)
   ret float %v
-}
-
-define internal float @film_eval_xy(ptr %xs, ptr %ys, i32 %n, float %lam) nounwind memory(read) {
-entry:
-  %bad = icmp sle i32 %n, 0
-  br i1 %bad, label %ret0, label %chk_rng
-chk_rng:
-  %l0 = load float, ptr %xs, align 4
-  %nm1 = sub i32 %n, 1
-  %nm1_64 = sext i32 %nm1 to i64
-  %lnp = getelementptr float, ptr %xs, i64 %nm1_64
-  %ln = load float, ptr %lnp, align 4
-  %lt0 = fcmp olt float %lam, %l0
-  %gtn = fcmp ogt float %lam, %ln
-  %oob = or i1 %lt0, %gtn
-  br i1 %oob, label %ret0, label %loop
-loop:
-  %i = phi i32 [ 0, %chk_rng ], [ %i1, %next ]
-  %done = icmp sge i32 %i, %nm1
-  br i1 %done, label %ret_last, label %step
-step:
-  %i64 = sext i32 %i to i64
-  %x0p = getelementptr float, ptr %xs, i64 %i64
-  %x1p = getelementptr float, ptr %x0p, i64 1
-  %la = load float, ptr %x0p, align 4
-  %lb = load float, ptr %x1p, align 4
-  %le_b = fcmp ole float %lam, %lb
-  br i1 %le_b, label %interp, label %next
-interp:
-  %y0p = getelementptr float, ptr %ys, i64 %i64
-  %y1p = getelementptr float, ptr %y0p, i64 1
-  %va = load float, ptr %y0p, align 4
-  %vb = load float, ptr %y1p, align 4
-  %den = fsub float %lb, %la
-  %zden = fcmp ole float %den, 0.0
-  %num = fsub float %lam, %la
-  %t0 = fdiv float %num, %den
-  %t = select i1 %zden, float 0.0, float %t0
-  %res = call float @pbrt_lerp(float %t, float %va, float %vb)
-  ret float %res
-next:
-  %i1 = add i32 %i, 1
-  br label %loop
-ret_last:
-  %ylp = getelementptr float, ptr %ys, i64 %nm1_64
-  %yl = load float, ptr %ylp, align 4
-  ret float %yl
-ret0:
-  ret float 0.0
 }
 
 define internal ptr @film_ensure_sensor_lut(i32 %sid) nounwind {
@@ -1683,9 +1578,9 @@ fill_loop:
   %k = phi i32 [ 0, %build ], [ %k1, %fill_loop ]
   %lam_i = add i32 %k, 360
   %lam_f = sitofp i32 %lam_i to float
-  %vr = call float @film_eval_pairs(ptr %rp, i32 %nfr, float %lam_f)
-  %vg = call float @film_eval_pairs(ptr %gp, i32 %nfg, float %lam_f)
-  %vb = call float @film_eval_pairs(ptr %bp, i32 %nfb, float %lam_f)
+  %vr = call float @pbrt_scaled_interleaved_eval(ptr %rp, i32 %nfr, float %lam_f, float 1.0)
+  %vg = call float @pbrt_scaled_interleaved_eval(ptr %gp, i32 %nfg, float %lam_f, float 1.0)
+  %vb = call float @pbrt_scaled_interleaved_eval(ptr %bp, i32 %nfb, float %lam_f, float 1.0)
   %v0 = insertelement <4 x float> zeroinitializer, float %vr, i32 0
   %v1 = insertelement <4 x float> %v0, float %vg, i32 1
   %v2 = insertelement <4 x float> %v1, float %vb, i32 2
@@ -1794,157 +1689,6 @@ done:
   ret void
 }
 
-define internal %struct.Vec3f @film_xy_to_xyz(float %x, float %y) nounwind memory(none) {
-entry:
-  %yz = fcmp oeq float %y, 0.0
-  br i1 %yz, label %ret0, label %calc
-ret0:
-  %rz = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
-  ret %struct.Vec3f %rz
-calc:
-  %X = fdiv float %x, %y
-  %s = fsub float 1.0, %x
-  %om = fsub float %s, %y
-  %Z = fdiv float %om, %y
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %X, float 1.0, float %Z)
-  ret %struct.Vec3f %r
-}
-
-; Populate [471 x float] with Spectra::D(temp_k) over 360..830nm matching v4/src/pbrt/util/spectrum.cpp
-define internal void @film_build_d_illum(float %temp_k, ptr %out471) nounwind {
-entry:
-  %svals = alloca [107 x float], align 4
-  %scaled = fmul float %temp_k, f0x3FB82A99
-  %cct = fdiv float %scaled, f0x3FB81062
-  %lt4k = fcmp olt float %cct, 4000.0
-  br i1 %lt4k, label %bb_loop, label %cie_d
-bb_loop:
-  %bi = phi i32 [ 0, %entry ], [ %bi1, %bb_loop ]
-  %blam_i = add i32 %bi, 360
-  %blam_f = sitofp i32 %blam_i to float
-  %bv = call float @pbrt_blackbody_normalized(float %blam_f, float %cct)
-  %bi64 = zext nneg i32 %bi to i64
-  %bdst = getelementptr float, ptr %out471, i64 %bi64
-  store float %bv, ptr %bdst, align 4
-  %bi1 = add i32 %bi, 1
-  %bmore = icmp slt i32 %bi1, 471
-  br i1 %bmore, label %bb_loop, label %done
-cie_d:
-  %t_sq = fmul float %cct, %cct
-  %t_cube = fmul float %t_sq, %cct
-  %le7k = fcmp ole float %cct, 7000.0
-  %c3 = select i1 %le7k, float f0xCF894C9F, float f0xCEEF2E79
-  %c2 = select i1 %le7k, float f0x4A3523E0, float f0x49E82740
-  %c1 = select i1 %le7k, float f0x42C63852, float f0x43777AE2
-  %c0 = select i1 %le7k, float f0x3E79EBA7, float f0x3E72BA9D
-  %x3 = fdiv float %c3, %t_cube
-  %x2 = fdiv float %c2, %t_sq
-  %x1 = fdiv float %c1, %cct
-  %x32 = fadd float %x3, %x2
-  %x321 = fadd float %x32, %x1
-  %x = fadd float %x321, %c0
-  %mx = fmul float -3.0, %x
-  %mx2 = fmul float %mx, %x
-  %y0 = fmul float f0x4037AE14, %x
-  %y1 = fadd float %mx2, %y0
-  %y = fsub float %y1, f0x3E8CCCCD
-  %ma.mul = fmul float f0x3E832CA5, %x
-  %ma = fadd float f0x3CC56D5D, %ma.mul
-  %M.mul = fmul float f0xBF3BEDFA, %y
-  %M = fadd float %ma, %M.mul
-  %m1a.mul = fmul float f0xBFE29931, %x
-  %m1a = fadd float f0xBFACFDF4, %m1a.mul
-  %m1n.mul = fmul float f0x40BD2A30, %y
-  %m1n = fadd float %m1a, %m1n.mul
-  %M1 = fdiv float %m1n, %M
-  %m2a.mul = fmul float f0xC1FB8A09, %x
-  %m2a = fadd float f0x3CF5C28F, %m2a.mul
-  %m2n.mul = fmul float f0x41F092D7, %y
-  %m2n = fadd float %m2a, %m2n.mul
-  %M2 = fdiv float %m2n, %M
-  br label %sv_loop
-sv_loop:
-  %si = phi i32 [ 0, %cie_d ], [ %si1, %sv_loop ]
-  %si64 = zext nneg i32 %si to i64
-  %s0p = getelementptr [107 x float], ptr @g_spec_CIE_S0, i64 0, i64 %si64
-  %s1p = getelementptr [107 x float], ptr @g_spec_CIE_S1, i64 0, i64 %si64
-  %s2p = getelementptr [107 x float], ptr @g_spec_CIE_S2, i64 0, i64 %si64
-  %v0s = load float, ptr %s0p, align 4
-  %v1s = load float, ptr %s1p, align 4
-  %v2s = load float, ptr %s2p, align 4
-  %t1.mul = fmul float %v1s, %M1
-  %t1 = fadd float %v0s, %t1.mul
-  %t2.mul = fmul float %v2s, %M2
-  %t2 = fadd float %t1, %t2.mul
-  ; Spectra::D has an unsuffixed 0.01 after the FP32 sum.
-  %knot = fpext float %t2 to double
-  %sv_d = fmul double %knot, 0.01
-  %sv = fptrunc double %sv_d to float
-  %svp = getelementptr [107 x float], ptr %svals, i64 0, i64 %si64
-  store float %sv, ptr %svp, align 4
-  %si1 = add i32 %si, 1
-  %smore = icmp slt i32 %si1, 107
-  br i1 %smore, label %sv_loop, label %d_loop
-d_loop:
-  %di = phi i32 [ 0, %sv_loop ], [ %di1, %d_loop ]
-  %dlam_i = add i32 %di, 360
-  %dlam_f = sitofp i32 %dlam_i to float
-  %dv = call float @film_eval_xy(ptr @g_spec_CIE_S_lambda, ptr %svals, i32 107, float %dlam_f)
-  %di64 = zext nneg i32 %di to i64
-  %ddst = getelementptr float, ptr %out471, i64 %di64
-  store float %dv, ptr %ddst, align 4
-  %di1 = add i32 %di, 1
-  %dmore = icmp slt i32 %di1, 471
-  br i1 %dmore, label %d_loop, label %done
-done:
-  ret void
-}
-
-; Compute CIE xy chromaticity of Spectra::D(temp_k)
-define internal %struct.Vec2f @film_d_illum_xy(float %temp_k) nounwind {
-entry:
-  %d_ill = alloca [471 x float], align 4
-  call void @film_build_d_illum(float %temp_k, ptr %d_ill)
-  br label %sum_loop
-sum_loop:
-  %i = phi i32 [ 0, %entry ], [ %i1, %sum_loop ]
-  %sx = phi float [ 0.0, %entry ], [ %sx1, %sum_loop ]
-  %sy = phi float [ 0.0, %entry ], [ %sy1, %sum_loop ]
-  %sz = phi float [ 0.0, %entry ], [ %sz1, %sum_loop ]
-  %i64 = zext nneg i32 %i to i64
-  %vp = getelementptr [471 x float], ptr %d_ill, i64 0, i64 %i64
-  %v = load float, ptr %vp, align 4
-  %cxp = getelementptr [471 x float], ptr @g_spec_CIE_X, i64 0, i64 %i64
-  %cyp = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %i64
-  %czp = getelementptr [471 x float], ptr @g_spec_CIE_Z, i64 0, i64 %i64
-  %cx = load float, ptr %cxp, align 4
-  %cy = load float, ptr %cyp, align 4
-  %cz = load float, ptr %czp, align 4
-  %sx1.mul = fmul float %v, %cx
-  %sx1 = fadd float %sx, %sx1.mul
-  %sy1.mul = fmul float %v, %cy
-  %sy1 = fadd float %sy, %sy1.mul
-  %sz1.mul = fmul float %v, %cz
-  %sz1 = fadd float %sz, %sz1.mul
-  %i1 = add i32 %i, 1
-  %more = icmp slt i32 %i1, 471
-  br i1 %more, label %sum_loop, label %norm
-norm:
-  %x = fdiv float %sx1, f0x42D5B6BB
-  %y = fdiv float %sy1, f0x42D5B6BB
-  %z = fdiv float %sz1, f0x42D5B6BB
-  %s0 = fadd float %x, %y
-  %sum = fadd float %s0, %z
-  %pos = fcmp ogt float %sum, 0.0
-  %rx = fdiv float %x, %sum
-  %ry = fdiv float %y, %sum
-  %fx = select i1 %pos, float %rx, float f0x3EA01DBF
-  %fy = select i1 %pos, float %ry, float f0x3EA875BB
-  %r0 = insertvalue %struct.Vec2f undef, float %fx, 0
-  %r1 = insertvalue %struct.Vec2f %r0, float %fy, 1
-  ret %struct.Vec2f %r1
-}
-
 ; Compute 3x3 XYZFromSensorRGB for named camera sensor (sid in 1..17) via 24 ColorChecker swatches least squares
 define internal i32 @film_compute_named_sensor_xyz_mat(i32 %sid, float %wb_temp, ptr %output_illum, ptr %out_xyz_from_sensor) nounwind {
 entry:
@@ -1957,7 +1701,7 @@ entry:
   %slut = call ptr @film_ensure_sensor_lut(i32 %sid)
   %wb_pos = fcmp ogt float %wb_temp, 0.0
   %wb_eff = select i1 %wb_pos, float %wb_temp, float 6500.0
-  call void @film_build_d_illum(float %wb_eff, ptr %d_ill)
+  call void @pbrt_build_daylight(float %wb_eff, ptr %d_ill)
 
   %has_output = icmp ne ptr %output_illum, null
   br i1 %has_output, label %white_loop, label %fail
@@ -2195,8 +1939,6 @@ fail:
 ; Compute final 3x3 outputRGBFromSensorRGB = outputColorSpace.RGBFromXYZ * XYZFromSensorRGB
 define internal void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_temp, ptr %output_cs, ptr %out_mat) nounwind {
 entry:
-  %diag = alloca %struct.SquareMatrix3, align 4
-  %tmp1 = alloca %struct.SquareMatrix3, align 4
   %xyz_from_sens = alloca %struct.SquareMatrix3, align 4
 
   %srgb = call ptr @pbrt_colorspace_srgb()
@@ -2238,37 +1980,10 @@ copy_rfx:
   ret void
 
 do_cie_wb:
-  %src_xy = call %struct.Vec2f @film_d_illum_xy(float %wb_temp)
-  %sx = extractvalue %struct.Vec2f %src_xy, 0
-  %sy = extractvalue %struct.Vec2f %src_xy, 1
-  %sxyz = call %struct.Vec3f @film_xy_to_xyz(float %sx, float %sy)
-  %txyz = call %struct.Vec3f @film_xy_to_xyz(float %tx, float %ty)
-  %slms = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr @g_wb_lms_from_xyz, %struct.Vec3f %sxyz)
-  %tlms = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr @g_wb_lms_from_xyz, %struct.Vec3f %txyz)
-  %s0 = extractvalue %struct.Vec3f %slms, 0
-  %s1 = extractvalue %struct.Vec3f %slms, 1
-  %s2 = extractvalue %struct.Vec3f %slms, 2
-  %t0 = extractvalue %struct.Vec3f %tlms, 0
-  %t1 = extractvalue %struct.Vec3f %tlms, 1
-  %t2 = extractvalue %struct.Vec3f %tlms, 2
-  %z0 = fcmp oeq float %s0, 0.0
-  %z1 = fcmp oeq float %s1, 0.0
-  %z2 = fcmp oeq float %s2, 0.0
-  %q0 = fdiv float %t0, %s0
-  %q1 = fdiv float %t1, %s1
-  %q2 = fdiv float %t2, %s2
-  %d0 = select i1 %z0, float 1.0, float %q0
-  %d1 = select i1 %z1, float 1.0, float %q1
-  %d2 = select i1 %z2, float 1.0, float %q2
-  store [9 x float] zeroinitializer, ptr %diag, align 4
-  %dp0 = getelementptr float, ptr %diag, i64 0
-  %dp4 = getelementptr float, ptr %diag, i64 4
-  %dp8 = getelementptr float, ptr %diag, i64 8
-  store float %d0, ptr %dp0, align 4
-  store float %d1, ptr %dp4, align 4
-  store float %d2, ptr %dp8, align 4
-  call void @pbrt_mat3_mul(ptr @g_wb_xyz_from_lms, ptr %diag, ptr %tmp1)
-  call void @pbrt_mat3_mul(ptr %tmp1, ptr @g_wb_lms_from_xyz, ptr %xyz_from_sens)
+  %src_xy = call %struct.Vec2f @pbrt_daylight_xy(float %wb_temp)
+  %t0 = insertvalue %struct.Vec2f poison, float %tx, 0
+  %target = insertvalue %struct.Vec2f %t0, float %ty, 1
+  call void @pbrt_white_balance_mat(%struct.Vec2f %src_xy, %struct.Vec2f %target, ptr %xyz_from_sens)
   br label %mul_rfx
 
 mul_rfx:

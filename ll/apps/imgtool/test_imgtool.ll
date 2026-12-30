@@ -64,7 +64,7 @@ declare i32 @lml_flip_compute(ptr, ptr, i32, i32, float, ptr, ptr)
 declare float @imgtool_image_diff_metric(ptr, ptr, i32, ptr, ptr)
 declare i32 @imgtool_image_crop(ptr, ptr, i32, i32, i32, i32)
 declare i32 @imgtool_gaussian_filter(ptr, ptr, i32, float)
-declare void @imgtool_white_balance_mat(float, float, float, float, ptr)
+declare void @pbrt_white_balance_mat(%struct.Vec2f, %struct.Vec2f, ptr)
 declare void @imgtool_fmt_f64_general(ptr, double, i32)
 declare i32 @imgtool_cs_compat(i32, i32)
 declare i32 @imgtool_parse_csv_i32s(ptr, ptr, i32)
@@ -74,7 +74,7 @@ declare void @imgtool_hosek_init(ptr, double, double, double)
 declare double @imgtool_hosek_solar_radiance(ptr, double, double, double)
 declare %struct.Vec3f @imgtool_equal_area_square_to_sphere(float, float)
 declare void @imgtool_wrap_equal_area_square(float, float, ptr, ptr)
-declare %struct.Vec2f @imgtool_daylight_xy(float)
+declare %struct.Vec2f @pbrt_daylight_xy(float)
 declare float @imgtool_erfinv(float)
 declare float @imgtool_sample_normal(float, float, float)
 declare void @imgtool_fmt_f32_fixed6(ptr, float)
@@ -436,7 +436,7 @@ entry:
   call void @t_check(i1 %sun_hi)
 
   ; Daylight D(6500) near D65 (0.3127, 0.3290), D(3000) blackbody near (0.4369, 0.4041)
-  %d65 = call %struct.Vec2f @imgtool_daylight_xy(float 6500.0)
+  %d65 = call %struct.Vec2f @pbrt_daylight_xy(float 6500.0)
   %d65x = extractvalue %struct.Vec2f %d65, 0
   %d65y = extractvalue %struct.Vec2f %d65, 1
   %k_d65x = call i1 @near_f(float %d65x, float f0x3EA01A37, float f0x3B03126F) ; 0.3127 +- 0.002
@@ -444,11 +444,74 @@ entry:
   call void @t_check(i1 %k_d65x)
   call void @t_check(i1 %k_d65y)
 
-  %d30 = call %struct.Vec2f @imgtool_daylight_xy(float 3000.0)
+  %d30 = call %struct.Vec2f @pbrt_daylight_xy(float 3000.0)
   %d30x = extractvalue %struct.Vec2f %d30, 0
   %k_d30 = call i1 @near_f(float %d30x, float f0x3EDFB15B, float f0x3BA3D70A) ; 0.4369 +- 0.005
   call void @t_check(i1 %k_d30)
 
+  call void @t_end()
+  ret void
+}
+
+declare ptr @pbrt_colorspace_get_named(ptr)
+declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr)
+declare %struct.Vec3f @pbrt_illuminant_xyz(ptr, i32, i32, ptr)
+declare void @imgtool_white_balance_rgb(float, float, ptr, ptr)
+
+@wb_name = private unnamed_addr constant [26 x i8] c"imgtool/white_balance_rgb\00"
+@wb_cs0 = private unnamed_addr constant [5 x i8] c"srgb\00"
+@wb_cs1 = private unnamed_addr constant [7 x i8] c"dci-p3\00"
+@wb_cs2 = private unnamed_addr constant [8 x i8] c"rec2020\00"
+@wb_cs3 = private unnamed_addr constant [11 x i8] c"aces2065-1\00"
+@wb_source16 = private unnamed_addr constant [11 x i8] c"stdillum-A\00"
+@wb_source30 = private unnamed_addr constant [13 x i8] c"stdillum-F12\00"
+
+define internal void @check_wb_rgb(ptr %target, ptr %illuminant, float %temperature, i64 %index, float %expected) nounwind {
+entry:
+  %m = alloca %struct.SquareMatrix3, align 4
+  %nf = alloca i32, align 4
+  %norm = alloca i32, align 4
+  %dense = alloca [471 x float], align 4
+  %is_daylight = icmp eq ptr %illuminant, null
+  br i1 %is_daylight, label %daylight, label %named
+daylight:
+  %xy = call %struct.Vec2f @pbrt_daylight_xy(float %temperature)
+  %dx = extractvalue %struct.Vec2f %xy, 0
+  %dy = extractvalue %struct.Vec2f %xy, 1
+  br label %apply
+named:
+  %pairs = call ptr @pbrt_find_named_spectrum(ptr %illuminant, ptr %nf, ptr %norm)
+  %n = load i32, ptr %nf, align 4
+  %do_norm = load i32, ptr %norm, align 4
+  %xyz = call %struct.Vec3f @pbrt_illuminant_xyz(ptr %pairs, i32 %n, i32 %do_norm, ptr %dense)
+  %X = extractvalue %struct.Vec3f %xyz, 0
+  %Y = extractvalue %struct.Vec3f %xyz, 1
+  %Z = extractvalue %struct.Vec3f %xyz, 2
+  %s0 = fadd float %X, %Y
+  %sum = fadd float %s0, %Z
+  %ix = fdiv float %X, %sum
+  %iy = fdiv float %Y, %sum
+  br label %apply
+apply:
+  %x = phi float [ %dx, %daylight ], [ %ix, %named ]
+  %y = phi float [ %dy, %daylight ], [ %iy, %named ]
+  %cs = call ptr @pbrt_colorspace_get_named(ptr %target)
+  call void @imgtool_white_balance_rgb(float %x, float %y, ptr %cs, ptr %m)
+  %p = getelementptr float, ptr %m, i64 %index
+  %got = load float, ptr %p, align 4
+  %ok = fcmp oeq float %got, %expected
+  call void @t_check(i1 %ok)
+  ret void
+}
+
+define internal void @t_white_balance() nounwind {
+entry:
+  call void @t_begin(ptr @wb_name)
+  call void @check_wb_rgb(ptr @wb_cs0, ptr null, float 3997.0, i64 0, float f0x3F5E878A)
+  call void @check_wb_rgb(ptr @wb_cs3, ptr null, float 3998.0, i64 5, float f0x3D6E24AC)
+  call void @check_wb_rgb(ptr @wb_cs1, ptr null, float 6500.0, i64 4, float f0x3F7FFF7C)
+  call void @check_wb_rgb(ptr @wb_cs2, ptr @wb_source16, float 0.0, i64 6, float f0x3C725670)
+  call void @check_wb_rgb(ptr @wb_cs0, ptr @wb_source30, float 0.0, i64 1, float f0xBED5A43B)
   call void @t_end()
   ret void
 }
@@ -507,7 +570,7 @@ chk_crop:
   call void @lml_img_free(ptr %src)
 
   ; WhiteBalance(D65, D65) == Identity
-  call void @imgtool_white_balance_mat(float f0x3EA01A37, float f0x3EA872B0, float f0x3EA01A37, float f0x3EA872B0, ptr %m)
+  call void @pbrt_white_balance_mat(%struct.Vec2f { float f0x3EA01A37, float f0x3EA872B0 }, %struct.Vec2f { float f0x3EA01A37, float f0x3EA872B0 }, ptr %m)
   %m0p = getelementptr float, ptr %m, i64 0
   %m1p = getelementptr float, ptr %m, i64 1
   %m4p = getelementptr float, ptr %m, i64 4
@@ -602,7 +665,7 @@ entry:
   call void @t_check(i1 %bc04)
 
   ; 4. Low-temperature blackbody chromaticity (T=100K) must be finite in (0, 1)
-  %d100 = call %struct.Vec2f @imgtool_daylight_xy(float 100.0)
+  %d100 = call %struct.Vec2f @pbrt_daylight_xy(float 100.0)
   %dx100 = extractvalue %struct.Vec2f %d100, 0
   %dy100 = extractvalue %struct.Vec2f %d100, 1
   %x100_a = fcmp ogt float %dx100, 0.0
@@ -615,7 +678,7 @@ entry:
   call void @t_check(i1 %y100_b)
 
   ; 5. WhiteBalance with sy=0.0 must not produce NaN
-  call void @imgtool_white_balance_mat(float 0.3125, float 0.0, float 0.3125, float 0.328125, ptr %m)
+  call void @pbrt_white_balance_mat(%struct.Vec2f { float 0.3125, float 0.0 }, %struct.Vec2f { float 0.3125, float 0.328125 }, ptr %m)
   %wb_m0 = load float, ptr %m, align 4
   %wb_ord = fcmp ord float %wb_m0, 0.0
   call void @t_check(i1 %wb_ord)
@@ -1773,6 +1836,7 @@ entry:
   call void @t_flip()
   call void @t_metrics()
   call void @t_sky_ea()
+  call void @t_white_balance()
   call void @t_ops()
   call void @t_edge_cases()
   call void @t_hdr()

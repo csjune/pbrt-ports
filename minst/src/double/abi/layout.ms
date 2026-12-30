@@ -706,7 +706,8 @@ pub const MIP_CACHE_ENTRY_MM: usize = 24
 pub const MIP_CACHE_ENTRY_USED: usize = 32
 pub const MIP_CACHE_ENTRY_DECODE_OK: usize = 36
 pub const MIP_CACHE_ENTRY_IS_LINEAR: usize = 40
-pub const MIP_CACHE_ENTRY_SIZE: usize = 48
+pub const MIP_CACHE_ENTRY_GAMMA: usize = 48
+pub const MIP_CACHE_ENTRY_SIZE: usize = 56
 
 pub const MLT_BOOTSTRAP_SIZE: usize = 24
 

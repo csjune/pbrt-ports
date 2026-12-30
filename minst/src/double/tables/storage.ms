@@ -211,11 +211,7 @@ pub fn samples_per_pixel() -> usize {
 }
 
 pub fn scalar_srgb() -> usize {
-    return mem.static_zero(2048, 16)
-}
-
-pub fn scalar_srgb_state() -> usize {
-    return mem.static_zero(4, 4)
+    return embedded_renderer() + 105184
 }
 
 pub fn sensor_descs() -> usize {

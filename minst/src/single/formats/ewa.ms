@@ -1,38 +1,14 @@
 use abi.calls as ffi
 use abi.layout
 use abi.records as rec
-use formats.image_io
+use formats.texture
 use numeric.lanes as vec
 use std.native as mem
 use tables.storage as data
 
-fn ewa_texel(img: usize, wrap: i32, x: i32, y: i32, color: bool) -> rec.F32x4 {
-    let r: f32 = image_io.image_get_channel(img, x, y, 0, wrap)
-    var g: f32 = 0.0
-    var b: f32 = 0.0
-    if color {
-        let green: f32 = image_io.image_get_channel(img, x, y, 1, wrap)
-        let blue: f32 = image_io.image_get_channel(img, x, y, 2, wrap)
-        g = green
-        b = blue
-    } else {
-        g = r
-        b = r
-    }
-    let p0: rec.F32x4 = rec.F32x4 { x: r, y: 0.0, z: 0.0, w: 0.0 }
-    let p1: rec.F32x4 = vec.with_f32x4_1(p0, g)
-    let p2: rec.F32x4 = vec.with_f32x4_2(p1, b)
-    let p3: rec.F32x4 = vec.with_f32x4_3(p2, 1.0 as f32)
-    return p3
-}
-
-fn ewa_level(img: usize, wrap: i32, color: bool, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32) -> rec.F32x4 {
+fn ewa_level(img: usize, lut: usize, wrap: i32, scalar: bool, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32) -> rec.F32x4 {
     let wi: i32 = mem.load_i32(img)
     let hi: i32 = mem.load_i32(img + layout.LML_IMAGE_HEIGHT)
-    if (wi | hi) == 1 {
-        let p: rec.F32x4 = ewa_texel(img, wrap, 0, 0, color)
-        return p
-    }
     let w: f32 = wi as f32
     let h: f32 = hi as f32
     let s0: f32 = s * w
@@ -104,7 +80,7 @@ fn ewa_level(img: usize, wrap: i32, color: bool, s: f32, t: f32, sx: f32, tx: f3
                 let weight: f32 = mem.load_f32(wp)
                 let w0: rec.F32x4 = rec.F32x4 { x: weight, y: 0.0, z: 0.0, w: 0.0 }
                 let weights: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(w0, rec.zero_f32x4())
-                let texel: rec.F32x4 = ewa_texel(img, wrap, ix, iy, color)
+                let texel: rec.F32x4 = texture.texel(img, lut, ix, iy, wrap, scalar)
                 let total: rec.F32x4 = vec.fadd_f32x4(sum, vec.fmul_f32x4(weights, texel))
                 updated = total
             } else {
@@ -131,48 +107,35 @@ fn ewa_level(img: usize, wrap: i32, color: bool, s: f32, t: f32, sx: f32, tx: f3
     return vec.fdiv_f32x4(updated, denom)
 }
 
-pub fn rect_ewa(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32, scalar: bool) -> rec.F32x4 {
+// Choose axes in normalized UV space, then convert to texels at each
+// level. The final 1x1 level still filters its footprint at black edges.
+pub fn evaluate(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32, scalar: bool) -> rec.F32x4 {
     let levels: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
     let count: i32 = mem.load_i32(mm)
-    let valid: bool = levels != 0
-    if !(valid && (count > 1)) {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-    }
     let wrap: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_WRAP_MODE)
-    let w: i32 = mem.load_i32(levels)
-    let h: i32 = mem.load_i32(levels + layout.LML_IMAGE_HEIGHT)
-    let as_value: f32 = ffi.fabs_f32(s)
-    let at: f32 = ffi.fabs_f32(t)
-    let sf: bool = as_value < mem.f32_from_bits(0x7f800000)
-    let uv_ok: bool = sf && (at < mem.f32_from_bits(0x7f800000))
-    if !((w != h) && uv_ok) {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-    }
-    let xx: f32 = sx * sx
-    let xy: f32 = tx * tx
-    let yx: f32 = sy * sy
-    let yy: f32 = ty * ty
-    let len0: f32 = xx + xy
-    let len1: f32 = yx + yy
+    let lut: usize = texture.table(mm)
+    let len0: f32 = sx * sx + tx * tx
+    let len1: f32 = sy * sy + ty * ty
     let swap: bool = len0 < len1
     let long: f32 = if swap { len1 } else { len0 }
     let short: f32 = if swap { len0 } else { len1 }
     let major: f32 = ffi.sqrt_f32(long)
     let minor: f32 = ffi.sqrt_f32(short)
-    let nonzero: bool = minor > 0.0 as f32
-    if !(nonzero && (major < mem.f32_from_bits(0x7f800000))) {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
+    if !(minor > 0.0 as f32) {
+        return texture.bilerp(levels, lut, s, t, wrap, scalar)
     }
-    let aniso: f32 = mem.load_f32(mm + layout.LML_MIP_MAP_MAX_ANISOTROPY)
-    let max_ratio: f32 = ffi.maxnum_f32(aniso, 1.0 as f32)
-    let limit: f32 = minor * max_ratio
-    let adjust: bool = limit < major
-    let scale: f32 = if adjust { major / limit } else { 1.0 as f32 }
+    let aniso: f32 = mem.load_f32(texture.metadata(mm))
+    let limit: f32 = minor * ffi.maxnum_f32(aniso, 1.0 as f32)
+    let scale: f32 = if limit < major { major / limit } else { 1.0 as f32 }
     let radius: f32 = minor * scale
-    if !(radius < 1.0 as f32) {
-        let cn: i32 = mem.load_i32(levels + layout.LML_IMAGE_CHANNELS)
-        let pixel: rec.F32x4 = ewa_texel(levels + (count - 1) as usize * layout.LML_IMAGE_SIZE, wrap, 0, 0, if scalar { false } else { cn >= 3 })
-        return pixel
+    let log2: f32 = ffi.lml_logf(radius) * 1.4426950408889634 as f32
+    let lod: f32 = ffi.maxnum_f32((count - 1) as f32 + log2, 0.0 as f32)
+    let last: usize = levels + (count - 1) as usize * layout.LML_IMAGE_SIZE
+    if lod >= count as f32 {
+        // Keep the two products when both taps select the last texel.
+        let p: rec.F32x4 = texture.texel(last, lut, 0, 0, wrap, scalar)
+        let frac: f32 = lod - ffi.floor_f32(lod)
+        return texture.blend(p, p, frac)
     }
     let s0: f32 = if swap { sy } else { sx }
     let t0: f32 = if swap { ty } else { tx }
@@ -180,26 +143,14 @@ pub fn rect_ewa(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32, s
     let dt: f32 = if swap { tx } else { ty }
     let s1: f32 = ds * scale
     let t1: f32 = dt * scale
-    let log: f32 = ffi.lml_logf(radius)
-    let log2: f32 = log * 1.442695 as f32
-    let lod: f32 = ffi.maxnum_f32((count - 1) as f32 + log2, 0.0 as f32)
-    let index: i32 = lod as u32 as i32
-    let frac: f32 = lod - index as u32 as f32
-    let nc: i32 = mem.load_i32(levels + layout.LML_IMAGE_CHANNELS)
-    let color: bool = if scalar { false } else { nc >= 3 }
+    let index: i32 = lod as i32
+    let frac: f32 = lod - index as f32
     let lo: usize = levels + index as usize * layout.LML_IMAGE_SIZE
-    let a: rec.F32x4 = ewa_level(lo, wrap, color, s, t, s0, t0, s1, t1)
-    if !(frac > 0.0 as f32) {
-        return a
+    let a: rec.F32x4 = ewa_level(lo, lut, wrap, scalar, s, t, s0, t0, s1, t1)
+    if !(frac > 0.0 as f32) { return a }
+    if index + 1 == count {
+        return texture.blend(a, texture.texel(last, lut, 0, 0, wrap, scalar), frac)
     }
-    let b: rec.F32x4 = ewa_level(lo + layout.LML_IMAGE_SIZE, wrap, color, s, t, s0, t0, s1, t1)
-    if !((a.w + b.w) == 2.0 as f32) {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-    }
-    let l0: rec.F32x4 = rec.F32x4 { x: (1.0 as f32 - frac), y: 0.0, z: 0.0, w: 0.0 }
-    let l1: rec.F32x4 = rec.F32x4 { x: frac, y: 0.0, z: 0.0, w: 0.0 }
-    let w0: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(l0, rec.zero_f32x4())
-    let w1: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(l1, rec.zero_f32x4())
-    let p0: rec.F32x4 = vec.fmul_f32x4(w0, a)
-    return vec.fadd_f32x4(p0, vec.fmul_f32x4(w1, b))
+    let b: rec.F32x4 = ewa_level(lo + layout.LML_IMAGE_SIZE, lut, wrap, scalar, s, t, s0, t0, s1, t1)
+    return texture.blend(a, b, frac)
 }

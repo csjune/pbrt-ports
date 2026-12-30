@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use formats.ewa
 use formats.image_io
+use formats.texture
 use numeric.lanes as vec
 use std.native as mem
 use tables.storage as data
@@ -698,7 +699,7 @@ pub fn set_disable_image_textures(v: i32) {
 // A normal map owns exactly the original image. Transfer its storage to
 // the existing mipmap owner so the same cleanup path handles both cases.
 pub fn normalmap_take(mm: usize, src: usize) -> i32 {
-    let level: usize = ffi.lml_alloc(layout.LML_IMAGE_SIZE as i64)
+    let level: usize = ffi.lml_alloc_zero(layout.LML_IMAGE_SIZE as i64 + 16)
     if level == 0 {
         return 0
     }
@@ -717,249 +718,23 @@ pub fn mipmap_free(mm: usize) {
     ffi.lml_mipmap_free(mm)
 }
 
-// PBRT selects isotropic levels from the maximum normalized derivative.
-// LML weights the shorter axis by its relative resolution. Supplying the
-// span to both axes leaves it unchanged on the longer one. Keep the real
-// derivative vectors for EWA, which also uses their orientation.
-fn mipmap_filter(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32, scalar: bool, force_ewa: bool) -> rec.Vec3f {
-    if mm == 0 {
-        return rec.zero_vec3f()
+fn mipmap_filter(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32, scalar: bool) -> rec.F32x4 {
+    if mm == 0 { return rec.zero_f32x4() }
+    if mem.load_i32(mm) <= 0 || mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS) == 0 { return rec.zero_f32x4() }
+    if mem.load_i32(mm + layout.LML_MIP_MAP_FILTER_MODE) == 3 {
+        return ewa.evaluate(mm, s, t, sx, tx, sy, ty, scalar)
     }
-    let mode: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_FILTER_MODE)
-    var u0: f32 = 0.0
-    var v0: f32 = 0.0
-    var u1: f32 = 0.0
-    var v1: f32 = 0.0
-    if (mode == 3) || force_ewa {
-        let sample: rec.F32x4 = ewa.rect_ewa(mm, s, t, sx, tx, sy, ty, scalar)
-        if sample.w > 0.0 as f32 {
-            let a0: rec.Vec3f = rec.Vec3f { x: sample.x, y: 0.0, z: 0.0 }
-            let a1: rec.Vec3f = vec.with_vec3f_1(a0, sample.y)
-            let out: rec.Vec3f = vec.with_vec3f_2(a1, sample.z)
-            return out
-        }
-        if force_ewa {
-            let f: rec.F32F32F32Result = ffi.lml_mipmap_lookup_ewa_f32(mm, s, t, sx, tx, sy, ty)
-            let forced: rec.Vec3f = image_io.rgb_to_vec3(f)
-            return forced
-        }
-        u0 = sx
-        v0 = tx
-        u1 = sy
-        v1 = ty
-    } else {
-        let ax: f32 = ffi.fabs_f32(sx)
-        let ay: f32 = ffi.fabs_f32(tx)
-        let bx: f32 = ffi.fabs_f32(sy)
-        let by: f32 = ffi.fabs_f32(ty)
-        let x: f32 = ffi.maxnum_f32(ax, ay)
-        let y: f32 = ffi.maxnum_f32(bx, by)
-        let span: f32 = ffi.maxnum_f32(x, y)
-        u0 = span
-        v0 = span
-        u1 = 0.0 as f32
-        v1 = 0.0 as f32
-    }
-    if scalar {
-        let value: f32 = ffi.lml_mipmap_lookup_scalar_f32(mm, s, t, u0, v0, u1, v1)
-        let red: rec.Vec3f = rec.Vec3f { x: value, y: 0.0, z: 0.0 }
-        return red
-    }
-    let c: rec.F32F32F32Result = ffi.lml_mipmap_lookup_rgb_f32(mm, s, t, u0, v0, u1, v1)
-    let result: rec.Vec3f = image_io.rgb_to_vec3(c)
-    return result
+    return texture.isotropic(mm, s, t, sx, tx, sy, ty, scalar)
 }
 
-// FP32 entry points take the original normalized UV derivatives and blend
-// levels 0 and 1 when 0 < lod < 1 for trilinear filtering.
 pub fn mipmap_lookup_rgb(mm: usize, s: f32, t: f32, dsdx: f32, dtdx: f32, dsdy: f32, dtdy: f32) -> rec.Vec3f {
-    let lod: f32 = image_io.mipmap_trilin_base_lod(mm, s, t, dsdx, dtdx, dsdy, dtdy)
-    if !(lod > 0.0 as f32) {
-        let r: rec.Vec3f = mipmap_filter(mm, s, t, dsdx, dtdx, dsdy, dtdy, false, false)
-        return r
-    }
-    let wrap: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_WRAP_MODE)
-    let lvls: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
-    let a: rec.F32F32F32Result = ffi.lml_img_bilerp_rgb_f32(lvls, s, t, wrap)
-    let b: rec.F32F32F32Result = ffi.lml_img_bilerp_rgb_f32(lvls + layout.LML_IMAGE_SIZE, s, t, wrap)
-    let om: f32 = 1.0 as f32 - lod
-    let m0: f32 = om * a.a
-    let m1: f32 = om * a.b
-    let m2: f32 = om * a.c
-    let o0: f32 = m0 + (lod * b.a)
-    let o1: f32 = m1 + (lod * b.b)
-    let o2: f32 = m2 + (lod * b.c)
-    let v0: rec.Vec3f = rec.Vec3f { x: o0, y: 0.0, z: 0.0 }
-    let v1: rec.Vec3f = vec.with_vec3f_1(v0, o1)
-    let v2: rec.Vec3f = vec.with_vec3f_2(v1, o2)
-    return v2
+    let p: rec.F32x4 = mipmap_filter(mm, s, t, dsdx, dtdx, dsdy, dtdy, false)
+    return rec.Vec3f { x: p.x, y: p.y, z: p.z }
 }
 
-fn mipmap_lookup_ewa(mm: usize, s: f32, t: f32, dsdx: f32, dtdx: f32, dsdy: f32, dtdy: f32) -> rec.Vec3f {
-    let r: rec.Vec3f = mipmap_filter(mm, s, t, dsdx, dtdx, dsdy, dtdy, false, true)
-    return r
-}
-
-fn scalar_srgb_table() -> usize {
-    let state: i32 = mem.atomic_load_i32(data.scalar_srgb_state())
-    if state == 2 {
-        return data.scalar_srgb()
-    }
-    let cx: rec.I32FlagResult = vec.exchange_i32(data.scalar_srgb_state(), 0, 1)
-    if !cx.flag {
-        loop {
-            let updated: i32 = mem.atomic_load_i32(data.scalar_srgb_state())
-            if updated == 2 {
-                break
-            }
-        }
-        return data.scalar_srgb()
-    }
-    var i: i32 = 0
-    loop {
-        let u: f32 = i as u32 as f32 / 255.0 as f32
-        var value: f32 = 0.0
-        if i as u32 < 11 as u32 {
-            let l: f32 = u / 12.92 as f32
-            value = l
-        } else {
-            let v: f32 = ffi.lml_powf((u + 0.055 as f32) / 1.055 as f32, 2.4 as f32)
-            value = v
-        }
-        mem.store_f32(data.scalar_srgb() + i as usize * 4, value)
-        let next: i32 = i + 1
-        if !(next as u32 < 256 as u32) {
-            break
-        }
-        i = next
-    }
-    mem.atomic_store_i32(data.scalar_srgb_state(), 2)
-    return data.scalar_srgb()
-}
-
-// Preserve the footprint of each scalar lookup. A zero footprint (as
-// supplied for PLY displacement) selects the base level for bilerp.
 pub fn mipmap_lookup_scalar(mm: usize, u: f32, v: f32, ds0: f32, dt0: f32, ds1: f32, dt1: f32) -> f32 {
-    if mm == 0 {
-        return 0.0 as f32
-    }
-    let levels: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
-    let mode: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_FILTER_MODE)
-    let filtered: bool = mode != 0
-    let nl: i32 = mem.load_i32(mm)
-    let want: bool = (nl > 1) && filtered
-    if want && (levels != 0) {
-        var visit_validate: bool = false
-        var img: usize = 0
-        if mode == 1 {
-            let lf: f32 = image_io.mipmap_isotropic_lod(nl, ds0, dt0, ds1, dt1)
-            if lf < (nl - 1) as f32 {
-                let clamped: f32 = ffi.maxnum_f32(lf, 0.0 as f32)
-                let selected: usize = levels + clamped as u64 as i64 as usize * layout.LML_IMAGE_SIZE
-                img = selected
-                visit_validate = true
-            }
-        } else {
-            let z0: bool = ds0 == 0.0 as f32
-            let z1: bool = dt0 == 0.0 as f32
-            let z2: bool = ds1 == 0.0 as f32
-            let z3: bool = dt1 == 0.0 as f32
-            let zx: bool = z0 && z1
-            if zx && (z2 && z3) {
-                img = levels
-                visit_validate = true
-            }
-        }
-        if visit_validate {
-            let ok_img: i32 = ffi.lml_img_validate(img)
-            if ok_img != 0 {
-                let ch: i32 = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
-                let fmt: i32 = mem.load_i32(img + layout.LML_IMAGE_FORMAT)
-                let gray: bool = ch == 1
-                let rgb: bool = ch == 3
-                let rgba: bool = ch == 4
-                let supported: bool = gray || (rgb || rgba)
-                if supported && (fmt == 0) {
-                    let w: i32 = mem.load_i32(img)
-                    let h: i32 = mem.load_i32(img + layout.LML_IMAGE_HEIGHT)
-                    let su: f32 = u * w as f32
-                    let sv: f32 = v * h as f32
-                    let x: f32 = su - 0.5 as f32
-                    let y: f32 = sv - 0.5 as f32
-                    let ax: f32 = ffi.fabs_f32(x)
-                    let ay: f32 = ffi.fabs_f32(y)
-                    let xok: bool = ax < 2.1474836e9 as f32
-                    if xok && (ay < 2.1474836e9 as f32) {
-                        let xi: f32 = ffi.floor_f32(x)
-                        let yi: f32 = ffi.floor_f32(y)
-                        let ix: i32 = xi as i32
-                        let iy: i32 = yi as i32
-                        let dx: f32 = x - xi
-                        let dy: f32 = y - yi
-                        let sx: f32 = 1.0 as f32 - dx
-                        let sy: f32 = 1.0 as f32 - dy
-                        let w00: f32 = sx * sy
-                        let w10: f32 = dx * sy
-                        let w01: f32 = sx * dy
-                        let w11: f32 = dx * dy
-                        let wrap: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_WRAP_MODE)
-                        let enc: i32 = mem.load_i32(img + layout.LML_IMAGE_ENCODING)
-                        var lut: usize = 0
-                        if enc == 1 {
-                            let table: usize = scalar_srgb_table()
-                            lut = table
-                        } else {
-                            lut = 0
-                        }
-                        let pix: usize = mem.load_usize(img + layout.LML_IMAGE_PIXELS)
-                        let x1: i32 = ix + 1
-                        let y1: i32 = iy + 1
-                        let stride: i64 = ch as u32 as i64
-                        let first: i64 = if rgba { 3 } else { 0 }
-                        var cidx: i64 = first
-                        var sum: f32 = 0.0 as f32
-                        var acc: f32 = 0.0
-                        loop {
-                            let cpix: usize = pix + cidx as usize
-                            let a: f32 = image_io.scalar_byte(cpix, stride, w, h, wrap, lut, ix, iy)
-                            let b: f32 = image_io.scalar_byte(cpix, stride, w, h, wrap, lut, x1, iy)
-                            let c: f32 = image_io.scalar_byte(cpix, stride, w, h, wrap, lut, ix, y1)
-                            let d: f32 = image_io.scalar_byte(cpix, stride, w, h, wrap, lut, x1, y1)
-                            let wa: f32 = w00 * a
-                            let wb: f32 = w10 * b
-                            let wc: f32 = w01 * c
-                            let wd: f32 = w11 * d
-                            acc = sum + (((wa + wb) + wc) + wd)
-                            let next: i64 = cidx + 1
-                            if !(next as u64 < stride as u64) {
-                                break
-                            }
-                            cidx = next
-                            sum = acc
-                        }
-                        let result: f32 = if rgb { acc / 3.0 as f32 } else { acc }
-                        return result
-                    }
-                }
-            }
-        }
-    }
-    let generic: f32 = scalar_fallback(mm, u, v, ds0, dt0, ds1, dt1)
-    return generic
-}
-
-fn scalar_fallback(mm: usize, u: f32, v: f32, du0: f32, dv0: f32, du1: f32, dv1: f32) -> f32 {
-    let lod: f32 = image_io.mipmap_trilin_base_lod(mm, u, v, du0, dv0, du1, dv1)
-    if !(lod > 0.0 as f32) {
-        let filtered: rec.Vec3f = mipmap_filter(mm, u, v, du0, dv0, du1, dv1, true, false)
-        return filtered.x
-    }
-    let wrap: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_WRAP_MODE)
-    let lvls: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
-    let a: f32 = image_io.mipmap_bilerp_scalar(lvls, u, v, wrap)
-    let b: f32 = image_io.mipmap_bilerp_scalar(lvls + layout.LML_IMAGE_SIZE, u, v, wrap)
-    let m: f32 = (1.0 as f32 - lod) * a
-    return m + (lod * b)
+    let p: rec.F32x4 = mipmap_filter(mm, u, v, ds0, dt0, ds1, dt1, true)
+    return p.x
 }
 
 pub fn film_render_time() -> f32 {

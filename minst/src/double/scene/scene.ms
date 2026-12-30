@@ -1141,6 +1141,28 @@ pub fn scene_compact_meshes(sc: usize) {
     }
 }
 
+pub fn function_id(name: usize) -> i32 {
+    if ffi.lml_str_eq(name, mem.literal("step")) != 0 {
+        return 0
+    }
+    if ffi.lml_str_eq(name, mem.literal("diagonal")) != 0 {
+        return 1
+    }
+    if ffi.lml_str_eq(name, mem.literal("disk")) != 0 {
+        return 2
+    }
+    if ffi.lml_str_eq(name, mem.literal("checkerboard")) != 0 {
+        return 3
+    }
+    if ffi.lml_str_eq(name, mem.literal("rotatedcheckerboard")) != 0 {
+        return 4
+    }
+    if ffi.lml_str_eq(name, mem.literal("gaussian")) != 0 {
+        return 5
+    }
+    return -1
+}
+
 pub fn clear_integrator_strings(sc: usize) {
     ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME))
     mem.store_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME, 0)

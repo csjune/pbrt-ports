@@ -1,0 +1,189 @@
+use abi.calls as ffi
+use abi.layout
+use abi.records as rec
+use std.native as mem
+use tables.storage as data
+
+// Encoders use a single-precision rational approximation in both builds.
+// Apply the multiplier and round to an integer in the renderer's precision.
+pub fn encode_srgb(v: f64) -> f64 {
+    if !(v > 0.0 as f64) { return 0.0 as f64 }
+    if v >= 1.0 as f64 { return 1.0 as f64 }
+    if v <= (0.0031308 as f32) as f64 { return (12.92 as f32) as f64 * v }
+    let x: f32 = ffi.sqrt_f64(v) as f32
+    var p: f32 = ffi.fma_f32(x, -0.016202083165206348 as f32, 0.7551545191665577 as f32)
+    p = ffi.fma_f32(x, p, 2.0041169284241644 as f32)
+    p = ffi.fma_f32(x, p, 0.7642611304733891 as f32)
+    p = ffi.fma_f32(x, p, 0.03453868659826638 as f32)
+    p = ffi.fma_f32(x, p, -0.0016829072605308378 as f32)
+    var q: f32 = x + 1.8970238036421054 as f32
+    q = ffi.fma_f32(x, q, 0.6085338522168684 as f32)
+    q = ffi.fma_f32(x, q, 0.03467195408529984 as f32)
+    q = ffi.fma_f32(x, q, -0.00004375359692957097 as f32)
+    q = ffi.fma_f32(x, q, 4.178892964897981e-7 as f32)
+    return (p / q) as f64 * v
+}
+
+pub fn decode_srgb(x: f32) -> f32 {
+    if x <= 0.04045 as f32 { return x * (1.0 as f32 / 12.92 as f32) }
+    var p: f32 = ffi.fma_f32(x, -36.04572663838034 as f32, -47.46726633009393 as f32)
+    p = ffi.fma_f32(x, p, -11.199318357635072 as f32)
+    p = ffi.fma_f32(x, p, -0.7386328024653209 as f32)
+    p = ffi.fma_f32(x, p, -0.0163933279112946 as f32)
+    var q: f32 = x - 18.225745396846637 as f32
+    q = ffi.fma_f32(x, q, -59.096406619244426 as f32)
+    q = ffi.fma_f32(x, q, -19.140923959601675 as f32)
+    q = ffi.fma_f32(x, q, -0.004261480793199332 as f32)
+    return p / q * x
+}
+
+pub fn remap(x: i32, width: i32, wrap: i32) -> i32 {
+    if (x >= 0) && (x < width) { return x }
+    if wrap == 0 { return -1 }
+    if wrap == 2 {
+        let r: i32 = x % width
+        return if r < 0 { r + width } else { r }
+    }
+    return if x < 0 { 0 } else { width - 1 }
+}
+
+pub fn decode(pixels: usize, index: usize, fmt: i32, lut: usize) -> f64 {
+    if fmt == 2 { return mem.load_f32(pixels + index * 4) as f64 }
+    if fmt == 1 {
+        let h: i16 = mem.load_i16(pixels + index * 2)
+        return ffi.lml_half_to_f32(h) as f64
+    }
+    let byte: u8 = mem.load_u8(pixels + index)
+    if lut != 0 { return mem.load_f64(lut + byte as usize * 8) }
+    return byte as f64 / 255.0 as f64
+}
+
+pub fn channel(img: usize, x: i32, y: i32, c: i32, wrap: i32, table: usize) -> f64 {
+    if img == 0 { return 0.0 as f64 }
+    let w: i32 = mem.load_i32(img)
+    let h: i32 = mem.load_i32(img + layout.LML_IMAGE_HEIGHT)
+    let nc: i32 = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
+    let px: usize = mem.load_usize(img + layout.LML_IMAGE_PIXELS)
+    if (c < 0) || (c >= nc) || (w < 1) || (h < 1) || (px == 0) { return 0.0 as f64 }
+    if wrap == 3 {
+        return ffi.lml_img_get_channel(img, x, y, c, wrap) as f64
+    }
+    let ix: i32 = remap(x, w, wrap)
+    let iy: i32 = remap(y, h, wrap)
+    if (ix < 0) || (iy < 0) { return 0.0 as f64 }
+    let offset: usize = (iy as usize * w as usize + ix as usize) * nc as usize + c as usize
+    let fmt: i32 = mem.load_i32(img + layout.LML_IMAGE_FORMAT)
+    var lut: usize = table
+    if (nc == 2 || nc == 4) && c == nc - 1 {
+        lut = 0
+    } else {
+        if (lut == 0) && (mem.load_i32(img + layout.LML_IMAGE_ENCODING) == 1) {
+            lut = data.scalar_srgb()
+        }
+    }
+    return decode(px, offset, fmt, lut)
+}
+
+// A renderer-owned mip chain has a small trailer after the LML descriptors.
+// Float anisotropy survives FP64 builds. Only custom gamma needs a private LUT.
+pub fn metadata(mm: usize) -> usize {
+    return mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS) + mem.load_i32(mm) as usize * layout.LML_IMAGE_SIZE
+}
+
+pub fn table(mm: usize) -> usize {
+    return mem.load_usize(metadata(mm) + 8)
+}
+
+pub fn texel(img: usize, lut: usize, x: i32, y: i32, wrap: i32, scalar: bool) -> rec.F64x4 {
+    let nc: i32 = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
+    if scalar && (nc == 2 || nc == 4) {
+        let alpha: f64 = channel(img, x, y, nc - 1, wrap, lut)
+        return rec.F64x4 { x: alpha, y: alpha, z: alpha, w: 1.0 as f64 }
+    }
+    let r: f64 = channel(img, x, y, 0, wrap, lut)
+    if nc < 3 { return rec.F64x4 { x: r, y: r, z: r, w: 1.0 as f64 } }
+    let g: f64 = channel(img, x, y, 1, wrap, lut)
+    let b: f64 = channel(img, x, y, 2, wrap, lut)
+    if scalar {
+        let mean: f64 = (r + g + b) / 3.0 as f64
+        return rec.F64x4 { x: mean, y: mean, z: mean, w: 1.0 as f64 }
+    }
+    return rec.F64x4 { x: r, y: g, z: b, w: 1.0 as f64 }
+}
+
+fn mix4(a: f64, b: f64, c: f64, d: f64, w0: f64, w1: f64, w2: f64, w3: f64) -> f64 {
+    return ((w0 * a + w1 * b) + w2 * c) + w3 * d
+}
+
+pub fn bilerp(img: usize, lut: usize, s: f64, t: f64, wrap: i32, scalar: bool) -> rec.F64x4 {
+    let u: f64 = s * mem.load_i32(img) as f64 - 0.5 as f64
+    let v: f64 = t * mem.load_i32(img + layout.LML_IMAGE_HEIGHT) as f64 - 0.5 as f64
+    if !(ffi.fabs_f64(u) < 2147483646.0 as f64 && ffi.fabs_f64(v) < 2147483646.0 as f64) {
+        return rec.zero_f64x4()
+    }
+    let ix: i32 = ffi.floor_f64(u) as i32
+    let iy: i32 = ffi.floor_f64(v) as i32
+    let du: f64 = u - ix as f64
+    let dv: f64 = v - iy as f64
+    let w0: f64 = (1.0 as f64 - du) * (1.0 as f64 - dv)
+    let w1: f64 = du * (1.0 as f64 - dv)
+    let w2: f64 = (1.0 as f64 - du) * dv
+    let w3: f64 = du * dv
+    // RGB means follow per-channel interpolation. Point and EWA take a
+    // separate mean at each tap, which has different rounding behavior.
+    let mean: bool = scalar && (mem.load_i32(img + layout.LML_IMAGE_CHANNELS) == 3)
+    let single: bool = scalar && !mean
+    let a: rec.F64x4 = texel(img, lut, ix, iy, wrap, single)
+    let b: rec.F64x4 = texel(img, lut, ix + 1, iy, wrap, single)
+    let c: rec.F64x4 = texel(img, lut, ix, iy + 1, wrap, single)
+    let d: rec.F64x4 = texel(img, lut, ix + 1, iy + 1, wrap, single)
+    let r: f64 = mix4(a.x, b.x, c.x, d.x, w0, w1, w2, w3)
+    let g: f64 = mix4(a.y, b.y, c.y, d.y, w0, w1, w2, w3)
+    let blue: f64 = mix4(a.z, b.z, c.z, d.z, w0, w1, w2, w3)
+    if mean {
+        let f: f64 = (r + g + blue) / 3.0 as f64
+        return rec.F64x4 { x: f, y: f, z: f, w: 1.0 as f64 }
+    }
+    return rec.F64x4 { x: r, y: g, z: blue, w: 1.0 as f64 }
+}
+
+pub fn blend(a: rec.F64x4, b: rec.F64x4, frac: f64) -> rec.F64x4 {
+    let inv: f64 = 1.0 as f64 - frac
+    return rec.F64x4 { x: inv * a.x + frac * b.x, y: inv * a.y + frac * b.y, z: inv * a.z + frac * b.z, w: 1.0 as f64 }
+}
+
+fn nearest(x: f64) -> i32 {
+    let abs: f64 = ffi.fabs_f64(x)
+    let base: f64 = ffi.floor_f64(abs)
+    let rounded: i32 = base as i32 + ((abs - base) >= 0.5 as f64) as i32
+    return if x < 0.0 as f64 { -rounded } else { rounded }
+}
+
+pub fn isotropic(mm: usize, s: f64, t: f64, sx: f64, tx: f64, sy: f64, ty: f64, scalar: bool) -> rec.F64x4 {
+    let count: i32 = mem.load_i32(mm)
+    let levels: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
+    let lut: usize = table(mm)
+    let wrap: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_WRAP_MODE)
+    let mode: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_FILTER_MODE)
+    let dx: f64 = ffi.maxnum_f64(ffi.fabs_f64(sx), ffi.fabs_f64(tx))
+    let dy: f64 = ffi.maxnum_f64(ffi.fabs_f64(sy), ffi.fabs_f64(ty))
+    let width: f64 = ffi.maxnum_f64(2.0 as f64 * ffi.maxnum_f64(dx, dy), 1e-8 as f64)
+    let lod: f64 = (count - 1) as f64 + ffi.lml_log(width) * 1.4426950408889634 as f64
+    if lod >= (count - 1) as f64 {
+        return texel(levels + (count - 1) as usize * layout.LML_IMAGE_SIZE, lut, 0, 0, wrap, scalar)
+    }
+    let index: i32 = if lod > 0.0 as f64 { lod as i32 } else { 0 }
+    let img: usize = levels + index as usize * layout.LML_IMAGE_SIZE
+    if mode == 0 {
+        let u: f64 = s * mem.load_i32(img) as f64 - 0.5 as f64
+        let v: f64 = t * mem.load_i32(img + layout.LML_IMAGE_HEIGHT) as f64 - 0.5 as f64
+        if !(ffi.fabs_f64(u) < 2147483646.0 as f64 && ffi.fabs_f64(v) < 2147483646.0 as f64) {
+            return rec.zero_f64x4()
+        }
+        return texel(img, lut, nearest(u), nearest(v), wrap, scalar)
+    }
+    let a: rec.F64x4 = bilerp(img, lut, s, t, wrap, scalar)
+    if (mode == 1) || !(lod > 0.0 as f64) { return a }
+    let b: rec.F64x4 = bilerp(img + layout.LML_IMAGE_SIZE, lut, s, t, wrap, scalar)
+    return blend(a, b, lod - index as f64)
+}

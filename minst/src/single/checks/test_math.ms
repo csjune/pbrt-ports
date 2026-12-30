@@ -332,6 +332,8 @@ fn t_lowdiscrepancy() {
     let pmj_ok3: bool = py < 1.0 as f32
     let pmj_a: bool = pmj_ok0 && pmj_ok1
     lml_test_assert_true((pmj_a && (pmj_ok2 && pmj_ok3)) as i32, mem.literal("math check"))
+    let exact = sampling.bluenoise_unorm_f32(0, 0, 74)
+    lml_test_assert_true((exact == mem.f32_from_bits(0x3ed880d9) as f32) as i32, mem.literal("PMJ02BN blue noise"))
     let bn: f32 = sampling.bluenoise_unorm_f32(0, 13, 29)
     let bn0: bool = bn >= 0.0 as f32
     lml_test_assert_true((bn0 && (bn <= 1.0 as f32)) as i32, mem.literal("math check"))

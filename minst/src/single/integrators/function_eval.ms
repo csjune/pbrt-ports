@@ -4,6 +4,7 @@ use abi.calls as ffi
 use abi.layout
 use abi.records as rec
 use formats.image_io
+use formats.texture
 use integrators.report
 use numeric.sampling
 use render.film_camera
@@ -23,28 +24,6 @@ const COSINE: usize = 48
 const GAUSS_GAIN: usize = 56
 const GAUSS_NORM: usize = 64
 const CONTEXT_SIZE: usize = 72
-
-fn function_id(name: usize) -> i32 {
-    if ffi.lml_str_eq(name, mem.literal("step")) != 0 {
-        return 0
-    }
-    if ffi.lml_str_eq(name, mem.literal("diagonal")) != 0 {
-        return 1
-    }
-    if ffi.lml_str_eq(name, mem.literal("disk")) != 0 {
-        return 2
-    }
-    if ffi.lml_str_eq(name, mem.literal("checkerboard")) != 0 {
-        return 3
-    }
-    if ffi.lml_str_eq(name, mem.literal("rotatedcheckerboard")) != 0 {
-        return 4
-    }
-    if ffi.lml_str_eq(name, mem.literal("gaussian")) != 0 {
-        return 5
-    }
-    return -1
-}
 
 fn setup(ctx: usize, kind: i32) {
     mem.store_i32(ctx + FUNCTION, kind)
@@ -337,9 +316,9 @@ fn quantize(value: f32, x: i32, y: i32) -> u8 {
         return 255
     }
     let dither = (sampling.bluenoise_unorm_f32(0, x, y) as f32 - 0.5 as f32) as f32
-    let srgb = ffi.lml_linear_to_srgb(value) as f32
-    let quantized = (255.0 as f32 * srgb + dither) + 0.5 as f32
-    return if quantized >= 255.0 as f32 { 255 as u8 } else { quantized as u8 }
+    let srgb = texture.encode_srgb(value as f32)
+    let quantized = (255.0 as f32 * srgb + dither) as f64 + 0.5
+    return if quantized >= 255.0 { 255 as u8 } else { quantized as u8 }
 }
 
 fn preview(ctx: usize, path: usize, width: i32, height: i32) -> bool {
@@ -404,7 +383,7 @@ fn write_report(sc: usize, out_override: usize, buf: usize) -> bool {
 
 pub fn render(sc: usize, out_override: usize) -> i32 {
     let name = mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME)
-    let func = function_id(name)
+    let func = scene.function_id(name)
     if func < 0 {
         args_log.err_value(name)
         args_log.err_value(mem.literal(": function for FunctionIntegrator unknown\n"))

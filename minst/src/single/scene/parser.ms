@@ -6,6 +6,8 @@ use formats.image
 use formats.image_io
 use formats.nanovdb
 use formats.ptex
+use formats.pyramid
+use formats.texture_io
 use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
@@ -326,12 +328,13 @@ fn name_table_free(arr: usize, cnt: i32) {
     ffi.lml_free(arr)
 }
 
-fn mip_cache_hash(path: usize, wrap: i32, fmode: i32, max_an: f32, is_lin: i32) -> i32 {
+fn mip_cache_hash(path: usize, wrap: i32, fmode: i32, max_an: f32, is_lin: i32, gamma: f32) -> i32 {
     let h0: i32 = fnv1a_32(path)
     let az: bool = max_an == 0.0 as f32
     let ab: i32 = if az { 0 } else { mem.f32_bits(max_an) as i32 }
     let x4: i32 = ((((((h0 ^ wrap) * 16777619) ^ fmode) * 16777619) ^ ab) * 16777619) ^ is_lin
-    let h4: i32 = x4 * 16777619
+    let gb: i32 = mem.f32_bits(gamma) as i32
+    let h4: i32 = ((x4 * 16777619) ^ gb) * 16777619
     return h4 ^ (h4 as u32 >> 16 as u32) as i32
 }
 
@@ -351,7 +354,7 @@ fn mip_ht_insert_one(ht: usize, mask: i32, h: i32, idx_p1: i32) {
     mem.store_i32(sp, idx_p1)
 }
 
-fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, is_lin: i32) -> usize {
+fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, is_lin: i32, gamma: f32) -> usize {
     if path == 0 {
         return 0
     }
@@ -381,7 +384,7 @@ fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, i
             let lok_w: bool = lew == wrap
             let lok_f: bool = lef == fmode
             let lok_a: bool = lea == max_an
-            let lok_l: bool = lel == is_lin
+            let lok_l: bool = lel == is_lin && mem.load_f32(lep + layout.MIP_CACHE_ENTRY_GAMMA) == gamma
             let lok_wf: bool = lok_w && lok_f
             if lok_wf && (lok_a && lok_l) {
                 let lepath: usize = mem.load_usize(lep + layout.MIP_CACHE_ENTRY_PATH)
@@ -403,7 +406,7 @@ fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, i
         return lmm
     }
     let mask: i32 = hcap - 1
-    let h: i32 = mip_cache_hash(path, wrap, fmode, max_an, is_lin)
+    let h: i32 = mip_cache_hash(path, wrap, fmode, max_an, is_lin, gamma)
     let pos0: i32 = h & mask
     var pos: i32 = pos0
     var exit_ht_loop: i32 = 0
@@ -422,7 +425,7 @@ fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, i
         let ok_w: bool = ew == wrap
         let ok_f: bool = ef == fmode
         let ok_a: bool = ea == max_an
-        let ok_l: bool = el == is_lin
+        let ok_l: bool = el == is_lin && mem.load_f32(ep + layout.MIP_CACHE_ENTRY_GAMMA) == gamma
         let ok_wf: bool = ok_w && ok_f
         if ok_wf && (ok_a && ok_l) {
             let epath: usize = mem.load_usize(ep + layout.MIP_CACHE_ENTRY_PATH)
@@ -444,7 +447,7 @@ fn mip_cache_find(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, i
     return mm
 }
 
-fn mip_cache_put(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, mm: usize, is_lin: i32) -> i32 {
+fn mip_cache_put(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, mm: usize, is_lin: i32, gamma: f32) -> i32 {
     let b0: bool = path == 0
     if b0 || (mm == 0) {
         return 0
@@ -492,6 +495,7 @@ fn mip_cache_put(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, mm
     mem.store_i32(dst + layout.MIP_CACHE_ENTRY_USED, 0)
     mem.store_i32(dst + layout.MIP_CACHE_ENTRY_DECODE_OK, 0)
     mem.store_i32(dst + layout.MIP_CACHE_ENTRY_IS_LINEAR, is_lin)
+    mem.store_f32(dst + layout.MIP_CACHE_ENTRY_GAMMA, gamma)
     let cnt1: i32 = cnt + 1
     mem.store_i32(np, cnt1)
     let htp: usize = ctx + layout.PBRT_PARSE_CTX_MIP_HASH
@@ -502,7 +506,7 @@ fn mip_cache_put(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, mm
     let ht_n: bool = ht == 0
     if !(ht_n || (load2 > hcap)) {
         let hmask: i32 = hcap - 1
-        let hh: i32 = mip_cache_hash(dup, wrap, fmode, max_an, is_lin)
+        let hh: i32 = mip_cache_hash(dup, wrap, fmode, max_an, is_lin, gamma)
         mip_ht_insert_one(ht, hmask, hh, cnt1)
         return 1
     }
@@ -529,7 +533,7 @@ fn mip_cache_put(ctx: usize, path: usize, wrap: i32, fmode: i32, max_an: f32, mm
         let r_f: i32 = mem.load_i32(re + layout.MIP_CACHE_ENTRY_FMODE)
         let r_a: f32 = mem.load_f32(re + layout.MIP_CACHE_ENTRY_MAX_ANISO)
         let r_l: i32 = mem.load_i32(re + layout.MIP_CACHE_ENTRY_IS_LINEAR)
-        let rh: i32 = mip_cache_hash(r_path, r_w, r_f, r_a, r_l)
+        let rh: i32 = mip_cache_hash(r_path, r_w, r_f, r_a, r_l, mem.load_f32(re + layout.MIP_CACHE_ENTRY_GAMMA))
         mip_ht_insert_one(nht, nmask, rh, ri + 1)
         let ri1: i32 = ri + 1
         ri = ri1
@@ -899,6 +903,7 @@ fn mark_tex_id(used: usize, n_tex: i32, tid: i32) {
 }
 
 fn decode_tex_worker(start: i64, end: i64, tid: i32, job: usize) {
+    let options: usize = mem.stack(16, 8)
     let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     let entries: usize = mem.load_usize(job + layout.TEX_JOB_CTX_ENTRIES)
     let live_ids: usize = mem.load_usize(job + layout.TEX_JOB_CTX_LIVE_IDS)
@@ -916,25 +921,19 @@ fn decode_tex_worker(start: i64, end: i64, tid: i32, job: usize) {
         let flags: i32 = mem.load_i32(e + layout.MIP_CACHE_ENTRY_IS_LINEAR)
         let is_lin: i32 = flags & 1
         mem.fill(img, 0, isz as usize)
-        let iok: i32 = image_io.image_read_ex(path, img, is_lin)
+        mem.store_f32(options, mem.load_f32(e + layout.MIP_CACHE_ENTRY_GAMMA))
+        mem.store_i32(options + 8, 0)
+        let iok: i32 = image_io.texture_read(path, img, is_lin, options)
         if iok != 0 {
-            var visit_do_mm: bool = false
             var built: i32 = 0
-            if is_lin != 0 {
+            if flags == 3 {
                 mem.store_i32(img + layout.PBRT_IMAGE_ENCODING, 0)
-                if flags == 3 {
-                    let taken: i32 = image.normalmap_take(mm, img)
-                    built = taken
-                } else {
-                    visit_do_mm = true
-                }
+                built = image.normalmap_take(mm, img)
             } else {
-                image.image_convert_to_srgb(img)
-                visit_do_mm = true
-            }
-            if visit_do_mm {
-                let mok: i32 = image_io.mipmap_init(mm, img, wrap, fmode, max_an)
-                built = mok
+                if is_lin == 0 { image.image_convert_to_srgb(img) }
+                let gamma: f32 = mem.load_f32(options)
+                let keep_alpha: bool = mem.load_i32(options + 8) != 0
+                built = pyramid.build(mm, img, wrap, fmode, max_an, gamma, keep_alpha)
             }
             ffi.lml_img_free(img)
             if built != 0 {
@@ -2132,7 +2131,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
             let nm_full: usize = resolve_input(nm_cd, nm_fn)
             if nm_full != 0 {
                 var visit_nm_mk_tex: bool = false
-                let nm_cached: usize = mip_cache_find(ctx, nm_full, 2, 1, 8.0 as f32, 3)
+                let nm_cached: usize = mip_cache_find(ctx, nm_full, 2, 1, 8.0 as f32, 3, 0.0 as f32)
                 var nm_mm_fin: usize = 0
                 var nm_is_sh: i32 = 0
                 if nm_cached != 0 {
@@ -2146,7 +2145,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                         ffi.lml_free(nm_full)
                         nm_bits = 0
                     } else {
-                        let nm_put_ok: i32 = mip_cache_put(ctx, nm_full, 2, 1, 8.0 as f32, nm_mm_new, 3)
+                        let nm_put_ok: i32 = mip_cache_put(ctx, nm_full, 2, 1, 8.0 as f32, nm_mm_new, 3, 0.0 as f32)
                         ffi.lml_free(nm_full)
                         if nm_put_ok != 0 {
                             nm_mm_fin = nm_mm_new
@@ -5583,18 +5582,13 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                 let im_fb: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("value"), one_t)
                 codec.write_vec3f(f2, im_fb)
                 let enc_s: usize = lexer.pl_get_str(pl, mem.literal("encoding"), 0)
+                let mip_gamma: f32 = texture_io.gamma_value(enc_s)
                 var mip_flags: i32 = 0
                 if enc_s != 0 {
-                    let e_lin: i32 = ffi.lml_str_eq(enc_s, mem.literal("linear"))
-                    let e_g1: i32 = ffi.lml_str_eq(enc_s, mem.literal("gamma 1"))
-                    let e_g10: i32 = ffi.lml_str_eq(enc_s, mem.literal("gamma 1.0"))
-                    let e_lin_i: i32 = (((e_lin | e_g1) | e_g10) != 0) as i32
-                    mip_flags = e_lin_i
-                } else {
-                    mip_flags = 0
+                    mip_flags = (ffi.lml_str_eq_ascii_icase(enc_s, mem.literal("linear")) != 0) as i32
                 }
                 var visit_im_chk_scale: bool = false
-                let cached_mm: usize = mip_cache_find(ctx, full, wrap, fmode, max_an, mip_flags)
+                let cached_mm: usize = mip_cache_find(ctx, full, wrap, fmode, max_an, mip_flags, mip_gamma)
                 if cached_mm != 0 {
                     ffi.lml_free(full)
                     mem.store_usize(input_space, 0)
@@ -5608,7 +5602,7 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                         ffi.lml_free(full)
                         visit_do_const = true
                     } else {
-                        let put_ok: i32 = mip_cache_put(ctx, full, wrap, fmode, max_an, mm, mip_flags)
+                        let put_ok: i32 = mip_cache_put(ctx, full, wrap, fmode, max_an, mm, mip_flags, mip_gamma)
                         ffi.lml_free(full)
                         if put_ok != 0 {
                             mem.store_usize(input_space, 0)
@@ -6128,6 +6122,17 @@ fn integrator_error(ctx: usize, message: usize) -> i32 {
 // original values before command-line sample overrides can hide bad budgets.
 fn validate_integrator(ctx: usize, sc: usize) -> i32 {
     let kind = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
+    if kind == 10 {
+        let name = mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME)
+        if scene.function_id(name) < 0 {
+            integrator_error(ctx, name)
+            args_log.err_value(mem.literal(": function for FunctionIntegrator unknown\n"))
+            return 0
+        }
+        if mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND) == 3 {
+            return integrator_error(ctx, mem.literal("\"sobol\" sampler should be replaced with \"paddedsobol\" for the \"function\" integrator.\n"))
+        }
+    }
     if kind == 9 {
         let radius = mem.load_f32(sc + layout.PBRT_SCENE_EXTRA_FLOAT)
         if !(radius > 0.0 as f32 && radius < mem.f32_from_bits(0x7f800000)) {

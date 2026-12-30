@@ -296,6 +296,24 @@ fn unknown_integrator() -> bool {
     return valid
 }
 
+fn function_validation() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = !read_scene(sc, mem.literal("Integrator \"function\" \"string function\" \"bad-name\"\nWorldBegin\n"))
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    valid = valid && !read_scene(sc, mem.literal("Integrator \"function\"\nSampler \"sobol\"\nWorldBegin\n"))
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    valid = valid && read_scene(sc, mem.literal("Integrator \"function\" \"string function\" \"bad-name\"\nIntegrator \"function\"\nWorldBegin\n"))
+    if valid {
+        let name = mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME)
+        valid = name != 0 && scene.function_id(name) == 0
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
 // Direct v4 function reports, 4 by 4 pixels and the default seed.
 fn report_step() -> bool {
     let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"unknown\"\nIntegrator \"function\" \"string filename\" \"build/test_tmp/function-mse.txt\" \"bool skipbad\" false \"string imagefilename\" \"build/test_tmp/function-preview.png\"\nWorldBegin\n")
@@ -911,6 +929,7 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/simplevol_cloud"), check_cloud() as i32)
     ffi.lml_test_record(mem.literal("integrators/report_digits"), report_digits() as i32)
     ffi.lml_test_record(mem.literal("integrators/unknown_integrator"), unknown_integrator() as i32)
+    ffi.lml_test_record(mem.literal("integrators/function_validation"), function_validation() as i32)
     ffi.lml_test_record(mem.literal("integrators/report_step"), report_step() as i32)
     ffi.lml_test_record(mem.literal("integrators/report_disk"), report_disk() as i32)
     ffi.lml_test_record(mem.literal("integrators/report_rotatedcheckerboard"), report_rotatedcheckerboard() as i32)

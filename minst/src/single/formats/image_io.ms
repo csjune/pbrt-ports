@@ -2,6 +2,9 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use formats.pyramid
+use formats.texture
+use formats.texture_io
 use numeric.lanes as vec
 use std.native as mem
 use tables.storage as data
@@ -35,14 +38,13 @@ pub fn write_entire_file(path: usize, data_value: usize, len_value: i64) -> i32 
 }
 
 pub fn image_get_channel(img: usize, x: i32, y: i32, c: i32, wrap: i32) -> f32 {
-    let r: f32 = ffi.lml_img_get_channel(img, x, y, c, wrap)
-    return r
+    return texture.channel(img, x, y, c, wrap, 0)
 }
 
 pub fn image_bilerp_rgb(img: usize, u: f32, v: f32, wrap: i32) -> rec.Vec3f {
-    let t: rec.F32F32F32Result = ffi.lml_img_bilerp_rgb_f32(img, u, v, wrap)
-    let r: rec.Vec3f = rgb_to_vec3(t)
-    return r
+    if img == 0 { return rec.zero_vec3f() }
+    let p: rec.F32x4 = texture.bilerp(img, 0, u, v, wrap, false)
+    return rec.Vec3f { x: p.x, y: p.y, z: p.z }
 }
 
 // Returns 0 for unspecified/custom chromaticities.
@@ -80,6 +82,15 @@ pub fn read_exr_transforms(buf: usize, size: i64, meta: usize) {
 // A zero mask indicates a non-EXR image. Encode PNG/QOI's implicit sRGB
 // in the optional format tag for imgtool without reopening the file.
 pub fn image_read_meta(path: usize, out_img: usize, raw: usize, force_linear: i32, meta: usize) -> i32 {
+    return image_read_core(path, out_img, raw, force_linear, meta, 0)
+}
+
+pub fn texture_read(path: usize, out_img: usize, force_linear: i32, options: usize) -> i32 {
+    let raw: usize = mem.stack(layout.LML_EXR_METADATA_SIZE, 8)
+    return image_read_core(path, out_img, raw, force_linear, 0, options)
+}
+
+fn image_read_core(path: usize, out_img: usize, raw: usize, force_linear: i32, meta: usize, options: usize) -> i32 {
     let flen: usize = mem.stack(8, 8)
     let p_null: bool = path == 0
     if p_null || (out_img == 0) {
@@ -118,7 +129,7 @@ pub fn image_read_meta(path: usize, out_img: usize, raw: usize, force_linear: i3
     let signature: i32 = mem.load_i32(buf)
     let png: bool = signature == 1196314761
     mem.store_i32(raw + layout.LML_EXR_METADATA_FULL_RESOLUTION, (png || (signature == 1718185841)) as i32)
-    let r_img: i32 = ffi.lml_img_decode_with_flags(buf, len_value, out_img, force_linear)
+    let r_img: i32 = texture_io.decode(buf, len_value, out_img, force_linear, options, path)
     ffi.lml_free(buf)
     return r_img
 }
@@ -267,109 +278,7 @@ pub fn normalmap_rgb(mm: usize, u: f32, v: f32) -> rec.Vec3f {
 
 pub fn mipmap_init(mm: usize, src: usize, wrap: i32, filter_mode: i32, max_aniso: f32) -> i32 {
     ensure_io_hooks()
-    let r: i32 = ffi.lml_mipmap_init_f32(mm, src, wrap, filter_mode, max_aniso)
-    if r == 0 {
-        return r
-    }
-    let dit: i32 = mem.load_i32(data.disable_img_tex())
-    if dit == 0 {
-        return r
-    }
-    let m0: usize = mm + layout.LML_MIP_MAP_N_LEVELS
-    let nl: i32 = mem.load_i32(m0)
-    let lvls: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
-    let nl_gt1: bool = nl > 1
-    if !(nl_gt1 && (lvls != 0)) {
-        return r
-    }
-    let top: i32 = nl - 1
-    var ci: i32 = 0
-    loop {
-        ffi.lml_img_free(lvls + ci as i64 as usize * layout.LML_IMAGE_SIZE)
-        let ci1: i32 = ci + 1
-        if !(ci1 < top) {
-            break
-        }
-        ci = ci1
-    }
-    mem.copy(lvls, lvls + top as i64 as usize * layout.LML_IMAGE_SIZE, 40 as usize)
-    mem.store_i32(m0, 1)
-    return r
-}
-
-pub fn mipmap_isotropic_lod(nl: i32, sx: f32, tx: f32, sy: f32, ty: f32) -> f32 {
-    let sx_abs: f32 = ffi.fabs_f32(sx)
-    let tx_abs: f32 = ffi.fabs_f32(tx)
-    let sy_abs: f32 = ffi.fabs_f32(sy)
-    let ty_abs: f32 = ffi.fabs_f32(ty)
-    let x: f32 = ffi.maxnum_f32(sx_abs, tx_abs)
-    let y: f32 = ffi.maxnum_f32(sy_abs, ty_abs)
-    let size: f32 = ffi.maxnum_f32(x, y)
-    let width: f32 = ffi.maxnum_f32(size * 2.0 as f32, 1e-8 as f32)
-    let ln: f32 = ffi.lml_logf(width)
-    return (nl - 1) as f32 + (ln * 1.442695 as f32)
-}
-
-// Compute isotropic trilinear LOD when 0 < lod < 1 so base-level transitions
-// blend levels 0 and 1 instead of snapping to level 0 (matches pbrt-v4).
-pub fn mipmap_trilin_base_lod(mm: usize, s: f32, t: f32, sx: f32, tx: f32, sy: f32, ty: f32) -> f32 {
-    let null: bool = mm == 0
-    if null || (s != s || t != t) {
-        return -1.0 as f32
-    }
-    let mode: i32 = mem.load_i32(mm + layout.LML_MIP_MAP_FILTER_MODE)
-    let is_tri: bool = mode == 2
-    let nl: i32 = mem.load_i32(mm)
-    let has2: bool = nl >= 2
-    let lvls: usize = mem.load_usize(mm + layout.LML_MIP_MAP_LEVELS)
-    let lvls_ok: bool = lvls != 0
-    if !((is_tri && has2) && lvls_ok) {
-        return -1.0 as f32
-    }
-    let lod: f32 = mipmap_isotropic_lod(nl, sx, tx, sy, ty)
-    let gt0: bool = lod > 0.0 as f32
-    let res: f32 = if gt0 && (lod < 1.0 as f32) { lod } else { -1.0 as f32 }
-    return res
-}
-
-pub fn mipmap_bilerp_scalar(img: usize, u: f32, v: f32, wrap: i32) -> f32 {
-    let n: i32 = mem.load_i32(img + layout.LML_IMAGE_CHANNELS)
-    match n {
-        1 => {
-            let v0: f32 = ffi.lml_img_bilerp_channel_f32(img, u, v, 0, wrap)
-            return v0
-        }
-        2 => {
-            let p2: rec.F32F32F32Result = ffi.lml_img_bilerp_rgb_f32(img, u, v, wrap)
-            return (p2.a + p2.b) * 0.5 as f32
-        }
-        4 => {
-            let v3: f32 = ffi.lml_img_bilerp_channel_f32(img, u, v, 3, wrap)
-            return v3
-        }
-        _ => {
-            let p3: rec.F32F32F32Result = ffi.lml_img_bilerp_rgb_f32(img, u, v, wrap)
-            return ((p3.a + p3.b) + p3.c) / 3.0 as f32
-        }
-    }
-}
-
-pub fn scalar_byte(pixels: usize, stride: i64, w: i32, h: i32, wrap: i32, table: usize, x: i32, y: i32) -> f32 {
-    let xp: usize = mem.stack(4, 4)
-    let yp: usize = mem.stack(4, 4)
-    let remap: i32 = ffi.lml_img_remap_coords(x, y, w, h, wrap, xp, yp)
-    if remap == 0 {
-        return 0.0 as f32
-    }
-    let ix: i32 = mem.load_i32(xp)
-    let iy: i32 = mem.load_i32(yp)
-    let pixel: i64 = (iy as u32 as i64 * w as u32 as i64) + ix as u32 as i64
-    let b: u8 = mem.load_u8(pixels + (pixel * stride) as usize)
-    if table == 0 {
-        return b as f32 / 255.0 as f32
-    }
-    let v: f32 = mem.load_f32(table + b as i32 as usize * 4)
-    return v
+    return pyramid.build(mm, src, wrap, filter_mode, max_aniso, 0.0 as f32, false)
 }
 
 pub fn exr_decode(buf: usize, len_value: i64, out_img: usize) -> i32 {

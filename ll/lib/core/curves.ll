@@ -63,7 +63,10 @@ declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_geometry_scale(float) memory(none)
+declare %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
@@ -737,7 +740,7 @@ define internal float @curve_lerp(float %u, float %a, float %b) nounwind memory(
   ret float %v
 }
 
-define internal i32 @curve_subdiv_hot(<4 x float> %rx, <4 x float> %ry, <4 x float> %rz, ptr readonly captures(none) %curve, %struct.Vec3f %dir, float %ray_len, float %tmax_in, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind noinline cold memory(argmem: readwrite) {
+define internal i32 @curve_subdiv_hot(<4 x float> %rx, <4 x float> %ry, <4 x float> %rz, ptr readonly captures(none) %curve, %struct.Vec3f %dir, float %ray_len, float %tmax_in, float %ray_scale, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind noinline cold memory(argmem: readwrite) {
 entry:
   %leaf_d = alloca %struct.Vec3f, align 4
   %st_x = alloca [12 x <4 x float>], align 16
@@ -847,7 +850,7 @@ subdivide:
   %smid = fmul float %smid0, 0.5
   %wmid = call float @curve_lerp(float %smid, float %w0, float %w1)
   %dm1 = sub nuw nsw i32 %dep, 1
-  %zm_sub = fmul float %ray_len, %tmax_cur
+  %zm_sub = fmul float %ray_len, %tmax_in
 
   %wm0 = call float @fmax_s(float %w_a, float %wmid)
   %hw0 = fmul float %wm0, 0.5
@@ -894,14 +897,34 @@ sub_go1:
   br label %node_eval
 
 leaf:
-  %c0x = extractelement <4 x float> %cx, i32 0
-  %c1x = extractelement <4 x float> %cx, i32 1
-  %c2x = extractelement <4 x float> %cx, i32 2
-  %c3x = extractelement <4 x float> %cx, i32 3
-  %c0y = extractelement <4 x float> %cy, i32 0
-  %c1y = extractelement <4 x float> %cy, i32 1
-  %c2y = extractelement <4 x float> %cy, i32 2
-  %c3y = extractelement <4 x float> %cy, i32 3
+  ; Keep axial distances in object units. Scale just the transverse
+  ; coordinates and width when products would overflow or underflow.
+  %abs_x = call <4 x float> @llvm.fabs.v4f32(<4 x float> %cx)
+  %abs_y = call <4 x float> @llvm.fabs.v4f32(<4 x float> %cy)
+  %abs_xy = call <4 x float> @vmax4(<4 x float> %abs_x, <4 x float> %abs_y)
+  %span = call float @hmax4(<4 x float> %abs_xy)
+  %extent = call float @fmax_s(float %span, float %width)
+  %plane_scale = call float @pbrt_geometry_scale(float %extent)
+  %rescale = fcmp one float %plane_scale, 1.0
+  br i1 %rescale, label %scale_xy, label %endpoints
+
+scale_xy:
+  %scales = call <4 x float> @splat4(float %plane_scale)
+  %xs = fdiv <4 x float> %cx, %scales
+  %ys = fdiv <4 x float> %cy, %scales
+  br label %endpoints
+
+endpoints:
+  %px_leaf = phi <4 x float> [ %cx, %leaf ], [ %xs, %scale_xy ]
+  %py_leaf = phi <4 x float> [ %cy, %leaf ], [ %ys, %scale_xy ]
+  %c0x = extractelement <4 x float> %px_leaf, i32 0
+  %c1x = extractelement <4 x float> %px_leaf, i32 1
+  %c2x = extractelement <4 x float> %px_leaf, i32 2
+  %c3x = extractelement <4 x float> %px_leaf, i32 3
+  %c0y = extractelement <4 x float> %py_leaf, i32 0
+  %c1y = extractelement <4 x float> %py_leaf, i32 1
+  %c2y = extractelement <4 x float> %py_leaf, i32 2
+  %c3y = extractelement <4 x float> %py_leaf, i32 3
 
   %dy0 = fsub float %c1y, %c0y
   %nc0y = fneg float %c0y
@@ -972,7 +995,7 @@ rib_slerp:
 
 rib_scale:
   %nhit_r = phi %struct.Vec3f [ %n0, %rib_w ], [ %rns, %rib_slerp ]
-  %cf_r = call float @pbrt_vec3_abs_dot(%struct.Vec3f %nhit_r, %struct.Vec3f %dir)
+  %cf_r = call float @pbrt_abs_dot_normal(%struct.Vec3f %dir, %struct.Vec3f %nhit_r)
   %project = fdiv float %cf_r, %ray_len
   %hw_rib = fmul float %hw_raw, %project
   br label %chk_dist
@@ -980,7 +1003,8 @@ rib_scale:
 chk_dist:
   %hit_w = phi float [ %hw_raw, %eval_hit ], [ %hw_rib, %rib_scale ]
   %nhit = phi %struct.Vec3f [ zeroinitializer, %eval_hit ], [ %nhit_r, %rib_scale ]
-  %hw_bad = fcmp ule float %hit_w, 0.0
+  %plane_width = fdiv float %hit_w, %plane_scale
+  %hw_bad = fcmp ule float %plane_width, 0.0
   br i1 %hw_bad, label %pop_chk, label %eval_xy
 
 eval_xy:
@@ -998,14 +1022,14 @@ eval_xy:
   %pcx2 = fmul float %pcx, %pcx
   %dist2.mul = fmul float %pcy, %pcy
   %dist2 = fadd float %pcx2, %dist2.mul
-  %hit_w2 = fmul float %hit_w, %hit_w
+  %hit_w2 = fmul float %plane_width, %plane_width
   %r2_lim = fmul float %hit_w2, 0.25
   %too_wide = fcmp ugt float %dist2, %r2_lim
   br i1 %too_wide, label %pop_chk, label %chk_z
 
 chk_z:
   %pcz = extractvalue %struct.Vec3f %pc, 2
-  %z_lim = fmul float %ray_len, %tmax_cur
+  %z_lim = fmul float %ray_len, %tmax_in
   %z_lt0 = fcmp ult float %pcz, 0.0
   %z_gt = fcmp ugt float %pcz, %z_lim
   %z_bad = or i1 %z_lt0, %z_gt
@@ -1016,7 +1040,9 @@ got_hit:
 
 record_best:
   %t_hit = fdiv float %pcz, %ray_len
-  %worse = fcmp ugt float %t_hit, %tmax_cur
+  %farther = fcmp ugt float %t_hit, %tmax_cur
+  %have_hit = icmp ne i32 %hit_any, 0
+  %worse = and i1 %farther, %have_hit
   br i1 %worse, label %pop_chk, label %update_best
 
 update_best:
@@ -1028,7 +1054,7 @@ update_best:
   %ef0 = fmul float %dpx, %npcy
   %ef.mul = fmul float %pcx, %dpy
   %ef = fadd float %ef0, %ef.mul
-  %dw_r = fdiv float %dist, %hit_w
+  %dw_r = fdiv float %dist, %plane_width
   %v_pos = fadd float 0.5, %dw_r
   %v_neg = fsub float 0.5, %dw_r
   %ef_pos = fcmp ogt float %ef, 0.0
@@ -1036,12 +1062,12 @@ update_best:
   br label %pop_chk
 
 pop_chk:
-  %tmax_pop = phi float [ %tmax_cur, %sub_only1 ], [ %tmax_cur, %leaf ], [ %tmax_cur, %chk_e1 ], [ %tmax_cur, %proj_w ], [ %tmax_cur, %chk_dist ], [ %tmax_cur, %eval_xy ], [ %tmax_cur, %chk_z ], [ %tmax_cur, %record_best ], [ %t_hit, %update_best ]
-  %hit_pop = phi i32 [ %hit_any, %sub_only1 ], [ %hit_any, %leaf ], [ %hit_any, %chk_e1 ], [ %hit_any, %proj_w ], [ %hit_any, %chk_dist ], [ %hit_any, %eval_xy ], [ %hit_any, %chk_z ], [ %hit_any, %record_best ], [ 1, %update_best ]
-  %bs_pop = phi float [ %best_s, %sub_only1 ], [ %best_s, %leaf ], [ %best_s, %chk_e1 ], [ %best_s, %proj_w ], [ %best_s, %chk_dist ], [ %best_s, %eval_xy ], [ %best_s, %chk_z ], [ %best_s, %record_best ], [ %s_hit, %update_best ]
-  %bv_pop = phi float [ %best_v, %sub_only1 ], [ %best_v, %leaf ], [ %best_v, %chk_e1 ], [ %best_v, %proj_w ], [ %best_v, %chk_dist ], [ %best_v, %eval_xy ], [ %best_v, %chk_z ], [ %best_v, %record_best ], [ %v_hit, %update_best ]
-  %bhw_pop = phi float [ %best_hw, %sub_only1 ], [ %best_hw, %leaf ], [ %best_hw, %chk_e1 ], [ %best_hw, %proj_w ], [ %best_hw, %chk_dist ], [ %best_hw, %eval_xy ], [ %best_hw, %chk_z ], [ %best_hw, %record_best ], [ %hit_w, %update_best ]
-  %bnh_pop = phi %struct.Vec3f [ %best_nhit, %sub_only1 ], [ %best_nhit, %leaf ], [ %best_nhit, %chk_e1 ], [ %best_nhit, %proj_w ], [ %best_nhit, %chk_dist ], [ %best_nhit, %eval_xy ], [ %best_nhit, %chk_z ], [ %best_nhit, %record_best ], [ %nhit, %update_best ]
+  %tmax_pop = phi float [ %tmax_cur, %sub_only1 ], [ %tmax_cur, %endpoints ], [ %tmax_cur, %chk_e1 ], [ %tmax_cur, %proj_w ], [ %tmax_cur, %chk_dist ], [ %tmax_cur, %eval_xy ], [ %tmax_cur, %chk_z ], [ %tmax_cur, %record_best ], [ %t_hit, %update_best ]
+  %hit_pop = phi i32 [ %hit_any, %sub_only1 ], [ %hit_any, %endpoints ], [ %hit_any, %chk_e1 ], [ %hit_any, %proj_w ], [ %hit_any, %chk_dist ], [ %hit_any, %eval_xy ], [ %hit_any, %chk_z ], [ %hit_any, %record_best ], [ 1, %update_best ]
+  %bs_pop = phi float [ %best_s, %sub_only1 ], [ %best_s, %endpoints ], [ %best_s, %chk_e1 ], [ %best_s, %proj_w ], [ %best_s, %chk_dist ], [ %best_s, %eval_xy ], [ %best_s, %chk_z ], [ %best_s, %record_best ], [ %s_hit, %update_best ]
+  %bv_pop = phi float [ %best_v, %sub_only1 ], [ %best_v, %endpoints ], [ %best_v, %chk_e1 ], [ %best_v, %proj_w ], [ %best_v, %chk_dist ], [ %best_v, %eval_xy ], [ %best_v, %chk_z ], [ %best_v, %record_best ], [ %v_hit, %update_best ]
+  %bhw_pop = phi float [ %best_hw, %sub_only1 ], [ %best_hw, %endpoints ], [ %best_hw, %chk_e1 ], [ %best_hw, %proj_w ], [ %best_hw, %chk_dist ], [ %best_hw, %eval_xy ], [ %best_hw, %chk_z ], [ %best_hw, %record_best ], [ %hit_w, %update_best ]
+  %bnh_pop = phi %struct.Vec3f [ %best_nhit, %sub_only1 ], [ %best_nhit, %endpoints ], [ %best_nhit, %chk_e1 ], [ %best_nhit, %proj_w ], [ %best_nhit, %chk_dist ], [ %best_nhit, %eval_xy ], [ %best_nhit, %chk_z ], [ %best_nhit, %record_best ], [ %nhit, %update_best ]
 
   %st_empty = icmp sle i32 %sp, 0
   br i1 %st_empty, label %loop_done, label %pop_next
@@ -1072,7 +1098,8 @@ loop_done:
   br i1 %got_any, label %store_hit, label %ret0
 
 store_hit:
-  store float %tmax_pop, ptr %out_t, align 4
+  %reported_t = fdiv float %tmax_pop, %ray_scale
+  store float %reported_t, ptr %out_t, align 4
   store float %bs_pop, ptr %out_s, align 4
   store float %bv_pop, ptr %out_v, align 4
   store float %bhw_pop, ptr %out_hw, align 4
@@ -1086,9 +1113,39 @@ ret0:
   ret i32 0
 }
 
+define internal float @curve_extent(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %extent = call float @llvm.maxnum.f32(float %xy, float %az)
+  ret float %extent
+}
+
+define internal %struct.Vec3f @curve_divide(%struct.Vec3f %v, float %scale) nounwind memory(none) alwaysinline {
+entry:
+  %ordinary = fcmp oeq float %scale, 1.0
+  br i1 %ordinary, label %same, label %divide
+same:
+  ret %struct.Vec3f %v
+divide:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %sx = fdiv float %x, %scale
+  %sy = fdiv float %y, %scale
+  %sz = fdiv float %z, %scale
+  %result = call %struct.Vec3f @pbrt_vec3_make(float %sx, float %sy, float %sz)
+  ret %struct.Vec3f %result
+}
+
 ; Project the actual sub-curve (not the parent chord) with v4 LookAt.
 ; Direct callers without a transform still need the identity ray offset.
-define internal void @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame) nounwind memory(argmem: readwrite) {
+define internal float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame) nounwind memory(argmem: readwrite) {
 entry:
   %unused = alloca float, align 4
   %fbx = alloca %struct.Vec3f, align 4
@@ -1100,7 +1157,25 @@ entry:
   %matrix = select i1 %identity, ptr @curve_identity, ptr %inv
   call void @pbrt_mat4_apply_ray_tmax(ptr %matrix, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.0, ptr %origin, ptr %direction, ptr %unused)
   %o = load %struct.Vec3f, ptr %origin, align 4
-  %d = load %struct.Vec3f, ptr %direction, align 4
+  %raw_d = load %struct.Vec3f, ptr %direction, align 4
+  ; Preserve the same ray segment when its squared length is unrepresentable.
+  %l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %raw_d)
+  %tiny = fcmp olt float %l2, f0x00800000
+  %huge = fcmp uge float %l2, f0x7F800000
+  %extreme = or i1 %tiny, %huge
+  br i1 %extreme, label %measure, label %segment
+measure:
+  %extent = call float @curve_extent(%struct.Vec3f %raw_d)
+  %finite = fcmp olt float %extent, f0x7F800000
+  %nonzero = fcmp ogt float %extent, 0.0
+  %valid = and i1 %finite, %nonzero
+  br i1 %valid, label %segment, label %invalid
+invalid:
+  ret float 0.0
+segment:
+  %scale = phi float [ 1.0, %entry ], [ %extent, %measure ]
+  %d = call %struct.Vec3f @curve_divide(%struct.Vec3f %raw_d, float %scale)
+  store %struct.Vec3f %d, ptr %direction, align 4
   %ap = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 6
   %bp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 7
   %a = load float, ptr %ap, align 4
@@ -1110,19 +1185,38 @@ entry:
   %p0 = load %struct.Vec3f, ptr %seg, align 4
   %p3 = load %struct.Vec3f, ptr %last, align 4
   %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p3, %struct.Vec3f %p0)
-  %dx = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %d, %struct.Vec3f %delta)
+  %dx = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %d, %struct.Vec3f %delta)
   %len2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dx)
   %degenerate = fcmp oeq float %len2, 0.0
   br i1 %degenerate, label %fallback, label %build
 fallback:
-  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %d, ptr %fbx, ptr %fby)
+  %unit_d = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %d)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %unit_d, ptr %fbx, ptr %fby)
   %alt = load %struct.Vec3f, ptr %fbx, align 4
   br label %build
 build:
-  %up = phi %struct.Vec3f [ %dx, %entry ], [ %alt, %fallback ]
+  %up = phi %struct.Vec3f [ %dx, %segment ], [ %alt, %fallback ]
   %look = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %d)
-  call void @pbrt_xform_look_at(%struct.Vec3f %o, %struct.Vec3f %look, %struct.Vec3f %up, ptr %frame)
-  ret void
+  ; A unit step can disappear when added to a distant origin.
+  %step = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %look, %struct.Vec3f %o)
+  %stride = call float @curve_extent(%struct.Vec3f %step)
+  %vanished = fcmp oeq float %stride, 0.0
+  %centered = or i1 %extreme, %vanished
+  br i1 %centered, label %center, label %project
+center:
+  %i = phi i64 [ 0, %build ], [ %inc, %center ]
+  %addr = getelementptr %struct.Vec3f, ptr %seg, i64 %i
+  %point = load %struct.Vec3f, ptr %addr, align 4
+  %rel = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %point, %struct.Vec3f %o)
+  store %struct.Vec3f %rel, ptr %addr, align 4
+  %inc = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %inc, 4
+  br i1 %done, label %project, label %center
+project:
+  %from = phi %struct.Vec3f [ %o, %build ], [ zeroinitializer, %center ]
+  %to = phi %struct.Vec3f [ %look, %build ], [ %d, %center ]
+  call void @pbrt_xform_look_at(%struct.Vec3f %from, %struct.Vec3f %to, %struct.Vec3f %up, ptr %frame)
+  ret float %scale
 }
 
 define dso_local i32 @pbrt_curve_intersect_hot(ptr readonly captures(none) %id, ptr readonly captures(none) %base, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind memory(argmem: readwrite) {
@@ -1141,7 +1235,7 @@ entry:
   %direction = alloca %struct.Vec3f, align 4
   %seg = alloca [4 x %struct.Vec3f], align 4
   %frame = alloca [32 x float], align 32
-  call void @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
+  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
   %d = load %struct.Vec3f, ptr %direction, align 4
   %len = call float @pbrt_vec3_len(%struct.Vec3f %d)
   %pw0 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 4
@@ -1151,7 +1245,9 @@ entry:
   %width = call float @fmax_s(float %w0, float %w1)
   %wide = fcmp ogt float %width, 0.0
   %valid = fcmp ogt float %len, 0.0
-  %ok = and i1 %wide, %valid
+  %positive = fcmp ogt float %ray_scale, 0.0
+  %has_width = and i1 %wide, %valid
+  %ok = and i1 %positive, %has_width
   br i1 %ok, label %project, label %miss
 project:
   %a0 = getelementptr %struct.Vec3f, ptr %seg, i64 0
@@ -1191,11 +1287,12 @@ project:
   %z3 = extractvalue %struct.Vec3f %p3, 2
   %rz3 = insertelement <4 x float> %rz2, float %z3, i32 3
   %hw = fmul float %width, 0.5
-  %z = fmul float %len, %tmax
+  %scaled_max = fmul float %tmax, %ray_scale
+  %z = fmul float %len, %scaled_max
   %overlap = call i1 @cp4_overlaps_ray_v4(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, float %hw, float %z)
   br i1 %overlap, label %trace, label %miss
 trace:
-  %hit = call i32 @curve_subdiv_hot(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, ptr %curve, %struct.Vec3f %d, float %len, float %tmax, ptr %out_t, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
+  %hit = call i32 @curve_subdiv_hot(<4 x float> %rx3, <4 x float> %ry3, <4 x float> %rz3, ptr %curve, %struct.Vec3f %d, float %len, float %scaled_max, float %ray_scale, ptr %out_t, ptr %out_s, ptr %out_v, ptr %out_hw, ptr %out_nhit)
   ret i32 %hit
 miss:
   ret i32 0
@@ -1258,7 +1355,7 @@ entry:
   %seg = alloca [4 x %struct.Vec3f], align 4
   %frame = alloca [32 x float], align 32
   %parent_du = alloca %struct.Vec3f, align 4
-  call void @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
+  %ray_scale = call float @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
   %o = load %struct.Vec3f, ptr %origin, align 4
   %d = load %struct.Vec3f, ptr %direction, align 4
   %xp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 18
@@ -1272,23 +1369,26 @@ entry:
   %q3 = load %struct.Vec3f, ptr %p3, align 4
   %unused = call %struct.Vec3f @eval_cubic_deriv_vals(%struct.Vec3f %q0, %struct.Vec3f %q1, %struct.Vec3f %q2, %struct.Vec3f %q3, float %u_hit, ptr %parent_du)
   %du = load %struct.Vec3f, ptr %parent_du, align 4
+  %extent = call float @curve_extent(%struct.Vec3f %du)
+  %scale = call float @pbrt_geometry_scale(float %extent)
+  %tangent = call %struct.Vec3f @curve_divide(%struct.Vec3f %du, float %scale)
   %tp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 12
   %type = load i32, ptr %tp, align 4
   %kind = and i32 %type, 3
   %ribbon = icmp eq i32 %kind, 2
   br i1 %ribbon, label %rib, label %flat
 rib:
-  %nr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %nhit, %struct.Vec3f %du)
-  %nr1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nr)
+  %nr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %nhit, %struct.Vec3f %tangent)
+  %nr1 = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %nr)
   %vr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %nr1, float %hw_hit)
   br label %normal
 flat:
-  %dx = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %frame, %struct.Vec3f %du)
+  %dx = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %frame, %struct.Vec3f %tangent)
   %x = extractvalue %struct.Vec3f %dx, 0
   %y = extractvalue %struct.Vec3f %dx, 1
   %ny = fneg float %y
   %perp = call %struct.Vec3f @pbrt_vec3_make(float %ny, float %x, float 0.0)
-  %perp1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %perp)
+  %perp1 = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %perp)
   %v0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %perp1, float %hw_hit)
   %cyl = icmp eq i32 %kind, 1
   br i1 %cyl, label %rotate, label %back
@@ -1303,8 +1403,8 @@ back:
   br label %normal
 normal:
   %dv = phi %struct.Vec3f [ %vr, %rib ], [ %vf, %back ]
-  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %du, %struct.Vec3f %dv)
-  %n_raw = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cross)
+  %cross = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %du, %struct.Vec3f %dv)
+  %n_raw = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %cross)
   %f13 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 13
   %f14 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 14
   %f15 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 15
@@ -1322,23 +1422,24 @@ normal:
 
   ; Point3fi rounds both the object-space hit and the transformed
   ; interval. Identity transforms still propagate the input uncertainty.
-  %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %t_hit)
+  %scaled_t = fmul float %t_hit, %ray_scale
+  %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %scaled_t)
   %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %dt)
   %radius = call %struct.Vec3f @pbrt_vec3_make(float %hw_hit, float %hw_hit, float %hw_hit)
   %obj = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %point, %struct.Vec3f %radius)
   %p = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj, 0
   %err = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj, 1
   %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %d)
-  %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %neg)
+  %unit = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %neg)
   %direct = icmp eq ptr %xf, null
   %matrix = select i1 %direct, ptr @curve_identity, ptr %xf
   %render = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %matrix, %struct.Vec3f %p, %struct.Vec3f %err)
   %p_hit = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %p_err = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
   %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %matrix, %struct.Vec3f %n)
-  %n_fin = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0)
+  %n_fin = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %nw0)
   %ww0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %unit)
-  %wo = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ww0)
+  %wo = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %ww0)
   %dpdu = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %du)
   %dpdv = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %dv)
   %uv0 = insertvalue %struct.Vec2f poison, float %u_hit, 0
@@ -1397,10 +1498,7 @@ entry:
   %hw_a = alloca float, align 4
   %nh_a = alloca %struct.Vec3f, align 4
 
-  %rd_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
-  %rd_bad = fcmp ule float %rd_l2, 0.0
-  %tm_bad = fcmp ule float %tmax, 0.0
-  %bad = or i1 %rd_bad, %tm_bad
+  %bad = fcmp ule float %tmax, 0.0
   br i1 %bad, label %ret0, label %go
 
 go:
@@ -1431,10 +1529,7 @@ ret0:
 
 define dso_local i32 @pbrt_curve_intersect_p(ptr readonly captures(none) %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind memory(argmem: read) {
 entry:
-  %rd_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
-  %rd_bad = fcmp ule float %rd_l2, 0.0
-  %tm_bad = fcmp ule float %tmax, 0.0
-  %bad = or i1 %rd_bad, %tm_bad
+  %bad = fcmp ule float %tmax, 0.0
   br i1 %bad, label %ret0, label %go
 
 go:

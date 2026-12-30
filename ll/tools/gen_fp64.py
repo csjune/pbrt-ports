@@ -1460,6 +1460,8 @@ entry_unused:""",
 
 def patch_test_phase5_ll(text: str) -> str:
     s = patch_test_generic(text)
+    s = must_replace(s, "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 80)",
+                     "%large = call double @pbrt_cpu_ldexp(double 1.0, i32 560)", "extreme curve scale")
     s = """declare double @llvm.fabs.f64(double) nounwind memory(none)
 define internal i1 @__p5_near(double %a, double %b, double %tol) nounwind memory(none) {
   %d = fsub double %a, %b
@@ -1499,11 +1501,9 @@ done:
     s = must_replace(s, "%tail.pdf, f0x3F32C3A720000000", "%tail.pdf, f0x3F32D5D5C5510632", "test_phase5.ll v4 hair pdf")
     s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A00000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44A", "test_phase5.ll v4 curve t")
     s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
-    # lml's FP64 inverse compensates both products of each minor. For this
-    # ray the correctly rounded frame translation is 0x1.464851bfa42e6p-3
-    # (v4's one-sided FMA gives ...e8). With this frame, v4 gives the exact
-    # interval radius below, including both Point3fi round trips.
-    s = must_replace(s, "fcmp oeq double %split.err, f0x3FC6917400000000", "fcmp oeq double %split.err, f0x3FC691731E97D4D9", "test_phase5.ll curve point interval")
+    # CPU v4 Point3fi intervals after the compensated cofactor inverse.
+    s = must_replace(s, "fcmp oeq double %split.err, f0x3FC6917400000000", "fcmp oeq double %split.err, f0x3FC691731E97D4DC", "test_phase5.ll curve point x interval")
+    s = must_replace(s, "fcmp oeq double %split.ey, f0x3FC69173A0000000", "fcmp oeq double %split.ey, f0x3FC691731E97D4D8", "test_phase5.ll curve point y interval")
     s = must_replace(s, "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAE0000000", "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAC4BF507A", "test_phase5.ll v4 cylinder normal")
     s = must_replace(s, "  %err_ok = fcmp oeq double %err, f0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
     s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, f0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
@@ -3194,7 +3194,9 @@ def patch_curves_ll(text: str) -> str:
         "%bits = bitcast double %arg to i64\n  %exp_b = lshr i64 %bits, 52\n  %e_raw = sub i64 %exp_b, 1023\n  %sig_b = and i64 %bits, 4503599627370495\n  %rnd_up = icmp sge i64 %sig_b, 1865452045155277\n  %l2i = select i1 %rnd_up, i64 1, i64 0\n  %l2v = add i64 %e_raw, %l2i\n  %r0_d64 = ashr i64 %l2v, 1\n  %r0_d = trunc i64 %r0_d64 to i32",
         "curves.ll Log2Int",
     )
-    s = s.replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
+    # v4 intentionally computes the depth tolerance with the float literal .05f.
+    s = must_replace(s, "%eps = fmul double %width, f0x3FA999999999999A",
+                     "%eps = fmul double %width, f0x3FA99999A0000000", "curve subdivision tolerance")
     return s
 
 

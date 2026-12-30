@@ -128,6 +128,69 @@ fn test_p5_shapes() {
     p5_end()
 }
 
+// Change the ray scale independently of the transverse plane. A distant
+// origin also tests a unit step which rounds to zero on addition.
+fn curve_check_scale(d: f64, s: f64, distant: bool) {
+    let cv = mem.stack(layout.PBRT_CURVE_SIZE, 8)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    mem.fill(cv, 0, layout.PBRT_CURVE_SIZE)
+    let y: f64 = if distant { 0.0 } else { 2.0 * d }
+    let oy: f64 = if distant { d } else { 0.0 }
+    let dy: f64 = if distant { -1.0 } else { d }
+    let width = s * 0.25
+    let expected: f64 = if distant { d } else { 2.0 }
+    let early = expected * 0.5
+    let late = expected * 1.5
+    let ro = rec.Vec3f { x: 0.0, y: oy, z: 0.0 }
+    let rd = rec.Vec3f { x: 0.0, y: dy, z: 0.0 }
+    let miss = rec.Vec3f { x: 0.0, y: oy, z: width }
+    let normal = rec.Vec3f { x: 0.0, y: -1.0, z: 0.0 }
+    codec.write_vec3f(cv + layout.PBRT_CURVE_CP0, rec.Vec3f { x: -3.0 * s, y, z: 0.0 })
+    codec.write_vec3f(cv + layout.PBRT_CURVE_CP1, rec.Vec3f { x: -s, y, z: 0.0 })
+    codec.write_vec3f(cv + layout.PBRT_CURVE_CP2, rec.Vec3f { x: s, y, z: 0.0 })
+    codec.write_vec3f(cv + layout.PBRT_CURVE_CP3, rec.Vec3f { x: 3.0 * s, y, z: 0.0 })
+    mem.store_f64(cv + layout.PBRT_CURVE_W0, width)
+    mem.store_f64(cv + layout.PBRT_CURVE_W1, width)
+    mem.store_f64(cv + layout.PBRT_CURVE_U_MAX, 1.0)
+    codec.write_vec3f(cv + layout.PBRT_CURVE_N0, normal)
+    codec.write_vec3f(cv + layout.PBRT_CURVE_N1, normal)
+    var kind: i32 = 0
+    while kind < 3 {
+        mem.store_i32(cv + layout.PBRT_CURVE_CURVE_TYPE, kind)
+        p5_chk(curves.curve_intersect_p(cv, ro, rd, early) == 0)
+        p5_chk(curves.curve_intersect_p(cv, miss, rd, late) == 0)
+        p5_chk(curves.curve_intersect_p(cv, ro, rd, late) == 1)
+        let hit = curves.curve_intersect(cv, 0, ro, rd, late, si) == 1
+        p5_chk(hit)
+        if hit {
+            let t = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
+            let uv = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+            let wo = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+            let n = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+            let dv = codec.read_vec3f(si + layout.SURFACE_INTERACTION_DPDV)
+            p5_chk(ffi.fabs_f64(t / expected - 1.0) < 1e-5)
+            p5_chk(uv.x == 0.5 && uv.y == 0.5)
+            p5_chk(wo.y == (if distant { 1.0 as f64 } else { -1.0 as f64 }))
+            p5_chk(ffi.fabs_f64(linalg_shims.vec3_len_sq(n) - 1.0) < 1e-5)
+            p5_chk(ffi.fabs_f64(ffi.fabs_f64(dv.z) / width - 1.0) < 1e-5)
+        }
+        kind = kind + 1
+    }
+}
+
+fn test_p5_curve_extreme() {
+    p5_begin(mem.literal("phase5/curve_extreme_scales"))
+    let large = ffi.lml_ldexp(1.0, 560)
+    let small = 1.0 / large
+    curve_check_scale(1.0, 1.0, false)
+    curve_check_scale(large, 1.0, false)
+    curve_check_scale(small, 1.0, false)
+    curve_check_scale(large, large, false)
+    curve_check_scale(small, small, false)
+    curve_check_scale(large, 1.0, true)
+    p5_end()
+}
+
 fn test_p5_curve() {
     let cv: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
@@ -243,7 +306,8 @@ fn test_p5_curve() {
     p5_chk(split_t == 1.3388921339349218)
     p5_chk(split_du == 2.094685069048386)
     let split_err: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_ERROR)
-    p5_chk(split_err == 0.17631377214244173)
+    p5_chk(split_err == 0.17631377214244182)
+    p5_chk(mem.load_f64(si + layout.SURFACE_INTERACTION_ERROR + 8) == 0.1763137721424417)
     let rot_hit: i32 = curves.curve_intersect(cv, 0, rec.Vec3f { x: -0.3700000047683716, y: 0.14390625059604645, z: -1.5 }, rec.Vec3f { x: 0.17000000178813934, y: -0.07999999821186066, z: 1.2000000476837158 }, 10.0, si)
     p5_chk(rot_hit == 1)
     let rot_n: rec.Vec3f = codec.read_vec3f(nsp)
@@ -839,6 +903,7 @@ fn test_p5_nanovdb_equal_area_light() {
 
 pub fn test_phase5_all() {
     test_p5_shapes()
+    test_p5_curve_extreme()
     test_p5_curve()
     test_p5_hair()
     test_p5_media()

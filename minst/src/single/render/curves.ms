@@ -5,6 +5,7 @@ use abi.records as rec
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
+use render.intersection
 use render.materials
 use render.shapes
 use std.native as mem
@@ -498,7 +499,7 @@ fn curve_lerp(u: f32, a: f32, b: f32) -> f32 {
     return x + (u * b)
 }
 
-fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, dir: rec.Vec3f, ray_len: f32, tmax_in: f32, out_t: usize, out_s: usize, out_v: usize, out_hw: usize, out_nhit: usize) -> i32 {
+fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, dir: rec.Vec3f, ray_len: f32, tmax_in: f32, ray_scale: f32, out_t: usize, out_s: usize, out_v: usize, out_hw: usize, out_nhit: usize) -> i32 {
     let leaf_d: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let st_x: usize = mem.stack(192, 16)
     let st_y: usize = mem.stack(192, 16)
@@ -578,7 +579,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
             let smid: f32 = (s0 + s1) * 0.5 as f32
             let wmid: f32 = curve_lerp(smid, w0, w1)
             let dm1: i32 = dep - 1
-            let zm_sub: f32 = ray_len * tmax_cur
+            let zm_sub: f32 = ray_len * tmax_in
             let wm0: f32 = fmax_s(w_a, wmid)
             let hw0: f32 = wm0 * 0.5 as f32
             let wm1: f32 = fmax_s(wmid, w_b)
@@ -629,14 +630,25 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
             bhw_pop = best_hw
             bnh_pop = best_nhit
         } else {
-            let c0x: f32 = cx.x
-            let c1x: f32 = cx.y
-            let c2x: f32 = cx.z
-            let c3x: f32 = cx.w
-            let c0y: f32 = cy.x
-            let c1y: f32 = cy.y
-            let c2y: f32 = cy.z
-            let c3y: f32 = cy.w
+            // Leave axial distances in object units while scaling the width
+            // and transverse coordinates together before forming products.
+            let span = hmax4(vmax4(ffi.fabs_v4f32(cx), ffi.fabs_v4f32(cy)))
+            let plane_scale = intersection.geometry_scale(fmax_s(width, span))
+            var px_leaf = cx
+            var py_leaf = cy
+            if plane_scale != 1.0 {
+                let scales = splat4(plane_scale)
+                px_leaf = vec.fdiv_f32x4(cx, scales)
+                py_leaf = vec.fdiv_f32x4(cy, scales)
+            }
+            let c0x = px_leaf.x
+            let c1x = px_leaf.y
+            let c2x = px_leaf.z
+            let c3x = px_leaf.w
+            let c0y = py_leaf.x
+            let c1y = py_leaf.y
+            let c2y = py_leaf.z
+            let c3y = py_leaf.w
             let dy0: f32 = c1y - c0y
             let nc0y: f32 = -c0y
             let dx0_e: f32 = c0x - c1x
@@ -702,7 +714,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                                 let rns: rec.Vec3f = linalg_shims.vec3_add(rn0, rn1)
                                 nhit_r = rns
                             }
-                            let cf_r: f32 = linalg_shims.vec3_abs_dot(nhit_r, dir)
+                            let cf_r: f32 = linalg_shims.abs_dot_normal(dir, nhit_r)
                             let hw_rib: f32 = hw_raw * (cf_r / ray_len)
                             hit_w = hw_rib
                             nhit = nhit_r
@@ -710,7 +722,8 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                             hit_w = hw_raw
                             nhit = rec.zero_vec3f()
                         }
-                        if !(hit_w > 0.0 as f32) {
+                        let plane_width = hit_w / plane_scale
+                        if !(plane_width > 0.0) {
                             tmax_pop = tmax_cur
                             hit_pop = hit_any
                             bs_pop = best_s
@@ -727,7 +740,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                             let pcy: f32 = pc.y
                             let pcx2: f32 = pcx * pcx
                             let dist2: f32 = pcx2 + (pcy * pcy)
-                            if !(dist2 <= ((hit_w * hit_w) * 0.25 as f32)) {
+                            if !(dist2 <= ((plane_width * plane_width) * 0.25 as f32)) {
                                 tmax_pop = tmax_cur
                                 hit_pop = hit_any
                                 bs_pop = best_s
@@ -736,7 +749,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                                 bnh_pop = best_nhit
                             } else {
                                 let pcz: f32 = pc.z
-                                let z_lim: f32 = ray_len * tmax_cur
+                                let z_lim: f32 = ray_len * tmax_in
                                 let z_lt0: bool = !(pcz >= 0.0 as f32)
                                 if z_lt0 || !(pcz <= z_lim) {
                                     tmax_pop = tmax_cur
@@ -751,7 +764,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                                         break
                                     }
                                     let t_hit: f32 = pcz / ray_len
-                                    if !(t_hit <= tmax_cur) {
+                                    if hit_any != 0 && !(t_hit <= tmax_cur) {
                                         tmax_pop = tmax_cur
                                         hit_pop = hit_any
                                         bs_pop = best_s
@@ -763,7 +776,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
                                         let dist: f32 = ffi.sqrt_f32(dist2)
                                         let ef0: f32 = dp.x * -pcy
                                         let ef: f32 = ef0 + (pcx * dp.y)
-                                        let dw_r: f32 = dist / hit_w
+                                        let dw_r: f32 = dist / plane_width
                                         let v_pos: f32 = 0.5 as f32 + dw_r
                                         let v_neg: f32 = 0.5 as f32 - dw_r
                                         let v_hit: f32 = if ef > 0.0 as f32 { v_pos } else { v_neg }
@@ -817,7 +830,7 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
     if hit_pop == 0 {
         return 0
     }
-    mem.store_f32(out_t, tmax_pop)
+    mem.store_f32(out_t, tmax_pop / ray_scale)
     mem.store_f32(out_s, bs_pop)
     mem.store_f32(out_v, bv_pop)
     mem.store_f32(out_hw, bhw_pop)
@@ -825,9 +838,20 @@ fn curve_subdiv_hot(rx: rec.F32x4, ry: rec.F32x4, rz: rec.F32x4, curve: usize, d
     return 1
 }
 
+fn curve_extent(v: rec.Vec3f) -> f32 {
+    return fmax_s(fmax_s(ffi.fabs_f32(v.x), ffi.fabs_f32(v.y)), ffi.fabs_f32(v.z))
+}
+
+fn curve_divide(v: rec.Vec3f, scale: f32) -> rec.Vec3f {
+    if scale == 1.0 {
+        return v
+    }
+    return rec.Vec3f { x: v.x / scale, y: v.y / scale, z: v.z / scale }
+}
+
 // Project the actual sub-curve (not the parent chord) with v4 LookAt.
 // Direct callers without a transform still need the identity ray offset.
-fn curve_frame(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, origin: usize, direction: usize, seg: usize, frame: usize) {
+fn curve_frame(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, origin: usize, direction: usize, seg: usize, frame: usize) -> f32 {
     let unused: usize = mem.stack(4, 4)
     let fbx: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let fby: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -836,25 +860,49 @@ fn curve_frame(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, origin: usize, direct
     let matrix: usize = if identity { data.curve_identity() } else { xf + 64 }
     linalg_shims.mat4_apply_ray_tmax(matrix, ro, rd, 0.0 as f32, origin, direction, unused)
     let o: rec.Vec3f = codec.read_vec3f(origin)
-    let d: rec.Vec3f = codec.read_vec3f(direction)
+    // Keep the same segment when the squared length cannot be represented.
+    let raw_d = codec.read_vec3f(direction)
+    let len_sq = linalg_shims.vec3_len_sq(raw_d)
+    var scale: f32 = 1.0
+    if len_sq < mem.f32_from_bits(0x800000) || !(len_sq < mem.f32_from_bits(0x7f800000)) {
+        scale = curve_extent(raw_d)
+        if !(scale > 0.0 && scale < mem.f32_from_bits(0x7f800000)) {
+            return 0.0
+        }
+    }
+    let d = curve_divide(raw_d, scale)
+    codec.write_vec3f(direction, d)
     let a: f32 = mem.load_f32(curve + layout.PBRT_CURVE_U_MIN)
     let b: f32 = mem.load_f32(curve + layout.PBRT_CURVE_U_MAX)
     cubic_subseg(curve, a, b, seg)
     let p0: rec.Vec3f = codec.read_vec3f(seg)
     let p3: rec.Vec3f = codec.read_vec3f(seg + 3 as usize * layout.VEC3F_SIZE)
     let delta: rec.Vec3f = linalg_shims.vec3_sub(p3, p0)
-    let dx: rec.Vec3f = linalg_shims.vec3_cross(d, delta)
+    let dx: rec.Vec3f = intersection.cross_for_direction(d, delta)
     let len2: f32 = linalg_shims.vec3_len_sq(dx)
     var up: rec.Vec3f = rec.zero_vec3f()
     if len2 == 0.0 as f32 {
-        linalg_shims.orthonormal_basis_from_unit_vector(d, fbx, fby)
+        linalg_shims.orthonormal_basis_from_unit_vector(intersection.normalize_interaction_direction(d), fbx, fby)
         let alt: rec.Vec3f = codec.read_vec3f(fbx)
         up = alt
     } else {
         up = dx
     }
     let look: rec.Vec3f = linalg_shims.vec3_add(o, d)
-    linalg_shims.xform_look_at(o, look, up, frame)
+    // A unit step can disappear when added to a distant origin.
+    if scale != 1.0 || (look.x == o.x && look.y == o.y && look.z == o.z) {
+        var i: usize = 0
+        while i < 4 {
+            let addr = seg + i * layout.VEC3F_SIZE
+            let point = codec.read_vec3f(addr)
+            codec.write_vec3f(addr, linalg_shims.vec3_sub(point, o))
+            i = i + 1
+        }
+        linalg_shims.xform_look_at(rec.zero_vec3f(), d, up, frame)
+    } else {
+        linalg_shims.xform_look_at(o, look, up, frame)
+    }
+    return scale
 }
 
 pub fn curve_intersect_hot(id: usize, base: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_t: usize, out_s: usize, out_v: usize, out_hw: usize, out_nhit: usize) -> i32 {
@@ -870,14 +918,14 @@ pub fn curve_intersect_raw(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32
     let direction: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let seg: usize = mem.stack(48, 4)
     let frame: usize = mem.stack(128, 32)
-    curve_frame(curve, ro, rd, origin, direction, seg, frame)
+    let ray_scale = curve_frame(curve, ro, rd, origin, direction, seg, frame)
     let d: rec.Vec3f = codec.read_vec3f(direction)
     let len_value: f32 = linalg_shims.vec3_len(d)
     let w0: f32 = mem.load_f32(curve + layout.PBRT_CURVE_W0)
     let w1: f32 = mem.load_f32(curve + layout.PBRT_CURVE_W1)
     let width: f32 = fmax_s(w0, w1)
     let wide: bool = width > 0.0 as f32
-    if !(wide && (len_value > 0.0 as f32)) {
+    if !(ray_scale > 0.0 && wide && (len_value > 0.0 as f32)) {
         return 0
     }
     let b0: rec.Vec3f = codec.read_vec3f(seg)
@@ -901,11 +949,12 @@ pub fn curve_intersect_raw(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32
     let ry3: rec.F32x4 = vec.with_f32x4_3(ry2, p3.y)
     let rz3: rec.F32x4 = vec.with_f32x4_3(rz2, p3.z)
     let hw: f32 = width * 0.5 as f32
-    let overlap: bool = cp4_overlaps_ray_v4(rx3, ry3, rz3, hw, len_value * tmax)
+    let scaled_max = tmax * ray_scale
+    let overlap: bool = cp4_overlaps_ray_v4(rx3, ry3, rz3, hw, len_value * scaled_max)
     if !overlap {
         return 0
     }
-    let hit: i32 = curve_subdiv_hot(rx3, ry3, rz3, curve, d, len_value, tmax, out_t, out_s, out_v, out_hw, out_nhit)
+    let hit: i32 = curve_subdiv_hot(rx3, ry3, rz3, curve, d, len_value, scaled_max, ray_scale, out_t, out_s, out_v, out_hw, out_nhit)
     return hit
 }
 
@@ -962,7 +1011,7 @@ pub fn curve_fill_si(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f, 
     let seg: usize = mem.stack(48, 4)
     let frame: usize = mem.stack(128, 32)
     let parent_du: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    curve_frame(curve, ro, rd, origin, direction, seg, frame)
+    let ray_scale = curve_frame(curve, ro, rd, origin, direction, seg, frame)
     let o: rec.Vec3f = codec.read_vec3f(origin)
     let d: rec.Vec3f = codec.read_vec3f(direction)
     let xf: usize = mem.load_usize(curve + layout.PBRT_CURVE_TRANSFORM)
@@ -972,18 +1021,19 @@ pub fn curve_fill_si(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f, 
     let q3: rec.Vec3f = codec.read_vec3f(curve + 3 as usize * layout.VEC3F_SIZE)
     eval_cubic_deriv_vals(q0, q1, q2, q3, u_hit, parent_du)
     let du: rec.Vec3f = codec.read_vec3f(parent_du)
+    let tangent = curve_divide(du, intersection.geometry_scale(curve_extent(du)))
     let type_value: i32 = mem.load_i32(curve + layout.PBRT_CURVE_CURVE_TYPE)
     let kind: i32 = type_value & 3
     var dv: rec.Vec3f = rec.zero_vec3f()
     if kind == 2 {
-        let nr: rec.Vec3f = linalg_shims.vec3_cross(nhit, du)
-        let nr1: rec.Vec3f = linalg_shims.vec3_normalize(nr)
+        let nr: rec.Vec3f = linalg_shims.vec3_cross(nhit, tangent)
+        let nr1: rec.Vec3f = intersection.normalize_interaction_direction(nr)
         let vr: rec.Vec3f = linalg_shims.vec3_scale(nr1, hw_hit)
         dv = vr
     } else {
-        let dx: rec.Vec3f = linalg_shims.mat4_apply_vec(frame, du)
+        let dx: rec.Vec3f = linalg_shims.mat4_apply_vec(frame, tangent)
         let perp: rec.Vec3f = linalg_shims.vec3_make(-dx.y, dx.x, 0.0 as f32)
-        let perp1: rec.Vec3f = linalg_shims.vec3_normalize(perp)
+        let perp1: rec.Vec3f = intersection.normalize_interaction_direction(perp)
         let v0: rec.Vec3f = linalg_shims.vec3_scale(perp1, hw_hit)
         var v: rec.Vec3f = rec.zero_vec3f()
         if kind == 1 {
@@ -996,8 +1046,8 @@ pub fn curve_fill_si(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f, 
         let vf: rec.Vec3f = linalg_shims.mat4_apply_vec(frame + 64, v)
         dv = vf
     }
-    let cross: rec.Vec3f = linalg_shims.vec3_cross(du, dv)
-    let n_raw: rec.Vec3f = linalg_shims.vec3_normalize(cross)
+    let cross: rec.Vec3f = intersection.cross_for_direction(du, dv)
+    let n_raw: rec.Vec3f = intersection.normalize_interaction_direction(cross)
     let mat_id: i32 = mem.load_i32(curve + layout.PBRT_CURVE_MAT_ID)
     let al_id: i32 = mem.load_i32(curve + layout.PBRT_CURVE_AREA_LIGHT_ID)
     let rev: i32 = mem.load_i32(curve + layout.PBRT_CURVE_REVERSE_ORIENT)
@@ -1006,18 +1056,18 @@ pub fn curve_fill_si(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f, 
     let do_rev: bool = rev != 0
     let n_neg: rec.Vec3f = linalg_shims.vec3_neg(n_raw)
     let n: rec.Vec3f = if do_rev { n_neg } else { n_raw }
-    let dt: rec.Vec3f = linalg_shims.vec3_scale(d, t_hit)
+    let dt: rec.Vec3f = linalg_shims.vec3_scale(d, t_hit * ray_scale)
     let point: rec.Vec3f = linalg_shims.vec3_add(o, dt)
     let radius: rec.Vec3f = linalg_shims.vec3_make(hw_hit, hw_hit, hw_hit)
     let obj: rec.Vec3fVec3fResult = shapes.point_bounds(point, radius)
     let neg: rec.Vec3f = linalg_shims.vec3_neg(d)
-    let unit: rec.Vec3f = linalg_shims.vec3_normalize(neg)
+    let unit: rec.Vec3f = intersection.normalize_interaction_direction(neg)
     let matrix: usize = if xf == 0 { data.curve_identity() } else { xf }
     let render: rec.Vec3fVec3fResult = shapes.transform_hit_bounds(matrix, obj.a, obj.b)
     let nw0: rec.Vec3f = linalg_shims.xform_apply_normal(matrix, n)
-    let n_fin: rec.Vec3f = linalg_shims.vec3_normalize(nw0)
+    let n_fin: rec.Vec3f = intersection.normalize_interaction_direction(nw0)
     let ww0: rec.Vec3f = linalg_shims.mat4_apply_vec(matrix, unit)
-    let wo: rec.Vec3f = linalg_shims.vec3_normalize(ww0)
+    let wo: rec.Vec3f = intersection.normalize_interaction_direction(ww0)
     let dpdu: rec.Vec3f = linalg_shims.mat4_apply_vec(matrix, du)
     let dpdv: rec.Vec3f = linalg_shims.mat4_apply_vec(matrix, dv)
     let uv0: rec.Vec2f = rec.Vec2f { x: u_hit, y: 0.0 }
@@ -1049,9 +1099,7 @@ pub fn curve_intersect(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
     let v_a: usize = mem.stack(4, 4)
     let hw_a: usize = mem.stack(4, 4)
     let nh_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let rd_l2: f32 = linalg_shims.vec3_len_sq(rd)
-    let rd_bad: bool = !(rd_l2 > 0.0 as f32)
-    if rd_bad || !(tmax > 0.0 as f32) {
+    if !(tmax > 0.0 as f32) {
         return 0
     }
     if out_si == 0 {
@@ -1072,9 +1120,7 @@ pub fn curve_intersect(curve: usize, curve_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
 }
 
 pub fn curve_intersect_p(curve: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
-    let rd_l2: f32 = linalg_shims.vec3_len_sq(rd)
-    let rd_bad: bool = !(rd_l2 > 0.0 as f32)
-    if rd_bad || !(tmax > 0.0 as f32) {
+    if !(tmax > 0.0 as f32) {
         return 0
     }
     let r: i32 = curve_intersect_raw(curve, ro, rd, tmax, 0, 0, 0, 0, 0)

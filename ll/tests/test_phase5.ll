@@ -357,6 +357,134 @@ entry:
 ; Test 2: Cubic Bezier Cylinder Curve Intersection
 ; ============================================================================
 
+@n_curve_scales = private unnamed_addr constant [28 x i8] c"phase5/curve_extreme_scales\00"
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
+declare float @pbrt_vec3_len_sq(%struct.Vec3f) nounwind memory(none)
+
+define internal void @curve_close(float %value, float %expected) nounwind {
+entry:
+  %diff = fsub float %value, %expected
+  %error = call float @llvm.fabs.f32(float %diff)
+  %close = fcmp olt float %error, f0x3727C5AC
+  call void @p5_chk(i1 %close)
+  ret void
+}
+
+; Exercise the ray scale independently of the transverse extent and width.
+; At a distant origin, adding one unit rounds back to that same origin.
+define internal void @curve_check_scale(float %d, float %s, i1 %distant) nounwind {
+entry:
+  %cv = alloca %struct.PbrtCurve, align 8
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %szp = getelementptr %struct.PbrtCurve, ptr null, i64 1
+  %sz = ptrtoint ptr %szp to i64
+  call void @llvm.memset.p0.i64(ptr %cv, i8 0, i64 %sz, i1 false)
+  %twice = fmul float %d, 2.0
+  %y = select i1 %distant, float 0.0, float %twice
+  %oy = select i1 %distant, float %d, float 0.0
+  %dy = select i1 %distant, float -1.0, float %d
+  %width = fmul float %s, 0.25
+  %expected = select i1 %distant, float %d, float 2.0
+  %early = fmul float %expected, 0.5
+  %late = fmul float %expected, 1.5
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %oy, float 0.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %dy, float 0.0)
+  %miss = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %oy, float %width)
+  %normal = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float 0.0)
+  %x0 = fmul float %s, -3.0
+  %p0 = call %struct.Vec3f @pbrt_vec3_make(float %x0, float %y, float 0.0)
+  %x1 = fmul float %s, -1.0
+  %p1 = call %struct.Vec3f @pbrt_vec3_make(float %x1, float %y, float 0.0)
+  %x2 = fmul float %s, 1.0
+  %p2 = call %struct.Vec3f @pbrt_vec3_make(float %x2, float %y, float 0.0)
+  %x3 = fmul float %s, 3.0
+  %p3 = call %struct.Vec3f @pbrt_vec3_make(float %x3, float %y, float 0.0)
+  %c0 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 0
+  store %struct.Vec3f %p0, ptr %c0, align 4
+  %c1 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 1
+  store %struct.Vec3f %p1, ptr %c1, align 4
+  %c2 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 2
+  store %struct.Vec3f %p2, ptr %c2, align 4
+  %c3 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 3
+  store %struct.Vec3f %p3, ptr %c3, align 4
+  %c4 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 4
+  store float %width, ptr %c4, align 4
+  %c5 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 5
+  store float %width, ptr %c5, align 4
+  %c7 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 7
+  store float 1.0, ptr %c7, align 4
+  %c8 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 8
+  store %struct.Vec3f %normal, ptr %c8, align 4
+  %c9 = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 9
+  store %struct.Vec3f %normal, ptr %c9, align 4
+  %type = getelementptr %struct.PbrtCurve, ptr %cv, i64 0, i32 12
+  br label %loop
+loop:
+  %kind = phi i32 [ 0, %entry ], [ %next, %advance ]
+  store i32 %kind, ptr %type, align 4
+  %short = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f %ro, %struct.Vec3f %rd, float %early)
+  %outside = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f %miss, %struct.Vec3f %rd, float %late)
+  %inside = call i32 @pbrt_curve_intersect_p(ptr %cv, %struct.Vec3f %ro, %struct.Vec3f %rd, float %late)
+  %hit = call i32 @pbrt_curve_intersect(ptr %cv, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float %late, ptr %si)
+  %h0 = icmp eq i32 %short, 0
+  %h1 = icmp eq i32 %outside, 0
+  %h2 = icmp eq i32 %inside, 1
+  %h3 = icmp eq i32 %hit, 1
+  call void @p5_chk(i1 %h0)
+  call void @p5_chk(i1 %h1)
+  call void @p5_chk(i1 %h2)
+  call void @p5_chk(i1 %h3)
+  br i1 %h3, label %check, label %advance
+check:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp, align 4
+  %ratio = fdiv float %t, %expected
+  call void @curve_close(float %ratio, float 1.0)
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  call void @curve_close(float %u, float 0.5)
+  call void @curve_close(float %v, float 0.5)
+  %wp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %wo = load %struct.Vec3f, ptr %wp, align 4
+  %wy = extractvalue %struct.Vec3f %wo, 1
+  %sign = select i1 %distant, float 1.0, float -1.0
+  call void @curve_close(float %wy, float %sign)
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %normal_len = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
+  call void @curve_close(float %normal_len, float 1.0)
+  %vp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6
+  %dv = load %struct.Vec3f, ptr %vp, align 4
+  %z = extractvalue %struct.Vec3f %dv, 2
+  %az = call float @llvm.fabs.f32(float %z)
+  %normalized = fdiv float %az, %width
+  call void @curve_close(float %normalized, float 1.0)
+  br label %advance
+advance:
+  %next = add nuw nsw i32 %kind, 1
+  %done = icmp eq i32 %next, 3
+  br i1 %done, label %end, label %loop
+end:
+  ret void
+}
+
+define internal void @test_p5_curve_extreme() nounwind {
+entry:
+  call void @p5_begin(ptr @n_curve_scales)
+  %large = call float @pbrt_cpu_ldexpf(float 1.0, i32 80)
+  %small = fdiv float 1.0, %large
+  call void @curve_check_scale(float 1.0, float 1.0, i1 false)
+  call void @curve_check_scale(float %large, float 1.0, i1 false)
+  call void @curve_check_scale(float %small, float 1.0, i1 false)
+  call void @curve_check_scale(float %large, float %large, i1 false)
+  call void @curve_check_scale(float %small, float %small, i1 false)
+  call void @curve_check_scale(float %large, float 1.0, i1 true)
+  call void @p5_end()
+  ret void
+}
+
 define internal void @test_p5_curve() nounwind {
 entry:
   %cv = alloca %struct.PbrtCurve, align 8
@@ -514,6 +642,10 @@ entry:
   %split.err = load float, ptr %split.errp, align 4
   %split.err.ok = fcmp oeq float %split.err, f0x3E348BA0
   call void @p5_chk(i1 %split.err.ok)
+  %split.eyp = getelementptr %struct.Vec3f, ptr %split.errp, i64 0, i32 1
+  %split.ey = load float, ptr %split.eyp, align 4
+  %split.ey.ok = fcmp oeq float %split.ey, f0x3E348B9D
+  call void @p5_chk(i1 %split.ey.ok)
   ; Move the ray by 1/256 in y. Normalizing the rotation axis with a
   ; contracted dot product changes the v4 cylinder normal at this sample.
   %rot.hit = call i32 @pbrt_curve_intersect(ptr %cv, i32 0, %struct.Vec3f { float f0xBEBD70A4, float f0x3E135C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float 10.0, ptr %si)
@@ -1439,6 +1571,7 @@ done:
 define dso_local void @test_phase5_all() nounwind {
 entry:
   call void @test_p5_shapes()
+  call void @test_p5_curve_extreme()
   call void @test_p5_curve()
   call void @test_p5_hair()
   call void @test_p5_media()

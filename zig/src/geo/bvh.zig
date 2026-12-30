@@ -97,7 +97,7 @@ pub const SplitMethod = enum(u8) {
 
 pub const BuildOptions = struct {
     split_method: SplitMethod = .sah,
-    max_prims_in_node: u32 = 0, // 0 => auto (4 for pure triangles, 1 otherwise)
+    max_prims_in_node: u32 = 0, // 0 => default (4)
 };
 
 // ============================================================================
@@ -136,11 +136,10 @@ pub const CWBVH8Node = if (types.float_as_double) extern struct {
     leaf_idx: [8]u32 = @splat(0),
     leaf_kind: [8]LeafKind = @splat(.empty),
     meta: [8]u8 = @splat(0),
-    base_index_child: u32 = 0,
-    base_index_prim: u32 = 0,
+    visit: VisitRanks = zero_ranks,
     valid_mask: u8 = 0,
     imask: u8 = 0,
-    _pad: [6]u8 = @splat(0),
+    _pad: [2]u8 = @splat(0),
 } else extern struct {
     // Cache line 0 (bytes 0..63)
     p: [3]f32 align(64) = .{ 0.0, 0.0, 0.0 },
@@ -156,10 +155,9 @@ pub const CWBVH8Node = if (types.float_as_double) extern struct {
     leaf_idx: [8]u32 = @splat(0),
     leaf_kind: [8]LeafKind = @splat(.empty),
     meta: [8]u8 = @splat(0),
-    base_index_child: u32 = 0,
-    base_index_prim: u32 = 0,
+    visit: VisitRanks = zero_ranks,
     imask: u8 = 0,
-    _pad: [7]u8 = @splat(0),
+    _pad: [3]u8 = @splat(0),
 };
 
 comptime {
@@ -223,7 +221,8 @@ comptime {
     }
 }
 
-pub const MultiLeaf = extern struct {
+pub const MultiLeaf = struct {
+    bounds: Bounds3 = Bounds3.empty(),
     first: u32 = 0,
     count: u32 = 0,
     last_block_count: u8 = 0, // 1..8 for Tri8/AlphaTri8 multi-leaves
@@ -346,10 +345,12 @@ pub const BVH = struct {
 
     // Opaque Tri8 leaves
     tri8_verts: []align(64) Tri8 = &.{},
+    tri8_order: []u32 = &.{},
     tri8_meta: []Tri8Meta = &.{},
 
     // AlphaTri8 leaves
     alpha_verts: []align(64) Tri8 = &.{},
+    alpha_order: []u32 = &.{},
     alpha_meta: []align(32) AlphaTri8Meta = &.{},
 
     // Direct HotCurve leaves + optional ribbon normals side-table
@@ -386,8 +387,10 @@ pub const BVH = struct {
 
     pub fn deinit(self: *BVH, allocator: std.mem.Allocator) void {
         if (self.nodes.len > 0) mem.freeAligned64(allocator, self.nodes);
+        allocator.free(self.tri8_order);
         if (self.tri8_verts.len > 0) mem.freeAligned64(allocator, self.tri8_verts);
         if (self.tri8_meta.len > 0) allocator.free(self.tri8_meta);
+        allocator.free(self.alpha_order);
         if (self.alpha_verts.len > 0) mem.freeAligned64(allocator, self.alpha_verts);
         if (self.alpha_meta.len > 0) allocator.free(self.alpha_meta);
         if (self.hot_curves.len > 0) mem.freeAligned64(allocator, self.hot_curves);
@@ -936,7 +939,8 @@ const SimdBox = struct {
         const mx = Float4{ bp.pmax[0], bp.pmax[1], bp.pmax[2], 0.0 };
         self.bmin = v4Min(self.bmin, mn);
         self.bmax = v4Max(self.bmax, mx);
-        const c2v = mn + mx;
+        const half: Float4 = @splat(0.5);
+        const c2v = mn * half + mx * half;
         c2.bmin = v4Min(c2.bmin, c2v);
         c2.bmax = v4Max(c2.bmax, c2v);
     }
@@ -1023,6 +1027,15 @@ fn computeRangeBounds(bprims: []const BVHBuildPrim, start: u32, end: u32, out_b:
     out_c2.* = c2;
 }
 
+inline fn primCenter(p: *const BVHBuildPrim, dim: usize) Float {
+    return p.pmin[dim] * 0.5 + p.pmax[dim] * 0.5;
+}
+
+inline fn bucketCoord(x: Float, lo: Float, extent: Float) Float {
+    const coord = 12.0 * ((x - lo) / extent);
+    return if (m.isfinite(coord)) coord else if (x > lo) 12.0 else 0.0;
+}
+
 /// Hoare 2-pointer in-place partition computing exact Left & Right (bounds, c2bounds) in 1 pass.
 fn hoarePartitionBounds(
     bprims: []BVHBuildPrim,
@@ -1030,7 +1043,7 @@ fn hoarePartitionBounds(
     end: u32,
     dim: usize,
     c2min: Float,
-    inv_ext: Float,
+    extent: Float,
     thresh: Float,
     out_lb: *SimdBox,
     out_lc2: *SimdBox,
@@ -1045,14 +1058,14 @@ fn hoarePartitionBounds(
     var hi: u32 = end;
     while (true) {
         while (lo < hi) {
-            const c2a = bprims[lo].pmin[dim] + bprims[lo].pmax[dim];
-            if ((c2a - c2min) * inv_ext >= thresh) break;
+            const c2a = primCenter(&bprims[lo], dim);
+            if (bucketCoord(c2a, c2min, extent) >= thresh) break;
             lB.accum(&lC, &bprims[lo]);
             lo += 1;
         }
         while (lo < hi) {
-            const c2a = bprims[hi - 1].pmin[dim] + bprims[hi - 1].pmax[dim];
-            if ((c2a - c2min) * inv_ext < thresh) break;
+            const c2a = primCenter(&bprims[hi - 1], dim);
+            if (bucketCoord(c2a, c2min, extent) < thresh) break;
             hi -= 1;
             rB.accum(&rC, &bprims[hi]);
         }
@@ -1072,19 +1085,19 @@ fn hoarePartitionBounds(
     return lo;
 }
 
-/// In-place Hoare quickselect (nth-element) on centroid `pmin[dim] + pmax[dim]` for EqualCounts split.
+/// In-place Hoare quickselect (nth-element) on centroid for EqualCounts split.
 fn nthElementCentroid(bprims: []BVHBuildPrim, start: u32, mid: u32, end: u32, dim: usize) void {
     var lo = start;
     var hi = end;
     while (hi - lo > 1) {
         const pivot_idx = lo + ((hi - lo) >> 1);
-        const pivot = bprims[pivot_idx].pmin[dim] + bprims[pivot_idx].pmax[dim];
+        const pivot = primCenter(&bprims[pivot_idx], dim);
         // 3-way Dutch national flag partition around pivot so equal centroids terminate in O(N)
         var lt = lo;
         var cur = lo;
         var gt = hi;
         while (cur < gt) {
-            const val = bprims[cur].pmin[dim] + bprims[cur].pmax[dim];
+            const val = primCenter(&bprims[cur], dim);
             if (val < pivot) {
                 const tmp = bprims[lt];
                 bprims[lt] = bprims[cur];
@@ -1127,6 +1140,7 @@ const BVH2Node = struct {
     b: u32 = 0,
     subtree_prims: u32 = 0,
     is_leaf: bool = false,
+    axis: u2 = 0,
     kind: NodeKind = .generic,
     collapse: bool = false,
 
@@ -1171,7 +1185,7 @@ fn bvh2BuildRec(
     // For SAH the leaf cap applies only after computing split cost. Early
     // Tri8 packing can reverse the final winner on a shared diagonal.
     const stop = if (split_method == .sah) 1 else leaf_stop;
-    if (n <= stop or (depth >= 120 and n <= 16380)) {
+    if (n <= stop or depth >= 120 or b_in.surfaceArea() == 0) {
         nodes[my_idx].is_leaf = true;
         nodes[my_idx].a = start;
         nodes[my_idx].b = n;
@@ -1179,6 +1193,7 @@ fn bvh2BuildRec(
     }
 
     const dim = c2_in.maxDim();
+    nodes[my_idx].axis = @intCast(dim);
     const c2min_arr: [4]Float = c2_in.bmin;
     const c2max_arr: [4]Float = c2_in.bmax;
     const c2min = c2min_arr[dim];
@@ -1186,24 +1201,9 @@ fn bvh2BuildRec(
     const c2ext = c2max - c2min;
 
     if (!(c2ext > 0.0)) {
-        if (n <= 255) {
-            nodes[my_idx].is_leaf = true;
-            nodes[my_idx].a = start;
-            nodes[my_idx].b = n;
-            return my_idx;
-        }
-        const mid = start + (n >> 1);
-        var lb: SimdBox = undefined;
-        var lc2: SimdBox = undefined;
-        var rb: SimdBox = undefined;
-        var rc2: SimdBox = undefined;
-        computeRangeBounds(bprims, start, mid, &lb, &lc2);
-        computeRangeBounds(bprims, mid, end, &rb, &rc2);
-        nodes[my_idx].is_leaf = false;
-        const left_c = bvh2BuildRec(bprims, start, mid, depth + 1, leaf_stop, split_method, lb, lc2, nodes, node_cnt);
-        const right_c = bvh2BuildRec(bprims, mid, end, depth + 1, leaf_stop, split_method, rb, rc2, nodes, node_cnt);
-        nodes[my_idx].a = left_c;
-        nodes[my_idx].b = right_c;
+        nodes[my_idx].is_leaf = true;
+        nodes[my_idx].a = start;
+        nodes[my_idx].b = n;
         return my_idx;
     }
 
@@ -1224,8 +1224,8 @@ fn bvh2BuildRec(
     }
 
     if (n == 2) {
-        const c0a = bprims[start].pmin[dim] + bprims[start].pmax[dim];
-        const c1a = bprims[start + 1].pmin[dim] + bprims[start + 1].pmax[dim];
+        const c0a = primCenter(&bprims[start], dim);
+        const c1a = primCenter(&bprims[start + 1], dim);
         if (c0a > c1a) {
             const tmp = bprims[start];
             bprims[start] = bprims[start + 1];
@@ -1253,7 +1253,7 @@ fn bvh2BuildRec(
 
     switch (split_method) {
         .middle => {
-            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, 1.0 / c2ext, 0.5, &lb, &lc2, &rb, &rc2);
+            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, c2ext, 6.0, &lb, &lc2, &rb, &rc2);
             if (mid == start or mid == end) {
                 mid = start + (n >> 1);
                 nthElementCentroid(bprims, start, mid, end, dim);
@@ -1273,10 +1273,10 @@ fn bvh2BuildRec(
             var bk_box: [n_buckets]SimdBox = @splat(SimdBox.empty());
             var bk_cnt: [n_buckets]u32 = @splat(0);
 
-            const inv_ext: Float = @as(Float, @floatFromInt(n_buckets)) / c2ext;
+            const extent = c2ext;
             for (start..end) |idx| {
-                const c2a = bprims[idx].pmin[dim] + bprims[idx].pmax[dim];
-                const bi = binIndexClamp((c2a - c2min) * inv_ext, n_buckets);
+                const c2a = primCenter(&bprims[idx], dim);
+                const bi = binIndexClamp(bucketCoord(c2a, c2min, extent), n_buckets);
                 bk_box[bi].bmin = v4Min(bk_box[bi].bmin, bprimMin4(&bprims[idx]));
                 bk_box[bi].bmax = v4Max(bk_box[bi].bmax, bprimMax4(&bprims[idx]));
                 bk_cnt[bi] += 1;
@@ -1311,7 +1311,7 @@ fn bvh2BuildRec(
             const sa_tot = b_in.surfaceArea();
             const leaf_cost: Float = @floatFromInt(n);
             const split_cost: Float = if (sa_tot > 0.0) (0.5 + min_cost / sa_tot) else 0.0;
-            if (n <= leaf_stop and sa_tot > 0.0 and split_cost >= leaf_cost) {
+            if (n <= leaf_stop and !(split_cost < leaf_cost)) {
                 nodes[my_idx].is_leaf = true;
                 nodes[my_idx].a = start;
                 nodes[my_idx].b = n;
@@ -1319,7 +1319,7 @@ fn bvh2BuildRec(
             }
 
             const thresh: Float = @floatFromInt(best_split + 1);
-            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, inv_ext, thresh, &lb, &lc2, &rb, &rc2);
+            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, extent, thresh, &lb, &lc2, &rb, &rc2);
             if (mid == start or mid == end) {
                 mid = start + (n >> 1);
                 computeRangeBounds(bprims, start, mid, &lb, &lc2);
@@ -1341,7 +1341,6 @@ const bvh2_max_tasks: usize = 128;
 const bvh2_par_slices: usize = 32;
 const bvh2_par_thresh: u32 = 32768;
 const bvh2_hoare_max_chunks: usize = 128;
-const bvh2_swap_max_jobs: usize = 512;
 
 const BVH2Task = struct {
     parent_node: i32 = -1,
@@ -1404,7 +1403,7 @@ const BVH2BinParCtx = struct {
     n_slices: usize,
     dim: usize,
     c2min: Float,
-    inv_ext: Float,
+    extent: Float,
     bk_box: [bvh2_par_slices][12]SimdBox = undefined,
     bk_cnt: [bvh2_par_slices][12]u32 = undefined,
 };
@@ -1412,15 +1411,15 @@ const BVH2BinParCtx = struct {
 fn bvh2BinSliceWorker(ctx: *BVH2BinParCtx, s0: usize, s1: usize) void {
     const dim = ctx.dim;
     const c2min = ctx.c2min;
-    const inv_ext = ctx.inv_ext;
+    const extent = ctx.extent;
     for (s0..s1) |s| {
         var bkb: [12]SimdBox = @splat(SimdBox.empty());
         var bkc: [12]u32 = @splat(0);
         const a: u32 = ctx.start + @as(u32, @intCast((@as(u64, s) * @as(u64, ctx.len)) / @as(u64, ctx.n_slices)));
         const b: u32 = ctx.start + @as(u32, @intCast((@as(u64, s + 1) * @as(u64, ctx.len)) / @as(u64, ctx.n_slices)));
         for (a..b) |idx| {
-            const c2a = ctx.src[idx].pmin[dim] + ctx.src[idx].pmax[dim];
-            const bi = binIndexClamp((c2a - c2min) * inv_ext, 12);
+            const c2a = primCenter(&ctx.src[idx], dim);
+            const bi = binIndexClamp(bucketCoord(c2a, c2min, extent), 12);
             bkb[bi].bmin = v4Min(bkb[bi].bmin, bprimMin4(&ctx.src[idx]));
             bkb[bi].bmax = v4Max(bkb[bi].bmax, bprimMax4(&ctx.src[idx]));
             bkc[bi] += 1;
@@ -1430,177 +1429,129 @@ fn bvh2BinSliceWorker(ctx: *BVH2BinParCtx, s0: usize, s1: usize) void {
     }
 }
 
-const BVH2HoareOut = struct {
-    lb: SimdBox align(64) = SimdBox.empty(),
-    lc2: SimdBox = SimdBox.empty(),
-    rb: SimdBox = SimdBox.empty(),
-    rc2: SimdBox = SimdBox.empty(),
-    left_cnt: u32 = 0,
+// Classify once, then pair misplaced lanes by global rank. This gives
+// every worker the same disjoint swaps as a serial two-pointer partition.
+const BVH2SplitChunk = struct {
+    lb: SimdBox align(64) = .{},
+    lc2: SimdBox = .{},
+    rb: SimdBox = .{},
+    rc2: SimdBox = .{},
+    left: u32 = 0,
 };
 
-const BVH2HoareParCtx = struct {
-    bprims: []BVHBuildPrim,
-    chunk_start: []const u32,
-    outs: []BVH2HoareOut,
+const BVH2Split = struct {
+    prims: []BVHBuildPrim,
+    left: []u64,
     dim: usize,
     c2min: Float,
-    inv_ext: Float,
+    extent: Float,
     thresh: Float,
-};
+    chunks: usize,
+    mid: u32 = 0,
+    first: [bvh2_hoare_max_chunks + 1]u32 = undefined,
+    prefix: [bvh2_hoare_max_chunks + 1]u32 = undefined,
+    out: [bvh2_hoare_max_chunks]BVH2SplitChunk = undefined,
 
-fn bvh2HoareChunkWorker(ctx: *const BVH2HoareParCtx, c0: usize, c1: usize) void {
-    for (c0..c1) |c| {
-        const cs = ctx.chunk_start[c];
-        const ce = ctx.chunk_start[c + 1];
-        const o = &ctx.outs[c];
-        const split = hoarePartitionBounds(
-            ctx.bprims,
-            cs,
-            ce,
-            ctx.dim,
-            ctx.c2min,
-            ctx.inv_ext,
-            ctx.thresh,
-            &o.lb,
-            &o.lc2,
-            &o.rb,
-            &o.rc2,
-        );
-        o.left_cnt = split - cs;
-    }
-}
-
-const BVH2SwapRange = struct { start: u32, len: u32 };
-const BVH2SwapJob = struct { a: u32, b: u32, len: u32 };
-
-const BVH2SwapParCtx = struct {
-    bprims: []BVHBuildPrim,
-    jobs: []const BVH2SwapJob,
-};
-
-fn bvh2HoareSwapWorker(ctx: *const BVH2SwapParCtx, j0: usize, j1: usize) void {
-    const bprims = ctx.bprims;
-    for (j0..j1) |j| {
-        const job = ctx.jobs[j];
-        for (0..job.len) |k| {
-            const tmp = bprims[job.a + k];
-            bprims[job.a + k] = bprims[job.b + k];
-            bprims[job.b + k] = tmp;
+    fn mark(ctx: *BVH2Split, c0: usize, c1: usize) void {
+        for (c0..c1) |c| {
+            const o = &ctx.out[c];
+            o.* = .{};
+            var i = ctx.first[c];
+            const end = ctx.first[c + 1];
+            while (i < end) {
+                const w = i / 64;
+                const count = @min(64, end - i);
+                var mask: u64 = 0;
+                for (0..count) |k| {
+                    const p = &ctx.prims[i];
+                    if (bucketCoord(primCenter(p, ctx.dim), ctx.c2min, ctx.extent) < ctx.thresh) {
+                        mask |= @as(u64, 1) << @intCast(k);
+                        o.lb.accum(&o.lc2, p);
+                        o.left += 1;
+                    } else {
+                        o.rb.accum(&o.rc2, p);
+                    }
+                    i += 1;
+                }
+                ctx.left[w] = mask;
+            }
         }
     }
-}
 
-/// O(1)-scratch 2-pass in-place parallel Hoare block partition with exact Left/Right bounds.
+    inline fn isLeft(ctx: *const BVH2Split, i: u32) bool {
+        return (ctx.left[i / 64] >> @as(u6, @truncate(i))) & 1 != 0;
+    }
+
+    fn swapRanks(ctx: *BVH2Split, c0: usize, c1: usize) void {
+        for (c0..c1) |c| {
+            var i = ctx.first[c];
+            const end = @min(ctx.first[c + 1], ctx.mid);
+            while (i < end and ctx.isLeft(i)) i += 1;
+            if (i >= end) continue;
+            const rank = ctx.mid - (ctx.first[c] - ctx.prefix[c]);
+            var r = ctx.chunks;
+            while (ctx.prefix[r - 1] >= rank) r -= 1;
+            var j = ctx.first[r];
+            var skip = ctx.prefix[r] - rank;
+            while (skip > 0) {
+                j -= 1;
+                if (ctx.isLeft(j)) skip -= 1;
+            }
+            while (i < end) : (i += 1) {
+                if (ctx.isLeft(i)) continue;
+                j -= 1;
+                while (!ctx.isLeft(j)) j -= 1;
+                std.mem.swap(BVHBuildPrim, &ctx.prims[i], &ctx.prims[j]);
+            }
+        }
+    }
+};
+
 fn bvh2ParallelPartitionBounds(
+    scratch: []u64,
     bprims: []BVHBuildPrim,
     start: u32,
     end: u32,
     dim: usize,
     c2min: Float,
-    inv_ext: Float,
+    extent: Float,
     thresh: Float,
-    out_lb: *SimdBox,
-    out_lc2: *SimdBox,
-    out_rb: *SimdBox,
-    out_rc2: *SimdBox,
+    lb: *SimdBox,
+    lc2: *SimdBox,
+    rb: *SimdBox,
+    rc2: *SimdBox,
 ) u32 {
     const len = end - start;
-    const n_chunks: usize = std.math.clamp(@as(usize, len / 16384), 16, bvh2_hoare_max_chunks);
-    var chunk_start: [bvh2_hoare_max_chunks + 1]u32 = undefined;
-    var outs: [bvh2_hoare_max_chunks]BVH2HoareOut = undefined;
-    for (0..n_chunks + 1) |c| {
-        chunk_start[c] = start + @as(u32, @intCast((@as(u64, len) * @as(u64, c)) / @as(u64, n_chunks)));
-    }
-
-    const hctx = BVH2HoareParCtx{
-        .bprims = bprims,
-        .chunk_start = chunk_start[0 .. n_chunks + 1],
-        .outs = outs[0..n_chunks],
+    const words = (len - 1) / 64 + 1;
+    const chunks = std.math.clamp(@as(usize, len / 16384), 16, bvh2_hoare_max_chunks);
+    var ctx = BVH2Split{
+        .prims = bprims[start..end],
+        .left = scratch[0..words],
         .dim = dim,
         .c2min = c2min,
-        .inv_ext = inv_ext,
+        .extent = extent,
         .thresh = thresh,
+        .chunks = chunks,
     };
-    thread.parallelFor(n_chunks, 1, &hctx, bvh2HoareChunkWorker);
-
-    var total_left: u32 = 0;
-    var lb = SimdBox.empty();
-    var lc2 = SimdBox.empty();
-    var rb = SimdBox.empty();
-    var rc2 = SimdBox.empty();
-    for (0..n_chunks) |c| {
-        total_left += outs[c].left_cnt;
-        lb.unionInPlace(outs[c].lb);
-        lc2.unionInPlace(outs[c].lc2);
-        rb.unionInPlace(outs[c].rb);
-        rc2.unionInPlace(outs[c].rc2);
+    for (0..chunks) |c| ctx.first[c] = @intCast(c * words / chunks * 64);
+    ctx.first[chunks] = len;
+    thread.parallelFor(chunks, 1, &ctx, BVH2Split.mark);
+    lb.* = .{};
+    lc2.* = .{};
+    rb.* = .{};
+    rc2.* = .{};
+    ctx.prefix[0] = 0;
+    for (0..chunks) |c| {
+        const o = &ctx.out[c];
+        lb.unionInPlace(o.lb);
+        lc2.unionInPlace(o.lc2);
+        rb.unionInPlace(o.rb);
+        rc2.unionInPlace(o.rc2);
+        ctx.prefix[c + 1] = ctx.prefix[c] + o.left;
     }
-    out_lb.* = lb;
-    out_lc2.* = lc2;
-    out_rb.* = rb;
-    out_rc2.* = rc2;
-
-    const mid = start + total_left;
-    if (mid == start or mid == end) return mid;
-
-    var mis_r: [bvh2_hoare_max_chunks]BVH2SwapRange = undefined;
-    var mis_l: [bvh2_hoare_max_chunks]BVH2SwapRange = undefined;
-    var n_mis_r: usize = 0;
-    var n_mis_l: usize = 0;
-    var tot_mis: u32 = 0;
-    for (0..n_chunks) |c| {
-        const s = chunk_start[c];
-        const e = chunk_start[c + 1];
-        const sp = s + outs[c].left_cnt;
-        const r_end = @min(e, mid);
-        if (r_end > sp) {
-            const r_len = r_end - sp;
-            mis_r[n_mis_r] = .{ .start = sp, .len = r_len };
-            n_mis_r += 1;
-            tot_mis += r_len;
-        }
-        const l_start = @max(s, mid);
-        if (sp > l_start) {
-            mis_l[n_mis_l] = .{ .start = l_start, .len = sp - l_start };
-            n_mis_l += 1;
-        }
-    }
-    if (tot_mis == 0) return mid;
-
-    var max_job = tot_mis >> 6;
-    if (max_job < 32768) max_job = 32768;
-    var jobs: [bvh2_swap_max_jobs]BVH2SwapJob = undefined;
-    var n_jobs: usize = 0;
-    var ir: usize = 0;
-    var il: usize = 0;
-    var r_off: u32 = 0;
-    var l_off: u32 = 0;
-    while (ir < n_mis_r and il < n_mis_l) {
-        const r_rem = mis_r[ir].len - r_off;
-        const l_rem = mis_l[il].len - l_off;
-        var take = @min(r_rem, l_rem);
-        if (take > max_job) take = max_job;
-        jobs[n_jobs] = .{ .a = mis_r[ir].start + r_off, .b = mis_l[il].start + l_off, .len = take };
-        n_jobs += 1;
-        r_off += take;
-        l_off += take;
-        if (r_off == mis_r[ir].len) {
-            ir += 1;
-            r_off = 0;
-        }
-        if (l_off == mis_l[il].len) {
-            il += 1;
-            l_off = 0;
-        }
-    }
-
-    const sctx = BVH2SwapParCtx{ .bprims = bprims, .jobs = jobs[0..n_jobs] };
-    if (n_jobs > 1) {
-        thread.parallelFor(n_jobs, 1, &sctx, bvh2HoareSwapWorker);
-    } else if (n_jobs == 1) {
-        bvh2HoareSwapWorker(&sctx, 0, 1);
-    }
-    return mid;
+    ctx.mid = ctx.prefix[chunks];
+    thread.parallelFor(chunks, 1, &ctx, BVH2Split.swapRanks);
+    return start + ctx.mid;
 }
 
 const BVH2ParCtx = struct {
@@ -1637,28 +1588,30 @@ fn bvh2ParWorker(ctx: *const BVH2ParCtx, start: usize, end: usize) void {
 }
 
 fn buildBvh2Parallel(
+    allocator: std.mem.Allocator,
     bprims: []BVHBuildPrim,
     n_prims: u32,
     leaf_stop: u32,
     split_method: SplitMethod,
     nodes: []BVH2Node,
     out_node_cnt: *u32,
-) u32 {
+) !u32 {
     const nthreads = thread.getNumThreads();
     var root_b: SimdBox = undefined;
     var root_c2: SimdBox = undefined;
     computeRangeBoundsPar(bprims, 0, n_prims, nthreads, &root_b, &root_c2);
 
-    if (n_prims < 8192 or split_method != .sah) {
+    if (nthreads <= 1 or n_prims < 8192 or split_method != .sah) {
         var cnt: u32 = 0;
         const r = bvh2BuildRec(bprims, 0, n_prims, 0, leaf_stop, split_method, root_b, root_c2, nodes, &cnt);
         out_node_cnt.* = cnt;
         return r;
     }
 
-    // Block and recursive Hoare partitioning do not preserve the same order.
-    // Keep their boundary independent of the worker count so equal-distance
-    // hits see the same primitive order, including on a single worker.
+    // Reuse a single bit per primitive across all top-level partitions.
+    const words = if (n_prims >= bvh2_par_thresh) (n_prims - 1) / 64 + 1 else 0;
+    const scratch = try allocator.alloc(u64, words);
+    defer allocator.free(scratch);
     var tasks: [bvh2_max_tasks]BVH2Task = undefined;
     var n_tasks: usize = 1;
     var top_nodes: u32 = 0;
@@ -1679,6 +1632,11 @@ fn buildBvh2Parallel(
         for (0..n_tasks) |idx| {
             const len = tasks[idx].end - tasks[idx].start;
             if (len > best_n) {
+                const centers = tasks[idx].c2box;
+                const axis = centers.maxDim();
+                const hi: [4]Float = centers.bmax;
+                const lo: [4]Float = centers.bmin;
+                if (!(hi[axis] > lo[axis]) or tasks[idx].box.surfaceArea() == 0) continue;
                 best_n = len;
                 best = idx;
             }
@@ -1698,14 +1656,10 @@ fn buildBvh2Parallel(
         var rc2: SimdBox = undefined;
         var mid: u32 = undefined;
 
-        if (!(c2ext > 0.0)) {
-            mid = tk.start + (len >> 1);
-            computeRangeBoundsPar(bprims, tk.start, mid, nthreads, &lb, &lc2);
-            computeRangeBoundsPar(bprims, mid, tk.end, nthreads, &rb, &rc2);
-        } else if (len >= bvh2_par_thresh) {
+        if (len >= bvh2_par_thresh) {
             const nb: usize = 12;
             const ns = @min(bvh2_par_slices, nthreads * 2);
-            const inv_ext: Float = @as(Float, @floatFromInt(nb)) / c2ext;
+            const extent = c2ext;
             var bctx = BVH2BinParCtx{
                 .src = bprims,
                 .start = tk.start,
@@ -1713,7 +1667,7 @@ fn buildBvh2Parallel(
                 .n_slices = ns,
                 .dim = dim,
                 .c2min = c2min,
-                .inv_ext = inv_ext,
+                .extent = extent,
             };
             thread.parallelFor(ns, 1, &bctx, bvh2BinSliceWorker);
 
@@ -1755,12 +1709,13 @@ fn buildBvh2Parallel(
                 computeRangeBoundsPar(bprims, mid, tk.end, nthreads, &rb, &rc2);
             } else {
                 mid = bvh2ParallelPartitionBounds(
+                    scratch,
                     bprims,
                     tk.start,
                     tk.end,
                     dim,
                     c2min,
-                    inv_ext,
+                    extent,
                     @floatFromInt(bs + 1),
                     &lb,
                     &lc2,
@@ -1777,10 +1732,10 @@ fn buildBvh2Parallel(
             const nb: usize = 12;
             var bkb: [nb]SimdBox = @splat(SimdBox.empty());
             var bkc: [nb]u32 = @splat(0);
-            const inv_ext: Float = @as(Float, @floatFromInt(nb)) / c2ext;
+            const extent = c2ext;
             for (tk.start..tk.end) |idx| {
-                const c2a = bprims[idx].pmin[dim] + bprims[idx].pmax[dim];
-                const bi = binIndexClamp((c2a - c2min) * inv_ext, nb);
+                const c2a = primCenter(&bprims[idx], dim);
+                const bi = binIndexClamp(bucketCoord(c2a, c2min, extent), nb);
                 bkb[bi].bmin = v4Min(bkb[bi].bmin, bprimMin4(&bprims[idx]));
                 bkb[bi].bmax = v4Max(bkb[bi].bmax, bprimMax4(&bprims[idx]));
                 bkc[bi] += 1;
@@ -1811,7 +1766,7 @@ fn buildBvh2Parallel(
                 tk.end,
                 dim,
                 c2min,
-                inv_ext,
+                extent,
                 @floatFromInt(bs + 1),
                 &lb,
                 &lc2,
@@ -1827,7 +1782,7 @@ fn buildBvh2Parallel(
 
         const ni = top_nodes;
         top_nodes += 1;
-        nodes[ni] = .{ .bounds = tk.box.toBounds3(), .is_leaf = false };
+        nodes[ni] = .{ .bounds = tk.box.toBounds3(), .is_leaf = false, .axis = @intCast(dim) };
         if (tk.parent_node >= 0) {
             const p_u: usize = @intCast(tk.parent_node);
             if (tk.child_slot == 0) nodes[p_u].a = ni else nodes[p_u].b = ni;
@@ -1991,6 +1946,7 @@ fn emitLbvhRec(
         .bounds = nodes[left_c].bounds.unionBox(nodes[right_c].bounds),
         .a = left_c,
         .b = right_c,
+        .axis = @intCast(@mod(bit_index, 3)),
         .is_leaf = false,
     };
     return my_idx;
@@ -2079,6 +2035,7 @@ fn buildUpperSah(
         .bounds = bounds,
         .a = left_c,
         .b = right_c,
+        .axis = @intCast(dim),
         .is_leaf = false,
     };
     return my_idx;
@@ -2238,10 +2195,6 @@ fn classifyBvh2Combine(nodes: []BVH2Node, idx: u32) void {
         const sa_p = n.bounds.surfaceArea();
         const sa_c = c0.bounds.surfaceArea() + c1.bounds.surfaceArea();
         if (tp <= 4 or sa_p == 0.0 or sa_c >= 0.55 * sa_p) n.collapse = true;
-    } else if ((kind == .curve or kind == .blp) and tp <= 4) {
-        const sa_p = n.bounds.surfaceArea();
-        const sa_c = c0.bounds.surfaceArea() + c1.bounds.surfaceArea();
-        if (sa_p == 0.0 or sa_c >= 0.85 * sa_p) n.collapse = true;
     }
 }
 
@@ -2370,7 +2323,26 @@ inline fn bvh2IsCwLeaf(n: *const BVH2Node) bool {
     return n.is_leaf or n.collapse;
 }
 
-fn expandCwChildren(nodes: []const BVH2Node, idx: u32, out_ch: *[8]u32) usize {
+// A direction and its opposite visit the binary subtrees in reverse
+// order. Four sets of 3-bit child ranks fit in the existing node.
+const VisitRanks = [4][3]u8;
+const zero_ranks: VisitRanks = @splat(@splat(0));
+
+fn splitChildRank(ranks: *[4][8]u8, slot: usize, count: usize, axis: u2) void {
+    for (0..4) |o| {
+        const rank = ranks[o][slot];
+        const flip: u8 = @intCast((o >> axis) & 1);
+        for (0..count) |i| {
+            if (ranks[o][i] > rank) ranks[o][i] += 1;
+        }
+        ranks[o][slot] = rank + flip;
+        ranks[o][count] = rank + (1 - flip);
+    }
+}
+
+fn expandCwChildren(nodes: []const BVH2Node, idx: u32, out_ch: *[8]u32, visit: ?*VisitRanks) usize {
+    var ranks: [4][8]u8 = @splat(@splat(0));
+    if (visit != null) splitChildRank(&ranks, 0, 1, nodes[idx].axis);
     const n = &nodes[idx];
     out_ch[0] = n.c0();
     out_ch[1] = n.c1();
@@ -2390,9 +2362,17 @@ fn expandCwChildren(nodes: []const BVH2Node, idx: u32, out_ch: *[8]u32) usize {
         }
         const bs = best_slot orelse break;
         const exp = &nodes[out_ch[bs]];
+        if (visit != null) splitChildRank(&ranks, bs, nch, exp.axis);
         out_ch[bs] = exp.c0();
         out_ch[nch] = exp.c1();
         nch += 1;
+    }
+    if (visit) |dst| {
+        for (0..4) |o| {
+            var packed_ranks: u32 = 0;
+            for (0..nch) |i| packed_ranks |= @as(u32, ranks[o][i]) << @intCast(3 * i);
+            for (0..3) |i| dst[o][i] = @truncate(packed_ranks >> @intCast(8 * i));
+        }
     }
     return nch;
 }
@@ -2530,7 +2510,7 @@ fn countCwSubtree(
 ) !void {
     c.n_nodes += 1;
     var ch: [8]u32 = undefined;
-    const nch = expandCwChildren(nodes, idx, &ch);
+    const nch = expandCwChildren(nodes, idx, &ch, null);
     for (0..nch) |slot| {
         if (bvh2IsCwLeaf(&nodes[ch[slot]])) {
             try countCwLeaf(allocator, nodes, ch[slot], prim_order, builder, c);
@@ -2550,8 +2530,7 @@ fn packCwbvh8Node(
     child_kind: *const [8]LeafKind,
     child_meta: *const [8]u8,
     imask: u8,
-    base_index_child: u32,
-    base_index_prim: u32,
+    visit: VisitRanks,
 ) void {
     dst.* = .{};
     if (types.float_as_double) {
@@ -2578,8 +2557,7 @@ fn packCwbvh8Node(
         }
         dst.valid_mask = valid;
         dst.imask = imask;
-        dst.base_index_child = base_index_child;
-        dst.base_index_prim = base_index_prim;
+        dst.visit = visit;
     } else {
         if (out_slot == 0) return;
 
@@ -2658,8 +2636,7 @@ fn packCwbvh8Node(
         }
 
         dst.imask = imask;
-        dst.base_index_child = base_index_child;
-        dst.base_index_prim = base_index_prim;
+        dst.visit = visit;
         for (0..out_slot) |slot| {
             dst.leaf_idx[slot] = child_idx[slot];
             dst.leaf_kind[slot] = child_kind[slot];
@@ -2711,6 +2688,30 @@ const EmitLeafOut = struct {
     meta: u8 = 0,
 };
 
+// Prefix code for up to eight leaves: 0 for one lane, 0111 for two,
+// a 3-bit count after 1111 for larger leaves, or 1 + a 2-bit split axis.
+// A full eight-lane binary tree uses at most 29 bits, low bits first.
+const packet_degenerate: u32 = 1 << 31;
+const PacketTree = struct { code: u32, used: u5 };
+
+fn packetTree(nodes: []const BVH2Node, idx: u32) PacketTree {
+    const n = &nodes[idx];
+    if (n.is_leaf) {
+        const k = n.primCount();
+        return switch (k) {
+            1 => .{ .code = 0, .used = 1 },
+            2 => .{ .code = 7, .used = 4 },
+            else => .{ .code = 15 | ((k - 3) << 4), .used = 7 },
+        };
+    }
+    const l = packetTree(nodes, n.c0());
+    const r = packetTree(nodes, n.c1());
+    return .{
+        .code = 1 | (@as(u32, n.axis) << 1) | (l.code << 3) | (r.code << (3 + l.used)),
+        .used = 3 + l.used + r.used,
+    };
+}
+
 fn emitCwLeaf(
     allocator: std.mem.Allocator,
     nodes: []const BVH2Node,
@@ -2734,7 +2735,7 @@ fn emitCwLeaf(
             const first_blk = cur.n_tri8_blocks;
             var cur_blk = first_blk;
             var lane: usize = 0;
-            var total_valid: u32 = 0;
+
             for (0..cnt) |k| {
                 const ref = builder.prim_refs.items[pbuf[k]];
                 const g = builder.groups.items[ref.group_id];
@@ -2743,7 +2744,9 @@ fn emitCwLeaf(
                 const p0 = mesh.p[@intCast(mesh.indices[base + 0])];
                 const p1 = mesh.p[@intCast(mesh.indices[base + 1])];
                 const p2 = mesh.p[@intCast(mesh.indices[base + 2])];
-                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
+                if (lane == 0) bvh.tri8_order[cur_blk] = if (cnt <= 8) packetTree(nodes, idx).code else 0;
+                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0)
+                    bvh.tri8_order[cur_blk] |= packet_degenerate;
 
                 const blk = &bvh.tri8_verts[cur_blk];
                 blk.p0[0][lane] = p0.x;
@@ -2757,14 +2760,12 @@ fn emitCwLeaf(
                 blk.p2[2][lane] = p2.z;
                 bvh.tri8_meta[cur_blk].group_id[lane] = ref.group_id;
                 bvh.tri8_meta[cur_blk].local_tri[lane] = ref.prim_id;
-                total_valid += 1;
                 lane += 1;
                 if (lane == 8) {
                     cur_blk += 1;
                     lane = 0;
                 }
             }
-            if (total_valid == 0) return .{};
             var last_cnt: u8 = 8;
             if (lane > 0) {
                 const blk = &bvh.tri8_verts[cur_blk];
@@ -2791,14 +2792,14 @@ fn emitCwLeaf(
             }
             const ml_idx = cur.n_multi_leaves;
             cur.n_multi_leaves += 1;
-            bvh.multi_leaves[ml_idx] = .{ .first = first_blk, .count = n_blks, .last_block_count = last_cnt };
+            bvh.multi_leaves[ml_idx] = .{ .first = first_blk, .count = n_blks, .last_block_count = last_cnt, .bounds = n.bounds };
             return .{ .idx = ml_idx, .kind = .tri8_multi, .meta = 0 };
         },
         .tri_alpha => {
             const first_blk = cur.n_alpha_blocks;
             var cur_blk = first_blk;
             var lane: usize = 0;
-            var total_valid: u32 = 0;
+
             for (0..cnt) |k| {
                 const ref = builder.prim_refs.items[pbuf[k]];
                 const g = builder.groups.items[ref.group_id];
@@ -2810,7 +2811,9 @@ fn emitCwLeaf(
                 const p0 = mesh.p[v0];
                 const p1 = mesh.p[v1];
                 const p2 = mesh.p[v2];
-                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) continue;
+                if (lane == 0) bvh.alpha_order[cur_blk] = if (cnt <= 8) packetTree(nodes, idx).code else 0;
+                if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0)
+                    bvh.alpha_order[cur_blk] |= packet_degenerate;
 
                 const blk = &bvh.alpha_verts[cur_blk];
                 blk.p0[0][lane] = p0.x;
@@ -2838,14 +2841,12 @@ fn emitCwLeaf(
                 am.group_id[lane] = ref.group_id;
                 am.local_tri[lane] = ref.prim_id;
 
-                total_valid += 1;
                 lane += 1;
                 if (lane == 8) {
                     cur_blk += 1;
                     lane = 0;
                 }
             }
-            if (total_valid == 0) return .{};
             var last_cnt: u8 = 8;
             if (lane > 0) {
                 const blk = &bvh.alpha_verts[cur_blk];
@@ -2878,7 +2879,7 @@ fn emitCwLeaf(
             }
             const ml_idx = cur.n_multi_leaves;
             cur.n_multi_leaves += 1;
-            bvh.multi_leaves[ml_idx] = .{ .first = first_blk, .count = n_blks, .last_block_count = last_cnt };
+            bvh.multi_leaves[ml_idx] = .{ .first = first_blk, .count = n_blks, .last_block_count = last_cnt, .bounds = n.bounds };
             return .{ .idx = ml_idx, .kind = .alpha8_multi, .meta = 0 };
         },
         .curve => {
@@ -3003,7 +3004,8 @@ fn emitCwNode(
     cur: *CWCounts,
 ) !void {
     var ch: [8]u32 = undefined;
-    const nch = expandCwChildren(nodes, bvh2_idx, &ch);
+    var visit: VisitRanks = undefined;
+    const nch = expandCwChildren(nodes, bvh2_idx, &ch, &visit);
 
     var c_bounds: [8]Bounds3 = undefined;
     var c_idx: [8]u32 = undefined;
@@ -3014,8 +3016,6 @@ fn emitCwNode(
     var n_internal: u32 = 0;
     var out_slot: usize = 0;
     var imask: u8 = 0;
-    const base_prim = cur.n_tri8_blocks + cur.n_alpha_blocks + cur.n_hot_curves +
-        cur.n_hot_blps + cur.n_hot_instances + cur.n_multi_leaves;
 
     for (0..nch) |slot| {
         if (!bvh2IsCwLeaf(&nodes[ch[slot]])) n_internal += 1;
@@ -3048,7 +3048,7 @@ fn emitCwNode(
         }
     }
 
-    packCwbvh8Node(&bvh.nodes[dst_node_idx], out_slot, &c_bounds, &c_idx, &c_kind, &c_meta, imask, base_child, base_prim);
+    packCwbvh8Node(&bvh.nodes[dst_node_idx], out_slot, &c_bounds, &c_idx, &c_kind, &c_meta, imask, visit);
 
     for (0..int_rank) |r| {
         try emitCwNode(allocator, nodes, int_bvh2[r], int_dst[r], prim_order, builder, bvh, cur);
@@ -3123,12 +3123,14 @@ fn allocCwbvh8Arrays(allocator: std.mem.Allocator, out_bvh: *BVH, totals: *const
         mem.adviseHugePages(out_bvh.nodes);
     }
     if (totals.n_tri8_blocks > 0) {
+        out_bvh.tri8_order = try allocator.alloc(u32, totals.n_tri8_blocks);
         out_bvh.tri8_verts = try mem.allocAligned64(Tri8, allocator, totals.n_tri8_blocks);
         mem.adviseHugePages(out_bvh.tri8_verts);
         out_bvh.tri8_meta = try allocator.alloc(Tri8Meta, totals.n_tri8_blocks);
         mem.adviseHugePages(out_bvh.tri8_meta);
     }
     if (totals.n_alpha_blocks > 0) {
+        out_bvh.alpha_order = try allocator.alloc(u32, totals.n_alpha_blocks);
         out_bvh.alpha_verts = try mem.allocAligned64(Tri8, allocator, totals.n_alpha_blocks);
         mem.adviseHugePages(out_bvh.alpha_verts);
         out_bvh.alpha_meta = try allocator.alignedAlloc(AlphaTri8Meta, .fromByteUnits(32), totals.n_alpha_blocks);
@@ -3174,15 +3176,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
     const max_bvh2_nodes: usize = @as(usize, n_prims) * 2 + 256;
     if (max_bvh2_nodes > std.math.maxInt(i32)) return error.BVHNodeIndexOverflow;
 
-    const pure_tris = b.blpmeshes.items.len == 0 and b.spheres.items.len == 0 and
-        b.cylinders.items.len == 0 and b.disks.items.len == 0 and
-        b.curves.items.len == 0 and b.instances.items.len == 0;
-    const leaf_stop: u32 = if (opts.max_prims_in_node > 0)
-        opts.max_prims_in_node
-    else if (pure_tris)
-        4
-    else
-        1;
+    const leaf_stop: u32 = if (opts.max_prims_in_node > 0) opts.max_prims_in_node else 4;
 
     // 1. Compute per-primitive bounds in parallel
     const bprims = try mem.allocAligned64(BVHBuildPrim, allocator, n_prims);
@@ -3204,7 +3198,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
     const root_idx: u32 = if (opts.split_method == .hlbvh)
         try buildBvh2Hlbvh(allocator, bprims, n_prims, leaf_stop, bvh2_nodes, &bvh2_cnt)
     else
-        buildBvh2Parallel(bprims, n_prims, leaf_stop, opts.split_method, bvh2_nodes, &bvh2_cnt);
+        try buildBvh2Parallel(allocator, bprims, n_prims, leaf_stop, opts.split_method, bvh2_nodes, &bvh2_cnt);
     out_bvh.world_bounds = bvh2_nodes[root_idx].bounds;
 
     // Compact 32B BVHBuildPrim[] -> 4B prim_order[] and release bprims BEFORE classify/emit
@@ -3246,7 +3240,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
             q_head += 1;
 
             var ch: [8]u32 = undefined;
-            const nch = expandCwChildren(bvh2_nodes, cur_bvh2, &ch);
+            const nch = expandCwChildren(bvh2_nodes, cur_bvh2, &ch, null);
             var n_internal: u32 = 0;
             for (0..nch) |slot| {
                 if (!bvh2IsCwLeaf(&bvh2_nodes[ch[slot]])) n_internal += 1;
@@ -3308,16 +3302,14 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
         var top_cur = CWCounts{};
         for (0..n_top) |t_i| {
             var ch: [8]u32 = undefined;
-            const nch = expandCwChildren(bvh2_nodes, top_items[t_i].bvh2_idx, &ch);
+            var visit: VisitRanks = undefined;
+            const nch = expandCwChildren(bvh2_nodes, top_items[t_i].bvh2_idx, &ch, &visit);
             var c_bounds: [8]Bounds3 = undefined;
             var c_idx: [8]u32 = undefined;
             var c_kind: [8]LeafKind = undefined;
             var c_meta: [8]u8 = undefined;
             var out_slot: usize = 0;
             var imask: u8 = 0;
-            const base_prim = top_cur.n_tri8_blocks + top_cur.n_alpha_blocks +
-                top_cur.n_hot_curves + top_cur.n_hot_blps +
-                top_cur.n_hot_instances + top_cur.n_multi_leaves;
             const base_child = top_items[t_i].base_child;
             var int_rank: u32 = 0;
             for (0..nch) |slot| {
@@ -3340,21 +3332,23 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
                     out_slot += 1;
                 }
             }
-            packCwbvh8Node(&out_bvh.nodes[top_items[t_i].dst_node_idx], out_slot, &c_bounds, &c_idx, &c_kind, &c_meta, imask, base_child, base_prim);
+            packCwbvh8Node(&out_bvh.nodes[top_items[t_i].dst_node_idx], out_slot, &c_bounds, &c_idx, &c_kind, &c_meta, imask, visit);
         }
 
         // LPT-sort frontier subtrees descending by prim count and emit in parallel
-        for (1..n_front) |idx| {
-            const key = order[idx];
-            const kp = front[key].subtree_prims;
-            var j: usize = idx;
-            while (j > 0 and front[order[j - 1]].subtree_prims < kp) : (j -= 1) {
-                order[j] = order[j - 1];
-            }
-            order[j] = key;
-        }
-        pctx.order = order[0..n_front];
+        // Both root children can be unsplittable leaves. Then the whole
+        // hierarchy is already in the top node and the frontier is empty.
         if (n_front > 0) {
+            for (1..n_front) |idx| {
+                const key = order[idx];
+                const kp = front[key].subtree_prims;
+                var j: usize = idx;
+                while (j > 0 and front[order[j - 1]].subtree_prims < kp) : (j -= 1) {
+                    order[j] = order[j - 1];
+                }
+                order[j] = key;
+            }
+            pctx.order = order[0..n_front];
             thread.parallelFor(n_front, 1, &pctx, cwEmitParWorker);
             if (pctx.failed.load(.acquire)) return error.OutOfMemory;
         }
@@ -3385,7 +3379,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
             ck[0] = leaf.kind;
             var cm: [8]u8 = @splat(0);
             cm[0] = leaf.meta;
-            packCwbvh8Node(&out_bvh.nodes[0], if (leaf.kind != .empty) 1 else 0, &cb, &ci, &ck, &cm, 0, 0, 0);
+            packCwbvh8Node(&out_bvh.nodes[0], if (leaf.kind != .empty) 1 else 0, &cb, &ci, &ck, &cm, 0, zero_ranks);
         } else {
             try emitCwNode(allocator, bvh2_nodes, root_idx, 0, prim_order, b, &out_bvh, &cur);
         }
@@ -4586,6 +4580,101 @@ inline fn bvhFinishHit(bvh: *const BVH, hit: *const BVHCompactHit, ray: *const R
     }
 }
 
+inline fn negativeBit(x: Float) u32 {
+    const I = if (types.float_as_double) i64 else i32;
+    return @intFromBool(@as(I, @bitCast(x)) < 0);
+}
+
+inline fn rayOctant(ray: Ray) u32 {
+    return negativeBit(ray.d.x) | (negativeBit(ray.d.y) << 1) | (negativeBit(ray.d.z) << 2);
+}
+
+// Store one nibble per rank. The top bit marks a live slot, including slot 0.
+inline fn orderedSlots(node: *const CWBVH8Node, mask_in: u32, octant: u32) u32 {
+    var mask = mask_in;
+    if (mask & (mask - 1) == 0) return 8 | @as(u32, @ctz(mask));
+    const v = node.visit[if (octant < 4) octant else 7 - octant];
+    var ranks = @as(u32, v[0]) | (@as(u32, v[1]) << 8) | (@as(u32, v[2]) << 16);
+    if (ranks == 0) ranks = 0xfac688;
+    if (octant >= 4) ranks = ~ranks;
+    var order: u32 = 0;
+    while (mask != 0) : (mask &= mask - 1) {
+        const slot: u32 = @ctz(mask);
+        const rank = (ranks >> @intCast(3 * slot)) & 7;
+        order |= (slot | 8) << @intCast(4 * rank);
+    }
+    return order;
+}
+
+inline fn popSlot(order: *u32) usize {
+    const shift: u5 = @intCast(@ctz(order.*) & ~@as(u6, 3));
+    const slot = (order.* >> shift) & 7;
+    order.* &= ~(@as(u32, 15) << shift);
+    return slot;
+}
+
+// Recover the original leaves in traversal order, with a byte of lane
+// bits per leaf. Primitives in a leaf always stay in their original order.
+fn packetLeaves(bits: *u32, octant: u32, lane: *u32) u64 {
+    const code = bits.*;
+    if (code & 1 == 0 or code & 7 == 7) {
+        const count: u32 = if (code & 1 == 0) 1 else if (code & 8 == 0) 2 else 3 + ((code >> 4) & 7);
+        bits.* >>= if (count == 1) @as(u5, 1) else if (count == 2) @as(u5, 4) else @as(u5, 7);
+        const mask = ((@as(u32, 1) << @intCast(count)) - 1) << @intCast(lane.*);
+        lane.* += count;
+        return mask;
+    }
+    bits.* >>= 3;
+    var a = packetLeaves(bits, octant, lane);
+    var b = packetLeaves(bits, octant, lane);
+    if ((octant >> @intCast((code >> 1) & 3)) & 1 != 0) std.mem.swap(u64, &a, &b);
+    const shift: u6 = @intCast(64 - (@clz(a) & ~@as(u7, 7)));
+    return a | (b << shift);
+}
+
+inline fn binaryLeafHit(box: Bounds3, ray: Ray, t_max: Float, initial: bool) bool {
+    const limit = if (initial) vm.nextFloatUp(t_max) else t_max;
+    const interval = boundsIntersectRayRange(box, ray, limit) orelse return false;
+    return interval.t0 < limit and interval.t1 > 0;
+}
+
+inline fn triPoint(p: *const [3][8]Float, i: usize) Vec3 {
+    return Vec3.init(p[0][i], p[1][i], p[2][i]);
+}
+
+inline fn triangleLeafBounds(blk: *const Tri8, group: u32) Bounds3 {
+    var box = Bounds3.empty();
+    var mask = group;
+    while (mask != 0) : (mask &= mask - 1) {
+        const i: usize = @ctz(mask);
+        box = box.unionPt(triPoint(&blk.p0, i));
+        box = box.unionPt(triPoint(&blk.p1, i));
+        box = box.unionPt(triPoint(&blk.p2, i));
+    }
+    return box;
+}
+
+fn removeDegenerate(blk: *const Tri8, cand: u32) u32 {
+    var keep = cand;
+    var mask = cand;
+    while (mask != 0) : (mask &= mask - 1) {
+        const i: u5 = @intCast(@ctz(mask));
+        const p0 = triPoint(&blk.p0, i);
+        const p1 = triPoint(&blk.p1, i);
+        const p2 = triPoint(&blk.p2, i);
+        if (Vec3.directionCross(p2.sub(p0), p1.sub(p0)).lenSq() == 0) keep &= ~(@as(u32, 1) << i);
+    }
+    return keep;
+}
+
+inline fn candidateGroups(code: u32, ray: Ray, mask: u32, blk_cnt: u32) u64 {
+    if (blk_cnt != 1) return mask;
+    if (code == 0) return 1;
+    var lane: u32 = 0;
+    var bits = code;
+    return packetLeaves(&bits, rayOctant(ray), &lane);
+}
+
 inline fn bvhDispatchLeafClosest(
     bvh: *const BVH,
     cur_idx: u32,
@@ -4611,6 +4700,7 @@ inline fn bvhDispatchLeafClosest(
             blk_idx = ml.first;
             blk_cnt = ml.count;
             last_cnt = ml.last_block_count;
+            if (!binaryLeafHit(ml.bounds, rctx.ray, cur_tmax.*, hit.kind == .none)) return;
         }
         for (0..blk_cnt) |b_off| {
             const bi = blk_idx + @as(u32, @intCast(b_off));
@@ -4624,12 +4714,28 @@ inline fn bvhDispatchLeafClosest(
             var e0: Float8 = undefined;
             var e1: Float8 = undefined;
             var e2: Float8 = undefined;
-            const cand = testTri8Edges(blk, cnt, &rctx.rp, &e0, &e1, &e2);
-            if (cand != 0) {
-                if (!is_alpha) {
-                    tri8ClosestTail(blk, cand, e0, e1, e2, rctx, cur_tmax, hit, bi);
-                } else {
-                    alphaTri8ClosestTail(blk, &bvh.alpha_meta[bi], cand, e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit, bi);
+            var cand = testTri8Edges(blk, cnt, &rctx.rp, &e0, &e1, &e2);
+            if (cand == 0) continue;
+            const code = if (is_alpha) bvh.alpha_order[bi] else bvh.tri8_order[bi];
+            if (code & packet_degenerate != 0) cand = removeDegenerate(blk, cand);
+            var groups = candidateGroups(code, rctx.ray, cand, blk_cnt);
+            while (groups != 0 and cand != 0) : (groups >>= 8) {
+                const group: u32 = @as(u8, @truncate(groups));
+                var lanes = group & cand;
+                if (lanes == 0) continue;
+                cand &= ~group;
+                if (blk_cnt == 1 and !binaryLeafHit(triangleLeafBounds(blk, group), rctx.ray, cur_tmax.*, hit.kind == .none)) continue;
+                // Interleave scalar edge fallbacks with regular lanes in primitive order.
+                const zero = v8Splat(0);
+                const edge = v8Movemask((e0 == zero) | (e1 == zero) | (e2 == zero));
+                while (lanes != 0) {
+                    const batch = if (edge & lanes != 0) lanes & (0 -% lanes) else lanes;
+                    if (!is_alpha) {
+                        tri8ClosestTail(blk, batch, e0, e1, e2, rctx, cur_tmax, hit, bi);
+                    } else {
+                        alphaTri8ClosestTail(blk, &bvh.alpha_meta[bi], batch, e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit, bi);
+                    }
+                    lanes &= ~batch;
                 }
             }
         }
@@ -4690,7 +4796,7 @@ fn bvhIntersectLeafOnlyRoot(
     const node = &bvh.nodes[0];
 
     var tmin_v: Float8 = undefined;
-    var hit_mask: u32 = if (use_fast_slab) blk: {
+    const hit_mask: u32 = if (use_fast_slab) blk: {
         const off = nodeSlabOffsets(neg_x, neg_y, neg_z);
         break :blk evalCwbvh8NodeFast(node, ray_o4, inv_d4, off.nx, off.fx, off.ny, off.fy, off.nz, off.fz, t_max, &tmin_v);
     } else evalCwbvh8NodeSlow(node, ray, t_max, &tmin_v);
@@ -4701,53 +4807,10 @@ fn bvhIntersectLeafOnlyRoot(
     var out_si = SurfaceInteraction{};
     var cur_tmax = t_max;
 
-    const LaneItem = struct { lane: u8, t: Float };
-    var items: [8]LaneItem = undefined;
-    var n: usize = 0;
-
-    const lane0: usize = @ctz(hit_mask);
-    hit_mask &= hit_mask - 1;
-    if (hit_mask == 0) {
-        items[0] = .{ .lane = @intCast(lane0), .t = tmin_arr[lane0] };
-        n = 1;
-    } else {
-        const lane1: usize = @ctz(hit_mask);
-        hit_mask &= hit_mask - 1;
-        if (hit_mask == 0) {
-            if (tmin_arr[lane0] <= tmin_arr[lane1]) {
-                items[0] = .{ .lane = @intCast(lane1), .t = tmin_arr[lane1] };
-                items[1] = .{ .lane = @intCast(lane0), .t = tmin_arr[lane0] };
-            } else {
-                items[0] = .{ .lane = @intCast(lane0), .t = tmin_arr[lane0] };
-                items[1] = .{ .lane = @intCast(lane1), .t = tmin_arr[lane1] };
-            }
-            n = 2;
-        } else {
-            items[0] = .{ .lane = @intCast(lane0), .t = tmin_arr[lane0] };
-            items[1] = .{ .lane = @intCast(lane1), .t = tmin_arr[lane1] };
-            n = 2;
-            while (hit_mask != 0) {
-                const lane: usize = @ctz(hit_mask);
-                hit_mask &= hit_mask - 1;
-                items[n] = .{ .lane = @intCast(lane), .t = tmin_arr[lane] };
-                n += 1;
-            }
-            for (1..n) |a| {
-                const key = items[a];
-                var j: usize = a;
-                while (j > 0 and items[j - 1].t < key.t) : (j -= 1) {
-                    items[j] = items[j - 1];
-                }
-                items[j] = key;
-            }
-        }
-    }
-
-    var k: usize = n;
-    while (k > 0) {
-        k -= 1;
-        if (items[k].t > cur_tmax) continue;
-        const ln: usize = items[k].lane;
+    var order = orderedSlots(node, hit_mask, rayOctant(ray));
+    while (order != 0) {
+        const ln = popSlot(&order);
+        if (tmin_arr[ln] > cur_tmax) continue;
         bvhDispatchLeafClosest(bvh, node.leaf_idx[ln], node.leaf_kind[ln], node.meta[ln], &rctx, alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, &out_si);
     }
 
@@ -4764,7 +4827,7 @@ fn bvhIntersectImpl(
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
 ) ?HitInfo {
-    if (bvh.nodes.len == 0 or !(t_max > 0.0) or ray.o.hasNan() or ray.d.hasNan() or ray.d.lenSq() == 0.0) {
+    if (bvh.nodes.len == 0 or !(t_max > 0.0) or ray.o.hasNan() or ray.d.hasNan() or (ray.d.x == 0 and ray.d.y == 0 and ray.d.z == 0)) {
         return null;
     }
 
@@ -4799,73 +4862,30 @@ fn bvhIntersectImpl(
         if (cur_kind == .interior) {
             const node = &bvh.nodes[cur_idx];
             var tmin_v: Float8 = undefined;
-            var hit_mask: u32 = if (use_fast_slab)
+            const hit_mask: u32 = if (use_fast_slab)
                 evalCwbvh8NodeFast(node, ray_o4, inv_d4, off.nx, off.fx, off.ny, off.fy, off.nz, off.fz, cur_tmax, &tmin_v)
             else
                 evalCwbvh8NodeSlow(node, rctx.ray, cur_tmax, &tmin_v);
 
             if (hit_mask != 0) {
-                const lane0: usize = @ctz(hit_mask);
-                hit_mask &= hit_mask - 1;
-                if (hit_mask == 0) {
-                    cur_idx = node.leaf_idx[lane0];
-                    cur_kind = node.leaf_kind[lane0];
-                    cur_meta = node.meta[lane0];
-                    continue;
-                }
-
-                if (sp > stk.len - 8) growStack(BVHStackItem, &stk, &heap_stk, sp);
-
-                const tmin_arr: [8]Float = tmin_v;
-                const lane1: usize = @ctz(hit_mask);
-                hit_mask &= hit_mask - 1;
-                if (hit_mask == 0) {
-                    const near_l = if (tmin_arr[lane0] <= tmin_arr[lane1]) lane0 else lane1;
-                    const far_l = if (tmin_arr[lane0] <= tmin_arr[lane1]) lane1 else lane0;
-                    cur_idx = node.leaf_idx[near_l];
-                    cur_kind = node.leaf_kind[near_l];
-                    cur_meta = node.meta[near_l];
+                var order = orderedSlots(node, hit_mask, rayOctant(ray));
+                const first = popSlot(&order);
+                cur_idx = node.leaf_idx[first];
+                cur_kind = node.leaf_kind[first];
+                cur_meta = node.meta[first];
+                if (order != 0) {
                     prefetchBvhChild(bvh, cur_idx, cur_kind);
-                    stk[sp] = .{ .idx = node.leaf_idx[far_l], .kind = node.leaf_kind[far_l], .meta = node.meta[far_l], .t_min = tmin_arr[far_l] };
-                    sp += 1;
-                    continue;
-                }
-
-                const base_sp = sp;
-                const t0 = tmin_arr[lane0];
-                const t1 = tmin_arr[lane1];
-                var min_l = if (t1 <= t0) lane1 else lane0;
-                var min_t = if (t1 <= t0) t1 else t0;
-                stk[sp] = .{ .idx = node.leaf_idx[lane0], .kind = node.leaf_kind[lane0], .meta = node.meta[lane0], .t_min = t0 };
-                sp += 1;
-                stk[sp] = .{ .idx = node.leaf_idx[lane1], .kind = node.leaf_kind[lane1], .meta = node.meta[lane1], .t_min = t1 };
-                sp += 1;
-                while (hit_mask != 0) {
-                    const lane: usize = @ctz(hit_mask);
-                    hit_mask &= hit_mask - 1;
-                    const tl = tmin_arr[lane];
-                    if (tl <= min_t) {
-                        min_t = tl;
-                        min_l = lane;
+                    if (sp > stk.len - 8) growStack(BVHStackItem, &stk, &heap_stk, sp);
+                    const tmin_arr: [8]Float = tmin_v;
+                    // Push the remaining children in reverse rank order.
+                    while (order != 0) {
+                        const shift: u5 = @intCast(28 - (@clz(order) & ~@as(u6, 3)));
+                        const slot = (order >> shift) & 7;
+                        order &= ~(@as(u32, 15) << shift);
+                        stk[sp] = .{ .idx = node.leaf_idx[slot], .kind = node.leaf_kind[slot], .meta = node.meta[slot], .t_min = tmin_arr[slot] };
+                        sp += 1;
                     }
-                    stk[sp] = .{ .idx = node.leaf_idx[lane], .kind = node.leaf_kind[lane], .meta = node.meta[lane], .t_min = tl };
-                    sp += 1;
                 }
-                prefetchBvhChild(bvh, node.leaf_idx[min_l], node.leaf_kind[min_l]);
-                // Insertion sort descending by t_min so closest child is popped first
-                for (base_sp + 1..sp) |a| {
-                    const key = stk[a];
-                    var j: usize = a;
-                    while (j > base_sp and stk[j - 1].t_min < key.t_min) : (j -= 1) {
-                        stk[j] = stk[j - 1];
-                    }
-                    stk[j] = key;
-                }
-                sp -= 1;
-                const top = stk[sp];
-                cur_idx = top.idx;
-                cur_kind = top.kind;
-                cur_meta = top.meta;
                 continue;
             }
         } else {
@@ -4996,6 +5016,7 @@ inline fn bvhDispatchLeafAny(
             blk_idx = ml.first;
             blk_cnt = ml.count;
             last_cnt = ml.last_block_count;
+            if (!binaryLeafHit(ml.bounds, rctx.ray, t_max, true)) return false;
         }
         for (0..blk_cnt) |b_off| {
             const bi = blk_idx + @as(u32, @intCast(b_off));
@@ -5009,12 +5030,21 @@ inline fn bvhDispatchLeafAny(
             var e0: Float8 = undefined;
             var e1: Float8 = undefined;
             var e2: Float8 = undefined;
-            const cand = testTri8Edges(blk, cnt, &rctx.rp, &e0, &e1, &e2);
-            if (cand != 0) {
+            var cand = testTri8Edges(blk, cnt, &rctx.rp, &e0, &e1, &e2);
+            if (cand == 0) continue;
+            const code = if (is_alpha) bvh.alpha_order[bi] else bvh.tri8_order[bi];
+            if (code & packet_degenerate != 0) cand = removeDegenerate(blk, cand);
+            var groups = candidateGroups(code, rctx.ray, cand, blk_cnt);
+            while (groups != 0 and cand != 0) : (groups >>= 8) {
+                const group: u32 = @as(u8, @truncate(groups));
+                const lanes = group & cand;
+                if (lanes == 0) continue;
+                cand &= ~group;
+                if (blk_cnt == 1 and !binaryLeafHit(triangleLeafBounds(blk, group), rctx.ray, t_max, true)) continue;
                 if (!is_alpha) {
-                    if (tri8AnyTail(blk, cand, e0, e1, e2, rctx, t_max)) return true;
+                    if (tri8AnyTail(blk, lanes, e0, e1, e2, rctx, t_max)) return true;
                 } else {
-                    if (alphaTri8AnyTail(blk, &bvh.alpha_meta[bi], cand, e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, t_max)) return true;
+                    if (alphaTri8AnyTail(blk, &bvh.alpha_meta[bi], lanes, e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, t_max)) return true;
                 }
             }
         }
@@ -5064,7 +5094,7 @@ fn bvhIntersectPImpl(
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
 ) bool {
-    if (bvh.nodes.len == 0 or !(t_max > 0.0) or ray.o.hasNan() or ray.d.hasNan() or ray.d.lenSq() == 0.0) {
+    if (bvh.nodes.len == 0 or !(t_max > 0.0) or ray.o.hasNan() or ray.d.hasNan() or (ray.d.x == 0 and ray.d.y == 0 and ray.d.z == 0)) {
         return false;
     }
 
@@ -5437,7 +5467,7 @@ pub const KdTree = struct {
         alpha_ctx: ?*anyopaque,
         alpha_u: Float,
     ) ?HitInfo {
-        if (self.nodes.len == 0 or !(t_max_in > 0.0) or ray.o.hasNan() or ray.d.hasNan() or ray.d.lenSq() == 0.0) {
+        if (self.nodes.len == 0 or !(t_max_in > 0.0) or ray.o.hasNan() or ray.d.hasNan() or (ray.d.x == 0 and ray.d.y == 0 and ray.d.z == 0)) {
             return null;
         }
         const range = boundsIntersectRayRange(self.world_bounds, ray, t_max_in) orelse return null;
@@ -5537,7 +5567,7 @@ pub const KdTree = struct {
         alpha_ctx: ?*anyopaque,
         alpha_u: Float,
     ) bool {
-        if (self.nodes.len == 0 or !(t_max_in > 0.0) or ray.o.hasNan() or ray.d.hasNan() or ray.d.lenSq() == 0.0) {
+        if (self.nodes.len == 0 or !(t_max_in > 0.0) or ray.o.hasNan() or ray.d.hasNan() or (ray.d.x == 0 and ray.d.y == 0 and ray.d.z == 0)) {
             return false;
         }
         const range = boundsIntersectRayRange(self.world_bounds, ray, t_max_in) orelse return false;
@@ -6063,6 +6093,74 @@ test "SAH/Middle/Equal/HLBVH CWBVH8 + SIMD8 Tri8 vs brute-force reference and Kd
     try t.expect(total_hits > 250);
 }
 
+test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const n = 65539;
+    var p = [_]Vec3{
+        Vec3.init(-1, -1, 4), Vec3.init(1, -1, 4),  Vec3.init(0, 1, 4),
+        Vec3.init(9, -1, 4),  Vec3.init(11, -1, 4), Vec3.init(10, 1, 4),
+    };
+    const indices = try alloc.alloc(i32, 3 * n);
+    defer alloc.free(indices);
+    const faces = try alloc.alloc(i32, n);
+    defer alloc.free(faces);
+    for (0..n) |i| {
+        const base: i32 = if (i == 1 or i == n - 1) 0 else 3;
+        for (0..3) |j| indices[3 * i + j] = base + @as(i32, @intCast(j));
+        faces[i] = @intCast(i);
+    }
+    var mesh = TriangleMesh{ .p = &p, .indices = indices, .face_indices = faces, .n_verts = 6, .n_tris = n };
+    var builder = BVHBuilder.init();
+    defer builder.deinit(alloc);
+    _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+    const workers = thread.getNumThreads();
+    defer thread.setNumThreads(workers);
+    for ([_]usize{ 1, 4 }) |count| {
+        thread.setNumThreads(count);
+        var bvh = try builder.build(alloc);
+        defer bvh.deinit(alloc);
+        for (0..2) |side| {
+            const ray = Ray.init(Vec3.init(@floatFromInt(10 * side), 0, 0), Vec3.init(0, 0, 1), 0, -1);
+            const hit = bvh.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(i32, @intCast(1 - side)), hit.si.face_index);
+        }
+    }
+}
+
+test "coincident triangles preserve the binary leaf interval and split direction" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    for ([_]Float{ 0, 0.5 }) |s| {
+        var p = [_]Vec3{
+            Vec3.init(-3, -1, 4 - 3 * s), Vec3.init(1, -1, 4 + s),     Vec3.init(0, 2, 4),
+            Vec3.init(-1, -1, 4 - s),     Vec3.init(3, -1, 4 + 3 * s), Vec3.init(0, 2, 4),
+        };
+        var idx = [_]i32{ 0, 1, 2, 3, 4, 5 };
+        var faces = [_]i32{ 1, 2 };
+        var mesh = TriangleMesh{ .p = &p, .indices = &idx, .face_indices = &faces, .n_verts = 6, .n_tris = 2 };
+        for ([_]i32{ -1, 0 }) |alpha| {
+            var builder = BVHBuilder.init();
+            defer builder.deinit(alloc);
+            _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, alpha);
+            var bvh = try builder.build(alloc);
+            defer bvh.deinit(alloc);
+            for ([_]Float{ -1, 1 }) |sign| {
+                const r = Ray.init(Vec3.init(-sign, 0, 0), Vec3.init(sign * 0.25, 0, 1), 0, -1);
+                const first: i32 = if (sign < 0) 2 else 1;
+                // A sloping second leaf starts before t=4. A planar one does not.
+                for ([_]Float{ 4, types.inf }) |limit| {
+                    const hit = bvh.intersect(r, limit, null, null, 0) orelse return error.TestUnexpectedResult;
+                    try t.expectEqual(@as(Float, 4), hit.t_hit);
+                    try t.expectEqual(if (s == 0) first else 3 - first, hit.si.face_index);
+                }
+                try t.expect(bvh.intersectP(r, 4, null, null, 0));
+                try t.expect(!bvh.intersectP(r, 3.99, null, null, 0));
+            }
+        }
+    }
+}
+
 test "subnormal slab directions preserve finite crossings in BVH and KdTree" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -6090,6 +6188,34 @@ test "subnormal slab directions preserve finite crossings in BVH and KdTree" {
             if (hit) |h| try t.expectEqual(@as(Float, 2), h.t_hit);
             try t.expectEqual(c[2], accel.intersectP(ray, 2, null, null, 0));
             try t.expect(!accel.intersectP(ray, 1, null, null, 0));
+        }
+    }
+}
+
+test "oblique instance rays at overflow and underflow scales" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const exponent: i32 = if (types.float_as_double) 560 else 80;
+    for ([_]i32{ -exponent, 0, exponent }) |k| {
+        const z = m.cfLdexp(1, k);
+        for ([_]Float{ 1, z }) |s| {
+            var p = [_]Vec3{ Vec3.init(-0.25 * s, 0.75 * s, 2 * z), Vec3.init(0.25 * s, 0.75 * s, 2 * z), Vec3.init(0, 1.25 * s, 2 * z) };
+            var idx = [_]i32{ 0, 1, 2 };
+            var mesh = TriangleMesh{ .p = &p, .indices = &idx, .n_verts = 3, .n_tris = 1 };
+            var builder = BVHBuilder.init();
+            defer builder.deinit(alloc);
+            _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+            var bvh = try builder.build(alloc);
+            defer bvh.deinit(alloc);
+            var kd = try builder.buildKdTree(alloc, .{});
+            defer kd.deinit(alloc);
+            const ray = Ray.init(Vec3.init(0, 0, 4 * z), Vec3.init(0, 2 * s, -4 * z), 0, -1);
+            inline for (.{ &bvh, &kd }) |accel| {
+                const hit = accel.intersect(ray, 1, null, null, 0) orelse return error.TestUnexpectedResult;
+                try t.expectEqual(@as(Float, 0.5), hit.t_hit);
+                try t.expect(accel.intersectP(ray, 1, null, null, 0));
+                try t.expect(!accel.intersectP(ray, 0.49, null, null, 0));
+            }
         }
     }
 }

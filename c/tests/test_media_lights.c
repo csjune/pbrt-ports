@@ -2160,6 +2160,44 @@ static void test_portal_emission_support(void) {
     pbrt_light_destroy(&light);
 }
 
+static Vec3f portal_test_corner(Float x, Float y, bool rotated) {
+    return rotated ? vec3(3 * x, 4 * x, y) : vec3(x, y, 0);
+}
+
+static void test_portal_distant_aperture_edges(void) {
+    /* A power-of-two disk radius gives a line through the origin exactly.
+     * Rounding both corner offsets to -o must not admit a miss. */
+    const Float large = sizeof(Float) == 4 ? 0x1p30f : 0x1p59;
+    f32 texel[] = {1, 1, 1};
+    CImage image = {.width = 1, .height = 1, .n_channels = 3,
+                    .fmt = CIMG_FMT_FLOAT, .colorspace = CIMG_CS_SRGB, .pixels_f32 = texel};
+    SampledWavelengths swl = make_fixed_swl(0.25f);
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    for (i32 size = 0; size < 2; ++size) {
+        Float radius = size ? large : 1;
+        Float h = radius / large;
+        for (i32 rotated = 0; rotated < 2; ++rotated) {
+            for (i32 side = -2; side <= 1; ++side) {
+                Float lo = side * h, hi = (side + 1) * h;
+                Vec3f corners[] = {portal_test_corner(lo, -h, rotated), portal_test_corner(lo, h, rotated),
+                                   portal_test_corner(hi, h, rotated), portal_test_corner(hi, -h, rotated)};
+                PbrtLight light;
+                bool ready = pbrt_light_init_portal_infinite(&light, xf_identity(), &image, srgb, 1, corners);
+                EXPECT_TRUE(ready);
+                if (!ready) return;
+                pbrt_light_preprocess(&light, bounds3f_make(vec3(0, 0, -radius), vec3(0, 0, radius)));
+                PbrtLightLeSample s = pbrt_light_sample_le(
+                    &light, vec2(0.625f, 0.5f), vec2(0.5f, 0.5f), &swl, 0, nullptr, nullptr);
+                EXPECT_TRUE(s.valid && s.pdf_pos > 0 && s.pdf_dir > 0);
+                Vec3f p = ray_at(s.ray, radius);
+                EXPECT_TRUE(p.x == 0 && p.y == 0 && p.z == 0);
+                EXPECT_TRUE((s.L[0] > 0) == (lo <= 0 && hi >= 0));
+                pbrt_light_destroy(&light);
+            }
+        }
+    }
+}
+
 static void test_portal_emission_density(void) {
     f32 texel[] = {1, 1, 1};
     CImage image = {.width = 1, .height = 1, .n_channels = 3,
@@ -3848,6 +3886,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_sample_edges);
     TEST_RUN(portal_narrow_window);
     TEST_RUN(portal_emission_support);
+    TEST_RUN(portal_distant_aperture_edges);
     TEST_RUN(portal_emission_density);
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(triangle_medium_vertex);

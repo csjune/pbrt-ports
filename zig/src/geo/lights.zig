@@ -3266,6 +3266,16 @@ pub const PortalImageInfiniteLight = struct {
         return false;
     }
 
+    // TwoSum for p + (-o), component by component. Keep the residual when
+    // two distinct corners round to the same offset from a distant disk.
+    fn offsetCross(ray: Ray, p: Vec3) Vec3 {
+        const offset = p.sub(ray.o);
+        const delta = offset.sub(p);
+        const residual = p.sub(offset.sub(delta)).add(ray.o.neg().sub(delta));
+        const w = ray.d.neg();
+        return w.cross(offset).add(w.cross(residual));
+    }
+
     // The disk may be inside the portal. Test the entire line, including
     // negative t, without dividing by a grazing direction.
     fn containsEmissionLine(self: *const PortalImageInfiniteLight, ray: Ray) bool {
@@ -3273,6 +3283,21 @@ pub const PortalImageInfiniteLight = struct {
         if (!(d.z > 0.0)) return false;
         const a = self.portal_frame.toLocal(self.portal[0].sub(ray.o));
         const b = self.portal_frame.toLocal(self.portal[2].sub(ray.o));
+        const width = types.fmin(m.cfFabs(a.x - b.x), m.cfFabs(a.y - b.y));
+        const extent = a.abs().maxComp() + b.abs().maxComp();
+        if (width <= m.cfSqrt(vm.gamma(8)) * extent) {
+            // Form the edge determinants before projection loses precision.
+            const ca = offsetCross(ray, self.portal[0]);
+            const cb = offsetCross(ray, self.portal[2]);
+            inline for (0..2) |i| {
+                const axis = if (i == 0) self.portal_frame.x else self.portal_frame.y;
+                const n = axis.cross(self.portal_frame.z);
+                const v0 = ca.dot(n);
+                const v1 = cb.dot(n);
+                if (!((v0 <= 0 and v1 >= 0) or (v1 <= 0 and v0 >= 0))) return false;
+            }
+            return true;
+        }
         inline for (0..2) |i| {
             const v0 = vm.diffOfProducts(d.comp(i), a.z, a.comp(i), d.z);
             const v1 = vm.diffOfProducts(d.comp(i), b.z, b.comp(i), d.z);
@@ -5358,6 +5383,41 @@ test "portal emission clips radiance while preserving the proposal" {
     }
     try t.expect(!gate.acceptsFirstScatter(Vec3.init(0, 0, 1)));
     try t.expect(gate.acceptsFirstScatter(Vec3.init(0, 0, vm.nextFloatDown(1))));
+}
+
+test "portal emission resolves distant aperture edges" {
+    // A power-of-two disk radius gives a line through the origin exactly.
+    // Rounding both corner offsets to -o must not admit a miss.
+    const t = std.testing;
+    const large: Float = if (Float == f32) 0x1p30 else 0x1p59;
+    var texel = [_]f32{ 1, 1, 1 };
+    const image = Image{ .width = 1, .height = 1, .n_channels = 3, .fmt = .float, .colorspace = .srgb, .pixels_f32 = &texel };
+    const swl = spec.sampleUniformWavelengths(0.25, spec.lambda_min, spec.lambda_max);
+    const corner = struct {
+        fn point(x: Float, y: Float, rotated: bool) Vec3 {
+            return if (rotated) Vec3.init(3 * x, 4 * x, y) else Vec3.init(x, y, 0);
+        }
+    }.point;
+    for ([_]Float{ 1, large }) |radius| {
+        const h = radius / large;
+        for ([_]bool{ false, true }) |rotated| {
+            for ([_]i32{ -2, -1, 0, 1 }) |side| {
+                const lo = @as(Float, @floatFromInt(side)) * h;
+                const hi = @as(Float, @floatFromInt(side + 1)) * h;
+                const corners = [4]Vec3{
+                    corner(lo, -h, rotated), corner(lo, h, rotated),
+                    corner(hi, h, rotated),  corner(hi, -h, rotated),
+                };
+                var light = try Light.initPortalImageInfinite(t.allocator, Transform.identity(), &image, null, 1, corners);
+                defer light.deinit(t.allocator);
+                light.preprocess(Bounds3.init(Vec3.init(0, 0, -radius), Vec3.init(0, 0, radius)));
+                const s = light.sampleLe(Vec2.init(0.625, 0.5), Vec2.init(0.5, 0.5), &swl, 0, null, null);
+                try t.expect(s.valid and s.pdf_pos > 0 and s.pdf_dir > 0);
+                try t.expectEqual(Vec3.zero(), s.ray.at(radius));
+                try t.expectEqual(lo <= 0 and hi >= 0, s.L[0] > 0);
+            }
+        }
+    }
 }
 
 test "portal emission density is independent of the direct sampling window" {

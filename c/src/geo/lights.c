@@ -1751,6 +1751,15 @@ static Vec3f portal_render_from_image(const PbrtLight *l, Vec2f uv, Float *out_d
     return frame_from_local(l->portal_frame, w);
 }
 
+/* TwoSum for p + (-o), component by component. Preserve the residual when
+ * a distant disk makes two distinct portal corners round to the same offset. */
+static Vec3f portal_offset_cross(Ray ray, Vec3f p) {
+    Vec3f offset = v3_sub(p, ray.o), delta = v3_sub(offset, p);
+    Vec3f residual = v3_add(v3_sub(p, v3_sub(offset, delta)), v3_sub(v3_neg(ray.o), delta));
+    Vec3f w = v3_neg(ray.d);
+    return v3_add(v3_cross(w, offset), v3_cross(w, residual));
+}
+
 /* Test both pairs of edges without dividing by the grazing direction.
  * The emission disk can be inside the portal, so a negative t is valid. */
 static bool portal_contains_emission_line(const PbrtLight *l, Ray ray) {
@@ -1758,6 +1767,20 @@ static bool portal_contains_emission_line(const PbrtLight *l, Ray ray) {
     if (!(d.z > 0)) return false;
     Vec3f a = frame_to_local(l->portal_frame, v3_sub(l->portal[0], ray.o));
     Vec3f b = frame_to_local(l->portal_frame, v3_sub(l->portal[2], ray.o));
+    Float width = cf_min(cf_fabs(a.x - b.x), cf_fabs(a.y - b.y));
+    Float extent = v3_max_comp(v3_abs(a)) + v3_max_comp(v3_abs(b));
+    if (width <= cf_sqrt(pbrt_gamma(8)) * extent) {
+        /* Form the edge determinants before projection loses precision. */
+        Vec3f ca = portal_offset_cross(ray, l->portal[0]);
+        Vec3f cb = portal_offset_cross(ray, l->portal[2]);
+        for (i32 i = 0; i < 2; ++i) {
+            Vec3f axis = i == 0 ? l->portal_frame.x : l->portal_frame.y;
+            Vec3f n = v3_cross(axis, l->portal_frame.z);
+            Float v0 = v3_dot(ca, n), v1 = v3_dot(cb, n);
+            if (!((v0 <= 0 && v1 >= 0) || (v1 <= 0 && v0 >= 0))) return false;
+        }
+        return true;
+    }
     for (i32 i = 0; i < 2; ++i) {
         Float v0 = pbrt_diff_of_products(v3_comp(d, i), a.z, v3_comp(a, i), d.z);
         Float v1 = pbrt_diff_of_products(v3_comp(d, i), b.z, v3_comp(b, i), d.z);

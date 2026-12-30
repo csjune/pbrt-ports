@@ -750,6 +750,107 @@ static void check_nvdb_majorant_8corner_case(const char *path,
     (void)sys_unlink(path);
 }
 
+static CNanoVdbGrid *load_nvdb_fixture(const u8 *raw, usize size) {
+    const char *path = "build/test_tmp/c23_test_nvdb_precision.nvdb";
+    if (!sys_write_entire_file(path, raw, size)) return nullptr;
+    CNanoVdbGrid *g = c_nanovdb_load(path, nullptr);
+    sys_unlink(path);
+    return g;
+}
+
+static void test_nanovdb_signed_stencil(void) {
+    usize size;
+    u8 *raw = make_synth_nvdb_grid(1, 0, 0, 0, 0, &size);
+    wr_f32(raw + 764, 0.25f);  // background
+    wr_i64(raw + 808, 0);      // constant root tile
+    wr_f32(raw + 820, 0.75f);
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int high = 0; high < 2; ++high) {
+            i32 endpoint = high ? INT32_MAX : INT32_MIN;
+            wr_u64(raw + 800, (u64)((u32)endpoint >> 12) << (42 - 21 * axis));
+            CNanoVdbGrid *g = load_nvdb_fixture(raw, size);
+            EXPECT_TRUE(g != nullptr);
+            if (!g) continue;
+            CNanoVdbAccessor acc;
+            c_nanovdb_accessor_init(&acc, g);
+            Float limit = (Float)endpoint;
+            Float below = bits_to_Float(high ? Float_to_bits(limit) - 1 : Float_to_bits(limit) + 1);
+            // INT32_MIN has a valid upper neighbor. INT32_MAX does not.
+            Float probes[] = {high ? below : limit, high ? limit : below, PBRT_INF, -PBRT_INF, PBRT_NAN};
+            for (usize i = 0; i < sizeof(probes) / sizeof(*probes); ++i) {
+                Float p[3] = {};
+                p[axis] = probes[i];
+                Float want = i == 0 ? PBRT_F(0.75) : PBRT_F(0.25);
+                EXPECT_TRUE(c_nanovdb_sample_index(g, p[0], p[1], p[2]) == want);
+                EXPECT_TRUE(c_nanovdb_sample_index_acc_fast(&acc, p[0], p[1], p[2]) == want);
+            }
+            c_nanovdb_free(g);
+        }
+    }
+    sys_free(raw);
+}
+
+static void test_nanovdb_stencil_precision(void) {
+    usize size;
+    u8 *raw = make_synth_nvdb_grid(1, 0, 0, 0, 0, &size);
+    for (u32 i = 0; i < 512; ++i)
+        wr_f32(raw + TEST_NVDB_VALUES + 4*i, (f32)((37*i + 19) % 113) / 13.0f);
+    CNanoVdbGrid *g = load_nvdb_fixture(raw, size);
+    sys_free(raw);
+    EXPECT_TRUE(g != nullptr);
+    if (!g) return;
+    CNanoVdbAccessor acc;
+    c_nanovdb_accessor_init(&acc, g);
+    // Exercise both faces of the leaf, all edge/corner fallbacks and the
+    // cached interior. Fetch each of the eight samples independently.
+    for (i32 edge = -1; edge <= 7; edge += 8) {
+        for (int mask = 0; mask < 8; ++mask) {
+            i32 x = mask & 1 ? edge : 2, y = mask & 2 ? edge : 3, z = mask & 4 ? edge : 4;
+            Float px = (Float)x + PBRT_F(0.3187), py = (Float)y + PBRT_F(0.4639), pz = (Float)z + PBRT_F(0.6191);
+            Float row[2];
+            for (i32 dx = 0; dx < 2; ++dx) {
+                Float col[2];
+                for (i32 dy = 0; dy < 2; ++dy) {
+                    Float a = c_nanovdb_get_voxel(g, x+dx, y+dy, z);
+                    Float b = c_nanovdb_get_voxel(g, x+dx, y+dy, z+1);
+                    col[dy] = a + (pz - (Float)z) * (b - a);
+                }
+                row[dx] = col[0] + (py - (Float)y) * (col[1] - col[0]);
+            }
+            Float want = row[0] + (px - (Float)x) * (row[1] - row[0]);
+            EXPECT_TRUE(c_nanovdb_sample_index(g, px, py, pz) == want);
+            EXPECT_TRUE(c_nanovdb_sample_index_acc(&acc, px, py, pz) == want);
+            EXPECT_TRUE(c_nanovdb_sample_index_acc_fast(&acc, px, py, pz) == want);
+        }
+    }
+    c_nanovdb_free(g);
+}
+
+static void test_nanovdb_inactive_majorants(void) {
+    usize size;
+    u8 *raw = make_synth_nvdb_grid(1, 0, 1, 0, 0, &size);
+    test_nvdb_map(raw, 1, 0, 0, 0, 4096);
+    for (int a = 0; a < 3; ++a) wr_i32(raw + 748 + 4*a, 4096);
+    // Active statistics only describe the value 1. The interpolation
+    // stencil also reads inactive values and both constant node tiles.
+    wr_f32(raw + TEST_NVDB_VALUES + 4 * (4 << 6), 7);
+    wr_f32(raw + TEST_NVDB_LOWER + 1096, 8);
+    wr_f32(raw + TEST_NVDB_UPPER + 8264, 9);
+    wr_f32(raw + 764, 10);
+    CNanoVdbGrid *g = load_nvdb_fixture(raw, size);
+    sys_free(raw);
+    EXPECT_TRUE(g != nullptr);
+    if (!g) return;
+    const Float extents[] = {6, 126, 4094, 4095};
+    for (int i = 0; i < 4; ++i) {
+        Float e = extents[i], lo[3] = {}, hi[3] = { e, e, e };
+        f32 v = 0;
+        c_nanovdb_build_majorant_in_bounds(g, 1, 1, 1, lo, hi, &v);
+        EXPECT_TRUE(v == (f32)(7 + i));
+    }
+    c_nanovdb_free(g);
+}
+
 static void test_nanovdb_majorant_8corner(void) {
     const char *path = "build/test_tmp/c23_test_maj_8c.nvdb";
     const f64 neg_mat[9] = {-0.5, 0.0, 0.0, 0.0, -0.5, 0.0, 0.0, 0.0, -0.5};
@@ -888,6 +989,9 @@ int c_main(int argc, char **argv) {
 #endif
     TEST_RUN(ply_real_files);
     TEST_RUN(nanovdb_synthetic_types);
+    TEST_RUN(nanovdb_signed_stencil);
+    TEST_RUN(nanovdb_stencil_precision);
+    TEST_RUN(nanovdb_inactive_majorants);
     TEST_RUN(nanovdb_majorant_8corner);
 #ifndef STUB_GZIP
     TEST_RUN(nanovdb_real_production);

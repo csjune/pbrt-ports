@@ -324,22 +324,16 @@ Float pbrt_spec_param_max_value(const PbrtSpecParam *sp) {
 
 Float pbrt_spec_param_to_photometric(const PbrtSpecParam *sp) {
     if (!sp) return PBRT_F(0.0);
-    /* Match pbrt-v4 SpectrumToPhotometric: RGBIlluminant integrates illuminant only */
-    if (sp->kind == PBRT_SP_RGB_ILLUMINANT) {
-        const RGBColorSpace *cs = sp_cs(sp);
-        f64 sum = 0.0;
-        for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
-            Float lam = PBRT_LAMBDA_MIN + (Float)k;
-            sum += (f64)pbrt_named_spectrum_eval(cs->illuminant_id, lam) * (f64)g_spec_CIE_Y[k];
-        }
-        return (Float)sum;
-    }
-    f64 sum = 0.0;
+    /* Match SpectrumToPhotometric's ordered Float inner product. RGB
+     * illuminants contribute their illuminant alone to the normalization. */
+    const RGBColorSpace *cs = sp->kind == PBRT_SP_RGB_ILLUMINANT ? sp_cs(sp) : nullptr;
+    Float sum = 0;
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         Float lam = PBRT_LAMBDA_MIN + (Float)k;
-        sum += (f64)pbrt_spec_param_eval(sp, lam) * (f64)g_spec_CIE_Y[k];
+        Float v = cs ? pbrt_named_spectrum_eval(cs->illuminant_id, lam) : pbrt_spec_param_eval(sp, lam);
+        sum += v * g_spec_CIE_Y[k];
     }
-    return (Float)sum;
+    return sum;
 }
 
 Vec3f pbrt_spec_param_to_xyz(const PbrtSpecParam *sp) {

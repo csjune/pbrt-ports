@@ -425,27 +425,15 @@ pub const SpecParam = struct {
     }
 
     pub fn toPhotometric(self: *const SpecParam) Float {
-        // Match pbrt-v4 SpectrumToPhotometric: RGBIlluminant integrates illuminant only
-        if (self.kind == .rgb_illuminant) {
-            const cs = self.resolveCs();
-            var sum: f64 = 0.0;
-            for (0..spec.n_cie_samples) |k| {
-                const lam = spec.lambda_min + @as(Float, @floatFromInt(k));
-                sum += @as(f64, @floatCast(spec.namedSpectrumEval(cs.illuminant_id, lam))) *
-                    @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
-            }
-            return if (self.scale != 1.0)
-                @floatCast(sum * @as(f64, @floatCast(self.scale)))
-            else
-                @floatCast(sum);
-        }
-        var sum: f64 = 0.0;
+        // Match SpectrumToPhotometric's ordered Float inner product.
+        const cs = if (self.kind == .rgb_illuminant) self.resolveCs() else null;
+        var sum: Float = 0;
         for (0..spec.n_cie_samples) |k| {
             const lam = spec.lambda_min + @as(Float, @floatFromInt(k));
-            sum += @as(f64, @floatCast(self.eval(lam))) *
-                @as(f64, @floatCast(spec_data.spec_CIE_Y[k]));
+            const v = if (cs) |space| spec.namedSpectrumEval(space.illuminant_id, lam) else self.eval(lam);
+            sum += v * spec_data.spec_CIE_Y[k];
         }
-        return @floatCast(sum);
+        return if (cs != null) sum * self.scale else sum;
     }
 
     pub fn toXyz(self: *const SpecParam) Vec3 {
@@ -2991,6 +2979,17 @@ fn buildSyntheticNvdb(
     fill_val: Float,
     linear_ramp: bool,
 ) !NanoVdbGrid {
+    const raw = try syntheticMediumBytes(allocator, grid_name, fill_val, linear_ramp);
+    defer allocator.free(raw);
+    return NanoVdbGrid.loadMem(allocator, raw, grid_name);
+}
+
+fn syntheticMediumBytes(
+    allocator: std.mem.Allocator,
+    grid_name: []const u8,
+    fill_val: Float,
+    linear_ramp: bool,
+) ![]u8 {
     const NVDB_MAGIC: u64 = 0x304244566f6e614e; // "NanoVDB0"
     const root_off: usize = 672 + 64;
     const upper_off: usize = root_off + 64 + 32;
@@ -2999,7 +2998,7 @@ fn buildSyntheticNvdb(
     const total_sz: usize = leaf_off + 2144;
 
     const raw = try allocator.alloc(u8, total_sz);
-    defer allocator.free(raw);
+    errdefer allocator.free(raw);
     @memset(raw, 0);
 
     std.mem.writeInt(u64, raw[0..8], NVDB_MAGIC, .little);
@@ -3055,7 +3054,165 @@ fn buildSyntheticNvdb(
         }
     }
 
-    return NanoVdbGrid.loadMem(allocator, raw, grid_name);
+    return raw;
+}
+
+const TestEvent = struct {
+    p: Vec3 = Vec3.splat(-1),
+    props: MediumProperties = .{},
+    majorant: Float = 0,
+    fn capture(e: *TestEvent, p: Vec3, props: MediumProperties, maj: SampledSpectrum, _: SampledSpectrum) bool {
+        e.* = .{ .p = p, .props = props, .majorant = maj[0] };
+        return false;
+    }
+};
+
+test "SampleT_maj preserves physical length for extreme finite directions" {
+    const t = std.testing;
+    var med = Medium.initHomogeneous(SpecParam.constant(1), SpecParam.constant(0), 1, SpecParam.constant(0), 0, 0);
+    defer med.deinit(t.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const large: Float = if (Float == f32) 0x1p90 else 0x1p650;
+    for ([_]Float{ 1, large, 1 / large, 0 }) |d| {
+        const ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, d), 0, 0);
+        var rng = PbrtRNG.init(7, 99);
+        var expected = rng;
+        var event = TestEvent{};
+        _ = sampleTMaj(&med, ray, if (d != 0) 2 / d else 1, 0.5, &rng, &swl, &event, TestEvent.capture);
+        if (d != 0) _ = expected.nextFloat();
+        try t.expectEqual(expected.state, rng.state);
+        try t.expectEqual(if (d != 0) sampling.sampleExponential(0.5, 1) else -1, event.p.z);
+    }
+    var transform = Transform.identity();
+    transform.m_inv.m[0][2] = 0x1p55;
+    transform.m_inv.m[0][3] = -0x1p55;
+    try t.expectEqual(@as(Float, 0.5), transform.applyInvPoint(Vec3.init(0.5, 0, 1)).x);
+}
+
+fn makeMediumGrid(scale: f64, offset: f64, base: f32, slope: f32, peak: bool) !NanoVdbGrid {
+    const alloc = std.testing.allocator;
+    const raw = try syntheticMediumBytes(alloc, "density", 0, false);
+    defer alloc.free(raw);
+    for (0..3) |a| {
+        const x = if (a == 0) offset else 0;
+        std.mem.writeInt(u32, raw[296 + 16 * a ..][0..4], @bitCast(@as(f32, @floatCast(scale))), .little);
+        std.mem.writeInt(u32, raw[332 + 16 * a ..][0..4], @bitCast(@as(f32, @floatCast(1 / scale))), .little);
+        std.mem.writeInt(u32, raw[368 + 4 * a ..][0..4], @bitCast(@as(f32, @floatCast(x))), .little);
+        std.mem.writeInt(u64, raw[384 + 32 * a ..][0..8], @bitCast(scale), .little);
+        std.mem.writeInt(u64, raw[456 + 32 * a ..][0..8], @bitCast(1 / scale), .little);
+        std.mem.writeInt(u64, raw[528 + 8 * a ..][0..8], @bitCast(x), .little);
+        std.mem.writeInt(u64, raw[560 + 8 * a ..][0..8], @bitCast(x), .little);
+        std.mem.writeInt(u64, raw[584 + 8 * a ..][0..8], @bitCast(x + 8 * scale), .little);
+    }
+    const values = raw[raw.len - 2048 ..];
+    if (peak) {
+        std.mem.writeInt(u32, values[4 * (7 << 3) ..][0..4], @bitCast(@as(f32, 3)), .little);
+    } else {
+        for (0..512) |i| {
+            const v = base + slope * @as(f32, @floatFromInt(i >> 6));
+            std.mem.writeInt(u32, values[4 * i ..][0..4], @bitCast(v), .little);
+        }
+    }
+    return NanoVdbGrid.loadMem(alloc, raw, "density");
+}
+
+test "NanoVDB translated density and temperature keep independent sub-voxel coordinates" {
+    const t = std.testing;
+    const offset: Float = if (Float == f32) 1 else 100000004;
+    var dg = try makeMediumGrid(0.5, offset, 1, 1, false);
+    defer dg.deinit(t.allocator);
+    var tg = try makeMediumGrid(0.5, offset + 0.125, 2000, 100, false);
+    defer tg.deinit(t.allocator);
+    var med = Medium{ .nanovdb = try NanoVdbMedium.init(t.allocator, &dg, &tg, .{
+        .sigma_a = SpecParam.constant(1),
+        .sigma_s = SpecParam.constant(1),
+        .le_scale = 2,
+    }) };
+    defer med.deinit(t.allocator);
+    try t.expectEqual(offset, med.nanovdb.bounds.pmin.x);
+    try t.expectEqual(offset + 4.125, med.nanovdb.bounds.pmax.x);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    for ([_]Float{ 0, 1 }) |i| {
+        const p = Vec3.init(offset + 1.125 + i / 4, 1, 1);
+        const d = 3.25 + i / 2;
+        const le = spec.specSplat(2) * spec.blackbodySample(2200 + i * 50, true, &swl);
+        const mp = med.samplePoint(p, &swl);
+        try t.expectEqual(d, mp.sigma_a[0]);
+        try t.expectEqual(le, mp.Le);
+        const ray = Ray.init(p, Vec3.init(1, 0, 0), 0, 0);
+        var rng = PbrtRNG.init(1, 2);
+        var event = TestEvent{};
+        _ = sampleTMaj(&med, ray, 0.001, 0, &rng, &swl, &event, TestEvent.capture);
+        try t.expectEqual(p, event.p);
+        try t.expectEqual(d, event.props.sigma_s[0]);
+        try t.expectEqual(le, event.props.Le);
+        try t.expect(event.majorant >= 2 * d);
+        for ([_]bool{ false, true }) |wave| {
+            var L = spec.specZero();
+            const beta = spec.specMake(1, 2, 3, 4);
+            const ru = spec.specMake(2, 4, 6, 8);
+            var rl = spec.specSplat(1);
+            rng = PbrtRNG.init(1, 2);
+            const hit = med.nanovdb.deltaTrackPath(ray, 0.001, 0, &rng, null, null, null, &swl, true, wave, beta, ru, &rl, &L);
+            try t.expectEqual(@as(i64, 1), hit.interactions);
+            const maj = spec.specSplat(event.majorant);
+            const avg = spec.specSplat(spec.specAvg(ru * maj / maj));
+            const want = if (wave) beta * spec.specSplat(d) * le / (maj * avg) else (beta / maj) * spec.specSplat(d) * le / avg;
+            try t.expectEqual(want, L);
+        }
+    }
+}
+
+test "NanoVDB upper halo, simultaneous cell crossings and misses preserve the RNG stream" {
+    const t = std.testing;
+    var dg = try makeMediumGrid(1.95, 0, 0, 0, true);
+    defer dg.deinit(t.allocator);
+    var med = Medium{ .nanovdb = try NanoVdbMedium.init(t.allocator, &dg, null, .{
+        .sigma_a = SpecParam.constant(1),
+        .sigma_s = SpecParam.constant(1),
+    }) };
+    defer med.deinit(t.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    const cell: Float = 1.95 / 8.0;
+    // The upper face of cell 39 maps just above 5. Its padded footprint
+    // includes (0, 7, 0) even though local density is zero.
+    for ([_]Float{ 38, 39 }) |y| {
+        const p = Vec3.init(cell / 2, (y + 0.5) * cell, cell / 2);
+        try t.expectEqual(@as(Float, 0), med.samplePoint(p, &swl).sigma_a[0]);
+        var actual = PbrtRNG.init(1, 2);
+        var expected = actual;
+        var event = TestEvent{};
+        const ray = Ray.init(p, Vec3.init(1, 0, 0), 0, 0);
+        _ = sampleTMaj(&med, ray, cell / 4, 0.001, &actual, &swl, &event, TestEvent.capture);
+        if (y == 39) _ = expected.nextFloat();
+        try t.expectEqual(expected.state, actual.state);
+        try t.expectEqual(@as(Float, if (y == 39) 6 else 0), event.majorant);
+    }
+    // Each of the two zero-length segments consumes one overshoot.
+    var voxels: [8]Float = @splat(1);
+    med.nanovdb.tracking.grid = .{ .bounds = Bounds3.init(Vec3.zero(), Vec3.splat(2)), .res = .{ 2, 2, 2 }, .voxels = &voxels };
+    med.nanovdb.tracking.sigma_a = 1e-7;
+    med.nanovdb.tracking.sigma_s = 1e-7;
+    for ([_]bool{ false, true }) |miss| {
+        const ray = Ray.init(Vec3.splat(if (miss) 3 else 0.25), Vec3.splat(1), 0, 0);
+        for (0..3) |mode| {
+            var actual = PbrtRNG.init(5, 13);
+            var expected = actual;
+            const draws = @as(usize, if (miss) 0 else 4) + @as(usize, @intFromBool(mode != 0));
+            for (0..draws) |_| _ = expected.nextFloat();
+            var tr = spec.specSplat(1);
+            var ru = tr;
+            var rl = tr;
+            if (mode == 2) {
+                try t.expect(med.ratioTrackAchromatic(ray, 1, &actual, &tr, &rl, &ru));
+            } else {
+                const hit = med.nanovdb.deltaTrackPath(ray, 1, 0.5, &actual, null, null, null, &swl, false, mode == 1, tr, ru, &rl, null);
+                try t.expectEqual(DeltaTrackStatus.unscattered, hit.status);
+                try t.expectEqual(@as(i64, 0), hit.interactions);
+            }
+            try t.expectEqual(expected.state, actual.state);
+        }
+    }
 }
 
 test "HGPhaseFunction normalization, symmetry, and sampling consistency" {

@@ -607,6 +607,161 @@ static void test_majorant_scatter_position(void) {
     pbrt_medium_destroy(&m);
 }
 
+static void test_majorant_extreme_directions(void) {
+    PbrtMedium m;
+    pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(1), pbrt_spec_param_const(0),
+                                  1, pbrt_spec_param_const(0), 0, 0);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    const Float large = sizeof(Float) == 4 ? 0x1p90 : 0x1p650;
+    const Float scales[] = {1, large, 1/large, 0};
+    for (int i = 0; i < 4; ++i) {
+        Float d = scales[i];
+        Ray ray = ray_make(vec3_splat(0), vec3(0, 0, d), 0, 0);
+        PbrtRNG actual = pbrt_rng_make(7, 99), expected = actual;
+        Vec3f p = vec3_splat(-1);
+        (void)pbrt_sample_t_maj(&m, ray, d ? 2 / d : 1, PBRT_F(0.5), &actual, &swl,
+                                capture_collision_point, &p);
+        if (d) (void)pbrt_rng_float(&expected);
+        EXPECT_TRUE(actual.state == expected.state);
+        EXPECT_TRUE(p.z == (d ? pbrt_sample_exponential(PBRT_F(0.5), 1) : -1));
+    }
+    pbrt_medium_destroy(&m);
+
+    // Inverse point transforms pair the large z term with translation.
+    Transform xf = xf_identity();
+    xf.m_inv.m[0][2] = PBRT_F(0x1p55);
+    xf.m_inv.m[0][3] = -PBRT_F(0x1p55);
+    EXPECT_TRUE(xf_inv_point(&xf, vec3(PBRT_F(0.5), 0, 1)).x == PBRT_F(0.5));
+}
+
+typedef struct NvdbFirstEvent {
+    Vec3f p;
+    PbrtMediumProps props;
+    Float majorant;
+} NvdbFirstEvent;
+
+static bool nvdb_capture_event(Vec3f p, PbrtMediumProps props, SampledSpectrum majorant,
+                               SampledSpectrum tr, void *raw) {
+    (void)tr;
+    *(NvdbFirstEvent *)raw = (NvdbFirstEvent){p, props, majorant[0]};
+    return false;
+}
+
+static CNanoVdbGrid *make_medium_grid(f64 scale, f64 tx, f32 offset, f32 slope, bool peak) {
+    const char *path = "build/test_tmp/c23_test_nvdb_medium.nvdb";
+    usize size;
+    u8 *raw = make_synth_nvdb_grid(1, 0, 0, 0, 0, &size);
+    test_nvdb_map(raw, scale, tx, 0, 0, 8 * scale);
+    if (peak) {
+        wr_f32(raw + TEST_NVDB_VALUES + 4 * (7 << 3), 3);
+    } else {
+        for (int i = 0; i < 512; ++i)
+            wr_f32(raw + TEST_NVDB_VALUES + 4*i, offset + slope * (f32)(i >> 6));
+    }
+    bool ok = sys_write_entire_file(path, raw, size);
+    sys_free(raw);
+    if (!ok) return nullptr;
+    CNanoVdbGrid *g = c_nanovdb_load(path, nullptr);
+    sys_unlink(path);
+    return g;
+}
+
+static void test_nvdb_translated_maps(void) {
+    const Float offset = sizeof(Float) == 4 ? 1 : 100000004;
+    CNanoVdbGrid *density = make_medium_grid(0.5, offset, 1, 1, false);
+    CNanoVdbGrid *temp = make_medium_grid(0.5, offset + 0.125, 2000, 100, false);
+    EXPECT_TRUE(density && temp);
+    if (!density || !temp) {
+        c_nanovdb_free(density);
+        c_nanovdb_free(temp);
+        return;
+    }
+    PbrtMedium m;
+    EXPECT_TRUE(pbrt_medium_init_nanovdb(&m, xf_identity(), density, true, temp, true,
+                pbrt_spec_param_const(1), pbrt_spec_param_const(1), 1, 0, 2, 0, 1));
+    EXPECT_TRUE(m.bounds.pmin.x == offset && m.bounds.pmax.x == offset + PBRT_F(4.125));
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    for (int i = 0; i < 2; ++i) {
+        Vec3f p = vec3(offset + PBRT_F(1.125) + (Float)i / 4, 1, 1);
+        Float d = PBRT_F(3.25) + (Float)i / 2;
+        SampledSpectrum le = 2 * pbrt_blackbody_sample((Float)(2200 + i*50), true, &swl);
+        PbrtMediumProps mp = pbrt_medium_sample_point(&m, p, &swl);
+        EXPECT_TRUE(mp.sigma_a[0] == d && spec_is_zero(mp.Le - le));
+        Ray ray = ray_make(p, vec3(1, 0, 0), 0, 0);
+        PbrtRNG rng = pbrt_rng_make(1, 2);
+        NvdbFirstEvent event = {};
+        (void)pbrt_sample_t_maj(&m, ray, PBRT_F(0.001), 0, &rng, &swl, nvdb_capture_event, &event);
+        EXPECT_TRUE(event.p.x == p.x && event.props.sigma_s[0] == d);
+        EXPECT_TRUE(spec_is_zero(event.props.Le - le));
+        EXPECT_TRUE(event.majorant >= 2 * d);
+        if (!(event.majorant > 0)) continue;
+        // Emission uses the temperature grid's independent translation.
+        for (int wave = 0; wave < 2; ++wave) {
+            PbrtTrackingHit hit;
+            SampledSpectrum L = spec_zero(), beta = spec_make(1, 2, 3, 4);
+            SampledSpectrum ru = spec_make(2, 4, 6, 8), rl = spec_splat(1);
+            rng = pbrt_rng_make(1, 2);
+            (void)pbrt_medium_nvdb_delta_track_achrom_acc(&m, ray, PBRT_F(0.001), 0, &rng,
+                nullptr, nullptr, nullptr, &swl, true, wave != 0, beta, ru, &rl, &L, &hit);
+            EXPECT_TRUE(hit.interactions == 1);
+            Float avg = spec_avg(ru * event.majorant / event.majorant);
+            SampledSpectrum want = wave ? beta * d * le / (event.majorant * avg)
+                                        : (beta / event.majorant) * d * le / avg;
+            EXPECT_TRUE(spec_is_zero(L - want));
+        }
+    }
+    pbrt_medium_destroy(&m);
+}
+
+static void test_nvdb_cell_boundaries(void) {
+    // The upper face of cell 39 maps just above index 5. The padded
+    // footprint includes (0, 7, 0) even though the local density is zero.
+    CNanoVdbGrid *density = make_medium_grid(1.95, 0, 0, 0, true);
+    EXPECT_TRUE(density != nullptr);
+    if (!density) return;
+    PbrtMedium m;
+    EXPECT_TRUE(pbrt_medium_init_nanovdb(&m, xf_identity(), density, true, nullptr, false,
+                pbrt_spec_param_const(1), pbrt_spec_param_const(1), 1, 0, 0, 0, 1));
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    const Float cell = PBRT_F(1.95) / 8;
+    for (int y = 38; y <= 39; ++y) {
+        Vec3f p = vec3(cell/2, ((Float)y + PBRT_F(0.5)) * cell, cell/2);
+        EXPECT_TRUE(pbrt_medium_sample_point(&m, p, &swl).sigma_a[0] == 0);
+        PbrtRNG actual = pbrt_rng_make(1, 2), expected = actual;
+        NvdbFirstEvent event = {};
+        Ray ray = ray_make(p, vec3(1, 0, 0), 0, 0);
+        (void)pbrt_sample_t_maj(&m, ray, cell/4, PBRT_F(0.001), &actual, &swl, nvdb_capture_event, &event);
+        if (y == 39) (void)pbrt_rng_float(&expected);
+        EXPECT_TRUE(actual.state == expected.state);
+        EXPECT_TRUE(event.majorant == (y == 39 ? 6 : 0));
+    }
+
+    // A diagonal crosses three planes at once. Both zero-length segments
+    // consume an overshoot, and Wavefront prefetches a mode even on a miss.
+    Float voxels[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    m.tracking.grid = (PbrtMajorantGrid){{vec3_splat(0), vec3_splat(2)}, {2, 2, 2}, voxels};
+    m.tracking.sigma_a = m.tracking.sigma_s = PBRT_F(1e-7);
+    for (int miss = 0; miss < 2; ++miss) {
+        Ray ray = ray_make(vec3_splat(miss ? 3 : PBRT_F(0.25)), vec3_splat(1), 0, 0);
+        for (int mode = 0; mode < 3; ++mode) {
+            PbrtRNG actual = pbrt_rng_make(5, 13), expected = actual;
+            int draws = (miss ? 0 : 4) + (mode == 0 ? 0 : 1);
+            for (int k = 0; k < draws; ++k) (void)pbrt_rng_float(&expected);
+            SampledSpectrum tr = spec_splat(1), ru = tr, rl = tr;
+            if (mode == 2) {
+                EXPECT_TRUE(pbrt_medium_nvdb_ratio_track_achrom(&m, ray, 1, &actual, &tr, &rl, &ru));
+            } else {
+                PbrtTrackingHit hit;
+                i32 rc = pbrt_medium_nvdb_delta_track_achrom_acc(&m, ray, 1, PBRT_F(0.5), &actual,
+                    nullptr, nullptr, nullptr, &swl, false, mode == 1, tr, ru, &rl, nullptr, &hit);
+                EXPECT_TRUE(rc == 0 && hit.interactions == 0);
+            }
+            EXPECT_TRUE(actual.state == expected.state);
+        }
+    }
+    pbrt_medium_destroy(&m);
+}
+
 static void test_grid_boundary_and_ray_inverse(void) {
     /* Camera ray from (0,0,0) under Translate(0,-1.6,5)^-1 gets conservative
      * translation rounding error (+|mInv[i][3]|, ISS-49), advancing rayMed.o
@@ -2158,16 +2313,7 @@ static void test_light_samplers(void) {
 static bool write_nvdb_fixture(const char *path) {
     usize size;
     u8 *g = make_synth_nvdb_grid(1, 0, 5, 0, 0, &size);
-    for (int a = 0; a < 3; ++a) {
-        wr_f32(g + 296 + 16*a, 1);
-        wr_f32(g + 332 + 16*a, 1);
-        wr_f32(g + 368 + 4*a, 0);
-        wr_f64(g + 384 + 32*a, 1);
-        wr_f64(g + 456 + 32*a, 1);
-        wr_f64(g + 528 + 8*a, 0);
-        wr_f64(g + 560 + 8*a, 0);
-        wr_f64(g + 584 + 8*a, 96);
-    }
+    test_nvdb_map(g, 1, 0, 0, 0, 96);
     const f32 stencil[8] = {0.1f, 0.7f, 0.3f, 0.9f, 0.2f, 0.6f, 0.8f, 0.4f};
     for (int i = 0; i < 8; ++i) {
         int off = 64 * (2 + (i >> 2)) + 8 * (2 + ((i >> 1) & 1)) + 2 + (i & 1);
@@ -2734,6 +2880,9 @@ int c_main(int argc, char **argv) {
     TEST_RUN(nanovdb_bunny_cloud);
     TEST_RUN(nanovdb_explosion_fire);
     TEST_RUN(majorant_scatter_position);
+    TEST_RUN(majorant_extreme_directions);
+    TEST_RUN(nvdb_translated_maps);
+    TEST_RUN(nvdb_cell_boundaries);
     TEST_RUN(exponential_support);
     TEST_RUN(exponential_rounding);
     TEST_RUN(majorant_float_events);

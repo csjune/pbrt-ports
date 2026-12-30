@@ -19,6 +19,28 @@ static void wr_i64(u8 *p, i64 v) { memcpy(p, &v, 8); }
 static void wr_f32(u8 *p, f32 v) { memcpy(p, &v, 4); }
 static void wr_f64(u8 *p, f64 v) { memcpy(p, &v, 8); }
 
+// Offsets for the float variant below.
+enum {
+    TEST_NVDB_UPPER = 736 + 64 + 32,
+    TEST_NVDB_LOWER = TEST_NVDB_UPPER + 270400,
+    TEST_NVDB_LEAF = TEST_NVDB_LOWER + 33856,
+    TEST_NVDB_VALUES = TEST_NVDB_LEAF + 96,
+};
+
+static void test_nvdb_map(u8 *g, f64 scale, f64 tx, f64 ty, f64 tz, f64 extent) {
+    const f64 origin[3] = {tx, ty, tz};
+    for (int a = 0; a < 3; ++a) {
+        wr_f32(g + 296 + 16*a, (f32)scale);
+        wr_f32(g + 332 + 16*a, (f32)(1 / scale));
+        wr_f32(g + 368 + 4*a, (f32)origin[a]);
+        wr_f64(g + 384 + 32*a, scale);
+        wr_f64(g + 456 + 32*a, 1 / scale);
+        wr_f64(g + 528 + 8*a, origin[a]);
+        wr_f64(g + 560 + 8*a, origin[a]);
+        wr_f64(g + 584 + 8*a, origin[a] + extent);
+    }
+}
+
 // Build a minimal valid single-leaf NanoVDB grid buffer at origin (0,0,0) for any supported grid_type
 static u8 *make_synth_nvdb_grid(u32 grid_type, u8 fpn_bits_code, f32 v000, f32 v123, f32 v777, usize *out_sz) {
     bool is_dbl = (grid_type == 2);
@@ -42,22 +64,7 @@ static u8 *make_synth_nvdb_grid(u32 grid_type, u8 fpn_bits_code, f32 v000, f32 v
     wr_u32(g + 16, 32u << 21); // version 32.0.0
     wr_u32(g + 20, 2u | 4u);   // HasBBox | HasMinMax
     wr_u64(g + 32, (u64)tot);
-    // Map (identity scale 0.5, translation (1, 2, 3) -> world = 0.5*idx + (1,2,3), inv = 2*(world - (1,2,3)))
-    f32 mat[9]  = {0.5f,0,0, 0,0.5f,0, 0,0,0.5f};
-    f32 imat[9] = {2.0f,0,0, 0,2.0f,0, 0,0,2.0f};
-    f32 vec[3]  = {1.0f, 2.0f, 3.0f};
-    memcpy(g + 296, mat, 36);
-    memcpy(g + 332, imat, 36);
-    memcpy(g + 368, vec, 12);
-    for (int i = 0; i < 9; ++i) {
-        wr_f64(g + 384 + 8*i, mat[i]);
-        wr_f64(g + 456 + 8*i, imat[i]);
-    }
-    for (int i = 0; i < 3; ++i)
-        wr_f64(g + 528 + 8*i, vec[i]);
-    // World bbox: [1, 4.5] x [2, 5.5] x [3, 6.5]
-    wr_f64(g + 560, 1.0); wr_f64(g + 568, 2.0); wr_f64(g + 576, 3.0);
-    wr_f64(g + 584, 4.5); wr_f64(g + 592, 5.5); wr_f64(g + 600, 6.5);
+    test_nvdb_map(g, 0.5, 1, 2, 3, 3.5);
     wr_u32(g + 632, 2u); // FogVolume
     wr_u32(g + 636, grid_type);
 

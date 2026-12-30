@@ -1764,13 +1764,7 @@ iface_pass:
 
 chk_d:
   %hit_max = icmp sge i32 %depth, %max_depth
-  br i1 %hit_max, label %done, label %check_depth
-check_depth:
-  %first_scatter = icmp eq i32 %depth, 0
-  br i1 %first_scatter, label %check_portal, label %connect_cam
-check_portal:
-  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
-  br i1 %passes, label %connect_cam, label %done
+  br i1 %hit_max, label %done, label %connect_cam
 
 connect_cam:
   %f17_lp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
@@ -1795,6 +1789,12 @@ force_matte:
 use_material:
   %active_mats = phi ptr [ %mats, %lp_after_bump ], [ %replacement, %force_matte ]
   %active_mat_id = phi i32 [ %mat_id, %lp_after_bump ], [ 0, %force_matte ]
+  %first_scatter = icmp eq i32 %depth, 0
+  br i1 %first_scatter, label %check_portal, label %sample_cam
+check_portal:
+  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
+  br i1 %passes, label %sample_cam, label %done
+sample_cam:
   %u_c = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %depth_next = add nuw nsw i32 %depth, 1
   %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %active_mats, i32 %n_mats, i32 %active_mat_id, i32 0, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, <4 x float> %lams)

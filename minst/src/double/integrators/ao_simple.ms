@@ -1189,9 +1189,6 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                     if depth >= max_depth {
                         break
                     }
-                    if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
-                        break
-                    }
                     let f17_l: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let has_bm_le: bool = (f17_l & - 16) != 0
                     if has_bm_le {
@@ -1204,6 +1201,9 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                         diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
                         mats = forced
                         mat_id = 0
+                    }
+                    if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
+                        break
                     }
                     let depth_next: i32 = depth + 1
                     let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd, lams)

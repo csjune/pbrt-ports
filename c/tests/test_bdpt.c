@@ -247,12 +247,12 @@ static void test_portal_mis(void) {
 }
 
 static Float portal_center_1d(void *ctx) {
-    (void)ctx;
+    *(i32 *)ctx += 1;
     return .5f;
 }
 
 static Vec2f portal_center_2d(void *ctx) {
-    (void)ctx;
+    *(i32 *)ctx += 2;
     return vec2(.5f, .5f);
 }
 
@@ -293,13 +293,25 @@ static void test_portal_first_scatter(void) {
         if (!ok) return;
         PbrtLightSampler sampler;
         pbrt_light_sampler_init(&sampler, PBRT_LSAMPLER_UNIFORM, scene.lights, scene.n_lights);
-        BDPTGenericSampler fixed = {.get_1d = portal_center_1d, .get_2d = portal_center_2d, .spp = 1};
+        i32 dimensions = 0;
+        BDPTGenericSampler fixed = {.ctx = &dimensions, .get_1d = portal_center_1d,
+                                    .get_2d = portal_center_2d, .spp = 1};
         SampledWavelengths swl = pbrt_swl_sample_visible(.5f);
         PbrtBDPTVertex path[2] = {};
         i32 n = pbrt_bdpt_gen_light_subpath(&scene, &sampler, &swl, &fixed, 2, 0, path, false, nullptr);
         EXPECT_TRUE(n == cases[i].vertices);
         EXPECT_TRUE(n > 0 && path[n - 1].kind == cases[i].kind);
         if (n == 2) EXPECT_TRUE(path[1].p.z < z);
+        if (cases[i].top != fog) {
+            // GetBSDF samples a diffuse override even at a rejected surface.
+            // The independent s=1 connection must see the same next dimension.
+            EXPECT_TRUE(dimensions == 5);
+            scene.force_diffuse = true;
+            dimensions = 0;
+            n = pbrt_bdpt_gen_light_subpath(&scene, &sampler, &swl, &fixed, 2, 0, path, false, nullptr);
+            EXPECT_TRUE(n == cases[i].vertices);
+            EXPECT_TRUE(dimensions == 8);
+        }
         pbrt_light_sampler_destroy(&sampler);
         pbrt_scene_destroy(&scene);
     }

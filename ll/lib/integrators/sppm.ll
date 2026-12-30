@@ -1769,13 +1769,7 @@ ph_after_mix:
   %mp = phi ptr [ %mp0, %ph_chk_iface ], [ %mp_prm, %ph_res_mix_ok ]
   %mk = phi i32 [ %mk0, %ph_chk_iface ], [ %mk_prm, %ph_res_mix_ok ]
   %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_pass, label %check_depth
-check_depth:
-  %first_scatter = icmp eq i32 %depth, 0
-  br i1 %first_scatter, label %check_portal, label %bounce_photon
-check_portal:
-  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
-  br i1 %passes, label %bounce_photon, label %ph_next
+  br i1 %is_iface, label %iface_pass, label %bounce_photon
 
 iface_pass:
   %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
@@ -1804,6 +1798,12 @@ ph_replace:
 ph_sample:
   %ph_mats = phi ptr [ %mats, %after_ph_bump ], [ %replacement, %ph_replace ]
   %ph_id = phi i32 [ %mat_id, %after_ph_bump ], [ 0, %ph_replace ]
+  %first_scatter = icmp eq i32 %depth, 0
+  br i1 %first_scatter, label %check_portal, label %sample_photon
+check_portal:
+  %passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %lt, %struct.Vec3f %si_p)
+  br i1 %passes, label %sample_photon, label %ph_next
+sample_photon:
   %si_ns_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %si_dp_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4

@@ -644,14 +644,15 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             continue;
         }
 
-        if (bounces == 0 && emitter && !pbrt_light_accepts_first_scatter(emitter, si.p))
-            break;
-
         if (scene->force_diffuse) {
             Float uc = samp->get_1d(samp->ctx);
             Vec2f u = samp->get_2d(samp->ctx);
             pbrt_bsdf_force_diffuse(&bsdf, si.wo, uc, u);
         }
+        /* GetBSDF consumes the override samples even on a blocked portal path. */
+        if (bounces == 0 && emitter && !pbrt_light_accepts_first_scatter(emitter, si.p))
+            break;
+
         if (regularize && any_non_specular)
             pbrt_bsdf_regularize(&bsdf);
 

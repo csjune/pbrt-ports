@@ -804,15 +804,16 @@ fn bdptRandomWalk(
             continue;
         };
 
-        if (emitter) |light| {
-            if (bounces == 0 and !light.acceptsFirstScatter(si.p)) break;
-        }
-
         if (scene.force_diffuse) {
             const component = samp.get1D();
             const direction = samp.get2D();
             bsdf.forceDiffuse(si.wo, component, direction);
         }
+        // GetBSDF consumes the override samples even on a blocked portal path.
+        if (emitter) |light| {
+            if (bounces == 0 and !light.acceptsFirstScatter(si.p)) break;
+        }
+
         if (regularize and any_non_specular) {
             bsdf.regularize();
         }
@@ -2675,10 +2676,14 @@ test "bdpt portal gates the first real scattering event" {
     // Follow one axial light ray, stopping at its first real vertex. The
     // interface at z=2 is outside the z=1 window and inside the z=3 window.
     const Center = struct {
-        fn one(_: *anyopaque) Float {
+        fn one(ctx: *anyopaque) Float {
+            const dimensions: *u32 = @ptrCast(@alignCast(ctx));
+            dimensions.* += 1;
             return 0.5;
         }
-        fn two(_: *anyopaque) Vec2 {
+        fn two(ctx: *anyopaque) Vec2 {
+            const dimensions: *u32 = @ptrCast(@alignCast(ctx));
+            dimensions.* += 2;
             return Vec2.init(0.5, 0.5);
         }
     };
@@ -2713,12 +2718,22 @@ test "bdpt portal gates the first real scattering event" {
         var sampler = try lights.LightSampler.init(alloc, .uniform, scene.lights);
         defer sampler.deinit(alloc);
         var swl = spec.sampleVisibleWavelengths(0.5);
-        const fixed = BdptGenericSampler{ .ctx = &swl, .get_1d_fn = Center.one, .get_2d_fn = Center.two, .spp = 1 };
+        var dimensions: u32 = 0;
+        const fixed = BdptGenericSampler{ .ctx = &dimensions, .get_1d_fn = Center.one, .get_2d_fn = Center.two, .spp = 1 };
         var path: [2]BdptVertex = undefined;
         const n = generateLightSubpath(&scene, &sampler, &swl, &fixed, 2, 0, &path, false, null);
         try std.testing.expectEqual(case.vertices, n);
         try std.testing.expectEqual(case.kind, path[@intCast(n - 1)].kind);
         if (n == 2) try std.testing.expect(path[1].p.z < @as(Float, @floatFromInt(case.z)));
+        if (!std.mem.eql(u8, case.top, fog)) {
+            // A rejected surface still samples the override before s=1.
+            try std.testing.expectEqual(@as(u32, 5), dimensions);
+            scene.force_diffuse = true;
+            dimensions = 0;
+            const forced = generateLightSubpath(&scene, &sampler, &swl, &fixed, 2, 0, &path, false, null);
+            try std.testing.expectEqual(case.vertices, forced);
+            try std.testing.expectEqual(@as(u32, 8), dimensions);
+        }
     }
 }
 

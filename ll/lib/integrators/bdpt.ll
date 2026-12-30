@@ -3209,14 +3209,6 @@ do_bump:
 record_surf:
   %mat_id = phi i32 [ %mat_id0, %material ], [ %mat_id_rm, %resolve_mix ], [ %mat_id_r, %apply_bump ], [ %mat_id_r, %do_bump ]
   %si_p = load %struct.Vec3f, ptr %si, align 4
-  %surf_light = icmp ne ptr %emitter, null
-  %surf_first = icmp eq i32 %idx, 1
-  %surf_gate = and i1 %surf_light, %surf_first
-  br i1 %surf_gate, label %check_surface, label %record_surface
-check_surface:
-  %surf_passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %emitter, %struct.Vec3f %si_p)
-  br i1 %surf_passes, label %record_surface, label %done_cur
-record_surface:
   %si_pe_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
   %si_wo_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
   %si_n_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
@@ -3299,9 +3291,18 @@ force_matte:
   %cached = insertvalue %struct.TextureDiffs zeroinitializer, <4 x float> %rho, 0
   br label %record_bsdf
 record_bsdf:
-  %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surface ]
-  %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surface ]
-  %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surface ]
+  %active_mats = phi ptr [ %replacement, %force_matte ], [ %mats, %record_surf ]
+  %active_id = phi i32 [ 0, %force_matte ], [ %mat_id, %record_surf ]
+  %foot = phi %struct.TextureDiffs [ %cached, %force_matte ], [ %uvd, %record_surf ]
+  ; Keep GetBSDF dimensions in sync even when the first surface is rejected.
+  %surf_light = icmp ne ptr %emitter, null
+  %surf_first = icmp eq i32 %idx, 1
+  %surf_gate = and i1 %surf_light, %surf_first
+  br i1 %surf_gate, label %check_surface, label %record_surface
+check_surface:
+  %surf_passes = call i1 @pbrt_portal_accepts_first_scatter(ptr %emitter, %struct.Vec3f %si_p)
+  br i1 %surf_passes, label %record_surface, label %done_cur
+record_surface:
   %saved_uv = extractvalue %struct.TextureDiffs %foot, 0
   %saved_dx = extractvalue %struct.TextureDiffs %foot, 1
   %saved_dy = extractvalue %struct.TextureDiffs %foot, 2

@@ -1839,9 +1839,6 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             mat_id = mat_id0
         }
         let si_p: rec.Vec3f = codec.read_vec3f(si)
-        if emitter != 0 && idx == 1 && !portal.accepts_first_scatter(emitter, si_p) {
-            return idx
-        }
         let si_pe: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
@@ -1889,6 +1886,10 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             codec.write_vertex_texture_diffs(v, cached)
         } else {
             codec.write_vertex_texture_diffs(v, uvd)
+        }
+        // Keep GetBSDF dimensions in sync even when the first surface is rejected.
+        if emitter != 0 && idx == 1 && !portal.accepts_first_scatter(emitter, si_p) {
+            return idx
         }
         mem.store_i32(v + layout.BDPT_VERTEX_IS_INFINITE, 0)
         let pf_conv: f32 = vertex_convert_density(prev, pdf_fwd, v)

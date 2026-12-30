@@ -1040,9 +1040,6 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                             ro = iro
                             continue
                         }
-                        if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
-                            break
-                        }
                         if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
                             photon_swl = spectrum.swl_terminate_secondary(photon_swl)
                         }
@@ -1058,6 +1055,9 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                             diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, sampler)
                             mats = forced
                             mat_id = 0
+                        }
+                        if depth == 0 && !portal.accepts_first_scatter(lt, si_p) {
+                            break
                         }
                         let hd1: i32 = hdim + 1
                         let hd2: i32 = hdim + 2

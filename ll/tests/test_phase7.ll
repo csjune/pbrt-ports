@@ -733,19 +733,26 @@ entry:
 @scatter_case_3 = private unnamed_addr constant [442 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22spectrum sigma_a\22 [360 0 830 0] \22spectrum sigma_s\22 [360 4 830 4]\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1] \22point3 portal\22 [-1 -1 3 -1 1 3 1 1 3 1 -1 3]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22disk\22 \22float height\22 2 \22float radius\22 4\0AAttributeEnd\0AMaterial \22diffuse\22\0AShape \22disk\22 \22float radius\22 4\0A\00"
 
 declare i32 @pbrt_bdpt_gen_light_subpath(ptr, ptr, <4 x float>, ptr, ptr, ptr, i32, ptr, ptr, float, float)
-define internal float @portal_center_1d(ptr %ctx) nounwind memory(none) {
+define internal float @portal_center_1d(ptr %ctx) nounwind {
 entry:
+  %old = load i32, ptr %ctx, align 4
+  %new = add i32 %old, 1
+  store i32 %new, ptr %ctx, align 4
   ret float 0.5
 }
 
-define internal %struct.Vec2f @portal_center_2d(ptr %ctx) nounwind memory(none) {
+define internal %struct.Vec2f @portal_center_2d(ptr %ctx) nounwind {
 entry:
+  %old = load i32, ptr %ctx, align 4
+  %new = add i32 %old, 2
+  store i32 %new, ptr %ctx, align 4
   ret %struct.Vec2f { float 0.5, float 0.5 }
 }
 
 ; Trace just one axial light subpath, stopping after the first scatter.
-define internal void @check_portal_scatter(ptr %text, float %plane, i32 %expected, i32 %kind) nounwind {
+define internal void @check_portal_scatter(ptr %text, float %plane, i32 %expected, i32 %kind, i1 %surface) nounwind {
 entry:
+  %dims = alloca i32, align 4
   %sc = alloca %struct.PbrtScene, align 32
   %path = alloca [2 x %struct.BDPTVertex], align 32
   %loaded = call i1 @p7_parse_scene(ptr %sc, ptr %text, i32 0)
@@ -760,7 +767,8 @@ trace:
   store [2 x %struct.BDPTVertex] zeroinitializer, ptr %path, align 32
   %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
-  %n = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr null, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  store i32 0, ptr %dims, align 4
+  %n = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
   %count_ok = icmp eq i32 %n, %expected
   call void @p7_chk(i1 %count_ok)
   %index = sub i32 %expected, 1
@@ -768,6 +776,26 @@ trace:
   %actual = load i32, ptr %last, align 4
   %matches = icmp eq i32 %kind, %actual
   call void @p7_chk(i1 %matches)
+  br i1 %surface, label %force, label %check_point
+force:
+  ; GetBSDF consumes three dimensions before any portal rejection, so
+  ; the independent s=1 draw must start at the same dimension.
+  %normal_dims = load i32, ptr %dims, align 4
+  %five = icmp eq i32 %normal_dims, 5
+  call void @p7_chk(i1 %five)
+  %flags = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 48
+  %old = load i32, ptr %flags, align 4
+  %enabled = or i32 %old, 8
+  store i32 %enabled, ptr %flags, align 4
+  store i32 0, ptr %dims, align 4
+  %forced = call i32 @pbrt_bdpt_gen_light_subpath(ptr %sc, ptr %ls, <4 x float> %lams, ptr %dims, ptr @portal_center_1d, ptr @portal_center_2d, i32 2, ptr %path, ptr null, float 1.0, float 0.0)
+  %same = icmp eq i32 %forced, %expected
+  %forced_dims = load i32, ptr %dims, align 4
+  %eight = icmp eq i32 %forced_dims, 8
+  call void @p7_chk(i1 %same)
+  call void @p7_chk(i1 %eight)
+  br label %check_point
+check_point:
   %has_point = icmp eq i32 %expected, 2
   br i1 %has_point, label %point, label %done
 point:
@@ -787,10 +815,10 @@ entry:
   call void @pbrt_colorspace_init_builtins()
   ; The top disk is at z=2. A null boundary passes through, but a
   ; diffuse surface or an actual fog scatter must be behind the portal.
-  call void @check_portal_scatter(ptr @scatter_case_0, float 1.0, i32 1, i32 1)
-  call void @check_portal_scatter(ptr @scatter_case_1, float 1.0, i32 2, i32 2)
-  call void @check_portal_scatter(ptr @scatter_case_2, float 1.0, i32 1, i32 1)
-  call void @check_portal_scatter(ptr @scatter_case_3, float 3.0, i32 2, i32 3)
+  call void @check_portal_scatter(ptr @scatter_case_0, float 1.0, i32 1, i32 1, i1 true)
+  call void @check_portal_scatter(ptr @scatter_case_1, float 1.0, i32 2, i32 2, i1 true)
+  call void @check_portal_scatter(ptr @scatter_case_2, float 1.0, i32 1, i32 1, i1 false)
+  call void @check_portal_scatter(ptr @scatter_case_3, float 3.0, i32 2, i32 3, i1 false)
   call void @p7_end()
   ret void
 }

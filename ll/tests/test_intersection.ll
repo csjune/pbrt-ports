@@ -528,6 +528,100 @@ done:
   ret i32 %result
 }
 
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+
+declare void @pbrt_xform_scale(float, float, float, ptr)
+declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
+
+; The world-space hit remains two units away when the local ray's
+; squared length becomes subnormal, zero or infinite.
+define internal i1 @scaled_instance(i32 %power, i32 %policy) nounwind {
+entry:
+  %points = alloca [3 x %struct.Vec3f], align 16
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %proto = alloca %struct.PbrtBVH, align 16
+  %tree = alloca %struct.PbrtBVH, align 16
+  %instance = alloca %struct.PbrtInstance, align 32
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %h_exp = sub i32 1, %power
+  %scale = call float @pbrt_cpu_ldexpf(float 1.0, i32 %power)
+  %h = call float @pbrt_cpu_ldexpf(float 1.0, i32 %h_exp)
+  %a = insertvalue %struct.Vec3f { float -1.0, float -1.0, float 0.0 }, float %h, 2
+  %b = insertvalue %struct.Vec3f { float 1.0, float -1.0, float 0.0 }, float %h, 2
+  %c = insertvalue %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, float %h, 2
+  %bp = getelementptr %struct.Vec3f, ptr %points, i32 1
+  %cp = getelementptr %struct.Vec3f, ptr %points, i32 2
+  store %struct.Vec3f %a, ptr %points, align 4
+  store %struct.Vec3f %b, ptr %bp, align 4
+  store %struct.Vec3f %c, ptr %cp, align 4
+  %template = load %struct.PbrtTriMesh, ptr @slab, align 8
+  %m = insertvalue %struct.PbrtTriMesh %template, ptr %points, 2
+  store %struct.PbrtTriMesh %m, ptr %mesh, align 8
+  %built = call i32 @pbrt_bvh_build(ptr %proto, ptr %mesh, i32 1)
+  %success = icmp ne i32 %built, 0
+  br i1 %success, label %build, label %fail
+fail:
+  ret i1 false
+build:
+  %xf = getelementptr %struct.PbrtInstance, ptr %instance, i64 0, i32 1
+  %swaps = getelementptr %struct.PbrtInstance, ptr %instance, i64 0, i32 2
+  store ptr %proto, ptr %instance, align 8
+  store i32 0, ptr %swaps, align 4
+  call void @pbrt_xform_scale(float 1.0, float 1.0, float %scale, ptr %xf)
+  %ready = call i32 @pbrt_bvh_build_config(ptr %tree, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %instance, i32 1, ptr null, i32 %policy, ptr null)
+  %complete = icmp ne i32 %ready, 0
+  br i1 %complete, label %query, label %done
+query:
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %checked = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float 2.0, i32 0)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float 4.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  %valid = and i1 %checked, %found
+  br i1 %valid, label %inspect, label %release
+inspect:
+  %pp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0, i32 2
+  %wp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2, i32 2
+  %gp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3, i32 2
+  %sp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4, i32 2
+  %pos = load float, ptr %pp, align 4
+  %wo = load float, ptr %wp, align 4
+  %gn = load float, ptr %gp, align 4
+  %sn = load float, ptr %sp, align 4
+  %p_ok = fcmp oeq float %pos, 2.0
+  %w_ok = fcmp oeq float %wo, -1.0
+  %g_ok = fcmp oeq float %gn, 1.0
+  %s_ok = fcmp oeq float %sn, 1.0
+  %pw = and i1 %p_ok, %w_ok
+  %gs = and i1 %g_ok, %s_ok
+  %pass = and i1 %pw, %gs
+  br label %release
+release:
+  %ok = phi i1 [ false, %query ], [ %pass, %inspect ]
+  call void @pbrt_bvh_free(ptr %tree)
+  br label %done
+done:
+  %passed = phi i1 [ false, %build ], [ %ok, %release ]
+  call void @pbrt_bvh_free(ptr %proto)
+  ret i1 %passed
+}
+
+define internal i32 @scaled_instances(i32 %policy) nounwind {
+entry:
+  %a = call i1 @scaled_instance(i32 74, i32 %policy)
+  %b = call i1 @scaled_instance(i32 75, i32 %policy)
+  %c = call i1 @scaled_instance(i32 80, i32 %policy)
+  %d = call i1 @scaled_instance(i32 -80, i32 %policy)
+  %ab = and i1 %a, %b
+  %cd = and i1 %c, %d
+  %ok = and i1 %ab, %cd
+  %result = zext i1 %ok to i32
+  ret i32 %result
+}
+
+@bvh_scaled_name = private unnamed_addr constant [33 x i8] c"intersection/bvh_scaled_instance\00"
+@hlbvh_scaled_name = private unnamed_addr constant [35 x i8] c"intersection/hlbvh_scaled_instance\00"
+@kd_scaled_name = private unnamed_addr constant [32 x i8] c"intersection/kd_scaled_instance\00"
+
 ; Object placement and alpha cutouts must also work without the SAH builder.
 @bvh_instance_name = private unnamed_addr constant [26 x i8] c"intersection/bvh_instance\00"
 @bvh_instance_src = private unnamed_addr constant [265 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
@@ -545,6 +639,12 @@ done:
 define void @test_intersection() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  %bvh_scaled = call i32 @scaled_instances(i32 4)
+  call void @lml_test_record(ptr @bvh_scaled_name, i32 %bvh_scaled)
+  %hlbvh_scaled = call i32 @scaled_instances(i32 -3)
+  call void @lml_test_record(ptr @hlbvh_scaled_name, i32 %hlbvh_scaled)
+  %kd_scaled = call i32 @scaled_instances(i32 -4)
+  call void @lml_test_record(ptr @kd_scaled_name, i32 %kd_scaled)
   %bvh_instance = call i32 @edge_scene(ptr @bvh_instance_src, i32 0)
   call void @lml_test_record(ptr @bvh_instance_name, i32 %bvh_instance)
   %bvh_alpha = call i32 @edge_scene(ptr @bvh_alpha_src, i32 0)

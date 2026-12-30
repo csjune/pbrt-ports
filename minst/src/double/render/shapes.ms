@@ -580,7 +580,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
         dpdv = dpdv_fb
     }
     let wo: rec.Vec3f = linalg_shims.vec3_neg(rd)
-    let wo_n: rec.Vec3f = quadric_normalize(wo)
+    let wo_n: rec.Vec3f = intersection.normalize_interaction_direction(wo)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, pHit)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_ERROR, pErr)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_WO, wo_n)
@@ -1130,18 +1130,6 @@ fn quadric_length(v: rec.Vec3f) -> f64 {
     return len_value
 }
 
-fn quadric_normalize(v: rec.Vec3f) -> rec.Vec3f {
-    let l: f64 = quadric_length(v)
-    let positive: bool = l > 0.0
-    if !(positive && (l < mem.f64_from_bits(0x7ff0000000000000))) {
-        return rec.zero_vec3f()
-    }
-    let nx: f64 = v.x / l
-    let ny: f64 = v.y / l
-    let n: rec.Vec3f = linalg_shims.vec3_make(nx, ny, v.z / l)
-    return n
-}
-
 fn sphere_basic_intersect(shape: usize, ro_w: rec.Vec3f, rd_w: rec.Vec3f, tmax: f64, out_t: usize, out_p: usize, out_phi: usize) -> i32 {
     let rad: f64 = mem.load_f64(shape + layout.PBRT_SHAPE_P0)
     let zmin: f64 = mem.load_f64(shape + layout.PBRT_SHAPE_P1)
@@ -1507,9 +1495,9 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
                 let obj_i: rec.Vec3fVec3fResult = point_bounds(p_si, pe_si)
                 let render_i: rec.Vec3fVec3fResult = transform_hit_bounds(m, obj_i.a, obj_i.b)
                 let n_w0_i: rec.Vec3f = mat4_apply_normal_inline(xfp + layout.TRANSFORM_INVERSE, n_obj_i)
-                let n_w_i: rec.Vec3f = quadric_normalize(n_w0_i)
+                let n_w_i: rec.Vec3f = intersection.normalize_interaction_direction(n_w0_i)
                 let wo0_i: rec.Vec3f = linalg_shims.vec3_neg(rd)
-                let wo_i: rec.Vec3f = quadric_normalize(wo0_i)
+                let wo_i: rec.Vec3f = intersection.normalize_interaction_direction(wo0_i)
                 codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, render_i.a)
                 codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_ERROR, render_i.b)
                 codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_WO, wo_i)
@@ -1568,7 +1556,7 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
             let dvy_s: f64 = dtz * dvy0
             let dpdv_s: rec.Vec3f = linalg_shims.vec3_make(dvx_s, dvy_s, dtz * dvz1)
             let cr_s: rec.Vec3f = linalg_shims.vec3_cross(dpdu_s, dpdv_s)
-            let ns_tangent: rec.Vec3f = quadric_normalize(cr_s)
+            let ns_tangent: rec.Vec3f = intersection.normalize_interaction_direction(cr_s)
             let ns_len: f64 = linalg_shims.vec3_len_sq(ns_tangent)
             let n_s: rec.Vec3f = if ns_len > 0.0 { ns_tangent } else { p_s }
             let xy_s: rec.Vec3f = vec.with_vec3f_2(p_s, 0.0)
@@ -1661,7 +1649,7 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
             let dpdv_c: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, dz_c)
             let n_c0: rec.Vec3f = linalg_shims.vec3_make(px_c, py_c, 0.0)
             let cr_c: rec.Vec3f = linalg_shims.vec3_cross(dpdu_c, dpdv_c)
-            let n_c: rec.Vec3f = quadric_normalize(cr_c)
+            let n_c: rec.Vec3f = intersection.normalize_interaction_direction(cr_c)
             let duu_c: rec.Vec3f = linalg_shims.vec3_scale(n_c0, npm_c * pm_c)
             let dn_c: rec.Vec3fVec3fResult = quadric_normal_partials(dpdu_c, dpdv_c, n_c, duu_c, rec.zero_vec3f(), rec.zero_vec3f())
             let g3_c: f64 = float_bits.gamma(3)
@@ -1700,14 +1688,14 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
     let object: rec.Vec3fVec3fResult = point_bounds(raw_p, raw_e)
     let render: rec.Vec3fVec3fResult = transform_hit_bounds(m, object.a, object.b)
     let n_w0: rec.Vec3f = mat4_apply_normal_inline(mi_fin, n_obj)
-    let n_w: rec.Vec3f = quadric_normalize(n_w0)
+    let n_w: rec.Vec3f = intersection.normalize_interaction_direction(n_w0)
     let dpdu_w: rec.Vec3f = mat4_apply_vec_affine(m, dpdu_obj)
     let dpdv_w: rec.Vec3f = mat4_apply_vec_affine(m, dpdv_obj)
     let wo0: rec.Vec3f = linalg_shims.vec3_neg(rd)
     let wo_obj0: rec.Vec3f = mat4_apply_vec_affine(mi_fin, wo0)
-    let wo_obj: rec.Vec3f = quadric_normalize(wo_obj0)
+    let wo_obj: rec.Vec3f = intersection.normalize_interaction_direction(wo_obj0)
     let wo_w0: rec.Vec3f = mat4_apply_vec_affine(m, wo_obj)
-    let wo: rec.Vec3f = quadric_normalize(wo_w0)
+    let wo: rec.Vec3f = intersection.normalize_interaction_direction(wo_w0)
     let dndu: rec.Vec3f = mat4_apply_normal_inline(mi_fin, dn.a)
     let dndv: rec.Vec3f = mat4_apply_normal_inline(mi_fin, dn.b)
     let uv0: rec.Vec2f = rec.Vec2f { x: u_fin, y: 0.0 }

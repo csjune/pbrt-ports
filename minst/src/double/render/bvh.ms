@@ -2391,7 +2391,7 @@ fn eval_slot_sa(cb: i32, bin_nodes: usize, sub_info: usize) -> f64 {
     return area
 }
 
-// Greedy surface-area 8-way child selection with cached (sa, is_expandable) in c_sa[8]
+// Expand the largest child until the frontier fits the eight lanes.
 fn mbvh8_select_children(bin_idx: i32, bin_nodes: usize, sub_info: usize, c_bin: usize) -> i32 {
     let c_sa: usize = mem.stack(64, 16)
     let b64: i64 = bin_idx as i64
@@ -4471,7 +4471,7 @@ fn bvh_load_v3(arr: usize, idx: i32) -> rec.Vec3f {
     return v2
 }
 
-// Exact pbrt-v4 watertight Woop-Benthin-Wald scalar ray-triangle raw intersection reusing precomputed TriRayPrep.
+// Use the shared projected triangle test for unpacked geometry.
 // When out_t == null (shadow ray), skips writing out_t/b0/b1/b2 and returns 1 on hit.
 fn bvh_tri_intersect_mesh(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
     let P: usize = mem.load_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS)
@@ -4489,7 +4489,7 @@ fn bvh_tri_intersect_mesh(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec3
     return ok_value
 }
 
-// Fast Pre-SI Alpha-Cutout triangle test for mixed generic leaves (reuses precomputed TriRayPrep.)
+// Evaluate the triangle alpha before constructing its full interaction.
 fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, textures: usize, alpha_tid: i32, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
     let t_a: usize = mem.stack(8, 8)
     let b0_a: usize = mem.stack(8, 8)
@@ -4795,11 +4795,11 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_si: 
     let bounds: rec.Vec3fVec3fResult = shapes.transform_hit_bounds(m_p, p_obj, pe_obj)
     let wo_obj: rec.Vec3f = codec.read_vec3f(tmp_si + layout.SURFACE_INTERACTION_WO)
     let wo_raw: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, wo_obj)
-    let wo_w: rec.Vec3f = linalg_shims.shading_normalize(wo_raw)
+    let wo_w: rec.Vec3f = intersection.normalize_interaction_direction(wo_raw)
     let nw0: rec.Vec3f = linalg_shims.xform_apply_normal(xf_p, n_obj)
-    let n_w: rec.Vec3f = linalg_shims.shading_normalize(nw0)
+    let n_w: rec.Vec3f = intersection.normalize_interaction_direction(nw0)
     let nsw0: rec.Vec3f = linalg_shims.xform_apply_normal(xf_p, ns_obj)
-    let ns_w0: rec.Vec3f = linalg_shims.shading_normalize(nsw0)
+    let ns_w0: rec.Vec3f = intersection.normalize_interaction_direction(nsw0)
     let ndot: f64 = linalg_shims.vec3_dot(ns_w0, n_w)
     let ns_bad: bool = ndot < 0.0
     let ns_w0_neg: rec.Vec3f = linalg_shims.vec3_neg(ns_w0)

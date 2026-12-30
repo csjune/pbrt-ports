@@ -251,7 +251,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
-declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
@@ -3506,7 +3506,6 @@ ret_no:
   ret float -1.0
 }
 
-; Greedy surface-area 8-way child selection with cached (sa, is_expandable) in c_sa[8]
 ; Restore depth-first physical lane numbering after greedy expansion.
 define internal void @sort_frontier(ptr captures(none) %slots, i32 %count) nounwind {
 entry:
@@ -6306,7 +6305,7 @@ entry:
   ret <8 x float> %edge
 }
 
-; Outlined rare double-precision edge fallback (<0.01% of triangles) so t8_loop stays tiny & zero-spill!
+; Retest edge and extreme-scale candidates with the scalar intersection kernel.
 define internal float @tri8_tchk_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state, float %cur_tm0) nounwind noinline {
 entry:
   %kind = and i32 %flags, 64
@@ -6479,7 +6478,7 @@ ret_done:
   ret float %best_t_n
 }
 
-; Outlined cold scalar-lane t_chk + chk_dt + unified opaque/alpha check for 288B Tri8Verts shadow any-hit!
+; Shadow queries use the same candidate and alpha checks as closest hits.
 define internal i32 @tri8_tchk_any(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep, float %tmax) nounwind noinline {
 entry:
   %kind = and i32 %flags, 64
@@ -6817,7 +6816,7 @@ entry:
   ret %struct.Vec3f %v2
 }
 
-; Exact pbrt-v4 watertight Woop-Benthin-Wald scalar ray-triangle raw intersection reusing precomputed TriRayPrep!
+; Use the shared projected triangle test for unpacked geometry.
 ; When %out_t == null (shadow ray), skips writing out_t/b0/b1/b2 and returns 1 on hit.
 define internal i32 @bvh_tri_intersect_mesh(ptr %mesh, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
 entry:
@@ -6842,7 +6841,7 @@ entry:
   ret i32 %ok
 }
 
-; Fast Pre-SI Alpha-Cutout triangle test for mixed generic leaves (reuses precomputed TriRayPrep!)
+; Evaluate the triangle alpha before constructing its full interaction.
 define internal i32 @tri_alpha_intersect_raw(ptr %mesh, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %textures, i32 %alpha_tid, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
 entry:
   %t_a = alloca float, align 4
@@ -7342,11 +7341,11 @@ xform_hit:
   %tp2 = getelementptr %struct.SurfaceInteraction, ptr %tmp_si, i64 0, i32 2
   %wo_obj = load %struct.Vec3f, ptr %tp2, align 4
   %wo_raw = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %wo_obj)
-  %wo_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %wo_raw)
+  %wo_w = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo_raw)
   %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %n_obj)
-  %n_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nw0)
+  %n_w = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %nw0)
   %nsw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %ns_obj)
-  %ns_w0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nsw0)
+  %ns_w0 = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %nsw0)
 
   ; A mirrored instance transforms the existing normals by the inverse
   ; transpose. Only the original shape decides orientation from winding.
@@ -8272,7 +8271,7 @@ ret0:
 }
 
 ; ============================================================================
-; 8-Wide AVX2 CWBVH8 Traversal (Zero-Spill Hot Loop + Unified Inline Opaque/Alpha Tri8)
+; Eight-wide traversal with a shared opaque and alpha triangle path.
 ; ============================================================================
 
 @mbvh8_oom = private unnamed_addr constant [44 x i8] c"Out of memory growing MBVH8 traversal stack\00"
@@ -8893,7 +8892,7 @@ finish:
   ret i32 %result
 }
 
-; Specialized shadow CWBVH8 traversal: NO t0_arr, 128-entry AoS stack (1 KiB), leaf-first priority, unified inline Tri8!
+; Shadow traversal follows the binary child order and stops at the first accepted hit.
 define internal i32 @mbvh8_intersect_p_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
 entry:
   %stack_p = alloca ptr, align 8

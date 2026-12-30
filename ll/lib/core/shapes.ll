@@ -907,7 +907,7 @@ done_deriv:
   %dpdu = phi %struct.Vec3f [ %dpdu_uv, %uv_deriv ], [ %dpdu_fb, %fb_deriv ]
   %dpdv = phi %struct.Vec3f [ %dpdv_uv, %uv_deriv ], [ %dpdv_fb, %fb_deriv ]
   %wo = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_n = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %wo)
+  %wo_n = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo)
 
   %f0 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 0
   %f1 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 1
@@ -1686,26 +1686,6 @@ define internal float @quadric_length(%struct.Vec3f %v) nounwind memory(none) al
   ret float %len
 }
 
-define internal %struct.Vec3f @quadric_normalize(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
-entry:
-  %l = call float @quadric_length(%struct.Vec3f %v)
-  %positive = fcmp ogt float %l, 0.0
-  %finite = fcmp olt float %l, f0x7F800000
-  %ok = and i1 %positive, %finite
-  br i1 %ok, label %normal, label %degenerate
-normal:
-  %x = extractvalue %struct.Vec3f %v, 0
-  %y = extractvalue %struct.Vec3f %v, 1
-  %z = extractvalue %struct.Vec3f %v, 2
-  %nx = fdiv float %x, %l
-  %ny = fdiv float %y, %l
-  %nz = fdiv float %z, %l
-  %n = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz)
-  ret %struct.Vec3f %n
-degenerate:
-  ret %struct.Vec3f zeroinitializer
-}
-
 define internal i32 @sphere_basic_intersect(ptr readonly captures(none) %shape, %struct.Vec3f %ro_w, %struct.Vec3f %rd_w, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_phi) nounwind memory(argmem: readwrite) {
 entry:
   %xfp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
@@ -2173,9 +2153,9 @@ fill_sph_iface:
   %p_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 0
   %pe_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 1
   %n_w0_i = call %struct.Vec3f @mat4_apply_normal_inline(ptr %mi_i, %struct.Vec3f %n_obj_i)
-  %n_w_i = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %n_w0_i)
+  %n_w_i = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %n_w0_i)
   %wo0_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_i = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %wo0_i)
+  %wo_i = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo0_i)
   %if0 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 0
   %if1 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 1
   %if2 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 2
@@ -2265,7 +2245,7 @@ fill_sph:
   %dvz_s = fmul float %dtz, %dvz1
   %dpdv_s = call %struct.Vec3f @pbrt_vec3_make(float %dvx_s, float %dvy_s, float %dvz_s)
   %cr_s = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu_s, %struct.Vec3f %dpdv_s)
-  %ns_tangent = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %cr_s)
+  %ns_tangent = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %cr_s)
   ; Degenerate parameterizations (including a zero theta span) have no frame.
   %ns_len = call float @pbrt_vec3_len_sq(%struct.Vec3f %ns_tangent)
   %ns_ok = fcmp ogt float %ns_len, 0.0
@@ -2365,7 +2345,7 @@ fill_cyl:
   %dpdv_c = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float %dz_c)
   %n_c0 = call %struct.Vec3f @pbrt_vec3_make(float %px_c, float %py_c, float 0.0)
   %cr_c = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu_c, %struct.Vec3f %dpdv_c)
-  %n_c = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %cr_c)
+  %n_c = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %cr_c)
   %mphi2_c = fmul float %npm_c, %pm_c
   %duu_c = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n_c0, float %mphi2_c)
   %dn_c = call { %struct.Vec3f, %struct.Vec3f } @quadric_normal_partials(%struct.Vec3f %dpdu_c, %struct.Vec3f %dpdv_c, %struct.Vec3f %n_c, %struct.Vec3f %duu_c, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer)
@@ -2409,14 +2389,14 @@ finish:
   %p_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %pe_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
   %n_w0 = call %struct.Vec3f @mat4_apply_normal_inline(ptr %mi_fin, %struct.Vec3f %n_obj)
-  %n_w = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %n_w0)
+  %n_w = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %n_w0)
   %dpdu_w = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %dpdu_obj)
   %dpdv_w = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %dpdv_obj)
   %wo0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %wo_obj0 = call %struct.Vec3f @mat4_apply_vec_affine(ptr %mi_fin, %struct.Vec3f %wo0)
-  %wo_obj = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %wo_obj0)
+  %wo_obj = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo_obj0)
   %wo_w0 = call %struct.Vec3f @mat4_apply_vec_affine(ptr %m, %struct.Vec3f %wo_obj)
-  %wo = call %struct.Vec3f @quadric_normalize(%struct.Vec3f %wo_w0)
+  %wo = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %wo_w0)
   ; Like Transform::operator()(SurfaceInteraction), only normalize the
   ; surface normal. Its derivatives use the plain inverse transpose.
   %nu = extractvalue { %struct.Vec3f, %struct.Vec3f } %dn, 0

@@ -1,5 +1,4 @@
 use abi.calls as ffi
-use abi.codec
 use abi.layout
 use abi.records as rec
 use numeric.float_bits
@@ -212,10 +211,6 @@ pub fn triangle_bounds(blk: usize, group: u8) -> rec.Bounds3f {
         lanes = lanes & (lanes - 1)
     }
     return box
-}
-
-pub fn valid_lane(blk: usize, lane: usize) -> bool {
-    return nondegenerate(vertex(blk, lane), vertex(blk + layout.TRI8_VERTS_V1, lane), vertex(blk + layout.TRI8_VERTS_V2, lane))
 }
 
 pub fn normalize_interaction_direction(v: rec.Vec3f) -> rec.Vec3f {

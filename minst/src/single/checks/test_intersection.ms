@@ -207,6 +207,46 @@ fn many(count: i32, same: bool) -> bool {
     return left && right
 }
 
+// The world-space hit remains two units away when the local ray's
+// squared length becomes subnormal, zero or infinite.
+fn scaled_instance(power: i32, policy: i32) -> bool {
+    let points: usize = mem.stack(9 * 4, 16)
+    let indices: usize = mem.stack(12, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let proto: usize = mem.stack(layout.PBRT_BVH_SIZE, 16)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 16)
+    let instance: usize = mem.stack(layout.PBRT_INSTANCE_SIZE, 32)
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let scale: f32 = ffi.lml_ldexpf(one, power)
+    let h: f32 = ffi.lml_ldexpf(one, 1 - power)
+    point(points, 0, -one, -one, h)
+    point(points, 1, one, -one, h)
+    point(points, 2, zero, one, h)
+    if !build(proto, mesh, points, indices, 1) { return false }
+    mem.fill(instance, 0, layout.PBRT_INSTANCE_SIZE)
+    mem.store_usize(instance + layout.PBRT_INSTANCE_PROTOTYPE_BVH, proto)
+    vec.xform_scale(one, one, scale, instance + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+    let built: i32 = bvh.bvh_build_config(tree, 0, 0, 0, 0, 0, 0, instance, 1, 0, policy, 0)
+    var passed: bool = false
+    if built != 0 {
+        let ro: rec.Vec3f = rec.zero_vec3f()
+        let rd: rec.Vec3f = vec.vec3_make(zero, zero, one)
+        if check_ray(tree, ro, rd, 2.0 as f32, 0) && bvh.bvh_intersect(tree, ro, rd, 4.0 as f32, si) != 0 {
+            let z: usize = 2 * 4
+            let pos: f32 = mem.load_f32(si + layout.SURFACE_INTERACTION_P + z)
+            let wo: f32 = mem.load_f32(si + layout.SURFACE_INTERACTION_WO + z)
+            let gn: f32 = mem.load_f32(si + layout.SURFACE_INTERACTION_NORMAL + z)
+            let sn: f32 = mem.load_f32(si + layout.SURFACE_INTERACTION_SHADING_NORMAL + z)
+            passed = pos == 2.0 as f32 && wo == -one && gn == one && sn == one
+        }
+        bvh.bvh_free(tree)
+    }
+    bvh.bvh_free(proto)
+    return passed
+}
+
 // The squared length underflows, but the ray reaches the triangle at t=2.
 fn tiny_direction() -> bool {
     let points: usize = mem.stack(9 * 4, 16)
@@ -294,6 +334,13 @@ fn edge_scene(source: usize, face: i32) -> bool {
 
 pub fn test_intersection() {
     rgb2spec_init.colorspace_init_builtins()
+    // Test all builders against the same world-space queries.
+    let bvh_scaled: bool = scaled_instance(74, 4) && scaled_instance(75, 4) && scaled_instance(80, 4) && scaled_instance(-80, 4)
+    ffi.lml_test_record(mem.literal("intersection/bvh_scaled_instance"), bvh_scaled as i32)
+    let hlbvh_scaled: bool = scaled_instance(74, -3) && scaled_instance(75, -3) && scaled_instance(80, -3) && scaled_instance(-80, -3)
+    ffi.lml_test_record(mem.literal("intersection/hlbvh_scaled_instance"), hlbvh_scaled as i32)
+    let kd_scaled: bool = scaled_instance(74, -4) && scaled_instance(75, -4) && scaled_instance(80, -4) && scaled_instance(-80, -4)
+    ffi.lml_test_record(mem.literal("intersection/kd_scaled_instance"), kd_scaled as i32)
     // Object placement and alpha cutouts must also work without the SAH builder.
     let bvh_instance: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\"\nWorldBegin\nObjectBegin \"target\"\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1 1 -1 1 0 1 1] \"integer indices\" [0 1 2]\nObjectEnd\nAttributeBegin\nScale 1 1 4\nObjectInstance \"target\"\nAttributeEnd\n")
     ffi.lml_test_record(mem.literal("intersection/bvh_instance"), edge_scene(bvh_instance, 0) as i32)

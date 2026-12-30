@@ -290,6 +290,13 @@ Only explicit RGB parameters inherit the active space. Built-in copper, spectra
 already converted to sRGB, and decoded linear sRGB image data do not. A named
 texture overrides the material literal's space when evaluating that input.
 
+Material field 26 is a nullable pointer to scene-owned spectral curves.
+The material occupies 224 bytes in FP32 and 368 bytes in FP64. Medium
+fields 26 and 27 borrow the optional absorption and scattering tables.
+The medium stride is 352 bytes in FP32 and 608 bytes in FP64, including
+the alignment of the 4×4 transforms. Copying either record preserves the
+references. Only the scene frees their backing storage.
+
 For coated diffuse and coated conductor, material fields 10/11 are literal
 thickness and `g`. Fields 19–23 hold the global seed, `nsamples`, `maxdepth`,
 thickness texture ID and `g` texture ID. Missing textures use -1. A zero

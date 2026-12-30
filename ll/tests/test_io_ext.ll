@@ -700,7 +700,7 @@ done:
   float, float, float, float, float,
   i32, i32, i32,
   ptr, ptr, ptr, ptr, ptr, ptr, ptr,
-  i32, float, float, float, [3 x ptr]
+  i32, float, float, float, [3 x ptr], ptr, ptr
 }
 
 declare void @lml_xform_identity(ptr) nounwind

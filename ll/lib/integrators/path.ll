@@ -23,7 +23,7 @@
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
   i32, i32, i32, i32, i32,
-  [2 x { i32, i32, float }], i32
+  [2 x { i32, i32, float }], i32, ptr
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }

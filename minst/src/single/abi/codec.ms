@@ -1071,7 +1071,7 @@ pub fn write_pbrt_light_sampler(address: usize, value: rec.PbrtLightSampler) {
 }
 
 pub fn read_pbrt_material(address: usize) -> rec.PbrtMaterial {
-    return rec.PbrtMaterial { kind: mem.load_i32(address), texture0: mem.load_i32(address + 4), texture1: mem.load_i32(address + 8), texture2: mem.load_i32(address + 12), rgb0: read_vec3f(address + 16), rgb1: read_vec3f(address + 28), rgb2: read_vec3f(address + 40), roughness_u: mem.load_f32(address + 52), roughness_v: mem.load_f32(address + 56), eta: mem.load_f32(address + 60), param0: mem.load_f32(address + 64), param1: mem.load_f32(address + 68), remap_roughness: mem.load_i32(address + 72), baked0: read_f32_array4(address + 76), baked1: read_f32_array4(address + 92), baked2: read_f32_array4(address + 108), baked3: read_f32_array4(address + 124), baked_flags: mem.load_i32(address + 140), rgb_spaces: read_addr_array3(address + 144), seed: mem.load_i32(address + 168), sample_count: mem.load_i32(address + 172), max_depth: mem.load_i32(address + 176), texture3: mem.load_i32(address + 180), texture4: mem.load_i32(address + 184), layer_params: read_i32_i32_f32_result_array2(address + 188), layer_flags: mem.load_i32(address + 212) }
+    return rec.PbrtMaterial { kind: mem.load_i32(address), texture0: mem.load_i32(address + 4), texture1: mem.load_i32(address + 8), texture2: mem.load_i32(address + 12), rgb0: read_vec3f(address + 16), rgb1: read_vec3f(address + 28), rgb2: read_vec3f(address + 40), roughness_u: mem.load_f32(address + 52), roughness_v: mem.load_f32(address + 56), eta: mem.load_f32(address + 60), param0: mem.load_f32(address + 64), param1: mem.load_f32(address + 68), remap_roughness: mem.load_i32(address + 72), baked0: read_f32_array4(address + 76), baked1: read_f32_array4(address + 92), baked2: read_f32_array4(address + 108), baked3: read_f32_array4(address + 124), baked_flags: mem.load_i32(address + 140), rgb_spaces: read_addr_array3(address + 144), seed: mem.load_i32(address + 168), sample_count: mem.load_i32(address + 172), max_depth: mem.load_i32(address + 176), texture3: mem.load_i32(address + 180), texture4: mem.load_i32(address + 184), layer_params: read_i32_i32_f32_result_array2(address + 188), layer_flags: mem.load_i32(address + 212), spectra: mem.load_usize(address + 216) }
 }
 
 pub fn write_pbrt_material(address: usize, value: rec.PbrtMaterial) {
@@ -1101,6 +1101,7 @@ pub fn write_pbrt_material(address: usize, value: rec.PbrtMaterial) {
     mem.store_i32(address + 184, value.texture4)
     write_i32_i32_f32_result_array2(address + 188, value.layer_params)
     mem.store_i32(address + 212, value.layer_flags)
+    mem.store_usize(address + 216, value.spectra)
 }
 
 pub fn read_pbrt_prepared_bsdf(address: usize) -> rec.PbrtPreparedBSDF {

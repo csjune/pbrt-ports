@@ -36,7 +36,7 @@
   float, float, float, float, float,
   i32, i32, i32,
   ptr, ptr, ptr, ptr, ptr, ptr, ptr,
-  i32, float, float, float, [3 x ptr]
+  i32, float, float, float, [3 x ptr], ptr, ptr
 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
@@ -47,7 +47,7 @@
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
   i32, i32, i32, i32, i32,
-  [2 x { i32, i32, float }], i32
+  [2 x { i32, i32, float }], i32, ptr
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }

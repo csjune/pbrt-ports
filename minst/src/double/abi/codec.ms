@@ -1024,7 +1024,7 @@ pub fn write_pbrt_light_sampler(address: usize, value: rec.PbrtLightSampler) {
 }
 
 pub fn read_pbrt_material(address: usize) -> rec.PbrtMaterial {
-    return rec.PbrtMaterial { kind: mem.load_i32(address), texture0: mem.load_i32(address + 4), texture1: mem.load_i32(address + 8), texture2: mem.load_i32(address + 12), rgb0: read_vec3f(address + 16), rgb1: read_vec3f(address + 40), rgb2: read_vec3f(address + 64), roughness_u: mem.load_f64(address + 88), roughness_v: mem.load_f64(address + 96), eta: mem.load_f64(address + 104), param0: mem.load_f64(address + 112), param1: mem.load_f64(address + 120), remap_roughness: mem.load_i32(address + 128), baked0: read_f64_array4(address + 136), baked1: read_f64_array4(address + 168), baked2: read_f64_array4(address + 200), baked3: read_f64_array4(address + 232), baked_flags: mem.load_i32(address + 264), rgb_spaces: read_addr_array3(address + 272), seed: mem.load_i32(address + 296), sample_count: mem.load_i32(address + 300), max_depth: mem.load_i32(address + 304), texture3: mem.load_i32(address + 308), texture4: mem.load_i32(address + 312), layer_params: read_i32_i32_f64_result_array2(address + 320), layer_flags: mem.load_i32(address + 352) }
+    return rec.PbrtMaterial { kind: mem.load_i32(address), texture0: mem.load_i32(address + 4), texture1: mem.load_i32(address + 8), texture2: mem.load_i32(address + 12), rgb0: read_vec3f(address + 16), rgb1: read_vec3f(address + 40), rgb2: read_vec3f(address + 64), roughness_u: mem.load_f64(address + 88), roughness_v: mem.load_f64(address + 96), eta: mem.load_f64(address + 104), param0: mem.load_f64(address + 112), param1: mem.load_f64(address + 120), remap_roughness: mem.load_i32(address + 128), baked0: read_f64_array4(address + 136), baked1: read_f64_array4(address + 168), baked2: read_f64_array4(address + 200), baked3: read_f64_array4(address + 232), baked_flags: mem.load_i32(address + 264), rgb_spaces: read_addr_array3(address + 272), seed: mem.load_i32(address + 296), sample_count: mem.load_i32(address + 300), max_depth: mem.load_i32(address + 304), texture3: mem.load_i32(address + 308), texture4: mem.load_i32(address + 312), layer_params: read_i32_i32_f64_result_array2(address + 320), layer_flags: mem.load_i32(address + 352), spectra: mem.load_usize(address + 360) }
 }
 
 pub fn write_pbrt_material(address: usize, value: rec.PbrtMaterial) {
@@ -1054,10 +1054,11 @@ pub fn write_pbrt_material(address: usize, value: rec.PbrtMaterial) {
     mem.store_i32(address + 312, value.texture4)
     write_i32_i32_f64_result_array2(address + 320, value.layer_params)
     mem.store_i32(address + 352, value.layer_flags)
+    mem.store_usize(address + 360, value.spectra)
 }
 
 pub fn read_pbrt_medium(address: usize) -> rec.PbrtMedium {
-    return rec.PbrtMedium { kind: mem.load_i32(address), render_from_medium: read_transform(address + 32), bounds: read_bounds3f(address + 288), sigma_a_rgb: read_vec3f(address + 336), sigma_s_rgb: read_vec3f(address + 360), le_rgb: read_vec3f(address + 384), sigma_scale: mem.load_f64(address + 408), le_scale: mem.load_f64(address + 416), g: mem.load_f64(address + 424), temperature_offset: mem.load_f64(address + 432), temperature_scale: mem.load_f64(address + 440), nx: mem.load_i32(address + 448), ny: mem.load_i32(address + 452), nz: mem.load_i32(address + 456), density: mem.load_usize(address + 464), temperature: mem.load_usize(address + 472), emission_scale: mem.load_usize(address + 480), sigma_a_grid: mem.load_usize(address + 488), sigma_s_grid: mem.load_usize(address + 496), le_grid: mem.load_usize(address + 504), majorant_grid: mem.load_usize(address + 512), is_emissive: mem.load_i32(address + 520), cloud_density: mem.load_f64(address + 528), cloud_wispiness: mem.load_f64(address + 536), cloud_frequency: mem.load_f64(address + 544), rgb_spaces: read_addr_array3(address + 552) }
+    return rec.PbrtMedium { kind: mem.load_i32(address), render_from_medium: read_transform(address + 32), bounds: read_bounds3f(address + 288), sigma_a_rgb: read_vec3f(address + 336), sigma_s_rgb: read_vec3f(address + 360), le_rgb: read_vec3f(address + 384), sigma_scale: mem.load_f64(address + 408), le_scale: mem.load_f64(address + 416), g: mem.load_f64(address + 424), temperature_offset: mem.load_f64(address + 432), temperature_scale: mem.load_f64(address + 440), nx: mem.load_i32(address + 448), ny: mem.load_i32(address + 452), nz: mem.load_i32(address + 456), density: mem.load_usize(address + 464), temperature: mem.load_usize(address + 472), emission_scale: mem.load_usize(address + 480), sigma_a_grid: mem.load_usize(address + 488), sigma_s_grid: mem.load_usize(address + 496), le_grid: mem.load_usize(address + 504), majorant_grid: mem.load_usize(address + 512), is_emissive: mem.load_i32(address + 520), cloud_density: mem.load_f64(address + 528), cloud_wispiness: mem.load_f64(address + 536), cloud_frequency: mem.load_f64(address + 544), rgb_spaces: read_addr_array3(address + 552), sigma_a_table: mem.load_usize(address + 576), sigma_s_table: mem.load_usize(address + 584) }
 }
 
 pub fn write_pbrt_medium(address: usize, value: rec.PbrtMedium) {
@@ -1087,6 +1088,8 @@ pub fn write_pbrt_medium(address: usize, value: rec.PbrtMedium) {
     mem.store_f64(address + 536, value.cloud_wispiness)
     mem.store_f64(address + 544, value.cloud_frequency)
     write_addr_array3(address + 552, value.rgb_spaces)
+    mem.store_usize(address + 576, value.sigma_a_table)
+    mem.store_usize(address + 584, value.sigma_s_table)
 }
 
 pub fn read_pbrt_prepared_bsdf(address: usize) -> rec.PbrtPreparedBSDF {

@@ -48,7 +48,7 @@
   float, float, float, float, float,
   i32, i32, i32,
   ptr, ptr, ptr, ptr, ptr, ptr, ptr,
-  i32, float, float, float, [3 x ptr]
+  i32, float, float, float, [3 x ptr], ptr, ptr
 }
 
 ; Returned by @pbrt_medium_sample_point: sigma_a, sigma_s, Le, g

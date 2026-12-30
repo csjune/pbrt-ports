@@ -1093,7 +1093,8 @@ pub const PBRT_MATERIAL_TEXTURE3: usize = 180
 pub const PBRT_MATERIAL_TEXTURE4: usize = 184
 pub const PBRT_MATERIAL_LAYER_PARAMS: usize = 188
 pub const PBRT_MATERIAL_LAYER_FLAGS: usize = 212
-pub const PBRT_MATERIAL_SIZE: usize = 216
+pub const PBRT_MATERIAL_SPECTRA: usize = 216
+pub const PBRT_MATERIAL_SIZE: usize = 224
 
 pub const PBRT_MEDIUM_KIND: usize = 0
 pub const PBRT_MEDIUM_RENDER_FROM_MEDIUM: usize = 16
@@ -1121,7 +1122,9 @@ pub const PBRT_MEDIUM_CLOUD_DENSITY: usize = 300
 pub const PBRT_MEDIUM_CLOUD_WISPINESS: usize = 304
 pub const PBRT_MEDIUM_CLOUD_FREQUENCY: usize = 308
 pub const PBRT_MEDIUM_RGB_SPACES: usize = 312
-pub const PBRT_MEDIUM_SIZE: usize = 336
+pub const PBRT_MEDIUM_SIGMA_A_TABLE: usize = 336
+pub const PBRT_MEDIUM_SIGMA_S_TABLE: usize = 344
+pub const PBRT_MEDIUM_SIZE: usize = 352
 
 pub const PBRT_MEDIUM47_KIND: usize = 0
 pub const PBRT_MEDIUM47_RENDER_FROM_MEDIUM: usize = 16
@@ -1132,7 +1135,7 @@ pub const PBRT_MEDIUM47_LE_SCALE: usize = 208
 pub const PBRT_MEDIUM47_DENSITY: usize = 240
 pub const PBRT_MEDIUM47_MAJORANT_GRID: usize = 288
 pub const PBRT_MEDIUM47_IS_EMISSIVE: usize = 296
-pub const PBRT_MEDIUM47_SIZE: usize = 336
+pub const PBRT_MEDIUM47_SIZE: usize = 352
 
 pub const PBRT_MIP_MAP_FILTER_MODE: usize = 8
 pub const PBRT_MIP_MAP_LEVELS: usize = 16

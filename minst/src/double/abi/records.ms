@@ -1332,10 +1332,11 @@ pub type PbrtMaterial {
     pub texture4: i32
     pub layer_params: I32I32F64ResultArray2
     pub layer_flags: i32
+    pub spectra: usize
 }
 
 pub fn zero_pbrt_material() -> PbrtMaterial {
-    return PbrtMaterial { kind: 0, texture0: 0, texture1: 0, texture2: 0, rgb0: zero_vec3f(), rgb1: zero_vec3f(), rgb2: zero_vec3f(), roughness_u: 0.0, roughness_v: 0.0, eta: 0.0, param0: 0.0, param1: 0.0, remap_roughness: 0, baked0: zero_f64_array4(), baked1: zero_f64_array4(), baked2: zero_f64_array4(), baked3: zero_f64_array4(), baked_flags: 0, rgb_spaces: zero_addr_array3(), seed: 0, sample_count: 0, max_depth: 0, texture3: 0, texture4: 0, layer_params: zero_i32_i32_f64_result_array2(), layer_flags: 0 }
+    return PbrtMaterial { kind: 0, texture0: 0, texture1: 0, texture2: 0, rgb0: zero_vec3f(), rgb1: zero_vec3f(), rgb2: zero_vec3f(), roughness_u: 0.0, roughness_v: 0.0, eta: 0.0, param0: 0.0, param1: 0.0, remap_roughness: 0, baked0: zero_f64_array4(), baked1: zero_f64_array4(), baked2: zero_f64_array4(), baked3: zero_f64_array4(), baked_flags: 0, rgb_spaces: zero_addr_array3(), seed: 0, sample_count: 0, max_depth: 0, texture3: 0, texture4: 0, layer_params: zero_i32_i32_f64_result_array2(), layer_flags: 0, spectra: 0 }
 }
 
 pub type PbrtMedium {
@@ -1365,10 +1366,12 @@ pub type PbrtMedium {
     pub cloud_wispiness: f64
     pub cloud_frequency: f64
     pub rgb_spaces: AddrArray3
+    pub sigma_a_table: usize
+    pub sigma_s_table: usize
 }
 
 pub fn zero_pbrt_medium() -> PbrtMedium {
-    return PbrtMedium { kind: 0, render_from_medium: zero_transform(), bounds: zero_bounds3f(), sigma_a_rgb: zero_vec3f(), sigma_s_rgb: zero_vec3f(), le_rgb: zero_vec3f(), sigma_scale: 0.0, le_scale: 0.0, g: 0.0, temperature_offset: 0.0, temperature_scale: 0.0, nx: 0, ny: 0, nz: 0, density: 0, temperature: 0, emission_scale: 0, sigma_a_grid: 0, sigma_s_grid: 0, le_grid: 0, majorant_grid: 0, is_emissive: 0, cloud_density: 0.0, cloud_wispiness: 0.0, cloud_frequency: 0.0, rgb_spaces: zero_addr_array3() }
+    return PbrtMedium { kind: 0, render_from_medium: zero_transform(), bounds: zero_bounds3f(), sigma_a_rgb: zero_vec3f(), sigma_s_rgb: zero_vec3f(), le_rgb: zero_vec3f(), sigma_scale: 0.0, le_scale: 0.0, g: 0.0, temperature_offset: 0.0, temperature_scale: 0.0, nx: 0, ny: 0, nz: 0, density: 0, temperature: 0, emission_scale: 0, sigma_a_grid: 0, sigma_s_grid: 0, le_grid: 0, majorant_grid: 0, is_emissive: 0, cloud_density: 0.0, cloud_wispiness: 0.0, cloud_frequency: 0.0, rgb_spaces: zero_addr_array3(), sigma_a_table: 0, sigma_s_table: 0 }
 }
 
 pub type PbrtPreparedBSDF {

@@ -2321,7 +2321,7 @@ def patch_test_main_ll(text: str) -> str:
   double, double, double, double, double,
   i32, i32, i32,
   ptr, ptr, ptr, ptr, ptr, ptr, ptr,
-  i32, double, double, double, [3 x ptr]
+  i32, double, double, double, [3 x ptr], ptr, ptr
 }}
 %struct.MediumProps = type {{ <4 x double>, <4 x double>, <4 x double>, double }}
 %struct.MajorantSeg = type {{ double, double, <4 x double>, i32 }}
@@ -2405,7 +2405,7 @@ declare i32 @pbrt_parse_scene_file(ptr, ptr) nounwind
   double, double, double, double, double, i32,
   [4 x double], [4 x double], [4 x double], [4 x double], i32, [3 x ptr],
   i32, i32, i32, i32, i32,
-  [2 x {{ i32, i32, double }}], i32
+  [2 x {{ i32, i32, double }}], i32, ptr
 }}
 %struct.BSDFSample = type {{ <4 x double>, %struct.Vec3f, double, i32, double }}
 %struct.PbrtFilter = type {{ i32, double, double, double, double }}

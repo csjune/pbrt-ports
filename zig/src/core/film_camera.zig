@@ -912,13 +912,12 @@ pub const FilterSampler = struct {
 };
 
 inline fn gaussian1d(x: Float, sigma: Float, edge: Float) Float {
-    const arg: f32 = @floatCast(-(x * x) / (2.0 * sigma * sigma));
-    const fe: Float = @floatCast(vm.fastExp(arg));
+    const fe = vm.fastExp(-(x * x) / (2.0 * sigma * sigma));
     return 1.0 / m.cfSqrt(2.0 * types.pi * sigma * sigma) * fe - edge;
 }
 
 inline fn gaussianIntegral1d(x0: Float, x1: Float, sigma: Float) Float {
-    const denom = types.sqrt2 * sigma;
+    const denom = @as(Float, 1.414213562373095) * sigma;
     return 0.5 * (m.cfErf(x1 / denom) - m.cfErf(x0 / denom));
 }
 
@@ -1380,6 +1379,7 @@ pub const Film = struct {
     sensor: PixelSensor = .{},
     colorspace: *const RGBColorSpace = undefined,
     output_rgb_from_sensor_rgb: Mat3 = Mat3.identity(),
+    pixels_in_output_space: bool = false, // Reconstructed SPPM pixels already use output RGB.
     max_component_value: Float = types.inf,
     write_fp16: bool = true,
     render_time_sec: Float = 0.0,
@@ -1447,7 +1447,7 @@ pub const Film = struct {
             .kind = cfg.kind,
             .full_resolution = cfg.full_resolution,
             .pixel_bounds = pb,
-            .diagonal_m = diag_mm * 0.001,
+            .diagonal_m = diag_mm * @as(f32, 0.001),
             .filter = filt,
             .filter_integral = fi,
             .sensor = sensor,
@@ -1516,6 +1516,20 @@ pub const Film = struct {
         return film;
     }
 
+    /// BDPT strategy films use the same crop and calibrated sensor as the main film.
+    pub fn initMatchingRgb(allocator: std.mem.Allocator, source: *const Film) !Film {
+        var cfg = FilmConfig.default(source.full_resolution.x, source.full_resolution.y);
+        cfg.pixel_bounds = source.pixel_bounds;
+        cfg.max_component_value = source.max_component_value;
+        cfg.write_fp16 = source.write_fp16;
+        var film = try init(allocator, &cfg, &source.filter);
+        film.diagonal_m = source.diagonal_m;
+        film.sensor = source.sensor;
+        film.colorspace = source.colorspace;
+        film.output_rgb_from_sensor_rgb = source.output_rgb_from_sensor_rgb;
+        return film;
+    }
+
     pub fn deinit(self: *Film, allocator: std.mem.Allocator) void {
         self.filter.deinit(allocator);
         if (self.rgb_pixels.len > 0) allocator.free(self.rgb_pixels);
@@ -1535,6 +1549,7 @@ pub const Film = struct {
     }
 
     pub fn reset(self: *Film) void {
+        self.pixels_in_output_space = false;
         if (self.rgb_pixels.len > 0) @memset(self.rgb_pixels, .{});
         if (self.gbuf_pixels.len > 0) @memset(self.gbuf_pixels, .{});
         if (self.spec_pixels.len > 0) {
@@ -1781,7 +1796,7 @@ pub const Film = struct {
         }
     }
 
-    /// Filter-convolved thread-safe splat accumulation over ceil(p - 0.5 - r) .. floor(p - 0.5 + r).
+    /// Filter-convolved thread-safe splat accumulation.
     pub fn addSplat(
         self: *Film,
         p_film: Vec2,
@@ -1798,29 +1813,31 @@ pub const Film = struct {
             rgb = rgb.scale(self.max_component_value / max_c);
         }
 
+        // Use v4's half-open pixel convention at exact box-filter boundaries.
         const r = self.filter.radius;
-        const x0_f = m.cfCeil(p_film.x - 0.5 - r.x);
-        const y0_f = m.cfCeil(p_film.y - 0.5 - r.y);
-        const x1_f = m.cfFloor(p_film.x - 0.5 + r.x);
-        const y1_f = m.cfFloor(p_film.y - 0.5 + r.y);
+        const p = p_film.add(Vec2.init(0.5, 0.5));
+        const x0_f = m.cfFloor(p.x - r.x);
+        const y0_f = m.cfFloor(p.y - r.y);
+        const x1_f = m.cfFloor(p.x + r.x);
+        const y1_f = m.cfFloor(p.y + r.y);
         if (!m.cfIsfinite(x0_f) or !m.cfIsfinite(y0_f) or !m.cfIsfinite(x1_f) or !m.cfIsfinite(y1_f)) return;
 
-        const min_x_f: Float = @floatFromInt(self.pixel_bounds.pmin.x);
-        const min_y_f: Float = @floatFromInt(self.pixel_bounds.pmin.y);
-        const max_x_f: Float = @floatFromInt(self.pixel_bounds.pmax.x - 1);
-        const max_y_f: Float = @floatFromInt(self.pixel_bounds.pmax.y - 1);
+        const min_x_f: f64 = @floatFromInt(self.pixel_bounds.pmin.x);
+        const min_y_f: f64 = @floatFromInt(self.pixel_bounds.pmin.y);
+        const max_x_f: f64 = @floatFromInt(self.pixel_bounds.pmax.x - 1);
+        const max_y_f: f64 = @floatFromInt(self.pixel_bounds.pmax.y - 1);
         if (x1_f < min_x_f or y1_f < min_y_f or x0_f > max_x_f or y0_f > max_y_f) return;
 
-        const x0: i32 = @intFromFloat(types.fmax(x0_f, min_x_f));
-        const y0: i32 = @intFromFloat(types.fmax(y0_f, min_y_f));
-        const x1: i32 = @intFromFloat(types.fmin(x1_f, max_x_f));
-        const y1: i32 = @intFromFloat(types.fmin(y1_f, max_y_f));
+        const x0: i32 = @intFromFloat(@max(x0_f, min_x_f));
+        const y0: i32 = @intFromFloat(@max(y0_f, min_y_f));
+        const x1: i32 = @intFromFloat(@min(x1_f, max_x_f));
+        const y1: i32 = @intFromFloat(@min(y1_f, max_y_f));
         if (x0 > x1 or y0 > y1) return;
 
         var L_spec = spec.specZero();
         if (self.kind == .spectral) {
             var L = L_in;
-            const lm = spec.specMaxComp(L);
+            const lm = if (swl.secondary_terminated) L[0] else spec.specMaxComp(L);
             if (lm > self.max_component_value and lm > 0.0) {
                 L *= spec.specSplat(self.max_component_value / lm);
             }
@@ -1832,8 +1849,8 @@ pub const Film = struct {
             var px = x0;
             while (px <= x1) : (px += 1) {
                 const offset = Vec2.init(
-                    p_film.x - (@as(Float, @floatFromInt(px)) + 0.5),
-                    p_film.y - (@as(Float, @floatFromInt(py)) + 0.5),
+                    p_film.x - @as(Float, @floatFromInt(px)) - 0.5,
+                    p_film.y - @as(Float, @floatFromInt(py)) - 0.5,
                 );
                 const wt = self.filter.eval(offset);
                 if (wt == 0.0) continue;
@@ -1923,7 +1940,7 @@ pub const Film = struct {
         rgb.y = @floatCast(@as(f64, @floatCast(rgb.y)) + ss * sg / fi);
         rgb.z = @floatCast(@as(f64, @floatCast(rgb.z)) + ss * sb / fi);
 
-        return self.output_rgb_from_sensor_rgb.mulVec(rgb);
+        return if (self.pixels_in_output_space) rgb else self.output_rgb_from_sensor_rgb.mulVec(rgb);
     }
 
     pub inline fn toOutputRgb(self: *const Film, L: SampledSpectrum, swl: *const SampledWavelengths) Vec3 {
@@ -2566,6 +2583,7 @@ pub const CameraWiSample = struct {
     Wi: SampledSpectrum = spec.specZero(),
     wi: Vec3 = .{},
     pdf: Float = 0.0,
+    pdf_dir: Float = 0.0,
     p_raster: Vec2 = .{},
     p_lens: Vec3 = .{},
     n_lens: Vec3 = .{},
@@ -2643,6 +2661,48 @@ inline fn isAsciiWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
+const FrontElement = struct {
+    z: Float = 0,
+    radius: Float = 0,
+    aperture: Float = 0,
+    height: Float = 0,
+    area: Float = 0,
+
+    fn normal(self: FrontElement, p: Vec3) Vec3 {
+        if (self.radius == 0) return Vec3.init(0, 0, 1);
+        return Vec3.init(p.x / self.radius, p.y / self.radius, 1 + (p.z - self.z) / self.radius).norm();
+    }
+
+    fn sample(self: FrontElement, u: Vec2) Vec3 {
+        const d = sampling.sampleUniformDiskConcentric(u);
+        if (self.radius == 0) return Vec3.init(self.aperture * d.x, self.aperture * d.y, self.z);
+        // Area on a spherical cap is uniform in height.
+        const s = self.height * d.lenSq();
+        const k = m.cfSafeSqrt(self.height * (2 * m.cfFabs(self.radius) - s));
+        return Vec3.init(d.x * k, d.y * k, self.z - m.cfCopysign(s, self.radius));
+    }
+};
+
+pub fn builtinAperture(name: []const u8) bool {
+    for ([_][]const u8{ "square", "gaussian", "pentagon", "star" }) |shape|
+        if (std.mem.eql(u8, name, shape)) return true;
+    return false;
+}
+
+fn apertureBuiltin(p: Vec2, gaussian: bool, vertices: []const Vec2) Float {
+    if (gaussian) return @max(0, m.cfExp(-p.lenSq()) - m.cfExp(-1));
+    if (vertices.len == 0) return if (@abs(p.x) < 0.5 and @abs(p.y) < 0.5) 4 else 0;
+    var winding: i32 = 0;
+    for (vertices, 0..) |a, i| {
+        const b = vertices[(i + 1) % vertices.len];
+        const e = (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x);
+        if (a.y <= p.y) {
+            if (b.y > p.y and e > 0) winding += 1;
+        } else if (b.y <= p.y and e < 0) winding -= 1;
+    }
+    return if (winding == 0) 0 else 1;
+}
+
 pub const Camera = struct {
     kind: CameraKind = .perspective,
     render_from_camera: AnimatedTransform = .{},
@@ -2664,13 +2724,17 @@ pub const Camera = struct {
     focal_distance: Float = 0.0,
     dx_camera: Vec3 = .{},
     dy_camera: Vec3 = .{},
-    cos_total_width: Float = 0.0,
-    area_z1: Float = 0.0,
+    image_area: Float = 0.0,
 
     // Spherical
     spherical_mapping: SphericalMapping = .equirectangular,
 
     // Realistic
+    front: FrontElement = .{},
+    aperture_mask: []f32 = &.{},
+    mask_width: i32 = 0,
+    mask_height: i32 = 0,
+    mask_radius: Float = 1,
     physical_extent: Bounds2 = Bounds2.empty(),
     elements: []LensElement = &.{},
     exit_pupil_bounds: []Bounds2 = &.{},
@@ -2800,16 +2864,12 @@ pub const Camera = struct {
         cam.dx_camera = cam.camera_from_raster.applyPoint(Vec3.init(1.0, 0.0, 0.0)).sub(p0);
         cam.dy_camera = cam.camera_from_raster.applyPoint(Vec3.init(0.0, 1.0, 0.0)).sub(p0);
 
-        const r = film.filter.radius;
-        const p_corner = cam.camera_from_raster.applyPoint(Vec3.init(-r.x, -r.y, 0.0));
-        cam.cos_total_width = p_corner.norm().z;
-
         const res = film.full_resolution;
         var pmin = cam.camera_from_raster.applyPoint(Vec3.zero());
         var pmax = cam.camera_from_raster.applyPoint(Vec3.init(@floatFromInt(res.x), @floatFromInt(res.y), 0.0));
         pmin = pmin.div(pmin.z);
         pmax = pmax.div(pmax.z);
-        cam.area_z1 = m.cfFabs((pmax.x - pmin.x) * (pmax.y - pmin.y));
+        cam.image_area = m.cfFabs((pmax.x - pmin.x) * (pmax.y - pmin.y));
 
         cam.findMinDifferentials();
         return cam;
@@ -2830,10 +2890,14 @@ pub const Camera = struct {
 
         cam.dx_camera = cam.camera_from_raster.applyVec(Vec3.init(1.0, 0.0, 0.0));
         cam.dy_camera = cam.camera_from_raster.applyVec(Vec3.init(0.0, 1.0, 0.0));
-        cam.min_dir_diff_x = Vec3.zero();
-        cam.min_dir_diff_y = Vec3.zero();
-        cam.min_pos_diff_x = cam.dx_camera;
-        cam.min_pos_diff_y = cam.dy_camera;
+        const d = screen_window.diagonal();
+        cam.image_area = m.cfFabs(d.x * d.y);
+        if (lens_radius > 0) {
+            cam.findMinDifferentials();
+        } else {
+            cam.min_pos_diff_x = cam.dx_camera;
+            cam.min_pos_diff_y = cam.dy_camera;
+        }
         return cam;
     }
 
@@ -2862,6 +2926,21 @@ pub const Camera = struct {
         focus_distance: Float,
         aperture_diameter_mm: Float,
     ) !Camera {
+        return initRealistic(allocator, render_from_camera, film, shutter_open, shutter_close, medium_id, lens_params, focus_distance, aperture_diameter_mm, "");
+    }
+
+    fn initRealistic(
+        allocator: std.mem.Allocator,
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        lens_params: []const Float,
+        focus_distance: Float,
+        aperture_diameter_mm: Float,
+        aperture: []const u8,
+    ) !Camera {
         if (lens_params.len < 4 or (lens_params.len % 4) != 0) {
             return FilmError.InvalidLensData;
         }
@@ -2880,12 +2959,12 @@ pub const Camera = struct {
         const elements = try allocator.alloc(LensElement, n_elem);
         errdefer allocator.free(elements);
 
-        const req_stop_d: Float = if (aperture_diameter_mm > 0.0) (aperture_diameter_mm * 0.001) else types.inf;
+        const req_stop_d: Float = if (aperture_diameter_mm > 0.0) aperture_diameter_mm / 1000 else types.inf;
         for (0..n_elem) |idx| {
-            const curv_r = lens_params[4 * idx + 0] * 0.001;
-            const thick = lens_params[4 * idx + 1] * 0.001;
+            const curv_r = lens_params[4 * idx + 0] / 1000;
+            const thick = lens_params[4 * idx + 1] / 1000;
             const eta = lens_params[4 * idx + 2];
-            var ap_d = lens_params[4 * idx + 3] * 0.001;
+            var ap_d = lens_params[4 * idx + 3] / 1000;
             if (curv_r == 0.0 and req_stop_d < ap_d) ap_d = req_stop_d;
             elements[idx] = .{
                 .curvature_radius = curv_r,
@@ -2896,34 +2975,68 @@ pub const Camera = struct {
         }
         cam.elements = elements;
 
+        if (aperture.len != 0) {
+            cam.loadAperture(allocator, aperture) catch |err| {
+                std.debug.print("Warning: could not load aperture \"{s}\", using circular stops ({s}).\n", .{ aperture, @errorName(err) });
+            };
+        }
+        errdefer if (cam.aperture_mask.len != 0) allocator.free(cam.aperture_mask);
         if (focus_distance > 0.0) {
             if (!cam.realisticFocusThickLens(focus_distance)) {
                 return FilmError.FocusFailed;
             }
         }
 
+        const front = &cam.front;
+        front.z = cam.realisticLensFrontZ();
+        front.radius = elements[0].curvature_radius;
+        front.aperture = elements[0].aperture_radius;
+        if (front.radius == 0) {
+            front.aperture *= cam.mask_radius;
+            front.area = types.pi * types.fsqr(front.aperture);
+        } else {
+            const r = @abs(front.radius);
+            const a = @min(r, front.aperture);
+            front.aperture = a;
+            front.height = a * a / (r + m.cfSafeSqrt((r - a) * (r + a)));
+            front.area = 2 * types.pi * r * front.height;
+        }
+
         const n_bins: usize = 64;
         const pupil_bounds = try allocator.alloc(Bounds2, n_bins);
         errdefer allocator.free(pupil_bounds);
 
+        // All radial bins use the same million points on the rear plane.
+        var radius = cam.realisticRearRadius();
+        if (elements[n_elem - 1].curvature_radius == 0) radius *= @max(1, cam.mask_radius);
+        radius *= 1.5;
+        const proj = Bounds2.init(Vec2.init(-radius, -radius), Vec2.init(radius, radius));
+        const points = try allocator.alloc(Vec2, 1024 * 1024);
+        defer allocator.free(points);
+        for (points, 0..) |*p, i|
+            p.* = proj.lerp(Vec2.init(sampling.radicalInverse(0, @intCast(i)), sampling.radicalInverse(1, @intCast(i))));
         const ExitPupilCtx = struct {
             cam: *const Camera,
             diag: Float,
             n_bins: usize,
             bounds: []Bounds2,
+            points: []const Vec2,
+            expand: Float,
         };
         thread.parallelFor(n_bins, 1, ExitPupilCtx{
             .cam = &cam,
             .diag = diag,
             .n_bins = n_bins,
             .bounds = pupil_bounds,
+            .points = points,
+            .expand = 2 * proj.diagonal().len() / m.cfSqrt(@floatFromInt(points.len)),
         }, struct {
             fn work(ctx: ExitPupilCtx, start: usize, end: usize) void {
                 const nbf: Float = @floatFromInt(ctx.n_bins);
                 for (start..end) |bin| {
                     const r0 = @as(Float, @floatFromInt(bin)) / nbf * (0.5 * ctx.diag);
                     const r1 = @as(Float, @floatFromInt(bin + 1)) / nbf * (0.5 * ctx.diag);
-                    ctx.bounds[bin] = ctx.cam.realisticBoundExitPupil(r0, r1);
+                    ctx.bounds[bin] = ctx.cam.realisticBoundExitPupil(r0, r1, ctx.points, ctx.expand);
                 }
             }
         }.work);
@@ -2944,11 +3057,26 @@ pub const Camera = struct {
         focus_distance: Float,
         aperture_diameter_mm: Float,
     ) !Camera {
+        return initRealisticWithAperture(allocator, render_from_camera, film, shutter_open, shutter_close, medium_id, lens_dat_path, focus_distance, aperture_diameter_mm, "");
+    }
+
+    pub fn initRealisticWithAperture(
+        allocator: std.mem.Allocator,
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        lens_dat_path: []const u8,
+        focus_distance: Float,
+        aperture_diameter_mm: Float,
+        aperture: []const u8,
+    ) !Camera {
         const data = try fs.readFileAlloc(allocator, lens_dat_path);
         defer allocator.free(data);
         const params = try parseLensDat(allocator, data);
         defer allocator.free(params);
-        return initRealisticFromParams(
+        return initRealistic(
             allocator,
             render_from_camera,
             film,
@@ -2958,12 +3086,14 @@ pub const Camera = struct {
             params,
             focus_distance,
             aperture_diameter_mm,
+            aperture,
         );
     }
 
     pub fn deinit(self: *Camera, allocator: std.mem.Allocator) void {
         if (self.elements.len > 0) allocator.free(self.elements);
         if (self.exit_pupil_bounds.len > 0) allocator.free(self.exit_pupil_bounds);
+        if (self.aperture_mask.len > 0) allocator.free(self.aperture_mask);
         self.* = .{};
     }
 
@@ -2972,6 +3102,96 @@ pub const Camera = struct {
     }
 
     // ---------------- RealisticCamera Helpers ----------------
+
+    fn loadAperture(self: *Camera, allocator: std.mem.Allocator, name: []const u8) !void {
+        var image = codec.Image{};
+        defer image.deinit(allocator);
+        var width: usize = 256;
+        var height: usize = 256;
+        var n: usize = 0;
+        var vertices: [10]Vec2 = undefined;
+        const gaussian = std.mem.eql(u8, name, "gaussian");
+        if (std.mem.eql(u8, name, "pentagon")) {
+            const c1 = (@sqrt(@as(f32, 5)) - 1) / 4;
+            const c2 = (@sqrt(@as(f32, 5)) + 1) / 4;
+            const s1 = @sqrt(10 + 2 * @sqrt(@as(f32, 5))) / 4;
+            const s2 = @sqrt(10 - 2 * @sqrt(@as(f32, 5))) / 4;
+            n = 5;
+            vertices[0] = Vec2.init(0, 1);
+            vertices[1] = Vec2.init(s1, c1);
+            vertices[2] = Vec2.init(s2, -c2);
+            vertices[3] = Vec2.init(-s2, -c2);
+            vertices[4] = Vec2.init(-s1, c1);
+            for (vertices[0..n]) |*v| v.* = v.scale(@as(f32, 0.8));
+        } else if (std.mem.eql(u8, name, "star")) {
+            n = 10;
+            const inner = m.cfCos(vm.radians(72)) / m.cfCos(vm.radians(36));
+            for (0..n) |i| {
+                const r: Float = if (i & 1 != 0) 1 else inner;
+                const phi = types.pi * @as(Float, @floatFromInt(i)) / 5;
+                vertices[n - 1 - i] = Vec2.init(r * m.cfCos(phi), r * m.cfSin(phi));
+            }
+        } else if (!gaussian and !std.mem.eql(u8, name, "square")) {
+            image = try codec.readImage(allocator, name, .auto, 0);
+            if (image.pixels_f32 == null or (image.n_channels != 1 and image.n_channels < 3))
+                return error.InvalidAperture;
+            width = @intCast(image.width);
+            height = @intCast(image.height);
+        }
+        const mask = try allocator.alloc(f32, width * height);
+        errdefer allocator.free(mask);
+        var sum: Float = 0;
+        var max_r2: Float = 0;
+        const wf: Float = @floatFromInt(width);
+        const hf: Float = @floatFromInt(height);
+        for (0..height) |y| {
+            const src_y = height - 1 - y;
+            for (0..width) |x| {
+                const u: Float = @floatFromInt(2 * x + 1);
+                const v: Float = @floatFromInt(2 * src_y + 1);
+                const value: Float = if (image.pixels_f32) |pixels| blk: {
+                    const j = (src_y * width + x) * @as(usize, @intCast(image.n_channels));
+                    break :blk if (image.n_channels == 1) pixels[j] else (@as(Float, pixels[j]) + pixels[j + 1] + pixels[j + 2]) / 3;
+                } else apertureBuiltin(Vec2.init(-1 + u / wf, -1 + v / hf), gaussian, vertices[0..n]);
+                mask[y * width + x] = @floatCast(value);
+                sum += mask[y * width + x];
+                if (value == 0) continue;
+                // Include the bilinear footprint of a nonzero texel under rotation.
+                const dx = (@abs(u - wf) + 2) / wf;
+                const dy = (@abs(v - hf) + 2) / hf;
+                max_r2 = @max(max_r2, dx * dx + dy * dy);
+            }
+        }
+        if (!(sum > 0) or !m.cfIsfinite(sum)) return error.InvalidAperture;
+        const scale = (types.pi / 4) / (sum / @as(Float, @floatFromInt(mask.len)));
+        for (mask) |*texel| texel.* = @floatCast(texel.* * scale);
+        self.aperture_mask = mask;
+        self.mask_width = @intCast(width);
+        self.mask_height = @intCast(height);
+        self.mask_radius = vm.nextFloatUp(m.cfSqrt(max_r2));
+    }
+
+    fn apertureTexel(self: *const Camera, x: i32, y: i32) Float {
+        if (x < 0 or y < 0 or x >= self.mask_width or y >= self.mask_height) return 0;
+        return self.aperture_mask[@intCast(@as(i64, y) * self.mask_width + x)];
+    }
+
+    fn realisticStopTransmission(self: *const Camera, p: Vec3, radius: Float) Float {
+        if (!(radius > 0) or !(p.x * p.x + p.y * p.y <= types.fsqr(self.mask_radius * radius))) return 0;
+        const wf: Float = @floatFromInt(self.mask_width);
+        const hf: Float = @floatFromInt(self.mask_height);
+        const x = ((p.x / radius + 1) / 2) * wf - 0.5;
+        const y = ((p.y / radius + 1) / 2) * hf - 0.5;
+        if (!(x > -1 and y > -1 and x < wf and y < hf)) return 0;
+        const ix: i32 = @intFromFloat(@floor(x));
+        const iy: i32 = @intFromFloat(@floor(y));
+        const dx = x - @floor(x);
+        const dy = y - @floor(y);
+        return (1 - dx) * (1 - dy) * self.apertureTexel(ix, iy) +
+            dx * (1 - dy) * self.apertureTexel(ix + 1, iy) +
+            (1 - dx) * dy * self.apertureTexel(ix, iy + 1) +
+            dx * dy * self.apertureTexel(ix + 1, iy + 1);
+    }
 
     inline fn realisticLensRearZ(self: *const Camera) Float {
         return self.elements[self.elements.len - 1].thickness;
@@ -3006,8 +3226,13 @@ pub const Camera = struct {
     }
 
     /// Trace a ray in camera space from the film through the lens elements toward the scene.
-    /// Returns 1.0 on transmission, 0.0 if vignetted or totally internally reflected.
+    /// Returns the aperture transmission, or zero for a rejected ray.
     pub fn realisticTraceFromFilm(self: *const Camera, r_cam: Ray, r_out: ?*Ray) Float {
+        return self.traceFromFilm(r_cam, r_out, false);
+    }
+
+    fn traceFromFilm(self: *const Camera, r_cam: Ray, r_out: ?*Ray, bound_pupil: bool) Float {
+        var weight: Float = 1;
         var element_z: Float = 0.0;
         var r_lens = Ray.init(
             Vec3.init(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
@@ -3035,7 +3260,14 @@ pub const Camera = struct {
             }
 
             const p_hit = r_lens.at(t);
-            if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el.aperture_radius * el.aperture_radius) return 0.0;
+            if (is_stop and self.aperture_mask.len != 0 and !bound_pupil) {
+                weight *= self.realisticStopTransmission(p_hit, el.aperture_radius);
+                if (weight == 0) return 0;
+            } else {
+                var radius = el.aperture_radius;
+                if (is_stop and bound_pupil) radius *= self.mask_radius;
+                if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > radius * radius) return 0;
+            }
             r_lens.o = p_hit;
 
             if (!is_stop) {
@@ -3058,14 +3290,19 @@ pub const Camera = struct {
                 r_lens.medium_id,
             );
         }
-        return 1.0;
+        return weight;
     }
 
     /// Trace a ray in camera space from the scene through the lens elements toward the film.
     /// Returns 1.0 on transmission, 0.0 if vignetted or totally internally reflected.
     pub fn realisticTraceFromScene(self: *const Camera, r_cam: Ray, r_out: ?*Ray) Float {
+        return self.traceFromScene(r_cam, r_out, null);
+    }
+
+    fn traceFromScene(self: *const Camera, r_cam: Ray, r_out: ?*Ray, front_normal: ?Vec3) Float {
+        var weight: Float = 1;
         var element_z = -self.realisticLensFrontZ();
-        var r_lens = Ray.init(
+        var r_lens = if (front_normal == null) Transform.scale(1, 1, -1).applyRay(r_cam) else Ray.init(
             Vec3.init(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
             Vec3.init(r_cam.d.x, r_cam.d.y, -r_cam.d.z),
             r_cam.time,
@@ -3076,7 +3313,11 @@ pub const Camera = struct {
             var t: Float = 0.0;
             var n = Vec3.init(0.0, 0.0, 1.0);
             const is_stop = (el.curvature_radius == 0.0);
-            if (is_stop) {
+            if (idx == 0 and front_normal != null) {
+                // The reverse connection already lies on the front surface.
+                const normal = front_normal.?;
+                n = Vec3.init(normal.x, normal.y, -normal.z);
+            } else if (is_stop) {
                 if (r_lens.d.z == 0.0) return 0.0;
                 t = (element_z - r_lens.o.z) / r_lens.d.z;
                 if (t < 0.0) return 0.0;
@@ -3086,7 +3327,10 @@ pub const Camera = struct {
             }
 
             const p_hit = r_lens.at(t);
-            if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el.aperture_radius * el.aperture_radius) return 0.0;
+            if (is_stop and self.aperture_mask.len != 0 and front_normal != null) {
+                weight *= self.realisticStopTransmission(p_hit, el.aperture_radius);
+                if (weight == 0) return 0;
+            } else if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > types.fsqr(el.aperture_radius)) return 0.0;
             r_lens.o = p_hit;
 
             if (!is_stop) {
@@ -3110,7 +3354,7 @@ pub const Camera = struct {
                 r_lens.medium_id,
             );
         }
-        return 1.0;
+        return weight;
     }
 
     fn realisticCardinalPoints(r_in: Ray, r_out: Ray) struct { pz: Float, fz: Float } {
@@ -3123,7 +3367,7 @@ pub const Camera = struct {
 
     fn realisticFocusThickLens(self: *Camera, focus_distance: Float) bool {
         const film = self.film.?;
-        const x = 0.001 * film.diagonal_m;
+        const x = @as(f32, 0.001) * film.diagonal_m;
         var r_scene = Ray.init(
             Vec3.init(x, 0.0, self.realisticLensFrontZ() + 1.0),
             Vec3.init(0.0, 0.0, -1.0),
@@ -3153,33 +3397,20 @@ pub const Camera = struct {
         return true;
     }
 
-    fn realisticBoundExitPupil(self: *const Camera, film_x0: Float, film_x1: Float) Bounds2 {
+    fn realisticBoundExitPupil(self: *const Camera, film_x0: Float, film_x1: Float, points: []const Vec2, expand: Float) Bounds2 {
         var pupil = Bounds2.empty();
-        const n_samples: usize = 65536;
-        const rear_r = self.realisticRearRadius();
         const rear_z = self.realisticLensRearZ();
-        const proj_rear = Bounds2{
-            .pmin = Vec2.init(-1.5 * rear_r, -1.5 * rear_r),
-            .pmax = Vec2.init(1.5 * rear_r, 1.5 * rear_r),
-        };
-
-        const nsf: Float = @floatFromInt(n_samples);
-        for (0..n_samples) |idx| {
+        const nsf: Float = @floatFromInt(points.len);
+        for (points, 0..) |p_rear2, idx| {
+            if (inside(p_rear2, pupil)) continue;
             const p_film = Vec3.init(
                 types.flerp((@as(Float, @floatFromInt(idx)) + 0.5) / nsf, film_x0, film_x1),
                 0.0,
                 0.0,
             );
-            const s0 = sampling.radicalInverse(0, @intCast(idx));
-            const s1 = sampling.radicalInverse(1, @intCast(idx));
-            const p_rear2 = proj_rear.lerp(Vec2.init(s0, s1));
-            if (p_rear2.x >= pupil.pmin.x and p_rear2.x <= pupil.pmax.x and
-                p_rear2.y >= pupil.pmin.y and p_rear2.y <= pupil.pmax.y)
-                continue;
-
             const p_rear = Vec3.init(p_rear2.x, p_rear2.y, rear_z);
             const r = Ray.init(p_film, p_rear.sub(p_film), 0.0, -1);
-            if (self.realisticTraceFromFilm(r, null) > 0.0) {
+            if (self.traceFromFilm(r, null, true) > 0.0) {
                 pupil.pmin = Vec2.min(pupil.pmin, p_rear2);
                 pupil.pmax = Vec2.max(pupil.pmax, p_rear2);
             }
@@ -3187,7 +3418,6 @@ pub const Camera = struct {
 
         if (pupil.pmin.x > pupil.pmax.x or pupil.pmin.y > pupil.pmax.y) return pupil;
 
-        const expand = 2.0 * proj_rear.diagonal().len() / m.cfSqrt(nsf);
         pupil.pmin.x -= expand;
         pupil.pmin.y -= expand;
         pupil.pmax.x += expand;
@@ -3195,21 +3425,30 @@ pub const Camera = struct {
         return pupil;
     }
 
-    fn realisticSampleExitPupil(self: *const Camera, p_film: Vec2, u_lens: Vec2) RealisticExitPupilSample {
-        const film = self.film orelse return .{};
-        if (self.exit_pupil_bounds.len == 0) return .{};
-        const r_film = p_film.len();
-        const half_diag = 0.5 * film.diagonal_m;
-        const n_bins = self.exit_pupil_bounds.len;
-        const r_idx: usize = if (half_diag > 0.0) blk: {
-            const fidx = r_film / half_diag * @as(Float, @floatFromInt(n_bins));
-            if (!(fidx > 0.0)) break :blk 0;
-            const max_idx: Float = @floatFromInt(n_bins - 1);
-            if (fidx >= max_idx) break :blk n_bins - 1;
-            break :blk @intFromFloat(fidx);
-        } else 0;
+    fn realisticExitPupilBounds(self: *const Camera, r_film: Float) Bounds2 {
+        const n = self.exit_pupil_bounds.len;
+        if (n == 0 or !(r_film >= 0)) return .{};
+        const nf: Float = @floatFromInt(n);
+        const index = @min(nf, r_film / (self.film.?.diagonal_m / 2) * nf);
+        const i = @min(n - 1, @as(usize, @intFromFloat(index)));
+        const b = self.exit_pupil_bounds[i];
+        // Blend only the outer 1/16 of each radial bin toward its neighbor.
+        const width = 0.0625;
+        const f = index - @as(Float, @floatFromInt(i));
+        if (f >= width and f <= 1 - width) return b;
+        if ((f < width and i == 0) or (f >= width and i + 1 == n) or b.area() == 0) return b;
+        const neighbor = self.exit_pupil_bounds[if (f < width) i - 1 else i + 1];
+        if (neighbor.area() == 0) return b;
+        const x = @min(f, 1 - f) / width;
+        const t = x * x * (3 - 2 * x);
+        const lo = Vec2.lerp(t, Vec2.min(b.pmin, neighbor.pmin), b.pmin);
+        const hi = Vec2.lerp(t, Vec2.max(b.pmax, neighbor.pmax), b.pmax);
+        return .{ .pmin = Vec2.min(b.pmin, lo), .pmax = Vec2.max(b.pmax, hi) };
+    }
 
-        const pb = self.exit_pupil_bounds[r_idx];
+    fn realisticSampleExitPupil(self: *const Camera, p_film: Vec2, u_lens: Vec2) RealisticExitPupilSample {
+        const r_film = p_film.len();
+        const pb = self.realisticExitPupilBounds(r_film);
         const area = pb.area();
         if (!(area > 0.0)) return .{};
 
@@ -3229,9 +3468,20 @@ pub const Camera = struct {
 
     // ---------------- Ray Generation & Differentials ----------------
 
+    fn realisticDirectionPdf(self: *const Camera, cos_scene: Float, cos_film: Float, pupil_pdf: Float) Float {
+        // Conserve etendue through the lens, then factor out the front area.
+        const joint = types.fsqr(self.realisticLensRearZ()) * cos_scene * pupil_pdf /
+            (self.physical_extent.area() * types.fsqr(types.fsqr(cos_film)));
+        return joint * self.front.area;
+    }
+
     /// Generate a camera ray in render space. Returns ray weight (> 0 on success, 0 if vignetted/invalid).
     pub fn generateRay(self: *const Camera, sample: CameraSample, swl: ?*SampledWavelengths, out_ray: *Ray) Float {
         _ = swl;
+        return self.generateRayPdf(sample, out_ray, null);
+    }
+
+    fn generateRayPdf(self: *const Camera, sample: CameraSample, out_ray: *Ray, pdf_dir: ?*Float) Float {
         const film = self.film orelse return 0.0;
         const time = self.sampleTime(sample.time);
 
@@ -3274,6 +3524,8 @@ pub const Camera = struct {
                     const sc = m.cfSincos(theta);
                     dir = vm.sphericalDirection(sc.s, sc.c, phi);
                 } else {
+                    if (uv.x < -1 or uv.x > 2) uv.x -= 2 * @floor(uv.x / 2);
+                    if (uv.y < -1 or uv.y > 2) uv.y -= 2 * @floor(uv.y / 2);
                     uv = vm.wrapEqualAreaSquare(uv);
                     dir = vm.equalAreaSquareToSphere(uv);
                 }
@@ -3301,16 +3553,19 @@ pub const Camera = struct {
                 const tr_w = self.realisticTraceFromFilm(r_film, &r_cam);
                 if (tr_w == 0.0) return 0.0;
 
+                const cos_theta = r_film.d.norm().z;
+                if (pdf_dir) |pdf| {
+                    // Cache before a transform can move an edge ray outside a stop.
+                    const cos_scene = Vec3.dotNormal(r_cam.d.norm(), self.front.normal(r_cam.o));
+                    pdf.* = self.realisticDirectionPdf(cos_scene, cos_theta, eps.pdf);
+                }
                 r_cam.time = time;
                 r_cam.medium_id = self.medium_id;
                 var r_ren = self.render_from_camera.applyRay(r_cam);
                 r_ren.d = r_ren.d.norm();
                 out_ray.* = r_ren;
 
-                const cos_theta = r_film.d.norm().z;
-                const c2 = cos_theta * cos_theta;
-                const rear_z = self.realisticLensRearZ();
-                return tr_w * (c2 * c2) / (eps.pdf * rear_z * rear_z);
+                return tr_w * (types.fsqr(types.fsqr(cos_theta)) / (eps.pdf * types.fsqr(self.realisticLensRearZ())));
             },
         }
     }
@@ -3322,6 +3577,17 @@ pub const Camera = struct {
         swl: ?*SampledWavelengths,
         out_rd: *RayDiff,
     ) Float {
+        return self.generateRayDifferentialPdf(sample, swl, out_rd, null);
+    }
+
+    pub fn generateRayDifferentialPdf(
+        self: *const Camera,
+        sample: CameraSample,
+        swl: ?*SampledWavelengths,
+        out_rd: *RayDiff,
+        pdf_dir: ?*Float,
+    ) Float {
+        if (pdf_dir) |pdf| pdf.* = 0;
         if (self.film == null) return 0.0;
         const time = self.sampleTime(sample.time);
 
@@ -3370,13 +3636,10 @@ pub const Camera = struct {
                 rd.ray.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
                 rd.ray.d = p_focus.sub(rd.ray.o).norm();
 
-                const pf_x = p_cam.add(self.dx_camera).add(Vec3.init(0.0, 0.0, self.focal_distance));
-                rd.rx_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
-                rd.rx_d = pf_x.sub(rd.rx_o).norm();
-
-                const pf_y = p_cam.add(self.dy_camera).add(Vec3.init(0.0, 0.0, self.focal_distance));
-                rd.ry_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
-                rd.ry_d = pf_y.sub(rd.ry_o).norm();
+                rd.rx_o = rd.ray.o;
+                rd.ry_o = rd.ray.o;
+                rd.rx_d = p_focus.add(self.dx_camera).sub(rd.ray.o).norm();
+                rd.ry_d = p_focus.add(self.dy_camera).sub(rd.ray.o).norm();
             } else {
                 rd.rx_o = rd.ray.o.add(self.dx_camera);
                 rd.ry_o = rd.ray.o.add(self.dy_camera);
@@ -3389,21 +3652,21 @@ pub const Camera = struct {
 
         // Generic finite-difference ray differential (Spherical & Realistic, exact pbrt-v4)
         var base_ray: Ray = .{};
-        const w = self.generateRay(sample, swl, &base_ray);
+        const w = self.generateRayPdf(sample, &base_ray, pdf_dir);
         if (w <= 0.0) return 0.0;
 
         var rd = RayDiff{ .ray = base_ray, .has_diffs = false };
         var got_x = false;
         var got_y = false;
-        const eps_list = [2]Float{ 0.05, -0.05 };
+        const eps_list = [2]Float{ @as(f32, 0.05), @as(f32, -0.05) };
 
         for (eps_list) |eps| {
             var sh = sample;
             sh.p_film.x += eps;
             var rx: Ray = .{};
             if (self.generateRay(sh, swl, &rx) > 0.0) {
-                rd.rx_o = base_ray.o.add(rx.o.sub(base_ray.o).scale(1.0 / eps));
-                rd.rx_d = base_ray.d.add(rx.d.sub(base_ray.d).scale(1.0 / eps));
+                rd.rx_o = base_ray.o.add(rx.o.sub(base_ray.o).div(eps));
+                rd.rx_d = base_ray.d.add(rx.d.sub(base_ray.d).div(eps));
                 got_x = true;
                 break;
             }
@@ -3413,8 +3676,8 @@ pub const Camera = struct {
             sh.p_film.y += eps;
             var ry: Ray = .{};
             if (self.generateRay(sh, swl, &ry) > 0.0) {
-                rd.ry_o = base_ray.o.add(ry.o.sub(base_ray.o).scale(1.0 / eps));
-                rd.ry_d = base_ray.d.add(ry.d.sub(base_ray.d).scale(1.0 / eps));
+                rd.ry_o = base_ray.o.add(ry.o.sub(base_ray.o).div(eps));
+                rd.ry_d = base_ray.d.add(ry.d.sub(base_ray.d).div(eps));
                 got_y = true;
                 break;
             }
@@ -3426,95 +3689,309 @@ pub const Camera = struct {
 
     // ---------------- We / PDF_We / SampleWi (for BDPT / LightPath / MLT) ----------------
 
+    const Evaluation = struct {
+        importance: Float = 0,
+        pdf: CameraPdfWe = .{},
+        raster: Vec2 = .{},
+    };
+
+    fn inside(p: Vec2, b: Bounds2) bool {
+        return p.x >= b.pmin.x and p.x <= b.pmax.x and p.y >= b.pmin.y and p.y <= b.pmax.y;
+    }
+
+    fn originTolerance(ray: Ray) Float {
+        return vm.gamma(32) * @max(1, ray.o.abs().maxComp());
+    }
+
+    fn normalizeDirection(v: Vec3) Vec3 {
+        const len2 = v.lenSq();
+        if (len2 < std.math.floatMin(Float) or !m.cfIsfinite(len2)) {
+            const s = v.abs().maxComp();
+            if (s == 0) return v;
+            return v.div(s).norm();
+        }
+        return v.norm();
+    }
+
+    fn lensArea(self: *const Camera) Float {
+        return if (self.lens_radius != 0) types.pi * types.fsqr(self.lens_radius) else 1;
+    }
+
+    fn projectiveEval(self: *const Camera, ray: Ray) Evaluation {
+        const to_render = self.render_from_camera.interpolate(ray.time);
+        var p: Vec3 = undefined;
+        var pos: Float = undefined;
+        var dir: Float = undefined;
+        var importance: Float = undefined;
+        if (self.kind == .perspective) {
+            // A cone through one film corner can miss valid off-axis rays.
+            const c = Vec3.dot(ray.d, to_render.applyVec(Vec3.init(0, 0, 1)));
+            if (!(c > 0)) return .{};
+            const t = (if (self.lens_radius > 0) self.focal_distance else 1) / c;
+            if (!m.cfIsfinite(t)) return .{};
+            p = to_render.applyInvPoint(ray.at(t));
+            const lens_area = self.lensArea();
+            pos = 1 / lens_area;
+            dir = 1 / (self.image_area * (c * c * c));
+            importance = 1 / (self.image_area * lens_area * types.fsqr(c * c));
+        } else {
+            const o = to_render.applyInvPoint(ray.o);
+            const d = normalizeDirection(to_render.applyInvVec(ray.d));
+            const tolerance = originTolerance(ray);
+            if (@abs(o.z) > tolerance or !(self.image_area > 0)) return .{};
+            if (self.lens_radius <= 0) {
+                if (!(d.z > 0) or @abs(d.x) > vm.gamma(32) or @abs(d.y) > vm.gamma(32)) return .{};
+                p = o;
+                dir = 1;
+                pos = 1 / self.image_area;
+                importance = pos;
+            } else {
+                if (!(d.z * self.focal_distance > 0) or
+                    o.x * o.x + o.y * o.y > types.fsqr(self.lens_radius + tolerance)) return .{};
+                const t = (self.focal_distance - o.z) / d.z;
+                if (!m.cfIsfinite(t)) return .{};
+                p = o.add(d.scale(t));
+                const c = @abs(d.z);
+                pos = 1 / self.lensArea();
+                dir = types.fsqr(self.focal_distance / c) / (self.image_area * c);
+                importance = pos * dir / c;
+            }
+        }
+        const q = self.camera_from_raster.applyInvPoint(p);
+        const raster = Vec2.init(q.x, q.y);
+        if (!inside(raster, self.film.?.sampleBounds()) or !(importance > 0 and dir > 0) or
+            !m.cfIsfinite(importance) or !m.cfIsfinite(dir)) return .{ .raster = raster };
+        return .{ .importance = importance, .pdf = .{ .pdf_pos = pos, .pdf_dir = dir }, .raster = raster };
+    }
+
+    // Select one raster preimage for a splat. All preimages contribute
+    // the same Jacobian to the marginal directional density.
+    fn sphericalRaster(self: *const Camera, p: Vec2, u: Float, raster: *Vec2) Float {
+        const film = self.film.?;
+        const w: Float = @floatFromInt(film.full_resolution.x);
+        const h: Float = @floatFromInt(film.full_resolution.y);
+        const bounds = film.sampleBounds();
+        const dx = @max(-bounds.pmin.x, bounds.pmax.x - w);
+        const dy = @max(-bounds.pmin.y, bounds.pmax.y - h);
+        if (inside(p, bounds) and (dx <= 0 or (p.x > dx and p.x < w - dx)) and
+            (dy <= 0 or (p.y > dy and p.y < h - dy)))
+        {
+            raster.* = p;
+            return 1;
+        }
+
+        var origins: [4]Vec2 = undefined;
+        origins[0] = p;
+        const yp = 2 * h;
+        var xp: Float = undefined;
+        var n: usize = undefined;
+        if (self.spherical_mapping == .equirectangular) {
+            origins[1] = Vec2.init(p.x + w / 2, -p.y);
+            n = 2;
+            xp = w;
+        } else {
+            origins[1] = Vec2.init(-p.x, h - p.y);
+            origins[2] = Vec2.init(w - p.x, -p.y);
+            origins[3] = Vec2.init(p.x + w, p.y + h);
+            n = 4;
+            xp = 2 * w;
+        }
+        var count: [4]Float = undefined;
+        var nx: [4]Float = undefined;
+        var total: Float = 0;
+        for (origins[0..n], 0..) |*q, i| {
+            q.x += xp * @ceil((bounds.pmin.x - q.x) / xp);
+            q.y += yp * @ceil((bounds.pmin.y - q.y) / yp);
+            nx[i] = @floor((bounds.pmax.x - q.x) / xp) + 1;
+            const ny = @floor((bounds.pmax.y - q.y) / yp) + 1;
+            count[i] = nx[i] * ny;
+            for (origins[0..i]) |old| {
+                if (old.x == q.x and old.y == q.y) count[i] = 0;
+            }
+            total += count[i];
+        }
+        if (!(total > 0) or !m.cfIsfinite(total)) return 0;
+        var index = @min(@floor(u * total), total - 1);
+        for (origins[0..n], 0..) |origin, i| {
+            if (index < count[i]) {
+                const y = @floor(index / nx[i]);
+                const x = index - y * nx[i];
+                raster.* = origin.add(Vec2.init(x * xp, y * yp));
+                return total;
+            }
+            index -= count[i];
+        }
+        return 0;
+    }
+
+    fn sphericalEval(self: *const Camera, ray: Ray, sample_u: Float) Evaluation {
+        const to_render = self.render_from_camera.interpolate(ray.time);
+        if (to_render.applyInvPoint(ray.o).abs().maxComp() > originTolerance(ray)) return .{};
+        const w = normalizeDirection(to_render.applyInvVec(ray.d));
+        const d = Vec3.init(w.x, w.z, w.y);
+        if (d.lenSq() == 0) return .{};
+        const x = @abs(d.x);
+        const y = @abs(d.y);
+        const hi = @max(x, y);
+        const lo = @min(x, y);
+        const st = if (hi == 0) 0 else hi * m.cfSqrt(1 + types.fsqr(lo / hi));
+        var uv: Vec2 = undefined;
+        var pdf: Float = undefined;
+        if (self.spherical_mapping == .equirectangular) {
+            if (st == 0) return .{};
+            uv = Vec2.init(vm.sphericalPhi(d) / (2 * types.pi), m.cfAtan2(st, d.z) / types.pi);
+            pdf = 1 / (2 * types.fsqr(types.pi) * st);
+        } else {
+            // Stable near the poles, where 1 - abs(z) can round to zero.
+            const r = @min(1, st / m.cfSqrt(1 + @abs(d.z)));
+            var v = if (r == 0) 0 else r * (2 / types.pi) * m.cfAtan2(y, x);
+            var u = r - v;
+            if (d.z < 0) {
+                const old_u = u;
+                u = 1 - v;
+                v = 1 - old_u;
+            }
+            uv = Vec2.init((1 + m.cfCopysign(u, d.x)) / 2, (1 + m.cfCopysign(v, d.y)) / 2);
+            pdf = types.inv_4pi;
+        }
+        const res = self.film.?.full_resolution;
+        var raster = Vec2.init(uv.x * @as(Float, @floatFromInt(res.x)), uv.y * @as(Float, @floatFromInt(res.y)));
+        pdf *= self.sphericalRaster(raster, sample_u, &raster);
+        if (!(pdf > 0) or !m.cfIsfinite(pdf)) return .{ .raster = raster };
+        return .{ .importance = pdf, .pdf = .{ .pdf_pos = 1, .pdf_dir = pdf }, .raster = raster };
+    }
+
+    fn realisticFrontEval(self: *const Camera, p: Vec3, w: Vec3, time: Float) Evaluation {
+        const n = self.front.normal(p);
+        const cos_scene = Vec3.dotNormal(w, n);
+        if (!(cos_scene > 0)) return .{};
+        var rear: Ray = undefined;
+        const incoming = Ray.init(p, w.neg(), time, self.medium_id);
+        const tr = self.traceFromScene(incoming, &rear, n);
+        if (!(tr > 0 and rear.d.z < 0)) return .{};
+        const t_film = -rear.o.z / rear.d.z;
+        if (!(t_film > 0) or !m.cfIsfinite(t_film)) return .{};
+        const pf = rear.at(t_film);
+        const uv = self.physical_extent.offset(Vec2.init(-pf.x, pf.y));
+        const res = self.film.?.full_resolution;
+        const raster = Vec2.init(uv.x * @as(Float, @floatFromInt(res.x)), uv.y * @as(Float, @floatFromInt(res.y)));
+        if (!inside(raster, self.film.?.sampleBounds())) return .{ .raster = raster };
+
+        const r = m.cfSqrt(pf.x * pf.x + pf.y * pf.y);
+        const pupil = self.realisticExitPupilBounds(r);
+        const area = pupil.area();
+        if (!(area > 0)) return .{ .raster = raster };
+        const pr = rear.at((self.realisticLensRearZ() - rear.o.z) / rear.d.z);
+        const c = if (r == 0) 1 else pf.x / r;
+        const s = if (r == 0) 0 else pf.y / r;
+        if (!inside(Vec2.init(c * pr.x + s * pr.y, -s * pr.x + c * pr.y), pupil)) return .{ .raster = raster };
+        const dir = self.realisticDirectionPdf(cos_scene, -rear.d.norm().z, 1 / area);
+        if (!(dir > 0) or !m.cfIsfinite(dir)) return .{ .raster = raster };
+        return .{
+            .importance = tr / self.physical_extent.area(),
+            .pdf = .{ .pdf_pos = 1 / self.front.area, .pdf_dir = dir },
+            .raster = raster,
+        };
+    }
+
+    fn evaluateRay(self: *const Camera, ray: Ray, sample_u: Float) Evaluation {
+        if (self.film == null) return .{};
+        if (self.kind == .spherical) return self.sphericalEval(ray, sample_u);
+        if (self.kind != .realistic) return self.projectiveEval(ray);
+        const front = self.front;
+        if (!(front.area > 0)) return .{};
+        const to_render = self.render_from_camera.interpolate(ray.time);
+        var p = to_render.applyInvPoint(ray.o);
+        const w = normalizeDirection(to_render.applyInvVec(ray.d));
+        const tolerance = originTolerance(ray);
+        if (p.x * p.x + p.y * p.y > types.fsqr(front.aperture + tolerance)) return .{};
+        if (front.radius == 0) {
+            if (@abs(p.z - front.z) > tolerance) return .{};
+            p.z = front.z;
+        } else {
+            const r = @abs(front.radius);
+            const op = Vec3.init(p.x, p.y, (p.z - front.z) + front.radius);
+            const length = op.len();
+            if (!(length > 0) or @abs(length - r) > tolerance or op.z * front.radius < 0) return .{};
+            p = p.add(op.scale((r - length) / length));
+        }
+        return self.realisticFrontEval(p, w, ray.time);
+    }
+
     pub fn we(self: *const Camera, ray: Ray, out_p_raster: ?*Vec2) SampledSpectrum {
-        if (self.kind != .perspective) return spec.specZero();
-        const film = self.film orelse return spec.specZero();
-
-        const cam_fwd = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), ray.time);
-        const cos_theta = Vec3.dot(ray.d, cam_fwd);
-        if (cos_theta <= self.cos_total_width) return spec.specZero();
-
-        const t_focus = (if (self.lens_radius > 0.0) self.focal_distance else 1.0) / cos_theta;
-        const p_focus = ray.at(t_focus);
-        const p_cam = self.render_from_camera.applyInvPoint(p_focus, ray.time);
-        const p_raster = self.camera_from_raster.applyInvPoint(p_cam);
-
-        if (out_p_raster) |pr| pr.* = Vec2.init(p_raster.x, p_raster.y);
-
-        const sb = film.sampleBounds();
-        if (p_raster.x < sb.pmin.x or p_raster.x > sb.pmax.x or
-            p_raster.y < sb.pmin.y or p_raster.y > sb.pmax.y)
-            return spec.specZero();
-
-        const lens_area: Float = if (self.lens_radius != 0.0)
-            (types.pi * self.lens_radius * self.lens_radius)
-        else
-            1.0;
-        const c2 = cos_theta * cos_theta;
-        return spec.specSplat(1.0 / (self.area_z1 * lens_area * c2 * c2));
+        const eval = self.evaluateRay(ray, 0);
+        if (out_p_raster) |pr| pr.* = eval.raster;
+        return spec.specSplat(eval.importance);
     }
 
     pub fn pdfWe(self: *const Camera, ray: Ray) CameraPdfWe {
-        if (self.kind != .perspective) return .{};
-        const film = self.film orelse return .{};
-
-        const cam_fwd = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), ray.time);
-        const cos_theta = Vec3.dot(ray.d, cam_fwd);
-        if (cos_theta <= self.cos_total_width) return .{};
-
-        const t_focus = (if (self.lens_radius > 0.0) self.focal_distance else 1.0) / cos_theta;
-        const p_focus = ray.at(t_focus);
-        const p_cam = self.render_from_camera.applyInvPoint(p_focus, ray.time);
-        const p_raster = self.camera_from_raster.applyInvPoint(p_cam);
-
-        const sb = film.sampleBounds();
-        if (p_raster.x < sb.pmin.x or p_raster.x > sb.pmax.x or
-            p_raster.y < sb.pmin.y or p_raster.y > sb.pmax.y)
-            return .{};
-
-        const lens_area: Float = if (self.lens_radius != 0.0)
-            (types.pi * self.lens_radius * self.lens_radius)
-        else
-            1.0;
-        return .{
-            .pdf_pos = 1.0 / lens_area,
-            .pdf_dir = 1.0 / (self.area_z1 * cos_theta * cos_theta * cos_theta),
-        };
+        return self.evaluateRay(ray, 0).pdf;
     }
 
     pub fn sampleWi(self: *const Camera, p_ref: Vec3, n_ref: Vec3, time: Float, u: Vec2) ?CameraWiSample {
         _ = n_ref;
-        if (self.kind != .perspective) return null;
+        if (self.film == null) return null;
+        const to_render = self.render_from_camera.interpolate(time);
+        var local = Vec3.zero();
+        var n = to_render.applyVec(Vec3.init(0, 0, 1));
+        const delta = self.kind == .orthographic and self.lens_radius <= 0;
+        if (delta) {
+            const p = to_render.applyInvPoint(p_ref);
+            if (!(p.z > 0)) return null;
+            local = Vec3.init(p.x, p.y, 0);
+            n = n.norm();
+        } else if (self.kind == .realistic) {
+            if (!(self.front.area > 0)) return null;
+            local = self.front.sample(u);
+            n = to_render.applyNormal(self.front.normal(local)).norm();
+        } else if (self.kind != .spherical) {
+            const disk = sampling.sampleUniformDiskConcentric(u).scale(self.lens_radius);
+            local = Vec3.init(disk.x, disk.y, 0);
+            if (self.kind == .orthographic)
+                n = (if (self.focal_distance < 0) n.neg() else n).norm();
+        }
 
-        const p_lens = sampling.sampleUniformDiskConcentric(u).scale(self.lens_radius);
-        const p_lens_ren = self.render_from_camera.applyPoint(Vec3.init(p_lens.x, p_lens.y, 0.0), time);
-        const n_lens = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), time).norm();
+        const lens = to_render.applyPoint(local);
+        var wi = n.neg();
+        var pdf: Float = 1;
+        if (!delta) {
+            wi = lens.sub(p_ref);
+            const dist2 = wi.lenSq();
+            if (!(dist2 > 0) or !m.cfIsfinite(dist2)) return null;
+            const dist = m.cfSqrt(dist2);
+            wi = wi.div(dist);
+            if (self.kind == .spherical) {
+                n = wi.neg();
+                pdf = dist2;
+            } else if (self.kind == .perspective) {
+                const cosine = Vec3.absDotNormal(wi, n);
+                if (!(cosine > 0)) return null;
+                pdf = dist * dist / (cosine * self.lensArea());
+            } else {
+                const cosine = if (self.kind == .realistic) -Vec3.dotNormal(wi, n) else -Vec3.dot(wi, n);
+                if (!(cosine > 0)) return null;
+                pdf = if (self.kind == .realistic)
+                    dist2 / (self.front.area * cosine)
+                else
+                    dist2 / (cosine * types.pi * types.fsqr(self.lens_radius));
+            }
+            if (!(pdf > 0) or !m.cfIsfinite(pdf)) return null;
+        }
 
-        var wi = p_lens_ren.sub(p_ref);
-        const dist = wi.len();
-        if (!(dist > 0.0)) return null;
-        wi = wi.div(dist);
-
-        const lens_area: Float = if (self.lens_radius != 0.0)
-            (types.pi * self.lens_radius * self.lens_radius)
+        // Preserve the sampled cap point across thin mask edges.
+        const eval = if (self.kind == .realistic)
+            self.realisticFrontEval(local, normalizeDirection(to_render.applyInvVec(wi.neg())), time)
         else
-            1.0;
-        const abs_cos = Vec3.absDot(n_lens, wi);
-        if (!(abs_cos > 0.0)) return null;
-        const pdf = (dist * dist) / (abs_cos * lens_area);
-
-        var p_raster = Vec2.init(0.0, 0.0);
-        const cam_ray = Ray.init(p_lens_ren, wi.neg(), time, self.medium_id);
-        const Wi = self.we(cam_ray, &p_raster);
-        if (spec.specIsZero(Wi)) return null;
-
+            self.evaluateRay(Ray.init(lens, wi.neg(), time, self.medium_id), u.x);
+        if (!(eval.importance > 0)) return null;
         return .{
-            .Wi = Wi,
+            .Wi = spec.specSplat(eval.importance),
             .wi = wi,
             .pdf = pdf,
-            .p_raster = p_raster,
-            .p_lens = p_lens_ren,
-            .n_lens = n_lens,
+            .pdf_dir = eval.pdf.pdf_dir,
+            .p_raster = eval.raster,
+            .p_lens = lens,
+            .n_lens = n,
             .time = time,
             .medium_id = self.medium_id,
         };
@@ -3701,16 +4178,16 @@ test "All 5 pixel filters and FilterSampler exact parity & Monte Carlo integral"
     // Gaussian FastExp & CDF sample parity
     const u_gauss = Vec2.init(32.5 / 256.0, 217.5 / 256.0);
     const gs1 = filters[2].sample(u_gauss);
-    try t.expectApproxEqAbs(@as(Float, 0.137082994), filters[2].eval(u_gauss), 1e-7);
-    try t.expectApproxEqAbs(@as(Float, -0.556322396), gs1.p.x, 4e-7);
-    try t.expectApproxEqAbs(@as(Float, 0.505185127), gs1.p.y, 4e-7);
-    try t.expectApproxEqAbs(@as(Float, 0.942312539), gs1.weight, 4e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.137074342), filters[2].eval(u_gauss), 1e-7);
+    try t.expectApproxEqAbs(@as(Float, -0.556321753), gs1.p.x, 4e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.505180094), gs1.p.y, 4e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.942309699), gs1.weight, 4e-7);
 
     // Bit-exact CPU v4 grid + inverse CDF check
     const gs2 = filters[2].sample(Vec2.init(75.5 / 256.0, 218.5 / 256.0));
-    try t.expectEqual(@as(Float, if (types.float_as_double) -0.26444657688744855 else -0.264446795), gs2.p.x);
-    try t.expectEqual(@as(Float, if (types.float_as_double) 0.51370801342818906 else 0.513707876), gs2.p.y);
-    try t.expectEqual(@as(Float, if (types.float_as_double) 0.94231244346944065 else 0.942312479), gs2.weight);
+    try t.expectEqual(@as(Float, if (types.float_as_double) -0.26444871402216175 else -0.264448643), gs2.p.x);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0.51370370302134916 else 0.513703585), gs2.p.y);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0.94230969887518512 else 0.942309797), gs2.weight);
 
     // Wide Lanczos negative lobe sign and magnitude
     {

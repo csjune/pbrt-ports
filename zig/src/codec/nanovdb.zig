@@ -2,7 +2,7 @@
 // Ported faithfully from c/src/codec/nanovdb.c & c/src/codec/codec.h.
 // Supports uncompressed (codec 0) & ZIP-compressed (codec 1) multi-segment / multi-grid .nvdb files,
 // Float, Double, Half, Fp4, Fp8, Fp16, and FpN leaf encodings, 3-level cached ReadAccessor,
-// ultra-hot inline Float single-leaf SIMD4 trilinear FMA fast path, and hierarchical parallel MajorantGrid.
+// inline single-leaf SIMD trilinear interpolation, and hierarchical parallel MajorantGrid.
 const std = @import("std");
 const stypes = @import("../sys/types.zig");
 const math = @import("../sys/math.zig");
@@ -12,7 +12,7 @@ const fs = @import("../sys/fs.zig");
 const deflate = @import("deflate.zig");
 
 const Float = stypes.Float;
-const f32x4 = stypes.f32x4;
+const Float4 = stypes.Float4;
 
 pub const NanoVdbError = error{
     InvalidNanoVdb,
@@ -53,8 +53,8 @@ pub const NanoVdbGrid = struct {
     background: f32 = 0.0,
     min_val: f32 = 0.0,
     max_val: f32 = 0.0,
-    inv_mat_f: [9]f32 = @splat(0.0), // row-major 3x3 world -> index
-    vec_f: [3]f32 = @splat(0.0), // world -> index translation
+    inv_mat: [9]Float = @splat(0.0), // row-major 3x3 world -> index
+    vec: [3]Float = @splat(0.0), // world -> index translation
     wmin: [3]Float = @splat(0.0),
     wmax: [3]Float = @splat(0.0),
     imin: [3]i32 = @splat(0),
@@ -65,8 +65,6 @@ pub const NanoVdbGrid = struct {
     // Cached layout offsets (depend on Float vs Double value type in root/internal nodes)
     root_hdr_size: usize = 64,
     tile_val_off: usize = 20,
-    upper_max_off: usize = 8228,
-    lower_max_off: usize = 1060,
     is_double_tree: bool = false,
 
     pub fn load(allocator: std.mem.Allocator, path: []const u8, grid_name: ?[]const u8) !NanoVdbGrid {
@@ -97,27 +95,19 @@ pub const NanoVdbGrid = struct {
         imax_out.* = self.imax;
     }
 
-    pub inline fn worldToIndex(self: *const NanoVdbGrid, pw: [3]f32) [3]f32 {
-        const x = pw[0] - self.vec_f[0];
-        const y = pw[1] - self.vec_f[1];
-        const z = pw[2] - self.vec_f[2];
-        const m = &self.inv_mat_f;
-        return .{
-            math.fmaf(x, m[0], math.fmaf(y, m[1], z * m[2])),
-            math.fmaf(x, m[3], math.fmaf(y, m[4], z * m[5])),
-            math.fmaf(x, m[6], math.fmaf(y, m[7], z * m[8])),
-        };
+    pub inline fn worldToIndex(self: *const NanoVdbGrid, pw: [3]Float) [3]Float {
+        return self.worldToIndexDir(.{ pw[0] - self.vec[0], pw[1] - self.vec[1], pw[2] - self.vec[2] });
     }
 
-    pub inline fn worldToIndexDir(self: *const NanoVdbGrid, dw: [3]f32) [3]f32 {
+    pub inline fn worldToIndexDir(self: *const NanoVdbGrid, dw: [3]Float) [3]Float {
         const x = dw[0];
         const y = dw[1];
         const z = dw[2];
-        const m = &self.inv_mat_f;
+        const m = &self.inv_mat;
         return .{
-            math.fmaf(x, m[0], math.fmaf(y, m[1], z * m[2])),
-            math.fmaf(x, m[3], math.fmaf(y, m[4], z * m[5])),
-            math.fmaf(x, m[6], math.fmaf(y, m[7], z * m[8])),
+            @mulAdd(Float, x, m[0], @mulAdd(Float, y, m[1], z * m[2])),
+            @mulAdd(Float, x, m[3], @mulAdd(Float, y, m[4], z * m[5])),
+            @mulAdd(Float, x, m[6], @mulAdd(Float, y, m[7], z * m[8])),
         };
     }
 
@@ -135,13 +125,13 @@ pub const NanoVdbGrid = struct {
         return acc.getVoxel(ix, iy, iz);
     }
 
-    pub fn sampleIndex(self: *const NanoVdbGrid, ix: f32, iy: f32, iz: f32) f32 {
+    pub fn sampleIndex(self: *const NanoVdbGrid, ix: Float, iy: Float, iz: Float) Float {
         if (self.data.len == 0) return 0.0;
         var acc = self.initAccessor();
         return nvdbSampleIndexAcc(&acc, ix, iy, iz);
     }
 
-    pub fn sampleWorld(self: *const NanoVdbGrid, pw: [3]f32) f32 {
+    pub fn sampleWorld(self: *const NanoVdbGrid, pw: [3]Float) Float {
         if (self.data.len == 0) return 0.0;
         const pi = self.worldToIndex(pw);
         var acc = self.initAccessor();
@@ -195,7 +185,7 @@ pub const NanoVdbAccessor = struct {
     pub inline fn init(grid: *const NanoVdbGrid) NanoVdbAccessor {
         return .{
             .grid = grid,
-            .is_float_grid = grid.grid_type == @intFromEnum(NvdbGridType.float),
+            .is_float_grid = grid.grid_type == @backingInt(NvdbGridType.float),
         };
     }
 
@@ -203,25 +193,24 @@ pub const NanoVdbAccessor = struct {
         return nvdbAccGetVoxel(self, ix, iy, iz);
     }
 
-    pub fn sampleWorld(self: *NanoVdbAccessor, pw: [3]f32) f32 {
+    pub fn sampleWorld(self: *NanoVdbAccessor, pw: [3]Float) Float {
         if (self.grid.data.len == 0) return 0.0;
         const pi = self.grid.worldToIndex(pw);
         return nvdbSampleIndexAcc(self, pi[0], pi[1], pi[2]);
     }
 
-    pub fn sampleIndex(self: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
+    pub fn sampleIndex(self: *NanoVdbAccessor, ix: Float, iy: Float, iz: Float) Float {
         if (self.grid.data.len == 0) return 0.0;
         return self.sampleIndexFast(ix, iy, iz);
     }
 
-    /// Ultra-hot inline Float single-leaf SIMD4 trilinear FMA fast path (~67% of volume lookups).
-    pub inline fn sampleIndexFast(self: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
+    /// A cached leaf contains the full stencil when all three offsets are below 7.
+    pub inline fn sampleIndexFast(self: *NanoVdbAccessor, ix: Float, iy: Float, iz: Float) Float {
         const fx = @floor(ix);
         const fy = @floor(iy);
         const fz = @floor(iz);
-        const lim: f32 = 2147483520.0;
         if (self.leaf_vals) |vals| {
-            if (@abs(fx) <= lim and @abs(fy) <= lim and @abs(fz) <= lim) {
+            if (validStencil(ix, iy, iz)) {
                 const ci: i32 = @intFromFloat(fx);
                 const cj: i32 = @intFromFloat(fy);
                 const ck: i32 = @intFromFloat(fz);
@@ -235,22 +224,16 @@ pub const NanoVdbAccessor = struct {
                     ((lkx ^ self.leaf_kx) | (lky ^ self.leaf_ky) | (lkz ^ self.leaf_kz)) == 0)
                 {
                     const vp = vals + ((@as(usize, lx) << 6) | (@as(usize, ly) << 3) | @as(usize, lz));
-                    const vz0 = f32x4{ vp[0], vp[8], vp[64], vp[72] };
-                    const vz1 = f32x4{ vp[1], vp[9], vp[65], vp[73] };
-                    const ux = ix - fx;
-                    const uy = iy - fy;
-                    const uz = iz - fz;
-                    const fz4 = @mulAdd(f32x4, @splat(uz), vz1 - vz0, vz0);
-                    const c0 = @mulAdd(f32, uy, fz4[1] - fz4[0], fz4[0]);
-                    const c1 = @mulAdd(f32, uy, fz4[3] - fz4[2], fz4[2]);
-                    return @mulAdd(f32, ux, c1 - c0, c0);
+                    const vz0 = Float4{ vp[0], vp[8], vp[64], vp[72] };
+                    const vz1 = Float4{ vp[1], vp[9], vp[65], vp[73] };
+                    return nvdbTrilerpZ(vz0, vz1, ix - fx, iy - fy, iz - fz);
                 }
             }
         }
         return @call(.never_inline, sampleIndexMiss, .{ self, ix, iy, iz });
     }
 
-    pub fn sampleIndexMiss(self: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
+    pub fn sampleIndexMiss(self: *NanoVdbAccessor, ix: Float, iy: Float, iz: Float) Float {
         @branchHint(.cold);
         if (self.grid.data.len == 0) return 0.0;
         return nvdbSampleIndexAcc(self, ix, iy, iz);
@@ -332,14 +315,14 @@ inline fn nvdbCoordToRootKey(ci: i32, cj: i32, ck: i32) u64 {
 }
 
 fn nvdbGridTypeSupported(gt: u32) bool {
-    return switch (@as(NvdbGridType, @enumFromInt(gt))) {
+    return switch (@as(NvdbGridType, @fromBackingInt(@intCast(gt)))) {
         .float, .double, .half, .fp4, .fp8, .fp16, .fpn => true,
         else => false,
     };
 }
 
 inline fn nvdbLeafMinBytes(gt: u32) usize {
-    return switch (@as(NvdbGridType, @enumFromInt(gt))) {
+    return switch (@as(NvdbGridType, @fromBackingInt(@intCast(gt)))) {
         .float => 2144, // 96 + 512*4
         .double => 4224, // 128 + 512*8
         .half => 1120, // 96 + 512*2
@@ -354,7 +337,7 @@ inline fn nvdbLeafMinBytes(gt: u32) usize {
 inline fn nvdbLeafInBounds(g: *const NanoVdbGrid, lf_off: usize) bool {
     if (lf_off < 672 or lf_off >= g.data.len) return false;
     const rem = g.data.len - lf_off;
-    if (g.grid_type == @intFromEnum(NvdbGridType.fpn)) {
+    if (g.grid_type == @backingInt(NvdbGridType.fpn)) {
         if (rem < 96) return false;
         const flags = g.data[lf_off + 15];
         const b: u32 = @min(@as(u32, flags >> 5), 4);
@@ -366,7 +349,7 @@ inline fn nvdbLeafInBounds(g: *const NanoVdbGrid, lf_off: usize) bool {
 
 inline fn nvdbLeafDecodeVoxel(g: *const NanoVdbGrid, lf_off: usize, vidx: u32) f32 {
     const leaf = g.data[lf_off..];
-    return switch (@as(NvdbGridType, @enumFromInt(g.grid_type))) {
+    return switch (@as(NvdbGridType, @fromBackingInt(@intCast(g.grid_type)))) {
         .float => rdF32(leaf[96 + @as(usize, vidx) * 4 ..]),
         .double => @floatCast(rdF64(leaf[128 + @as(usize, vidx) * 8 ..])),
         .half => stypes.halfToF32(rdU16(leaf[96 + @as(usize, vidx) * 2 ..])),
@@ -403,21 +386,6 @@ inline fn nvdbLeafDecodeVoxel(g: *const NanoVdbGrid, lf_off: usize, vidx: u32) f
                 else => rdU16(codes[@as(usize, vidx) * 2 ..]),
             };
             break :blk math.fmaf(@floatFromInt(c), q, mn);
-        },
-        else => 0.0,
-    };
-}
-
-inline fn nvdbLeafMaxMeta(g: *const NanoVdbGrid, lf_off: usize) f32 {
-    const leaf = g.data[lf_off..];
-    return switch (@as(NvdbGridType, @enumFromInt(g.grid_type))) {
-        .float, .half => rdF32(leaf[84..]),
-        .double => @floatCast(rdF64(leaf[88..])),
-        .fp4, .fp8, .fp16, .fpn => blk: {
-            const mn = rdF32(leaf[80..]);
-            const q = rdF32(leaf[84..]);
-            const qmax = rdU16(leaf[90..]);
-            break :blk math.fmaf(@floatFromInt(qmax), q, mn);
         },
         else => 0.0,
     };
@@ -542,7 +510,7 @@ fn nvdbProbeLeafSlow(
     }
 
     acc.leaf_off = lf_off;
-    acc.leaf_vals = if (g.grid_type == @intFromEnum(NvdbGridType.float) and (lf_off & 3) == 0)
+    acc.leaf_vals = if (g.grid_type == @backingInt(NvdbGridType.float) and (lf_off & 3) == 0)
         @ptrCast(@alignCast(data.ptr + lf_off + 96))
     else
         null;
@@ -576,6 +544,8 @@ inline fn nvdbAccGetVoxel(acc: *NanoVdbAccessor, ci: i32, cj: i32, ck: i32) f32 
 // Hierarchical Index-Space BBox Max (for Fast MajorantGrid & Extrema Fallback)
 // ============================================================================
 
+// Stored values and constant tiles can be nonzero even when inactive.
+// Active-only extrema would underestimate the density seen by the sampler.
 fn nvdbLeafBoxMax(
     g: *const NanoVdbGrid,
     lf_off: usize,
@@ -585,21 +555,10 @@ fn nvdbLeafBoxMax(
     vy1: i64,
     vz0: i64,
     vz1: i64,
-    has_minmax: bool,
-    bg_pos: f32,
     cur_max: f32,
 ) f32 {
-    if (has_minmax and (g.data[lf_off + 15] & 2) != 0) {
-        const lf_mx = nvdbLeafMaxMeta(g, lf_off);
-        const lf_hi = stypes.f32Max(lf_mx, bg_pos);
-        if (lf_hi <= cur_max) return cur_max;
-        if (vx0 == 0 and vx1 == 7 and vy0 == 0 and vy1 == 7 and vz0 == 0 and vz1 == 7) {
-            return stypes.f32Max(cur_max, lf_hi);
-        }
-    }
-
     var mx = cur_max;
-    if (g.grid_type == @intFromEnum(NvdbGridType.float)) {
+    if (g.grid_type == @backingInt(NvdbGridType.float)) {
         const vbase = g.data[lf_off + 96 ..];
         var vx = vx0;
         while (vx <= vx1) : (vx += 1) {
@@ -644,7 +603,6 @@ fn nvdbLowerBoxMax(
     bx1: i64,
     by1: i64,
     bz1: i64,
-    has_minmax: bool,
     bg_pos: f32,
     cur_max: f32,
 ) f32 {
@@ -659,17 +617,6 @@ fn nvdbLowerBoxMax(
     const dz1 = @min(bz1, lz_hi);
 
     const data = g.data;
-    if (has_minmax and (rdU64(data[l_node + 24 ..]) & 2) != 0) {
-        const l_mx = nvdbReadTreeVal(g, data[l_node + g.lower_max_off ..]);
-        const l_hi = stypes.f32Max(l_mx, bg_pos);
-        if (l_hi <= cur_max) return cur_max;
-        if (dx0 == lx_base and dx1 == lx_hi and dy0 == ly_base and dy1 == ly_hi and
-            dz0 == lz_base and dz1 == lz_hi)
-        {
-            return stypes.f32Max(cur_max, l_hi);
-        }
-    }
-
     const li0 = (dx0 - lx_base) >> 3;
     const li1 = (dx1 - lx_base) >> 3;
     const lj0 = (dy0 - ly_base) >> 3;
@@ -708,7 +655,7 @@ fn nvdbLowerBoxMax(
                         const fz_base = lz_base + (lk << 3);
                         const vz0 = @max(bz0, fz_base) - fz_base;
                         const vz1 = @min(bz1, fz_base + 7) - fz_base;
-                        mx = nvdbLeafBoxMax(g, @intCast(lf_signed), vx0, vx1, vy0, vy1, vz0, vz1, has_minmax, bg_pos, mx);
+                        mx = nvdbLeafBoxMax(g, @intCast(lf_signed), vx0, vx1, vy0, vy1, vz0, vz1, mx);
                     } else if (bg_pos > mx) {
                         mx = bg_pos;
                     }
@@ -731,7 +678,6 @@ fn nvdbUpperBoxMax(
     bx1: i64,
     by1: i64,
     bz1: i64,
-    has_minmax: bool,
     bg_pos: f32,
     cur_max: f32,
 ) f32 {
@@ -747,17 +693,6 @@ fn nvdbUpperBoxMax(
 
     const data = g.data;
     const dsz = data.len;
-    if (has_minmax and (rdU64(data[u_node + 24 ..]) & 2) != 0) {
-        const u_mx = nvdbReadTreeVal(g, data[u_node + g.upper_max_off ..]);
-        const u_hi = stypes.f32Max(u_mx, bg_pos);
-        if (u_hi <= cur_max) return cur_max;
-        if (cx0 == ux and cx1 == ux_hi and cy0 == uy and cy1 == uy_hi and
-            cz0 == uz and cz1 == uz_hi)
-        {
-            return stypes.f32Max(cur_max, u_hi);
-        }
-    }
-
     const ui0 = (cx0 - ux) >> 7;
     const ui1 = (cx1 - ux) >> 7;
     const uj0 = (cy0 - uy) >> 7;
@@ -788,7 +723,7 @@ fn nvdbUpperBoxMax(
                     const l_signed = @as(i128, @intCast(u_node)) + @as(i128, l_rel);
                     if (l_signed >= 672 and dsz >= 33856 and l_signed <= @as(i128, @intCast(dsz - 33856))) {
                         const lz_base = uz + (uk << 7);
-                        mx = nvdbLowerBoxMax(g, @intCast(l_signed), lx_base, ly_base, lz_base, bx0, by0, bz0, bx1, by1, bz1, has_minmax, bg_pos, mx);
+                        mx = nvdbLowerBoxMax(g, @intCast(l_signed), lx_base, ly_base, lz_base, bx0, by0, bz0, bx1, by1, bz1, bg_pos, mx);
                     } else if (bg_pos > mx) {
                         mx = bg_pos;
                     }
@@ -813,7 +748,6 @@ fn nvdbBboxMax(
     const bg_pos = stypes.f32Max(0.0, g.background);
     if (g.root_hash.len == 0) return bg_pos;
 
-    const has_minmax = (g.grid_flags & 4) != 0;
     const bx0: i64 = x0;
     const by0: i64 = y0;
     const bz0: i64 = z0;
@@ -887,7 +821,7 @@ fn nvdbBboxMax(
                         acc.upper_kz = uz32;
                     }
                 }
-                mx = nvdbUpperBoxMax(g, u_node, ux, uy, uz, bx0, by0, bz0, bx1, by1, bz1, has_minmax, bg_pos, mx);
+                mx = nvdbUpperBoxMax(g, u_node, ux, uy, uz, bx0, by0, bz0, bx1, by1, bz1, bg_pos, mx);
             }
         }
     }
@@ -913,7 +847,7 @@ fn nvdbInitFromBuffer(allocator: std.mem.Allocator, data: []align(64) u8) !NanoV
     if (rrel < 64 or rrel > data_size - 672) return error.InvalidNanoVdb;
     const root_off: usize = 672 + @as(usize, @intCast(rrel));
 
-    const is_dbl = (gtype == @intFromEnum(NvdbGridType.double));
+    const is_dbl = (gtype == @backingInt(NvdbGridType.double));
     const rhdr: usize = if (is_dbl) 96 else 64;
     if (data_size - root_off < rhdr) return error.InvalidNanoVdb;
 
@@ -932,8 +866,6 @@ fn nvdbInitFromBuffer(allocator: std.mem.Allocator, data: []align(64) u8) !NanoV
         .is_double_tree = is_dbl,
         .root_hdr_size = rhdr,
         .tile_val_off = if (is_dbl) 24 else 20,
-        .upper_max_off = if (is_dbl) 8232 else 8228,
-        .lower_max_off = if (is_dbl) 1064 else 1060,
     };
 
     if (is_dbl) {
@@ -946,9 +878,14 @@ fn nvdbInitFromBuffer(allocator: std.mem.Allocator, data: []align(64) u8) !NanoV
         g.max_val = rdF32(data[root_off + 36 ..]);
     }
 
-    // Copy world->index transform (GridData::mMap at +296: mInvMatF at +332, mVecF at +368)
-    for (0..9) |idx| g.inv_mat_f[idx] = rdF32(data[332 + idx * 4 ..]);
-    for (0..3) |idx| g.vec_f[idx] = rdF32(data[368 + idx * 4 ..]);
+    // GridData::mMap carries separate float and double inverse maps.
+    if (Float == f64) {
+        for (0..9) |idx| g.inv_mat[idx] = rdF64(data[456 + idx * 8 ..]);
+        for (0..3) |idx| g.vec[idx] = rdF64(data[528 + idx * 8 ..]);
+    } else {
+        for (0..9) |idx| g.inv_mat[idx] = rdF32(data[332 + idx * 4 ..]);
+        for (0..3) |idx| g.vec[idx] = rdF32(data[368 + idx * 4 ..]);
+    }
 
     // World bounds (GridData::mWorldBBox at +560: 6 doubles)
     for (0..3) |c| {
@@ -1098,11 +1035,25 @@ fn nvdbLoadMem(allocator: std.mem.Allocator, buf: []const u8, grid_name_opt: ?[]
 // Trilinear Sampling (SIMD4 Single-Leaf + Single-Axis Boundary + General Slow)
 // ============================================================================
 
-inline fn nvdbLerp(a: f32, b: f32, w: f32) f32 {
-    return math.fmaf(w, b - a, a);
+// Floor and its positive neighbor must be representable before conversion.
+inline fn validStencil(x: Float, y: Float, z: Float) bool {
+    const lo: Float = @floatFromInt(std.math.minInt(i32));
+    const hi: Float = @floatFromInt(std.math.maxInt(i32));
+    return x >= lo and x < hi and y >= lo and y < hi and z >= lo and z < hi;
 }
 
-fn nvdbSampleIndexSlow(acc: *NanoVdbAccessor, ci: i32, cj: i32, ck: i32, ux: f32, uy: f32, uz: f32) f32 {
+inline fn nvdbLerp(a: Float, b: Float, w: Float) Float {
+    return a + w * (b - a);
+}
+
+// SampleFromVoxels rounds every product before the addition, in Z, Y, X order.
+// Promote the stored float voxels before subtraction, including in the cached path.
+inline fn nvdbTrilerpZ(z0: Float4, z1: Float4, ux: Float, uy: Float, uz: Float) Float {
+    const v = z0 + @as(Float4, @splat(uz)) * (z1 - z0);
+    return nvdbLerp(nvdbLerp(v[0], v[1], uy), nvdbLerp(v[2], v[3], uy), ux);
+}
+
+fn nvdbSampleIndexSlow(acc: *NanoVdbAccessor, ci: i32, cj: i32, ck: i32, ux: Float, uy: Float, uz: Float) Float {
     @branchHint(.cold);
     const v000 = nvdbAccGetVoxel(acc, ci, cj, ck);
     const v001 = nvdbAccGetVoxel(acc, ci, cj, ck + 1);
@@ -1125,27 +1076,23 @@ fn nvdbSampleIndexSlow(acc: *NanoVdbAccessor, ci: i32, cj: i32, ck: i32, ux: f32
     return nvdbLerp(vx0, vx1, ux);
 }
 
-inline fn nvdbTrilerp4(v0: f32x4, v1: f32x4, ux: f32, uy: f32, uz: f32) f32 {
+inline fn nvdbTrilerp4(v0: Float4, v1: Float4, ux: Float, uy: Float, uz: Float) Float {
     // NanoVDB SampleFromVoxels<FloatTree, 1, false> order: Z -> Y -> X.
-    const vz0 = f32x4{ v0[0], v0[2], v1[0], v1[2] };
-    const vz1 = f32x4{ v0[1], v0[3], v1[1], v1[3] };
-    const fz4 = @mulAdd(f32x4, @splat(uz), vz1 - vz0, vz0);
-    const c0 = math.fmaf(uy, fz4[1] - fz4[0], fz4[0]);
-    const c1 = math.fmaf(uy, fz4[3] - fz4[2], fz4[2]);
-    return math.fmaf(ux, c1 - c0, c0);
+    const vz0 = Float4{ v0[0], v0[2], v1[0], v1[2] };
+    const vz1 = Float4{ v0[1], v0[3], v1[1], v1[3] };
+    return nvdbTrilerpZ(vz0, vz1, ux, uy, uz);
 }
 
 inline fn loadLeafF32(data: []const u8, lf_off: usize, voxel_idx: usize) f32 {
     return rdF32(data[lf_off + 96 + voxel_idx * 4 ..]);
 }
 
-fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
+fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: Float, iy: Float, iz: Float) Float {
     const g = acc.grid;
     const fx = @floor(ix);
     const fy = @floor(iy);
     const fz = @floor(iz);
-    const lim: f32 = 2147483520.0;
-    if (!(@abs(fx) <= lim and @abs(fy) <= lim and @abs(fz) <= lim)) return g.background;
+    if (!validStencil(ix, iy, iz)) return g.background;
 
     const ux = ix - fx;
     const uy = iy - fy;
@@ -1157,7 +1104,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
     const ly: u32 = @as(u32, @bitCast(cj)) & 7;
     const lz: u32 = @as(u32, @bitCast(ck)) & 7;
 
-    if (g.grid_type == @intFromEnum(NvdbGridType.float)) {
+    if (g.grid_type == @backingInt(NvdbGridType.float)) {
         const bx: u32 = @intFromBool(lx == 7);
         const by: u32 = @intFromBool(ly == 7);
         const bz: u32 = @intFromBool(lz == 7);
@@ -1166,13 +1113,13 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
             const pr = nvdbProbeLeaf(acc, g, ci, cj, ck);
             if (pr.leaf_off == 0) return pr.const_val;
             const base = (@as(usize, lx) << 6) | (@as(usize, ly) << 3) | @as(usize, lz);
-            const v0 = f32x4{
+            const v0 = Float4{
                 loadLeafF32(g.data, pr.leaf_off, base + 0),
                 loadLeafF32(g.data, pr.leaf_off, base + 1),
                 loadLeafF32(g.data, pr.leaf_off, base + 8),
                 loadLeafF32(g.data, pr.leaf_off, base + 9),
             };
-            const v1 = f32x4{
+            const v1 = Float4{
                 loadLeafF32(g.data, pr.leaf_off, base + 64),
                 loadLeafF32(g.data, pr.leaf_off, base + 65),
                 loadLeafF32(g.data, pr.leaf_off, base + 72),
@@ -1184,7 +1131,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
         if (bsum == 1) {
             const p0 = nvdbProbeLeaf(acc, g, ci, cj, ck);
             if (bx != 0) {
-                const v0: f32x4 = if (p0.leaf_off != 0) blk: {
+                const v0: Float4 = if (p0.leaf_off != 0) blk: {
                     const base = (@as(usize, 7) << 6) | (@as(usize, ly) << 3) | @as(usize, lz);
                     break :blk .{
                         loadLeafF32(g.data, p0.leaf_off, base + 0),
@@ -1195,7 +1142,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
                 } else @splat(p0.const_val);
 
                 const p1 = nvdbProbeLeaf(acc, g, ci + 1, cj, ck);
-                const v1: f32x4 = if (p1.leaf_off != 0) blk: {
+                const v1: Float4 = if (p1.leaf_off != 0) blk: {
                     const base = (@as(usize, ly) << 3) | @as(usize, lz);
                     break :blk .{
                         loadLeafF32(g.data, p1.leaf_off, base + 0),
@@ -1207,7 +1154,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
 
                 return nvdbTrilerp4(v0, v1, ux, uy, uz);
             } else if (by != 0) {
-                const a0: f32x4 = if (p0.leaf_off != 0) blk: {
+                const a0: Float4 = if (p0.leaf_off != 0) blk: {
                     const base = (@as(usize, lx) << 6) | (@as(usize, 7) << 3) | @as(usize, lz);
                     break :blk .{
                         loadLeafF32(g.data, p0.leaf_off, base + 0),
@@ -1218,7 +1165,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
                 } else @splat(p0.const_val);
 
                 const p1 = nvdbProbeLeaf(acc, g, ci, cj + 1, ck);
-                const a1: f32x4 = if (p1.leaf_off != 0) blk: {
+                const a1: Float4 = if (p1.leaf_off != 0) blk: {
                     const base = (@as(usize, lx) << 6) | @as(usize, lz);
                     break :blk .{
                         loadLeafF32(g.data, p1.leaf_off, base + 0),
@@ -1228,15 +1175,12 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
                     };
                 } else @splat(p1.const_val);
 
-                const vz0 = f32x4{ a0[0], a1[0], a0[2], a1[2] };
-                const vz1 = f32x4{ a0[1], a1[1], a0[3], a1[3] };
-                const fz4 = @mulAdd(f32x4, @splat(uz), vz1 - vz0, vz0);
-                const c0 = math.fmaf(uy, fz4[1] - fz4[0], fz4[0]);
-                const c1 = math.fmaf(uy, fz4[3] - fz4[2], fz4[2]);
-                return math.fmaf(ux, c1 - c0, c0);
+                const vz0 = Float4{ a0[0], a1[0], a0[2], a1[2] };
+                const vz1 = Float4{ a0[1], a1[1], a0[3], a1[3] };
+                return nvdbTrilerpZ(vz0, vz1, ux, uy, uz);
             } else {
                 // bz == 1: [v000, v010, v100, v110] and [v001, v011, v101, v111]
-                const a0: f32x4 = if (p0.leaf_off != 0) blk: {
+                const a0: Float4 = if (p0.leaf_off != 0) blk: {
                     const base = (@as(usize, lx) << 6) | (@as(usize, ly) << 3) | 7;
                     break :blk .{
                         loadLeafF32(g.data, p0.leaf_off, base + 0),
@@ -1247,7 +1191,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
                 } else @splat(p0.const_val);
 
                 const p1 = nvdbProbeLeaf(acc, g, ci, cj, ck + 1);
-                const a1: f32x4 = if (p1.leaf_off != 0) blk: {
+                const a1: Float4 = if (p1.leaf_off != 0) blk: {
                     const base = (@as(usize, lx) << 6) | (@as(usize, ly) << 3);
                     break :blk .{
                         loadLeafF32(g.data, p1.leaf_off, base + 0),
@@ -1257,10 +1201,7 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
                     };
                 } else @splat(p1.const_val);
 
-                const c = @mulAdd(f32x4, @splat(uz), a1 - a0, a0);
-                const d0 = math.fmaf(uy, c[1] - c[0], c[0]);
-                const d1 = math.fmaf(uy, c[3] - c[2], c[2]);
-                return math.fmaf(ux, d1 - d0, d0);
+                return nvdbTrilerpZ(a0, a1, ux, uy, uz);
             }
         }
     }
@@ -1288,18 +1229,19 @@ inline fn safeTruncF64ToI32(v: f64) i32 {
     return @intFromFloat(v);
 }
 
-/// Match NanoVDB Map::applyInverseMapF(Vec3R): double subtraction & z-product
-/// narrowed to float for fmaf(), returned as double.
+/// Majorant corners are Vec3R even in FP32, so the subtraction and the
+/// z product use doubles before rounding to the map precision for FMA.
 inline fn nvdbWorldToIndexVec3r(g: *const NanoVdbGrid, px: Float, py: Float, pz: Float) [3]f64 {
-    const dx: f64 = @as(f64, px) - @as(f64, g.vec_f[0]);
-    const dy: f64 = @as(f64, py) - @as(f64, g.vec_f[1]);
-    const dz: f64 = @as(f64, pz) - @as(f64, g.vec_f[2]);
-    const m = &g.inv_mat_f;
-    return .{
-        @floatCast(math.fmaf(@floatCast(dx), m[0], math.fmaf(@floatCast(dy), m[1], @floatCast(dz * @as(f64, m[2]))))),
-        @floatCast(math.fmaf(@floatCast(dx), m[3], math.fmaf(@floatCast(dy), m[4], @floatCast(dz * @as(f64, m[5]))))),
-        @floatCast(math.fmaf(@floatCast(dx), m[6], math.fmaf(@floatCast(dy), m[7], @floatCast(dz * @as(f64, m[8]))))),
-    };
+    const dx: Float = @floatCast(@as(f64, px) - g.vec[0]);
+    const dy: Float = @floatCast(@as(f64, py) - g.vec[1]);
+    const dz = @as(f64, pz) - g.vec[2];
+    const m = &g.inv_mat;
+    var out: [3]f64 = undefined;
+    inline for (0..3) |i| {
+        const z: Float = @floatCast(dz * m[3 * i + 2]);
+        out[i] = @mulAdd(Float, dx, m[3 * i], @mulAdd(Float, dy, m[3 * i + 1], z));
+    }
+    return out;
 }
 
 inline fn nvdbBoundsLerp(t: Float, a: Float, b: Float) Float {
@@ -1390,7 +1332,8 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
     // GridFlags: HasMinMax (bit 2) = 4
     std.mem.writeInt(u32, raw[20..24], 4, .little);
     @memcpy(raw[40 .. 40 + 7], "density");
-    // Identity world->index mInvMatF at +332, mVecF = (0,0,0) at +368
+    // Both inverse maps are identity.
+    for (0..3) |i| std.mem.writeInt(u64, raw[456 + i * 32 ..][0..8], @bitCast(@as(f64, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 0 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 4 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 8 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
@@ -1400,7 +1343,7 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
         std.mem.writeInt(u64, raw[584 + c * 8 ..][0..8], @bitCast(@as(f64, 7.0)), .little);
     }
     // GridType = FLOAT (1) at +636
-    std.mem.writeInt(u32, raw[636..640], @intFromEnum(NvdbGridType.float), .little);
+    std.mem.writeInt(u32, raw[636..640], @backingInt(NvdbGridType.float), .little);
     // TreeData::mNodeOffset[3] at +696 = 64 (relative to TreeData at 672)
     std.mem.writeInt(u64, raw[696..704], 64, .little);
 
@@ -1462,8 +1405,8 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
     const s1 = acc.sampleIndexFast(1.5, 2.25, 3.75);
     const s2 = acc.sampleIndexFast(2.5, 3.25, 4.75);
     try t.expect(acc.leaf_vals != null);
-    try t.expectApproxEqAbs(@as(f32, 1.5 + 2.0 * 2.25 + 3.0 * 3.75), s1, 1e-5);
-    try t.expectApproxEqAbs(@as(f32, 2.5 + 2.0 * 3.25 + 3.0 * 4.75), s2, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 1.5 + 2.0 * 2.25 + 3.0 * 3.75), s1, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 2.5 + 2.0 * 3.25 + 3.0 * 4.75), s2, 1e-5);
 
     // Single-axis boundary fast paths (lx==7, ly==7, lz==7) + multi-axis corner fallback
     const s_bx = acc.sampleIndexFast(7.5, 2.0, 3.0);
@@ -1471,10 +1414,10 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
     const s_bz = acc.sampleIndexFast(1.0, 2.0, 7.5);
     const s_corner = acc.sampleIndexFast(7.5, 7.5, 7.5);
     // Outside [0..7]^3 is background 0.0: at (7.5, 2, 3), half of f(7,2,3)=20 -> 10
-    try t.expectApproxEqAbs(@as(f32, 0.5 * (7.0 + 4.0 + 9.0)), s_bx, 1e-5);
-    try t.expectApproxEqAbs(@as(f32, 0.5 * (1.0 + 14.0 + 9.0)), s_by, 1e-5);
-    try t.expectApproxEqAbs(@as(f32, 0.5 * (1.0 + 4.0 + 21.0)), s_bz, 1e-5);
-    try t.expectApproxEqAbs(@as(f32, 0.125 * 42.0), s_corner, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 0.5 * (7.0 + 4.0 + 9.0)), s_bx, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 0.5 * (1.0 + 14.0 + 9.0)), s_by, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 0.5 * (1.0 + 4.0 + 21.0)), s_bz, 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 0.125 * 42.0), s_corner, 1e-5);
 
     // Majorant grid 2x2x2
     var maj: [8]f32 = @splat(0.0);
@@ -1508,5 +1451,5 @@ test "NanoVDB synthetic 3-level Float grid: bounds, transforms, trilinear SIMD4 
 
     var zgrid = try NanoVdbGrid.loadMem(alloc, seg, "density");
     defer zgrid.deinit(alloc);
-    try t.expectApproxEqAbs(@as(f32, 1.5 + 2.0 * 2.25 + 3.0 * 3.75), zgrid.sampleWorld(.{ 1.5, 2.25, 3.75 }), 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 1.5 + 2.0 * 2.25 + 3.0 * 3.75), zgrid.sampleWorld(.{ 1.5, 2.25, 3.75 }), 1e-5);
 }

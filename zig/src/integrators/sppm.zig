@@ -31,7 +31,6 @@ const sc = @import("../scene/scene.zig");
 const common = @import("common.zig");
 
 const Float = types.Float;
-const Float4 = types.Float4;
 const Vec2 = vm.Vec2;
 const Vec3 = vm.Vec3;
 const Point2i = vm.Point2i;
@@ -66,8 +65,8 @@ const SppmVisiblePoint = struct {
 
 const SppmPixel = struct {
     radius: Float = 1.0,
-    ld: Vec3 = .{}, // accumulated direct lighting (sensor RGB)
-    tau: Vec3 = .{}, // accumulated total indirect flux (sensor RGB)
+    ld: Vec3 = .{}, // accumulated direct lighting (output RGB)
+    tau: Vec3 = .{}, // accumulated total indirect flux (output RGB)
     n: Float = 0.0, // effective photon count N
     vp: SppmVisiblePoint = .{},
 };
@@ -75,7 +74,7 @@ const SppmPixel = struct {
 /// Updated in photon order, then consumed in parallel across pixels.
 const SppmPhotonAcc = struct {
     phi: Vec3 = .{},
-    m: u32 = 0,
+    m: u64 = 0,
 };
 
 // A record is one accepted grid hit, including hits with zero flux. Do not
@@ -103,10 +102,11 @@ const SppmBlock = struct {
     hits: [deposits_per_block]SppmDeposit = undefined,
 };
 
-/// v4 visits every bucket entry, even when cells for one visible point collide.
+/// Each visible point may appear in multiple cells with the same hash.
 const SppmPixelListNode = struct {
     next: ?*SppmPixelListNode,
     pixel_idx: u32,
+    cell: [3]i32,
 };
 
 const SppmBoundsRed = struct {
@@ -124,6 +124,7 @@ const SppmCtx = struct {
     digit_perms: ?*const sampling.DigitPermTable,
     grid: []std.atomic.Value(?*SppmPixelListNode),
     hash_size: u32,
+    incomplete_grid: std.atomic.Value(bool) = .init(false),
 
     // Per-worker arena pool for zero-contention grid insertion
     arenas: []mem.Arena,
@@ -155,8 +156,7 @@ const SppmCtx = struct {
     pass_swl: SampledWavelengths = .{},
     time_sample: Float = 0.0,
     photon_time: Float = 0.0,
-    sensor_mat: [3]Float4 = .{ @splat(0.0), @splat(0.0), @splat(0.0) },
-    hero_rgb_scale: Vec3 = .{},
+    hero_swl: SampledWavelengths = .{},
 
     grid_bounds: Bounds3 = Bounds3.empty(),
     grid_res: [3]i32 = .{ 1, 1, 1 },
@@ -185,20 +185,9 @@ pub fn getLastRadiusHistory(out_mean: ?[]Float, out_max: ?[]Float) usize {
 // 2. Small Math, Color, Halton, Grid & Ray Helpers
 // ============================================================================
 
-inline fn sppmDot4(a: Float4, b: Float4) Float {
-    const p = a * b;
-    return (p[0] + p[1]) + (p[2] + p[3]);
-}
-
-inline fn sppmSpecToSensorRgb(ctx: *const SppmCtx, L: SampledSpectrum, secondary_terminated: bool) Vec3 {
-    if (secondary_terminated) {
-        return ctx.hero_rgb_scale.scale(L[0]);
-    }
-    return Vec3.init(
-        sppmDot4(L, ctx.sensor_mat[0]),
-        sppmDot4(L, ctx.sensor_mat[1]),
-        sppmDot4(L, ctx.sensor_mat[2]),
-    );
+// Convert each contribution in film order, before accumulating or shrinking.
+inline fn sppmOutputRgb(ctx: *const SppmCtx, L: SampledSpectrum, terminated: bool) Vec3 {
+    return ctx.scene.film.toOutputRgb(L, if (terminated) &ctx.hero_swl else &ctx.pass_swl);
 }
 
 inline fn sppmAddLd(dst: *Vec3, ctx: *const SppmCtx, L: SampledSpectrum, secondary_terminated: bool) void {
@@ -207,7 +196,7 @@ inline fn sppmAddLd(dst: *Vec3, ctx: *const SppmCtx, L: SampledSpectrum, seconda
     } else if (spec.specIsZero(L)) {
         return;
     }
-    const rgb = sppmSpecToSensorRgb(ctx, L, secondary_terminated);
+    const rgb = sppmOutputRgb(ctx, L, secondary_terminated);
     if (math.cfIsfinite(rgb.x) and math.cfIsfinite(rgb.y) and math.cfIsfinite(rgb.z)) {
         dst.x += rgb.x;
         dst.y += rgb.y;
@@ -258,37 +247,38 @@ inline fn sppmHalton2D(dim: *i32, halton_index: u64, tbl_opt: ?*const sampling.D
     return Vec2.init(a0, a1);
 }
 
-inline fn sppmSafeClampI32(v: Float, lo: i32, hi: i32) i32 {
-    if (!math.cfIsfinite(v) or v <= @as(Float, @floatFromInt(lo))) return lo;
-    if (v >= @as(Float, @floatFromInt(hi))) return hi;
-    return std.math.clamp(@as(i32, @intFromFloat(v)), lo, hi);
+inline fn sppmResolution(cells: Float) i32 {
+    if (!(cells > 1)) return 1;
+    return if (@as(f64, cells) < 2147483647.0) @intFromFloat(cells) else std.math.maxInt(i32);
 }
 
-inline fn sppmToGrid(p: Vec3, bounds: Bounds3, grid_res: [3]i32, out: *[3]i32) bool {
-    var in_bounds = true;
+inline fn sppmAxisResolution(base: Float, d: Float, max_diag: Float) i32 {
+    const scaled = base * d;
+    return sppmResolution(if (math.cfIsfinite(scaled)) scaled / max_diag else base * (d / max_diag));
+}
+
+inline fn sppmToGrid(p: Vec3, bounds: Bounds3, res: [3]i32) [3]i32 {
     const diag = bounds.diagonal();
     const rel = p.sub(bounds.pmin);
     const r = [3]Float{ rel.x, rel.y, rel.z };
     const d = [3]Float{ diag.x, diag.y, diag.z };
+    var cell: [3]i32 = .{ 0, 0, 0 };
     for (0..3) |axis| {
-        if (!(d[axis] > 0.0) or !math.cfIsfinite(r[axis]) or !math.cfIsfinite(d[axis])) {
-            out[axis] = 0;
-            in_bounds = false;
-            continue;
-        }
-        // v4 casts toward zero, so coordinates in (-1,0) are in cell zero.
-        const fl = (r[axis] / d[axis]) * @as(Float, @floatFromInt(grid_res[axis]));
-        if (!math.cfIsfinite(fl) or fl <= -1.0) {
-            out[axis] = 0;
-            in_bounds = false;
-        } else if (fl >= @as(Float, @floatFromInt(grid_res[axis]))) {
-            out[axis] = grid_res[axis] - 1;
-            in_bounds = false;
-        } else {
-            out[axis] = std.math.clamp(@as(i32, @intFromFloat(fl)), 0, grid_res[axis] - 1);
-        }
+        if (res[axis] == 1) continue;
+        const c = (r[axis] / d[axis]) * @as(Float, @floatFromInt(res[axis]));
+        // A point at or just inside the upper face can round up to res.
+        if (c > 0) cell[axis] = if (@as(f64, c) >= @as(f64, @floatFromInt(res[axis]))) res[axis] - 1 else @intFromFloat(c);
     }
-    return in_bounds;
+    return cell;
+}
+
+inline fn sppmInRadius(vp: Vec3, hit: Vec3, radius: Float) bool {
+    const r2 = radius * radius;
+    if (std.math.isNormal(r2)) return Vec3.distSq(vp, hit) <= r2;
+    const d = vp.sub(hit).abs();
+    const scale = d.maxComp();
+    if (scale == 0) return true;
+    return math.cfIsfinite(scale) and scale * d.div(scale).len() <= radius;
 }
 
 inline fn sppmGridHash(ix: i32, iy: i32, iz: i32, hash_size: u32) u32 {
@@ -520,7 +510,7 @@ fn sppmCameraWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) void 
                 var si = hit.si;
                 fc.computeDifferentials(&si, &rd, &scene.camera, ctx.n_iterations);
 
-                const bsdf = scene.evalBsdf(&si, &swl, -1.0, true, .radiance, null) orelse {
+                const bsdf = scene.sampledBsdf(&si, &swl, &sampler, .radiance) orelse {
                     null_cnt += 1;
                     if (null_cnt >= 64) break;
                     const next_med = if (Vec3.dot(rd.ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
@@ -644,7 +634,8 @@ fn sppmBoundsWorker(ctx: *SppmCtx, start: usize, end: usize) void {
         for (pixels[lo..hi]) |*p| {
             if (!p.vp.valid or !spec.specAnyNonzero(p.vp.beta)) continue;
             const r = p.radius;
-            const rv = Vec3.splat(r);
+            // Only widen the lookup. A rounded distance can equal the radius.
+            const rv = Vec3.splat(vm.nextFloatUp(r));
             gbox = gbox.unionPt(p.vp.p.sub(rv));
             gbox = gbox.unionPt(p.vp.p.add(rv));
             if (r > max_r) max_r = r;
@@ -702,11 +693,9 @@ fn sppmGridInsertWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) v
             const p = &pixels[@intCast(pidx)];
             if (!p.vp.valid or !spec.specAnyNonzero(p.vp.beta)) continue;
 
-            const rv = Vec3.splat(p.radius);
-            var pmin: [3]i32 = undefined;
-            var pmax: [3]i32 = undefined;
-            _ = sppmToGrid(p.vp.p.sub(rv), gbounds, ctx.grid_res, &pmin);
-            _ = sppmToGrid(p.vp.p.add(rv), gbounds, ctx.grid_res, &pmax);
+            const rv = Vec3.splat(vm.nextFloatUp(p.radius));
+            const pmin = sppmToGrid(p.vp.p.sub(rv), gbounds, ctx.grid_res);
+            const pmax = sppmToGrid(p.vp.p.add(rv), gbounds, ctx.grid_res);
 
             var gz = pmin[2];
             while (gz <= pmax[2]) : (gz += 1) {
@@ -714,7 +703,11 @@ fn sppmGridInsertWorker(ctx: *SppmCtx, tx0: i32, ty0: i32, tx1: i32, ty1: i32) v
                 while (gy <= pmax[1]) : (gy += 1) {
                     var gx = pmin[0];
                     while (gx <= pmax[0]) : (gx += 1) {
-                        const node = allocGridNode(ctx, arena_slot) orelse continue;
+                        const node = allocGridNode(ctx, arena_slot) orelse {
+                            ctx.incomplete_grid.store(true, .monotonic);
+                            return;
+                        };
+                        node.cell = .{ gx, gy, gz };
                         node.pixel_idx = @intCast(pidx);
                         const h = sppmGridHash(gx, gy, gz, hash_size);
                         var old_head = grid[h].load(.monotonic);
@@ -753,12 +746,17 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
     const gbounds = ctx.grid_bounds;
     const hash_size = ctx.hash_size;
     const max_depth = ctx.max_depth;
+    const scan = ctx.incomplete_grid.load(.monotonic);
     const hbase: u64 = @as(u64, @intCast(ctx.iter)) * @as(u64, @intCast(ctx.photons_per_iter));
 
     var local_rays: i64 = 0;
 
+    // Replay must use the same material samples regardless of worker assignment.
+    var material_sampler = sampling.Sampler{ .kind = .independent, .spp = ctx.n_iterations, .seed = scene.integrator.seed };
     var photon_idx = start;
     while (photon_idx < end) : (photon_idx += 1) {
+        if (scene.force_diffuse)
+            material_sampler.startPixel(Point2i.init(@intCast(photon_idx), -1 - ctx.iter), 0, 0);
         const halton_index: u64 = hbase + @as(u64, @intCast(photon_idx));
         var halton_dim: i32 = 0;
 
@@ -788,7 +786,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
         const abs_cos: Float = if (les.has_surface_normal) Vec3.absDotNormal(les.n_light, photon_ray.d) else 1.0;
         const denom = sl.pmf * les.pdf_pos * les.pdf_dir;
         if (!(denom > 0.0)) continue;
-        var beta = les.L * spec.specSplat(abs_cos / denom);
+        var beta = les.L * spec.specSplat(abs_cos) / spec.specSplat(denom);
         if (!spec.specAnyNonzero(beta) or spec.specHasNan(beta)) continue;
 
         var depth: i32 = 0;
@@ -798,41 +796,27 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
             const hit = scene.intersectAlpha(photon_ray, types.inf, shapes.alpha_u_hash) orelse break;
             var si = hit.si;
 
-            // Skip transparent "interface" surfaces before photon deposit without mutating swl
-            var resolved_mat = si.material_id;
-            if (scene.materials.isMix(resolved_mat)) {
-                resolved_mat = scene.materials.resolveMix(&scene.textures, resolved_mat, &si, -1.0);
-                si.material_id = resolved_mat;
-            }
-            if (scene.materials.isTransparent(resolved_mat)) {
-                null_cnt += 1;
-                if (null_cnt >= 64) break;
-                const next_med = if (Vec3.dot(photon_ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
-                photon_ray = Ray.init(
-                    vm.offsetRayOrigin(si.p, si.p_err, si.n, photon_ray.d),
-                    photon_ray.d,
-                    photon_ray.time,
-                    next_med,
-                );
-                continue;
-            }
-            null_cnt = 0;
-
-            // Deposit indirect photons (depth > 0; direct lighting handled in camera pass)
             if (depth > 0) {
-                var pg: [3]i32 = undefined;
-                if (sppmToGrid(si.p, gbounds, ctx.grid_res, &pg)) {
+                if (Bounds3.inside(si.p, gbounds)) {
+                    const pg = sppmToGrid(si.p, gbounds, ctx.grid_res);
                     const h = sppmGridHash(pg[0], pg[1], pg[2], hash_size);
                     const wi = photon_ray.d.neg();
-                    var node_opt = grid[h].load(.monotonic);
-                    while (node_opt) |node| : (node_opt = node.next) {
-                        if (node.next) |nxt| {
-                            @prefetch(nxt, .{ .rw = .read, .locality = 3, .cache = .data });
-                        }
-                        const pidx = node.pixel_idx;
+                    var node_opt = if (scan) null else grid[h].load(.monotonic);
+                    var next_pixel: u32 = 0;
+                    while (node_opt != null or (scan and next_pixel < pixels.len)) {
+                        const pidx = if (node_opt) |node| blk: {
+                            node_opt = node.next;
+                            if (!std.mem.eql(i32, &node.cell, &pg)) continue;
+                            break :blk node.pixel_idx;
+                        } else blk: {
+                            // A failed grid allocation falls back to an exhaustive lookup.
+                            const i = next_pixel;
+                            next_pixel += 1;
+                            if (!pixels[i].vp.valid or !spec.specAnyNonzero(pixels[i].vp.beta)) continue;
+                            break :blk i;
+                        };
                         const pixel = &pixels[pidx];
-                        const r = pixel.radius;
-                        if (Vec3.distSq(pixel.vp.p, si.p) > r * r) continue;
+                        if (!sppmInRadius(pixel.vp.p, si.p, pixel.radius)) continue;
 
                         const f_vp = pixel.vp.bsdf.f(pixel.vp.wo, wi, .radiance);
                         const phi = beta * f_vp;
@@ -840,7 +824,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
                         var deposit = Vec3.zero();
                         if (if (term) (phi[0] != 0.0) else spec.specAnyNonzero(phi)) {
                             const contrib = pixel.vp.beta * phi;
-                            const phi_rgb = sppmSpecToSensorRgb(ctx, contrib, term);
+                            const phi_rgb = sppmOutputRgb(ctx, contrib, term);
                             if (math.cfIsfinite(phi_rgb.x) and math.cfIsfinite(phi_rgb.y) and math.cfIsfinite(phi_rgb.z)) {
                                 deposit = phi_rgb;
                             }
@@ -864,7 +848,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
 
             fc.computeDifferentials(&si, null, &scene.camera, ctx.n_iterations);
 
-            const photon_bsdf = scene.evalBsdf(&si, &swl, -1.0, true, .importance, null) orelse {
+            const photon_bsdf = scene.sampledBsdf(&si, &swl, &material_sampler, .importance) orelse {
                 null_cnt += 1;
                 if (null_cnt >= 64) break;
                 const next_med = if (Vec3.dot(photon_ray.d, si.n) > 0.0) si.medium_outside else si.medium_inside;
@@ -877,6 +861,7 @@ fn sppmTraceBlock(ctx: *SppmCtx, start: i64, end: i64, log_opt: ?*SppmBlock) voi
                 continue;
             };
 
+            null_cnt = 0;
             // Sequence Sample1D before Sample2D explicitly (left-to-right).
             const uc = sppmHalton1D(&halton_dim, halton_index, digit_perms);
             const u_bsdf = sppmHalton2D(&halton_dim, halton_index, digit_perms);
@@ -979,10 +964,18 @@ fn sppmUpdatePixelsWorker(ctx: *SppmCtx, start: usize, end: usize) void {
             const ratio = n_new / (p.n + mf);
             const r_new = p.radius * math.cfSqrt(ratio);
 
-            // v4 rounds each squared radius before multiplying and dividing.
-            const flux = p.tau.add(acc.phi).scale(r_new * r_new);
-            const old_r2 = p.radius * p.radius;
-            p.tau = Vec3.init(flux.x / old_r2, flux.y / old_r2, flux.z / old_r2);
+            // Divide before squaring only when an area or product loses range.
+            const new_area = r_new * r_new;
+            const old_area = p.radius * p.radius;
+            const flux = p.tau.add(acc.phi);
+            const shrink = r_new / p.radius;
+            p.tau = flux.scale(shrink * shrink);
+            if (std.math.isNormal(new_area) and math.cfIsfinite(old_area)) {
+                const scaled = flux.scale(new_area);
+                if (std.math.isNormal(scaled.x)) p.tau.x = scaled.x / old_area;
+                if (std.math.isNormal(scaled.y)) p.tau.y = scaled.y / old_area;
+                if (std.math.isNormal(scaled.z)) p.tau.z = scaled.z / old_area;
+            }
             p.n = n_new;
             p.radius = r_new;
 
@@ -1008,29 +1001,20 @@ fn sppmWriteFilmWorker(wctx: *const WriteFilmCtx, start: usize, end: usize) void
     // until the multiply by Pi, and widen only the completed pixel for Film.
     const n: Float = @floatFromInt(wctx.cur_iters);
     const total_photons: u64 = @as(u64, @intCast(wctx.cur_iters)) * @as(u64, @intCast(ctx.photons_per_iter));
-    const max_comp = film.max_component_value;
-    const has_clamp = math.cfIsfinite(max_comp) and max_comp > 0.0;
+    const photon_pi = @as(Float, @floatFromInt(total_photons)) * types.pi;
 
     for (start..end) |idx| {
         const p = &pixels[idx];
-        const denom = @as(Float, @floatFromInt(total_photons)) * types.pi * (p.radius * p.radius);
-        var lr = p.ld.x / n + (if (denom > 0.0) p.tau.x / denom else 0.0);
-        var lg = p.ld.y / n + (if (denom > 0.0) p.tau.y / denom else 0.0);
-        var lb = p.ld.z / n + (if (denom > 0.0) p.tau.z / denom else 0.0);
-
-        if (!math.cfIsfinite(lr)) lr = 0.0;
-        if (!math.cfIsfinite(lg)) lg = 0.0;
-        if (!math.cfIsfinite(lb)) lb = 0.0;
-
-        if (has_clamp) {
-            const m = types.fmax(lr, types.fmax(lg, lb));
-            if (m > max_comp and m > 0.0) {
-                const s = max_comp / m;
-                lr *= s;
-                lg *= s;
-                lb *= s;
-            }
-        }
+        const r2 = p.radius * p.radius;
+        const area = photon_pi * r2;
+        const indirect = if (std.math.isNormal(r2) and math.cfIsfinite(area))
+            p.tau.div(area)
+        else
+            p.tau.div(photon_pi * p.radius).div(p.radius);
+        const rgb = p.ld.div(n).add(indirect);
+        const lr = rgb.x;
+        const lg = rgb.y;
+        const lb = rgb.z;
 
         if (film.kind == .rgb and idx < film.rgb_pixels.len) {
             const px = &film.rgb_pixels[idx];
@@ -1056,6 +1040,7 @@ fn sppmWriteFilmWorker(wctx: *const WriteFilmCtx, start: usize, end: usize) void
 
 fn writeFilmForIterations(ctx: *const SppmCtx, cur_iters: i32) void {
     ctx.scene.film.reset();
+    ctx.scene.film.pixels_in_output_space = true;
     const wctx = WriteFilmCtx{ .ctx = ctx, .cur_iters = cur_iters };
     thread.parallelFor(@intCast(ctx.n_pixels), 4096, &wctx, sppmWriteFilmWorker);
 }
@@ -1223,18 +1208,8 @@ pub fn integrateSppm(
         ctx.time_sample = sampling.radicalInverse(2, @intCast(iter));
         ctx.photon_time = scene.camera.sampleTime(ctx.time_sample);
 
-        // Precompute exact 3x4 spectrum -> sensor RGB matrix for this iteration
-        const e0 = scene.film.sensor.toSensorRgb(spec.specMake(1.0, 0.0, 0.0, 0.0), &ctx.pass_swl);
-        const e1 = scene.film.sensor.toSensorRgb(spec.specMake(0.0, 1.0, 0.0, 0.0), &ctx.pass_swl);
-        const e2 = scene.film.sensor.toSensorRgb(spec.specMake(0.0, 0.0, 1.0, 0.0), &ctx.pass_swl);
-        const e3 = scene.film.sensor.toSensorRgb(spec.specMake(0.0, 0.0, 0.0, 1.0), &ctx.pass_swl);
-        ctx.sensor_mat[0] = .{ e0.x, e1.x, e2.x, e3.x };
-        ctx.sensor_mat[1] = .{ e0.y, e1.y, e2.y, e3.y };
-        ctx.sensor_mat[2] = .{ e0.z, e1.z, e2.z, e3.z };
-
-        var term_swl = ctx.pass_swl;
-        term_swl.terminateSecondary();
-        ctx.hero_rgb_scale = scene.film.sensor.toSensorRgb(spec.specMake(1.0, 0.0, 0.0, 0.0), &term_swl);
+        ctx.hero_swl = ctx.pass_swl;
+        ctx.hero_swl.terminateSecondary();
 
         // Pass 1: Parallel Camera Pass (16x16 tiles)
         thread.parallelFor2D(x0, y0, x1, y1, 16, &ctx, sppmCameraWorker);
@@ -1255,15 +1230,15 @@ pub fn integrateSppm(
         if (any_vp and max_r > 0.0 and scene.lights.len > 0 and max_depth > 1) {
             for (grid) |*slot| slot.store(null, .monotonic);
             ctx.grid_bounds = gbox;
+            ctx.incomplete_grid.store(false, .monotonic);
 
             const diag = gbox.diagonal();
             const max_diag = diag.maxComp();
             if (max_diag > 0.0 and math.cfIsfinite(max_diag)) {
-                const base_res = sppmSafeClampI32(max_diag / max_r, 1, std.math.maxInt(i32));
-                const base_f: Float = @floatFromInt(base_res);
-                ctx.grid_res[0] = sppmSafeClampI32(base_f * diag.x / max_diag, 1, std.math.maxInt(i32));
-                ctx.grid_res[1] = sppmSafeClampI32(base_f * diag.y / max_diag, 1, std.math.maxInt(i32));
-                ctx.grid_res[2] = sppmSafeClampI32(base_f * diag.z / max_diag, 1, std.math.maxInt(i32));
+                const base: Float = @floatFromInt(sppmResolution(max_diag / max_r));
+                ctx.grid_res[0] = sppmAxisResolution(base, diag.x, max_diag);
+                ctx.grid_res[1] = sppmAxisResolution(base, diag.y, max_diag);
+                ctx.grid_res[2] = sppmAxisResolution(base, diag.z, max_diag);
             } else {
                 ctx.grid_res = .{ 1, 1, 1 };
             }
@@ -1308,7 +1283,7 @@ pub fn integrateSppm(
         }
     }
 
-    // Final Film Reconstruction: write sensor RGB directly into scene.film
+    // Final Film Reconstruction: write output RGB directly into scene.film
     writeFilmForIterations(&ctx, n_iterations);
 
     if (out_stats) |st| {

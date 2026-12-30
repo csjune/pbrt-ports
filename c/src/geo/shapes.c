@@ -439,7 +439,7 @@ void pbrt_si_init_geom(SurfaceInteraction *si, Vec3f p, Vec3f p_err, Vec2f uv, V
     si->p = p;
     si->p_err = p_err;
     si->uv = uv;
-    si->wo = v3_len_sq(wo) > PBRT_F(0.0) ? v3_norm(wo) : wo;
+    si->wo = v3_interaction_norm(wo);
     si->dpdu = dpdu;
     si->dpdv = dpdv;
     si->dndu = dndu;
@@ -451,7 +451,7 @@ void pbrt_si_init_geom(SurfaceInteraction *si, Vec3f p, Vec3f p_err, Vec2f uv, V
     si->medium_inside = -1;
     si->medium_outside = -1;
 
-    Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
+    Vec3f n = v3_interaction_norm(v3_direction_cross(dpdu, dpdv));
     if (flip_normal) n = v3_neg(n);
     si->n = n;
     si->shading.n = n;
@@ -1186,7 +1186,7 @@ PBRT_INLINE Float4 blp_diff_of_products(Float4 a, Float4 b, Float4 c, Float4 d) 
     return __builtin_elementwise_fma(a, b, -cd) + __builtin_elementwise_fma(-c, d, cd);
 }
 
-PBRT_INLINE i32 blp_solve(Ray ray, Float t_max, Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+PBRT_INLINE i32 blp_solve_scaled(Ray ray, Float t_max, Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
                           BLPQuery query, PbrtBLPHit *out_hits) {
     if (!(t_max > PBRT_F(0.0))) return 0;
 
@@ -1239,13 +1239,22 @@ PBRT_INLINE i32 blp_solve(Ray ray, Float t_max, Vec3f p00, Vec3f p10, Vec3f p01,
         Float vr = mat3_det(mv);
         if (!(vr >= PBRT_F(0.0) && vr <= p2)) continue;
         Float tr = mat3_det(mt);
-        /* Only surviving roots need the ray/patch error bound. */
-        Float eps = pbrt_gamma(30) * (v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(ray.d)) +
-                                    v3_max_comp(v3_abs(p00)) + v3_max_comp(v3_abs(p10)) +
-                                    v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11)));
-        if (!(tr > p2 * eps)) continue;
         Float t = tr / p2;
-        if (!(t < t_max)) continue;
+        if (!(t > 0 && t < t_max)) continue;
+        // Compare in scene units. Changing ray speed must not change occlusion.
+        Float extent = v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(p00)) +
+                       v3_max_comp(v3_abs(p10)) + v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11));
+        Float error = pbrt_gamma(30) * extent;
+        Float distance = t * v3_max_comp(v3_abs(ray.d));
+        if (!(distance > error)) continue;
+        if (distance * distance <= error * extent) {
+            Float v = vr / p2;
+            Vec3f du = v3_lerp(v, v3_sub(p10, p00), v3_sub(p11, p01));
+            Vec3f n = v3_cross(du, ud);
+            Float nd = v3_dot(n, ray.d);
+            if (nd * v3_dot(n, v3_add(delta_o, v3_scale(ud, v))) < 0 &&
+                nd * nd > pbrt_gamma(30) * v3_len_sq(n) * v3_len_sq(ray.d)) continue;
+        }
         if (query == BLP_ANY) return 1;
         if (query == BLP_CLOSEST) {
             t_max = t;
@@ -1259,6 +1268,36 @@ PBRT_INLINE i32 blp_solve(Ray ray, Float t_max, Vec3f p00, Vec3f p10, Vec3f p01,
         out_hits[1] = tmp;
     }
     return n_hits;
+}
+
+static i32 blp_solve(Ray ray, Float t_max, Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+                     BLPQuery query, PbrtBLPHit *out_hits) {
+    // The discriminant squares a triple product. Scale positions and the
+    // direction independently, then test the original open ray endpoint.
+    constexpr Float limit = sizeof(Float) == 4 ? 0x1p18f : 0x1p150;
+    Float dir = v3_max_comp(v3_abs(ray.d));
+    Float pos = v3_max_comp(v3_max(v3_abs(ray.o),
+                    v3_max(v3_max(v3_abs(p00), v3_abs(p10)), v3_max(v3_abs(p01), v3_abs(p11)))));
+    if (cf_max(dir, pos) <= limit && cf_min(dir, pos) >= 1 / limit)
+        return blp_solve_scaled(ray, t_max, p00, p10, p01, p11, query, out_hits);
+    if (!(dir > 0 && pos > 0 && cf_isfinite(dir) && cf_isfinite(pos))) return 0;
+    i32 pe = pbrt_binary_exponent(pos), de = pbrt_binary_exponent(dir);
+    Float ps = cf_ldexp(PBRT_F(0.5), pe), ds = cf_ldexp(PBRT_F(0.5), de);
+    ray.o = v3_div(ray.o, ps);
+    ray.d = v3_div(ray.d, ds);
+    PbrtBLPHit hits[2];
+    i32 count = blp_solve_scaled(ray, PBRT_INF, v3_div(p00, ps), v3_div(p10, ps),
+                                 v3_div(p01, ps), v3_div(p11, ps), BLP_ALL, hits);
+    i32 n = 0;
+    for (i32 i = 0; i < count; ++i) {
+        Float t = cf_ldexp(hits[i].t, pe - de);
+        if (!(t > 0 && t < t_max)) continue;
+        if (query == BLP_ANY) return 1;
+        hits[i].t = t;
+        out_hits[n++] = hits[i];
+        if (query == BLP_CLOSEST) break;
+    }
+    return n;
 }
 
 i32 pbrt_intersect_blp_raw_all(Ray ray, Float t_max,
@@ -1716,26 +1755,32 @@ static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
     Float dtheta = s->theta_z_max - s->theta_z_min;
     Float v = (dtheta != PBRT_F(0.0)) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0);
 
-    Float z_rad = cf_sqrt(p_hit.x * p_hit.x + p_hit.y * p_hit.y);
-    Float cos_phi = (z_rad > PBRT_F(0.0)) ? (p_hit.x / z_rad) : PBRT_F(1.0);
-    Float sin_phi = (z_rad > PBRT_F(0.0)) ? (p_hit.y / z_rad) : PBRT_F(0.0);
+    Vec3f radial = v3_interaction_norm(vec3(p_hit.x, p_hit.y, 0));
+    Float cos_phi = radial.x, sin_phi = radial.y;
     Vec3f dpdu = vec3(-s->phi_max * p_hit.y, s->phi_max * p_hit.x, PBRT_F(0.0));
     Float sin_theta = cf_safe_sqrt(PBRT_F(1.0) - cos_theta * cos_theta);
     Vec3f dpdv = v3_scale(vec3(p_hit.z * cos_phi, p_hit.z * sin_phi, -s->radius * sin_theta), dtheta);
 
-    Vec3f d2pduu = v3_scale(vec3(p_hit.x, p_hit.y, PBRT_F(0.0)), -s->phi_max * s->phi_max);
-    Vec3f d2pduv = v3_scale(vec3(-sin_phi, cos_phi, PBRT_F(0.0)), dtheta * p_hit.z * s->phi_max);
-    Vec3f d2pdvv = v3_scale(p_hit, -dtheta * dtheta);
-
     Float E = v3_dot(dpdu, dpdu), F = v3_dot(dpdu, dpdv), G = v3_dot(dpdv, dpdv);
-    Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
-    Float e = v3_dot(n, d2pduu), f_ff = v3_dot(n, d2pduv), g = v3_dot(n, d2pdvv);
     Float egf2 = pbrt_diff_of_products(E, G, F, F);
-    Float inv_egf2 = (egf2 == PBRT_F(0.0)) ? PBRT_F(0.0) : (PBRT_F(1.0) / egf2);
-    Vec3f dndu = v3_add(v3_scale(dpdu, (f_ff * F - e * G) * inv_egf2),
-                        v3_scale(dpdv, (e * F - f_ff * E) * inv_egf2));
-    Vec3f dndv = v3_add(v3_scale(dpdu, (g * F - f_ff * G) * inv_egf2),
-                        v3_scale(dpdv, (f_ff * F - g * E) * inv_egf2));
+    Vec3f dndu, dndv;
+    // The fundamental form determinant scales as radius^4. Outside its
+    // usable range differentiate the unit normal p / radius directly.
+    if (egf2 >= PBRT_MIN_NORMAL && egf2 <= 1 / PBRT_MIN_NORMAL) {
+        Vec3f d2pduu = v3_scale(vec3(p_hit.x, p_hit.y, 0), -s->phi_max * s->phi_max);
+        Vec3f d2pduv = v3_scale(vec3(-sin_phi, cos_phi, 0), dtheta * p_hit.z * s->phi_max);
+        Vec3f d2pdvv = v3_scale(p_hit, -dtheta * dtheta);
+        Vec3f n = v3_interaction_norm(v3_cross(dpdu, dpdv));
+        Float e = v3_dot(n, d2pduu), f_ff = v3_dot(n, d2pduv), g = v3_dot(n, d2pdvv);
+        Float inv_egf2 = 1 / egf2;
+        dndu = v3_add(v3_scale(dpdu, (f_ff * F - e * G) * inv_egf2),
+                      v3_scale(dpdv, (e * F - f_ff * E) * inv_egf2));
+        dndv = v3_add(v3_scale(dpdu, (g * F - f_ff * G) * inv_egf2),
+                      v3_scale(dpdv, (f_ff * F - g * E) * inv_egf2));
+    } else {
+        dndu = v3_div(dpdu, s->radius);
+        dndv = v3_div(dpdv, s->radius);
+    }
 
     Vec3f p_err = v3_scale(v3_abs(p_hit), pbrt_gamma(5));
     bool flip_normal = s->reverse_orientation ^ s->render_from_obj.swaps_handedness;
@@ -1791,28 +1836,9 @@ bool pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, Float t_max,
                                      SurfaceInteraction *out_si, Float *out_t_hit) {
     QuadricHit hits[2];
     if (!sphere_basic_intersect(s, ray, t_max, false, hits)) return false;
-    if (out_si) {
-        Vec3f p_hit = hits[0].p_obj;
-        if (s->is_full_sphere && p_hit.x == PBRT_F(0.0) && p_hit.y == PBRT_F(0.0))
-            p_hit.x = PBRT_F(1e-5) * s->radius;
-        Vec3f p_err = v3_scale(v3_abs(p_hit), pbrt_gamma(5));
-        Vec3f n_obj = p_hit;
-        bool flip_normal = s->reverse_orientation ^ s->render_from_obj.swaps_handedness;
-        pbrt_round_hit_bounds(&p_hit, &p_err);
-        Vec3f pe_w;
-        Vec3f p_w = xf_point_err(&s->render_from_obj, p_hit, p_err, &pe_w);
-        pbrt_round_hit_bounds(&p_w, &pe_w);
-        Vec3f n_w = v3_norm(xf_normal(&s->render_from_obj, n_obj));
-        if (flip_normal) n_w = v3_neg(n_w);
-        SurfaceInteraction si = {0};
-        si.p = p_w;
-        si.p_err = pe_w;
-        si.n = n_w;
-        si.shading.n = n_w;
-        si.wo = v3_neg(ray.d);
-        si.time = ray.time;
-        *out_si = si;
-    }
+    // A medium transition must offset the next ray exactly as a shaded hit
+    // would, including the tangent-derived normal at a pole.
+    if (out_si) *out_si = sphere_si_from_hit(s, hits[0], v3_neg(ray.d), ray.time);
     if (out_t_hit) *out_t_hit = hits[0].t_hit;
     return true;
 }

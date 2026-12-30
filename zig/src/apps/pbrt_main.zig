@@ -356,6 +356,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     const eff_spp = scene.effectiveSpp();
     const use_wf = scene.use_wavefront or opts.use_wavefront;
+    if (use_wf and scene.force_diffuse) {
+        writeErrFmt("pbrt: The wavefront integrator does not support --force-diffuse.\n", .{});
+        return 1;
+    }
 
     if (!opts.quiet) {
         writeOutFmt(

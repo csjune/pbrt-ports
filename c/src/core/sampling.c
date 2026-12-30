@@ -6,50 +6,9 @@
 #include "sys/mem.h"
 #include "sys/thread.h"
 
-/* The CPU reference rounds logf(1-u) to FP32 before dividing by the rate.
- * A one-bit change in free flight can reseed the entire shadow segment.
- * Arm logf range reduction and coefficients (see LICENSES). For a valid
- * FP32 variate below 1, x is in [2^-24,1], so no subnormal reduction is needed. */
-#ifdef PBRT_FLOAT_AS_DOUBLE
 Float pbrt_sample_exponential(Float u, Float rate) {
-    return -c_log(1.0 - u) / rate;
+    return -cf_log1p(-u) / rate;
 }
-#else
-f32 pbrt_sample_exponential(f32 u, f32 rate) {
-    static const struct { f64 inv_c, log_c; } bins[16] = {
-        { 0x1.661ec79f8f3bep+0, -0x1.57bf7808caadep-2 },
-        { 0x1.571ed4aaf883dp+0, -0x1.2bef0a7c06ddbp-2 },
-        { 0x1.49539f0f010bp+0, -0x1.01eae7f513a67p-2 },
-        { 0x1.3c995b0b80385p+0, -0x1.b31d8a68224e9p-3 },
-        { 0x1.30d190c8864a5p+0, -0x1.6574f0ac07758p-3 },
-        { 0x1.25e227b0b8eap+0, -0x1.1aa2bc79c81p-3 },
-        { 0x1.1bb4a4a1a343fp+0, -0x1.a4e76ce8c0e5ep-4 },
-        { 0x1.12358f08ae5bap+0, -0x1.1973c5a611cccp-4 },
-        { 0x1.0953f419900a7p+0, -0x1.252f438e10c1ep-5 },
-        { 0x1p+0, 0x0p+0 },
-        { 0x1.e608cfd9a47acp-1, 0x1.aa5aa5df25984p-5 },
-        { 0x1.ca4b31f026aap-1, 0x1.c5e53aa362eb4p-4 },
-        { 0x1.b2036576afce6p-1, 0x1.526e57720db08p-3 },
-        { 0x1.9c2d163a1aa2dp-1, 0x1.bc2860d22477p-3 },
-        { 0x1.886e6037841edp-1, 0x1.1058bc8a07ee1p-2 },
-        { 0x1.767dcf5534862p-1, 0x1.4043057b6ee09p-2 },
-    };
-    f32 x = 1.0f - u;
-    if (!(x > 0 && x <= 1)) return -c_logf(x) / rate;
-    u32 bits = f32_to_u32(x);
-    u32 offset = bits - 0x3f330000u;
-    u32 index = (offset >> 19) & 15u;
-    i32 k = (i32)offset >> 23;
-    f64 z = u32_to_f32(bits - (offset & 0xff800000u));
-    f64 r = c_fma(z, bins[index].inv_c, -1.0);
-    f64 base = c_fma((f64)k, 0x1.62e42fefa39efp-1, bins[index].log_c);
-    f64 rr = r * r;
-    f64 p = c_fma(0x1.5575b0be00b6ap-2, r, -0x1.ffffef20a4123p-2);
-    p = c_fma(-0x1.00ea348b88334p-2, rr, p);
-    f32 log_x = (f32)c_fma(p, rr, base + r);
-    return -log_x / rate;
-}
-#endif
 
 /* ============================================================================
  * Discrete Sampling

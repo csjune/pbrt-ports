@@ -169,6 +169,18 @@ PBRT_INLINE Vec3f mat4_apply_point(const Mat4 *m, Vec3f p) {
     return (Vec3f){ xp / wp, yp / wp, zp / wp };
 }
 
+/* ApplyInverse groups z with the translation. Regrouping it can select
+ * a different NanoVDB stencil when a camera or medium is far from zero. */
+PBRT_INLINE Vec3f mat4_apply_inv_point(const Mat4 *m, Vec3f p) {
+    Float q[4];
+    for (i32 i = 0; i < 4; ++i) {
+        const Float *r = m->m[i];
+        q[i] = (r[0] * p.x + r[1] * p.y) + (r[2] * p.z + r[3]);
+    }
+    Vec3f v = {q[0], q[1], q[2]};
+    return q[3] == PBRT_F(1.0) ? v : v3_div(v, q[3]);
+}
+
 PBRT_INLINE Vec3f mat4_apply_vec(const Mat4 *m, Vec3f v) {
     return (Vec3f){
         m->m[0][0] * v.x + m->m[0][1] * v.y + m->m[0][2] * v.z,
@@ -190,7 +202,7 @@ PBRT_INLINE Vec3f xf_point(const Transform *t, Vec3f p) { return mat4_apply_poin
 PBRT_INLINE Vec3f xf_vec(const Transform *t, Vec3f v) { return mat4_apply_vec(&t->m, v); }
 PBRT_INLINE Vec3f xf_normal(const Transform *t, Vec3f n) { return mat4_apply_normal(&t->m_inv, n); }
 
-PBRT_INLINE Vec3f xf_inv_point(const Transform *t, Vec3f p) { return mat4_apply_point(&t->m_inv, p); }
+PBRT_INLINE Vec3f xf_inv_point(const Transform *t, Vec3f p) { return mat4_apply_inv_point(&t->m_inv, p); }
 PBRT_INLINE Vec3f xf_inv_vec(const Transform *t, Vec3f v) { return mat4_apply_vec(&t->m_inv, v); }
 PBRT_INLINE Vec3f xf_inv_normal(const Transform *t, Vec3f n) { return mat4_apply_normal(&t->m, n); }
 

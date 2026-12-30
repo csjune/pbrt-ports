@@ -387,6 +387,12 @@ int c_main(int argc, char **argv) {
         return 1;
     }
 
+    if ((scene.use_wavefront || opts.use_wavefront) && scene.force_diffuse) {
+        c_eprintf("pbrt: The wavefront integrator does not support --force-diffuse.\n");
+        pbrt_scene_destroy(&scene);
+        sys_parallel_cleanup();
+        return 1;
+    }
     i32 eff_spp = (opts.spp_override > 0) ? opts.spp_override : scene.sampler.spp;
     if (opts.quick_render && opts.spp_override <= 0)
         eff_spp = i32_max(1, eff_spp / 4);

@@ -130,7 +130,7 @@ static const char CORNELL_BOX_PBRT[] =
     "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
     "AttributeEnd\n";
 
-static void test_cornell_bdpt_lightpath_mlt_parity(void) {
+static void test_mlt_raster_and_budget(void) {
     // Lerp, not a fused second product. Both terms round to +/-0.25.
     Float e = sizeof(Float) == 4 ? 0x1p-14 : 0x1p-29;
     Float u = PBRT_F(0.5) + e;
@@ -138,6 +138,32 @@ static void test_cornell_bdpt_lightpath_mlt_parity(void) {
     Vec2f raster = pbrt_mlt_raster(bounds, vec2(u, u));
     EXPECT_TRUE(raster.x == 0 && raster.y == 0);
 
+    Float density;
+    EXPECT_EQ_I64(pbrt_mlt_mutation_budget(PBRT_F(0.375), 1, &density), 1);
+    EXPECT_TRUE(density == 1 / PBRT_F(0.375));
+    EXPECT_EQ_I64(pbrt_mlt_mutation_budget(PBRT_F(1.875), 1, &density), 2);
+    EXPECT_TRUE(density == 2 / PBRT_F(1.875));
+    EXPECT_EQ_I64(pbrt_mlt_mutation_budget(PBRT_F(1.875), 8, &density), 15);
+    EXPECT_TRUE(density == 8);
+    const Float invalid[] = { 0, -1, PBRT_INF, PBRT_NAN, PBRT_F(0x1p63) };
+    for (usize i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        EXPECT_EQ_I64(pbrt_mlt_mutation_budget(invalid[i], 1, &density), 0);
+    EXPECT_EQ_I64(pbrt_mlt_mutation_budget(1, 0, &density), 0);
+
+    // Reference floor((i+1) * total / chains) - floor(i * total / chains)
+    // computed with wide integers. The products may not fit in i64.
+    const i64 total = 9223372036854771712LL, chains = 2147483647;
+    EXPECT_EQ_I64(pbrt_mlt_chain_mutations(total, 1, 0), total);
+    EXPECT_EQ_I64(pbrt_mlt_chain_mutations(total, chains, 0), 4294967297LL);
+    EXPECT_EQ_I64(pbrt_mlt_chain_mutations(total, chains, chains / 2), 4294967297LL);
+    EXPECT_EQ_I64(pbrt_mlt_chain_mutations(total, chains, chains - 1), 4294967298LL);
+    for (i64 i = 0; i < 7; ++i) {
+        EXPECT_EQ_I64(pbrt_mlt_chain_mutations(2, 7, i), i == 3 || i == 6);
+        EXPECT_EQ_I64(pbrt_mlt_chain_mutations(15, 7, i), i == 6 ? 3 : 2);
+    }
+}
+
+static void test_cornell_bdpt_lightpath_mlt_parity(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
     PbrtParseError err = {};
@@ -559,14 +585,14 @@ static void test_media_interface_infinite_dispersive(void) {
  * ============================================================================ */
 
 int c_main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
-
     c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
-    TEST_RUN(cornell_bdpt_lightpath_mlt_parity);
-    TEST_RUN(552_spp_and_crop_splat_invariance);
-    TEST_RUN(385_veach_correct_shading_normal);
-    TEST_RUN(media_interface_infinite_dispersive);
+    TEST_RUN(mlt_raster_and_budget);
+    if (argc < 2 || !c_streq(argv[1], "--unit")) {
+        TEST_RUN(cornell_bdpt_lightpath_mlt_parity);
+        TEST_RUN(552_spp_and_crop_splat_invariance);
+        TEST_RUN(385_veach_correct_shading_normal);
+        TEST_RUN(media_interface_infinite_dispersive);
+    }
 
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
     return g_test_failed == 0 ? 0 : 1;

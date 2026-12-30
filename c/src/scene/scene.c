@@ -691,6 +691,7 @@ typedef struct SceneBuilder {
     PbrtParamList        sampler_params;
     const char          *integrator_name;
     PbrtParamList        integrator_params;
+    PbrtFileLoc          integrator_loc;
 
     /* Deduplicated asset caches */
     StrIntMap         raw_img_map;
@@ -1156,7 +1157,7 @@ static void cb_sampler(void *user, const char *name, const PbrtParamList *params
 
 static void cb_integrator(void *user, const char *name, const PbrtParamList *params, PbrtFileLoc loc) {
     SceneBuilder *b = (SceneBuilder *)user;
-    (void)loc;
+    b->integrator_loc = builder_intern_loc(b, loc);
     b->integrator_name = arena_strdup(&b->arena, name ? name : "volpath");
     (void)clone_merged_param_list(&b->arena, nullptr, params, &b->integrator_params);
 }
@@ -3441,6 +3442,23 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
     else if (c_streq(ls_s, "exhaustive")) ic.light_sampler_kind = PBRT_LSAMPLER_EXHAUSTIVE;
     else                             ic.light_sampler_kind = PBRT_LSAMPLER_BVH;
 
+    // Check the scene values before --spp or --quick can mask an invalid budget.
+    if (ic.kind == PBRT_INTEGRATOR_SPPM && (!(ic.radius > 0) || !cf_isfinite(ic.radius))) {
+        builder_set_err(b, b->integrator_loc, "SPPM radius must be finite and positive (got %g).",
+                        (double)ic.radius);
+        return false;
+    }
+    if (ic.kind == PBRT_INTEGRATOR_MLT) {
+        if (ic.max_depth < 0)
+            builder_set_err(b, b->integrator_loc, "MLT maxdepth must be nonnegative (got %d).", ic.max_depth);
+        else if (ic.bootstrap_samples <= 0)
+            builder_set_err(b, b->integrator_loc, "MLT bootstrapsamples must be positive (got %d).", ic.bootstrap_samples);
+        else if (ic.chains <= 0)
+            builder_set_err(b, b->integrator_loc, "MLT chains must be positive (got %d).", ic.chains);
+        else if (ic.mutations_per_pixel <= 0)
+            builder_set_err(b, b->integrator_loc, "MLT mutationsperpixel must be positive (got %d).", ic.mutations_per_pixel);
+        if (b->had_error) return false;
+    }
     if (b->opts.spp_override > 0) ic.mutations_per_pixel = b->opts.spp_override;
     if (b->opts.quick_render) {
         ic.mutations_per_pixel = i32_max(1, ic.mutations_per_pixel / 16);
@@ -3501,8 +3519,13 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
         char *resolved = resolve_asset_path(b->root_dir, b->cam_loc, lfile);
         bool ok = false;
         if (resolved) {
-            ok = pbrt_camera_init_realistic_from_file(&s->camera, &rfc, &s->film, sopen, sclose,
-                                                      cam_med, resolved, foc_dist, ap_diam);
+            const char *aperture = pbrt_param_get_one_string(cpl, "aperture", "");
+            char *mask = (*aperture && !pbrt_realistic_builtin_aperture(aperture))
+                             ? resolve_asset_path(b->root_dir, b->cam_loc, aperture) : nullptr;
+            ok = pbrt_camera_init_realistic_with_aperture(&s->camera, &rfc, &s->film, sopen, sclose,
+                                                        cam_med, resolved, foc_dist, ap_diam,
+                                                        mask ? mask : aperture);
+            sys_free(mask);
             sys_free(resolved);
         }
         if (ok) return true;
@@ -3943,7 +3966,12 @@ static Float scene_disp_dist_fn(const Float p0[3], const Float p1[3], void *raw)
     const DispCbCtx *c = (const DispCbCtx *)raw;
     Vec3f v0 = xf_point(&c->render_from_obj, vec3(p0[0], p0[1], p0[2]));
     Vec3f v1 = xf_point(&c->render_from_obj, vec3(p1[0], p1[1], p1[2]));
-    return v3_dist(v0, v1);
+    Vec3f d = v3_sub(v1, v0);
+    Float scale = v3_max_comp(v3_abs(d));
+    if (scale == 0 || !cf_isfinite(scale)) return scale;
+    constexpr Float lo = sizeof(Float) == 4 ? 1e-18f : 1e-150;
+    constexpr Float hi = sizeof(Float) == 4 ? 1e18f : 1e150;
+    return scale >= lo && scale <= hi ? v3_len(d) : scale * v3_len(v3_div(d, scale));
 }
 
 typedef struct DispVertParCtx {
@@ -5166,16 +5194,6 @@ bool pbrt_scene_eval_bsdf(const PbrtScene *s, SurfaceInteraction *si,
                           bool *out_has_bssrdf) {
     if (out_has_bssrdf) *out_has_bssrdf = false;
     if (!s || !si || !swl) return false;
-    if (s->force_diffuse) {
-        if (pbrt_material_is_transparent(&s->materials, si->material_id))
-            return false;
-        if (out_bsdf) {
-            SampledSpectrum rho = pbrt_material_eval_albedo(&s->materials, &s->textures,
-                                                            si->material_id, si, swl);
-            *out_bsdf = pbrt_bsdf_from_si(si, pbrt_bxdf_diffuse(spec_clamp(rho, PBRT_F(0.0), PBRT_F(1.0))));
-        }
-        return true;
-    }
     return pbrt_material_eval_bsdf(&s->materials, &s->textures, si->material_id, si, swl,
                                    allow_multi, u_mix, out_bsdf, out_bssrdf, out_has_bssrdf);
 }

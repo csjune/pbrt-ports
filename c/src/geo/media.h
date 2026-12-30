@@ -151,15 +151,13 @@ typedef struct PbrtMediumProps {
     Float             g;
 } PbrtMediumProps;
 
-/* Immutable after NanoVDB construction. Density is the eligibility flag.
- * Store both extinction roundings used by the two estimators. */
+/* Borrow the immutable grid and cache the scaled coefficients. Copying
+ * the grid descriptor is safe when the medium store moves its elements. */
 typedef struct PbrtNvdbTracking {
     const CNanoVdbGrid *density;
-    const Float *voxels;
-    Bounds3f bounds;
-    Vec3f inv_diag;
+    PbrtMajorantGrid grid;
     Mat4 medium_from_render;
-    Float st_delta, p_abs, p_sca, st_ratio, g;
+    Float sigma_a, sigma_s;
 } PbrtNvdbTracking;
 
 typedef struct PbrtMedium {
@@ -311,15 +309,26 @@ typedef struct PbrtTrackingRay {
 
 typedef struct PbrtTrackingHit {
     Float t, rl_scale;
+    Vec3f p;
+    i64 interactions;
 } PbrtTrackingHit;
 
+/* The collision point also seeds direct lighting. Divide each component,
+ * rescaling first only if a finite direction lost its length when squared. */
 PBRT_INLINE PbrtTrackingRay pbrt_tracking_ray(Ray r, Float t_max) {
-    Float len = v3_len(r.d);
-    if (!(len > PBRT_F(0.0)) || !cf_isfinite(len) || !(t_max > PBRT_F(0.0)))
-        return (PbrtTrackingRay){};
-    Float inv = PBRT_F(1.0) / len;
-    return (PbrtTrackingRay){ r.o, v3_scale(r.d, inv),
-                              cf_isinf(t_max) ? PBRT_INF : t_max * len, inv };
+    if (!(t_max > 0)) return (PbrtTrackingRay){};
+    Float len2 = v3_len_sq(r.d), scale = 1;
+    if (len2 < PBRT_MIN_NORMAL || cf_isinf(len2)) {
+        scale = v3_max_comp(v3_abs(r.d));
+        if (!(scale > 0) || !cf_isfinite(scale)) return (PbrtTrackingRay){};
+        r.d = v3_div(r.d, scale);
+        t_max *= scale;
+        len2 = v3_len_sq(r.d);
+    }
+    if (!(len2 > 0)) return (PbrtTrackingRay){};
+    Float len = cf_sqrt(len2);
+    return (PbrtTrackingRay){ r.o, v3_div(r.d, len), t_max * len,
+                              (PBRT_F(1.0) / len) / scale };
 }
 
 /* Normalized segment, initialized density accessor, disjoint RNG and result. */
@@ -331,8 +340,7 @@ void pbrt_nvdb_ratio(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
                      SampledSpectrum *io_Tr, const SampledSpectrum *io_r_l,
                      SampledSpectrum *io_r_u);
 
-/* Fused register-resident achromatic NanoVDB ratio-tracking fast path (zero FastExp4,
- * zero callback overhead, affine index stepping, stack CNanoVdbAccessor reuse).
+/* Achromatic NanoVDB tracking shares the DDA with spectral tracking.
  * Returns true if handled (updates *io_Tr and optional *io_r_u in place; *io_r_l is invariant),
  * or false if caller should fall back to generic pbrt_sample_t_maj. */
 bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, Float t_max,
@@ -347,23 +355,19 @@ bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, Float t_m
                                          SampledSpectrum *io_r_l,
                                          SampledSpectrum *io_r_u);
 
-/* Fused register-resident achromatic NanoVDB delta-tracking fast path (supports both
- * non-emissive clouds and emissive blackbody temperature volumes).
- * Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
- *           1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated. */
+/* Preserve the actual collision point and each MIS update in the integrators.
+ * Returns: -1 = not eligible (fallback), 0 = unscattered,
+ *           1 = scattered (hit->p), 2 = absorbed/terminated. */
 i32  pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, Float t_max,
                                              Float u_init, PbrtRNG *rng,
                                              CNanoVdbAccessor *acc_d_cache,
                                              CNanoVdbAccessor *acc_t_cache,
                                              PbrtBlackbodyCache *bb_cache,
                                              const SampledWavelengths *swl,
-                                             bool allow_emit,
-                                             SampledSpectrum beta,
-                                             Float inv_ru_avg,
-                                             SampledSpectrum *io_L,
-                                             Float *out_t,
-                                             Float *out_rl_scale,
-                                             Float *out_g);
+                                             bool allow_emit, bool wavefront,
+                                             SampledSpectrum beta, SampledSpectrum r_u,
+                                             SampledSpectrum *io_r_l, SampledSpectrum *io_L,
+                                             PbrtTrackingHit *hit);
 i32  pbrt_medium_nvdb_delta_track_achrom(const PbrtMedium *m, Ray ray, Float t_max,
                                          Float u_init, PbrtRNG *rng,
                                          const SampledWavelengths *swl,

@@ -1,5 +1,5 @@
 // zig/src/core/sampling.zig — Sampling Primitives, Splines, Distributions & Low-Discrepancy Samplers.
-// Exact pbrt-v4 & c/ parity (FP32 & FP64): #571 zero-weight guards, inline Arm logf SampleExponential,
+// Exact pbrt-v4 & c/ parity (FP32 & FP64): #571 zero-weight guards, stable exponential sampling,
 // SIMD interval search, AliasTable FP64->FP32 norm, PiecewiseLinear2D, 8-wide SIMD Sobol, ZSobol 64-dim cache.
 const std = @import("std");
 const types = @import("../sys/types.zig");
@@ -192,42 +192,8 @@ pub inline fn sampleUniformTriangle(u: Vec2) Vec3 {
     return .{ .x = b0, .y = b1, .z = 1.0 - b0 - b1 };
 }
 
-/// Inline 16-bin Arm logf SampleExponential matching glibc logf rounding bit-for-bit in FP32.
 pub inline fn sampleExponential(u: Float, rate: Float) Float {
-    if (types.float_as_double) return -m.log(1.0 - u) / rate;
-    const Bin = struct { inv_c: f64, log_c: f64 };
-    const bins = [16]Bin{
-        .{ .inv_c = 0x1.661ec79f8f3bep+0, .log_c = -0x1.57bf7808caadep-2 },
-        .{ .inv_c = 0x1.571ed4aaf883dp+0, .log_c = -0x1.2bef0a7c06ddbp-2 },
-        .{ .inv_c = 0x1.49539f0f010bp+0, .log_c = -0x1.01eae7f513a67p-2 },
-        .{ .inv_c = 0x1.3c995b0b80385p+0, .log_c = -0x1.b31d8a68224e9p-3 },
-        .{ .inv_c = 0x1.30d190c8864a5p+0, .log_c = -0x1.6574f0ac07758p-3 },
-        .{ .inv_c = 0x1.25e227b0b8eap+0, .log_c = -0x1.1aa2bc79c81p-3 },
-        .{ .inv_c = 0x1.1bb4a4a1a343fp+0, .log_c = -0x1.a4e76ce8c0e5ep-4 },
-        .{ .inv_c = 0x1.12358f08ae5bap+0, .log_c = -0x1.1973c5a611cccp-4 },
-        .{ .inv_c = 0x1.0953f419900a7p+0, .log_c = -0x1.252f438e10c1ep-5 },
-        .{ .inv_c = 0x1p+0, .log_c = 0x0p+0 },
-        .{ .inv_c = 0x1.e608cfd9a47acp-1, .log_c = 0x1.aa5aa5df25984p-5 },
-        .{ .inv_c = 0x1.ca4b31f026aap-1, .log_c = 0x1.c5e53aa362eb4p-4 },
-        .{ .inv_c = 0x1.b2036576afce6p-1, .log_c = 0x1.526e57720db08p-3 },
-        .{ .inv_c = 0x1.9c2d163a1aa2dp-1, .log_c = 0x1.bc2860d22477p-3 },
-        .{ .inv_c = 0x1.886e6037841edp-1, .log_c = 0x1.1058bc8a07ee1p-2 },
-        .{ .inv_c = 0x1.767dcf5534862p-1, .log_c = 0x1.4043057b6ee09p-2 },
-    };
-    const x: f32 = 1.0 - u;
-    if (!(x > 0.0 and x <= 1.0)) return -m.logf(x) / rate;
-    const bits = types.f32ToU32(x);
-    const offset = bits -% 0x3f330000;
-    const index: usize = @intCast((offset >> 19) & 15);
-    const k: i32 = @as(i32, @bitCast(offset)) >> 23;
-    const z: f64 = @floatCast(types.u32ToF32(bits -% (offset & 0xff800000)));
-    const r = m.fma(z, bins[index].inv_c, -1.0);
-    const base = m.fma(@floatFromInt(k), 0x1.62e42fefa39efp-1, bins[index].log_c);
-    const rr = r * r;
-    var p = m.fma(0x1.5575b0be00b6ap-2, r, -0x1.ffffef20a4123p-2);
-    p = m.fma(-0x1.00ea348b88334p-2, rr, p);
-    const log_x: f32 = @floatCast(m.fma(p, rr, base + r));
-    return -log_x / rate;
+    return -m.cfLog1p(-u) / rate;
 }
 
 pub inline fn exponentialPdf(x: Float, a: Float) Float {
@@ -2296,9 +2262,9 @@ test "binary64 azimuth, spherical chord, distance and disk rims" {
     try std.testing.expectEqual(@as(f64, -0x1.5df9903f65303p-1), m.cos(0x1.29654fa672456p+1));
     try std.testing.expectEqual(@as(f64, 0x1.fe22323e08c9fp-3), m.asin(0x1.f8dfec576e73cp-3));
     try std.testing.expectEqual(@as(f64, 0x1.ecf101328de24p-1), m.asin(0x1.a43d5bbb253cfp-1));
-    try std.testing.expectEqual(@as(f64, -0x1.d8a7171b3629dp+0), m.log(0x1.43372d4a350ccp-3));
-    try std.testing.expectEqual(@as(f64, 0), sampleCosineHemisphere(Vec2.init(433.0 / 512.0, 0)).z);
-    try std.testing.expectEqual(@as(f64, 0), sampleCosineHemisphere(Vec2.init(79.0 / 512.0, 1)).z);
+    try std.testing.expectEqual(@as(f64, -0x1.d8a7171b3629cp+0), m.log(0x1.43372d4a350ccp-3));
+    try std.testing.expectEqual(@as(f64, 0x1.6a09e667f3bcdp-27), sampleCosineHemisphere(Vec2.init(433.0 / 512.0, 0)).z);
+    try std.testing.expectEqual(@as(f64, 0x1.6a09e667f3bcdp-27), sampleCosineHemisphere(Vec2.init(79.0 / 512.0, 1)).z);
 }
 
 test "cosine disk azimuth and independently rounded rim support" {

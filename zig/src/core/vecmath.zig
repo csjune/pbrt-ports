@@ -40,6 +40,28 @@ pub inline fn safeDiv(a: Float, b: Float) Float {
     return if (b == 0.0) 0.0 else a / b;
 }
 
+pub const geometry_limit: Float = if (types.float_as_double) 0x1p98 else 0x1p30;
+
+pub inline fn geometryScale(magnitude: Float) Float {
+    if (magnitude == 0 or (magnitude >= 1 / geometry_limit and magnitude <= geometry_limit)) return 1;
+    const fraction = if (types.float_as_double) 52 else 23;
+    return @max(std.math.floatMin(Float), types.bitsToFloat((types.floatToBits(magnitude) >> fraction) << fraction));
+}
+
+const Scaled = struct { mantissa: Float, exponent: i32 };
+
+fn scaledDet(a: Float, b: Float, c: Float, d: Float) Scaled {
+    const ma = std.math.frexp(a);
+    const mb = std.math.frexp(b);
+    const mc = std.math.frexp(c);
+    const md = std.math.frexp(d);
+    const left: i32 = if (a != 0 and b != 0) ma.exponent + mb.exponent else -8192;
+    const right: i32 = if (c != 0 and d != 0) mc.exponent + md.exponent else -8192;
+    const common = @max(left, right);
+    const v = std.math.frexp(diffOfProducts(m.cfLdexp(ma.significand, left - common), mb.significand, m.cfLdexp(mc.significand, right - common), md.significand));
+    return .{ .mantissa = v.significand, .exponent = if (v.significand == 0) -8192 else common + v.exponent };
+}
+
 pub inline fn radians(deg: Float) Float {
     return deg * (types.pi / 180.0);
 }
@@ -123,58 +145,13 @@ pub inline fn quadratic(a: Float, b: Float, c: Float) ?struct { t0: Float, t1: F
     return .{ .t0 = r0, .t1 = r1 };
 }
 
-/// pbrt-v4 FastExp: cubic on fractional base-2 exponent.
-pub inline fn fastExp(x: f32) f32 {
-    const xp = x * 1.442695041;
-    if (xp != xp) return xp;
-    if (xp < -127.0) return 0.0;
-    if (xp >= 128.0) return std.math.inf(f32);
-    const iv = m.floorf(xp);
-    const f = xp - iv;
-    var q = m.fmaf(f, 0.0781455737, 0.226173572);
-    q = m.fmaf(f, q, 0.695556856);
-    const bits: u32 = @bitCast(m.fmaf(f, q, 1.0));
-    const e: i32 = @as(i32, @intCast(bits >> 23)) + @as(i32, @intFromFloat(iv));
-    if (e <= 0) return 0.0;
-    if (e >= 255) return std.math.inf(f32);
-    return @bitCast((bits & 0x7fffff) | (@as(u32, @intCast(e)) << 23));
+/// CPU FastExp uses the same scalar kernel for both scalar and packet paths.
+pub inline fn fastExp(x: Float) Float {
+    return m.cfExp(x);
 }
 
 pub inline fn fastExp4(x: Float4) Float4 {
-    if (types.float_as_double) {
-        return .{
-            @floatCast(fastExp(@floatCast(x[0]))),
-            @floatCast(fastExp(@floatCast(x[1]))),
-            @floatCast(fastExp(@floatCast(x[2]))),
-            @floatCast(fastExp(@floatCast(x[3]))),
-        };
-    } else {
-        const f32x4 = types.f32x4;
-        const i32x4 = types.i32x4;
-        const u32x4 = types.u32x4;
-        const xp: f32x4 = x * @as(f32x4, @splat(1.442695041));
-        const is_nan = xp != xp;
-        const is_low = xp < @as(f32x4, @splat(-127.0));
-        const is_high = xp >= @as(f32x4, @splat(128.0));
-        const any_bad = is_nan | is_low | is_high;
-        const xp_c = @select(f32, any_bad, @as(f32x4, @splat(0.0)), xp);
-        const iv = @floor(xp_c);
-        const fv = xp_c - iv;
-        var q = @mulAdd(f32x4, fv, @splat(0.0781455737), @splat(0.226173572));
-        q = @mulAdd(f32x4, fv, q, @splat(0.695556856));
-        const bits: u32x4 = @bitCast(@mulAdd(f32x4, fv, q, @splat(1.0)));
-        const e: i32x4 = @as(i32x4, @bitCast(bits >> @as(@Vector(4, u5), @splat(23)))) + @as(i32x4, @intFromFloat(iv));
-        const res_bits: u32x4 = (bits & @as(u32x4, @splat(0x7fffff))) | (@as(u32x4, @bitCast(e)) << @as(@Vector(4, u5), @splat(23)));
-        var res: f32x4 = @bitCast(res_bits);
-        const vzero: f32x4 = @splat(0.0);
-        const vinf: f32x4 = @splat(std.math.inf(f32));
-        res = @select(f32, e <= @as(i32x4, @splat(0)), vzero, res);
-        res = @select(f32, e >= @as(i32x4, @splat(255)), vinf, res);
-        res = @select(f32, is_low, vzero, res);
-        res = @select(f32, is_high, vinf, res);
-        res = @select(f32, is_nan, xp, res);
-        return res;
-    }
+    return .{ m.cfExp(x[0]), m.cfExp(x[1]), m.cfExp(x[2]), m.cfExp(x[3]) };
 }
 
 // ============================================================================
@@ -656,6 +633,41 @@ pub const Vec3 = extern struct {
         if (l2 == 0.0) return zero();
         return a.div(m.cfSqrt(l2));
     }
+    pub inline fn interactionNorm(v: Vec3) Vec3 {
+        var a = v;
+        var len2 = a.lenSq();
+        if (len2 < std.math.floatMin(Float) or m.cfIsinf(len2)) {
+            const s = a.abs().maxComp();
+            if (s == 0) return a;
+            a = a.div(s);
+            len2 = a.lenSq();
+        }
+        return a.div(m.cfSqrt(len2));
+    }
+
+    // Scale each determinant independently so that short coordinates of a
+    // long edge survive cancellation. Area callers also need the exponent.
+    pub fn scaledCross(a: Vec3, b: Vec3, exp: *i32) Vec3 {
+        exp.* = 0;
+        const extent = a.abs().max(b.abs());
+        if (geometryScale(extent.x) == 1 and geometryScale(extent.y) == 1 and geometryScale(extent.z) == 1) {
+            const n = cross(a, b);
+            if (n.lenSq() >= std.math.floatMin(Float)) return n;
+        }
+        if (!m.cfIsfinite(a.x) or !m.cfIsfinite(a.y) or !m.cfIsfinite(a.z) or
+            !m.cfIsfinite(b.x) or !m.cfIsfinite(b.y) or !m.cfIsfinite(b.z)) return cross(a, b);
+        const x = scaledDet(a.y, b.z, a.z, b.y);
+        const y = scaledDet(a.z, b.x, a.x, b.z);
+        const z = scaledDet(a.x, b.y, a.y, b.x);
+        exp.* = @max(x.exponent, y.exponent, z.exponent);
+        return init(m.cfLdexp(x.mantissa, x.exponent - exp.*), m.cfLdexp(y.mantissa, y.exponent - exp.*), m.cfLdexp(z.mantissa, z.exponent - exp.*));
+    }
+
+    pub inline fn directionCross(a: Vec3, b: Vec3) Vec3 {
+        var exp: i32 = undefined;
+        return scaledCross(a, b, &exp);
+    }
+
     pub inline fn normYFirst(a: Vec3) Vec3 {
         const l2 = m.cfFma(a.z, a.z, m.cfFma(a.x, a.x, a.y * a.y));
         if (l2 == 0.0) return zero();

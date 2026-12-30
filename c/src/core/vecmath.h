@@ -527,6 +527,82 @@ PBRT_INLINE Float v3_min_comp(Vec3f v) {
 PBRT_INLINE bool v3_has_nan(Vec3f v) {
     return cf_isnan(v.x) || cf_isnan(v.y) || cf_isnan(v.z);
 }
+/* Preserve the standard order on ordinary data. Scaling a length only
+ * after squaring may already have discarded the direction. */
+#ifdef PBRT_FLOAT_AS_DOUBLE
+constexpr Float PBRT_MIN_NORMAL = 0x1p-1022;
+constexpr Float PBRT_GEOMETRY_LIMIT = 0x1p98;
+#else
+constexpr Float PBRT_MIN_NORMAL = 0x1p-126f;
+constexpr Float PBRT_GEOMETRY_LIMIT = 0x1p30f;
+#endif
+
+PBRT_INLINE Vec3f v3_interaction_norm(Vec3f a) {
+    Float len2 = v3_len_sq(a);
+    if (len2 < PBRT_MIN_NORMAL || cf_isinf(len2)) {
+        Float scale = v3_max_comp(v3_abs(a));
+        if (scale == 0) return a;
+        a = v3_div(a, scale);
+        len2 = v3_len_sq(a);
+    }
+    return v3_div(a, cf_sqrt(len2));
+}
+
+/* Exponent of a finite nonzero number as in frexp, including subnormals. */
+PBRT_INLINE i32 pbrt_binary_exponent(Float x) {
+    constexpr i32 fraction = sizeof(Float) == 4 ? 23 : 52;
+    constexpr i32 bias = sizeof(Float) == 4 ? 127 : 1023;
+    FloatBits bits = Float_to_bits(cf_fabs(x));
+    i32 exp = (i32)(bits >> fraction);
+    if (exp) return exp - bias + 1;
+    if (bits == 0) return 0;
+    return (i32)(8 * sizeof(Float)) - __builtin_clzg(bits) - fraction - bias + 1;
+}
+
+PBRT_INLINE Float pbrt_geometry_scale(Float m) {
+    if (m == 0 || (m >= 1 / PBRT_GEOMETRY_LIMIT && m <= PBRT_GEOMETRY_LIMIT)) return 1;
+    constexpr i32 fraction = sizeof(Float) == 4 ? 23 : 52;
+    return cf_max(PBRT_MIN_NORMAL, bits_to_Float((Float_to_bits(m) >> fraction) << fraction));
+}
+
+/* Keep each determinant at its own exponent until all three components
+ * are known. Scaling the whole edge could erase its shortest coordinate. */
+static inline Float pbrt_scaled_det(Float a, Float b, Float c, Float d, i32 *exp) {
+    i32 ea = pbrt_binary_exponent(a), eb = pbrt_binary_exponent(b);
+    i32 ec = pbrt_binary_exponent(c), ed = pbrt_binary_exponent(d);
+    i32 l = a != 0 && b != 0 ? ea + eb : -8192;
+    i32 r = c != 0 && d != 0 ? ec + ed : -8192;
+    i32 common = i32_max(l, r);
+    Float value = pbrt_diff_of_products(cf_ldexp(a, l - common - ea), cf_ldexp(b, -eb),
+                                        cf_ldexp(c, r - common - ec), cf_ldexp(d, -ed));
+    i32 e = pbrt_binary_exponent(value);
+    *exp = value == 0 ? -8192 : common + e;
+    return cf_ldexp(value, -e);
+}
+
+static inline Vec3f v3_scaled_cross(Vec3f a, Vec3f b, i32 *exp) {
+    *exp = 0;
+    Vec3f extent = v3_max(v3_abs(a), v3_abs(b));
+    if (pbrt_geometry_scale(extent.x) == 1 && pbrt_geometry_scale(extent.y) == 1 &&
+        pbrt_geometry_scale(extent.z) == 1) {
+        Vec3f n = v3_cross(a, b);
+        if (v3_len_sq(n) >= PBRT_MIN_NORMAL) return n;
+    }
+    if (!cf_isfinite(extent.x) || !cf_isfinite(extent.y) || !cf_isfinite(extent.z) ||
+        v3_has_nan(a) || v3_has_nan(b)) return v3_cross(a, b);
+    i32 ex, ey, ez;
+    Float x = pbrt_scaled_det(a.y, b.z, a.z, b.y, &ex);
+    Float y = pbrt_scaled_det(a.z, b.x, a.x, b.z, &ey);
+    Float z = pbrt_scaled_det(a.x, b.y, a.y, b.x, &ez);
+    *exp = i32_max(ex, i32_max(ey, ez));
+    return vec3(cf_ldexp(x, ex - *exp), cf_ldexp(y, ey - *exp), cf_ldexp(z, ez - *exp));
+}
+
+PBRT_INLINE Vec3f v3_direction_cross(Vec3f a, Vec3f b) {
+    i32 exp;
+    return v3_scaled_cross(a, b, &exp);
+}
+
 PBRT_INLINE Vec3f v3_gram_schmidt(Vec3f v, Vec3f w) {
     return v3_sub(v, v3_scale(w, v3_dot(v, w)));
 }
@@ -816,56 +892,11 @@ PBRT_INLINE Mat3 mat3_transpose(Mat3 a) {
     return r;
 }
 
-/* pbrt-v4 FastExp: cubic on the fractional base-2 exponent. Guard the
- * conversion to i32 before flooring very large or non-finite inputs. */
-PBRT_INLINE f32 pbrt_fast_exp(f32 x) {
-    f32 xp = x * 1.442695041f;
-    if (xp != xp) return xp;
-    if (xp < -127.0f) return 0.0f;
-    if (xp >= 128.0f) return __builtin_inff();
-    f32 i = c_floorf(xp), f = xp - i;
-    f32 q = c_fmaf(f, 0.0781455737f, 0.226173572f);
-    q = c_fmaf(f, q, 0.695556856f);
-    u32 bits = __builtin_bit_cast(u32, c_fmaf(f, q, 1.0f));
-    i32 e = (i32)(bits >> 23) + (i32)i;
-    if (e <= 0) return 0.0f;
-    if (e >= 255) return __builtin_inff();
-    return __builtin_bit_cast(f32, (bits & 0x7fffffu) | ((u32)e << 23));
-}
+/* CPU FastExp uses the same scalar kernel for both scalar and packet paths. */
+PBRT_INLINE Float pbrt_fast_exp(Float x) { return cf_exp(x); }
 
 PBRT_INLINE Float4 pbrt_fast_exp4(Float4 x) {
-#ifdef PBRT_FLOAT_AS_DOUBLE
-    return (Float4){ pbrt_fast_exp((f32)x[0]), pbrt_fast_exp((f32)x[1]),
-                     pbrt_fast_exp((f32)x[2]), pbrt_fast_exp((f32)x[3]) };
-#else
-    f32x4 xp = x * (f32x4){ 1.442695041f, 1.442695041f, 1.442695041f, 1.442695041f };
-    i32x4 is_nan  = (xp != xp);
-    i32x4 is_low  = (xp < (f32x4){ -127.0f, -127.0f, -127.0f, -127.0f });
-    i32x4 is_high = (xp >= (f32x4){ 128.0f, 128.0f, 128.0f, 128.0f });
-    f32x4 xp_c = (is_nan | is_low | is_high) ? (f32x4){ 0.0f, 0.0f, 0.0f, 0.0f } : xp;
-    f32x4 iv = __builtin_elementwise_floor(xp_c);
-    f32x4 fv = xp_c - iv;
-    f32x4 q = __builtin_elementwise_fma(
-        fv, (f32x4){ 0.0781455737f, 0.0781455737f, 0.0781455737f, 0.0781455737f },
-        (f32x4){ 0.226173572f, 0.226173572f, 0.226173572f, 0.226173572f });
-    q = __builtin_elementwise_fma(
-        fv, q, (f32x4){ 0.695556856f, 0.695556856f, 0.695556856f, 0.695556856f });
-    u32x4 bits = __builtin_bit_cast(
-        u32x4, __builtin_elementwise_fma(fv, q, (f32x4){ 1.0f, 1.0f, 1.0f, 1.0f }));
-    i32x4 e = __builtin_bit_cast(i32x4, bits >> 23) + __builtin_convertvector(iv, i32x4);
-    u32x4 res_bits = (bits & (u32x4){ 0x7fffffu, 0x7fffffu, 0x7fffffu, 0x7fffffu }) |
-                     (__builtin_bit_cast(u32x4, e) << 23);
-    f32x4 res = __builtin_bit_cast(f32x4, res_bits);
-    const f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
-    const f32 inf = __builtin_inff();
-    const f32x4 vinf = { inf, inf, inf, inf };
-    res = (e <= (i32x4){ 0, 0, 0, 0 }) ? vzero : res;
-    res = (e >= (i32x4){ 255, 255, 255, 255 }) ? vinf : res;
-    res = is_low ? vzero : res;
-    res = is_high ? vinf : res;
-    res = is_nan ? xp : res;
-    return res;
-#endif
+    return (Float4){ cf_exp(x[0]), cf_exp(x[1]), cf_exp(x[2]), cf_exp(x[3]) };
 }
 
 /* pbrt-v4 util/math.h: evaluate TwoProd and TwoSum from the last pair

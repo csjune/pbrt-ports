@@ -111,74 +111,6 @@ pub inline fn specLerp(t: Float, a: SampledSpectrum, b: SampledSpectrum) Sampled
 // 2. Visible Wavelength Sampling & CIE XYZ Conversion
 // ============================================================================
 
-fn visibleAtanh(x: Float) Float {
-    if (types.float_as_double) return m.atanh(x);
-    const a = m.fabsf(x);
-    if (!(a < 1.0)) return m.atanhf(x);
-    const twice = 2.0 * a;
-    const arg = if (a < 0.5) (twice + twice * a / (1.0 - a)) else (twice / (1.0 - a));
-    var k: f32 = 0.0;
-    var err: f32 = 0.0;
-    var f: f32 = arg;
-    if (arg >= 0.414213568) {
-        const u = 1.0 + arg;
-        err = (if (u >= 2.0) (1.0 - (u - arg)) else (arg - (u - 1.0))) / u;
-        const bits = types.f32ToU32(u);
-        const fraction = bits & 0x7fffff;
-        const exponent: i32 = if (fraction >= 0x3504f7) 126 else 127;
-        k = @floatFromInt(@as(i32, @intCast(bits >> 23)) - exponent);
-        f = types.u32ToF32(fraction | (@as(u32, @intCast(exponent)) << 23)) - 1.0;
-    }
-    const s = f / (2.0 + f);
-    const q = s * s;
-    const h = 0.5 * f * f;
-    var p: f32 = 0.15313838422 + q * 0.1479819864;
-    p = 0.1818357259 + q * p;
-    p = 0.22222198546 + q * p;
-    p = 0.2857142985 + q * p;
-    p = 0.400000006 + q * p;
-    p = 0.66666668653 + q * p;
-    const tail = s * (h + q * p) + (k * 9.0580006145e-6 + err);
-    const l = k * 0.69313812256 - ((h - tail) - f);
-    return m.copysignf(0.5 * l, x);
-}
-
-fn visibleCosh(x_in: Float) Float {
-    if (types.float_as_double) return m.cosh(x_in);
-    const x = m.fabsf(x_in);
-    if (x < 0.3465735903) {
-        const half = 0.5 * x;
-        const q = x * half;
-        var p: f32 = 4.008217729e-6 - q * 2.010992188e-7;
-        p = -7.936508383e-5 + q * p;
-        p = 0.001587301609 + q * p;
-        p = -0.03333333507 + q * p;
-        const r = 1.0 + q * p;
-        const t = 3.0 - r * half;
-        const e = q * ((r - t) / (6.0 - x * t));
-        const mv = x - (x * e - q);
-        return 1.0 + mv * mv / (2.0 * (1.0 + mv));
-    }
-    const scale_tbl = [32]f64{
-        0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
-        0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
-        0x1.306fe0a31b715p+0, 0x1.371a7373aa9cbp+0, 0x1.3dea64c123422p+0, 0x1.44e086061892dp+0,
-        0x1.4bfdad5362a27p+0, 0x1.5342b569d4f82p+0, 0x1.5ab07dd485429p+0, 0x1.6247eb03a5585p+0,
-        0x1.6a09e667f3bcdp+0, 0x1.71f75e8ec5f74p+0, 0x1.7a11473eb0187p+0, 0x1.82589994cce13p+0,
-        0x1.8ace5422aa0dbp+0, 0x1.93737b0cdc5e5p+0, 0x1.9c49182a3f090p+0, 0x1.a5503b23e255dp+0,
-        0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
-        0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
-    };
-    const z: f64 = @as(f64, @floatCast(x)) * 0x1.71547652b82fep+5;
-    const i: u32 = @intFromFloat(z + 0.5);
-    const r = (z - @as(f64, @floatFromInt(i))) * 0x1p-5;
-    const a = m.fma(0x1.c6af84b912394p-5, r, 0x1.ebfce50fac4f3p-3);
-    const b = m.fma(0x1.62e42ff0c52d6p-1, r, 1.0);
-    const shift: u5 = @intCast(i >> 5);
-    const e: f32 = @floatCast((scale_tbl[i & 31] * @as(f64, @floatFromInt(@as(u32, 1) << shift))) * m.fma(a, r * r, b));
-    return 0.5 * e + 0.5 / e;
-}
-
 pub fn sampleVisibleWavelengths(u: Float) SampledWavelengths {
     var swl = SampledWavelengths{ .secondary_terminated = false };
     inline for (0..n_spectrum) |i| {
@@ -187,12 +119,12 @@ pub fn sampleVisibleWavelengths(u: Float) SampledWavelengths {
         // The CPU inverse and PDF use binary32 constants in both modes.
         // Keep both products separate: the FP32 u == 1 lane is in range.
         const t = @as(f32, 0.85691062) - @as(f32, 1.82750197) * up;
-        const lambda = 538.0 - @as(f32, 138.888889) * visibleAtanh(t);
+        const lambda = 538.0 - @as(f32, 138.888889) * m.cfAtanh(t);
         swl.lambda[i] = lambda;
         if (lambda < lambda_min or lambda > lambda_max) {
             swl.pdf[i] = 0.0;
         } else {
-            const ch = visibleCosh(@as(f32, 0.0072) * (lambda - 538.0));
+            const ch = m.cfCosh(@as(f32, 0.0072) * (lambda - 538.0));
             swl.pdf[i] = @as(f32, 0.0039398042) / (ch * ch);
         }
     }
@@ -266,9 +198,9 @@ pub fn swlToY(L: SampledSpectrum, swl: *const SampledWavelengths) Float {
 // 3. Blackbody, Piecewise Linear, Named Spectra & CIE D
 // ============================================================================
 
-const c_light: Float = 299792458.0;
-const planck_h: Float = 6.62606957e-34;
-const boltzmann_k: Float = 1.3806488e-23;
+const c_light: Float = @as(f32, 299792458.0);
+const planck_h: Float = @as(f32, 6.62606957e-34);
+const boltzmann_k: Float = @as(f32, 1.3806488e-23);
 
 pub const BlackbodyCache = struct {
     cached_lambda: Float4 = specZero(),
@@ -279,48 +211,29 @@ pub const BlackbodyCache = struct {
 
 fn planckRadiance(lambda5: Float, lambda_k: Float, T: Float) Float {
     const arg = (planck_h * c_light) / (lambda_k * T);
-    const e: Float = @floatCast(vm.fastExp(@floatCast(arg)));
+    const e: Float = vm.fastExp(arg);
     const denom = lambda5 * (e - 1.0);
     return if (denom > 0.0) (2.0 * planck_h * c_light * c_light) / denom else 0.0;
 }
 
 pub fn blackbody(lambda_nm: Float, T: Float) Float {
     if (!(T > 0.0 and lambda_nm > 0.0)) return 0.0;
-    const l = lambda_nm * 1e-9;
+    const l = lambda_nm * @as(f32, 1e-9);
     const l2 = l * l;
     return planckRadiance(l2 * l2 * l, l * boltzmann_k, T);
 }
 
 pub fn blackbodyNorm(lambda_nm: Float, T: Float) Float {
     if (!(T > 0.0)) return 0.0;
-    const lmax = 2.8977721e-3 / T;
+    const lmax = @as(f32, 2.8977721e-3) / T;
     const peak = blackbody(lmax * 1e9, T);
     return if (peak > 0.0) blackbody(lambda_nm, T) * (1.0 / peak) else 0.0;
 }
 
 pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths, cache: *BlackbodyCache) SampledSpectrum {
     if (!(T > 0.0)) return specZero();
-    if (!types.float_as_double and normalize) {
-        // Direct normalized Planck formula in nanometers (4-wide SIMD cfExp4, zero peak exp):
-        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
-        const lam_max_nm: Float = 2.8977721e6 / T;
-        const hc_over_kb_t_nm: Float = 1.43877695998e7 / T;
-        const lv = swl.lambda;
-        const valid = lv > specZero();
-        const safe_lv = @select(Float, valid, lv, specSplat(1.0));
-        const ratio = specSplat(lam_max_nm) / safe_lv;
-        const r2 = ratio * ratio;
-        const r5 = (r2 * r2) * ratio;
-        const exp_arg = specSplat(hc_over_kb_t_nm) / safe_lv;
-        const denom = vm.fastExp4(exp_arg) - specSplat(1.0);
-        const good = valid & (denom > specZero()) & (denom < specSplat(std.math.inf(Float)));
-        const safe_denom = @select(Float, good, denom, specSplat(1.0));
-        // fastExp(1.43877695998e7f / 2.8977721e6f) - 1.0f so peak matches blackbody(lamMax, T) == 1.0f
-        const le = (r5 * specSplat(142.33909606933594)) / safe_denom;
-        return @select(Float, good, le, specZero());
-    }
     if (!cache.ready or @reduce(.Or, cache.cached_lambda != swl.lambda)) {
-        const l = swl.lambda * specSplat(1e-9);
+        const l = swl.lambda * specSplat(@as(f32, 1e-9));
         const l2 = l * l;
         cache.cached_lambda = swl.lambda;
         cache.lambda5 = l2 * l2 * l;
@@ -329,7 +242,7 @@ pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths
     }
     var sc: Float = 1.0;
     if (normalize) {
-        const lmax = 2.8977721e-3 / T;
+        const lmax = @as(f32, 2.8977721e-3) / T;
         const peak = blackbody(lmax * 1e9, T);
         if (!(peak > 0.0)) return specZero();
         sc = 1.0 / peak;

@@ -633,8 +633,8 @@ pub const Scene = struct {
     }
 
     /// Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
-    /// resolving nested MixMaterial, applying NormalMap/BumpMap/Displacement, and respecting
-    /// `self.force_diffuse`.
+    /// resolving nested MixMaterial and applying NormalMap/BumpMap/Displacement.
+    /// The integrator applies --force-diffuse using its own sample stream.
     pub fn evalBsdf(
         self: *const Scene,
         si: *SurfaceInteraction,
@@ -645,13 +645,6 @@ pub const Scene = struct {
         out_bssrdf: ?*?TabulatedBSSRDF,
     ) ?BSDF {
         if (out_bssrdf) |ob| ob.* = null;
-        if (self.force_diffuse) {
-            const resolved_id = self.materials.resolveMix(&self.textures, si.material_id, si, u_mix);
-            si.material_id = resolved_id;
-            if (self.materials.isTransparent(resolved_id)) return null;
-            const rho = self.materials.evalAlbedo(&self.textures, resolved_id, si, swl);
-            return BSDF.fromSi(si, bxdf_mod.BxDF.initDiffuse(spec.specClamp(rho, 0.0, 1.0)));
-        }
         return self.materials.evalBsdf(
             &self.textures,
             si.material_id,
@@ -662,6 +655,16 @@ pub const Scene = struct {
             mode,
             out_bssrdf,
         );
+    }
+
+    pub fn sampledBsdf(self: *const Scene, si: *SurfaceInteraction, swl: *SampledWavelengths, sampler: *sampling.Sampler, mode: TransportMode) ?BSDF {
+        var bsdf = self.evalBsdf(si, swl, -1.0, true, mode, null) orelse return null;
+        if (self.force_diffuse) {
+            const uc = sampler.get1D();
+            const u = sampler.get2D();
+            bsdf.forceDiffuse(si.wo, uc, u);
+        }
+        return bsdf;
     }
 
     /// Evaluates TabulatedBSSRDF for a resolved SubsurfaceMaterial (returns `null` otherwise).
@@ -1258,6 +1261,7 @@ const SceneBuilder = struct {
     sampler_params: ParamList = .{},
     integrator_name: []const u8 = "volpath",
     integrator_params: ParamList = .{},
+    integrator_loc: FileLoc = .{},
     accel_name: []const u8 = "bvh",
     accel_params: ParamList = .{},
 
@@ -2140,8 +2144,8 @@ fn cbSampler(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc:
 }
 
 fn cbIntegrator(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
-    _ = loc;
     const b = getBuilder(user);
+    b.integrator_loc = b.internLoc(loc);
     b.integrator_name = b.arenaDup(if (name.len > 0) name else "volpath") catch return;
     b.integrator_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
 }
@@ -4160,8 +4164,11 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
     s.color_space = fcs;
 
     const film_ptr = try alloc.create(fc.Film);
-    errdefer alloc.destroy(film_ptr);
-    film_ptr.* = try fc.Film.init(alloc, &fcfg, &filt);
+    // Once installed, the scene owns the film on all later error paths.
+    film_ptr.* = fc.Film.init(alloc, &fcfg, &filt) catch |err| {
+        alloc.destroy(film_ptr);
+        return err;
+    };
     s.film = film_ptr;
     s.has_film = true;
 
@@ -4270,6 +4277,22 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
         ic.light_sampler_name = "bvh";
     }
 
+    // Validate the scene before applying sample and depth overrides or quick mode.
+    if (ic.kind == .sppm and (!(ic.sppm_radius > 0) or !m.cfIsfinite(ic.sppm_radius))) {
+        b.setError(b.integrator_loc, "SPPM radius must be finite and positive (got {e}).", .{ic.sppm_radius});
+        return error.InvalidScene;
+    }
+    if (ic.kind == .mlt) {
+        if (ic.max_depth < 0)
+            b.setError(b.integrator_loc, "MLT maxdepth must be nonnegative (got {d}).", .{ic.max_depth})
+        else if (ic.mlt_bootstrap <= 0)
+            b.setError(b.integrator_loc, "MLT bootstrapsamples must be positive (got {d}).", .{ic.mlt_bootstrap})
+        else if (ic.mlt_chains <= 0)
+            b.setError(b.integrator_loc, "MLT chains must be positive (got {d}).", .{ic.mlt_chains})
+        else if (ic.mlt_mutations_per_pixel <= 0)
+            b.setError(b.integrator_loc, "MLT mutationsperpixel must be positive (got {d}).", .{ic.mlt_mutations_per_pixel});
+        if (b.err.has_error) return error.InvalidScene;
+    }
     if (b.opts.max_depth_override >= 0) ic.max_depth = b.opts.max_depth_override;
     if (b.opts.spp_override > 0) ic.mlt_mutations_per_pixel = b.opts.spp_override;
     if (b.opts.quick) {
@@ -4334,7 +4357,13 @@ fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
         if (lfile.len > 0) {
             const resolved = try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, lfile);
             defer b.allocator.free(resolved);
-            if (fc.Camera.initRealisticFromFile(b.allocator, &rfc, s.film, sopen, sclose, cam_med, resolved, foc_dist, ap_diam)) |cam| {
+            const aperture = cpl.getOneString("aperture", "");
+            const mask = if (aperture.len != 0 and !fc.builtinAperture(aperture))
+                try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, aperture)
+            else
+                null;
+            defer if (mask) |path| b.allocator.free(path);
+            if (fc.Camera.initRealisticWithAperture(b.allocator, &rfc, s.film, sopen, sclose, cam_med, resolved, foc_dist, ap_diam, mask orelse aperture)) |cam| {
                 s.camera = cam;
                 return;
             } else |_| {}
@@ -4862,7 +4891,12 @@ fn sceneDispDistFn(p0: *const [3]Float, p1: *const [3]Float, raw: ?*anyopaque) F
     const c: *const DispCbCtx = @ptrCast(@alignCast(raw.?));
     const v0 = c.render_from_obj.applyPoint(Vec3.init(p0[0], p0[1], p0[2]));
     const v1 = c.render_from_obj.applyPoint(Vec3.init(p1[0], p1[1], p1[2]));
-    return Vec3.dist(v0, v1);
+    const d = v1.sub(v0);
+    const scale = d.abs().maxComp();
+    if (scale == 0 or !m.cfIsfinite(scale)) return scale;
+    const lo: Float = if (types.float_as_double) 1e-150 else 1e-18;
+    const hi: Float = if (types.float_as_double) 1e150 else 1e18;
+    return if (scale >= lo and scale <= hi) d.len() else scale * d.div(scale).len();
 }
 
 const DispVertParCtx = struct {
@@ -5896,7 +5930,12 @@ fn finalizeBuilderIntoScene(
     }
 
     buildFilmSamplerIntegrator(b, &s) catch |err| {
-        if (out_err) |oe| oe.setError(.{}, "failed to initialize film/sampler/integrator ({s})", .{@errorName(err)});
+        if (out_err) |oe| {
+            if (b.err.has_error)
+                oe.copyFrom(&b.err)
+            else
+                oe.setError(.{}, "failed to initialize film/sampler/integrator ({s})", .{@errorName(err)});
+        }
         return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
     };
 
@@ -6316,7 +6355,10 @@ test "Scene KdTree accelerator, CLI overrides (force_diffuse, quick, crop_window
     const r_inst = Ray.init(Vec3.init(0.0, 0.0, 1.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
     const h_inst = scene.intersect(r_inst, 10.0) orelse return error.TestUnexpectedResult;
     var si_glass = h_inst.si;
-    const bsdf = scene.evalBsdf(&si_glass, &swl, -1.0, true, .radiance, null) orelse return error.TestUnexpectedResult;
+    var sampled = try sampling.Sampler.init(alloc, .independent, 1, .{ .x = 1, .y = 1 }, .none, 0);
+    defer sampled.deinit(alloc);
+    sampled.startPixel(.{ .x = 0, .y = 0 }, 0, 0);
+    const bsdf = scene.sampledBsdf(&si_glass, &swl, &sampled, .radiance) orelse return error.TestUnexpectedResult;
     try t.expect(bsdf.isDiffuse());
 
     // 2. Strict pbrt-v4 validation: ObjectInstance inside ObjectBegin MUST fail!
@@ -6334,6 +6376,33 @@ test "Scene KdTree accelerator, CLI overrides (force_diffuse, quick, crop_window
     try t.expectError(LoadError.ParseFailed, res);
     try t.expect(perr.has_error);
     try t.expect(std.mem.indexOf(u8, perr.message(), "ObjectInstance") != null);
+}
+
+test "integrator budgets are checked at their source location before overrides" {
+    const t = std.testing;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive" },
+        .{ "\"sppm\" \"float radius\" -1", "SPPM radius must be finite and positive" },
+        .{ "\"mlt\" \"integer chains\" 0", "MLT chains must be positive" },
+        .{ "\"mlt\" \"integer mutationsperpixel\" -1", "MLT mutationsperpixel must be positive" },
+        .{ "\"mlt\" \"integer bootstrapsamples\" 0", "MLT bootstrapsamples must be positive" },
+        .{ "\"mlt\" \"integer maxdepth\" -1", "MLT maxdepth must be nonnegative" },
+    };
+    for (cases) |c| {
+        var buf: [256]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n" ++
+            "  Integrator {s}\nWorldBegin\n", .{c[0]});
+        var perr: ParseError = .{};
+        try t.expectError(LoadError.InvalidScene, loadSceneString(t.allocator, src, "budget.pbrt", .{
+            .quick = true,
+            .spp_override = 4,
+        }, &perr));
+        try t.expect(perr.has_error);
+        try t.expectEqualStrings("budget.pbrt", perr.filename());
+        try t.expectEqual(2, perr.line);
+        try t.expectEqual(3, perr.column);
+        try t.expect(std.mem.indexOf(u8, perr.message(), c[1]) != null);
+    }
 }
 
 test "Scene all materials, procedural textures, shapes, media, animated transform & GBufferFilm" {

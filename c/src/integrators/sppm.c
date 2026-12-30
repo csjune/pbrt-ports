@@ -11,7 +11,7 @@
  *     pbrt_light_sample_le, TransportMode::Importance BSDF sampling,
  *     Russian roulette, dispersive secondary-wavelength handling).
  *   - Parallel progressive radius shrinkage (gamma = 2/3) & flux (tau) accumulation.
- *   - Parallel final radiance reconstruction directly into scene->film (exact sensor RGB
+ *   - Parallel final radiance reconstruction directly into scene->film (exact output RGB
  *     conversion matching pbrt-v4, splat_scale = 1.0f).
  */
 #include "integrators/integrator.h"
@@ -34,8 +34,8 @@ typedef struct SPPMVisiblePoint {
 
 typedef struct SPPMPixel {
     Float              radius;
-    Vec3f            ld;   /* accumulated direct lighting (sensor RGB) */
-    Vec3f            tau;  /* accumulated total indirect flux (sensor RGB) */
+    Vec3f            ld;   /* accumulated direct lighting (output RGB) */
+    Vec3f            tau;  /* accumulated total indirect flux (output RGB) */
     Float              n;    /* effective photon count N */
     SPPMVisiblePoint vp;
 } SPPMPixel;
@@ -43,7 +43,7 @@ typedef struct SPPMPixel {
 /* Updated in photon order, then consumed in parallel across pixels. */
 typedef struct SPPMPhotonAcc {
     Vec3f phi;
-    u32   m;
+    u64   m;
 } SPPMPhotonAcc;
 
 /* A record is one accepted grid hit, including hits with zero flux. Do not
@@ -69,10 +69,11 @@ typedef struct SPPMBlock {
     SPPMDeposit hits[DEPOSITS_PER_BLOCK];
 } SPPMBlock;
 
-/* v4 visits every bucket entry, even when cells for one visible point collide. */
+/* Each visible point may appear in multiple cells with the same hash. */
 typedef struct SPPMPixelListNode {
     struct SPPMPixelListNode *next;
     u32                       pixel_idx;
+    i32                       cell[3];
 } SPPMPixelListNode;
 
 typedef struct SPPMBoundsRed {
@@ -93,6 +94,7 @@ typedef struct SPPMCtx {
     const PbrtDigitPermTable      *digit_perms;
     _Atomic(SPPMPixelListNode *)  *grid;
     u32                            hash_size;
+    _Atomic bool                   incomplete_grid;
     SysArena                      *arenas;
     i32                            n_arenas;
     SPPMBoundsRed                 *b_red;
@@ -113,8 +115,7 @@ typedef struct SPPMCtx {
     SampledWavelengths             pass_swl;
     Float                            time_sample;
     Float                            photon_time;
-    Float4                          sensor_mat[3];  /* 3x4 spectrum -> sensor RGB rows */
-    Vec3f                          hero_rgb_scale; /* lane-0 -> sensor RGB when terminated */
+    SampledWavelengths             hero_swl;
 
     Bounds3f                       grid_bounds;
     i32                            grid_res[3];
@@ -141,18 +142,9 @@ void pbrt_sppm_get_last_radius_history(Float *out_mean, Float *out_max, i32 max_
  * 2. Small Math, Color, Halton, Grid & Ray Helpers
  * ============================================================================ */
 
-PBRT_INLINE Float sppm_dot4(Float4 a, Float4 b) {
-    Float4 p = a * b;
-    return (p[0] + p[1]) + (p[2] + p[3]);
-}
-
-PBRT_INLINE Vec3f sppm_spec_to_sensor_rgb(const SPPMCtx *ctx, SampledSpectrum L,
-                                          bool secondary_terminated) {
-    if (secondary_terminated)
-        return v3_scale(ctx->hero_rgb_scale, L[0]);
-    return vec3(sppm_dot4(L, ctx->sensor_mat[0]),
-                sppm_dot4(L, ctx->sensor_mat[1]),
-                sppm_dot4(L, ctx->sensor_mat[2]));
+/* Convert each contribution in film order, before accumulating or shrinking. */
+PBRT_INLINE Vec3f sppm_output_rgb(const SPPMCtx *ctx, SampledSpectrum L, bool terminated) {
+    return pbrt_film_to_output_rgb(&ctx->scene->film, L, terminated ? &ctx->hero_swl : &ctx->pass_swl);
 }
 
 PBRT_INLINE void sppm_add_ld(Vec3f *dst, const SPPMCtx *ctx, SampledSpectrum L,
@@ -162,7 +154,7 @@ PBRT_INLINE void sppm_add_ld(Vec3f *dst, const SPPMCtx *ctx, SampledSpectrum L,
     } else if (spec_is_zero(L)) {
         return;
     }
-    Vec3f rgb = sppm_spec_to_sensor_rgb(ctx, L, secondary_terminated);
+    Vec3f rgb = sppm_output_rgb(ctx, L, secondary_terminated);
     if (cf_isfinite(rgb.x) && cf_isfinite(rgb.y) && cf_isfinite(rgb.z)) {
         dst->x += rgb.x;
         dst->y += rgb.y;
@@ -207,37 +199,36 @@ PBRT_INLINE Vec2f sppm_halton_2d(i32 *dim, u64 halton_index, const PbrtDigitPerm
     return vec2(u0, u1);
 }
 
-PBRT_INLINE i32 sppm_safe_clamp_i32(Float v, i32 lo, i32 hi) {
-    if (!cf_isfinite(v) || v <= (Float)lo) return lo;
-    if (v >= (Float)hi) return hi;
-    return i32_clamp((i32)v, lo, hi);
+PBRT_INLINE i32 sppm_resolution(Float cells) {
+    if (!(cells > 1)) return 1;
+    return (f64)cells < 2147483647.0 ? (i32)cells : 2147483647;
 }
 
-PBRT_INLINE bool sppm_to_grid(Vec3f p, Bounds3f bounds, const i32 grid_res[3], i32 out[3]) {
-    bool in_bounds = true;
+PBRT_INLINE i32 sppm_axis_resolution(i32 base, Float d, Float max_diag) {
+    Float scaled = (Float)base * d;
+    return sppm_resolution(cf_isfinite(scaled) ? scaled / max_diag : (Float)base * (d / max_diag));
+}
+
+PBRT_INLINE void sppm_to_grid(Vec3f p, Bounds3f bounds, const i32 res[3], i32 cell[3]) {
     Vec3f diag = bounds3f_diagonal(bounds);
-    Vec3f rel  = v3_sub(p, bounds.pmin);
-    const Float r[3] = { rel.x, rel.y, rel.z };
-    const Float d[3] = { diag.x, diag.y, diag.z };
+    Vec3f rel = v3_sub(p, bounds.pmin);
+    const Float r[3] = {rel.x, rel.y, rel.z};
+    const Float d[3] = {diag.x, diag.y, diag.z};
     for (i32 i = 0; i < 3; ++i) {
-        if (!(d[i] > PBRT_F(0.0)) || !cf_isfinite(r[i]) || !cf_isfinite(d[i])) {
-            out[i] = 0;
-            in_bounds = false;
-            continue;
-        }
-        /* v4 casts toward zero, so coordinates in (-1,0) are in cell zero. */
-        Float fl = (r[i] / d[i]) * (Float)grid_res[i];
-        if (!cf_isfinite(fl) || fl <= -PBRT_F(1.0)) {
-            out[i] = 0;
-            in_bounds = false;
-        } else if (fl >= (Float)grid_res[i]) {
-            out[i] = grid_res[i] - 1;
-            in_bounds = false;
-        } else {
-            out[i] = i32_clamp((i32)fl, 0, grid_res[i] - 1);
-        }
+        // Degenerate axes have one cell. The upper face belongs to the last
+        // cell even when a point just inside has rounded up to res[i].
+        Float c = res[i] == 1 ? 0 : (r[i] / d[i]) * (Float)res[i];
+        cell[i] = !(c > 0) ? 0 : ((f64)c >= res[i] ? res[i] - 1 : (i32)c);
     }
-    return in_bounds;
+}
+
+PBRT_INLINE bool sppm_in_radius(Vec3f vp, Vec3f hit, Float radius) {
+    Float r2 = radius * radius;
+    if (__builtin_isnormal(r2)) return v3_dist_sq(vp, hit) <= r2;
+    Vec3f d = v3_abs(v3_sub(vp, hit));
+    Float scale = v3_max_comp(d);
+    if (scale == 0) return true;
+    return cf_isfinite(scale) && scale * v3_len(v3_div(d, scale)) <= radius;
 }
 
 PBRT_INLINE u32 sppm_grid_hash(i32 ix, i32 iy, i32 iz, u32 hash_size) {
@@ -399,7 +390,7 @@ static void sppm_camera_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void
                 pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->n_iterations);
 
                 PbrtBSDF bsdf;
-                if (!pbrt_scene_eval_bsdf(scene, &si, &swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+                if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &sampler, &bsdf, nullptr)) {
                     if (++null_cnt >= 64)
                         break;
                     i32 next_med = (v3_dot(rd.ray.d, si.n) > PBRT_F(0.0))
@@ -521,7 +512,8 @@ static void sppm_bounds_worker(i64 start, i64 end, i32 tid, void *raw) {
             if (!p->vp.valid || !spec_any_nonzero(p->vp.beta))
                 continue;
             Float r = p->radius;
-            Vec3f rv = vec3_splat(r);
+            // Only widen the lookup. A rounded distance can equal the radius.
+            Vec3f rv = vec3_splat(pbrt_next_float_up(r));
             gbox = bounds3f_union_pt(gbox, v3_sub(p->vp.p, rv));
             gbox = bounds3f_union_pt(gbox, v3_add(p->vp.p, rv));
             if (r > max_r) max_r = r;
@@ -535,7 +527,7 @@ static void sppm_bounds_worker(i64 start, i64 end, i32 tid, void *raw) {
 }
 
 static void sppm_grid_insert_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid, void *raw) {
-    const SPPMCtx *ctx = (const SPPMCtx *)raw;
+    SPPMCtx *ctx = raw;
     const SPPMPixel *pixels = ctx->pixels;
     _Atomic(SPPMPixelListNode *) *grid = ctx->grid;
     i32 tslot = (tid >= 0 && tid < ctx->n_arenas) ? tid : 0;
@@ -555,17 +547,24 @@ static void sppm_grid_insert_worker(i32 tx0, i32 ty0, i32 tx1, i32 ty1, i32 tid,
             if (!p->vp.valid || !spec_any_nonzero(p->vp.beta))
                 continue;
 
-            Vec3f rv = vec3_splat(p->radius);
+            Vec3f rv = vec3_splat(pbrt_next_float_up(p->radius));
             i32 pmin[3], pmax[3];
-            (void)sppm_to_grid(v3_sub(p->vp.p, rv), gbounds, ctx->grid_res, pmin);
-            (void)sppm_to_grid(v3_add(p->vp.p, rv), gbounds, ctx->grid_res, pmax);
+            sppm_to_grid(v3_sub(p->vp.p, rv), gbounds, ctx->grid_res, pmin);
+            sppm_to_grid(v3_add(p->vp.p, rv), gbounds, ctx->grid_res, pmax);
 
             for (i32 gz = pmin[2]; gz <= pmax[2]; ++gz) {
                 for (i32 gy = pmin[1]; gy <= pmax[1]; ++gy) {
                     for (i32 gx = pmin[0]; gx <= pmax[0]; ++gx) {
                         SPPMPixelListNode *node = (SPPMPixelListNode *)sys_arena_alloc(
                             arena, sizeof(SPPMPixelListNode), alignof(SPPMPixelListNode));
-                        if (!node) continue;
+                        if (!node) {
+                            // An incomplete grid must never drop photon contributions.
+                            atomic_store_explicit(&ctx->incomplete_grid, true, memory_order_relaxed);
+                            return;
+                        }
+                        node->cell[0] = gx;
+                        node->cell[1] = gy;
+                        node->cell[2] = gz;
                         node->pixel_idx = (u32)pidx;
                         u32 h = sppm_grid_hash(gx, gy, gz, hash_size);
                         SPPMPixelListNode *old_head =
@@ -602,11 +601,20 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
     const Bounds3f gbounds = ctx->grid_bounds;
     const u32 hash_size = ctx->hash_size;
     const i32 max_depth = ctx->max_depth;
+    const bool scan = atomic_load_explicit(&ctx->incomplete_grid, memory_order_relaxed);
     const u64 hbase = (u64)ctx->iter * (u64)ctx->photons_per_iter;
 
     i64 local_rays = 0;
 
+    // Key the material stream by photon and pass so replay never depends on
+    // which camera tile or photon block a worker processed previously.
+    PbrtSampler material_sampler;
+    if (scene->force_diffuse)
+        pbrt_sampler_init(&material_sampler, PBRT_SAMPLER_INDEPENDENT, ctx->n_iterations,
+                          pt2i(1, 1), PBRT_RAND_NONE, scene->integrator.seed);
     for (i64 photon_idx = start; photon_idx < end; ++photon_idx) {
+        if (scene->force_diffuse)
+            pbrt_sampler_start_pixel(&material_sampler, pt2i((i32)photon_idx, -1 - ctx->iter), 0, 0);
         u64 halton_index = hbase + (u64)photon_idx;
         i32 halton_dim = 0;
 
@@ -633,7 +641,7 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
         Float denom = p_l * les.pdf_pos * les.pdf_dir;
         if (!(denom > PBRT_F(0.0)))
             continue;
-        SampledSpectrum beta = les.L * (abs_cos / denom);
+        SampledSpectrum beta = les.L * spec_splat(abs_cos) / spec_splat(denom);
         if (!spec_any_nonzero(beta) || spec_has_nan(beta))
             continue;
 
@@ -647,42 +655,31 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
                                       &si, &t_hit))
                 break;
 
-            /* Skip transparent "interface" surfaces before photon deposit without mutating swl */
-            i32 resolved_mat = si.material_id;
-            if (resolved_mat >= 0 && resolved_mat < scene->materials.n_materials &&
-                scene->materials.materials[resolved_mat].kind == PBRT_MAT_MIX) {
-                resolved_mat = pbrt_material_resolve_mix(&scene->materials, &scene->textures,
-                                                         resolved_mat, &si, -PBRT_F(1.0));
-                si.material_id = resolved_mat;
-            }
-            if (pbrt_material_is_transparent(&scene->materials, resolved_mat)) {
-                if (++null_cnt >= 64)
-                    break;
-                i32 next_med = (v3_dot(photon_ray.d, si.n) > PBRT_F(0.0))
-                                   ? si.medium_outside : si.medium_inside;
-                photon_ray = ray_make(
-                    pbrt_offset_ray_origin(si.p, si.p_err, si.n, photon_ray.d),
-                    photon_ray.d, photon_ray.time, next_med);
-                continue;
-            }
-            null_cnt = 0;
-
             /* Deposit indirect photons (depth > 0; direct lighting handled in camera pass) */
             if (depth > 0) {
                 i32 pg[3];
-                if (sppm_to_grid(si.p, gbounds, ctx->grid_res, pg)) {
+                if (bounds3f_inside(si.p, gbounds)) {
+                    sppm_to_grid(si.p, gbounds, ctx->grid_res, pg);
                     u32 h = sppm_grid_hash(pg[0], pg[1], pg[2], hash_size);
                     Vec3f wi = v3_neg(photon_ray.d);
-                    for (SPPMPixelListNode *node =
-                             atomic_load_explicit(&grid[h], memory_order_relaxed);
-                         node != nullptr; node = node->next) {
-                        if (node->next)
-                            __builtin_prefetch(node->next, 0, 3);
-                        u32 pidx = node->pixel_idx;
+                    SPPMPixelListNode *node = scan ? nullptr :
+                        atomic_load_explicit(&grid[h], memory_order_relaxed);
+                    u32 next_pixel = 0;
+                    while (node || (scan && next_pixel < ctx->n_pixels)) {
+                        u32 pidx;
+                        if (node) {
+                            SPPMPixelListNode *entry = node;
+                            node = node->next;
+                            if (entry->cell[0] != pg[0] || entry->cell[1] != pg[1] ||
+                                entry->cell[2] != pg[2]) continue;
+                            pidx = entry->pixel_idx;
+                        } else {
+                            pidx = next_pixel++;
+                            if (!pixels[pidx].vp.valid || !spec_any_nonzero(pixels[pidx].vp.beta))
+                                continue;
+                        }
                         const SPPMPixel *pixel = &pixels[pidx];
-                        Float r = pixel->radius;
-                        if (v3_dist_sq(pixel->vp.p, si.p) > r * r)
-                            continue;
+                        if (!sppm_in_radius(pixel->vp.p, si.p, pixel->radius)) continue;
 
                         SampledSpectrum f_vp = pbrt_bsdf_f(&pixel->vp.bsdf, pixel->vp.wo, wi,
                                                            PBRT_TRANSPORT_RADIANCE);
@@ -691,7 +688,7 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
                         Vec3f deposit = vec3(0, 0, 0);
                         if (term ? (phi[0] != PBRT_F(0.0)) : spec_any_nonzero(phi)) {
                             SampledSpectrum contrib = pixel->vp.beta * phi;
-                            Vec3f phi_rgb = sppm_spec_to_sensor_rgb(ctx, contrib, term);
+                            Vec3f phi_rgb = sppm_output_rgb(ctx, contrib, term);
                             if (cf_isfinite(phi_rgb.x) && cf_isfinite(phi_rgb.y) &&
                                 cf_isfinite(phi_rgb.z)) {
                                 deposit = phi_rgb;
@@ -715,8 +712,7 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
             pbrt_si_compute_differentials(&si, nullptr, &scene->camera, ctx->n_iterations);
 
             PbrtBSDF photon_bsdf;
-            if (!pbrt_scene_eval_bsdf(scene, &si, &swl, true, -PBRT_F(1.0),
-                                      &photon_bsdf, nullptr, nullptr)) {
+            if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &material_sampler, &photon_bsdf, nullptr)) {
                 if (++null_cnt >= 64)
                     break;
                 i32 next_med = (v3_dot(photon_ray.d, si.n) > PBRT_F(0.0))
@@ -727,6 +723,7 @@ static void sppm_trace_block(const SPPMCtx *ctx, i64 start, i64 end, i32 tid, SP
                 continue;
             }
 
+            null_cnt = 0;
             /* Sequence Sample1D before Sample2D explicitly (left-to-right). */
             Float uc = sppm_halton_1d(&halton_dim, halton_index, digit_perms);
             Vec2f u2 = sppm_halton_2d(&halton_dim, halton_index, digit_perms);
@@ -828,17 +825,25 @@ static void sppm_update_pixels_worker(i64 start, i64 end, i32 tid, void *raw) {
         SPPMPixel *p = &pixels[i];
         SPPMPhotonAcc *acc = &accs[i];
 
-        u32 m = acc->m;
+        u64 m = acc->m;
         if (m > 0) {
             Float mf = (Float)m;
             Float n_new = p->n + GAMMA * mf;
             Float ratio = n_new / (p->n + mf);
             Float r_new = p->radius * cf_sqrt(ratio);
 
-            // v4 rounds each squared radius before multiplying and dividing.
-            Vec3f flux = v3_scale(v3_add(p->tau, acc->phi), r_new * r_new);
-            Float old_r2 = p->radius * p->radius;
-            p->tau = vec3(flux.x / old_r2, flux.y / old_r2, flux.z / old_r2);
+            // Preserve the usual evaluation order. If a squared area or the
+            // product is unrepresentable, take the ratio before squaring.
+            Float new_area = r_new * r_new, old_area = p->radius * p->radius;
+            Vec3f flux = v3_add(p->tau, acc->phi);
+            Float shrink = r_new / p->radius;
+            p->tau = v3_scale(flux, shrink * shrink);
+            if (__builtin_isnormal(new_area) && cf_isfinite(old_area)) {
+                Vec3f scaled = v3_scale(flux, new_area);
+                if (__builtin_isnormal(scaled.x)) p->tau.x = scaled.x / old_area;
+                if (__builtin_isnormal(scaled.y)) p->tau.y = scaled.y / old_area;
+                if (__builtin_isnormal(scaled.z)) p->tau.z = scaled.z / old_area;
+            }
             p->n = n_new;
             p->radius = r_new;
 
@@ -860,29 +865,16 @@ static void sppm_write_film_worker(i64 start, i64 end, i32 tid, void *raw) {
     // until the multiply by Pi, and widen only the completed pixel for Film.
     const Float n = (Float)ctx->n_iterations;
     const u64 total_photons = (u64)ctx->n_iterations * (u64)ctx->photons_per_iter;
-    const Float max_comp = film->max_component_value;
-    const bool has_clamp = cf_isfinite(max_comp) && max_comp > PBRT_F(0.0);
+    const Float photon_pi = (Float)total_photons * PBRT_PI;
 
     for (i64 i = start; i < end; ++i) {
         const SPPMPixel *p = &pixels[i];
-        Float denom = (Float)total_photons * PBRT_PI * (p->radius * p->radius);
-        Float lr = p->ld.x / n + (denom > PBRT_F(0.0) ? p->tau.x / denom : PBRT_F(0.0));
-        Float lg = p->ld.y / n + (denom > PBRT_F(0.0) ? p->tau.y / denom : PBRT_F(0.0));
-        Float lb = p->ld.z / n + (denom > PBRT_F(0.0) ? p->tau.z / denom : PBRT_F(0.0));
-
-        if (!cf_isfinite(lr)) lr = PBRT_F(0.0);
-        if (!cf_isfinite(lg)) lg = PBRT_F(0.0);
-        if (!cf_isfinite(lb)) lb = PBRT_F(0.0);
-
-        if (has_clamp) {
-            Float m = cf_max(lr, cf_max(lg, lb));
-            if (m > max_comp && m > PBRT_F(0.0)) {
-                Float s = max_comp / m;
-                lr *= s;
-                lg *= s;
-                lb *= s;
-            }
-        }
+        Float r2 = p->radius * p->radius, area = photon_pi * r2;
+        Vec3f indirect = __builtin_isnormal(r2) && cf_isfinite(area)
+            ? v3_div(p->tau, area)
+            : v3_div(v3_div(p->tau, photon_pi * p->radius), p->radius);
+        Vec3f rgb = v3_add(v3_div(p->ld, n), indirect);
+        Float lr = rgb.x, lg = rgb.y, lb = rgb.z;
 
         usize idx = (usize)i;
         if (film->kind == PBRT_FILM_RGB && film->rgb_pixels) {
@@ -1058,23 +1050,8 @@ void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts,
         ctx.time_sample = pbrt_radical_inverse(2, (u64)iter);
         ctx.photon_time = pbrt_camera_sample_time(&scene->camera, ctx.time_sample);
 
-        /* Precompute exact 3x4 spectrum -> sensor RGB matrix for this iteration */
-        Vec3f e0 = pbrt_pixel_sensor_to_sensor_rgb(
-            &scene->film.sensor, spec_make(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), &ctx.pass_swl);
-        Vec3f e1 = pbrt_pixel_sensor_to_sensor_rgb(
-            &scene->film.sensor, spec_make(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)), &ctx.pass_swl);
-        Vec3f e2 = pbrt_pixel_sensor_to_sensor_rgb(
-            &scene->film.sensor, spec_make(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)), &ctx.pass_swl);
-        Vec3f e3 = pbrt_pixel_sensor_to_sensor_rgb(
-            &scene->film.sensor, spec_make(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), &ctx.pass_swl);
-        ctx.sensor_mat[0] = (Float4){ e0.x, e1.x, e2.x, e3.x };
-        ctx.sensor_mat[1] = (Float4){ e0.y, e1.y, e2.y, e3.y };
-        ctx.sensor_mat[2] = (Float4){ e0.z, e1.z, e2.z, e3.z };
-
-        SampledWavelengths term_swl = ctx.pass_swl;
-        pbrt_swl_terminate_secondary(&term_swl);
-        ctx.hero_rgb_scale = pbrt_pixel_sensor_to_sensor_rgb(
-            &scene->film.sensor, spec_make(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), &term_swl);
+        ctx.hero_swl = ctx.pass_swl;
+        pbrt_swl_terminate_secondary(&ctx.hero_swl);
 
         /* Pass 1: Parallel Camera Pass (16x16 tiles) */
         sys_parallel_for_2d(x0, y0, x1, y1, 16, 16, sppm_camera_worker, &ctx);
@@ -1095,14 +1072,15 @@ void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts,
         if (any_vp && max_r > PBRT_F(0.0) && scene->n_lights > 0 && max_depth > 1) {
             memset(grid, 0, (usize)hash_size * sizeof(_Atomic(SPPMPixelListNode *)));
             ctx.grid_bounds = gbox;
+            atomic_store_explicit(&ctx.incomplete_grid, false, memory_order_relaxed);
 
             Vec3f diag = bounds3f_diagonal(gbox);
             Float max_diag = v3_max_comp(diag);
             if (max_diag > PBRT_F(0.0) && cf_isfinite(max_diag)) {
-                i32 base_res = sppm_safe_clamp_i32(max_diag / max_r, 1, 2147483647);
-                ctx.grid_res[0] = sppm_safe_clamp_i32((Float)base_res * diag.x / max_diag, 1, 2147483647);
-                ctx.grid_res[1] = sppm_safe_clamp_i32((Float)base_res * diag.y / max_diag, 1, 2147483647);
-                ctx.grid_res[2] = sppm_safe_clamp_i32((Float)base_res * diag.z / max_diag, 1, 2147483647);
+                i32 base_res = sppm_resolution(max_diag / max_r);
+                ctx.grid_res[0] = sppm_axis_resolution(base_res, diag.x, max_diag);
+                ctx.grid_res[1] = sppm_axis_resolution(base_res, diag.y, max_diag);
+                ctx.grid_res[2] = sppm_axis_resolution(base_res, diag.z, max_diag);
             } else {
                 ctx.grid_res[0] = ctx.grid_res[1] = ctx.grid_res[2] = 1;
             }
@@ -1135,8 +1113,9 @@ void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts,
         }
     }
 
-    /* Final Film Reconstruction: write sensor RGB directly into scene->film */
+    /* Final Film Reconstruction: write output RGB directly into scene->film */
     pbrt_film_reset(&scene->film);
+    scene->film.pixels_in_output_space = true;
     sys_parallel_for(0, n_pixels, 4096, sppm_write_film_worker, &ctx);
 
     i64 total_rays = 0;

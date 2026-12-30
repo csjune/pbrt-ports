@@ -64,10 +64,13 @@ static Float bdpt_scene_radius(const PbrtScene *scene) {
     return (r > PBRT_F(0.0) && cf_isfinite(r)) ? r : PBRT_F(1.0);
 }
 
-static Float bdpt_crop_splat_scale(const PbrtFilm *film) {
+static Float camera_splat_scale(const PbrtFilm *film, Float sample_area) {
     Float full_area = (Float)film->full_resolution.x * (Float)film->full_resolution.y;
-    Float crop_area = (Float)bounds2i_area(film->pixel_bounds);
-    return (crop_area > PBRT_F(0.0) && full_area > PBRT_F(0.0)) ? (full_area / crop_area) : PBRT_F(1.0);
+    return full_area / sample_area;
+}
+
+static Float bdpt_crop_splat_scale(const PbrtFilm *film) {
+    return camera_splat_scale(film, (Float)bounds2i_area(film->pixel_bounds));
 }
 
 PBRT_INLINE i32 si_get_medium(const SurfaceInteraction *si, i32 ray_med, Vec3f w) {
@@ -156,6 +159,7 @@ typedef struct PbrtBDPTVertex {
     PbrtBDPTVertexKind kind;
     bool               delta;
     bool               is_infinite_light;
+    Float              ortho_area; /* Nonzero for a parallel camera endpoint. */
     SampledSpectrum    beta;
     Float                pdf_fwd;
     Float                pdf_rev;
@@ -222,13 +226,16 @@ static Float vertex_convert_density(const PbrtBDPTVertex *v, Float pdf, const Pb
     Float inv_dist2 = PBRT_F(1.0) / l2;
     if (vertex_is_on_surface(next))
         pdf *= v3_abs_dot_normal(next->ng, v3_scale(w, cf_sqrt(inv_dist2)));
-    return pdf * inv_dist2;
+    // Parallel projection has no inverse-square falloff.
+    return v->ortho_area > 0 ? pdf / v->ortho_area : pdf * inv_dist2;
 }
 
-static PbrtBDPTVertex vertex_create_camera_ray(Ray ray, SampledSpectrum beta) {
+static PbrtBDPTVertex vertex_create_camera_ray(const PbrtCamera *cam, Ray ray) {
     PbrtBDPTVertex v = {};
     v.kind           = BDPT_VERTEX_CAMERA;
-    v.beta           = beta;
+    v.beta           = spec_splat(1);
+    if (cam->kind == PBRT_CAM_ORTHOGRAPHIC && cam->lens_radius <= 0)
+        v.ortho_area = cam->image_area;
     v.p              = ray.o;
     v.time           = ray.time;
     v.medium_id      = ray.medium_id;
@@ -240,22 +247,17 @@ static PbrtBDPTVertex vertex_create_camera_ray(Ray ray, SampledSpectrum beta) {
     return v;
 }
 
-static PbrtBDPTVertex vertex_create_camera_lens(Vec3f p_lens, Vec3f n_lens, Float time,
-                                                i32 medium_id, SampledSpectrum beta) {
-    PbrtBDPTVertex v = {};
-    v.kind           = BDPT_VERTEX_CAMERA;
-    v.beta           = beta;
-    v.p              = p_lens;
-    v.ng             = n_lens;
-    v.ns             = n_lens;
-    v.time           = time;
-    v.medium_id      = medium_id;
-    v.medium_inside  = medium_id;
-    v.medium_outside = medium_id;
-    v.light_idx      = -1;
-    v.area_light_id  = -1;
-    v.material_id    = -1;
+static PbrtBDPTVertex vertex_create_camera_lens(const PbrtCamera *cam, const PbrtCameraWiSample *cs) {
+    Ray ray = ray_make(cs->p_lens, v3_neg(cs->wi), cs->time, cs->medium_id);
+    PbrtBDPTVertex v = vertex_create_camera_ray(cam, ray);
+    v.beta = cs->Wi / spec_splat(cs->pdf);
+    v.ng = v.ns = cs->n_lens;
     return v;
+}
+
+static PbrtBDPTVertex camera_endpoint(const PbrtCamera *cam, Float u_time) {
+    Ray r = { .time = pbrt_camera_sample_time(cam, u_time), .medium_id = -1 };
+    return vertex_create_camera_ray(cam, r);
 }
 
 static PbrtBDPTVertex vertex_create_light_le(const PbrtLight *light, i32 light_idx,
@@ -674,6 +676,10 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             break;
         }
 
+        if (pbrt_material_is_transparent(&scene->materials, si.material_id)) {
+            si_skip_intersection(&si, &rd, t_hit);
+            continue;
+        }
         pbrt_si_compute_differentials(&si, &rd, &scene->camera, samp->spp);
 
         PbrtBSDF bsdf = {};
@@ -682,6 +688,11 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             continue;
         }
 
+        if (scene->force_diffuse) {
+            Float uc = samp->get_1d(samp->ctx);
+            Vec2f u = samp->get_2d(samp->ctx);
+            pbrt_bsdf_force_diffuse(&bsdf, si.wo, uc, u);
+        }
         if (regularize && any_non_specular)
             pbrt_bsdf_regularize(&bsdf);
 
@@ -721,13 +732,12 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
 
 static i32 bdpt_gen_camera_subpath(const PbrtScene *scene, RayDiff rd,
                                    SampledWavelengths *swl, BDPTGenericSampler *samp,
-                                   i32 max_depth, SampledSpectrum cam_weight,
+                                   i32 max_depth, Float pdf_dir,
                                    PbrtBDPTVertex *path, bool regularize, i64 *ray_count) {
     if (max_depth <= 0) return 0;
-    path[0] = vertex_create_camera_ray(rd.ray, cam_weight);
-    Float pdf_pos = PBRT_F(0.0), pdf_dir = PBRT_F(0.0);
-    pbrt_camera_pdf_we(&scene->camera, rd.ray, &pdf_pos, &pdf_dir);
-    return bdpt_random_walk(scene, swl, rd, samp, cam_weight, pdf_dir,
+    path[0] = vertex_create_camera_ray(&scene->camera, rd.ray);
+    if (pdf_dir == 0) pbrt_camera_pdf_we(&scene->camera, rd.ray, nullptr, &pdf_dir);
+    return bdpt_random_walk(scene, swl, rd, samp, spec_splat(1), pdf_dir,
                             max_depth - 1, PBRT_TRANSPORT_RADIANCE,
                             path + 1, regularize, ray_count) + 1;
 }
@@ -757,7 +767,7 @@ static i32 bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler
     path[0] = vertex_create_light_le(light, lid, &les, p_l);
 
     Float abs_cos = les.has_surface_normal ? v3_abs_dot_normal(les.ray.d, les.n_light) : PBRT_F(1.0);
-    SampledSpectrum beta = les.L * (abs_cos / (p_l * les.pdf_dir));
+    SampledSpectrum beta = les.L * abs_cos / (p_l * les.pdf_dir);
 
     RayDiff rd = {};
     rd.ray = les.ray;
@@ -805,7 +815,7 @@ static SampledSpectrum bdpt_g(const PbrtScene *scene, BDPTGenericSampler *samp,
 
 static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *power_ls,
                            PbrtBDPTVertex *light_verts, PbrtBDPTVertex *cam_verts,
-                           PbrtBDPTVertex *sampled, i32 s, i32 t, Float crop_splat_scale) {
+                           PbrtBDPTVertex *sampled, Float camera_pdf_dir, i32 s, i32 t, Float crop_splat_scale) {
     if (s + t == 2)
         return PBRT_F(1.0);
 
@@ -842,7 +852,8 @@ static Float bdpt_mis_weight(const PbrtScene *scene, const PbrtLightSampler *pow
     }
     if (qs) {
         saved_qs_rev = qs->pdf_rev;
-        qs->pdf_rev = vertex_pdf(scene, pt, pt_minus, qs);
+        qs->pdf_rev = t == 1 ? vertex_convert_density(pt, camera_pdf_dir, qs)
+                            : vertex_pdf(scene, pt, pt_minus, qs);
     }
     if (qs_minus) {
         saved_qsm_rev = qs_minus->pdf_rev;
@@ -906,6 +917,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
 
     SampledSpectrum L = spec_zero();
     PbrtBDPTVertex sampled = {};
+    Float camera_pdf_dir = 0;
 
     if (s == 0) {
         /* Interpret camera subpath directly as complete path hitting light */
@@ -924,8 +936,8 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                 if (out_p_raster)     *out_p_raster     = cs.p_raster;
                 if (out_has_p_raster) *out_has_p_raster = true;
 
-                sampled = vertex_create_camera_lens(cs.p_lens, cs.n_lens, cs.time, cs.medium_id,
-                                                    cs.Wi / spec_splat(cs.pdf));
+                sampled = vertex_create_camera_lens(&scene->camera, &cs);
+                camera_pdf_dir = cs.pdf_dir;
                 L = qs->beta * vertex_f(qs, &sampled, PBRT_TRANSPORT_IMPORTANCE) * sampled.beta;
                 if (vertex_is_on_surface(qs)) {
                     L *= v3_abs_dot_normal(cs.wi, qs->ns);
@@ -941,7 +953,8 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                                                              cs.p_lens, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
                                                              cs.n_lens, qs->time, swl, samp, ray_count);
                     /* mmp/pbrt-v4#347: crop-window splat scaling */
-                    L *= tr * spec_splat(crop_splat_scale);
+                    L *= tr;
+                    L *= crop_splat_scale;
                 }
             }
         }
@@ -1015,7 +1028,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
         return spec_zero();
 
     Float mis_w = bdpt_mis_weight(scene, power_ls, light_verts, cam_verts,
-                                &sampled, s, t, crop_splat_scale);
+                                &sampled, camera_pdf_dir, s, t, crop_splat_scale);
     if (out_mis_weight) *out_mis_weight = mis_w;
     L *= spec_splat(mis_w);
     return spec_valid_nonzero(L) ? L : spec_zero();
@@ -1034,7 +1047,6 @@ typedef struct BDPTTileCtx {
     PbrtScene              *scene;
     const PbrtLightSampler *power_ls;
     PbrtFilm               *weight_films;
-    i32                     n_weight_films;
     i32                     spp;
     i32                     max_depth;
     i32                     seed;
@@ -1042,11 +1054,28 @@ typedef struct BDPTTileCtx {
     bool                    regularize;
     bool                    disable_pixel_jitter;
     bool                    disable_wavelength_jitter;
-    bool                    visualize_strategies;
     bool                    visualize_weights;
     _Atomic i64             total_rays;
     _Atomic i64             samples_completed;
 } BDPTTileCtx;
+
+static PbrtCameraSample bdpt_camera_sample(const PbrtFilm *film, PbrtSampler *samp, Point2i pixel,
+                                            bool disable_pixel_jitter) {
+    // Preserve sampler dimensions even when the sampled values are overridden.
+    PbrtFilterSample fs = pbrt_filter_sample(&film->filter, pbrt_sampler_get_pixel_2d(samp));
+    PbrtCameraSample cs;
+    cs.p_film = vec2((Float)pixel.x + fs.p.x + PBRT_F(0.5), (Float)pixel.y + fs.p.y + PBRT_F(0.5));
+    cs.time = pbrt_sampler_get_1d(samp);
+    cs.p_lens = pbrt_sampler_get_2d(samp);
+    cs.filter_weight = fs.weight;
+    if (disable_pixel_jitter) {
+        cs.p_film = vec2((Float)pixel.x + PBRT_F(0.5), (Float)pixel.y + PBRT_F(0.5));
+        cs.time = PBRT_F(0.5);
+        cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
+        cs.filter_weight = 1;
+    }
+    return cs;
+}
 
 static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) {
     (void)tid;
@@ -1091,78 +1120,63 @@ static void bdpt_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw)
                 if (ctx->disable_wavelength_jitter) lu = PBRT_F(0.5);
                 SampledWavelengths swl = pbrt_film_sample_wavelengths(&scene->film, lu);
 
-                // GetCameraSample consumes pixel, time, then lens. Initializer
-                // evaluation order is unspecified, and disabling jitter only
-                // replaces values after consuming these dimensions.
-                Vec2f u_pix = pbrt_sampler_get_pixel_2d(&samp);
-                PbrtFilterSample fs = pbrt_filter_sample(&scene->film.filter, u_pix);
-                PbrtCameraSample cs;
-                cs.p_film = vec2((Float)px + fs.p.x + PBRT_F(0.5), (Float)py + fs.p.y + PBRT_F(0.5));
-                cs.time = pbrt_sampler_get_1d(&samp);
-                cs.p_lens = pbrt_sampler_get_2d(&samp);
-                cs.filter_weight = fs.weight;
-                if (ctx->disable_pixel_jitter) {
-                    cs.p_film = vec2((Float)px + PBRT_F(0.5), (Float)py + PBRT_F(0.5));
-                    cs.time = PBRT_F(0.5);
-                    cs.p_lens = vec2(PBRT_F(0.5), PBRT_F(0.5));
-                    cs.filter_weight = PBRT_F(1.0);
-                }
-
+                PbrtCameraSample cs = bdpt_camera_sample(&scene->film, &samp, p_pixel, ctx->disable_pixel_jitter);
                 RayDiff rd = {};
-                Float cam_w = pbrt_camera_generate_ray_diff(&scene->camera, cs, &swl, &rd);
-                SampledSpectrum L = spec_zero();
-
-                if (cam_w > PBRT_F(0.0)) {
+                Float pdf_dir;
+                Float cam_w = pbrt_camera_generate_ray_diff_pdf(&scene->camera, cs, &swl, &rd, &pdf_dir);
+                i32 n_cam = 1;
+                if (cam_w > 0) {
                     if (!ctx->disable_pixel_jitter && rd.has_diffs)
                         ray_diff_scale(&rd, rd_scale);
+                    n_cam = bdpt_gen_camera_subpath(scene, rd, &swl, &gsamp, max_cam, pdf_dir,
+                                                     cam_verts, ctx->regularize, &local_rays);
+                } else {
+                    // A rejected camera ray still allows an independently sampled t=1 connection.
+                    cam_verts[0] = camera_endpoint(&scene->camera, cs.time);
+                }
+                i32 n_light = bdpt_gen_light_subpath(scene, ctx->power_ls, &swl, &gsamp, max_light,
+                                                       cam_verts[0].time, light_verts, ctx->regularize, &local_rays);
+                // Direct lighting (s=1) is independent of the emitted light path.
+                i32 light_limit = i32_max(n_light, 1);
+                i32 last_camera = ctx->weight_films ? max_cam : n_cam;
+                SampledSpectrum L = spec_zero();
+                for (i32 t = 1; t <= last_camera; ++t) {
+                    i32 last_light = ctx->weight_films && t > 1 ? max_cam - t : light_limit;
+                    for (i32 s = 0; s <= last_light; ++s) {
+                        i32 depth = t + s - 2;
+                        if ((s == 1 && t == 1) || depth < 0 || depth > max_depth) continue;
 
-                    i32 n_cam = bdpt_gen_camera_subpath(scene, rd, &swl, &gsamp,
-                                                        max_cam, spec_splat(cam_w),
-                                                        cam_verts, ctx->regularize, &local_rays);
-                    i32 n_light = bdpt_gen_light_subpath(scene, ctx->power_ls, &swl, &gsamp,
-                                                         max_light, cam_verts[0].time,
-                                                         light_verts, ctx->regularize, &local_rays);
+                        Vec2f p_new = {};
+                        bool has_p_new = false;
+                        Float mis_w = 0;
+                        SampledSpectrum path = spec_zero();
+                        if (t <= n_cam && s <= light_limit)
+                            path = bdpt_connect(scene, ctx->power_ls, &swl, light_verts, cam_verts,
+                                                s, t, &gsamp, ctx->crop_splat_scale, &p_new, &has_p_new,
+                                                &mis_w, &local_rays);
 
-                    for (i32 t = 1; t <= n_cam; ++t) {
-                        for (i32 s = 0; s <= n_light; ++s) {
-                            i32 depth = t + s - 2;
-                            if ((s == 1 && t == 1) || depth < 0 || depth > max_depth)
-                                continue;
-
-                            Vec2f p_film_new = vec2(PBRT_F(0.0), PBRT_F(0.0));
-                            bool has_p_new = false;
-                            Float mis_w = PBRT_F(0.0);
-                            SampledSpectrum Lpath = bdpt_connect(scene, ctx->power_ls, &swl,
-                                                                 light_verts, cam_verts, s, t,
-                                                                 &gsamp, ctx->crop_splat_scale,
-                                                                 &p_film_new, &has_p_new,
-                                                                 &mis_w, &local_rays);
-
-                            if (spec_valid_nonzero(Lpath) && ctx->weight_films) {
-                                SampledSpectrum val = ctx->visualize_weights
-                                                          ? Lpath
-                                                          : (mis_w > PBRT_F(0.0) ? (Lpath / spec_splat(mis_w))
-                                                                          : spec_zero());
-                                i32 bidx = bdpt_buffer_index(s, t);
-                                if (bidx >= 0 && bidx < ctx->n_weight_films &&
-                                    ctx->weight_films[bidx].rgb_pixels) {
-                                    Vec2f p_vis = has_p_new ? p_film_new : cs.p_film;
-                                    pbrt_film_add_splat(&ctx->weight_films[bidx], p_vis, val, &swl);
+                        if (ctx->weight_films) {
+                            PbrtFilm *wf = &ctx->weight_films[bdpt_buffer_index(s, t)];
+                            if (wf->rgb_pixels) {
+                                SampledSpectrum value = path;
+                                if (!ctx->visualize_weights && mis_w != 0) value /= mis_w;
+                                if (t == 1) {
+                                    if (has_p_new && spec_valid_nonzero(value))
+                                        pbrt_film_add_splat(wf, p_new, value, &swl);
+                                } else {
+                                    // Include zero samples in each strategy's filter denominator.
+                                    pbrt_film_add_sample(wf, p_pixel, value * cam_w, &swl, nullptr, cs.filter_weight);
                                 }
                             }
-
-                            if (t != 1) {
-                                L += Lpath;
-                            } else if (spec_valid_nonzero(Lpath) && has_p_new) {
-                                pbrt_film_add_splat(&scene->film, p_film_new, Lpath, &swl);
-                            }
                         }
+                        if (t != 1) L += path;
+                        else if (has_p_new && spec_valid_nonzero(path))
+                            pbrt_film_add_splat(&scene->film, p_new, path, &swl);
                     }
-
-                    if (spec_has_nan(L) || !cf_isfinite(pbrt_swl_to_y(L, &swl)))
-                        L = spec_zero();
                 }
-
+                L *= cam_w;
+                if (spec_has_nan(L) || !cf_isfinite(pbrt_swl_to_y(L, &swl)))
+                    L = spec_zero();
                 pbrt_film_add_sample(&scene->film, p_pixel, L, &swl, nullptr, cs.filter_weight);
                 ++local_samples;
             }
@@ -1205,21 +1219,15 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
         n_weight_films = (1 + max_depth) * (6 + max_depth) / 2;
         weight_films = (PbrtFilm *)sys_alloc_zero((usize)n_weight_films * sizeof(PbrtFilm));
         if (weight_films) {
-            PbrtFilter box = {};
-            pbrt_filter_init_box(&box, vec2(PBRT_F(0.5), PBRT_F(0.5)));
-            PbrtFilmConfig fcfg = pbrt_film_config_default(scene->film.full_resolution.x,
-                                                           scene->film.full_resolution.y);
-            fcfg.diagonal_mm = scene->film.diagonal_m * PBRT_F(1000.0);
             for (i32 depth = 0; depth <= max_depth; ++depth) {
                 for (i32 s = 0; s <= depth + 2; ++s) {
                     i32 t = depth + 2 - s;
                     if (t == 0 || (s == 1 && t == 1)) continue;
                     i32 bi = bdpt_buffer_index(s, t);
                     if (bi >= 0 && bi < n_weight_films)
-                        pbrt_film_init(&weight_films[bi], &fcfg, &box);
+                        pbrt_film_init_matching_rgb(&weight_films[bi], &scene->film);
                 }
             }
-            pbrt_filter_destroy(&box);
         }
     }
 
@@ -1227,7 +1235,6 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
         .scene                     = scene,
         .power_ls                  = &power_ls,
         .weight_films              = weight_films,
-        .n_weight_films            = n_weight_films,
         .spp                       = spp,
         .max_depth                 = max_depth,
         .seed                      = seed,
@@ -1237,7 +1244,6 @@ void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts,
                                      scene->disable_pixel_jitter,
         .disable_wavelength_jitter = (opts && opts->disable_wavelength_jitter) ||
                                      scene->disable_wavelength_jitter,
-        .visualize_strategies      = vis_strat,
         .visualize_weights         = vis_wt,
         .total_rays                = 0,
         .samples_completed         = 0,
@@ -1287,6 +1293,7 @@ typedef struct LightPathTileCtx {
     i32                     max_depth;
     i32                     seed;
     Float                     crop_splat_scale;
+    bool                    disable_pixel_jitter;
     bool                    disable_wavelength_jitter;
     _Atomic i64             total_rays;
     _Atomic i64             samples_completed;
@@ -1310,7 +1317,34 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                 pbrt_sampler_start_pixel(&samp, p_pixel, s_idx, 0);
                 ++local_samples;
 
-                Float lu = ctx->disable_wavelength_jitter ? PBRT_F(0.5) : pbrt_sampler_get_1d(&samp);
+                // Sample a directly visible environment with the camera, then
+                // restart the same sample to preserve the light path dimensions.
+                if (scene->n_infinite_lights) {
+                    Float u = pbrt_sampler_get_1d(&samp);
+                    if (ctx->disable_wavelength_jitter) u = PBRT_F(0.5);
+                    SampledWavelengths lambda = pbrt_film_sample_wavelengths(&scene->film, u);
+                    PbrtCameraSample cs = bdpt_camera_sample(&scene->film, &samp, p_pixel, ctx->disable_pixel_jitter);
+                    SampledSpectrum sky = spec_zero();
+                    RayDiff ray = {};
+                    Float weight = pbrt_camera_generate_ray(&scene->camera, cs, &lambda, &ray.ray);
+                    while (weight > 0) {
+                        SurfaceInteraction si = {};
+                        Float t_hit;
+                        ++local_rays;
+                        if (!pbrt_scene_intersect(scene, ray.ray, PBRT_INF, PBRT_ALPHA_U_HASH, &si, &t_hit)) {
+                            for (i32 i = 0; i < scene->n_infinite_lights; ++i)
+                                sky += weight * pbrt_light_le(&scene->lights[scene->infinite_lights[i]], ray.ray, &lambda);
+                            break;
+                        }
+                        if (!pbrt_material_is_transparent(&scene->materials, si.material_id)) break;
+                        si_skip_intersection(&si, &ray, t_hit);
+                    }
+                    pbrt_film_add_sample(&scene->film, p_pixel, sky, &lambda, nullptr, cs.filter_weight);
+                    pbrt_sampler_start_pixel(&samp, p_pixel, s_idx, 0);
+                }
+
+                Float lu = pbrt_sampler_get_1d(&samp);
+                if (ctx->disable_wavelength_jitter) lu = PBRT_F(0.5);
                 SampledWavelengths swl = pbrt_film_sample_wavelengths(&scene->film, lu);
 
                 i32 lid = -1;
@@ -1332,7 +1366,7 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                     continue;
 
                 /* Directly visible emissive light source (t == 1, s == 1) */
-                if (les.has_surface_normal) {
+                if (les.has_surface_normal && light->type == PBRT_LTYPE_AREA) {
                     Vec2f u_cam = pbrt_sampler_get_2d(&samp);
                     PbrtCameraWiSample cs = {};
                     if (pbrt_camera_sample_wi(&scene->camera, les.p_light, les.n_light,
@@ -1346,9 +1380,8 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                                                         les.n_light, cs.p_lens, vec3(0, 0, 0),
                                                         cs.n_lens, time, &local_rays)) {
                                 /* Unbiased area-density estimator matching les.pdf_pos */
-                                SampledSpectrum L = Le * cs.Wi *
-                                                    (abs_cos_l * ctx->crop_splat_scale /
-                                                     (p_l * les.pdf_pos * cs.pdf));
+                                SampledSpectrum L = Le * abs_cos_l * cs.Wi / (p_l * les.pdf_pos * cs.pdf);
+                                L *= ctx->crop_splat_scale;
                                 if (spec_valid_nonzero(L))
                                     pbrt_film_add_splat(&scene->film, cs.p_raster, L, &swl);
                             }
@@ -1363,7 +1396,7 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                 rd.has_diffs = false;
 
                 Float abs_cos = les.has_surface_normal ? v3_abs_dot_normal(les.ray.d, les.n_light) : PBRT_F(1.0);
-                SampledSpectrum beta = les.L * (abs_cos / (p_l * les.pdf_pos * les.pdf_dir));
+                SampledSpectrum beta = les.L * abs_cos / (p_l * les.pdf_pos * les.pdf_dir);
 
                 while (spec_valid_nonzero(beta)) {
                     SurfaceInteraction si = {};
@@ -1373,11 +1406,14 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                                               &si, &t_hit))
                         break;
 
+                    if (pbrt_material_is_transparent(&scene->materials, si.material_id)) {
+                        si_skip_intersection(&si, &rd, t_hit);
+                        continue;
+                    }
                     pbrt_si_compute_differentials(&si, &rd, &scene->camera, ctx->spp);
 
                     PbrtBSDF bsdf = {};
-                    if (!pbrt_scene_eval_bsdf(scene, &si, &swl, true, -PBRT_F(1.0), &bsdf,
-                                              nullptr, nullptr)) {
+                    if (!pbrt_scene_sampled_bsdf(scene, &si, &swl, &samp, &bsdf, nullptr)) {
                         si_skip_intersection(&si, &rd, t_hit);
                         continue;
                     }
@@ -1395,9 +1431,9 @@ static void lightpath_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void 
                                                          PBRT_TRANSPORT_IMPORTANCE);
                         SampledSpectrum f_val = pbrt_bsdf_f(&bsdf, si.wo, cs.wi,
                                                             PBRT_TRANSPORT_IMPORTANCE);
-                        SampledSpectrum L = beta * f_val * cs.Wi *
-                                            (v3_abs_dot_normal(cs.wi, si.shading.n) * csn *
-                                             ctx->crop_splat_scale / cs.pdf);
+                        SampledSpectrum L = beta * f_val * v3_abs_dot_normal(cs.wi, si.shading.n) * csn *
+                                            cs.Wi / cs.pdf;
+                        L *= ctx->crop_splat_scale;
                         if (spec_valid_nonzero(L) &&
                             pbrt_surface_unoccluded(scene, si.p, si.p_err, si.n,
                                                     cs.p_lens, vec3(0, 0, 0), cs.n_lens,
@@ -1460,6 +1496,7 @@ void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts,
         .max_depth                 = max_depth,
         .seed                      = seed,
         .crop_splat_scale          = bdpt_crop_splat_scale(&scene->film),
+        .disable_pixel_jitter      = (opts && opts->disable_pixel_jitter) || scene->disable_pixel_jitter,
         .disable_wavelength_jitter = (opts && opts->disable_wavelength_jitter) ||
                                      scene->disable_wavelength_jitter,
         .total_rays                = 0,
@@ -1706,20 +1743,9 @@ static SampledSpectrum mlt_eval_L(const PbrtScene *scene, const PbrtLightSampler
     Vec2f u = mlt_sampler_get_2d(ms);
     *out_p_raster = pbrt_mlt_raster(sample_bounds, u);
 
-    PbrtCameraSample cs = {
-        .p_film        = *out_p_raster,
-        .time          = mlt_sampler_get_1d(ms),
-        .p_lens        = mlt_sampler_get_2d(ms),
-        .filter_weight = PBRT_F(1.0),
-    };
-
-    RayDiff rd = {};
-    Float cam_w = pbrt_camera_generate_ray_diff(&scene->camera, cs, out_swl, &rd);
-    if (!(cam_w > PBRT_F(0.0))) return spec_zero();
-    if (rd.has_diffs) {
-        Float diff_scale = cf_max(PBRT_F(0.125), PBRT_F(1.0) / cf_sqrt((Float)ms->mutations_per_pixel));
-        ray_diff_scale(&rd, diff_scale);
-    }
+    PbrtCameraSample cs = { .p_film = *out_p_raster, .filter_weight = 1 };
+    cs.time = mlt_sampler_get_1d(ms);
+    cs.p_lens = mlt_sampler_get_2d(ms);
 
     BDPTGenericSampler gsamp = {
         .ctx    = ms,
@@ -1728,14 +1754,27 @@ static SampledSpectrum mlt_eval_L(const PbrtScene *scene, const PbrtLightSampler
         .spp    = ms->mutations_per_pixel,
     };
 
-    if (bdpt_gen_camera_subpath(scene, rd, out_swl, &gsamp, t, spec_splat(cam_w),
-                                cam_verts, regularize, ray_count) != t)
-        return spec_zero();
+    Float cam_w = 1;
+    if (t == 1) {
+        cam_verts[0] = camera_endpoint(&scene->camera, cs.time);
+    } else {
+        RayDiff rd = {};
+        Float pdf_dir;
+        cam_w = pbrt_camera_generate_ray_diff_pdf(&scene->camera, cs, out_swl, &rd, &pdf_dir);
+        if (!(cam_w > 0)) return spec_zero();
+        if (rd.has_diffs) {
+            Float scale = cf_max(PBRT_F(0.125), 1 / cf_sqrt((Float)ms->mutations_per_pixel));
+            ray_diff_scale(&rd, scale);
+        }
+        if (bdpt_gen_camera_subpath(scene, rd, out_swl, &gsamp, t, pdf_dir,
+                                    cam_verts, regularize, ray_count) != t)
+            return spec_zero();
+    }
 
     mlt_sampler_start_stream(ms, MLT_STREAM_LIGHT);
-    if (bdpt_gen_light_subpath(scene, power_ls, out_swl, &gsamp, s, cam_verts[0].time,
-                               light_verts, regularize, ray_count) != s)
-        return spec_zero();
+    i32 n_light = bdpt_gen_light_subpath(scene, power_ls, out_swl, &gsamp, s, cam_verts[0].time,
+                                         light_verts, regularize, ray_count);
+    if (s > 1 && n_light != s) return spec_zero();
 
     mlt_sampler_start_stream(ms, MLT_STREAM_CONNECTION);
     Vec2f p_raster_new = vec2(PBRT_F(0.0), PBRT_F(0.0));
@@ -1743,7 +1782,7 @@ static SampledSpectrum mlt_eval_L(const PbrtScene *scene, const PbrtLightSampler
     SampledSpectrum L = bdpt_connect(scene, power_ls, out_swl, light_verts, cam_verts,
                                      s, t, &gsamp, crop_splat_scale,
                                      &p_raster_new, &has_p_new, nullptr, ray_count) *
-                        spec_splat((Float)n_strategies);
+                        (Float)n_strategies * cam_w;
     if (has_p_new)
         *out_p_raster = p_raster_new;
     return spec_valid_nonzero(L) ? L : spec_zero();
@@ -1849,10 +1888,7 @@ static void mlt_chain_worker(i64 start, i64 end, i32 tid, void *raw) {
     i64 local_muts = 0;
 
     for (i64 ci = start; ci < end; ++ci) {
-        i64 m_end = (ci + 1) * ctx->n_total_mutations / ctx->n_chains;
-        if (m_end > ctx->n_total_mutations) m_end = ctx->n_total_mutations;
-        i64 m_start = ci * ctx->n_total_mutations / ctx->n_chains;
-        i64 n_chain_mut = m_end - m_start;
+        i64 n_chain_mut = pbrt_mlt_chain_mutations(ctx->n_total_mutations, ctx->n_chains, ci);
         if (n_chain_mut <= 0) continue;
 
         /* Only the primary sampler depends on the scene seed. */
@@ -1960,7 +1996,14 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
     bool disable_wl = (opts && opts->disable_wavelength_jitter) ||
                       scene->disable_wavelength_jitter;
 
-    Float crop_splat_scale = bdpt_crop_splat_scale(&scene->film);
+    Float sample_area = bounds2f_area(pbrt_film_sample_bounds(&scene->film));
+    Float mutations_per_area;
+    i64 n_total_mutations = pbrt_mlt_mutation_budget(sample_area, mut_pp, &mutations_per_area);
+    if (!n_total_mutations) {
+        c_eprintf("MLT mutation count is outside the supported range.\n");
+        sys_exit_group(1);
+    }
+    Float crop_splat_scale = camera_splat_scale(&scene->film, sample_area);
 
     PbrtLightSampler power_ls = {};
     pbrt_light_sampler_init(&power_ls, PBRT_LSAMPLER_POWER, scene->lights, scene->n_lights);
@@ -1999,10 +2042,6 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
         AliasTable boot_table = {};
         pbrt_alias_init(&boot_table, boot_weights, n_boot_total);
 
-        Bounds2f sample_bounds = pbrt_film_sample_bounds(&scene->film);
-        i64 n_total_mutations = (i64)bounds2f_area(sample_bounds) * (i64)mut_pp;
-        if (n_total_mutations < 1) n_total_mutations = 1;
-
         MLTChainCtx cctx = {
             .scene                     = scene,
             .power_ls                  = &power_ls,
@@ -2035,6 +2074,6 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
         out_stats->render_time_sec   = sys_time_sec() - t0;
         out_stats->total_rays        = total_rays;
         out_stats->samples_completed = total_muts;
-        out_stats->splat_scale       = (w_sum > 0.0) ? (b / (Float)mut_pp) : PBRT_F(0.0);
+        out_stats->splat_scale       = (w_sum > 0.0) ? (b / mutations_per_area) : PBRT_F(0.0);
     }
 }

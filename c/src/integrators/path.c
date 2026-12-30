@@ -553,9 +553,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     u8 *mat_needs_diffs = (n_mats > 0) ? (u8 *)sys_alloc_zero((usize)n_mats) : nullptr;
     bool any_mat_needs_diffs = false;
     for (i32 i = 0; i < n_mats; ++i) {
-        u8 fl = scene->force_diffuse
-                ? 0u
-                : pbrt_path_material_diff_flags(&scene->materials, &scene->textures, i);
+        u8 fl = pbrt_path_material_diff_flags(&scene->materials, &scene->textures, i);
         if (mat_needs_diffs) mat_needs_diffs[i] = fl;
         if (fl & 1u) any_mat_needs_diffs = true;
     }
@@ -1027,17 +1025,13 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
 
                 bool handled_achrom = false;
                 if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
-                    Float ru_avg = spec_avg(r_u);
-                    Float inv_ru_avg = (ru_avg > PBRT_F(0.0) && cf_isfinite(ru_avg))
-                                       ? (PBRT_F(1.0) / ru_avg) : PBRT_F(0.0);
-                    Float dt_t = PBRT_F(0.0), dt_rl_scale = PBRT_F(1.0), dt_g = PBRT_F(0.0);
+                    PbrtTrackingHit track;
                     i32 rc = pbrt_medium_nvdb_delta_track_achrom_acc(
                         med, rd.ray, t_max, u_maj, &rng,
                         nvdb ? &nvdb->acc_d : nullptr,
                         nvdb ? &nvdb->acc_t : nullptr,
                         nvdb ? &nvdb->bb_cache : nullptr,
-                        swl, depth < rctx->max_depth, beta, inv_ru_avg, &L,
-                        &dt_t, &dt_rl_scale, &dt_g);
+                        swl, depth < rctx->max_depth, false, beta, r_u, &r_l, &L, &track);
                     if (rc >= 0) {
                         handled_achrom = true;
                         if (rc == 2 || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
@@ -1045,19 +1039,19 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                         if (rc == 1) {
                             if (depth++ >= rctx->max_depth)
                                 return L;
-                            Vec3f p_scat = ray_at(rd.ray, dt_t);
+                            Vec3f p_scat = track.p;
                             Vec3f wo = v3_neg(rd.ray.d);
                             L = L + volpath_sample_ld(scene, rctx,
                                                       nullptr, nullptr,
                                                       p_scat, wo, rd.ray.time,
-                                                      dt_g, rd.ray.medium_id,
+                                                      med->g, rd.ray.medium_id,
                                                       swl, sampler,
                                                       beta, r_u,
                                                       nvdb,
                                                       ray_count);
                             Vec2f u_ph = pbrt_sampler_get_2d(sampler);
                             Float ph_pdf = PBRT_F(0.0);
-                            Vec3f wi = pbrt_sample_hg(wo, dt_g, u_ph, &ph_pdf);
+                            Vec3f wi = pbrt_sample_hg(wo, med->g, u_ph, &ph_pdf);
                             if (!(ph_pdf > PBRT_F(0.0)) || !cf_isfinite(ph_pdf))
                                 return L;
                             r_l = r_u / spec_splat(ph_pdf);
@@ -1067,7 +1061,6 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                             any_non_specular_bounces = true;
                             continue;
                         }
-                        r_l = r_l * spec_splat(dt_rl_scale);
                         if (!spec_all_finite(r_l))
                             return L;
                     }
@@ -1221,7 +1214,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
         bool has_bssrdf = false;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, &has_bssrdf)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, &has_bssrdf)) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
         }
@@ -1487,7 +1480,7 @@ static SampledSpectrum path_li(const PbrtScene *scene,
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
         /* v4 Path uses only the surface BSDF, even for subsurface materials. */
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             specular_bounce = true;
             si_skip_intersection(&si, &rd, t_hit);
             continue;
@@ -1599,7 +1592,7 @@ static SampledSpectrum simple_path_li(const PbrtScene *scene,
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         ++depth;
         PbrtBSDF bsdf;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             specular_bounce = true;
             si_skip_intersection(&si, &rd, t_hit);
             continue;
@@ -1819,7 +1812,7 @@ static SampledSpectrum simple_volpath_li(const PbrtScene *scene,
 
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             si_skip_intersection(&si, &rd, t_hit);
         } else {
             /* SimpleVolPath only integrates media & directly visible emission (no surface bounce) */
@@ -1857,7 +1850,7 @@ static SampledSpectrum ao_li(const PbrtScene *scene,
 
         maybe_compute_si_diffs(scene, rctx, &si, &rd, 0, visible_surf);
         PbrtBSDF bsdf;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
         }
@@ -1937,7 +1930,7 @@ static SampledSpectrum random_walk_li(const PbrtScene *scene,
 
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -PBRT_F(1.0), &bsdf, nullptr, nullptr)) {
+        if (!pbrt_scene_sampled_bsdf(scene, &si, swl, sampler, &bsdf, nullptr)) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
         }

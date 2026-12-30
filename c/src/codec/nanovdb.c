@@ -40,8 +40,8 @@ struct CNanoVdbGrid {
     f32           background;
     f32           min_val;
     f32           max_val;
-    f32           inv_mat_f[9]; // row-major 3x3 world -> index
-    f32           vec_f[3];     // world -> index translation
+    Float         inv_mat[9]; // row-major 3x3 world -> index
+    Float         vec[3];     // world -> index translation
     Float         wmin[3];
     Float         wmax[3];
     i32           imin[3];
@@ -52,8 +52,6 @@ struct CNanoVdbGrid {
     // Cached layout offsets (depend on Float vs Double value type in root/internal nodes)
     usize         root_hdr_size;
     usize         tile_val_off;
-    usize         upper_max_off;
-    usize         lower_max_off;
     bool          is_double_tree;
 };
 
@@ -175,28 +173,6 @@ PBRT_INLINE f32 nvdb_leaf_decode_voxel(const CNanoVdbGrid *g, usize lf_off, u32 
                 default: c = (u32)rd_u16(codes + (usize)vidx * 2); break;
             }
             return c_fmaf((f32)c, q, mn);
-        }
-        default:
-            return 0.0f;
-    }
-}
-
-PBRT_INLINE f32 nvdb_leaf_max_meta(const CNanoVdbGrid *g, usize lf_off) {
-    const u8 *leaf = g->data + lf_off;
-    switch (g->grid_type) {
-        case NVDB_TYPE_FLOAT:
-        case NVDB_TYPE_HALF:
-            return rd_f32(leaf + 84);
-        case NVDB_TYPE_DOUBLE:
-            return (f32)rd_f64(leaf + 88);
-        case NVDB_TYPE_FP4:
-        case NVDB_TYPE_FP8:
-        case NVDB_TYPE_FP16:
-        case NVDB_TYPE_FPN: {
-            f32 mn   = rd_f32(leaf + 80);
-            f32 q    = rd_f32(leaf + 84);
-            u16 qmax = rd_u16(leaf + 90);
-            return c_fmaf((f32)qmax, q, mn);
         }
         default:
             return 0.0f;
@@ -355,18 +331,11 @@ PBRT_INLINE f32 nvdb_acc_get_voxel(NvdbAccessor *acc, i32 i, i32 j, i32 k) {
 // Hierarchical Index-Space BBox Max (for Fast MajorantGrid & Extrema Fallback)
 // ============================================================================
 
+// Stored values and constant tiles can be nonzero even when inactive.
+// Active-only extrema would underestimate the density seen by the sampler.
 static f32 nvdb_leaf_box_max(const CNanoVdbGrid *g, usize lf_off,
                              i64 vx0, i64 vx1, i64 vy0, i64 vy1, i64 vz0, i64 vz1,
-                             bool has_minmax, f32 bg_pos, f32 cur_max) {
-    if (has_minmax && (g->data[lf_off + 15] & 2u)) {
-        f32 lf_mx = nvdb_leaf_max_meta(g, lf_off);
-        f32 lf_hi = f32_max(lf_mx, bg_pos);
-        if (lf_hi <= cur_max)
-            return cur_max;
-        if (vx0 == 0 && vx1 == 7 && vy0 == 0 && vy1 == 7 && vz0 == 0 && vz1 == 7)
-            return f32_max(cur_max, lf_hi);
-    }
-
+                             f32 cur_max) {
     f32 mx = cur_max;
     if (g->grid_type == NVDB_TYPE_FLOAT) {
         const u8 *vbase = g->data + lf_off + 96;
@@ -398,7 +367,7 @@ static f32 nvdb_leaf_box_max(const CNanoVdbGrid *g, usize lf_off,
 static f32 nvdb_lower_box_max(const CNanoVdbGrid *g, usize l_node,
                               i64 lx_base, i64 ly_base, i64 lz_base,
                               i64 bx0, i64 by0, i64 bz0, i64 bx1, i64 by1, i64 bz1,
-                              bool has_minmax, f32 bg_pos, f32 cur_max) {
+                              f32 bg_pos, f32 cur_max) {
     i64 lx_hi = lx_base + 127, ly_hi = ly_base + 127, lz_hi = lz_base + 127;
     i64 dx0 = bx0 > lx_base ? bx0 : lx_base;
     i64 dx1 = bx1 < lx_hi   ? bx1 : lx_hi;
@@ -408,16 +377,6 @@ static f32 nvdb_lower_box_max(const CNanoVdbGrid *g, usize l_node,
     i64 dz1 = bz1 < lz_hi   ? bz1 : lz_hi;
 
     const u8 *data = g->data;
-    if (has_minmax && (rd_u64(data + l_node + 24) & 2ull)) {
-        f32 l_mx = nvdb_read_tree_val(g, data + l_node + g->lower_max_off);
-        f32 l_hi = f32_max(l_mx, bg_pos);
-        if (l_hi <= cur_max)
-            return cur_max;
-        if (dx0 == lx_base && dx1 == lx_hi && dy0 == ly_base && dy1 == ly_hi &&
-            dz0 == lz_base && dz1 == lz_hi)
-            return f32_max(cur_max, l_hi);
-    }
-
     i64 li0 = (dx0 - lx_base) >> 3, li1 = (dx1 - lx_base) >> 3;
     i64 lj0 = (dy0 - ly_base) >> 3, lj1 = (dy1 - ly_base) >> 3;
     i64 lk0 = (dz0 - lz_base) >> 3, lk1 = (dz1 - lz_base) >> 3;
@@ -449,7 +408,7 @@ static f32 nvdb_lower_box_max(const CNanoVdbGrid *g, usize l_node,
                         i64 vz0 = (bz0 > fz_base ? bz0 : fz_base) - fz_base;
                         i64 vz1 = (bz1 < fz_base + 7 ? bz1 : fz_base + 7) - fz_base;
                         mx = nvdb_leaf_box_max(g, (usize)lf_signed, vx0, vx1, vy0, vy1, vz0, vz1,
-                                               has_minmax, bg_pos, mx);
+                                               mx);
                     } else if (bg_pos > mx) {
                         mx = bg_pos;
                     }
@@ -463,7 +422,7 @@ static f32 nvdb_lower_box_max(const CNanoVdbGrid *g, usize l_node,
 static f32 nvdb_upper_box_max(const CNanoVdbGrid *g, usize u_node,
                               i64 ux, i64 uy, i64 uz,
                               i64 bx0, i64 by0, i64 bz0, i64 bx1, i64 by1, i64 bz1,
-                              bool has_minmax, f32 bg_pos, f32 cur_max) {
+                              f32 bg_pos, f32 cur_max) {
     i64 ux_hi = ux + 4095, uy_hi = uy + 4095, uz_hi = uz + 4095;
     i64 cx0 = bx0 > ux ? bx0 : ux;
     i64 cx1 = bx1 < ux_hi ? bx1 : ux_hi;
@@ -474,16 +433,6 @@ static f32 nvdb_upper_box_max(const CNanoVdbGrid *g, usize u_node,
 
     const u8 *data = g->data;
     const usize dsz = g->data_size;
-    if (has_minmax && (rd_u64(data + u_node + 24) & 2ull)) {
-        f32 u_mx = nvdb_read_tree_val(g, data + u_node + g->upper_max_off);
-        f32 u_hi = f32_max(u_mx, bg_pos);
-        if (u_hi <= cur_max)
-            return cur_max;
-        if (cx0 == ux && cx1 == ux_hi && cy0 == uy && cy1 == uy_hi &&
-            cz0 == uz && cz1 == uz_hi)
-            return f32_max(cur_max, u_hi);
-    }
-
     i64 ui0 = (cx0 - ux) >> 7, ui1 = (cx1 - ux) >> 7;
     i64 uj0 = (cy0 - uy) >> 7, uj1 = (cy1 - uy) >> 7;
     i64 uk0 = (cz0 - uz) >> 7, uk1 = (cz1 - uz) >> 7;
@@ -510,7 +459,7 @@ static f32 nvdb_upper_box_max(const CNanoVdbGrid *g, usize u_node,
                         i64 lz_base = uz + (uk << 7);
                         mx = nvdb_lower_box_max(g, (usize)l_signed, lx_base, ly_base, lz_base,
                                                 bx0, by0, bz0, bx1, by1, bz1,
-                                                has_minmax, bg_pos, mx);
+                                                bg_pos, mx);
                     } else if (bg_pos > mx) {
                         mx = bg_pos;
                     }
@@ -529,7 +478,6 @@ static f32 nvdb_bbox_max(const CNanoVdbGrid *g, NvdbAccessor *acc,
     if (!g->root_hash)
         return bg_pos;
 
-    bool has_minmax = (g->grid_flags & 4u) != 0;
     i64 bx0 = (i64)x0, by0 = (i64)y0, bz0 = (i64)z0;
     i64 bx1 = (i64)x1, by1 = (i64)y1, bz1 = (i64)z1;
     i64 ux0 = bx0 & ~4095ll, ux1 = bx1 & ~4095ll;
@@ -586,7 +534,7 @@ static f32 nvdb_bbox_max(const CNanoVdbGrid *g, NvdbAccessor *acc,
                 }
                 mx = nvdb_upper_box_max(g, u_node, ux, uy, uz,
                                         bx0, by0, bz0, bx1, by1, bz1,
-                                        has_minmax, bg_pos, mx);
+                                        bg_pos, mx);
             }
         }
     }
@@ -640,8 +588,6 @@ static CNanoVdbGrid *nvdb_init_from_buffer(u8 *data, usize data_size) {
     g->is_double_tree     = is_dbl;
     g->root_hdr_size      = rhdr;
     g->tile_val_off       = is_dbl ? 24u : 20u;
-    g->upper_max_off      = is_dbl ? 8232u : 8228u;
-    g->lower_max_off      = is_dbl ? 1064u : 1060u;
 
     if (is_dbl) {
         g->background = (f32)rd_f64(data + root_off + 32);
@@ -653,9 +599,14 @@ static CNanoVdbGrid *nvdb_init_from_buffer(u8 *data, usize data_size) {
         g->max_val    = rd_f32(data + root_off + 36);
     }
 
-    // Copy world->index transform (GridData::mMap at +296: mInvMatF at +332, mVecF at +368)
-    memcpy(g->inv_mat_f, data + 332, 36);
-    memcpy(g->vec_f, data + 368, 12);
+    // GridData::mMap carries separate float and double inverse maps.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    memcpy(g->inv_mat, data + 456, sizeof(g->inv_mat));
+    memcpy(g->vec, data + 528, sizeof(g->vec));
+#else
+    memcpy(g->inv_mat, data + 332, sizeof(g->inv_mat));
+    memcpy(g->vec, data + 368, sizeof(g->vec));
+#endif
 
     // World bounds (GridData::mWorldBBox at +560: 6 doubles)
     for (i32 c = 0; c < 3; ++c) {
@@ -874,28 +825,23 @@ void c_nanovdb_index_bounds(const CNanoVdbGrid *g, i32 imin[3], i32 imax[3]) {
     if (imax) { imax[0] = g->imax[0]; imax[1] = g->imax[1]; imax[2] = g->imax[2]; }
 }
 
-void c_nanovdb_world_to_index(const CNanoVdbGrid *g, const f32 pw[3], f32 pi[3]) {
+void c_nanovdb_world_to_index(const CNanoVdbGrid *g, const Float pw[3], Float pi[3]) {
     if (!g || !pw || !pi) {
-        if (pi) { pi[0] = pi[1] = pi[2] = 0.0f; }
+        if (pi) pi[0] = pi[1] = pi[2] = 0;
         return;
     }
-    f32 x = pw[0] - g->vec_f[0];
-    f32 y = pw[1] - g->vec_f[1];
-    f32 z = pw[2] - g->vec_f[2];
-    const f32 *m = g->inv_mat_f;
-    pi[0] = c_fmaf(x, m[0], c_fmaf(y, m[1], z * m[2]));
-    pi[1] = c_fmaf(x, m[3], c_fmaf(y, m[4], z * m[5]));
-    pi[2] = c_fmaf(x, m[6], c_fmaf(y, m[7], z * m[8]));
+    Float v[3] = {pw[0] - g->vec[0], pw[1] - g->vec[1], pw[2] - g->vec[2]};
+    c_nanovdb_world_to_index_dir(g, v, pi);
 }
 
-void c_nanovdb_world_to_index_dir(const CNanoVdbGrid *g, const f32 dw[3], f32 di[3]) {
+void c_nanovdb_world_to_index_dir(const CNanoVdbGrid *g, const Float dw[3], Float di[3]) {
     if (!g || !dw || !di)
         return;
-    f32 x = dw[0], y = dw[1], z = dw[2];
-    const f32 *m = g->inv_mat_f;
-    di[0] = c_fmaf(x, m[0], c_fmaf(y, m[1], z * m[2]));
-    di[1] = c_fmaf(x, m[3], c_fmaf(y, m[4], z * m[5]));
-    di[2] = c_fmaf(x, m[6], c_fmaf(y, m[7], z * m[8]));
+    Float x = dw[0], y = dw[1], z = dw[2];
+    const Float *m = g->inv_mat;
+    di[0] = cf_fma(x, m[0], cf_fma(y, m[1], z * m[2]));
+    di[1] = cf_fma(x, m[3], cf_fma(y, m[4], z * m[5]));
+    di[2] = cf_fma(x, m[6], cf_fma(y, m[7], z * m[8]));
 }
 
 void c_nanovdb_accessor_init(CNanoVdbAccessor *acc, const CNanoVdbGrid *g) {
@@ -916,52 +862,47 @@ f32 c_nanovdb_get_voxel(const CNanoVdbGrid *g, i32 ix, i32 iy, i32 iz) {
     return nvdb_acc_get_voxel(&acc, ix, iy, iz);
 }
 
-PBRT_INLINE f32 nvdb_lerp(f32 a, f32 b, f32 w) {
-    return c_fmaf(w, b - a, a);
+PBRT_INLINE Float nvdb_lerp(Float a, Float b, Float w) {
+    return a + w * (b - a);
 }
 
-static PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32 nvdb_sample_index_slow(
-    NvdbAccessor *acc, i32 ci, i32 cj, i32 ck, f32 ux, f32 uy, f32 uz) {
+static PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL Float nvdb_sample_index_slow(
+    NvdbAccessor *acc, i32 ci, i32 cj, i32 ck, Float ux, Float uy, Float uz) {
     // General trilinear fallback (leaf boundaries & quantized/Double/Half grids)
-    f32 v000 = nvdb_acc_get_voxel(acc, ci,     cj,     ck);
-    f32 v001 = nvdb_acc_get_voxel(acc, ci,     cj,     ck + 1);
-    f32 vy0  = nvdb_lerp(v000, v001, uz);
+    Float v000 = nvdb_acc_get_voxel(acc, ci,     cj,     ck);
+    Float v001 = nvdb_acc_get_voxel(acc, ci,     cj,     ck + 1);
+    Float vy0  = nvdb_lerp(v000, v001, uz);
 
-    f32 v011 = nvdb_acc_get_voxel(acc, ci,     cj + 1, ck + 1);
-    f32 v010 = nvdb_acc_get_voxel(acc, ci,     cj + 1, ck);
-    f32 vy1  = nvdb_lerp(v010, v011, uz);
-    f32 vx0  = nvdb_lerp(vy0, vy1, uy);
+    Float v011 = nvdb_acc_get_voxel(acc, ci,     cj + 1, ck + 1);
+    Float v010 = nvdb_acc_get_voxel(acc, ci,     cj + 1, ck);
+    Float vy1  = nvdb_lerp(v010, v011, uz);
+    Float vx0  = nvdb_lerp(vy0, vy1, uy);
 
-    f32 v110 = nvdb_acc_get_voxel(acc, ci + 1, cj + 1, ck);
-    f32 v111 = nvdb_acc_get_voxel(acc, ci + 1, cj + 1, ck + 1);
-    f32 vy1b = nvdb_lerp(v110, v111, uz);
+    Float v110 = nvdb_acc_get_voxel(acc, ci + 1, cj + 1, ck);
+    Float v111 = nvdb_acc_get_voxel(acc, ci + 1, cj + 1, ck + 1);
+    Float vy1b = nvdb_lerp(v110, v111, uz);
 
-    f32 v101 = nvdb_acc_get_voxel(acc, ci + 1, cj,     ck + 1);
-    f32 v100 = nvdb_acc_get_voxel(acc, ci + 1, cj,     ck);
-    f32 vy0b = nvdb_lerp(v100, v101, uz);
-    f32 vx1  = nvdb_lerp(vy0b, vy1b, uy);
+    Float v101 = nvdb_acc_get_voxel(acc, ci + 1, cj,     ck + 1);
+    Float v100 = nvdb_acc_get_voxel(acc, ci + 1, cj,     ck);
+    Float vy0b = nvdb_lerp(v100, v101, uz);
+    Float vx1  = nvdb_lerp(vy0b, vy1b, uy);
 
     return nvdb_lerp(vx0, vx1, ux);
 }
 
-PBRT_INLINE f32 nvdb_trilerp4(f32x4 v0, f32x4 v1, f32 ux, f32 uy, f32 uz) {
+PBRT_INLINE Float nvdb_trilerp4(Float4 v0, Float4 v1, Float ux, Float uy, Float uz) {
     /* NanoVDB SampleFromVoxels<FloatTree, 1, false> order: Z -> Y -> X. */
-    f32x4 vz0 = { v0[0], v0[2], v1[0], v1[2] };
-    f32x4 vz1 = { v0[1], v0[3], v1[1], v1[3] };
-    f32x4 fz4 = __builtin_elementwise_fma((f32x4){ uz, uz, uz, uz }, vz1 - vz0, vz0);
-    f32 c0 = c_fmaf(uy, fz4[1] - fz4[0], fz4[0]);
-    f32 c1 = c_fmaf(uy, fz4[3] - fz4[2], fz4[2]);
-    return c_fmaf(ux, c1 - c0, c0);
+    Float4 vz0 = { v0[0], v0[2], v1[0], v1[2] };
+    Float4 vz1 = { v0[1], v0[3], v1[1], v1[3] };
+    return c_nanovdb_trilerp(vz0, vz1, ux, uy, uz);
 }
 
-static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+static Float nvdb_sample_index_acc(NvdbAccessor *acc, Float ix, Float iy, Float iz) {
     const CNanoVdbGrid *g = acc->grid;
-    f32 fx = c_floorf(ix), fy = c_floorf(iy), fz = c_floorf(iz);
-    constexpr f32 LIM = 2147483520.0f;
-    if (PBRT_UNLIKELY(!(c_fabsf(fx) <= LIM && c_fabsf(fy) <= LIM && c_fabsf(fz) <= LIM)))
+    if (PBRT_UNLIKELY(!c_nanovdb_valid_stencil(ix, iy, iz)))
         return g->background;
-
-    f32 ux = ix - fx, uy = iy - fy, uz = iz - fz;
+    Float fx = cf_floor(ix), fy = cf_floor(iy), fz = cf_floor(iz);
+    Float ux = ix - fx, uy = iy - fy, uz = iz - fz;
     i32 ci = (i32)fx, cj = (i32)fy, ck = (i32)fz;
     u32 lx = (u32)ci & 7u, ly = (u32)cj & 7u, lz = (u32)ck & 7u;
 
@@ -974,8 +915,8 @@ static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
                 return pr.const_val;
             const f32 *vp = (const f32 *)(g->data + pr.leaf_off + 96) +
                             (((usize)lx << 6) | ((usize)ly << 3) | (usize)lz);
-            f32x4 v0 = { vp[0],  vp[1],  vp[8],  vp[9]  };
-            f32x4 v1 = { vp[64], vp[65], vp[72], vp[73] };
+            Float4 v0 = { vp[0],  vp[1],  vp[8],  vp[9]  };
+            Float4 v1 = { vp[64], vp[65], vp[72], vp[73] };
             return nvdb_trilerp4(v0, v1, ux, uy, uz);
         }
         // Single-axis boundary fast path (~28.7% of samples): only 2 leaf probes instead of 8!
@@ -983,66 +924,60 @@ static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
             NvdbLeafProbe p0 = nvdb_probe_leaf(acc, g, ci, cj, ck);
             const f32 *b0 = p0.leaf_off ? (const f32 *)(g->data + p0.leaf_off + 96) : nullptr;
             if (bx) {
-                f32x4 v0;
+                Float4 v0;
                 if (b0) {
                     const f32 *vp = b0 + ((7u << 6) | ((usize)ly << 3) | (usize)lz);
-                    v0 = (f32x4){ vp[0], vp[1], vp[8], vp[9] };
+                    v0 = (Float4){ vp[0], vp[1], vp[8], vp[9] };
                 } else {
-                    v0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                    v0 = (Float4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
                 }
                 NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci + 1, cj, ck);
-                f32x4 v1;
+                Float4 v1;
                 if (p1.leaf_off) {
                     const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
                                     (((usize)ly << 3) | (usize)lz);
-                    v1 = (f32x4){ vp[0], vp[1], vp[8], vp[9] };
+                    v1 = (Float4){ vp[0], vp[1], vp[8], vp[9] };
                 } else {
-                    v1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                    v1 = (Float4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
                 }
                 return nvdb_trilerp4(v0, v1, ux, uy, uz);
             } else if (by) {
-                f32x4 a0, a1; // [v000, v001, v100, v101] and [v010, v011, v110, v111]
+                Float4 a0, a1; // [v000, v001, v100, v101] and [v010, v011, v110, v111]
                 if (b0) {
                     const f32 *vp = b0 + (((usize)lx << 6) | (7u << 3) | (usize)lz);
-                    a0 = (f32x4){ vp[0], vp[1], vp[64], vp[65] };
+                    a0 = (Float4){ vp[0], vp[1], vp[64], vp[65] };
                 } else {
-                    a0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                    a0 = (Float4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
                 }
                 NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci, cj + 1, ck);
                 if (p1.leaf_off) {
                     const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
                                     (((usize)lx << 6) | (usize)lz);
-                    a1 = (f32x4){ vp[0], vp[1], vp[64], vp[65] };
+                    a1 = (Float4){ vp[0], vp[1], vp[64], vp[65] };
                 } else {
-                    a1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                    a1 = (Float4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
                 }
-                f32x4 vz0 = { a0[0], a1[0], a0[2], a1[2] };
-                f32x4 vz1 = { a0[1], a1[1], a0[3], a1[3] };
-                f32x4 fz4 = __builtin_elementwise_fma((f32x4){ uz, uz, uz, uz }, vz1 - vz0, vz0);
-                f32 c0 = c_fmaf(uy, fz4[1] - fz4[0], fz4[0]);
-                f32 c1 = c_fmaf(uy, fz4[3] - fz4[2], fz4[2]);
-                return c_fmaf(ux, c1 - c0, c0);
+                Float4 vz0 = { a0[0], a1[0], a0[2], a1[2] };
+                Float4 vz1 = { a0[1], a1[1], a0[3], a1[3] };
+                return c_nanovdb_trilerp(vz0, vz1, ux, uy, uz);
             } else {
                 // bz == 1: [v000, v010, v100, v110] and [v001, v011, v101, v111]
-                f32x4 a0, a1;
+                Float4 a0, a1;
                 if (b0) {
                     const f32 *vp = b0 + (((usize)lx << 6) | ((usize)ly << 3) | 7u);
-                    a0 = (f32x4){ vp[0], vp[8], vp[64], vp[72] };
+                    a0 = (Float4){ vp[0], vp[8], vp[64], vp[72] };
                 } else {
-                    a0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                    a0 = (Float4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
                 }
                 NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci, cj, ck + 1);
                 if (p1.leaf_off) {
                     const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
                                     (((usize)lx << 6) | ((usize)ly << 3));
-                    a1 = (f32x4){ vp[0], vp[8], vp[64], vp[72] };
+                    a1 = (Float4){ vp[0], vp[8], vp[64], vp[72] };
                 } else {
-                    a1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                    a1 = (Float4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
                 }
-                f32x4 c = __builtin_elementwise_fma((f32x4){ uz, uz, uz, uz }, a1 - a0, a0);
-                f32 d0 = c_fmaf(uy, c[1] - c[0], c[0]);
-                f32 d1 = c_fmaf(uy, c[3] - c[2], c[2]);
-                return c_fmaf(ux, d1 - d0, d0);
+                return c_nanovdb_trilerp(a0, a1, ux, uy, uz);
             }
         }
     }
@@ -1050,28 +985,28 @@ static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
     return nvdb_sample_index_slow(acc, ci, cj, ck, ux, uy, uz);
 }
 
-PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32
-c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL Float
+c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, Float ix, Float iy, Float iz) {
     if (PBRT_UNLIKELY(!acc || !acc->grid || !acc->grid->data))
         return 0.0f;
     return nvdb_sample_index_acc(acc, ix, iy, iz);
 }
 
-f32 c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+Float c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, Float ix, Float iy, Float iz) {
     if (PBRT_UNLIKELY(!acc || !acc->grid || !acc->grid->data))
         return 0.0f;
     return c_nanovdb_sample_index_acc_fast(acc, ix, iy, iz);
 }
 
-f32 c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const f32 pw[3]) {
+Float c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const Float pw[3]) {
     if (PBRT_UNLIKELY(!acc || !acc->grid || !acc->grid->data || !pw))
         return 0.0f;
-    f32 pi[3];
+    Float pi[3];
     c_nanovdb_world_to_index(acc->grid, pw, pi);
     return nvdb_sample_index_acc(acc, pi[0], pi[1], pi[2]);
 }
 
-f32 c_nanovdb_sample_index(const CNanoVdbGrid *g, f32 ix, f32 iy, f32 iz) {
+Float c_nanovdb_sample_index(const CNanoVdbGrid *g, Float ix, Float iy, Float iz) {
     if (!g || !g->data)
         return 0.0f;
     NvdbAccessor acc;
@@ -1079,10 +1014,10 @@ f32 c_nanovdb_sample_index(const CNanoVdbGrid *g, f32 ix, f32 iy, f32 iz) {
     return nvdb_sample_index_acc(&acc, ix, iy, iz);
 }
 
-f32 c_nanovdb_sample_world(const CNanoVdbGrid *g, const f32 pw[3]) {
+Float c_nanovdb_sample_world(const CNanoVdbGrid *g, const Float pw[3]) {
     if (!g || !g->data || !pw)
         return 0.0f;
-    f32 pi[3];
+    Float pi[3];
     c_nanovdb_world_to_index(g, pw, pi);
     NvdbAccessor acc;
     nvdb_acc_init(&acc, g);
@@ -1100,32 +1035,23 @@ typedef struct {
     const Float        *lo, *hi;
 } NvdbMajorantCtx;
 
-PBRT_INLINE i32 safe_floor_to_i32(f32 x) {
-    if (!c_isfinitef(x)) return 0;
-    f32 fl = c_floorf(x);
-    if (fl < -1073741824.0f) return -1073741824;
-    if (fl >  1073741824.0f) return  1073741824;
-    return (i32)fl;
-}
-
 PBRT_INLINE i32 safe_trunc_f64_to_i32(f64 v) {
     if (!(v > -2147483648.0)) return -2147483647 - 1;
     if (!(v <  2147483647.0)) return  2147483647;
     return (i32)v;
 }
 
-/* Match NanoVDB Map::applyInverseMapF(Vec3R): double subtraction & z-product
- * narrowed to float for fmaf(), returned as double. */
+// Majorant corners are Vec3R even in FP32, so the subtraction and the
+// z product use doubles before rounding to the map precision for FMA.
 PBRT_INLINE void nvdb_world_to_index_vec3r(const CNanoVdbGrid *g,
                                            Float px, Float py, Float pz,
                                            f64 out[3]) {
-    f64 dx = (f64)px - (f64)g->vec_f[0];
-    f64 dy = (f64)py - (f64)g->vec_f[1];
-    f64 dz = (f64)pz - (f64)g->vec_f[2];
-    const f32 *m = g->inv_mat_f;
-    out[0] = (f64)c_fmaf((f32)dx, m[0], c_fmaf((f32)dy, m[1], (f32)(dz * (f64)m[2])));
-    out[1] = (f64)c_fmaf((f32)dx, m[3], c_fmaf((f32)dy, m[4], (f32)(dz * (f64)m[5])));
-    out[2] = (f64)c_fmaf((f32)dx, m[6], c_fmaf((f32)dy, m[7], (f32)(dz * (f64)m[8])));
+    Float dx = (Float)((f64)px - g->vec[0]);
+    Float dy = (Float)((f64)py - g->vec[1]);
+    f64 dz = (f64)pz - g->vec[2];
+    const Float *m = g->inv_mat;
+    for (int i = 0; i < 3; ++i, m += 3)
+        out[i] = cf_fma(dx, m[0], cf_fma(dy, m[1], (Float)(dz * m[2])));
 }
 
 PBRT_INLINE Float nvdb_bounds_lerp(Float t, Float a, Float b) {

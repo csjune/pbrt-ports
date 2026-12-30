@@ -159,21 +159,37 @@ CNanoVdbGrid *c_nanovdb_load(const char *path, const char *grid_name);
 void          c_nanovdb_free(CNanoVdbGrid *g);
 void          c_nanovdb_world_bounds(const CNanoVdbGrid *g, f32 bmin[3], f32 bmax[3]);
 void          c_nanovdb_index_bounds(const CNanoVdbGrid *g, i32 imin[3], i32 imax[3]);
-void          c_nanovdb_world_to_index(const CNanoVdbGrid *g, const f32 pw[3], f32 pi[3]);
-void          c_nanovdb_world_to_index_dir(const CNanoVdbGrid *g, const f32 dw[3], f32 di[3]);
+void          c_nanovdb_world_to_index(const CNanoVdbGrid *g, const Float pw[3], Float pi[3]);
+void          c_nanovdb_world_to_index_dir(const CNanoVdbGrid *g, const Float dw[3], Float di[3]);
 void          c_nanovdb_accessor_init(CNanoVdbAccessor *acc, const CNanoVdbGrid *g);
-f32           c_nanovdb_sample_world(const CNanoVdbGrid *g, const f32 pw[3]);
-f32           c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const f32 pw[3]);
-f32           c_nanovdb_sample_index(const CNanoVdbGrid *g, f32 ix, f32 iy, f32 iz);
-f32           c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz);
-PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32
-              c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz);
+Float         c_nanovdb_sample_world(const CNanoVdbGrid *g, const Float pw[3]);
+Float         c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const Float pw[3]);
+Float         c_nanovdb_sample_index(const CNanoVdbGrid *g, Float ix, Float iy, Float iz);
+Float         c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, Float ix, Float iy, Float iz);
+PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL Float
+              c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, Float ix, Float iy, Float iz);
 
-// Ultra-hot inline Float single-leaf SIMD4 trilinear fast path (~67% of volume lookups)
-PBRT_INLINE f32 c_nanovdb_sample_index_acc_fast(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
-    f32 fx = __builtin_floorf(ix);
-    f32 fy = __builtin_floorf(iy);
-    f32 fz = __builtin_floorf(iz);
+// The floor and its positive neighbor must be representable before converting to i32.
+PBRT_INLINE bool c_nanovdb_valid_stencil(Float x, Float y, Float z) {
+    constexpr Float lo = (Float)INT32_MIN, hi = (Float)INT32_MAX;
+    return x >= lo && x < hi && y >= lo && y < hi && z >= lo && z < hi;
+}
+
+// SampleFromVoxels rounds each product before the addition, in Z, Y, X order.
+// Promote the stored float voxels before subtraction, including in the cached path.
+PBRT_INLINE Float c_nanovdb_trilerp(Float4 z0, Float4 z1, Float ux, Float uy, Float uz) {
+    Float4 v = z0 + (Float4)uz * (z1 - z0);
+    Float c0 = v[0] + uy * (v[1] - v[0]);
+    Float c1 = v[2] + uy * (v[3] - v[2]);
+    return c0 + ux * (c1 - c0);
+}
+
+PBRT_INLINE Float c_nanovdb_sample_index_acc_fast(CNanoVdbAccessor *acc, Float ix, Float iy, Float iz) {
+    if (PBRT_UNLIKELY(!c_nanovdb_valid_stencil(ix, iy, iz)))
+        return c_nanovdb_sample_index_acc_miss(acc, ix, iy, iz);
+    Float fx = __builtin_elementwise_floor(ix);
+    Float fy = __builtin_elementwise_floor(iy);
+    Float fz = __builtin_elementwise_floor(iz);
     i32 ci = (i32)fx, cj = (i32)fy, ck = (i32)fz;
     u32 lx = (u32)ci & 7u, ly = (u32)cj & 7u, lz = (u32)ck & 7u;
     i32 lkx = ci & ~7, lky = cj & ~7, lkz = ck & ~7;
@@ -181,13 +197,9 @@ PBRT_INLINE f32 c_nanovdb_sample_index_acc_fast(CNanoVdbAccessor *acc, f32 ix, f
                     ((((lx + 1u) | (ly + 1u) | (lz + 1u)) & 8u) == 0u) &&
                     (((lkx ^ acc->leaf_kx) | (lky ^ acc->leaf_ky) | (lkz ^ acc->leaf_kz)) == 0))) {
         const f32 *vp = acc->leaf_vals + (((usize)lx << 6) | ((usize)ly << 3) | (usize)lz);
-        f32x4 vz0 = { vp[0], vp[8], vp[64], vp[72] };
-        f32x4 vz1 = { vp[1], vp[9], vp[65], vp[73] };
-        f32 ux = ix - fx, uy = iy - fy, uz = iz - fz;
-        f32x4 fz4 = __builtin_elementwise_fma((f32x4){ uz, uz, uz, uz }, vz1 - vz0, vz0);
-        f32 c0 = __builtin_fmaf(uy, fz4[1] - fz4[0], fz4[0]);
-        f32 c1 = __builtin_fmaf(uy, fz4[3] - fz4[2], fz4[2]);
-        return __builtin_fmaf(ux, c1 - c0, c0);
+        Float4 vz0 = { vp[0], vp[8], vp[64], vp[72] };
+        Float4 vz1 = { vp[1], vp[9], vp[65], vp[73] };
+        return c_nanovdb_trilerp(vz0, vz1, ix - fx, iy - fy, iz - fz);
     }
     return c_nanovdb_sample_index_acc_miss(acc, ix, iy, iz);
 }

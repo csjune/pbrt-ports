@@ -251,9 +251,7 @@ inline fn maybeComputeSiDiffs(
         si.dvdy = 0.0;
         return;
     }
-    const mdf: u8 = if (scene.force_diffuse)
-        0
-    else if (si.material_id >= 0 and @as(usize, @intCast(si.material_id)) < scene.mat_diff_flags.len)
+    const mdf: u8 = if (si.material_id >= 0 and @as(usize, @intCast(si.material_id)) < scene.mat_diff_flags.len)
         scene.materialDiffFlags(si.material_id)
     else
         sc.mat_diff_flag_needs_diffs;
@@ -475,13 +473,10 @@ fn runRayIntegrator(
     const disable_pixel_jitter = scene.disable_pixel_jitter or opts.disable_pixel_jitter;
     const disable_wavelength_jitter = scene.disable_wavelength_jitter or opts.disable_wavelength_jitter;
     const disable_texture_filtering = scene.disable_texture_filtering or opts.disable_texture_filtering;
-    const any_mat_needs_diffs = if (scene.force_diffuse) false else scene.has_textures_or_bump;
+    const any_mat_needs_diffs = scene.has_textures_or_bump;
     const uses_visible_surface = (scene.film.kind == .gbuffer);
     const use_ray_diffs = !disable_texture_filtering and
-        (if (scene.force_diffuse)
-            uses_visible_surface
-        else
-            (scene.needs_ray_diffs or any_mat_needs_diffs or uses_visible_surface));
+        (scene.needs_ray_diffs or any_mat_needs_diffs or uses_visible_surface);
 
     const ao_cs: *const RGBColorSpace = scene.color_space;
     var ao_illum_scale: Float = 1.0;
@@ -1007,9 +1002,7 @@ fn volpathLi(
                     else
                         null;
                     const bb_ptr: ?*spec.BlackbodyCache = if (nvdb) |nc| &nc.bb_cache else null;
-                    const ru_avg = spec.specAvg(r_u);
-                    const inv_ru_avg: Float = if (ru_avg > 0.0 and math.cfIsfinite(ru_avg)) (1.0 / ru_avg) else 0.0;
-                    const dt = med.deltaTrackAchromaticAcc(
+                    const dt = nv.deltaTrackPath(
                         rd.ray,
                         t_max,
                         u_maj,
@@ -1019,8 +1012,10 @@ fn volpathLi(
                         bb_ptr,
                         swl,
                         depth < rctx.max_depth,
+                        false,
                         beta,
-                        inv_ru_avg,
+                        r_u,
+                        &r_l,
                         &L,
                     );
                     if (dt.status != .not_eligible) {
@@ -1032,7 +1027,7 @@ fn volpathLi(
                             const cur_depth = depth;
                             depth += 1;
                             if (cur_depth >= rctx.max_depth) return L;
-                            const p_scat = rd.ray.at(dt.t);
+                            const p_scat = dt.p;
                             const wo = rd.ray.d.neg();
                             L = L + volpathSampleLd(
                                 scene,
@@ -1062,7 +1057,6 @@ fn volpathLi(
                             any_non_specular_bounces = true;
                             continue;
                         }
-                        r_l = r_l * spec.specSplat(dt.rl_scale);
                         if (!specAllFinite(r_l)) return L;
                     }
                 }
@@ -1251,7 +1245,7 @@ fn volpathLi(
             continue;
         }
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
-        var bsdf = scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) orelse {
+        var bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse {
             siSkipIntersection(&si, &rd, t_hit);
             continue;
         };
@@ -1573,7 +1567,7 @@ fn pathLi(
         }
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
         // v4 Path uses only the surface BSDF, even for subsurface materials.
-        var bsdf = scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) orelse {
+        var bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse {
             specular_bounce = true;
             siSkipIntersection(&si, &rd, t_hit);
             continue;
@@ -1702,7 +1696,7 @@ fn simplePathLi(
         if (depth >= rctx.max_depth) break;
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
         depth += 1;
-        const bsdf = scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) orelse {
+        const bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse {
             specular_bounce = true;
             siSkipIntersection(&si, &rd, t_hit);
             continue;
@@ -1958,7 +1952,7 @@ fn simpleVolpathLi(
         }
 
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
-        if (scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) == null) {
+        if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
             siSkipIntersection(&si, &rd, t_hit);
         } else {
             // SimpleVolPath only integrates media & directly visible emission (no surface bounce)
@@ -2001,7 +1995,7 @@ fn aoLi(
 
         var si = hit.si;
         maybeComputeSiDiffs(scene, rctx, &si, &rd, 0, visible_surf);
-        if (scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) == null) {
+        if (scene.sampledBsdf(&si, swl, sampler, .radiance) == null) {
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
         }
@@ -2091,7 +2085,7 @@ fn randomWalkLi(
         }
 
         maybeComputeSiDiffs(scene, rctx, &si, &rd, depth, visible_surf);
-        const bsdf = scene.evalBsdf(&si, swl, -1.0, true, .radiance, null) orelse {
+        const bsdf = scene.sampledBsdf(&si, swl, sampler, .radiance) orelse {
             siSkipIntersection(&si, &rd, hit.t_hit);
             continue;
         };

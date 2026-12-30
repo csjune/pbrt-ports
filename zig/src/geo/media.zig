@@ -14,8 +14,6 @@ const spec_data = @import("../data/spectrum_data.zig");
 const nanovdb = @import("../codec/nanovdb.zig");
 
 const Float = types.Float;
-const Float4 = types.Float4;
-const i32x4 = types.i32x4;
 const Vec2 = vm.Vec2;
 const Vec3 = vm.Vec3;
 const Mat4 = vm.Mat4;
@@ -1378,10 +1376,10 @@ pub const UniformGridMedium = struct {
         const po = self.bounds.offset(pm);
         var d = gridFloatLookup(self.density_grid, self.nx, self.ny, self.nz, po);
         if (d < 0.0) d = 0.0;
-        const sc = spec.specSplat(self.sigma_scale * d);
+        const sc = spec.specSplat(self.sigma_scale);
         var out = MediumProperties{
-            .sigma_a = self.sigma_a.sampleTabulated(swl) * sc,
-            .sigma_s = self.sigma_s.sampleTabulated(swl) * sc,
+            .sigma_a = self.sigma_a.sampleTabulated(swl) * sc * spec.specSplat(d),
+            .sigma_s = self.sigma_s.sampleTabulated(swl) * sc * spec.specSplat(d),
             .Le = spec.specZero(),
             .g = self.g,
         };
@@ -1417,19 +1415,14 @@ pub const UniformGridMedium = struct {
     }
 };
 
-/// Immutable tracking payload after NanoVDB construction. `density != null` is the eligibility flag.
-/// Stores both extinction roundings used by the two estimators (st_delta vs st_ratio).
+/// Borrow the grid and cache the scaled coefficients. Copying the descriptor
+/// is safe when the medium store moves its elements.
 pub const NanoVdbTracking = struct {
     density: ?*const NanoVdbGrid = null,
-    voxels: []const Float = &.{},
-    bounds: Bounds3 = Bounds3.empty(),
-    inv_diag: Vec3 = Vec3.zero(),
+    grid: MajorantGrid = .{},
     medium_from_render: Mat4 = Mat4.identity(),
-    st_delta: Float = 0.0,
-    p_abs: Float = 0.0,
-    p_sca: Float = 0.0,
-    st_ratio: Float = 0.0,
-    g: Float = 0.0,
+    sigma_a: Float = 0.0,
+    sigma_s: Float = 0.0,
 };
 
 pub const TrackingRay = struct {
@@ -1439,21 +1432,31 @@ pub const TrackingRay = struct {
     inv_length: Float = 0.0,
 
     pub inline fn init(r: Ray, t_max: Float) TrackingRay {
-        const len = r.d.len();
-        if (!(len > 0.0) or !m.cfIsfinite(len) or !(t_max > 0.0)) return .{};
-        const inv = 1.0 / len;
-        return .{
-            .o = r.o,
-            .d = r.d.scale(inv),
-            .t_max = if (m.cfIsinf(t_max)) types.inf else t_max * len,
-            .inv_length = inv,
-        };
+        if (!(t_max > 0)) return .{};
+        var d = r.d;
+        var len2 = d.lenSq();
+        var scale: Float = 1;
+        var limit = t_max;
+        // Avoid losing the length of a finite direction when squaring it.
+        // Divide each component to preserve the rounded collision point.
+        if (len2 < types.float_min or m.cfIsinf(len2)) {
+            scale = d.abs().maxComp();
+            if (!(scale > 0) or !m.cfIsfinite(scale)) return .{};
+            d = d.div(scale);
+            limit *= scale;
+            len2 = d.lenSq();
+        }
+        if (!(len2 > 0)) return .{};
+        const len = m.cfSqrt(len2);
+        return .{ .o = r.o, .d = d.div(len), .t_max = limit * len, .inv_length = (1 / len) / scale };
     }
 };
 
 pub const TrackingHit = struct {
     t: Float = 0.0,
     rl_scale: Float = 1.0,
+    p: Vec3 = Vec3.zero(),
+    interactions: i64 = 0,
 };
 
 pub const NvdbStepStatus = enum(i32) {
@@ -1479,6 +1482,8 @@ pub const NvdbVolpathOut = struct {
 
 pub const DeltaTrackOut = struct {
     status: DeltaTrackStatus,
+    p: Vec3 = Vec3.zero(),
+    interactions: i64 = 0,
     t: Float = 0.0,
     rl_scale: Float = 1.0,
     g: Float = 0.0,
@@ -1634,20 +1639,12 @@ pub const NanoVdbMedium = struct {
         {
             const sa_sc = ach.sigma_a * params.sigma_scale;
             const ss_sc = ach.sigma_s * params.sigma_scale;
-            const st = sa_sc + ss_sc;
-            const ratio = (ach.sigma_a + ach.sigma_s) * params.sigma_scale;
-            const inv = if (st > 0.0) 1.0 / st else 0.0;
             tracking = .{
                 .density = density_grid,
-                .voxels = majorant_grid.voxels,
-                .bounds = u_bounds,
-                .inv_diag = Vec3.init(1.0 / diag.x, 1.0 / diag.y, 1.0 / diag.z),
+                .grid = majorant_grid,
                 .medium_from_render = params.render_from_medium.m_inv,
-                .st_delta = st,
-                .p_abs = sa_sc * inv,
-                .p_sca = ss_sc * inv,
-                .st_ratio = ratio,
-                .g = params.g,
+                .sigma_a = sa_sc,
+                .sigma_s = ss_sc,
             };
         }
 
@@ -1696,17 +1693,17 @@ pub const NanoVdbMedium = struct {
     pub fn samplePoint(self: *const NanoVdbMedium, p: Vec3, swl: *const SampledWavelengths) MediumProperties {
         var out = MediumProperties{ .g = self.g };
         const pm = self.render_from_medium.applyInvPoint(p);
-        const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
-        var d: Float = if (self.nvdb_density) |dg| @floatCast(dg.sampleWorld(pw)) else 0.0;
+        const pw = [3]Float{ pm.x, pm.y, pm.z };
+        var d: Float = if (self.nvdb_density) |dg| dg.sampleWorld(pw) else 0.0;
         if (d < 0.0) d = 0.0;
         if (d > 0.0) {
-            const sc = spec.specSplat(self.sigma_scale * d);
-            out.sigma_a = self.sigma_a.sampleTabulated(swl) * sc;
-            out.sigma_s = self.sigma_s.sampleTabulated(swl) * sc;
+            const sc = spec.specSplat(self.sigma_scale);
+            out.sigma_a = self.sigma_a.sampleTabulated(swl) * sc * spec.specSplat(d);
+            out.sigma_s = self.sigma_s.sampleTabulated(swl) * sc * spec.specSplat(d);
         }
         if (self.nvdb_temperature) |tg| {
             if (self.le_scale > 0.0) {
-                var temp: Float = @floatCast(tg.sampleWorld(pw));
+                var temp: Float = tg.sampleWorld(pw);
                 temp = (temp - self.temperature_offset) * self.temperature_scale;
                 if (temp > 100.0) {
                     out.Le = spec.specSplat(self.le_scale) * spec.blackbodySample(temp, true, swl);
@@ -1741,14 +1738,13 @@ pub const NanoVdbMedium = struct {
     ) SampledSpectrum {
         const dg = self.nvdb_density orelse return spec.specSplat(1.0);
 
-        const d = ray_in.d;
-        const dir_len = d.len();
-        if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
+        const normalized = TrackingRay.init(ray_in, t_max_in);
+        if (!(normalized.t_max > 0))
             return spec.specSplat(1.0);
 
-        var t_max = if (m.cfIsinf(t_max_in)) types.inf else (t_max_in * dir_len);
+        var t_max = normalized.t_max;
         var ray = ray_in;
-        ray.d = d.div(dir_len);
+        ray.d = normalized.d;
 
         const ray_m = self.render_from_medium.applyInvRayTMax(ray, &t_max);
         const hit_t = boundsIntersectT(self.bounds, ray_m.o, ray_m.d, t_max) orelse
@@ -1801,9 +1797,9 @@ pub const NanoVdbMedium = struct {
 
                     const p = ray.at(t);
                     const pm = self.render_from_medium.applyInvPoint(p);
-                    const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
+                    const pw = [3]Float{ pm.x, pm.y, pm.z };
                     const pi = dg.worldToIndex(pw);
-                    const dv: Float = @floatCast(acc_d.sampleIndexFast(pi[0], pi[1], pi[2]));
+                    const dv: Float = acc_d.sampleIndexFast(pi[0], pi[1], pi[2]);
 
                     const sigma_n: SampledSpectrum = if (dv > 0.0) blk: {
                         const vd = spec.specSplat(dv);
@@ -1876,14 +1872,13 @@ pub const NanoVdbMedium = struct {
         const dg = self.nvdb_density orelse
             return .{ .status = .escaped, .T_maj = spec.specSplat(1.0) };
 
-        const d = ray_in.d;
-        const dir_len = d.len();
-        if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
+        const normalized = TrackingRay.init(ray_in, t_max_in);
+        if (!(normalized.t_max > 0))
             return .{ .status = .escaped, .T_maj = spec.specSplat(1.0) };
 
-        var t_max = if (m.cfIsinf(t_max_in)) types.inf else (t_max_in * dir_len);
+        var t_max = normalized.t_max;
         var ray = ray_in;
-        ray.d = d.div(dir_len);
+        ray.d = normalized.d;
 
         const ray_m = self.render_from_medium.applyInvRayTMax(ray, &t_max);
         const hit_t = boundsIntersectT(self.bounds, ray_m.o, ray_m.d, t_max) orelse
@@ -1953,9 +1948,9 @@ pub const NanoVdbMedium = struct {
 
                     const p = ray.at(t);
                     const pm = self.render_from_medium.applyInvPoint(p);
-                    const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
+                    const pw = [3]Float{ pm.x, pm.y, pm.z };
                     const pi = dg.worldToIndex(pw);
-                    const dv: Float = @floatCast(acc_d.sampleIndexFast(pi[0], pi[1], pi[2]));
+                    const dv: Float = acc_d.sampleIndexFast(pi[0], pi[1], pi[2]);
 
                     var sa = spec.specZero();
                     var ss = spec.specZero();
@@ -1968,7 +1963,7 @@ pub const NanoVdbMedium = struct {
                     if (has_em and depth < max_depth) {
                         const tg = self.nvdb_temperature.?;
                         const ti = tg.worldToIndex(pw);
-                        var temp: Float = @floatCast(acc_t.?.sampleIndexFast(ti[0], ti[1], ti[2]));
+                        var temp: Float = acc_t.?.sampleIndexFast(ti[0], ti[1], ti[2]);
                         temp = (temp - self.temperature_offset) * self.temperature_scale;
                         if (temp > 100.0) {
                             const le = spec.specSplat(self.le_scale) *
@@ -2061,8 +2056,7 @@ pub const NanoVdbMedium = struct {
         return .{ .status = .escaped, .T_maj = T_maj };
     }
 
-    /// Fused register-resident achromatic NanoVDB ratio-tracking fast path (zero FastExp4,
-    /// zero callback overhead, affine index stepping, cached NanoVdbAccessor reuse).
+    /// Achromatic tracking shares the spectral DDA and caches leaf access.
     /// Returns true if handled (updates io_Tr and optional io_r_u in place; io_r_l is invariant),
     /// or false if caller should fall back to generic sampleTMaj.
     pub fn ratioTrackAchromaticAcc(
@@ -2098,8 +2092,6 @@ pub const NanoVdbMedium = struct {
         return self.ratioTrackAchromaticAcc(ray, t_max, rng, null, io_Tr, io_r_l, io_r_u);
     }
 
-    /// Fused register-resident achromatic NanoVDB delta-tracking fast path (supports both
-    /// non-emissive clouds and emissive blackbody temperature volumes).
     pub fn deltaTrackAchromaticAcc(
         self: *const NanoVdbMedium,
         ray: Ray,
@@ -2115,6 +2107,28 @@ pub const NanoVdbMedium = struct {
         inv_ru_avg: Float,
         io_L: ?*SampledSpectrum,
     ) DeltaTrackOut {
+        const ru = if (inv_ru_avg > 0) 1.0 / inv_ru_avg else 0.0;
+        return self.deltaTrackPath(ray, t_max, u_init, rng, acc_d_cache, acc_t_cache, bb_cache_in, swl, allow_emit, false, beta, spec.specSplat(ru), null, io_L);
+    }
+
+    /// Preserve the actual collision point and every spectral MIS update.
+    pub fn deltaTrackPath(
+        self: *const NanoVdbMedium,
+        ray: Ray,
+        t_max: Float,
+        u_init: Float,
+        rng: *PbrtRNG,
+        acc_d_cache: ?*NanoVdbAccessor,
+        acc_t_cache: ?*NanoVdbAccessor,
+        bb_cache_in: ?*BlackbodyCache,
+        swl: ?*const SampledWavelengths,
+        allow_emit: bool,
+        wavefront: bool,
+        beta: SampledSpectrum,
+        r_u: SampledSpectrum,
+        io_r_l: ?*SampledSpectrum,
+        io_L: ?*SampledSpectrum,
+    ) DeltaTrackOut {
         const dg = self.tracking.density orelse return .{ .status = .not_eligible };
         const seg = TrackingRay.init(ray, t_max);
         var local_d = dg.initAccessor();
@@ -2124,40 +2138,20 @@ pub const NanoVdbMedium = struct {
         } else &local_d;
 
         var hit = TrackingHit{};
-        var status: DeltaTrackStatus = .unscattered;
-        if (allow_emit and self.is_emissive and self.nvdb_temperature != null and
-            self.le_scale > 0.0 and self.sigma_a_achrom * self.sigma_scale > 0.0 and
-            swl != null and io_L != null and inv_ru_avg > 0.0 and m.cfIsfinite(inv_ru_avg))
-        {
+        var emission: ?NvdbEmission = null;
+        var local_t: NanoVdbAccessor = undefined;
+        var local_bb = BlackbodyCache{};
+        if (allow_emit and self.is_emissive and self.nvdb_temperature != null and swl != null and io_L != null) {
             const tg = self.nvdb_temperature.?;
-            var local_t = tg.initAccessor();
-            const acc_t: *NanoVdbAccessor = if (acc_t_cache) |c| blk: {
-                if (c.grid != tg) c.* = tg.initAccessor();
-                break :blk c;
-            } else &local_t;
-            var local_bb = BlackbodyCache{};
-            const bb = bb_cache_in orelse &local_bb;
-            status = nvdbDeltaImpl(
-                true,
-                &self.tracking,
-                &seg,
-                u_init,
-                rng,
-                acc_d,
-                &hit,
-                self,
-                acc_t,
-                bb,
-                swl.?,
-                beta,
-                self.le_scale * inv_ru_avg,
-                io_L.?,
-            );
-        } else {
-            status = nvdbDelta(&self.tracking, &seg, u_init, rng, acc_d, &hit);
+            const acc_t = acc_t_cache orelse &local_t;
+            if (acc_t_cache == null or acc_t.grid != tg) acc_t.* = tg.initAccessor();
+            emission = .{ .med = self, .acc = acc_t, .bb = bb_cache_in orelse &local_bb, .swl = swl.?, .io_L = io_L.? };
         }
+        const status = nvdbDeltaImpl(&self.tracking, &seg, u_init, rng, acc_d, &hit, emission, wavefront, beta, r_u, io_r_l);
         return .{
             .status = status,
+            .p = hit.p,
+            .interactions = hit.interactions,
             .t = if (status == .scattered) hit.t else 0.0,
             .rl_scale = if (status != .absorbed) hit.rl_scale else 1.0,
             .g = if (status == .scattered) self.g else 0.0,
@@ -2578,14 +2572,13 @@ fn sampleTMajGeneric(
     comptime cb: fn (@TypeOf(ctx), Vec3, MediumProperties, SampledSpectrum, SampledSpectrum) bool,
 ) SampledSpectrum {
     // SampleT_maj's rounded collision position seeds the direct-light RNG.
-    const d = ray_in.d;
-    const dir_len = d.len();
-    if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
+    const normalized = TrackingRay.init(ray_in, t_max_in);
+    if (!(normalized.t_max > 0))
         return spec.specSplat(1.0);
 
-    var t_max = if (m.cfIsinf(t_max_in)) types.inf else (t_max_in * dir_len);
+    var t_max = normalized.t_max;
     var ray = ray_in;
-    ray.d = d.div(dir_len);
+    ray.d = normalized.d;
 
     // Hoist medium-space ray, base spectra, and NanoVDB ReadAccessors ONCE per ray
     const is_nvdb = (med.* == .nanovdb);
@@ -2654,10 +2647,10 @@ fn sampleTMajGeneric(
                     const nv = &med.nanovdb;
                     mp = .{ .g = nv.g };
                     const pm = nv.render_from_medium.applyInvPoint(p);
-                    const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
+                    const pw = [3]Float{ pm.x, pm.y, pm.z };
                     if (has_acc_d) {
                         const pi = nv.nvdb_density.?.worldToIndex(pw);
-                        const dv: Float = @floatCast(acc_d.sampleIndexFast(pi[0], pi[1], pi[2]));
+                        const dv: Float = acc_d.sampleIndexFast(pi[0], pi[1], pi[2]);
                         if (dv > 0.0) {
                             const vd = spec.specSplat(dv);
                             mp.sigma_a = sa_base * vd;
@@ -2666,7 +2659,7 @@ fn sampleTMajGeneric(
                     }
                     if (has_acc_t) {
                         const ti = nv.nvdb_temperature.?.worldToIndex(pw);
-                        var temp: Float = @floatCast(acc_t.sampleIndexFast(ti[0], ti[1], ti[2]));
+                        var temp: Float = acc_t.sampleIndexFast(ti[0], ti[1], ti[2]);
                         temp = (temp - nv.temperature_offset) * nv.temperature_scale;
                         if (temp > 100.0) {
                             mp.Le = spec.specSplat(nv.le_scale) * spec.blackbodyCached(temp, true, swl, &bb_cache);
@@ -2764,94 +2757,63 @@ pub fn mediumTrRatio(
 // 8. Fused Achromatic NanoVDB Ratio-Tracking & Delta-Tracking Fast Paths
 // ============================================================================
 
-const NvdbDDA = struct {
-    t0: Float = 0.0,
-    t1: Float = 0.0,
-    vox: [3]i32 = @splat(0),
-    step: [3]i32 = @splat(0),
-    lim: [3]i32 = @splat(0),
-    next_t: [3]Float = @splat(0.0),
-    delta_t: [3]Float = @splat(0.0),
-    origin: [3]Float = @splat(0.0),
-    direction: [3]Float = @splat(0.0),
-    stride: [3]isize = @splat(0),
-    index: isize = 0,
+const NvdbEvent = struct {
+    p: Vec3,
+    pm: Vec3,
+    sa: Float,
+    ss: Float,
+    tr: Float,
 };
 
-/// The NanoVDB constructor always builds a 64^3 majorant (also for the
-/// temperature union). Preserve the scalar FMA boundaries and XYZ tie order.
-noinline fn nvdbDdaInit(
-    tr: *const NanoVdbTracking,
-    ray: *const TrackingRay,
-    dda: *NvdbDDA,
-    emit_o: ?*Vec3,
-    emit_d: ?*Vec3,
-) bool {
-    const o = Transform.matApplyPoint(&tr.medium_from_render, ray.o);
-    const d = Transform.matApplyVec(&tr.medium_from_render, ray.d);
-    const hit_t = boundsIntersectT(tr.bounds, o, d, ray.t_max) orelse return false;
-    dda.t0 = hit_t.t0;
-    dda.t1 = hit_t.t1;
-    if (emit_o) |eo| {
-        eo.* = o;
-        emit_d.?.* = d;
+/// Both estimators consume a variate for each positive-majorant segment,
+/// including zero-length segments at coincident grid boundaries.
+const NvdbTrack = struct {
+    iter: DDAMajorantIterator,
+    u: Float,
+    t: Float = 0,
+    exit: Float = 0,
+    maj: Float = 0,
+    tr: Float = 1,
+
+    fn init(data: *const NanoVdbTracking, ray: *const TrackingRay, u: Float) ?NvdbTrack {
+        const sigma_t = data.sigma_a + data.sigma_s;
+        if (!(ray.t_max > 0) or !(sigma_t > 0) or !m.cfIsfinite(sigma_t)) return null;
+        var limit = ray.t_max;
+        const xform = Transform{ .m_inv = data.medium_from_render };
+        const rm = xform.applyInvRayTMax(Ray.init(ray.o, ray.d, 0, -1), &limit);
+        const hit = boundsIntersectT(data.grid.bounds, rm.o, rm.d, limit) orelse return null;
+        return .{ .iter = DDAMajorantIterator.init(rm, hit.t0, hit.t1, &data.grid, spec.specSplat(sigma_t)), .u = u };
     }
 
-    const lo = tr.bounds.pmin;
-    const inv = tr.inv_diag;
-    const inv_diag = Float4{ inv.x, inv.y, inv.z, 0.0 };
-    const go = Float4{ o.x - lo.x, o.y - lo.y, o.z - lo.z, 0.0 } * inv_diag;
-    const gd = Float4{ d.x, d.y, d.z, 0.0 } * inv_diag;
-    const gi = @mulAdd(Float4, @splat(dda.t0), gd, go);
-    const gv = @floor(gi * @as(Float4, @splat(64.0)));
-    const gv_safe = @select(
-        Float,
-        gv == gv,
-        @min(@max(gv, @as(Float4, @splat(0.0))), @as(Float4, @splat(63.0))),
-        @as(Float4, @splat(0.0)),
-    );
-    const vox_v: i32x4 = @intFromFloat(gv_safe);
-    const positive = gd > @as(Float4, @splat(0.0));
-    const zero = gd == @as(Float4, @splat(0.0));
-    const recip_den = @select(Float, zero, @as(Float4, @splat(1.0)), gd);
-    const reciprocal = @as(Float4, @splat(1.0)) / recip_den;
-    const add_one = @select(i32, positive, @as(i32x4, @splat(1)), @as(i32x4, @splat(0)));
-    const edge: Float4 = @as(Float4, @floatFromInt(vox_v + add_one)) * @as(Float4, @splat(1.0 / 64.0));
-    const next_v = @mulAdd(Float4, edge - gi, reciprocal, @splat(dda.t0));
-    const delta_v = @abs(reciprocal) * @as(Float4, @splat(1.0 / 64.0));
-
-    inline for (0..3) |a| {
-        const va = vox_v[a];
-        const za = zero[a];
-        const pa = positive[a];
-        dda.vox[a] = va;
-        dda.step[a] = if (za) 0 else if (pa) 1 else -1;
-        dda.lim[a] = if (pa) 64 else -1;
-        dda.next_t[a] = if (za) types.inf else next_v[a];
-        dda.delta_t[a] = if (za) types.inf else delta_v[a];
-        const shift: u5 = @intCast(6 * a);
-        dda.stride[a] = @as(isize, dda.step[a]) * (@as(isize, 1) << shift);
+    inline fn next(it: *NvdbTrack, data: *const NanoVdbTracking, ray: *const TrackingRay, rng: *PbrtRNG, acc: *NanoVdbAccessor) ?NvdbEvent {
+        while (true) {
+            if (it.maj == 0) {
+                const seg = it.iter.next() orelse return null;
+                if (!(seg.sigma_maj[0] > 0) or !m.cfIsfinite(seg.sigma_maj[0])) continue;
+                it.maj = seg.sigma_maj[0];
+                it.t = seg.t_min;
+                it.exit = seg.t_max;
+            }
+            const t = it.t + sampling.sampleExponential(it.u, it.maj);
+            it.u = rng.nextFloat();
+            if (!(t < it.exit)) {
+                it.tr *= vm.fastExp(-(it.exit - it.t) * it.maj);
+                it.maj = 0;
+                continue;
+            }
+            const transmission = it.tr * vm.fastExp(-(t - it.t) * it.maj);
+            it.tr = 1;
+            it.t = t;
+            // Transform the sampled world point. Interpolating a transformed
+            // ray shifts the stencil as well as the next shadow seed.
+            const p = ray.o.add(ray.d.scale(t));
+            const pm = Transform.matApplyInvPoint(&data.medium_from_render, p);
+            const idx = data.density.?.worldToIndex(.{ pm.x, pm.y, pm.z });
+            const density = acc.sampleIndexFast(idx[0], idx[1], idx[2]);
+            return .{ .tr = transmission, .p = p, .pm = pm, .sa = data.sigma_a * density, .ss = data.sigma_s * density };
+        }
     }
-    dda.index = @as(isize, dda.vox[0]) + 64 * @as(isize, dda.vox[1]) + 4096 * @as(isize, dda.vox[2]);
-
-    const dg = tr.density.?;
-    const orig_f32 = dg.worldToIndex(.{ @floatCast(o.x), @floatCast(o.y), @floatCast(o.z) });
-    const dir_f32 = dg.worldToIndexDir(.{ @floatCast(d.x), @floatCast(d.y), @floatCast(d.z) });
-    dda.origin = .{ @floatCast(orig_f32[0]), @floatCast(orig_f32[1]), @floatCast(orig_f32[2]) };
-    dda.direction = .{ @floatCast(dir_f32[0]), @floatCast(dir_f32[1]), @floatCast(dir_f32[2]) };
-    return true;
-}
-
-inline fn nvdbAdvance(it: *NvdbDDA, exit_out: *Float) bool {
-    const t = &it.next_t;
-    const axis: usize = if (t[0] < t[1]) (if (t[0] < t[2]) 0 else 2) else (if (t[1] < t[2]) 1 else 2);
-    const nt = t[axis];
-    exit_out.* = types.fmin(it.t1, nt);
-    it.vox[axis] += it.step[axis];
-    it.index += it.stride[axis];
-    it.next_t[axis] += it.delta_t[axis];
-    return nt >= it.t1 or it.vox[axis] == it.lim[axis];
-}
+};
 
 pub noinline fn nvdbRatio(
     tr: *const NanoVdbTracking,
@@ -2862,222 +2824,106 @@ pub noinline fn nvdbRatio(
     io_r_l: ?*const SampledSpectrum,
     io_r_u: ?*SampledSpectrum,
 ) void {
-    const st_sc = tr.st_ratio;
-    if (!(st_sc > 0.0) or !m.cfIsfinite(st_sc) or !(ray.t_max > 0.0)) return;
-    const tr0_max = spec.specMaxComp(io_Tr.*);
-    if (!(tr0_max > 0.0) or spec.specHasNan(io_Tr.*)) {
-        io_Tr.* = spec.specZero();
-        return;
-    }
-    const has_mis = (io_r_l != null and io_r_u != null);
-    const rl0_avg: Float = if (has_mis) spec.specAvg(io_r_l.?.*) else 1.0;
-    const ru0_avg: Float = if (has_mis) spec.specAvg(io_r_u.?.*) else 0.0;
-    if (has_mis and (spec.specHasNan(io_r_l.?.*) or spec.specHasNan(io_r_u.?.*))) {
-        io_Tr.* = spec.specZero();
-        return;
-    }
-
-    var dda = NvdbDDA{};
-    if (!nvdbDdaInit(tr, ray, &dda, null, null)) return;
-    var cur_tmin = dda.t0;
-    var tr_scale: Float = 1.0;
-    var ru_scale: Float = 1.0;
-    var rr_safe = (rl0_avg + ru0_avg > 0.0) and (tr0_max >= 0.05 * (rl0_avg + ru0_avg));
-    var u = rng.nextFloat();
-
-    while (cur_tmin < dda.t1) {
-        const maj_d = tr.voxels[@intCast(dda.index)];
-        var t_exit: Float = 0.0;
-        const stop = nvdbAdvance(&dda, &t_exit);
-
-        if (maj_d > 0.0 and cur_tmin < t_exit) {
-            const maj = maj_d * st_sc;
-            if (maj > 0.0 and m.cfIsfinite(maj)) {
-                @branchHint(.likely);
-                const inv_maj_d = 1.0 / maj_d;
-                var t_cur = cur_tmin;
-                while (true) {
-                    const t_next = t_cur + sampling.sampleExponential(u, maj);
-                    u = rng.nextFloat();
-                    if (!(t_next < t_exit)) break;
-
-                    const ix = m.cfFma(t_next, dda.direction[0], dda.origin[0]);
-                    const iy = m.cfFma(t_next, dda.direction[1], dda.origin[1]);
-                    const iz = m.cfFma(t_next, dda.direction[2], dda.origin[2]);
-                    const d_val: Float = @floatCast(acc_d.sampleIndexFast(@floatCast(ix), @floatCast(iy), @floatCast(iz)));
-                    if (d_val <= 0.0 and rr_safe) {
-                        @branchHint(.likely);
-                        t_cur = t_next;
-                        continue;
-                    }
-                    if (d_val > 0.0) {
-                        const sn_d = maj_d - d_val;
-                        if (!(sn_d > 0.0)) {
-                            io_Tr.* = spec.specZero();
-                            if (has_mis) io_r_u.?.* = spec.specZero();
-                            return;
-                        }
-                        const ratio = sn_d * inv_maj_d;
-                        tr_scale *= ratio;
-                        ru_scale *= ratio;
-                    }
-
-                    const avg_w = rl0_avg + ru0_avg * ru_scale;
-                    if (!(avg_w > 0.0) or !(tr_scale > 0.0) or !m.cfIsfinite(tr_scale)) {
-                        @branchHint(.unlikely);
-                        io_Tr.* = spec.specZero();
-                        if (has_mis) io_r_u.?.* = spec.specZero();
-                        return;
-                    }
-                    if (tr0_max * tr_scale < 0.05 * avg_w) {
-                        @branchHint(.unlikely);
-                        if (rng.nextFloat() < 0.75) {
-                            io_Tr.* = spec.specZero();
-                            if (has_mis) io_r_u.?.* = spec.specZero();
-                            return;
-                        }
-                        tr_scale *= 4.0;
-                        rr_safe = (tr0_max * tr_scale >= 0.05 * avg_w);
-                    } else {
-                        rr_safe = true;
-                    }
-                    t_cur = t_next;
-                }
+    var it = NvdbTrack.init(tr, ray, rng.nextFloat()) orelse return;
+    const mis = io_r_l != null and io_r_u != null;
+    while (it.next(tr, ray, rng, acc_d)) |ev| {
+        const pdf = ev.tr * it.maj;
+        if (!(pdf > 0.0) or !m.cfIsfinite(pdf)) {
+            io_Tr.* = spec.specZero();
+            return;
+        }
+        const ratio = spec.specSplat(ev.tr * @max(0, it.maj - ev.sa - ev.ss) / pdf);
+        io_Tr.* *= ratio;
+        if (mis) io_r_u.?.* *= ratio;
+        const avg: Float = if (mis) spec.specAvg(io_r_l.?.* + io_r_u.?.*) else 1;
+        if (!(avg > 0.0) or !m.cfIsfinite(avg) or !specAllFinite(io_Tr.*)) {
+            io_Tr.* = spec.specZero();
+            return;
+        }
+        if (spec.specMaxComp(io_Tr.* / spec.specSplat(avg)) < @as(f32, 0.05)) {
+            if (rng.nextFloat() < 0.75) {
+                io_Tr.* = spec.specZero();
+            } else {
+                io_Tr.* *= spec.specSplat(4);
             }
         }
-
-        if (stop) break;
-        cur_tmin = t_exit;
+        if (spec.specIsZero(io_Tr.*)) return;
     }
-
-    io_Tr.* = io_Tr.* * spec.specSplat(tr_scale);
-    if (has_mis)
-        io_r_u.?.* = io_r_u.?.* * spec.specSplat(ru_scale);
+    if (it.tr == 0) io_Tr.* = spec.specZero();
 }
 
-/// Instantiate the same event loop with no temperature state in the ordinary
-/// kernel (with_emit == false). The next distance variate is consumed even on a cell exit.
-inline fn nvdbDeltaImpl(
-    comptime with_emit: bool,
+const NvdbEmission = struct {
+    med: *const NanoVdbMedium,
+    acc: *NanoVdbAccessor,
+    bb: *BlackbodyCache,
+    swl: *const SampledWavelengths,
+    io_L: *SampledSpectrum,
+};
+
+fn nvdbDeltaImpl(
     tr: *const NanoVdbTracking,
     ray: *const TrackingRay,
-    u_in: Float,
+    u: Float,
     rng: *PbrtRNG,
     acc_d: *NanoVdbAccessor,
     hit: *TrackingHit,
-    emit: if (with_emit) *const NanoVdbMedium else void,
-    acc_t: if (with_emit) *NanoVdbAccessor else void,
-    bb_cache: if (with_emit) *BlackbodyCache else void,
-    swl: if (with_emit) *const SampledWavelengths else void,
-    beta: if (with_emit) SampledSpectrum else void,
-    emit_base: if (with_emit) Float else void,
-    io_L: if (with_emit) *SampledSpectrum else void,
+    emission: ?NvdbEmission,
+    wavefront: bool,
+    beta: SampledSpectrum,
+    r_u: SampledSpectrum,
+    io_r_l: ?*SampledSpectrum,
 ) DeltaTrackStatus {
-    hit.rl_scale = 1.0;
-    const st_sc = tr.st_delta;
-    if (!(st_sc > 0.0) or !m.cfIsfinite(st_sc)) return .unscattered;
-
-    var o = Vec3.zero();
-    var d = Vec3.zero();
-    var dda = NvdbDDA{};
-    if (!nvdbDdaInit(tr, ray, &dda, if (with_emit) &o else null, if (with_emit) &d else null))
-        return .unscattered;
-
-    var o_tidx: [3]Float = @splat(0.0);
-    var d_tidx: [3]Float = @splat(0.0);
-    if (comptime with_emit) {
-        const tg = emit.nvdb_temperature.?;
-        const oi = tg.worldToIndex(.{ @floatCast(o.x), @floatCast(o.y), @floatCast(o.z) });
-        const di = tg.worldToIndexDir(.{ @floatCast(d.x), @floatCast(d.y), @floatCast(d.z) });
-        o_tidx = .{ @floatCast(oi[0]), @floatCast(oi[1]), @floatCast(oi[2]) };
-        d_tidx = .{ @floatCast(di[0]), @floatCast(di[1]), @floatCast(di[2]) };
-    }
-
-    const p_abs_fac = tr.p_abs;
-    const p_sca_fac = tr.p_sca;
-    var cur_tmin = dda.t0;
-    var rl_scale: Float = 1.0;
-    var u = u_in;
-
-    while (cur_tmin < dda.t1) {
-        const maj_d = tr.voxels[@intCast(dda.index)];
-        var t_exit: Float = 0.0;
-        const stop = nvdbAdvance(&dda, &t_exit);
-
-        if (maj_d > 0.0 and cur_tmin < t_exit) {
-            const maj = maj_d * st_sc;
-            if (maj > 0.0 and m.cfIsfinite(maj)) {
-                @branchHint(.likely);
-                const inv_maj_d = 1.0 / maj_d;
-                var t_cur = cur_tmin;
-                while (true) {
-                    const t_next = t_cur + sampling.sampleExponential(u, maj);
-                    u = rng.nextFloat();
-                    if (!(t_next < t_exit)) break;
-
-                    const ix = m.cfFma(t_next, dda.direction[0], dda.origin[0]);
-                    const iy = m.cfFma(t_next, dda.direction[1], dda.origin[1]);
-                    const iz = m.cfFma(t_next, dda.direction[2], dda.origin[2]);
-                    const d_val: Float = @floatCast(acc_d.sampleIndexFast(@floatCast(ix), @floatCast(iy), @floatCast(iz)));
-                    // VolPath draws the mode even when only a null event is possible.
-                    const u_ev = rng.nextFloat();
-                    if (d_val <= 0.0) {
-                        // Pure null-scatter in empty sub-region: sigma_n == sigma_maj -> rl unchanged
-                        t_cur = t_next;
-                        continue;
-                    }
-
-                    const d_norm = d_val * inv_maj_d;
-                    const p_abs = p_abs_fac * d_norm;
-                    const p_sca = p_sca_fac * d_norm;
-
-                    if (comptime with_emit) {
-                        if (p_abs > 0.0) {
-                            const tx = m.cfFma(t_next, d_tidx[0], o_tidx[0]);
-                            const ty = m.cfFma(t_next, d_tidx[1], o_tidx[1]);
-                            const tz = m.cfFma(t_next, d_tidx[2], o_tidx[2]);
-                            var temp: Float = @floatCast(acc_t.sampleIndexFast(@floatCast(tx), @floatCast(ty), @floatCast(tz)));
-                            temp = (temp - emit.temperature_offset) * emit.temperature_scale;
-                            if (temp > 100.0) {
-                                const bb = spec.blackbodyCached(temp, true, swl, bb_cache);
-                                io_L.* = io_L.* + beta * bb * spec.specSplat(p_abs * emit_base);
-                            }
-                        }
-                    }
-
-                    const sn_d = maj_d - d_val;
-                    const p_as = p_abs + p_sca;
-                    if (sn_d > 0.0 and p_as <= 1.0) {
-                        @branchHint(.likely);
-                        if (u_ev < p_abs) return .absorbed;
-                        if (u_ev < p_as) {
-                            if (!(p_sca > 0.0)) return .absorbed;
-                            hit.t = t_next * ray.inv_length;
-                            hit.rl_scale = rl_scale;
-                            return .scattered;
-                        }
-                        // Null scatter (sn_d > 0 guaranteed)
-                        rl_scale *= maj_d / sn_d;
-                        if (!m.cfIsfinite(rl_scale)) return .absorbed;
-                        t_cur = t_next;
-                    } else {
-                        // d >= maj_d (sn_d <= 0) or FP overshoot p_as > 1: p_null == 0, normalize over {abs, sca}
-                        const up = u_ev * p_as;
-                        if (up < p_abs or !(p_sca > 0.0)) return .absorbed;
-                        hit.t = t_next * ray.inv_length;
-                        hit.rl_scale = rl_scale;
-                        return .scattered;
+    hit.* = .{};
+    // Wavefront prefetches the event variate. VolPath draws at the event.
+    var mode_u: Float = if (wavefront) rng.nextFloat() else 0;
+    var it = NvdbTrack.init(tr, ray, u) orelse return .unscattered;
+    while (it.next(tr, ray, rng, acc_d)) |ev| {
+        if (spec.specIsZero(beta)) return .absorbed;
+        hit.interactions += 1;
+        const pdf = it.maj * ev.tr;
+        if (emission) |e| {
+            if (pdf > 0) {
+                const idx = e.med.nvdb_temperature.?.worldToIndex(.{ ev.pm.x, ev.pm.y, ev.pm.z });
+                const raw = e.acc.sampleIndexFast(idx[0], idx[1], idx[2]);
+                const temp = (raw - e.med.temperature_offset) * e.med.temperature_scale;
+                if (temp > 100) {
+                    const le = spec.specSplat(e.med.le_scale) * spec.blackbodyCached(temp, true, e.swl, e.bb);
+                    const avg = spec.specAvg(r_u * spec.specSplat(it.maj) * spec.specSplat(ev.tr) / spec.specSplat(pdf));
+                    if (avg > 0 and m.cfIsfinite(avg)) {
+                        const sa = spec.specSplat(ev.sa);
+                        const transmission = spec.specSplat(ev.tr);
+                        e.io_L.* += if (wavefront)
+                            beta * sa * transmission * le / spec.specSplat(pdf * avg)
+                        else
+                            (beta * transmission / spec.specSplat(pdf)) * sa * le / spec.specSplat(avg);
                     }
                 }
             }
         }
-
-        if (stop) break;
-        cur_tmin = t_exit;
+        const pa = ev.sa / it.maj;
+        const ps = ev.ss / it.maj;
+        const weights = [_]Float{ pa, ps, @max(0, 1 - pa - ps) };
+        if (!wavefront) mode_u = rng.nextFloat();
+        const mode = sampling.sampleDiscrete(&weights, mode_u, null, null) orelse return .absorbed;
+        if (mode == 0) return .absorbed;
+        if (mode == 1) {
+            if (ev.tr * ev.ss == 0 or spec.specIsZero(r_u)) return .absorbed;
+            hit.t = it.t * ray.inv_length;
+            hit.p = ev.p;
+            return .scattered;
+        }
+        const null_pdf = ev.tr * @max(0, it.maj - ev.sa - ev.ss);
+        if (!(null_pdf > 0)) return .absorbed;
+        const ratio = ev.tr * it.maj / null_pdf;
+        if (io_r_l) |rl| {
+            rl.* *= spec.specSplat(ratio);
+        } else {
+            hit.rl_scale *= ratio;
+        }
+        if (wavefront) mode_u = rng.nextFloat();
+        if (spec.specIsZero(r_u)) return .absorbed;
     }
-
-    hit.rl_scale = rl_scale;
-    return .unscattered;
+    return if (it.tr == 0) .absorbed else .unscattered;
 }
 
 pub noinline fn nvdbDelta(
@@ -3088,7 +2934,7 @@ pub noinline fn nvdbDelta(
     acc: *NanoVdbAccessor,
     hit: *TrackingHit,
 ) DeltaTrackStatus {
-    return nvdbDeltaImpl(false, tr, ray, u, rng, acc, hit, {}, {}, {}, {}, {}, {}, {});
+    return nvdbDeltaImpl(tr, ray, u, rng, acc, hit, null, false, spec.specSplat(1), spec.specSplat(1), null);
 }
 
 // ============================================================================
@@ -3162,6 +3008,7 @@ fn buildSyntheticNvdb(
     @memcpy(raw[40 .. 40 + grid_name.len], grid_name);
 
     // Identity world->index transform (world [0,7]^3 == index [0,7]^3)
+    for (0..3) |i| std.mem.writeInt(u64, raw[456 + i * 32 ..][0..8], @bitCast(@as(f64, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 0 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 4 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
     std.mem.writeInt(u32, raw[332 + 8 * 4 ..][0..4], @bitCast(@as(f32, 1.0)), .little);
@@ -3539,10 +3386,10 @@ test "NanoVdbMedium: majorant, generic sampleTMaj, fused achromatic ratio & delt
     // v4 draws the next distance, the event mode and the overshoot's successor.
     {
         var tr = nv.tracking;
-        tr.bounds = Bounds3.init(Vec3.splat(128.0), Vec3.splat(129.0));
-        tr.inv_diag = Vec3.splat(1.0);
-        tr.voxels = &.{1.0}; // the segment stays in cell 0
-        const seg = TrackingRay{ .o = Vec3.splat(128.001), .d = Vec3.init(1, 0, 0), .t_max = 0.00001, .inv_length = 1 };
+        tr.grid.bounds = Bounds3.init(Vec3.splat(128.0), Vec3.splat(129.0));
+        var voxel = [_]Float{1.0};
+        tr.grid.voxels = &voxel; // the segment stays in cell 0
+        const seg = TrackingRay{ .o = Vec3.splat(128.001), .d = Vec3.init(1, 0, 0), .t_max = 0.001, .inv_length = 1 };
         var expected = PbrtRNG.init(101, 202);
         var actual = expected;
         for (0..3) |_| _ = expected.nextFloat();

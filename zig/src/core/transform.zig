@@ -215,6 +215,18 @@ pub const Transform = struct {
         return .{ .x = xp / wp, .y = yp / wp, .z = zp / wp };
     }
 
+    /// ApplyInverse groups z with translation, preserving the rounded
+    /// cell coordinates for translated media and camera-space points.
+    pub inline fn matApplyInvPoint(mat: *const Mat4, p: Vec3) Vec3 {
+        var q: [4]Float = undefined;
+        inline for (0..4) |i| {
+            const r = mat.m[i];
+            q[i] = (r[0] * p.x + r[1] * p.y) + (r[2] * p.z + r[3]);
+        }
+        const result = Vec3.init(q[0], q[1], q[2]);
+        return if (q[3] == 1.0) result else result.div(q[3]);
+    }
+
     pub inline fn matApplyVec(mat: *const Mat4, v: Vec3) Vec3 {
         return .{
             .x = mat.m[0][0] * v.x + mat.m[0][1] * v.y + mat.m[0][2] * v.z,
@@ -241,7 +253,7 @@ pub const Transform = struct {
         return matApplyNormal(&t.m_inv, n);
     }
     pub inline fn applyInvPoint(t: *const Transform, p: Vec3) Vec3 {
-        return matApplyPoint(&t.m_inv, p);
+        return matApplyInvPoint(&t.m_inv, p);
     }
     pub inline fn applyInvVec(t: *const Transform, v: Vec3) Vec3 {
         return matApplyVec(&t.m_inv, v);
@@ -593,15 +605,8 @@ pub const AnimatedTransform = struct {
     }
 
     pub inline fn applyInvPoint(at: *const AnimatedTransform, p: Vec3, time: Float) Vec3 {
-        // v4 groups z with translation for inverse camera-space points.
         const xf = at.interpolate(time);
-        var q: [4]Float = undefined;
-        inline for (0..4) |i| {
-            const r = xf.m_inv.m[i];
-            q[i] = (r[0] * p.x + r[1] * p.y) + (r[2] * p.z + r[3]);
-        }
-        const result = Vec3.init(q[0], q[1], q[2]);
-        return if (q[3] == 1.0) result else result.div(q[3]);
+        return xf.applyInvPoint(p);
     }
 
     pub inline fn applyVec(at: *const AnimatedTransform, v: Vec3, time: Float) Vec3 {

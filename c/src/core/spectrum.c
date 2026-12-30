@@ -10,81 +10,6 @@
  * Wavelength Sampling & CIE XYZ Conversion
  * ============================================================================ */
 
-/* CPU visible sampling only. The FP32 log1p and expm1 reductions follow
- * fdlibm; the expf cubic is from Arm optimized-routines (see LICENSES).
- * The intermediate roundings matter to both the wavelength and its PDF.
- * Do not contract the single-precision polynomial operations. */
-#ifdef PBRT_FLOAT_AS_DOUBLE
-static Float visible_atanh(Float x) { return c_atanh(x); }
-static Float visible_cosh(Float x) { return c_cosh(x); }
-#else
-static f32 visible_atanh(f32 x) {
-#pragma clang fp contract(off)
-    f32 a = c_fabsf(x);
-    if (!(a < 1.0f)) return c_atanhf(x);
-    f32 twice = 2.0f * a;
-    f32 arg = a < 0.5f ? twice + twice * a / (1.0f - a) : twice / (1.0f - a);
-
-    /* Reduce 1 + arg = 2^k (1 + f) around sqrt(2), retaining the lost part. */
-    f32 k = 0.0f, err = 0.0f, f = arg;
-    if (arg >= 0.414213568f) {
-        f32 u = 1.0f + arg;
-        err = (u >= 2.0f ? 1.0f - (u - arg) : arg - (u - 1.0f)) / u;
-        u32 bits = f32_to_u32(u), fraction = bits & 0x7fffffu;
-        i32 exponent = fraction >= 0x3504f7u ? 126 : 127;
-        k = (f32)((i32)(bits >> 23) - exponent);
-        f = u32_to_f32(fraction | ((u32)exponent << 23)) - 1.0f;
-    }
-    f32 s = f / (2.0f + f), q = s * s, h = 0.5f * f * f;
-    f32 p = 0.15313838422f + q * 0.1479819864f;
-    p = 0.1818357259f + q * p;
-    p = 0.22222198546f + q * p;
-    p = 0.2857142985f + q * p;
-    p = 0.400000006f + q * p;
-    p = 0.66666668653f + q * p;
-    f32 tail = s * (h + q * p) + (k * 9.0580006145e-6f + err);
-    f32 l = k * 0.69313812256f - ((h - tail) - f);
-    return c_copysignf(0.5f * l, x);
-}
-
-/* Input is |0.0072 (lambda - 538)| for a wavelength in [360,830] nm.
- * Use expm1 below ln(2)/2, avoiding the cancellation in exp(x)-1. */
-static f32 visible_cosh(f32 x) {
-#pragma clang fp contract(off)
-    x = c_fabsf(x);
-    if (x < 0.3465735903f) {
-        f32 half = 0.5f * x, q = x * half;
-        f32 p = 4.008217729e-6f - q * 2.010992188e-7f;
-        p = -7.936508383e-5f + q * p;
-        p = 0.001587301609f + q * p;
-        p = -0.03333333507f + q * p;
-        f32 r = 1.0f + q * p, t = 3.0f - r * half;
-        f32 e = q * ((r - t) / (6.0f - x * t));
-        f32 m = x - (x * e - q);
-        return 1.0f + m * m / (2.0f * (1.0f + m));
-    }
-    /* expf first rounds to binary32. Its internal range reduction uses
-     * binary64, with scale[j] = 2^(j/32) and 16 <= i <= 97. */
-    static const f64 scale[32] = {
-        0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
-        0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
-        0x1.306fe0a31b715p+0, 0x1.371a7373aa9cbp+0, 0x1.3dea64c123422p+0, 0x1.44e086061892dp+0,
-        0x1.4bfdad5362a27p+0, 0x1.5342b569d4f82p+0, 0x1.5ab07dd485429p+0, 0x1.6247eb03a5585p+0,
-        0x1.6a09e667f3bcdp+0, 0x1.71f75e8ec5f74p+0, 0x1.7a11473eb0187p+0, 0x1.82589994cce13p+0,
-        0x1.8ace5422aa0dbp+0, 0x1.93737b0cdc5e5p+0, 0x1.9c49182a3f090p+0, 0x1.a5503b23e255dp+0,
-        0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
-        0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
-    };
-    f64 z = x * 0x1.71547652b82fep+5;
-    u32 i = (u32)(z + 0.5);
-    f64 r = (z - i) * 0x1p-5;
-    f64 a = c_fma(0x1.c6af84b912394p-5, r, 0x1.ebfce50fac4f3p-3);
-    f64 b = c_fma(0x1.62e42ff0c52d6p-1, r, 1.0);
-    f32 e = (f32)((scale[i & 31] * (1u << (i >> 5))) * c_fma(a, r * r, b));
-    return 0.5f * e + 0.5f / e;
-}
-#endif
-
 SampledWavelengths pbrt_swl_sample_visible(Float u) {
     SampledWavelengths swl;
     swl.secondary_terminated = false;
@@ -94,14 +19,14 @@ SampledWavelengths pbrt_swl_sample_visible(Float u) {
         /* The CPU inverse and PDF use binary32 constants in both modes.
          * Contracting either product can change the rounded wavelength. */
         Float t = 0.85691062f - 1.82750197f * up;
-        Float lambda = 538 - 138.888889f * visible_atanh(t);
+        Float lambda = 538 - 138.888889f * cf_atanh(t);
         swl.lambda[i] = lambda;
         /* The PDF and support test use the rounded wavelength, including
          * the up == 1 lane of PowerLightSampler's fixed packet. */
         if (lambda < PBRT_LAMBDA_MIN || lambda > PBRT_LAMBDA_MAX) {
             swl.pdf[i] = PBRT_F(0.0);
         } else {
-            Float ch = visible_cosh(0.0072f * (lambda - 538));
+            Float ch = cf_cosh(0.0072f * (lambda - 538));
             swl.pdf[i] = 0.0039398042f / (ch * ch);
         }
     }
@@ -166,9 +91,9 @@ Float pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl) {
  * Blackbody, Endpoint-Clamped Piecewise Linear, Named Spectra & CIE D
  * ============================================================================ */
 
-static constexpr Float c_light = PBRT_F(299792458.0);
-static constexpr Float planck_h = PBRT_F(6.62606957e-34);
-static constexpr Float boltzmann_k = PBRT_F(1.3806488e-23);
+static constexpr Float c_light = 299792458.0f;
+static constexpr Float planck_h = 6.62606957e-34f;
+static constexpr Float boltzmann_k = 1.3806488e-23f;
 
 /* Same Pow<5> grouping and rounding for scalar and cached emission. */
 static Float planck_radiance(Float lambda5, Float lambda_k, Float T) {
@@ -179,13 +104,13 @@ static Float planck_radiance(Float lambda5, Float lambda_k, Float T) {
 
 Float pbrt_blackbody(Float lambda_nm, Float T) {
     if (!(T > PBRT_F(0.0) && lambda_nm > PBRT_F(0.0))) return PBRT_F(0.0);
-    Float l = lambda_nm * PBRT_F(1e-9), l2 = l * l;
+    Float l = lambda_nm * 1e-9f, l2 = l * l;
     return planck_radiance(l2 * l2 * l, l * boltzmann_k, T);
 }
 
 Float pbrt_blackbody_norm(Float lambda_nm, Float T) {
     if (!(T > PBRT_F(0.0))) return PBRT_F(0.0);
-    Float lambda_max = PBRT_F(2.8977721e-3) / T;
+    Float lambda_max = 2.8977721e-3f / T;
     Float peak = pbrt_blackbody(lambda_max * PBRT_F(1e9), T);
     return peak > PBRT_F(0.0) ? pbrt_blackbody(lambda_nm, T) * (PBRT_F(1.0) / peak) : PBRT_F(0.0);
 }
@@ -193,35 +118,12 @@ Float pbrt_blackbody_norm(Float lambda_nm, Float T) {
 SampledSpectrum pbrt_blackbody_cached(Float T, bool normalize, const SampledWavelengths *swl,
                                       PbrtBlackbodyCache *cache) {
     if (!(T > PBRT_F(0.0))) return spec_zero();
-#ifndef PBRT_FLOAT_AS_DOUBLE
-    if (normalize) {
-        // Direct normalized Planck formula in nanometers (4-wide SIMD pbrt_fast_exp4, zero peak exp):
-        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (FastExp(4.9651145935f) - 1) / (FastExp(hc/(kb*T*lam*1e-9)) - 1)
-        const f32 lam_max_nm = 2.8977721e6f / T;
-        const f32 hc_over_kb_t_nm = 1.43877695998e7f / T;
-        const f32x4 lv = swl->lambda;
-        const f32x4 vzero = spec_zero();
-        const f32x4 vone = spec_splat(1.0f);
-        const i32x4 valid = (lv > vzero);
-        const f32x4 safe_lv = valid ? lv : vone;
-        const f32x4 ratio = spec_splat(lam_max_nm) / safe_lv;
-        const f32x4 r2 = ratio * ratio;
-        const f32x4 r5 = (r2 * r2) * ratio;
-        const f32x4 exp_arg = spec_splat(hc_over_kb_t_nm) / safe_lv;
-        const f32x4 denom = pbrt_fast_exp4(exp_arg) - vone;
-        const i32x4 good = valid & (denom > vzero) & (denom < spec_splat(__builtin_inff()));
-        const f32x4 safe_denom = good ? denom : vone;
-        // pbrt_fast_exp(1.43877695998e7f / 2.8977721e6f) - 1.0f so peak matches pbrt_blackbody(lamMax, T) == 1.0f
-        const f32x4 le = (r5 * spec_splat(142.33909606933594f)) / safe_denom;
-        return good ? le : vzero;
-    }
-#endif
     if (!cache->ready ||
         cache->cached_lambda[0] != swl->lambda[0] ||
         cache->cached_lambda[1] != swl->lambda[1] ||
         cache->cached_lambda[2] != swl->lambda[2] ||
         cache->cached_lambda[3] != swl->lambda[3]) {
-        Float4 l = swl->lambda * PBRT_F(1e-9), l2 = l * l;
+        Float4 l = swl->lambda * 1e-9f, l2 = l * l;
         cache->cached_lambda = swl->lambda;
         cache->lambda5 = l2 * l2 * l;
         cache->lambda_k = l * boltzmann_k;
@@ -229,7 +131,7 @@ SampledSpectrum pbrt_blackbody_cached(Float T, bool normalize, const SampledWave
     }
     Float scale = PBRT_F(1.0);
     if (normalize) {
-        Float lambda_max = PBRT_F(2.8977721e-3) / T;
+        Float lambda_max = 2.8977721e-3f / T;
         Float peak = pbrt_blackbody(lambda_max * PBRT_F(1e9), T);
         if (!(peak > PBRT_F(0.0))) return spec_zero();
         scale = PBRT_F(1.0) / peak;

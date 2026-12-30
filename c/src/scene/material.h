@@ -200,10 +200,15 @@ PBRT_INLINE SampledSpectrum pbrt_bsdf_rho(const PbrtBSDF *bsdf, Vec3f wo_world,
         BSDFSample bs = pbrt_bxdf_sample_f(&bsdf->bxdf, wo, uc[i], u[i],
                                            PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
         if (bs.valid && bs.pdf > PBRT_F(0.0)) {
-            r = r + bs.f * (pbrt_abs_cos_theta(bs.wi) / bs.pdf);
+            r += bs.f * spec_splat(pbrt_abs_cos_theta(bs.wi)) / spec_splat(bs.pdf);
         }
     }
-    return r * (PBRT_F(1.0) / (Float)n_samples);
+    return r / spec_splat((Float)n_samples);
+}
+
+PBRT_INLINE void pbrt_bsdf_force_diffuse(PbrtBSDF *bsdf, Vec3f wo, Float uc, Vec2f u) {
+    SampledSpectrum r = pbrt_bsdf_rho(bsdf, wo, &uc, &u, 1);
+    bsdf->bxdf = pbrt_bxdf_diffuse(r);
 }
 
 /* ============================================================================

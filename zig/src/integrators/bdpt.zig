@@ -108,11 +108,14 @@ fn bdptSceneRadius(scene: *const sc.Scene) Float {
     return if (r > 0.0 and math.cfIsfinite(r)) r else 1.0;
 }
 
-fn bdptCropSplatScale(film: *const fc.Film) Float {
+fn cameraSplatScale(film: *const fc.Film, sample_area: Float) Float {
     const full_area: Float = @as(Float, @floatFromInt(film.full_resolution.x)) *
         @as(Float, @floatFromInt(film.full_resolution.y));
-    const crop_area: Float = @floatFromInt(film.pixel_bounds.area());
-    return if (crop_area > 0.0 and full_area > 0.0) (full_area / crop_area) else 1.0;
+    return full_area / sample_area;
+}
+
+fn bdptCropSplatScale(film: *const fc.Film) Float {
+    return cameraSplatScale(film, @floatFromInt(film.pixel_bounds.area()));
 }
 
 inline fn siGetMedium(si: *const SurfaceInteraction, ray_med: i32, w: Vec3) i32 {
@@ -240,6 +243,7 @@ pub const BdptVertex = struct {
     kind: BdptVertexKind = .camera,
     delta: bool = false,
     is_infinite_light: bool = false,
+    ortho_area: Float = 0, // Nonzero for a parallel camera endpoint.
     beta: SampledSpectrum = spec.specZero(),
     pdf_fwd: Float = 0.0,
     pdf_rev: Float = 0.0,
@@ -301,13 +305,15 @@ fn vertexConvertDensity(v: *const BdptVertex, pdf_in: Float, next: *const BdptVe
     if (vertexIsOnSurface(next)) {
         pdf *= Vec3.absDotNormal(next.ng, w.scale(math.cfSqrt(inv_dist2)));
     }
-    return pdf * inv_dist2;
+    // Parallel projection has no inverse-square falloff.
+    return if (v.ortho_area > 0) pdf / v.ortho_area else pdf * inv_dist2;
 }
 
-fn vertexCreateCameraRay(ray: Ray, beta: SampledSpectrum) BdptVertex {
+fn vertexCreateCameraRay(cam: *const fc.Camera, ray: Ray) BdptVertex {
     return .{
         .kind = .camera,
-        .beta = beta,
+        .beta = spec.specSplat(1),
+        .ortho_area = if (cam.kind == .orthographic and cam.lens_radius <= 0) cam.image_area else 0,
         .p = ray.o,
         .time = ray.time,
         .medium_id = ray.medium_id,
@@ -316,18 +322,16 @@ fn vertexCreateCameraRay(ray: Ray, beta: SampledSpectrum) BdptVertex {
     };
 }
 
-fn vertexCreateCameraLens(p_lens: Vec3, n_lens: Vec3, time: Float, medium_id: i32, beta: SampledSpectrum) BdptVertex {
-    return .{
-        .kind = .camera,
-        .beta = beta,
-        .p = p_lens,
-        .ng = n_lens,
-        .ns = n_lens,
-        .time = time,
-        .medium_id = medium_id,
-        .medium_inside = medium_id,
-        .medium_outside = medium_id,
-    };
+fn vertexCreateCameraLens(cam: *const fc.Camera, cs: fc.CameraWiSample) BdptVertex {
+    var v = vertexCreateCameraRay(cam, Ray.init(cs.p_lens, cs.wi.neg(), cs.time, cs.medium_id));
+    v.beta = cs.Wi / spec.specSplat(cs.pdf);
+    v.ng = cs.n_lens;
+    v.ns = cs.n_lens;
+    return v;
+}
+
+fn cameraEndpoint(cam: *const fc.Camera, u_time: Float) BdptVertex {
+    return vertexCreateCameraRay(cam, .{ .time = cam.sampleTime(u_time), .medium_id = -1 });
 }
 
 fn vertexCreateLightLe(
@@ -786,6 +790,10 @@ fn bdptRandomWalk(
         };
 
         var si = hit.si;
+        if (scene.materials.isInterface(si.material_id)) {
+            siSkipIntersection(&si, &rd, hit.t_hit);
+            continue;
+        }
         fc.computeDifferentials(&si, &rd, &scene.camera, samp.spp);
 
         var bsdf = scene.evalBsdf(&si, swl, -1.0, true, mode, null) orelse {
@@ -793,6 +801,11 @@ fn bdptRandomWalk(
             continue;
         };
 
+        if (scene.force_diffuse) {
+            const component = samp.get1D();
+            const direction = samp.get2D();
+            bsdf.forceDiffuse(si.wo, component, direction);
+        }
         if (regularize and any_non_specular) {
             bsdf.regularize();
         }
@@ -836,21 +849,20 @@ fn generateCameraSubpath(
     swl: *SampledWavelengths,
     samp: *const BdptGenericSampler,
     max_depth: i32,
-    cam_weight: SampledSpectrum,
+    pdf_dir: Float,
     path: []BdptVertex,
     regularize: bool,
     ray_count: ?*i64,
 ) i32 {
     if (max_depth <= 0) return 0;
-    path[0] = vertexCreateCameraRay(rd.ray, cam_weight);
-    const pw = scene.camera.pdfWe(rd.ray);
+    path[0] = vertexCreateCameraRay(&scene.camera, rd.ray);
     return bdptRandomWalk(
         scene,
         swl,
         rd,
         samp,
-        cam_weight,
-        pw.pdf_dir,
+        spec.specSplat(1),
+        if (pdf_dir != 0) pdf_dir else scene.camera.pdfWe(rd.ray).pdf_dir,
         max_depth - 1,
         .radiance,
         path,
@@ -896,7 +908,7 @@ fn generateLightSubpath(
     path[0] = vertexCreateLightLe(light, sl.light_idx, &les, p_l);
 
     const abs_cos: Float = if (les.has_surface_normal) Vec3.absDotNormal(les.ray.d, les.n_light) else 1.0;
-    const beta = les.L * spec.specSplat(abs_cos / (p_l * les.pdf_dir));
+    const beta = les.L * spec.specSplat(abs_cos) / spec.specSplat(p_l * les.pdf_dir);
 
     const rd = RayDiff{ .ray = les.ray, .has_diffs = false };
     const n_verts = bdptRandomWalk(
@@ -971,6 +983,7 @@ fn misWeight(
     light_verts: []BdptVertex,
     cam_verts: []BdptVertex,
     sampled: *BdptVertex,
+    camera_pdf_dir: Float,
     s: i32,
     t: i32,
     crop_splat_scale: Float,
@@ -1025,7 +1038,7 @@ fn misWeight(
     }
     if (qs) |q| {
         saved_qs_rev = q.pdf_rev;
-        q.pdf_rev = vertexPdf(scene, pt.?, pt_minus, q);
+        q.pdf_rev = if (t == 1) vertexConvertDensity(pt.?, camera_pdf_dir, q) else vertexPdf(scene, pt.?, pt_minus, q);
     }
     if (qs_minus) |qm| {
         saved_qsm_rev = qm.pdf_rev;
@@ -1108,6 +1121,7 @@ fn connectBdpt(
 
     var L = spec.specZero();
     var sampled = BdptVertex{};
+    var camera_pdf_dir: Float = 0;
 
     if (s == 0) {
         // Interpret camera subpath directly as complete path hitting light
@@ -1125,13 +1139,8 @@ fn connectBdpt(
                     if (out_p_raster) |pr| pr.* = cs.p_raster;
                     if (out_has_p_raster) |hp| hp.* = true;
 
-                    sampled = vertexCreateCameraLens(
-                        cs.p_lens,
-                        cs.n_lens,
-                        cs.time,
-                        cs.medium_id,
-                        cs.Wi / spec.specSplat(cs.pdf),
-                    );
+                    sampled = vertexCreateCameraLens(&scene.camera, cs);
+                    camera_pdf_dir = cs.pdf_dir;
                     L = qs.beta * vertexF(qs, &sampled, .importance) * sampled.beta;
                     if (vertexIsOnSurface(qs)) {
                         L *= spec.specSplat(Vec3.absDotNormal(cs.wi, qs.ns));
@@ -1157,7 +1166,8 @@ fn connectBdpt(
                             ray_count,
                         );
                         // mmp/pbrt-v4#347: crop-window splat scaling
-                        L *= tr * spec.specSplat(crop_splat_scale);
+                        L *= tr;
+                        L *= spec.specSplat(crop_splat_scale);
                     }
                 }
             }
@@ -1249,7 +1259,7 @@ fn connectBdpt(
 
     if (!specValidNonzero(L)) return spec.specZero();
 
-    const mis_w = misWeight(scene, power_ls, light_verts, cam_verts, &sampled, s, t, crop_splat_scale);
+    const mis_w = misWeight(scene, power_ls, light_verts, cam_verts, &sampled, camera_pdf_dir, s, t, crop_splat_scale);
     if (out_mis_weight) |mw| mw.* = mis_w;
     L *= spec.specSplat(mis_w);
     return if (specValidNonzero(L)) L else spec.specZero();
@@ -1275,11 +1285,30 @@ const BdptTileCtx = struct {
     regularize: bool,
     disable_pixel_jitter: bool,
     disable_wavelength_jitter: bool,
-    visualize_strategies: bool,
     visualize_weights: bool,
     total_rays: std.atomic.Value(i64) = .init(0),
     samples_completed: std.atomic.Value(i64) = .init(0),
 };
+
+fn bdptCameraSample(film: *const fc.Film, samp: *sampling.Sampler, pixel: Point2i, disable_pixel_jitter: bool) fc.CameraSample {
+    // Preserve sampler dimensions even when sampled values are overridden.
+    const filt = film.filter.sample(samp.getPixel2D());
+    const time = samp.get1D();
+    const lens = samp.get2D();
+    const x: Float = @floatFromInt(pixel.x);
+    const y: Float = @floatFromInt(pixel.y);
+    return if (disable_pixel_jitter) .{
+        .p_film = Vec2.init(x + 0.5, y + 0.5),
+        .time = 0.5,
+        .p_lens = Vec2.init(0.5, 0.5),
+        .filter_weight = 1,
+    } else .{
+        .p_film = Vec2.init(x + filt.p.x + 0.5, y + filt.p.y + 0.5),
+        .time = time,
+        .p_lens = lens,
+        .filter_weight = filt.weight,
+    };
+}
 
 fn bdptTileWorker(ctx: *BdptTileCtx, x0: i32, y0: i32, x1: i32, y1: i32) void {
     const scene = ctx.scene;
@@ -1323,118 +1352,59 @@ fn bdptTileWorker(ctx: *BdptTileCtx, x0: i32, y0: i32, x1: i32, y1: i32) void {
                 if (ctx.disable_wavelength_jitter) lu = 0.5;
                 var swl = scene.film.sampleWavelengths(lu);
 
-                // GetCameraSample consumes pixel, time, then lens. Disabling jitter
-                // only replaces values after consuming these dimensions.
-                const u_pix = samp.getPixel2D();
-                const filt = scene.film.filter.sample(u_pix);
-                const t_samp = samp.get1D();
-                const lens_samp = samp.get2D();
-                var cs = fc.CameraSample{
-                    .p_film = Vec2.init(
-                        @as(Float, @floatFromInt(px)) + filt.p.x + 0.5,
-                        @as(Float, @floatFromInt(py)) + filt.p.y + 0.5,
-                    ),
-                    .time = t_samp,
-                    .p_lens = lens_samp,
-                    .filter_weight = filt.weight,
-                };
-                if (ctx.disable_pixel_jitter) {
-                    cs.p_film = Vec2.init(
-                        @as(Float, @floatFromInt(px)) + 0.5,
-                        @as(Float, @floatFromInt(py)) + 0.5,
-                    );
-                    cs.time = 0.5;
-                    cs.p_lens = Vec2.init(0.5, 0.5);
-                    cs.filter_weight = 1.0;
-                }
-
+                const cs = bdptCameraSample(scene.film, &samp, p_pixel, ctx.disable_pixel_jitter);
                 var rd = RayDiff{};
-                const cam_w = scene.camera.generateRayDifferential(cs, &swl, &rd);
+                var pdf_dir: Float = 0;
+                const cam_w = scene.camera.generateRayDifferentialPdf(cs, &swl, &rd, &pdf_dir);
+                var n_cam: i32 = 1;
+                if (cam_w > 0) {
+                    if (!ctx.disable_pixel_jitter and rd.has_diffs) rd.scaleDifferentials(rd_scale);
+                    n_cam = generateCameraSubpath(scene, rd, &swl, &gsamp, @intCast(max_cam), pdf_dir, cam_verts, ctx.regularize, &local_rays);
+                } else {
+                    // A rejected camera ray still allows an independent t=1 connection.
+                    cam_verts[0] = cameraEndpoint(&scene.camera, cs.time);
+                }
+                const n_light = generateLightSubpath(scene, ctx.power_ls, &swl, &gsamp, @intCast(max_light), cam_verts[0].time, light_verts, ctx.regularize, &local_rays);
+                // Direct lighting (s=1) is independent of the emitted light path.
+                const light_limit = @max(n_light, 1);
+                const visualize = ctx.weight_films.len != 0;
+                const last_camera = if (visualize) max_depth + 2 else n_cam;
                 var L = spec.specZero();
-
-                if (cam_w > 0.0) {
-                    if (!ctx.disable_pixel_jitter and rd.has_diffs) {
-                        rd.scaleDifferentials(rd_scale);
-                    }
-
-                    const n_cam = generateCameraSubpath(
-                        scene,
-                        rd,
-                        &swl,
-                        &gsamp,
-                        @intCast(max_cam),
-                        spec.specSplat(cam_w),
-                        cam_verts,
-                        ctx.regularize,
-                        &local_rays,
-                    );
-                    const n_light = generateLightSubpath(
-                        scene,
-                        ctx.power_ls,
-                        &swl,
-                        &gsamp,
-                        @intCast(max_light),
-                        cam_verts[0].time,
-                        light_verts,
-                        ctx.regularize,
-                        &local_rays,
-                    );
-
-                    var t: i32 = 1;
-                    while (t <= n_cam) : (t += 1) {
-                        var s: i32 = 0;
-                        while (s <= n_light) : (s += 1) {
-                            const depth = t + s - 2;
-                            if ((s == 1 and t == 1) or depth < 0 or depth > max_depth) continue;
-
-                            var p_film_new = Vec2.init(0.0, 0.0);
-                            var has_p_new = false;
-                            var mis_w: Float = 0.0;
-                            const Lpath = connectBdpt(
-                                scene,
-                                ctx.power_ls,
-                                &swl,
-                                light_verts,
-                                cam_verts,
-                                s,
-                                t,
-                                &gsamp,
-                                ctx.crop_splat_scale,
-                                &p_film_new,
-                                &has_p_new,
-                                &mis_w,
-                                &local_rays,
-                            );
-
-                            if (specValidNonzero(Lpath) and ctx.weight_films.len > 0) {
-                                const val = if (ctx.visualize_weights)
-                                    Lpath
-                                else if (mis_w > 0.0)
-                                    Lpath / spec.specSplat(mis_w)
-                                else
-                                    spec.specZero();
-                                const bidx = bdptBufferIndex(s, t);
-                                if (bidx >= 0 and @as(usize, @intCast(bidx)) < ctx.weight_films.len) {
-                                    if (ctx.weight_films[@intCast(bidx)]) |*wf| {
-                                        const p_vis = if (has_p_new) p_film_new else cs.p_film;
-                                        wf.addSplat(p_vis, val, &swl);
-                                    }
+                var t: i32 = 1;
+                while (t <= last_camera) : (t += 1) {
+                    const last_light = if (visualize and t > 1) max_depth + 2 - t else light_limit;
+                    var s: i32 = 0;
+                    while (s <= last_light) : (s += 1) {
+                        const depth = s + t - 2;
+                        if ((s == 1 and t == 1) or depth < 0 or depth > max_depth) continue;
+                        var p_new = Vec2.init(0, 0);
+                        var has_p_new = false;
+                        var mis_w: Float = 0;
+                        const path = if (t <= n_cam and s <= light_limit)
+                            connectBdpt(scene, ctx.power_ls, &swl, light_verts, cam_verts, s, t, &gsamp, ctx.crop_splat_scale, &p_new, &has_p_new, &mis_w, &local_rays)
+                        else
+                            spec.specZero();
+                        if (visualize) {
+                            if (ctx.weight_films[@intCast(bdptBufferIndex(s, t))]) |*wf| {
+                                var value = path;
+                                if (!ctx.visualize_weights and mis_w != 0) value /= spec.specSplat(mis_w);
+                                if (t == 1) {
+                                    if (has_p_new and specValidNonzero(value)) wf.addSplat(p_new, value, &swl);
+                                } else {
+                                    // Include zero samples in every strategy's filter denominator.
+                                    wf.addSample(p_pixel, value * spec.specSplat(cam_w), &swl, null, cs.filter_weight);
                                 }
                             }
-
-                            if (t != 1) {
-                                L += Lpath;
-                            } else if (specValidNonzero(Lpath) and has_p_new) {
-                                scene.film.addSplat(p_film_new, Lpath, &swl);
-                            }
+                        }
+                        if (t != 1) {
+                            L += path;
+                        } else if (has_p_new and specValidNonzero(path)) {
+                            scene.film.addSplat(p_new, path, &swl);
                         }
                     }
-
-                    if (spec.specHasNan(L) or !math.cfIsfinite(spec.swlToY(L, &swl))) {
-                        L = spec.specZero();
-                    }
                 }
-
+                L *= spec.specSplat(cam_w);
+                if (spec.specHasNan(L) or !math.cfIsfinite(spec.swlToY(L, &swl))) L = spec.specZero();
                 scene.film.addSample(p_pixel, L, &swl, null, cs.filter_weight);
                 local_samples += 1;
             }
@@ -1485,11 +1455,6 @@ pub fn integrateBdpt(
         const n_wf: usize = @intCast(@divTrunc((1 + max_depth) * (6 + max_depth), 2));
         if (alloc.alloc(?fc.Film, n_wf)) |wfs| {
             @memset(wfs, null);
-            var box = fc.Filter.initBox(Vec2.init(0.5, 0.5));
-            defer box.deinit(alloc);
-            var fcfg = fc.FilmConfig.default(scene.film.full_resolution.x, scene.film.full_resolution.y);
-            fcfg.diagonal_mm = scene.film.diagonal_m * 1000.0;
-
             var depth: i32 = 0;
             while (depth <= max_depth) : (depth += 1) {
                 var s: i32 = 0;
@@ -1498,7 +1463,7 @@ pub fn integrateBdpt(
                     if (t == 0 or (s == 1 and t == 1)) continue;
                     const bi = bdptBufferIndex(s, t);
                     if (bi >= 0 and @as(usize, @intCast(bi)) < n_wf) {
-                        wfs[@intCast(bi)] = fc.Film.init(alloc, &fcfg, &box) catch null;
+                        wfs[@intCast(bi)] = fc.Film.initMatchingRgb(alloc, scene.film) catch null;
                     }
                 }
             }
@@ -1525,7 +1490,6 @@ pub fn integrateBdpt(
         .regularize = scene.integrator.regularize or scene.integrator.bdpt_regularize,
         .disable_pixel_jitter = opts.disable_pixel_jitter or scene.disable_pixel_jitter,
         .disable_wavelength_jitter = opts.disable_wavelength_jitter or scene.disable_wavelength_jitter,
-        .visualize_strategies = vis_strat,
         .visualize_weights = vis_wt,
     };
 
@@ -1575,6 +1539,7 @@ const LightPathTileCtx = struct {
     spp: i32,
     max_depth: i32,
     crop_splat_scale: Float,
+    disable_pixel_jitter: bool,
     disable_wavelength_jitter: bool,
     total_rays: std.atomic.Value(i64) = .init(0),
     samples_completed: std.atomic.Value(i64) = .init(0),
@@ -1597,7 +1562,31 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                 samp.startPixel(p_pixel, s_idx, 0);
                 local_samples += 1;
 
-                const lu: Float = if (ctx.disable_wavelength_jitter) 0.5 else samp.get1D();
+                // Sample a directly visible environment with a camera ray, then
+                // restore the original dimensions of the emitted light path.
+                if (scene.infinite_lights.len != 0) {
+                    const u = samp.get1D();
+                    var lambda = scene.film.sampleWavelengths(if (ctx.disable_wavelength_jitter) 0.5 else u);
+                    const cs = bdptCameraSample(scene.film, &samp, p_pixel, ctx.disable_pixel_jitter);
+                    var sky = spec.specZero();
+                    var ray = RayDiff{};
+                    const weight = scene.camera.generateRay(cs, &lambda, &ray.ray);
+                    while (weight > 0) {
+                        local_rays += 1;
+                        const hit = scene.intersectAlpha(ray.ray, types.inf, shapes.alpha_u_hash) orelse {
+                            for (scene.infinite_lights) |lid| {
+                                sky += spec.specSplat(weight) * scene.lights[@intCast(lid)].le(ray.ray, &lambda);
+                            }
+                            break;
+                        };
+                        if (!scene.materials.isInterface(hit.si.material_id)) break;
+                        siSkipIntersection(&hit.si, &ray, hit.t_hit);
+                    }
+                    scene.film.addSample(p_pixel, sky, &lambda, null, cs.filter_weight);
+                    samp.startPixel(p_pixel, s_idx, 0);
+                }
+                var lu = samp.get1D();
+                if (ctx.disable_wavelength_jitter) lu = 0.5;
                 var swl = scene.film.sampleWavelengths(lu);
 
                 const sl = ctx.power_ls.sampleNoCtx(samp.get1D()) orelse continue;
@@ -1622,7 +1611,7 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                 }
 
                 // Directly visible emissive light source (t == 1, s == 1)
-                if (les.has_surface_normal) {
+                if (les.has_surface_normal and light.lightType() == .area) {
                     const u_cam = samp.get2D();
                     if (scene.camera.sampleWi(les.p_light, les.n_light, time, u_cam)) |cs| {
                         if (cs.pdf > 0.0) {
@@ -1641,8 +1630,8 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                                     &local_rays,
                                 )) {
                                     // Unbiased area-density estimator matching les.pdf_pos
-                                    const L = Le * cs.Wi *
-                                        spec.specSplat(abs_cos_l * ctx.crop_splat_scale / (sl.pmf * les.pdf_pos * cs.pdf));
+                                    const L = Le * spec.specSplat(abs_cos_l) * cs.Wi /
+                                        spec.specSplat(sl.pmf * les.pdf_pos * cs.pdf) * spec.specSplat(ctx.crop_splat_scale);
                                     if (specValidNonzero(L)) {
                                         scene.film.addSplat(cs.p_raster, L, &swl);
                                     }
@@ -1657,16 +1646,19 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                 var rd = RayDiff{ .ray = les.ray, .has_diffs = false };
 
                 const abs_cos: Float = if (les.has_surface_normal) Vec3.absDotNormal(les.ray.d, les.n_light) else 1.0;
-                var beta = les.L * spec.specSplat(abs_cos / (sl.pmf * les.pdf_pos * les.pdf_dir));
+                var beta = les.L * spec.specSplat(abs_cos) / spec.specSplat(sl.pmf * les.pdf_pos * les.pdf_dir);
 
                 while (specValidNonzero(beta)) {
                     local_rays += 1;
                     const hit = scene.intersectAlpha(rd.ray, types.inf, shapes.alpha_u_hash) orelse break;
                     var si = hit.si;
 
+                    if (scene.materials.isInterface(si.material_id)) {
+                        siSkipIntersection(&si, &rd, hit.t_hit);
+                        continue;
+                    }
                     fc.computeDifferentials(&si, &rd, &scene.camera, ctx.spp);
-
-                    const bsdf = scene.evalBsdf(&si, &swl, -1.0, true, .importance, null) orelse {
+                    const bsdf = scene.sampledBsdf(&si, &swl, &samp, .importance) orelse {
                         siSkipIntersection(&si, &rd, hit.t_hit);
                         continue;
                     };
@@ -1682,8 +1674,8 @@ fn lightPathTileWorker(ctx: *LightPathTileCtx, x0: i32, y0: i32, x1: i32, y1: i3
                             // #385 Site 4: Veach CorrectShadingNormal on LightPath camera connection
                             const csn = correctShadingNormal(si.n, si.shading.n, si.wo, cs.wi, .importance);
                             const f_val = bsdf.f(si.wo, cs.wi, .importance);
-                            const L = beta * f_val * cs.Wi *
-                                spec.specSplat(Vec3.absDotNormal(cs.wi, si.shading.n) * csn * ctx.crop_splat_scale / cs.pdf);
+                            const L = beta * f_val * spec.specSplat(Vec3.absDotNormal(cs.wi, si.shading.n)) *
+                                spec.specSplat(csn) * cs.Wi / spec.specSplat(cs.pdf) * spec.specSplat(ctx.crop_splat_scale);
                             if (specValidNonzero(L) and common.surfaceUnoccluded(
                                 scene,
                                 si.p,
@@ -1763,6 +1755,7 @@ pub fn integrateLightPath(
         .spp = spp,
         .max_depth = max_depth,
         .crop_splat_scale = bdptCropSplatScale(scene.film),
+        .disable_pixel_jitter = opts.disable_pixel_jitter or scene.disable_pixel_jitter,
         .disable_wavelength_jitter = opts.disable_wavelength_jitter or scene.disable_wavelength_jitter,
     };
 
@@ -2033,14 +2026,6 @@ fn mltEvalL(
         .filter_weight = 1.0,
     };
 
-    var rd = RayDiff{};
-    const cam_w = scene.camera.generateRayDifferential(cs, out_swl, &rd);
-    if (!(cam_w > 0.0)) return spec.specZero();
-    if (rd.has_diffs) {
-        const diff_scale = types.fmax(0.125, 1.0 / math.cfSqrt(@as(Float, @floatFromInt(ms.mutations_per_pixel))));
-        rd.scaleDifferentials(diff_scale);
-    }
-
     const gsamp = BdptGenericSampler{
         .ctx = @ptrCast(ms),
         .get_1d_fn = mltSampGet1DCb,
@@ -2048,34 +2033,25 @@ fn mltEvalL(
         .spp = ms.mutations_per_pixel,
     };
 
-    if (generateCameraSubpath(
-        scene,
-        rd,
-        out_swl,
-        &gsamp,
-        t,
-        spec.specSplat(cam_w),
-        cam_verts,
-        regularize,
-        ray_count,
-    ) != t) {
-        return spec.specZero();
+    var cam_w: Float = 1;
+    if (t == 1) {
+        cam_verts[0] = cameraEndpoint(&scene.camera, cs.time);
+    } else {
+        var rd = RayDiff{};
+        var pdf_dir: Float = 0;
+        cam_w = scene.camera.generateRayDifferentialPdf(cs, out_swl, &rd, &pdf_dir);
+        if (!(cam_w > 0)) return spec.specZero();
+        if (rd.has_diffs) {
+            const scale = types.fmax(0.125, 1.0 / math.cfSqrt(@as(Float, @floatFromInt(ms.mutations_per_pixel))));
+            rd.scaleDifferentials(scale);
+        }
+        if (generateCameraSubpath(scene, rd, out_swl, &gsamp, t, pdf_dir, cam_verts, regularize, ray_count) != t)
+            return spec.specZero();
     }
 
     ms.startStream(mlt_stream_light);
-    if (generateLightSubpath(
-        scene,
-        power_ls,
-        out_swl,
-        &gsamp,
-        s,
-        cam_verts[0].time,
-        light_verts,
-        regularize,
-        ray_count,
-    ) != s) {
-        return spec.specZero();
-    }
+    const n_light = generateLightSubpath(scene, power_ls, out_swl, &gsamp, s, cam_verts[0].time, light_verts, regularize, ray_count);
+    if (s > 1 and n_light != s) return spec.specZero();
 
     ms.startStream(mlt_stream_connection);
     var p_raster_new = Vec2.init(0.0, 0.0);
@@ -2094,7 +2070,7 @@ fn mltEvalL(
         &has_p_new,
         null,
         ray_count,
-    ) * spec.specSplat(@floatFromInt(n_strategies));
+    ) * spec.specSplat(@floatFromInt(n_strategies)) * spec.specSplat(cam_w);
     if (has_p_new) {
         out_p_raster.* = p_raster_new;
     }
@@ -2206,6 +2182,21 @@ const MltChainCtx = struct {
     samples_completed: std.atomic.Value(i64) = .init(0),
 };
 
+const MutationBudget = struct { total: i64, density: Float };
+
+fn mutationBudget(area: Float, mutations_per_pixel: i32) ?MutationBudget {
+    // Round once, then normalize by the number of mutations actually performed.
+    const budget = @ceil(@as(f64, area) * @as(f64, @floatFromInt(mutations_per_pixel)));
+    if (!(budget > 0 and budget < 0x1p63)) return null;
+    return .{ .total = @intFromFloat(budget), .density = @floatCast(budget / area) };
+}
+
+fn chainMutations(total: i64, chains: i64, i: i64) i64 {
+    // chains fits in i32, but multiplying the chain index by total may overflow.
+    const remainder = @rem(total, chains);
+    return @divTrunc(total, chains) + @divTrunc((i + 1) * remainder, chains) - @divTrunc(i * remainder, chains);
+}
+
 fn mltChainWorker(ctx: *MltChainCtx, start: usize, end: usize) void {
     const alloc = ctx.scene.allocator;
     const max_depth = ctx.max_depth;
@@ -2228,10 +2219,7 @@ fn mltChainWorker(ctx: *MltChainCtx, start: usize, end: usize) void {
     var ci_u = start;
     while (ci_u < end) : (ci_u += 1) {
         const ci: i64 = @intCast(ci_u);
-        var m_end = @divTrunc((ci + 1) * ctx.n_total_mutations, ctx.n_chains);
-        if (m_end > ctx.n_total_mutations) m_end = ctx.n_total_mutations;
-        const m_start = @divTrunc(ci * ctx.n_total_mutations, ctx.n_chains);
-        const n_chain_mut = m_end - m_start;
+        const n_chain_mut = chainMutations(ctx.n_total_mutations, ctx.n_chains, ci);
         if (n_chain_mut <= 0) continue;
 
         // Only the primary sampler depends on the scene seed.
@@ -2372,7 +2360,12 @@ pub fn integrateMlt(
     const regularize = scene.integrator.regularize or scene.integrator.bdpt_regularize;
     const disable_wl = opts.disable_wavelength_jitter or scene.disable_wavelength_jitter;
 
-    const crop_splat_scale = bdptCropSplatScale(scene.film);
+    const sample_area = scene.film.sampleBounds().area();
+    const budget = mutationBudget(sample_area, mut_pp) orelse {
+        fs.writeStderr("MLT mutation count is outside the supported range.\n");
+        std.process.exit(1);
+    };
+    const crop_splat_scale = cameraSplatScale(scene.film, sample_area);
 
     var power_ls = lights.LightSampler.init(alloc, .power, scene.lights) catch mltSizeError();
     defer power_ls.deinit(alloc);
@@ -2412,14 +2405,6 @@ pub fn integrateMlt(
         var boot_table = sampling.AliasTable.init(alloc, boot_weights) catch mltSizeError();
         defer boot_table.deinit(alloc);
 
-        const sample_bounds = scene.film.sampleBounds();
-        const sb_area = sample_bounds.area();
-        var n_total_mutations: i64 = if (sb_area > 0.0 and math.cfIsfinite(sb_area))
-            @as(i64, @intFromFloat(sb_area)) * @as(i64, mut_pp)
-        else
-            1;
-        if (n_total_mutations < 1) n_total_mutations = 1;
-
         var cctx = MltChainCtx{
             .scene = scene,
             .power_ls = &power_ls,
@@ -2428,7 +2413,7 @@ pub fn integrateMlt(
             .mutations_per_pixel = mut_pp,
             .seed = seed,
             .n_chains = @intCast(n_chains),
-            .n_total_mutations = n_total_mutations,
+            .n_total_mutations = budget.total,
             .sigma = sigma,
             .large_step_prob = large_p,
             .crop_splat_scale = crop_splat_scale,
@@ -2446,7 +2431,7 @@ pub fn integrateMlt(
         st.render_time_sec = thread.monotonicSeconds() - t0;
         st.total_rays = total_rays;
         st.samples_completed = total_muts;
-        st.splat_scale = if (w_sum > 0.0) (b / @as(Float, @floatFromInt(mut_pp))) else 0.0;
+        st.splat_scale = if (w_sum > 0.0) (b / budget.density) else 0.0;
     }
 }
 
@@ -2635,6 +2620,27 @@ test "MLT raster uses separately rounded Lerp products" {
     const bounds = Bounds2{ .pmin = Vec2.init(-u, -u), .pmax = Vec2.init(1 - u, 1 - u) };
     const raster = mltRaster(bounds, Vec2.init(u, u));
     try std.testing.expect(raster.x == 0 and raster.y == 0);
+}
+
+test "MLT budget rounds continuous filter bounds once and splits across chains without overflow" {
+    const t = std.testing;
+    for ([_]Float{ 0.375, 1.875, 1.875 }, [_]i32{ 1, 1, 8 }, [_]i64{ 1, 2, 15 }) |area, mpp, total| {
+        const budget = mutationBudget(area, mpp).?;
+        try t.expectEqual(total, budget.total);
+        try t.expectEqual(@as(Float, @floatFromInt(total)) / area, budget.density);
+    }
+    for ([_]Float{ 0, -1, std.math.inf(Float), std.math.nan(Float), 0x1p63 }) |area|
+        try t.expect(mutationBudget(area, 1) == null);
+    try t.expect(mutationBudget(1, 0) == null);
+    for ([_]i64{ 2, 15, std.math.maxInt(i64) - 4095 }) |total| {
+        for ([_]i64{ 1, 7, std.math.maxInt(i32) }) |chains| {
+            for ([_]i64{ 0, @divTrunc(chains, 2), chains - 1 }) |i| {
+                const expected = @divTrunc(@as(i128, i + 1) * total, chains) -
+                    @divTrunc(@as(i128, i) * total, chains);
+                try t.expectEqual(expected, chainMutations(total, chains, i));
+            }
+        }
+    }
 }
 
 test "mlt sampler accept/reject restoration and cornell box render" {

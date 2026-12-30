@@ -207,13 +207,28 @@ SampledSpectrum pbrt_scene_tr_visibility_sampled(const PbrtScene *s,
 
 /*
  * Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
- * resolving MixMaterial, applying NormalMap/BumpMap/Displacement, and respecting
- * scene->force_diffuse.
+ * resolving MixMaterial and applying NormalMap/BumpMap/Displacement. The
+ * integrator applies --force-diffuse with its own sampler after evaluation.
  */
 bool pbrt_scene_eval_bsdf(const PbrtScene *s, SurfaceInteraction *si,
                           SampledWavelengths *swl, bool allow_multi, Float u_mix,
                           PbrtBSDF *out_bsdf, TabulatedBSSRDF *out_bssrdf,
                           bool *out_has_bssrdf);
+
+/* Skip null interfaces without advancing the sampler. */
+PBRT_INLINE bool pbrt_scene_sampled_bsdf(const PbrtScene *scene, SurfaceInteraction *si,
+                                        SampledWavelengths *swl, PbrtSampler *sampler,
+                                        PbrtBSDF *bsdf, bool *has_bssrdf) {
+    if (!pbrt_scene_eval_bsdf(scene, si, swl, true, -PBRT_F(1.0), bsdf, nullptr, has_bssrdf))
+        return false;
+    if (scene->force_diffuse) {
+        Float uc = pbrt_sampler_get_1d(sampler);
+        Vec2f u = pbrt_sampler_get_2d(sampler);
+        pbrt_bsdf_force_diffuse(bsdf, si->wo, uc, u);
+        if (has_bssrdf) *has_bssrdf = false;
+    }
+    return true;
+}
 
 /* Subsurface BSSRDF probe-ray sampling via scene BVH. */
 bool pbrt_scene_sample_bssrdf_sp(const PbrtScene *s, i32 material_id,

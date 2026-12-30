@@ -1206,16 +1206,12 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
 
             bool handled_achrom = false;
             if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
-                Float ru_avg = spec_avg(r_u);
-                Float inv_ru_avg = (ru_avg > PBRT_F(0.0) && cf_isfinite(ru_avg))
-                                   ? (PBRT_F(1.0) / ru_avg) : PBRT_F(0.0);
+                PbrtTrackingHit track;
                 SampledSpectrum L_em = spec_zero();
-                Float dt_t = PBRT_F(0.0), dt_rl_scale = PBRT_F(1.0), dt_g = PBRT_F(0.0);
                 i32 rc = pbrt_medium_nvdb_delta_track_achrom_acc(
                     med, ray, t_hit, u_dist, &rng,
                     &st->nvdb_acc_d, &st->nvdb_acc_t, &st->bb_cache,
-                    &swl, depth < ctx->max_depth, beta, inv_ru_avg, &L_em,
-                    &dt_t, &dt_rl_scale, &dt_g);
+                    &swl, depth < ctx->max_depth, true, beta, r_u, &r_l, &L_em, &track);
                 if (rc >= 0) {
                     handled_achrom = true;
                     if (spec_is_finite_and_nonzero(L_em))
@@ -1228,10 +1224,10 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                             spec_is_finite_and_nonzero(r_u) &&
                             PBRT_LIKELY(scq->count < st->cap)) {
                             i32 si_idx = scq->count++;
-                            scq->p[si_idx]         = ray_at(ray, dt_t);
+                            scq->p[si_idx]         = track.p;
                             scq->wo[si_idx]        = v3_neg(ray.d);
                             scq->time[si_idx]      = ray.time;
-                            scq->g[si_idx]         = dt_g;
+                            scq->g[si_idx]         = med->g;
                             scq->eta_scale[si_idx] = eta_scale;
                             scq->depth[si_idx]     = depth;
                             scq->medium_id[si_idx] = ray.medium_id;
@@ -1242,7 +1238,6 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                         }
                         continue;
                     }
-                    r_l = r_l * spec_splat(dt_rl_scale);
                     if (!spec_is_finite_and_nonzero(beta) || !spec_is_finite_and_nonzero(r_u) ||
                         !cf_isfinite(r_l[0]) || !cf_isfinite(r_l[1]) ||
                         !cf_isfinite(r_l[2]) || !cf_isfinite(r_l[3]))

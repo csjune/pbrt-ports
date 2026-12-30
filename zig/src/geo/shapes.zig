@@ -672,7 +672,7 @@ pub fn siInitGeom(
     si.p = p;
     si.p_err = p_err;
     si.uv = uv;
-    si.wo = if (wo.lenSq() > 0.0) wo.norm() else wo;
+    si.wo = wo.interactionNorm();
     si.dpdu = dpdu;
     si.dpdv = dpdv;
     si.dndu = dndu;
@@ -684,7 +684,7 @@ pub fn siInitGeom(
     si.medium_inside = -1;
     si.medium_outside = -1;
 
-    var n = Vec3.cross(dpdu, dpdv).norm();
+    var n = Vec3.directionCross(dpdu, dpdv).interactionNorm();
     if (flip_normal) n = n.neg();
     si.n = n;
     si.shading.n = n;
@@ -1674,7 +1674,7 @@ pub fn blpNormalBounds(mesh: *const BilinearPatchMesh, patch_idx: i32) Direction
     if (vec3Eq(p00, p10) or vec3Eq(p10, p11) or vec3Eq(p11, p01) or vec3Eq(p01, p00)) {
         const dpdu = Vec3.lerp(0.5, p10, p11).sub(Vec3.lerp(0.5, p00, p01));
         const dpdv = Vec3.lerp(0.5, p01, p11).sub(Vec3.lerp(0.5, p00, p10));
-        var n = Vec3.cross(dpdu, dpdv).norm();
+        var n = Vec3.directionCross(dpdu, dpdv).interactionNorm();
         if (mesh.n) |normals| {
             const ns = normals[v0].add(normals[v1]).add(normals[v2]).add(normals[v3]).scale(0.25);
             if (ns.lenSq() > 0.0) n = n.faceForward(ns);
@@ -1771,7 +1771,7 @@ inline fn blpDiffOfProducts(a: Float4, b: Float4, c: Float4, d: Float4) Float4 {
     return v4Fma(a, b, -cd) + v4Fma(-c, d, cd);
 }
 
-inline fn blpSolve(
+inline fn blpSolveScaled(
     ray: Ray,
     t_max_in: Float,
     p00: Vec3,
@@ -1840,13 +1840,21 @@ inline fn blpSolve(
         const vr = mv.det();
         if (!(vr >= 0.0 and vr <= p2)) continue;
         const tr = mt.det();
-        // Only surviving roots need the ray/patch error bound.
-        const eps = vm.gamma(30) * (ray.o.abs().maxComp() + ray.d.abs().maxComp() +
-            p00.abs().maxComp() + p10.abs().maxComp() +
-            p01.abs().maxComp() + p11.abs().maxComp());
-        if (!(tr > p2 * eps)) continue;
         const t = tr / p2;
-        if (!(t < t_max)) continue;
+        if (!(t > 0 and t < t_max)) continue;
+        const extent = ray.o.abs().maxComp() + p00.abs().maxComp() + p10.abs().maxComp() +
+            p01.abs().maxComp() + p11.abs().maxComp();
+        const err = vm.gamma(30) * extent;
+        const distance = t * ray.d.abs().maxComp();
+        if (!(distance > err)) continue;
+        if (distance * distance <= err * extent) {
+            const v = vr / p2;
+            const du = Vec3.lerp(v, p10.sub(p00), p11.sub(p01));
+            const n = Vec3.cross(du, ud);
+            const nd = Vec3.dot(n, ray.d);
+            if (nd * Vec3.dot(n, delta_o.add(ud.scale(v))) < 0 and
+                nd * nd > vm.gamma(30) * n.lenSq() * ray.d.lenSq()) continue;
+        }
         if (query == .any) return 1;
         if (query == .closest) {
             t_max = t;
@@ -1864,6 +1872,45 @@ inline fn blpSolve(
 }
 
 /// Returns 0, 1, or 2 hits sorted by ascending t (supports alpha pass-through on twisted quads).
+fn blpSolve(
+    ray: Ray,
+    t_max: Float,
+    p00: Vec3,
+    p10: Vec3,
+    p01: Vec3,
+    p11: Vec3,
+    comptime query: BlpQuery,
+    out_hits: ?[*]BlpHit,
+) i32 {
+    // Scale the triple products before squaring. Restore t before testing
+    // the open endpoint and preserve the two ordered roots for alpha tests.
+    const limit: Float = if (types.float_as_double) 0x1p150 else 0x1p18;
+    const dir = ray.d.abs().maxComp();
+    const pos = ray.o.abs().max(p00.abs().max(p10.abs()).max(p01.abs().max(p11.abs()))).maxComp();
+    if (@max(dir, pos) <= limit and @min(dir, pos) >= 1 / limit)
+        return blpSolveScaled(ray, t_max, p00, p10, p01, p11, query, out_hits);
+    if (!(dir > 0 and pos > 0 and m.cfIsfinite(dir) and m.cfIsfinite(pos))) return 0;
+    const pe = std.math.frexp(pos).exponent;
+    const de = std.math.frexp(dir).exponent;
+    const ps = m.cfLdexp(0.5, pe);
+    const ds = m.cfLdexp(0.5, de);
+    var r = ray;
+    r.o = ray.o.div(ps);
+    r.d = ray.d.div(ds);
+    var hits: [2]BlpHit = undefined;
+    const count = blpSolveScaled(r, std.math.inf(Float), p00.div(ps), p10.div(ps), p01.div(ps), p11.div(ps), .all, &hits);
+    var n: usize = 0;
+    for (hits[0..@intCast(count)]) |hit| {
+        const t = m.cfLdexp(hit.t, pe - de);
+        if (!(t > 0 and t < t_max)) continue;
+        if (query == .any) return 1;
+        out_hits.?[n] = .{ .uv = hit.uv, .t = t };
+        n += 1;
+        if (query == .closest) break;
+    }
+    return @intCast(n);
+}
+
 pub fn intersectBlpRawAll(
     ray: Ray,
     t_max: Float,
@@ -2481,28 +2528,37 @@ pub const Sphere = struct {
         const dtheta = self.theta_z_max - self.theta_z_min;
         const v: Float = if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0;
 
-        const z_rad = m.cfSqrt(p_hit.x * p_hit.x + p_hit.y * p_hit.y);
-        const cos_phi: Float = if (z_rad > 0.0) (p_hit.x / z_rad) else 1.0;
-        const sin_phi: Float = if (z_rad > 0.0) (p_hit.y / z_rad) else 0.0;
+        const radial = Vec3.init(p_hit.x, p_hit.y, 0).interactionNorm();
+        const cos_phi = radial.x;
+        const sin_phi = radial.y;
         const dpdu = Vec3.init(-self.phi_max * p_hit.y, self.phi_max * p_hit.x, 0.0);
         const sin_theta = m.cfSafeSqrt(1.0 - cos_theta * cos_theta);
         const dpdv = Vec3.init(p_hit.z * cos_phi, p_hit.z * sin_phi, -self.radius * sin_theta).scale(dtheta);
 
-        const d2pduu = Vec3.init(p_hit.x, p_hit.y, 0.0).scale(-self.phi_max * self.phi_max);
-        const d2pduv = Vec3.init(-sin_phi, cos_phi, 0.0).scale(dtheta * p_hit.z * self.phi_max);
-        const d2pdvv = p_hit.scale(-dtheta * dtheta);
-
         const E = Vec3.dot(dpdu, dpdu);
         const F = Vec3.dot(dpdu, dpdv);
         const G = Vec3.dot(dpdv, dpdv);
-        const n = Vec3.cross(dpdu, dpdv).norm();
-        const e = Vec3.dot(n, d2pduu);
-        const f_ff = Vec3.dot(n, d2pduv);
-        const g = Vec3.dot(n, d2pdvv);
         const egf2 = vm.diffOfProducts(E, G, F, F);
-        const inv_egf2: Float = if (egf2 == 0.0) 0.0 else (1.0 / egf2);
-        const dndu = dpdu.scale((f_ff * F - e * G) * inv_egf2).add(dpdv.scale((e * F - f_ff * E) * inv_egf2));
-        const dndv = dpdu.scale((g * F - f_ff * G) * inv_egf2).add(dpdv.scale((f_ff * F - g * E) * inv_egf2));
+        var dndu: Vec3 = undefined;
+        var dndv: Vec3 = undefined;
+        // The determinant scales as radius^4. Differentiate p / radius
+        // directly when the determinant or its reciprocal loses range.
+        const min_normal = std.math.floatMin(Float);
+        if (egf2 >= min_normal and egf2 <= 1 / min_normal) {
+            const d2pduu = Vec3.init(p_hit.x, p_hit.y, 0.0).scale(-self.phi_max * self.phi_max);
+            const d2pduv = Vec3.init(-sin_phi, cos_phi, 0.0).scale(dtheta * p_hit.z * self.phi_max);
+            const d2pdvv = p_hit.scale(-dtheta * dtheta);
+            const n = Vec3.cross(dpdu, dpdv).interactionNorm();
+            const e = Vec3.dot(n, d2pduu);
+            const f_ff = Vec3.dot(n, d2pduv);
+            const g = Vec3.dot(n, d2pdvv);
+            const inv_egf2 = 1 / egf2;
+            dndu = dpdu.scale((f_ff * F - e * G) * inv_egf2).add(dpdv.scale((e * F - f_ff * E) * inv_egf2));
+            dndv = dpdu.scale((g * F - f_ff * G) * inv_egf2).add(dpdv.scale((f_ff * F - g * E) * inv_egf2));
+        } else {
+            dndu = dpdu.div(self.radius);
+            dndv = dpdv.div(self.radius);
+        }
 
         var p_err = p_hit.abs().scale(vm.gamma(5));
         const flip_normal = self.reverse_orientation != self.render_from_obj.swaps_handedness;
@@ -2563,28 +2619,12 @@ pub const Sphere = struct {
     pub fn intersectInterface(self: *const Sphere, ray: Ray, t_max: Float) ?ShapeIntersection {
         var hits: [2]QuadricHit = undefined;
         if (self.basicIntersect(ray, t_max, false, &hits) == 0) return null;
-        var p_hit = hits[0].p_obj;
-        if (self.is_full_sphere and p_hit.x == 0.0 and p_hit.y == 0.0) {
-            p_hit.x = 1e-5 * self.radius;
-        }
-        var p_err = p_hit.abs().scale(vm.gamma(5));
-        const n_obj = p_hit;
-        const flip_normal = self.reverse_orientation != self.render_from_obj.swaps_handedness;
-        roundHitBounds(&p_hit, &p_err);
-        const pe = self.render_from_obj.applyPointErr(p_hit, p_err);
-        var p_w = pe.p;
-        var pe_w = pe.err;
-        roundHitBounds(&p_w, &pe_w);
-        var n_w = self.render_from_obj.applyNormal(n_obj).norm();
-        if (flip_normal) n_w = n_w.neg();
-        var si = SurfaceInteraction{};
-        si.p = p_w;
-        si.p_err = pe_w;
-        si.n = n_w;
-        si.shading.n = n_w;
-        si.wo = ray.d.neg();
-        si.time = ray.time;
-        return .{ .intr = si, .t_hit = hits[0].t_hit };
+        // Keep the tangent-derived normal and position error identical to a
+        // shaded hit so the two paths spawn the same continuation ray.
+        return .{
+            .intr = self.siFromHit(hits[0], ray.d.neg(), ray.time),
+            .t_hit = hits[0].t_hit,
+        };
     }
 
     pub fn intersectP(
@@ -4553,6 +4593,49 @@ test "BilinearPatch dual-root twisted saddle intersection & spherical rectangle 
     // Closest hit returns the nearer root
     const closest = intersectBlpRaw(dual_ray, 10.0, p00, p10, p01, p11).?;
     try t.expectApproxEqAbs(hits[0].t, closest.t, tol);
+}
+
+test "extreme sphere frames agree with boundary hits including the pole" {
+    const limit: i32 = if (types.float_as_double) 510 else 62;
+    for ([_]i32{ -limit, limit }) |e| {
+        const r = m.cfLdexp(1, e);
+        const sphere = Sphere.init(Transform.identity(), false, r, -r, r, 360);
+        for ([_]Vec3{ Vec3.init(1, 0, 0), Vec3.init(0.6, 0.8, 0), Vec3.init(0, 0, 1) }) |d| {
+            const ray = Ray.init(Vec3.zero(), d, 0, -1);
+            const hit = sphere.intersect(ray, std.math.inf(Float), null, null, -1, 0) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(hit.intr.n.sub(d).len() < vm.gamma(32));
+            try std.testing.expectApproxEqAbs(types.pi, hit.intr.dndv.len(), 4 * vm.gamma(32));
+            const boundary = sphere.intersectInterface(ray, std.math.inf(Float)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(hit.t_hit, boundary.t_hit);
+            try std.testing.expectEqual(hit.intr.n, boundary.intr.n);
+        }
+    }
+}
+
+test "bilinear shadow rays preserve a strict endpoint and the second root at all scales" {
+    const limit: i32 = if (types.float_as_double) 560 else 80;
+    for ([_]Float{ m.cfLdexp(1, -limit), 1, 512, 1024, m.cfLdexp(1, limit) }) |scale| {
+        for (0..3) |mode| {
+            const size: Float = if (mode == 0) 1 else scale;
+            const speed: Float = if (mode == 1) 1 else scale;
+            const a = Vec3.init(0.5, -0.5, 3).scale(size);
+            const b = Vec3.init(1.5, -0.5, 3).scale(size);
+            const c = Vec3.init(0.5, 0.5, 3).scale(size);
+            const d = Vec3.init(1.5, 0.5, 3).scale(size);
+            const ray = Ray.init(Vec3.init(0, 0, 4 * size), Vec3.init(speed, 0, -speed), 0, -1);
+            const t = size / speed;
+            try std.testing.expect(!intersectBlpRawP(ray, t, a, b, c, d));
+            const hit = intersectBlpRaw(ray, vm.nextFloatUp(t), a, b, c, d) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(t, hit.t);
+            try std.testing.expectEqual(Vec2.init(0.5, 0.5), hit.uv);
+        }
+        const ray = Ray.init(Vec3.init(0.25, 0.25, 0.0625), Vec3.splat(scale), 0, -1);
+        var hits: [2]BlpHit = undefined;
+        const count = intersectBlpRawAll(ray, 1 / scale, Vec3.zero(), Vec3.init(1, 0, 0), Vec3.init(0, 1, 0), Vec3.splat(1), &hits);
+        try std.testing.expectEqual(1, count);
+        try std.testing.expectEqual(@as(Float, 0.5), hits[0].t * scale);
+        try std.testing.expectEqual(@as(Float, 0.75), hits[0].uv.x);
+    }
 }
 
 test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampling" {

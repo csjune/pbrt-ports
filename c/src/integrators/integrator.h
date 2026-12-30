@@ -106,6 +106,22 @@ void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts, Pb
 PBRT_INLINE Vec2f pbrt_mlt_raster(Bounds2f sample_bounds, Vec2f u) {
     return bounds2f_lerp(sample_bounds, u);
 }
+
+/* MLT draws over continuous filter bounds. Round the entire budget once,
+ * then normalize using the number of mutations actually performed. */
+PBRT_INLINE i64 pbrt_mlt_mutation_budget(Float area, i32 mutations_per_pixel, Float *density) {
+    f64 budget = c_ceil((f64)area * mutations_per_pixel);
+    if (!(budget > 0 && budget < 0x1p63)) return 0;
+    *density = (Float)(budget / area);
+    return (i64)budget;
+}
+
+PBRT_INLINE i64 pbrt_mlt_chain_mutations(i64 total, i64 chains, i64 i) {
+    /* chains fits in i32, but the product of the chain index and total may overflow. */
+    i64 remainder = total % chains;
+    return total / chains + (i + 1) * remainder / chains - i * remainder / chains;
+}
+
 void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 
 /* P5-C: SPPM (src/integrators/sppm.c) */

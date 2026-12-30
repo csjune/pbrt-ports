@@ -22,7 +22,7 @@ pub const n_rho_samples: usize = 100;
 pub const n_radius_samples: usize = 64;
 
 inline fn fastExpFloat(x: Float) Float {
-    return @floatCast(vm.fastExp(@floatCast(x)));
+    return vm.fastExp(x);
 }
 
 // ============================================================================
@@ -51,8 +51,8 @@ pub fn beamDiffusionMs(sigma_s: Float, sigma_a: Float, g: Float, eta: Float, r: 
 
     var idx: i32 = 0;
     while (idx < n_samples) : (idx += 1) {
-        const u = (@as(Float, @floatFromInt(idx)) + 0.5) / @as(Float, @floatFromInt(n_samples));
-        const zr = -m.cfLog(1.0 - u) / sigmap_t;
+        const u: Float = (@as(f32, @floatFromInt(idx)) + 0.5) / @as(f32, @floatFromInt(n_samples));
+        const zr = -m.cfLog1p(-u) / sigmap_t;
         const zv = -zr + 2.0 * ze;
         const dr = m.cfSqrt(r2 + zr * zr);
         const dv = m.cfSqrt(r2 + zv * zv);
@@ -79,8 +79,8 @@ pub fn beamDiffusionSs(sigma_s: Float, sigma_a: Float, g: Float, eta: Float, r: 
     var ess: Float = 0.0;
     var idx: i32 = 0;
     while (idx < n_samples) : (idx += 1) {
-        const u = (@as(Float, @floatFromInt(idx)) + 0.5) / @as(Float, @floatFromInt(n_samples));
-        const ti = t_crit - m.cfLog(1.0 - u) / sigma_t;
+        const u: Float = (@as(f32, @floatFromInt(idx)) + 0.5) / @as(f32, @floatFromInt(n_samples));
+        const ti = t_crit - m.cfLog1p(-u) / sigma_t;
         const d = m.cfSqrt(r * r + ti * ti);
         const cos_to = ti / d;
         const hg = sampling.hgP(cos_to, g);
@@ -739,7 +739,7 @@ test "ISS-79 FP64 Sobol, FresnelMoment and BSSRDFTable precision" {
         try t.expect(hi < 1.0);
         try t.expectApproxEqAbs(@as(f64, 0.026454483200000045), bxdf.fresnelMoment1(0.8), 1e-12);
         try t.expectApproxEqAbs(@as(f64, 0.15420347222221498), bxdf.fresnelMoment2(1.5), 1e-11);
-        try t.expectApproxEqAbs(@as(f64, 0.013263005404461084), beamDiffusionMs(0.75, 0.25, 0.0, 1.5, 0.5), 1e-11);
+        try t.expectApproxEqAbs(@as(f64, 0x1.b29ae0766c4afp-7), beamDiffusionMs(0.75, 0.25, 0.0, 1.5, 0.5), 1e-11);
         const bt = BSSRDFTable.get(0.0, 1.5);
         try t.expectEqual(@as(f64, 2.5e-3), bt.radius_samples[1]);
         try t.expectEqual(@as(f64, 2.5e-3 * 1.2), bt.radius_samples[2]);

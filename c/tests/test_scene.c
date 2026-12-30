@@ -504,8 +504,11 @@ static void test_synthetic_cornell_and_queries(void) {
     scene.force_diffuse = true;
     EXPECT_TRUE(pbrt_scene_intersect(&scene, glass_ray, PBRT_INF, PBRT_F(0.5), &si, &t_hit));
     SampledWavelengths swl_fd = pbrt_swl_sample_visible(PBRT_F(0.5));
-    EXPECT_TRUE(pbrt_scene_eval_bsdf(&scene, &si, &swl_fd, true, PBRT_F(0.5), &bsdf, nullptr, &has_bssrdf));
-    EXPECT_TRUE(!swl_fd.secondary_terminated);
+    PbrtSampler sampled;
+    pbrt_sampler_clone(&sampled, &scene.sampler);
+    pbrt_sampler_start_pixel(&sampled, pt2i(0, 0), 0, 0);
+    EXPECT_TRUE(pbrt_scene_sampled_bsdf(&scene, &si, &swl_fd, &sampled, &bsdf, &has_bssrdf));
+    EXPECT_TRUE(!has_bssrdf);
     EXPECT_TRUE(bsdf.bxdf.kind == PBRT_BXDF_KIND_DIFFUSE);
 
     pbrt_scene_destroy(&scene);
@@ -745,6 +748,34 @@ static void test_realistic_camera_file_loc_lifetime(void) {
     (void)sys_unlink(lpath);
     (void)sys_rmdir(ldir);
     (void)sys_rmdir(dir);
+}
+
+static void test_integrator_error_locations(void) {
+    static const struct { const char *params, *msg; } cases[] = {
+        {"\"sppm\" \"float radius\" -0.0", "SPPM radius must be finite and positive"},
+        {"\"sppm\" \"float radius\" -1", "SPPM radius must be finite and positive"},
+        {"\"mlt\" \"integer chains\" 0", "MLT chains must be positive"},
+        {"\"mlt\" \"integer mutationsperpixel\" -1", "MLT mutationsperpixel must be positive"},
+        {"\"mlt\" \"integer bootstrapsamples\" 0", "MLT bootstrapsamples must be positive"},
+        {"\"mlt\" \"integer maxdepth\" -1", "MLT maxdepth must be nonnegative"},
+    };
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.quick_render = true;
+    opts.spp_override = 4;
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        char src[256];
+        c_snprintf(src, sizeof(src), "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+                   "  Integrator %s\nWorldBegin\n", cases[i].params);
+        PbrtScene scene = {};
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "budget.pbrt", &opts, &scene, &err);
+        EXPECT_TRUE(!ok && err.has_error);
+        EXPECT_TRUE(err.loc.filename && c_streq(err.loc.filename, "budget.pbrt"));
+        EXPECT_EQ_I64(err.loc.line, 2);
+        EXPECT_EQ_I64(err.loc.column, 3);
+        EXPECT_TRUE(c_strstr(err.message, cases[i].msg) != nullptr);
+        pbrt_scene_destroy(&scene);
+    }
 }
 
 static void test_reject_nested_object_instance(void) {
@@ -1012,6 +1043,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(ptex_texture_scene);
         TEST_RUN(realistic_camera_file_loc_lifetime);
         TEST_RUN(reject_nested_object_instance);
+        TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(iss51_anim_curves_and_point_filter);
         TEST_RUN(iss37_illuminance_and_area_illuminant);

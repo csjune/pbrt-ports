@@ -207,6 +207,7 @@ typedef struct PbrtFilm {
     PixelSensor           sensor;
     const RGBColorSpace  *colorspace;
     Mat3                  output_rgb_from_sensor_rgb;
+    bool                  pixels_in_output_space; /* Reconstructed SPPM pixels already use output RGB. */
     Float                   max_component_value;
     bool                  write_fp16;
     Float                   render_time_sec;
@@ -232,6 +233,7 @@ typedef struct PbrtFilm {
 PbrtFilmConfig     pbrt_film_config_default(i32 width, i32 height);
 bool               pbrt_film_init(PbrtFilm *film, const PbrtFilmConfig *cfg,
                                   const PbrtFilter *filter);
+bool               pbrt_film_init_matching_rgb(PbrtFilm *film, const PbrtFilm *source);
 void               pbrt_film_destroy(PbrtFilm *film);
 void               pbrt_film_reset(PbrtFilm *film);
 
@@ -278,7 +280,8 @@ typedef struct PbrtCameraSample {
 typedef struct PbrtCameraWiSample {
     SampledSpectrum Wi;
     Vec3f           wi;
-    Float             pdf;
+    Float           pdf;
+    Float           pdf_dir; /* Camera directional density at the sampled endpoint. */
     Vec2f           p_raster;
     Vec3f           p_lens;
     Vec3f           n_lens;
@@ -292,6 +295,10 @@ typedef struct PbrtLensElement {
     Float eta;              /* IOR on film-side of element (0 or 1 = air) */
     Float aperture_radius;  /* meters */
 } PbrtLensElement;
+
+typedef struct PbrtFrontElement {
+    Float z, radius, aperture, height, area;
+} PbrtFrontElement;
 
 typedef struct PbrtCamera {
     PbrtCameraKind        kind;
@@ -312,13 +319,16 @@ typedef struct PbrtCamera {
     Float                   focal_distance;
     Vec3f                 dx_camera;
     Vec3f                 dy_camera;
-    Float                   cos_total_width;
-    Float                   area_z1;
+    Float                 image_area;
 
     /* Spherical */
     PbrtSphericalMapping  spherical_mapping;
 
     /* Realistic */
+    PbrtFrontElement      front;
+    f32                  *aperture_mask;
+    i32                   mask_width, mask_height;
+    Float                 mask_radius;
     Bounds2f              physical_extent;
     PbrtLensElement      *elements;
     i32                   n_elements;
@@ -360,6 +370,15 @@ bool pbrt_camera_init_realistic_from_file(PbrtCamera *cam,
                                           i32 medium_id, const char *lens_dat_path,
                                           Float focus_distance, Float aperture_diameter_mm);
 
+bool pbrt_realistic_builtin_aperture(const char *name);
+bool pbrt_camera_init_realistic_with_aperture(PbrtCamera *cam,
+                                              const PbrtAnimatedTransform *render_from_camera,
+                                              const PbrtFilm *film,
+                                              Float shutter_open, Float shutter_close,
+                                              i32 medium_id, const char *lens_dat_path,
+                                              Float focus_distance, Float aperture_diameter_mm,
+                                              const char *aperture);
+
 void pbrt_camera_destroy(PbrtCamera *cam);
 
 PBRT_INLINE Float pbrt_camera_sample_time(const PbrtCamera *cam, Float u) {
@@ -371,6 +390,9 @@ Float             pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSamp
                                          SampledWavelengths *swl, Ray *out_ray);
 Float             pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample sample,
                                               SampledWavelengths *swl, RayDiff *out_rd);
+Float             pbrt_camera_generate_ray_diff_pdf(const PbrtCamera *cam, PbrtCameraSample sample,
+                                                  SampledWavelengths *swl, RayDiff *out_rd,
+                                                  Float *pdf_dir);
 
 /* Camera importance & sampling for BDPT / LightPath / MLT */
 SampledSpectrum pbrt_camera_we(const PbrtCamera *cam, Ray ray, Vec2f *out_p_raster);

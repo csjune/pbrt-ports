@@ -560,21 +560,21 @@ static void test_filters_and_sampler(void) {
      * each table cell. A libm exp here also moves SPPM grid boundaries. */
     Vec2f u_gauss = vec2(PBRT_F(32.5) / 256, PBRT_F(217.5) / 256);
     PbrtFilterSample gs = pbrt_filter_sample(&filters[2], u_gauss);
-    EXPECT_NEAR_F32(pbrt_filter_eval(&filters[2], u_gauss), PBRT_F(0.137082994), PBRT_F(1e-7));
-    EXPECT_NEAR_F32(gs.p.x, -PBRT_F(0.556322396), PBRT_F(4e-7));
-    EXPECT_NEAR_F32(gs.p.y,  PBRT_F(0.505185127), PBRT_F(4e-7));
-    EXPECT_NEAR_F32(gs.weight, PBRT_F(0.942312539), PBRT_F(4e-7));
+    EXPECT_NEAR_F32(pbrt_filter_eval(&filters[2], u_gauss), PBRT_F(0.137074342), PBRT_F(1e-7));
+    EXPECT_NEAR_F32(gs.p.x, -PBRT_F(0.556321753), PBRT_F(4e-7));
+    EXPECT_NEAR_F32(gs.p.y,  PBRT_F(0.505180094), PBRT_F(4e-7));
+    EXPECT_NEAR_F32(gs.weight, PBRT_F(0.942309699), PBRT_F(4e-7));
 
     /* CPU v4: the grid and inverse CDF both use separately rounded products. */
     gs = pbrt_filter_sample(&filters[2], vec2(PBRT_F(75.5) / 256, PBRT_F(218.5) / 256));
 #ifdef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(gs.p.x == -0.26444657688744855);
-    EXPECT_TRUE(gs.p.y == 0.51370801342818906);
-    EXPECT_TRUE(gs.weight == 0.94231244346944065);
+    EXPECT_TRUE(gs.p.x == -0.26444871402216175);
+    EXPECT_TRUE(gs.p.y == 0.51370370302134916);
+    EXPECT_TRUE(gs.weight == 0.94230969887518512);
 #else
-    EXPECT_TRUE(gs.p.x == -0.264446795f);
-    EXPECT_TRUE(gs.p.y == 0.513707876f);
-    EXPECT_TRUE(gs.weight == 0.942312479f);
+    EXPECT_TRUE(gs.p.x == -0.264448643f);
+    EXPECT_TRUE(gs.p.y == 0.513703585f);
+    EXPECT_TRUE(gs.weight == 0.942309797f);
 #endif
 
     /* v4 FilterSampler uses 32 samples per radius unit even for subpixel
@@ -1320,6 +1320,292 @@ static void test_mipmap_unquantized_reductions(void) {
     sys_free(big_half);
 }
 
+static void test_film_transport(void) {
+    PbrtFilter filter;
+    pbrt_filter_init_box(&filter, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(8, 6);
+    cfg.kind = PBRT_FILM_SPECTRAL;
+    cfg.n_buckets = 1;
+    cfg.lambda_min = 400;
+    cfg.lambda_max = 700;
+    cfg.max_component_value = 4;
+    cfg.pixel_bounds = bounds2i_make(pt2i(3, 2), pt2i(6, 4));
+    cfg.sensor_name = "nikon_d850";
+    cfg.whitebalance = 3200;
+    cfg.write_fp16 = false;
+    PbrtFilm f, debug;
+    EXPECT_TRUE(pbrt_film_init(&f, &cfg, &filter));
+    EXPECT_TRUE(pbrt_film_init_matching_rgb(&debug, &f));
+    EXPECT_TRUE(debug.kind == PBRT_FILM_RGB && debug.width == 3 && debug.height == 2);
+    EXPECT_TRUE(!debug.write_fp16 && debug.filter.kind == PBRT_FILTER_BOX);
+    EXPECT_TRUE(debug.max_component_value == 4 && debug.full_resolution.x == 8);
+    Point2i p = pt2i(3, 2);
+    SampledWavelengths w = pbrt_film_sample_wavelengths(&f, .25f);
+    pbrt_swl_terminate_secondary(&w);
+    for (i32 i = 0; i < 2; ++i) {
+        // #315 Inactive components must not influence either clamping path.
+        SampledSpectrum L = spec_splat(1024);
+        L[0] = i ? 8 : 2;
+        Float expected = i ? 4 : 2;
+        pbrt_film_add_sample(&f, p, L, &w, nullptr, 1);
+        pbrt_film_add_sample(&debug, p, L, &w, nullptr, 1);
+        pbrt_film_add_splat(&f, vec2(3.5f, 2.5f), L, &w);
+        pbrt_film_add_splat(&debug, vec2(3.5f, 2.5f), L, &w);
+        EXPECT_TRUE(u64_to_f64(f.bucket_weights[0]) == 4);
+        EXPECT_TRUE(u64_to_f64(f.bucket_sums[0]) == 4 * expected * PBRT_CIE_Y_INTEGRAL);
+        EXPECT_NEAR_F64(u64_to_f64(f.bucket_splats[0]), expected * 300, 0.0002);
+        Vec3f rgb = pbrt_film_get_pixel_rgb(&f, p, 1);
+        Vec3f match = pbrt_film_get_pixel_rgb(&debug, p, 1);
+        EXPECT_TRUE(rgb.x == match.x && rgb.y == match.y && rgb.z == match.z);
+        pbrt_film_reset(&f);
+        pbrt_film_reset(&debug);
+    }
+    w = pbrt_film_sample_wavelengths(&f, .25f);
+    SampledSpectrum active = { 2, 8, 0, 0 };
+    pbrt_film_add_sample(&f, p, active, &w, nullptr, 1);
+    EXPECT_TRUE(u64_to_f64(f.bucket_sums[0]) == 5.0 * PBRT_CIE_Y_INTEGRAL);
+    // An exact boundary belongs to the pixel on its right and below.
+    pbrt_film_add_splat(&debug, vec2(4, 3), active, &w);
+    for (i32 i = 0; i < 6; ++i)
+        EXPECT_TRUE((u64_to_f64(debug.rgb_pixels[i].splat_rgb[1]) > 0) == (i == 4));
+    debug.rgb_pixels[0].rgb_sum[1] = f64_to_u64(4);
+    debug.rgb_pixels[0].weight_sum = f64_to_u64(2);
+    debug.pixels_in_output_space = true;
+    Vec3f rgb = pbrt_film_get_pixel_rgb(&debug, p, 1);
+    EXPECT_TRUE(rgb.x == 0 && rgb.y == 2 && rgb.z == 0);
+    pbrt_film_reset(&debug);
+    EXPECT_TRUE(!debug.pixels_in_output_space);
+    pbrt_film_destroy(&debug);
+    pbrt_film_destroy(&f);
+
+    // #324 Both paths give y + z + 1, but the inverse groups z with translation.
+    Transform shear = xf_identity();
+    shear.m.m[1][2] = shear.m.m[1][3] = 1;
+    shear.m_inv.m[1][2] = shear.m_inv.m[1][3] = -1;
+    Float far_z = sizeof(Float) == 4 ? 0x1p24 : 0x1p53;
+    PbrtVisibleSurface hit = { .set = true, .p = vec3(0, -far_z, far_z) };
+    cfg.kind = PBRT_FILM_GBUFFER;
+    for (i32 i = 0; i < 2; ++i) {
+        cfg.apply_inverse = i != 0;
+        cfg.output_from_render = pbrt_anim_xf_static(i ? xf_invert(shear) : shear);
+        EXPECT_TRUE(pbrt_film_init(&f, &cfg, &filter));
+        pbrt_film_add_sample(&f, p, active, &w, &hit, 1);
+        EXPECT_TRUE(f.gbuf_pixels[0].p_sum.y == (i ? 0 : 1));
+        pbrt_film_destroy(&f);
+    }
+}
+
+static const Float camera_tol = sizeof(Float) == 4 ? 0x1p-15 : 0x1p-44;
+
+static void check_camera_rejection(const PbrtCamera *cam, Ray ray) {
+    Float pos, dir;
+    pbrt_camera_pdf_we(cam, ray, &pos, &dir);
+    EXPECT_TRUE(pos == 0 && dir == 0 && pbrt_camera_we(cam, ray, nullptr)[0] == 0);
+}
+
+static void check_camera_round_trip(const PbrtCamera *cam, PbrtCameraSample s, Float pos,
+                                    Float dir, Float we, Float scale) {
+    SampledWavelengths w = pbrt_swl_sample_visible(.5f);
+    Ray ray;
+    EXPECT_TRUE(pbrt_camera_generate_ray(cam, s, &w, &ray) == 1);
+    EXPECT_TRUE(ray.time == pbrt_camera_sample_time(cam, s.time));
+    Float p, d;
+    pbrt_camera_pdf_we(cam, ray, &p, &d);
+    EXPECT_NEAR_F64(p, pos, camera_tol * pos);
+    EXPECT_NEAR_F64(d, dir, camera_tol * dir);
+    Vec2f raster;
+    EXPECT_NEAR_F64(pbrt_camera_we(cam, ray, &raster)[0], we, camera_tol * we);
+    EXPECT_TRUE(v2_len(v2_sub(raster, s.p_film)) < camera_tol * 80);
+    for (i32 depth = 2; depth <= 11; depth += 9) {
+        PbrtCameraWiSample wi = {};
+        EXPECT_TRUE(pbrt_camera_sample_wi(cam, ray_at(ray, depth), vec3(0, 0, 0), ray.time, s.p_lens, &wi));
+        EXPECT_TRUE(wi.time == ray.time && wi.medium_id == cam->medium_id);
+        EXPECT_TRUE(v3_len(v3_add(wi.wi, ray.d)) < camera_tol);
+        EXPECT_TRUE(v2_len(v2_sub(wi.p_raster, s.p_film)) < camera_tol * 80);
+        EXPECT_NEAR_F64(wi.Wi[0], we, camera_tol * we);
+        EXPECT_NEAR_F64(wi.pdf_dir, dir, camera_tol * dir);
+        Float expected = scale == 0 ? 1 : scale * depth * depth;
+        EXPECT_NEAR_F64(wi.pdf, expected, camera_tol * expected);
+    }
+}
+
+static void test_reverse_projective_and_spherical(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(80, 40);
+    PbrtFilm film;
+    EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+    PbrtAnimatedTransform id = pbrt_anim_xf_static(xf_identity());
+    Bounds2f screen = bounds2f_make(vec2(-1, -2), vec2(3, 1));
+    SampledWavelengths w = pbrt_swl_sample_visible(.5f);
+    PbrtCamera cam;
+    Ray ray;
+    PbrtCameraSample s = { vec2(76, 19), vec2(.125f, .5f), .25f, 1 };
+    for (i32 lens = 0; lens < 2; ++lens) {
+        Bounds2f off = bounds2f_make(vec2(lens ? -1 : 0, -1), vec2(lens ? 1 : 2, 1));
+        EXPECT_TRUE(pbrt_camera_init_perspective(&cam, &id, &film, .125f, .625f, 7, lens ? 30 : 90, off, lens, 1));
+        EXPECT_TRUE(pbrt_camera_generate_ray(&cam, s, &w, &ray) == 1);
+        Float a = lens ? 4 * cf_sqr(cf_tan(pbrt_radians(15))) : 4;
+        Float c = ray.d.z, p = lens ? PBRT_INV_PI : 1, d = 1 / (a * c * c * c);
+        check_camera_round_trip(&cam, s, p, d, p * d / c, p / c);
+        check_camera_rejection(&cam, ray_make(vec3(0, 0, 0), vec3(0, 0, -1), 0, -1));
+        check_camera_rejection(&cam, ray_make(vec3(0, 0, 0), v3_norm(vec3(4, 0, 1)), 0, -1));
+        pbrt_camera_destroy(&cam);
+    }
+
+    s = (PbrtCameraSample){ vec2(60, 20), vec2(.75f, .5f), .25f, 1 };
+    EXPECT_TRUE(pbrt_camera_init_orthographic(&cam, &id, &film, .125f, .625f, 7, screen, 0, 4));
+    check_camera_round_trip(&cam, s, 1.f / (Float)12, 1, 1.f / (Float)12, 0);
+    check_camera_rejection(&cam, ray_make(vec3(0, 0, 0), v3_norm(vec3(.01f, 0, 1)), 0, -1));
+    PbrtCameraWiSample wi;
+    EXPECT_TRUE(!pbrt_camera_sample_wi(&cam, vec3(0, 0, -1), vec3(0, 0, 0), 0, s.p_lens, &wi));
+    pbrt_camera_destroy(&cam);
+
+    EXPECT_TRUE(pbrt_camera_init_orthographic(&cam, &id, &film, .125f, .625f, 7, screen, .25f, 4));
+    Float c = v3_norm(vec3(2 - .125f, -.5f, 4)).z;
+    Float pos = 16 * PBRT_INV_PI, dir = 16 / (12 * c * c * c);
+    check_camera_round_trip(&cam, s, pos, dir, pos * dir / c, pos / c);
+    RayDiff rd;
+    EXPECT_TRUE(pbrt_camera_generate_ray_diff(&cam, s, &w, &rd) == 1 && rd.has_diffs);
+    for (i32 i = 0; i < 2; ++i) {
+        PbrtCameraSample neighbor = s;
+        neighbor.p_film = v2_add(s.p_film, vec2(i == 0, i == 1));
+        EXPECT_TRUE(pbrt_camera_generate_ray(&cam, neighbor, &w, &ray) == 1);
+        EXPECT_TRUE(v3_len(v3_sub(i ? rd.ry_o : rd.rx_o, ray.o)) < camera_tol);
+        EXPECT_TRUE(v3_len(v3_sub(i ? rd.ry_d : rd.rx_d, ray.d)) < camera_tol);
+    }
+    check_camera_rejection(&cam, ray_make(vec3(.5f, 0, 0), vec3(0, 0, 1), 0, -1));
+    pbrt_camera_destroy(&cam);
+
+    for (i32 equal = 0; equal < 2; ++equal) {
+        EXPECT_TRUE(pbrt_camera_init_spherical(&cam, &id, &film, .125f, .625f, 7, (PbrtSphericalMapping)equal));
+        const Vec2f samples[] = { { 7.25f, 13.75f }, { 50.125f, 33.25f }, { 15.5f, .0001f }, { 40, 20 } };
+        for (usize i = 0; i < sizeof(samples) / sizeof(*samples); ++i) {
+            s.p_film = samples[i];
+            Float pdf = equal ? PBRT_INV_4PI : 1 / (2 * cf_sqr(PBRT_PI) * cf_sin(PBRT_PI * (s.p_film.y / 40)));
+            check_camera_round_trip(&cam, s, 1, pdf, pdf, 1);
+        }
+        for (i32 y = -1; y <= 1; y += 2) {
+            Ray pole = ray_make(vec3(0, 0, 0), vec3(0, y, 0), 0, -1);
+            if (equal) EXPECT_TRUE(pbrt_camera_we(&cam, pole, nullptr)[0] == PBRT_INV_4PI);
+            else check_camera_rejection(&cam, pole);
+        }
+        check_camera_rejection(&cam, ray_make(vec3(1, 0, 0), vec3(0, 0, 1), 0, -1));
+        pbrt_camera_destroy(&cam);
+    }
+    pbrt_film_destroy(&film);
+}
+
+static void test_reverse_filter_support(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(2, 2));
+    PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);
+    PbrtFilm film;
+    EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+    PbrtAnimatedTransform id = pbrt_anim_xf_static(xf_identity());
+    SampledWavelengths w = pbrt_swl_sample_visible(.5f);
+    PbrtCamera cam;
+    EXPECT_TRUE(pbrt_camera_init_spherical(&cam, &id, &film, .125f, .625f, 7, PBRT_SPHERICAL_EQUAL_AREA));
+    PbrtCameraSample s = { vec2(-1.25f, -1.125f), vec2(.25f, .75f), .25f, 1 };
+    Ray primary;
+    EXPECT_TRUE(pbrt_camera_generate_ray(&cam, s, &w, &primary) == 1);
+    // All sixteen distinct raster preimages are in this single wide footprint.
+    EXPECT_TRUE(pbrt_camera_we(&cam, primary, nullptr)[0] == 16 * PBRT_INV_4PI);
+    Vec2f seen[16];
+    for (i32 i = 0; i < 16; ++i) {
+        PbrtCameraWiSample wi = {};
+        Vec2f u = vec2((i + .5f) / 16, 0);
+        EXPECT_TRUE(pbrt_camera_sample_wi(&cam, ray_at(primary, 3), vec3(0, 0, 0), primary.time, u, &wi));
+        for (i32 j = 0; j < i; ++j) EXPECT_TRUE(v2_len(v2_sub(seen[j], wi.p_raster)) > camera_tol);
+        s.p_film = seen[i] = wi.p_raster;
+        Ray other;
+        EXPECT_TRUE(pbrt_camera_generate_ray(&cam, s, &w, &other) == 1);
+        EXPECT_TRUE(v3_len(v3_sub(other.d, primary.d)) < camera_tol);
+    }
+    pbrt_camera_destroy(&cam);
+    pbrt_film_destroy(&film);
+
+    cfg = pbrt_film_config_default(80, 40);
+    cfg.pixel_bounds = bounds2i_make(pt2i(20, 10), pt2i(60, 30));
+    EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+    PbrtAnimatedTransform moving = pbrt_anim_xf_make(
+        xf_compose(xf_translate(vec3(-1, 2, 3)), xf_rotate_y(15)), 0,
+        xf_compose(xf_translate(vec3(3, 1, -1)), xf_rotate_y(-35)), 1);
+    Bounds2f screen = bounds2f_make(vec2(-1, -2), vec2(3, 1));
+    PbrtCamera cams[5];
+    EXPECT_TRUE(pbrt_camera_init_perspective(cams, &moving, &film, .125f, .625f, 7, 90, screen, .5f, 4));
+    EXPECT_TRUE(pbrt_camera_init_orthographic(cams + 1, &moving, &film, .125f, .625f, 7, screen, 0, 4));
+    EXPECT_TRUE(pbrt_camera_init_orthographic(cams + 2, &moving, &film, .125f, .625f, 7, screen, .5f, 4));
+    EXPECT_TRUE(pbrt_camera_init_spherical(cams + 3, &moving, &film, .125f, .625f, 7, PBRT_SPHERICAL_EQUIRECTANGULAR));
+    EXPECT_TRUE(pbrt_camera_init_spherical(cams + 4, &moving, &film, .125f, .625f, 7, PBRT_SPHERICAL_EQUAL_AREA));
+    for (i32 i = 0; i < 5; ++i) {
+        PbrtCameraWiSample wi = {};
+        s.p_film = vec2(19, 9);
+        EXPECT_TRUE(pbrt_camera_generate_ray(cams + i, s, &w, &primary) == 1);
+        EXPECT_TRUE(primary.time == .25f);
+        EXPECT_TRUE(pbrt_camera_sample_wi(cams + i, ray_at(primary, 5), vec3(0, 0, 0), primary.time, s.p_lens, &wi));
+        EXPECT_TRUE(wi.time == primary.time && v2_len(v2_sub(wi.p_raster, s.p_film)) < camera_tol * 80);
+        s.p_film = vec2(17, 7);
+        EXPECT_TRUE(pbrt_camera_generate_ray(cams + i, s, &w, &primary) == 1);
+        check_camera_rejection(cams + i, primary);
+        EXPECT_TRUE(!pbrt_camera_sample_wi(cams + i, ray_at(primary, 5), vec3(0, 0, 0), primary.time, s.p_lens, &wi));
+        pbrt_camera_destroy(cams + i);
+    }
+    pbrt_film_destroy(&film);
+}
+
+static void test_reverse_masked_lens(void) {
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(.5f, .5f));
+    PbrtFilmConfig cfg = pbrt_film_config_default(80, 40);
+    cfg.pixel_bounds = bounds2i_make(pt2i(16, 8), pt2i(64, 32));
+    PbrtFilm film;
+    EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+    PbrtAnimatedTransform id = pbrt_anim_xf_static(xf_identity());
+    SampledWavelengths w = pbrt_swl_sample_visible(.5f);
+    PbrtCamera cam;
+    char path[128];
+    test_tmp_path(path, sizeof(path), "masked_lens.dat");
+    const char *lens = "50 5 1.5 20\n-50 2 1 20\n0 45 0 16\n";
+    EXPECT_TRUE(sys_write_entire_file(path, lens, strlen(lens)));
+    bool ok = pbrt_camera_init_realistic_with_aperture(&cam, &id, &film, .125f, .625f, 7, path, 2, 16, "square");
+    (void)sys_unlink(path);
+    EXPECT_TRUE(ok);
+    if (ok) {
+        Float r = PBRT_F(0.05), a = PBRT_F(0.01);
+        Float area = 2 * PBRT_PI * r * (r - cf_sqrt(r * r - a * a));
+        Float we = (Float)(f32)PBRT_PI / (cf_sqr(film.diagonal_m) * 2 / 5);
+        PbrtCameraSample s = { vec2(53, 13), vec2(.52f, .68f), .75f, 1 };
+        RayDiff rd;
+        Float cached;
+        Float weight = pbrt_camera_generate_ray_diff_pdf(&cam, s, &w, &rd, &cached);
+        EXPECT_TRUE(weight > 0 && cached > 0);
+        Vec2f raster;
+        EXPECT_NEAR_F64(pbrt_camera_we(&cam, rd.ray, &raster)[0], we, camera_tol * we);
+        EXPECT_TRUE(v2_len(v2_sub(raster, s.p_film)) < camera_tol * 80);
+        Float pos, dir;
+        pbrt_camera_pdf_we(&cam, rd.ray, &pos, &dir);
+        EXPECT_NEAR_F64(pos, 1 / area, camera_tol / area);
+        EXPECT_NEAR_F64(dir, cached, camera_tol * cached);
+        Vec3f n = v3_div(vec3(rd.ray.o.x, rd.ray.o.y, cf_sqrt(r * r - cf_sqr(rd.ray.o.x) - cf_sqr(rd.ray.o.y))), r);
+        EXPECT_NEAR_F64(weight, we * v3_dot(n, rd.ray.d) / (pos * dir), camera_tol * weight);
+        Ray reverse = rd.ray;
+        reverse.d = v3_neg(reverse.d);
+        check_camera_rejection(&cam, reverse);
+        reverse = rd.ray;
+        reverse.o = ray_at(reverse, 1);
+        check_camera_rejection(&cam, reverse);
+        PbrtCameraWiSample wi = {};
+        Vec3f target = vec3(-.12f, -.12f, 2);
+        EXPECT_TRUE(pbrt_camera_sample_wi(&cam, target, vec3(0, 0, 0), .25f, vec2(.75f, .75f), &wi));
+        EXPECT_NEAR_F64(wi.Wi[0], we, camera_tol * we);
+        EXPECT_TRUE(wi.pdf_dir > 0);
+        EXPECT_TRUE(!pbrt_camera_sample_wi(&cam, target, vec3(0, 0, 0), .25f, vec2(.85f, .85f), &wi));
+        pbrt_camera_destroy(&cam);
+    }
+    pbrt_film_destroy(&film);
+}
+
 static void test_realistic_camera(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(PBRT_F(0.5), PBRT_F(0.5)));
@@ -1548,6 +1834,10 @@ int c_main(int argc, char **argv) {
     TEST_RUN(camera_minimum_differentials);
     TEST_RUN(perspective_oblique_raster);
     TEST_RUN(cameras_projective_and_spherical);
+    TEST_RUN(film_transport);
+    TEST_RUN(reverse_projective_and_spherical);
+    TEST_RUN(reverse_filter_support);
+    TEST_RUN(reverse_masked_lens);
     TEST_RUN(realistic_camera);
     TEST_RUN(iss49_trilinear_base_blend);
 

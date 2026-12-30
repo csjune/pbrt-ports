@@ -298,10 +298,15 @@ pub const BSDF = struct {
                 BxDFReflTransFlags.all,
             );
             if (bs.valid and bs.pdf > 0.0) {
-                r = r + bs.f * spec.specSplat(vm.absCosTheta(bs.wi) / bs.pdf);
+                r += bs.f * spec.specSplat(vm.absCosTheta(bs.wi)) / spec.specSplat(bs.pdf);
             }
         }
-        return r * spec.specSplat(1.0 / @as(Float, @floatFromInt(n)));
+        return r / spec.specSplat(@floatFromInt(n));
+    }
+
+    pub inline fn forceDiffuse(self: *BSDF, wo: Vec3, uc: Float, u: Vec2) void {
+        const reflectance = self.rho(wo, &.{uc}, &.{u});
+        self.bxdf = BxDF.initDiffuse(reflectance);
     }
 };
 

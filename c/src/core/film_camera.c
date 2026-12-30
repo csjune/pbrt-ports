@@ -275,16 +275,8 @@ Vec3f pbrt_anim_xf_point(const PbrtAnimatedTransform *at, Vec3f p, Float time) {
 }
 
 Vec3f pbrt_anim_xf_inv_point(const PbrtAnimatedTransform *at, Vec3f p, Float time) {
-    // Transform::ApplyInverse groups the z product with translation.
-    // This residual affects the footprint computed from a camera-space point.
     Transform t = pbrt_anim_xf_interpolate(at, time);
-    const Mat4 *m = &t.m_inv;
-    Float q[4];
-    for (i32 i = 0; i < 4; ++i)
-        q[i] = (m->m[i][0] * p.x + m->m[i][1] * p.y) +
-               (m->m[i][2] * p.z + m->m[i][3]);
-    Vec3f result = vec3(q[0], q[1], q[2]);
-    return q[3] == PBRT_F(1.0) ? result : v3_div(result, q[3]);
+    return xf_inv_point(&t, p);
 }
 
 Vec3f pbrt_anim_xf_vec(const PbrtAnimatedTransform *at, Vec3f v, Float time) {
@@ -994,7 +986,7 @@ static Float gaussian_1d(Float x, Float sigma, Float edge) {
 }
 
 static Float gaussian_integral_1d(Float x0, Float x1, Float sigma) {
-    Float denom = PBRT_SQRT2 * sigma;
+    Float denom = PBRT_F(1.414213562373095) * sigma;
     return PBRT_F(0.5) * (cf_erf(x1 / denom) - cf_erf(x0 / denom));
 }
 
@@ -1269,7 +1261,7 @@ bool pbrt_film_init(PbrtFilm *film, const PbrtFilmConfig *cfg, const PbrtFilter 
     film->height = pb.pmax.y - pb.pmin.y;
 
     Float diag_mm = cfg->diagonal_mm > PBRT_F(0.0) ? cfg->diagonal_mm : PBRT_F(35.0);
-    film->diagonal_m = diag_mm * PBRT_F(0.001);
+    film->diagonal_m = diag_mm * (Float)0.001f;
 
     if (filter) {
         pbrt_filter_clone(&film->filter, filter);
@@ -1336,6 +1328,20 @@ bool pbrt_film_init(PbrtFilm *film, const PbrtFilmConfig *cfg, const PbrtFilter 
     return true;
 }
 
+bool pbrt_film_init_matching_rgb(PbrtFilm *film, const PbrtFilm *source) {
+    // BDPT strategy films use the same crop and calibrated sensor as the main film.
+    PbrtFilmConfig cfg = pbrt_film_config_default(source->full_resolution.x, source->full_resolution.y);
+    cfg.pixel_bounds = source->pixel_bounds;
+    cfg.max_component_value = source->max_component_value;
+    cfg.write_fp16 = source->write_fp16;
+    if (!pbrt_film_init(film, &cfg, &source->filter)) return false;
+    film->diagonal_m = source->diagonal_m;
+    film->sensor = source->sensor;
+    film->colorspace = source->colorspace;
+    film->output_rgb_from_sensor_rgb = source->output_rgb_from_sensor_rgb;
+    return true;
+}
+
 void pbrt_film_destroy(PbrtFilm *film) {
     if (!film) return;
     pbrt_filter_destroy(&film->filter);
@@ -1350,6 +1356,7 @@ void pbrt_film_destroy(PbrtFilm *film) {
 
 void pbrt_film_reset(PbrtFilm *film) {
     if (!film) return;
+    film->pixels_in_output_space = false;
     usize npix = (usize)film->width * (usize)film->height;
     if (film->rgb_pixels) memset(film->rgb_pixels, 0, npix * sizeof(PbrtRGBPixel));
     if (film->gbuf_pixels) memset(film->gbuf_pixels, 0, npix * sizeof(PbrtGBufferPixel));
@@ -1484,10 +1491,9 @@ void pbrt_film_add_sample(PbrtFilm *film, Point2i p_film, SampledSpectrum L,
     }
 }
 
-/* CRITICAL parity fix: filter-convolved AddSplat over ceil(p - 0.5 - r) .. floor(p - 0.5 + r) */
 void pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpectrum L,
                          const SampledWavelengths *swl) {
-    if (!film || !swl || spec_has_nan(L)) return;
+    if (!film || !swl || spec_has_nan(L) || !cf_isfinite(p_film.x) || !cf_isfinite(p_film.y)) return;
 
     Vec3f rgb = pbrt_pixel_sensor_to_sensor_rgb(&film->sensor, L, swl);
     if (!cf_isfinite(rgb.x) || !cf_isfinite(rgb.y) || !cf_isfinite(rgb.z)) return;
@@ -1496,21 +1502,20 @@ void pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpectrum L,
     if (m > film->max_component_value && m > PBRT_F(0.0))
         rgb = v3_scale(rgb, film->max_component_value / m);
 
+    // Use v4's half-open pixel convention at exact box-filter boundaries.
+    // Clip before converting to integers, including for far off-screen splats.
     Vec2f r = film->filter.radius;
-    i32 x0 = (i32)cf_ceil(p_film.x - PBRT_F(0.5) - r.x);
-    i32 y0 = (i32)cf_ceil(p_film.y - PBRT_F(0.5) - r.y);
-    i32 x1 = (i32)cf_floor(p_film.x - PBRT_F(0.5) + r.x);
-    i32 y1 = (i32)cf_floor(p_film.y - PBRT_F(0.5) + r.y);
-
-    x0 = i32_max(x0, film->pixel_bounds.pmin.x);
-    y0 = i32_max(y0, film->pixel_bounds.pmin.y);
-    x1 = i32_min(x1, film->pixel_bounds.pmax.x - 1);
-    y1 = i32_min(y1, film->pixel_bounds.pmax.y - 1);
-    if (x0 > x1 || y0 > y1) return;
+    Vec2f p = v2_add(p_film, vec2(PBRT_F(0.5), PBRT_F(0.5)));
+    f64 xmin = f64_max(cf_floor(p.x - r.x), film->pixel_bounds.pmin.x);
+    f64 ymin = f64_max(cf_floor(p.y - r.y), film->pixel_bounds.pmin.y);
+    f64 xmax = f64_min(cf_floor(p.x + r.x), film->pixel_bounds.pmax.x - 1);
+    f64 ymax = f64_min(cf_floor(p.y + r.y), film->pixel_bounds.pmax.y - 1);
+    if (!(xmin <= xmax && ymin <= ymax)) return;
+    i32 x0 = (i32)xmin, x1 = (i32)xmax, y0 = (i32)ymin, y1 = (i32)ymax;
 
     SampledSpectrum L_spec = spec_zero();
     if (film->kind == PBRT_FILM_SPECTRAL) {
-        Float lm = spec_max_comp(L);
+        Float lm = swl->secondary_terminated ? L[0] : spec_max_comp(L);
         if (lm > film->max_component_value && lm > PBRT_F(0.0))
             L *= film->max_component_value / lm;
         L_spec = spec_safe_div(L, swl->pdf) * PBRT_F(0.25);
@@ -1518,7 +1523,7 @@ void pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpectrum L,
 
     for (i32 py = y0; py <= y1; ++py) {
         for (i32 px = x0; px <= x1; ++px) {
-            Vec2f offset = vec2(p_film.x - ((Float)px + PBRT_F(0.5)), p_film.y - ((Float)py + PBRT_F(0.5)));
+            Vec2f offset = vec2(p_film.x - (Float)px - PBRT_F(0.5), p_film.y - (Float)py - PBRT_F(0.5));
             Float wt = pbrt_filter_eval(&film->filter, offset);
             if (wt == PBRT_F(0.0)) continue;
 
@@ -1603,7 +1608,7 @@ Vec3f pbrt_film_get_pixel_rgb(const PbrtFilm *film, Point2i p, Float splat_scale
     rgb.y += splat_scale * sg / film->filter_integral;
     rgb.z += splat_scale * sb / film->filter_integral;
 
-    return mat3_mul_vec(film->output_rgb_from_sensor_rgb, rgb);
+    return film->pixels_in_output_space ? rgb : mat3_mul_vec(film->output_rgb_from_sensor_rgb, rgb);
 }
 
 Vec3f pbrt_film_to_output_rgb(const PbrtFilm *film, SampledSpectrum L,
@@ -2210,16 +2215,12 @@ bool pbrt_camera_init_perspective(PbrtCamera *cam,
     cam->dx_camera = v3_sub(xf_point(&cam->camera_from_raster, vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0))), p0);
     cam->dy_camera = v3_sub(xf_point(&cam->camera_from_raster, vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0))), p0);
 
-    Vec2f r = film->filter.radius;
-    Vec3f p_corner = xf_point(&cam->camera_from_raster, vec3(-r.x, -r.y, PBRT_F(0.0)));
-    cam->cos_total_width = v3_norm(p_corner).z;
-
     Point2i res = film->full_resolution;
     Vec3f pmin = xf_point(&cam->camera_from_raster, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
     Vec3f pmax = xf_point(&cam->camera_from_raster, vec3((Float)res.x, (Float)res.y, PBRT_F(0.0)));
     pmin = v3_div(pmin, pmin.z);
     pmax = v3_div(pmax, pmax.z);
-    cam->area_z1 = cf_fabs((pmax.x - pmin.x) * (pmax.y - pmin.y));
+    cam->image_area = cf_fabs((pmax.x - pmin.x) * (pmax.y - pmin.y));
 
     camera_find_min_differentials(cam);
     return true;
@@ -2238,9 +2239,14 @@ bool pbrt_camera_init_orthographic(PbrtCamera *cam,
 
     cam->dx_camera = xf_vec(&cam->camera_from_raster, vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)));
     cam->dy_camera = xf_vec(&cam->camera_from_raster, vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)));
-    cam->min_dir_diff_x = cam->min_dir_diff_y = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
-    cam->min_pos_diff_x = cam->dx_camera;
-    cam->min_pos_diff_y = cam->dy_camera;
+    Vec2f d = bounds2f_diagonal(screen_window);
+    cam->image_area = cf_fabs(d.x * d.y);
+    if (lens_radius > 0) {
+        camera_find_min_differentials(cam);
+    } else {
+        cam->min_pos_diff_x = cam->dx_camera;
+        cam->min_pos_diff_y = cam->dy_camera;
+    }
     return true;
 }
 
@@ -2257,6 +2263,122 @@ bool pbrt_camera_init_spherical(PbrtCamera *cam,
 }
 
 /* ---------------- RealisticCamera Implementation ---------------- */
+
+bool pbrt_realistic_builtin_aperture(const char *name) {
+    return c_streq(name, "square") || c_streq(name, "gaussian") ||
+           c_streq(name, "pentagon") || c_streq(name, "star");
+}
+
+static bool aperture_inside_polygon(Vec2f p, const Vec2f *vertices, i32 n) {
+    i32 winding = 0;
+    for (i32 i = 0; i < n; ++i) {
+        Vec2f a = vertices[i], b = vertices[(i + 1) % n];
+        Float e = (p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x);
+        if (a.y <= p.y) {
+            if (b.y > p.y && e > 0) ++winding;
+        } else if (b.y <= p.y && e < 0) --winding;
+    }
+    return winding != 0;
+}
+
+static Float aperture_builtin(Vec2f p, bool gaussian, const Vec2f *vertices, i32 n) {
+    if (gaussian)
+        return cf_max(0, cf_exp(-v2_len_sq(p)) - cf_exp(-1));
+    if (n) return aperture_inside_polygon(p, vertices, n) ? 1 : 0;
+    return cf_fabs(p.x) < PBRT_F(0.5) && cf_fabs(p.y) < PBRT_F(0.5) ? 4 : 0;
+}
+
+static bool realistic_load_aperture(PbrtCamera *cam, const char *name) {
+    CImage image = {};
+    i32 width = 256, height = 256, n = 0;
+    Vec2f vertices[10];
+    bool gaussian = c_streq(name, "gaussian");
+    if (c_streq(name, "pentagon")) {
+        Float c1 = (c_sqrtf(5) - 1) / 4, c2 = (c_sqrtf(5) + 1) / 4;
+        Float s1 = c_sqrtf(10 + 2 * c_sqrtf(5)) / 4, s2 = c_sqrtf(10 - 2 * c_sqrtf(5)) / 4;
+        n = 5;
+        vertices[0] = vec2(0, 1);
+        vertices[1] = vec2(s1, c1);
+        vertices[2] = vec2(s2, -c2);
+        vertices[3] = vec2(-s2, -c2);
+        vertices[4] = vec2(-s1, c1);
+        for (i32 i = 0; i < n; ++i) vertices[i] = v2_scale(vertices[i], (Float)0.8f);
+    } else if (c_streq(name, "star")) {
+        n = 10;
+        Float inner = cf_cos(pbrt_radians(72)) / cf_cos(pbrt_radians(36));
+        for (i32 i = 0; i < n; ++i) {
+            Float r = (i & 1) ? 1 : inner, phi = PBRT_PI * i / 5;
+            vertices[n - 1 - i] = vec2(r * cf_cos(phi), r * cf_sin(phi));
+        }
+    } else if (!gaussian && !c_streq(name, "square")) {
+        if (!c_image_read(name, CIMG_ENC_AUTO, 0, &image) || !image.pixels_f32 ||
+            (image.n_channels != 1 && image.n_channels < 3)) {
+            c_image_free(&image);
+            return false;
+        }
+        width = image.width;
+        height = image.height;
+    }
+
+    usize count = (usize)width * (usize)height;
+    f32 *mask = (f32 *)sys_alloc(count * sizeof(f32));
+    if (!mask) {
+        c_image_free(&image);
+        return false;
+    }
+    Float sum = 0, max_r2 = 0;
+    for (i32 y = 0; y < height; ++y) {
+        i32 src_y = height - 1 - y;
+        for (i32 x = 0; x < width; ++x) {
+            Float v;
+            if (image.pixels_f32) {
+                const f32 *rgb = &image.pixels_f32[((usize)src_y * width + x) * image.n_channels];
+                v = image.n_channels == 1 ? rgb[0] : ((Float)rgb[0] + rgb[1] + rgb[2]) / 3;
+            } else {
+                Vec2f p = vec2(-1 + (2 * x + 1) / (Float)width, -1 + (2 * src_y + 1) / (Float)height);
+                v = aperture_builtin(p, gaussian, vertices, n);
+            }
+            mask[(usize)y * width + x] = (f32)v;
+            sum += (f32)v;
+            if (v == 0) continue;
+            // A rotating pupil must cover each nonzero texel's bilinear footprint.
+            Float dx = (cf_fabs(2 * (Float)x + 1 - width) + 2) / width;
+            Float dy = (cf_fabs(2 * (Float)y + 1 - height) + 2) / height;
+            max_r2 = cf_max(max_r2, dx * dx + dy * dy);
+        }
+    }
+    c_image_free(&image);
+    if (!(sum > 0) || !cf_isfinite(sum)) {
+        sys_free(mask);
+        return false;
+    }
+    Float scale = (PBRT_PI / 4) / (sum / (Float)count);
+    for (usize i = 0; i < count; ++i) mask[i] = (f32)(mask[i] * scale);
+    cam->aperture_mask = mask;
+    cam->mask_width = width;
+    cam->mask_height = height;
+    cam->mask_radius = pbrt_next_float_up(cf_sqrt(max_r2));
+    return true;
+}
+
+static Float aperture_texel(const PbrtCamera *cam, i32 x, i32 y) {
+    if ((u32)x >= (u32)cam->mask_width || (u32)y >= (u32)cam->mask_height) return 0;
+    return cam->aperture_mask[(usize)y * cam->mask_width + x];
+}
+
+static Float realistic_stop_transmission(const PbrtCamera *cam, Vec3f p, Float radius) {
+    if (!(radius > 0) || !(p.x * p.x + p.y * p.y <= cf_sqr(cam->mask_radius * radius)))
+        return 0;
+    Float x = ((p.x / radius + 1) / 2) * cam->mask_width - PBRT_F(0.5);
+    Float y = ((p.y / radius + 1) / 2) * cam->mask_height - PBRT_F(0.5);
+    if (!(x > -1 && y > -1 && x < cam->mask_width && y < cam->mask_height)) return 0;
+    i32 ix = (i32)cf_floor(x), iy = (i32)cf_floor(y);
+    Float dx = x - ix, dy = y - iy;
+    return (1 - dx) * (1 - dy) * aperture_texel(cam, ix, iy) +
+           dx * (1 - dy) * aperture_texel(cam, ix + 1, iy) +
+           (1 - dx) * dy * aperture_texel(cam, ix, iy + 1) +
+           dx * dy * aperture_texel(cam, ix + 1, iy + 1);
+}
 
 static Float realistic_lens_rear_z(const PbrtCamera *cam) {
     return cam->elements[cam->n_elements - 1].thickness;
@@ -2292,8 +2414,9 @@ static bool realistic_intersect_sphere(Float radius, Float z_center, Ray ray, Fl
     return true;
 }
 
-Float pbrt_realistic_trace_from_film(const PbrtCamera *cam, Ray r_cam, Ray *r_out) {
+static Float realistic_trace_from_film(const PbrtCamera *cam, Ray r_cam, Ray *r_out, bool bound_pupil) {
     Float element_z = PBRT_F(0.0);
+    Float weight = 1;
     Ray r_lens = ray_make(vec3(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
                           vec3(r_cam.d.x, r_cam.d.y, -r_cam.d.z),
                           r_cam.time, r_cam.medium_id);
@@ -2316,8 +2439,14 @@ Float pbrt_realistic_trace_from_film(const PbrtCamera *cam, Ray r_cam, Ray *r_ou
         }
 
         Vec3f p_hit = ray_at(r_lens, t);
-        if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el->aperture_radius * el->aperture_radius)
-            return PBRT_F(0.0);
+        if (is_stop && cam->aperture_mask && !bound_pupil) {
+            weight *= realistic_stop_transmission(cam, p_hit, el->aperture_radius);
+            if (!weight) return 0;
+        } else {
+            Float radius = el->aperture_radius;
+            if (is_stop && bound_pupil) radius *= cam->mask_radius;
+            if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > radius * radius) return 0;
+        }
         r_lens.o = p_hit;
 
         if (!is_stop) {
@@ -2337,21 +2466,33 @@ Float pbrt_realistic_trace_from_film(const PbrtCamera *cam, Ray r_cam, Ray *r_ou
                           vec3(r_lens.d.x, r_lens.d.y, -r_lens.d.z),
                           r_lens.time, r_lens.medium_id);
     }
-    return PBRT_F(1.0);
+    return weight;
 }
 
-Float pbrt_realistic_trace_from_scene(const PbrtCamera *cam, Ray r_cam, Ray *r_out) {
+Float pbrt_realistic_trace_from_film(const PbrtCamera *cam, Ray r_cam, Ray *r_out) {
+    return realistic_trace_from_film(cam, r_cam, r_out, false);
+}
+
+static Float realistic_trace_from_scene(const PbrtCamera *cam, Ray r_cam, Ray *r_out, const Vec3f *front_normal) {
+    Float weight = 1;
     Float element_z = -realistic_lens_front_z(cam);
     Ray r_lens = ray_make(vec3(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
                           vec3(r_cam.d.x, r_cam.d.y, -r_cam.d.z),
                           r_cam.time, r_cam.medium_id);
 
+    if (!front_normal) {
+        Transform to_lens = xf_scale(1, 1, -1);
+        r_lens = xf_ray(&to_lens, r_cam);
+    }
     for (i32 i = 0; i < cam->n_elements; ++i) {
         const PbrtLensElement *el = &cam->elements[i];
         Float t = PBRT_F(0.0);
         Vec3f n = vec3(0, 0, 1);
         bool is_stop = (el->curvature_radius == PBRT_F(0.0));
-        if (is_stop) {
+        if (i == 0 && front_normal) {
+            // The reverse connection already lies on the front surface.
+            n = vec3(front_normal->x, front_normal->y, -front_normal->z);
+        } else if (is_stop) {
             if (r_lens.d.z == PBRT_F(0.0)) return PBRT_F(0.0);
             t = (element_z - r_lens.o.z) / r_lens.d.z;
             if (t < PBRT_F(0.0)) return PBRT_F(0.0);
@@ -2362,8 +2503,11 @@ Float pbrt_realistic_trace_from_scene(const PbrtCamera *cam, Ray r_cam, Ray *r_o
         }
 
         Vec3f p_hit = ray_at(r_lens, t);
-        if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el->aperture_radius * el->aperture_radius)
-            return PBRT_F(0.0);
+        if (is_stop && cam->aperture_mask && front_normal) {
+            weight *= realistic_stop_transmission(cam, p_hit, el->aperture_radius);
+            if (!weight) return 0;
+        } else if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > cf_sqr(el->aperture_radius))
+            return 0;
         r_lens.o = p_hit;
 
         if (!is_stop) {
@@ -2384,7 +2528,11 @@ Float pbrt_realistic_trace_from_scene(const PbrtCamera *cam, Ray r_cam, Ray *r_o
                           vec3(r_lens.d.x, r_lens.d.y, -r_lens.d.z),
                           r_lens.time, r_lens.medium_id);
     }
-    return PBRT_F(1.0);
+    return weight;
+}
+
+Float pbrt_realistic_trace_from_scene(const PbrtCamera *cam, Ray r_cam, Ray *r_out) {
+    return realistic_trace_from_scene(cam, r_cam, r_out, nullptr);
 }
 
 static void realistic_cardinal_points(Ray r_in, Ray r_out, Float *pz, Float *fz) {
@@ -2395,7 +2543,7 @@ static void realistic_cardinal_points(Ray r_in, Ray r_out, Float *pz, Float *fz)
 }
 
 static bool realistic_focus_thick_lens(PbrtCamera *cam, Float focus_distance) {
-    Float x = PBRT_F(0.001) * cam->film->diagonal_m;
+    Float x = (Float)0.001f * cam->film->diagonal_m;
     Ray r_scene = ray_make(vec3(x, PBRT_F(0.0), realistic_lens_front_z(cam) + PBRT_F(1.0)),
                            vec3(PBRT_F(0.0), PBRT_F(0.0), -PBRT_F(1.0)), PBRT_F(0.0), -1);
     Ray r_film;
@@ -2418,26 +2566,28 @@ static bool realistic_focus_thick_lens(PbrtCamera *cam, Float focus_distance) {
     return true;
 }
 
-static Bounds2f realistic_bound_exit_pupil(const PbrtCamera *cam, Float film_x0, Float film_x1) {
-    Bounds2f pupil = bounds2f_empty();
-    constexpr i32 n_samples = 65536;
-    Float rear_r = realistic_rear_radius(cam);
-    Float rear_z = realistic_lens_rear_z(cam);
-    Bounds2f proj_rear = { vec2(-PBRT_F(1.5) * rear_r, -PBRT_F(1.5) * rear_r),
-                           vec2( PBRT_F(1.5) * rear_r,  PBRT_F(1.5) * rear_r) };
+enum { PUPIL_SAMPLES = 1024 * 1024 };
+typedef struct {
+    PbrtCamera *cam;
+    Vec2f *points;
+    Float expand;
+} ExitPupilContext;
 
-    for (i32 i = 0; i < n_samples; ++i) {
-        Vec3f p_film = vec3(cf_lerp(((Float)i + PBRT_F(0.5)) / (Float)n_samples, film_x0, film_x1), PBRT_F(0.0), PBRT_F(0.0));
-        Float u0 = pbrt_radical_inverse(0, (u64)i);
-        Float u1 = pbrt_radical_inverse(1, (u64)i);
-        Vec2f p_rear2 = bounds2f_lerp(proj_rear, vec2(u0, u1));
+static Bounds2f realistic_bound_exit_pupil(const ExitPupilContext *ctx, Float film_x0, Float film_x1) {
+    const PbrtCamera *cam = ctx->cam;
+    Bounds2f pupil = bounds2f_empty();
+    Float rear_z = realistic_lens_rear_z(cam);
+
+    for (i32 i = 0; i < PUPIL_SAMPLES; ++i) {
+        Vec2f p_rear2 = ctx->points[i];
         if (p_rear2.x >= pupil.pmin.x && p_rear2.x <= pupil.pmax.x &&
             p_rear2.y >= pupil.pmin.y && p_rear2.y <= pupil.pmax.y)
             continue;
 
+        Vec3f p_film = vec3(cf_lerp(((Float)i + PBRT_F(0.5)) / PUPIL_SAMPLES, film_x0, film_x1), 0, 0);
         Vec3f p_rear = vec3(p_rear2.x, p_rear2.y, rear_z);
         Ray r = ray_make(p_film, v3_sub(p_rear, p_film), PBRT_F(0.0), -1);
-        if (pbrt_realistic_trace_from_film(cam, r, nullptr) > PBRT_F(0.0)) {
+        if (realistic_trace_from_film(cam, r, nullptr, true) > 0) {
             pupil.pmin = v2_min(pupil.pmin, p_rear2);
             pupil.pmax = v2_max(pupil.pmax, p_rear2);
         }
@@ -2446,12 +2596,45 @@ static Bounds2f realistic_bound_exit_pupil(const PbrtCamera *cam, Float film_x0,
     if (pupil.pmin.x > pupil.pmax.x || pupil.pmin.y > pupil.pmax.y)
         return pupil;
 
-    Float expand = PBRT_F(2.0) * v2_len(bounds2f_diagonal(proj_rear)) / cf_sqrt((Float)n_samples);
+    Float expand = ctx->expand;
     pupil.pmin.x -= expand;
     pupil.pmin.y -= expand;
     pupil.pmax.x += expand;
     pupil.pmax.y += expand;
     return pupil;
+}
+
+static void realistic_bound_pupils(i64 begin, i64 end, i32 tid, void *raw) {
+    (void)tid;
+    ExitPupilContext *ctx = raw;
+    i32 n = ctx->cam->n_exit_pupil_bins;
+    Float diagonal = ctx->cam->film->diagonal_m;
+    for (i64 i = begin; i < end; ++i) {
+        Float r0 = (Float)i / n * diagonal / 2;
+        Float r1 = (Float)(i + 1) / n * diagonal / 2;
+        ctx->cam->exit_pupil_bounds[i] = realistic_bound_exit_pupil(ctx, r0, r1);
+    }
+}
+
+static Bounds2f realistic_exit_pupil_bounds(const PbrtCamera *cam, Float r_film) {
+    i32 n = cam->n_exit_pupil_bins;
+    Float index = cf_min((Float)n, r_film / (cam->film->diagonal_m / 2) * n);
+    i32 i = i32_min(n - 1, (i32)index);
+    Bounds2f b = cam->exit_pupil_bounds[i];
+    // A reverse trace can cross a radial bin edge by roundoff. Blend the
+    // outer 1/16 of each bin toward the union without shrinking its support.
+    const Float width = PBRT_F(0.0625);
+    Float f = index - i;
+    if (f >= width && f <= 1 - width) return b;
+    i32 j = f < width ? i - 1 : i + 1;
+    if (j < 0 || j >= n || !bounds2f_area(b)) return b;
+    Bounds2f neighbor = cam->exit_pupil_bounds[j];
+    if (!bounds2f_area(neighbor)) return b;
+    Float t = cf_min(f, 1 - f) / width;
+    t = t * t * (3 - 2 * t);
+    Vec2f lo = v2_lerp(t, v2_min(b.pmin, neighbor.pmin), b.pmin);
+    Vec2f hi = v2_lerp(t, v2_max(b.pmax, neighbor.pmax), b.pmax);
+    return (Bounds2f){ v2_min(b.pmin, lo), v2_max(b.pmax, hi) };
 }
 
 typedef struct {
@@ -2464,12 +2647,7 @@ static RealisticExitPupilSample realistic_sample_exit_pupil(const PbrtCamera *ca
                                                             Vec2f p_film, Vec2f u_lens) {
     RealisticExitPupilSample out = { 0 };
     Float r_film = v2_len(p_film);
-    Float half_diag = PBRT_F(0.5) * cam->film->diagonal_m;
-    i32 r_idx = (half_diag > PBRT_F(0.0))
-                    ? (i32)(r_film / half_diag * (Float)cam->n_exit_pupil_bins)
-                    : 0;
-    r_idx = i32_clamp(r_idx, 0, cam->n_exit_pupil_bins - 1);
-    Bounds2f pb = cam->exit_pupil_bounds[r_idx];
+    Bounds2f pb = realistic_exit_pupil_bounds(cam, r_film);
     Float area = bounds2f_area(pb);
     if (area <= PBRT_F(0.0)) return out;
 
@@ -2547,12 +2725,11 @@ bool pbrt_realistic_parse_lens_dat(const u8 *data, usize size, Float **out_param
     return true;
 }
 
-bool pbrt_camera_init_realistic_from_params(PbrtCamera *cam,
-                                            const PbrtAnimatedTransform *render_from_camera,
-                                            const PbrtFilm *film,
-                                            Float shutter_open, Float shutter_close,
-                                            i32 medium_id, const Float *lens_params, i32 n_floats,
-                                            Float focus_distance, Float aperture_diameter_mm) {
+static bool camera_init_realistic(PbrtCamera *cam, const PbrtAnimatedTransform *render_from_camera,
+                                  const PbrtFilm *film, Float shutter_open, Float shutter_close,
+                                  i32 medium_id, const Float *lens_params, i32 n_floats,
+                                  Float focus_distance, Float aperture_diameter_mm,
+                                  const char *aperture) {
     if (!cam || !film || !lens_params || n_floats < 4 || (n_floats % 4) != 0) return false;
     camera_init_base(cam, PBRT_CAM_REALISTIC, render_from_camera, film,
                      shutter_open, shutter_close, medium_id);
@@ -2568,22 +2745,40 @@ bool pbrt_camera_init_realistic_from_params(PbrtCamera *cam,
     if (!cam->elements) return false;
     cam->n_elements = n_elem;
 
-    Float req_stop_d = (aperture_diameter_mm > PBRT_F(0.0)) ? (aperture_diameter_mm * PBRT_F(0.001)) : PBRT_INF;
+    Float req_stop_d = aperture_diameter_mm > 0 ? aperture_diameter_mm / 1000 : PBRT_INF;
     for (i32 i = 0; i < n_elem; ++i) {
-        Float curv_r = lens_params[4 * i + 0] * PBRT_F(0.001);
-        Float thick  = lens_params[4 * i + 1] * PBRT_F(0.001);
+        Float curv_r = lens_params[4 * i + 0] / 1000;
+        Float thick  = lens_params[4 * i + 1] / 1000;
         Float eta    = lens_params[4 * i + 2];
-        Float ap_d   = lens_params[4 * i + 3] * PBRT_F(0.001);
+        Float ap_d   = lens_params[4 * i + 3] / 1000;
         if (curv_r == PBRT_F(0.0) && req_stop_d < ap_d)
             ap_d = req_stop_d;
         cam->elements[i] = (PbrtLensElement){ curv_r, thick, eta, PBRT_F(0.5) * ap_d };
     }
+
+    cam->mask_radius = 1;
+    if (aperture && *aperture && !realistic_load_aperture(cam, aperture))
+        c_eprintf("Warning: could not load aperture \"%s\", using circular stops.\n", aperture);
 
     if (focus_distance > PBRT_F(0.0)) {
         if (!realistic_focus_thick_lens(cam, focus_distance)) {
             pbrt_camera_destroy(cam);
             return false;
         }
+    }
+
+    PbrtFrontElement *front = &cam->front;
+    front->z = realistic_lens_front_z(cam);
+    front->radius = cam->elements[0].curvature_radius;
+    front->aperture = cam->elements[0].aperture_radius;
+    if (front->radius == 0) {
+        front->aperture *= cam->mask_radius;
+        front->area = PBRT_PI * cf_sqr(front->aperture);
+    } else {
+        Float r = cf_fabs(front->radius);
+        Float a = front->aperture = cf_min(r, front->aperture);
+        front->height = a * a / (r + cf_safe_sqrt((r - a) * (r + a)));
+        front->area = 2 * PBRT_PI * r * front->height;
     }
 
     constexpr i32 n_bins = 64;
@@ -2593,14 +2788,34 @@ bool pbrt_camera_init_realistic_from_params(PbrtCamera *cam,
         return false;
     }
     cam->n_exit_pupil_bins = n_bins;
-    for (i32 i = 0; i < n_bins; ++i) {
-        Float r0 = (Float)i / (Float)n_bins * (PBRT_F(0.5) * diag);
-        Float r1 = (Float)(i + 1) / (Float)n_bins * (PBRT_F(0.5) * diag);
-        cam->exit_pupil_bounds[i] = realistic_bound_exit_pupil(cam, r0, r1);
+    // All radial bins use the same million points on the rear plane.
+    Float r = realistic_rear_radius(cam);
+    if (cam->elements[n_elem - 1].curvature_radius == 0) r *= cf_max(1, cam->mask_radius);
+    r *= PBRT_F(1.5);
+    Bounds2f proj = { vec2(-r, -r), vec2(r, r) };
+    Vec2f *points = (Vec2f *)sys_alloc(PUPIL_SAMPLES * sizeof(Vec2f));
+    if (!points) {
+        pbrt_camera_destroy(cam);
+        return false;
     }
+    for (i32 i = 0; i < PUPIL_SAMPLES; ++i)
+        points[i] = bounds2f_lerp(proj, vec2(pbrt_radical_inverse(0, i), pbrt_radical_inverse(1, i)));
+    ExitPupilContext ctx = { cam, points, 2 * v2_len(bounds2f_diagonal(proj)) / cf_sqrt(PUPIL_SAMPLES) };
+    sys_parallel_for(0, n_bins, 1, realistic_bound_pupils, &ctx);
+    sys_free(points);
 
     camera_find_min_differentials(cam);
     return true;
+}
+
+bool pbrt_camera_init_realistic_from_params(PbrtCamera *cam,
+                                            const PbrtAnimatedTransform *render_from_camera,
+                                            const PbrtFilm *film,
+                                            Float shutter_open, Float shutter_close,
+                                            i32 medium_id, const Float *lens_params, i32 n_floats,
+                                            Float focus_distance, Float aperture_diameter_mm) {
+    return camera_init_realistic(cam, render_from_camera, film, shutter_open, shutter_close,
+                                 medium_id, lens_params, n_floats, focus_distance, aperture_diameter_mm, nullptr);
 }
 
 bool pbrt_camera_init_realistic_from_file(PbrtCamera *cam,
@@ -2609,6 +2824,18 @@ bool pbrt_camera_init_realistic_from_file(PbrtCamera *cam,
                                           Float shutter_open, Float shutter_close,
                                           i32 medium_id, const char *lens_dat_path,
                                           Float focus_distance, Float aperture_diameter_mm) {
+    return pbrt_camera_init_realistic_with_aperture(cam, render_from_camera, film, shutter_open,
+                                                  shutter_close, medium_id, lens_dat_path,
+                                                  focus_distance, aperture_diameter_mm, nullptr);
+}
+
+bool pbrt_camera_init_realistic_with_aperture(PbrtCamera *cam,
+                                              const PbrtAnimatedTransform *render_from_camera,
+                                              const PbrtFilm *film,
+                                              Float shutter_open, Float shutter_close,
+                                              i32 medium_id, const char *lens_dat_path,
+                                              Float focus_distance, Float aperture_diameter_mm,
+                                              const char *aperture) {
     if (!lens_dat_path) return false;
     usize sz = 0;
     u8 *data = sys_read_entire_file(lens_dat_path, &sz);
@@ -2618,10 +2845,8 @@ bool pbrt_camera_init_realistic_from_file(PbrtCamera *cam,
     bool parsed = pbrt_realistic_parse_lens_dat(data, sz, &params, &n_floats);
     sys_free(data);
     if (!parsed) return false;
-    bool ok = pbrt_camera_init_realistic_from_params(cam, render_from_camera, film,
-                                                     shutter_open, shutter_close, medium_id,
-                                                     params, n_floats, focus_distance,
-                                                     aperture_diameter_mm);
+    bool ok = camera_init_realistic(cam, render_from_camera, film, shutter_open, shutter_close,
+                                    medium_id, params, n_floats, focus_distance, aperture_diameter_mm, aperture);
     sys_free(params);
     return ok;
 }
@@ -2630,14 +2855,34 @@ void pbrt_camera_destroy(PbrtCamera *cam) {
     if (!cam) return;
     sys_free(cam->elements);
     sys_free(cam->exit_pupil_bounds);
+    sys_free(cam->aperture_mask);
     memset(cam, 0, sizeof(*cam));
 }
 
 /* ---------------- Ray Generation & Differentials ---------------- */
 
+static Vec3f realistic_front_normal(const PbrtFrontElement *front, Vec3f p) {
+    if (!front->radius) return vec3(0, 0, 1);
+    return v3_norm(vec3(p.x / front->radius, p.y / front->radius, 1 + (p.z - front->z) / front->radius));
+}
+
+static Float realistic_direction_pdf(const PbrtCamera *cam, Float cos_scene, Float cos_film, Float pupil_pdf) {
+    // Convert the film-to-pupil density to solid angle, then conserve
+    // etendue through the lens and factor out the sampled front area.
+    Float joint = cf_sqr(realistic_lens_rear_z(cam)) * cos_scene * pupil_pdf /
+                  (bounds2f_area(cam->physical_extent) * cf_sqr(cf_sqr(cos_film)));
+    return joint * cam->front.area;
+}
+
+static Float camera_generate_ray_pdf(const PbrtCamera *cam, PbrtCameraSample sample, Ray *out_ray, Float *pdf_dir);
+
 Float pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSample sample,
                              SampledWavelengths *swl, Ray *out_ray) {
     (void)swl;
+    return camera_generate_ray_pdf(cam, sample, out_ray, nullptr);
+}
+
+static Float camera_generate_ray_pdf(const PbrtCamera *cam, PbrtCameraSample sample, Ray *out_ray, Float *pdf_dir) {
     if (!cam || !out_ray) return PBRT_F(0.0);
     Float time = pbrt_camera_sample_time(cam, sample.time);
 
@@ -2681,6 +2926,8 @@ Float pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSample sample,
             cf_sincos(theta, &st, &ct);
             dir = pbrt_spherical_direction(st, ct, phi);
         } else {
+            if (uv.x < -1 || uv.x > 2) uv.x -= 2 * cf_floor(uv.x / 2);
+            if (uv.y < -1 || uv.y > 2) uv.y -= 2 * cf_floor(uv.y / 2);
             uv = pbrt_wrap_equal_area_square(uv);
             dir = pbrt_equal_area_square_to_sphere(uv);
         }
@@ -2707,16 +2954,19 @@ Float pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSample sample,
         Float tr_w = pbrt_realistic_trace_from_film(cam, r_film, &r_cam);
         if (tr_w == PBRT_F(0.0)) return PBRT_F(0.0);
 
+        Float cos_theta = v3_norm(r_film.d).z;
+        if (pdf_dir) {
+            // Transforming a ray back can move it outside a stop at the edge.
+            Float cos_scene = v3_dot_normal(v3_norm(r_cam.d), realistic_front_normal(&cam->front, r_cam.o));
+            *pdf_dir = realistic_direction_pdf(cam, cos_scene, cos_theta, eps.pdf);
+        }
         r_cam.time = time;
         r_cam.medium_id = cam->medium_id;
         Ray r_ren = pbrt_anim_xf_ray(&cam->render_from_camera, r_cam);
         r_ren.d = v3_norm(r_ren.d);
         *out_ray = r_ren;
 
-        Float cos_theta = v3_norm(r_film.d).z;
-        Float c2 = cos_theta * cos_theta;
-        Float rear_z = realistic_lens_rear_z(cam);
-        return tr_w * (c2 * c2) / (eps.pdf * rear_z * rear_z);
+        return tr_w * (cf_sqr(cf_sqr(cos_theta)) / (eps.pdf * cf_sqr(realistic_lens_rear_z(cam))));
     }
     }
     return PBRT_F(0.0);
@@ -2724,6 +2974,12 @@ Float pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSample sample,
 
 Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample sample,
                                   SampledWavelengths *swl, RayDiff *out_rd) {
+    return pbrt_camera_generate_ray_diff_pdf(cam, sample, swl, out_rd, nullptr);
+}
+
+Float pbrt_camera_generate_ray_diff_pdf(const PbrtCamera *cam, PbrtCameraSample sample,
+                                      SampledWavelengths *swl, RayDiff *out_rd, Float *pdf_dir) {
+    if (pdf_dir) *pdf_dir = 0;
     if (!cam || !out_rd) return PBRT_F(0.0);
     Float time = pbrt_camera_sample_time(cam, sample.time);
 
@@ -2770,13 +3026,9 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
             rd.ray.o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
             rd.ray.d = v3_norm(v3_sub(p_focus, rd.ray.o));
 
-            Vec3f pf_x = v3_add(v3_add(p_cam, cam->dx_camera), vec3(PBRT_F(0.0), PBRT_F(0.0), cam->focal_distance));
-            rd.rx_o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
-            rd.rx_d = v3_norm(v3_sub(pf_x, rd.rx_o));
-
-            Vec3f pf_y = v3_add(v3_add(p_cam, cam->dy_camera), vec3(PBRT_F(0.0), PBRT_F(0.0), cam->focal_distance));
-            rd.ry_o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
-            rd.ry_d = v3_norm(v3_sub(pf_y, rd.ry_o));
+            rd.rx_o = rd.ry_o = rd.ray.o;
+            rd.rx_d = v3_norm(v3_sub(v3_add(p_focus, cam->dx_camera), rd.ray.o));
+            rd.ry_d = v3_norm(v3_sub(v3_add(p_focus, cam->dy_camera), rd.ray.o));
         } else {
             rd.rx_o = v3_add(rd.ray.o, cam->dx_camera);
             rd.ry_o = v3_add(rd.ray.o, cam->dy_camera);
@@ -2789,13 +3041,13 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
 
     /* Generic finite-difference ray differential (Spherical & Realistic, exact pbrt-v4) */
     Ray base_ray;
-    Float w = pbrt_camera_generate_ray(cam, sample, swl, &base_ray);
+    Float w = camera_generate_ray_pdf(cam, sample, &base_ray, pdf_dir);
     if (w <= PBRT_F(0.0)) return PBRT_F(0.0);
 
     RayDiff rd = { 0 };
     rd.ray = base_ray;
     bool got_x = false, got_y = false;
-    static const Float eps_list[2] = { PBRT_F(0.05), -PBRT_F(0.05) };
+    static const Float eps_list[2] = { (Float)0.05f, (Float)-0.05f };
 
     for (i32 k = 0; k < 2; ++k) {
         Float eps = eps_list[k];
@@ -2803,8 +3055,8 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
         sh.p_film.x += eps;
         Ray rx;
         if (pbrt_camera_generate_ray(cam, sh, swl, &rx) > PBRT_F(0.0)) {
-            rd.rx_o = v3_add(base_ray.o, v3_scale(v3_sub(rx.o, base_ray.o), PBRT_F(1.0) / eps));
-            rd.rx_d = v3_add(base_ray.d, v3_scale(v3_sub(rx.d, base_ray.d), PBRT_F(1.0) / eps));
+            rd.rx_o = v3_add(base_ray.o, v3_div(v3_sub(rx.o, base_ray.o), eps));
+            rd.rx_d = v3_add(base_ray.d, v3_div(v3_sub(rx.d, base_ray.d), eps));
             got_x = true;
             break;
         }
@@ -2815,8 +3067,8 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
         sh.p_film.y += eps;
         Ray ry;
         if (pbrt_camera_generate_ray(cam, sh, swl, &ry) > PBRT_F(0.0)) {
-            rd.ry_o = v3_add(base_ray.o, v3_scale(v3_sub(ry.o, base_ray.o), PBRT_F(1.0) / eps));
-            rd.ry_d = v3_add(base_ray.d, v3_scale(v3_sub(ry.d, base_ray.d), PBRT_F(1.0) / eps));
+            rd.ry_o = v3_add(base_ray.o, v3_div(v3_sub(ry.o, base_ray.o), eps));
+            rd.ry_d = v3_add(base_ray.d, v3_div(v3_sub(ry.d, base_ray.d), eps));
             got_y = true;
             break;
         }
@@ -2828,88 +3080,303 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
 
 /* ---------------- We / PDF_We / SampleWi (for BDPT / LightPath / MLT) ---------------- */
 
+typedef struct CameraEvaluation {
+    Float importance, pdf_pos, pdf_dir;
+    Vec2f raster;
+} CameraEvaluation;
+
+static bool camera_inside(Vec2f p, Bounds2f b) {
+    return p.x >= b.pmin.x && p.x <= b.pmax.x && p.y >= b.pmin.y && p.y <= b.pmax.y;
+}
+
+static Float camera_origin_tolerance(Ray ray) {
+    // Forward transforms offset the origin by their floating-point error.
+    return pbrt_gamma(32) * cf_max(1, v3_max_comp(v3_abs(ray.o)));
+}
+
+static Vec3f camera_normalize(Vec3f v) {
+    Float len2 = v3_len_sq(v);
+    if (len2 < PBRT_FLOAT_MIN || !cf_isfinite(len2)) {
+        Float s = v3_max_comp(v3_abs(v));
+        if (s == 0) return v;
+        v = v3_div(v, s);
+    }
+    return v3_norm(v);
+}
+
+static Float camera_lens_area(const PbrtCamera *cam) {
+    return cam->lens_radius != 0 ? PBRT_PI * cf_sqr(cam->lens_radius) : 1;
+}
+
+static CameraEvaluation camera_projective_eval(const PbrtCamera *cam, Ray ray) {
+    Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, ray.time);
+    Vec3f p;
+    Float pos, dir, importance;
+    if (cam->kind == PBRT_CAM_PERSPECTIVE) {
+        // Off-axis windows and finite lenses require the actual raster test.
+        Float c = v3_dot(ray.d, xf_vec(&to_render, vec3(0, 0, 1)));
+        if (!(c > 0)) return (CameraEvaluation){};
+        Float t = (cam->lens_radius > 0 ? cam->focal_distance : 1) / c;
+        if (!cf_isfinite(t)) return (CameraEvaluation){};
+        p = xf_inv_point(&to_render, ray_at(ray, t));
+        Float lens_area = camera_lens_area(cam);
+        pos = 1 / lens_area;
+        dir = 1 / (cam->image_area * (c * c * c));
+        importance = 1 / (cam->image_area * lens_area * cf_sqr(c * c));
+    } else {
+        Vec3f o = xf_inv_point(&to_render, ray.o);
+        Vec3f d = camera_normalize(xf_inv_vec(&to_render, ray.d));
+        Float tolerance = camera_origin_tolerance(ray);
+        if (cf_fabs(o.z) > tolerance || !(cam->image_area > 0)) return (CameraEvaluation){};
+        if (cam->lens_radius <= 0) {
+            if (!(d.z > 0) || cf_fabs(d.x) > pbrt_gamma(32) || cf_fabs(d.y) > pbrt_gamma(32))
+                return (CameraEvaluation){};
+            p = o;
+            dir = 1;
+            importance = pos = 1 / cam->image_area;
+        } else {
+            if (!(d.z * cam->focal_distance > 0) ||
+                o.x * o.x + o.y * o.y > cf_sqr(cam->lens_radius + tolerance))
+                return (CameraEvaluation){};
+            Float t = (cam->focal_distance - o.z) / d.z;
+            if (!cf_isfinite(t)) return (CameraEvaluation){};
+            p = v3_add(o, v3_scale(d, t));
+            Float c = cf_fabs(d.z);
+            pos = 1 / camera_lens_area(cam);
+            dir = cf_sqr(cam->focal_distance / c) / (cam->image_area * c);
+            importance = pos * dir / c;
+        }
+    }
+    Vec3f q = xf_inv_point(&cam->camera_from_raster, p);
+    Vec2f raster = vec2(q.x, q.y);
+    if (!camera_inside(raster, pbrt_film_sample_bounds(cam->film)) ||
+        !(importance > 0 && dir > 0) || !cf_isfinite(importance) || !cf_isfinite(dir))
+        return (CameraEvaluation){ .raster = raster };
+    return (CameraEvaluation){ importance, pos, dir, raster };
+}
+
+// Pick one of the raster preimages in the cropped filter footprint. Every
+// preimage contributes the same Jacobian to the marginal directional PDF.
+static Float camera_spherical_raster(const PbrtCamera *cam, Vec2f p, Float u, Vec2f *raster) {
+    Float w = cam->film->full_resolution.x, h = cam->film->full_resolution.y;
+    Bounds2f bounds = pbrt_film_sample_bounds(cam->film);
+    Float dx = cf_max(-bounds.pmin.x, bounds.pmax.x - w);
+    Float dy = cf_max(-bounds.pmin.y, bounds.pmax.y - h);
+    if (camera_inside(p, bounds) && (dx <= 0 || (p.x > dx && p.x < w - dx)) &&
+        (dy <= 0 || (p.y > dy && p.y < h - dy))) {
+        *raster = p;
+        return 1;
+    }
+
+    Vec2f origin[4] = { p };
+    Float xp, yp = 2 * h;
+    i32 n;
+    if (cam->spherical_mapping == PBRT_SPHERICAL_EQUIRECTANGULAR) {
+        origin[1] = vec2(p.x + w / 2, -p.y);
+        n = 2;
+        xp = w;
+    } else {
+        origin[1] = vec2(-p.x, h - p.y);
+        origin[2] = vec2(w - p.x, -p.y);
+        origin[3] = vec2(p.x + w, p.y + h);
+        n = 4;
+        xp = 2 * w;
+    }
+    Float count[4], nx[4], total = 0;
+    for (i32 i = 0; i < n; ++i) {
+        Vec2f *q = &origin[i];
+        q->x += xp * cf_ceil((bounds.pmin.x - q->x) / xp);
+        q->y += yp * cf_ceil((bounds.pmin.y - q->y) / yp);
+        nx[i] = cf_floor((bounds.pmax.x - q->x) / xp) + 1;
+        Float ny = cf_floor((bounds.pmax.y - q->y) / yp) + 1;
+        count[i] = nx[i] * ny;
+        for (i32 j = 0; j < i; ++j)
+            if (origin[j].x == q->x && origin[j].y == q->y) count[i] = 0;
+        total += count[i];
+    }
+    if (!(total > 0) || !cf_isfinite(total)) return 0;
+
+    Float index = cf_min(cf_floor(u * total), total - 1);
+    for (i32 i = 0; i < n; ++i) {
+        if (index < count[i]) {
+            Float y = cf_floor(index / nx[i]), x = index - y * nx[i];
+            *raster = v2_add(origin[i], vec2(x * xp, y * yp));
+            return total;
+        }
+        index -= count[i];
+    }
+    return 0;
+}
+
+static CameraEvaluation camera_spherical_eval(const PbrtCamera *cam, Ray ray, Float sample_u) {
+    Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, ray.time);
+    if (v3_max_comp(v3_abs(xf_inv_point(&to_render, ray.o))) > camera_origin_tolerance(ray))
+        return (CameraEvaluation){};
+    Vec3f w = camera_normalize(xf_inv_vec(&to_render, ray.d));
+    Vec3f d = vec3(w.x, w.z, w.y);
+    if (v3_len_sq(d) == 0) return (CameraEvaluation){};
+    Float x = cf_fabs(d.x), y = cf_fabs(d.y);
+    Float hi = cf_max(x, y), lo = cf_min(x, y);
+    Float st = hi == 0 ? 0 : hi * cf_sqrt(1 + cf_sqr(lo / hi));
+    Vec2f uv;
+    Float pdf;
+    if (cam->spherical_mapping == PBRT_SPHERICAL_EQUIRECTANGULAR) {
+        if (st == 0) return (CameraEvaluation){};
+        uv = vec2(pbrt_spherical_phi(d) / (2 * PBRT_PI), cf_atan2(st, d.z) / PBRT_PI);
+        pdf = 1 / (2 * cf_sqr(PBRT_PI) * st);
+    } else {
+        // Stable near the poles, where 1 - abs(z) can round to zero.
+        Float r = cf_min(1, st / cf_sqrt(1 + cf_fabs(d.z)));
+        Float v = r == 0 ? 0 : r * (2 / PBRT_PI) * cf_atan2(y, x), u = r - v;
+        if (d.z < 0) {
+            Float old_u = u;
+            u = 1 - v;
+            v = 1 - old_u;
+        }
+        uv = vec2((1 + cf_copysign(u, d.x)) / 2, (1 + cf_copysign(v, d.y)) / 2);
+        pdf = PBRT_INV_4PI;
+    }
+    Point2i res = cam->film->full_resolution;
+    Vec2f raster = vec2(uv.x * res.x, uv.y * res.y);
+    pdf *= camera_spherical_raster(cam, raster, sample_u, &raster);
+    if (!(pdf > 0) || !cf_isfinite(pdf)) return (CameraEvaluation){ .raster = raster };
+    return (CameraEvaluation){ pdf, 1, pdf, raster };
+}
+
+static CameraEvaluation realistic_front_eval(const PbrtCamera *cam, Vec3f p, Vec3f w, Float time) {
+    Vec3f n = realistic_front_normal(&cam->front, p);
+    Float cos_scene = v3_dot_normal(w, n);
+    if (!(cos_scene > 0)) return (CameraEvaluation){};
+    Ray rear;
+    Ray incoming = ray_make(p, v3_neg(w), time, cam->medium_id);
+    Float tr = realistic_trace_from_scene(cam, incoming, &rear, &n);
+    if (!(tr > 0 && rear.d.z < 0)) return (CameraEvaluation){};
+    Float t_film = -rear.o.z / rear.d.z;
+    if (!(t_film > 0) || !cf_isfinite(t_film)) return (CameraEvaluation){};
+    Vec3f pf = ray_at(rear, t_film);
+    Vec2f uv = bounds2f_offset(cam->physical_extent, vec2(-pf.x, pf.y));
+    Point2i res = cam->film->full_resolution;
+    Vec2f raster = vec2(uv.x * res.x, uv.y * res.y);
+    if (!camera_inside(raster, pbrt_film_sample_bounds(cam->film)))
+        return (CameraEvaluation){ .raster = raster };
+
+    Float r = cf_sqrt(pf.x * pf.x + pf.y * pf.y);
+    Bounds2f pupil = realistic_exit_pupil_bounds(cam, r);
+    Float area = bounds2f_area(pupil);
+    if (!(area > 0)) return (CameraEvaluation){ .raster = raster };
+    Vec3f pr = ray_at(rear, (realistic_lens_rear_z(cam) - rear.o.z) / rear.d.z);
+    Float c = r == 0 ? 1 : pf.x / r, s = r == 0 ? 0 : pf.y / r;
+    if (!camera_inside(vec2(c * pr.x + s * pr.y, -s * pr.x + c * pr.y), pupil))
+        return (CameraEvaluation){ .raster = raster };
+    Float dir = realistic_direction_pdf(cam, cos_scene, -v3_norm(rear.d).z, 1 / area);
+    if (!(dir > 0) || !cf_isfinite(dir)) return (CameraEvaluation){ .raster = raster };
+    return (CameraEvaluation){ tr / bounds2f_area(cam->physical_extent), 1 / cam->front.area, dir, raster };
+}
+
+static CameraEvaluation camera_evaluate(const PbrtCamera *cam, Ray ray, Float sample_u) {
+    if (!cam || !cam->film) return (CameraEvaluation){};
+    if (cam->kind == PBRT_CAM_SPHERICAL) return camera_spherical_eval(cam, ray, sample_u);
+    if (cam->kind != PBRT_CAM_REALISTIC) return camera_projective_eval(cam, ray);
+
+    const PbrtFrontElement *front = &cam->front;
+    if (!(front->area > 0)) return (CameraEvaluation){};
+    Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, ray.time);
+    Vec3f p = xf_inv_point(&to_render, ray.o);
+    Vec3f w = camera_normalize(xf_inv_vec(&to_render, ray.d));
+    Float tolerance = camera_origin_tolerance(ray);
+    if (p.x * p.x + p.y * p.y > cf_sqr(front->aperture + tolerance)) return (CameraEvaluation){};
+    if (!front->radius) {
+        if (cf_fabs(p.z - front->z) > tolerance) return (CameraEvaluation){};
+        p.z = front->z;
+    } else {
+        Float r = cf_fabs(front->radius);
+        Vec3f op = vec3(p.x, p.y, (p.z - front->z) + front->radius);
+        Float length = v3_len(op);
+        if (!(length > 0) || cf_fabs(length - r) > tolerance || op.z * front->radius < 0)
+            return (CameraEvaluation){};
+        p = v3_add(p, v3_scale(op, (r - length) / length));
+    }
+    return realistic_front_eval(cam, p, w, ray.time);
+}
+
 SampledSpectrum pbrt_camera_we(const PbrtCamera *cam, Ray ray, Vec2f *out_p_raster) {
-    if (!cam || cam->kind != PBRT_CAM_PERSPECTIVE) return spec_zero();
-
-    Vec3f cam_fwd = pbrt_anim_xf_vec(&cam->render_from_camera, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), ray.time);
-    Float cos_theta = v3_dot(ray.d, cam_fwd);
-    if (cos_theta <= cam->cos_total_width) return spec_zero();
-
-    Float t_focus = (cam->lens_radius > PBRT_F(0.0) ? cam->focal_distance : PBRT_F(1.0)) / cos_theta;
-    Vec3f p_focus = ray_at(ray, t_focus);
-    Vec3f p_cam = pbrt_anim_xf_inv_point(&cam->render_from_camera, p_focus, ray.time);
-    Vec3f p_raster = xf_inv_point(&cam->camera_from_raster, p_cam);
-
-    if (out_p_raster) *out_p_raster = vec2(p_raster.x, p_raster.y);
-
-    Bounds2f sb = pbrt_film_sample_bounds(cam->film);
-    if (p_raster.x < sb.pmin.x || p_raster.x > sb.pmax.x ||
-        p_raster.y < sb.pmin.y || p_raster.y > sb.pmax.y)
-        return spec_zero();
-
-    Float lens_area = (cam->lens_radius != PBRT_F(0.0)) ? (PBRT_PI * cam->lens_radius * cam->lens_radius) : PBRT_F(1.0);
-    Float c2 = cos_theta * cos_theta;
-    return spec_splat(PBRT_F(1.0) / (cam->area_z1 * lens_area * c2 * c2));
+    CameraEvaluation eval = camera_evaluate(cam, ray, 0);
+    if (out_p_raster) *out_p_raster = eval.raster;
+    return spec_splat(eval.importance);
 }
 
 void pbrt_camera_pdf_we(const PbrtCamera *cam, Ray ray, Float *out_pdf_pos, Float *out_pdf_dir) {
-    if (out_pdf_pos) *out_pdf_pos = PBRT_F(0.0);
-    if (out_pdf_dir) *out_pdf_dir = PBRT_F(0.0);
-    if (!cam || cam->kind != PBRT_CAM_PERSPECTIVE) return;
+    CameraEvaluation eval = camera_evaluate(cam, ray, 0);
+    if (out_pdf_pos) *out_pdf_pos = eval.pdf_pos;
+    if (out_pdf_dir) *out_pdf_dir = eval.pdf_dir;
+}
 
-    Vec3f cam_fwd = pbrt_anim_xf_vec(&cam->render_from_camera, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), ray.time);
-    Float cos_theta = v3_dot(ray.d, cam_fwd);
-    if (cos_theta <= cam->cos_total_width) return;
-
-    Float t_focus = (cam->lens_radius > PBRT_F(0.0) ? cam->focal_distance : PBRT_F(1.0)) / cos_theta;
-    Vec3f p_focus = ray_at(ray, t_focus);
-    Vec3f p_cam = pbrt_anim_xf_inv_point(&cam->render_from_camera, p_focus, ray.time);
-    Vec3f p_raster = xf_inv_point(&cam->camera_from_raster, p_cam);
-
-    Bounds2f sb = pbrt_film_sample_bounds(cam->film);
-    if (p_raster.x < sb.pmin.x || p_raster.x > sb.pmax.x ||
-        p_raster.y < sb.pmin.y || p_raster.y > sb.pmax.y)
-        return;
-
-    Float lens_area = (cam->lens_radius != PBRT_F(0.0)) ? (PBRT_PI * cam->lens_radius * cam->lens_radius) : PBRT_F(1.0);
-    if (out_pdf_pos) *out_pdf_pos = PBRT_F(1.0) / lens_area;
-    if (out_pdf_dir) *out_pdf_dir = PBRT_F(1.0) / (cam->area_z1 * cos_theta * cos_theta * cos_theta);
+static Vec3f realistic_sample_front(const PbrtFrontElement *front, Vec2f u) {
+    Vec2f d = pbrt_sample_uniform_disk_concentric(u);
+    if (!front->radius) return vec3(front->aperture * d.x, front->aperture * d.y, front->z);
+    // Area on a spherical cap is uniform in height.
+    Float s = front->height * v2_len_sq(d);
+    Float k = cf_safe_sqrt(front->height * (2 * cf_fabs(front->radius) - s));
+    return vec3(d.x * k, d.y * k, front->z - cf_copysign(s, front->radius));
 }
 
 bool pbrt_camera_sample_wi(const PbrtCamera *cam, Vec3f p_ref, Vec3f n_ref,
                            Float time, Vec2f u, PbrtCameraWiSample *out_sample) {
     (void)n_ref;
-    if (!cam || !out_sample || cam->kind != PBRT_CAM_PERSPECTIVE) return false;
+    if (!cam || !cam->film || !out_sample) return false;
+    Transform to_render = pbrt_anim_xf_interpolate(&cam->render_from_camera, time);
+    Vec3f local = vec3(0, 0, 0), n = xf_vec(&to_render, vec3(0, 0, 1));
+    bool delta = cam->kind == PBRT_CAM_ORTHOGRAPHIC && cam->lens_radius <= 0;
+    if (delta) {
+        Vec3f p = xf_inv_point(&to_render, p_ref);
+        if (!(p.z > 0)) return false;
+        local = vec3(p.x, p.y, 0);
+        n = v3_norm(n);
+    } else if (cam->kind == PBRT_CAM_REALISTIC) {
+        if (!(cam->front.area > 0)) return false;
+        local = realistic_sample_front(&cam->front, u);
+        n = v3_norm(xf_normal(&to_render, realistic_front_normal(&cam->front, local)));
+    } else if (cam->kind != PBRT_CAM_SPHERICAL) {
+        Vec2f disk = v2_scale(pbrt_sample_uniform_disk_concentric(u), cam->lens_radius);
+        local = vec3(disk.x, disk.y, 0);
+        if (cam->kind == PBRT_CAM_ORTHOGRAPHIC)
+            n = v3_norm(cam->focal_distance < 0 ? v3_neg(n) : n);
+    }
 
-    Vec2f p_lens = v2_scale(pbrt_sample_uniform_disk_concentric(u), cam->lens_radius);
-    Vec3f p_lens_ren = pbrt_anim_xf_point(&cam->render_from_camera,
-                                          vec3(p_lens.x, p_lens.y, PBRT_F(0.0)), time);
-    Vec3f n_lens = v3_norm(pbrt_anim_xf_vec(&cam->render_from_camera,
-                                            vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), time));
+    Vec3f lens = xf_point(&to_render, local);
+    Vec3f wi = v3_neg(n);
+    Float pdf = 1;
+    if (!delta) {
+        wi = v3_sub(lens, p_ref);
+        Float dist2 = v3_len_sq(wi);
+        if (!(dist2 > 0) || !cf_isfinite(dist2)) return false;
+        Float dist = cf_sqrt(dist2);
+        wi = v3_div(wi, dist);
+        if (cam->kind == PBRT_CAM_SPHERICAL) {
+            n = v3_neg(wi);
+            pdf = dist2;
+        } else if (cam->kind == PBRT_CAM_PERSPECTIVE) {
+            Float cosine = v3_abs_dot_normal(wi, n);
+            if (!(cosine > 0)) return false;
+            pdf = dist * dist / (cosine * camera_lens_area(cam));
+        } else {
+            Float cosine = cam->kind == PBRT_CAM_REALISTIC ? -v3_dot_normal(wi, n) : -v3_dot(wi, n);
+            if (!(cosine > 0)) return false;
+            pdf = cam->kind == PBRT_CAM_REALISTIC ? dist2 / (cam->front.area * cosine)
+                : dist2 / (cosine * PBRT_PI * cf_sqr(cam->lens_radius));
+        }
+        if (!(pdf > 0) || !cf_isfinite(pdf)) return false;
+    }
 
-    Vec3f wi = v3_sub(p_lens_ren, p_ref);
-    Float dist = v3_len(wi);
-    if (dist <= PBRT_F(0.0)) return false;
-    wi = v3_div(wi, dist);
-
-    Float lens_area = (cam->lens_radius != PBRT_F(0.0)) ? (PBRT_PI * cam->lens_radius * cam->lens_radius) : PBRT_F(1.0);
-    Float abs_cos = v3_abs_dot(n_lens, wi);
-    if (abs_cos <= PBRT_F(0.0)) return false;
-    Float pdf = (dist * dist) / (abs_cos * lens_area);
-
-    Vec2f p_raster = vec2(PBRT_F(0.0), PBRT_F(0.0));
-    Ray cam_ray = ray_make(p_lens_ren, v3_neg(wi), time, cam->medium_id);
-    SampledSpectrum Wi = pbrt_camera_we(cam, cam_ray, &p_raster);
-    if (spec_is_zero(Wi)) return false;
-
-    out_sample->Wi = Wi;
-    out_sample->wi = wi;
-    out_sample->pdf = pdf;
-    out_sample->p_raster = p_raster;
-    out_sample->p_lens = p_lens_ren;
-    out_sample->n_lens = n_lens;
-    out_sample->time = time;
-    out_sample->medium_id = cam->medium_id;
+    // Preserve the sampled cap point instead of projecting it across a thin mask edge.
+    CameraEvaluation eval = cam->kind == PBRT_CAM_REALISTIC
+        ? realistic_front_eval(cam, local, camera_normalize(xf_inv_vec(&to_render, v3_neg(wi))), time)
+        : camera_evaluate(cam, ray_make(lens, v3_neg(wi), time, cam->medium_id), u.x);
+    if (!(eval.importance > 0)) return false;
+    *out_sample = (PbrtCameraWiSample){
+        .Wi = spec_splat(eval.importance), .wi = wi, .pdf = pdf, .pdf_dir = eval.pdf_dir,
+        .p_raster = eval.raster, .p_lens = lens, .n_lens = n, .time = time, .medium_id = cam->medium_id
+    };
     return true;
 }
 

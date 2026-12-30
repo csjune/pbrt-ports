@@ -387,6 +387,51 @@ static Float alpha_second_root(void *ctx, i32 id, Vec2f uv, i32 face) {
     return uv.x > PBRT_F(0.5) ? PBRT_F(1.0) : PBRT_F(0.0);
 }
 
+static void test_extreme_surface_frames(void) {
+    const i32 limit = sizeof(Float) == 4 ? 62 : 510;
+    for (i32 sign = -1; sign <= 1; sign += 2) {
+        Float r = cf_ldexp(1, limit * sign);
+        PbrtSphere s = pbrt_sphere_make(xf_identity(), false, r, -r, r, 360);
+        Vec3f dirs[] = {vec3(1, 0, 0), vec3(PBRT_F(.6), PBRT_F(.8), 0), vec3(0, 0, 1)};
+        for (usize i = 0; i < ARRAY_LEN(dirs); ++i) {
+            Ray ray = ray_make(vec3(0, 0, 0), dirs[i], 0, -1);
+            SurfaceInteraction si = {}, boundary = {};
+            Float t = 0, tb = 0;
+            EXPECT_TRUE(pbrt_sphere_intersect(&s, ray, PBRT_INF, nullptr, nullptr, -1, 0, &si, &t));
+            EXPECT_TRUE(v3_len(v3_sub(si.n, dirs[i])) < pbrt_gamma(32));
+            EXPECT_TRUE(cf_fabs(v3_len(si.dndv) - PBRT_PI) < 4 * pbrt_gamma(32));
+            EXPECT_TRUE(pbrt_sphere_intersect_interface(&s, ray, PBRT_INF, &boundary, &tb));
+            EXPECT_TRUE(t == tb && v3_dist_sq(si.n, boundary.n) == 0);
+        }
+    }
+}
+
+static void test_bilinear_shadow_scale(void) {
+    const i32 limit = sizeof(Float) == 4 ? 80 : 560;
+    const Float scales[] = {cf_ldexp(1, -limit), 1, 512, 1024, cf_ldexp(1, limit)};
+    for (usize i = 0; i < ARRAY_LEN(scales); ++i) {
+        for (int mode = 0; mode < 3; ++mode) {
+            Float size = mode == 0 ? 1 : scales[i];
+            Float speed = mode == 1 ? 1 : scales[i];
+            Vec3f a = v3_scale(vec3(.5, -.5, 3), size), b = v3_scale(vec3(1.5, -.5, 3), size);
+            Vec3f c = v3_scale(vec3(.5, .5, 3), size), d = v3_scale(vec3(1.5, .5, 3), size);
+            Ray r = ray_make(vec3(0, 0, 4 * size), vec3(speed, 0, -speed), 0, -1);
+            Float t = size / speed;
+            PbrtBLPHit hit = {};
+            EXPECT_TRUE(!pbrt_intersect_blp_raw(r, t, a, b, c, d, nullptr));
+            EXPECT_TRUE(pbrt_intersect_blp_raw(r, pbrt_next_float_up(t), a, b, c, d, &hit));
+            EXPECT_TRUE(hit.t == t && hit.uv.x == .5 && hit.uv.y == .5);
+        }
+        // Dropping the first root as a self-hit must not drop the second.
+        Float speed = scales[i];
+        Ray r = ray_make(vec3(.25, .25, .0625), vec3_splat(speed), 0, -1);
+        PbrtBLPHit hits[2] = {};
+        EXPECT_EQ_I64(pbrt_intersect_blp_raw_all(r, 1 / speed, vec3(0, 0, 0), vec3(1, 0, 0),
+                                                  vec3(0, 1, 0), vec3(1, 1, 1), hits), 1);
+        EXPECT_TRUE(hits[0].t * speed == .5 && hits[0].uv.x == .75);
+    }
+}
+
 static void test_analytic_shapes_and_blp(void) {
     PbrtRNG rng = pbrt_rng_make(202, 7);
 
@@ -2060,6 +2105,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_collapsed_uv_normal_derivatives);
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
+    TEST_RUN(bilinear_shadow_scale);
+    TEST_RUN(extreme_surface_frames);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
     TEST_RUN(cwbvh8_worker_order);

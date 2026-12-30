@@ -1688,7 +1688,7 @@ fn stageSampleMedium(
                     }
                     var L_em = spec.specZero();
                     st.bb_cache.ready = false;
-                    const dt = med.deltaTrackAchromaticAcc(
+                    const dt = med.nanovdb.deltaTrackPath(
                         ray,
                         t_hit,
                         u_dist,
@@ -1698,8 +1698,10 @@ fn stageSampleMedium(
                         &st.bb_cache,
                         &swl,
                         depth < ctx.max_depth,
+                        true,
                         beta,
-                        1.0 / ru_avg,
+                        r_u,
+                        &r_l,
                         &L_em,
                     );
                     if (dt.status != .not_eligible) {
@@ -1714,7 +1716,7 @@ fn stageSampleMedium(
                             if (depth < ctx.max_depth and scq.count < st.cap) {
                                 const si_idx: usize = @intCast(scq.count);
                                 scq.count += 1;
-                                scq.p[si_idx] = ray.at(dt.t);
+                                scq.p[si_idx] = dt.p;
                                 scq.wo[si_idx] = ray.d.neg();
                                 scq.time[si_idx] = ray.time;
                                 scq.g[si_idx] = dt.g;
@@ -1728,8 +1730,6 @@ fn stageSampleMedium(
                             }
                             continue;
                         }
-                        // .unscattered: achromatic null-scattering leaves beta/r_u invariant and scales r_l
-                        r_l = r_l * spec.specSplat(dt.rl_scale);
                         if (!specIsFiniteAndNonzero(beta) or !specIsFiniteAndNonzero(r_u)) {
                             continue;
                         }

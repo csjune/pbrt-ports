@@ -22,7 +22,7 @@ const SampledWavelengths = spec.SampledWavelengths;
 const PiecewiseLinear2D = sampling.PiecewiseLinear2D;
 
 inline fn fastExpFloat(x: Float) Float {
-    return @floatCast(vm.fastExp(@floatCast(x)));
+    return vm.fastExp(x);
 }
 
 // ============================================================================

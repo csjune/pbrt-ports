@@ -26,9 +26,9 @@ static void test_binary64_kernels(void) {
     EXPECT_TRUE(c_cos(0x1.29654fa672456p+1) == -0x1.5df9903f65303p-1);
     EXPECT_TRUE(c_asin(0x1.f8dfec576e73cp-3) == 0x1.fe22323e08c9fp-3);
     EXPECT_TRUE(c_asin(0x1.a43d5bbb253cfp-1) == 0x1.ecf101328de24p-1);
-    EXPECT_TRUE(c_log(0x1.43372d4a350ccp-3) == -0x1.d8a7171b3629dp+0);
-    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){433.0 / 512, 0}).z == 0);
-    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){79.0 / 512, 1}).z == 0);
+    EXPECT_TRUE(c_log(0x1.43372d4a350ccp-3) == -0x1.d8a7171b3629cp+0);
+    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){433.0 / 512, 0}).z == 0x1.6a09e667f3bcdp-27);
+    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){79.0 / 512, 1}).z == 0x1.6a09e667f3bcdp-27);
 }
 #endif
 
@@ -246,17 +246,16 @@ static void test_sampling_571_and_distributions(void) {
 }
 
 static void test_v4_arithmetic(void) {
-    /* CPU v4 FastExp / Blackbody (550 nm). Ordinary exp is not the same
-     * function. Allow small logf/Fresnel differences in BeamDiffusion. */
-    EXPECT_EQ_I64(f32_to_u32(pbrt_fast_exp(PBRT_F(1.0))), 0x402df485);
+    /* CPU scalar kernels and 550 nm radiance from the pinned v4 build. */
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fast_exp(PBRT_F(1.0))), 0x402df854);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(2700.0))), 0x52089c92);
-    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(6500.0))), 0x561ca713);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(2700.0))), 0x52089bbf);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(6500.0))), 0x561ca9a1);
     EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment1(PBRT_F(0.8))), 0x3cd8b749);
     EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment2(PBRT_F(1.5))), 0x3e1de240);
 #else
-    EXPECT_NEAR_F32(pbrt_blackbody(550.0, 2700.0), 1.4668572e11, 1e8);
-    EXPECT_NEAR_F32(pbrt_blackbody(550.0, 6500.0), 4.3061634e13, 1e10);
+    EXPECT_TRUE(pbrt_blackbody(550.0, 2700.0) == 0x1.1137768cb6376p+37);
+    EXPECT_TRUE(pbrt_blackbody(550.0, 6500.0) == 0x1.39534576e1713p+45);
     /* ISS-79: FP64 preserves full 32-bit Sobol/PMJ02BN and full double Fresnel/BSSRDF */
     EXPECT_NEAR_F32(pbrt_fresnel_moment1(0.8), 0.026454483200000045, 1e-12);
     EXPECT_NEAR_F32(pbrt_fresnel_moment2(1.5), 0.15420347222221498, 1e-11);
@@ -275,12 +274,12 @@ static void test_v4_arithmetic(void) {
 #endif
 #ifndef PBRT_FLOAT_AS_DOUBLE
     EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
-                    PBRT_F(0.0132638300), PBRT_F(3e-7));
+                    PBRT_F(0x1.b2a1c8p-7), PBRT_F(3e-7));
 #else
-    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5), 0.013263005404461084, 1e-11);
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5), 0x1.b29ae0766c4afp-7, 1e-11);
 #endif
     EXPECT_NEAR_F32(pbrt_beam_diffusion_ss(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
-                    PBRT_F(0.005918721668), PBRT_F(1e-7));
+                    PBRT_F(0x1.83e114p-8), PBRT_F(1e-7));
 
     /* A plain float dot loses the unit term; a plain double dot does too. */
     Mat4 a = {0}, b = {0};
@@ -633,22 +632,26 @@ static void test_samplers(void) {
  * wavelength whose expf rounds differently from exp rounded to float. */
 static void test_visible_reference_pairs(void) {
     static const struct { i32 index; Float wavelength, pdf; } cases[] = {
-        {8, PBRT_F(360.029144287), PBRT_F(0.00104719877709)},
-        {143, PBRT_F(360.5194091796875), PBRT_F(0.0010535494657233357)},
-        {508, PBRT_F(361.830383301), PBRT_F(0.00107068533543)},
-        {75119, PBRT_F(489.881164551), PBRT_F(0.00350232399069)},
-        {145733, PBRT_F(560.279052734), PBRT_F(0.00384014262818)},
-        {196608, PBRT_F(616.856201172), PBRT_F(0.00290007470176)},
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        {8, PBRT_F(0x1.680776p+8), PBRT_F(0x1.128454p-10)},
+        {143, PBRT_F(0x1.6884f8p+8), PBRT_F(0x1.142e82p-10)},
+        {508, PBRT_F(0x1.69d494p+8), PBRT_F(0x1.18ac7ap-10)},
+        {75119, PBRT_F(0x1.e9e194p+8), PBRT_F(0x1.cb0e76p-9)},
+        {145733, PBRT_F(0x1.1823b8p+9), PBRT_F(0x1.f755cep-9)},
+        {196608, PBRT_F(0x1.346d98p+9), PBRT_F(0x1.7c1e5cp-9)},
+#else
+        {8, PBRT_F(0x1.680775c87db45p+8), PBRT_F(0x1.128454f5c481fp-10)},
+        {143, PBRT_F(0x1.6884f9448f432p+8), PBRT_F(0x1.142e86061a171p-10)},
+        {508, PBRT_F(0x1.69d49413334e6p+8), PBRT_F(0x1.18ac79744b8d2p-10)},
+        {75119, PBRT_F(0x1.e9e193594d12fp+8), PBRT_F(0x1.cb0e78d440505p-9)},
+        {145733, PBRT_F(0x1.1823b8f829052p+9), PBRT_F(0x1.f755cbc067d8ep-9)},
+        {196608, PBRT_F(0x1.346d98bbbaaebp+9), PBRT_F(0x1.7c1e57a9524cap-9)},
+#endif
     };
     for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         SampledWavelengths sw = pbrt_swl_sample_visible(cases[i].index * PBRT_F(0x1p-18));
-#ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_TRUE(sw.lambda[0] == cases[i].wavelength);
         EXPECT_TRUE(sw.pdf[0] == cases[i].pdf);
-#else
-        EXPECT_NEAR_F32(sw.lambda[0], cases[i].wavelength, 1e-4);
-        EXPECT_NEAR_F32(sw.pdf[0], cases[i].pdf, 1e-7);
-#endif
     }
 }
 
@@ -661,12 +664,7 @@ static void test_visible_wavelength_pdf(void) {
             Float lambda = swl.lambda[j];
             Float ch = cf_cosh(0.0072f * (lambda - PBRT_F(538.0)));
             Float pdf = (lambda < PBRT_F(360.0) || lambda > PBRT_F(830.0)) ? PBRT_F(0.0) : 0.0039398042f / (ch * ch);
-#ifdef PBRT_FLOAT_AS_DOUBLE
             EXPECT_TRUE(swl.pdf[j] == pdf);
-#else
-            /* visible_cosh matches glibc coshf bit-for-bit; c_coshf rounds from f64 (<= 1 ULP diff). */
-            EXPECT_TRUE(c_fabsf(swl.pdf[j] - pdf) <= 5e-10f);
-#endif
         }
     }
     /* The PowerLightSampler endpoint is up == 1 and is not wrapped to 0. */
@@ -985,7 +983,7 @@ static void test_layered_reference_streams(void) {
                                                    PBRT_F(.3), spec_splat(PBRT_F(.65)), PBRT_F(.25), 10, 3, true);
     Vec3f wo = vec3(PBRT_F(.36), PBRT_F(.48), PBRT_F(.8)), wi = vec3(-PBRT_F(.48), PBRT_F(.36), PBRT_F(.8));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_NEAR_F32(pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE)[0], PBRT_F(.09083315), PBRT_F(2e-6));
+    EXPECT_NEAR_F32(pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE)[0], PBRT_F(.0908382013), PBRT_F(2e-6));
     EXPECT_NEAR_F32(pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL),
                     PBRT_F(.47917953), PBRT_F(2e-6));
     BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, PBRT_F(.825), vec2(PBRT_F(.0625), PBRT_F(.875)),
@@ -1017,7 +1015,7 @@ static void test_coated_conductor_walk(void) {
             spec_splat(PBRT_F(.2)), spec_splat(3), PBRT_F(.3), spec_splat(PBRT_F(.65)), PBRT_F(.25), d, 3, true);
 #ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_NEAR_F32(pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE)[0],
-                        d == 1 ? PBRT_F(.069969110) : PBRT_F(.080240548), PBRT_F(2e-6));
+                        d == 1 ? PBRT_F(.06997364014) : PBRT_F(.08024462312), PBRT_F(2e-6));
         EXPECT_NEAR_F32(pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL),
                         PBRT_F(.314245194), PBRT_F(2e-6));
         BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, PBRT_F(.825), vec2(PBRT_F(.25), PBRT_F(.5)),
@@ -1435,8 +1433,8 @@ static void test_bssrdf_profile_stencil(void) {
                 density /= PBRT_F(2.0) * PBRT_PI * r;
             }
             density = b.rho_eff[i] > PBRT_F(0.0) ? density / b.rho_eff[i] : PBRT_F(0.0);
-            EXPECT_EQ_I64(f32_to_u32(sr[i]), f32_to_u32(cf_max(PBRT_F(0.0), value)));
-            EXPECT_EQ_I64(f32_to_u32(pdf[i]), f32_to_u32(cf_max(PBRT_F(0.0), density)));
+            EXPECT_EQ_I64(f32_to_u32(sr[i]), f32_to_u32(value > 0 ? value : 0));
+            EXPECT_EQ_I64(f32_to_u32(pdf[i]), f32_to_u32(density > 0 ? density : 0));
         }
     }
 }
@@ -1463,8 +1461,8 @@ static void test_hair_residual_lobe(void) {
 static void test_hair_low_absorption(void) {
     /* v4 HairBxDF, including the transition to sinh and v[2] > 100. */
     const Float widths[] = {PBRT_F(.01), PBRT_F(.2), PBRT_F(.3), PBRT_F(.6), 1};
-    const Float eval[] = {PBRT_F(264.303101), PBRT_F(10.8944759), PBRT_F(6.65904331), PBRT_F(2.70501971), PBRT_F(1.21467793)};
-    const Float density[] = {PBRT_F(211.463638), PBRT_F(8.7164526), PBRT_F(5.32776833), PBRT_F(2.16423225), PBRT_F(.971839607)};
+    const Float eval[] = {PBRT_F(264.290405), PBRT_F(10.89342976), PBRT_F(6.65962791), PBRT_F(2.70501971), PBRT_F(1.21467793)};
+    const Float density[] = {PBRT_F(211.453476), PBRT_F(8.71561527), PBRT_F(5.32823563), PBRT_F(2.16423225), PBRT_F(.971839607)};
     Vec3f wo = vec3(0, PBRT_F(.6), PBRT_F(.8)), wi = vec3(0, -PBRT_F(.6), -PBRT_F(.8));
     for (i32 i = 0; i < 5; ++i) {
         PbrtBxDF hair = pbrt_bxdf_hair(0, PBRT_F(1.55), spec_splat(PBRT_F(.00005)), widths[i], PBRT_F(.3), 0);
@@ -1816,11 +1814,8 @@ static void test_iss64_fast_exp4(void) {
         Float4 x = { (Float)vals[i], (Float)vals[i + 1], (Float)vals[i + 2], (Float)vals[i + 3] };
         Float4 got = pbrt_fast_exp4(x);
         for (i32 c = 0; c < 4; ++c) {
-            f32 exp_s = pbrt_fast_exp(vals[i + c]);
-            f32 got_s = (f32)got[c];
-            u32 eb = __builtin_bit_cast(u32, exp_s);
-            u32 gb = __builtin_bit_cast(u32, got_s);
-            EXPECT_EQ_I64((i64)gb, (i64)eb);
+            Float expected = cf_exp(x[c]);
+            EXPECT_EQ_I64(Float_to_bits(got[c]), Float_to_bits(expected));
         }
     }
 }

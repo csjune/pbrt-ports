@@ -31,8 +31,8 @@ Float pbrt_beam_diffusion_ms(Float sigma_s, Float sigma_a, Float g, Float eta, F
     Float Ed = PBRT_F(0.0);
 
     for (i32 i = 0; i < n_samples; ++i) {
-        Float u = ((Float)i + PBRT_F(0.5)) / n_samples;
-        Float zr = -cf_log(PBRT_F(1.0) - u) / sigmap_t;
+        Float u = (i + 0.5f) / n_samples;
+        Float zr = -cf_log1p(-u) / sigmap_t;
         Float zv = -zr + PBRT_F(2.0) * ze;
         Float dr = cf_sqrt(r2 + zr * zr);
         Float dv = cf_sqrt(r2 + zv * zv);
@@ -58,8 +58,8 @@ Float pbrt_beam_diffusion_ss(Float sigma_s, Float sigma_a, Float g, Float eta, F
     const i32 n_samples = 100;
     Float Ess = PBRT_F(0.0);
     for (i32 i = 0; i < n_samples; ++i) {
-        Float u = ((Float)i + PBRT_F(0.5)) / n_samples;
-        Float ti = t_crit - cf_log(PBRT_F(1.0) - u) / sigma_t;
+        Float u = (i + 0.5f) / n_samples;
+        Float ti = t_crit - cf_log1p(-u) / sigma_t;
         Float d = cf_sqrt(r * r + ti * ti);
         Float cos_to = ti / d;
         Float hg = pbrt_hg_p(cos_to, g);

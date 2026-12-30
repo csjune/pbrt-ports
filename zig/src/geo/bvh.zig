@@ -4093,6 +4093,8 @@ const InstRayResult = struct {
     xf: Transform,
 };
 
+// Child intersections test the transformed limit before rounding t.
+// The parent only restores the offset, even if t rounded above the limit.
 inline fn transformHotInstanceRay(
     anim_xforms: []const AnimatedTransform,
     inst: *const HotInstance,
@@ -4278,9 +4280,7 @@ fn intersectGenericPrim(
                 return inst.blas.intersectP(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u);
             }
             const inst_hit = inst.blas.intersect(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u) orelse return false;
-            const t_world = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
-            if (!(t_world <= cur_tmax.*)) return false;
-            cur_tmax.* = t_world;
+            cur_tmax.* = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
             const osi = out_si.?;
             osi.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
             shapes.roundHitBounds(&osi.p, &osi.p_err);
@@ -4484,14 +4484,11 @@ fn bvhLeafExtClosest(
                 const ir = transformHotInstanceRay(bvh.anim_xforms, inst, ray.*, cur_tmax.*);
                 if (!(ir.tmax_obj > 0.0)) continue;
                 if (inst.blas.intersect(ir.obj_ray, ir.tmax_obj, alpha_fn, alpha_ctx, alpha_u)) |inst_hit| {
-                    const t_world = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
-                    if (t_world <= cur_tmax.*) {
-                        cur_tmax.* = t_world;
-                        hit.kind = .materialized;
-                        out_si.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
-                        shapes.roundHitBounds(&out_si.p, &out_si.p_err);
-                        applyInstanceOverrides(out_si, inst);
-                    }
+                    cur_tmax.* = Transform.restoreRayParameter(inst_hit.t_hit, ir.dt);
+                    hit.kind = .materialized;
+                    out_si.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
+                    shapes.roundHitBounds(&out_si.p, &out_si.p_err);
+                    applyInstanceOverrides(out_si, inst);
                 }
             }
         },
@@ -6228,6 +6225,27 @@ test "rounded triangle distance updates the limit within one packet" {
             try t.expectEqual(-sign, hit.si.n.z);
             try t.expect(bvh.intersectP(ray, z, alphaEval, &opacity, 0.5));
             try t.expect(!bvh.intersectP(ray, vm.nextFloatDown(z), alphaEval, &opacity, 0.5));
+
+            // Exercise both an instance-only leaf and a mixed leaf. The extra
+            // triangle has the same bounds but sets the initial limit to z
+            // exactly, even when the ray starts with an infinite limit.
+            var q = [_]Vec3{ Vec3.init(-sign, -5, z), Vec3.init(12 * sign, -3, z), Vec3.init(2 * sign, 12, z) };
+            var first_face = [_]i32{77};
+            var first = TriangleMesh{ .p = &q, .indices = &indices, .face_indices = &first_face, .n_verts = 3, .n_tris = 1 };
+            for ([_]bool{ false, true }) |mixed| {
+                var tb = BVHBuilder.init();
+                if (mixed) _ = try tb.addTrimesh(alloc, &first, 8, -1, -1, -1, alpha);
+                _ = try tb.addInstance(alloc, &.{ .blas = &bvh, .render_from_obj = Transform.identity() });
+                var tlas = try tb.buildConsume(alloc);
+                defer tlas.deinit(alloc);
+                try t.expectEqual(mixed, tlas.generic_refs.len != 0);
+                const limit = if (mixed) std.math.inf(Float) else z;
+                try t.expect(tlas.intersectP(ray, limit, alphaEval, &opacity, 0.5));
+                const outer = tlas.intersect(ray, limit, alphaEval, &opacity, 0.5) orelse return error.TestUnexpectedResult;
+                try t.expectEqual(t2, outer.t_hit);
+                try t.expectEqual(@as(i32, 102), outer.si.face_index);
+                try t.expect(tlas.intersect(ray, vm.nextFloatDown(z), alphaEval, &opacity, 0.5) == null);
+            }
             if (alpha == 0) {
                 opacity = 0;
                 try t.expect(bvh.intersect(ray, z, alphaEval, &opacity, 0.5) == null);

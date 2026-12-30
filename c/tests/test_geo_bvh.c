@@ -1469,6 +1469,32 @@ static void test_cwbvh8_rounded_triangle_limit(void) {
             EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5)));
             EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, ray, pbrt_next_float_down(z),
                                                alpha_const_eval, &opacity, PBRT_F(0.5)));
+
+            // Exercise both an instance-only leaf and a mixed leaf. The extra
+            // triangle has the same bounds but sets the initial limit to z
+            // exactly, even when the ray starts with an infinite limit.
+            Vec3f q[] = {vec3(-sign, -5, z), vec3(12 * sign, -3, z), vec3(2 * sign, 12, z)};
+            i32 first_face = 77;
+            PbrtTriangleMesh first = {.p = q, .indices = indices, .face_indices = &first_face, .n_verts = 3, .n_tris = 1};
+            PbrtBVHInstance inst = {.blas = &bvh, .render_from_obj = xf_identity(),
+                                    .material_override = -1, .area_light_override = -1};
+            for (int mixed = 0; mixed <= 1; ++mixed) {
+                PbrtBVHBuilder tb;
+                pbrt_bvh_builder_init(&tb);
+                if (mixed) pbrt_bvh_builder_add_trimesh(&tb, &first, 8, -1, -1, -1, alpha);
+                pbrt_bvh_builder_add_instance(&tb, &inst);
+                PbrtBVH tlas = {};
+                EXPECT_TRUE(pbrt_bvh_build(&tb, &tlas));
+                pbrt_bvh_builder_destroy(&tb);
+                EXPECT_TRUE((tlas.n_generic_prims != 0) == mixed);
+                Float limit = mixed ? PBRT_INF : z;
+                EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, ray, limit, alpha_const_eval, &opacity, PBRT_F(0.5)));
+                EXPECT_TRUE(pbrt_bvh_intersect(&tlas, ray, limit, alpha_const_eval, &opacity, PBRT_F(0.5), &si, &t));
+                EXPECT_TRUE(t == t2 && si.face_index == 102);
+                EXPECT_TRUE(!pbrt_bvh_intersect(&tlas, ray, pbrt_next_float_down(z),
+                                                alpha_const_eval, &opacity, PBRT_F(0.5), &si, &t));
+                pbrt_bvh_destroy(&tlas);
+            }
             if (alpha == 0) {
                 opacity = 0;
                 EXPECT_TRUE(!pbrt_bvh_intersect(&bvh, ray, z, alpha_const_eval, &opacity, PBRT_F(0.5), &si, &t));

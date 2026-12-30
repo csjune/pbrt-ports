@@ -3359,6 +3359,8 @@ PBRT_INLINE u32 eval_cwbvh8_node_fast(
 }
 #endif
 
+// Child intersections test the transformed limit before rounding t.
+// The parent only restores the offset, even if t rounded above the limit.
 PBRT_INLINE Ray transform_hot_instance_ray(const PbrtBVH *bvh, const PbrtHotInstance *inst, Ray r,
                                            Float cur_tmax, Float *out_tmax_obj, Float *out_dt,
                                            Transform *out_xf) {
@@ -3490,9 +3492,7 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
         if (!pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj, alpha_fn, alpha_ctx, alpha_u,
                                 &inst_si, &t_obj))
             return false;
-        Float t_world = pbrt_restore_ray_parameter(t_obj, dt);
-        if (!(t_world <= *cur_tmax)) return false;
-        *cur_tmax = t_world;
+        *cur_tmax = pbrt_restore_ray_parameter(t_obj, dt);
         *out_si = xf_surface_interaction(&inst_xf, &inst_si);
         pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
         if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
@@ -3665,19 +3665,16 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
             if (pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj,
                                    alpha_fn, alpha_ctx, alpha_u,
                                    out_si ? &inst_si : nullptr, &t_obj)) {
-                Float t_world = pbrt_restore_ray_parameter(t_obj, dt);
-                if (t_world <= *cur_tmax) {
-                    *cur_tmax = t_world;
-                    hit->kind = BVH_HIT_MATERIALIZED;
-                    if (out_si) {
-                        *out_si = xf_surface_interaction(&inst_xf, &inst_si);
-                        pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
-                        if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
-                        if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
-                        if (inst->has_medium_override) {
-                            out_si->medium_inside  = inst->medium_inside;
-                            out_si->medium_outside = inst->medium_outside;
-                        }
+                *cur_tmax = pbrt_restore_ray_parameter(t_obj, dt);
+                hit->kind = BVH_HIT_MATERIALIZED;
+                if (out_si) {
+                    *out_si = xf_surface_interaction(&inst_xf, &inst_si);
+                    pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
+                    if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
+                    if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
+                    if (inst->has_medium_override) {
+                        out_si->medium_inside  = inst->medium_inside;
+                        out_si->medium_outside = inst->medium_outside;
                     }
                 }
             }

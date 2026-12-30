@@ -827,6 +827,23 @@ static void test_nvdb_cell_boundaries(void) {
         if (y == 39) (void)pbrt_rng_float(&expected);
         EXPECT_TRUE(actual.state == expected.state);
         EXPECT_TRUE(event.majorant == (y == 39 ? 6 : 0));
+        if (y == 39) {
+            // A forced null collision leaves Tr at 1/20. v4's 0.05f is
+            // equal to that value in FP32 and slightly larger in FP64.
+            const Float tr0 = PBRT_F(1.0) / 20;
+            SampledSpectrum tr = spec_splat(tr0), rl = spec_splat(1), ru = spec_zero();
+            actual = pbrt_rng_make(1, 2);
+            expected = actual;
+            (void)pbrt_rng_float(&expected);  // next distance
+            Float want = tr0;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+            want = pbrt_rng_float(&expected) < 0.75f ? 0 : 4 * tr0;
+#endif
+            if (want > 0) (void)pbrt_rng_float(&expected);  // overshoot
+            (void)pbrt_nvdb_sample_t_maj_shadow(&m, ray, cell / 1024, 0, &actual, &swl,
+                                               nullptr, &tr, &rl, &ru);
+            EXPECT_TRUE(tr[0] == want && actual.state == expected.state);
+        }
     }
 
     // A diagonal crosses three planes at once. Both zero-length segments

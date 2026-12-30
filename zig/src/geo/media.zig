@@ -1888,7 +1888,7 @@ pub const NanoVdbMedium = struct {
                     }
 
                     const Tr = T_ray / spec.specSplat(avg_r);
-                    if (spec.specMaxComp(Tr) < 0.05) {
+                    if (spec.specMaxComp(Tr) < @as(f32, 0.05)) {
                         const q: Float = 0.75;
                         if (rng.nextFloat() < q) {
                             T_ray = spec.specZero();
@@ -3404,6 +3404,22 @@ test "NanoVDB upper halo, simultaneous cell crossings and misses preserve the RN
         if (y == 39) _ = expected.nextFloat();
         try t.expectEqual(expected.state, actual.state);
         try t.expectEqual(@as(Float, if (y == 39) 6 else 0), event.majorant);
+        if (y == 39) {
+            // The forced null collision leaves Tr at 1/20. Only FP64
+            // puts it strictly below v4's promoted 0.05f threshold.
+            const tr0: Float = 1.0 / 20.0;
+            var tr = spec.specSplat(tr0);
+            var rl = spec.specSplat(1);
+            var ru = spec.specZero();
+            actual = PbrtRNG.init(1, 2);
+            expected = actual;
+            _ = expected.nextFloat(); // next distance
+            const want: Float = if (Float == f32) tr0 else if (expected.nextFloat() < 0.75) 0 else 4 * tr0;
+            if (want > 0) _ = expected.nextFloat(); // overshoot
+            _ = med.nanovdb.sampleTMajShadow(ray, cell / 1024, 0, &actual, &swl, null, &tr, &rl, &ru);
+            try t.expectEqual(want, tr[0]);
+            try t.expectEqual(expected.state, actual.state);
+        }
     }
     // Each of the two zero-length segments consumes one overshoot.
     var voxels: [8]Float = @splat(1);

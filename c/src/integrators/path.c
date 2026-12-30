@@ -586,7 +586,7 @@ static bool volpath_shadow_tmaj_cb(Vec3f p, PbrtMediumProps mp,
     }
 
     SampledSpectrum Tr = st->T_ray / spec_splat(avg_r);
-    if (spec_max_comp(Tr) < PBRT_F(0.05)) {
+    if (spec_max_comp(Tr) < 0.05f) {
         constexpr Float q = PBRT_F(0.75);
         if (pbrt_rng_float(st->rng) < q) {
             st->T_ray = spec_zero();

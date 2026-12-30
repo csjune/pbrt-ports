@@ -526,7 +526,7 @@ fn volpathShadowTMajCb(
     }
 
     const Tr = st.T_ray / spec.specSplat(avg_r);
-    if (spec.specMaxComp(Tr) < 0.05) {
+    if (spec.specMaxComp(Tr) < @as(f32, 0.05)) {
         const q: Float = 0.75;
         if (st.rng.nextFloat() < q) {
             st.T_ray = spec.specZero();

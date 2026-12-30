@@ -261,18 +261,25 @@ static void test_ply_extreme_edges(void) {
 static void test_hlbvh_morton_order(void) {
     // The far triangle puts both visible centroids in the same Morton cell.
     // SAH sorts them by x, whereas HLBVH must preserve their input order.
-    const char *methods[] = {"hlbvh", "sah"};
-    for (i32 i = 0; i < 2; ++i) {
+    const char *cell =
+        "\"point3 P\" [-1 -1 4 1 -1 4 0 1 4 "
+        "-0.75 -1 4 1.25 -1 4 0.25 1 4 "
+        "2047 -1 4 2049 -1 4 2048 1 4] "
+        "\"integer indices\" [0 1 2 3 4 5 6 7 8] "
+        "\"integer faceIndices\" [31 41 51]";
+    // Distinct treelets are ordered by the upper SAH split (x), not by
+    // the highest differing Morton bit (y), regardless of the leaf limit.
+    const char *upper =
+        "\"point3 P\" [-2 -1 4 1 -1 4 -0.5 1.5 4 "
+        "-1 -1.5 4 2 -1.5 4 0.5 1 4] "
+        "\"integer indices\" [0 1 2 3 4 5] "
+        "\"integer faceIndices\" [31 41]";
+    for (i32 i = 0; i < 4; ++i) {
         char src[768];
         c_snprintf(src, sizeof(src),
-            "Accelerator \"bvh\" \"string splitmethod\" \"%s\" \"integer maxnodeprims\" 1\n"
-            "WorldBegin\n"
-            "Shape \"trianglemesh\" \"point3 P\" ["
-            "-1 -1 4 1 -1 4 0 1 4 "
-            "-0.75 -1 4 1.25 -1 4 0.25 1 4 "
-            "2047 -1 4 2049 -1 4 2048 1 4] "
-            "\"integer indices\" [0 1 2 3 4 5 6 7 8] "
-            "\"integer faceIndices\" [31 41 51]\n", methods[i]);
+            "Accelerator \"bvh\" \"string splitmethod\" \"%s\" \"integer maxnodeprims\" %d\n"
+            "WorldBegin\nShape \"trianglemesh\" %s\n",
+            i == 1 ? "sah" : "hlbvh", i == 3 ? 255 : 1, i < 2 ? cell : upper);
         PbrtScene scene = {};
         PbrtSceneOptions opts = pbrt_scene_options_default();
         PbrtParseError err = {};

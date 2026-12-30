@@ -1634,6 +1634,16 @@ Integrator "path" "integer maxdepth" 0
             yield Case(f'tie/hlbvh/cell/{path}/{order}', h + pair + distant,
                        flags=opts, size=(1, 1), replay=True)
 
+    # Two different treelets tie. The upper SAH split is on x, whereas
+    # continuing the Morton descent would visit the lower y centroid first.
+    red = emitter('1 0 0', '-2 -1 4 1 -1 4 -0.5 1.5 4')
+    green = emitter('0 1 0', '-1 -1.5 4 2 -1.5 4 0.5 1 4')
+    for limit in (1, 255):
+        header = h.replace('"integer maxnodeprims" 1', f'"integer maxnodeprims" {limit}')
+        for path, opts in (('cpu', flags), ('wavefront', flags + WAVE)):
+            yield Case(f'tie/hlbvh/upper/{path}/{limit}', header + red + green,
+                       flags=opts, size=(1, 1), replay=True)
+
 
 def imported_instances():
     # Import inside an object uses the active instance's geometry list.

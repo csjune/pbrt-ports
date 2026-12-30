@@ -6112,6 +6112,45 @@ test "shared diagonal follows v4 equal-count and kd-tree edge order" {
     }
 }
 
+test "HLBVH keeps stable cells and orders distinct treelets by the upper SAH" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var indices = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    var faces = [_]i32{ 31, 41, 51 };
+    var cell = [_]Vec3{
+        Vec3.init(-1, -1, 4),    Vec3.init(1, -1, 4),    Vec3.init(0, 1, 4),
+        Vec3.init(-0.75, -1, 4), Vec3.init(1.25, -1, 4), Vec3.init(0.25, 1, 4),
+        Vec3.init(2047, -1, 4),  Vec3.init(2049, -1, 4), Vec3.init(2048, 1, 4),
+    };
+    // The upper split must use x even though the highest Morton bit uses y.
+    var upper = [_]Vec3{
+        Vec3.init(-2, -1, 4),   Vec3.init(1, -1, 4),   Vec3.init(-0.5, 1.5, 4),
+        Vec3.init(-1, -1.5, 4), Vec3.init(2, -1.5, 4), Vec3.init(0.5, 1, 4),
+    };
+    for (0..4) |i| {
+        const points: []Vec3 = if (i < 2) &cell else &upper;
+        const n = points.len / 3;
+        var mesh = TriangleMesh{
+            .p = points,
+            .indices = indices[0..points.len],
+            .face_indices = faces[0..n],
+            .n_verts = @intCast(points.len),
+            .n_tris = @intCast(n),
+        };
+        var builder = BVHBuilder.init();
+        defer builder.deinit(alloc);
+        _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+        var tree = try builder.buildWithOptions(alloc, .{
+            .split_method = if (i == 1) .sah else .hlbvh,
+            .max_prims_in_node = if (i == 3) 255 else 1,
+        });
+        defer tree.deinit(alloc);
+        const ray = Ray.init(Vec3.zero(), Vec3.init(0, 0, 1), 0, -1);
+        const hit = tree.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(i32, if (i == 0) 41 else 31), hit.si.face_index);
+    }
+}
+
 test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {
     const t = std.testing;
     const alloc = t.allocator;

@@ -1540,8 +1540,12 @@ fn check_blp_error_bounds(bvh_2: usize, warped: usize, saddle: usize) {
     let found: bool = hit == 1
     let pe: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
     let g6: f64 = float_bits.gamma(6)
-    let ex: f64 = g6 * 4.0
-    let ez: f64 = g6 * 0.5
+    // The half-width is measured after outward rounding about (0, 0, 1/8).
+    let ex = ffi.lml_next_double_up(g6 * 4.0)
+    let rz = g6 * 0.5
+    let lo = ffi.lml_next_double_down(0.125 - rz)
+    let hi = ffi.lml_next_double_up(0.125 + rz)
+    let ez = (hi - lo) * 0.5
     let xok: bool = pe.x == ex
     let offset: bool = found && (xok && (pe.z == ez))
     let ro: rec.Vec3f = linalg_shims.vec3_make(10.24993896484375, 0.24993896484375, 0.375)

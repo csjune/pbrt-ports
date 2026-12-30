@@ -145,6 +145,8 @@ declare void @pbrt_colorspace_init_builtins()
 declare i16 @lml_f32_to_half(float)
 declare float @lml_half_to_f32(i16)
 declare float @pbrt_gamma(i32) memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
+declare float @lml_next_float_up(float) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare void @pbrt_mat4_identity(ptr)
@@ -2577,8 +2579,17 @@ entry:
   %x = extractvalue %struct.Vec3f %pe, 0
   %z = extractvalue %struct.Vec3f %pe, 2
   %g6 = call float @pbrt_gamma(i32 6)
-  %ex = fmul float %g6, 4.0
-  %ez = fmul float %g6, 0.5
+  ; The center is (0, 0, 1/8). Point3fi::Error returns half the width
+  ; after rounding both endpoints outwards, including the zero coordinate.
+  %rx = fmul float %g6, 4.0
+  %rz = fmul float %g6, 0.5
+  %ex = call float @lml_next_float_up(float %rx)
+  %zlo = fsub float 0.125, %rz
+  %zhi = fadd float 0.125, %rz
+  %lo = call float @lml_next_float_down(float %zlo)
+  %hi = call float @lml_next_float_up(float %zhi)
+  %span = fsub float %hi, %lo
+  %ez = fmul float %span, 0.5
   %xok = fcmp oeq float %x, %ex
   %zok = fcmp oeq float %z, %ez
   %xyz = and i1 %xok, %zok

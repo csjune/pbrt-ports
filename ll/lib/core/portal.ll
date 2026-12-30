@@ -450,11 +450,56 @@ entry:
   ret float %mass
 }
 
+; Subtract the two integer boundaries before interpolating in y. Rounded
+; k/n coordinates would let a bright neighboring column affect this CDF.
+define internal double @column_prefix(ptr %sat, i64 %n, i64 %column, float %y) nounwind memory(read) {
+entry:
+  %yd = fpext float %y to double
+  %nf = uitofp i64 %n to double
+  %row = fmul double %yd, %nf
+  %j = fptoui double %row to i64
+  %jf = uitofp i64 %j to double
+  %dy = fsub double %row, %jf
+  %stride = add i64 %n, 1
+  %base = mul i64 %j, %stride
+  %index = add i64 %base, %column
+  %more = icmp ult i64 %j, %n
+  %step = select i1 %more, i64 %stride, i64 0
+  %p = getelementptr double, ptr %sat, i64 %index
+  %q = getelementptr double, ptr %p, i64 %step
+  %p1 = getelementptr double, ptr %p, i64 1
+  %q1 = getelementptr double, ptr %q, i64 1
+  %p0v = load double, ptr %p, align 8
+  %p1v = load double, ptr %p1, align 8
+  %q0v = load double, ptr %q, align 8
+  %q1v = load double, ptr %q1, align 8
+  %a = fsub double %p1v, %p0v
+  %b = fsub double %q1v, %q0v
+  %inv = fsub double 1.0, %dy
+  %lo = fmul double %inv, %a
+  %hi = fmul double %dy, %b
+  %sum = fadd double %lo, %hi
+  ret double %sum
+}
+
+define internal float @column_mass(ptr %sat, i64 %n, i64 %column, double %bottom, float %y) nounwind memory(read) {
+entry:
+  %top = call double @column_prefix(ptr %sat, i64 %n, i64 %column, float %y)
+  %sum = fsub double %top, %bottom
+  %nf = uitofp i64 %n to double
+  %area = fmul double %nf, %nf
+  %integral = fdiv double %sum, %area
+  %value = fptrunc double %integral to float
+  %mass = call float @llvm.maxnum.f32(float %value, float 0.0)
+  ret float %mass
+}
+
 ; Bisect the marginal or conditional CDF until both endpoints belong to
 ; one texel. Keep the CDFs at the endpoints to invert the last segment.
-define internal float @invert(ptr %sat, i64 %n, <4 x float> %bounds, float %total, float %u, i32 %axis) nounwind memory(read) {
+define internal float @invert(ptr %sat, i64 %n, <4 x float> %bounds, float %total, float %u, i32 %axis, i64 %selected, double %bottom) nounwind memory(read) {
 entry:
   %end = add i32 %axis, 2
+  %vertical = icmp eq i32 %axis, 1
   %nf = uitofp i64 %n to float
   %low = extractelement <4 x float> %bounds, i32 %axis
   %high = extractelement <4 x float> %bounds, i32 %end
@@ -477,10 +522,18 @@ search:
   %lt = fcmp olt float %mid, %hi
   %progress = and i1 %gt, %lt
   %again = and i1 %split, %progress
-  br i1 %again, label %step, label %finish
+  br i1 %again, label %choose, label %finish
+choose:
+  br i1 %vertical, label %conditional, label %marginal
+conditional:
+  %cy = call float @column_mass(ptr %sat, i64 %n, i64 %selected, double %bottom, float %mid)
+  br label %step
+marginal:
+  %region = insertelement <4 x float> %bounds, float %mid, i32 2
+  %cx = call float @mass(ptr %sat, i64 %n, <4 x float> %region)
+  br label %step
 step:
-  %region = insertelement <4 x float> %bounds, float %mid, i32 %end
-  %integral = call float @mass(ptr %sat, i64 %n, <4 x float> %region)
+  %integral = phi float [ %cy, %conditional ], [ %cx, %marginal ]
   %pm = fdiv float %integral, %total
   %left = fcmp ogt float %pm, %u
   %next_lo = select i1 %left, float %lo, float %mid
@@ -865,36 +918,20 @@ choose:
 draw:
   %ux = extractvalue %struct.Vec2f %u, 0
   %uy = extractvalue %struct.Vec2f %u, 1
-  %sx = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %total, float %ux, i32 0)
+  %sx = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %total, float %ux, i32 0, i64 0, double 0.0)
   %scaled = fmul float %sx, %nf
-  %down = call float @llvm.floor.f32(float %scaled)
-  %up = call float @llvm.ceil.f32(float %scaled)
-  %last_column = fsub float %nf, 1.0
-  %first = call float @llvm.minnum.f32(float %down, float %last_column)
-  %lower = fdiv float %first, %nf
-  %upper = fdiv float %up, %nf
-  %edge = fcmp oeq float %lower, %upper
-  br i1 %edge, label %boundary, label %column
-boundary:
-  %step = fdiv float 1.0, %nf
-  %room = fcmp olt float %upper, 1.0
-  %next = fadd float %upper, %step
-  %prev = fsub float %lower, %step
-  %min = call float @llvm.maxnum.f32(float 0.0, float %prev)
-  %max = call float @llvm.minnum.f32(float 1.0, float %next)
-  %l = select i1 %room, float %lower, float %min
-  %h = select i1 %room, float %max, float %upper
-  br label %column
-column:
-  %lo = phi float [ %lower, %draw ], [ %l, %boundary ]
-  %hi = phi float [ %upper, %draw ], [ %h, %boundary ]
-  %b0 = insertelement <4 x float> %box, float %lo, i32 0
-  %bc = insertelement <4 x float> %b0, float %hi, i32 2
-  %cm = call float @mass(ptr %sat, i64 %n, <4 x float> %bc)
+  %column = fptoui float %scaled to i64
+  %inside_map = icmp ult i64 %column, %n
+  %last = sub i64 %n, 1
+  %cell = select i1 %inside_map, i64 %column, i64 %last
+  %min_y = extractelement <4 x float> %box, i32 1
+  %max_y = extractelement <4 x float> %box, i32 3
+  %bottom = call double @column_prefix(ptr %sat, i64 %n, i64 %cell, float %min_y)
+  %cm = call float @column_mass(ptr %sat, i64 %n, i64 %cell, double %bottom, float %max_y)
   %good = fcmp ogt float %cm, 0.0
   br i1 %good, label %conditional, label %fail
 conditional:
-  %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %bc, float %cm, float %uy, i32 1)
+  %sy = call float @invert(ptr %sat, i64 %n, <4 x float> %box, float %cm, float %uy, i32 1, i64 %cell, double %bottom)
   %s = call %struct.PortalDraw @reproject(%struct.Frame %fr, <4 x float> %box, float %nf, float %sx, float %sy, i1 %full)
   %rx = extractvalue %struct.PortalDraw %s, 0, 0
   %ry = extractvalue %struct.PortalDraw %s, 0, 1

@@ -1967,6 +1967,7 @@ test_lights:
 
   call void @check_grazing_portal()
   call void @check_portal_edges()
+  call void @check_portal_neighbors()
   call void @check_dim_portal()
   call void @check_clipped_portal()
   call void @check_portal_emission()
@@ -4456,6 +4457,85 @@ radiance:
   br label %done
 done:
   ret %struct.PortalSample %s
+}
+
+declare float @pbrt_cpu_atan2f(float, float) memory(none)
+
+; The only nonzero texel in the selected column is in row zero. A bright
+; neighbor in row one must never contribute to its conditional CDF.
+define internal void @check_portal_neighbor(i32 %n, i32 %column, float %bright, float %ux) nounwind {
+entry:
+  %data = alloca %struct.Portal, align 8
+  %texels = alloca [625 x <4 x float>], align 16
+  %sat = alloca [676 x double], align 8
+  %end = getelementptr <4 x float>, ptr null, i64 625
+  %size = ptrtoint ptr %end to i64
+  call void @llvm.memset.p0.i64(ptr %texels, i8 0, i64 %size, i1 false)
+  %adjacent = add nuw nsw i32 %column, 1
+  %row1 = add nuw nsw i32 %adjacent, %n
+  %a = getelementptr <4 x float>, ptr %texels, i32 %column
+  %b = getelementptr <4 x float>, ptr %texels, i32 %row1
+  %green = insertelement <4 x float> zeroinitializer, float %bright, i32 1
+  %neighbor = insertelement <4 x float> %green, float %bright, i32 3
+  store <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>, ptr %a, align 16
+  store <4 x float> %neighbor, ptr %b, align 16
+  %intensity = fpext float %bright to double
+  %stride = add nuw nsw i32 %n, 1
+  %entries = mul nuw nsw i32 %stride, %stride
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %x = urem i32 %i, %stride
+  %y = udiv i32 %i, %stride
+  %x0 = icmp ugt i32 %x, %column
+  %y0 = icmp ugt i32 %y, 0
+  %x1 = icmp ugt i32 %x, %adjacent
+  %y1 = icmp ugt i32 %y, 1
+  %red = and i1 %x0, %y0
+  %other = and i1 %x1, %y1
+  %first = uitofp i1 %red to double
+  %second = select i1 %other, double %intensity, double 0.0
+  %value = fadd double %first, %second
+  %prefix = getelementptr double, ptr %sat, i32 %i
+  store double %value, ptr %prefix, align 8
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, %entries
+  br i1 %more, label %fill, label %draw
+draw:
+  %unit = load %struct.Portal, ptr @unit_portal, align 8
+  %p0 = insertvalue %struct.Portal %unit, i32 %n, 0
+  %p1 = insertvalue %struct.Portal %p0, ptr %texels, 2
+  %portal = insertvalue %struct.Portal %p1, ptr %sat, 3
+  store %struct.Portal %portal, ptr %data, align 8
+  %u = insertvalue %struct.Vec2f { float 0.0, float 0.5 }, float %ux, 0
+  %s = call %struct.PortalSample @portal_round_trip(ptr %data, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f %u, i1 true)
+  %r = extractvalue %struct.PortalSample %s, 2, 0
+  %g = extractvalue %struct.PortalSample %s, 2, 1
+  %lit = fcmp oeq float %r, 1.0
+  %dark = fcmp oeq float %g, 0.0
+  %color = and i1 %lit, %dark
+  call void @p6_check(i1 %color)
+  %wy = extractvalue %struct.PortalSample %s, 0, 1
+  %wz = extractvalue %struct.PortalSample %s, 0, 2
+  %angle = call float @pbrt_cpu_atan2f(float %wy, float %wz)
+  %pi = fadd float f0x40490FDB, 0.0
+  %half = fmul float %pi, 0.5
+  %offset = fadd float %angle, %half
+  %v = fdiv float %offset, %pi
+  %nf = uitofp i32 %n to float
+  %expected = fdiv float 0.5, %nf
+  %eps = call float @pbrt_gamma(i32 16)
+  %center = call i1 @p6_near(float %v, float %expected, float %eps)
+  call void @p6_check(i1 %center)
+  ret void
+}
+
+define internal void @check_portal_neighbors() nounwind {
+entry:
+  ; In FP32 1/3 rounds up. In FP64 (7/25)*25 rounds above seven.
+  call void @check_portal_neighbor(i32 3, i32 0, float 67108864.0, float 0.0)
+  call void @check_portal_neighbor(i32 25, i32 6, float 2251799813685248.0, float f0x25800000)
+  ret void
 }
 
 define internal void @check_portal_corner(%struct.Vec2f %u) nounwind {

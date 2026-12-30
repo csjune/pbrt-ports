@@ -1442,6 +1442,7 @@ fn t_p6_cam_lights() {
     p6_check(kpt6)
     check_grazing_portal()
     check_portal_edges()
+    check_portal_neighbors()
     check_dim_portal()
     check_clipped_portal()
     check_portal_emission()
@@ -2606,6 +2607,41 @@ fn portal_round_trip(data_value: usize, quad: usize, p: rec.Vec3f, u: rec.Vec2f,
         p6_check(s.radiance.x == le.radiance.x)
     }
     return s
+}
+
+// The only nonzero texel in the selected column is in row zero. A bright
+// neighbor in row one must never contribute to its conditional CDF.
+fn check_portal_neighbor(n: i32, column: i32, bright: f64, ux: f64) {
+    let data_value = mem.stack(layout.PORTAL_SIZE, 8)
+    let rgb = mem.stack(20000, 16)
+    let sat = mem.stack(5408, 8)
+    mem.fill(rgb, 0, 20000 as usize)
+    codec.write_f64x4(rgb + column as usize * 32, rec.F64x4 { x: 1.0, y: 0.0, z: 0.0, w: 1.0 })
+    codec.write_f64x4(rgb + (column + 1 + n) as usize * 32, rec.F64x4 { x: 0.0, y: bright, z: 0.0, w: bright })
+    let stride = n + 1
+    var i: i32 = 0
+    while i < stride * stride {
+        let x = i % stride
+        let y = i / stride
+        let first = if x > column && y > 0 { 1.0 as f64 } else { 0.0 as f64 }
+        let second = if x > column + 1 && y > 1 { bright } else { 0.0 as f64 }
+        mem.store_f64(sat + i as usize * 8, first + second)
+        i = i + 1
+    }
+    let frame = codec.read_portal(fixtures.unit_portal()).frame
+    codec.write_portal(data_value, rec.Portal { resolution: n, frame, rgb, summed_area_table: sat })
+    let s = portal_round_trip(data_value, 0, rec.zero_vec3f(), rec.Vec2f { x: ux, y: 0.5 }, true)
+    let pi: f64 = 3.14159265358979323846
+    let angle = ffi.lml_atan2(s.direction.y, s.direction.z)
+    let y = (angle + pi * 0.5 as f64) / pi
+    p6_check(s.radiance.x == 1.0 && s.radiance.y == 0.0)
+    p6_check(p6_near(y, 0.5 as f64 / n as f64, float_bits.gamma(16)))
+}
+
+fn check_portal_neighbors() {
+    // In FP32 1/3 rounds up. In FP64 (7/25)*25 rounds above seven.
+    check_portal_neighbor(3, 0, 67108864.0, 0.0)
+    check_portal_neighbor(25, 6, 2251799813685248.0, 2.220446049250313e-16)
 }
 
 fn check_portal_corner(u: rec.Vec2f) {

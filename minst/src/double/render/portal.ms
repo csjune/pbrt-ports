@@ -107,9 +107,29 @@ fn mass(sat: usize, n: i64, b: rec.F64x4) -> f64 {
     return ffi.maxnum_f64(value, 0.0)
 }
 
+// Subtract the two integer boundaries before interpolating in y. Rounded
+// k/n coordinates would let a bright neighboring column affect this CDF.
+fn column_prefix(sat: usize, n: i64, column: i64, y: f64) -> f64 {
+    let row = y * (n as u64 as f64)
+    let j = row as u64 as i64
+    let dy = row - (j as u64 as f64)
+    let stride = n + 1
+    let p = sat + (j * stride + column) as usize * 8
+    let q = if j < n { p + stride as usize * 8 } else { p }
+    let a = mem.load_f64(p + 8) - mem.load_f64(p)
+    let b = mem.load_f64(q + 8) - mem.load_f64(q)
+    return (1.0 - dy) * a + dy * b
+}
+
+fn column_mass(sat: usize, n: i64, column: i64, bottom: f64, y: f64) -> f64 {
+    let nf = n as u64 as f64
+    let value = (column_prefix(sat, n, column, y) - bottom) / (nf * nf)
+    return ffi.maxnum_f64(value, 0.0)
+}
+
 // Bisect the marginal or conditional CDF until both endpoints belong to
 // one texel. Keep the CDFs at the endpoints to invert the last segment.
-fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis_2: i32) -> f64 {
+fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis_2: i32, column: i64, bottom: f64) -> f64 {
     let end: i32 = axis_2 + 2
     let nf: f64 = n as u64 as f64
     let low = vec.at_f64x4(bounds, axis_2)
@@ -123,8 +143,12 @@ fn invert(sat: usize, n: i64, bounds: rec.F64x4, total: f64, u: f64, axis_2: i32
         if !(cells > 1.0) { break }
         let mid = 0.5 as f64 * (lo + hi)
         if !(mid > lo && mid < hi) { break }
-        let region: rec.F64x4 = vec.replace_f64x4(bounds, mid, end)
-        let pm: f64 = mass(sat, n, region) / total
+        let integral = if axis_2 == 1 {
+            column_mass(sat, n, column, bottom, mid)
+        } else {
+            mass(sat, n, vec.with_f64x4_2(bounds, mid))
+        }
+        let pm = integral / total
         if pm > u {
             hi = mid
             phi = pm
@@ -299,25 +323,15 @@ pub fn portal_query(data_value: usize, points: usize, p: rec.Vec3f, u: rec.Vec2f
     var x: f64 = 0.0
     var y: f64 = 0.0
     if sample {
-        let sx: f64 = invert(sat, n, box, total, u.x, 0)
-        let scaled: f64 = sx * nf
-        var lo: f64 = ffi.minnum_f64(ffi.floor_f64(scaled), nf - 1.0 as f64) / nf
-        var hi: f64 = ffi.ceil_f64(scaled) / nf
-        if lo == hi {
-            let step: f64 = 1.0 / nf
-            if hi < 1.0 {
-                hi = ffi.minnum_f64(1.0, hi + step)
-            } else {
-                lo = ffi.maxnum_f64(0.0, lo - step)
-            }
-        }
-        let b0: rec.F64x4 = vec.with_f64x4_0(box, lo)
-        let bc: rec.F64x4 = vec.with_f64x4_2(b0, hi)
-        let cm: f64 = mass(sat, n, bc)
-        if !(cm > 0.0) {
+        let sx = invert(sat, n, box, total, u.x, 0, 0, 0.0)
+        let index = (sx * nf) as u64 as i64
+        let column = if index < n { index } else { n - 1 }
+        let bottom = column_prefix(sat, n, column, box.y)
+        let cm = column_mass(sat, n, column, bottom, box.w)
+        if !(cm > 0.0 as f64) {
             return rec.zero_portal_sample()
         }
-        let sy: f64 = invert(sat, n, bc, cm, u.y, 1)
+        let sy = invert(sat, n, box, cm, u.y, 1, column, bottom)
         let draw = reproject(fr, box, nf, sx, sy, full)
         dir = draw.dir.wi
         j = draw.dir.jacobian

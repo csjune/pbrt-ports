@@ -1779,6 +1779,13 @@ fn proto_count_prims(pr: usize) -> i64 {
     return acc
 }
 
+// Scene finalization builds parents after the parallel leaf pass.
+fn finalize_leaf_proto(proto: usize, texs: usize) {
+    if mem.load_i32(proto + layout.PBRT_PROTO_N_CHILDREN) == 0 {
+        scene.proto_finalize(proto, texs)
+    }
+}
+
 fn finalize_proto_worker(start: i64, end: i64, tid: i32, job: usize) {
     let protos: usize = mem.load_usize(job + layout.PROTO_JOB_CTX_ENTRIES)
     let texs: usize = mem.load_usize(job + layout.PROTO_JOB_CTX_TEXTURES)
@@ -1786,7 +1793,7 @@ fn finalize_proto_worker(start: i64, end: i64, tid: i32, job: usize) {
     while !(i >= end) {
         let pr: usize = mem.load_usize(protos + i as usize * 8)
         if pr != 0 {
-            scene.proto_finalize(pr, texs)
+            finalize_leaf_proto(pr, texs)
         }
         let i1: i64 = i + 1
         i = i1
@@ -1822,7 +1829,7 @@ fn finalize_deferred_protos(ctx: usize) {
             while !(ai >= n_protos) {
                 let apr: usize = mem.load_usize(protos + ai as i64 as usize * 8)
                 if apr != 0 {
-                    scene.proto_finalize(apr, texs)
+                    finalize_leaf_proto(apr, texs)
                 }
                 let ai1: i32 = ai + 1
                 ai = ai1
@@ -1840,7 +1847,7 @@ fn finalize_deferred_protos(ctx: usize) {
         if pr != 0 {
             let nprim: i64 = proto_count_prims(pr)
             if nprim >= 32768 {
-                scene.proto_finalize(pr, texs)
+                finalize_leaf_proto(pr, texs)
                 n_sm_n = n_sm
             } else {
                 mem.store_usize(small_arr + n_sm as i64 as usize * 8, pr)
@@ -1862,7 +1869,7 @@ fn finalize_deferred_protos(ctx: usize) {
         var ks: i32 = 0
         while !(ks >= n_sm) {
             let spr: usize = mem.load_usize(small_arr + ks as i64 as usize * 8)
-            scene.proto_finalize(spr, texs)
+            finalize_leaf_proto(spr, texs)
             let ks1: i32 = ks + 1
             ks = ks1
         }
@@ -3769,8 +3776,66 @@ fn curve_width_scale(ctm_m: usize, tan_obj: rec.Vec3f, is_rib: bool, n_obj: rec.
     return sfb
 }
 
+// Animated shapes are local. A named instance references geometry that
+// the definition has already placed in render space.
+fn register_instance(ctx: usize, parent: usize, proto: usize, shape: bool) -> bool {
+    let first = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let finish = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let st = cur_state(ctx)
+    let start = st + layout.PBRT_GFX_STATE_TRANSFORM
+    let last = st + layout.PBRT_GFX_STATE_END_TRANSFORM
+    let moving = shape || animated.differs(start, last)
+    if shape {
+        render_object_transform(ctx, start, first)
+        render_object_transform(ctx, last, finish)
+    } else {
+        instance_transform(ctx, start, first)
+        if moving {
+            instance_transform(ctx, last, finish)
+        }
+    }
+    var motion: usize = 0
+    if moving {
+        let t0 = mem.load_f64(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_START_TIME)
+        let t1 = mem.load_f64(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_END_TIME)
+        motion = ffi.lml_alloc(animated.SIZE as i64)
+        if motion != 0 && !animated.init(motion, first, finish, t0, t1) {
+            ffi.lml_free(motion)
+            motion = 0
+        }
+    }
+    let swaps = shapes.mat4_swaps_handedness(first + layout.TRANSFORM_MATRIX)
+    if scene.scene_add_instance_at(mem.load_usize(ctx), parent, proto, first, swaps, motion) < 0 {
+        ffi.lml_free(motion)
+        return false
+    }
+    return true
+}
+
 fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
-    let ctm: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let ctm = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let st = cur_state(ctx)
+    let start = st + layout.PBRT_GFX_STATE_TRANSFORM
+    if !animated.differs(start, st + layout.PBRT_GFX_STATE_END_TRANSFORM) {
+        render_object_transform(ctx, start, ctm)
+        handle_shape_at(ctx, shape_type, pl, ctm)
+        return
+    }
+
+    // Anonymous leaves and their enclosing instances move independently.
+    let slot = ctx + layout.PBRT_PARSE_CTX_CURRENT_PROTO
+    let parent = mem.load_usize(slot)
+    let proto = scene.scene_begin_proto(mem.load_usize(ctx), 0)
+    if proto == 0 || !register_instance(ctx, parent, proto, true) {
+        return
+    }
+    mem.store_usize(slot, proto)
+    linalg_shims.xform_identity(ctm)
+    handle_shape_at(ctx, shape_type, pl, ctm)
+    mem.store_usize(slot, parent)
+}
+
+fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let shape: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
     let tq: usize = mem.stack(layout.LML_PLY_TRI_QUAD_MESH_SIZE, 8)
@@ -3783,7 +3848,6 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
     let disp_el: usize = mem.stack(8, 8)
     let sc: usize = mem.load_usize(ctx)
     let st: usize = cur_state(ctx)
-    render_object_transform(ctx, st + layout.PBRT_GFX_STATE_TRANSFORM, ctm)
     let ctm_m: usize = ctm + layout.TRANSFORM_MATRIX
     let revp: usize = st + layout.PBRT_GFX_STATE_REVERSE_ORIENTATION
     let imp: usize = st + layout.PBRT_GFX_STATE_INSIDE_MEDIUM
@@ -6200,7 +6264,6 @@ fn parse_accelerator(sc: usize, name: usize, pl: usize) -> bool {
 }
 
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
-    let ctm_oi: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 32)
     let opt_iv: usize = mem.stack(8, 8)
     let opt_fv: usize = mem.stack(8, 8)
@@ -6636,10 +6699,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 if not_in_p && (iname != 0) {
                                     let proto_f: usize = scene.scene_find_proto(sc, iname)
                                     if proto_f != 0 {
-                                        let st_oi: usize = cur_state(ctx)
-                                        instance_transform(ctx, st_oi + layout.PBRT_GFX_STATE_TRANSFORM, ctm_oi)
-                                        let swh_oi: i32 = shapes.mat4_swaps_handedness(ctm_oi + layout.TRANSFORM_MATRIX)
-                                        scene.scene_add_instance(sc, proto_f, ctm_oi, swh_oi)
+                                        register_instance(ctx, 0, proto_f, false)
                                         visit_reset_arena = true
                                     } else {
                                         visit_reset_arena = true

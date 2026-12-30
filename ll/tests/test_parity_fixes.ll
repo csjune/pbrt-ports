@@ -1451,6 +1451,7 @@ declare <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly, <4 x 
 declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
 declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f, <4 x float>)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 declare i32 @pbrt_scene_finalize(ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
@@ -3706,19 +3707,23 @@ check_main:
   %ok_lt01 = and i1 %ok_lt0, %ok_lt1
   %ok_lts = and i1 %ok_lt01, %ok_lt2
 
-  ; Meshes: mesh[0] (after ActiveTransform EndTime Translate 10) and mesh[1] (after Import Translate 50)
-  ; must both stay at x=0 (world space, rendercoordsys=world) and mesh[1] keeps green material id=1 (default grey=0, green=1, imported red=2)
+  ; The first world mesh after the import retains the green material
+  ; and x=0. The moving triangle now belongs to a separate prototype.
   %ms_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
   %ms = load ptr, ptr %ms_p, align 8
-  %m0_P_p = getelementptr %struct.PbrtTriMesh, ptr %ms, i64 0, i32 2
-  %m0_P = load ptr, ptr %m0_P_p, align 8
-  %m0_x0 = load float, ptr %m0_P, align 4
-  %m1_P_p = getelementptr %struct.PbrtTriMesh, ptr %ms, i64 1, i32 2
+  %m1_P_p = getelementptr %struct.PbrtTriMesh, ptr %ms, i64 0, i32 2
   %m1_P = load ptr, ptr %m1_P_p, align 8
   %m1_x0 = load float, ptr %m1_P, align 4
-  %m1_mid_p = getelementptr %struct.PbrtTriMesh, ptr %ms, i64 1, i32 6
+  %m1_mid_p = getelementptr %struct.PbrtTriMesh, ptr %ms, i64 0, i32 6
   %m1_mid = load i32, ptr %m1_mid_p, align 4
-  %ok_ax = call i1 @__iss47_near(float %m0_x0, float 0.0, float f0x358637BD)
+  %built_ax = call i32 @pbrt_scene_finalize(ptr %sc)
+  %tree_ax = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %rd_ax = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %start_ax = call i32 @pbrt_bvh_intersect_p_at(ptr %tree_ax, %struct.Vec3f { float 10.0625, float 0.75, float -1.0 }, %struct.Vec3f %rd_ax, float 2.0, float 0.0)
+  %end_ax = call i32 @pbrt_bvh_intersect_p_at(ptr %tree_ax, %struct.Vec3f { float 10.0625, float 0.75, float -1.0 }, %struct.Vec3f %rd_ax, float 2.0, float 1.0)
+  %miss_ax = icmp eq i32 %start_ax, 0
+  %hit_ax = icmp ne i32 %end_ax, 0
+  %ok_ax = and i1 %miss_ax, %hit_ax
   %ok_imp_x = call i1 @__iss47_near(float %m1_x0, float 0.0, float f0x358637BD)
   %ok_imp_m = icmp eq i32 %m1_mid, 1
   %ok_imp = and i1 %ok_imp_x, %ok_imp_m

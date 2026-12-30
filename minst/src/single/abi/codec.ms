@@ -982,13 +982,14 @@ pub fn write_pbrt_image(address: usize, value: rec.PbrtImage) {
 }
 
 pub fn read_pbrt_instance(address: usize) -> rec.PbrtInstance {
-    return rec.PbrtInstance { prototype_bvh: mem.load_usize(address), world_from_object: read_transform(address + 16), swaps_handedness: mem.load_i32(address + 144) }
+    return rec.PbrtInstance { prototype_bvh: mem.load_usize(address), world_from_object: read_transform(address + 16), swaps_handedness: mem.load_i32(address + 144), motion: mem.load_usize(address + 152) }
 }
 
 pub fn write_pbrt_instance(address: usize, value: rec.PbrtInstance) {
     mem.store_usize(address, value.prototype_bvh)
     write_transform(address + 16, value.world_from_object)
     mem.store_i32(address + 144, value.swaps_handedness)
+    mem.store_usize(address + 152, value.motion)
 }
 
 pub fn read_pbrt_light(address: usize) -> rec.PbrtLight {

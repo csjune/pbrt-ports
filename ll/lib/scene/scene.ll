@@ -69,12 +69,13 @@
   i32, i32, ptr, %struct.PowerAlias,
   ptr, i32, ptr, i32, ptr, ptr, ptr
 }
-; Object instance (0:proto_bvh ptr, 1:worldFromObj Transform, 2:swaps_handedness)
-%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+; Object instance (0:proto_bvh ptr, 1:worldFromObj Transform, 2:swaps_handedness, 3:owned motion)
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
 ; Object prototype (0:name, 1:meshes, 2:n_meshes, 3:cap_meshes, 4:shapes, 5:n_shapes, 6:cap_shapes,
-;                   7:curves, 8:n_curves, 9:n_curve_parents, 10:bvh, 11:last_textures, 12:is_built)
+;                   7:curves, 8:n_curves, 9:n_curve_parents, 10:bvh, 11:last_textures, 12:is_built,
+;                   13:children, 14:n_children, 15:cap_children)
 %struct.PbrtProto = type {
-  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
 }
 ; Must match lib/core/bvh.ll %struct.MBVH8Pack exactly (field 10 is textures ptr)
 %struct.MBVH8Pack = type {
@@ -1165,7 +1166,11 @@ go:
   %n_shapes = load i32, ptr %nshp, align 4
   %curves = load ptr, ptr %cvp, align 8
   %n_curves = load i32, ptr %ncvp, align 4
-  %ok = call i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr null, i32 0, ptr %textures)
+  %children_p = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 13
+  %count_p = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 14
+  %children = load ptr, ptr %children_p, align 8
+  %count = load i32, ptr %count_p, align 4
+  %ok = call i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %children, i32 %count, ptr %textures)
   %is_ok = icmp ne i32 %ok, 0
   br i1 %is_ok, label %mark_ok, label %ret_fail
 mark_ok:
@@ -1274,20 +1279,41 @@ nf:
 
 define dso_local i32 @pbrt_scene_add_instance(ptr %sc, ptr %proto, ptr %worldFromObj, i32 %swaps_handedness) nounwind {
 entry:
+  %idx = call i32 @pbrt_scene_add_instance_at(ptr %sc, ptr null, ptr %proto, ptr %worldFromObj, i32 %swaps_handedness, ptr null)
+  ret i32 %idx
+}
+
+; A null parent selects the world. The caller transfers ownership of
+; motion on success. The shared prototype remains owned by the scene.
+define dso_local i32 @pbrt_scene_add_instance_at(ptr %sc, ptr %parent, ptr %proto, ptr %worldFromObj, i32 %swaps_handedness, ptr %motion) nounwind {
+entry:
   %b0 = icmp eq ptr %sc, null
   %b1 = icmp eq ptr %proto, null
   %b2 = icmp eq ptr %worldFromObj, null
   %b01 = or i1 %b0, %b1
   %bad = or i1 %b01, %b2
-  br i1 %bad, label %fail, label %get_aux
-get_aux:
+  br i1 %bad, label %fail, label %choose
+choose:
+  %top = icmp eq ptr %parent, null
+  br i1 %top, label %world, label %child
+world:
   %aux = call ptr @ensure_scene_aux(ptr %sc)
   %no_aux = icmp eq ptr %aux, null
-  br i1 %no_aux, label %fail, label %grow
+  br i1 %no_aux, label %fail, label %global
+global:
+  %array = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 0
+  %count = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 1
+  %cap = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 2
+  br label %grow
+child:
+  %kids = getelementptr %struct.PbrtProto, ptr %parent, i64 0, i32 13
+  %n_kids = getelementptr %struct.PbrtProto, ptr %parent, i64 0, i32 14
+  %cap_kids = getelementptr %struct.PbrtProto, ptr %parent, i64 0, i32 15
+  br label %grow
 grow:
-  %ap = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 0
-  %np = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 1
-  %cp = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 2
+  %ap = phi ptr [ %array, %global ], [ %kids, %child ]
+  %np = phi ptr [ %count, %global ], [ %n_kids, %child ]
+  %cp = phi ptr [ %cap, %global ], [ %cap_kids, %child ]
   %idx = load i32, ptr %np, align 4
   %sp = getelementptr %struct.PbrtInstance, ptr null, i64 1
   %sz = ptrtoint ptr %sp to i64
@@ -1301,10 +1327,30 @@ ok:
   %if2 = getelementptr %struct.PbrtInstance, ptr %slot, i64 0, i32 2
   store ptr %pbvh, ptr %if0, align 8
   call void @llvm.memcpy.p0.p0.i64(ptr %if1, ptr %worldFromObj, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
+  %if3 = getelementptr %struct.PbrtInstance, ptr %slot, i64 0, i32 3
+  store ptr %motion, ptr %if3, align 8
   store i32 %swaps_handedness, ptr %if2, align 4
   ret i32 %idx
 fail:
   ret i32 -1
+}
+
+define internal void @free_instances(ptr %array, i32 %count) nounwind {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %end = icmp sge i32 %i, %count
+  br i1 %end, label %done, label %body
+body:
+  %motion_p = getelementptr %struct.PbrtInstance, ptr %array, i32 %i, i32 3
+  %motion = load ptr, ptr %motion_p, align 8
+  call void @lml_free(ptr %motion)
+  %next = add i32 %i, 1
+  br label %loop
+done:
+  call void @lml_free(ptr %array)
+  ret void
 }
 
 define internal i32 @clamp_i32(i32 %v, i32 %lo, i32 %hi) nounwind memory(none) alwaysinline {
@@ -2012,6 +2058,11 @@ fpr_free_one:
   %pr_nm = load ptr, ptr %pr_nm_p, align 8
   call void @lml_free(ptr %pr_nm)
   %pr_bvh = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 10
+  %kids_p = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 13
+  %n_kids_p = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 14
+  %kids = load ptr, ptr %kids_p, align 8
+  %n_kids = load i32, ptr %n_kids_p, align 4
+  call void @free_instances(ptr %kids, i32 %n_kids)
   call void @pbrt_bvh_free(ptr %pr_bvh)
   %pr_mp = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 1
   %pr_nmp = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 2
@@ -2072,7 +2123,9 @@ fpr_done:
   call void @lml_free(ptr %faux_pr)
   %faux_in_p = getelementptr inbounds %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 0
   %faux_in = load ptr, ptr %faux_in_p, align 8
-  call void @lml_free(ptr %faux_in)
+  %faux_nin_p = getelementptr %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 1
+  %faux_nin = load i32, ptr %faux_nin_p, align 4
+  call void @free_instances(ptr %faux_in, i32 %faux_nin)
   %faux_ht_p = getelementptr inbounds %struct.PbrtSceneAux, ptr %aux_f, i64 0, i32 6
   %faux_ht = load ptr, ptr %faux_ht_p, align 8
   call void @lml_free(ptr %faux_ht)

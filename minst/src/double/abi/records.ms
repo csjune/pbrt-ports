@@ -1221,10 +1221,11 @@ pub type PbrtInstance {
     pub prototype_bvh: usize
     pub world_from_object: Transform
     pub swaps_handedness: i32
+    pub motion: usize
 }
 
 pub fn zero_pbrt_instance() -> PbrtInstance {
-    return PbrtInstance { prototype_bvh: 0, world_from_object: zero_transform(), swaps_handedness: 0 }
+    return PbrtInstance { prototype_bvh: 0, world_from_object: zero_transform(), swaps_handedness: 0, motion: 0 }
 }
 
 pub type PbrtLight {

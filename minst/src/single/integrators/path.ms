@@ -99,7 +99,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
     var L_after_emit: rec.F32x4 = rec.zero_f32x4()
     var L_after_nee: rec.F32x4 = rec.zero_f32x4()
     loop {
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), si, ray0.time)
         let is_hit_e: bool = hit != 0
         if !is_hit_e {
             exit_bounce_loop = 0
@@ -316,7 +316,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                                     if fblk == 0 {
                                         let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
                                         let stmax: f32 = mem.load_f32(stmax_a)
-                                        let occl: i32 = bvh.bvh_intersect_p(bvh_2, sray.origin, sray.direction, stmax)
+                                        let occl: i32 = bvh.bvh_intersect_p_at(bvh_2, sray.origin, sray.direction, stmax, ray0.time)
                                         if occl == 0 {
                                             let p_light: f32 = p_l * ls_pdf
                                             var wn: f32 = 0.0

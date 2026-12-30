@@ -132,7 +132,7 @@ pub fn li(sc: usize, ray: rec.Ray, wavelengths: usize, samp: usize, acc_d: usize
         if !(len_sq > 0.0 as f64) {
             return radiance
         }
-        let hit: bool = bvh.bvh_intersect(sc + layout.PBRT_SCENE_BVH, ro, rd, infinity, si) != 0
+        let hit: bool = bvh.bvh_intersect_at(sc + layout.PBRT_SCENE_BVH, ro, rd, infinity, si, ray.time) != 0
         var scattered: bool = false
         if medium >= 0 && medium < medium_count {
             let med: usize = medium_list + medium as usize * layout.PBRT_MEDIUM_SIZE

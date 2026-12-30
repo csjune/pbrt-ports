@@ -209,8 +209,8 @@ declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %str
 declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare float @pbrt_tri_sample_area(ptr, i32, %struct.Vec2f, ptr, ptr)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare <4 x float> @pbrt_image_infinite_le_uv(ptr captures(none), ptr captures(none), %struct.Vec2f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_image_illuminant(ptr captures(none), %struct.Vec3f, <4 x float>) nounwind memory(read)
@@ -2518,7 +2518,7 @@ ret0:
   ret i32 0
 }
 
-define internal i32 @bdpt_shadow_occluded_slow(ptr readonly captures(none) %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0) nounwind noinline cold {
+define internal i32 @bdpt_shadow_occluded_slow(ptr readonly captures(none) %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0, float %ray_time) nounwind noinline cold {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %bvh = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 21
@@ -2533,7 +2533,7 @@ loop:
   %zrem = fcmp ule float %rem_t, 0.0
   br i1 %zrem, label %ret_vis, label %trace
 trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %rem_t, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %rem_t, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %chk_mat, label %ret_vis
 chk_mat:
@@ -2564,24 +2564,24 @@ ret_vis:
   ret i32 0
 }
 
-define dso_local i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0, i32 %has_iface) nounwind {
+define dso_local i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0, i32 %has_iface, float %ray_time) nounwind {
 entry:
   %no_if0 = icmp eq i32 %has_iface, 0
   %no_if = call i1 @llvm.expect.i1(i1 %no_if0, i1 true)
   br i1 %no_if, label %fast, label %slow
 fast:
   %bvh = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 21
-  %occ_f = tail call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0)
+  %occ_f = tail call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0, float %ray_time)
   ret i32 %occ_f
 slow:
-  %occ_s = tail call i32 @bdpt_shadow_occluded_slow(ptr %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0)
+  %occ_s = tail call i32 @bdpt_shadow_occluded_slow(ptr %sc, %struct.Vec3f %ro0, %struct.Vec3f %rd, float %tmax0, float %ray_time)
   ret i32 %occ_s
 }
 
 define dso_local i32 @pbrt_shadow_occluded(ptr %sc, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
 entry:
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
-  %r = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i32 %hi)
+  %r = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i32 %hi, float 0.0)
   ret i32 %r
 }
 
@@ -2755,6 +2755,8 @@ stop:
 ; ray even when the endpoint is an offset area-light interaction.
 define dso_local <4 x float> @pbrt_bdpt_transmittance(ptr %sc, ptr %v0, ptr %v1, <4 x float> %lams, ptr %samp_ctx, ptr %fn_1d, i32 %has_iface) nounwind {
 entry:
+  %path_time_p = getelementptr %struct.BDPTVertex, ptr %v0, i64 0, i32 2
+  %ray_time = load float, ptr %path_time_p, align 4
   %si = alloca %struct.SurfaceInteraction, align 32
   %rng = alloca %struct.PbrtRNG, align 8
   %tr = alloca <4 x float>, align 32
@@ -2801,7 +2803,7 @@ setup:
   %fast = and i1 %vacuum, %no_iface
   br i1 %fast, label %occluded, label %slow
 occluded:
-  %blocked = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro0, %struct.Vec3f %rd0, float f0x3F7FF972)
+  %blocked = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %ro0, %struct.Vec3f %rd0, float f0x3F7FF972, float %ray_time)
   %seen = icmp eq i32 %blocked, 0
   br i1 %seen, label %clear, label %black
 clear:
@@ -2820,7 +2822,7 @@ loop:
   %rd = phi %struct.Vec3f [ %rd0, %slow ], [ %nrd, %boundary ]
   %medium = phi i32 [ %initial, %slow ], [ %nmed, %boundary ]
   %seeded = phi i1 [ false, %slow ], [ %is_seeded, %boundary ]
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x3F7FF972, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x3F7FF972, ptr %si, float %ray_time)
   %has_hit = icmp ne i32 %hit, 0
   br i1 %has_hit, label %material, label %begin
 material:
@@ -2978,7 +2980,7 @@ loop:
   br i1 %is_blk, label %done_cur, label %trace
 
 trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %time)
   %is_hit = icmp ne i32 %hit, 0
   %in_medium = icmp ult i32 %medium, %nmedia
   br i1 %in_medium, label %medium_limit, label %after_medium

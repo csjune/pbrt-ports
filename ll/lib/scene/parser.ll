@@ -119,7 +119,7 @@
 }
 ; Must match lib/scene/scene.ll exactly
 %struct.PbrtProto = type {
-  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
 }
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 ; Must match lib/scene/lexer.ll exactly
@@ -243,6 +243,8 @@ declare void @pbrt_film_set_whitebalance(ptr, float)
 declare i32 @pbrt_film_lookup_sensor_id(ptr)
 declare void @pbrt_film_set_sensor_id(ptr, i32)
 declare void @pbrt_film_free(ptr)
+declare i1 @pbrt_transforms_differ(ptr, ptr) nounwind memory(argmem: read)
+declare ptr @pbrt_instance_motion_new(ptr, ptr, float, float)
 declare i1 @pbrt_camera_frame(ptr, ptr, float, float, i32, ptr, ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 
@@ -290,7 +292,7 @@ declare i32 @pbrt_proto_add_shape(ptr, ptr)
 declare i32 @pbrt_proto_add_curve_parent(ptr, ptr, i32)
 declare i32 @pbrt_proto_finalize(ptr, ptr)
 declare ptr @pbrt_scene_find_proto(ptr, ptr)
-declare i32 @pbrt_scene_add_instance(ptr, ptr, ptr, i32)
+declare i32 @pbrt_scene_add_instance_at(ptr, ptr, ptr, ptr, i32, ptr)
 
 declare void @pbrt_lex_init(ptr, ptr, i64)
 declare void @pbrt_lex_free(ptr)
@@ -3266,6 +3268,21 @@ ret_acc:
   ret i64 %acc
 }
 
+; Parent definitions require the child BLASes built in this parallel pass.
+; Scene finalization will build the remaining parents after the join.
+define internal i32 @finalize_leaf_proto(ptr %proto, ptr %textures) nounwind {
+entry:
+  %np = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 14
+  %n = load i32, ptr %np, align 4
+  %parent = icmp sgt i32 %n, 0
+  br i1 %parent, label %defer, label %build
+defer:
+  ret i32 1
+build:
+  %result = call i32 @pbrt_proto_finalize(ptr %proto, ptr %textures)
+  ret i32 %result
+}
+
 define internal void @finalize_proto_worker(i64 %start, i64 %end, i32 %tid, ptr %job) nounwind {
 entry:
   %p_p = getelementptr %struct.ProtoJobCtx, ptr %job, i64 0, i32 0
@@ -3283,7 +3300,7 @@ step:
   %ok = icmp ne ptr %pr, null
   br i1 %ok, label %fin, label %next
 fin:
-  %rc = call i32 @pbrt_proto_finalize(ptr %pr, ptr %texs)
+  %rc = call i32 @finalize_leaf_proto(ptr %pr, ptr %texs)
   br label %next
 next:
   %i1 = add i64 %i, 1
@@ -3345,7 +3362,7 @@ part_chk:
   %is_large = icmp sge i64 %nprim, 32768
   br i1 %is_large, label %fin_large, label %add_small
 fin_large:
-  %rc_l = call i32 @pbrt_proto_finalize(ptr %pr, ptr %texs)
+  %rc_l = call i32 @finalize_leaf_proto(ptr %pr, ptr %texs)
   br label %part_next
 add_small:
   %ns64_w = sext i32 %n_sm to i64
@@ -3376,7 +3393,7 @@ run_sm_step:
   %ks64 = sext i32 %ks to i64
   %ssl = getelementptr ptr, ptr %small_arr, i64 %ks64
   %spr = load ptr, ptr %ssl, align 8
-  %rc_s = call i32 @pbrt_proto_finalize(ptr %spr, ptr %texs)
+  %rc_s = call i32 @finalize_leaf_proto(ptr %spr, ptr %texs)
   %ks1 = add i32 %ks, 1
   br label %run_sm_seq
 cleanup_sm:
@@ -3395,7 +3412,7 @@ seq_all_step:
   %aok = icmp ne ptr %apr, null
   br i1 %aok, label %seq_all_fin, label %seq_all_next
 seq_all_fin:
-  %arc = call i32 @pbrt_proto_finalize(ptr %apr, ptr %texs)
+  %arc = call i32 @finalize_leaf_proto(ptr %apr, ptr %texs)
   br label %seq_all_next
 seq_all_next:
   %ai1 = add i32 %ai, 1
@@ -5909,9 +5926,81 @@ fallback:
   ret float %sfb
 }
 
+; Shape geometry is local. A named instance, in contrast, references
+; geometry that was already placed in render space by its definition.
+define internal i1 @register_instance(ptr %ctx, ptr %parent, ptr %proto, i1 %shape) nounwind {
+entry:
+  %start = alloca %struct.Transform, align 32
+  %finish = alloca %struct.Transform, align 32
+  %sc = load ptr, ptr %ctx, align 8
+  %st = call ptr @cur_state(ptr %ctx)
+  %end = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 13
+  br i1 %shape, label %local, label %named
+local:
+  call void @render_object_transform(ptr %ctx, ptr %st, ptr %start)
+  call void @render_object_transform(ptr %ctx, ptr %end, ptr %finish)
+  br label %animate
+named:
+  call void @instance_transform(ptr %ctx, ptr %st, ptr %start)
+  %moving = call i1 @pbrt_transforms_differ(ptr %st, ptr %end)
+  br i1 %moving, label %named_end, label %add
+named_end:
+  call void @instance_transform(ptr %ctx, ptr %end, ptr %finish)
+  br label %animate
+animate:
+  %t0p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 74
+  %t1p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 75
+  %t0 = load float, ptr %t0p, align 4
+  %t1 = load float, ptr %t1p, align 4
+  %animation = call ptr @pbrt_instance_motion_new(ptr %start, ptr %finish, float %t0, float %t1)
+  br label %add
+add:
+  %motion = phi ptr [ null, %named ], [ %animation, %animate ]
+  %swaps = call i32 @pbrt_mat4_swaps_handedness(ptr %start)
+  %id = call i32 @pbrt_scene_add_instance_at(ptr %sc, ptr %parent, ptr %proto, ptr %start, i32 %swaps, ptr %motion)
+  %success = icmp sge i32 %id, 0
+  br i1 %success, label %done, label %fail
+fail:
+  call void @lml_free(ptr %motion)
+  ret i1 false
+done:
+  ret i1 true
+}
+
 define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl) nounwind {
 entry:
-  %ctm = alloca %struct.Transform, align 16
+  %ctm = alloca %struct.Transform, align 32
+  %st = call ptr @cur_state(ptr %ctx)
+  %end = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 13
+  %moving = call i1 @pbrt_transforms_differ(ptr %st, ptr %end)
+  br i1 %moving, label %animated, label %static
+static:
+  call void @render_object_transform(ptr %ctx, ptr %st, ptr %ctm)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm)
+  ret void
+animated:
+  ; Anonymous leaf prototypes and their parent's motion are independent.
+  %sc = load ptr, ptr %ctx, align 8
+  %slot = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 51
+  %parent = load ptr, ptr %slot, align 8
+  %proto = call ptr @pbrt_scene_begin_proto(ptr %sc, ptr null)
+  %created = icmp ne ptr %proto, null
+  br i1 %created, label %register, label %done
+register:
+  %ready = call i1 @register_instance(ptr %ctx, ptr %parent, ptr %proto, i1 true)
+  br i1 %ready, label %local, label %done
+local:
+  store ptr %proto, ptr %slot, align 8
+  call void @pbrt_xform_identity(ptr %ctm)
+  call void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm)
+  store ptr %parent, ptr %slot, align 8
+  br label %done
+done:
+  ret void
+}
+
+define internal void @handle_shape_at(ptr %ctx, ptr %shape_type, ptr %pl, ptr %ctm) nounwind {
+entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %shape = alloca %struct.PbrtShape, align 16
   %tq = alloca %struct.LmlPlyTriQuadMesh, align 8
@@ -5924,8 +6013,6 @@ entry:
   %disp_el = alloca float, align 4
   %sc = load ptr, ptr %ctx, align 8
   %st = call ptr @cur_state(ptr %ctx)
-  %current = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 0
-  call void @render_object_transform(ptr %ctx, ptr %current, ptr %ctm)
   %ctm_m = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0
   %matp = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 1
   %alp_st = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 2
@@ -8961,7 +9048,6 @@ ok:
 
 define internal i32 @parse_stream(ptr %ctx, ptr %path, i32 %depth) nounwind {
 entry:
-  %ctm_oi = alloca %struct.Transform, align 16
   %imp_saved_st = alloca %struct.PbrtGfxState, align 16
   %opt_iv = alloca i64, align 8
   %opt_fv = alloca float, align 4
@@ -10479,12 +10565,7 @@ oi_find:
   %proto_ok = icmp ne ptr %proto_f, null
   br i1 %proto_ok, label %oi_add, label %reset_arena
 oi_add:
-  %st_oi = call ptr @cur_state(ptr %ctx)
-  %instance_world = getelementptr %struct.PbrtGfxState, ptr %st_oi, i64 0, i32 0
-  call void @instance_transform(ptr %ctx, ptr %instance_world, ptr %ctm_oi)
-  %ctm_oi_m = getelementptr %struct.Transform, ptr %ctm_oi, i64 0, i32 0
-  %swh_oi = call i32 @pbrt_mat4_swaps_handedness(ptr %ctm_oi_m)
-  %iid_oi = call i32 @pbrt_scene_add_instance(ptr %sc, ptr %proto_f, ptr %ctm_oi, i32 %swh_oi)
+  %registered = call i1 @register_instance(ptr %ctx, ptr null, ptr %proto_f, i1 false)
   br label %reset_arena
 
 skip_str_pl:

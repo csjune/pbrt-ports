@@ -2203,6 +2203,60 @@ entry:
   ret void
 }
 
+@s_nested = private unnamed_addr constant [519 x i8] c"Option \22rendercoordsys\22 \22world\22\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0ATransformTimes 2 4\0ACamera \22perspective\22\0AWorldBegin\0AObjectBegin \22carrier\22\0AAttributeBegin\0ATranslate -2 0 0\0AShape \22sphere\22 \22float radius\22 0.125\0AAttributeEnd\0AActiveTransform EndTime\0ATranslate 2 0 0\0AActiveTransform All\0AShape \22sphere\22 \22float radius\22 0.125\0AObjectEnd\0AAttributeBegin\0AActiveTransform EndTime\0ATranslate 0 2 0\0AScale 3 1 1\0AActiveTransform All\0AObjectInstance \22carrier\22\0AAttributeEnd\0ATranslate 0 -5 0\0AObjectInstance \22carrier\22\0A\00", align 1
+@n_nested = private unnamed_addr constant [29 x i8] c"phase7/nested_animated_shape\00", align 1
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+
+define internal void @p7_nested_ray(ptr %tree, float %x, float %y, float %time, i32 %expected) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %a = insertvalue %struct.Vec3f poison, float %x, 0
+  %b = insertvalue %struct.Vec3f %a, float %y, 1
+  %ro = insertvalue %struct.Vec3f %b, float -5.0, 2
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si, float %time)
+  %shadow = call i32 @pbrt_bvh_intersect_p_at(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, float %time)
+  %short = call i32 @pbrt_bvh_intersect_p_at(ptr %tree, %struct.Vec3f %ro, %struct.Vec3f %rd, float 4.0, float %time)
+  %correct = icmp eq i32 %hit, %expected
+  %agrees = icmp eq i32 %shadow, %expected
+  %bounded = icmp eq i32 %short, 0
+  call void @p7_chk(i1 %correct)
+  call void @p7_chk(i1 %agrees)
+  call void @p7_chk(i1 %bounded)
+  ret void
+}
+
+define internal void @test_p7_nested() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p7_begin(ptr @n_nested)
+  %parsed = call i1 @p7_parse_scene(ptr %sc, ptr @s_nested, i32 1)
+  br i1 %parsed, label %build, label %done
+build:
+  %built = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ok = icmp ne i32 %built, 0
+  call void @p7_chk(i1 %ok)
+  br i1 %ok, label %check, label %done
+check:
+  ; At mid-shutter the sphere is at x=2*1=2. Combining the two
+  ; transforms before interpolation would put the sphere at x=3.
+  %tree = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  call void @p7_nested_ray(ptr %tree, float 0.0, float 0.0, float 0.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float 2.0, float 1.0, float 3.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float 3.0, float 1.0, float 3.0, i32 0)
+  call void @p7_nested_ray(ptr %tree, float 0.0, float 1.0, float 3.0, i32 0)
+  call void @p7_nested_ray(ptr %tree, float 6.0, float 2.0, float 5.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float -4.0, float 1.0, float 3.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float 1.0, float -5.0, float 3.0, i32 1)
+  call void @p7_nested_ray(ptr %tree, float 0.0, float -5.0, float 3.0, i32 0)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_wavefront() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3521,6 +3575,7 @@ entry:
   call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_reverse()
+  call void @test_p7_nested()
   call void @test_p7_wavefront()
   call void @test_p7_camera_bounds()
   call void @test_p7_mlt_streams()

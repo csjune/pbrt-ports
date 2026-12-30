@@ -153,7 +153,7 @@ declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
 declare %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr, i32, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f)
 declare float @pbrt_spec_avg(<4 x float>)
 declare i32 @pbrt_spec_is_black(<4 x float>)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
 declare %struct.Ray @pbrt_spawn_ray_to_point(ptr, %struct.Vec3f)
 declare float @pbrt_sampler_get_1d(ptr)
 declare void @lml_rng_set_sequence(ptr, i64, i64)
@@ -2485,14 +2485,20 @@ eval:
 ; to a Float-weighted reservoir, including a random draw for the first.
 define dso_local float @pbrt_bssrdf_intersect_one(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, float %u, ptr noalias captures(none) %selected) nounwind {
 entry:
+  %result = tail call float @pbrt_bssrdf_intersect_one_at(ptr %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, float %u, ptr %selected, float 0.0)
+  ret float %result
+}
+
+define dso_local float @pbrt_bssrdf_intersect_one_at(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, float %u, ptr noalias captures(none) %selected, float %ray_time) nounwind {
+entry:
   %bits = bitcast float %u to i32
   %wide = zext i32 %bits to i64
   %seed = call i64 @lml_mix_bits(i64 %wide)
-  %prob = call float @bss_intersect_seeded(ptr %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr %selected)
+  %prob = call float @bss_intersect_seeded(ptr %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr %selected, float %ray_time)
   ret float %prob
 }
 
-define internal float @bss_intersect_seeded(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr noalias captures(none) %selected) nounwind {
+define internal float @bss_intersect_seeded(ptr captures(none) %bvh, i32 %material, %struct.Vec3f %p0, %struct.Vec3f %p1, i64 %seed, ptr noalias captures(none) %selected, float %ray_time) nounwind {
 entry:
   %hit = alloca %struct.SurfaceInteraction, align 16
   %rng = alloca %struct.PbrtRNG, align 8
@@ -2517,7 +2523,7 @@ loop:
   %empty = and i1 %zxy, %zz
   br i1 %empty, label %done, label %trace
 trace:
-  %h = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %o, %struct.Vec3f %d, float 1.0, ptr %hit)
+  %h = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %o, %struct.Vec3f %d, float 1.0, ptr %hit, float %ray_time)
   %found = icmp ne i32 %h, 0
   br i1 %found, label %check, label %done
 check:
@@ -2552,20 +2558,26 @@ done:
 ; Returns 1 on valid exit point (*out_pi, *out_weight = Sp * nFound / pdf[0], *out_ru_scale = pdf / pdf[0]), 0 on failure.
 define dso_local i32 @pbrt_bssrdf_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
 entry:
+  %result = tail call i32 @pbrt_bssrdf_probe_sample_at(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr %sampler, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale, float 0.0)
+  ret i32 %result
+}
+
+define dso_local i32 @pbrt_bssrdf_probe_sample_at(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale, float %ray_time) nounwind {
+entry:
   %one = call <4 x float> @splat4_b(float 1.0)
-  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr %sampler, <4 x float> %one, <4 x float> %one, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale)
+  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr %sampler, <4 x float> %one, <4 x float> %one, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale, float %ray_time)
   ret i32 %ok
 }
 
 ; Wavefront hashes the segment to seed reservoir selection. Preserve the
 ; order of the path weight and PDF updates across the subsurface event.
-define dso_local i32 @pbrt_bssrdf_probe_wavefront(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, <4 x float> %lams, float %u1, %struct.Vec2f %u2, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
+define dso_local i32 @pbrt_bssrdf_probe_wavefront(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, <4 x float> %lams, float %u1, %struct.Vec2f %u2, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale, float %ray_time) nounwind {
 entry:
-  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr null, <4 x float> %path_beta, <4 x float> %path_ru, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale)
+  %ok = call i32 @bss_probe_sample(ptr %bvh, ptr %mat, i32 %mat_id, ptr %textures, ptr %entry_si, %struct.TextureDiffs zeroinitializer, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr null, <4 x float> %path_beta, <4 x float> %path_ru, ptr %out_pi, ptr %out_weight, ptr %out_ru_scale, float %ray_time)
   ret i32 %ok
 }
 
-define internal i32 @bss_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
+define internal i32 @bss_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, <4 x float> %path_beta, <4 x float> %path_ru, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale, float %ray_time) nounwind {
 entry:
   %endpoints = alloca [2 x %struct.Vec3f], align 8
   %st_a = alloca <4 x float>, align 16
@@ -2663,13 +2675,13 @@ probe_wave:
   store %struct.Vec3f %p_start, ptr %endpoints, align 4
   store %struct.Vec3f %p_target, ptr %second, align 4
   %segment_seed = call i64 @lml_murmur_hash64a(ptr %endpoints, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 2) to i64), i64 0)
-  %prob_w = call float @bss_intersect_seeded(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, i64 %segment_seed, ptr %chosen_si)
+  %prob_w = call float @bss_intersect_seeded(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, i64 %segment_seed, ptr %chosen_si, float %ray_time)
   br label %probe_join
 
 probe_cpu:
   ; The reservoir dimension follows a successful SampleSp.
   %u_res = call float @pbrt_sampler_get_1d(ptr %sampler)
-  %prob_c = call float @pbrt_bssrdf_intersect_one(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, float %u_res, ptr %chosen_si)
+  %prob_c = call float @pbrt_bssrdf_intersect_one_at(ptr %bvh, i32 %mat_id, %struct.Vec3f %p_start, %struct.Vec3f %p_target, float %u_res, ptr %chosen_si, float %ray_time)
   br label %probe_join
 
 probe_join:

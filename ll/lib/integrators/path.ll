@@ -113,8 +113,8 @@ declare float @pbrt_spec_avg(<4 x float>) memory(none)
 
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f) memory(read)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32) memory(read)
@@ -289,7 +289,7 @@ bounce_loop:
   %ro = phi %struct.Vec3f [ %ro0, %entry ], [ %nro, %diff_next ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %nrd, %diff_next ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %diff_time)
   %is_hit = icmp ne i32 %hit, 0
   %is_hit_e = call i1 @llvm.expect.i1(i1 %is_hit, i1 true)
   br i1 %is_hit_e, label %on_hit, label %on_miss
@@ -653,7 +653,7 @@ nee_vis:
   %stmax = load float, ptr %stmax_a, align 4
   ; v4 Unoccluded stops even at a null interface. Continuation across it
   ; disables MIS at the next emitter; VolPath uses a different estimator.
-  %occl = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax)
+  %occl = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, float %diff_time)
   %vis = icmp eq i32 %occl, 0
   br i1 %vis, label %nee_accum, label %after_nee
 

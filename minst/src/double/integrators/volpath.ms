@@ -139,7 +139,7 @@ fn volpath_tag_interface_shapes(sc: usize) {
     }
 }
 
-fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_med: rec.Vec3f, wo_med: rec.Vec3f, med_id: i32, g_med: f64, lams: rec.F64x4, samp: usize, beta: rec.F64x4, r_p: rec.F64x4, has_iface: i32, bsdf_mode: i32, do_reg: i32, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize, prep_bsdf: usize) -> rec.F64x4 {
+fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_med: rec.Vec3f, wo_med: rec.Vec3f, med_id: i32, g_med: f64, lams: rec.F64x4, samp: usize, beta: rec.F64x4, r_p: rec.F64x4, has_iface: i32, bsdf_mode: i32, do_reg: i32, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize, prep_bsdf: usize, ray_time: f64) -> rec.F64x4 {
     let p_l_a: usize = mem.stack(8, 8)
     let sp_a: usize = mem.stack(8, 8)
     let ltmax_a: usize = mem.stack(8, 8)
@@ -312,7 +312,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
     if vac_and_nomed && (has_iface == 0) {
         let d2_f: f64 = linalg_shims.vec3_len_sq(lrd0)
         if d2_f > 0.0 {
-            let occ_f: i32 = bvh.bvh_intersect_p(bvh_2, lro0, lrd0, ltm0)
+            let occ_f: i32 = bvh.bvh_intersect_p_at(bvh_2, lro0, lrd0, ltm0, ray_time)
             if occ_f != 0 {
                 return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
             }
@@ -343,7 +343,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                 exit_tr_loop = 0
                 break
             }
-            let shit: i32 = bvh.bvh_intersect(bvh_2, lro, lrd, ltm, s_si)
+            let shit: i32 = bvh.bvh_intersect_at(bvh_2, lro, lrd, ltm, s_si, ray_time)
             let is_shit: bool = shit != 0
             if is_shit {
                 let sm_id: i32 = mem.load_i32(s_si + layout.SURFACE_INTERACTION_MATERIAL)
@@ -591,11 +591,11 @@ pub fn volpath_sample_ld(sc: usize, si_ptr: usize, p_med: rec.Vec3f, wo_med: rec
     let acc_med: usize = mem.stack(4, 4)
     mem.store_i32(acc_med, -1)
     let hi: i32 = bdpt.scene_has_interface(sc)
-    let r: rec.F64x4 = volpath_sample_ld_ex(sc, si_ptr, rec.zero_texture_diffs(), p_med, wo_med, med_id, g_med, lams, samp, beta, r_p, hi, 0, 0, acc_d, acc_t, acc_med, 0)
+    let r: rec.F64x4 = volpath_sample_ld_ex(sc, si_ptr, rec.zero_texture_diffs(), p_med, wo_med, med_id, g_med, lams, samp, beta, r_p, hi, 0, 0, acc_d, acc_t, acc_med, 0, 0.0)
     return r
 }
 
-fn volpath_sss_step(sc: usize, mp_chk: usize, mat_id: i32, si: usize, uv_diffs: rec.TextureDiffs, med_id: i32, lams: rec.F64x4, samp: usize, has_iface: i32, L_after_nee: rec.F64x4, beta_up: rec.F64x4, ru_post: rec.F64x4, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize, out: usize) {
+fn volpath_sss_step(sc: usize, mp_chk: usize, mat_id: i32, si: usize, uv_diffs: rec.TextureDiffs, med_id: i32, lams: rec.F64x4, samp: usize, has_iface: i32, L_after_nee: rec.F64x4, beta_up: rec.F64x4, ru_post: rec.F64x4, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize, out: usize, ray_time: f64) {
     let pi_si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let sss_wt: usize = mem.stack(32, 32)
     let sss_ru_sc: usize = mem.stack(32, 32)
@@ -604,7 +604,7 @@ fn volpath_sss_step(sc: usize, mp_chk: usize, mat_id: i32, si: usize, uv_diffs: 
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
     let u_p1: f64 = film_camera.sampler_get_1d(samp)
     let u_p2: rec.Vec2f = film_camera.sampler_get_2d(samp)
-    let p_ok: i32 = bssrdf.bssrdf_probe_sample(sc + layout.PBRT_SCENE_BVH, mp_chk, mat_id, textures, si, uv_diffs, lams, u_p1, u_p2, samp, pi_si, sss_wt, sss_ru_sc)
+    let p_ok: i32 = bssrdf.bssrdf_probe_sample_at(sc + layout.PBRT_SCENE_BVH, mp_chk, mat_id, textures, si, uv_diffs, lams, u_p1, u_p2, samp, pi_si, sss_wt, sss_ru_sc, ray_time)
     if p_ok == 0 {
         codec.write_f64x4(out + layout.VOLPATH_SSS_OUT_RADIANCE, L_after_nee)
         mem.store_i32(out + layout.VOLPATH_SSS_OUT_VALID, 0)
@@ -620,7 +620,7 @@ fn volpath_sss_step(sc: usize, mp_chk: usize, mat_id: i32, si: usize, uv_diffs: 
     let hl0: bool = n_lights > 0
     var L_after_sss_nee: rec.F64x4 = rec.zero_f64x4()
     if hl0 && (lights_2 != 0) {
-        let Ld_sw: rec.F64x4 = volpath_sample_ld_ex(sc, pi_si, rec.zero_texture_diffs(), rec.zero_vec3f(), rec.zero_vec3f(), -1, 0.0, lams, samp, beta_sss, ru_sss, has_iface, 2, 0, tile_acc_d, tile_acc_t, tile_acc_med, 0)
+        let Ld_sw: rec.F64x4 = volpath_sample_ld_ex(sc, pi_si, rec.zero_texture_diffs(), rec.zero_vec3f(), rec.zero_vec3f(), -1, 0.0, lams, samp, beta_sss, ru_sss, has_iface, 2, 0, tile_acc_d, tile_acc_t, tile_acc_med, 0, ray_time)
         let L_sss_nee: rec.F64x4 = vec.fadd_f64x4(L_after_nee, Ld_sw)
         L_after_sss_nee = L_sss_nee
     } else {
@@ -732,7 +732,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             exit_bounce_loop = 0
             break
         }
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
         let is_hit: bool = hit != 0
         let in_med0: bool = med_id >= 0
         let in_med1: bool = med_id < n_media
@@ -1013,7 +1013,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             if visit_m_sca_nee {
                 let mpt: rec.Vec3f = ray_interaction.ray_at(ro, rd_n, mt_sca)
                 let wo_m: rec.Vec3f = linalg_shims.vec3_neg(rd)
-                let Ld_med: rec.F64x4 = volpath_sample_ld_ex(sc, 0, rec.zero_texture_diffs(), mpt, wo_m, med_id, g_sca, lams, samp, beta_med_sc_f, ru_med_sc_f, has_iface, 0, 0, tile_acc_d, tile_acc_t, tile_acc_med, 0)
+                let Ld_med: rec.F64x4 = volpath_sample_ld_ex(sc, 0, rec.zero_texture_diffs(), mpt, wo_m, med_id, g_sca, lams, samp, beta_med_sc_f, ru_med_sc_f, has_iface, 0, 0, tile_acc_d, tile_acc_t, tile_acc_med, 0, ray0.time)
                 L_med_sc = vec.fadd_f64x4(L_sca_in, Ld_med)
                 let u_ph: rec.Vec2f = film_camera.sampler_get_2d(samp)
                 let pdf_ph: f64 = scattering.hg_sample(wo_m, g_sca, u_ph, wi_ph_a)
@@ -1234,7 +1234,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     }
                     let prep_arg: usize = if is_prep { prep_bsdf } else { 0 }
                     if run_nee {
-                        let Ld_s: rec.F64x4 = volpath_sample_ld_ex(sc, si, uv_diffs, rec.zero_vec3f(), rec.zero_vec3f(), -1, 0.0, lams, samp, beta_post, ru_post, has_iface, is_sss as i32, do_reg, tile_acc_d, tile_acc_t, tile_acc_med, prep_arg)
+                        let Ld_s: rec.F64x4 = volpath_sample_ld_ex(sc, si, uv_diffs, rec.zero_vec3f(), rec.zero_vec3f(), -1, 0.0, lams, samp, beta_post, ru_post, has_iface, is_sss as i32, do_reg, tile_acc_d, tile_acc_t, tile_acc_med, prep_arg, ray0.time)
                         let L_nee: rec.F64x4 = vec.fadd_f64x4(L_after_al, Ld_s)
                         L_after_nee = L_nee
                     } else {
@@ -1309,7 +1309,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     var spec_b_cur: i32 = 0
                     var any_ns_cur: i32 = 0
                     if do_sss_e {
-                        volpath_sss_step(sc, mp_chk, mat_id, si, uv_diffs, med_id, lams, samp, has_iface, L_after_nee, beta_up, ru_post, tile_acc_d, tile_acc_t, tile_acc_med, sss_out)
+                        volpath_sss_step(sc, mp_chk, mat_id, si, uv_diffs, med_id, lams, samp, has_iface, L_after_nee, beta_up, ru_post, tile_acc_d, tile_acc_t, tile_acc_med, sss_out, ray0.time)
                         L_after_sss_nee = codec.read_f64x4(sss_out + layout.VOLPATH_SSS_OUT_RADIANCE)
                         let sss_ok_i: i32 = mem.load_i32(sss_out + layout.VOLPATH_SSS_OUT_VALID)
                         if sss_ok_i == 0 {

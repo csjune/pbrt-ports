@@ -124,8 +124,8 @@ declare float @pbrt_colorspace_illuminant_photometric(ptr) nounwind memory(read)
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
@@ -246,6 +246,7 @@ approximate:
 
 define internal <4 x float> @ao_li(ptr %sc, %struct.Ray %ray0, ptr %swl_p, ptr %samp, ptr %il, float %scale, %struct.Vec2f %pf, %struct.CameraSample %cs) nounwind {
 entry:
+  %ray_time = extractvalue %struct.Ray %ray0, 2
   %si = alloca %struct.SurfaceInteraction, align 16
   %lams = load <4 x float>, ptr %swl_p, align 16
   %ro0 = extractvalue %struct.Ray %ray0, 0
@@ -270,7 +271,7 @@ ao_init:
 
 retry:
   %ro = phi %struct.Vec3f [ %ro0, %ao_init ], [ %iro, %iface_pass ]
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd0, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd0, float f0x7F800000, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %chk_mat, label %ret0
 
@@ -367,7 +368,7 @@ trace_ao:
   %ao_ray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %wi)
   %ao_o = extractvalue %struct.Ray %ao_ray, 0
   %ao_d = extractvalue %struct.Ray %ao_ray, 1
-  %occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ao_o, %struct.Vec3f %ao_d, float %max_dist)
+  %occ = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %ao_o, %struct.Vec3f %ao_d, float %max_dist, float %ray_time)
   %vis = icmp eq i32 %occ, 0
   br i1 %vis, label %unocc, label %ret0
 
@@ -639,7 +640,7 @@ ret_cur:
   ret <4 x float> %L
 
 trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %diff_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -854,7 +855,7 @@ nee_vis:
   %target = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %ls_pl, %struct.Vec3f %el, %struct.Vec3f %nl, %struct.Vec3f %back)
   %srd = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %target, %struct.Vec3f %sro)
   %stmax = load float, ptr %stmax_a, align 4
-  %occl = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax)
+  %occl = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, float %diff_time)
   %vis = icmp eq i32 %occl, 0
   br i1 %vis, label %nee_add, label %after_nee
 
@@ -1141,6 +1142,7 @@ entry:
 
 define dso_local <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp) nounwind {
 entry:
+  %ray_time = extractvalue %struct.Ray %ray0, 2
   %replacement = alloca %struct.PbrtMaterial, align 32
   %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -1181,7 +1183,7 @@ walk_loop:
   %ro = phi %struct.Vec3f [ %ro0, %rw_init ], [ %nro, %step_dir ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %rw_init ], [ %nrd, %step_dir ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -1530,13 +1532,14 @@ entry:
   %w_cam = load float, ptr %w_cam_a, align 4
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   %weight = call <4 x float> @splat4(float %w_cam)
+  %ray_time = extractvalue %struct.Ray %ray, 2
   %origin = extractvalue %struct.Ray %ray, 0
   %rd = extractvalue %struct.Ray %ray, 1
   %valid = fcmp ogt float %w_cam, 0.0
   br i1 %valid, label %trace, label %blocked
 trace:
   %ro = phi %struct.Vec3f [ %origin, %entry ], [ %next, %skip ]
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %ray_time)
   %miss = icmp eq i32 %hit, 0
   br i1 %miss, label %sky, label %surface
 surface:
@@ -1726,7 +1729,7 @@ dv_emit:
 dv_vis:
   %dv_o = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %le_p, %struct.Vec3f %perr, %struct.Vec3f %le_n, %struct.Vec3f %c0_dir)
   %dv_d = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %c0_pl, %struct.Vec3f %dv_o)
-  %dv_occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float f0x3F7FF972)
+  %dv_occ = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float f0x3F7FF972, float %path_time)
   %dv_ok = icmp eq i32 %dv_occ, 0
   br i1 %dv_ok, label %dv_splat, label %start_trace
 dv_splat:
@@ -1778,7 +1781,7 @@ walk_loop:
   br i1 %is_bblk, label %done, label %trace_lp
 
 trace_lp:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %path_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %done
 
@@ -1902,7 +1905,7 @@ cam_vis:
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4
-  %occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax)
+  %occ = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, float %path_time)
   %vis = icmp eq i32 %occ, 0
   br i1 %vis, label %cam_splat, label %sample_next
 cam_splat:

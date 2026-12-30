@@ -60,7 +60,7 @@
   ptr, i32, i32, i32, i32, i32, i32
 }
 %struct.PbrtProto = type {
-  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
 }
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 %struct.PbrtFilter = type { i32, float, float, float, float }
@@ -200,14 +200,14 @@ declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWa
 declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare void @pbrt_exr_set_default_render_time_sec(float)
 
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 declare i32 @pbrt_scene_has_interface(ptr)
-declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
+declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32, float)
 declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
-declare i32 @pbrt_bssrdf_probe_wavefront(ptr, ptr, i32, ptr, ptr, <4 x float>, float, %struct.Vec2f, <4 x float>, <4 x float>, ptr, ptr, ptr)
+declare i32 @pbrt_bssrdf_probe_wavefront(ptr, ptr, i32, ptr, ptr, <4 x float>, float, %struct.Vec2f, <4 x float>, <4 x float>, ptr, ptr, ptr, float)
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
 declare %struct.LightLiSample @pbrt_volpath_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr captures(none), ptr captures(none))
@@ -586,6 +586,8 @@ step:
   ; Save cur_rd into path state for miss evaluation
   %pid64 = sext i32 %pid to i64
   %st = getelementptr %struct.WfPathState, ptr %states, i64 %pid64
+  %path_time_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  %ray_time = load float, ptr %path_time_p, align 4
   %crd_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 14
   store %struct.Vec3f %rd, ptr %crd_p, align 4
 
@@ -607,7 +609,7 @@ push_med:
   %m3 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 3
   %m4 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 4
   %m5 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 5
-  %hit_m = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %m5)
+  %hit_m = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %m5, float %ray_time)
   store i32 %pid, ptr %m0, align 4
   store %struct.Vec3f %ro, ptr %m1, align 4
   store %struct.Vec3f %rd, ptr %m2, align 4
@@ -620,7 +622,7 @@ route_nomed:
   %nh64 = sext i32 %nh to i64
   %hq = getelementptr %struct.WfHitItem, ptr %hit_q, i64 %nh64
   %h5 = getelementptr %struct.WfHitItem, ptr %hq, i64 0, i32 5
-  %hit_n = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %h5)
+  %hit_n = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %h5, float %ray_time)
   %is_hit = icmp ne i32 %hit_n, 0
   br i1 %is_hit, label %push_hit, label %push_miss
 
@@ -1363,6 +1365,8 @@ entry:
 ; roulette samples. Three new dimensions choose the probe segment.
 define internal void @wf_scatter_subsurface(ptr %sc, ptr %st, i32 %pid, i32 %depth, ptr %si, ptr %mp, i32 %mat_id, <4 x float> %lams, <4 x float> %beta_fin, <4 x float> %ru, float %es_new, float %u_ls, %struct.Vec2f %u_l2, %struct.Vec2f %u_bs, float %u_rr, ptr %sh_q, ptr %n_sh_p, ptr %next_q, ptr %n_next_p) nounwind {
 entry:
+  %path_time_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  %ray_time = load float, ptr %path_time_p, align 4
   %exit = alloca %struct.SurfaceInteraction, align 32
   %out_beta = alloca <4 x float>, align 32
   %out_ru = alloca <4 x float>, align 32
@@ -1377,7 +1381,7 @@ entry:
   %texs = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
   %textures = load ptr, ptr %texs, align 8
   %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
-  %found = call i32 @pbrt_bssrdf_probe_wavefront(ptr %bvh, ptr %mp, i32 %mat_id, ptr %textures, ptr %si, <4 x float> %lams, float %uc, %struct.Vec2f %u, <4 x float> %beta_fin, <4 x float> %ru, ptr %exit, ptr %out_beta, ptr %out_ru)
+  %found = call i32 @pbrt_bssrdf_probe_wavefront(ptr %bvh, ptr %mp, i32 %mat_id, ptr %textures, ptr %si, <4 x float> %lams, float %uc, %struct.Vec2f %u, <4 x float> %beta_fin, <4 x float> %ru, ptr %exit, ptr %out_beta, ptr %out_ru, float %ray_time)
   %valid = icmp ne i32 %found, 0
   br i1 %valid, label %scatter, label %done
 
@@ -2100,6 +2104,8 @@ step:
 
   %pid64 = sext i32 %pid to i64
   %st = getelementptr inbounds %struct.WfPathState, ptr %states, i64 %pid64
+  %path_time_p = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 19
+  %ray_time = load float, ptr %path_time_p, align 4
   %swl_p = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 3
   %L_p = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 4
   %swl = load %struct.SampledWavelengths, ptr %swl_p, align 16
@@ -2111,10 +2117,10 @@ step:
 fast_sh:
   br i1 %no_iface, label %fast_sh_bvh, label %fast_sh_if
 fast_sh_bvh:
-  %occ_b = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0)
+  %occ_b = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0, float %ray_time)
   br label %fast_sh_join
 fast_sh_if:
-  %occ_i = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0, i32 %has_iface)
+  %occ_i = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0, i32 %has_iface, float %ray_time)
   br label %fast_sh_join
 fast_sh_join:
   %occ = phi i32 [ %occ_b, %fast_sh_bvh ], [ %occ_i, %fast_sh_if ]
@@ -2141,7 +2147,7 @@ tr_loop:
   br i1 %dok, label %tr_isect, label %tr_done
 
 tr_isect:
-  %shit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm0, ptr %s_si)
+  %shit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm0, ptr %s_si, float %ray_time)
   %is_shit = icmp ne i32 %shit, 0
   br i1 %is_shit, label %chk_opq, label %chk_sh_med
 

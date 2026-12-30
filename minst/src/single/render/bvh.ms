@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -1451,6 +1452,16 @@ fn bvh_reloc_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
     }
 }
 
+fn instance_bounds(inst: usize, box: rec.Bounds3f) -> rec.Bounds3f {
+    let first = shapes.xform_apply_bounds(inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT, box)
+    let motion = mem.load_usize(inst + layout.PBRT_INSTANCE_MOTION)
+    if motion == 0 {
+        return first
+    }
+    let last = shapes.xform_apply_bounds(motion + layout.TRANSFORM_SIZE, box)
+    return box_union_box(first, last)
+}
+
 pub fn bvh_build(bvh: usize, meshes: usize, n_meshes: i32) -> i32 {
     let r: i32 = bvh_build_ex(bvh, meshes, n_meshes, 0, 0, 0, 0, 0, 0, 0)
     return r
@@ -1643,7 +1654,7 @@ pub fn bvh_build_config(bvh: usize, meshes: usize, n_meshes: i32, shapes_2: usiz
                         if (iex || iey) || iez {
                             pii_n = pii
                         } else {
-                            let ib: rec.Bounds3f = shapes.xform_apply_bounds(instp + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT + layout.TRANSFORM_MATRIX, ipb)
+                            let ib = instance_bounds(instp, ipb)
                             pack_build_prim(bprims + pii as i64 as usize * layout.BVH_BUILD_PRIM_SIZE, -3, fi, ib)
                             let pii1: i32 = pii + 1
                             pii_n = pii1
@@ -4750,7 +4761,16 @@ fn eval_alpha_lane(alane: usize, blk: usize, hl: i32, meshes: usize, textures: u
 }
 
 // Closest-hit traversal into an instanced prototype BLAS
-fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: usize) -> i32 {
+fn instance_transform_at(inst: usize, time: f32, scratch: usize) -> usize {
+    let motion = mem.load_usize(inst + layout.PBRT_INSTANCE_MOTION)
+    if motion == 0 {
+        return inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT
+    }
+    animated.interpolate(motion, time, scratch)
+    return scratch
+}
+
+fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: usize, ray_time: f32) -> i32 {
     let inst_o: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let inst_d: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let inst_max: usize = mem.stack(4, 4)
@@ -4759,7 +4779,8 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: 
     if proto == 0 {
         return 0
     }
-    let xf_p: usize = inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let xf_p = instance_transform_at(inst, ray_time, scratch)
     let m_p: usize = xf_p + layout.TRANSFORM_MATRIX
     linalg_shims.mat4_apply_ray_tmax(xf_p + layout.TRANSFORM_INVERSE, ro, rd, tmax, inst_o, inst_d, inst_max)
     let ro_obj: rec.Vec3f = codec.read_vec3f(inst_o)
@@ -4770,10 +4791,10 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: 
     let p_is_m8: bool = pn_nodes < 0
     var hit: i32 = 0
     if p_is_m8 && (pnodes != 0) {
-        let hit_f: i32 = mbvh8_intersect(proto, pnodes, ro_obj, rd_obj, tmax_obj, tmp_si)
+        let hit_f: i32 = mbvh8_intersect(proto, pnodes, ro_obj, rd_obj, tmax_obj, tmp_si, ray_time)
         hit = hit_f
     } else {
-        let hit_g: i32 = bvh_intersect(proto, ro_obj, rd_obj, tmax_obj, tmp_si)
+        let hit_g: i32 = bvh_intersect_at(proto, ro_obj, rd_obj, tmax_obj, tmp_si, ray_time)
         hit = hit_g
     }
     if hit == 0 {
@@ -4825,7 +4846,7 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: 
 }
 
 // Shadow any-hit traversal into an instanced prototype BLAS
-fn inst_intersect_p(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn inst_intersect_p(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let inst_o: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let inst_d: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let inst_max: usize = mem.stack(4, 4)
@@ -4833,7 +4854,8 @@ fn inst_intersect_p(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32
     if proto == 0 {
         return 0
     }
-    let minv_p: usize = (inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT) + layout.TRANSFORM_INVERSE
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let minv_p = instance_transform_at(inst, ray_time, scratch) + layout.TRANSFORM_INVERSE
     linalg_shims.mat4_apply_ray_tmax(minv_p, ro, rd, tmax, inst_o, inst_d, inst_max)
     let ro_obj: rec.Vec3f = codec.read_vec3f(inst_o)
     let rd_obj: rec.Vec3f = codec.read_vec3f(inst_d)
@@ -4842,10 +4864,10 @@ fn inst_intersect_p(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32
     let pn_nodes: i32 = mem.load_i32(proto + layout.PBRT_BVH_N_NODES)
     let p_is_m8: bool = pn_nodes < 0
     if p_is_m8 && (pnodes != 0) {
-        let hit_f: i32 = mbvh8_intersect_p(proto, pnodes, ro_obj, rd_obj, tmax_obj)
+        let hit_f: i32 = mbvh8_intersect_p(proto, pnodes, ro_obj, rd_obj, tmax_obj, ray_time)
         return hit_f
     }
-    let hit_g: i32 = bvh_intersect_p(proto, ro_obj, rd_obj, tmax_obj)
+    let hit_g: i32 = bvh_intersect_p_at(proto, ro_obj, rd_obj, tmax_obj, ray_time)
     return hit_g
 }
 
@@ -4994,7 +5016,7 @@ fn masked_shape_hit(shape: usize, id: i32, textures: usize, ro: rec.Vec3f, rd: r
     return 0
 }
 
-fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize) {
+fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize, ray_time: f32) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t: usize = mem.stack(4, 4)
     let tmp_b0: usize = mem.stack(4, 4)
@@ -5266,7 +5288,7 @@ fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_s
                     let gis_in3: bool = gtid < n_instances
                     let gis_ia: bool = gis_in0 && gis_in1
                     if gis_ia && (gis_in2 && gis_in3) {
-                        let gi_ok: i32 = inst_intersect(instances + gtid64 as usize * layout.PBRT_INSTANCE_SIZE, ro, rd, gtm, out_si)
+                        let gi_ok: i32 = inst_intersect(instances + gtid64 as usize * layout.PBRT_INSTANCE_SIZE, ro, rd, gtm, out_si, ray_time)
                         if gi_ok != 0 {
                             visit_g_hit_si = true
                         }
@@ -5289,7 +5311,7 @@ fn mbvh8_leaf_ext_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, hit_s
 }
 
 // Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tmax: f32, cv_prep: usize) -> i32 {
+fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tmax: f32, cv_prep: usize, ray_time: f32) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t2: usize = mem.stack(8, 4)
     let tmp_u2: usize = mem.stack(8, 4)
@@ -5476,7 +5498,7 @@ fn mbvh8_leaf_ext_p_cold(index: i32, cur_meta: i32, bvh: usize, pack: usize, tma
                     let gis_in3: bool = gtid < n_instances
                     let gis_ia: bool = gis_in0 && gis_in1
                     if gis_ia && (gis_in2 && gis_in3) {
-                        let gi_ok: i32 = inst_intersect_p(instances + gtid64 as usize * layout.PBRT_INSTANCE_SIZE, ro, rd, tmax)
+                        let gi_ok: i32 = inst_intersect_p(instances + gtid64 as usize * layout.PBRT_INSTANCE_SIZE, ro, rd, tmax, ray_time)
                         gok = gi_ok
                         visit_g_chk = true
                     } else {
@@ -5597,7 +5619,7 @@ fn finish_hit(bvh: usize, pack: usize, hit_state: usize, ro: rec.Vec3f, rd: rec.
 
 // Kd references need the same alpha rejection, instancing and hit
 // materialization as ordinary BVH leaves. A null output requests a shadow test.
-fn kdtree_query(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, out_si: usize) -> i32 {
+fn kdtree_query(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, out_si: usize, ray_time: f32) -> i32 {
     let todo: usize = mem.stack(768, 8)
     let t0: usize = mem.stack(4, 4)
     let t1: usize = mem.stack(4, 4)
@@ -5666,9 +5688,9 @@ fn kdtree_query(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, out_si: us
         while i < value {
             let id: i32 = mem.load_i32(ids + (base + i) as usize * 4)
             if shadow {
-                if mbvh8_leaf_ext_p_cold(id, 32769, bvh, pack, limit, cv_prep) != 0 { return 1 }
+                if mbvh8_leaf_ext_p_cold(id, 32769, bvh, pack, limit, cv_prep, ray_time) != 0 { return 1 }
             } else {
-                mbvh8_leaf_ext_cold(id, 32769, bvh, pack, hit_state, out_si)
+                mbvh8_leaf_ext_cold(id, 32769, bvh, pack, hit_state, out_si, ray_time)
                 best = mem.load_f32(hit_state + layout.MBVH8_HIT_STATE_TMAX)
             }
             i = i + 1
@@ -5691,7 +5713,7 @@ fn kdtree_query(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, out_si: us
     return finish_hit(bvh, pack, hit_state, ro, rd, best, out_si)
 }
 
-fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(1536, 16)
@@ -5815,7 +5837,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
                     codec.write_vec3f(hs_rd_p, rd)
                 }
                 mem.store_f32(hs_tm_p, cur_tm)
-                mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si)
+                mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si, ray_time)
                 let ext_tm: f32 = mem.load_f32(hs_tm_p)
                 psp = sp
                 pop_cur_tm = ext_tm
@@ -5904,7 +5926,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     return finish_hit(bvh, pack, hit_state, ro, rd, pop_cur_tm, out_si)
 }
 
-fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(1024, 16)
@@ -6015,7 +6037,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                     codec.write_vec3f(cv_ro_p, ro)
                     codec.write_vec3f(cv_rd_p, rd)
                 }
-                let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep)
+                let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep, ray_time)
                 if eh != 0 {
                     exit_dispatch = 0
                     break
@@ -6095,7 +6117,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
 }
 
 // Stackless closest-hit traversal for leaf-only triangle-free wide root (e.g. Disney Cloud)
-fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
@@ -6139,7 +6161,7 @@ fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
         let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + vl as usize * 4)
         let cm: i32 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + vl as usize * 2) as u16 as i32
         mem.store_f32(hs_tm_p, cur_tm)
-        mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si)
+        mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si, ray_time)
         cur_tm = mem.load_f32(hs_tm_p)
     }
     let fin_tm: f32 = cur_tm
@@ -6168,7 +6190,7 @@ fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
 }
 
 // Stackless shadow traversal for leaf-only triangle-free wide root (zero stack, zero tri prep.)
-fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let cv_prep: usize = mem.stack(layout.CURVE_RAY_PREP_SIZE, 16)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
     let dv0: rec.F32x4 = rec.F32x4 { x: rd.x, y: 0.0, z: 0.0, w: 0.0 }
@@ -6202,7 +6224,7 @@ fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd:
         let l64: i64 = l8 as i64
         let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + l64 as usize * 4)
         let cm16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + l64 as usize * 2)
-        let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm16 as u16 as i32, bvh, pack, tmax, cv_prep)
+        let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm16 as u16 as i32, bvh, pack, tmax, cv_prep, ray_time)
         if eh != 0 {
             exit_loop = 0
             break
@@ -6219,7 +6241,7 @@ fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd:
 }
 
 // Stackless closest-hit traversal for leaf-only wide root containing triangles (e.g. small instanced BLAS)
-fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
@@ -6310,7 +6332,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
                 codec.write_vec3f(hs_rd_p, rd)
             }
             mem.store_f32(hs_tm_p, cur_tm)
-            mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si)
+            mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si, ray_time)
             let ext_tm: f32 = mem.load_f32(hs_tm_p)
             next_tm = ext_tm
             next_ri = true
@@ -6381,7 +6403,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
 }
 
 // Stackless shadow traversal for leaf-only wide root containing triangles
-fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let cv_prep: usize = mem.stack(layout.CURVE_RAY_PREP_SIZE, 16)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
     let dx: f32 = rd.x
@@ -6461,7 +6483,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
                 codec.write_vec3f(cv_ro_p, ro)
                 codec.write_vec3f(cv_rd_p, rd)
             }
-            let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm, bvh, pack, tmax, cv_prep)
+            let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm, bvh, pack, tmax, cv_prep, ray_time)
             if eh != 0 {
                 exit_loop = 0
                 break
@@ -6520,7 +6542,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
 }
 
 // ZERO triangle permutation/shear, ZERO 5x live YMMs, ZERO tri_prep/dbl_scratch, direct HotCurve/HotBLP prefetch.
-fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
@@ -6601,7 +6623,7 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                 codec.write_vec3f(hs_rd_p, rd)
             }
             mem.store_f32(hs_tm_p, cur_tm)
-            mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si)
+            mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si, ray_time)
             let ext_tm: f32 = mem.load_f32(hs_tm_p)
             psp = sp
             pop_cur_tm = ext_tm
@@ -6665,7 +6687,7 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
 }
 
 // Triangle-free multi-level CWBVH8 shadow traversal (e.g. Hair / Curves / BLPs)
-fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(1024, 16)
@@ -6732,7 +6754,7 @@ fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f
                 codec.write_vec3f(cv_ro_p, ro)
                 codec.write_vec3f(cv_rd_p, rd)
             }
-            let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep)
+            let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep, ray_time)
             if eh != 0 {
                 exit_dispatch = 0
                 break
@@ -6761,43 +6783,43 @@ fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f
 }
 
 // Thin immutable cap_flags dispatchers (used by both top-level BVH and instanced BLASes.)
-fn mbvh8_intersect(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+fn mbvh8_intersect(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     let cap: i32 = mem.load_i32(pack + layout.MBVH8_PACK_CAP_FLAGS)
     let is_lr: bool = (cap & 4) != 0
     let has_tris: bool = (cap & 1) != 0
     if is_lr {
         if has_tris {
-            let r_lt: i32 = mbvh8_intersect_leaf_root_tri(bvh, pack, ro, rd, tmax_in, out_si)
+            let r_lt: i32 = mbvh8_intersect_leaf_root_tri(bvh, pack, ro, rd, tmax_in, out_si, ray_time)
             return r_lt
         }
-        let r_ln: i32 = mbvh8_intersect_leaf_root_notri(bvh, pack, ro, rd, tmax_in, out_si)
+        let r_ln: i32 = mbvh8_intersect_leaf_root_notri(bvh, pack, ro, rd, tmax_in, out_si, ray_time)
         return r_ln
     }
     if has_tris {
-        let r_tt: i32 = mbvh8_intersect_tri(bvh, pack, ro, rd, tmax_in, out_si)
+        let r_tt: i32 = mbvh8_intersect_tri(bvh, pack, ro, rd, tmax_in, out_si, ray_time)
         return r_tt
     }
-    let r_tn: i32 = mbvh8_intersect_notri(bvh, pack, ro, rd, tmax_in, out_si)
+    let r_tn: i32 = mbvh8_intersect_notri(bvh, pack, ro, rd, tmax_in, out_si, ray_time)
     return r_tn
 }
 
-fn mbvh8_intersect_p(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+fn mbvh8_intersect_p(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     let cap: i32 = mem.load_i32(pack + layout.MBVH8_PACK_CAP_FLAGS)
     let is_lr: bool = (cap & 4) != 0
     let has_tris: bool = (cap & 1) != 0
     if is_lr {
         if has_tris {
-            let r_lt: i32 = mbvh8_intersect_p_leaf_root_tri(bvh, pack, ro, rd, tmax)
+            let r_lt: i32 = mbvh8_intersect_p_leaf_root_tri(bvh, pack, ro, rd, tmax, ray_time)
             return r_lt
         }
-        let r_ln: i32 = mbvh8_intersect_p_leaf_root_notri(bvh, pack, ro, rd, tmax)
+        let r_ln: i32 = mbvh8_intersect_p_leaf_root_notri(bvh, pack, ro, rd, tmax, ray_time)
         return r_ln
     }
     if has_tris {
-        let r_tt: i32 = mbvh8_intersect_p_tri(bvh, pack, ro, rd, tmax)
+        let r_tt: i32 = mbvh8_intersect_p_tri(bvh, pack, ro, rd, tmax, ray_time)
         return r_tt
     }
-    let r_tn: i32 = mbvh8_intersect_p_notri(bvh, pack, ro, rd, tmax)
+    let r_tn: i32 = mbvh8_intersect_p_notri(bvh, pack, ro, rd, tmax, ray_time)
     return r_tn
 }
 
@@ -7023,7 +7045,15 @@ fn bad_ray(ro: rec.Vec3f, rd: rec.Vec3f, limit: f32) -> bool {
     return !(valid_origin && valid_direction && limit > zero) || (rd.x == zero && rd.y == zero && rd.z == zero)
 }
 
-pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize) -> i32 {
+pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, out_si: usize) -> i32 {
+    return bvh_intersect_at(bvh, ro, rd, limit, out_si, 0.0)
+}
+
+pub fn bvh_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32) -> i32 {
+    return bvh_intersect_p_at(bvh, ro, rd, limit, 0.0)
+}
+
+pub fn bvh_intersect_at(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out_si: usize, ray_time: f32) -> i32 {
     if bad_ray(ro, rd, tmax_in) {
         return 0
     }
@@ -7032,12 +7062,12 @@ pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out
     let is_mbvh8: bool = n_nodes < 0
     let nonnull_n: bool = nodes != 0
     if is_mbvh8 && nonnull_n {
-        let mr: i32 = mbvh8_intersect(bvh, nodes, ro, rd, tmax_in, out_si)
+        let mr: i32 = mbvh8_intersect(bvh, nodes, ro, rd, tmax_in, out_si, ray_time)
         return mr
     }
     let kd: usize = mem.load_usize(bvh + layout.PBRT_BVH_KDTREE)
     if kd != 0 {
-        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax_in, out_si)
+        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax_in, out_si, ray_time)
         return kdr
     }
     if !((n_nodes > 0) && nonnull_n) {
@@ -7047,7 +7077,7 @@ pub fn bvh_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f32, out
     return br_v
 }
 
-pub fn bvh_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
+pub fn bvh_intersect_p_at(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, ray_time: f32) -> i32 {
     if bad_ray(ro, rd, tmax) {
         return 0
     }
@@ -7056,12 +7086,12 @@ pub fn bvh_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i
     let is_mbvh8_p: bool = n_nodes < 0
     let nonnull_np: bool = nodes != 0
     if is_mbvh8_p && nonnull_np {
-        let mrp: i32 = mbvh8_intersect_p(bvh, nodes, ro, rd, tmax)
+        let mrp: i32 = mbvh8_intersect_p(bvh, nodes, ro, rd, tmax, ray_time)
         return mrp
     }
     let kd: usize = mem.load_usize(bvh + layout.PBRT_BVH_KDTREE)
     if kd != 0 {
-        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax, 0)
+        let kdr: i32 = kdtree_query(bvh, ro, rd, tmax, 0, ray_time)
         return kdr
     }
     if !((n_nodes > 0) && nonnull_np) {

@@ -52,7 +52,7 @@
   ptr, i32, i32, i32, i32, i32, i32
 }
 %struct.PbrtProto = type {
-  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
 }
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr, [3 x ptr] }
 %struct.PbrtFilter = type { i32, float, float, float, float }
@@ -169,8 +169,8 @@ declare void @pbrt_si_inherit_medium(ptr, i32) nounwind
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to_interaction(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Vec3f @pbrt_shadow_direction(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 declare i32 @pbrt_scene_has_interface(ptr)
 
 declare %struct.MediumProps @pbrt_medium_sample_point(ptr, %struct.Vec3f, <4 x float>)
@@ -191,7 +191,7 @@ declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32)
 declare <4 x float> @pbrt_dielectric_f_and_pdf_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, float, i32, ptr)
 declare %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, i32, float, i32)
-declare i32 @pbrt_bssrdf_probe_sample(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_bssrdf_probe_sample_at(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr, float)
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
@@ -403,7 +403,7 @@ done:
 ; si_ptr != null -> surface interaction; si_ptr == null -> medium at (p_med, wo_med, med_id, g_med)
 ; ============================================================================
 
-define internal <4 x float> @volpath_sample_ld_ex(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %si_ptr, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %p_med, %struct.Vec3f %wo_med, i32 %med_id, float %g_med, <4 x float> %lams, ptr noalias captures(none) %samp, <4 x float> %beta, <4 x float> %r_p, i32 %has_iface, i32 %bsdf_mode, i32 %do_reg, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr readonly captures(none) %prep_bsdf) nounwind {
+define internal <4 x float> @volpath_sample_ld_ex(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %si_ptr, %struct.TextureDiffs %uv_diffs, %struct.Vec3f %p_med, %struct.Vec3f %wo_med, i32 %med_id, float %g_med, <4 x float> %lams, ptr noalias captures(none) %samp, <4 x float> %beta, <4 x float> %r_p, i32 %has_iface, i32 %bsdf_mode, i32 %do_reg, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr readonly captures(none) %prep_bsdf, float %ray_time) nounwind {
 entry:
   %p_l_a = alloca float, align 4
   %sp_a = alloca float, align 4
@@ -616,7 +616,7 @@ fast_sh_chk:
   br i1 %d_ok_f, label %fast_sh, label %tr_done
 
 fast_sh:
-  %occ_f = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0)
+  %occ_f = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, float %ltm0, float %ray_time)
   %vis_f = icmp eq i32 %occ_f, 0
   br i1 %vis_f, label %tr_done, label %ret0
 
@@ -635,7 +635,7 @@ tr_loop:
   br i1 %d_ok, label %tr_isect, label %tr_done
 
 tr_isect:
-  %shit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm, ptr %s_si)
+  %shit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %lro, %struct.Vec3f %lrd, float %ltm, ptr %s_si, float %ray_time)
   %is_shit = icmp ne i32 %shit, 0
   br i1 %is_shit, label %chk_opaque, label %chk_sh_med
 
@@ -890,7 +890,7 @@ entry:
   %acc_med = alloca i32, align 4
   store i32 -1, ptr %acc_med, align 4
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
-  %r = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %si_ptr, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %p_med, %struct.Vec3f %wo_med, i32 %med_id, float %g_med, <4 x float> %lams, ptr %samp, <4 x float> %beta, <4 x float> %r_p, i32 %hi, i32 0, i32 0, ptr %acc_d, ptr %acc_t, ptr %acc_med, ptr null)
+  %r = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %si_ptr, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %p_med, %struct.Vec3f %wo_med, i32 %med_id, float %g_med, <4 x float> %lams, ptr %samp, <4 x float> %beta, <4 x float> %r_p, i32 %hi, i32 0, i32 0, ptr %acc_d, ptr %acc_t, ptr %acc_med, ptr null, float 0.0)
   ret <4 x float> %r
 }
 
@@ -898,7 +898,7 @@ entry:
 ; Outlined Cold Subsurface BSSRDF Probe Step (keeps 112B pi_si off hot stack)
 ; ============================================================================
 
-define internal void @volpath_sss_step(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %mp_chk, i32 %mat_id, ptr noalias captures(none) %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr noalias writeonly captures(none) %out) nounwind noinline cold {
+define internal void @volpath_sss_step(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %mp_chk, i32 %mat_id, ptr noalias captures(none) %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr noalias writeonly captures(none) %out, float %ray_time) nounwind noinline cold {
 entry:
   %pi_si = alloca %struct.SurfaceInteraction, align 16
   %sss_wt = alloca <4 x float>, align 16
@@ -914,7 +914,7 @@ entry:
 
   %u_p1 = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_p2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %p_ok = call i32 @pbrt_bssrdf_probe_sample(ptr %bvh, ptr %mp_chk, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %u_p1, %struct.Vec2f %u_p2, ptr %samp, ptr %pi_si, ptr %sss_wt, ptr %sss_ru_sc)
+  %p_ok = call i32 @pbrt_bssrdf_probe_sample_at(ptr %bvh, ptr %mp_chk, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %u_p1, %struct.Vec2f %u_p2, ptr %samp, ptr %pi_si, ptr %sss_wt, ptr %sss_ru_sc, float %ray_time)
   %got_pi = icmp ne i32 %p_ok, 0
   br i1 %got_pi, label %sss_eval_exit, label %ret_fail_entry
 
@@ -935,7 +935,7 @@ sss_after_prop:
   %has_lights = and i1 %hl0, %hl1
   br i1 %has_lights, label %sss_call_nee, label %sss_after_nee
 sss_call_nee:
-  %Ld_sw = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %pi_si, %struct.TextureDiffs zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 -1, float 0.0, <4 x float> %lams, ptr %samp, <4 x float> %beta_sss, <4 x float> %ru_sss, i32 %has_iface, i32 2, i32 0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr null)
+  %Ld_sw = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %pi_si, %struct.TextureDiffs zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 -1, float 0.0, <4 x float> %lams, ptr %samp, <4 x float> %beta_sss, <4 x float> %ru_sss, i32 %has_iface, i32 2, i32 0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr null, float %ray_time)
   %L_sss_nee = fadd <4 x float> %L_after_nee, %Ld_sw
   br label %sss_after_nee
 sss_after_nee:
@@ -1096,7 +1096,7 @@ ret_cur_L:
   ret <4 x float> %L
 
 trace_ray:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %diff_time)
   %is_hit = icmp ne i32 %hit, 0
   %in_med0 = icmp sge i32 %med_id, 0
   %in_med1 = icmp slt i32 %med_id, %n_media
@@ -1316,7 +1316,7 @@ m_sca_nee:
   %mpt = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %ro, %struct.Vec3f %rd_n, float %mt_sca)
   ; SampleT_maj normalizes a copy for distance, but its callback sees -ray.d.
   %wo_m = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %Ld_med = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr null, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %mpt, %struct.Vec3f %wo_m, i32 %med_id, float %g_sca, <4 x float> %lams, ptr %samp, <4 x float> %beta_med_sc_f, <4 x float> %ru_med_sc_f, i32 %has_iface, i32 0, i32 0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr null)
+  %Ld_med = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr null, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %mpt, %struct.Vec3f %wo_m, i32 %med_id, float %g_sca, <4 x float> %lams, ptr %samp, <4 x float> %beta_med_sc_f, <4 x float> %ru_med_sc_f, i32 %has_iface, i32 0, i32 0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr null, float %diff_time)
   %L_med_sc = fadd <4 x float> %L_sca_in, %Ld_med
   %u_ph = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %pdf_ph = call float @pbrt_hg_sample(%struct.Vec3f %wo_m, float %g_sca, %struct.Vec2f %u_ph, ptr %wi_ph_a)
@@ -1706,7 +1706,7 @@ after_prep_bsdf:
   br i1 %run_nee, label %call_nee, label %after_nee
 call_nee:
   %nee_mode = zext i1 %is_sss to i32
-  %Ld_s = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %si, %struct.TextureDiffs %uv_diffs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 -1, float 0.0, <4 x float> %lams, ptr %samp, <4 x float> %beta_post, <4 x float> %ru_post, i32 %has_iface, i32 %nee_mode, i32 %do_reg, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %prep_arg)
+  %Ld_s = call <4 x float> @volpath_sample_ld_ex(ptr %sc, ptr %si, %struct.TextureDiffs %uv_diffs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 -1, float 0.0, <4 x float> %lams, ptr %samp, <4 x float> %beta_post, <4 x float> %ru_post, i32 %has_iface, i32 %nee_mode, i32 %do_reg, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %prep_arg, float %diff_time)
   %L_nee = fadd <4 x float> %L_after_al, %Ld_s
   br label %after_nee
 after_nee:
@@ -1796,7 +1796,7 @@ after_rl:
 
 ; --- Cold Outlined Subsurface BSSRDF Probe Call ---
 sss_call:
-  call void @volpath_sss_step(ptr %sc, ptr %active_mp_chk, i32 %active_mat_id, ptr %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out)
+  call void @volpath_sss_step(ptr %sc, ptr %active_mp_chk, i32 %active_mat_id, ptr %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out, float %diff_time)
   %so0 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 0
   %so5 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 5
   %L_after_sss_nee = load <4 x float>, ptr %so0, align 16

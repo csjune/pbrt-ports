@@ -215,7 +215,7 @@ fn sppm_halton_sample(dim: i32, idx: i64, seed: i32) -> f64 {
     return u
 }
 
-fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x4, samp: usize, uvd: rec.TextureDiffs) -> rec.F64x4 {
+fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x4, samp: usize, uvd: rec.TextureDiffs, ray_time: f64) -> rec.F64x4 {
     let p_l_a: usize = mem.stack(8, 8)
     let stmax_a: usize = mem.stack(8, 8)
     let meshes_p: usize = sc + layout.PBRT_SCENE_MESHES
@@ -280,7 +280,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F64x
     }
     let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
     let stmax: f64 = mem.load_f64(stmax_a)
-    let occ: i32 = bvh.bvh_intersect_p(bvh_2, sray.origin, sray.direction, stmax)
+    let occ: i32 = bvh.bvh_intersect_p_at(bvh_2, sray.origin, sray.direction, stmax, ray_time)
     if occ != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
@@ -378,7 +378,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                 var rd: rec.Vec3f = rd0
                 var exit_bounce: i32 = 0
                 loop {
-                    let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+                    let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
                     if hit == 0 {
                         exit_bounce = 0
                         break
@@ -523,7 +523,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     }
                     // The light and its position are sampled even for a delta
                     // interface. Its zero BSDF contribution is discarded later.
-                    let Ld: rec.F64x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd)
+                    let Ld: rec.F64x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd, ray0.time)
                     sppm_add_ld(pix_ld, vec.fmul_f64x4(beta, Ld), vctx, camera_swl)
                     var have_vp_next: i32 = 0
                     if visible_diffuse || visible_glossy {
@@ -866,7 +866,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                             exit_b_loop = 0
                             break
                         }
-                        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+                        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, path_time)
                         if hit == 0 {
                             exit_b_loop = 0
                             break

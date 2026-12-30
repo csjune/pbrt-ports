@@ -1011,6 +1011,7 @@ pub const PBRT_IMAGE_SIZE: usize = 40
 pub const PBRT_INSTANCE_PROTOTYPE_BVH: usize = 0
 pub const PBRT_INSTANCE_WORLD_FROM_OBJECT: usize = 16
 pub const PBRT_INSTANCE_SWAPS_HANDEDNESS: usize = 144
+pub const PBRT_INSTANCE_MOTION: usize = 152
 pub const PBRT_INSTANCE_SIZE: usize = 160
 
 pub const PBRT_LEX_BUFFER: usize = 0
@@ -1314,7 +1315,10 @@ pub const PBRT_PROTO_N_CURVE_PARENTS: usize = 52
 pub const PBRT_PROTO_BVH: usize = 56
 pub const PBRT_PROTO_LAST_TEXTURES: usize = 168
 pub const PBRT_PROTO_IS_BUILT: usize = 176
-pub const PBRT_PROTO_SIZE: usize = 184
+pub const PBRT_PROTO_CHILDREN: usize = 184
+pub const PBRT_PROTO_N_CHILDREN: usize = 192
+pub const PBRT_PROTO_CAP_CHILDREN: usize = 196
+pub const PBRT_PROTO_SIZE: usize = 200
 
 pub const PBRT_PTEX_SIZE: usize = 112
 

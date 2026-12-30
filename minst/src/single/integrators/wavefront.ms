@@ -154,10 +154,11 @@ fn scatter_subsurface(sc: usize, st: usize, pid: i32, depth: i32, si: usize, mat
     let out_beta = mem.stack(16, 32)
     let out_ru = mem.stack(16, 32)
     let sampler = st + layout.WF_PATH_STATE_SAMPLER
+    let ray_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
     let uc = film_camera.sampler_get_1d(sampler)
     let u = film_camera.sampler_get_2d(sampler)
     let textures = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    if bssrdf.bssrdf_probe_wavefront(sc + layout.PBRT_SCENE_BVH, material, mat_id, textures, si, lams, uc, u, beta, ru, exit_si, out_beta, out_ru) == 0 {
+    if bssrdf.bssrdf_probe_wavefront(sc + layout.PBRT_SCENE_BVH, material, mat_id, textures, si, lams, uc, u, beta, ru, exit_si, out_beta, out_ru, ray_time) == 0 {
         return
     }
     // The wavefront probe carries the entry interface through the material.
@@ -320,6 +321,7 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
     while !(i >= n_rays) {
         let rq: usize = ray_q + i as i64 as usize * layout.WF_RAY_ITEM_SIZE
         let pid: i32 = mem.load_i32(rq + layout.WF_RAY_ITEM_PATH_ID)
+        let ray_time = mem.load_f32(states + pid as usize * layout.WF_PATH_STATE_SIZE + layout.WF_PATH_STATE_TIME)
         let ro: rec.Vec3f = codec.read_vec3f(rq + layout.WF_RAY_ITEM_ORIGIN)
         let rd: rec.Vec3f = codec.read_vec3f(rq + layout.WF_RAY_ITEM_DIRECTION)
         let med_id: i32 = mem.load_i32(rq + layout.WF_RAY_ITEM_MEDIUM)
@@ -330,7 +332,7 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
             let nm: i32 = mem.load_i32(n_med_p)
             mem.store_i32(n_med_p, nm + 1)
             let mq: usize = med_q + nm as i64 as usize * layout.WF_HIT_ITEM_SIZE
-            let hit_m: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), mq + layout.WF_HIT_ITEM_INTERACTION)
+            let hit_m: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), mq + layout.WF_HIT_ITEM_INTERACTION, ray_time)
             // A surface reached through the medium queue uses -ray.d
             // for both emission and BSDF evaluation (wavefront/media.cpp).
             // Re-normalizing it can move the next medium sample to another ray.
@@ -345,7 +347,7 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
         } else {
             let nh: i32 = mem.load_i32(n_hit_p)
             let hq: usize = hit_q + nh as i64 as usize * layout.WF_HIT_ITEM_SIZE
-            let hit_n: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), hq + layout.WF_HIT_ITEM_INTERACTION)
+            let hit_n: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), hq + layout.WF_HIT_ITEM_INTERACTION, ray_time)
             if hit_n != 0 {
                 mem.store_i32(n_hit_p, nh + 1)
                 mem.store_i32(hq + layout.WF_HIT_ITEM_PATH_ID, pid)
@@ -1250,6 +1252,7 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
         let scat_pdf: f32 = mem.load_f32(sh + layout.WF_SHADOW_ITEM_SCATTERING_PDF)
         let is_dl_i: i32 = mem.load_i32(sh + layout.WF_SHADOW_ITEM_IS_DELTA)
         let st: usize = states + pid as i64 as usize * layout.WF_PATH_STATE_SIZE
+        let ray_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
         let L_p: usize = st + layout.WF_PATH_STATE_RADIANCE
         let swl: rec.SampledWavelengths = codec.read_sampled_wavelengths(st + layout.WF_PATH_STATE_WAVELENGTHS)
         let lams: rec.F32x4 = swl.lambda
@@ -1278,7 +1281,7 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                         exit_tr_loop = 0
                         break
                     }
-                    let shit: i32 = bvh.bvh_intersect(bvh_2, lro, lrd, ltm, s_si)
+                    let shit: i32 = bvh.bvh_intersect_at(bvh_2, lro, lrd, ltm, s_si, ray_time)
                     let is_shit: bool = shit != 0
                     if is_shit {
                         let sm_id: i32 = mem.load_i32(s_si + layout.SURFACE_INTERACTION_MATERIAL)
@@ -1504,10 +1507,10 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
         if visit_fast_sh {
             var occ: i32 = 0
             if no_iface {
-                let occ_b: i32 = bvh.bvh_intersect_p(bvh_2, lro0, lrd0, ltm0)
+                let occ_b: i32 = bvh.bvh_intersect_p_at(bvh_2, lro0, lrd0, ltm0, ray_time)
                 occ = occ_b
             } else {
-                let occ_i: i32 = bdpt.shadow_occluded_ex(sc, lro0, lrd0, ltm0, has_iface)
+                let occ_i: i32 = bdpt.shadow_occluded_ex(sc, lro0, lrd0, ltm0, has_iface, ray_time)
                 occ = occ_i
             }
             if occ == 0 {

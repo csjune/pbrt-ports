@@ -2344,13 +2344,15 @@ fn test_parser_lexer_iss47() {
         let ok_lt1: bool = ok_lsp && ok_ldi
         let ok_lt2: bool = ok_lui && ok_lpr
         let ok_lts: bool = (ok_lt0 && ok_lt1) && ok_lt2
-        let ms: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
-        let m0_P: usize = mem.load_usize(ms + layout.PBRT_TRI_MESH_POSITIONS)
-        let m0_x0: f64 = mem.load_f64(m0_P)
-        let m1_P: usize = mem.load_usize(ms + layout.PBRT_TRI_MESH_SIZE + layout.PBRT_TRI_MESH_POSITIONS)
-        let m1_x0: f64 = mem.load_f64(m1_P)
-        let m1_mid: i32 = mem.load_i32(ms + layout.PBRT_TRI_MESH_SIZE + layout.PBRT_TRI_MESH_MAT_ID)
-        let ok_ax: bool = parity_near(m0_x0, 0.0, 9.999999974752427e-7)
+        // The moving triangle has its own prototype. The first world
+        // mesh retains the green material and x=0 after the import.
+        let ms = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        let m1_x0 = mem.load_f64(mem.load_usize(ms + layout.PBRT_TRI_MESH_POSITIONS))
+        let m1_mid = mem.load_i32(ms + layout.PBRT_TRI_MESH_MAT_ID)
+        let tree_ax = sc + layout.PBRT_SCENE_BVH
+        let ro_ax = linalg_shims.vec3_make(10.0625, 0.75, -1.0)
+        let rd_ax = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+        let ok_ax = scene.scene_finalize(sc) != 0 && bvh.bvh_intersect_p_at(tree_ax, ro_ax, rd_ax, 2.0, 0.0) == 0 && bvh.bvh_intersect_p_at(tree_ax, ro_ax, rd_ax, 2.0, 1.0) != 0
         let ok_imp_x: bool = parity_near(m1_x0, 0.0, 9.999999974752427e-7)
         let ok_imp: bool = ok_imp_x && (m1_mid == 1)
         let cvs: usize = mem.load_usize(sc + layout.PBRT_SCENE_CURVES)

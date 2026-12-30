@@ -733,7 +733,9 @@ pub fn proto_finalize(proto: usize, textures: usize) -> i32 {
     let n_shapes: i32 = mem.load_i32(proto + layout.PBRT_PROTO_N_SHAPES)
     let curves_2: usize = mem.load_usize(proto + layout.PBRT_PROTO_CURVES)
     let n_curves: i32 = mem.load_i32(proto + layout.PBRT_PROTO_N_CURVES)
-    let ok_value: i32 = bvh.bvh_build_ex(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, 0, 0, textures)
+    let children = mem.load_usize(proto + layout.PBRT_PROTO_CHILDREN)
+    let count = mem.load_i32(proto + layout.PBRT_PROTO_N_CHILDREN)
+    let ok_value: i32 = bvh.bvh_build_ex(bvh_2, meshes, n_meshes, shapes, n_shapes, curves_2, n_curves, children, count, textures)
     if ok_value == 0 {
         mem.store_i32(ibp, 0)
         return 0
@@ -817,26 +819,42 @@ pub fn scene_find_proto(sc: usize, name: usize) -> usize {
 }
 
 pub fn scene_add_instance(sc: usize, proto: usize, worldFromObj: usize, swaps_handedness: i32) -> i32 {
-    let b0: bool = sc == 0
-    let b1: bool = proto == 0
-    let b2: bool = worldFromObj == 0
-    if (b0 || b1) || b2 {
+    return scene_add_instance_at(sc, 0, proto, worldFromObj, swaps_handedness, 0)
+}
+
+// A null parent selects the world. The caller transfers ownership of
+// motion on success. The shared prototype remains owned by the scene.
+pub fn scene_add_instance_at(sc: usize, parent: usize, proto: usize, worldFromObj: usize, swaps_handedness: i32, motion: usize) -> i32 {
+    if sc == 0 || proto == 0 || worldFromObj == 0 {
         return -1
     }
-    let aux: usize = ensure_scene_aux(sc)
+    let aux = ensure_scene_aux(sc)
     if aux == 0 {
         return -1
     }
-    let np: usize = aux + layout.PBRT_SCENE_AUX_N_INSTANCES
-    let idx: i32 = mem.load_i32(np)
-    let slot: usize = grow_array(aux + layout.PBRT_SCENE_AUX_INSTANCES, np, aux + layout.PBRT_SCENE_AUX_CAP_INSTANCES, layout.PBRT_INSTANCE_SIZE as i64)
+    let array = if parent == 0 { aux + layout.PBRT_SCENE_AUX_INSTANCES } else { parent + layout.PBRT_PROTO_CHILDREN }
+    let np = if parent == 0 { aux + layout.PBRT_SCENE_AUX_N_INSTANCES } else { parent + layout.PBRT_PROTO_N_CHILDREN }
+    let cap = if parent == 0 { aux + layout.PBRT_SCENE_AUX_CAP_INSTANCES } else { parent + layout.PBRT_PROTO_CAP_CHILDREN }
+    let idx = mem.load_i32(np)
+    let slot = grow_array(array, np, cap, layout.PBRT_INSTANCE_SIZE as i64)
     if slot == 0 {
         return -1
     }
     mem.store_usize(slot + layout.PBRT_INSTANCE_PROTOTYPE_BVH, proto + layout.PBRT_PROTO_BVH)
     mem.copy(slot + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT, worldFromObj, layout.TRANSFORM_SIZE as i64 as usize)
+    mem.store_usize(slot + layout.PBRT_INSTANCE_MOTION, motion)
     mem.store_i32(slot + layout.PBRT_INSTANCE_SWAPS_HANDEDNESS, swaps_handedness)
     return idx
+}
+
+fn free_instances(instances: usize, count: i32) {
+    var i: i32 = 0
+    while i < count {
+        let slot = instances + i as usize * layout.PBRT_INSTANCE_SIZE
+        ffi.lml_free(mem.load_usize(slot + layout.PBRT_INSTANCE_MOTION))
+        i = i + 1
+    }
+    ffi.lml_free(instances)
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -1298,6 +1316,7 @@ pub fn scene_free(sc: usize) {
             if pr != 0 {
                 let pr_nm: usize = mem.load_usize(pr + layout.PBRT_PROTO_NAME)
                 ffi.lml_free(pr_nm)
+                free_instances(mem.load_usize(pr + layout.PBRT_PROTO_CHILDREN), mem.load_i32(pr + layout.PBRT_PROTO_N_CHILDREN))
                 bvh.bvh_free(pr + layout.PBRT_PROTO_BVH)
                 let pr_ms: usize = mem.load_usize(pr + layout.PBRT_PROTO_MESHES)
                 let pr_nm_cnt: i32 = mem.load_i32(pr + layout.PBRT_PROTO_N_MESHES)
@@ -1336,7 +1355,7 @@ pub fn scene_free(sc: usize) {
         }
         ffi.lml_free(faux_pr)
         let faux_in: usize = mem.load_usize(aux_f + layout.PBRT_SCENE_AUX_INSTANCES)
-        ffi.lml_free(faux_in)
+        free_instances(faux_in, mem.load_i32(aux_f + layout.PBRT_SCENE_AUX_N_INSTANCES))
         let faux_ht: usize = mem.load_usize(aux_f + layout.PBRT_SCENE_AUX_PROTOTYPE_HASH)
         ffi.lml_free(faux_ht)
         let emit_head: usize = mem.load_usize(aux_f + layout.PBRT_SCENE_AUX_CURVE_STORE)

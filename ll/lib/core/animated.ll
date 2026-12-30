@@ -247,6 +247,29 @@ eval:
   ret float %result
 }
 
+define dso_local i1 @pbrt_transforms_differ(ptr %start, ptr %finish) nounwind memory(argmem: read) {
+entry:
+  br label %compare
+compare:
+  %i = phi i32 [ 0, %entry ], [ %i1, %same ]
+  %pa = getelementptr <4 x float>, ptr %start, i32 %i
+  %pb = getelementptr <4 x float>, ptr %finish, i32 %i
+  %row_a = load <4 x float>, ptr %pa, align 16
+  %row_b = load <4 x float>, ptr %pb, align 16
+  %different = fcmp une <4 x float> %row_a, %row_b
+  %mask = bitcast <4 x i1> %different to i4
+  %moving = icmp ne i4 %mask, 0
+  br i1 %moving, label %yes, label %same
+same:
+  %i1 = add i32 %i, 1
+  %last = icmp eq i32 %i1, 4
+  br i1 %last, label %no, label %compare
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
 define internal i1 @animation_init(ptr %anim, ptr %start, ptr %finish, float %t0, float %t1) nounwind {
 entry:
   %end = getelementptr %struct.AnimatedTransform, ptr %anim, i64 0, i32 1
@@ -264,21 +287,8 @@ entry:
   store %struct.Transform %b, ptr %end, align 16
   store float %t0, ptr %time0, align 4
   store float %t1, ptr %time1, align 4
-  br label %compare
-compare:
-  %i = phi i32 [ 0, %entry ], [ %i1, %same ]
-  %pa = getelementptr <4 x float>, ptr %start, i32 %i
-  %pb = getelementptr <4 x float>, ptr %finish, i32 %i
-  %row_a = load <4 x float>, ptr %pa, align 16
-  %row_b = load <4 x float>, ptr %pb, align 16
-  %different = fcmp une <4 x float> %row_a, %row_b
-  %mask = bitcast <4 x i1> %different to i4
-  %moving = icmp ne i4 %mask, 0
-  br i1 %moving, label %decompose_start, label %same
-same:
-  %i1 = add i32 %i, 1
-  %last = icmp eq i32 %i1, 4
-  br i1 %last, label %stationary, label %compare
+  %motion = call i1 @pbrt_transforms_differ(ptr %start, ptr %finish)
+  br i1 %motion, label %decompose_start, label %stationary
 stationary:
   ; Zero distinguishes static transforms from a positive shortest-arc sinc.
   store float 0.0, ptr %den, align 4
@@ -312,6 +322,34 @@ shortest:
   ret i1 true
 fail:
   ret i1 false
+}
+
+define dso_local ptr @pbrt_instance_motion_new(ptr %start, ptr %end, float %t0, float %t1) nounwind {
+entry:
+  %motion = call ptr @lml_alloc(i64 ptrtoint (ptr getelementptr (%struct.AnimatedTransform, ptr null, i64 1) to i64))
+  %allocated = icmp ne ptr %motion, null
+  br i1 %allocated, label %init, label %fail
+init:
+  %ok = call i1 @animation_init(ptr %motion, ptr %start, ptr %end, float %t0, float %t1)
+  br i1 %ok, label %done, label %release
+release:
+  call void @lml_free(ptr %motion)
+  br label %fail
+fail:
+  ret ptr null
+done:
+  ret ptr %motion
+}
+
+define dso_local ptr @pbrt_instance_transform_at(ptr %fixed, ptr %motion, float %time, ptr %scratch) nounwind {
+entry:
+  %moving = icmp ne ptr %motion, null
+  br i1 %moving, label %sample, label %static
+sample:
+  call void @interpolate(ptr %motion, float %time, ptr %scratch)
+  ret ptr %scratch
+static:
+  ret ptr %fixed
 }
 
 define internal <4 x float> @broadcast(float %x) nounwind memory(none) alwaysinline {

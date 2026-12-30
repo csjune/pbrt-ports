@@ -19,7 +19,7 @@
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtProto = type {
-  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32, ptr, i32, i32
 }
 %struct.PbrtShape = type {
   i32, %struct.Transform,
@@ -448,7 +448,7 @@ entry:
 }
 
 ; Test 2: SAH BVH build, closest hit, occlusion, empty BVH safety
-%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare float @lml_next_float_up(float) nounwind memory(none)
 @n_inst_bounds = private unnamed_addr constant [25 x i8] c"core/instance_hit_bounds\00", align 1
@@ -478,6 +478,8 @@ entry:
 wrap:
   store %struct.PbrtInstance zeroinitializer, ptr %inst, align 16
   store ptr %blas, ptr %inst, align 8
+  %motion_ptr = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 3
+  store ptr null, ptr %motion_ptr, align 8
   %xf = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 1
   %sx = select i1 %mirror, float -1.0, float 1.0
   call void @pbrt_xform_scale(float %sx, float 1.0, float 1.0, ptr %xf)

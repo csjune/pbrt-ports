@@ -1078,6 +1078,41 @@ fn test_p7_reverse() {
     p7_end()
 }
 
+fn check_nested_ray(tree: usize, x: f32, y: f32, time: f32, expected: i32) {
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let ro = linalg_shims.vec3_make(x, y, -5.0)
+    let rd = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    p7_chk(bvh.bvh_intersect_at(tree, ro, rd, 10.0, si, time) == expected)
+    p7_chk(bvh.bvh_intersect_p_at(tree, ro, rd, 10.0, time) == expected)
+    p7_chk(bvh.bvh_intersect_p_at(tree, ro, rd, 4.0, time) == 0)
+}
+
+fn test_p7_nested() {
+    p7_begin(mem.literal("phase7/nested_animated_shape"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let path = mem.literal("build/p7_nested.pbrt")
+    scene.scene_init(sc)
+    scene_files.write_text(path, mem.literal("Option \"rendercoordsys\" \"world\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nTransformTimes 2 4\nCamera \"perspective\"\nWorldBegin\nObjectBegin \"carrier\"\nAttributeBegin\nTranslate -2 0 0\nShape \"sphere\" \"float radius\" 0.125\nAttributeEnd\nActiveTransform EndTime\nTranslate 2 0 0\nActiveTransform All\nShape \"sphere\" \"float radius\" 0.125\nObjectEnd\nAttributeBegin\nActiveTransform EndTime\nTranslate 0 2 0\nScale 3 1 1\nActiveTransform All\nObjectInstance \"carrier\"\nAttributeEnd\nTranslate 0 -5 0\nObjectInstance \"carrier\"\n"))
+    let ready = parser.parse_scene_file(path, sc) != 0 && scene.scene_finalize(sc) != 0
+    ffi.lml_fs_remove(path)
+    p7_chk(ready)
+    if ready {
+        // At mid-shutter the sphere is at x=2*1=2. Combining the two
+        // transforms before interpolation would put the sphere at x=3.
+        let tree = sc + layout.PBRT_SCENE_BVH
+        check_nested_ray(tree, 0.0, 0.0, 0.0, 1)
+        check_nested_ray(tree, 2.0, 1.0, 3.0, 1)
+        check_nested_ray(tree, 3.0, 1.0, 3.0, 0)
+        check_nested_ray(tree, 0.0, 1.0, 3.0, 0)
+        check_nested_ray(tree, 6.0, 2.0, 5.0, 1)
+        check_nested_ray(tree, -4.0, 1.0, 3.0, 1)
+        check_nested_ray(tree, 1.0, -5.0, 3.0, 1)
+        check_nested_ray(tree, 0.0, -5.0, 3.0, 0)
+    }
+    scene.scene_free(sc)
+    p7_end()
+}
+
 fn test_p7_wavefront() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
@@ -1945,6 +1980,7 @@ pub fn test_phase7_all() {
     test_p7_strategies()
     test_p7_masked()
     test_p7_reverse()
+    test_p7_nested()
     test_p7_wavefront()
     test_p7_camera_bounds()
     test_p7_mlt_streams()

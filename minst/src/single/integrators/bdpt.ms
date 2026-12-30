@@ -1448,7 +1448,7 @@ pub fn scene_has_interface(sc: usize) -> i32 {
     return (exit_loop != 0) as i32
 }
 
-fn bdpt_shadow_occluded_slow(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f32) -> i32 {
+fn bdpt_shadow_occluded_slow(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f32, ray_time: f32) -> i32 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -1461,7 +1461,7 @@ fn bdpt_shadow_occluded_slow(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f3
             exit_loop = 0
             break
         }
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, rem_t, si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, rem_t, si, ray_time)
         if hit == 0 {
             exit_loop = 0
             break
@@ -1489,19 +1489,19 @@ fn bdpt_shadow_occluded_slow(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f3
     return (exit_loop != 0) as i32
 }
 
-pub fn shadow_occluded_ex(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f32, has_iface: i32) -> i32 {
+pub fn shadow_occluded_ex(sc: usize, ro0: rec.Vec3f, rd: rec.Vec3f, tmax0: f32, has_iface: i32, ray_time: f32) -> i32 {
     let no_if: bool = has_iface == 0
     if no_if {
-        let occ_f: i32 = bvh.bvh_intersect_p(sc + layout.PBRT_SCENE_BVH, ro0, rd, tmax0)
+        let occ_f: i32 = bvh.bvh_intersect_p_at(sc + layout.PBRT_SCENE_BVH, ro0, rd, tmax0, ray_time)
         return occ_f
     }
-    let occ_s: i32 = bdpt_shadow_occluded_slow(sc, ro0, rd, tmax0)
+    let occ_s: i32 = bdpt_shadow_occluded_slow(sc, ro0, rd, tmax0, ray_time)
     return occ_s
 }
 
 fn shadow_occluded(sc: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32) -> i32 {
     let hi: i32 = scene_has_interface(sc)
-    let r: i32 = shadow_occluded_ex(sc, ro, rd, tmax, hi)
+    let r: i32 = shadow_occluded_ex(sc, ro, rd, tmax, hi, 0.0)
     return r
 }
 
@@ -1613,6 +1613,7 @@ fn track_segment(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, limit: f32, lams: rec
 }
 
 pub fn bdpt_transmittance(sc: usize, v0: usize, v1: usize, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, has_iface: i32) -> rec.F32x4 {
+    let ray_time = mem.load_f32(v0 + layout.BDPT_VERTEX_TIME)
     let p0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION)
     let e0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_POSITION_ERROR)
     let n0 = codec.read_vec3f(v0 + layout.BDPT_VERTEX_GEOMETRIC_NORMAL)
@@ -1632,7 +1633,7 @@ pub fn bdpt_transmittance(sc: usize, v0: usize, v1: usize, lams: rec.F32x4, samp
     let nmedia = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
     let tmax = ray_interaction.shadow_t_max()
     if has_iface == 0 && (medium < 0 || medium >= nmedia) {
-        if bvh.bvh_intersect_p(tree, ro, rd, tmax) != 0 {
+        if bvh.bvh_intersect_p_at(tree, ro, rd, tmax, ray_time) != 0 {
             return rec.zero_f32x4()
         }
         return one
@@ -1646,7 +1647,7 @@ pub fn bdpt_transmittance(sc: usize, v0: usize, v1: usize, lams: rec.F32x4, samp
     codec.write_f32x4(inv, one)
     var seeded = false
     loop {
-        let hit = bvh.bvh_intersect(tree, ro, rd, tmax, si)
+        let hit = bvh.bvh_intersect_at(tree, ro, rd, tmax, si, ray_time)
         var end = tmax
         if hit != 0 {
             let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -1754,7 +1755,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             exit_loop = 0
             break
         }
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), si, path_time)
         if medium >= 0 && medium < mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA) {
             let med = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA) + medium as usize * layout.PBRT_MEDIUM_SIZE
             let limit = if hit == 0 { mem.f32_from_bits(0x7f800000) } else { mem.load_f32(si + layout.SURFACE_INTERACTION_T) }

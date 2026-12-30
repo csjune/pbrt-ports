@@ -528,7 +528,7 @@ done:
   ret i32 %result
 }
 
-%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
 
 declare void @pbrt_xform_scale(float, float, float, ptr)
 declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
@@ -563,6 +563,8 @@ entry:
 fail:
   ret i1 false
 build:
+  %motion_ptr = getelementptr %struct.PbrtInstance, ptr %instance, i64 0, i32 3
+  store ptr null, ptr %motion_ptr, align 8
   %xf = getelementptr %struct.PbrtInstance, ptr %instance, i64 0, i32 1
   %swaps = getelementptr %struct.PbrtInstance, ptr %instance, i64 0, i32 2
   store ptr %proto, ptr %instance, align 8

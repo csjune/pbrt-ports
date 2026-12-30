@@ -51,7 +51,7 @@
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 
 ; Instanced BLAS reference: 0:proto_bvh (PbrtBVH*), 1:worldFromObj (Transform), 2:swaps_handedness
-%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32, ptr }
 ; 32 bytes exact: Bounds3f (24B) + i32 offset (firstPrim or secondChild) + i16 nPrims + i8 axis + i8 pad
 %struct.LinearBVHNode = type { %struct.Bounds3f, i32, i16, i8, i8 }
 ; 128-byte (2-CL) 64B-aligned conservatively quantized origin+scale CWBVH8 node:
@@ -257,6 +257,7 @@ declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float,
 declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
+declare ptr @pbrt_instance_transform_at(ptr, ptr, float, ptr)
 declare %struct.Bounds3f @pbrt_xform_apply_bounds(ptr, %struct.Bounds3f)
 declare float @pbrt_eval_texture_float_full(ptr, i32, float, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_empty()
@@ -2044,6 +2045,20 @@ done:
   ret void
 }
 
+define internal %struct.Bounds3f @instance_bounds(ptr %fixed, ptr %motion, %struct.Bounds3f %box) nounwind {
+entry:
+  %start = call %struct.Bounds3f @pbrt_xform_apply_bounds(ptr %fixed, %struct.Bounds3f %box)
+  %has_motion = icmp ne ptr %motion, null
+  br i1 %has_motion, label %animated, label %stationary
+stationary:
+  ret %struct.Bounds3f %start
+animated:
+  %last = getelementptr %struct.Transform, ptr %motion, i64 1
+  %end = call %struct.Bounds3f @pbrt_xform_apply_bounds(ptr %last, %struct.Bounds3f %box)
+  %combined = call %struct.Bounds3f @box_union_box(%struct.Bounds3f %start, %struct.Bounds3f %end)
+  ret %struct.Bounds3f %combined
+}
+
 define dso_local i32 @pbrt_bvh_build(ptr %bvh, ptr %meshes, i32 %n_meshes) nounwind {
 entry:
   %r = call i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr null)
@@ -2375,7 +2390,9 @@ fill_inst_chk_b:
   br i1 %i_empty, label %fill_inst_next, label %fill_inst_emit
 fill_inst_emit:
   %im_p = getelementptr %struct.PbrtInstance, ptr %instp, i64 0, i32 1, i32 0
-  %ib = call %struct.Bounds3f @pbrt_xform_apply_bounds(ptr %im_p, %struct.Bounds3f %ipb)
+  %anim_p = getelementptr %struct.PbrtInstance, ptr %instp, i64 0, i32 3
+  %anim = load ptr, ptr %anim_p, align 8
+  %ib = call %struct.Bounds3f @instance_bounds(ptr %im_p, ptr %anim, %struct.Bounds3f %ipb)
   %pii64 = sext i32 %pii to i64
   %idst = getelementptr %struct.BVHBuildPrim, ptr %bprims, i64 %pii64
   call void @pack_build_prim(ptr %idst, i32 -3, i32 %fi, %struct.Bounds3f %ib)
@@ -7229,8 +7246,9 @@ ret_false:
 }
 
 ; Closest-hit traversal into an instanced prototype BLAS
-define internal i32 @inst_intersect(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_si) nounwind {
+define internal i32 @inst_intersect(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_si, float %ray_time) nounwind {
 entry:
+  %scratch = alloca %struct.Transform, align 32
   %inst_o = alloca %struct.Vec3f, align 16
   %inst_d = alloca %struct.Vec3f, align 16
   %inst_max = alloca float, align 4
@@ -7241,7 +7259,10 @@ entry:
   br i1 %is_null, label %miss, label %do_ray
 
 do_ray:
-  %xf_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %xf_static = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %motion_ptr = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 3
+  %motion = load ptr, ptr %motion_ptr, align 8
+  %xf_p = call ptr @pbrt_instance_transform_at(ptr %xf_static, ptr %motion, float %ray_time, ptr %scratch)
   %m_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 0
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
   call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
@@ -7259,11 +7280,11 @@ do_ray:
   br i1 %p_fast, label %do_fast, label %do_gen
 
 do_fast:
-  %hit_f = call i32 @mbvh8_intersect(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si)
+  %hit_f = call i32 @mbvh8_intersect(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si, float %ray_time)
   br label %chk_hit
 
 do_gen:
-  %hit_g = call i32 @pbrt_bvh_intersect(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si)
+  %hit_g = call i32 @pbrt_bvh_intersect_at(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si, float %ray_time)
   br label %chk_hit
 
 chk_hit:
@@ -7353,8 +7374,9 @@ miss:
 }
 
 ; Shadow any-hit traversal into an instanced prototype BLAS
-define internal i32 @inst_intersect_p(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
+define internal i32 @inst_intersect_p(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind {
 entry:
+  %scratch = alloca %struct.Transform, align 32
   %inst_o = alloca %struct.Vec3f, align 16
   %inst_d = alloca %struct.Vec3f, align 16
   %inst_max = alloca float, align 4
@@ -7364,7 +7386,10 @@ entry:
   br i1 %is_null, label %miss, label %do_ray
 
 do_ray:
-  %xf_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %xf_static = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %motion_ptr = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 3
+  %motion = load ptr, ptr %motion_ptr, align 8
+  %xf_p = call ptr @pbrt_instance_transform_at(ptr %xf_static, ptr %motion, float %ray_time, ptr %scratch)
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
   call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
   %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
@@ -7380,11 +7405,11 @@ do_ray:
   br i1 %p_fast, label %do_fast, label %do_gen
 
 do_fast:
-  %hit_f = tail call i32 @mbvh8_intersect_p(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj)
+  %hit_f = tail call i32 @mbvh8_intersect_p(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, float %ray_time)
   ret i32 %hit_f
 
 do_gen:
-  %hit_g = tail call i32 @pbrt_bvh_intersect_p(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj)
+  %hit_g = tail call i32 @pbrt_bvh_intersect_p_at(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, float %ray_time)
   ret i32 %hit_g
 
 miss:
@@ -7637,7 +7662,7 @@ miss:
   ret i32 0
 }
 
-define internal void @mbvh8_leaf_ext_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
+define internal void @mbvh8_leaf_ext_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t = alloca float, align 4
@@ -8012,7 +8037,7 @@ g_chk_inst:
 
 g_inst:
   %ginstp = getelementptr %struct.PbrtInstance, ptr %instances, i64 %gtid64
-  %gi_ok = call i32 @inst_intersect(ptr %ginstp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %out_si)
+  %gi_ok = call i32 @inst_intersect(ptr %ginstp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %out_si, float %ray_time)
   %gi_b = icmp ne i32 %gi_ok, 0
   br i1 %gi_b, label %g_hit_si, label %gen_next
 
@@ -8034,7 +8059,7 @@ done:
 }
 
 ; Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-define internal i32 @mbvh8_leaf_ext_p_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
+define internal i32 @mbvh8_leaf_ext_p_cold(i32 %leaf_index, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, float %tmax, ptr noalias captures(none) %cv_prep, float %ray_time) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t2 = alloca [2 x float], align 4
@@ -8277,7 +8302,7 @@ g_chk_inst:
 
 g_inst:
   %ginstp = getelementptr %struct.PbrtInstance, ptr %instances, i64 %gtid64
-  %gi_ok = call i32 @inst_intersect_p(ptr %ginstp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %gi_ok = call i32 @inst_intersect_p(ptr %ginstp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   br label %g_chk
 
 g_chk:
@@ -8455,7 +8480,7 @@ ret_hit:
 
 ; Kd leaf entries index the common primitive table. The generic one-entry
 ; leaf path applies the same alpha and instance rules as an ordinary BVH.
-define internal i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si) nounwind {
+define internal i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time) nounwind {
 entry:
   %todo = alloca [64 x %struct.KdTodo], align 8
   %hit_state = alloca %struct.MBVH8HitState, align 16
@@ -8611,11 +8636,11 @@ leaf_step:
   %pid = load i32, ptr %pid_ptr, align 4
   br i1 %shadow, label %query_p, label %query
 query_p:
-  %any = call i32 @mbvh8_leaf_ext_p_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, float %tmax_in, ptr %cv_prep)
+  %any = call i32 @mbvh8_leaf_ext_p_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, float %tmax_in, ptr %cv_prep, float %ray_time)
   %found = icmp ne i32 %any, 0
   br i1 %found, label %ret1, label %leaf_next
 query:
-  call void @mbvh8_leaf_ext_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si, float %ray_time)
   br label %leaf_next
 leaf_next:
   %li1 = add i32 %li, 1
@@ -8648,7 +8673,7 @@ ret0:
   ret i32 0
 }
 
-define internal i32 @mbvh8_intersect_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+define internal i32 @mbvh8_intersect_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline {
 entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
@@ -8882,7 +8907,7 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si, float %ray_time)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %pop_loop
 
@@ -8919,7 +8944,7 @@ finish:
 }
 
 ; Shadow traversal follows the binary child order and stops at the first accepted hit.
-define internal i32 @mbvh8_intersect_p_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
+define internal i32 @mbvh8_intersect_p_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind noinline {
 entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
@@ -9140,7 +9165,7 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep, float %ray_time)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %pop
 
@@ -9179,7 +9204,7 @@ finish:
 ; ============================================================================
 
 ; Stackless closest-hit traversal for leaf-only triangle-free wide root (e.g. Disney Cloud)
-define internal i32 @mbvh8_intersect_leaf_root_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+define internal i32 @mbvh8_intersect_leaf_root_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %hit_state = alloca %struct.MBVH8HitState, align 16
@@ -9264,7 +9289,7 @@ visit_body:
   %cm16 = load i16, ptr %cm_p, align 2
   %cm = zext i16 %cm16 to i32
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si, float %ray_time)
   %next_tm = load float, ptr %hs_tm_p, align 4
   br label %visit_loop
 
@@ -9318,7 +9343,7 @@ ret_hit:
 }
 
 ; Stackless shadow traversal for leaf-only triangle-free wide root (zero stack, zero tri prep!)
-define internal i32 @mbvh8_intersect_p_leaf_root_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
+define internal i32 @mbvh8_intersect_p_leaf_root_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind noinline {
 entry:
   %cv_prep = alloca %struct.CurveRayPrep, align 16
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
@@ -9380,7 +9405,7 @@ loop:
   %ci = load i32, ptr %ci_p, align 4
   %cm16 = load i16, ptr %cm_p, align 2
   %cm = zext i16 %cm16 to i32
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep, float %ray_time)
   %hit = icmp ne i32 %eh, 0
   br i1 %hit, label %ret1, label %next
 
@@ -9396,7 +9421,7 @@ ret0:
 }
 
 ; Stackless closest-hit traversal for leaf-only wide root containing triangles (e.g. small instanced BLAS)
-define internal i32 @mbvh8_intersect_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+define internal i32 @mbvh8_intersect_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %hit_state = alloca %struct.MBVH8HitState, align 16
@@ -9573,7 +9598,7 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si, float %ray_time)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %visit_next
 
@@ -9639,7 +9664,7 @@ ret_hit:
 }
 
 ; Stackless shadow traversal for leaf-only wide root containing triangles
-define internal i32 @mbvh8_intersect_p_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
+define internal i32 @mbvh8_intersect_p_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind noinline {
 entry:
   %cv_prep = alloca %struct.CurveRayPrep, align 16
 
@@ -9795,7 +9820,7 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep, float %ray_time)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %next
 
@@ -9813,7 +9838,7 @@ ret0:
 
 ; Triangle-free multi-level CWBVH8 closest-hit traversal (e.g. Hair / Curves / BLPs):
 ; ZERO triangle permutation/shear, ZERO 5x live YMMs, ZERO tri_prep/dbl_scratch, direct HotCurve/HotBLP prefetch!
-define internal i32 @mbvh8_intersect_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+define internal i32 @mbvh8_intersect_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %stack_p = alloca ptr, align 8
@@ -9941,7 +9966,7 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si, float %ray_time)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %pop_loop
 
@@ -10020,7 +10045,7 @@ ret_hit:
 }
 
 ; Triangle-free multi-level CWBVH8 shadow traversal (e.g. Hair / Curves / BLPs)
-define internal i32 @mbvh8_intersect_p_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
+define internal i32 @mbvh8_intersect_p_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind noinline {
 entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
@@ -10135,7 +10160,7 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep, float %ray_time)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %pop
 
@@ -10167,7 +10192,7 @@ finish:
 }
 
 ; Thin immutable cap_flags dispatchers (used by both top-level BVH and instanced BLASes!)
-define internal i32 @mbvh8_intersect(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind alwaysinline {
+define internal i32 @mbvh8_intersect(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind alwaysinline {
 entry:
   %pk22 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 22
   %cap = load i32, ptr %pk22, align 4
@@ -10181,26 +10206,26 @@ do_lr:
   br i1 %has_tris, label %lr_tri, label %lr_notri
 
 lr_tri:
-  %r_lt = tail call i32 @mbvh8_intersect_leaf_root_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %r_lt = tail call i32 @mbvh8_intersect_leaf_root_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %r_lt
 
 lr_notri:
-  %r_ln = tail call i32 @mbvh8_intersect_leaf_root_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %r_ln = tail call i32 @mbvh8_intersect_leaf_root_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %r_ln
 
 do_tree:
   br i1 %has_tris, label %tree_tri, label %tree_notri
 
 tree_tri:
-  %r_tt = tail call i32 @mbvh8_intersect_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %r_tt = tail call i32 @mbvh8_intersect_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %r_tt
 
 tree_notri:
-  %r_tn = tail call i32 @mbvh8_intersect_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %r_tn = tail call i32 @mbvh8_intersect_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %r_tn
 }
 
-define internal i32 @mbvh8_intersect_p(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind alwaysinline {
+define internal i32 @mbvh8_intersect_p(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind alwaysinline {
 entry:
   %pk22 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 22
   %cap = load i32, ptr %pk22, align 4
@@ -10214,22 +10239,22 @@ do_lr:
   br i1 %has_tris, label %lr_tri, label %lr_notri
 
 lr_tri:
-  %r_lt = tail call i32 @mbvh8_intersect_p_leaf_root_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %r_lt = tail call i32 @mbvh8_intersect_p_leaf_root_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   ret i32 %r_lt
 
 lr_notri:
-  %r_ln = tail call i32 @mbvh8_intersect_p_leaf_root_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %r_ln = tail call i32 @mbvh8_intersect_p_leaf_root_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   ret i32 %r_ln
 
 do_tree:
   br i1 %has_tris, label %tree_tri, label %tree_notri
 
 tree_tri:
-  %r_tt = tail call i32 @mbvh8_intersect_p_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %r_tt = tail call i32 @mbvh8_intersect_p_tri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   ret i32 %r_tt
 
 tree_notri:
-  %r_tn = tail call i32 @mbvh8_intersect_p_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %r_tn = tail call i32 @mbvh8_intersect_p_notri(ptr %bvh, ptr %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   ret i32 %r_tn
 }
 
@@ -10519,7 +10544,19 @@ entry:
   ret i1 %bad
 }
 
-define dso_local i32 @pbrt_bvh_intersect(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind {
+define dso_local i32 @pbrt_bvh_intersect(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr noalias captures(none) %out_si) nounwind {
+entry:
+  %hit = tail call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr %out_si, float 0.0)
+  ret i32 %hit
+}
+
+define dso_local i32 @pbrt_bvh_intersect_p(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit) nounwind {
+entry:
+  %hit = tail call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, float 0.0)
+  ret i32 %hit
+}
+
+define dso_local i32 @pbrt_bvh_intersect_at(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si, float %ray_time) nounwind {
 entry:
   %ray_bad = call i1 @bad_ray(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in)
   br i1 %ray_bad, label %ret_miss, label %bvh_start, !prof !0
@@ -10536,7 +10573,7 @@ bvh_start:
   br i1 %go_m8, label %do_mbvh8, label %chk_kd
 
 do_mbvh8:
-  %mr = tail call i32 @mbvh8_intersect(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %mr = tail call i32 @mbvh8_intersect(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %mr
 
 chk_kd:
@@ -10546,7 +10583,7 @@ chk_kd:
   br i1 %use_kd, label %do_kd, label %chk_bin_empty, !prof !0
 
 do_kd:
-  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si, float %ray_time)
   ret i32 %kdr
 
 chk_bin_empty:
@@ -10562,7 +10599,7 @@ ret_miss:
   ret i32 0
 }
 
-define dso_local i32 @pbrt_bvh_intersect_p(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
+define dso_local i32 @pbrt_bvh_intersect_p_at(ptr readonly captures(none) %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time) nounwind {
 entry:
   %ray_badp = call i1 @bad_ray(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   br i1 %ray_badp, label %ret0, label %bvh_start_p, !prof !0
@@ -10579,7 +10616,7 @@ bvh_start_p:
   br i1 %go_m8_p, label %do_mbvh8_p, label %chk_kd_p
 
 do_mbvh8_p:
-  %mrp = tail call i32 @mbvh8_intersect_p(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %mrp = tail call i32 @mbvh8_intersect_p(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, float %ray_time)
   ret i32 %mrp
 
 chk_kd_p:
@@ -10589,7 +10626,7 @@ chk_kd_p:
   br i1 %use_kd, label %do_kd_p, label %chk_bin_empty_p, !prof !0
 
 do_kd_p:
-  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null)
+  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, float %ray_time)
   ret i32 %kdr
 
 chk_bin_empty_p:

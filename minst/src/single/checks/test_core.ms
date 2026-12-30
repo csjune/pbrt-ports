@@ -145,6 +145,7 @@ fn test_instance_hit_bounds(mirror: bool) {
         mem.store_usize(inst, blas)
         let sx: f32 = if mirror { -1.0 as f32 } else { 1.0 as f32 }
         linalg_shims.xform_scale(sx, 1.0 as f32, 1.0 as f32, inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+        mem.store_usize(inst + layout.PBRT_INSTANCE_MOTION, 0)
         mem.store_i32(inst + layout.PBRT_INSTANCE_SWAPS_HANDEDNESS, mirror as i32)
         let trc: i32 = bvh.bvh_build_ex(tlas, 0, 0, 0, 0, 0, 0, inst, 1, 0)
         let ok_value: bool = trc != 0

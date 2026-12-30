@@ -77,7 +77,7 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, il: usize, scale: 
     var ro: rec.Vec3f = ro0
     var exit_retry: i32 = 0
     loop {
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd0, mem.f64_from_bits(0x7ff0000000000000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd0, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
         if hit == 0 {
             exit_retry = 0
             break
@@ -142,7 +142,7 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, il: usize, scale: 
     let fr: rec.Frame = linalg_shims.frame_from_unit_z(n)
     let wi: rec.Vec3f = linalg_shims.frame_from_local(fr, wi_loc)
     let ao_ray: rec.Ray = ray_interaction.spawn_ray(si, wi)
-    let occ: i32 = bvh.bvh_intersect_p(bvh_2, ao_ray.origin, ao_ray.direction, max_dist)
+    let occ: i32 = bvh.bvh_intersect_p_at(bvh_2, ao_ray.origin, ao_ray.direction, max_dist, ray0.time)
     if occ != 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
@@ -325,7 +325,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
             exit_bounce_loop = 0
             break
         }
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
         if hit == 0 {
             exit_bounce_loop = 1
             break
@@ -453,7 +453,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
                                     let target: rec.Vec3f = ray_interaction.offset_ray_origin(ls_pl, el, nl, back)
                                     let srd: rec.Vec3f = linalg_shims.vec3_sub(target, sro)
                                     let stmax: f64 = mem.load_f64(stmax_a)
-                                    let occl: i32 = bvh.bvh_intersect_p(bvh_2, sro, srd, stmax)
+                                    let occl: i32 = bvh.bvh_intersect_p_at(bvh_2, sro, srd, stmax, ray0.time)
                                     if occl == 0 {
                                         let vid: rec.F64x4 = splat4(p_l * ls_pdf)
                                         let L_nee: rec.F64x4 = vec.fadd_f64x4(L_after_emit, vec.fdiv_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(beta, fcos), ls_L), vid))
@@ -755,7 +755,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
     var exit_walk_loop: i32 = 0
     var L_after_emit: rec.F64x4 = rec.zero_f64x4()
     loop {
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, ray0.time)
         if hit == 0 {
             exit_walk_loop = 0
             break
@@ -1022,7 +1022,7 @@ fn lightpath_environment(sc: usize, px: i32, py: i32, samp: usize) {
     let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
     var ro = ray.origin
     while w > 0.0 as f64 {
-        if bvh.bvh_intersect(sc + layout.PBRT_SCENE_BVH, ro, ray.direction, mem.f64_from_bits(0x7ff0000000000000), si) == 0 {
+        if bvh.bvh_intersect_at(sc + layout.PBRT_SCENE_BVH, ro, ray.direction, mem.f64_from_bits(0x7ff0000000000000), si, ray.time) == 0 {
             let list = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
             let lights_ptr = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
             let count = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -1129,7 +1129,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                 let Le_dv = lights.light_area_l(lt, le_n, le_uv, c0_dir, lams)
                 let dv_o = ray_interaction.offset_ray_origin(le_p, perr, le_n, c0_dir)
                 let dv_d = linalg_shims.vec3_sub(c0_pl, dv_o)
-                if spectrum.spec_is_black(Le_dv) == 0 && bvh.bvh_intersect_p(bvh_2, dv_o, dv_d, ray_interaction.shadow_t_max()) == 0 {
+                if spectrum.spec_is_black(Le_dv) == 0 && bvh.bvh_intersect_p_at(bvh_2, dv_o, dv_d, ray_interaction.shadow_t_max(), path_time) == 0 {
                     // The emitted point came from SampleLe, so use its area density.
                     let numerator = vec.fmul_f64x4(vec.fmul_f64x4(Le_dv, splat4(cosine)), splat4(c0_wi))
                     let L = vec.fdiv_f64x4(numerator, splat4(p_l * le_pp * c0_pdf))
@@ -1163,7 +1163,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
         if b_blk != 0 {
             break
         }
-        let hit: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si)
+        let hit: i32 = bvh.bvh_intersect_at(bvh_2, ro, rd, mem.f64_from_bits(0x7ff0000000000000), si, path_time)
         if hit == 0 {
             break
         }
@@ -1244,7 +1244,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                                 if c_blk == 0 {
                                     let sray: rec.Ray = ray_interaction.spawn_ray_to(si, c_pl, stmax_a)
                                     let stmax: f64 = mem.load_f64(stmax_a)
-                                    let occ: i32 = bvh.bvh_intersect_p(bvh_2, sray.origin, sray.direction, stmax)
+                                    let occ: i32 = bvh.bvh_intersect_p_at(bvh_2, sray.origin, sray.direction, stmax, path_time)
                                     if occ == 0 {
                                         film_camera.film_add_splat_f(film, c_pr, L_c, swl)
                                     }

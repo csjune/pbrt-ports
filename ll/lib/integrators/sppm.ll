@@ -161,8 +161,9 @@ declare i32 @pbrt_spec_is_black(<4 x float>)
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
-declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare float @pbrt_camera_sample_time(ptr, float)
+declare i32 @pbrt_bvh_intersect_at(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, float)
+declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, float)
 
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
@@ -669,7 +670,7 @@ entry:
 ; 1. SPPM Camera Pass: Direct Lighting (SampleLd) + Visible Point Generation
 ; ============================================================================
 
-define internal <4 x float> @sppm_sample_ld(ptr noalias readonly captures(none) %sc, ptr noalias readonly captures(none) %si, ptr %mats, i32 %mat_id, <4 x float> %lams, ptr noalias captures(none) %samp) nounwind {
+define internal <4 x float> @sppm_sample_ld(ptr noalias readonly captures(none) %sc, ptr noalias readonly captures(none) %si, ptr %mats, i32 %mat_id, <4 x float> %lams, ptr noalias captures(none) %samp, float %ray_time) nounwind {
 entry:
   %p_l_a = alloca float, align 4
   %stmax_a = alloca float, align 4
@@ -762,7 +763,7 @@ chk_vis:
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4
-  %occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax)
+  %occ = call i32 @pbrt_bvh_intersect_p_at(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, float %ray_time)
   %vis = icmp eq i32 %occ, 0
   br i1 %vis, label %accum, label %ret0
 
@@ -880,6 +881,7 @@ pix_start:
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
   %u_lens = extractvalue %struct.CameraSample %cs_sample, 3
   %ray0 = call %struct.Ray @pbrt_camera_generate_ray_weighted(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %time, ptr %w_cam_a)
+  %ray_time = extractvalue %struct.Ray %ray0, 2
   %w_cam = load float, ptr %w_cam_a, align 4
   %ro0 = extractvalue %struct.Ray %ray0, 0
   %rd0 = extractvalue %struct.Ray %ray0, 1
@@ -911,7 +913,7 @@ bounce:
   %ro = phi %struct.Vec3f [ %ro0, %pix_start ], [ %nro, %next_b ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %pix_start ], [ %nrd, %next_b ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -1108,7 +1110,7 @@ cam_shade:
   br i1 %not_delta, label %eval_ld, label %chk_vp
 
 eval_ld:
-  %Ld = call <4 x float> @sppm_sample_ld(ptr %sc, ptr %si, ptr %cam_mats, i32 %cam_id, <4 x float> %lams, ptr %samp)
+  %Ld = call <4 x float> @sppm_sample_ld(ptr %sc, ptr %si, ptr %cam_mats, i32 %cam_id, <4 x float> %lams, ptr %samp, float %ray_time)
   %bLd = fmul <4 x float> %beta, %Ld
   %wl_bLd = load %struct.SampledWavelengths, ptr %camera_swl, align 16
   call void @sppm_add_ld(ptr %pix_ld, <4 x float> %bLd, ptr %vctx, %struct.SampledWavelengths %wl_bLd)
@@ -1419,6 +1421,9 @@ entry:
   %shoot_ls = load ptr, ptr %sls_p, align 8
   %grid = load ptr, ptr %grid_p, align 8
   %iter = load i32, ptr %it_p, align 4
+  %iter_time = zext i32 %iter to i64
+  %u_time = call float @pbrt_radical_inverse_indexed(i32 2, i64 %iter_time)
+  %ray_time = call float @pbrt_camera_sample_time(ptr %sc, float %u_time)
   %max_depth = load i32, ptr %md_p, align 4
   %ppi = load i64, ptr %ppi_p, align 8
   %hash_size = load i32, ptr %hm_p, align 4
@@ -1557,7 +1562,7 @@ b_loop:
   br i1 %bdone, label %ph_next, label %b_trace
 
 b_trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect_at(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si, float %ray_time)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %b_hit, label %ph_next
 

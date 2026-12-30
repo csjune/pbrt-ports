@@ -2705,6 +2705,35 @@ static bool write_nvdb_fixture(const char *path) {
 static u32 test_f32_bits(f32 v) { u32 u; __builtin_memcpy(&u, &v, 4); return u; }
 static f32 test_u32_f32(u32 u)  { f32 v; __builtin_memcpy(&v, &u, 4); return v; }
 
+static void test_emitter_normal_cones(void) {
+    /* DirectionCone and LightBounds each normalize the sheared disk normal once. */
+    Transform shear = xf_identity();
+    shear.m.m[2][0] = -26;
+    shear.m.m[2][1] = -45;
+    shear.m_inv.m[2][0] = 26;
+    shear.m_inv.m[2][1] = 45;
+    PbrtLightShape disk = pbrt_lshape_disk(shear, 0, 1, 0, 360, true);
+    PbrtDirCone cone = pbrt_lshape_normal_bounds(&disk);
+    PbrtLightBounds bounds = pbrt_light_bounds_make(pbrt_lshape_bounds(&disk), cone.w, 1,
+                                                      cone.cos_theta, 0, false);
+    PbrtLightShape patch = pbrt_lshape_blp(vec3(0, 0, 0), vec3(2, 0, 0), vec3(0, 2, 0),
+                                          vec3(2.6875, 2, -1.5), nullptr, nullptr, 0, false);
+    PbrtDirCone nb = pbrt_lshape_normal_bounds(&patch);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(cone.w.x == -0x1.0018400925effp-1);
+    EXPECT_TRUE(bounds.w.x == -0x1.0018400925f00p-1);
+    EXPECT_TRUE(nb.w.x == 0x1.fc81ce7648c0ap-3);
+    EXPECT_TRUE(nb.cos_theta == 0x1.d19432d132978p-1);
+    EXPECT_TRUE(patch.area == 0x1.500747ce0cc98p+2);
+#else
+    EXPECT_TRUE(cone.w.x == -0x1.001840p-1f);
+    EXPECT_TRUE(bounds.w.x == -0x1.001842p-1f);
+    EXPECT_TRUE(nb.w.x == 0x1.fc81ccp-3f);
+    EXPECT_TRUE(nb.cos_theta == 0x1.d19434p-1f);
+    EXPECT_TRUE(patch.area == 0x1.500746p+2f);
+#endif
+}
+
 static void test_nanovdb_disk_equal_area_and_light_parity(void) {
     /* 1. Disk::BasicIntersect rounds the ray product before adding the origin. */
     {
@@ -3235,6 +3264,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(homogeneous_medium);
     TEST_RUN(uniform_grid_medium);
     TEST_RUN(grid_boundary_and_ray_inverse);
+    TEST_RUN(emitter_normal_cones);
     TEST_RUN(nanovdb_disk_equal_area_and_light_parity);
     TEST_RUN(nvdb_dda_positive_and_negative_rays);
     TEST_RUN(rgb_grid_medium);

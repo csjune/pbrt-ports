@@ -1716,14 +1716,20 @@ pub fn blpNormalBounds(mesh: *const BilinearPatchMesh, patch_idx: i32) Direction
     const p01 = mesh.p[v2];
     const p11 = mesh.p[v3];
 
+    const ns: ?[4]Vec3 = if (mesh.n) |n| .{ n[v0], n[v1], n[v2], n[v3] } else null;
+    return blpNormalCone(p00, p10, p01, p11, ns, mesh.reverse_orientation != mesh.transform_swaps_handedness);
+}
+
+// Emitter bounds and the intersectable patch use the same ordered corner sum.
+pub fn blpNormalCone(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3, ns4: ?[4]Vec3, reverse: bool) DirectionCone {
     if (vec3Eq(p00, p10) or vec3Eq(p10, p11) or vec3Eq(p11, p01) or vec3Eq(p01, p00)) {
         const dpdu = Vec3.lerp(0.5, p10, p11).sub(Vec3.lerp(0.5, p00, p01));
         const dpdv = Vec3.lerp(0.5, p01, p11).sub(Vec3.lerp(0.5, p00, p10));
         var n = Vec3.directionCross(dpdu, dpdv).interactionNorm();
-        if (mesh.n) |normals| {
-            const ns = normals[v0].add(normals[v1]).add(normals[v2]).add(normals[v3]).scale(0.25);
+        if (ns4) |normals| {
+            const ns = normals[0].add(normals[1]).add(normals[2]).add(normals[3]).scale(0.25);
             if (ns.lenSq() > 0.0) n = n.faceForward(ns);
-        } else if (mesh.reverse_orientation != mesh.transform_swaps_handedness) {
+        } else if (reverse) {
             n = n.neg();
         }
         return DirectionCone.fromDir(n);
@@ -1733,12 +1739,12 @@ pub fn blpNormalBounds(mesh: *const BilinearPatchMesh, patch_idx: i32) Direction
     var n10 = Vec3.cross(p11.sub(p10), p00.sub(p10)).norm();
     var n01 = Vec3.cross(p00.sub(p01), p11.sub(p01)).norm();
     var n11 = Vec3.cross(p01.sub(p11), p10.sub(p11)).norm();
-    if (mesh.n) |normals| {
-        if (normals[v0].lenSq() > 0.0) n00 = n00.faceForward(normals[v0]);
-        if (normals[v1].lenSq() > 0.0) n10 = n10.faceForward(normals[v1]);
-        if (normals[v2].lenSq() > 0.0) n01 = n01.faceForward(normals[v2]);
-        if (normals[v3].lenSq() > 0.0) n11 = n11.faceForward(normals[v3]);
-    } else if (mesh.reverse_orientation != mesh.transform_swaps_handedness) {
+    if (ns4) |normals| {
+        if (normals[0].lenSq() > 0.0) n00 = n00.faceForward(normals[0]);
+        if (normals[1].lenSq() > 0.0) n10 = n10.faceForward(normals[1]);
+        if (normals[2].lenSq() > 0.0) n01 = n01.faceForward(normals[2]);
+        if (normals[3].lenSq() > 0.0) n11 = n11.faceForward(normals[3]);
+    } else if (reverse) {
         n00 = n00.neg();
         n10 = n10.neg();
         n01 = n01.neg();
@@ -3016,7 +3022,7 @@ pub const Disk = struct {
     }
 
     pub fn normalBounds(self: *const Disk) DirectionCone {
-        var n = self.render_from_obj.applyNormal(Vec3.init(0, 0, 1)).norm();
+        var n = self.render_from_obj.applyNormal(Vec3.init(0, 0, 1));
         if (self.reverse_orientation) n = n.neg();
         return DirectionCone.fromDir(n);
     }

@@ -805,9 +805,10 @@ PbrtDirCone pbrt_lshape_normal_bounds(const PbrtLightShape *sh) {
             v3_dist_sq(p11, p01) == PBRT_F(0.0) || v3_dist_sq(p01, p00) == PBRT_F(0.0)) {
             Vec3f dpdu = v3_sub(v3_lerp(PBRT_F(0.5), p10, p11), v3_lerp(PBRT_F(0.5), p00, p01));
             Vec3f dpdv = v3_sub(v3_lerp(PBRT_F(0.5), p01, p11), v3_lerp(PBRT_F(0.5), p00, p10));
-            Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
+            Vec3f n = v3_interaction_norm(v3_direction_cross(dpdu, dpdv));
             if (sh->blp.has_n) {
-                Vec3f ns = v3_add(v3_add(sh->blp.n[0], sh->blp.n[1]), v3_add(sh->blp.n[2], sh->blp.n[3]));
+                Vec3f ns = v3_scale(v3_add(v3_add(v3_add(sh->blp.n[0], sh->blp.n[1]),
+                                                     sh->blp.n[2]), sh->blp.n[3]), PBRT_F(0.25));
                 n = v3_face_forward(n, ns);
             } else if (sh->reverse_orientation) {
                 n = v3_neg(n);
@@ -826,13 +827,14 @@ PbrtDirCone pbrt_lshape_normal_bounds(const PbrtLightShape *sh) {
         } else if (sh->reverse_orientation) {
             n00 = v3_neg(n00); n10 = v3_neg(n10); n01 = v3_neg(n01); n11 = v3_neg(n11);
         }
-        Vec3f n = v3_norm(v3_add(v3_add(n00, n10), v3_add(n01, n11)));
+        Vec3f n = v3_norm(v3_add(v3_add(v3_add(n00, n10), n01), n11));
+        if (v3_len_sq(n) == PBRT_F(0.0)) return pbrt_dir_cone_entire_sphere();
         Float ct = cf_min(cf_min(v3_dot(n, n00), v3_dot(n, n01)),
                          cf_min(v3_dot(n, n10), v3_dot(n, n11)));
         return pbrt_dir_cone_make(n, cf_clamp(ct, -PBRT_F(1.0), PBRT_F(1.0)));
     }
     case PBRT_LSHAPE_DISK: {
-        Vec3f n = v3_norm(xf_normal(&sh->disk.render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0))));
+        Vec3f n = xf_normal(&sh->disk.render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
         if (sh->reverse_orientation) n = v3_neg(n);
         return pbrt_dir_cone_make(n, PBRT_F(1.0));
     }

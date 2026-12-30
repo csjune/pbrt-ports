@@ -989,52 +989,8 @@ pub const LightShape = struct {
                 }
                 break :blk DirectionCone.init(n, 1.0);
             },
-            .blp => |b| blk: {
-                const p00 = b.p00;
-                const p10 = b.p10;
-                const p01 = b.p01;
-                const p11 = b.p11;
-                if (Vec3.distSq(p00, p10) == 0.0 or Vec3.distSq(p10, p11) == 0.0 or
-                    Vec3.distSq(p11, p01) == 0.0 or Vec3.distSq(p01, p00) == 0.0)
-                {
-                    const dpdu = Vec3.lerp(0.5, p10, p11).sub(Vec3.lerp(0.5, p00, p01));
-                    const dpdv = Vec3.lerp(0.5, p01, p11).sub(Vec3.lerp(0.5, p00, p10));
-                    var n = Vec3.cross(dpdu, dpdv).norm();
-                    if (b.has_n) {
-                        const ns = b.n[0].add(b.n[1]).add(b.n[2].add(b.n[3]));
-                        n = n.faceForward(ns);
-                    } else if (self.reverse_orientation) {
-                        n = n.neg();
-                    }
-                    break :blk DirectionCone.init(n, 1.0);
-                }
-                var n00 = Vec3.cross(p10.sub(p00), p01.sub(p00)).norm();
-                var n10 = Vec3.cross(p11.sub(p10), p00.sub(p10)).norm();
-                var n01 = Vec3.cross(p00.sub(p01), p11.sub(p01)).norm();
-                var n11 = Vec3.cross(p01.sub(p11), p10.sub(p11)).norm();
-                if (b.has_n) {
-                    n00 = n00.faceForward(b.n[0]);
-                    n10 = n10.faceForward(b.n[1]);
-                    n01 = n01.faceForward(b.n[2]);
-                    n11 = n11.faceForward(b.n[3]);
-                } else if (self.reverse_orientation) {
-                    n00 = n00.neg();
-                    n10 = n10.neg();
-                    n01 = n01.neg();
-                    n11 = n11.neg();
-                }
-                const n = n00.add(n10).add(n01.add(n11)).norm();
-                const ct = types.fmin(
-                    types.fmin(Vec3.dot(n, n00), Vec3.dot(n, n01)),
-                    types.fmin(Vec3.dot(n, n10), Vec3.dot(n, n11)),
-                );
-                break :blk DirectionCone.init(n, types.fclamp(ct, -1.0, 1.0));
-            },
-            .disk => |d| blk: {
-                var n = d.render_from_obj.applyNormal(Vec3.init(0.0, 0.0, 1.0)).norm();
-                if (self.reverse_orientation) n = n.neg();
-                break :blk DirectionCone.init(n, 1.0);
-            },
+            .blp => |b| shapes.blpNormalCone(b.p00, b.p10, b.p01, b.p11, if (b.has_n) b.n else null, self.reverse_orientation),
+            .disk => |*d| self.diskShape(d).normalBounds(),
             .sphere, .cylinder, .none => DirectionCone.entireSphere(),
         };
     }
@@ -4508,6 +4464,25 @@ pub const LightSampler = union(LightSamplerKind) {
 // ============================================================================
 // Unit Tests (FP32 & FP64)
 // ============================================================================
+
+test "disk and patch light normal cones match v4" {
+    const t = std.testing;
+    // DirectionCone and LightBounds each normalize the sheared normal once.
+    var shear = Transform.identity();
+    shear.m.m[2] = .{ -26, -45, 1, 0 };
+    shear.m_inv.m[2] = .{ 26, 45, 1, 0 };
+    const annulus = LightShape.disk(shear, 0, 1, 0, 360, true);
+    const cone = annulus.normalBounds();
+    const bounds = LightBounds.init(annulus.bounds(), cone.w, 1, cone.cos_theta, 0, false);
+    try t.expectEqual(@as(Float, if (Float == f64) -0x1.0018400925effp-1 else -0x1.001840p-1), cone.w.x);
+    try t.expectEqual(@as(Float, if (Float == f64) -0x1.0018400925f00p-1 else -0x1.001842p-1), bounds.w.x);
+
+    const patch = LightShape.blp(Vec3.zero(), Vec3.init(2, 0, 0), Vec3.init(0, 2, 0), Vec3.init(2.6875, 2, -1.5), null, null, 0, false);
+    const nb = patch.normalBounds();
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.fc81ce7648c0ap-3 else 0x1.fc81ccp-3), nb.w.x);
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.d19432d132978p-1 else 0x1.d19434p-1), nb.cos_theta);
+    try t.expectEqual(@as(Float, if (Float == f64) 0x1.500747ce0cc98p+2 else 0x1.500746p+2), patch.area);
+}
 
 test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
     const t = std.testing;

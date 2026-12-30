@@ -1,4 +1,3 @@
-use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
@@ -11,37 +10,18 @@ use render.film_camera
 use std.native as mem
 use tables.storage as data
 
-fn rho(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, tri: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, derivs: rec.TextureDiffs, wo: rec.Vec3f, lams: rec.F64x4) -> rec.F64x4 {
-    var i: i64 = 0
-    var sum: rec.F64x4 = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    var total: rec.F64x4 = rec.zero_f64x4()
-    loop {
-        let uc: f64 = mem.load_f64(data.uc_rho() + i as usize * 8)
-        let u: rec.Vec2f = codec.read_vec2f(data.u_rho() + i as usize * layout.VEC2F_SIZE)
-        let sample: rec.BSDFSample = bxdf.bsdf_sample_diff_reg(mats, mat_id, textures, p, tri, ns, dpdu, uv, derivs, wo, uc, u, lams, 0, 0)
-        let pdf: f64 = sample.pdf
-        let valid: bool = sample.flags != 0
-        if valid && (pdf > 0.0) {
-            let cos0: f64 = linalg_shims.vec3_dot(ns, sample.wi)
-            let cos: f64 = ffi.fabs_f64(cos0)
-            let c1: rec.F64x4 = rec.F64x4 { x: cos, y: 0.0, z: 0.0, w: 0.0 }
-            let cs: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(c1, rec.zero_f64x4())
-            let p1: rec.F64x4 = rec.F64x4 { x: pdf, y: 0.0, z: 0.0, w: 0.0 }
-            let ps: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(p1, rec.zero_f64x4())
-            let more: rec.F64x4 = vec.fadd_f64x4(sum, vec.fdiv_f64x4(vec.fmul_f64x4(sample.f, cs), ps))
-            total = more
-        } else {
-            total = sum
-        }
-        let next: i64 = i + 1
-        if next == 16 {
-            break
-        }
-        i = next
-        sum = total
+// Use the sampled direction's local z before rotation to render space.
+fn rho(mats: usize, mat_id: i32, textures: usize, si: usize, derivs: rec.TextureDiffs, lams: rec.F64x4) -> rec.F64x4 {
+    var sum = rec.zero_f64x4()
+    var i: usize = 0
+    while i < 16 {
+        let uc = mem.load_f64(data.uc_rho() + i * 8)
+        let u = codec.read_vec2f(data.u_rho() + i * layout.VEC2F_SIZE)
+        let term = bxdf.rho_sample(mats, mat_id, textures, si, derivs, lams, uc, u)
+        sum = vec.fadd_f64x4(sum, term)
+        i = i + 1
     }
-    let value: rec.F64x4 = vec.fmul_f64x4(total, rec.F64x4 { x: 0.0625, y: 0.0625, z: 0.0625, w: 0.0625 })
-    return value
+    return vec.fmul_f64x4(sum, rec.F64x4 { x: 0.0625 as f64, y: 0.0625 as f64, z: 0.0625 as f64, w: 0.0625 as f64 })
 }
 
 // Ray differential origins already lie in the tangent plane after projection.
@@ -52,7 +32,7 @@ pub fn visible_capture(visible: usize, film: usize, cam: usize, time: f64, si: u
     let wo: rec.Vec3f = s.wo
     let ns: rec.Vec3f = s.shading_normal
     let uv: rec.Vec2f = s.uv
-    let albedo: rec.F64x4 = rho(mats, id, textures, p, s.face, ns, s.shading_dpdu, uv, uvd, wo, lams)
+    let albedo: rec.F64x4 = rho(mats, id, textures, si, uvd, lams)
     let n0: rec.Vec3f = linalg_shims.vec3_face_forward(s.normal, wo)
     let ns0: rec.Vec3f = linalg_shims.vec3_face_forward(ns, wo)
     var dx: rec.Vec3f = rec.zero_vec3f()

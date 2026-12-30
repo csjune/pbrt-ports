@@ -24,7 +24,6 @@
   %struct.Vec3f, %struct.Vec3f, ; shading dndu, dndv
   %struct.Vec3f, %struct.Vec3f  ; shading dpdu, dpdv (5,6 stay geometric)
 }
-%struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.PbrtCamera = type {
@@ -65,8 +64,7 @@
   %struct.Vec2f { float f0x3F660946, float f0x3F00FF65 }
 ]
 
-declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
-declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare <4 x float> @pbrt_bsdf_rho_sample(ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -76,45 +74,25 @@ declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
 declare void @pbrt_mat4_transpose(ptr, ptr)
-declare float @llvm.fabs.f32(float)
 declare ptr @pbrt_colorspace_srgb() memory(none)
 declare <4 x float> @pbrt_densely_sampled_eval4(ptr, <4 x float>) memory(read)
 declare %struct.Vec3f @pbrt_swl_to_xyz(<4 x float>, %struct.SampledWavelengths) memory(read)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f) memory(read)
 declare <4 x double> @pbrt_film_accum_sample(<4 x double>, ptr, <4 x float>, %struct.SampledWavelengths, float, float, float) memory(read)
 
-define internal <4 x float> @rho(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %derivs, %struct.Vec3f %wo, <4 x float> %lams) nounwind {
+; Use the sampled direction's local z before rotation to render space.
+define internal <4 x float> @rho(ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %derivs, <4 x float> %lams) nounwind {
 entry:
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %step ]
-  %sum = phi <4 x float> [ zeroinitializer, %entry ], [ %total, %step ]
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi <4 x float> [ zeroinitializer, %entry ], [ %total, %loop ]
   %uc_p = getelementptr [16 x float], ptr @ucRho, i64 0, i64 %i
   %u_p = getelementptr [16 x %struct.Vec2f], ptr @uRho, i64 0, i64 %i
   %uc = load float, ptr %uc_p, align 4
   %u = load %struct.Vec2f, ptr %u_p, align 4
-  %sample = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %p, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %derivs, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, <4 x float> %lams, i32 0, i32 0)
-  %pdf = extractvalue %struct.BSDFSample %sample, 2
-  %flags = extractvalue %struct.BSDFSample %sample, 3
-  %valid = icmp ne i32 %flags, 0
-  %pos = fcmp ogt float %pdf, 0.0
-  %add = and i1 %valid, %pos
-  br i1 %add, label %contribute, label %step
-contribute:
-  %f = extractvalue %struct.BSDFSample %sample, 0
-  %wi = extractvalue %struct.BSDFSample %sample, 1
-  %cos0 = call float @pbrt_vec3_dot(%struct.Vec3f %ns, %struct.Vec3f %wi)
-  %cos = call float @llvm.fabs.f32(float %cos0)
-  %c1 = insertelement <4 x float> poison, float %cos, i32 0
-  %cs = shufflevector <4 x float> %c1, <4 x float> poison, <4 x i32> zeroinitializer
-  %p1 = insertelement <4 x float> poison, float %pdf, i32 0
-  %ps = shufflevector <4 x float> %p1, <4 x float> poison, <4 x i32> zeroinitializer
-  %fc = fmul <4 x float> %f, %cs
-  %term = fdiv <4 x float> %fc, %ps
-  %more = fadd <4 x float> %sum, %term
-  br label %step
-step:
-  %total = phi <4 x float> [ %sum, %loop ], [ %more, %contribute ]
+  %term = call <4 x float> @pbrt_bsdf_rho_sample(ptr %mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %derivs, <4 x float> %lams, float %uc, %struct.Vec2f %u)
+  %total = fadd <4 x float> %sum, %term
   %next = add i64 %i, 1
   %end = icmp eq i64 %next, 16
   br i1 %end, label %finish, label %loop
@@ -133,10 +111,8 @@ entry:
   %wo = extractvalue %struct.SurfaceInteraction %s, 2
   %n = extractvalue %struct.SurfaceInteraction %s, 3
   %ns = extractvalue %struct.SurfaceInteraction %s, 4
-  %dpdu = extractvalue %struct.SurfaceInteraction %s, 17
   %uv = extractvalue %struct.SurfaceInteraction %s, 7
-  %tri = extractvalue %struct.SurfaceInteraction %s, 12
-  %albedo = call <4 x float> @rho(ptr %mats, i32 %id, ptr %textures, %struct.Vec3f %p, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, <4 x float> %lams)
+  %albedo = call <4 x float> @rho(ptr %mats, i32 %id, ptr %textures, ptr %si, %struct.TextureDiffs %uvd, <4 x float> %lams)
   %n0 = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %n, %struct.Vec3f %wo)
   %ns0 = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %ns, %struct.Vec3f %wo)
   br i1 %projected, label %derivatives, label %frame

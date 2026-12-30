@@ -17,6 +17,7 @@ use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
 use render.bvh
+use render.bxdf
 use render.light_setup
 use render.lights
 use render.gbuffer
@@ -955,6 +956,34 @@ fn test_p7_gbuffer() {
     codec.write_vec3f(si, rec.Vec3f { x: 0.0, y: 2.0, z: 3.0 })
     gbuffer.visible_capture(visible, film, camera, 0.0, si, 0, false, 0, -1, 0, rec.zero_texture_diffs(), rec.zero_f32x4())
     p7_chk(codec.read_vec3f(visible + layout.VISIBLE_GEOMETRY).y == 3.0)
+    p7_end()
+}
+
+fn test_p7_albedo() {
+    p7_begin(mem.literal("phase7/gbuffer_local_albedo"))
+    let camera = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film = mem.stack(layout.PBRT_FILM_SIZE, 32)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let visible = mem.stack(layout.VISIBLE_SIZE, 32)
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    mem.fill(camera, 0, layout.PBRT_CAMERA_SIZE)
+    mem.fill(film, 0, layout.PBRT_FILM_SIZE)
+    mem.fill(si, 0, layout.SURFACE_INTERACTION_SIZE)
+    linalg_shims.xform_identity(camera + layout.PBRT_CAMERA_RENDER_FROM_CAMERA)
+    bxdf.diffuse_spectrum(mat, rec.F32x4 { x: 0.125, y: 0.375, z: 0.625, w: 0.875 })
+    let axis = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_WO, axis)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL, axis)
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 })
+    gbuffer.visible_capture(visible, film, camera, 0.0, si, 0, false, mat, 0, 0, rec.zero_texture_diffs(), rec.zero_f32x4())
+    let flat = codec.read_f32x4(visible + layout.VISIBLE_RHO)
+    p7_chk(flat.x > 0.0)
+    // Tilting a diffuse frame must not change any local cosine.
+    let normal = linalg_shims.vec3_normalize(rec.Vec3f { x: 0.0, y: 1.0, z: 1.0 })
+    codec.write_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL, normal)
+    gbuffer.visible_capture(visible, film, camera, 0.0, si, 0, false, mat, 0, 0, rec.zero_texture_diffs(), rec.zero_f32x4())
+    let tilted = codec.read_f32x4(visible + layout.VISIBLE_RHO)
+    p7_chk(flat.x == tilted.x && flat.y == tilted.y && flat.z == tilted.z && flat.w == tilted.w)
     p7_end()
 }
 
@@ -2104,6 +2133,7 @@ pub fn test_phase7_all() {
     test_p7_emitter()
     test_p7_hidden()
     test_p7_gbuffer()
+    test_p7_albedo()
     test_p7_strategies()
     test_p7_masked()
     test_p7_origin()

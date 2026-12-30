@@ -2197,6 +2197,49 @@ entry:
   ret void
 }
 
+@n_p7_albedo = private unnamed_addr constant [28 x i8] c"phase7/gbuffer_local_albedo\00"
+declare void @pbrt_bsdf_diffuse_spectrum(ptr, <4 x float>)
+declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+
+define internal void @test_p7_albedo() nounwind {
+entry:
+  %cam = alloca %struct.PbrtCamera, align 32
+  %film = alloca %struct.PbrtFilm, align 32
+  %si = alloca %struct.SurfaceInteraction, align 32
+  %visible = alloca %struct.Visible, align 32
+  %mat = alloca %struct.PbrtMaterial, align 32
+  call void @p7_begin(ptr @n_p7_albedo)
+  store %struct.PbrtCamera zeroinitializer, ptr %cam, align 32
+  store %struct.PbrtFilm zeroinitializer, ptr %film, align 32
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 32
+  %xf = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  call void @pbrt_bsdf_diffuse_spectrum(ptr %mat, <4 x float> <float 0.125, float 0.375, float 0.625, float 0.875>)
+  %wo = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %ns = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %dpdu = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 17
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %wo, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %ns, align 4
+  store %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, ptr %dpdu, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr %mat, i32 0, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 0.0)
+  %rho = getelementptr %struct.Visible, ptr %visible, i64 0, i32 2
+  %flat = load <4 x float>, ptr %rho, align 16
+  %red = extractelement <4 x float> %flat, i32 0
+  %lit = fcmp ogt float %red, 0.0
+  call void @p7_chk(i1 %lit)
+  ; Tilting a diffuse frame must not change any local cosine.
+  %normal = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f { float 0.0, float 1.0, float 1.0 })
+  store %struct.Vec3f %normal, ptr %ns, align 4
+  call void @pbrt_visible_capture(ptr %visible, ptr %film, ptr %cam, ptr %si, ptr null, i1 false, ptr %mat, i32 0, ptr null, %struct.TextureDiffs zeroinitializer, <4 x float> zeroinitializer, float 0.0)
+  %tilted = load <4 x float>, ptr %rho, align 16
+  %same = fcmp oeq <4 x float> %flat, %tilted
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  call void @p7_chk(i1 %ok)
+  call void @p7_end()
+  ret void
+}
+
 @n_p7_strategies = private unnamed_addr constant [33 x i8] c"phase7/strategy_film_and_density\00"
 declare ptr @pbrt_bdpt_strategy_films(ptr)
 declare void @pbrt_bdpt_finish_strategies(ptr, ptr, float, i1)
@@ -4022,6 +4065,7 @@ entry:
   call void @test_p7_emitter()
   call void @test_p7_hidden()
   call void @test_p7_gbuffer()
+  call void @test_p7_albedo()
   call void @test_p7_strategies()
   call void @test_p7_masked()
   call void @test_p7_origin()

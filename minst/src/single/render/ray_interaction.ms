@@ -202,8 +202,10 @@ fn specular_direction(rd: rec.Vec3f, wo: rec.Vec3f, wi: rec.Vec3f, n: rec.Vec3f,
 // for a pure delta sample on any surface, including analytic shapes.
 // Planar and constant-normal surfaces have zero normal derivatives.
 pub fn specular_ray_diffs(si: usize, diff: usize, uv: rec.F32x4, wi: rec.Vec3f, flags: i32, eta: f32) -> bool {
-    let refl: bool = flags == 5
-    let trans: bool = flags == 6
+    // pdfIsProportional (bit 3) is independent of the sampled lobe.
+    let lobe = flags & - 9
+    let refl: bool = lobe == 5
+    let trans: bool = lobe == 6
     if !(refl || trans) {
         return false
     }

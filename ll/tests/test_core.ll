@@ -3381,6 +3381,11 @@ sdone:
   ; A smooth coat can still scatter diffusely through its substrate or albedo.
   store float 0.0, ptr %f7, align 4
   store float 0.0, ptr %f8, align 4
+  ; A smooth top reflection has a proportional PDF even at normal incidence.
+  %coat = call %struct.BSDFSample @pbrt_bsdf_sample(ptr %mat, i32 0, ptr null, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.Vec3f %ns, float 0.0, %struct.Vec2f %u2, <4 x float> %lams)
+  %coat_flags = extractvalue %struct.BSDFSample %coat, 3
+  %coat_refl = icmp eq i32 %coat_flags, 13
+  call void @c_check(i1 %coat_refl)
   call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 0)
   store %struct.Vec3f zeroinitializer, ptr %f4, align 4
   call void @check_surface_delta(ptr %mat, <4 x float> %lams, i32 1)
@@ -3654,6 +3659,19 @@ entry:
   %reflected = icmp eq i4 %mask, -1
   call void @c_check(i1 %reflected)
 
+  ; The proportional PDF tag must preserve the entire next footprint.
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  store %struct.PbrtRayDiff %start, ptr %diff, align 4
+  %coat = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 13, float 1.0)
+  call void @c_check(i1 %coat)
+  store %struct.Vec3f {float 0.0, float 0.0, float 2.0}, ptr %si, align 4
+  %coated = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %uv_coat = extractvalue { %struct.TextureDiffs, i1 } %coated, 0, 0
+  %same = fcmp oeq <4 x float> %uv_coat, %uv2
+  %same_mask = bitcast <4 x i1> %same to i4
+  %same_uv = icmp eq i4 %same_mask, -1
+  call void @c_check(i1 %same_uv)
+
   ; Front-face transmission: eta=2, mu=-1/2, dmu=dcos/4. A nonzero
   ; differential z component also checks the last term of the formula.
   ; An analytic shape carries the same normal partials without a mesh ID.
@@ -3674,6 +3692,14 @@ entry:
   call void @c_check(i1 %ty_ok)
   call void @c_check(i1 %tz_ok)
 
+  store %struct.PbrtRayDiff %tilted, ptr %diff, align 4
+  %tagged = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %nz, i32 14, float 2.0)
+  call void @c_check(i1 %tagged)
+  %tt = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %ttz = extractvalue %struct.PbrtRayDiff %tt, 2, 2
+  %same_tz = fcmp oeq float %ttz, %tz
+  call void @c_check(i1 %same_tz)
+
   ; Back face: orient both normal and normal derivatives, eta=1/2.
   %back_si = insertvalue %struct.SurfaceInteraction %surface, %struct.Vec3f %nz, 4
   store %struct.SurfaceInteraction %back_si, ptr %si, align 4
@@ -3691,6 +3717,11 @@ entry:
   ; No propagation after a diffuse sample, a singular projection, or
   ; a differential beyond v4's squared length bound.
   %diffuse = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 1, float 1.0)
+  %tagged_diffuse = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 9, float 1.0)
+  %unknown = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 21, float 1.0)
+  %other = or i1 %tagged_diffuse, %unknown
+  %invalid = xor i1 %other, true
+  call void @c_check(i1 %invalid)
   %parallel = insertvalue %struct.PbrtRayDiff %r, %struct.Vec3f %x, 2
   store %struct.PbrtRayDiff %parallel, ptr %diff, align 4
   %grazing = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)

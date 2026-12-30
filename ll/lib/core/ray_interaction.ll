@@ -293,8 +293,11 @@ refract:
 ; Planar and constant-normal surfaces have zero normal derivatives.
 define dso_local i1 @pbrt_specular_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff, <4 x float> %uv, %struct.Vec3f %wi, i32 %flags, float %eta) nounwind memory(argmem: readwrite) {
 entry:
-  %refl = icmp eq i32 %flags, 5
-  %trans = icmp eq i32 %flags, 6
+  ; pdfIsProportional (bit 3) is carried alongside the lobe flags here.
+  ; It affects MIS, not reflection or transmission through a smooth coat.
+  %lobe = and i32 %flags, -9
+  %refl = icmp eq i32 %lobe, 5
+  %trans = icmp eq i32 %lobe, 6
   %delta = or i1 %refl, %trans
   br i1 %delta, label %project, label %invalid
 project:

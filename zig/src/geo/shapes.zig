@@ -3336,11 +3336,28 @@ pub const HotCurve = struct {
         return (self.group_flags & hc_flag_has_alpha) != 0;
     }
 
-    fn frame(self: *const HotCurve, ray: Ray, cp: *[4]Vec3) Transform {
+    // Keep the segment unchanged when the squared direction overflows or
+    // underflows. The BVH and alpha tests use the original ray parameter.
+    fn scaleRay(ray: *Ray) Float {
+        const len2 = ray.d.lenSq();
+        if (len2 >= std.math.floatMin(Float) and m.cfIsfinite(len2)) return 1;
+        const scale = ray.d.abs().maxComp();
+        if (!(scale > 0) or !m.cfIsfinite(scale)) return 0;
+        ray.d = ray.d.div(scale);
+        return scale;
+    }
+
+    fn frame(self: *const HotCurve, ray: Ray, scale: Float, cp: *[4]Vec3) Transform {
         cp.* = curveCubicSubseg(self.cp, self.uMin(), self.uMax());
-        var dx = Vec3.cross(ray.d, cp[3].sub(cp[0]));
-        if (dx.lenSq() == 0) dx = vm.coordinateSystem(ray.d).v2;
-        return Transform.lookAt(ray.o, ray.o.add(ray.d), dx);
+        var dx = Vec3.directionCross(ray.d, cp[3].sub(cp[0]));
+        if (dx.lenSq() == 0) dx = vm.coordinateSystem(ray.d.interactionNorm()).v2;
+        // At a distant origin even an entire step can disappear on addition.
+        const to = ray.o.add(ray.d);
+        if (scale != 1 or (to.x == ray.o.x and to.y == ray.o.y and to.z == ray.o.z)) {
+            for (cp) |*p| p.* = p.sub(ray.o);
+            return Transform.lookAt(Vec3.zero(), ray.d, dx);
+        }
+        return Transform.lookAt(ray.o, to, dx);
     }
 
     pub fn intersectRaw(
@@ -3355,30 +3372,44 @@ pub const HotCurve = struct {
         alpha_u: Float,
         out_hit: ?*CurveHit,
     ) bool {
-        const ray = xf.applyInvRay(orig_ray);
+        var ray = xf.applyInvRay(orig_ray);
+        const scale = scaleRay(&ray);
+        if (scale == 0) return false;
         const len = ray.d.len();
         const width = types.fmax(self.width[0], self.width[1]);
         if (!(len > 0 and width > 0 and t_max > 0)) return false;
+        const max_z = len * (t_max * scale);
         // Each of the ten levels has at most one pending right sibling.
         var stack: [11]CurveSegment = undefined;
         var n: usize = 1;
         var cp: [4]Vec3 = undefined;
-        const tr = self.frame(ray, &cp);
+        const tr = self.frame(ray, scale, &cp);
         for (&cp) |*p| p.* = tr.applyPoint(p.*);
         stack[0] = .{ .p = cp, .u0 = self.uMin(), .u1 = self.uMax(), .depth = curveDepth(cp, width) };
         var found = false;
         while (n != 0) {
             n -= 1;
             const s = stack[n];
-            const p = s.p;
+            var p = s.p;
             const hw = 0.5 * types.fmax(types.flerp(s.u0, self.width[0], self.width[1]), types.flerp(s.u1, self.width[0], self.width[1]));
             const b = Bounds3.init(p[0], p[1]).unionBox(Bounds3.init(p[2], p[3]));
             if (b.pmin.x - hw > 0 or b.pmax.x + hw < 0 or b.pmin.y - hw > 0 or b.pmax.y + hw < 0 or
-                b.pmin.z - hw > len * t_max or b.pmax.z + hw < 0) continue;
+                b.pmin.z - hw > max_z or b.pmax.z + hw < 0) continue;
             if (s.depth > 0) {
                 s.subdivide(&stack[n + 1], &stack[n]); // LIFO, left child first
                 n += 2;
                 continue;
+            }
+            // Scale the transverse coordinates and width together. Depth
+            // stays in object units for the segment test.
+            var extent = width;
+            for (p) |point| extent = @max(extent, @abs(point.x), @abs(point.y));
+            const plane_scale = vm.geometryScale(extent);
+            if (plane_scale != 1) {
+                for (&p) |*point| {
+                    point.x /= plane_scale;
+                    point.y /= plane_scale;
+                }
             }
             if ((p[1].y - p[0].y) * -p[0].y + p[0].x * (p[0].x - p[1].x) < 0 or
                 (p[2].y - p[3].y) * -p[3].y + p[3].x * (p[3].x - p[2].x) < 0) continue;
@@ -3394,15 +3425,16 @@ pub const HotCurve = struct {
             if (ribbon) |rib| {
                 const a = rib.normal_angle;
                 normal = if (a == 0) rib.n0 else rib.n0.scale(m.cfSin((1 - u) * a) * rib.inv_sin_normal_angle).add(rib.n1.scale(m.cfSin(u * a) * rib.inv_sin_normal_angle));
-                hit_w *= Vec3.absDot(normal, ray.d) / len;
+                hit_w *= Vec3.absDotNormal(ray.d, normal) / len;
             }
             var dp: Vec3 = undefined;
             const pc = curveEval(p, types.fclamp(w, 0, 1), &dp);
             const d2 = pc.x * pc.x + pc.y * pc.y;
-            if (!(hit_w > 0) or d2 > hit_w * hit_w * 0.25 or pc.z < 0 or pc.z > len * t_max) continue;
-            const t = pc.z / len;
+            const plane_width = hit_w / plane_scale;
+            if (!(plane_width > 0) or d2 > plane_width * plane_width * 0.25 or pc.z < 0 or pc.z > max_z) continue;
+            const t = (pc.z / len) / scale;
             if (found and t > out_hit.?.t) continue;
-            const dv = m.cfSqrt(d2) / hit_w;
+            const dv = m.cfSqrt(d2) / plane_width;
             const v = 0.5 + (if (dp.x * -pc.y + pc.x * dp.y > 0) dv else -dv);
             if (alpha_tex_id >= 0 and alpha_fn != null and !alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, orig_ray, t, alpha_u)) continue;
             const hit = out_hit orelse return true;
@@ -3413,17 +3445,20 @@ pub const HotCurve = struct {
     }
 
     pub fn fillSi(self: *const HotCurve, hit: *const CurveHit, xf: *const Transform, orig_ray: Ray) SurfaceInteraction {
-        const ray = xf.applyInvRay(orig_ray);
+        var ray = xf.applyInvRay(orig_ray);
+        const scale = scaleRay(&ray);
         var dpdu: Vec3 = undefined;
         _ = curveEval(self.cp, hit.u, &dpdu);
+        const tangent_scale = vm.geometryScale(dpdu.abs().maxComp());
+        const tangent = if (tangent_scale == 1) dpdu else dpdu.div(tangent_scale);
         var dpdv: Vec3 = undefined;
         if (self.curveType() == .ribbon) {
-            dpdv = Vec3.cross(hit.n_hit, dpdu).norm().scale(hit.hit_width);
+            dpdv = Vec3.cross(hit.n_hit, tangent).interactionNorm().scale(hit.hit_width);
         } else {
             var cp: [4]Vec3 = undefined;
-            const tr = self.frame(ray, &cp);
-            const d = tr.applyVec(dpdu);
-            var dv = Vec3.init(-d.y, d.x, 0).norm().scale(hit.hit_width);
+            const tr = self.frame(ray, scale, &cp);
+            const d = tr.applyVec(tangent);
+            var dv = Vec3.init(-d.y, d.x, 0).interactionNorm().scale(hit.hit_width);
             if (self.curveType() == .cylinder) {
                 const rot = Transform.rotate(types.flerp(hit.v, -90, 90), d);
                 dv = rot.applyVec(dv);
@@ -3434,7 +3469,7 @@ pub const HotCurve = struct {
         var si: SurfaceInteraction = undefined;
         // Read back Point3fi in object space and again in rendering space
         // before offsetting any secondary rays.
-        var p = ray.at(hit.t);
+        var p = ray.at(hit.t * scale);
         var err = Vec3.splat(hit.hit_width);
         roundHitBounds(&p, &err);
         siInitGeom(&si, p, err, Vec2.init(hit.u, hit.v), ray.d.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip, 0);
@@ -4772,6 +4807,43 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     try t.expectApproxEqAbs(@as(Float, 1), center.n.z, tol);
     try t.expectApproxEqAbs(@as(Float, types.pi), center.dpdu.y, tol);
     try t.expectEqual(@as(Float, -2), center.dpdv.x);
+}
+
+test "extreme curve ray directions, transverse control points and distant origins" {
+    const t = std.testing;
+    const large: Float = if (types.float_as_double) 0x1p560 else 0x1p80;
+    const normals = [2]Vec3{ Vec3.init(0, -1, 0), Vec3.init(0, -1, 0) };
+    for ([_]Float{ 1 / large, 1, large }) |d| {
+        const ray = Ray.init(Vec3.zero(), Vec3.init(0, d, 0), 0, -1);
+        // Vary the ray alone, then the transverse plane and width too.
+        for ([_]Float{ 1, d }) |s| {
+            const cp = [4]Vec3{
+                Vec3.init(-3 * s, 2 * d, 0), Vec3.init(-s, 2 * d, 0),
+                Vec3.init(s, 2 * d, 0),      Vec3.init(3 * s, 2 * d, 0),
+            };
+            const miss = Ray.init(Vec3.init(0, 0, s / 4), ray.d, 0, -1);
+            for ([_]CurveType{ .flat, .cylinder, .ribbon }) |kind| {
+                const curve = Curve.init(cp, s / 4, s / 4, kind, normals, 0, 1, 0, false, false);
+                try t.expect(!curve.intersectP(ray, 1, null, null, -1, 0));
+                try t.expect(!curve.intersectP(miss, 3, null, null, -1, 0));
+                try t.expect(curve.intersectP(ray, 3, null, null, -1, 0));
+                const hit = curve.intersect(ray, 3, null, null, -1, 0) orelse return error.TestUnexpectedResult;
+                const si = hit.intr;
+                try t.expect(hit.t_hit == 2 and si.uv.x == 0.5 and si.uv.y == 0.5);
+                try t.expect(@abs(si.p.y - 2 * d) <= si.p_err.y);
+                try t.expect(si.wo.x == 0 and si.wo.y == -1 and si.wo.z == 0);
+                try t.expectApproxEqAbs(@as(Float, 1), si.n.lenSq(), @as(Float, 1e-5));
+                try t.expectApproxEqAbs(@as(Float, 1), si.dpdv.div(s / 4).lenSq(), @as(Float, 1e-5));
+            }
+        }
+    }
+    // A unit direction can vanish entirely when added to the origin.
+    const cp = [4]Vec3{ Vec3.init(-3, 0, 0), Vec3.init(-1, 0, 0), Vec3.init(1, 0, 0), Vec3.init(3, 0, 0) };
+    const curve = Curve.init(cp, 0.25, 0.25, .flat, null, 0, 1, 0, false, false);
+    const ray = Ray.init(Vec3.init(0, large, 0), Vec3.init(0, -1, 0), 0, -1);
+    try t.expect(!curve.intersectP(ray, large / 2, null, null, -1, 0));
+    const hit = curve.intersect(ray, 2 * large, null, null, -1, 0) orelse return error.TestUnexpectedResult;
+    try t.expectApproxEqAbs(@as(Float, 1), hit.t_hit / large, @as(Float, 1e-5));
 }
 
 test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {

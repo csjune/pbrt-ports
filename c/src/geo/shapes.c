@@ -2522,14 +2522,32 @@ static void curve_subdivide(const CurveSegment *s, CurveSegment *left, CurveSegm
         v3_scale(v3_add(p[2], p[3]), PBRT_F(0.5)), p[3]}, u, s->u1, s->depth - 1};
 }
 
-static Transform curve_frame(const PbrtHotCurve *hc, Ray ray, Vec3f cp[4]) {
+// Keep the same finite segment if squaring the direction would overflow
+// or underflow. Distances reported to the BVH and alpha tests use the
+// original parameterization.
+static Float curve_scale_ray(Ray *ray) {
+    Float len2 = v3_len_sq(ray->d);
+    if (len2 >= PBRT_MIN_NORMAL && cf_isfinite(len2)) return 1;
+    Float scale = v3_max_comp(v3_abs(ray->d));
+    if (!(scale > 0) || !cf_isfinite(scale)) return 0;
+    ray->d = v3_div(ray->d, scale);
+    return scale;
+}
+
+static Transform curve_frame(const PbrtHotCurve *hc, Ray ray, Float scale, Vec3f cp[4]) {
     pbrt_curve_cubic_subseg(hc->cp, pbrt_hot_curve_u_min(hc), pbrt_hot_curve_u_max(hc), cp);
-    Vec3f dx = v3_cross(ray.d, v3_sub(cp[3], cp[0]));
+    Vec3f dx = v3_direction_cross(ray.d, v3_sub(cp[3], cp[0]));
     if (v3_len_sq(dx) == 0) {
         Vec3f dy;
-        pbrt_coordinate_system(ray.d, &dx, &dy);
+        pbrt_coordinate_system(v3_interaction_norm(ray.d), &dx, &dy);
     }
-    return xf_look_at(ray.o, v3_add(ray.o, ray.d), dx);
+    // At a distant origin even an entire step can disappear on addition.
+    Vec3f to = v3_add(ray.o, ray.d);
+    if (scale != 1 || (to.x == ray.o.x && to.y == ray.o.y && to.z == ray.o.z)) {
+        for (int i = 0; i < 4; ++i) cp[i] = v3_sub(cp[i], ray.o);
+        return xf_look_at(vec3_splat(0), ray.d, dx);
+    }
+    return xf_look_at(ray.o, to, dx);
 }
 
 bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonData *ribbon,
@@ -2537,12 +2555,15 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
                                   PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   Ray orig_ray, Float alpha_u, PbrtCurveHit *out_hit) {
     Ray ray = xf_inv_ray(xf, orig_ray);
+    Float scale = curve_scale_ray(&ray);
+    if (scale == 0) return false;
     Float len = v3_len(ray.d), width = cf_max(hc->width[0], hc->width[1]);
     if (!(len > 0 && width > 0 && t_max > 0)) return false;
+    Float max_z = len * (t_max * scale);
     CurveSegment stack[11];  /* one pending right sibling per level, depth <= 10 */
     int n = 1;
     Vec3f cp[4];
-    Transform frame = curve_frame(hc, ray, cp);
+    Transform frame = curve_frame(hc, ray, scale, cp);
     for (int i = 0; i < 4; ++i) stack[0].p[i] = xf_point(&frame, cp[i]);
     stack[0].u0 = pbrt_hot_curve_u_min(hc);
     stack[0].u1 = pbrt_hot_curve_u_max(hc);
@@ -2550,16 +2571,28 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
     bool found = false;
     while (n) {
         CurveSegment s = stack[--n];
-        const Vec3f *p = s.p;
+        Vec3f *p = s.p;
         Float hw = PBRT_F(0.5) * cf_max(cf_lerp(s.u0, hc->width[0], hc->width[1]),
                                          cf_lerp(s.u1, hc->width[0], hc->width[1]));
         Bounds3f b = bounds3f_union(bounds3f_make(p[0], p[1]), bounds3f_make(p[2], p[3]));
         if (b.pmin.x - hw > 0 || b.pmax.x + hw < 0 || b.pmin.y - hw > 0 || b.pmax.y + hw < 0 ||
-            b.pmin.z - hw > len * t_max || b.pmax.z + hw < 0) continue;
+            b.pmin.z - hw > max_z || b.pmax.z + hw < 0) continue;
         if (s.depth) {
             curve_subdivide(&s, &stack[n + 1], &stack[n]); // LIFO, left child first
             n += 2;
             continue;
+        }
+        // Rescale transverse products and width together, leaving the
+        // projected depth in object units for the segment test.
+        Float extent = width;
+        for (int i = 0; i < 4; ++i)
+            extent = cf_max(extent, cf_max(cf_fabs(p[i].x), cf_fabs(p[i].y)));
+        Float plane_scale = pbrt_geometry_scale(extent);
+        if (plane_scale != 1) {
+            for (int i = 0; i < 4; ++i) {
+                p[i].x /= plane_scale;
+                p[i].y /= plane_scale;
+            }
         }
         if ((p[1].y - p[0].y) * -p[0].y + p[0].x * (p[0].x - p[1].x) < 0 ||
             (p[2].y - p[3].y) * -p[3].y + p[3].x * (p[3].x - p[2].x) < 0) continue;
@@ -2575,15 +2608,17 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
             normal = a == 0 ? ribbon->n0 : v3_add(
                 v3_scale(ribbon->n0, cf_sin((1 - u) * a) * ribbon->inv_sin_normal_angle),
                 v3_scale(ribbon->n1, cf_sin(u * a) * ribbon->inv_sin_normal_angle));
-            hit_w *= v3_abs_dot(normal, ray.d) / len;
+            hit_w *= v3_abs_dot_normal(ray.d, normal) / len;
         }
         Vec3f dp;
         Vec3f pc = curve_eval(p, cf_clamp(w, 0, 1), &dp);
         Float d2 = pc.x * pc.x + pc.y * pc.y;
-        if (!(hit_w > 0) || d2 > hit_w * hit_w * PBRT_F(0.25) || pc.z < 0 || pc.z > len * t_max) continue;
-        Float t = pc.z / len;
+        Float plane_width = hit_w / plane_scale;
+        if (!(plane_width > 0) || d2 > plane_width * plane_width * PBRT_F(0.25) ||
+            pc.z < 0 || pc.z > max_z) continue;
+        Float t = (pc.z / len) / scale;
         if (found && t > out_hit->t) continue;
-        Float dv = cf_sqrt(d2) / hit_w;
+        Float dv = cf_sqrt(d2) / plane_width;
         Float v = PBRT_F(0.5) + ((dp.x * -pc.y + pc.x * dp.y > 0) ? dv : -dv);
         if (alpha_tex_id >= 0 && alpha_fn &&
             !pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u, v), 0, orig_ray, t, alpha_u)) continue;
@@ -2597,15 +2632,18 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
 void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
                             const Transform *xf, Ray orig_ray, SurfaceInteraction *out_si) {
     Ray ray = xf_inv_ray(xf, orig_ray);
+    Float scale = curve_scale_ray(&ray);
     Vec3f dpdu, dpdv;
     curve_eval(hc->cp, hit->u, &dpdu);
+    Float tangent_scale = pbrt_geometry_scale(v3_max_comp(v3_abs(dpdu)));
+    Vec3f tangent = tangent_scale == 1 ? dpdu : v3_div(dpdu, tangent_scale);
     if (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON) {
-        dpdv = v3_scale(v3_norm(v3_cross(hit->n_hit, dpdu)), hit->hit_width);
+        dpdv = v3_scale(v3_interaction_norm(v3_cross(hit->n_hit, tangent)), hit->hit_width);
     } else {
         Vec3f cp[4];
-        Transform frame = curve_frame(hc, ray, cp);
-        Vec3f du = xf_vec(&frame, dpdu);
-        Vec3f dv = v3_scale(v3_norm(vec3(-du.y, du.x, 0)), hit->hit_width);
+        Transform frame = curve_frame(hc, ray, scale, cp);
+        Vec3f du = xf_vec(&frame, tangent);
+        Vec3f dv = v3_scale(v3_interaction_norm(vec3(-du.y, du.x, 0)), hit->hit_width);
         if (pbrt_hot_curve_type(hc) == PBRT_CURVE_CYLINDER) {
             Transform rot = xf_rotate(cf_lerp(hit->v, -90, 90), du);
             dv = xf_vec(&rot, dv);
@@ -2615,7 +2653,7 @@ void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
     bool flip = (hc->group_flags & PBRT_HC_FLAG_FLIP_NORMAL) != 0;
     // Curve::Intersect constructs a Point3fi in object space, then another
     // when transforming the hit. Both affect the next ray's offset.
-    Vec3f p = ray_at(ray, hit->t), error = vec3_splat(hit->hit_width);
+    Vec3f p = ray_at(ray, hit->t * scale), error = vec3_splat(hit->hit_width);
     pbrt_round_hit_bounds(&p, &error);
     pbrt_si_init_geom(out_si, p, error, vec2(hit->u, hit->v),
                       v3_neg(ray.d), dpdu, dpdv, vec3_splat(0), vec3_splat(0), ray.time, flip, 0);

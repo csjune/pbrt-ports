@@ -778,6 +778,53 @@ static void test_analytic_shapes_and_blp(void) {
  * 3. #568 Cylinder Curve Normal Sign + Flat / Ribbon / HotCurve in CWBVH8
  * ============================================================================ */
 
+static void test_curve_extreme_scales(void) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float large = 0x1p560;
+#else
+    const Float large = 0x1p80f;
+#endif
+    const Float scales[] = {1 / large, 1, large};
+    const Vec3f normals[2] = {{0, -1, 0}, {0, -1, 0}};
+    const PbrtCurveType kinds[] = {PBRT_CURVE_FLAT, PBRT_CURVE_CYLINDER, PBRT_CURVE_RIBBON};
+    for (int i = 0; i < 3; ++i) {
+        Float d = scales[i];
+        Ray ray = ray_make(vec3_splat(0), vec3(0, d, 0), 0, -1);
+        for (int j = 0; j < 2; ++j) {
+            // Vary the ray alone, then the transverse plane and width too.
+            Float s = j ? d : 1;
+            Vec3f cp[4] = {{-3*s, 2*d, 0}, {-s, 2*d, 0}, {s, 2*d, 0}, {3*s, 2*d, 0}};
+            Ray miss = ray_make(vec3(0, 0, s / 4), ray.d, 0, -1);
+            for (int kind = 0; kind < 3; ++kind) {
+                PbrtCurve curve = pbrt_curve_make(cp, s / 4, s / 4, kinds[kind], normals,
+                                                  0, 1, 0, false, false);
+                EXPECT_TRUE(!pbrt_curve_intersect_p(&curve, ray, 1, nullptr, nullptr, -1, 0));
+                EXPECT_TRUE(!pbrt_curve_intersect_p(&curve, miss, 3, nullptr, nullptr, -1, 0));
+                EXPECT_TRUE(pbrt_curve_intersect_p(&curve, ray, 3, nullptr, nullptr, -1, 0));
+                SurfaceInteraction hit;
+                Float t = 0;
+                bool found = pbrt_curve_intersect(&curve, ray, 3, nullptr, nullptr, -1, 0, &hit, &t);
+                EXPECT_TRUE(found);
+                if (!found) continue;
+                EXPECT_TRUE(t == 2 && hit.uv.x == PBRT_F(0.5) && hit.uv.y == PBRT_F(0.5));
+                EXPECT_TRUE(cf_fabs(hit.p.y - 2*d) <= hit.p_err.y);
+                EXPECT_TRUE(hit.wo.x == 0 && hit.wo.y == -1 && hit.wo.z == 0);
+                EXPECT_TRUE(cf_fabs(v3_len_sq(hit.n) - 1) < PBRT_F(1e-5));
+                EXPECT_TRUE(cf_fabs(v3_len_sq(v3_div(hit.dpdv, s / 4)) - 1) < PBRT_F(1e-5));
+            }
+        }
+    }
+    // A unit direction can vanish entirely when added to the origin.
+    Vec3f cp[4] = {{-3,0,0}, {-1,0,0}, {1,0,0}, {3,0,0}};
+    PbrtCurve curve = pbrt_curve_make(cp, PBRT_F(0.25), PBRT_F(0.25), PBRT_CURVE_FLAT,
+                                      nullptr, 0, 1, 0, false, false);
+    Ray ray = ray_make(vec3(0, large, 0), vec3(0, -1, 0), 0, -1);
+    EXPECT_TRUE(!pbrt_curve_intersect_p(&curve, ray, large / 2, nullptr, nullptr, -1, 0));
+    Float t = 0;
+    EXPECT_TRUE(pbrt_curve_intersect(&curve, ray, 2 * large, nullptr, nullptr, -1, 0, nullptr, &t));
+    EXPECT_TRUE(cf_fabs(t / large - 1) < PBRT_F(1e-5));
+}
+
 static void test_curves_and_568_fix(void) {
     /* v4 Curve::Intersect, split parent, varying width and a non-unit ray. */
     for (int kind = 0; kind < 2; ++kind) {
@@ -2246,6 +2293,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(bilinear_shadow_scale);
     TEST_RUN(projected_triangle_scales);
     TEST_RUN(extreme_surface_frames);
+    TEST_RUN(curve_extreme_scales);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
     TEST_RUN(cwbvh8_coincident_order);

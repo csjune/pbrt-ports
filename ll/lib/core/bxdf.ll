@@ -128,7 +128,8 @@ declare float @pbrt_fresnel_moment2(float)
 declare float @pbrt_tr_roughness_to_alpha(float)
 declare %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeReitz)
 declare float @pbrt_named_spectrum_eval(i32, float) nounwind memory(read)
-declare float @pbrt_eval_spectrum_pairs_clamped(ptr, i32, float) nounwind memory(read)
+declare float @pbrt_curve_eval(ptr, float) nounwind memory(read)
+declare <4 x float> @pbrt_curve_sample(ptr, <4 x float>) nounwind memory(read)
 declare float @pbrt_tr_d(%struct.TrowbridgeReitz, %struct.Vec3f)
 declare float @pbrt_tr_lambda(%struct.TrowbridgeReitz, %struct.Vec3f)
 declare float @pbrt_tr_g(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
@@ -4088,7 +4089,27 @@ entry:
   ret float %eta
 }
 
-define internal float @mat_eval_spectral_eta(ptr captures(none) %mp, i32 %sp_id, i32 %f12, float %lam0) nounwind memory(read) noinline cold {
+%struct.PbrtSpectrumCurve = type { ptr, i32, i32, [0 x float] }
+define internal ptr @material_curve(ptr captures(none) %mp, i32 %channel) nounwind memory(read) {
+entry:
+  %head = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 26
+  %first = load ptr, ptr %head, align 8
+  br label %loop
+loop:
+  %cur = phi ptr [ %first, %entry ], [ %next, %check ]
+  %empty = icmp eq ptr %cur, null
+  br i1 %empty, label %done, label %check
+check:
+  %slotp = getelementptr %struct.PbrtSpectrumCurve, ptr %cur, i64 0, i32 1
+  %slot = load i32, ptr %slotp, align 4
+  %match = icmp eq i32 %channel, %slot
+  %next = load ptr, ptr %cur, align 8
+  br i1 %match, label %done, label %loop
+done:
+  ret ptr %cur
+}
+
+define internal float @mat_eval_spectral_eta(ptr captures(none) %mp, i32 %sp_id, float %lam0) nounwind memory(read) noinline cold {
 entry:
   %is_named = icmp sle i32 %sp_id, 88
   br i1 %is_named, label %do_named, label %chk_inl
@@ -4100,10 +4121,8 @@ chk_inl:
   %is_inl = icmp eq i32 %sp_id, 89
   br i1 %is_inl, label %do_inl, label %fb
 do_inl:
-  %cnt_sh = lshr i32 %f12, 16
-  %cnt = and i32 %cnt_sh, 255
-  %b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
-  %v_in = call float @pbrt_eval_spectrum_pairs_clamped(ptr %b0p, i32 %cnt, float %lam0)
+  %curve = call ptr @material_curve(ptr %mp, i32 2)
+  %v_in = call float @pbrt_curve_eval(ptr %curve, float %lam0)
   br label %finish
 fb:
   %etap = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 9
@@ -4128,7 +4147,7 @@ entry:
   %is_sp = call i1 @llvm.expect.i1(i1 %is_sp0, i1 false)
   br i1 %is_sp, label %do_spec, label %do_const
 do_spec:
-  %es = call float @mat_eval_spectral_eta(ptr %mp, i32 %sp_id, i32 %f12, float %lam0)
+  %es = call float @mat_eval_spectral_eta(ptr %mp, i32 %sp_id, float %lam0)
   ret float %es
 do_const:
   %ec = call float @mat_load_eta(ptr %mp)
@@ -4450,6 +4469,13 @@ entry:
   %kp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %tagp = select i1 %is_eta, ptr %ep, ptr %kp
   %tag = load i32, ptr %tagp, align 4
+  %is_user = icmp eq i32 %tag, -90
+  br i1 %is_user, label %user, label %check_named
+user:
+  %table = call ptr @material_curve(ptr %mp, i32 %channel)
+  %sample = call <4 x float> @pbrt_curve_sample(ptr %table, <4 x float> %lams)
+  ret <4 x float> %sample
+check_named:
   %named = icmp slt i32 %tag, -1
   br i1 %named, label %curve, label %rgb
 curve:

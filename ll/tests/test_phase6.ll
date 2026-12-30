@@ -2448,6 +2448,94 @@ done:
   ret void
 }
 
+@t_custom = private unnamed_addr constant [22 x i8] c"phase6/custom_spectra\00", align 1
+@s_custom = private unnamed_addr constant [31 x i8] c"tests/data/spectrum/scene.pbrt\00", align 1
+
+declare float @pbrt_mat_eval_eta(ptr, float) nounwind memory(read)
+
+; Read the actual prepared spectra. The third lane is beyond the original
+; six-pair limit and the outer two lie just outside the table's support.
+define internal void @t_p6_custom_spectra() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  call void @p6_begin(ptr @t_custom)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_custom, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %nm = load i32, ptr %nmp, align 4
+  %nl = load i32, ptr %nlp, align 4
+  %m_ok = icmp eq i32 %nm, 7
+  %l_ok = icmp eq i32 %nl, 1
+  %counts = and i1 %m_ok, %l_ok
+  %parsed = and i1 %ok, %counts
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %sample, label %done
+sample:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %mats = load ptr, ptr %mp, align 8
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %textures = load ptr, ptr %tp, align 8
+  %ntp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nt = load i32, ptr %ntp, align 4
+  %z = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %x = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  br label %loop
+loop:
+  %i = phi i32 [ 1, %sample ], [ %next, %advance ]
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i32 %i
+  call void @pbrt_material_bake(ptr %mat, ptr %textures, i32 %nt)
+  %glass = icmp sle i32 %i, 2
+  br i1 %glass, label %dielectric, label %prepare
+dielectric:
+  %lo = call float @pbrt_mat_eval_eta(ptr %mat, float 449.5)
+  %frac = call float @pbrt_mat_eval_eta(ptr %mat, float 465.5)
+  %late = call float @pbrt_mat_eval_eta(ptr %mat, float 635.0)
+  %hi = call float @pbrt_mat_eval_eta(ptr %mat, float 650.5)
+  %a = fcmp oeq float %lo, 1.0
+  %b = fcmp oeq float %frac, 1.375
+  %c = fcmp oeq float %late, 1.625
+  %d = fcmp oeq float %hi, 1.0
+  call void @p6_check(i1 %a)
+  call void @p6_check(i1 %b)
+  call void @p6_check(i1 %c)
+  call void @p6_check(i1 %d)
+  br label %advance
+prepare:
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %i, ptr %textures, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %z, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %z, <4 x float> <float 449.5, float 465.5, float 635.0, float 650.5>, i32 0, ptr %prep)
+  %ready_ok = icmp ne i32 %ready, 0
+  call void @p6_check(i1 %ready_ok)
+  br i1 %ready_ok, label %check, label %advance
+check:
+  %v0p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
+  %v1p = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
+  %is_k = icmp eq i32 %i, 4
+  %vp = select i1 %is_k, ptr %v1p, ptr %v0p
+  %v = load <4 x float>, ptr %vp, align 16
+  %cmp = fcmp oeq <4 x float> %v, <float 0.0, float 0.375, float 0.625, float 0.0>
+  %match = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp)
+  call void @p6_check(i1 %match)
+  br label %advance
+advance:
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %nm
+  br i1 %more, label %loop, label %emitter
+emitter:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %light = load ptr, ptr %lp, align 8
+  %s = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f zeroinitializer, <4 x float> <float 449.0, float 482.0, float 635.0, float 651.0>)
+  %lcmp = fcmp oeq <4 x float> %s, <float 0.0, float 0.5, float 0.625, float 0.0>
+  %lmatch = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %lcmp)
+  call void @p6_check(i1 %lmatch)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_rough_glass() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3614,6 +3702,7 @@ entry:
   call void @t_p6_tex()
   call void @t_p6_patterns()
   call void @t_p6_named_padding()
+  call void @t_p6_custom_spectra()
   call void @t_p6_rough_glass()
   call void @t_p6_transmission()
   call void @t_p6_cam_lights()

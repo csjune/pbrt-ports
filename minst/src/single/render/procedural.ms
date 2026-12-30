@@ -385,7 +385,7 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
     }
     let tp: usize = texs + tid as u32 as i64 as usize * layout.PBRT_TEXTURE_SIZE
     let kind: i32 = mem.load_i32(tp + layout.PBRT_TEXTURE_KIND)
-    if kind != 0 {
+    if kind != 0 && kind != 13 {
         if kind == 1 {
             let mm: usize = mem.load_usize(tp + layout.PBRT_TEXTURE_MIP_MAP)
             if mm != 0 {
@@ -596,7 +596,7 @@ fn proc_tex_eval_float_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv
     let mmp: usize = tp + layout.PBRT_TEXTURE_MIP_MAP
     let exp: usize = tp + layout.PBRT_TEXTURE_EXTRA
     let kind: i32 = mem.load_i32(tp + layout.PBRT_TEXTURE_KIND)
-    if kind != 0 {
+    if kind != 0 && kind != 13 {
         if kind == 1 {
             let mm: usize = mem.load_usize(mmp)
             if mm != 0 {

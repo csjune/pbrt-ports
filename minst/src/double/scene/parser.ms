@@ -57,11 +57,53 @@ fn parser_named_spec_rgb(name: usize, fb: rec.Vec3f) -> rec.Vec3f {
     return rgb
 }
 
-// Pack non-constant spectral "eta" (named spectrum or inline piecewise-linear pairs) into mat->f12 (and f13..f15 for inline).
-// For conductors only, f2/f3 carry the named eta/k table as -2-id.
+// The parser arena expires after this directive. Keep every unpadded
+// wavelength/value pair, or a negative built-in table ID, in scene storage.
+fn new_spectrum_curve(param: usize, channel: i32, next: usize) -> usize {
+    if param == 0 || mem.load_i32(param + layout.PBRT_PARAM_TYPE_KIND) != 8 {
+        return 0
+    }
+    let name = mem.load_usize(param + layout.PBRT_PARAM_SVAL)
+    let pairs = mem.load_usize(param + layout.PBRT_PARAM_FVALS)
+    var n = mem.load_i32(param + layout.PBRT_PARAM_COUNT)
+    var bytes: usize = 0
+    if name != 0 {
+        let id = spectrum_data.find_named_spectrum_id(name)
+        if id < 0 {
+            return 0
+        }
+        n = -1 - id
+    } else {
+        if pairs == 0 || n < 2 || (n & 1) != 0 {
+            return 0
+        }
+        bytes = n as usize * 8
+    }
+    let node = ffi.lml_alloc_zero_with_hugepage_hint((layout.PBRT_CURVE_PAIRS + bytes) as i64)
+    if node != 0 {
+        mem.store_usize(node, next)
+        mem.store_i32(node + layout.PBRT_CURVE_CHANNEL, channel)
+        mem.store_i32(node + layout.PBRT_CURVE_COUNT, n)
+        if bytes != 0 {
+            mem.copy(node + layout.PBRT_CURVE_PAIRS, pairs, bytes)
+        }
+    }
+    return node
+}
+
+fn attach_material_curve(mat: usize, param: usize, channel: i32) -> bool {
+    let head = mat + layout.PBRT_MATERIAL_SPECTRA
+    let node = new_spectrum_curve(param, channel, mem.load_usize(head))
+    if node != 0 {
+        mem.store_usize(head, node)
+    }
+    return node != 0
+}
+
+// Conductors carry named eta/k tables as -2-id or user curves as -90.
 // Negative tags cannot be mistaken for texture indices. Missing parameters
 // use the corresponding copper curve independently; explicit RGB stays RGB.
-fn conductor_curve(param: usize, fallback: usize) -> i32 {
+fn conductor_curve(param: usize, fallback: usize, mat: usize, channel: i32) -> i32 {
     var key: usize = 0
     if param == 0 {
         key = fallback
@@ -72,7 +114,7 @@ fn conductor_curve(param: usize, fallback: usize) -> i32 {
         }
         let name: usize = mem.load_usize(param + layout.PBRT_PARAM_SVAL)
         if name == 0 {
-            return -1
+            return if attach_material_curve(mat, param, channel) { -90 } else { -1 }
         }
         key = name
     }
@@ -80,8 +122,9 @@ fn conductor_curve(param: usize, fallback: usize) -> i32 {
     return -2 - id
 }
 
-// f12 bits: 0 = remaproughness, 8..15 = spec_id (0=const, 1..88=named id+1, 89=inline), 16..23 = inline float count (even, <=12)
-fn parser_pack_spectral_eta(pl: usize, key: usize, mat: usize, allow_inline: i32) {
+// f12 bit 0 is remaproughness, bits 8..15 hold 0 for a constant,
+// 1..88 for a built-in ID + 1, or 89 for a scene-owned user curve.
+fn parser_pack_spectral_eta(pl: usize, key: usize, mat: usize) {
     let p: usize = lexer.pl_find(pl, key)
     if p == 0 {
         return
@@ -102,50 +145,10 @@ fn parser_pack_spectral_eta(pl: usize, key: usize, mat: usize, allow_inline: i32
         mem.store_i32(f12p_n, (old12_n & 1) | sh_id)
         return
     }
-    if allow_inline == 0 {
+    if !attach_material_curve(mat, p, 2) {
         return
     }
-    let cnt: i32 = mem.load_i32(p + layout.PBRT_PARAM_COUNT)
-    let farr: usize = mem.load_usize(p + layout.PBRT_PARAM_FVALS)
-    let ok_fa: bool = farr != 0
-    if !(ok_fa && (cnt >= 4)) {
-        return
-    }
-    let cnt_even: i32 = cnt & - 2
-    let b0p: usize = mat + layout.PBRT_MATERIAL_BAKED0
-    var stored_n: i32 = 0
-    if cnt_even <= 12 {
-        var ci: i32 = 0
-        loop {
-            let ci64: i64 = ci as u32 as i64
-            let fv: f64 = mem.load_f64(farr + ci64 as usize * 8)
-            mem.store_f64(b0p + ci64 as usize * 8, fv)
-            let ci1: i32 = ci + 1
-            if ci1 < cnt_even {
-                ci = ci1
-                continue
-            }
-            stored_n = cnt_even
-            break
-        }
-    } else {
-        var ri: i32 = 0
-        loop {
-            let rlam: f64 = 360.0 + (ri as f64 * 94.0)
-            let rval: f64 = spectrum_data.eval_spectrum_pairs_clamped(farr, cnt_even, rlam)
-            let dl: usize = b0p + (ri << 1) as u32 as i64 as usize * 8
-            mem.store_f64(dl, rlam)
-            mem.store_f64(dl + 8, rval)
-            let ri1: i32 = ri + 1
-            if ri1 < 6 {
-                ri = ri1
-                continue
-            }
-            stored_n = 12
-            break
-        }
-    }
-    let id89_sh: i32 = 22784 | (stored_n << 16)
+    let id89_sh: i32 = 89 << 8
     let f12p_i: usize = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
     let old12_i: i32 = mem.load_i32(f12p_i)
     mem.store_i32(f12p_i, (old12_i & 1) | id89_sh)
@@ -2106,6 +2109,27 @@ fn parse_surface_roughness(pl: usize, nt_arr: usize, nt_cnt: i32, mat: usize) {
     mem.store_i32(mat + layout.PBRT_MATERIAL_LAYER_FLAGS, c_diff as i32)
 }
 
+// Direct spectra and composite texture inputs use the same evaluation
+// path as named constant textures.
+fn spectrum_texture(sc: usize, pl: usize, name: usize, fallback: i32) -> i32 {
+    let curve = new_spectrum_curve(lexer.pl_find(pl, name), 0, 0)
+    if curve == 0 {
+        return fallback
+    }
+    let tex = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
+    mem.fill(tex, 0, layout.PBRT_TEXTURE_SIZE)
+    mem.store_i32(tex + layout.PBRT_TEXTURE_KIND, 13)
+    mem.store_usize(tex + layout.PBRT_TEXTURE_EXTRA, curve)
+    let rgb = lexer.pl_get_vec3(pl, name, rec.zero_vec3f())
+    codec.write_vec3f(tex + layout.PBRT_TEXTURE_VALUE, rgb)
+    let id = scene.scene_add_texture(sc, tex)
+    if id < 0 {
+        ffi.lml_free(curve)
+        return fallback
+    }
+    return id
+}
+
 fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
     let mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
     let nm_tex: usize = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
@@ -2144,7 +2168,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
     let nt_arr: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES)
     let nt_cnt: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_TEXTURES)
     let tname_r: usize = lexer.pl_get_tex_name(pl, mem.literal("reflectance"))
-    let tid_r: i32 = name_table_find(nt_arr, nt_cnt, tname_r)
+    let named_tid_r = name_table_find(nt_arr, nt_cnt, tname_r)
+    let tid_r = spectrum_texture(sc, pl, mem.literal("reflectance"), named_tid_r)
     mem.store_i32(f1, tid_r)
     let f17: usize = mat + layout.PBRT_MATERIAL_BAKED_FLAGS
     let tname_d: usize = lexer.pl_get_tex_name(pl, mem.literal("displacement"))
@@ -2238,8 +2263,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                 ce = ce_ref
                 ck = ck_ref
             } else {
-                let curve_eta: i32 = conductor_curve(c_p_eta, mem.literal("metal-Cu-eta"))
-                let curve_k: i32 = conductor_curve(c_p_k, mem.literal("metal-Cu-k"))
+                let curve_eta: i32 = conductor_curve(c_p_eta, mem.literal("metal-Cu-eta"), mat, 0)
+                let curve_k: i32 = conductor_curve(c_p_k, mem.literal("metal-Cu-k"), mat, 1)
                 mem.store_i32(f2, curve_eta)
                 mem.store_i32(f3, curve_k)
                 mem.store_i32(f1, -1)
@@ -2262,13 +2287,14 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                 let eta_e: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.5)
                 parse_surface_roughness(pl, nt_arr, nt_cnt, mat)
                 mem.store_f64(f9, eta_e)
-                parser_pack_spectral_eta(pl, mem.literal("eta"), mat, 1)
+                parser_pack_spectral_eta(pl, mem.literal("eta"), mat)
             } else {
                 let is_dt: i32 = ffi.lml_str_eq(type_str, mem.literal("diffusetransmission"))
                 if is_dt != 0 {
                     mem.store_i32(f0, 3)
                     let tname_dt: usize = lexer.pl_get_tex_name(pl, mem.literal("transmittance"))
-                    let tid_dt: i32 = name_table_find(nt_arr, nt_cnt, tname_dt)
+                    let named_tid_dt = name_table_find(nt_arr, nt_cnt, tname_dt)
+                    let tid_dt = spectrum_texture(sc, pl, mem.literal("transmittance"), named_tid_dt)
                     mem.store_i32(f2, tid_dt)
                     let qgrey: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.25, 0.25)
                     let dt_r: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("reflectance"), qgrey)
@@ -2320,8 +2346,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                         mem.store_f64(f8, rcdv)
                         mem.store_f64(f9, ecd1)
                         mem.store_f64(f10, th_cd)
-                        parser_pack_spectral_eta(pl, mem.literal("eta"), mat, 0)
-                        parser_pack_spectral_eta(pl, mem.literal("interface.eta"), mat, 0)
+                        parser_pack_spectral_eta(pl, mem.literal("eta"), mat)
+                        parser_pack_spectral_eta(pl, mem.literal("interface.eta"), mat)
                         layer_axes = 0
                         visit_coating = true
                     } else {
@@ -2356,8 +2382,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                             } else {
                                 let cc_pe: usize = if cc_ne1 { cc_pe0 } else { cc_pe1 }
                                 let cc_pk: usize = if cc_nk1 { cc_pk0 } else { cc_pk1 }
-                                let cc_curve_eta: i32 = conductor_curve(cc_pe, mem.literal("metal-Cu-eta"))
-                                let cc_curve_k: i32 = conductor_curve(cc_pk, mem.literal("metal-Cu-k"))
+                                let cc_curve_eta: i32 = conductor_curve(cc_pe, mem.literal("metal-Cu-eta"), mat, 0)
+                                let cc_curve_k: i32 = conductor_curve(cc_pk, mem.literal("metal-Cu-k"), mat, 1)
                                 mem.store_i32(f2, cc_curve_eta)
                                 mem.store_i32(f3, cc_curve_k)
                                 mem.store_i32(f1, -1)
@@ -2388,7 +2414,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                             let th_cc: f64 = lexer.pl_get_float(pl, mem.literal("thickness"), 0.01)
                             mem.store_f64(f9, ecc)
                             mem.store_f64(f10, th_cc)
-                            parser_pack_spectral_eta(pl, mem.literal("interface.eta"), mat, 0)
+                            parser_pack_spectral_eta(pl, mem.literal("interface.eta"), mat)
                             layer_axes = axes_flag
                             visit_coating = true
                         } else {
@@ -2455,7 +2481,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                 mem.store_i32(f0, 8)
                                                 let etd: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.5)
                                                 mem.store_f64(f9, etd)
-                                                parser_pack_spectral_eta(pl, mem.literal("eta"), mat, 1)
+                                                parser_pack_spectral_eta(pl, mem.literal("eta"), mat)
                                             } else {
                                                 let is_mx: i32 = ffi.lml_str_eq(type_str, mem.literal("mix"))
                                                 if is_mx != 0 {
@@ -2568,7 +2594,7 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                         mem.store_f64(f8, rsv)
                                                         mem.store_f64(f9, eta_s)
                                                         mem.store_f64(f11, g_s)
-                                                        parser_pack_spectral_eta(pl, mem.literal("eta"), mat, 0)
+                                                        parser_pack_spectral_eta(pl, mem.literal("eta"), mat)
                                                     } else {
                                                         let is_ms: i32 = ffi.lml_str_eq(type_str, mem.literal("measured"))
                                                         if is_ms != 0 {
@@ -2632,6 +2658,9 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
         codec.write_vec3f(f4, r_d)
     }
     let mid: i32 = scene.scene_add_material(sc, mat)
+    if mid < 0 {
+        scene.material_free_spectra(mat)
+    }
     return mid
 }
 
@@ -5597,7 +5626,8 @@ fn parse_tex_or_rgb(ctx: usize, pl: usize, name: usize, def: rec.Vec3f, out_tid:
     let ta: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES)
     let tc: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_TEXTURES)
     let tn: usize = lexer.pl_get_tex_name(pl, name)
-    let tid: i32 = name_table_find(ta, tc, tn)
+    let named_tid = name_table_find(ta, tc, tn)
+    let tid = spectrum_texture(mem.load_usize(ctx), pl, name, named_tid)
     let rgb: rec.Vec3f = lexer.pl_get_vec3(pl, name, def)
     mem.store_i32(out_tid, tid)
     codec.write_vec3f(out_rgb, rgb)
@@ -5956,13 +5986,18 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
         }
     }
     if visit_do_const {
-        mem.store_i32(f0, 0)
+        let v_curve = new_spectrum_curve(lexer.pl_find(pl, mem.literal("value")), 0, 0)
+        mem.store_i32(f0, if v_curve != 0 { 13 } else { 0 })
+        mem.store_usize(f8, v_curve)
         let v_cs: usize = literal_rgb_space(pl, mem.literal("value"), rgb_cs)
         mem.store_usize(input_space, v_cs)
         let v_c: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("value"), one_t)
         codec.write_vec3f(f2, v_c)
     }
     let tid: i32 = scene.scene_add_texture(sc, tex)
+    if tid < 0 && mem.load_i32(f0) == 13 {
+        ffi.lml_free(mem.load_usize(f8))
+    }
     name_table_put(ctx + layout.PBRT_PARSE_CTX_NAMED_TEXTURES, ctx + layout.PBRT_PARSE_CTX_N_TEXTURES, ctx + layout.PBRT_PARSE_CTX_CAP_TEXTURES, tname, tid)
 }
 
@@ -5977,6 +6012,42 @@ fn resolve_input(dir: usize, raw: usize) -> usize {
         }
     }
     return path
+}
+
+// Preserve built-in names and resolve all other spectral strings as
+// files, including names without a suffix. Prefer the root scene directory.
+fn parse_params(ctx: usize, lex: usize, pl: usize, arena: usize) {
+    let length = mem.stack(8, 8)
+    lexer.pl_parse_arena(lex, pl, arena)
+    let params = mem.load_usize(pl + layout.PBRT_PARAM_LIST_PARAMS)
+    let n = mem.load_i32(pl + layout.PBRT_PARAM_LIST_COUNT)
+    var i: i32 = 0
+    while i < n {
+        let p = params + i as usize * layout.PBRT_PARAM_SIZE
+        i = i + 1
+        if mem.load_i32(p + layout.PBRT_PARAM_TYPE_KIND) != 8 {
+            continue
+        }
+        let name = mem.load_usize(p + layout.PBRT_PARAM_SVAL)
+        if name == 0 || spectrum_data.find_named_spectrum_id(name) >= 0 {
+            continue
+        }
+        let root = mem.load_usize(mem.load_usize(ctx) + layout.PBRT_SCENE_BASE_DIR)
+        var path = resolve_input(root, name)
+        if path != 0 && ffi.lml_fs_exists(path) == 0 {
+            ffi.lml_free(path)
+            let local = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
+            path = scene.path_join_alloc(local, name)
+        }
+        if path != 0 {
+            let buf = image.read_entire_file(path, length)
+            ffi.lml_free(path)
+            if buf != 0 {
+                lexer.pl_read_spectrum(p, arena, buf, mem.load_i64(length))
+                ffi.lml_free(buf)
+            }
+        }
+    }
 }
 
 fn normalize_path(p: usize) -> usize {
@@ -6435,7 +6506,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             let e_sh: i32 = ffi.lml_str_eq(dir, mem.literal("Shape"))
                             if e_sh != 0 {
                                 let sh_s: usize = consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 if sh_s != 0 {
                                     handle_shape(ctx, sh_s, pl)
                                     visit_reset_arena = true
@@ -6457,7 +6528,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     continue
                                 }
                                 let st_s: usize = consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 let e1: i32 = ffi.lml_str_eq(st_s, mem.literal("independent"))
                                 let e1b: i32 = ffi.lml_str_eq(st_s, mem.literal("random"))
                                 let e2: i32 = ffi.lml_str_eq(st_s, mem.literal("halton"))
@@ -6538,7 +6609,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             let e_al: i32 = ffi.lml_str_eq(dir, mem.literal("AreaLightSource"))
                             if e_al != 0 {
                                 consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 let al_ok: bool = parse_area_light_source(ctx, pl)
                                 if !al_ok {
                                     exit_tok_loop = 1
@@ -6549,7 +6620,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let e_ac: i32 = ffi.lml_str_eq(dir, mem.literal("Accelerator"))
                                 if e_ac != 0 {
                                     let ac_s: usize = consume_string_arena(lex, arena)
-                                    lexer.pl_parse_arena(lex, pl, arena)
+                                    parse_params(ctx, lex, pl, arena)
                                     if !parse_accelerator(sc, ac_s, pl) {
                                         exit_tok_loop = 1
                                         break
@@ -6588,7 +6659,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     if sk_k == 2 {
                                         lexer.lex_consume(lex)
                                     }
-                                    lexer.pl_parse_arena(lex, pl, arena)
+                                    parse_params(ctx, lex, pl, arena)
                                     visit_reset_arena = true
                                 }
                             }
@@ -6671,7 +6742,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             let tname: usize = consume_string_arena(lex, arena)
                             let ttype: usize = consume_string_arena(lex, arena)
                             let tcls: usize = consume_string_arena(lex, arena)
-                            lexer.pl_parse_arena(lex, pl, arena)
+                            parse_params(ctx, lex, pl, arena)
                             let ok_tx: bool = tname != 0
                             if ok_tx && (tcls != 0) {
                                 handle_texture(ctx, tname, ttype, tcls, pl)
@@ -6684,7 +6755,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             let e_mt: i32 = ffi.lml_str_eq(dir, mem.literal("Material"))
                             if e_mt != 0 {
                                 let mt_s: usize = consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 if mt_s != 0 {
                                     let mid_m: i32 = build_material(ctx, mt_s, pl)
                                     let st_m: usize = cur_state(ctx)
@@ -6697,7 +6768,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let e_mnm: i32 = ffi.lml_str_eq(dir, mem.literal("MakeNamedMaterial"))
                                 if e_mnm != 0 {
                                     let mname: usize = consume_string_arena(lex, arena)
-                                    lexer.pl_parse_arena(lex, pl, arena)
+                                    parse_params(ctx, lex, pl, arena)
                                     let mtype: usize = lexer.pl_get_str(pl, mem.literal("type"), mem.literal("diffuse"))
                                     if mname != 0 {
                                         let mid_n: i32 = build_material(ctx, mtype, pl)
@@ -6725,7 +6796,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                             continue
                                         }
                                         let med_name: usize = consume_string_arena(lex, arena)
-                                        lexer.pl_parse_arena(lex, pl, arena)
+                                        parse_params(ctx, lex, pl, arena)
                                         if med_name != 0 {
                                             handle_make_medium(ctx, med_name, pl)
                                             visit_reset_arena = true
@@ -6757,7 +6828,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             let e_oi: i32 = ffi.lml_str_eq(dir, mem.literal("ObjectInstance"))
                             if e_oi != 0 {
                                 let iname: usize = consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 let cp_oi: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_PROTO)
                                 let not_in_p: bool = cp_oi == 0
                                 if not_in_p && (iname != 0) {
@@ -6775,7 +6846,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let e_ob: i32 = ffi.lml_str_eq(dir, mem.literal("ObjectBegin"))
                                 if e_ob != 0 {
                                     let oname: usize = consume_string_arena(lex, arena)
-                                    lexer.pl_parse_arena(lex, pl, arena)
+                                    parse_params(ctx, lex, pl, arena)
                                     let spp_ob: usize = ctx + layout.PBRT_PARSE_CTX_GRAPHICS_DEPTH
                                     let sp_ob: i32 = mem.load_i32(spp_ob)
                                     if !(sp_ob < 63) {
@@ -6935,7 +7006,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     break
                                 }
                                 let cam_t: usize = consume_string_arena(lex, arena)
-                                lexer.pl_parse_arena(lex, pl, arena)
+                                parse_params(ctx, lex, pl, arena)
                                 if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) != 0 || !snapshot_render_space(ctx, cur_state(ctx)) {
                                     exit_tok_loop = 1
                                     break
@@ -7020,7 +7091,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                         exit_tok_loop = 1
                                         break
                                     }
-                                    lexer.pl_parse_arena(lex, pl, arena)
+                                    parse_params(ctx, lex, pl, arena)
                                     let ik10: i32 = integrator_kind(it_s)
                                     if !keep_integrator(sc, ik10, it_s, pl) {
                                         exit_tok_loop = 1
@@ -7213,7 +7284,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 continue
                             }
                             let lt_s: usize = consume_string_arena(lex, arena)
-                            lexer.pl_parse_arena(lex, pl, arena)
+                            parse_params(ctx, lex, pl, arena)
                             let obj_ls: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_OBJECT_DEF)
                             let not_obj_ls: bool = obj_ls == 0
                             if (lt_s != 0) && not_obj_ls {
@@ -7276,7 +7347,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 continue
                             }
                             let ft_s: usize = consume_string_arena(lex, arena)
-                            lexer.pl_parse_arena(lex, pl, arena)
+                            parse_params(ctx, lex, pl, arena)
                             let is_gb: i32 = ffi.lml_str_eq(ft_s, mem.literal("gbuffer"))
                             let is_sp_f: i32 = ffi.lml_str_eq(ft_s, mem.literal("spectral"))
                             let bgb: bool = is_gb != 0
@@ -7367,7 +7438,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 continue
                             }
                             let pf_s: usize = consume_string_arena(lex, arena)
-                            lexer.pl_parse_arena(lex, pl, arena)
+                            parse_params(ctx, lex, pl, arena)
                             let flt: usize = ctx + layout.PBRT_PARSE_CTX_FILM_FILTER
                             let fb: i32 = ffi.lml_str_eq(pf_s, mem.literal("box"))
                             let ft: i32 = ffi.lml_str_eq(pf_s, mem.literal("triangle"))

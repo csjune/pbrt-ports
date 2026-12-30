@@ -2215,6 +2215,54 @@ pub fn pl_parse_arena(lex: usize, pl: usize, arena: usize) {
     pl_parse_impl(lex, pl, arena)
 }
 
+// Reuse the scene number parser and the parameter arena. Publish only
+// complete, strictly increasing wavelength/value pairs.
+pub fn pl_read_spectrum(param: usize, arena: usize, buf: usize, len: i64) {
+    let lex = mem.stack(layout.PBRT_LEX_SIZE, 8)
+    lex_init(lex, buf, len)
+    read_spectrum_pairs(param, arena, lex)
+    lex_free(lex)
+}
+
+fn read_spectrum_pairs(param: usize, arena: usize, lex: usize) {
+    let end = mem.stack(8, 8)
+    var n: i32 = 0
+    while lex_peek(lex) == 1 {
+        lex_consume(lex)
+        n = n + 1
+        if n == 2147483647 {
+            return
+        }
+    }
+    if lex_peek(lex) != 0 || n < 2 || (n & 1) != 0 {
+        return
+    }
+    let pairs = arena_alloc_once(arena, n as i64 * 8)
+    if pairs == 0 {
+        return
+    }
+    mem.store_i64(lex + layout.PBRT_LEX_POSITION, 0)
+    lex_consume(lex)
+    var i: i32 = 0
+    while i < n {
+        let dst = pairs + i as usize * 8
+        if lex_peek(lex) != 1 || parse_scene_number(lex_str(lex), end, dst) == 0 {
+            return
+        }
+        if mem.load_u8(mem.load_usize(end)) != 0 {
+            return
+        }
+        if i != 0 && (i & 1) == 0 && !(mem.load_f64(dst) > mem.load_f64(dst - 16)) {
+            return
+        }
+        lex_consume(lex)
+        i = i + 1
+    }
+    mem.store_i32(param + layout.PBRT_PARAM_COUNT, n)
+    mem.store_usize(param + layout.PBRT_PARAM_FVALS, pairs)
+    mem.store_usize(param + layout.PBRT_PARAM_SVAL, 0)
+}
+
 pub fn pl_free(pl: usize) {
     let pl0: usize = pl + layout.PBRT_PARAM_LIST_PARAMS
     let pl1: usize = pl + layout.PBRT_PARAM_LIST_COUNT

@@ -1910,6 +1910,24 @@ done:
 
 declare void @pbrt_realistic_lens_release(i32)
 
+define dso_local void @pbrt_material_free_spectra(ptr captures(none) %mp) nounwind {
+entry:
+  %head = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 26
+  %first = load ptr, ptr %head, align 8
+  store ptr null, ptr %head, align 8
+  br label %loop
+loop:
+  %cur = phi ptr [ %first, %entry ], [ %next, %free ]
+  %empty = icmp eq ptr %cur, null
+  br i1 %empty, label %done, label %free
+free:
+  %next = load ptr, ptr %cur, align 8
+  call void @lml_free(ptr %cur)
+  br label %loop
+done:
+  ret void
+}
+
 define dso_local void @pbrt_scene_free(ptr %sc) nounwind {
 entry:
   %motion_p = getelementptr %struct.PbrtCamera, ptr %sc, i64 0, i32 0, i32 2
@@ -2220,6 +2238,21 @@ free_misc:
   %outs = load ptr, ptr %out_p, align 8
   %dirs = load ptr, ptr %dir_p, align 8
   %infs = load ptr, ptr %inf_p, align 8
+  %nm_ptr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nmaterial = load i32, ptr %nm_ptr, align 4
+  %have_materials = icmp ne ptr %mats, null
+  br i1 %have_materials, label %curve_loop, label %free_arrays
+curve_loop:
+  %mi_free = phi i32 [ 0, %free_misc ], [ %mi_next, %curve_free ]
+  %all_free = icmp sge i32 %mi_free, %nmaterial
+  br i1 %all_free, label %free_arrays, label %curve_free
+curve_free:
+  %midx = zext i32 %mi_free to i64
+  %mp_free = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %midx
+  call void @pbrt_material_free_spectra(ptr %mp_free)
+  %mi_next = add i32 %mi_free, 1
+  br label %curve_loop
+free_arrays:
   call void @lml_free(ptr %mats)
   call void @lml_free(ptr %outs)
   call void @lml_free(ptr %dirs)

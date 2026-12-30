@@ -290,7 +290,15 @@ Only explicit RGB parameters inherit the active space. Built-in copper, spectra
 already converted to sRGB, and decoded linear sRGB image data do not. A named
 texture overrides the material literal's space when evaluating that input.
 
-Material field 26 is a nullable pointer to scene-owned spectral curves.
+Material field 26 points to a nullable list of scene-owned spectral curves.
+Each node stores a next pointer, an i32 channel (0 for conductor eta, 1 for k,
+2 for interface eta), an i32 float count and the interleaved wavelength/value
+pairs at byte 16. A negative count encodes a built-in ID as -1-id and needs
+no trailing pairs. For dielectric eta, bits 8..15 of field 12 are 0 for a
+constant, 1..88 for a built-in ID + 1, or 89 for an unpadded user table.
+User tables return zero immediately outside their original endpoints.
+Zero eta falls back to one.
+
 The material occupies 224 bytes in FP32 and 368 bytes in FP64. Medium
 fields 26 and 27 borrow the optional absorption and scattering tables.
 The medium stride is 352 bytes in FP32 and 608 bytes in FP64, including
@@ -322,8 +330,8 @@ roughness texture is present. Fields 7/8 hold their U/V literals and fields
 
 - **Material** (`PbrtMaterial.kind`): `0..8` (Phases 4–5), `9=Mix` (`f1=mat_a, f2=mat_b, f3=amt_tex_id, f7=amount, f13=two consecutive i64 name hashes, f14 starts with i32 1 for named pairs`), `10=Subsurface` (`f4=sigma_a, f5=sigma_s, f7=ru, f8=rv, f9=eta, f11=g`), `11=Measured` (`f1=measured_bsdf_id`).
   For baked hair, field 16 lane 3 stores the `SigmaAFromReflectance` denominator (not its reciprocal). Re-bake materials when changing renderer versions.
-  - Conductors (1) and coated conductors (5) use `f2`/`f3` for named eta/k curves: `-2-id` identifies an entry in the named spectrum table, and `-1` leaves that channel on the RGB path. A missing channel defaults independently to copper unless reflectance was supplied. Named curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.
-- **Texture** (`PbrtTexture.kind`): `0=Constant`, `1=ImageMap`, `2=Bilerp`, `3=Checkerboard`, `4=Scale`, `5=Mix`, `6=Fbm`, `7=Wrinkled`, `8=Windy`, `9=Marble`, `10=Dots`, `11=DirectionMix` (`extra_ptr -> %struct.PbrtProcTexData`, 144B including the 64B texture-from-render matrix for 3D mappings), `12=Ptex` (`extra_ptr -> %struct.PbrtPtex`, 112B).
+  - Conductors (1) and coated conductors (5) use `f2`/`f3` for named eta/k curves: `-2-id` identifies an entry in the named spectrum table, `-90` selects a user curve from field 26, and `-1` leaves that channel on the RGB path. A missing channel defaults independently to copper unless reflectance was supplied. Named and user curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.
+- **Texture** (`PbrtTexture.kind`): `0=Constant`, `1=ImageMap`, `2=Bilerp`, `3=Checkerboard`, `4=Scale`, `5=Mix`, `6=Fbm`, `7=Wrinkled`, `8=Windy`, `9=Marble`, `10=Dots`, `11=DirectionMix` (`extra_ptr -> %struct.PbrtProcTexData`, 144B including the 64B texture-from-render matrix for 3D mappings), `12=Ptex` (`extra_ptr -> %struct.PbrtPtex`, 112B), `13=ConstantSpectrum` (`extra_ptr` owns one `PbrtSpectrumCurve` node).
 - **Medium** (`PbrtMedium.kind`): `0=Homogeneous`, `1=UniformGrid`, `2=RGBGrid`, `3=Cloud`, `4=NanoVDB` (`f14=density_grid_ptr, f15=temp_grid_ptr, f20=64x64x64 majorant`).
   Uniform grids own field 16 when it holds per-voxel normalized emission scales.
   Field 19 holds owned RGB emission voxels for RGBGrid and can point to

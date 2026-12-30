@@ -1091,6 +1091,10 @@ pub const PBRT_MATERIAL_TEXTURE3: usize = 180
 pub const PBRT_MATERIAL_TEXTURE4: usize = 184
 pub const PBRT_MATERIAL_LAYER_PARAMS: usize = 188
 pub const PBRT_MATERIAL_LAYER_FLAGS: usize = 212
+// PbrtSpectrumCurve starts with a next pointer and stores interleaved pairs inline.
+pub const PBRT_CURVE_CHANNEL: usize = 8
+pub const PBRT_CURVE_COUNT: usize = 12
+pub const PBRT_CURVE_PAIRS: usize = 16
 pub const PBRT_MATERIAL_SPECTRA: usize = 216
 pub const PBRT_MATERIAL_SIZE: usize = 224
 

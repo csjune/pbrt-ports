@@ -1627,10 +1627,24 @@ pub fn mat_eval_albedo_r2(mp: usize, bflags: i32, lams: rec.F64x4) -> rec.F64x4 
 
 // Evaluate each channel independently at the original, fractional wavelengths.
 // This also handles mixed inputs (one named curve and one RGB spectrum).
+pub fn material_curve(mp: usize, channel: i32) -> usize {
+    var cur = mem.load_usize(mp + layout.PBRT_MATERIAL_SPECTRA)
+    while cur != 0 {
+        if mem.load_i32(cur + layout.PBRT_CURVE_CHANNEL) == channel {
+            return cur
+        }
+        cur = mem.load_usize(cur)
+    }
+    return 0
+}
+
 pub fn conductor_optical_constant(mp: usize, channel: i32, lams: rec.F64x4) -> rec.F64x4 {
     let is_eta: bool = channel == 0
     let tagp: usize = if is_eta { mp + layout.PBRT_MATERIAL_TEXTURE1 } else { mp + layout.PBRT_MATERIAL_TEXTURE2 }
     let tag: i32 = mem.load_i32(tagp)
+    if tag == -90 {
+        return spectrum.curve_sample(material_curve(mp, channel), lams)
+    }
     if !(tag < -1) {
         let rp: usize = if is_eta { mp + layout.PBRT_MATERIAL_RGB0 } else { mp + layout.PBRT_MATERIAL_RGB1 }
         let value: rec.Vec3f = codec.read_vec3f(rp)

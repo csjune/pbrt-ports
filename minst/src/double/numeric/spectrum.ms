@@ -173,6 +173,26 @@ pub fn densely_sampled_eval4(vals471: usize, lams: rec.F64x4) -> rec.F64x4 {
 }
 
 // Evaluate interleaved (lambda, value) pairs with linear interpolation matching pbrt-v4
+pub fn curve_eval(curve: usize, lambda: f64) -> f64 {
+    if curve == 0 {
+        return 0.0
+    }
+    let n = mem.load_i32(curve + layout.PBRT_CURVE_COUNT)
+    if n < 0 {
+        return named_spectrum_eval(-1 - n, lambda)
+    }
+    return piecewise_linear_eval(curve + layout.PBRT_CURVE_PAIRS, n, lambda)
+}
+
+pub fn curve_sample(curve: usize, lams: rec.F64x4) -> rec.F64x4 {
+    return rec.F64x4 {
+        x: curve_eval(curve, lams.x),
+        y: curve_eval(curve, lams.y),
+        z: curve_eval(curve, lams.z),
+        w: curve_eval(curve, lams.w),
+    }
+}
+
 pub fn piecewise_linear_eval(pairs: usize, nfloats: i32, lambda: f64) -> f64 {
     return scaled_piecewise_eval(pairs, nfloats, lambda, 1.0)
 }

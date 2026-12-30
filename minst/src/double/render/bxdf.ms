@@ -13,7 +13,6 @@ use render.materials
 use render.ray_interaction
 use render.texture_albedo
 use std.native as mem
-use tables.spectrum_data
 
 fn safe_eta_b(eta: f64) -> f64 {
     let gt0: bool = eta > 0.0
@@ -1359,15 +1358,14 @@ fn mat_load_eta(mp: usize) -> f64 {
     return eta
 }
 
-fn mat_eval_spectral_eta(mp: usize, sp_id: i32, f12: i32, lam0: f64) -> f64 {
+fn mat_eval_spectral_eta(mp: usize, sp_id: i32, lam0: f64) -> f64 {
     var v: f64 = 0.0
     if sp_id <= 88 {
         let v_nm: f64 = spectrum.named_spectrum_eval(sp_id - 1, lam0)
         v = v_nm
     } else {
         if sp_id == 89 {
-            let cnt: i32 = (f12 as u32 >> 16 as u32) as i32 & 255
-            let v_in: f64 = spectrum_data.eval_spectrum_pairs_clamped(mp + layout.PBRT_MATERIAL_BAKED0, cnt, lam0)
+            let v_in: f64 = spectrum.curve_eval(materials.material_curve(mp, 2), lam0)
             v = v_in
         } else {
             let v_fb: f64 = mem.load_f64(mp + layout.PBRT_MATERIAL_ETA)
@@ -1384,7 +1382,7 @@ fn mat_load_eta_lam(mp: usize, lam0: f64) -> f64 {
     let sp_id: i32 = (f12 as u32 >> 8 as u32) as i32 & 255
     let is_sp: bool = sp_id != 0
     if is_sp {
-        let es: f64 = mat_eval_spectral_eta(mp, sp_id, f12, lam0)
+        let es: f64 = mat_eval_spectral_eta(mp, sp_id, lam0)
         return es
     }
     let ec: f64 = mat_load_eta(mp)

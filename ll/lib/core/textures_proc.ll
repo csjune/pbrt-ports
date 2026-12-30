@@ -612,7 +612,9 @@ load_entry:
   %kp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 0
   %kind = load i32, ptr %kp, align 4
 
-  %is_c = icmp eq i32 %kind, 0
+  %is_rgb = icmp eq i32 %kind, 0
+  %is_curve = icmp eq i32 %kind, 13
+  %is_c = or i1 %is_rgb, %is_curve
   br i1 %is_c, label %ret_const, label %chk_im
 ret_const:
   %vp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 2
@@ -885,6 +887,7 @@ do_dirmix:
 }
 
 declare ptr @pbrt_rgb_source_space(ptr captures(none)) nounwind memory(argmem: read)
+declare <4 x float> @pbrt_curve_sample(ptr, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_albedo_in_space(ptr captures(none), %struct.Vec3f, <4 x float>) nounwind memory(read)
 
 ; RGB-to-spectrum reconstruction is nonlinear. Resolve a child's own source
@@ -922,6 +925,14 @@ entry:
 classify:
   %tp = getelementptr %struct.PbrtTexture, ptr %texs, i32 %tid
   %kind = load i32, ptr %tp, align 4
+  %is_curve = icmp eq i32 %kind, 13
+  br i1 %is_curve, label %sample_curve, label %classify_rgb
+sample_curve:
+  %curve_slot = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 8
+  %curve = load ptr, ptr %curve_slot, align 8
+  %spectrum = call <4 x float> @pbrt_curve_sample(ptr %curve, <4 x float> %lams)
+  ret <4 x float> %spectrum
+classify_rgb:
   %rel = sub i32 %kind, 2
   %lo = icmp ule i32 %rel, 3
   %other = sub i32 %kind, 10
@@ -1113,7 +1124,9 @@ load_entry:
   %exp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 8
 
   %kind = load i32, ptr %kp, align 4
-  %is_c = icmp eq i32 %kind, 0
+  %is_rgb = icmp eq i32 %kind, 0
+  %is_curve = icmp eq i32 %kind, 13
+  %is_c = or i1 %is_rgb, %is_curve
   br i1 %is_c, label %ret_const, label %chk_im
 ret_const:
   %cval = load %struct.Vec3f, ptr %vp, align 4

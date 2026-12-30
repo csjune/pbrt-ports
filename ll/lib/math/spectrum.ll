@@ -784,6 +784,47 @@ eval:
   ret <4 x float> %r3
 }
 
+%struct.PbrtSpectrumCurve = type { ptr, i32, i32, [0 x float] }
+declare float @pbrt_named_spectrum_eval(i32, float) nounwind memory(read)
+
+define dso_local float @pbrt_curve_eval(ptr captures(none) %curve, float %lambda) nounwind memory(read) {
+entry:
+  %missing = icmp eq ptr %curve, null
+  br i1 %missing, label %zero, label %check
+check:
+  %np = getelementptr %struct.PbrtSpectrumCurve, ptr %curve, i64 0, i32 2
+  %n = load i32, ptr %np, align 4
+  %named = icmp slt i32 %n, 0
+  br i1 %named, label %builtin, label %user
+builtin:
+  %id = sub i32 -1, %n
+  %v = call float @pbrt_named_spectrum_eval(i32 %id, float %lambda)
+  ret float %v
+user:
+  %pairs = getelementptr %struct.PbrtSpectrumCurve, ptr %curve, i64 0, i32 3
+  %u = call float @pbrt_piecewise_linear_eval(ptr %pairs, i32 %n, float %lambda)
+  ret float %u
+zero:
+  ret float 0.0
+}
+
+define dso_local <4 x float> @pbrt_curve_sample(ptr captures(none) %curve, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %l0 = extractelement <4 x float> %lams, i32 0
+  %l1 = extractelement <4 x float> %lams, i32 1
+  %l2 = extractelement <4 x float> %lams, i32 2
+  %l3 = extractelement <4 x float> %lams, i32 3
+  %v0 = call float @pbrt_curve_eval(ptr %curve, float %l0)
+  %v1 = call float @pbrt_curve_eval(ptr %curve, float %l1)
+  %v2 = call float @pbrt_curve_eval(ptr %curve, float %l2)
+  %v3 = call float @pbrt_curve_eval(ptr %curve, float %l3)
+  %a = insertelement <4 x float> poison, float %v0, i32 0
+  %b = insertelement <4 x float> %a, float %v1, i32 1
+  %c = insertelement <4 x float> %b, float %v2, i32 2
+  %r = insertelement <4 x float> %c, float %v3, i32 3
+  ret <4 x float> %r
+}
+
 ; Evaluate interleaved (lambda, value) pairs with linear interpolation matching pbrt-v4
 define dso_local float @pbrt_piecewise_linear_eval(ptr readonly captures(none) %pairs, i32 %nfloats, float %lambda) nounwind memory(read) {
 entry:

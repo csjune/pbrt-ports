@@ -2091,6 +2091,90 @@ entry:
   ret void
 }
 
+; Read a spectrum file into the same arena as an inline parameter. Count
+; numeric tokens first so comments and long lines consume no table slots.
+; Only publish a complete, strictly increasing wavelength/value sequence.
+define dso_local void @pbrt_pl_read_spectrum(ptr %param, ptr %arena, ptr %buf, i64 %len) nounwind {
+entry:
+  %lex = alloca %struct.PbrtLex, align 8
+  %end = alloca ptr, align 8
+  call void @pbrt_lex_init(ptr %lex, ptr %buf, i64 %len)
+  br label %count
+count:
+  %n = phi i32 [ 0, %entry ], [ %next, %take ]
+  %kind = call i32 @pbrt_lex_peek(ptr %lex)
+  switch i32 %kind, label %done [
+    i32 0, label %check_size
+    i32 1, label %take
+  ]
+take:
+  call void @pbrt_lex_consume(ptr %lex)
+  %next = add nuw nsw i32 %n, 1
+  %fits = icmp slt i32 %next, 2147483647
+  br i1 %fits, label %count, label %done
+check_size:
+  %at_least_one = icmp sge i32 %n, 2
+  %odd = trunc i32 %n to i1
+  %even = xor i1 %odd, true
+  %valid = and i1 %at_least_one, %even
+  br i1 %valid, label %allocate, label %done
+allocate:
+  %n64 = zext nneg i32 %n to i64
+  %sizep = getelementptr float, ptr null, i64 %n64
+  %size = ptrtoint ptr %sizep to i64
+  %pairs = call ptr @arena_alloc_once(ptr %arena, i64 %size)
+  %ok = icmp ne ptr %pairs, null
+  br i1 %ok, label %rewind, label %done
+rewind:
+  %pos = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  store i64 0, ptr %pos, align 8
+  call void @pbrt_lex_consume(ptr %lex)
+  br label %number
+number:
+  %i = phi i32 [ 0, %rewind ], [ %inc, %step ]
+  %token = call i32 @pbrt_lex_peek(ptr %lex)
+  %numeric = icmp eq i32 %token, 1
+  br i1 %numeric, label %parse, label %done
+parse:
+  %text = call ptr @pbrt_lex_str(ptr %lex)
+  %dst = getelementptr float, ptr %pairs, i32 %i
+  %parsed = call i32 @parse_scene_number(ptr %text, ptr %end, ptr %dst)
+  %success = icmp ne i32 %parsed, 0
+  br i1 %success, label %tail, label %done
+tail:
+  %last = load ptr, ptr %end, align 8
+  %ch = load i8, ptr %last, align 1
+  %complete = icmp eq i8 %ch, 0
+  br i1 %complete, label %pair, label %done
+pair:
+  %first = icmp eq i32 %i, 0
+  %value = trunc i32 %i to i1
+  %skip = or i1 %first, %value
+  br i1 %skip, label %step, label %check_wavelength
+check_wavelength:
+  %prevp = getelementptr float, ptr %dst, i64 -2
+  %prev = load float, ptr %prevp, align 4
+  %cur = load float, ptr %dst, align 4
+  %inc_wl = fcmp ogt float %cur, %prev
+  br i1 %inc_wl, label %step, label %done
+step:
+  call void @pbrt_lex_consume(ptr %lex)
+  %inc = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %inc, %n
+  br i1 %more, label %number, label %publish
+publish:
+  %np = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 2
+  %fp = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 3
+  %sp = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 5
+  store i32 %n, ptr %np, align 4
+  store ptr %pairs, ptr %fp, align 8
+  store ptr null, ptr %sp, align 8
+  br label %done
+done:
+  call void @pbrt_lex_free(ptr %lex)
+  ret void
+}
+
 define dso_local void @pbrt_pl_free(ptr %pl) nounwind {
 entry:
   %pl0 = getelementptr %struct.PbrtParamList, ptr %pl, i64 0, i32 0

@@ -1,0 +1,5 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+Include "nested/surfaces.pbrt"
+LightSource "point" "spectrum I" "samples.spd"

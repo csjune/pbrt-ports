@@ -1244,6 +1244,17 @@ pub fn clear_integrator_strings(sc: usize) {
     mem.store_usize(sc + layout.PBRT_SCENE_FUNCTION_IMAGE, 0)
 }
 
+pub fn material_free_spectra(mp: usize) {
+    let head = mp + layout.PBRT_MATERIAL_SPECTRA
+    var cur = mem.load_usize(head)
+    mem.store_usize(head, 0)
+    while cur != 0 {
+        let next = mem.load_usize(cur)
+        ffi.lml_free(cur)
+        cur = next
+    }
+}
+
 pub fn scene_free(sc: usize) {
     clear_integrator_strings(sc)
     let camera_kind = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_KIND
@@ -1406,6 +1417,14 @@ pub fn scene_free(sc: usize) {
     let outs: usize = mem.load_usize(sc + layout.PBRT_SCENE_OUTPUT_FILENAME)
     let dirs: usize = mem.load_usize(sc + layout.PBRT_SCENE_BASE_DIR)
     let infs: usize = mem.load_usize(sc + layout.PBRT_SCENE_INFINITE_LIGHT_IDS)
+    if mats != 0 {
+        let material_count = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+        var mi_free: i32 = 0
+        while mi_free < material_count {
+            material_free_spectra(mats + mi_free as usize * layout.PBRT_MATERIAL_SIZE)
+            mi_free = mi_free + 1
+        }
+    }
     ffi.lml_free(mats)
     ffi.lml_free(outs)
     ffi.lml_free(dirs)

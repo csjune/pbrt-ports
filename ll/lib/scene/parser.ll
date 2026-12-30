@@ -340,7 +340,7 @@ declare i32 @pbrt_nanovdb_read_file(ptr, ptr, ptr)
 declare %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr)
 declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr)
 declare i32 @pbrt_find_named_spectrum_id(ptr)
-declare float @pbrt_eval_spectrum_pairs_clamped(ptr, i32, float)
+declare void @pbrt_material_free_spectra(ptr)
 declare %struct.Vec3f @pbrt_spectrum_pairs_to_rgb(ptr, i32, i32)
 
 @k_cu_eta = private unnamed_addr constant [13 x i8] c"metal-Cu-eta\00", align 1
@@ -383,11 +383,84 @@ ret_fb:
   ret %struct.Vec3f %fb
 }
 
-; Pack non-constant spectral "eta" (named spectrum or inline piecewise-linear pairs) into mat->f12 (and f13..f15 for inline).
-; For conductors only, f2/f3 carry the named eta/k table as -2-id.
+; Parser arena memory expires after the directive. Own an exact copy of
+; the unpadded pairs (or an immutable named spectrum ID) for the whole scene.
+; Nodes store next, channel, signed count and the trailing interleaved pairs.
+%struct.PbrtSpectrumCurve = type { ptr, i32, i32, [0 x float] }
+define internal ptr @new_spectrum_curve(ptr captures(none) %param, i32 %channel, ptr %next) nounwind {
+entry:
+  %missing = icmp eq ptr %param, null
+  br i1 %missing, label %none, label %check
+check:
+  %kind = load i32, ptr %param, align 4
+  %spectral = icmp eq i32 %kind, 8
+  br i1 %spectral, label %spectrum, label %none
+spectrum:
+  %sp = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 5
+  %name = load ptr, ptr %sp, align 8
+  %named = icmp ne ptr %name, null
+  br i1 %named, label %lookup, label %inline
+lookup:
+  %id = call i32 @pbrt_find_named_spectrum_id(ptr %name)
+  %tag = sub i32 -1, %id
+  %known = icmp sge i32 %id, 0
+  br i1 %known, label %alloc, label %none
+inline:
+  %cp = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 2
+  %fp = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 3
+  %count = load i32, ptr %cp, align 4
+  %pairs = load ptr, ptr %fp, align 8
+  %nonempty = icmp sge i32 %count, 2
+  %odd = and i32 %count, 1
+  %even = icmp eq i32 %odd, 0
+  %data = icmp ne ptr %pairs, null
+  %sized = and i1 %nonempty, %even
+  %ok = and i1 %sized, %data
+  br i1 %ok, label %alloc, label %none
+alloc:
+  %n = phi i32 [ %tag, %lookup ], [ %count, %inline ]
+  %nf = phi i32 [ 0, %lookup ], [ %count, %inline ]
+  %src = phi ptr [ null, %lookup ], [ %pairs, %inline ]
+  %nf64 = zext i32 %nf to i64
+  %end = getelementptr %struct.PbrtSpectrumCurve, ptr null, i64 0, i32 3, i64 %nf64
+  %size = ptrtoint ptr %end to i64
+  %node = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
+  %oom = icmp eq ptr %node, null
+  br i1 %oom, label %none, label %init
+init:
+  %slotp = getelementptr %struct.PbrtSpectrumCurve, ptr %node, i64 0, i32 1
+  %np = getelementptr %struct.PbrtSpectrumCurve, ptr %node, i64 0, i32 2
+  store ptr %next, ptr %node, align 8
+  store i32 %channel, ptr %slotp, align 4
+  store i32 %n, ptr %np, align 4
+  br i1 %named, label %done, label %copy
+copy:
+  %dst = getelementptr %struct.PbrtSpectrumCurve, ptr %node, i64 0, i32 3
+  %data_end = getelementptr float, ptr null, i64 %nf64
+  %bytes = ptrtoint ptr %data_end to i64
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %bytes, i1 false)
+  br label %done
+done:
+  ret ptr %node
+none:
+  ret ptr null
+}
+
+define internal i1 @attach_material_curve(ptr %mat, ptr captures(none) %param, i32 %channel) nounwind {
+entry:
+  %head = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 26
+  %next = load ptr, ptr %head, align 8
+  %node = call ptr @new_spectrum_curve(ptr %param, i32 %channel, ptr %next)
+  %ok = icmp ne ptr %node, null
+  %selected = select i1 %ok, ptr %node, ptr %next
+  store ptr %selected, ptr %head, align 8
+  ret i1 %ok
+}
+
+; For conductors only, f2/f3 carry a named eta/k table as -2-id or a user curve as -90.
 ; Negative tags cannot be mistaken for texture indices. Missing parameters
 ; use the corresponding copper curve independently; explicit RGB stays RGB.
-define internal i32 @conductor_curve(ptr captures(none) %param, ptr %fallback) nounwind {
+define internal i32 @conductor_curve(ptr captures(none) %param, ptr %fallback, ptr %mat, i32 %channel) nounwind {
 entry:
   %missing = icmp eq ptr %param, null
   br i1 %missing, label %lookup, label %check
@@ -399,7 +472,11 @@ spectrum:
   %p = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 5
   %name = load ptr, ptr %p, align 8
   %named = icmp ne ptr %name, null
-  br i1 %named, label %lookup, label %other
+  br i1 %named, label %lookup, label %user
+user:
+  %added = call i1 @attach_material_curve(ptr %mat, ptr %param, i32 %channel)
+  %user_tag = select i1 %added, i32 -90, i32 -1
+  ret i32 %user_tag
 lookup:
   %key = phi ptr [ %fallback, %entry ], [ %name, %spectrum ]
   %id = call i32 @pbrt_find_named_spectrum_id(ptr %key)
@@ -409,8 +486,9 @@ other:
   ret i32 -1
 }
 
-; f12 bits: 0 = remaproughness, 8..15 = spec_id (0=const, 1..88=named id+1, 89=inline), 16..23 = inline float count (even, <=12)
-define internal void @parser_pack_spectral_eta(ptr %pl, ptr %key, ptr %mat, i32 %allow_inline) nounwind {
+; f12 bit 0 is remaproughness. Bits 8..15 are 0 for a constant,
+; 1..88 for a built-in ID + 1, or 89 for a scene-owned user curve.
+define internal void @parser_pack_spectral_eta(ptr %pl, ptr %key, ptr %mat) nounwind {
 entry:
   %p = call ptr @pbrt_pl_find(ptr %pl, ptr %key)
   %is_n = icmp eq ptr %p, null
@@ -439,52 +517,10 @@ st_named:
   store i32 %new12_n, ptr %f12p_n, align 4
   br label %done
 chk_inline:
-  %can_inl = icmp ne i32 %allow_inline, 0
-  br i1 %can_inl, label %do_inline, label %done
-do_inline:
-  %cp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 2
-  %fp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 3
-  %cnt = load i32, ptr %cp, align 4
-  %farr = load ptr, ptr %fp, align 8
-  %ok_fa = icmp ne ptr %farr, null
-  %ge4 = icmp sge i32 %cnt, 4
-  %ok_inl = and i1 %ok_fa, %ge4
-  br i1 %ok_inl, label %pack_inl, label %done
+  %added = call i1 @attach_material_curve(ptr %mat, ptr %p, i32 2)
+  br i1 %added, label %pack_inl, label %done
 pack_inl:
-  %cnt_even = and i32 %cnt, -2
-  %b0p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 13
-  %fits = icmp sle i32 %cnt_even, 12
-  br i1 %fits, label %copy_loop, label %resamp_loop
-copy_loop:
-  %ci = phi i32 [ 0, %pack_inl ], [ %ci1, %copy_loop ]
-  %ci64 = zext nneg i32 %ci to i64
-  %srcp = getelementptr float, ptr %farr, i64 %ci64
-  %dstp = getelementptr float, ptr %b0p, i64 %ci64
-  %fv = load float, ptr %srcp, align 4
-  store float %fv, ptr %dstp, align 4
-  %ci1 = add nuw nsw i32 %ci, 1
-  %cmore = icmp slt i32 %ci1, %cnt_even
-  br i1 %cmore, label %copy_loop, label %st_inl
-resamp_loop:
-  ; Resample 6 evenly spaced points across [360..830] nm (step 94 nm)
-  %ri = phi i32 [ 0, %pack_inl ], [ %ri1, %resamp_loop ]
-  %rif = sitofp i32 %ri to float
-  %step = fmul float %rif, 94.0
-  %rlam = fadd float 360.0, %step
-  %rval = call float @pbrt_eval_spectrum_pairs_clamped(ptr %farr, i32 %cnt_even, float %rlam)
-  %ri2 = shl i32 %ri, 1
-  %ri2_64 = zext nneg i32 %ri2 to i64
-  %dl = getelementptr float, ptr %b0p, i64 %ri2_64
-  %dv = getelementptr float, ptr %dl, i64 1
-  store float %rlam, ptr %dl, align 4
-  store float %rval, ptr %dv, align 4
-  %ri1 = add nuw nsw i32 %ri, 1
-  %rmore = icmp slt i32 %ri1, 6
-  br i1 %rmore, label %resamp_loop, label %st_inl
-st_inl:
-  %stored_n = phi i32 [ %cnt_even, %copy_loop ], [ 12, %resamp_loop ]
-  %cnt_sh = shl i32 %stored_n, 16
-  %id89_sh = or i32 22784, %cnt_sh ; (89 << 8) | (stored_n << 16)
+  %id89_sh = shl i32 89, 8
   %f12p_i = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
   %old12_i = load i32, ptr %f12p_i, align 4
   %rm_only_i = and i32 %old12_i, 1
@@ -3751,6 +3787,35 @@ entry:
   ret void
 }
 
+; Direct spectra and named constant textures use one evaluation path.
+; A synthetic texture also lets composite texture children retain their curves.
+define internal i32 @spectrum_texture(ptr %sc, ptr %pl, ptr %name, i32 %fallback) nounwind {
+entry:
+  %tex = alloca %struct.PbrtTexture, align 8
+  %param = call ptr @pbrt_pl_find(ptr %pl, ptr %name)
+  %curve = call ptr @new_spectrum_curve(ptr %param, i32 0, ptr null)
+  %missing = icmp eq ptr %curve, null
+  br i1 %missing, label %use_default, label %add
+add:
+  store %struct.PbrtTexture zeroinitializer, ptr %tex, align 8
+  %vp = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 2
+  %extra = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 8
+  %rgb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr %name, %struct.Vec3f zeroinitializer)
+  store i32 13, ptr %tex, align 4
+  store %struct.Vec3f %rgb, ptr %vp, align 4
+  store ptr %curve, ptr %extra, align 8
+  %id = call i32 @pbrt_scene_add_texture(ptr %sc, ptr %tex)
+  %ok = icmp sge i32 %id, 0
+  br i1 %ok, label %done, label %release
+release:
+  call void @lml_free(ptr %curve)
+  br label %use_default
+use_default:
+  ret i32 %fallback
+done:
+  ret i32 %id
+}
+
 define internal i32 @build_material(ptr %ctx, ptr %type_str, ptr %pl) nounwind {
 entry:
   %mat = alloca %struct.PbrtMaterial, align 8
@@ -3800,7 +3865,8 @@ entry:
   %nt_arr = load ptr, ptr %nt_arr_p, align 8
   %nt_cnt = load i32, ptr %nt_cnt_p, align 4
   %tname_r = call ptr @pbrt_pl_get_tex_name(ptr %pl, ptr @k_reflectance)
-  %tid_r = call i32 @name_table_find(ptr %nt_arr, i32 %nt_cnt, ptr %tname_r)
+  %named_tid_r = call i32 @name_table_find(ptr %nt_arr, i32 %nt_cnt, ptr %tname_r)
+  %tid_r = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_reflectance, i32 %named_tid_r)
   store i32 %tid_r, ptr %f1, align 4
 
   ; Lookup optional texture displacement (bump map) -> pack ((disp_tid + 1) & 16383) << 4 in mat.f17
@@ -3922,8 +3988,8 @@ m_cond_ref:
   %ck_ref = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %c_ref_v)
   br label %m_cond_st
 m_cond_ek:
-  %curve_eta = call i32 @conductor_curve(ptr %c_p_eta, ptr @k_cu_eta)
-  %curve_k = call i32 @conductor_curve(ptr %c_p_k, ptr @k_cu_k)
+  %curve_eta = call i32 @conductor_curve(ptr %c_p_eta, ptr @k_cu_eta, ptr %mat, i32 0)
+  %curve_k = call i32 @conductor_curve(ptr %c_p_k, ptr @k_cu_k, ptr %mat, i32 1)
   store i32 %curve_eta, ptr %f2, align 4
   store i32 %curve_k, ptr %f3, align 4
   store i32 -1, ptr %f1, align 4
@@ -3952,7 +4018,7 @@ m_diel:
   %eta_e = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 1.5)
   call void @parse_surface_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr %mat)
   store float %eta_e, ptr %f9, align 4
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat, i32 1)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat)
   br label %finish
 
 chk_dt:
@@ -3963,7 +4029,8 @@ chk_dt:
 m_dt:
   store i32 3, ptr %f0, align 4
   %tname_dt = call ptr @pbrt_pl_get_tex_name(ptr %pl, ptr @k_transmittance)
-  %tid_dt = call i32 @name_table_find(ptr %nt_arr, i32 %nt_cnt, ptr %tname_dt)
+  %named_tid_dt = call i32 @name_table_find(ptr %nt_arr, i32 %nt_cnt, ptr %tname_dt)
+  %tid_dt = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr @k_transmittance, i32 %named_tid_dt)
   store i32 %tid_dt, ptr %f2, align 4
   %qgrey = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.25, float 0.25)
   %dt_r = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_reflectance, %struct.Vec3f %qgrey)
@@ -4021,8 +4088,8 @@ m_cd:
   store float %rcdv, ptr %f8, align 4
   store float %ecd1, ptr %f9, align 4
   store float %th_cd, ptr %f10, align 4
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat, i32 0)
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_if_eta, ptr %mat, i32 0)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_if_eta, ptr %mat)
   br label %coating
 
 chk_cc:
@@ -4061,8 +4128,8 @@ m_cc_ref:
 m_cc_ek:
   %cc_pe = select i1 %cc_ne1, ptr %cc_pe0, ptr %cc_pe1
   %cc_pk = select i1 %cc_nk1, ptr %cc_pk0, ptr %cc_pk1
-  %cc_curve_eta = call i32 @conductor_curve(ptr %cc_pe, ptr @k_cu_eta)
-  %cc_curve_k = call i32 @conductor_curve(ptr %cc_pk, ptr @k_cu_k)
+  %cc_curve_eta = call i32 @conductor_curve(ptr %cc_pe, ptr @k_cu_eta, ptr %mat, i32 0)
+  %cc_curve_k = call i32 @conductor_curve(ptr %cc_pk, ptr @k_cu_k, ptr %mat, i32 1)
   store i32 %cc_curve_eta, ptr %f2, align 4
   store i32 %cc_curve_k, ptr %f3, align 4
   store i32 -1, ptr %f1, align 4
@@ -4097,7 +4164,7 @@ m_cc_st:
   %th_cc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float f0x3C23D70A)
   store float %ecc, ptr %f9, align 4
   store float %th_cc, ptr %f10, align 4
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_if_eta, ptr %mat, i32 0)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_if_eta, ptr %mat)
   br label %coating
 
 coating:
@@ -4223,7 +4290,7 @@ m_td:
   store i32 8, ptr %f0, align 4
   %etd = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 1.5)
   store float %etd, ptr %f9, align 4
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat, i32 1)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat)
   br label %finish
 
 chk_mix:
@@ -4357,7 +4424,7 @@ sss_apply:
   store float %rsv, ptr %f8, align 4
   store float %eta_s, ptr %f9, align 4
   store float %g_s, ptr %f11, align 4
-  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat, i32 0)
+  call void @parser_pack_spectral_eta(ptr %pl, ptr @k_eta, ptr %mat)
   br label %finish
 
 chk_meas:
@@ -4387,6 +4454,12 @@ ms_store:
 
 finish:
   %mid = call i32 @pbrt_scene_add_material(ptr %sc, ptr %mat)
+  %failed = icmp slt i32 %mid, 0
+  br i1 %failed, label %release_curves, label %finish_add
+release_curves:
+  call void @pbrt_material_free_spectra(ptr %mat)
+  br label %finish_add
+finish_add:
   ret i32 %mid
 }
 
@@ -8300,7 +8373,9 @@ entry:
   %ta = load ptr, ptr %ta_p, align 8
   %tc = load i32, ptr %tc_p, align 4
   %tn = call ptr @pbrt_pl_get_tex_name(ptr %pl, ptr %name)
-  %tid = call i32 @name_table_find(ptr %ta, i32 %tc, ptr %tn)
+  %named_tid = call i32 @name_table_find(ptr %ta, i32 %tc, ptr %tn)
+  %sc = load ptr, ptr %ctx, align 8
+  %tid = call i32 @spectrum_texture(ptr %sc, ptr %pl, ptr %name, i32 %named_tid)
   %rgb = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr %name, %struct.Vec3f %def)
   store i32 %tid, ptr %out_tid, align 4
   store %struct.Vec3f %rgb, ptr %out_rgb, align 4
@@ -8606,7 +8681,12 @@ pt_dirmix:
   br label %reg_tex
 
 do_const:
-  store i32 0, ptr %f0, align 4
+  %v_param = call ptr @pbrt_pl_find(ptr %pl, ptr @k_value)
+  %v_curve = call ptr @new_spectrum_curve(ptr %v_param, i32 0, ptr null)
+  %v_spectral = icmp ne ptr %v_curve, null
+  %v_kind = select i1 %v_spectral, i32 13, i32 0
+  store i32 %v_kind, ptr %f0, align 4
+  store ptr %v_curve, ptr %f8, align 8
   %v_cs = call ptr @literal_rgb_space(ptr %pl, ptr @k_value, ptr %rgb_cs)
   store ptr %v_cs, ptr %input_space, align 8
   %v_c = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_value, %struct.Vec3f %one_t)
@@ -8769,6 +8849,16 @@ im_fill_scale:
 
 reg_tex:
   %tid = call i32 @pbrt_scene_add_texture(ptr %sc, ptr %tex)
+  %tx_failed = icmp slt i32 %tid, 0
+  %tx_kind = load i32, ptr %f0, align 4
+  %tx_spectral = icmp eq i32 %tx_kind, 13
+  %tx_release = and i1 %tx_failed, %tx_spectral
+  br i1 %tx_release, label %free_curve, label %register_name
+free_curve:
+  %orphan = load ptr, ptr %f8, align 8
+  call void @lml_free(ptr %orphan)
+  br label %register_name
+register_name:
   %ta_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 6
   %tc_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 7
   %tk_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 8
@@ -8803,6 +8893,72 @@ use_raw:
   ret ptr %dup
 done:
   ret ptr %path
+}
+
+declare void @pbrt_pl_read_spectrum(ptr, ptr, ptr, i64) nounwind
+
+; Preserve built-in names. All other spectral strings are file references,
+; including names without a suffix. Prefer the top-level scene directory.
+define internal void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena) nounwind {
+entry:
+  %length = alloca i64, align 8
+  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  %np = getelementptr %struct.PbrtParamList, ptr %pl, i64 0, i32 1
+  %n = load i32, ptr %np, align 4
+  %arr = load ptr, ptr %pl, align 8
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %step ]
+  %more = icmp slt i32 %i, %n
+  br i1 %more, label %check, label %done
+check:
+  %p = getelementptr %struct.PbrtParam, ptr %arr, i32 %i
+  %type = load i32, ptr %p, align 4
+  %spectrum = icmp eq i32 %type, 8
+  br i1 %spectrum, label %string, label %step
+string:
+  %sp = getelementptr %struct.PbrtParam, ptr %p, i64 0, i32 5
+  %name = load ptr, ptr %sp, align 8
+  %named = icmp ne ptr %name, null
+  br i1 %named, label %lookup, label %step
+lookup:
+  %id = call i32 @pbrt_find_named_spectrum_id(ptr %name)
+  %file = icmp slt i32 %id, 0
+  br i1 %file, label %resolve, label %step
+resolve:
+  %sc = load ptr, ptr %ctx, align 8
+  %rootp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 8
+  %root = load ptr, ptr %rootp, align 8
+  %primary = call ptr @resolve_input(ptr %root, ptr %name)
+  %have = icmp ne ptr %primary, null
+  br i1 %have, label %exists, label %step
+exists:
+  %found = call i32 @lml_fs_exists(ptr %primary)
+  %ok = icmp ne i32 %found, 0
+  br i1 %ok, label %read, label %included
+included:
+  call void @lml_free(ptr %primary)
+  %localp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
+  %local = load ptr, ptr %localp, align 8
+  %fallback = call ptr @pbrt_path_join_alloc(ptr %local, ptr %name)
+  %valid = icmp ne ptr %fallback, null
+  br i1 %valid, label %read, label %step
+read:
+  %path = phi ptr [ %primary, %exists ], [ %fallback, %included ]
+  %data = call ptr @pbrt_read_entire_file(ptr %path, ptr %length)
+  call void @lml_free(ptr %path)
+  %loaded = icmp ne ptr %data, null
+  br i1 %loaded, label %convert, label %step
+convert:
+  %len = load i64, ptr %length, align 8
+  call void @pbrt_pl_read_spectrum(ptr %p, ptr %arena, ptr %data, i64 %len)
+  call void @lml_free(ptr %data)
+  br label %step
+step:
+  %next = add nuw nsw i32 %i, 1
+  br label %loop
+done:
+  ret void
 }
 
 ; Normalize for recursive Include checks, preserving '..' after a symlink.
@@ -9901,7 +10057,7 @@ do_cam:
   br i1 %cam_saved, label %read_cam, label %cleanup_fail
 read_cam:
   %cam_t = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %st_cam = call ptr @cur_state(ptr %ctx)
   ; Camera captures the current outside medium. Later interfaces can
   ; change the world without changing the medium of the primary ray.
@@ -10000,7 +10156,7 @@ cam_done:
 ; --- Sampler ---
 do_samp:
   %st_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %e1 = call i32 @lml_str_eq(ptr %st_s, ptr @k_independent)
   %e1b = call i32 @lml_str_eq(ptr %st_s, ptr @k_random)
   %e2 = call i32 @lml_str_eq(ptr %st_s, ptr @k_halton)
@@ -10095,7 +10251,7 @@ do_int:
   br i1 %saved_loc, label %read_int, label %cleanup_fail
 read_int:
   %it_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %i_vp = call i32 @lml_str_eq(ptr %it_s, ptr @k_volpath)
   %i_sp = call i32 @lml_str_eq(ptr %it_s, ptr @k_simplepath)
   %i_sv = call i32 @lml_str_eq(ptr %it_s, ptr @k_simplevolpath)
@@ -10248,7 +10404,7 @@ int_done:
 ; --- Film ---
 do_film:
   %ft_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %is_gb = call i32 @lml_str_eq(ptr %ft_s, ptr @k_gbuffer)
   %is_sp_f = call i32 @lml_str_eq(ptr %ft_s, ptr @k_spectral)
   %bgb = icmp ne i32 %is_gb, 0
@@ -10385,7 +10541,7 @@ film_done:
 ; --- PixelFilter ---
 do_pf:
   %pf_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %flt = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 42
   %fl0 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 0
   %fl1 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 1
@@ -10430,7 +10586,7 @@ do_pf:
 ; --- Accelerator ---
 do_acc:
   %ac_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %method = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_splitmethod, ptr @k_sah)
   %ak_k = call i32 @lml_str_eq(ptr %ac_s, ptr @k_kdtree)
   %ak_h = call i32 @lml_str_eq(ptr %ac_s, ptr @k_hlbvh)
@@ -10558,7 +10714,7 @@ do_tex:
   %tname = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   %ttype = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   %tcls = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_tx = icmp ne ptr %tname, null
   %ok_tc = icmp ne ptr %tcls, null
   %do_tx = and i1 %ok_tx, %ok_tc
@@ -10570,7 +10726,7 @@ call_tx:
 ; --- Material ---
 do_mat:
   %mt_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_mt = icmp ne ptr %mt_s, null
   br i1 %ok_mt, label %call_mt, label %reset_arena
 call_mt:
@@ -10583,7 +10739,7 @@ call_mt:
 ; --- MakeNamedMaterial ---
 do_mnm:
   %mname = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %mtype = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_type, ptr @k_diffuse)
   %ok_mn = icmp ne ptr %mname, null
   br i1 %ok_mn, label %call_mnm, label %reset_arena
@@ -10614,14 +10770,14 @@ set_nm:
 ; --- AreaLightSource ---
 do_al:
   %al_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %al_ok = call i1 @parse_area_light_source(ptr %ctx, ptr %pl)
   br i1 %al_ok, label %reset_arena, label %cleanup_fail
 
 ; --- LightSource ---
 do_ls:
   %lt_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %obj_ls_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 46
   %obj_ls = load i32, ptr %obj_ls_p, align 4
   %not_obj_ls = icmp eq i32 %obj_ls, 0
@@ -10635,7 +10791,7 @@ call_ls:
 ; --- Shape ---
 do_sh:
   %sh_s = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_sh = icmp ne ptr %sh_s, null
   br i1 %ok_sh, label %call_sh, label %reset_arena
 call_sh:
@@ -10661,7 +10817,7 @@ do_mi:
 
 do_makemed:
   %med_name = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_med = icmp ne ptr %med_name, null
   br i1 %ok_med, label %call_med, label %reset_arena
 call_med:
@@ -10671,7 +10827,7 @@ call_med:
 ; --- ObjectBegin / ObjectEnd / ObjectInstance ---
 do_objbegin:
   %oname = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %spp_ob = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 3
   %sp_ob = load i32, ptr %spp_ob, align 4
   %can_push_ob = icmp slt i32 %sp_ob, 63
@@ -10726,7 +10882,7 @@ oe_pop_st:
 
 do_objinst:
   %iname = call ptr @consume_string_arena(ptr %lex, ptr %arena)
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %cp_oi_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 51
   %cp_oi = load ptr, ptr %cp_oi_p, align 8
   %not_in_p = icmp eq ptr %cp_oi, null
@@ -10749,7 +10905,7 @@ eat_s:
   call void @pbrt_lex_consume(ptr %lex)
   br label %eat_pl
 eat_pl:
-  call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
+  call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   br label %reset_arena
 
 reset_arena:

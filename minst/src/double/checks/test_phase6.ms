@@ -735,6 +735,54 @@ fn t_p6_named_padding() {
     p6_end()
 }
 
+// Check actual prepared samples on both sides of the interval and
+// beyond the original six-pair limit. Include and file storage are gone.
+fn t_p6_custom_spectra() {
+    p6_begin(mem.literal("phase6/custom_spectra"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/spectrum/scene.pbrt"), sc)
+    let nm = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let nl = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    let parsed = status != 0 && nm == 7 && nl == 1
+    p6_check(parsed)
+    if parsed {
+        let mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let nt = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+        let z = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+        let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+        let wl = rec.F64x4 { x: 449.5, y: 465.5, z: 635.0, w: 650.5 }
+        var i: i32 = 1
+        while i < nm {
+            let mat = mats + i as usize * layout.PBRT_MATERIAL_SIZE
+            bxdf.material_bake(mat, texs, nt)
+            if i <= 2 {
+                p6_check(bxdf.mat_eval_eta(mat, 449.5) == 1.0)
+                p6_check(bxdf.mat_eval_eta(mat, 465.5) == 1.375)
+                p6_check(bxdf.mat_eval_eta(mat, 635.0) == 1.625)
+                p6_check(bxdf.mat_eval_eta(mat, 650.5) == 1.0)
+            } else {
+                let ready = bxdf.bsdf_prepare(mats, i, texs, rec.zero_vec3f(), 0, z, x, rec.zero_vec2f(), rec.zero_texture_diffs(), z, wl, 0, prep)
+                p6_check(ready != 0)
+                if ready != 0 {
+                    let slot = if i == 4 { layout.PBRT_PREPARED_BSDF_SPEC1 } else { layout.PBRT_PREPARED_BSDF_SPEC0 }
+                    let v = codec.read_f64x4(prep + slot)
+                    p6_check(v.x == 0.0 && v.y == 0.375 && v.z == 0.625 && v.w == 0.0)
+                }
+            }
+            i = i + 1
+        }
+        let light = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let dense_wl = rec.F64x4 { x: 449.0, y: 482.0, z: 635.0, w: 651.0 }
+        let s = lights.light_eval_illum4(light, rec.zero_vec3f(), dense_wl)
+        p6_check(s.x == 0.0 && s.y == 0.5 && s.z == 0.625 && s.w == 0.0)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_rough_glass() {
     p6_begin(mem.literal("phase6/rough_glass"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -2117,6 +2165,7 @@ pub fn test_phase6_all() {
     t_p6_tex()
     t_p6_patterns()
     t_p6_named_padding()
+    t_p6_custom_spectra()
     t_p6_rough_glass()
     t_p6_transmission()
     t_p6_cam_lights()

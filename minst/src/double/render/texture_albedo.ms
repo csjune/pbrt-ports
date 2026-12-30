@@ -31,6 +31,9 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
     if have && (tid >= 0) {
         let tp: usize = texs + tid as usize * layout.PBRT_TEXTURE_SIZE
         let kind: i32 = mem.load_i32(tp)
+        if kind == 13 {
+            return spectrum.curve_sample(mem.load_usize(tp + layout.PBRT_TEXTURE_EXTRA), lams)
+        }
         if (kind - 2) as u32 <= 3 as u32 || kind == 10 || kind == 11 {
             let d: usize = mem.load_usize(tp + layout.PBRT_TEXTURE_EXTRA)
             if d != 0 {

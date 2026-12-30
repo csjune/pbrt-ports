@@ -4820,10 +4820,7 @@ fn inst_intersect(inst: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, out_si: 
     let n_w: rec.Vec3f = intersection.normalize_interaction_direction(nw0)
     let nsw0: rec.Vec3f = linalg_shims.xform_apply_normal(xf_p, ns_obj)
     let ns_w0: rec.Vec3f = intersection.normalize_interaction_direction(nsw0)
-    let ndot: f32 = linalg_shims.vec3_dot(ns_w0, n_w)
-    let ns_bad: bool = ndot < 0.0 as f32
-    let ns_w0_neg: rec.Vec3f = linalg_shims.vec3_neg(ns_w0)
-    let ns_w: rec.Vec3f = if ns_bad { ns_w0_neg } else { ns_w0 }
+    let ns_w: rec.Vec3f = linalg_shims.vec3_face_forward(ns_w0, n_w)
     let dpdu_w: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, dpdu_obj)
     let dpdv_w: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, dpdv_obj)
     codec.write_vec3f(out_si + layout.SURFACE_INTERACTION_P, bounds.a)

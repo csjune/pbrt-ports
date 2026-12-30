@@ -464,6 +464,78 @@ declare float @lml_next_float_up(float) nounwind memory(none)
 ], align 16
 @inst_idx = private constant [3 x i32] [ i32 0, i32 1, i32 2 ], align 4
 
+@n_inst_sign = private unnamed_addr constant [26 x i8] c"core/instance_normal_sign\00", align 1
+@inst_sign_p = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f zeroinitializer,
+  %struct.Vec3f { float 8.0, float -6.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float 0.0, float -1.0 }
+], align 16
+@inst_sign_n = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f { float 16.0, float -3.0, float 0.0 },
+  %struct.Vec3f { float 16.0, float -3.0, float 0.0 },
+  %struct.Vec3f { float 16.0, float -3.0, float 0.0 }
+], align 16
+
+; After scaling x by two, the rounded products of the normals cancel.
+; The compensated normal dot used by FaceForward is negative.
+define internal void @test_instance_normal_sign() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %blas = alloca %struct.PbrtBVH, align 16
+  %inst = alloca %struct.PbrtInstance, align 16
+  %tlas = alloca %struct.PbrtBVH, align 16
+  %si = alloca %struct.SurfaceInteraction, align 16
+  call void @c_begin(ptr @n_inst_sign)
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @inst_sign_p, ptr @inst_sign_n, ptr null, ptr @inst_idx, i32 0, i32 -1, i32 0, i32 -1, i32 -1, i32 0 }, ptr %mesh, align 8
+  %brc = call i32 @pbrt_bvh_build(ptr %blas, ptr %mesh, i32 1)
+  %built = icmp ne i32 %brc, 0
+  call void @c_check(i1 %built)
+  br i1 %built, label %wrap, label %done
+wrap:
+  store %struct.PbrtInstance zeroinitializer, ptr %inst, align 16
+  store ptr %blas, ptr %inst, align 8
+  %xf = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  call void @pbrt_xform_scale(float 2.0, float 1.0, float 1.0, ptr %xf)
+  %trc = call i32 @pbrt_bvh_build_ex(ptr %tlas, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %inst, i32 1, ptr null)
+  %wrapped = icmp ne i32 %trc, 0
+  call void @c_check(i1 %wrapped)
+  br i1 %wrapped, label %probe, label %cleanup
+probe:
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 4.0, float 4.0, float -0.25)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float 0.0)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float 8.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  call void @c_check(i1 %found)
+  br i1 %found, label %inspect, label %free
+inspect:
+  %ng_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %ns_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %ng = load %struct.Vec3f, ptr %ng_p, align 4
+  %ns = load %struct.Vec3f, ptr %ns_p, align 4
+  %gx = extractvalue %struct.Vec3f %ng, 0
+  %gy = extractvalue %struct.Vec3f %ng, 1
+  %sx = extractvalue %struct.Vec3f %ns, 0
+  %sy = extractvalue %struct.Vec3f %ns, 1
+  %gx_ok = fcmp ogt float %gx, 0.0
+  %gy_ok = fcmp ogt float %gy, 0.0
+  %sx_ok = fcmp olt float %sx, 0.0
+  %sy_ok = fcmp ogt float %sy, 0.0
+  %geo = and i1 %gx_ok, %gy_ok
+  %shade = and i1 %sx_ok, %sy_ok
+  call void @c_check(i1 %geo)
+  call void @c_check(i1 %shade)
+  br label %free
+free:
+  call void @pbrt_bvh_free(ptr %tlas)
+  br label %cleanup
+cleanup:
+  call void @pbrt_bvh_free(ptr %blas)
+  br label %done
+done:
+  call void @c_end()
+  ret void
+}
+
 ; Even an identity instance must enclose the transformed hit.
 define internal void @test_instance_hit_bounds(i1 %mirror, float %sz) nounwind {
 entry:
@@ -7662,6 +7734,7 @@ entry:
   call void @pbrt_colorspace_init_builtins()
   call void @test_tri_zero_plane()
   call void @test_bvh()
+  call void @test_instance_normal_sign()
   call void @test_instance_hit_bounds(i1 false, float 1.0)
   call void @test_instance_hit_bounds(i1 true, float 1.0)
   call void @test_instance_hit_bounds(i1 false, float 2.0)

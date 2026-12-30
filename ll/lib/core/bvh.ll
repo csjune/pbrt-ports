@@ -248,7 +248,6 @@ declare void @llvm.prefetch.p0(ptr, i32 immarg, i32 immarg, i32 immarg)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
-declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) nounwind memory(none)
@@ -7465,10 +7464,7 @@ xform_hit:
 
   ; A mirrored instance transforms the existing normals by the inverse
   ; transpose. Only the original shape decides orientation from winding.
-  %ndot = call float @pbrt_vec3_dot(%struct.Vec3f %ns_w0, %struct.Vec3f %n_w)
-  %ns_bad = fcmp olt float %ndot, 0.0
-  %ns_w0_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %ns_w0)
-  %ns_w = select i1 %ns_bad, %struct.Vec3f %ns_w0_neg, %struct.Vec3f %ns_w0
+  %ns_w = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %ns_w0, %struct.Vec3f %n_w)
 
   %dpdu_w = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %dpdu_obj)
   %dpdv_w = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %dpdv_obj)

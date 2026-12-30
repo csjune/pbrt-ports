@@ -131,6 +131,50 @@ fn test_tri_zero_plane() {
     c_end()
 }
 
+// After scaling x by two, the rounded products of the normals cancel.
+// The compensated normal dot used by FaceForward is negative.
+fn test_instance_normal_sign() {
+    c_begin(mem.literal("core/instance_normal_sign"))
+    let mesh = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
+    let blas = mem.stack(layout.PBRT_BVH_SIZE, 16)
+    let tlas = mem.stack(layout.PBRT_BVH_SIZE, 16)
+    let inst = mem.stack(layout.PBRT_INSTANCE_SIZE, 16)
+    let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let p = mem.stack(36, 16)
+    let n = mem.stack(36, 16)
+    codec.write_vec3f(p, rec.zero_vec3f())
+    codec.write_vec3f(p + layout.VEC3F_SIZE, linalg_shims.vec3_make(8.0, -6.0, 0.0))
+    codec.write_vec3f(p + 2 as usize * layout.VEC3F_SIZE, linalg_shims.vec3_make(0.0, 0.0, -1.0))
+    for i in 0..3 {
+        codec.write_vec3f(n + i as usize * layout.VEC3F_SIZE, linalg_shims.vec3_make(16.0, -3.0, 0.0))
+    }
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: p, normals: n, uv: 0, indices: fixtures.inst_idx(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
+    let built = bvh.bvh_build(blas, mesh, 1) != 0
+    c_check(built)
+    if built {
+        codec.write_pbrt_instance(inst, rec.zero_pbrt_instance())
+        mem.store_usize(inst, blas)
+        linalg_shims.xform_scale(2.0, 1.0, 1.0, inst + layout.PBRT_INSTANCE_WORLD_FROM_OBJECT)
+        let wrapped = bvh.bvh_build_ex(tlas, 0, 0, 0, 0, 0, 0, inst, 1, 0) != 0
+        c_check(wrapped)
+        if wrapped {
+            let ro = linalg_shims.vec3_make(4.0, 4.0, -0.25)
+            let rd = linalg_shims.vec3_make(0.0, -1.0, 0.0)
+            let hit = bvh.bvh_intersect(tlas, ro, rd, 8.0, si) != 0
+            c_check(hit)
+            if hit {
+                let ng = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
+                let ns = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
+                c_check(ng.x > 0.0 && ng.y > 0.0)
+                c_check(ns.x < 0.0 && ns.y > 0.0)
+            }
+            bvh.bvh_free(tlas)
+        }
+        bvh.bvh_free(blas)
+    }
+    c_end()
+}
+
 // Even an identity instance must enclose the transformed hit.
 fn test_instance_hit_bounds(mirror: bool, sz: f32) {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
@@ -4774,6 +4818,7 @@ pub fn test_core_all() {
     rgb2spec_init.colorspace_init_builtins()
     test_tri_zero_plane()
     test_bvh()
+    test_instance_normal_sign()
     test_instance_hit_bounds(false, 1.0)
     test_instance_hit_bounds(true, 1.0)
     test_instance_hit_bounds(false, 2.0)

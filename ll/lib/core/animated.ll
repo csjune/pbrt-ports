@@ -627,6 +627,96 @@ entry:
   ret ptr %result
 }
 
+; EXR m44f attributes store four row-major binary32 vectors in both builds.
+define internal void @store_m44f(ptr %dst, ptr %matrix) nounwind {
+entry:
+  br label %row
+row:
+  %i = phi i64 [ 0, %entry ], [ %next, %row ]
+  %src = getelementptr <4 x float>, ptr %matrix, i64 %i
+  %values = load <4 x float>, ptr %src, align 16
+  %offset = shl i64 %i, 4
+  %out = getelementptr i8, ptr %dst, i64 %offset
+  store <4 x float> %values, ptr %out, align 4
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, 4
+  br i1 %done, label %exit, label %row
+exit:
+  ret void
+}
+
+; Reconstruct the world-to-camera transform at shutter open. A camera with
+; no motion payload stores just the translation of its fixed render frame.
+; Only projective cameras have a world-to-NDC matrix.
+define dso_local i1 @pbrt_camera_metadata(ptr %cam, ptr %camera, ptr %ndc) nounwind {
+entry:
+  %scratch = alloca %struct.Transform, align 32
+  %fallback = alloca %struct.Transform, align 32
+  %view = alloca %struct.SquareMatrix4, align 32
+  %screen = alloca %struct.SquareMatrix4, align 32
+  %bias = alloca %struct.SquareMatrix4, align 32
+  %project = alloca %struct.SquareMatrix4, align 32
+  %result = alloca %struct.SquareMatrix4, align 32
+  %shutter = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 10
+  %time = load float, ptr %shutter, align 4
+  %xf = call ptr @pbrt_camera_transform_at(ptr %cam, float %time, ptr %scratch)
+  %world = call ptr @pbrt_camera_world_frame(ptr %cam)
+  %stored = icmp ne ptr %world, null
+  br i1 %stored, label %compose, label %translate
+translate:
+  %op = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 15
+  %origin = load %struct.Vec3f, ptr %op, align 4
+  call void @pbrt_xform_translate(%struct.Vec3f %origin, ptr %fallback)
+  br label %compose
+compose:
+  %frame = phi ptr [ %world, %entry ], [ %fallback, %translate ]
+  %camera_from_render = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %render_from_world = getelementptr %struct.Transform, ptr %frame, i64 0, i32 1
+  call void @scene_matrix_product(ptr %camera_from_render, ptr %render_from_world, ptr %view)
+  call void @store_m44f(ptr %camera, ptr %view)
+  %kind = load i32, ptr %cam, align 4
+  switch i32 %kind, label %no_ndc [ i32 0, label %perspective i32 1, label %orthographic ]
+no_ndc:
+  ret i1 false
+orthographic:
+  call void @pbrt_mat4_identity(ptr %screen)
+  br label %normalize
+perspective:
+  ; PBRT uses 0.01f as the near plane even when Float is double.
+  %tp = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 3
+  %tan = load float, ptr %tp, align 4
+  %inv = fdiv float 1.0, %tan
+  %depth = fsub float 1000.0, f0x3C23D70A
+  %scale = fdiv float 1000.0, %depth
+  %offset = fmul float -1000.0, f0x3C23D70A
+  %bias_z = fdiv float %offset, %depth
+  %x = insertelement <4 x float> zeroinitializer, float %inv, i32 0
+  %y = insertelement <4 x float> zeroinitializer, float %inv, i32 1
+  %z0 = insertelement <4 x float> zeroinitializer, float %scale, i32 2
+  %z = insertelement <4 x float> %z0, float %bias_z, i32 3
+  %yp = getelementptr <4 x float>, ptr %screen, i64 1
+  %zp = getelementptr <4 x float>, ptr %screen, i64 2
+  %wp = getelementptr <4 x float>, ptr %screen, i64 3
+  store <4 x float> %x, ptr %screen, align 16
+  store <4 x float> %y, ptr %yp, align 16
+  store <4 x float> %z, ptr %zp, align 16
+  store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %wp, align 16
+  br label %normalize
+normalize:
+  store %struct.SquareMatrix4 {
+    [4 x <4 x float>] [
+      <4 x float> <float 0.5, float 0.0, float 0.0, float 0.5>,
+      <4 x float> <float 0.0, float 0.5, float 0.0, float 0.5>,
+      <4 x float> <float 0.0, float 0.0, float 0.5, float 0.5>,
+      <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>
+    ]
+  }, ptr %bias, align 32
+  call void @scene_matrix_product(ptr %bias, ptr %screen, ptr %project)
+  call void @scene_matrix_product(ptr %project, ptr %view, ptr %result)
+  call void @store_m44f(ptr %ndc, ptr %result)
+  ret i1 true
+}
+
 ; Differentiate the quaternion arc times the interpolated scale and shear.
 ; Each of the three output axes uses five affine functions of the input
 ; point. Compute the x, y and z coefficients together, in PBRT order.

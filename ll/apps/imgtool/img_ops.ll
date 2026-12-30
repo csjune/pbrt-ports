@@ -22,7 +22,10 @@
   i32, float,         ; 9: has_render_time, 10: render_time
   i32, i32,           ; 11: has_spp, 12: spp
   i32, float,         ; 13: has_mse, 14: mse
-  [8 x float]         ; 15: custom_chroma
+  [8 x float],        ; 15: custom_chroma
+  i32,                ; 16: camera and NDC presence bits
+  [16 x float],       ; 17: worldToCamera
+  [16 x float]        ; 18: worldToNDC
 }
 %struct.MatchDirCtx = type { ptr, i64, i32, i32, ptr, ptr, i32, i32 }
 
@@ -181,13 +184,13 @@ custom:
 }
 
 declare i32 @lml_exr_read_metadata(ptr, i64, ptr)
-declare i32 @lml_exr_encode_with_metadata(ptr, i32, ptr, ptr, ptr)
-declare i32 @pbrt_image_read_meta(ptr, ptr, ptr)
+declare void @pbrt_exr_read_transforms(ptr, i64, ptr)
+declare i32 @pbrt_image_read_transforms(ptr, ptr, ptr, ptr)
+declare i32 @pbrt_image_write_transforms(ptr, ptr, ptr, ptr, ptr)
 
 ; Convert inclusive EXR windows to imgtool's exclusive bounds and extent.
 define internal void @imgtool_from_metadata(ptr %raw, ptr %meta) nounwind {
 entry:
-  store %struct.ImgMeta zeroinitializer, ptr %meta, align 4
   %flags = load i32, ptr %raw, align 4
   %exr = icmp ne i32 %flags, 0
   br i1 %exr, label %chroma, label %other
@@ -318,7 +321,7 @@ extras:
 define dso_local void @imgtool_peek_metadata(ptr %path, ptr %meta) nounwind {
 entry:
   %raw = alloca %struct.LmlExrMetadata, align 4
-  call void @llvm.memset.p0.i8.i64(ptr %meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %meta, align 4
   %fd = call i64 @lml_fs_open(ptr %path, i32 0, i32 0)
   %bad = icmp slt i64 %fd, 0
   br i1 %bad, label %done, label %alloc_init
@@ -390,6 +393,8 @@ exr_loop:
   %parsed = icmp ne i32 %read, 0
   br i1 %parsed, label %copy, label %check
 copy:
+  %transforms = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 16
+  call void @pbrt_exr_read_transforms(ptr %hdr, i64 %size, ptr %transforms)
   call void @imgtool_from_metadata(ptr %raw, ptr %meta)
   br label %finish
 check:
@@ -431,11 +436,18 @@ entry:
 define dso_local i32 @imgtool_read_image_meta(ptr %path, ptr %out_img, ptr %out_meta) nounwind {
 entry:
   %raw = alloca %struct.LmlExrMetadata, align 4
-  %ok = call i32 @pbrt_image_read_meta(ptr %path, ptr %out_img, ptr %raw)
+  %has_m = icmp ne ptr %out_meta, null
+  br i1 %has_m, label %init_meta, label %decode
+init_meta:
+  store %struct.ImgMeta zeroinitializer, ptr %out_meta, align 4
+  %matrices = getelementptr %struct.ImgMeta, ptr %out_meta, i64 0, i32 16
+  br label %decode
+decode:
+  %transforms = phi ptr [ %matrices, %init_meta ], [ null, %entry ]
+  %ok = call i32 @pbrt_image_read_transforms(ptr %path, ptr %out_img, ptr %raw, ptr %transforms)
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %peek, label %fail
 peek:
-  %has_m = icmp ne ptr %out_meta, null
   br i1 %has_m, label %do_peek, label %ret1
 do_peek:
   call void @imgtool_from_metadata(ptr %raw, ptr %out_meta)
@@ -450,8 +462,6 @@ fail:
 ; The encoder emits the offset table and absolute scanline coordinates.
 define dso_local i32 @imgtool_write_image_exr_meta(ptr %path, ptr %img, ptr %meta) nounwind {
 entry:
-  %out_buf = alloca ptr, align 8
-  %out_len = alloca i64, align 8
   %raw = alloca %struct.LmlExrMetadata, align 4
   %tmp_im = alloca %struct.PbrtImage, align 8
   %cmat = alloca %struct.SquareMatrix3, align 4
@@ -624,15 +634,18 @@ extras:
   %val2 = load i32, ptr %b2, align 4
   store i32 %val2, ptr %dst2, align 4
   store i32 %flags2, ptr %raw, align 4
-  %ok = call i32 @lml_exr_encode_with_metadata(ptr %img, i32 3, ptr %raw, ptr %out_buf, ptr %out_len)
-  %encoded = icmp ne i32 %ok, 0
-  br i1 %encoded, label %write, label %fail
-write:
-  %buf = load ptr, ptr %out_buf, align 8
-  %len = load i64, ptr %out_len, align 8
-  %wok2 = call i32 @pbrt_write_entire_file(ptr %path, ptr %buf, i64 %len)
-  call void @lml_free(ptr %buf)
-  ret i32 %wok2
+  %flags_p = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 16
+  %transforms = load i32, ptr %flags_p, align 4
+  %camera_bit = and i32 %transforms, 1
+  %ndc_bit = and i32 %transforms, 2
+  %has_camera = icmp ne i32 %camera_bit, 0
+  %has_ndc = icmp ne i32 %ndc_bit, 0
+  %view = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 17
+  %projection = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 18
+  %camera = select i1 %has_camera, ptr %view, ptr null
+  %ndc = select i1 %has_ndc, ptr %projection, ptr null
+  %ok = call i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %raw, ptr %camera, ptr %ndc)
+  ret i32 %ok
 
 fail:
   ret i32 0
@@ -642,7 +655,7 @@ fail:
 define dso_local i32 @imgtool_write_image_cs(ptr %path, ptr %img, i32 %cs_id) nounwind {
 entry:
   %m = alloca %struct.ImgMeta, align 8
-  call void @llvm.memset.p0.i8.i64(ptr %m, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %m, align 4
   %pcs = getelementptr %struct.ImgMeta, ptr %m, i64 0, i32 0
   store i32 %cs_id, ptr %pcs, align 4
   %r = call i32 @imgtool_write_image_exr_meta(ptr %path, ptr %img, ptr %m)

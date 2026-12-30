@@ -6,7 +6,7 @@
 %struct.PbrtRNG = type { i64, i64 }
 %struct.ImgMeta = type {
   i32, i32, i32, i32, i32, i32, i32, i32, i32,
-  i32, float, i32, i32, i32, float, [8 x float]
+  i32, float, i32, i32, i32, float, [8 x float], i32, [16 x float], [16 x float]
 }
 
 declare ptr @lml_alloc_zero(i64)
@@ -222,7 +222,7 @@ init_args_ok:
   store ptr null, ptr %out_file, align 8
   store i32 2, ptr %idx, align 4
   call void @llvm.memset.p0.i8.i64(ptr %full_im, i8 0, i64 40, i1 false)
-  call void @llvm.memset.p0.i8.i64(ptr %out_meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %out_meta, align 4
   br label %aloop
 
 aloop:
@@ -911,7 +911,7 @@ init_spn_ok:
   store i32 96, ptr %crop_size, align 4
   store ptr null, ptr %crop_str, align 8
   store i32 2, ptr %idx, align 4
-  call void @llvm.memset.p0.i8.i64(ptr %out_meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %out_meta, align 4
   call void @llvm.memset.p0.i8.i64(ptr %result, i8 0, i64 40, i1 false)
   call void @llvm.memset.p0.i8.i64(ptr %crops_im, i8 0, i64 40, i1 false)
   br label %aloop

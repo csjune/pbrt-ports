@@ -35,10 +35,11 @@ declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 declare void @lml_exr_set_global_parallel_hooks(ptr, ptr, ptr)
 declare void @lml_exr_set_default_render_time_sec(float)
 %struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
+declare i32 @lml_exr_read_transforms(ptr, i64, ptr, ptr)
 declare i32 @lml_exr_decode_with_metadata(ptr, i64, ptr, ptr)
 declare i32 @lml_exr_decode(ptr, i64, ptr)
 declare i32 @lml_exr_encode(ptr, ptr, ptr)
-declare i32 @lml_exr_encode_with_metadata(ptr, i32, ptr, ptr, ptr)
+declare i32 @lml_exr_encode_with_transforms(ptr, i32, ptr, ptr, ptr, ptr, ptr)
 declare i32 @lml_exr_lines_per_block(i32)
 declare i32 @lml_exr_huffman_decompress_u16(ptr, i64, ptr, i64)
 declare void @lml_exr_wav2d_decode_inplace(ptr, i64, i32, i32, i32, i32, i16)
@@ -494,22 +495,41 @@ entry:
   ret i32 %r
 }
 
+; The caller zeroes the optional transform record before decoding. Its two
+; m44f matrices occupy 16 binary32 values each, even with a double renderer.
+define dso_local void @pbrt_exr_read_transforms(ptr %buf, i64 %size, ptr %transforms) nounwind {
+entry:
+  %camera = getelementptr i32, ptr %transforms, i64 1
+  %ndc = getelementptr i32, ptr %transforms, i64 17
+  %flags = call i32 @lml_exr_read_transforms(ptr %buf, i64 %size, ptr %camera, ptr %ndc)
+  %ok = icmp sgt i32 %flags, 0
+  %present = select i1 %ok, i32 %flags, i32 0
+  store i32 %present, ptr %transforms, align 4
+  ret void
+}
+
+define dso_local i32 @pbrt_image_read_transforms(ptr %path, ptr %out_img, ptr %raw, ptr %transforms) nounwind {
+entry:
+  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 0, ptr null, ptr %transforms)
+  ret i32 %r
+}
+
 ; A zero mask indicates a non-EXR image. Encode PNG/QOI's implicit sRGB
 ; in the optional format tag for imgtool without reopening the file.
 define dso_local i32 @pbrt_image_read_meta_ex(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear) nounwind {
 entry:
-  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr null)
+  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr null, ptr null)
   ret i32 %r
 }
 
 define dso_local i32 @pbrt_texture_read(ptr %path, ptr %out_img, i32 %force_linear, ptr %options) nounwind {
 entry:
   %raw = alloca %struct.LmlExrMetadata, align 8
-  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options)
+  %r = call i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options, ptr null)
   ret i32 %r
 }
 
-define internal i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options) nounwind {
+define internal i32 @image_read_core(ptr %path, ptr %out_img, ptr %raw, i32 %force_linear, ptr %options, ptr %transforms) nounwind {
 entry:
   %flen = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
@@ -550,6 +570,10 @@ exr_cs:
   %cs_id = call i32 @exr_detect_colorspace(ptr %raw)
   %cs_p = getelementptr %struct.LmlImage, ptr %out_img, i64 0, i32 5
   store i32 %cs_id, ptr %cs_p, align 4
+  %want_matrices = icmp ne ptr %transforms, null
+  br i1 %want_matrices, label %matrices, label %exr_done
+matrices:
+  call void @pbrt_exr_read_transforms(ptr %buf, i64 %len, ptr %transforms)
   br label %exr_done
 exr_done:
   call void @lml_free(ptr %buf)
@@ -1033,6 +1057,12 @@ entry:
 
 define dso_local i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr %metadata) nounwind {
 entry:
+  %ok = call i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %metadata, ptr null, ptr null)
+  ret i32 %ok
+}
+
+define dso_local i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %metadata, ptr %camera, ptr %ndc) nounwind {
+entry:
   %out_buf = alloca ptr, align 8
   %out_len = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
@@ -1051,10 +1081,14 @@ chk_ext:
   %b_exr = icmp ne i32 %is_exr, 0
   br i1 %b_exr, label %do_exr, label %c_png
 do_exr:
-  %plain = icmp eq ptr %metadata, null
+  %no_meta = icmp eq ptr %metadata, null
+  %no_camera = icmp eq ptr %camera, null
+  %no_ndc = icmp eq ptr %ndc, null
+  %no_matrices = and i1 %no_camera, %no_ndc
+  %plain = and i1 %no_meta, %no_matrices
   br i1 %plain, label %plain_exr, label %film_exr
 film_exr:
-  %ok_film = call i32 @lml_exr_encode_with_metadata(ptr %img, i32 3, ptr %metadata, ptr %out_buf, ptr %out_len)
+  %ok_film = call i32 @lml_exr_encode_with_transforms(ptr %img, i32 3, ptr %metadata, ptr %camera, ptr %ndc, ptr %out_buf, ptr %out_len)
   br label %flush
 plain_exr:
   %ok_exr = call i32 @lml_exr_encode(ptr %img, ptr %out_buf, ptr %out_len)

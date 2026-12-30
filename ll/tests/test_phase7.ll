@@ -1397,6 +1397,55 @@ done:
   ret void
 }
 
+@n_camera_metadata = private unnamed_addr constant [31 x i8] c"phase7/shutter_camera_metadata\00"
+declare i1 @pbrt_camera_metadata(ptr, ptr, ptr)
+
+; Check the binary32 payload directly, including its size in double builds.
+; At a quarter of the exposure transform, world x=1 maps to camera x=0.
+define internal void @test_p7_camera_metadata() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  %view = alloca [64 x i8], align 16
+  %ndc = alloca [64 x i8], align 16
+  call void @p7_begin(ptr @n_camera_metadata)
+  %loaded = call i1 @p7_parse_scene(ptr %sc, ptr @s_motion, i32 0)
+  br i1 %loaded, label %moving, label %release
+moving:
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %shutter = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 10
+  store float 3.0, ptr %shutter, align 4
+  store i32 1, ptr %cam, align 4
+  %projective = call i1 @pbrt_camera_metadata(ptr %cam, ptr %view, ptr %ndc)
+  call void @p7_chk(i1 %projective)
+  ; First rows: (1,0,0,-1) for the view, (0.5,0,0,0) for NDC.
+  %v = load <4 x i32>, ptr %view, align 16
+  %n = load <4 x i32>, ptr %ndc, align 16
+  %v_ok = icmp eq <4 x i32> %v, <i32 1065353216, i32 0, i32 0, i32 -1082130432>
+  %n_ok = icmp eq <4 x i32> %n, <i32 1056964608, i32 0, i32 0, i32 0>
+  %both = and <4 x i1> %v_ok, %n_ok
+  %mask = bitcast <4 x i1> %both to i4
+  %matched = icmp eq i4 %mask, -1
+  call void @p7_chk(i1 %matched)
+  %last = getelementptr i32, ptr %ndc, i64 15
+  %w = load i32, ptr %last, align 4
+  %last_one = icmp eq i32 %w, 1065353216
+  call void @p7_chk(i1 %last_one)
+  ; Spherical cameras do not have a projection. The output stays untouched.
+  store i32 2, ptr %cam, align 4
+  store i32 42, ptr %ndc, align 4
+  %spherical = call i1 @pbrt_camera_metadata(ptr %cam, ptr %view, ptr %ndc)
+  %absent = xor i1 %spherical, true
+  %sentinel = load i32, ptr %ndc, align 4
+  %untouched = icmp eq i32 %sentinel, 42
+  %ok = and i1 %absent, %untouched
+  call void @p7_chk(i1 %ok)
+  br label %release
+release:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
 define internal void @test_p7_motion() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3809,6 +3858,7 @@ entry:
   call void @test_p7_trajectory()
   call void @test_p7_mis_order()
   call void @test_p7_balance()
+  call void @test_p7_camera_metadata()
   call void @test_p7_motion()
   call void @test_p7_ply_edges()
   call void @test_p7_alpha_quadric()

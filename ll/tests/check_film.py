@@ -44,6 +44,8 @@ def read_exr(path, names, half, window, *, height, spp, expect_zip):
         assert key not in attrs
         if key == 'samplesPerPixel':
             assert attr_type == 'int'
+        if key in ('worldToCamera', 'worldToNDC'):
+            assert attr_type == 'm44f'
         size, = struct.unpack_from('<I', data, i)
         attrs[key] = data[i+4:i+4+size]
         i += 4 + size
@@ -52,6 +54,17 @@ def read_exr(path, names, half, window, *, height, spp, expect_zip):
     assert struct.unpack('<4i', attrs['dataWindow']) == window
     assert struct.unpack('<4i', attrs['displayWindow']) == (0, 0, 23, height - 1)
     assert len(attrs['chromaticities']) == 32
+    # The camera in SCENE looks along +Z from z=-4. Crops and auxiliary
+    # channel formats retain its full-frame view and projection matrices.
+    view = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1)
+    assert struct.unpack('<16f', attrs['worldToCamera']) == view
+    xy = 0.5 / math.tan(math.radians(19))
+    depth = 1000 / (1000 - .01)
+    z = (1 + depth) * .5
+    ndc = (xy, 0, .5, 2, 0, xy, .5, 2, 0, 0, z, 4 * z - .005 * depth, 0, 0, 1, 4)
+    projection = struct.unpack('<16f', attrs['worldToNDC'])
+    assert all(math.isclose(x, y, rel_tol=2e-6, abs_tol=2e-6)
+               for x, y in zip(projection, ndc)), projection
     if names == SPECTRAL:
         assert attrs['spectralLayoutVersion'] == b'1.0'
         assert attrs['emissiveUnits'] == b'W.m^-2.sr^-1'

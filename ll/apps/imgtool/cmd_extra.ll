@@ -15,7 +15,7 @@
 %struct.PbrtRNG = type { i64, i64 }
 %struct.ImgMeta = type {
   i32, i32, i32, i32, i32, i32, i32, i32, i32,
-  i32, float, i32, i32, i32, float, [8 x float]
+  i32, float, i32, i32, i32, float, [8 x float], i32, [16 x float], [16 x float]
 }
 %struct.ArHosekSkyModelState = type {
   [99 x double], [11 x double], double, double,
@@ -191,7 +191,7 @@ oom_early:
   call void @pbrt_err(ptr @s_e_alloc)
   ret i32 1
 init_avg_args:
-  call void @llvm.memset.p0.i8.i64(ptr %out_meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %out_meta, align 4
   store ptr null, ptr %out_file, align 8
   store ptr null, ptr %matched, align 8
   store i32 2, ptr %idx, align 4
@@ -1048,7 +1048,7 @@ run_p:
   %res64 = sext i32 %out_res to i64
   call void @lml_parallel_for(i64 0, i64 %res64, i64 4, ptr @equi_worker, ptr %ectx)
 
-  call void @llvm.memset.p0.i8.i64(ptr %out_meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %out_meta, align 4
   %pcs = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 0
   %cs_id = load i32, ptr %pcs, align 4
   %om_cs = getelementptr %struct.ImgMeta, ptr %out_meta, i64 0, i32 0
@@ -1056,6 +1056,15 @@ run_p:
   %m_cc = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15
   %om_cc = getelementptr %struct.ImgMeta, ptr %out_meta, i64 0, i32 15
   call void @llvm.memcpy.p0.p0.i64(ptr %om_cc, ptr %m_cc, i64 32, i1 false)
+  ; Equal-area reprojection changes the projection but keeps the view.
+  %m_flags = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 16
+  %om_flags = getelementptr %struct.ImgMeta, ptr %out_meta, i64 0, i32 16
+  %transforms = load i32, ptr %m_flags, align 4
+  %view_flag = and i32 %transforms, 1
+  store i32 %view_flag, ptr %om_flags, align 4
+  %m_view = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 17
+  %om_view = getelementptr %struct.ImgMeta, ptr %out_meta, i64 0, i32 17
+  call void @llvm.memcpy.p0.p0.i64(ptr %om_view, ptr %m_view, i64 64, i1 false)
   %wok = call i32 @imgtool_write_image_exr_meta(ptr %outf, ptr %dst, ptr %out_meta)
   call void @lml_img_free(ptr %src)
   call void @lml_img_free(ptr %dst)

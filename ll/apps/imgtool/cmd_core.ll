@@ -13,7 +13,7 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.ImgMeta = type {
   i32, i32, i32, i32, i32, i32, i32, i32, i32,
-  i32, float, i32, i32, i32, float, [8 x float]
+  i32, float, i32, i32, i32, float, [8 x float], i32, [16 x float], [16 x float]
 }
 
 declare ptr @lml_alloc_zero(i64)
@@ -32,6 +32,7 @@ declare void @pbrt_warn(ptr)
 declare void @lml_parallel_init(i32)
 declare i32 @lml_thread_affinity_cpu_count()
 declare void @pbrt_ensure_io_hooks()
+declare void @pbrt_append_f32(ptr, float)
 declare void @lml_fmt_i64(ptr, i64)
 declare void @lml_fmt_f64(ptr, double, i32)
 
@@ -107,6 +108,11 @@ declare i32 @lml_flip_compute(ptr, ptr, i32, i32, float, ptr, ptr)
 @s_pb_pfx = private unnamed_addr constant [16 x i8] c"\09pixel bounds (\00", align 1
 @s_pb_mid = private unnamed_addr constant [6 x i8] c") - (\00", align 1
 @s_rt_pfx = private unnamed_addr constant [15 x i8] c"\09render time: \00", align 1
+@s_camera = private unnamed_addr constant [21 x i8] c"\09camera from world: \00", align 1
+@s_ndc = private unnamed_addr constant [18 x i8] c"\09NDC from world: \00", align 1
+@s_open_row = private unnamed_addr constant [3 x i8] c"[ \00", align 1
+@s_new_row = private unnamed_addr constant [7 x i8] c" ], [ \00", align 1
+@s_close_matrix = private unnamed_addr constant [6 x i8] c" ] ]\0A\00", align 1
 @s_spp_pfx = private unnamed_addr constant [21 x i8] c"\09samples per pixel: \00", align 1
 @s_mse_pfx = private unnamed_addr constant [27 x i8] c"\09MSE vs. reference image: \00", align 1
 @s_ch_hdr = private unnamed_addr constant [12 x i8] c"\09Channels:\0A\00", align 1
@@ -321,6 +327,31 @@ entry:
 ; 1. imgtool info <filenames...>
 ; ============================================================================
 
+define internal void @append_transform(ptr %buf, ptr %label, ptr %matrix) nounwind {
+entry:
+  %name = call i32 @lml_buf_push_cstr(ptr %buf, ptr %label)
+  %outer = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_open_row)
+  %first = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_open_row)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %separate ]
+  %p = getelementptr float, ptr %matrix, i64 %i
+  %value = load float, ptr %p, align 4
+  call void @pbrt_append_f32(ptr %buf, float %value)
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, 16
+  br i1 %done, label %end, label %separate
+separate:
+  %col = and i64 %next, 3
+  %new = icmp eq i64 %col, 0
+  %sep = select i1 %new, ptr @s_new_row, ptr @s_comma_sp
+  %comma = call i32 @lml_buf_push_cstr(ptr %buf, ptr %sep)
+  br label %loop
+end:
+  %last = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_close_matrix)
+  ret void
+}
+
 define dso_local i32 @imgtool_cmd_info(i32 %argc, ptr %argv) nounwind {
 entry:
   %img = alloca %struct.PbrtImage, align 8
@@ -491,7 +522,7 @@ chk_rt:
   %phrt = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 9
   %hrt = load i32, ptr %phrt, align 4
   %b_hrt = icmp ne i32 %hrt, 0
-  br i1 %b_hrt, label %emit_rt, label %chk_spp
+  br i1 %b_hrt, label %emit_rt, label %check_matrices
 emit_rt:
   %prt = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 10
   %rt_tot = load float, ptr %prt, align 4
@@ -526,14 +557,32 @@ emit_rt_hms:
   %r3 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_tot)
   call void @lml_fmt_f64(ptr %buf, double %rttd, i32 2)
   %r4 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_end)
-  br label %chk_spp
+  br label %check_matrices
 
 emit_rt_raw:
   %rr0 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_rt_pfx)
   call void @imgtool_fmt_f64_general(ptr %buf, double %rttd, i32 6)
   %rr1 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_raw_end)
-  br label %chk_spp
+  br label %check_matrices
 
+check_matrices:
+  %tp = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 16
+  %transforms = load i32, ptr %tp, align 4
+  %camera_bit = and i32 %transforms, 1
+  %has_camera = icmp ne i32 %camera_bit, 0
+  br i1 %has_camera, label %emit_camera, label %check_ndc
+emit_camera:
+  %view = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 17
+  call void @append_transform(ptr %buf, ptr @s_camera, ptr %view)
+  br label %check_ndc
+check_ndc:
+  %ndc_bit = and i32 %transforms, 2
+  %has_ndc = icmp ne i32 %ndc_bit, 0
+  br i1 %has_ndc, label %emit_ndc, label %chk_spp
+emit_ndc:
+  %projection = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 18
+  call void @append_transform(ptr %buf, ptr @s_ndc, ptr %projection)
+  br label %chk_spp
 chk_spp:
   %phspp = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 11
   %hspp = load i32, ptr %phspp, align 4

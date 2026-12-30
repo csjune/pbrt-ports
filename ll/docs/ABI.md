@@ -212,6 +212,18 @@ BVH builds never take ownership of vertex arrays.
 
 `LmlExrMetadata` contains copied values, never pointers into the input. Bits 0–5 denote data window, display window, chromaticities, render time, samples per pixel and MSE. Both windows have inclusive maxima.
 
+`@pbrt_camera_metadata(camera, view, projection)` stores the view at shutter
+open and returns true when it also stores a projection. The EXR attributes
+`worldToCamera` and `worldToNDC` are row-major `m44f` matrices, each 64 bytes
+even in double builds. Orthographic and perspective cameras supply both
+matrices. Spherical and realistic cameras supply only the view.
+
+The image writer takes separate nullable pointers to these two attributes.
+The optional output record for `@pbrt_image_read_transforms` starts with a
+32-bit presence mask (bit 0 for the view, bit 1 for the projection), followed
+by the two matrices. The caller zeroes this record before reading. It forms
+the last 132 bytes of imgtool's 224-byte `ImgMeta`.
+
 ```llvm
 ; Channel descriptor for OpenEXR extended block decompressors (PIZ/PXR24/DWAA/DWAB)
 %struct.PbrtExrChannelDesc = type { ptr, i32, i32 } ; 0:name, 1:pixel_type (0=UINT,1=HALF,2=FLOAT), 2:p_linear

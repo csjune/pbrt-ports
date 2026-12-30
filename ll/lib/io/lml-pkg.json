@@ -18,6 +18,7 @@
     "lml-ext/ply": "github:lml-pkg/lml-ext@main#ply"
   },
   "sources": [
+    "float_text.ll",
     "image.ll",
     "texture.ll",
     "texture_io.ll",

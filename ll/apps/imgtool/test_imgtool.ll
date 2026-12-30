@@ -12,7 +12,7 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.ImgMeta = type {
   i32, i32, i32, i32, i32, i32, i32, i32, i32,
-  i32, float, i32, i32, i32, float, [8 x float]
+  i32, float, i32, i32, i32, float, [8 x float], i32, [16 x float], [16 x float]
 }
 %struct.ArHosekSkyModelState = type {
   [99 x double], [11 x double], double, double,
@@ -995,8 +995,8 @@ fyn:
   br label %fy
 
 wr_tiles:
-  call void @llvm.memset.p0.i8.i64(ptr %m0, i8 0, i64 92, i1 false)
-  call void @llvm.memset.p0.i8.i64(ptr %m1, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %m0, align 4
+  store %struct.ImgMeta zeroinitializer, ptr %m1, align 4
   %m0_hfr = getelementptr %struct.ImgMeta, ptr %m0, i64 0, i32 1
   %m0_fw = getelementptr %struct.ImgMeta, ptr %m0, i64 0, i32 2
   %m0_fh = getelementptr %struct.ImgMeta, ptr %m0, i64 0, i32 3
@@ -1498,7 +1498,7 @@ test_skymodel:
   call void @t_check(i1 %cc_z2_f)
 
   ; Custom chromaticities (Wide-gamut AdobeRGB-like: r=(0.64,0.33), g=(0.21,0.71), b=(0.15,0.06), w=(0.3127,0.3290))
-  call void @llvm.memset.p0.i8.i64(ptr %meta, i8 0, i64 92, i1 false)
+  store %struct.ImgMeta zeroinitializer, ptr %meta, align 4
   %m_cs = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 0
   store i32 5, ptr %m_cs, align 4
   %mc0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 0
@@ -1666,6 +1666,103 @@ entry:
   ret void
 }
 
+@n_transforms = private unnamed_addr constant [30 x i8] c"imgtool/exr_camera_transforms\00", align 1
+@p_transforms = private unnamed_addr constant [28 x i8] c"pbrt_imgtool_transforms.exr\00", align 1
+
+; Compare the m44f bit patterns, including signed zero. Reading an image
+; without a matrix must clear the previous file's value in reused storage.
+define internal void @check_transforms(ptr %dst, ptr %src, i32 %flags) nounwind {
+entry:
+  %fp = getelementptr %struct.ImgMeta, ptr %dst, i64 0, i32 16
+  %mask = load i32, ptr %fp, align 4
+  %present = icmp eq i32 %mask, %flags
+  call void @t_check(i1 %present)
+  %a = and i32 %flags, 1
+  %b = and i32 %flags, 2
+  %camera = icmp ne i32 %a, 0
+  %ndc = icmp ne i32 %b, 0
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %src0 = getelementptr %struct.ImgMeta, ptr %src, i64 0, i32 17, i64 %i
+  %src1 = getelementptr %struct.ImgMeta, ptr %src, i64 0, i32 18, i64 %i
+  %dst0 = getelementptr %struct.ImgMeta, ptr %dst, i64 0, i32 17, i64 %i
+  %dst1 = getelementptr %struct.ImgMeta, ptr %dst, i64 0, i32 18, i64 %i
+  %x = load i32, ptr %src0, align 4
+  %y = load i32, ptr %src1, align 4
+  %p = load i32, ptr %dst0, align 4
+  %q = load i32, ptr %dst1, align 4
+  %u = select i1 %camera, i32 %x, i32 0
+  %v = select i1 %ndc, i32 %y, i32 0
+  %ok0 = icmp eq i32 %p, %u
+  %ok1 = icmp eq i32 %q, %v
+  call void @t_check(i1 %ok0)
+  call void @t_check(i1 %ok1)
+  %next = add nuw i64 %i, 1
+  %done = icmp eq i64 %next, 16
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+define internal void @t_camera_transforms() nounwind {
+entry:
+  %image = alloca %struct.PbrtImage, align 8
+  %loaded = alloca %struct.PbrtImage, align 8
+  %src = alloca %struct.ImgMeta, align 8
+  %dst = alloca %struct.ImgMeta, align 8
+  call void @t_begin(ptr @n_transforms)
+  store %struct.ImgMeta zeroinitializer, ptr %src, align 8
+  %fp = getelementptr %struct.ImgMeta, ptr %src, i64 0, i32 16
+  %one = getelementptr %struct.ImgMeta, ptr null, i64 1
+  %size = ptrtoint ptr %one to i64
+  %allocated = call i32 @lml_img_init(ptr %image, i32 2, i32 1, i32 3, i32 2, i32 0)
+  %ok = icmp ne i32 %allocated, 0
+  call void @t_check(i1 %ok)
+  br i1 %ok, label %init, label %finish
+init:
+  %i = phi i64 [ 0, %entry ], [ %next, %init ]
+  %v = uitofp i64 %i to float
+  %view = fmul float %v, -0.25
+  %projection = fadd float %v, 3.125
+  %camera = getelementptr %struct.ImgMeta, ptr %src, i64 0, i32 17, i64 %i
+  %ndc = getelementptr %struct.ImgMeta, ptr %src, i64 0, i32 18, i64 %i
+  store float %view, ptr %camera, align 4
+  store float %projection, ptr %ndc, align 4
+  %next = add nuw i64 %i, 1
+  %ready = icmp eq i64 %next, 16
+  br i1 %ready, label %write, label %init
+write:
+  %flags = phi i32 [ 3, %init ], [ %previous, %peek ]
+  store i32 %flags, ptr %fp, align 4
+  %saved = call i32 @imgtool_write_image_exr_meta(ptr @p_transforms, ptr %image, ptr %src)
+  %written = icmp ne i32 %saved, 0
+  call void @t_check(i1 %written)
+  call void @llvm.memset.p0.i8.i64(ptr %dst, i8 -1, i64 %size, i1 false)
+  %read = call i32 @imgtool_read_image_meta(ptr @p_transforms, ptr %loaded, ptr %dst)
+  %valid = icmp ne i32 %read, 0
+  call void @t_check(i1 %valid)
+  br i1 %valid, label %check, label %peek
+check:
+  call void @check_transforms(ptr %dst, ptr %src, i32 %flags)
+  call void @lml_img_free(ptr %loaded)
+  br label %peek
+peek:
+  call void @llvm.memset.p0.i8.i64(ptr %dst, i8 -1, i64 %size, i1 false)
+  call void @imgtool_peek_metadata(ptr @p_transforms, ptr %dst)
+  call void @check_transforms(ptr %dst, ptr %src, i32 %flags)
+  %previous = sub i32 %flags, 1
+  %done = icmp eq i32 %flags, 0
+  br i1 %done, label %cleanup, label %write
+cleanup:
+  call void @lml_img_free(ptr %image)
+  call void @test_unlink(ptr @p_transforms)
+  br label %finish
+finish:
+  call void @t_end()
+  ret void
+}
+
 define dso_local i32 @pbrt_entry() nounwind {
 entry:
   %mk = call i32 @lml_fs_mkdir_p(ptr @p_tmp_dir, i32 493)
@@ -1679,6 +1776,7 @@ entry:
   call void @t_ops()
   call void @t_edge_cases()
   call void @t_hdr()
+  call void @t_camera_transforms()
   call void @t_more_cmds()
   call void @t_d4_regressions()
   call void @t_iss54_regressions()

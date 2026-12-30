@@ -152,7 +152,8 @@ declare i1 @pbrt_film_init_aux(ptr)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
 declare i1 @pbrt_image_is_exr(ptr)
 %struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
-declare i32 @pbrt_image_write_meta(ptr, ptr, ptr)
+declare i32 @pbrt_image_write_transforms(ptr, ptr, ptr, ptr, ptr)
+declare i1 @pbrt_camera_metadata(ptr, ptr, ptr)
 declare float @pbrt_film_render_time() memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(none)
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
@@ -458,7 +459,7 @@ return:
   ret void
 }
 
-declare i32 @pbrt_film_write_aux(ptr, ptr, ptr, float, i1, i32)
+declare i32 @pbrt_film_write_aux(ptr, ptr, ptr, float, i1, i32, ptr, ptr)
 
 ; Resolve --outfile before selecting EXR precision, for every integrator.
 define dso_local i32 @pbrt_scene_write_film(ptr %sc, ptr %override, float %splat_scale) nounwind {
@@ -479,6 +480,8 @@ define internal i32 @scene_write_image(ptr %sc, ptr %override, float %splat_scal
 entry:
   %img = alloca %struct.PbrtImage, align 8
   %md = alloca %struct.LmlExrMetadata, align 8
+  %view = alloca [64 x i8], align 16
+  %projection = alloca [64 x i8], align 16
   %filename = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
   %default = load ptr, ptr %filename, align 8
   %has_override = icmp ne ptr %override, null
@@ -494,6 +497,15 @@ choose:
   %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %spp = load i32, ptr %spp_p, align 4
   %exr = call i1 @pbrt_image_is_exr(ptr %path)
+  br i1 %exr, label %matrices, label %save
+matrices:
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %projective = call i1 @pbrt_camera_metadata(ptr %cam, ptr %view, ptr %projection)
+  %ndc_matrix = select i1 %projective, ptr %projection, ptr null
+  br label %save
+save:
+  %camera = phi ptr [ %view, %matrices ], [ null, %choose ]
+  %ndc = phi ptr [ %ndc_matrix, %matrices ], [ null, %choose ]
   br i1 %sppm, label %write, label %format
 format:
   %flags_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
@@ -509,7 +521,7 @@ invalid:
   call void @lml_img_free(ptr %img)
   br label %fail
 aux_write:
-  %written = call i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %savefp16, i32 %spp)
+  %written = call i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %savefp16, i32 %spp, ptr %camera, ptr %ndc)
   call void @lml_img_free(ptr %img)
   ret i32 %written
 rgb_format:
@@ -563,7 +575,7 @@ encode:
   ; chromaticities for non-sRGB films.
   %bits = phi i32 [ 27, %write ], [ 27, %to_srgb ], [ 31, %primaries ]
   store i32 %bits, ptr %md, align 4
-  %result = call i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr %md)
+  %result = call i32 @pbrt_image_write_transforms(ptr %path, ptr %img, ptr %md, ptr %camera, ptr %ndc)
   call void @lml_img_free(ptr %img)
   ret i32 %result
 fail:

@@ -4277,8 +4277,8 @@ def patch_film_exr_ll(text: str) -> str:
     # Keep EXR wire format 32-bit float / 16-bit half while reading FP64 structs
     s = must_replace(
         s,
-        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp) nounwind {\nentry:\n  %zlen = alloca i64, align 8",
-        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp) nounwind {\nentry:\n  %zlen = alloca i64, align 8\n  %cs_f32 = alloca [8 x float], align 4",
+        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8",
+        "define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, double %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {\nentry:\n  %zlen = alloca i64, align 8\n  %cs_f32 = alloca [8 x float], align 4",
         "film_exr.ll entry alloca",
     )
     s = must_replace(
@@ -5454,7 +5454,15 @@ def avoid_truncdfhf2(s: str) -> str:
 
 def patch_animated_ll(text: str) -> str:
     # Newton's final interval expansion uses 1e-3f even in double builds.
-    return keep_float_literals(generic_transform(text), "motion_roots", 0.001)
+    s = keep_float_literals(generic_transform(text), "motion_roots", 0.001)
+    s = keep_float_literals(s, "pbrt_camera_metadata", 0.01)
+    return must_replace(
+        s,
+        "  store <4 x double> %values, ptr %out, align 8",
+        "  %wire = fptrunc <4 x double> %values to <4 x float>\n"
+        "  store <4 x float> %wire, ptr %out, align 4",
+        "animated.ll EXR m44f rows",
+    )
 
 
 def patch_scattering_ll(text: str) -> str:
@@ -5629,6 +5637,7 @@ def main() -> None:
         "lib/os/os_win.ll": lambda t: t,
         "lib/os/os_macos.ll": lambda t: t,
         "lib/io/film_exr.ll": patch_film_exr_ll,
+        "lib/io/float_text.ll": lambda t: t,  # Format fixed-width m44f and PLY data.
         "lib/io/image.ll": patch_image_ll,
         "lib/io/texture.ll": patch_texture_ll,
         "lib/io/texture_io.ll": patch_texture_io_ll,

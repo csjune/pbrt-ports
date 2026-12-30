@@ -51,6 +51,8 @@ declare float @pbrt_film_render_time()
 @specInfo = private unnamed_addr constant [73 x i8] c"spectralLayoutVersion\00string\00\03\00\00\001.0emissiveUnits\00string\00\0C\00\00\00W.m^-2.sr^-1"
 @dataWindow = private unnamed_addr constant [21 x i8] c"dataWindow\00box2i\00\10\00\00\00"
 @displayWindow = private unnamed_addr constant [24 x i8] c"displayWindow\00box2i\00\10\00\00\00"
+@camera_attr = private unnamed_addr constant [23 x i8] c"worldToCamera\00m44f\00@\00\00\00"
+@ndc_attr = private unnamed_addr constant [20 x i8] c"worldToNDC\00m44f\00@\00\00\00"
 @chromaticities = private unnamed_addr constant [34 x i8] c"chromaticities\00chromaticities\00 \00\00\00"
 @samplesPerPixel = private unnamed_addr constant [24 x i8] c"samplesPerPixel\00int\00\04\00\00\00"
 @renderTimeSeconds = private unnamed_addr constant [28 x i8] c"renderTimeSeconds\00float\00\04\00\00\00"
@@ -85,6 +87,19 @@ declare float @pbrt_film_render_time()
 @gbOrder = private unnamed_addr constant [25 x i8] [i8 5, i8 4, i8 3, i8 2, i8 1, i8 11, i8 12, i8 13, i8 14, i8 15, i8 16, i8 6, i8 7, i8 8, i8 0, i8 24, i8 23, i8 22, i8 21, i8 20, i8 19, i8 9, i8 10, i8 17, i8 18]
 @names = private unnamed_addr constant [25 x ptr] [ptr @c0, ptr @c1, ptr @c2, ptr @c3, ptr @c4, ptr @c5, ptr @c6, ptr @c7, ptr @c8, ptr @c9, ptr @c10, ptr @c11, ptr @c12, ptr @c13, ptr @c14, ptr @c15, ptr @c16, ptr @c17, ptr @c18, ptr @c19, ptr @c20, ptr @c21, ptr @c22, ptr @c23, ptr @c24]
 @lengths = private unnamed_addr constant [25 x i8] [i8 2, i8 2, i8 2, i8 9, i8 9, i8 9, i8 4, i8 4, i8 4, i8 5, i8 5, i8 4, i8 4, i8 4, i8 5, i8 5, i8 5, i8 2, i8 2, i8 11, i8 11, i8 11, i8 19, i8 19, i8 19]
+
+; A missing matrix has no EXR attribute.
+define internal ptr @append_matrix(ptr %p, ptr %attr, i64 %size, ptr %matrix) nounwind {
+entry:
+  %absent = icmp eq ptr %matrix, null
+  br i1 %absent, label %skip, label %write
+skip:
+  ret ptr %p
+write:
+  %data = call ptr @append(ptr %p, ptr %attr, i64 %size)
+  %next = call ptr @append(ptr %data, ptr %matrix, i64 64)
+  ret ptr %next
+}
 
 ; Append an EXR attribute prefix or a complete constant attribute.
 define internal ptr @append(ptr %dst, ptr %src, i64 %len) nounwind alwaysinline {
@@ -531,7 +546,7 @@ done:
   ret void
 }
 
-define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %fp16, i32 %spp) nounwind {
+define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %fp16, i32 %spp, ptr %camera, ptr %ndc) nounwind {
 entry:
   %zlen = alloca i64, align 8
   %ctx = alloca %struct.ExrAuxCtx, align 8
@@ -592,7 +607,8 @@ alloc:
   %rounded = add i64 %h64, 15
   %count = lshr i64 %rounded, 4
   %table_bytes = mul i64 %count, 8
-  %headroom = add i64 %list_cap, 1024
+  ; Reserve 87 bytes for worldToCamera and 84 for worldToNDC.
+  %headroom = add i64 %list_cap, 1195
   %head_cap = add i64 %headroom, %table_bytes
   %buffers = mul i64 %capacity, 3
   %space = add i64 %buffers, 16
@@ -623,7 +639,9 @@ attributes:
   %samples = getelementptr i8, ptr %tp, i64 4
   %sp = call ptr @append(ptr %samples, ptr @samplesPerPixel, i64 24)
   store i32 %spp, ptr %sp, align 1
-  %end = getelementptr i8, ptr %sp, i64 4
+  %tail = getelementptr i8, ptr %sp, i64 4
+  %after_camera = call ptr @append_matrix(ptr %tail, ptr @camera_attr, i64 23, ptr %camera)
+  %end = call ptr @append_matrix(ptr %after_camera, ptr @ndc_attr, i64 20, ptr %ndc)
   br i1 %gb, label %table, label %metadata
 metadata:
   %spec_end = call ptr @append(ptr %end, ptr @specInfo, i64 73)

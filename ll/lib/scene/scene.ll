@@ -159,9 +159,7 @@ declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
-declare void @pbrt_hlbvh_build(ptr, ptr, i32, ptr, i32, ptr, i32)
-declare void @pbrt_kdtree_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr)
-declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32)
+declare i32 @pbrt_bvh_build_config(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare void @pbrt_bvh_free(ptr)
 declare void @pbrt_medium_bake(ptr)
 declare void @pbrt_medium_free(ptr)
@@ -1489,17 +1487,9 @@ build_accel:
   %have_opts = icmp ne ptr %opt_aux, null
   %opts = select i1 %have_opts, ptr %opt_addr, ptr null
   %is_kd = icmp eq i32 %ak, 1
-  br i1 %is_kd, label %build_kd, label %chk_hlbvh
-build_kd:
-  call void @pbrt_kdtree_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %opts)
-  br label %after_accel
-chk_hlbvh:
   %is_hl = icmp eq i32 %ak, 2
-  br i1 %is_hl, label %build_hl, label %build_sah
-build_hl:
-  call void @pbrt_hlbvh_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves)
-  br label %after_accel
-build_sah:
+  br label %sync_prototypes
+sync_prototypes:
   %tex_bvh_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
   %tex_bvh = load ptr, ptr %tex_bvh_p, align 8
   %aux_b_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 42
@@ -1577,16 +1567,18 @@ ld_inst:
   %opt_limit = select i1 %positive, i32 %raw_limit, i32 4
   br label %call_bvh_ex
 call_bvh_ex:
-  %insts = phi ptr [ null, %build_sah ], [ %inst_l, %ld_inst ]
-  %n_insts = phi i32 [ 0, %build_sah ], [ %ninst_l, %ld_inst ]
-  %limit = phi i32 [ 4, %build_sah ], [ %opt_limit, %ld_inst ]
+  %insts = phi ptr [ null, %sync_prototypes ], [ %inst_l, %ld_inst ]
+  %n_insts = phi i32 [ 0, %sync_prototypes ], [ %ninst_l, %ld_inst ]
+  %limit = phi i32 [ 4, %sync_prototypes ], [ %opt_limit, %ld_inst ]
   %large = icmp sgt i32 %limit, 255
   %max_prims = select i1 %large, i32 255, i32 %limit
   %middle = icmp eq i32 %ak, 4
   %equal = icmp eq i32 %ak, 3
   %mode = select i1 %middle, i32 -2, i32 %max_prims
-  %policy = select i1 %equal, i32 -1, i32 %mode
-  %ok_b = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %insts, i32 %n_insts, ptr %tex_bvh, i32 %policy)
+  %split = select i1 %equal, i32 -1, i32 %mode
+  %binary = select i1 %is_hl, i32 -3, i32 %split
+  %policy = select i1 %is_kd, i32 -4, i32 %binary
+  %ok_b = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %insts, i32 %n_insts, ptr %tex_bvh, i32 %policy, ptr %opts)
   %ok_bb = icmp ne i32 %ok_b, 0
   br i1 %ok_bb, label %after_accel, label %ret_fail
 

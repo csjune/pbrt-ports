@@ -528,9 +528,35 @@ done:
   ret i32 %result
 }
 
+; Object placement and alpha cutouts must also work without the SAH builder.
+@bvh_instance_name = private unnamed_addr constant [26 x i8] c"intersection/bvh_instance\00"
+@bvh_instance_src = private unnamed_addr constant [265 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@bvh_alpha_name = private unnamed_addr constant [23 x i8] c"intersection/bvh_alpha\00"
+@bvh_alpha_src = private unnamed_addr constant [267 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
+@hlbvh_instance_name = private unnamed_addr constant [28 x i8] c"intersection/hlbvh_instance\00"
+@hlbvh_instance_src = private unnamed_addr constant [294 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@hlbvh_alpha_name = private unnamed_addr constant [25 x i8] c"intersection/hlbvh_alpha\00"
+@hlbvh_alpha_src = private unnamed_addr constant [296 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
+@kdtree_instance_name = private unnamed_addr constant [29 x i8] c"intersection/kdtree_instance\00"
+@kdtree_instance_src = private unnamed_addr constant [268 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@kdtree_alpha_name = private unnamed_addr constant [26 x i8] c"intersection/kdtree_alpha\00"
+@kdtree_alpha_src = private unnamed_addr constant [270 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
+
 define void @test_intersection() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
+  %bvh_instance = call i32 @edge_scene(ptr @bvh_instance_src, i32 0)
+  call void @lml_test_record(ptr @bvh_instance_name, i32 %bvh_instance)
+  %bvh_alpha = call i32 @edge_scene(ptr @bvh_alpha_src, i32 0)
+  call void @lml_test_record(ptr @bvh_alpha_name, i32 %bvh_alpha)
+  %hlbvh_instance = call i32 @edge_scene(ptr @hlbvh_instance_src, i32 0)
+  call void @lml_test_record(ptr @hlbvh_instance_name, i32 %hlbvh_instance)
+  %hlbvh_alpha = call i32 @edge_scene(ptr @hlbvh_alpha_src, i32 0)
+  call void @lml_test_record(ptr @hlbvh_alpha_name, i32 %hlbvh_alpha)
+  %kdtree_instance = call i32 @edge_scene(ptr @kdtree_instance_src, i32 0)
+  call void @lml_test_record(ptr @kdtree_instance_name, i32 %kdtree_instance)
+  %kdtree_alpha = call i32 @edge_scene(ptr @kdtree_alpha_src, i32 0)
+  call void @lml_test_record(ptr @kdtree_alpha_name, i32 %kdtree_alpha)
   %equal = call i32 @edge_scene(ptr @edge_equal_src, i32 0)
   call void @lml_test_record(ptr @edge_equal_name, i32 %equal)
   %middle = call i32 @edge_scene(ptr @edge_middle_src, i32 1)

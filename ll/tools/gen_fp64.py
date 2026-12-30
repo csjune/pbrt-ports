@@ -3251,12 +3251,13 @@ def patch_accel_extra_ll(text: str) -> str:
         "  %first_64 = zext i32 %first to i64\n  %first_f = bitcast i64 %first_64 to double\n  store double %first_f, ptr %f1, align 8",
         "accel_extra.ll leaf store",
     )
-    s = must_replace(
-        s,
-        "  %first_i = bitcast double %sp_f to i32",
-        "  %first_64 = bitcast double %sp_f to i64\n  %first_i = trunc i64 %first_64 to i32",
-        "accel_extra.ll leaf load",
-    )
+    for name in ("mid", "tid"):
+        s = must_replace(
+            s,
+            f"  %{name} = bitcast double %{name}_bits to i32",
+            f"  %{name}64 = bitcast double %{name}_bits to i64\n  %{name} = trunc i64 %{name}64 to i32",
+            f"accel_extra.ll packed primitive {name}",
+        )
     return s
 
 
@@ -4713,6 +4714,12 @@ def patch_intersection_ll(text: str) -> str:
 
 def patch_bvh_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(
+        s,
+        "  %first_i = bitcast double %sp_f to i32",
+        "  %first_64 = bitcast double %sp_f to i64\n  %first_i = trunc i64 %first_64 to i32",
+        "bvh.ll kd leaf load",
+    )
     s = must_replace(
         s,
         "  %ne = fmul double %nf, f0x3E70000000000000",

@@ -133,6 +133,15 @@
 %struct.CurveRayPrep = type { float, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 ; Primitive reference stored in BVH leaf order: 8 bytes (mesh_id>=0 tri, -1 shape, -2 curve, -3 instance)
 %struct.BVHPrimRef = type { i32, i32 }
+%struct.KdNode = type { i32, float }
+%struct.KdTree = type {
+  ptr, i32, i32,       ; 0:nodes, 1:n_nodes, 2:cap_nodes
+  ptr, i32, i32,       ; 3:prim_indices (i32*), 4:n_indices, 5:cap_indices
+  ptr, i32,            ; 6:prims (BVHPrimRef*), 7:n_prims
+  %struct.Bounds3f     ; 8:world_bounds
+}
+%struct.KdTodo = type { i32, float, float }
+
 ; Build-time primitive info: 32 bytes exact (16B/32B aligned, 2 per cache line!)
 ;   0: pmin_mid (<4 x float>: x=min.x, y=min.y, z=min.z, w=bitcast i32 mesh_id)
 ;   1: pmax_tid (<4 x float>: x=max.x, y=max.y, z=max.z, w=bitcast i32 tri_idx)
@@ -272,8 +281,9 @@ declare i32 @pbrt_curve_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare i32 @pbrt_curve_intersect_hot(ptr, ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
 declare i32 @pbrt_curve_intersect_raw(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
 declare void @pbrt_curve_fill_si(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, float, float, float, %struct.Vec3f, ptr)
-declare i32 @pbrt_kdtree_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
-declare i32 @pbrt_kdtree_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_build_hlbvh(ptr, i32, ptr, ptr, ptr)
+declare ptr @pbrt_build_kdtree(ptr, i32, ptr, ptr, ptr)
+declare { float, float, i1 } @pbrt_ray_box(%struct.Bounds3f, %struct.Vec3f, %struct.Vec3f, float, i1) nounwind memory(none)
 declare void @pbrt_kdtree_free(ptr)
 
 ; ============================================================================
@@ -2048,13 +2058,26 @@ entry:
 
 define dso_local i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures) nounwind {
 entry:
-  %r = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 4)
+  %r = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 4, ptr null)
   ret i32 %r
+}
+
+define dso_local void @pbrt_hlbvh_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves) nounwind {
+entry:
+  %ok = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr null, i32 0, ptr null, i32 -3, ptr null)
+  ret void
+}
+
+define dso_local void @pbrt_kdtree_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves) nounwind {
+entry:
+  %ok = call i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr null, i32 0, ptr null, i32 -4, ptr null)
+  ret void
 }
 
 ; Positive values set the SAH primitive limit. -1 selects equal counts
 ; and -2 selects midpoint splitting, both with a single-primitive stop.
-define dso_local i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 %policy) nounwind {
+; -3 builds an HLBVH and -4 builds a kd-tree using the same inputs.
+define dso_local i32 @pbrt_bvh_build_config(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures, i32 %policy, ptr %settings) nounwind {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %raw_bprims = alloca ptr, align 8
@@ -2205,7 +2228,10 @@ do_build:
   ; Max nodes in binary tree = 2 * tot - 1; +512 headroom enables lock-free parallel task slices (up to 256 tasks)
   %max_nodes0 = shl i64 %tot64, 1
   %max_nodes = add i64 %max_nodes0, 512
-  %node_bytes = mul i64 %max_nodes, ptrtoint (ptr getelementptr (%struct.LinearBVHNode, ptr null, i32 1) to i64)
+  %binary_bytes = mul i64 %max_nodes, ptrtoint (ptr getelementptr (%struct.LinearBVHNode, ptr null, i32 1) to i64)
+  ; A kd-tree keeps a primitive dispatcher context in place of binary nodes.
+  %is_kd = icmp eq i32 %policy, -4
+  %node_bytes = select i1 %is_kd, i64 ptrtoint (ptr getelementptr (%struct.MBVH8Pack, ptr null, i32 1) to i64), i64 %binary_bytes
   %nodes = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %node_bytes)
   %bp_n = icmp eq ptr %bprims, null
   %ord_n = icmp eq ptr %ordered, null
@@ -2371,6 +2397,37 @@ free_empty:
   br label %ret_empty
 
 choose_build:
+  switch i32 %policy, label %choose_binary [
+    i32 -4, label %kd_build
+    i32 -3, label %hl_build
+  ]
+
+kd_build:
+  %kd_wb = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 6
+  %kd_tree = call ptr @pbrt_build_kdtree(ptr %bprims, i32 %pii, ptr %ordered, ptr %settings, ptr %kd_wb)
+  %failed_kd = icmp eq ptr %kd_tree, null
+  br i1 %failed_kd, label %fail_alloc, label %kd_ready
+kd_ready:
+  %kd_raw = load ptr, ptr %raw_bprims, align 8
+  call void @lml_free(ptr %kd_raw)
+  %kd_insts = getelementptr %struct.MBVH8Pack, ptr %nodes, i64 0, i32 8
+  %kd_ni = getelementptr %struct.MBVH8Pack, ptr %nodes, i64 0, i32 9
+  %kd_tex = getelementptr %struct.MBVH8Pack, ptr %nodes, i64 0, i32 10
+  store ptr %instances, ptr %kd_insts, align 8
+  store i32 %ni_c, ptr %kd_ni, align 4
+  store ptr %textures, ptr %kd_tex, align 8
+  br label %install_bvh
+
+hl_build:
+  %hl_nc = call i32 @pbrt_build_hlbvh(ptr %bprims, i32 %pii, ptr %nodes, ptr %ordered, ptr %settings)
+  %failed_hl = icmp eq i32 %hl_nc, 0
+  br i1 %failed_hl, label %fail_alloc, label %hl_ready
+hl_ready:
+  %hl_raw = load ptr, ptr %raw_bprims, align 8
+  call void @lml_free(ptr %hl_raw)
+  br label %install_bvh
+
+choose_binary:
   ; Do not stop early for pure triangles: SAH orders coincident hits
   ; before the final Tri8 collapse. Preserve the worker context layout.
   %big_bvh = icmp sge i32 %pii, 32768
@@ -2968,9 +3025,11 @@ et_next:
   br label %et_loop
 
 install_bvh:
-  %nodes_fin = phi ptr [ %nodes, %run_ser ], [ %par_nodes, %et_loop ]
-  %nc = phi i32 [ %nc_ser, %run_ser ], [ %tot_nc, %et_loop ]
-  %wb = load %struct.Bounds3f, ptr %nodes_fin, align 4
+  %nodes_fin = phi ptr [ %nodes, %run_ser ], [ %par_nodes, %et_loop ], [ %nodes, %kd_ready ], [ %nodes, %hl_ready ]
+  %nc = phi i32 [ %nc_ser, %run_ser ], [ %tot_nc, %et_loop ], [ 0, %kd_ready ], [ %hl_nc, %hl_ready ]
+  %kd = phi ptr [ null, %run_ser ], [ null, %et_loop ], [ %kd_tree, %kd_ready ], [ null, %hl_ready ]
+  %bounds_addr = phi ptr [ %nodes, %run_ser ], [ %par_nodes, %et_loop ], [ %kd_wb, %kd_ready ], [ %nodes, %hl_ready ]
+  %wb = load %struct.Bounds3f, ptr %bounds_addr, align 4
   %f0 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
@@ -2994,9 +3053,24 @@ install_bvh:
   store i32 %n_shapes, ptr %f8, align 4
   store ptr %curves, ptr %f9, align 8
   store i32 %n_curves, ptr %f10, align 4
-  store ptr null, ptr %f11, align 8
+  store ptr %kd, ptr %f11, align 8
+  br i1 %is_kd, label %success, label %upgrade
+
+upgrade:
   ; Collapse binary SAH BVH into 128B CWBVH8 + 288B Tri8Verts + 36B AlphaLane + HotCurve
   call void @mbvh8_upgrade(ptr %bvh, ptr %instances, i32 %ni_c, ptr %textures, i64 %tot_t64)
+  ; The plain binary fallback has no instance or alpha context.
+  %up_count = load i32, ptr %f1, align 4
+  %plain = icmp sge i32 %up_count, 0
+  %need_i = icmp sgt i32 %ni_c, 0
+  %need_t = icmp ne ptr %textures, null
+  %need_pack = or i1 %need_i, %need_t
+  %unsafe_plain = and i1 %plain, %need_pack
+  br i1 %unsafe_plain, label %release_plain, label %success
+release_plain:
+  call void @pbrt_bvh_free(ptr %bvh)
+  ret i32 0
+success:
   ret i32 1
 }
 
@@ -8296,9 +8370,261 @@ fill:
   ret void
 }
 
-define internal i32 @mbvh8_intersect_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+define internal i32 @finish_hit(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, ptr %out_si) nounwind {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
+  %hs_wk_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 1
+  %hs_ht_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
+  %fin_wk = load i32, ptr %hs_wk_p, align 4
+  %is_wtri = icmp eq i32 %fin_wk, 1
+  br i1 %is_wtri, label %build_tri_si, label %chk_wcv
+
+build_tri_si:
+  call void @materialize_tri(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %rd, float %pop_cur_tm, ptr %out_si)
+  ret i32 1
+
+chk_wcv:
+  %is_wcv = icmp eq i32 %fin_wk, 2
+  br i1 %is_wcv, label %build_cv_si, label %chk_wblp
+
+build_cv_si:
+  %f9_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 9
+  %curves_fin = load ptr, ptr %f9_fin, align 8
+  %hs_cid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 8
+  %hs_s_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 9
+  %hs_v_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 10
+  %hs_hw_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 11
+  %hs_nh_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 12
+  %wcid = load i32, ptr %hs_cid_f, align 4
+  %wcs = load float, ptr %hs_s_f, align 4
+  %wcv = load float, ptr %hs_v_f, align 4
+  %wchw = load float, ptr %hs_hw_f, align 4
+  %wcnh = load %struct.Vec3f, ptr %hs_nh_f, align 4
+  %wcid64 = sext i32 %wcid to i64
+  %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  ret i32 1
+
+chk_wblp:
+  %is_wblp = icmp eq i32 %fin_wk, 3
+  br i1 %is_wblp, label %build_blp_si, label %ret_hit
+
+build_blp_si:
+  %f7_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
+  %shapes_fin = load ptr, ptr %f7_fin, align 8
+  %hs_sid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 8
+  %hs_bu_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 9
+  %hs_bv_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 10
+  %wsid = load i32, ptr %hs_sid_f, align 4
+  %wbu = load float, ptr %hs_bu_f, align 4
+  %wbv = load float, ptr %hs_bv_f, align 4
+  %wsid64 = sext i32 %wsid to i64
+  %wshp = getelementptr inbounds %struct.PbrtShape, ptr %shapes_fin, i64 %wsid64
+  call void @pbrt_bilinear_fill_si(ptr %wshp, i32 %wsid, %struct.Vec3f %rd, float %pop_cur_tm, float %wbu, float %wbv, ptr %out_si)
+  ret i32 1
+
+ret_hit:
+  %fin_hit = load i32, ptr %hs_ht_p, align 4
+  ret i32 %fin_hit
+}
+
+; Kd leaf entries index the common primitive table. The generic one-entry
+; leaf path applies the same alpha and instance rules as an ordinary BVH.
+define internal i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si) nounwind {
+entry:
+  %todo = alloca [64 x %struct.KdTodo], align 8
+  %hit_state = alloca %struct.MBVH8HitState, align 16
+  %cv_prep = alloca %struct.CurveRayPrep, align 16
+  %shadow = icmp eq ptr %out_si, null
+  %pack = load ptr, ptr %bvh, align 8
+  %f11 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 11
+  %kd = load ptr, ptr %f11, align 8
+  %kf0 = getelementptr %struct.KdTree, ptr %kd, i64 0, i32 0
+  %kf3 = getelementptr %struct.KdTree, ptr %kd, i64 0, i32 3
+  %kf8 = getelementptr %struct.KdTree, ptr %kd, i64 0, i32 8
+  %nodes = load ptr, ptr %kf0, align 8
+  %pidxs = load ptr, ptr %kf3, align 8
+  %wb = load %struct.Bounds3f, ptr %kf8, align 4
+  %range = call { float, float, i1 } @pbrt_ray_box(%struct.Bounds3f %wb, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, i1 true)
+  %accept = extractvalue { float, float, i1 } %range, 2
+  br i1 %accept, label %init_trav, label %ret0
+
+init_trav:
+  %rt0 = extractvalue { float, float, i1 } %range, 0
+  %rt1 = extractvalue { float, float, i1 } %range, 1
+  %kind_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 1
+  %hit_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
+  %origin_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 16
+  %dir_p = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 17
+  %cv_origin_p = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 3
+  %cv_dir_p = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 4
+  store float %tmax_in, ptr %hit_state, align 4
+  store i32 0, ptr %kind_p, align 4
+  store i32 0, ptr %hit_p, align 4
+  %orig = select i1 %shadow, ptr %cv_origin_p, ptr %origin_p
+  %dir = select i1 %shadow, ptr %cv_dir_p, ptr %dir_p
+  store %struct.Vec3f %ro, ptr %orig, align 4
+  store %struct.Vec3f %rd, ptr %dir, align 4
+  %dx = extractvalue %struct.Vec3f %rd, 0
+  %dy = extractvalue %struct.Vec3f %rd, 1
+  %dz = extractvalue %struct.Vec3f %rd, 2
+  %ix = fdiv float 1.0, %dx
+  %iy = fdiv float 1.0, %dy
+  %iz = fdiv float 1.0, %dz
+  %inv_d = call %struct.Vec3f @pbrt_vec3_make(float %ix, float %iy, float %iz)
+  br label %trav_loop
+
+trav_loop:
+  %node_i = phi i32 [ 0, %init_trav ], [ %next_n, %descend ], [ %pop_n, %pop_ok ]
+  %tmin = phi float [ %rt0, %init_trav ], [ %next_tmin, %descend ], [ %pop_t0, %pop_ok ]
+  %tmax = phi float [ %rt1, %init_trav ], [ %next_tmax, %descend ], [ %pop_t1, %pop_ok ]
+  %sp = phi i32 [ 0, %init_trav ], [ %sp_desc, %descend ], [ %sp_pop, %pop_ok ]
+
+  %best_t = load float, ptr %hit_state, align 4
+  %past = fcmp ugt float %tmin, %best_t
+  ; On a split plane the stack can hold overlapping intervals. A far
+  ; child can precede a closer coplanar sibling.
+  br i1 %past, label %pop_stack, label %load_node
+
+load_node:
+  %ni64 = sext i32 %node_i to i64
+  %nd = getelementptr %struct.KdNode, ptr %nodes, i64 %ni64
+  %f_fl = getelementptr %struct.KdNode, ptr %nd, i64 0, i32 0
+  %f_sp = getelementptr %struct.KdNode, ptr %nd, i64 0, i32 1
+  %fl = load i32, ptr %f_fl, align 4
+  %sp_f = load float, ptr %f_sp, align 4
+  %ax = and i32 %fl, 3
+  %is_leaf = icmp eq i32 %ax, 3
+  br i1 %is_leaf, label %do_leaf, label %do_int
+
+do_int:
+  %above = lshr i32 %fl, 2
+  %below = add i32 %node_i, 1
+  %o_ax = call float @v3_axis(%struct.Vec3f %ro, i32 %ax)
+  %d_ax = call float @v3_axis(%struct.Vec3f %rd, i32 %ax)
+  %id_ax = call float @v3_axis(%struct.Vec3f %inv_d, i32 %ax)
+  %dif_s = fsub float %sp_f, %o_ax
+  %parallel = fcmp oeq float %d_ax, 0.0
+  %mag = call float @llvm.fabs.f32(float %id_ax)
+  %inf = fcmp oeq float %mag, f0x7F800000
+  br i1 %inf, label %slow, label %fast
+slow:
+  %denom = select i1 %parallel, float 1.0, float %d_ax
+  %div = fdiv float %dif_s, %denom
+  %safe = select i1 %parallel, float 0.0, float %div
+  br label %classify
+fast:
+  %mul = fmul float %dif_s, %id_ax
+  br label %classify
+classify:
+  %tplane = phi float [ %safe, %slow ], [ %mul, %fast ]
+
+  %o_lt = fcmp olt float %o_ax, %sp_f
+  %o_eq = fcmp oeq float %o_ax, %sp_f
+  %d_le0 = fcmp ole float %d_ax, 0.0
+  %eq_bl = and i1 %o_eq, %d_le0
+  %bfirst = or i1 %o_lt, %eq_bl
+  %c_first = select i1 %bfirst, i32 %below, i32 %above
+  %c_second = select i1 %bfirst, i32 %above, i32 %below
+
+  ; A parallel ray lying on the plane keeps the full interval on both sides.
+  %on_split = and i1 %parallel, %o_eq
+  %not_split = xor i1 %on_split, true
+  %second_min = select i1 %on_split, float %tmin, float %tplane
+  %first_max = select i1 %on_split, float %tmax, float %tplane
+  %tp_gt = fcmp ogt float %tplane, %tmax
+  %tp_le0 = fcmp ule float %tplane, 0.0
+  %outside = or i1 %tp_gt, %tp_le0
+  %only_first = and i1 %outside, %not_split
+  br i1 %only_first, label %go_first, label %chk_second
+go_first:
+  br label %descend
+
+chk_second:
+  %past_split = fcmp olt float %tplane, %tmin
+  %only_second = and i1 %past_split, %not_split
+  br i1 %only_second, label %go_second, label %push_second
+go_second:
+  br label %descend
+
+push_second:
+  %can_push = icmp slt i32 %sp, 64
+  br i1 %can_push, label %do_push, label %descend
+do_push:
+  %sp64 = sext i32 %sp to i64
+  %td_p = getelementptr [64 x %struct.KdTodo], ptr %todo, i64 0, i64 %sp64
+  %td0 = getelementptr %struct.KdTodo, ptr %td_p, i64 0, i32 0
+  %td1 = getelementptr %struct.KdTodo, ptr %td_p, i64 0, i32 1
+  %td2 = getelementptr %struct.KdTodo, ptr %td_p, i64 0, i32 2
+  store i32 %c_second, ptr %td0, align 4
+  store float %second_min, ptr %td1, align 4
+  store float %tmax, ptr %td2, align 4
+  %sp1 = add i32 %sp, 1
+  br label %descend
+
+descend:
+  %next_n = phi i32 [ %c_first, %go_first ], [ %c_second, %go_second ], [ %c_first, %push_second ], [ %c_first, %do_push ]
+  %next_tmin = phi float [ %tmin, %go_first ], [ %tmin, %go_second ], [ %tmin, %push_second ], [ %tmin, %do_push ]
+  %next_tmax = phi float [ %tmax, %go_first ], [ %tmax, %go_second ], [ %first_max, %push_second ], [ %first_max, %do_push ]
+  %sp_desc = phi i32 [ %sp, %go_first ], [ %sp, %go_second ], [ %sp, %push_second ], [ %sp1, %do_push ]
+  br label %trav_loop
+
+do_leaf:
+  %np_l = lshr i32 %fl, 2
+  %first_i = bitcast float %sp_f to i32
+  br label %leaf_loop
+
+leaf_loop:
+  %li = phi i32 [ 0, %do_leaf ], [ %li1, %leaf_next ]
+  %ldone = icmp sge i32 %li, %np_l
+  br i1 %ldone, label %pop_stack, label %leaf_step
+
+leaf_step:
+  %idx_l = add i32 %first_i, %li
+  %il64 = sext i32 %idx_l to i64
+  %pid_ptr = getelementptr i32, ptr %pidxs, i64 %il64
+  %pid = load i32, ptr %pid_ptr, align 4
+  br i1 %shadow, label %query_p, label %query
+query_p:
+  %any = call i32 @mbvh8_leaf_ext_p_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, float %tmax_in, ptr %cv_prep)
+  %found = icmp ne i32 %any, 0
+  br i1 %found, label %ret1, label %leaf_next
+query:
+  call void @mbvh8_leaf_ext_cold(i32 %pid, i32 32769, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
+  br label %leaf_next
+leaf_next:
+  %li1 = add i32 %li, 1
+  br label %leaf_loop
+
+pop_stack:
+  %empty_s = icmp sle i32 %sp, 0
+  br i1 %empty_s, label %done_leaf, label %pop_ok
+pop_ok:
+  %sp_pop = sub i32 %sp, 1
+  %spp64 = sext i32 %sp_pop to i64
+  %ptd = getelementptr [64 x %struct.KdTodo], ptr %todo, i64 0, i64 %spp64
+  %pt0 = getelementptr %struct.KdTodo, ptr %ptd, i64 0, i32 0
+  %pt1 = getelementptr %struct.KdTodo, ptr %ptd, i64 0, i32 1
+  %pt2 = getelementptr %struct.KdTodo, ptr %ptd, i64 0, i32 2
+  %pop_n = load i32, ptr %pt0, align 4
+  %pop_t0 = load float, ptr %pt1, align 4
+  %pop_t1 = load float, ptr %pt2, align 4
+  br label %trav_loop
+
+done_leaf:
+  br i1 %shadow, label %ret0, label %finish
+finish:
+  %limit = load float, ptr %hit_state, align 4
+  %result = call i32 @finish_hit(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %ro, %struct.Vec3f %rd, float %limit, ptr %out_si)
+  ret i32 %result
+ret1:
+  ret i32 1
+ret0:
+  ret i32 0
+}
+
+define internal i32 @mbvh8_intersect_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
+entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
   %inline_stk = alloca [128 x %struct.MBVH8StackEntry], align 16
@@ -8563,59 +8889,8 @@ finish:
   %final_stk = load ptr, ptr %stack_p, align 8
   %final_cap = load i64, ptr %cap_p, align 8
   call void @mbvh8_stack_release(ptr %final_stk, i64 %final_cap)
-  %fin_wk = load i32, ptr %hs_wk_p, align 4
-  %is_wtri = icmp eq i32 %fin_wk, 1
-  br i1 %is_wtri, label %build_tri_si, label %chk_wcv
-
-build_tri_si:
-  call void @materialize_tri(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %rd, float %pop_cur_tm, ptr %out_si)
-  ret i32 1
-
-chk_wcv:
-  %is_wcv = icmp eq i32 %fin_wk, 2
-  br i1 %is_wcv, label %build_cv_si, label %chk_wblp
-
-build_cv_si:
-  %f9_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 9
-  %curves_fin = load ptr, ptr %f9_fin, align 8
-  %hs_cid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 8
-  %hs_s_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 9
-  %hs_v_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 10
-  %hs_hw_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 11
-  %hs_nh_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 12
-  %hs_cd_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 15
-  %wcid = load i32, ptr %hs_cid_f, align 4
-  %wcs = load float, ptr %hs_s_f, align 4
-  %wcv = load float, ptr %hs_v_f, align 4
-  %wchw = load float, ptr %hs_hw_f, align 4
-  %wcnh = load %struct.Vec3f, ptr %hs_nh_f, align 4
-  %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
-  %wcid64 = sext i32 %wcid to i64
-  %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
-  ret i32 1
-
-chk_wblp:
-  %is_wblp = icmp eq i32 %fin_wk, 3
-  br i1 %is_wblp, label %build_blp_si, label %ret_hit
-
-build_blp_si:
-  %f7_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
-  %shapes_fin = load ptr, ptr %f7_fin, align 8
-  %hs_sid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 8
-  %hs_bu_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 9
-  %hs_bv_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 10
-  %wsid = load i32, ptr %hs_sid_f, align 4
-  %wbu = load float, ptr %hs_bu_f, align 4
-  %wbv = load float, ptr %hs_bv_f, align 4
-  %wsid64 = sext i32 %wsid to i64
-  %wshp = getelementptr inbounds %struct.PbrtShape, ptr %shapes_fin, i64 %wsid64
-  call void @pbrt_bilinear_fill_si(ptr %wshp, i32 %wsid, %struct.Vec3f %rd, float %pop_cur_tm, float %wbu, float %wbv, ptr %out_si)
-  ret i32 1
-
-ret_hit:
-  %fin_hit = load i32, ptr %hs_ht_p, align 4
-  ret i32 %fin_hit
+  %result = call i32 @finish_hit(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, ptr %out_si)
+  ret i32 %result
 }
 
 ; Specialized shadow CWBVH8 traversal: NO t0_arr, 128-entry AoS stack (1 KiB), leaf-first priority, unified inline Tri8!
@@ -10246,7 +10521,7 @@ chk_kd:
   br i1 %use_kd, label %do_kd, label %chk_bin_empty, !prof !0
 
 do_kd:
-  %kdr = tail call i32 @pbrt_kdtree_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
+  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si)
   ret i32 %kdr
 
 chk_bin_empty:
@@ -10289,7 +10564,7 @@ chk_kd_p:
   br i1 %use_kd, label %do_kd_p, label %chk_bin_empty_p, !prof !0
 
 do_kd_p:
-  %kdr = tail call i32 @pbrt_kdtree_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %kdr = tail call i32 @kd_query(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null)
   ret i32 %kdr
 
 chk_bin_empty_p:

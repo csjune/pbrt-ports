@@ -127,11 +127,30 @@ pub inline fn surfaceUnoccluded(
     time: Float,
     ray_count: *i64,
 ) bool {
-    const origin = vm.offsetRayOrigin(p0, err0, n0, Vec3.sub(p1, p0));
-    const target = vm.offsetRayOrigin(p1, err1, n1, Vec3.sub(origin, p1));
-    const segment = Vec3.sub(target, origin);
-    const dist2 = Vec3.lenSq(segment);
-    if (!(dist2 > 0.0) or !math.cfIsfinite(dist2)) return true;
+    const ray = vm.spawnRayTo(p0, err0, n0, time, p1, err1, n1, -1);
+    // Squaring a valid shadow segment can overflow or underflow.
+    if (!math.cfIsfinite(ray.d.x) or !math.cfIsfinite(ray.d.y) or !math.cfIsfinite(ray.d.z) or
+        (ray.d.x == 0 and ray.d.y == 0 and ray.d.z == 0)) return true;
     ray_count.* += 1;
-    return !scene.intersectPAlpha(Ray.init(origin, segment, time, -1), 1.0 - shadow_eps, shapes.alpha_u_hash);
+    return !scene.intersectPAlpha(ray, 1.0 - shadow_eps, shapes.alpha_u_hash);
+}
+
+test "Path and SPPM trace shadow segments whose squared length overflows or underflows" {
+    const t = @import("std").testing;
+    const src =
+        \\Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+        \\WorldBegin
+        \\Shape "trianglemesh" "integer indices" [0 1 2] "point3 P" [-1 -1 0 1 -1 0 0 1 0]
+    ;
+    var scene = try sc.loadSceneString(t.allocator, src, "shadow.pbrt", .{ .quiet = true }, null);
+    defer scene.deinit();
+    const far: Float = if (Float == f32) 0x1p80 else 0x1p560;
+    const zero = Vec3.zero();
+    var rays: i64 = 0;
+    for ([_]Float{ far, 1.0 / far }) |distance| {
+        try t.expect(!surfaceUnoccluded(&scene, Vec3.init(0, 0, -distance), zero, zero, Vec3.init(0, 0, distance), zero, zero, 0, &rays));
+        try t.expect(surfaceUnoccluded(&scene, Vec3.init(2, 0, -distance), zero, zero, Vec3.init(2, 0, distance), zero, zero, 0, &rays));
+    }
+    try t.expect(surfaceUnoccluded(&scene, zero, zero, zero, zero, zero, zero, 0, &rays));
+    try t.expectEqual(@as(i64, 4), rays);
 }

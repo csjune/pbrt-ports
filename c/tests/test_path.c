@@ -807,6 +807,37 @@ static void test_glass_differentials(void) {
     EXPECT_TRUE(!pbrt_si_spawn_ray_diff(&si, &rd, wi, PBRT_BXDF_SPECULAR_TRANS, 1).has_diffs);
 }
 
+/* Both a very long and a very short finite shadow segment cross z=0. */
+static void test_extreme_shadow_segments(void) {
+    const char src[] =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "WorldBegin\n"
+        "Shape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [-1 -1 0 1 -1 0 0 1 0]\n";
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    bool ok = pbrt_scene_build_string(src, sizeof(src) - 1, "shadow.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float far = 0x1p560;
+#else
+    const Float far = 0x1p80f;
+#endif
+    const Vec3f zero = vec3(0, 0, 0);
+    i64 rays = 0;
+    for (int i = 0; i < 2; ++i) {
+        Float d = i ? PBRT_F(1.0) / far : far;
+        EXPECT_TRUE(!pbrt_surface_unoccluded(&scene, vec3(0, 0, -d), zero, zero,
+                                             vec3(0, 0, d), zero, zero, 0, &rays));
+        EXPECT_TRUE(pbrt_surface_unoccluded(&scene, vec3(2, 0, -d), zero, zero,
+                                            vec3(2, 0, d), zero, zero, 0, &rays));
+    }
+    EXPECT_TRUE(pbrt_surface_unoccluded(&scene, zero, zero, zero, zero, zero, zero, 0, &rays));
+    EXPECT_TRUE(rays == 4);
+    pbrt_scene_destroy(&scene);
+}
+
 /* Rounding the MIS ratio first or regrouping emitted light changes
  * these results in both FP32 and FP64. Delta lights use weight one. */
 static void test_path_mis_order(void) {
@@ -932,6 +963,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-A C23 Path / VolPath / SimplePath / SimpleVolPath / AO / RandomWalk Test Suite ===\n");
 
     if (!filter || c_streq(filter, "glass")) {
+        TEST_RUN(extreme_shadow_segments);
         TEST_RUN(path_mis_order);
         TEST_RUN(glass_surface_weight);
         TEST_RUN(glass_differentials);

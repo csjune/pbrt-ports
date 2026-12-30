@@ -89,14 +89,13 @@ static inline bool pbrt_surface_unoccluded(const PbrtScene *scene,
                                            Vec3f p0, Vec3f err0, Vec3f n0,
                                            Vec3f p1, Vec3f err1, Vec3f n1,
                                            Float time, i64 *ray_count) {
-    Vec3f origin = pbrt_offset_ray_origin(p0, err0, n0, v3_sub(p1, p0));
-    Vec3f target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(origin, p1));
-    Vec3f segment = v3_sub(target, origin);
-    Float dist2 = v3_len_sq(segment);
-    if (!(dist2 > PBRT_F(0.0)) || !cf_isfinite(dist2)) return true;
+    Ray ray = pbrt_spawn_ray_to(p0, err0, n0, time, p1, err1, n1, -1);
+    /* Squaring a valid shadow segment can overflow or underflow. */
+    if (!cf_isfinite(ray.d.x) || !cf_isfinite(ray.d.y) || !cf_isfinite(ray.d.z) ||
+        (ray.d.x == 0 && ray.d.y == 0 && ray.d.z == 0))
+        return true;
     ++(*ray_count);
-    return !pbrt_scene_intersect_p(scene, ray_make(origin, segment, time, -1),
-                                   PBRT_F(1.0) - PBRT_SHADOW_EPS, PBRT_ALPHA_U_HASH);
+    return !pbrt_scene_intersect_p(scene, ray, PBRT_F(1.0) - PBRT_SHADOW_EPS, PBRT_ALPHA_U_HASH);
 }
 
 /* P5-A: Path, VolPath, SimplePath, SimpleVolPath, AO, RandomWalk (src/integrators/path.c) */

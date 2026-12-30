@@ -470,7 +470,7 @@ fn explicit_window_resize() -> bool {
     return valid
 }
 
-fn camera_vertex(sc: usize, ray: rec.Ray, has_density: bool) -> bool {
+fn camera_vertex(sc: usize, ray: rec.Ray, cos_theta: f32) -> bool {
     let film = sc + layout.PBRT_SCENE_FILM
     let cam = sc + layout.PBRT_SCENE_CAMERA
     let pp = mem.stack(4, 8)
@@ -478,8 +478,13 @@ fn camera_vertex(sc: usize, ray: rec.Ray, has_density: bool) -> bool {
     let path = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
     let we = bdpt.bdpt_camera_we(cam, film, ray.time, ray.origin, ray.direction, 0)
     bdpt.bdpt_camera_pdf_we(cam, film, ray.time, ray.origin, ray.direction, pp, pd)
-    if has_density {
-        if !(we > 0.0 && mem.load_f32(pp) > 0.0 && mem.load_f32(pd) > 0.0) {
+    if cos_theta > 0.0 {
+        // The optical axis still projects to the film center after scaling.
+        // Check the complete pinhole importance and directional density.
+        let th = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
+        let area = 4.0 * (32.0 / 24.0) * th * th
+        let c3 = cos_theta * cos_theta * cos_theta
+        if !near(we * area * c3 * cos_theta, 1.0) || mem.load_f32(pp) != 1.0 || !near(mem.load_f32(pd) * area * c3, 1.0) {
             return false
         }
     } else if we != 0.0 || mem.load_f32(pp) != 0.0 || mem.load_f32(pd) != 0.0 {
@@ -491,13 +496,13 @@ fn camera_vertex(sc: usize, ray: rec.Ray, has_density: bool) -> bool {
     return count == 1 && mem.load_i32(path + layout.BDPT_VERTEX_DELTA) == 0
 }
 
-fn perspective_support(sc: usize, time: f32, z: f32, has_density: bool) -> bool {
+fn perspective_support(sc: usize, time: f32, z: f32) -> bool {
     let cam = sc + layout.PBRT_SCENE_CAMERA
     let pf = rec.Vec2f { x: 16.0, y: 12.0 }
     let lens = rec.Vec2f { x: 0.5, y: 0.5 }
     let ray = camera.camera_generate_ray(cam, pf, lens, time)
     let reverse = rec.Ray { origin: ray.origin, direction: mat.vec3_neg(ray.direction), time: ray.time, medium: ray.medium }
-    return near(ray.direction.z, z) && camera_vertex(sc, ray, has_density) && camera_vertex(sc, reverse, false)
+    return near(ray.direction.z, z) && camera_vertex(sc, ray, z * z) && camera_vertex(sc, reverse, 0.0)
 }
 
 fn scaled_camera_importance() -> bool {
@@ -506,14 +511,15 @@ fn scaled_camera_importance() -> bool {
     let motion = mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nActiveTransform EndTime\nScale 1.25 0.75 2\nActiveTransform All\nCamera \"perspective\" \"float fov\" 45\nWorldBegin\n")
     var valid = read_scene(sc, motion)
     // Scale acts on camera-from-world. The inverse endpoint maps
-    // (0, 0, 1) to (0, 0, 0.5), below the camera's angular support.
-    valid = valid && perspective_support(sc, 0.0, 1.0, true)
-    valid = valid && perspective_support(sc, 0.5, 0.75, false)
-    valid = valid && perspective_support(sc, 1.0, 0.5, false)
+    // (0, 0, 1) to (0, 0, 0.5). The ray and forward axis both carry
+    // that scale, so their dot product is 0.25, still inside the raster.
+    valid = valid && perspective_support(sc, 0.0, 1.0)
+    valid = valid && perspective_support(sc, 0.5, 0.75)
+    valid = valid && perspective_support(sc, 1.0, 0.5)
     scene.scene_free(sc)
     scene.scene_init(sc)
     let still = mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nScale 1.25 0.75 2\nCamera \"perspective\" \"float fov\" 45\nWorldBegin\n")
-    valid = valid && read_scene(sc, still) && perspective_support(sc, 0.5, 0.5, false)
+    valid = valid && read_scene(sc, still) && perspective_support(sc, 0.5, 0.5)
     scene.scene_free(sc)
     return valid
 }

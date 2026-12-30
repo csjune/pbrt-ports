@@ -31,7 +31,7 @@ class CaseTests(unittest.TestCase):
                 'texture': 147, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
-                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 28,
+                'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 33,
                 'edge': 12, 'slab': 72, 'instance': 36, 'instance-depth': 2, 'curve': 108, 'displacement': 5,
                 'tie': 133, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
@@ -193,7 +193,15 @@ class CaseTests(unittest.TestCase):
                                          c.contrast)
                 elif c.name.startswith('mix/filtered/'):
                     self.assertEqual(set(dict(c.files)), {'mask.png', 'solid.png'})
-                    self.assertIn(f'Integrator "{c.name.split("/")[-1]}"', c.text)
+                    mode = c.name.split('/')[-1]
+                    self.assertEqual('--wavefront' in c.flags, 'wavefront' in mode)
+                    self.assertEqual('MediumInterface "fog" "fog"' in c.text, mode.endswith('-medium'))
+                    self.assertEqual('["third" "filtered"]' in c.text, mode.startswith('nested-'))
+                    self.assertEqual('Camera "orthographic"' in c.text, mode.startswith('orthographic-'))
+                    expected = mode
+                    if 'wavefront' in mode:
+                        expected = 'volpath' if mode.endswith('-medium') else 'path'
+                    self.assertIn(f'Integrator "{expected}"', c.text)
                     self.assertEqual(c.text.replace('mask.png', 'solid.png'), c.control)
                     self.assertEqual(c.text.replace('4096', '1'), c.contrast)
                 elif c.contrast:
@@ -331,7 +339,7 @@ class CaseTests(unittest.TestCase):
 
     def test_pattern_matching(self):
         chosen = select(cases(), ['mix/*', 'mix/amount/*'])
-        self.assertEqual(len(chosen), 28)
+        self.assertEqual(len(chosen), 33)
         with self.assertRaisesRegex(ValueError, 'typo'):
             select(cases(), ['mix/*', 'typo'])
         with self.assertRaises(ValueError):

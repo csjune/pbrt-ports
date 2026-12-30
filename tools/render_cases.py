@@ -1160,20 +1160,34 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "density"'''
     # rounds to byte 128. A zero footprint instead sees individual checks.
     rows = b''.join(b'\0' + bytes(255 * ((x + y) & 1) for x in range(8)) for y in range(8))
     files = (('mask.png', png(8, 8, 1, rows)), ('solid.png', png(1, 1, 1, b'\0\x80')))
-    for mode in ('path', 'volpath', 'simplepath', 'randomwalk'):
+    for mode in ('path', 'volpath', 'simplepath', 'randomwalk', 'wavefront', 'wavefront-medium',
+                 'nested-wavefront', 'nested-wavefront-medium', 'orthographic-wavefront'):
+        wave = 'wavefront' in mode
+        medium = mode.endswith('-medium')
+        integrator = ('volpath' if medium else 'path') if wave else mode
+
         def masked(spec):
-            text = mix_scene(f'''Texture "mask" "float" {spec}
-Material "mix" "string materials" ["ab" "c"] "texture amount" "mask"''')
+            pair = '"string materials" ["ab" "c"] "texture amount" "mask"'
+            choice = f'Material "mix" {pair}'
+            if mode.startswith('nested-'):
+                choice = (f'MakeNamedMaterial "filtered" "string type" "mix" {pair}\n'
+                          'Material "mix" "string materials" ["third" "filtered"] "float amount" 1')
+            text = mix_scene(f'Texture "mask" "float" {spec}\n{choice}')
+            if medium:
+                text = text.replace('Camera "perspective"',
+                                    FOG + '\nMediumInterface "fog" "fog"\nCamera "perspective"')
+            if mode.startswith('orthographic-'):
+                text = text.replace('Camera "perspective" "float fov" 36', 'Camera "orthographic"')
             # A random walk cannot hit the zero-width distant source.
             if mode == 'randomwalk':
                 text = text.replace('"distant" "point3 from" [0 0 -1] "point3 to" [0 0 0]',
                                     '"infinite"')
-            return text.replace('Integrator "path"', f'Integrator "{mode}"')
+            return text.replace('Integrator "path"', f'Integrator "{integrator}"')
 
         mask = ('"imagemap" "string filename" "mask.png" "string encoding" "linear" '
                 '"string filter" "trilinear" "float uscale" 4096 "float vscale" 4096')
         yield Case(f'mix/filtered/{mode}', masked(mask),
-                   flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'),
+                   flags=('--disable-pixel-jitter', '--disable-wavelength-jitter') + (WAVE if wave else ()),
                    size=(96, 64), replay=True, files=files,
                    control=masked(mask.replace('mask.png', 'solid.png')),
                    contrast=masked(mask.replace('4096', '1')))

@@ -245,6 +245,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
+                                             'mix': ('mix footprint', 'Mix mask filtering'),
                                              'spectrum': ('spectrum', 'Spectrum'),
                                              'conductor': ('reflectance', 'Reflectance'),
                                              'terminal': ('final surface', 'Dispersion'),

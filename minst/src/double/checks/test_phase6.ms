@@ -2361,6 +2361,39 @@ fn check_dim_portal() {
     p6_check(q.pdf == 8.0 as f64 / jac)
 }
 
+fn mis_unit_sample(ctx: usize) -> f64 {
+    return 0.5
+}
+
+fn mis_edge_sample(ctx: usize) -> rec.Vec2f {
+    return rec.Vec2f { x: 0.0, y: 0.3125 }
+}
+
+// This endpoint used to lose all its direct sampling probability on a
+// direction-to-UV round trip. The selected proposal must survive unchanged.
+fn check_sampled_portal(sc: usize, ls: usize, light: usize, cam: usize, le: usize, h: f64, b: f64, eps: f64) {
+    let image_data = mem.stack(layout.PBRT_IMAGE_SIZE, 16)
+    let raster = mem.stack(layout.VEC2F_SIZE, 8)
+    let has_raster = mem.stack(4, 4)
+    mem.fill(image_data, 0, layout.PBRT_IMAGE_SIZE)
+    mem.store_usize(light + layout.PBRT_LIGHT_AUX, image_data)
+    mem.store_f64(light + layout.PBRT_LIGHT_SCALE, 1.0)
+    mem.store_f64(light + layout.PBRT_LIGHT_P0, 1.0)
+    let ref = linalg_shims.vec3_make(0.0, -1.0, -0.5)
+    let x = cam + layout.BDPT_VERTEX_SIZE
+    codec.write_vec3f(x + layout.BDPT_VERTEX_POSITION, ref)
+    codec.write_f64x4(x + layout.BDPT_VERTEX_BETA, rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })
+    let lams = rec.F64x4 { x: 500.0, y: 500.0, z: 500.0, w: 500.0 }
+    let draw = lights.portal_sample(light, ref, mis_edge_sample(0), lams, false)
+    let d = draw.pdf
+    let wi = linalg_shims.vec3_normalize(linalg_shims.vec3_sub(draw.point, ref))
+    let e = lights.light_infinite_origin_pdf(light, rec.zero_vec3f(), wi)
+    let actual = bdpt.bdpt_connect_ex(sc, ls, lams, le, cam, 1, 2, 0, mem.function(mis_unit_sample), mem.function(mis_edge_sample), raster, has_raster, 0)
+    let expected = draw.radiance.x * b / (d + b + e * h)
+    p6_check(d > 0.0 && e > 0.0 && expected > 0.0)
+    p6_check(p6_near(actual.x, expected, eps))
+}
+
 // Camera, two isotropic medium vertices Y and X, then an escaped ray.
 // All squared distances are one except |camera - Y|^2 = 1/4. Compare all
 // four MIS strategies to their independent path densities, including the
@@ -2441,6 +2474,24 @@ fn check_portal_mis(portal_light: usize, centered: bool, mixed: bool) {
     p6_check(p6_near(w0 + w1 + w2 + w3, 1.0 as f64, eps))
     p6_check(mem.load_f64(le + layout.BDPT_VERTEX_PDF_REVERSE) == b)
     p6_check(mem.load_f64(ce + layout.BDPT_VERTEX_PDF_REVERSE) == 0.0)
+    // D > 0 remains possible even when E/D underflows. With E = 1/max
+    // the ratio b/E is finite, isolating the vanishing correction.
+    let large = mem.f64_from_bits(0x7fefffffffffffff)
+    mem.store_f64(le + layout.BDPT_VERTEX_PDF_FORWARD, 1.0 as f64 / large)
+    let bright = bdpt.bdpt_mis_weight(sc, ls, le, cam, le, 1, 3, lams, k, 0.0, large)
+    p6_check(bright == 1.0)
+    mem.store_f64(le + layout.BDPT_VERTEX_PDF_FORWARD, e)
+    if !centered && !mixed {
+        // Here D=0. A delta neighbor excludes both other alternatives.
+        // The first ri overflows, so adding ri * 0 would produce NaN.
+        mem.store_f64(ce + layout.BDPT_VERTEX_PDF_FORWARD, mem.f64_from_bits(1))
+        mem.store_i32(cy + layout.BDPT_VERTEX_DELTA, 1)
+        let only = bdpt.bdpt_mis_weight(sc, ls, le, cam, 0, 0, 4, lams, k, 0.0, -1.0)
+        p6_check(only == 1.0)
+    }
+    if centered && !mixed {
+        check_sampled_portal(sc, ls, lights_data, cam, le, h, b, eps)
+    }
 }
 
 fn check_portal_emission() {

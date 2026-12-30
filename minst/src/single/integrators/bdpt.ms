@@ -2213,11 +2213,25 @@ fn portal_endpoint(sc: usize, endpoint: usize) -> bool {
     return false
 }
 
+// A valid factor may underflow to zero. Test D itself for support.
+type DirectRatio {
+    possible: bool
+    factor: f32
+}
+
 // Only the s=1 technique uses the direct density D. All other strategies
 // keep the original emission density E in the chain of probability ratios.
-fn portal_ratio(sc: usize, power_ls: usize, light_verts: usize, pt: usize, ptm: usize, s: i32, lams: rec.F32x4) -> f32 {
+fn portal_ratio(sc: usize, power_ls: usize, light_verts: usize, pt: usize, ptm: usize, sampled: usize, s: i32, lams: rec.F32x4, direct_pdf: f32) -> DirectRatio {
+    let neutral = DirectRatio { possible: true, factor: 1.0 }
+    let excluded = DirectRatio { possible: false, factor: 1.0 }
+    if s == 1 {
+        if direct_pdf < 0.0 { return neutral }
+        if !(direct_pdf > 0.0) { return excluded }
+        let e = remap0(mem.load_f32(sampled + layout.BDPT_VERTEX_PDF_FORWARD))
+        return DirectRatio { possible: true, factor: e / direct_pdf }
+    }
     let endpoint = if s == 0 { pt } else { light_verts }
-    if !portal_endpoint(sc, endpoint) { return 1.0 }
+    if !portal_endpoint(sc, endpoint) { return neutral }
     var receiver = ptm
     var wi = rec.zero_vec3f()
     var emission: f32 = 0.0
@@ -2240,7 +2254,8 @@ fn portal_ratio(sc: usize, power_ls: usize, light_verts: usize, pt: usize, ptm: 
     }
     let ref = bdpt_light_origin(sc, receiver, lams)
     let direct = infinite_mixture(sc, power_ls, ref, wi, false, -1, 0.0)
-    return direct / remap0(emission)
+    if !(direct > 0.0) { return excluded }
+    return DirectRatio { possible: true, factor: direct / remap0(emission) }
 }
 
 pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F32x4, splat_sc: f32, camera_pdf: f32, direct_pdf: f32) -> f32 {
@@ -2337,15 +2352,8 @@ pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts
     } else {
         saved_qsm_pr = 0.0 as f32
     }
-    var ratio: f32 = 1.0
-    if is_s1 {
-        if direct_pdf >= 0.0 {
-            let emission = remap0(mem.load_f32(sampled + layout.BDPT_VERTEX_PDF_FORWARD))
-            ratio = if direct_pdf > 0.0 { emission / direct_pdf } else { 0.0 as f32 }
-        }
-    } else {
-        ratio = portal_ratio(sc, power_ls, light_verts, pt, ptm, s, lams)
-    }
+    let correction = portal_ratio(sc, power_ls, light_verts, pt, ptm, sampled, s, lams, direct_pdf)
+    let ratio = correction.factor
     var ci: i32 = tm1
     var ri_c: f32 = 1.0 as f32
     var sum_c: f32 = 0.0 as f32
@@ -2375,7 +2383,7 @@ pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts
         let both_nd: bool = nd0 && (cvm_d == 0)
         let direct_alt = s == 0 && ci == tm1
         let term = if direct_alt { ri_c2 * ratio } else { ri_c2 }
-        let sum_c1: f32 = if both_nd && (!direct_alt || ratio > 0.0) { sum_c + term } else { sum_c }
+        let sum_c1: f32 = if both_nd && (!direct_alt || correction.possible) { sum_c + term } else { sum_c }
         let ci_next: i32 = ci - 1
         ci = ci_next
         ri_c = ri_c2
@@ -2404,7 +2412,7 @@ pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts
         let lboth: bool = lnd0 && !dl_prev_b
         let direct_alt = li == 1
         let term = if direct_alt { ri_l1 * ratio } else { ri_l1 }
-        let sum_l1: f32 = if lboth && (!direct_alt || ratio > 0.0) { sum_l + term } else { sum_l }
+        let sum_l1: f32 = if lboth && (!direct_alt || correction.possible) { sum_l + term } else { sum_l }
         let li_next: i32 = li - 1
         li = li_next
         ri_l = ri_l1
@@ -2413,7 +2421,7 @@ pub fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts
     let corrected = if is_s1 { sum_l * ratio } else { sum_l }
     let sum_fin: f32 = if is_t1 { corrected * splat_sc } else { corrected }
     let w_raw: f32 = 1.0 as f32 / (1.0 as f32 + sum_fin)
-    let w_fin: f32 = if (w_raw - w_raw) == 0.0 as f32 && (!is_s1 || ratio > 0.0) { w_raw } else { 0.0 as f32 }
+    let w_fin: f32 = if (w_raw - w_raw) == 0.0 as f32 && (!is_s1 || correction.possible) { w_raw } else { 0.0 as f32 }
     if has_qsm {
         mem.store_f32(qsm + layout.BDPT_VERTEX_PDF_REVERSE, saved_qsm_pr)
     }

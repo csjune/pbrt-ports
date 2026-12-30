@@ -4046,6 +4046,66 @@ entry:
 
 declare hidden float @pbrt_bdpt_mis_weight(ptr, ptr, ptr, ptr, ptr, i32, i32, <4 x float>, float, float, float)
 
+declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1)
+declare <4 x float> @pbrt_bdpt_connect_ex(ptr, ptr, <4 x float>, ptr, ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, i32)
+declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
+
+define internal float @mis_unit_sample(ptr %ctx) nounwind memory(none) {
+entry:
+  ret float 0.5
+}
+
+define internal %struct.Vec2f @mis_edge_sample(ptr %ctx) nounwind memory(none) {
+entry:
+  ret %struct.Vec2f { float 0.0, float 0.3125 }
+}
+
+; The selected proposal must retain its direct sampling probability even
+; when a direction-to-UV round trip loses a sample on the edge.
+define internal void @check_sampled_portal(ptr %sc, ptr %ls, ptr %light, ptr %cam, ptr %le, float %h, float %b, float %eps) nounwind {
+entry:
+  %image = alloca %struct.PbrtImage, align 16
+  %raster = alloca %struct.Vec2f, align 8
+  %has_raster = alloca i32, align 4
+  store %struct.PbrtImage zeroinitializer, ptr %image, align 16
+  %aux = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %scale = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %radius = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  store ptr %image, ptr %aux, align 8
+  store float 1.0, ptr %scale, align 4
+  store float 1.0, ptr %radius, align 4
+  %ref = insertvalue %struct.Vec3f { float 0.0, float -1.0, float 0.0 }, float -0.5, 2
+  %p = getelementptr %struct.BDPTVertex, ptr %cam, i64 1, i32 7
+  %beta = getelementptr %struct.BDPTVertex, ptr %cam, i64 1, i32 4
+  store %struct.Vec3f %ref, ptr %p, align 4
+  store <4 x float> splat (float 1.0), ptr %beta, align 16
+  %u = call %struct.Vec2f @mis_edge_sample(ptr null)
+  %draw = call %struct.LightLiSample @pbrt_portal_sample(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, <4 x float> splat (float 500.0), i1 false)
+  %radiance = extractvalue %struct.LightLiSample %draw, 0
+  %L = extractelement <4 x float> %radiance, i32 0
+  %d = extractvalue %struct.LightLiSample %draw, 2
+  %point = extractvalue %struct.LightLiSample %draw, 3
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %point, %struct.Vec3f %ref)
+  %wi = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %delta)
+  %e = call float @pbrt_light_infinite_origin_pdf(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi)
+  %actual = call <4 x float> @pbrt_bdpt_connect_ex(ptr %sc, ptr %ls, <4 x float> splat (float 500.0), ptr %le, ptr %cam, i32 1, i32 2, ptr null, ptr @mis_unit_sample, ptr @mis_edge_sample, ptr %raster, ptr %has_raster, i32 0)
+  %value = extractelement <4 x float> %actual, i32 0
+  %n = fmul float %L, %b
+  %d01 = fadd float %d, %b
+  %d2 = fmul float %e, %h
+  %den = fadd float %d01, %d2
+  %expected = fdiv float %n, %den
+  %ok_d = fcmp ogt float %d, 0.0
+  %ok_e = fcmp ogt float %e, 0.0
+  %ok_expected = fcmp ogt float %expected, 0.0
+  %agree = call i1 @p6_near(float %value, float %expected, float %eps)
+  call void @p6_check(i1 %ok_d)
+  call void @p6_check(i1 %ok_e)
+  call void @p6_check(i1 %ok_expected)
+  call void @p6_check(i1 %agree)
+  ret void
+}
+
 ; Camera, two isotropic medium vertices Y and X, then an escaped ray.
 ; All squared distances are one except |camera - Y|^2 = 1/4. Compare all
 ; four MIS strategies to their independent path densities, including the
@@ -4166,6 +4226,39 @@ entry:
   %cr_ok = fcmp oeq float %cr, 0.0
   call void @p6_check(i1 %lr_ok)
   call void @p6_check(i1 %cr_ok)
+  ; D > 0 remains possible even when E/D underflows. Choose 1/max
+  ; for E so b/E is finite, isolating the vanishing correction.
+  %large = call float @lml_next_float_down(float f0x7F800000)
+  %small = fdiv float 1.0, %large
+  %le_pdf = getelementptr %struct.BDPTVertex, ptr %le, i64 0, i32 5
+  store float %small, ptr %le_pdf, align 4
+  %bright = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr %le, i32 1, i32 3, <4 x float> zeroinitializer, float 0.0, float %k, float %large)
+  %bright_ok = fcmp oeq float %bright, 1.0
+  call void @p6_check(i1 %bright_ok)
+  store float %e, ptr %le_pdf, align 4
+  %single = xor i1 %mixed, true
+  %shifted = xor i1 %centered, true
+  %excluded = and i1 %single, %shifted
+  br i1 %excluded, label %overflow, label %consider_sample
+overflow:
+  ; Here D=0. A delta neighbor excludes both other alternatives. The
+  ; first ri overflows, so adding ri * 0 would incorrectly produce NaN.
+  %min = call float @lml_next_float_up(float 0.0)
+  %ce_pdf = getelementptr %struct.BDPTVertex, ptr %ce, i64 0, i32 5
+  %delta = getelementptr %struct.BDPTVertex, ptr %cy, i64 0, i32 1
+  store float %min, ptr %ce_pdf, align 4
+  store i32 1, ptr %delta, align 4
+  %only = call float @pbrt_bdpt_mis_weight(ptr %sc, ptr %ls, ptr %le, ptr %cam, ptr null, i32 0, i32 4, <4 x float> zeroinitializer, float 0.0, float %k, float -1.0)
+  %only_ok = fcmp oeq float %only, 1.0
+  call void @p6_check(i1 %only_ok)
+  br label %done
+consider_sample:
+  %draw = and i1 %centered, %single
+  br i1 %draw, label %sample_edge, label %done
+sample_edge:
+  call void @check_sampled_portal(ptr %sc, ptr %ls, ptr %lights, ptr %cam, ptr %le, float %h, float %b, float %eps)
+  br label %done
+done:
   ret void
 }
 

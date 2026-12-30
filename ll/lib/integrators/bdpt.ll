@@ -3715,14 +3715,14 @@ no:
 }
 
 ; Only the s=1 technique uses D. Keep E in the chain of probability ratios.
-define internal float @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf) nounwind {
+define internal { i1, float } @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf) nounwind {
 entry:
   %temp = alloca %struct.BDPTVertex, align 32
   %s1 = icmp eq i32 %s, 1
   br i1 %s1, label %current, label %alternative
 current:
-  %active = fcmp oge float %direct_pdf, 0.0
-  br i1 %active, label %check_pdf, label %none
+  %inactive = fcmp olt float %direct_pdf, 0.0
+  br i1 %inactive, label %none, label %check_pdf
 check_pdf:
   %valid = fcmp ogt float %direct_pdf, 0.0
   br i1 %valid, label %selected, label %zero
@@ -3731,7 +3731,8 @@ selected:
   %pf = load float, ptr %pfp, align 4
   %pdf = call float @remap0(float %pf)
   %inverse = fdiv float %pdf, %direct_pdf
-  ret float %inverse
+  %selected_ratio = insertvalue { i1, float } { i1 true, float 0.0 }, float %inverse, 1
+  ret { i1, float } %selected_ratio
 alternative:
   %s0 = icmp eq i32 %s, 0
   %endpoint = select i1 %s0, ptr %pt, ptr %light_verts
@@ -3773,12 +3774,17 @@ evaluate:
   %e = call float @remap0(float %raw)
   %ref = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %sc, ptr %receiver, <4 x float> %lams)
   %d = call float @infinite_mixture(ptr %sc, ptr %power_ls, %struct.Vec3f %ref, %struct.Vec3f %wi, i1 false, i32 -1, float 0.0)
+  %positive = fcmp ogt float %d, 0.0
+  br i1 %positive, label %divide, label %zero
+divide:
   %ratio = fdiv float %d, %e
-  ret float %ratio
+  %other_ratio = insertvalue { i1, float } { i1 true, float 0.0 }, float %ratio, 1
+  ret { i1, float } %other_ratio
 none:
-  ret float 1.0
+  ret { i1, float } { i1 true, float 1.0 }
 zero:
-  ret float 0.0
+  ; D=0 removes the strategy. Keep a neutral factor even for infinite ri.
+  ret { i1, float } { i1 false, float 1.0 }
 }
 
 define hidden float @pbrt_bdpt_mis_weight(ptr readonly captures(none) %sc, ptr readonly captures(none) %power_ls, ptr captures(none) %light_verts, ptr captures(none) %cam_verts, ptr captures(none) %sampled, i32 %s, i32 %t, <4 x float> %lams, float %camera_pdf, float %splat_sc, float %direct_pdf) nounwind {
@@ -3903,8 +3909,10 @@ upd_qsm_pr:
 after_qsm_pr:
   %saved_qsm_pr = phi float [ 0.0, %after_qs_pr ], [ %bak_qsm_pr, %upd_qsm_pr ]
 
-  %ratio = call float @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf)
-  %nonzero = fcmp ogt float %ratio, 0.0
+  %correction = call { i1, float } @portal_ratio(ptr %sc, ptr %power_ls, ptr %light_verts, ptr %pt, ptr %ptm, ptr %sampled, i32 %s, <4 x float> %lams, float %direct_pdf)
+  ; E/D may underflow to zero even for a valid direct sample.
+  %direct_possible = extractvalue { i1, float } %correction, 0
+  %ratio = extractvalue { i1, float } %correction, 1
   %s0 = icmp eq i32 %s, 0
 
   ; Camera subpath loop: for i = t-1 down to 1 (only runs when t >= 2, so is_t1 is always false)
@@ -3942,7 +3950,7 @@ cam_step:
   %direct_c = and i1 %s0, %at_end
   %weighted_c = fmul float %ri_c2, %ratio
   %term_c = select i1 %direct_c, float %weighted_c, float %ri_c2
-  %valid_c = select i1 %direct_c, i1 %nonzero, i1 true
+  %valid_c = select i1 %direct_c, i1 %direct_possible, i1 true
   %add_c = and i1 %both_nd, %valid_c
   %sum_ca = fadd float %sum_c, %term_c
   %sum_c1 = select i1 %add_c, float %sum_ca, float %sum_c
@@ -3990,7 +3998,7 @@ dl_join:
   %direct_l = icmp eq i32 %li, 1
   %weighted_l = fmul float %ri_l1, %ratio
   %term_l = select i1 %direct_l, float %weighted_l, float %ri_l1
-  %valid_l = select i1 %direct_l, i1 %nonzero, i1 true
+  %valid_l = select i1 %direct_l, i1 %direct_possible, i1 true
   %add_l = and i1 %lboth, %valid_l
   %sum_la = fadd float %sum_l, %term_l
   %sum_l1 = select i1 %add_l, float %sum_la, float %sum_l
@@ -4007,7 +4015,7 @@ finish_sum:
   ; Guard NaN/Inf -> 0
   %sw = fsub float %w_raw, %w_raw
   %finite = fcmp oeq float %sw, 0.0
-  %possible = select i1 %is_s1, i1 %nonzero, i1 true
+  %possible = select i1 %is_s1, i1 %direct_possible, i1 true
   %w_ok = and i1 %finite, %possible
   %w_fin = select i1 %w_ok, float %w_raw, float 0.0
 

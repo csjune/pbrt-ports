@@ -73,7 +73,8 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
                     }
                     4 => {
                         let k: f64 = procedural.eval_child_float(texs, b, b0.x, p, n, uv, footprint, face_idx, tid)
-                        if k == 0.0 {
+                        let invert = procedural.scale_inverts(d)
+                        if k == 0.0 && !invert {
                             return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                         }
                         if a as u32 < tid as u32 {
@@ -92,7 +93,7 @@ pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, 
                                 if visit_scale_rgb {
                                     let image_space: usize = spectrum.rgb_source_space(child_ptr + layout.PBRT_TEXTURE_RGB_SPACE)
                                     let raw: rec.Vec3f = procedural.proc_tex_eval_rec(texs, a, p, n, uv, footprint, face_idx)
-                                    let scaled_rgb: rec.Vec3f = linalg_shims.vec3_scale(raw, k)
+                                    let scaled_rgb = procedural.finish_scale(linalg_shims.vec3_scale(raw, k), invert)
                                     let image_spec: rec.F64x4 = materials.albedo_in_space(image_space, scaled_rgb, lams)
                                     return image_spec
                                 }

@@ -12,7 +12,7 @@
 
 ; Stored in PbrtTexture.extra_ptr when kind >= 2
 %struct.PbrtProcTexData = type {
-  i32, i32, i32, i32,                             ; 0:tex_a, 1:tex_b, 2:tex_c (amt), 3:octaves_or_dim
+  i32, i32, i32, i32,                             ; 0:tex_a, 1:tex_b, 2:tex_c (amt), 3:octaves_or_dim / scale invert
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 4:c0/v00, 5:c1/v01, 6:v10/dir, 7:v11
   float, float, float, float,                      ; 8:p0(rough/amt), 9:p1(scale), 10:p2(variation), 11:p3
   %struct.ImageMapping                             ; 12: textureFromRender, planar axes and mapping kind
@@ -75,6 +75,39 @@ entry:
   %rz = fmul float %az, %bz
   %r = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
   ret %struct.Vec3f %r
+}
+
+; Field 3 on the image scale node requests inversion after filtering
+; and multiplication. An ordinary Scale node leaves the field zero.
+define internal i1 @scale_inverts(ptr %d) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %ptr = getelementptr %struct.PbrtProcTexData, ptr %d, i64 0, i32 3
+  %v = load i32, ptr %ptr, align 4
+  %invert = icmp ne i32 %v, 0
+  ret i1 %invert
+}
+
+define internal float @invert_channel(float %v) nounwind alwaysinline memory(none) {
+entry:
+  %sub = fsub float 1.0, %v
+  %result = call float @llvm.maxnum.f32(float 0.0, float %sub)
+  ret float %result
+}
+
+define internal %struct.Vec3f @finish_scale(%struct.Vec3f %v, i1 %invert) nounwind alwaysinline memory(none) {
+entry:
+  br i1 %invert, label %apply, label %keep
+keep:
+  ret %struct.Vec3f %v
+apply:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %r = call float @invert_channel(float %x)
+  %g = call float @invert_channel(float %y)
+  %b = call float @invert_channel(float %z)
+  %rgb = call %struct.Vec3f @pbrt_vec3_make(float %r, float %g, float %b)
+  ret %struct.Vec3f %rgb
 }
 
 define internal %struct.Vec3f @v3_lerp_t(float %t, %struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
@@ -760,7 +793,9 @@ do_scale:
   %sa = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %sc_ta, %struct.Vec3f %sc_c0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %sb = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %sc_tb, %struct.Vec3f %sc_c1, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %sr = call %struct.Vec3f @v3_mul(%struct.Vec3f %sa, %struct.Vec3f %sb)
-  ret %struct.Vec3f %sr
+  %sc_invert = call i1 @scale_inverts(ptr %d)
+  %sc_rgb = call %struct.Vec3f @finish_scale(%struct.Vec3f %sr, i1 %sc_invert)
+  ret %struct.Vec3f %sc_rgb
 
 do_mix:
   %mx_p0 = getelementptr inbounds %struct.PbrtProcTexData, ptr %d, i64 0, i32 0
@@ -1008,7 +1043,9 @@ direction:
 scale:
   %factor = extractvalue %struct.Vec3f %b0, 0
   %k = call float @eval_child_float(ptr %texs, i32 %b, float %factor, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
-  %black = fcmp oeq float %k, 0.0
+  %invert = call i1 @scale_inverts(ptr %d)
+  %zero_scale = fcmp oeq float %k, 0.0
+  %black = select i1 %invert, i1 false, i1 %zero_scale
   br i1 %black, label %zero, label %check_image
 check_image:
   ; The parser represents the multiplier on an imagemap as a Scale node.
@@ -1033,7 +1070,8 @@ scale_rgb:
   %image_slot = getelementptr %struct.PbrtTexture, ptr %child_ptr, i64 0, i32 9
   %image_space = call ptr @pbrt_rgb_source_space(ptr %image_slot)
   %raw = call %struct.Vec3f @proc_tex_eval_rec(ptr %texs, i32 %a, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)
-  %scaled_rgb = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %raw, float %k)
+  %scaled_raw = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %raw, float %k)
+  %scaled_rgb = call %struct.Vec3f @finish_scale(%struct.Vec3f %scaled_raw, i1 %invert)
   %image_spec = call <4 x float> @pbrt_albedo_in_space(ptr %image_space, %struct.Vec3f %scaled_rgb, <4 x float> %lams)
   ret <4 x float> %image_spec
 zero:
@@ -1225,6 +1263,12 @@ eval_sm:
   br i1 %is_sc, label %do_scale, label %do_mix
 do_scale:
   %sr = fmul float %t0, %t1
+  %sc_invert = call i1 @scale_inverts(ptr %d)
+  br i1 %sc_invert, label %invert, label %keep
+invert:
+  %sc_value = call float @invert_channel(float %sr)
+  ret float %sc_value
+keep:
   ret float %sr
 do_mix:
   %df2 = getelementptr inbounds %struct.PbrtProcTexData, ptr %d, i64 0, i32 2

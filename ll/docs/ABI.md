@@ -325,6 +325,12 @@ offsets use fields 5/6. Only the MIPMap in field 7 may be shared between
 image declarations. `ImageCoordinates` returns six scalars in image order
 (s, 1−t, dsdx, dtdx, dsdy, dtdy).
 
+An image with a non-unit scale or `invert` enabled has a Scale node
+referencing the filtered image. For this node `PbrtProcTexData` field 3
+holds the invert flag and field 5 the scale. Inversion clamps `1 − scaled`
+to zero from below per channel before spectral conversion. The shared
+MIPMap holds neither option. Ordinary Scale nodes leave field 3 zero.
+
 Coated conductor fields 7/8 give the interface and conductor U roughness.
 For textured or anisotropic roughness, bit 0 of field 25 is set. Field 24 holds
 one record per layer in the same order (U texture ID, V texture ID, V literal).

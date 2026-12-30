@@ -5841,7 +5841,9 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                     let image_map: usize = parse_image_mapping(ctx, pl, rgb_state, render_from_texture)
                     mem.store_usize(f8, image_map)
                     let im_sc: f64 = lexer.pl_get_float(pl, mem.literal("scale"), 1.0)
-                    if im_sc < 1.0 || im_sc > 1.0 {
+                    // Per-declaration options must leave a shared mipmap unchanged.
+                    let invert = lexer.pl_get_int(pl, mem.literal("invert"), 0)
+                    if im_sc != 1.0 || invert != 0 {
                         let inner_tid: i32 = scene.scene_add_texture(sc, tex)
                         if inner_tid >= 0 {
                             let sc_pd: usize = ffi.lml_alloc_zero_with_hugepage_hint(layout.PBRT_PROC_TEX_DATA_SIZE as i64)
@@ -5852,6 +5854,7 @@ fn handle_texture(ctx: usize, tname: usize, ttype: usize, tclass: usize, pl: usi
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_A, inner_tid)
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_B, -1)
                             mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_TEX_C, -1)
+                            mem.store_i32(sc_pd + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, invert)
                             codec.write_vec3f(sc_pd + layout.PBRT_PROC_TEX_DATA_C0, one_t)
                             let sc_v3: rec.Vec3f = linalg_shims.vec3_make(im_sc, im_sc, im_sc)
                             codec.write_vec3f(sc_pd + layout.PBRT_PROC_TEX_DATA_C1, sc_v3)

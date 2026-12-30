@@ -1212,6 +1212,84 @@ done:
 
 declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32)
 
+@t_image_invert = private unnamed_addr constant [20 x i8] c"phase6/image_invert\00"
+@s_image_invert = private unnamed_addr constant [29 x i8] c"tests/data/image-invert.pbrt\00"
+
+; CPU v4 FloatImageTexture and SpectrumImageTexture at the center of
+; tex8.png. This is a bilinear average across four distinct texels.
+define internal void @t_p6_image_invert() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_image_invert)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_image_invert, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %count = load i32, ptr %np, align 4
+  %enough = icmp eq i32 %count, 14
+  %parsed = and i1 %ok, %enough
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %probe, label %done
+probe:
+  %tp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %texs = load ptr, ptr %tp, align 8
+  %m0 = getelementptr %struct.PbrtTexture, ptr %texs, i64 0, i32 7
+  %m1 = getelementptr %struct.PbrtTexture, ptr %texs, i64 1, i32 7
+  %first = load ptr, ptr %m0, align 8
+  %second = load ptr, ptr %m1, align 8
+  %loaded = icmp ne ptr %first, null
+  %shared = icmp eq ptr %first, %second
+  %cached = and i1 %loaded, %shared
+  call void @p6_check(i1 %cached)
+  %uv = insertvalue %struct.Vec2f {float 0.5, float 0.0}, float 0.5, 1
+  %plain = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %plain_ok = fcmp oeq float %plain, f0x3F345F09
+  call void @p6_check(i1 %plain_ok)
+  %opposite = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 2, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %opposite_ok = fcmp oeq float %opposite, f0x3E9741EE
+  call void @p6_check(i1 %opposite_ok)
+  %half = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 4, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %half_ok = fcmp oeq float %half, f0x3F25D07C
+  call void @p6_check(i1 %half_ok)
+  %clipped = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 6, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %clipped_ok = fcmp oeq float %clipped, 0.0
+  call void @p6_check(i1 %clipped_ok)
+  %negative = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 8, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %negative_ok = fcmp oeq float %negative, f0x3FDA2F84
+  call void @p6_check(i1 %negative_ok)
+  %blend = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 13, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0)
+  %blend_ok = fcmp oeq float %blend, f0x3EF17173
+  call void @p6_check(i1 %blend_ok)
+  ; Spectrum color is inverted and clamped per channel before upsampling.
+  %rgb = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 10, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv)
+  %red = extractvalue %struct.Vec3f %rgb, 0
+  %green = extractvalue %struct.Vec3f %rgb, 1
+  %blue = extractvalue %struct.Vec3f %rgb, 2
+  %red_ok = fcmp oeq float %red, f0x3DC3C3C0
+  %green_ok = fcmp oeq float %green, 0.0
+  %blue_ok = fcmp oeq float %blue, 0.0
+  call void @p6_check(i1 %red_ok)
+  call void @p6_check(i1 %green_ok)
+  call void @p6_check(i1 %blue_ok)
+  %cs = call ptr @pbrt_colorspace_for_image(i32 1)
+  %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
+  %color = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 10, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %color_eq = fcmp oeq <4 x float> %color, <float f0x3A8A0500, float f0x3B5AC200, float f0x3D04CB50, float f0x3F666CEC>
+  %color_bits = bitcast <4 x i1> %color_eq to i4
+  %color_ok = icmp eq i4 %color_bits, -1
+  call void @p6_check(i1 %color_ok)
+  %white = call <4 x float> @pbrt_texture_albedo(ptr %texs, i32 12, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %white_eq = fcmp oeq <4 x float> %white, <float 1.0, float 1.0, float 1.0, float 1.0>
+  %white_bits = bitcast <4 x i1> %white_eq to i4
+  %white_ok = icmp eq i4 %white_bits, -1
+  call void @p6_check(i1 %white_ok)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_patterns() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3962,6 +4040,7 @@ entry:
   call void @t_p6_mats()
   call void @t_p6_subsurface_scale()
   call void @t_p6_image_scale()
+  call void @t_p6_image_invert()
   call void @t_p6_tex()
   call void @t_p6_patterns()
   call void @t_p6_named_padding()

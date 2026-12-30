@@ -726,6 +726,7 @@ done:
 @k_tau = private unnamed_addr constant [4 x i8] c"tau\00", align 1
 
 @k_constant = private unnamed_addr constant [9 x i8] c"constant\00", align 1
+@k_invert = private unnamed_addr constant [7 x i8] c"invert\00", align 1
 @k_imagemap = private unnamed_addr constant [9 x i8] c"imagemap\00", align 1
 @k_value = private unnamed_addr constant [6 x i8] c"value\00", align 1
 @k_uscale = private unnamed_addr constant [7 x i8] c"uscale\00", align 1
@@ -8960,11 +8961,13 @@ mm_store:
 im_chk_scale:
   %image_map = call ptr @parse_image_mapping(ptr %ctx, ptr %pl, ptr %rgb_state, ptr %render_from_texture)
   store ptr %image_map, ptr %f8, align 8
-  ; Support pbrt-v4 ImageTexture "float scale" (including negative scales like -3.5)
-  ; by wrapping in a kind=4 (Scale) procedural texture referencing the inner ImageMap
+  ; Keep both options local to this declaration of the shared mipmap.
   %im_sc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_scale, float 1.0)
   %im_has_sc = fcmp one float %im_sc, 1.0
-  br i1 %im_has_sc, label %im_wrap_scale, label %reg_tex
+  %im_inv = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_invert, i32 0)
+  %im_inverted = icmp ne i32 %im_inv, 0
+  %im_adjust = or i1 %im_has_sc, %im_inverted
+  br i1 %im_adjust, label %im_wrap_scale, label %reg_tex
 
 im_wrap_scale:
   %inner_tid = call i32 @pbrt_scene_add_texture(ptr %sc, ptr %tex)
@@ -8989,11 +8992,13 @@ im_fill_scale:
   %sp0 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 0
   %sp1 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 1
   %sp2 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 2
+  %sp3 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 3
   %sp4 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 4
   %sp5 = getelementptr %struct.PbrtProcTexData, ptr %sc_pd, i64 0, i32 5
   store i32 %inner_tid, ptr %sp0, align 4
   store i32 -1, ptr %sp1, align 4
   store i32 -1, ptr %sp2, align 4
+  store i32 %im_inv, ptr %sp3, align 4
   store %struct.Vec3f %one_t, ptr %sp4, align 4
   %sc_v3 = call %struct.Vec3f @pbrt_vec3_make(float %im_sc, float %im_sc, float %im_sc)
   store %struct.Vec3f %sc_v3, ptr %sp5, align 4

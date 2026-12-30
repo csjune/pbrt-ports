@@ -1817,6 +1817,25 @@ def patch_test_phase6_ll(text: str) -> str:
         probes = must_replace(probes, promoted, expected, "test_phase6.ll material spectra")
     s = s[:start] + probes + s[end:]
 
+    # Native v4 bilinear image inversion at the four center texels.
+    start = s.index("define internal void @t_p6_image_invert()")
+    end = s.index("\n}", start)
+    probes = s[start:end]
+    for promoted, expected in (
+        ("f0x3FE68BE120000000", "f0x3FE68BE1368BE137"),
+        ("f0x3FD2E83DC0000000", "f0x3FD2E83D92E83D92"),
+        ("f0x3FE4BA0F80000000", "f0x3FE4BA0F64BA0F64"),
+        ("f0x3FFB45F080000000", "f0x3FFB45F09B45F09C"),
+        ("f0x3FDE2E2E60000000", "f0x3FDE2E2E2E2E2E2D"),
+        ("f0x3FB8787800000000", "f0x3FB8787878787870"),
+        ("f0x3F5140A000000000", "f0x3F51409703836300"),
+        ("f0x3F6B584000000000", "f0x3F6B584E3A59A200"),
+        ("f0x3FA0996A00000000", "f0x3FA0996D7F6CCF08"),
+        ("f0x3FECCD9D80000000", "f0x3FECCD9E894A7535"),
+    ):
+        probes = must_replace(probes, promoted, expected, "test_phase6.ll image inversion")
+    s = s[:start] + probes + s[end:]
+
     # Independent FP64 values for the transformed texture probes.
     patterns = iter((
         "f0x3FDB9C84EF4784D2",  # direction-float

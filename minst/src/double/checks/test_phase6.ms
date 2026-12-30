@@ -599,6 +599,45 @@ fn t_p6_image_scale() {
     p6_end()
 }
 
+// Independent v4 references for a bilinear sample of the four center texels.
+fn t_p6_image_invert() {
+    p6_begin(mem.literal("phase6/image_invert"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/image-invert.pbrt"), sc)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    let parsed = status != 0 && count == 14
+    p6_check(parsed)
+    if parsed {
+        let texs = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+        let first = mem.load_usize(texs + layout.PBRT_TEXTURE_MIP_MAP)
+        let second = mem.load_usize(texs + layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_MIP_MAP)
+        p6_check(first != 0 && first == second)
+        let uv = rec.Vec2f { x: 0.5, y: 0.5 }
+        let p = rec.zero_vec3f()
+        let d = rec.zero_texture_diffs()
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 0, p, p, uv, d, 0) == mem.f64_from_bits(0x3FE68BE1368BE137)) // plain
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 2, p, p, uv, d, 0) == mem.f64_from_bits(0x3FD2E83D92E83D92)) // opposite
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 4, p, p, uv, d, 0) == mem.f64_from_bits(0x3FE4BA0F64BA0F64)) // half
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 6, p, p, uv, d, 0) == 0.0) // clipped
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 8, p, p, uv, d, 0) == mem.f64_from_bits(0x3FFB45F09B45F09C)) // negative
+        p6_check(procedural.proc_tex_eval_float_diff(texs, 13, p, p, uv, d, 0) == mem.f64_from_bits(0x3FDE2E2E2E2E2E2D)) // blend
+        let rgb = procedural.proc_tex_eval_rgb_diff(texs, 10, p, p, uv, d, 0)
+        p6_check(rgb.x == mem.f64_from_bits(0x3FB8787878787870) && rgb.y == 0.0 && rgb.z == 0.0)
+        let cs = spectrum.colorspace_srgb()
+        let wl = rec.F64x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 }
+        let color = texture_albedo.texture_albedo(texs, 10, cs, p, p, p, uv, d, 0, wl)
+        p6_check(color.x == mem.f64_from_bits(0x3F51409703836300))
+        p6_check(color.y == mem.f64_from_bits(0x3F6B584E3A59A200))
+        p6_check(color.z == mem.f64_from_bits(0x3FA0996D7F6CCF08))
+        p6_check(color.w == mem.f64_from_bits(0x3FECCD9E894A7535))
+        let white = texture_albedo.texture_albedo(texs, 12, cs, p, p, p, uv, d, 0, wl)
+        p6_check(white.x == 1.0 && white.y == 1.0 && white.z == 1.0 && white.w == 1.0)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 // v4 CPU Evaluate at a fixed point. The first 14 declarations are
 // scalar textures and the final three are sampled at 420 nm.
 fn pattern_value(texs: usize, i: i32) -> f64 {
@@ -2306,6 +2345,7 @@ pub fn test_phase6_all() {
     t_p6_shapes()
     t_p6_mats()
     t_p6_image_scale()
+    t_p6_image_invert()
     t_p6_tex()
     t_p6_patterns()
     t_p6_named_padding()

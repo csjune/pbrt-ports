@@ -24,6 +24,21 @@ fn v3_mul(a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
     return r
 }
 
+// Field 3 on the image scale node requests inversion after filtering
+// and multiplication. An ordinary Scale node leaves the field zero.
+pub fn scale_inverts(d: usize) -> bool {
+    return mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM) != 0
+}
+
+fn invert_channel(value: f32) -> f32 {
+    return ffi.maxnum_f32(0.0, 1.0 - value)
+}
+
+pub fn finish_scale(value: rec.Vec3f, invert: bool) -> rec.Vec3f {
+    if !invert { return value }
+    return rec.Vec3f { x: invert_channel(value.x), y: invert_channel(value.y), z: invert_channel(value.z) }
+}
+
 fn v3_lerp_t(t: f32, a: rec.Vec3f, b: rec.Vec3f) -> rec.Vec3f {
     let rx: f32 = float_bits.lerp(t, a.x, b.x)
     let ry: f32 = float_bits.lerp(t, a.y, b.y)
@@ -471,8 +486,7 @@ pub fn proc_tex_eval_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv: 
                             let sc_c1: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
                             let sa: rec.Vec3f = eval_child_rgb(texs, sc_ta, sc_c0, p, n, uv, footprint, face_idx, tid)
                             let sb: rec.Vec3f = eval_child_rgb(texs, sc_tb, sc_c1, p, n, uv, footprint, face_idx, tid)
-                            let sr: rec.Vec3f = v3_mul(sa, sb)
-                            return sr
+                            return finish_scale(v3_mul(sa, sb), scale_inverts(d))
                         }
                         5 => {
                             let mx_ta: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_A)
@@ -655,7 +669,8 @@ fn proc_tex_eval_float_rec(texs: usize, tid: i32, p: rec.Vec3f, n: rec.Vec3f, uv
                     let t0: f32 = eval_child_float(texs, ta, c0.x, p, n, uv, footprint, face_idx, tid)
                     let t1: f32 = eval_child_float(texs, tb, c1.x, p, n, uv, footprint, face_idx, tid)
                     if is_sc {
-                        return t0 * t1
+                        let scaled = t0 * t1
+                        return if scale_inverts(d) { invert_channel(scaled) } else { scaled }
                     }
                     let tc: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_C)
                     let p0: f32 = mem.load_f32(d + layout.PBRT_PROC_TEX_DATA_P0)

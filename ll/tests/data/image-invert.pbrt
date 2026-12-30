@@ -1,0 +1,12 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+# Cache the same linear image with independent scale and invert options.
+Texture "plain" "float" "imagemap" "string filename" "tex8.png" "string encoding" "linear"
+Texture "opposite" "float" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "bool invert" true
+Texture "half" "float" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 0.5 "bool invert" true
+Texture "clipped" "float" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 2 "bool invert" true
+Texture "negative" "float" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" -1 "bool invert" true
+Texture "color" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 1.5 "bool invert" true
+Texture "white" "spectrum" "imagemap" "string filename" "tex8.png" "string encoding" "linear" "float scale" 0 "bool invert" true
+Texture "blend" "float" "mix" "texture tex1" "opposite" "texture tex2" "half" "float amount" 0.5

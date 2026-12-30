@@ -1038,6 +1038,7 @@ inline fn bucketCoord(x: Float, lo: Float, extent: Float) Float {
 
 /// Hoare 2-pointer in-place partition computing exact Left & Right (bounds, c2bounds) in 1 pass.
 fn hoarePartitionBounds(
+    comptime buckets: bool,
     bprims: []BVHBuildPrim,
     start: u32,
     end: u32,
@@ -1059,13 +1060,13 @@ fn hoarePartitionBounds(
     while (true) {
         while (lo < hi) {
             const c2a = primCenter(&bprims[lo], dim);
-            if (bucketCoord(c2a, c2min, extent) >= thresh) break;
+            if ((if (buckets) bucketCoord(c2a, c2min, extent) else c2a) >= thresh) break;
             lB.accum(&lC, &bprims[lo]);
             lo += 1;
         }
         while (lo < hi) {
             const c2a = primCenter(&bprims[hi - 1], dim);
-            if (bucketCoord(c2a, c2min, extent) < thresh) break;
+            if ((if (buckets) bucketCoord(c2a, c2min, extent) else c2a) < thresh) break;
             hi -= 1;
             rB.accum(&rC, &bprims[hi]);
         }
@@ -1085,42 +1086,14 @@ fn hoarePartitionBounds(
     return lo;
 }
 
-/// In-place Hoare quickselect (nth-element) on centroid for EqualCounts split.
+const Order = @import("primitive_order.zig").Order;
+
+fn centroidLess(dim: usize, a: BVHBuildPrim, b: BVHBuildPrim) bool {
+    return primCenter(&a, dim) < primCenter(&b, dim);
+}
+
 fn nthElementCentroid(bprims: []BVHBuildPrim, start: u32, mid: u32, end: u32, dim: usize) void {
-    var lo = start;
-    var hi = end;
-    while (hi - lo > 1) {
-        const pivot_idx = lo + ((hi - lo) >> 1);
-        const pivot = primCenter(&bprims[pivot_idx], dim);
-        // 3-way Dutch national flag partition around pivot so equal centroids terminate in O(N)
-        var lt = lo;
-        var cur = lo;
-        var gt = hi;
-        while (cur < gt) {
-            const val = primCenter(&bprims[cur], dim);
-            if (val < pivot) {
-                const tmp = bprims[lt];
-                bprims[lt] = bprims[cur];
-                bprims[cur] = tmp;
-                lt += 1;
-                cur += 1;
-            } else if (val > pivot) {
-                gt -= 1;
-                const tmp = bprims[cur];
-                bprims[cur] = bprims[gt];
-                bprims[gt] = tmp;
-            } else {
-                cur += 1;
-            }
-        }
-        if (mid < lt) {
-            hi = lt;
-        } else if (mid >= gt) {
-            lo = gt;
-        } else {
-            return;
-        }
-    }
+    Order(BVHBuildPrim, usize, centroidLess).select(bprims[start..end], mid - start, dim);
 }
 
 const NodeKind = enum(u8) {
@@ -1182,10 +1155,9 @@ fn bvh2BuildRec(
     nodes[my_idx] = .{ .bounds = b_in.toBounds3() };
     const n = end - start;
 
-    // For SAH the leaf cap applies only after computing split cost. Early
-    // Tri8 packing can reverse the final winner on a shared diagonal.
-    const stop = if (split_method == .sah) 1 else leaf_stop;
-    if (n <= stop or depth >= 120 or b_in.surfaceArea() == 0) {
+    // maxnodeprims limits the SAH cost test. Equal and middle split
+    // until a single primitive remains or its centroids coincide.
+    if (n <= 1 or depth >= 120 or b_in.surfaceArea() == 0) {
         nodes[my_idx].is_leaf = true;
         nodes[my_idx].a = start;
         nodes[my_idx].b = n;
@@ -1253,7 +1225,7 @@ fn bvh2BuildRec(
 
     switch (split_method) {
         .middle => {
-            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, c2ext, 6.0, &lb, &lc2, &rb, &rc2);
+            mid = hoarePartitionBounds(false, bprims, start, end, dim, c2min, c2ext, (c2min + c2max) / 2, &lb, &lc2, &rb, &rc2);
             if (mid == start or mid == end) {
                 mid = start + (n >> 1);
                 nthElementCentroid(bprims, start, mid, end, dim);
@@ -1319,7 +1291,7 @@ fn bvh2BuildRec(
             }
 
             const thresh: Float = @floatFromInt(best_split + 1);
-            mid = hoarePartitionBounds(bprims, start, end, dim, c2min, extent, thresh, &lb, &lc2, &rb, &rc2);
+            mid = hoarePartitionBounds(true, bprims, start, end, dim, c2min, extent, thresh, &lb, &lc2, &rb, &rc2);
             if (mid == start or mid == end) {
                 mid = start + (n >> 1);
                 computeRangeBounds(bprims, start, mid, &lb, &lc2);
@@ -1761,6 +1733,7 @@ fn buildBvh2Parallel(
                 if (cost[k] < cost[bs]) bs = k;
             }
             mid = hoarePartitionBounds(
+                true,
                 bprims,
                 tk.start,
                 tk.end,
@@ -5275,7 +5248,7 @@ const KdTreeBuildState = struct {
                 axis_edges[2 * idx] = .{ .t = pb.pmin.comp(axis), .prim_num = pn, .edge_type = .start };
                 axis_edges[2 * idx + 1] = .{ .t = pb.pmax.comp(axis), .prim_num = pn, .edge_type = .end };
             }
-            std.mem.sortUnstable(KdBoundEdge, axis_edges, {}, KdBoundEdge.lessThan);
+            Order(KdBoundEdge, void, KdBoundEdge.lessThan).sort(axis_edges, {});
 
             var n_below: usize = 0;
             var n_above: usize = n_prims;
@@ -6091,6 +6064,42 @@ test "SAH/Middle/Equal/HLBVH CWBVH8 + SIMD8 Tri8 vs brute-force reference and Kd
         }
     }
     try t.expect(total_hits > 250);
+}
+
+test "shared diagonal follows v4 equal-count and kd-tree edge order" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var p: [27]Vec3 = undefined;
+    var idx: [27]i32 = undefined;
+    var faces: [9]i32 = undefined;
+    for (0..9) |i| {
+        const x: Float = if (i < 2) 0 else @floatFromInt(i + 2);
+        p[3 * i] = Vec3.init(x - 1, -1, 4);
+        p[3 * i + 1] = Vec3.init(x + 1, if (i == 1) 1 else -1, 4);
+        p[3 * i + 2] = Vec3.init(if (i == 0) 1 else if (i == 1) -1 else x, 1, 4);
+        faces[i] = @intCast(i);
+        for (0..3) |j| idx[3 * i + j] = @intCast(3 * i + j);
+    }
+    const ray = Ray.init(Vec3.init(0, 0, 0), Vec3.init(0, 0, 1), 0, -1);
+    for ([_]u32{ 4, 9 }) |n| {
+        var mesh = TriangleMesh{ .p = p[0 .. n * 3], .indices = idx[0 .. n * 3], .face_indices = faces[0..n], .n_verts = @intCast(n * 3), .n_tris = @intCast(n) };
+        var builder = BVHBuilder.init();
+        defer builder.deinit(alloc);
+        _ = try builder.addTrimesh(alloc, &mesh, 7, -1, -1, -1, -1);
+        if (n == 4) {
+            var tree = try builder.buildWithOptions(alloc, .{ .split_method = .equal, .max_prims_in_node = 1 });
+            defer tree.deinit(alloc);
+            const hit = tree.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(i32, 0), hit.si.face_index);
+        } else {
+            var tree = try builder.buildKdTree(alloc, .{});
+            defer tree.deinit(alloc);
+            const hit = tree.intersect(ray, types.inf, null, null, 0) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(i32, 0), hit.si.face_index);
+            try t.expect(tree.intersectP(ray, types.inf, null, null, 0));
+            try t.expect(!tree.intersectP(ray, 3, null, null, 0));
+        }
+    }
 }
 
 test "parallel Hoare swaps preserve coincident triangles in a leaf over 65535" {

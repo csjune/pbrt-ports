@@ -1035,7 +1035,16 @@ static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 g
 
     /* Match v4's Half source image before building the texture pyramid.
      * General image reads keep the full decoded values. */
+    out->source_nonopaque_alpha = false;
     if (keep_u8 && bit_depth == 16) {
+        if (has_alpha) {
+            for (usize i = out_ch - 1; i < (usize)nfloats; i += out_ch) {
+                if (pixels[i] != 1.f) {
+                    out->source_nonopaque_alpha = true;
+                    break;
+                }
+            }
+        }
         for (usize i = 0; i < (usize)width * height * out_ch; ++i)
             pixels[i] = half_to_f32(f32_to_half(pixels[i]));
     }

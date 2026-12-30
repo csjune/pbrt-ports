@@ -331,7 +331,33 @@ bool c_qoi_read_mem(const u8 *data, usize len, CImgEncoding enc, CImage *out) {
     return c_qoi_read_mem_gamma(data, len, enc, 2.2f, out);
 }
 
-bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+static void image_u8_decode_lut(f32 lut[256], CImgEncoding enc, f32 gamma) {
+    if (enc == CIMG_ENC_LINEAR) {
+        for (i32 i = 0; i < 256; ++i) lut[i] = (f32)i / 255.f;
+    } else if (enc == CIMG_ENC_GAMMA) {
+        if (!(gamma > 0)) gamma = 2.2f;
+        for (i32 i = 0; i < 256; ++i) lut[i] = c_powf((f32)i / 255.f, gamma);
+    } else {
+        memcpy(lut, g_srgb_lut, sizeof(g_srgb_lut));
+    }
+}
+
+/* Compact texture reads keep the exact source bytes. Filtering and
+ * transfer functions then operate directly in the renderer precision. */
+PBRT_INLINE void store_u8_pixel(void *pixels, usize off, i32 nc, const u8 rgba[4], const f32 *lut) {
+    i32 ncolor = nc <= 2 ? 1 : 3;
+    if (lut) {
+        f32 *dst = (f32 *)pixels + off;
+        for (i32 k = 0; k < ncolor; ++k) dst[k] = lut[rgba[k]];
+        if (nc > ncolor) dst[ncolor] = (f32)rgba[3] / 255.f;
+    } else {
+        u8 *dst = (u8 *)pixels + off;
+        for (i32 k = 0; k < ncolor; ++k) dst[k] = rgba[k];
+        if (nc > ncolor) dst[ncolor] = rgba[3];
+    }
+}
+
+static bool qoi_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 gamma, bool compact, CImage *out) {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -354,32 +380,19 @@ bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     if (nfloats > (1ull << 30))
         return false;
 
-    f32 *pixels = (f32 *)sys_alloc((usize)nfloats * sizeof(f32));
-    if (!pixels)
-        return false;
-
-    bool use_linear = (enc == CIMG_ENC_LINEAR) || (enc == CIMG_ENC_AUTO && cs == 1);
+    if (compact || enc == CIMG_ENC_AUTO)
+        enc = cs == 1 ? CIMG_ENC_LINEAR : CIMG_ENC_SRGB;
+    usize count = (usize)nfloats;
+    void *pixels = sys_alloc(count * (compact ? sizeof(u8) : sizeof(f32)));
+    if (!pixels) return false;
     f32 lut[256];
-    if (use_linear) {
-        for (i32 i = 0; i < 256; ++i)
-            lut[i] = (f32)i * (1.0f / 255.0f);
-    } else if (enc == CIMG_ENC_GAMMA) {
-        f32 gval = (gamma > 0.0f) ? gamma : 2.2f;
-        lut[0] = 0.0f;
-        for (i32 i = 1; i < 255; ++i)
-            lut[i] = c_powf((f32)i * (1.0f / 255.0f), gval);
-        lut[255] = 1.0f;
-    } else {
-        memcpy(lut, g_srgb_lut, sizeof(lut));
-    }
+    if (!compact) image_u8_decode_lut(lut, enc, gamma);
 
     u8 index[64][4] = {};
     u8 r = 0, g = 0, b = 0, a = 255;
     u32 run = 0;
     usize pos = 14;
     usize chunks_end = len - 8;
-    constexpr f32 INV255 = 1.0f / 255.0f;
-
     for (u64 px = 0; px < npix; ++px) {
         if (run > 0) {
             --run;
@@ -426,12 +439,8 @@ bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
             return false;
         }
 
-        f32 *dp = pixels + px * (u64)ch;
-        dp[0] = lut[r];
-        dp[1] = lut[g];
-        dp[2] = lut[b];
-        if (ch == 4)
-            dp[3] = (f32)a * INV255;
+        u8 rgba[4] = {r, g, b, a};
+        store_u8_pixel(pixels, px * ch, ch, rgba, compact ? nullptr : lut);
     }
 
     out->width        = (i32)w;
@@ -441,7 +450,10 @@ bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     out->colorspace   = CIMG_CS_SRGB;
     out->has_alpha    = (ch == 4);
     out->alpha_linear = (ch == 4);
-    out->pixels_f32   = pixels;
+    out->u8_encoding  = enc;
+    out->u8_gamma     = gamma;
+    out->pixels_f32   = compact ? nullptr : pixels;
+    out->pixels_u8    = compact ? pixels : nullptr;
     out->data_x0      = 0;
     out->data_y0      = 0;
     out->data_x1      = (i32)w;
@@ -449,6 +461,10 @@ bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     out->full_w       = (i32)w;
     out->full_h       = (i32)h;
     return true;
+}
+
+bool c_qoi_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+    return qoi_read_mem_impl(data, len, enc, gamma, false, out);
 }
 
 bool c_qoi_write(const char *path, const CImage *img) {
@@ -610,7 +626,7 @@ bool c_tga_read_mem(const u8 *data, usize len, CImgEncoding enc, CImage *out) {
     return c_tga_read_mem_gamma(data, len, enc, 2.2f, out);
 }
 
-bool c_tga_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+static bool tga_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 gamma, bool compact, CImage *out) {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -676,78 +692,35 @@ bool c_tga_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     }
 
     u64 npix = (u64)w * (u64)h;
-    f32 *pixels = (f32 *)sys_alloc((usize)(npix * (u64)out_ch) * sizeof(f32));
-    if (!pixels)
-        return false;
-
+    if (compact || enc == CIMG_ENC_AUTO) enc = CIMG_ENC_SRGB;
+    usize count = (usize)npix * out_ch;
+    void *pixels = sys_alloc(count * (compact ? sizeof(u8) : sizeof(f32)));
+    if (!pixels) return false;
     f32 lut[256];
-    if (enc == CIMG_ENC_LINEAR) {
-        for (i32 i = 0; i < 256; ++i) lut[i] = (f32)i * (1.0f / 255.0f);
-    } else if (enc == CIMG_ENC_GAMMA) {
-        f32 gval = (gamma > 0.0f) ? gamma : 2.2f;
-        lut[0] = 0.0f;
-        for (i32 i = 1; i < 255; ++i) lut[i] = c_powf((f32)i * (1.0f / 255.0f), gval);
-        lut[255] = 1.0f;
-    } else {
-        memcpy(lut, g_srgb_lut, sizeof(lut));
-    }
+    if (!compact) image_u8_decode_lut(lut, enc, gamma);
 
     bool top_down = (desc & 0x20u) != 0;
     bool right_to_left = (desc & 0x10u) != 0;
-    constexpr f32 INV255 = 1.0f / 255.0f;
-
     u64 idx = 0;
     while (idx < npix) {
+        u8 hdr = 0;
         if (is_rle) {
             if (pos >= len) { sys_free(pixels); return false; }
-            u8 hdr = data[pos++];
-            u32 count = (u32)(hdr & 0x7Fu) + 1u;
-            if (idx + count > npix) { sys_free(pixels); return false; }
-            if (hdr & 0x80u) {
-                if (src_bpp_bytes > len - pos) { sys_free(pixels); return false; }
-                u8 rgba[4];
+            hdr = data[pos++];
+        }
+        u32 count_in_run = (u32)(hdr & 0x7Fu) + 1u;
+        usize n_bytes = (hdr & 0x80u) ? src_bpp_bytes : count_in_run * src_bpp_bytes;
+        if (idx + count_in_run > npix || n_bytes > len - pos) { sys_free(pixels); return false; }
+        u8 rgba[4];
+        for (u32 k = 0; k < count_in_run; ++k, ++idx) {
+            if (k == 0 || !(hdr & 0x80u)) {
                 tga_unpack_pixel(data + pos, bpp, img_type, cmap, cmap_first, cmap_len, cmap_bpp, rgba);
                 pos += src_bpp_bytes;
-                for (u32 k = 0; k < count; ++k, ++idx) {
-                    u32 sx = (u32)(idx % w), sy = (u32)(idx / w);
-                    u32 dx = right_to_left ? (w - 1 - sx) : sx;
-                    u32 dy = top_down ? sy : (h - 1 - sy);
-                    f32 *dp = pixels + ((usize)dy * w + dx) * (usize)out_ch;
-                    if (out_ch == 1)      { dp[0] = lut[rgba[0]]; }
-                    else if (out_ch == 2) { dp[0] = lut[rgba[0]]; dp[1] = (f32)rgba[3] * INV255; }
-                    else if (out_ch == 3) { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; }
-                    else                  { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; dp[3] = (f32)rgba[3] * INV255; }
-                }
-            } else {
-                if ((usize)count * src_bpp_bytes > len - pos) { sys_free(pixels); return false; }
-                for (u32 k = 0; k < count; ++k, ++idx) {
-                    u8 rgba[4];
-                    tga_unpack_pixel(data + pos, bpp, img_type, cmap, cmap_first, cmap_len, cmap_bpp, rgba);
-                    pos += src_bpp_bytes;
-                    u32 sx = (u32)(idx % w), sy = (u32)(idx / w);
-                    u32 dx = right_to_left ? (w - 1 - sx) : sx;
-                    u32 dy = top_down ? sy : (h - 1 - sy);
-                    f32 *dp = pixels + ((usize)dy * w + dx) * (usize)out_ch;
-                    if (out_ch == 1)      { dp[0] = lut[rgba[0]]; }
-                    else if (out_ch == 2) { dp[0] = lut[rgba[0]]; dp[1] = (f32)rgba[3] * INV255; }
-                    else if (out_ch == 3) { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; }
-                    else                  { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; dp[3] = (f32)rgba[3] * INV255; }
-                }
             }
-        } else {
-            if (src_bpp_bytes > len - pos) { sys_free(pixels); return false; }
-            u8 rgba[4];
-            tga_unpack_pixel(data + pos, bpp, img_type, cmap, cmap_first, cmap_len, cmap_bpp, rgba);
-            pos += src_bpp_bytes;
             u32 sx = (u32)(idx % w), sy = (u32)(idx / w);
             u32 dx = right_to_left ? (w - 1 - sx) : sx;
             u32 dy = top_down ? sy : (h - 1 - sy);
-            f32 *dp = pixels + ((usize)dy * w + dx) * (usize)out_ch;
-            if (out_ch == 1)      { dp[0] = lut[rgba[0]]; }
-            else if (out_ch == 2) { dp[0] = lut[rgba[0]]; dp[1] = (f32)rgba[3] * INV255; }
-            else if (out_ch == 3) { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; }
-            else                  { dp[0] = lut[rgba[0]]; dp[1] = lut[rgba[1]]; dp[2] = lut[rgba[2]]; dp[3] = (f32)rgba[3] * INV255; }
-            ++idx;
+            store_u8_pixel(pixels, ((usize)dy * w + dx) * out_ch, out_ch, rgba, compact ? nullptr : lut);
         }
     }
 
@@ -758,7 +731,10 @@ bool c_tga_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     out->colorspace   = CIMG_CS_SRGB;
     out->has_alpha    = has_alpha;
     out->alpha_linear = has_alpha;
-    out->pixels_f32   = pixels;
+    out->u8_encoding  = enc;
+    out->u8_gamma     = gamma;
+    out->pixels_f32   = compact ? nullptr : pixels;
+    out->pixels_u8    = compact ? pixels : nullptr;
     out->data_x0      = 0;
     out->data_y0      = 0;
     out->data_x1      = (i32)w;
@@ -766,6 +742,10 @@ bool c_tga_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma
     out->full_w       = (i32)w;
     out->full_h       = (i32)h;
     return true;
+}
+
+bool c_tga_read_mem_gamma(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+    return tga_read_mem_impl(data, len, enc, gamma, false, out);
 }
 
 // ============================================================================
@@ -985,14 +965,14 @@ static bool image_read_impl(const char *path, CImgEncoding enc, f32 gamma, bool 
     } else if (sz >= 4 && data[0] == 0x76 && data[1] == 0x2F && data[2] == 0x31 && data[3] == 0x01) {
         ok = c_exr_read_mem(data, sz, out);
     } else if (sz >= 4 && memcmp(data, "qoif", 4) == 0) {
-        ok = c_qoi_read_mem_gamma(data, sz, enc, gamma, out);
+        ok = qoi_read_mem_impl(data, sz, enc, gamma, compact, out);
     } else if (sz >= 3 && data[0] == 'P' && (data[1] == 'F' || data[1] == 'f') && is_ws(data[2])) {
         ok = c_pfm_read_mem(data, sz, out);
     } else if ((sz >= 10 && memcmp(data, "#?RADIANCE", 10) == 0) ||
                (sz >= 6 && memcmp(data, "#?RGBE", 6) == 0)) {
         ok = c_hdr_read_mem(data, sz, out);
     } else if (ends_with_ci(path, ".tga")) {
-        ok = c_tga_read_mem_gamma(data, sz, enc, gamma, out);
+        ok = tga_read_mem_impl(data, sz, enc, gamma, compact, out);
     } else if (ends_with_ci(path, ".png")) {
         ok = compact ? c_png_read_mem_u8(data, sz, enc, gamma, out)
                      : c_png_read_mem(data, sz, enc, gamma, out);
@@ -1001,12 +981,12 @@ static bool image_read_impl(const char *path, CImgEncoding enc, f32 gamma, bool 
     } else if (ends_with_ci(path, ".pfm")) {
         ok = c_pfm_read_mem(data, sz, out);
     } else if (ends_with_ci(path, ".qoi")) {
-        ok = c_qoi_read_mem_gamma(data, sz, enc, gamma, out);
+        ok = qoi_read_mem_impl(data, sz, enc, gamma, compact, out);
     } else if (ends_with_ci(path, ".hdr") || ends_with_ci(path, ".pic")) {
         ok = c_hdr_read_mem(data, sz, out);
     } else {
         // Last resort: try TGA
-        ok = c_tga_read_mem_gamma(data, sz, enc, gamma, out);
+        ok = tga_read_mem_impl(data, sz, enc, gamma, compact, out);
     }
 
     sys_munmap_file(data, sz, is_mmap);

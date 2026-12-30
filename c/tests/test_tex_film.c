@@ -231,7 +231,7 @@ static void test_mipmap_level0_normal_unblurred(void) {
     sys_free(img.pixels_f32);
 }
 
-static void test_bilerp_fma_parity(void) {
+static void test_bilerp_cpu_rounding(void) {
     union { u32 u; f32 f; } v0 = { .u = 0x3f7b74c6u }, v1 = { .u = 0x3f7b74c6u },
                             v2 = { .u = 0x3f3ce7b5u }, v3 = { .u = 0x3f391a26u },
                             ux = { .u = 0x3f1c84a8u }, uy = { .u = 0x3ef70e00u };
@@ -253,12 +253,12 @@ static void test_bilerp_fma_parity(void) {
     PbrtMIPMap mm;
     EXPECT_TRUE(pbrt_mipmap_init_from_image(&mm, &img, opt));
     Float got = pbrt_mipmap_lookup_float(&mm, vec2(ux.f, uy.f), vec2(0, 0), vec2(0, 0));
-#ifndef PBRT_FLOAT_AS_DOUBLE
-    union { f32 f; u32 u; } gb = { .f = got };
-    EXPECT_EQ_I64((i64)gb.u, (i64)0x3f5d1687u);
+    // CPU bilerp uses four products and three sums. Fusing them changes
+    // this particular displacement by one binary32 unit in the last place.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(Float_to_bits(got) == 0x3feba2d0c673deef);
 #else
-    union { u32 u; f32 f; } exp = { .u = 0x3f5d1687u };
-    EXPECT_NEAR_F32(got, (Float)exp.f, 1e-6);
+    EXPECT_TRUE(Float_to_bits(got) == 0x3f5d1686);
 #endif
     pbrt_mipmap_destroy(&mm);
     sys_free(img.pixels_f32);
@@ -1166,6 +1166,84 @@ static void test_normal_map_linear_bytes(void) {
     pbrt_mipmap_destroy(&mm);
 }
 
+static void test_mipmap_source_channels(void) {
+    // Opaque YA/RGBA select luminance/RGB. A single transparent texel
+    // selects alpha across the whole image, even if the last mip is opaque.
+    Vec2f zero = vec2(0, 0), center = vec2(0.25f, 0.25f);
+    for (i32 nc = 2; nc <= 4; nc += 2) {
+        u8 bytes[16];
+        for (i32 i = 0; i < 4; ++i) {
+            bytes[i * nc] = 26;
+            if (nc == 4) {
+                bytes[i * nc + 1] = 59;
+                bytes[i * nc + 2] = 170;
+            }
+            bytes[i * nc + nc - 1] = 255;
+        }
+        CImage img = {.width=2, .height=2, .n_channels=nc, .fmt=CIMG_FMT_U8,
+                      .has_alpha=true, .alpha_linear=true, .pixels_u8=bytes};
+        PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+        opt.encoding = CIMG_ENC_LINEAR;
+        for (i32 mode = 0; mode < 3; ++mode) {
+            bytes[4 * nc - 1] = mode == 0 ? 255 : 254;
+            opt.disable_image_textures = mode == 2;
+            PbrtMIPMap mm;
+            if (!pbrt_mipmap_init_from_image(&mm, &img, opt)) { EXPECT_TRUE(false); return; }
+            Float y = 26 / PBRT_F(255.0);
+            Float gray = nc == 2 ? y : (y + 59 / PBRT_F(255.0) + 170 / PBRT_F(255.0)) / 3;
+            for (i32 f = PBRT_FILTER_EWA; f <= PBRT_FILTER_POINT; ++f) {
+                mm.filter_mode = (PbrtFilterMode)f;
+                EXPECT_TRUE(pbrt_mipmap_lookup_float(&mm, center, zero, zero) == (mode ? 1 : gray));
+                EXPECT_TRUE(pbrt_mipmap_lookup_rgb(&mm, center, zero, zero).x == y);
+                EXPECT_TRUE(pbrt_mipmap_lookup_channel(&mm, center, zero, zero, PBRT_TEX_CH_A) == 1);
+                if (mode == 1)
+                    EXPECT_TRUE(pbrt_mipmap_lookup_float(&mm, vec2(0.75f, 0.75f), zero, zero) == 254 / PBRT_F(255.0));
+            }
+            pbrt_mipmap_destroy(&mm);
+        }
+    }
+}
+
+static void test_mipmap_gamma_and_ewa(void) {
+    // CPU reference for a non-axis-aligned footprint. EWA averages each
+    // RGB tap, whereas trilinear averages the interpolated channels by level.
+    u8 pixels[8 * 8 * 3];
+    for (i32 y = 0; y < 8; ++y)
+        for (i32 x = 0; x < 8; ++x)
+            for (i32 c = 0; c < 3; ++c)
+                pixels[(8*y+x)*3+c] = (u8)(10 + (13+53*x+87*y+43*c+19*y*x+17*y*c+29*x*c) % 244);
+    CImage img = {.width=8, .height=8, .n_channels=3, .fmt=CIMG_FMT_U8, .pixels_u8=pixels};
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_GAMMA;
+    opt.gamma = PBRT_F(2.2);
+    PbrtMIPMap mm;
+    if (!pbrt_mipmap_init_from_image(&mm, &img, opt)) { EXPECT_TRUE(false); return; }
+    PbrtTextureStore store;
+    pbrt_tex_store_init(&store);
+    i32 id = pbrt_tex_store_add_mipmap(&store, mm);
+    i32 tex = pbrt_tex_add_float_imagemap(&store, pbrt_map2d_uv(1, 1, 0, 0), id,
+                                          PBRT_TEX_CH_AUTO, 1, false);
+    Vec2f st = vec2(PBRT_F(0.37), PBRT_F(0.13));
+    Vec2f dx = vec2(PBRT_F(0.1), PBRT_F(0.4)), dy = vec2(PBRT_F(0.1), PBRT_F(0.005));
+    PbrtTexEvalCtx ctx = {.uv=vec2(st.x, 1 - st.y), .dudx=dx.x, .dvdx=dx.y, .dudy=dy.x, .dvdy=dy.y};
+    const PbrtFilterMode filters[] = {PBRT_FILTER_POINT, PBRT_FILTER_BILINEAR, PBRT_FILTER_TRILINEAR, PBRT_FILTER_EWA};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const FloatBits scalar[] = {0x3fd2848c04d5fc89, 0x3fd3695ba9527b23, 0x3fd4834d674908d4, 0x3fd9018d55829516};
+    const FloatBits green[] = {0x3fcf9727f969f345, 0x3fd20a70cb896768, 0x3fd31d5fbb145ccc, 0x3fdf1c4553f99e38};
+#else
+    const FloatBits scalar[] = {0x3e942461, 0x3e9b4ade, 0x3ea41a6c, 0x3ec80c6c};
+    const FloatBits green[] = {0x3e7cb941, 0x3e905387, 0x3e98eafe, 0x3ef8e22a};
+#endif
+    for (i32 i = 0; i < 4; ++i) {
+        PbrtMIPMap *map = &store.mipmaps[id];
+        map->filter_mode = filters[i];
+        EXPECT_TRUE(Float_to_bits(pbrt_tex_eval_float(&store, tex, &ctx)) == scalar[i]);
+        EXPECT_TRUE(Float_to_bits(pbrt_mipmap_lookup_float(map, st, dx, dy)) == scalar[i]);
+        EXPECT_TRUE(Float_to_bits(pbrt_mipmap_lookup_rgb(map, st, dx, dy).y) == green[i]);
+    }
+    pbrt_tex_store_destroy(&store);
+}
+
 static void test_rgb_image_scalar_and_scale(void) {
     u8 pixels[] = {11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162};
     CImage img = {.width=2, .height=2, .n_channels=3, .fmt=CIMG_FMT_U8, .pixels_u8=pixels};
@@ -1810,12 +1888,14 @@ int c_main(int argc, char **argv) {
     TEST_RUN(normal_map_native_grid);
     TEST_RUN(mipmap_srgb_bytes);
     TEST_RUN(rgb_image_scalar_and_scale);
+    TEST_RUN(mipmap_source_channels);
+    TEST_RUN(mipmap_gamma_and_ewa);
     TEST_RUN(camera_inverse_differentials);
     TEST_RUN(mipmap_unquantized_reductions);
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(disable_image_textures);
     TEST_RUN(iss51_point_filter_and_motion_bounds);
-    TEST_RUN(bilerp_fma_parity);
+    TEST_RUN(bilerp_cpu_rounding);
     TEST_RUN(image_mapping_derivatives);
     TEST_RUN(procedural_and_real_textures);
     TEST_RUN(bump_and_normal_map);

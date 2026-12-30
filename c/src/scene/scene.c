@@ -8,6 +8,7 @@
  * LoopSubdiv + TLAS/BLAS instancing, deduplicated parallel asset preloading).
  */
 #include "scene/scene.h"
+#include "scene/number.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -336,13 +337,11 @@ static void parse_encoding_str(const char *s, CImgEncoding *out_enc, Float *out_
     } else if (ascii_streq_ci(s, "linear")) {
         *out_enc = CIMG_ENC_LINEAR;
     } else if (strncmp(s, "gamma ", 6) == 0 || strncmp(s, "Gamma ", 6) == 0) {
-        const char *ep = nullptr;
-    #ifdef PBRT_FLOAT_AS_DOUBLE
-    Float g = c_strtod(s + 6, &ep);
-#else
-    Float g = c_strtof(s + 6, &ep);
-#endif
-        if (ep != s + 6 && cf_isfinite(g) && g > PBRT_F(0.0)) {
+        f64 value;
+        if (!pbrt_parse_number(s + 6, strlen(s + 6), false, true, &value))
+            value = c_strtod(s + 6, nullptr);
+        Float g = (Float)value;
+        if (cf_isfinite(g) && g > PBRT_F(0.0)) {
             *out_enc   = CIMG_ENC_GAMMA;
             *out_gamma = g;
         }
@@ -814,8 +813,8 @@ static i32 cache_reg_raw_img(SceneBuilder *b, const char *raw_path, PbrtFileLoc 
     if (!resolved) return -1;
 
     char key[4200];
-    i32 g_milli = (enc == CIMG_ENC_GAMMA) ? (i32)cf_rint(gamma * PBRT_F(1000.0)) : 0;
-    (void)c_snprintf(key, sizeof(key), "%s|%d|%d", resolved, (i32)enc, g_milli);
+    FloatBits g = enc == CIMG_ENC_GAMMA ? Float_to_bits(gamma) : 0;
+    (void)c_snprintf(key, sizeof(key), "%s|%d|%llx", resolved, (i32)enc, (unsigned long long)g);
 
     i32 existing = simap_find(&b->raw_img_map, key);
     if (existing >= 0) {
@@ -852,9 +851,8 @@ static i32 cache_reg_mipmap(SceneBuilder *b, const char *raw_path, PbrtFileLoc l
     if (raw_id < 0) return -1;
 
     char key[128];
-    i32 aniso_i = (i32)cf_rint(max_aniso * PBRT_F(100.0));
-    (void)c_snprintf(key, sizeof(key), "%d|%d|%d|%d|%d", raw_id, (i32)filter,
-                     (i32)wrap, aniso_i, (i32)normal_map);
+    (void)c_snprintf(key, sizeof(key), "%d|%d|%d|%llx|%d", raw_id, (i32)filter,
+                     (i32)wrap, (unsigned long long)Float_to_bits(max_aniso), (i32)normal_map);
 
     i32 existing = simap_find(&b->mm_cache_map, key);
     if (existing >= 0) return existing;

@@ -453,36 +453,28 @@ Float pbrt_turbulence(Vec3f p, Vec3f dpdx, Vec3f dpdy, Float omega, i32 max_octa
 
 constexpr i32 MIP_EWA_LUT_SIZE = 128;
 
-/* pbrt-v4 util/mipmap.cpp (Apache-2.0). Keep the rounded FP32 table,
- * rather than regenerating it with the platform exponential at startup. */
-static const Float g_ewa_lut[MIP_EWA_LUT_SIZE] = {
-    PBRT_F(0.864664733), PBRT_F(0.849040031), PBRT_F(0.83365953), PBRT_F(0.818519294), PBRT_F(0.80361563), PBRT_F(0.788944781),
-    PBRT_F(0.774503231), PBRT_F(0.760287285), PBRT_F(0.746293485), PBRT_F(0.732518315), PBRT_F(0.718958378), PBRT_F(0.705610275),
-    PBRT_F(0.692470789), PBRT_F(0.679536581), PBRT_F(0.666804492), PBRT_F(0.654271305), PBRT_F(0.641933978), PBRT_F(0.629789352),
-    PBRT_F(0.617834508), PBRT_F(0.606066525), PBRT_F(0.594482362), PBRT_F(0.583079159), PBRT_F(0.571854174), PBRT_F(0.560804546),
-    PBRT_F(0.549927592), PBRT_F(0.539220572), PBRT_F(0.528680861), PBRT_F(0.518305838), PBRT_F(0.50809288), PBRT_F(0.498039544),
-    PBRT_F(0.488143265), PBRT_F(0.478401601), PBRT_F(0.468812168), PBRT_F(0.45937258), PBRT_F(0.450080454), PBRT_F(0.440933526),
-    PBRT_F(0.431929469), PBRT_F(0.423066139), PBRT_F(0.414341331), PBRT_F(0.405752778), PBRT_F(0.397298455), PBRT_F(0.388976216),
-    PBRT_F(0.380784035), PBRT_F(0.372719884), PBRT_F(0.364781618), PBRT_F(0.356967449), PBRT_F(0.34927541), PBRT_F(0.341703475),
-    PBRT_F(0.334249914), PBRT_F(0.32691282), PBRT_F(0.319690347), PBRT_F(0.312580705), PBRT_F(0.305582166), PBRT_F(0.298692942),
-    PBRT_F(0.291911423), PBRT_F(0.285235822), PBRT_F(0.278664529), PBRT_F(0.272195935), PBRT_F(0.265828371), PBRT_F(0.259560347),
-    PBRT_F(0.253390193), PBRT_F(0.247316495), PBRT_F(0.241337672), PBRT_F(0.235452279), PBRT_F(0.229658857), PBRT_F(0.223955944),
-    PBRT_F(0.21834214), PBRT_F(0.212816045), PBRT_F(0.207376286), PBRT_F(0.202021524), PBRT_F(0.196750447), PBRT_F(0.191561714),
-    PBRT_F(0.186454013), PBRT_F(0.181426153), PBRT_F(0.176476851), PBRT_F(0.171604887), PBRT_F(0.166809067), PBRT_F(0.162088141),
-    PBRT_F(0.157441005), PBRT_F(0.152866468), PBRT_F(0.148363426), PBRT_F(0.143930718), PBRT_F(0.139567271), PBRT_F(0.135272011),
-    PBRT_F(0.131043866), PBRT_F(0.126881793), PBRT_F(0.122784719), PBRT_F(0.11875169), PBRT_F(0.114781633), PBRT_F(0.11087364),
-    PBRT_F(0.107026696), PBRT_F(0.103239879), PBRT_F(0.0995122194), PBRT_F(0.0958427936), PBRT_F(0.0922307223), PBRT_F(0.0886750817),
-    PBRT_F(0.0851749927), PBRT_F(0.0817295909), PBRT_F(0.0783380121), PBRT_F(0.0749994367), PBRT_F(0.0717130303), PBRT_F(0.0684779733),
-    PBRT_F(0.0652934611), PBRT_F(0.0621587038), PBRT_F(0.0590728968), PBRT_F(0.0560353249), PBRT_F(0.0530452281), PBRT_F(0.0501018465),
-    PBRT_F(0.0472044498), PBRT_F(0.0443523228), PBRT_F(0.0415447652), PBRT_F(0.0387810767), PBRT_F(0.0360605568), PBRT_F(0.0333825648),
-    PBRT_F(0.0307464004), PBRT_F(0.0281514227), PBRT_F(0.0255970061), PBRT_F(0.0230824798), PBRT_F(0.0206072628), PBRT_F(0.0181707144),
-    PBRT_F(0.0157722086), PBRT_F(0.013411209), PBRT_F(0.0110870898), PBRT_F(0.0087992847), PBRT_F(0.0065472275), PBRT_F(0.00433036685),
-    PBRT_F(0.0021481365), PBRT_F(0.0),
-};
+/* Tabulate once in the renderer precision, including the smallest EWA
+ * weights. A promoted float table changes the result of FP64 lookups. */
+static Float g_ewa_lut[MIP_EWA_LUT_SIZE];
+static SysSpinlock g_ewa_lock = {0};
+static atomic_int g_ewa_ready = 0;
 
-/* Log2 in pbrt is log(x) * log2(e); the native build contracts the level offset. */
+static void ensure_ewa_lut(void) {
+    if (atomic_load_explicit(&g_ewa_ready, memory_order_acquire)) return;
+    sys_spin_lock(&g_ewa_lock);
+    if (!atomic_load_explicit(&g_ewa_ready, memory_order_relaxed)) {
+        Float edge = cf_exp(-PBRT_F(2.0));
+        for (i32 i = 0; i < MIP_EWA_LUT_SIZE; ++i) {
+            Float r2 = (Float)i / (MIP_EWA_LUT_SIZE - 1);
+            g_ewa_lut[i] = cf_exp(-PBRT_F(2.0) * r2) - edge;
+        }
+        atomic_store_explicit(&g_ewa_ready, 1, memory_order_release);
+    }
+    sys_spin_unlock(&g_ewa_lock);
+}
+
 PBRT_INLINE Float mip_level(i32 n_levels, Float width) {
-    return cf_fma(cf_log(width), PBRT_F(1.4426950408889634), (Float)(n_levels - 1));
+    return (Float)(n_levels - 1) + cf_log(width) * PBRT_F(1.4426950408889634);
 }
 
 static Float sinc_f32(Float x) {
@@ -583,36 +575,17 @@ PBRT_INLINE u8 mipmap_encode_u8_linear(Float v) {
     return (u8)i32_clamp((i32)cf_floor(cl * PBRT_F(255.0) + PBRT_F(0.5)), 0, 255);
 }
 
-/* Exact 8-step bisection against 255 precomputed decode((q + 0.5)/255) thresholds */
-PBRT_INLINE u8 mipmap_encode_u8_thresh(Float v, const Float thresh[256]) {
-    if (!(v > PBRT_F(0.0))) return 0u;
-    if (v >= PBRT_F(1.0))   return 255u;
-    i32 lo = 0, hi = 255;
-    for (i32 step = 0; step < 8; ++step) {
-        i32 mid = (lo + hi) >> 1;
-        if (v >= thresh[mid]) lo = mid + 1;
-        else                  hi = mid;
-    }
-    return (u8)lo;
-}
-
-// Only explicit gamma encodings use inverse thresholds. For sRGB these
-// disagree with v4's forward conversion at half-byte boundaries.
+/* GammaColorEncoding::FromLinear indexes a 1024-entry inverse table
+ * by truncation. Directly rounding the inverse power changes mip texels. */
 typedef struct MipGammaTable {
-    Float thresh[256];
-    u8 hint[1024];
+    u8 inverse[1024];
 } MipGammaTable;
 
 PBRT_INLINE u8 mipmap_encode_u8(Float v, const MipGammaTable *gamma) {
     if (!(v > PBRT_F(0.0))) return 0u;
     if (v >= PBRT_F(1.0)) return 255u;
     if (!gamma) return pbrt_linear_to_srgb8(v);
-    const Float *thresh = gamma->thresh;
-    i32 idx = (i32)(cf_sqrt(v) * PBRT_F(1023.0));
-    i32 q = (i32)gamma->hint[idx];
-    while (q < 255 && v >= thresh[q]) ++q;
-    while (q > 0 && v < thresh[q - 1]) --q;
-    return (u8)q;
+    return gamma->inverse[(i32)(v * PBRT_F(1023.0))];
 }
 
 typedef struct MipResampleXCtx {
@@ -637,7 +610,6 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     if (simple_wrap && c->src_u8 != nullptr) {
         const Float *lut = c->u8_lut;
         const i32 ach = c->alpha_ch;
-        constexpr Float INV255 = PBRT_F(1.0) / PBRT_F(255.0);
         for (i32 y = (i32)y0; y < (i32)y1; ++y) {
             const u8 *srow = c->src_u8 + (usize)y * (usize)sw * (usize)snc;
             Float *drow = c->dst + (usize)y * (usize)dw * (usize)dnc;
@@ -655,17 +627,12 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                         dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
                         dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
                         dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
-                    } else if (dnc == 4 && ach == 3) {
-                        dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
-                        dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
-                        dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
-                        dst[3] = (w0 * (Float)s0[3] + w1 * (Float)s1[3] + w2 * (Float)s2[3] + w3 * (Float)s3[3]) * INV255;
                     } else {
                         for (i32 k = 0; k < dnc; ++k) {
-                            Float v0 = (k == ach) ? ((Float)s0[k] * INV255) : lut[s0[k]];
-                            Float v1 = (k == ach) ? ((Float)s1[k] * INV255) : lut[s1[k]];
-                            Float v2 = (k == ach) ? ((Float)s2[k] * INV255) : lut[s2[k]];
-                            Float v3 = (k == ach) ? ((Float)s3[k] * INV255) : lut[s3[k]];
+                            Float v0 = (k == ach) ? ((Float)s0[k] / PBRT_F(255.0)) : lut[s0[k]];
+                            Float v1 = (k == ach) ? ((Float)s1[k] / PBRT_F(255.0)) : lut[s1[k]];
+                            Float v2 = (k == ach) ? ((Float)s2[k] / PBRT_F(255.0)) : lut[s2[k]];
+                            Float v3 = (k == ach) ? ((Float)s3[k] / PBRT_F(255.0)) : lut[s3[k]];
                             dst[k] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
                         }
                     }
@@ -677,7 +644,7 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                         const u8 *sp = srow + (usize)ox * (usize)snc;
                         Float w = rw->weight[j];
                         for (i32 k = 0; k < dnc; ++k)
-                            dst[k] += w * ((k == ach) ? ((Float)sp[k] * INV255) : lut[sp[k]]);
+                            dst[k] += w * ((k == ach) ? ((Float)sp[k] / PBRT_F(255.0)) : lut[sp[k]]);
                     }
                 }
             }
@@ -730,7 +697,6 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     /* Octahedral wrap fallback */
     const Float *lut = c->u8_lut;
     const i32 ach = c->alpha_ch;
-    constexpr Float INV255 = PBRT_F(1.0) / PBRT_F(255.0);
     for (i32 y = (i32)y0; y < (i32)y1; ++y) {
         for (i32 x = 0; x < dw; ++x) {
             Float *dst = &c->dst[((usize)y * (usize)dw + (usize)x) * (usize)dnc];
@@ -745,7 +711,7 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                 if (c->src_u8) {
                     const u8 *sp = c->src_u8 + off;
                     for (i32 k = 0; k < dnc; ++k)
-                        dst[k] += w * ((k == ach) ? ((Float)sp[k] * INV255) : lut[sp[k]]);
+                        dst[k] += w * ((k == ach) ? ((Float)sp[k] / PBRT_F(255.0)) : lut[sp[k]]);
                 } else {
                     const Float *sp = c->src + off;
                     for (i32 k = 0; k < dnc; ++k) dst[k] += w * sp[k];
@@ -937,6 +903,22 @@ PBRT_INLINE PbrtMIPLevel mip_make_level(i32 w, i32 h, void *ptr) {
     return lv;
 }
 
+/* Scalar textures choose alpha once, before resampling and reduction.
+ * Preserve the original decision even if all alpha texels round to one. */
+static bool mip_has_nonopaque_alpha(const CImage *img) {
+    if (img->n_channels != 2 && img->n_channels != 4) return false;
+    if (img->source_nonopaque_alpha) return true;
+    usize n = (usize)img->width * img->height * img->n_channels;
+    if (img->pixels_u8) {
+        for (usize i = img->n_channels - 1; i < n; i += img->n_channels)
+            if (img->pixels_u8[i] != 255) return true;
+    } else {
+        for (usize i = img->n_channels - 1; i < n; i += img->n_channels)
+            if (img->pixels_f32[i] != 1.f) return true;
+    }
+    return false;
+}
+
 static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapOptions opt,
                                         bool take_ownership) {
     if (!mm || !img || (!img->pixels_f32 && !img->pixels_u8) ||
@@ -956,7 +938,8 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
     mm->max_anisotropy = opt.max_anisotropy > PBRT_F(0.0) ? opt.max_anisotropy : PBRT_F(8.0);
     mm->scale = opt.scale;
     mm->invert = opt.invert;
-    mm->has_alpha = img->has_alpha || (nc == 4) || (nc == 2);
+    mm->has_alpha = mip_has_nonopaque_alpha(img);
+    ensure_ewa_lut();
     mm->alpha_linear = img->alpha_linear;
 
     PbrtMIPStorage storage = PBRT_MIP_F32;
@@ -966,8 +949,9 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
         storage = PBRT_MIP_F16;
     mm->storage = storage;
 
-    bool use_linear = (opt.encoding == CIMG_ENC_LINEAR);
-    bool use_gamma  = (opt.encoding == CIMG_ENC_GAMMA && opt.gamma > PBRT_F(0.0) && cf_isfinite(opt.gamma));
+    CImgEncoding encoding = img->u8_encoding == CIMG_ENC_AUTO ? opt.encoding : img->u8_encoding;
+    bool use_linear = encoding == CIMG_ENC_LINEAR;
+    bool use_gamma = encoding == CIMG_ENC_GAMMA && opt.gamma > PBRT_F(0.0) && cf_isfinite(opt.gamma);
     mm->alpha_ch    = (img->alpha_linear && (nc == 4 || nc == 2)) ? (i8)(nc - 1) : (i8)-1;
 
     MipGammaTable gamma_table;
@@ -985,16 +969,9 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
                 }
             }
             if (use_gamma) {
-                for (i32 i = 0; i < 255; ++i) {
-                    Float u = ((Float)i + PBRT_F(0.5)) * (PBRT_F(1.0) / PBRT_F(255.0));
-                    gamma_table.thresh[i] = cf_pow(u, opt.gamma);
-                }
-                gamma_table.thresh[255] = PBRT_F(2.0);
-                constexpr Float inv_1023 = PBRT_F(1.0) / PBRT_F(1023.0);
-                for (i32 i = 0; i < 1024; ++i) {
-                    Float t = (Float)i * inv_1023;
-                    gamma_table.hint[i] = mipmap_encode_u8_thresh(t * t, gamma_table.thresh);
-                }
+                Float inverse = PBRT_F(1.0) / opt.gamma;
+                for (i32 i = 0; i < 1024; ++i)
+                    gamma_table.inverse[i] = mipmap_encode_u8_linear(cf_pow((Float)i / PBRT_F(1023.0), inverse));
             }
         }
     }
@@ -1279,7 +1256,7 @@ PBRT_INLINE void mipmap_fetch_texel(const PbrtMIPMap *mm, i32 level, i32 x, i32 
         const Float *lut = mm->u8_lut;
         const i32 ach = (i32)mm->alpha_ch;
         for (i32 c = 0; c < nc; ++c)
-            out[c] = (c == ach) ? ((Float)src[c] * (PBRT_F(1.0) / PBRT_F(255.0))) : lut[src[c]];
+            out[c] = (c == ach) ? ((Float)src[c] / PBRT_F(255.0)) : lut[src[c]];
     } else if (mm->storage == PBRT_MIP_F16) {
         const u16 *src = lv->data_f16 + base;
         for (i32 c = 0; c < nc; ++c)
@@ -1292,10 +1269,11 @@ PBRT_INLINE void mipmap_fetch_texel(const PbrtMIPMap *mm, i32 level, i32 x, i32 
     for (i32 c = nc; c < 4; ++c) out[c] = (c == 3) ? PBRT_F(1.0) : out[0];
 }
 
-/* ch >= 0 requests exactly one stored component. The shared LOD and
- * footprint calculations retain the same rounding as full-color filtering. */
+/* Nonnegative indices request a stored channel. The RGB mean is a
+ * per-tap operation for EWA but follows interpolation for bilerp. */
+enum { MIP_RGB_MEAN = -2, MIP_RGBA = -1 };
 PBRT_INLINE Float mipmap_fetch_one(const PbrtMIPMap *mm, const PbrtMIPLevel *lv,
-                                 i32 x, i32 y, i32 ch, bool raw_alpha) {
+                                 i32 x, i32 y, i32 ch) {
     if (lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT) {
         x = (u32)x & lv->mask_x;
         y = (u32)y & lv->mask_y;
@@ -1305,20 +1283,19 @@ PBRT_INLINE Float mipmap_fetch_one(const PbrtMIPMap *mm, const PbrtMIPLevel *lv,
     usize i = ((usize)y * lv->width + x) * mm->n_channels + ch;
     if (mm->storage == PBRT_MIP_U8) {
         u8 v = lv->data_u8[i];
-        if (raw_alpha) return (Float)v;
-        return ch == mm->alpha_ch ? (Float)v * (PBRT_F(1.0) / PBRT_F(255.0)) : mm->u8_lut[v];
+        return ch == mm->alpha_ch ? (Float)v / PBRT_F(255.0) : mm->u8_lut[v];
     }
     return mm->storage == PBRT_MIP_F16 ? half_to_f32(lv->data_f16[i]) : lv->data[i];
 }
 
 PBRT_INLINE void mipmap_fetch_filtered(const PbrtMIPMap *mm, i32 ch, i32 level,
                                        i32 x, i32 y, Float out[4]) {
-    if (ch >= 0) out[0] = mipmap_fetch_one(mm, &mm->levels[level], x, y, ch, false);
-    else mipmap_fetch_texel(mm, level, x, y, out);
-}
-
-static inline Float bilerp4_fma(Float w00, Float w10, Float w01, Float w11, Float v0, Float v1, Float v2, Float v3) {
-    return cf_fma(w11, v3, cf_fma(w01, v2, cf_fma(w00, v0, w10 * v1)));
+    if (ch >= 0) {
+        out[0] = mipmap_fetch_one(mm, &mm->levels[level], x, y, ch);
+    } else {
+        mipmap_fetch_texel(mm, level, x, y, out);
+        if (ch == MIP_RGB_MEAN) out[0] = (out[0] + out[1] + out[2]) / PBRT_F(3.0);
+    }
 }
 
 static inline Float bilerp_reference(Float w00, Float w10, Float w01, Float w11, Float v0, Float v1, Float v2, Float v3) {
@@ -1326,7 +1303,7 @@ static inline Float bilerp_reference(Float w00, Float w10, Float w01, Float w11,
     return w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
 }
 
-static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, bool scalar_texture, Float out[4]) {
+static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, Float out[4]) {
     const PbrtMIPLevel *lv = &mm->levels[level];
     Float s = st.x * (Float)lv->width - PBRT_F(0.5);
     Float t = st.y * (Float)lv->height - PBRT_F(0.5);
@@ -1340,25 +1317,12 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f s
     Float w01 = omx * dt;
     Float w11 = ds * dt;
 
-    if (scalar_texture || ch >= 0) {
-        /* Bilerp<Float> interpolates RGB before averaging and uses alpha
-         * for RGBA. Keep explicit channel and spectrum lookups separate. */
-        i32 first = scalar_texture ? (mm->n_channels == 4 ? 3 : 0) : ch;
-        i32 count = scalar_texture && mm->n_channels == 3 ? 3 : 1;
-        bool raw_alpha = !scalar_texture && ch == 3 && mm->alpha_ch == 3 && mm->storage == PBRT_MIP_U8 &&
-                         lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT;
-        bool reference_order = scalar_texture || (mm->storage == PBRT_MIP_U8 && mm->n_channels == 1);
-        Float sum = PBRT_F(0.0);
-        for (i32 i = first; i < first + count; ++i) {
-            Float a = mipmap_fetch_one(mm, lv, is,     it,     i, raw_alpha);
-            Float b = mipmap_fetch_one(mm, lv, is + 1, it,     i, raw_alpha);
-            Float c = mipmap_fetch_one(mm, lv, is,     it + 1, i, raw_alpha);
-            Float d = mipmap_fetch_one(mm, lv, is + 1, it + 1, i, raw_alpha);
-            sum += reference_order ? bilerp_reference(w00, w10, w01, w11, a, b, c, d)
-                                   : bilerp4_fma(w00, w10, w01, w11, a, b, c, d);
-        }
-        Float v = count == 3 ? sum / PBRT_F(3.0) : sum;
-        out[0] = raw_alpha ? v * (PBRT_F(1.0) / PBRT_F(255.0)) : v;
+    if (ch >= 0) {
+        Float a = mipmap_fetch_one(mm, lv, is,     it,     ch);
+        Float b = mipmap_fetch_one(mm, lv, is + 1, it,     ch);
+        Float c = mipmap_fetch_one(mm, lv, is,     it + 1, ch);
+        Float d = mipmap_fetch_one(mm, lv, is + 1, it + 1, ch);
+        out[0] = bilerp_reference(w00, w10, w01, w11, a, b, c, d);
         return;
     }
 
@@ -1378,10 +1342,11 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f s
             const u8 *p10 = r0 + (usize)x1 * 3u;
             const u8 *p01 = r1 + (usize)x0 * 3u;
             const u8 *p11 = r1 + (usize)x1 * 3u;
-            out[0] = bilerp4_fma(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]);
-            out[1] = bilerp4_fma(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]);
-            out[2] = bilerp4_fma(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]);
+            out[0] = bilerp_reference(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]);
+            out[1] = bilerp_reference(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]);
+            out[2] = bilerp_reference(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]);
             out[3] = PBRT_F(1.0);
+            if (ch == MIP_RGB_MEAN) out[0] = (out[0] + out[1] + out[2]) / PBRT_F(3.0);
             return;
         }
         if (nc == 4) {
@@ -1391,12 +1356,14 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f s
             const u8 *p10 = r0 + (usize)x1 * 4u;
             const u8 *p01 = r1 + (usize)x0 * 4u;
             const u8 *p11 = r1 + (usize)x1 * 4u;
-            out[0] = bilerp4_fma(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]);
-            out[1] = bilerp4_fma(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]);
-            out[2] = bilerp4_fma(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]);
+            out[0] = bilerp_reference(w00, w10, w01, w11, lut[p00[0]], lut[p10[0]], lut[p01[0]], lut[p11[0]]);
+            out[1] = bilerp_reference(w00, w10, w01, w11, lut[p00[1]], lut[p10[1]], lut[p01[1]], lut[p11[1]]);
+            out[2] = bilerp_reference(w00, w10, w01, w11, lut[p00[2]], lut[p10[2]], lut[p01[2]], lut[p11[2]]);
             out[3] = (mm->alpha_ch == 3)
-                         ? (bilerp4_fma(w00, w10, w01, w11, (Float)p00[3], (Float)p10[3], (Float)p01[3], (Float)p11[3]) * (PBRT_F(1.0) / PBRT_F(255.0)))
-                         : bilerp4_fma(w00, w10, w01, w11, lut[p00[3]], lut[p10[3]], lut[p01[3]], lut[p11[3]]);
+                         ? bilerp_reference(w00, w10, w01, w11, p00[3] / PBRT_F(255.0), p10[3] / PBRT_F(255.0),
+                                            p01[3] / PBRT_F(255.0), p11[3] / PBRT_F(255.0))
+                         : bilerp_reference(w00, w10, w01, w11, lut[p00[3]], lut[p10[3]], lut[p01[3]], lut[p11[3]]);
+            if (ch == MIP_RGB_MEAN) out[0] = (out[0] + out[1] + out[2]) / PBRT_F(3.0);
             return;
         }
         if (nc == 1) {
@@ -1416,14 +1383,15 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f s
     mipmap_fetch_texel(mm, level, is + 1, it + 1, t11);
 
     for (i32 c = 0; c < 4; ++c)
-        out[c] = mm->storage == PBRT_MIP_U8 && mm->n_channels == 1 && c != 3
-                     ? bilerp_reference(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c])
-                     : bilerp4_fma(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
+        out[c] = bilerp_reference(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
+    if (ch == MIP_RGB_MEAN) out[0] = (out[0] + out[1] + out[2]) / PBRT_F(3.0);
 }
 
 static i32 round_texel_index(Float x) {
     if (!cf_isfinite(x)) return 0;
-    Float r = (x >= PBRT_F(0.0)) ? cf_floor(x + PBRT_F(0.5)) : cf_ceil(x - PBRT_F(0.5));
+    Float r = cf_floor(cf_fabs(x));
+    if (cf_fabs(x) - r >= PBRT_F(0.5)) r += PBRT_F(1.0);
+    if (x < PBRT_F(0.0)) r = -r;
     if (r >= (Float)INT32_MAX) return INT32_MAX;
     if (r <= (Float)INT32_MIN) return INT32_MIN;
     return (i32)r;
@@ -1458,7 +1426,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
     Float C = d0x * d0x + d1x * d1x + PBRT_F(1.0);
     Float det = A * C - B * B * PBRT_F(0.25);
     if (det <= PBRT_F(0.0) || !cf_isfinite(det)) {
-        mipmap_bilerp_level(mm, ch, level, st, false, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
         return;
     }
     Float inv_f = PBRT_F(1.0) / det;
@@ -1468,7 +1436,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
 
     Float d = -B * B + PBRT_F(4.0) * A * C;
     if (!(d > PBRT_F(0.0)) || !cf_isfinite(d)) {
-        mipmap_bilerp_level(mm, ch, level, st, false, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
         return;
     }
     Float inv_d = PBRT_F(1.0) / d;
@@ -1499,6 +1467,8 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
                     const u8 *p = row + (usize)((u32)is & mx) * 3u;
                     if (ch >= 0) {
                         s0_c += wt * lut[p[ch]];
+                    } else if (ch == MIP_RGB_MEAN) {
+                        s0_c += wt * ((lut[p[0]] + lut[p[1]] + lut[p[2]]) / PBRT_F(3.0));
                     } else {
                         s0_c += wt * lut[p[0]];
                         s1_c += wt * lut[p[1]];
@@ -1514,7 +1484,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
             out[2] = s2_c / sum_wts;
             out[3] = PBRT_F(1.0);
         } else {
-            mipmap_bilerp_level(mm, ch, level, st, false, out);
+            mipmap_bilerp_level(mm, ch, level, st, out);
         }
         return;
     }
@@ -1527,13 +1497,9 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
             if (r2 < PBRT_F(1.0)) {
                 i32 idx = i32_clamp((i32)(r2 * (Float)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
                 Float wt = g_ewa_lut[idx];
-                if (ch >= 0) {
-                    sum[0] += wt * mipmap_fetch_one(mm, lv, is, it, ch, false);
-                } else {
-                    Float tex[4];
-                    mipmap_fetch_texel(mm, level, is, it, tex);
-                    for (i32 c = 0; c < 4; ++c) sum[c] += wt * tex[c];
-                }
+                Float tex[4];
+                mipmap_fetch_filtered(mm, ch, level, is, it, tex);
+                for (i32 c = 0; c < (ch == MIP_RGBA ? 4 : 1); ++c) sum[c] += wt * tex[c];
                 sum_wts += wt;
             }
         }
@@ -1541,11 +1507,11 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
     if (sum_wts > PBRT_F(0.0)) {
         for (i32 c = 0; c < 4; ++c) out[c] = sum[c] / sum_wts;
     } else {
-        mipmap_bilerp_level(mm, ch, level, st, false, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
     }
 }
 
-static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0, Vec2f dst1, bool scalar_texture, Float out[4]) {
+static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0, Vec2f dst1, Float out[4]) {
     if (!mm || !mm->levels || mm->n_levels <= 0) {
         out[0] = out[1] = out[2] = PBRT_F(0.0);
         out[3] = PBRT_F(1.0);
@@ -1565,17 +1531,17 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0
         if (mm->filter_mode == PBRT_FILTER_POINT) {
             mipmap_point_level(mm, ch, i_level, st, out);
         } else if (mm->filter_mode == PBRT_FILTER_BILINEAR) {
-            mipmap_bilerp_level(mm, ch, i_level, st, scalar_texture, out);
+            mipmap_bilerp_level(mm, ch, i_level, st, out);
         } else {
             /* PBRT_FILTER_TRILINEAR */
             if (!(level > PBRT_F(0.0))) {
-                mipmap_bilerp_level(mm, ch, 0, st, scalar_texture, out);
+                mipmap_bilerp_level(mm, ch, 0, st, out);
             } else {
                 Float delta = level - (Float)i_level;
                 Float a[4], b[4];
-                mipmap_bilerp_level(mm, ch, i_level, st, scalar_texture, a);
-                mipmap_bilerp_level(mm, ch, i_level + 1, st, scalar_texture, b);
-                for (i32 c = 0; c < (ch >= 0 ? 1 : 4); ++c) out[c] = cf_lerp(delta, a[c], b[c]);
+                mipmap_bilerp_level(mm, ch, i_level, st, a);
+                mipmap_bilerp_level(mm, ch, i_level + 1, st, b);
+                for (i32 c = 0; c < (ch == MIP_RGBA ? 4 : 1); ++c) out[c] = cf_lerp(delta, a[c], b[c]);
             }
         }
         return;
@@ -1595,20 +1561,16 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0
         minor_len *= scale;
     }
     if (minor_len == PBRT_F(0.0)) {
-        mipmap_bilerp_level(mm, ch, 0, st, scalar_texture, out);
+        mipmap_bilerp_level(mm, ch, 0, st, out);
         return;
     }
     Float lod = cf_max(PBRT_F(0.0), mip_level(mm->n_levels, minor_len));
     i32 i_lod = (i32)cf_floor(lod);
-    if (i_lod >= mm->n_levels) {
-        mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
-        return;
-    }
     Float delta = lod - (Float)i_lod;
     Float a[4], b[4];
     mipmap_ewa_level(mm, ch, i_lod, st, dst0, dst1, a);
     mipmap_ewa_level(mm, ch, i_lod + 1, st, dst0, dst1, b);
-    for (i32 c = 0; c < (ch >= 0 ? 1 : 4); ++c) out[c] = cf_lerp(delta, a[c], b[c]);
+    for (i32 c = 0; c < (ch == MIP_RGBA ? 4 : 1); ++c) out[c] = cf_lerp(delta, a[c], b[c]);
 }
 
 PBRT_INLINE Float apply_scale_invert(Float v, Float scale, bool invert) {
@@ -1617,7 +1579,7 @@ PBRT_INLINE Float apply_scale_invert(Float v, Float scale, bool invert) {
 }
 
 void pbrt_mipmap_lookup_rgba(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1, Float out[4]) {
-    mipmap_lookup_raw(mm, -1, st, dst0, dst1, false, out);
+    mipmap_lookup_raw(mm, MIP_RGBA, st, dst0, dst1, out);
     if (!mm) return;
     if (mm->n_channels == 1) {
         Float v = apply_scale_invert(out[0], mm->scale, mm->invert);
@@ -1642,31 +1604,24 @@ Vec3f pbrt_mipmap_lookup_rgb(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f d
 }
 
 Float pbrt_mipmap_lookup_float(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1) {
-    if (!mm) return PBRT_F(0.0);
-    if (mm->n_channels != 3)
-        return pbrt_mipmap_lookup_channel(mm, st, dst0, dst1, PBRT_TEX_CH_AUTO);
-    Float rgba[4];
-    pbrt_mipmap_lookup_rgba(mm, st, dst0, dst1, rgba);
-    return (rgba[0] + rgba[1] + rgba[2]) * (PBRT_F(1.0) / PBRT_F(3.0));
+    return pbrt_mipmap_lookup_channel(mm, st, dst0, dst1, PBRT_TEX_CH_AUTO);
 }
 
 Float pbrt_mipmap_lookup_channel(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1, i32 ch) {
-    if (!mm) return PBRT_F(0.0);
+    if (!mm || ch < PBRT_TEX_CH_AUTO || ch > PBRT_TEX_CH_Y) return PBRT_F(0.0);
     i32 nc = mm->n_channels;
     Float tex[4];
-    if ((ch == PBRT_TEX_CH_AUTO && nc == 3) || (ch == PBRT_TEX_CH_Y && nc >= 3)) {
-        mipmap_lookup_raw(mm, -1, st, dst0, dst1, false, tex);
-        Float v = ch == PBRT_TEX_CH_Y ? PBRT_F(0.212671) * tex[0] + PBRT_F(0.715160) * tex[1] + PBRT_F(0.072169) * tex[2]
-                                    : (tex[0] + tex[1] + tex[2]) * (PBRT_F(1.0) / PBRT_F(3.0));
+    if (ch == PBRT_TEX_CH_Y && nc >= 3) {
+        mipmap_lookup_raw(mm, MIP_RGBA, st, dst0, dst1, tex);
+        Float v = PBRT_F(0.212671) * tex[0] + PBRT_F(0.715160) * tex[1] + PBRT_F(0.072169) * tex[2];
         return apply_scale_invert(v, mm->scale, mm->invert);
     }
     bool alpha = ch == PBRT_TEX_CH_A && nc > 1;
     if (alpha && nc == 3) return PBRT_F(1.0);
-    if (ch < PBRT_TEX_CH_AUTO || ch > PBRT_TEX_CH_Y) return PBRT_F(0.0);
     if (alpha) ch = nc - 1;
-    else if (ch == PBRT_TEX_CH_AUTO) ch = nc == 4 ? 3 : 0;
+    else if (ch == PBRT_TEX_CH_AUTO) ch = mm->has_alpha ? nc - 1 : (nc >= 3 ? MIP_RGB_MEAN : 0);
     else if (ch >= nc) ch = 0;
-    mipmap_lookup_raw(mm, ch, st, dst0, dst1, false, tex);
+    mipmap_lookup_raw(mm, ch, st, dst0, dst1, tex);
     return alpha ? tex[0] : apply_scale_invert(tex[0], mm->scale, mm->invert);
 }
 
@@ -1674,10 +1629,9 @@ Float pbrt_mipmap_lookup_alpha(const PbrtMIPMap *mm, Vec2f st) {
     if (!mm || !mm->levels || mm->n_levels <= 0) return PBRT_F(1.0);
     Float raw[4];
     i32 nc = mm->n_channels;
-    mipmap_bilerp_level(mm, nc == 3 ? -1 : nc - 1, 0, st, false, raw);
+    mipmap_bilerp_level(mm, nc == 3 ? MIP_RGB_MEAN : nc - 1, 0, st, raw);
     if (nc == 4 || nc == 2) return raw[0];
-    Float v = nc == 1 ? raw[0] : (raw[0] + raw[1] + raw[2]) * (PBRT_F(1.0) / PBRT_F(3.0));
-    return apply_scale_invert(v, mm->scale, mm->invert);
+    return apply_scale_invert(raw[0], mm->scale, mm->invert);
 }
 
 /* CRITICAL parity fix: direct level-0 Bilerp lookup (NEVER MIP-blurred) for normal maps! */
@@ -2271,18 +2225,10 @@ Float pbrt_tex_eval_float(const PbrtTextureStore *store, i32 tex_id, const PbrtT
         if (!mm) return PBRT_F(0.0);
         Vec2f st, dst0, dst1;
         pbrt_map2d_eval(&t->imagemap.map2d, ctx, &st, &dst0, &dst1);
-        /* Flip V coordinate and negate V derivatives to match image-space top-left origin */
+        /* The CPU image mapping flips the coordinate, preserving both
+         * mapped differentials for the EWA ellipse. */
         st.y = PBRT_F(1.0) - st.y;
-        dst0.y = -dst0.y;
-        dst1.y = -dst1.y;
-        Float v;
-        // v4 FloatImageTexture uses one filter for every material parameter.
-        if (t->imagemap.channel == PBRT_TEX_CH_AUTO) {
-            Float raw[4];
-            mipmap_lookup_raw(mm, 0, st, dst0, dst1, true, raw);
-            v = apply_scale_invert(raw[0], mm->scale, mm->invert);
-        } else
-            v = pbrt_mipmap_lookup_channel(mm, st, dst0, dst1, (i32)t->imagemap.channel);
+        Float v = pbrt_mipmap_lookup_channel(mm, st, dst0, dst1, (i32)t->imagemap.channel);
         return apply_scale_invert(v, t->imagemap.scale, t->imagemap.invert);
     }
     case PBRT_TEX_PTEX: {
@@ -2393,13 +2339,6 @@ SampledSpectrum pbrt_tex_eval_spectrum(const PbrtTextureStore *store, i32 tex_id
         Vec2f st, dst0, dst1;
         pbrt_map2d_eval(&t->imagemap.map2d, ctx, &st, &dst0, &dst1);
         st.y = PBRT_F(1.0) - st.y;
-        dst0.y = -dst0.y;
-        dst1.y = -dst1.y;
-        if (mm->n_channels <= 2) {
-            Float v = pbrt_mipmap_lookup_float(mm, st, dst0, dst1);
-            v = apply_scale_invert(v, t->imagemap.scale, t->imagemap.invert);
-            return spec_splat(v);
-        }
         Vec3f rgb = pbrt_mipmap_lookup_rgb(mm, st, dst0, dst1);
         rgb.x = apply_scale_invert(rgb.x, t->imagemap.scale, t->imagemap.invert);
         rgb.y = apply_scale_invert(rgb.y, t->imagemap.scale, t->imagemap.invert);

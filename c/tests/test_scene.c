@@ -793,6 +793,30 @@ static void test_mix_name_keys(void) {
     }
 }
 
+static void test_mipmap_cache_precision(void) {
+    const char *path = "build/test_tmp/pbrt_c_cache.png";
+    u8 rgb[] = {91, 143, 227};
+    CImage img = {.width=1, .height=1, .n_channels=3, .fmt=CIMG_FMT_U8, .pixels_u8=rgb};
+    EXPECT_TRUE(c_png_write(path, &img));
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\n"
+        "Camera \"perspective\"\nWorldBegin\n"
+        "Texture \"a\" \"float\" \"imagemap\" \"string filename\" \"build/test_tmp/pbrt_c_cache.png\" \"string encoding\" \"gamma 2\"\n"
+        "Texture \"b\" \"float\" \"imagemap\" \"string filename\" \"build/test_tmp/pbrt_c_cache.png\" \"string encoding\" \"gamma 2.0000001\"\n"
+        "Texture \"c\" \"float\" \"imagemap\" \"string filename\" \"build/test_tmp/pbrt_c_cache.png\" \"string encoding\" \"gamma 2.0002\"\n"
+        "Texture \"d\" \"float\" \"imagemap\" \"string filename\" \"build/test_tmp/pbrt_c_cache.png\" \"string encoding\" \"gamma 2\" \"float maxanisotropy\" 8.001\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError error = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "cache.pbrt", &opts, &scene, &error);
+    EXPECT_TRUE(ok);
+    if (ok) {
+        EXPECT_EQ_I64(scene.textures.n_mipmaps, sizeof(Float) == 4 ? 3 : 4);
+        pbrt_scene_destroy(&scene);
+    }
+    sys_unlink(path);
+}
+
 static void test_crop_precision_and_bounds(void) {
     static const char film[] =
         "\n  Film \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 8 \"float cropwindow\" [0 %s 0 1]\n"
@@ -1122,6 +1146,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(reject_nested_object_instance);
         TEST_RUN(mix_name_keys);
         TEST_RUN(crop_precision_and_bounds);
+        TEST_RUN(mipmap_cache_precision);
         TEST_RUN(integrator_error_locations);
         TEST_RUN(worldend_include_error_loc);
         TEST_RUN(iss51_anim_curves_and_point_filter);

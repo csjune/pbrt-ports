@@ -227,6 +227,14 @@ static void test_png_synthetic_and_encodings(void) {
     c_image_free(&img);
     sys_free(png);
 
+    // Source alpha 65534 rounds to one in binary16. Keep its original meaning.
+    u8 raw_ya16[] = {0, 0x19, 0x19, 0xff, 0xfe};
+    png = build_test_png(1, 1, 16, 4, 0, raw_ya16, sizeof(raw_ya16), nullptr, 0, nullptr, 0, &plen);
+    EXPECT_TRUE(c_png_read_mem_u8(png, plen, CIMG_ENC_LINEAR, 0.0f, &img));
+    EXPECT_TRUE(img.source_nonopaque_alpha && img.pixels_f32[1] == 1.f);
+    c_image_free(&img);
+    sys_free(png);
+
     // B. 8-bit GrayA (ct=4) linear alpha check: (128, 64)
     u8 raw_ga[1 + 2] = { 0, 128, 64 };
     png = build_test_png(1, 1, 8, 4, 0, raw_ga, sizeof(raw_ga), nullptr, 0, nullptr, 0, &plen);
@@ -462,8 +470,11 @@ static void test_pfm_qoi_tga_hdr(void) {
         EXPECT_NEAR_F32(dst.pixels_f32[i * 4 + 0], qsrc.pixels_f32[i * 4 + 0], 5e-3f);
         EXPECT_NEAR_F32(dst.pixels_f32[i * 4 + 3], qsrc.pixels_f32[i * 4 + 3], 3e-3f);
     }
-    sys_unlink(tmp_qoi);
     c_image_free(&dst);
+    EXPECT_TRUE(c_image_read_compact(tmp_qoi, CIMG_ENC_AUTO, 0, &dst));
+    EXPECT_TRUE(dst.pixels_u8 && !dst.pixels_f32 && dst.pixels_u8[7] == 128);
+    c_image_free(&dst);
+    sys_unlink(tmp_qoi);
     c_image_free(&qsrc);
 
     // TGA RLE 32-bit top-down (2x2)
@@ -485,6 +496,13 @@ static void test_pfm_qoi_tga_hdr(void) {
     EXPECT_NEAR_F32(dst.pixels_f32[12 + 1], 1.0f, 1e-6f);
     EXPECT_NEAR_F32(dst.pixels_f32[12 + 3], 64.0f / 255.0f, 1e-6f);
     c_image_free(&dst);
+
+    const char *tmp_tga = "build/test_tmp/pbrt_c_test_out.tga";
+    EXPECT_TRUE(sys_write_entire_file(tmp_tga, tga, sizeof(tga)));
+    EXPECT_TRUE(c_image_read_compact(tmp_tga, CIMG_ENC_AUTO, 0, &dst));
+    EXPECT_TRUE(dst.pixels_u8 && !dst.pixels_f32 && dst.pixels_u8[3] == 128 && dst.pixels_u8[15] == 64);
+    c_image_free(&dst);
+    sys_unlink(tmp_tga);
 
     // Radiance HDR (new-style RLE, 8x1 with EXPOSURE=2.0)
     u8 hdr[256];

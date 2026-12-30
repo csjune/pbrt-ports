@@ -140,7 +140,7 @@ typedef struct PbrtMIPMap {
     Float              max_anisotropy;
     Float              scale;
     bool             invert;
-    bool             has_alpha;
+    bool             has_alpha;   /* nonopaque alpha in the original source */
     bool             alpha_linear;
     i8               alpha_ch;    /* channel index of linear alpha, or -1 */
     Float              u8_lut[256]; /* 8-bit color decode LUT (sRGB/gamma/linear) */

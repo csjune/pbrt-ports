@@ -56,6 +56,7 @@ typedef struct {
     CImgPixelFmt   fmt;
     CImgColorSpace colorspace;
     bool           has_alpha;
+    bool           source_nonopaque_alpha; // retained before rounding PNG16 to half
     bool           alpha_linear; // true: channel 3 is linear (e.g. PNG RGBA alpha, matches v4)
     CImgEncoding   u8_encoding;  // encoding of pixels_u8 color channels when pixels_f32 == nullptr
     f32            u8_gamma;     // gamma exponent when u8_encoding == CIMG_ENC_GAMMA

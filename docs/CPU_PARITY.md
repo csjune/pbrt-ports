@@ -14,6 +14,13 @@ camera dimensions from transport dimensions in the double-precision
 wavefront sampler. A fixed seed can produce a different image from the
 earlier revisions even when the scene file has not changed.
 
+Linux x64 CI compares seven renderer pairs in FP32 and FP64. The full
+matrix covers all eight implementations in 14 runs. It compares
+v4o with the pinned v4, cpp with v4o, and C#, C, Zig, LL and Minst with cpp.
+The [generated scenes](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork)
+require exact RGB per seed. These checks are separate from the scene
+measurements below and from the seven-renderer timing plan.
+
 ## Isolated real-scene comparisons
 
 Full original crop, FP32 mode, 1 spp, seed 0, six physical P cores, decoded EXR RGB vs the same reference. Each row describes the *isolated* change, not a later combined build or a convergence claim. Δ is the signed mean linear RGB deviation in percent. FLIP is from CPU `imgtool`.

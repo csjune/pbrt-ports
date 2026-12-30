@@ -43,7 +43,15 @@ Inspect the actual renderer commands in `compile_commands.json`. The focused tes
 | Did sample paths change materially in a small scene? | Default [path comparison](../tools/check_path_parity.py) | Linear RGB MAE ≤ `1e-5` on the mean images. This can pass even when individual samples or pixels differ. |
 | Is a large mean brightness shift visible? | `--max-rel-mean 4.0` | Same mean images, compare absolute relative mean RGB change in percent **instead of** MAE. Passing is not proof of identical paths or an unbiased estimator. |
 
-In [CI](../.github/workflows/ci.yml), the FP32 C baseline is an additional sample-stream control for LL, Zig and C#. The FP32 C++ pair (`cpp` vs `v4o`) also has an MAE gate. The C/Zig pair has an exact per-seed check in both modes. The [direct FP32 checks](V4_PARITY_TESTS.md#current-seven-way-checks) compare all six ports with v4. See the [seven-way results](CPU_PARITY.md). No port-to-port control replaces `v4` as the rendering reference for any of the six ports. Compare deterministic paths with `--exact` only where identity is expected. For `*_repeat`, both processes run the candidate, not the reference.
+[Linux x64 CI](CPU_PARITY.md#reproducing-current-comparisons) checks every port
+against a matching-precision build of v4, v4o or cpp. The pinned v4 remains
+the reference for all seven ports.
+
+The optional [synthetic path job](../.github/workflows/ci.yml) also compares
+six ports directly with v4 in [15 FP32 cases](V4_PARITY_TESTS.md#current-seven-way-checks).
+It uses C as an additional FP32 control for LL, Zig and C#, compares cpp
+with v4o by MAE and checks C against Zig exactly in both precisions. For
+`*_repeat`, both processes run the candidate.
 
 ```sh
 # REF and CANDIDATE are distinct executables of the same precision.

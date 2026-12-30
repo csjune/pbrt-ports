@@ -4,7 +4,7 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
-The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/d08ad580fcc987d5ce336219b68bfdd5bc202198/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/9693cf700e377892d58fc938245196de87c96b46/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
+The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/2f98dd65d95a4224ec5d6cff72ab724103139b52/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/286e9da6ca17056c52ac349bfdcacfa090f5a61d/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
 
 `@pbrt_sobol_sample_block8` handles lazy setup. Call `@pbrt_sobol_sample_prepared_block8` only after the renderer's table is prepared. Both sample eight consecutive dimensions, not eight paths.
 
@@ -273,7 +273,7 @@ as the final argument. Keep that time throughout the path, including
 shadow and subsurface probes. Calls without the `_at` suffix use time zero.
 
 ### Phase 6 Core Tagged-Union IDs (`lib/core/`, `lib/scene/`)
-- **Accelerator** (`PbrtScene.accel_kind`, field 41): `0=SAH BVH`, `1=KdTree`, `2=HLBVH` (when `PbrtBVH.field11 != null`, BVH intersectors delegate to KdTree).
+- **Accelerator** (`PbrtScene.accel_kind`, field 41): `0=SAH BVH`, `1=KdTree`, `2=HLBVH`, `3=equal`, `4=middle` (when `PbrtBVH.field11 != null`, BVH intersectors delegate to KdTree).
 - **Shape** (`PbrtShape.kind`): `0=Sphere`, `1=Disk`, `2=Cylinder`, `3=BilinearPatch` (`extra_ptr -> %struct.BilinearPatchData`, 136B: `p00, p01, p10, p11, n00, n01, n10, n11, uv00, uv01, uv10, uv11, has_n, has_uv`; `LoopSubdiv` tessellates into `%struct.PbrtTriMesh`).
 RGB source spaces are borrowed pointers to immutable built-ins (`null` = sRGB).
 `PbrtGfxState` field 9 holds the active space. Fields 10–11 carry the pending
@@ -410,7 +410,7 @@ Delta lights use weight one.
 
 `PbrtParseCtx` field 77 owns the selected integrator location until final validation. Fields 78–81 retain the final camera’s resolved lens path, aperture path or shape, stop diameter and focus distance until the film diagonal is known. Field 82 owns the pending camera motion, fields 83–84 record explicit seeds, and fields 85–86 retain the camera transform failure flag and the owned `Camera` location until the shutter, transform and lens checks finish. A new `Camera` replaces the previous state. Only the last integrator directive supplies the scene budget. SPPM requires a finite positive radius. MLT requires nonnegative depth and positive bootstrap, chain and mutation counts.
 
-MLT samples and counts mutations over the same filter-expanded `Film::SampleBounds` (FP32 area truncated before multiplying). Chain RNGs select the bootstrap sample by alias index and drive acceptance. Primary streams use the selected index and scene seed, not a fresh chain seed.
+MLT samples the filter-expanded `Film::SampleBounds`. The [mutation budget](../lib/integrators/mlt.ll) is `ceil(area × mutationsperpixel)`. The resulting count divided by the area determines the normalization density. Chain RNGs select the bootstrap sample by alias index and drive acceptance. Primary streams use the selected index and scene seed, not a fresh chain seed.
 
 Both walks keep the triangle ID and UV footprint at each surface vertex. The camera walk projects its auxiliary rays through null and specular intersections. After a non-specular event and on the light walk, use the minimum camera differentials with the sampler's pixel scale. Connections and MIS must evaluate the same filtered BSDF used when the vertex was generated.
 

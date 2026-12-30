@@ -4,7 +4,7 @@ See the [LLVM 23 toolchain, literal and code-generation audit](LLVM23.md) for th
 
 ## Current CPU implementations
 
-The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), not a floating upstream branch. These are implementation choices, **not measured rankings**. All seven support FP32 and FP64. This table describes the usual Linux x64 CPU builds; specific paths depend on precision and hardware.
+The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), not a floating upstream branch. These are implementation choices, **not measured rankings**. All eight support FP32 and FP64. This table describes the usual Linux x64 CPU builds; specific paths depend on precision and hardware.
 
 | Renderer | CPU geometry path | Render CLI Vertex Drop | Runtime | Release training / non-PGO control |
 |---|---|---|---|---|
@@ -15,10 +15,11 @@ The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), 
 | [C](../c/README.md) | CWBVH8, Tri8 | On | Zero-CRT C23 | LLVM static PGO / `PGO=0` |
 | [LL](../ll/README.md) | MBVH8, Tri8 | On | Zero-CRT LLVM IR | LLVM static PGO / `PGO=0` |
 | [Zig](../zig/README.md) | CWBVH8, Tri8 / AlphaTri8 | On | Zero-CRT Zig | ReleaseFast, no offline training |
+| [Minst](../minst/README.md) | MBVH8, Tri8 | On | Zero-CRT Minst | `OPT=O3`, no offline training |
 
 - **Storage and precision:** Eight-way bounds are conservative; the table does not imply that FP64 uses FP32-packed nodes. For example, [Zig](../zig/src/geo/bvh.zig) uses unquantized FP64 bounds. A retained fallback or area emitter may require the original positions even when compaction is enabled.
-- **Arithmetic:** Sharing an acceleration structure does not imply identical shading math. [cpp](../cpp/src/pbrt/util/sampling.cpp) uses a dedicated FP32 spherical-triangle half-chord reduction. The [six ports](PRECISION.md) use common RGB table bytes and explicit polynomial FMA, not a fused visible-wavelength inverse. The [standalone Lab fitters](CPU_PARITY.md#numerical-contracts-and-tests) now agree across both runtime families.
-- **Comparison:** [Seven-way checks](CPU_PARITY.md) use **no native PGO training**. C# still uses its normal Release runtime. A [seven-way plan](../tools/README.md) needs a new output directory; five-way timings and checkpoints are not inputs. No historical speedup below is extrapolated to `cpp` or `zig`.
+- **Arithmetic:** Sharing an acceleration structure does not imply identical shading math. [cpp](../cpp/src/pbrt/util/sampling.cpp) uses a dedicated FP32 spherical-triangle half-chord reduction. The [seven ports](PRECISION.md) use common RGB table bytes and explicit polynomial FMA, not a fused visible-wavelength inverse. The [standalone Lab fitters](CPU_PARITY.md#numerical-contracts-and-tests) now agree across both runtime families.
+- **Comparison:** The [earlier seven-renderer measurements](CPU_PARITY.md) used **no native PGO training**. C# still uses its normal Release runtime. A [seven-way plan](../tools/README.md) needs a new output directory; five-way timings and checkpoints are not inputs. The timing plan excludes Minst. No historical speedup below is extrapolated to `cpp`, `zig` or `minst`.
 
 ## Historical feature matrix
 
@@ -313,7 +314,7 @@ See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating
 - **Measured materials and subsurface scattering.** `c/` shares angular lookups across wavelengths and defers BSSRDF construction until transmission. The interior 4×4 spline path preserves the order of profile and PDF products. Probe intersections use reservoir sampling rather than a fixed hit cap.
 - **MIPMap generation.** The [C pyramid builder](../c/src/core/texture.c) and [LL U8 path](../ll/lib/io/image.ll) use unquantized linear FP32 reductions, trading temporary memory for correct coarse levels. Feeding rounded U8 or Half results back into the next reduction changes the average. [LL rounding and alpha tests](../ll/tests/test_io.ll), [C pyramid tests](../c/tests/test_tex_film.c) and [deep texture tests](../c/tests/test_path.c) cover both filtering and its eligibility checks.
 - **Vacuum transport.** [C VolPath](../c/src/integrators/path.c) can skip medium work on a vacuum segment, but must not dispatch to Path when the medium store is empty. VolPath uses balance MIS and draws a roulette variate even after the first surface bounce. The [regression](../c/tests/test_path.c) checks v4 image regions and pixel identity with and without an unused medium declaration.
-- **Volumes.** The [LLVM distance sampler](../ll/lib/math/sampling.ll) accepts uniforms through `OneMinusEpsilon` (`1 − 2⁻²⁴`), not `0.9999`. This preserves the exponential tail in VolPath, Wavefront and specialized NanoVDB tracking. `c/` and `ll/` use double precision for the normalized Planck calculation before returning FP32 spectra.
+- **Volumes.** The [LLVM distance sampler](../ll/lib/math/sampling.ll) accepts uniforms through `OneMinusEpsilon` (`1 − 2⁻²⁴` in FP32). This preserves the exponential tail in VolPath, Wavefront and specialized NanoVDB tracking. [C](../c/src/core/spectrum.c) and [LL](../ll/lib/math/spectrum.ll) evaluate normalized Planck spectra in the selected precision.
 
 ### LL image accuracy
 
@@ -374,9 +375,9 @@ The combined SIMD + Full LTO build also matched on all five scenes. The isolated
 
 ### Render-time mesh compaction
 
-Vertex Drop (`--compact-meshes`) is **on by default** in all six port CLIs. Use `--no-compact-meshes` to retain original positions. The last flag wins. `--stats` reports the selected option, not how many meshes qualified. Library defaults are unchanged.
+Vertex Drop (`--compact-meshes`) is **on by default** in all seven port CLIs. Use `--no-compact-meshes` to retain original positions. The last flag wins. `--stats` reports the selected option, not how many meshes qualified. Library defaults are unchanged.
 
-After the CPU BVH is built, eligible meshes can release their indexed positions. Shading uses the exact FP32 vertices from the winning opaque or alpha-tested lane, not reconstructed edges or quantized bounds. Keep the same flag setting across ports when comparing them. The upstream `v4` reference is unchanged.
+After the CPU BVH is built, eligible meshes can release their indexed positions. Shading reads the original vertex coordinates from the winning opaque or alpha-tested lane. Keep the same flag setting across ports when comparing them. The upstream `v4` reference is unchanged.
 
 | Port | When positions can be released |
 |---|---|
@@ -385,7 +386,7 @@ After the CPU BVH is built, eligible meshes can release their indexed positions.
 | [cpp](../cpp/src/pbrt/scene.cpp) | Only complete non-emissive CPU mesh slabs when an MBVH8 no longer retains simple or fallback triangles. |
 | [Zig](../zig/src/geo/bvh.zig) | `canDropMeshPositions` checks area-light and generic references after Tri8/AlphaTri8 packing. [Scene construction](../zig/src/scene/scene.zig) applies this to root and instance BVHs. |
 | [C](../c/README.md#render-time-mesh-compaction) | A scene-owned mesh with no area light or generic triangle references can release its positions. |
-| [LL](../ll/README.md#render-time-mesh-compaction) | A finalized MBVH8 must have packed every triangle in that tree. Non-emissive meshes in the top level and each shared object prototype are considered separately. |
+| [LL](../ll/README.md#render-time-mesh-compaction), [Minst](../minst/src/single/scene/scene.ms) | A finalized MBVH8 must have packed every triangle in that tree. Non-emissive meshes in the top level and each shared object prototype are considered separately. |
 
 **Correctness check, not a benchmark.** The [CLI regression check](../tools/check_mesh_cli.py) verifies the default, both explicit settings and flag order on the same scene. With compaction enabled and disabled, decoded RGB matched bit for bit **within each port** and all channels were finite. The checks used 48×48 images, one worker and seed 31: the [opaque, alpha, emitter and instance scene](../ll/tests/data/compact-meshes.pbrt) in CPU and wavefront modes, a mixed triangle/sphere scene with BVH and KdTree, and a 100-triangle scene spanning multiple blocks. C#, v4o and LL each ran all five pairs; C# FP64 also ran the first four as fallback checks. The test does not imply pixel equality between ports.
 

@@ -12,7 +12,7 @@ Standalone pure-Zig (`0.17.1`) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 - **Dual precision**: default FP32 (`Float = f32`) and FP64 (`-Dfloat_as_double=true` / `FLOAT_AS_DOUBLE=1`, `Float = f64`)
 - **The ten rendering integrators** include `volpath` (default), `path`, `simplepath`, `simplevolpath`, `ao`, `randomwalk`, `bdpt`, `lightpath`, `mlt`, and deterministic chunked `sppm`. The `--wavefront` mode uses 8×8 tiles and structure-of-arrays queues.
 - **Full feature coverage**: all 13 materials, 13 float + 13 spectrum textures, U8/F16/F32 EWA `MIPMap`, Ptex, OpenEXR (NONE/RLE/ZIPS/ZIP/PIZ/PXR24/B44/DWAA/DWAB, scanline/tiled/multipart, 25-ch GBuffer & Spectral films), PNG/PFM/QOI/TGA/HDR, ASCII/binary/gzip PLY + parallel BFS displacement, NanoVDB + fused achromatic tracking, CWBVH8 + SIMD8 `Tri8`/`AlphaTri8` + `HotCurve` + `HotBLP` + 2-level TLAS/BLAS `HotInstance` + `KdTree` + Vertex Drop (`--compact-meshes`), 2-wide SIMD `LightBVH`, FP64 SAT Portal lights, `TabulatedBSSRDF`, `--format`/`--upgrade`/`--toply`, and `--display-server` (`tev`).
-- **Strict accuracy preservation**: Zig strict IEEE-754 float semantics (no implicit FMA contraction), explicit `@mulAdd`, unquantized FP64 CWBVH8 bounds in double mode, and bit-for-bit parity (`MAE = 0`) against `c/` across all 48 synthetic path-parity checks.
+- **Strict accuracy preservation**: Zig strict IEEE-754 float semantics (no implicit FMA contraction), explicit `@mulAdd`, unquantized FP64 CWBVH8 bounds in double mode, and [per-seed RGB comparisons](../docs/V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork) against `cpp/` in both precisions. The earlier 48-case path comparison against `c/` reported bit-for-bit agreement (`MAE = 0`).
 
 The `function` integrator reports mean squared error by sample count for six
 test functions. Check the double-precision build with
@@ -47,7 +47,7 @@ zig build test -Dfloat_as_double=true
 
 ```sh
 python3 tools/check_mesh_cli.py zig/build/pbrt
-python3 tools/check_film_cli.py zig/build/pbrt
+python3 tools/check_film_cli.py --check-camera-errors zig/build/pbrt
 python3 tools/check_portal_bdpt.py zig/build/pbrt
 python3 tools/check_sppm.py zig/build/pbrt
 python3 tools/check_transport_cli.py zig/build/pbrt

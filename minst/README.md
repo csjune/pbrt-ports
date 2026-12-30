@@ -18,7 +18,7 @@ The tested toolchain uses these revisions.
 | [Minst](https://github.com/csjune/minst-lang) | [ed69f06c](https://github.com/csjune/minst-lang/commit/ed69f06c97a51af0e04741d3f7ace5ee68a998ee) |
 | [lml](https://github.com/lml-pkg/lml) | [b8042189](https://github.com/lml-pkg/lml/commit/b80421895b54516a555aee2a9b5a700ea1ec96a1) |
 | [lml-std](https://github.com/lml-pkg/lml-std) | [e9efa434](https://github.com/lml-pkg/lml-std/commit/e9efa434e38137e115a2a729243a45779a7d7d72) |
-| [lml-ext](https://github.com/lml-pkg/lml-ext) | [f171acd8](https://github.com/lml-pkg/lml-ext/commit/f171acd8637eea504e48f4e7940588389c20093a) |
+| [lml-ext](https://github.com/lml-pkg/lml-ext) | [286e9da6](https://github.com/lml-pkg/lml-ext/commit/286e9da6ca17056c52ac349bfdcacfa090f5a61d) |
 
 Run these commands from the repository root. The first build uses Git to resolve the
 packages pinned in [lml.lock](lml.lock).
@@ -157,8 +157,13 @@ ActiveTransform All
 Camera "perspective" "float shutteropen" 0.25 "float shutterclose" 0.75
 ```
 
-The shutter must close after it opens. Each ray carries an absolute shutter
-time. Outside the transform interval the camera stays at the nearest endpoint.
+The shutter must close after it opens. Minst checks the saved transforms of
+the final camera before loading its lens. A transform error reports the file
+and position of that `Camera`, even in an included file. A valid replacement
+clears an earlier transform error.
+
+Each ray carries an absolute shutter time. Outside the transform interval
+the camera stays at the nearest endpoint.
 Within the interval the renderer interpolates translation, rotation along
 the shortest quaternion arc, and scale and shear. The `camera` and
 `cameraworld` frames use the midpoint of `TransformTimes` and remain fixed
@@ -251,8 +256,8 @@ those target families. Run the [CLI regression checks](../tools/check_minst_cli.
 after a complete build.
 
 ```sh
-python tools/check_minst_cli.py minst/build
-python tools/check_minst_cli.py --fp64 minst/build-double
+python tools/check_minst_cli.py --check-libraries minst/build
+python tools/check_minst_cli.py --check-libraries --fp64 minst/build-double
 ```
 
 ## Source and data layout

@@ -1,6 +1,6 @@
 # Shared RGB-to-spectrum tables (64³)
 
-All six CPU ports ship the same four Jakob–Hanika sigmoid polynomial tables.
+All seven CPU ports ship the same four Jakob–Hanika sigmoid polynomial tables.
 Both FP32 and FP64 builds read **FP32 table data**, just as the reference does.
 Changing a standalone optimizer must not silently change a measured build.
 
@@ -27,6 +27,7 @@ and signs of zero, not merely the manifest. The ACES file is named
 
 - [C](../../c/src/data/embedded_luts.c) and [C++20](../../cpp/src/pbrt/util/rgb2spec_tables.cpp): `#embed`.
 - [LL](../../ll/lib/data/rgb2spec_tables.ll): `.incbin`.
+- Minst embeds the same files with `mem.embed` in [FP32](../../minst/src/single/tables/gamut.ms) and [FP64](../../minst/src/double/tables/gamut.ms).
 - [Zig](../../zig/src/data/embedded_luts.zig): `@embedFile`.
 - [C#](../../cs/src/Pbrt/Pbrt.csproj): `EmbeddedResource` (opt-out: `-p:PbrtRegenerateRgbTables=true`).
 - [v4o](../../v4o/CMakeLists.txt): converted by [bin_to_rgbspectrum_cpp.py](../../tools/bin_to_rgbspectrum_cpp.py) (opt-out: `-DPBRT_REGENERATE_RGB_TO_SPECTRUM_TABLES=ON`).

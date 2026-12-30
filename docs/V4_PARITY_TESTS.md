@@ -1,6 +1,6 @@
 # Regression Tests by CPU Port Defect
 
-[Seven-way non-PGO results](CPU_PARITY.md) · [CPU reference selection](V4_REFERENCE.md) · [Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
+[CPU comparisons](CPU_PARITY.md) · [CPU reference selection](V4_REFERENCE.md) · [Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
 
 Unit tests feed identical inputs directly into individual functions. Defects that cannot be isolated in a single function—parser configuration, RNG consumption order, medium boundaries, repeatability—are covered by passing small scenes to the real executables. This does not automatically imply identical results across different CPU compilers and math libraries.
 
@@ -124,25 +124,37 @@ first equals sign separates the option from its value. A second equals
 sign in a filename survives unchanged, while `--quiet=true=ignored` and
 empty boolean values must fail before writing an image.
 
-The suite contains 1,815 cases, 2,342 seed comparisons and 528 four-thread replays
-per executable and precision. It covers medium boundaries, shadow transmittance,
+For each pair and precision, the suite runs 1,816 cases with 2,344 per-seed
+RGB comparisons. Each executable repeats 530 runs with four threads.
+The cases cover medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
 `integrator/*` group adds random walks, light tracing, photon mapping, ambient
 occlusion, simple path tracing with independent light and BSDF sampling switches,
-and simple volume paths through scattering and emitting media. All 45 inputs
+and simple volume paths through scattering and emitting media. All 46 inputs
 must produce positive radiance. Multi-seed cases must respond to a seed change.
-The AO controls check that forcing diffuse materials preserves the hemisphere
-sample on ordinary surfaces. ACES cases also exercise D60 normalization
-and the conversion of float RGB pixels to sRGB for PFM output.
+With `--force-diffuse`, ambient occlusion draws reflectance samples before
+the hemisphere sample. The image must change. The dispersion case
+compares glass with an equivalent mixed material and checks that using a
+constant index of refraction changes the result.
+ACES cases also exercise D60 normalization and conversion to sRGB for PFM output.
 
 The `mlt-chain/*` and `lanczos/*` cases reproduce the inputs from
 [#218](https://github.com/csjune/pbrt-ports/issues/218) with seeds 0 through 3.
 Each seed is compared separately. The MLT cases use 50 chains per seed,
 10,000 bootstrap samples and a depth limit of four. The CLI overrides the
 scene's mutation budget with 512 for the room and 2,048 for the portal.
-This exercises 400 chains per renderer and precision. The check compares
-final pixels. It does not log individual acceptance decisions.
+This exercises 400 chains per renderer and precision. CI compares the final
+pixels. In a separate trace at [24659816](https://github.com/csjune/pbrt-ports/commit/2465981605ab400306e7693471691cb5bd3b392c),
+v4, C and LL agreed on all 2,138,112 accept or reject decisions in each
+precision. The trace recorded one byte per proposal immediately after the
+sampler accepted or rejected it. Each resulting frame matched its original
+uninstrumented run.
+
+The [C filter test](../c/tests/test_tex_film.c) checks Gaussian inverse-CDF
+coordinates and signed weights against v4 before generating a ray.
+At `(194.5, 30.5) / 256`, fusing the interpolation changes the result in
+both precisions.
 
 The Lanczos cases apply a radius-three sinc filter to the
 [surface scene](../tools/pgo/surface.pbrt) at 48×32 and 192×128.
@@ -220,6 +232,14 @@ limits are 5% and 20%. Uniform one-pixel emitters have a relative energy
 limit of `1e-5`. The checks include filter borders, cropped films, visible
 environments, hidden emitters, rejected light samples and invalid MLT budgets.
 
+The [film check](../tools/check_film_cli.py) verifies that an invalid final
+`Camera` reports its location in an included file and leaves the output
+untouched. A later valid camera can replace an invalid one. Use
+`--transforms-only` for just the camera tests. Add `--check-camera-errors`
+for C, Zig, LL and Minst to check one-based columns and the shutter and lens
+diagnostics. The [Minst motion checks](../tools/check_minst_motion.py) also
+test shutter timing, wavefront rendering and the EXR projection matrices.
+
 The `BDPT.VisualizationMatchesFilm` unit test in [v4o](../v4o/src/pbrt/cpu/integrators_test.cpp)
 and the reference fork renders a cropped image at depth zero. The single
 strategy must reproduce the main image in both `visualizeweights` and
@@ -267,8 +287,6 @@ in the full image with a one-pixel crop at the same explicit photon budget.
 Hash collisions must leave its RGB unchanged. A second scene uses two mirrors to check that
 two separate bounces of one photon both contribute. All CPU ports use
 the same grid regression values.
-Direct comparisons against the pinned v4 still report the resulting SPPM
-differences, including in the optional six-port workflow.
 
 Four `preview/sppm/*` cases receive the display updates over loopback during
 the four-thread replay. For the full frame, two room crops and a sky crop,
@@ -320,14 +338,13 @@ python3 tools/check_render_parity.py "$PORT" --reference "$REF" --seed-behavior
 |---|---:|---|
 | `--material-choices` | 24 | Each of 6,144 pixels must match one of the renderer's pure-material controls. The chosen child must agree with v4 at every pixel. Counts are checked against the expected proportions, including nested mixtures and endpoints. |
 | `--tie-choices` | 133 | Repaint both surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
-| `--texel-controls` | 411 | Check colors, scalar channels, spectra, wavelength selection and material choices within each renderer. Require the contrast input to change the output. |
+| `--texel-controls` | 434 | Check colors, scalar channels, spectra, wavelength selection and material choices within each renderer. Require the contrast input to change the output. |
 | `--hit-masks` | 412 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves, PLY displacement and instanced blockers. |
 | `--seed-behavior` | 36 | Compare scene and command-line seed controls within each renderer. Across renderers, compare which images change together when the sampler or global seed changes. |
 
 Use `--case` repeatedly to restrict a run to supported paths. Quote patterns so
 the shell leaves the wildcard intact. Unknown patterns and empty selections fail.
-The C renderer lacks a distinct kd-tree path for some scenes. Report any
-selection explicitly when sharing results.
+Report any selection explicitly when sharing results.
 
 ### Boundaries covered by the tests
 
@@ -341,6 +358,8 @@ selection explicitly when sharing results.
   `tie/edge/*` aims at the shared diagonal of two adjacent triangles with
   distinct emitters. Off-axis geometry forces equal-count BVH selection or
   kd-tree edge sorting. Both declaration orders run on CPU and wavefront.
+  `tie/hlbvh/upper/*` checks the surface-area split above the Morton treelets
+  when following the Morton order alone would select a different emitter.
 - Small projected triangles can have a positive lower bound on depth even when
   a conservative bound based on the projected edges is inconclusive. Tests also
   check rejected self hits, misses and the representable distance just below a hit.
@@ -398,7 +417,7 @@ selection explicitly when sharing results.
 
 ### Current seven-way checks
 
-Run the following with **FP32** non-PGO builds, once per port, to reproduce the 15 direct CPU checks in [CI](../.github/workflows/ci.yml). The complete default suite has 49 different-renderer checks and two same-renderer repeats. The second command measures the strict four-seed residuals in either precision, **not** the separate ±4% energy gate. See the [measured failures](CPU_PARITY.md#limits-and-diagnostics).
+The optional `v4-synthetic-parity` job in [CI](../.github/workflows/ci.yml) checks v4o, cpp, C#, C, LL and Zig directly against v4. The first command reproduces its 15 **FP32** checks with non-PGO builds. The complete default suite has 49 different-renderer checks and two same-renderer repeats. The second command applies the `1e-5` MAE limit to the four-seed mean image in either precision. The ±4% energy check runs separately. See the [measured failures](CPU_PARITY.md#limits-and-diagnostics).
 
 ```sh
 python3 tools/check_path_parity.py --case fog_flat_point --case fog_flat_area \
@@ -451,7 +470,7 @@ python3 tools/check_parity_cli.py "$PORT" --reference "$REF"
 | ZSobol dimension overflow | `92c7e95` → `f9f599f` | [Zig sample indices](../zig/src/core/sampling.zig) at dimensions 3, 4, 5, 63 and 64; [Wavefront medium control](../zig/src/integrators/wavefront.zig) at 4 and 8 spp. [Explicit ZSobol comparison](CPU_PREFLIGHT.md#zig-zsobol-dimension-width) |
 | Seven-engine runner | `d760a09` → `52fd6a4` | [Plan and checkpoint tests](../tools/test_bench.py), not performance samples. Old five-engine checkpoints must not be resumed as seven-engine runs. |
 
-The FP32 control comparisons with C for LL, Zig and C# remain enabled. The extra C++ pair is checked against one another, not C. The two-precision `--exact` Zig/C check covers synthetic scenes only. No threshold above establishes full-scene equivalence.
+The optional job also runs FP32 control comparisons with C for LL, Zig and C#. The extra C++ comparison uses v4o as the reference for cpp. The two-precision `--exact` Zig/C check covers synthetic scenes only. No threshold above establishes full-scene equivalence.
 
 ## Historical Defect → Test Index
 

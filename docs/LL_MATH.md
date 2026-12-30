@@ -16,8 +16,9 @@ compile flags; CPU v4 here uses `-ffp-contract=off`.
 
 - **Full-range sine/cosine:** Eight same-argument pairs across camera rays,
   sphere sampling, light bounds, rectangular sampling and subdivision use
-  `pbrt_sincos`. This is **not** `pbrt_fast_sincosf`, a sampling-specific
-  approximation. `math/trig_pair` covers 8,193 angles, signed zeros, quadrant
+  `pbrt_sincos`. At the time of this experiment, `pbrt_fast_sincosf` was a
+  sampling approximation. Both [entry points](../ll/lib/math/scattering.ll)
+  now use the same CPU kernel. `math/trig_pair` covers 8,193 angles, signed zeros, quadrant
   boundaries, tiny/large angles, infinity and NaN (by class). On its own the
   change passed `check_path_parity.py --exact --seeds 2` in both precisions
   (51/51 each) against pre-change LL. No time claim for a full render.
@@ -30,7 +31,7 @@ compile flags; CPU v4 here uses `-ffp-contract=off`.
   to G-buffer albedo, not just a sensor preview.
 - **Inner products:** `InnerProduct` (`v4/src/pbrt/util/spectrum.h`) sums
   rounded products in increasing wavelength order. Remove optional fusion in
-  18 spectral sum sites. Keep explicit FMA, e.g. the `FastExp` polynomial.
+  18 spectral sum sites. Preserve explicit FMA operations.
   `math/lut_order`, `math/xyz_order` and `math/y_order` failed before and
   passed after in both modes. The first two use a scalar X reference at all
   471 wavelengths and a zero-PDF lane. The third checks 32 distinct curves.
@@ -310,7 +311,9 @@ was unchanged. FP32 mean per-frame MAE rose from 1.596e-6 to 3.222e-4.
 interpolation reproduces this magnitude. Do not tune v4 arithmetic to hide
 a divergent Markov chain. Across 32 seeds the median `mlt` MAE changed
 5.22e-7 → 5.45e-7, with 0 → 1 samples above 0.001. `mltreg` had one such
-sample in each build. The precise later divergence is not resolved (#218).
+sample in each build. This trace did not isolate the later divergence.
+The [#218 regressions](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork)
+compare final pixels per seed.
 For the eight C# controls per precision, mean MAE was 3.510e-7 → 3.510e-7
 and 5.873e-8 → 5.873e-8. No performance inference.
 

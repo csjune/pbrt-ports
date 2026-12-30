@@ -2614,7 +2614,7 @@ done:
 }
 
 declare { %struct.Vec2f, float } @pbrt_patch_area_uv(ptr captures(none), %struct.Vec2f) nounwind memory(read)
-declare float @pbrt_patch_area_measure(ptr captures(none), %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
+declare float @pbrt_patch_area_pdf(ptr captures(none), %struct.Vec2f) nounwind memory(read)
 
 define dso_local i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr %out_uv, ptr %out_err) nounwind {
 entry:
@@ -2753,42 +2753,18 @@ emit:
   ret i32 0
 }
 
-; v4 reports object Area() on quadrics, including scaled ones (discouraged
-; by v4). A warped bilinear patch has a position-dependent area density.
-define dso_local float @pbrt_shape_emitter_measure(ptr captures(none) %shape, %struct.Vec3f %p, %struct.Vec3f %n, float %area) nounwind memory(read) {
+; Quadrics use the object-space area. Patch density is local to the hit.
+define dso_local float @pbrt_shape_emitter_pdf(ptr captures(none) %shape, %struct.Vec2f %st, float %area) nounwind memory(read) {
 entry:
   %kind = load i32, ptr %shape, align 4
   %patch = icmp eq i32 %kind, 3
   br i1 %patch, label %bilinear, label %quadric
 quadric:
-  ret float %area
+  %inv = fdiv float 1.0, %area
+  ret float %inv
 bilinear:
-  ; P = p - p00 = u B + v C + uv D. The Jacobian vector is A + u U + v V,
-  ; where A=B x C, U=B x D, V=D x C. Since P x D = u U - v V and
-  ; P x C = u (A + v V), J^2 = |A - P x D|^2 + 4 U . (P x C).
   %ep = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
   %data = load ptr, ptr %ep, align 8
-  %f01 = getelementptr %struct.Vec3f, ptr %data, i64 1
-  %f10 = getelementptr %struct.Vec3f, ptr %data, i64 2
-  %f11 = getelementptr %struct.Vec3f, ptr %data, i64 3
-  %p00 = load %struct.Vec3f, ptr %data, align 4
-  %p01 = load %struct.Vec3f, ptr %f01, align 4
-  %p10 = load %struct.Vec3f, ptr %f10, align 4
-  %p11 = load %struct.Vec3f, ptr %f11, align 4
-  %B = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
-  %C = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
-  %E = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
-  %D = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %E, %struct.Vec3f %B)
-  %P = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p, %struct.Vec3f %p00)
-  %A = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %C)
-  %U = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %D)
-  %H = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %D)
-  %K = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %C)
-  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %A, %struct.Vec3f %H)
-  %base = call float @pbrt_vec3_len_sq(%struct.Vec3f %delta)
-  %uk = call float @pbrt_vec3_dot(%struct.Vec3f %U, %struct.Vec3f %K)
-  %j2 = call float @llvm.fmuladd.f32(float 4.0, float %uk, float %base)
-  %j = call float @lml_safe_sqrtf(float %j2)
-  %measure = call float @pbrt_patch_area_measure(ptr %data, %struct.Vec3f %P, %struct.Vec3f %n, %struct.Vec3f %B, %struct.Vec3f %C, %struct.Vec3f %D, float %j)
-  ret float %measure
+  %pdf = call float @pbrt_patch_area_pdf(ptr %data, %struct.Vec2f %st)
+  ret float %pdf
 }

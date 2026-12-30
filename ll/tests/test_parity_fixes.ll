@@ -99,7 +99,7 @@ declare %struct.Vec3f @pbrt_swl_to_xyz(<4 x float>, %struct.SampledWavelengths)
 declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
 declare void @pbrt_light_free(ptr)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
-declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f)
 
 declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
@@ -236,8 +236,8 @@ entry:
   %s_u1 = call %struct.LightLiSample @pbrt_light_sample_li(ptr %ul, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec2f %u2, float 0.5, <4 x float> %lams, i32 1)
   %uv0 = extractvalue %struct.LightLiSample %s_u0, 5
   %uv1 = extractvalue %struct.LightLiSample %s_u1, 5
-  %updf0 = call float @pbrt_light_pdf_li(ptr %ul, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %dir_up, i32 0)
-  %updf1 = call float @pbrt_light_pdf_li(ptr %ul, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %dir_up, i32 1)
+  %updf0 = call float @pbrt_light_pdf_li(ptr %ul, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %dir_up, i32 0, %struct.Vec2f zeroinitializer)
+  %updf1 = call float @pbrt_light_pdf_li(ptr %ul, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %dir_up, i32 1, %struct.Vec2f zeroinitializer)
   %f1_a = icmp eq i32 %uv0, 1
   %f1_b = icmp eq i32 %uv1, 0
   %f1_c = fcmp ogt float %updf0, 0.0
@@ -274,14 +274,14 @@ entry:
   %iv1 = extractvalue %struct.LightLiSample %s_i1, 5
   %ipdf_s = extractvalue %struct.LightLiSample %s_i1, 2
   %wi_br = extractvalue %struct.LightLiSample %s_i1, 1
-  %pdf_br0 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_br, i32 0)
-  %pdf_br1 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_br, i32 1)
+  %pdf_br0 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_br, i32 0, %struct.Vec2f zeroinitializer)
+  %pdf_br1 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_br, i32 1, %struct.Vec2f zeroinitializer)
   ; Dim pixel (1,1) direction: uv=(0.75, 0.75) -> compensated PDF must be 0, full PDF > 0
   %uv_dim0 = insertvalue %struct.Vec2f undef, float 0.75, 0
   %uv_dim = insertvalue %struct.Vec2f %uv_dim0, float 0.75, 1
   %wi_dim = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv_dim)
-  %pdf_dm0 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_dim, i32 0)
-  %pdf_dm1 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_dim, i32 1)
+  %pdf_dm0 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_dim, i32 0, %struct.Vec2f zeroinitializer)
+  %pdf_dm1 = call float @pbrt_light_pdf_li(ptr %il, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %dir_up, %struct.Vec3f %wi_dim, i32 1, %struct.Vec2f zeroinitializer)
 
   %f1_e = icmp eq i32 %iv1, 1
   %f1_f = fcmp ogt float %ipdf_s, 0.0
@@ -1455,7 +1455,7 @@ declare i32 @pbrt_bvh_intersect_p_at(ptr, %struct.Vec3f, %struct.Vec3f, float, f
 declare i32 @pbrt_scene_finalize(ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
-declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
@@ -2235,7 +2235,7 @@ sample:
   %s = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.125, float 0.25}, float 0.5, <4 x float> %lam, i32 0)
   %wi = extractvalue %struct.LightLiSample %s, 1
   %pdf = extractvalue %struct.LightLiSample %s, 2
-  %query = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0)
+  %query = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0, %struct.Vec2f zeroinitializer)
   %match = fcmp oeq float %pdf, %query
   %density = call i1 @approx_f(float %pdf, float f0x3D594CAF, float f0x33D6BF95)
   %L = extractvalue %struct.LightLiSample %s, 0
@@ -2304,14 +2304,15 @@ check:
   %n = extractvalue %struct.LightLeSample %s, 3
   %pos = extractvalue %struct.LightLeSample %s, 4
   %dir = extractvalue %struct.LightLeSample %s, 5
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 1, ptr %pp, ptr %pd)
+  %hit_uv = extractvalue %struct.LightLeSample %s, 9
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 1, ptr %pp, ptr %pd, %struct.Vec2f %hit_uv)
   %qp = load float, ptr %pp, align 4
   %qd = load float, ptr %pd, align 4
   %ref = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %n)
   %li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref, %struct.Vec3f %n, %struct.Vec2f %uv, float 0.5, <4 x float> %lam, i32 0)
   %wi = extractvalue %struct.LightLiSample %li, 1
   %pdf = extractvalue %struct.LightLiSample %li, 2
-  %pdf2 = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %wi, i32 0)
+  %pdf2 = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %wi, i32 0, %struct.Vec2f %hit_uv)
   %a = call i1 @approx_f(float %pos, float %area_pdf, float f0x360637BD)
   %b = call i1 @approx_f(float %dir, float %qd, float f0x360637BD)
   ; The sphere reference is two radii away: 1 / (2 pi (1 - sqrt(3/4))).

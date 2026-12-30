@@ -2300,25 +2300,31 @@ ret0:
 
 declare float @pbrt_shape_area(ptr) nounwind memory(read)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr) nounwind memory(read)
-declare float @pbrt_shape_emitter_measure(ptr, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
+declare float @pbrt_shape_emitter_pdf(ptr, %struct.Vec2f, float) nounwind memory(read)
 declare float @pbrt_sphere_cone(ptr captures(none), %struct.Vec3f, %struct.Vec2f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @pbrt_shape_sample_emitter(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr) nounwind
 declare i32 @pbrt_shape_sample_emitter_pdf(ptr, %struct.Vec2f, ptr, ptr, ptr, ptr, ptr) nounwind
 
-; Inverse area density, common to SampleLi / PDF_Li and SampleLe / PDF_Le.
-define dso_local float @pbrt_area_measure(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n) nounwind memory(read) {
+; Both PDF_Li and PDF_Le evaluate the density at the interaction's stored UV.
+define dso_local float @pbrt_area_pdf(ptr %light, %struct.Vec2f %st) nounwind memory(read) {
 entry:
   %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
   %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
   %area = load float, ptr %f6, align 4
   %sh = load ptr, ptr %f13, align 8
+  %positive = fcmp ogt float %area, 0.0
+  br i1 %positive, label %valid, label %empty
+empty:
+  ret float 0.0
+valid:
   %mesh = icmp eq ptr %sh, null
   br i1 %mesh, label %tri, label %shape
 tri:
-  ret float %area
+  %inv = fdiv float 1.0, %area
+  ret float %inv
 shape:
-  %j = call float @pbrt_shape_emitter_measure(ptr %sh, %struct.Vec3f %p, %struct.Vec3f %n, float %area)
-  ret float %j
+  %pdf = call float @pbrt_shape_emitter_pdf(ptr %sh, %struct.Vec2f %st, float %area)
+  ret float %pdf
 }
 
 define dso_local float @pbrt_sample_area_pdf(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a, ptr captures(none) %err, ptr captures(none) %out_uv) nounwind {
@@ -2883,13 +2889,13 @@ window:
   %pdf = extractvalue %struct.PortalSample %q, 1
   ret float %pdf
 regular:
-  %r = tail call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %origin, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0)
+  %r = tail call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %origin, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0, %struct.Vec2f zeroinitializer)
   ret float %r
 }
 
 ; Known hit, so the face comes from the SurfaceInteraction, not a new ray.
 ; A face is a light. Only the integrator multiplies by its light PMF.
-define dso_local float @pbrt_path_area_pdf(ptr captures(none) %light, ptr captures(none) %meshes, i32 %face, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi) nounwind memory(read) {
+define dso_local float @pbrt_path_area_pdf(ptr captures(none) %light, ptr captures(none) %meshes, i32 %face, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, %struct.Vec2f %hit_uv) nounwind memory(read) {
 entry:
   %mp = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 8
   %mid = load i32, ptr %mp, align 4
@@ -2935,11 +2941,11 @@ evaluate:
 weighted:
   ret float %conditional
 area:
-  %fallback = tail call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %ref_p, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, i32 1)
+  %fallback = tail call float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %ref_p, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, i32 1, %struct.Vec2f %hit_uv)
   ret float %fallback
 }
 
-define dso_local float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %ref_p, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, i32 %allow_inc) nounwind memory(read) {
+define dso_local float @pbrt_light_pdf_li(ptr %light, %struct.Vec3f %ref_p, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, i32 %allow_inc, %struct.Vec2f %hit_uv) nounwind memory(read) {
 entry:
   %f0 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 1
@@ -2971,12 +2977,11 @@ p_outside:
   ret float %cone
 p_surface:
   %patch = phi i1 [ false, %p_area ], [ %is_patch, %p_cone ]
-  %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n)
+  %inv_area = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f %hit_uv)
   %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %hit_p, %struct.Vec3f %ref_p)
   %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv)
   %ac = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %hit_n)
   %jacobian = fdiv float %ac, %d2
-  %inv_area = fdiv float 1.0, %tot_a
   %standard_pdf = fdiv float %inv_area, %jacobian
   ; BilinearPatch::PDF multiplies by the inverse Jacobian.
   %ratio = fdiv float %d2, %ac

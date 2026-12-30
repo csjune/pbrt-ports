@@ -217,7 +217,7 @@ declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x f
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
 declare float @pbrt_light_infinite_origin_pdf(ptr, %struct.Vec3f, %struct.Vec3f) memory(read)
 declare float @pbrt_portal_emission_pdf(ptr, %struct.Vec3f) memory(read)
-declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 
 declare i64 @pbrt_nanovdb_string_hash(ptr)
 declare i32 @pbrt_nanovdb_read_file(ptr, ptr, ptr)
@@ -1680,7 +1680,7 @@ test_lights:
   %v_pt = extractvalue %struct.LightLiSample %spt, 5
   %wi_pt = extractvalue %struct.LightLiSample %spt, 1
   %pdf_pt = extractvalue %struct.LightLiSample %spt, 2
-  %pdf_chk = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %wi_pt, i32 0)
+  %pdf_chk = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %wi_pt, i32 0, %struct.Vec2f zeroinitializer)
   %le_pt = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %wi_pt, <4 x float> %lams)
   %avg_le = call float @pbrt_spec_avg(<4 x float> %le_pt)
   ; Ray missing portal quad must return 0 Le, and ray from behind portal (z=8) must return 0 Le
@@ -1713,7 +1713,7 @@ test_lights:
   call void @check_clipped_portal()
 
   ; Check the same clipped distribution away from the center of the portal.
-  %outpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %miss_d, i32 0)
+  %outpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %miss_d, i32 0, %struct.Vec2f zeroinitializer)
   %outside = fcmp oeq float %outpdf, 0.0
   call void @p6_check(i1 %outside)
 
@@ -1736,7 +1736,7 @@ test_lights:
   call void @p6_check(i1 %nonzero)
   call void @p6_check(i1 %larger)
   call void @p6_check(i1 %same_mass)
-  %backpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %bk_o, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %fwd, i32 0)
+  %backpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %bk_o, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %fwd, i32 0, %struct.Vec2f zeroinitializer)
   %noclip = fcmp oeq float %backpdf, 0.0
   call void @p6_check(i1 %noclip)
   br label %portal_loop
@@ -1755,7 +1755,7 @@ portal_loop:
   %pt_li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec2f %pt_uv, float 0.5, <4 x float> %lams, i32 1)
   %pt_w = extractvalue %struct.LightLiSample %pt_li, 1
   %pt_sampled = extractvalue %struct.LightLiSample %pt_li, 2
-  %pt_pdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %pt_w, i32 1)
+  %pt_pdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %pt_w, i32 1, %struct.Vec2f zeroinitializer)
   %pt_nonzero = fcmp ogt float %pt_sampled, 0.0
   %pt_match = call i1 @p6_near(float %pt_pdf, float %pt_sampled, float 0.00006103515625)
   %pt_pass = and i1 %pt_nonzero, %pt_match

@@ -1224,7 +1224,7 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
-declare float @pbrt_area_measure(ptr, %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
+declare float @pbrt_area_pdf(ptr, %struct.Vec2f) nounwind memory(read)
 declare float @pbrt_sample_area_pdf(ptr, ptr, %struct.Vec2f, float, ptr, ptr, ptr captures(none), ptr captures(none)) nounwind
 
 define dso_local i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f %u1, %struct.Vec2f %u2, float %u_tri, <4 x float> %lams, ptr %out_s) nounwind {
@@ -1594,7 +1594,7 @@ fail:
   ret i32 0
 }
 
-define dso_local void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 %has_n, ptr %out_pdf_pos, ptr %out_pdf_dir) nounwind {
+define dso_local void @pbrt_light_pdf_le(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 %has_n, ptr %out_pdf_pos, ptr %out_pdf_dir, %struct.Vec2f %hit_uv) nounwind {
 entry:
   %f0 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 1
@@ -1696,13 +1696,12 @@ p_distant:
   ret void
 
 p_area:
-  %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n)
+  %pp_a = call float @pbrt_area_pdf(ptr %light, %struct.Vec2f %hit_uv)
   %ts_raw = load i32, ptr %f9, align 4
   %ts_a = and i32 %ts_raw, 1
-  %za = fcmp ule float %tot_a, 0.0
+  %za = fcmp ule float %pp_a, 0.0
   br i1 %za, label %ret0, label %pa_ok
 pa_ok:
-  %pp_a = fdiv float 1.0, %tot_a
   %dn_a = call float @pbrt_dot_normal(%struct.Vec3f %d, %struct.Vec3f %n)
   %adn_a = call float @llvm.fabs.f32(float %dn_a)
   %is_ts = icmp ne i32 %ts_a, 0
@@ -2318,7 +2317,9 @@ eval_fin:
   %os_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 16
   %ng = load %struct.Vec3f, ptr %ng_p, align 4
   %os = load i32, ptr %os_p, align 4
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %cp, %struct.Vec3f %ng, %struct.Vec3f %w, i32 %os, ptr %pp, ptr %pd)
+  %hit_uv_ptr = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 13
+  %hit_uv = load %struct.Vec2f, ptr %hit_uv_ptr, align 4
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %cp, %struct.Vec3f %ng, %struct.Vec3f %w, i32 %os, ptr %pp, ptr %pd, %struct.Vec2f %hit_uv)
   %pdir = load float, ptr %pd, align 4
   %pdf_fin = fmul float %pdir, %inv_d2
   br label %mul_next
@@ -2382,7 +2383,9 @@ eval_fin:
   %os_p = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 16
   %ng = load %struct.Vec3f, ptr %ng_p, align 4
   %os = load i32, ptr %os_p, align 4
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %cp, %struct.Vec3f %ng, %struct.Vec3f %w, i32 %os, ptr %pp, ptr %pd)
+  %hit_uv_ptr = getelementptr %struct.BDPTVertex, ptr %cur, i64 0, i32 13
+  %hit_uv = load %struct.Vec2f, ptr %hit_uv_ptr, align 4
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %cp, %struct.Vec3f %ng, %struct.Vec3f %w, i32 %os, ptr %pp, ptr %pd, %struct.Vec2f %hit_uv)
   %ppos = load float, ptr %pp, align 4
   %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %res = fmul float %ppos, %pmf

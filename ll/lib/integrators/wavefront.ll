@@ -229,8 +229,8 @@ declare %struct.Vec3f @pbrt_light_context_normal(ptr captures(none), %struct.Vec
 declare { i32, float } @pbrt_light_sampler_sample_remapped(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
-declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
-declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
+declare float @pbrt_path_area_pdf(ptr captures(none), ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f) nounwind memory(read)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, <4 x float>)
 
@@ -1243,7 +1243,7 @@ nomis:
   br label %inf_add
 mis:
   %pl = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %ilid)
-  %lpdf = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1)
+  %lpdf = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1, %struct.Vec2f zeroinitializer)
   %pdfl = fmul float %pl, %lpdf
   %vpl = call <4 x float> @wf_splat4(float %pdfl)
   %rlw = fmul <4 x float> %rl, %vpl
@@ -1727,7 +1727,7 @@ al_mis:
   %prev_ns = load %struct.Vec3f, ptr %prev_ns_slot, align 4
   %prev_n_al = load %struct.Vec3f, ptr %pn_p, align 4
   %pla = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n_al, i32 %al_id)
-  %lpdfa = call float @pbrt_path_area_pdf(ptr %alt, ptr %meshes, i32 %si_tri, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd)
+  %lpdfa = call float @pbrt_path_area_pdf(ptr %alt, ptr %meshes, i32 %si_tri, %struct.Vec3f %prev_p, %struct.Vec3f %prev_ns, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd, %struct.Vec2f %si_uv)
   %pdfla = fmul float %pla, %lpdfa
   %vpla = call <4 x float> @wf_splat4(float %pdfla)
   %rla = fmul <4 x float> %rl, %vpla

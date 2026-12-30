@@ -4006,7 +4006,7 @@ entry:
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
-declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
 
 ; v4 SampleSphericalTriangle and InvertSphericalTriangleSample values for
 ; one face. The light PMF (2/3) is not part of the conditional density.
@@ -4041,8 +4041,8 @@ entry:
   call void @c_check(i1 %xok)
   call void @c_check(i1 %zok)
   call void @c_check(i1 %normal)
-  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi)
-  %wrong = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 1, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi)
+  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
+  %wrong = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 1, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   %zero = fcmp oeq float %wrong, 0.0
   call void @c_check(i1 %zero)
   call void @check_abs_error(float %px, float %x, float f0x37FBA882)
@@ -4063,7 +4063,7 @@ entry:
   %pdf = extractvalue %struct.LightLiSample %s, 2
   %baseline = extractvalue %struct.LightLiSample %ref, 2
   %pt = extractvalue %struct.LightLiSample %s, 3
-  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi)
+  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   %positive = fcmp ogt float %pdf, 0.0
   %finite = fcmp olt float %pdf, f0x7F800000
   %same = fcmp oeq float %pdf, %baseline
@@ -4532,7 +4532,7 @@ entry:
   %pdfb = extractvalue %struct.LightLiSample %b, 2
   %bn = load %struct.Vec3f, ptr %nl, align 4
   %by = extractvalue %struct.Vec3f %bn, 1
-  %rev = call float @pbrt_path_area_pdf(ptr %light, ptr null, i32 0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %bn, %struct.Vec3f %wi)
+  %rev = call float @pbrt_path_area_pdf(ptr %light, ptr null, i32 0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %bn, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   call void @check_abs_error(float %by, float -1.0, float f0x358637BD)
   call void @check_abs_error(float %px, float %x, float f0x37FBA882)
   call void @check_abs_error(float %pz, float %z, float f0x37FBA882)

@@ -152,9 +152,9 @@ declare float @pbrt_bdpt_camera_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr)
 declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
-declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_path_area_pdf(ptr, ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
-declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr, %struct.Vec2f)
 declare float @pbrt_mlt_erf_inv(float) nounwind memory(none)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
@@ -832,7 +832,7 @@ entry:
   call void @p7_chk(i1 %c11)
   %le_pd_p = getelementptr %struct.LightLeSample, ptr %les, i64 0, i32 5
   %le_pd = load float, ptr %le_pd_p, align 4
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir, %struct.Vec2f zeroinitializer)
   %pd_l = load float, ptr %pdf_dir, align 4
   %dpl = fsub float %le_pd, %pd_l
   %adpl = call float @llvm.fabs.f32(float %dpl)
@@ -854,7 +854,7 @@ entry:
   %sky_pp = load float, ptr %le_pp_p, align 4
   %sky_pos_ok = fcmp oeq float %sky_pp, %disk_density
   call void @p7_chk(i1 %sky_pos_ok)
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir, %struct.Vec2f zeroinitializer)
   %sky_pdf = load float, ptr %pdf_pos, align 4
   %sky_eval_ok = fcmp oeq float %sky_pdf, %disk_density
   call void @p7_chk(i1 %sky_eval_ok)
@@ -865,7 +865,7 @@ entry:
   %dist_pp = load float, ptr %le_pp_p, align 4
   %dist_pos_ok = fcmp oeq float %dist_pp, %disk_density
   call void @p7_chk(i1 %dist_pos_ok)
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir, %struct.Vec2f zeroinitializer)
   %dist_pdf = load float, ptr %pdf_pos, align 4
   %sky_pr = fmul float f0x40490FDB, %r_small
   %sky_prr = fmul float %sky_pr, %r_small
@@ -1743,7 +1743,7 @@ fallback:
   %li_pdf = extractvalue %struct.LightLiSample %li, 2
   %forward = fcmp oeq float %li_pdf, %reference
   call void @p7_chk(i1 %forward)
-  %area_pdf = call float @pbrt_path_area_pdf(ptr %lt, ptr %meshes, i32 0, %struct.Vec3f %receiver, %struct.Vec3f zeroinitializer, %struct.Vec3f %position, %struct.Vec3f %normal, %struct.Vec3f %normal)
+  %area_pdf = call float @pbrt_path_area_pdf(ptr %lt, ptr %meshes, i32 0, %struct.Vec3f %receiver, %struct.Vec3f zeroinitializer, %struct.Vec3f %position, %struct.Vec3f %normal, %struct.Vec3f %normal, %struct.Vec2f zeroinitializer)
   %reverse = fcmp oeq float %area_pdf, %reference
   call void @p7_chk(i1 %reverse)
   br label %trace

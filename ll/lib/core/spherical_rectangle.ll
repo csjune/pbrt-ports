@@ -4,6 +4,14 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 
+%struct.BilinearPatchData = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 0..3: p00, p01, p10, p11
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 4..7: n00, n01, n10, n11
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, ; 8..11: uv00, uv01, uv10, uv11
+  i32, i32                                                    ; 12: has_n, 13: has_uv
+}
+
+declare i32 @pbrt_quadratic(float, float, float, ptr captures(none), ptr captures(none))
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) nounwind memory(none)
@@ -145,82 +153,161 @@ done:
   ret { %struct.Vec2f, float } %r
 }
 
-; A light hit supplies a render-space point, not its parameter coordinates.
-; Project P = u B + v C + uv D onto the tangent plane. For a candidate u,
-; project P-uB onto C+uD. Compare the two candidates on the actual 3D patch,
-; not just its projection; points near an edge may round outside [0,1].
-define internal { %struct.Vec2f, float } @candidate(float %u0, %struct.Vec3f %P, %struct.Vec3f %B, %struct.Vec3f %C, %struct.Vec3f %D) nounwind memory(none) {
+; Convert texture coordinates back to the patch parameters. In the linear
+; case use the second axis when the first denominator nearly vanishes.
+define internal %struct.Vec2f @patch_parameters(ptr captures(none) %data, %struct.Vec2f %st) nounwind memory(read) {
 entry:
-  %u = call float @pbrt_clampf(float %u0, float 0.0, float 1.0)
-  %ud = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %D, float %u)
-  %vaxis = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %C, %struct.Vec3f %ud)
-  %ub = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %B, float %u)
-  %off = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %P, %struct.Vec3f %ub)
-  %num = call float @pbrt_vec3_dot(%struct.Vec3f %off, %struct.Vec3f %vaxis)
-  %den = call float @pbrt_vec3_len_sq(%struct.Vec3f %vaxis)
-  %zero = fcmp oeq float %den, 0.0
-  %divisor = select i1 %zero, float 1.0, float %den
-  %v0 = fdiv float %num, %divisor
-  %v = call float @pbrt_clampf(float %v0, float 0.0, float 1.0)
-  %vc = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %vaxis, float %v)
-  %err = call float @dist2(%struct.Vec3f %off, %struct.Vec3f %vc)
-  %x = insertvalue %struct.Vec2f poison, float %u, 0
-  %uv = insertvalue %struct.Vec2f %x, float %v, 1
-  %r0 = insertvalue { %struct.Vec2f, float } poison, %struct.Vec2f %uv, 0
-  %r = insertvalue { %struct.Vec2f, float } %r0, float %err, 1
-  ret { %struct.Vec2f, float } %r
+  %lo = alloca float, align 4
+  %hi = alloca float, align 4
+  %flag = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 13
+  %set = load i32, ptr %flag, align 4
+  %custom = icmp ne i32 %set, 0
+  br i1 %custom, label %invert, label %identity
+identity:
+  ret %struct.Vec2f %st
+invert:
+  %a_p = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 8
+  %a = load %struct.Vec2f, ptr %a_p, align 4
+  %b_p = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 10
+  %b = load %struct.Vec2f, ptr %b_p, align 4
+  %c_p = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 11
+  %c = load %struct.Vec2f, ptr %c_p, align 4
+  %d_p = getelementptr %struct.BilinearPatchData, ptr %data, i64 0, i32 9
+  %d = load %struct.Vec2f, ptr %d_p, align 4
+  %ax = extractvalue %struct.Vec2f %a, 0
+  %bx = extractvalue %struct.Vec2f %b, 0
+  %cx = extractvalue %struct.Vec2f %c, 0
+  %dx = extractvalue %struct.Vec2f %d, 0
+  %stx = extractvalue %struct.Vec2f %st, 0
+  %ex = fsub float %bx, %ax
+  %fx = fsub float %dx, %ax
+  %abx = fsub float %ax, %bx
+  %cdx = fsub float %cx, %dx
+  %gx = fadd float %abx, %cdx
+  %hx = fsub float %stx, %ax
+  %ay = extractvalue %struct.Vec2f %a, 1
+  %by = extractvalue %struct.Vec2f %b, 1
+  %cy = extractvalue %struct.Vec2f %c, 1
+  %dy = extractvalue %struct.Vec2f %d, 1
+  %sty = extractvalue %struct.Vec2f %st, 1
+  %ey = fsub float %by, %ay
+  %fy = fsub float %dy, %ay
+  %aby = fsub float %ay, %by
+  %cdy = fsub float %cy, %dy
+  %gy = fadd float %aby, %cdy
+  %hy = fsub float %sty, %ay
+  %k2 = call float @pbrt_diff_of_products(float %gx, float %fy, float %gy, float %fx)
+  %ef = call float @pbrt_diff_of_products(float %ex, float %fy, float %ey, float %fx)
+  %hg = call float @pbrt_diff_of_products(float %hx, float %gy, float %hy, float %gx)
+  %k1 = fadd float %ef, %hg
+  %k0 = call float @pbrt_diff_of_products(float %hx, float %ey, float %hy, float %ex)
+  %abs2 = call float @llvm.fabs.f32(float %k2)
+  %flat = fcmp olt float %abs2, f0x3A83126F
+  br i1 %flat, label %linear, label %quadratic
+linear:
+  %ex1 = fmul float %ex, %k1
+  %gx0 = fmul float %gx, %k0
+  %xden = fsub float %ex1, %gx0
+  %adx = call float @llvm.fabs.f32(float %xden)
+  %vertical = fcmp olt float %adx, f0x3727C5AC
+  %e = select i1 %vertical, float %ey, float %ex
+  %f = select i1 %vertical, float %fy, float %fx
+  %g = select i1 %vertical, float %gy, float %gx
+  %h = select i1 %vertical, float %hy, float %hx
+  %e1 = fmul float %e, %k1
+  %g0 = fmul float %g, %k0
+  %den = fsub float %e1, %g0
+  %nz = fcmp one float %den, 0.0
+  %k1nz = fcmp one float %k1, 0.0
+  %ok = and i1 %nz, %k1nz
+  br i1 %ok, label %solve, label %invalid
+solve:
+  %h1 = fmul float %h, %k1
+  %f0 = fmul float %f, %k0
+  %num = fadd float %h1, %f0
+  %ul = fdiv float %num, %den
+  %mk0 = fneg float %k0
+  %vl = fdiv float %mk0, %k1
+  br label %done
+quadratic:
+  %count = call i32 @pbrt_quadratic(float %k2, float %k1, float %k0, ptr %lo, ptr %hi)
+  %roots = icmp ne i32 %count, 0
+  br i1 %roots, label %first, label %invalid
+first:
+  %v0 = load float, ptr %lo, align 4
+  %fx0 = fmul float %fx, %v0
+  %nx0 = fsub float %hx, %fx0
+  %gv0 = fmul float %gx, %v0
+  %dx0 = fadd float %ex, %gv0
+  %u0 = fdiv float %nx0, %dx0
+  %umin = fcmp oge float %u0, 0.0
+  %umax = fcmp ole float %u0, 1.0
+  %vmin = fcmp oge float %v0, 0.0
+  %vmax = fcmp ole float %v0, 1.0
+  %uok = and i1 %umin, %umax
+  %vok = and i1 %vmin, %vmax
+  %inside = and i1 %uok, %vok
+  br i1 %inside, label %done, label %second
+second:
+  %v1 = load float, ptr %hi, align 4
+  %fx1 = fmul float %fx, %v1
+  %nx1 = fsub float %hx, %fx1
+  %gv1 = fmul float %gx, %v1
+  %dx1 = fadd float %ex, %gv1
+  %u1 = fdiv float %nx1, %dx1
+  br label %done
+invalid:
+  ret %struct.Vec2f zeroinitializer
+done:
+  %u = phi float [ %ul, %solve ], [ %u0, %first ], [ %u1, %second ]
+  %v = phi float [ %vl, %solve ], [ %v0, %first ], [ %v1, %second ]
+  %s = insertvalue %struct.Vec2f poison, float %u, 0
+  %uv = insertvalue %struct.Vec2f %s, float %v, 1
+  ret %struct.Vec2f %uv
 }
 
-; Compute the reciprocal area PDF: |dP/du x dP/dv| / p(u,v).
-; Use the same position-based evaluation for sampled and queried endpoints.
-define dso_local float @pbrt_patch_area_measure(ptr captures(none) %data, %struct.Vec3f %P, %struct.Vec3f %n, %struct.Vec3f %B, %struct.Vec3f %C, %struct.Vec3f %D, float %j) nounwind memory(read) {
+define internal %struct.Vec3f @patch_lerp(float %t, %struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
+entry:
+  %omt = fsub float 1.0, %t
+  %left = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %a, float %omt)
+  %right = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %b, float %t)
+  %p = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %left, %struct.Vec3f %right)
+  ret %struct.Vec3f %p
+}
+
+; Evaluate the same density as Sample at the interaction's stored UV.
+define dso_local float @pbrt_patch_area_pdf(ptr captures(none) %data, %struct.Vec2f %st) nounwind memory(read) {
 entry:
   %weights = alloca [4 x float], align 4
+  %uv = call %struct.Vec2f @patch_parameters(ptr %data, %struct.Vec2f %st)
   %warp = call i1 @patch_weights(ptr %data, ptr %weights)
-  br i1 %warp, label %solve, label %uniform
-uniform:
-  ret float %j
-solve:
-  ; dot(n, cross(P - u B, C + u D)) = k - b u - a u^2.
-  ; Flip b's sign only in the stable root formula, not the surface normal.
-  %bc = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %C)
-  %pd = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %D)
-  %bd = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %D)
-  %pc = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %C)
-  %a = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %bd)
-  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %bc, %struct.Vec3f %pd)
-  %b = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %delta)
-  %k = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %pc)
-  %four_a = fmul float %a, 4.0
-  %minus_k = fneg float %k
-  %disc = call float @pbrt_diff_of_products(float %b, float %b, float %four_a, float %minus_k)
-  %root = call float @lml_safe_sqrtf(float %disc)
-  %signed = call float @llvm.copysign.f32(float %root, float %b)
-  %sum = fadd float %b, %signed
-  %q = fmul float %sum, 0.5
-  %unusable = fcmp oeq float %q, 0.0
-  %safe_q = select i1 %unusable, float 1.0, float %q
-  %u0 = fdiv float %k, %safe_q
-  %c0 = call { %struct.Vec2f, float } @candidate(float %u0, %struct.Vec3f %P, %struct.Vec3f %B, %struct.Vec3f %C, %struct.Vec3f %D)
-  %t0 = extractvalue { %struct.Vec2f, float } %c0, 0
-  %linear = fcmp oeq float %a, 0.0
-  br i1 %linear, label %density, label %second
-second:
-  %nq = fneg float %q
-  %u1 = fdiv float %nq, %a
-  %c1 = call { %struct.Vec2f, float } @candidate(float %u1, %struct.Vec3f %P, %struct.Vec3f %B, %struct.Vec3f %C, %struct.Vec3f %D)
-  %err0 = extractvalue { %struct.Vec2f, float } %c0, 1
-  %err1 = extractvalue { %struct.Vec2f, float } %c1, 1
-  %t1 = extractvalue { %struct.Vec2f, float } %c1, 0
-  %better = fcmp olt float %err1, %err0
-  %best = select i1 %better, %struct.Vec2f %t1, %struct.Vec2f %t0
-  br label %density
-density:
-  %uv = phi %struct.Vec2f [ %t0, %solve ], [ %best, %second ]
-  %pdf = call float @pbrt_bilinear_pdf(%struct.Vec2f %uv, ptr %weights)
-  %positive = fcmp ogt float %pdf, 0.0
-  %value = fdiv float %j, %pdf
-  %result = select i1 %positive, float %value, float 0.0
+  br i1 %warp, label %nonuniform, label %geometry
+nonuniform:
+  %weighted = call float @pbrt_bilinear_pdf(%struct.Vec2f %uv, ptr %weights)
+  br label %geometry
+geometry:
+  %pdf = phi float [ 1.0, %entry ], [ %weighted, %nonuniform ]
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %q00 = getelementptr %struct.Vec3f, ptr %data, i64 0
+  %p00 = load %struct.Vec3f, ptr %q00, align 4
+  %q01 = getelementptr %struct.Vec3f, ptr %data, i64 1
+  %p01 = load %struct.Vec3f, ptr %q01, align 4
+  %q10 = getelementptr %struct.Vec3f, ptr %data, i64 2
+  %p10 = load %struct.Vec3f, ptr %q10, align 4
+  %q11 = getelementptr %struct.Vec3f, ptr %data, i64 3
+  %p11 = load %struct.Vec3f, ptr %q11, align 4
+  %pu0 = call %struct.Vec3f @patch_lerp(float %v, %struct.Vec3f %p00, %struct.Vec3f %p01)
+  %pu1 = call %struct.Vec3f @patch_lerp(float %v, %struct.Vec3f %p10, %struct.Vec3f %p11)
+  %pv0 = call %struct.Vec3f @patch_lerp(float %u, %struct.Vec3f %p00, %struct.Vec3f %p10)
+  %pv1 = call %struct.Vec3f @patch_lerp(float %u, %struct.Vec3f %p01, %struct.Vec3f %p11)
+  %du = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pu1, %struct.Vec3f %pu0)
+  %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pv1, %struct.Vec3f %pv0)
+  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %du, %struct.Vec3f %dv)
+  %jac = call float @pbrt_vec3_len(%struct.Vec3f %cross)
+  %positive = fcmp ogt float %jac, 0.0
+  %density = fdiv float %pdf, %jac
+  %result = select i1 %positive, float %density, float 0.0
   ret float %result
 }
 

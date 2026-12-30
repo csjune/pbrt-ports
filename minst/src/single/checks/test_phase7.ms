@@ -217,6 +217,39 @@ fn test_p7_budget() {
     p7_end()
 }
 
+fn test_p7_final_surface() {
+    p7_begin(mem.literal("phase7/final_surface_dispersion"))
+    let mat = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
+    let swl = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
+    mem.fill(mat, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(mat, 2)
+    let flags = mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
+    let pdf = swl + layout.SAMPLED_WAVELENGTHS_DENSITY
+    let all = rec.F32x4 { x: 0.5, y: 0.25, z: 0.125, w: 0.0625 }
+    let hero = rec.F32x4 { x: 0.125, y: 0.0, z: 0.0, w: 0.0 }
+    // The last hit selects one wavelength. Repeated selection is idempotent.
+    mem.store_i32(flags, 257)
+    codec.write_f32x4(pdf, all)
+    p7_chk(!path.prepare_surface(mat, swl, true, false))
+    check_surface_pdf(pdf, hero)
+    p7_chk(path.prepare_surface(mat, swl, true, true))
+    check_surface_pdf(pdf, hero)
+    codec.write_f32x4(pdf, all)
+    p7_chk(path.prepare_surface(mat, swl, false, false))
+    check_surface_pdf(pdf, hero)
+    // Roughness remapping alone does not indicate dispersion.
+    mem.store_i32(flags, 1)
+    codec.write_f32x4(pdf, all)
+    p7_chk(!path.prepare_surface(mat, swl, true, false))
+    check_surface_pdf(pdf, all)
+    p7_end()
+}
+
+fn check_surface_pdf(pdf: usize, expected: rec.F32x4) {
+    let v = codec.read_f32x4(pdf)
+    p7_chk(v.x == expected.x && v.y == expected.y && v.z == expected.z && v.w == expected.w)
+}
+
 fn test_p7_hero() {
     p7_begin(mem.literal("phase7/terminated_spectral_splats"))
     let film = mem.stack(layout.PBRT_FILM_SIZE, 8)
@@ -2123,6 +2156,7 @@ pub fn test_phase7_all() {
     test_p7_bootstrap_sum()
     test_p7_budget()
     test_p7_hero()
+    test_p7_final_surface()
     test_p7_medium()
     test_p7_unit()
     test_p7_trajectory()

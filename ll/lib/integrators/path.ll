@@ -163,6 +163,26 @@ declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 
+; Path and VolPath evaluate GetBSDF before checking the bounce limit. Even
+; a final hit on dispersive glass changes the wavelengths returned to film.
+; Only first-hit capture needs the remaining surface work at the limit.
+define dso_local i1 @pbrt_path_prepare_surface(ptr readonly captures(none) %mat, ptr captures(none) %swl, i1 %at_limit, i1 %capture) nounwind alwaysinline {
+entry:
+  %flags_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
+  %flags = load i32, ptr %flags_p, align 4
+  %eta = and i32 %flags, 65280
+  %dispersive = icmp ne i32 %eta, 0
+  %glass = call i1 @llvm.expect.i1(i1 %dispersive, i1 false)
+  br i1 %glass, label %terminate, label %check
+terminate:
+  call void @pbrt_swl_terminate_secondary_ptr(ptr %swl)
+  br label %check
+check:
+  %continuing = xor i1 %at_limit, true
+  %evaluate = or i1 %continuing, %capture
+  ret i1 %evaluate
+}
+
 ; GetBSDF computes the texture footprint before resolving the mix.
 ; Project a copy since a selected interface still needs the incoming ray
 ; differentials to advance by tHit. A scattering child reuses the projection.
@@ -515,26 +535,12 @@ chk_depth:
   %hit_max = icmp sge i32 %depth, %max_depth
   %vis_first = icmp eq i32 %depth, 0
   %capture = and i1 %vis_active, %vis_first
-  %skip = xor i1 %capture, true
-  %stop = and i1 %hit_max, %skip
-  br i1 %stop, label %ret_hit_done, label %do_nee_chk
-
+  %evaluate = call i1 @pbrt_path_prepare_surface(ptr %mp_chk, ptr %swl_p, i1 %hit_max, i1 %capture)
+  br i1 %evaluate, label %surface_diffs, label %ret_hit_done
 ret_hit_done:
   ret <4 x float> %L_after_emit
 
-; --- Direct Lighting (NEE) ---
-do_nee_chk:
-  ; Dispersive dielectric eta -> TerminateSecondary() on swl_p (zero overhead when non-dispersive)
-  %f12_mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 12
-  %f12_mv = load i32, ptr %f12_mp, align 4
-  %has_sp_e0 = and i32 %f12_mv, 65280
-  %has_sp_e = icmp ne i32 %has_sp_e0, 0
-  %has_sp_ex = call i1 @llvm.expect.i1(i1 %has_sp_e, i1 false)
-  br i1 %has_sp_ex, label %term_sec, label %after_term_sec
-term_sec:
-  call void @pbrt_swl_terminate_secondary_ptr(ptr %swl_p)
-  br label %after_term_sec
-after_term_sec:
+surface_diffs:
   %do_reg = and i32 %use_reg_cfg, %any_ns
   ; Only textured materials need the approximate footprint after the chain ends.
   %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 17

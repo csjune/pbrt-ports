@@ -539,6 +539,56 @@ entry:
   ret void
 }
 
+@n_final_surface = private unnamed_addr constant [32 x i8] c"phase7/final_surface_dispersion\00", align 1
+declare i1 @pbrt_path_prepare_surface(ptr, ptr, i1, i1)
+
+define internal void @test_p7_final_surface() nounwind {
+entry:
+  %mat = alloca %struct.PbrtMaterial, align 8
+  %swl = alloca %struct.SampledWavelengths, align 32
+  call void @p7_begin(ptr @n_final_surface)
+  store %struct.PbrtMaterial zeroinitializer, ptr %mat, align 8
+  store i32 2, ptr %mat, align 4
+  %flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
+  %pdf = getelementptr %struct.SampledWavelengths, ptr %swl, i64 0, i32 1
+  %all = freeze <4 x float> <float 0.5, float 0.25, float 0.125, float 0.0625>
+  %hero = freeze <4 x float> <float 0.125, float 0.0, float 0.0, float 0.0>
+  ; A depth-limited dielectric still selects a single wavelength. Neither
+  ; another hit nor a GBuffer capture may divide its probability twice.
+  store i32 257, ptr %flags, align 4
+  store <4 x float> %all, ptr %pdf, align 16
+  %last = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 false)
+  %stopped = xor i1 %last, true
+  call void @p7_chk(i1 %stopped)
+  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  %capture = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 true)
+  call void @p7_chk(i1 %capture)
+  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  store <4 x float> %all, ptr %pdf, align 16
+  %next = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 false, i1 false)
+  call void @p7_chk(i1 %next)
+  call void @check_surface_pdf(ptr %pdf, <4 x float> %hero)
+  ; Roughness remapping alone does not indicate dispersion.
+  store i32 1, ptr %flags, align 4
+  store <4 x float> %all, ptr %pdf, align 16
+  %plain = call i1 @pbrt_path_prepare_surface(ptr %mat, ptr %swl, i1 true, i1 false)
+  %plain_stop = xor i1 %plain, true
+  call void @p7_chk(i1 %plain_stop)
+  call void @check_surface_pdf(ptr %pdf, <4 x float> %all)
+  call void @p7_end()
+  ret void
+}
+
+define internal void @check_surface_pdf(ptr %pdf, <4 x float> %expected) nounwind {
+entry:
+  %actual = load <4 x float>, ptr %pdf, align 16
+  %equal = fcmp oeq <4 x float> %actual, %expected
+  %mask = bitcast <4 x i1> %equal to i4
+  %ok = icmp eq i4 %mask, -1
+  call void @p7_chk(i1 %ok)
+  ret void
+}
+
 define internal void @test_p7_hero() nounwind {
 entry:
   %film = alloca %struct.PbrtFilm, align 8
@@ -4051,6 +4101,7 @@ entry:
   call void @test_p7_bootstrap_sum()
   call void @test_p7_budget()
   call void @test_p7_hero()
+  call void @test_p7_final_surface()
   call void @test_p7_medium()
   call void @test_p7_unit()
   call void @test_p7_rotation()

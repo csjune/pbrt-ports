@@ -1157,14 +1157,9 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                 if mk_chk != 6 {
                     let hit_max: bool = depth >= max_depth
                     let capture: bool = vis_active && (depth == 0)
-                    if hit_max && !capture {
+                    if !path_integrator.prepare_surface(mp_chk, swl_p, hit_max, capture) {
                         exit_bounce_loop = 6
                         break
-                    }
-                    let f12_mv: i32 = mem.load_i32(mp_chk + layout.PBRT_MATERIAL_REMAP_ROUGHNESS)
-                    let has_sp_ex: bool = (f12_mv & 65280) != 0
-                    if has_sp_ex {
-                        spectrum.swl_terminate_secondary_ptr(swl_p)
                     }
                     var visit_uvd_approx: bool = false
                     let do_reg: i32 = use_reg_cfg & any_ns

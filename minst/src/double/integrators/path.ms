@@ -19,6 +19,17 @@ use render.ray_interaction
 use scene.scene
 use std.native as mem
 
+// Path and VolPath evaluate GetBSDF before checking the bounce limit. Even
+// a final hit on dispersive glass changes the wavelengths returned to film.
+// Only first-hit capture needs the remaining surface work at the limit.
+pub fn prepare_surface(mat: usize, swl: usize, at_limit: bool, capture: bool) -> bool {
+    let flags = mem.load_i32(mat + layout.PBRT_MATERIAL_REMAP_ROUGHNESS)
+    if (flags & 65280) != 0 {
+        spectrum.swl_terminate_secondary_ptr(swl)
+    }
+    return !at_limit || capture
+}
+
 // GetBSDF computes the texture footprint before resolving the mix.
 // A selected interface advances the incoming differentials by tHit.
 // Project a copy and commit it only for a scattering child.
@@ -207,14 +218,9 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                 if !is_iface_e {
                     let hit_max: bool = depth >= max_depth
                     let capture: bool = vis_active && (depth == 0)
-                    if hit_max && !capture {
+                    if !prepare_surface(mp_chk, swl_p, hit_max, capture) {
                         exit_bounce_loop = 1
                         break
-                    }
-                    let f12_mv: i32 = mem.load_i32(mp_chk + layout.PBRT_MATERIAL_REMAP_ROUGHNESS)
-                    let has_sp_ex: bool = (f12_mv & 65280) != 0
-                    if has_sp_ex {
-                        spectrum.swl_terminate_secondary_ptr(swl_p)
                     }
                     var visit_uvd_approx: bool = false
                     let do_reg: i32 = use_reg_cfg & any_ns

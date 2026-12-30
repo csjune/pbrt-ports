@@ -195,6 +195,7 @@ declare i32 @pbrt_bssrdf_probe_sample_at(ptr, ptr, i32, ptr, ptr, %struct.Textur
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
+declare i1 @pbrt_path_prepare_surface(ptr, ptr, i1, i1)
 declare { %struct.TextureDiffs, i1 } @pbrt_path_resolve_mix(ptr, i32, i32, ptr, ptr, ptr, ptr, ptr, float, float)
 declare i32 @pbrt_resolve_mix_material_diff(ptr, i32, i32, ptr, ptr, %struct.TextureDiffs)
 declare i32 @pbrt_light_is_delta(ptr)
@@ -1986,24 +1987,12 @@ chk_depth:
   %hit_max = icmp sge i32 %depth, %max_depth
   %vis_first = icmp eq i32 %depth, 0
   %capture = and i1 %vis_active, %vis_first
-  %skip = xor i1 %capture, true
-  %stop = and i1 %hit_max, %skip
-  br i1 %stop, label %ret_al_done, label %do_nee
+  %evaluate = call i1 @pbrt_path_prepare_surface(ptr %mp_chk, ptr %swl_p, i1 %hit_max, i1 %capture)
+  br i1 %evaluate, label %surface_diffs, label %ret_al_done
 ret_al_done:
   ret <4 x float> %L_after_al
 
-do_nee:
-  ; Dispersive dielectric eta -> TerminateSecondary() on swl_p (zero overhead when non-dispersive)
-  %f12_mp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 12
-  %f12_mv = load i32, ptr %f12_mp, align 4
-  %has_sp_e0 = and i32 %f12_mv, 65280
-  %has_sp_e = icmp ne i32 %has_sp_e0, 0
-  %has_sp_ex = call i1 @llvm.expect.i1(i1 %has_sp_e, i1 false)
-  br i1 %has_sp_ex, label %term_sec, label %after_term_sec
-term_sec:
-  call void @pbrt_swl_terminate_secondary_ptr(ptr %swl_p)
-  br label %after_term_sec
-after_term_sec:
+surface_diffs:
   %do_reg = and i32 %use_reg_cfg, %any_ns
   ; Only textured materials need the approximate footprint after the chain ends.
   %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 17

@@ -247,6 +247,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
                                              'spectrum': ('spectrum', 'Spectrum'),
                                              'conductor': ('reflectance', 'Reflectance'),
+                                             'terminal': ('final surface', 'Dispersion'),
                                              'invert': ('inversion', 'Inversion')}.get(group, ('texel', 'Texture'))
                             stage = f'{label} {subject} control'
                             check(stage, frame(exe, scene=case.control), image)

@@ -1179,6 +1179,28 @@ Material "mix" "string materials" ["ab" "c"] "texture amount" "mask"''')
                    contrast=masked(mask.replace('4096', '1')))
 
 
+def terminal_glass():
+    """Evaluate a visible emitter at the depth limit without a scattering event."""
+    for integrator in ('path', 'volpath'):
+        for material in ('dielectric', 'thindielectric'):
+            source = f'''Film "rgb" "bool savefp16" false "integer xresolution" 8 "integer yresolution" 6
+PixelFilter "box"
+LookAt 0 0 -2  0 0 0  0 1 0
+Camera "perspective" "float fov" 36
+Sampler "independent" "integer pixelsamples" 1
+Integrator "{integrator}" "integer maxdepth" 0
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 0.75 0.5] "bool twosided" true
+Material "{material}" "spectrum eta" "glass-BK7"
+Shape "disk" "float radius" 7
+'''
+            # Both glasses select the hero wavelength before the depth test.
+            # A scalar index leaves all four wavelengths active.
+            yield Case(f'terminal/{integrator}/{material}', source, size=(8, 6), replay=True,
+                       control=source.replace('glass-BK7', 'glass-F11'),
+                       contrast=source.replace('"spectrum eta" "glass-BK7"', '"float eta" 1.5'))
+
+
 def material_inputs():
     """Exercise literal and texture paths with independent controls."""
     for wave in (False, True):
@@ -2050,6 +2072,7 @@ def cases(fp64=False):
     yield from displacements(fp64)
     yield from mixtures()
     yield from material_inputs()
+    yield from terminal_glass()
     yield from media()
     yield from custom_spectra()
     yield from nanovdb(fp64)

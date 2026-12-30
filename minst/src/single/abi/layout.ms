@@ -63,6 +63,8 @@ pub const BDPT_VERTEX_MEDIUM_INSIDE: usize = 192
 pub const BDPT_VERTEX_MEDIUM_OUTSIDE: usize = 196
 pub const BDPT_VERTEX_PHASE_G: usize = 200
 pub const BDPT_VERTEX_SIZE: usize = 208
+// Camera and light vertices share one stack buffer.
+pub const BDPT_LOCAL_PATH_BYTES: usize = 2 * 64 * 208
 
 pub const BFS_LEVEL_CTX_CHUNK_START: usize = 0
 pub const BFS_LEVEL_CTX_CUR_TRIS: usize = 8

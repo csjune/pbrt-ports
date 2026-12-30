@@ -2728,7 +2728,7 @@ pub fn bdpt_paths(local: usize, depth: i32) -> rec.AddrAddrAddrResult {
         let count: i64 = md as u32 as i64 + 2
         var cam: usize = 0
         var heap: usize = 0
-        if count as u64 <= 64 as u64 {
+        if count as usize <= layout.BDPT_LOCAL_PATH_BYTES / (2 * layout.BDPT_VERTEX_SIZE) {
             cam = local
             heap = 0
             visit_paths = true
@@ -2906,7 +2906,7 @@ fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWaveleng
 }
 
 fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> rec.F32x4 {
-    let local_paths: usize = mem.stack(24576, 16)
+    let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 16)
     let min_diffs: usize = mem.stack(layout.PBRT_CAM_MIN_DIFF_SIZE, 4)
     film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, min_diffs)
     let count: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
@@ -2924,7 +2924,7 @@ fn bdpt_li(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWavelengths
 
 fn bdpt_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize) {
     let rd_storage: usize = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 4)
-    let local_paths: usize = mem.stack(24576, 16)
+    let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 16)
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     let cached = mem.stack(4, 4)
     let w_cam_a: usize = mem.stack(4, 4)

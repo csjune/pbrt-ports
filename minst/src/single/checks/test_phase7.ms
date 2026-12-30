@@ -194,6 +194,20 @@ fn test_p7_bootstrap_sum() {
     p7_end()
 }
 
+fn test_p7_path_capacity() {
+    p7_begin(mem.literal("phase7/bdpt_path_capacity"))
+    let local = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 32)
+    let stride = layout.BDPT_VERTEX_SIZE
+    let full = bdpt.bdpt_paths(local, 62)
+    p7_chk(full.a == local && full.b == local + 64 * stride && full.c == 0)
+    p7_chk(full.b + 64 * stride == local + layout.BDPT_LOCAL_PATH_BYTES)
+    ffi.lml_free(full.c)
+    let larger = bdpt.bdpt_paths(local, 63)
+    p7_chk(larger.c != 0 && larger.a == larger.c && larger.b == larger.a + 65 * stride)
+    ffi.lml_free(larger.c)
+    p7_end()
+}
+
 fn test_p7_budget() {
     p7_begin(mem.literal("phase7/mlt_continuous_budget"))
     let density = mem.stack(4, 4)
@@ -2215,6 +2229,7 @@ fn test_p7_sppm_iso_scaling() {
 pub fn test_phase7_all() {
     test_p7_bootstrap_sum()
     test_p7_budget()
+    test_p7_path_capacity()
     test_p7_hero()
     test_p7_final_surface()
     test_p7_medium()

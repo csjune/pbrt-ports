@@ -350,7 +350,7 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
 }
 
 fn mlt_boot_worker(start: i64, end: i64, tid: i32, vctx: usize) {
-    let local_paths: usize = mem.stack(24576, 16)
+    let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 16)
     let ms: usize = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
     let pr: usize = mem.stack(layout.VEC2F_SIZE, 4)
     let swl: usize = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 16)
@@ -410,7 +410,7 @@ pub fn mutation_budget(area: f32, mpp: i32, density: usize) -> i64 {
 }
 
 fn mlt_chain_worker(start: i64, end: i64, tid: i32, vctx: usize) {
-    let local_paths: usize = mem.stack(24576, 16)
+    let local_paths: usize = mem.stack(layout.BDPT_LOCAL_PATH_BYTES, 16)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let ms: usize = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
     let p_cur_a: usize = mem.stack(layout.VEC2F_SIZE, 4)

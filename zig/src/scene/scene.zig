@@ -608,10 +608,29 @@ pub const Scene = struct {
         source: anytype,
         alpha_u: Float,
     ) SampledSpectrum {
+        return self.trVisibilityBoundary(p0, err0, n0, med0, med0, p1, err1, n1, time, swl, source, alpha_u);
+    }
+
+    /// A surface connection can cross to either side of its initial interface.
+    pub fn trVisibilityBoundary(
+        self: *const Scene,
+        p0: Vec3,
+        err0: Vec3,
+        n0: Vec3,
+        inside: i32,
+        outside: i32,
+        p1: Vec3,
+        err1: Vec3,
+        n1: Vec3,
+        time: Float,
+        swl: *const SampledWavelengths,
+        source: anytype,
+        alpha_u: Float,
+    ) SampledSpectrum {
         var tracking_rng: ?PbrtRNG = null;
         var cur_o = vm.offsetRayOrigin(p0, err0, n0, p1.sub(p0));
         var target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
-        var cur_med = med0;
+        var cur_med = vm.boundaryMedium(n0, target.sub(cur_o), inside, outside);
         var tr = spec.specSplat(1.0);
         var inv_w = spec.specSplat(1.0);
         const t_max = 1.0 - types.shadow_eps;
@@ -6216,6 +6235,19 @@ test "connection transmittance normalizes once across media and clips the endpoi
     try std.testing.expect(result.hit == null);
     try std.testing.expectEqual(@as(i32, 1), result.ray_medium_id);
     try std.testing.expectApproxEqAbs(m.cfExp(-1.0), result.tr[3] / result.tr[0], 2e-6);
+
+    // The target starts above the interface. Offsetting either endpoint
+    // reverses the normal component, placing the segment in medium b.
+    const n = Vec3.init(0, 0, 1);
+    const e = Vec3.init(0, 0, 0.125);
+    const near = Vec3.init(1, 0, 0.0625);
+    const length = m.cfSqrt(1.0 + 0.0625 * 0.0625);
+    for ([_]bool{ false, true }) |end| {
+        const grazing = scene.trVisibilityBoundary(zero, if (end) zero else e, n, 1, -1, near, if (end) e else zero, n, 0, &swl, &rng, shapes.alpha_u_hash);
+        try std.testing.expectApproxEqAbs(m.cfExp(length * (types.shadow_eps - 1)), grazing[3] / grazing[0], 2e-6);
+    }
+    const vacuum = scene.trVisibilityBoundary(zero, zero, n, 1, -1, near, zero, n, 0, &swl, &rng, shapes.alpha_u_hash);
+    try std.testing.expectEqual(@as(Float, 1), vacuum[3]);
 }
 
 test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vertex Drop & zero leaks" {

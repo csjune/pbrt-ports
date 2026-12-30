@@ -529,6 +529,22 @@ static void test_connection_transmittance(void) {
                                        nullptr, nullptr, &tr);
     EXPECT_TRUE(!hit);
     EXPECT_NEAR_F32(tr[3] / tr[0], cf_exp(PBRT_F(-1.0)), PBRT_F(2e-6));
+
+    // The target starts above the interface. Offsetting either endpoint
+    // reverses the normal component, placing the segment in medium b.
+    Vec3f n = vec3(0, 0, 1), e = vec3(0, 0, PBRT_F(0.125));
+    Vec3f near = vec3(1, 0, PBRT_F(0.0625));
+    Float length = cf_sqrt(PBRT_F(1.0) + PBRT_F(0.0625) * PBRT_F(0.0625));
+    for (i32 end = 0; end <= 1; ++end) {
+        tr = pbrt_scene_tr_visibility_boundary(&scene, zero, end ? zero : e, n, 1, -1,
+                                               near, end ? e : zero, n, 0, &swl,
+                                               tracking_next, &tracking, PBRT_F(0.5));
+        EXPECT_NEAR_F32(tr[3] / tr[0], cf_exp(length * (PBRT_SHADOW_EPS - 1)), PBRT_F(2e-6));
+    }
+    EXPECT_EQ_I64(tracking.calls, 8);
+    tr = pbrt_scene_tr_visibility_boundary(&scene, zero, zero, n, 1, -1, near, zero, n, 0,
+                                           &swl, tracking_next, &tracking, PBRT_F(0.5));
+    EXPECT_TRUE(tr[3] == 1 && tracking.calls == 8);
     pbrt_scene_destroy(&scene);
 }
 

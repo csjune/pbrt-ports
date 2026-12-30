@@ -1988,11 +1988,7 @@ fn evalMaterialBucket(
             const sh_r_l = r_u * spec.specSplat(light_pdf);
             const Ld = ld_beta * ls.L;
 
-            const sh_med: i32 = if (ctx.has_media)
-                (if (Vec3.dotNormal(wi, si.n) > 0.0) si.medium_outside else si.medium_inside)
-            else
-                -1;
-            const sh_ray = vm.spawnRayTo(
+            var sh_ray = vm.spawnRayTo(
                 si.p,
                 si.p_err,
                 si.n,
@@ -2000,8 +1996,10 @@ fn evalMaterialBucket(
                 ls.p_light,
                 ls.p_light_err,
                 ls.n_light,
-                sh_med,
+                -1,
             );
+            if (ctx.has_media)
+                sh_ray.medium_id = vm.boundaryMedium(si.n, sh_ray.d, si.medium_inside, si.medium_outside);
             shadowQPush(
                 &st.shadow_q,
                 st.cap,
@@ -2373,11 +2371,7 @@ fn stageSubsurface(
                                 const sh_r_u = r_u_e * spec.specSplat(bsdf_pdf);
                                 const sh_r_l = r_u_e * spec.specSplat(light_pdf);
                                 const Ld = betap * f * spec.specSplat(abs_cos) * ls.L;
-                                const sh_med: i32 = if (ctx.has_media)
-                                    (if (Vec3.dot(wi, bsp.hit.n) > 0.0) med_out else med_in)
-                                else
-                                    -1;
-                                const sh_ray = vm.spawnRayTo(
+                                var sh_ray = vm.spawnRayTo(
                                     bsp.hit.p,
                                     bsp.hit.p_err,
                                     bsp.hit.n,
@@ -2385,8 +2379,10 @@ fn stageSubsurface(
                                     ls.p_light,
                                     ls.p_light_err,
                                     ls.n_light,
-                                    sh_med,
+                                    -1,
                                 );
+                                if (ctx.has_media)
+                                    sh_ray.medium_id = vm.boundaryMedium(bsp.hit.n, sh_ray.d, med_in, med_out);
                                 shadowQPush(
                                     &st.shadow_q,
                                     st.cap,

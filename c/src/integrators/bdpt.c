@@ -120,16 +120,6 @@ typedef struct BDPTGenericSampler {
     i32   spp;
 } BDPTGenericSampler;
 
-static SampledSpectrum trace_tr_visibility(const PbrtScene *scene,
-                                           Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
-                                           Vec3f p1, Vec3f err1, Vec3f n1,
-                                           Float time, const SampledWavelengths *swl,
-                                           BDPTGenericSampler *samp, i64 *ray_count) {
-    if (ray_count) ++(*ray_count);
-    return pbrt_scene_tr_visibility_sampled(scene, p0, err0, n0, med0, p1, err1, n1,
-                                            time, swl, samp->get_1d, samp->ctx, PBRT_ALPHA_U_HASH);
-}
-
 static Float pbrt_samp_get_1d(void *ctx) {
     return pbrt_sampler_get_1d((PbrtSampler *)ctx);
 }
@@ -205,10 +195,14 @@ PBRT_INLINE bool vertex_is_connectible(const PbrtScene *scene, const PbrtBDPTVer
     return false;
 }
 
-PBRT_INLINE i32 vertex_get_medium(const PbrtBDPTVertex *v, Vec3f w) {
-    if (v->kind == BDPT_VERTEX_SURFACE && v->medium_inside != v->medium_outside)
-        return (v3_dot_normal(w, v->ng) > PBRT_F(0.0)) ? v->medium_outside : v->medium_inside;
-    return v->medium_id;
+static SampledSpectrum trace_tr_visibility(const PbrtScene *scene, BDPTGenericSampler *samp,
+                                          const PbrtBDPTVertex *from, const PbrtBDPTVertex *to,
+                                          const SampledWavelengths *swl, i64 *ray_count) {
+    if (ray_count) ++(*ray_count);
+    return pbrt_scene_tr_visibility_boundary(scene, from->p, from->p_err, from->ng,
+                                             from->medium_inside, from->medium_outside,
+                                             to->p, to->p_err, to->ng, from->time, swl,
+                                             samp->get_1d, samp->ctx, PBRT_ALPHA_U_HASH);
 }
 
 static Float vertex_convert_density(const PbrtBDPTVertex *v, Float pdf, const PbrtBDPTVertex *next) {
@@ -337,8 +331,9 @@ static PbrtBDPTVertex vertex_create_surface(const SurfaceInteraction *si, const 
     v.uv             = si->uv;
     v.time           = si->time;
     v.medium_id      = ray_medium_id;
-    v.medium_inside  = si->medium_inside;
-    v.medium_outside = si->medium_outside;
+    bool transition = si->medium_inside != si->medium_outside;
+    v.medium_inside  = transition ? si->medium_inside : ray_medium_id;
+    v.medium_outside = transition ? si->medium_outside : ray_medium_id;
     v.bsdf           = *bsdf;
     v.light_idx      = -1;
     v.area_light_id  = si->area_light_id;
@@ -799,11 +794,7 @@ static SampledSpectrum bdpt_g(const PbrtScene *scene, BDPTGenericSampler *samp,
     if (vertex_is_on_surface(v1)) g *= v3_abs_dot_normal(v1->ns, d);
     if (!(g > PBRT_F(0.0))) return spec_zero();
 
-    i32 med0 = vertex_get_medium(v0, v3_neg(d));
-    SampledSpectrum tr = trace_tr_visibility(scene,
-                                             v0->p, v0->p_err, v0->ng, med0,
-                                             v1->p, v1->p_err, v1->ng,
-                                             v0->time, swl, samp, ray_count);
+    SampledSpectrum tr = trace_tr_visibility(scene, samp, v0, v1, swl, ray_count);
     return tr * spec_splat(g);
 }
 
@@ -941,11 +932,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                                                     PBRT_TRANSPORT_IMPORTANCE);
                 }
                 if (spec_valid_nonzero(L)) {
-                    i32 med0 = vertex_get_medium(qs, cs.wi);
-                    SampledSpectrum tr = trace_tr_visibility(scene,
-                                                             qs->p, qs->p_err, qs->ng, med0,
-                                                             cs.p_lens, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
-                                                             cs.n_lens, qs->time, swl, samp, ray_count);
+                    SampledSpectrum tr = trace_tr_visibility(scene, samp, qs, &sampled, swl, ray_count);
                     /* mmp/pbrt-v4#347: crop-window splat scaling */
                     L *= tr;
                     L *= crop_splat_scale;
@@ -988,11 +975,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                     if (vertex_is_on_surface(pt))
                         L *= v3_abs_dot_normal(ls.wi, pt->ns);
                     if (spec_valid_nonzero(L)) {
-                        i32 med0 = vertex_get_medium(pt, ls.wi);
-                        L *= trace_tr_visibility(scene,
-                                                 pt->p, pt->p_err, pt->ng, med0,
-                                                 sampled.p, sampled.p_err, sampled.ng,
-                                                 pt->time, swl, samp, ray_count);
+                        L *= trace_tr_visibility(scene, samp, pt, &sampled, swl, ray_count);
                     }
                 }
             }

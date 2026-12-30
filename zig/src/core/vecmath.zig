@@ -1321,6 +1321,11 @@ pub inline fn spawnRayTo(p_from: Vec3, err_from: Vec3, n_from: Vec3, time: Float
     return .{ .o = pf, .d = pt.sub(pf), .time = time, .medium_id = medium_id };
 }
 
+/// Choose the side from the actual direction after both endpoint offsets.
+pub inline fn boundaryMedium(n: Vec3, d: Vec3, inside: i32, outside: i32) i32 {
+    return if (inside != outside and Vec3.dotNormal(d, n) > 0.0) outside else inside;
+}
+
 pub const ShadingGeometry = struct {
     n: Vec3 = .{},
     dpdu: Vec3 = .{},
@@ -1359,7 +1364,7 @@ pub const SurfaceInteraction = struct {
     /// medium can still differ from both IDs.
     pub inline fn getMedium(si: *const SurfaceInteraction, w: Vec3, ray_medium_id: i32) i32 {
         if (si.medium_inside == si.medium_outside) return ray_medium_id;
-        return if (Vec3.dotNormal(w, si.n) > 0.0) si.medium_outside else si.medium_inside;
+        return boundaryMedium(si.n, w, si.medium_inside, si.medium_outside);
     }
 
     pub inline fn shadingFrame(si: *const SurfaceInteraction) Frame {

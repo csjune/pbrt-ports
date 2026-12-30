@@ -5136,7 +5136,7 @@ bool pbrt_scene_intersect_tr(const PbrtScene *s, Ray ray, Float t_max,
 }
 
 static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
-                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 inside, i32 outside,
                                          Vec3f p1, Vec3f err1, Vec3f n1,
                                          Float time, const SampledWavelengths *swl,
                                          PbrtRNG *rng, Float (*get_1d)(void *),
@@ -5145,11 +5145,11 @@ static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
     PbrtRNG tracking_rng;
 
     Vec3f cur_o  = pbrt_offset_ray_origin(p0, err0, n0, v3_sub(p1, p0));
-    i32 cur_med = med0;
     SampledSpectrum tr = spec_splat(PBRT_F(1.0)), inv_w = spec_splat(PBRT_F(1.0));
     const Float t_max = PBRT_F(1.0) - PBRT_SHADOW_EPS;
 
     Vec3f target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(cur_o, p1));
+    i32 cur_med = pbrt_boundary_medium(n0, v3_sub(target, cur_o), inside, outside);
     for (i32 step = 0; step < 1024; ++step) {
         Vec3f dir = v3_sub(target, cur_o);
         if (dir.x == 0 && dir.y == 0 && dir.z == 0) break;
@@ -5195,7 +5195,7 @@ SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
                                          Vec3f p1, Vec3f err1, Vec3f n1,
                                          Float time, const SampledWavelengths *swl,
                                          PbrtRNG *rng, Float alpha_u) {
-    return scene_tr_visibility(s, p0, err0, n0, med0, p1, err1, n1, time, swl,
+    return scene_tr_visibility(s, p0, err0, n0, med0, med0, p1, err1, n1, time, swl,
                                rng, nullptr, nullptr, alpha_u);
 }
 
@@ -5204,7 +5204,16 @@ SampledSpectrum pbrt_scene_tr_visibility_sampled(const PbrtScene *s,
                                          Vec3f p1, Vec3f err1, Vec3f n1,
                                          Float time, const SampledWavelengths *swl,
                                          Float (*get_1d)(void *), void *ctx, Float alpha_u) {
-    return scene_tr_visibility(s, p0, err0, n0, med0, p1, err1, n1, time, swl,
+    return scene_tr_visibility(s, p0, err0, n0, med0, med0, p1, err1, n1, time, swl,
+                               nullptr, get_1d, ctx, alpha_u);
+}
+
+SampledSpectrum pbrt_scene_tr_visibility_boundary(const PbrtScene *s,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 inside, i32 outside,
+                                         Vec3f p1, Vec3f err1, Vec3f n1,
+                                         Float time, const SampledWavelengths *swl,
+                                         Float (*get_1d)(void *), void *ctx, Float alpha_u) {
+    return scene_tr_visibility(s, p0, err0, n0, inside, outside, p1, err1, n1, time, swl,
                                nullptr, get_1d, ctx, alpha_u);
 }
 

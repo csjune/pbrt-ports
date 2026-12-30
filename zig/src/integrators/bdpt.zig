@@ -177,19 +177,26 @@ const PrototypeSampler = struct {
 fn traceTrVisibility(
     scene: *const sc.Scene,
     samp: *const BdptGenericSampler,
-    p0: Vec3,
-    err0: Vec3,
-    n0: Vec3,
-    med0: i32,
-    p1: Vec3,
-    err1: Vec3,
-    n1: Vec3,
-    time: Float,
+    from: *const BdptVertex,
+    to: *const BdptVertex,
     swl: *const SampledWavelengths,
     ray_count: ?*i64,
 ) SampledSpectrum {
     if (ray_count) |rc| rc.* += 1;
-    return scene.trVisibilityOffset(p0, err0, n0, med0, p1, err1, n1, time, swl, samp, shapes.alpha_u_hash);
+    return scene.trVisibilityBoundary(
+        from.p,
+        from.p_err,
+        from.ng,
+        from.medium_inside,
+        from.medium_outside,
+        to.p,
+        to.p_err,
+        to.ng,
+        from.time,
+        swl,
+        samp,
+        shapes.alpha_u_hash,
+    );
 }
 
 // ============================================================================
@@ -279,13 +286,6 @@ inline fn vertexIsConnectible(scene: *const sc.Scene, v: *const BdptVertex) bool
             scene.lights[@intCast(v.light_idx)].lightType() != .delta_direction,
         .surface => v.bsdf.flags().isNonSpecular(),
     };
-}
-
-inline fn vertexGetMedium(v: *const BdptVertex, w: Vec3) i32 {
-    if (v.kind == .surface and v.medium_inside != v.medium_outside) {
-        return if (Vec3.dotNormal(w, v.ng) > 0.0) v.medium_outside else v.medium_inside;
-    }
-    return v.medium_id;
 }
 
 fn vertexConvertDensity(v: *const BdptVertex, pdf_in: Float, next: *const BdptVertex) Float {
@@ -407,6 +407,7 @@ fn vertexCreateSurface(
     pdf: Float,
     prev: *const BdptVertex,
 ) BdptVertex {
+    const transition = si.medium_inside != si.medium_outside;
     var v = BdptVertex{
         .kind = .surface,
         .beta = beta,
@@ -418,8 +419,8 @@ fn vertexCreateSurface(
         .uv = si.uv,
         .time = si.time,
         .medium_id = ray_medium_id,
-        .medium_inside = si.medium_inside,
-        .medium_outside = si.medium_outside,
+        .medium_inside = if (transition) si.medium_inside else ray_medium_id,
+        .medium_outside = if (transition) si.medium_outside else ray_medium_id,
         .bsdf = bsdf.*,
         .area_light_id = si.area_light_id,
         .material_id = si.material_id,
@@ -952,21 +953,7 @@ fn bdptG(
     if (vertexIsOnSurface(v1)) g *= Vec3.absDotNormal(v1.ns, d);
     if (!(g > 0.0)) return spec.specZero();
 
-    const med0 = vertexGetMedium(v0, d.neg());
-    const tr = traceTrVisibility(
-        scene,
-        samp,
-        v0.p,
-        v0.p_err,
-        v0.ng,
-        med0,
-        v1.p,
-        v1.p_err,
-        v1.ng,
-        v0.time,
-        swl,
-        ray_count,
-    );
+    const tr = traceTrVisibility(scene, samp, v0, v1, swl, ray_count);
     return tr * spec.specSplat(g);
 }
 
@@ -1143,21 +1130,7 @@ fn connectBdpt(
                         }
                     }
                     if (specValidNonzero(L)) {
-                        const med0 = vertexGetMedium(qs, cs.wi);
-                        const tr = traceTrVisibility(
-                            scene,
-                            samp,
-                            qs.p,
-                            qs.p_err,
-                            qs.ng,
-                            med0,
-                            cs.p_lens,
-                            Vec3.zero(),
-                            cs.n_lens,
-                            qs.time,
-                            swl,
-                            ray_count,
-                        );
+                        const tr = traceTrVisibility(scene, samp, qs, &sampled, swl, ray_count);
                         // mmp/pbrt-v4#347: crop-window splat scaling
                         L *= tr;
                         L *= spec.specSplat(crop_splat_scale);
@@ -1210,21 +1183,7 @@ fn connectBdpt(
                             L *= spec.specSplat(Vec3.absDotNormal(ls.wi, pt.ns));
                         }
                         if (specValidNonzero(L)) {
-                            const med0 = vertexGetMedium(pt, ls.wi);
-                            L *= traceTrVisibility(
-                                scene,
-                                samp,
-                                pt.p,
-                                pt.p_err,
-                                pt.ng,
-                                med0,
-                                sampled.p,
-                                sampled.p_err,
-                                sampled.ng,
-                                pt.time,
-                                swl,
-                                ray_count,
-                            );
+                            L *= traceTrVisibility(scene, samp, pt, &sampled, swl, ray_count);
                         }
                     }
                 }

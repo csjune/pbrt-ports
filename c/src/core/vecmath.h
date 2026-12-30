@@ -1205,11 +1205,16 @@ typedef struct SurfaceInteraction {
     u32   prim_id;
 } SurfaceInteraction;
 
+/* Choose the side from the actual direction after both endpoint offsets. */
+PBRT_INLINE i32 pbrt_boundary_medium(Vec3f n, Vec3f d, i32 inside, i32 outside) {
+    return inside != outside && v3_dot_normal(d, n) > PBRT_F(0.0) ? outside : inside;
+}
+
 /* Equal medium IDs mark a surface without a transition. The incoming
  * medium can still differ from both IDs. */
 PBRT_INLINE i32 si_get_medium(const SurfaceInteraction *si, Vec3f w, i32 ray_medium_id) {
     if (si->medium_inside != si->medium_outside)
-        return (v3_dot_normal(w, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside;
+        return pbrt_boundary_medium(si->n, w, si->medium_inside, si->medium_outside);
     return ray_medium_id;
 }
 

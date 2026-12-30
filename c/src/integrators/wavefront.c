@@ -1452,11 +1452,10 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
             SampledSpectrum sh_r_l = r_u * spec_splat(light_pdf);
             SampledSpectrum Ld     = ld_beta * ls.L;
 
-            i32 sh_med = ctx->has_media
-                         ? ((v3_dot_normal(wi, si->n) > PBRT_F(0.0)) ? si->medium_outside : si->medium_inside)
-                         : -1;
             Ray sh_ray = pbrt_spawn_ray_to(si->p, si->p_err, si->n, si->time,
-                                           ls.p_light, ls.p_light_err, ls.n_light, sh_med);
+                                           ls.p_light, ls.p_light_err, ls.n_light, -1);
+            if (ctx->has_media)
+                sh_ray.medium_id = pbrt_boundary_medium(si->n, sh_ray.d, si->medium_inside, si->medium_outside);
             wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - PBRT_SHADOW_EPS,
                              pidx, depth, Ld, sh_r_u, sh_r_l, swl);
         }
@@ -1750,11 +1749,10 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                         SampledSpectrum sh_r_u = r_u_e * spec_splat(bsdf_pdf);
                         SampledSpectrum sh_r_l = r_u_e * spec_splat(light_pdf);
                         SampledSpectrum Ld     = betap * f * spec_splat(abs_cos) * ls.L;
-                        i32 sh_med = ctx->has_media
-                                     ? ((v3_dot(wi, bsp.hit.n) > PBRT_F(0.0)) ? med_out : med_in)
-                                     : -1;
                         Ray sh_ray = pbrt_spawn_ray_to(bsp.hit.p, bsp.hit.p_err, bsp.hit.n, time,
-                                                       ls.p_light, ls.p_light_err, ls.n_light, sh_med);
+                                                       ls.p_light, ls.p_light_err, ls.n_light, -1);
+                        if (ctx->has_media)
+                            sh_ray.medium_id = pbrt_boundary_medium(bsp.hit.n, sh_ray.d, med_in, med_out);
                         wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - PBRT_SHADOW_EPS,
                                          pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }

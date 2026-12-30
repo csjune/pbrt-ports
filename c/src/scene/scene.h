@@ -234,6 +234,13 @@ SampledSpectrum pbrt_scene_tr_visibility_sampled(const PbrtScene *s,
                                          Float time, const SampledWavelengths *swl,
                                          Float (*get_1d)(void *), void *ctx, Float alpha_u);
 
+// A surface connection can cross to either side of its initial interface.
+SampledSpectrum pbrt_scene_tr_visibility_boundary(const PbrtScene *s,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 inside, i32 outside,
+                                         Vec3f p1, Vec3f err1, Vec3f n1,
+                                         Float time, const SampledWavelengths *swl,
+                                         Float (*get_1d)(void *), void *ctx, Float alpha_u);
+
 /*
  * Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
  * resolving MixMaterial and applying NormalMap/BumpMap/Displacement. The

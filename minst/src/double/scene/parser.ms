@@ -4670,6 +4670,88 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
     attach_emitter(ctx, sid_q, true)
 }
 
+// CloudMedium takes no preset, extinction scale, or emission.
+fn cloud_key(pl: usize, name: usize, kind: i32, decl: usize) -> bool {
+    if kind == 0 {
+        let base = ffi.lml_str_eq(name, mem.literal("density")) != 0 || ffi.lml_str_eq(name, mem.literal("g")) != 0
+        return base || ffi.lml_str_eq(name, mem.literal("wispiness")) != 0 || ffi.lml_str_eq(name, mem.literal("frequency")) != 0
+    }
+    if kind == 3 {
+        return ffi.lml_str_eq(name, mem.literal("type")) != 0
+    }
+    if kind == 4 || kind == 8 || kind == 9 {
+        if ffi.lml_str_eq(name, mem.literal("sigma_a")) == 0 && ffi.lml_str_eq(name, mem.literal("sigma_s")) == 0 {
+            return false
+        }
+        // The last spectrum shadows only earlier declarations of its own type.
+        let last = lexer.pl_find(pl, name)
+        return last != 0 && mem.load_i32(last + layout.PBRT_PARAM_TYPE_KIND) == kind
+    }
+    if kind == 5 {
+        // Points, vectors and normals share kind 5.
+        var token = decl
+        while mem.load_u8(token) != 0 && mem.load_u8(token) <= 32 {
+            token = token + 1
+        }
+        return mem.load_u8(token) == 112 && (ffi.lml_str_eq(name, mem.literal("p0")) != 0 || ffi.lml_str_eq(name, mem.literal("p1")) != 0)
+    }
+    return false
+}
+
+// The packed parameter list does not retain source locations. Walk only
+// the declarations of a cloud, using a separate cursor so the caller's
+// lookahead token survives. The last unused parameter is diagnosed first.
+fn validate_cloud_params(pl: usize, path: usize, source: usize, start: i64) -> bool {
+    let kind = lexer.pl_get_str(pl, mem.literal("type"), mem.literal("homogeneous"))
+    if ffi.lml_str_eq(kind, mem.literal("cloud")) == 0 {
+        return true
+    }
+    let lex = mem.stack(layout.PBRT_LEX_SIZE, 8)
+    let end = mem.load_i64(source + layout.PBRT_LEX_POSITION)
+    lexer.lex_init(lex, mem.load_usize(source + layout.PBRT_LEX_BUFFER), end)
+    mem.store_i64(lex + layout.PBRT_LEX_POSITION, start)
+    let n = mem.load_i32(pl + layout.PBRT_PARAM_LIST_COUNT)
+    let params = mem.load_usize(pl + layout.PBRT_PARAM_LIST_PARAMS)
+    var bad: usize = 0
+    var where: i64 = 0
+    var i: i32 = 0
+    while i < n && lexer.lex_peek(lex) == 2 {
+        let param = params + i as usize * layout.PBRT_PARAM_SIZE
+        let name = mem.load_usize(param + layout.PBRT_PARAM_NAME)
+        let tag = mem.load_i32(param + layout.PBRT_PARAM_TYPE_KIND)
+        if !cloud_key(pl, name, tag, lexer.lex_str(lex)) {
+            bad = name
+            where = mem.load_i64(lex + layout.PBRT_LEX_POSITION) - mem.load_i32(lex + layout.PBRT_LEX_PEEK_LENGTH) as i64 - 2
+        }
+        lexer.lex_consume(lex)
+        let value = lexer.lex_peek(lex)
+        lexer.lex_consume(lex)
+        if value == 3 {
+            loop {
+                let item = lexer.lex_peek(lex)
+                lexer.lex_consume(lex)
+                if item == 4 || item == 0 {
+                    break
+                }
+            }
+        }
+        i = i + 1
+    }
+    lexer.lex_free(lex)
+    if bad == 0 {
+        return true
+    }
+    let slot = mem.stack(8, 8)
+    mem.store_usize(slot, 0)
+    if keep_directive_location(slot, path, source, end - where) {
+        directive_error(slot, mem.literal("\""))
+        ffi.lml_free(mem.load_usize(slot))
+    }
+    args_log.err_value(bad)
+    args_log.err_value(mem.literal("\": unused parameter.\n"))
+    return false
+}
+
 fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
     let ctm: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let med: usize = mem.stack(layout.PBRT_MEDIUM_SIZE, 32)
@@ -6843,8 +6925,13 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                             continue
                                         }
                                         let med_name: usize = consume_string_arena(lex, arena)
+                                        let med_start = mem.load_i64(lex + layout.PBRT_LEX_POSITION)
                                         parse_params(ctx, lex, pl, arena)
                                         if med_name != 0 {
+                                            if !validate_cloud_params(pl, path, lex, med_start) {
+                                                exit_tok_loop = 1
+                                                break
+                                            }
                                             handle_make_medium(ctx, med_name, pl)
                                             visit_reset_arena = true
                                         } else {

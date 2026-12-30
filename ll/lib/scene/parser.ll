@@ -7139,6 +7139,149 @@ done:
   ret void
 }
 
+@cloud_quote = private unnamed_addr constant [2 x i8] c"\22\00", align 1
+@cloud_unused = private unnamed_addr constant [22 x i8] c"\22: unused parameter.\0A\00", align 1
+
+; CloudMedium takes no preset, extinction scale, or emission.
+define internal i1 @cloud_key(ptr %pl, ptr %name, i32 %kind, ptr %decl) nounwind {
+entry:
+  switch i32 %kind, label %unused [
+    i32 0, label %scalar
+    i32 3, label %string
+    i32 4, label %spectrum
+    i32 5, label %point
+    i32 8, label %spectrum
+    i32 9, label %spectrum
+  ]
+scalar:
+  %d = call i32 @lml_str_eq(ptr %name, ptr @k_density)
+  %g = call i32 @lml_str_eq(ptr %name, ptr @k_g)
+  %w = call i32 @lml_str_eq(ptr %name, ptr @k_wispiness)
+  %f = call i32 @lml_str_eq(ptr %name, ptr @k_frequency)
+  %dg = or i32 %d, %g
+  %wf = or i32 %w, %f
+  %combined = or i32 %dg, %wf
+  %scalar_ok = icmp ne i32 %combined, 0
+  ret i1 %scalar_ok
+string:
+  %type = call i32 @lml_str_eq(ptr %name, ptr @k_type)
+  %string_ok = icmp ne i32 %type, 0
+  ret i1 %string_ok
+spectrum:
+  %sa = call i32 @lml_str_eq(ptr %name, ptr @k_sigma_a)
+  %ss = call i32 @lml_str_eq(ptr %name, ptr @k_sigma_s)
+  %sigma = or i32 %sa, %ss
+  %coefficient = icmp ne i32 %sigma, 0
+  br i1 %coefficient, label %lookup, label %unused
+lookup:
+  ; The last spectrum only shadows earlier declarations of its own type.
+  %last = call ptr @pbrt_pl_find(ptr %pl, ptr %name)
+  %found = icmp ne ptr %last, null
+  br i1 %found, label %match, label %unused
+match:
+  %last_type = load i32, ptr %last, align 4
+  %same_type = icmp eq i32 %last_type, %kind
+  ret i1 %same_type
+point:
+  ; Points, vectors and normals share kind 5.
+  %token = phi ptr [ %decl, %entry ], [ %next, %point ]
+  %ch = load i8, ptr %token, align 1
+  %next = getelementptr i8, ptr %token, i64 1
+  %less = sub i8 %ch, 1
+  %space = icmp ult i8 %less, 32
+  br i1 %space, label %point, label %check_point
+check_point:
+  %is_p = icmp eq i8 %ch, 112
+  %p0 = call i32 @lml_str_eq(ptr %name, ptr @k_p0)
+  %p1 = call i32 @lml_str_eq(ptr %name, ptr @k_p1)
+  %corner = or i32 %p0, %p1
+  %point_key = icmp ne i32 %corner, 0
+  %point_ok = and i1 %is_p, %point_key
+  ret i1 %point_ok
+unused:
+  ret i1 false
+}
+
+; The packed parameter list does not retain token locations. Scan only a
+; cloud's declarations with a separate cursor so lookahead remains intact.
+; Report the last unused key first, as in ParameterDictionary::ReportUnused.
+define internal i1 @validate_cloud_params(ptr %pl, ptr %path, ptr %source, i64 %start) nounwind {
+entry:
+  %lex = alloca %struct.PbrtLex, align 8
+  %slot = alloca ptr, align 8
+  %type = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_type, ptr @k_homogeneous)
+  %cloud = call i32 @lml_str_eq(ptr %type, ptr @k_cloud)
+  %is_cloud = icmp ne i32 %cloud, 0
+  br i1 %is_cloud, label %init, label %ok
+init:
+  %endp = getelementptr %struct.PbrtLex, ptr %source, i64 0, i32 2
+  %end = load i64, ptr %endp, align 8
+  %buf = load ptr, ptr %source, align 8
+  call void @pbrt_lex_init(ptr %lex, ptr %buf, i64 %end)
+  %pp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  %lp = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 7
+  store i64 %start, ptr %pp, align 8
+  %np = getelementptr %struct.PbrtParamList, ptr %pl, i64 0, i32 1
+  %n = load i32, ptr %np, align 4
+  %params = load ptr, ptr %pl, align 8
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %init ], [ %inc, %next ]
+  %bad = phi ptr [ null, %init ], [ %new_bad, %next ]
+  %where = phi i64 [ 0, %init ], [ %new_where, %next ]
+  %more = icmp slt i32 %i, %n
+  br i1 %more, label %peek, label %done
+peek:
+  %key = call i32 @pbrt_lex_peek(ptr %lex)
+  %quoted = icmp eq i32 %key, 2
+  br i1 %quoted, label %check, label %done
+check:
+  %param = getelementptr %struct.PbrtParam, ptr %params, i32 %i
+  %namep = getelementptr %struct.PbrtParam, ptr %param, i64 0, i32 1
+  %name = load ptr, ptr %namep, align 8
+  %tag = load i32, ptr %param, align 4
+  %decl = call ptr @pbrt_lex_str(ptr %lex)
+  %used = call i1 @cloud_key(ptr %pl, ptr %name, i32 %tag, ptr %decl)
+  %pos = load i64, ptr %pp, align 8
+  %len = load i32, ptr %lp, align 4
+  %length = zext i32 %len to i64
+  %text = sub i64 %pos, %length
+  %column = sub i64 %text, 2
+  %new_bad = select i1 %used, ptr %bad, ptr %name
+  %new_where = select i1 %used, i64 %where, i64 %column
+  call void @pbrt_lex_consume(ptr %lex)
+  %value = call i32 @pbrt_lex_peek(ptr %lex)
+  call void @pbrt_lex_consume(ptr %lex)
+  %is_array = icmp eq i32 %value, 3
+  br i1 %is_array, label %elements, label %next
+elements:
+  %element = call i32 @pbrt_lex_peek(ptr %lex)
+  call void @pbrt_lex_consume(ptr %lex)
+  %eof = icmp eq i32 %element, 0
+  %close = icmp eq i32 %element, 4
+  %stop = or i1 %eof, %close
+  br i1 %stop, label %next, label %elements
+next:
+  %inc = add nuw nsw i32 %i, 1
+  br label %loop
+done:
+  call void @pbrt_lex_free(ptr %lex)
+  %valid = icmp eq ptr %bad, null
+  br i1 %valid, label %ok, label %error
+error:
+  store ptr null, ptr %slot, align 8
+  %back = sub i64 %end, %where
+  %saved = call i1 @keep_directive_location(ptr %slot, ptr %path, ptr %source, i64 %back)
+  %ignored = call i32 @directive_error(ptr %slot, ptr @cloud_quote)
+  %owned = load ptr, ptr %slot, align 8
+  call void @lml_free(ptr %owned)
+  call void @pbrt_err(ptr %bad)
+  call void @pbrt_err(ptr @cloud_unused)
+  ret i1 false
+ok:
+  ret i1 true
+}
+
 ; ============================================================================
 ; MakeNamedMedium Handler (homogeneous, uniformgrid, rgbgrid, cloud)
 ; ============================================================================
@@ -10984,9 +11127,14 @@ do_mi:
 
 do_makemed:
   %med_name = call ptr @consume_string_arena(ptr %lex, ptr %arena)
+  %med_pos = getelementptr %struct.PbrtLex, ptr %lex, i64 0, i32 2
+  %med_start = load i64, ptr %med_pos, align 8
   call void @parse_params(ptr %ctx, ptr %lex, ptr %pl, ptr %arena)
   %ok_med = icmp ne ptr %med_name, null
-  br i1 %ok_med, label %call_med, label %reset_arena
+  br i1 %ok_med, label %check_med, label %reset_arena
+check_med:
+  %med_valid = call i1 @validate_cloud_params(ptr %pl, ptr %path, ptr %lex, i64 %med_start)
+  br i1 %med_valid, label %call_med, label %cleanup_fail
 call_med:
   call void @handle_make_medium(ptr %ctx, ptr %med_name, ptr %pl)
   br label %reset_arena

@@ -1,0 +1,13 @@
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+Camera "perspective"
+WorldBegin
+# The same target illuminance is interpreted differently for a uniform
+# source, a portal converted to one pixel and a full environment map.
+LightSource "infinite" "blackbody L" 6500 "float illuminance" 23 "float scale" 1.25
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "rgb L" [0 0 0] "float illuminance" 23 "float scale" 1.25
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]
+LightSource "infinite" "blackbody L" 6500 "float illuminance" 23 "float scale" 1.25
+LightSource "infinite" "string filename" "env.exr" "float illuminance" 23 "float scale" 1.25
+LightSource "infinite" "string filename" "env.exr" "float illuminance" 23 "float scale" 1.25
+    "point3 portal" [-1 -1 1  -1 1 1  1 1 1  1 -1 1]

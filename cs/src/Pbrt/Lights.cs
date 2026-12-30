@@ -2282,7 +2282,8 @@ public abstract partial class Light
                                 continue;
 
                             RGB rgb = image.GetRGB(new Point2i(x, y));
-                            illuminance += (rgb.r * lum.r + rgb.g * lum.g + rgb.b * lum.b) * CosTheta(w);
+                            for (int c = 0; c < 3; ++c)
+                                illuminance += (double)rgb[c] * lum[c] * CosTheta(w);
                         }
                     }
                     illuminance *= 4 * Pi / ((double)image.Resolution().x * image.Resolution().y);

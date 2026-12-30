@@ -5072,6 +5072,44 @@ fn light_illuminant_scale(cs: usize, scale: f64) -> f64 {
     return if phot > 0.0 { scale / phot } else { scale }
 }
 
+// Both infinite image lights use the stored texels. A portal without a
+// filename gets a one-pixel sRGB image converted from its spectrum.
+fn infinite_image_scale(img: usize, scale: f64, ev: f64) -> f64 {
+    let cs = spectrum.colorspace_for_image(mem.load_i32(img + layout.PBRT_IMAGE_COLOR_SPACE))
+    let norm = light_illuminant_scale(cs, scale)
+    if !(ev > 0.0) {
+        return norm
+    }
+    let width = mem.load_i32(img + layout.PBRT_IMAGE_WIDTH)
+    let height = mem.load_i32(img + layout.PBRT_IMAGE_HEIGHT)
+    let lum = cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 24
+    var sum: f64 = 0.0
+    var y: i32 = 0
+    while y < height {
+        let v = (y as f32 + 0.5 as f32) as f64 / height as f64
+        var x: i32 = 0
+        while x < width {
+            let u = (x as f32 + 0.5 as f32) as f64 / width as f64
+            let dir = env_map.equal_area_square_to_sphere(rec.Vec2f { x: u, y: v })
+            if dir.z > 0.0 {
+                // v4 widens before the first product and accumulates each channel separately.
+                var c: i32 = 0
+                while c < 3 {
+                    let value = image_io.image_get_channel(img, x, y, c, 1)
+                    let weight = mem.load_f64(lum + c as usize * 8)
+                    sum = sum + value * weight * dir.z
+                    c = c + 1
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let solid_angle = 12.566370614359172 / (width as f64 * height as f64)
+    let ke = (sum * solid_angle)
+    return if ke > 0.0 { norm * (ev / ke) } else { norm }
+}
+
 // Sample the original input on the visible 1 nm grid. Only light and Le
 // callers apply photometric normalization to the resulting table.
 fn parse_dense_spectrum(sc: usize, p: usize) -> usize {
@@ -5591,58 +5629,8 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         scene.scene_add_image(sc, img_p)
                         codec.write_vec3f(f2, one)
                         mem.store_usize(f11, img_p)
-                        let ie_csid: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_COLOR_SPACE)
-                        let ie_cs: usize = spectrum.colorspace_for_image(ie_csid)
-                        let scale_eff = light_illuminant_scale(ie_cs, sc_in)
-                        mem.store_f64(f3, scale_eff)
                         let inf_ev: f64 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0)
-                        if inf_ev > 0.0 {
-                            let ie_w: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_WIDTH)
-                            let ie_h: i32 = mem.load_i32(img_p + layout.PBRT_IMAGE_HEIGHT)
-                            let ie_wf: f64 = ie_w as f64
-                            let ie_hf: f64 = ie_h as f64
-                            let ie_ly0p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 24
-                            let ie_ly1p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 32
-                            let ie_ly2p: usize = ie_cs + layout.RGB_COLOR_SPACE_XYZ_FROM_RGB + layout.SQUARE_MATRIX3_ELEMENTS + 40
-                            let ie_ly0: f64 = mem.load_f64(ie_ly0p)
-                            let ie_ly1: f64 = mem.load_f64(ie_ly1p)
-                            let ie_ly2: f64 = mem.load_f64(ie_ly2p)
-                            var iey: i32 = 0
-                            var ie_sy: f64 = 0.0
-                            while !(iey >= ie_h) {
-                                let ie_v: f64 = (iey as f64 + 0.5) / ie_hf
-                                var iex: i32 = 0
-                                var ie_sx: f64 = ie_sy
-                                while !(iex >= ie_w) {
-                                    let ie_uv0: rec.Vec2f = rec.Vec2f { x: (iex as f64 + 0.5) / ie_wf, y: 0.0 }
-                                    let ie_uv: rec.Vec2f = vec.with_vec2f_1(ie_uv0, ie_v)
-                                    let ie_dir: rec.Vec3f = env_map.equal_area_square_to_sphere(ie_uv)
-                                    let ie_wz: f64 = ie_dir.z
-                                    var ie_sx1: f64 = 0.0
-                                    if ie_wz > 0.0 {
-                                        let ie_c0: f64 = image_io.image_get_channel(img_p, iex, iey, 0, 1)
-                                        let ie_c1: f64 = image_io.image_get_channel(img_p, iex, iey, 1, 1)
-                                        let ie_c2: f64 = image_io.image_get_channel(img_p, iex, iey, 2, 1)
-                                        let ie_l0: f64 = ie_c0 * ie_ly0
-                                        let ie_l1: f64 = ie_l0 + (ie_c1 * ie_ly1)
-                                        let ie_sxa: f64 = ie_sx + ((ie_l1 + (ie_c2 * ie_ly2)) * ie_wz)
-                                        ie_sx1 = ie_sxa
-                                    } else {
-                                        ie_sx1 = ie_sx
-                                    }
-                                    let iex1: i32 = iex + 1
-                                    iex = iex1
-                                    ie_sx = ie_sx1
-                                }
-                                let iey1: i32 = iey + 1
-                                iey = iey1
-                                ie_sy = ie_sx
-                            }
-                            let ie_ke: f64 = 12.566370614359172 * (ie_sy / (ie_wf * ie_hf))
-                            if ie_ke > 0.0 {
-                                mem.store_f64(f3, scale_eff * (inf_ev / ie_ke))
-                            }
-                        }
+                        mem.store_f64(f3, infinite_image_scale(img_p, sc_in, inf_ev))
                         let ptl_f_im: usize = lexer.pl_get_floats(pl, mem.literal("portal"), arr_cnt)
                         let ptl_c: i32 = mem.load_i32(arr_cnt)
                         let has_ptl: bool = ptl_f_im != 0
@@ -5655,8 +5643,6 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                     } else {
                         var visit_unif_std: bool = false
                         let ui_ev: f64 = lexer.pl_get_float(pl, mem.literal("illuminance"), -1.0)
-                        let ui_he: bool = ui_ev > 0.0
-                        let ui_sc_f: f64 = if ui_he { ui_ev / 3.141592653589793 } else { 1.0 }
                         let ptl_f_ui: usize = lexer.pl_get_floats(pl, mem.literal("portal"), arr_cnt)
                         let ptl_c_ui: i32 = mem.load_i32(arr_cnt)
                         let has_ptl_ui: bool = ptl_f_ui != 0
@@ -5674,7 +5660,7 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                                     image.image_set_channel(img_up, 0, 0, 2, L_ptl.z)
                                     scene.scene_add_image(sc, img_up)
                                     codec.write_vec3f(f2, L_ptl)
-                                    mem.store_f64(f3, light_illuminant_scale(0, sc_in) * ui_sc_f)
+                                    mem.store_f64(f3, infinite_image_scale(img_up, sc_in, ui_ev))
                                     mem.store_usize(f11, img_up)
                                     ptl_f = ptl_f_ui
                                     visit_set_ptl = true
@@ -5688,6 +5674,8 @@ fn handle_light(ctx: usize, ltype: usize, pl: usize) -> bool {
                         }
                         if visit_unif_std {
                             mem.store_i32(f0, 4)
+                            let ui_he: bool = ui_ev > 0.0
+                            let ui_sc_f: f64 = if ui_he { ui_ev / 3.141592653589793 } else { 1.0 }
                             sc_L = ui_sc_f
                             visit_add_L = true
                         }

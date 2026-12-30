@@ -7744,6 +7744,89 @@ entry:
   ret float %result
 }
 
+; ImageInfiniteLight and PortalImageInfiniteLight use the stored texels, even
+; when the portal's spectrum was converted to a one-pixel sRGB image.
+define internal float @infinite_image_scale(ptr %img, float %scale, float %ev) nounwind {
+entry:
+  %idp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 5
+  %csid = load i32, ptr %idp, align 4
+  %cs = call ptr @pbrt_colorspace_for_image(i32 %csid)
+  %norm = call float @light_illuminant_scale(ptr %cs, float %scale)
+  %target = fcmp ogt float %ev, 0.0
+  br i1 %target, label %init, label %base
+init:
+  %width = load i32, ptr %img, align 4
+  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
+  %height = load i32, ptr %hp, align 4
+  %wf = sitofp i32 %width to float
+  %hf = sitofp i32 %height to float
+  %lum = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 4, i32 0, i64 3
+  br label %rows
+rows:
+  %y = phi i32 [ 0, %init ], [ %yn, %next_row ]
+  %sum = phi double [ 0.0, %init ], [ %row_sum, %next_row ]
+  %more_y = icmp slt i32 %y, %height
+  br i1 %more_y, label %row, label %finish
+row:
+  %iy = sitofp i32 %y to float
+  %yc = fadd float %iy, 0.5
+  %v = fdiv float %yc, %hf
+  br label %pixels
+pixels:
+  %x = phi i32 [ 0, %row ], [ %xn, %next_pixel ]
+  %row_sum = phi double [ %sum, %row ], [ %updated, %next_pixel ]
+  %more_x = icmp slt i32 %x, %width
+  br i1 %more_x, label %pixel, label %next_row
+pixel:
+  %ix = sitofp i32 %x to float
+  %xc = fadd float %ix, 0.5
+  %u = fdiv float %xc, %wf
+  %uv0 = insertvalue %struct.Vec2f poison, float %u, 0
+  %uv = insertvalue %struct.Vec2f %uv0, float %v, 1
+  %dir = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv)
+  %z = extractvalue %struct.Vec3f %dir, 2
+  %up = fcmp ogt float %z, 0.0
+  %cos = fpext float %z to double
+  br i1 %up, label %channels, label %next_pixel
+channels:
+  ; v4 widens before the first product and accumulates each channel separately.
+  %c = phi i32 [ 0, %pixel ], [ %cn, %channels ]
+  %acc = phi double [ %row_sum, %pixel ], [ %added, %channels ]
+  %value = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 %c, i32 1)
+  %lp = getelementptr float, ptr %lum, i32 %c
+  %weight = load float, ptr %lp, align 4
+  %vd = fpext float %value to double
+  %ld = fpext float %weight to double
+  %l = fmul double %vd, %ld
+  %contrib = fmul double %l, %cos
+  %added = fadd double %acc, %contrib
+  %cn = add nuw nsw i32 %c, 1
+  %more_c = icmp ult i32 %cn, 3
+  br i1 %more_c, label %channels, label %next_pixel
+next_pixel:
+  %updated = phi double [ %row_sum, %pixel ], [ %added, %channels ]
+  %xn = add nuw nsw i32 %x, 1
+  br label %pixels
+next_row:
+  %yn = add nuw nsw i32 %y, 1
+  br label %rows
+finish:
+  %wd = sitofp i32 %width to double
+  %hd = sitofp i32 %height to double
+  %area = fmul double %wd, %hd
+  %solid_angle = fdiv double f0x402921FB60000000, %area
+  %illum = fmul double %sum, %solid_angle
+  %ke = fptrunc double %illum to float
+  %positive = fcmp ogt float %ke, 0.0
+  br i1 %positive, label %rescale, label %base
+rescale:
+  %ratio = fdiv float %ev, %ke
+  %scaled = fmul float %norm, %ratio
+  ret float %scaled
+base:
+  ret float %norm
+}
+
 ; DenselySampledSpectrum tabulates the original input at 360..830 nm.
 ; Only light and emission callers apply photometric normalization.
 define internal ptr @parse_dense_spectrum(ptr %sc, ptr %p) nounwind {
@@ -8466,88 +8549,13 @@ inf_read:
   %ok_i = icmp ne i32 %iok, 0
   br i1 %ok_i, label %store_img_inf, label %fail_img_inf
 store_img_inf:
-  %ie_csid_p = getelementptr %struct.PbrtImage, ptr %img_p, i64 0, i32 5
-  %ie_csid = load i32, ptr %ie_csid_p, align 4
-  %ie_cs = call ptr @pbrt_colorspace_for_image(i32 %ie_csid)
-  %ie_norm = call float @light_illuminant_scale(ptr %ie_cs, float %sc_in)
-  store float %ie_norm, ptr %f3, align 4
   ; Preserve source texels for the sampling distribution and RGBIlluminantSpectrum.
   %iid = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_p)
   store %struct.Vec3f %one, ptr %f2, align 4
   store ptr %img_p, ptr %f11, align 8
   %inf_ev = call float @pbrt_pl_get_float(ptr %pl, ptr @k_illuminance, float -1.0)
-  %inf_he = fcmp ogt float %inf_ev, 0.0
-  br i1 %inf_he, label %inf_ev_init, label %inf_chk_ptl
-inf_ev_init:
-  %ie_wp = getelementptr %struct.PbrtImage, ptr %img_p, i64 0, i32 0
-  %ie_hp = getelementptr %struct.PbrtImage, ptr %img_p, i64 0, i32 1
-  %ie_w = load i32, ptr %ie_wp, align 4
-  %ie_h = load i32, ptr %ie_hp, align 4
-  %ie_wf = sitofp i32 %ie_w to float
-  %ie_hf = sitofp i32 %ie_h to float
-  %ie_ly0p = getelementptr %struct.RGBColorSpace, ptr %ie_cs, i64 0, i32 4, i32 0, i64 3
-  %ie_ly1p = getelementptr %struct.RGBColorSpace, ptr %ie_cs, i64 0, i32 4, i32 0, i64 4
-  %ie_ly2p = getelementptr %struct.RGBColorSpace, ptr %ie_cs, i64 0, i32 4, i32 0, i64 5
-  %ie_ly0 = load float, ptr %ie_ly0p, align 4
-  %ie_ly1 = load float, ptr %ie_ly1p, align 4
-  %ie_ly2 = load float, ptr %ie_ly2p, align 4
-  br label %ie_py
-ie_py:
-  %iey = phi i32 [ 0, %inf_ev_init ], [ %iey1, %ie_py_n ]
-  %ie_sy = phi float [ 0.0, %inf_ev_init ], [ %ie_sx, %ie_py_n ]
-  %iey_d = icmp sge i32 %iey, %ie_h
-  br i1 %iey_d, label %ie_done, label %ie_px_init
-ie_px_init:
-  %ieyf = sitofp i32 %iey to float
-  %iey05 = fadd float %ieyf, 0.5
-  %ie_v = fdiv float %iey05, %ie_hf
-  br label %ie_px
-ie_px:
-  %iex = phi i32 [ 0, %ie_px_init ], [ %iex1, %ie_px_n ]
-  %ie_sx = phi float [ %ie_sy, %ie_px_init ], [ %ie_sx1, %ie_px_n ]
-  %iex_d = icmp sge i32 %iex, %ie_w
-  br i1 %iex_d, label %ie_py_n, label %ie_px_b
-ie_px_b:
-  %iexf = sitofp i32 %iex to float
-  %iex05 = fadd float %iexf, 0.5
-  %ie_u = fdiv float %iex05, %ie_wf
-  %ie_uv0 = insertvalue %struct.Vec2f poison, float %ie_u, 0
-  %ie_uv = insertvalue %struct.Vec2f %ie_uv0, float %ie_v, 1
-  %ie_dir = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %ie_uv)
-  %ie_wz = extractvalue %struct.Vec3f %ie_dir, 2
-  %ie_up = fcmp ogt float %ie_wz, 0.0
-  br i1 %ie_up, label %ie_acc, label %ie_px_n
-ie_acc:
-  %ie_c0 = call float @pbrt_image_get_channel(ptr %img_p, i32 %iex, i32 %iey, i32 0, i32 1)
-  %ie_c1 = call float @pbrt_image_get_channel(ptr %img_p, i32 %iex, i32 %iey, i32 1, i32 1)
-  %ie_c2 = call float @pbrt_image_get_channel(ptr %img_p, i32 %iex, i32 %iey, i32 2, i32 1)
-  %ie_l0 = fmul float %ie_c0, %ie_ly0
-  %ie_l1.mul = fmul float %ie_c1, %ie_ly1
-  %ie_l1 = fadd float %ie_l0, %ie_l1.mul
-  %ie_lum.mul = fmul float %ie_c2, %ie_ly2
-  %ie_lum = fadd float %ie_l1, %ie_lum.mul
-  %ie_sxa.mul = fmul float %ie_lum, %ie_wz
-  %ie_sxa = fadd float %ie_sx, %ie_sxa.mul
-  br label %ie_px_n
-ie_px_n:
-  %ie_sx1 = phi float [ %ie_sx, %ie_px_b ], [ %ie_sxa, %ie_acc ]
-  %iex1 = add i32 %iex, 1
-  br label %ie_px
-ie_py_n:
-  %iey1 = add i32 %iey, 1
-  br label %ie_py
-ie_done:
-  %ie_npix = fmul float %ie_wf, %ie_hf
-  %ie_avg = fdiv float %ie_sy, %ie_npix
-  %ie_ke = fmul float f0x41490FDB, %ie_avg ; 4*Pi * avg
-  %ie_ok = fcmp ogt float %ie_ke, 0.0
-  br i1 %ie_ok, label %ie_store, label %inf_chk_ptl
-ie_store:
-  %ie_rat = fdiv float %inf_ev, %ie_ke
-  %ie_sc_n = fmul float %ie_norm, %ie_rat
-  store float %ie_sc_n, ptr %f3, align 4
-  br label %inf_chk_ptl
-inf_chk_ptl:
+  %inf_scale = call float @infinite_image_scale(ptr %img_p, float %sc_in, float %inf_ev)
+  store float %inf_scale, ptr %f3, align 4
   %ptl_f_im = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_portal, ptr %arr_cnt)
   %ptl_c = load i32, ptr %arr_cnt, align 4
   %has_ptl = icmp ne ptr %ptl_f_im, null
@@ -8555,7 +8563,7 @@ inf_chk_ptl:
   %ok_ptl = and i1 %has_ptl, %cnt_ptl
   br i1 %ok_ptl, label %set_ptl, label %inf_std
 set_ptl:
-  %ptl_f = phi ptr [ %ptl_f_im, %inf_chk_ptl ], [ %ptl_f_ui, %unif_ptl_ok ]
+  %ptl_f = phi ptr [ %ptl_f_im, %store_img_inf ], [ %ptl_f_ui, %unif_ptl_ok ]
   %ptl_wfr = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
   %ptl_rfw_m = getelementptr %struct.Transform, ptr %ptl_wfr, i64 0, i32 1
   %ptl_buf = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr ([4 x %struct.Vec3f], ptr null, i32 1) to i64))
@@ -8590,9 +8598,6 @@ fail_img_inf:
 
 do_unif_inf:
   %ui_ev = call float @pbrt_pl_get_float(ptr %pl, ptr @k_illuminance, float -1.0)
-  %ui_he = fcmp ogt float %ui_ev, 0.0
-  %ui_ev_sc = fdiv float %ui_ev, f0x40490FDB
-  %ui_sc_f = select i1 %ui_he, float %ui_ev_sc, float 1.0
   ; If "point3 portal" is specified without filename, build a 1x1 Float image matching pbrt-v4 lights.cpp:1571-1592
   %ptl_f_ui = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_portal, ptr %arr_cnt)
   %ptl_c_ui = load i32, ptr %arr_cnt, align 4
@@ -8622,12 +8627,14 @@ unif_ptl_ok:
   call void @pbrt_image_set_channel(ptr %img_up, i32 0, i32 0, i32 2, float %ub)
   %iid_up = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_up)
   store %struct.Vec3f %L_ptl, ptr %f2, align 4
-  %up_norm = call float @light_illuminant_scale(ptr null, float %sc_in)
-  %up_sc_e = fmul float %up_norm, %ui_sc_f
+  %up_sc_e = call float @infinite_image_scale(ptr %img_up, float %sc_in, float %ui_ev)
   store float %up_sc_e, ptr %f3, align 4
   store ptr %img_up, ptr %f11, align 8
   br label %set_ptl
 unif_std:
+  %ui_he = fcmp ogt float %ui_ev, 0.0
+  %ui_ev_sc = fdiv float %ui_ev, f0x40490FDB
+  %ui_sc_f = select i1 %ui_he, float %ui_ev_sc, float 1.0
   store i32 4, ptr %f0, align 4 ; UniformInfinite
   br label %add_L
 

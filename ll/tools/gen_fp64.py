@@ -1939,6 +1939,10 @@ def patch_test_phase6_ll(text: str) -> str:
 
     # Exact CPU v4 scales from the sRGB illuminant and light parameters.
     for promoted, expected in (
+        ("f0x3F98BF94E0000000", "f0x3F98BF93E89E7767"),
+        ("f0x3F87F510E0000000", "f0x3F87F50FF6701F78"),
+        ("f0x3FB8BF93C0000000", "f0x3FB8BF93DE4BE0DC"),
+        ("f0x3FBC482640000000", "f0x3FBC4823DB1F511F"),
         ("f0x3F832A73E0000000", "f0x3F832A732B8CE5FA"),
         ("f0x3FDEB1AAC0000000", "f0x3FDEB1A9B271222E"),
         ("f0x3FBEB1AAC0000000", "f0x3FBEB1A9B271222E"),
@@ -5051,6 +5055,15 @@ def patch_scene_ll(text: str) -> str:
 
 def patch_parser_ll(text: str) -> str:
     s = generic_transform(text)
+    # v4 evaluates the pixel center with 0.5f before dividing by Float(resolution).
+    for axis in ("x", "y"):
+        s = must_replace(
+            s,
+            f"  %i{axis} = sitofp i32 %{axis} to double\n  %{axis}c = fadd double %i{axis}, 0.5",
+            f"  %i{axis} = sitofp i32 %{axis} to float\n  %{axis}cf = fadd float %i{axis}, 0.5\n"
+            f"  %{axis}c = fpext float %{axis}cf to double",
+            "parser.ll infinite light texel center",
+        )
     s = must_replace(s, "ptr @k_variation, double f0x3FC999999999999A)",
                      "ptr @k_variation, double f0x3FC99999A0000000)", "marble default variation")
     s = must_replace(s, "ptr @k_eta, double f0x3FF547AE147AE148)",

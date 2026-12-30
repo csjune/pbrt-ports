@@ -1887,6 +1887,28 @@ fn check_portal_rgb(first: usize, index: usize, r: f32, g: f32, b: f32) {
     p6_check(mem.load_f32(light + layout.PBRT_LIGHT_SCALE) == mem.load_f32(first + layout.PBRT_LIGHT_SCALE))
 }
 
+// CPU v4 scales for a one-pixel portal, zero map, uniform source and env.exr with/without a portal.
+fn t_p6_portal_illuminance() {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    p6_begin(mem.literal("phase6/portal_illuminance"))
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/portal-illuminance.pbrt"), sc)
+    let parsed = status != 0 && mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS) == 5
+    p6_check(parsed)
+    if parsed {
+        let first = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let scale = first + layout.PBRT_LIGHT_SCALE
+        let stride = layout.PBRT_LIGHT_SIZE
+        p6_check(mem.load_f32(scale) == 0.024168325588107109)
+        p6_check(mem.load_f32(scale + stride) == 0.011697894893586636)
+        p6_check(mem.load_f32(scale + 2 * stride) == 0.096673235297203064)
+        p6_check(mem.load_f32(scale + 3 * stride) == 0.11047591269016266)
+        p6_check(mem.load_f32(scale + 4 * stride) == 0.11047591269016266)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 // CPU v4 SpectrumToXYZ and sRGB conversion before storing the image.
 fn t_p6_portal_spectra() {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
@@ -2457,6 +2479,7 @@ pub fn test_phase6_all() {
     t_p6_medium_emission()
     t_p6_light_scale()
     t_p6_portal_spectra()
+    t_p6_portal_illuminance()
     t_p6_portal_lines()
     t_p6_blackbody_emission()
     t_p6_e2e()

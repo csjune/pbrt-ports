@@ -18,6 +18,46 @@ public class LightParityTests
     }
 
     [Fact]
+    public void InfiniteImageIlluminanceAccumulatesChannelsInOrder()
+    {
+        // The upper hemisphere of this map distinguishes double per-channel
+        // accumulation from rounding the sum once per pixel in both precisions.
+        Image map = new(PixelFormat.Float, new Point2i(7, 7), ["R", "G", "B"]);
+        for (int y = 0; y < 7; ++y)
+            for (int x = 0; x < 7; ++x)
+                for (int c = 0; c < 3; ++c)
+                    map.SetChannel(new Point2i(x, y), c, (1 + (1 + 3 * x + 5 * y + 11 * c) % 32) / 32f);
+        string path = ImageTests.InTestDir($"illuminance-{Guid.NewGuid():N}.pfm");
+        try
+        {
+            Assert.True(map.Write(path));
+            ParsedParameter filename = new(new FileLoc()) { name = "filename", type = "string" };
+            filename.strings.Add(path);
+            ParsedParameter target = new(new FileLoc()) { name = "illuminance", type = "float" };
+            target.floats.Add(23);
+            ParameterDictionary parameters = new([filename, target], RGBColorSpace.sRGB);
+            Transform id = new();
+            CameraTransform camera = new(new AnimatedTransform(id));
+            Light light = Light.Create("infinite", parameters, id, camera, null, null);
+
+            // Reference scales from CPU v4 Light::Create for the 23 lux target.
+#if PBRT_FLOAT_AS_DOUBLE
+            const Float scale = .12473756609268845;
+#else
+            const Float scale = .1247376874089241f;
+#endif
+            ImageInfiniteLight reference = new(id, map, RGBColorSpace.sRGB, scale, path);
+            var lambda = SampledWavelengths.SampleVisible(.37f);
+            Ray ray = new(default, new Vector3f(0, 0, 1));
+            Assert.Equal(reference.Le(ray, lambda), light.Le(ray, lambda));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void AreaImagePowerAccumulatesChannelsInOrder()
     {
         // The non-square sRGB map and two-sided sphere from the image-light

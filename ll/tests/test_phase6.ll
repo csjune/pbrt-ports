@@ -3255,6 +3255,47 @@ done:
   ret void
 }
 
+@t_portal_illuminance = private unnamed_addr constant [26 x i8] c"phase6/portal_illuminance\00"
+@s_illuminance_file = private unnamed_addr constant [35 x i8] c"tests/data/portal-illuminance.pbrt\00"
+; CPU v4 scales for a one-pixel portal, zero map, uniform source and env.exr with/without a portal.
+@illuminance_scale_ref = private constant [5 x float] [
+  float f0x3CC5FCA7, float f0x3C3FA887, float f0x3DC5FC9E, float f0x3DE24132, float f0x3DE24132
+]
+
+define internal void @t_p6_portal_illuminance() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @p6_begin(ptr @t_portal_illuminance)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_illuminance_file, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 19
+  %n = load i32, ptr %np, align 4
+  %count = icmp eq i32 %n, 5
+  %parsed = and i1 %ok, %count
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %inspect, label %done
+inspect:
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i32 0, i32 18
+  %lights = load ptr, ptr %lp, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %inspect ], [ %next, %loop ]
+  %sp = getelementptr %struct.PbrtLight, ptr %lights, i64 %i, i32 3
+  %stored = load float, ptr %sp, align 4
+  %ref = getelementptr float, ptr @illuminance_scale_ref, i64 %i
+  %expected = load float, ptr %ref, align 4
+  %match = fcmp oeq float %stored, %expected
+  call void @p6_check(i1 %match)
+  %next = add nuw nsw i64 %i, 1
+  %more = icmp ult i64 %next, 5
+  br i1 %more, label %loop, label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_portal_spectra = private unnamed_addr constant [22 x i8] c"phase6/portal_spectra\00"
 @s_portal_file = private unnamed_addr constant [31 x i8] c"tests/data/portal-spectra.pbrt\00"
 ; CPU v4 SpectrumToXYZ and sRGB conversion before storing the image.
@@ -4199,6 +4240,7 @@ entry:
   call void @t_p6_medium_emission()
   call void @t_p6_light_scale()
   call void @t_p6_portal_spectra()
+  call void @t_p6_portal_illuminance()
   call void @t_p6_portal_lines()
   call void @t_p6_blackbody_emission()
   call void @t_p6_e2e()

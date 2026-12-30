@@ -428,6 +428,23 @@ fn nvdb_tracking_checks(grid: usize, acc: usize) {
     ie_check(hit == 1)
     ie_check(mem.load_i64(rng_ref) == mem.load_i64(rng))
     ie_check(mem.load_f64(tr) == 1.0)
+
+    // PCG (2,3) forces a null event, a long next flight and roulette survival.
+    // Two ULPs above 1/20 is above 0.05f in FP32 but below it in FP64.
+    let initial = ffi.lml_next_double_up(ffi.lml_next_double_up(1.0 / 20.0))
+    ie_check(initial < media.shadow_roulette_cutoff())
+    mem.store_i64(rng, 2)
+    mem.store_i64(rng + 8, 3)
+    mem.store_i64(rng_ref, 2)
+    mem.store_i64(rng_ref + 8, 3)
+    let rr_hit = media.medium_nvdb_ratio_track_achrom(med, ro, rd, 0.03125, acc, rng, initial, 0.0, 1.0, tr, out_rl, out_ru)
+    film_camera.rng_uniform_f32(rng_ref)
+    film_camera.rng_uniform_f32(rng_ref)
+    film_camera.rng_uniform_f32(rng_ref)
+    film_camera.rng_uniform_f32(rng_ref)
+    ie_check(rr_hit == 1)
+    ie_check(mem.load_i64(rng_ref) == mem.load_i64(rng))
+    ie_check(mem.load_f64(tr) == 4.0 * (initial * mem.load_f64(out_ru)))
     mem.store_usize(med + layout.PBRT_MEDIUM_DENSITY, 0)
     media.medium_free(med)
 }

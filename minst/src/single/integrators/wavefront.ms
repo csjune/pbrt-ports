@@ -1437,7 +1437,7 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                                     }
                                     let trm: f32 = wf_spec4_max(Tr_up)
                                     var Tr_rr: rec.F32x4 = rec.zero_f32x4()
-                                    if (trm / avgr) < 0.05 as f32 {
+                                    if (trm / avgr) < media.shadow_roulette_cutoff() {
                                         let urr: f32 = film_camera.rng_uniform_f32(rng)
                                         if urr < 0.75 as f32 {
                                             exit_rt_in = 1

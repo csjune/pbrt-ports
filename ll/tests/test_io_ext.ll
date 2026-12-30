@@ -709,6 +709,7 @@ declare float @pbrt_rng_uniform_f32(ptr) nounwind
 declare void @pbrt_medium_build_majorant(ptr) nounwind
 declare void @pbrt_medium_bake(ptr) nounwind
 declare void @pbrt_medium_free(ptr) nounwind
+declare float @lml_next_float_up(float) nounwind memory(none)
 declare i32 @pbrt_medium_event_mode(float, float, float, float) nounwind memory(none)
 declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, float, float, float, ptr, ptr, ptr) nounwind
 declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, <4 x float>, ptr, ptr, ptr, ptr) nounwind
@@ -834,6 +835,36 @@ entry:
   call void @ie_check(i1 %shadow_ok)
   call void @ie_check(i1 %shadow_rng)
   call void @ie_check(i1 %unchanged)
+
+  ; PCG (2,3) forces a null event, a long next flight and roulette survival.
+  ; Two ULPs above 1/20 is above 0.05f in FP32 but below it in FP64.
+  store [2 x i64] [i64 2, i64 3], ptr %rng, align 8
+  store [2 x i64] [i64 2, i64 3], ptr %ref, align 8
+  %rr_base = fdiv float 1.0, 20.0
+  %rr_next = call float @lml_next_float_up(float %rr_base)
+  %rr_init = call float @lml_next_float_up(float %rr_next)
+  %rr_hit = call i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.03125, ptr %acc, ptr %rng, float %rr_init, float 0.0, float 1.0, ptr %tr, ptr %out_rl, ptr %out_ru)
+  %rr_ok = icmp eq i32 %rr_hit, 1
+  %rr_u0 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %rr_u1 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %rr_u2 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %rr_keep = load i64, ptr %ref, align 8
+  %rr_u3 = call float @pbrt_rng_uniform_f32(ptr %ref)
+  %rr_survive = load i64, ptr %ref, align 8
+  %rr_cutoff = fdiv float 13421773.0, 268435456.0
+  %rr_below = fcmp olt float %rr_init, %rr_cutoff
+  %rr_expected = select i1 %rr_below, i64 %rr_survive, i64 %rr_keep
+  %rr_actual = load i64, ptr %rng, align 8
+  %rr_rng = icmp eq i64 %rr_actual, %rr_expected
+  %rr_value = load float, ptr %tr, align 8
+  %rr_ratio = load float, ptr %out_ru, align 8
+  %rr_weight = fmul float %rr_init, %rr_ratio
+  %rr_boost = fmul float %rr_weight, 4.0
+  %rr_want = select i1 %rr_below, float %rr_boost, float %rr_weight
+  %rr_tr = fcmp oeq float %rr_value, %rr_want
+  call void @ie_check(i1 %rr_ok)
+  call void @ie_check(i1 %rr_rng)
+  call void @ie_check(i1 %rr_tr)
   store ptr null, ptr %density, align 8
   call void @pbrt_medium_free(ptr %med)
   ret void

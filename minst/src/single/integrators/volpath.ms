@@ -421,7 +421,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                             }
                             let tr_max: f32 = spec4_max(Tr_up)
                             var Tr_rr: rec.F32x4 = rec.zero_f32x4()
-                            if (tr_max / avg_rr) < 0.05 as f32 {
+                            if (tr_max / avg_rr) < media.shadow_roulette_cutoff() {
                                 let u_rr: f32 = film_camera.rng_uniform_f32(rng)
                                 if u_rr < 0.75 as f32 {
                                     exit_rt_in_loop = 1

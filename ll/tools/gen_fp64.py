@@ -374,6 +374,10 @@ def generic_transform(text: str, upgrade_bare_hex: bool = True) -> str:
 
 def patch_media_ll(text: str) -> str:
     s = generic_transform(text)
+    # A rounded-down cutoff skips the RNG draw for estimates near 1/20.
+    s = must_replace(s, "%cutoff = call <4 x double> @splat4(double f0x3FA999999999999A)",
+                     "%cutoff = call <4 x double> @splat4(double f0x3FA99999A0000000)",
+                     "NanoVDB shadow roulette 0.05f")
     # v4 uses float literals in both the cloud turbulence and its noise gradient.
     start = s.index("define internal double @cloud_eval_density(")
     end = s.index("\n}", start)
@@ -5655,8 +5659,10 @@ def patch_sppm_ll(text: str) -> str:
     return out
 
 
-def patch_005_ll(text: str) -> str:
-    return generic_transform(text).replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
+def patch_shadow_integrator_ll(text: str) -> str:
+    # Both CPU VolPath and wavefront compare against a binary32 literal.
+    return must_replace(generic_transform(text), "fcmp olt double %tr_est, f0x3FA999999999999A",
+                        "fcmp olt double %tr_est, f0x3FA99999A0000000", "shadow roulette 0.05f")
 
 
 def patch_realistic_cam_ll(text: str) -> str:
@@ -5800,8 +5806,8 @@ def main() -> None:
         "lib/integrators/mlt.ll": patch_mlt_ll,
         "lib/integrators/sppm.ll": patch_sppm_ll,
         "lib/integrators/function.ll": patch_function_ll,
-        "lib/integrators/volpath.ll": patch_005_ll,
-        "lib/integrators/wavefront.ll": patch_005_ll,
+        "lib/integrators/volpath.ll": patch_shadow_integrator_ll,
+        "lib/integrators/wavefront.ll": patch_shadow_integrator_ll,
         "lib/io/display.ll": lambda t: t,  # Fixed-f32 wire protocol, zero Float API args
         "lib/os/os_linux.ll": lambda t: t,
         "lib/os/os_linux_x64.ll": lambda t: t,

@@ -2395,6 +2395,12 @@ fn nvdb_can_track(med: usize, acc: usize) -> bool {
 }
 
 // Equivalent to SampleDiscrete({pAbsorb, pScatter, pNull}, u).
+// v4 compares against 0.05f, including in double precision. Rounding
+// the literal differently changes both the weight and subsequent RNG draws.
+pub fn shadow_roulette_cutoff() -> f32 {
+    return 0.05 as f32
+}
+
 pub fn medium_event_mode(sa: f32, ss: f32, maj: f32, u: f32) -> i32 {
     let pa = sa / maj
     let ps = ss / maj
@@ -2500,7 +2506,7 @@ pub fn medium_nvdb_ratio_track(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tm
             break
         }
         let est = vec.fdiv_f32x4(tr, splat4(avg))
-        let cutoff = 0.05 as f32
+        let cutoff = shadow_roulette_cutoff()
         if est.x < cutoff && est.y < cutoff && est.z < cutoff && est.w < cutoff {
             if film_camera.rng_uniform_f32(rng) < 0.75 as f32 {
                 tr = zero

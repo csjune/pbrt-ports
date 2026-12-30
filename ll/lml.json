@@ -23,6 +23,7 @@
     "tests/test_io.ll",
     "tests/test_io_ext.ll",
     "tests/test_core.ll",
+    "tests/test_intersection.ll",
     "tests/test_phase5.ll",
     "tests/test_phase6.ll",
     "tests/test_phase7.ll",

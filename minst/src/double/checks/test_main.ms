@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use checks.scene_files
 use checks.test_core
+use checks.test_intersection
 use checks.test_integrators
 use checks.test_io
 use checks.test_io_ext
@@ -41,6 +42,7 @@ pub fn entry() -> i32 {
     test_io.test_io_all()
     test_io_ext.test_io_ext_all()
     test_core.test_core_all()
+    test_intersection.test_intersection()
     test_motion.test_motion_all()
     test_integrators.test_integrators_all()
     test_phase5.test_phase5_all()

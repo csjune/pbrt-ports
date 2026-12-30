@@ -7,6 +7,7 @@ use numeric.lanes as vec
 use numeric.linalg_shims
 use render.accel_extra
 use render.curves
+use render.intersection
 use render.materials
 use render.shapes
 use render.shapes_ext
@@ -2407,7 +2408,9 @@ fn pack_subtree_tris(bin_root: i32, is_alpha_leaf: bool, bin_nodes: usize, prims
                 let blk64: i64 = blk_i as i64
                 let tri64: i64 = tri_i as i64
                 if cur_lane == 0 {
-                    mem.store_i32(meta_base_arr + blk64 as usize * 4, tri_i)
+                    mem.store_i32(meta_base_arr + blk64 as usize * 8, tri_i)
+                    let code: u32 = intersection.tree_code(bin_nodes, bin_root, 0, 0)
+                    mem.store_i32(meta_base_arr + blk64 as usize * 8 + 4, code as i32)
                 }
                 let blk: usize = verts_arr + blk64 as usize * layout.TRI8_VERTS_SIZE
                 let l64: i64 = cur_lane as i64
@@ -2670,6 +2673,7 @@ fn mbvh8_select_children(bin_idx: i32, bin_nodes: usize, sub_info: usize, c_bin:
         let nc1: i32 = nc + 1
         nc = nc1
     }
+    intersection.sort_frontier(c_bin, nc)
     return nc
 }
 
@@ -2808,12 +2812,12 @@ fn quantize_axis(n_c: i32, vmin: rec.F64x8, vmax: rec.F64x8, out_orig: usize, ou
     codec.write_bytex8(out_qmax, qmax_v1)
 }
 
-fn mbvh8_quantize_store(mnode: usize, n_c: i32, vminX: rec.F64x8, vmaxX: rec.F64x8, vminY: rec.F64x8, vmaxY: rec.F64x8, vminZ: rec.F64x8, vmaxZ: rec.F64x8) {
+fn mbvh8_quantize_store(mnode: usize, n_c: i32, tree: u32, vminX: rec.F64x8, vmaxX: rec.F64x8, vminY: rec.F64x8, vmaxY: rec.F64x8, vminZ: rec.F64x8, vmaxZ: rec.F64x8) {
     quantize_axis(n_c, vminX, vmaxX, mnode + layout.MBVH8_NODE_ORIGIN, mnode + layout.MBVH8_NODE_SCALE, mnode + layout.MBVH8_NODE_QX, mnode + layout.MBVH8_NODE_QX + 8)
     quantize_axis(n_c, vminY, vmaxY, mnode + layout.MBVH8_NODE_ORIGIN + 8, mnode + layout.MBVH8_NODE_SCALE + 8, mnode + layout.MBVH8_NODE_QY, mnode + layout.MBVH8_NODE_QY + 8)
     quantize_axis(n_c, vminZ, vmaxZ, mnode + layout.MBVH8_NODE_ORIGIN + 16, mnode + layout.MBVH8_NODE_SCALE + 16, mnode + layout.MBVH8_NODE_QZ, mnode + layout.MBVH8_NODE_QZ + 8)
     mem.store_i64(mnode + layout.MBVH8_NODE_VALID_MASK_F, ((1 << n_c) - 1) as u32 as i64 | 4607182418800017408)
-    mem.store_i64(mnode + layout.MBVH8_NODE_PAD0, 0)
+    mem.store_i64(mnode + layout.MBVH8_NODE_PAD0, tree as i64)
 }
 
 fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: usize, meshes: usize, curves_2: usize, shapes_2: usize, has_tex: i32, mbvh_nodes: usize, mbvh_cnt_p: usize, tri8_verts: usize, tri8_base: usize, tri8_prims: usize, tri8_cnt_p: usize, tri8_tri_cnt_p: usize, alpha_verts: usize, alpha_base: usize, alpha_lanes: usize, alpha_cnt_p: usize, alpha_tri_cnt_p: usize, hot_curves: usize, hc_cnt_p: usize, hot_blps: usize, blp_cnt_p: usize) -> i32 {
@@ -2916,7 +2920,8 @@ fn mbvh8_collapse_rec(bin_idx: i32, bin_nodes: usize, sub_info: usize, prims: us
         vminZ = vminZ1
         vmaxZ = vmaxZ1
     }
-    mbvh8_quantize_store(mnode, n_c, vminX, vmaxX, vminY, vmaxY, vminZ, vmaxZ)
+    let tree: u32 = intersection.tree_code(bin_nodes, bin_idx, c_bin, n_c)
+    mbvh8_quantize_store(mnode, n_c, tree, vminX, vmaxX, vminY, vmaxY, vminZ, vmaxZ)
     return my_id
 }
 
@@ -3368,6 +3373,7 @@ fn mbvh8_collapse_task_worker(lo: i64, hi: i64, tid: i32, ctx: usize) {
 
 // Parallelizes sub_info (256 tasks), count_rec, and collapse_rec + Tri8Verts/AlphaLane/HotCurve/HotBLP packing (up to 2048 frontiers) for nc >= 16384.
 fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize, n_mesh_tris: i64) {
+    let top_roots: usize = mem.stack(1024, 4)
     let raw_m_fin: usize = mem.stack(8, 8)
     let raw_t_fin: usize = mem.stack(8, 8)
     let raw_h_fin: usize = mem.stack(8, 8)
@@ -3518,6 +3524,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
             let mtm_raw: i32 = nc >> 12
             let mtm_c0: i32 = if mtm_raw < 32 { 32 } else { mtm_raw }
             let max_top_m: i32 = if mtm_c0 > 256 { 256 } else { mtm_c0 }
+            mem.store_i32(top_roots, 0)
             let nc0_m: i32 = mbvh8_select_children(0, bin_nodes, sub_info, top_c_bin)
             mem.store_i32(top_n_c, nc0_m)
             var ic0: i64 = 0
@@ -3603,6 +3610,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
                 let bsm64: i64 = bs_m as i64
                 let exp_cb: i32 = mem.load_i32(top_c_bin + btm64 as usize * 32 + bsm64 as usize * 4)
                 let ntm64: i64 = n_top_m as i64
+                mem.store_i32(top_roots + ntm64 as usize * 4, exp_cb)
                 let new_nc: i32 = mbvh8_select_children(exp_cb, bin_nodes, sub_info, top_c_bin + ntm64 as usize * 32)
                 mem.store_i32(top_n_c + ntm64 as usize * 4, new_nc)
                 mem.store_i32(top_child_top + btm64 as usize * 32 + bsm64 as usize * 4, n_top_m)
@@ -3769,7 +3777,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
                 let nt8_64: i64 = n_tri8 as i64
                 let fin_tv_a: usize = alloc_aligned64(nt8_64 * layout.TRI8_VERTS_SIZE as i64, raw_t_fin)
                 if fin_tv_a != 0 {
-                    let fin_tb_a: usize = ffi.lml_alloc_zero_with_hugepage_hint(nt8_64 << 2)
+                    let fin_tb_a: usize = ffi.lml_alloc_zero_with_hugepage_hint(nt8_64 << 3)
                     if fin_tb_a == 0 {
                         visit_fail_fin_tv = true
                     } else {
@@ -3802,7 +3810,7 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
                     let na64: i64 = n_alpha as i64
                     let fin_av_a: usize = alloc_aligned64(na64 * layout.TRI8_VERTS_SIZE as i64, raw_a_fin)
                     if fin_av_a != 0 {
-                        let fin_ab_a: usize = ffi.lml_alloc_zero_with_hugepage_hint(na64 << 2)
+                        let fin_ab_a: usize = ffi.lml_alloc_zero_with_hugepage_hint(na64 << 3)
                         if fin_ab_a == 0 {
                             visit_fail_fin_av = true
                         } else {
@@ -4000,7 +4008,9 @@ fn mbvh8_upgrade(bvh: usize, instances: usize, n_instances: i32, textures: usize
                                     tvnZ = tvnZ1
                                     tvxZ = tvxZ1
                                 }
-                                mbvh8_quantize_store(et_mnode, etnc, tvnX, tvxX, tvnY, tvxY, tvnZ, tvxZ)
+                                let root: i32 = mem.load_i32(top_roots + et64 as usize * 4)
+                                let tree: u32 = intersection.tree_code(bin_nodes, root, p_tcb + et64 as usize * 32, etnc)
+                                mbvh8_quantize_store(et_mnode, etnc, tree, tvnX, tvxX, tvnY, tvxY, tvnZ, tvxZ)
                                 let et1: i32 = et + 1
                                 et = et1
                             }
@@ -4149,59 +4159,6 @@ pub fn bvh_free(bvh: usize) {
     mem.store_usize(f11, 0)
 }
 
-fn store_tri_prep(out: usize, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8, vsz: rec.F64x8) {
-    mem.store_i64(out + layout.TRI_RAY_PREP_KX, kx)
-    mem.store_i64(out + layout.TRI_RAY_PREP_KY, ky)
-    mem.store_i64(out + layout.TRI_RAY_PREP_KZ, kz)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_OX, vox)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_OY, voy)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_OZ, voz)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_SX, vnsx)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_SY, vnsy)
-    codec.write_f64x8(out + layout.TRI_RAY_PREP_SZ, vsz)
-}
-
-// Exact pbrt-v4 conservative t > deltaT check for a single hitting triangle lane (zero external calls.)
-fn tri_check_deltat(t: f64, inv_det: f64, p0x: f64, p0y: f64, p0z: f64, p1x: f64, p1y: f64, p1z: f64, p2x: f64, p2y: f64, p2z: f64, e0: f64, e1: f64, e2: f64) -> bool {
-    let ap0z: f64 = ffi.fabs_f64(p0z)
-    let ap1z: f64 = ffi.fabs_f64(p1z)
-    let ap2z: f64 = ffi.fabs_f64(p2z)
-    let mz0: f64 = fmax_s(ap0z, ap1z)
-    let maxZt: f64 = fmax_s(mz0, ap2z)
-    let g3: f64 = gamma_const(3)
-    let deltaZ: f64 = g3 * maxZt
-    let ap0x: f64 = ffi.fabs_f64(p0x)
-    let ap1x: f64 = ffi.fabs_f64(p1x)
-    let ap2x: f64 = ffi.fabs_f64(p2x)
-    let mx0: f64 = fmax_s(ap0x, ap1x)
-    let maxXt: f64 = fmax_s(mx0, ap2x)
-    let ap0y: f64 = ffi.fabs_f64(p0y)
-    let ap1y: f64 = ffi.fabs_f64(p1y)
-    let ap2y: f64 = ffi.fabs_f64(p2y)
-    let my0: f64 = fmax_s(ap0y, ap1y)
-    let maxYt: f64 = fmax_s(my0, ap2y)
-    let g5: f64 = gamma_const(5)
-    let xz: f64 = maxXt + maxZt
-    let yz: f64 = maxYt + maxZt
-    let deltaX: f64 = g5 * xz
-    let deltaY: f64 = g5 * yz
-    let g2: f64 = gamma_const(2)
-    let de0: f64 = (g2 * maxXt) * maxYt
-    let de1: f64 = de0 + (deltaY * maxXt)
-    let deltaE: f64 = 2.0 * (de1 + (deltaX * maxYt))
-    let ae0: f64 = ffi.fabs_f64(e0)
-    let ae1: f64 = ffi.fabs_f64(e1)
-    let ae2: f64 = ffi.fabs_f64(e2)
-    let me0: f64 = fmax_s(ae0, ae1)
-    let maxE: f64 = fmax_s(me0, ae2)
-    let dt0: f64 = (g3 * maxE) * maxZt
-    let dt1: f64 = dt0 + (deltaE * maxZt)
-    let dt3: f64 = 3.0 * (dt1 + (deltaZ * maxE))
-    let ainv: f64 = ffi.fabs_f64(inv_det)
-    return t > (dt3 * ainv)
-}
-
-// Vector min/max helpers that lower to single AVX2 vminps/vmaxps instructions
 fn vmin8(a: rec.F64x8, b: rec.F64x8) -> rec.F64x8 {
     let r: rec.F64x8 = vec.select_f64x8(vec.olt_f64x8_to_flagx8(a, b), a, b)
     return r
@@ -4473,440 +4430,145 @@ fn tri8_edge(a: rec.F64x8, b: rec.F64x8, c: rec.F64x8, d: rec.F64x8) -> rec.F64x
     return vec.fadd_f64x8(diff, err_value)
 }
 
-fn tri8_dbl_cold(blk: usize, kx: i64, ky: i64, kz: i64, zmask: u8, sox: f64, soy: f64, soz: f64, snsx: f64, snsy: f64, e0_p: usize, e1_p: usize, e2_p: usize) {
-    var zm: u8 = zmask
-    loop {
-        let zl8: u8 = ffi.cttz_i8(zm, true)
-        let zl64: i64 = zl8 as i64
-        let dv0x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kx as usize * 64 + zl64 as usize * 8)
-        let dv0y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + ky as usize * 64 + zl64 as usize * 8)
-        let dv0z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kz as usize * 64 + zl64 as usize * 8)
-        let dv1x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kx as usize * 64 + zl64 as usize * 8)
-        let dv1y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + ky as usize * 64 + zl64 as usize * 8)
-        let dv1z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kz as usize * 64 + zl64 as usize * 8)
-        let dv2x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kx as usize * 64 + zl64 as usize * 8)
-        let dv2y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + ky as usize * 64 + zl64 as usize * 8)
-        let dv2z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kz as usize * 64 + zl64 as usize * 8)
-        let dp0z0: f64 = dv0z - soz
-        let dp1z0: f64 = dv1z - soz
-        let dp2z0: f64 = dv2z - soz
-        let dp0x0: f64 = dv0x - sox
-        let dp0y0: f64 = dv0y - soy
-        let dp1x0: f64 = dv1x - sox
-        let dp1y0: f64 = dv1y - soy
-        let dp2x0: f64 = dv2x - sox
-        let dp2y0: f64 = dv2y - soy
-        let s0x: f64 = dp0x0 + (snsx * dp0z0)
-        let s0y: f64 = dp0y0 + (snsy * dp0z0)
-        let s1x: f64 = dp1x0 + (snsx * dp1z0)
-        let s1y: f64 = dp1y0 + (snsy * dp1z0)
-        let s2x: f64 = dp2x0 + (snsx * dp2z0)
-        let s2y: f64 = dp2y0 + (snsy * dp2z0)
-        let d0x: f64 = s0x
-        let d0y: f64 = s0y
-        let d1x: f64 = s1x
-        let d1y: f64 = s1y
-        let d2x: f64 = s2x
-        let d2y: f64 = s2y
-        let dm0: f64 = float_bits.diff_of_products(d1x, d2y, d1y, d2x)
-        let dm1: f64 = float_bits.diff_of_products(d2x, d0y, d2y, d0x)
-        let dm2: f64 = float_bits.diff_of_products(d0x, d1y, d0y, d1x)
-        let fe0: f64 = dm0
-        let fe1: f64 = dm1
-        let fe2: f64 = dm2
-        mem.store_f64(e0_p + zl64 as usize * 8, fe0)
-        mem.store_f64(e1_p + zl64 as usize * 8, fe1)
-        mem.store_f64(e2_p + zl64 as usize * 8, fe2)
-        let zm_n: u8 = zm & (zm - 1)
-        if zm_n == 0 {
-            break
-        }
-        zm = zm_n
-    }
+// The vector path culls ordinary misses. Boundary, collapsed and extreme
+// projections must reach the same compensated test as an unpacked triangle.
+fn regular_axis(a: rec.F64x8, b: rec.F64x8, c: rec.F64x8) -> rec.Flagx8 {
+    let positive: rec.F64x8 = vmax8(a, vmax8(b, c))
+    let negative: rec.F64x8 = vec.fneg_f64x8(vmin8(a, vmin8(b, c)))
+    let extent: rec.F64x8 = vmax8(positive, negative)
+    let lo: rec.Flagx8 = vec.oge_f64x8_to_flagx8(extent, splat8(mem.f64_from_bits(0x39d0000000000000)))
+    let hi: rec.Flagx8 = vec.ole_f64x8_to_flagx8(extent, splat8(mem.f64_from_bits(0x4610000000000000)))
+    return vec.and_flagx8(lo, hi)
 }
 
-// Returns updated best_t in XMM0 (zero hit_state.tmax load/store.).
-fn tri8_tchk_closest(blk: usize, bi: i32, flags: i32, pack: usize, bvh: usize, hit_state: usize, dbl_scratch: usize, sox: f64, soy: f64, soz: f64, snsx: f64, snsy: f64, sz_s: f64, cur_tm0: f64) -> f64 {
-    let e1_arr: usize = dbl_scratch + 64
-    let e2_arr: usize = dbl_scratch + 128
-    let kx32: i32 = flags & 3
-    let ky32: i32 = (flags as u32 >> 2 as u32) as i32 & 3
-    let kz32: i32 = (flags as u32 >> 4 as u32) as i32 & 3
-    let kx: i64 = kx32 as u32 as i64
-    let ky: i64 = ky32 as u32 as i64
-    let kz: i64 = kz32 as u32 as i64
-    let is_alpha: bool = (flags & 64) != 0
-    let emask: u8 = (flags as u32 >> 8 as u32) as i32 as u8
-    let bi64: i64 = bi as i64
-    var hm: u8 = emask
-    var best_t: f64 = cur_tm0
-    var best_t_n: f64 = 0.0
-    loop {
-        let hl8: u8 = ffi.cttz_i8(hm, true)
-        let hl: i32 = hl8 as i32
-        let hl64: i64 = hl8 as i64
-        let h_e0: f64 = mem.load_f64(dbl_scratch + hl64 as usize * 8)
-        let h_e1: f64 = mem.load_f64(e1_arr + hl64 as usize * 8)
-        let h_e2: f64 = mem.load_f64(e2_arr + hl64 as usize * 8)
-        let s_det: f64 = (h_e0 + h_e1) + h_e2
-        let hv0z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kz as usize * 64 + hl64 as usize * 8)
-        let hv1z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kz as usize * 64 + hl64 as usize * 8)
-        let hv2z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kz as usize * 64 + hl64 as usize * 8)
-        let hp0z0: f64 = hv0z - soz
-        let hp1z0: f64 = hv1z - soz
-        let hp2z0: f64 = hv2z - soz
-        let sp0z: f64 = sz_s * hp0z0
-        let sp1z: f64 = sz_s * hp1z0
-        let sp2z: f64 = sz_s * hp2z0
-        let ts0: f64 = h_e0 * sp0z
-        let ts1: f64 = ts0 + (h_e1 * sp1z)
-        let s_ts: f64 = ts1 + (h_e2 * sp2z)
-        let dt_max: f64 = best_t * s_det
-        let dpos: bool = s_det > 0.0
-        let tp0: bool = s_ts > 0.0
-        let hp: bool = tp0 && (s_ts <= dt_max)
-        let tn0: bool = s_ts < 0.0
-        if if dpos { hp } else { tn0 && (s_ts >= dt_max) } {
-            let inv_det: f64 = 1.0 / s_det
-            let t_val: f64 = s_ts * inv_det
-            let hv0x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kx as usize * 64 + hl64 as usize * 8)
-            let hv0y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + ky as usize * 64 + hl64 as usize * 8)
-            let hv1x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kx as usize * 64 + hl64 as usize * 8)
-            let hv1y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + ky as usize * 64 + hl64 as usize * 8)
-            let hv2x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kx as usize * 64 + hl64 as usize * 8)
-            let hv2y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + ky as usize * 64 + hl64 as usize * 8)
-            let hp0x0: f64 = hv0x - sox
-            let hp0y0: f64 = hv0y - soy
-            let hp1x0: f64 = hv1x - sox
-            let hp1y0: f64 = hv1y - soy
-            let hp2x0: f64 = hv2x - sox
-            let hp2y0: f64 = hv2y - soy
-            let sp0x: f64 = hp0x0 + (snsx * hp0z0)
-            let sp0y: f64 = hp0y0 + (snsy * hp0z0)
-            let sp1x: f64 = hp1x0 + (snsx * hp1z0)
-            let sp1y: f64 = hp1y0 + (snsy * hp1z0)
-            let sp2x: f64 = hp2x0 + (snsx * hp2z0)
-            let dt_ok: bool = tri_check_deltat(t_val, inv_det, sp0x, sp0y, sp0z, sp1x, sp1y, sp1z, sp2x, hp2y0 + (snsy * hp2z0), sp2z, h_e0, h_e1, h_e2)
-            if dt_ok {
-                var visit_accept_hit: bool = false
-                let b0: f64 = h_e0 * inv_det
-                let b1: f64 = h_e1 * inv_det
-                let b2: f64 = h_e2 * inv_det
-                var hmid: i32 = 0
-                var htid: i32 = 0
-                if is_alpha {
-                    let abase_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_META_BASE)
-                    let alanes_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_LANES)
-                    let textures_a: usize = mem.load_usize(pack + layout.MBVH8_PACK_TEXTURES)
-                    let abase: i32 = mem.load_i32(abase_arr + bi64 as usize * 4)
-                    let alane: usize = alanes_arr + (abase + hl) as i64 as usize * layout.ALPHA_LANE_SIZE
-                    let amid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_MESH_ID)
-                    let atrid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_TRI_IDX)
-                    let atid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_ALPHA_TID)
-                    let has_at0: bool = atid >= 0
-                    if has_at0 && (textures_a != 0) {
-                        let meshes_a: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
-                        let a_ok: bool = eval_alpha_lane(alane, blk, hl, meshes_a, textures_a, hit_state + layout.MBVH8_HIT_STATE_RO, hit_state + layout.MBVH8_HIT_STATE_RD, t_val, b0, b1, b2)
-                        if a_ok {
-                            hmid = amid
-                            htid = atrid
-                            visit_accept_hit = true
-                        } else {
-                            best_t_n = best_t
-                        }
-                    } else {
-                        hmid = amid
-                        htid = atrid
-                        visit_accept_hit = true
-                    }
-                } else {
-                    let tbase_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_TRI8_META_BASE)
-                    let tprims_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_TRI8_PRIMS)
-                    let tbase: i32 = mem.load_i32(tbase_arr + bi64 as usize * 4)
-                    let tpref: usize = tprims_arr + (tbase + hl) as i64 as usize * layout.BVH_PRIM_REF_SIZE
-                    let omid: i32 = mem.load_i32(tpref + layout.BVH_PRIM_REF_MESH_ID)
-                    let otid: i32 = mem.load_i32(tpref + layout.BVH_PRIM_REF_TRIANGLE_ID)
-                    hmid = omid
-                    htid = otid
-                    visit_accept_hit = true
+fn tri8_candidates(blk: usize, vm8: u8, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8) -> u8 {
+    let v1z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kz as usize * 64)
+    let p1z0: rec.F64x8 = vec.fsub_f64x8(v1z, voz)
+    let v1x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kx as usize * 64)
+    let p1x0: rec.F64x8 = vec.fsub_f64x8(v1x, vox)
+    let p1x: rec.F64x8 = vec.fadd_f64x8(p1x0, vec.fmul_f64x8(vnsx, p1z0))
+    let v1y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + ky as usize * 64)
+    let p1y0: rec.F64x8 = vec.fsub_f64x8(v1y, voy)
+    let p1y: rec.F64x8 = vec.fadd_f64x8(p1y0, vec.fmul_f64x8(vnsy, p1z0))
+    let v2z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kz as usize * 64)
+    let p2z0: rec.F64x8 = vec.fsub_f64x8(v2z, voz)
+    let v2x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kx as usize * 64)
+    let p2x0: rec.F64x8 = vec.fsub_f64x8(v2x, vox)
+    let p2x: rec.F64x8 = vec.fadd_f64x8(p2x0, vec.fmul_f64x8(vnsx, p2z0))
+    let v2y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + ky as usize * 64)
+    let p2y0: rec.F64x8 = vec.fsub_f64x8(v2y, voy)
+    let p2y: rec.F64x8 = vec.fadd_f64x8(p2y0, vec.fmul_f64x8(vnsy, p2z0))
+    let e0_f: rec.F64x8 = tri8_edge(p1x, p2y, p1y, p2x)
+    let v0z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kz as usize * 64)
+    let p0z0: rec.F64x8 = vec.fsub_f64x8(v0z, voz)
+    let v0x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kx as usize * 64)
+    let p0x0: rec.F64x8 = vec.fsub_f64x8(v0x, vox)
+    let p0x: rec.F64x8 = vec.fadd_f64x8(p0x0, vec.fmul_f64x8(vnsx, p0z0))
+    let v0y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + ky as usize * 64)
+    let p0y0: rec.F64x8 = vec.fsub_f64x8(v0y, voy)
+    let p0y: rec.F64x8 = vec.fadd_f64x8(p0y0, vec.fmul_f64x8(vnsy, p0z0))
+    let e1_f: rec.F64x8 = tri8_edge(p2x, p0y, p2y, p0x)
+    let e2_f: rec.F64x8 = tri8_edge(p0x, p1y, p0y, p1x)
+    let z: rec.F64x8 = splat8(0.0 as f64)
+    let gt0: rec.Flagx8 = vec.ogt_f64x8_to_flagx8(e0_f, z)
+    let gt1: rec.Flagx8 = vec.ogt_f64x8_to_flagx8(e1_f, z)
+    let gt2: rec.Flagx8 = vec.ogt_f64x8_to_flagx8(e2_f, z)
+    let lt0: rec.Flagx8 = vec.olt_f64x8_to_flagx8(e0_f, z)
+    let lt1: rec.Flagx8 = vec.olt_f64x8_to_flagx8(e1_f, z)
+    let lt2: rec.Flagx8 = vec.olt_f64x8_to_flagx8(e2_f, z)
+    let mixed: rec.Flagx8 = vec.and_flagx8(vec.or_flagx8(gt0, vec.or_flagx8(gt1, gt2)), vec.or_flagx8(lt0, vec.or_flagx8(lt1, lt2)))
+    let nonzero: rec.Flagx8 = vec.and_flagx8(vec.or_flagx8(gt0, lt0), vec.and_flagx8(vec.or_flagx8(gt1, lt1), vec.or_flagx8(gt2, lt2)))
+    let in_range: rec.Flagx8 = vec.and_flagx8(regular_axis(p0x, p1x, p2x), regular_axis(p0y, p1y, p2y))
+    let reject: u8 = vec.pack_flagx8(vec.and_flagx8(mixed, vec.and_flagx8(nonzero, in_range)))
+    return vm8 & (reject ^ 255)
+}
+
+// The state pointer is absent for shadow rays. A binary leaf is entered
+// once even if a previous primitive in that leaf has shortened the ray.
+fn tri8_query(blk: usize, bi: i32, alpha: bool, mask: u8, pack: usize, bvh: usize, state: usize, ro_p: usize, rd_p: usize, limit: f64) -> i32 {
+    let t_p: usize = mem.stack(8, 8)
+    let p0: usize = mem.stack(8, 8)
+    let p1: usize = mem.stack(8, 8)
+    let p2: usize = mem.stack(8, 8)
+    let field: usize = if alpha { layout.MBVH8_PACK_ALPHA_META_BASE } else { layout.MBVH8_PACK_TRI8_META_BASE }
+    let meta: usize = mem.load_usize(pack + field) + bi as usize * 8
+    let base: i32 = mem.load_i32(meta)
+    let tree: u32 = mem.load_i32(meta + 4) as u32
+    let ro: rec.Vec3f = codec.read_vec3f(ro_p)
+    let rd: rec.Vec3f = codec.read_vec3f(rd_p)
+    let multi: bool = (tree & 0x80000000) != 0
+    var leaves: u64 = if multi { mask as u64 } else { intersection.groups(tree, intersection.octant(rd)) }
+    var remaining: u8 = mask
+    var best: f64 = limit
+    var found: i32 = 0
+    while remaining != 0 && leaves != 0 {
+        let group: u8 = leaves as u8
+        leaves = leaves >> 8
+        var candidates: u8 = group & remaining
+        if candidates == 0 { continue }
+        remaining = remaining ^ candidates
+        let initial: bool = state == 0 || mem.load_i32(state + layout.MBVH8_HIT_STATE_HIT) == 0
+        if !multi && !intersection.leaf_hit(intersection.triangle_bounds(blk, group), ro, rd, best, initial) { continue }
+        while candidates != 0 {
+            let lane: usize = ffi.cttz_i8(candidates, true) as usize
+            candidates = candidates & (candidates - 1)
+            let a: rec.Vec3f = intersection.vertex(blk, lane)
+            let b: rec.Vec3f = intersection.vertex(blk + layout.TRI8_VERTS_V1, lane)
+            let c: rec.Vec3f = intersection.vertex(blk + layout.TRI8_VERTS_V2, lane)
+            if shapes.tri_intersect_core(ro, rd, best, a, b, c, t_p, p0, p1, p2) == 0 { continue }
+            let t: f64 = mem.load_f64(t_p)
+            let b0: f64 = mem.load_f64(p0)
+            let b1: f64 = mem.load_f64(p1)
+            let b2: f64 = mem.load_f64(p2)
+            let offset: usize = (base + lane as i32) as usize
+            var mid: i32 = 0
+            var tid: i32 = 0
+            if alpha {
+                let entry: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_LANES) + offset * layout.ALPHA_LANE_SIZE
+                let textures: usize = mem.load_usize(pack + layout.MBVH8_PACK_TEXTURES)
+                if mem.load_i32(entry + layout.ALPHA_LANE_ALPHA_TID) >= 0 && textures != 0 {
+                    let meshes: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
+                    if !eval_alpha_lane(entry, blk, lane as i32, meshes, textures, ro_p, rd_p, t, b0, b1, b2) { continue }
                 }
-                if visit_accept_hit {
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_KIND, 1)
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_HIT, 1)
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_WINNING, if is_alpha { bi ^ - 1 } else { bi })
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_LANE, hl)
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_MID, hmid)
-                    mem.store_i32(hit_state + layout.MBVH8_HIT_STATE_WIN_TID, htid)
-                    mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B0, b0)
-                    mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B1, b1)
-                    mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_WIN_B2, b2)
-                    best_t_n = t_val
-                }
+                mid = mem.load_i32(entry + layout.ALPHA_LANE_MESH_ID)
+                tid = mem.load_i32(entry + layout.ALPHA_LANE_TRI_IDX)
             } else {
-                best_t_n = best_t
+                if state == 0 { return 1 }
+                let ref: usize = mem.load_usize(pack + layout.MBVH8_PACK_TRI8_PRIMS) + offset * layout.BVH_PRIM_REF_SIZE
+                mid = mem.load_i32(ref + layout.BVH_PRIM_REF_MESH_ID)
+                tid = mem.load_i32(ref + layout.BVH_PRIM_REF_TRIANGLE_ID)
             }
-        } else {
-            best_t_n = best_t
+            if state == 0 { return 1 }
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_KIND, 1)
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_HIT, 1)
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_WINNING, if alpha { bi ^ -1 } else { bi })
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_LANE, lane as i32)
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_MID, mid)
+            mem.store_i32(state + layout.MBVH8_HIT_STATE_WIN_TID, tid)
+            mem.store_f64(state + layout.MBVH8_HIT_STATE_WIN_B0, b0)
+            mem.store_f64(state + layout.MBVH8_HIT_STATE_WIN_B1, b1)
+            mem.store_f64(state + layout.MBVH8_HIT_STATE_WIN_B2, b2)
+            mem.store_f64(state + layout.MBVH8_HIT_STATE_TMAX, t)
+            best = t
+            found = 1
         }
-        let hm_n: u8 = hm & (hm - 1)
-        if hm_n == 0 {
-            break
-        }
-        hm = hm_n
-        best_t = best_t_n
     }
-    return best_t_n
+    return found
 }
 
-fn tri8_tchk_any(blk: usize, bi: i32, flags: i32, pack: usize, bvh: usize, cv_prep: usize, dbl_scratch: usize, sox: f64, soy: f64, soz: f64, snsx: f64, snsy: f64, sz_s: f64, tmax: f64) -> i32 {
-    let e1_arr: usize = dbl_scratch + 64
-    let e2_arr: usize = dbl_scratch + 128
-    let kx32: i32 = flags & 3
-    let ky32: i32 = (flags as u32 >> 2 as u32) as i32 & 3
-    let kz32: i32 = (flags as u32 >> 4 as u32) as i32 & 3
-    let kx: i64 = kx32 as u32 as i64
-    let ky: i64 = ky32 as u32 as i64
-    let kz: i64 = kz32 as u32 as i64
-    let is_alpha: bool = (flags & 64) != 0
-    let emask: u8 = (flags as u32 >> 8 as u32) as i32 as u8
-    let bi64: i64 = bi as i64
-    var hm: u8 = emask
-    var exit_hit_loop: i32 = 0
-    loop {
-        let hl8: u8 = ffi.cttz_i8(hm, true)
-        let hl: i32 = hl8 as i32
-        let hl64: i64 = hl8 as i64
-        let h_e0: f64 = mem.load_f64(dbl_scratch + hl64 as usize * 8)
-        let h_e1: f64 = mem.load_f64(e1_arr + hl64 as usize * 8)
-        let h_e2: f64 = mem.load_f64(e2_arr + hl64 as usize * 8)
-        let s_det: f64 = (h_e0 + h_e1) + h_e2
-        let hv0z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kz as usize * 64 + hl64 as usize * 8)
-        let hv1z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kz as usize * 64 + hl64 as usize * 8)
-        let hv2z: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kz as usize * 64 + hl64 as usize * 8)
-        let hp0z0: f64 = hv0z - soz
-        let hp1z0: f64 = hv1z - soz
-        let hp2z0: f64 = hv2z - soz
-        let sp0z: f64 = sz_s * hp0z0
-        let sp1z: f64 = sz_s * hp1z0
-        let sp2z: f64 = sz_s * hp2z0
-        let ts0: f64 = h_e0 * sp0z
-        let ts1: f64 = ts0 + (h_e1 * sp1z)
-        let s_ts: f64 = ts1 + (h_e2 * sp2z)
-        let dt_max: f64 = tmax * s_det
-        let dpos: bool = s_det > 0.0
-        let tp0: bool = s_ts > 0.0
-        let hp: bool = tp0 && (s_ts <= dt_max)
-        let tn0: bool = s_ts < 0.0
-        if if dpos { hp } else { tn0 && (s_ts >= dt_max) } {
-            let inv_det: f64 = 1.0 / s_det
-            let t_val: f64 = s_ts * inv_det
-            let hv0x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + kx as usize * 64 + hl64 as usize * 8)
-            let hv0y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V0 + ky as usize * 64 + hl64 as usize * 8)
-            let hv1x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + kx as usize * 64 + hl64 as usize * 8)
-            let hv1y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V1 + ky as usize * 64 + hl64 as usize * 8)
-            let hv2x: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + kx as usize * 64 + hl64 as usize * 8)
-            let hv2y: f64 = mem.load_f64(blk + layout.TRI8_VERTS_V2 + ky as usize * 64 + hl64 as usize * 8)
-            let hp0x0: f64 = hv0x - sox
-            let hp0y0: f64 = hv0y - soy
-            let hp1x0: f64 = hv1x - sox
-            let hp1y0: f64 = hv1y - soy
-            let hp2x0: f64 = hv2x - sox
-            let hp2y0: f64 = hv2y - soy
-            let sp0x: f64 = hp0x0 + (snsx * hp0z0)
-            let sp0y: f64 = hp0y0 + (snsy * hp0z0)
-            let sp1x: f64 = hp1x0 + (snsx * hp1z0)
-            let sp1y: f64 = hp1y0 + (snsy * hp1z0)
-            let sp2x: f64 = hp2x0 + (snsx * hp2z0)
-            let dt_ok: bool = tri_check_deltat(t_val, inv_det, sp0x, sp0y, sp0z, sp1x, sp1y, sp1z, sp2x, hp2y0 + (snsy * hp2z0), sp2z, h_e0, h_e1, h_e2)
-            if dt_ok {
-                if !is_alpha {
-                    exit_hit_loop = 0
-                    break
-                }
-                let abase_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_META_BASE)
-                let alanes_arr: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_LANES)
-                let textures_a: usize = mem.load_usize(pack + layout.MBVH8_PACK_TEXTURES)
-                let abase: i32 = mem.load_i32(abase_arr + bi64 as usize * 4)
-                let alane: usize = alanes_arr + (abase + hl) as i64 as usize * layout.ALPHA_LANE_SIZE
-                let atid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_ALPHA_TID)
-                let has_at0: bool = atid >= 0
-                if !(has_at0 && (textures_a != 0)) {
-                    exit_hit_loop = 0
-                    break
-                }
-                let b0: f64 = h_e0 * inv_det
-                let b1: f64 = h_e1 * inv_det
-                let b2: f64 = h_e2 * inv_det
-                let meshes_a: usize = mem.load_usize(bvh + layout.PBRT_BVH_MESHES)
-                let a_ok: bool = eval_alpha_lane(alane, blk, hl, meshes_a, textures_a, cv_prep + layout.CURVE_RAY_PREP_ORIGIN, cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION, t_val, b0, b1, b2)
-                if a_ok {
-                    exit_hit_loop = 0
-                    break
-                }
-            }
-        }
-        let hm_n: u8 = hm & (hm - 1)
-        if hm_n != 0 {
-            hm = hm_n
-            continue
-        }
-        exit_hit_loop = 1
-        break
-    }
-    return (exit_hit_loop == 0) as i32
+fn tri8_test_closest(blk: usize, bi: i32, alpha: bool, vm8: u8, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8, limit: f64, pack: usize, bvh: usize, state: usize) -> f64 {
+    let mask: u8 = tri8_candidates(blk, vm8, kx, ky, kz, vox, voy, voz, vnsx, vnsy)
+    if mask == 0 { return limit }
+    if tri8_query(blk, bi, alpha, mask, pack, bvh, state, state + layout.MBVH8_HIT_STATE_RO, state + layout.MBVH8_HIT_STATE_RD, limit) == 0 { return limit }
+    return mem.load_f64(state + layout.MBVH8_HIT_STATE_TMAX)
 }
 
-fn tri8_test_closest(blk: usize, bi: i32, is_alpha: bool, vm8: u8, kxyz: i32, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8, sz_s: f64, cur_tm: f64, pack: usize, bvh: usize, hit_state: usize, dbl_scratch: usize) -> f64 {
-    let v1z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kz as usize * 64)
-    let p1z0: rec.F64x8 = vec.fsub_f64x8(v1z, voz)
-    let v1x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kx as usize * 64)
-    let p1x0: rec.F64x8 = vec.fsub_f64x8(v1x, vox)
-    let p1x: rec.F64x8 = vec.fadd_f64x8(p1x0, vec.fmul_f64x8(vnsx, p1z0))
-    let v1y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + ky as usize * 64)
-    let p1y0: rec.F64x8 = vec.fsub_f64x8(v1y, voy)
-    let p1y: rec.F64x8 = vec.fadd_f64x8(p1y0, vec.fmul_f64x8(vnsy, p1z0))
-    let v2z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kz as usize * 64)
-    let p2z0: rec.F64x8 = vec.fsub_f64x8(v2z, voz)
-    let v2x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kx as usize * 64)
-    let p2x0: rec.F64x8 = vec.fsub_f64x8(v2x, vox)
-    let p2x: rec.F64x8 = vec.fadd_f64x8(p2x0, vec.fmul_f64x8(vnsx, p2z0))
-    let v2y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + ky as usize * 64)
-    let p2y0: rec.F64x8 = vec.fsub_f64x8(v2y, voy)
-    let p2y: rec.F64x8 = vec.fadd_f64x8(p2y0, vec.fmul_f64x8(vnsy, p2z0))
-    let e0_f: rec.F64x8 = tri8_edge(p1x, p2y, p1y, p2x)
-    let v0z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kz as usize * 64)
-    let p0z0: rec.F64x8 = vec.fsub_f64x8(v0z, voz)
-    let v0x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kx as usize * 64)
-    let p0x0: rec.F64x8 = vec.fsub_f64x8(v0x, vox)
-    let p0x: rec.F64x8 = vec.fadd_f64x8(p0x0, vec.fmul_f64x8(vnsx, p0z0))
-    let v0y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + ky as usize * 64)
-    let p0y0: rec.F64x8 = vec.fsub_f64x8(v0y, voy)
-    let p0y: rec.F64x8 = vec.fadd_f64x8(p0y0, vec.fmul_f64x8(vnsy, p0z0))
-    let e1_f: rec.F64x8 = tri8_edge(p2x, p0y, p2y, p0x)
-    let e2_f: rec.F64x8 = tri8_edge(p0x, p1y, p0y, p1x)
-    let z0: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e0_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let z1: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e1_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let z2: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e2_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let zmask: u8 = vec.pack_flagx8(vec.or_flagx8(vec.or_flagx8(z0, z1), z2)) & vm8
-    var e0: rec.F64x8 = rec.zero_f64x8()
-    var e1: rec.F64x8 = rec.zero_f64x8()
-    var e2: rec.F64x8 = rec.zero_f64x8()
-    if zmask != 0 {
-        let de1_p: usize = dbl_scratch + 64
-        let de2_p: usize = dbl_scratch + 128
-        codec.write_f64x8(dbl_scratch, e0_f)
-        codec.write_f64x8(de1_p, e1_f)
-        codec.write_f64x8(de2_p, e2_f)
-        tri8_dbl_cold(blk, kx, ky, kz, zmask, vox.lane0, voy.lane0, voz.lane0, vnsx.lane0, vnsy.lane0, dbl_scratch, de1_p, de2_p)
-        let de0_n: rec.F64x8 = codec.read_f64x8(dbl_scratch)
-        let de1_n: rec.F64x8 = codec.read_f64x8(de1_p)
-        let de2_n: rec.F64x8 = codec.read_f64x8(de2_p)
-        e0 = de0_n
-        e1 = de1_n
-        e2 = de2_n
-    } else {
-        e0 = e0_f
-        e1 = e1_f
-        e2 = e2_f
-    }
-    let ge0: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e0, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let ge1: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e1, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let ge2: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e2, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let all_ge: rec.Flagx8 = vec.and_flagx8(vec.and_flagx8(ge0, ge1), ge2)
-    let le0: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e0, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let le1: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e1, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let le2: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e2, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let same_s: rec.Flagx8 = vec.or_flagx8(all_ge, vec.and_flagx8(vec.and_flagx8(le0, le1), le2))
-    let det_nz: rec.Flagx8 = vec.one_f64x8_to_flagx8(vec.fadd_f64x8(vec.fadd_f64x8(e0, e1), e2), rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let emask: u8 = vec.pack_flagx8(vec.and_flagx8(same_s, det_nz)) & vm8
-    if emask == 0 {
-        return cur_tm
-    }
-    codec.write_f64x8(dbl_scratch, e0)
-    codec.write_f64x8(dbl_scratch + 64, e1)
-    codec.write_f64x8(dbl_scratch + 128, e2)
-    let ia_f: i32 = if is_alpha { 64 } else { 0 }
-    let em_sh: i32 = emask as i32 << 8
-    let new_tm: f64 = tri8_tchk_closest(blk, bi, (kxyz | ia_f) | em_sh, pack, bvh, hit_state, dbl_scratch, vox.lane0, voy.lane0, voz.lane0, vnsx.lane0, vnsy.lane0, sz_s, cur_tm)
-    return new_tm
+fn tri8_test_any(blk: usize, bi: i32, alpha: bool, vm8: u8, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8, limit: f64, pack: usize, bvh: usize, cv: usize) -> i32 {
+    let mask: u8 = tri8_candidates(blk, vm8, kx, ky, kz, vox, voy, voz, vnsx, vnsy)
+    if mask == 0 { return 0 }
+    return tri8_query(blk, bi, alpha, mask, pack, bvh, 0, cv + layout.CURVE_RAY_PREP_ORIGIN, cv + layout.CURVE_RAY_PREP_RAY_DIRECTION, limit)
 }
 
-fn tri8_test_any(blk: usize, bi: i32, is_alpha: bool, vm8: u8, kxyz: i32, kx: i64, ky: i64, kz: i64, vox: rec.F64x8, voy: rec.F64x8, voz: rec.F64x8, vnsx: rec.F64x8, vnsy: rec.F64x8, sz_s: f64, tmax: f64, pack: usize, bvh: usize, cv_prep: usize, dbl_scratch: usize) -> i32 {
-    let v1z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kz as usize * 64)
-    let p1z0: rec.F64x8 = vec.fsub_f64x8(v1z, voz)
-    let v1x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + kx as usize * 64)
-    let p1x0: rec.F64x8 = vec.fsub_f64x8(v1x, vox)
-    let p1x: rec.F64x8 = vec.fadd_f64x8(p1x0, vec.fmul_f64x8(vnsx, p1z0))
-    let v1y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V1 + ky as usize * 64)
-    let p1y0: rec.F64x8 = vec.fsub_f64x8(v1y, voy)
-    let p1y: rec.F64x8 = vec.fadd_f64x8(p1y0, vec.fmul_f64x8(vnsy, p1z0))
-    let v2z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kz as usize * 64)
-    let p2z0: rec.F64x8 = vec.fsub_f64x8(v2z, voz)
-    let v2x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + kx as usize * 64)
-    let p2x0: rec.F64x8 = vec.fsub_f64x8(v2x, vox)
-    let p2x: rec.F64x8 = vec.fadd_f64x8(p2x0, vec.fmul_f64x8(vnsx, p2z0))
-    let v2y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V2 + ky as usize * 64)
-    let p2y0: rec.F64x8 = vec.fsub_f64x8(v2y, voy)
-    let p2y: rec.F64x8 = vec.fadd_f64x8(p2y0, vec.fmul_f64x8(vnsy, p2z0))
-    let e0_f: rec.F64x8 = tri8_edge(p1x, p2y, p1y, p2x)
-    let v0z: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kz as usize * 64)
-    let p0z0: rec.F64x8 = vec.fsub_f64x8(v0z, voz)
-    let v0x: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + kx as usize * 64)
-    let p0x0: rec.F64x8 = vec.fsub_f64x8(v0x, vox)
-    let p0x: rec.F64x8 = vec.fadd_f64x8(p0x0, vec.fmul_f64x8(vnsx, p0z0))
-    let v0y: rec.F64x8 = codec.read_f64x8(blk + layout.TRI8_VERTS_V0 + ky as usize * 64)
-    let p0y0: rec.F64x8 = vec.fsub_f64x8(v0y, voy)
-    let p0y: rec.F64x8 = vec.fadd_f64x8(p0y0, vec.fmul_f64x8(vnsy, p0z0))
-    let e1_f: rec.F64x8 = tri8_edge(p2x, p0y, p2y, p0x)
-    let e2_f: rec.F64x8 = tri8_edge(p0x, p1y, p0y, p1x)
-    let z0: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e0_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let z1: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e1_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let z2: rec.Flagx8 = vec.oeq_f64x8_to_flagx8(e2_f, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let zmask: u8 = vec.pack_flagx8(vec.or_flagx8(vec.or_flagx8(z0, z1), z2)) & vm8
-    var e0: rec.F64x8 = rec.zero_f64x8()
-    var e1: rec.F64x8 = rec.zero_f64x8()
-    var e2: rec.F64x8 = rec.zero_f64x8()
-    if zmask != 0 {
-        let de1_p: usize = dbl_scratch + 64
-        let de2_p: usize = dbl_scratch + 128
-        codec.write_f64x8(dbl_scratch, e0_f)
-        codec.write_f64x8(de1_p, e1_f)
-        codec.write_f64x8(de2_p, e2_f)
-        tri8_dbl_cold(blk, kx, ky, kz, zmask, vox.lane0, voy.lane0, voz.lane0, vnsx.lane0, vnsy.lane0, dbl_scratch, de1_p, de2_p)
-        let de0_n: rec.F64x8 = codec.read_f64x8(dbl_scratch)
-        let de1_n: rec.F64x8 = codec.read_f64x8(de1_p)
-        let de2_n: rec.F64x8 = codec.read_f64x8(de2_p)
-        e0 = de0_n
-        e1 = de1_n
-        e2 = de2_n
-    } else {
-        e0 = e0_f
-        e1 = e1_f
-        e2 = e2_f
-    }
-    let ge0: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e0, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let ge1: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e1, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let ge2: rec.Flagx8 = vec.oge_f64x8_to_flagx8(e2, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let all_ge: rec.Flagx8 = vec.and_flagx8(vec.and_flagx8(ge0, ge1), ge2)
-    let le0: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e0, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let le1: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e1, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let le2: rec.Flagx8 = vec.ole_f64x8_to_flagx8(e2, rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let same_s: rec.Flagx8 = vec.or_flagx8(all_ge, vec.and_flagx8(vec.and_flagx8(le0, le1), le2))
-    let det_nz: rec.Flagx8 = vec.one_f64x8_to_flagx8(vec.fadd_f64x8(vec.fadd_f64x8(e0, e1), e2), rec.F64x8 { lane0: 0.0, lane1: 0.0, lane2: 0.0, lane3: 0.0, lane4: 0.0, lane5: 0.0, lane6: 0.0, lane7: 0.0 })
-    let emask: u8 = vec.pack_flagx8(vec.and_flagx8(same_s, det_nz)) & vm8
-    if emask == 0 {
-        return 0
-    }
-    codec.write_f64x8(dbl_scratch, e0)
-    codec.write_f64x8(dbl_scratch + 64, e1)
-    codec.write_f64x8(dbl_scratch + 128, e2)
-    let ia_f: i32 = if is_alpha { 64 } else { 0 }
-    let em_sh: i32 = emask as i32 << 8
-    let h: i32 = tri8_tchk_any(blk, bi, (kxyz | ia_f) | em_sh, pack, bvh, cv_prep, dbl_scratch, vox.lane0, voy.lane0, voz.lane0, vnsx.lane0, vnsy.lane0, sz_s, tmax)
-    return h
-}
-
-// Deterministic SplitMix64 hash of (ro, rd, tHit) -> uniform float in [0, 1) (pbrt-v4 HashFloat)
 fn alpha_hash_u(ro: rec.Vec3f, rd: rec.Vec3f, t: f64) -> f64 {
     let ox: f64 = ro.x + 0.0
     let oy: f64 = ro.y + 0.0
@@ -4950,126 +4612,7 @@ fn bvh_load_v3(arr: usize, idx: i32) -> rec.Vec3f {
 
 // Exact pbrt-v4 watertight Woop-Benthin-Wald scalar ray-triangle raw intersection reusing precomputed TriRayPrep.
 // When out_t == null (shadow ray), skips writing out_t/b0/b1/b2 and returns 1 on hit.
-fn bvh_tri_intersect_raw_prep(prep: usize, tmax: f64, v0: rec.Vec3f, v1: rec.Vec3f, v2: rec.Vec3f, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
-    if !(tmax > 0.0) {
-        return 0
-    }
-    let kx64: i64 = mem.load_i64(prep + layout.TRI_RAY_PREP_KX)
-    let ky64: i64 = mem.load_i64(prep + layout.TRI_RAY_PREP_KY)
-    let kz64: i64 = mem.load_i64(prep + layout.TRI_RAY_PREP_KZ)
-    let kx: i32 = kx64 as i32
-    let ky: i32 = ky64 as i32
-    let kz: i32 = kz64 as i32
-    let ox: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_OX)
-    let oy: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_OY)
-    let oz: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_OZ)
-    let nsx: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_SX)
-    let nsy: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_SY)
-    let sz: f64 = mem.load_f64(prep + layout.TRI_RAY_PREP_SZ)
-    let v0x: f64 = v3_axis(v0, kx)
-    let v0y: f64 = v3_axis(v0, ky)
-    let v0z: f64 = v3_axis(v0, kz)
-    let v1x: f64 = v3_axis(v1, kx)
-    let v1y: f64 = v3_axis(v1, ky)
-    let v1z: f64 = v3_axis(v1, kz)
-    let v2x: f64 = v3_axis(v2, kx)
-    let v2y: f64 = v3_axis(v2, ky)
-    let v2z: f64 = v3_axis(v2, kz)
-    let p0x0: f64 = v0x - ox
-    let p0y0: f64 = v0y - oy
-    let p0z0: f64 = v0z - oz
-    let p1x0: f64 = v1x - ox
-    let p1y0: f64 = v1y - oy
-    let p1z0: f64 = v1z - oz
-    let p2x0: f64 = v2x - ox
-    let p2y0: f64 = v2y - oy
-    let p2z0: f64 = v2z - oz
-    let p0x: f64 = p0x0 + (nsx * p0z0)
-    let p0y: f64 = p0y0 + (nsy * p0z0)
-    let p1x: f64 = p1x0 + (nsx * p1z0)
-    let p1y: f64 = p1y0 + (nsy * p1z0)
-    let p2x: f64 = p2x0 + (nsx * p2z0)
-    let p2y: f64 = p2y0 + (nsy * p2z0)
-    let e0_f: f64 = float_bits.diff_of_products(p1x, p2y, p1y, p2x)
-    let e1_f: f64 = float_bits.diff_of_products(p2x, p0y, p2y, p0x)
-    let e2_f: f64 = float_bits.diff_of_products(p0x, p1y, p0y, p1x)
-    let z0: bool = e0_f == 0.0
-    let z1: bool = e1_f == 0.0
-    let z2: bool = e2_f == 0.0
-    var e0: f64 = 0.0
-    var e1: f64 = 0.0
-    var e2: f64 = 0.0
-    if (z0 || z1) || z2 {
-        let d0x: f64 = p0x
-        let d0y: f64 = p0y
-        let d1x: f64 = p1x
-        let d1y: f64 = p1y
-        let d2x: f64 = p2x
-        let d2y: f64 = p2y
-        let e0_d: f64 = float_bits.diff_of_products(d1x, d2y, d1y, d2x)
-        let e1_d: f64 = float_bits.diff_of_products(d2x, d0y, d2y, d0x)
-        let e2_d: f64 = float_bits.diff_of_products(d0x, d1y, d0y, d1x)
-        let e0_fb: f64 = e0_d
-        let e1_fb: f64 = e1_d
-        let e2_fb: f64 = e2_d
-        e0 = e0_fb
-        e1 = e1_fb
-        e2 = e2_fb
-    } else {
-        e0 = e0_f
-        e1 = e1_f
-        e2 = e2_f
-    }
-    let lt0: bool = e0 < 0.0
-    let lt1: bool = e1 < 0.0
-    let lt2: bool = e2 < 0.0
-    let gt0: bool = e0 > 0.0
-    let gt1: bool = e1 > 0.0
-    let gt2: bool = e2 > 0.0
-    let any_lt: bool = (lt0 || lt1) || lt2
-    if any_lt && ((gt0 || gt1) || gt2) {
-        return 0
-    }
-    let det: f64 = (e0 + e1) + e2
-    if !(det < 0.0 || det > 0.0) {
-        return 0
-    }
-    let p0z: f64 = sz * p0z0
-    let p1z: f64 = sz * p1z0
-    let p2z: f64 = sz * p2z0
-    let ts0: f64 = e0 * p0z
-    let ts1: f64 = ts0 + (e1 * p1z)
-    let t_scaled: f64 = ts1 + (e2 * p2z)
-    let det_pos: bool = det > 0.0
-    let dt_max: f64 = tmax * det
-    let bad_p0: bool = !(t_scaled > 0.0)
-    let bad_p: bool = bad_p0 || !(t_scaled <= dt_max)
-    let bad_n0: bool = !(t_scaled < 0.0)
-    let bad_t: bool = if det_pos { bad_p } else { bad_n0 || !(t_scaled >= dt_max) }
-    if bad_t {
-        return 0
-    }
-    let inv_det: f64 = 1.0 / det
-    let t: f64 = t_scaled * inv_det
-    let dt_ok: bool = tri_check_deltat(t, inv_det, p0x, p0y, p0z, p1x, p1y, p1z, p2x, p2y, p2z, e0, e1, e2)
-    if !dt_ok {
-        return 0
-    }
-    if out_t == 0 {
-        return 1
-    }
-    let b0: f64 = e0 * inv_det
-    let b1: f64 = e1 * inv_det
-    let b2: f64 = e2 * inv_det
-    mem.store_f64(out_t, t)
-    mem.store_f64(out_b0, b0)
-    mem.store_f64(out_b1, b1)
-    mem.store_f64(out_b2, b2)
-    return 1
-}
-
-// Raw mesh triangle test (for non-alpha triangles in mixed generic leaves, reusing precomputed TriRayPrep.)
-fn bvh_tri_intersect_mesh(mesh: usize, tri_idx: i32, prep: usize, tmax: f64, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
+fn bvh_tri_intersect_mesh(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
     let P: usize = mem.load_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS)
     let Idx: usize = mem.load_usize(mesh + layout.PBRT_TRI_MESH_INDICES)
     let o0: i64 = tri_idx as i64 * 3
@@ -5081,12 +4624,12 @@ fn bvh_tri_intersect_mesh(mesh: usize, tri_idx: i32, prep: usize, tmax: f64, out
     let v0: rec.Vec3f = bvh_load_v3(P, i0)
     let v1: rec.Vec3f = bvh_load_v3(P, i1)
     let v2: rec.Vec3f = bvh_load_v3(P, i2)
-    let ok_value: i32 = bvh_tri_intersect_raw_prep(prep, tmax, v0, v1, v2, out_t, out_b0, out_b1, out_b2)
+    let ok_value: i32 = shapes.tri_intersect_core(ro, rd, tmax, v0, v1, v2, out_t, out_b0, out_b1, out_b2)
     return ok_value
 }
 
 // Fast Pre-SI Alpha-Cutout triangle test for mixed generic leaves (reuses precomputed TriRayPrep.)
-fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, prep: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, textures: usize, alpha_tid: i32, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
+fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, textures: usize, alpha_tid: i32, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
     let t_a: usize = mem.stack(8, 8)
     let b0_a: usize = mem.stack(8, 8)
     let b1_a: usize = mem.stack(8, 8)
@@ -5102,7 +4645,7 @@ fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, prep: usize, ro: rec.Vec3f
     let v0: rec.Vec3f = bvh_load_v3(P, i0)
     let v1: rec.Vec3f = bvh_load_v3(P, i1)
     let v2: rec.Vec3f = bvh_load_v3(P, i2)
-    let hit: i32 = bvh_tri_intersect_raw_prep(prep, tmax, v0, v1, v2, t_a, b0_a, b1_a, b2_a)
+    let hit: i32 = shapes.tri_intersect_core(ro, rd, tmax, v0, v1, v2, t_a, b0_a, b1_a, b2_a)
     if hit == 0 {
         return 0
     }
@@ -5557,7 +5100,7 @@ fn eval_blp_alpha(hbp: usize, shapes_2: usize, textures: usize, ro: rec.Vec3f, r
     return !(u_h > a)
 }
 
-fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, prep: usize, hit_state: usize, out_si: usize) {
+fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, hit_state: usize, out_si: usize) {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t: usize = mem.stack(8, 8)
     let tmp_b0: usize = mem.stack(8, 8)
@@ -5714,12 +5257,12 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, pre
             let g_atid: i32 = (gf8 as u32 >> 1 as u32) as i32 - 1
             let g_has_at: bool = g_atid >= 0
             if g_has_at && (textures_g != 0) {
-                let gta_ok: i32 = tri_alpha_intersect_raw(gmesh, gtid, prep, ro, rd, gtm, textures_g, g_atid, tmp_t, tmp_b0, tmp_b1, tmp_b2)
+                let gta_ok: i32 = tri_alpha_intersect_raw(gmesh, gtid, ro, rd, gtm, textures_g, g_atid, tmp_t, tmp_b0, tmp_b1, tmp_b2)
                 if gta_ok != 0 {
                     visit_g_hit_tri = true
                 }
             } else {
-                let gt_ok: i32 = bvh_tri_intersect_mesh(gmesh, gtid, prep, gtm, tmp_t, tmp_b0, tmp_b1, tmp_b2)
+                let gt_ok: i32 = bvh_tri_intersect_mesh(gmesh, gtid, ro, rd, gtm, tmp_t, tmp_b0, tmp_b1, tmp_b2)
                 if gt_ok != 0 {
                     visit_g_hit_tri = true
                 }
@@ -5849,7 +5392,7 @@ fn mbvh8_leaf_ext_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, pre
 }
 
 // Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, prep: usize, tmax: f64, cv_prep: usize) -> i32 {
+fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, tmax: f64, cv_prep: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
     let tmp_t2: usize = mem.stack(16, 8)
     let tmp_u2: usize = mem.stack(16, 8)
@@ -5959,11 +5502,11 @@ fn mbvh8_leaf_ext_p_cold(cur_idx: i32, cur_meta: i32, bvh: usize, pack: usize, p
             let g_atid: i32 = (gf8 as u32 >> 1 as u32) as i32 - 1
             let g_has_at: bool = g_atid >= 0
             if g_has_at && (textures_g != 0) {
-                let gta_ok: i32 = tri_alpha_intersect_raw(gmesh, gtid, prep, ro, rd, tmax, textures_g, g_atid, 0, 0, 0, 0)
+                let gta_ok: i32 = tri_alpha_intersect_raw(gmesh, gtid, ro, rd, tmax, textures_g, g_atid, 0, 0, 0, 0)
                 gok = gta_ok
                 visit_g_chk = true
             } else {
-                let gt_ok: i32 = bvh_tri_intersect_mesh(gmesh, gtid, prep, tmax, 0, 0, 0, 0)
+                let gt_ok: i32 = bvh_tri_intersect_mesh(gmesh, gtid, ro, rd, tmax, 0, 0, 0, 0)
                 gok = gt_ok
                 visit_g_chk = true
             }
@@ -6125,12 +5668,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(2048, 16)
-    let t0_arr: usize = mem.stack(64, 32)
-    let sort_l: usize = mem.stack(32, 16)
-    let sort_t: usize = mem.stack(64, 16)
-    let tri_prep: usize = mem.stack(layout.TRI_RAY_PREP_SIZE, 64)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
-    let dbl_scratch: usize = mem.stack(192, 64)
     mem.store_usize(stack_p, inline_stk)
     mem.store_i64(cap_p, 128)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
@@ -6138,7 +5676,6 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     let hot_curves: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_CURVES)
     let alpha_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_VERTS)
     let hot_blps: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_BLPS)
-    let prims: usize = mem.load_usize(bvh + layout.PBRT_BVH_PRIMS)
     let rox: f64 = ro.x
     let roy: f64 = ro.y
     let roz: f64 = ro.z
@@ -6174,24 +5711,16 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     let idx: f64 = inv_raw.x
     let idy: f64 = inv_raw.y
     let idz: f64 = inv_raw.z
-    let sz_s: f64 = inv_raw.w
     let inv_d4: rec.F64x4 = vec.with_f64x4_3(inv_raw, 0.0)
     let sx_t: f64 = rdx_t / rdz_t
     let sy_t: f64 = rdy_t / rdz_t
     let nsx_t: f64 = -sx_t
     let nsy_t: f64 = -sy_t
-    let kx: i64 = kx_f as u32 as i64
-    let ky: i64 = ky_f as u32 as i64
-    let kz: i64 = kz32 as u32 as i64
     let vox: rec.F64x8 = splat8(ox_t)
     let voy: rec.F64x8 = splat8(oy_t)
     let voz: rec.F64x8 = splat8(oz_t)
     let vnsx: rec.F64x8 = splat8(nsx_t)
     let vnsy: rec.F64x8 = splat8(nsy_t)
-    if prims != 0 {
-        let vsz_c: rec.F64x8 = splat8(sz_s)
-        store_tri_prep(tri_prep, kx, ky, kz, vox, voy, voz, vnsx, vnsy, vsz_c)
-    }
     let aidx: f64 = ffi.fabs_f64(idx)
     let aidy: f64 = ffi.fabs_f64(idy)
     let aidz: f64 = ffi.fabs_f64(idz)
@@ -6209,6 +5738,8 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
     let hs_rl_p: usize = hit_state + layout.MBVH8_HIT_STATE_C_RL
     let hs_ro_p: usize = hit_state + layout.MBVH8_HIT_STATE_RO
     let hs_rd_p: usize = hit_state + layout.MBVH8_HIT_STATE_RD
+    codec.write_vec3f(hs_ro_p, ro)
+    codec.write_vec3f(hs_rd_p, rd)
     mem.store_i32(hs_wk_p, 0)
     mem.store_i32(hs_ht_p, 0)
     var cur_idx: i32 = 0
@@ -6226,299 +5757,24 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
             let mask: u8 = sr.mask
             let slab_t0: rec.F64x8 = sr.t_near
             if mask != 0 {
-                let cnt: u8 = ffi.ctpop_i8(mask)
-                var next_idx: i32 = 0
-                var next_meta: i32 = 0
-                var sp_after: i64 = 0
-                if cnt == 1 {
-                    let l0_1: u8 = ffi.cttz_i8(mask, true)
-                    let l0_64: i64 = l0_1 as i64
-                    let c0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + l0_64 as usize * 4)
-                    let c0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + l0_64 as usize * 2)
-                    let c0_m: i32 = c0_m16 as u16 as i32
-                    next_idx = c0_i
-                    next_meta = c0_m
-                    sp_after = sp
-                } else {
+                var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
+                if order > 255 {
                     let stk: usize = mbvh8_stack_reserve(stack_p, cap_p, sp, layout.MBVH8_STACK_ENTRY_SIZE as i64)
-                    codec.write_f64x8(t0_arr, slab_t0)
-                    if cnt == 2 {
-                        let la8: u8 = ffi.cttz_i8(mask, true)
-                        let lb8: u8 = ffi.cttz_i8(mask & (mask - 1), true)
-                        let la: i64 = la8 as i64
-                        let lb: i64 = lb8 as i64
-                        let ta: f64 = mem.load_f64(t0_arr + la as usize * 8)
-                        let tb: f64 = mem.load_f64(t0_arr + lb as usize * 8)
-                        let a_far: bool = ta > tb
-                        let near_l: i64 = if a_far { lb } else { la }
-                        let far_l: i64 = if a_far { la } else { lb }
-                        let far_t: f64 = if a_far { ta } else { tb }
-                        let cn_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + near_l as usize * 4)
-                        let cn_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + near_l as usize * 2)
-                        let cn_m: i32 = cn_m16 as u16 as i32
-                        let cf_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + far_l as usize * 4)
-                        let cf_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + far_l as usize * 2)
-                        let cf_m: i32 = cf_m16 as u16 as i32
-                        if cn_m == 1 {
-                            let cn_np: usize = mbvh_nodes + cn_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                        } else {
-                            if cn_m < 32768 {
-                                let cn_va: usize = if cn_m >= 16384 { alpha_verts } else { tri8_verts }
-                                let cn_vp: usize = cn_va + cn_i as i64 as usize * layout.TRI8_VERTS_SIZE
-                            }
-                        }
-                        let se2: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                        mem.store_i32(se2 + layout.MBVH8_STACK_ENTRY_INDEX, cf_i)
-                        mem.store_i32(se2 + layout.MBVH8_STACK_ENTRY_METADATA, cf_m)
-                        mem.store_f64(se2 + layout.MBVH8_STACK_ENTRY_FAR_T, far_t)
-                        let sp_p2: i64 = sp + 1
-                        next_idx = cn_i
-                        next_meta = cn_m
-                        sp_after = sp_p2
-                    } else {
-                        if cnt == 3 {
-                            let h3_l0_8: u8 = ffi.cttz_i8(mask, true)
-                            let h3_r1: u8 = mask & (mask - 1)
-                            let h3_l1_8: u8 = ffi.cttz_i8(h3_r1, true)
-                            let h3_l2_8: u8 = ffi.cttz_i8(h3_r1 & (h3_r1 - 1), true)
-                            let h3_l0: i64 = h3_l0_8 as i64
-                            let h3_l1: i64 = h3_l1_8 as i64
-                            let h3_l2: i64 = h3_l2_8 as i64
-                            let h3_t0: f64 = mem.load_f64(t0_arr + h3_l0 as usize * 8)
-                            let h3_t1: f64 = mem.load_f64(t0_arr + h3_l1 as usize * 8)
-                            let h3_t2: f64 = mem.load_f64(t0_arr + h3_l2 as usize * 8)
-                            let h3_b0: i64 = mem.f64_bits(h3_t0) as i64
-                            let h3_b1: i64 = mem.f64_bits(h3_t1) as i64
-                            let h3_b2: i64 = mem.f64_bits(h3_t2) as i64
-                            let h3_s0: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b0, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_s1: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b1, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_s2: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b2, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_k0: rec.WideKey = vec.or_key(h3_s0, rec.WideKey { lo: h3_l0, hi: 0 })
-                            let h3_k1: rec.WideKey = vec.or_key(h3_s1, rec.WideKey { lo: h3_l1, hi: 0 })
-                            let h3_k2: rec.WideKey = vec.or_key(h3_s2, rec.WideKey { lo: h3_l2, hi: 0 })
-                            let h3_a0: rec.WideKey = vec.umin_key(h3_k0, h3_k1)
-                            let h3_a1: rec.WideKey = vec.umax_key(h3_k0, h3_k1)
-                            let h3_b1k: rec.WideKey = vec.umin_key(h3_a1, h3_k2)
-                            let h3_sk2: rec.WideKey = vec.umax_key(h3_a1, h3_k2)
-                            let h3_sk0: rec.WideKey = vec.umin_key(h3_a0, h3_b1k)
-                            let h3_sk1: rec.WideKey = vec.umax_key(h3_a0, h3_b1k)
-                            let h3_nlw: rec.WideKey = vec.and_key(h3_sk0, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_mlw: rec.WideKey = vec.and_key(h3_sk1, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_flw: rec.WideKey = vec.and_key(h3_sk2, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_nl: i64 = h3_nlw.lo
-                            let h3_ml: i64 = h3_mlw.lo
-                            let h3_fl: i64 = h3_flw.lo
-                            let h3_mt: f64 = mem.f64_from_bits((vec.lshr_key(h3_sk1, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                            let h3_ft: f64 = mem.f64_from_bits((vec.lshr_key(h3_sk2, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                            let n3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_nl as usize * 4)
-                            let n3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_nl as usize * 2)
-                            let n3_m: i32 = n3_m16 as u16 as i32
-                            if n3_m == 1 {
-                                let n3_np: usize = mbvh_nodes + n3_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                            } else {
-                                if n3_m < 32768 {
-                                    let n3_va: usize = if n3_m >= 16384 { alpha_verts } else { tri8_verts }
-                                    let n3_vp: usize = n3_va + n3_i as i64 as usize * layout.TRI8_VERTS_SIZE
-                                }
-                            }
-                            let f3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_fl as usize * 4)
-                            let f3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_fl as usize * 2)
-                            let m3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_ml as usize * 4)
-                            let m3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_ml as usize * 2)
-                            let sp3_1: i64 = sp + 1
-                            let se3_0: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                            mem.store_i32(se3_0 + layout.MBVH8_STACK_ENTRY_INDEX, f3_i)
-                            mem.store_i32(se3_0 + layout.MBVH8_STACK_ENTRY_METADATA, f3_m16 as u16 as i32)
-                            mem.store_f64(se3_0 + layout.MBVH8_STACK_ENTRY_FAR_T, h3_ft)
-                            let se3_1: usize = stk + sp3_1 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                            mem.store_i32(se3_1 + layout.MBVH8_STACK_ENTRY_INDEX, m3_i)
-                            mem.store_i32(se3_1 + layout.MBVH8_STACK_ENTRY_METADATA, m3_m16 as u16 as i32)
-                            mem.store_f64(se3_1 + layout.MBVH8_STACK_ENTRY_FAR_T, h3_mt)
-                            let sp_p3: i64 = sp + 2
-                            next_idx = n3_i
-                            next_meta = n3_m
-                            sp_after = sp_p3
-                        } else {
-                            if cnt == 4 {
-                                let h4_l0_8: u8 = ffi.cttz_i8(mask, true)
-                                let h4_r1: u8 = mask & (mask - 1)
-                                let h4_l1_8: u8 = ffi.cttz_i8(h4_r1, true)
-                                let h4_r2: u8 = h4_r1 & (h4_r1 - 1)
-                                let h4_l2_8: u8 = ffi.cttz_i8(h4_r2, true)
-                                let h4_l3_8: u8 = ffi.cttz_i8(h4_r2 & (h4_r2 - 1), true)
-                                let h4_l0: i64 = h4_l0_8 as i64
-                                let h4_l1: i64 = h4_l1_8 as i64
-                                let h4_l2: i64 = h4_l2_8 as i64
-                                let h4_l3: i64 = h4_l3_8 as i64
-                                let h4_t0: f64 = mem.load_f64(t0_arr + h4_l0 as usize * 8)
-                                let h4_t1: f64 = mem.load_f64(t0_arr + h4_l1 as usize * 8)
-                                let h4_t2: f64 = mem.load_f64(t0_arr + h4_l2 as usize * 8)
-                                let h4_t3: f64 = mem.load_f64(t0_arr + h4_l3 as usize * 8)
-                                let h4_b0: i64 = mem.f64_bits(h4_t0) as i64
-                                let h4_b1: i64 = mem.f64_bits(h4_t1) as i64
-                                let h4_b2: i64 = mem.f64_bits(h4_t2) as i64
-                                let h4_b3: i64 = mem.f64_bits(h4_t3) as i64
-                                let h4_s0: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b0, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s1: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b1, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s2: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b2, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s3: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b3, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_k0: rec.WideKey = vec.or_key(h4_s0, rec.WideKey { lo: h4_l0, hi: 0 })
-                                let h4_k1: rec.WideKey = vec.or_key(h4_s1, rec.WideKey { lo: h4_l1, hi: 0 })
-                                let h4_k2: rec.WideKey = vec.or_key(h4_s2, rec.WideKey { lo: h4_l2, hi: 0 })
-                                let h4_k3: rec.WideKey = vec.or_key(h4_s3, rec.WideKey { lo: h4_l3, hi: 0 })
-                                let h4_a0: rec.WideKey = vec.umin_key(h4_k0, h4_k1)
-                                let h4_a1: rec.WideKey = vec.umax_key(h4_k0, h4_k1)
-                                let h4_a2: rec.WideKey = vec.umin_key(h4_k2, h4_k3)
-                                let h4_a3: rec.WideKey = vec.umax_key(h4_k2, h4_k3)
-                                let h4_sk0: rec.WideKey = vec.umin_key(h4_a0, h4_a2)
-                                let h4_c2: rec.WideKey = vec.umax_key(h4_a0, h4_a2)
-                                let h4_c1: rec.WideKey = vec.umin_key(h4_a1, h4_a3)
-                                let h4_sk3: rec.WideKey = vec.umax_key(h4_a1, h4_a3)
-                                let h4_sk1: rec.WideKey = vec.umin_key(h4_c1, h4_c2)
-                                let h4_sk2: rec.WideKey = vec.umax_key(h4_c1, h4_c2)
-                                let h4_nl0w: rec.WideKey = vec.and_key(h4_sk0, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl1w: rec.WideKey = vec.and_key(h4_sk1, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl2w: rec.WideKey = vec.and_key(h4_sk2, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl3w: rec.WideKey = vec.and_key(h4_sk3, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl0: i64 = h4_nl0w.lo
-                                let h4_nl1: i64 = h4_nl1w.lo
-                                let h4_nl2: i64 = h4_nl2w.lo
-                                let h4_nl3: i64 = h4_nl3w.lo
-                                let h4_ft1: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk1, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let h4_ft2: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk2, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let h4_ft3: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk3, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let n4_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl0 as usize * 4)
-                                let n4_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl0 as usize * 2)
-                                let n4_m: i32 = n4_m16 as u16 as i32
-                                if n4_m == 1 {
-                                    let n4_np: usize = mbvh_nodes + n4_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                                } else {
-                                    if n4_m < 32768 {
-                                        let n4_va: usize = if n4_m >= 16384 { alpha_verts } else { tri8_verts }
-                                        let n4_vp: usize = n4_va + n4_i as i64 as usize * layout.TRI8_VERTS_SIZE
-                                    }
-                                }
-                                let f4_3i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl3 as usize * 4)
-                                let f4_3m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl3 as usize * 2)
-                                let f4_2i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl2 as usize * 4)
-                                let f4_2m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl2 as usize * 2)
-                                let f4_1i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl1 as usize * 4)
-                                let f4_1m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl1 as usize * 2)
-                                let sp4_1: i64 = sp + 1
-                                let sp4_2: i64 = sp + 2
-                                let se4_0: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_0 + layout.MBVH8_STACK_ENTRY_INDEX, f4_3i)
-                                mem.store_i32(se4_0 + layout.MBVH8_STACK_ENTRY_METADATA, f4_3m16 as u16 as i32)
-                                mem.store_f64(se4_0 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft3)
-                                let se4_1: usize = stk + sp4_1 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_1 + layout.MBVH8_STACK_ENTRY_INDEX, f4_2i)
-                                mem.store_i32(se4_1 + layout.MBVH8_STACK_ENTRY_METADATA, f4_2m16 as u16 as i32)
-                                mem.store_f64(se4_1 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft2)
-                                let se4_2: usize = stk + sp4_2 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_2 + layout.MBVH8_STACK_ENTRY_INDEX, f4_1i)
-                                mem.store_i32(se4_2 + layout.MBVH8_STACK_ENTRY_METADATA, f4_1m16 as u16 as i32)
-                                mem.store_f64(se4_2 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft1)
-                                let sp_p4: i64 = sp + 3
-                                next_idx = n4_i
-                                next_meta = n4_m
-                                sp_after = sp_p4
-                            } else {
-                                var em: u8 = mask
-                                var ek: i32 = 0
-                                var ek1: i32 = 0
-                                var si_o: i32 = 0
-                                loop {
-                                    let el8: u8 = ffi.cttz_i8(em, true)
-                                    let etv: f64 = mem.load_f64(t0_arr + el8 as i64 as usize * 8)
-                                    let ek64: i64 = ek as i64
-                                    mem.store_i32(sort_l + ek64 as usize * 4, el8 as i32)
-                                    mem.store_f64(sort_t + ek64 as usize * 8, etv)
-                                    ek1 = ek + 1
-                                    let em_n: u8 = em & (em - 1)
-                                    if em_n == 0 {
-                                        si_o = 1
-                                        break
-                                    }
-                                    em = em_n
-                                    ek = ek1
-                                }
-                                while !(si_o >= ek1) {
-                                    let so64: i64 = si_o as i64
-                                    let key_l: i32 = mem.load_i32(sort_l + so64 as usize * 4)
-                                    let key_t: f64 = mem.load_f64(sort_t + so64 as usize * 8)
-                                    let sj0: i32 = si_o - 1
-                                    var sj: i32 = sj0
-                                    while sj >= 0 {
-                                        let sj64: i64 = sj as i64
-                                        let jt: f64 = mem.load_f64(sort_t + sj64 as usize * 8)
-                                        if !(jt < key_t) {
-                                            break
-                                        }
-                                        let jl: i32 = mem.load_i32(sort_l + sj64 as usize * 4)
-                                        let sjp1: i64 = sj64 + 1
-                                        mem.store_i32(sort_l + sjp1 as usize * 4, jl)
-                                        mem.store_f64(sort_t + sjp1 as usize * 8, jt)
-                                        let sj_m1: i32 = sj - 1
-                                        sj = sj_m1
-                                    }
-                                    let ins64: i64 = (sj + 1) as i64
-                                    mem.store_i32(sort_l + ins64 as usize * 4, key_l)
-                                    mem.store_f64(sort_t + ins64 as usize * 8, key_t)
-                                    let si_o1: i32 = si_o + 1
-                                    si_o = si_o1
-                                }
-                                let n_push: i32 = ek1 - 1
-                                let nl: i32 = mem.load_i32(sort_l + n_push as i64 as usize * 4)
-                                let nl64: i64 = nl as i64
-                                let nm_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + nl64 as usize * 4)
-                                let nm_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + nl64 as usize * 2)
-                                let nm_m: i32 = nm_m16 as u16 as i32
-                                var pmk: i32 = 0
-                                var sp_pm: i64 = 0
-                                if nm_m == 1 {
-                                    let nm_np: usize = mbvh_nodes + nm_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                                    pmk = 0
-                                    sp_pm = sp
-                                } else {
-                                    if nm_m < 32768 {
-                                        let nm_va: usize = if nm_m >= 16384 { alpha_verts } else { tri8_verts }
-                                        let nm_vp: usize = nm_va + nm_i as i64 as usize * layout.TRI8_VERTS_SIZE
-                                        pmk = 0
-                                        sp_pm = sp
-                                    } else {
-                                        pmk = 0
-                                        sp_pm = sp
-                                    }
-                                }
-                                loop {
-                                    if pmk >= n_push {
-                                        next_idx = nm_i
-                                        next_meta = nm_m
-                                        sp_after = sp_pm
-                                        break
-                                    }
-                                    let pmk64: i64 = pmk as i64
-                                    let pl: i32 = mem.load_i32(sort_l + pmk64 as usize * 4)
-                                    let pt: f64 = mem.load_f64(sort_t + pmk64 as usize * 8)
-                                    let pl64: i64 = pl as i64
-                                    let ci: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + pl64 as usize * 4)
-                                    let cm16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + pl64 as usize * 2)
-                                    let se_pm: usize = stk + sp_pm as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                    mem.store_i32(se_pm + layout.MBVH8_STACK_ENTRY_INDEX, ci)
-                                    mem.store_i32(se_pm + layout.MBVH8_STACK_ENTRY_METADATA, cm16 as u16 as i32)
-                                    mem.store_f64(se_pm + layout.MBVH8_STACK_ENTRY_FAR_T, pt)
-                                    let sp_pm1: i64 = sp_pm + 1
-                                    let pmk1: i32 = pmk + 1
-                                    pmk = pmk1
-                                    sp_pm = sp_pm1
-                                }
-                            }
-                        }
+                    while order > 255 {
+                        let lane: usize = ffi.cttz_i8(order as u8, true) as usize
+                        let entry: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
+                        let id: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lane * 4)
+                        let meta: i32 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lane * 2) as u16 as i32
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_INDEX, id)
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_METADATA, meta)
+                        mem.store_f64(entry + layout.MBVH8_STACK_ENTRY_FAR_T, vec.at_f64x8(slab_t0, lane as i32))
+                        sp = sp + 1
+                        order = order >> 8
                     }
                 }
-                cur_idx = next_idx
-                cur_meta = next_meta
-                sp = sp_after
+                let first: usize = ffi.cttz_i8(order as u8, true) as usize
+                cur_idx = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + first * 4)
+                cur_meta = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + first * 2) as u16 as i32
                 continue
             }
             psp = sp
@@ -6532,7 +5788,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
                     codec.write_vec3f(hs_rd_p, rd)
                 }
                 mem.store_f64(hs_tm_p, cur_tm)
-                mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, tri_prep, hit_state, out_si)
+                mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si)
                 let ext_tm: f64 = mem.load_f64(hs_tm_p)
                 psp = sp
                 pop_cur_tm = ext_tm
@@ -6570,7 +5826,7 @@ fn mbvh8_intersect_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tm
                     if has_next {
                         let pf_t8p: usize = verts_arr + bi1 as i64 as usize * layout.TRI8_VERTS_SIZE
                     }
-                    let t8_tm_n: f64 = tri8_test_closest(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, vm8, kxyz, kx_u, ky_u, kz_u, vox, voy, voz, vnsx, vnsy, sz_s, t8_tm, pack, bvh, hit_state, dbl_scratch)
+                    let t8_tm_n: f64 = tri8_test_closest(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, vm8, kx_u, ky_u, kz_u, vox, voy, voz, vnsx, vnsy, t8_tm, pack, bvh, hit_state)
                     let rem_n: i32 = rem - 8
                     if has_next {
                         bi = bi1
@@ -6650,9 +5906,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(1024, 16)
-    let tri_prep: usize = mem.stack(layout.TRI_RAY_PREP_SIZE, 64)
     let cv_prep: usize = mem.stack(layout.CURVE_RAY_PREP_SIZE, 16)
-    let dbl_scratch: usize = mem.stack(192, 64)
     mem.store_usize(stack_p, inline_stk)
     mem.store_i64(cap_p, 128)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
@@ -6660,7 +5914,6 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     let hot_curves: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_CURVES)
     let alpha_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_VERTS)
     let hot_blps: usize = mem.load_usize(pack + layout.MBVH8_PACK_HOT_BLPS)
-    let prims: usize = mem.load_usize(bvh + layout.PBRT_BVH_PRIMS)
     let rox: f64 = ro.x
     let roy: f64 = ro.y
     let roz: f64 = ro.z
@@ -6696,24 +5949,16 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     let idx: f64 = inv_raw.x
     let idy: f64 = inv_raw.y
     let idz: f64 = inv_raw.z
-    let sz_s: f64 = inv_raw.w
     let inv_d4: rec.F64x4 = vec.with_f64x4_3(inv_raw, 0.0)
     let sx_t: f64 = rdx_t / rdz_t
     let sy_t: f64 = rdy_t / rdz_t
     let nsx_t: f64 = -sx_t
     let nsy_t: f64 = -sy_t
-    let kx: i64 = kx_f as u32 as i64
-    let ky: i64 = ky_f as u32 as i64
-    let kz: i64 = kz32 as u32 as i64
     let vox: rec.F64x8 = splat8(ox_t)
     let voy: rec.F64x8 = splat8(oy_t)
     let voz: rec.F64x8 = splat8(oz_t)
     let vnsx: rec.F64x8 = splat8(nsx_t)
     let vnsy: rec.F64x8 = splat8(nsy_t)
-    if prims != 0 {
-        let vsz_c: rec.F64x8 = splat8(sz_s)
-        store_tri_prep(tri_prep, kx, ky, kz, vox, voy, voz, vnsx, vnsy, vsz_c)
-    }
     let aidx: f64 = ffi.fabs_f64(idx)
     let aidy: f64 = ffi.fabs_f64(idy)
     let aidz: f64 = ffi.fabs_f64(idz)
@@ -6728,6 +5973,8 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     let cv_rl_p: usize = cv_prep + layout.CURVE_RAY_PREP_LENGTH
     let cv_ro_p: usize = cv_prep + layout.CURVE_RAY_PREP_ORIGIN
     let cv_rd_p: usize = cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION
+    codec.write_vec3f(cv_ro_p, ro)
+    codec.write_vec3f(cv_rd_p, rd)
     var cur_idx: i32 = 0
     var cur_meta: i32 = 1
     var sp: i64 = 0
@@ -6739,112 +5986,23 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
             let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, tmax)
             if mask != 0 {
-                var next_idx: i32 = 0
-                var next_meta: i32 = 0
-                var sp_after: i64 = 0
-                if (mask & (mask - 1)) == 0 {
-                    let l0_8: u8 = ffi.cttz_i8(mask, true)
-                    let l0_64: i64 = l0_8 as i64
-                    let c0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + l0_64 as usize * 4)
-                    let c0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + l0_64 as usize * 2)
-                    let c0_m: i32 = c0_m16 as u16 as i32
-                    next_idx = c0_i
-                    next_meta = c0_m
-                    sp_after = sp
-                } else {
+                var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
+                if order > 255 {
                     let stk: usize = mbvh8_stack_reserve(stack_p, cap_p, sp, layout.MBVH8_STACK_ENTRY_P_SIZE as i64)
-                    let meta_v: rec.I16x8 = codec.read_i16x8(mnode + layout.MBVH8_NODE_CHILD_META)
-                    let is_int_v: rec.Flagx8 = vec.eq_i16x8_to_flagx8(meta_v, rec.I16x8 { lane0: 1, lane1: 1, lane2: 1, lane3: 1, lane4: 1, lane5: 1, lane6: 1, lane7: 1 })
-                    let int_bits: u8 = vec.pack_flagx8(is_int_v)
-                    let int_hits: u8 = mask & int_bits
-                    let leaf_hits: u8 = mask & (int_bits ^ 255)
-                    if leaf_hits != 0 {
-                        let lf0_8: u8 = ffi.cttz_i8(leaf_hits, true)
-                        let lf0_64: i64 = lf0_8 as i64
-                        let lf0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lf0_64 as usize * 4)
-                        let lf0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lf0_64 as usize * 2)
-                        let lf0_m: i32 = lf0_m16 as u16 as i32
-                        let rem_lf: u8 = leaf_hits & (leaf_hits - 1)
-                        var sp_after_ih: i64 = 0
-                        if int_hits != 0 {
-                            var im: u8 = int_hits
-                            var sp_ih: i64 = sp
-                            loop {
-                                let il8: u8 = ffi.cttz_i8(im, true)
-                                let ii: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + il8 as i64 as usize * 4)
-                                let se_ih: usize = stk + sp_ih as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                                mem.store_i32(se_ih + layout.MBVH8_STACK_ENTRY_P_INDEX, ii)
-                                mem.store_i32(se_ih + layout.MBVH8_STACK_ENTRY_P_METADATA, 1)
-                                let sp_ih1: i64 = sp_ih + 1
-                                let im_n: u8 = im & (im - 1)
-                                if im_n == 0 {
-                                    sp_after_ih = sp_ih1
-                                    break
-                                }
-                                im = im_n
-                                sp_ih = sp_ih1
-                            }
-                        } else {
-                            sp_after_ih = sp
-                        }
-                        if rem_lf != 0 {
-                            var lm: u8 = rem_lf
-                            var sp_lf: i64 = sp_after_ih
-                            loop {
-                                let ll8: u8 = ffi.cttz_i8(lm, true)
-                                let ll64: i64 = ll8 as i64
-                                let li: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + ll64 as usize * 4)
-                                let lmv16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + ll64 as usize * 2)
-                                let se_lf: usize = stk + sp_lf as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                                mem.store_i32(se_lf + layout.MBVH8_STACK_ENTRY_P_INDEX, li)
-                                mem.store_i32(se_lf + layout.MBVH8_STACK_ENTRY_P_METADATA, lmv16 as u16 as i32)
-                                let sp_lf1: i64 = sp_lf + 1
-                                let lm_n: u8 = lm & (lm - 1)
-                                if lm_n != 0 {
-                                    lm = lm_n
-                                    sp_lf = sp_lf1
-                                    continue
-                                }
-                                next_idx = lf0_i
-                                next_meta = lf0_m
-                                sp_after = sp_lf1
-                                break
-                            }
-                        } else {
-                            next_idx = lf0_i
-                            next_meta = lf0_m
-                            sp_after = sp_after_ih
-                        }
-                    } else {
-                        let in0_8: u8 = ffi.cttz_i8(int_hits, true)
-                        let in0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + in0_8 as i64 as usize * 4)
-                        let in0_np: usize = mbvh_nodes + in0_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                        let rem_in: u8 = int_hits & (int_hits - 1)
-                        var rm: u8 = rem_in
-                        var sp_r: i64 = sp
-                        loop {
-                            let rl8: u8 = ffi.cttz_i8(rm, true)
-                            let ri: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + rl8 as i64 as usize * 4)
-                            let se_r: usize = stk + sp_r as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                            mem.store_i32(se_r + layout.MBVH8_STACK_ENTRY_P_INDEX, ri)
-                            mem.store_i32(se_r + layout.MBVH8_STACK_ENTRY_P_METADATA, 1)
-                            let sp_r1: i64 = sp_r + 1
-                            let rm_n: u8 = rm & (rm - 1)
-                            if rm_n != 0 {
-                                rm = rm_n
-                                sp_r = sp_r1
-                                continue
-                            }
-                            next_idx = in0_i
-                            next_meta = 1
-                            sp_after = sp_r1
-                            break
-                        }
+                    while order > 255 {
+                        let lane: usize = ffi.cttz_i8(order as u8, true) as usize
+                        let entry: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
+                        let id: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lane * 4)
+                        let meta: i32 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lane * 2) as u16 as i32
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_P_INDEX, id)
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_P_METADATA, meta)
+                        sp = sp + 1
+                        order = order >> 8
                     }
                 }
-                cur_idx = next_idx
-                cur_meta = next_meta
-                sp = sp_after
+                let first: usize = ffi.cttz_i8(order as u8, true) as usize
+                cur_idx = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + first * 4)
+                cur_meta = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + first * 2) as u16 as i32
                 continue
             }
             pop_cv_init = cv_init
@@ -6855,7 +6013,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                     codec.write_vec3f(cv_ro_p, ro)
                     codec.write_vec3f(cv_rd_p, rd)
                 }
-                let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tri_prep, tmax, cv_prep)
+                let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep)
                 if eh != 0 {
                     exit_dispatch = 0
                     break
@@ -6892,7 +6050,7 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                     if has_next {
                         let pf_t8p: usize = verts_arr + bi1 as i64 as usize * layout.TRI8_VERTS_SIZE
                     }
-                    let gh: i32 = tri8_test_any(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, vm8, kxyz, kx_u, ky_u, kz_u, vox, voy, voz, vnsx, vnsy, sz_s, tmax, pack, bvh, cv_prep, dbl_scratch)
+                    let gh: i32 = tri8_test_any(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, vm8, kx_u, ky_u, kz_u, vox, voy, voz, vnsx, vnsy, tmax, pack, bvh, cv_prep)
                     if gh != 0 {
                         exit_t8_loop = 0
                         break
@@ -6937,8 +6095,6 @@ fn mbvh8_intersect_p_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
 // Stackless closest-hit traversal for leaf-only triangle-free wide root (e.g. Disney Cloud)
 fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out_si: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
-    let t0_arr: usize = mem.stack(64, 32)
-    let keys: usize = mem.stack(128, 16)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
     let dv0: rec.F64x4 = rec.F64x4 { x: rd.x, y: 0.0, z: 0.0, w: 0.0 }
@@ -6972,85 +6128,19 @@ fn mbvh8_intersect_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     mem.store_f64(hit_state + layout.MBVH8_HIT_STATE_C_RL, 0.0)
     codec.write_vec3f(hit_state + layout.MBVH8_HIT_STATE_RO, ro)
     codec.write_vec3f(hit_state + layout.MBVH8_HIT_STATE_RD, rd)
-    var fin_tm: f64 = 0.0
-    if (mask & (mask - 1)) == 0 {
-        let l0_8: u8 = ffi.cttz_i8(mask, true)
-        let l0_64: i64 = l0_8 as i64
-        let c0_i: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + l0_64 as usize * 4)
-        let c0_m16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + l0_64 as usize * 2)
-        mem.store_f64(hs_tm_p, tmax_in)
-        mbvh8_leaf_ext_cold(c0_i, c0_m16 as u16 as i32, bvh, pack, 0, hit_state, out_si)
-        let tm_one: f64 = mem.load_f64(hs_tm_p)
-        fin_tm = tm_one
-    } else {
-        codec.write_f64x8(t0_arr, slab_t0)
-        var em: u8 = mask
-        var ek: i32 = 0
-        var ek1: i32 = 0
-        var si_o: i32 = 0
-        loop {
-            let el8: u8 = ffi.cttz_i8(em, true)
-            let el64: i64 = el8 as i64
-            let etv: f64 = mem.load_f64(t0_arr + el64 as usize * 8)
-            let es: rec.WideKey = vec.shl_key(rec.WideKey { lo: mem.f64_bits(etv) as i64, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-            let ekey: rec.WideKey = vec.or_key(es, rec.WideKey { lo: el64, hi: 0 })
-            codec.write_wide_key(keys + ek as i64 as usize * 16, ekey)
-            ek1 = ek + 1
-            let em_n: u8 = em & (em - 1)
-            if em_n == 0 {
-                si_o = 1
-                break
-            }
-            em = em_n
-            ek = ek1
-        }
-        var vi: i32 = 0
-        var cur_tm: f64 = 0.0
-        loop {
-            if si_o >= ek1 {
-                vi = 0
-                cur_tm = tmax_in
-                break
-            }
-            let kv: rec.WideKey = codec.read_wide_key(keys + si_o as i64 as usize * 16)
-            let sj0: i32 = si_o - 1
-            var sj: i32 = sj0
-            while sj >= 0 {
-                let sj64: i64 = sj as i64
-                let jkv: rec.WideKey = codec.read_wide_key(keys + sj64 as usize * 16)
-                if !vec.greater_key(jkv, kv) {
-                    break
-                }
-                codec.write_wide_key(keys + (sj64 + 1) as usize * 16, jkv)
-                let sj_m1: i32 = sj - 1
-                sj = sj_m1
-            }
-            codec.write_wide_key(keys + (sj + 1) as i64 as usize * 16, kv)
-            let si_o1: i32 = si_o + 1
-            si_o = si_o1
-        }
-        loop {
-            if vi >= ek1 {
-                fin_tm = cur_tm
-                break
-            }
-            let vkey: rec.WideKey = codec.read_wide_key(keys + vi as i64 as usize * 16)
-            let vt: f64 = mem.f64_from_bits((vec.lshr_key(vkey, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-            if vt > cur_tm {
-                fin_tm = cur_tm
-                break
-            }
-            let vl: i64 = (vec.and_key(vkey, rec.WideKey { lo: 7, hi: 0 })).lo
-            let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + vl as usize * 4)
-            let cm16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + vl as usize * 2)
-            mem.store_f64(hs_tm_p, cur_tm)
-            mbvh8_leaf_ext_cold(ci, cm16 as u16 as i32, bvh, pack, 0, hit_state, out_si)
-            let next_tm: f64 = mem.load_f64(hs_tm_p)
-            let vi1: i32 = vi + 1
-            vi = vi1
-            cur_tm = next_tm
-        }
+    var order: u64 = intersection.active_children(mbvh_nodes, mask, intersection.octant(rd))
+    var cur_tm: f64 = tmax_in
+    while order != 0 {
+        let vl: i64 = ffi.cttz_i8(order as u8, true) as i64
+        order = order >> 8
+        if vec.at_f64x8(slab_t0, vl as i32) > cur_tm { continue }
+        let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + vl as usize * 4)
+        let cm: i32 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + vl as usize * 2) as u16 as i32
+        mem.store_f64(hs_tm_p, cur_tm)
+        mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si)
+        cur_tm = mem.load_f64(hs_tm_p)
     }
+    let fin_tm: f64 = cur_tm
     let fin_wk: i32 = mem.load_i32(hs_wk_p)
     if fin_wk == 2 {
         let curves_fin: usize = mem.load_usize(bvh + layout.PBRT_BVH_CURVES)
@@ -7103,21 +6193,21 @@ fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd:
     mem.store_f64(cv_prep + layout.CURVE_RAY_PREP_LENGTH, 0.0)
     codec.write_vec3f(cv_prep + layout.CURVE_RAY_PREP_ORIGIN, ro)
     codec.write_vec3f(cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION, rd)
-    var m: u8 = mask
+    var order: u64 = intersection.active_children(mbvh_nodes, mask, intersection.octant(rd))
     var exit_loop: i32 = 0
     loop {
-        let l8: u8 = ffi.cttz_i8(m, true)
+        let l8: u8 = ffi.cttz_i8(order as u8, true)
         let l64: i64 = l8 as i64
         let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + l64 as usize * 4)
         let cm16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + l64 as usize * 2)
-        let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm16 as u16 as i32, bvh, pack, 0, tmax, cv_prep)
+        let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm16 as u16 as i32, bvh, pack, tmax, cv_prep)
         if eh != 0 {
             exit_loop = 0
             break
         }
-        let m_n: u8 = m & (m - 1)
+        let m_n: u64 = order >> 8
         if m_n != 0 {
-            m = m_n
+            order = m_n
             continue
         }
         exit_loop = 1
@@ -7129,11 +6219,7 @@ fn mbvh8_intersect_p_leaf_root_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd:
 // Stackless closest-hit traversal for leaf-only wide root containing triangles (e.g. small instanced BLAS)
 fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, out_si: usize) -> i32 {
     let resolved_curve: usize = mem.stack(layout.PBRT_CURVE_SIZE, 8)
-    let t0_arr: usize = mem.stack(64, 32)
-    let keys: usize = mem.stack(128, 16)
-    let tri_prep: usize = mem.stack(layout.TRI_RAY_PREP_SIZE, 64)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
-    let dbl_scratch: usize = mem.stack(192, 64)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
     let dx: f64 = rd.x
     let dy: f64 = rd.y
@@ -7163,7 +6249,6 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
     }
     let tri8_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_TRI8_VERTS)
     let alpha_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_VERTS)
-    let prims: usize = mem.load_usize(bvh + layout.PBRT_BVH_PRIMS)
     let ax: f64 = ffi.fabs_f64(dx)
     let ay: f64 = ffi.fabs_f64(dy)
     let az: f64 = ffi.fabs_f64(dz)
@@ -7176,16 +6261,12 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
     let kx_f: i32 = if kx0 == 3 { 0 } else { kx0 }
     let ky0: i32 = kx_f + 1
     let ky_f: i32 = if ky0 == 3 { 0 } else { ky0 }
-    let ky_sh: i32 = ky_f << 2
-    let kz_sh: i32 = kz32 << 4
-    let kxyz: i32 = (kx_f | ky_sh) | kz_sh
     let rdx_t: f64 = v3_axis(rd, kx_f)
     let rdy_t: f64 = v3_axis(rd, ky_f)
     let ox_t: f64 = v3_axis(ro, kx_f)
     let oy_t: f64 = v3_axis(ro, ky_f)
     let oz_t: f64 = v3_axis(ro, kz32)
     let rdz_t: f64 = v3_axis(rd, kz32)
-    let sz_s: f64 = vec.at_f64x4(inv_raw, kz32 as i32)
     let sx_t: f64 = rdx_t / rdz_t
     let sy_t: f64 = rdy_t / rdz_t
     let nsx_t: f64 = -sx_t
@@ -7198,84 +6279,23 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
     let voz: rec.F64x8 = splat8(oz_t)
     let vnsx: rec.F64x8 = splat8(nsx_t)
     let vnsy: rec.F64x8 = splat8(nsy_t)
-    if prims != 0 {
-        let vsz_c: rec.F64x8 = splat8(sz_s)
-        store_tri_prep(tri_prep, kx, ky, kz, vox, voy, voz, vnsx, vnsy, vsz_c)
-    }
     let hs_tm_p: usize = hit_state + layout.MBVH8_HIT_STATE_TMAX
     let hs_wk_p: usize = hit_state + layout.MBVH8_HIT_STATE_WIN_KIND
     let hs_ht_p: usize = hit_state + layout.MBVH8_HIT_STATE_HIT
     let hs_rl_p: usize = hit_state + layout.MBVH8_HIT_STATE_C_RL
     let hs_ro_p: usize = hit_state + layout.MBVH8_HIT_STATE_RO
     let hs_rd_p: usize = hit_state + layout.MBVH8_HIT_STATE_RD
+    codec.write_vec3f(hs_ro_p, ro)
+    codec.write_vec3f(hs_rd_p, rd)
     mem.store_i32(hs_wk_p, 0)
     mem.store_i32(hs_ht_p, 0)
-    var n_vis: i32 = 0
-    var vi: i32 = 0
-    var cur_tm: f64 = 0.0
+    var order: u64 = intersection.active_children(mbvh_nodes, mask, intersection.octant(rd))
+    var cur_tm: f64 = tmax_in
     var hs_ray_init: bool = false
-    if (mask & (mask - 1)) == 0 {
-        let l0_8: u8 = ffi.cttz_i8(mask, true)
-        codec.write_wide_key(keys, rec.WideKey { lo: l0_8 as i64, hi: 0 })
-        n_vis = 1
-        vi = 0
-        cur_tm = tmax_in
-        hs_ray_init = false
-    } else {
-        codec.write_f64x8(t0_arr, slab_t0)
-        var em: u8 = mask
-        var ek: i32 = 0
-        var ek1: i32 = 0
-        var si_o: i32 = 0
-        loop {
-            let el8: u8 = ffi.cttz_i8(em, true)
-            let el64: i64 = el8 as i64
-            let etv: f64 = mem.load_f64(t0_arr + el64 as usize * 8)
-            let es: rec.WideKey = vec.shl_key(rec.WideKey { lo: mem.f64_bits(etv) as i64, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-            let ekey: rec.WideKey = vec.or_key(es, rec.WideKey { lo: el64, hi: 0 })
-            codec.write_wide_key(keys + ek as i64 as usize * 16, ekey)
-            ek1 = ek + 1
-            let em_n: u8 = em & (em - 1)
-            if em_n == 0 {
-                si_o = 1
-                break
-            }
-            em = em_n
-            ek = ek1
-        }
-        loop {
-            if si_o >= ek1 {
-                n_vis = ek1
-                vi = 0
-                cur_tm = tmax_in
-                hs_ray_init = false
-                break
-            }
-            let kv: rec.WideKey = codec.read_wide_key(keys + si_o as i64 as usize * 16)
-            let sj0: i32 = si_o - 1
-            var sj: i32 = sj0
-            while sj >= 0 {
-                let sj64: i64 = sj as i64
-                let jkv: rec.WideKey = codec.read_wide_key(keys + sj64 as usize * 16)
-                if !vec.greater_key(jkv, kv) {
-                    break
-                }
-                codec.write_wide_key(keys + (sj64 + 1) as usize * 16, jkv)
-                let sj_m1: i32 = sj - 1
-                sj = sj_m1
-            }
-            codec.write_wide_key(keys + (sj + 1) as i64 as usize * 16, kv)
-            let si_o1: i32 = si_o + 1
-            si_o = si_o1
-        }
-    }
-    while !(vi >= n_vis) {
-        let vkey: rec.WideKey = codec.read_wide_key(keys + vi as i64 as usize * 16)
-        let vt: f64 = mem.f64_from_bits((vec.lshr_key(vkey, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-        if vt > cur_tm {
-            break
-        }
-        let vl: i64 = (vec.and_key(vkey, rec.WideKey { lo: 7, hi: 0 })).lo
+    while order != 0 {
+        let vl: i64 = ffi.cttz_i8(order as u8, true) as i64
+        order = order >> 8
+        if vec.at_f64x8(slab_t0, vl as i32) > cur_tm { continue }
         let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + vl as usize * 4)
         let cm16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + vl as usize * 2)
         let cm: i32 = cm16 as u16 as i32
@@ -7288,7 +6308,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
                 codec.write_vec3f(hs_rd_p, rd)
             }
             mem.store_f64(hs_tm_p, cur_tm)
-            mbvh8_leaf_ext_cold(ci, cm, bvh, pack, tri_prep, hit_state, out_si)
+            mbvh8_leaf_ext_cold(ci, cm, bvh, pack, hit_state, out_si)
             let ext_tm: f64 = mem.load_f64(hs_tm_p)
             next_tm = ext_tm
             next_ri = true
@@ -7314,7 +6334,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
             }
             loop {
                 let has_next: bool = rem > 8
-                let t8_tm_n: f64 = tri8_test_closest(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, ((1 << (if has_next { 8 } else { rem })) - 1) as u8, kxyz, kx, ky, kz, vox, voy, voz, vnsx, vnsy, sz_s, t8_tm, pack, bvh, hit_state, dbl_scratch)
+                let t8_tm_n: f64 = tri8_test_closest(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, ((1 << (if has_next { 8 } else { rem })) - 1) as u8, kx, ky, kz, vox, voy, voz, vnsx, vnsy, t8_tm, pack, bvh, hit_state)
                 let bi1: i32 = bi + 1
                 let rem_n: i32 = rem - 8
                 if !has_next {
@@ -7327,8 +6347,6 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
                 t8_tm = t8_tm_n
             }
         }
-        let vi1: i32 = vi + 1
-        vi = vi1
         cur_tm = next_tm
         hs_ray_init = next_ri
     }
@@ -7362,9 +6380,7 @@ fn mbvh8_intersect_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec
 
 // Stackless shadow traversal for leaf-only wide root containing triangles
 fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64) -> i32 {
-    let tri_prep: usize = mem.stack(layout.TRI_RAY_PREP_SIZE, 64)
     let cv_prep: usize = mem.stack(layout.CURVE_RAY_PREP_SIZE, 16)
-    let dbl_scratch: usize = mem.stack(192, 64)
     let mbvh_nodes: usize = mem.load_usize(pack + layout.MBVH8_PACK_MBVH_NODES)
     let dx: f64 = rd.x
     let dy: f64 = rd.y
@@ -7392,7 +6408,6 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     }
     let tri8_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_TRI8_VERTS)
     let alpha_verts: usize = mem.load_usize(pack + layout.MBVH8_PACK_ALPHA_VERTS)
-    let prims: usize = mem.load_usize(bvh + layout.PBRT_BVH_PRIMS)
     let ax: f64 = ffi.fabs_f64(dx)
     let ay: f64 = ffi.fabs_f64(dy)
     let az: f64 = ffi.fabs_f64(dz)
@@ -7405,16 +6420,12 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     let kx_f: i32 = if kx0 == 3 { 0 } else { kx0 }
     let ky0: i32 = kx_f + 1
     let ky_f: i32 = if ky0 == 3 { 0 } else { ky0 }
-    let ky_sh: i32 = ky_f << 2
-    let kz_sh: i32 = kz32 << 4
-    let kxyz: i32 = (kx_f | ky_sh) | kz_sh
     let rdx_t: f64 = v3_axis(rd, kx_f)
     let rdy_t: f64 = v3_axis(rd, ky_f)
     let ox_t: f64 = v3_axis(ro, kx_f)
     let oy_t: f64 = v3_axis(ro, ky_f)
     let oz_t: f64 = v3_axis(ro, kz32)
     let rdz_t: f64 = v3_axis(rd, kz32)
-    let sz_s: f64 = vec.at_f64x4(inv_raw, kz32 as i32)
     let sx_t: f64 = rdx_t / rdz_t
     let sy_t: f64 = rdy_t / rdz_t
     let nsx_t: f64 = -sx_t
@@ -7427,18 +6438,16 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
     let voz: rec.F64x8 = splat8(oz_t)
     let vnsx: rec.F64x8 = splat8(nsx_t)
     let vnsy: rec.F64x8 = splat8(nsy_t)
-    if prims != 0 {
-        let vsz_c: rec.F64x8 = splat8(sz_s)
-        store_tri_prep(tri_prep, kx, ky, kz, vox, voy, voz, vnsx, vnsy, vsz_c)
-    }
     let cv_rl_p: usize = cv_prep + layout.CURVE_RAY_PREP_LENGTH
     let cv_ro_p: usize = cv_prep + layout.CURVE_RAY_PREP_ORIGIN
     let cv_rd_p: usize = cv_prep + layout.CURVE_RAY_PREP_RAY_DIRECTION
-    var m: u8 = mask
+    codec.write_vec3f(cv_ro_p, ro)
+    codec.write_vec3f(cv_rd_p, rd)
+    var order: u64 = intersection.active_children(mbvh_nodes, mask, intersection.octant(rd))
     var cv_init: bool = false
     var exit_loop: i32 = 0
     loop {
-        let l8: u8 = ffi.cttz_i8(m, true)
+        let l8: u8 = ffi.cttz_i8(order as u8, true)
         let l64: i64 = l8 as i64
         let ci: i32 = mem.load_i32(mbvh_nodes + layout.MBVH8_NODE_CHILD_IDX + l64 as usize * 4)
         let cm16: i16 = mem.load_i16(mbvh_nodes + layout.MBVH8_NODE_CHILD_META + l64 as usize * 2)
@@ -7450,7 +6459,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
                 codec.write_vec3f(cv_ro_p, ro)
                 codec.write_vec3f(cv_rd_p, rd)
             }
-            let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm, bvh, pack, tri_prep, tmax, cv_prep)
+            let eh: i32 = mbvh8_leaf_ext_p_cold(ci, cm, bvh, pack, tmax, cv_prep)
             if eh != 0 {
                 exit_loop = 0
                 break
@@ -7476,7 +6485,7 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
             var exit_t8_loop: i32 = 0
             loop {
                 let has_next: bool = rem > 8
-                let gh: i32 = tri8_test_any(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, ((1 << (if has_next { 8 } else { rem })) - 1) as u8, kxyz, kx, ky, kz, vox, voy, voz, vnsx, vnsy, sz_s, tmax, pack, bvh, cv_prep, dbl_scratch)
+                let gh: i32 = tri8_test_any(verts_arr + bi as i64 as usize * layout.TRI8_VERTS_SIZE, bi, is_alpha, ((1 << (if has_next { 8 } else { rem })) - 1) as u8, kx, ky, kz, vox, voy, voz, vnsx, vnsy, tmax, pack, bvh, cv_prep)
                 if gh != 0 {
                     exit_t8_loop = 0
                     break
@@ -7497,12 +6506,12 @@ fn mbvh8_intersect_p_leaf_root_tri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: r
                 break
             }
         }
-        let m_n: u8 = m & (m - 1)
+        let m_n: u64 = order >> 8
         if m_n == 0 {
             exit_loop = 1
             break
         }
-        m = m_n
+        order = m_n
         cv_init = cv_init_n
     }
     return (exit_loop == 0) as i32
@@ -7514,9 +6523,6 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
     let stack_p: usize = mem.stack(8, 8)
     let cap_p: usize = mem.stack(8, 8)
     let inline_stk: usize = mem.stack(2048, 16)
-    let t0_arr: usize = mem.stack(64, 32)
-    let sort_l: usize = mem.stack(32, 16)
-    let sort_t: usize = mem.stack(64, 16)
     let hit_state: usize = mem.stack(layout.MBVH8_HIT_STATE_SIZE, 16)
     mem.store_usize(stack_p, inline_stk)
     mem.store_i64(cap_p, 128)
@@ -7563,277 +6569,24 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
             let mask: u8 = sr.mask
             let slab_t0: rec.F64x8 = sr.t_near
             if mask != 0 {
-                let cnt: u8 = ffi.ctpop_i8(mask)
-                var next_idx: i32 = 0
-                var next_meta: i32 = 0
-                var sp_after: i64 = 0
-                if cnt == 1 {
-                    let l0_1: u8 = ffi.cttz_i8(mask, true)
-                    let l0_64: i64 = l0_1 as i64
-                    let c0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + l0_64 as usize * 4)
-                    let c0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + l0_64 as usize * 2)
-                    let c0_m: i32 = c0_m16 as u16 as i32
-                    next_idx = c0_i
-                    next_meta = c0_m
-                    sp_after = sp
-                } else {
+                var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
+                if order > 255 {
                     let stk: usize = mbvh8_stack_reserve(stack_p, cap_p, sp, layout.MBVH8_STACK_ENTRY_SIZE as i64)
-                    codec.write_f64x8(t0_arr, slab_t0)
-                    if cnt == 2 {
-                        let la8: u8 = ffi.cttz_i8(mask, true)
-                        let lb8: u8 = ffi.cttz_i8(mask & (mask - 1), true)
-                        let la: i64 = la8 as i64
-                        let lb: i64 = lb8 as i64
-                        let ta: f64 = mem.load_f64(t0_arr + la as usize * 8)
-                        let tb: f64 = mem.load_f64(t0_arr + lb as usize * 8)
-                        let a_far: bool = ta > tb
-                        let near_l: i64 = if a_far { lb } else { la }
-                        let far_l: i64 = if a_far { la } else { lb }
-                        let far_t: f64 = if a_far { ta } else { tb }
-                        let cn_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + near_l as usize * 4)
-                        let cn_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + near_l as usize * 2)
-                        let cn_m: i32 = cn_m16 as u16 as i32
-                        let cf_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + far_l as usize * 4)
-                        let cf_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + far_l as usize * 2)
-                        let cf_m: i32 = cf_m16 as u16 as i32
-                        if cn_m == 1 {
-                            let cn_np: usize = mbvh_nodes + cn_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                        }
-                        let se2: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                        mem.store_i32(se2 + layout.MBVH8_STACK_ENTRY_INDEX, cf_i)
-                        mem.store_i32(se2 + layout.MBVH8_STACK_ENTRY_METADATA, cf_m)
-                        mem.store_f64(se2 + layout.MBVH8_STACK_ENTRY_FAR_T, far_t)
-                        let sp_p2: i64 = sp + 1
-                        next_idx = cn_i
-                        next_meta = cn_m
-                        sp_after = sp_p2
-                    } else {
-                        if cnt == 3 {
-                            let h3_l0_8: u8 = ffi.cttz_i8(mask, true)
-                            let h3_r1: u8 = mask & (mask - 1)
-                            let h3_l1_8: u8 = ffi.cttz_i8(h3_r1, true)
-                            let h3_l2_8: u8 = ffi.cttz_i8(h3_r1 & (h3_r1 - 1), true)
-                            let h3_l0: i64 = h3_l0_8 as i64
-                            let h3_l1: i64 = h3_l1_8 as i64
-                            let h3_l2: i64 = h3_l2_8 as i64
-                            let h3_t0: f64 = mem.load_f64(t0_arr + h3_l0 as usize * 8)
-                            let h3_t1: f64 = mem.load_f64(t0_arr + h3_l1 as usize * 8)
-                            let h3_t2: f64 = mem.load_f64(t0_arr + h3_l2 as usize * 8)
-                            let h3_b0: i64 = mem.f64_bits(h3_t0) as i64
-                            let h3_b1: i64 = mem.f64_bits(h3_t1) as i64
-                            let h3_b2: i64 = mem.f64_bits(h3_t2) as i64
-                            let h3_s0: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b0, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_s1: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b1, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_s2: rec.WideKey = vec.shl_key(rec.WideKey { lo: h3_b2, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                            let h3_k0: rec.WideKey = vec.or_key(h3_s0, rec.WideKey { lo: h3_l0, hi: 0 })
-                            let h3_k1: rec.WideKey = vec.or_key(h3_s1, rec.WideKey { lo: h3_l1, hi: 0 })
-                            let h3_k2: rec.WideKey = vec.or_key(h3_s2, rec.WideKey { lo: h3_l2, hi: 0 })
-                            let h3_a0: rec.WideKey = vec.umin_key(h3_k0, h3_k1)
-                            let h3_a1: rec.WideKey = vec.umax_key(h3_k0, h3_k1)
-                            let h3_b1k: rec.WideKey = vec.umin_key(h3_a1, h3_k2)
-                            let h3_sk2: rec.WideKey = vec.umax_key(h3_a1, h3_k2)
-                            let h3_sk0: rec.WideKey = vec.umin_key(h3_a0, h3_b1k)
-                            let h3_sk1: rec.WideKey = vec.umax_key(h3_a0, h3_b1k)
-                            let h3_nlw: rec.WideKey = vec.and_key(h3_sk0, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_mlw: rec.WideKey = vec.and_key(h3_sk1, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_flw: rec.WideKey = vec.and_key(h3_sk2, rec.WideKey { lo: 7, hi: 0 })
-                            let h3_nl: i64 = h3_nlw.lo
-                            let h3_ml: i64 = h3_mlw.lo
-                            let h3_fl: i64 = h3_flw.lo
-                            let h3_mt: f64 = mem.f64_from_bits((vec.lshr_key(h3_sk1, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                            let h3_ft: f64 = mem.f64_from_bits((vec.lshr_key(h3_sk2, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                            let n3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_nl as usize * 4)
-                            let n3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_nl as usize * 2)
-                            let n3_m: i32 = n3_m16 as u16 as i32
-                            if n3_m == 1 {
-                                let n3_np: usize = mbvh_nodes + n3_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                            }
-                            let f3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_fl as usize * 4)
-                            let f3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_fl as usize * 2)
-                            let m3_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h3_ml as usize * 4)
-                            let m3_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h3_ml as usize * 2)
-                            let sp3_1: i64 = sp + 1
-                            let se3_0: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                            mem.store_i32(se3_0 + layout.MBVH8_STACK_ENTRY_INDEX, f3_i)
-                            mem.store_i32(se3_0 + layout.MBVH8_STACK_ENTRY_METADATA, f3_m16 as u16 as i32)
-                            mem.store_f64(se3_0 + layout.MBVH8_STACK_ENTRY_FAR_T, h3_ft)
-                            let se3_1: usize = stk + sp3_1 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                            mem.store_i32(se3_1 + layout.MBVH8_STACK_ENTRY_INDEX, m3_i)
-                            mem.store_i32(se3_1 + layout.MBVH8_STACK_ENTRY_METADATA, m3_m16 as u16 as i32)
-                            mem.store_f64(se3_1 + layout.MBVH8_STACK_ENTRY_FAR_T, h3_mt)
-                            let sp_p3: i64 = sp + 2
-                            next_idx = n3_i
-                            next_meta = n3_m
-                            sp_after = sp_p3
-                        } else {
-                            if cnt == 4 {
-                                let h4_l0_8: u8 = ffi.cttz_i8(mask, true)
-                                let h4_r1: u8 = mask & (mask - 1)
-                                let h4_l1_8: u8 = ffi.cttz_i8(h4_r1, true)
-                                let h4_r2: u8 = h4_r1 & (h4_r1 - 1)
-                                let h4_l2_8: u8 = ffi.cttz_i8(h4_r2, true)
-                                let h4_l3_8: u8 = ffi.cttz_i8(h4_r2 & (h4_r2 - 1), true)
-                                let h4_l0: i64 = h4_l0_8 as i64
-                                let h4_l1: i64 = h4_l1_8 as i64
-                                let h4_l2: i64 = h4_l2_8 as i64
-                                let h4_l3: i64 = h4_l3_8 as i64
-                                let h4_t0: f64 = mem.load_f64(t0_arr + h4_l0 as usize * 8)
-                                let h4_t1: f64 = mem.load_f64(t0_arr + h4_l1 as usize * 8)
-                                let h4_t2: f64 = mem.load_f64(t0_arr + h4_l2 as usize * 8)
-                                let h4_t3: f64 = mem.load_f64(t0_arr + h4_l3 as usize * 8)
-                                let h4_b0: i64 = mem.f64_bits(h4_t0) as i64
-                                let h4_b1: i64 = mem.f64_bits(h4_t1) as i64
-                                let h4_b2: i64 = mem.f64_bits(h4_t2) as i64
-                                let h4_b3: i64 = mem.f64_bits(h4_t3) as i64
-                                let h4_s0: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b0, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s1: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b1, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s2: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b2, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_s3: rec.WideKey = vec.shl_key(rec.WideKey { lo: h4_b3, hi: 0 }, rec.WideKey { lo: 3, hi: 0 })
-                                let h4_k0: rec.WideKey = vec.or_key(h4_s0, rec.WideKey { lo: h4_l0, hi: 0 })
-                                let h4_k1: rec.WideKey = vec.or_key(h4_s1, rec.WideKey { lo: h4_l1, hi: 0 })
-                                let h4_k2: rec.WideKey = vec.or_key(h4_s2, rec.WideKey { lo: h4_l2, hi: 0 })
-                                let h4_k3: rec.WideKey = vec.or_key(h4_s3, rec.WideKey { lo: h4_l3, hi: 0 })
-                                let h4_a0: rec.WideKey = vec.umin_key(h4_k0, h4_k1)
-                                let h4_a1: rec.WideKey = vec.umax_key(h4_k0, h4_k1)
-                                let h4_a2: rec.WideKey = vec.umin_key(h4_k2, h4_k3)
-                                let h4_a3: rec.WideKey = vec.umax_key(h4_k2, h4_k3)
-                                let h4_sk0: rec.WideKey = vec.umin_key(h4_a0, h4_a2)
-                                let h4_c2: rec.WideKey = vec.umax_key(h4_a0, h4_a2)
-                                let h4_c1: rec.WideKey = vec.umin_key(h4_a1, h4_a3)
-                                let h4_sk3: rec.WideKey = vec.umax_key(h4_a1, h4_a3)
-                                let h4_sk1: rec.WideKey = vec.umin_key(h4_c1, h4_c2)
-                                let h4_sk2: rec.WideKey = vec.umax_key(h4_c1, h4_c2)
-                                let h4_nl0w: rec.WideKey = vec.and_key(h4_sk0, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl1w: rec.WideKey = vec.and_key(h4_sk1, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl2w: rec.WideKey = vec.and_key(h4_sk2, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl3w: rec.WideKey = vec.and_key(h4_sk3, rec.WideKey { lo: 7, hi: 0 })
-                                let h4_nl0: i64 = h4_nl0w.lo
-                                let h4_nl1: i64 = h4_nl1w.lo
-                                let h4_nl2: i64 = h4_nl2w.lo
-                                let h4_nl3: i64 = h4_nl3w.lo
-                                let h4_ft1: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk1, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let h4_ft2: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk2, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let h4_ft3: f64 = mem.f64_from_bits((vec.lshr_key(h4_sk3, rec.WideKey { lo: 3, hi: 0 })).lo as u64)
-                                let n4_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl0 as usize * 4)
-                                let n4_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl0 as usize * 2)
-                                let n4_m: i32 = n4_m16 as u16 as i32
-                                if n4_m == 1 {
-                                    let n4_np: usize = mbvh_nodes + n4_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                                }
-                                let f4_3i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl3 as usize * 4)
-                                let f4_3m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl3 as usize * 2)
-                                let f4_2i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl2 as usize * 4)
-                                let f4_2m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl2 as usize * 2)
-                                let f4_1i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + h4_nl1 as usize * 4)
-                                let f4_1m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + h4_nl1 as usize * 2)
-                                let sp4_1: i64 = sp + 1
-                                let sp4_2: i64 = sp + 2
-                                let se4_0: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_0 + layout.MBVH8_STACK_ENTRY_INDEX, f4_3i)
-                                mem.store_i32(se4_0 + layout.MBVH8_STACK_ENTRY_METADATA, f4_3m16 as u16 as i32)
-                                mem.store_f64(se4_0 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft3)
-                                let se4_1: usize = stk + sp4_1 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_1 + layout.MBVH8_STACK_ENTRY_INDEX, f4_2i)
-                                mem.store_i32(se4_1 + layout.MBVH8_STACK_ENTRY_METADATA, f4_2m16 as u16 as i32)
-                                mem.store_f64(se4_1 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft2)
-                                let se4_2: usize = stk + sp4_2 as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                mem.store_i32(se4_2 + layout.MBVH8_STACK_ENTRY_INDEX, f4_1i)
-                                mem.store_i32(se4_2 + layout.MBVH8_STACK_ENTRY_METADATA, f4_1m16 as u16 as i32)
-                                mem.store_f64(se4_2 + layout.MBVH8_STACK_ENTRY_FAR_T, h4_ft1)
-                                let sp_p4: i64 = sp + 3
-                                next_idx = n4_i
-                                next_meta = n4_m
-                                sp_after = sp_p4
-                            } else {
-                                var em: u8 = mask
-                                var ek: i32 = 0
-                                var ek1: i32 = 0
-                                var si_o: i32 = 0
-                                loop {
-                                    let el8: u8 = ffi.cttz_i8(em, true)
-                                    let etv: f64 = mem.load_f64(t0_arr + el8 as i64 as usize * 8)
-                                    let ek64: i64 = ek as i64
-                                    mem.store_i32(sort_l + ek64 as usize * 4, el8 as i32)
-                                    mem.store_f64(sort_t + ek64 as usize * 8, etv)
-                                    ek1 = ek + 1
-                                    let em_n: u8 = em & (em - 1)
-                                    if em_n == 0 {
-                                        si_o = 1
-                                        break
-                                    }
-                                    em = em_n
-                                    ek = ek1
-                                }
-                                while !(si_o >= ek1) {
-                                    let so64: i64 = si_o as i64
-                                    let key_l: i32 = mem.load_i32(sort_l + so64 as usize * 4)
-                                    let key_t: f64 = mem.load_f64(sort_t + so64 as usize * 8)
-                                    let sj0: i32 = si_o - 1
-                                    var sj: i32 = sj0
-                                    while sj >= 0 {
-                                        let sj64: i64 = sj as i64
-                                        let jt: f64 = mem.load_f64(sort_t + sj64 as usize * 8)
-                                        if !(jt < key_t) {
-                                            break
-                                        }
-                                        let jl: i32 = mem.load_i32(sort_l + sj64 as usize * 4)
-                                        let sjp1: i64 = sj64 + 1
-                                        mem.store_i32(sort_l + sjp1 as usize * 4, jl)
-                                        mem.store_f64(sort_t + sjp1 as usize * 8, jt)
-                                        let sj_m1: i32 = sj - 1
-                                        sj = sj_m1
-                                    }
-                                    let ins64: i64 = (sj + 1) as i64
-                                    mem.store_i32(sort_l + ins64 as usize * 4, key_l)
-                                    mem.store_f64(sort_t + ins64 as usize * 8, key_t)
-                                    let si_o1: i32 = si_o + 1
-                                    si_o = si_o1
-                                }
-                                let n_push: i32 = ek1 - 1
-                                let nl: i32 = mem.load_i32(sort_l + n_push as i64 as usize * 4)
-                                let nl64: i64 = nl as i64
-                                let nm_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + nl64 as usize * 4)
-                                let nm_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + nl64 as usize * 2)
-                                let nm_m: i32 = nm_m16 as u16 as i32
-                                var pmk: i32 = 0
-                                var sp_pm: i64 = 0
-                                if nm_m == 1 {
-                                    let nm_np: usize = mbvh_nodes + nm_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                                    pmk = 0
-                                    sp_pm = sp
-                                } else {
-                                    pmk = 0
-                                    sp_pm = sp
-                                }
-                                loop {
-                                    if pmk >= n_push {
-                                        next_idx = nm_i
-                                        next_meta = nm_m
-                                        sp_after = sp_pm
-                                        break
-                                    }
-                                    let pmk64: i64 = pmk as i64
-                                    let pl: i32 = mem.load_i32(sort_l + pmk64 as usize * 4)
-                                    let pt: f64 = mem.load_f64(sort_t + pmk64 as usize * 8)
-                                    let pl64: i64 = pl as i64
-                                    let ci: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + pl64 as usize * 4)
-                                    let cm16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + pl64 as usize * 2)
-                                    let se_pm: usize = stk + sp_pm as usize * layout.MBVH8_STACK_ENTRY_SIZE
-                                    mem.store_i32(se_pm + layout.MBVH8_STACK_ENTRY_INDEX, ci)
-                                    mem.store_i32(se_pm + layout.MBVH8_STACK_ENTRY_METADATA, cm16 as u16 as i32)
-                                    mem.store_f64(se_pm + layout.MBVH8_STACK_ENTRY_FAR_T, pt)
-                                    let sp_pm1: i64 = sp_pm + 1
-                                    let pmk1: i32 = pmk + 1
-                                    pmk = pmk1
-                                    sp_pm = sp_pm1
-                                }
-                            }
-                        }
+                    while order > 255 {
+                        let lane: usize = ffi.cttz_i8(order as u8, true) as usize
+                        let entry: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_SIZE
+                        let id: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lane * 4)
+                        let meta: i32 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lane * 2) as u16 as i32
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_INDEX, id)
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_METADATA, meta)
+                        mem.store_f64(entry + layout.MBVH8_STACK_ENTRY_FAR_T, vec.at_f64x8(slab_t0, lane as i32))
+                        sp = sp + 1
+                        order = order >> 8
                     }
                 }
-                cur_idx = next_idx
-                cur_meta = next_meta
-                sp = sp_after
+                let first: usize = ffi.cttz_i8(order as u8, true) as usize
+                cur_idx = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + first * 4)
+                cur_meta = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + first * 2) as u16 as i32
                 continue
             }
             psp = sp
@@ -7846,7 +6599,7 @@ fn mbvh8_intersect_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f, 
                 codec.write_vec3f(hs_rd_p, rd)
             }
             mem.store_f64(hs_tm_p, cur_tm)
-            mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, 0, hit_state, out_si)
+            mbvh8_leaf_ext_cold(cur_idx, cur_meta, bvh, pack, hit_state, out_si)
             let ext_tm: f64 = mem.load_f64(hs_tm_p)
             psp = sp
             pop_cur_tm = ext_tm
@@ -7951,112 +6704,23 @@ fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f
             let mnode: usize = mbvh_nodes + cur_idx as i64 as usize * layout.MBVH8_NODE_SIZE
             let mask: u8 = mbvh8_slab_test_p(mnode, is_aa, ro4, inv_d4, tmax)
             if mask != 0 {
-                var next_idx: i32 = 0
-                var next_meta: i32 = 0
-                var sp_after: i64 = 0
-                if (mask & (mask - 1)) == 0 {
-                    let l0_8: u8 = ffi.cttz_i8(mask, true)
-                    let l0_64: i64 = l0_8 as i64
-                    let c0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + l0_64 as usize * 4)
-                    let c0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + l0_64 as usize * 2)
-                    let c0_m: i32 = c0_m16 as u16 as i32
-                    next_idx = c0_i
-                    next_meta = c0_m
-                    sp_after = sp
-                } else {
+                var order: u64 = intersection.active_children(mnode, mask, intersection.octant(rd) ^ 7)
+                if order > 255 {
                     let stk: usize = mbvh8_stack_reserve(stack_p, cap_p, sp, layout.MBVH8_STACK_ENTRY_P_SIZE as i64)
-                    let meta_v: rec.I16x8 = codec.read_i16x8(mnode + layout.MBVH8_NODE_CHILD_META)
-                    let is_int_v: rec.Flagx8 = vec.eq_i16x8_to_flagx8(meta_v, rec.I16x8 { lane0: 1, lane1: 1, lane2: 1, lane3: 1, lane4: 1, lane5: 1, lane6: 1, lane7: 1 })
-                    let int_bits: u8 = vec.pack_flagx8(is_int_v)
-                    let int_hits: u8 = mask & int_bits
-                    let leaf_hits: u8 = mask & (int_bits ^ 255)
-                    if leaf_hits != 0 {
-                        let lf0_8: u8 = ffi.cttz_i8(leaf_hits, true)
-                        let lf0_64: i64 = lf0_8 as i64
-                        let lf0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lf0_64 as usize * 4)
-                        let lf0_m16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lf0_64 as usize * 2)
-                        let lf0_m: i32 = lf0_m16 as u16 as i32
-                        let rem_lf: u8 = leaf_hits & (leaf_hits - 1)
-                        var sp_after_ih: i64 = 0
-                        if int_hits != 0 {
-                            var im: u8 = int_hits
-                            var sp_ih: i64 = sp
-                            loop {
-                                let il8: u8 = ffi.cttz_i8(im, true)
-                                let ii: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + il8 as i64 as usize * 4)
-                                let se_ih: usize = stk + sp_ih as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                                mem.store_i32(se_ih + layout.MBVH8_STACK_ENTRY_P_INDEX, ii)
-                                mem.store_i32(se_ih + layout.MBVH8_STACK_ENTRY_P_METADATA, 1)
-                                let sp_ih1: i64 = sp_ih + 1
-                                let im_n: u8 = im & (im - 1)
-                                if im_n == 0 {
-                                    sp_after_ih = sp_ih1
-                                    break
-                                }
-                                im = im_n
-                                sp_ih = sp_ih1
-                            }
-                        } else {
-                            sp_after_ih = sp
-                        }
-                        if rem_lf != 0 {
-                            var lm: u8 = rem_lf
-                            var sp_lf: i64 = sp_after_ih
-                            loop {
-                                let ll8: u8 = ffi.cttz_i8(lm, true)
-                                let ll64: i64 = ll8 as i64
-                                let li: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + ll64 as usize * 4)
-                                let lmv16: i16 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + ll64 as usize * 2)
-                                let se_lf: usize = stk + sp_lf as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                                mem.store_i32(se_lf + layout.MBVH8_STACK_ENTRY_P_INDEX, li)
-                                mem.store_i32(se_lf + layout.MBVH8_STACK_ENTRY_P_METADATA, lmv16 as u16 as i32)
-                                let sp_lf1: i64 = sp_lf + 1
-                                let lm_n: u8 = lm & (lm - 1)
-                                if lm_n != 0 {
-                                    lm = lm_n
-                                    sp_lf = sp_lf1
-                                    continue
-                                }
-                                next_idx = lf0_i
-                                next_meta = lf0_m
-                                sp_after = sp_lf1
-                                break
-                            }
-                        } else {
-                            next_idx = lf0_i
-                            next_meta = lf0_m
-                            sp_after = sp_after_ih
-                        }
-                    } else {
-                        let in0_8: u8 = ffi.cttz_i8(int_hits, true)
-                        let in0_i: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + in0_8 as i64 as usize * 4)
-                        let in0_np: usize = mbvh_nodes + in0_i as i64 as usize * layout.MBVH8_NODE_SIZE
-                        let rem_in: u8 = int_hits & (int_hits - 1)
-                        var rm: u8 = rem_in
-                        var sp_r: i64 = sp
-                        loop {
-                            let rl8: u8 = ffi.cttz_i8(rm, true)
-                            let ri: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + rl8 as i64 as usize * 4)
-                            let se_r: usize = stk + sp_r as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
-                            mem.store_i32(se_r + layout.MBVH8_STACK_ENTRY_P_INDEX, ri)
-                            mem.store_i32(se_r + layout.MBVH8_STACK_ENTRY_P_METADATA, 1)
-                            let sp_r1: i64 = sp_r + 1
-                            let rm_n: u8 = rm & (rm - 1)
-                            if rm_n != 0 {
-                                rm = rm_n
-                                sp_r = sp_r1
-                                continue
-                            }
-                            next_idx = in0_i
-                            next_meta = 1
-                            sp_after = sp_r1
-                            break
-                        }
+                    while order > 255 {
+                        let lane: usize = ffi.cttz_i8(order as u8, true) as usize
+                        let entry: usize = stk + sp as usize * layout.MBVH8_STACK_ENTRY_P_SIZE
+                        let id: i32 = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + lane * 4)
+                        let meta: i32 = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + lane * 2) as u16 as i32
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_P_INDEX, id)
+                        mem.store_i32(entry + layout.MBVH8_STACK_ENTRY_P_METADATA, meta)
+                        sp = sp + 1
+                        order = order >> 8
                     }
                 }
-                cur_idx = next_idx
-                cur_meta = next_meta
-                sp = sp_after
+                let first: usize = ffi.cttz_i8(order as u8, true) as usize
+                cur_idx = mem.load_i32(mnode + layout.MBVH8_NODE_CHILD_IDX + first * 4)
+                cur_meta = mem.load_i16(mnode + layout.MBVH8_NODE_CHILD_META + first * 2) as u16 as i32
                 continue
             }
             pop_cv_init = cv_init
@@ -8066,7 +6730,7 @@ fn mbvh8_intersect_p_notri(bvh: usize, pack: usize, ro: rec.Vec3f, rd: rec.Vec3f
                 codec.write_vec3f(cv_ro_p, ro)
                 codec.write_vec3f(cv_rd_p, rd)
             }
-            let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, 0, tmax, cv_prep)
+            let eh: i32 = mbvh8_leaf_ext_p_cold(cur_idx, cur_meta, bvh, pack, tmax, cv_prep)
             if eh != 0 {
                 exit_dispatch = 0
                 break

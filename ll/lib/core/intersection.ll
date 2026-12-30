@@ -459,13 +459,15 @@ entry:
   ret i1 %valid
 }
 
-define dso_local i1 @pbrt_tri8_valid_lane(ptr readonly captures(none) %blk, i32 %lane) nounwind memory(read) {
+declare i32 @pbrt_tri_intersect_core(%struct.Vec3f, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr, ptr, ptr, ptr) nounwind memory(argmem: write)
+
+define dso_local i32 @pbrt_tri8_intersect_lane(ptr readonly captures(none) %blk, i32 %lane, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %t, ptr %b0, ptr %b1, ptr %b2) nounwind {
 entry:
   %a = call %struct.Vec3f @vertex(ptr %blk, i32 0, i32 %lane)
   %b = call %struct.Vec3f @vertex(ptr %blk, i32 1, i32 %lane)
   %c = call %struct.Vec3f @vertex(ptr %blk, i32 2, i32 %lane)
-  %valid = call i1 @pbrt_nondegenerate(%struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c)
-  ret i1 %valid
+  %hit = call i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c, ptr %t, ptr %b0, ptr %b1, ptr %b2)
+  ret i32 %hit
 }
 
 define internal %struct.Bounds3f @extend_box(%struct.Bounds3f %box, %struct.Vec3f %point) nounwind memory(none) alwaysinline {

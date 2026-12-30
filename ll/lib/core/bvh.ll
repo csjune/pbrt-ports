@@ -96,10 +96,10 @@
 %struct.AlphaLane = type { i32, i32, i32, float, float, float, float, float, float }
 ; Heap-allocated MBVH8 container stored in PbrtBVH.nodes when PbrtBVH.n_nodes < 0
 ;  0:raw_mbvh, 1:mbvh_nodes, 2:n_mbvh, 3:n_tri8,
-;  4:raw_tri8, 5:tri8_verts, 6:tri8_meta_base (i32*), 7:tri8_prims (BVHPrimRef*),
+;  4:raw_tri8, 5:tri8_verts, 6:tri8_meta_base ({i32 base, i32 tree}*), 7:tri8_prims (BVHPrimRef*),
 ;  8:instances (PbrtInstance* or null), 9:n_instances, 10:textures (PbrtTexture* or null),
 ; 11:raw_hot_curves, 12:hot_curves (64B-aligned HotCurve* or null), 13:n_hot_curves,
-; 14:raw_alpha_verts, 15:alpha_verts (Tri8Verts*), 16:alpha_meta_base (i32*), 17:alpha_lanes (AlphaLane*), 18:n_alpha_blks,
+; 14:raw_alpha_verts, 15:alpha_verts (Tri8Verts*), 16:alpha_meta_base ({i32 base, i32 tree}*), 17:alpha_lanes (AlphaLane*), 18:n_alpha_blks,
 ; 19:raw_hot_blps, 20:hot_blps (64B-aligned HotBLP* or null), 21:n_hot_blps,
 ; 22:cap_flags (bit0=has_tris, bit1=has_curves, bit2=leaf_only_root, bit3=all mesh triangles packed)
 %struct.MBVH8Pack = type {
@@ -109,12 +109,6 @@
   ptr, ptr, i32,
   ptr, ptr, ptr, ptr, i32,
   ptr, ptr, i32, i32
-}
-; Precomputed per-ray Woop-Benthin-Wald triangle shear data (kept in registers via alwaysinline)
-%struct.TriRayPrep = type {
-  i64, i64, i64,
-  <8 x float>, <8 x float>, <8 x float>,
-  <8 x float>, <8 x float>, <8 x float>
 }
 ; 12-byte AoS traversal stack entry (128 entries = 1.5 KiB)
 %struct.MBVH8StackEntry = type { i32, i32, float }
@@ -227,6 +221,14 @@ declare void @pbrt_error_exit(ptr)
 declare i32 @lml_parallel_num_threads()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare float @llvm.fabs.f32(float)
+declare float @llvm.minnum.f32(float, float)
+declare i32 @pbrt_tree_code(ptr, i32, ptr, i32) nounwind memory(read)
+declare i32 @pbrt_ray_octant(%struct.Vec3f) nounwind memory(none)
+declare i64 @pbrt_tree_groups(i32, i32) nounwind memory(none)
+declare %struct.Bounds3f @pbrt_tri8_bounds(ptr, i8) nounwind memory(read)
+declare i32 @pbrt_tri_intersect_core(%struct.Vec3f, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr, ptr, ptr, ptr) nounwind memory(argmem: write)
+declare i32 @pbrt_tri8_intersect_lane(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr) nounwind
+declare i1 @pbrt_leaf_hit(%struct.Bounds3f, %struct.Vec3f, %struct.Vec3f, float, i1) nounwind memory(none)
 declare <4 x float> @llvm.minimumnum.v4f32(<4 x float>, <4 x float>)
 declare <4 x float> @llvm.maximumnum.v4f32(<4 x float>, <4 x float>)
 declare double @llvm.floor.f64(double)
@@ -3476,8 +3478,11 @@ tri_pack:
   br i1 %is_l0, label %set_base, label %store_verts
 
 set_base:
-  %mb_p = getelementptr i32, ptr %meta_base_arr, i64 %blk64
+  %mb_p = getelementptr [2 x i32], ptr %meta_base_arr, i64 %blk64, i32 0
+  %order_p = getelementptr i32, ptr %mb_p, i32 1
+  %tree = call i32 @pbrt_tree_code(ptr %bin_nodes, i32 %bin_root, ptr null, i32 0)
   store i32 %tri_i, ptr %mb_p, align 4
+  store i32 %tree, ptr %order_p, align 4
   br label %store_verts
 
 store_verts:
@@ -3762,6 +3767,78 @@ ret_no:
 }
 
 ; Greedy surface-area 8-way child selection with cached (sa, is_expandable) in c_sa[8]
+; Restore depth-first physical lane numbering after greedy expansion.
+define internal void @sort_frontier(ptr captures(none) %slots, i32 %count) nounwind {
+entry:
+  br label %outer
+outer:
+  %i = phi i32 [ 1, %entry ], [ %inc, %insert ]
+  %done = icmp sge i32 %i, %count
+  br i1 %done, label %finish, label %start
+start:
+  %p = getelementptr i32, ptr %slots, i32 %i
+  %x = load i32, ptr %p, align 4
+  br label %inner
+inner:
+  %j = phi i32 [ %i, %start ], [ %prev, %move ]
+  %dest = getelementptr i32, ptr %slots, i32 %j
+  %first = icmp eq i32 %j, 0
+  br i1 %first, label %insert, label %compare
+compare:
+  %prev = sub i32 %j, 1
+  %src = getelementptr i32, ptr %slots, i32 %prev
+  %v = load i32, ptr %src, align 4
+  %over = icmp sgt i32 %v, %x
+  br i1 %over, label %move, label %insert
+move:
+  store i32 %v, ptr %dest, align 4
+  br label %inner
+insert:
+  store i32 %x, ptr %dest, align 4
+  %inc = add i32 %i, 1
+  br label %outer
+finish:
+  ret void
+}
+
+; One child per byte, least significant byte first. Complement the three
+; signs for reverse order when pushing a LIFO stack.
+define internal i64 @active_children(ptr readonly captures(none) %node, i8 %mask, i32 %signs) nounwind memory(read) {
+entry:
+  %minus = sub i8 %mask, 1
+  %rest = and i8 %mask, %minus
+  %single = icmp eq i8 %rest, 0
+  br i1 %single, label %one, label %many
+one:
+  %single_mask = zext i8 %mask to i64
+  ret i64 %single_mask
+many:
+  %tree_p = getelementptr %struct.MBVH8Node, ptr %node, i64 0, i32 3
+  %tree = load i32, ptr %tree_p, align 4
+  %fallback = icmp eq i32 %tree, 0
+  br i1 %fallback, label %loop, label %decode
+decode:
+  %groups = call i64 @pbrt_tree_groups(i32 %tree, i32 %signs)
+  br label %loop
+loop:
+  %order = phi i64 [ -9205322385119247871, %many ], [ %groups, %decode ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %many ], [ 0, %decode ], [ %result, %loop ]
+  %shift = phi i64 [ 0, %many ], [ 0, %decode ], [ %advance, %loop ]
+  %low = trunc i64 %order to i8
+  %byte = and i8 %low, %mask
+  %present = icmp ne i8 %byte, 0
+  %w = zext i8 %byte to i64
+  %high = shl i64 %w, %shift
+  %result = or i64 %acc, %high
+  %add = select i1 %present, i64 8, i64 0
+  %advance = add i64 %shift, %add
+  %next = lshr i64 %order, 8
+  %done = icmp eq i64 %next, 0
+  br i1 %done, label %finish, label %loop
+finish:
+  ret i64 %result
+}
+
 define internal i32 @mbvh8_select_children(i32 %bin_idx, ptr %bin_nodes, ptr %sub_info, ptr %c_bin) nounwind {
 entry:
   %c_sa = alloca [8 x float], align 16
@@ -3850,6 +3927,7 @@ do_expand:
   br label %expand_loop
 
 ret_nc:
+  call void @sort_frontier(ptr %c_bin, i32 %nc)
   ret i32 %nc
 }
 
@@ -4040,7 +4118,7 @@ q_store:
 }
 
 ; Quantize and write origin, scale, valid_mask_f (normal float 1.0+eps!), and qx/qy/qz of a 128B %struct.MBVH8Node
-define internal void @mbvh8_quantize_store(ptr %mnode, i32 %n_c, <8 x float> %vminX, <8 x float> %vmaxX, <8 x float> %vminY, <8 x float> %vmaxY, <8 x float> %vminZ, <8 x float> %vmaxZ) nounwind alwaysinline {
+define internal void @mbvh8_quantize_store(ptr %mnode, i32 %n_c, i32 %tree, <8 x float> %vminX, <8 x float> %vmaxX, <8 x float> %vminY, <8 x float> %vmaxY, <8 x float> %vminZ, <8 x float> %vmaxZ) nounwind alwaysinline {
 entry:
   %ox_p = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 0, i64 0
   %oy_p = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 0, i64 1
@@ -4064,7 +4142,7 @@ entry:
   ; OR with 0x3F800000 (1.0f exponent) so lane 3 of <4 x float> load is a normal float (ZERO denormal assists!)
   %vm_norm = or i32 %vm_32, 1065353216
   store i32 %vm_norm, ptr %vm_p, align 4
-  store i32 0, ptr %p0_p, align 4
+  store i32 %tree, ptr %p0_p, align 4
   ret void
 }
 
@@ -4203,7 +4281,8 @@ fill_next:
   br label %fill_loop
 
 store_bounds:
-  call void @mbvh8_quantize_store(ptr %mnode, i32 %n_c, <8 x float> %vminX, <8 x float> %vmaxX, <8 x float> %vminY, <8 x float> %vmaxY, <8 x float> %vminZ, <8 x float> %vmaxZ)
+  %order_code = call i32 @pbrt_tree_code(ptr %bin_nodes, i32 %bin_idx, ptr %c_bin, i32 %n_c)
+  call void @mbvh8_quantize_store(ptr %mnode, i32 %n_c, i32 %order_code, <8 x float> %vminX, <8 x float> %vmaxX, <8 x float> %vminY, <8 x float> %vmaxY, <8 x float> %vminZ, <8 x float> %vmaxZ)
   ret i32 %my_id
 }
 
@@ -4852,6 +4931,7 @@ entry:
 
   ; Compact stack scratch for parallel sub_info (256 intervals = 3 KiB) & small context structs
   %si_tasks = alloca [256 x %struct.SubInfoTask], align 4
+  %top_roots = alloca [256 x i32], align 4
   %si_top_int = alloca [256 x i32], align 4
   %si_ctx = alloca %struct.SubInfoCtx, align 8
   %c_ctx = alloca %struct.MBVH8CountCtx, align 8
@@ -5083,6 +5163,7 @@ par_m_init:
 
   ; Init top MBVH8 node 0
   %tc0_ptr = getelementptr [256 x [8 x i32]], ptr %top_c_bin, i64 0, i64 0, i64 0
+  store i32 0, ptr %top_roots, align 4
   %nc0_m = call i32 @mbvh8_select_children(i32 0, ptr %bin_nodes, ptr %sub_info, ptr %tc0_ptr)
   %tn0_p = getelementptr [256 x i32], ptr %top_n_c, i64 0, i64 0
   store i32 %nc0_m, ptr %tn0_p, align 4
@@ -5182,6 +5263,8 @@ pm_do_exp:
   %exp_cb = load i32, ptr %exp_cbp, align 4
   %ntm64 = sext i32 %n_top_m to i64
   %new_cbin = getelementptr [256 x [8 x i32]], ptr %top_c_bin, i64 0, i64 %ntm64, i64 0
+  %root_p = getelementptr [256 x i32], ptr %top_roots, i64 0, i64 %ntm64
+  store i32 %exp_cb, ptr %root_p, align 4
   %new_nc = call i32 @mbvh8_select_children(i32 %exp_cb, ptr %bin_nodes, ptr %sub_info, ptr %new_cbin)
   %new_ncp = getelementptr [256 x i32], ptr %top_n_c, i64 0, i64 %ntm64
   store i32 %new_nc, ptr %new_ncp, align 4
@@ -5371,7 +5454,7 @@ alloc_fin_tri:
   br i1 %ftv_null, label %fail_fin_m, label %alloc_fin_tb
 
 alloc_fin_tb:
-  %fin_tb_bytes = shl i64 %nt8_64, 2 ; 4B i32 meta_base per block
+  %fin_tb_bytes = shl i64 %nt8_64, 3 ; base and binary packet tree
   %fin_tb_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_tb_bytes)
   %ftb_null = icmp eq ptr %fin_tb_a, null
   br i1 %ftb_null, label %fail_fin_tv, label %alloc_fin_tp
@@ -5402,7 +5485,7 @@ alloc_fin_alpha:
   br i1 %fav_null, label %fail_fin_tp, label %alloc_fin_ab
 
 alloc_fin_ab:
-  %fin_ab_bytes = shl i64 %na64, 2 ; 4B i32 meta_base per alpha block
+  %fin_ab_bytes = shl i64 %na64, 3 ; alpha base and binary packet tree
   %fin_ab_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_ab_bytes)
   %fab_null = icmp eq ptr %fin_ab_a, null
   br i1 %fab_null, label %fail_fin_av, label %alloc_fin_al
@@ -5718,7 +5801,11 @@ etm_slot_store:
   br label %etm_slot
 
 etm_store:
-  call void @mbvh8_quantize_store(ptr %et_mnode, i32 %etnc, <8 x float> %tvnX, <8 x float> %tvxX, <8 x float> %tvnY, <8 x float> %tvxY, <8 x float> %tvnZ, <8 x float> %tvxZ)
+  %et_root_p = getelementptr [256 x i32], ptr %top_roots, i64 0, i64 %et64
+  %et_root = load i32, ptr %et_root_p, align 4
+  %et_front = getelementptr [256 x [8 x i32]], ptr %p_tcb, i64 0, i64 %et64, i64 0
+  %et_tree = call i32 @pbrt_tree_code(ptr %bin_nodes, i32 %et_root, ptr %et_front, i32 %etnc)
+  call void @mbvh8_quantize_store(ptr %et_mnode, i32 %etnc, i32 %et_tree, <8 x float> %tvnX, <8 x float> %tvxX, <8 x float> %tvnY, <8 x float> %tvxY, <8 x float> %tvnZ, <8 x float> %tvxZ)
   %et1 = add i32 %et, 1
   br label %emit_top_m
 
@@ -5945,88 +6032,6 @@ free_rest:
 ; 8-Wide AVX2 CWBVH8 Slab & Watertight 288B Tri8Verts Intersection Helpers
 ; ============================================================================
 
-define internal void @store_tri_prep(ptr %out, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, <8 x float> %vsz) nounwind alwaysinline {
-entry:
-  %p0 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 0
-  %p1 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 1
-  %p2 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 2
-  %p3 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 3
-  %p4 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 4
-  %p5 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 5
-  %p6 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 6
-  %p7 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 7
-  %p8 = getelementptr %struct.TriRayPrep, ptr %out, i64 0, i32 8
-  store i64 %kx, ptr %p0, align 8
-  store i64 %ky, ptr %p1, align 8
-  store i64 %kz, ptr %p2, align 8
-  store <8 x float> %vox, ptr %p3, align 32
-  store <8 x float> %voy, ptr %p4, align 32
-  store <8 x float> %voz, ptr %p5, align 32
-  store <8 x float> %vnsx, ptr %p6, align 32
-  store <8 x float> %vnsy, ptr %p7, align 32
-  store <8 x float> %vsz, ptr %p8, align 32
-  ret void
-}
-
-; Exact pbrt-v4 conservative t > deltaT check for a single hitting triangle lane (zero external calls!)
-define internal i1 @tri_check_deltat(float %t, float %inv_det, float %p0x, float %p0y, float %p0z, float %p1x, float %p1y, float %p1z, float %p2x, float %p2y, float %p2z, float %e0, float %e1, float %e2) nounwind memory(none) alwaysinline {
-entry:
-  %ap0z = call float @llvm.fabs.f32(float %p0z)
-  %ap1z = call float @llvm.fabs.f32(float %p1z)
-  %ap2z = call float @llvm.fabs.f32(float %p2z)
-  %mz0 = call float @fmax_s(float %ap0z, float %ap1z)
-  %maxZt = call float @fmax_s(float %mz0, float %ap2z)
-  %g3 = call float @gamma_const(i32 3)
-  %deltaZ = fmul float %g3, %maxZt
-
-  %ap0x = call float @llvm.fabs.f32(float %p0x)
-  %ap1x = call float @llvm.fabs.f32(float %p1x)
-  %ap2x = call float @llvm.fabs.f32(float %p2x)
-  %mx0 = call float @fmax_s(float %ap0x, float %ap1x)
-  %maxXt = call float @fmax_s(float %mx0, float %ap2x)
-
-  %ap0y = call float @llvm.fabs.f32(float %p0y)
-  %ap1y = call float @llvm.fabs.f32(float %p1y)
-  %ap2y = call float @llvm.fabs.f32(float %p2y)
-  %my0 = call float @fmax_s(float %ap0y, float %ap1y)
-  %maxYt = call float @fmax_s(float %my0, float %ap2y)
-
-  %g5 = call float @gamma_const(i32 5)
-  %xz = fadd float %maxXt, %maxZt
-  %yz = fadd float %maxYt, %maxZt
-  %deltaX = fmul float %g5, %xz
-  %deltaY = fmul float %g5, %yz
-
-  %g2 = call float @gamma_const(i32 2)
-  ; IntersectTriangle: multiply by gamma first, then round each term.
-  %xy.first = fmul float %g2, %maxXt
-  %de0 = fmul float %xy.first, %maxYt
-  %de1.mul = fmul float %deltaY, %maxXt
-  %de1 = fadd float %de0, %de1.mul
-  %de2.mul = fmul float %deltaX, %maxYt
-  %de2 = fadd float %de1, %de2.mul
-  %deltaE = fmul float 2.0, %de2
-
-  %ae0 = call float @llvm.fabs.f32(float %e0)
-  %ae1 = call float @llvm.fabs.f32(float %e1)
-  %ae2 = call float @llvm.fabs.f32(float %e2)
-  %me0 = call float @fmax_s(float %ae0, float %ae1)
-  %maxE = call float @fmax_s(float %me0, float %ae2)
-
-  %ez_m.first = fmul float %g3, %maxE
-  %dt0 = fmul float %ez_m.first, %maxZt
-  %dt1.mul = fmul float %deltaE, %maxZt
-  %dt1 = fadd float %dt0, %dt1.mul
-  %dt2.mul = fmul float %deltaZ, %maxE
-  %dt2 = fadd float %dt1, %dt2.mul
-  %dt3 = fmul float 3.0, %dt2
-  %ainv = call float @llvm.fabs.f32(float %inv_det)
-  %deltaT = fmul float %dt3, %ainv
-  %ok = fcmp ogt float %t, %deltaT
-  ret i1 %ok
-}
-
-; Vector min/max helpers that lower to single AVX2 vminps/vmaxps instructions
 define internal <8 x float> @vmin8(<8 x float> %a, <8 x float> %b) nounwind memory(none) alwaysinline {
 entry:
   %c = fcmp olt <8 x float> %a, %b
@@ -6403,103 +6408,73 @@ entry:
 }
 
 ; Outlined rare double-precision edge fallback (<0.01% of triangles) so t8_loop stays tiny & zero-spill!
-define internal void @tri8_dbl_cold(ptr %blk, i64 %kx, i64 %ky, i64 %kz, i8 %zmask, float %sox, float %soy, float %soz, float %snsx, float %snsy, ptr %e0_p, ptr %e1_p, ptr %e2_p) nounwind noinline cold {
+define internal float @tri8_tchk_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state, float %cur_tm0) nounwind noinline {
 entry:
-  br label %dbl_loop
-
-dbl_loop:
-  %zm = phi i8 [ %zmask, %entry ], [ %zm_n, %dbl_loop ]
-  %zl8 = call i8 @llvm.cttz.i8(i8 %zm, i1 true)
-  %zl64 = zext i8 %zl8 to i64
-  %dv0xp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx, i64 %zl64
-  %dv0yp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky, i64 %zl64
-  %dv0zp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kz, i64 %zl64
-  %dv1xp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx, i64 %zl64
-  %dv1yp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky, i64 %zl64
-  %dv1zp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kz, i64 %zl64
-  %dv2xp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx, i64 %zl64
-  %dv2yp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky, i64 %zl64
-  %dv2zp = getelementptr %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz, i64 %zl64
-  %dv0x = load float, ptr %dv0xp, align 4
-  %dv0y = load float, ptr %dv0yp, align 4
-  %dv0z = load float, ptr %dv0zp, align 4
-  %dv1x = load float, ptr %dv1xp, align 4
-  %dv1y = load float, ptr %dv1yp, align 4
-  %dv1z = load float, ptr %dv1zp, align 4
-  %dv2x = load float, ptr %dv2xp, align 4
-  %dv2y = load float, ptr %dv2yp, align 4
-  %dv2z = load float, ptr %dv2zp, align 4
-  %dp0z0 = fsub float %dv0z, %soz
-  %dp1z0 = fsub float %dv1z, %soz
-  %dp2z0 = fsub float %dv2z, %soz
-  %dp0x0 = fsub float %dv0x, %sox
-  %dp0y0 = fsub float %dv0y, %soy
-  %dp1x0 = fsub float %dv1x, %sox
-  %dp1y0 = fsub float %dv1y, %soy
-  %dp2x0 = fsub float %dv2x, %sox
-  %dp2y0 = fsub float %dv2y, %soy
-  %s0x.shear = fmul float %snsx, %dp0z0
-  %s0x = fadd float %dp0x0, %s0x.shear
-  %s0y.shear = fmul float %snsy, %dp0z0
-  %s0y = fadd float %dp0y0, %s0y.shear
-  %s1x.shear = fmul float %snsx, %dp1z0
-  %s1x = fadd float %dp1x0, %s1x.shear
-  %s1y.shear = fmul float %snsy, %dp1z0
-  %s1y = fadd float %dp1y0, %s1y.shear
-  %s2x.shear = fmul float %snsx, %dp2z0
-  %s2x = fadd float %dp2x0, %s2x.shear
-  %s2y.shear = fmul float %snsy, %dp2z0
-  %s2y = fadd float %dp2y0, %s2y.shear
-  %d0x = fpext float %s0x to double
-  %d0y = fpext float %s0y to double
-  %d1x = fpext float %s1x to double
-  %d1y = fpext float %s1y to double
-  %d2x = fpext float %s2x to double
-  %d2y = fpext float %s2y to double
-  %dm0a = fmul double %d1x, %d2y
-  %dm0b = fmul double %d1y, %d2x
-  %dm0 = fsub double %dm0a, %dm0b
-  %dm1a = fmul double %d2x, %d0y
-  %dm1b = fmul double %d2y, %d0x
-  %dm1 = fsub double %dm1a, %dm1b
-  %dm2a = fmul double %d0x, %d1y
-  %dm2b = fmul double %d0y, %d1x
-  %dm2 = fsub double %dm2a, %dm2b
-  %fe0 = fptrunc double %dm0 to float
-  %fe1 = fptrunc double %dm1 to float
-  %fe2 = fptrunc double %dm2 to float
-  %pe0 = getelementptr float, ptr %e0_p, i64 %zl64
-  %pe1 = getelementptr float, ptr %e1_p, i64 %zl64
-  %pe2 = getelementptr float, ptr %e2_p, i64 %zl64
-  store float %fe0, ptr %pe0, align 4
-  store float %fe1, ptr %pe1, align 4
-  store float %fe2, ptr %pe2, align 4
-  %zm_m1 = sub i8 %zm, 1
-  %zm_n = and i8 %zm, %zm_m1
-  %zm_more = icmp ne i8 %zm_n, 0
-  br i1 %zm_more, label %dbl_loop, label %done
-
-done:
-  ret void
+  %kind = and i32 %flags, 64
+  %alpha = icmp ne i32 %kind, 0
+  %opaque_p = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 6
+  %alpha_p = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 16
+  %base_p = select i1 %alpha, ptr %alpha_p, ptr %opaque_p
+  %base = load ptr, ptr %base_p, align 8
+  %code_p = getelementptr [2 x i32], ptr %base, i32 %bi, i32 1
+  %tree = load i32, ptr %code_p, align 4
+  %rop = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 16
+  %rdp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 17
+  %ro = load %struct.Vec3f, ptr %rop, align 4
+  %rd = load %struct.Vec3f, ptr %rdp, align 4
+  %em = lshr i32 %flags, 8
+  %mask = trunc i32 %em to i8
+  %multi = icmp slt i32 %tree, 0
+  br i1 %multi, label %large, label %single
+large:
+  %all = zext i8 %mask to i64
+  br label %loop
+single:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @pbrt_tree_groups(i32 %tree, i32 %signs)
+  br label %loop
+loop:
+  %groups = phi i64 [ %all, %large ], [ %order, %single ], [ %rest, %advance ]
+  %remaining = phi i8 [ %mask, %large ], [ %mask, %single ], [ %next, %advance ]
+  %best = phi float [ %cur_tm0, %large ], [ %cur_tm0, %single ], [ %new_t, %advance ]
+  %group = trunc i64 %groups to i8
+  %rest = lshr i64 %groups, 8
+  %candidates = and i8 %group, %remaining
+  %empty = icmp eq i8 %candidates, 0
+  br i1 %empty, label %advance, label %group_hit
+group_hit:
+  br i1 %multi, label %visit, label %bounds
+bounds:
+  %hp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
+  %found = load i32, ptr %hp, align 4
+  %first = icmp eq i32 %found, 0
+  %box = call %struct.Bounds3f @pbrt_tri8_bounds(ptr %blk, i8 %group)
+  %admit = call i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %best, i1 %first)
+  br i1 %admit, label %visit, label %advance
+visit:
+  %low = and i32 %flags, 255
+  %bits = zext i8 %candidates to i32
+  %high = shl i32 %bits, 8
+  %leaf_flags = or i32 %low, %high
+  %hit = call float @tri8_leaf_closest(ptr %blk, i32 %bi, i32 %leaf_flags, ptr %pack, ptr %bvh, ptr %hit_state, %struct.Vec3f %ro, %struct.Vec3f %rd, float %best)
+  br label %advance
+advance:
+  %new_t = phi float [ %best, %loop ], [ %best, %bounds ], [ %hit, %visit ]
+  %next = xor i8 %remaining, %candidates
+  %none = icmp eq i8 %next, 0
+  %finished = icmp eq i64 %rest, 0
+  %done = or i1 %none, %finished
+  br i1 %done, label %exit, label %loop
+exit:
+  ret float %new_t
 }
 
-; Outlined cold scalar-lane t_chk + chk_dt + unified opaque/alpha update for 288B Tri8Verts closest-hit!
-; Called ONLY when >=1 triangle passes the 8-wide edge test (~5% of blocks), keeping hot t8_loop tiny & zero-spill.
-; %flags packs: bits 0..1=kx, 2..3=ky, 4..5=kz, bit 6=is_alpha, bits 8..15=emask; e0/e1/e2 pre-stored in %dbl_scratch.
-; Returns updated best_t in XMM0 (zero hit_state.tmax load/store!).
-define internal float @tri8_tchk_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state, ptr noalias readonly captures(none) %dbl_scratch, float %sox, float %soy, float %soz, float %snsx, float %snsy, float %sz_s, float %cur_tm0) nounwind noinline {
+define internal float @tri8_leaf_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm0) nounwind noinline {
 entry:
-  %e0_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %e1_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %e2_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  %kx32 = and i32 %flags, 3
-  %ky_s = lshr i32 %flags, 2
-  %ky32 = and i32 %ky_s, 3
-  %kz_s = lshr i32 %flags, 4
-  %kz32 = and i32 %kz_s, 3
-  %kx = zext nneg i32 %kx32 to i64
-  %ky = zext nneg i32 %ky32 to i64
-  %kz = zext nneg i32 %kz32 to i64
+  %t_p = alloca float, align 8
+  %p0 = alloca float, align 8
+  %p1 = alloca float, align 8
+  %p2 = alloca float, align 8
   %ia_bit = and i32 %flags, 64
   %is_alpha = icmp ne i32 %ia_bit, 0
   %em_s = lshr i32 %flags, 8
@@ -6512,85 +6487,14 @@ hit_loop:
   %best_t = phi float [ %cur_tm0, %entry ], [ %best_t_n, %hit_next ]
   %hl8 = call i8 @llvm.cttz.i8(i8 %hm, i1 true)
   %hl = zext i8 %hl8 to i32
-  %hl64 = zext i8 %hl8 to i64
-  %pe0 = getelementptr inbounds float, ptr %e0_arr, i64 %hl64
-  %pe1 = getelementptr inbounds float, ptr %e1_arr, i64 %hl64
-  %pe2 = getelementptr inbounds float, ptr %e2_arr, i64 %hl64
-  %h_e0 = load float, ptr %pe0, align 4
-  %h_e1 = load float, ptr %pe1, align 4
-  %h_e2 = load float, ptr %pe2, align 4
-  %sd0 = fadd float %h_e0, %h_e1
-  %s_det = fadd float %sd0, %h_e2
-
-  %hv0zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kz, i64 %hl64
-  %hv1zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kz, i64 %hl64
-  %hv2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz, i64 %hl64
-  %hv0z = load float, ptr %hv0zp, align 4
-  %hv1z = load float, ptr %hv1zp, align 4
-  %hv2z = load float, ptr %hv2zp, align 4
-  %hp0z0 = fsub float %hv0z, %soz
-  %hp1z0 = fsub float %hv1z, %soz
-  %hp2z0 = fsub float %hv2z, %soz
-  %sp0z = fmul float %sz_s, %hp0z0
-  %sp1z = fmul float %sz_s, %hp1z0
-  %sp2z = fmul float %sz_s, %hp2z0
-  %ts0 = fmul float %h_e0, %sp0z
-  %ts1.mul = fmul float %h_e1, %sp1z
-  %ts1 = fadd float %ts0, %ts1.mul
-  %s_ts.mul = fmul float %h_e2, %sp2z
-  %s_ts = fadd float %ts1, %s_ts.mul
-
-  %dt_max = fmul float %best_t, %s_det
-  %dpos = fcmp ogt float %s_det, 0.0
-  %tp0 = fcmp ogt float %s_ts, 0.0
-  %tp1 = fcmp ole float %s_ts, %dt_max
-  %hp = and i1 %tp0, %tp1
-  %tn0 = fcmp olt float %s_ts, 0.0
-  %tn1 = fcmp oge float %s_ts, %dt_max
-  %hn = and i1 %tn0, %tn1
-  %tok = select i1 %dpos, i1 %hp, i1 %hn
-  br i1 %tok, label %chk_dt, label %hit_next
-
-chk_dt:
-  %inv_det = fdiv float 1.0, %s_det
-  %t_val = fmul float %s_ts, %inv_det
-  %hv0xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx, i64 %hl64
-  %hv0yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky, i64 %hl64
-  %hv1xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx, i64 %hl64
-  %hv1yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky, i64 %hl64
-  %hv2xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx, i64 %hl64
-  %hv2yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky, i64 %hl64
-  %hv0x = load float, ptr %hv0xp, align 4
-  %hv0y = load float, ptr %hv0yp, align 4
-  %hv1x = load float, ptr %hv1xp, align 4
-  %hv1y = load float, ptr %hv1yp, align 4
-  %hv2x = load float, ptr %hv2xp, align 4
-  %hv2y = load float, ptr %hv2yp, align 4
-  %hp0x0 = fsub float %hv0x, %sox
-  %hp0y0 = fsub float %hv0y, %soy
-  %hp1x0 = fsub float %hv1x, %sox
-  %hp1y0 = fsub float %hv1y, %soy
-  %hp2x0 = fsub float %hv2x, %sox
-  %hp2y0 = fsub float %hv2y, %soy
-  %sp0x.shear = fmul float %snsx, %hp0z0
-  %sp0x = fadd float %hp0x0, %sp0x.shear
-  %sp0y.shear = fmul float %snsy, %hp0z0
-  %sp0y = fadd float %hp0y0, %sp0y.shear
-  %sp1x.shear = fmul float %snsx, %hp1z0
-  %sp1x = fadd float %hp1x0, %sp1x.shear
-  %sp1y.shear = fmul float %snsy, %hp1z0
-  %sp1y = fadd float %hp1y0, %sp1y.shear
-  %sp2x.shear = fmul float %snsx, %hp2z0
-  %sp2x = fadd float %hp2x0, %sp2x.shear
-  %sp2y.shear = fmul float %snsy, %hp2z0
-  %sp2y = fadd float %hp2y0, %sp2y.shear
-  %dt_ok = call i1 @tri_check_deltat(float %t_val, float %inv_det, float %sp0x, float %sp0y, float %sp0z, float %sp1x, float %sp1y, float %sp1z, float %sp2x, float %sp2y, float %sp2z, float %h_e0, float %h_e1, float %h_e2)
-  br i1 %dt_ok, label %dt_pass, label %hit_next
-
+  %result = call i32 @pbrt_tri8_intersect_lane(ptr %blk, i32 %hl, %struct.Vec3f %ro, %struct.Vec3f %rd, float %best_t, ptr %t_p, ptr %p0, ptr %p1, ptr %p2)
+  %found = icmp ne i32 %result, 0
+  br i1 %found, label %dt_pass, label %hit_next
 dt_pass:
-  %b0 = fmul float %h_e0, %inv_det
-  %b1 = fmul float %h_e1, %inv_det
-  %b2 = fmul float %h_e2, %inv_det
+  %t_val = load float, ptr %t_p, align 8
+  %b0 = load float, ptr %p0, align 8
+  %b1 = load float, ptr %p1, align 8
+  %b2 = load float, ptr %p2, align 8
   br i1 %is_alpha, label %chk_alpha_lane, label %load_opaque_meta, !prof !0
 
 load_opaque_meta:
@@ -6598,7 +6502,7 @@ load_opaque_meta:
   %pk7 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 7
   %tbase_arr = load ptr, ptr %pk6, align 8
   %tprims_arr = load ptr, ptr %pk7, align 8
-  %tbp = getelementptr inbounds i32, ptr %tbase_arr, i64 %bi64
+  %tbp = getelementptr inbounds [2 x i32], ptr %tbase_arr, i64 %bi64, i32 0
   %tbase = load i32, ptr %tbp, align 4
   %tp_idx = add nsw i32 %tbase, %hl
   %tp_idx64 = sext i32 %tp_idx to i64
@@ -6616,7 +6520,7 @@ chk_alpha_lane:
   %abase_arr = load ptr, ptr %pk16, align 8
   %alanes_arr = load ptr, ptr %pk17, align 8
   %textures_a = load ptr, ptr %pk10, align 8
-  %abp = getelementptr inbounds i32, ptr %abase_arr, i64 %bi64
+  %abp = getelementptr inbounds [2 x i32], ptr %abase_arr, i64 %bi64, i32 0
   %abase = load i32, ptr %abp, align 4
   %al_idx = add nsw i32 %abase, %hl
   %al_idx64 = sext i32 %al_idx to i64
@@ -6666,7 +6570,7 @@ accept_hit:
   br label %hit_next
 
 hit_next:
-  %best_t_n = phi float [ %best_t, %hit_loop ], [ %best_t, %chk_dt ], [ %best_t, %do_eval_alpha ], [ %t_val, %accept_hit ]
+  %best_t_n = phi float [ %best_t, %hit_loop ], [ %best_t, %do_eval_alpha ], [ %t_val, %accept_hit ]
   %hm_m1 = sub i8 %hm, 1
   %hm_n = and i8 %hm, %hm_m1
   %hm_more = icmp ne i8 %hm_n, 0
@@ -6677,19 +6581,71 @@ ret_done:
 }
 
 ; Outlined cold scalar-lane t_chk + chk_dt + unified opaque/alpha check for 288B Tri8Verts shadow any-hit!
-define internal i32 @tri8_tchk_any(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep, ptr noalias readonly captures(none) %dbl_scratch, float %sox, float %soy, float %soz, float %snsx, float %snsy, float %sz_s, float %tmax) nounwind noinline {
+define internal i32 @tri8_tchk_any(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep, float %tmax) nounwind noinline {
 entry:
-  %e0_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %e1_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %e2_arr = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  %kx32 = and i32 %flags, 3
-  %ky_s = lshr i32 %flags, 2
-  %ky32 = and i32 %ky_s, 3
-  %kz_s = lshr i32 %flags, 4
-  %kz32 = and i32 %kz_s, 3
-  %kx = zext nneg i32 %kx32 to i64
-  %ky = zext nneg i32 %ky32 to i64
-  %kz = zext nneg i32 %kz32 to i64
+  %kind = and i32 %flags, 64
+  %alpha = icmp ne i32 %kind, 0
+  %opaque_p = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 6
+  %alpha_p = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 16
+  %base_p = select i1 %alpha, ptr %alpha_p, ptr %opaque_p
+  %base = load ptr, ptr %base_p, align 8
+  %code_p = getelementptr [2 x i32], ptr %base, i32 %bi, i32 1
+  %tree = load i32, ptr %code_p, align 4
+  %rop = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 3
+  %rdp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 4
+  %ro = load %struct.Vec3f, ptr %rop, align 4
+  %rd = load %struct.Vec3f, ptr %rdp, align 4
+  %em = lshr i32 %flags, 8
+  %mask = trunc i32 %em to i8
+  %multi = icmp slt i32 %tree, 0
+  br i1 %multi, label %large, label %single
+large:
+  %all = zext i8 %mask to i64
+  br label %loop
+single:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @pbrt_tree_groups(i32 %tree, i32 %signs)
+  br label %loop
+loop:
+  %groups = phi i64 [ %all, %large ], [ %order, %single ], [ %rest, %advance ]
+  %remaining = phi i8 [ %mask, %large ], [ %mask, %single ], [ %next, %advance ]
+  %group = trunc i64 %groups to i8
+  %rest = lshr i64 %groups, 8
+  %candidates = and i8 %group, %remaining
+  %empty = icmp eq i8 %candidates, 0
+  br i1 %empty, label %advance, label %group_hit
+group_hit:
+  br i1 %multi, label %visit, label %bounds
+bounds:
+  %box = call %struct.Bounds3f @pbrt_tri8_bounds(ptr %blk, i8 %group)
+  %admit = call i1 @pbrt_leaf_hit(%struct.Bounds3f %box, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, i1 true)
+  br i1 %admit, label %visit, label %advance
+visit:
+  %low = and i32 %flags, 255
+  %bits = zext i8 %candidates to i32
+  %high = shl i32 %bits, 8
+  %leaf_flags = or i32 %low, %high
+  %hit = call i32 @tri8_leaf_any(ptr %blk, i32 %bi, i32 %leaf_flags, ptr %pack, ptr %bvh, ptr %cv_prep, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
+  %success = icmp ne i32 %hit, 0
+  br i1 %success, label %hit_one, label %advance
+hit_one:
+  ret i32 1
+advance:
+  %next = xor i8 %remaining, %candidates
+  %none = icmp eq i8 %next, 0
+  %finished = icmp eq i64 %rest, 0
+  %done = or i1 %none, %finished
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i32 0
+}
+
+define internal i32 @tri8_leaf_any(ptr noalias readonly captures(none) %blk, i32 %bi, i32 %flags, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
+entry:
+  %t_p = alloca float, align 8
+  %p0 = alloca float, align 8
+  %p1 = alloca float, align 8
+  %p2 = alloca float, align 8
   %ia_bit = and i32 %flags, 64
   %is_alpha = icmp ne i32 %ia_bit, 0
   %em_s = lshr i32 %flags, 8
@@ -6701,82 +6657,14 @@ hit_loop:
   %hm = phi i8 [ %emask, %entry ], [ %hm_n, %hit_next ]
   %hl8 = call i8 @llvm.cttz.i8(i8 %hm, i1 true)
   %hl = zext i8 %hl8 to i32
-  %hl64 = zext i8 %hl8 to i64
-  %pe0 = getelementptr inbounds float, ptr %e0_arr, i64 %hl64
-  %pe1 = getelementptr inbounds float, ptr %e1_arr, i64 %hl64
-  %pe2 = getelementptr inbounds float, ptr %e2_arr, i64 %hl64
-  %h_e0 = load float, ptr %pe0, align 4
-  %h_e1 = load float, ptr %pe1, align 4
-  %h_e2 = load float, ptr %pe2, align 4
-  %sd0 = fadd float %h_e0, %h_e1
-  %s_det = fadd float %sd0, %h_e2
-
-  %hv0zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kz, i64 %hl64
-  %hv1zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kz, i64 %hl64
-  %hv2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz, i64 %hl64
-  %hv0z = load float, ptr %hv0zp, align 4
-  %hv1z = load float, ptr %hv1zp, align 4
-  %hv2z = load float, ptr %hv2zp, align 4
-  %hp0z0 = fsub float %hv0z, %soz
-  %hp1z0 = fsub float %hv1z, %soz
-  %hp2z0 = fsub float %hv2z, %soz
-  %sp0z = fmul float %sz_s, %hp0z0
-  %sp1z = fmul float %sz_s, %hp1z0
-  %sp2z = fmul float %sz_s, %hp2z0
-  %ts0 = fmul float %h_e0, %sp0z
-  %ts1.mul = fmul float %h_e1, %sp1z
-  %ts1 = fadd float %ts0, %ts1.mul
-  %s_ts.mul = fmul float %h_e2, %sp2z
-  %s_ts = fadd float %ts1, %s_ts.mul
-
-  %dt_max = fmul float %tmax, %s_det
-  %dpos = fcmp ogt float %s_det, 0.0
-  %tp0 = fcmp ogt float %s_ts, 0.0
-  %tp1 = fcmp ole float %s_ts, %dt_max
-  %hp = and i1 %tp0, %tp1
-  %tn0 = fcmp olt float %s_ts, 0.0
-  %tn1 = fcmp oge float %s_ts, %dt_max
-  %hn = and i1 %tn0, %tn1
-  %tok = select i1 %dpos, i1 %hp, i1 %hn
-  br i1 %tok, label %chk_dt, label %hit_next
-
-chk_dt:
-  %inv_det = fdiv float 1.0, %s_det
-  %t_val = fmul float %s_ts, %inv_det
-  %hv0xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx, i64 %hl64
-  %hv0yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky, i64 %hl64
-  %hv1xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx, i64 %hl64
-  %hv1yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky, i64 %hl64
-  %hv2xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx, i64 %hl64
-  %hv2yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky, i64 %hl64
-  %hv0x = load float, ptr %hv0xp, align 4
-  %hv0y = load float, ptr %hv0yp, align 4
-  %hv1x = load float, ptr %hv1xp, align 4
-  %hv1y = load float, ptr %hv1yp, align 4
-  %hv2x = load float, ptr %hv2xp, align 4
-  %hv2y = load float, ptr %hv2yp, align 4
-  %hp0x0 = fsub float %hv0x, %sox
-  %hp0y0 = fsub float %hv0y, %soy
-  %hp1x0 = fsub float %hv1x, %sox
-  %hp1y0 = fsub float %hv1y, %soy
-  %hp2x0 = fsub float %hv2x, %sox
-  %hp2y0 = fsub float %hv2y, %soy
-  %sp0x.shear = fmul float %snsx, %hp0z0
-  %sp0x = fadd float %hp0x0, %sp0x.shear
-  %sp0y.shear = fmul float %snsy, %hp0z0
-  %sp0y = fadd float %hp0y0, %sp0y.shear
-  %sp1x.shear = fmul float %snsx, %hp1z0
-  %sp1x = fadd float %hp1x0, %sp1x.shear
-  %sp1y.shear = fmul float %snsy, %hp1z0
-  %sp1y = fadd float %hp1y0, %sp1y.shear
-  %sp2x.shear = fmul float %snsx, %hp2z0
-  %sp2x = fadd float %hp2x0, %sp2x.shear
-  %sp2y.shear = fmul float %snsy, %hp2z0
-  %sp2y = fadd float %hp2y0, %sp2y.shear
-  %dt_ok = call i1 @tri_check_deltat(float %t_val, float %inv_det, float %sp0x, float %sp0y, float %sp0z, float %sp1x, float %sp1y, float %sp1z, float %sp2x, float %sp2y, float %sp2z, float %h_e0, float %h_e1, float %h_e2)
-  br i1 %dt_ok, label %dt_pass, label %hit_next
-
+  %result = call i32 @pbrt_tri8_intersect_lane(ptr %blk, i32 %hl, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %t_p, ptr %p0, ptr %p1, ptr %p2)
+  %found = icmp ne i32 %result, 0
+  br i1 %found, label %dt_pass, label %hit_next
 dt_pass:
+  %t_val = load float, ptr %t_p, align 8
+  %b0 = load float, ptr %p0, align 8
+  %b1 = load float, ptr %p1, align 8
+  %b2 = load float, ptr %p2, align 8
   br i1 %is_alpha, label %chk_alpha_lane, label %ret1, !prof !0
 
 chk_alpha_lane:
@@ -6786,7 +6674,7 @@ chk_alpha_lane:
   %abase_arr = load ptr, ptr %pk16, align 8
   %alanes_arr = load ptr, ptr %pk17, align 8
   %textures_a = load ptr, ptr %pk10, align 8
-  %abp = getelementptr inbounds i32, ptr %abase_arr, i64 %bi64
+  %abp = getelementptr inbounds [2 x i32], ptr %abase_arr, i64 %bi64, i32 0
   %abase = load i32, ptr %abp, align 4
   %al_idx = add nsw i32 %abase, %hl
   %al_idx64 = sext i32 %al_idx to i64
@@ -6799,9 +6687,6 @@ chk_alpha_lane:
   br i1 %need_eval, label %do_eval_alpha, label %ret1, !prof !0
 
 do_eval_alpha:
-  %b0 = fmul float %h_e0, %inv_det
-  %b1 = fmul float %h_e1, %inv_det
-  %b2 = fmul float %h_e2, %inv_det
   %f4_a = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
   %meshes_a = load ptr, ptr %f4_a, align 8
   %cp_ro_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 3
@@ -6822,11 +6707,26 @@ ret0:
   ret i32 0
 }
 
-; Zero-spill 8-wide AVX2 unified opaque/alpha Tri8Verts (288B) closest-hit test!
-; Hot 95% miss path reads ONLY 9x32B Tri8Verts (ZERO valid_mask load, ZERO stack spills, returns %cur_tm in XMM0!)
-define internal float @tri8_test_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %cur_tm, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %dbl_scratch) nounwind alwaysinline {
+; Only regular, strictly mixed edge signs can reject a triangle here.
+; Collapsed axes, boundaries and extreme widths take the scalar path.
+define internal <8 x i1> @regular_axis(<8 x float> %a, <8 x float> %b, <8 x float> %c) nounwind memory(none) alwaysinline {
 entry:
-  ; v1 -> p1x, p1y (p1z0 dies immediately — NOT live across edge_chk!)
+  %mx = call <8 x float> @vmax8(<8 x float> %a, <8 x float> %b)
+  %upper = call <8 x float> @vmax8(<8 x float> %mx, <8 x float> %c)
+  %mn = call <8 x float> @vmin8(<8 x float> %a, <8 x float> %b)
+  %lower = call <8 x float> @vmin8(<8 x float> %mn, <8 x float> %c)
+  %negative = fneg <8 x float> %lower
+  %m = call <8 x float> @vmax8(<8 x float> %upper, <8 x float> %negative)
+  %lo = call <8 x float> @splat8(float f0x30800000)
+  %hi = call <8 x float> @splat8(float f0x4E800000)
+  %ge = fcmp oge <8 x float> %m, %lo
+  %le = fcmp ole <8 x float> %m, %hi
+  %regular = and <8 x i1> %ge, %le
+  ret <8 x i1> %regular
+}
+
+define internal i8 @tri8_candidates(ptr readonly captures(none) %blk, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy) nounwind memory(read) alwaysinline {
+entry:
   %v1zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kz
   %v1z = load <8 x float>, ptr %v1zp, align 32
   %p1z0 = fsub <8 x float> %v1z, %voz
@@ -6841,7 +6741,6 @@ entry:
   %p1y.shear = fmul <8 x float> %vnsy, %p1z0
   %p1y = fadd <8 x float> %p1y0, %p1y.shear
 
-  ; v2 -> p2x, p2y (p2z0 dies immediately)
   %v2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz
   %v2z = load <8 x float>, ptr %v2zp, align 32
   %p2z0 = fsub <8 x float> %v2z, %voz
@@ -6858,7 +6757,6 @@ entry:
 
   %e0_f = call <8 x float> @tri8_edge(<8 x float> %p1x, <8 x float> %p2y, <8 x float> %p1y, <8 x float> %p2x)
 
-  ; v0 -> p0x, p0y (p0z0 dies immediately)
   %v0zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kz
   %v0z = load <8 x float>, ptr %v0zp, align 32
   %p0z0 = fsub <8 x float> %v0z, %voz
@@ -6875,219 +6773,65 @@ entry:
 
   %e1_f = call <8 x float> @tri8_edge(<8 x float> %p2x, <8 x float> %p0y, <8 x float> %p2y, <8 x float> %p0x)
   %e2_f = call <8 x float> @tri8_edge(<8 x float> %p0x, <8 x float> %p1y, <8 x float> %p0y, <8 x float> %p1x)
+  %p0 = fcmp ogt <8 x float> %e0_f, zeroinitializer
+  %p1 = fcmp ogt <8 x float> %e1_f, zeroinitializer
+  %p2 = fcmp ogt <8 x float> %e2_f, zeroinitializer
+  %n0 = fcmp olt <8 x float> %e0_f, zeroinitializer
+  %n1 = fcmp olt <8 x float> %e1_f, zeroinitializer
+  %n2 = fcmp olt <8 x float> %e2_f, zeroinitializer
+  %p01 = or <8 x i1> %p0, %p1
+  %n01 = or <8 x i1> %n0, %n1
+  %pos = or <8 x i1> %p01, %p2
+  %neg = or <8 x i1> %n01, %n2
+  %mixed = and <8 x i1> %pos, %neg
+  %z0 = or <8 x i1> %p0, %n0
+  %z1 = or <8 x i1> %p1, %n1
+  %z2 = or <8 x i1> %p2, %n2
+  %z01 = and <8 x i1> %z0, %z1
+  %nonzero = and <8 x i1> %z01, %z2
+  %xok = call <8 x i1> @regular_axis(<8 x float> %p0x, <8 x float> %p1x, <8 x float> %p2x)
+  %yok = call <8 x i1> @regular_axis(<8 x float> %p0y, <8 x float> %p1y, <8 x float> %p2y)
+  %range = and <8 x i1> %xok, %yok
+  %ordinary = and <8 x i1> %nonzero, %range
+  %reject = and <8 x i1> %mixed, %ordinary
+  %miss = bitcast <8 x i1> %reject to i8
+  %keep = xor i8 %miss, -1
+  %mask = and i8 %keep, %vm8
+  ret i8 %mask
+}
 
-  %z0 = fcmp oeq <8 x float> %e0_f, zeroinitializer
-  %z1 = fcmp oeq <8 x float> %e1_f, zeroinitializer
-  %z2 = fcmp oeq <8 x float> %e2_f, zeroinitializer
-  %z01 = or <8 x i1> %z0, %z1
-  %zany = or <8 x i1> %z01, %z2
-  %zraw = bitcast <8 x i1> %zany to i8
-  %zmask = and i8 %zraw, %vm8
-  %has_z = icmp ne i8 %zmask, 0
-  br i1 %has_z, label %do_dbl, label %edge_chk, !prof !0
-
-do_dbl:
-  %dsox = extractelement <8 x float> %vox, i32 0
-  %dsoy = extractelement <8 x float> %voy, i32 0
-  %dsoz = extractelement <8 x float> %voz, i32 0
-  %dsnsx = extractelement <8 x float> %vnsx, i32 0
-  %dsnsy = extractelement <8 x float> %vnsy, i32 0
-  %de0_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %de1_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %de2_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  store <8 x float> %e0_f, ptr %de0_p, align 32
-  store <8 x float> %e1_f, ptr %de1_p, align 32
-  store <8 x float> %e2_f, ptr %de2_p, align 32
-  call void @tri8_dbl_cold(ptr %blk, i64 %kx, i64 %ky, i64 %kz, i8 %zmask, float %dsox, float %dsoy, float %dsoz, float %dsnsx, float %dsnsy, ptr %de0_p, ptr %de1_p, ptr %de2_p)
-  %de0_n = load <8 x float>, ptr %de0_p, align 32
-  %de1_n = load <8 x float>, ptr %de1_p, align 32
-  %de2_n = load <8 x float>, ptr %de2_p, align 32
-  br label %edge_chk
-
-edge_chk:
-  %e0 = phi <8 x float> [ %e0_f, %entry ], [ %de0_n, %do_dbl ]
-  %e1 = phi <8 x float> [ %e1_f, %entry ], [ %de1_n, %do_dbl ]
-  %e2 = phi <8 x float> [ %e2_f, %entry ], [ %de2_n, %do_dbl ]
-
-  %ge0 = fcmp oge <8 x float> %e0, zeroinitializer
-  %ge1 = fcmp oge <8 x float> %e1, zeroinitializer
-  %ge2 = fcmp oge <8 x float> %e2, zeroinitializer
-  %ge01 = and <8 x i1> %ge0, %ge1
-  %all_ge = and <8 x i1> %ge01, %ge2
-
-  %le0 = fcmp ole <8 x float> %e0, zeroinitializer
-  %le1 = fcmp ole <8 x float> %e1, zeroinitializer
-  %le2 = fcmp ole <8 x float> %e2, zeroinitializer
-  %le01 = and <8 x i1> %le0, %le1
-  %all_le = and <8 x i1> %le01, %le2
-
-  %same_s = or <8 x i1> %all_ge, %all_le
-  %det0 = fadd <8 x float> %e0, %e1
-  %det = fadd <8 x float> %det0, %e2
-  %det_nz = fcmp one <8 x float> %det, zeroinitializer
-  %eok = and <8 x i1> %same_s, %det_nz
-  %eraw = bitcast <8 x i1> %eok to i8
-  %emask = and i8 %eraw, %vm8
-  %any_e = icmp ne i8 %emask, 0
-  br i1 %any_e, label %t_chk, label %ret_miss, !prof !0
-
-t_chk:
-  %te0_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %te1_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %te2_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  store <8 x float> %e0, ptr %te0_p, align 32
-  store <8 x float> %e1, ptr %te1_p, align 32
-  store <8 x float> %e2, ptr %te2_p, align 32
-  %tsox = extractelement <8 x float> %vox, i32 0
-  %tsoy = extractelement <8 x float> %voy, i32 0
-  %tsoz = extractelement <8 x float> %voz, i32 0
-  %tsnsx = extractelement <8 x float> %vnsx, i32 0
-  %tsnsy = extractelement <8 x float> %vnsy, i32 0
-  %ia_f = select i1 %is_alpha, i32 64, i32 0
-  %em32 = zext i8 %emask to i32
-  %em_sh = shl nuw nsw i32 %em32, 8
-  %fl0 = or disjoint i32 %kxyz, %ia_f
-  %flags = or disjoint i32 %fl0, %em_sh
-  %new_tm = call float @tri8_tchk_closest(ptr %blk, i32 %bi, i32 %flags, ptr %pack, ptr %bvh, ptr %hit_state, ptr %dbl_scratch, float %tsox, float %tsoy, float %tsoz, float %tsnsx, float %tsnsy, float %sz_s, float %cur_tm)
-  ret float %new_tm
-
-ret_miss:
+define internal float @tri8_test_closest(ptr noalias readonly captures(none) %blk, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %cur_tm, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias captures(none) %hit_state) nounwind alwaysinline {
+entry:
+  %mask = call i8 @tri8_candidates(ptr %blk, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy)
+  %empty = icmp eq i8 %mask, 0
+  br i1 %empty, label %miss, label %query
+miss:
   ret float %cur_tm
+query:
+  %low = select i1 %is_alpha, i32 64, i32 0
+  %bits = zext i8 %mask to i32
+  %high = shl i32 %bits, 8
+  %flags = or i32 %low, %high
+  %hit = call float @tri8_tchk_closest(ptr %blk, i32 %bi, i32 %flags, ptr %pack, ptr %bvh, ptr %hit_state, float %cur_tm)
+  ret float %hit
 }
 
-; Zero-spill 8-wide AVX2 unified opaque/alpha Tri8Verts (288B) shadow any-hit test!
-define internal i32 @tri8_test_any(ptr noalias readonly captures(none) %blk, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %tmax, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep, ptr noalias captures(none) %dbl_scratch) nounwind alwaysinline {
+define internal i32 @tri8_test_any(ptr noalias readonly captures(none) %blk, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %tmax, ptr readonly captures(none) %pack, ptr readonly captures(none) %bvh, ptr noalias readonly captures(none) %cv_prep) nounwind alwaysinline {
 entry:
-  ; v1 -> p1x, p1y
-  %v1zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kz
-  %v1z = load <8 x float>, ptr %v1zp, align 32
-  %p1z0 = fsub <8 x float> %v1z, %voz
-  %v1xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx
-  %v1x = load <8 x float>, ptr %v1xp, align 32
-  %p1x0 = fsub <8 x float> %v1x, %vox
-  %p1x.shear = fmul <8 x float> %vnsx, %p1z0
-  %p1x = fadd <8 x float> %p1x0, %p1x.shear
-  %v1yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky
-  %v1y = load <8 x float>, ptr %v1yp, align 32
-  %p1y0 = fsub <8 x float> %v1y, %voy
-  %p1y.shear = fmul <8 x float> %vnsy, %p1z0
-  %p1y = fadd <8 x float> %p1y0, %p1y.shear
-
-  ; v2 -> p2x, p2y
-  %v2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz
-  %v2z = load <8 x float>, ptr %v2zp, align 32
-  %p2z0 = fsub <8 x float> %v2z, %voz
-  %v2xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx
-  %v2x = load <8 x float>, ptr %v2xp, align 32
-  %p2x0 = fsub <8 x float> %v2x, %vox
-  %p2x.shear = fmul <8 x float> %vnsx, %p2z0
-  %p2x = fadd <8 x float> %p2x0, %p2x.shear
-  %v2yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky
-  %v2y = load <8 x float>, ptr %v2yp, align 32
-  %p2y0 = fsub <8 x float> %v2y, %voy
-  %p2y.shear = fmul <8 x float> %vnsy, %p2z0
-  %p2y = fadd <8 x float> %p2y0, %p2y.shear
-
-  %e0_f = call <8 x float> @tri8_edge(<8 x float> %p1x, <8 x float> %p2y, <8 x float> %p1y, <8 x float> %p2x)
-
-  ; v0 -> p0x, p0y
-  %v0zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kz
-  %v0z = load <8 x float>, ptr %v0zp, align 32
-  %p0z0 = fsub <8 x float> %v0z, %voz
-  %v0xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx
-  %v0x = load <8 x float>, ptr %v0xp, align 32
-  %p0x0 = fsub <8 x float> %v0x, %vox
-  %p0x.shear = fmul <8 x float> %vnsx, %p0z0
-  %p0x = fadd <8 x float> %p0x0, %p0x.shear
-  %v0yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky
-  %v0y = load <8 x float>, ptr %v0yp, align 32
-  %p0y0 = fsub <8 x float> %v0y, %voy
-  %p0y.shear = fmul <8 x float> %vnsy, %p0z0
-  %p0y = fadd <8 x float> %p0y0, %p0y.shear
-
-  %e1_f = call <8 x float> @tri8_edge(<8 x float> %p2x, <8 x float> %p0y, <8 x float> %p2y, <8 x float> %p0x)
-  %e2_f = call <8 x float> @tri8_edge(<8 x float> %p0x, <8 x float> %p1y, <8 x float> %p0y, <8 x float> %p1x)
-
-  %z0 = fcmp oeq <8 x float> %e0_f, zeroinitializer
-  %z1 = fcmp oeq <8 x float> %e1_f, zeroinitializer
-  %z2 = fcmp oeq <8 x float> %e2_f, zeroinitializer
-  %z01 = or <8 x i1> %z0, %z1
-  %zany = or <8 x i1> %z01, %z2
-  %zraw = bitcast <8 x i1> %zany to i8
-  %zmask = and i8 %zraw, %vm8
-  %has_z = icmp ne i8 %zmask, 0
-  br i1 %has_z, label %do_dbl, label %edge_chk, !prof !0
-
-do_dbl:
-  %dsox = extractelement <8 x float> %vox, i32 0
-  %dsoy = extractelement <8 x float> %voy, i32 0
-  %dsoz = extractelement <8 x float> %voz, i32 0
-  %dsnsx = extractelement <8 x float> %vnsx, i32 0
-  %dsnsy = extractelement <8 x float> %vnsy, i32 0
-  %de0_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %de1_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %de2_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  store <8 x float> %e0_f, ptr %de0_p, align 32
-  store <8 x float> %e1_f, ptr %de1_p, align 32
-  store <8 x float> %e2_f, ptr %de2_p, align 32
-  call void @tri8_dbl_cold(ptr %blk, i64 %kx, i64 %ky, i64 %kz, i8 %zmask, float %dsox, float %dsoy, float %dsoz, float %dsnsx, float %dsnsy, ptr %de0_p, ptr %de1_p, ptr %de2_p)
-  %de0_n = load <8 x float>, ptr %de0_p, align 32
-  %de1_n = load <8 x float>, ptr %de1_p, align 32
-  %de2_n = load <8 x float>, ptr %de2_p, align 32
-  br label %edge_chk
-
-edge_chk:
-  %e0 = phi <8 x float> [ %e0_f, %entry ], [ %de0_n, %do_dbl ]
-  %e1 = phi <8 x float> [ %e1_f, %entry ], [ %de1_n, %do_dbl ]
-  %e2 = phi <8 x float> [ %e2_f, %entry ], [ %de2_n, %do_dbl ]
-
-  %ge0 = fcmp oge <8 x float> %e0, zeroinitializer
-  %ge1 = fcmp oge <8 x float> %e1, zeroinitializer
-  %ge2 = fcmp oge <8 x float> %e2, zeroinitializer
-  %ge01 = and <8 x i1> %ge0, %ge1
-  %all_ge = and <8 x i1> %ge01, %ge2
-
-  %le0 = fcmp ole <8 x float> %e0, zeroinitializer
-  %le1 = fcmp ole <8 x float> %e1, zeroinitializer
-  %le2 = fcmp ole <8 x float> %e2, zeroinitializer
-  %le01 = and <8 x i1> %le0, %le1
-  %all_le = and <8 x i1> %le01, %le2
-
-  %same_s = or <8 x i1> %all_ge, %all_le
-  %det0 = fadd <8 x float> %e0, %e1
-  %det = fadd <8 x float> %det0, %e2
-  %det_nz = fcmp one <8 x float> %det, zeroinitializer
-  %eok = and <8 x i1> %same_s, %det_nz
-  %eraw = bitcast <8 x i1> %eok to i8
-  %emask = and i8 %eraw, %vm8
-  %any_e = icmp ne i8 %emask, 0
-  br i1 %any_e, label %t_chk, label %ret0, !prof !0
-
-t_chk:
-  %te0_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 0
-  %te1_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 1
-  %te2_p = getelementptr inbounds <8 x float>, ptr %dbl_scratch, i64 2
-  store <8 x float> %e0, ptr %te0_p, align 32
-  store <8 x float> %e1, ptr %te1_p, align 32
-  store <8 x float> %e2, ptr %te2_p, align 32
-  %tsox = extractelement <8 x float> %vox, i32 0
-  %tsoy = extractelement <8 x float> %voy, i32 0
-  %tsoz = extractelement <8 x float> %voz, i32 0
-  %tsnsx = extractelement <8 x float> %vnsx, i32 0
-  %tsnsy = extractelement <8 x float> %vnsy, i32 0
-  %ia_f = select i1 %is_alpha, i32 64, i32 0
-  %em32 = zext i8 %emask to i32
-  %em_sh = shl nuw nsw i32 %em32, 8
-  %fl0 = or disjoint i32 %kxyz, %ia_f
-  %flags = or disjoint i32 %fl0, %em_sh
-  %h = call i32 @tri8_tchk_any(ptr %blk, i32 %bi, i32 %flags, ptr %pack, ptr %bvh, ptr %cv_prep, ptr %dbl_scratch, float %tsox, float %tsoy, float %tsoz, float %tsnsx, float %tsnsy, float %sz_s, float %tmax)
-  ret i32 %h
-
-ret0:
+  %mask = call i8 @tri8_candidates(ptr %blk, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy)
+  %empty = icmp eq i8 %mask, 0
+  br i1 %empty, label %miss, label %query
+miss:
   ret i32 0
+query:
+  %low = select i1 %is_alpha, i32 64, i32 0
+  %bits = zext i8 %mask to i32
+  %high = shl i32 %bits, 8
+  %flags = or i32 %low, %high
+  %hit = call i32 @tri8_tchk_any(ptr %blk, i32 %bi, i32 %flags, ptr %pack, ptr %bvh, ptr %cv_prep, float %tmax)
+  ret i32 %hit
 }
 
-; ============================================================================
 ; Stochastic Alpha-Cutout & BLAS/TLAS Instance Helpers
 ; ============================================================================
 
@@ -7176,173 +6920,7 @@ entry:
 
 ; Exact pbrt-v4 watertight Woop-Benthin-Wald scalar ray-triangle raw intersection reusing precomputed TriRayPrep!
 ; When %out_t == null (shadow ray), skips writing out_t/b0/b1/b2 and returns 1 on hit.
-define internal i32 @bvh_tri_intersect_raw_prep(ptr %prep, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
-entry:
-  %tm_bad = fcmp ule float %tmax, 0.0
-  br i1 %tm_bad, label %miss, label %shear
-
-shear:
-  %kxp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 0
-  %kyp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 1
-  %kzp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 2
-  %kx64 = load i64, ptr %kxp, align 8
-  %ky64 = load i64, ptr %kyp, align 8
-  %kz64 = load i64, ptr %kzp, align 8
-  %kx = trunc i64 %kx64 to i32
-  %ky = trunc i64 %ky64 to i32
-  %kz = trunc i64 %kz64 to i32
-  %oxp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 3
-  %oyp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 4
-  %ozp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 5
-  %nsxp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 6
-  %nsyp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 7
-  %szp = getelementptr %struct.TriRayPrep, ptr %prep, i64 0, i32 8
-  %ox = load float, ptr %oxp, align 32
-  %oy = load float, ptr %oyp, align 32
-  %oz = load float, ptr %ozp, align 32
-  %nsx = load float, ptr %nsxp, align 32
-  %nsy = load float, ptr %nsyp, align 32
-  %sz = load float, ptr %szp, align 32
-
-  %v0x = call float @v3_axis(%struct.Vec3f %v0, i32 %kx)
-  %v0y = call float @v3_axis(%struct.Vec3f %v0, i32 %ky)
-  %v0z = call float @v3_axis(%struct.Vec3f %v0, i32 %kz)
-  %v1x = call float @v3_axis(%struct.Vec3f %v1, i32 %kx)
-  %v1y = call float @v3_axis(%struct.Vec3f %v1, i32 %ky)
-  %v1z = call float @v3_axis(%struct.Vec3f %v1, i32 %kz)
-  %v2x = call float @v3_axis(%struct.Vec3f %v2, i32 %kx)
-  %v2y = call float @v3_axis(%struct.Vec3f %v2, i32 %ky)
-  %v2z = call float @v3_axis(%struct.Vec3f %v2, i32 %kz)
-
-  %p0x0 = fsub float %v0x, %ox
-  %p0y0 = fsub float %v0y, %oy
-  %p0z0 = fsub float %v0z, %oz
-  %p1x0 = fsub float %v1x, %ox
-  %p1y0 = fsub float %v1y, %oy
-  %p1z0 = fsub float %v1z, %oz
-  %p2x0 = fsub float %v2x, %ox
-  %p2y0 = fsub float %v2y, %oy
-  %p2z0 = fsub float %v2z, %oz
-
-  %p0x.shear = fmul float %nsx, %p0z0
-  %p0x = fadd float %p0x0, %p0x.shear
-  %p0y.shear = fmul float %nsy, %p0z0
-  %p0y = fadd float %p0y0, %p0y.shear
-  %p1x.shear = fmul float %nsx, %p1z0
-  %p1x = fadd float %p1x0, %p1x.shear
-  %p1y.shear = fmul float %nsy, %p1z0
-  %p1y = fadd float %p1y0, %p1y.shear
-  %p2x.shear = fmul float %nsx, %p2z0
-  %p2x = fadd float %p2x0, %p2x.shear
-  %p2y.shear = fmul float %nsy, %p2z0
-  %p2y = fadd float %p2y0, %p2y.shear
-
-  %e0_f = call float @pbrt_diff_of_products(float %p1x, float %p2y, float %p1y, float %p2x)
-  %e1_f = call float @pbrt_diff_of_products(float %p2x, float %p0y, float %p2y, float %p0x)
-  %e2_f = call float @pbrt_diff_of_products(float %p0x, float %p1y, float %p0y, float %p1x)
-
-  %z0 = fcmp oeq float %e0_f, 0.0
-  %z1 = fcmp oeq float %e1_f, 0.0
-  %z2 = fcmp oeq float %e2_f, 0.0
-  %z01 = or i1 %z0, %z1
-  %any_z = or i1 %z01, %z2
-  br i1 %any_z, label %dbl_fb, label %edge_t, !prof !0
-
-dbl_fb:
-  %d0x = fpext float %p0x to double
-  %d0y = fpext float %p0y to double
-  %d1x = fpext float %p1x to double
-  %d1y = fpext float %p1y to double
-  %d2x = fpext float %p2x to double
-  %d2y = fpext float %p2y to double
-  %m0a = fmul double %d1x, %d2y
-  %m0b = fmul double %d1y, %d2x
-  %e0_d = fsub double %m0a, %m0b
-  %m1a = fmul double %d2x, %d0y
-  %m1b = fmul double %d2y, %d0x
-  %e1_d = fsub double %m1a, %m1b
-  %m2a = fmul double %d0x, %d1y
-  %m2b = fmul double %d0y, %d1x
-  %e2_d = fsub double %m2a, %m2b
-  %e0_fb = fptrunc double %e0_d to float
-  %e1_fb = fptrunc double %e1_d to float
-  %e2_fb = fptrunc double %e2_d to float
-  br label %edge_t
-
-edge_t:
-  %e0 = phi float [ %e0_f, %shear ], [ %e0_fb, %dbl_fb ]
-  %e1 = phi float [ %e1_f, %shear ], [ %e1_fb, %dbl_fb ]
-  %e2 = phi float [ %e2_f, %shear ], [ %e2_fb, %dbl_fb ]
-
-  %lt0 = fcmp olt float %e0, 0.0
-  %lt1 = fcmp olt float %e1, 0.0
-  %lt2 = fcmp olt float %e2, 0.0
-  %gt0 = fcmp ogt float %e0, 0.0
-  %gt1 = fcmp ogt float %e1, 0.0
-  %gt2 = fcmp ogt float %e2, 0.0
-  %any_lt0 = or i1 %lt0, %lt1
-  %any_lt = or i1 %any_lt0, %lt2
-  %any_gt0 = or i1 %gt0, %gt1
-  %any_gt = or i1 %any_gt0, %gt2
-  %mixed = and i1 %any_lt, %any_gt
-  br i1 %mixed, label %miss, label %det_chk
-
-det_chk:
-  %det0 = fadd float %e0, %e1
-  %det = fadd float %det0, %e2
-  %det_z = fcmp ueq float %det, 0.0
-  br i1 %det_z, label %miss, label %t_chk
-
-t_chk:
-  %p0z = fmul float %sz, %p0z0
-  %p1z = fmul float %sz, %p1z0
-  %p2z = fmul float %sz, %p2z0
-  %ts0 = fmul float %e0, %p0z
-  %ts1.mul = fmul float %e1, %p1z
-  %ts1 = fadd float %ts0, %ts1.mul
-  %t_scaled.mul = fmul float %e2, %p2z
-  %t_scaled = fadd float %ts1, %t_scaled.mul
-
-  %det_pos = fcmp ogt float %det, 0.0
-  %dt_max = fmul float %tmax, %det
-  %bad_p0 = fcmp ule float %t_scaled, 0.0
-  %bad_p1 = fcmp ugt float %t_scaled, %dt_max
-  %bad_p = or i1 %bad_p0, %bad_p1
-  %bad_n0 = fcmp uge float %t_scaled, 0.0
-  %bad_n1 = fcmp ult float %t_scaled, %dt_max
-  %bad_n = or i1 %bad_n0, %bad_n1
-  %bad_t = select i1 %det_pos, i1 %bad_p, i1 %bad_n
-  br i1 %bad_t, label %miss, label %hit
-
-hit:
-  %inv_det = fdiv float 1.0, %det
-  %t = fmul float %t_scaled, %inv_det
-  %dt_ok = call i1 @tri_check_deltat(float %t, float %inv_det, float %p0x, float %p0y, float %p0z, float %p1x, float %p1y, float %p1z, float %p2x, float %p2y, float %p2z, float %e0, float %e1, float %e2)
-  br i1 %dt_ok, label %hit_ok, label %miss
-
-hit_ok:
-  %has_out = icmp ne ptr %out_t, null
-  br i1 %has_out, label %write_out, label %ret1
-
-write_out:
-  %b0 = fmul float %e0, %inv_det
-  %b1 = fmul float %e1, %inv_det
-  %b2 = fmul float %e2, %inv_det
-  store float %t, ptr %out_t, align 4
-  store float %b0, ptr %out_b0, align 4
-  store float %b1, ptr %out_b1, align 4
-  store float %b2, ptr %out_b2, align 4
-  br label %ret1
-
-ret1:
-  ret i32 1
-
-miss:
-  ret i32 0
-}
-
-; Raw mesh triangle test (for non-alpha triangles in mixed generic leaves, reusing precomputed TriRayPrep!)
-define internal i32 @bvh_tri_intersect_mesh(ptr %mesh, i32 %tri_idx, ptr %prep, float %tmax, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
+define internal i32 @bvh_tri_intersect_mesh(ptr %mesh, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
 entry:
   %pp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
   %ip = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
@@ -7361,12 +6939,12 @@ entry:
   %v0 = call %struct.Vec3f @bvh_load_v3(ptr %P, i32 %i0)
   %v1 = call %struct.Vec3f @bvh_load_v3(ptr %P, i32 %i1)
   %v2 = call %struct.Vec3f @bvh_load_v3(ptr %P, i32 %i2)
-  %ok = call i32 @bvh_tri_intersect_raw_prep(ptr %prep, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2)
+  %ok = call i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2)
   ret i32 %ok
 }
 
 ; Fast Pre-SI Alpha-Cutout triangle test for mixed generic leaves (reuses precomputed TriRayPrep!)
-define internal i32 @tri_alpha_intersect_raw(ptr %mesh, i32 %tri_idx, ptr %prep, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %textures, i32 %alpha_tid, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
+define internal i32 @tri_alpha_intersect_raw(ptr %mesh, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %textures, i32 %alpha_tid, ptr %out_t, ptr %out_b0, ptr %out_b1, ptr %out_b2) nounwind {
 entry:
   %t_a = alloca float, align 4
   %b0_a = alloca float, align 4
@@ -7391,7 +6969,7 @@ entry:
   %v1 = call %struct.Vec3f @bvh_load_v3(ptr %P, i32 %i1)
   %v2 = call %struct.Vec3f @bvh_load_v3(ptr %P, i32 %i2)
 
-  %hit = call i32 @bvh_tri_intersect_raw_prep(ptr %prep, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t_a, ptr %b0_a, ptr %b1_a, ptr %b2_a)
+  %hit = call i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t_a, ptr %b0_a, ptr %b1_a, ptr %b2_a)
   %ok = icmp ne i32 %hit, 0
   br i1 %ok, label %comp_uv, label %reject
 
@@ -8135,7 +7713,7 @@ ret_false:
   ret i1 false
 }
 
-define internal void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr readonly captures(none) %prep, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
+define internal void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t = alloca float, align 4
@@ -8360,12 +7938,12 @@ g_tri:
   br i1 %g_do_alpha, label %g_tri_alpha, label %g_tri_std
 
 g_tri_alpha:
-  %gta_ok = call i32 @tri_alpha_intersect_raw(ptr %gmesh, i32 %gtid, ptr %prep, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %textures_g, i32 %g_atid, ptr %tmp_t, ptr %tmp_b0, ptr %tmp_b1, ptr %tmp_b2)
+  %gta_ok = call i32 @tri_alpha_intersect_raw(ptr %gmesh, i32 %gtid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %textures_g, i32 %g_atid, ptr %tmp_t, ptr %tmp_b0, ptr %tmp_b1, ptr %tmp_b2)
   %gta_b = icmp ne i32 %gta_ok, 0
   br i1 %gta_b, label %g_hit_tri, label %gen_next
 
 g_tri_std:
-  %gt_ok = call i32 @bvh_tri_intersect_mesh(ptr %gmesh, i32 %gtid, ptr %prep, float %gtm, ptr %tmp_t, ptr %tmp_b0, ptr %tmp_b1, ptr %tmp_b2)
+  %gt_ok = call i32 @bvh_tri_intersect_mesh(ptr %gmesh, i32 %gtid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %tmp_t, ptr %tmp_b0, ptr %tmp_b1, ptr %tmp_b2)
   %gt_b = icmp ne i32 %gt_ok, 0
   br i1 %gt_b, label %g_hit_tri, label %gen_next
 
@@ -8522,7 +8100,7 @@ done:
 }
 
 ; Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
-define internal i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr readonly captures(none) %prep, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
+define internal i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t2 = alloca [2 x float], align 4
@@ -8677,11 +8255,11 @@ g_tri:
   br i1 %g_do_alpha, label %g_tri_alpha, label %g_tri_std
 
 g_tri_alpha:
-  %gta_ok = call i32 @tri_alpha_intersect_raw(ptr %gmesh, i32 %gtid, ptr %prep, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %textures_g, i32 %g_atid, ptr null, ptr null, ptr null, ptr null)
+  %gta_ok = call i32 @tri_alpha_intersect_raw(ptr %gmesh, i32 %gtid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %textures_g, i32 %g_atid, ptr null, ptr null, ptr null, ptr null)
   br label %g_chk
 
 g_tri_std:
-  %gt_ok = call i32 @bvh_tri_intersect_mesh(ptr %gmesh, i32 %gtid, ptr %prep, float %tmax, ptr null, ptr null, ptr null, ptr null)
+  %gt_ok = call i32 @bvh_tri_intersect_mesh(ptr %gmesh, i32 %gtid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null)
   br label %g_chk
 
 g_chk_sh:
@@ -8884,12 +8462,7 @@ entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
   %inline_stk = alloca [128 x %struct.MBVH8StackEntry], align 16
-  %t0_arr = alloca [8 x float], align 32
-  %sort_l = alloca [8 x i32], align 16
-  %sort_t = alloca [8 x float], align 16
-  %tri_prep = alloca %struct.TriRayPrep, align 32
   %hit_state = alloca %struct.MBVH8HitState, align 16
-  %dbl_scratch = alloca [3 x <8 x float>], align 32
   store ptr %inline_stk, ptr %stack_p, align 8
   store i64 128, ptr %cap_p, align 8
 
@@ -8904,8 +8477,6 @@ entry:
   %alpha_verts = load ptr, ptr %pk15, align 8
   %hot_blps = load ptr, ptr %pk20, align 8
 
-  %f2 = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
-  %prims = load ptr, ptr %f2, align 8
 
   %rox = extractvalue %struct.Vec3f %ro, 0
   %roy = extractvalue %struct.Vec3f %ro, 1
@@ -8948,7 +8519,6 @@ entry:
   %idx = extractelement <4 x float> %inv_raw, i32 0
   %idy = extractelement <4 x float> %inv_raw, i32 1
   %idz = extractelement <4 x float> %inv_raw, i32 2
-  %sz_s = extractelement <4 x float> %inv_raw, i32 3
   %inv_d4 = insertelement <4 x float> %inv_raw, float 0.0, i32 3
 
   ; IntersectTriangle divides the two shears directly; only z uses 1/dz.
@@ -8956,21 +8526,11 @@ entry:
   %sy_t = fdiv float %rdy_t, %rdz_t
   %nsx_t = fneg float %sx_t
   %nsy_t = fneg float %sy_t
-  %kx = zext nneg i32 %kx_f to i64
-  %ky = zext nneg i32 %ky_f to i64
-  %kz = zext nneg i32 %kz32 to i64
   %vox = call <8 x float> @splat8(float %ox_t)
   %voy = call <8 x float> @splat8(float %oy_t)
   %voz = call <8 x float> @splat8(float %oz_t)
   %vnsx = call <8 x float> @splat8(float %nsx_t)
   %vnsy = call <8 x float> @splat8(float %nsy_t)
-  ; Populate stack %tri_prep ONLY when generic leaves exist (0 stack writes on opaque AND alpha Tri8!)
-  %need_pm = icmp ne ptr %prims, null
-  br i1 %need_pm, label %store_pm, label %prep_slab, !prof !0
-
-store_pm:
-  %vsz_c = call <8 x float> @splat8(float %sz_s)
-  call void @store_tri_prep(ptr %tri_prep, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, <8 x float> %vsz_c)
   br label %prep_slab
 
 prep_slab:
@@ -8995,6 +8555,8 @@ prep_slab:
   %hs_rl_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
   %hs_ro_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 16
   %hs_rd_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 17
+  store %struct.Vec3f %ro, ptr %hs_ro_p, align 4
+  store %struct.Vec3f %rd, ptr %hs_rd_p, align 4
   ; Defer hs_rl/hs_ro/hs_rd/hs_tm stores until alpha or cold ext leaf; keep cur_tm in SSA register!
   store i32 0, ptr %hs_wk_p, align 4
   store i32 0, ptr %hs_ht_p, align 4
@@ -9020,475 +8582,47 @@ do_int:
   br i1 %no_hits, label %pop_loop, label %has_hits
 
 has_hits:
-  %cnt = call i8 @llvm.ctpop.i8(i8 %mask)
-  %is_one = icmp eq i8 %cnt, 1
-  br i1 %is_one, label %hit_one, label %chk_two
-
-hit_one:
-  %l0_1 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_1 to i64
-  %c0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %l0_64
-  %c0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %l0_64
-  %c0_i = load i32, ptr %c0_ip, align 4
-  %c0_m16 = load i16, ptr %c0_mp, align 2
-  %c0_m = zext i16 %c0_m16 to i32
-  br label %visit_next
-
-chk_two:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %opposite = xor i32 %signs, 7
+  %order = call i64 @active_children(ptr %mnode, i8 %mask, i32 %opposite)
+  %single = icmp ule i64 %order, 255
+  br i1 %single, label %visit_next, label %reserve
+reserve:
   %stk = call ptr @mbvh8_stack_reserve(ptr %stack_p, ptr %cap_p, i64 %sp, i64 ptrtoint (ptr getelementptr (%struct.MBVH8StackEntry, ptr null, i64 1) to i64))
-  store <8 x float> %slab_t0, ptr %t0_arr, align 32
-  %is_two = icmp eq i8 %cnt, 2
-  br i1 %is_two, label %hit_two, label %chk_three
-
-hit_two:
-  %la8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %mm1 = sub i8 %mask, 1
-  %mrem = and i8 %mask, %mm1
-  %lb8 = call i8 @llvm.cttz.i8(i8 %mrem, i1 true)
-  %la = zext i8 %la8 to i64
-  %lb = zext i8 %lb8 to i64
-  %ta_p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %la
-  %tb_p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %lb
-  %ta = load float, ptr %ta_p, align 4
-  %tb = load float, ptr %tb_p, align 4
-  %a_far = fcmp ogt float %ta, %tb
-  %near_l = select i1 %a_far, i64 %lb, i64 %la
-  %far_l = select i1 %a_far, i64 %la, i64 %lb
-  %far_t = select i1 %a_far, float %ta, float %tb
-  %cn_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %near_l
-  %cn_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %near_l
-  %cf_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %far_l
-  %cf_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %far_l
-  %cn_i = load i32, ptr %cn_ip, align 4
-  %cn_m16 = load i16, ptr %cn_mp, align 2
-  %cn_m = zext i16 %cn_m16 to i32
-  %cf_i = load i32, ptr %cf_ip, align 4
-  %cf_m16 = load i16, ptr %cf_mp, align 2
-  %cf_m = zext i16 %cf_m16 to i32
-  %cn_is_int = icmp eq i32 %cn_m, 1
-  br i1 %cn_is_int, label %pf_two_int, label %pf_two_chk_t8
-
-pf_two_int:
-  %cn64 = sext i32 %cn_i to i64
-  %cn_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cn64
-  call void @llvm.prefetch.p0(ptr %cn_np, i32 0, i32 3, i32 1)
-  %cn_np1 = getelementptr inbounds i8, ptr %cn_np, i64 64
-  call void @llvm.prefetch.p0(ptr %cn_np1, i32 0, i32 3, i32 1)
-  br label %do_p2
-
-pf_two_chk_t8:
-  %cn_is_t8 = icmp slt i32 %cn_m, 32768
-  br i1 %cn_is_t8, label %pf_two_t8, label %do_p2
-
-pf_two_t8:
-  %cn_t8_64 = sext i32 %cn_i to i64
-  %cn_is_a = icmp sge i32 %cn_m, 16384
-  %cn_va = select i1 %cn_is_a, ptr %alpha_verts, ptr %tri8_verts
-  %cn_vp = getelementptr inbounds %struct.Tri8Verts, ptr %cn_va, i64 %cn_t8_64
-  call void @llvm.prefetch.p0(ptr %cn_vp, i32 0, i32 3, i32 1)
-  %cn_vp1 = getelementptr inbounds i8, ptr %cn_vp, i64 64
-  call void @llvm.prefetch.p0(ptr %cn_vp1, i32 0, i32 3, i32 1)
-  br label %do_p2
-
-do_p2:
-  %se2 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %si2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 0
-  %sm2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 1
-  %st2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 2
-  store i32 %cf_i, ptr %si2_p, align 4
-  store i32 %cf_m, ptr %sm2_p, align 4
-  store float %far_t, ptr %st2_p, align 4
-  %sp_p2 = add nuw nsw i64 %sp, 1
-  br label %visit_next
-
-; Branchless 3-CAS register sorting network for cnt == 3 (u64 key = (t0_u32 << 3) | lane, t0 >= +0.0 guaranteed!)
-chk_three:
-  %is_three = icmp eq i8 %cnt, 3
-  br i1 %is_three, label %hit_three, label %chk_four
-
-hit_three:
-  %h3_l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %h3_m1 = sub i8 %mask, 1
-  %h3_r1 = and i8 %mask, %h3_m1
-  %h3_l1_8 = call i8 @llvm.cttz.i8(i8 %h3_r1, i1 true)
-  %h3_m2 = sub i8 %h3_r1, 1
-  %h3_r2 = and i8 %h3_r1, %h3_m2
-  %h3_l2_8 = call i8 @llvm.cttz.i8(i8 %h3_r2, i1 true)
-  %h3_l0 = zext i8 %h3_l0_8 to i64
-  %h3_l1 = zext i8 %h3_l1_8 to i64
-  %h3_l2 = zext i8 %h3_l2_8 to i64
-  %h3_t0p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l0
-  %h3_t1p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l1
-  %h3_t2p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l2
-  %h3_t0 = load float, ptr %h3_t0p, align 4
-  %h3_t1 = load float, ptr %h3_t1p, align 4
-  %h3_t2 = load float, ptr %h3_t2p, align 4
-  %h3_b0 = bitcast float %h3_t0 to i32
-  %h3_b1 = bitcast float %h3_t1 to i32
-  %h3_b2 = bitcast float %h3_t2 to i32
-  %h3_u0 = zext i32 %h3_b0 to i64
-  %h3_u1 = zext i32 %h3_b1 to i64
-  %h3_u2 = zext i32 %h3_b2 to i64
-  %h3_s0 = shl nuw i64 %h3_u0, 3
-  %h3_s1 = shl nuw i64 %h3_u1, 3
-  %h3_s2 = shl nuw i64 %h3_u2, 3
-  %h3_k0 = or disjoint i64 %h3_s0, %h3_l0
-  %h3_k1 = or disjoint i64 %h3_s1, %h3_l1
-  %h3_k2 = or disjoint i64 %h3_s2, %h3_l2
-  ; 3-CAS ascending sort: s0 (nearest) <= s1 (mid) <= s2 (farthest)
-  %h3_a0 = call i64 @llvm.umin.i64(i64 %h3_k0, i64 %h3_k1)
-  %h3_a1 = call i64 @llvm.umax.i64(i64 %h3_k0, i64 %h3_k1)
-  %h3_b1k = call i64 @llvm.umin.i64(i64 %h3_a1, i64 %h3_k2)
-  %h3_sk2 = call i64 @llvm.umax.i64(i64 %h3_a1, i64 %h3_k2)
-  %h3_sk0 = call i64 @llvm.umin.i64(i64 %h3_a0, i64 %h3_b1k)
-  %h3_sk1 = call i64 @llvm.umax.i64(i64 %h3_a0, i64 %h3_b1k)
-  %h3_nl = and i64 %h3_sk0, 7
-  %h3_ml = and i64 %h3_sk1, 7
-  %h3_fl = and i64 %h3_sk2, 7
-  %h3_mt_sh = lshr i64 %h3_sk1, 3
-  %h3_mt_i = trunc i64 %h3_mt_sh to i32
-  %h3_mt = bitcast i32 %h3_mt_i to float
-  %h3_ft_sh = lshr i64 %h3_sk2, 3
-  %h3_ft_i = trunc i64 %h3_ft_sh to i32
-  %h3_ft = bitcast i32 %h3_ft_i to float
-  %n3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_nl
-  %n3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_nl
-  %n3_i = load i32, ptr %n3_ip, align 4
-  %n3_m16 = load i16, ptr %n3_mp, align 2
-  %n3_m = zext i16 %n3_m16 to i32
-  %n3_is_int = icmp eq i32 %n3_m, 1
-  br i1 %n3_is_int, label %pf_three_int, label %pf_three_chk_t8
-
-pf_three_int:
-  %n3_64 = sext i32 %n3_i to i64
-  %n3_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %n3_64
-  call void @llvm.prefetch.p0(ptr %n3_np, i32 0, i32 3, i32 1)
-  %n3_np1 = getelementptr inbounds i8, ptr %n3_np, i64 64
-  call void @llvm.prefetch.p0(ptr %n3_np1, i32 0, i32 3, i32 1)
-  br label %p3_push
-
-pf_three_chk_t8:
-  %n3_is_t8 = icmp slt i32 %n3_m, 32768
-  br i1 %n3_is_t8, label %pf_three_t8, label %p3_push
-
-pf_three_t8:
-  %n3_t8_64 = sext i32 %n3_i to i64
-  %n3_is_a = icmp sge i32 %n3_m, 16384
-  %n3_va = select i1 %n3_is_a, ptr %alpha_verts, ptr %tri8_verts
-  %n3_vp = getelementptr inbounds %struct.Tri8Verts, ptr %n3_va, i64 %n3_t8_64
-  call void @llvm.prefetch.p0(ptr %n3_vp, i32 0, i32 3, i32 1)
-  %n3_vp1 = getelementptr inbounds i8, ptr %n3_vp, i64 64
-  call void @llvm.prefetch.p0(ptr %n3_vp1, i32 0, i32 3, i32 1)
-  br label %p3_push
-
-p3_push:
-  %f3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_fl
-  %f3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_fl
-  %m3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_ml
-  %m3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_ml
-  %f3_i = load i32, ptr %f3_ip, align 4
-  %f3_m16 = load i16, ptr %f3_mp, align 2
-  %f3_m = zext i16 %f3_m16 to i32
-  %m3_i = load i32, ptr %m3_ip, align 4
-  %m3_m16 = load i16, ptr %m3_mp, align 2
-  %m3_m = zext i16 %m3_m16 to i32
-  %sp3_1 = add nuw nsw i64 %sp, 1
-  %se3_0 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %se3_0i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 0
-  %se3_0m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 1
-  %se3_0t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 2
-  store i32 %f3_i, ptr %se3_0i, align 4
-  store i32 %f3_m, ptr %se3_0m, align 4
-  store float %h3_ft, ptr %se3_0t, align 4
-  %se3_1 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp3_1
-  %se3_1i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 0
-  %se3_1m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 1
-  %se3_1t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 2
-  store i32 %m3_i, ptr %se3_1i, align 4
-  store i32 %m3_m, ptr %se3_1m, align 4
-  store float %h3_mt, ptr %se3_1t, align 4
-  %sp_p3 = add nuw nsw i64 %sp, 2
-  br label %visit_next
-
-; Branchless 5-CAS register sorting network for cnt == 4
-chk_four:
-  %is_four = icmp eq i8 %cnt, 4
-  br i1 %is_four, label %hit_four, label %hit_many
-
-hit_four:
-  %h4_l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %h4_m1 = sub i8 %mask, 1
-  %h4_r1 = and i8 %mask, %h4_m1
-  %h4_l1_8 = call i8 @llvm.cttz.i8(i8 %h4_r1, i1 true)
-  %h4_m2 = sub i8 %h4_r1, 1
-  %h4_r2 = and i8 %h4_r1, %h4_m2
-  %h4_l2_8 = call i8 @llvm.cttz.i8(i8 %h4_r2, i1 true)
-  %h4_m3 = sub i8 %h4_r2, 1
-  %h4_r3 = and i8 %h4_r2, %h4_m3
-  %h4_l3_8 = call i8 @llvm.cttz.i8(i8 %h4_r3, i1 true)
-  %h4_l0 = zext i8 %h4_l0_8 to i64
-  %h4_l1 = zext i8 %h4_l1_8 to i64
-  %h4_l2 = zext i8 %h4_l2_8 to i64
-  %h4_l3 = zext i8 %h4_l3_8 to i64
-  %h4_t0p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l0
-  %h4_t1p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l1
-  %h4_t2p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l2
-  %h4_t3p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l3
-  %h4_t0 = load float, ptr %h4_t0p, align 4
-  %h4_t1 = load float, ptr %h4_t1p, align 4
-  %h4_t2 = load float, ptr %h4_t2p, align 4
-  %h4_t3 = load float, ptr %h4_t3p, align 4
-  %h4_b0 = bitcast float %h4_t0 to i32
-  %h4_b1 = bitcast float %h4_t1 to i32
-  %h4_b2 = bitcast float %h4_t2 to i32
-  %h4_b3 = bitcast float %h4_t3 to i32
-  %h4_u0 = zext i32 %h4_b0 to i64
-  %h4_u1 = zext i32 %h4_b1 to i64
-  %h4_u2 = zext i32 %h4_b2 to i64
-  %h4_u3 = zext i32 %h4_b3 to i64
-  %h4_s0 = shl nuw i64 %h4_u0, 3
-  %h4_s1 = shl nuw i64 %h4_u1, 3
-  %h4_s2 = shl nuw i64 %h4_u2, 3
-  %h4_s3 = shl nuw i64 %h4_u3, 3
-  %h4_k0 = or disjoint i64 %h4_s0, %h4_l0
-  %h4_k1 = or disjoint i64 %h4_s1, %h4_l1
-  %h4_k2 = or disjoint i64 %h4_s2, %h4_l2
-  %h4_k3 = or disjoint i64 %h4_s3, %h4_l3
-  ; 5-CAS ascending sort: sk0 (nearest) <= sk1 <= sk2 <= sk3 (farthest)
-  %h4_a0 = call i64 @llvm.umin.i64(i64 %h4_k0, i64 %h4_k1)
-  %h4_a1 = call i64 @llvm.umax.i64(i64 %h4_k0, i64 %h4_k1)
-  %h4_a2 = call i64 @llvm.umin.i64(i64 %h4_k2, i64 %h4_k3)
-  %h4_a3 = call i64 @llvm.umax.i64(i64 %h4_k2, i64 %h4_k3)
-  %h4_sk0 = call i64 @llvm.umin.i64(i64 %h4_a0, i64 %h4_a2)
-  %h4_c2 = call i64 @llvm.umax.i64(i64 %h4_a0, i64 %h4_a2)
-  %h4_c1 = call i64 @llvm.umin.i64(i64 %h4_a1, i64 %h4_a3)
-  %h4_sk3 = call i64 @llvm.umax.i64(i64 %h4_a1, i64 %h4_a3)
-  %h4_sk1 = call i64 @llvm.umin.i64(i64 %h4_c1, i64 %h4_c2)
-  %h4_sk2 = call i64 @llvm.umax.i64(i64 %h4_c1, i64 %h4_c2)
-  %h4_nl0 = and i64 %h4_sk0, 7
-  %h4_nl1 = and i64 %h4_sk1, 7
-  %h4_nl2 = and i64 %h4_sk2, 7
-  %h4_nl3 = and i64 %h4_sk3, 7
-  %h4_t1_sh = lshr i64 %h4_sk1, 3
-  %h4_t1_i = trunc i64 %h4_t1_sh to i32
-  %h4_ft1 = bitcast i32 %h4_t1_i to float
-  %h4_t2_sh = lshr i64 %h4_sk2, 3
-  %h4_t2_i = trunc i64 %h4_t2_sh to i32
-  %h4_ft2 = bitcast i32 %h4_t2_i to float
-  %h4_t3_sh = lshr i64 %h4_sk3, 3
-  %h4_t3_i = trunc i64 %h4_t3_sh to i32
-  %h4_ft3 = bitcast i32 %h4_t3_i to float
-  %n4_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl0
-  %n4_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl0
-  %n4_i = load i32, ptr %n4_ip, align 4
-  %n4_m16 = load i16, ptr %n4_mp, align 2
-  %n4_m = zext i16 %n4_m16 to i32
-  %n4_is_int = icmp eq i32 %n4_m, 1
-  br i1 %n4_is_int, label %pf_four_int, label %pf_four_chk_t8
-
-pf_four_int:
-  %n4_64 = sext i32 %n4_i to i64
-  %n4_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %n4_64
-  call void @llvm.prefetch.p0(ptr %n4_np, i32 0, i32 3, i32 1)
-  %n4_np1 = getelementptr inbounds i8, ptr %n4_np, i64 64
-  call void @llvm.prefetch.p0(ptr %n4_np1, i32 0, i32 3, i32 1)
-  br label %p4_push
-
-pf_four_chk_t8:
-  %n4_is_t8 = icmp slt i32 %n4_m, 32768
-  br i1 %n4_is_t8, label %pf_four_t8, label %p4_push
-
-pf_four_t8:
-  %n4_t8_64 = sext i32 %n4_i to i64
-  %n4_is_a = icmp sge i32 %n4_m, 16384
-  %n4_va = select i1 %n4_is_a, ptr %alpha_verts, ptr %tri8_verts
-  %n4_vp = getelementptr inbounds %struct.Tri8Verts, ptr %n4_va, i64 %n4_t8_64
-  call void @llvm.prefetch.p0(ptr %n4_vp, i32 0, i32 3, i32 1)
-  %n4_vp1 = getelementptr inbounds i8, ptr %n4_vp, i64 64
-  call void @llvm.prefetch.p0(ptr %n4_vp1, i32 0, i32 3, i32 1)
-  br label %p4_push
-
-p4_push:
-  %f4_3ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl3
-  %f4_3mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl3
-  %f4_2ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl2
-  %f4_2mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl2
-  %f4_1ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl1
-  %f4_1mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl1
-  %f4_3i = load i32, ptr %f4_3ip, align 4
-  %f4_3m16 = load i16, ptr %f4_3mp, align 2
-  %f4_3m = zext i16 %f4_3m16 to i32
-  %f4_2i = load i32, ptr %f4_2ip, align 4
-  %f4_2m16 = load i16, ptr %f4_2mp, align 2
-  %f4_2m = zext i16 %f4_2m16 to i32
-  %f4_1i = load i32, ptr %f4_1ip, align 4
-  %f4_1m16 = load i16, ptr %f4_1mp, align 2
-  %f4_1m = zext i16 %f4_1m16 to i32
-  %sp4_1 = add nuw nsw i64 %sp, 1
-  %sp4_2 = add nuw nsw i64 %sp, 2
-  %se4_0 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %se4_0i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 0
-  %se4_0m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 1
-  %se4_0t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 2
-  store i32 %f4_3i, ptr %se4_0i, align 4
-  store i32 %f4_3m, ptr %se4_0m, align 4
-  store float %h4_ft3, ptr %se4_0t, align 4
-  %se4_1 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp4_1
-  %se4_1i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 0
-  %se4_1m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 1
-  %se4_1t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 2
-  store i32 %f4_2i, ptr %se4_1i, align 4
-  store i32 %f4_2m, ptr %se4_1m, align 4
-  store float %h4_ft2, ptr %se4_1t, align 4
-  %se4_2 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp4_2
-  %se4_2i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 0
-  %se4_2m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 1
-  %se4_2t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 2
-  store i32 %f4_1i, ptr %se4_2i, align 4
-  store i32 %f4_1m, ptr %se4_2m, align 4
-  store float %h4_ft1, ptr %se4_2t, align 4
-  %sp_p4 = add nuw nsw i64 %sp, 3
-  br label %visit_next
-
-hit_many:
-  br label %ext_loop
-
-ext_loop:
-  %em = phi i8 [ %mask, %hit_many ], [ %em_n, %ext_loop ]
-  %ek = phi i32 [ 0, %hit_many ], [ %ek1, %ext_loop ]
-  %el8 = call i8 @llvm.cttz.i8(i8 %em, i1 true)
-  %el32 = zext i8 %el8 to i32
-  %el64 = zext i8 %el8 to i64
-  %etp = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %el64
-  %etv = load float, ptr %etp, align 4
-  %ek64 = sext i32 %ek to i64
-  %slp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %ek64
-  %stp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %ek64
-  store i32 %el32, ptr %slp, align 4
-  store float %etv, ptr %stp, align 4
-  %ek1 = add nuw nsw i32 %ek, 1
-  %em_m1 = sub i8 %em, 1
-  %em_n = and i8 %em, %em_m1
-  %em_more = icmp ne i8 %em_n, 0
-  br i1 %em_more, label %ext_loop, label %sort_outer
-
-sort_outer:
-  %si_o = phi i32 [ 1, %ext_loop ], [ %si_o1, %sort_ins ]
-  %sdone = icmp sge i32 %si_o, %ek1
-  br i1 %sdone, label %push_many, label %sort_key
-
-sort_key:
-  %so64 = sext i32 %si_o to i64
-  %klp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %so64
-  %ktp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %so64
-  %key_l = load i32, ptr %klp, align 4
-  %key_t = load float, ptr %ktp, align 4
-  %sj0 = sub nsw i32 %si_o, 1
-  br label %sort_inner
-
-sort_inner:
-  %sj = phi i32 [ %sj0, %sort_key ], [ %sj_m1, %sort_shift ]
-  %sj_ok = icmp sge i32 %sj, 0
-  br i1 %sj_ok, label %sort_cmp, label %sort_ins
-
-sort_cmp:
-  %sj64 = sext i32 %sj to i64
-  %jtp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %sj64
-  %jt = load float, ptr %jtp, align 4
-  %do_sh = fcmp olt float %jt, %key_t
-  br i1 %do_sh, label %sort_shift, label %sort_ins
-
-sort_shift:
-  %jlp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %sj64
-  %jl = load i32, ptr %jlp, align 4
-  %sjp1 = add nuw nsw i64 %sj64, 1
-  %jlp1 = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %sjp1
-  %jtp1 = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %sjp1
-  store i32 %jl, ptr %jlp1, align 4
-  store float %jt, ptr %jtp1, align 4
-  %sj_m1 = sub nsw i32 %sj, 1
-  br label %sort_inner
-
-sort_ins:
-  %ins_j = add nsw i32 %sj, 1
-  %ins64 = sext i32 %ins_j to i64
-  %ilp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %ins64
-  %itp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %ins64
-  store i32 %key_l, ptr %ilp, align 4
-  store float %key_t, ptr %itp, align 4
-  %si_o1 = add nuw nsw i32 %si_o, 1
-  br label %sort_outer
-
-push_many:
-  %n_push = sub nsw i32 %ek1, 1
-  ; Load nearest child FIRST and prefetch it BEFORE pushing far children onto stack!
-  %np64 = sext i32 %n_push to i64
-  %nl_p = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %np64
-  %nl = load i32, ptr %nl_p, align 4
-  %nl64 = sext i32 %nl to i64
-  %ni_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %nl64
-  %nm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %nl64
-  %nm_i = load i32, ptr %ni_p, align 4
-  %nm_m16 = load i16, ptr %nm_p, align 2
-  %nm_m = zext i16 %nm_m16 to i32
-  %nm_is_int = icmp eq i32 %nm_m, 1
-  br i1 %nm_is_int, label %pf_many_int, label %pf_many_chk_t8
-
-pf_many_int:
-  %nm64 = sext i32 %nm_i to i64
-  %nm_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %nm64
-  call void @llvm.prefetch.p0(ptr %nm_np, i32 0, i32 3, i32 1)
-  %nm_np1 = getelementptr inbounds i8, ptr %nm_np, i64 64
-  call void @llvm.prefetch.p0(ptr %nm_np1, i32 0, i32 3, i32 1)
-  br label %pm_loop
-
-pf_many_chk_t8:
-  %nm_is_t8 = icmp slt i32 %nm_m, 32768
-  br i1 %nm_is_t8, label %pf_many_t8, label %pm_loop
-
-pf_many_t8:
-  %nm_t8_64 = sext i32 %nm_i to i64
-  %nm_is_a = icmp sge i32 %nm_m, 16384
-  %nm_va = select i1 %nm_is_a, ptr %alpha_verts, ptr %tri8_verts
-  %nm_vp = getelementptr inbounds %struct.Tri8Verts, ptr %nm_va, i64 %nm_t8_64
-  call void @llvm.prefetch.p0(ptr %nm_vp, i32 0, i32 3, i32 1)
-  %nm_vp1 = getelementptr inbounds i8, ptr %nm_vp, i64 64
-  call void @llvm.prefetch.p0(ptr %nm_vp1, i32 0, i32 3, i32 1)
-  br label %pm_loop
-
-pm_loop:
-  %pmk = phi i32 [ 0, %pf_many_int ], [ 0, %pf_many_chk_t8 ], [ 0, %pf_many_t8 ], [ %pmk1, %pm_step ]
-  %sp_pm = phi i64 [ %sp, %pf_many_int ], [ %sp, %pf_many_chk_t8 ], [ %sp, %pf_many_t8 ], [ %sp_pm1, %pm_step ]
-  %pm_done = icmp sge i32 %pmk, %n_push
-  br i1 %pm_done, label %visit_next, label %pm_step
-
-pm_step:
-  %pmk64 = sext i32 %pmk to i64
-  %pl_p = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %pmk64
-  %pt_p = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %pmk64
-  %pl = load i32, ptr %pl_p, align 4
-  %pt = load float, ptr %pt_p, align 4
-  %pl64 = sext i32 %pl to i64
-  %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %pl64
-  %cm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %pl64
-  %ci = load i32, ptr %ci_p, align 4
-  %cm16 = load i16, ptr %cm_p, align 2
-  %cm = zext i16 %cm16 to i32
-  %se_pm = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp_pm
-  %si_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 0
-  %sm_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 1
-  %st_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 2
-  store i32 %ci, ptr %si_pm_p, align 4
-  store i32 %cm, ptr %sm_pm_p, align 4
-  store float %pt, ptr %st_pm_p, align 4
-  %sp_pm1 = add nuw nsw i64 %sp_pm, 1
-  %pmk1 = add nuw nsw i32 %pmk, 1
-  br label %pm_loop
-
+  br label %push
+push:
+  %queue = phi i64 [ %order, %reserve ], [ %rest, %push ]
+  %position = phi i64 [ %sp, %reserve ], [ %inc, %push ]
+  %bit = trunc i64 %queue to i8
+  %id8 = call i8 @llvm.cttz.i8(i8 %bit, i1 true)
+  %lane = zext i8 %id8 to i64
+  %ip = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lane
+  %mp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lane
+  %index = load i32, ptr %ip, align 4
+  %meta16 = load i16, ptr %mp, align 2
+  %meta = zext i16 %meta16 to i32
+  %dest = getelementptr %struct.MBVH8StackEntry, ptr %stk, i64 %position
+  %md = getelementptr %struct.MBVH8StackEntry, ptr %dest, i64 0, i32 1
+  store i32 %index, ptr %dest, align 4
+  store i32 %meta, ptr %md, align 4
+  %near = extractelement <8 x float> %slab_t0, i64 %lane
+  %td = getelementptr %struct.MBVH8StackEntry, ptr %dest, i64 0, i32 2
+  store float %near, ptr %td, align 4
+  %rest = lshr i64 %queue, 8
+  %inc = add i64 %position, 1
+  %last = icmp ule i64 %rest, 255
+  br i1 %last, label %visit_next, label %push
 visit_next:
-  %next_idx = phi i32 [ %c0_i, %hit_one ], [ %cn_i, %do_p2 ], [ %n3_i, %p3_push ], [ %n4_i, %p4_push ], [ %nm_i, %pm_loop ]
-  %next_meta = phi i32 [ %c0_m, %hit_one ], [ %cn_m, %do_p2 ], [ %n3_m, %p3_push ], [ %n4_m, %p4_push ], [ %nm_m, %pm_loop ]
-  %sp_after = phi i64 [ %sp, %hit_one ], [ %sp_p2, %do_p2 ], [ %sp_p3, %p3_push ], [ %sp_p4, %p4_push ], [ %sp_pm, %pm_loop ]
+  %first = phi i64 [ %order, %has_hits ], [ %rest, %push ]
+  %sp_after = phi i64 [ %sp, %has_hits ], [ %inc, %push ]
+  %one = trunc i64 %first to i8
+  %first8 = call i8 @llvm.cttz.i8(i8 %one, i1 true)
+  %first_i = zext i8 %first8 to i64
+  %fp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %first_i
+  %fm = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %first_i
+  %next_idx = load i32, ptr %fp, align 4
+  %first_meta = load i16, ptr %fm, align 2
+  %next_meta = zext i16 %first_meta to i32
   br label %dispatch
 
 ; --- Leaf dispatch: opaque (2..16383) & alpha (16384..32767) Tri8Verts BOTH hot inline; >=32768 outlined cold ---
@@ -9543,7 +8677,7 @@ pf_next_t8:
 run_t8:
   %bi64 = sext i32 %bi to i64
   %blkp = getelementptr inbounds %struct.Tri8Verts, ptr %verts_arr, i64 %bi64
-  %t8_tm_n = call float @tri8_test_closest(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx_u, i64 %ky_u, i64 %kz_u, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %t8_tm, ptr %pack, ptr %bvh, ptr %hit_state, ptr %dbl_scratch)
+  %t8_tm_n = call float @tri8_test_closest(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx_u, i64 %ky_u, i64 %kz_u, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %t8_tm, ptr %pack, ptr %bvh, ptr %hit_state)
   %rem_n = sub nsw i32 %rem, 8
   br i1 %has_next, label %t8_loop, label %pop_loop
 
@@ -9558,7 +8692,7 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %tri_prep, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %pop_loop
 
@@ -9669,9 +8803,7 @@ entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
   %inline_stk = alloca [128 x %struct.MBVH8StackEntryP], align 16
-  %tri_prep = alloca %struct.TriRayPrep, align 32
   %cv_prep = alloca %struct.CurveRayPrep, align 16
-  %dbl_scratch = alloca [3 x <8 x float>], align 32
   store ptr %inline_stk, ptr %stack_p, align 8
   store i64 128, ptr %cap_p, align 8
 
@@ -9686,8 +8818,6 @@ entry:
   %alpha_verts = load ptr, ptr %pk15, align 8
   %hot_blps = load ptr, ptr %pk20, align 8
 
-  %f2 = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
-  %prims = load ptr, ptr %f2, align 8
 
   %rox = extractvalue %struct.Vec3f %ro, 0
   %roy = extractvalue %struct.Vec3f %ro, 1
@@ -9730,7 +8860,6 @@ entry:
   %idx = extractelement <4 x float> %inv_raw, i32 0
   %idy = extractelement <4 x float> %inv_raw, i32 1
   %idz = extractelement <4 x float> %inv_raw, i32 2
-  %sz_s = extractelement <4 x float> %inv_raw, i32 3
   %inv_d4 = insertelement <4 x float> %inv_raw, float 0.0, i32 3
 
   ; IntersectTriangle divides the two shears directly; only z uses 1/dz.
@@ -9738,20 +8867,11 @@ entry:
   %sy_t = fdiv float %rdy_t, %rdz_t
   %nsx_t = fneg float %sx_t
   %nsy_t = fneg float %sy_t
-  %kx = zext nneg i32 %kx_f to i64
-  %ky = zext nneg i32 %ky_f to i64
-  %kz = zext nneg i32 %kz32 to i64
   %vox = call <8 x float> @splat8(float %ox_t)
   %voy = call <8 x float> @splat8(float %oy_t)
   %voz = call <8 x float> @splat8(float %oz_t)
   %vnsx = call <8 x float> @splat8(float %nsx_t)
   %vnsy = call <8 x float> @splat8(float %nsy_t)
-  %need_pm = icmp ne ptr %prims, null
-  br i1 %need_pm, label %store_pm, label %prep_slab, !prof !0
-
-store_pm:
-  %vsz_c = call <8 x float> @splat8(float %sz_s)
-  call void @store_tri_prep(ptr %tri_prep, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, <8 x float> %vsz_c)
   br label %prep_slab
 
 prep_slab:
@@ -9773,6 +8893,8 @@ prep_slab:
   %cv_rl_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
   %cv_ro_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 3
   %cv_rd_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 4
+  store %struct.Vec3f %ro, ptr %cv_ro_p, align 4
+  store %struct.Vec3f %rd, ptr %cv_rd_p, align 4
   br label %dispatch
 
 dispatch:
@@ -9792,128 +8914,44 @@ do_int:
   br i1 %no_hits, label %pop, label %has_hits
 
 has_hits:
-  %mm1 = sub i8 %mask, 1
-  %m_rem = and i8 %mask, %mm1
-  %is_one = icmp eq i8 %m_rem, 0
-  br i1 %is_one, label %hit_one, label %hit_multi
-
-hit_one:
-  %l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_8 to i64
-  %c0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %l0_64
-  %c0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %l0_64
-  %c0_i = load i32, ptr %c0_ip, align 4
-  %c0_m16 = load i16, ptr %c0_mp, align 2
-  %c0_m = zext i16 %c0_m16 to i32
-  br label %visit_next
-
-; Leaf-first shadow ordering: load CL1 child_meta[8] (16B) in 1 SSE/AVX op, visit/push leaves BEFORE interiors!
-hit_multi:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %opposite = xor i32 %signs, 7
+  %order = call i64 @active_children(ptr %mnode, i8 %mask, i32 %opposite)
+  %single = icmp ule i64 %order, 255
+  br i1 %single, label %visit_next, label %reserve
+reserve:
   %stk = call ptr @mbvh8_stack_reserve(ptr %stack_p, ptr %cap_p, i64 %sp, i64 ptrtoint (ptr getelementptr (%struct.MBVH8StackEntryP, ptr null, i64 1) to i64))
-  %meta_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8
-  %meta_v = load <8 x i16>, ptr %meta_p, align 16
-  %is_int_v = icmp eq <8 x i16> %meta_v, <i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1>
-  %int_bits = bitcast <8 x i1> %is_int_v to i8
-  %int_hits = and i8 %mask, %int_bits
-  %not_int = xor i8 %int_bits, -1
-  %leaf_hits = and i8 %mask, %not_int
-  %has_lf = icmp ne i8 %leaf_hits, 0
-  br i1 %has_lf, label %lf_first, label %int_only
-
-lf_first:
-  %lf0_8 = call i8 @llvm.cttz.i8(i8 %leaf_hits, i1 true)
-  %lf0_64 = zext i8 %lf0_8 to i64
-  %lf0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lf0_64
-  %lf0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lf0_64
-  %lf0_i = load i32, ptr %lf0_ip, align 4
-  %lf0_m16 = load i16, ptr %lf0_mp, align 2
-  %lf0_m = zext i16 %lf0_m16 to i32
-  %lf_m1 = sub i8 %leaf_hits, 1
-  %rem_lf = and i8 %leaf_hits, %lf_m1
-  %has_ih = icmp ne i8 %int_hits, 0
-  br i1 %has_ih, label %push_ih_loop, label %chk_rem_lf
-
-push_ih_loop:
-  %im = phi i8 [ %int_hits, %lf_first ], [ %im_n, %push_ih_loop ]
-  %sp_ih = phi i64 [ %sp, %lf_first ], [ %sp_ih1, %push_ih_loop ]
-  %il8 = call i8 @llvm.cttz.i8(i8 %im, i1 true)
-  %il64 = zext i8 %il8 to i64
-  %ii_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %il64
-  %ii = load i32, ptr %ii_p, align 4
-  %se_ih = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_ih
-  %sei_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_ih, i64 0, i32 0
-  %sem_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_ih, i64 0, i32 1
-  store i32 %ii, ptr %sei_p, align 4
-  store i32 1, ptr %sem_p, align 4
-  %sp_ih1 = add nuw nsw i64 %sp_ih, 1
-  %im_m1 = sub i8 %im, 1
-  %im_n = and i8 %im, %im_m1
-  %im_more = icmp ne i8 %im_n, 0
-  br i1 %im_more, label %push_ih_loop, label %chk_rem_lf
-
-chk_rem_lf:
-  %sp_after_ih = phi i64 [ %sp, %lf_first ], [ %sp_ih1, %push_ih_loop ]
-  %has_rlf = icmp ne i8 %rem_lf, 0
-  br i1 %has_rlf, label %push_lf_loop, label %visit_next
-
-push_lf_loop:
-  %lm = phi i8 [ %rem_lf, %chk_rem_lf ], [ %lm_n, %push_lf_loop ]
-  %sp_lf = phi i64 [ %sp_after_ih, %chk_rem_lf ], [ %sp_lf1, %push_lf_loop ]
-  %ll8 = call i8 @llvm.cttz.i8(i8 %lm, i1 true)
-  %ll64 = zext i8 %ll8 to i64
-  %li_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %ll64
-  %lm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %ll64
-  %li = load i32, ptr %li_p, align 4
-  %lmv16 = load i16, ptr %lm_p, align 2
-  %lmv = zext i16 %lmv16 to i32
-  %se_lf = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_lf
-  %sli_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_lf, i64 0, i32 0
-  %slm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_lf, i64 0, i32 1
-  store i32 %li, ptr %sli_p, align 4
-  store i32 %lmv, ptr %slm_p, align 4
-  %sp_lf1 = add nuw nsw i64 %sp_lf, 1
-  %lm_m1 = sub i8 %lm, 1
-  %lm_n = and i8 %lm, %lm_m1
-  %lm_more = icmp ne i8 %lm_n, 0
-  br i1 %lm_more, label %push_lf_loop, label %visit_next
-
-int_only:
-  %in0_8 = call i8 @llvm.cttz.i8(i8 %int_hits, i1 true)
-  %in0_64 = zext i8 %in0_8 to i64
-  %in0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %in0_64
-  %in0_i = load i32, ptr %in0_ip, align 4
-  ; Prefetch both CL0 & CL1 of next interior node before pushing siblings
-  %in0_n64 = sext i32 %in0_i to i64
-  %in0_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %in0_n64
-  call void @llvm.prefetch.p0(ptr %in0_np, i32 0, i32 3, i32 1)
-  %in0_np1 = getelementptr inbounds i8, ptr %in0_np, i64 64
-  call void @llvm.prefetch.p0(ptr %in0_np1, i32 0, i32 3, i32 1)
-  %in_m1 = sub i8 %int_hits, 1
-  %rem_in = and i8 %int_hits, %in_m1
-  br label %push_in_loop
-
-push_in_loop:
-  %rm = phi i8 [ %rem_in, %int_only ], [ %rm_n, %push_in_loop ]
-  %sp_r = phi i64 [ %sp, %int_only ], [ %sp_r1, %push_in_loop ]
-  %rl8 = call i8 @llvm.cttz.i8(i8 %rm, i1 true)
-  %rl64 = zext i8 %rl8 to i64
-  %ri_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %rl64
-  %ri = load i32, ptr %ri_p, align 4
-  %se_r = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_r
-  %si_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_r, i64 0, i32 0
-  %sm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_r, i64 0, i32 1
-  store i32 %ri, ptr %si_p, align 4
-  store i32 1, ptr %sm_p, align 4
-  %sp_r1 = add nuw nsw i64 %sp_r, 1
-  %rm_m1 = sub i8 %rm, 1
-  %rm_n = and i8 %rm, %rm_m1
-  %rm_more = icmp ne i8 %rm_n, 0
-  br i1 %rm_more, label %push_in_loop, label %visit_next
-
+  br label %push
+push:
+  %queue = phi i64 [ %order, %reserve ], [ %rest, %push ]
+  %position = phi i64 [ %sp, %reserve ], [ %inc, %push ]
+  %bit = trunc i64 %queue to i8
+  %id8 = call i8 @llvm.cttz.i8(i8 %bit, i1 true)
+  %lane = zext i8 %id8 to i64
+  %ip = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lane
+  %mp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lane
+  %index = load i32, ptr %ip, align 4
+  %meta16 = load i16, ptr %mp, align 2
+  %meta = zext i16 %meta16 to i32
+  %dest = getelementptr %struct.MBVH8StackEntryP, ptr %stk, i64 %position
+  %md = getelementptr %struct.MBVH8StackEntryP, ptr %dest, i64 0, i32 1
+  store i32 %index, ptr %dest, align 4
+  store i32 %meta, ptr %md, align 4
+  %rest = lshr i64 %queue, 8
+  %inc = add i64 %position, 1
+  %last = icmp ule i64 %rest, 255
+  br i1 %last, label %visit_next, label %push
 visit_next:
-  %next_idx = phi i32 [ %c0_i, %hit_one ], [ %lf0_i, %chk_rem_lf ], [ %lf0_i, %push_lf_loop ], [ %in0_i, %push_in_loop ]
-  %next_meta = phi i32 [ %c0_m, %hit_one ], [ %lf0_m, %chk_rem_lf ], [ %lf0_m, %push_lf_loop ], [ 1, %push_in_loop ]
-  %sp_after = phi i64 [ %sp, %hit_one ], [ %sp_after_ih, %chk_rem_lf ], [ %sp_lf1, %push_lf_loop ], [ %sp_r1, %push_in_loop ]
+  %first = phi i64 [ %order, %has_hits ], [ %rest, %push ]
+  %sp_after = phi i64 [ %sp, %has_hits ], [ %inc, %push ]
+  %one = trunc i64 %first to i8
+  %first8 = call i8 @llvm.cttz.i8(i8 %one, i1 true)
+  %first_i = zext i8 %first8 to i64
+  %fp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %first_i
+  %fm = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %first_i
+  %next_idx = load i32, ptr %fp, align 4
+  %first_meta = load i16, ptr %fm, align 2
+  %next_meta = zext i16 %first_meta to i32
   br label %dispatch
 
 chk_t8_leaf:
@@ -9966,7 +9004,7 @@ pf_next_t8:
 run_t8:
   %bi64 = sext i32 %bi to i64
   %blkp = getelementptr inbounds %struct.Tri8Verts, ptr %verts_arr, i64 %bi64
-  %gh = call i32 @tri8_test_any(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx_u, i64 %ky_u, i64 %kz_u, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %tmax, ptr %pack, ptr %bvh, ptr %cv_prep, ptr %dbl_scratch)
+  %gh = call i32 @tri8_test_any(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx_u, i64 %ky_u, i64 %kz_u, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %tmax, ptr %pack, ptr %bvh, ptr %cv_prep)
   %gh_b = icmp ne i32 %gh, 0
   br i1 %gh_b, label %ret1, label %t8_cont
 
@@ -9984,7 +9022,7 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %tri_prep, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %pop
 
@@ -10043,8 +9081,6 @@ finish:
 define internal i32 @mbvh8_intersect_leaf_root_notri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
-  %t0_arr = alloca [8 x float], align 32
-  %keys = alloca [8 x i64], align 8
   %hit_state = alloca %struct.MBVH8HitState, align 16
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
@@ -10103,118 +9139,36 @@ init_hs:
   store %struct.Vec3f %ro, ptr %hs_ro_p, align 4
   store %struct.Vec3f %rd, ptr %hs_rd_p, align 4
 
-  %mm1 = sub i8 %mask, 1
-  %mrem = and i8 %mask, %mm1
-  %is_one = icmp eq i8 %mrem, 0
-  br i1 %is_one, label %hit_one, label %hit_multi
-
-hit_one:
-  %l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_8 to i64
-  %c0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 7, i64 %l0_64
-  %c0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 8, i64 %l0_64
-  %c0_i = load i32, ptr %c0_ip, align 4
-  %c0_m16 = load i16, ptr %c0_mp, align 2
-  %c0_m = zext i16 %c0_m16 to i32
-  store float %tmax_in, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %c0_i, i32 %c0_m, ptr %bvh, ptr %pack, ptr null, ptr %hit_state, ptr %out_si)
-  %tm_one = load float, ptr %hs_tm_p, align 4
-  br label %finish
-
-hit_multi:
-  store <8 x float> %slab_t0, ptr %t0_arr, align 32
-  br label %ext_loop
-
-ext_loop:
-  %em = phi i8 [ %mask, %hit_multi ], [ %em_n, %ext_loop ]
-  %ek = phi i32 [ 0, %hit_multi ], [ %ek1, %ext_loop ]
-  %el8 = call i8 @llvm.cttz.i8(i8 %em, i1 true)
-  %el64 = zext i8 %el8 to i64
-  %etp = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %el64
-  %etv = load float, ptr %etp, align 4
-  %eb = bitcast float %etv to i32
-  %eu = zext i32 %eb to i64
-  %es = shl nuw i64 %eu, 3
-  %ekey = or disjoint i64 %es, %el64
-  %ek64 = sext i32 %ek to i64
-  %kp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %ek64
-  store i64 %ekey, ptr %kp, align 8
-  %ek1 = add nuw nsw i32 %ek, 1
-  %em_m1 = sub i8 %em, 1
-  %em_n = and i8 %em, %em_m1
-  %em_more = icmp ne i8 %em_n, 0
-  br i1 %em_more, label %ext_loop, label %sort_outer
-
-sort_outer:
-  %si_o = phi i32 [ 1, %ext_loop ], [ %si_o1, %sort_ins ]
-  %sdone = icmp sge i32 %si_o, %ek1
-  br i1 %sdone, label %visit_loop, label %sort_key
-
-sort_key:
-  %so64 = sext i32 %si_o to i64
-  %skp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %so64
-  %kv = load i64, ptr %skp, align 8
-  %sj0 = sub nsw i32 %si_o, 1
-  br label %sort_inner
-
-sort_inner:
-  %sj = phi i32 [ %sj0, %sort_key ], [ %sj_m1, %sort_shift ]
-  %sj_ok = icmp sge i32 %sj, 0
-  br i1 %sj_ok, label %sort_cmp, label %sort_ins
-
-sort_cmp:
-  %sj64 = sext i32 %sj to i64
-  %jkp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %sj64
-  %jkv = load i64, ptr %jkp, align 8
-  %do_sh = icmp ugt i64 %jkv, %kv
-  br i1 %do_sh, label %sort_shift, label %sort_ins
-
-sort_shift:
-  %sjp1 = add nuw nsw i64 %sj64, 1
-  %jkp1 = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %sjp1
-  store i64 %jkv, ptr %jkp1, align 8
-  %sj_m1 = sub nsw i32 %sj, 1
-  br label %sort_inner
-
-sort_ins:
-  %ins_j = add nsw i32 %sj, 1
-  %ins64 = sext i32 %ins_j to i64
-  %ikp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %ins64
-  store i64 %kv, ptr %ikp, align 8
-  %si_o1 = add nuw nsw i32 %si_o, 1
-  br label %sort_outer
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @active_children(ptr %mbvh_nodes, i8 %mask, i32 %signs)
+  br label %visit_loop
 
 visit_loop:
-  %vi = phi i32 [ 0, %sort_outer ], [ %vi1, %visit_body ]
-  %cur_tm = phi float [ %tmax_in, %sort_outer ], [ %next_tm, %visit_body ]
-  %vdone = icmp sge i32 %vi, %ek1
-  br i1 %vdone, label %finish, label %visit_chk
-
+  %queue = phi i64 [ %order, %init_hs ], [ %rest, %visit_body ], [ %rest, %visit_chk ]
+  %cur_tm = phi float [ %tmax_in, %init_hs ], [ %next_tm, %visit_body ], [ %cur_tm, %visit_chk ]
+  %done = icmp eq i64 %queue, 0
+  br i1 %done, label %finish, label %visit_chk
 visit_chk:
-  %vi64 = sext i32 %vi to i64
-  %vkp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %vi64
-  %vkey = load i64, ptr %vkp, align 8
-  %vt_sh = lshr i64 %vkey, 3
-  %vt_i = trunc i64 %vt_sh to i32
-  %vt = bitcast i32 %vt_i to float
+  %first = trunc i64 %queue to i8
+  %rest = lshr i64 %queue, 8
+  %id = call i8 @llvm.cttz.i8(i8 %first, i1 true)
+  %vl = zext i8 %id to i64
+  %vt = extractelement <8 x float> %slab_t0, i64 %vl
   %pruned = fcmp ogt float %vt, %cur_tm
-  br i1 %pruned, label %finish, label %visit_body
-
+  br i1 %pruned, label %visit_loop, label %visit_body
 visit_body:
-  %vl = and i64 %vkey, 7
   %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 7, i64 %vl
   %cm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 8, i64 %vl
   %ci = load i32, ptr %ci_p, align 4
   %cm16 = load i16, ptr %cm_p, align 2
   %cm = zext i16 %cm16 to i32
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr null, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
   %next_tm = load float, ptr %hs_tm_p, align 4
-  %vi1 = add nuw nsw i32 %vi, 1
   br label %visit_loop
 
 finish:
-  %fin_tm = phi float [ %tm_one, %hit_one ], [ %cur_tm, %visit_loop ], [ %cur_tm, %visit_chk ]
+  %fin_tm = phi float [ %cur_tm, %visit_loop ]
   %fin_wk = load i32, ptr %hs_wk_p, align 4
   %is_wcv = icmp eq i32 %fin_wk, 2
   br i1 %is_wcv, label %build_cv_si, label %chk_wblp
@@ -10311,10 +9265,13 @@ prep_cv:
   store float 0.0, ptr %cv_rl_p, align 4
   store %struct.Vec3f %ro, ptr %cv_ro_p, align 4
   store %struct.Vec3f %rd, ptr %cv_rd_p, align 4
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @active_children(ptr %mbvh_nodes, i8 %mask, i32 %signs)
   br label %loop
 
 loop:
-  %m = phi i8 [ %mask, %prep_cv ], [ %m_n, %next ]
+  %queue = phi i64 [ %order, %prep_cv ], [ %m_n, %next ]
+  %m = trunc i64 %queue to i8
   %l8 = call i8 @llvm.cttz.i8(i8 %m, i1 true)
   %l64 = zext i8 %l8 to i64
   %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 7, i64 %l64
@@ -10322,14 +9279,13 @@ loop:
   %ci = load i32, ptr %ci_p, align 4
   %cm16 = load i16, ptr %cm_p, align 2
   %cm = zext i16 %cm16 to i32
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr null, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
   %hit = icmp ne i32 %eh, 0
   br i1 %hit, label %ret1, label %next
 
 next:
-  %mm1 = sub i8 %m, 1
-  %m_n = and i8 %m, %mm1
-  %more = icmp ne i8 %m_n, 0
+  %m_n = lshr i64 %queue, 8
+  %more = icmp ne i64 %m_n, 0
   br i1 %more, label %loop, label %ret0
 
 ret1:
@@ -10342,11 +9298,7 @@ ret0:
 define internal i32 @mbvh8_intersect_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
-  %t0_arr = alloca [8 x float], align 32
-  %keys = alloca [8 x i64], align 8
-  %tri_prep = alloca %struct.TriRayPrep, align 32
   %hit_state = alloca %struct.MBVH8HitState, align 16
-  %dbl_scratch = alloca [3 x <8 x float>], align 32
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
   %mbvh_nodes = load ptr, ptr %pk1, align 8
@@ -10396,8 +9348,6 @@ prep_tri:
   %pk15 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 15
   %tri8_verts = load ptr, ptr %pk5, align 8
   %alpha_verts = load ptr, ptr %pk15, align 8
-  %f2 = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
-  %prims = load ptr, ptr %f2, align 8
 
   %ax = call float @llvm.fabs.f32(float %dx)
   %ay = call float @llvm.fabs.f32(float %dy)
@@ -10415,16 +9365,13 @@ prep_tri:
   %ky_eq3 = icmp eq i32 %ky0, 3
   %ky_f = select i1 %ky_eq3, i32 0, i32 %ky0
   %ky_sh = shl nuw nsw i32 %ky_f, 2
-  %kz_sh = shl nuw nsw i32 %kz32, 4
   %kxy_p = or disjoint i32 %kx_f, %ky_sh
-  %kxyz = or disjoint i32 %kxy_p, %kz_sh
   %rdx_t = call float @v3_axis(%struct.Vec3f %rd, i32 %kx_f)
   %rdy_t = call float @v3_axis(%struct.Vec3f %rd, i32 %ky_f)
   %ox_t = call float @v3_axis(%struct.Vec3f %ro, i32 %kx_f)
   %oy_t = call float @v3_axis(%struct.Vec3f %ro, i32 %ky_f)
   %oz_t = call float @v3_axis(%struct.Vec3f %ro, i32 %kz32)
   %rdz_t = call float @v3_axis(%struct.Vec3f %rd, i32 %kz32)
-  %sz_s = extractelement <4 x float> %inv_raw, i32 %kz32
   ; IntersectTriangle divides the two shears directly; only z uses 1/dz.
   %sx_t = fdiv float %rdx_t, %rdz_t
   %sy_t = fdiv float %rdy_t, %rdz_t
@@ -10438,12 +9385,6 @@ prep_tri:
   %voz = call <8 x float> @splat8(float %oz_t)
   %vnsx = call <8 x float> @splat8(float %nsx_t)
   %vnsy = call <8 x float> @splat8(float %nsy_t)
-  %need_pm = icmp ne ptr %prims, null
-  br i1 %need_pm, label %store_pm, label %init_hs, !prof !0
-
-store_pm:
-  %vsz_c = call <8 x float> @splat8(float %sz_s)
-  call void @store_tri_prep(ptr %tri_prep, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, <8 x float> %vsz_c)
   br label %init_hs
 
 init_hs:
@@ -10453,104 +9394,30 @@ init_hs:
   %hs_rl_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
   %hs_ro_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 16
   %hs_rd_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 17
+  store %struct.Vec3f %ro, ptr %hs_ro_p, align 4
+  store %struct.Vec3f %rd, ptr %hs_rd_p, align 4
   store i32 0, ptr %hs_wk_p, align 4
   store i32 0, ptr %hs_ht_p, align 4
 
-  %mm1 = sub i8 %mask, 1
-  %mrem = and i8 %mask, %mm1
-  %is_one = icmp eq i8 %mrem, 0
-  br i1 %is_one, label %hit_one, label %hit_multi
-
-hit_one:
-  %l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_8 to i64
-  %k0_p = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 0
-  store i64 %l0_64, ptr %k0_p, align 8
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @active_children(ptr %mbvh_nodes, i8 %mask, i32 %signs)
   br label %visit_loop
 
-hit_multi:
-  store <8 x float> %slab_t0, ptr %t0_arr, align 32
-  br label %ext_loop
-
-ext_loop:
-  %em = phi i8 [ %mask, %hit_multi ], [ %em_n, %ext_loop ]
-  %ek = phi i32 [ 0, %hit_multi ], [ %ek1, %ext_loop ]
-  %el8 = call i8 @llvm.cttz.i8(i8 %em, i1 true)
-  %el64 = zext i8 %el8 to i64
-  %etp = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %el64
-  %etv = load float, ptr %etp, align 4
-  %eb = bitcast float %etv to i32
-  %eu = zext i32 %eb to i64
-  %es = shl nuw i64 %eu, 3
-  %ekey = or disjoint i64 %es, %el64
-  %ek64 = sext i32 %ek to i64
-  %kp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %ek64
-  store i64 %ekey, ptr %kp, align 8
-  %ek1 = add nuw nsw i32 %ek, 1
-  %em_m1 = sub i8 %em, 1
-  %em_n = and i8 %em, %em_m1
-  %em_more = icmp ne i8 %em_n, 0
-  br i1 %em_more, label %ext_loop, label %sort_outer
-
-sort_outer:
-  %si_o = phi i32 [ 1, %ext_loop ], [ %si_o1, %sort_ins ]
-  %sdone = icmp sge i32 %si_o, %ek1
-  br i1 %sdone, label %visit_loop, label %sort_key
-
-sort_key:
-  %so64 = sext i32 %si_o to i64
-  %skp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %so64
-  %kv = load i64, ptr %skp, align 8
-  %sj0 = sub nsw i32 %si_o, 1
-  br label %sort_inner
-
-sort_inner:
-  %sj = phi i32 [ %sj0, %sort_key ], [ %sj_m1, %sort_shift ]
-  %sj_ok = icmp sge i32 %sj, 0
-  br i1 %sj_ok, label %sort_cmp, label %sort_ins
-
-sort_cmp:
-  %sj64 = sext i32 %sj to i64
-  %jkp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %sj64
-  %jkv = load i64, ptr %jkp, align 8
-  %do_sh = icmp ugt i64 %jkv, %kv
-  br i1 %do_sh, label %sort_shift, label %sort_ins
-
-sort_shift:
-  %sjp1 = add nuw nsw i64 %sj64, 1
-  %jkp1 = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %sjp1
-  store i64 %jkv, ptr %jkp1, align 8
-  %sj_m1 = sub nsw i32 %sj, 1
-  br label %sort_inner
-
-sort_ins:
-  %ins_j = add nsw i32 %sj, 1
-  %ins64 = sext i32 %ins_j to i64
-  %ikp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %ins64
-  store i64 %kv, ptr %ikp, align 8
-  %si_o1 = add nuw nsw i32 %si_o, 1
-  br label %sort_outer
-
 visit_loop:
-  %n_vis = phi i32 [ 1, %hit_one ], [ %ek1, %sort_outer ], [ %n_vis, %visit_next ]
-  %vi = phi i32 [ 0, %hit_one ], [ 0, %sort_outer ], [ %vi1, %visit_next ]
-  %cur_tm = phi float [ %tmax_in, %hit_one ], [ %tmax_in, %sort_outer ], [ %next_tm, %visit_next ]
-  %hs_ray_init = phi i1 [ false, %hit_one ], [ false, %sort_outer ], [ %next_ri, %visit_next ]
-  %vdone = icmp sge i32 %vi, %n_vis
-  br i1 %vdone, label %finish, label %visit_chk
-
+  %queue = phi i64 [ %order, %init_hs ], [ %rest, %visit_next ], [ %rest, %visit_chk ]
+  %cur_tm = phi float [ %tmax_in, %init_hs ], [ %next_tm, %visit_next ], [ %cur_tm, %visit_chk ]
+  %hs_ray_init = phi i1 [ false, %init_hs ], [ %next_ri, %visit_next ], [ %hs_ray_init, %visit_chk ]
+  %done = icmp eq i64 %queue, 0
+  br i1 %done, label %finish, label %visit_chk
 visit_chk:
-  %vi64 = sext i32 %vi to i64
-  %vkp = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 %vi64
-  %vkey = load i64, ptr %vkp, align 8
-  %vt_sh = lshr i64 %vkey, 3
-  %vt_i = trunc i64 %vt_sh to i32
-  %vt = bitcast i32 %vt_i to float
+  %first = trunc i64 %queue to i8
+  %rest = lshr i64 %queue, 8
+  %id = call i8 @llvm.cttz.i8(i8 %first, i1 true)
+  %vl = zext i8 %id to i64
+  %vt = extractelement <8 x float> %slab_t0, i64 %vl
   %pruned = fcmp ogt float %vt, %cur_tm
-  br i1 %pruned, label %finish, label %visit_leaf
-
+  br i1 %pruned, label %visit_loop, label %visit_leaf
 visit_leaf:
-  %vl = and i64 %vkey, 7
   %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 7, i64 %vl
   %cm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 8, i64 %vl
   %ci = load i32, ptr %ci_p, align 4
@@ -10586,7 +9453,7 @@ t8_loop:
   %vm8 = trunc i32 %vm_32 to i8
   %bi64 = sext i32 %bi to i64
   %blkp = getelementptr inbounds %struct.Tri8Verts, ptr %verts_arr, i64 %bi64
-  %t8_tm_n = call float @tri8_test_closest(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %t8_tm, ptr %pack, ptr %bvh, ptr %hit_state, ptr %dbl_scratch)
+  %t8_tm_n = call float @tri8_test_closest(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %t8_tm, ptr %pack, ptr %bvh, ptr %hit_state)
   %bi1 = add nsw i32 %bi, 1
   %rem_n = sub nsw i32 %rem, 8
   br i1 %has_next, label %t8_loop, label %visit_next
@@ -10602,14 +9469,13 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %tri_prep, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %visit_next
 
 visit_next:
   %next_tm = phi float [ %t8_tm_n, %t8_loop ], [ %ext_tm, %call_ext_leaf ]
   %next_ri = phi i1 [ %t8_ri_f, %t8_loop ], [ true, %call_ext_leaf ]
-  %vi1 = add nuw nsw i32 %vi, 1
   br label %visit_loop
 
 finish:
@@ -10671,9 +9537,7 @@ ret_hit:
 ; Stackless shadow traversal for leaf-only wide root containing triangles
 define internal i32 @mbvh8_intersect_p_leaf_root_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline {
 entry:
-  %tri_prep = alloca %struct.TriRayPrep, align 32
   %cv_prep = alloca %struct.CurveRayPrep, align 16
-  %dbl_scratch = alloca [3 x <8 x float>], align 32
 
   %pk1 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
   %mbvh_nodes = load ptr, ptr %pk1, align 8
@@ -10718,8 +9582,6 @@ prep_tri:
   %pk15 = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 15
   %tri8_verts = load ptr, ptr %pk5, align 8
   %alpha_verts = load ptr, ptr %pk15, align 8
-  %f2 = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
-  %prims = load ptr, ptr %f2, align 8
 
   %ax = call float @llvm.fabs.f32(float %dx)
   %ay = call float @llvm.fabs.f32(float %dy)
@@ -10737,16 +9599,13 @@ prep_tri:
   %ky_eq3 = icmp eq i32 %ky0, 3
   %ky_f = select i1 %ky_eq3, i32 0, i32 %ky0
   %ky_sh = shl nuw nsw i32 %ky_f, 2
-  %kz_sh = shl nuw nsw i32 %kz32, 4
   %kxy_p = or disjoint i32 %kx_f, %ky_sh
-  %kxyz = or disjoint i32 %kxy_p, %kz_sh
   %rdx_t = call float @v3_axis(%struct.Vec3f %rd, i32 %kx_f)
   %rdy_t = call float @v3_axis(%struct.Vec3f %rd, i32 %ky_f)
   %ox_t = call float @v3_axis(%struct.Vec3f %ro, i32 %kx_f)
   %oy_t = call float @v3_axis(%struct.Vec3f %ro, i32 %ky_f)
   %oz_t = call float @v3_axis(%struct.Vec3f %ro, i32 %kz32)
   %rdz_t = call float @v3_axis(%struct.Vec3f %rd, i32 %kz32)
-  %sz_s = extractelement <4 x float> %inv_raw, i32 %kz32
   ; IntersectTriangle divides the two shears directly; only z uses 1/dz.
   %sx_t = fdiv float %rdx_t, %rdz_t
   %sy_t = fdiv float %rdy_t, %rdz_t
@@ -10760,23 +9619,22 @@ prep_tri:
   %voz = call <8 x float> @splat8(float %oz_t)
   %vnsx = call <8 x float> @splat8(float %nsx_t)
   %vnsy = call <8 x float> @splat8(float %nsy_t)
-  %need_pm = icmp ne ptr %prims, null
-  br i1 %need_pm, label %store_pm, label %loop_init, !prof !0
-
-store_pm:
-  %vsz_c = call <8 x float> @splat8(float %sz_s)
-  call void @store_tri_prep(ptr %tri_prep, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, <8 x float> %vsz_c)
   br label %loop_init
 
 loop_init:
   %cv_rl_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
   %cv_ro_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 3
   %cv_rd_p = getelementptr inbounds %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 4
+  store %struct.Vec3f %ro, ptr %cv_ro_p, align 4
+  store %struct.Vec3f %rd, ptr %cv_rd_p, align 4
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %order = call i64 @active_children(ptr %mbvh_nodes, i8 %mask, i32 %signs)
   br label %loop
 
 loop:
-  %m = phi i8 [ %mask, %loop_init ], [ %m_n, %next ]
+  %queue = phi i64 [ %order, %loop_init ], [ %m_n, %next ]
   %cv_init = phi i1 [ false, %loop_init ], [ %cv_init_n, %next ]
+  %m = trunc i64 %queue to i8
   %l8 = call i8 @llvm.cttz.i8(i8 %m, i1 true)
   %l64 = zext i8 %l8 to i64
   %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 0, i32 7, i64 %l64
@@ -10813,7 +9671,7 @@ t8_loop:
   %vm8 = trunc i32 %vm_32 to i8
   %bi64 = sext i32 %bi to i64
   %blkp = getelementptr inbounds %struct.Tri8Verts, ptr %verts_arr, i64 %bi64
-  %gh = call i32 @tri8_test_any(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i32 %kxyz, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %sz_s, float %tmax, ptr %pack, ptr %bvh, ptr %cv_prep, ptr %dbl_scratch)
+  %gh = call i32 @tri8_test_any(ptr %blkp, i32 %bi, i1 %is_alpha, i8 %vm8, i64 %kx, i64 %ky, i64 %kz, <8 x float> %vox, <8 x float> %voy, <8 x float> %voz, <8 x float> %vnsx, <8 x float> %vnsy, float %tmax, ptr %pack, ptr %bvh, ptr %cv_prep)
   %gh_b = icmp ne i32 %gh, 0
   br i1 %gh_b, label %ret1, label %t8_cont
 
@@ -10832,15 +9690,14 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, ptr %tri_prep, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %ci, i32 %cm, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %next
 
 next:
   %cv_init_n = phi i1 [ %t8_ci_f, %t8_cont ], [ true, %call_ext_leaf ]
-  %mm1 = sub i8 %m, 1
-  %m_n = and i8 %m, %mm1
-  %more = icmp ne i8 %m_n, 0
+  %m_n = lshr i64 %queue, 8
+  %more = icmp ne i64 %m_n, 0
   br i1 %more, label %loop, label %ret0
 
 ret1:
@@ -10857,9 +9714,6 @@ entry:
   %stack_p = alloca ptr, align 8
   %cap_p = alloca i64, align 8
   %inline_stk = alloca [128 x %struct.MBVH8StackEntry], align 16
-  %t0_arr = alloca [8 x float], align 32
-  %sort_l = alloca [8 x i32], align 16
-  %sort_t = alloca [8 x float], align 16
   %hit_state = alloca %struct.MBVH8HitState, align 16
   store ptr %inline_stk, ptr %stack_p, align 8
   store i64 128, ptr %cap_p, align 8
@@ -10932,454 +9786,47 @@ do_int:
   br i1 %no_hits, label %pop_loop, label %has_hits
 
 has_hits:
-  %cnt = call i8 @llvm.ctpop.i8(i8 %mask)
-  %is_one = icmp eq i8 %cnt, 1
-  br i1 %is_one, label %hit_one, label %chk_two
-
-hit_one:
-  %l0_1 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_1 to i64
-  %c0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %l0_64
-  %c0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %l0_64
-  %c0_i = load i32, ptr %c0_ip, align 4
-  %c0_m16 = load i16, ptr %c0_mp, align 2
-  %c0_m = zext i16 %c0_m16 to i32
-  br label %visit_next
-
-chk_two:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %opposite = xor i32 %signs, 7
+  %order = call i64 @active_children(ptr %mnode, i8 %mask, i32 %opposite)
+  %single = icmp ule i64 %order, 255
+  br i1 %single, label %visit_next, label %reserve
+reserve:
   %stk = call ptr @mbvh8_stack_reserve(ptr %stack_p, ptr %cap_p, i64 %sp, i64 ptrtoint (ptr getelementptr (%struct.MBVH8StackEntry, ptr null, i64 1) to i64))
-  store <8 x float> %slab_t0, ptr %t0_arr, align 32
-  %is_two = icmp eq i8 %cnt, 2
-  br i1 %is_two, label %hit_two, label %chk_three
-
-hit_two:
-  %la8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %mm1 = sub i8 %mask, 1
-  %mrem = and i8 %mask, %mm1
-  %lb8 = call i8 @llvm.cttz.i8(i8 %mrem, i1 true)
-  %la = zext i8 %la8 to i64
-  %lb = zext i8 %lb8 to i64
-  %ta_p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %la
-  %tb_p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %lb
-  %ta = load float, ptr %ta_p, align 4
-  %tb = load float, ptr %tb_p, align 4
-  %a_far = fcmp ogt float %ta, %tb
-  %near_l = select i1 %a_far, i64 %lb, i64 %la
-  %far_l = select i1 %a_far, i64 %la, i64 %lb
-  %far_t = select i1 %a_far, float %ta, float %tb
-  %cn_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %near_l
-  %cn_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %near_l
-  %cf_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %far_l
-  %cf_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %far_l
-  %cn_i = load i32, ptr %cn_ip, align 4
-  %cn_m16 = load i16, ptr %cn_mp, align 2
-  %cn_m = zext i16 %cn_m16 to i32
-  %cf_i = load i32, ptr %cf_ip, align 4
-  %cf_m16 = load i16, ptr %cf_mp, align 2
-  %cf_m = zext i16 %cf_m16 to i32
-  %cn_is_int = icmp eq i32 %cn_m, 1
-  br i1 %cn_is_int, label %pf_two_int, label %pf_two_chk_hc
-
-pf_two_int:
-  %cn64 = sext i32 %cn_i to i64
-  %cn_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %cn64
-  call void @llvm.prefetch.p0(ptr %cn_np, i32 0, i32 3, i32 1)
-  %cn_np1 = getelementptr inbounds i8, ptr %cn_np, i64 64
-  call void @llvm.prefetch.p0(ptr %cn_np1, i32 0, i32 3, i32 1)
-  br label %do_p2
-
-pf_two_chk_hc:
-  %cn_is_hc = icmp sge i32 %cn_m, 49152
-  br i1 %cn_is_hc, label %pf_two_hc, label %do_p2
-
-pf_two_hc:
-  %cn_hc64 = sext i32 %cn_i to i64
-  %cn_hcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %cn_hc64
-  call void @llvm.prefetch.p0(ptr %cn_hcp, i32 0, i32 3, i32 1)
-  br label %do_p2
-
-do_p2:
-  %se2 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %si2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 0
-  %sm2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 1
-  %st2_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se2, i64 0, i32 2
-  store i32 %cf_i, ptr %si2_p, align 4
-  store i32 %cf_m, ptr %sm2_p, align 4
-  store float %far_t, ptr %st2_p, align 4
-  %sp_p2 = add nuw nsw i64 %sp, 1
-  br label %visit_next
-
-chk_three:
-  %is_three = icmp eq i8 %cnt, 3
-  br i1 %is_three, label %hit_three, label %chk_four
-
-hit_three:
-  %h3_l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %h3_m1 = sub i8 %mask, 1
-  %h3_r1 = and i8 %mask, %h3_m1
-  %h3_l1_8 = call i8 @llvm.cttz.i8(i8 %h3_r1, i1 true)
-  %h3_m2 = sub i8 %h3_r1, 1
-  %h3_r2 = and i8 %h3_r1, %h3_m2
-  %h3_l2_8 = call i8 @llvm.cttz.i8(i8 %h3_r2, i1 true)
-  %h3_l0 = zext i8 %h3_l0_8 to i64
-  %h3_l1 = zext i8 %h3_l1_8 to i64
-  %h3_l2 = zext i8 %h3_l2_8 to i64
-  %h3_t0p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l0
-  %h3_t1p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l1
-  %h3_t2p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h3_l2
-  %h3_t0 = load float, ptr %h3_t0p, align 4
-  %h3_t1 = load float, ptr %h3_t1p, align 4
-  %h3_t2 = load float, ptr %h3_t2p, align 4
-  %h3_b0 = bitcast float %h3_t0 to i32
-  %h3_b1 = bitcast float %h3_t1 to i32
-  %h3_b2 = bitcast float %h3_t2 to i32
-  %h3_u0 = zext i32 %h3_b0 to i64
-  %h3_u1 = zext i32 %h3_b1 to i64
-  %h3_u2 = zext i32 %h3_b2 to i64
-  %h3_s0 = shl nuw i64 %h3_u0, 3
-  %h3_s1 = shl nuw i64 %h3_u1, 3
-  %h3_s2 = shl nuw i64 %h3_u2, 3
-  %h3_k0 = or disjoint i64 %h3_s0, %h3_l0
-  %h3_k1 = or disjoint i64 %h3_s1, %h3_l1
-  %h3_k2 = or disjoint i64 %h3_s2, %h3_l2
-  %h3_a0 = call i64 @llvm.umin.i64(i64 %h3_k0, i64 %h3_k1)
-  %h3_a1 = call i64 @llvm.umax.i64(i64 %h3_k0, i64 %h3_k1)
-  %h3_b1k = call i64 @llvm.umin.i64(i64 %h3_a1, i64 %h3_k2)
-  %h3_sk2 = call i64 @llvm.umax.i64(i64 %h3_a1, i64 %h3_k2)
-  %h3_sk0 = call i64 @llvm.umin.i64(i64 %h3_a0, i64 %h3_b1k)
-  %h3_sk1 = call i64 @llvm.umax.i64(i64 %h3_a0, i64 %h3_b1k)
-  %h3_nl = and i64 %h3_sk0, 7
-  %h3_ml = and i64 %h3_sk1, 7
-  %h3_fl = and i64 %h3_sk2, 7
-  %h3_mt_sh = lshr i64 %h3_sk1, 3
-  %h3_mt_i = trunc i64 %h3_mt_sh to i32
-  %h3_mt = bitcast i32 %h3_mt_i to float
-  %h3_ft_sh = lshr i64 %h3_sk2, 3
-  %h3_ft_i = trunc i64 %h3_ft_sh to i32
-  %h3_ft = bitcast i32 %h3_ft_i to float
-  %n3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_nl
-  %n3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_nl
-  %n3_i = load i32, ptr %n3_ip, align 4
-  %n3_m16 = load i16, ptr %n3_mp, align 2
-  %n3_m = zext i16 %n3_m16 to i32
-  %n3_is_int = icmp eq i32 %n3_m, 1
-  br i1 %n3_is_int, label %pf_three_int, label %pf_three_chk_hc
-
-pf_three_int:
-  %n3_64 = sext i32 %n3_i to i64
-  %n3_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %n3_64
-  call void @llvm.prefetch.p0(ptr %n3_np, i32 0, i32 3, i32 1)
-  %n3_np1 = getelementptr inbounds i8, ptr %n3_np, i64 64
-  call void @llvm.prefetch.p0(ptr %n3_np1, i32 0, i32 3, i32 1)
-  br label %p3_push
-
-pf_three_chk_hc:
-  %n3_is_hc = icmp sge i32 %n3_m, 49152
-  br i1 %n3_is_hc, label %pf_three_hc, label %p3_push
-
-pf_three_hc:
-  %n3_hc64 = sext i32 %n3_i to i64
-  %n3_hcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %n3_hc64
-  call void @llvm.prefetch.p0(ptr %n3_hcp, i32 0, i32 3, i32 1)
-  br label %p3_push
-
-p3_push:
-  %f3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_fl
-  %f3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_fl
-  %m3_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h3_ml
-  %m3_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h3_ml
-  %f3_i = load i32, ptr %f3_ip, align 4
-  %f3_m16 = load i16, ptr %f3_mp, align 2
-  %f3_m = zext i16 %f3_m16 to i32
-  %m3_i = load i32, ptr %m3_ip, align 4
-  %m3_m16 = load i16, ptr %m3_mp, align 2
-  %m3_m = zext i16 %m3_m16 to i32
-  %sp3_1 = add nuw nsw i64 %sp, 1
-  %se3_0 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %se3_0i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 0
-  %se3_0m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 1
-  %se3_0t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_0, i64 0, i32 2
-  store i32 %f3_i, ptr %se3_0i, align 4
-  store i32 %f3_m, ptr %se3_0m, align 4
-  store float %h3_ft, ptr %se3_0t, align 4
-  %se3_1 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp3_1
-  %se3_1i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 0
-  %se3_1m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 1
-  %se3_1t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se3_1, i64 0, i32 2
-  store i32 %m3_i, ptr %se3_1i, align 4
-  store i32 %m3_m, ptr %se3_1m, align 4
-  store float %h3_mt, ptr %se3_1t, align 4
-  %sp_p3 = add nuw nsw i64 %sp, 2
-  br label %visit_next
-
-chk_four:
-  %is_four = icmp eq i8 %cnt, 4
-  br i1 %is_four, label %hit_four, label %hit_many
-
-hit_four:
-  %h4_l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %h4_m1 = sub i8 %mask, 1
-  %h4_r1 = and i8 %mask, %h4_m1
-  %h4_l1_8 = call i8 @llvm.cttz.i8(i8 %h4_r1, i1 true)
-  %h4_m2 = sub i8 %h4_r1, 1
-  %h4_r2 = and i8 %h4_r1, %h4_m2
-  %h4_l2_8 = call i8 @llvm.cttz.i8(i8 %h4_r2, i1 true)
-  %h4_m3 = sub i8 %h4_r2, 1
-  %h4_r3 = and i8 %h4_r2, %h4_m3
-  %h4_l3_8 = call i8 @llvm.cttz.i8(i8 %h4_r3, i1 true)
-  %h4_l0 = zext i8 %h4_l0_8 to i64
-  %h4_l1 = zext i8 %h4_l1_8 to i64
-  %h4_l2 = zext i8 %h4_l2_8 to i64
-  %h4_l3 = zext i8 %h4_l3_8 to i64
-  %h4_t0p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l0
-  %h4_t1p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l1
-  %h4_t2p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l2
-  %h4_t3p = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %h4_l3
-  %h4_t0 = load float, ptr %h4_t0p, align 4
-  %h4_t1 = load float, ptr %h4_t1p, align 4
-  %h4_t2 = load float, ptr %h4_t2p, align 4
-  %h4_t3 = load float, ptr %h4_t3p, align 4
-  %h4_b0 = bitcast float %h4_t0 to i32
-  %h4_b1 = bitcast float %h4_t1 to i32
-  %h4_b2 = bitcast float %h4_t2 to i32
-  %h4_b3 = bitcast float %h4_t3 to i32
-  %h4_u0 = zext i32 %h4_b0 to i64
-  %h4_u1 = zext i32 %h4_b1 to i64
-  %h4_u2 = zext i32 %h4_b2 to i64
-  %h4_u3 = zext i32 %h4_b3 to i64
-  %h4_s0 = shl nuw i64 %h4_u0, 3
-  %h4_s1 = shl nuw i64 %h4_u1, 3
-  %h4_s2 = shl nuw i64 %h4_u2, 3
-  %h4_s3 = shl nuw i64 %h4_u3, 3
-  %h4_k0 = or disjoint i64 %h4_s0, %h4_l0
-  %h4_k1 = or disjoint i64 %h4_s1, %h4_l1
-  %h4_k2 = or disjoint i64 %h4_s2, %h4_l2
-  %h4_k3 = or disjoint i64 %h4_s3, %h4_l3
-  %h4_a0 = call i64 @llvm.umin.i64(i64 %h4_k0, i64 %h4_k1)
-  %h4_a1 = call i64 @llvm.umax.i64(i64 %h4_k0, i64 %h4_k1)
-  %h4_a2 = call i64 @llvm.umin.i64(i64 %h4_k2, i64 %h4_k3)
-  %h4_a3 = call i64 @llvm.umax.i64(i64 %h4_k2, i64 %h4_k3)
-  %h4_sk0 = call i64 @llvm.umin.i64(i64 %h4_a0, i64 %h4_a2)
-  %h4_c2 = call i64 @llvm.umax.i64(i64 %h4_a0, i64 %h4_a2)
-  %h4_c1 = call i64 @llvm.umin.i64(i64 %h4_a1, i64 %h4_a3)
-  %h4_sk3 = call i64 @llvm.umax.i64(i64 %h4_a1, i64 %h4_a3)
-  %h4_sk1 = call i64 @llvm.umin.i64(i64 %h4_c1, i64 %h4_c2)
-  %h4_sk2 = call i64 @llvm.umax.i64(i64 %h4_c1, i64 %h4_c2)
-  %h4_nl0 = and i64 %h4_sk0, 7
-  %h4_nl1 = and i64 %h4_sk1, 7
-  %h4_nl2 = and i64 %h4_sk2, 7
-  %h4_nl3 = and i64 %h4_sk3, 7
-  %h4_t1_sh = lshr i64 %h4_sk1, 3
-  %h4_t1_i = trunc i64 %h4_t1_sh to i32
-  %h4_ft1 = bitcast i32 %h4_t1_i to float
-  %h4_t2_sh = lshr i64 %h4_sk2, 3
-  %h4_t2_i = trunc i64 %h4_t2_sh to i32
-  %h4_ft2 = bitcast i32 %h4_t2_i to float
-  %h4_t3_sh = lshr i64 %h4_sk3, 3
-  %h4_t3_i = trunc i64 %h4_t3_sh to i32
-  %h4_ft3 = bitcast i32 %h4_t3_i to float
-  %n4_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl0
-  %n4_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl0
-  %n4_i = load i32, ptr %n4_ip, align 4
-  %n4_m16 = load i16, ptr %n4_mp, align 2
-  %n4_m = zext i16 %n4_m16 to i32
-  %n4_is_int = icmp eq i32 %n4_m, 1
-  br i1 %n4_is_int, label %pf_four_int, label %pf_four_chk_hc
-
-pf_four_int:
-  %n4_64 = sext i32 %n4_i to i64
-  %n4_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %n4_64
-  call void @llvm.prefetch.p0(ptr %n4_np, i32 0, i32 3, i32 1)
-  %n4_np1 = getelementptr inbounds i8, ptr %n4_np, i64 64
-  call void @llvm.prefetch.p0(ptr %n4_np1, i32 0, i32 3, i32 1)
-  br label %p4_push
-
-pf_four_chk_hc:
-  %n4_is_hc = icmp sge i32 %n4_m, 49152
-  br i1 %n4_is_hc, label %pf_four_hc, label %p4_push
-
-pf_four_hc:
-  %n4_hc64 = sext i32 %n4_i to i64
-  %n4_hcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %n4_hc64
-  call void @llvm.prefetch.p0(ptr %n4_hcp, i32 0, i32 3, i32 1)
-  br label %p4_push
-
-p4_push:
-  %f4_3ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl3
-  %f4_3mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl3
-  %f4_2ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl2
-  %f4_2mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl2
-  %f4_1ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %h4_nl1
-  %f4_1mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %h4_nl1
-  %f4_3i = load i32, ptr %f4_3ip, align 4
-  %f4_3m16 = load i16, ptr %f4_3mp, align 2
-  %f4_3m = zext i16 %f4_3m16 to i32
-  %f4_2i = load i32, ptr %f4_2ip, align 4
-  %f4_2m16 = load i16, ptr %f4_2mp, align 2
-  %f4_2m = zext i16 %f4_2m16 to i32
-  %f4_1i = load i32, ptr %f4_1ip, align 4
-  %f4_1m16 = load i16, ptr %f4_1mp, align 2
-  %f4_1m = zext i16 %f4_1m16 to i32
-  %sp4_1 = add nuw nsw i64 %sp, 1
-  %sp4_2 = add nuw nsw i64 %sp, 2
-  %se4_0 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp
-  %se4_0i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 0
-  %se4_0m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 1
-  %se4_0t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_0, i64 0, i32 2
-  store i32 %f4_3i, ptr %se4_0i, align 4
-  store i32 %f4_3m, ptr %se4_0m, align 4
-  store float %h4_ft3, ptr %se4_0t, align 4
-  %se4_1 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp4_1
-  %se4_1i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 0
-  %se4_1m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 1
-  %se4_1t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_1, i64 0, i32 2
-  store i32 %f4_2i, ptr %se4_1i, align 4
-  store i32 %f4_2m, ptr %se4_1m, align 4
-  store float %h4_ft2, ptr %se4_1t, align 4
-  %se4_2 = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp4_2
-  %se4_2i = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 0
-  %se4_2m = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 1
-  %se4_2t = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se4_2, i64 0, i32 2
-  store i32 %f4_1i, ptr %se4_2i, align 4
-  store i32 %f4_1m, ptr %se4_2m, align 4
-  store float %h4_ft1, ptr %se4_2t, align 4
-  %sp_p4 = add nuw nsw i64 %sp, 3
-  br label %visit_next
-
-hit_many:
-  br label %ext_loop
-
-ext_loop:
-  %em = phi i8 [ %mask, %hit_many ], [ %em_n, %ext_loop ]
-  %ek = phi i32 [ 0, %hit_many ], [ %ek1, %ext_loop ]
-  %el8 = call i8 @llvm.cttz.i8(i8 %em, i1 true)
-  %el32 = zext i8 %el8 to i32
-  %el64 = zext i8 %el8 to i64
-  %etp = getelementptr inbounds [8 x float], ptr %t0_arr, i64 0, i64 %el64
-  %etv = load float, ptr %etp, align 4
-  %ek64 = sext i32 %ek to i64
-  %slp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %ek64
-  %stp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %ek64
-  store i32 %el32, ptr %slp, align 4
-  store float %etv, ptr %stp, align 4
-  %ek1 = add nuw nsw i32 %ek, 1
-  %em_m1 = sub i8 %em, 1
-  %em_n = and i8 %em, %em_m1
-  %em_more = icmp ne i8 %em_n, 0
-  br i1 %em_more, label %ext_loop, label %sort_outer
-
-sort_outer:
-  %si_o = phi i32 [ 1, %ext_loop ], [ %si_o1, %sort_ins ]
-  %sdone = icmp sge i32 %si_o, %ek1
-  br i1 %sdone, label %push_many, label %sort_key
-
-sort_key:
-  %so64 = sext i32 %si_o to i64
-  %klp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %so64
-  %ktp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %so64
-  %key_l = load i32, ptr %klp, align 4
-  %key_t = load float, ptr %ktp, align 4
-  %sj0 = sub nsw i32 %si_o, 1
-  br label %sort_inner
-
-sort_inner:
-  %sj = phi i32 [ %sj0, %sort_key ], [ %sj_m1, %sort_shift ]
-  %sj_ok = icmp sge i32 %sj, 0
-  br i1 %sj_ok, label %sort_cmp, label %sort_ins
-
-sort_cmp:
-  %sj64 = sext i32 %sj to i64
-  %jtp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %sj64
-  %jt = load float, ptr %jtp, align 4
-  %do_sh = fcmp olt float %jt, %key_t
-  br i1 %do_sh, label %sort_shift, label %sort_ins
-
-sort_shift:
-  %jlp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %sj64
-  %jl = load i32, ptr %jlp, align 4
-  %sjp1 = add nuw nsw i64 %sj64, 1
-  %jlp1 = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %sjp1
-  %jtp1 = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %sjp1
-  store i32 %jl, ptr %jlp1, align 4
-  store float %jt, ptr %jtp1, align 4
-  %sj_m1 = sub nsw i32 %sj, 1
-  br label %sort_inner
-
-sort_ins:
-  %ins_j = add nsw i32 %sj, 1
-  %ins64 = sext i32 %ins_j to i64
-  %ilp = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %ins64
-  %itp = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %ins64
-  store i32 %key_l, ptr %ilp, align 4
-  store float %key_t, ptr %itp, align 4
-  %si_o1 = add nuw nsw i32 %si_o, 1
-  br label %sort_outer
-
-push_many:
-  %n_push = sub nsw i32 %ek1, 1
-  %np64 = sext i32 %n_push to i64
-  %nl_p = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %np64
-  %nl = load i32, ptr %nl_p, align 4
-  %nl64 = sext i32 %nl to i64
-  %ni_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %nl64
-  %nm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %nl64
-  %nm_i = load i32, ptr %ni_p, align 4
-  %nm_m16 = load i16, ptr %nm_p, align 2
-  %nm_m = zext i16 %nm_m16 to i32
-  %nm_is_int = icmp eq i32 %nm_m, 1
-  br i1 %nm_is_int, label %pf_many_int, label %pf_many_chk_hc
-
-pf_many_int:
-  %nm64 = sext i32 %nm_i to i64
-  %nm_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %nm64
-  call void @llvm.prefetch.p0(ptr %nm_np, i32 0, i32 3, i32 1)
-  %nm_np1 = getelementptr inbounds i8, ptr %nm_np, i64 64
-  call void @llvm.prefetch.p0(ptr %nm_np1, i32 0, i32 3, i32 1)
-  br label %pm_loop
-
-pf_many_chk_hc:
-  %nm_is_hc = icmp sge i32 %nm_m, 49152
-  br i1 %nm_is_hc, label %pf_many_hc, label %pm_loop
-
-pf_many_hc:
-  %nm_hc64 = sext i32 %nm_i to i64
-  %nm_hcp = getelementptr inbounds %struct.HotCurve, ptr %hot_curves, i64 %nm_hc64
-  call void @llvm.prefetch.p0(ptr %nm_hcp, i32 0, i32 3, i32 1)
-  br label %pm_loop
-
-pm_loop:
-  %pmk = phi i32 [ 0, %pf_many_int ], [ 0, %pf_many_chk_hc ], [ 0, %pf_many_hc ], [ %pmk1, %pm_step ]
-  %sp_pm = phi i64 [ %sp, %pf_many_int ], [ %sp, %pf_many_chk_hc ], [ %sp, %pf_many_hc ], [ %sp_pm1, %pm_step ]
-  %pm_done = icmp sge i32 %pmk, %n_push
-  br i1 %pm_done, label %visit_next, label %pm_step
-
-pm_step:
-  %pmk64 = sext i32 %pmk to i64
-  %pl_p = getelementptr inbounds [8 x i32], ptr %sort_l, i64 0, i64 %pmk64
-  %pt_p = getelementptr inbounds [8 x float], ptr %sort_t, i64 0, i64 %pmk64
-  %pl = load i32, ptr %pl_p, align 4
-  %pt = load float, ptr %pt_p, align 4
-  %pl64 = sext i32 %pl to i64
-  %ci_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %pl64
-  %cm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %pl64
-  %ci = load i32, ptr %ci_p, align 4
-  %cm16 = load i16, ptr %cm_p, align 2
-  %cm = zext i16 %cm16 to i32
-  %se_pm = getelementptr inbounds %struct.MBVH8StackEntry, ptr %stk, i64 %sp_pm
-  %si_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 0
-  %sm_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 1
-  %st_pm_p = getelementptr inbounds %struct.MBVH8StackEntry, ptr %se_pm, i64 0, i32 2
-  store i32 %ci, ptr %si_pm_p, align 4
-  store i32 %cm, ptr %sm_pm_p, align 4
-  store float %pt, ptr %st_pm_p, align 4
-  %sp_pm1 = add nuw nsw i64 %sp_pm, 1
-  %pmk1 = add nuw nsw i32 %pmk, 1
-  br label %pm_loop
-
+  br label %push
+push:
+  %queue = phi i64 [ %order, %reserve ], [ %rest, %push ]
+  %position = phi i64 [ %sp, %reserve ], [ %inc, %push ]
+  %bit = trunc i64 %queue to i8
+  %id8 = call i8 @llvm.cttz.i8(i8 %bit, i1 true)
+  %lane = zext i8 %id8 to i64
+  %ip = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lane
+  %mp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lane
+  %index = load i32, ptr %ip, align 4
+  %meta16 = load i16, ptr %mp, align 2
+  %meta = zext i16 %meta16 to i32
+  %dest = getelementptr %struct.MBVH8StackEntry, ptr %stk, i64 %position
+  %md = getelementptr %struct.MBVH8StackEntry, ptr %dest, i64 0, i32 1
+  store i32 %index, ptr %dest, align 4
+  store i32 %meta, ptr %md, align 4
+  %near = extractelement <8 x float> %slab_t0, i64 %lane
+  %td = getelementptr %struct.MBVH8StackEntry, ptr %dest, i64 0, i32 2
+  store float %near, ptr %td, align 4
+  %rest = lshr i64 %queue, 8
+  %inc = add i64 %position, 1
+  %last = icmp ule i64 %rest, 255
+  br i1 %last, label %visit_next, label %push
 visit_next:
-  %next_idx = phi i32 [ %c0_i, %hit_one ], [ %cn_i, %do_p2 ], [ %n3_i, %p3_push ], [ %n4_i, %p4_push ], [ %nm_i, %pm_loop ]
-  %next_meta = phi i32 [ %c0_m, %hit_one ], [ %cn_m, %do_p2 ], [ %n3_m, %p3_push ], [ %n4_m, %p4_push ], [ %nm_m, %pm_loop ]
-  %sp_after = phi i64 [ %sp, %hit_one ], [ %sp_p2, %do_p2 ], [ %sp_p3, %p3_push ], [ %sp_p4, %p4_push ], [ %sp_pm, %pm_loop ]
+  %first = phi i64 [ %order, %has_hits ], [ %rest, %push ]
+  %sp_after = phi i64 [ %sp, %has_hits ], [ %inc, %push ]
+  %one = trunc i64 %first to i8
+  %first8 = call i8 @llvm.cttz.i8(i8 %one, i1 true)
+  %first_i = zext i8 %first8 to i64
+  %fp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %first_i
+  %fm = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %first_i
+  %next_idx = load i32, ptr %fp, align 4
+  %first_meta = load i16, ptr %fm, align 2
+  %next_meta = zext i16 %first_meta to i32
   br label %dispatch
 
 do_ext_leaf:
@@ -11393,7 +9840,7 @@ init_hs_ext:
 
 call_ext_leaf:
   store float %cur_tm, ptr %hs_tm_p, align 4
-  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr null, ptr %hit_state, ptr %out_si)
+  call void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr %hit_state, ptr %out_si)
   %ext_tm = load float, ptr %hs_tm_p, align 4
   br label %pop_loop
 
@@ -11558,126 +10005,44 @@ do_int:
   br i1 %no_hits, label %pop, label %has_hits
 
 has_hits:
-  %mm1 = sub i8 %mask, 1
-  %m_rem = and i8 %mask, %mm1
-  %is_one = icmp eq i8 %m_rem, 0
-  br i1 %is_one, label %hit_one, label %hit_multi
-
-hit_one:
-  %l0_8 = call i8 @llvm.cttz.i8(i8 %mask, i1 true)
-  %l0_64 = zext i8 %l0_8 to i64
-  %c0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %l0_64
-  %c0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %l0_64
-  %c0_i = load i32, ptr %c0_ip, align 4
-  %c0_m16 = load i16, ptr %c0_mp, align 2
-  %c0_m = zext i16 %c0_m16 to i32
-  br label %visit_next
-
-hit_multi:
+  %signs = call i32 @pbrt_ray_octant(%struct.Vec3f %rd)
+  %opposite = xor i32 %signs, 7
+  %order = call i64 @active_children(ptr %mnode, i8 %mask, i32 %opposite)
+  %single = icmp ule i64 %order, 255
+  br i1 %single, label %visit_next, label %reserve
+reserve:
   %stk = call ptr @mbvh8_stack_reserve(ptr %stack_p, ptr %cap_p, i64 %sp, i64 ptrtoint (ptr getelementptr (%struct.MBVH8StackEntryP, ptr null, i64 1) to i64))
-  %meta_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8
-  %meta_v = load <8 x i16>, ptr %meta_p, align 16
-  %is_int_v = icmp eq <8 x i16> %meta_v, <i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1>
-  %int_bits = bitcast <8 x i1> %is_int_v to i8
-  %int_hits = and i8 %mask, %int_bits
-  %not_int = xor i8 %int_bits, -1
-  %leaf_hits = and i8 %mask, %not_int
-  %has_lf = icmp ne i8 %leaf_hits, 0
-  br i1 %has_lf, label %lf_first, label %int_only
-
-lf_first:
-  %lf0_8 = call i8 @llvm.cttz.i8(i8 %leaf_hits, i1 true)
-  %lf0_64 = zext i8 %lf0_8 to i64
-  %lf0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lf0_64
-  %lf0_mp = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lf0_64
-  %lf0_i = load i32, ptr %lf0_ip, align 4
-  %lf0_m16 = load i16, ptr %lf0_mp, align 2
-  %lf0_m = zext i16 %lf0_m16 to i32
-  %lf_m1 = sub i8 %leaf_hits, 1
-  %rem_lf = and i8 %leaf_hits, %lf_m1
-  %has_ih = icmp ne i8 %int_hits, 0
-  br i1 %has_ih, label %push_ih_loop, label %chk_rem_lf
-
-push_ih_loop:
-  %im = phi i8 [ %int_hits, %lf_first ], [ %im_n, %push_ih_loop ]
-  %sp_ih = phi i64 [ %sp, %lf_first ], [ %sp_ih1, %push_ih_loop ]
-  %il8 = call i8 @llvm.cttz.i8(i8 %im, i1 true)
-  %il64 = zext i8 %il8 to i64
-  %ii_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %il64
-  %ii = load i32, ptr %ii_p, align 4
-  %se_ih = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_ih
-  %sei_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_ih, i64 0, i32 0
-  %sem_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_ih, i64 0, i32 1
-  store i32 %ii, ptr %sei_p, align 4
-  store i32 1, ptr %sem_p, align 4
-  %sp_ih1 = add nuw nsw i64 %sp_ih, 1
-  %im_m1 = sub i8 %im, 1
-  %im_n = and i8 %im, %im_m1
-  %im_more = icmp ne i8 %im_n, 0
-  br i1 %im_more, label %push_ih_loop, label %chk_rem_lf
-
-chk_rem_lf:
-  %sp_after_ih = phi i64 [ %sp, %lf_first ], [ %sp_ih1, %push_ih_loop ]
-  %has_rlf = icmp ne i8 %rem_lf, 0
-  br i1 %has_rlf, label %push_lf_loop, label %visit_next
-
-push_lf_loop:
-  %lm = phi i8 [ %rem_lf, %chk_rem_lf ], [ %lm_n, %push_lf_loop ]
-  %sp_lf = phi i64 [ %sp_after_ih, %chk_rem_lf ], [ %sp_lf1, %push_lf_loop ]
-  %ll8 = call i8 @llvm.cttz.i8(i8 %lm, i1 true)
-  %ll64 = zext i8 %ll8 to i64
-  %li_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %ll64
-  %lm_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %ll64
-  %li = load i32, ptr %li_p, align 4
-  %lmv16 = load i16, ptr %lm_p, align 2
-  %lmv = zext i16 %lmv16 to i32
-  %se_lf = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_lf
-  %sli_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_lf, i64 0, i32 0
-  %slm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_lf, i64 0, i32 1
-  store i32 %li, ptr %sli_p, align 4
-  store i32 %lmv, ptr %slm_p, align 4
-  %sp_lf1 = add nuw nsw i64 %sp_lf, 1
-  %lm_m1 = sub i8 %lm, 1
-  %lm_n = and i8 %lm, %lm_m1
-  %lm_more = icmp ne i8 %lm_n, 0
-  br i1 %lm_more, label %push_lf_loop, label %visit_next
-
-int_only:
-  %in0_8 = call i8 @llvm.cttz.i8(i8 %int_hits, i1 true)
-  %in0_64 = zext i8 %in0_8 to i64
-  %in0_ip = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %in0_64
-  %in0_i = load i32, ptr %in0_ip, align 4
-  %in0_n64 = sext i32 %in0_i to i64
-  %in0_np = getelementptr inbounds %struct.MBVH8Node, ptr %mbvh_nodes, i64 %in0_n64
-  call void @llvm.prefetch.p0(ptr %in0_np, i32 0, i32 3, i32 1)
-  %in0_np1 = getelementptr inbounds i8, ptr %in0_np, i64 64
-  call void @llvm.prefetch.p0(ptr %in0_np1, i32 0, i32 3, i32 1)
-  %in_m1 = sub i8 %int_hits, 1
-  %rem_in = and i8 %int_hits, %in_m1
-  br label %push_in_loop
-
-push_in_loop:
-  %rm = phi i8 [ %rem_in, %int_only ], [ %rm_n, %push_in_loop ]
-  %sp_r = phi i64 [ %sp, %int_only ], [ %sp_r1, %push_in_loop ]
-  %rl8 = call i8 @llvm.cttz.i8(i8 %rm, i1 true)
-  %rl64 = zext i8 %rl8 to i64
-  %ri_p = getelementptr inbounds %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %rl64
-  %ri = load i32, ptr %ri_p, align 4
-  %se_r = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %stk, i64 %sp_r
-  %si_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_r, i64 0, i32 0
-  %sm_p = getelementptr inbounds %struct.MBVH8StackEntryP, ptr %se_r, i64 0, i32 1
-  store i32 %ri, ptr %si_p, align 4
-  store i32 1, ptr %sm_p, align 4
-  %sp_r1 = add nuw nsw i64 %sp_r, 1
-  %rm_m1 = sub i8 %rm, 1
-  %rm_n = and i8 %rm, %rm_m1
-  %rm_more = icmp ne i8 %rm_n, 0
-  br i1 %rm_more, label %push_in_loop, label %visit_next
-
+  br label %push
+push:
+  %queue = phi i64 [ %order, %reserve ], [ %rest, %push ]
+  %position = phi i64 [ %sp, %reserve ], [ %inc, %push ]
+  %bit = trunc i64 %queue to i8
+  %id8 = call i8 @llvm.cttz.i8(i8 %bit, i1 true)
+  %lane = zext i8 %id8 to i64
+  %ip = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %lane
+  %mp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %lane
+  %index = load i32, ptr %ip, align 4
+  %meta16 = load i16, ptr %mp, align 2
+  %meta = zext i16 %meta16 to i32
+  %dest = getelementptr %struct.MBVH8StackEntryP, ptr %stk, i64 %position
+  %md = getelementptr %struct.MBVH8StackEntryP, ptr %dest, i64 0, i32 1
+  store i32 %index, ptr %dest, align 4
+  store i32 %meta, ptr %md, align 4
+  %rest = lshr i64 %queue, 8
+  %inc = add i64 %position, 1
+  %last = icmp ule i64 %rest, 255
+  br i1 %last, label %visit_next, label %push
 visit_next:
-  %next_idx = phi i32 [ %c0_i, %hit_one ], [ %lf0_i, %chk_rem_lf ], [ %lf0_i, %push_lf_loop ], [ %in0_i, %push_in_loop ]
-  %next_meta = phi i32 [ %c0_m, %hit_one ], [ %lf0_m, %chk_rem_lf ], [ %lf0_m, %push_lf_loop ], [ 1, %push_in_loop ]
-  %sp_after = phi i64 [ %sp, %hit_one ], [ %sp_after_ih, %chk_rem_lf ], [ %sp_lf1, %push_lf_loop ], [ %sp_r1, %push_in_loop ]
+  %first = phi i64 [ %order, %has_hits ], [ %rest, %push ]
+  %sp_after = phi i64 [ %sp, %has_hits ], [ %inc, %push ]
+  %one = trunc i64 %first to i8
+  %first8 = call i8 @llvm.cttz.i8(i8 %one, i1 true)
+  %first_i = zext i8 %first8 to i64
+  %fp = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 7, i64 %first_i
+  %fm = getelementptr %struct.MBVH8Node, ptr %mnode, i64 0, i32 8, i64 %first_i
+  %next_idx = load i32, ptr %fp, align 4
+  %first_meta = load i16, ptr %fm, align 2
+  %next_meta = zext i16 %first_meta to i32
   br label %dispatch
 
 do_ext_leaf:
@@ -11690,7 +10055,7 @@ init_cv_ext:
   br label %call_ext_leaf
 
 call_ext_leaf:
-  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, ptr null, float %tmax, ptr %cv_prep)
+  %eh = call i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr %bvh, ptr %pack, float %tmax, ptr %cv_prep)
   %eh_b = icmp ne i32 %eh, 0
   br i1 %eh_b, label %ret1, label %pop
 

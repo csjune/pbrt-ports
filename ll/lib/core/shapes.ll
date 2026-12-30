@@ -40,6 +40,12 @@ declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_gamma(i32) memory(none)
+declare float @pbrt_cpu_ldexpf(float, i32) nounwind memory(none)
+declare %struct.Vec3f @pbrt_scaled_cross(%struct.Vec3f, %struct.Vec3f, ptr) nounwind memory(argmem: write)
+declare %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_project_axis(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, i32, float, float) nounwind memory(none)
+declare i1 @pbrt_nondegenerate(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) memory(none)
@@ -192,15 +198,18 @@ entry:
 
 define dso_local float @pbrt_tri_area(ptr captures(none) %mesh, i32 %tri_idx) nounwind memory(read) {
 entry:
+  %exponent = alloca i32, align 4
   %v = call [3 x %struct.Vec3f] @pbrt_tri_vertices(ptr %mesh, i32 %tri_idx)
   %v0 = extractvalue [3 x %struct.Vec3f] %v, 0
   %v1 = extractvalue [3 x %struct.Vec3f] %v, 1
   %v2 = extractvalue [3 x %struct.Vec3f] %v, 2
   %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
   %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
-  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e1, %struct.Vec3f %e2)
+  %cr = call %struct.Vec3f @pbrt_scaled_cross(%struct.Vec3f %e1, %struct.Vec3f %e2, ptr %exponent)
   %len = call float @pbrt_vec3_len(%struct.Vec3f %cr)
-  %area = fmul float 0.5, %len
+  %half_length = fmul float 0.5, %len
+  %power = load i32, ptr %exponent, align 4
+  %area = call float @pbrt_cpu_ldexpf(float %half_length, i32 %power)
   ret float %area
 }
 
@@ -256,6 +265,7 @@ entry:
 ; Return the face area, not its reciprocal.
 define dso_local float @pbrt_tri_point_uv(ptr captures(none) %mesh, i32 %tri_idx, %struct.Vec3f %b, ptr captures(none) %out_p, ptr captures(none) %out_n, ptr captures(none) %out_uv, ptr captures(none) %out_err) nounwind memory(read, argmem: readwrite) {
 entry:
+  %exponent = alloca i32, align 4
   %pp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
   %np = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
   %uvp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 4
@@ -356,9 +366,11 @@ after_uv:
 
   %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
   %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
-  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e1, %struct.Vec3f %e2)
+  %cr = call %struct.Vec3f @pbrt_scaled_cross(%struct.Vec3f %e1, %struct.Vec3f %e2, ptr %exponent)
   %len = call float @pbrt_vec3_len(%struct.Vec3f %cr)
-  %area = fmul float 0.5, %len
+  %half_length = fmul float 0.5, %len
+  %power = load i32, ptr %exponent, align 4
+  %area = call float @pbrt_cpu_ldexpf(float %half_length, i32 %power)
   %gn0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr)
   %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
   %rev_bit = and i32 %rev, 1
@@ -399,7 +411,7 @@ entry:
 ; ============================================================================
 
 ; Core watertight test; returns 1 on hit (writes t, b0, b1, b2), 0 on miss.
-define internal i32 @tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_b0, ptr writeonly captures(none) %out_b1, ptr writeonly captures(none) %out_b2) nounwind memory(argmem: write) {
+define dso_local i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_b0, ptr writeonly captures(none) %out_b1, ptr writeonly captures(none) %out_b2) nounwind memory(argmem: write) {
 entry:
   ; Translate vertices relative to ray origin
   %p0t = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %ro)
@@ -413,10 +425,10 @@ entry:
   %adx = call float @llvm.fabs.f32(float %dx)
   %ady = call float @llvm.fabs.f32(float %dy)
   %adz = call float @llvm.fabs.f32(float %dz)
-  %y_gt_x = fcmp ogt float %ady, %adx
+  %y_gt_x = fcmp oge float %ady, %adx
   %k0 = select i1 %y_gt_x, i32 1, i32 0
   %m0 = select i1 %y_gt_x, float %ady, float %adx
-  %z_gt_m = fcmp ogt float %adz, %m0
+  %z_gt_m = fcmp oge float %adz, %m0
   %kz = select i1 %z_gt_m, i32 2, i32 %k0
   %kx0 = add i32 %kz, 1
   %kx_wrap = icmp eq i32 %kx0, 3
@@ -432,7 +444,10 @@ entry:
   %rdxy_u = fcmp uno float %rdx, %rdy
   %tm_bad = fcmp ule float %tmax, 0.0
   %rb0 = or i1 %rdz_z, %rdxy_u
-  %rb = or i1 %rb0, %tm_bad
+  %valid = call i1 @pbrt_nondegenerate(%struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2)
+  %degenerate = xor i1 %valid, true
+  %rb1 = or i1 %rb0, %tm_bad
+  %rb = or i1 %rb1, %degenerate
   br i1 %rb, label %miss, label %shear
 
 shear:
@@ -453,19 +468,33 @@ shear:
   %p2z0 = call float @v3_comp(%struct.Vec3f %p2t, i32 %kz)
 
   %p0x.shear = fmul float %nsx, %p0z0
-  %p0x = fadd float %p0x0, %p0x.shear
+  %raw0x = fadd float %p0x0, %p0x.shear
   %p0y.shear = fmul float %nsy, %p0z0
-  %p0y = fadd float %p0y0, %p0y.shear
+  %raw0y = fadd float %p0y0, %p0y.shear
   %p1x.shear = fmul float %nsx, %p1z0
-  %p1x = fadd float %p1x0, %p1x.shear
+  %raw1x = fadd float %p1x0, %p1x.shear
   %p1y.shear = fmul float %nsy, %p1z0
-  %p1y = fadd float %p1y0, %p1y.shear
+  %raw1y = fadd float %p1y0, %p1y.shear
   %p2x.shear = fmul float %nsx, %p2z0
-  %p2x = fadd float %p2x0, %p2x.shear
+  %raw2x = fadd float %p2x0, %p2x.shear
   %p2y.shear = fmul float %nsy, %p2z0
-  %p2y = fadd float %p2y0, %p2y.shear
+  %raw2y = fadd float %p2y0, %p2y.shear
 
   ; Edge function coefficients e0, e1, e2 (with double-precision fallback on tie!)
+  %vx0 = insertvalue %struct.Vec3f poison, float %raw0x, 0
+  %vx1 = insertvalue %struct.Vec3f %vx0, float %raw1x, 1
+  %vx2 = insertvalue %struct.Vec3f %vx1, float %raw2x, 2
+  %axis_x = call %struct.Vec3f @pbrt_project_axis(%struct.Vec3f %vx2, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, %struct.Vec3f %ro, i32 %kx, i32 %kz, float %rdx, float %rdz)
+  %p0x = extractvalue %struct.Vec3f %axis_x, 0
+  %p1x = extractvalue %struct.Vec3f %axis_x, 1
+  %p2x = extractvalue %struct.Vec3f %axis_x, 2
+  %vy0 = insertvalue %struct.Vec3f poison, float %raw0y, 0
+  %vy1 = insertvalue %struct.Vec3f %vy0, float %raw1y, 1
+  %vy2 = insertvalue %struct.Vec3f %vy1, float %raw2y, 2
+  %axis_y = call %struct.Vec3f @pbrt_project_axis(%struct.Vec3f %vy2, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, %struct.Vec3f %ro, i32 %ky, i32 %kz, float %rdy, float %rdz)
+  %p0y = extractvalue %struct.Vec3f %axis_y, 0
+  %p1y = extractvalue %struct.Vec3f %axis_y, 1
+  %p2y = extractvalue %struct.Vec3f %axis_y, 2
   %e0_f = call float @pbrt_diff_of_products(float %p1x, float %p2y, float %p1y, float %p2x)
   %e1_f = call float @pbrt_diff_of_products(float %p2x, float %p0y, float %p2y, float %p0x)
   %e2_f = call float @pbrt_diff_of_products(float %p0x, float %p1y, float %p0y, float %p1x)
@@ -603,14 +632,25 @@ hit:
   %dt3 = fmul float 3.0, %dt2
   %ainv = call float @llvm.fabs.f32(float %inv_det)
   %deltaT = fmul float %dt3, %ainv
-  %t_bad = fcmp ule float %t, %deltaT
-  br i1 %t_bad, label %miss, label %hit_ok
+  %ordinary = fcmp ogt float %t, %deltaT
+  %near12 = call float @llvm.minnum.f32(float %p1z, float %p2z)
+  %nearest = call float @llvm.minnum.f32(float %p0z, float %near12)
+  %positive = fcmp ogt float %t, 0.0
+  %in_front = fcmp ogt float %nearest, %deltaZ
+  %separate = and i1 %positive, %in_front
+  %accept = or i1 %ordinary, %separate
+  br i1 %accept, label %hit_ok, label %miss
 
 hit_ok:
+  %predicate = icmp eq ptr %out_t, null
+  br i1 %predicate, label %found, label %write
+write:
   store float %t, ptr %out_t, align 4
   store float %b0, ptr %out_b0, align 4
   store float %b1, ptr %out_b1, align 4
   store float %b2, ptr %out_b2, align 4
+  br label %found
+found:
   ret i32 1
 
 miss:
@@ -640,7 +680,7 @@ entry:
   %v0 = call %struct.Vec3f @load_v3(ptr %P, i32 %i0)
   %v1 = call %struct.Vec3f @load_v3(ptr %P, i32 %i1)
   %v2 = call %struct.Vec3f @load_v3(ptr %P, i32 %i2)
-  %ok = call i32 @tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t, ptr %b0, ptr %b1, ptr %b2)
+  %ok = call i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t, ptr %b0, ptr %b1, ptr %b2)
   ret i32 %ok
 }
 
@@ -757,8 +797,8 @@ interpolate:
   ; Use the same two edges as Triangle::InteractionFromIntersection.
   %dp02 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %v2)
   %dp12 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v2)
-  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dp02, %struct.Vec3f %dp12)
-  %gn0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %cr)
+  %cr = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %dp02, %struct.Vec3f %dp12)
+  %gn0 = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %cr)
   %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
   %rev_bit = and i32 %rev, 1
   %is_rev = icmp ne i32 %rev_bit, 0
@@ -780,7 +820,7 @@ interp_n:
   %ns_ok = fcmp ogt float %ns_l2, 0.0
   ; v4 normalizes the interpolated normal with separately rounded
   ; squares and sums. Layered BSDFs hash directions in this frame.
-  %ns_norm = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %ns_raw)
+  %ns_norm = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %ns_raw)
   %ns_c = select i1 %ns_ok, %struct.Vec3f %ns_norm, %struct.Vec3f %gn
   br label %done_n
 use_gn:
@@ -847,7 +887,7 @@ uv_deriv:
   %inv_uvd = fdiv float 1.0, %det_uv
   %dpdu_uv = call %struct.Vec3f @tri_partial(float %duv12y, %struct.Vec3f %dp02, float %duv02y, %struct.Vec3f %dp12, float %inv_uvd)
   %dpdv_uv = call %struct.Vec3f @tri_partial(float %duv02x, %struct.Vec3f %dp12, float %duv12x, %struct.Vec3f %dp02, float %inv_uvd)
-  %uv_cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu_uv, %struct.Vec3f %dpdv_uv)
+  %uv_cr = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %dpdu_uv, %struct.Vec3f %dpdv_uv)
   %uv_cr2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %uv_cr)
   %uv_cr_ok = fcmp ogt float %uv_cr2, 0.0
   br i1 %uv_cr_ok, label %done_deriv, label %fb_deriv
@@ -856,8 +896,8 @@ fb_deriv:
   ; v4 uses Cross(p2 - p0, p1 - p0) for the fallback frame.
   %fb_e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
   %fb_e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
-  %fb_cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %fb_e2, %struct.Vec3f %fb_e1)
-  %fb_normal = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %fb_cr)
+  %fb_cr = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %fb_e2, %struct.Vec3f %fb_e1)
+  %fb_normal = call %struct.Vec3f @pbrt_normalize_interaction_direction(%struct.Vec3f %fb_cr)
   call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %fb_normal, ptr %dpdu_a, ptr %dpdv_a)
   %dpdu_fb = load %struct.Vec3f, ptr %dpdu_a, align 4
   %dpdv_fb = load %struct.Vec3f, ptr %dpdv_a, align 4
@@ -913,12 +953,12 @@ done_deriv:
 smooth_tangent:
   ; Triangle::InteractionFromIntersection builds the shading frame once
   ; (before any instance transform), not in the bump map or the BSDF.
-  %ts = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ns, %struct.Vec3f %dpdu)
+  %ts = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %ns, %struct.Vec3f %dpdu)
   %ts2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ts)
   %valid_ts = fcmp ogt float %ts2, 0.0
   br i1 %valid_ts, label %smooth_ss, label %smooth_basis
 smooth_ss:
-  %ss = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ts, %struct.Vec3f %ns)
+  %ss = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %ts, %struct.Vec3f %ns)
   store %struct.Vec3f %ss, ptr %shdu_p, align 4
   store %struct.Vec3f %ts, ptr %shdv_p, align 4
   br label %normal_deltas
@@ -941,7 +981,7 @@ degenerate_uv:
   ; v4 falls back to a frame in normal space if the UVs collapse.
   %dn20 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dn02)
   %dn10 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %n1_in, %struct.Vec3f %n0_in)
-  %dn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dn20, %struct.Vec3f %dn10)
+  %dn = call %struct.Vec3f @pbrt_cross_for_direction(%struct.Vec3f %dn20, %struct.Vec3f %dn10)
   %dn2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dn)
   %varying = fcmp ogt float %dn2, 0.0
   br i1 %varying, label %normal_frame, label %flat
@@ -979,7 +1019,7 @@ entry:
   %v1 = call %struct.Vec3f @load_v3(ptr %P, i32 %i1)
   %v2 = call %struct.Vec3f @load_v3(ptr %P, i32 %i2)
 
-  %ok = call i32 @tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t_v, ptr %b0_v, ptr %b1_v, ptr %b2_v)
+  %ok = call i32 @pbrt_tri_intersect_core(%struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, %struct.Vec3f %v0, %struct.Vec3f %v1, %struct.Vec3f %v2, ptr %t_v, ptr %b0_v, ptr %b1_v, ptr %b2_v)
   %hit = icmp ne i32 %ok, 0
   br i1 %hit, label %fill_si, label %miss
 

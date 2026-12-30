@@ -1,0 +1,165 @@
+use abi.calls as ffi
+use abi.layout
+use abi.records as rec
+use numeric.linalg_shims as vec
+use render.bvh
+use render.shapes
+use std.native as mem
+
+fn build(tree: usize, mesh: usize, points: usize, indices: usize, count: i32) -> bool {
+    var i: i32 = 0
+    while i < 3 * count {
+        mem.store_i32(indices + i as usize * 4, i)
+        i = i + 1
+    }
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, 3 * count)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, count)
+    mem.store_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS, points)
+    mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, indices)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_MAT_ID, 7)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_AREA_LIGHT_BASE, -1)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_INSIDE_MED_ID, -1)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, -1)
+    return bvh.bvh_build(tree, mesh, 1) != 0
+}
+
+fn point(base: usize, i: usize, x: f32, y: f32, z: f32) {
+    let p: usize = base + i * layout.VEC3F_SIZE
+    mem.store_f32(p, x)
+    mem.store_f32(p + 4, y)
+    mem.store_f32(p + 8, z)
+}
+
+// Closest-hit and shadow rays use the same closed initial endpoint.
+fn check_ray(tree: usize, ro: rec.Vec3f, rd: rec.Vec3f, t: f32, face: i32) -> bool {
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let hit: i32 = bvh.bvh_intersect(tree, ro, rd, t, si)
+    if hit != bvh.bvh_intersect_p(tree, ro, rd, t) { return false }
+    if bvh.bvh_intersect_p(tree, ro, rd, ffi.lml_next_float_down(t)) != 0 { return false }
+    if face < 0 { return hit == 0 }
+    if hit == 0 || mem.load_f32(si + layout.SURFACE_INTERACTION_T) != t || mem.load_i32(si + layout.SURFACE_INTERACTION_FACE) != face { return false }
+    if bvh.bvh_intersect(tree, ro, rd, 100.0 as f32, si) == 0 { return false }
+    return mem.load_f32(si + layout.SURFACE_INTERACTION_T) == t && mem.load_i32(si + layout.SURFACE_INTERACTION_FACE) == face
+}
+
+fn slab_ray(tree: usize, o: i32, d: i32, face: i32) -> bool {
+    // A nonzero direction whose reciprocal overflows can still cross x=0.
+    let bits: usize = mem.stack(4, 4)
+    mem.store_i32(bits, 524288)
+    let delta: f32 = mem.load_f32(bits)
+    let z: f32 = 0.0
+    let ro: rec.Vec3f = vec.vec3_make(o as f32 * delta, z, z)
+    let rd: rec.Vec3f = vec.vec3_make(d as f32 * delta, 1.0 as f32, z)
+    return check_ray(tree, ro, rd, 2.0 as f32, face)
+}
+
+fn check_slabs() -> bool {
+    let points: usize = mem.stack(36, 16)
+    let indices: usize = mem.stack(12, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    point(points, 0, 0.0 as f32, 2.0 as f32, -1.0 as f32)
+    point(points, 1, 1.0 as f32, 2.0 as f32, 0.0 as f32)
+    point(points, 2, 0.0 as f32, 2.0 as f32, 1.0 as f32)
+    if !build(tree, mesh, points, indices, 1) { return false }
+    let across: bool = slab_ray(tree, -1, 1, 0) && slab_ray(tree, 1, -1, -1) && slab_ray(tree, 3, -1, 0)
+    let boundary: bool = slab_ray(tree, 0, 1, 0) && slab_ray(tree, 0, -1, -1)
+    let parallel: bool = slab_ray(tree, 0, 0, 0) && slab_ray(tree, -1, 0, -1)
+    bvh.bvh_free(tree)
+    return across && boundary && parallel
+}
+
+fn check_tie(tilted: bool) -> bool {
+    let points: usize = mem.stack(72, 16)
+    let indices: usize = mem.stack(24, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let z: f32 = 0.0
+    let t: f32 = 4.0
+    let slope: f32 = if tilted { 0.5 as f32 } else { z }
+    point(points, 0, -3.0 as f32, -1.0 as f32, t - 3.0 as f32 * slope)
+    point(points, 1, 1.0 as f32, -1.0 as f32, t + slope)
+    point(points, 2, z, 2.0 as f32, t)
+    point(points, 3, -1.0 as f32, -1.0 as f32, t - slope)
+    point(points, 4, 3.0 as f32, -1.0 as f32, t + 3.0 as f32 * slope)
+    point(points, 5, z, 2.0 as f32, t)
+    if !build(tree, mesh, points, indices, 2) { return false }
+    // A flat second leaf starts at the current limit. A tilted one can replace it.
+    let left: i32 = if tilted { 1 } else { 0 }
+    let a: bool = check_ray(tree, vec.vec3_make(-1.0 as f32, z, z), vec.vec3_make(0.25 as f32, z, 1.0 as f32), t, left)
+    let b: bool = check_ray(tree, vec.vec3_make(1.0 as f32, z, z), vec.vec3_make(-0.25 as f32, z, 1.0 as f32), t, 1 - left)
+    bvh.bvh_free(tree)
+    return a && b
+}
+
+// A width below the translation ulp requires the compensated shear. The
+// expected area and normals exercise each exponent independently of traversal.
+fn projected(power: i32) -> bool {
+    let points: usize = mem.stack(36, 16)
+    let indices: usize = mem.stack(12, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let pt: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let normal: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let two: f32 = 2.0
+    let h: f32 = ffi.lml_ldexpf(one, power)
+    point(points, 0, -h, -h, two)
+    point(points, 1, h, -h, two)
+    point(points, 2, z, h, two)
+    if !build(tree, mesh, points, indices, 1) { return false }
+    let u: rec.Vec2f = rec.Vec2f { x: 0.25 as f32, y: 0.5 as f32 }
+    let pdf: f32 = shapes.tri_sample_area(mesh, 0, u, pt, normal)
+    let area: f32 = ffi.lml_ldexpf(two, 2 * power)
+    let sample: bool = shapes.tri_area(mesh, 0) == area && pdf == one / area && mem.load_f32(normal + 8) == one
+    let ro: rec.Vec3f = vec.vec3_make(z, -one, z)
+    let rd: rec.Vec3f = vec.vec3_make(z, one, two)
+    let miss: rec.Vec3f = vec.vec3_make(h, -one, z)
+    let direct: bool = shapes.tri_intersect(mesh, 0, 0, ro, rd, one, si) != 0 && mem.load_f32(si + layout.SURFACE_INTERACTION_T) == one && mem.load_f32(si + layout.SURFACE_INTERACTION_NORMAL + 8) == one
+    let endpoints: bool = shapes.tri_intersect_p(mesh, 0, ro, rd, ffi.lml_next_float_down(one)) == 0 && shapes.tri_intersect_p(mesh, 0, miss, rd, one) == 0
+    let oblique: bool = check_ray(tree, ro, rd, one, 0) && check_ray(tree, miss, rd, one, -1)
+    let axial: bool = check_ray(tree, vec.vec3_make(z, z, z), vec.vec3_make(z, z, one), two, 0)
+    bvh.bvh_free(tree)
+    return sample && direct && endpoints && oblique && axial
+}
+
+// The two central hits lie in separate subtrees. Other triangles force the
+// builder to emit several wide nodes. Coincident faces share one leaf.
+fn many(count: i32, same: bool) -> bool {
+    let points: usize = mem.stack(4608, 16)
+    let indices: usize = mem.stack(1536, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let z: f32 = 0.0
+    let one: f32 = 1.0
+    let t: f32 = 4.0
+    var i: i32 = 0
+    while i < count {
+        let sign: i32 = if (i & 1) == 0 { -1 } else { 1 }
+        let x: f32 = if same { z } else { (sign * (1 + 4 * (i / 2))) as f32 }
+        point(points, 3 * i as usize, x - 2.0 as f32, -one, t)
+        point(points, 3 * i as usize + 1, x + 2.0 as f32, -one, t)
+        point(points, 3 * i as usize + 2, if i < 2 { z } else { x }, 2.0 as f32, t)
+        i = i + 1
+    }
+    if !build(tree, mesh, points, indices, count) { return false }
+    let a: i32 = if same { count - 1 } else { 0 }
+    let b: i32 = if same { count - 1 } else { 1 }
+    let left: bool = check_ray(tree, vec.vec3_make(-one, z, z), vec.vec3_make(0.25 as f32, z, one), t, a)
+    let right: bool = check_ray(tree, vec.vec3_make(one, z, z), vec.vec3_make(-0.25 as f32, z, one), t, b)
+    bvh.bvh_free(tree)
+    return left && right
+}
+
+pub fn test_intersection() {
+    ffi.lml_test_record(mem.literal("intersection/oblique_small"), projected(-40) as i32)
+    ffi.lml_test_record(mem.literal("intersection/oblique_large"), projected(40) as i32)
+    ffi.lml_test_record(mem.literal("intersection/wide_order"), (many(16, false) && many(128, false)) as i32)
+    ffi.lml_test_record(mem.literal("intersection/shared_leaf"), (many(5, true) && many(17, true)) as i32)
+    ffi.lml_test_record(mem.literal("intersection/subnormal_slabs"), check_slabs() as i32)
+    ffi.lml_test_record(mem.literal("intersection/tie_flat"), check_tie(false) as i32)
+    ffi.lml_test_record(mem.literal("intersection/tie_slope"), check_tie(true) as i32)
+}

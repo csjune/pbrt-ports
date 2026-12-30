@@ -1,3 +1,4 @@
+use render.intersection
 use abi.calls as ffi
 use abi.codec
 use abi.layout
@@ -94,9 +95,10 @@ pub fn tri_area(mesh: usize, tri_idx: i32) -> f32 {
     let v0: rec.Vec3f = v.item0
     let e1: rec.Vec3f = linalg_shims.vec3_sub(v.item1, v0)
     let e2: rec.Vec3f = linalg_shims.vec3_sub(v.item2, v0)
-    let cr: rec.Vec3f = linalg_shims.vec3_cross(e1, e2)
+    let exponent: usize = mem.stack(4, 4)
+    let cr: rec.Vec3f = intersection.scaled_cross(e1, e2, exponent)
     let len_value: f32 = linalg_shims.vec3_len(cr)
-    return 0.5 as f32 * len_value
+    return ffi.lml_ldexpf(0.5 as f32 * len_value, mem.load_i32(exponent))
 }
 
 // Uniformly sample point on triangle; writes *out_p, *out_n, and (if non-null) *out_uv; returns area PDF = 1 / area
@@ -196,9 +198,10 @@ pub fn tri_point_uv(mesh: usize, tri_idx: i32, b: rec.Vec3f, out_p: usize, out_n
     }
     let e1: rec.Vec3f = linalg_shims.vec3_sub(v1, v0)
     let e2: rec.Vec3f = linalg_shims.vec3_sub(v2, v0)
-    let cr: rec.Vec3f = linalg_shims.vec3_cross(e1, e2)
+    let exponent: usize = mem.stack(4, 4)
+    let cr: rec.Vec3f = intersection.scaled_cross(e1, e2, exponent)
     let len_value: f32 = linalg_shims.vec3_len(cr)
-    let area: f32 = 0.5 as f32 * len_value
+    let area: f32 = ffi.lml_ldexpf(0.5 as f32 * len_value, mem.load_i32(exponent))
     let gn0: rec.Vec3f = linalg_shims.vec3_normalize(cr)
     let gn_neg: rec.Vec3f = linalg_shims.vec3_neg(gn0)
     let gn_base: rec.Vec3f = if (rev & 1) != 0 { gn_neg } else { gn0 }
@@ -225,23 +228,24 @@ pub fn tri_point_uv(mesh: usize, tri_idx: i32, b: rec.Vec3f, out_p: usize, out_n
 }
 
 // Uniformly sample point on triangle; writes *out_p, *out_n, returns area PDF = 1 / area
-fn tri_sample_area(mesh: usize, tri_idx: i32, u: rec.Vec2f, out_p: usize, out_n: usize) -> f32 {
+pub fn tri_sample_area(mesh: usize, tri_idx: i32, u: rec.Vec2f, out_p: usize, out_n: usize) -> f32 {
     let pdf: f32 = tri_sample_area_uv(mesh, tri_idx, u, out_p, out_n, 0)
     return pdf
 }
 
 // Core watertight test; returns 1 on hit (writes t, b0, b1, b2), 0 on miss.
-fn tri_intersect_core(ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, v0: rec.Vec3f, v1: rec.Vec3f, v2: rec.Vec3f, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
+pub fn tri_intersect_core(ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, v0: rec.Vec3f, v1: rec.Vec3f, v2: rec.Vec3f, out_t: usize, out_b0: usize, out_b1: usize, out_b2: usize) -> i32 {
+    if !intersection.nondegenerate(v0, v1, v2) { return 0 }
     let p0t: rec.Vec3f = linalg_shims.vec3_sub(v0, ro)
     let p1t: rec.Vec3f = linalg_shims.vec3_sub(v1, ro)
     let p2t: rec.Vec3f = linalg_shims.vec3_sub(v2, ro)
     let adx: f32 = ffi.fabs_f32(rd.x)
     let ady: f32 = ffi.fabs_f32(rd.y)
     let adz: f32 = ffi.fabs_f32(rd.z)
-    let y_gt_x: bool = ady > adx
+    let y_gt_x: bool = ady >= adx
     let k0: i32 = y_gt_x as i32
     let m0: f32 = if y_gt_x { ady } else { adx }
-    let kz: i32 = if adz > m0 { 2 } else { k0 }
+    let kz: i32 = if adz >= m0 { 2 } else { k0 }
     let kx0: i32 = kz + 1
     let kx: i32 = if kx0 == 3 { 0 } else { kx0 }
     let ky0: i32 = kx + 1
@@ -269,12 +273,20 @@ fn tri_intersect_core(ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, v0: rec.Vec3f, v1
     let p2x0: f32 = v3_comp(p2t, kx)
     let p2y0: f32 = v3_comp(p2t, ky)
     let p2z0: f32 = v3_comp(p2t, kz)
-    let p0x: f32 = p0x0 + (nsx * p0z0)
-    let p0y: f32 = p0y0 + (nsy * p0z0)
-    let p1x: f32 = p1x0 + (nsx * p1z0)
-    let p1y: f32 = p1y0 + (nsy * p1z0)
-    let p2x: f32 = p2x0 + (nsx * p2z0)
-    let p2y: f32 = p2y0 + (nsy * p2z0)
+    let raw0x: f32 = p0x0 + (nsx * p0z0)
+    let raw0y: f32 = p0y0 + (nsy * p0z0)
+    let raw1x: f32 = p1x0 + (nsx * p1z0)
+    let raw1y: f32 = p1y0 + (nsy * p1z0)
+    let raw2x: f32 = p2x0 + (nsx * p2z0)
+    let raw2y: f32 = p2y0 + (nsy * p2z0)
+    let axis_x: rec.Vec3f = intersection.project_axis(linalg_shims.vec3_make(raw0x, raw1x, raw2x), v0, v1, v2, ro, kx, kz, rdx, rdz)
+    let p0x: f32 = axis_x.x
+    let p1x: f32 = axis_x.y
+    let p2x: f32 = axis_x.z
+    let axis_y: rec.Vec3f = intersection.project_axis(linalg_shims.vec3_make(raw0y, raw1y, raw2y), v0, v1, v2, ro, ky, kz, rdy, rdz)
+    let p0y: f32 = axis_y.x
+    let p1y: f32 = axis_y.y
+    let p2y: f32 = axis_y.z
     let e0_f: f32 = float_bits.diff_of_products(p1x, p2y, p1y, p2x)
     let e1_f: f32 = float_bits.diff_of_products(p2x, p0y, p2y, p0x)
     let e2_f: f32 = float_bits.diff_of_products(p0x, p1y, p0y, p1x)
@@ -378,8 +390,10 @@ fn tri_intersect_core(ro: rec.Vec3f, rd: rec.Vec3f, tmax: f32, v0: rec.Vec3f, v1
     let dt3: f32 = 3.0 as f32 * (dt1 + (deltaZ * maxE))
     let ainv: f32 = ffi.fabs_f32(inv_det)
     if !(t > (dt3 * ainv)) {
-        return 0
+        let nearest: f32 = ffi.minnum_f32(p0z, ffi.minnum_f32(p1z, p2z))
+        if !(t > 0.0 as f32 && nearest > deltaZ) { return 0 }
     }
+    if out_t == 0 { return 1 }
     mem.store_f32(out_t, t)
     mem.store_f32(out_b0, b0)
     mem.store_f32(out_b1, b1)
@@ -481,8 +495,8 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     let pErr: rec.Vec3f = bounds.b
     let dp02: rec.Vec3f = linalg_shims.vec3_sub(v0, v2)
     let dp12: rec.Vec3f = linalg_shims.vec3_sub(v1, v2)
-    let cr: rec.Vec3f = linalg_shims.vec3_cross(dp02, dp12)
-    let gn0: rec.Vec3f = linalg_shims.shading_normalize(cr)
+    let cr: rec.Vec3f = intersection.cross_for_direction(dp02, dp12)
+    let gn0: rec.Vec3f = intersection.normalize_interaction_direction(cr)
     let gn_neg: rec.Vec3f = linalg_shims.vec3_neg(gn0)
     let gn: rec.Vec3f = if (rev & 1) != 0 { gn_neg } else { gn0 }
     let has_n: bool = N != 0
@@ -501,7 +515,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
         let ns_raw: rec.Vec3f = linalg_shims.vec3_add(ns01, ns2)
         let ns_l2: f32 = linalg_shims.vec3_len_sq(ns_raw)
         let ns_ok: bool = ns_l2 > 0.0 as f32
-        let ns_norm: rec.Vec3f = linalg_shims.shading_normalize(ns_raw)
+        let ns_norm: rec.Vec3f = intersection.normalize_interaction_direction(ns_raw)
         let ns_c: rec.Vec3f = if ns_ok { ns_norm } else { gn }
         n0_in = n0
         n1_in = n1
@@ -573,7 +587,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
         let inv_uvd: f32 = 1.0 as f32 / det_uv
         let dpdu_uv: rec.Vec3f = tri_partial(duv12y, dp02, duv02y, dp12, inv_uvd)
         let dpdv_uv: rec.Vec3f = tri_partial(duv02x, dp12, duv12x, dp02, inv_uvd)
-        let uv_cr: rec.Vec3f = linalg_shims.vec3_cross(dpdu_uv, dpdv_uv)
+        let uv_cr: rec.Vec3f = intersection.cross_for_direction(dpdu_uv, dpdv_uv)
         let uv_cr2: f32 = linalg_shims.vec3_len_sq(uv_cr)
         if uv_cr2 > 0.0 as f32 {
             dpdu = dpdu_uv
@@ -587,8 +601,8 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     if visit_fb_deriv {
         let fb_e2: rec.Vec3f = linalg_shims.vec3_sub(v2, v0)
         let fb_e1: rec.Vec3f = linalg_shims.vec3_sub(v1, v0)
-        let fb_cr: rec.Vec3f = linalg_shims.vec3_cross(fb_e2, fb_e1)
-        let fb_normal: rec.Vec3f = linalg_shims.shading_normalize(fb_cr)
+        let fb_cr: rec.Vec3f = intersection.cross_for_direction(fb_e2, fb_e1)
+        let fb_normal: rec.Vec3f = intersection.normalize_interaction_direction(fb_cr)
         linalg_shims.orthonormal_basis_from_unit_vector(fb_normal, dpdu_a, dpdv_a)
         let dpdu_fb: rec.Vec3f = codec.read_vec3f(dpdu_a)
         let dpdv_fb: rec.Vec3f = codec.read_vec3f(dpdv_a)
@@ -619,10 +633,10 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     let f15: usize = out_si + layout.SURFACE_INTERACTION_DNDU
     let f16: usize = out_si + layout.SURFACE_INTERACTION_DNDV
     if has_n {
-        let ts: rec.Vec3f = linalg_shims.vec3_cross(ns, dpdu)
+        let ts: rec.Vec3f = intersection.cross_for_direction(ns, dpdu)
         let ts2: f32 = linalg_shims.vec3_len_sq(ts)
         if ts2 > 0.0 as f32 {
-            let ss: rec.Vec3f = linalg_shims.vec3_cross(ts, ns)
+            let ss: rec.Vec3f = intersection.cross_for_direction(ts, ns)
             codec.write_vec3f(shdu_p, ss)
             codec.write_vec3f(shdv_p, ts)
         } else {
@@ -640,7 +654,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
         }
         let dn20: rec.Vec3f = linalg_shims.vec3_neg(dn02)
         let dn10: rec.Vec3f = linalg_shims.vec3_sub(n1_in, n0_in)
-        let dn: rec.Vec3f = linalg_shims.vec3_cross(dn20, dn10)
+        let dn: rec.Vec3f = intersection.cross_for_direction(dn20, dn10)
         let dn2: f32 = linalg_shims.vec3_len_sq(dn)
         if dn2 > 0.0 as f32 {
             linalg_shims.orthonormal_basis_from_unit_vector(dn, f15, f16)

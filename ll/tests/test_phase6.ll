@@ -866,10 +866,34 @@ entry:
   %km1 = icmp eq i32 %no_uk, 0
   call void @p6_check(i1 %km0)
   call void @p6_check(i1 %km1)
+  ; Construct the original decimal coefficients at the active precision.
+  ; A binary32 table widened for FP64 loses bits in all six Skin1 channels.
   %sa_v = load %struct.Vec3f, ptr %sa, align 4
-  %sa_x = extractvalue %struct.Vec3f %sa_v, 0
-  %km2 = call i1 @p6_near(float %sa_x, float f0x3D03126F, float f0x3A83126F)
-  call void @p6_check(i1 %km2)
+  %ss_v = load %struct.Vec3f, ptr %ss, align 4
+  %sa_r = extractvalue %struct.Vec3f %sa_v, 0
+  %sa_r_ref = fdiv float 32.0, 1000.0
+  %sa_r_exact = fcmp oeq float %sa_r, %sa_r_ref
+  call void @p6_check(i1 %sa_r_exact)
+  %sa_g = extractvalue %struct.Vec3f %sa_v, 1
+  %sa_g_ref = fdiv float 17.0, 100.0
+  %sa_g_exact = fcmp oeq float %sa_g, %sa_g_ref
+  call void @p6_check(i1 %sa_g_exact)
+  %sa_b = extractvalue %struct.Vec3f %sa_v, 2
+  %sa_b_ref = fdiv float 48.0, 100.0
+  %sa_b_exact = fcmp oeq float %sa_b, %sa_b_ref
+  call void @p6_check(i1 %sa_b_exact)
+  %ss_r = extractvalue %struct.Vec3f %ss_v, 0
+  %ss_r_ref = fdiv float 74.0, 100.0
+  %ss_r_exact = fcmp oeq float %ss_r, %ss_r_ref
+  call void @p6_check(i1 %ss_r_exact)
+  %ss_g = extractvalue %struct.Vec3f %ss_v, 1
+  %ss_g_ref = fdiv float 88.0, 100.0
+  %ss_g_exact = fcmp oeq float %ss_g, %ss_g_ref
+  call void @p6_check(i1 %ss_g_exact)
+  %ss_b = extractvalue %struct.Vec3f %ss_v, 2
+  %ss_b_ref = fdiv float 101.0, 100.0
+  %ss_b_exact = fcmp oeq float %ss_b, %ss_b_ref
+  call void @p6_check(i1 %ss_b_exact)
 
   ; Burley s(0.8) = 1.05, R(r) > 0, sample_sr > 0
   %bs08 = call float @pbrt_burley_s(float f0x3F4CCCCD)
@@ -927,7 +951,6 @@ entry:
   %m3_r1 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 8
   %m3_et = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 9
   store i32 10, ptr %m3_k, align 4
-  %ss_v = load %struct.Vec3f, ptr %ss, align 4
   store %struct.Vec3f %sa_v, ptr %m3_c0, align 4
   store %struct.Vec3f %ss_v, ptr %m3_c1, align 4
   store float f0x3DCCCCCD, ptr %m3_r0, align 4

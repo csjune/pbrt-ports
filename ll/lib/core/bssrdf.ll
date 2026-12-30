@@ -166,7 +166,9 @@ declare i64 @lml_mix_bits(i64)
 ; Measured Subsurface Scattering Presets (exact pbrt-v4 media.cpp 47 entries)
 ; ============================================================================
 
-%struct.MeasuredSSPreset = type { ptr, float, float, float, float, float, float }
+; Preserve the measured decimal coefficients in binary64. Narrow them only
+; when reading a preset in a binary32 build, never before FP64 generation.
+%struct.MeasuredSSPreset = type { ptr, double, double, double, double, double, double }
 
 @s_mss_0 = private unnamed_addr constant [6 x i8] c"Apple\00", align 1
 @s_mss_1 = private unnamed_addr constant [9 x i8] c"Chicken1\00", align 1
@@ -217,53 +219,53 @@ declare i64 @lml_mix_bits(i64)
 @s_mss_46 = private unnamed_addr constant [28 x i8] c"Pacific Ocean Surface Water\00", align 1
 
 @g_mss_presets = private unnamed_addr constant [47 x %struct.MeasuredSSPreset] [
-  %struct.MeasuredSSPreset { ptr @s_mss_0, float f0x3B449BA6, float f0x3B5ED289, float f0x3D3C6A7F, float f0x40128F5C, float f0x4018F5C3, float f0x3FFC28F6 },
-  %struct.MeasuredSSPreset { ptr @s_mss_1, float f0x3C75C28F, float f0x3D9DB22D, float f0x3E428F5C, float f0x3E19999A, float f0x3E570A3D, float f0x3EC28F5C },
-  %struct.MeasuredSSPreset { ptr @s_mss_2, float f0x3C9374BC, float f0x3DB43958, float f0x3E4CCCCD, float f0x3E428F5C, float f0x3E800000, float f0x3EA3D70A },
-  %struct.MeasuredSSPreset { ptr @s_mss_3, float f0x3951B717, float f0x3B378034, float f0x3C858794, float f0x40EC28F6, float f0x40AF0A3D, float f0x4049999A },
-  %struct.MeasuredSSPreset { ptr @s_mss_4, float f0x3D79DB23, float f0x3F7851EC, float f0x3FB9999A, float f0x3E3851EC, float f0x3D8F5C29, float f0x3CF5C28F },
-  %struct.MeasuredSSPreset { ptr @s_mss_5, float f0x3B09A027, float f0x3B86594B, float f0x3BE8A71E, float f0x400C28F6, float f0x4027AE14, float 3.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_6, float f0x3B1D4952, float f0x3C1374BC, float f0x3DF5C28F, float f0x3F2E147B, float f0x3F333333, float f0x3F0CCCCD },
-  %struct.MeasuredSSPreset { ptr @s_mss_7, float f0x3AB78034, float f0x3B23D70A, float f0x3C68A71E, float f0x3F333333, float f0x3F9C28F6, float f0x3FF33333 },
-  %struct.MeasuredSSPreset { ptr @s_mss_8, float f0x3D03126F, float f0x3E2E147B, float f0x3EF5C28F, float f0x3F3D70A4, float f0x3F6147AE, float f0x3F8147AE },
-  %struct.MeasuredSSPreset { ptr @s_mss_9, float f0x3C54FDF4, float f0x3D8F5C29, float f0x3E147AE1, float f0x3F8B851F, float f0x3FCB851F, float f0x3FE51EB8 },
-  %struct.MeasuredSSPreset { ptr @s_mss_10, float 0.0, float 0.0, float 0.0, float f0x4139999A, float f0x41A33333, float f0x416E6666 },
-  %struct.MeasuredSSPreset { ptr @s_mss_11, float f0x3A902DE0, float f0x3B1D4952, float f0x3C656042, float f0x40233333, float f0x404D70A4, float f0x407147AE },
-  %struct.MeasuredSSPreset { ptr @s_mss_12, float f0x3B3C6A7F, float f0x3BBC6A7F, float f0x3C3C6A7F, float f0x3F645198, float f0x3FC1BDA5, float f0x40220C4A },
-  %struct.MeasuredSSPreset { ptr @s_mss_13, float f0x3B277BDA, float f0x3BA77B04, float f0x3C515AD1, float f0x401F1759, float f0x404AAE7D, float f0x4090AF4F },
-  %struct.MeasuredSSPreset { ptr @s_mss_14, float f0x3AC8F903, float f0x3B96BB99, float f0x3CA34A88, float f0x4091A440, float f0x40BA8A72, float f0x40E45A1D },
-  %struct.MeasuredSSPreset { ptr @s_mss_15, float f0x40998C7E, float f0x40D26738, float f0x410D96BC, float f0x3F3949A5, float f0x3F587747, float f0x3F83295F },
-  %struct.MeasuredSSPreset { ptr @s_mss_16, float f0x40716873, float f0x40BA5461, float f0x40FA3D71, float f0x3EA1CD60, float f0x3EC55087, float f0x3EF66E44 },
-  %struct.MeasuredSSPreset { ptr @s_mss_17, float f0x3ABC6A7F, float f0x3BEB851F, float f0x3D1332AD, float f0x3E9C8C93, float f0x3EAF45E1, float f0x3F1DDC1E },
-  %struct.MeasuredSSPreset { ptr @s_mss_18, float f0x3AFB39C8, float f0x3C1D0346, float f0x3D857647, float f0x3F179C63, float f0x3F3D18D2, float f0x3FBC1206 },
-  %struct.MeasuredSSPreset { ptr @s_mss_19, float f0x3C3C6A7F, float f0x3D16BB99, float f0x3E202752, float f0x3F26353F, float f0x3F56D331, float f0x3F8D8794 },
-  %struct.MeasuredSSPreset { ptr @s_mss_20, float f0x3C24DF48, float f0x3D30A3D7, float f0x3E133333, float f0x3FBAB021, float f0x40083FE6, float f0x403CF909 },
-  %struct.MeasuredSSPreset { ptr @s_mss_21, float f0x3DCD1633, float f0x3E28FDA0, float f0x3E7CB924, float f0x38BAC1F7, float f0x38AF92D5, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_22, float f0x3DBBAE47, float f0x3E10FA59, float f0x3E5443D4, float f0x38816353, float f0x383286BF, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_23, float f0x3AF733A9, float f0x3AEFF774, float f0x3B033C60, float f0x36CA5A76, float f0x36D736FB, float f0x36DBCB82 },
-  %struct.MeasuredSSPreset { ptr @s_mss_24, float f0x3CCB1CC9, float f0x3C9E03F7, float f0x3C117508, float f0x3B210C55, float f0x3B451117, float f0x3B749CF5 },
-  %struct.MeasuredSSPreset { ptr @s_mss_25, float f0x3C30A6FC, float f0x3C423B79, float f0x3CC4955B, float f0x3796D80D, float f0x3766D229, float f0x3749B664 },
-  %struct.MeasuredSSPreset { ptr @s_mss_26, float f0x3C45C9A3, float f0x3C84944F, float f0x3CA28DCA, float f0x3792CF1C, float f0x379FF65E, float f0x3758172E },
-  %struct.MeasuredSSPreset { ptr @s_mss_27, float f0x3DEE392E, float f0x3E80FA59, float f0x3E96B3BC, float f0x37B13E2F, float 0.0, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_28, float f0x3C3C48F1, float f0x3CCC1227, float f0x3D6CB103, float f0x37CC501D, float f0x37C9FD42, float f0x37313C09 },
-  %struct.MeasuredSSPreset { ptr @s_mss_29, float f0x3BC9FB61, float f0x3C651D26, float f0x3D0F4A56, float f0x38559515, float f0x383465A3, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_30, float f0x3B5BD223, float f0x3C73FD93, float f0x3CD76CCE, float f0x3B1D840A, float f0x3B4D9B29, float f0x3B82C6EF },
-  %struct.MeasuredSSPreset { ptr @s_mss_31, float f0x3C544999, float f0x3CC27C7C, float f0x3D55BEE4, float f0x390EBB6F, float f0x39260D70, float f0x396E06D9 },
-  %struct.MeasuredSSPreset { ptr @s_mss_32, float f0x3D2188B1, float f0x3DC0F7FD, float f0x3DFE7C07, float f0x38DA2550, float f0x38F43BFD, float f0x38A3DE8E },
-  %struct.MeasuredSSPreset { ptr @s_mss_33, float f0x3DD512EC, float f0x3E755476, float f0x3E9624DD, float f0x3861BCC9, float 0.0, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_34, float f0x3DAFDB0A, float f0x3E3B890D, float f0x3E815769, float f0x3C3441BC, float f0x3C330729, float f0x3C34D057 },
-  %struct.MeasuredSSPreset { ptr @s_mss_35, float f0x3C621965, float f0x3C9A4378, float f0x3D689332, float f0x3E69BCFD, float f0x3E75BD51, float f0x3EA7AB75 },
-  %struct.MeasuredSSPreset { ptr @s_mss_36, float f0x3C67210C, float f0x3D3B2895, float f0x3D7CCAF7, float f0x3A3C1D52, float f0x3A59A87D, float f0x3A6C595A },
-  %struct.MeasuredSSPreset { ptr @s_mss_37, float f0x3C6D6777, float f0x3D6D6777, float f0x3D9B4917, float f0x39245285, float f0x39273767, float f0x377EAD9B },
-  %struct.MeasuredSSPreset { ptr @s_mss_38, float f0x3DAD4DC6, float f0x3E20A527, float f0x3E5089A0, float f0x3CC302B4, float f0x3CEBF65E, float f0x3D0C8473 },
-  %struct.MeasuredSSPreset { ptr @s_mss_39, float f0x401B7176, float f0x40926C22, float f0x40E6CE70, float f0x3D24C1EC, float f0x3D3966BE, float f0x3D513A50 },
-  %struct.MeasuredSSPreset { ptr @s_mss_40, float f0x3ABDEC5F, float f0x3B618266, float f0x3C00D3D0, float f0x3923C191, float f0x39374FE3, float f0x3938C254 },
-  %struct.MeasuredSSPreset { ptr @s_mss_41, float f0x3A98B2EA, float f0x3B1B0EE5, float f0x3B516335, float f0x38FDD17D, float f0x39091491, float f0x39035D98 },
-  %struct.MeasuredSSPreset { ptr @s_mss_42, float f0x420F6042, float f0x42463021, float f0x42745604, float f0x3FEBFB16, float f0x40257247, float f0x400AA305 },
-  %struct.MeasuredSSPreset { ptr @s_mss_43, float f0x3E917C1C, float f0x3EA6C227, float f0x3EAED677, float f0x3CDFE975, float f0x3D04EB57, float f0x3D02FC69 },
-  %struct.MeasuredSSPreset { ptr @s_mss_44, float f0x3C4F0F9D, float f0x3CFE5EAB, float f0x3D4D4ED3, float f0x396989F2, float f0x3985C2F8, float f0x398E1501 },
-  %struct.MeasuredSSPreset { ptr @s_mss_45, float f0x418C0419, float f0x41D80831, float f0x420DBB64, float f0x403310CB, float f0x4062E48F, float f0x408AC49C },
-  %struct.MeasuredSSPreset { ptr @s_mss_46, float f0x3D026FE7, float f0x3D004D98, float f0x3CF6F6D7, float f0x3938F804, float f0x39A8452E, float f0x394DB2FC }
+  %struct.MeasuredSSPreset { ptr @s_mss_0, double f0x3F689374BC6A7EFA, double f0x3F6BDA5119CE075F, double f0x3FA78D4FDF3B645A, double f0x400251EB851EB852, double f0x40031EB851EB851F, double f0x3FFF851EB851EB85 },
+  %struct.MeasuredSSPreset { ptr @s_mss_1, double f0x3F8EB851EB851EB8, double f0x3FB3B645A1CAC083, double f0x3FC851EB851EB852, double f0x3FC3333333333333, double f0x3FCAE147AE147AE1, double f0x3FD851EB851EB852 },
+  %struct.MeasuredSSPreset { ptr @s_mss_2, double f0x3F926E978D4FDF3B, double f0x3FB6872B020C49BA, double f0x3FC999999999999A, double f0x3FC851EB851EB852, double f0x3FD0000000000000, double f0x3FD47AE147AE147B },
+  %struct.MeasuredSSPreset { ptr @s_mss_3, double f0x3F2A36E2EB1C432D, double f0x3F66F0068DB8BAC7, double f0x3F90B0F27BB2FEC5, double f0x401D851EB851EB85, double f0x4015E147AE147AE1, double f0x4009333333333333 },
+  %struct.MeasuredSSPreset { ptr @s_mss_4, double f0x3FAF3B645A1CAC08, double f0x3FEF0A3D70A3D70A, double f0x3FF7333333333333, double f0x3FC70A3D70A3D70A, double f0x3FB1EB851EB851EC, double f0x3F9EB851EB851EB8 },
+  %struct.MeasuredSSPreset { ptr @s_mss_5, double f0x3F613404EA4A8C15, double f0x3F70CB295E9E1B09, double f0x3F7D14E3BCD35A86, double f0x4001851EB851EB85, double f0x4004F5C28F5C28F6, double 3.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_6, double f0x3F63A92A30553261, double f0x3F826E978D4FDF3B, double f0x3FBEB851EB851EB8, double f0x3FE5C28F5C28F5C3, double f0x3FE6666666666666, double f0x3FE199999999999A },
+  %struct.MeasuredSSPreset { ptr @s_mss_7, double f0x3F56F0068DB8BAC7, double f0x3F647AE147AE147B, double f0x3F8D14E3BCD35A86, double f0x3FE6666666666666, double f0x3FF3851EB851EB85, double f0x3FFE666666666666 },
+  %struct.MeasuredSSPreset { ptr @s_mss_8, double f0x3FA0624DD2F1A9FC, double f0x3FC5C28F5C28F5C3, double f0x3FDEB851EB851EB8, double f0x3FE7AE147AE147AE, double f0x3FEC28F5C28F5C29, double f0x3FF028F5C28F5C29 },
+  %struct.MeasuredSSPreset { ptr @s_mss_9, double f0x3F8A9FBE76C8B439, double f0x3FB1EB851EB851EC, double f0x3FC28F5C28F5C28F, double f0x3FF170A3D70A3D71, double f0x3FF970A3D70A3D71, double f0x3FFCA3D70A3D70A4 },
+  %struct.MeasuredSSPreset { ptr @s_mss_10, double 0.0, double 0.0, double 0.0, double f0x4027333333333333, double f0x4034666666666666, double f0x402DCCCCCCCCCCCD },
+  %struct.MeasuredSSPreset { ptr @s_mss_11, double f0x3F5205BC01A36E2F, double f0x3F63A92A30553261, double f0x3F8CAC083126E979, double f0x4004666666666666, double f0x4009AE147AE147AE, double f0x400E28F5C28F5C29 },
+  %struct.MeasuredSSPreset { ptr @s_mss_12, double f0x3F678D4FDF3B645A, double f0x3F778D4FDF3B645A, double f0x3F878D4FDF3B645A, double f0x3FEC8A32F4491299, double f0x3FF837B4A2339C0F, double f0x40044189374BC6A8 },
+  %struct.MeasuredSSPreset { ptr @s_mss_13, double f0x3F64EF7B4D7E3814, double f0x3F74EF60758B9D58, double f0x3F8A2B5A20DDC619, double f0x4003E2EB1C432CA5, double f0x400955CFAACD9E84, double f0x401215E9E1B089A0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_14, double f0x3F591F2056B79CBA, double f0x3F72D77318FC5048, double f0x3F946950FC71D606, double f0x40123487FCB923A3, double f0x4017514E3BCD35A8, double f0x401C8B4395810625 },
+  %struct.MeasuredSSPreset { ptr @s_mss_15, double f0x4013318FC504816F, double f0x401A4CE703AFB7E9, double f0x4021B2D77318FC50, double f0x3FE72934ACAFF6D3, double f0x3FEB0EE8D10F51AD, double f0x3FF0652BD3C36113 },
+  %struct.MeasuredSSPreset { ptr @s_mss_16, double f0x400E2D0E56041893, double f0x40174A8C154C985F, double f0x401F47AE147AE148, double f0x3FD439ABF3387161, double f0x3FD8AA10E0221427, double f0x3FDECDC8754F3776 },
+  %struct.MeasuredSSPreset { ptr @s_mss_17, double f0x3F578D4FDF3B645A, double f0x3F7D70A3D70A3D71, double f0x3FA266559F6EC5B0, double f0x3FD39192641B328B, double f0x3FD5E8BC169C23B8, double f0x3FE3BB83CF2CF95D },
+  %struct.MeasuredSSPreset { ptr @s_mss_18, double f0x3F5F6738F43D541E, double f0x3F83A068C0B3B9D6, double f0x3FB0AEC8D5C74752, double f0x3FE2F38C5436B8FA, double f0x3FE7A31A4BDBA0A5, double f0x3FF78240B780346E },
+  %struct.MeasuredSSPreset { ptr @s_mss_19, double f0x3F878D4FDF3B645A, double f0x3FA2D77318FC5048, double f0x3FC404EA4A8C154D, double f0x3FE4C6A7EF9DB22D, double f0x3FEADA6612839043, double f0x3FF1B0F27BB2FEC5 },
+  %struct.MeasuredSSPreset { ptr @s_mss_20, double f0x3F849BE8FF327AA7, double f0x3FA6147AE147AE14, double f0x3FC2666666666666, double f0x3FF75604189374BC, double f0x400107FCB923A29C, double f0x40079F212D773190 },
+  %struct.MeasuredSSPreset { ptr @s_mss_21, double f0x3FB9A2C669057D18, double f0x3FC51FB3FA6DEFC8, double f0x3FCF972474538EF3, double f0x3F17583EE3F40E63, double f0x3F15F25AA5E8DD4F, double 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_22, double f0x3FB775C8D9F9053A, double f0x3FC21F4B1EE24357, double f0x3FCA887A8D64D7F1, double f0x3F102C6A63987829, double f0x3F0650D7E765B2EB, double 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_23, double f0x3F5EE675147F1306, double f0x3F5DFEEE8808779E, double f0x3F60678C0053E2D6, double f0x3ED94B4EB4A34835, double f0x3EDAE6DF6847F76C, double f0x3EDB79703DDC82C3 },
+  %struct.MeasuredSSPreset { ptr @s_mss_24, double f0x3F9963992C8C5005, double f0x3F93C07EE0B0AF60, double f0x3F822EA0FD3B29A2, double f0x3F64218A94431884, double f0x3F68A222D5171E2A, double f0x3F6E939EADD590C1 },
+  %struct.MeasuredSSPreset { ptr @s_mss_25, double f0x3F8614DF8B157258, double f0x3F88476F2A5A469D, double f0x3F9892AB68CEF673, double f0x3EF2DB01A1736053, double f0x3EECDA451F32BA00, double f0x3EE936CC899FC03E },
+  %struct.MeasuredSSPreset { ptr @s_mss_26, double f0x3F88B93469941850, double f0x3F909289DADFB507, double f0x3F9451B93037D630, double f0x3EF259E38FF69C6E, double f0x3EF3FECBB3AE53F7, double f0x3EEB02E5B8811061 },
+  %struct.MeasuredSSPreset { ptr @s_mss_27, double f0x3FBDC725C3DEE782, double f0x3FD01F4B1EE24357, double f0x3FD2D6777079E59F, double f0x3EF627C5D2EEB612, double 0.0, double 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_28, double f0x3F87891E215336DF, double f0x3F998244E93E1C9B, double f0x3FAD9620685553EF, double f0x3EF98A03934C3C5D, double f0x3EF93FA847C37445, double f0x3EE627811ABF1577 },
+  %struct.MeasuredSSPreset { ptr @s_mss_29, double f0x3F793F6C2699C7BD, double f0x3F8CA3A4B5568E82, double f0x3FA1E94AB1D4F9C2, double f0x3F0AB2A298E07AEE, double f0x3F068CB458E29A3F, double 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_30, double f0x3F6B7A4469BC5C3C, double f0x3F8E7FB267C6B8B7, double f0x3F9AED99CBEE807C, double f0x3F63B0813CAB81F9, double f0x3F69B3651CBA4AEA, double f0x3F7058DDE7A743A6 },
+  %struct.MeasuredSSPreset { ptr @s_mss_31, double f0x3F8A89331A08BFC2, double f0x3F984F8F8A4C1EBD, double f0x3FAAB7DC7ABFB9BF, double f0x3F21D76DE58BB580, double f0x3F24C1AE0ABFCC89, double f0x3F2DC0DB2702A348 },
+  %struct.MeasuredSSPreset { ptr @s_mss_32, double f0x3FA4311622813448, double f0x3FB81EFF9F87F024, double f0x3FBFCF80DC33721D, double f0x3F1B44A9FE15C50E, double f0x3F1E877F90AEE45A, double f0x3F147BD1CC54C69B },
+  %struct.MeasuredSSPreset { ptr @s_mss_33, double f0x3FBAA25D8D79D0A6, double f0x3FCEAA8EB463497B, double f0x3FD2C49BA5E353F8, double f0x3F0C37991E748A41, double 0.0, double 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_34, double f0x3FB5FB6134CE3DE6, double f0x3FC77121AB4B72C5, double f0x3FD02AED1394317B, double f0x3F86883771865519, double f0x3F8660E51D25AAB4, double f0x3F869A0AD8A11666 },
+  %struct.MeasuredSSPreset { ptr @s_mss_35, double f0x3F8C432CA57A786C, double f0x3F93486F049A9974, double f0x3FAD126634117F84, double f0x3FCD379FA97E132B, double f0x3FCEB7AA25D8D79D, double f0x3FD4F56EAC860568 },
+  %struct.MeasuredSSPreset { ptr @s_mss_36, double f0x3F8CE4217D2849CB, double f0x3FA76512A94FF002, double f0x3FAF995EE136E71D, double f0x3F4783AA440BC88B, double f0x3F4B350FAC456DC8, double f0x3F4D8B2B41CD29EA },
+  %struct.MeasuredSSPreset { ptr @s_mss_37, double f0x3F8DACEEE0F3CB3E, double f0x3FADACEEE0F3CB3E, double f0x3FB36922D948DC12, double f0x3F248A50A660A760, double f0x3F24E6ECDE9018BC, double f0x3EEFD5B3504EF7E0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_38, double f0x3FB5A9B8CB8E086C, double f0x3FC414A4D2B2BFDB, double f0x3FCA113404EA4A8C, double f0x3F98605681ECD4AA, double f0x3F9D7ECBB7F9D6F1, double f0x3FA1908E581CF788 },
+  %struct.MeasuredSSPreset { ptr @s_mss_39, double f0x40036E2EB1C432CA, double f0x40124D844D013A93, double f0x401CD9CE075F6FD2, double f0x3FA4983D790752DB, double f0x3FA72CD7CF5F4E44, double f0x3FAA2749F0E4DA0A },
+  %struct.MeasuredSSPreset { ptr @s_mss_40, double f0x3F57BD8BE7296F65, double f0x3F6C304CCEE5ABC1, double f0x3F801A79FEC99F1B, double f0x3F24783215D1CE69, double f0x3F26E9FC5D891D20, double f0x3F27184A79A0D5CE },
+  %struct.MeasuredSSPreset { ptr @s_mss_41, double f0x3F53165D3996FA83, double f0x3F6361DC93EA2D30, double f0x3F6A2C669057D178, double f0x3F1FBA2F913D29AC, double f0x3F2122922632C4A3, double f0x3F206BB301749F39 },
+  %struct.MeasuredSSPreset { ptr @s_mss_42, double f0x4041EC083126E979, double f0x4048C604189374BC, double f0x404E8AC083126E98, double f0x3FFD7F62B6AE7D56, double f0x4004AE48E8A71DE7, double f0x40015460AA64C2F8 },
+  %struct.MeasuredSSPreset { ptr @s_mss_43, double f0x3FD22F837B4A233A, double f0x3FD4D844D013A92A, double f0x3FD5DACEEE0F3CB4, double f0x3F9BFD2E94680171, double f0x3FA09D6ADF71EAFF, double f0x3FA05F8D2E514C23 },
+  %struct.MeasuredSSPreset { ptr @s_mss_44, double f0x3F89E1F3A57EAA2A, double f0x3F9FCBD556084A51, double f0x3FA9A9DA597D49D8, double f0x3F2D313E3B79FE9F, double f0x3F30B85F0198308E, double f0x3F31C2A023209678 },
+  %struct.MeasuredSSPreset { ptr @s_mss_45, double f0x40318083126E978D, double f0x403B010624DD2F1B, double f0x4041B76C8B439581, double f0x40066219652BD3C3, double f0x400C5C91D14E3BCD, double f0x4011589374BC6A7F },
+  %struct.MeasuredSSPreset { ptr @s_mss_46, double f0x3FA04DFCE3150DAE, double f0x3FA009B30728E92D, double f0x3F9EDEDAEC4A4096, double f0x3F271F00764784FA, double f0x3F3508A5C0EF48F9, double f0x3F29B65F780AA8A5 }
 ], align 8
 
 define dso_local i32 @pbrt_measured_sss_preset(ptr %name, ptr %out_sa, ptr %out_ss) nounwind {
@@ -287,12 +289,18 @@ found:
   %p4 = getelementptr %struct.MeasuredSSPreset, ptr %ep, i64 0, i32 4
   %p5 = getelementptr %struct.MeasuredSSPreset, ptr %ep, i64 0, i32 5
   %p6 = getelementptr %struct.MeasuredSSPreset, ptr %ep, i64 0, i32 6
-  %ar = load float, ptr %p1, align 4
-  %ag = load float, ptr %p2, align 4
-  %ab = load float, ptr %p3, align 4
-  %sr = load float, ptr %p4, align 4
-  %sg = load float, ptr %p5, align 4
-  %sb = load float, ptr %p6, align 4
+  %ar64 = load double, ptr %p1, align 8
+  %ar = fptrunc double %ar64 to float
+  %ag64 = load double, ptr %p2, align 8
+  %ag = fptrunc double %ag64 to float
+  %ab64 = load double, ptr %p3, align 8
+  %ab = fptrunc double %ab64 to float
+  %sr64 = load double, ptr %p4, align 8
+  %sr = fptrunc double %sr64 to float
+  %sg64 = load double, ptr %p5, align 8
+  %sg = fptrunc double %sg64 to float
+  %sb64 = load double, ptr %p6, align 8
+  %sb = fptrunc double %sb64 to float
   %sa = call %struct.Vec3f @pbrt_vec3_make(float %ar, float %ag, float %ab)
   %ss = call %struct.Vec3f @pbrt_vec3_make(float %sr, float %sg, float %sb)
   store %struct.Vec3f %sa, ptr %out_sa, align 4

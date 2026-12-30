@@ -158,61 +158,21 @@ pub fn material_bake(mp: usize, textures: usize, n_tex: i32) {
             return
         }
         3 => {
-            let dt_has_sc: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
-            let dt_sc_raw: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-            let dt_sc_cl: f32 = materials.clamp_nan_b(dt_sc_raw, 0.0 as f32, 3.4028235e38 as f32)
-            let dt_sc: f32 = if dt_has_sc == 1 { dt_sc_cl } else { 1.0 as f32 }
-            let c_dr: bool = mat_const_tex_rgb(textures, n_tex, tex_r, rgb_r0, rgb_a)
-            let c_dt: bool = mat_const_tex_rgb(textures, n_tex, tex_t, rgb_t0, rgb_b)
-            var fl_dt0: i32 = 0
-            if c_dr {
-                let cr_dt: rec.Vec3f = codec.read_vec3f(rgb_a)
-                let p_dr0_space: usize = materials.material_rgb_space(mp, textures, rid, 0)
-                let p_dr0: rec.F32x4 = spectrum.rgb_albedo_bake_in_space(p_dr0_space, cr_dt)
-                let p_dr: rec.F32x4 = vec.with_f32x4_3(p_dr0, p_dr0.w * dt_sc)
-                codec.write_f32x4(b0p, p_dr)
-                fl_dt0 = 1
-            } else {
-                fl_dt0 = 0
+            // Bake colors only. Sampling weights depend on the active wavelengths.
+            var mask: i32 = 0
+            if mat_const_tex_rgb(textures, n_tex, tex_r, rgb_r0, rgb_a) {
+                let space = materials.material_rgb_space(mp, textures, rid, 0)
+                let r = spectrum.rgb_albedo_bake_in_space(space, codec.read_vec3f(rgb_a))
+                codec.write_f32x4(b0p, r)
+                mask = 1
             }
-            var fl_dt_base: i32 = 0
-            if c_dt {
-                let ct_dt: rec.Vec3f = codec.read_vec3f(rgb_b)
-                let p_dt0_space: usize = materials.material_rgb_space(mp, textures, tid, 1)
-                let p_dt0: rec.F32x4 = spectrum.rgb_albedo_bake_in_space(p_dt0_space, ct_dt)
-                let p_dt: rec.F32x4 = vec.with_f32x4_3(p_dt0, p_dt0.w * dt_sc)
-                codec.write_f32x4(b1p, p_dt)
-                let fl_dt1: i32 = fl_dt0 | 2
-                if c_dr {
-                    let cr_dt2: rec.Vec3f = codec.read_vec3f(rgb_a)
-                    let dr0c: f32 = materials.clamp_nan_b(cr_dt2.x, 0.0 as f32, 1.0 as f32)
-                    let dr1c: f32 = materials.clamp_nan_b(cr_dt2.y, 0.0 as f32, 1.0 as f32)
-                    let dr2c: f32 = materials.clamp_nan_b(cr_dt2.z, 0.0 as f32, 1.0 as f32)
-                    let dt0c: f32 = materials.clamp_nan_b(ct_dt.x, 0.0 as f32, 1.0 as f32)
-                    let dt1c: f32 = materials.clamp_nan_b(ct_dt.y, 0.0 as f32, 1.0 as f32)
-                    let dt2c: f32 = materials.clamp_nan_b(ct_dt.z, 0.0 as f32, 1.0 as f32)
-                    let sr_s: f32 = (dr0c + dr1c) + dr2c
-                    let st_s: f32 = (dt0c + dt1c) + dt2c
-                    let tot_dt: f32 = sr_s + st_s
-                    let t_ok: bool = tot_dt > 0.0 as f32
-                    let pr_0: f32 = sr_s / tot_dt
-                    let pt_0: f32 = st_s / tot_dt
-                    let pr_v: f32 = if t_ok { pr_0 } else { 0.0 as f32 }
-                    let pt_v: f32 = if t_ok { pt_0 } else { 0.0 as f32 }
-                    let de0: rec.F32x4 = rec.F32x4 { x: pr_v, y: 0.0, z: 0.0, w: 0.0 }
-                    let de1: rec.F32x4 = vec.with_f32x4_1(de0, pt_v)
-                    let de2: rec.F32x4 = vec.with_f32x4_2(de1, tot_dt)
-                    let de3: rec.F32x4 = vec.with_f32x4_3(de2, dt_sc)
-                    codec.write_f32x4(bep, de3)
-                    let fl_dt2: i32 = fl_dt1 | 8
-                    fl_dt_base = fl_dt2
-                } else {
-                    fl_dt_base = fl_dt1
-                }
-            } else {
-                fl_dt_base = fl_dt0
+            if mat_const_tex_rgb(textures, n_tex, tex_t, rgb_t0, rgb_b) {
+                let space = materials.material_rgb_space(mp, textures, tid, 1)
+                let t = spectrum.rgb_albedo_bake_in_space(space, codec.read_vec3f(rgb_b))
+                codec.write_f32x4(b1p, t)
+                mask = mask | 2
             }
-            mem.store_i32(bfp, disp_bits | (fl_dt_base | (if dt_sc > 1.0 as f32 { 4 } else { 0 })))
+            mem.store_i32(bfp, disp_bits | mask)
             return
         }
         4 => {
@@ -1591,6 +1551,57 @@ fn cond_eval_tex_refl_k(mp: usize, textures: usize, tex_r: i32, p: rec.Vec3f, fa
 
 // Mix children are looked up before the parent is appended. The current
 // node ID therefore bounds child IDs; the root has no enclosing node.
+// Apply the scale and clamp after the complete spectral texture evaluation.
+fn dtrans_lobe(mp: usize, channel: i32, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f, lams: rec.F32x4) -> rec.F32x4 {
+    let reflect = channel == 0
+    let flags = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
+    let mask: i32 = if reflect { 1 } else { 2 }
+    var raw = rec.zero_f32x4()
+    if (flags & mask) != 0 {
+        let baked = if reflect { layout.PBRT_MATERIAL_BAKED0 } else { layout.PBRT_MATERIAL_BAKED1 }
+        raw = spectrum.rgb_poly4_eval(codec.read_f32x4(mp + baked), lams)
+    } else {
+        let tex = if reflect { layout.PBRT_MATERIAL_TEXTURE0 } else { layout.PBRT_MATERIAL_TEXTURE1 }
+        let color = if reflect { layout.PBRT_MATERIAL_RGB0 } else { layout.PBRT_MATERIAL_RGB1 }
+        let id = mem.load_i32(mp + tex)
+        let rgb = codec.read_vec3f(mp + color)
+        let space = materials.material_rgb_space(mp, textures, id, channel)
+        raw = texture_albedo.texture_albedo(textures, id, space, rgb, p, ns, uv, footprint, face_idx, lams)
+    }
+    let has_scale = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2) == 1
+    let scale = if has_scale { mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0) } else { 1.0 as f32 }
+    if !(scale > 0.0 as f32) { return rec.zero_f32x4() }
+    let scaled = vec.fmul_f32x4(raw, materials.spec_splat(scale))
+    let low = ffi.maxnum_v4f32(scaled, rec.zero_f32x4())
+    return ffi.minnum_v4f32(low, materials.spec_splat(1.0 as f32))
+}
+
+fn dtrans_pdf(pr: f32, pt: f32, reflect: bool, wiz: f32) -> f32 {
+    let sum = pr + pt
+    if !(sum > 0.0 as f32) { return 0.0 as f32 }
+    let weight = if reflect { pr } else { pt }
+    return (weight / sum) * sampling.cosine_hemisphere_pdf(ffi.fabs_f32(wiz))
+}
+
+fn dtrans_sample(r: rec.F32x4, t: rec.F32x4, pr: f32, pt: f32, woz: f32, uc: f32, u: rec.Vec2f) -> rec.BSDFSample {
+    let sum = pr + pt
+    if !(sum > 0.0 as f32) { return rec.zero_bsdfsample() }
+    let reflect = uc < pr / sum
+    let wi = sampling.sample_cosine_hemisphere(u)
+    let flip = if reflect { woz < 0.0 as f32 } else { woz > 0.0 as f32 }
+    let dir = rec.Vec3f { x: wi.x, y: wi.y, z: if flip { -wi.z } else { wi.z } }
+    let value = if reflect { r } else { t }
+    let f = vec.fmul_f32x4(value, materials.spec_splat(0.31830987 as f32))
+    let weight = if reflect { pr } else { pt }
+    // Sample_f multiplies by the chosen weight before dividing by the sum.
+    let pdf = (sampling.cosine_hemisphere_pdf(wi.z) * weight) / sum
+    let flags: i32 = if reflect { 1 } else { 2 }
+    let a = vec.with_bsdfsample_0(rec.zero_bsdfsample(), f)
+    let b = vec.with_bsdfsample_1(a, dir)
+    let c = vec.with_bsdfsample_2(b, pdf)
+    return vec.with_bsdfsample_4(vec.with_bsdfsample_3(c, flags), 1.0 as f32)
+}
+
 fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo_w: rec.Vec3f, wi_w: rec.Vec3f, lams: rec.F32x4, mode: i32, reg: i32, parent: i32, out_pdf: usize) -> rec.F32x4 {
     let pa_a: usize = mem.stack(4, 4)
     let pb_a: usize = mem.stack(4, 4)
@@ -1607,60 +1618,16 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                 visit_m_diff = true
             }
             3 => {
-                let woz_dt: f32 = linalg_shims.vec3_dot(wo_w, ns)
-                let wiz_dt: f32 = linalg_shims.vec3_dot(wi_w, ns)
-                let sh_dt: bool = (woz_dt * wiz_dt) > 0.0 as f32
-                let dt_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                let ipi_dt: rec.F32x4 = materials.spec_splat(0.31830987 as f32)
-                var fdt_res: rec.F32x4 = rec.zero_f32x4()
-                if sh_dt {
-                    var sr_dt: rec.F32x4 = rec.zero_f32x4()
-                    if (dt_bf & 1) != 0 {
-                        let sr_dt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED0, dt_bf, lams)
-                        sr_dt = sr_dt_b
-                    } else {
-                        let dt_tr: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE0)
-                        let dt_rgbr: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB0)
-                        let dt_th_r: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                        let sr_dt_d0_space: usize = materials.material_rgb_space(mp, textures, dt_tr, 0)
-                        let sr_dt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, dt_tr, sr_dt_d0_space, dt_rgbr, p, ns, uv, footprint, face_idx, lams)
-                        let sr_dt_d: rec.F32x4 = materials.dtrans_apply_scale(sr_dt_d0, mp, dt_th_r)
-                        sr_dt = sr_dt_d
-                    }
-                    let fdt_r: rec.F32x4 = vec.fmul_f32x4(sr_dt, ipi_dt)
-                    fdt_res = fdt_r
-                } else {
-                    var st_dt: rec.F32x4 = rec.zero_f32x4()
-                    if (dt_bf & 2) != 0 {
-                        let st_dt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED1, dt_bf, lams)
-                        st_dt = st_dt_b
-                    } else {
-                        let dt_tt: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
-                        let dt_rgbt: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
-                        let dt_th_t: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                        let st_dt_d0_space: usize = materials.material_rgb_space(mp, textures, dt_tt, 1)
-                        let st_dt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, dt_tt, st_dt_d0_space, dt_rgbt, p, ns, uv, footprint, face_idx, lams)
-                        let st_dt_d: rec.F32x4 = materials.dtrans_apply_scale(st_dt_d0, mp, dt_th_t)
-                        st_dt = st_dt_d
-                    }
-                    let fdt_t: rec.F32x4 = vec.fmul_f32x4(st_dt, ipi_dt)
-                    fdt_res = fdt_t
+                let woz = linalg_shims.vec3_dot(wo_w, ns)
+                let wiz = linalg_shims.vec3_dot(wi_w, ns)
+                let reflect = (woz * wiz) > 0.0 as f32
+                let r = dtrans_lobe(mp, 0, textures, p, face_idx, uv, footprint, ns, lams)
+                let t = dtrans_lobe(mp, 1, textures, p, face_idx, uv, footprint, ns, lams)
+                if want_pdf {
+                    mem.store_f32(out_pdf, dtrans_pdf(spec_max(r), spec_max(t), reflect, wiz))
                 }
-                if !want_pdf {
-                    return fdt_res
-                }
-                if !((dt_bf & 8) != 0) {
-                    mem.store_f32(out_pdf, -1.0 as f32)
-                    return fdt_res
-                }
-                let dt_ev: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED3)
-                let dt_tok: bool = dt_ev.z > 0.0 as f32
-                let dt_wt: f32 = if sh_dt { dt_ev.x } else { dt_ev.y }
-                let dt_aci: f32 = ffi.fabs_f32(wiz_dt)
-                let dt_cp: f32 = sampling.cosine_hemisphere_pdf(dt_aci)
-                let dt_pf: f32 = if dt_tok { dt_wt * dt_cp } else { 0.0 as f32 }
-                mem.store_f32(out_pdf, dt_pf)
-                return fdt_res
+                let value = if reflect { r } else { t }
+                return vec.fmul_f32x4(value, materials.spec_splat(0.31830987 as f32))
             }
             6 => {
             }
@@ -1922,45 +1889,12 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
         0 => {
         }
         3 => {
-            let woz_pdt: f32 = linalg_shims.vec3_dot(wo_w, ns)
-            let wiz_pdt: f32 = linalg_shims.vec3_dot(wi_w, ns)
-            let pdt_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-            if (pdt_bf & 8) != 0 {
-                let pdt_ev: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED3)
-                let pr_f: f32 = pdt_ev.x
-                let pt_f: f32 = pdt_ev.y
-                if !(pdt_ev.z > 0.0 as f32) {
-                    return 0.0 as f32
-                }
-                let wt_f: f32 = if (woz_pdt * wiz_pdt) > 0.0 as f32 { pr_f } else { pt_f }
-                let aci_dtf: f32 = ffi.fabs_f32(wiz_pdt)
-                let cp_f: f32 = sampling.cosine_hemisphere_pdf(aci_dtf)
-                return wt_f * cp_f
-            }
-            let pdt_ma: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE0)
-            let pdt_mb: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
-            let rgb_r_fb: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB0)
-            let rgb_t_fb: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
-            let rgb_r: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, pdt_ma, rgb_r_fb, p, face_idx, uv, footprint, ns)
-            let rgb_t: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, pdt_mb, rgb_t_fb, p, face_idx, uv, footprint, ns)
-            let r0: f32 = materials.clamp_nan_b(rgb_r.x, 0.0 as f32, 1.0 as f32)
-            let r1: f32 = materials.clamp_nan_b(rgb_r.y, 0.0 as f32, 1.0 as f32)
-            let r2: f32 = materials.clamp_nan_b(rgb_r.z, 0.0 as f32, 1.0 as f32)
-            let t0: f32 = materials.clamp_nan_b(rgb_t.x, 0.0 as f32, 1.0 as f32)
-            let t1: f32 = materials.clamp_nan_b(rgb_t.y, 0.0 as f32, 1.0 as f32)
-            let t2: f32 = materials.clamp_nan_b(rgb_t.z, 0.0 as f32, 1.0 as f32)
-            let sr: f32 = (r0 + r1) + r2
-            let st: f32 = (t0 + t1) + t2
-            let sum: f32 = sr + st
-            if !(sum > 0.0 as f32) {
-                return 0.0 as f32
-            }
-            let pr: f32 = sr / sum
-            let pt: f32 = st / sum
-            let wt: f32 = if (woz_pdt * wiz_pdt) > 0.0 as f32 { pr } else { pt }
-            let aci_dt: f32 = ffi.fabs_f32(wiz_pdt)
-            let cp: f32 = sampling.cosine_hemisphere_pdf(aci_dt)
-            return wt * cp
+            let woz = linalg_shims.vec3_dot(wo_w, ns)
+            let wiz = linalg_shims.vec3_dot(wi_w, ns)
+            let reflect = (woz * wiz) > 0.0 as f32
+            let r = dtrans_lobe(mp, 0, textures, p, face_idx, uv, footprint, ns, lams)
+            let t = dtrans_lobe(mp, 1, textures, p, face_idx, uv, footprint, ns, lams)
+            return dtrans_pdf(spec_max(r), spec_max(t), reflect, wiz)
         }
         6 => {
             return 0.0 as f32
@@ -2212,110 +2146,9 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     bs = se_s
                 }
                 3 => {
-                    let sdt_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    var pr: f32 = 0.0
-                    var pt: f32 = 0.0
-                    var sdt_tr_v: i32 = 0
-                    var sdt_tt_v: i32 = 0
-                    var cr_dt_v: rec.Vec3f = rec.zero_vec3f()
-                    var ct_dt_v: rec.Vec3f = rec.zero_vec3f()
-                    if (sdt_bf & 8) != 0 {
-                        let sdt_ev: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED3)
-                        let pr_sf: f32 = sdt_ev.x
-                        let pt_sf: f32 = sdt_ev.y
-                        if !(sdt_ev.z > 0.0 as f32) {
-                            return rec.zero_bsdfsample()
-                        }
-                        pr = pr_sf
-                        pt = pt_sf
-                        sdt_tr_v = -1
-                        sdt_tt_v = -1
-                        cr_dt_v = rec.zero_vec3f()
-                        ct_dt_v = rec.zero_vec3f()
-                    } else {
-                        let sdt_tr: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE0)
-                        let sdt_tt: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
-                        let sdt_rgbr: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB0)
-                        let sdt_rgbt: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
-                        let cr_dt_s: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, sdt_tr, sdt_rgbr, p, face_idx, uv, footprint, ns)
-                        let ct_dt_s: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, sdt_tt, sdt_rgbt, p, face_idx, uv, footprint, ns)
-                        let r0: f32 = materials.clamp_nan_b(cr_dt_s.x, 0.0 as f32, 1.0 as f32)
-                        let r1: f32 = materials.clamp_nan_b(cr_dt_s.y, 0.0 as f32, 1.0 as f32)
-                        let r2: f32 = materials.clamp_nan_b(cr_dt_s.z, 0.0 as f32, 1.0 as f32)
-                        let t0: f32 = materials.clamp_nan_b(ct_dt_s.x, 0.0 as f32, 1.0 as f32)
-                        let t1: f32 = materials.clamp_nan_b(ct_dt_s.y, 0.0 as f32, 1.0 as f32)
-                        let t2: f32 = materials.clamp_nan_b(ct_dt_s.z, 0.0 as f32, 1.0 as f32)
-                        let sr_sum: f32 = (r0 + r1) + r2
-                        let st_sum: f32 = (t0 + t1) + t2
-                        let tot: f32 = sr_sum + st_sum
-                        if !(tot > 0.0 as f32) {
-                            return rec.zero_bsdfsample()
-                        }
-                        let pr_sd: f32 = sr_sum / tot
-                        let pt_sd: f32 = st_sum / tot
-                        pr = pr_sd
-                        pt = pt_sd
-                        sdt_tr_v = sdt_tr
-                        sdt_tt_v = sdt_tt
-                        cr_dt_v = cr_dt_s
-                        ct_dt_v = ct_dt_s
-                    }
-                    let wi_dt0: rec.Vec3f = sampling.sample_cosine_hemisphere(u)
-                    let dtx: f32 = wi_dt0.x
-                    let dty: f32 = wi_dt0.y
-                    let dtz: f32 = wi_dt0.z
-                    let ndtz: f32 = -dtz
-                    let do_r: bool = uc < pr
-                    let wo_neg_dt: bool = woz < 0.0 as f32
-                    if do_r {
-                        let zr: f32 = if wo_neg_dt { ndtz } else { dtz }
-                        let wir_dt: rec.Vec3f = linalg_shims.vec3_make(dtx, dty, zr)
-                        var srdt: rec.F32x4 = rec.zero_f32x4()
-                        if (sdt_bf & 1) != 0 {
-                            let srdt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED0, sdt_bf, lams)
-                            srdt = srdt_b
-                        } else {
-                            let sdt_th_r: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                            let srdt_d0_space: usize = materials.material_rgb_space(mp, textures, sdt_tr_v, 0)
-                            let srdt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, sdt_tr_v, srdt_d0_space, cr_dt_v, p, ns, uv, footprint, face_idx, lams)
-                            let srdt_d: rec.F32x4 = materials.dtrans_apply_scale(srdt_d0, mp, sdt_th_r)
-                            srdt = srdt_d
-                        }
-                        let ipir: rec.F32x4 = materials.spec_splat(0.31830987 as f32)
-                        let f_dtr: rec.F32x4 = vec.fmul_f32x4(srdt, ipir)
-                        let cp_r: f32 = sampling.cosine_hemisphere_pdf(dtz)
-                        let pdf_dtr: f32 = cp_r * pr
-                        let sra0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), f_dtr)
-                        let sra1: rec.BSDFSample = vec.with_bsdfsample_1(sra0, wir_dt)
-                        let sra2: rec.BSDFSample = vec.with_bsdfsample_2(sra1, pdf_dtr)
-                        let sra3: rec.BSDFSample = vec.with_bsdfsample_3(sra2, 1)
-                        let sra4: rec.BSDFSample = vec.with_bsdfsample_4(sra3, 1.0 as f32)
-                        bs = sra4
-                    } else {
-                        let zt: f32 = if wo_neg_dt { dtz } else { ndtz }
-                        let wit_dt: rec.Vec3f = linalg_shims.vec3_make(dtx, dty, zt)
-                        var stdt: rec.F32x4 = rec.zero_f32x4()
-                        if (sdt_bf & 2) != 0 {
-                            let stdt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED1, sdt_bf, lams)
-                            stdt = stdt_b
-                        } else {
-                            let sdt_th_t: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                            let stdt_d0_space: usize = materials.material_rgb_space(mp, textures, sdt_tt_v, 1)
-                            let stdt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, sdt_tt_v, stdt_d0_space, ct_dt_v, p, ns, uv, footprint, face_idx, lams)
-                            let stdt_d: rec.F32x4 = materials.dtrans_apply_scale(stdt_d0, mp, sdt_th_t)
-                            stdt = stdt_d
-                        }
-                        let ipit: rec.F32x4 = materials.spec_splat(0.31830987 as f32)
-                        let f_dtt: rec.F32x4 = vec.fmul_f32x4(stdt, ipit)
-                        let cp_t: f32 = sampling.cosine_hemisphere_pdf(dtz)
-                        let pdf_dtt: f32 = cp_t * pt
-                        let sta0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), f_dtt)
-                        let sta1: rec.BSDFSample = vec.with_bsdfsample_1(sta0, wit_dt)
-                        let sta2: rec.BSDFSample = vec.with_bsdfsample_2(sta1, pdf_dtt)
-                        let sta3: rec.BSDFSample = vec.with_bsdfsample_3(sta2, 2)
-                        let sta4: rec.BSDFSample = vec.with_bsdfsample_4(sta3, 1.0 as f32)
-                        bs = sta4
-                    }
+                    let r = dtrans_lobe(mp, 0, textures, p, face_idx, uv, footprint, ns, lams)
+                    let t = dtrans_lobe(mp, 1, textures, p, face_idx, uv, footprint, ns, lams)
+                    bs = dtrans_sample(r, t, spec_max(r), spec_max(t), woz, uc, u)
                 }
                 4 => {
                     let scd_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
@@ -3381,84 +3214,18 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
             }
         }
         3 => {
-            let dt_bf: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-            let woz_dt: f32 = linalg_shims.vec3_dot(wo_w, ns)
-            var dt_pr_f: f32 = 0.0
-            var dt_pt_f: f32 = 0.0
-            var dt_tot_f: f32 = 0.0
-            var sr_dt_f: rec.F32x4 = rec.zero_f32x4()
-            var st_dt_f: rec.F32x4 = rec.zero_f32x4()
-            if (dt_bf & 8) != 0 {
-                let dt_ev: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED3)
-                let dt_pr_b: f32 = dt_ev.x
-                let dt_pt_b: f32 = dt_ev.y
-                let dt_tot_b: f32 = dt_ev.z
-                let sr_dt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED0, dt_bf, lams)
-                let st_dt_b: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED1, dt_bf, lams)
-                dt_pr_f = dt_pr_b
-                dt_pt_f = dt_pt_b
-                dt_tot_f = dt_tot_b
-                sr_dt_f = sr_dt_b
-                st_dt_f = st_dt_b
-            } else {
-                let dt_tr: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE0)
-                let dt_tt: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
-                let dt_rgbr: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB0)
-                let dt_rgbt: rec.Vec3f = codec.read_vec3f(mp + layout.PBRT_MATERIAL_RGB1)
-                let cr_dt: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, dt_tr, dt_rgbr, p, face_idx, uv, footprint, ns)
-                let ct_dt: rec.Vec3f = materials.eval_texture_rgb_full_2(textures, dt_tt, dt_rgbt, p, face_idx, uv, footprint, ns)
-                let r0: f32 = materials.clamp_nan_b(cr_dt.x, 0.0 as f32, 1.0 as f32)
-                let r1: f32 = materials.clamp_nan_b(cr_dt.y, 0.0 as f32, 1.0 as f32)
-                let r2: f32 = materials.clamp_nan_b(cr_dt.z, 0.0 as f32, 1.0 as f32)
-                let t0: f32 = materials.clamp_nan_b(ct_dt.x, 0.0 as f32, 1.0 as f32)
-                let t1: f32 = materials.clamp_nan_b(ct_dt.y, 0.0 as f32, 1.0 as f32)
-                let t2: f32 = materials.clamp_nan_b(ct_dt.z, 0.0 as f32, 1.0 as f32)
-                let sr_sum: f32 = (r0 + r1) + r2
-                let st_sum: f32 = (t0 + t1) + t2
-                let dt_tot_d: f32 = sr_sum + st_sum
-                let dt_tok: bool = dt_tot_d > 0.0 as f32
-                let dt_pr_d0: f32 = sr_sum / dt_tot_d
-                let dt_pt_d0: f32 = st_sum / dt_tot_d
-                let dt_pr_d: f32 = if dt_tok { dt_pr_d0 } else { 0.0 as f32 }
-                let dt_pt_d: f32 = if dt_tok { dt_pt_d0 } else { 0.0 as f32 }
-                var sr_dt_d: rec.F32x4 = rec.zero_f32x4()
-                if (dt_bf & 1) != 0 {
-                    let sr_dt_rb: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED0, dt_bf, lams)
-                    sr_dt_d = sr_dt_rb
-                } else {
-                    let dt_th_r: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                    let sr_dt_d0_space: usize = materials.material_rgb_space(mp, textures, dt_tr, 0)
-                    let sr_dt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, dt_tr, sr_dt_d0_space, dt_rgbr, p, ns, uv, footprint, face_idx, lams)
-                    let sr_dt_rd: rec.F32x4 = materials.dtrans_apply_scale(sr_dt_d0, mp, dt_th_r)
-                    sr_dt_d = sr_dt_rd
-                }
-                if (dt_bf & 2) != 0 {
-                    let st_dt_tb: rec.F32x4 = materials.dtrans_eval_baked_poly4(mp + layout.PBRT_MATERIAL_BAKED1, dt_bf, lams)
-                    dt_pr_f = dt_pr_d
-                    dt_pt_f = dt_pt_d
-                    dt_tot_f = dt_tot_d
-                    sr_dt_f = sr_dt_d
-                    st_dt_f = st_dt_tb
-                } else {
-                    let dt_th_t: f32 = mem.load_f32(mp + layout.PBRT_MATERIAL_PARAM0)
-                    let st_dt_d0_space: usize = materials.material_rgb_space(mp, textures, dt_tt, 1)
-                    let st_dt_d0: rec.F32x4 = texture_albedo.texture_albedo(textures, dt_tt, st_dt_d0_space, dt_rgbt, p, ns, uv, footprint, face_idx, lams)
-                    let st_dt_td: rec.F32x4 = materials.dtrans_apply_scale(st_dt_d0, mp, dt_th_t)
-                    dt_pr_f = dt_pr_d
-                    dt_pt_f = dt_pt_d
-                    dt_tot_f = dt_tot_d
-                    sr_dt_f = sr_dt_d
-                    st_dt_f = st_dt_td
-                }
-            }
-            let dt_wo_v: rec.Vec3f = linalg_shims.vec3_make(woz_dt, dt_tot_f, 0.0 as f32)
+            let r = dtrans_lobe(mp, 0, textures, p, face_idx, uv, footprint, ns, lams)
+            let t = dtrans_lobe(mp, 1, textures, p, face_idx, uv, footprint, ns, lams)
+            let pr = spec_max(r)
+            let pt = spec_max(t)
+            let woz = linalg_shims.vec3_dot(wo_w, ns)
             mem.store_i32(out + layout.PBRT_PREPARED_BSDF_KIND, 3)
-            mem.store_i32(out + layout.PBRT_PREPARED_BSDF_FLAGS, dt_bf)
-            mem.store_f32(out + layout.PBRT_PREPARED_BSDF_F0, dt_pr_f)
-            mem.store_f32(out + layout.PBRT_PREPARED_BSDF_F1, dt_pt_f)
-            codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_LOCAL, dt_wo_v)
-            codec.write_f32x4(out + layout.PBRT_PREPARED_BSDF_SPEC0, sr_dt_f)
-            codec.write_f32x4(out + layout.PBRT_PREPARED_BSDF_SPEC1, st_dt_f)
+            mem.store_i32(out + layout.PBRT_PREPARED_BSDF_FLAGS, mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS))
+            mem.store_f32(out + layout.PBRT_PREPARED_BSDF_F0, pr)
+            mem.store_f32(out + layout.PBRT_PREPARED_BSDF_F1, pt)
+            codec.write_vec3f(out + layout.PBRT_PREPARED_BSDF_WO_LOCAL, rec.Vec3f { x: woz, y: 0.0, z: 0.0 })
+            codec.write_f32x4(out + layout.PBRT_PREPARED_BSDF_SPEC0, r)
+            codec.write_f32x4(out + layout.PBRT_PREPARED_BSDF_SPEC1, t)
             return 1
         }
         _ => {
@@ -3506,26 +3273,16 @@ pub fn bsdf_prepared_f_and_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams
             }
         }
         3 => {
-            let dt_wo_v: rec.Vec3f = codec.read_vec3f(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
-            let tot_dt: f32 = dt_wo_v.y
-            let wiz_dt: f32 = linalg_shims.vec3_dot(wi_w, ns)
-            let sh_dt: bool = (dt_wo_v.x * wiz_dt) > 0.0 as f32
-            let dt_sp_p: usize = if sh_dt { prep + layout.PBRT_PREPARED_BSDF_SPEC0 } else { prep + layout.PBRT_PREPARED_BSDF_SPEC1 }
-            let dt_sp: rec.F32x4 = codec.read_f32x4(dt_sp_p)
-            let ipi_dt: rec.F32x4 = materials.spec_splat(0.31830987 as f32)
-            let fdt: rec.F32x4 = vec.fmul_f32x4(dt_sp, ipi_dt)
-            if !want_pdf {
-                return fdt
+            let woz = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
+            let pr = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
+            let pt = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
+            let wiz = linalg_shims.vec3_dot(wi_w, ns)
+            let reflect = (woz * wiz) > 0.0 as f32
+            if want_pdf {
+                mem.store_f32(out_pdf, dtrans_pdf(pr, pt, reflect, wiz))
             }
-            let dt_pr: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
-            let dt_pt: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
-            let dt_tok: bool = tot_dt > 0.0 as f32
-            let dt_wt: f32 = if sh_dt { dt_pr } else { dt_pt }
-            let dt_aci: f32 = ffi.fabs_f32(wiz_dt)
-            let dt_cp: f32 = sampling.cosine_hemisphere_pdf(dt_aci)
-            let dt_pf: f32 = if dt_tok { dt_wt * dt_cp } else { 0.0 as f32 }
-            mem.store_f32(out_pdf, dt_pf)
-            return fdt
+            let off = if reflect { layout.PBRT_PREPARED_BSDF_SPEC0 } else { layout.PBRT_PREPARED_BSDF_SPEC1 }
+            return vec.fmul_f32x4(codec.read_f32x4(prep + off), materials.spec_splat(0.31830987 as f32))
         }
         _ => {
             let fr: rec.Frame = codec.read_frame(prep + layout.PBRT_PREPARED_BSDF_FRAME)
@@ -3624,18 +3381,12 @@ pub fn bsdf_prepared_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams: rec.
             return rd_d
         }
         3 => {
-            let dt_wo_v: rec.Vec3f = codec.read_vec3f(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
-            let woz_dt: f32 = dt_wo_v.x
-            if !(dt_wo_v.y > 0.0 as f32) {
-                return 0.0 as f32
-            }
-            let pr_dt: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
-            let pt_dt: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
-            let wiz_dt: f32 = linalg_shims.vec3_dot(wi_w, ns)
-            let wt_dt: f32 = if (woz_dt * wiz_dt) > 0.0 as f32 { pr_dt } else { pt_dt }
-            let aci_dt: f32 = ffi.fabs_f32(wiz_dt)
-            let cp_dt: f32 = sampling.cosine_hemisphere_pdf(aci_dt)
-            return wt_dt * cp_dt
+            let woz = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
+            let pr = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
+            let pt = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
+            let wiz = linalg_shims.vec3_dot(wi_w, ns)
+            let reflect = (woz * wiz) > 0.0 as f32
+            return dtrans_pdf(pr, pt, reflect, wiz)
         }
         _ => {
             let fr: rec.Frame = codec.read_frame(prep + layout.PBRT_PREPARED_BSDF_FRAME)
@@ -3719,38 +3470,15 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
             return sd4
         }
         3 => {
-            let dt_wo_v: rec.Vec3f = codec.read_vec3f(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
-            let woz_dt: f32 = dt_wo_v.x
-            if !(dt_wo_v.y > 0.0 as f32) {
-                return rec.zero_bsdfsample()
-            }
-            let pr_dt: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
-            let pt_dt: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
-            let fr_dt: rec.Frame = linalg_shims.shading_frame(dpdu, ns)
-            let wi_dt0: rec.Vec3f = sampling.sample_cosine_hemisphere(u)
-            let dtz: f32 = wi_dt0.z
-            let ndtz: f32 = -dtz
-            let do_r: bool = uc < pr_dt
-            let wo_neg_dt: bool = woz_dt < 0.0 as f32
-            let zr: f32 = if wo_neg_dt { ndtz } else { dtz }
-            let zt: f32 = if wo_neg_dt { dtz } else { ndtz }
-            let z_sel: f32 = if do_r { zr } else { zt }
-            let wi_dtl: rec.Vec3f = linalg_shims.vec3_make(wi_dt0.x, wi_dt0.y, z_sel)
-            let wi_dtw: rec.Vec3f = linalg_shims.bsdf_from_local(fr_dt, wi_dtl)
-            let dt_sp_p: usize = if do_r { prep + layout.PBRT_PREPARED_BSDF_SPEC0 } else { prep + layout.PBRT_PREPARED_BSDF_SPEC1 }
-            let dt_sp: rec.F32x4 = codec.read_f32x4(dt_sp_p)
-            let ipi_dt: rec.F32x4 = materials.spec_splat(0.31830987 as f32)
-            let f_dt: rec.F32x4 = vec.fmul_f32x4(dt_sp, ipi_dt)
-            let cp_dt: f32 = sampling.cosine_hemisphere_pdf(dtz)
-            let prob_dt: f32 = if do_r { pr_dt } else { pt_dt }
-            let pdf_dt: f32 = cp_dt * prob_dt
-            let fl_dt: i32 = if do_r { 1 } else { 2 }
-            let sdt0: rec.BSDFSample = vec.with_bsdfsample_0(rec.zero_bsdfsample(), f_dt)
-            let sdt1: rec.BSDFSample = vec.with_bsdfsample_1(sdt0, wi_dtw)
-            let sdt2: rec.BSDFSample = vec.with_bsdfsample_2(sdt1, pdf_dt)
-            let sdt3: rec.BSDFSample = vec.with_bsdfsample_3(sdt2, fl_dt)
-            let sdt4: rec.BSDFSample = vec.with_bsdfsample_4(sdt3, 1.0 as f32)
-            return sdt4
+            let woz = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_WO_LOCAL)
+            let pr = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F0)
+            let pt = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_F1)
+            let r = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+            let t = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+            let bs = dtrans_sample(r, t, pr, pt, woz, uc, u)
+            if bs.flags == 0 { return bs }
+            let frame = linalg_shims.shading_frame(dpdu, ns)
+            return vec.with_bsdfsample_1(bs, linalg_shims.bsdf_from_local(frame, bs.wi))
         }
         _ => {
             let fr: rec.Frame = codec.read_frame(prep + layout.PBRT_PREPARED_BSDF_FRAME)

@@ -2248,6 +2248,90 @@ declare %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr, %struct.Vec3f, %struc
 
 ; The same UV drives direct BSDF calls, prepared samples and the delta
 ; classification used by direct-light sampling.
+@t_dtrans = private unnamed_addr constant [37 x i8] c"phase6/spectral_diffuse_transmission\00"
+
+declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare float @pbrt_cosine_hemisphere_pdf(float)
+
+; Spectrum maxima are 0.75 and 1 after scaling. With uc=1/2 RGB sums
+; would choose reflection even though the blue lane favors transmission.
+define internal void @check_spectral_transmission(ptr captures(none) %m, <4 x float> %wl) nounwind {
+entry:
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  %pdf = alloca float, align 8
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %wi = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %cp = call float @pbrt_cosine_hemisphere_pdf(float 1.0)
+  %pt = fdiv float 1.0, 1.75
+  %expected = fmul float %pt, %cp
+  %sample_pdf = fdiv float %cp, 1.75
+  %f = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %m, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0, i32 0, ptr %pdf)
+  %actual = load float, ptr %pdf, align 4
+  %ok0 = fcmp oeq float %actual, %expected
+  call void @p6_check(i1 %ok0)
+  %blue = extractelement <4 x float> %f, i32 1
+  %ok1 = fcmp oeq float %blue, %cp
+  call void @p6_check(i1 %ok1)
+  %standalone = call float @pbrt_bsdf_pdf_diff_reg(ptr %m, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0)
+  %ok2 = fcmp oeq float %standalone, %expected
+  call void @p6_check(i1 %ok2)
+  %a = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %m, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, float 0.5, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> %wl, i32 0, i32 0)
+  %flags = extractvalue %struct.BSDFSample %a, 3
+  %ok3 = icmp eq i32 %flags, 2
+  call void @p6_check(i1 %ok3)
+  %apdf = extractvalue %struct.BSDFSample %a, 2
+  %ok4 = fcmp oeq float %apdf, %sample_pdf
+  call void @p6_check(i1 %ok4)
+  %status = call i32 @pbrt_bsdf_prepare(ptr %m, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %x, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> %wl, i32 0, ptr %prep)
+  %ready = icmp ne i32 %status, 0
+  call void @p6_check(i1 %ready)
+  br i1 %ready, label %check, label %done
+check:
+  %fp = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl, i32 0, ptr %pdf)
+  %prepared = load float, ptr %pdf, align 4
+  %ok5 = fcmp oeq float %prepared, %expected
+  call void @p6_check(i1 %ok5)
+  %only_pdf = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %wl)
+  %ok6 = fcmp oeq float %only_pdf, %expected
+  call void @p6_check(i1 %ok6)
+  %b = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep, %struct.Vec3f %n, %struct.Vec3f %x, float 0.5, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> %wl, i32 0)
+  %flags_b = extractvalue %struct.BSDFSample %b, 3
+  %ok7 = icmp eq i32 %flags_b, 2
+  call void @p6_check(i1 %ok7)
+  %bpdf = extractvalue %struct.BSDFSample %b, 2
+  %ok8 = fcmp oeq float %bpdf, %sample_pdf
+  call void @p6_check(i1 %ok8)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @t_p6_transmission() nounwind {
+entry:
+  %m = alloca %struct.PbrtMaterial, align 32
+  call void @p6_begin(ptr @t_dtrans)
+  store %struct.PbrtMaterial zeroinitializer, ptr %m, align 32
+  store i32 3, ptr %m, align 4
+  %r = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 1
+  %t = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 2
+  %scale_flag = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 3
+  %rgb_r = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 4
+  %rgb_t = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 5
+  %scale = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 10
+  store i32 -1, ptr %r, align 4
+  store i32 -1, ptr %t, align 4
+  store i32 1, ptr %scale_flag, align 4
+  store %struct.Vec3f { float 0.5, float 0.5, float 0.5 }, ptr %rgb_r, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %rgb_t, align 4
+  store float 1.5, ptr %scale, align 4
+  call void @check_spectral_transmission(ptr %m, <4 x float> <float 610.0, float 420.0, float 510.0, float 700.0>)
+  call void @pbrt_material_bake(ptr %m, ptr null, i32 0)
+  call void @check_spectral_transmission(ptr %m, <4 x float> <float 610.0, float 420.0, float 510.0, float 700.0>)
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_rough_glass() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 32
@@ -3409,6 +3493,7 @@ entry:
   call void @t_p6_tex()
   call void @t_p6_patterns()
   call void @t_p6_rough_glass()
+  call void @t_p6_transmission()
   call void @t_p6_cam_lights()
   call void @t_p6_nvdb_med()
   call void @t_p6_disp_fmt()

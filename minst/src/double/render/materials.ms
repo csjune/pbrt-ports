@@ -1614,39 +1614,6 @@ pub fn hair_value(ap4: usize, mp4: rec.F64x4, np4: rec.F64x4, wiz: f64) -> rec.F
     return vec.fdiv_f64x4(sum, vden)
 }
 
-pub fn dtrans_eval_baked_poly4(poly_p: usize, bflags: i32, lams: rec.F64x4) -> rec.F64x4 {
-    let poly: rec.F64x4 = codec.read_f64x4(poly_p)
-    let s0: rec.F64x4 = spectrum.rgb_poly4_eval(poly, lams)
-    if !((bflags & 4) != 0) {
-        return s0
-    }
-    let one4: rec.F64x4 = spec_splat(1.0)
-    let s1: rec.F64x4 = vec.select_f64x4(vec.ogt_f64x4_to_flagx4(s0, one4), one4, s0)
-    return s1
-}
-
-pub fn dtrans_apply_scale(s0: rec.F64x4, mp: usize, f10_val: f64) -> rec.F64x4 {
-    let has_sc: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
-    if has_sc != 1 {
-        return s0
-    }
-    if f10_val == 1.0 {
-        return s0
-    }
-    let sc_cl: f64 = clamp_nan_b(f10_val, 0.0, 1.7976931348623157e308)
-    if sc_cl <= 0.0 {
-        return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    }
-    let vsc: rec.F64x4 = spec_splat(sc_cl)
-    let s1: rec.F64x4 = vec.fmul_f64x4(s0, vsc)
-    if !(sc_cl > 1.0) {
-        return s1
-    }
-    let one4: rec.F64x4 = spec_splat(1.0)
-    let s2: rec.F64x4 = vec.select_f64x4(vec.ogt_f64x4_to_flagx4(s1, one4), one4, s1)
-    return s2
-}
-
 pub fn mat_eval_albedo_r2(mp: usize, bflags: i32, lams: rec.F64x4) -> rec.F64x4 {
     if (bflags & 4) != 0 {
         let poly: rec.F64x4 = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED2)

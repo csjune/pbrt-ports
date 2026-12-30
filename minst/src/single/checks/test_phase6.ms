@@ -14,6 +14,7 @@ use integrators.wavefront
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
+use numeric.sampling
 use numeric.spectrum
 use render.bssrdf
 use render.bvh
@@ -642,6 +643,55 @@ fn t_p6_patterns() {
 
 // The same UV drives direct BSDF calls, prepared samples and the delta
 // classification used by direct-light sampling.
+// Spectrum maxima are 0.75 and 1 after scaling. With uc=1/2 RGB sums
+// would choose reflection even though the blue lane favors transmission.
+fn check_spectral_transmission(m: usize) {
+    let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    let pdf = mem.stack(8, 8)
+    let n = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let x = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let wi = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+    let wl = rec.F32x4 { x: 610.0, y: 420.0, z: 510.0, w: 700.0 }
+    let p = rec.zero_vec3f()
+    let uv = rec.zero_vec2f()
+    let d = rec.zero_texture_diffs()
+    let u = rec.Vec2f { x: 0.5, y: 0.5 }
+    let cp = sampling.cosine_hemisphere_pdf(1.0 as f32)
+    let expected = (1.0 as f32 / 1.75 as f32) * cp
+    let sample_pdf = cp / 1.75 as f32
+    let f = bxdf.bsdf_f_and_pdf_diff_reg(m, 0, 0, p, 0, n, x, uv, d, n, wi, wl, 0, 0, pdf)
+    p6_check(mem.load_f32(pdf) == expected && f.y == cp)
+    p6_check(bxdf.bsdf_pdf_diff_reg(m, 0, 0, p, 0, n, x, uv, d, n, wi, wl, 0) == expected)
+    let a = bxdf.bsdf_sample_diff_reg(m, 0, 0, p, 0, n, x, uv, d, n, 0.5 as f32, u, wl, 0, 0)
+    p6_check(a.flags == 2 && a.pdf == sample_pdf)
+    let status = bxdf.bsdf_prepare(m, 0, 0, p, 0, n, x, uv, d, n, wl, 0, prep)
+    p6_check(status != 0)
+    if status != 0 {
+        let fp = bxdf.bsdf_prepared_f_and_pdf(prep, n, wi, wl, 0, pdf)
+        p6_check(mem.load_f32(pdf) == expected && fp.y == cp)
+        p6_check(bxdf.bsdf_prepared_pdf(prep, n, wi, wl) == expected)
+        let b = bxdf.bsdf_prepared_sample(prep, n, x, 0.5 as f32, u, wl, 0)
+        p6_check(b.flags == 2 && b.pdf == sample_pdf)
+    }
+}
+
+fn t_p6_transmission() {
+    p6_begin(mem.literal("phase6/spectral_diffuse_transmission"))
+    let m = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    mem.fill(m, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(m, 3)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE0, -1)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE1, -1)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE2, 1)
+    codec.write_vec3f(m + layout.PBRT_MATERIAL_RGB0, rec.Vec3f { x: 0.5, y: 0.5, z: 0.5 })
+    codec.write_vec3f(m + layout.PBRT_MATERIAL_RGB1, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 })
+    mem.store_f32(m + layout.PBRT_MATERIAL_PARAM0, 1.5 as f32)
+    check_spectral_transmission(m)
+    bxdf.material_bake(m, 0, 0)
+    check_spectral_transmission(m)
+    p6_end()
+}
+
 fn t_p6_rough_glass() {
     p6_begin(mem.literal("phase6/rough_glass"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -2002,6 +2052,7 @@ pub fn test_phase6_all() {
     t_p6_tex()
     t_p6_patterns()
     t_p6_rough_glass()
+    t_p6_transmission()
     t_p6_cam_lights()
     t_p6_nvdb_med()
     t_p6_disp_fmt()

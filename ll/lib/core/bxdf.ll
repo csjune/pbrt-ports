@@ -38,7 +38,7 @@
 ; Prepared per-interaction BSDF shading state (LL3: evaluate frame, roughness,
 ; regularization, dispersion eta, and textured spectral albedos once per hit).
 ; 0:kind (0,1,2,3,4,5,7), 1:bflags, 2:f0 (eta or pr), 3:f1 (th or pt or h),
-; 4:fr (%struct.Frame), 5:wo_loc (%struct.Vec3f; Diff/DTrans: {woz, tot_dt, 0}),
+; 4:fr (%struct.Frame), 5:wo_loc (%struct.Vec3f; Diff/DTrans: {woz, 0, 0}),
 ; 6:tr0 (%struct.TrowbridgeReitz), 7:tr1 (%struct.TrowbridgeReitz),
 ; 8:spec0 (<4 x float>), 9:spec1 (<4 x float>), 10:spec2 (<4 x float>), 11:mp (ptr), 12:coating g, 13:wo_pdf
 %struct.PbrtPreparedBSDF = type {
@@ -479,13 +479,7 @@ bk_diel:
   ret void
 
 bk_dtrans:
-  %dt_f3p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
-  %dt_f10p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %dt_has_sc = load i32, ptr %dt_f3p, align 4
-  %dt_sc_raw = load float, ptr %dt_f10p, align 4
-  %dt_sc_cl = call float @clamp_nan_b(float %dt_sc_raw, float 0.0, float f0x7F7FFFFF)
-  %dt_use_sc = icmp eq i32 %dt_has_sc, 1
-  %dt_sc = select i1 %dt_use_sc, float %dt_sc_cl, float 1.0
+  ; Bake colors only. Sampling weights depend on the active wavelengths.
   %c_dr = call i1 @mat_const_tex_rgb(ptr %textures, i32 %n_tex, i32 %tex_r, %struct.Vec3f %rgb_r0, ptr %rgb_a)
   %c_dt = call i1 @mat_const_tex_rgb(ptr %textures, i32 %n_tex, i32 %tex_t, %struct.Vec3f %rgb_t0, ptr %rgb_b)
   br i1 %c_dr, label %bk_dt_r, label %bk_dt_chk_t
@@ -493,10 +487,7 @@ bk_dt_r:
   %cr_dt = load %struct.Vec3f, ptr %rgb_a, align 4
   %p_dr0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %rid, i32 0)
   %p_dr0 = call <4 x float> @pbrt_rgb_albedo_bake_in_space(ptr %p_dr0_space, %struct.Vec3f %cr_dt)
-  %dr_e3 = extractelement <4 x float> %p_dr0, i32 3
-  %dr_e3s = fmul float %dr_e3, %dt_sc
-  %p_dr = insertelement <4 x float> %p_dr0, float %dr_e3s, i32 3
-  store <4 x float> %p_dr, ptr %b0p, align 4
+  store <4 x float> %p_dr0, ptr %b0p, align 4
   br label %bk_dt_chk_t
 bk_dt_chk_t:
   %fl_dt0 = phi i32 [ 0, %bk_dtrans ], [ 1, %bk_dt_r ]
@@ -505,50 +496,11 @@ bk_dt_t:
   %ct_dt = load %struct.Vec3f, ptr %rgb_b, align 4
   %p_dt0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %tid, i32 1)
   %p_dt0 = call <4 x float> @pbrt_rgb_albedo_bake_in_space(ptr %p_dt0_space, %struct.Vec3f %ct_dt)
-  %dt_e3 = extractelement <4 x float> %p_dt0, i32 3
-  %dt_e3s = fmul float %dt_e3, %dt_sc
-  %p_dt = insertelement <4 x float> %p_dt0, float %dt_e3s, i32 3
-  store <4 x float> %p_dt, ptr %b1p, align 4
+  store <4 x float> %p_dt0, ptr %b1p, align 4
   %fl_dt1 = or i32 %fl_dt0, 2
-  br i1 %c_dr, label %bk_dt_pr, label %bk_dt_fin
-bk_dt_pr:
-  ; Precompute constant pr, pt, tot, and scale in baked_extra
-  %cr_dt2 = load %struct.Vec3f, ptr %rgb_a, align 4
-  %dr0 = extractvalue %struct.Vec3f %cr_dt2, 0
-  %dr1 = extractvalue %struct.Vec3f %cr_dt2, 1
-  %dr2 = extractvalue %struct.Vec3f %cr_dt2, 2
-  %dt0 = extractvalue %struct.Vec3f %ct_dt, 0
-  %dt1 = extractvalue %struct.Vec3f %ct_dt, 1
-  %dt2 = extractvalue %struct.Vec3f %ct_dt, 2
-  %dr0c = call float @clamp_nan_b(float %dr0, float 0.0, float 1.0)
-  %dr1c = call float @clamp_nan_b(float %dr1, float 0.0, float 1.0)
-  %dr2c = call float @clamp_nan_b(float %dr2, float 0.0, float 1.0)
-  %dt0c = call float @clamp_nan_b(float %dt0, float 0.0, float 1.0)
-  %dt1c = call float @clamp_nan_b(float %dt1, float 0.0, float 1.0)
-  %dt2c = call float @clamp_nan_b(float %dt2, float 0.0, float 1.0)
-  %sra = fadd float %dr0c, %dr1c
-  %sr_s = fadd float %sra, %dr2c
-  %sta = fadd float %dt0c, %dt1c
-  %st_s = fadd float %sta, %dt2c
-  %tot_dt = fadd float %sr_s, %st_s
-  %t_ok = fcmp ogt float %tot_dt, 0.0
-  %pr_0 = fdiv float %sr_s, %tot_dt
-  %pt_0 = fdiv float %st_s, %tot_dt
-  %pr_v = select i1 %t_ok, float %pr_0, float 0.0
-  %pt_v = select i1 %t_ok, float %pt_0, float 0.0
-  %de0 = insertelement <4 x float> undef, float %pr_v, i32 0
-  %de1 = insertelement <4 x float> %de0, float %pt_v, i32 1
-  %de2 = insertelement <4 x float> %de1, float %tot_dt, i32 2
-  %de3 = insertelement <4 x float> %de2, float %dt_sc, i32 3
-  store <4 x float> %de3, ptr %bep, align 4
-  %fl_dt2 = or i32 %fl_dt1, 8
   br label %bk_dt_fin
 bk_dt_fin:
-  %fl_dt_base = phi i32 [ %fl_dt0, %bk_dt_chk_t ], [ %fl_dt1, %bk_dt_t ], [ %fl_dt2, %bk_dt_pr ]
-  ; Set bit 2 (4) iff scale > 1.0 so baked poly4_eval only clamps to <= 1.0 when needed
-  %dt_gt1 = fcmp ogt float %dt_sc, 1.0
-  %fl_dt_cl = select i1 %dt_gt1, i32 4, i32 0
-  %fl_dt = or i32 %fl_dt_base, %fl_dt_cl
+  %fl_dt = phi i32 [ %fl_dt0, %bk_dt_chk_t ], [ %fl_dt1, %bk_dt_t ]
   %bf_dt = or i32 %disp_bits, %fl_dt
   store i32 %bf_dt, ptr %bfp, align 4
   ret void
@@ -4348,51 +4300,101 @@ dyn:
   ret <4 x float> %bounded
 }
 
-define internal <4 x float> @dtrans_eval_baked_poly4(ptr captures(none) %poly_p, i32 %bflags, <4 x float> %lams) nounwind memory(read) alwaysinline {
+; Apply the scale and clamp after the complete spectral texture evaluation.
+define internal <4 x float> @dtrans_lobe(ptr captures(none) %mp, i32 %channel, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams) nounwind {
 entry:
-  %poly = load <4 x float>, ptr %poly_p, align 4
-  %s0 = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %poly, <4 x float> %lams)
-  %need_cl0 = and i32 %bflags, 4
-  %need_cl = icmp ne i32 %need_cl0, 0
-  br i1 %need_cl, label %do_clamp, label %ret_s0
-do_clamp:
-  %one4 = call <4 x float> @spec_splat(float 1.0)
-  %gt1 = fcmp ogt <4 x float> %s0, %one4
-  %s1 = select <4 x i1> %gt1, <4 x float> %one4, <4 x float> %s0
-  ret <4 x float> %s1
-ret_s0:
-  ret <4 x float> %s0
+  %reflect = icmp eq i32 %channel, 0
+  %flags_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
+  %flags = load i32, ptr %flags_p, align 4
+  %mask = select i1 %reflect, i32 1, i32 2
+  %bit = and i32 %flags, %mask
+  %baked = icmp ne i32 %bit, 0
+  br i1 %baked, label %constant, label %dynamic
+constant:
+  %b0 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
+  %b1 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
+  %bp = select i1 %reflect, ptr %b0, ptr %b1
+  %poly = load <4 x float>, ptr %bp, align 4
+  %fixed = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %poly, <4 x float> %lams)
+  br label %finish
+dynamic:
+  %t0 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
+  %t1 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
+  %c0 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
+  %c1 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
+  %tex = select i1 %reflect, ptr %t0, ptr %t1
+  %color = select i1 %reflect, ptr %c0, ptr %c1
+  %id = load i32, ptr %tex, align 4
+  %rgb = load %struct.Vec3f, ptr %color, align 4
+  %space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %id, i32 %channel)
+  %mapped = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %id, ptr %space, %struct.Vec3f %rgb, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
+  br label %finish
+finish:
+  %raw = phi <4 x float> [ %fixed, %constant ], [ %mapped, %dynamic ]
+  %flag_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
+  %value_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
+  %flag = load i32, ptr %flag_p, align 4
+  %value = load float, ptr %value_p, align 4
+  %has_scale = icmp eq i32 %flag, 1
+  %scale = select i1 %has_scale, float %value, float 1.0
+  %positive = call float @llvm.maxnum.f32(float %scale, float 0.0)
+  %factor = call <4 x float> @spec_splat(float %positive)
+  %scaled = fmul <4 x float> %raw, %factor
+  %low = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %scaled, <4 x float> zeroinitializer)
+  %one = call <4 x float> @spec_splat(float 1.0)
+  %bounded = call <4 x float> @llvm.minnum.v4f32(<4 x float> %low, <4 x float> %one)
+  ret <4 x float> %bounded
 }
 
-define internal <4 x float> @dtrans_apply_scale(<4 x float> %s0, ptr captures(none) %mp, float %f10_val) nounwind memory(read) alwaysinline {
+define internal float @dtrans_pdf(float %pr, float %pt, i1 %reflect, float %wiz) nounwind {
 entry:
-  %f3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
-  %has_sc = load i32, ptr %f3p, align 4
-  %use_sc = icmp eq i32 %has_sc, 1
-  br i1 %use_sc, label %chk_one, label %ret_orig
-chk_one:
-  %is_one = fcmp oeq float %f10_val, 1.0
-  br i1 %is_one, label %ret_orig, label %do_scale
-do_scale:
-  %sc_cl = call float @clamp_nan_b(float %f10_val, float 0.0, float f0x7F7FFFFF)
-  %is_z = fcmp ole float %sc_cl, 0.0
-  br i1 %is_z, label %ret_zero, label %mul_sc
-ret_zero:
-  ret <4 x float> zeroinitializer
-mul_sc:
-  %vsc = call <4 x float> @spec_splat(float %sc_cl)
-  %s1 = fmul <4 x float> %s0, %vsc
-  %gt1_sc = fcmp ogt float %sc_cl, 1.0
-  br i1 %gt1_sc, label %do_clamp, label %ret_s1
-do_clamp:
-  %one4 = call <4 x float> @spec_splat(float 1.0)
-  %gt1 = fcmp ogt <4 x float> %s1, %one4
-  %s2 = select <4 x i1> %gt1, <4 x float> %one4, <4 x float> %s1
-  ret <4 x float> %s2
-ret_s1:
-  ret <4 x float> %s1
-ret_orig:
-  ret <4 x float> %s0
+  %sum = fadd float %pr, %pt
+  %ok = fcmp ogt float %sum, 0.0
+  br i1 %ok, label %eval, label %zero
+zero:
+  ret float 0.0
+eval:
+  %weight = select i1 %reflect, float %pr, float %pt
+  %prob = fdiv float %weight, %sum
+  %abs = call float @llvm.fabs.f32(float %wiz)
+  %cp = call float @pbrt_cosine_hemisphere_pdf(float %abs)
+  %pdf = fmul float %prob, %cp
+  ret float %pdf
+}
+
+define internal %struct.BSDFSample @dtrans_sample(<4 x float> %r, <4 x float> %t, float %pr, float %pt, float %woz, float %uc, %struct.Vec2f %u) nounwind {
+entry:
+  %sum = fadd float %pr, %pt
+  %ok = fcmp ogt float %sum, 0.0
+  br i1 %ok, label %sample, label %zero
+zero:
+  ret %struct.BSDFSample zeroinitializer
+sample:
+  %prob = fdiv float %pr, %sum
+  %reflect = fcmp olt float %uc, %prob
+  %wi = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u)
+  %z = extractvalue %struct.Vec3f %wi, 2
+  %nz = fneg float %z
+  %neg = fcmp olt float %woz, 0.0
+  %pos = fcmp ogt float %woz, 0.0
+  %flip = select i1 %reflect, i1 %neg, i1 %pos
+  %newz = select i1 %flip, float %nz, float %z
+  %dir = insertvalue %struct.Vec3f %wi, float %newz, 2
+  %val = select i1 %reflect, <4 x float> %r, <4 x float> %t
+  %ipi = call <4 x float> @spec_splat(float f0x3EA2F983)
+  %f = fmul <4 x float> %val, %ipi
+  ; Sample_f multiplies by the chosen weight before dividing by the sum.
+  %weight = select i1 %reflect, float %pr, float %pt
+  %cp = call float @pbrt_cosine_hemisphere_pdf(float %z)
+  %prod = fmul float %cp, %weight
+  %pdf = fdiv float %prod, %sum
+  %flags = select i1 %reflect, i32 1, i32 2
+  %a = insertvalue %struct.BSDFSample poison, <4 x float> %f, 0
+  %b = insertvalue %struct.BSDFSample %a, %struct.Vec3f %dir, 1
+  %c = insertvalue %struct.BSDFSample %b, float %pdf, 2
+  %d = insertvalue %struct.BSDFSample %c, i32 %flags, 3
+  %res = insertvalue %struct.BSDFSample %d, float 1.0, 4
+  ret %struct.BSDFSample %res
 }
 
 define internal <4 x float> @mat_eval_albedo_r2(ptr captures(none) %mp, i32 %bflags, <4 x float> %lams) nounwind memory(read) alwaysinline {
@@ -4696,87 +4698,24 @@ m_diel_f:
   ret <4 x float> %fe
 
 m_dtrans:
-  ; Direct world-space dot products: no frame construction, 0 sqrt, 0 div!
   %woz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wo_w, %struct.Vec3f %ns)
   %wiz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wi_w, %struct.Vec3f %ns)
   %pz_dt = fmul float %woz_dt, %wiz_dt
   %sh_dt = fcmp ogt float %pz_dt, 0.0
-  %dt_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %dt_bf = load i32, ptr %dt_bfp, align 4
-  %ipi_dt = call <4 x float> @spec_splat(float f0x3EA2F983)
-  br i1 %sh_dt, label %dt_r, label %dt_t
-dt_r:
-  %dt_rb1 = and i32 %dt_bf, 1
-  %dt_r_isb = icmp ne i32 %dt_rb1, 0
-  br i1 %dt_r_isb, label %dt_r_bk, label %dt_r_dy
-dt_r_bk:
-  %dt_b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
-  %sr_dt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_b0p, i32 %dt_bf, <4 x float> %lams)
-  br label %dt_r_fin
-dt_r_dy:
-  %dt_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
-  %dt_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
-  %dt_thp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %dt_tr = load i32, ptr %dt_t0p, align 4
-  %dt_rgbr = load %struct.Vec3f, ptr %dt_r0p, align 4
-  %dt_th_r = load float, ptr %dt_thp, align 4
-  %sr_dt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %dt_tr, i32 0)
-  %sr_dt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %dt_tr, ptr %sr_dt_d0_space, %struct.Vec3f %dt_rgbr, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %sr_dt_d = call <4 x float> @dtrans_apply_scale(<4 x float> %sr_dt_d0, ptr %mp, float %dt_th_r)
-  br label %dt_r_fin
-dt_r_fin:
-  %sr_dt = phi <4 x float> [ %sr_dt_b, %dt_r_bk ], [ %sr_dt_d, %dt_r_dy ]
-  %fdt_r = fmul <4 x float> %sr_dt, %ipi_dt
-  br label %dt_pdf_chk
-dt_t:
-  %dt_tb2 = and i32 %dt_bf, 2
-  %dt_t_isb = icmp ne i32 %dt_tb2, 0
-  br i1 %dt_t_isb, label %dt_t_bk, label %dt_t_dy
-dt_t_bk:
-  %dt_b1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
-  %st_dt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_b1p, i32 %dt_bf, <4 x float> %lams)
-  br label %dt_t_fin
-dt_t_dy:
-  %dt_t1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
-  %dt_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
-  %dt_thp2 = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %dt_tt = load i32, ptr %dt_t1p, align 4
-  %dt_rgbt = load %struct.Vec3f, ptr %dt_r1p, align 4
-  %dt_th_t = load float, ptr %dt_thp2, align 4
-  %st_dt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %dt_tt, i32 1)
-  %st_dt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %dt_tt, ptr %st_dt_d0_space, %struct.Vec3f %dt_rgbt, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %st_dt_d = call <4 x float> @dtrans_apply_scale(<4 x float> %st_dt_d0, ptr %mp, float %dt_th_t)
-  br label %dt_t_fin
-dt_t_fin:
-  %st_dt = phi <4 x float> [ %st_dt_b, %dt_t_bk ], [ %st_dt_d, %dt_t_dy ]
-  %fdt_t = fmul <4 x float> %st_dt, %ipi_dt
-  br label %dt_pdf_chk
-dt_pdf_chk:
-  %fdt_res = phi <4 x float> [ %fdt_r, %dt_r_fin ], [ %fdt_t, %dt_t_fin ]
+  %sr_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %st_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
   br i1 %want_pdf, label %dt_do_pdf, label %dt_ret
 dt_do_pdf:
-  %dt_b8 = and i32 %dt_bf, 8
-  %dt_has_pr = icmp ne i32 %dt_b8, 0
-  br i1 %dt_has_pr, label %dt_pdf_bk, label %dt_pdf_dyn
-dt_pdf_bk:
-  %dt_ep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
-  %dt_ev = load <4 x float>, ptr %dt_ep, align 4
-  %dt_pr = extractelement <4 x float> %dt_ev, i32 0
-  %dt_pt = extractelement <4 x float> %dt_ev, i32 1
-  %dt_tot = extractelement <4 x float> %dt_ev, i32 2
-  %dt_tok = fcmp ogt float %dt_tot, 0.0
-  %dt_wt = select i1 %sh_dt, float %dt_pr, float %dt_pt
-  %dt_aci = call float @llvm.fabs.f32(float %wiz_dt)
-  %dt_cp = call float @pbrt_cosine_hemisphere_pdf(float %dt_aci)
-  %dt_p0 = fmul float %dt_wt, %dt_cp
-  %dt_pf = select i1 %dt_tok, float %dt_p0, float 0.0
-  store float %dt_pf, ptr %out_pdf, align 4
-  ret <4 x float> %fdt_res
-dt_pdf_dyn:
-  store float -1.0, ptr %out_pdf, align 4
-  ret <4 x float> %fdt_res
+  %dt_pr_f = call float @spec_max(<4 x float> %sr_dt_f)
+  %dt_pt_f = call float @spec_max(<4 x float> %st_dt_f)
+  %pdf_dt = call float @dtrans_pdf(float %dt_pr_f, float %dt_pt_f, i1 %sh_dt, float %wiz_dt)
+  store float %pdf_dt, ptr %out_pdf, align 4
+  br label %dt_ret
 dt_ret:
-  ret <4 x float> %fdt_res
+  %value_dt = select i1 %sh_dt, <4 x float> %sr_dt_f, <4 x float> %st_dt_f
+  %ipi_dt = call <4 x float> @spec_splat(float f0x3EA2F983)
+  %res_dt = fmul <4 x float> %value_dt, %ipi_dt
+  ret <4 x float> %res_dt
 
 m_cdiff:
   %cd_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
@@ -5051,70 +4990,16 @@ p_diel:
   ret float %pe
 
 p_dtrans:
-  ; Direct world-space dot products: no frame construction, 0 sqrt, 0 div!
-  %woz_pdt = call float @pbrt_vec3_dot(%struct.Vec3f %wo_w, %struct.Vec3f %ns)
-  %wiz_pdt = call float @pbrt_vec3_dot(%struct.Vec3f %wi_w, %struct.Vec3f %ns)
-  %pdt_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %pdt_bf = load i32, ptr %pdt_bfp, align 4
-  %pdt_b8 = and i32 %pdt_bf, 8
-  %pdt_bk = icmp ne i32 %pdt_b8, 0
-  br i1 %pdt_bk, label %p_dt_fast, label %p_dt_dyn
-p_dt_fast:
-  %pdt_ep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
-  %pdt_ev = load <4 x float>, ptr %pdt_ep, align 4
-  %pr_f = extractelement <4 x float> %pdt_ev, i32 0
-  %pt_f = extractelement <4 x float> %pdt_ev, i32 1
-  %tot_f = extractelement <4 x float> %pdt_ev, i32 2
-  %tot_fbad = fcmp ule float %tot_f, 0.0
-  br i1 %tot_fbad, label %p_zero, label %p_dtrans_ok_f
-p_dtrans_ok_f:
-  %pz_dtf = fmul float %woz_pdt, %wiz_pdt
-  %sh_dtf = fcmp ogt float %pz_dtf, 0.0
-  %wt_f = select i1 %sh_dtf, float %pr_f, float %pt_f
-  %aci_dtf = call float @llvm.fabs.f32(float %wiz_pdt)
-  %cp_f = call float @pbrt_cosine_hemisphere_pdf(float %aci_dtf)
-  %res_dtf = fmul float %wt_f, %cp_f
-  ret float %res_dtf
-p_dt_dyn:
-  %pdt_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
-  %pdt_t1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
-  %pdt_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
-  %pdt_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
-  %pdt_ma = load i32, ptr %pdt_t0p, align 4
-  %pdt_mb = load i32, ptr %pdt_t1p, align 4
-  %rgb_r_fb = load %struct.Vec3f, ptr %pdt_r0p, align 4
-  %rgb_t_fb = load %struct.Vec3f, ptr %pdt_r1p, align 4
-  %rgb_r = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %pdt_ma, %struct.Vec3f %rgb_r_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %rgb_t = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %pdt_mb, %struct.Vec3f %rgb_t_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %r0_raw = extractvalue %struct.Vec3f %rgb_r, 0
-  %r1_raw = extractvalue %struct.Vec3f %rgb_r, 1
-  %r2_raw = extractvalue %struct.Vec3f %rgb_r, 2
-  %t0_raw = extractvalue %struct.Vec3f %rgb_t, 0
-  %t1_raw = extractvalue %struct.Vec3f %rgb_t, 1
-  %t2_raw = extractvalue %struct.Vec3f %rgb_t, 2
-  %r0 = call float @clamp_nan_b(float %r0_raw, float 0.0, float 1.0)
-  %r1 = call float @clamp_nan_b(float %r1_raw, float 0.0, float 1.0)
-  %r2 = call float @clamp_nan_b(float %r2_raw, float 0.0, float 1.0)
-  %t0 = call float @clamp_nan_b(float %t0_raw, float 0.0, float 1.0)
-  %t1 = call float @clamp_nan_b(float %t1_raw, float 0.0, float 1.0)
-  %t2 = call float @clamp_nan_b(float %t2_raw, float 0.0, float 1.0)
-  %sr0 = fadd float %r0, %r1
-  %sr = fadd float %sr0, %r2
-  %st0 = fadd float %t0, %t1
-  %st = fadd float %st0, %t2
-  %sum = fadd float %sr, %st
-  %sum_bad = fcmp ule float %sum, 0.0
-  br i1 %sum_bad, label %p_zero, label %p_dtrans_ok
-p_dtrans_ok:
-  %pr = fdiv float %sr, %sum
-  %pt = fdiv float %st, %sum
-  %pz_dt = fmul float %woz_pdt, %wiz_pdt
+  %woz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wo_w, %struct.Vec3f %ns)
+  %wiz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wi_w, %struct.Vec3f %ns)
+  %pz_dt = fmul float %woz_dt, %wiz_dt
   %sh_dt = fcmp ogt float %pz_dt, 0.0
-  %wt = select i1 %sh_dt, float %pr, float %pt
-  %aci_dt = call float @llvm.fabs.f32(float %wiz_pdt)
-  %cp = call float @pbrt_cosine_hemisphere_pdf(float %aci_dt)
-  %res_dt = fmul float %wt, %cp
-  ret float %res_dt
+  %sr_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %st_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %dt_pr_f = call float @spec_max(<4 x float> %sr_dt_f)
+  %dt_pt_f = call float @spec_max(<4 x float> %st_dt_f)
+  %pdf_dt = call float @dtrans_pdf(float %dt_pr_f, float %dt_pt_f, i1 %sh_dt, float %wiz_dt)
+  ret float %pdf_dt
 
 p_cdiff:
   %pcd_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
@@ -5392,125 +5277,11 @@ s_diel:
   br label %to_world
 
 s_dtrans:
-  %sdt_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
-  %sdt_bf = load i32, ptr %sdt_bfp, align 4
-  %sdt_b8 = and i32 %sdt_bf, 8
-  %sdt_bk = icmp ne i32 %sdt_b8, 0
-  br i1 %sdt_bk, label %s_dt_fast, label %s_dt_dyn
-s_dt_fast:
-  %sdt_ep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
-  %sdt_ev = load <4 x float>, ptr %sdt_ep, align 4
-  %pr_sf = extractelement <4 x float> %sdt_ev, i32 0
-  %pt_sf = extractelement <4 x float> %sdt_ev, i32 1
-  %tot_sf = extractelement <4 x float> %sdt_ev, i32 2
-  %tot_sf_bad = fcmp ule float %tot_sf, 0.0
-  br i1 %tot_sf_bad, label %s_empty, label %s_dtrans_go
-s_dt_dyn:
-  %sdt_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
-  %sdt_t1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
-  %sdt_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
-  %sdt_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
-  %sdt_tr = load i32, ptr %sdt_t0p, align 4
-  %sdt_tt = load i32, ptr %sdt_t1p, align 4
-  %sdt_rgbr = load %struct.Vec3f, ptr %sdt_r0p, align 4
-  %sdt_rgbt = load %struct.Vec3f, ptr %sdt_r1p, align 4
-  %cr_dt_s = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %sdt_tr, %struct.Vec3f %sdt_rgbr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %ct_dt_s = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %sdt_tt, %struct.Vec3f %sdt_rgbt, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %r0_raw = extractvalue %struct.Vec3f %cr_dt_s, 0
-  %r1_raw = extractvalue %struct.Vec3f %cr_dt_s, 1
-  %r2_raw = extractvalue %struct.Vec3f %cr_dt_s, 2
-  %t0_raw = extractvalue %struct.Vec3f %ct_dt_s, 0
-  %t1_raw = extractvalue %struct.Vec3f %ct_dt_s, 1
-  %t2_raw = extractvalue %struct.Vec3f %ct_dt_s, 2
-  %r0 = call float @clamp_nan_b(float %r0_raw, float 0.0, float 1.0)
-  %r1 = call float @clamp_nan_b(float %r1_raw, float 0.0, float 1.0)
-  %r2 = call float @clamp_nan_b(float %r2_raw, float 0.0, float 1.0)
-  %t0 = call float @clamp_nan_b(float %t0_raw, float 0.0, float 1.0)
-  %t1 = call float @clamp_nan_b(float %t1_raw, float 0.0, float 1.0)
-  %t2 = call float @clamp_nan_b(float %t2_raw, float 0.0, float 1.0)
-  %sra = fadd float %r0, %r1
-  %sr_sum = fadd float %sra, %r2
-  %sta = fadd float %t0, %t1
-  %st_sum = fadd float %sta, %t2
-  %tot = fadd float %sr_sum, %st_sum
-  %tot_bad = fcmp ule float %tot, 0.0
-  br i1 %tot_bad, label %s_empty, label %s_dt_dyn_pr
-s_dt_dyn_pr:
-  %pr_sd = fdiv float %sr_sum, %tot
-  %pt_sd = fdiv float %st_sum, %tot
-  br label %s_dtrans_go
-s_dtrans_go:
-  %pr = phi float [ %pr_sf, %s_dt_fast ], [ %pr_sd, %s_dt_dyn_pr ]
-  %pt = phi float [ %pt_sf, %s_dt_fast ], [ %pt_sd, %s_dt_dyn_pr ]
-  %sdt_tr_v = phi i32 [ -1, %s_dt_fast ], [ %sdt_tr, %s_dt_dyn_pr ]
-  %sdt_tt_v = phi i32 [ -1, %s_dt_fast ], [ %sdt_tt, %s_dt_dyn_pr ]
-  %cr_dt_v = phi %struct.Vec3f [ zeroinitializer, %s_dt_fast ], [ %cr_dt_s, %s_dt_dyn_pr ]
-  %ct_dt_v = phi %struct.Vec3f [ zeroinitializer, %s_dt_fast ], [ %ct_dt_s, %s_dt_dyn_pr ]
-  %wi_dt0 = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u)
-  %dtx = extractvalue %struct.Vec3f %wi_dt0, 0
-  %dty = extractvalue %struct.Vec3f %wi_dt0, 1
-  %dtz = extractvalue %struct.Vec3f %wi_dt0, 2
-  %ndtz = fneg float %dtz
-  %do_r = fcmp olt float %uc, %pr
-  %wo_neg_dt = fcmp olt float %woz, 0.0
-  br i1 %do_r, label %sdt_r, label %sdt_t
-sdt_r:
-  %zr = select i1 %wo_neg_dt, float %ndtz, float %dtz
-  %wir_dt = call %struct.Vec3f @pbrt_vec3_make(float %dtx, float %dty, float %zr)
-  %sdt_rb1 = and i32 %sdt_bf, 1
-  %sdt_r_isb = icmp ne i32 %sdt_rb1, 0
-  br i1 %sdt_r_isb, label %sdt_r_bk, label %sdt_r_dy
-sdt_r_bk:
-  %sb0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
-  %srdt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %sb0p, i32 %sdt_bf, <4 x float> %lams)
-  br label %sdt_r_fin
-sdt_r_dy:
-  %sdt_thp_r = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %sdt_th_r = load float, ptr %sdt_thp_r, align 4
-  %srdt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %sdt_tr_v, i32 0)
-  %srdt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %sdt_tr_v, ptr %srdt_d0_space, %struct.Vec3f %cr_dt_v, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %srdt_d = call <4 x float> @dtrans_apply_scale(<4 x float> %srdt_d0, ptr %mp, float %sdt_th_r)
-  br label %sdt_r_fin
-sdt_r_fin:
-  %srdt = phi <4 x float> [ %srdt_b, %sdt_r_bk ], [ %srdt_d, %sdt_r_dy ]
-  %ipir = call <4 x float> @spec_splat(float f0x3EA2F983)
-  %f_dtr = fmul <4 x float> %srdt, %ipir
-  %cp_r = call float @pbrt_cosine_hemisphere_pdf(float %dtz)
-  %pdf_dtr = fmul float %cp_r, %pr
-  %sra0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_dtr, 0
-  %sra1 = insertvalue %struct.BSDFSample %sra0, %struct.Vec3f %wir_dt, 1
-  %sra2 = insertvalue %struct.BSDFSample %sra1, float %pdf_dtr, 2
-  %sra3 = insertvalue %struct.BSDFSample %sra2, i32 1, 3
-  %sra4 = insertvalue %struct.BSDFSample %sra3, float 1.0, 4
-  br label %to_world
-sdt_t:
-  %zt = select i1 %wo_neg_dt, float %dtz, float %ndtz
-  %wit_dt = call %struct.Vec3f @pbrt_vec3_make(float %dtx, float %dty, float %zt)
-  %sdt_tb2 = and i32 %sdt_bf, 2
-  %sdt_t_isb = icmp ne i32 %sdt_tb2, 0
-  br i1 %sdt_t_isb, label %sdt_t_bk, label %sdt_t_dy
-sdt_t_bk:
-  %sb1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
-  %stdt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %sb1p, i32 %sdt_bf, <4 x float> %lams)
-  br label %sdt_t_fin
-sdt_t_dy:
-  %sdt_thp_t = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %sdt_th_t = load float, ptr %sdt_thp_t, align 4
-  %stdt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %sdt_tt_v, i32 1)
-  %stdt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %sdt_tt_v, ptr %stdt_d0_space, %struct.Vec3f %ct_dt_v, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %stdt_d = call <4 x float> @dtrans_apply_scale(<4 x float> %stdt_d0, ptr %mp, float %sdt_th_t)
-  br label %sdt_t_fin
-sdt_t_fin:
-  %stdt = phi <4 x float> [ %stdt_b, %sdt_t_bk ], [ %stdt_d, %sdt_t_dy ]
-  %ipit = call <4 x float> @spec_splat(float f0x3EA2F983)
-  %f_dtt = fmul <4 x float> %stdt, %ipit
-  %cp_t = call float @pbrt_cosine_hemisphere_pdf(float %dtz)
-  %pdf_dtt = fmul float %cp_t, %pt
-  %sta0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_dtt, 0
-  %sta1 = insertvalue %struct.BSDFSample %sta0, %struct.Vec3f %wit_dt, 1
-  %sta2 = insertvalue %struct.BSDFSample %sta1, float %pdf_dtt, 2
-  %sta3 = insertvalue %struct.BSDFSample %sta2, i32 2, 3
-  %sta4 = insertvalue %struct.BSDFSample %sta3, float 1.0, 4
+  %sr_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %st_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %dt_pr_f = call float @spec_max(<4 x float> %sr_dt_f)
+  %dt_pt_f = call float @spec_max(<4 x float> %st_dt_f)
+  %sample_dt = call %struct.BSDFSample @dtrans_sample(<4 x float> %sr_dt_f, <4 x float> %st_dt_f, float %dt_pr_f, float %dt_pt_f, float %woz, float %uc, %struct.Vec2f %u)
   br label %to_world
 
 s_cdiff:
@@ -5581,7 +5352,7 @@ scc_go:
   br label %to_world
 
 to_world:
-  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sra4, %sdt_r_fin ], [ %sta4, %sdt_t_fin ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
+  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sample_dt, %s_dtrans ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
   br i1 %local_sample, label %local_result, label %world_result
 local_result:
   ret %struct.BSDFSample %bs
@@ -5911,92 +5682,10 @@ p_dtrans:
   %dt_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %dt_bf = load i32, ptr %dt_bfp, align 4
   %woz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wo_w, %struct.Vec3f %ns)
-  %dt_b8 = and i32 %dt_bf, 8
-  %dt_is_bk = icmp ne i32 %dt_b8, 0
-  br i1 %dt_is_bk, label %p_dt_bk, label %p_dt_dyn
-
-p_dt_bk:
-  %dt_ep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
-  %dt_ev = load <4 x float>, ptr %dt_ep, align 4
-  %dt_pr_b = extractelement <4 x float> %dt_ev, i32 0
-  %dt_pt_b = extractelement <4 x float> %dt_ev, i32 1
-  %dt_tot_b = extractelement <4 x float> %dt_ev, i32 2
-  %dt_b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
-  %dt_b1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
-  %sr_dt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_b0p, i32 %dt_bf, <4 x float> %lams)
-  %st_dt_b = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_b1p, i32 %dt_bf, <4 x float> %lams)
-  br label %p_dt_store
-
-p_dt_dyn:
-  %dt_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
-  %dt_t1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 2
-  %dt_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
-  %dt_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
-  %dt_tr = load i32, ptr %dt_t0p, align 4
-  %dt_tt = load i32, ptr %dt_t1p, align 4
-  %dt_rgbr = load %struct.Vec3f, ptr %dt_r0p, align 4
-  %dt_rgbt = load %struct.Vec3f, ptr %dt_r1p, align 4
-  %cr_dt = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %dt_tr, %struct.Vec3f %dt_rgbr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %ct_dt = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %dt_tt, %struct.Vec3f %dt_rgbt, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %r0_raw = extractvalue %struct.Vec3f %cr_dt, 0
-  %r1_raw = extractvalue %struct.Vec3f %cr_dt, 1
-  %r2_raw = extractvalue %struct.Vec3f %cr_dt, 2
-  %t0_raw = extractvalue %struct.Vec3f %ct_dt, 0
-  %t1_raw = extractvalue %struct.Vec3f %ct_dt, 1
-  %t2_raw = extractvalue %struct.Vec3f %ct_dt, 2
-  %r0 = call float @clamp_nan_b(float %r0_raw, float 0.0, float 1.0)
-  %r1 = call float @clamp_nan_b(float %r1_raw, float 0.0, float 1.0)
-  %r2 = call float @clamp_nan_b(float %r2_raw, float 0.0, float 1.0)
-  %t0 = call float @clamp_nan_b(float %t0_raw, float 0.0, float 1.0)
-  %t1 = call float @clamp_nan_b(float %t1_raw, float 0.0, float 1.0)
-  %t2 = call float @clamp_nan_b(float %t2_raw, float 0.0, float 1.0)
-  %sra = fadd float %r0, %r1
-  %sr_sum = fadd float %sra, %r2
-  %sta = fadd float %t0, %t1
-  %st_sum = fadd float %sta, %t2
-  %dt_tot_d = fadd float %sr_sum, %st_sum
-  %dt_tok = fcmp ogt float %dt_tot_d, 0.0
-  %dt_pr_d0 = fdiv float %sr_sum, %dt_tot_d
-  %dt_pt_d0 = fdiv float %st_sum, %dt_tot_d
-  %dt_pr_d = select i1 %dt_tok, float %dt_pr_d0, float 0.0
-  %dt_pt_d = select i1 %dt_tok, float %dt_pt_d0, float 0.0
-  %dt_rb1 = and i32 %dt_bf, 1
-  %dt_r_isb = icmp ne i32 %dt_rb1, 0
-  br i1 %dt_r_isb, label %p_dt_r_bk, label %p_dt_r_dy
-p_dt_r_bk:
-  %dt_rb0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
-  %sr_dt_rb = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_rb0p, i32 %dt_bf, <4 x float> %lams)
-  br label %p_dt_chk_t
-p_dt_r_dy:
-  %dt_thp_r = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %dt_th_r = load float, ptr %dt_thp_r, align 4
-  %sr_dt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %dt_tr, i32 0)
-  %sr_dt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %dt_tr, ptr %sr_dt_d0_space, %struct.Vec3f %dt_rgbr, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %sr_dt_rd = call <4 x float> @dtrans_apply_scale(<4 x float> %sr_dt_d0, ptr %mp, float %dt_th_r)
-  br label %p_dt_chk_t
-p_dt_chk_t:
-  %sr_dt_d = phi <4 x float> [ %sr_dt_rb, %p_dt_r_bk ], [ %sr_dt_rd, %p_dt_r_dy ]
-  %dt_tb2 = and i32 %dt_bf, 2
-  %dt_t_isb = icmp ne i32 %dt_tb2, 0
-  br i1 %dt_t_isb, label %p_dt_t_bk, label %p_dt_t_dy
-p_dt_t_bk:
-  %dt_tb1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
-  %st_dt_tb = call <4 x float> @dtrans_eval_baked_poly4(ptr %dt_tb1p, i32 %dt_bf, <4 x float> %lams)
-  br label %p_dt_store
-p_dt_t_dy:
-  %dt_thp_t = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 10
-  %dt_th_t = load float, ptr %dt_thp_t, align 4
-  %st_dt_d0_space = call ptr @pbrt_material_rgb_space(ptr %mp, ptr %textures, i32 %dt_tt, i32 1)
-  %st_dt_d0 = call <4 x float> @pbrt_texture_albedo(ptr %textures, i32 %dt_tt, ptr %st_dt_d0_space, %struct.Vec3f %dt_rgbt, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, <4 x float> %lams)
-  %st_dt_td = call <4 x float> @dtrans_apply_scale(<4 x float> %st_dt_d0, ptr %mp, float %dt_th_t)
-  br label %p_dt_store
-
-p_dt_store:
-  %dt_pr_f = phi float [ %dt_pr_b, %p_dt_bk ], [ %dt_pr_d, %p_dt_t_bk ], [ %dt_pr_d, %p_dt_t_dy ]
-  %dt_pt_f = phi float [ %dt_pt_b, %p_dt_bk ], [ %dt_pt_d, %p_dt_t_bk ], [ %dt_pt_d, %p_dt_t_dy ]
-  %dt_tot_f = phi float [ %dt_tot_b, %p_dt_bk ], [ %dt_tot_d, %p_dt_t_bk ], [ %dt_tot_d, %p_dt_t_dy ]
-  %sr_dt_f = phi <4 x float> [ %sr_dt_b, %p_dt_bk ], [ %sr_dt_d, %p_dt_t_bk ], [ %sr_dt_d, %p_dt_t_dy ]
-  %st_dt_f = phi <4 x float> [ %st_dt_b, %p_dt_bk ], [ %st_dt_tb, %p_dt_t_bk ], [ %st_dt_td, %p_dt_t_dy ]
+  %sr_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %st_dt_f = call <4 x float> @dtrans_lobe(ptr %mp, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams)
+  %dt_pr_f = call float @spec_max(<4 x float> %sr_dt_f)
+  %dt_pt_f = call float @spec_max(<4 x float> %st_dt_f)
   %dt_k_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 0
   %dt_bf_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 1
   %dt_f0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 2
@@ -6004,7 +5693,7 @@ p_dt_store:
   %dt_wo_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 5
   %dt_s0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 8
   %dt_s1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 9
-  %dt_wo_v = call %struct.Vec3f @pbrt_vec3_make(float %woz_dt, float %dt_tot_f, float 0.0)
+  %dt_wo_v = call %struct.Vec3f @pbrt_vec3_make(float %woz_dt, float 0.0, float 0.0)
   store i32 3, ptr %dt_k_p, align 4
   store i32 %dt_bf, ptr %dt_bf_p, align 4
   store float %dt_pr_f, ptr %dt_f0_p, align 4
@@ -6230,7 +5919,6 @@ entry:
   %out = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 5
   switch i32 %kind, label %project [ i32 0, label %diffuse i32 3, label %diffuse ]
 diffuse:
-  ; The other two components hold material state for diffuse transmission.
   %z = call float @pbrt_vec3_dot(%struct.Vec3f %wo_w, %struct.Vec3f %ns)
   store float %z, ptr %out, align 4
   ret void
@@ -6279,7 +5967,6 @@ pf_dtrans:
   %dt_wo_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 5
   %dt_wo_v = load %struct.Vec3f, ptr %dt_wo_p, align 4
   %woz_dt = extractvalue %struct.Vec3f %dt_wo_v, 0
-  %tot_dt = extractvalue %struct.Vec3f %dt_wo_v, 1
   %wiz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wi_w, %struct.Vec3f %ns)
   %pz_dt = fmul float %woz_dt, %wiz_dt
   %sh_dt = fcmp ogt float %pz_dt, 0.0
@@ -6295,12 +5982,7 @@ pf_dt_p:
   %dt_f1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 3
   %dt_pr = load float, ptr %dt_f0_p, align 4
   %dt_pt = load float, ptr %dt_f1_p, align 4
-  %dt_tok = fcmp ogt float %tot_dt, 0.0
-  %dt_wt = select i1 %sh_dt, float %dt_pr, float %dt_pt
-  %dt_aci = call float @llvm.fabs.f32(float %wiz_dt)
-  %dt_cp = call float @pbrt_cosine_hemisphere_pdf(float %dt_aci)
-  %dt_p0 = fmul float %dt_wt, %dt_cp
-  %dt_pf = select i1 %dt_tok, float %dt_p0, float 0.0
+  %dt_pf = call float @dtrans_pdf(float %dt_pr, float %dt_pt, i1 %sh_dt, float %wiz_dt)
   store float %dt_pf, ptr %out_pdf, align 4
   br label %pf_dt_ret
 pf_dt_ret:
@@ -6458,10 +6140,6 @@ pp_dtrans:
   %dt_wo_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 5
   %dt_wo_v = load %struct.Vec3f, ptr %dt_wo_p, align 4
   %woz_dt = extractvalue %struct.Vec3f %dt_wo_v, 0
-  %tot_dt = extractvalue %struct.Vec3f %dt_wo_v, 1
-  %tot_bad = fcmp ule float %tot_dt, 0.0
-  br i1 %tot_bad, label %p_zero, label %pp_dt_ok
-pp_dt_ok:
   %dt_f0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 2
   %dt_f1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 3
   %pr_dt = load float, ptr %dt_f0_p, align 4
@@ -6469,10 +6147,7 @@ pp_dt_ok:
   %wiz_dt = call float @pbrt_vec3_dot(%struct.Vec3f %wi_w, %struct.Vec3f %ns)
   %pz_dt = fmul float %woz_dt, %wiz_dt
   %sh_dt = fcmp ogt float %pz_dt, 0.0
-  %wt_dt = select i1 %sh_dt, float %pr_dt, float %pt_dt
-  %aci_dt = call float @llvm.fabs.f32(float %wiz_dt)
-  %cp_dt = call float @pbrt_cosine_hemisphere_pdf(float %aci_dt)
-  %res_dt = fmul float %wt_dt, %cp_dt
+  %res_dt = call float @dtrans_pdf(float %pr_dt, float %pt_dt, i1 %sh_dt, float %wiz_dt)
   ret float %res_dt
 
 load_frame:
@@ -6599,43 +6274,24 @@ ps_dtrans:
   %dt_wo_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 5
   %dt_wo_v = load %struct.Vec3f, ptr %dt_wo_p, align 4
   %woz_dt = extractvalue %struct.Vec3f %dt_wo_v, 0
-  %tot_dt = extractvalue %struct.Vec3f %dt_wo_v, 1
-  %tot_bad = fcmp ule float %tot_dt, 0.0
-  br i1 %tot_bad, label %s_empty, label %ps_dt_go
-ps_dt_go:
   %dt_f0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 2
   %dt_f1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 3
-  %pr_dt = load float, ptr %dt_f0_p, align 4
-  %pt_dt = load float, ptr %dt_f1_p, align 4
-  %fr_dt = call %struct.Frame @pbrt_shading_frame(%struct.Vec3f %dpdu, %struct.Vec3f %ns)
-  %wi_dt0 = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u)
-  %dtx = extractvalue %struct.Vec3f %wi_dt0, 0
-  %dty = extractvalue %struct.Vec3f %wi_dt0, 1
-  %dtz = extractvalue %struct.Vec3f %wi_dt0, 2
-  %ndtz = fneg float %dtz
-  %do_r = fcmp olt float %uc, %pr_dt
-  %wo_neg_dt = fcmp olt float %woz_dt, 0.0
+  %dt_pr_f = load float, ptr %dt_f0_p, align 4
+  %dt_pt_f = load float, ptr %dt_f1_p, align 4
   %dt_s0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 8
   %dt_s1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 9
-  %zr = select i1 %wo_neg_dt, float %ndtz, float %dtz
-  %zt = select i1 %wo_neg_dt, float %dtz, float %ndtz
-  %z_sel = select i1 %do_r, float %zr, float %zt
-  %wi_dtl = call %struct.Vec3f @pbrt_vec3_make(float %dtx, float %dty, float %z_sel)
-  %wi_dtw = call %struct.Vec3f @pbrt_bsdf_from_local(%struct.Frame %fr_dt, %struct.Vec3f %wi_dtl)
-  %dt_sp_p = select i1 %do_r, ptr %dt_s0_p, ptr %dt_s1_p
-  %dt_sp = load <4 x float>, ptr %dt_sp_p, align 16
-  %ipi_dt = call <4 x float> @spec_splat(float f0x3EA2F983)
-  %f_dt = fmul <4 x float> %dt_sp, %ipi_dt
-  %cp_dt = call float @pbrt_cosine_hemisphere_pdf(float %dtz)
-  %prob_dt = select i1 %do_r, float %pr_dt, float %pt_dt
-  %pdf_dt = fmul float %cp_dt, %prob_dt
-  %fl_dt = select i1 %do_r, i32 1, i32 2
-  %sdt0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_dt, 0
-  %sdt1 = insertvalue %struct.BSDFSample %sdt0, %struct.Vec3f %wi_dtw, 1
-  %sdt2 = insertvalue %struct.BSDFSample %sdt1, float %pdf_dt, 2
-  %sdt3 = insertvalue %struct.BSDFSample %sdt2, i32 %fl_dt, 3
-  %sdt4 = insertvalue %struct.BSDFSample %sdt3, float 1.0, 4
-  ret %struct.BSDFSample %sdt4
+  %sr_dt_f = load <4 x float>, ptr %dt_s0_p, align 16
+  %st_dt_f = load <4 x float>, ptr %dt_s1_p, align 16
+  %sample_dt = call %struct.BSDFSample @dtrans_sample(<4 x float> %sr_dt_f, <4 x float> %st_dt_f, float %dt_pr_f, float %dt_pt_f, float %woz_dt, float %uc, %struct.Vec2f %u)
+  %flags_dt = extractvalue %struct.BSDFSample %sample_dt, 3
+  %empty_dt = icmp eq i32 %flags_dt, 0
+  br i1 %empty_dt, label %s_empty, label %ps_dt_world
+ps_dt_world:
+  %fr_dt = call %struct.Frame @pbrt_shading_frame(%struct.Vec3f %dpdu, %struct.Vec3f %ns)
+  %dir_dt = extractvalue %struct.BSDFSample %sample_dt, 1
+  %wi_dt = call %struct.Vec3f @pbrt_bsdf_from_local(%struct.Frame %fr_dt, %struct.Vec3f %dir_dt)
+  %res_dt = insertvalue %struct.BSDFSample %sample_dt, %struct.Vec3f %wi_dt, 1
+  ret %struct.BSDFSample %res_dt
 
 load_frame:
   %fr_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 4

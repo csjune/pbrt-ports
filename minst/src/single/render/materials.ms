@@ -1624,39 +1624,6 @@ pub fn hair_value(ap4: usize, mp4: rec.F32x4, np4: rec.F32x4, wiz: f32) -> rec.F
     return vec.fdiv_f32x4(sum, vden)
 }
 
-pub fn dtrans_eval_baked_poly4(poly_p: usize, bflags: i32, lams: rec.F32x4) -> rec.F32x4 {
-    let poly: rec.F32x4 = codec.read_f32x4(poly_p)
-    let s0: rec.F32x4 = spectrum.rgb_poly4_eval(poly, lams)
-    if !((bflags & 4) != 0) {
-        return s0
-    }
-    let one4: rec.F32x4 = spec_splat(1.0 as f32)
-    let s1: rec.F32x4 = vec.select_f32x4(vec.ogt_f32x4_to_flagx4(s0, one4), one4, s0)
-    return s1
-}
-
-pub fn dtrans_apply_scale(s0: rec.F32x4, mp: usize, f10_val: f32) -> rec.F32x4 {
-    let has_sc: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE2)
-    if has_sc != 1 {
-        return s0
-    }
-    if f10_val == 1.0 as f32 {
-        return s0
-    }
-    let sc_cl: f32 = clamp_nan_b(f10_val, 0.0 as f32, 3.4028235e38 as f32)
-    if sc_cl <= 0.0 as f32 {
-        return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-    }
-    let vsc: rec.F32x4 = spec_splat(sc_cl)
-    let s1: rec.F32x4 = vec.fmul_f32x4(s0, vsc)
-    if !(sc_cl > 1.0 as f32) {
-        return s1
-    }
-    let one4: rec.F32x4 = spec_splat(1.0 as f32)
-    let s2: rec.F32x4 = vec.select_f32x4(vec.ogt_f32x4_to_flagx4(s1, one4), one4, s1)
-    return s2
-}
-
 pub fn mat_eval_albedo_r2(mp: usize, bflags: i32, lams: rec.F32x4) -> rec.F32x4 {
     if (bflags & 4) != 0 {
         let poly: rec.F32x4 = codec.read_f32x4(mp + layout.PBRT_MATERIAL_BAKED2)

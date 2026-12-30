@@ -837,6 +837,10 @@ def integrators():
             options = f'"bool cossample" {cosine} "float maxdistance" {distance}'
             scene = room(integrator='ambientocclusion').replace('"integer maxdepth" 6', options)
             yield Case(f'integrator/ao/{cosine}/{distance}', scene, (4, 37), replay=True)
+            # Ordinary surfaces need no BSDF construction for occlusion.
+            # A force-diffuse rho sample would shift the hemisphere draw.
+            yield Case(f'integrator/ao/{cosine}/{distance}/diffuse', scene, (4, 37),
+                       ('--force-diffuse',), replay=True)
             # ACES uses D60. Its normalization includes the rounding of the
             # sampled illuminant's photometric integral.
             aces = 'ColorSpace "aces2065-1"\n' + scene

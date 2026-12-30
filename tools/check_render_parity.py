@@ -213,6 +213,11 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             check(f'{label} replay (4 threads)', image, saved)
                         else:
                             check(stage, image, frame(exe, 4))
+                if case.name.startswith('integrator/ao/') and '--force-diffuse' in case.flags:
+                    other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
+                    for exe, image, label in results:
+                        stage = f'{label} AO material independence'
+                        check(stage, image, frame(exe, flags=other_flags))
                 if case.name.startswith('integrator/sppm/') and '--force-diffuse' in case.flags:
                     other_flags = tuple(f for f in case.flags if f != '--force-diffuse')
                     for exe, image, label in results:

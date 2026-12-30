@@ -26,7 +26,7 @@ class CaseTests(unittest.TestCase):
             self.assertEqual(len(keys), len(bank))
             self.assertEqual(len({(c.text, c.files, c.flags, c.seeds) for c in bank}), len(bank))
             self.assertEqual(Counter(c.name.split('/')[0] for c in bank), {
-                'media': 112, 'nanovdb': 2, 'integrator': 39, 'photon-grid': 12, 'preview': 4,
+                'media': 112, 'nanovdb': 2, 'integrator': 43, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 64,
                 'texture': 147,
                 'sampler': 36, 'seed': 36,
@@ -193,6 +193,11 @@ class CaseTests(unittest.TestCase):
         for cosine in ('true', 'false'):
             for distance in ('0.25', '8'):
                 name = f'integrator/ao/{cosine}/{distance}'
+                forced = bank[name + '/diffuse']
+                self.assertEqual(forced.text, bank[name].text)
+                self.assertEqual(forced.seeds, bank[name].seeds)
+                self.assertEqual(forced.flags, ('--force-diffuse',))
+                self.assertTrue(forced.replay)
                 aces = bank[name + '/aces']
                 self.assertEqual(aces.text, 'ColorSpace "aces2065-1"\n' + bank[name].text)
                 self.assertTrue(aces.replay)

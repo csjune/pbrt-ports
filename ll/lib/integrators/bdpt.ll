@@ -1370,7 +1370,7 @@ le_spot:
 le_distant:
   %wi_d = load %struct.Vec3f, ptr %f4, align 4 ; points toward distant light
   %rad_d0 = load float, ptr %f6, align 4
-  %rad_d_ok = fcmp ogt float %rad_d0, f0x38D1B717
+  %rad_d_ok = fcmp ogt float %rad_d0, 0.0
   %rad_d = select i1 %rad_d_ok, float %rad_d0, float 1.0
   %ctr_d = load %struct.Vec3f, ptr %f14, align 4
   %fr_d = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_d)
@@ -1461,7 +1461,7 @@ sky_disk:
   %L_u = phi <4 x float> [ %l_ui, %le_unif_inf ], [ %l_ptl, %le_portal ]
   %pdir_u = phi float [ f0x3DA2F983, %le_unif_inf ], [ %pd_portal, %le_portal ]
   %rad_u0 = load float, ptr %f6, align 4
-  %rad_u_ok = fcmp ogt float %rad_u0, f0x38D1B717
+  %rad_u_ok = fcmp ogt float %rad_u0, 0.0
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
   %ctr_u = load %struct.Vec3f, ptr %f14, align 4
   %ndir_u = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dir_u)
@@ -1495,7 +1495,7 @@ li_ok:
   %wi_i = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_i, %struct.Vec3f %wl_i)
   %dir_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_i) ; points into scene
   %rad_i0 = load float, ptr %f6, align 4
-  %rad_i_ok = fcmp ogt float %rad_i0, f0x38D1B717
+  %rad_i_ok = fcmp ogt float %rad_i0, 0.0
   %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
   %ctr_i = load %struct.Vec3f, ptr %f14, align 4
   %fr_i = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_i)
@@ -1642,10 +1642,11 @@ p_spot:
 
 p_distant:
   %rad_d0 = load float, ptr %f6, align 4
-  %rad_d_ok = fcmp ogt float %rad_d0, f0x38D1B717
+  %rad_d_ok = fcmp ogt float %rad_d0, 0.0
   %rad_d = select i1 %rad_d_ok, float %rad_d0, float 1.0
-  %r2_d = fmul float %rad_d, %rad_d
-  %pr2_d = fmul float f0x40490FDB, %r2_d
+  ; DistantLight::PDF_Le uses Pi * r * r, unlike SampleLe.
+  %pr_d = fmul float f0x40490FDB, %rad_d
+  %pr2_d = fmul float %pr_d, %rad_d
   %pp_d = fdiv float 1.0, %pr2_d
   store float %pp_d, ptr %out_pdf_pos, align 4
   store float 0.0, ptr %out_pdf_dir, align 4
@@ -1682,7 +1683,7 @@ p_unif_inf:
 p_sky:
   %dir_pdf = phi float [ %pd_sky, %p_portal ], [ f0x3DA2F983, %p_unif_inf ]
   %rad_u0 = load float, ptr %f6, align 4
-  %rad_u_ok = fcmp ogt float %rad_u0, f0x38D1B717
+  %rad_u_ok = fcmp ogt float %rad_u0, 0.0
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
   %r2_u = fmul float %rad_u, %rad_u
   %pr2_u = fmul float f0x40490FDB, %r2_u
@@ -1693,7 +1694,7 @@ p_sky:
 
 p_img_inf:
   %rad_i0 = load float, ptr %f6, align 4
-  %rad_i_ok = fcmp ogt float %rad_i0, f0x38D1B717
+  %rad_i_ok = fcmp ogt float %rad_i0, 0.0
   %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
   %pc2_i = load ptr, ptr %f12, align 8
   %r2_i = fmul float %rad_i, %rad_i
@@ -2233,8 +2234,8 @@ do_inf:
   %ctr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.5)
   %diag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx, %struct.Vec3f %ctr)
   %rad0 = call float @pbrt_vec3_len(%struct.Vec3f %diag)
-  %rad_gt1 = fcmp ogt float %rad0, 1.0
-  %rad1 = select i1 %rad_gt1, float %rad0, float 1.0
+  %rad_positive = fcmp ogt float %rad0, 0.0
+  %rad1 = select i1 %rad_positive, float %rad0, float 1.0
   %frad = fsub float %rad1, %rad1
   %rad_bad = fcmp une float %frad, 0.0
   %def_rad = or i1 %wb_empty, %rad_bad

@@ -538,7 +538,7 @@ fn vertexPdfLight(
     var pdf: Float = 0.0;
     if (v.is_infinite_light) {
         const r = bdptSceneRadius(scene);
-        pdf = 1.0 / (types.pi * r * r);
+        pdf = 1.0 / (types.pi * (r * r));
     } else if (vertexIsOnSurface(v)) {
         const lid = if (v.kind == .light) v.light_idx else v.area_light_id;
         if (lid < 0 or @as(usize, @intCast(lid)) >= scene.lights.len) return 0.0;

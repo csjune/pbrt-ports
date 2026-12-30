@@ -2403,7 +2403,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         out.L = spec_splat(l->scale) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
         out.ray = ray_make(ro, v3_neg(w), time, -1);
         out.p_light = ro;
-        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         out.pdf_dir = PBRT_F(1.0);
         out.valid = true;
         return out;
@@ -2489,7 +2489,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         out.L = spec_splat(l->scale) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
         out.ray = ray_make(ro, w, time, -1);
         out.p_light = ro;
-        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         out.pdf_dir = pbrt_uniform_sphere_pdf();
         out.valid = true;
         return out;
@@ -2510,7 +2510,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         out.L = image_inf_sample_le(l, uv, cell, swl);
         out.ray = ray_make(ro, w, time, -1);
         out.p_light = ro;
-        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         out.pdf_dir = map_pdf / (PBRT_F(4.0) * PBRT_PI);
         out.valid = true;
         return out;
@@ -2533,7 +2533,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         out.L = portal_image_lookup(l, uv, swl);
         out.ray = ray_make(ro, w, time, -1);
         out.p_light = ro;
-        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        out.pdf_pos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         out.pdf_dir = map_pdf / duv_dw;
         out.valid = true;
         return out;
@@ -2615,6 +2615,7 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
         pdir = pbrt_uniform_sphere_pdf();
         break;
     case PBRT_LIGHT_DISTANT:
+        // CPU DistantLight::PDF_Le multiplies left to right even though SampleLe squares the radius first.
         ppos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
         pdir = PBRT_F(0.0);
         break;
@@ -2653,12 +2654,12 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
         break;
     }
     case PBRT_LIGHT_UNIFORM_INFINITE:
-        ppos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        ppos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         pdir = pbrt_uniform_sphere_pdf();
         break;
     case PBRT_LIGHT_IMAGE_INFINITE: {
         Vec3f wl = v3_neg(v3_norm(xf_inv_vec(&l->render_from_light, ray.d)));
-        ppos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+        ppos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
         pdir = pbrt_pc2d_pdf(&l->distrib, pbrt_equal_area_sphere_to_square(wl)) / (PBRT_F(4.0) * PBRT_PI);
         break;
     }
@@ -2668,7 +2669,7 @@ void pbrt_light_pdf_le_inf(const PbrtLight *l, Ray ray,
         Vec2f uv;
         if (portal_image_from_render(l, w, &uv, &duv_dw) && duv_dw > PBRT_F(0.0)) {
             Bounds2f full = { { PBRT_F(0.0), PBRT_F(0.0) }, { PBRT_F(1.0), PBRT_F(1.0) } };
-            ppos = PBRT_F(1.0) / (PBRT_PI * l->scene_radius * l->scene_radius);
+            ppos = PBRT_F(1.0) / (PBRT_PI * (l->scene_radius * l->scene_radius));
             pdir = pbrt_wpc2d_pdf(&l->portal_distrib, uv, full) / duv_dw;
         }
         break;

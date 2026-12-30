@@ -320,6 +320,21 @@ fn test_p7_unit() {
     let pd_l: f32 = mem.load_f32(pdf_dir)
     let adpl: f32 = ffi.fabs_f32(le_pd - pd_l)
     p7_chk(adpl < 1e-5 as f32)
+    // Radius 65 * 2^-21 separates Pi * (r * r) from (Pi * r) * r.
+    let r_small = 65.0 as f32 / 2097152.0 as f32
+    let pi = 3.141592653589793 as f32
+    let disk_density = 1.0 as f32 / (pi * (r_small * r_small))
+    mem.store_f32(lt + layout.PBRT_LIGHT_P0, r_small)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 4)
+    p7_chk(bdpt.light_sample_le(lt, 0, u, u, 0.5, swl.lambda, les) != 0)
+    p7_chk(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == disk_density)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    p7_chk(mem.load_f32(pdf_pos) == disk_density)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 2)
+    p7_chk(bdpt.light_sample_le(lt, 0, u, u, 0.5, swl.lambda, les) != 0)
+    p7_chk(mem.load_f32(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == disk_density)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    p7_chk(mem.load_f32(pdf_pos) == 1.0 as f32 / (pi * r_small * r_small))
     let inv: f32 = mlt.mlt_erf_inv(-0.7553954 as f32)
     p7_chk(inv == -0.82275724 as f32)
     mlt.mlt_sampler_init(ms, 42, 1, 0.01 as f32, 0.0 as f32, 3)

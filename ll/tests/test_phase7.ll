@@ -657,6 +657,40 @@ entry:
   %c12 = fcmp olt float %adpl, f0x3727C5AC ; 1e-5
   call void @p7_chk(i1 %c12)
 
+  ; Radius 65 * 2^-21 is below 1e-4 and distinguishes the two products.
+  %lr = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
+  %r_small = fdiv float 65.0, 2097152.0
+  store float %r_small, ptr %lr, align 4
+  %r_sq = fmul float %r_small, %r_small
+  %light_area = fmul float f0x40490FDB, %r_sq
+  %disk_density = fdiv float 1.0, %light_area
+  %le_pp_p = getelementptr %struct.LightLeSample, ptr %les, i64 0, i32 4
+  store i32 4, ptr %lf0, align 4
+  %sky_ok = call i32 @pbrt_light_sample_le(ptr %lt, ptr null, %struct.Vec2f %u, %struct.Vec2f %u, float 0.5, <4 x float> %lams, ptr %les)
+  %sky_sampled = icmp eq i32 %sky_ok, 1
+  call void @p7_chk(i1 %sky_sampled)
+  %sky_pp = load float, ptr %le_pp_p, align 4
+  %sky_pos_ok = fcmp oeq float %sky_pp, %disk_density
+  call void @p7_chk(i1 %sky_pos_ok)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  %sky_pdf = load float, ptr %pdf_pos, align 4
+  %sky_eval_ok = fcmp oeq float %sky_pdf, %disk_density
+  call void @p7_chk(i1 %sky_eval_ok)
+  store i32 2, ptr %lf0, align 4
+  %dist_ok = call i32 @pbrt_light_sample_le(ptr %lt, ptr null, %struct.Vec2f %u, %struct.Vec2f %u, float 0.5, <4 x float> %lams, ptr %les)
+  %dist_sampled = icmp eq i32 %dist_ok, 1
+  call void @p7_chk(i1 %dist_sampled)
+  %dist_pp = load float, ptr %le_pp_p, align 4
+  %dist_pos_ok = fcmp oeq float %dist_pp, %disk_density
+  call void @p7_chk(i1 %dist_pos_ok)
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  %dist_pdf = load float, ptr %pdf_pos, align 4
+  %sky_pr = fmul float f0x40490FDB, %r_small
+  %sky_prr = fmul float %sky_pr, %r_small
+  %dist_ref = fdiv float 1.0, %sky_prr
+  %dist_eval_ok = fcmp oeq float %dist_pdf, %dist_ref
+  call void @p7_chk(i1 %dist_eval_ok)
+
   ; CPU v4 ErfInv(2u-1): seed 1, chain 1, proposal 1555, primary dimension 5.
   ; Check mutation rounding independently of the BDPT light origin.
   %inv = call float @pbrt_mlt_erf_inv(float f0xBF416198)

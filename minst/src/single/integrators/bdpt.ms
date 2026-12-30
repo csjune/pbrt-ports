@@ -560,7 +560,7 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
         2 => {
             let wi_d: rec.Vec3f = codec.read_vec3f(f4)
             let rad_d0: f32 = mem.load_f32(f6)
-            let rad_d: f32 = if rad_d0 > 0.0001 as f32 { rad_d0 } else { 1.0 as f32 }
+            let rad_d: f32 = if rad_d0 > 0.0 as f32 { rad_d0 } else { 1.0 as f32 }
             let ctr_d: rec.Vec3f = codec.read_vec3f(f14)
             let fr_d: rec.Frame = linalg_shims.frame_from_unit_z(wi_d)
             let cd_d: rec.Vec2f = sampling.sample_uniform_disk_concentric(u1)
@@ -653,7 +653,7 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
                     let wi_i: rec.Vec3f = linalg_shims.mat4_apply_vec(f1 + layout.TRANSFORM_MATRIX, wl_i)
                     let dir_i: rec.Vec3f = linalg_shims.vec3_neg(wi_i)
                     let rad_i0: f32 = mem.load_f32(f6)
-                    let rad_i: f32 = if rad_i0 > 0.0001 as f32 { rad_i0 } else { 1.0 as f32 }
+                    let rad_i: f32 = if rad_i0 > 0.0 as f32 { rad_i0 } else { 1.0 as f32 }
                     let ctr_i: rec.Vec3f = codec.read_vec3f(f14)
                     let fr_i: rec.Frame = linalg_shims.frame_from_unit_z(wi_i)
                     let cd_i: rec.Vec2f = sampling.sample_uniform_disk_concentric(u2)
@@ -794,7 +794,7 @@ pub fn light_sample_le(light: usize, meshes: usize, u1: rec.Vec2f, u2: rec.Vec2f
     }
     if visit_sky_disk {
         let rad_u0: f32 = mem.load_f32(f6)
-        let rad_u: f32 = if rad_u0 > 0.0001 as f32 { rad_u0 } else { 1.0 as f32 }
+        let rad_u: f32 = if rad_u0 > 0.0 as f32 { rad_u0 } else { 1.0 as f32 }
         let ctr_u: rec.Vec3f = codec.read_vec3f(f14)
         let ndir_u: rec.Vec3f = linalg_shims.vec3_neg(dir_u)
         let fr_u: rec.Frame = linalg_shims.frame_from_unit_z(ndir_u)
@@ -866,8 +866,8 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
         }
         2 => {
             let rad_d0: f32 = mem.load_f32(f6)
-            let rad_d: f32 = if rad_d0 > 0.0001 as f32 { rad_d0 } else { 1.0 as f32 }
-            mem.store_f32(out_pdf_pos, 1.0 as f32 / (3.1415927 as f32 * (rad_d * rad_d)))
+            let rad_d: f32 = if rad_d0 > 0.0 as f32 { rad_d0 } else { 1.0 as f32 }
+            mem.store_f32(out_pdf_pos, 1.0 as f32 / (3.1415927 as f32 * rad_d * rad_d))
             mem.store_f32(out_pdf_dir, 0.0 as f32)
             return
         }
@@ -896,7 +896,7 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
         }
         5 => {
             let rad_i0: f32 = mem.load_f32(f6)
-            let rad_i: f32 = if rad_i0 > 0.0001 as f32 { rad_i0 } else { 1.0 as f32 }
+            let rad_i: f32 = if rad_i0 > 0.0 as f32 { rad_i0 } else { 1.0 as f32 }
             let pc2_i: usize = mem.load_usize(f12)
             let pp_i: f32 = 1.0 as f32 / (3.1415927 as f32 * (rad_i * rad_i))
             if pc2_i == 0 {
@@ -964,7 +964,7 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
     }
     if visit_p_sky {
         let rad_u0: f32 = mem.load_f32(f6)
-        let rad_u: f32 = if rad_u0 > 0.0001 as f32 { rad_u0 } else { 1.0 as f32 }
+        let rad_u: f32 = if rad_u0 > 0.0 as f32 { rad_u0 } else { 1.0 as f32 }
         mem.store_f32(out_pdf_pos, 1.0 as f32 / (3.1415927 as f32 * (rad_u * rad_u)))
         mem.store_f32(out_pdf_dir, dir_pdf)
         return
@@ -1290,7 +1290,7 @@ fn vertex_pdf_light(sc: usize, cur: usize, next: usize) -> f32 {
         let ctr: rec.Vec3f = linalg_shims.vec3_scale(sum, 0.5 as f32)
         let diag: rec.Vec3f = linalg_shims.vec3_sub(mx, ctr)
         let rad0: f32 = linalg_shims.vec3_len(diag)
-        let rad1: f32 = if rad0 > 1.0 as f32 { rad0 } else { 1.0 as f32 }
+        let rad1: f32 = if rad0 > 0.0 as f32 { rad0 } else { 1.0 as f32 }
         let rad: f32 = if wb_empty || !((rad1 - rad1) == 0.0 as f32) { 1.0 as f32 } else { rad1 }
         let pdf_inf: f32 = 1.0 as f32 / (3.1415927 as f32 * (rad * rad))
         pdf0 = pdf_inf

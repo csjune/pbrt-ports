@@ -440,7 +440,7 @@ static Float vertex_pdf_light(const PbrtScene *scene, const PbrtBDPTVertex *v,
     Float pdf = PBRT_F(0.0);
     if (v->is_infinite_light) {
         Float r = bdpt_scene_radius(scene);
-        pdf = PBRT_F(1.0) / (PBRT_PI * r * r);
+        pdf = PBRT_F(1.0) / (PBRT_PI * (r * r));
     } else if (vertex_is_on_surface(v)) {
         i32 lid = (v->kind == BDPT_VERTEX_LIGHT) ? v->light_idx : v->area_light_id;
         if (lid < 0 || lid >= scene->n_lights) return PBRT_F(0.0);

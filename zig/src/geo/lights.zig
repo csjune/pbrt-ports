@@ -2218,13 +2218,14 @@ pub const DistantLight = struct {
             .L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl),
             .ray = Ray.init(ro, w.neg(), time, -1),
             .p_light = ro,
-            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = 1.0,
             .valid = true,
         };
     }
 
     pub inline fn pdfLeInf(self: *const DistantLight) LightPdfLe {
+        // CPU DistantLight::PDF_Le multiplies left to right even though SampleLe squares the radius first.
         return .{
             .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
             .pdf_dir = 0.0,
@@ -2805,7 +2806,7 @@ pub const UniformInfiniteLight = struct {
             .L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl),
             .ray = Ray.init(ro, w, time, -1),
             .p_light = ro,
-            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = samp.uniformSpherePdf(),
             .valid = true,
         };
@@ -2813,7 +2814,7 @@ pub const UniformInfiniteLight = struct {
 
     pub inline fn pdfLeInf(self: *const UniformInfiniteLight) LightPdfLe {
         return .{
-            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = samp.uniformSpherePdf(),
         };
     }
@@ -2986,7 +2987,7 @@ pub const ImageInfiniteLight = struct {
         out.L = self.evalSampledUv(uv, cell, swl);
         out.ray = Ray.init(ro, w, time, -1);
         out.p_light = ro;
-        out.pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius);
+        out.pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius));
         out.pdf_dir = map_pdf / (4.0 * types.pi);
         out.valid = true;
         return out;
@@ -2995,7 +2996,7 @@ pub const ImageInfiniteLight = struct {
     pub fn pdfLeInf(self: *const ImageInfiniteLight, ray: Ray) LightPdfLe {
         const wl = self.render_from_light.applyInvVec(ray.d).norm().neg();
         return .{
-            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) / (4.0 * types.pi),
         };
     }
@@ -3266,7 +3267,7 @@ pub const PortalImageInfiniteLight = struct {
         out.L = self.imageLookup(sampled.p, swl);
         out.ray = Ray.init(ro, w, time, -1);
         out.p_light = ro;
-        out.pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius);
+        out.pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius));
         out.pdf_dir = sampled.pdf / rd.duv_dw;
         out.valid = true;
         return out;
@@ -3278,7 +3279,7 @@ pub const PortalImageInfiniteLight = struct {
         if (!(mapped.duv_dw > 0.0)) return .{};
         const full = Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) };
         return .{
-            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_pos = 1.0 / (types.pi * (self.scene_radius * self.scene_radius)),
             .pdf_dir = self.portal_distrib.pdf(mapped.uv, full) / mapped.duv_dw,
         };
     }
@@ -4651,6 +4652,24 @@ test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
     }
     try t.expectEqual(@as(Float, 0.0), wpc.pdf(Vec2.init(0.05, 0.05), win));
     try t.expect(wpc.windowDensity(Vec2.init(0.05, 0.05), win) > 0.0);
+}
+
+test "light disk position PDF uses the exact scene radius" {
+    const swl = spec.sampleVisibleWavelengths(0.51);
+    // This radius distinguishes Pi * (r * r) from (Pi * r) * r in FP32 and FP64.
+    const r: Float = 0x1.04p-15;
+    const pdf = 1.0 / (types.pi * (r * r));
+    const bounds = Bounds3.init(Vec3.init(-r, 0, 0), Vec3.init(r, 0, 0));
+    const white = SpecParam.constant(1);
+    for ([_]bool{ false, true }) |distant| {
+        var light = if (distant) Light.initDistant(Transform.identity(), white, 1) else Light.initUniformInfinite(Transform.identity(), white, 1);
+        defer light.deinit(std.testing.allocator);
+        light.preprocess(bounds);
+        const le = light.sampleLe(Vec2.init(0.25, 0.75), Vec2.init(0.5, 0.5), &swl, 0, null, null);
+        try std.testing.expect(le.valid);
+        try std.testing.expectEqual(pdf, le.pdf_pos);
+        try std.testing.expectEqual(if (distant) 1.0 / (types.pi * r * r) else pdf, light.pdfLeInf(le.ray).pdf_pos);
+    }
 }
 
 test "Point, Distant, Spot, Projection, Goniometric lights" {

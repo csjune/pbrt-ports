@@ -1357,6 +1357,30 @@ static void test_projection_goniometric_lights(void) {
  * 8. UniformInfiniteLight (4 * pi^2 * R^2 Power Parity!)
  * ============================================================================ */
 
+/* Both the light disk and its position density depend on the exact bound.
+ * This radius separates Pi * (r * r) from (Pi * r) * r in both precisions. */
+static void test_light_disk_pdf(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.51));
+    const Float r = PBRT_F(0x1.04p-15);
+    const Float pdf = PBRT_F(1.0) / (PBRT_PI * (r * r));
+    Bounds3f bounds = { vec3(-r, 0, 0), vec3(r, 0, 0) };
+    for (i32 distant = 0; distant < 2; ++distant) {
+        PbrtLight l;
+        if (distant)
+            pbrt_light_init_distant(&l, xf_identity(), pbrt_spec_param_const(1), 1);
+        else
+            pbrt_light_init_uniform_infinite(&l, xf_identity(), pbrt_spec_param_const(1), 1);
+        pbrt_light_preprocess(&l, bounds);
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(0.25, 0.75), vec2(0.5, 0.5),
+                                                    &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_pos == pdf);
+        Float ppos, pdir;
+        pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+        EXPECT_TRUE(ppos == (distant ? PBRT_F(1.0) / (PBRT_PI * r * r) : pdf));
+        pbrt_light_destroy(&l);
+    }
+}
+
 static void test_uniform_infinite_light(void) {
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.51));
     Bounds3f scene_bounds = { vec3(-4, -3, -2), vec3(4, 3, 2) };
@@ -3004,6 +3028,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(byte_light_radiance);
     TEST_RUN(point_light_scale_order);
     TEST_RUN(projection_goniometric_lights);
+    TEST_RUN(light_disk_pdf);
     TEST_RUN(uniform_infinite_light);
     TEST_RUN(image_infinite_rounded_uv);
     TEST_RUN(image_infinite_light_real_exr);

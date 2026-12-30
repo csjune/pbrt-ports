@@ -1398,6 +1398,38 @@ static PbrtAccelOptions accel_options(PbrtAccelMethod method) {
         .isect_cost = 5, .traversal_cost = 1, .empty_bonus = PBRT_F(0.5), .max_depth = -1 };
 }
 
+// v4 CPU: HashFloat rejects both near surfaces. Varying y changes the
+// stochastic decision for the new ray on the opposite side.
+static void test_quadric_alpha_restart(void) {
+    PbrtSphere sphere = pbrt_sphere_make(xf_identity(), false, 1, -1, 1, 360);
+    PbrtCylinder cylinder = pbrt_cylinder_make(xf_identity(), false, 1, -1, 1, 360);
+    Float half = PBRT_F(0.5);
+    const i32 ys[] = { 27, -34, -104, -15 };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float expected[] = { 0x1.ff493d86e816p+1, 0, 0x1.f4f626f85d819p+1, 0 };
+#else
+    const Float expected[] = { 0x1.ff4938p+1f, 0, 0x1.f4f62p+1f, 0 };
+#endif
+    for (i32 i = 0; i < 4; ++i) {
+        Ray r = ray_make(vec3(-3, (Float)ys[i] / 256, 0), vec3(1, 0, 0), 0, -1);
+        SurfaceInteraction si = {};
+        Float t = 0;
+        bool hit = i < 2 ? pbrt_sphere_intersect(&sphere, r, 5, alpha_const_eval, &half, 0,
+                                                 PBRT_ALPHA_U_HASH, &si, &t)
+                         : pbrt_cylinder_intersect(&cylinder, r, 5, alpha_const_eval, &half, 0,
+                                                   PBRT_ALPHA_U_HASH, &si, &t);
+        EXPECT_TRUE(hit == (expected[i] != 0));
+        if (hit) EXPECT_TRUE(t == expected[i] && si.p.x > 0);
+        for (i32 bound = 3; bound <= 5; bound += 2) {
+            bool shadow = i < 2 ? pbrt_sphere_intersect_p(&sphere, r, bound, alpha_const_eval,
+                                                          &half, 0, PBRT_ALPHA_U_HASH)
+                                : pbrt_cylinder_intersect_p(&cylinder, r, bound, alpha_const_eval,
+                                                            &half, 0, PBRT_ALPHA_U_HASH);
+            EXPECT_TRUE(shadow == (expected[i] != 0 && bound == 5));
+        }
+    }
+}
+
 static void test_shared_edge_order(void) {
     Vec3f p[27];
     i32 index[27], faces[9];
@@ -2395,6 +2427,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(loop_subdiv);
     TEST_RUN(cwbvh8_coincident_order);
     TEST_RUN(shared_edge_order);
+    TEST_RUN(quadric_alpha_restart);
     TEST_RUN(cwbvh8_partition_ties);
     TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);

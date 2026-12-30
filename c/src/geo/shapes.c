@@ -1687,15 +1687,14 @@ Float pbrt_sphere_area(const PbrtSphere *s) {
 }
 
 /* Same interval and tMax tests for ordinary rays, alpha and medium boundaries.
- * Only the alpha path needs to retain a second accepted intersection. */
-static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool both,
-                                  QuadricHit out[2]) {
-    if (!(t_max > PBRT_F(0.0))) return 0;
+ * Clipping can discard the near root before a valid surface is found. */
+static bool sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, QuadricHit *out) {
+    if (!(t_max > PBRT_F(0.0))) return false;
     Vec3iv oi = xf_inv_point_iv(&s->render_from_obj, r.o);
     Vec3iv di = xf_inv_vec_iv(&s->render_from_obj, r.d);
 
     PbrtInterval a = iv_add(iv_add(iv_sqr(di.x), iv_sqr(di.y)), iv_sqr(di.z));
-    if (!(a.lo > PBRT_F(0.0))) return 0;
+    if (!(a.lo > PBRT_F(0.0))) return false;
     PbrtInterval b = iv_scale(PBRT_F(2.0), iv_add(iv_add(iv_mul(di.x, oi.x), iv_mul(di.y, oi.y)),
                                            iv_mul(di.z, oi.z)));
     PbrtInterval rad_iv = iv_exact(s->radius);
@@ -1710,7 +1709,7 @@ static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool 
     PbrtInterval len = iv_sqrt(iv_add(iv_add(iv_sqr(vx), iv_sqr(vy)), iv_sqr(vz)));
     PbrtInterval discrim = iv_mul(iv_mul(iv_scale(PBRT_F(4.0), a), iv_add(rad_iv, len)),
                                   iv_sub(rad_iv, len));
-    if (!(discrim.lo >= PBRT_F(0.0))) return 0;
+    if (!(discrim.lo >= PBRT_F(0.0))) return false;
 
     PbrtInterval root_disc = iv_sqrt(discrim);
     PbrtInterval q = (iv_mid(b) < PBRT_F(0.0))
@@ -1720,13 +1719,12 @@ static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool 
     PbrtInterval t1 = iv_div(c, q);
     if (t0.lo > t1.lo) { PbrtInterval tmp = t0; t0 = t1; t1 = tmp; }
 
-    if (t0.hi > t_max || t1.lo <= PBRT_F(0.0)) return 0;
+    if (t0.hi > t_max || t1.lo <= PBRT_F(0.0)) return false;
 
     Vec3f o_mid = vec3(iv_mid(oi.x), iv_mid(oi.y), iv_mid(oi.z));
     Vec3f d_mid = vec3(iv_mid(di.x), iv_mid(di.y), iv_mid(di.z));
     PbrtInterval cands[2] = { t0, t1 };
-    i32 n_out = 0;
-    for (i32 k = 0; k < 2 && (both || !n_out); ++k) {
+    for (i32 k = 0; k < 2; ++k) {
         if (k == 1 && cands[1].lo == cands[0].lo && cands[1].hi == cands[0].hi)
             break;
         if (!(cands[k].lo > PBRT_F(0.0)) || !(cands[k].hi <= t_max)) continue;
@@ -1738,8 +1736,8 @@ static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool 
         Float dist = v3_len(ph);
         if (dist > PBRT_F(0.0)) ph = v3_scale(ph, s->radius / dist);
         if (s->is_full_sphere) {
-            out[n_out++] = (QuadricHit){ th, ph, PBRT_F(0.0) };
-            continue;
+            *out = (QuadricHit){ th, ph, PBRT_F(0.0) };
+            return true;
         }
         if (ph.x == PBRT_F(0.0) && ph.y == PBRT_F(0.0)) ph.x = PBRT_F(1e-5) * s->radius;
         Float phi = cf_atan2(ph.y, ph.x);
@@ -1748,9 +1746,10 @@ static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool 
             (s->z_max < s->radius && ph.z > s->z_max) ||
             phi > s->phi_max)
             continue;
-        out[n_out++] = (QuadricHit){ th, ph, phi };
+        *out = (QuadricHit){ th, ph, phi };
+        return true;
     }
-    return n_out;
+    return false;
 }
 
 static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
@@ -1813,47 +1812,33 @@ bool pbrt_sphere_intersect(const PbrtSphere *s, Ray ray, Float t_max,
                            i32 alpha_tex_id, Float alpha_u,
                            SurfaceInteraction *out_si, Float *out_t_hit) {
     bool alpha = alpha_tex_id >= 0 && alpha_fn;
-    QuadricHit hits[2];
-    i32 n = sphere_basic_intersect(s, ray, t_max, alpha, hits);
-    if (PBRT_LIKELY(!alpha)) {
-        if (!n) return false;
-        if (out_si) *out_si = sphere_si_from_hit(s, hits[0], v3_neg(ray.d), ray.time);
-        if (out_t_hit) *out_t_hit = hits[0].t_hit;
-        return true;
-    }
-    for (i32 i = 0; i < n; ++i) {
-        Float phi = hits[i].phi;
-        if (s->is_full_sphere) {
-            Vec3f ph = hits[i].p_obj;
-            if (ph.x == PBRT_F(0.0) && ph.y == PBRT_F(0.0)) ph.x = PBRT_F(1e-5) * s->radius;
-            phi = cf_atan2(ph.y, ph.x);
-            if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
-            hits[i].phi = phi;
+    QuadricHit hit;
+    if (!sphere_basic_intersect(s, ray, t_max, &hit)) return false;
+    Float traveled = 0;
+    if (alpha_tex_id >= 0 && alpha_fn) {
+        SurfaceInteraction si = sphere_si_from_hit(s, hit, v3_neg(ray.d), ray.time);
+        if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, si.uv, 0, ray, hit.t_hit, alpha_u)) {
+            // The far side is a fresh intersection. Its alpha decision hashes
+            // the offset origin and the distance from there, not the first ray.
+            traveled = hit.t_hit;
+            ray = pbrt_spawn_ray(si.p, si.p_err, si.n, ray.time, ray.d, ray.medium_id);
+            if (!sphere_basic_intersect(s, ray, t_max - traveled, &hit)) return false;
+            si = sphere_si_from_hit(s, hit, v3_neg(ray.d), ray.time);
+            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, si.uv, 0, ray, hit.t_hit, alpha_u))
+                return false;
         }
-        Float u = phi / s->phi_max;
-        Float theta = cf_safe_acos(cf_clamp(hits[i].p_obj.z / s->radius, -PBRT_F(1.0), PBRT_F(1.0)));
-        Float dtheta = s->theta_z_max - s->theta_z_min;
-        Float v = (dtheta != PBRT_F(0.0)) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0);
-        if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u, v), 0,
-                             ray, hits[i].t_hit, alpha_u))
-            continue;
-        if (out_si) *out_si = sphere_si_from_hit(s, hits[i], v3_neg(ray.d), ray.time);
-        if (out_t_hit) *out_t_hit = hits[i].t_hit;
-        return true;
+        if (out_si) *out_si = si;
+    } else if (out_si) {
+        *out_si = sphere_si_from_hit(s, hit, v3_neg(ray.d), ray.time);
     }
-    return false;
+    if (out_t_hit) *out_t_hit = traveled + hit.t_hit;
+    return true;
 }
 
 /* The medium boundary needs the same offset as the shaded surface. */
 bool pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, Float t_max,
                                      SurfaceInteraction *out_si, Float *out_t_hit) {
-    QuadricHit hits[2];
-    if (!sphere_basic_intersect(s, ray, t_max, false, hits)) return false;
-    // A medium transition must offset the next ray exactly as a shaded hit
-    // would, including the tangent-derived normal at a pole.
-    if (out_si) *out_si = sphere_si_from_hit(s, hits[0], v3_neg(ray.d), ray.time);
-    if (out_t_hit) *out_t_hit = hits[0].t_hit;
-    return true;
+    return pbrt_sphere_intersect(s, ray, t_max, nullptr, nullptr, -1, 0, out_si, out_t_hit);
 }
 
 bool pbrt_sphere_intersect_p(const PbrtSphere *s, Ray ray, Float t_max,
@@ -2001,13 +1986,13 @@ Float pbrt_cylinder_area(const PbrtCylinder *c) {
     return (c->z_max - c->z_min) * c->radius * c->phi_max;
 }
 
-static i32 cylinder_basic_intersect_all(const PbrtCylinder *cyl, Ray r, Float t_max, QuadricHit out[2]) {
-    if (!(t_max > PBRT_F(0.0))) return 0;
+static bool cylinder_basic_intersect(const PbrtCylinder *cyl, Ray r, Float t_max, QuadricHit *out) {
+    if (!(t_max > PBRT_F(0.0))) return false;
     Vec3iv oi = xf_inv_point_iv(&cyl->render_from_obj, r.o);
     Vec3iv di = xf_inv_vec_iv(&cyl->render_from_obj, r.d);
 
     PbrtInterval a = iv_add(iv_sqr(di.x), iv_sqr(di.y));
-    if (!(a.lo > PBRT_F(0.0))) return 0;
+    if (!(a.lo > PBRT_F(0.0))) return false;
     PbrtInterval b = iv_scale(PBRT_F(2.0), iv_add(iv_mul(di.x, oi.x), iv_mul(di.y, oi.y)));
     PbrtInterval rad_iv = iv_exact(cyl->radius);
     PbrtInterval c = iv_sub(iv_add(iv_sqr(oi.x), iv_sqr(oi.y)), iv_sqr(rad_iv));
@@ -2016,9 +2001,9 @@ static i32 cylinder_basic_intersect_all(const PbrtCylinder *cyl, Ray r, Float t_
     PbrtInterval vx = iv_sub(oi.x, iv_mul(f, di.x));
     PbrtInterval vy = iv_sub(oi.y, iv_mul(f, di.y));
     PbrtInterval len = iv_sqrt(iv_add(iv_sqr(vx), iv_sqr(vy)));
-    PbrtInterval discrim = iv_mul(iv_scale(PBRT_F(4.0), a),
-                                  iv_mul(iv_add(rad_iv, len), iv_sub(rad_iv, len)));
-    if (!(discrim.lo >= PBRT_F(0.0))) return 0;
+    PbrtInterval discrim = iv_mul(iv_mul(iv_scale(PBRT_F(4.0), a), iv_add(rad_iv, len)),
+                                 iv_sub(rad_iv, len));
+    if (!(discrim.lo >= PBRT_F(0.0))) return false;
 
     PbrtInterval root_disc = iv_sqrt(discrim);
     PbrtInterval q = (iv_mid(b) < PBRT_F(0.0))
@@ -2028,12 +2013,11 @@ static i32 cylinder_basic_intersect_all(const PbrtCylinder *cyl, Ray r, Float t_
     PbrtInterval t1 = (q.lo <= PBRT_F(0.0) && q.hi >= PBRT_F(0.0)) ? t0 : iv_div(c, q);
     if (t0.lo > t1.lo) { PbrtInterval tmp = t0; t0 = t1; t1 = tmp; }
 
-    if (t0.hi > t_max || t1.lo <= PBRT_F(0.0)) return 0;
+    if (t0.hi > t_max || t1.lo <= PBRT_F(0.0)) return false;
 
     Vec3f o_mid = vec3(iv_mid(oi.x), iv_mid(oi.y), iv_mid(oi.z));
     Vec3f d_mid = vec3(iv_mid(di.x), iv_mid(di.y), iv_mid(di.z));
     PbrtInterval cands[2] = { t0, t1 };
-    i32 n_out = 0;
     for (i32 k = 0; k < 2; ++k) {
         if (k == 1 && cands[1].lo == cands[0].lo && cands[1].hi == cands[0].hi)
             break;
@@ -2050,9 +2034,10 @@ static i32 cylinder_basic_intersect_all(const PbrtCylinder *cyl, Ray r, Float t_
         if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
         if (ph.z < cyl->z_min || ph.z > cyl->z_max || phi > cyl->phi_max)
             continue;
-        out[n_out++] = (QuadricHit){ th, ph, phi };
+        *out = (QuadricHit){ th, ph, phi };
+        return true;
     }
-    return n_out;
+    return false;
 }
 
 static SurfaceInteraction cylinder_si_from_hit(const PbrtCylinder *cyl, QuadricHit qh,
@@ -2093,22 +2078,27 @@ bool pbrt_cylinder_intersect(const PbrtCylinder *cyl, Ray ray, Float t_max,
                              PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                              i32 alpha_tex_id, Float alpha_u,
                              SurfaceInteraction *out_si, Float *out_t_hit) {
-    QuadricHit hits[2];
-    i32 n = cylinder_basic_intersect_all(cyl, ray, t_max, hits);
-    Float dz = cyl->z_max - cyl->z_min;
-    for (i32 i = 0; i < n; ++i) {
-        if (alpha_tex_id >= 0 && alpha_fn) {
-            Float u = hits[i].phi / cyl->phi_max;
-            Float v = (dz != PBRT_F(0.0)) ? ((hits[i].p_obj.z - cyl->z_min) / dz) : PBRT_F(0.0);
-            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u, v), 0,
-                                 ray, hits[i].t_hit, alpha_u))
-                continue;
+    QuadricHit hit;
+    if (!cylinder_basic_intersect(cyl, ray, t_max, &hit)) return false;
+    Float traveled = 0;
+    if (alpha_tex_id >= 0 && alpha_fn) {
+        SurfaceInteraction si = cylinder_si_from_hit(cyl, hit, v3_neg(ray.d), ray.time);
+        if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, si.uv, 0, ray, hit.t_hit, alpha_u)) {
+            // The far side is a fresh intersection. Its alpha decision hashes
+            // the offset origin and the distance from there, not the first ray.
+            traveled = hit.t_hit;
+            ray = pbrt_spawn_ray(si.p, si.p_err, si.n, ray.time, ray.d, ray.medium_id);
+            if (!cylinder_basic_intersect(cyl, ray, t_max - traveled, &hit)) return false;
+            si = cylinder_si_from_hit(cyl, hit, v3_neg(ray.d), ray.time);
+            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, si.uv, 0, ray, hit.t_hit, alpha_u))
+                return false;
         }
-        if (out_si) *out_si = cylinder_si_from_hit(cyl, hits[i], v3_neg(ray.d), ray.time);
-        if (out_t_hit) *out_t_hit = hits[i].t_hit;
-        return true;
+        if (out_si) *out_si = si;
+    } else if (out_si) {
+        *out_si = cylinder_si_from_hit(cyl, hit, v3_neg(ray.d), ray.time);
     }
-    return false;
+    if (out_t_hit) *out_t_hit = traveled + hit.t_hit;
+    return true;
 }
 
 bool pbrt_cylinder_intersect_p(const PbrtCylinder *cyl, Ray ray, Float t_max,

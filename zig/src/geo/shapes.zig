@@ -2415,6 +2415,30 @@ const QuadricHit = struct {
     phi: Float = 0,
 };
 
+fn intersectQuadric(
+    shape: anytype,
+    ray: Ray,
+    t_max: Float,
+    alpha_fn: ?AlphaEvalFn,
+    alpha_ctx: ?*anyopaque,
+    alpha_tex_id: i32,
+    alpha_u: Float,
+) ?ShapeIntersection {
+    const near = shape.basicIntersect(ray, t_max) orelse return null;
+    const si = shape.siFromHit(near, ray.d.neg(), ray.time);
+    if (alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, si.uv, 0, ray, near.t_hit, alpha_u))
+        return .{ .intr = si, .t_hit = near.t_hit };
+
+    // A rejected hit changes both inputs to the next alpha hash. Recompute
+    // the far surface using the offset ray and only the remaining interval.
+    const next = vm.spawnRay(si.p, si.p_err, si.n, ray.time, ray.d, ray.medium_id);
+    const far = shape.basicIntersect(next, t_max - near.t_hit) orelse return null;
+    const back = shape.siFromHit(far, ray.d.neg(), ray.time);
+    if (!alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, back.uv, 0, next, far.t_hit, alpha_u))
+        return null;
+    return .{ .intr = back, .t_hit = near.t_hit + far.t_hit };
+}
+
 pub const Sphere = struct {
     render_from_obj: Transform = Transform.identity(),
     radius: Float = 1.0,
@@ -2482,13 +2506,13 @@ pub const Sphere = struct {
         return self.phi_max * self.radius * (self.z_max - self.z_min);
     }
 
-    fn basicIntersect(self: *const Sphere, r: Ray, t_max: Float, both: bool, out: *[2]QuadricHit) usize {
-        if (!(t_max > 0.0)) return 0;
+    fn basicIntersect(self: *const Sphere, r: Ray, t_max: Float) ?QuadricHit {
+        if (!(t_max > 0.0)) return null;
         const oi = xfInvPointIv(&self.render_from_obj, r.o);
         const di = xfInvVecIv(&self.render_from_obj, r.d);
 
         const a = di.x.sqr().add(di.y.sqr()).add(di.z.sqr());
-        if (!(a.lo > 0.0)) return 0;
+        if (!(a.lo > 0.0)) return null;
         const b = Interval.scale(2.0, di.x.mul(oi.x).add(di.y.mul(oi.y)).add(di.z.mul(oi.z)));
         const rad_iv = Interval.exact(self.radius);
         const c = oi.x.sqr().add(oi.y.sqr()).add(oi.z.sqr()).sub(rad_iv.sqr());
@@ -2500,7 +2524,7 @@ pub const Sphere = struct {
         const vz = oi.z.sub(f.mul(di.z));
         const len_iv = vx.sqr().add(vy.sqr()).add(vz.sqr()).sqrt();
         const discrim = Interval.scale(4.0, a).mul(rad_iv.add(len_iv)).mul(rad_iv.sub(len_iv));
-        if (!(discrim.lo >= 0.0)) return 0;
+        if (!(discrim.lo >= 0.0)) return null;
 
         const root_disc = discrim.sqrt();
         const q = if (b.mid() < 0.0)
@@ -2515,14 +2539,13 @@ pub const Sphere = struct {
             t1 = tmp;
         }
 
-        if (t0.hi > t_max or t1.lo <= 0.0) return 0;
+        if (t0.hi > t_max or t1.lo <= 0.0) return null;
 
         const o_mid = Vec3.init(oi.x.mid(), oi.y.mid(), oi.z.mid());
         const d_mid = Vec3.init(di.x.mid(), di.y.mid(), di.z.mid());
         const cands = [2]Interval{ t0, t1 };
-        var n_out: usize = 0;
         var k: usize = 0;
-        while (k < 2 and (both or n_out == 0)) : (k += 1) {
+        while (k < 2) : (k += 1) {
             if (k == 1 and cands[1].lo == cands[0].lo and cands[1].hi == cands[0].hi) break;
             if (!(cands[k].lo > 0.0) or !(cands[k].hi <= t_max)) continue;
             const th = cands[k].mid();
@@ -2531,9 +2554,7 @@ pub const Sphere = struct {
             const dist = ph.len();
             if (dist > 0.0) ph = ph.scale(self.radius / dist);
             if (self.is_full_sphere) {
-                out[n_out] = .{ .t_hit = th, .p_obj = ph, .phi = 0.0 };
-                n_out += 1;
-                continue;
+                return .{ .t_hit = th, .p_obj = ph, .phi = 0.0 };
             }
             if (ph.x == 0.0 and ph.y == 0.0) ph.x = 1e-5 * self.radius;
             var phi = m.cfAtan2(ph.y, ph.x);
@@ -2544,10 +2565,9 @@ pub const Sphere = struct {
             {
                 continue;
             }
-            out[n_out] = .{ .t_hit = th, .p_obj = ph, .phi = phi };
-            n_out += 1;
+            return .{ .t_hit = th, .p_obj = ph, .phi = phi };
         }
-        return n_out;
+        return null;
     }
 
     fn siFromHit(self: *const Sphere, qh: QuadricHit, wo: Vec3, time: Float) SurfaceInteraction {
@@ -2617,50 +2637,12 @@ pub const Sphere = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) ?ShapeIntersection {
-        const has_alpha = alpha_tex_id >= 0 and alpha_fn != null;
-        var hits: [2]QuadricHit = undefined;
-        const n = self.basicIntersect(ray, t_max, has_alpha, &hits);
-        if (!has_alpha) {
-            if (n == 0) return null;
-            return .{
-                .intr = self.siFromHit(hits[0], ray.d.neg(), ray.time),
-                .t_hit = hits[0].t_hit,
-            };
-        }
-        for (0..n) |hi| {
-            var phi = hits[hi].phi;
-            if (self.is_full_sphere) {
-                var ph = hits[hi].p_obj;
-                if (ph.x == 0.0 and ph.y == 0.0) ph.x = 1e-5 * self.radius;
-                phi = m.cfAtan2(ph.y, ph.x);
-                if (phi < 0.0) phi += 2.0 * types.pi;
-                hits[hi].phi = phi;
-            }
-            const u = phi / self.phi_max;
-            const theta = m.cfSafeAcos(types.fclamp(hits[hi].p_obj.z / self.radius, -1.0, 1.0));
-            const dtheta = self.theta_z_max - self.theta_z_min;
-            const v: Float = if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0;
-            if (!alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, hits[hi].t_hit, alpha_u)) {
-                continue;
-            }
-            return .{
-                .intr = self.siFromHit(hits[hi], ray.d.neg(), ray.time),
-                .t_hit = hits[hi].t_hit,
-            };
-        }
-        return null;
+        return intersectQuadric(self, ray, t_max, alpha_fn, alpha_ctx, alpha_tex_id, alpha_u);
     }
 
     /// Medium boundary intersection with exact shaded-surface offset bounds.
     pub fn intersectInterface(self: *const Sphere, ray: Ray, t_max: Float) ?ShapeIntersection {
-        var hits: [2]QuadricHit = undefined;
-        if (self.basicIntersect(ray, t_max, false, &hits) == 0) return null;
-        // Keep the tangent-derived normal and position error identical to a
-        // shaded hit so the two paths spawn the same continuation ray.
-        return .{
-            .intr = self.siFromHit(hits[0], ray.d.neg(), ray.time),
-            .t_hit = hits[0].t_hit,
-        };
+        return self.intersect(ray, t_max, null, null, -1, 0);
     }
 
     pub fn intersectP(
@@ -2672,27 +2654,8 @@ pub const Sphere = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) bool {
-        const has_alpha = alpha_tex_id >= 0 and alpha_fn != null;
-        var hits: [2]QuadricHit = undefined;
-        const n = self.basicIntersect(ray, t_max, has_alpha, &hits);
-        if (!has_alpha) return n > 0;
-        for (0..n) |hi| {
-            var phi = hits[hi].phi;
-            if (self.is_full_sphere) {
-                var ph = hits[hi].p_obj;
-                if (ph.x == 0.0 and ph.y == 0.0) ph.x = 1e-5 * self.radius;
-                phi = m.cfAtan2(ph.y, ph.x);
-                if (phi < 0.0) phi += 2.0 * types.pi;
-            }
-            const u = phi / self.phi_max;
-            const theta = m.cfSafeAcos(types.fclamp(hits[hi].p_obj.z / self.radius, -1.0, 1.0));
-            const dtheta = self.theta_z_max - self.theta_z_min;
-            const v: Float = if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0;
-            if (alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, hits[hi].t_hit, alpha_u)) {
-                return true;
-            }
-        }
-        return false;
+        if (alpha_tex_id < 0 or alpha_fn == null) return self.basicIntersect(ray, t_max) != null;
+        return self.intersect(ray, t_max, alpha_fn, alpha_ctx, alpha_tex_id, alpha_u) != null;
     }
 
     pub fn sample(self: *const Sphere, u: Vec2) ShapeSample {
@@ -2844,13 +2807,13 @@ pub const Cylinder = struct {
         return (self.z_max - self.z_min) * self.radius * self.phi_max;
     }
 
-    fn basicIntersectAll(self: *const Cylinder, r: Ray, t_max: Float, out: *[2]QuadricHit) usize {
-        if (!(t_max > 0.0)) return 0;
+    fn basicIntersect(self: *const Cylinder, r: Ray, t_max: Float) ?QuadricHit {
+        if (!(t_max > 0.0)) return null;
         const oi = xfInvPointIv(&self.render_from_obj, r.o);
         const di = xfInvVecIv(&self.render_from_obj, r.d);
 
         const a = di.x.sqr().add(di.y.sqr());
-        if (!(a.lo > 0.0)) return 0;
+        if (!(a.lo > 0.0)) return null;
         const b = Interval.scale(2.0, di.x.mul(oi.x).add(di.y.mul(oi.y)));
         const rad_iv = Interval.exact(self.radius);
         const c = oi.x.sqr().add(oi.y.sqr()).sub(rad_iv.sqr());
@@ -2859,8 +2822,8 @@ pub const Cylinder = struct {
         const vx = oi.x.sub(f.mul(di.x));
         const vy = oi.y.sub(f.mul(di.y));
         const len_iv = vx.sqr().add(vy.sqr()).sqrt();
-        const discrim = Interval.scale(4.0, a).mul(rad_iv.add(len_iv).mul(rad_iv.sub(len_iv)));
-        if (!(discrim.lo >= 0.0)) return 0;
+        const discrim = Interval.scale(4.0, a).mul(rad_iv.add(len_iv)).mul(rad_iv.sub(len_iv));
+        if (!(discrim.lo >= 0.0)) return null;
 
         const root_disc = discrim.sqrt();
         const q = if (b.mid() < 0.0)
@@ -2875,12 +2838,11 @@ pub const Cylinder = struct {
             t1 = tmp;
         }
 
-        if (t0.hi > t_max or t1.lo <= 0.0) return 0;
+        if (t0.hi > t_max or t1.lo <= 0.0) return null;
 
         const o_mid = Vec3.init(oi.x.mid(), oi.y.mid(), oi.z.mid());
         const d_mid = Vec3.init(di.x.mid(), di.y.mid(), di.z.mid());
         const cands = [2]Interval{ t0, t1 };
-        var n_out: usize = 0;
         for (0..2) |k| {
             if (k == 1 and cands[1].lo == cands[0].lo and cands[1].hi == cands[0].hi) break;
             if (!(cands[k].lo > 0.0) or !(cands[k].hi <= t_max)) continue;
@@ -2895,10 +2857,9 @@ pub const Cylinder = struct {
             var phi = m.cfAtan2(ph.y, ph.x);
             if (phi < 0.0) phi += 2.0 * types.pi;
             if (ph.z < self.z_min or ph.z > self.z_max or phi > self.phi_max) continue;
-            out[n_out] = .{ .t_hit = th, .p_obj = ph, .phi = phi };
-            n_out += 1;
+            return .{ .t_hit = th, .p_obj = ph, .phi = phi };
         }
-        return n_out;
+        return null;
     }
 
     fn siFromHit(self: *const Cylinder, qh: QuadricHit, wo: Vec3, time: Float) SurfaceInteraction {
@@ -2942,23 +2903,7 @@ pub const Cylinder = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) ?ShapeIntersection {
-        var hits: [2]QuadricHit = undefined;
-        const n = self.basicIntersectAll(ray, t_max, &hits);
-        const dz = self.z_max - self.z_min;
-        for (0..n) |hi| {
-            if (alpha_tex_id >= 0 and alpha_fn != null) {
-                const u = hits[hi].phi / self.phi_max;
-                const v: Float = if (dz != 0.0) ((hits[hi].p_obj.z - self.z_min) / dz) else 0.0;
-                if (!alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, hits[hi].t_hit, alpha_u)) {
-                    continue;
-                }
-            }
-            return .{
-                .intr = self.siFromHit(hits[hi], ray.d.neg(), ray.time),
-                .t_hit = hits[hi].t_hit,
-            };
-        }
-        return null;
+        return intersectQuadric(self, ray, t_max, alpha_fn, alpha_ctx, alpha_tex_id, alpha_u);
     }
 
     pub fn intersectP(
@@ -2970,20 +2915,8 @@ pub const Cylinder = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) bool {
-        var hits: [2]QuadricHit = undefined;
-        const n = self.basicIntersectAll(ray, t_max, &hits);
-        const dz = self.z_max - self.z_min;
-        for (0..n) |hi| {
-            if (alpha_tex_id >= 0 and alpha_fn != null) {
-                const u = hits[hi].phi / self.phi_max;
-                const v: Float = if (dz != 0.0) ((hits[hi].p_obj.z - self.z_min) / dz) else 0.0;
-                if (!alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, hits[hi].t_hit, alpha_u)) {
-                    continue;
-                }
-            }
-            return true;
-        }
-        return false;
+        if (alpha_tex_id < 0 or alpha_fn == null) return self.basicIntersect(ray, t_max) != null;
+        return self.intersect(ray, t_max, alpha_fn, alpha_ctx, alpha_tex_id, alpha_u) != null;
     }
 
     pub fn sample(self: *const Cylinder, u: Vec2) ShapeSample {
@@ -4671,6 +4604,36 @@ test "BilinearPatch dual-root twisted saddle intersection & spherical rectangle 
     // Closest hit returns the nearer root
     const closest = intersectBlpRaw(dual_ray, 10.0, p00, p10, p01, p11).?;
     try t.expectApproxEqAbs(hits[0].t, closest.t, tol);
+}
+
+test "quadric alpha hashes the restarted ray on the far surface" {
+    const t = std.testing;
+    const half = struct {
+        fn evaluate(_: ?*anyopaque, _: i32, _: Vec2, _: i32) Float {
+            return 0.5;
+        }
+    }.evaluate;
+    const sphere = Sphere.init(Transform.identity(), false, 1, -1, 1, 360);
+    const cylinder = Cylinder.init(Transform.identity(), false, 1, -1, 1, 360);
+    const ys = [_]i32{ 27, -34, -104, -15 };
+    const expected = if (Float == f64)
+        [_]Float{ 0x1.ff493d86e816p+1, 0, 0x1.f4f626f85d819p+1, 0 }
+    else
+        [_]Float{ 0x1.ff4938p+1, 0, 0x1.f4f62p+1, 0 };
+    inline for (.{ sphere, cylinder }, 0..) |shape, kind| {
+        for (0..2) |j| {
+            const i = 2 * kind + j;
+            const r = Ray.init(Vec3.init(-3, @as(Float, @floatFromInt(ys[i])) / 256, 0), Vec3.init(1, 0, 0), 0, -1);
+            const hit = shape.intersect(r, 5, half, null, 0, alpha_u_hash);
+            try t.expectEqual(expected[i] != 0, hit != null);
+            if (hit) |h| {
+                try t.expectEqual(expected[i], h.t_hit);
+                try t.expect(h.intr.p.x > 0);
+            }
+            try t.expect(!shape.intersectP(r, 3, half, null, 0, alpha_u_hash));
+            try t.expectEqual(expected[i] != 0, shape.intersectP(r, 5, half, null, 0, alpha_u_hash));
+        }
+    }
 }
 
 test "extreme sphere frames agree with boundary hits including the pole" {

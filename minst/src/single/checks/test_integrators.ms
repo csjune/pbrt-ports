@@ -502,8 +502,9 @@ fn check_bdpt_diffusetransmission() -> bool {
     return bdpt_checker(text)
 }
 
-// One-thread reference means from v4. Check the complete light transport
-// path so misplaced or skipped dimension draws are observable as well.
+// One-thread, full-precision PFM channel means from the C++ port, using
+// the same integrator, sample budget, seed and forced material options.
+// Check the complete path so skipped or extra sampler dimensions are visible.
 fn reference_render(sc: usize) -> bool {
     let kind = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
     match kind {
@@ -567,251 +568,251 @@ fn check_reference(text: usize, expected: f64, forced: bool, queued: bool) -> bo
 
 fn diffuse_path() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.69012012332677841, true)
+    return reference_case(text, 0.6901201162901189, true)
 }
 
 fn diffuse_volpath() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"dielectric\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.65658888282875216, true)
+    return reference_case(text, 0.656588882414831, true)
 }
 
 fn diffuse_simplepath() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"simplepath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"diffusetransmission\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.65903133298787808, true)
+    return reference_case(text, 0.6590312394416995, true)
 }
 
 fn diffuse_randomwalk() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"dielectric\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.64347630646079779, true)
+    return reference_case(text, 0.6434763838640518, true)
 }
 
 fn diffuse_lightpath() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.17231922987628601, true)
+    return reference_case(text, 0.6417309110984206, true)
 }
 
 fn diffuse_ambientocclusion() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"ambientocclusion\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.3482751893397007, true)
+    return reference_case(text, 0.3546144813816581, true)
 }
 
 fn diffuse_bdpt() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.62815520798580515, true)
+    return reference_case(text, 0.6346137877553701, true)
 }
 
 fn diffuse_sppm() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.61186766407142079, true)
+    return reference_case(text, 0.6118676259906756, true)
 }
 
 fn diffuse_mlt() -> bool {
     let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"mlt\" \"integer maxdepth\" 3 \"integer chains\" 1 \"integer bootstrapsamples\" 256 \"integer mutationsperpixel\" 8\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.59200327065971381, true)
+    return reference_case(text, 0.5808344733801883, true)
 }
 
 fn check_simplepath_subsurface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"simplepath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.7393398920281066, false)
+    return reference_case(text, 0.7393399046527015, false)
 }
 
 fn check_randomwalk_subsurface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.5644590368287431, false)
+    return reference_case(text, 0.5644590409679545, false)
 }
 
 fn check_lightpath_subsurface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.06527331556723463, false)
+    return reference_case(text, 0.5346912141540088, false)
 }
 
 fn check_bdpt_subsurface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.73933989326987, false)
+    return reference_case(text, 0.7393399013413323, false)
 }
 
 fn check_sppm_conductor() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\n")
-    return reference_case(text, 0.6672850711685088, false)
+    return reference_case(text, 0.6672850414696667, false)
 }
 
 // These 8 x 6 v4 references use a varying checkerboard. Each pair
 // exercises direct filtering and per-hit diffuse replacement.
 fn check_randomwalk_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6742155065035654, false)
+    return reference_case(text, 0.6742157492683165, false)
 }
 
 fn check_randomwalk_force_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6632596446822087, true)
+    return reference_case(text, 0.6632598881195817, true)
 }
 
 fn check_lightpath_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.13437817625359275, false)
+    return reference_case(text, 0.6037915721535683, false)
 }
 
 fn check_lightpath_force_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.1309896153849558, true)
+    return reference_case(text, 0.6004031233282553, true)
 }
 
 fn check_sppm_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.585162522788677, false)
+    return reference_case(text, 0.585162492055032, false)
 }
 
 fn check_sppm_force_checker() -> bool {
     let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.5886107342602271, true)
+    return reference_case(text, 0.588610707096652, true)
 }
 
 fn check_sppm_black_checker() -> bool {
     let text = mem.literal("Option \"seed\" 5\nOption \"disabletexturefiltering\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"float radius\" .4 \"integer photonsperiteration\" 256\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.5834753418393019, false)
+    return reference_case(text, 0.5833946253793935, false)
 }
 
 // Layered BSDFs hash the outgoing direction, and SPPM roulette can
 // distinguish otherwise identical rays near unit throughput.
 fn check_simplepath_coatedconductor() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"simplepath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.680269366958075, false)
+    return reference_case(text, 0.6804529656138685, false)
 }
 
 fn check_randomwalk_coateddiffuse() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6055804041162547, false)
+    return reference_case(text, 0.6089533756797513, false)
 }
 
 fn check_sppm_dielectric() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"dielectric\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.6763318522522846, false)
+    return reference_case(text, 0.6728701628744602, false)
 }
 
 fn check_sppm_subsurface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.6687490259193711, false)
+    return reference_case(text, 0.6733255083155301, false)
 }
 
 fn check_sppm_subsurface_explicit() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float eta\" 1.3579234\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.6689661358379655, false)
+    return reference_case(text, 0.670365696772933, false)
 }
 
 // Smooth coatings require no direct-light proposal. The light and
 // bidirectional paths must trace the layer in importance mode.
 fn check_path_coatedconductor() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6811821388287677, false)
+    return reference_case(text, 0.6798134874552488, false)
 }
 
 fn check_volpath_coatedconductor() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6820620573643181, false)
+    return reference_case(text, 0.6810926544583507, false)
 }
 
 fn check_lightpath_coateddiffuse() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
-    return reference_case(text, 0.10314999706075964, false)
+    return reference_case(text, 0.5726468821263148, false)
 }
 
 fn check_bdpt_coateddiffuse() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.630951511570149, false)
+    return reference_case(text, 0.6368490559980273, false)
 }
 
 // The layered PDF must use the reconstructed connection direction.
 // Wavefront keeps the direct dimensions reserved even for a mirror.
 fn check_wavefront_medium_area() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-2 4 -1 1 4 -1 1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\nMaterial \"diffuse\" \"rgb reflectance\" [0.6 0.3 0.8]\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.03305189458592374, false, true)
+    return check_reference(text, 0.0278717023449846, false, true)
 }
 
 fn check_wavefront_medium_interface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\nMaterial \"interface\"\nMediumInterface \"fog\" \"\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.0016933125514957035, false, true)
+    return check_reference(text, 0.0032701484564718, false, true)
 }
 
 fn check_wavefront_medium_override() -> bool {
     let text = mem.literal("Option \"seed\" 12\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"halton\" \"integer pixelsamples\" 8\n \"integer seed\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n")
-    return check_reference(text, 0.029305228812204393, false, true)
+    return check_reference(text, 0.0330302743885102, false, true)
 }
 
 // Reference means from v4. An open surface isolates a single reservoir
 // candidate so the checks also cover the scattering weight and exit BSDF.
 fn check_wavefront_subsurface_rough() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float roughness\" .17\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
-    return check_reference(text, 0.18309255139643532, false, true)
+    return check_reference(text, 0.1830914197554294, false, true)
 }
 
 fn check_wavefront_subsurface_area() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-2 4 -1 1 4 -1 1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
-    return check_reference(text, 0.03194348046478505, false, true)
+    return check_reference(text, 0.0319433348001136, false, true)
 }
 
 fn check_wavefront_subsurface_interface() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nAttributeBegin\nMaterial \"interface\"\nTranslate .21 .1 1.1\nShape \"sphere\" \"float radius\" .45\nAttributeEnd\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
-    return check_reference(text, 0.18621652465986294, false, true)
+    return check_reference(text, 0.1862153711651141, false, true)
 }
 
 fn check_wavefront_subsurface_colored() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"rgb reflectance\" [.7 .3 .5] \"rgb mfp\" [.24 .15 .3] \"float eta\" 1.4\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
-    return check_reference(text, 0.35822141831482035, false, true)
+    return check_reference(text, 0.3582216267241165, false, true)
 }
 
 fn check_wavefront_subsurface_unused() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"named\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMaterial \"diffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nTranslate 1 0 -.7\nShape \"sphere\" \"float radius\" .55\n")
-    return check_reference(text, 0.5909233467860354, false, true)
+    return check_reference(text, 0.5909233503643652, false, true)
 }
 
 fn check_wavefront_subsurface_mix0() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"a\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMakeNamedMaterial \"b\" \"string type\" \"diffuse\"\nMaterial \"mix\" \"string materials\" [\"a\" \"b\"] \"float amount\" 0\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.5735566335626774, false, true)
+    return check_reference(text, 0.5735566396162741, false, true)
 }
 
 fn check_wavefront_subsurface_mix1() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"a\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMakeNamedMaterial \"b\" \"string type\" \"diffuse\"\nMaterial \"mix\" \"string materials\" [\"a\" \"b\"] \"float amount\" 1\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6518994704302814, false, true)
+    return check_reference(text, 0.6518994729138083, false, true)
 }
 
 // A sphere admits both entry and exit intersections. The wavefront
 // reservoir depends on both endpoints, including diffusion-table rounding.
 fn check_wavefront_marble() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Marble\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6589168088717593, false, true)
+    return check_reference(text, 0.6517379517770476, false, true)
 }
 
 fn check_wavefront_scaled_mfp() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"rgb reflectance\" [.7 .3 .5] \"rgb mfp\" [.24 .15 .3] \"float eta\" 1.4 \"float scale\" 1.7\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6631615995946858, false, true)
+    return check_reference(text, 0.6488642665661044, false, true)
 }
 
 fn check_volpath_scaled_skin() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float scale\" 17\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6187102977807323, false, false)
+    return check_reference(text, 0.6187101299874485, false, false)
 }
 
 // The raw ray direction reaches the glass through the medium queue.
 // A second normalization changes the subsequent free-flight sample.
 fn check_wavefront_fog_glass() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [.2 .15 .1] \"rgb sigma_a\" [.05 .18 .3]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-.5 3 0] \"rgb I\" [22 21 20]\nMaterial \"dielectric\" \"float eta\" 1.33\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.031027643372333824, false, true)
+    return check_reference(text, 0.0226047929967877, false, true)
 }
 
 fn check_wavefront_mirror() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6808155532926321, false, true)
+    return check_reference(text, 0.6798033105830351, false, true)
 }
 
 fn check_bdpt_rough_layer() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\" \"float roughness\" 0.2\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.613163609471586, false, false)
+    return check_reference(text, 0.6119503451304303, false, false)
 }
 
 fn check_bdpt_rough_conductor() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \"float interface.roughness\" 0.2\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return check_reference(text, 0.6345731678108374, false, false)
+    return check_reference(text, 0.6405918956216838, false, false)
 }
 
 // These directions produced different continuation decisions near beta=0.25.

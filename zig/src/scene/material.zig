@@ -1463,8 +1463,9 @@ pub const MaterialStore = struct {
         const ctx = TexEvalContext.fromSurfaceInteraction(si);
         const sig = evalSubsurfaceSigmas(sub, tex_store, &ctx, swl, tbl);
 
-        var ns = si.shading.n.norm();
-        if (ns.lenSq() < 1e-12) ns = si.n.norm();
+        // Keep the original shading frame for SampleSp, including its rounding.
+        var ns = si.shading.n;
+        if (!(ns.lenSq() > 0) or !m.cfIsfinite(ns.lenSq())) ns = si.n;
         return TabulatedBSSRDF.init(si.p, ns, si.wo, sub.eta, sig.sigma_a, sig.sigma_s, tbl);
     }
 
@@ -2253,7 +2254,10 @@ test "Subsurface (preset, diffuse+mfp, explicit sigma, default Wholemilk) + BSSR
     // Deferred BSSRDF (out_bssrdf = null) then explicit getBssrdf
     const bsdf_d = ms.evalBsdf(&ts, m_diff, &si, &swl, -1.0, true, .radiance, null).?;
     try t.expect(bsdf_d.isValid());
-    const bss_d = ms.getBssrdf(&ts, si.material_id, &si, &swl).?;
+    var rounded = si;
+    rounded.shading.n = Vec3.init(0, 0, types.one_minus_eps);
+    const bss_d = ms.getBssrdf(&ts, si.material_id, &rounded, &swl).?;
+    try t.expectEqual(rounded.shading.n.z, bss_d.ns.z);
     try t.expect(bss_d.evalSr(0.1)[0] > 0.0);
 
     // Explicit sigma scaled by 2.0

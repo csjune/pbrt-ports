@@ -783,7 +783,10 @@ static void test_subsurface(void) {
 
     /* Standalone pbrt_material_get_bssrdf matches */
     TabulatedBSSRDF bssrdf2;
-    EXPECT_TRUE(pbrt_material_get_bssrdf(&ms, &ts, m_skin1, &si, &swl, &bssrdf2));
+    SurfaceInteraction rounded = si;
+    rounded.shading.n = vec3(0, 0, PBRT_ONE_MINUS_EPS);
+    EXPECT_TRUE(pbrt_material_get_bssrdf(&ms, &ts, m_skin1, &rounded, &swl, &bssrdf2));
+    EXPECT_TRUE(bssrdf2.ns.z == rounded.shading.n.z);
     EXPECT_NEAR_F32(bssrdf2.sigma_t[0], bssrdf.sigma_t[0], PBRT_F(1e-6));
     EXPECT_NEAR_F32(bssrdf2.rho[0], bssrdf.rho[0], PBRT_F(1e-6));
 

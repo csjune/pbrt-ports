@@ -825,8 +825,9 @@ bool pbrt_material_get_bssrdf(const PbrtMaterialStore *store,
     SampledSpectrum sig_a, sig_s;
     eval_subsurface_sigmas(m, tex_store, &ctx, swl, tbl, &sig_a, &sig_s);
 
-    Vec3f ns = v3_norm(si->shading.n);
-    if (v3_len_sq(ns) < PBRT_F(1e-12)) ns = v3_norm(si->n);
+    /* Keep the original shading frame for SampleSp, including its rounding. */
+    Vec3f ns = si->shading.n;
+    if (!(v3_len_sq(ns) > 0) || !cf_isfinite(v3_len_sq(ns))) ns = si->n;
     pbrt_bssrdf_init(out_bssrdf, si->p, ns, si->wo, m->subsurface.eta, sig_a, sig_s, tbl);
     return true;
 }

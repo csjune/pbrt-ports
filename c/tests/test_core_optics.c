@@ -1530,17 +1530,23 @@ static void test_bssrdf_probe_reference(void) {
     EXPECT_TRUE(pbrt_bssrdf_sample_sr(&b, disk.x, &radius));
     EXPECT_TRUE(pbrt_bssrdf_sample_probe_segment(&b, u, disk, &p0, &p1));
     SampledSpectrum pdf = pbrt_bssrdf_pdf_sr(&b, u * PBRT_F(1.3));
+    /* Oblique normals distinguish Normal3f projection from a vector dot. */
+    b.ns = vec3(PBRT_F(0.36), PBRT_F(0.48), PBRT_F(0.8));
+    SampledSpectrum spatial = pbrt_bssrdf_pdf_sp(&b, vec3(0.53125, -0.625, 4.25),
+                                                 vec3(PBRT_F(0.8), PBRT_F(0.48), PBRT_F(-0.36)));
     pbrt_subsurface_from_diffuse(t, rho, mfp / spec_splat(15), &sa, nullptr);
 #ifdef PBRT_FLOAT_AS_DOUBLE
     EXPECT_TRUE(ss[2] == 0x1.49ba07c68d413p+1 && sa[2] == 0x1.836ee0b30e840p+1);
     EXPECT_TRUE(radius == 0x1.6bc4be2fbcbc4p-5);
     EXPECT_TRUE(p0.y == -0x1.2044eb160ebf9p+4 && p1.z == -0x1.16c32a01571f0p+3);
     EXPECT_TRUE(pdf[1] == 0x1.a2ac6de35fcb5p+0);
+    EXPECT_TRUE(spatial[0] == 0x1.eebfb34d81df3p-5);
 #else
     EXPECT_TRUE(ss[2] == 0x1.49ba2ep+1f && sa[2] == 0x1.836cacp+1f);
     EXPECT_TRUE(radius == 0x1.6bc522p-5f);
     EXPECT_TRUE(p0.y == -0x1.20462ep+4f && p1.z == -0x1.16c510p+3f);
     EXPECT_TRUE(pdf[0] == 0x1.003660p+0f);
+    EXPECT_TRUE(spatial[0] == 0x1.eebde4p-5f);
 #endif
 }
 

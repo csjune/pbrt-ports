@@ -372,7 +372,8 @@ SampledSpectrum pbrt_bssrdf_pdf_sp(const TabulatedBSSRDF *b, Vec3f pi, Vec3f ni)
     Vec3f d = v3_sub(pi, b->po);
     Frame f = frame_from_z(b->ns);
     Vec3f dl = frame_to_local(f, d);
-    Vec3f nl = frame_to_local(f, ni);
+    /* Frame::ToLocal(Normal3f) uses a compensated dot on each axis. */
+    Vec3f nl = vec3(v3_dot_normal(f.x, ni), v3_dot_normal(f.y, ni), v3_dot_normal(f.z, ni));
 
     Float r_proj[3] = {
         cf_sqrt(dl.y * dl.y + dl.z * dl.z),
@@ -384,7 +385,7 @@ SampledSpectrum pbrt_bssrdf_pdf_sp(const TabulatedBSSRDF *b, Vec3f pi, Vec3f ni)
 
     SampledSpectrum pdf = spec_zero();
     for (i32 axis = 0; axis < 3; ++axis)
-        pdf = pdf + pbrt_bssrdf_pdf_sr(b, r_proj[axis]) * (n_abs[axis] * axis_prob[axis]);
+        pdf = pdf + pbrt_bssrdf_pdf_sr(b, r_proj[axis]) * n_abs[axis] * axis_prob[axis];
     return pdf;
 }
 

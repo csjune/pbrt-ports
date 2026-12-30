@@ -154,8 +154,7 @@ fn bssrdfInitExitSi(
         .medium_outside = entry_si.medium_outside,
     };
 
-    const exit_ns = if (bss.hit.ns.lenSq() > 1e-12) bss.hit.ns.norm() else bss.hit.n.norm();
-    out_pi.wo = exit_ns;
+    out_pi.wo = bss.hit.ns;
     out_sw.* = BSDF.fromSi(out_pi, bss.sw);
 }
 

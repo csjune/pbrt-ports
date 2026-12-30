@@ -291,10 +291,7 @@ static void bssrdf_init_exit_si(const SurfaceInteraction *entry_si,
     out_pi->medium_inside = entry_si->medium_inside;
     out_pi->medium_outside = entry_si->medium_outside;
 
-    Vec3f exit_ns = (v3_len_sq(bss->hit.ns) > PBRT_F(1e-12))
-                    ? v3_norm(bss->hit.ns)
-                    : v3_norm(bss->hit.n);
-    out_pi->wo = exit_ns;
+    out_pi->wo = bss->hit.ns;
     *out_sw = pbrt_bsdf_from_si(out_pi, bss->Sw);
 }
 

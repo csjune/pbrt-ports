@@ -499,7 +499,8 @@ pub const TabulatedBSSRDF = struct {
         const d = pi.sub(self.po);
         const f = Frame.fromZ(self.ns);
         const dl = f.toLocal(d);
-        const nl = f.toLocal(ni);
+        // Frame::ToLocal(Normal3f) uses a compensated dot on each axis.
+        const nl = Vec3.init(Vec3.dotNormal(f.x, ni), Vec3.dotNormal(f.y, ni), Vec3.dotNormal(f.z, ni));
 
         const r_proj = [3]Float{
             m.cfSqrt(dl.y * dl.y + dl.z * dl.z),
@@ -511,7 +512,7 @@ pub const TabulatedBSSRDF = struct {
 
         var pdf_val = spec.specZero();
         for (0..3) |axis| {
-            pdf_val = pdf_val + self.pdfSr(r_proj[axis]) * spec.specSplat(n_abs[axis] * axis_prob[axis]);
+            pdf_val = pdf_val + self.pdfSr(r_proj[axis]) * spec.specSplat(n_abs[axis]) * spec.specSplat(axis_prob[axis]);
         }
         return pdf_val;
     }
@@ -663,6 +664,10 @@ test "CPU TabulatedBSSRDF probe endpoints and density at non-unit extinction" {
     const r = b.sampleSr(disk.x).?;
     const seg = b.sampleProbeSegment(u, disk).?;
     const pdf = b.pdfSr(u * 1.3);
+    // Oblique normals distinguish Normal3f projection from a vector dot.
+    var tilted = b;
+    tilted.ns = Vec3.init(0.36, 0.48, 0.8);
+    const spatial = tilted.pdfSp(Vec3.init(0.53125, -0.625, 4.25), Vec3.init(0.8, 0.48, -0.36));
     const wide = Float == f64;
     try t.expectEqual(@as(Float, if (wide) 0x1.49ba07c68d413p+1 else 0x1.49ba2ep+1), sig.sigma_s[2]);
     try t.expectEqual(@as(Float, if (wide) 0x1.836ee0b30e840p+1 else 0x1.836cacp+1), dense.sigma_a[2]);
@@ -670,6 +675,7 @@ test "CPU TabulatedBSSRDF probe endpoints and density at non-unit extinction" {
     try t.expectEqual(@as(Float, if (wide) -0x1.2044eb160ebf9p+4 else -0x1.20462ep+4), seg.p0.y);
     try t.expectEqual(@as(Float, if (wide) -0x1.16c32a01571f0p+3 else -0x1.16c510p+3), seg.p1.z);
     try t.expectEqual(@as(Float, if (wide) 0x1.a2ac6de35fcb5p+0 else 0x1.003660p+0), pdf[if (wide) 1 else 0]);
+    try t.expectEqual(@as(Float, if (wide) 0x1.eebfb34d81df3p-5 else 0x1.eebde4p-5), spatial[0]);
 }
 
 test "subsurfaceFromDiffuse inversion round-trip" {

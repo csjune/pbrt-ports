@@ -43,9 +43,24 @@ fn splat4(v: f64) -> rec.F64x4 {
     return b
 }
 
-fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il: usize, scale: f64) -> rec.F64x4 {
+// Only a textured mix needs a footprint. Recover neighboring rays from
+// the original camera sample without consuming another sample dimension.
+fn ao_mix_diffs(sc: usize, si: usize, ray: rec.Ray, pf: rec.Vec2f, cs: rec.CameraSample) -> rec.TextureDiffs {
+    let cam = sc + layout.PBRT_SCENE_CAMERA
+    let spp = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
+    let scale = if scene.scene_jitter_disabled(sc, 1) { 1.0 } else { film_camera.camera_diff_scale(spp) }
+    let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
+    film_camera.camera_ray_diffs(cam, pf, cs.lens, cs.time, scale, ray.origin, ray.direction, diff)
+    let projected = film_camera.project_ray_diffs(si, diff)
+    if projected.flag { return projected.value }
+    let md = mem.stack(layout.PBRT_CAM_MIN_DIFF_SIZE, 8)
+    film_camera.camera_find_min_diffs(cam, md)
+    return film_camera.si_texture_diffs_approx(cam, ray.time, md, scale, si)
+}
+
+fn ao_li(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, il: usize, scale: f64, pf: rec.Vec2f, cs: rec.CameraSample) -> rec.F64x4 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
-    let lams: rec.F64x4 = swl.lambda
+    let lams: rec.F64x4 = codec.read_f64x4(swl_p + layout.SAMPLED_WAVELENGTHS_LAMBDA)
     let ro0: rec.Vec3f = ray0.origin
     let rd0: rec.Vec3f = ray0.direction
     let rd_lsq: f64 = linalg_shims.vec3_len_sq(rd0)
@@ -73,7 +88,27 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il:
         let mok2: bool = mat_id < n_mats
         if (mok0 && mok1) && mok2 {
             let mk: i32 = mem.load_i32(mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE)
-            if mk != 6 {
+            // Ordinary surfaces never call GetBSDF, even with --force-diffuse.
+            if mk == 9 {
+                let textures = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+                let uv = if textures != 0 { ao_mix_diffs(sc, si, ray0, pf, cs) } else { rec.zero_texture_diffs() }
+                let id = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id, textures, si, uv)
+                if id >= 0 && id < n_mats {
+                    let mp = mats + id as usize * layout.PBRT_MATERIAL_SIZE
+                    if mem.load_i32(mp) != 6 {
+                        // Only the sampler and wavelength changes affect AO.
+                        if (mem.load_i32(mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS) & 65280) != 0 {
+                            spectrum.swl_terminate_secondary_ptr(swl_p)
+                        }
+                        if diffuse.enabled(sc) {
+                            film_camera.sampler_get_1d(samp)
+                            film_camera.sampler_get_2d(samp)
+                        }
+                        exit_retry = 1
+                        break
+                    }
+                }
+            } else if mk != 6 {
                 exit_retry = 1
                 break
             }
@@ -84,11 +119,6 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il:
     }
     if exit_retry == 0 {
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    }
-    if diffuse.enabled(sc) {
-        // AO ignores the BSDF value but still samples its replacement.
-        film_camera.sampler_get_1d(samp)
-        film_camera.sampler_get_2d(samp)
     }
     let ng: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
     let n = if linalg_shims.dot_normal(rd0, ng) > 0.0 { linalg_shims.vec3_neg(ng) } else { ng }
@@ -117,9 +147,6 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, il:
         return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
     }
     let cos_t: f64 = linalg_shims.dot_normal(wi, n)
-    if !(cos_t > 0.0) {
-        return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
-    }
     let illuminant = spectrum.densely_sampled_eval4(il, lams)
     let scaled = vec.fmul_f64x4(splat4(scale), illuminant)
     let weighted = vec.fmul_f64x4(scaled, splat4(cos_t))
@@ -130,6 +157,7 @@ fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
     let sc = mem.load_usize(ctx)
     let il = mem.load_usize(ctx + 8)
     let scale = mem.load_f64(ctx + 16)
+    let swl_p = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 32)
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     let w_cam_a: usize = mem.stack(8, 8)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
@@ -179,6 +207,7 @@ fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
                 let sampled_lam: f64 = film_camera.sampler_get_1d(samp)
                 let fixed_wave: bool = scene.scene_jitter_disabled(sc, 2)
                 let swl: rec.SampledWavelengths = film_aux.film_wavelengths(film, if fixed_wave { 0.5 } else { sampled_lam })
+                codec.write_sampled_wavelengths(swl_p, swl)
                 let cs_sample: rec.CameraSample = scene.scene_camera_sample(sc, samp, flt)
                 let foff: rec.Vec2f = cs_sample.offset
                 let fw: f64 = cs_sample.weight
@@ -190,7 +219,7 @@ fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
                 let w_cam: f64 = mem.load_f64(w_cam_a)
                 var L: rec.F64x4 = rec.zero_f64x4()
                 if w_cam > 0.0 {
-                    let L0: rec.F64x4 = ao_li(sc, ray, swl, samp, il, scale)
+                    let L0: rec.F64x4 = ao_li(sc, ray, swl_p, samp, il, scale, pf, cs_sample)
                     let vw_cam: rec.F64x4 = splat4(w_cam)
                     let L_scaled: rec.F64x4 = vec.fmul_f64x4(L0, vw_cam)
                     L = L_scaled
@@ -199,8 +228,9 @@ fn ao_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
                 }
                 var acc_next: rec.F64x4 = rec.zero_f64x4()
                 if pix_ok_e {
-                    film_aux.spectral_sample(film, px, py, L, swl, fw)
-                    let acc_new: rec.F64x4 = film_camera.film_accum_sample(acc, sensor_lut, L, swl, fw, ir, mc)
+                    let swl_out = codec.read_sampled_wavelengths(swl_p)
+                    film_aux.spectral_sample(film, px, py, L, swl_out, fw)
+                    let acc_new: rec.F64x4 = film_camera.film_accum_sample(acc, sensor_lut, L, swl_out, fw, ir, mc)
                     acc_next = acc_new
                 } else {
                     acc_next = acc
@@ -1020,7 +1050,7 @@ fn lightpath_environment(sc: usize, px: i32, py: i32, samp: usize) {
     film_camera.film_add_sample(film, px, py, sky, swl, cs.weight)
 }
 
-fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usize, projection: usize, has_iface: i32) {
+fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usize, projection: usize) {
     let p_l_a: usize = mem.stack(8, 8)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
     let cs: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
@@ -1099,7 +1129,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                 let Le_dv = lights.light_area_l(lt, le_n, le_uv, c0_dir, lams)
                 let dv_o = ray_interaction.offset_ray_origin(le_p, perr, le_n, c0_dir)
                 let dv_d = linalg_shims.vec3_sub(c0_pl, dv_o)
-                if spectrum.spec_is_black(Le_dv) == 0 && bdpt.shadow_occluded_ex(sc, dv_o, dv_d, 0.9999 as f64, has_iface) == 0 {
+                if spectrum.spec_is_black(Le_dv) == 0 && bvh.bvh_intersect_p(bvh_2, dv_o, dv_d, 0.9999 as f64) == 0 {
                     // The emitted point came from SampleLe, so use its area density.
                     let numerator = vec.fmul_f64x4(vec.fmul_f64x4(Le_dv, splat4(cosine)), splat4(c0_wi))
                     let L = vec.fdiv_f64x4(numerator, splat4(p_l * le_pp * c0_pdf))
@@ -1214,7 +1244,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                                 if c_blk == 0 {
                                     let sray: rec.Ray = ray_interaction.spawn_ray_to(si, c_pl, stmax_a)
                                     let stmax: f64 = mem.load_f64(stmax_a)
-                                    let occ: i32 = bdpt.shadow_occluded_ex(sc, sray.origin, sray.direction, stmax, has_iface)
+                                    let occ: i32 = bvh.bvh_intersect_p(bvh_2, sray.origin, sray.direction, stmax)
                                     if occ == 0 {
                                         film_camera.film_add_splat_f(film, c_pr, L_c, swl)
                                     }
@@ -1264,7 +1294,6 @@ fn lightpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usi
     let sc: usize = mem.load_usize(vctx + layout.LIGHT_PATH_CTX_SCENE)
     let power_ls: usize = mem.load_usize(vctx + layout.LIGHT_PATH_CTX_POWER_SAMPLER)
     let crop_sc: f64 = mem.load_f64(vctx + layout.LIGHT_PATH_CTX_CROP_SCALE)
-    let has_iface = mem.load_i32(vctx + layout.LIGHT_PATH_CTX_HAS_INTERFACE)
     let has_sky = mem.load_i32(sc + layout.PBRT_SCENE_N_INFINITE_LIGHTS) > 0
     let sk: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
@@ -1284,7 +1313,7 @@ fn lightpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usi
                     lightpath_environment(sc, px, py, samp)
                     film_camera.sampler_start_pixel(samp, px, py, s, 0)
                 }
-                lightpath_eval_sample(sc, power_ls, crop_sc, samp, vctx + layout.LIGHT_PATH_CTX_PROJECTION, has_iface)
+                lightpath_eval_sample(sc, power_ls, crop_sc, samp, vctx + layout.LIGHT_PATH_CTX_PROJECTION)
                 let s1: i32 = s + 1
                 s = s1
             }
@@ -1319,7 +1348,6 @@ pub fn render_lightpath_film(sc: usize) -> f64 {
     let ca_ok: bool = ca > 0.0
     let crop_sc: f64 = if ca_ok { fa / ca } else { 1.0 }
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_SCENE, sc)
-    mem.store_i32(ctx + layout.LIGHT_PATH_CTX_HAS_INTERFACE, bdpt.scene_has_interface(sc))
     footprint.init(sc, ctx + layout.LIGHT_PATH_CTX_PROJECTION)
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_POWER_SAMPLER, power_ls)
     mem.store_f64(ctx + layout.LIGHT_PATH_CTX_CROP_SCALE, crop_sc)

@@ -86,7 +86,7 @@
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SimpleRenderCtx = type { ptr, float, %struct.PbrtCamMinDiff }
-%struct.LightPathCtx = type { ptr, ptr, float, i32, float, %struct.PbrtCamMinDiff }
+%struct.LightPathCtx = type { ptr, ptr, float, float, %struct.PbrtCamMinDiff }
 
 declare i1 @pbrt_force_diffuse_enabled(ptr) nounwind memory(argmem: read)
 declare void @pbrt_prepare_diffuse(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, ptr) nounwind
@@ -145,6 +145,7 @@ declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
 declare { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
 declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
 declare %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr, ptr, float, ptr, float) memory(read)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
@@ -212,10 +213,40 @@ entry:
 
 %struct.AOContext = type { ptr, ptr, float }
 
-define internal <4 x float> @ao_li(ptr %sc, %struct.Ray %ray0, %struct.SampledWavelengths %swl, ptr %samp, ptr %il, float %scale) nounwind {
+; Only a mix with a texture needs a footprint. Reconstruct the neighboring
+; rays from the original camera sample without consuming the AO sample.
+define internal %struct.TextureDiffs @ao_mix_diffs(ptr %sc, ptr %si, %struct.Ray %ray, %struct.Vec2f %pf, %struct.CameraSample %cs) nounwind {
+entry:
+  %diff = alloca %struct.PbrtRayDiff, align 8
+  %md = alloca %struct.PbrtCamMinDiff, align 8
+  %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
+  %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %spp = load i32, ptr %spp_p, align 4
+  %ds = call float @pbrt_camera_diff_scale(i32 %spp)
+  %fixed = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 1)
+  %scale = select i1 %fixed, float 1.0, float %ds
+  %ro = extractvalue %struct.Ray %ray, 0
+  %rd = extractvalue %struct.Ray %ray, 1
+  %u_time = extractvalue %struct.CameraSample %cs, 2
+  %u_lens = extractvalue %struct.CameraSample %cs, 3
+  call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time, float %scale, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %diff)
+  %proj = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %ok = extractvalue { %struct.TextureDiffs, i1 } %proj, 1
+  br i1 %ok, label %projected, label %approximate
+projected:
+  %uv = extractvalue { %struct.TextureDiffs, i1 } %proj, 0
+  ret %struct.TextureDiffs %uv
+approximate:
+  %time = extractvalue %struct.Ray %ray, 2
+  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %md)
+  %approx = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si, float %time)
+  ret %struct.TextureDiffs %approx
+}
+
+define internal <4 x float> @ao_li(ptr %sc, %struct.Ray %ray0, ptr %swl_p, ptr %samp, ptr %il, float %scale, %struct.Vec2f %pf, %struct.CameraSample %cs) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
-  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %lams = load <4 x float>, ptr %swl_p, align 16
   %ro0 = extractvalue %struct.Ray %ray0, 0
   %rd0 = extractvalue %struct.Ray %ray0, 1
   %rd_lsq = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd0)
@@ -256,7 +287,40 @@ chk_mk:
   %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %m64
   %mk = load i32, ptr %mp, align 4
   %is_iface = icmp eq i32 %mk, 6
-  br i1 %is_iface, label %iface_pass, label %eval_ao
+  br i1 %is_iface, label %iface_pass, label %check_mix
+check_mix:
+  ; AO skips GetBSDF for ordinary materials, even with --force-diffuse.
+  %mix = icmp eq i32 %mk, 9
+  br i1 %mix, label %mix_setup, label %sample_direction
+mix_setup:
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %textures = load ptr, ptr %tex_p, align 8
+  %textured = icmp ne ptr %textures, null
+  br i1 %textured, label %mix_footprint, label %resolve
+mix_footprint:
+  %uv = call %struct.TextureDiffs @ao_mix_diffs(ptr %sc, ptr %si, %struct.Ray %ray0, %struct.Vec2f %pf, %struct.CameraSample %cs)
+  br label %resolve
+resolve:
+  %uvd = phi %struct.TextureDiffs [ zeroinitializer, %mix_setup ], [ %uv, %mix_footprint ]
+  %resolved = call i32 @pbrt_resolve_mix_material_diff(ptr %mats, i32 %n_mats, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uvd)
+  %valid = icmp ult i32 %resolved, %n_mats
+  br i1 %valid, label %resolved_mix, label %iface_pass
+resolved_mix:
+  %idx = zext i32 %resolved to i64
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
+  %kind = load i32, ptr %mat, align 4
+  %empty = icmp eq i32 %kind, 6
+  br i1 %empty, label %iface_pass, label %mix_bsdf
+mix_bsdf:
+  ; Only the wavelength and sampler changes from GetBSDF affect AO.
+  %flags_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 12
+  %flags = load i32, ptr %flags_p, align 4
+  %eta = and i32 %flags, 65280
+  %dispersive = icmp ne i32 %eta, 0
+  br i1 %dispersive, label %terminate, label %eval_ao
+terminate:
+  call void @pbrt_swl_terminate_secondary_ptr(ptr %swl_p)
+  br label %eval_ao
 iface_pass:
   %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd0)
   %iro = extractvalue %struct.Ray %iray, 0
@@ -266,7 +330,6 @@ eval_ao:
   %force_diffuse = call i1 @pbrt_force_diffuse_enabled(ptr %sc)
   br i1 %force_diffuse, label %consume_rho, label %sample_direction
 consume_rho:
-  ; Ambient occlusion discards the value, but the sampler must advance.
   call float @pbrt_sampler_get_1d(ptr %samp)
   call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   br label %sample_direction
@@ -309,10 +372,6 @@ trace_ao:
 
 unocc:
   %cos_t = call float @pbrt_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %n)
-  %pos_c = fcmp ogt float %cos_t, 0.0
-  br i1 %pos_c, label %eval_illum, label %ret0
-
-eval_illum:
   %vil = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)
 
   ; illumScale * illuminant(lambda) * dot(wi, n) / (pi * pdf)
@@ -336,6 +395,7 @@ entry:
   %sc = load ptr, ptr %ctx, align 8
   %il = load ptr, ptr %ilp, align 8
   %scale = load float, ptr %scalep, align 4
+  %swl_p = alloca %struct.SampledWavelengths, align 32
   %samp = alloca %struct.PbrtSampler, align 8
   %w_cam_a = alloca float, align 4
   %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
@@ -408,6 +468,7 @@ s_step:
   %fixed_wave = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 2)
   %u_lam = select i1 %fixed_wave, float 0.5, float %sampled_lam
   %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
+  store %struct.SampledWavelengths %swl, ptr %swl_p, align 32
   %cs_sample = call %struct.CameraSample @pbrt_scene_camera_sample(ptr %sc, ptr %samp, ptr %flt)
   %foff = extractvalue %struct.CameraSample %cs_sample, 0
   %fw = extractvalue %struct.CameraSample %cs_sample, 1
@@ -426,7 +487,7 @@ s_step:
   %w_cam_ok = fcmp ogt float %w_cam, 0.0
   br i1 %w_cam_ok, label %s_trace, label %s_eval_done
 s_trace:
-  %L0 = call <4 x float> @ao_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, ptr %il, float %scale)
+  %L0 = call <4 x float> @ao_li(ptr %sc, %struct.Ray %ray, ptr %swl_p, ptr %samp, ptr %il, float %scale, %struct.Vec2f %pf, %struct.CameraSample %cs_sample)
   %vw_cam = call <4 x float> @splat4(float %w_cam)
   %L_scaled = fmul <4 x float> %L0, %vw_cam
   br label %s_eval_done
@@ -434,8 +495,9 @@ s_eval_done:
   %L = phi <4 x float> [ zeroinitializer, %s_step ], [ %L_scaled, %s_trace ]
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
-  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
-  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  %swl_out = load %struct.SampledWavelengths, ptr %swl_p, align 32
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl_out, float %fw)
+  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl_out, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
   %acc_next = phi <4 x double> [ %acc, %s_eval_done ], [ %acc_new, %s_acc ]
@@ -1431,8 +1493,6 @@ entry:
 
 declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare i32 @pbrt_light_is_delta(ptr)
-declare i32 @pbrt_scene_has_interface(ptr)
-declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare float @pbrt_camera_sample_time(ptr, float)
 declare i32 @pbrt_bdpt_camera_sample_wi_time(ptr, ptr, float, %struct.Vec3f, %struct.Vec2f, ptr)
 
@@ -1532,7 +1592,7 @@ finish:
   ret void
 }
 
-define internal void @lightpath_eval_sample(ptr %sc, ptr %power_ls, float %crop_scale, ptr %samp, i32 %has_iface, ptr %cam_md, float %scale) nounwind {
+define internal void @lightpath_eval_sample(ptr %sc, ptr %power_ls, float %crop_scale, ptr %samp, ptr %cam_md, float %scale) nounwind {
 entry:
   %replacement = alloca %struct.PbrtMaterial, align 32
   %p_l_a = alloca float, align 4
@@ -1665,7 +1725,7 @@ dv_emit:
 dv_vis:
   %dv_o = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %le_p, %struct.Vec3f %perr, %struct.Vec3f %le_n, %struct.Vec3f %c0_dir)
   %dv_d = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %c0_pl, %struct.Vec3f %dv_o)
-  %dv_occ = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float f0x3F7FF972, i32 %has_iface)
+  %dv_occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float f0x3F7FF972)
   %dv_ok = icmp eq i32 %dv_occ, 0
   br i1 %dv_ok, label %dv_splat, label %start_trace
 dv_splat:
@@ -1841,7 +1901,7 @@ cam_vis:
   %sro = extractvalue %struct.Ray %sray, 0
   %srd = extractvalue %struct.Ray %sray, 1
   %stmax = load float, ptr %stmax_a, align 4
-  %occ = call i32 @pbrt_shadow_occluded_ex(ptr %sc, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax, i32 %has_iface)
+  %occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %sro, %struct.Vec3f %srd, float %stmax)
   %vis = icmp eq i32 %occ, 0
   br i1 %vis, label %cam_splat, label %sample_next
 cam_splat:
@@ -1896,10 +1956,8 @@ entry:
   %sk_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 2
   %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %seed_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
-  %has_iface_p = getelementptr %struct.LightPathCtx, ptr %vctx, i64 0, i32 3
-  %scale_p = getelementptr %struct.LightPathCtx, ptr %vctx, i64 0, i32 4
-  %cam_md = getelementptr %struct.LightPathCtx, ptr %vctx, i64 0, i32 5
-  %has_iface = load i32, ptr %has_iface_p, align 4
+  %scale_p = getelementptr %struct.LightPathCtx, ptr %vctx, i64 0, i32 3
+  %cam_md = getelementptr %struct.LightPathCtx, ptr %vctx, i64 0, i32 4
   %scale = load float, ptr %scale_p, align 4
   %ninf_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 40
   %ninf = load i32, ptr %ninf_p, align 4
@@ -1935,7 +1993,7 @@ environment:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
   br label %emission
 emission:
-  call void @lightpath_eval_sample(ptr %sc, ptr %power_ls, float %crop_sc, ptr %samp, i32 %has_iface, ptr %cam_md, float %scale)
+  call void @lightpath_eval_sample(ptr %sc, ptr %power_ls, float %crop_sc, ptr %samp, ptr %cam_md, float %scale)
   %s1 = add i32 %s, 1
   br label %s_loop
 x_next:
@@ -1999,17 +2057,14 @@ entry:
 
   %c3 = getelementptr %struct.LightPathCtx, ptr %ctx, i64 0, i32 3
   %c4 = getelementptr %struct.LightPathCtx, ptr %ctx, i64 0, i32 4
-  %c5 = getelementptr %struct.LightPathCtx, ptr %ctx, i64 0, i32 5
-  %has_iface = call i32 @pbrt_scene_has_interface(ptr %sc)
   %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %count_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %count = load i32, ptr %count_p, align 4
   %ds = call float @pbrt_camera_diff_scale(i32 %count)
   %fixed = call i1 @pbrt_scene_jitter_disabled(ptr %sc, i32 1)
   %scale = select i1 %fixed, float 1.0, float %ds
-  store i32 %has_iface, ptr %c3, align 4
-  store float %scale, ptr %c4, align 4
-  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %c5)
+  store float %scale, ptr %c3, align 4
+  call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %c4)
   %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @lightpath_tile_worker, ptr %ctx)
   %t1 = call i64 @lml_time_monotonic_ns()

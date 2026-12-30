@@ -426,8 +426,7 @@ pub const LIGHT_PATH_CTX_SCENE: usize = 0
 pub const LIGHT_PATH_CTX_POWER_SAMPLER: usize = 8
 pub const LIGHT_PATH_CTX_CROP_SCALE: usize = 16
 pub const LIGHT_PATH_CTX_PROJECTION: usize = 24
-pub const LIGHT_PATH_CTX_HAS_INTERFACE: usize = 136
-pub const LIGHT_PATH_CTX_SIZE: usize = 144
+pub const LIGHT_PATH_CTX_SIZE: usize = 136
 
 pub const LIGHT_SIBLING_PAIR_CX: usize = 0
 pub const LIGHT_SIBLING_PAIR_CY: usize = 16

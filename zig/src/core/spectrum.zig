@@ -166,20 +166,22 @@ pub fn cieXyzEval(lambda_nm: Float) Vec3 {
 }
 
 pub fn swlToXyz(L: SampledSpectrum, swl: *const SampledWavelengths) Vec3 {
-    const Lv = specSafeDiv(L, swl.pdf);
-    var sx: Float = 0.0;
-    var sy: Float = 0.0;
-    var sz: Float = 0.0;
+    // SampledSpectrum::ToXYZ weights each lane before dividing by its PDF.
+    var x = specZero();
+    var y = specZero();
+    var z = specZero();
     inline for (0..4) |i| {
         if (spectralIndex(swl.lambda[i])) |idx| {
-            const lv = Lv[i];
-            sx += spec_data.spec_CIE_X[idx] * lv;
-            sy += spec_data.spec_CIE_Y[idx] * lv;
-            sz += spec_data.spec_CIE_Z[idx] * lv;
+            x[i] = spec_data.spec_CIE_X[idx];
+            y[i] = spec_data.spec_CIE_Y[idx];
+            z[i] = spec_data.spec_CIE_Z[idx];
         }
     }
-    const inv = 0.25 / cie_y_integral;
-    return .{ .x = sx * inv, .y = sy * inv, .z = sz * inv };
+    return .{
+        .x = specAvg(specSafeDiv(x * L, swl.pdf)) / cie_y_integral,
+        .y = specAvg(specSafeDiv(y * L, swl.pdf)) / cie_y_integral,
+        .z = specAvg(specSafeDiv(z * L, swl.pdf)) / cie_y_integral,
+    };
 }
 
 pub fn swlToY(L: SampledSpectrum, swl: *const SampledWavelengths) Float {

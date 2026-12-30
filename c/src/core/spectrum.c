@@ -59,19 +59,21 @@ Vec3f pbrt_cie_xyz_eval(Float lambda_nm) {
 }
 
 Vec3f pbrt_swl_to_xyz(SampledSpectrum L, const SampledWavelengths *swl) {
-    SampledSpectrum Lv = spec_safe_div(L, swl->pdf);
-    Float sx = PBRT_F(0.0), sy = PBRT_F(0.0), sz = PBRT_F(0.0);
+    /* SampledSpectrum::ToXYZ weights each lane before dividing by its PDF. */
+    SampledSpectrum x = {}, y = {}, z = {};
     for (i32 i = 0; i < 4; ++i) {
         i32 idx = pbrt_spectral_index(swl->lambda[i]);
         if (idx >= 0 && idx < PBRT_N_CIE_SAMPLES) {
-            Float lv = Lv[i];
-            sx += g_spec_CIE_X[idx] * lv;
-            sy += g_spec_CIE_Y[idx] * lv;
-            sz += g_spec_CIE_Z[idx] * lv;
+            x[i] = g_spec_CIE_X[idx];
+            y[i] = g_spec_CIE_Y[idx];
+            z[i] = g_spec_CIE_Z[idx];
         }
     }
-    Float inv = PBRT_F(0.25) / PBRT_CIE_Y_INTEGRAL;
-    return (Vec3f){ sx * inv, sy * inv, sz * inv };
+    return (Vec3f){
+        spec_avg(spec_safe_div(x * L, swl->pdf)) / PBRT_CIE_Y_INTEGRAL,
+        spec_avg(spec_safe_div(y * L, swl->pdf)) / PBRT_CIE_Y_INTEGRAL,
+        spec_avg(spec_safe_div(z * L, swl->pdf)) / PBRT_CIE_Y_INTEGRAL,
+    };
 }
 
 Float pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl) {

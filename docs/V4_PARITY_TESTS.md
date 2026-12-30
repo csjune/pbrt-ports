@@ -114,7 +114,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,772 cases, 2,281 seed comparisons and 495 four-thread replays
+The suite contains 1,787 cases, 2,296 seed comparisons and 510 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -131,6 +131,11 @@ and in a file. Truncating the tail or extending the endpoint values outside the
 table must change the result. The `conductor/*` cases compare an RGB literal
 with a named constant on plain and coated metals. The `invert/*` cases compare
 a scaled, inverted image to a constant computed after inversion and clamping.
+The `outer-scale/*` cases compare a constant multiplier with a mix of identical
+endpoints after inversion or RGB conversion, including zero and swapped operands.
+The `mix/filtered/*` cases compare a minified mask with its coarsest mip texel
+and unminified checks. Wavefront coverage includes nested mixtures, a camera
+inside a medium and an orthographic camera.
 Each check also requires a distinct result from its contrast scene.
 
 The `terminal/*` cases illuminate the camera with an emissive glass surface

@@ -1251,6 +1251,35 @@ def material_inputs():
                        flags=flags, replay=True, files=files, control=mapped(expected),
                        contrast=mapped(image + ' "bool invert" false'))
 
+        # An outer scale acts on the evaluated texture. A varying multiplier with
+        # identical endpoints bypasses the constant-folding path in the parser.
+        for name, kind, pixel, factor, invert in (
+                ('roughness', 'float', b'\xff', '0.5', True),
+                ('swapped', 'float', b'\xff', '0.5', True),
+                ('zero', 'float', b'\xff', '0', True),
+                ('tint', 'spectrum', b'\xff\0\xff', '0.5', True),
+                ('color', 'spectrum', b'\xff\x40\x80', '0.5', False)):
+            def scaled(value, varying=False):
+                lines = [f'Texture "base" "{kind}" "imagemap" "string filename" "input.png" '
+                         '"string encoding" "linear" "string filter" "point" "float scale" 0.75'
+                         + (' "bool invert" true' if invert else '')]
+                if varying:
+                    lines.append(f'Texture "gain" "float" "mix" "float tex1" {value} '
+                                 f'"float tex2" {value} "float amount" 0.25')
+                    args = '"texture tex" "base" "texture scale" "gain"'
+                elif name == 'swapped':
+                    args = f'"float tex" {value} "texture scale" "base"'
+                else:
+                    args = f'"texture tex" "base" "float scale" {value}'
+                lines.append(f'Texture "r" "{kind}" "scale" {args}')
+                lines.append('Material "conductor" "texture roughness" "r"' if kind == 'float'
+                             else 'Material "diffuse" "texture reflectance" "r"')
+                return room('\n'.join(lines))
+
+            files = (('input.png', png(1, 1, len(pixel), b'\0' + pixel)),)
+            yield Case(f'outer-scale/{name}/{mode}', scaled(factor), flags=flags, replay=True,
+                       files=files, control=scaled(factor, varying=True), contrast=scaled('1'))
+
 
 def scalar_textures(fp64):
     """Check the channel with single-channel controls rendered by each program."""

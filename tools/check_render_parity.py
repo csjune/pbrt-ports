@@ -246,6 +246,7 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                         elif case.contrast:
                             subject, what = {'nanovdb': ('NanoVDB', 'Density grid'),
                                              'mix': ('mix footprint', 'Mix mask filtering'),
+                                             'outer-scale': ('outer multiplier', 'Texture scaling'),
                                              'spectrum': ('spectrum', 'Spectrum'),
                                              'conductor': ('reflectance', 'Reflectance'),
                                              'terminal': ('final surface', 'Dispersion'),

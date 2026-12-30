@@ -29,6 +29,7 @@ class CaseTests(unittest.TestCase):
                 'media': 114, 'nanovdb': 2, 'integrator': 45, 'photon-grid': 12, 'preview': 4,
                 'measured': 25, 'light': 42, 'image-light': 72,
                 'texture': 147, 'spectrum': 22, 'invert': 8, 'conductor': 8, 'terminal': 4,
+                'outer-scale': 10,
                 'sampler': 36, 'seed': 36, 'sensor': 8,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 83, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 33,
@@ -191,6 +192,20 @@ class CaseTests(unittest.TestCase):
                         self.assertIn('"bool invert" true', c.text)
                         self.assertEqual(c.text.replace('"bool invert" true', '"bool invert" false'),
                                          c.contrast)
+                elif c.name.startswith('outer-scale/'):
+                    self.assertTrue(c.replay)
+                    self.assertEqual('--wavefront' in c.flags, c.name.endswith('/wavefront'))
+                    self.assertEqual(set(dict(c.files)), {'input.png'})
+                    self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                    kind = c.name.split('/')[1]
+                    factor = '0' if kind == 'zero' else '0.5'
+                    param = 'tex' if kind == 'swapped' else 'scale'
+                    self.assertEqual('"bool invert" true' in c.text, kind != 'color')
+                    self.assertIn(f'"float tex1" {factor} "float tex2" {factor}', c.control)
+                    self.assertIn('"texture scale" "gain"', c.control)
+                    head, args = c.text.split('Texture "r"', 1)
+                    changed = args.replace(f'"float {param}" {factor}', f'"float {param}" 1')
+                    self.assertEqual(head + 'Texture "r"' + changed, c.contrast)
                 elif c.name.startswith('mix/filtered/'):
                     self.assertEqual(set(dict(c.files)), {'mask.png', 'solid.png'})
                     mode = c.name.split('/')[-1]

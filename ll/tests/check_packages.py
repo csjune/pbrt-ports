@@ -54,6 +54,7 @@ REQUIRED = {
                'tri8_edge': {'diff', 'err'}},
     'shapes_ext.ll': {'blp_det': {'det'}, 'blp_dop4': {'p1', 'err'}},
     'linalg_shims.ll': {'pbrt_dot_normal': {'err', 'sum', 'd'},
+                        'pbrt_mat3_mul': {'first', 'second', 'sum'},
                         'matrix_add_product': {'prod_err'}, 'inverse3_cpu': {'det'}},
 }
 

@@ -4550,6 +4550,7 @@ fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec
         uv = uv_d
     }
     let tk_p: usize = textures + alpha_tid as i64 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_KIND
+    let face_idx = shapes_ext.tri_face_index(mesh, tri_idx)
     let tkind: i32 = mem.load_i32(tk_p)
     var a: f32 = 0.0
     if tkind >= 2 {
@@ -4620,10 +4621,10 @@ fn tri_alpha_intersect_raw(mesh: usize, tri_idx: i32, ro: rec.Vec3f, rd: rec.Vec
         } else {
             ns_fin = gn
         }
-        let a_proc: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, pHit, tri_idx, uv, ns_fin)
+        let a_proc: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, pHit, face_idx, uv, ns_fin)
         a = a_proc
     } else {
-        let a_fast: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, rec.zero_vec3f(), tri_idx, uv, rec.zero_vec3f())
+        let a_fast: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, rec.zero_vec3f(), face_idx, uv, rec.zero_vec3f())
         a = a_fast
     }
     if a < 1.0 as f32 {
@@ -4663,6 +4664,9 @@ fn eval_alpha_lane(alane: usize, blk: usize, hl: i32, meshes: usize, textures: u
     let uva: rec.Vec2f = rec.Vec2f { x: uu, y: 0.0 }
     let uv: rec.Vec2f = vec.with_vec2f_1(uva, vv)
     let tk_p: usize = textures + alpha_tid as i64 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_KIND
+    let mid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_MESH_ID)
+    let mesh: usize = meshes + mid as i64 as usize * layout.PBRT_TRI_MESH_SIZE
+    let face_idx = shapes_ext.tri_face_index(mesh, tri_idx)
     let tkind: i32 = mem.load_i32(tk_p)
     var a: f32 = 0.0
     if tkind >= 2 {
@@ -4705,8 +4709,6 @@ fn eval_alpha_lane(alane: usize, blk: usize, hl: i32, meshes: usize, textures: u
         let cr: rec.Vec3f = vec.with_vec3f_2(cr1, crz)
         let gn0: rec.Vec3f = linalg_shims.vec3_normalize(cr)
         let gn_neg: rec.Vec3f = linalg_shims.vec3_neg(gn0)
-        let mid: i32 = mem.load_i32(alane + layout.ALPHA_LANE_MESH_ID)
-        let mesh: usize = meshes + mid as i64 as usize * layout.PBRT_TRI_MESH_SIZE
         let rev: i32 = mem.load_i32(mesh + layout.PBRT_TRI_MESH_REVERSE_ORIENT)
         let gn: rec.Vec3f = if (rev & 1) != 0 { gn_neg } else { gn0 }
         let N: usize = mem.load_usize(mesh + layout.PBRT_TRI_MESH_NORMALS)
@@ -4743,10 +4745,10 @@ fn eval_alpha_lane(alane: usize, blk: usize, hl: i32, meshes: usize, textures: u
         } else {
             ns_fin = gn
         }
-        let a_proc: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, pHit, tri_idx, uv, ns_fin)
+        let a_proc: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, pHit, face_idx, uv, ns_fin)
         a = a_proc
     } else {
-        let a_fast: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, rec.zero_vec3f(), tri_idx, uv, rec.zero_vec3f())
+        let a_fast: f32 = materials.eval_texture_float_full(textures, alpha_tid, 1.0 as f32, rec.zero_vec3f(), face_idx, uv, rec.zero_vec3f())
         a = a_fast
     }
     if !(a < 1.0 as f32) {

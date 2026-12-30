@@ -1385,6 +1385,7 @@ pub const PBRT_TRI_MESH_REVERSE_ORIENT: usize = 48
 pub const PBRT_TRI_MESH_INSIDE_MED_ID: usize = 52
 pub const PBRT_TRI_MESH_OUTSIDE_MED_ID: usize = 56
 // The low 31 bits hold a one-based declaration order. Zero denotes a raw mesh.
+// A set high bit means indices[3*n_tris..4*n_tris] holds one face ID per triangle.
 pub const PBRT_TRI_MESH_ORDER: usize = 60
 pub const PBRT_TRI_MESH_SIZE: usize = 64
 

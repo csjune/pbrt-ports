@@ -170,6 +170,7 @@ declare %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none), float, 
 declare float @pbrt_tri_area(ptr captures(none), i32) nounwind memory(read)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare float @pbrt_tri_sample_area(ptr, i32, %struct.Vec2f, ptr, ptr)
+declare i32 @pbrt_tri_face_index(ptr readonly captures(none), i32) nounwind memory(read)
 declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(read, argmem: readwrite)
 declare { %struct.Vec3f, %struct.Vec2f, float } @pbrt_patch_incident(ptr captures(none), %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1) nounwind memory(read)
 declare { %struct.Vec3f, float } @pbrt_tri_spherical(ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1) nounwind memory(read)
@@ -2512,10 +2513,11 @@ sa_uniform:
 sa_interp:
   %bary = phi %struct.Vec3f [ %coords, %sa_spherical ], [ %flat, %sa_uniform ]
   %cond_pdf = phi float [ %conditional, %sa_spherical ], [ 0.0, %sa_uniform ]
+  %tex_face = call i32 @pbrt_tri_face_index(ptr %mp, i32 %tri)
   %face_area = call float @pbrt_tri_point_uv(ptr %mp, i32 %tri, %struct.Vec3f %bary, ptr %pt_a, ptr %pn_a, ptr %uv_a, ptr %err)
   br label %sa_point
 sa_point:
-  %tidx = phi i32 [ %tri, %sa_interp ], [ %face, %sa_shading ]
+  %tidx = phi i32 [ %tex_face, %sa_interp ], [ %face, %sa_shading ]
   %flags = phi ptr [ %mf8p_a, %sa_interp ], [ %sflags, %sa_shading ]
   %direction_pdf = phi float [ %cond_pdf, %sa_interp ], [ %shape_pdf, %sa_shading ]
   %mf8_a = load i32, ptr %flags, align 4
@@ -2948,7 +2950,7 @@ regular:
   ret float %r
 }
 
-; Known hit, so the face comes from the SurfaceInteraction, not a new ray.
+; The emitter stores the triangle index. A Ptex face ID may span several triangles.
 ; A face is a light. Only the integrator multiplies by its light PMF.
 define dso_local float @pbrt_path_area_pdf(ptr captures(none) %light, ptr captures(none) %meshes, i32 %face, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n, %struct.Vec3f %wi, %struct.Vec2f %hit_uv) nounwind memory(read) {
 entry:
@@ -2984,12 +2986,18 @@ project:
   %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %idx
   %face_p = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 7
   %selected = load i32, ptr %face_p, align 4
-  %match = icmp eq i32 %face, %selected
+  %nt_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %nt = load i32, ptr %nt_p, align 4
+  %valid_tri = icmp ult i32 %selected, %nt
+  br i1 %valid_tri, label %check_face, label %miss
+check_face:
+  %id = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %selected)
+  %match = icmp eq i32 %face, %id
   br i1 %match, label %evaluate, label %miss
 miss:
   ret float 0.0
 evaluate:
-  %result = call { %struct.Vec3f, float } @pbrt_tri_spherical(ptr %mesh, i32 %face, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false)
+  %result = call { %struct.Vec3f, float } @pbrt_tri_spherical(ptr %mesh, i32 %selected, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false)
   %conditional = extractvalue { %struct.Vec3f, float } %result, 1
   %stable = fcmp ogt float %conditional, 0.0
   br i1 %stable, label %weighted, label %area

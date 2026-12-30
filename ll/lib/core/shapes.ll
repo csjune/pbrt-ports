@@ -260,6 +260,43 @@ entry:
   ret %struct.Vec3f %pErr
 }
 
+; When present, face IDs immediately follow the 3*n_tris vertex indices.
+define dso_local i1 @pbrt_tri_has_faces(ptr readonly captures(none) %mesh) nounwind alwaysinline memory(argmem: read) {
+entry:
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 11
+  %order = load i32, ptr %order_p, align 4
+  %mapped = icmp slt i32 %order, 0
+  ret i1 %mapped
+}
+
+; Geometry-only callers use raw local IDs. Parsed meshes without a face map
+; use the default Ptex face 0, independent of tessellation and BVH order.
+define dso_local i32 @pbrt_tri_face_index(ptr readonly captures(none) %mesh, i32 %tri) nounwind alwaysinline memory(read) {
+entry:
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 11
+  %order = load i32, ptr %order_p, align 4
+  %mapped = icmp slt i32 %order, 0
+  br i1 %mapped, label %lookup, label %fallback
+
+lookup:
+  %nt_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %nt = load i32, ptr %nt_p, align 4
+  %idx_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
+  %idx = load ptr, ptr %idx_p, align 8
+  %nt64 = zext i32 %nt to i64
+  %tri64 = zext i32 %tri to i64
+  %first = mul i64 %nt64, 3
+  %off = add i64 %first, %tri64
+  %id_p = getelementptr i32, ptr %idx, i64 %off
+  %id = load i32, ptr %id_p, align 4
+  ret i32 %id
+
+fallback:
+  %raw = icmp eq i32 %order, 0
+  %default = select i1 %raw, i32 %tri, i32 0
+  ret i32 %default
+}
+
 ; The two sampling laws share point, geometric normal and alpha UVs.
 ; For emission, also return the interval midpoint and half-width via out_p/out_err.
 ; Return the face area, not its reciprocal.
@@ -943,7 +980,8 @@ done_deriv:
   %mid_sn = or i32 %mesh_id, 1073741824
   %mid_out = select i1 %has_n, i32 %mid_sn, i32 %mesh_id
   store i32 %mid_out, ptr %f11, align 4
-  store i32 %tri_idx, ptr %f12, align 4
+  %face_idx = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %tri_idx)
+  store i32 %face_idx, ptr %f12, align 4
   store i32 %in_med, ptr %f13, align 4
   store i32 %out_med, ptr %f14, align 4
   %f15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15

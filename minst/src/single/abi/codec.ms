@@ -1254,7 +1254,7 @@ pub fn write_pbrt_texture(address: usize, value: rec.PbrtTexture) {
 }
 
 pub fn read_pbrt_tri_mesh(address: usize) -> rec.PbrtTriMesh {
-    return rec.PbrtTriMesh { n_verts: mem.load_i32(address), n_tris: mem.load_i32(address + 4), positions: mem.load_usize(address + 8), normals: mem.load_usize(address + 16), uv: mem.load_usize(address + 24), indices: mem.load_usize(address + 32), mat_id: mem.load_i32(address + 40), area_light_base: mem.load_i32(address + 44), reverse_orient: mem.load_i32(address + 48), inside_med_id: mem.load_i32(address + 52), outside_med_id: mem.load_i32(address + 56) }
+    return rec.PbrtTriMesh { n_verts: mem.load_i32(address), n_tris: mem.load_i32(address + 4), positions: mem.load_usize(address + 8), normals: mem.load_usize(address + 16), uv: mem.load_usize(address + 24), indices: mem.load_usize(address + 32), mat_id: mem.load_i32(address + 40), area_light_base: mem.load_i32(address + 44), reverse_orient: mem.load_i32(address + 48), inside_med_id: mem.load_i32(address + 52), outside_med_id: mem.load_i32(address + 56), order: mem.load_i32(address + 60) }
 }
 
 pub fn write_pbrt_tri_mesh(address: usize, value: rec.PbrtTriMesh) {
@@ -1269,6 +1269,7 @@ pub fn write_pbrt_tri_mesh(address: usize, value: rec.PbrtTriMesh) {
     mem.store_i32(address + 48, value.reverse_orient)
     mem.store_i32(address + 52, value.inside_med_id)
     mem.store_i32(address + 56, value.outside_med_id)
+    mem.store_i32(address + 60, value.order)
 }
 
 pub fn read_portal(address: usize) -> rec.Portal {

@@ -583,7 +583,7 @@ entry:
   br i1 %oom, label %fail, label %ok
 ok:
   call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %mesh, i64 %sz, i1 false)
-  ; Reserve the existing alignment gap for the one-based declaration order.
+  ; The high bit of field 11 is reserved for per-face texture IDs.
   %other_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
   %curve_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 27
   %others = load i32, ptr %other_p, align 4
@@ -591,7 +591,7 @@ ok:
   %prev = add i32 %others, %segments
   %pos = add i32 %prev, %idx
   %ordinal = add i32 %pos, 1
-  %order_p = getelementptr i32, ptr %slot, i64 15
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %slot, i64 0, i32 11
   store i32 %ordinal, ptr %order_p, align 4
   ret i32 %idx
 fail:
@@ -1113,7 +1113,7 @@ go:
   br i1 %oom, label %fail, label %ok
 ok:
   call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %mesh, i64 %sz, i1 false)
-  ; Reserve the existing alignment gap for the one-based declaration order.
+  ; The high bit of field 11 is reserved for per-face texture IDs.
   %other_p = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 5
   %curve_p = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 8
   %others = load i32, ptr %other_p, align 4
@@ -1121,7 +1121,7 @@ ok:
   %prev = add i32 %others, %segments
   %pos = add i32 %prev, %idx
   %ordinal = add i32 %pos, 1
-  %order_p = getelementptr i32, ptr %slot, i64 15
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %slot, i64 0, i32 11
   store i32 %ordinal, ptr %order_p, align 4
   ret i32 %idx
 fail:

@@ -1451,6 +1451,10 @@ fn disp_queue_free(ctx: usize) {
 fn disp_entry_get_mesh(sc: usize, e: usize) -> usize {
     let pr: usize = mem.load_usize(e + layout.DEFERRED_DISP_PROTO)
     let mi: i32 = mem.load_i32(e + layout.DEFERRED_DISP_MESH_IDX)
+    return mesh_at(sc, pr, mi)
+}
+
+fn mesh_at(sc: usize, pr: usize, mi: i32) -> usize {
     var marr: usize = 0
     if pr != 0 {
         let pm_a: usize = mem.load_usize(pr + layout.PBRT_PROTO_MESHES)
@@ -4320,7 +4324,11 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
                 dstUV = 0
             }
             let nt3: i32 = n_tris * 3
-            let dstI: usize = ffi.lml_alloc_zero_with_hugepage_hint(nt3 as i64 << 2)
+            // Keep malformed optional lists on the ordinary (unmapped) mesh path.
+            let ids = lexer.pl_get_ints(pl, mem.literal("faceIndices"), arr_cnt)
+            let mapped = ids != 0 && mem.load_i32(arr_cnt) == n_tris
+            let extra: i64 = if mapped { n_tris as i64 } else { 0 }
+            let dstI: usize = ffi.lml_alloc_zero_with_hugepage_hint((nt3 as i64 + extra) << 2)
             if dstI == 0 {
                 ffi.lml_free(dstP)
                 ffi.lml_free(dstN)
@@ -4360,6 +4368,11 @@ fn handle_shape_at(ctx: usize, shape_type: usize, pl: usize, ctm: usize) {
                 mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, omed)
                 let mid_tm: i32 = add_mesh_target(ctx, mesh)
                 if mid_tm >= 0 {
+                    if mapped {
+                        mem.copy(dstI + nt3 as usize * 4, ids, extra as usize * 4)
+                        let order_p = mesh_at(sc, cp_sh, mid_tm) + layout.PBRT_TRI_MESH_ORDER
+                        mem.store_i32(order_p, mem.load_i32(order_p) | (-2147483647 - 1))
+                    }
                     maybe_attach_area_light(ctx, mid_tm)
                     if dstUV == 0 {
                         return

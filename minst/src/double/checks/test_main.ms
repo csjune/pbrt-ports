@@ -174,7 +174,7 @@ fn test_fp64_all() {
     codec.write_vec3f(pos + 4 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 1.0, y: -1.0, z: 1000000.0002 })
     codec.write_vec3f(pos + 5 as usize * layout.VEC3F_SIZE, rec.Vec3f { x: 0.0, y: 1.0, z: 1000000.0002 })
     codec.write_i32_array6(idx, rec.I32Array6 { item0: 0, item1: 1, item2: 2, item3: 3, item4: 4, item5: 5 })
-    let m0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 6, n_tris: 2, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, pos)
+    let m0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 6, n_tris: 2, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, pos)
     let m1: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(m0, idx)
     codec.write_pbrt_tri_mesh(mesh, m1)
     let h0: i32 = shapes.tri_intersect(mesh, 0, 0, rec.Vec3f { x: 0.0, y: 0.0, z: 999999.0 }, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }, 10.0, si0)
@@ -440,7 +440,7 @@ fn test_fp64_all() {
     let ea_av: f64 = ffi.fabs_f64(ea_dv)
     let ok_eau: bool = ea_au < 1e-14
     let ok_ea: bool = ok_eau && (ea_av < 1e-14)
-    let bm0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 8, n_tris: 12, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, fixtures.fp64_cube_v())
+    let bm0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 8, n_tris: 12, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, fixtures.fp64_cube_v())
     let bm1: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(bm0, fixtures.fp64_cube_i())
     codec.write_pbrt_tri_mesh(mesh, bm1)
     let bvh_rc: i32 = bvh.bvh_build(bvh_hi, mesh, 1)

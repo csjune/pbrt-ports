@@ -629,7 +629,7 @@ fn test_triangle_geometric_normal() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     let points: usize = mem.stack(36, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
-    let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: fixtures.gn_indices(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, points)
+    let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: fixtures.gn_indices(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, points)
     codec.write_pbrt_tri_mesh(mesh, m)
     codec.write_vec3f_array3(points, rec.Vec3fArray3 { item0: rec.Vec3f { x: -108.0 as f32, y: 21.0853 as f32, z: -588.6283 as f32 }, item1: rec.Vec3f { x: 72.0 as f32, y: 21.0853 as f32, z: -588.6283 as f32 }, item2: rec.Vec3f { x: 72.0 as f32, y: 198.3507 as f32, z: -557.3717 as f32 } })
     shapes.tri_fill_si(mesh, 0, 0, rec.Vec3f { x: 0.0 as f32, y: 0.0 as f32, z: -1.0 as f32 }, 1.0 as f32, 0.25 as f32, 0.25 as f32, 0.5 as f32, si)
@@ -1697,6 +1697,7 @@ fn test_film_storage() {
 // A mesh that skips displacement already has authored vertex normals.
 fn test_displaced_xform() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let p: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let n: usize = mem.stack(layout.VEC3F_SIZE, 16)

@@ -15,6 +15,7 @@ use render.intersection
 use render.materials
 use render.portal
 use render.shapes
+use render.shapes_ext
 use render.spherical_rectangle
 use render.spherical_triangle
 use std.native as mem
@@ -711,7 +712,7 @@ fn area_position(light: usize, meshes: usize, u: rec.Vec2f, u_tri: f64, pt_a: us
             cond_pdf = 0.0
         }
         shapes.tri_point_uv(mp, tri, bary, pt_a, pn_a, uv_a, err_value)
-        tidx = tri
+        tidx = shapes_ext.tri_face_index(mp, tri)
         flags = mf8p_a
         direction_pdf = cond_pdf
     }
@@ -1074,7 +1075,7 @@ pub fn light_infinite_origin_pdf(light: usize, origin: rec.Vec3f, wi: rec.Vec3f)
     return r
 }
 
-// Known hit, so the face comes from the SurfaceInteraction, not a new ray.
+// The emitter stores the triangle index. A Ptex face ID may span several triangles.
 // A face is a light. Only the integrator multiplies by its light PMF.
 pub fn path_area_pdf(light: usize, meshes: usize, face: i32, ref_p: rec.Vec3f, ref_n: rec.Vec3f, hit_p: rec.Vec3f, hit_n: rec.Vec3f, wi: rec.Vec3f, hit_uv: rec.Vec2f) -> f64 {
     let mid: i32 = mem.load_i32(light + layout.PBRT_LIGHT_MESH_ID)
@@ -1084,10 +1085,11 @@ pub fn path_area_pdf(light: usize, meshes: usize, face: i32, ref_p: rec.Vec3f, r
     if (has_index && (meshes != 0)) && no_shape {
         let mesh: usize = meshes + mid as i64 as usize * layout.PBRT_TRI_MESH_SIZE
         let selected: i32 = mem.load_i32(light + layout.PBRT_LIGHT_P1)
-        if face != selected {
+        let count = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+        if selected as u32 >= count as u32 || face != shapes_ext.tri_face_index(mesh, selected) {
             return 0.0
         }
-        let result: rec.Vec3fF64Result = spherical_triangle.tri_spherical(mesh, face, ref_p, ref_n, rec.zero_vec2f(), wi, false)
+        let result: rec.Vec3fF64Result = spherical_triangle.tri_spherical(mesh, selected, ref_p, ref_n, rec.zero_vec2f(), wi, false)
         let conditional: f64 = result.b
         if conditional > 0.0 {
             return conditional

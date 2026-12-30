@@ -185,6 +185,15 @@ with `@pbrt_mipmap_free`.
 
 `PbrtTriMeshData` matches `LmlPlyMesh`, **not** the 80-byte `LmlPlyTriQuadMesh` used for mixed faces. The latter stores separate index buffers and optional face IDs in triangle-then-quad order. `@lml_ply_triquad_triangulate_inplace` duplicates each quad ID for both output triangles. `plytool` passes the owned mesh to `@lml_mesh_displace_triquad_from_image_inplace` and frees it with `@lml_ply_triquad_free`. The renderer keeps non-displaced quads bilinear. `@pbrt_loopsubdiv_build` clamps levels to 0–5 and passes whole index triples to `@lml_mesh_loop_subdivide`. `@pbrt_loopsubdiv_limit_normals` computes exact Loop limit-surface unit tangent normals `Normalize(Cross(T, S))` (with area-weighted face-normal fallback for non-manifold or degenerate vertices).
 
+The 64-byte renderer mesh uses field 11 for metadata. The low 31 bits
+hold a one-based declaration order, so mixed primitive types can be merged
+before building an accelerator. A zero word denotes a raw geometry fixture
+whose hit exposes the local triangle index. The high bit indicates that
+the index buffer continues with one signed face ID per triangle after
+the vertex triples. Parsed meshes without a map expose texture face 0.
+A light's triangle number always indexes the geometry, including when
+several triangles share a texture face.
+
 ### Render-only triangle positions
 
 `pbrt_scene_compact_meshes` is an optional, idempotent transition **after**

@@ -9,6 +9,23 @@ use numeric.scattering
 use render.procedural
 use std.native as mem
 
+// When present, face IDs immediately follow the 3*n_tris vertex indices.
+pub fn tri_has_faces(mesh: usize) -> bool {
+    return mem.load_i32(mesh + layout.PBRT_TRI_MESH_ORDER) < 0
+}
+
+// Geometry-only callers use raw local IDs. Parsed meshes without a face map
+// use the default Ptex face 0, independent of tessellation and BVH order.
+pub fn tri_face_index(mesh: usize, tri: i32) -> i32 {
+    let order = mem.load_i32(mesh + layout.PBRT_TRI_MESH_ORDER)
+    if order >= 0 {
+        return if order == 0 { tri } else { 0 }
+    }
+    let nt = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+    let indices = mem.load_usize(mesh + layout.PBRT_TRI_MESH_INDICES)
+    return mem.load_i32(indices + (nt as usize * 3 + tri as usize) * 4)
+}
+
 fn ext_lerpf(t: f32, a: f32, b: f32) -> f32 {
     let left: f32 = (1.0 as f32 - t) * a
     return left + (t * b)

@@ -319,6 +319,7 @@ entry:
   %stmax = alloca float, align 4
 
   call void @c_begin(ptr @n_c1)
+  store %struct.PbrtTriMesh zeroinitializer, ptr %mesh, align 8
   ; v4 Dot(w,n) is negative even though the plain dot rounds to 0 or
   ; positive. OffsetRayOrigin and GetMedium must agree in both directions.
   ; Point3fi(0, 2^-10).Error() is the next float above 2^-10.
@@ -545,6 +546,7 @@ entry:
   %si = alloca %struct.SurfaceInteraction, align 16
 
   call void @c_begin(ptr @n_c2)
+  store %struct.PbrtTriMesh zeroinitializer, ptr %mesh, align 8
   ; Empty BVH must safely return 0
   %brc_e = call i32 @pbrt_bvh_build(ptr %bvh, ptr null, i32 0)
   %ro0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
@@ -1610,6 +1612,7 @@ entry:
   %bvh = alloca %struct.PbrtBVH, align 8
   %si = alloca %struct.SurfaceInteraction, align 16
   call void @c_begin(ptr @n_c7)
+  store %struct.PbrtTriMesh zeroinitializer, ptr %mesh, align 8
 
   ; Part A: 80 geometrically shrinking triangles at x_i = 2^(79-i) (forces deep BVH > 64; tri 79 at x=1.0)
   ; 80 * 3 = 240 vertices = 720 floats (2880 bytes), 240 indices (960 bytes)
@@ -4058,7 +4061,8 @@ entry:
 
 @n_spherical_tri = private unnamed_addr constant [27 x i8] c"core/triangle_incident_mis\00", align 1
 @tri_pos = private constant [12 x float] [ float -1.0, float 3.0, float 1.0, float 1.0, float 3.0, float 1.0, float 0.0, float 3.0, float 0.0, float -1.0, float 3.0, float 0.0 ], align 4
-@tri_idx = private constant [6 x i32] [ i32 0, i32 1, i32 2, i32 0, i32 2, i32 3 ], align 4
+; Both triangles use Ptex face 73. Reverse PDFs still use local geometry.
+@tri_idx = private constant [8 x i32] [ i32 0, i32 1, i32 2, i32 0, i32 2, i32 3, i32 73, i32 73 ], align 4
 
 declare %struct.LightLiSample @pbrt_bdpt_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, ptr, ptr)
 declare %struct.LightLiSample @pbrt_path_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>)
@@ -4099,7 +4103,7 @@ entry:
   call void @c_check(i1 %xok)
   call void @c_check(i1 %zok)
   call void @c_check(i1 %normal)
-  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
+  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 73, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   %wrong = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 1, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   %zero = fcmp oeq float %wrong, 0.0
   call void @c_check(i1 %zero)
@@ -4121,7 +4125,7 @@ entry:
   %pdf = extractvalue %struct.LightLiSample %s, 2
   %baseline = extractvalue %struct.LightLiSample %ref, 2
   %pt = extractvalue %struct.LightLiSample %s, 3
-  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
+  %query = call float @pbrt_path_area_pdf(ptr %light, ptr %mesh, i32 73, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %pt, %struct.Vec3f %n, %struct.Vec3f %wi, %struct.Vec2f zeroinitializer)
   %positive = fcmp ogt float %pdf, 0.0
   %finite = fcmp olt float %pdf, f0x7F800000
   %same = fcmp oeq float %pdf, %baseline
@@ -4871,7 +4875,7 @@ entry:
   %light = alloca %struct.PbrtLight, align 16
   %mesh = alloca %struct.PbrtTriMesh, align 8
   call void @c_begin(ptr @n_spherical_tri)
-  store %struct.PbrtTriMesh { i32 4, i32 2, ptr @tri_pos, ptr null, ptr null, ptr @tri_idx, i32 0, i32 0, i32 0, i32 -1, i32 -1, i32 0 }, ptr %mesh, align 8
+  store %struct.PbrtTriMesh { i32 4, i32 2, ptr @tri_pos, ptr null, ptr null, ptr @tri_idx, i32 0, i32 0, i32 0, i32 -1, i32 -1, i32 -2147483647 }, ptr %mesh, align 8
   store %struct.PbrtLight zeroinitializer, ptr %light, align 16
   %ts = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
   store i32 3, ptr %light, align 4
@@ -6413,6 +6417,7 @@ entry:
   %si = alloca %struct.SurfaceInteraction, align 16
   %dxs = alloca [5 x float], align 4
   call void @c_begin(ptr @n_c_mbvh8_slab)
+  store %struct.PbrtTriMesh zeroinitializer, ptr %mesh, align 8
   store %struct.PbrtBVH zeroinitializer, ptr %bvh, align 8
   %P = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr ([90 x float], ptr null, i32 1) to i64)) ; 30 vertices * 3 floats
   %idx = call ptr @lml_alloc_zero(i64 120) ; 30 * i32

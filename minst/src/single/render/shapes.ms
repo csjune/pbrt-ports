@@ -627,7 +627,7 @@ pub fn tri_fill_si_lane(mesh: usize, mesh_id: i32, tri_idx: i32, rd: rec.Vec3f, 
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_MATERIAL, mat_id)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_LIGHT, al_id)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_MESH, if has_n { mesh_id | 1073741824 } else { mesh_id })
-    mem.store_i32(out_si + layout.SURFACE_INTERACTION_FACE, tri_idx)
+    mem.store_i32(out_si + layout.SURFACE_INTERACTION_FACE, shapes_ext.tri_face_index(mesh, tri_idx))
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_INSIDE, in_med)
     mem.store_i32(out_si + layout.SURFACE_INTERACTION_OUTSIDE, out_med)
     let f15: usize = out_si + layout.SURFACE_INTERACTION_DNDU

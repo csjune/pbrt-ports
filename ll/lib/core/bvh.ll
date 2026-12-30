@@ -269,6 +269,7 @@ declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_tri_intersect_p(ptr, i32, %struct.Vec3f, %struct.Vec3f, float)
+declare i32 @pbrt_tri_face_index(ptr readonly captures(none), i32) nounwind memory(read)
 declare void @pbrt_tri_fill_si_lane(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
 declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -2115,7 +2116,7 @@ test_mesh:
 last_mesh:
   %last_m = sub i32 %nm, 1
   %lm = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %last_m
-  %lmp = getelementptr i32, ptr %lm, i32 15
+  %lmp = getelementptr %struct.PbrtTriMesh, ptr %lm, i64 0, i32 11
   %lm_raw = load i32, ptr %lmp, align 4
   %lm_order = and i32 %lm_raw, 2147483647
   %sorted_m = icmp eq i32 %lm_order, %nm
@@ -2146,7 +2147,7 @@ try_mesh:
   br i1 %maybe_m, label %mesh_order, label %try_shape
 mesh_order:
   %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %mi
-  %mp = getelementptr i32, ptr %mesh, i32 15
+  %mp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 11
   %raw = load i32, ptr %mp, align 4
   %order = and i32 %raw, 2147483647
   %is_mesh = icmp eq i32 %order, %ordinal
@@ -7031,12 +7032,13 @@ chk_tex_kind:
   %uv = phi %struct.Vec2f [ %uv_i, %interp_uv ], [ %uv_d, %def_uv ]
   %at64 = sext i32 %alpha_tid to i64
   %tk_p = getelementptr %struct.PbrtTexture, ptr %textures, i64 %at64, i32 0
+  %face_idx = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %tri_idx)
   %tkind = load i32, ptr %tk_p, align 4
   %is_proc = icmp sge i32 %tkind, 2
   br i1 %is_proc, label %proc_geom, label %eval_fast
 
 eval_fast:
-  %a_fast = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f zeroinitializer, i32 %tri_idx, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer)
+  %a_fast = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f zeroinitializer, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer)
   br label %chk_alpha
 
 proc_geom:
@@ -7142,7 +7144,7 @@ proc_interp_n:
 
 eval_proc:
   %ns_fin = phi %struct.Vec3f [ %gn, %proc_geom ], [ %ns_c, %proc_interp_n ]
-  %a_proc = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f %pHit, i32 %tri_idx, %struct.Vec2f %uv, %struct.Vec3f %ns_fin)
+  %a_proc = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f %pHit, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns_fin)
   br label %chk_alpha
 
 chk_alpha:
@@ -7212,12 +7214,17 @@ entry:
 
   %at64 = sext i32 %alpha_tid to i64
   %tk_p = getelementptr %struct.PbrtTexture, ptr %textures, i64 %at64, i32 0
+  %al0 = getelementptr %struct.AlphaLane, ptr %alane, i64 0, i32 0
+  %mid = load i32, ptr %al0, align 4
+  %mid64 = sext i32 %mid to i64
+  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64
+  %face_idx = call i32 @pbrt_tri_face_index(ptr %mesh, i32 %tri_idx)
   %tkind = load i32, ptr %tk_p, align 4
   %is_proc = icmp sge i32 %tkind, 2
   br i1 %is_proc, label %proc_geom, label %eval_fast, !prof !0
 
 eval_fast:
-  %a_fast = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f zeroinitializer, i32 %tri_idx, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer)
+  %a_fast = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f zeroinitializer, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f zeroinitializer)
   br label %chk_alpha
 
 proc_geom:
@@ -7282,10 +7289,6 @@ proc_geom:
   %gn0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr)
   %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
 
-  %al0 = getelementptr %struct.AlphaLane, ptr %alane, i64 0, i32 0
-  %mid = load i32, ptr %al0, align 4
-  %mid64 = sext i32 %mid to i64
-  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64
   %rp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 8
   %rev = load i32, ptr %rp, align 4
   %rev_b = and i32 %rev, 1
@@ -7352,7 +7355,7 @@ proc_interp_n:
 
 eval_proc:
   %ns_fin = phi %struct.Vec3f [ %gn, %proc_geom ], [ %ns_c, %proc_interp_n ]
-  %a_proc = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f %pHit, i32 %tri_idx, %struct.Vec2f %uv, %struct.Vec3f %ns_fin)
+  %a_proc = call float @pbrt_eval_texture_float_full(ptr %textures, i32 %alpha_tid, float 1.0, %struct.Vec3f %pHit, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns_fin)
   br label %chk_alpha
 
 chk_alpha:

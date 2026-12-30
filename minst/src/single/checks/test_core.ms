@@ -52,6 +52,7 @@ fn test_tri_zero_plane() {
     let P: usize = mem.stack(48, 16)
     let idx: usize = mem.stack(24, 16)
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let stmax: usize = mem.stack(4, 4)
     c_begin(mem.literal("core/tri_intersect_zero_plane"))
@@ -136,7 +137,7 @@ fn test_instance_hit_bounds(mirror: bool) {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let name: usize = if mirror { mem.literal("core/instance_mirror") } else { mem.literal("core/instance_hit_bounds") }
     c_begin(name)
-    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.inst_coords(), normals: 0, uv: 0, indices: fixtures.inst_idx(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 })
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.inst_coords(), normals: 0, uv: 0, indices: fixtures.inst_idx(), mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 })
     let brc: i32 = bvh.bvh_build(blas, mesh, 1)
     let built: bool = brc != 0
     c_check(built)
@@ -185,6 +186,7 @@ fn test_bvh() {
     let P: usize = mem.stack(72, 16)
     let idx: usize = mem.stack(24, 16)
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     let bvh_2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     c_begin(mem.literal("core/bvh_build_and_traverse"))
@@ -922,7 +924,7 @@ fn test_bssrdf_reservoir() {
         }
         i = next
     }
-    let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 900, n_tris: 300, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, pos)
+    let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 900, n_tris: 300, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, pos)
     let tri: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(m, idx)
     codec.write_pbrt_tri_mesh(mesh, tri)
     let rc: i32 = bvh.bvh_build(bvh_2, mesh, 1)
@@ -973,7 +975,7 @@ fn test_bssrdf_reservoir() {
         codec.write_vec3f(pos, hv0)
         codec.write_vec3f(pos + layout.VEC3F_SIZE, hv1)
         codec.write_vec3f(pos + 2 as usize * layout.VEC3F_SIZE, hv2)
-        let hm0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, pos)
+        let hm0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, pos)
         let hm1: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(hm0, idx)
         codec.write_pbrt_tri_mesh(mesh, hm1)
         let hrc: i32 = bvh.bvh_build(bvh_2, mesh, 1)
@@ -1033,7 +1035,7 @@ fn test_bvh_workers() {
             }
             j = jn
         }
-        let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 49152, n_tris: 65536, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, p)
+        let m: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 49152, n_tris: 65536, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: -1, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, p)
         let mi: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(m, ind)
         codec.write_pbrt_tri_mesh(mesh, mi)
         codec.write_pbrt_bvh(one, rec.zero_pbrt_bvh())
@@ -1078,6 +1080,7 @@ fn test_bvh_workers() {
 
 fn test_reg_deep_bvh() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     let bvh_2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     c_begin(mem.literal("core/reg_deep_bvh_stack"))
@@ -1311,7 +1314,7 @@ fn check_triangle_light_axis() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 16)
     let lights_2: usize = mem.stack(576, 16)
     let ls: usize = mem.stack(layout.PBRT_LIGHT_SAMPLER_SIZE, 8)
-    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.triangle_light_pts(), normals: 0, uv: 0, indices: fixtures.triangle_light_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: 0, outside_med_id: 0 })
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: fixtures.triangle_light_pts(), normals: 0, uv: 0, indices: fixtures.triangle_light_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: 0, outside_med_id: 0, order: 0 })
     let l0: rec.PbrtLight = vec.with_pbrt_light_0(rec.zero_pbrt_light(), 3)
     let l1: rec.PbrtLight = vec.with_pbrt_light_2(l0, rec.Vec3f { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32 })
     let l2: rec.PbrtLight = vec.with_pbrt_light_3(l1, 1.0 as f32)
@@ -2620,7 +2623,7 @@ fn check_projected(light: usize, mesh: usize, ns: rec.Vec3f, x: f32, z: f32, fwd
     c_check(xok)
     c_check(zok)
     c_check(normal)
-    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, ns, pt, n, wi, rec.zero_vec2f())
+    let query: f32 = lights.path_area_pdf(light, mesh, 73, p, ns, pt, n, wi, rec.zero_vec2f())
     let wrong: f32 = lights.path_area_pdf(light, mesh, 1, p, ns, pt, n, wi, rec.zero_vec2f())
     c_check(wrong == 0.0 as f32)
     check_abs_error(px, x, 3e-5 as f32)
@@ -2636,7 +2639,7 @@ fn check_triangle_fallback(light: usize, mesh: usize, p: rec.Vec3f) {
     let s: rec.LightLiSample = lights.path_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25 as f32, y: 0.75 as f32 }, 0.125 as f32, rec.F32x4 { x: 460.0 as f32, y: 510.0 as f32, z: 550.0 as f32, w: 610.0 as f32 })
     let ref: rec.LightLiSample = lights.light_sample_li(light, mesh, p, n, rec.Vec2f { x: 0.25 as f32, y: 0.75 as f32 }, 0.125 as f32, rec.F32x4 { x: 460.0 as f32, y: 510.0 as f32, z: 550.0 as f32, w: 610.0 as f32 }, 1)
     let pdf: f32 = s.pdf
-    let query: f32 = lights.path_area_pdf(light, mesh, 0, p, n, s.point, n, s.wi, rec.zero_vec2f())
+    let query: f32 = lights.path_area_pdf(light, mesh, 73, p, n, s.point, n, s.wi, rec.zero_vec2f())
     let positive: bool = pdf > 0.0 as f32
     let finite: bool = pdf < mem.f32_from_bits(0x7f800000)
     let same: bool = pdf == ref.pdf
@@ -2983,7 +2986,12 @@ fn test_triangle_incident() {
     let light: usize = mem.stack(layout.PBRT_LIGHT_SIZE, 16)
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
     c_begin(mem.literal("core/triangle_incident_mis"))
-    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 4, n_tris: 2, positions: fixtures.tri_pos(), normals: 0, uv: 0, indices: fixtures.tri_idx(), mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 })
+    // Both triangles use Ptex face 73. Reverse PDFs still use local geometry.
+    let mapped = mem.stack(32, 4)
+    mem.copy(mapped, fixtures.tri_idx(), 24)
+    mem.store_i32(mapped + 24, 73)
+    mem.store_i32(mapped + 28, 73)
+    codec.write_pbrt_tri_mesh(mesh, rec.PbrtTriMesh { n_verts: 4, n_tris: 2, positions: fixtures.tri_pos(), normals: 0, uv: 0, indices: mapped, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: -2147483647 })
     codec.write_pbrt_light(light, rec.zero_pbrt_light())
     mem.store_i32(light, 3)
     codec.write_vec3f(light + layout.PBRT_LIGHT_RGB, rec.Vec3f { x: 1.0 as f32, y: 1.0 as f32, z: 1.0 as f32 })
@@ -4045,7 +4053,7 @@ fn test_area_light_cpu_norm() {
     mem.store_i32(idx, 0)
     mem.store_i32(idx + 4, 1)
     mem.store_i32(idx + 8, 2)
-    let m0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1 }, verts)
+    let m0: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_2(rec.PbrtTriMesh { n_verts: 3, n_tris: 1, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: -1, outside_med_id: -1, order: 0 }, verts)
     let m1: rec.PbrtTriMesh = vec.with_pbrt_tri_mesh_5(m0, idx)
     codec.write_pbrt_tri_mesh(mesh, m1)
     codec.write_pbrt_light(light, rec.zero_pbrt_light())
@@ -4071,6 +4079,7 @@ fn test_area_light_cpu_norm() {
 // Rays starting just inside bmax.x with dx > 0 stress cancellation in MBVH8 slab tests.
 fn test_mbvh8_slab_cancellation() {
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     let bvh_2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let dxs: usize = mem.stack(20, 4)

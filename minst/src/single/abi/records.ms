@@ -1537,10 +1537,11 @@ pub type PbrtTriMesh {
     pub reverse_orient: i32
     pub inside_med_id: i32
     pub outside_med_id: i32
+    pub order: i32
 }
 
 pub fn zero_pbrt_tri_mesh() -> PbrtTriMesh {
-    return PbrtTriMesh { n_verts: 0, n_tris: 0, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: 0, outside_med_id: 0 }
+    return PbrtTriMesh { n_verts: 0, n_tris: 0, positions: 0, normals: 0, uv: 0, indices: 0, mat_id: 0, area_light_base: 0, reverse_orient: 0, inside_med_id: 0, outside_med_id: 0, order: 0 }
 }
 
 pub type Portal {

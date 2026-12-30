@@ -488,14 +488,18 @@ declare i32 @pbrt_scene_finalize(ptr)
 ; Off-axis faces force a median selection or a sort of 18 kd events.
 ; Finalize both scene paths without starting either integrator.
 @edge_path = private unnamed_addr constant [26 x i8] c"build/test_edge_ties.pbrt\00"
+@default_face_name = private unnamed_addr constant [26 x i8] c"intersection/default_face\00"
+@default_face_src = private unnamed_addr constant [306 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22middle\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11]\0A\00"
+@incomplete_faces_name = private unnamed_addr constant [30 x i8] c"intersection/incomplete_faces\00"
+@incomplete_faces_src = private unnamed_addr constant [333 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22middle\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11] \22integer faceIndices\22 [17]\0A\00"
 @edge_equal_name = private unnamed_addr constant [24 x i8] c"intersection/edge_equal\00"
-@edge_equal_src = private unnamed_addr constant [305 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22equal\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11]\0A\00"
+@edge_equal_src = private unnamed_addr constant [341 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22equal\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11] \22integer faceIndices\22 [17 18 19 20]\0A\00"
 @edge_middle_name = private unnamed_addr constant [25 x i8] c"intersection/edge_middle\00"
-@edge_middle_src = private unnamed_addr constant [306 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22middle\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11]\0A\00"
+@edge_middle_src = private unnamed_addr constant [342 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22middle\22 \22integer maxnodeprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11] \22integer faceIndices\22 [17 18 19 20]\0A\00"
 @edge_kd_name = private unnamed_addr constant [21 x i8] c"intersection/edge_kd\00"
-@edge_kd_src = private unnamed_addr constant [423 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\0A\00"
+@edge_kd_src = private unnamed_addr constant [474 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26] \22integer faceIndices\22 [17 18 19 20 21 22 23 24 25]\0A\00"
 @edge_kd_leaf_name = private unnamed_addr constant [26 x i8] c"intersection/edge_kd_leaf\00"
-@edge_kd_leaf_src = private unnamed_addr constant [423 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 9\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26]\0A\00"
+@edge_kd_leaf_src = private unnamed_addr constant [474 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22 \22integer maxprims\22 9\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 1 1 4 -1 -1 4 1 1 4 -1 1 4 3 -1 4 5 -1 4 4 1 4 4 -1 4 6 -1 4 5 1 4 5 -1 4 7 -1 4 6 1 4 6 -1 4 8 -1 4 7 1 4 7 -1 4 9 -1 4 8 1 4 8 -1 4 10 -1 4 9 1 4 9 -1 4 11 -1 4 10 1 4] \22integer indices\22 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26] \22integer faceIndices\22 [17 18 19 20 21 22 23 24 25]\0A\00"
 
 @triangle_first_name = private unnamed_addr constant [28 x i8] c"intersection/triangle_first\00"
 @triangle_first_src = private unnamed_addr constant [523 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AMakeNamedMaterial \22red\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [1 0 0]\0AMakeNamedMaterial \22green\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [0 1 0]\0AAttributeBegin\0ANamedMaterial \22red\22\0AShape \22trianglemesh\22 \22integer indices\22 [0 1 2] \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2]\0AAttributeEnd\0AAttributeBegin\0ANamedMaterial \22green\22\0AShape \22curve\22 \22string type\22 \22flat\22 \22integer splitdepth\22 0 \22float width\22 0.5 \22point3 P\22 [0 -1.5 2 0 -0.5 2 0 0.5 2 0 1.5 2]\0AAttributeEnd\0A\00"
@@ -665,15 +669,15 @@ entry:
 @implicit_name = private unnamed_addr constant [31 x i8] c"intersection/implicit_triangle\00"
 @implicit_src = private unnamed_addr constant [126 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-6 -3 4 0 3 4 6 -3 4]\0A\00"
 @bvh_instance_name = private unnamed_addr constant [26 x i8] c"intersection/bvh_instance\00"
-@bvh_instance_src = private unnamed_addr constant [265 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@bvh_instance_src = private unnamed_addr constant [292 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [73]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
 @bvh_alpha_name = private unnamed_addr constant [23 x i8] c"intersection/bvh_alpha\00"
 @bvh_alpha_src = private unnamed_addr constant [267 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
 @hlbvh_instance_name = private unnamed_addr constant [28 x i8] c"intersection/hlbvh_instance\00"
-@hlbvh_instance_src = private unnamed_addr constant [294 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@hlbvh_instance_src = private unnamed_addr constant [321 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [73]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
 @hlbvh_alpha_name = private unnamed_addr constant [25 x i8] c"intersection/hlbvh_alpha\00"
 @hlbvh_alpha_src = private unnamed_addr constant [296 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22 \22string splitmethod\22 \22hlbvh\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
 @kdtree_instance_name = private unnamed_addr constant [29 x i8] c"intersection/kdtree_instance\00"
-@kdtree_instance_src = private unnamed_addr constant [268 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
+@kdtree_instance_src = private unnamed_addr constant [295 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2] \22integer faceIndices\22 [73]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
 @kdtree_alpha_name = private unnamed_addr constant [26 x i8] c"intersection/kdtree_alpha\00"
 @kdtree_alpha_src = private unnamed_addr constant [270 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22kdtree\22\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 2 1 -1 2 0 1 2] \22integer indices\22 [0 1 2] \22float alpha\22 0\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 4 1 -1 4 0 1 4] \22integer indices\22 [0 1 2]\0A\00"
 
@@ -699,25 +703,29 @@ entry:
   call void @lml_test_record(ptr @kd_scaled_name, i32 %kd_scaled)
   %implicit = call i32 @edge_scene(ptr @implicit_src, i32 0)
   call void @lml_test_record(ptr @implicit_name, i32 %implicit)
-  %bvh_instance = call i32 @edge_scene(ptr @bvh_instance_src, i32 0)
+  %bvh_instance = call i32 @edge_scene(ptr @bvh_instance_src, i32 73)
   call void @lml_test_record(ptr @bvh_instance_name, i32 %bvh_instance)
   %bvh_alpha = call i32 @edge_scene(ptr @bvh_alpha_src, i32 0)
   call void @lml_test_record(ptr @bvh_alpha_name, i32 %bvh_alpha)
-  %hlbvh_instance = call i32 @edge_scene(ptr @hlbvh_instance_src, i32 0)
+  %hlbvh_instance = call i32 @edge_scene(ptr @hlbvh_instance_src, i32 73)
   call void @lml_test_record(ptr @hlbvh_instance_name, i32 %hlbvh_instance)
   %hlbvh_alpha = call i32 @edge_scene(ptr @hlbvh_alpha_src, i32 0)
   call void @lml_test_record(ptr @hlbvh_alpha_name, i32 %hlbvh_alpha)
-  %kdtree_instance = call i32 @edge_scene(ptr @kdtree_instance_src, i32 0)
+  %kdtree_instance = call i32 @edge_scene(ptr @kdtree_instance_src, i32 73)
   call void @lml_test_record(ptr @kdtree_instance_name, i32 %kdtree_instance)
   %kdtree_alpha = call i32 @edge_scene(ptr @kdtree_alpha_src, i32 0)
   call void @lml_test_record(ptr @kdtree_alpha_name, i32 %kdtree_alpha)
-  %equal = call i32 @edge_scene(ptr @edge_equal_src, i32 0)
+  %default_face = call i32 @edge_scene(ptr @default_face_src, i32 0)
+  call void @lml_test_record(ptr @default_face_name, i32 %default_face)
+  %incomplete_faces = call i32 @edge_scene(ptr @incomplete_faces_src, i32 0)
+  call void @lml_test_record(ptr @incomplete_faces_name, i32 %incomplete_faces)
+  %equal = call i32 @edge_scene(ptr @edge_equal_src, i32 17)
   call void @lml_test_record(ptr @edge_equal_name, i32 %equal)
-  %middle = call i32 @edge_scene(ptr @edge_middle_src, i32 1)
+  %middle = call i32 @edge_scene(ptr @edge_middle_src, i32 18)
   call void @lml_test_record(ptr @edge_middle_name, i32 %middle)
-  %kd = call i32 @edge_scene(ptr @edge_kd_src, i32 0)
+  %kd = call i32 @edge_scene(ptr @edge_kd_src, i32 17)
   call void @lml_test_record(ptr @edge_kd_name, i32 %kd)
-  %kd_leaf = call i32 @edge_scene(ptr @edge_kd_leaf_src, i32 1)
+  %kd_leaf = call i32 @edge_scene(ptr @edge_kd_leaf_src, i32 18)
   call void @lml_test_record(ptr @edge_kd_leaf_name, i32 %kd_leaf)
   %tiny = call i32 @tiny_direction()
   call void @lml_test_record(ptr @tiny_direction_name, i32 %tiny)

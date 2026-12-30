@@ -2753,6 +2753,12 @@ entry:
   %mi_p = getelementptr %struct.DeferredDisp, ptr %e, i64 0, i32 1
   %pr = load ptr, ptr %pr_p, align 8
   %mi = load i32, ptr %mi_p, align 4
+  %mesh = tail call ptr @mesh_at(ptr %sc, ptr %pr, i32 %mi)
+  ret ptr %mesh
+}
+
+define internal ptr @mesh_at(ptr %sc, ptr %pr, i32 %mi) nounwind memory(read) alwaysinline {
+entry:
   %is_pr = icmp ne ptr %pr, null
   br i1 %is_pr, label %ld_pr, label %ld_sc
 ld_pr:
@@ -6220,7 +6226,16 @@ copy_idx:
   %dstUV = phi ptr [ %dstUV0, %cp_UV ], [ null, %no_UV ]
   %nt3 = mul i32 %n_tris, 3
   %nt3_64 = sext i32 %nt3 to i64
-  %ibytes = shl i64 %nt3_64, 2
+  ; Keep malformed optional lists on the ordinary (unmapped) mesh path.
+  %face_ids = call ptr @pbrt_pl_get_ints(ptr %pl, ptr @k_faceIndices, ptr %arr_cnt)
+  %face_count = load i32, ptr %arr_cnt, align 4
+  %faces_found = icmp ne ptr %face_ids, null
+  %faces_match = icmp eq i32 %face_count, %n_tris
+  %mapped = and i1 %faces_found, %faces_match
+  %extra = select i1 %mapped, i32 %n_tris, i32 0
+  %extra64 = zext i32 %extra to i64
+  %n_entries = add i64 %nt3_64, %extra64
+  %ibytes = shl i64 %n_entries, 2
   %dstI = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ibytes)
   %oom_I = icmp eq ptr %dstI, null
   br i1 %oom_I, label %tm_fail_pnu, label %idx_val_loop
@@ -6272,7 +6287,19 @@ tm_commit:
 
   %mid_tm = call i32 @add_mesh_target(ptr %ctx, ptr %mesh)
   %mid_tm_ok = icmp sge i32 %mid_tm, 0
-  br i1 %mid_tm_ok, label %tm_attach, label %tm_fail_all
+  br i1 %mid_tm_ok, label %tm_set_faces, label %tm_fail_all
+tm_set_faces:
+  br i1 %mapped, label %tm_copy_faces, label %tm_attach
+tm_copy_faces:
+  %face_dst = getelementptr i32, ptr %dstI, i64 %nt3_64
+  %face_bytes = shl i64 %extra64, 2
+  call void @llvm.memcpy.p0.p0.i64(ptr %face_dst, ptr %face_ids, i64 %face_bytes, i1 false)
+  %stored = call ptr @mesh_at(ptr %sc, ptr %cp_sh, i32 %mid_tm)
+  %order_p = getelementptr %struct.PbrtTriMesh, ptr %stored, i64 0, i32 11
+  %order = load i32, ptr %order_p, align 4
+  %face_tag = or i32 %order, -2147483648
+  store i32 %face_tag, ptr %order_p, align 4
+  br label %tm_attach
 tm_attach:
   call void @maybe_attach_area_light(ptr %ctx, i32 %mid_tm)
   %tm_has_uv = icmp ne ptr %dstUV, null

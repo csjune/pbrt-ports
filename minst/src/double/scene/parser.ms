@@ -4153,12 +4153,13 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
             let Pcnt: i32 = mem.load_i32(arr_cnt)
             let Ii: usize = lexer.pl_get_ints(pl, mem.literal("indices"), arr_cnt)
             let Icnt: i32 = mem.load_i32(arr_cnt)
-            let no_P: bool = Pf == 0
-            if no_P || (Ii == 0) {
+            // Triangle::Create supplies indices only for a single triangle.
+            let implicit = Pcnt == 9 && Icnt == 0
+            if Pf == 0 || (Ii == 0 && !implicit) {
                 return
             }
             let n_verts: i32 = Pcnt / 3
-            let n_tris: i32 = Icnt / 3
+            let n_tris: i32 = if implicit { 1 } else { Icnt / 3 }
             let ok_v: bool = n_verts > 0
             if !(ok_v && (n_tris > 0)) {
                 return
@@ -4266,7 +4267,7 @@ fn handle_shape(ctx: usize, shape_type: usize, pl: usize) {
                     break
                 }
                 let ci64: i64 = ci as i64
-                let iv: i32 = mem.load_i32(Ii + ci64 as usize * 4)
+                let iv: i32 = if implicit { ci } else { mem.load_i32(Ii + ci64 as usize * 4) }
                 if !(iv as u32 < n_verts as u32) {
                     exit_idx_val_loop = 1
                     break

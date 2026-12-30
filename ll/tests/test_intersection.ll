@@ -623,6 +623,8 @@ entry:
 @kd_scaled_name = private unnamed_addr constant [32 x i8] c"intersection/kd_scaled_instance\00"
 
 ; Object placement and alpha cutouts must also work without the SAH builder.
+@implicit_name = private unnamed_addr constant [31 x i8] c"intersection/implicit_triangle\00"
+@implicit_src = private unnamed_addr constant [126 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0AShape \22trianglemesh\22 \22point3 P\22 [-6 -3 4 0 3 4 6 -3 4]\0A\00"
 @bvh_instance_name = private unnamed_addr constant [26 x i8] c"intersection/bvh_instance\00"
 @bvh_instance_src = private unnamed_addr constant [265 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AAccelerator \22bvh\22\0AWorldBegin\0AObjectBegin \22target\22\0AShape \22trianglemesh\22 \22point3 P\22 [-1 -1 1 1 -1 1 0 1 1] \22integer indices\22 [0 1 2]\0AObjectEnd\0AAttributeBegin\0AScale 1 1 4\0AObjectInstance \22target\22\0AAttributeEnd\0A\00"
 @bvh_alpha_name = private unnamed_addr constant [23 x i8] c"intersection/bvh_alpha\00"
@@ -645,6 +647,8 @@ entry:
   call void @lml_test_record(ptr @hlbvh_scaled_name, i32 %hlbvh_scaled)
   %kd_scaled = call i32 @scaled_instances(i32 -4)
   call void @lml_test_record(ptr @kd_scaled_name, i32 %kd_scaled)
+  %implicit = call i32 @edge_scene(ptr @implicit_src, i32 0)
+  call void @lml_test_record(ptr @implicit_name, i32 %implicit)
   %bvh_instance = call i32 @edge_scene(ptr @bvh_instance_src, i32 0)
   call void @lml_test_record(ptr @bvh_instance_name, i32 %bvh_instance)
   %bvh_alpha = call i32 @edge_scene(ptr @bvh_alpha_src, i32 0)

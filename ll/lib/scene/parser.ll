@@ -740,6 +740,7 @@ done:
 @k_N = private unnamed_addr constant [2 x i8] c"N\00", align 1
 @k_uv = private unnamed_addr constant [3 x i8] c"uv\00", align 1
 @k_st = private unnamed_addr constant [3 x i8] c"st\00", align 1
+@single_triangle = private unnamed_addr constant [3 x i32] [i32 0, i32 1, i32 2], align 4
 @k_indices = private unnamed_addr constant [8 x i8] c"indices\00", align 1
 
 @k_sphere = private unnamed_addr constant [7 x i8] c"sphere\00", align 1
@@ -6011,8 +6012,14 @@ do_tm:
   call void @llvm.memset.p0.i64(ptr %mesh, i8 0, i64 %msz, i1 false)
   %Pf = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_P, ptr %arr_cnt)
   %Pcnt = load i32, ptr %arr_cnt, align 4
-  %Ii = call ptr @pbrt_pl_get_ints(ptr %pl, ptr @k_indices, ptr %arr_cnt)
-  %Icnt = load i32, ptr %arr_cnt, align 4
+  %provided = call ptr @pbrt_pl_get_ints(ptr %pl, ptr @k_indices, ptr %arr_cnt)
+  %count = load i32, ptr %arr_cnt, align 4
+  ; Triangle::Create supplies indices only for a single triangle.
+  %single = icmp eq i32 %Pcnt, 9
+  %empty = icmp eq i32 %count, 0
+  %implicit = and i1 %single, %empty
+  %Ii = select i1 %implicit, ptr @single_triangle, ptr %provided
+  %Icnt = select i1 %implicit, i32 3, i32 %count
   %no_P = icmp eq ptr %Pf, null
   %no_I = icmp eq ptr %Ii, null
   %bad_tm = or i1 %no_P, %no_I

@@ -343,6 +343,8 @@ pub fn test_intersection() {
     ffi.lml_test_record(mem.literal("intersection/kd_scaled_instance"), kd_scaled as i32)
     // Object placement and alpha cutouts must also work without the SAH builder.
     let bvh_instance: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\"\nWorldBegin\nObjectBegin \"target\"\nShape \"trianglemesh\" \"point3 P\" [-1 -1 1 1 -1 1 0 1 1] \"integer indices\" [0 1 2]\nObjectEnd\nAttributeBegin\nScale 1 1 4\nObjectInstance \"target\"\nAttributeEnd\n")
+    let implicit = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-6 -3 4 0 3 4 6 -3 4]\n")
+    ffi.lml_test_record(mem.literal("intersection/implicit_triangle"), edge_scene(implicit, 0) as i32)
     ffi.lml_test_record(mem.literal("intersection/bvh_instance"), edge_scene(bvh_instance, 0) as i32)
     let bvh_alpha: usize = mem.literal("Film \"rgb\" \"integer xresolution\" 1 \"integer yresolution\" 1\nAccelerator \"bvh\"\nWorldBegin\nShape \"trianglemesh\" \"point3 P\" [-1 -1 2 1 -1 2 0 1 2] \"integer indices\" [0 1 2] \"float alpha\" 0\nShape \"trianglemesh\" \"point3 P\" [-1 -1 4 1 -1 4 0 1 4] \"integer indices\" [0 1 2]\n")
     ffi.lml_test_record(mem.literal("intersection/bvh_alpha"), edge_scene(bvh_alpha, 0) as i32)

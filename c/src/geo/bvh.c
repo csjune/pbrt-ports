@@ -3562,7 +3562,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
                         PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
                         SurfaceInteraction *out_si, Float *out_t_hit) {
     if (!bvh || bvh->n_nodes == 0 || !(t_max > PBRT_F(0.0)) ||
-        v3_has_nan(ray.o) || v3_has_nan(ray.d) || v3_len_sq(ray.d) == PBRT_F(0.0))
+        v3_has_nan(ray.o) || v3_has_nan(ray.d) || (ray.d.x == 0 && ray.d.y == 0 && ray.d.z == 0))
         return false;
 
     if (PBRT_UNLIKELY(bvh->root_leaf_only)) {
@@ -3832,7 +3832,7 @@ PBRT_NOINLINE static bool bvh_intersect_p_leaf_only_root(
 bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, Float t_max,
                           PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u) {
     if (!bvh || bvh->n_nodes == 0 || !(t_max > PBRT_F(0.0)) ||
-        v3_has_nan(ray.o) || v3_has_nan(ray.d) || v3_len_sq(ray.d) == PBRT_F(0.0))
+        v3_has_nan(ray.o) || v3_has_nan(ray.d) || (ray.d.x == 0 && ray.d.y == 0 && ray.d.z == 0))
         return false;
 
     if (PBRT_UNLIKELY(bvh->root_leaf_only)) {

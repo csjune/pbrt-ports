@@ -387,6 +387,39 @@ static Float alpha_second_root(void *ctx, i32 id, Vec2f uv, i32 face) {
     return uv.x > PBRT_F(0.5) ? PBRT_F(1.0) : PBRT_F(0.0);
 }
 
+static void test_oblique_instance_rays(void) {
+    // The local ray and blocker represent the same world-space hit at t=.5
+    // after scaling a whole instance or just its depth axis.
+    i32 exponent = sizeof(Float) == 4 ? 80 : 560;
+    for (i32 k = -1; k <= 1; ++k) {
+        Float z = cf_ldexp(1, k * exponent);
+        for (i32 uniform = 0; uniform <= 1; ++uniform) {
+            Float s = uniform ? z : 1;
+            Vec3f p[] = { vec3(-.25f * s, .75f * s, 2 * z), vec3(.25f * s, .75f * s, 2 * z),
+                          vec3(0, 1.25f * s, 2 * z) };
+            i32 idx[] = { 0, 1, 2 };
+            PbrtTriangleMesh mesh = { .p = p, .indices = idx, .n_verts = 3, .n_tris = 1 };
+            PbrtBVHBuilder bb;
+            pbrt_bvh_builder_init(&bb);
+            pbrt_bvh_builder_add_trimesh(&bb, &mesh, 7, -1, -1, -1, -1);
+            PbrtBVH bvh;
+            EXPECT_TRUE(pbrt_bvh_build(&bb, &bvh));
+            Ray r = ray_make(vec3(0, 0, 4 * z), vec3(0, 2 * s, -4 * z), 0, -1);
+            PbrtTriHit th = {};
+            EXPECT_TRUE(pbrt_intersect_triangle_raw(r, 1, p[0], p[1], p[2], &th));
+            EXPECT_TRUE(th.t == .5f);
+            SurfaceInteraction si = {};
+            Float t = 0;
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r, 1, nullptr, nullptr, 0, &si, &t));
+            EXPECT_TRUE(t == .5f);
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, r, 1, nullptr, nullptr, 0));
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, r, .49f, nullptr, nullptr, 0));
+            pbrt_bvh_destroy(&bvh);
+            pbrt_bvh_builder_destroy(&bb);
+        }
+    }
+}
+
 static void test_projected_triangle_scales(void) {
     const i32 power = sizeof(Float) == 4 ? 40 : 280;
     for (i32 sign = -1; sign <= 1; sign += 2) {
@@ -2291,6 +2324,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
     TEST_RUN(bilinear_shadow_scale);
+    TEST_RUN(oblique_instance_rays);
     TEST_RUN(projected_triangle_scales);
     TEST_RUN(extreme_surface_frames);
     TEST_RUN(curve_extreme_scales);

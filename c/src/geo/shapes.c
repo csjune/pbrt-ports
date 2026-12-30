@@ -542,10 +542,10 @@ typedef struct Vec3i_iv {
 
 static Vec3iv xf_inv_point_iv(const Transform *t, Vec3f p) {
     const Mat4 *m = &t->m_inv;
-    Float xp = m->m[0][0] * p.x + m->m[0][1] * p.y + m->m[0][2] * p.z + m->m[0][3];
-    Float yp = m->m[1][0] * p.x + m->m[1][1] * p.y + m->m[1][2] * p.z + m->m[1][3];
-    Float zp = m->m[2][0] * p.x + m->m[2][1] * p.y + m->m[2][2] * p.z + m->m[2][3];
-    Float wp = m->m[3][0] * p.x + m->m[3][1] * p.y + m->m[3][2] * p.z + m->m[3][3];
+    Float xp = (m->m[0][0] * p.x + m->m[0][1] * p.y) + (m->m[0][2] * p.z + m->m[0][3]);
+    Float yp = (m->m[1][0] * p.x + m->m[1][1] * p.y) + (m->m[1][2] * p.z + m->m[1][3]);
+    Float zp = (m->m[2][0] * p.x + m->m[2][1] * p.y) + (m->m[2][2] * p.z + m->m[2][3]);
+    Float wp = (m->m[3][0] * p.x + m->m[3][1] * p.y) + (m->m[3][2] * p.z + m->m[3][3]);
     Float g3 = pbrt_gamma(3);
     Float ex = g3 * (cf_fabs(m->m[0][0] * p.x) + cf_fabs(m->m[0][1] * p.y) +
                    cf_fabs(m->m[0][2] * p.z) + cf_fabs(m->m[0][3]));
@@ -2198,16 +2198,18 @@ bool pbrt_disk_intersect(const PbrtDisk *d, Ray ray, Float t_max,
                          i32 alpha_tex_id, Float alpha_u,
                          SurfaceInteraction *out_si, Float *out_t_hit) {
     if (!(t_max > PBRT_F(0.0))) return false;
-    Vec3f o = xf_inv_point(&d->render_from_obj, ray.o);
-    Vec3f dir = xf_inv_vec(&d->render_from_obj, ray.d);
-    if (dir.z == PBRT_F(0.0)) return false;
+    /* Disk::BasicIntersect converts the transformed intervals to their
+       midpoints before intersecting the plane. Keep pHit unfused. */
+    Vec3iv oi = xf_inv_point_iv(&d->render_from_obj, ray.o);
+    Vec3iv di = xf_inv_vec_iv(&d->render_from_obj, ray.d);
+    Float dz = iv_mid(di.z);
+    if (dz == PBRT_F(0.0)) return false;
 
-    Float t_hit = (d->height - o.z) / dir.z;
+    Float t_hit = (d->height - iv_mid(oi.z)) / dz;
     if (!(t_hit > PBRT_F(0.0) && t_hit < t_max)) return false;
 
-    Vec3f p_hit = vec3(cf_fma(t_hit, dir.x, o.x),
-                       cf_fma(t_hit, dir.y, o.y),
-                       cf_fma(t_hit, dir.z, o.z));
+    Vec3f p_hit = vec3(iv_mid(oi.x) + t_hit * iv_mid(di.x),
+                       iv_mid(oi.y) + t_hit * iv_mid(di.y), d->height);
     Float dist2 = p_hit.x * p_hit.x + p_hit.y * p_hit.y;
     if (!(dist2 <= d->radius * d->radius && dist2 >= d->inner_radius * d->inner_radius))
         return false;
@@ -2225,10 +2227,9 @@ bool pbrt_disk_intersect(const PbrtDisk *d, Ray ray, Float t_max,
         return false;
 
     if (out_si) {
-        p_hit.z = d->height;
         Vec3f dpdu = vec3(-d->phi_max * p_hit.y, d->phi_max * p_hit.x, PBRT_F(0.0));
         Vec3f dpdv = (r_hit > PBRT_F(0.0))
-                   ? v3_scale(vec3(p_hit.x, p_hit.y, PBRT_F(0.0)), (d->inner_radius - d->radius) / r_hit)
+                   ? v3_div(v3_scale(vec3(p_hit.x, p_hit.y, PBRT_F(0.0)), d->inner_radius - d->radius), r_hit)
                    : vec3(d->inner_radius - d->radius, PBRT_F(0.0), PBRT_F(0.0));
         if (r_hit == PBRT_F(0.0))
             dpdu = vec3(PBRT_F(0.0), d->phi_max * d->radius, PBRT_F(0.0));
@@ -2264,6 +2265,7 @@ PbrtShapeSample pbrt_disk_sample(const PbrtDisk *d, Vec2f u) {
     if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
     Float r_s = cf_sqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
     ss.p = xf_point_err(&d->render_from_obj, p_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), &ss.p_err);
+    pbrt_round_hit_bounds(&ss.p, &ss.p_err);
     Vec3f n = v3_norm(xf_normal(&d->render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0))));
     if (d->reverse_orientation) n = v3_neg(n);
     ss.n = n;

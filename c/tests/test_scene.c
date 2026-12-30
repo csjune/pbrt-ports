@@ -422,6 +422,47 @@ static void test_concat_transform_rounding(void) {
     pbrt_scene_destroy(&scene);
 }
 
+/* CPU Disk::Sample and PDF at an oblique point, with the same position
+   used for a spot near its penumbra. The reverse PDF retraces a shape. */
+static void test_oblique_disk_and_spot(void) {
+    const char *src =
+        "Camera \"perspective\"\n"
+        "WorldBegin\n"
+        "LightSource \"spot\" \"point3 from\" [-0.54878 2.25110 2.37222] \"point3 to\" [0 0 0]\n"
+        "    \"rgb I\" [5.09842 16.48745 31.66482] \"float coneangle\" 20\n"
+        "Translate -0.54878 2.25110 2.37222\n"
+        "Rotate 63.58197 -0.54968 -0.94181 -0.76670\n"
+        "AreaLightSource \"diffuse\" \"bool twosided\" true\n"
+        "Shape \"disk\" \"float radius\" 0.03291\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "tilted.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(scene.n_lights, 2);
+    if (scene.n_lights == 2) {
+        SampledWavelengths swl = {.lambda = {460, 550, 625, 730}};
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(-1.125, -0.875, -2.25), 0);
+        Vec2f u = vec2(PBRT_F(235.5) / 257, PBRT_F(196.5) / 259);
+        int spot_index = scene.lights[0].kind == PBRT_LIGHT_SPOT ? 0 : 1;
+        PbrtLightLiSample spot = pbrt_light_sample_li(&scene.lights[spot_index], ctx, u, &swl, false, nullptr, nullptr);
+        PbrtLightLiSample disk = pbrt_light_sample_li(&scene.lights[1 - spot_index], ctx, u, &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(spot.valid && disk.valid);
+        Float reverse_pdf = pbrt_light_pdf_li(&scene.lights[1 - spot_index], ctx, disk.wi, false);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(spot.L[0] == 0x1.025eb2003b43ep-8);
+        EXPECT_TRUE(disk.p_light_err.x == 0x1.8p-52);
+        EXPECT_TRUE(reverse_pdf == 0x1.6d69e4069b500p+13);
+#else
+        EXPECT_TRUE(spot.L[0] == 0x1.025e9cp-8f);
+        EXPECT_TRUE(disk.p_light_err.x == 0x1.8p-23f);
+        EXPECT_TRUE(reverse_pdf == 0x1.6d69e4p+13f);
+#endif
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 typedef struct {
     i32 calls;
     PbrtRNG rng;
@@ -674,6 +715,49 @@ static void test_synthetic_cornell_and_queries(void) {
 
     pbrt_scene_destroy(&scene);
     EXPECT_TRUE(scene.bvh == nullptr);
+}
+
+// v4 texture evaluations at a fixed point with nonzero screen derivatives.
+static void test_transformed_patterns(void) {
+    static const char src[] =
+        "WorldBegin\n"
+        "AttributeBegin\n"
+        "Translate 0.26 0.13 0.42\n"
+        "Rotate 37 1 2 3\n"
+        "Scale 0.85 0.42 1.3\n"
+        "Texture \"direction-float\" \"float\" \"directionmix\" \"float tex1\" 0.07 \"float tex2\" 0.81 \"vector3 dir\" [0.24 0.95 0.19]\n"
+        "Texture \"bilerp-planar-float\" \"float\" \"bilerp\" \"float v00\" 0.07 \"float v10\" 0.81 \"string mapping\" \"planar\" \"vector3 v1\" [0.94 0.77 -0.29] \"vector3 v2\" [0.1 0.28 0.85]\n"
+        "Texture \"wrinkled\" \"float\" \"wrinkled\" \"integer octaves\" 5 \"float roughness\" 0.65\n"
+        "Texture \"marble\" \"spectrum\" \"marble\" \"float scale\" 5 \"float variation\" 0.36\n"
+        "AttributeEnd\n"
+        "Shape \"sphere\"\n";
+    PbrtScene scene = {};
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "patterns.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    const PbrtTexEvalCtx ctx = {
+        .p = { -1.5, -0.875, -1.75 }, .n = { PBRT_F(0.6), 0, PBRT_F(0.8) },
+        .uv = { 0.4375, -0.4375 },
+        .dpdx = { 0.015625, 0.015625, -0.0078125 }, .dpdy = { 0.015625, -0.03125, 0.015625 },
+    };
+    const SampledWavelengths wl = { .lambda = { 420, 510, 610, 700 } };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float expected[] = { 0x1.b9c84ef4784d2p-2, -0x1.b4d664bff6b16p+2, 0x1.f5f410540fa9dp-2, 0x1.ad7f7b3782945p-1 };
+#else
+    const Float expected[] = { 0x1.b9c84ep-2f, -0x1.b4d666p+2f, 0x1.f5f40ep-2f, 0x1.ad7f94p-1f };
+#endif
+    const PbrtTextureStore *store = &scene.textures;
+    i32 count = 0;
+    for (i32 i = 0; i < store->n_float; ++i) {
+        if (store->float_texs[i].kind == PBRT_TEX_CONSTANT) continue;
+        EXPECT_TRUE(count < 3 && pbrt_tex_eval_float(store, i, &ctx) == expected[count]);
+        ++count;
+    }
+    EXPECT_EQ_I64(count, 3);
+    EXPECT_TRUE(store->n_spec > 0 && pbrt_tex_eval_spectrum(store, 0, &ctx, &wl)[0] == expected[3]);
+    pbrt_scene_destroy(&scene);
 }
 
 static void test_ptex_texture_scene(void) {
@@ -1486,6 +1570,7 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(oblique_disk_and_spot);
         TEST_RUN(connection_transmittance);
         TEST_RUN(camera_matrix_order);
         TEST_RUN(concat_transform_rounding);
@@ -1493,6 +1578,7 @@ int c_main(int argc, char **argv) {
         TEST_RUN(ply_extreme_edges);
         TEST_RUN(accelerator_choice);
         TEST_RUN(inline_normal_weights);
+        TEST_RUN(transformed_patterns);
         TEST_RUN(ptex_texture_scene);
         TEST_RUN(realistic_camera_file_loc_lifetime);
         TEST_RUN(reject_nested_object_instance);

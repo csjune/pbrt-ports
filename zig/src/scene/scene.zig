@@ -4611,13 +4611,15 @@ fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayLis
             var dir = to.sub(from).norm();
             if (dir.lenSq() == 0.0) dir = Vec3.init(0.0, 0.0, 1.0);
             const fr = Frame.fromZ(dir);
-            const mat = Mat4{ .m = .{
-                .{ fr.x.x, fr.y.x, fr.z.x, from.x },
-                .{ fr.x.y, fr.y.y, fr.z.y, from.y },
-                .{ fr.x.z, fr.y.z, fr.z.z, from.z },
+            // Use the inverse of the rounded frame in the spot falloff region.
+            const to_z = Mat4{ .m = .{
+                .{ fr.x.x, fr.x.y, fr.x.z, 0.0 },
+                .{ fr.y.x, fr.y.y, fr.y.z, 0.0 },
+                .{ fr.z.x, fr.z.y, fr.z.z, 0.0 },
                 .{ 0.0, 0.0, 0.0, 1.0 },
             } };
-            const rfl = Transform.compose(pl_ent.render_from_light, Transform.fromMat4(mat));
+            const oriented = sceneCompose(Transform.translate(from), Transform.fromMat4(to_z).invert());
+            const rfl = sceneCompose(pl_ent.render_from_light, oriented);
             const phot = I_spec.toPhotometric();
             if (phot > 0.0) sc /= phot;
             const phi_v = pl.getOneFloat("power", -1.0);
@@ -6140,6 +6142,35 @@ const test_scene_full =
     \\
 ;
 
+test "oblique disk reverse PDF and spot penumbra match the CPU" {
+    const src =
+        \\Camera "perspective"
+        \\WorldBegin
+        \\LightSource "spot" "point3 from" [-0.54878 2.25110 2.37222] "point3 to" [0 0 0]
+        \\    "rgb I" [5.09842 16.48745 31.66482] "float coneangle" 20
+        \\Translate -0.54878 2.25110 2.37222
+        \\Rotate 63.58197 -0.54968 -0.94181 -0.76670
+        \\AreaLightSource "diffuse" "bool twosided" true
+        \\Shape "disk" "float radius" 0.03291
+    ;
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(std.testing.allocator, src, "tilted.pbrt", SceneOverrides.default(), &perr);
+    defer scene.deinit();
+    try std.testing.expectEqual(@as(usize, 2), scene.lights.len);
+    const swl = SampledWavelengths{ .lambda = .{ 460, 550, 625, 730 } };
+    const ctx = lights.LightSampleContext.point(Vec3.init(-1.125, -0.875, -2.25), 0);
+    const u = Vec2.init(235.5 / 257.0, 196.5 / 259.0);
+    const spot_index: usize = if (scene.lights[0] == .spot) 0 else 1;
+    const spot_li = scene.lights[spot_index].sampleLi(ctx, u, &swl, false, null, null);
+    const disk_li = scene.lights[1 - spot_index].sampleLi(ctx, u, &swl, false, null, null);
+    try std.testing.expect(spot_li.valid and disk_li.valid);
+    const pdf = scene.lights[1 - spot_index].pdfLi(ctx, disk_li.wi, false);
+    const dp = types.float_as_double;
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.025eb2003b43ep-8 else 0x1.025e9cp-8), spot_li.L[0]);
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.8p-52 else 0x1.8p-23), disk_li.p_light_err.x);
+    try std.testing.expectEqual(@as(Float, if (dp) 0x1.6d69e4069b500p+13 else 0x1.6d69e4p+13), pdf);
+}
+
 test "connection transmittance normalizes once across media and clips the endpoint" {
     // At 400 nm no collision is possible. Other channels still attenuate.
     const src =
@@ -6629,6 +6660,46 @@ test "Scene nested animated shape and moving instance interpolate separately" {
         try t.expectEqual(probe[3], scene.intersectP(ray, 10));
         try t.expect(!scene.intersectP(ray, 4));
     }
+}
+
+test "transformed patterns match v4 at a fixed screen footprint" {
+    const src =
+        \\WorldBegin
+        \\AttributeBegin
+        \\Translate 0.26 0.13 0.42
+        \\Rotate 37 1 2 3
+        \\Scale 0.85 0.42 1.3
+        \\Texture "direction-float" "float" "directionmix" "float tex1" 0.07 "float tex2" 0.81 "vector3 dir" [0.24 0.95 0.19]
+        \\Texture "bilerp-planar-float" "float" "bilerp" "float v00" 0.07 "float v10" 0.81 "string mapping" "planar" "vector3 v1" [0.94 0.77 -0.29] "vector3 v2" [0.1 0.28 0.85]
+        \\Texture "wrinkled" "float" "wrinkled" "integer octaves" 5 "float roughness" 0.65
+        \\Texture "marble" "spectrum" "marble" "float scale" 5 "float variation" 0.36
+        \\AttributeEnd
+        \\Shape "sphere"
+    ;
+    var scene = try loadSceneString(std.testing.allocator, src, "patterns.pbrt", .{}, null);
+    defer scene.deinit();
+    const ctx = tex.TexEvalContext{
+        .p = Vec3.init(-1.5, -0.875, -1.75),
+        .n = Vec3.init(0.6, 0.0, 0.8),
+        .uv = Vec2.init(0.4375, -0.4375),
+        .dpdx = Vec3.init(0.015625, 0.015625, -0.0078125),
+        .dpdy = Vec3.init(0.015625, -0.03125, 0.015625),
+    };
+    const wl = SampledWavelengths{ .lambda = .{ 420, 510, 610, 700 } };
+    const expected: [4]Float = if (types.float_as_double)
+        .{ 0x1.b9c84ef4784d2p-2, -0x1.b4d664bff6b16p+2, 0x1.f5f410540fa9dp-2, 0x1.ad7f7b3782945p-1 }
+    else
+        .{ 0x1.b9c84ep-2, -0x1.b4d666p+2, 0x1.f5f40ep-2, 0x1.ad7f94p-1 };
+    var count: usize = 0;
+    for (scene.textures.float_texs.items, 0..) |entry, i| {
+        if (entry == .constant) continue;
+        try std.testing.expect(count < 3);
+        try std.testing.expectEqual(expected[count], scene.textures.evalFloat(@intCast(i), &ctx));
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expect(scene.textures.spec_texs.items.len != 0);
+    try std.testing.expectEqual(expected[3], scene.textures.evalSpectrum(0, &ctx, &wl)[0]);
 }
 
 test "Scene all materials, procedural textures, shapes, media, animated transform & GBufferFilm" {

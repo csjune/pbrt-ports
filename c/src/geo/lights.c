@@ -948,33 +948,22 @@ static LShapeHit lshape_intersect_sphere(const PbrtLightShape *sh, Ray ray) {
     return out;
 }
 
-static LShapeHit lshape_intersect_disk(const PbrtLightShape *sh, Ray ray) {
-    LShapeHit out = {};
-    Ray ro = xf_inv_ray(&sh->disk.render_from_obj, ray);
-    if (ro.d.z == PBRT_F(0.0)) return out;
-    Float t = (sh->disk.height - ro.o.z) / ro.d.z;
-    if (!(t > PBRT_F(0.0)) || !cf_isfinite(t)) return out;
-    Vec3f ph = ray_at(ro, t);
-    ph.z = sh->disk.height;
-    Float dist2 = ph.x * ph.x + ph.y * ph.y;
-    if (dist2 > sh->disk.radius * sh->disk.radius ||
-        dist2 < sh->disk.inner_radius * sh->disk.inner_radius)
-        return out;
-    Float phi = cf_atan2(ph.y, ph.x);
-    if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
-    if (phi > sh->disk.phimax) return out;
+static PbrtDisk lshape_disk(const PbrtLightShape *sh) {
+    return (PbrtDisk){
+        .render_from_obj = sh->disk.render_from_obj,
+        .height = sh->disk.height, .radius = sh->disk.radius,
+        .inner_radius = sh->disk.inner_radius, .phi_max = sh->disk.phimax,
+        .reverse_orientation = sh->reverse_orientation,
+    };
+}
 
-    Vec3f n = v3_norm(xf_normal(&sh->disk.render_from_obj, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0))));
-    if (sh->reverse_orientation) n = v3_neg(n);
-    Float r_hit = cf_sqrt(dist2);
-    Float r_span = sh->disk.radius - sh->disk.inner_radius;
-    out.p = xf_point(&sh->disk.render_from_obj, ph);
-    out.n = n;
-    out.uv = vec2(sh->disk.phimax > PBRT_F(0.0) ? (phi / sh->disk.phimax) : PBRT_F(0.0),
-                  r_span > PBRT_F(0.0) ? ((sh->disk.radius - r_hit) / r_span) : PBRT_F(0.0));
-    out.t = t;
-    out.hit = true;
-    return out;
+static LShapeHit lshape_intersect_disk(const PbrtLightShape *sh, Ray ray) {
+    PbrtDisk disk = lshape_disk(sh);
+    SurfaceInteraction si;
+    Float t;
+    if (!pbrt_disk_intersect(&disk, ray, PBRT_INF, nullptr, nullptr, -1, 0, &si, &t))
+        return (LShapeHit){0};
+    return (LShapeHit){si.p, si.n, si.uv, t, true};
 }
 
 static LShapeHit lshape_intersect_cylinder(const PbrtLightShape *sh, Ray ray) {
@@ -1120,12 +1109,7 @@ static LShapeSample lshape_sample_area(const PbrtLightShape *sh, Vec2f u) {
     }
 
     case PBRT_LSHAPE_DISK: {
-        PbrtDisk disk = {
-            .render_from_obj = sh->disk.render_from_obj,
-            .height = sh->disk.height, .radius = sh->disk.radius,
-            .inner_radius = sh->disk.inner_radius, .phi_max = sh->disk.phimax,
-            .reverse_orientation = sh->reverse_orientation,
-        };
+        PbrtDisk disk = lshape_disk(sh);
         PbrtShapeSample s = pbrt_disk_sample(&disk, u);
         return (LShapeSample){s.p, s.p_err, s.n, s.uv, s.pdf, s.valid};
     }

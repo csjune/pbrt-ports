@@ -835,10 +835,10 @@ pub const Vec3Interval = struct {
 
 fn xfInvPointIv(t: *const Transform, p: Vec3) Vec3Interval {
     const mat = &t.m_inv;
-    var xp = mat.m[0][0] * p.x + mat.m[0][1] * p.y + mat.m[0][2] * p.z + mat.m[0][3];
-    var yp = mat.m[1][0] * p.x + mat.m[1][1] * p.y + mat.m[1][2] * p.z + mat.m[1][3];
-    var zp = mat.m[2][0] * p.x + mat.m[2][1] * p.y + mat.m[2][2] * p.z + mat.m[2][3];
-    const wp = mat.m[3][0] * p.x + mat.m[3][1] * p.y + mat.m[3][2] * p.z + mat.m[3][3];
+    var xp = (mat.m[0][0] * p.x + mat.m[0][1] * p.y) + (mat.m[0][2] * p.z + mat.m[0][3]);
+    var yp = (mat.m[1][0] * p.x + mat.m[1][1] * p.y) + (mat.m[1][2] * p.z + mat.m[1][3]);
+    var zp = (mat.m[2][0] * p.x + mat.m[2][1] * p.y) + (mat.m[2][2] * p.z + mat.m[2][3]);
+    const wp = (mat.m[3][0] * p.x + mat.m[3][1] * p.y) + (mat.m[3][2] * p.z + mat.m[3][3]);
     const g3 = vm.gamma(3);
     var ex = g3 * (m.cfFabs(mat.m[0][0] * p.x) + m.cfFabs(mat.m[0][1] * p.y) +
         m.cfFabs(mat.m[0][2] * p.z) + m.cfFabs(mat.m[0][3]));
@@ -3019,6 +3019,31 @@ pub const Disk = struct {
         return self.phi_max * 0.5 * (self.radius * self.radius - self.inner_radius * self.inner_radius);
     }
 
+    const DiskHit = struct { p: Vec3, phi: Float, dist2: Float, t: Float };
+
+    fn basicIntersect(self: *const Disk, ray: Ray, t_max: Float) ?DiskHit {
+        if (!(t_max > 0.0)) return null;
+        // Disk::BasicIntersect uses the transformed interval midpoints
+        // and an unfused multiply-add for the point on the plane.
+        const oi = xfInvPointIv(&self.render_from_obj, ray.o);
+        const di = xfInvVecIv(&self.render_from_obj, ray.d);
+        const dz = di.z.mid();
+        if (dz == 0.0) return null;
+
+        const t_hit = (self.height - oi.z.mid()) / dz;
+        if (!(t_hit > 0.0 and t_hit < t_max)) return null;
+        const p_hit = Vec3.init(oi.x.mid() + t_hit * di.x.mid(), oi.y.mid() + t_hit * di.y.mid(), self.height);
+        const dist2 = p_hit.x * p_hit.x + p_hit.y * p_hit.y;
+        if (!(dist2 <= self.radius * self.radius and dist2 >= self.inner_radius * self.inner_radius)) {
+            return null;
+        }
+
+        var phi: Float = if (p_hit.x == 0 and p_hit.y == 0) 0 else m.cfAtan2(p_hit.y, p_hit.x);
+        if (phi < 0.0) phi += 2.0 * types.pi;
+        if (!(phi <= self.phi_max)) return null;
+        return .{ .p = p_hit, .phi = phi, .dist2 = dist2, .t = t_hit };
+    }
+
     pub fn intersect(
         self: *const Disk,
         ray: Ray,
@@ -3028,28 +3053,11 @@ pub const Disk = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) ?ShapeIntersection {
-        if (!(t_max > 0.0)) return null;
-        const o = self.render_from_obj.applyInvPoint(ray.o);
-        const dir = self.render_from_obj.applyInvVec(ray.d);
-        if (dir.z == 0.0) return null;
-
-        const t_hit = (self.height - o.z) / dir.z;
-        if (!(t_hit > 0.0 and t_hit < t_max)) return null;
-
-        var p_hit = Vec3.init(
-            m.cfFma(t_hit, dir.x, o.x),
-            m.cfFma(t_hit, dir.y, o.y),
-            m.cfFma(t_hit, dir.z, o.z),
-        );
-        const dist2 = p_hit.x * p_hit.x + p_hit.y * p_hit.y;
-        if (!(dist2 <= self.radius * self.radius and dist2 >= self.inner_radius * self.inner_radius)) {
-            return null;
-        }
-
-        var phi: Float = if (p_hit.x == 0 and p_hit.y == 0) 0 else m.cfAtan2(p_hit.y, p_hit.x);
-        if (phi < 0.0) phi += 2.0 * types.pi;
-        if (!(phi <= self.phi_max)) return null;
-
+        const hit = self.basicIntersect(ray, t_max) orelse return null;
+        const p_hit = hit.p;
+        const phi = hit.phi;
+        const dist2 = hit.dist2;
+        const t_hit = hit.t;
         const r_hit = m.cfSqrt(dist2);
         const u = phi / self.phi_max;
         const dr = self.radius - self.inner_radius;
@@ -3059,10 +3067,9 @@ pub const Disk = struct {
             return null;
         }
 
-        p_hit.z = self.height;
         var dpdu = Vec3.init(-self.phi_max * p_hit.y, self.phi_max * p_hit.x, 0.0);
         const dpdv = if (r_hit > 0.0)
-            Vec3.init(p_hit.x, p_hit.y, 0.0).scale((self.inner_radius - self.radius) / r_hit)
+            Vec3.init(p_hit.x, p_hit.y, 0.0).scale(self.inner_radius - self.radius).div(r_hit)
         else
             Vec3.init(self.inner_radius - self.radius, 0.0, 0.0);
         if (r_hit == 0.0) dpdu = Vec3.init(0.0, self.phi_max * self.radius, 0.0);
@@ -3084,34 +3091,13 @@ pub const Disk = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) bool {
-        if (!(t_max > 0.0)) return false;
-        const o = self.render_from_obj.applyInvPoint(ray.o);
-        const dir = self.render_from_obj.applyInvVec(ray.d);
-        if (dir.z == 0.0) return false;
-
-        const t_hit = (self.height - o.z) / dir.z;
-        if (!(t_hit > 0.0 and t_hit < t_max)) return false;
-
-        const p_hit = Vec3.init(
-            m.cfFma(t_hit, dir.x, o.x),
-            m.cfFma(t_hit, dir.y, o.y),
-            m.cfFma(t_hit, dir.z, o.z),
-        );
-        const dist2 = p_hit.x * p_hit.x + p_hit.y * p_hit.y;
-        if (!(dist2 <= self.radius * self.radius and dist2 >= self.inner_radius * self.inner_radius)) {
-            return false;
-        }
-
-        var phi: Float = if (p_hit.x == 0 and p_hit.y == 0) 0 else m.cfAtan2(p_hit.y, p_hit.x);
-        if (phi < 0.0) phi += 2.0 * types.pi;
-        if (!(phi <= self.phi_max)) return false;
-
+        const hit = self.basicIntersect(ray, t_max) orelse return false;
         if (alpha_tex_id >= 0 and alpha_fn != null) {
-            const r_hit = m.cfSqrt(dist2);
-            const u = phi / self.phi_max;
+            const r_hit = m.cfSqrt(hit.dist2);
+            const u = hit.phi / self.phi_max;
             const dr = self.radius - self.inner_radius;
             const v: Float = if (dr != 0.0) ((self.radius - r_hit) / dr) else 0.0;
-            return alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, t_hit, alpha_u);
+            return alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, ray, hit.t, alpha_u);
         }
         return true;
     }
@@ -3133,6 +3119,7 @@ pub const Disk = struct {
         const dr = self.radius - self.inner_radius;
         ss.p = pe.p;
         ss.p_err = pe.err;
+        roundHitBounds(&ss.p, &ss.p_err);
         ss.n = n;
         ss.uv = Vec2.init(
             if (self.phi_max > 0.0) (phi / self.phi_max) else 0.0,

@@ -3758,14 +3758,16 @@ static void build_non_area_lights(const SceneBuilder *b, const PbrtScene *s, Lig
             Vec3f dir  = v3_norm(v3_sub(to, from));
             if (v3_len_sq(dir) == PBRT_F(0.0)) dir = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
             Frame fr = frame_from_z(dir);
-            /* Inverse(Frame::FromZ(dir)) has columns (fr.x, fr.y, fr.z) */
-            Mat4 m = {{
-                { fr.x.x, fr.y.x, fr.z.x, from.x },
-                { fr.x.y, fr.y.y, fr.z.y, from.y },
-                { fr.x.z, fr.y.z, fr.z.z, from.z },
-                { PBRT_F(0.0),   PBRT_F(0.0),   PBRT_F(0.0),   PBRT_F(1.0)   }
+            /* The computed inverse of the rounded frame differs from its
+               transpose in the spot falloff region. */
+            Mat4 to_z = {{
+                { fr.x.x, fr.x.y, fr.x.z, 0 },
+                { fr.y.x, fr.y.y, fr.y.z, 0 },
+                { fr.z.x, fr.z.y, fr.z.z, 0 },
+                { 0, 0, 0, 1 }
             }};
-            Transform rfl = xf_compose(pl_ent->render_from_light, xf_from_mat4(m));
+            Transform oriented = scene_compose(xf_translate(from), xf_invert(xf_from_mat4(to_z)));
+            Transform rfl = scene_compose(pl_ent->render_from_light, oriented);
             Float phot = pbrt_spec_param_to_photometric(&I);
             if (phot > PBRT_F(0.0)) sc /= phot;
             Float phi_v = pbrt_param_get_one_float(pl, "power", -PBRT_F(1.0));

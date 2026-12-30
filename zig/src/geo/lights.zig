@@ -1155,33 +1155,21 @@ pub const LightShape = struct {
         return out;
     }
 
-    fn intersectDisk(self: *const LightShape, d: *const LightShapeDisk, ray: Ray) LightShapeHit {
-        var out = LightShapeHit{};
-        const ro = d.render_from_obj.applyInvRay(ray);
-        if (ro.d.z == 0.0) return out;
-        const t_hit = (d.height - ro.o.z) / ro.d.z;
-        if (!(t_hit > 0.0) or !m.cfIsfinite(t_hit)) return out;
-        var ph = ro.at(t_hit);
-        ph.z = d.height;
-        const dist2 = ph.x * ph.x + ph.y * ph.y;
-        if (dist2 > d.radius * d.radius or dist2 < d.inner_radius * d.inner_radius) return out;
-        var phi = m.cfAtan2(ph.y, ph.x);
-        if (phi < 0.0) phi += 2.0 * types.pi;
-        if (phi > d.phimax) return out;
+    fn diskShape(self: *const LightShape, d: *const LightShapeDisk) shapes.Disk {
+        return .{
+            .render_from_obj = d.render_from_obj,
+            .height = d.height,
+            .radius = d.radius,
+            .inner_radius = d.inner_radius,
+            .phi_max = d.phimax,
+            .reverse_orientation = self.reverse_orientation,
+        };
+    }
 
-        var n = d.render_from_obj.applyNormal(Vec3.init(0.0, 0.0, 1.0)).norm();
-        if (self.reverse_orientation) n = n.neg();
-        const r_hit = m.cfSqrt(dist2);
-        const r_span = d.radius - d.inner_radius;
-        out.p = d.render_from_obj.applyPoint(ph);
-        out.n = n;
-        out.uv = Vec2.init(
-            if (d.phimax > 0.0) (phi / d.phimax) else 0.0,
-            if (r_span > 0.0) ((d.radius - r_hit) / r_span) else 0.0,
-        );
-        out.t = t_hit;
-        out.hit = true;
-        return out;
+    fn intersectDisk(self: *const LightShape, d: *const LightShapeDisk, ray: Ray) LightShapeHit {
+        const dsk = self.diskShape(d);
+        const h = dsk.intersect(ray, types.inf, null, null, -1, 0) orelse return .{};
+        return .{ .p = h.intr.p, .n = h.intr.n, .uv = h.intr.uv, .t = h.t_hit, .hit = true };
     }
 
     fn intersectCylinder(self: *const LightShape, cyl: *const LightShapeCylinder, ray: Ray) LightShapeHit {
@@ -1349,14 +1337,7 @@ pub const LightShape = struct {
                 };
             },
             .disk => |*d| {
-                const dsk = shapes.Disk{
-                    .render_from_obj = d.render_from_obj,
-                    .height = d.height,
-                    .radius = d.radius,
-                    .inner_radius = d.inner_radius,
-                    .phi_max = d.phimax,
-                    .reverse_orientation = self.reverse_orientation,
-                };
+                const dsk = self.diskShape(d);
                 const shs = dsk.sample(u);
                 return .{
                     .p = shs.p,

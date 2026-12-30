@@ -345,9 +345,9 @@ density:
   %a = fadd float %a012, %a3
   %num = fmul float 4.0, %a
   %pos = fcmp ogt float %sum, 0.0
-  %finite = fcmp olt float %sum, 0x7FF0000000000000
+  %finite = fcmp olt float %sum, f0x7F800000
   %ok = and i1 %pos, %finite
-  %numok = fcmp olt float %num, 0x7FF0000000000000
+  %numok = fcmp olt float %num, f0x7F800000
   %valid = and i1 %ok, %numok
   br i1 %valid, label %done, label %fallback
 done:

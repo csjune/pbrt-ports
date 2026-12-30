@@ -183,7 +183,7 @@ PBRT_INLINE PbrtTexEvalCtx pbrt_tex_ctx_from_si(const SurfaceInteraction *si) {
         .p = si->p,
         .dpdx = si->dpdx,
         .dpdy = si->dpdy,
-        .n = si->shading.n,
+        .n = si->n,  /* DirectionMix uses the geometric normal even on smooth surfaces. */
         .uv = si->uv,
         .dudx = si->dudx,
         .dvdx = si->dvdx,

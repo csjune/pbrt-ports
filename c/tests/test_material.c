@@ -512,6 +512,36 @@ static void test_dielectric_and_thin_dielectric(void) {
  * 6. CoatedDiffuse (CRITICAL Textured Roughness Fix!) & CoatedConductor
  * ============================================================================ */
 
+static void test_directionmix_geometric_normal(void) {
+    PbrtTextureStore ts;
+    pbrt_tex_store_init(&ts);
+    PbrtMaterialStore ms;
+    pbrt_mat_store_init(&ms);
+    i32 bright = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(0.75)));
+    i32 dark = pbrt_tex_add_spec_constant(&ts, pbrt_spec_constant(PBRT_F(0.125)));
+    i32 refl = pbrt_tex_add_spec_directionmix(&ts, bright, dark, vec3(0, 1, 0));
+    i32 coarse = pbrt_tex_add_float_constant(&ts, PBRT_F(0.5));
+    i32 fine = pbrt_tex_add_float_constant(&ts, PBRT_F(0.25));
+    i32 rough = pbrt_tex_add_float_directionmix(&ts, coarse, fine, vec3(0, 0, -1));
+    i32 mat = pbrt_mat_add_coated_diffuse(&ms, refl, rough, rough, false,
+                                          pbrt_spec_constant(PBRT_F(1.5)), -1, -1, -1, 10, 1, true);
+    pbrt_mat_store_bake(&ms, &ts);
+
+    SurfaceInteraction si = make_flat_si(vec3(0, 0, 0), vec2(0, 0), vec3(0, 0, 1));
+    si.shading.n = vec3(0, PBRT_F(0.6), PBRT_F(0.8));
+    si.shading.dpdv = vec3(0, PBRT_F(0.8), -PBRT_F(0.6));
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.5));
+    PbrtBSDF bsdf = {};
+    EXPECT_TRUE(pbrt_material_eval_bsdf(&ms, &ts, mat, &si, &swl, true, -1, &bsdf, nullptr, nullptr));
+    EXPECT_TRUE(bsdf.shading_frame.z.y == si.shading.n.y);
+    EXPECT_TRUE(bsdf.bxdf.layered.top_tr.alpha_x == PBRT_F(0.5));
+    for (i32 i = 0; i < 4; ++i)
+        EXPECT_TRUE(bsdf.bxdf.layered.bottom_r_or_eta[i] == PBRT_F(0.125));
+
+    pbrt_mat_store_destroy(&ms);
+    pbrt_tex_store_destroy(&ts);
+}
+
 static void test_coated_diffuse_and_conductor(void) {
     PbrtTextureStore ts;
     pbrt_tex_store_init(&ts);
@@ -1147,6 +1177,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(diffuse_transmission);
     TEST_RUN(conductor);
     TEST_RUN(dielectric_and_thin_dielectric);
+    TEST_RUN(directionmix_geometric_normal);
     TEST_RUN(coated_diffuse_and_conductor);
     TEST_RUN(coated_bsdf_exact_bits);
     TEST_RUN(hair);

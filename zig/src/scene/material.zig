@@ -2113,6 +2113,32 @@ test "Conductor, Dielectric (constant & dispersive PWL/named), ThinDielectric" {
     try t.expect(s_thin.valid and s_thin.flags.isSpecular());
 }
 
+test "directionmix uses the geometric normal while the BSDF uses the shading frame" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var ts = TextureStore.init();
+    defer ts.deinit(alloc);
+    var ms = MaterialStore.init();
+    defer ms.deinit(alloc);
+    const bright = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(0.75));
+    const dark = try ts.addSpecConstant(alloc, PbrtSpectrum.constant(0.125));
+    const refl = try ts.addSpecDirectionMix(alloc, bright, dark, Vec3.init(0, 1, 0));
+    const coarse = try ts.addFloatConstant(alloc, 0.5);
+    const fine = try ts.addFloatConstant(alloc, 0.25);
+    const rough = try ts.addFloatDirectionMix(alloc, coarse, fine, Vec3.init(0, 0, -1));
+    const mat = try ms.addCoatedDiffuse(alloc, refl, rough, rough, false, PbrtSpectrum.constant(1.5), -1, -1, -1, 10, 1, true);
+    ms.bake(&ts);
+
+    var si = makeTestSi();
+    si.shading.n = Vec3.init(0, 0.6, 0.8);
+    si.shading.dpdv = Vec3.init(0, 0.8, -0.6);
+    var swl = spec.sampleVisibleWavelengths(0.5);
+    const bsdf = ms.evalBsdf(&ts, mat, &si, &swl, -1, true, .radiance, null).?;
+    try t.expectEqual(si.shading.n.y, bsdf.shading_frame.z.y);
+    try t.expectEqual(@as(Float, 0.5), bsdf.bxdf.coated_diffuse.top_tr.alpha_x);
+    inline for (0..4) |i| try t.expectEqual(@as(Float, 0.125), bsdf.bxdf.coated_diffuse.bottom_r_or_eta[i]);
+}
+
 test "CoatedDiffuse & CoatedConductor relative IOR division, render_seed, and fAndPdf" {
     const t = std.testing;
     const alloc = t.allocator;

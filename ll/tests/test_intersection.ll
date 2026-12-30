@@ -97,9 +97,19 @@ entry:
   ret i1 %ok
 }
 
-define internal i32 @check_slabs() nounwind {
+@kd_slab_name = private unnamed_addr constant [32 x i8] c"intersection/kd_subnormal_slabs\00"
+declare void @pbrt_kdtree_build(ptr, ptr, i32, ptr, i32, ptr, i32)
+
+define internal i32 @check_slabs(i1 %kd) nounwind {
 entry:
   %bvh = alloca %struct.PbrtBVH, align 16
+  br i1 %kd, label %build_kd, label %build_bvh
+
+build_kd:
+  call void @pbrt_kdtree_build(ptr %bvh, ptr @slab, i32 1, ptr null, i32 0, ptr null, i32 0)
+  br label %query
+
+build_bvh:
   %built = call i32 @pbrt_bvh_build(ptr %bvh, ptr @slab, i32 1)
   %success = icmp ne i32 %built, 0
   br i1 %success, label %query, label %fail
@@ -123,6 +133,34 @@ query:
   call void @pbrt_bvh_free(ptr %bvh)
   %rc = zext i1 %ok6 to i32
   ret i32 %rc
+}
+
+@kd_siblings_name = private unnamed_addr constant [34 x i8] c"intersection/kd_coplanar_siblings\00"
+@sibling_indices = private constant [12 x i32] [i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11], align 8
+@sibling_points = private constant [36 x float] [
+  float 0.0, float 2.0, float -1.0, float 1.0, float 2.0, float 0.0, float 0.0, float 2.0, float 1.0,
+  float 0.0, float 3.0, float -1.0, float -8.0, float 3.0, float 0.0, float 0.0, float 3.0, float 1.0,
+  float 0.0, float 5.0, float -1.0, float -8.0, float 5.0, float 0.0, float 0.0, float 5.0, float 1.0,
+  float 0.0, float 7.0, float -1.0, float -8.0, float 7.0, float 0.0, float 0.0, float 7.0, float 1.0
+], align 8
+@siblings = private constant %struct.PbrtTriMesh { i32 12, i32 4, ptr @sibling_points, ptr null, ptr null, ptr @sibling_indices, i32 7, i32 -1, i32 0, i32 -1, i32 -1 }, align 8
+
+; A far pending child cannot hide a closer coplanar sibling.
+define internal i32 @kd_siblings() nounwind {
+entry:
+  %tree = alloca %struct.PbrtBVH, align 16
+  call void @pbrt_kdtree_build(ptr %tree, ptr @siblings, i32 1, ptr null, i32 0, ptr null, i32 0)
+  %rd = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 1
+  %l = insertvalue %struct.Vec3f zeroinitializer, float -0.125, 0
+  %r = insertvalue %struct.Vec3f zeroinitializer, float 0.125, 0
+  %center = call i1 @check_ray(ptr %tree, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, float 2.0, i32 0)
+  %left = call i1 @check_ray(ptr %tree, %struct.Vec3f %l, %struct.Vec3f %rd, float 3.0, i32 1)
+  %right = call i1 @check_ray(ptr %tree, %struct.Vec3f %r, %struct.Vec3f %rd, float 2.0, i32 0)
+  call void @pbrt_bvh_free(ptr %tree)
+  %lr = and i1 %left, %right
+  %ok = and i1 %center, %lr
+  %result = zext i1 %ok to i32
+  ret i32 %result
 }
 
 ; Equal-distance flat and tilted leaves have different entry distances.
@@ -519,7 +557,11 @@ entry:
   %many = call i32 @many(i32 17, i1 true)
   %leaf = and i32 %few, %many
   call void @lml_test_record(ptr @shared_leaf_name, i32 %leaf)
-  %slabs = call i32 @check_slabs()
+  %slabs = call i32 @check_slabs(i1 false)
+  %kd_slabs = call i32 @check_slabs(i1 true)
+  call void @lml_test_record(ptr @kd_slab_name, i32 %kd_slabs)
+  %siblings = call i32 @kd_siblings()
+  call void @lml_test_record(ptr @kd_siblings_name, i32 %siblings)
   call void @lml_test_record(ptr @slab_name, i32 %slabs)
   %flat = call i32 @check_tie(ptr @flat, i32 0, i32 1)
   call void @lml_test_record(ptr @flat_name, i32 %flat)

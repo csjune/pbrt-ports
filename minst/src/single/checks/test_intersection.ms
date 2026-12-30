@@ -4,6 +4,7 @@ use abi.records as rec
 use numeric.linalg_shims as vec
 use checks.scene_files
 use render.bvh
+use render.accel_extra
 use scene.parser
 use scene.scene
 use tables.rgb2spec_init
@@ -20,6 +21,11 @@ fn build(tree: usize, mesh: usize, points: usize, indices: usize, count: i32) ->
 }
 
 fn build_indexed(tree: usize, mesh: usize, points: usize, indices: usize, nverts: i32, count: i32) -> bool {
+    init_mesh(mesh, points, indices, nverts, count)
+    return bvh.bvh_build(tree, mesh, 1) != 0
+}
+
+fn init_mesh(mesh: usize, points: usize, indices: usize, nverts: i32, count: i32) {
     mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, nverts)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, count)
@@ -29,7 +35,6 @@ fn build_indexed(tree: usize, mesh: usize, points: usize, indices: usize, nverts
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_AREA_LIGHT_BASE, -1)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_INSIDE_MED_ID, -1)
     mem.store_i32(mesh + layout.PBRT_TRI_MESH_OUTSIDE_MED_ID, -1)
-    return bvh.bvh_build(tree, mesh, 1) != 0
 }
 
 fn point(base: usize, i: usize, x: f32, y: f32, z: f32) {
@@ -62,7 +67,7 @@ fn slab_ray(tree: usize, o: i32, d: i32, face: i32) -> bool {
     return check_ray(tree, ro, rd, 2.0 as f32, face)
 }
 
-fn check_slabs() -> bool {
+fn check_slabs(kd: bool) -> bool {
     let points: usize = mem.stack(36, 16)
     let indices: usize = mem.stack(12, 8)
     let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
@@ -70,12 +75,53 @@ fn check_slabs() -> bool {
     point(points, 0, 0.0 as f32, 2.0 as f32, -1.0 as f32)
     point(points, 1, 1.0 as f32, 2.0 as f32, 0.0 as f32)
     point(points, 2, 0.0 as f32, 2.0 as f32, 1.0 as f32)
-    if !build(tree, mesh, points, indices, 1) { return false }
+    if kd {
+        mem.store_i32(indices, 0)
+        mem.store_i32(indices + 4, 1)
+        mem.store_i32(indices + 8, 2)
+        init_mesh(mesh, points, indices, 3, 1)
+        accel_extra.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
+    } else {
+        if !build(tree, mesh, points, indices, 1) { return false }
+    }
     let across: bool = slab_ray(tree, -1, 1, 0) && slab_ray(tree, 1, -1, -1) && slab_ray(tree, 3, -1, 0)
     let boundary: bool = slab_ray(tree, 0, 1, 0) && slab_ray(tree, 0, -1, -1)
     let parallel: bool = slab_ray(tree, 0, 0, 0) && slab_ray(tree, -1, 0, -1)
     bvh.bvh_free(tree)
     return across && boundary && parallel
+}
+
+// A far pending child cannot hide a closer coplanar sibling.
+fn kd_siblings() -> bool {
+    let points: usize = mem.stack(144, 16)
+    let indices: usize = mem.stack(48, 8)
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let tree: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    var i: i32 = 0
+    while i < 4 {
+        let y: f32 = if i == 0 { 2.0 as f32 } else { (2 * i + 1) as f32 }
+        let w: f32 = if i == 0 { one } else { -8.0 as f32 }
+        let idx: usize = (3 * i) as usize
+        point(points, idx, zero, y, -one)
+        point(points, idx + 1, w, y, zero)
+        point(points, idx + 2, zero, y, one)
+        i = i + 1
+    }
+    i = 0
+    while i < 12 {
+        mem.store_i32(indices + i as usize * 4, i)
+        i = i + 1
+    }
+    init_mesh(mesh, points, indices, 12, 4)
+    accel_extra.kdtree_build(tree, mesh, 1, 0, 0, 0, 0)
+    let rd: rec.Vec3f = vec.vec3_make(zero, one, zero)
+    let center: bool = check_ray(tree, rec.zero_vec3f(), rd, 2.0 as f32, 0)
+    let left: bool = check_ray(tree, vec.vec3_make(-0.125 as f32, zero, zero), rd, 3.0 as f32, 1)
+    let right: bool = check_ray(tree, vec.vec3_make(0.125 as f32, zero, zero), rd, 2.0 as f32, 0)
+    bvh.bvh_free(tree)
+    return center && left && right
 }
 
 fn check_tie(tilted: bool) -> bool {
@@ -264,7 +310,9 @@ pub fn test_intersection() {
     ffi.lml_test_record(mem.literal("intersection/oblique_large"), projected(40) as i32)
     ffi.lml_test_record(mem.literal("intersection/wide_order"), (many(16, false) && many(128, false)) as i32)
     ffi.lml_test_record(mem.literal("intersection/shared_leaf"), (many(5, true) && many(17, true)) as i32)
-    ffi.lml_test_record(mem.literal("intersection/subnormal_slabs"), check_slabs() as i32)
+    ffi.lml_test_record(mem.literal("intersection/subnormal_slabs"), check_slabs(false) as i32)
+    ffi.lml_test_record(mem.literal("intersection/kd_subnormal_slabs"), check_slabs(true) as i32)
+    ffi.lml_test_record(mem.literal("intersection/kd_coplanar_siblings"), kd_siblings() as i32)
     ffi.lml_test_record(mem.literal("intersection/tie_flat"), check_tie(false) as i32)
     ffi.lml_test_record(mem.literal("intersection/tie_slope"), check_tie(true) as i32)
 }

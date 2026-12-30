@@ -1430,7 +1430,9 @@ trav_loop:
   %hit_any = phi i32 [ 0, %init_trav ], [ %hit_any, %descend ], [ %hit_any_l, %pop_ok ]
 
   %past = fcmp ugt float %tmin, %best_t
-  br i1 %past, label %done_trav, label %load_node
+  ; On a split plane the stack can hold overlapping intervals. A far
+  ; child can precede a closer coplanar sibling.
+  br i1 %past, label %pop_stack, label %load_node
 
 load_node:
   %ni64 = sext i32 %node_i to i64
@@ -1455,7 +1457,8 @@ do_int:
   %inf = fcmp oeq float %mag, f0x7F800000
   br i1 %inf, label %slow, label %fast
 slow:
-  %div = fdiv float %dif_s, %d_ax
+  %denom = select i1 %parallel, float 1.0, float %d_ax
+  %div = fdiv float %dif_s, %denom
   %safe = select i1 %parallel, float 0.0, float %div
   br label %classify
 fast:
@@ -1573,8 +1576,8 @@ leaf_next:
   br label %leaf_loop
 
 pop_stack:
-  %best_t_l = phi float [ %bt, %leaf_loop ]
-  %hit_any_l = phi i32 [ %ha, %leaf_loop ]
+  %best_t_l = phi float [ %bt, %leaf_loop ], [ %best_t, %trav_loop ]
+  %hit_any_l = phi i32 [ %ha, %leaf_loop ], [ %hit_any, %trav_loop ]
   %empty_s = icmp sle i32 %sp, 0
   br i1 %empty_s, label %done_leaf, label %pop_ok
 pop_ok:
@@ -1591,8 +1594,6 @@ pop_ok:
 
 done_leaf:
   ret i32 %hit_any_l
-done_trav:
-  ret i32 %hit_any
 ret0:
   ret i32 0
 }
@@ -1671,7 +1672,8 @@ do_int:
   %inf = fcmp oeq float %mag, f0x7F800000
   br i1 %inf, label %slow, label %fast
 slow:
-  %div = fdiv float %dif_s, %d_ax
+  %denom = select i1 %parallel, float 1.0, float %d_ax
+  %div = fdiv float %dif_s, %denom
   %safe = select i1 %parallel, float 0.0, float %div
   br label %classify
 fast:

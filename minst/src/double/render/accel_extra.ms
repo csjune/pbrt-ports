@@ -872,13 +872,8 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
     var sp: i32 = 0
     var best_t: f64 = tmax_in
     var hit_any: i32 = 0
-    var exit_trav_loop: i32 = 0
     var hit_any_l: i32 = 0
     loop {
-        if !(tmin <= best_t) {
-            exit_trav_loop = 0
-            break
-        }
         let nd: usize = nodes + node_i as i64 as usize * layout.KD_NODE_SIZE
         let fl: i32 = mem.load_i32(nd + layout.KD_NODE_FLAGS)
         let sp_f: f64 = mem.load_f64(nd + layout.KD_NODE_SPLIT)
@@ -984,10 +979,14 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
             bt = bt1
             ha = ha1
         }
-        if sp <= 0 {
-            exit_trav_loop = 1
-            break
+        // Coplanar intervals can overlap. Discard only pending nodes
+        // beyond the current hit, preserving any closer sibling.
+        while sp > 0 {
+            let top: usize = todo + (sp - 1) as usize * layout.KD_TODO_SIZE
+            if mem.load_f64(top + layout.KD_TODO_T_MIN) <= best_t_l { break }
+            sp = sp - 1
         }
+        if sp == 0 { return hit_any_l }
         let sp_pop: i32 = sp - 1
         let ptd: usize = todo + sp_pop as i64 as usize * layout.KD_TODO_SIZE
         let pop_n: i32 = mem.load_i32(ptd + layout.KD_TODO_NODE)
@@ -1000,7 +999,7 @@ pub fn kdtree_intersect(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64, 
         best_t = best_t_l
         hit_any = hit_any_l
     }
-    return if exit_trav_loop == 0 { hit_any } else { hit_any_l }
+    return hit_any_l
 }
 
 pub fn kdtree_intersect_p(bvh: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax_in: f64) -> i32 {

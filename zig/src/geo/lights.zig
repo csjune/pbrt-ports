@@ -300,51 +300,52 @@ pub const WindowedPiecewiseConstant2D = struct {
         return self.func[iy * @as(usize, @intCast(self.nx)) + ix];
     }
 
-    fn sampleBisectX(sat: *const SummedAreaTable, b: Bounds2, b_int: Float, u: Float, nx: i32) Float {
-        var lo = b.pmin.x;
-        var hi = b.pmax.x;
-        const nxf: Float = @floatFromInt(nx);
-        while (m.cfCeil(nxf * hi) - m.cfFloor(nxf * lo) > 1.0) {
-            const mid = 0.5 * (lo + hi);
-            if (mid == lo or mid == hi) break;
-            var bx = b;
-            bx.pmax.x = mid;
-            const pm = sat.integral(bx) / b_int;
-            if (pm > u) hi = mid else lo = mid;
-        }
-        var b_lo = b;
-        b_lo.pmax.x = lo;
-        var b_hi = b;
-        b_hi.pmax.x = hi;
-        const plo = sat.integral(b_lo) / b_int;
-        const phi = sat.integral(b_hi) / b_int;
-        const den = phi - plo;
-        const t = if (den > 0.0) ((u - plo) / den) else 0.5;
-        return types.fclamp(types.flerp(t, lo, hi), lo, hi);
-    }
+    // A null column selects the x marginal. Otherwise sample y in that column.
+    inline fn sampleBisect(sat: *const SummedAreaTable, b: Bounds2, u: Float, integral: Float, column: ?i32, bottom: f64) ?Float {
+        const n = if (column == null) sat.nx else sat.ny;
+        const nf: Float = @floatFromInt(n);
+        var lo = if (column == null) b.pmin.x else b.pmin.y;
+        var hi = if (column == null) b.pmax.x else b.pmax.y;
+        var plo: Float = 0;
+        var phi: Float = 1;
 
-    fn sampleBisectY(sat: *const SummedAreaTable, x: i32, b: Bounds2, bottom: f64, cond_int: Float, u: Float) Float {
-        var lo = b.pmin.y;
-        var hi = b.pmax.y;
-        const nyf: Float = @floatFromInt(sat.ny);
-        while (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0) {
-            const mid = 0.5 * (lo + hi);
-            if (mid == lo or mid == hi) break;
-            const pm = sat.columnIntegral(x, bottom, mid) / cond_int;
-            if (pm > u) hi = mid else lo = mid;
+        // Split at grid lines so a CDF plateau cannot lead to a dark neighbor.
+        var first: i32 = 0;
+        var end = n;
+        while (end - first > 1) {
+            const mid = first + @divTrunc(end - first, 2);
+            const edge = @as(Float, @floatFromInt(mid)) / nf;
+            if (edge <= lo) {
+                first = mid;
+                continue;
+            }
+            if (edge >= hi) {
+                end = mid;
+                continue;
+            }
+            const f = if (column) |x| sat.columnIntegral(x, bottom, edge) / integral else blk: {
+                var bx = b;
+                bx.pmax.x = edge;
+                break :blk sat.integral(bx) / integral;
+            };
+            if (if (u == 1) f < 1 else f <= u) {
+                first = mid;
+                lo = edge;
+                plo = f;
+            } else {
+                end = mid;
+                hi = edge;
+                phi = f;
+            }
         }
-        const plo = sat.columnIntegral(x, bottom, lo) / cond_int;
-        const phi = sat.columnIntegral(x, bottom, hi) / cond_int;
-        const den = phi - plo;
-        const t = if (den > 0.0) ((u - plo) / den) else 0.5;
-        return types.fclamp(types.flerp(t, lo, hi), lo, hi);
-    }
 
-    // An endpoint can round into the adjacent cell even when p < hi or p > lo.
-    fn keepInWindow(value: Float, lo: Float, hi: Float, n: Float) Float {
-        var p = value;
-        while (p > lo and hi < 1 and m.cfFloor(p * n) / n >= hi) p = vm.nextFloatDown(p);
-        while (p < hi and (m.cfFloor(p * n) + 1) / n <= lo) p = vm.nextFloatUp(p);
+        // A rounded endpoint may land in another cell. Stay inside the clipped
+        // interval and fail if none of its representable coordinates map to first.
+        const t = (u - plo) / (phi - plo);
+        var p = types.fclamp(types.flerp(t, lo, hi), lo, hi);
+        while (p > lo and first < n - 1 and @as(i32, @intFromFloat(p * nf)) > first) p = vm.nextFloatDown(p);
+        while (p < hi and @as(i32, @intFromFloat(p * nf)) < first) p = vm.nextFloatUp(p);
+        if (std.math.clamp(@as(i32, @intFromFloat(p * nf)), 0, n - 1) != first) return null;
         return p;
     }
 
@@ -354,8 +355,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         if (!(b_int > 0.0)) return null;
 
         var p: Vec2 = .{};
-        p.x = sampleBisectX(&self.sat, b, b_int, u.x, self.nx);
-        p.x = keepInWindow(p.x, b.pmin.x, b.pmax.x, @floatFromInt(self.nx));
+        p.x = sampleBisect(&self.sat, b, u.x, b_int, null, 0) orelse return null;
 
         const nxf: Float = @floatFromInt(self.nx);
         const x = std.math.clamp(@as(i32, @intFromFloat(p.x * nxf)), 0, self.nx - 1);
@@ -363,8 +363,7 @@ pub const WindowedPiecewiseConstant2D = struct {
         const cond_int = self.sat.columnIntegral(x, bottom, b.pmax.y);
         if (!(cond_int > 0.0)) return null;
 
-        p.y = sampleBisectY(&self.sat, x, b, bottom, cond_int, u.y);
-        p.y = keepInWindow(p.y, b.pmin.y, b.pmax.y, @floatFromInt(self.ny));
+        p.y = sampleBisect(&self.sat, b, u.y, cond_int, x, bottom) orelse return null;
         return .{ .p = p, .pdf = self.eval(p) / b_int };
     }
 
@@ -5009,6 +5008,48 @@ test "portal conditional sampling stays in the selected column" {
             try std.testing.expectEqual((inset + 0.5) / 2, sample.p.y);
             try std.testing.expect(sample.pdf > 0);
             try std.testing.expectEqual(sample.pdf, dist.pdf(sample.p, b));
+        }
+    }
+}
+
+test "portal sparse CDF endpoints select a representable lit texel" {
+    const t = std.testing;
+    const full = Bounds2.init(Vec2.init(0, 0), Vec2.init(1, 1));
+    for ([_]bool{ false, true }) |y| {
+        for ([_]i32{ 3, 6, 11, 22 }) |n| {
+            const nf: Float = @floatFromInt(n);
+            for (0..@intCast(n)) |k| {
+                var values: [22]Float = @splat(0);
+                values[k] = 1;
+                var d = try WindowedPiecewiseConstant2D.init(t.allocator, &values, if (y) 1 else n, if (y) n else 1);
+                defer d.deinit(t.allocator);
+                for ([_]Float{ 0, 0.5, types.one_minus_eps, 1 }) |u| {
+                    const s = d.sample(Vec2.init(u, u), full) orelse return error.MissingSample;
+                    const cell: i32 = @intFromFloat((if (y) s.p.y else s.p.x) * nf);
+                    try t.expectEqual(@as(i32, @intCast(k)), @min(cell, n - 1));
+                    try t.expect(s.pdf > 0 and s.pdf == d.pdf(s.p, full));
+                }
+            }
+        }
+
+        // In FP32 both endpoints of the one-ULP window round to cell 5.
+        // Widening it by one more ULP makes cell 4 representable again.
+        var values: [11]Float = @splat(0);
+        values[4] = 1;
+        var d = try WindowedPiecewiseConstant2D.init(t.allocator, &values, if (y) 1 else 11, if (y) 11 else 1);
+        defer d.deinit(t.allocator);
+        const hi = @as(Float, 5) / 11;
+        var lo = hi;
+        for (0..2) |_| {
+            lo = vm.nextFloatDown(lo);
+            const b = if (y) Bounds2.init(Vec2.init(0, lo), Vec2.init(1, hi)) else Bounds2.init(Vec2.init(lo, 0), Vec2.init(hi, 1));
+            const result = d.sample(Vec2.init(1, 1), b);
+            try t.expectEqual(lo * 11 < 5, result != null);
+            if (result) |s| {
+                const v = if (y) s.p.y else s.p.x;
+                try t.expect(v >= lo and v <= hi and @as(i32, @intFromFloat(v * 11)) == 4);
+                try t.expect(s.pdf > 0 and s.pdf == d.pdf(s.p, b));
+            }
         }
     }
 }

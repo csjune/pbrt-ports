@@ -1804,6 +1804,54 @@ static void test_portal_conditional_column(void) {
     }
 }
 
+static void test_portal_sparse_cdf(void) {
+    // Endpoints of a CDF plateau must still select the only lit texel.
+    const Float u[] = {0, .5f, PBRT_ONE_MINUS_EPS, 1};
+    const i32 widths[] = {3, 6, 11, 22};
+    Bounds2f full = bounds2f_make(vec2(0, 0), vec2(1, 1));
+    for (i32 y = 0; y <= 1; ++y) {
+        for (usize i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            i32 n = widths[i];
+            for (i32 k = 0; k < n; ++k) {
+                Float values[22] = {};
+                values[k] = 1;
+                PbrtWindowedPC2D d;
+                pbrt_wpc2d_init(&d, values, y ? 1 : n, y ? n : 1);
+                for (usize j = 0; j < sizeof(u) / sizeof(u[0]); ++j) {
+                    Vec2f p = {};
+                    Float pdf = 0;
+                    EXPECT_TRUE(pbrt_wpc2d_sample(&d, vec2(u[j], u[j]), full, &p, &pdf));
+                    EXPECT_TRUE(i32_min((i32)((y ? p.y : p.x) * n), n - 1) == k);
+                    EXPECT_TRUE(pdf > 0 && pdf == pbrt_wpc2d_pdf(&d, p, full));
+                }
+                pbrt_wpc2d_destroy(&d);
+            }
+        }
+
+        // In FP32 both endpoints of the one-ULP window round to cell 5.
+        // Widening it by one more ULP makes cell 4 representable again.
+        Float values[11] = {[4] = 1};
+        PbrtWindowedPC2D d;
+        pbrt_wpc2d_init(&d, values, y ? 1 : 11, y ? 11 : 1);
+        Float hi = (Float)5 / 11, lo = hi;
+        for (i32 step = 1; step <= 2; ++step) {
+            lo = pbrt_next_float_down(lo);
+            Bounds2f b = y ? bounds2f_make(vec2(0, lo), vec2(1, hi))
+                           : bounds2f_make(vec2(lo, 0), vec2(hi, 1));
+            Vec2f p = {};
+            Float pdf = 0;
+            bool ok = pbrt_wpc2d_sample(&d, vec2(1, 1), b, &p, &pdf);
+            EXPECT_TRUE(ok == (lo * 11 < 5));
+            if (ok) {
+                Float v = y ? p.y : p.x;
+                EXPECT_TRUE(v >= lo && v <= hi && (i32)(v * 11) == 4);
+                EXPECT_TRUE(pdf > 0 && pdf == pbrt_wpc2d_pdf(&d, p, b));
+            }
+        }
+        pbrt_wpc2d_destroy(&d);
+    }
+}
+
 static void test_portal_window_endpoints(void) {
     // A rounded k/n can index a black cell just outside either end of the window.
     const i32 cases[][2] = {{11, 5}, {11, 9}, {23, 7}, {23, 15}, {47, 24}};
@@ -3589,6 +3637,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_window_precision);
     TEST_RUN(portal_grid_coordinates);
     TEST_RUN(portal_conditional_column);
+    TEST_RUN(portal_sparse_cdf);
     TEST_RUN(portal_window_endpoints);
     TEST_RUN(portal_sample_edges);
     TEST_RUN(portal_narrow_window);

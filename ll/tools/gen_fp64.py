@@ -374,6 +374,17 @@ def generic_transform(text: str, upgrade_bare_hex: bool = True) -> str:
 
 def patch_media_ll(text: str) -> str:
     s = generic_transform(text)
+    # v4 uses float literals in both the cloud turbulence and its noise gradient.
+    start = s.index("define internal double @cloud_eval_density(")
+    end = s.index("\n}", start)
+    cloud = s[start:end]
+    for rounded, promoted in (
+        ("f0x3FA999999999999A", "f0x3FA99999A0000000"),  # 0.05f
+        ("f0x3FFFD70A3D70A3D7", "f0x3FFFD70A40000000"),  # 1.99f
+        ("f0x3F847AE147AE147B", "f0x3F847AE140000000"),  # 0.01f
+    ):
+        cloud = must_replace(cloud, rounded, promoted, "media.ll cloud float literals")
+    s = s[:start] + cloud + s[end:]
     # pbrt_nanovdb_world_to_index_* dereferences grid->data (for mInvMatD/mVecD).
     s = s.replace(
         "declare %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)",
@@ -1795,6 +1806,13 @@ check_red:
 
 def patch_test_phase6_ll(text: str) -> str:
     s = keep_raw_f32_align1_stores(text)
+    # CloudMedium::SamplePoint with and without the two DNoise iterations.
+    for promoted, expected in (
+        ("f0x3FD831B660000000", "f0x3FD8319E30FC3EE8"),
+        ("f0x3FD66643A0000000", "f0x3FD66643C2ED68B7"),
+        ("f0x3FD3CB2500000000", "f0x3FD3CB403489E4F8"),
+    ):
+        s = must_replace(s, promoted, expected, "test_phase6.ll cloud density")
     # Independent FP64 probes for glass-F11 and normalized stdillum-F2.
     for promoted, expected in (
         ("f0x3FFDEB9BE0000000", "f0x3FFDEB9BC99378F6"),

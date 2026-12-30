@@ -227,6 +227,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) nounwind memory(none)
+declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare void @pbrt_xform_identity(ptr)
@@ -7469,6 +7470,11 @@ rg_build:
 
 do_cl:
   store i32 3, ptr %f0, align 4
+  ; CloudMedium has no coefficient scale. Bounds3f sorts opposite corners.
+  store float 1.0, ptr %f6, align 4
+  %pair_c = insertvalue %struct.Bounds3f %b0, %struct.Vec3f %p0_v, 1
+  %bounds_c = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %pair_c, %struct.Vec3f %p1_v)
+  store %struct.Bounds3f %bounds_c, ptr %f2, align 4
   call void @parse_medium_coefficients(ptr %sc, ptr %pl, ptr %med)
   %sa_c = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_a, %struct.Vec3f %one)
   %ss_c = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_sigma_s, %struct.Vec3f %one)

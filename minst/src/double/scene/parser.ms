@@ -4867,6 +4867,10 @@ fn handle_make_medium(ctx: usize, mname: usize, pl: usize) {
         } else {
             if bcl {
                 mem.store_i32(f0, 3)
+                // CloudMedium ignores scale and sorts the opposite corners.
+                mem.store_f64(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
+                let pair = rec.Bounds3f { lo: p0_v, hi: p0_v }
+                codec.write_bounds3f(f2, linalg_shims.bounds3_union_pt(pair, p1_v))
                 parse_medium_coefficients(sc, pl, med)
                 let sa_c: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_a"), one)
                 let ss_c: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), one)

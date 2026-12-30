@@ -908,6 +908,54 @@ fn t_p6_custom_spectra() {
     p6_end()
 }
 
+// The transformed point is (.375, .625, .125) in medium space.
+// Compare point, shadow and majorant lookups before and after baking.
+fn p6_check_cloud(med: usize, expected: f64) {
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
+    let p = rec.Vec3f { x: -2.25, y: 4.3125, z: 2.5 }
+    let d = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let wl = rec.F64x4 { x: 449.25, y: 482.125, z: 635.125, w: 651.0 }
+    let density = rec.F64x4 { x: expected, y: expected, z: expected, w: expected }
+    let majorant = rec.F64x4 { x: 2.0, y: 2.0, z: 2.0, w: 2.0 }
+    var baked = false
+    loop {
+        let props = media.medium_sample_point(med, p, wl)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(props.sigma_a, density)))
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(props.sigma_s, density)))
+        let sum = vec.fadd_f64x4(density, density)
+        let shadow = media.medium_sample_sigma_t_ray(med, p, d, 0.0, wl, 0, 0)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(shadow, sum)))
+        media.medium_iter_init(med, p, d, 0.25, wl, iter)
+        let seg = media.medium_iter_next(iter)
+        p6_check(seg.valid == 1)
+        p6_check(vec.and_all(vec.oeq_f64x4_to_flagx4(seg.sigma_maj, majorant)))
+        if baked {
+            break
+        }
+        media.medium_bake(med)
+        baked = true
+    }
+}
+
+fn t_p6_cloud_density() {
+    p6_begin(mem.literal("phase6/cloud_density"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    scene.scene_init(sc)
+    let status = parser.parse_scene_file(mem.literal("tests/data/cloud.pbrt"), sc)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+    let parsed = status != 0 && count == 4
+    p6_check(parsed)
+    if parsed {
+        let m = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
+        p6_check_cloud(m, mem.f64_from_bits(0x3FD8319E30FC3EE8))
+        p6_check_cloud(m + layout.PBRT_MEDIUM_SIZE, mem.f64_from_bits(0x3FD66643C2ED68B7))
+        p6_check_cloud(m + 2 * layout.PBRT_MEDIUM_SIZE, mem.f64_from_bits(0x3FD3CB403489E4F8))
+        p6_check_cloud(m + 3 * layout.PBRT_MEDIUM_SIZE, 0.0)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
 fn t_p6_material_spectra() {
     p6_begin(mem.literal("phase6/material_spectra"))
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 32)
@@ -2395,6 +2443,7 @@ pub fn test_phase6_all() {
     t_p6_patterns()
     t_p6_named_padding()
     t_p6_custom_spectra()
+    t_p6_cloud_density()
     t_p6_material_spectra()
     t_p6_rough_glass()
     t_p6_transmission()

@@ -2765,6 +2765,83 @@ done:
   ret void
 }
 
+@t_cloud = private unnamed_addr constant [21 x i8] c"phase6/cloud_density\00", align 1
+@s_cloud = private unnamed_addr constant [22 x i8] c"tests/data/cloud.pbrt\00", align 1
+
+; In medium space this is (.375, .625, .125). v4 sampled with unit absorption
+; and scattering. The majorant is independent of density and of the scale key.
+define internal void @p6_check_cloud(ptr %med, float %expected) nounwind {
+entry:
+  %iter = alloca %struct.MajorantIter, align 32
+  %p = call %struct.Vec3f @pbrt_vec3_make(float -2.25, float 4.3125, float 2.5)
+  %d = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 0
+  %wl = fadd <4 x float> zeroinitializer, <float 449.25, float 482.125, float 635.125, float 651.0>
+  %e = insertelement <4 x float> poison, float %expected, i32 0
+  %ref = shufflevector <4 x float> %e, <4 x float> poison, <4 x i32> zeroinitializer
+  br label %sample
+sample:
+  %baked = phi i1 [ false, %entry ], [ true, %bake ]
+  %mp = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p, <4 x float> %wl)
+  %a = extractvalue %struct.MediumProps %mp, 0
+  %s = extractvalue %struct.MediumProps %mp, 1
+  %ac = fcmp oeq <4 x float> %a, %ref
+  %sc = fcmp oeq <4 x float> %s, %ref
+  %sum = fadd <4 x float> %ref, %ref
+  %shadow = call <4 x float> @pbrt_medium_sample_sigma_t_ray(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.0, <4 x float> %wl, ptr null, ptr null)
+  %tc = fcmp oeq <4 x float> %shadow, %sum
+  %as = and <4 x i1> %ac, %sc
+  %same = and <4 x i1> %as, %tc
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  call void @p6_check(i1 %ok)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %p, %struct.Vec3f %d, float 0.25, <4 x float> %wl, ptr %iter)
+  %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %valid = extractvalue %struct.MajorantSeg %seg, 3
+  %hit = icmp eq i32 %valid, 1
+  call void @p6_check(i1 %hit)
+  %maj = extractvalue %struct.MajorantSeg %seg, 2
+  %mc = fcmp oeq <4 x float> %maj, <float 2.0, float 2.0, float 2.0, float 2.0>
+  %majorant = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %mc)
+  call void @p6_check(i1 %majorant)
+  br i1 %baked, label %done, label %bake
+bake:
+  call void @pbrt_medium_bake(ptr %med)
+  br label %sample
+done:
+  ret void
+}
+
+define internal void @t_p6_cloud_density() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 32
+  call void @p6_begin(ptr @t_cloud)
+  call void @pbrt_scene_init(ptr %sc)
+  %status = call i32 @pbrt_parse_scene_file(ptr @s_cloud, ptr %sc)
+  %ok = icmp ne i32 %status, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %n = load i32, ptr %np, align 4
+  %count = icmp eq i32 %n, 4
+  %parsed = and i1 %ok, %count
+  call void @p6_check(i1 %parsed)
+  br i1 %parsed, label %media, label %done
+media:
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 23
+  %m = load ptr, ptr %mp, align 8
+  %m0 = getelementptr %struct.PbrtMedium, ptr %m, i64 0
+  call void @p6_check_cloud(ptr %m0, float f0x3EC18DB3)
+  %m1 = getelementptr %struct.PbrtMedium, ptr %m, i64 1
+  call void @p6_check_cloud(ptr %m1, float f0x3EB3321D)
+  %m2 = getelementptr %struct.PbrtMedium, ptr %m, i64 2
+  call void @p6_check_cloud(ptr %m2, float f0x3E9E5928)
+  %m3 = getelementptr %struct.PbrtMedium, ptr %m, i64 3
+  call void @p6_check_cloud(ptr %m3, float 0.0)
+
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
 @t_material_curves = private unnamed_addr constant [24 x i8] c"phase6/material_spectra\00", align 1
 @s_material_curves = private unnamed_addr constant [35 x i8] c"tests/data/spectrum/materials.pbrt\00", align 1
 
@@ -4110,6 +4187,7 @@ entry:
   call void @t_p6_patterns()
   call void @t_p6_named_padding()
   call void @t_p6_custom_spectra()
+  call void @t_p6_cloud_density()
   call void @t_p6_material_spectra()
   call void @t_p6_rough_glass()
   call void @t_p6_transmission()

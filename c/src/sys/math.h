@@ -1,4 +1,4 @@
-// c/src/sys/math.h — Freestanding C23 f32/f64 math library + fast SIMD math (Zero-libc).
+// c/src/sys/math.h — Freestanding C23 f32/f64 math library + four-lane wrappers (Zero-libc).
 #pragma once
 
 #include "types.h"
@@ -106,159 +106,19 @@ f32  c_ldexpf(f32 x, i32 exp);
 PBRT_INLINE f32 c_safe_acosf(f32 x) { return c_acosf(f32_clamp(x, -1.0f, 1.0f)); }
 PBRT_INLINE f32 c_safe_asinf(f32 x) { return c_asinf(f32_clamp(x, -1.0f, 1.0f)); }
 
-// Same reduction, binary64 FMA chain and final rounding as c_expf. Do not
-// convert NaNs or out-of-range exponents to integers, even in unused lanes.
+// Keep the single-precision table reductions and midpoint corrections in
+// packed and scalar calls, including the historical "fast" entry points.
 PBRT_INLINE f32x4 c_exp4f(f32x4 x) {
-    i32x4 in_range = (x >= -103.972077f) & (x <= 88.72283905f);
-    if (PBRT_UNLIKELY(!__builtin_reduce_and(in_range)))
-        return (f32x4){ c_expf(x[0]), c_expf(x[1]), c_expf(x[2]), c_expf(x[3]) };
-
-    f64x4 xd = __builtin_convertvector(x, f64x4);
-    f64x4 k = __builtin_elementwise_rint(xd * 1.44269504088896340736);
-    f64x4 r = __builtin_elementwise_fma(-k, (f64x4)0.693147180559945309417232121458176568, xd);
-    f64x4 p = (f64x4)(1.0 / 3628800.0);
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 362880.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 40320.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 5040.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 720.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 120.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 24.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 6.0));
-    p = __builtin_elementwise_fma(p, r, (f64x4)0.5);
-    p = __builtin_elementwise_fma(p, r, (f64x4)1.0);
-    p = __builtin_elementwise_fma(p, r, (f64x4)1.0);
-    typedef u64 u64x4 __attribute__((ext_vector_type(4)));
-    i32x4 biased = __builtin_convertvector(k, i32x4) + 1023;
-    u64x4 scale_bits = __builtin_convertvector(biased, u64x4) << 52;
-    return __builtin_convertvector(p * __builtin_bit_cast(f64x4, scale_bits), f32x4);
+    return (f32x4){ c_expf(x[0]), c_expf(x[1]), c_expf(x[2]), c_expf(x[3]) };
 }
-
-// True 4-wide branchless SIMD logf (subnormal-safe and IEEE-754 special-value compliant)
 PBRT_INLINE f32x4 c_fast_log4f(f32x4 x) {
-    i32x4 is_sub = (x > 0.0f) & (x < 0x1p-126f);
-    f32x4 xn     = is_sub ? (x * 0x1p24f) : x;
-    i32x4 bits;
-    __builtin_memcpy(&bits, &xn, sizeof(bits));
-    i32x4 e_bias = is_sub ? (i32x4){ -151, -151, -151, -151 } : (i32x4){ -127, -127, -127, -127 };
-    i32x4 e0     = (i32x4)((u32x4)bits >> 23) + e_bias;
-    i32x4 mb0    = (bits & 0x007FFFFF) | 0x3F800000;
-    i32x4 ge_sq2 = (i32x4)((u32x4)mb0 >= (u32)0x3FB504F3u);
-    i32x4 e      = ge_sq2 ? (e0 + 1) : e0;
-    i32x4 mb     = ge_sq2 ? (mb0 - 0x00800000) : mb0;
-    f32x4 m;
-    __builtin_memcpy(&m, &mb, sizeof(m));
-    f32x4 t      = (m - 1.0f) / (m + 1.0f);
-    f32x4 t2     = t * t;
-    f32x4 c5     = { 1.0f / 11.0f, 1.0f / 11.0f, 1.0f / 11.0f, 1.0f / 11.0f };
-    f32x4 c4     = { 1.0f / 9.0f, 1.0f / 9.0f, 1.0f / 9.0f, 1.0f / 9.0f };
-    f32x4 c3     = { 1.0f / 7.0f, 1.0f / 7.0f, 1.0f / 7.0f, 1.0f / 7.0f };
-    f32x4 c2     = { 0.2f, 0.2f, 0.2f, 0.2f };
-    f32x4 c1     = { 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f };
-    f32x4 c0     = { 1.0f, 1.0f, 1.0f, 1.0f };
-    f32x4 p      = __builtin_elementwise_fma(
-        __builtin_elementwise_fma(
-            __builtin_elementwise_fma(
-                __builtin_elementwise_fma(
-                    __builtin_elementwise_fma(c5, t2, c4), t2, c3), t2, c2), t2, c1), t2, c0);
-    f32x4 ef     = __builtin_convertvector(e, f32x4);
-    f32x4 ln2_hi = { 0.693145751953125f, 0.693145751953125f, 0.693145751953125f, 0.693145751953125f };
-    f32x4 ln2_lo = { 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f };
-    f32x4 res    = __builtin_elementwise_fma(ef, ln2_hi, __builtin_elementwise_fma(ef, ln2_lo, (2.0f * t) * p));
-    res = (x == 0.0f)     ? (f32x4){ -PBRT_INF, -PBRT_INF, -PBRT_INF, -PBRT_INF } : res;
-    res = (x == PBRT_INF) ? (f32x4){  PBRT_INF,  PBRT_INF,  PBRT_INF,  PBRT_INF } : res;
-    i32x4 bad = (x < 0.0f) | (x != x);
-    res = bad             ? (f32x4){  PBRT_NAN,  PBRT_NAN,  PBRT_NAN,  PBRT_NAN } : res;
-    return res;
+    return (f32x4){ c_logf(x[0]), c_logf(x[1]), c_logf(x[2]), c_logf(x[3]) };
 }
-
-PBRT_INLINE f32 c_fast_logf(f32 x) {
-    if (PBRT_UNLIKELY(!(x > 0.0f) || c_isinff(x))) {
-        if (x == 0.0f) return -PBRT_INF;
-        if (x > 0.0f)  return PBRT_INF;
-        return PBRT_NAN;
-    }
-    u32 u = f32_to_u32(x);
-    i32 e = (i32)((u >> 23) & 0xFFu) - 127;
-    if (PBRT_UNLIKELY(e == -127)) {
-        u = f32_to_u32(x * 16777216.0f);
-        e = (i32)((u >> 23) & 0xFFu) - 127 - 24;
-    }
-    u32 mb0 = (u & 0x007FFFFFu) | 0x3F800000u;
-    bool ge = (mb0 >= 0x3FB504F3u);
-    e += (i32)ge;
-    f32 m = u32_to_f32(mb0 - (ge ? 0x00800000u : 0u));
-    f32 t = (m - 1.0f) / (m + 1.0f);
-    f32 t2 = t * t;
-    f32 p = c_fmaf(c_fmaf(c_fmaf(c_fmaf(c_fmaf(1.0f / 11.0f, t2, 1.0f / 9.0f), t2, 1.0f / 7.0f),
-                                 t2, 0.2f), t2, 1.0f / 3.0f), t2, 1.0f);
-    return c_fmaf((f32)e, 0.693145751953125f, c_fmaf((f32)e, 1.428606765330187e-6f, 2.0f * t * p));
-}
-
-PBRT_INLINE f32 c_fast_log2f(f32 x) {
-    return c_fast_logf(x) * 1.44269504088896341f;
-}
-
-// Correctly-rounded (~0.5 ULP) inline sincos. For |x| <= 2*pi, use the
-// Arm optimized-routines (MIT) polynomial matching glibc sincosf bit-for-bit.
-PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
-    if (PBRT_UNLIKELY(x == 0.0f)) {
-        *s = x;
-        *c = 1.0f;
-        return;
-    }
-    f32 ax = c_fabsf(x);
-    if (PBRT_UNLIKELY(!(ax <= 100000.0f))) {
-        c_sincosf(x, s, c);
-        return;
-    }
-    if (PBRT_LIKELY(ax <= 0x1.921fb6p+2f)) {
-        f64 a  = (f64)x;
-        f64 q  = c_rint(a * 0x1.45f306dc9c883p-1);
-        f64 t  = c_fma(q, -0x1.921fb54442d18p+0, a);
-        f64 t2 = t * t;
-        f64 t3 = t2 * t;
-        f64 t4 = t2 * t2;
-        f64 t5 = t3 * t2;
-        f64 t6 = t4 * t2;
-        f64 s0 = c_fma(t3, -0x1.555545995a603p-3, t);
-        f64 s1 = c_fma(t2, -0x1.994eb3774cf24p-13, 0x1.1107605230bc4p-7);
-        f64 sv = c_fma(t5, s1, s0);
-        f64 c0 = c_fma(t2, -0x1.ffffffd0c621cp-2, 1.0);
-        f64 c1 = c_fma(t4,  0x1.55553e1068f19p-5, c0);
-        f64 c2 = c_fma(t2,  0x1.99343027bf8c3p-16, -0x1.6c087e89a359dp-10);
-        f64 cv = c_fma(t6, c2, c1);
-        f32 sf = (f32)sv;
-        f32 cf = (f32)cv;
-        switch ((i32)q & 3) {
-            case 0: *s =  sf; *c =  cf; return;
-            case 1: *s =  cf; *c = -sf; return;
-            case 2: *s = -sf; *c = -cf; return;
-            default:*s = -cf; *c =  sf; return;
-        }
-    }
-    f64 xd = (f64)x;
-    f64 kd = c_rint(xd * 0.636619772367581343075535053490057448);
-    constexpr f64 PI2_HI = 0x1.921fb54442d18p+0;
-    constexpr f64 PI2_LO = 0x1.1a62633145c07p-54;
-    f64 r  = c_fma(-kd, PI2_LO, c_fma(-kd, PI2_HI, xd));
-    f64 r2 = r * r;
-    f64 ps = c_fma(c_fma(c_fma(c_fma(2.755731922398589e-6, r2, -1.984126984126984e-4), r2,
-                               8.333333333333333e-3), r2, -1.6666666666666666e-1), r * r2, r);
-    f64 pc = c_fma(c_fma(c_fma(c_fma(-2.755731922398589e-7, r2, 2.480158730158730e-5), r2,
-                               -1.388888888888889e-3), r2, 4.1666666666666664e-2),
-                   r2 * r2, c_fma(-0.5, r2, 1.0));
-    i32 q  = (i32)kd;
-    bool sw = (q & 1) != 0;
-    f32 s0 = (f32)(sw ? pc : ps);
-    f32 c0 = (f32)(sw ? ps : pc);
-    u32 sm = (u32)(q & 2) << 30;
-    u32 cm = (u32)((q + 1) & 2) << 30;
-    *s = u32_to_f32(f32_to_u32(s0) ^ sm);
-    *c = u32_to_f32(f32_to_u32(c0) ^ cm);
-}
-
-PBRT_INLINE f32 c_fast_sinf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return s; }
-PBRT_INLINE f32 c_fast_cosf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return c; }
+PBRT_INLINE f32 c_fast_logf(f32 x) { return c_logf(x); }
+PBRT_INLINE f32 c_fast_log2f(f32 x) { return c_log2f(x); }
+PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) { c_sincosf(x, s, c); }
+PBRT_INLINE f32 c_fast_sinf(f32 x) { return c_sinf(x); }
+PBRT_INLINE f32 c_fast_cosf(f32 x) { return c_cosf(x); }
 
 // Precision-generic inline math wrappers (dispatch to c_* in FP64, c_*f in FP32)
 #ifdef PBRT_FLOAT_AS_DOUBLE
@@ -285,13 +145,16 @@ PBRT_INLINE Float cf_acos(Float x)             { return c_acos(x); }
 PBRT_INLINE Float cf_safe_acos(Float x)        { return c_safe_acos(x); }
 PBRT_INLINE Float cf_safe_asin(Float x)        { return c_safe_asin(x); }
 PBRT_INLINE Float cf_exp(Float x)              { return c_exp(x); }
+PBRT_INLINE Float cf_expm1(Float x)            { return c_expm1(x); }
 PBRT_INLINE Float cf_exp2(Float x)             { return c_exp2(x); }
 PBRT_INLINE Float cf_log(Float x)              { return c_log(x); }
+PBRT_INLINE Float cf_log1p(Float x)            { return c_log1p(x); }
 PBRT_INLINE Float cf_log2(Float x)             { return c_log2(x); }
 PBRT_INLINE Float cf_log10(Float x)            { return c_log10(x); }
 PBRT_INLINE Float cf_pow(Float x, Float y)     { return c_pow(x, y); }
 PBRT_INLINE Float cf_cbrt(Float x)             { return c_cbrt(x); }
 PBRT_INLINE Float cf_erf(Float x)              { return c_erf(x); }
+PBRT_INLINE Float cf_erfc(Float x)             { return c_erfc(x); }
 PBRT_INLINE Float cf_erfinv(Float x)           { return c_erfinv(x); }
 PBRT_INLINE Float cf_sinh(Float x)             { return c_sinh(x); }
 PBRT_INLINE Float cf_cosh(Float x)             { return c_cosh(x); }
@@ -331,13 +194,16 @@ PBRT_INLINE Float cf_acos(Float x)             { return c_acosf(x); }
 PBRT_INLINE Float cf_safe_acos(Float x)        { return c_safe_acosf(x); }
 PBRT_INLINE Float cf_safe_asin(Float x)        { return c_safe_asinf(x); }
 PBRT_INLINE Float cf_exp(Float x)              { return c_expf(x); }
+PBRT_INLINE Float cf_expm1(Float x)            { return c_expm1f(x); }
 PBRT_INLINE Float cf_exp2(Float x)             { return c_exp2f(x); }
 PBRT_INLINE Float cf_log(Float x)              { return c_logf(x); }
+PBRT_INLINE Float cf_log1p(Float x)            { return c_log1pf(x); }
 PBRT_INLINE Float cf_log2(Float x)             { return c_log2f(x); }
 PBRT_INLINE Float cf_log10(Float x)            { return c_log10f(x); }
 PBRT_INLINE Float cf_pow(Float x, Float y)     { return c_powf(x, y); }
 PBRT_INLINE Float cf_cbrt(Float x)             { return c_cbrtf(x); }
 PBRT_INLINE Float cf_erf(Float x)              { return c_erff(x); }
+PBRT_INLINE Float cf_erfc(Float x)             { return c_erfcf(x); }
 PBRT_INLINE Float cf_erfinv(Float x)           { return c_erfinvf(x); }
 PBRT_INLINE Float cf_sinh(Float x)             { return c_sinhf(x); }
 PBRT_INLINE Float cf_cosh(Float x)             { return c_coshf(x); }

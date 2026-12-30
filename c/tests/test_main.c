@@ -8,6 +8,7 @@
 #include "sys/thread.h"
 #include "sys/types.h"
 #include "../../tools/memory_cases.h"
+#include "cpu_math.h"
 
 static void test_sys_types_and_half(void) {
 #if defined(__linux__) && defined(__x86_64__)
@@ -703,6 +704,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(mapping_size_overflow);
     TEST_RUN(arena_size_overflow);
     TEST_RUN(sys_math);
+    TEST_RUN(cpu_math);
     TEST_RUN(exp4_matches_scalar);
     TEST_RUN(sys_fmt_and_parse);
     TEST_RUN(fp64_math_and_strtod);

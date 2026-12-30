@@ -174,6 +174,7 @@ test "parallelFor deterministic sum" {
 
 test "submodule tests" {
     std.testing.refAllDecls(mem);
+    std.testing.refAllDecls(math);
     std.testing.refAllDecls(bxdf);
     std.testing.refAllDecls(bssrdf);
     std.testing.refAllDecls(texture);

@@ -337,7 +337,8 @@ pub fn tr_sample_wm(tr: rec.TrowbridgeReitz, w: rec.Vec3f, u: rec.Vec2f) -> rec.
         let unit: rec.Vec3f = linalg_shims.shading_normalize(t)
         t1 = unit
     } else {
-        t1 = rec.Vec3f { x: 1.0 as f32, y: 0.0 as f32, z: 0.0 as f32 }
+        // Keep the tangent perpendicular to wh even near the pole.
+        t1 = linalg_shims.shading_normalize(rec.Vec3f { x: whz, y: 0.0 as f32, z: -wh.x })
     }
     let t2: rec.Vec3f = linalg_shims.vec3_cross(wh, t1)
     let p: rec.Vec2f = sampling.sample_uniform_disk_polar(u)

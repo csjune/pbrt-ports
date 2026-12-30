@@ -3346,6 +3346,69 @@ fn check_triangle_emission(light: usize, mesh: usize) {
     c_check(y_ok)
 }
 
+// CPU v4 visible normals, their density, and the sampled and reconstructed
+// dielectric PDFs. The latter two can differ by a few rounding steps.
+fn check_ggx_pole(alpha: f32, wo: rec.Vec3f, uc: f32, u: rec.Vec2f, expected: rec.F32x4) {
+    let tr = rec.TrowbridgeReitz { alpha_x: alpha, alpha_y: alpha }
+    let wm = scattering.tr_sample_wm(tr, wo, u)
+    c_check(linalg_shims.shading_dot(wo, wm) * wo.z > 0.0)
+    c_check(wm.z == expected.x && scattering.tr_d_wm(tr, wo, wm) == expected.y)
+    let m = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    mem.fill(m, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(m + layout.PBRT_MATERIAL_KIND, 2)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE0, -1)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE1, -1)
+    mem.store_i32(m + layout.PBRT_MATERIAL_TEXTURE2, -1)
+    mem.store_f32(m + layout.PBRT_MATERIAL_ROUGHNESS_U, alpha)
+    mem.store_f32(m + layout.PBRT_MATERIAL_ROUGHNESS_V, alpha)
+    mem.store_f32(m + layout.PBRT_MATERIAL_ETA, 1.5)
+    bxdf.material_bake(m, 0, 0)
+    let n = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let t = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let s = bxdf.dielectric_sample_world(m, n, t, wo, uc, u, 0)
+    c_check(s.pdf == expected.z)
+    if expected.z == 0.0 {
+        c_check(s.f.x == 0.0)
+    } else {
+        c_check(s.f.x > 0.0 && bxdf.dielectric_pdf_world(m, n, t, wo, s.wi) == expected.w)
+    }
+}
+
+fn test_ggx_pole() {
+    c_begin(mem.literal("core/ggx_pole"))
+    // At either pole the tangent is +X. At exactly 0.99999f the pole
+    // branch is still used. One binary32 step below it the tangent is +Y.
+    let tr = rec.TrowbridgeReitz { alpha_x: 1.0, alpha_y: 1.0 }
+    let u = rec.Vec2f { x: 0.25, y: 0.0 }
+    let top = scattering.tr_sample_wm(tr, linalg_shims.vec3_make(0.0, 0.0, 1.0), u)
+    let bottom = scattering.tr_sample_wm(tr, linalg_shims.vec3_make(0.0, 0.0, -1.0), u)
+    c_check(top.x >= 0.5 && top.y == 0.0 && top.z > 0.0)
+    c_check(bottom.x == top.x && bottom.y == top.y && bottom.z == top.z)
+    let z = mem.f32_from_bits(0x3f7fff58)
+    let below = mem.f32_from_bits(0x3f7fff57)
+    let edge = scattering.tr_sample_wm(tr, linalg_shims.vec3_make(ffi.sqrt_f32(1.0 as f32 - z * z), 0.0, z), u)
+    let outer = scattering.tr_sample_wm(tr, linalg_shims.vec3_make(ffi.sqrt_f32(1.0 as f32 - below * below), 0.0, below), u)
+    c_check(edge.x > 0.5 && outer.y == 0.5)
+    // Near-rim coating samples previously produced backfacing normals.
+    let wo0 = linalg_shims.vec3_make(mem.f32_from_bits(0xbdee8023), mem.f32_from_bits(0xbcbaceff), mem.f32_from_bits(0xbf7e30ee))
+    let u0 = rec.Vec2f { x: mem.f32_from_bits(0x3f7fffa2), y: mem.f32_from_bits(0x3f0c1d61) }
+    let ref0 = rec.F32x4 { x: mem.f32_from_bits(0x3e4a13c8), y: mem.f32_from_bits(0x37e99b2a), z: 0.0, w: 0.0 }
+    check_ggx_pole(mem.f32_from_bits(0x3d0186e3), wo0, mem.f32_from_bits(0x3f7a7a4c), u0, ref0)
+    let wo1 = linalg_shims.vec3_make(mem.f32_from_bits(0x3eb8d17b), mem.f32_from_bits(0xbc0d79ef), mem.f32_from_bits(0xbf6ebab1))
+    let u1 = rec.Vec2f { x: mem.f32_from_bits(0x3f7fffac), y: mem.f32_from_bits(0x3f7d3539) }
+    let ref1 = rec.F32x4 { x: mem.f32_from_bits(0x3f059e14), y: mem.f32_from_bits(0x3741ad89), z: 0.0, w: 0.0 }
+    check_ggx_pole(mem.f32_from_bits(0x3c23d70a), wo1, mem.f32_from_bits(0x3f215cdf), u1, ref1)
+    // Actual transmitted samples on the two sides of the interface.
+    let wo2 = linalg_shims.shading_normalize(linalg_shims.vec3_make(0.015625, 0.00390625, 1.0))
+    let u2 = rec.Vec2f { x: 0.25, y: 0.125 }
+    let ref2 = rec.F32x4 { x: mem.f32_from_bits(0x3f7d552f), y: mem.f32_from_bits(0x403c10a5), z: mem.f32_from_bits(0x41c80a24), w: mem.f32_from_bits(0x41c80a1e) }
+    check_ggx_pole(0.25, wo2, 0.5, u2, ref2)
+    let wo3 = linalg_shims.vec3_neg(wo2)
+    let ref3 = rec.F32x4 { x: mem.f32_from_bits(0x3f7d552f), y: mem.f32_from_bits(0x403c10a5), z: mem.f32_from_bits(0x412c83a8), w: mem.f32_from_bits(0x412c83a2) }
+    check_ggx_pole(0.25, wo3, 0.5, u2, ref3)
+    c_end()
+}
+
 // CPU v4 uses binary32 literals for the GGX cutoffs in both precisions.
 fn test_ggx_cutoffs() {
     c_begin(mem.literal("core/ggx_cutoffs"))
@@ -4986,6 +5049,7 @@ pub fn test_core_all() {
     test_mesh_dimensions()
     test_spline_order()
     test_ggx_cutoffs()
+    test_ggx_pole()
     test_measured_knots()
     test_measured_brdf()
     test_flat_uv_derivative()

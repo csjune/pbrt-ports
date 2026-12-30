@@ -240,7 +240,9 @@ public struct TrowbridgeReitzDistribution
             wh = -wh;
 
         // Project a uniform disk onto the visible hemisphere in the stretched frame.
-        Vector3f t1 = wh.z < .99999f ? Normalize(Cross(new Vector3f(0, 0, 1), wh)) : new Vector3f(1, 0, 0);
+        // Near the pole, keep the tangent perpendicular to wh and equal to +X on axis.
+        Vector3f t1 = wh.z < .99999f ? Normalize(Cross(new Vector3f(0, 0, 1), wh))
+                                       : Normalize(new Vector3f(wh.z, 0, -wh.x));
         Vector3f t2 = Cross(wh, t1);
         Point2f p = SampleUniformDiskPolar(u);
         Float h = FMath.Sqrt(1 - Sqr(p.x));

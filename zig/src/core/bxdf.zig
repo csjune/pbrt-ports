@@ -278,10 +278,11 @@ pub const TrowbridgeReitz = struct {
         var wh = Vec3.init(self.alpha_x * w.x, self.alpha_y * w.y, w.z).norm();
         if (wh.z < 0.0) wh = wh.neg();
 
+        // Near the pole, keep the tangent orthogonal to wh and +X at normal incidence.
         const t1 = if (wh.z < @as(f32, 0.99999))
             Vec3.cross(Vec3.init(0.0, 0.0, 1.0), wh).norm()
         else
-            Vec3.init(1.0, 0.0, 0.0);
+            Vec3.init(wh.z, 0.0, -wh.x).norm();
         const t2 = Vec3.cross(wh, t1);
 
         const p = sampling.sampleUniformDiskPolar(u);
@@ -2418,6 +2419,43 @@ test "GGX cutoffs use binary32 literals in both precisions" {
     try t.expect(tilted.x > 0.5);
     const rim = tr.sampleWm(Vec3.init(0, 0, 1), Vec2.init(1, 0));
     try t.expectEqual(Vec3.init(1, 0, @as(f32, 1e-6)).norm().z, rim.z);
+}
+
+test "GGX visible normals near the stretched pole" {
+    const t = std.testing;
+    const tol: Float = if (types.float_as_double) 1e-12 else 1e-5;
+    const cutoff: Float = @as(f32, 0.99999);
+    const tr = TrowbridgeReitz.init(1, 1);
+    const glass = BxDF.initDielectric(1.5, tr);
+    for ([_]Float{ vm.nextFloatDown(cutoff), cutoff, vm.nextFloatUp(cutoff), 1 }) |z| {
+        const w = Vec3.init(m.cfSqrt((1 - z) * (1 + z)), 0, z);
+        try t.expectEqual(z, w.norm().z);
+        const u = Vec2.init(0.25, 0);
+        const py = (1 - (1 + z) * 0.5) * m.cfSqrt(0.75);
+        for ([_]Vec3{ w, w.neg() }) |wo| {
+            const wm = tr.sampleWm(wo, u);
+            try t.expect(if (z < cutoff) wm.y > 0.49 else wm.x >= 0.5);
+            try t.expectApproxEqAbs(m.cfSqrt(0.75 - py * py), Vec3.dot(w, wm), tol);
+            const s = glass.sampleF(wo, 0, u, .radiance, BxDFReflTransFlags.all);
+            try t.expect(s.valid and s.pdf > 0);
+            try t.expectApproxEqRel(s.pdf, glass.pdf(wo, s.wi, .radiance, BxDFReflTransFlags.all), tol);
+        }
+    }
+}
+
+test "GGX coated dielectric exits reject hidden microfacets" {
+    // Binary32 samples from explosion and zero-day, promoted exactly in FP64.
+    const cases = [_]struct { alpha: Float, wo: Vec3, uc: Float, u: Vec2 }{
+        .{ .alpha = 0x1.030dc6p-5, .wo = Vec3.init(-0x1.dd0046p-4, -0x1.759dfep-6, -0x1.fc61dcp-1), .uc = 0x1.f4f498p-1, .u = Vec2.init(0x1.ffff44p-1, 0x1.183ac2p-1) },
+        .{ .alpha = 0x1.47ae14p-7, .wo = Vec3.init(0x1.71a2f6p-2, -0x1.1af3dep-7, -0x1.dd7562p-1), .uc = 0x1.42b9bep-1, .u = Vec2.init(0x1.ffff58p-1, 0x1.fa6a72p-1) },
+    };
+    for (cases) |c| {
+        const tr = TrowbridgeReitz.init(c.alpha, c.alpha);
+        const wm = tr.sampleWm(c.wo, c.u);
+        try std.testing.expect(Vec3.dot(c.wo, wm) * c.wo.z > 0);
+        const glass = BxDF.initDielectric(1.5, tr);
+        try std.testing.expect(!glass.sampleF(c.wo, c.uc, c.u, .radiance, BxDFReflTransFlags.all).valid);
+    }
 }
 
 test "TrowbridgeReitz GGX VNDF sampling PDF integration and regularize" {

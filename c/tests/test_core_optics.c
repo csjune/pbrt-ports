@@ -891,6 +891,52 @@ static void test_ggx_cutoffs(void) {
     EXPECT_TRUE(rim.z == v3_norm(vec3(1, 0, 1e-6f)).z);
 }
 
+static void test_ggx_visible_normals(void) {
+    const Float tol = sizeof(Float) == 8 ? 1e-12 : 1e-5f;
+    const Float cutoff = (Float)0.99999f;
+    const Float zs[] = { pbrt_next_float_down(cutoff), cutoff, pbrt_next_float_up(cutoff), 1 };
+    TrowbridgeReitz tr = tr_make(1, 1);
+    PbrtBxDF glass = pbrt_bxdf_dielectric(1.5, tr);
+    for (int i = 0; i < 4; ++i) {
+        Float z = zs[i];
+        Vec3f w = vec3(cf_sqrt((1 - z) * (1 + z)), 0, z);
+        EXPECT_TRUE(v3_norm(w).z == z);
+        Vec2f u = vec2(0.25, 0);
+        Float py = (1 - (1 + z) * PBRT_F(0.5)) * cf_sqrt(0.75);
+        for (int flip = 0; flip < 2; ++flip) {
+            Vec3f wo = flip ? v3_neg(w) : w;
+            Vec3f wm = tr_sample_wm(tr, wo, u);
+            EXPECT_TRUE(z < cutoff ? wm.y > PBRT_F(0.49) : wm.x >= PBRT_F(0.5));
+            EXPECT_NEAR_F64(v3_dot(w, wm), cf_sqrt(PBRT_F(0.75) - py * py), tol);
+            BSDFSample s = pbrt_bxdf_sample_f(&glass, wo, 0, u, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+            EXPECT_TRUE(s.valid && s.pdf > 0);
+            if (!s.valid) continue;
+            Float pdf = pbrt_bxdf_pdf(&glass, wo, s.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+            EXPECT_NEAR_F64(s.pdf, pdf, tol * s.pdf);
+        }
+    }
+}
+
+static void test_ggx_coated_exits(void) {
+    // Binary32 samples from explosion and zero-day, promoted exactly in FP64.
+    const struct { Float alpha; Vec3f wo; Float uc; Vec2f u; } cases[] = {
+        { 0x1.030dc6p-5f, vec3(-0x1.dd0046p-4f, -0x1.759dfep-6f, -0x1.fc61dcp-1f),
+          0x1.f4f498p-1f, vec2(0x1.ffff44p-1f, 0x1.183ac2p-1f) },
+        { 0x1.47ae14p-7f, vec3(0x1.71a2f6p-2f, -0x1.1af3dep-7f, -0x1.dd7562p-1f),
+          0x1.42b9bep-1f, vec2(0x1.ffff58p-1f, 0x1.fa6a72p-1f) },
+    };
+    for (int i = 0; i < 2; ++i) {
+        TrowbridgeReitz tr = tr_make(cases[i].alpha, cases[i].alpha);
+        Vec3f wo = cases[i].wo;
+        Vec3f wm = tr_sample_wm(tr, wo, cases[i].u);
+        EXPECT_TRUE(v3_dot(wo, wm) * wo.z > 0);
+        PbrtBxDF glass = pbrt_bxdf_dielectric(1.5, tr);
+        BSDFSample s = pbrt_bxdf_sample_f(&glass, wo, cases[i].uc, cases[i].u,
+                                          PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(!s.valid);
+    }
+}
+
 static void test_ggx_rounded_pole(void) {
     // Normalize((0.0002,0,1)) still has z == 1 in FP32. The projected
     // azimuth is undefined there and v4 uses sin^2(theta) == 0.
@@ -2138,6 +2184,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(spectrum_and_nikon_d850);
     TEST_RUN(complex_fresnel);
     TEST_RUN(ggx_cutoffs);
+    TEST_RUN(ggx_visible_normals);
+    TEST_RUN(ggx_coated_exits);
     TEST_RUN(ggx_rounded_pole);
     TEST_RUN(rough_conductor_bounce);
     TEST_RUN(frame_dielectric_conductor_parity);

@@ -156,9 +156,10 @@ class TrowbridgeReitzDistribution {
         if (wh.z < 0)
             wh = -wh;
 
-        // Find orthonormal basis for visible normal sampling
+        // Near the pole, cross +Y with wh to stay perpendicular and
+        // preserve the +X tangent for an exactly normal view.
         Vector3f T1 = (wh.z < 0.99999f) ? Normalize(Cross(Vector3f(0, 0, 1), wh))
-                                        : Vector3f(1, 0, 0);
+                                        : Normalize(Vector3f(wh.z, 0, -wh.x));
         Vector3f T2 = Cross(wh, T1);
 
         // Generate uniformly distributed points on the unit disk

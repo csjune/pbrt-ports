@@ -101,6 +101,82 @@ public class BsdfsTests
 #endif
 
     [Fact]
+    public void GgxPolarBasisOrientation()
+    {
+        TrowbridgeReitzDistribution d = new(1, 1);
+        Point2f u = new(.25f, 0);
+        const Float cutoff = .99999f;
+        foreach (int sign in new[] { -1, 1 })
+        {
+            Assert.Equal(Normalize(new Vector3f(.5f, 0, FMath.Sqrt((Float).75f))),
+                         d.Sample_wm(new Vector3f(0, 0, sign), u));
+            foreach (Float z in new[] { NextFloatDown(cutoff), cutoff, NextFloatUp(cutoff) })
+            {
+                Vector3f wo = new Vector3f(FMath.Sqrt(1 - z * z), 0, z) * sign;
+                Assert.Equal(z, FMath.Abs(Normalize(wo).z));
+                Vector3f wm = d.Sample_wm(wo, u);
+                // The ordinary branch starts along +Y, the polar branch along +X.
+                Assert.Equal(z < cutoff, wm.y > wm.x);
+                Assert.True(Dot(wo, wm) * wo.z > 0);
+            }
+        }
+    }
+
+    [Fact]
+    public void GgxPolarCoatingSamples()
+    {
+        static float Bf(uint bits) => BitConverter.UInt32BitsToSingle(bits);
+        static void Check(Float alpha, Vector3f wo, Float uc, Point2f u, Float expectedZ)
+        {
+            TrowbridgeReitzDistribution d = new(alpha, alpha);
+            Vector3f wm = d.Sample_wm(wo, u);
+            Assert.True(Dot(wo, wm) * wo.z > 0);
+            Assert.Equal(expectedZ, wm.z);
+            Assert.Equal(wm, d.Sample_wm(-wo, u));
+            // Total internal reflection would leave the incident hemisphere.
+            DielectricBxDFCore glass = new(1.5f, d);
+            Assert.Null(glass.Sample_f(wo, uc, u));
+        }
+
+        // v4 coating interface inputs from explosion and zero-day, promoted in FP64.
+#if PBRT_FLOAT_AS_DOUBLE
+        Float explosion = BitsToFloat(0x3fc948d07ec3edd7UL), zeroDay = BitsToFloat(0x3fe0b4f7d85e397dUL);
+#else
+        Float explosion = Bf(0x3e4a13c8), zeroDay = Bf(0x3f059e14);
+#endif
+        Check(Bf(0x3d0186e3), new(Bf(0xbdee8023), Bf(0xbcbaceff), Bf(0xbf7e30ee)),
+              Bf(0x3f7a7a4c), new(Bf(0x3f7fffa2), Bf(0x3f0c1d61)), explosion);
+        Check(Bf(0x3c23d70a), new(Bf(0x3eb8d17b), Bf(0xbc0d79ef), Bf(0xbf6ebab1)),
+              Bf(0x3f215cdf), new(Bf(0x3f7fffac), Bf(0x3f7d3539)), zeroDay);
+    }
+
+    [Fact]
+    public void GgxPolarVisibleNormalsAndDensity()
+    {
+        TrowbridgeReitzDistribution d = new(.25f, .5f);
+        DielectricBxDFCore glass = new(1.5f, d);
+        const TransportMode mode = TransportMode.Radiance;
+        foreach (int sign in new[] { -1, 1 })
+        {
+            Vector3f wo = Normalize(new Vector3f(1f / 64, 1f / 512, 1)) * sign;
+            for (int i = 0; i < 64; ++i)
+            {
+                Vector3f m = d.Sample_wm(wo, new Point2f(NextFloatDown((Float)1), i / 64f));
+                Assert.True(Dot(wo, m) * wo.z > 0);
+            }
+            foreach (Float uc in new Float[] { 0, .9f })
+            {
+                var bs = glass.Sample_f(wo, uc, new Point2f(.25f, .125f), mode);
+                Assert.True(bs.HasValue);
+                Assert.Equal(uc == 0, SameHemisphere(wo, bs.Value.wi));
+                Float pdf = glass.PDF(wo, bs.Value.wi, mode);
+                Assert.True(pdf > 0 && Float.IsFinite(pdf));
+                Assert.InRange(FMath.Abs(bs.Value.pdf - pdf), 0, 128 * MachineEpsilon * pdf);
+            }
+        }
+    }
+
+    [Fact]
     public void GgxVisibleNormalsAndTransmission()
     {
         // Reference Sample_wm on the back of an anisotropic interface.

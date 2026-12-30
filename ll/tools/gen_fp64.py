@@ -956,6 +956,20 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # CPU v4 GGX pole normals, density, Sample_f and reconstructed PDF.
+    for promoted, expected in (
+        ("f0x3FC9427900000000", "f0x3FC948D07EC3EDD7"),
+        ("f0x3EFD336540000000", "f0x3EFD46EB1A9D840A"),
+        ("f0x3FE0B3C280000000", "f0x3FE0B4F7D85E397D"),
+        ("f0x3EE835B120000000", "f0x3EE83E3530E990B9"),
+        ("f0x3FEFAAA5E0000000", "f0x3FEFAAA5EBA9708F"),
+        ("f0x40078214A0000000", "f0x400782147AA885FE"),
+        ("f0x4039014480000000", "f0x4039014412D2E94D"),
+        ("f0x40390143C0000000", "f0x4039014412D2E94D"),
+        ("f0x4025907500000000", "f0x40259075911E0852"),
+        ("f0x4025907440000000", "f0x40259075911E0852"),
+    ):
+        s = must_replace(s, promoted, expected, "test_core.ll GGX pole " + promoted)
     # v4 triangle tangent probes use 2^-600 and 2^600 in FP64.
     s = must_replace(s, "double 7.0, double f0x39B0000000000000, double 7.0",
                      "double 7.0, double f0x1A70000000000000, double 7.0", "tiny tangent component")

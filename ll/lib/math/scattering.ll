@@ -514,16 +514,22 @@ entry:
   %negz = fcmp olt float %wh0z, 0.0
   %nwh0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wh0)
   %wh = select i1 %negz, %struct.Vec3f %nwh0, %struct.Vec3f %wh0
+  %whx = extractvalue %struct.Vec3f %wh, 0
   %whz = extractvalue %struct.Vec3f %wh, 2
   ; Avoid normalizing a near-zero cross product at the pole.
   %tilted = fcmp olt float %whz, f0x3F7FFF58
-  br i1 %tilted, label %basis, label %warp
+  br i1 %tilted, label %basis, label %pole
 basis:
   %t = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f %wh)
-  %unit = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %t)
+  br label %warp
+pole:
+  ; Keep the tangent perpendicular to wh even near the pole.
+  %negx = fneg float %whx
+  %tp = call %struct.Vec3f @pbrt_vec3_make(float %whz, float 0.0, float %negx)
   br label %warp
 warp:
-  %t1 = phi %struct.Vec3f [ %unit, %basis ], [ { float 1.0, float 0.0, float 0.0 }, %entry ]
+  %tangent = phi %struct.Vec3f [ %t, %basis ], [ %tp, %pole ]
+  %t1 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %tangent)
   %t2 = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %wh, %struct.Vec3f %t1)
   %p = call %struct.Vec2f @pbrt_sample_uniform_disk_polar(%struct.Vec2f %u)
   %px = extractvalue %struct.Vec2f %p, 0
@@ -547,7 +553,6 @@ warp:
   %t2x = extractvalue %struct.Vec3f %t2, 0
   %t2y = extractvalue %struct.Vec3f %t2, 1
   %t2z = extractvalue %struct.Vec3f %t2, 2
-  %whx = extractvalue %struct.Vec3f %wh, 0
   %why = extractvalue %struct.Vec3f %wh, 1
   %pt1x = fmul float %px, %t1x
   %pt1y = fmul float %px, %t1y

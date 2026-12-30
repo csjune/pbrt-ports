@@ -5586,6 +5586,126 @@ declare i32 @pbrt_dielectric_is_smooth_reg(ptr captures(none), i32) nounwind mem
 declare %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeReitz) nounwind memory(none)
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f) nounwind memory(none)
 declare float @pbrt_tr_d(%struct.TrowbridgeReitz, %struct.Vec3f) nounwind memory(none)
+declare float @pbrt_shading_dot(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) nounwind memory(none)
+declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+
+; CPU v4 visible normals, their density, and the sampled and reconstructed
+; dielectric PDFs. The latter two can differ by a few rounding steps.
+define internal void @check_ggx_pole(float %alpha, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, float %ref_z, float %ref_d, float %ref_pdf, float %ref_eval_pdf) nounwind {
+entry:
+  %m = alloca %struct.PbrtMaterial, align 32
+  %tr0 = insertvalue %struct.TrowbridgeReitz poison, float %alpha, 0
+  %tr = insertvalue %struct.TrowbridgeReitz %tr0, float %alpha, 1
+  %wm = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec2f %u)
+  %dot = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %wz = extractvalue %struct.Vec3f %wo, 2
+  %side = fmul float %dot, %wz
+  %visible = fcmp ogt float %side, 0.0
+  call void @c_check(i1 %visible)
+  %z = extractvalue %struct.Vec3f %wm, 2
+  %z_ok = fcmp oeq float %z, %ref_z
+  call void @c_check(i1 %z_ok)
+  %d = call float @pbrt_tr_d_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wm)
+  %d_ok = fcmp oeq float %d, %ref_d
+  call void @c_check(i1 %d_ok)
+  store %struct.PbrtMaterial zeroinitializer, ptr %m, align 32
+  store i32 2, ptr %m, align 4
+  %a = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 1
+  %b = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 2
+  %c = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 3
+  %ru = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 7
+  %rv = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 8
+  %eta = getelementptr %struct.PbrtMaterial, ptr %m, i64 0, i32 9
+  store i32 -1, ptr %a, align 4
+  store i32 -1, ptr %b, align 4
+  store i32 -1, ptr %c, align 4
+  store float %alpha, ptr %ru, align 4
+  store float %alpha, ptr %rv, align 4
+  store float 1.5, ptr %eta, align 4
+  call void @pbrt_material_bake(ptr %m, ptr null, i32 0)
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %t = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %s = call %struct.BSDFSample @pbrt_dielectric_sample_world(ptr %m, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec3f %wo, float %uc, %struct.Vec2f %u, i32 0)
+  %sf = extractvalue %struct.BSDFSample %s, 0
+  %wi = extractvalue %struct.BSDFSample %s, 1
+  %sp = extractvalue %struct.BSDFSample %s, 2
+  %sf0 = extractelement <4 x float> %sf, i32 0
+  %sp_ok = fcmp oeq float %sp, %ref_pdf
+  call void @c_check(i1 %sp_ok)
+  %empty = fcmp oeq float %ref_pdf, 0.0
+  br i1 %empty, label %rejected, label %sampled
+rejected:
+  %zero = fcmp oeq float %sf0, 0.0
+  call void @c_check(i1 %zero)
+  ret void
+sampled:
+  %positive = fcmp ogt float %sf0, 0.0
+  call void @c_check(i1 %positive)
+  %p = call float @pbrt_dielectric_pdf_world(ptr %m, %struct.Vec3f %n, %struct.Vec3f %t, %struct.Vec3f %wo, %struct.Vec3f %wi)
+  %p_ok = fcmp oeq float %p, %ref_eval_pdf
+  call void @c_check(i1 %p_ok)
+  ret void
+}
+
+@n_ggx_pole = private unnamed_addr constant [14 x i8] c"core/ggx_pole\00"
+define internal void @test_ggx_pole() nounwind {
+entry:
+  call void @c_begin(ptr @n_ggx_pole)
+  ; At either pole the tangent is +X. At exactly 0.99999f the pole branch
+  ; is still used. One binary32 step below it the tangent is +Y.
+  %top_w = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %top = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f %top_w, %struct.Vec2f { float 0.25, float 0.0 })
+  %top_x = extractvalue %struct.Vec3f %top, 0
+  %top_y = extractvalue %struct.Vec3f %top, 1
+  %top_z = extractvalue %struct.Vec3f %top, 2
+  %bottom_w = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %bottom = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f %bottom_w, %struct.Vec2f { float 0.25, float 0.0 })
+  %bottom_x = extractvalue %struct.Vec3f %bottom, 0
+  %bottom_y = extractvalue %struct.Vec3f %bottom, 1
+  %bottom_z = extractvalue %struct.Vec3f %bottom, 2
+  %edge_zz = fmul float f0x3F7FFF58, f0x3F7FFF58
+  %edge_xx = fsub float 1.0, %edge_zz
+  %edge_x = call float @llvm.sqrt.f32(float %edge_xx)
+  %edge_w = call %struct.Vec3f @pbrt_vec3_make(float %edge_x, float 0.0, float f0x3F7FFF58)
+  %edge = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f %edge_w, %struct.Vec2f { float 0.25, float 0.0 })
+  %outer_zz = fmul float f0x3F7FFF57, f0x3F7FFF57
+  %outer_xx = fsub float 1.0, %outer_zz
+  %outer_x = call float @llvm.sqrt.f32(float %outer_xx)
+  %outer_w = call %struct.Vec3f @pbrt_vec3_make(float %outer_x, float 0.0, float f0x3F7FFF57)
+  %outer = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz { float 1.0, float 1.0 }, %struct.Vec3f %outer_w, %struct.Vec2f { float 0.25, float 0.0 })
+  %tx_ok = fcmp oge float %top_x, 0.5
+  %ty_ok = fcmp oeq float %top_y, 0.0
+  %tz_ok = fcmp ogt float %top_z, 0.0
+  call void @c_check(i1 %tx_ok)
+  call void @c_check(i1 %ty_ok)
+  call void @c_check(i1 %tz_ok)
+  %bx_ok = fcmp oeq float %bottom_x, %top_x
+  %by_ok = fcmp oeq float %bottom_y, %top_y
+  %bz_ok = fcmp oeq float %bottom_z, %top_z
+  call void @c_check(i1 %bx_ok)
+  call void @c_check(i1 %by_ok)
+  call void @c_check(i1 %bz_ok)
+  %ex = extractvalue %struct.Vec3f %edge, 0
+  %oy = extractvalue %struct.Vec3f %outer, 1
+  %ex_ok = fcmp ogt float %ex, 0.5
+  %oy_ok = fcmp oeq float %oy, 0.5
+  call void @c_check(i1 %ex_ok)
+  call void @c_check(i1 %oy_ok)
+  ; Near-rim coating samples previously produced backfacing normals.
+  %wo0 = call %struct.Vec3f @pbrt_vec3_make(float f0xBDEE8023, float f0xBCBACEFF, float f0xBF7E30EE)
+  call void @check_ggx_pole(float f0x3D0186E3, %struct.Vec3f %wo0, float f0x3F7A7A4C, %struct.Vec2f { float f0x3F7FFFA2, float f0x3F0C1D61 }, float f0x3E4A13C8, float f0x37E99B2A, float 0.0, float 0.0)
+  %wo1 = call %struct.Vec3f @pbrt_vec3_make(float f0x3EB8D17B, float f0xBC0D79EF, float f0xBF6EBAB1)
+  call void @check_ggx_pole(float f0x3C23D70A, %struct.Vec3f %wo1, float f0x3F215CDF, %struct.Vec2f { float f0x3F7FFFAC, float f0x3F7D3539 }, float f0x3F059E14, float f0x3741AD89, float 0.0, float 0.0)
+  ; Actual transmitted samples on the two sides of the interface.
+  %wo2 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f { float 0.015625, float 0.00390625, float 1.0 })
+  call void @check_ggx_pole(float 0.25, %struct.Vec3f %wo2, float 0.5, %struct.Vec2f { float 0.25, float 0.125 }, float f0x3F7D552F, float f0x403C10A5, float f0x41C80A24, float f0x41C80A1E)
+  %wo3 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f { float -0.015625, float -0.00390625, float -1.0 })
+  call void @check_ggx_pole(float 0.25, %struct.Vec3f %wo3, float 0.5, %struct.Vec2f { float 0.25, float 0.125 }, float f0x3F7D552F, float f0x403C10A5, float f0x412C83A8, float f0x412C83A2)
+  call void @c_end()
+  ret void
+}
+
 @n_ggx_cutoffs = private unnamed_addr constant [17 x i8] c"core/ggx_cutoffs\00"
 
 ; CPU v4 uses binary32 literals for the GGX cutoffs in both precisions.
@@ -7968,6 +8088,7 @@ entry:
   call void @test_mesh_dimensions()
   call void @test_spline_order()
   call void @test_ggx_cutoffs()
+  call void @test_ggx_pole()
   call void @test_measured_knots()
   call void @test_measured_brdf()
   call void @test_flat_uv_derivative()

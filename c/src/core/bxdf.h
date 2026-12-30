@@ -137,8 +137,9 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
     Vec3f wh = v3_norm((Vec3f){ tr.alpha_x * w.x, tr.alpha_y * w.y, w.z });
     if (wh.z < PBRT_F(0.0)) wh = v3_neg(wh);
 
+    // Near the pole, keep the tangent orthogonal to wh and +X at normal incidence.
     Vec3f t1 = (wh.z < (Float)0.99999f) ? v3_norm(v3_cross(vec3(0, 0, 1), wh))
-                                 : vec3(1, 0, 0);
+                                        : v3_norm(vec3(wh.z, 0, -wh.x));
     Vec3f t2 = v3_cross(wh, t1);
 
     Vec2f p = pbrt_sample_uniform_disk_polar(u);

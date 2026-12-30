@@ -1258,3 +1258,53 @@ TEST(DielectricBxDF, UnitEtaFlagsAndEtapPrecision) {
     EXPECT_TRUE(std::isfinite(pdf));
     EXPECT_GT(pdf, Float(0));
 }
+
+TEST(TrowbridgeReitz, VisibleNormalFrameNearPole) {
+    TrowbridgeReitzDistribution unit(1, 1);
+    // In this meridian, the tangent is +X on the axis, turns with the
+    // meridian near it and is +Y on the other side of the basis switch.
+    for (Float x : {Float(0), Float(0.004), Float(0.005)}) {
+        Vector3f w = Normalize(Vector3f(x, 0, 1));
+        for (Vector3f wo : {w, -w}) {
+            Vector3f wm = unit.Sample_wm(wo, Point2f(0.25f, 0));
+            EXPECT_NEAR(Length(wm), 1, 1e-6f);
+            EXPECT_NEAR(Dot(wm, w), std::sqrt(Float(0.75)), 1e-6f);
+            if (x < Float(0.005))
+                EXPECT_NEAR(wm.x * w.z - wm.z * w.x, 0.5f, 1e-6f);
+            else
+                EXPECT_NEAR(wm.y, 0.5f, 1e-6f);
+        }
+    }
+}
+
+TEST(DielectricBxDF, VisibleNormalsOnBothSidesOfCoating) {
+    // Two samples from inside coatings. An oblique basis can place a
+    // facet on the wrong side of wo and produce a spurious transmission.
+    auto check = [](Float alpha, Vector3f wo, Float uc, Point2f u) {
+        TrowbridgeReitzDistribution distrib(alpha, alpha);
+        DielectricBxDF glass(1.5f, distrib);
+        for (Vector3f w : {wo, -wo}) {
+            Vector3f wm = distrib.Sample_wm(w, u);
+            EXPECT_GT(w.z * Dot(w, wm), 0);
+            // Away from the rim, the returned and evaluated densities
+            // must still agree on valid samples from either side.
+            auto sample = glass.Sample_f(w, 0.8f, Point2f(0.3f, 0.7f),
+                                         TransportMode::Radiance);
+            ASSERT_TRUE(sample.has_value());
+            Float pdf = glass.PDF(w, sample->wi, TransportMode::Radiance);
+            EXPECT_GT(pdf, 0);
+            EXPECT_NEAR(pdf, sample->pdf, 5e-5f * pdf);
+        }
+        EXPECT_FALSE(glass.Sample_f(wo, uc, u, TransportMode::Radiance).has_value());
+    };
+    check(BitsToFloat(0x3d0186e3u),
+          Vector3f(BitsToFloat(0xbdee8023u), BitsToFloat(0xbcbaceffu),
+                   BitsToFloat(0xbf7e30eeu)),
+          BitsToFloat(0x3f7a7a4cu),
+          Point2f(BitsToFloat(0x3f7fffa2u), BitsToFloat(0x3f0c1d61u)));
+    check(BitsToFloat(0x3c23d70au),
+          Vector3f(BitsToFloat(0x3eb8d17bu), BitsToFloat(0xbc0d79efu),
+                   BitsToFloat(0xbf6ebab1u)),
+          BitsToFloat(0x3f215cdfu),
+          Point2f(BitsToFloat(0x3f7fffacu), BitsToFloat(0x3f7d3539u)));
+}

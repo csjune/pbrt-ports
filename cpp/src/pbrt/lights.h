@@ -737,6 +737,17 @@ class PortalImageInfiniteLight : public LightBase {
     SampledSpectrum ImageLookup(Point2f uv, const SampledWavelengths &lambda) const;
 
     PBRT_CPU_GPU
+    bool SampleDirection(const Bounds2f &window, Point2f *uv, Vector3f *wi, Float *jac,
+                         bool emitted) const;
+
+    // For a unit vector (1 - x^2)(1 - y^2) = z^2 + (x y)^2. The latter
+    // stays positive even when a grazing direction rounds to x or y = ±1.
+    PBRT_CPU_GPU
+    static Float PortalJacobian(Vector3f w) {
+        return Sqr(Pi) * (w.z + Sqr(w.x * w.y) / w.z);
+    }
+
+    PBRT_CPU_GPU
     pstd::optional<Point2f> ImageFromRender(Vector3f wRender,
                                             Float *duv_dw = nullptr) const {
         Vector3f w = portalFrame.ToLocal(wRender);
@@ -745,7 +756,7 @@ class PortalImageInfiniteLight : public LightBase {
         // Compute Jacobian determinant of mapping $\roman{d}(u,v)/\roman{d}\omega$ if
         // needed
         if (duv_dw)
-            *duv_dw = Sqr(Pi) * (1 - Sqr(w.x)) * (1 - Sqr(w.y)) / w.z;
+            *duv_dw = PortalJacobian(w);
 
         Float alpha = std::atan2(w.x, w.z), beta = std::atan2(w.y, w.z);
         DCHECK(!IsNaN(alpha + beta));
@@ -756,13 +767,17 @@ class PortalImageInfiniteLight : public LightBase {
     PBRT_CPU_GPU
     Vector3f RenderFromImage(Point2f uv, Float *duv_dw = nullptr) const {
         Float alpha = -Pi / 2 + uv[0] * Pi, beta = -Pi / 2 + uv[1] * Pi;
-        Float x = std::tan(alpha), y = std::tan(beta);
+        // A rounded pi/2 can cross the tangent pole and flip the texel.
+        // The binary64 approximation is already below the pole.
+        Float limit = sizeof(Float) == 4 ? NextFloatDown(Pi / 2) : Pi / 2;
+        Float x = std::tan(Clamp(alpha, -limit, limit));
+        Float y = std::tan(Clamp(beta, -limit, limit));
         DCHECK(!IsInf(x) && !IsInf(y));
         Vector3f w = Normalize(Vector3f(x, y, 1));
         // Compute Jacobian determinant of mapping $\roman{d}(u,v)/\roman{d}\omega$ if
         // needed
         if (duv_dw)
-            *duv_dw = Sqr(Pi) * (1 - Sqr(w.x)) * (1 - Sqr(w.y)) / w.z;
+            *duv_dw = PortalJacobian(w);
 
         return portalFrame.FromLocal(w);
     }

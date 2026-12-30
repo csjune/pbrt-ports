@@ -207,6 +207,38 @@ public class LightParityTests
     }
 
     [Fact]
+    public void PortalSampledEdgesKeepTheirSupport()
+    {
+        PortalImageInfiniteLight portal = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",
+            [new(-1, -1, 1), new(-1, 1, 1), new(1, 1, 1), new(1, -1, 1)]);
+        Bounds3f scene = new(new Point3f(-2, -2, -2), new Point3f(2, 2, 2));
+        portal.Preprocess(scene);
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        LightSampleContext ctx = new(new Point3f(0, -1, -.5f), default, default);
+        Assert.True(portal.TrySampleLi(ctx, new Point2f(0, 5f / 16), lambda, false, out var li));
+        Assert.True(li.pdf > 0);
+        Assert.True(FMath.Abs(li.pdf - portal.PDF_Li(ctx, li.wi, false)) <= 1e-5f * li.pdf);
+        Assert.True(portal.Le(new Ray(ctx.p(), li.wi), lambda)[0] > 0);
+
+        Float z = sizeof(Float) == 4 ? (Float)1 / (1 << 15) : (Float)1 / (1 << 30);
+        Vector3f grazing = Normalize(new Vector3f(1, 0, z));
+        portal.PDF_Le(new Ray(default, -grazing), out _, out Float pdfDir);
+        Assert.True(FMath.Abs(pdfDir * Sqr(Pi) * grazing.z - 1) <= 1e-5f);
+        foreach (Point2f u in new Point2f[] { new(0, 0), new(0, 1), new(1, 0),
+                                                new(0, .5f), new(OneMinusEpsilon, .5f) })
+        {
+            var le = portal.SampleLe(u, new Point2f(.5f, .5f), ref lambda, 0);
+            Assert.True(le.HasValue);
+            Assert.True(le.Value.ray.d.x * (u.x == 0 ? 1 : -1) > 0);
+            if (u.y != .5f)
+                Assert.Equal(FMath.Abs(le.Value.ray.d.x), FMath.Abs(le.Value.ray.d.y));
+            Assert.True(le.Value.pdfDir > 0);
+            portal.PDF_Le(le.Value.ray, out _, out pdfDir);
+            Assert.True(FMath.Abs(le.Value.pdfDir - pdfDir) <= 1e-5f * le.Value.pdfDir);
+        }
+    }
+
+    [Fact]
     public void PortalDirectAndEmissionDensitiesUseDifferentWindows()
     {
         PortalImageInfiniteLight portal = new(new Transform(), White(), RGBColorSpace.sRGB, 1, "unit",

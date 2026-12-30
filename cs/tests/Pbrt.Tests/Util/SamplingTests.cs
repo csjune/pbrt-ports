@@ -1504,6 +1504,24 @@ public class AliasTableTests
 
 public class SummedAreaTests
 {
+    [Theory]
+    [InlineData(11, 5)]
+    [InlineData(11, 9)]
+    [InlineData(23, 15)]
+    public void WindowEndpointsStayInTheSelectedTexel(int n, int k)
+    {
+        Array2D<Float> values = new(n, 1);
+        for (int i = 0; i < n; ++i)
+            values[i, 0] = i < k ? 1 : 0;
+        Bounds2f b = new(new Point2f(((Float)k - .25f) / n, 0), new Point2f((Float)k / n, 1));
+        WindowedPiecewiseConstant2D dist = new(values);
+        var p = dist.Sample(new Point2f(OneMinusEpsilon, .5f), b, out Float pdf);
+        Assert.True(p.HasValue);
+        Assert.Equal(k - 1, (int)(p.Value.x * n));
+        Assert.True(pdf > 0);
+        Assert.Equal(pdf, dist.PDF(p.Value, b));
+    }
+
     [Fact]
     public void DimPortalBesideBrightColumn()
     {

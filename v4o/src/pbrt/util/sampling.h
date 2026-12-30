@@ -1176,7 +1176,8 @@ class WindowedPiecewiseConstant2D {
         // Sample conditional windowed function in $y$
         // Compute 2D bounds _bCond_ for conditional sampling
         int nx = func.XSize();
-        Bounds2f bCond(Point2f(pstd::floor(p.x * nx) / nx, b.pMin.y),
+        Float x0 = std::min<Float>(pstd::floor(p.x * nx), nx - 1) / nx;
+        Bounds2f bCond(Point2f(x0, b.pMin.y),
                        Point2f(pstd::ceil(p.x * nx) / nx, b.pMax.y));
         if (bCond.pMin.x == bCond.pMax.x)
             bCond.pMax.x += 1.f / nx;
@@ -1213,10 +1214,13 @@ class WindowedPiecewiseConstant2D {
     PBRT_CPU_GPU static Float SampleBisection(CDF P, Float u, Float min, Float max,
                                               int n) {
         // Apply bisection to bracket _u_
+        Float lo = min, hi = max;
         while (pstd::ceil(n * max) - pstd::floor(n * min) > 1) {
             DCHECK_LE(P(min), u);
             DCHECK_GE(P(max), u);
             Float mid = (min + max) / 2;
+            if (mid == min || mid == max)
+                break;
             if (P(mid) > u)
                 max = mid;
             else
@@ -1225,7 +1229,14 @@ class WindowedPiecewiseConstant2D {
 
         // Find sample by interpolating between _min_ and _max_
         Float t = (u - P(min)) / (P(max) - P(min));
-        return Clamp(Lerp(t, min, max), min, max);
+        Float p = Clamp(Lerp(t, min, max), min, max);
+        // Rounding k/n and then multiplying by n can select a texel with
+        // no overlap. Correct both endpoints before sampling the next axis.
+        while (p > lo && hi < 1 && pstd::floor(p * n) / n >= hi)
+            p = NextFloatDown(p);
+        while (p < hi && (pstd::floor(p * n) + 1) / n <= lo)
+            p = NextFloatUp(p);
+        return p;
     }
 
     PBRT_CPU_GPU

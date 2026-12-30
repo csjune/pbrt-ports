@@ -1422,6 +1422,26 @@ TEST(AliasTable, Varying) {
     }
 }
 
+TEST(SummedArea, WindowEndpointsStayInTheSelectedTexel) {
+    // k/n can round to either side of the integer boundary after scaling.
+    for (int n : {11, 23})
+        for (int k : {5, 9, 15}) {
+            if (k >= n)
+                continue;
+            Array2D<Float> values(n, 1);
+            for (int i = 0; i < n; ++i)
+                values(i, 0) = i < k ? 1 : 0;
+            Bounds2f b(Point2f((Float(k) - .25f) / n, 0), Point2f(Float(k) / n, 1));
+            WindowedPiecewiseConstant2D dist(values);
+            Float pdf = 0;
+            auto p = dist.Sample(Point2f(OneMinusEpsilon, .5f), b, &pdf);
+            ASSERT_TRUE(bool(p));
+            EXPECT_EQ(int(p->x * n), k - 1);
+            EXPECT_GT(pdf, 0);
+            EXPECT_EQ(pdf, dist.PDF(*p, b));
+        }
+}
+
 TEST(SummedArea, DimPortalBesideBrightColumn) {
     Array2D<Float> values(2, 2);
     values(0, 0) = values(0, 1) = 1 << 26;

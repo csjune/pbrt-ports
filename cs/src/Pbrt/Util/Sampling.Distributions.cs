@@ -622,7 +622,8 @@ public sealed class WindowedPiecewiseConstant2D
         p.x = SampleMarginal(u[0], b.pMin.x, b.pMax.x, b.pMin.y, b.pMax.y, lMinMin, lMinMax, bInt, area, nx);
 
         // Compute 2D bounds _bCond_ for conditional sampling
-        Bounds2f bCond = new(new Point2f(FMath.Floor(p.x * nx) / nx, b.pMin.y),
+        Float x0 = Min(FMath.Floor(p.x * nx), nx - 1) / nx;
+        Bounds2f bCond = new(new Point2f(x0, b.pMin.y),
                              new Point2f(FMath.Ceiling(p.x * nx) / nx, b.pMax.y));
         if (bCond.pMin.x == bCond.pMax.x)
             bCond.pMax.x += 1f / nx;
@@ -657,15 +658,28 @@ public sealed class WindowedPiecewiseConstant2D
     }
 
     // WindowedPiecewiseConstant2D Private Methods
+    // Scaling a rounded k/n can select a texel that does not overlap the window.
+    private static Float InWindow(Float p, Float lo, Float hi, int n)
+    {
+        while (p > lo && hi < 1 && FMath.Floor(p * n) / n >= hi)
+            p = NextFloatDown(p);
+        while (p < hi && (FMath.Floor(p * n) + 1) / n <= lo)
+            p = NextFloatUp(p);
+        return p;
+    }
+
     private Float SampleMarginal(Float u, Float min, Float max, Float yMin, Float yMax,
                                  double lMinMin, double lMinMax, Float bInt, double area, int n)
     {
+        Float lo = min, hi = max;
         Float pMin = 0, pMax = 1;
         while (FMath.Ceiling(n * max) - FMath.Floor(n * min) > 1)
         {
             DCHECK_LE(pMin, u);
             DCHECK_GE(pMax, u);
             Float mid = (min + max) / 2;
+            if (mid == min || mid == max)
+                break;
             double s = (sat.Lookup(mid, yMax) - lMinMax) + (lMinMin - sat.Lookup(mid, yMin));
             Float pMid = Max((Float)(s / area), 0) / bInt;
             if (pMid > u)
@@ -680,18 +694,21 @@ public sealed class WindowedPiecewiseConstant2D
             }
         }
         Float t = (u - pMin) / (pMax - pMin);
-        return Clamp(Lerp(t, min, max), min, max);
+        return InWindow(Clamp(Lerp(t, min, max), min, max), lo, hi, n);
     }
 
     private Float SampleConditional(Float u, Float min, Float max, Float xMin, Float xMax,
                                     double cBottomDiff, Float condIntegral, double area, int n)
     {
+        Float lo = min, hi = max;
         Float pMin = 0, pMax = 1;
         while (FMath.Ceiling(n * max) - FMath.Floor(n * min) > 1)
         {
             DCHECK_LE(pMin, u);
             DCHECK_GE(pMax, u);
             Float mid = (min + max) / 2;
+            if (mid == min || mid == max)
+                break;
             double s = (sat.Lookup(xMax, mid) - sat.Lookup(xMin, mid)) + cBottomDiff;
             Float pMid = Max((Float)(s / area), 0) / condIntegral;
             if (pMid > u)
@@ -706,7 +723,7 @@ public sealed class WindowedPiecewiseConstant2D
             }
         }
         Float t = (u - pMin) / (pMax - pMin);
-        return Clamp(Lerp(t, min, max), min, max);
+        return InWindow(Clamp(Lerp(t, min, max), min, max), lo, hi, n);
     }
 
     private Float Eval(Point2f p)

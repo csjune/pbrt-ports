@@ -1277,6 +1277,100 @@ PBRT_CPU_GPU SampledSpectrum PortalImageInfiniteLight::ImageLookup(
     return scale * spec.Sample(lambda);
 }
 
+// A direction on a window or texel edge can project to the other side after
+// rounding. Keep the sampled texel and its probability, without extending the
+// support of PDF_Li. Both wi and the normalized ray used by Le must agree.
+PBRT_CPU_GPU bool PortalImageInfiniteLight::SampleDirection(
+    const Bounds2f &window, Point2f *uv, Vector3f *wi, Float *jac, bool emitted) const {
+    *wi = RenderFromImage(*uv, jac);
+    Point2i size = image.Resolution();
+    Float error = gamma(8) + std::abs(Dot(portalFrame.x, portalFrame.y));
+    Float z = Dot(portalFrame.z, *wi);
+    auto nearEdge = [&](int axis) {
+        Float p = (*uv)[axis], t = p * size[axis], f = t - pstd::floor(t);
+        return std::min(p - window.pMin[axis], window.pMax[axis] - p) <= error / z ||
+               std::min(f, 1 - f) <= (error / z) * size[axis];
+    };
+    if (z > 0 && !nearEdge(0) && !nearEdge(1))
+        return true;
+
+    // Try the projection residual first. For a very narrow overlap the
+    // midpoint and its two neighbors may be the only representable choices.
+    for (int attempt = 0; attempt <= 9; ++attempt) {
+        Float directJac = 0, rayJac = 0;
+        auto direct = ImageFromRender(*wi, &directJac);
+        Float len = Length(*wi);
+        auto ray = len == 1 ? direct : ImageFromRender(*wi / len, &rayJac);
+        if (len == 1)
+            rayJac = directJac;
+        bool valid = direct && ray;
+        Point2f a = direct ? *direct : *uv, b = ray ? *ray : *uv;
+        int miss[2] = {};
+        for (int axis = 0; axis < 2; ++axis) {
+            int n = size[axis], cell = std::min(int((*uv)[axis] * n), n - 1);
+            Float low = std::min(a[axis], b[axis]), high = std::max(a[axis], b[axis]);
+            if (low < window.pMin[axis] || low * n < cell)
+                miss[axis] = -1;
+            else if (high > window.pMax[axis] || (cell < n - 1 && high * n >= cell + 1))
+                miss[axis] = 1;
+        }
+        if (valid && !miss[0] && !miss[1]) {
+            if (attempt)
+                *jac = emitted ? rayJac : directJac;
+            return true;
+        }
+        if (attempt == 9)
+            break;
+
+        Point2f next = *uv;
+        for (int axis = 0; axis < 2; ++axis) {
+            Float p = (*uv)[axis], lo = window.pMin[axis], hi = window.pMax[axis];
+            int n = size[axis], cell = std::min(int(p * n), n - 1);
+            Float center = (std::max(lo, Float(cell) / n) +
+                            std::min(hi, Float(cell + 1) / n)) / 2;
+            while (center > p && int(center * n) > cell)
+                center = NextFloatDown(center);
+            while (center < p && int(center * n) < cell)
+                center = NextFloatUp(center);
+
+            // Rounding a direction close to a pole can erase its other coordinate.
+            Float pole = valid && !miss[1 - axis] ? 0 : error * size[1 - axis];
+            if (p < pole && p < center)
+                next[axis] = std::min(center, pole);
+            else if (p > 1 - pole && p > center)
+                next[axis] = std::max(center, 1 - pole);
+            else if (miss[axis]) {
+                if (attempt < 6) {
+                    Float q = miss[axis] < 0 ? std::min(a[axis], b[axis])
+                                             : std::max(a[axis], b[axis]);
+                    Float corrected = p + (p - q);
+                    next[axis] = miss[axis] < 0
+                                     ? std::min(center, NextFloatUp(corrected))
+                                     : std::max(center, NextFloatDown(corrected));
+                } else if (attempt == 6) {
+                    Float mid = (lo + hi) / 2;
+                    next[axis] = int(mid * n) == cell ? mid : center;
+                } else {
+                    Float candidate = attempt == 7 ? lo : hi;
+                    if (int(candidate * n) != cell)
+                        candidate = attempt == 7 ? NextFloatDown(center) : NextFloatUp(center);
+                    next[axis] = candidate >= lo && candidate <= hi &&
+                                         int(candidate * n) == cell
+                                     ? candidate
+                                     : center;
+                }
+            }
+        }
+        if (next == *uv) {
+            attempt = std::max(attempt, 5);
+            continue;
+        }
+        *uv = next;
+        *wi = RenderFromImage(next, jac);
+    }
+    return false;
+}
+
 PBRT_CPU_GPU pstd::optional<LightLiSample> PortalImageInfiniteLight::SampleLi(
     LightSampleContext ctx, Point2f u, SampledWavelengths lambda,
     bool allowIncompletePDF) const {
@@ -1291,8 +1385,8 @@ PBRT_CPU_GPU pstd::optional<LightLiSample> PortalImageInfiniteLight::SampleLi(
 
     // Convert portal image sample point to direction and compute PDF
     Float duv_dw;
-    Vector3f wi = RenderFromImage(*uv, &duv_dw);
-    if (duv_dw == 0)
+    Vector3f wi;
+    if (!SampleDirection(*b, &*uv, &wi, &duv_dw, false) || duv_dw == 0)
         return {};
     Float pdf = mapPDF / duv_dw;
     CHECK(!IsInf(pdf));
@@ -1331,9 +1425,10 @@ PBRT_CPU_GPU pstd::optional<LightLeSample> PortalImageInfiniteLight::SampleLe(
     // Note: ignore WorldToLight since we already folded it in when we
     // resampled...
     Float duv_dw;
-    Vector3f w = -RenderFromImage(*uv, &duv_dw);
-    if (duv_dw == 0)
+    Vector3f wi;
+    if (!SampleDirection(b, &*uv, &wi, &duv_dw, true) || duv_dw == 0)
         return {};
+    Vector3f w = -wi;
 
     // Compute PDF for sampled infinite light direction
     Float pdfDir = mapPDF / duv_dw;

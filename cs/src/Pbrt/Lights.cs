@@ -1695,8 +1695,7 @@ public sealed class PortalImageInfiniteLight : LightBase
         }
 
         // Convert portal image sample point to direction and compute PDF
-        Vector3f wi = RenderFromImage(uv, out Float duv_dw);
-        if (duv_dw == 0)
+        if (!SampleDirection(b, ref uv, out Vector3f wi, out Float duv_dw, false) || duv_dw == 0)
         {
             sample = default;
             return false;
@@ -1740,9 +1739,9 @@ public sealed class PortalImageInfiniteLight : LightBase
         // Convert infinite light sample point to direction
         // Note: ignore WorldToLight since we already folded it in when we
         // resampled...
-        Vector3f w = -RenderFromImage(uv, out Float duv_dw);
-        if (duv_dw == 0)
+        if (!SampleDirection(b, ref uv, out Vector3f wi, out Float duv_dw, true) || duv_dw == 0)
             return null;
+        Vector3f w = -wi;
 
         // Compute PDF for sampled infinite light direction
         Float pdfDir = mapPDF / duv_dw;
@@ -1787,12 +1786,114 @@ public sealed class PortalImageInfiniteLight : LightBase
         $"portal: [ {string.Join(", ", portal)} ]  portalFrame: {portalFrame} ]";
 
     // PortalImageInfiniteLight Private Methods
+    // Keep both the sampled direction and the normalized ray in the same
+    // texel and window. Do not enlarge the support of PDF_Li at an edge.
+    private bool SampleDirection(Bounds2f window, ref Point2f uv, out Vector3f wi,
+                                 out Float jac, bool emitted)
+    {
+        wi = RenderFromImage(uv, out jac);
+        Point2i size = image.Resolution();
+        Float error = Gamma(8) + FMath.Abs(Dot(portalFrame.x, portalFrame.y));
+        Float z = Dot(portalFrame.z, wi);
+
+        static bool NearEdge(Float p, Float lo, Float hi, int n, Float error)
+        {
+            Float t = p * n, f = t - FMath.Floor(t);
+            return Min(p - lo, hi - p) <= error || Min(f, 1 - f) <= error * n;
+        }
+        if (z > 0 && !NearEdge(uv.x, window.pMin.x, window.pMax.x, size.x, error / z) &&
+                     !NearEdge(uv.y, window.pMin.y, window.pMax.y, size.y, error / z))
+            return true;
+
+        // Correct the projection residual first. A narrow overlap may only
+        // contain the midpoint and its immediate floating-point neighbors.
+        for (int attempt = 0; attempt <= 9; ++attempt)
+        {
+            var direct = ImageFromRender(wi, out Float directJac);
+            Float len = Length(wi), rayJac = directJac;
+            var ray = len == 1 ? direct : ImageFromRender(wi / len, out rayJac);
+            bool valid = direct.HasValue && ray.HasValue;
+            Point2f a = direct ?? uv, b = ray ?? uv;
+            Point2i miss = default;
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                int n = size[axis], cell = Min((int)(uv[axis] * n), n - 1);
+                Float low = Min(a[axis], b[axis]), high = Max(a[axis], b[axis]);
+                if (low < window.pMin[axis] || low * n < cell)
+                    miss[axis] = -1;
+                else if (high > window.pMax[axis] || (cell < n - 1 && high * n >= cell + 1))
+                    miss[axis] = 1;
+            }
+            if (valid && miss.x == 0 && miss.y == 0)
+            {
+                if (attempt != 0)
+                    jac = emitted ? rayJac : directJac;
+                return true;
+            }
+            if (attempt == 9)
+                break;
+
+            Point2f next = uv;
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                Float p = uv[axis], lo = window.pMin[axis], hi = window.pMax[axis];
+                int n = size[axis], cell = Min((int)(p * n), n - 1);
+                Float center = (Max(lo, (Float)cell / n) + Min(hi, (Float)(cell + 1) / n)) / 2;
+                while (center > p && (int)(center * n) > cell)
+                    center = NextFloatDown(center);
+                while (center < p && (int)(center * n) < cell)
+                    center = NextFloatUp(center);
+
+                // Rounding near a pole can erase the other coordinate.
+                Float pole = valid && miss[1 - axis] == 0 ? 0 : error * size[1 - axis];
+                if (p < pole && p < center)
+                    next[axis] = Min(center, pole);
+                else if (p > 1 - pole && p > center)
+                    next[axis] = Max(center, 1 - pole);
+                else if (miss[axis] != 0)
+                {
+                    if (attempt < 6)
+                    {
+                        Float q = miss[axis] < 0 ? Min(a[axis], b[axis]) : Max(a[axis], b[axis]);
+                        Float corrected = p + (p - q);
+                        next[axis] = miss[axis] < 0 ? Min(center, NextFloatUp(corrected))
+                                                   : Max(center, NextFloatDown(corrected));
+                    }
+                    else if (attempt == 6)
+                    {
+                        Float mid = (lo + hi) / 2;
+                        next[axis] = (int)(mid * n) == cell ? mid : center;
+                    }
+                    else
+                    {
+                        Float candidate = attempt == 7 ? lo : hi;
+                        if ((int)(candidate * n) != cell)
+                            candidate = attempt == 7 ? NextFloatDown(center) : NextFloatUp(center);
+                        next[axis] = candidate >= lo && candidate <= hi && (int)(candidate * n) == cell
+                            ? candidate : center;
+                    }
+                }
+            }
+            if (next == uv)
+            {
+                attempt = Max(attempt, 5);
+                continue;
+            }
+            uv = next;
+            wi = RenderFromImage(uv, out jac);
+        }
+        return false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private SampledSpectrum ImageLookup(Point2f uv, in SampledWavelengths lambda)
     {
         RGB rgb = image.LookupNearestRGB(uv);
         return SampleScaledRGBIlluminant(imageColorSpace, rgb, scale, lambda);
     }
+
+    // The equivalent (1 - x²)(1 - y²) form loses grazing directions to rounding.
+    private static Float PortalJacobian(Vector3f w) => Sqr(Pi) * (w.z + Sqr(w.x * w.y) / w.z);
 
     private Point2f? ImageFromRender(Vector3f wRender, out Float duv_dw)
     {
@@ -1802,7 +1903,7 @@ public sealed class PortalImageInfiniteLight : LightBase
             return null;
         // Compute Jacobian determinant of mapping $\roman{d}(u,v)/\roman{d}\omega$ if
         // needed
-        duv_dw = Sqr(Pi) * (1 - Sqr(w.x)) * (1 - Sqr(w.y)) / w.z;
+        duv_dw = PortalJacobian(w);
 
         Float alpha = FMath.Atan2(w.x, w.z), beta = FMath.Atan2(w.y, w.z);
         DCHECK(!IsNaN(alpha + beta));
@@ -1812,12 +1913,16 @@ public sealed class PortalImageInfiniteLight : LightBase
     private Vector3f RenderFromImage(Point2f uv, out Float duv_dw)
     {
         Float alpha = -Pi / 2 + uv[0] * Pi, beta = -Pi / 2 + uv[1] * Pi;
-        Float x = FMath.Tan(alpha), y = FMath.Tan(beta);
+        // A rounded pi/2 can cross the tangent pole and flip the texel.
+        // The binary64 approximation is already below the pole.
+        Float limit = sizeof(Float) == 4 ? NextFloatDown(Pi / 2) : Pi / 2;
+        Float x = FMath.Tan(Clamp(alpha, -limit, limit));
+        Float y = FMath.Tan(Clamp(beta, -limit, limit));
         DCHECK(!IsInf(x) && !IsInf(y));
         Vector3f w = Normalize(new Vector3f(x, y, 1));
         // Compute Jacobian determinant of mapping $\roman{d}(u,v)/\roman{d}\omega$ if
         // needed
-        duv_dw = Sqr(Pi) * (1 - Sqr(w.x)) * (1 - Sqr(w.y)) / w.z;
+        duv_dw = PortalJacobian(w);
 
         return portalFrame.FromLocal(w);
     }

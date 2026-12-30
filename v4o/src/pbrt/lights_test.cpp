@@ -28,6 +28,43 @@
 
 using namespace pbrt;
 
+TEST(PortalLight, SampledEdgesKeepTheirSupport) {
+    Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
+    for (int c = 0; c < 3; ++c)
+        image.SetChannel({0, 0}, c, 1);
+    PortalImageInfiniteLight portal(
+        Transform(), std::move(image), RGBColorSpace::sRGB, 1, "unit",
+        {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}}, {});
+    Bounds3f scene({-2, -2, -2}, {2, 2, 2});
+    portal.Preprocess(scene);
+    auto lambda = SampledWavelengths::SampleUniform(.25f);
+    LightSampleContext ctx(Point3f(0, -1, -.5f), {}, {});
+    auto li = portal.SampleLi(ctx, Point2f(0, 5.f / 16), lambda, false);
+    ASSERT_TRUE(bool(li));
+    EXPECT_GT(li->pdf, 0);
+    EXPECT_NEAR(li->pdf, portal.PDF_Li(ctx, li->wi, false), 1e-5f * li->pdf);
+    EXPECT_GT(portal.Le(Ray(ctx.p(), li->wi), lambda)[0], 0);
+
+    // A rounded unit x component must not zero the solid-angle Jacobian.
+    Float z = sizeof(Float) == 4 ? Float(1) / (1 << 15) : Float(1) / (1 << 30);
+    Vector3f grazing = Normalize(Vector3f(1, 0, z));
+    Float pdfPos, pdfDir;
+    portal.PDF_Le(Ray(Point3f(0, 0, 0), -grazing), &pdfPos, &pdfDir);
+    EXPECT_NEAR(pdfDir * Sqr(Pi) * grazing.z, 1, 1e-5f);
+
+    for (Point2f u : {Point2f(0, 0), Point2f(0, 1), Point2f(1, 0),
+                      Point2f(0, .5f), Point2f(OneMinusEpsilon, .5f)}) {
+        auto le = portal.SampleLe(u, Point2f(.5f, .5f), lambda, 0);
+        ASSERT_TRUE(bool(le));
+        EXPECT_GT(le->ray.d.x * (u.x == 0 ? 1 : -1), 0);
+        if (u.y != .5f)
+            EXPECT_EQ(std::abs(le->ray.d.x), std::abs(le->ray.d.y));
+        EXPECT_GT(le->pdfDir, 0);
+        portal.PDF_Le(le->ray, &pdfPos, &pdfDir);
+        EXPECT_NEAR(le->pdfDir, pdfDir, 1e-5f * le->pdfDir);
+    }
+}
+
 TEST(PortalLight, DirectAndEmissionDensitiesUseDifferentWindows) {
     Image image(PixelFormat::Float, {1, 1}, {"R", "G", "B"});
     for (int c = 0; c < 3; ++c)

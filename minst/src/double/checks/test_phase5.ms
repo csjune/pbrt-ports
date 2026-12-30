@@ -622,6 +622,60 @@ fn test_p5_volpath_wf() {
     p5_end()
 }
 
+// A cloud emits one homogeneous segment even for point contact.
+fn test_p5_cloud_intervals() {
+    let med = mem.stack(layout.PBRT_MEDIUM_SIZE, 16)
+    let iter = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
+    p5_begin(mem.literal("phase5/cloud_closed_intervals"))
+    rgb2spec_init.colorspace_init_builtins()
+    mem.fill(med, 0, layout.PBRT_MEDIUM_SIZE)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 3)
+    linalg_shims.xform_identity(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM)
+    let one = rec.Vec3f { x: 1.0, y: 1.0, z: 1.0 }
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, rec.Bounds3f { lo: rec.zero_vec3f(), hi: one })
+    codec.write_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB, one)
+    mem.store_f64(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
+    let lams = spectrum.swl_sample_visible(0.5).lambda
+    let face = rec.Vec3f { x: 0.0, y: 0.5, z: 0.5 }
+    let outward = rec.Vec3f { x: -1.0, y: 0.0, z: 0.0 }
+    let inward = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    media.medium_iter_init(med, face, outward, 1.0, lams, iter)
+    let at0 = media.medium_iter_next(iter)
+    p5_chk(at0.valid == 1 && at0.t_min == 0.0 && at0.t_max == 0.0)
+    p5_chk(mem.f64_bits(at0.t_max) == 0x8000000000000000)
+    p5_chk(at0.sigma_maj.x > 0.0)
+    p5_chk(media.medium_iter_next(iter).valid == 0)
+
+    // At x = -1 the robust ray offset advances by four steps below one.
+    media.medium_iter_init(med, outward, inward, 1.0, lams, iter)
+    let at_limit = media.medium_iter_next(iter)
+    let prev = mem.f64_from_bits(0x3feffffffffffffc)
+    p5_chk(at_limit.valid == 1 && at_limit.t_min == prev && at_limit.t_max == prev)
+    media.medium_iter_init(med, face, inward, 0.0, lams, iter)
+    p5_chk(media.medium_iter_next(iter).valid == 1)
+    media.medium_iter_init(med, outward, inward, 0.5, lams, iter)
+    p5_chk(media.medium_iter_next(iter).valid == 0)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 0)
+    media.medium_iter_init(med, face, inward, 0.0, lams, iter)
+    p5_chk(media.medium_iter_next(iter).valid == 0)
+    p5_end()
+
+    p5_begin(mem.literal("phase5/medium_slab_overflow"))
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 3)
+    // A nonzero subnormal direction gives 0/d = 0 and d/d = 1.
+    let tiny = ffi.lml_next_double_up(0.0)
+    let grazing = rec.Vec3f { x: tiny, y: 0.0, z: 1.0 }
+    media.medium_iter_init(med, face, grazing, 1.0, lams, iter)
+    let along = media.medium_iter_next(iter)
+    p5_chk(along.valid == 1 && along.t_min == 0.0 && along.t_max > 0.0)
+    let small = rec.Vec3f { x: tiny, y: 0.0, z: 0.0 }
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, rec.Bounds3f { lo: small, hi: one })
+    media.medium_iter_init(med, rec.zero_vec3f(), grazing, 1.0, lams, iter)
+    let touch = media.medium_iter_next(iter)
+    p5_chk(touch.valid == 1 && touch.t_min == 1.0 && touch.t_max == 1.0)
+    p5_end()
+}
+
 fn test_p5_reg_media() {
     let med: usize = mem.stack(layout.PBRT_MEDIUM_SIZE, 32)
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
@@ -676,6 +730,10 @@ fn test_p5_reg_media() {
         }
         mem.store_usize(f14, dg)
         media.medium_build_majorant(med)
+        // The same collapsed interval never visits a grid cell.
+        let outward = rec.Vec3f { x: -1.0, y: 0.0, z: 0.0 }
+        media.medium_iter_init(med, bp0, outward, 1.0, lams, iter)
+        p5_chk(media.medium_iter_next(iter).valid == 0)
         let rd_zero: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
         media.medium_iter_init(med, pc, rd_zero, 5.0, lams, iter)
         let sz: rec.MajorantSeg = media.medium_iter_next(iter)
@@ -923,6 +981,7 @@ pub fn test_phase5_all() {
     check_p5_scatter(mem.literal("phase5/subsurface_filter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 16 \"integer yresolution\" 16\nLookAt 0 0 -4 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 35\nIntegrator \"volpath\" \"integer maxdepth\" 1\nSampler \"halton\" \"integer pixelsamples\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1]\nTexture \"skin\" \"spectrum\" \"checkerboard\" \"float uscale\" 128 \"float vscale\" 128 \"rgb tex1\" [.125 .125 .125] \"rgb tex2\" [.875 .875 .875]\nMaterial \"subsurface\" \"texture reflectance\" \"skin\" \"rgb mfp\" [.04 .04 .04] \"float eta\" 1.33\nShape \"sphere\"\n"), 1, 5, 6, 0.8506495356559753)
     check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 1, 9, 6, 0.22217299044132233)
     test_p5_volpath_wf()
+    test_p5_cloud_intervals()
     test_p5_reg_media()
     test_p5_reg_hair_inf()
     test_p5_grid_boundary_dda()

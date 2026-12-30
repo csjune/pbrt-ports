@@ -143,8 +143,10 @@ fn bounds_offset(b: rec.Bounds3f, p: rec.Vec3f) -> rec.Vec3f {
 }
 
 // Ray-AABB slab intersection returning [tMin, tMax] clipped to [0, ray_tmax]
-// Branchless single-vdivps SIMD slab; rejects NaN/Inf/zero-dir rays and empty bounds; handles d_i == 0 without 0*Inf NaN.
-fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f64, out_t0: usize, out_t1: usize) -> i32 {
+// Use one vector reciprocal on the common path. Parallel axes are tested
+// against the closed slab separately. Nonzero directions whose reciprocal
+// overflows need division to preserve both 0/d and subnormal distances.
+fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f64, cloud: bool, out_t0: usize, out_t1: usize) -> i32 {
     let p0: rec.Vec3f = b.lo
     let p1: rec.Vec3f = b.hi
     let dx: f64 = rd.x
@@ -168,7 +170,7 @@ fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f
     let d_fin: rec.Flagx4 = vec.olt_f64x4_to_flagx4(ad, rec.F64x4 { x: mem.f64_from_bits(0x7ff0000000000000), y: mem.f64_from_bits(0x7ff0000000000000), z: mem.f64_from_bits(0x7ff0000000000000), w: mem.f64_from_bits(0x7ff0000000000000) })
     let b_ord: rec.Flagx4 = vec.ole_f64x4_to_flagx4(vp0, vp1)
     let vok_all: bool = vec.pack_flagx4(vec.and_flagx4(vec.and_flagx4(o_fin, d_fin), b_ord)) == 15
-    let tm_ok: bool = ray_tmax > 0.0
+    let tm_ok: bool = ray_tmax >= 0.0
     let dx_nz: bool = dx < 0.0 || dx > 0.0
     let dy_nz: bool = dy < 0.0 || dy > 0.0
     let dz_nz: bool = dz < 0.0 || dz > 0.0
@@ -176,16 +178,25 @@ fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f
     if !((vok_all && tm_ok) && d_nz) {
         return 0
     }
-    let vinv: rec.F64x4 = vec.fdiv_f64x4(rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, vd)
-    let va0: rec.F64x4 = vec.fsub_f64x4(vp0, vo)
-    let va1: rec.F64x4 = vec.fsub_f64x4(vp1, vo)
-    let vt0: rec.F64x4 = vec.fmul_f64x4(va0, vinv)
-    let vt1: rec.F64x4 = vec.fmul_f64x4(va1, vinv)
+    let vdz = vec.oeq_f64x4_to_flagx4(vd, rec.zero_f64x4())
+    let ones = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    let den = vec.select_f64x4(vdz, ones, vd)
+    let vinv = vec.fdiv_f64x4(ones, den)
+    let inf = mem.f64_from_bits(0x7ff0000000000000)
+    let overflow = vec.oeq_f64x4_to_flagx4(ffi.fabs_v4f64(vinv), splat4(inf))
+    let safe_inv = vec.select_f64x4(overflow, rec.zero_f64x4(), vinv)
+    let va0 = vec.fsub_f64x4(vp0, vo)
+    let va1 = vec.fsub_f64x4(vp1, vo)
+    var vt0 = vec.fmul_f64x4(va0, safe_inv)
+    var vt1 = vec.fmul_f64x4(va1, safe_inv)
+    if vec.pack_flagx4(overflow) != 0 {
+        vt0 = vec.select_f64x4(overflow, vec.fdiv_f64x4(va0, den), vt0)
+        vt1 = vec.select_f64x4(overflow, vec.fdiv_f64x4(va1, den), vt1)
+    }
     let vsw: rec.Flagx4 = vec.ogt_f64x4_to_flagx4(vt0, vt1)
     let vlo0: rec.F64x4 = vec.select_f64x4(vsw, vt1, vt0)
     let vhi_raw: rec.F64x4 = vec.select_f64x4(vsw, vt0, vt1)
     let vhi0: rec.F64x4 = vec.fmul_f64x4(vhi_raw, rec.F64x4 { x: 1.0000000000000007, y: 1.0000000000000007, z: 1.0000000000000007, w: 1.0000000000000007 })
-    let vdz: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(vd, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let vge: rec.Flagx4 = vec.oge_f64x4_to_flagx4(vo, vp0)
     let vin: rec.Flagx4 = vec.and_flagx4(vge, vec.ole_f64x4_to_flagx4(vo, vp1))
     let vlo_z: rec.F64x4 = vec.select_f64x4(vin, rec.F64x4 { x: mem.f64_from_bits(0xfff0000000000000), y: mem.f64_from_bits(0xfff0000000000000), z: mem.f64_from_bits(0xfff0000000000000), w: mem.f64_from_bits(0xfff0000000000000) }, rec.F64x4 { x: mem.f64_from_bits(0x7ff0000000000000), y: mem.f64_from_bits(0x7ff0000000000000), z: mem.f64_from_bits(0x7ff0000000000000), w: mem.f64_from_bits(0x7ff0000000000000) })
@@ -199,7 +210,8 @@ fn bounds_intersect_t(b: rec.Bounds3f, ro: rec.Vec3f, rd: rec.Vec3f, ray_tmax: f
     let n0: f64 = ffi.minnum_f64(ray_tmax, vhi.x)
     let n1: f64 = ffi.minnum_f64(n0, vhi.y)
     let t1: f64 = ffi.minnum_f64(n1, vhi.z)
-    let t_ok0: bool = t0 < t1
+    // DDA needs a nonempty interval. CloudMedium also yields a point hit.
+    let t_ok0 = t0 < t1 || (cloud && t0 == t1)
     if !((t_ok0 && (t0 < mem.f64_from_bits(0x7ff0000000000000))) && all_ord) {
         return 0
     }
@@ -1954,7 +1966,8 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, la
         let ss_hs: rec.F64x4 = vec.fmul_f64x4(ss_h, vs_h)
         let st_h: rec.F64x4 = vec.fadd_f64x4(sa_hs, ss_hs)
         mem.store_i32(i0, 0)
-        mem.store_i32(i1, 0)
+        // Only a clipped cloud may return a zero-width segment.
+        mem.store_i32(i1, if tmax > 0.0 { 0 } else { 1 })
         mem.store_f64(i2, 0.0)
         mem.store_f64(i3, tmax)
         codec.write_f64x4(i4, st_h)
@@ -1966,7 +1979,7 @@ fn medium_iter_init_impl(med: usize, ro: rec.Vec3f, rd: rec.Vec3f, tmax: f64, la
     let ro_m: rec.Vec3f = codec.read_vec3f(ro_m_a)
     let rd_m: rec.Vec3f = codec.read_vec3f(rd_m_a)
     let tmax_m: f64 = mem.load_f64(tmax_m_a)
-    let hit: i32 = bounds_intersect_t(bnd, ro_m, rd_m, tmax_m, t0_a, t1_a)
+    let hit: i32 = bounds_intersect_t(bnd, ro_m, rd_m, tmax_m, kind == 3, t0_a, t1_a)
     if hit != 0 {
         let t0: f64 = mem.load_f64(t0_a)
         let t1: f64 = mem.load_f64(t1_a)
@@ -2187,7 +2200,7 @@ pub fn medium_iter_next(iter: usize) -> rec.MajorantSeg {
         mem.store_i32(i1, 1)
         let ht0: f64 = mem.load_f64(i2)
         let ht1: f64 = mem.load_f64(i3)
-        if !(ht0 < ht1) {
+        if !(ht0 <= ht1) {
             return rec.zero_majorant_seg()
         }
         let hst: rec.F64x4 = codec.read_f64x4(i4)

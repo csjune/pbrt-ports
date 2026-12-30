@@ -1141,6 +1141,134 @@ entry:
   ret void
 }
 
+@n_p5_closed = private unnamed_addr constant [30 x i8] c"phase5/cloud_closed_intervals\00"
+@n_p5_overflow = private unnamed_addr constant [28 x i8] c"phase5/medium_slab_overflow\00"
+declare float @lml_next_float_up(float) nounwind memory(none)
+
+; A cloud uses a single homogeneous interval, even for a point hit. A grid
+; still needs positive width to visit a voxel.
+define internal void @test_p5_cloud_intervals() nounwind {
+entry:
+  %med = alloca %struct.PbrtMedium, align 16
+  %iter = alloca %struct.MajorantIter, align 16
+  call void @p5_begin(ptr @n_p5_closed)
+  call void @pbrt_colorspace_init_builtins()
+  %end = getelementptr %struct.PbrtMedium, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  call void @llvm.memset.p0.i64(ptr %med, i8 0, i64 %size, i1 false)
+  store i32 3, ptr %med, align 4
+  %xf = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  %bounds = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 2
+  %one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %unit = insertvalue %struct.Bounds3f zeroinitializer, %struct.Vec3f %one, 1
+  store %struct.Bounds3f %unit, ptr %bounds, align 4
+  %ss = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
+  store %struct.Vec3f %one, ptr %ss, align 4
+  %scale = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
+  store float 1.0, ptr %scale, align 4
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+
+  ; Outward from the lower face, including the sign of the exit time.
+  %face = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.5, float 0.5)
+  %out = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 0.0, float 0.0)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %face, %struct.Vec3f %out, float 1.0, <4 x float> %lams, ptr %iter)
+  %at0 = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %v0 = extractvalue %struct.MajorantSeg %at0, 3
+  %lo0 = extractvalue %struct.MajorantSeg %at0, 0
+  %hi0 = extractvalue %struct.MajorantSeg %at0, 1
+  %st0 = extractvalue %struct.MajorantSeg %at0, 2
+  %sigma = extractelement <4 x float> %st0, i32 0
+  %present = icmp eq i32 %v0, 1
+  %near_zero = fcmp oeq float %lo0, 0.0
+  %far_zero = fcmp oeq float %hi0, 0.0
+  %invhi = fdiv float 1.0, %hi0
+  %neg_zero = fcmp oeq float %invhi, f0xFF800000
+  %nonzero = fcmp ogt float %sigma, 0.0
+  call void @p5_chk(i1 %present)
+  call void @p5_chk(i1 %near_zero)
+  call void @p5_chk(i1 %far_zero)
+  call void @p5_chk(i1 %neg_zero)
+  call void @p5_chk(i1 %nonzero)
+  %again = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %va = extractvalue %struct.MajorantSeg %again, 3
+  %once = icmp eq i32 %va, 0
+  call void @p5_chk(i1 %once)
+
+  ; The ray just reaches x=0 at its limit. The robust transform advances
+  ; this origin by four representable steps below one in both precisions.
+  %in = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %out, %struct.Vec3f %in, float 1.0, <4 x float> %lams, ptr %iter)
+  %att = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vt = extractvalue %struct.MajorantSeg %att, 3
+  %lot = extractvalue %struct.MajorantSeg %att, 0
+  %hit = extractvalue %struct.MajorantSeg %att, 1
+  %p1 = call float @lml_next_float_down(float 1.0)
+  %p2 = call float @lml_next_float_down(float %p1)
+  %p3 = call float @lml_next_float_down(float %p2)
+  %prev = call float @lml_next_float_down(float %p3)
+  %validt = icmp eq i32 %vt, 1
+  %from = fcmp oeq float %lot, %prev
+  %to = fcmp oeq float %hit, %prev
+  call void @p5_chk(i1 %validt)
+  call void @p5_chk(i1 %from)
+  call void @p5_chk(i1 %to)
+
+  ; A zero limit within the slab is valid only for this cloud.
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %face, %struct.Vec3f %in, float 0.0, <4 x float> %lams, ptr %iter)
+  %limit = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vl = extractvalue %struct.MajorantSeg %limit, 3
+  %validl = icmp eq i32 %vl, 1
+  call void @p5_chk(i1 %validl)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %out, %struct.Vec3f %in, float 0.5, <4 x float> %lams, ptr %iter)
+  %miss = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vm = extractvalue %struct.MajorantSeg %miss, 3
+  %missed = icmp eq i32 %vm, 0
+  call void @p5_chk(i1 %missed)
+  store i32 0, ptr %med, align 4
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %face, %struct.Vec3f %in, float 0.0, <4 x float> %lams, ptr %iter)
+  %empty = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %ve = extractvalue %struct.MajorantSeg %empty, 3
+  %homogeneous = icmp eq i32 %ve, 0
+  call void @p5_chk(i1 %homogeneous)
+  call void @p5_end()
+
+  call void @p5_begin(ptr @n_p5_overflow)
+  store i32 3, ptr %med, align 4
+  ; On the face, a nonzero subnormal direction gives 0/d = 0.
+  %tiny = call float @lml_next_float_up(float 0.0)
+  %grazing = call %struct.Vec3f @pbrt_vec3_make(float %tiny, float 0.0, float 1.0)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %face, %struct.Vec3f %grazing, float 1.0, <4 x float> %lams, ptr %iter)
+  %along = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vg = extractvalue %struct.MajorantSeg %along, 3
+  %log = extractvalue %struct.MajorantSeg %along, 0
+  %hig = extractvalue %struct.MajorantSeg %along, 1
+  %validg = icmp eq i32 %vg, 1
+  %startg = fcmp oeq float %log, 0.0
+  %endg = fcmp ogt float %hig, 0.0
+  call void @p5_chk(i1 %validg)
+  call void @p5_chk(i1 %startg)
+  call void @p5_chk(i1 %endg)
+  ; One subnormal step outside, the near distance is exactly one.
+  %small = call %struct.Vec3f @pbrt_vec3_make(float %tiny, float 0.0, float 0.0)
+  %shifted = insertvalue %struct.Bounds3f %unit, %struct.Vec3f %small, 0
+  store %struct.Bounds3f %shifted, ptr %bounds, align 4
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f zeroinitializer, %struct.Vec3f %grazing, float 1.0, <4 x float> %lams, ptr %iter)
+  %touch = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %vx = extractvalue %struct.MajorantSeg %touch, 3
+  %lox = extractvalue %struct.MajorantSeg %touch, 0
+  %hix = extractvalue %struct.MajorantSeg %touch, 1
+  %validx = icmp eq i32 %vx, 1
+  %startx = fcmp oeq float %lox, 1.0
+  %endx = fcmp oeq float %hix, 1.0
+  call void @p5_chk(i1 %validx)
+  call void @p5_chk(i1 %startx)
+  call void @p5_chk(i1 %endx)
+  call void @p5_end()
+  ret void
+}
+
 ; ============================================================================
 ; Regression 5 (D3-C3 & D3-C5): UniformGrid null density + zero-dir / NaN ray
 ; ============================================================================
@@ -1223,6 +1351,14 @@ fill_dg:
 test_rays:
   store ptr %dg, ptr %f14, align 8
   call void @pbrt_medium_build_majorant(ptr %med)
+
+  ; The same collapsed interval never visits a grid cell.
+  %out = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 0.0, float 0.0)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %bp0, %struct.Vec3f %out, float 1.0, <4 x float> %lams, ptr %iter)
+  %sg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %gv = extractvalue %struct.MajorantSeg %sg, 3
+  %grid_empty = icmp eq i32 %gv, 0
+  call void @p5_chk(i1 %grid_empty)
 
   %rd_zero = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
   call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %pc, %struct.Vec3f %rd_zero, float 5.0, <4 x float> %lams, ptr %iter)
@@ -1611,6 +1747,7 @@ entry:
   call void @check_p5_scatter(ptr @n_p5_tri_cpu, ptr @s_p5_tri_shadow, i64 600, i1 false, i32 1, i32 9, i32 6, float f0x3E63814F)
   call void @check_p5_scatter(ptr @n_p5_wf_shadow, ptr @s_p5_wf_shadow, i64 650, i1 true, i32 32, i32 9, i32 6, float f0x3F747FEB)
   call void @test_p5_volpath_wf()
+  call void @test_p5_cloud_intervals()
   call void @test_p5_reg_media()
   call void @test_p5_reg_hair_inf()
   call void @test_p5_grid_boundary_dda()

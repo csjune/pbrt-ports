@@ -351,8 +351,10 @@ entry:
 }
 
 ; Ray-AABB slab intersection returning [tMin, tMax] clipped to [0, ray_tmax]
-; Branchless single-vdivps SIMD slab; rejects NaN/Inf/zero-dir rays and empty bounds; handles d_i == 0 without 0*Inf NaN.
-define internal i32 @bounds_intersect_t(%struct.Bounds3f %b, %struct.Vec3f %ro, %struct.Vec3f %rd, float %ray_tmax, ptr %out_t0, ptr %out_t1) nounwind alwaysinline {
+; Use one vector reciprocal on the common path. Parallel axes are tested
+; against the closed slab separately. Nonzero directions whose reciprocal
+; overflows need division to preserve both 0/d and subnormal distances.
+define internal i32 @bounds_intersect_t(%struct.Bounds3f %b, %struct.Vec3f %ro, %struct.Vec3f %rd, float %ray_tmax, i1 %cloud, ptr %out_t0, ptr %out_t1) nounwind alwaysinline {
 entry:
   %p0 = extractvalue %struct.Bounds3f %b, 0
   %p1 = extractvalue %struct.Bounds3f %b, 1
@@ -391,7 +393,7 @@ entry:
   %vok = and <4 x i1> %vok0, %b_ord
   %vok_b = bitcast <4 x i1> %vok to i4
   %vok_all = icmp eq i4 %vok_b, -1
-  %tm_ok = fcmp ogt float %ray_tmax, 0.0
+  %tm_ok = fcmp oge float %ray_tmax, 0.0
   %dx_nz = fcmp one float %dx, 0.0
   %dy_nz = fcmp one float %dy, 0.0
   %dz_nz = fcmp one float %dz, 0.0
@@ -402,18 +404,36 @@ entry:
   br i1 %ok, label %slab, label %miss
 
 slab:
-  %vinv = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %vd
+  %vdz = fcmp oeq <4 x float> %vd, zeroinitializer
+  %den = select <4 x i1> %vdz, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %vd
+  %vinv = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %den
+  %abs_inv = call <4 x float> @llvm.fabs.v4f32(<4 x float> %vinv)
+  %overflow = fcmp oeq <4 x float> %abs_inv, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
+  %bits = bitcast <4 x i1> %overflow to i4
+  %need_div = icmp ne i4 %bits, 0
+  %safe_inv = select <4 x i1> %overflow, <4 x float> zeroinitializer, <4 x float> %vinv
   %va0 = fsub <4 x float> %vp0, %vo
   %va1 = fsub <4 x float> %vp1, %vo
-  %vt0 = fmul <4 x float> %va0, %vinv
-  %vt1 = fmul <4 x float> %va1, %vinv
+  %mul0 = fmul <4 x float> %va0, %safe_inv
+  %mul1 = fmul <4 x float> %va1, %safe_inv
+  br i1 %need_div, label %divide, label %order
+
+divide:
+  %q0 = fdiv <4 x float> %va0, %den
+  %q1 = fdiv <4 x float> %va1, %den
+  %fixed0 = select <4 x i1> %overflow, <4 x float> %q0, <4 x float> %mul0
+  %fixed1 = select <4 x i1> %overflow, <4 x float> %q1, <4 x float> %mul1
+  br label %order
+
+order:
+  %vt0 = phi <4 x float> [ %mul0, %slab ], [ %fixed0, %divide ]
+  %vt1 = phi <4 x float> [ %mul1, %slab ], [ %fixed1, %divide ]
   %vsw = fcmp ogt <4 x float> %vt0, %vt1
   %vlo0 = select <4 x i1> %vsw, <4 x float> %vt1, <4 x float> %vt0
   %vhi_raw = select <4 x i1> %vsw, <4 x float> %vt0, <4 x float> %vt1
   ; Match pbrt-v4 Bounds3::IntersectP robust slab bound: tFar *= 1 + 2 * gamma(3)
   %vhi0 = fmul <4 x float> %vhi_raw, <float f0x3F800003, float f0x3F800003, float f0x3F800003, float f0x3F800003>
 
-  %vdz = fcmp oeq <4 x float> %vd, zeroinitializer
   %vge = fcmp oge <4 x float> %vo, %vp0
   %vle = fcmp ole <4 x float> %vo, %vp1
   %vin = and <4 x i1> %vge, %vle
@@ -440,7 +460,11 @@ slab:
   %n1 = call float @llvm.minnum.f32(float %n0, float %ty1)
   %t1 = call float @llvm.minnum.f32(float %n1, float %tz1)
 
-  %t_ok0 = fcmp olt float %t0, %t1
+  ; DDA needs a nonempty interval. CloudMedium also yields a point hit.
+  %strict = fcmp olt float %t0, %t1
+  %touch = fcmp oeq float %t0, %t1
+  %point = and i1 %touch, %cloud
+  %t_ok0 = or i1 %strict, %point
   %t_ok1 = fcmp olt float %t0, f0x7F800000
   %t_ok2 = and i1 %t_ok0, %t_ok1
   %is_hit = and i1 %t_ok2, %all_ord
@@ -3034,7 +3058,10 @@ ih_got:
   %ss_hs = fmul <4 x float> %ss_h, %vs_h
   %st_h = fadd <4 x float> %sa_hs, %ss_hs
   store i32 0, ptr %i0, align 4
-  store i32 0, ptr %i1, align 4
+  ; Only a clipped cloud may return a zero-width segment.
+  %empty_h = fcmp ule float %tmax, 0.0
+  %done_h = zext i1 %empty_h to i32
+  store i32 %done_h, ptr %i1, align 4
   store float 0.0, ptr %i2, align 4
   store float %tmax, ptr %i3, align 4
   store <4 x float> %st_h, ptr %i4, align 16
@@ -3047,7 +3074,8 @@ chk_bounds:
   %ro_m = load %struct.Vec3f, ptr %ro_m_a, align 4
   %rd_m = load %struct.Vec3f, ptr %rd_m_a, align 4
   %tmax_m = load float, ptr %tmax_m_a, align 4
-  %hit = call i32 @bounds_intersect_t(%struct.Bounds3f %bnd, %struct.Vec3f %ro_m, %struct.Vec3f %rd_m, float %tmax_m, ptr %t0_a, ptr %t1_a)
+  %is_cloud = icmp eq i32 %kind, 3
+  %hit = call i32 @bounds_intersect_t(%struct.Bounds3f %bnd, %struct.Vec3f %ro_m, %struct.Vec3f %rd_m, float %tmax_m, i1 %is_cloud, ptr %t0_a, ptr %t1_a)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %hit_bnd, label %set_empty
 
@@ -3061,7 +3089,6 @@ set_empty:
 hit_bnd:
   %t0 = load float, ptr %t0_a, align 4
   %t1 = load float, ptr %t1_a, align 4
-  %is_cloud = icmp eq i32 %kind, 3
   br i1 %is_cloud, label %init_cloud, label %init_dda
 
 init_cloud:
@@ -3368,7 +3395,7 @@ emit_homo:
   store i32 1, ptr %i1, align 4
   %ht0 = load float, ptr %i2, align 4
   %ht1 = load float, ptr %i3, align 4
-  %h_bad = fcmp uge float %ht0, %ht1
+  %h_bad = fcmp ugt float %ht0, %ht1
   br i1 %h_bad, label %ret_none, label %emit_homo_ok
 emit_homo_ok:
   %hst = load <4 x float>, ptr %i4, align 16

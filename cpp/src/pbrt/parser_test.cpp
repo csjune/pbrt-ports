@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/paramdict.h>
 #include <pbrt/parser.h>
+#include <pbrt/textures.h>
 #include <pbrt/pbrt.h>
 #include <pbrt/util/mesh.h>
 #include <pbrt/util/pstd.h>
@@ -40,6 +42,32 @@ static void checkTokens(Tokenizer *t, std::initializer_list<std::string> expecte
         ++iter;
     }
     EXPECT_TRUE(iter == expected.end());
+}
+
+TEST(TextureParameters, DotsDefaultToWhiteInside) {
+    Allocator alloc;
+    ParameterDictionary dict;
+    NamedTextures textures;
+    TextureParameterDictionary params(&dict, &textures);
+    auto scalar = FloatDotsTexture::Create(Transform(), params, nullptr, alloc);
+    auto spectrum = SpectrumDotsTexture::Create(Transform(), params, SpectrumType::Albedo,
+                                                nullptr, alloc);
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(.5f);
+    int inside = 0, outside = 0;
+    for (int y = -4; y <= 4; ++y)
+        for (int x = -4; x <= 4; ++x) {
+            TextureEvalContext ctx;
+            ctx.uv = Point2f(.5f * x, .5f * y);
+            bool dot = InsidePolkaDot(ctx.uv);
+            dot ? ++inside : ++outside;
+            Float expected = dot ? 1 : 0;
+            EXPECT_EQ(expected, scalar->Evaluate(ctx));
+            SampledSpectrum s = spectrum->Evaluate(ctx, lambda);
+            for (int i = 0; i < NSpectrumSamples; ++i)
+                EXPECT_EQ(expected, s[i]);
+        }
+    EXPECT_GT(inside, 0);
+    EXPECT_GT(outside, 0);
 }
 
 TEST(Parser, TokenizerBasics) {

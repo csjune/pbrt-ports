@@ -314,8 +314,8 @@ FloatDotsTexture *FloatDotsTexture::Create(const Transform &renderFromTexture,
         TextureMapping2D::Create(parameters, renderFromTexture, loc, alloc);
 
     return alloc.new_object<FloatDotsTexture>(
-        map, parameters.GetFloatTexture("inside", 1.f, alloc),
-        parameters.GetFloatTexture("outside", 0.f, alloc));
+        map, parameters.GetFloatTexture("outside", 0.f, alloc),
+        parameters.GetFloatTexture("inside", 1.f, alloc));
 }
 
 std::string FloatDotsTexture::ToString() const {
@@ -333,8 +333,8 @@ SpectrumDotsTexture *SpectrumDotsTexture::Create(
     Spectrum one = alloc.new_object<ConstantSpectrum>(1.);
 
     return alloc.new_object<SpectrumDotsTexture>(
-        map, parameters.GetSpectrumTexture("inside", one, spectrumType, alloc),
-        parameters.GetSpectrumTexture("outside", zero, spectrumType, alloc));
+        map, parameters.GetSpectrumTexture("outside", zero, spectrumType, alloc),
+        parameters.GetSpectrumTexture("inside", one, spectrumType, alloc));
 }
 
 std::string SpectrumDotsTexture::ToString() const {

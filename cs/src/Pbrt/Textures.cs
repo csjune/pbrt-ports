@@ -518,10 +518,8 @@ public sealed class FloatDotsTexture(TextureMapping2D mapping, FloatTexture outs
         // Initialize 2D texture mapping _map_ from _tp_
         TextureMapping2D map = TextureMapping2D.Create(parameters, renderFromTexture, loc);
 
-        // (As in pbrt, "inside" is passed as outsideDot and "outside" as
-        // insideDot.)
-        return new FloatDotsTexture(map, parameters.GetFloatTexture("inside", 1f),
-                                    parameters.GetFloatTexture("outside", 0f));
+        return new FloatDotsTexture(map, parameters.GetFloatTexture("outside", 0f),
+                                    parameters.GetFloatTexture("inside", 1f));
     }
 
     public override string ToString() =>
@@ -547,8 +545,8 @@ public sealed class SpectrumDotsTexture(TextureMapping2D mapping, SpectrumTextur
         Spectrum zero = new ConstantSpectrum(0);
         Spectrum one = new ConstantSpectrum(1);
 
-        return new SpectrumDotsTexture(map, parameters.GetSpectrumTexture("inside", one, spectrumType)!,
-                                       parameters.GetSpectrumTexture("outside", zero, spectrumType)!);
+        return new SpectrumDotsTexture(map, parameters.GetSpectrumTexture("outside", zero, spectrumType)!,
+                                       parameters.GetSpectrumTexture("inside", one, spectrumType)!);
     }
 
     public override string ToString() =>

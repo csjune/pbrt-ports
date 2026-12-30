@@ -31,6 +31,34 @@ public class TexturesTests
         new() { uv = new Point2f(u, v), p = new Point3f(u, v, 0), n = new Normal3f(0, 0, 1) };
 
     [Fact]
+    public void DotsDefaultToWhiteInside()
+    {
+        NamedTextures named = new();
+        FloatTexture scalar = FloatTexture.Create("dots", new Transform(), Dict(named), null);
+        FloatTexture custom = FloatTexture.Create("dots", new Transform(),
+            Dict(named, P("float", "inside", .25f), P("float", "outside", .75f)), null);
+        SpectrumTexture spectrum = SpectrumTexture.Create("dots", new Transform(), Dict(named),
+                                                          SpectrumType.Albedo, null);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.5f);
+        int inside = 0, outside = 0;
+        for (int y = -4; y <= 4; ++y)
+            for (int x = -4; x <= 4; ++x)
+            {
+                TextureEvalContext ctx = Ctx(x * .5f, y * .5f);
+                bool dot = InsidePolkaDot(ctx.uv);
+                if (dot) ++inside;
+                else ++outside;
+                Float expected = dot ? 1 : 0;
+                Assert.Equal(expected, scalar.Evaluate(ctx));
+                Assert.Equal(dot ? .25f : .75f, custom.Evaluate(ctx));
+                SampledSpectrum s = spectrum.Evaluate(ctx, lambda);
+                for (int i = 0; i < NSpectrumSamples; ++i)
+                    Assert.Equal(expected, s[i]);
+            }
+        Assert.True(inside > 0 && outside > 0);
+    }
+
+    [Fact]
     public void UVMapping()
     {
         UVMapping m = new(2, 3, 0.5f, -1);

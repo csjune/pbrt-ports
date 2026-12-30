@@ -1412,6 +1412,14 @@ static void test_light_disk_pdf(void) {
         Float ppos, pdir;
         pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
         EXPECT_TRUE(ppos == (distant ? PBRT_F(1.0) / (PBRT_PI * r * r) : pdf));
+        // The radius is representable at both scales even though its square is not.
+        i32 power = sizeof(Float) == 4 ? 80 : 560;
+        for (i32 sign = -1; sign <= 1; sign += 2) {
+            Float d = cf_ldexp(1, power * sign);
+            Vec3f diag = vec3(0, 3 * d, 4 * d);
+            pbrt_light_preprocess(&l, bounds3f_make(v3_neg(diag), diag));
+            EXPECT_TRUE(l.scene_radius == 5 * d);
+        }
         pbrt_light_destroy(&l);
     }
 }

@@ -1679,6 +1679,8 @@ def patch_test_phase7_ll(text: str) -> str:
         ("9.09494701772928238e-13", "5.14755758946802892e-85"),
         ("@s_tiny_emitter, i32 -80", "@s_tiny_emitter, i32 -560"),
         ("1.09951162777600000e+12", "1.94266889222572907e+84"),
+        ("@check_light_radius(ptr %lt, i32 -80", "@check_light_radius(ptr %lt, i32 -560"),
+        ("@check_light_radius(ptr %lt, i32 80", "@check_light_radius(ptr %lt, i32 560"),
         ("@s_large_emitter, i32 80", "@s_large_emitter, i32 560"),
     ):
         s = must_replace(s, before, after, "extreme emitter scale " + before)
@@ -3607,6 +3609,9 @@ def patch_spherical_triangle_ll(text: str) -> str:
 
 def patch_lights_ll(text: str) -> str:
     s = generic_transform(text)
+    s = must_replace(s, "%normal = fcmp oge double %r, f0x3C00000000000000",
+                     "%normal = fcmp oge double %r, f0x2000000000000000",
+                     "sqrt of minimum normal radius")
     s = bridge_lml_img_get_channel(s)
     # 0. EqualAreaSphereToSquare Clarberg 6th-degree minimax coefficients (full FP64 from v4/src/pbrt/util/math.cpp:331-337)
     s = must_replace(

@@ -44,7 +44,16 @@ static void bounds3f_bounding_sphere(Bounds3f b, Vec3f *out_center, Float *out_r
         return;
     }
     Vec3f c = v3_scale(v3_add(b.pmin, b.pmax), PBRT_F(0.5));
-    Float r = bounds3f_inside(c, b) ? v3_dist(c, b.pmax) : PBRT_F(0.0);
+    Float r = 0;
+    if (bounds3f_inside(c, b)) {
+        Vec3f diagonal = v3_sub(b.pmax, c);
+        r = v3_len(diagonal);
+        // A distant light still has a finite endpoint if r squared overflows.
+        if (cf_isinf(r) || r < cf_sqrt(PBRT_MIN_NORMAL)) {
+            Float scale = pbrt_geometry_scale(v3_max_comp(v3_abs(diagonal)));
+            r = v3_len(v3_div(diagonal, scale)) * scale;
+        }
+    }
     *out_center = c;
     *out_radius = r;
 }

@@ -11,12 +11,23 @@ use numeric.scattering
 use numeric.spectrum
 use render.env_map
 use render.film_camera
+use render.intersection
 use render.materials
 use render.portal
 use render.shapes
 use render.spherical_rectangle
 use render.spherical_triangle
 use std.native as mem
+
+// A finite bounding sphere can have a non-representable squared radius.
+pub fn bounding_radius(diagonal: rec.Vec3f) -> f32 {
+    let r = linalg_shims.vec3_len(diagonal)
+    if r >= mem.f32_from_bits(0x20000000) && r < mem.f32_from_bits(0x7f800000) { return r }
+    let xy = ffi.maxnum_f32(ffi.fabs_f32(diagonal.x), ffi.fabs_f32(diagonal.y))
+    let scale = intersection.geometry_scale(ffi.maxnum_f32(xy, ffi.fabs_f32(diagonal.z)))
+    let scaled = linalg_shims.vec3_make(diagonal.x / scale, diagonal.y / scale, diagonal.z / scale)
+    return linalg_shims.vec3_len(scaled) * scale
+}
 
 fn light_hash_pt(p: rec.Vec3f) -> f32 {
     let x: f32 = p.x + 0.0 as f32
@@ -1418,7 +1429,7 @@ pub fn lb_fill_sibling_pair(pair: usize, lb0: rec.LightBounds, lb1: rec.LightBou
     let diag0: f32 = linalg_shims.vec3_len(dif0)
     let rad0_r: f32 = diag0 * 0.5 as f32
     let arm0: rec.Vec3f = linalg_shims.vec3_sub(mx0, ctr0_r)
-    let sphere0: f32 = linalg_shims.vec3_len(arm0)
+    let sphere0: f32 = bounding_radius(arm0)
     let r2_0p: f32 = sphere0 * sphere0
     let co0_r: f32 = float_bits.clampf(lb0.cos_theta_o, -1.0 as f32, 1.0 as f32)
     let so0_r: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (co0_r * co0_r))
@@ -1446,7 +1457,7 @@ pub fn lb_fill_sibling_pair(pair: usize, lb0: rec.LightBounds, lb1: rec.LightBou
     let diag1: f32 = linalg_shims.vec3_len(dif1)
     let rad1_r: f32 = diag1 * 0.5 as f32
     let arm1: rec.Vec3f = linalg_shims.vec3_sub(mx1, ctr1_r)
-    let sphere1: f32 = linalg_shims.vec3_len(arm1)
+    let sphere1: f32 = bounding_radius(arm1)
     let r2_1p: f32 = sphere1 * sphere1
     let co1_r: f32 = float_bits.clampf(lb1.cos_theta_o, -1.0 as f32, 1.0 as f32)
     let so1_r: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (co1_r * co1_r))

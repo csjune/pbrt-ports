@@ -437,7 +437,7 @@ pub fn light_preprocess(light: usize, meshes: usize, world_bounds: rec.Bounds3f)
     let sum: rec.Vec3f = linalg_shims.vec3_add(mn, mx)
     let ctr0: rec.Vec3f = linalg_shims.vec3_scale(sum, 0.5 as f32)
     let diag: rec.Vec3f = linalg_shims.vec3_sub(mx, ctr0)
-    let rad0: f32 = linalg_shims.vec3_len(diag)
+    let rad0: f32 = lights.bounding_radius(diag)
     let rad1: f32 = if rad0 > 0.0 as f32 { rad0 } else { 1.0 as f32 }
     let use_def_wb: bool = wb_empty || !((rad1 - rad1) == 0.0 as f32)
     let ctr: rec.Vec3f = if use_def_wb { rec.zero_vec3f() } else { ctr0 }

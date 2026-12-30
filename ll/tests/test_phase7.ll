@@ -532,6 +532,26 @@ entry:
   ret void
 }
 
+define internal void @check_light_radius(ptr %lt, i32 %exponent) nounwind {
+entry:
+  %d = call float @pbrt_cpu_ldexpf(float 1.0, i32 %exponent)
+  %x = fmul float 3.0, %d
+  %y = fmul float 4.0, %d
+  %lo_x = fneg float %x
+  %lo_y = fneg float %y
+  %lo = call %struct.Vec3f @pbrt_vec3_make(float %lo_x, float %lo_y, float 0.0)
+  %hi = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 0.0)
+  %b0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %lo, 0
+  %b = insertvalue %struct.Bounds3f %b0, %struct.Vec3f %hi, 1
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f %b)
+  %p = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
+  %r = load float, ptr %p, align 4
+  %expected = fmul float 5.0, %d
+  %same = fcmp oeq float %r, %expected
+  call void @p7_chk(i1 %same)
+  ret void
+}
+
 define internal void @test_p7_unit() nounwind {
 entry:
   %xf = alloca %struct.Transform, align 16
@@ -693,6 +713,9 @@ entry:
   %dist_ref = fdiv float 1.0, %sky_prr
   %dist_eval_ok = fcmp oeq float %dist_pdf, %dist_ref
   call void @p7_chk(i1 %dist_eval_ok)
+
+  call void @check_light_radius(ptr %lt, i32 -80)
+  call void @check_light_radius(ptr %lt, i32 80)
 
   ; CPU v4 ErfInv(2u-1): seed 1, chain 1, proposal 1555, primary dimension 5.
   ; Check mutation rounding independently of the BDPT light origin.

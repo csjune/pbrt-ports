@@ -61,9 +61,8 @@ pub inline fn bounds3BoundingSphere(b: Bounds3) BoundingSphere {
     {
         return .{ .center = Vec3.zero(), .radius = 0.0 };
     }
-    const c = b.pmin.add(b.pmax).scale(0.5);
-    const r = if (Bounds3.inside(c, b)) Vec3.dist(c, b.pmax) else 0.0;
-    return .{ .center = c, .radius = r };
+    const sphere = b.boundingSphere();
+    return .{ .center = sphere.center, .radius = sphere.radius };
 }
 
 pub fn boundSubtendedDirections(b: Bounds3, p: Vec3) DirectionCone {
@@ -4685,6 +4684,14 @@ test "light disk position PDF uses the exact scene radius" {
         try std.testing.expect(le.valid);
         try std.testing.expectEqual(pdf, le.pdf_pos);
         try std.testing.expectEqual(if (distant) 1.0 / (types.pi * r * r) else pdf, light.pdfLeInf(le.ray).pdf_pos);
+        // The radius is representable at both scales even though its square is not.
+        const large: Float = if (types.float_as_double) 0x1p560 else 0x1p80;
+        for ([_]Float{ 1 / large, large }) |d| {
+            const diagonal = Vec3.init(0, 3 * d, 4 * d);
+            light.preprocess(Bounds3.init(diagonal.neg(), diagonal));
+            const radius = if (distant) light.distant.scene_radius else light.uniform_infinite.scene_radius;
+            try std.testing.expectEqual(5 * d, radius);
+        }
     }
 }
 

@@ -843,7 +843,14 @@ pub const Bounds3 = extern struct {
     }
     pub inline fn boundingSphere(b: Bounds3) struct { center: Vec3, radius: Float } {
         const c = b.pmin.add(b.pmax).scale(0.5);
-        const r = if (inside(c, b)) Vec3.dist(c, b.pmax) else 0.0;
+        if (!inside(c, b)) return .{ .center = c, .radius = 0 };
+        const arm = b.pmax.sub(c);
+        var r = arm.len();
+        // A distant light still has a finite endpoint if r squared overflows.
+        if (m.cfIsinf(r) or r < m.cfSqrt(std.math.floatMin(Float))) {
+            const s = geometryScale(arm.abs().maxComp());
+            r = arm.div(s).len() * s;
+        }
         return .{ .center = c, .radius = r };
     }
 };

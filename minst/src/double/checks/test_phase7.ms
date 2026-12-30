@@ -16,6 +16,7 @@ use numeric.linalg_shims
 use numeric.sampling
 use numeric.spectrum
 use render.bvh
+use render.light_setup
 use render.lights
 use render.gbuffer
 use render.film_aux
@@ -236,6 +237,14 @@ fn test_p7_hero() {
     p7_end()
 }
 
+fn check_light_radius(lt: usize, exponent: i32) {
+    let d = ffi.lml_ldexp(1.0, exponent)
+    let lo = rec.Vec3f { x: -3.0 as f64 * d, y: -4.0 as f64 * d, z: 0.0 }
+    let hi = rec.Vec3f { x: 3.0 as f64 * d, y: 4.0 as f64 * d, z: 0.0 }
+    light_setup.light_preprocess(lt, 0, rec.Bounds3f { lo: lo, hi: hi })
+    p7_chk(mem.load_f64(lt + layout.PBRT_LIGHT_P0) == 5.0 as f64 * d)
+}
+
 fn test_p7_unit() {
     let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
     let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
@@ -339,6 +348,8 @@ fn test_p7_unit() {
     p7_chk(mem.load_f64(les + layout.LIGHT_LE_SAMPLE_POSITION_PDF) == disk_density)
     bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
     p7_chk(mem.load_f64(pdf_pos) == 1.0 as f64 / (pi * r_small * r_small))
+    check_light_radius(lt, -560)
+    check_light_radius(lt, 560)
     let inv: f64 = mlt.mlt_erf_inv(-0.7553954124450684)
     p7_chk(inv == -0.8227572982085662)
     mlt.mlt_sampler_init(ms, 42, 1, 0.009999999776482582, 0.0, 3)

@@ -144,6 +144,7 @@ declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) nounwind memory(non
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_geometry_scale(float)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
@@ -1421,6 +1422,37 @@ entry:
   ret void
 }
 
+; A finite bounding sphere can have a non-representable squared radius.
+define internal float @bounding_radius(%struct.Vec3f %diagonal) nounwind memory(none) {
+entry:
+  %r = call float @pbrt_vec3_len(%struct.Vec3f %diagonal)
+  %normal = fcmp oge float %r, f0x20000000 ; sqrt(min normal)
+  %finite = fcmp olt float %r, f0x7F800000
+  %safe = and i1 %normal, %finite
+  br i1 %safe, label %ordinary, label %rescale
+ordinary:
+  ret float %r
+rescale:
+  %x = extractvalue %struct.Vec3f %diagonal, 0
+  %y = extractvalue %struct.Vec3f %diagonal, 1
+  %z = extractvalue %struct.Vec3f %diagonal, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %maximum = call float @llvm.maxnum.f32(float %xy, float %az)
+  %scale = call float @pbrt_geometry_scale(float %maximum)
+  %dx = fdiv float %x, %scale
+  %dy = fdiv float %y, %scale
+  %dz = fdiv float %z, %scale
+  %v0 = insertvalue %struct.Vec3f poison, float %dx, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %dy, 1
+  %v = insertvalue %struct.Vec3f %v1, float %dz, 2
+  %rn = call float @pbrt_vec3_len(%struct.Vec3f %v)
+  %radius = fmul float %rn, %scale
+  ret float %radius
+}
+
 define dso_local void @pbrt_light_preprocess(ptr noalias captures(none) %light, ptr captures(none) %meshes, %struct.Bounds3f %world_bounds) nounwind {
 entry:
   %ep_ctx = alloca %struct.EnvPrepCtx, align 8
@@ -1472,7 +1504,7 @@ entry:
   %sum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %mn, %struct.Vec3f %mx)
   %ctr0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum, float 0.5)
   %diag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx, %struct.Vec3f %ctr0)
-  %rad0 = call float @pbrt_vec3_len(%struct.Vec3f %diag)
+  %rad0 = call float @bounding_radius(%struct.Vec3f %diag)
   %valid_radius = fcmp ogt float %rad0, 0.0
   %rad1 = select i1 %valid_radius, float %rad0, float 1.0
   %frad = fsub float %rad1, %rad1
@@ -3339,7 +3371,7 @@ entry:
   %diag0 = call float @pbrt_vec3_len(%struct.Vec3f %dif0)
   %rad0_r = fmul float %diag0, 0.5
   %arm0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx0, %struct.Vec3f %ctr0_r)
-  %sphere0 = call float @pbrt_vec3_len(%struct.Vec3f %arm0)
+  %sphere0 = call float @bounding_radius(%struct.Vec3f %arm0)
   %r2_0p = fmul float %sphere0, %sphere0
   %w0_r = extractvalue %struct.LightBounds %lb0, 1
   %co0_in = extractvalue %struct.LightBounds %lb0, 3
@@ -3378,7 +3410,7 @@ entry:
   %diag1 = call float @pbrt_vec3_len(%struct.Vec3f %dif1)
   %rad1_r = fmul float %diag1, 0.5
   %arm1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx1, %struct.Vec3f %ctr1_r)
-  %sphere1 = call float @pbrt_vec3_len(%struct.Vec3f %arm1)
+  %sphere1 = call float @bounding_radius(%struct.Vec3f %arm1)
   %r2_1p = fmul float %sphere1, %sphere1
   %w1_r = extractvalue %struct.LightBounds %lb1, 1
   %co1_in = extractvalue %struct.LightBounds %lb1, 3
